@@ -776,14 +776,14 @@
           model: p.model,
           hostname: p.hostname,
           kernel: p.kernel,
-          fw_version: '6.1.1',
+          fw_version: '6.1.2',
           uptime_sec: uptime,
           cpu_cores: p.cpuCores,
           soc: p.soc,
           overlay_total_kb: p.overlayTotalKb,
           overlay_free_kb: p.overlayFreeKb,
         },
-        ferro6: { version: '6.1.1', pure_rust_tx: true },
+        ferro6: { version: '6.1.2', pure_rust_tx: true },
         internet: {
           up: true,
           wan_up: true,
@@ -834,20 +834,34 @@
               rx_dbm: null,
               tx_dbm: null,
             },
-        cpu: {
-          total_pct: cTot,
-          cpu0_pct: c0,
-          cpu1_pct: c1,
-          cores: p.cpuCores,
-          cpu0_khz: p.cpuFreqKhz,
-          cpu1_khz: p.cpuFreqKhz,
-          governor: state.general.governor,
-          sirq_pct: 2,
-          irq_pct: 1,
-          load1: (0.14 + cTot / 100).toFixed(2),
-          load5: (0.18 + p.cpuBasePct / 120).toFixed(2),
-          load15: (0.16 + p.cpuBasePct / 130).toFixed(2),
-        },
+        cpu: (() => {
+          const n = Math.max(2, p.cpuCores || 2);
+          const perCorePct = Array.from({ length: n }, (_, i) => {
+            if (i === 0) return c0;
+            if (i === 1) return c1;
+            const wave = Math.round(Math.sin(state.tick * 0.43 + i * 1.7) * 3);
+            return clamp(Math.round(cTot + wave + (i % 2 === 0 ? 1 : -2)), 1, 96);
+          });
+          const perCoreKhz = Array.from({ length: n }, () => p.cpuFreqKhz);
+          return {
+            total_pct: cTot,
+            cpu0_pct: perCorePct[0],
+            cpu1_pct: perCorePct[1],
+            core_count: n,
+            cores: n,
+            per_core_pct: perCorePct,
+            cores_pct: perCorePct,
+            cpu0_khz: perCoreKhz[0],
+            cpu1_khz: perCoreKhz[1],
+            per_core_khz: perCoreKhz,
+            governor: state.general.governor,
+            sirq_pct: 2,
+            irq_pct: 1,
+            load1: (0.14 + cTot / 100).toFixed(2),
+            load5: (0.18 + p.cpuBasePct / 120).toFixed(2),
+            load15: (0.16 + p.cpuBasePct / 130).toFixed(2),
+          };
+        })(),
         memory: {
           physical_kb: p.physMemKb,
           total_kb: p.totalMemKb,
