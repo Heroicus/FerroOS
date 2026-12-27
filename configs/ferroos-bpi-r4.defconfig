@@ -1,0 +1,131 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# FerroOS defconfig for Banana Pi BPI-R4 (MediaTek MT7988A Filogic 880)
+# Target: OpenWrt 25.12.6 (mediatek/filogic, Linux 6.12, APK, aarch64_cortex-a53)
+# Hardware: Quad-Core Cortex-A73 @ 1.8 GHz, Dual 10G SFP+, 4x 1G RJ45,
+#           Wi-Fi 7 BE14000 (mt7996e) + MediaTek PPE/WED v3 Hardware Offload,
+#           4/8 GiB DDR4, SD/eMMC/SPI-NAND FIT sysupgrade (.itb), M.2 NVMe + USB 3.0.
+#
+# Built with: tools/multi-board/build-bpi-r4.sh
+
+# --- Target & Device Profile ---
+CONFIG_TARGET_mediatek=y
+CONFIG_TARGET_mediatek_filogic=y
+CONFIG_TARGET_mediatek_filogic_DEVICE_bananapi_bpi-r4=y
+# CONFIG_ALL_KMODS is not set
+
+# --- BPI-R4 Board Hardware, Dual 10G SFP+, Thermal Fan, Storage & RTC ---
+CONFIG_PACKAGE_kmod-sfp=y
+CONFIG_PACKAGE_kmod-phy-aquantia=y
+CONFIG_PACKAGE_kmod-hwmon-pwmfan=y
+CONFIG_PACKAGE_kmod-i2c-mux-pca954x=y
+CONFIG_PACKAGE_kmod-eeprom-at24=y
+CONFIG_PACKAGE_kmod-rtc-pcf8563=y
+CONFIG_PACKAGE_kmod-usb3=y
+CONFIG_PACKAGE_kmod-nvme=y
+CONFIG_PACKAGE_e2fsprogs=y
+CONFIG_PACKAGE_f2fsck=y
+CONFIG_PACKAGE_mkf2fs=y
+CONFIG_PACKAGE_fitblk=y
+CONFIG_PACKAGE_uboot-envtools=y
+
+# --- Wi-Fi 7 (mt7996e BE14000) + MediaTek MT7988 WED v3 Offload ---
+CONFIG_PACKAGE_kmod-mt7996e=y
+CONFIG_PACKAGE_kmod-mt7996-firmware=y
+CONFIG_PACKAGE_kmod-mt7996-233-firmware=y
+CONFIG_PACKAGE_mt7988-wo-firmware=y
+# Full OpenSSL wpad for Wi-Fi 7 MLO / WPA3-SAE / 802.11r/k/v / OWE
+# CONFIG_PACKAGE_wpad-basic-mbedtls is not set
+CONFIG_PACKAGE_wpad-openssl=y
+CONFIG_PACKAGE_hostapd-utils=y
+CONFIG_PACKAGE_iw=y
+
+# --- Hardware Offload, Routing, QoS & ARMv8-CE IPsec Crypto ---
+# IMPORTANT: Explicitly disable upstream kmod-crypto-hw-safexcel (EIP-197) by default
+# due to known Linux 6.12 stability regressions (OpenWrt #21310 / #27689).
+# MT7988A built-in ARMv8-CE (CONFIG_CRYPTO_AES_ARM64_CE=y / GHASH_ARM64_CE=y) delivers
+# rock-solid 1.5–2 Gbps IPsec AES-GCM acceleration out of the box.
+# CONFIG_PACKAGE_kmod-crypto-hw-safexcel is not set
+CONFIG_PACKAGE_kmod-crypto-gcm=y
+CONFIG_PACKAGE_kmod-crypto-sha256=y
+CONFIG_PACKAGE_kmod-nft-offload=y
+CONFIG_PACKAGE_kmod-nft-xfrm=y
+CONFIG_PACKAGE_kmod-nft-tproxy=y
+CONFIG_PACKAGE_kmod-nft-socket=y
+CONFIG_PACKAGE_kmod-nft-connlimit=y
+CONFIG_PACKAGE_kmod-sched-cake=y
+CONFIG_PACKAGE_ip-full=y
+CONFIG_PACKAGE_nftables-json=y
+CONFIG_PACKAGE_ethtool=y
+
+# --- FerroOS Native Control Plane, UI, OTA & IPsec Gateway (Zero LuCI) ---
+# zte-core bundles ferro-apid, ferro-migrate, ferro-ipsec, ferro-upgrade, and zte-ota.
+CONFIG_PACKAGE_zte-core=y
+CONFIG_PACKAGE_ferro-web=y
+CONFIG_PACKAGE_ferro-ipsec-gw=y
+CONFIG_PACKAGE_uhttpd=y
+# CONFIG_PACKAGE_uhttpd-mod-ubus is not set
+CONFIG_PACKAGE_curl=y
+CONFIG_PACKAGE_ca-bundle=y
+CONFIG_PACKAGE_usign=y
+
+# --- strongSwan / XFRM Split-Tunnel IPsec Stack ---
+CONFIG_PACKAGE_xfrm=y
+CONFIG_PACKAGE_kmod-ipsec=y
+CONFIG_PACKAGE_kmod-ipsec4=y
+CONFIG_PACKAGE_kmod-ipsec6=y
+CONFIG_PACKAGE_strongswan=y
+CONFIG_PACKAGE_strongswan-charon=y
+CONFIG_PACKAGE_strongswan-swanctl=y
+CONFIG_PACKAGE_strongswan-mod-aes=y
+CONFIG_PACKAGE_strongswan-mod-attr=y
+CONFIG_PACKAGE_strongswan-mod-curve25519=y
+CONFIG_PACKAGE_strongswan-mod-gcm=y
+CONFIG_PACKAGE_strongswan-mod-gmp=y
+CONFIG_PACKAGE_strongswan-mod-hmac=y
+CONFIG_PACKAGE_strongswan-mod-kdf=y
+CONFIG_PACKAGE_strongswan-mod-kernel-netlink=y
+CONFIG_PACKAGE_strongswan-mod-pem=y
+CONFIG_PACKAGE_strongswan-mod-pubkey=y
+CONFIG_PACKAGE_strongswan-mod-random=y
+CONFIG_PACKAGE_strongswan-mod-sha1=y
+CONFIG_PACKAGE_strongswan-mod-sha2=y
+CONFIG_PACKAGE_strongswan-mod-socket-default=y
+CONFIG_PACKAGE_strongswan-mod-vici=y
+CONFIG_PACKAGE_strongswan-mod-x509=y
+
+# --- Useful Router Utilities & Storage ---
+CONFIG_PACKAGE_kmod-zram=y
+CONFIG_PACKAGE_zram-swap=y
+CONFIG_KERNEL_ZRAM_BACKEND_LZ4=y
+CONFIG_KERNEL_ZRAM_BACKEND_ZSTD=y
+CONFIG_KERNEL_ZRAM_DEF_COMP_LZ4=y
+CONFIG_PACKAGE_kmod-fs-ext4=y
+CONFIG_PACKAGE_kmod-fs-exfat=y
+CONFIG_PACKAGE_kmod-fs-ntfs3=y
+CONFIG_PACKAGE_kmod-fs-vfat=y
+CONFIG_PACKAGE_kmod-fs-ksmbd=y
+CONFIG_PACKAGE_ksmbd-server=y
+CONFIG_PACKAGE_miniupnpd-nftables=y
+CONFIG_PACKAGE_ddns-scripts=y
+CONFIG_PACKAGE_ddns-scripts-alidns=y
+CONFIG_PACKAGE_ddns-scripts-cloudflare=y
+CONFIG_PACKAGE_ddns-scripts-dnspod=y
+CONFIG_PACKAGE_ddns-scripts-services=y
+CONFIG_PACKAGE_openssh-sftp-server=y
+CONFIG_PACKAGE_htop=y
+CONFIG_PACKAGE_iperf3=y
+CONFIG_PACKAGE_tcpdump=y
+
+# --- Strictly Zero LuCI & Zero ZTE-Only ONT/PON/FTTR Packages ---
+# CONFIG_PACKAGE_luci is not set
+# CONFIG_PACKAGE_luci-light is not set
+# CONFIG_PACKAGE_luci-base is not set
+# CONFIG_PACKAGE_luci-ssl-openssl is not set
+# CONFIG_PACKAGE_luci-theme-bootstrap is not set
+# CONFIG_PACKAGE_luci-theme-argon is not set
+# CONFIG_PACKAGE_luci-theme-zwrt is not set
+# CONFIG_PACKAGE_zte-pon-core is not set
+# CONFIG_PACKAGE_zte-pon-tools is not set
+# CONFIG_PACKAGE_zte-pon-runtime is not set
+# CONFIG_PACKAGE_zte-fttrd is not set
+# CONFIG_PACKAGE_zte-miniolt is not set

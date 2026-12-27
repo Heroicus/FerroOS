@@ -1,0 +1,4 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+[ "${ACTION:-}" = "add" ] && [ -e /sys/class/net/br-iptv -o -d /var/run/zte-iptv -o -d /var/run/zte-iptv-omcproxy -o -d /var/run/zte-iptv-msd ] || exit 0
+exec /usr/sbin/zte-iptv-ctl hook-net

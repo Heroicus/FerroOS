@@ -1,0 +1,2 @@
+# SPDX-License-Identifier: GPL-2.0-only
+[ -x /usr/sbin/ferro-ops ] && /usr/sbin/ferro-ops blockmount --event mount --action "${ACTION:-}" </dev/null >/dev/null 2>&1 &

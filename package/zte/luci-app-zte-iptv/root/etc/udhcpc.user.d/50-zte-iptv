@@ -1,0 +1,4 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+[ "${INTERFACE:-}" = "zte_iptv_wan" ] || return 0 2>/dev/null || exit 0
+/usr/sbin/zte-iptv-ctl hook-udhcpc "${1:-}" || true

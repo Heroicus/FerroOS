@@ -1,0 +1,2 @@
+#!/bin/sh
+exec /usr/sbin/ferro-pkg-restore run --reason boot "$@"

@@ -1,0 +1,127 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# FerroOS defconfig for GL.iNet GL-MT6000 Flint 2 (MediaTek MT7986A Filogic 830)
+# Target: OpenWrt 25.12.6 (mediatek/filogic, Linux 6.12, APK, aarch64_cortex-a53)
+# Hardware: Quad-Core Cortex-A53 @ 2.0 GHz, 1 GiB DDR4, 8 GiB eMMC GPT,
+#           2x 2.5G RJ45 (eth1 WAN + lan1) + 4x 1G RJ45 (lan2..lan5),
+#           Wi-Fi 6 AX6000 4x4 (mt7915e) + MediaTek PPE/WED v2 Hardware Offload,
+#           1x USB 3.0, eMMC GPT sysupgrade (.bin) + factory.bin.
+#
+# Built with: tools/multi-board/build-filogic.sh --board gl-mt6000
+
+# --- Target & Device Profile ---
+CONFIG_TARGET_mediatek=y
+CONFIG_TARGET_mediatek_filogic=y
+CONFIG_TARGET_mediatek_filogic_DEVICE_glinet_gl-mt6000=y
+# CONFIG_ALL_KMODS is not set
+
+# --- GL-MT6000 Board Hardware: 8 GiB eMMC GPT, F2FS/EXT4 Overlay & USB 3.0 ---
+CONFIG_PACKAGE_e2fsprogs=y
+CONFIG_PACKAGE_f2fsck=y
+CONFIG_PACKAGE_mkf2fs=y
+CONFIG_PACKAGE_kmod-fs-f2fs=y
+CONFIG_PACKAGE_kmod-fs-ext4=y
+CONFIG_PACKAGE_kmod-usb3=y
+CONFIG_PACKAGE_uboot-envtools=y
+
+# --- Wi-Fi 6 AX6000 (MT7986A built-in mt7915e) + MediaTek WED v2 Offload ---
+CONFIG_PACKAGE_kmod-mt7915e=y
+CONFIG_PACKAGE_kmod-mt7986-firmware=y
+CONFIG_PACKAGE_mt7986-wo-firmware=y
+# Full OpenSSL wpad for WPA3-SAE / 802.11r/k/v / OWE
+# CONFIG_PACKAGE_wpad-basic-mbedtls is not set
+CONFIG_PACKAGE_wpad-openssl=y
+CONFIG_PACKAGE_hostapd-utils=y
+CONFIG_PACKAGE_iw=y
+
+# --- Hardware Offload, Routing, QoS & ARMv8-CE IPsec Crypto ---
+# IMPORTANT: Explicitly disable upstream kmod-crypto-hw-safexcel (EIP-197) by default
+# due to known Linux 6.12 stability regressions. MT7986A built-in ARMv8-CE
+# (CONFIG_CRYPTO_AES_ARM64_CE=y / GHASH_ARM64_CE=y) provides rock-solid AES-GCM IPsec.
+# CONFIG_PACKAGE_kmod-crypto-hw-safexcel is not set
+CONFIG_PACKAGE_kmod-crypto-gcm=y
+CONFIG_PACKAGE_kmod-crypto-sha256=y
+CONFIG_PACKAGE_kmod-nft-offload=y
+CONFIG_PACKAGE_kmod-nft-xfrm=y
+CONFIG_PACKAGE_kmod-nft-tproxy=y
+CONFIG_PACKAGE_kmod-nft-socket=y
+CONFIG_PACKAGE_kmod-nft-connlimit=y
+CONFIG_PACKAGE_kmod-sched-cake=y
+CONFIG_PACKAGE_ip-full=y
+CONFIG_PACKAGE_nftables-json=y
+CONFIG_PACKAGE_ethtool=y
+
+# --- FerroOS Native Control Plane, UI, OTA & IPsec Gateway (Zero LuCI) ---
+# zte-core bundles ferro-apid, ferro-migrate, ferro-ipsec, ferro-upgrade, and zte-ota.
+CONFIG_PACKAGE_zte-core=y
+CONFIG_PACKAGE_ferro-web=y
+CONFIG_PACKAGE_ferro-ipsec-gw=y
+CONFIG_PACKAGE_uhttpd=y
+# CONFIG_PACKAGE_uhttpd-mod-ubus is not set
+CONFIG_PACKAGE_curl=y
+CONFIG_PACKAGE_ca-bundle=y
+CONFIG_PACKAGE_usign=y
+
+# --- strongSwan / XFRM Split-Tunnel IPsec Stack ---
+CONFIG_PACKAGE_xfrm=y
+CONFIG_PACKAGE_kmod-ipsec=y
+CONFIG_PACKAGE_kmod-ipsec4=y
+CONFIG_PACKAGE_kmod-ipsec6=y
+CONFIG_PACKAGE_strongswan=y
+CONFIG_PACKAGE_strongswan-charon=y
+CONFIG_PACKAGE_strongswan-swanctl=y
+CONFIG_PACKAGE_strongswan-mod-aes=y
+CONFIG_PACKAGE_strongswan-mod-attr=y
+CONFIG_PACKAGE_strongswan-mod-curve25519=y
+CONFIG_PACKAGE_strongswan-mod-gcm=y
+CONFIG_PACKAGE_strongswan-mod-gmp=y
+CONFIG_PACKAGE_strongswan-mod-hmac=y
+CONFIG_PACKAGE_strongswan-mod-kdf=y
+CONFIG_PACKAGE_strongswan-mod-kernel-netlink=y
+CONFIG_PACKAGE_strongswan-mod-pem=y
+CONFIG_PACKAGE_strongswan-mod-pubkey=y
+CONFIG_PACKAGE_strongswan-mod-random=y
+CONFIG_PACKAGE_strongswan-mod-sha1=y
+CONFIG_PACKAGE_strongswan-mod-sha2=y
+CONFIG_PACKAGE_strongswan-mod-socket-default=y
+CONFIG_PACKAGE_strongswan-mod-vici=y
+CONFIG_PACKAGE_strongswan-mod-x509=y
+
+# --- Router Utilities & USB 3.0 Storage ---
+CONFIG_PACKAGE_kmod-zram=y
+CONFIG_PACKAGE_zram-swap=y
+CONFIG_PACKAGE_kmod-fs-exfat=y
+CONFIG_PACKAGE_kmod-fs-ntfs3=y
+CONFIG_PACKAGE_kmod-fs-vfat=y
+CONFIG_PACKAGE_kmod-fs-ksmbd=y
+CONFIG_PACKAGE_ksmbd-server=y
+CONFIG_PACKAGE_miniupnpd-nftables=y
+CONFIG_PACKAGE_ddns-scripts=y
+CONFIG_PACKAGE_ddns-scripts-alidns=y
+CONFIG_PACKAGE_ddns-scripts-cloudflare=y
+CONFIG_PACKAGE_ddns-scripts-dnspod=y
+CONFIG_PACKAGE_ddns-scripts-services=y
+CONFIG_PACKAGE_openssh-sftp-server=y
+CONFIG_PACKAGE_htop=y
+CONFIG_PACKAGE_iperf3=y
+CONFIG_PACKAGE_tcpdump=y
+
+# --- Strictly Zero LuCI, Zero Wi-Fi 7 mt7996 & Zero ZTE-Only ONT/PON/FTTR Packages ---
+# CONFIG_PACKAGE_luci is not set
+# CONFIG_PACKAGE_luci-light is not set
+# CONFIG_PACKAGE_luci-base is not set
+# CONFIG_PACKAGE_luci-ssl-openssl is not set
+# CONFIG_PACKAGE_luci-theme-bootstrap is not set
+# CONFIG_PACKAGE_luci-theme-argon is not set
+# CONFIG_PACKAGE_luci-theme-zwrt is not set
+# CONFIG_PACKAGE_kmod-mt7996e is not set
+# CONFIG_PACKAGE_kmod-mt7996-firmware is not set
+# CONFIG_PACKAGE_zte-pon-core is not set
+# CONFIG_PACKAGE_zte-pon-tools is not set
+# CONFIG_PACKAGE_zte-pon-runtime is not set
+# CONFIG_PACKAGE_zte-fttrd is not set
+# CONFIG_PACKAGE_zte-miniolt is not set
+# CONFIG_PACKAGE_zte-fwslot is not set
+# CONFIG_PACKAGE_zte-wlan-caldata is not set
+# CONFIG_PACKAGE_kmod-zte-npu is not set
+# CONFIG_PACKAGE_kmod-zte-fnoffload is not set
+# CONFIG_PACKAGE_kmod-zte-zx279201 is not set

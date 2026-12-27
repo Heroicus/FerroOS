@@ -1,0 +1,11 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+
+# Restored module arguments must be ready before boot runs kmodloader.
+zte_mru_preload() {
+	[ -x /usr/sbin/ferro-migrate ] && [ -f /tmp/zwrt-config-restored ] || return 0
+	[ "$(cat /tmp/zwrt-config-restored 2>/dev/null)" = ok ] || return 0
+	/usr/sbin/ferro-migrate preinit-mru
+}
+
+boot_hook_add preinit_main zte_mru_preload

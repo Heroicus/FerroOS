@@ -1,0 +1,9 @@
+#!/bin/sh /etc/rc.common
+# SPDX-License-Identifier: GPL-2.0-only
+# Headless G100 fixed-rail 1200 MHz capped CPUFreq service (owned by ferro-base-defaults).
+START=20
+
+start() {
+	[ -x /usr/sbin/ferro-ops ] || return 1
+	/usr/sbin/ferro-ops cpufreq-apply
+}

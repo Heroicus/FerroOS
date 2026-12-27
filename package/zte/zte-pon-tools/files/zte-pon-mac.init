@@ -1,0 +1,19 @@
+#!/bin/sh /etc/rc.common
+# SPDX-License-Identifier: GPL-2.0-only
+
+START=15
+
+boot() {
+	start
+}
+
+start() {
+	[ -x /usr/sbin/zte-ponctl ] || return 0
+	local out
+	if out="$(/usr/sbin/zte-ponctl apply-mac --sync-board 2>&1)"; then
+		[ -n "$out" ] && logger -t zte-pon-mac "Applied port addresses"
+	else
+		logger -t zte-pon-mac -p daemon.warn "Unable to apply port addresses"
+	fi
+	return 0
+}

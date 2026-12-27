@@ -1,0 +1,168 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# ==============================================================================
+# FerroOS 6.1.2 — Universal x86_64 Edition (OpenWrt 25.12.6 / Linux 6.12)
+# Targets: Intel N100 / N150 / N305 Mini PCs, Soft-Routers, PVE / ESXi / QEMU VMs
+# Features: Combined UEFI GPT + Legacy BIOS SquashFS, AES-NI IPsec, Linux
+#           nf_flowtable offload, Pure FerroOS Cockpit (Zero LuCI)
+# ==============================================================================
+
+# --- Target & Combined EFI + BIOS SquashFS Images ---
+CONFIG_TARGET_x86=y
+CONFIG_TARGET_x86_64=y
+CONFIG_TARGET_x86_64_DEVICE_generic=y
+CONFIG_TARGET_ROOTFS_SQUASHFS=y
+CONFIG_TARGET_IMAGES_GZIP=y
+CONFIG_GRUB_IMAGES=y
+CONFIG_GRUB_EFI_IMAGES=y
+CONFIG_GRUB_CONSOLE=y
+CONFIG_GRUB_BAUDRATE=115200
+CONFIG_GRUB_TIMEOUT="3"
+CONFIG_GRUB_TITLE="FerroOS 6.1.2 (x86_64)"
+CONFIG_TARGET_KERNEL_PARTSIZE=32
+CONFIG_TARGET_ROOTFS_PARTSIZE=256
+
+# --- Common x86_64 NIC Drivers (Mini PCs, Soft-Routers, PVE / ESXi / QEMU) ---
+# Note: VirtIO (`CONFIG_VIRTIO_NET=y`, `CONFIG_VIRTIO_BLK=y`, `CONFIG_VIRTIO_SCSI=y`),
+# Intel AES-NI (`CONFIG_CRYPTO_AES_NI_INTEL=y`), and CoreTemp (`CONFIG_SENSORS_CORETEMP=y`)
+# are built directly into the OpenWrt 25.12 x86/64 Linux 6.12 kernel.
+CONFIG_PACKAGE_kmod-igc=y
+CONFIG_PACKAGE_kmod-igb=y
+CONFIG_PACKAGE_kmod-e1000e=y
+CONFIG_PACKAGE_kmod-e1000=y
+CONFIG_PACKAGE_kmod-ixgbe=y
+CONFIG_PACKAGE_kmod-r8169=y
+CONFIG_PACKAGE_kmod-vmxnet3=y
+CONFIG_PACKAGE_kmod-bnx2=y
+CONFIG_PACKAGE_kmod-tg3=y
+CONFIG_PACKAGE_kmod-dwmac-intel=y
+CONFIG_PACKAGE_kmod-amd-xgbe=y
+CONFIG_PACKAGE_kmod-amazon-ena=y
+CONFIG_PACKAGE_kmod-usb-net=y
+CONFIG_PACKAGE_kmod-usb-net-rtl8152=y
+CONFIG_PACKAGE_kmod-usb-net-asix-ax88179=y
+
+# --- Offload, AES-NI Crypto, Proxy TPROXY/TUN, SQM & Thermal Telemetry ---
+CONFIG_PACKAGE_kmod-nf-flow=y
+CONFIG_PACKAGE_kmod-nft-offload=y
+CONFIG_PACKAGE_kmod-nf-socket=y
+CONFIG_PACKAGE_kmod-nf-tproxy=y
+CONFIG_PACKAGE_kmod-nft-socket=y
+CONFIG_PACKAGE_kmod-nft-tproxy=y
+CONFIG_PACKAGE_kmod-nft-connlimit=y
+CONFIG_PACKAGE_kmod-tun=y
+CONFIG_PACKAGE_kmod-macvlan=y
+CONFIG_PACKAGE_kmod-tcp-bbr=y
+CONFIG_PACKAGE_kmod-inet-diag=y
+CONFIG_KERNEL_INET_DIAG=y
+CONFIG_PACKAGE_kmod-sched-cake=y
+CONFIG_PACKAGE_kmod-ifb=y
+CONFIG_PACKAGE_kmod-crypto-gcm=y
+CONFIG_PACKAGE_kmod-crypto-sha256=y
+CONFIG_PACKAGE_kmod-crypto-sha512=y
+CONFIG_PACKAGE_kmod-crypto-blake2b=y
+CONFIG_PACKAGE_kmod-crypto-xxhash=y
+CONFIG_PACKAGE_kmod-hwmon-coretemp=y
+CONFIG_PACKAGE_kmod-hwmon-it87=y
+CONFIG_PACKAGE_kmod-hwmon-nct6775=y
+CONFIG_PACKAGE_kmod-thermal=y
+
+# --- Memory (zRAM LZ4/ZSTD) & Storage / NAS Filesystems ---
+CONFIG_KERNEL_ZRAM_BACKEND_LZ4=y
+CONFIG_KERNEL_ZRAM_BACKEND_ZSTD=y
+CONFIG_KERNEL_ZRAM_DEF_COMP_LZ4=y
+CONFIG_PACKAGE_kmod-zram=y
+CONFIG_PACKAGE_zram-swap=y
+CONFIG_PACKAGE_kmod-fs-ext4=y
+CONFIG_PACKAGE_kmod-fs-vfat=y
+CONFIG_PACKAGE_kmod-fs-exfat=y
+CONFIG_PACKAGE_kmod-fs-ntfs3=y
+CONFIG_PACKAGE_kmod-fs-cifs=y
+CONFIG_PACKAGE_kmod-fs-ksmbd=y
+CONFIG_PACKAGE_kmod-usb-storage-extras=y
+CONFIG_PACKAGE_ksmbd-server=y
+CONFIG_PACKAGE_cifsmount=y
+CONFIG_PACKAGE_ntfs3-mount=y
+CONFIG_PACKAGE_exfat-mkfs=y
+CONFIG_PACKAGE_lsblk=y
+CONFIG_PACKAGE_parted=y
+CONFIG_PACKAGE_smartmontools=y
+CONFIG_PACKAGE_ethtool-full=y
+CONFIG_PACKAGE_pciutils=y
+
+# --- Pure FerroOS 6.1.2 Control Plane & Web Workbench (Zero LuCI) ---
+# `zte-core` provides the unified Rust multi-call binary (`ferro-apid`, `ferro-migrate`,
+# `ferro-upgrade`, `ferro-pkg-restore`, `ferro-ipsec`, `ferro-ops`, `zte-ota`).
+CONFIG_PACKAGE_zte-core=y
+CONFIG_PACKAGE_ferro-web=y
+CONFIG_PACKAGE_ferro-ipsec-gw=y
+CONFIG_PACKAGE_uhttpd=y
+CONFIG_PACKAGE_openssl-util=y
+CONFIG_PACKAGE_libustream-openssl=y
+CONFIG_PACKAGE_curl=y
+CONFIG_PACKAGE_ca-bundle=y
+CONFIG_PACKAGE_usign=y
+CONFIG_PACKAGE_jq=y
+CONFIG_PACKAGE_ttyd=y
+CONFIG_PACKAGE_miniupnpd-nftables=y
+CONFIG_PACKAGE_ddns-scripts=y
+CONFIG_PACKAGE_ddns-scripts-alidns=y
+CONFIG_PACKAGE_ddns-scripts-cloudflare=y
+CONFIG_PACKAGE_ddns-scripts-dnspod=y
+CONFIG_PACKAGE_ddns-scripts-dnspod-v3=y
+CONFIG_PACKAGE_ddns-scripts-services=y
+CONFIG_PACKAGE_etherwake=y
+CONFIG_PACKAGE_bash=y
+CONFIG_PACKAGE_tar=y
+CONFIG_PACKAGE_xz=y
+
+# --- strongSwan IKEv2 / XFRM Stack (for ferro-ipsec-gw + AES-NI) ---
+CONFIG_PACKAGE_strongswan=y
+CONFIG_PACKAGE_strongswan-charon=y
+CONFIG_PACKAGE_strongswan-swanctl=y
+CONFIG_PACKAGE_strongswan-mod-aes=y
+CONFIG_PACKAGE_strongswan-mod-attr=y
+CONFIG_PACKAGE_strongswan-mod-curve25519=y
+CONFIG_PACKAGE_strongswan-mod-gcm=y
+CONFIG_PACKAGE_strongswan-mod-gmp=y
+CONFIG_PACKAGE_strongswan-mod-hmac=y
+CONFIG_PACKAGE_strongswan-mod-kdf=y
+CONFIG_PACKAGE_strongswan-mod-kernel-netlink=y
+CONFIG_PACKAGE_strongswan-mod-pem=y
+CONFIG_PACKAGE_strongswan-mod-pubkey=y
+CONFIG_PACKAGE_strongswan-mod-random=y
+CONFIG_PACKAGE_strongswan-mod-sha1=y
+CONFIG_PACKAGE_strongswan-mod-sha2=y
+CONFIG_PACKAGE_strongswan-mod-socket-default=y
+CONFIG_PACKAGE_strongswan-mod-vici=y
+CONFIG_PACKAGE_strongswan-mod-x509=y
+CONFIG_PACKAGE_xfrm=y
+CONFIG_PACKAGE_kmod-ipsec=y
+CONFIG_PACKAGE_kmod-ipsec4=y
+CONFIG_PACKAGE_kmod-ipsec6=y
+CONFIG_PACKAGE_kmod-nft-xfrm=y
+CONFIG_PACKAGE_nftables-json=y
+CONFIG_PACKAGE_ip-full=y
+
+# --- Explicitly Disable LuCI & ZTE-Only ONT/Wi-Fi Packages ---
+# CONFIG_PACKAGE_luci is not set
+# CONFIG_PACKAGE_luci-light is not set
+# CONFIG_PACKAGE_luci-base is not set
+# CONFIG_PACKAGE_luci-ssl-openssl is not set
+# CONFIG_PACKAGE_luci-theme-bootstrap is not set
+# CONFIG_PACKAGE_istoreos-files is not set
+# CONFIG_PACKAGE_zte-pon-core is not set
+# CONFIG_PACKAGE_zte-pon-tools is not set
+# CONFIG_PACKAGE_zte-fttrd is not set
+# CONFIG_PACKAGE_zte-miniolt is not set
+# CONFIG_PACKAGE_zte-wlan-caldata is not set
+# CONFIG_PACKAGE_zx-sec-ctl is not set
+
+# --- FerroOS 6.1.2 Release Version Metadata ---
+CONFIG_IMAGEOPT=y
+CONFIG_VERSIONOPT=y
+CONFIG_VERSION_DIST="FerroOS"
+CONFIG_VERSION_CODE="FerroOS-6.1.2"
+CONFIG_VERSION_HOME_URL="https://github.com/Heroicus/ZWRT-G100S-17N3"
+CONFIG_VERSION_BUG_URL="https://github.com/Heroicus/ZWRT-G100S-17N3/issues"
+# CONFIG_VERSION_FILENAMES is not set
+# CONFIG_VERSION_CODE_FILENAMES is not set

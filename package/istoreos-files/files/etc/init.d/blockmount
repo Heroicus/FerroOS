@@ -1,0 +1,27 @@
+#!/bin/sh /etc/rc.common
+# SPDX-License-Identifier: GPL-2.0-only
+
+START=11
+USE_PROCD=1
+
+auto_mount() {
+	[ -x /usr/sbin/ferro-ops ] && /usr/sbin/ferro-ops blockmount
+	return 0
+}
+
+boot() {
+	auto_mount
+	start "$@"
+}
+
+service_triggers() {
+	procd_add_reload_trigger "fstab"
+}
+
+reload_service() {
+	auto_mount
+}
+
+start_service() {
+	return 0
+}

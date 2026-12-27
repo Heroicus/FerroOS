@@ -1,0 +1,168 @@
+{
+  "schema_version": 1,
+  "board_family": "tianyi-tyfza1",
+  "vendor": "Tianyi (China Telecom)",
+  "model": "Tianyi TYFZA1 2.5G (RTL9617C)",
+  "soc": {
+    "name": "Realtek RTL9617C",
+    "codename": "Taurus",
+    "soc_family": "realtek_taurus",
+    "arch": "aarch64",
+    "rust_target": "aarch64-unknown-linux-musl",
+    "cpu": "4x ARM Cortex-A55",
+    "cpu_cores": 4,
+    "cpu_opp_mhz": [400, 500, 600, 700, 800, 1000, 1050, 1100, 1150, 1200],
+    "cpu_stock_mhz": 1000,
+    "cpu_opp_max_mhz": 1200,
+    "cpu_rail_fixed_mv": 920,
+    "thermal_hot_c": 105,
+    "thermal_critical_c": 120,
+    "npu_backend": "rtl9617c_pe",
+    "pe_coprocessors": "2x 800 MHz Taroko RX5281 (MIPS-I, open-source clang/lld firmware)",
+    "crypto_backend": "armv8_ce"
+  },
+  "memory": {
+    "ram_total_mib": 512,
+    "ram_type": "DDR3",
+    "dts_reg": "0x0 0x20000000",
+    "reserved_memory": [
+      { "name": "lan-deepq", "base": "0x0c000000", "size": "0x01500000", "no_map": true },
+      { "name": "tz-smc", "base": "0x0eeff000", "size": "0x00001000", "no_map": true },
+      { "name": "ramoops", "base": "0x0ff80000", "size": "0x00040000", "no_map": false },
+      { "name": "tz", "base": "0x0ffc0000", "size": "0x00040000", "no_map": true },
+      { "name": "pe-atu-shadow", "regions": 6, "total_bytes": "0x00420000", "no_map": true }
+    ]
+  },
+  "flash": {
+    "type": "SPI-NAND",
+    "total_mib": 256,
+    "erasesize_bytes": 131072,
+    "pagesize_bytes": 2048,
+    "topology": "fitblk_single_ubi",
+    "compat_version": "1.0",
+    "supports_automatic_slot_rollback": false,
+    "uboot_itb_hard_limit_bytes": 50331648,
+    "uboot_kernel_image_limit_bytes": 16777216,
+    "uboot_loadaddr": "0x08000000",
+    "uboot_unzip_src": "0x05000000",
+    "partitions": [
+      { "mtd": "mtd0", "label": "boot", "offset": "0x000000", "size": "0x200000", "read_only": true, "notes": "Dual FIP slots: Slot0 0x040000..0x0fffff, Slot1 0x100000..0x1bffff" },
+      { "mtd": "mtd1", "label": "env", "offset": "0x280000", "size": "0x040000", "read_only": true },
+      { "mtd": "mtd2", "label": "env2", "offset": "0x2c0000", "size": "0x040000", "read_only": true },
+      { "mtd": "mtd3", "label": "static_conf", "offset": "0x300000", "size": "0x040000", "read_only": true },
+      { "mtd": "mtd4", "label": "ubi_device", "offset": "0x340000", "size": "0x0f5c0000", "ubi": true, "volumes": ["fit", "factory (8 MiB static)", "rootfs_data (dynamic UBIFS)"] }
+    ],
+    "factory_volume_bytes": 8388608,
+    "factory_nvmem_cells": {
+      "base_mac": "0x1000+0x6",
+      "mac_count": "0x1006+0x4",
+      "epon_mac": "0x1010+0x6",
+      "pon_sn": "0x1020+0x10",
+      "device_sn": "0x1030+0x20",
+      "pon_vendor_id": "0x1050+0x10",
+      "oam_model": "0x1060+0x10",
+      "equipment_id": "0x1070+0x20",
+      "hardware_version": "0x1090+0x20",
+      "software_version": "0x10b0+0x20",
+      "omcc_version": "0x10d0+0x10",
+      "wifi_cal_radio0_5g": "0x2000+0x1000",
+      "wifi_cal_radio1_2g": "0x3000+0x1000",
+      "bosa_calibration": "0x4000+0x400",
+      "bosa_olt_calibration": "0x4800+0x400",
+      "fpga_ciphertext": "0x4c00+0x80",
+      "fpga_image": "0x10000+0x7e0000"
+    }
+  },
+  "optical_pon": {
+    "interface": "pon0",
+    "bosa_i2c_addr": "0x51",
+    "supported_modes": ["10g_epon_asym", "xg_pon"],
+    "supports_gpon": false,
+    "physical_laser_warning": "TYFZA1 uses a 10G asymmetric BOSA that physically supports 10G-EPON (asym) and XG-PON ONLY. Legacy GPON lines are NOT supported (use Tianyi TYFCA1 / RTL9607DM or VSOL HG325AX30 for GPON)."
+  },
+  "wireless": {
+    "driver": "rtw89",
+    "standard": "Wi-Fi 6 AX3000",
+    "offload": "rtl9617c-wfo (PE0 RX uplink + PE1 TX downlink, source-built)",
+    "radios": [
+      { "band": "5G", "pci_id": "10ec:c852", "chip": "RTL8852CE", "pcie": "pcie0", "irq_affinity": 1, "rfe_type": 54, "ap_firmware": true },
+      { "band": "2.4G", "pci_id": "10ec:0192", "chip": "RTL8192XBE", "pcie": "pcie1", "irq_affinity": 2, "rfe_type": 54 }
+    ]
+  },
+  "peripherals": {
+    "usb": "1x USB 3.0 (VBUS gpio_bank3 4 active-high)",
+    "fxs": "PEF31001 native ARM64 SPI+PCM (reset gpio_bank3 2 active-low, zero MIPS PE usage)",
+    "reset_button_gpio": "gpio_bank0 8 (GPIO 8, active-low)",
+    "hwrev_strap_gpios": "GPIO113:111 (raw 110 / 0x6 selects ASIC; all other values select FPGA)"
+  },
+  "variants": [
+    {
+      "profile": "tianyi_tyfza1_2p5g",
+      "compatible": "tianyi,tyfza1-2p5g",
+      "aliases": ["chinatelecom,tyfza1-2p5g", "tianyi,tyfza1"],
+      "dts": "dts/rtl9617c-tianyi-tyfza1-2p5g.dts",
+      "fttr_olt_hardware": "Pango Cane 2.5G FTTR FPGA (SPI bitstream + MDIO 0x0f, port@6 fttr0 2500base-x)",
+      "factory_model": "tianyi-tyfza1-2p5g",
+      "ports": [
+        { "ifname": "pon0", "label": "10G-EPON / XG-PON", "max_speed_mbps": 10000 },
+        { "ifname": "lan1", "label": "LAN1 (2.5G RTL8221B PHY@7 SerDes P4)", "max_speed_mbps": 2500 },
+        { "ifname": "lan2", "label": "LAN2 (1G PHY@3)", "max_speed_mbps": 1000 },
+        { "ifname": "lan3", "label": "LAN3 (1G PHY@2)", "max_speed_mbps": 1000 },
+        { "ifname": "lan4", "label": "LAN4 (1G PHY@1)", "max_speed_mbps": 1000 },
+        { "ifname": "fttr0", "label": "FTTR OLT (2.5G SerDes P6)", "max_speed_mbps": 2500 }
+      ],
+      "uboot_recovery_ports": ["lan2", "lan3", "lan4"],
+      "notes": "Requires squashfs-tools-unsquashfs (sqfscat) for local FPGA top.bin extraction; never cross-flash ASIC image."
+    },
+    {
+      "profile": "tianyi_tyfza1_2p5g_asic",
+      "compatible": "tianyi,tyfza1-2p5g-asic",
+      "aliases": ["chinatelecom,tyfza1-2p5g-asic"],
+      "dts": "dts/rtl9617c-tianyi-tyfza1-2p5g-asic.dts",
+      "fttr_olt_hardware": "UMM1001M hardwired 2.5G FTTR OLT ASIC (MDIO-only 0x0f, no SPI bitstream; GPIO_006/007 used by LED_USB1/LED_USB0)",
+      "factory_model": "tianyi-tyfza1-2p5g-asic",
+      "ports": [
+        { "ifname": "pon0", "label": "10G-EPON / XG-PON", "max_speed_mbps": 10000 },
+        { "ifname": "lan1", "label": "LAN1 (2.5G RTL8221B PHY@7 SerDes P4)", "max_speed_mbps": 2500 },
+        { "ifname": "lan2", "label": "LAN2 (1G PHY@3)", "max_speed_mbps": 1000 },
+        { "ifname": "lan3", "label": "LAN3 (1G PHY@2)", "max_speed_mbps": 1000 },
+        { "ifname": "lan4", "label": "LAN4 (1G PHY@1)", "max_speed_mbps": 1000 },
+        { "ifname": "fttr0", "label": "FTTR OLT (2.5G SerDes P6)", "max_speed_mbps": 2500 }
+      ],
+      "uboot_recovery_ports": ["lan2", "lan3", "lan4"],
+      "notes": "V1.0.5+ ASIC PCB reverses EPHY0..3 LEDs (lan1=LED_EPHY3..lan4=LED_EPHY0) and uses GPIO_006/007 for USB LEDs; never cross-flash FPGA image."
+    }
+  ],
+  "migration_bl_fingerprints": {
+    "supported": [
+      {
+        "batch": "TYFZA1 V1.0.4",
+        "bl2_sha256": "b04b7abaad152f5708d8aff216a0765b5bef4f726beeda1c5f199376c8434934",
+        "bl31_sha256": "1f6444e2244fd19af655132aaaa1758a81798dd5c851fbe46e85567f915c7db9",
+        "bl33_budget_bytes": 466854
+      },
+      {
+        "batch": "TYFZA1 V1.0.5",
+        "bl2_sha256": "affb2547abd073c1474e6eb01e7ab9831565e98a384b8b9f9221b29f4a32a237",
+        "bl31_sha256": "9ff891ae6a4ad59c48cc3a5e582f916b777a48a8d5a59e3f22b8b21567b2b905",
+        "bl33_budget_bytes": 474550
+      }
+    ],
+    "rejected_legacy": [
+      {
+        "batch": "TYFZA1 V1.0.3",
+        "bl31_banner": "BL31 v1.5 (Built: Feb 22 2023, g6ebaf080d)",
+        "reason": "Defective stock BL2/BL31 rejected by rtl9617c-migration-tools; must upgrade full boot partition with newer BL2/BL31 first."
+      }
+    ]
+  },
+  "upstream_sources": {
+    "dts_crysister": "https://github.com/crysister/rtl9617c-immortalwrt/tree/master/target/linux/taurus/dts",
+    "dts_openonu": "https://github.com/OpenONU/OpenONU/tree/main/target/linux/rtl9617c/dts",
+    "packages": "https://github.com/crysister/rtl9617c-packages",
+    "fttr": "https://github.com/crysister/openwrt-fttr",
+    "migration_tools": "https://github.com/lyq1996/rtl9617c-migration-tools",
+    "uboot": "https://github.com/lyq1996/rtl9617c-uboot",
+    "factory": "https://github.com/lyq1996/rtl9617c-factory"
+  }
+}

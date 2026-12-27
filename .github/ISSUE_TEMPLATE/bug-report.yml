@@ -1,0 +1,119 @@
+name: "🐛 Bug Report / 反馈缺陷"
+description: "Report a reproducible bug in FerroOS firmware, Rust control plane, Web UI, or OTA / 反馈可复现的固件、控制面、前端或升级问题"
+title: "[Bug] [<Board>] [v6.x.x] "
+labels:
+  - "bug"
+  - "triage"
+body:
+  - type: markdown
+    attributes:
+      value: |
+        ### ⚠️ MANDATORY PRIVACY & REDACTION WARNING / 严禁泄露隐私信息
+        **NEVER post any of the following in GitHub issues, screenshots, or logs:**
+        - ❌ Optical ONT **SN** (`ZTEG...` / `HWTC...`), **LOID**, **GPON/EPON password**
+        - ❌ Broadband **PPPoE username/password**, router admin password, Wi-Fi PSK
+        - ❌ Private keys (**SSH**, **IPsec/strongSwan**, **WireGuard**, **`usign`**), **DDNS / proxy tokens**
+        - ❌ Real **WAN/LAN MAC addresses**, real **public IPv4/IPv6** or **VPS IPs**
+
+        > **请务必打码删除 SN、LOID、宽带账密、管理员密码、各类私钥/Token、真实 MAC 与公网/VPS IP！** 含敏感信息的 Issue 将被立即隐藏或关闭。
+
+  - type: dropdown
+    id: board
+    attributes:
+      label: "Hardware Platform & Board Model / 设备平台与型号"
+      description: "Select your exact device (run `cat /tmp/sysinfo/board_name` over SSH if unsure)."
+      options:
+        - "ZTE G100S-17N3 (ZX279133 512M / Unified 17N3)"
+        - "ZTE G100P-17N6 (ZX279133 512M)"
+        - "ZTE G100P-17N3-256M (Legacy 256M)"
+        - "ZTE G7715V5 (ZX279133 QCN9224 Wi-Fi 7)"
+        - "ZTE F7015TV3 (ZX279133 2.5G Wired)"
+        - "ZTE G7615 / G7615A (ZX279132 Syzygy Dual-UBI)"
+        - "Realtek Taurus — Tianyi TYFZA1 2.5G (RTL9617C)"
+        - "Realtek Taurus — Youhua PT1500 / PT1570 (RTL9617C)"
+        - "Realtek Taurus — Tianyi TYFCA1 2.5G (RTL9607DM GPON)"
+        - "MediaTek Filogic — Banana Pi BPI-R4 (MT7988A)"
+        - "MediaTek Filogic — GL.iNet GL-MT6000 / Redmi AX6000 (MT7986A)"
+        - "MediaTek Filogic — ASUS ZenWiFi BT8 / GL-MT3600BE (Wi-Fi 7)"
+        - "Rockchip — FriendlyElec NanoPi R6S / R6C / R5S"
+        - "Universal x86_64 (Mini PC / PVE / ESXi / QEMU)"
+        - "Other (specify below)"
+    validations:
+      required: true
+
+  - type: input
+    id: version
+    attributes:
+      label: "FerroOS Version & Build ID / 固件版本与构建号"
+      description: "Output of `cat /etc/zwrt_version /etc/zwrt_sequence /etc/zwrt_build`."
+      placeholder: "e.g. 6.1.2 / seq 612 / r0-512fc856"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: component
+    attributes:
+      label: "Affected Component / 问题所属模块"
+      options:
+        - "Web UI (ferro-web)"
+        - "Control Plane API (ferro-apid / zte-core)"
+        - "OTA & Sysupgrade (zte-ota / ferro-upgrade)"
+        - "IPsec Gateway & Failover (ferro-ipsec-gw)"
+        - "NPU / Flow Offload / SQM / ZCAM / PE / WED"
+        - "Wi-Fi 6 / Wi-Fi 7 / MLO / Roaming / ZMesh"
+        - "Optical PON / FTTR / Mini-OLT"
+        - "WAN / PPPoE / DNS / IPTV / Proxy"
+        - "Build System / Defconfig / CI"
+    validations:
+      required: true
+
+  - type: textarea
+    id: repro
+    attributes:
+      label: "Steps to Reproduce / 复现步骤"
+      description: "Describe exact steps to trigger the issue (mention whether fresh flash or keep-config upgrade)."
+      placeholder: |
+        1. Flash FerroOS v6.1.2 (keep-config from v6.1.1)
+        2. Navigate to ...
+        3. Click / run ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected_actual
+    attributes:
+      label: "Expected vs Actual Behavior / 预期行为与实际现象"
+      description: "Explain what you expected to happen and what actually happened."
+      placeholder: |
+        **Expected:** ...
+        **Actual:** ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: diagnostics
+    attributes:
+      label: "Redacted Diagnostic Output / 脱敏诊断输出"
+      description: "Run the safe snippet below via SSH, DOUBLE-CHECK redaction (NO SN, NO LOID, NO passwords, NO real MACs, NO public/VPS IPs!), then paste here."
+      render: shell
+      placeholder: |
+        # Safe diagnostic collection (still review output before pasting!):
+        cat /tmp/sysinfo/board_name /etc/zwrt_version /etc/zwrt_build 2>/dev/null
+        uname -a
+        grep -E "MemTotal|MemAvailable|Slab" /proc/meminfo
+        zte-ota status 2>/dev/null | head -c 1000
+        logread | grep -iE "\.(err|crit|warn)|panic|oops|fail" | tail -n 40
+    validations:
+      required: false
+
+  - type: checkboxes
+    id: redaction_confirm
+    attributes:
+      label: "Mandatory Security & Pre-Check Confirmation / 必选安全与自检确认"
+      options:
+        - label: "🔒 I have REDACTED all SNs, LOIDs, passwords, keys, tokens, real MACs, and public/VPS IPs from all text and screenshots. / 我已彻底脱敏，确认不含任何 SN、LOID、密码、密钥、Token、真实 MAC 及公网/VPS IP。"
+          required: true
+        - label: "I checked the FAQ & latest release and confirmed I did not cross-flash another board or upload a RAM `-transit.itb` / `-recovery.itb` into Web OTA. / 已排查 FAQ 与最新版，未跨板混刷或误传内存过渡/恢复镜像。"
+          required: true
+        - label: "I searched existing open & closed Issues to avoid duplicates. / 已搜索确认无重复 Issue。"
+          required: true

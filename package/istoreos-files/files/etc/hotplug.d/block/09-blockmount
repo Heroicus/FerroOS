@@ -1,0 +1,2 @@
+# SPDX-License-Identifier: GPL-2.0-only
+[ "${ACTION:-}" = "add" ] && [ -x /usr/sbin/ferro-ops ] && exec /usr/sbin/ferro-ops blockmount

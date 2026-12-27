@@ -1,0 +1,156 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# ==============================================================================
+# FerroOS 6.1.2 — FriendlyElec NanoPi R5S (RK3568) Pure FerroOS Defconfig
+# Target: OpenWrt 25.12.6 (rockchip/armv8, Linux 6.12, APK, aarch64_generic)
+# Hardware: Rockchip RK3568B2 (4-Core Cortex-A55 @ 2.0 GHz, ARMv8-CE AES/GHASH/SHA256),
+#           2/4 GiB LPDDR4X, 8/32 GiB eMMC + microSD + M.2 NVMe PCIe 3.0 x2,
+#           1G RTL8211F (`eth0` WAN) + Dual 2.5G RTL8125B (`eth1` LAN1, `eth2` LAN2),
+#           2x USB 3.0, Wired-Only (attach USB Wi-Fi dongle if needed).
+#
+# Built with: tools/multi-board/build-rockchip.sh --board nanopi-r5s
+# ==============================================================================
+
+# --- Target, Device Profile & SD/eMMC SquashFS Image ---
+CONFIG_TARGET_rockchip=y
+CONFIG_TARGET_rockchip_armv8=y
+CONFIG_TARGET_rockchip_armv8_DEVICE_friendlyarm_nanopi-r5s=y
+# CONFIG_ALL_KMODS is not set
+CONFIG_TARGET_ROOTFS_SQUASHFS=y
+CONFIG_TARGET_IMAGES_GZIP=y
+CONFIG_TARGET_KERNEL_PARTSIZE=32
+CONFIG_TARGET_ROOTFS_PARTSIZE=256
+
+# --- Board Ethernet, M.2 NVMe, USB3, Storage & Rockchip Boot/Partition Utilities ---
+# Note: GMAC RTL8211F (`CONFIG_STMMAC_ETH=y`, `CONFIG_REALTEK_PHY=y`),
+# ARMv8-CE (`CONFIG_CRYPTO_AES_ARM64_CE=y`, `CONFIG_CRYPTO_GHASH_ARM64_CE=y`),
+# and `CONFIG_ROCKCHIP_THERMAL=y` are built directly into OpenWrt 25.12 rockchip/armv8 Linux 6.12.
+CONFIG_PACKAGE_kmod-r8169=y
+CONFIG_PACKAGE_kmod-nvme=y
+CONFIG_PACKAGE_kmod-gpio-button-hotplug=y
+CONFIG_PACKAGE_kmod-usb3=y
+CONFIG_PACKAGE_kmod-usb-storage=y
+CONFIG_PACKAGE_kmod-usb-storage-extras=y
+CONFIG_PACKAGE_kmod-usb-net=y
+CONFIG_PACKAGE_kmod-usb-net-rtl8152=y
+CONFIG_PACKAGE_kmod-usb-net-asix-ax88179=y
+CONFIG_PACKAGE_uboot-envtools=y
+CONFIG_PACKAGE_partx-utils=y
+CONFIG_PACKAGE_e2fsprogs=y
+CONFIG_PACKAGE_mkf2fs=y
+CONFIG_PACKAGE_f2fsck=y
+CONFIG_PACKAGE_blkdiscard=y
+CONFIG_PACKAGE_block-mount=y
+CONFIG_PACKAGE_lsblk=y
+CONFIG_PACKAGE_parted=y
+CONFIG_PACKAGE_smartmontools=y
+CONFIG_PACKAGE_pciutils=y
+CONFIG_PACKAGE_ethtool-full=y
+CONFIG_PACKAGE_ip-full=y
+CONFIG_PACKAGE_nftables-json=y
+
+# --- Linux nf_flowtable Software Offload, SQM CAKE, BBR, TPROXY/TUN & ARMv8-CE Crypto ---
+CONFIG_PACKAGE_kmod-nf-flow=y
+CONFIG_PACKAGE_kmod-nft-offload=y
+CONFIG_PACKAGE_kmod-nft-xfrm=y
+CONFIG_PACKAGE_kmod-nft-tproxy=y
+CONFIG_PACKAGE_kmod-nft-socket=y
+CONFIG_PACKAGE_kmod-nft-connlimit=y
+CONFIG_PACKAGE_kmod-nf-tproxy=y
+CONFIG_PACKAGE_kmod-nf-socket=y
+CONFIG_PACKAGE_kmod-sched-cake=y
+CONFIG_PACKAGE_kmod-ifb=y
+CONFIG_PACKAGE_kmod-tun=y
+CONFIG_PACKAGE_kmod-macvlan=y
+CONFIG_PACKAGE_kmod-tcp-bbr=y
+CONFIG_PACKAGE_kmod-inet-diag=y
+CONFIG_PACKAGE_kmod-crypto-gcm=y
+CONFIG_PACKAGE_kmod-crypto-sha256=y
+CONFIG_PACKAGE_kmod-crypto-sha512=y
+CONFIG_PACKAGE_kmod-crypto-blake2b=y
+CONFIG_PACKAGE_kmod-crypto-xxhash=y
+
+# --- Memory (zRAM LZ4/ZSTD) & Storage / NAS Filesystems ---
+CONFIG_KERNEL_ZRAM_BACKEND_LZ4=y
+CONFIG_KERNEL_ZRAM_BACKEND_ZSTD=y
+CONFIG_KERNEL_ZRAM_DEF_COMP_LZ4=y
+CONFIG_PACKAGE_kmod-zram=y
+CONFIG_PACKAGE_zram-swap=y
+CONFIG_PACKAGE_kmod-fs-ext4=y
+CONFIG_PACKAGE_kmod-fs-vfat=y
+CONFIG_PACKAGE_kmod-fs-exfat=y
+CONFIG_PACKAGE_kmod-fs-ntfs3=y
+CONFIG_PACKAGE_kmod-fs-cifs=y
+CONFIG_PACKAGE_kmod-fs-ksmbd=y
+CONFIG_PACKAGE_ksmbd-server=y
+CONFIG_PACKAGE_cifsmount=y
+CONFIG_PACKAGE_exfat-mkfs=y
+
+# --- Pure FerroOS 6.1.2 Control Plane, Web UI, OTA & IPsec Gateway (Zero LuCI) ---
+# `zte-core` bundles `ferro-apid`, `ferro-migrate`, `ferro-upgrade`, `ferro-pkg-restore`,
+# `ferro-ipsec`, `ferro-ops`, and `zte-ota`.
+CONFIG_PACKAGE_zte-core=y
+CONFIG_PACKAGE_ferro-web=y
+CONFIG_PACKAGE_ferro-ipsec-gw=y
+CONFIG_PACKAGE_uhttpd=y
+# CONFIG_PACKAGE_uhttpd-mod-ubus is not set
+CONFIG_PACKAGE_openssl-util=y
+CONFIG_PACKAGE_libustream-openssl=y
+CONFIG_PACKAGE_curl=y
+CONFIG_PACKAGE_ca-bundle=y
+CONFIG_PACKAGE_usign=y
+CONFIG_PACKAGE_jq=y
+CONFIG_PACKAGE_ttyd=y
+CONFIG_PACKAGE_miniupnpd-nftables=y
+CONFIG_PACKAGE_ddns-scripts=y
+CONFIG_PACKAGE_ddns-scripts-alidns=y
+CONFIG_PACKAGE_ddns-scripts-cloudflare=y
+CONFIG_PACKAGE_ddns-scripts-dnspod=y
+CONFIG_PACKAGE_ddns-scripts-services=y
+CONFIG_PACKAGE_etherwake=y
+CONFIG_PACKAGE_openssh-sftp-server=y
+CONFIG_PACKAGE_htop=y
+CONFIG_PACKAGE_iperf3=y
+CONFIG_PACKAGE_tcpdump=y
+CONFIG_PACKAGE_bash=y
+CONFIG_PACKAGE_xz-utils=y
+
+# --- strongSwan IKEv2 / XFRM Split-Tunnel IPsec Stack (ARMv8-CE Accelerated) ---
+CONFIG_PACKAGE_xfrm=y
+CONFIG_PACKAGE_kmod-ipsec=y
+CONFIG_PACKAGE_kmod-ipsec4=y
+CONFIG_PACKAGE_kmod-ipsec6=y
+CONFIG_PACKAGE_strongswan=y
+CONFIG_PACKAGE_strongswan-charon=y
+CONFIG_PACKAGE_strongswan-swanctl=y
+CONFIG_PACKAGE_strongswan-mod-aes=y
+CONFIG_PACKAGE_strongswan-mod-attr=y
+CONFIG_PACKAGE_strongswan-mod-curve25519=y
+CONFIG_PACKAGE_strongswan-mod-gcm=y
+CONFIG_PACKAGE_strongswan-mod-gmp=y
+CONFIG_PACKAGE_strongswan-mod-hmac=y
+CONFIG_PACKAGE_strongswan-mod-kdf=y
+CONFIG_PACKAGE_strongswan-mod-kernel-netlink=y
+CONFIG_PACKAGE_strongswan-mod-pem=y
+CONFIG_PACKAGE_strongswan-mod-pubkey=y
+CONFIG_PACKAGE_strongswan-mod-random=y
+CONFIG_PACKAGE_strongswan-mod-sha1=y
+CONFIG_PACKAGE_strongswan-mod-sha2=y
+CONFIG_PACKAGE_strongswan-mod-socket-default=y
+CONFIG_PACKAGE_strongswan-mod-vici=y
+CONFIG_PACKAGE_strongswan-mod-x509=y
+
+# --- Strictly Zero LuCI, Zero ZTE-Only ONT/PON/FTTR, Wired-Only Default ---
+# CONFIG_PACKAGE_luci is not set
+# CONFIG_PACKAGE_luci-light is not set
+# CONFIG_PACKAGE_luci-base is not set
+# CONFIG_PACKAGE_luci-ssl-openssl is not set
+# CONFIG_PACKAGE_luci-theme-bootstrap is not set
+# CONFIG_PACKAGE_luci-theme-argon is not set
+# CONFIG_PACKAGE_luci-theme-zwrt is not set
+# CONFIG_PACKAGE_wpad-basic-mbedtls is not set
+# CONFIG_PACKAGE_wpad-openssl is not set
+# CONFIG_PACKAGE_zte-pon-core is not set
+# CONFIG_PACKAGE_zte-pon-tools is not set
+# CONFIG_PACKAGE_zte-pon-runtime is not set
+# CONFIG_PACKAGE_zte-fttrd is not set
+# CONFIG_PACKAGE_zte-miniolt is not set

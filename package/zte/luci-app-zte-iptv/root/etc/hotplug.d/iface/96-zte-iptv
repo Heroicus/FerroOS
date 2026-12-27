@@ -1,0 +1,4 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+[ "${ACTION:-}" = "ifup" -o "${ACTION:-}" = "ifdown" ] || exit 0
+case "${INTERFACE:-}" in zte_iptv_lan|zte_iptv_wan|zte_iptv_mcast) exec /usr/sbin/zte-iptv-ctl hook-iface ;; esac

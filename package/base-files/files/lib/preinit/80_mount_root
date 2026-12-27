@@ -1,0 +1,72 @@
+# Copyright (C) 2006 OpenWrt.org
+# Copyright (C) 2010 Vertical Communications
+
+# Rootfs mount options can be passed by declaring in the kernel
+# cmdline as much options as needed prefixed with "rootfs_mount_options."
+#
+# Example:
+# rootfs_mount_options.compress_algorithm=zstd rootfs_mount_options.noinline_data
+#
+compose_rootfs_mount_options() {
+	local mount_options
+	local cmdlinevar
+
+	for cmdlinevar in $(cat /proc/cmdline); do
+		if [ "$cmdlinevar" != "${cmdlinevar#rootfs_mount_options\.}" ]; then
+			append mount_options "${cmdlinevar#rootfs_mount_options\.}"
+		fi
+	done
+
+	echo $mount_options
+}
+
+# Delegate preinit config restore across ALL boards to /usr/sbin/ferro-upgrade:
+# - full gzip CRC+EOF + tar + manifest SHA-256 + security verification before any write
+# - native legacy v4.6.3-v5.0.3 lone-zero-block compatibility without GNU tar
+# - newline-safe, zero-glob ROM passwd/group/shadow merge
+# - writes both /tmp/zwrt-config-restored and persistent /overlay/.zwrt/config-restored.json
+# - redirects stderr to a private temp file to avoid nonblocking UART EAGAIN stalls
+restore_config_archive() {
+	local extra_flag="$1" archive="$2" log rc=0
+
+	if log="$(mktemp /tmp/zwrt-restore-tar.XXXXXX 2>/dev/null)"; then
+		if [ -n "$extra_flag" ]; then
+			/usr/sbin/ferro-upgrade unpack --mode preinit "$extra_flag" --target / "$archive" 2>"$log" || rc=$?
+		else
+			/usr/sbin/ferro-upgrade unpack --mode preinit --target / "$archive" 2>"$log" || rc=$?
+		fi
+		if [ "$rc" -eq 0 ]; then
+			rm -f "$log"
+		else
+			printf '配置解包失败：%s，退出码 %s，详情见 %s\n' "$archive" "$rc" "$log" >/dev/kmsg
+		fi
+	else
+		if [ -n "$extra_flag" ]; then
+			/usr/sbin/ferro-upgrade unpack --mode preinit "$extra_flag" --target / "$archive" || rc=$?
+		else
+			/usr/sbin/ferro-upgrade unpack --mode preinit --target / "$archive" || rc=$?
+		fi
+	fi
+	return "$rc"
+}
+
+do_mount_root() {
+	local restore_status=ok
+	mount_root start "$(compose_rootfs_mount_options)"
+	boot_run_hook preinit_mount_root
+	[ -f /sysupgrade.tgz -o -f /tmp/sysupgrade.tar ] && {
+		echo "- config restore -"
+		[ ! -f /sysupgrade.tgz ] || restore_config_archive "" /sysupgrade.tgz || restore_status=failed
+		[ ! -f /tmp/sysupgrade.tar ] || restore_config_archive "--uncompressed" /tmp/sysupgrade.tar || restore_status=failed
+		sync || restore_status=failed
+		if [ "$restore_status" != ok ]; then
+			printf 'failed\n' >/tmp/zwrt-config-restored
+			mkdir -p /overlay/.zwrt 2>/dev/null || true
+			printf '{"status":"failed","boot_id":"","archive_sha256":""}\n' >/overlay/.zwrt/config-restored.json 2>/dev/null || true
+			sync 2>/dev/null || true
+			echo "升级配置恢复失败，请检查备份并手动恢复。" >/dev/kmsg
+		fi
+	}
+}
+
+[ "$INITRAMFS" = "1" ] || boot_hook_add preinit_main do_mount_root

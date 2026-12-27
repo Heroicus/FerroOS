@@ -1,0 +1,115 @@
+Subject: [PATCH] net: zx279133: fix BSS encoding and wireless bridge SPA slots
+
+Adapted from fxfall/ZWRT: 235f0e08a6, 50503ae639.
+
+--- a/drivers/net/ethernet/zte/zx279133-main.c
++++ b/drivers/net/ethernet/zte/zx279133-main.c
+@@ -1481,12 +1481,17 @@
+ 		return NOTIFY_DONE;
+ 	if (event != NETDEV_UP && event != NETDEV_DOWN)
+ 		return NOTIFY_DONE;
+-	if (READ_ONCE(eth->tun_teardown) || !READ_ONCE(eth->tun_cfg.enabled))
++	if (READ_ONCE(eth->tun_teardown))
+ 		return NOTIFY_DONE;
+ 
+ 	mutex_lock(&eth->datapath_lock);
+-	if (!READ_ONCE(eth->tun_teardown) && eth->tun_cfg.enabled)
+-		(void)zx279133_tun_refresh_locked(eth, NULL, NULL);
++	if (!READ_ONCE(eth->tun_teardown)) {
++		if (eth->hardware_prepared &&
++		    zx279133_netdev_is_owned_port_or_bridge(eth, dev))
++			zx279133_program_spa_uc_macs(eth);
++		if (eth->tun_cfg.enabled)
++			(void)zx279133_tun_refresh_locked(eth, NULL, NULL);
++	}
+ 	mutex_unlock(&eth->datapath_lock);
+ 	return NOTIFY_DONE;
+ }
+--- a/drivers/net/ethernet/zte/zx279133-np.c
++++ b/drivers/net/ethernet/zte/zx279133-np.c
+@@ -1092,6 +1092,30 @@
+ 	rcu_read_unlock();
+ }
+ 
++/* Include routed APs and wireless-only bridges after wired L3 devices. */
++static void zx279133_spa_add_wifi_l3_macs(struct zx279133_eth *eth,
++					  u8 addrs[][ETH_ALEN],
++					  unsigned int *n, unsigned int max_n,
++					  const u8 *primary)
++{
++	struct net_device *dev;
++
++	rcu_read_lock();
++	for_each_netdev_rcu(&init_net, dev) {
++		bool is_wan = false;
++
++		if (*n >= max_n)
++			break;
++		if (zx279133_wifi_dev_vport(eth, dev, NULL, &is_wan) || is_wan ||
++		    zx279133_wifi_compute_is_wan(dev))
++			continue;
++		if (netdev_master_upper_dev_get_rcu(dev) ||
++		    zx279133_dev_terminates_l3_rcu(dev))
++			zx279133_spa_add_l3_macs(dev, addrs, n, max_n, primary);
++	}
++	rcu_read_unlock();
++}
++
+ static void zx279133_spa_add_dev_macs(struct net_device *ndev,
+ 				      u8 addrs[][ETH_ALEN], unsigned int *n,
+ 				      unsigned int max_n, const u8 *primary)
+@@ -1211,6 +1235,9 @@
+ 			zx279133_spa_add_l3_macs(
+ 				READ_ONCE(eth->phys_ports[i].ndev),
+ 				addrs, &n, max_slots, ndev->dev_addr);
++
++		zx279133_spa_add_wifi_l3_macs(eth, addrs, &n, max_slots,
++					      ndev->dev_addr);
+ 
+ 		zx279133_spa_add_dev_macs(pon, addrs, &n, max_slots,
+ 					  ndev->dev_addr);
+--- a/drivers/net/ethernet/zte/zx279133-wifi.c
++++ b/drivers/net/ethernet/zte/zx279133-wifi.c
+@@ -1393,8 +1393,10 @@
+ 	}
+ 
+ 	mutex_lock(&eth->datapath_lock);
+-	if (eth->hardware_prepared)
++	if (eth->hardware_prepared) {
+ 		zx279133_wifi_hw_reprogram_locked(eth);
++		zx279133_program_spa_uc_macs(eth);
++	}
+ 	mutex_unlock(&eth->datapath_lock);
+ 
+ 	if (eth->flow_offload)
+@@ -1466,6 +1468,12 @@
+ 			slot = &eth->wifi_slots[i];
+ 			break;
+ 		}
++	}
++
++	/* CHANGEUPPER can follow UNREGISTER; do not recreate a dying AP. */
++	if (!slot && dev->reg_state > NETREG_REGISTERED) {
++		mutex_unlock(&zx279133_wifi_reg_lock);
++		return -ENODEV;
+ 	}
+ 
+ 	if (slot && (slot->is_usb || (explicit_reg && slot->mld5_pinned))) {
+@@ -2437,7 +2445,7 @@
+  *   bytes[25..30] = 6B MAC reversed LSB-first ({mac[5]..mac[0]})
+  *   bytes[21..24] = r44 LE: dl_plcr_en[26] | dl_plcr_bucket[25:19] |
+  *                   wcid[18:8] | vport[7:2] (HW sets BIT(31)=1 on hit)
+- *   bytes[17..20] = r45 LE: tid_addr[31:16] | wifi_bss_idx[7:0]
++ *   bytes[17..20] = r45 LE: tid_addr[31:16] | bss_idx[15:8] | ul_plcr[7:0]
+  *   bytes[9..16]  = r46, r47 (0)
+  */
+ static void zx279133_wifi_staid_zcam_build(u32 words[8], const u8 *mac,
+@@ -2448,7 +2456,7 @@
+ 	u8 *bytes = (u8 *)words;
+ 	u32 r44 = (((u32)(wcid & 0x7ffU)) << 8) |
+ 		  (((u32)(vport & 0x3fU)) << 2);
+-	u32 r45 = (((u32)tid_addr) << 16) | (u32)bss_idx;
++	u32 r45 = (((u32)tid_addr) << 16) | (((u32)bss_idx) << 8);
+ 
+ 	if (dl_plcr_en)
+ 		r44 |= BIT(26) | (((u32)(dl_plcr_bucket & 0x7fU)) << 19);

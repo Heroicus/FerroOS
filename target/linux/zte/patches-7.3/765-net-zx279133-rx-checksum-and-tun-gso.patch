@@ -1,0 +1,115 @@
+Subject: [PATCH] net: validate untrusted IDM and TUN segments before coalescing
+
+Adapted from fxfall/ZWRT: 714ed84d41.
+
+--- a/drivers/net/tun.c
++++ b/drivers/net/tun.c
+@@ -2566,6 +2566,46 @@
+ 	return true;
+ }
+ 
++static bool tun_xdp_csum_marked(const struct xdp_frame *xdpf)
++{
++	return xdpf->metasize >= sizeof(u32) &&
++	       xdpf->metasize <= xdpf->headroom &&
++	       get_unaligned((const u32 *)(xdpf->data - xdpf->metasize)) ==
++	       TUN_XDP_META_CSUM_VALID_MAGIC;
++}
++
++/*
++ * A merged frame gets a new checksum, so a segment with a wrong one must not
++ * get into it. Verify here what the hardware did not.
++ */
++static bool tun_xdp_tcp_csum_ok(const struct xdp_frame *xdpf,
++				const struct tun_xdp_tcp_meta *m)
++{
++	u32 len = m->l4_len + m->payload_len;
++	__wsum csum;
++
++	if (tun_xdp_csum_marked(xdpf))
++		return true;
++
++	csum = csum_partial(xdpf->data + m->l3_len, len, 0);
++	if (!m->is_v6) {
++		const struct iphdr *iph = xdpf->data;
++
++		return !csum_tcpudp_magic(iph->saddr, iph->daddr, len,
++					  IPPROTO_TCP, csum);
++	}
++#if IS_ENABLED(CONFIG_IPV6)
++	{
++		const struct ipv6hdr *ip6h = xdpf->data;
++
++		return !csum_ipv6_magic(&ip6h->saddr, &ip6h->daddr, len,
++					IPPROTO_TCP, csum);
++	}
++#else
++	return false;
++#endif
++}
++
+ static void __tun_wake_queue(struct tun_struct *tun,
+ 			     struct tun_file *tfile, int n);
+ 
+@@ -2611,6 +2651,10 @@
+ 			break;
+ 		if (hdr_len + total_payload + next.payload_len > max_pkt_len)
+ 			break;
++		if (!extra_cnt && !tun_xdp_tcp_csum_ok(xdp_frame, head))
++			break;
++		if (!tun_xdp_tcp_csum_ok(next_xdpf, &next))
++			break;
+ 
+ 		if (WARN_ON_ONCE(__ptr_ring_consume(&tfile->tx_ring) != next_ptr))
+ 			break;
+@@ -2774,11 +2818,7 @@
+ 		}
+ 
+ 		if ((tun_flags & TUN_TYPE_MASK) == IFF_TUN &&
+-		    xdp_frame->metasize >= sizeof(u32) &&
+-		    xdp_frame->metasize <= xdp_frame->headroom &&
+-		    get_unaligned((const u32 *)(xdp_frame->data -
+-						xdp_frame->metasize)) ==
+-		    TUN_XDP_META_CSUM_VALID_MAGIC)
++		    tun_xdp_csum_marked(xdp_frame))
+ 			gso.flags = VIRTIO_NET_HDR_F_DATA_VALID;
+ 
+ 		ret = tun_vnet_hdr_put(vnet_hdr_sz, iter, &gso);
+--- a/drivers/net/ethernet/zte/zx279133-idm.c
++++ b/drivers/net/ethernet/zte/zx279133-idm.c
+@@ -522,6 +522,16 @@
+ 	dma_sync_single_range_for_device(eth->dev, dma,
+ 					 ZX279133_IDM_RX_PAYLOAD_OFFSET, len,
+ 					 DMA_BIDIRECTIONAL);
++}
++
++/* Only the XMAC with RX_IPC checks L4 before IDM. */
++static bool zx279133_idm_rx_mac_checked(struct zx279133_eth *eth, u32 word1)
++{
++	if (eth->is_zx279132)
++		return false;
++	return !eth->multi_port_mode ||
++	       (!eth->zx201_tagging &&
++		((word1 >> 16) & 0x3f) == eth->primary_hw_port);
+ }
+ 
+ /* XMAC IPC rejects checksum errors before IDM. Its protocol metadata alone
+@@ -1367,8 +1377,8 @@
+ 	xdp_init_buff(&xdp, ZX279133_RX_PAGE_SIZE,
+ 		      &eth->xdp_rxq[(queue & 7) >> 2]);
+ 	xdp_prepare_buff(&xdp, hard_start, headroom, ip_len, true);
+-	if (csum_valid &&
+-	    (((wifi_vport ? eth->ndev : rx_ndev)->features) & NETIF_F_RXCSUM)) {
++	if (csum_valid && !wifi_vport && zx279133_idm_rx_mac_checked(eth, word1) &&
++	    (rx_ndev->features & NETIF_F_RXCSUM)) {
+ 		xdp.data_meta = xdp.data - sizeof(u32);
+ 		put_unaligned(TUN_XDP_META_CSUM_VALID_MAGIC,
+ 			      (u32 *)xdp.data_meta);
+@@ -2237,6 +2247,7 @@
+ 				}
+ 			}
+ 			if (!xdp_ran && !zx201_sw_stripped &&
++			    zx279133_idm_rx_mac_checked(eth, word1) &&
+ 			    (rx_ndev->features & NETIF_F_RXCSUM) &&
+ 			    zx279133_idm_rx_parsed(eth, word1, lan_source) &&
+ 			    zx279133_idm_rx_l4_valid(skb)) {

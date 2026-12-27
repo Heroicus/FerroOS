@@ -1,0 +1,28 @@
+{
+  "name": "ferro-mcp",
+  "version": "1.0.0",
+  "description": "Zero-dependency Model Context Protocol (MCP) stdio server for FerroOS Rust routers",
+  "type": "module",
+  "main": "./ferro-mcp.mjs",
+  "bin": {
+    "ferro-mcp": "./ferro-mcp.mjs"
+  },
+  "scripts": {
+    "start": "node ./ferro-mcp.mjs",
+    "test": "node --test ./test_ferro_mcp.mjs"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "keywords": [
+    "ferroos",
+    "mcp",
+    "model-context-protocol",
+    "router",
+    "openwrt",
+    "rust",
+    "ai"
+  ],
+  "license": "GPL-2.0-only",
+  "dependencies": {}
+}

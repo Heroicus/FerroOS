@@ -1,0 +1,118 @@
+name: "🚀 Board Port Request / 申请适配新设备"
+description: "Request FerroOS support for a new SoC, router, or optical modem (ONT) / 申请为新芯片、路由器或光猫适配 FerroOS"
+title: "[Board] <Vendor Model> (<SoC>)"
+labels:
+  - "board-request"
+  - "triage"
+body:
+  - type: markdown
+    attributes:
+      value: |
+        ### 欢迎提报新硬件适配需求 / Welcome!
+        FerroOS uses a pure **C + Rust** control plane (`zte-core`), which targets **ARM64 (`aarch64`)** and **`x86_64`** (Rust Tier-1/Tier-2 musl targets) with **>= 256 MiB RAM** and **>= 64–128 MiB flash** (or SD/eMMC/NVMe).
+
+        > **🔒 Privacy Reminder / 脱敏提醒**: Before submitting, **remove** any SN (`ZTEG...`), LOID, broadband credentials, real MAC addresses, or private IPs from `/proc/mtd` or boot logs!
+
+  - type: input
+    id: model
+    attributes:
+      label: "Device Vendor, Model & Hardware Revision / 设备品牌、型号与硬件版本"
+      description: "Include exact sticker/PCB revision if multiple variants exist (e.g., FPGA vs ASIC, 256M vs 512M, stock vs U-Boot mod)."
+      placeholder: "e.g. GL.iNet GL-MT6000 (Flint 2) / ZTE ZXHN G7615A HW V1.5 / Tianyi TYFZA1 2.5G ASIC"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: soc_family
+    attributes:
+      label: "SoC Family & Architecture / 芯片平台与架构"
+      description: "Select the closest matching platform family."
+      options:
+        - "ZTE ZX279133 / ZX279132 (ARM64 Optical Modem / ONT)"
+        - "Realtek Taurus RTL9617C / RTL9607DM / RTL9607DQ (ARM64 ONT)"
+        - "MediaTek Filogic MT7981 / MT7986 / MT7987 / MT7988 (ARM64 Router)"
+        - "Rockchip RK3568 / RK3576 / RK3588S (ARM64 Soft-Router / SBC)"
+        - "x86_64 Mini PC / Soft-Router / VM"
+        - "Qualcomm IPQ / Broadcom / Other ARM64"
+        - "MIPS / 32-bit ARM (Note: limited Rust Tier-3 support)"
+    validations:
+      required: true
+
+  - type: input
+    id: hardware_specs
+    attributes:
+      label: "Exact SoC, RAM & Flash Specs / SoC、内存与闪存规格"
+      description: "Provide exact SoC model, DDR RAM size, and Flash type/size (SPI-NAND JEDEC ID if known, eMMC, SD, or NVMe)."
+      placeholder: "e.g. MT7988D (Quad-Core A73) / 1 GiB DDR4 / 256 MiB SPI-NAND (Winbond W25N02GV)"
+    validations:
+      required: true
+
+  - type: textarea
+    id: interfaces
+    attributes:
+      label: "Network Ports, Wi-Fi & PON/Optical Specs / 网口、无线与光口规格"
+      description: "List Ethernet ports/PHYs (1G/2.5G/10G SFP+), Wi-Fi chipset & driver (`mt7915e`/`mt7996e`/`rtw89`/`ath12k`), USB, and PON laser type (GPON / EPON / XG-PON / 10G-EPON / FTTR) if applicable."
+      placeholder: |
+        - Ethernet: 1x 2.5G RJ45 (RTL8221B) + 3x 1G RJ45
+        - Wi-Fi: MT7996E Wi-Fi 7 / None (wired-only)
+        - PON/FTTR: None (pure router) / XG-PON + 10G-EPON (GN28L95)
+        - USB / LEDs: 1x USB 3.0, 5 GPIO LEDs
+    validations:
+      required: true
+
+  - type: input
+    id: upstream_link
+    attributes:
+      label: "OpenWrt / Upstream Support Link (PR, Commit, or Repo) / 上游 OpenWrt 或开源社区适配链接"
+      description: "Link to upstream OpenWrt PR/commit, DTS file, ZWRT, OpenONU, or crysister repo. Boards with existing mainline/open-source Linux DTS are prioritized!"
+      placeholder: "https://github.com/openwrt/openwrt/pull/... or https://github.com/..."
+    validations:
+      required: true
+
+  - type: textarea
+    id: proc_mtd
+    attributes:
+      label: "Partition Layout (`cat /proc/mtd` or `lsblk` / `fdisk -l`) / 分区表信息"
+      description: "For NAND/NOR devices paste `cat /proc/mtd` (and `dmesg | grep -iE 'spi-nand|nand:|ubi'` if available). For SD/eMMC/x86 paste `lsblk -o NAME,SIZE,FSTYPE,PARTLABEL`. Redact any serial numbers!"
+      render: shell
+      placeholder: |
+        dev:    size   erasesize  name
+        mtd0: 00100000 00020000 "u-boot"
+        ...
+    validations:
+      required: true
+
+  - type: dropdown
+    id: serial_access
+    attributes:
+      label: "Serial Console (UART/TTL) & Recovery Access / 是否具备串口调试与救砖条件"
+      description: "Having UART/TTL serial access and a spare unit dramatically speeds up bring-up and testing."
+      options:
+        - "Yes — UART/TTL adapter ready, can capture U-Boot/kernel bootlogs & test images"
+        - "Yes — Have U-Boot Web Failsafe / TFTP recovery (no UART soldering yet)"
+        - "No — Production/main device only, cannot risk downtime right now"
+    validations:
+      required: true
+
+  - type: textarea
+    id: additional_context
+    attributes:
+      label: "Bootlog / DTS / Additional Notes / 启动日志、设备树与补充信息"
+      description: "Optional: attach sanitized kernel bootlog, `/proc/device-tree/compatible`, `/sys/class/net` layout, or flashing caveats (e.g., locked bootloader, custom U-Boot needed)."
+      placeholder: |
+        - /proc/device-tree/compatible: ...
+        - Bootloader / flashing notes: ...
+    validations:
+      required: false
+
+  - type: checkboxes
+    id: checklist
+    attributes:
+      label: "Pre-submission Checklist / 提交前确认"
+      options:
+        - label: "I searched existing Issues & Supported Devices to confirm this board is not already supported or requested. / 已搜索确认未重复提报。"
+          required: true
+        - label: "I removed all sensitive data (SN, LOID, passwords, private keys, real MACs, public IPs) from logs. / 已彻底脱敏，不含任何 SN、LOID、密码、密钥或真实 MAC。"
+          required: true
+        - label: "I understand community ports start as 🧪 Community Preview until verified on real hardware. / 了解新适配机型在真机完整验证前将标记为社区尝鲜版。"
+          required: true

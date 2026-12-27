@@ -1,0 +1,26 @@
+#!/bin/sh /etc/rc.common
+# Copyright (C) 2006 OpenWrt.org
+
+START=95
+boot() {
+	mount_root done
+	if [ -f /sysupgrade.tgz ]; then
+		if [ -f /tmp/zwrt-config-restored ] && [ "$(cat /tmp/zwrt-config-restored 2>/dev/null)" != "ok" ]; then
+			mkdir -p /overlay/.zwrt &&
+				mv -f /sysupgrade.tgz /overlay/.zwrt/sysupgrade-failed.tgz &&
+				sync
+		else
+			rm -f /sysupgrade.tgz && sync
+		fi
+	fi
+	rm -f /tmp/sysupgrade.tar && sync
+
+	# process user commands
+	[ -f /etc/rc.local ] && {
+		sh /etc/rc.local
+	}
+
+	# set leds to normal state
+	. /etc/diag.sh
+	set_state done
+}

@@ -1,0 +1,223 @@
+# =============================================================================
+# FerroOS 6.1.2 — Tianyi TYFCA1 2.5G (Realtek RTL9607DM Taurus — GPON / EPON)
+# GPON/EPON 2.5G + Wi-Fi 6 (`rtw89` + Open-Source WFO) Optical Gateway Defconfig
+#
+# Verified against upstream crysister/rtl9617c-immortalwrt & OpenONU/OpenONU DTS:
+#   - DTS: rtl9617c-tianyi-tyfca1-2p5g.dts
+#   - Compatible: tianyi,tyfca1-2p5g, realtek,rtl9617c
+#   - SoC: Realtek RTL9607DM (4x Cortex-A55, ARMv8 CE crypto, dual Taroko PE)
+#          **BOARD CPU OPP CEILING = 1050 MHz** (1100/1150/1200 MHz deleted in
+#          upstream DTS due to secondary-core hard lockup!)
+#   - Memory / Flash: 512 MiB DDR3 / 256 MiB SPI-NAND (`ubi_device` 245.75 MiB fitblk,
+#                     single-line QSPI `spi-rx-bus-width = <1>` because IO2/IO3 unwired)
+#   - Ports: pon0 (GPON / EPON!) + lan1 (2.5G RTL8221B-VB port 4) + lan2 (1G port 0)
+#   - Wireless: RTL8852CE (5G PCIe0) + RTL8192XBE (2.4G PCIe2; PCIe1 unwired),
+#               AX3000 via mainline `rtw89` + open-source `kmod-rtl9617c-wfo`,
+#               external Wi-Fi FEM power driven by gpio_bank4 pin13 hog
+#   - USB / FXS / FTTR: NONE (no USB pads, no FXS, no FTTR FPGA/ASIC)
+#
+# CRITICAL HARDWARE & FLASHING GOTCHAS:
+#   1. Physical laser is **GPON / EPON** (NOT 10G-EPON/XG-PON!) — this is the
+#      Taurus twin designed for legacy GPON/EPON ISP lines where PT1500/PT1570/
+#      TYFZA1 10G lasers cannot register.
+#   2. U-Boot memory caps: .itb MUST stay < 48 MiB and uncompressed Image < 16 MiB.
+#   3. rtl9617c-uboot Web Failsafe (http://192.168.0.1/) MUST be accessed via
+#      the 1GE port (`lan2`), NOT the 2.5G RTL8221B-VB port (`lan1`).
+#   4. Zero LuCI (`luci-app-*` stripped): pure FerroOS stack.
+# =============================================================================
+
+# --- Target & Device Profile (`crysister/rtl9617c-immortalwrt` `taurus/generic`) ---
+# Note: On OpenONU (`target/linux/rtl9617c`), replace `taurus` with `rtl9617c`.
+CONFIG_TARGET_taurus=y
+CONFIG_TARGET_taurus_generic=y
+CONFIG_TARGET_taurus_generic_DEVICE_tianyi_tyfca1_2p5g=y
+# CONFIG_ALL_KMODS is not set
+
+# --- Host Clang/LLD (Taroko MIPS-I PE/WFO firmware) & Prebuilt Rust Toolchain ---
+CONFIG_DEVEL=y
+CONFIG_BPF_TOOLCHAIN_HOST=y
+# CONFIG_BPF_TOOLCHAIN_BUILD_LLVM is not set
+CONFIG_BPF_TOOLCHAIN_HOST_PATH=""
+CONFIG_TOOLCHAINOPTS=y
+# CONFIG_GDB is not set
+CONFIG_RUST_TOOLCHAINOPTS=y
+CONFIG_RUST_TOOLCHAIN_PREBUILT=y
+# CONFIG_RUST_TOOLCHAIN_NONE is not set
+# CONFIG_RUST_TOOLCHAIN_BUILD is not set
+# CONFIG_GOLANG_BUILD_BOOTSTRAP is not set
+
+# --- Realtek Taurus U-Boot 48 MiB FIT / 16 MiB Kernel Window Safety ---
+# CONFIG_KERNEL_DEBUG_INFO is not set
+# CONFIG_KERNEL_DEBUG_INFO_REDUCED is not set
+# CONFIG_KERNEL_DEBUG_INFO_BTF is not set
+# CONFIG_KERNEL_DEBUG_INFO_BTF_MODULES is not set
+CONFIG_TARGET_ROOTFS_INITRAMFS_SEPARATE=y
+CONFIG_TARGET_INITRAMFS_COMPRESSION_XZ=y
+# CONFIG_TARGET_INITRAMFS_COMPRESSION_NONE is not set
+CONFIG_TARGET_SQUASHFS_BLOCK_SIZE=1024
+CONFIG_KERNEL_SOFTLOCKUP_DETECTOR=y
+CONFIG_KERNEL_HARDLOCKUP_DETECTOR=y
+CONFIG_KERNEL_WQ_WATCHDOG=y
+CONFIG_KERNEL_ZRAM_BACKEND_LZ4=y
+CONFIG_KERNEL_ZRAM_BACKEND_ZSTD=y
+CONFIG_KERNEL_ZRAM_DEF_COMP_LZ4=y
+
+# --- Pure FerroOS 6.1.2 Control Plane & Web Workbench (Zero LuCI / Zero iStoreOS) ---
+CONFIG_PACKAGE_zte-core=y
+CONFIG_PACKAGE_ferro-web=y
+CONFIG_PACKAGE_ferro-ipsec-gw=y
+CONFIG_PACKAGE_uhttpd=y
+CONFIG_PACKAGE_openssl-util=y
+CONFIG_PACKAGE_rpcd=y
+CONFIG_PACKAGE_rpcd-mod-ucode=y
+CONFIG_PACKAGE_ucode=y
+CONFIG_PACKAGE_ucode-mod-fs=y
+CONFIG_PACKAGE_ucode-mod-uci=y
+CONFIG_PACKAGE_ucode-mod-ubus=y
+CONFIG_PACKAGE_libustream-openssl=y
+CONFIG_PACKAGE_ca-bundle=y
+CONFIG_PACKAGE_curl=y
+CONFIG_PACKAGE_jq=y
+CONFIG_PACKAGE_usign=y
+
+# Explicitly strip ALL LuCI & legacy iStoreOS packages
+# CONFIG_PACKAGE_luci is not set
+# CONFIG_PACKAGE_luci-light is not set
+# CONFIG_PACKAGE_luci-base is not set
+# CONFIG_PACKAGE_luci-ssl is not set
+# CONFIG_PACKAGE_luci-ssl-openssl is not set
+# CONFIG_PACKAGE_luci-compat is not set
+# CONFIG_PACKAGE_luci-theme-bootstrap is not set
+# CONFIG_PACKAGE_luci-theme-argon is not set
+# CONFIG_PACKAGE_luci-theme-zwrt is not set
+# CONFIG_PACKAGE_luci-app-rtl9617c-pon is not set
+# CONFIG_PACKAGE_luci-app-rtl9617c-pe is not set
+# CONFIG_PACKAGE_luci-app-rtl9617c-qos is not set
+# CONFIG_PACKAGE_luci-app-rtl9617c-qos-v2 is not set
+# CONFIG_PACKAGE_luci-app-rtl9617c-iptv-v2 is not set
+# CONFIG_PACKAGE_luci-app-rtl9617c-multiwan is not set
+# CONFIG_PACKAGE_luci-app-fttr is not set
+# CONFIG_PACKAGE_luci-app-zte-home is not set
+# CONFIG_PACKAGE_luci-app-zte-pon is not set
+# CONFIG_PACKAGE_luci-app-zte-sqm is not set
+# CONFIG_PACKAGE_luci-app-zte-roam is not set
+# CONFIG_PACKAGE_luci-app-zte-iptv is not set
+# CONFIG_PACKAGE_luci-app-zte-fttr is not set
+# CONFIG_PACKAGE_luci-app-zte-mesh is not set
+# CONFIG_PACKAGE_luci-app-upnp is not set
+# CONFIG_PACKAGE_luci-app-ttyd is not set
+# CONFIG_PACKAGE_istoreos-files is not set
+
+# --- Realtek Taurus GPON/EPON Control, PE Offload & Wi-Fi 6 `rtw89` + WFO ---
+CONFIG_PACKAGE_rtl9617c-pon-control=y
+CONFIG_PACKAGE_rtl9617c-pe-offload=y
+CONFIG_PACKAGE_kmod-rtl9617c-pe=y
+CONFIG_PACKAGE_omcproxy=y
+CONFIG_PACKAGE_fitblk=y
+CONFIG_PACKAGE_ubi-utils=y
+CONFIG_PACKAGE_nand-utils=y
+CONFIG_PACKAGE_kmod-leds-gpio=y
+CONFIG_PACKAGE_kmod-gpio-button-hotplug=y
+
+# Wi-Fi 6 AX3000 (`RTL8852CE` 5 GHz PCIe0 + `RTL8192XBE` 2.4 GHz PCIe2) + Open-Source WFO
+CONFIG_PACKAGE_wpad-mbedtls=y
+# CONFIG_PACKAGE_wpad-openssl is not set
+CONFIG_PACKAGE_kmod-rtw89-8852ce=y
+CONFIG_PACKAGE_kmod-rtw89-8192xbe=y
+CONFIG_PACKAGE_kmod-rtl9617c-wfo=y
+CONFIG_PACKAGE_rtl9617c-wfo-firmware=y
+CONFIG_PACKAGE_iw=y
+CONFIG_PACKAGE_iwinfo=y
+CONFIG_PACKAGE_hostapd-utils=y
+CONFIG_PACKAGE_usteer=y
+
+# Exclude absent hardware & ZTE-only / MT76 / FXS / USB / FTTR packages
+# CONFIG_PACKAGE_kmod-usb3 is not set
+# CONFIG_PACKAGE_kmod-usb-storage is not set
+# CONFIG_PACKAGE_kmod-usb-storage-uas is not set
+# CONFIG_PACKAGE_ksmbd-server is not set
+# CONFIG_PACKAGE_samba4-server is not set
+# CONFIG_PACKAGE_audio-support is not set
+# CONFIG_PACKAGE_kmod-rtl9617c-fxs is not set
+# CONFIG_PACKAGE_rtl9617c-fxs-tools is not set
+# CONFIG_PACKAGE_kmod-mt76 is not set
+# CONFIG_PACKAGE_kmod-mt7996e is not set
+# CONFIG_PACKAGE_kmod-mt7915e is not set
+# CONFIG_PACKAGE_kmod-ath12k is not set
+# CONFIG_PACKAGE_openwrt-fttr is not set
+# CONFIG_PACKAGE_zte-fttrd is not set
+# CONFIG_PACKAGE_zte-miniolt is not set
+# CONFIG_PACKAGE_kmod-zte-npu is not set
+# CONFIG_PACKAGE_kmod-zte-fnoffload is not set
+# CONFIG_PACKAGE_kmod-zte-zx279201 is not set
+
+# --- DNS / DHCP (dnsmasq + odhcpd-ipv6only without DHCPv6 conflict) ---
+CONFIG_PACKAGE_dnsmasq=y
+# CONFIG_PACKAGE_dnsmasq-full is not set
+
+# --- FullCone NAT, Hardware Flowtable, Tunnel Offload, IPsec (ARMv8 CE) & SQM ---
+CONFIG_PACKAGE_kmod-nft-fullcone=y
+CONFIG_PACKAGE_kmod-nf-flow=y
+CONFIG_PACKAGE_kmod-nft-bridge=y
+CONFIG_PACKAGE_kmod-nft-offload=y
+CONFIG_PACKAGE_kmod-nf-conntrack-netlink=y
+CONFIG_PACKAGE_kmod-nf-socket=y
+CONFIG_PACKAGE_kmod-nf-tproxy=y
+CONFIG_PACKAGE_kmod-nft-socket=y
+CONFIG_PACKAGE_kmod-nft-tproxy=y
+CONFIG_PACKAGE_kmod-nft-connlimit=y
+CONFIG_PACKAGE_kmod-nft-xfrm=y
+CONFIG_PACKAGE_kmod-pppoe=y
+CONFIG_PACKAGE_kmod-macvlan=y
+CONFIG_PACKAGE_kmod-tun=y
+CONFIG_PACKAGE_kmod-wireguard=y
+CONFIG_PACKAGE_wireguard-tools=y
+CONFIG_PACKAGE_kmod-tcp-bbr=y
+CONFIG_PACKAGE_kmod-sched-cake=y
+CONFIG_PACKAGE_kmod-zram=y
+CONFIG_PACKAGE_zram-swap=y
+CONFIG_PACKAGE_nftables-json=y
+CONFIG_PACKAGE_ip-full=y
+CONFIG_PACKAGE_ethtool-full=y
+CONFIG_PACKAGE_i2c-tools=y
+CONFIG_PACKAGE_miniupnpd-nftables=y
+CONFIG_PACKAGE_ddns-scripts=y
+CONFIG_PACKAGE_ddns-scripts-alidns=y
+CONFIG_PACKAGE_ddns-scripts-cloudflare=y
+CONFIG_PACKAGE_ddns-scripts-dnspod=y
+CONFIG_PACKAGE_ddns-scripts-services=y
+
+# --- FerroOS IPsec Split-Tunnel Gateway (strongSwan + ARMv8 CE) ---
+CONFIG_PACKAGE_strongswan=y
+CONFIG_PACKAGE_strongswan-charon=y
+CONFIG_PACKAGE_strongswan-swanctl=y
+CONFIG_PACKAGE_strongswan-mod-aes=y
+CONFIG_PACKAGE_strongswan-mod-attr=y
+CONFIG_PACKAGE_strongswan-mod-curve25519=y
+CONFIG_PACKAGE_strongswan-mod-gcm=y
+CONFIG_PACKAGE_strongswan-mod-gmp=y
+CONFIG_PACKAGE_strongswan-mod-hmac=y
+CONFIG_PACKAGE_strongswan-mod-kdf=y
+CONFIG_PACKAGE_strongswan-mod-kernel-netlink=y
+CONFIG_PACKAGE_strongswan-mod-pem=y
+CONFIG_PACKAGE_strongswan-mod-pubkey=y
+CONFIG_PACKAGE_strongswan-mod-random=y
+CONFIG_PACKAGE_strongswan-mod-sha1=y
+CONFIG_PACKAGE_strongswan-mod-sha2=y
+CONFIG_PACKAGE_strongswan-mod-socket-default=y
+CONFIG_PACKAGE_strongswan-mod-vici=y
+CONFIG_PACKAGE_strongswan-mod-x509=y
+CONFIG_PACKAGE_xfrm=y
+CONFIG_PACKAGE_kmod-ipsec=y
+CONFIG_PACKAGE_kmod-ipsec4=y
+CONFIG_PACKAGE_kmod-ipsec6=y
+
+# --- FerroOS 6.1.2 Branding ---
+CONFIG_IMAGEOPT=y
+CONFIG_VERSIONOPT=y
+CONFIG_VERSION_DIST="FerroOS"
+CONFIG_VERSION_CODE="FerroOS-6.1.2-tyfca1"
+CONFIG_VERSION_HOME_URL="https://github.com/Heroicus/ZWRT-G100S-17N3"
+CONFIG_VERSION_BUG_URL="https://github.com/Heroicus/ZWRT-G100S-17N3/issues"
+# CONFIG_VERSION_FILENAMES is not set
+# CONFIG_VERSION_CODE_FILENAMES is not set

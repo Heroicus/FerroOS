@@ -1,0 +1,33 @@
+Subject: [PATCH] net: zx279133: sample more MDB entries before filtering
+
+Adapted from fxfall/ZWRT: 784c0242b4.
+
+--- a/drivers/net/ethernet/zte/zx279133-mcast.c
++++ b/drivers/net/ethernet/zte/zx279133-mcast.c
+@@ -47,6 +47,8 @@
+ #include "zx279133.h"
+ #include "zx279133-mcast.h"
+ 
++/* Snapshot before filtering link-local groups; do not enlarge hardware tables. */
++#define ZX279133_MCAST_MDB_ENTRIES	256U
+ #define ZX279133_MCAST_MAX_ACLS		128U
+ #define ZX279133_MCAST_SYNC_DELAY_MS	25U
+ #define ZX279133_MCAST_AUDIT_DELAY_MS	2000U
+@@ -785,7 +787,7 @@
+ 	ingress_is_pon = mc_wan_cnt == 1 ? mc_wan_is_pon : uc_wan_is_pon;
+ 	unfiltered_in_vid = mc_wan_cnt == 1 ? mc_wan_vid : uc_wan_vid;
+ 
+-	snap_cnt = br_mdb_snapshot(br, snap, ZX279133_MCAST_MAX_GROUPS);
++	snap_cnt = br_mdb_snapshot(br, snap, ZX279133_MCAST_MDB_ENTRIES);
+ 	if (snap_cnt <= 0)
+ 		return;
+ 
+@@ -994,7 +996,7 @@
+ 	if (enabled) {
+ 		desired = kvcalloc(ZX279133_MCAST_MAX_GROUPS, sizeof(*desired),
+ 				   GFP_KERNEL);
+-		snap = kvcalloc(ZX279133_MCAST_MAX_GROUPS, sizeof(*snap),
++		snap = kvcalloc(ZX279133_MCAST_MDB_ENTRIES, sizeof(*snap),
+ 				GFP_KERNEL);
+ 		if (!desired || !snap)
+ 			goto out_free;

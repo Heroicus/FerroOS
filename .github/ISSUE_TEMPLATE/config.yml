@@ -1,0 +1,11 @@
+blank_issues_enabled: false
+contact_links:
+  - name: "💬 Q&A & Community Discussions / 问答与经验交流"
+    url: "https://github.com/Heroicus/FerroOS/discussions"
+    about: "Ask usage questions, share hardware benchmarks, or discuss multi-board setups. / 提问使用问题、分享测速与多平台配置经验。"
+  - name: "📖 FAQ & Troubleshooting Guide / 常见问题排障速查"
+    url: "https://github.com/Heroicus/FerroOS/blob/main/docs/FAQ_TROUBLESHOOTING_ZH.md"
+    about: "Check known solutions for login, PON registration (O5/EPON), flashing, and package restores first. / 登录、光口注册、刷机迁移与插件恢复常见问题速查。"
+  - name: "🔒 Security Vulnerability Reporting / 安全漏洞私密反馈"
+    url: "https://github.com/Heroicus/FerroOS/security/advisories/new"
+    about: "Report security vulnerabilities privately — never post private keys, SNs, LOIDs, or passwords in public issues. / 请通过私密通道上报安全问题，切勿在公开 Issue 粘贴密钥、SN、LOID 或密码。"
