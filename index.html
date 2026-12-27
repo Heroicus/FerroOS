@@ -647,7 +647,7 @@
           <a class="nav-link" href="#superpowers">四大特性</a>
           <a class="nav-link" href="#matrix">硬件矩阵</a>
           <a class="nav-link" href="#guides">刷机与校验</a>
-          <a class="nav-link" href="https://github.com/Heroicus/FerroOS/releases/latest" target="_blank" rel="noopener">Releases</a>
+          <a class="nav-link" href="https://github.com/Heroicus/FerroOS/releases/tag/v6.1.2" target="_blank" rel="noopener">Releases</a>
         </div>
 
         <div class="nav-actions">
@@ -692,7 +692,7 @@
             <div class="hero-ctas">
               <a class="btn btn-primary" href="./demo/">⚡ 1 秒在线试玩（免刷机沙盒）</a>
               <a class="btn btn-secondary" href="#matrix">选择机型并下载固件 ↓</a>
-              <a class="btn btn-ghost" href="https://github.com/Heroicus/FerroOS/releases/latest" target="_blank" rel="noopener">GitHub Releases ↗</a>
+              <a class="btn btn-ghost" href="https://github.com/Heroicus/FerroOS/releases/tag/v6.1.2" target="_blank" rel="noopener">GitHub Releases ↗</a>
             </div>
           </div>
 
@@ -736,7 +736,7 @@
               <div class="kpi-tile">
                 <div class="kpi-label">覆盖机型</div>
                 <div class="kpi-val" id="kpi-board-count">19 款设备</div>
-                <div class="kpi-sub" id="kpi-board-sub">3 真机实测正式版 · 16 社区编译尝鲜版</div>
+                <div class="kpi-sub" id="kpi-board-sub">3 正式签名版 · 16 社区编译尝鲜版</div>
               </div>
               <div class="kpi-tile">
                 <div class="kpi-label">原生工作台</div>
@@ -852,11 +852,11 @@
           <div>
             <div class="section-kicker">Hardware Matrix · v6.1.2 Multi-Platform</div>
             <h2 class="section-title">5 大芯片家族 · 19 款机型固件下载矩阵</h2>
-            <p class="section-sub">严格区分 <strong>真机实测正式版</strong> 与 <strong>社区编译尝鲜版</strong>；下载前请务必核对设备铭牌、闪存布局与防砖红线。</p>
+            <p class="section-sub">严格区分 <strong>正式签名版</strong> 与 <strong>社区编译尝鲜版</strong>；下载前请务必核对设备铭牌、闪存布局与防砖红线。</p>
           </div>
-          <a class="icon-btn" href="https://github.com/Heroicus/FerroOS/releases/latest/download/SHA256SUMS.txt" target="_blank" rel="noopener">
+          <a class="icon-btn" href="https://github.com/Heroicus/FerroOS/releases/download/v6.1.2/SHA256SUMS.txt" target="_blank" rel="noopener">
             <span data-svg="led-panel-toggle" style="width:15px;height:15px;display:inline-flex;"></span>
-            <span>下载完整 SHA256SUMS.txt</span>
+            <span>G100 · SHA256SUMS.txt</span>
           </a>
         </div>
 
@@ -866,7 +866,7 @@
           <div class="filter-controls">
             <div class="status-pills" role="group" aria-label="按验证状态筛选" id="status-filters">
               <button type="button" class="status-btn is-active" data-status="all">全部状态</button>
-              <button type="button" class="status-btn" data-status="verified"><span class="badge-dot" style="color:var(--ok);"></span>真机实测正式版</button>
+              <button type="button" class="status-btn" data-status="verified"><span class="badge-dot" style="color:var(--ok);"></span>正式签名版</button>
               <button type="button" class="status-btn" data-status="community"><span class="badge-dot" style="color:var(--warn);"></span>社区编译尝鲜版</button>
             </div>
 
@@ -913,7 +913,7 @@
               <span data-svg="bttl-sec-shield"></span>
               <span>SHA-256 校验 · 双签 OTA · Ferro Doctor</span>
             </h3>
-            <pre class="code-block" id="cmd-ota"># 1. 校验发布包摘要
+            <pre class="code-block" id="cmd-ota"># 1. 校验 G100 发布包摘要
 sha256sum -c SHA256SUMS.txt
 
 # 2. 双签在线 OTA（自动校验板型与防降级）
@@ -960,8 +960,8 @@ qemu-system-x86_64 -m 1024 -smp 2 -nographic \
         <div class="footer-links">
           <a href="./demo/">在线试玩沙盒</a>
           <a href="https://github.com/Heroicus/FerroOS" target="_blank" rel="noopener">源码仓库</a>
-          <a href="https://github.com/Heroicus/FerroOS/releases/latest" target="_blank" rel="noopener">Latest Releases</a>
-          <a href="https://github.com/Heroicus/FerroOS/releases/latest/download/SHA256SUMS.txt" target="_blank" rel="noopener">SHA256SUMS</a>
+          <a href="https://github.com/Heroicus/FerroOS/releases/tag/v6.1.2" target="_blank" rel="noopener">v6.1.2 Release</a>
+          <a href="https://github.com/Heroicus/FerroOS/releases/download/v6.1.2/SHA256SUMS.txt" target="_blank" rel="noopener">SHA256SUMS</a>
           <a href="https://github.com/Heroicus/FerroOS/issues" target="_blank" rel="noopener">实机反馈</a>
         </div>
       </div>
@@ -979,8 +979,8 @@ qemu-system-x86_64 -m 1024 -smp 2 -nographic \
     "tag": "v6.1.2",
     "sequence": 612,
     "repo": "Heroicus/FerroOS",
-    "releaseLatestUrl": "https://github.com/Heroicus/FerroOS/releases/latest",
-    "releaseDownloadBase": "https://github.com/Heroicus/FerroOS/releases/latest/download",
+    "releaseLatestUrl": "https://github.com/Heroicus/FerroOS/releases/tag/v6.1.2",
+    "releaseDownloadBase": "https://github.com/Heroicus/FerroOS/releases/download/v6.1.2",
     "categories": [
       { "id": "all", "label": "全部平台" },
       { "id": "zx279133", "label": "中兴 ZX279133" },
@@ -997,7 +997,7 @@ qemu-system-x86_64 -m 1024 -smp 2 -nographic \
         "category": "zx279133",
         "categoryLabel": "中兴 ZX279133",
         "status": "verified",
-        "statusLabel": "真机实测正式版",
+        "statusLabel": "正式签名 · 本版真机通过",
         "badges": [
           { "icon": "port-pon-sc", "label": "10G-PON" },
           { "icon": "port-fttr-sc", "label": "FTTR" },
@@ -1017,13 +1017,13 @@ qemu-system-x86_64 -m 1024 -smp 2 -nographic \
             "label": "日常升级固件 (.bin)",
             "filename": "FerroOS-G100-17N3-6.1.2.bin",
             "primary": true,
-            "sha256": "PENDING_V612_SIGNING"
+            "sha256": "8579bbea0135e43f297b4ccfa339c31e407060561786638549f2a9f54ef78e3f"
           },
           {
             "label": "首次内存启动 (.itb)",
             "filename": "FerroOS-G100-17N3-6.1.2-transit.itb",
             "primary": false,
-            "sha256": "PENDING_V612_SIGNING"
+            "sha256": "a838f9f093177b53426b07598c4db3877872cadfc5966ace1a6396a908b463a2"
           }
         ]
       },
@@ -1034,7 +1034,7 @@ qemu-system-x86_64 -m 1024 -smp 2 -nographic \
         "category": "zx279133",
         "categoryLabel": "中兴 ZX279133",
         "status": "verified",
-        "statusLabel": "真机实测正式版",
+        "statusLabel": "正式签名 · 离线验证",
         "badges": [
           { "icon": "port-pon-sc", "label": "10G-PON" },
           { "icon": "port-fttr-sc", "label": "FTTR" },
@@ -1054,13 +1054,13 @@ qemu-system-x86_64 -m 1024 -smp 2 -nographic \
             "label": "日常升级固件 (.bin)",
             "filename": "FerroOS-G100-17N6-6.1.2.bin",
             "primary": true,
-            "sha256": "PENDING_V612_SIGNING"
+            "sha256": "e55b97cc498cdf3e7b96d040a708c8755fd99551d9431e61e8097e59735d0f49"
           },
           {
             "label": "首次内存启动 (.itb)",
             "filename": "FerroOS-G100-17N6-6.1.2-transit.itb",
             "primary": false,
-            "sha256": "PENDING_V612_SIGNING"
+            "sha256": "b6c14fc19fb5ee7661786d4945e69459809a74c2b89fa098be37cd20c3c9f931"
           }
         ]
       },
@@ -1071,7 +1071,7 @@ qemu-system-x86_64 -m 1024 -smp 2 -nographic \
         "category": "zx279133",
         "categoryLabel": "中兴 ZX279133",
         "status": "verified",
-        "statusLabel": "真机实测正式版",
+        "statusLabel": "正式签名 · 离线验证",
         "badges": [
           { "icon": "port-pon-sc", "label": "10G-PON" },
           { "icon": "port-fttr-sc", "label": "FTTR" },
@@ -1090,13 +1090,13 @@ qemu-system-x86_64 -m 1024 -smp 2 -nographic \
             "label": "256M 旧布局 OTA 桥接包 (.bin)",
             "filename": "FerroOS-G100-17N3-6.1.2-256M-ota-bridge.bin",
             "primary": true,
-            "sha256": "PENDING_V612_SIGNING"
+            "sha256": "7b66ffefb7ee145e37f9c72b2cf56165743302e3942f6aff1545846916b66c8a"
           },
           {
             "label": "统一布局后日常固件 (.bin)",
             "filename": "FerroOS-G100-17N3-6.1.2.bin",
             "primary": false,
-            "sha256": "PENDING_V612_SIGNING"
+            "sha256": "8579bbea0135e43f297b4ccfa339c31e407060561786638549f2a9f54ef78e3f"
           }
         ]
       },
@@ -1127,7 +1127,7 @@ qemu-system-x86_64 -m 1024 -smp 2 -nographic \
             "label": "系统升级包 (.bin)",
             "filename": "FerroOS-G7715V5-6.1.2-squashfs-sysupgrade.bin",
             "primary": true,
-            "sha256": "PENDING_BUILD_SHA256"
+            "sha256": "d758d5327bb1df827ea03444b34c85dfb213c56c1bba6106f70d0f536ec0b654"
           }
         ]
       },
@@ -1158,7 +1158,7 @@ qemu-system-x86_64 -m 1024 -smp 2 -nographic \
             "label": "纯有线升级包 (.bin)",
             "filename": "FerroOS-F7015TV3-6.1.2-squashfs-sysupgrade.bin",
             "primary": true,
-            "sha256": "PENDING_BUILD_SHA256"
+            "sha256": "48b755caba362be914153ff051ba5ec588b2a9720ab9a0fef41e46220235c080"
           }
         ]
       },
@@ -1189,7 +1189,7 @@ qemu-system-x86_64 -m 1024 -smp 2 -nographic \
             "label": "Syzygy 双 UBI 升级包 (.bin)",
             "filename": "FerroOS-G7615A-6.1.2-squashfs-sysupgrade.bin",
             "primary": true,
-            "sha256": "PENDING_BUILD_SHA256"
+            "sha256": "f629e4b787bc2aa83aa597c23f03d35619de7e810ae55b7827dc8c58693f9555"
           }
         ]
       },
@@ -1219,7 +1219,7 @@ qemu-system-x86_64 -m 1024 -smp 2 -nographic \
             "label": "Syzygy 双 UBI 升级包 (.bin)",
             "filename": "FerroOS-G7615-6.1.2-squashfs-sysupgrade.bin",
             "primary": true,
-            "sha256": "PENDING_BUILD_SHA256"
+            "sha256": "b30a47cdbc343b56a684ce32ed74bdb58436042620b28d1480a6cdefd58c5c2c"
           }
         ]
       },
@@ -1375,9 +1375,9 @@ qemu-system-x86_64 -m 1024 -smp 2 -nographic \
         "assets": [
           {
             "label": "Filogic FIT 升级包 (.itb)",
-            "filename": "FerroOS-BPI-R4-6.1.2-squashfs-sysupgrade.itb",
+            "filename": "openwrt-mediatek-filogic-bananapi_bpi-r4-squashfs-sysupgrade.itb",
             "primary": true,
-            "sha256": "PENDING_BUILD_SHA256"
+            "sha256": "0afadcf0fe7fc57bee73e2c91af61601bc437c52f8ef84e15a7bf0ae0da21fa0"
           }
         ]
       },
@@ -1406,9 +1406,9 @@ qemu-system-x86_64 -m 1024 -smp 2 -nographic \
         "assets": [
           {
             "label": "eMMC GPT 升级包 (.bin)",
-            "filename": "FerroOS-GL-MT6000-6.1.2-squashfs-sysupgrade.bin",
+            "filename": "openwrt-mediatek-filogic-glinet_gl-mt6000-squashfs-sysupgrade.bin",
             "primary": true,
-            "sha256": "PENDING_BUILD_SHA256"
+            "sha256": "7b2047e49eccb0e126424c4c788fe6502df5ce5016a3b9d45d132984d6f39bce"
           }
         ]
       },
@@ -1436,9 +1436,9 @@ qemu-system-x86_64 -m 1024 -smp 2 -nographic \
         "assets": [
           {
             "label": "ubootmod FIT 升级包 (.itb)",
-            "filename": "FerroOS-Redmi-AX6000-ubootmod-6.1.2-squashfs-sysupgrade.itb",
+            "filename": "openwrt-mediatek-filogic-xiaomi_redmi-router-ax6000-ubootmod-squashfs-sysupgrade.itb",
             "primary": true,
-            "sha256": "PENDING_BUILD_SHA256"
+            "sha256": "fdd8caf8651e7fcae1c4c3864114101aade1045cde506ed20838c741650a7467"
           }
         ]
       },
@@ -1466,15 +1466,15 @@ qemu-system-x86_64 -m 1024 -smp 2 -nographic \
         "assets": [
           {
             "label": "原厂布局升级包 (.bin)",
-            "filename": "FerroOS-ZenWiFi-BT8-6.1.2-squashfs-sysupgrade.bin",
+            "filename": "openwrt-mediatek-filogic-asus_zenwifi-bt8-squashfs-sysupgrade.bin",
             "primary": true,
-            "sha256": "PENDING_BUILD_SHA256"
+            "sha256": "836c9555c6371a6e9b60f6f564f334ac2381329cc25211d48c146a9797f8d6fb"
           },
           {
             "label": "ubootmod FIT 升级包 (.itb)",
-            "filename": "FerroOS-ZenWiFi-BT8-ubootmod-6.1.2-squashfs-sysupgrade.itb",
+            "filename": "openwrt-mediatek-filogic-asus_zenwifi-bt8-ubootmod-squashfs-sysupgrade.itb",
             "primary": false,
-            "sha256": "PENDING_BUILD_SHA256"
+            "sha256": "91770b5c63467cc2ed3d8114fe194e8ce091d5ad19215554a6828dc6ee5a4fc5"
           }
         ]
       },
@@ -1502,9 +1502,9 @@ qemu-system-x86_64 -m 1024 -smp 2 -nographic \
         "assets": [
           {
             "label": "SPI-NAND 升级包 (.bin)",
-            "filename": "FerroOS-GL-MT3600BE-6.1.2-squashfs-sysupgrade.bin",
+            "filename": "openwrt-mediatek-filogic-glinet_gl-mt3600be-squashfs-sysupgrade.bin",
             "primary": true,
-            "sha256": "PENDING_BUILD_SHA256"
+            "sha256": "0fdff1fd8d1bd0dd00fe499d013e8678b26ac1ae9a21304cef0ed732a47baf38"
           }
         ]
       },
@@ -1582,7 +1582,7 @@ qemu-system-x86_64 -m 1024 -smp 2 -nographic \
         "category": "arm64-x86",
         "categoryLabel": "瑞芯微 ARM64 & x86_64",
         "status": "community",
-        "statusLabel": "社区编译尝鲜版",
+        "statusLabel": "社区版 · QEMU 启动通过",
         "badges": [
           { "icon": "topo-wan-globe", "label": "N100 / PVE / QEMU" },
           { "icon": "port-rj45-25g", "label": "i226 / virtio / 10G" },
@@ -1601,13 +1601,13 @@ qemu-system-x86_64 -m 1024 -smp 2 -nographic \
             "label": "UEFI 通用镜像 (.img.gz)",
             "filename": "FerroOS-x86_64-6.1.2-combined-efi.img.gz",
             "primary": true,
-            "sha256": "PENDING_BUILD_SHA256"
+            "sha256": "8d8764b014a3b8ba55cd64a03f75f0c7fef3f0721e788ae5bd50daa4453328ac"
           },
           {
             "label": "Legacy BIOS 镜像 (.img.gz)",
             "filename": "FerroOS-x86_64-6.1.2-combined.img.gz",
             "primary": false,
-            "sha256": "PENDING_BUILD_SHA256"
+            "sha256": "74de6c834001331c5cf91dea567845c830c17b5d1c4efb9d597b778a22995df1"
           }
         ]
       }
@@ -1663,7 +1663,7 @@ qemu-system-x86_64 -m 1024 -smp 2 -nographic \
       var kpiCount = document.getElementById('kpi-board-count');
       var kpiSub = document.getElementById('kpi-board-sub');
       if (kpiCount) kpiCount.textContent = manifest.boards.length + ' 款设备';
-      if (kpiSub) kpiSub.textContent = verifiedTotal + ' 真机实测正式版 · ' + communityTotal + ' 社区编译尝鲜版';
+      if (kpiSub) kpiSub.textContent = verifiedTotal + ' 正式签名版 · ' + communityTotal + ' 社区编译尝鲜版';
 
       try {
         var qCat = new URLSearchParams(window.location.search).get('cat');
@@ -1767,6 +1767,7 @@ qemu-system-x86_64 -m 1024 -smp 2 -nographic \
       function renderAsset(asset) {
         var url = manifest.releaseDownloadBase + '/' + encodeURIComponent(asset.filename);
         var hasSha = isRealSha256(asset.sha256);
+        if (!hasSha) return '<div class="asset-item"><span class="asset-label">' + escapeHtml(asset.label) + '</span><span class="sha-text sha-text--sync"> · 编译中</span></div>';
         var isSyncing = asset.sha256 === 'PENDING_V612_SIGNING';
         var shaDisplay = hasSha
           ? 'SHA-256: ' + asset.sha256.slice(0, 14) + '…' + asset.sha256.slice(-8)
