@@ -403,6 +403,22 @@ function buildHwDiag(ctx, st, act) {
   const cTot = num(hc.total_pct);
   const c0P = num(hc.cpu0_pct, hc.total_pct);
   const c1P = num(hc.cpu1_pct, hc.total_pct);
+  const rawCorePcts = Array.isArray(hc.per_core_pct) && hc.per_core_pct.length ? hc.per_core_pct
+    : Array.isArray(hc.cores_pct) && hc.cores_pct.length ? hc.cores_pct : null;
+  const rawCoreKhz = Array.isArray(hc.per_core_khz) && hc.per_core_khz.length ? hc.per_core_khz : null;
+  const nCores = Math.max(
+    rawCorePcts ? rawCorePcts.length : 0,
+    rawCoreKhz ? rawCoreKhz.length : 0,
+    +(hc.core_count || hc.cores || hm.device?.cpu_cores || ov?.board_capabilities?.cpu_cores || 0),
+    2,
+  );
+  const coreSummary = Array.from({ length: nCores }, (_, i) => {
+    const pv = rawCorePcts ? num(rawCorePcts[i]) : (i === 0 ? c0P : i === 1 ? c1P : cTot);
+    const mv = rawCoreKhz ? khzM(rawCoreKhz[i], hc.cpu0_khz, sl.cpu_cur_khz) : (i === 0 ? c0M : i === 1 ? c1M : c0M);
+    return nCores <= 4
+      ? `核心${i} ${fPct(pv, 0)}${mv ? ` (${mv}M)` : ''}`
+      : `C${i} ${fPct(pv, 0)}`;
+  }).join(' · ');
   const rawGov = String(hc.governor || sl.cpu_gov || '').trim().toLowerCase();
   const govText = GOV_LABEL[rawGov] || rawGov || '自动调频';
   const memT = pos(hMem.total_kb, sl.mem_total_kb, ov?.memory?.total_kb);
@@ -472,9 +488,9 @@ function buildHwDiag(ctx, st, act) {
     D(
       'grid-2',
       metricTile(
-        '双核处理器占用',
+        nCores === 2 ? '双核处理器占用' : `${nCores} 核处理器占用`,
         cTot !== null ? `${Math.round(cTot)}%` : c0M ? `${c0M} MHz` : '--',
-        `核心0 ${fPct(c0P, 0)}${c0M ? ` (${c0M}M)` : ''} · 核心1 ${fPct(c1P, 0)}${c1M ? ` (${c1M}M)` : ''}`,
+        coreSummary,
         cTot >= 85 ? 'danger' : cTot !== null ? 'info' : 'muted'
       ),
       metricTile(

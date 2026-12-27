@@ -126,8 +126,24 @@ function extractSys(ov) {
 
   const c0 = cpu.cpu0_pct != null ? clamp(cpu.cpu0_pct) : null;
   const c1 = cpu.cpu1_pct != null ? clamp(cpu.cpu1_pct) : null;
-  const cTot = cpu.total_pct != null ? clamp(cpu.total_pct) : c0 != null && c1 != null ? clamp((c0 + c1) / 2) : null;
   const k0 = +(cpu.cpu0_khz || npu.system?.cpu_cur_khz || 0), k1 = +(cpu.cpu1_khz || 0);
+  const rawPcts = Array.isArray(cpu.per_core_pct) && cpu.per_core_pct.length ? cpu.per_core_pct
+    : Array.isArray(cpu.cores_pct) && cpu.cores_pct.length ? cpu.cores_pct : null;
+  const rawKhz = Array.isArray(cpu.per_core_khz) && cpu.per_core_khz.length ? cpu.per_core_khz : null;
+  const coreCount = Math.max(
+    rawPcts ? rawPcts.length : 0,
+    rawKhz ? rawKhz.length : 0,
+    +(cpu.core_count || cpu.cores || home.device?.cpu_cores || ov?.board_capabilities?.cpu_cores || 0),
+    2,
+  );
+  const cores = Array.from({ length: coreCount }, (_, i) => {
+    const pv = rawPcts ? rawPcts[i] : (i === 0 ? cpu.cpu0_pct : i === 1 ? cpu.cpu1_pct : null);
+    const kv = rawKhz ? +rawKhz[i] : (i === 0 ? k0 : i === 1 ? (k1 || k0) : k0);
+    return { id: i, pct: pv != null ? clamp(pv) : null, mhz: kv > 0 ? Math.round(kv / 1000) : null };
+  });
+  const validCorePcts = cores.map((c) => c.pct).filter((v) => v != null);
+  const cTot = cpu.total_pct != null ? clamp(cpu.total_pct)
+    : validCorePcts.length ? clamp(validCorePcts.reduce((a, b) => a + b, 0) / validCorePcts.length) : null;
   const mTot = pos(mem.total_kb ?? ov?.memory?.total_kb);
   const avail = 'avail_kb' in mem ? mem.avail_kb : ov?.memory?.available_kb;
   const mAv = pos(avail);
@@ -174,8 +190,9 @@ function extractSys(ov) {
 
   return {
     home, npu, npuTop, homeNpu, cpu, mem, off, ferro6, woe, sec, fullconeOn, fullconeState,
-    c0, c1, cTot,
-    mhz0: k0 > 0 ? Math.round(k0 / 1000) : null, mhz1: k1 > 0 ? Math.round(k1 / 1000) : null,
+    c0, c1, cTot, coreCount, cores,
+    mhz0: cores[0]?.mhz ?? (k0 > 0 ? Math.round(k0 / 1000) : null),
+    mhz1: cores[1]?.mhz ?? (k1 > 0 ? Math.round(k1 / 1000) : null),
     sirq: cpu.sirq_pct != null ? Math.round(+cpu.sirq_pct) : null, irq: cpu.irq_pct != null ? Math.round(+cpu.irq_pct) : null,
     gov: String(cpu.governor || npu.system?.cpu_gov || '').toLowerCase(),
     mTot, mAv, mAct, mBuf, mSlab, mReading, mLayout, mFixed, shares, pools,
@@ -647,7 +664,7 @@ function openNodeModal(ctx, kind, ov, verdict) {
     body = el('div', 'stack',
       modalHero(renderBrandLogoSvg({ size: 42, variant: 'core', state: 'ok' }), `FerroOS ${fVer} · ${model}`, `${home.device?.kernel || 'Linux 7.3'} · 已运行 ${home.device?.uptime_sec != null ? fmtDuration(home.device.uptime_sec) : '--'}`),
       kvDl([
-        ['双核处理器', `CPU0 ${m.c0 ?? '--'}% · CPU1 ${m.c1 ?? '--'}%${m.mhz0 ? ` (${m.mhz0} MHz)` : ''}`, 1],
+        [m.coreCount === 2 ? '双核处理器' : `${m.coreCount} 核处理器`, `${m.cores.map((c) => `CPU${c.id} ${c.pct ?? '--'}%`).join(' · ')}${m.mhz0 ? ` (${m.mhz0} MHz)` : ''}`, 1],
         ['系统可用 / 系统可见', [m.mReading, m.mLayout, m.mFixed].filter(Boolean).join(' · '), 1],
         ['NPU 硬件转发', m.l2Rejected ? 'L2 桥降级' : m.hasFt ? `转发硬解 ${m.ftPct}% (${m.ftHw}/${m.ftTot}) · ZCAM ${m.zcC && m.zcU != null ? m.zcU + '/' + m.zcC : '--'}` : m.hwF > 0 ? `硬解 ${m.hwR.text} · ZCAM ${m.zcC && m.zcU != null ? m.zcU + '/' + m.zcC : '--'}` : m.l2Active ? `L2 硬件桥 (${m.l2brPonBridges})` : m.hwR.text, 1],
         ['无线 / 加密引擎', `${m.woe.active ? `WOE ${m.woe.stas} STA` : 'WOE 待命'} · ${m.sec.active ? `SEC ${fmtCount(m.sec.hwPackets)} 包` : m.sec.present ? 'SEC 待命' : 'SEC 未启用'}`, 1],
@@ -1007,7 +1024,7 @@ function createSiliconCtrl(ctx, getOv, expanded = false) {
   const fmtCore = (load, freq) => [load == null ? '—' : load + '%', freq && freq + ' MHz'].filter(Boolean).join(' · ');
   function details(key, m) {
     if (key === 'cpu') return [
-      ['CPU 0', fmtCore(m.c0, m.mhz0)], ['CPU 1', fmtCore(m.c1, m.mhz1)],
+      ...m.cores.map((c) => [`CPU ${c.id}`, fmtCore(c.pct, c.mhz)]),
       ['调频策略', GOV_MAP[m.gov]?.[0] || m.gov || '—'],
       ['负载 · 1 / 5 / 15 分钟', [m.cpu.load1 ?? m.npu.system?.load1, m.cpu.load5, m.cpu.load15].map(n => n ?? '—').join(' / ')],
       ['软中断', m.sirq == null ? '—' : m.sirq + '%'], ['硬中断', m.irq == null ? '—' : m.irq + '%'],
