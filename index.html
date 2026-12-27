@@ -854,9 +854,9 @@
             <h2 class="section-title">5 大芯片家族 · 19 款机型固件下载矩阵</h2>
             <p class="section-sub">严格区分 <strong>正式签名版</strong> 与 <strong>社区编译尝鲜版</strong>；下载前请务必核对设备铭牌、闪存布局与防砖红线。</p>
           </div>
-          <a class="icon-btn" href="https://github.com/Heroicus/FerroOS/releases/download/v6.1.2/SHA256SUMS.txt" target="_blank" rel="noopener">
+          <a class="icon-btn" href="https://github.com/Heroicus/FerroOS/releases/download/v6.1.2/SHA256SUMS-all.txt" target="_blank" rel="noopener">
             <span data-svg="led-panel-toggle" style="width:15px;height:15px;display:inline-flex;"></span>
-            <span>G100 · SHA256SUMS.txt</span>
+            <span>全平台 · SHA256SUMS-all.txt</span>
           </a>
         </div>
 
@@ -913,8 +913,8 @@
               <span data-svg="bttl-sec-shield"></span>
               <span>SHA-256 校验 · 双签 OTA · Ferro Doctor</span>
             </h3>
-            <pre class="code-block" id="cmd-ota"># 1. 校验 G100 发布包摘要
-sha256sum -c SHA256SUMS.txt
+            <pre class="code-block" id="cmd-ota"># 1. 校验已下载的固件摘要
+sha256sum --ignore-missing -c SHA256SUMS-all.txt
 
 # 2. 双签在线 OTA（自动校验板型与防降级）
 zte-ota status
@@ -961,7 +961,7 @@ qemu-system-x86_64 -m 1024 -smp 2 -nographic \
           <a href="./demo/">在线试玩沙盒</a>
           <a href="https://github.com/Heroicus/FerroOS" target="_blank" rel="noopener">源码仓库</a>
           <a href="https://github.com/Heroicus/FerroOS/releases/tag/v6.1.2" target="_blank" rel="noopener">v6.1.2 Release</a>
-          <a href="https://github.com/Heroicus/FerroOS/releases/download/v6.1.2/SHA256SUMS.txt" target="_blank" rel="noopener">SHA256SUMS</a>
+          <a href="https://github.com/Heroicus/FerroOS/releases/download/v6.1.2/SHA256SUMS-all.txt" target="_blank" rel="noopener">SHA256SUMS</a>
           <a href="https://github.com/Heroicus/FerroOS/issues" target="_blank" rel="noopener">实机反馈</a>
         </div>
       </div>
@@ -1250,13 +1250,13 @@ qemu-system-x86_64 -m 1024 -smp 2 -nographic \
             "label": "FPGA 变体固件 (.itb)",
             "filename": "FerroOS-TYFZA1-2P5G-6.1.2-squashfs-sysupgrade.itb",
             "primary": true,
-            "sha256": "PENDING_BUILD_SHA256"
+            "sha256": "5993f99aed345a11c4dc52c986f1042807314b5683fa282a65280cc56c73e64b"
           },
           {
             "label": "UMM1001M ASIC 变体 (.itb)",
             "filename": "FerroOS-TYFZA1-2P5G-ASIC-6.1.2-squashfs-sysupgrade.itb",
             "primary": false,
-            "sha256": "PENDING_BUILD_SHA256"
+            "sha256": "791bc3f2ccdd8ae6d368f2e1e6df6a68cbb6a6809013b69ae111885f6587ac51"
           }
         ]
       },
@@ -1286,7 +1286,7 @@ qemu-system-x86_64 -m 1024 -smp 2 -nographic \
             "label": "PT1500 纯有线弱电箱版 (.itb)",
             "filename": "FerroOS-PT1500-2P5G-6.1.2-squashfs-sysupgrade.itb",
             "primary": true,
-            "sha256": "PENDING_BUILD_SHA256"
+            "sha256": "255f82674a916a7db9b2a0149fb47752f4c805ffec7846d7b1079acf6da69042"
           }
         ]
       },
@@ -1316,7 +1316,7 @@ qemu-system-x86_64 -m 1024 -smp 2 -nographic \
             "label": "PT1570 Wi-Fi 6 + USB3 版 (.itb)",
             "filename": "FerroOS-PT1570-2P5G-6.1.2-squashfs-sysupgrade.itb",
             "primary": true,
-            "sha256": "PENDING_BUILD_SHA256"
+            "sha256": "bf412a92af035a133da051768d85a77adc2fb1257154d32c2c0d4922bd29d450"
           }
         ]
       },
@@ -1346,7 +1346,7 @@ qemu-system-x86_64 -m 1024 -smp 2 -nographic \
             "label": "GPON / EPON 固件 (.itb)",
             "filename": "FerroOS-TYFCA1-2P5G-6.1.2-squashfs-sysupgrade.itb",
             "primary": true,
-            "sha256": "PENDING_BUILD_SHA256"
+            "sha256": "feea07f1e8351b0b2648b452464db56d6fc772ac6b91dfe0208e6cb2f3fa5c17"
           }
         ]
       },
@@ -1535,13 +1535,13 @@ qemu-system-x86_64 -m 1024 -smp 2 -nographic \
             "label": "NanoPi R6S 镜像 (.img.gz)",
             "filename": "FerroOS-NanoPi-R6S-6.1.2-squashfs-sysupgrade.img.gz",
             "primary": true,
-            "sha256": "PENDING_BUILD_SHA256"
+            "sha256": "02b9d447e8c21d702a598b5aa3564313b45876217c18e980688f32e393aeae50"
           },
           {
             "label": "NanoPi R6C 镜像 (.img.gz)",
             "filename": "FerroOS-NanoPi-R6C-6.1.2-squashfs-sysupgrade.img.gz",
             "primary": false,
-            "sha256": "PENDING_BUILD_SHA256"
+            "sha256": "77029d4982cfe449ba0f06a2046c1266c6f986005e54b1f9bb1fb07409dedc5b"
           }
         ]
       },
@@ -1571,7 +1571,7 @@ qemu-system-x86_64 -m 1024 -smp 2 -nographic \
             "label": "NanoPi R5S 镜像 (.img.gz)",
             "filename": "FerroOS-NanoPi-R5S-6.1.2-squashfs-sysupgrade.img.gz",
             "primary": true,
-            "sha256": "PENDING_BUILD_SHA256"
+            "sha256": "f6db8b0b3d2e05b2cc6312130ecdb0eb453c661f7cf379448b44de4310530756"
           }
         ]
       },
@@ -1772,8 +1772,8 @@ qemu-system-x86_64 -m 1024 -smp 2 -nographic \
         var shaDisplay = hasSha
           ? 'SHA-256: ' + asset.sha256.slice(0, 14) + '…' + asset.sha256.slice(-8)
           : isSyncing
-            ? 'SHA-256: v6.1.2 构建签名同步中 · 见 SHA256SUMS.txt'
-            : 'SHA-256: v6.1.2 编译完成后自动回填 · 见 SHA256SUMS.txt';
+            ? 'SHA-256: v6.1.2 构建签名同步中 · 见 SHA256SUMS-all.txt'
+            : 'SHA-256: v6.1.2 编译完成后自动回填 · 见 SHA256SUMS-all.txt';
         var shaCls = hasSha ? 'sha-text--ok' : (isSyncing ? 'sha-text--sync' : '');
         var copyBtn = hasSha
           ? '<button type="button" class="copy-mini" data-copy-text="' + escapeHtml(asset.sha256) + '">复制摘要</button>'
