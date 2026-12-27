@@ -1,0 +1,1894 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="light">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>FerroOS · 开源全栈 C+Rust 多平台光猫与路由器操作系统</title>
+  <meta name="description" content="Heroicus/FerroOS 官方固件与在线试玩门户：OpenWrt 25.12 · 零 LuCI · 单二进制 zte-core · Ferro MCP · Ferro Doctor · Ferro Vault · 19 款多芯片光猫与路由器全覆盖。">
+  <script>
+    (function () {
+      try {
+        var params = new URLSearchParams(window.location.search);
+        var q = params.get('theme');
+        var saved = localStorage.getItem('ferroos-portal-theme');
+        var dark = window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches;
+        var theme = (q === 'dark' || q === 'light') ? q : (saved === 'dark' || saved === 'light') ? saved : (dark ? 'dark' : 'light');
+        document.documentElement.setAttribute('data-theme', theme);
+      } catch (e) {}
+    })();
+  </script>
+  <style>
+    /* ======================================================================
+       FerroOS v6.1.2 · Shadcnblocks × Apple Glacier Blue / Midnight Sapphire
+       Exact design tokens aligned with ZWRT-310-ferroos commit 512fc856
+       Zero CDN · Zero external fonts · Self-contained single-file portal
+       ====================================================================== */
+    :root,
+    html[data-theme="light"] {
+      color-scheme: light;
+      --font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Display", "SF Pro Text", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", system-ui, sans-serif;
+      --font-mono: "SF Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+
+      --canvas-solid: #EFF5FE;
+      --canvas-bg:
+        radial-gradient(920px 440px at 8% -6%, rgba(59, 130, 246, 0.14) 0%, rgba(59, 130, 246, 0) 68%),
+        radial-gradient(840px 420px at 94% -4%, rgba(56, 189, 248, 0.12) 0%, rgba(56, 189, 248, 0) 66%),
+        linear-gradient(180deg, #F2F7FF 0%, #F7FAFF 45%, #EFF5FE 100%);
+
+      --ink-1: #0F172A;
+      --ink-2: #334155;
+      --ink-3: #64748B;
+      --ink-4: #94A3B8;
+
+      --bg-card: #FFFFFF;
+      --bg-card-glass: rgba(255, 255, 255, 0.92);
+      --bg-nav-glass: rgba(248, 251, 255, 0.88);
+      --bg-subtle: #F5F9FF;
+      --bg-hover: #EEF4FD;
+      --track-bg: #EAF1FC;
+      --seg-active-bg: #FFFFFF;
+      --seg-active-shadow: 0 1px 2px rgba(37, 99, 235, 0.12);
+
+      --border: #DCE7F7;
+      --border-hairline: #EBF2FC;
+      --border-strong: #C2D6F2;
+
+      --accent: #2563EB;
+      --accent-hi: #1D4ED8;
+      --accent-soft: rgba(37, 99, 235, 0.10);
+      --accent-line: rgba(37, 99, 235, 0.25);
+      --nav-active-bg: #EBF3FF;
+      --nav-active-fg: #1D4ED8;
+
+      --topo-track-bg: #F5F9FF;
+      --topo-track-border: #DBEAFE;
+
+      --ok: #10B981;
+      --ok-text: #047857;
+      --ok-soft: rgba(16, 185, 129, 0.11);
+      --ok-line: rgba(16, 185, 129, 0.28);
+
+      --warn: #D97706;
+      --warn-text: #B45309;
+      --warn-soft: rgba(217, 119, 6, 0.10);
+      --warn-line: rgba(217, 119, 6, 0.26);
+
+      --danger: #DC2626;
+      --danger-text: #B91C1C;
+      --danger-soft: rgba(220, 38, 38, 0.09);
+      --danger-line: rgba(220, 38, 38, 0.24);
+
+      --fo-accent: #2563EB;
+      --fo-link: #10B981;
+      --fo-metal: #B45309;
+      --fo-alert: #DC2626;
+
+      --shadow-card: 0 1px 3px rgba(37, 99, 235, 0.05), 0 8px 24px -12px rgba(37, 99, 235, 0.08);
+      --shadow-lift: 0 4px 12px rgba(37, 99, 235, 0.08), 0 14px 32px -12px rgba(37, 99, 235, 0.13);
+      --ring: 0 0 0 2px #FFFFFF, 0 0 0 4px #2563EB;
+    }
+
+    html[data-theme="dark"] {
+      color-scheme: dark;
+      --canvas-solid: #080C14;
+      --canvas-bg:
+        radial-gradient(920px 440px at 14% -8%, rgba(59, 130, 246, 0.14) 0%, rgba(59, 130, 246, 0) 68%),
+        radial-gradient(820px 400px at 90% -4%, rgba(14, 165, 233, 0.09) 0%, rgba(14, 165, 233, 0) 64%),
+        linear-gradient(180deg, #080C14 0%, #0A101D 100%);
+
+      --ink-1: #F8FAFC;
+      --ink-2: #CBD5E1;
+      --ink-3: #94A3B8;
+      --ink-4: #64748B;
+
+      --bg-card: #0F1624;
+      --bg-card-glass: rgba(15, 22, 36, 0.92);
+      --bg-nav-glass: rgba(13, 19, 32, 0.90);
+      --bg-subtle: #131D2F;
+      --bg-hover: #1B2840;
+      --track-bg: #162236;
+      --seg-active-bg: #1E2D47;
+      --seg-active-shadow: 0 1px 2px rgba(0, 0, 0, 0.45);
+
+      --border: #1E2B42;
+      --border-hairline: #182336;
+      --border-strong: #2B3D5C;
+
+      --accent: #3B82F6;
+      --accent-hi: #60A5FA;
+      --accent-soft: rgba(59, 130, 246, 0.16);
+      --accent-line: rgba(59, 130, 246, 0.36);
+      --nav-active-bg: rgba(59, 130, 246, 0.16);
+      --nav-active-fg: #60A5FA;
+
+      --topo-track-bg: #131D2F;
+      --topo-track-border: #22324D;
+
+      --ok: #10B981;
+      --ok-text: #34D399;
+      --ok-soft: rgba(16, 185, 129, 0.15);
+      --ok-line: rgba(16, 185, 129, 0.34);
+
+      --warn: #F59E0B;
+      --warn-text: #FBBF24;
+      --warn-soft: rgba(245, 158, 11, 0.13);
+      --warn-line: rgba(245, 158, 11, 0.32);
+
+      --danger: #EF4444;
+      --danger-text: #FCA5A5;
+      --danger-soft: rgba(239, 68, 68, 0.14);
+      --danger-line: rgba(239, 68, 68, 0.32);
+
+      --fo-accent: #60A5FA;
+      --fo-link: #34D399;
+      --fo-metal: #EAB308;
+      --fo-alert: #F87171;
+
+      --shadow-card: 0 1px 3px rgba(0, 0, 0, 0.40), 0 8px 24px -12px rgba(37, 99, 235, 0.14);
+      --shadow-lift: 0 4px 12px rgba(0, 0, 0, 0.45), 0 14px 32px -12px rgba(37, 99, 235, 0.22);
+      --ring: 0 0 0 2px #080C14, 0 0 0 4px #3B82F6;
+    }
+
+    *, *::before, *::after { box-sizing: border-box; }
+    html {
+      background-color: var(--canvas-solid);
+      background-image: var(--canvas-bg);
+      background-attachment: fixed;
+      scroll-behavior: smooth;
+      -webkit-font-smoothing: antialiased;
+      text-rendering: optimizeLegibility;
+    }
+    body {
+      margin: 0;
+      min-height: 100vh;
+      font-family: var(--font-sans);
+      font-size: 14px;
+      line-height: 1.55;
+      color: var(--ink-1);
+      background: transparent;
+      overflow-x: clip;
+    }
+    a { color: inherit; text-decoration: none; }
+    button, input { font-family: inherit; }
+    :focus-visible { outline: none; box-shadow: var(--ring); }
+
+    .container {
+      width: min(100% - 32px, 1280px);
+      margin-inline: auto;
+    }
+
+    .glass-card {
+      background: var(--bg-card-glass);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      box-shadow: var(--shadow-card);
+      backdrop-filter: blur(12px);
+      -webkit-backdrop-filter: blur(12px);
+    }
+
+    /* Sticky Top Navigation */
+    .site-header { position: sticky; top: 0; z-index: 40; padding: 12px 0; }
+    .nav-shell {
+      display: flex; align-items: center; justify-content: space-between; gap: 12px;
+      min-height: 54px; padding: 8px 14px;
+      background: var(--bg-nav-glass); border: 1px solid var(--border);
+      border-radius: 14px; box-shadow: var(--shadow-card);
+      backdrop-filter: blur(14px); -webkit-backdrop-filter: blur(14px);
+    }
+    .brand { display: inline-flex; align-items: center; gap: 10px; min-width: 0; flex-shrink: 0; }
+    .brand-mark { display: inline-flex; width: 30px; height: 30px; flex-shrink: 0; --fo-badge: inline; }
+    .brand-mark svg { width: 30px; height: 30px; display: block; }
+    .brand-text { display: flex; flex-direction: column; line-height: 1.15; }
+    .brand-name { font-size: 15px; font-weight: 700; letter-spacing: -0.02em; color: var(--ink-1); }
+    .brand-sub { font-size: 11px; color: var(--ink-3); font-weight: 500; }
+    .nav-links { display: flex; align-items: center; gap: 4px; }
+    .nav-link {
+      padding: 6px 11px; border-radius: 8px; font-size: 13px; font-weight: 550; color: var(--ink-2);
+      transition: background 140ms ease, color 140ms ease;
+    }
+    .nav-link:hover { background: var(--bg-hover); color: var(--ink-1); }
+    .nav-link--demo {
+      background: var(--nav-active-bg); color: var(--nav-active-fg); border: 1px solid var(--accent-line);
+      font-weight: 650;
+    }
+    .nav-link--demo:hover { background: var(--accent-soft); color: var(--nav-active-fg); }
+    .nav-actions { display: flex; align-items: center; gap: 8px; flex-shrink: 0; }
+    .ver-pill {
+      display: inline-flex; align-items: center; gap: 6px; padding: 4px 10px;
+      border-radius: 9999px; background: var(--ok-soft); border: 1px solid var(--ok-line);
+      color: var(--ok-text); font-size: 12px; font-weight: 600;
+      font-variant-numeric: tabular-nums; white-space: nowrap;
+    }
+    .ver-dot { width: 7px; height: 7px; border-radius: 9999px; background: var(--ok); flex-shrink: 0; }
+    .icon-btn {
+      display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+      height: 34px; padding: 0 11px; border-radius: 9px;
+      border: 1px solid var(--border); background: var(--bg-card); color: var(--ink-2);
+      font-size: 12.5px; font-weight: 600; cursor: pointer;
+      transition: background 140ms ease, border-color 140ms ease, color 140ms ease;
+    }
+    .icon-btn:hover { background: var(--bg-hover); border-color: var(--border-strong); color: var(--ink-1); }
+    .icon-btn svg { width: 15px; height: 15px; flex-shrink: 0; }
+    .icon-btn--square { width: 34px; padding: 0; }
+
+    /* Hero Section */
+    .hero { padding: 24px 0 20px; }
+    .hero-grid {
+      display: grid; grid-template-columns: minmax(0, 1.12fr) minmax(0, 0.88fr);
+      gap: 20px; align-items: stretch;
+    }
+    .hero-copy {
+      padding: 26px 28px; display: flex; flex-direction: column;
+      justify-content: space-between; gap: 16px;
+    }
+    .eyebrow {
+      display: inline-flex; align-items: center; gap: 8px; width: fit-content; max-width: 100%;
+      padding: 5px 12px; border-radius: 9999px;
+      background: var(--nav-active-bg); border: 1px solid var(--accent-line);
+      color: var(--nav-active-fg); font-size: 12px; font-weight: 600;
+    }
+    .eyebrow-dot { width: 6px; height: 6px; border-radius: 9999px; background: var(--accent); flex-shrink: 0; }
+    .hero-title {
+      margin: 0; font-size: clamp(26px, 2.75vw, 36px); font-weight: 750;
+      letter-spacing: -0.03em; line-height: 1.18; color: var(--ink-1);
+    }
+    .hero-title span { color: var(--accent); }
+    .hero-desc { margin: 0; font-size: 14.2px; line-height: 1.65; color: var(--ink-2); max-width: 58ch; }
+    .hero-tags { display: flex; flex-wrap: wrap; gap: 7px; }
+    .spec-chip {
+      display: inline-flex; align-items: center; gap: 5px; padding: 4px 10px;
+      border-radius: 8px; background: var(--bg-subtle); border: 1px solid var(--border);
+      color: var(--ink-2); font-size: 12px; font-weight: 550;
+    }
+    .spec-chip code { font-family: var(--font-mono); font-size: 11.5px; color: var(--nav-active-fg); }
+    .hero-ctas { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; padding-top: 2px; }
+    .btn {
+      display: inline-flex; align-items: center; justify-content: center; gap: 7px;
+      height: 39px; padding: 0 16px; border-radius: 9px;
+      font-size: 13.5px; font-weight: 650; border: 1px solid transparent;
+      cursor: pointer; white-space: nowrap;
+      transition: background 140ms ease, border-color 140ms ease, transform 120ms ease, box-shadow 140ms ease;
+    }
+    .btn:active { transform: translateY(0.5px); }
+    .btn-primary {
+      background: linear-gradient(135deg, #2563EB 0%, #1D4ED8 100%);
+      color: #FFFFFF;
+      box-shadow: 0 2px 4px rgba(37, 99, 235, 0.28), 0 8px 20px -6px rgba(37, 99, 235, 0.50);
+    }
+    .btn-primary:hover {
+      background: linear-gradient(135deg, #1D4ED8 0%, #1E40AF 100%);
+      box-shadow: 0 4px 10px rgba(37, 99, 235, 0.34), 0 10px 24px -6px rgba(37, 99, 235, 0.55);
+    }
+    .btn-secondary { background: var(--bg-card); border-color: var(--border); color: var(--ink-1); }
+    .btn-secondary:hover { background: var(--bg-hover); border-color: var(--border-strong); }
+    .btn-ghost { background: transparent; border-color: transparent; color: var(--ink-2); padding: 0 10px; }
+    .btn-ghost:hover { background: var(--bg-hover); color: var(--ink-1); }
+
+    /* Hero Right: Workbench Preview Card */
+    .hero-panel {
+      padding: 18px 20px; display: flex; flex-direction: column;
+      justify-content: space-between; gap: 13px;
+    }
+    .panel-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+    .panel-title { display: inline-flex; align-items: center; gap: 8px; font-size: 13px; font-weight: 650; color: var(--ink-1); }
+    .panel-badge {
+      font-size: 11px; font-weight: 600; padding: 3px 8px; border-radius: 9999px;
+      background: var(--ok-soft); border: 1px solid var(--ok-line); color: var(--ok-text);
+      white-space: nowrap;
+    }
+    .topo-strip {
+      display: flex; align-items: center; justify-content: space-between; gap: 6px;
+      padding: 9px 10px; border-radius: 10px;
+      background: var(--topo-track-bg); border: 1px solid var(--topo-track-border);
+      overflow: hidden;
+    }
+    .topo-node { display: inline-flex; align-items: center; gap: 6px; min-width: 0; flex-shrink: 0; }
+    .topo-ic {
+      display: inline-flex; align-items: center; justify-content: center;
+      width: 28px; height: 28px; border-radius: 7px;
+      background: var(--bg-card); border: 1px solid var(--border); color: var(--ink-1); flex-shrink: 0;
+    }
+    .topo-ic--router { width: 34px; }
+    .topo-ic svg { width: 16px; height: 16px; display: block; }
+    .topo-ic--router svg { width: 26px; height: 18px; }
+    .topo-meta { display: flex; flex-direction: column; line-height: 1.18; }
+    .topo-meta strong { font-size: 11px; font-weight: 650; color: var(--ink-1); white-space: nowrap; }
+    .topo-meta span { font-size: 10px; color: var(--ink-3); white-space: nowrap; }
+    .topo-wire {
+      flex: 1; min-width: 6px; height: 2px; border-radius: 2px;
+      background: linear-gradient(90deg, var(--accent), var(--ok)); opacity: 0.72;
+    }
+    .kpi-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
+    .kpi-tile { padding: 10px 12px; border-radius: 10px; background: var(--bg-subtle); border: 1px solid var(--border); }
+    .kpi-label { font-size: 11.5px; color: var(--ink-3); font-weight: 550; }
+    .kpi-val {
+      margin-top: 2px; font-size: 17.5px; font-weight: 700; letter-spacing: -0.02em;
+      color: var(--ink-1); font-variant-numeric: tabular-nums;
+    }
+    .kpi-sub {
+      margin-top: 2px; font-size: 10.8px; color: var(--ink-3);
+      white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+    }
+    .port-strip-demo { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 6px; }
+    .port-mini {
+      display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 4px;
+      padding: 7px 4px; border-radius: 9px; background: var(--bg-card); border: 1px solid var(--border);
+      text-align: center;
+    }
+    .port-mini--active { background: linear-gradient(180deg, var(--bg-card) 0%, var(--accent-soft) 100%); border-color: var(--accent-line); }
+    .port-mini--ok { background: linear-gradient(180deg, var(--bg-card) 0%, var(--ok-soft) 100%); border-color: var(--ok-line); }
+    .port-mini svg { width: 24px; height: 19px; display: block; color: var(--ink-1); }
+    .port-mini span { font-size: 10px; font-weight: 600; color: var(--ink-2); white-space: nowrap; }
+    .sandbox-bar {
+      display: flex; align-items: center; justify-content: space-between; gap: 10px;
+      padding: 8px 11px; border-radius: 9px;
+      background: var(--nav-active-bg); border: 1px solid var(--accent-line);
+      font-size: 12px; color: var(--nav-active-fg); font-weight: 600;
+      transition: background 140ms ease;
+    }
+    .sandbox-bar:hover { background: var(--accent-soft); }
+
+    /* 4 Flagship Superpowers Bento */
+    .pillars-section { padding: 4px 0 26px; }
+    .pillars-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 14px; }
+    .pillar-card {
+      padding: 16px 18px; display: flex; flex-direction: column; gap: 8px;
+      transition: border-color 140ms ease, box-shadow 140ms ease;
+    }
+    .pillar-card:hover { border-color: var(--border-strong); box-shadow: var(--shadow-lift); }
+    .pillar-head { display: flex; align-items: center; gap: 10px; }
+    .pillar-ic {
+      display: inline-flex; align-items: center; justify-content: center;
+      width: 34px; height: 34px; border-radius: 9px;
+      background: var(--bg-subtle); border: 1px solid var(--border); color: var(--ink-1); flex-shrink: 0;
+    }
+    .pillar-ic svg { width: 19px; height: 19px; display: block; }
+    .pillar-title-wrap { min-width: 0; }
+    .pillar-tag {
+      font-size: 10.5px; font-weight: 650; color: var(--accent);
+      text-transform: uppercase; letter-spacing: 0.04em; line-height: 1.1;
+    }
+    .pillar-title { margin: 2px 0 0; font-size: 14px; font-weight: 700; color: var(--ink-1); line-height: 1.25; }
+    .pillar-text { margin: 0; font-size: 12.4px; line-height: 1.55; color: var(--ink-3); }
+    .pillar-text code {
+      font-family: var(--font-mono); font-size: 11px; padding: 0 4px;
+      border-radius: 4px; background: var(--bg-subtle); border: 1px solid var(--border); color: var(--ink-2);
+    }
+
+    /* Section Headers */
+    .section-block { padding: 14px 0 30px; }
+    .section-head {
+      display: flex; align-items: flex-end; justify-content: space-between;
+      flex-wrap: wrap; gap: 12px; margin-bottom: 16px;
+    }
+    .section-kicker {
+      font-size: 11.5px; font-weight: 650; text-transform: uppercase;
+      letter-spacing: 0.06em; color: var(--accent); margin-bottom: 4px;
+    }
+    .section-title { margin: 0; font-size: 22px; font-weight: 700; letter-spacing: -0.025em; color: var(--ink-1); }
+    .section-sub { margin: 4px 0 0; font-size: 13.5px; color: var(--ink-3); }
+
+    /* Interactive 5-Family Hardware Filter Bar */
+    .filter-shell { padding: 14px 16px; margin-bottom: 18px; display: flex; flex-direction: column; gap: 12px; }
+    .tabs-row {
+      display: flex; align-items: center; flex-wrap: wrap; gap: 6px; padding: 4px;
+      border-radius: 10px; background: var(--track-bg); border: 1px solid var(--border-hairline);
+    }
+    .cat-tab {
+      display: inline-flex; align-items: center; gap: 7px; padding: 7px 12px;
+      border-radius: 8px; border: 1px solid transparent; background: transparent;
+      color: var(--ink-2); font-size: 13px; font-weight: 600; cursor: pointer; white-space: nowrap;
+      transition: background 140ms ease, color 140ms ease, box-shadow 140ms ease, border-color 140ms ease;
+    }
+    .cat-tab:hover { color: var(--ink-1); background: var(--bg-hover); }
+    .cat-tab[aria-selected="true"] {
+      background: var(--seg-active-bg); color: var(--nav-active-fg);
+      border-color: var(--accent-line); box-shadow: var(--seg-active-shadow);
+    }
+    .tab-count {
+      display: inline-flex; align-items: center; justify-content: center;
+      min-width: 20px; height: 18px; padding: 0 6px; border-radius: 9999px;
+      background: var(--bg-subtle); color: var(--ink-3);
+      font-size: 11px; font-weight: 650; font-variant-numeric: tabular-nums;
+    }
+    .cat-tab[aria-selected="true"] .tab-count { background: var(--accent-soft); color: var(--nav-active-fg); }
+    .filter-controls {
+      display: flex; align-items: center; justify-content: space-between;
+      flex-wrap: wrap; gap: 10px;
+    }
+    .status-pills { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; }
+    .status-btn {
+      display: inline-flex; align-items: center; gap: 6px; height: 30px; padding: 0 11px;
+      border-radius: 9999px; border: 1px solid var(--border); background: var(--bg-card);
+      color: var(--ink-2); font-size: 12px; font-weight: 600; cursor: pointer;
+      transition: background 140ms ease, border-color 140ms ease, color 140ms ease;
+    }
+    .status-btn:hover { background: var(--bg-hover); color: var(--ink-1); }
+    .status-btn.is-active { background: var(--nav-active-bg); border-color: var(--accent-line); color: var(--nav-active-fg); }
+    .status-btn.is-active[data-status="verified"] { background: var(--ok-soft); border-color: var(--ok-line); color: var(--ok-text); }
+    .status-btn.is-active[data-status="community"] { background: var(--warn-soft); border-color: var(--warn-line); color: var(--warn-text); }
+    .search-group {
+      display: flex; align-items: center; gap: 10px;
+      flex: 1 1 240px; max-width: 390px; min-width: 220px; margin-left: auto;
+    }
+    .search-box { position: relative; flex: 1; min-width: 0; }
+    .search-box svg {
+      position: absolute; left: 10px; top: 50%; transform: translateY(-50%);
+      width: 14px; height: 14px; color: var(--ink-4); pointer-events: none;
+    }
+    .search-input {
+      width: 100%; height: 32px; padding: 0 10px 0 30px; border-radius: 8px;
+      border: 1px solid var(--border); background: var(--bg-card); color: var(--ink-1); font-size: 12.5px;
+    }
+    .search-input::placeholder { color: var(--ink-4); }
+    .match-meta { font-size: 12px; color: var(--ink-3); font-variant-numeric: tabular-nums; white-space: nowrap; }
+
+    /* Hardware Board Cards Grid */
+    .boards-grid {
+      display: grid; grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 16px; align-items: stretch;
+    }
+    .board-card {
+      padding: 18px; display: flex; flex-direction: column; gap: 12px;
+      transition: transform 160ms ease, box-shadow 160ms ease, border-color 160ms ease;
+    }
+    .board-card:hover { border-color: var(--border-strong); box-shadow: var(--shadow-lift); }
+    .board-card--verified { border-color: var(--ok-line); }
+    .board-top { display: flex; align-items: flex-start; justify-content: space-between; gap: 10px; }
+    .board-id-col { min-width: 0; }
+    .board-name { margin: 0; font-size: 16px; font-weight: 700; letter-spacing: -0.02em; color: var(--ink-1); line-height: 1.25; }
+    .board-sub { margin-top: 3px; display: flex; align-items: center; flex-wrap: wrap; gap: 6px; }
+    .compat-code {
+      display: inline-block; padding: 1px 6px; border-radius: 5px;
+      background: var(--bg-subtle); border: 1px solid var(--border);
+      font-family: var(--font-mono); font-size: 11px; color: var(--ink-2); overflow-wrap: anywhere;
+    }
+    .cat-tag { font-size: 11px; font-weight: 600; color: var(--ink-3); }
+    .badge {
+      display: inline-flex; align-items: center; gap: 5px; padding: 4px 9px;
+      border-radius: 9999px; font-size: 11.5px; font-weight: 650; white-space: nowrap; flex-shrink: 0;
+    }
+    .badge--verified { background: var(--ok-soft); border: 1px solid var(--ok-line); color: var(--ok-text); }
+    .badge--community { background: var(--warn-soft); border: 1px solid var(--warn-line); color: var(--warn-text); }
+    .badge-dot { width: 6.5px; height: 6.5px; border-radius: 9999px; background: currentColor; flex-shrink: 0; }
+    .badge svg { width: 12px; height: 12px; flex-shrink: 0; }
+
+    .hw-pills { display: flex; flex-wrap: wrap; gap: 6px; }
+    .hw-pill {
+      display: inline-flex; align-items: center; gap: 5px; padding: 3px 8px;
+      border-radius: 7px; background: var(--bg-subtle); border: 1px solid var(--border);
+      font-size: 11px; font-weight: 600; color: var(--ink-2);
+    }
+    .hw-pill svg { width: 15px; height: 13px; display: block; flex-shrink: 0; }
+
+    .specs-well {
+      display: grid; grid-template-columns: minmax(0, 1fr); gap: 6px;
+      padding: 11px 12px; border-radius: 10px; background: var(--bg-subtle); border: 1px solid var(--border);
+    }
+    .spec-row {
+      display: grid; grid-template-columns: 68px minmax(0, 1fr);
+      gap: 8px; align-items: baseline; font-size: 12px; line-height: 1.45;
+    }
+    .spec-row + .spec-row { padding-top: 6px; border-top: 1px solid var(--border-hairline); }
+    .spec-k { color: var(--ink-3); font-weight: 600; font-size: 11.5px; white-space: nowrap; }
+    .spec-v { color: var(--ink-1); font-weight: 500; overflow-wrap: anywhere; }
+
+    .warn-box {
+      display: flex; align-items: flex-start; gap: 8px; padding: 9px 11px;
+      border-radius: 9px; font-size: 11.8px; line-height: 1.48;
+      border: 1px solid var(--warn-line); background: var(--warn-soft); color: var(--warn-text);
+    }
+    .warn-box--danger { border-color: var(--danger-line); background: var(--danger-soft); color: var(--danger-text); }
+    .warn-ic { width: 16px; height: 16px; margin-top: 1px; flex-shrink: 0; }
+    .warn-ic svg { width: 16px; height: 16px; display: block; }
+    .warn-box strong { font-weight: 700; }
+
+    .card-footer { margin-top: auto; padding-top: 4px; display: flex; flex-direction: column; gap: 8px; }
+    .asset-item {
+      display: flex; flex-direction: column; gap: 5px; padding: 9px 10px;
+      border-radius: 9px; background: var(--bg-card); border: 1px solid var(--border);
+    }
+    .asset-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+    .asset-meta { min-width: 0; display: flex; flex-direction: column; gap: 1px; }
+    .asset-label { font-size: 12px; font-weight: 650; color: var(--ink-1); }
+    .asset-file { font-family: var(--font-mono); font-size: 10.8px; color: var(--ink-3); overflow-wrap: anywhere; }
+    .dl-btn {
+      display: inline-flex; align-items: center; justify-content: center; gap: 5px;
+      height: 30px; padding: 0 11px; border-radius: 7px; font-size: 12px; font-weight: 650;
+      white-space: nowrap; flex-shrink: 0;
+      transition: background 140ms ease, border-color 140ms ease, color 140ms ease;
+    }
+    .dl-btn--primary { background: var(--accent); color: #FFFFFF; }
+    .dl-btn--primary:hover { background: var(--accent-hi); }
+    .dl-btn--secondary { background: var(--bg-subtle); border: 1px solid var(--border); color: var(--ink-1); }
+    .dl-btn--secondary:hover { background: var(--bg-hover); border-color: var(--border-strong); }
+    .asset-sha-row {
+      display: flex; align-items: center; justify-content: space-between; gap: 8px;
+      padding-top: 4px; border-top: 1px dashed var(--border-hairline);
+      font-size: 10.8px; color: var(--ink-3);
+    }
+    .sha-text { font-family: var(--font-mono); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .sha-text--ok { color: var(--ok-text); }
+    .sha-text--sync { color: var(--nav-active-fg); }
+    .copy-mini {
+      border: 1px solid var(--border); background: var(--bg-subtle); color: var(--ink-2);
+      border-radius: 5px; padding: 2px 7px; font-size: 10.5px; font-weight: 600;
+      cursor: pointer; flex-shrink: 0;
+    }
+    .copy-mini:hover { background: var(--bg-hover); color: var(--ink-1); }
+    .release-link-row {
+      display: flex; align-items: center; justify-content: space-between; gap: 8px;
+      font-size: 11.5px; color: var(--ink-3); padding-top: 2px;
+    }
+    .release-link { color: var(--nav-active-fg); font-weight: 600; }
+    .release-link:hover { text-decoration: underline; text-underline-offset: 3px; }
+
+    .empty-state { grid-column: 1 / -1; padding: 40px 20px; text-align: center; color: var(--ink-3); }
+    .empty-state strong { display: block; color: var(--ink-1); font-size: 15px; margin-bottom: 6px; }
+
+    /* Safety, OTA & Quick-Start Guides */
+    .guides-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 16px; }
+    .guide-card { padding: 18px 20px; display: flex; flex-direction: column; gap: 10px; }
+    .guide-title {
+      margin: 0; font-size: 15px; font-weight: 650; color: var(--ink-1);
+      display: flex; align-items: center; gap: 8px;
+    }
+    .guide-title svg { width: 18px; height: 18px; flex-shrink: 0; }
+    .guide-list {
+      margin: 0; padding-left: 18px; display: flex; flex-direction: column; gap: 6px;
+      font-size: 12.6px; color: var(--ink-2);
+    }
+    .guide-list code {
+      font-family: var(--font-mono); font-size: 11.4px; padding: 1px 5px;
+      border-radius: 4px; background: var(--bg-subtle); border: 1px solid var(--border); color: var(--ink-1);
+    }
+    .code-block {
+      margin: 0; padding: 11px 12px; border-radius: 9px;
+      background: var(--bg-subtle); border: 1px solid var(--border);
+      font-family: var(--font-mono); font-size: 11.3px; line-height: 1.55; color: var(--ink-1);
+      overflow-x: auto; white-space: pre-wrap; overflow-wrap: anywhere;
+    }
+    .guide-foot {
+      margin-top: auto; display: flex; align-items: center; justify-content: space-between;
+      gap: 8px; font-size: 12px; color: var(--ink-3);
+    }
+
+    /* Footer */
+    .site-footer { padding: 14px 0 36px; }
+    .footer-shell {
+      padding: 18px 22px; display: flex; flex-wrap: wrap;
+      align-items: center; justify-content: space-between; gap: 14px;
+    }
+    .footer-left { display: flex; align-items: center; gap: 10px; min-width: 0; }
+    .footer-note { font-size: 12px; color: var(--ink-3); line-height: 1.45; }
+    .footer-links { display: flex; flex-wrap: wrap; align-items: center; gap: 14px; font-size: 12.5px; font-weight: 600; color: var(--ink-2); }
+    .footer-links a:hover { color: var(--nav-active-fg); }
+
+    @media (max-width: 1140px) {
+      .boards-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+      .pillars-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+      .guides-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    }
+    @media (max-width: 900px) {
+      .hero-grid { grid-template-columns: minmax(0, 1fr); }
+      .nav-links { display: none; }
+    }
+    @media (max-width: 640px) {
+      .container { width: min(100% - 24px, 1280px); }
+      .site-header { padding: 8px 0; }
+      .nav-shell { padding: 6px 10px; gap: 6px; min-height: 48px; }
+      .brand { gap: 7px; }
+      .brand-mark, .brand-mark svg { width: 26px; height: 26px; }
+      .brand-name { font-size: 14px; }
+      .brand-sub { display: none; }
+      .nav-actions { gap: 6px; }
+      .ver-pill { padding: 3px 8px; font-size: 11px; }
+      .ver-seq { display: none; }
+      .nav-gh-label { display: none; }
+      .nav-actions .icon-btn { width: 32px; height: 32px; padding: 0; }
+      .hero { padding: 12px 0 16px; }
+      .hero-copy { padding: 20px 18px; gap: 14px; }
+      .hero-panel { padding: 16px; }
+      .topo-strip { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; padding: 10px; }
+      .topo-wire { display: none; }
+      .hero-ctas { flex-direction: column; align-items: stretch; }
+      .hero-ctas .btn { width: 100%; }
+      .port-strip-demo { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+      .pillars-grid, .boards-grid, .guides-grid { grid-template-columns: minmax(0, 1fr); }
+      .filter-shell { padding: 12px; }
+      .tabs-row { flex-wrap: wrap; gap: 5px; }
+      .cat-tab { padding: 6px 9px; font-size: 12px; gap: 5px; }
+      .filter-controls { flex-direction: column; align-items: stretch; }
+      .search-group { flex: 1 1 auto; max-width: 100%; margin-left: 0; width: 100%; min-width: 0; }
+      .board-card { padding: 15px; }
+      .board-top { flex-direction: column; align-items: flex-start; gap: 8px; }
+      .spec-row { grid-template-columns: 62px minmax(0, 1fr); }
+      .asset-top { flex-direction: column; align-items: stretch; }
+      .dl-btn { width: 100%; }
+      .footer-shell { padding: 16px; }
+    }
+  </style>
+</head>
+<body>
+  <header class="site-header">
+    <div class="container">
+      <nav class="nav-shell" aria-label="主导航">
+        <a class="brand" href="#top">
+          <span class="brand-mark" data-svg="ferroos-mark" data-svg-id="nav"></span>
+          <span class="brand-text">
+            <span class="brand-name">FerroOS · 铁核</span>
+            <span class="brand-sub">Heroicus/FerroOS 多平台门户</span>
+          </span>
+        </a>
+
+        <div class="nav-links">
+          <a class="nav-link nav-link--demo" href="./demo/">⚡ 在线试玩</a>
+          <a class="nav-link" href="#superpowers">四大特性</a>
+          <a class="nav-link" href="#matrix">硬件矩阵</a>
+          <a class="nav-link" href="#guides">刷机与校验</a>
+          <a class="nav-link" href="https://github.com/Heroicus/FerroOS/releases/latest" target="_blank" rel="noopener">Releases</a>
+        </div>
+
+        <div class="nav-actions">
+          <span class="ver-pill"><span class="ver-dot" aria-hidden="true"></span><span id="nav-ver">v6.1.2<span class="ver-seq"> · seq 612</span></span></span>
+          <a class="icon-btn" href="https://github.com/Heroicus/FerroOS" target="_blank" rel="noopener" aria-label="打开 Heroicus/FerroOS GitHub 仓库">
+            <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12 .5a11.5 11.5 0 0 0-3.64 22.41c.58.11.79-.25.79-.55v-2.15c-3.2.7-3.88-1.36-3.88-1.36-.52-1.33-1.28-1.69-1.28-1.69-1.05-.72.08-.7.08-.7 1.16.08 1.77 1.19 1.77 1.19 1.03 1.76 2.7 1.25 3.36.96.1-.75.4-1.25.73-1.54-2.55-.29-5.24-1.28-5.24-5.68 0-1.26.45-2.28 1.19-3.09-.12-.29-.52-1.46.11-3.05 0 0 .97-.31 3.17 1.18a11.03 11.03 0 0 1 5.78 0c2.2-1.49 3.17-1.18 3.17-1.18.63 1.59.23 2.76.11 3.05.74.81 1.19 1.83 1.19 3.09 0 4.41-2.69 5.39-5.25 5.67.41.36.78 1.06.78 2.14v3.17c0 .31.21.67.8.55A11.5 11.5 0 0 0 12 .5Z"/></svg>
+            <span class="nav-gh-label">GitHub</span>
+          </a>
+          <button type="button" class="icon-btn icon-btn--square" id="theme-toggle" aria-label="切换浅色冰川蓝与深色午夜蓝宝石主题" title="切换 Glacier Blue / Midnight Sapphire">
+            <svg id="theme-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"></svg>
+          </button>
+        </div>
+      </nav>
+    </div>
+  </header>
+
+  <main id="top">
+    <!-- Hero Section -->
+    <section class="hero">
+      <div class="container">
+        <div class="hero-grid">
+          <div class="glass-card hero-copy">
+            <div style="display:flex;flex-direction:column;gap:14px;">
+              <div class="eyebrow">
+                <span class="eyebrow-dot" aria-hidden="true"></span>
+                <span>OpenWrt 25.12 · 零 LuCI · 5 大芯片家族全栈统一</span>
+              </div>
+              <h1 class="hero-title">FerroOS <span>v6.1.2</span><br>全栈 C + Rust 多平台光猫路由系统</h1>
+              <p class="hero-desc">
+                一套原生架构横跨中兴 10G 光猫、Realtek 螃蟹免拆机光猫、联发科 Filogic Wi-Fi 7 路由、瑞芯微 NanoPi 与通用 x86_64 软路由。以单二进制 Rust 控制面 <code>zte-core</code> 取代 LuCI，新增 <strong>GICv3 真双核 IRQ 隔离</strong>与 <strong>Post-DFS 802.11v BTM 5G/MLO 自动回升</strong>，内置 <strong>Ferro MCP</strong>、<strong>Ferro Doctor</strong>、<strong>Ferro Vault</strong> 与 <strong>IPsec UDP-4500 防黑洞自愈</strong>。
+              </p>
+              <div class="hero-tags">
+                <span class="spec-chip">GICv3 双核 IRQ 隔离</span>
+                <span class="spec-chip">Post-DFS 802.11v BTM 5G/MLO</span>
+                <span class="spec-chip">Ferro MCP · AI 管路由</span>
+                <span class="spec-chip">Ferro Doctor · 3 秒智能网诊</span>
+                <span class="spec-chip">Ferro Vault · <code>.ferro</code> 跨板迁移</span>
+                <span class="spec-chip">Ed25519 双签 OTA</span>
+              </div>
+            </div>
+
+            <div class="hero-ctas">
+              <a class="btn btn-primary" href="./demo/">⚡ 1 秒在线试玩（免刷机沙盒）</a>
+              <a class="btn btn-secondary" href="#matrix">选择机型并下载固件 ↓</a>
+              <a class="btn btn-ghost" href="https://github.com/Heroicus/FerroOS/releases/latest" target="_blank" rel="noopener">GitHub Releases ↗</a>
+            </div>
+          </div>
+
+          <aside class="glass-card hero-panel" aria-label="FerroOS 多平台架构总览">
+            <div class="panel-head">
+              <span class="panel-title">
+                <span data-svg="npu-zx279133" style="width:18px;height:18px;display:inline-flex;"></span>
+                <span>冰川蓝 Shadcn 工作台 · <span id="theme-name">Glacier Blue</span></span>
+              </span>
+              <span class="panel-badge">全链路就绪</span>
+            </div>
+
+            <div class="topo-strip" aria-label="典型光猫路由数据链路">
+              <div class="topo-node">
+                <span class="topo-ic" data-svg="topo-wan-globe"></span>
+                <span class="topo-meta"><strong>WAN 拨号</strong><span>PPPoE / DHCP</span></span>
+              </div>
+              <span class="topo-wire" aria-hidden="true"></span>
+              <div class="topo-node">
+                <span class="topo-ic" data-svg="topo-fiber-o5"></span>
+                <span class="topo-meta"><strong>10G 光口</strong><span>O5 硬件注册</span></span>
+              </div>
+              <span class="topo-wire" aria-hidden="true"></span>
+              <div class="topo-node">
+                <span class="topo-ic topo-ic--router" data-svg="g100s-router"></span>
+                <span class="topo-meta"><strong>FerroOS</strong><span>zte-core</span></span>
+              </div>
+              <span class="topo-wire" aria-hidden="true"></span>
+              <div class="topo-node">
+                <span class="topo-ic" data-svg="ipsec-udp4500"></span>
+                <span class="topo-meta"><strong>IPsec 4500</strong><span>防黑洞自愈</span></span>
+              </div>
+            </div>
+
+            <div class="kpi-grid">
+              <div class="kpi-tile">
+                <div class="kpi-label">芯片家族</div>
+                <div class="kpi-val">5 大平台</div>
+                <div class="kpi-sub">ZX279133/132 · Taurus · Filogic · RK · x86</div>
+              </div>
+              <div class="kpi-tile">
+                <div class="kpi-label">覆盖机型</div>
+                <div class="kpi-val" id="kpi-board-count">19 款设备</div>
+                <div class="kpi-sub" id="kpi-board-sub">3 真机实测正式版 · 16 社区编译尝鲜版</div>
+              </div>
+              <div class="kpi-tile">
+                <div class="kpi-label">原生工作台</div>
+                <div class="kpi-val">156 KiB</div>
+                <div class="kpi-sub">零 LuCI · 16 枚工业级 SVG · 零 CDN</div>
+              </div>
+              <div class="kpi-tile">
+                <div class="kpi-label">智能自治栈</div>
+                <div class="kpi-val">MCP + Doctor</div>
+                <div class="kpi-sub">AI 管路由 · 3 秒自愈 · .ferro 跨板迁移</div>
+              </div>
+            </div>
+
+            <div class="port-strip-demo" aria-label="硬件接口类型支持">
+              <div class="port-mini port-mini--active">
+                <span data-svg="port-pon-sc"></span>
+                <span>10G-PON</span>
+              </div>
+              <div class="port-mini port-mini--active">
+                <span data-svg="port-fttr-sc"></span>
+                <span>2.5G FTTR</span>
+              </div>
+              <div class="port-mini">
+                <span data-svg="port-sfp-cage"></span>
+                <span>10G SFP+</span>
+              </div>
+              <div class="port-mini port-mini--ok">
+                <span data-svg="port-rj45-25g"></span>
+                <span>2.5GbE</span>
+              </div>
+              <div class="port-mini port-mini--ok">
+                <span data-svg="port-rj45-1g"></span>
+                <span>1GbE</span>
+              </div>
+              <div class="port-mini">
+                <span data-svg="port-usb3"></span>
+                <span>USB 3.0</span>
+              </div>
+            </div>
+
+            <a class="sandbox-bar" href="./demo/">
+              <span>⚡ 免刷机打开 4 机型交互沙盒（含 VPS 黑洞自愈 &amp; 13 颗面板灯联动）</span>
+              <span>立即体验 →</span>
+            </a>
+          </aside>
+        </div>
+      </div>
+    </section>
+
+    <!-- 4 Flagship Superpowers -->
+    <section class="pillars-section" id="superpowers">
+      <div class="container">
+        <div class="pillars-grid">
+          <article class="glass-card pillar-card">
+            <div class="pillar-head">
+              <span class="pillar-ic" data-svg="topo-wan-globe"></span>
+              <div class="pillar-title-wrap">
+                <div class="pillar-tag">Superpower 01</div>
+                <h2 class="pillar-title">Ferro MCP · AI 原生管路由</h2>
+              </div>
+            </div>
+            <p class="pillar-text">
+              零依赖 Node 20+ MCP stdio 服务端，提供 10 项真实 API 工具直连 Claude / Codex / Cursor / Antigravity；默认只读、全字段密钥脱敏，支持 <code>ferro_panel_led</code> 与 <code>ferro_ipsec_retry</code> 受控事务写入。
+            </p>
+          </article>
+
+          <article class="glass-card pillar-card">
+            <div class="pillar-head">
+              <span class="pillar-ic" data-svg="alert-blackhole"></span>
+              <div class="pillar-title-wrap">
+                <div class="pillar-tag">Superpower 02</div>
+                <h2 class="pillar-title">Ferro Doctor · 3 秒智能网诊</h2>
+              </div>
+            </div>
+            <p class="pillar-text">
+              原生 Rust 六维百分支体检（光口 O5、ESP-50 黑洞、PMTU/MSS、DNS 缓存、硬件卸载/MLO、内存与僵尸进程），3 秒定位运营商拦截 <code>ESP 协议 50</code> 并一键切换 UDP-4500 封装或钳制 MSS 自愈。
+            </p>
+          </article>
+
+          <article class="glass-card pillar-card">
+            <div class="pillar-head">
+              <span class="pillar-ic" data-svg="bttl-sec-shield"></span>
+              <div class="pillar-title-wrap">
+                <div class="pillar-tag">Superpower 03</div>
+                <h2 class="pillar-title">Ferro Vault · .ferro 跨板迁移</h2>
+              </div>
+            </div>
+            <p class="pillar-text">
+              零信任 <code>PBKDF2-SHA256 + ChaCha20 + EtM</code> 加密配置保险箱，仅导出 8 域逻辑策略并严苛剥离 MAC、PCIe 路径与校准分区，支持中兴光猫一键无痛迁移至 Filogic、NanoPi 或 x86_64（90 秒自动回滚保护）。
+            </p>
+          </article>
+
+          <article class="glass-card pillar-card">
+            <div class="pillar-head">
+              <span class="pillar-ic" data-svg="wifi7-mlo"></span>
+              <div class="pillar-title-wrap">
+                <div class="pillar-tag">Superpower 04</div>
+                <h2 class="pillar-title">冰川蓝工作台 + 16 枚工业 SVG</h2>
+              </div>
+            </div>
+            <p class="pillar-text">
+              Apple Glacier Blue 与 Midnight Sapphire 宽屏满屏工作台（8 行终端/应用齐平，首屏 <code>156 KiB</code> 零 CDN），配合 16 枚 1.5px 工业 SVG、<strong>GICv3 CPU0/CPU1 IRQ 隔离</strong>与 <strong>Post-DFS 802.11v BTM</strong> 无线自愈。
+            </p>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <!-- Interactive 5-Family / 19-Board Hardware Matrix -->
+    <section class="section-block" id="matrix">
+      <div class="container">
+        <div class="section-head">
+          <div>
+            <div class="section-kicker">Hardware Matrix · v6.1.2 Multi-Platform</div>
+            <h2 class="section-title">5 大芯片家族 · 19 款机型固件下载矩阵</h2>
+            <p class="section-sub">严格区分 <strong>真机实测正式版</strong> 与 <strong>社区编译尝鲜版</strong>；下载前请务必核对设备铭牌、闪存布局与防砖红线。</p>
+          </div>
+          <a class="icon-btn" href="https://github.com/Heroicus/FerroOS/releases/latest/download/SHA256SUMS.txt" target="_blank" rel="noopener">
+            <span data-svg="led-panel-toggle" style="width:15px;height:15px;display:inline-flex;"></span>
+            <span>下载完整 SHA256SUMS.txt</span>
+          </a>
+        </div>
+
+        <div class="glass-card filter-shell">
+          <div class="tabs-row" role="tablist" aria-label="按芯片家族筛选" id="category-tabs"></div>
+
+          <div class="filter-controls">
+            <div class="status-pills" role="group" aria-label="按验证状态筛选" id="status-filters">
+              <button type="button" class="status-btn is-active" data-status="all">全部状态</button>
+              <button type="button" class="status-btn" data-status="verified"><span class="badge-dot" style="color:var(--ok);"></span>真机实测正式版</button>
+              <button type="button" class="status-btn" data-status="community"><span class="badge-dot" style="color:var(--warn);"></span>社区编译尝鲜版</button>
+            </div>
+
+            <div class="search-group">
+              <label class="search-box" aria-label="搜索机型或特性">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
+                <input type="search" id="board-search" class="search-input" placeholder="搜索机型、芯片、GPON、Flint 2、NanoPi、Wi-Fi 7…" autocomplete="off">
+              </label>
+              <span class="match-meta" id="match-count">19 / 19 款机型</span>
+            </div>
+          </div>
+        </div>
+
+        <div class="boards-grid" id="boards-grid" aria-live="polite"></div>
+      </div>
+    </section>
+
+    <!-- Safety, OTA & Quick-Start Guides -->
+    <section class="section-block" id="guides">
+      <div class="container">
+        <div class="section-head">
+          <div>
+            <div class="section-kicker">Verification &amp; Safety</div>
+            <h2 class="section-title">刷机防砖铁律、双签校验与极速上手</h2>
+            <p class="section-sub">先核对板型与 SHA-256 摘要，再执行刷写；社区尝鲜版欢迎在 GitHub Issues 提交脱敏实机反馈。</p>
+          </div>
+        </div>
+
+        <div class="guides-grid">
+          <article class="glass-card guide-card">
+            <h3 class="guide-title">
+              <span data-svg="alert-blackhole"></span>
+              <span>跨平台防砖红线</span>
+            </h3>
+            <ul class="guide-list">
+              <li><strong>中兴光猫：</strong><code>17N3</code> 与 <code>17N6</code> 绝不可互刷；256M 禾扬 <code>HYF2GQ4UTACAE</code> 仅限只读；<code>G7615/A</code> 必须先装 Syzygy U-Boot (`11.5 MiB` FIT 上限)。</li>
+              <li><strong>螃蟹 Taurus：</strong><code>TYFZA1/PT1500/PT1570</code> 仅支持 <strong>10G-EPON / XG-PON</strong>（GPON 选 <code>TYFCA1</code>）；进 Web Failsafe (<code>192.168.0.1</code>) <strong>必插 1GE 口</strong>。</li>
+              <li><strong>Filogic &amp; RK：</strong><code>Redmi AX6000</code> 须先刷 <code>ubootmod</code> 单 UBI；<code>ZenWiFi BT8</code> 区分原厂 <code>.bin</code> 与 <code>ubootmod .itb</code>；切勿把 <code>transit/recovery/factory</code> 包上传到日常升级页。</li>
+            </ul>
+          </article>
+
+          <article class="glass-card guide-card">
+            <h3 class="guide-title">
+              <span data-svg="bttl-sec-shield"></span>
+              <span>SHA-256 校验 · 双签 OTA · Ferro Doctor</span>
+            </h3>
+            <pre class="code-block" id="cmd-ota"># 1. 校验发布包摘要
+sha256sum -c SHA256SUMS.txt
+
+# 2. 双签在线 OTA（自动校验板型与防降级）
+zte-ota status
+zte-ota check --force
+zte-ota apply --keep-config</pre>
+            <div class="guide-foot">
+              <span>支持 Ed25519 验签与 <code>.ferro</code> 加密快照回滚</span>
+              <button type="button" class="copy-mini" data-copy-target="cmd-ota">复制命令</button>
+            </div>
+          </article>
+
+          <article class="glass-card guide-card">
+            <h3 class="guide-title">
+              <span data-svg="topo-wan-globe"></span>
+              <span>60 秒 QEMU 体验 &amp; Ferro MCP</span>
+            </h3>
+            <pre class="code-block" id="cmd-qemu">IMG=FerroOS-x86_64-6.1.2-combined-efi.img
+gunzip -k "$IMG.gz"
+qemu-system-x86_64 -m 1024 -smp 2 -nographic \
+  -drive file="$IMG",format=raw \
+  -netdev user,id=n0,hostfwd=tcp::8080-:80 \
+  -device virtio-net-pci,netdev=n0</pre>
+            <div class="guide-foot">
+              <span>访问 <code>http://127.0.0.1:8080/ferro/</code> 或先试 <a class="release-link" href="./demo/">./demo/</a></span>
+              <button type="button" class="copy-mini" data-copy-target="cmd-qemu">复制命令</button>
+            </div>
+          </article>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container">
+      <div class="glass-card footer-shell">
+        <div class="footer-left">
+          <span class="brand-mark" data-svg="ferroos-mark" data-svg-id="footer"></span>
+          <div class="footer-note">
+            <strong>Heroicus/FerroOS</strong> · GPL-2.0-only 社区独立开源维护，与中兴 / Realtek / MediaTek / Rockchip 及运营商无隶属关系；请勿商业预刷或收费代刷。<br>
+            技术交流 QQ 群：<code>828206147</code> · 反馈问题请仅附脱敏日志（勿公开 SN / LOID / MAC / 公网 IP）。
+          </div>
+        </div>
+        <div class="footer-links">
+          <a href="./demo/">在线试玩沙盒</a>
+          <a href="https://github.com/Heroicus/FerroOS" target="_blank" rel="noopener">源码仓库</a>
+          <a href="https://github.com/Heroicus/FerroOS/releases/latest" target="_blank" rel="noopener">Latest Releases</a>
+          <a href="https://github.com/Heroicus/FerroOS/releases/latest/download/SHA256SUMS.txt" target="_blank" rel="noopener">SHA256SUMS</a>
+          <a href="https://github.com/Heroicus/FerroOS/issues" target="_blank" rel="noopener">实机反馈</a>
+        </div>
+      </div>
+    </div>
+  </footer>
+
+  <!-- ======================================================================
+       RELEASE MANIFEST (Single Source of Truth · 5 Families / 19 Boards)
+       v6.1.2 (seq 612) 构建签名完成后，仅需在此 JSON 中回填 64 位 SHA-256，
+       页面自动启用绿色摘要校验条与一键复制按钮。
+       ====================================================================== -->
+  <script id="ferroos-manifest" type="application/json">
+  {
+    "version": "6.1.2",
+    "tag": "v6.1.2",
+    "sequence": 612,
+    "repo": "Heroicus/FerroOS",
+    "releaseLatestUrl": "https://github.com/Heroicus/FerroOS/releases/latest",
+    "releaseDownloadBase": "https://github.com/Heroicus/FerroOS/releases/latest/download",
+    "categories": [
+      { "id": "all", "label": "全部平台" },
+      { "id": "zx279133", "label": "中兴 ZX279133" },
+      { "id": "zx279132", "label": "中兴 ZX279132" },
+      { "id": "realtek", "label": "螃蟹 Realtek Taurus" },
+      { "id": "filogic", "label": "联发科 Filogic" },
+      { "id": "arm64-x86", "label": "瑞芯微 ARM64 & x86_64" }
+    ],
+    "boards": [
+      {
+        "id": "g100s-17n3",
+        "name": "中兴 G100S-17N3",
+        "compatible": "zte,g100s-17n3",
+        "category": "zx279133",
+        "categoryLabel": "中兴 ZX279133",
+        "status": "verified",
+        "statusLabel": "真机实测正式版",
+        "badges": [
+          { "icon": "port-pon-sc", "label": "10G-PON" },
+          { "icon": "port-fttr-sc", "label": "FTTR" },
+          { "icon": "wifi7-mlo", "label": "Wi-Fi 7 MLO" },
+          { "icon": "port-rj45-25g", "label": "2.5GbE" }
+        ],
+        "soc": "ZTE ZX279133 · 2×A53 @ 1.2 GHz (GICv3 双核 IRQ 隔离)",
+        "ramFlash": "512 MiB DDR (Linux 可见 389 MiB) · 512 MiB SPI-NAND (464M 单 UBI)",
+        "ports": "10G XG-PON/10G-EPON · 2.5G FTTR · SFP 复用 · 1×2.5G + 4×1G · USB 3.0",
+        "wifi": "Wi-Fi 7 BE7200 (MT7993 / mt7996e · MLO + WOE + Post-DFS 802.11v BTM)",
+        "offload": "ZCAM 硬件流表 (5120 槽) · WOE · BTTL SEC IPsec 硬解",
+        "flashMethod": "已有 FerroOS 在线 OTA / 上传 .bin；原厂首次经 transit.itb + g100s-migrate-464m.sh",
+        "warningSeverity": "warn",
+        "warning": "严禁与 17N6 互刷；transit.itb 仅用于临时内存启动，不可在升级页直接刷写。",
+        "assets": [
+          {
+            "label": "日常升级固件 (.bin)",
+            "filename": "FerroOS-G100-17N3-6.1.2.bin",
+            "primary": true,
+            "sha256": "PENDING_V612_SIGNING"
+          },
+          {
+            "label": "首次内存启动 (.itb)",
+            "filename": "FerroOS-G100-17N3-6.1.2-transit.itb",
+            "primary": false,
+            "sha256": "PENDING_V612_SIGNING"
+          }
+        ]
+      },
+      {
+        "id": "g100p-17n6",
+        "name": "中兴 G100P-17N6",
+        "compatible": "zte,g100p-17n6",
+        "category": "zx279133",
+        "categoryLabel": "中兴 ZX279133",
+        "status": "verified",
+        "statusLabel": "真机实测正式版",
+        "badges": [
+          { "icon": "port-pon-sc", "label": "10G-PON" },
+          { "icon": "port-fttr-sc", "label": "FTTR" },
+          { "icon": "wifi7-mlo", "label": "Wi-Fi 7 MLO" },
+          { "icon": "port-rj45-25g", "label": "2.5GbE" }
+        ],
+        "soc": "ZTE ZX279133 · 2×A53 @ 1.2 GHz (GICv3 双核 IRQ 隔离)",
+        "ramFlash": "512 MiB DDR · 512 MiB SPI-NAND (17N6 专用布局 · 默认 192.168.1.1)",
+        "ports": "10G XG-PON/10G-EPON · 2.5G FTTR · 1×2.5G + 3×1G",
+        "wifi": "Wi-Fi 7 BE7200 (MT7993 / mt7996e · MLO + WOE + Post-DFS 802.11v BTM)",
+        "offload": "ZCAM 硬件流表 · WOE · BTTL SEC IPsec 硬解",
+        "flashMethod": "已有 FerroOS 在线 OTA / 上传 .bin；原厂首次经 transit.itb + g100p-17n6-migrate.sh",
+        "warningSeverity": "danger",
+        "warning": "即使容量相同，绝对禁止与 17N3 固件互刷！刷前务必核对 /tmp/sysinfo/board_name。",
+        "assets": [
+          {
+            "label": "日常升级固件 (.bin)",
+            "filename": "FerroOS-G100-17N6-6.1.2.bin",
+            "primary": true,
+            "sha256": "PENDING_V612_SIGNING"
+          },
+          {
+            "label": "首次内存启动 (.itb)",
+            "filename": "FerroOS-G100-17N6-6.1.2-transit.itb",
+            "primary": false,
+            "sha256": "PENDING_V612_SIGNING"
+          }
+        ]
+      },
+      {
+        "id": "g100p-17n3-256m",
+        "name": "中兴 G100P-17N3 (256M)",
+        "compatible": "zte,g100p-17n3-256m",
+        "category": "zx279133",
+        "categoryLabel": "中兴 ZX279133",
+        "status": "verified",
+        "statusLabel": "真机实测正式版",
+        "badges": [
+          { "icon": "port-pon-sc", "label": "10G-PON" },
+          { "icon": "port-fttr-sc", "label": "FTTR" },
+          { "icon": "wifi7-mlo", "label": "Wi-Fi 7 MLO" }
+        ],
+        "soc": "ZTE ZX279133 · 2×A53 @ 1.2 GHz (GICv3 双核 IRQ 隔离)",
+        "ramFlash": "512 MiB DDR · 256 MiB SPI-NAND (华邦 W25N02GV ef,aa,22)",
+        "ports": "10G XG-PON/10G-EPON · 2.5G FTTR · 1×2.5G + 3×1G",
+        "wifi": "Wi-Fi 7 (MT7993 / mt7996e · MLO + WOE + Post-DFS 802.11v BTM)",
+        "offload": "ZCAM 硬件流表 · WOE · BTTL SEC IPsec 硬解",
+        "flashMethod": "旧布局 compat 1.0 经 OTA 桥接包过渡至统一 17N3；原厂用 g100p-migrate-256m.sh",
+        "warningSeverity": "danger",
+        "warning": "先查闪存 ID！禾扬 HYF2GQ4UTACAE (01,25,01,25) 仅限只读备份与内存启动，严禁擦写或刷桥接包！",
+        "assets": [
+          {
+            "label": "256M 旧布局 OTA 桥接包 (.bin)",
+            "filename": "FerroOS-G100-17N3-6.1.2-256M-ota-bridge.bin",
+            "primary": true,
+            "sha256": "PENDING_V612_SIGNING"
+          },
+          {
+            "label": "统一布局后日常固件 (.bin)",
+            "filename": "FerroOS-G100-17N3-6.1.2.bin",
+            "primary": false,
+            "sha256": "PENDING_V612_SIGNING"
+          }
+        ]
+      },
+      {
+        "id": "g7715v5",
+        "name": "中兴 G7715V5",
+        "compatible": "zte,g7715v5",
+        "category": "zx279133",
+        "categoryLabel": "中兴 ZX279133",
+        "status": "community",
+        "statusLabel": "社区编译尝鲜版",
+        "badges": [
+          { "icon": "port-pon-sc", "label": "10G-PON" },
+          { "icon": "port-fttr-sc", "label": "FTTR UX3326" },
+          { "icon": "wifi7-mlo", "label": "QCN9224 Wi-Fi 7" },
+          { "icon": "port-usb3", "label": "USB 3.0" }
+        ],
+        "soc": "ZTE ZX279133 (2×A53) + ZX279201 2.5G/FTTR 伴随芯片",
+        "ramFlash": "512 MiB DDR · 256 MiB SPI-NAND (16M kernel + 217M 共享 UBI)",
+        "ports": "10G PON · 2.5G FTTR 下联 · 1×2.5G + 3×1G · USB 3.0",
+        "wifi": "Wi-Fi 7 BE5000 (高通 QCN9224 · ath12k 驱动)",
+        "offload": "ZTE NPU / ZCAM 有线硬转发 · BTTL SEC IPsec（无线标准 ath12k）",
+        "flashMethod": "保留 23M 原厂只读分区，标准 nand-ubi 刷写（FIT 内核上限 15 MiB）",
+        "warningSeverity": "warn",
+        "warning": "高通 ath12k 平台，严禁与 G100S (mt7996e) 混刷；刷前先完整备份 wifi 校准分区。",
+        "assets": [
+          {
+            "label": "系统升级包 (.bin)",
+            "filename": "FerroOS-G7715V5-6.1.2-squashfs-sysupgrade.bin",
+            "primary": true,
+            "sha256": "PENDING_BUILD_SHA256"
+          }
+        ]
+      },
+      {
+        "id": "f7015tv3",
+        "name": "中兴 F7015TV3",
+        "compatible": "zte,f7015tv3",
+        "category": "zx279133",
+        "categoryLabel": "中兴 ZX279133",
+        "status": "community",
+        "statusLabel": "社区编译尝鲜版",
+        "badges": [
+          { "icon": "port-pon-sc", "label": "10G XG-PON" },
+          { "icon": "port-rj45-25g", "label": "2.5GbE" },
+          { "icon": "port-rj45-1g", "label": "3×1GbE" },
+          { "icon": "npu-zx279133", "label": "纯有线低发热" }
+        ],
+        "soc": "ZTE ZX279133 · 2×A53 @ 1.2 GHz 安全上限",
+        "ramFlash": "512 MiB DDR · 256 MiB SPI-NAND (16M kernel + 230M 共享 UBI)",
+        "ports": "10G XG-PON (GN28L97) · 1×2.5G (RTL8221B) + 3×1G（无 USB/FTTR）",
+        "wifi": "纯有线无 Wi-Fi（剥离全部无线/Mesh/FTTR/USB 栈，弱电箱极简稳定）",
+        "offload": "ZTE NPU / ZCAM 线速转发 · BTTL SEC IPsec 硬解",
+        "flashMethod": "标准 nand-ubi 16M 内核 + 230M UBI 布局刷写与保留配置升级",
+        "warningSeverity": "warn",
+        "warning": "仅限 ZX279133 平台 F7015TV3（230M UBI）；切勿混刷 G100S 或 ZX279132 固件。",
+        "assets": [
+          {
+            "label": "纯有线升级包 (.bin)",
+            "filename": "FerroOS-F7015TV3-6.1.2-squashfs-sysupgrade.bin",
+            "primary": true,
+            "sha256": "PENDING_BUILD_SHA256"
+          }
+        ]
+      },
+      {
+        "id": "g7615a",
+        "name": "中兴 G7615A (HW V1.5)",
+        "compatible": "zte,g7615a",
+        "category": "zx279132",
+        "categoryLabel": "中兴 ZX279132",
+        "status": "community",
+        "statusLabel": "社区编译尝鲜版",
+        "badges": [
+          { "icon": "port-pon-sc", "label": "Combo 双光" },
+          { "icon": "port-rj45-25g", "label": "2.5GbE" },
+          { "icon": "npu-zx279133", "label": "4×A53" },
+          { "icon": "led-panel-toggle", "label": "74HC595 LED" }
+        ],
+        "soc": "ZTE ZX279132 · 4×A53 @ 1.1 GHz 安全上限",
+        "ramFlash": "512 MiB DDR · 256 MiB SPI-NAND (Syzygy 双 UBI: 12M FIT + 104M + 125M)",
+        "ports": "Combo 双光模块 (GN28L95/GN25L95) · 1×2.5G + 3×1G",
+        "wifi": "Wi-Fi 6 (MT7916 / mt7915e · 支持 wlan_ext 校准提取)",
+        "offload": "ZTE NPU 有线硬转发 · ARMv8-CE / SEC IPsec（首版无线走 mt7915e）",
+        "flashMethod": "先刷 Syzygy U-Boot (prod-single-104)，经 Web Recovery /flash-combo 或 sysupgrade",
+        "warningSeverity": "danger",
+        "warning": "必须先刷入 Syzygy U-Boot！严禁强刷至原厂分区或移动 g7615-cmcc / hx5-fm1pro；FIT 上限 11.5 MiB。",
+        "assets": [
+          {
+            "label": "Syzygy 双 UBI 升级包 (.bin)",
+            "filename": "FerroOS-G7615A-6.1.2-squashfs-sysupgrade.bin",
+            "primary": true,
+            "sha256": "PENDING_BUILD_SHA256"
+          }
+        ]
+      },
+      {
+        "id": "g7615",
+        "name": "中兴 G7615 (V1 电信/联通)",
+        "compatible": "zte,g7615",
+        "category": "zx279132",
+        "categoryLabel": "中兴 ZX279132",
+        "status": "community",
+        "statusLabel": "社区编译尝鲜版",
+        "badges": [
+          { "icon": "port-pon-sc", "label": "10G-PON" },
+          { "icon": "port-rj45-25g", "label": "2.5GbE" },
+          { "icon": "npu-zx279133", "label": "4×A53" }
+        ],
+        "soc": "ZTE ZX279132 · 4×A53 @ 1.1 GHz 安全上限",
+        "ramFlash": "512 MiB DDR · 256 MiB SPI-NAND (Syzygy 双 UBI: 12M FIT + 104M + 125M)",
+        "ports": "10G XG-PON / 10G-EPON · 1×2.5G + 3×1G",
+        "wifi": "Wi-Fi 6 (MT7916 / mt7915e · HE80 稳定模式)",
+        "offload": "ZTE NPU 有线硬转发 · ARMv8-CE / SEC IPsec（首版无线走 mt7915e）",
+        "flashMethod": "先刷 Syzygy U-Boot (prod-single-104)，经 Web Recovery /flash-combo 或 sysupgrade",
+        "warningSeverity": "danger",
+        "warning": "必须先刷入 Syzygy U-Boot！拒绝旧 8M+128M 分区、移动 g7615-cmcc 与 hx5-fm1pro，切勿强刷。",
+        "assets": [
+          {
+            "label": "Syzygy 双 UBI 升级包 (.bin)",
+            "filename": "FerroOS-G7615-6.1.2-squashfs-sysupgrade.bin",
+            "primary": true,
+            "sha256": "PENDING_BUILD_SHA256"
+          }
+        ]
+      },
+      {
+        "id": "tyfza1",
+        "name": "天邑 TYFZA1 2.5G (FPGA / ASIC)",
+        "compatible": "tianyi,tyfza1-2p5g",
+        "category": "realtek",
+        "categoryLabel": "螃蟹 Realtek Taurus",
+        "status": "community",
+        "statusLabel": "社区编译尝鲜版",
+        "badges": [
+          { "icon": "port-pon-sc", "label": "10G-EPON / XG-PON" },
+          { "icon": "port-fttr-sc", "label": "2.5G FTTR" },
+          { "icon": "port-rj45-25g", "label": "2.5GbE" },
+          { "icon": "port-usb3", "label": "USB 3.0" }
+        ],
+        "soc": "Realtek RTL9617C Taurus · 4×A55 @ 1.2 GHz + 双 800 MHz MIPS PE",
+        "ramFlash": "512 MiB DDR3 · 256 MiB SPI-NAND (fitblk 单 UBI · 245 MiB)",
+        "ports": "10G-EPON / XG-PON · 2.5G FTTR (FPGA/ASIC) · 1×2.5G + 3×1G · USB 3.0",
+        "wifi": "Wi-Fi 6 AX3000 (RTL8852CE + RTL8192XBE · rtw89 + 开源 WFO)",
+        "offload": "NI/L3FE 硬件流表 · 双核开源 MIPS PE/WFO · ARMv8-CE IPsec",
+        "flashMethod": "免拆机 Web 迁移 (:3333) 写开源 U-Boot 后刷 .itb (.itb < 48 MiB, Image < 16 MiB)",
+        "warningSeverity": "danger",
+        "warning": "仅支持 10G-EPON / XG-PON（不支持传统 GPON）！进 Web Failsafe (192.168.0.1) 必须插 1GE 口；FPGA 与 ASIC 版不可混刷！",
+        "assets": [
+          {
+            "label": "FPGA 变体固件 (.itb)",
+            "filename": "FerroOS-TYFZA1-2P5G-6.1.2-squashfs-sysupgrade.itb",
+            "primary": true,
+            "sha256": "PENDING_BUILD_SHA256"
+          },
+          {
+            "label": "UMM1001M ASIC 变体 (.itb)",
+            "filename": "FerroOS-TYFZA1-2P5G-ASIC-6.1.2-squashfs-sysupgrade.itb",
+            "primary": false,
+            "sha256": "PENDING_BUILD_SHA256"
+          }
+        ]
+      },
+      {
+        "id": "pt1500",
+        "name": "友华 PT1500 (纯有线 2.5G)",
+        "compatible": "youhua,pt1500-h10-2p5g",
+        "category": "realtek",
+        "categoryLabel": "螃蟹 Realtek Taurus",
+        "status": "community",
+        "statusLabel": "社区编译尝鲜版",
+        "badges": [
+          { "icon": "port-pon-sc", "label": "10G-EPON / XG-PON" },
+          { "icon": "port-rj45-25g", "label": "2.5GbE" },
+          { "icon": "npu-zx279133", "label": "双 PE 全归有线" }
+        ],
+        "soc": "Realtek RTL9617C Taurus · 4×A55 @ 1.2 GHz + 双 800 MHz MIPS PE",
+        "ramFlash": "512 MiB DDR3 · 256 MiB SPI-NAND (fitblk 单 UBI · 245 MiB)",
+        "ports": "10G-EPON / XG-PON · 1×2.5G (RTL8221B) + 3×1G（H10/H01 弱电箱纯有线）",
+        "wifi": "纯有线无 Wi-Fi（无 WFO 占用，双核 PE0+PE1 全部释放给有线/FQ-CoDel/IPsec）",
+        "offload": "NI/L3FE 硬件流表 · 双核开源 MIPS PE (FQ-CoDel / IPsec / SRv6) · ARMv8-CE",
+        "flashMethod": "免拆机 Web 迁移写开源 Taurus U-Boot 后刷 *-sysupgrade.itb (.itb < 48 MiB)",
+        "warningSeverity": "danger",
+        "warning": "仅支持 10G-EPON / XG-PON（不支持传统 GPON）！进 Web Failsafe (192.168.0.1) 必须插 1GE 口，切勿与 PT1570 混刷。",
+        "assets": [
+          {
+            "label": "PT1500 纯有线弱电箱版 (.itb)",
+            "filename": "FerroOS-PT1500-2P5G-6.1.2-squashfs-sysupgrade.itb",
+            "primary": true,
+            "sha256": "PENDING_BUILD_SHA256"
+          }
+        ]
+      },
+      {
+        "id": "pt1570",
+        "name": "友华 PT1570 (Wi-Fi 6 2.5G)",
+        "compatible": "youhua,pt1570-h10-ct-2p5g",
+        "category": "realtek",
+        "categoryLabel": "螃蟹 Realtek Taurus",
+        "status": "community",
+        "statusLabel": "社区编译尝鲜版",
+        "badges": [
+          { "icon": "port-pon-sc", "label": "10G-EPON / XG-PON" },
+          { "icon": "port-rj45-25g", "label": "2.5GbE" },
+          { "icon": "port-usb3", "label": "USB 3.0" }
+        ],
+        "soc": "Realtek RTL9617C Taurus · 4×A55 @ 1.2 GHz + 双 800 MHz MIPS PE",
+        "ramFlash": "512 MiB DDR3 · 256 MiB SPI-NAND (fitblk 单 UBI · 245 MiB)",
+        "ports": "10G-EPON / XG-PON · 1×2.5G (RTL8221B) + 3×1G · USB 3.0 (CT 1口 / CU 2口)",
+        "wifi": "Wi-Fi 6 AX3000 (RTL8852CE + RTL8192XBE · rtw89 + 开源 WFO)",
+        "offload": "NI/L3FE 硬件流表 · 开源 MIPS PE / WFO · ARMv8-CE IPsec",
+        "flashMethod": "免拆机 Web 迁移写开源 Taurus U-Boot 后刷 *-sysupgrade.itb (.itb < 48 MiB)",
+        "warningSeverity": "danger",
+        "warning": "仅支持 10G-EPON / XG-PON（不支持传统 GPON）！进 Web Failsafe (192.168.0.1) 必须插 1GE 口；刷前确认 H10-CT/CU 硬件版本。",
+        "assets": [
+          {
+            "label": "PT1570 Wi-Fi 6 + USB3 版 (.itb)",
+            "filename": "FerroOS-PT1570-2P5G-6.1.2-squashfs-sysupgrade.itb",
+            "primary": true,
+            "sha256": "PENDING_BUILD_SHA256"
+          }
+        ]
+      },
+      {
+        "id": "tyfca1",
+        "name": "天邑 TYFCA1 2.5G (GPON 版)",
+        "compatible": "tianyi,tyfca1-2p5g",
+        "category": "realtek",
+        "categoryLabel": "螃蟹 Realtek Taurus",
+        "status": "community",
+        "statusLabel": "社区编译尝鲜版",
+        "badges": [
+          { "icon": "port-pon-sc", "label": "原生 GPON / EPON" },
+          { "icon": "port-rj45-25g", "label": "2.5GbE" },
+          { "icon": "port-rj45-1g", "label": "1×1GbE" }
+        ],
+        "soc": "Realtek RTL9607DM Taurus · 4×A55 @ 1050 MHz 安全封顶",
+        "ramFlash": "512 MiB DDR3 · 256 MiB SPI-NAND (fitblk 单 UBI · 245 MiB)",
+        "ports": "原生 GPON / EPON 光口 · 1×2.5G (RTL8221B-VB) + 1×1G（无 USB/FTTR）",
+        "wifi": "Wi-Fi 6 AX3000 (RTL8852CE + RTL8192XBE · rtw89 + 开源 WFO)",
+        "offload": "NI/L3FE 硬件流表 · 开源 MIPS PE/WFO · ARMv8-CE IPsec",
+        "flashMethod": "免拆机 Web 迁移写开源 Taurus U-Boot 后刷 *-sysupgrade.itb (.itb < 48 MiB)",
+        "warningSeverity": "warn",
+        "warning": "Taurus Web Failsafe (192.168.0.1) 必须连接 1GE 网口（勿接 2.5G 口）；CPU 频率固件强制钳制 ≤ 1050 MHz 防副核锁死。",
+        "assets": [
+          {
+            "label": "GPON / EPON 固件 (.itb)",
+            "filename": "FerroOS-TYFCA1-2P5G-6.1.2-squashfs-sysupgrade.itb",
+            "primary": true,
+            "sha256": "PENDING_BUILD_SHA256"
+          }
+        ]
+      },
+      {
+        "id": "bpi-r4",
+        "name": "Banana Pi BPI-R4 (含 PoE)",
+        "compatible": "bananapi,bpi-r4",
+        "category": "filogic",
+        "categoryLabel": "联发科 Filogic",
+        "status": "community",
+        "statusLabel": "社区编译尝鲜版",
+        "badges": [
+          { "icon": "port-sfp-cage", "label": "双 10G SFP+" },
+          { "icon": "wifi7-mlo", "label": "Wi-Fi 7 WED v3" },
+          { "icon": "port-usb3", "label": "USB 3.2" },
+          { "icon": "bttl-sec-shield", "label": "ARMv8-CE" }
+        ],
+        "soc": "MediaTek MT7988A Filogic 880 · 4×Cortex-A73 @ 1.8 GHz",
+        "ramFlash": "4 GiB DDR4 · 8 GiB eMMC / SPI-NAND / MicroSD (OpenWrt 25.12 FIT)",
+        "ports": "2×10G SFP+ 万兆光口 + 4×1G RJ45 · USB 3.2 · PCIe / M.2",
+        "wifi": "可选 BE14000 Wi-Fi 7 扩展卡 (mt7996e 三频 MLO + WED v3 卸载)",
+        "offload": "MTK PPE + WED v3 硬件流表 · 默认 ARMv8 Crypto CE IPsec（避开 safexcel 缺陷）",
+        "flashMethod": "首次写 SD/eMMC 镜像；日常通过 FerroOS OTA 或 sysupgrade -v *.itb 升级",
+        "warningSeverity": "warn",
+        "warning": "仅上传 *-sysupgrade.itb，切勿在日常升级误刷 recovery/initramfs；启用 CAKE SQM 时将绕过 WED 硬件流表。",
+        "assets": [
+          {
+            "label": "Filogic FIT 升级包 (.itb)",
+            "filename": "FerroOS-BPI-R4-6.1.2-squashfs-sysupgrade.itb",
+            "primary": true,
+            "sha256": "PENDING_BUILD_SHA256"
+          }
+        ]
+      },
+      {
+        "id": "gl-mt6000",
+        "name": "GL.iNet Flint 2 (GL-MT6000)",
+        "compatible": "glinet,gl-mt6000",
+        "category": "filogic",
+        "categoryLabel": "联发科 Filogic",
+        "status": "community",
+        "statusLabel": "社区编译尝鲜版",
+        "badges": [
+          { "icon": "port-rj45-25g", "label": "双 2.5GbE" },
+          { "icon": "port-rj45-1g", "label": "4×1GbE" },
+          { "icon": "port-usb3", "label": "USB 3.0" },
+          { "icon": "bttl-sec-shield", "label": "8G eMMC" }
+        ],
+        "soc": "MediaTek MT7986A Filogic 830 · 4×Cortex-A53 @ 2.0 GHz",
+        "ramFlash": "1 GiB DDR4 · 8 GiB eMMC GPT (HS400 · f2fs/ext4 overlay)",
+        "ports": "2×2.5G (WAN + LAN1) + 4×1G (LAN2..5) · USB 3.0",
+        "wifi": "Wi-Fi 6 AX6000 (mt7915e 4×4 + mt7986-wo-firmware WED v2)",
+        "offload": "MTK PPE + WED v2 硬件流表与无线卸载 · ARMv8 Crypto CE IPsec",
+        "flashMethod": "从原厂 U-Boot / OpenWrt 直接刷入 *-squashfs-sysupgrade.bin (emmc_do_upgrade)",
+        "warningSeverity": "warn",
+        "warning": "日常升级仅使用 *-sysupgrade.bin，切勿上传 factory.bin 或 .itb；启用 CAKE SQM 会绕过 WED 流表。",
+        "assets": [
+          {
+            "label": "eMMC GPT 升级包 (.bin)",
+            "filename": "FerroOS-GL-MT6000-6.1.2-squashfs-sysupgrade.bin",
+            "primary": true,
+            "sha256": "PENDING_BUILD_SHA256"
+          }
+        ]
+      },
+      {
+        "id": "redmi-ax6000",
+        "name": "Redmi AX6000 (ubootmod)",
+        "compatible": "xiaomi,redmi-router-ax6000-ubootmod",
+        "category": "filogic",
+        "categoryLabel": "联发科 Filogic",
+        "status": "community",
+        "statusLabel": "社区编译尝鲜版",
+        "badges": [
+          { "icon": "port-rj45-1g", "label": "4×1GbE" },
+          { "icon": "npu-zx279133", "label": "MT7986A WED v2" },
+          { "icon": "led-panel-toggle", "label": "WS2812B LED" }
+        ],
+        "soc": "MediaTek MT7986A Filogic 830 · 4×Cortex-A53 @ 2.0 GHz",
+        "ramFlash": "512 MiB DDR4 · 128 MiB SPI-NAND (ubootmod 122.5M 单 UBI FIT)",
+        "ports": "4×1G RJ45 (WAN + LAN2..4 · 无 USB)",
+        "wifi": "Wi-Fi 6 AX6000 (mt7915e 4×4 + mt7986-wo-firmware WED v2)",
+        "offload": "MTK PPE + WED v2 硬件流表与无线卸载 · ARMv8 Crypto CE IPsec",
+        "flashMethod": "先刷 OpenWrt ubootmod 单 UBI 引导，再通过 Web/sysupgrade 刷 *-sysupgrade.itb",
+        "warningSeverity": "danger",
+        "warning": "必须先刷 ubootmod 引导！严禁强刷至原厂 / stock 双 UBI NMBM 分区，且日常升级切勿上传 -recovery.itb！",
+        "assets": [
+          {
+            "label": "ubootmod FIT 升级包 (.itb)",
+            "filename": "FerroOS-Redmi-AX6000-ubootmod-6.1.2-squashfs-sysupgrade.itb",
+            "primary": true,
+            "sha256": "PENDING_BUILD_SHA256"
+          }
+        ]
+      },
+      {
+        "id": "zenwifi-bt8",
+        "name": "ASUS ZenWiFi BT8",
+        "compatible": "asus,zenwifi-bt8",
+        "category": "filogic",
+        "categoryLabel": "联发科 Filogic",
+        "status": "community",
+        "statusLabel": "社区编译尝鲜版",
+        "badges": [
+          { "icon": "wifi7-mlo", "label": "三频 Wi-Fi 7 MLO" },
+          { "icon": "port-rj45-25g", "label": "双 2.5GbE" },
+          { "icon": "port-usb3", "label": "USB 3.0" }
+        ],
+        "soc": "MediaTek MT7988D Filogic 880 · 3×Cortex-A73 @ 1.8 GHz",
+        "ramFlash": "1 GiB DDR4 · 128 MiB SPI-NAND (原厂 124M .bin / ubootmod 126M .itb)",
+        "ports": "2×2.5G (WAN + LAN3) + 2×1G (LAN1..2) · USB 3.0 · RGB LED",
+        "wifi": "三频 Wi-Fi 7 BE14000 (mt7996e · 2.4/5/6 GHz MLO + WED)",
+        "offload": "MTK PPE + WED 硬件流表与无线卸载 · 默认 ARMv8 Crypto CE IPsec",
+        "flashMethod": "原厂分区刷 *-sysupgrade.bin；ubootmod 分区刷 *-ubootmod-*-sysupgrade.itb",
+        "warningSeverity": "danger",
+        "warning": "严格区分原厂分区 (.bin) 与 ubootmod 分区 (.itb)，两者绝对不可混刷！刷前核对 /tmp/sysinfo/board_name。",
+        "assets": [
+          {
+            "label": "原厂布局升级包 (.bin)",
+            "filename": "FerroOS-ZenWiFi-BT8-6.1.2-squashfs-sysupgrade.bin",
+            "primary": true,
+            "sha256": "PENDING_BUILD_SHA256"
+          },
+          {
+            "label": "ubootmod FIT 升级包 (.itb)",
+            "filename": "FerroOS-ZenWiFi-BT8-ubootmod-6.1.2-squashfs-sysupgrade.itb",
+            "primary": false,
+            "sha256": "PENDING_BUILD_SHA256"
+          }
+        ]
+      },
+      {
+        "id": "gl-mt3600be",
+        "name": "GL.iNet GL-MT3600BE",
+        "compatible": "glinet,gl-mt3600be",
+        "category": "filogic",
+        "categoryLabel": "联发科 Filogic",
+        "status": "community",
+        "statusLabel": "社区编译尝鲜版",
+        "badges": [
+          { "icon": "wifi7-mlo", "label": "Wi-Fi 7 MLO" },
+          { "icon": "port-rj45-25g", "label": "双 2.5GbE" },
+          { "icon": "port-usb3", "label": "USB 3.0 + PWM 风扇" }
+        ],
+        "soc": "MediaTek MT7987A Filogic 860 · 4×Cortex-A53 @ 2.0 GHz",
+        "ramFlash": "512 MiB DDR4 · 512 MiB SPI-NAND (472M 大容量 UBI)",
+        "ports": "双 2.5G (eth0 外部 RTL8221B WAN + eth1 内置 LAN) · USB 3.0",
+        "wifi": "双频 Wi-Fi 7 BE3600 (mt7996e + mt7990 固件 · MLO + WED)",
+        "offload": "MTK PPE + WED 硬件流表 · 默认 ARMv8 Crypto CE IPsec（无 safexcel）",
+        "flashMethod": "经 OpenWrt/FerroOS 刷入 *-squashfs-sysupgrade.bin (nand_do_upgrade)",
+        "warningSeverity": "warn",
+        "warning": "仅上传 *-sysupgrade.bin；eth0 为物理 2.5G WAN 口（非 DSA 通道），切勿误用其他 MT7988 固件。",
+        "assets": [
+          {
+            "label": "SPI-NAND 升级包 (.bin)",
+            "filename": "FerroOS-GL-MT3600BE-6.1.2-squashfs-sysupgrade.bin",
+            "primary": true,
+            "sha256": "PENDING_BUILD_SHA256"
+          }
+        ]
+      },
+      {
+        "id": "nanopi-r6s",
+        "name": "FriendlyElec NanoPi R6S / R6C",
+        "compatible": "friendlyarm,nanopi-r6s / r6c",
+        "category": "arm64-x86",
+        "categoryLabel": "瑞芯微 ARM64 & x86_64",
+        "status": "community",
+        "statusLabel": "社区编译尝鲜版",
+        "badges": [
+          { "icon": "npu-zx279133", "label": "RK3588S 8核" },
+          { "icon": "port-rj45-25g", "label": "双 2.5GbE" },
+          { "icon": "bttl-sec-shield", "label": "ARMv8-CE" },
+          { "icon": "port-usb3", "label": "8G RAM / 32G eMMC" }
+        ],
+        "soc": "Rockchip RK3588S · 8核 (4×A76 @ 2.4 GHz + 4×A55 @ 1.8 GHz)",
+        "ramFlash": "8 GiB LPDDR4X · 32 GiB eMMC + microSD（R6C 另带 M.2 NVMe）",
+        "ports": "R6S: 双 2.5G (RTL8125BG) + 1×1G · R6C: 1×2.5G + 1×1G · USB 3.0",
+        "wifi": "纯有线旗舰软路由（接入 USB Wi-Fi 网卡自动激活无线页面）",
+        "offload": "Linux nftables 软件流表 (2.5G+ 满速) · ARMv8-CE 多千兆 IPsec",
+        "flashMethod": "写卡至 microSD / eMMC 启动，日常通过 OTA 或 *-squashfs-sysupgrade.img.gz 升级",
+        "warningSeverity": "warn",
+        "warning": "仅上传对应型号 *-squashfs-sysupgrade.img.gz，切勿混刷 R6S 与 R6C 镜像，勿上传 .itb 或原始 .bin。",
+        "assets": [
+          {
+            "label": "NanoPi R6S 镜像 (.img.gz)",
+            "filename": "FerroOS-NanoPi-R6S-6.1.2-squashfs-sysupgrade.img.gz",
+            "primary": true,
+            "sha256": "PENDING_BUILD_SHA256"
+          },
+          {
+            "label": "NanoPi R6C 镜像 (.img.gz)",
+            "filename": "FerroOS-NanoPi-R6C-6.1.2-squashfs-sysupgrade.img.gz",
+            "primary": false,
+            "sha256": "PENDING_BUILD_SHA256"
+          }
+        ]
+      },
+      {
+        "id": "nanopi-r5s",
+        "name": "FriendlyElec NanoPi R5S",
+        "compatible": "friendlyarm,nanopi-r5s",
+        "category": "arm64-x86",
+        "categoryLabel": "瑞芯微 ARM64 & x86_64",
+        "status": "community",
+        "statusLabel": "社区编译尝鲜版",
+        "badges": [
+          { "icon": "npu-zx279133", "label": "RK3568 4×A55" },
+          { "icon": "port-rj45-25g", "label": "双 2.5GbE" },
+          { "icon": "port-usb3", "label": "M.2 NVMe" }
+        ],
+        "soc": "Rockchip RK3568 · 4×Cortex-A55 @ 2.0 GHz",
+        "ramFlash": "2 / 4 GiB LPDDR4X · eMMC + microSD + M.2 NVMe (内置 kmod-nvme)",
+        "ports": "1×1G WAN (eth0) + 双 2.5G LAN (RTL8125B eth1/eth2) · USB 3.0",
+        "wifi": "纯有线低功耗网关（支持外接 USB Wi-Fi 自动识别）",
+        "offload": "Linux nftables 软件流表 · ARMv8 Crypto CE 硬件 IPsec 加速",
+        "flashMethod": "写卡至 microSD / eMMC 启动，日常经 OTA 或 *-squashfs-sysupgrade.img.gz 升级",
+        "warningSeverity": "warn",
+        "warning": "仅上传 R5S 专属 *-squashfs-sysupgrade.img.gz；写盘前务必核对块设备名，切勿与 R6S 混刷。",
+        "assets": [
+          {
+            "label": "NanoPi R5S 镜像 (.img.gz)",
+            "filename": "FerroOS-NanoPi-R5S-6.1.2-squashfs-sysupgrade.img.gz",
+            "primary": true,
+            "sha256": "PENDING_BUILD_SHA256"
+          }
+        ]
+      },
+      {
+        "id": "x86-64",
+        "name": "Universal x86_64 软路由 / VM",
+        "compatible": "x86,generic",
+        "category": "arm64-x86",
+        "categoryLabel": "瑞芯微 ARM64 & x86_64",
+        "status": "community",
+        "statusLabel": "社区编译尝鲜版",
+        "badges": [
+          { "icon": "topo-wan-globe", "label": "N100 / PVE / QEMU" },
+          { "icon": "port-rj45-25g", "label": "i226 / virtio / 10G" },
+          { "icon": "ipsec-udp4500", "label": "Intel AES-NI" }
+        ],
+        "soc": "Intel N100/N150/N305 · AMD · PVE / ESXi / KVM / QEMU (x86_64)",
+        "ramFlash": "建议 ≥ 512 MiB RAM · ≥ 512 MiB 磁盘 (UEFI GPT / Legacy BIOS 通用)",
+        "ports": "自动枚举 eth0..ethN，内置 igc / i225 / i226 / e1000e / ixgbe / r8169 / virtio-net",
+        "wifi": "默认有线软路由（自动检测无线 PHY，无网卡时隐藏无线菜单）",
+        "offload": "Linux nftables 软件流表 (2.5G–10G 线速) · Intel AES-NI 多千兆 IPsec 硬解",
+        "flashMethod": "解压后 dd 写盘或导入 PVE/QEMU 60 秒即启；支持在线 OTA (BlockImageEfi)",
+        "warningSeverity": "warn",
+        "warning": "写盘前请反复核对目标磁盘设备名 (/dev/sdX / /dev/nvmeXn1) 谨防误擦宿主机；现代主板优先使用 combined-efi.img.gz。",
+        "assets": [
+          {
+            "label": "UEFI 通用镜像 (.img.gz)",
+            "filename": "FerroOS-x86_64-6.1.2-combined-efi.img.gz",
+            "primary": true,
+            "sha256": "PENDING_BUILD_SHA256"
+          },
+          {
+            "label": "Legacy BIOS 镜像 (.img.gz)",
+            "filename": "FerroOS-x86_64-6.1.2-combined.img.gz",
+            "primary": false,
+            "sha256": "PENDING_BUILD_SHA256"
+          }
+        ]
+      }
+    ]
+  }
+  </script>
+
+  <script>
+    (function () {
+      'use strict';
+
+      /* Codex 16-piece bespoke hardware SVG pack (pixel-aligned 1.5px stroke) */
+      var BESPOKE_SVGS = {
+        "ferroos-mark": '<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32" viewBox="0 0 32 32" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><defs><linearGradient id="fo611-blue" x1=".15" y1="0" x2=".75" y2="1"><stop stop-color="#4088fa"/><stop offset="1" stop-color="#1852c6"/></linearGradient></defs><g stroke="none"><path fill="currentColor" d="M6 9l5-5h17l-5 5H6Zm0 3h17l-5 5h-6v5l-6 6Z"/><g style="display:var(--fo-badge,none)"><rect x="1" y="1" width="30" height="30" rx="8" fill="url(#fo611-blue)"/><path fill="#fff" d="M8.5 11l4-4h13l-4 4Zm0 2.5h13l-4 4H13v4l-4.5 4.5Z"/></g></g></svg>',
+        "g100s-router": '<svg xmlns="http://www.w3.org/2000/svg" width="40" height="28" viewBox="0 0 40 28" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 14.5v-2L4 4M13 14.25V12l-1-9M20 14.25v-12M27 14.25V12l1-9M34 14.5v-2L36 4"/><path fill="currentColor" fill-opacity=".055" d="m2.5 19.75 2.75-4.5c.44-.72 1.1-1 2-1h25.5c.9 0 1.56.28 2 1l2.75 4.5"/><rect x="2" y="19" width="36" height="6" rx="2"/><path d="M6 22h5" opacity=".55"/><g fill="var(--fo-link,currentColor)" stroke="none"><circle cx="33.5" cy="22" r="2" opacity=".16"/><circle cx="33.5" cy="22" r="1"/></g><path d="M26.5 22h.01M30 22h.01" opacity=".55"/></svg>',
+        "npu-zx279133": '<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="5" y="5" width="14" height="14" rx="2.5" fill="currentColor" fill-opacity=".04"/><path d="M8 2v3m4-3v3m4-3v3M8 19v3m4-3v3m4-3v3M2 8h3m-3 4h3m-3 4h3M19 8h3m-3 4h3m-3 4h3"/><path stroke="var(--fo-accent,currentColor)" d="M8 12h8m-3.25-3.25L16 12l-3.25 3.25"/></svg>',
+        "port-pon-sc": '<svg xmlns="http://www.w3.org/2000/svg" width="28" height="22" viewBox="0 0 28 22" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="5" y="2.5" width="18" height="17" rx="1.75" stroke="var(--fo-link,currentColor)" fill="var(--fo-link,currentColor)" fill-opacity=".065"/><path d="M5 6.5H2v9h3m18-9h3v9h-3" stroke="var(--fo-link,currentColor)"/><path d="M11 6H8.5v10h11V6H17M14 5v2"/><circle cx="14" cy="11.75" r="2.25" stroke="var(--fo-link,currentColor)"/></svg>',
+        "port-fttr-sc": '<svg xmlns="http://www.w3.org/2000/svg" width="28" height="22" viewBox="0 0 28 22" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="1.75" y="2.5" width="16.5" height="17" rx="1.75" stroke="var(--fo-accent,currentColor)" fill="var(--fo-accent,currentColor)" fill-opacity=".065"/><path d="M7 6H5v10h10V6h-2m-3-1v2"/><circle cx="10" cy="11.75" r="2.25" stroke="var(--fo-accent,currentColor)"/><path d="M18.25 11H21l4-4m-4 4 4 4" stroke="var(--fo-accent,currentColor)"/><g fill="var(--fo-accent,currentColor)" stroke="none"><circle cx="25" cy="7" r="1.25"/><circle cx="25" cy="15" r="1.25"/></g></svg>',
+        "port-sfp-cage": '<svg xmlns="http://www.w3.org/2000/svg" width="28" height="22" viewBox="0 0 28 22" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path fill="currentColor" fill-opacity=".05" d="M2 6.5 4.5 4h19L26 6.5v9.75H2Z"/><path d="M6 4v3.25h2.5l1.5 2h8l1.5-2H22V4M6 16.25v2.25h16v-2.25"/><path stroke="var(--fo-metal,currentColor)" d="M7.75 12.5v.75m2.5-.75v.75m2.5-.75v.75m2.5-.75v.75m2.5-.75v.75m2.5-.75v.75"/></svg>',
+        "port-rj45-25g": '<svg xmlns="http://www.w3.org/2000/svg" width="28" height="22" viewBox="0 0 28 22" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3.5 2.75h21a1.5 1.5 0 0 1 1.5 1.5v8.5a1.5 1.5 0 0 1-1.5 1.5H21v2.25h-2.5l-1 2.75h-7l-1-2.75H7v-2.25H3.5a1.5 1.5 0 0 1-1.5-1.5v-8.5a1.5 1.5 0 0 1 1.5-1.5Z"/><path stroke="var(--fo-metal,currentColor)" d="M5.25 6v2.5M7.75 6v2.5M10.25 6v2.5M12.75 6v2.5M15.25 6v2.5M17.75 6v2.5M20.25 6v2.5M22.75 6v2.5"/><g stroke="none" fill="var(--fo-accent,currentColor)"><circle cx="3.5" cy="18.25" r="1.25"/><circle cx="24.5" cy="18.25" r="1.25"/></g></svg>',
+        "port-rj45-1g": '<svg xmlns="http://www.w3.org/2000/svg" width="28" height="22" viewBox="0 0 28 22" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3.5 2.75h21a1.5 1.5 0 0 1 1.5 1.5v8.5a1.5 1.5 0 0 1-1.5 1.5H21v2.25h-2.5l-1 2.75h-7l-1-2.75H7v-2.25H3.5a1.5 1.5 0 0 1-1.5-1.5v-8.5a1.5 1.5 0 0 1 1.5-1.5Z"/><path stroke="var(--fo-metal,currentColor)" d="M5.25 6v2.5M7.75 6v2.5M10.25 6v2.5M12.75 6v2.5M15.25 6v2.5M17.75 6v2.5M20.25 6v2.5M22.75 6v2.5"/><g stroke="none" fill="var(--fo-link,currentColor)"><circle cx="24.5" cy="18.25" r="1.25"/></g></svg>',
+        "port-usb3": '<svg xmlns="http://www.w3.org/2000/svg" width="28" height="22" viewBox="0 0 28 22" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="4.25" width="24" height="13.5" rx="2.25"/><rect x="5" y="7.25" width="18" height="4" rx=".75" fill="var(--fo-accent,currentColor)" stroke="none"/><path d="M8 13.75v-2.5m4 2.5v-2.5m4 2.5v-2.5m4 2.5v-2.5"/></svg>',
+        "topo-wan-globe": '<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20.5 8A9.5 9.5 0 1 0 20.5 16M2.4 12H19"/><ellipse cx="11.9" cy="12" rx="4" ry="9.5"/><circle cx="20.75" cy="12" r="1.75" fill="var(--fo-accent,currentColor)" stroke="var(--fo-accent,currentColor)"/></svg>',
+        "topo-fiber-o5": '<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 8.5h3.5M2 13h3.5M11 8.5h3.5V13H11"/><rect x="5.5" y="5.75" width="5.5" height="10" rx="1.25"/><path d="m17.5 7 2.75-2.75m-2 6.5H22M13.25 18l2.5 2.5L22 14.25" stroke="var(--fo-link,currentColor)"/></svg>',
+        "wifi7-mlo": '<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 7.5a15.25 15.25 0 0 1 20 0M5.25 11a10.5 10.5 0 0 1 13.5 0"/><path d="M12 16.75c-2-2.1-3-3.25-4.5-3.25a3.25 3.25 0 1 0 0 6.5c3 0 6-6.5 9-6.5a3.25 3.25 0 1 1 0 6.5c-1.5 0-2.5-1.15-4.5-3.25Z" stroke="var(--fo-accent,currentColor)"/></svg>',
+        "bttl-sec-shield": '<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 2a22 22 0 0 0 8 3.25V12c0 4.5-3.5 7.75-8 10-4.5-2.25-8-5.5-8-10V5.25A22 22 0 0 0 12 2Z"/><path d="M10 10.5V9a2 2 0 0 1 4 0v1.5M7 13h1.75m6.5 0H17"/><rect x="8.75" y="10.5" width="6.5" height="5.25" rx="1.25" stroke="var(--fo-accent,currentColor)"/></svg>',
+        "ipsec-udp4500": '<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M17.75 5H6.25C3.9 5 2 8.13 2 12s1.9 7 4.25 7h11.5"/><ellipse cx="17.75" cy="12" rx="4.25" ry="7" fill="currentColor" fill-opacity=".04"/><path d="M7 11V9.75a1.75 1.75 0 0 1 3.5 0V11"/><rect x="5.75" y="11" width="6" height="4.75" rx="1" stroke="none" fill="var(--fo-accent,currentColor)"/></svg>',
+        "alert-blackhole": '<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 5.5h6M5.25 2.75 8 5.5 5.25 8.25M22 5.5h-6m2.75-2.75L16 5.5l2.75 2.75"/><path d="M10.7 8.75a1.5 1.5 0 0 1 2.6 0l5.9 10.1a1.5 1.5 0 0 1-1.3 2.25H6.1a1.5 1.5 0 0 1-1.3-2.25ZM12 12.5v3m0 2.75h.01" stroke="var(--fo-alert,currentColor)"/></svg>',
+        "led-panel-toggle": '<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><g fill="var(--fo-link,currentColor)" stroke="none"><circle cx="3" cy="4" r=".95"/><circle cx="6" cy="4" r=".95"/><circle cx="9" cy="4" r=".95"/><circle cx="12" cy="4" r=".95"/><circle cx="15" cy="4" r=".95"/><circle cx="18" cy="4" r=".95"/><circle cx="21" cy="4" r=".95"/><circle cx="4.5" cy="8" r=".95"/><circle cx="7.5" cy="8" r=".95"/><circle cx="10.5" cy="8" r=".95"/><circle cx="13.5" cy="8" r=".95"/><circle cx="16.5" cy="8" r=".95"/><circle cx="19.5" cy="8" r=".95"/></g><rect x="4" y="12.25" width="16" height="8.5" rx="4.25"/><path d="M18 16.5a2.25 2.25 0 1 1-4.5 0 2.25 2.25 0 1 1 4.5 0" fill="currentColor" stroke="none"/></svg>'
+      };
+
+      var FLASK_SVG = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 3h6m-5 0v5.5L5.2 17.2A2 2 0 0 0 7 20h10a2 2 0 0 0 1.8-2.8L14 8.5V3"/><path d="M7.5 14h9"/></svg>';
+      var DL_SVG = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" width="13" height="13" aria-hidden="true"><path d="M12 3v12m0 0-4-4m4 4 4-4M4 19h16"/></svg>';
+
+      function svgMarkup(key, uid) {
+        var raw = BESPOKE_SVGS[key] || '';
+        if (key === 'ferroos-mark' && uid) {
+          return raw.split('fo611-blue').join('fo611-' + uid);
+        }
+        return raw;
+      }
+
+      document.querySelectorAll('[data-svg]').forEach(function (el) {
+        el.innerHTML = svgMarkup(el.getAttribute('data-svg'), el.getAttribute('data-svg-id'));
+      });
+
+      var manifest = JSON.parse(document.getElementById('ferroos-manifest').textContent);
+      var state = { category: 'all', status: 'all', query: '' };
+
+      /* Sync dynamic Hero KPI counts from manifest */
+      var verifiedTotal = manifest.boards.filter(function (b) { return b.status === 'verified'; }).length;
+      var communityTotal = manifest.boards.length - verifiedTotal;
+      var kpiCount = document.getElementById('kpi-board-count');
+      var kpiSub = document.getElementById('kpi-board-sub');
+      if (kpiCount) kpiCount.textContent = manifest.boards.length + ' 款设备';
+      if (kpiSub) kpiSub.textContent = verifiedTotal + ' 真机实测正式版 · ' + communityTotal + ' 社区编译尝鲜版';
+
+      try {
+        var qCat = new URLSearchParams(window.location.search).get('cat');
+        if (qCat && manifest.categories.some(function (c) { return c.id === qCat; })) {
+          state.category = qCat;
+        }
+      } catch (e) {}
+
+      var themeBtn = document.getElementById('theme-toggle');
+      var themeIcon = document.getElementById('theme-icon');
+      var themeNameEl = document.getElementById('theme-name');
+
+      function renderThemeIcon(theme) {
+        if (theme === 'dark') {
+          themeIcon.innerHTML = '<circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M4.93 4.93l1.41 1.41m11.32 11.32 1.41 1.41M2 12h2m16 0h2M4.93 19.07l1.41-1.41m11.32-11.32 1.41-1.41"/>';
+          themeBtn.title = '切换到浅色冰川蓝 (Glacier Blue)';
+          if (themeNameEl) themeNameEl.textContent = 'Midnight Sapphire';
+        } else {
+          themeIcon.innerHTML = '<path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8Z"/>';
+          themeBtn.title = '切换到深色午夜蓝宝石 (Midnight Sapphire)';
+          if (themeNameEl) themeNameEl.textContent = 'Glacier Blue';
+        }
+      }
+
+      function setTheme(theme) {
+        document.documentElement.setAttribute('data-theme', theme);
+        try { localStorage.setItem('ferroos-portal-theme', theme); } catch (e) {}
+        renderThemeIcon(theme);
+      }
+
+      renderThemeIcon(document.documentElement.getAttribute('data-theme') || 'light');
+      themeBtn.addEventListener('click', function () {
+        var cur = document.documentElement.getAttribute('data-theme') === 'dark' ? 'dark' : 'light';
+        setTheme(cur === 'dark' ? 'light' : 'dark');
+      });
+
+      function escapeHtml(s) {
+        return String(s).replace(/[&<>"']/g, function (c) {
+          return ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c];
+        });
+      }
+
+      function isRealSha256(val) {
+        return typeof val === 'string' && /^[0-9a-fA-F]{64}$/.test(val.trim());
+      }
+
+      var tabsEl = document.getElementById('category-tabs');
+      function renderTabs() {
+        tabsEl.innerHTML = manifest.categories.map(function (cat) {
+          var count = cat.id === 'all'
+            ? manifest.boards.length
+            : manifest.boards.filter(function (b) { return b.category === cat.id; }).length;
+          var selected = state.category === cat.id;
+          return '<button type="button" class="cat-tab" role="tab" aria-selected="' + selected + '" data-cat="' + escapeHtml(cat.id) + '">'
+            + '<span>' + escapeHtml(cat.label) + '</span>'
+            + '<span class="tab-count">' + count + '</span>'
+            + '</button>';
+        }).join('');
+      }
+
+      tabsEl.addEventListener('click', function (ev) {
+        var btn = ev.target.closest('.cat-tab');
+        if (!btn) return;
+        state.category = btn.getAttribute('data-cat');
+        renderTabs();
+        renderBoards();
+      });
+
+      var statusWrap = document.getElementById('status-filters');
+      statusWrap.addEventListener('click', function (ev) {
+        var btn = ev.target.closest('.status-btn');
+        if (!btn) return;
+        state.status = btn.getAttribute('data-status');
+        statusWrap.querySelectorAll('.status-btn').forEach(function (b) {
+          b.classList.toggle('is-active', b === btn);
+        });
+        renderBoards();
+      });
+
+      var searchInput = document.getElementById('board-search');
+      searchInput.addEventListener('input', function () {
+        state.query = searchInput.value.trim().toLowerCase();
+        renderBoards();
+      });
+
+      var gridEl = document.getElementById('boards-grid');
+      var matchEl = document.getElementById('match-count');
+
+      function boardMatches(board) {
+        if (state.category !== 'all' && board.category !== state.category) return false;
+        if (state.status !== 'all' && board.status !== state.status) return false;
+        if (!state.query) return true;
+        var hay = [
+          board.name, board.compatible, board.categoryLabel, board.statusLabel,
+          board.soc, board.ramFlash, board.ports, board.wifi, board.offload, board.warning,
+          board.assets.map(function (a) { return a.filename; }).join(' ')
+        ].join(' ').toLowerCase();
+        return hay.indexOf(state.query) !== -1;
+      }
+
+      function renderAsset(asset) {
+        var url = manifest.releaseDownloadBase + '/' + encodeURIComponent(asset.filename);
+        var hasSha = isRealSha256(asset.sha256);
+        var isSyncing = asset.sha256 === 'PENDING_V612_SIGNING';
+        var shaDisplay = hasSha
+          ? 'SHA-256: ' + asset.sha256.slice(0, 14) + '…' + asset.sha256.slice(-8)
+          : isSyncing
+            ? 'SHA-256: v6.1.2 构建签名同步中 · 见 SHA256SUMS.txt'
+            : 'SHA-256: v6.1.2 编译完成后自动回填 · 见 SHA256SUMS.txt';
+        var shaCls = hasSha ? 'sha-text--ok' : (isSyncing ? 'sha-text--sync' : '');
+        var copyBtn = hasSha
+          ? '<button type="button" class="copy-mini" data-copy-text="' + escapeHtml(asset.sha256) + '">复制摘要</button>'
+          : '<a class="copy-mini" href="' + escapeHtml(manifest.releaseLatestUrl) + '" target="_blank" rel="noopener">查看发布</a>';
+        return '<div class="asset-item">'
+          + '<div class="asset-top">'
+          + '<div class="asset-meta">'
+          + '<span class="asset-label">' + escapeHtml(asset.label) + '</span>'
+          + '<span class="asset-file">' + escapeHtml(asset.filename) + '</span>'
+          + '</div>'
+          + '<a class="dl-btn ' + (asset.primary ? 'dl-btn--primary' : 'dl-btn--secondary') + '" href="' + escapeHtml(url) + '" target="_blank" rel="noopener">'
+          + DL_SVG + '<span>下载</span></a>'
+          + '</div>'
+          + '<div class="asset-sha-row">'
+          + '<span class="sha-text ' + shaCls + '">' + escapeHtml(shaDisplay) + '</span>'
+          + copyBtn
+          + '</div>'
+          + '</div>';
+      }
+
+      function renderBoards() {
+        var list = manifest.boards.filter(boardMatches);
+        matchEl.textContent = list.length + ' / ' + manifest.boards.length + ' 款机型';
+
+        if (!list.length) {
+          gridEl.innerHTML = '<div class="glass-card empty-state">'
+            + '<strong>未找到匹配的硬件机型</strong>'
+            + '<span>请切换芯片分类或清空搜索关键词后重试。</span>'
+            + '</div>';
+          return;
+        }
+
+        gridEl.innerHTML = list.map(function (b) {
+          var isVerified = b.status === 'verified';
+          var badgeHtml = isVerified
+            ? '<span class="badge badge--verified"><span class="badge-dot" aria-hidden="true"></span><span>' + escapeHtml(b.statusLabel) + '</span></span>'
+            : '<span class="badge badge--community">' + FLASK_SVG + '<span>' + escapeHtml(b.statusLabel) + '</span></span>';
+
+          var pillsHtml = (b.badges || []).map(function (p) {
+            return '<span class="hw-pill">' + svgMarkup(p.icon) + '<span>' + escapeHtml(p.label) + '</span></span>';
+          }).join('');
+
+          var warnClass = b.warningSeverity === 'danger' ? 'warn-box warn-box--danger' : 'warn-box';
+
+          return '<article class="glass-card board-card ' + (isVerified ? 'board-card--verified' : '') + '">'
+            + '<div class="board-top">'
+            + '<div class="board-id-col">'
+            + '<h3 class="board-name">' + escapeHtml(b.name) + '</h3>'
+            + '<div class="board-sub">'
+            + '<code class="compat-code">' + escapeHtml(b.compatible) + '</code>'
+            + '<span class="cat-tag">' + escapeHtml(b.categoryLabel) + '</span>'
+            + '</div>'
+            + '</div>'
+            + badgeHtml
+            + '</div>'
+            + '<div class="hw-pills">' + pillsHtml + '</div>'
+            + '<div class="specs-well">'
+            + '<div class="spec-row"><span class="spec-k">芯片 SoC</span><span class="spec-v">' + escapeHtml(b.soc) + '</span></div>'
+            + '<div class="spec-row"><span class="spec-k">内存闪存</span><span class="spec-v">' + escapeHtml(b.ramFlash) + '</span></div>'
+            + '<div class="spec-row"><span class="spec-k">接口规格</span><span class="spec-v">' + escapeHtml(b.ports) + '</span></div>'
+            + '<div class="spec-row"><span class="spec-k">无线能力</span><span class="spec-v">' + escapeHtml(b.wifi) + '</span></div>'
+            + '<div class="spec-row"><span class="spec-k">硬件加速</span><span class="spec-v">' + escapeHtml(b.offload) + '</span></div>'
+            + '<div class="spec-row"><span class="spec-k">刷机方式</span><span class="spec-v">' + escapeHtml(b.flashMethod) + '</span></div>'
+            + '</div>'
+            + '<div class="' + warnClass + '">'
+            + '<span class="warn-ic">' + svgMarkup('alert-blackhole') + '</span>'
+            + '<div><strong>防砖提示：</strong>' + escapeHtml(b.warning) + '</div>'
+            + '</div>'
+            + '<div class="card-footer">'
+            + b.assets.map(renderAsset).join('')
+            + '<div class="release-link-row">'
+            + '<span>发布通道 · ' + escapeHtml(manifest.tag) + '</span>'
+            + '<a class="release-link" href="' + escapeHtml(manifest.releaseLatestUrl) + '" target="_blank" rel="noopener">全部资产与说明 ↗</a>'
+            + '</div>'
+            + '</div>'
+            + '</article>';
+        }).join('');
+      }
+
+      function copyText(text, btn) {
+        var orig = btn.textContent;
+        function done() {
+          btn.textContent = '已复制';
+          setTimeout(function () { btn.textContent = orig; }, 1400);
+        }
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+          navigator.clipboard.writeText(text).then(done).catch(done);
+        } else {
+          var ta = document.createElement('textarea');
+          ta.value = text;
+          ta.style.position = 'fixed';
+          ta.style.opacity = '0';
+          document.body.appendChild(ta);
+          ta.select();
+          try { document.execCommand('copy'); } catch (e) {}
+          document.body.removeChild(ta);
+          done();
+        }
+      }
+
+      document.addEventListener('click', function (ev) {
+        var targetBtn = ev.target.closest('[data-copy-target]');
+        if (targetBtn) {
+          var src = document.getElementById(targetBtn.getAttribute('data-copy-target'));
+          if (src) copyText(src.textContent.trim(), targetBtn);
+          return;
+        }
+        var textBtn = ev.target.closest('[data-copy-text]');
+        if (textBtn) {
+          copyText(textBtn.getAttribute('data-copy-text'), textBtn);
+        }
+      });
+
+      renderTabs();
+      renderBoards();
+    })();
+  </script>
+</body>
+</html>
