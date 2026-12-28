@@ -427,7 +427,7 @@ function default_group_mgmt_cipher(config) {
 	return 'AES-128-CMAC';
 }
 
-function iface_mfp(config) {
+function iface_mfp(config, phy_features) {
 	let override_mfp = config.rsn_override_mfp || config.rsn_override_mfp_2;
 
 	if ((!config.ieee80211w && !override_mfp) || config.wpa < 2) {
@@ -437,7 +437,10 @@ function iface_mfp(config) {
 
 	config.group_mgmt_cipher = config.ieee80211w_mgmt_cipher ?? default_group_mgmt_cipher(config);
 
-	set_default(config, 'beacon_prot', 1);
+	if (phy_features?.beacon_protection)
+		set_default(config, 'beacon_prot', 1);
+	else
+		delete config.beacon_prot;
 
 	append_vars(config, [
 		'ieee80211w', 'group_mgmt_cipher', 'beacon_prot',
@@ -573,7 +576,7 @@ export function generate(interface, data, config, vlans, stas, phy_features) {
 
 	iface_roaming(config);
 
-	iface_mfp(config);
+	iface_mfp(config, phy_features);
 
 	iface_transition_disable(config);
 

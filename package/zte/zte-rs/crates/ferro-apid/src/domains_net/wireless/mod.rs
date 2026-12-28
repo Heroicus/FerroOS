@@ -311,11 +311,11 @@ pub(crate) fn handle_wireless_state_post_with_sysroot(
             let mlo_flag = extract_json_bool(body, "mlo").unwrap_or(false);
             if mlo_flag {
                 if let Some(ref enc) = enc_opt {
-                    if matches!(enc.as_str(), "sae-mixed" | "psk2" | "psk-mixed" | "psk2+ccmp") {
+                    if !matches!(enc.as_str(), "sae" | "sae-mixed" | "sae-compat" | "owe") {
                         return HttpResponse::error_json(
                             400,
                             "VALIDATION_ERROR",
-                            "Wi-Fi 7 MLO 网络必须使用 WPA3-SAE (sae) 加密，禁止写入 sae-mixed/WPA2",
+                            "Wi-Fi 7 MLO 网络仅支持 sae-mixed (WPA2/WPA3 混合)、sae (WPA3-SAE)、sae-compat (兼容模式) 或 owe (OWE 增强开放)，不支持 WPA2-PSK 或开放模式",
                             request_id,
                         );
                     }

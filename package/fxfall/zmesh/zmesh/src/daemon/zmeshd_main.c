@@ -474,6 +474,8 @@ static uint8_t parse_encryption_akm(const char *enc)
 		return ZMESH_AKM_SAE_COMPAT;
 	if (strcasecmp(enc, "sae") == 0 || strcasecmp(enc, "wpa3") == 0)
 		return ZMESH_AKM_SAE;
+	if (strcasecmp(enc, "owe") == 0)
+		return ZMESH_AKM_OWE;
 	if (strcasecmp(enc, "none") == 0 || strcasecmp(enc, "open") == 0)
 		return ZMESH_AKM_OPEN;
 	if (strcasecmp(enc, "psk2") == 0 || strncasecmp(enc, "psk2+", 5U) == 0 ||
@@ -508,8 +510,8 @@ static void fh_bss_set(struct zmesh_host_bss *b, const char *ssid,
 {
 	memset(b, 0, sizeof(*b));
 	(void)snprintf(b->ssid, sizeof(b->ssid), "%.32s", ssid ? ssid : "");
-	/* An open BSS holds no key: split-band 5G could inherit the 2.4G one */
-	if (pass && (akm & ZMESH_AKM_OPEN) == 0U)
+	/* An open/OWE BSS holds no key: split-band 5G could inherit the 2.4G one */
+	if (pass && (akm & (ZMESH_AKM_OPEN | ZMESH_AKM_OWE)) == 0U)
 		(void)snprintf(b->passphrase, sizeof(b->passphrase), "%.64s", pass);
 	b->akm_mask = akm;
 	b->kind = kind;
@@ -6121,7 +6123,7 @@ static bool wsc_m2_split(const struct zmeshd_state *st, const struct zmesh_tlv_i
 			       cfg->passphrase_5g);
 	if (cfg->akm_mask_5g != 0U)
 		in[1].akm_mask = cfg->akm_mask_5g;
-	if ((in[1].akm_mask & ZMESH_AKM_OPEN) != 0U)
+	if ((in[1].akm_mask & (ZMESH_AKM_OPEN | ZMESH_AKM_OWE)) != 0U)
 		in[1].passphrase[0] = '\0';
 	rf[0] = 0x01U;
 	rf[1] = bands & 0x06U;
@@ -7678,7 +7680,7 @@ static void rpc_handle_sync(struct zmeshd_state *st, const char *req, char *resp
 	if (json_get_str(req, "encryption", enc, sizeof(enc)) && enc[0])
 		st->intent.akm_mask = parse_encryption_akm(enc);
 	if (json_get_str(req, "passphrase", psk, sizeof(psk)) &&
-	    (psk[0] || (st->intent.akm_mask & ZMESH_AKM_OPEN) != 0U))
+	    (psk[0] || (st->intent.akm_mask & (ZMESH_AKM_OPEN | ZMESH_AKM_OWE)) != 0U))
 		(void)snprintf(st->intent.passphrase, sizeof(st->intent.passphrase), "%s", psk);
 	if (json_get_bool(req, "smart_connect", &sc)) {
 		st->roam_cfg.smart_connect = sc;
@@ -7689,7 +7691,7 @@ static void rpc_handle_sync(struct zmeshd_state *st, const char *req, char *resp
 	if (json_get_str(req, "encryption_5g", enc5, sizeof(enc5)))
 		st->intent.akm_mask_5g = enc5[0] ? parse_encryption_akm(enc5) : 0U;
 	if (json_get_str(req, "passphrase_5g", psk5, sizeof(psk5)) &&
-	    (psk5[0] || (st->intent.akm_mask_5g & ZMESH_AKM_OPEN) != 0U))
+	    (psk5[0] || (st->intent.akm_mask_5g & (ZMESH_AKM_OPEN | ZMESH_AKM_OWE)) != 0U))
 		(void)snprintf(st->intent.passphrase_5g, sizeof(st->intent.passphrase_5g), "%s", psk5);
 	zmeshd_reconcile_ft_state_ex(st, zmesh_mono_ms(), allow_local);
 	st->intent.tx_id++;

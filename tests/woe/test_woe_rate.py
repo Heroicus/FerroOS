@@ -59,6 +59,8 @@ def replay(work):
     assert 'debugfs_create_file("woe_rate", 0400' in db
     helper = snippet(mcu, 'static bool\nmt7996_mcu_refresh_woe_rate(', '\n}')
     assert 'tx->rx_' not in helper
+    rx_rate_fn = (snippet(mcu, 'static void\nmt7996_mcu_update_rx_rate(', '\n}')
+                  if 'mt7996_mcu_update_rx_rate(' in mcu else '')
     return ''.join((
         HEAD,
         snippet(mt, 'enum mt76_phy_type {', '\n};'),
@@ -69,6 +71,7 @@ def replay(work):
         snippet((radio / 'mt7996.h').read_text(), 'struct mt7996_woe_rate_stats {', '\n};'),
         SHIMS,
         snippet(mcu, 'static int\nmt7996_mcu_update_tx_gi(', '\n}'),
+        rx_rate_fn,
         helper,
         snippet(mcu, 'static void\nmt7996_mcu_rx_all_sta_info_event(', '\n}'),
         snippet(db, 'static int mt7996_woe_rate_show(', '\n}'),
@@ -87,7 +90,7 @@ HEAD = r"""
 #include <string.h>
 typedef uint8_t u8;
 typedef uint16_t u16, __le16;
-typedef uint32_t __le32;
+typedef uint32_t u32, __le32;
 typedef unsigned int atomic_t;
 #define __packed __attribute__((packed))
 #define DECLARE_FLEX_ARRAY(type, name) struct { struct {} __e_ ## name; type name[]; }
@@ -100,6 +103,7 @@ typedef unsigned int atomic_t;
 #define BIT(n) (1U << (n))
 #define ARRAY_SIZE(x) (sizeof(x) / sizeof((x)[0]))
 #define READ_ONCE(x) (x)
+#define WRITE_ONCE(x,v) ((x)=(v))
 #define rcu_dereference(x) (x)
 #define container_of(ptr,t,m) ((t *)((char *)(ptr)-offsetof(t,m)))
 #define hweight8(x) __builtin_popcount(x)
@@ -160,6 +164,8 @@ struct mt76_wcid {
     struct { unsigned int tx_bytes,rx_bytes,tx_packets,rx_packets; } stats;
     struct mt76_wcid *def_wcid;
     struct rate_info rate;
+    struct rate_info rx_rate;
+    unsigned long last_active;
 };
 struct mt7996_sta_link {
     struct mt76_wcid wcid;
@@ -181,11 +187,14 @@ static struct mt7996_sta_link link1;
 static struct ieee80211_sta sta1;
 static struct mt76_phy phy1;
 static struct ieee80211_channel chan1;
-static int rcu,locked,inject;
+static int rcu,locked,inject,rx_poll_queued;
+static unsigned long jiffies = 1000;
 #define is_mt7990(m) ((m)->chip)
 #define mt76_zte_woe_active(m) ((m)->woe)
 #define rcu_read_lock() do { assert(!rcu); rcu++; } while (0)
 #define rcu_read_unlock() do { assert(rcu && !locked); rcu--; } while (0)
+static void mt7996_mcu_queue_rx_sta_poll(struct mt7996_dev *d, struct mt76_wcid *w)
+{ assert(rcu && d && w); rx_poll_queued++; }
 static bool mt7996_zte_tcf_active(struct mt7996_dev *d)
 { assert(rcu && locked); return d->mt76.tcf; }
 static bool skb_linearize(struct sk_buff *skb) { return skb->fail; }

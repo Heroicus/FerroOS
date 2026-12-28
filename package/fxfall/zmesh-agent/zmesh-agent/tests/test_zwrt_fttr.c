@@ -214,6 +214,8 @@ static void test_t2_zwrt_backend_probe_apply_rollback(const char *root)
 		"\toption mode 'ap'\n"
 		"\toption ssid 'ZWRT-2G'\n"
 		"\toption encryption 'none'\n"
+		"\toption gcmp256 '1'\n"
+		"\toption sae_ext_key '1'\n"
 		"\n"
 		"config wifi-device 'radio1'\n"
 		"\toption band '5g'\n"
@@ -225,7 +227,9 @@ static void test_t2_zwrt_backend_probe_apply_rollback(const char *root)
 		"\toption network 'lan'\n"
 		"\toption mode 'ap'\n"
 		"\toption ssid 'ZWRT-5G'\n"
-		"\toption encryption 'none'\n");
+		"\toption encryption 'none'\n"
+		"\toption gcmp256 '1'\n"
+		"\toption sae_ext_key '1'\n");
 
 	(void)snprintf(p, sizeof(p), "%s/work", root);
 	zmesh_zwrt_set_root_prefix(root);
@@ -255,6 +259,9 @@ static void test_t2_zwrt_backend_probe_apply_rollback(const char *root)
 	assert(file_contains(p, "option ssid 'MyHome-FTTR'"));
 	assert(file_contains(p, "option encryption 'sae-mixed'"));
 	assert(file_contains(p, "option key 'Pass12345678'"));
+	assert(file_contains(p, "option ieee80211w '1'"));
+	assert(!file_contains(p, "option gcmp256"));
+	assert(!file_contains(p, "option sae_ext_key"));
 
 	/* Idempotency check */
 	assert(zmesh_agent_apply_intent(&ag, &intent, log_buf, sizeof(log_buf)) == ZMESH_OK);
@@ -288,6 +295,57 @@ static void test_t2_zwrt_backend_probe_apply_rollback(const char *root)
 	assert(file_contains(p, "option ieee80211r '0'"));
 	assert(!file_contains(p, "list r0kh"));
 	assert(!file_contains(p, "list r1kh"));
+
+	/* Verify AKM -> ieee80211w mapping & permanent absence of gcmp256/sae_ext_key across ALL modes */
+	intent.tx_id = 45U;
+	intent.akm_mask = ZMESH_AKM_SAE_COMPAT;
+	assert(zmesh_agent_apply_intent(&ag, &intent, log_buf, sizeof(log_buf)) == ZMESH_OK);
+	assert(zmesh_agent_confirm_2pc(&ag, 45U, log_buf, sizeof(log_buf)) == ZMESH_OK);
+	assert(file_contains(p, "option encryption 'sae-compat'"));
+	assert(file_contains(p, "option ieee80211w '0'"));
+	assert(!file_contains(p, "option gcmp256"));
+	assert(!file_contains(p, "option sae_ext_key"));
+	assert(zmesh_agent_apply_intent(&ag, &intent, log_buf, sizeof(log_buf)) == ZMESH_OK);
+	assert(strstr(log_buf, "idempotent skip") != NULL);
+
+	intent.tx_id = 46U;
+	intent.akm_mask = ZMESH_AKM_SAE;
+	assert(zmesh_agent_apply_intent(&ag, &intent, log_buf, sizeof(log_buf)) == ZMESH_OK);
+	assert(zmesh_agent_confirm_2pc(&ag, 46U, log_buf, sizeof(log_buf)) == ZMESH_OK);
+	assert(file_contains(p, "option encryption 'sae'"));
+	assert(file_contains(p, "option ieee80211w '2'"));
+	assert(!file_contains(p, "option gcmp256"));
+	assert(!file_contains(p, "option sae_ext_key"));
+
+	intent.tx_id = 47U;
+	intent.akm_mask = ZMESH_AKM_PSK2;
+	assert(zmesh_agent_apply_intent(&ag, &intent, log_buf, sizeof(log_buf)) == ZMESH_OK);
+	assert(zmesh_agent_confirm_2pc(&ag, 47U, log_buf, sizeof(log_buf)) == ZMESH_OK);
+	assert(file_contains(p, "option encryption 'psk2+ccmp'"));
+	assert(file_contains(p, "option ieee80211w '0'"));
+	assert(!file_contains(p, "option gcmp256"));
+	assert(!file_contains(p, "option sae_ext_key"));
+
+	intent.tx_id = 48U;
+	intent.akm_mask = ZMESH_AKM_OWE;
+	intent.passphrase[0] = '\0';
+	assert(zmesh_agent_apply_intent(&ag, &intent, log_buf, sizeof(log_buf)) == ZMESH_OK);
+	assert(zmesh_agent_confirm_2pc(&ag, 48U, log_buf, sizeof(log_buf)) == ZMESH_OK);
+	assert(file_contains(p, "option encryption 'owe'"));
+	assert(file_contains(p, "option ieee80211w '2'"));
+	assert(!file_contains(p, "option key"));
+	assert(!file_contains(p, "option gcmp256"));
+	assert(!file_contains(p, "option sae_ext_key"));
+
+	intent.tx_id = 49U;
+	intent.akm_mask = ZMESH_AKM_OPEN;
+	assert(zmesh_agent_apply_intent(&ag, &intent, log_buf, sizeof(log_buf)) == ZMESH_OK);
+	assert(zmesh_agent_confirm_2pc(&ag, 49U, log_buf, sizeof(log_buf)) == ZMESH_OK);
+	assert(file_contains(p, "option encryption 'none'"));
+	assert(file_contains(p, "option ieee80211w '0'"));
+	assert(!file_contains(p, "option key"));
+	assert(!file_contains(p, "option gcmp256"));
+	assert(!file_contains(p, "option sae_ext_key"));
 
 	/* Counter-proof Bug #12 (ASAN UAF guard): detect_backhaul via brforward -> brif/pon/port_no */
 	{

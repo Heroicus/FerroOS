@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
-// FerroOS 6.1.4 System Settings: General, Processor & Logging, Firmware Partitions & OTA, Services & Cron, Graded Logs, Backup & Change Ledger
+// FerroOS 6.1.5 System Settings: General, Processor & Logging, Firmware Partitions & OTA, Services & Cron, Graded Logs, Backup & Change Ledger
 
 import {
   h,

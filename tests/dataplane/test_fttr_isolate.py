@@ -93,7 +93,7 @@ class FttrClientIsolateTests(unittest.TestCase):
     def test_patch_series_dry_run_zero_fuzz_zero_offset(self):
         self.assertEqual([name[:3] for name in self.checked],
                          ['744', '745', '746', '748', '749', '750', '751', '757', '758', '759', '761',
-                          '765', '766', '767'])
+                          '765', '766', '767', '772'])
         self.assertIn(PATCH_744.name, self.checked)
         self.assertIn(PATCH_757.name, self.checked)
         for patch_file in (PATCHES / name for name in self.checked):

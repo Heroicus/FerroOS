@@ -1498,7 +1498,11 @@ static zmesh_err_t zwrt_probe_radio(struct zmesh_radio_ir *out)
 
 static const char *akm_to_uci_enc(const struct zmesh_intent_ir *intent)
 {
-	if (!intent || !intent->passphrase[0] || (intent->akm_mask & ZMESH_AKM_OPEN) != 0U)
+	if (!intent)
+		return "none";
+	if ((intent->akm_mask & ZMESH_AKM_OWE) != 0U)
+		return "owe";
+	if (!intent->passphrase[0] || (intent->akm_mask & ZMESH_AKM_OPEN) != 0U)
 		return "none";
 	if ((intent->akm_mask & ZMESH_AKM_SAE_COMPAT) == ZMESH_AKM_SAE_COMPAT)
 		return "sae-compat";
@@ -1509,6 +1513,20 @@ static const char *akm_to_uci_enc(const struct zmesh_intent_ir *intent)
 	if (intent->akm_mask == ZMESH_AKM_PSK2)
 		return "psk2+ccmp";
 	return "sae-mixed";
+}
+
+static const char *zwrt_uci_enc_11w(const char *enc)
+{
+	if (strcmp(enc, "sae") == 0 || strcmp(enc, "owe") == 0)
+		return "2";
+	if (strcmp(enc, "sae-mixed") == 0)
+		return "1";
+	return "0";
+}
+
+static bool zwrt_uci_enc_needs_key(const char *enc)
+{
+	return strcmp(enc, "none") != 0 && strcmp(enc, "owe") != 0;
 }
 
 static bool radio_matches_band_mask(const char *dev_name, size_t n_rad, uint8_t band_mask)
@@ -2125,22 +2143,15 @@ static size_t emit_sandbox_roam_opts(char *buf, size_t cap, size_t off,
 				     const char *enc, bool force_no_11r)
 {
 	uint16_t mdid = intent->mdid ? intent->mdid : 0x5A4DU;
-	bool can_ft = !force_no_11r && intent->roam_11r && strcmp(enc, "none") != 0 &&
+	bool can_ft = !force_no_11r && intent->roam_11r && zwrt_uci_enc_needs_key(enc) &&
 		      strlen(intent->passphrase) >= 8U;
 	bool is_sae = (strcmp(enc, "sae") == 0 || strcmp(enc, "sae-mixed") == 0 ||
 		       strcmp(enc, "sae-compat") == 0);
 
-	if (strcmp(enc, "sae-compat") == 0) {
-		off = advance_buf(off, cap,
-				  snprintf(buf + off, cap - off,
-					   "\toption ieee80211w '0'\n"
-					   "\toption gcmp256 '1'\n"
-					   "\toption sae_ext_key '1'\n"));
-	} else if (strcmp(enc, "sae") == 0) {
-		off = advance_buf(off, cap,
-				  snprintf(buf + off, cap - off,
-					   "\toption ieee80211w '2'\n"));
-	}
+	off = advance_buf(off, cap,
+			  snprintf(buf + off, cap - off,
+				   "\toption ieee80211w '%s'\n",
+				   zwrt_uci_enc_11w(enc)));
 	off = advance_buf(off, cap,
 			  snprintf(buf + off, cap - off,
 				   "\toption ieee80211k '%u'\n\toption bss_transition '%u'\n",
@@ -2210,7 +2221,7 @@ static __attribute__((noinline)) bool rewrite_sandbox_wireless(
 					out_off = put_sandbox_opt(out_off, "ssid", intent->ssid);
 				if (!wrote_enc)
 					out_off = put_sandbox_opt(out_off, "encryption", enc);
-				if (!wrote_key && strcmp(enc, "none") != 0 && intent->passphrase[0])
+				if (!wrote_key && zwrt_uci_enc_needs_key(enc) && intent->passphrase[0])
 					out_off = put_sandbox_opt(out_off, "key", intent->passphrase);
 				out_off = emit_sandbox_roam_opts(g_out_buf, sizeof(g_out_buf),
 								 out_off, intent, enc,
@@ -2249,11 +2260,9 @@ static __attribute__((noinline)) bool rewrite_sandbox_wireless(
 			    strcmp(tok2, "ft_psk_generate_local") == 0 ||
 			    strcmp(tok2, "r0kh") == 0 ||
 			    strcmp(tok2, "r1kh") == 0 ||
-			    ((strcmp(enc, "sae-compat") == 0 || strcmp(enc, "sae") == 0) &&
-			     strcmp(tok2, "ieee80211w") == 0) ||
-			    (strcmp(enc, "sae-compat") == 0 &&
-			     (strcmp(tok2, "gcmp256") == 0 ||
-			      strcmp(tok2, "sae_ext_key") == 0))) {
+			    strcmp(tok2, "ieee80211w") == 0 ||
+			    strcmp(tok2, "gcmp256") == 0 ||
+			    strcmp(tok2, "sae_ext_key") == 0) {
 				continue;
 			}
 		}
@@ -2270,7 +2279,7 @@ static __attribute__((noinline)) bool rewrite_sandbox_wireless(
 				continue;
 			}
 			if (strcmp(tok2, "key") == 0) {
-				if (strcmp(enc, "none") != 0 && intent->passphrase[0])
+				if (zwrt_uci_enc_needs_key(enc) && intent->passphrase[0])
 					out_off = put_sandbox_opt(out_off, "key", intent->passphrase);
 				wrote_key = true;
 				continue;
@@ -2293,7 +2302,7 @@ static __attribute__((noinline)) bool rewrite_sandbox_wireless(
 			out_off = put_sandbox_opt(out_off, "ssid", intent->ssid);
 		if (!wrote_enc)
 			out_off = put_sandbox_opt(out_off, "encryption", enc);
-		if (!wrote_key && strcmp(enc, "none") != 0 && intent->passphrase[0])
+		if (!wrote_key && zwrt_uci_enc_needs_key(enc) && intent->passphrase[0])
 			out_off = put_sandbox_opt(out_off, "key", intent->passphrase);
 		out_off = emit_sandbox_roam_opts(g_out_buf, sizeof(g_out_buf),
 						 out_off, intent, enc, force_no_11r);
@@ -2390,8 +2399,10 @@ static zmesh_err_t zwrt_apply_intent(const struct zmesh_intent_ir *intent,
 
 	{
 		uint16_t want_mdid = intent->mdid ? intent->mdid : 0x5A4DU;
+		const char *want_11w = zwrt_uci_enc_11w(enc);
+		bool need_key = zwrt_uci_enc_needs_key(enc);
 		char want_md_s[8], want_r0[64] = "";
-		bool want_ft = !has_managed_mlo && intent->roam_11r && strcmp(enc, "none") != 0 &&
+		bool want_ft = !has_managed_mlo && intent->roam_11r && need_key &&
 			       strlen(intent->passphrase) >= 8U;
 		bool want_sae = (strcmp(enc, "sae") == 0 || strcmp(enc, "sae-mixed") == 0 ||
 				 strcmp(enc, "sae-compat") == 0);
@@ -2408,12 +2419,11 @@ static zmesh_err_t zwrt_apply_intent(const struct zmesh_intent_ir *intent,
 			matched++;
 			if (strcmp(vi->ssid, intent->ssid) != 0 ||
 			    strcmp(vi->encryption, enc) != 0 ||
-			    (strcmp(enc, "none") != 0 && strcmp(vi->key, intent->passphrase) != 0) ||
-			    (strcmp(enc, "sae-compat") == 0 &&
-			     (strcmp(vi->ieee80211w, "0") != 0 ||
-			      strcmp(vi->gcmp256, "1") != 0 ||
-			      strcmp(vi->sae_ext_key, "1") != 0)) ||
-			    (strcmp(enc, "sae") == 0 && strcmp(vi->ieee80211w, "2") != 0) ||
+			    (need_key && strcmp(vi->key, intent->passphrase) != 0) ||
+			    (!need_key && vi->key[0] != '\0') ||
+			    strcmp(vi->ieee80211w, want_11w) != 0 ||
+			    vi->gcmp256[0] != '\0' ||
+			    vi->sae_ext_key[0] != '\0' ||
 			    vi->ieee80211r != want_ft ||
 			    strcmp(vi->ieee80211k, intent->roam_11k ? "1" : "0") != 0 ||
 			    strcmp(vi->bss_transition, intent->roam_11v ? "1" : "0") != 0 ||
@@ -2468,7 +2478,7 @@ static zmesh_err_t zwrt_apply_intent(const struct zmesh_intent_ir *intent,
 			return ZMESH_ERR_IO;
 	} else if (!g_dry_run) {
 		uint16_t mdid = intent->mdid ? intent->mdid : 0x5A4DU;
-		bool can_ft = !has_managed_mlo && intent->roam_11r && strcmp(enc, "none") != 0 &&
+		bool can_ft = !has_managed_mlo && intent->roam_11r && zwrt_uci_enc_needs_key(enc) &&
 			      strlen(intent->passphrase) >= 8U;
 		bool is_sae = (strcmp(enc, "sae") == 0 || strcmp(enc, "sae-mixed") == 0 ||
 			       strcmp(enc, "sae-compat") == 0);
@@ -2490,23 +2500,18 @@ static zmesh_err_t zwrt_apply_intent(const struct zmesh_intent_ir *intent,
 			(void)snprintf(key_buf, sizeof(key_buf), "wireless.%.31s.encryption", vi->uci_name);
 			uci_set_kv(key_buf, enc);
 			(void)snprintf(key_buf, sizeof(key_buf), "wireless.%.31s.key", vi->uci_name);
-			if (strcmp(enc, "none") != 0 && intent->passphrase[0])
+			if (zwrt_uci_enc_needs_key(enc) && intent->passphrase[0])
 				uci_set_kv(key_buf, intent->passphrase);
 			else
 				uci_del_k(key_buf);
 			(void)snprintf(key_buf, sizeof(key_buf), "wireless.%.31s.disabled", vi->uci_name);
 			uci_set_kv(key_buf, "0");
-			if (strcmp(enc, "sae-compat") == 0) {
-				(void)snprintf(key_buf, sizeof(key_buf), "wireless.%.31s.ieee80211w", vi->uci_name);
-				uci_set_kv(key_buf, "0");
-				(void)snprintf(key_buf, sizeof(key_buf), "wireless.%.31s.gcmp256", vi->uci_name);
-				uci_set_kv(key_buf, "1");
-				(void)snprintf(key_buf, sizeof(key_buf), "wireless.%.31s.sae_ext_key", vi->uci_name);
-				uci_set_kv(key_buf, "1");
-			} else if (strcmp(enc, "sae") == 0) {
-				(void)snprintf(key_buf, sizeof(key_buf), "wireless.%.31s.ieee80211w", vi->uci_name);
-				uci_set_kv(key_buf, "2");
-			}
+			(void)snprintf(key_buf, sizeof(key_buf), "wireless.%.31s.ieee80211w", vi->uci_name);
+			uci_set_kv(key_buf, zwrt_uci_enc_11w(enc));
+			(void)snprintf(key_buf, sizeof(key_buf), "wireless.%.31s.gcmp256", vi->uci_name);
+			uci_del_k(key_buf);
+			(void)snprintf(key_buf, sizeof(key_buf), "wireless.%.31s.sae_ext_key", vi->uci_name);
+			uci_del_k(key_buf);
 			(void)snprintf(key_buf, sizeof(key_buf), "wireless.%.31s.ieee80211k", vi->uci_name);
 			uci_set_kv(key_buf, intent->roam_11k ? "1" : "0");
 			(void)snprintf(key_buf, sizeof(key_buf), "wireless.%.31s.bss_transition", vi->uci_name);

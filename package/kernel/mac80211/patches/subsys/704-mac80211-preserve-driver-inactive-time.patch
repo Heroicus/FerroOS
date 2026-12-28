@@ -1,0 +1,108 @@
+From: FerroOS <dev@openwrt.org>
+Subject: [PATCH] mac80211: preserve driver-supplied hardware inactive_time in sta_info
+
+When hardware offload engines (such as ZX279133 WOE RX/TX) accelerate
+bidirectional traffic, mac80211's software rx_stats.last_rx and
+status_stats.last_ack do not advance, causing hostapd ap_max_inactivity
+(300s) to disconnect active offloaded stations even when the Wi-Fi driver
+supplies fresher hardware activity via drv_sta_statistics() or
+drv_link_sta_statistics().
+
+Move NL80211_STA_INFO_INACTIVE_TIME out of the unconditional filled |=
+mask in sta_set_link_sinfo() and sta_set_sinfo(), and when the driver
+already populated inactive_time take min(driver_inactive, mac_inactive)
+so the fresher of hardware and mac80211 activity is always preserved.
+In cfg80211_sta_set_mld_sinfo(), seed have_inactive from sinfo->filled
+so station-level hardware activity is also preserved across MLD links,
+and fix the link RX_BYTES64 check (previously checking TX_BYTES64).
+
+--- a/net/mac80211/sta_info.c
++++ b/net/mac80211/sta_info.c
+@@ -2778,8 +2778,7 @@
+ 				link_sta_info->pub,
+ 				link_sinfo);
+ 
+-	link_sinfo->filled |= BIT_ULL(NL80211_STA_INFO_INACTIVE_TIME) |
+-			 BIT_ULL(NL80211_STA_INFO_BSS_PARAM) |
++	link_sinfo->filled |= BIT_ULL(NL80211_STA_INFO_BSS_PARAM) |
+ 			 BIT_ULL(NL80211_STA_INFO_RX_DROP_MISC);
+ 
+ 	if (sdata->vif.type == NL80211_IFTYPE_STATION) {
+@@ -2788,10 +2787,20 @@
+ 		link_sinfo->filled |= BIT_ULL(NL80211_STA_INFO_BEACON_LOSS);
+ 	}
+ 
+-	link_sinfo->inactive_time =
+-		jiffies_delta_to_msecs(jiffies -
+-				       ieee80211_sta_last_active(sta,
+-								 link_id));
++	{
++		u32 mac_inactive =
++			jiffies_delta_to_msecs(jiffies -
++					       ieee80211_sta_last_active(sta,
++									 link_id));
++
++		if (!(link_sinfo->filled & BIT_ULL(NL80211_STA_INFO_INACTIVE_TIME))) {
++			link_sinfo->inactive_time = mac_inactive;
++			link_sinfo->filled |= BIT_ULL(NL80211_STA_INFO_INACTIVE_TIME);
++		} else {
++			link_sinfo->inactive_time =
++				min(link_sinfo->inactive_time, mac_inactive);
++		}
++	}
+ 
+ 	if (!(link_sinfo->filled & (BIT_ULL(NL80211_STA_INFO_TX_BYTES64) |
+ 				    BIT_ULL(NL80211_STA_INFO_TX_BYTES)))) {
+@@ -3032,8 +3041,7 @@
+ 		sinfo->rx_beacon = sdata->deflink.u.mgd.count_beacon_signal;
+ 
+ 	drv_sta_statistics(local, sdata, &sta->sta, sinfo);
+-	sinfo->filled |= BIT_ULL(NL80211_STA_INFO_INACTIVE_TIME) |
+-			 BIT_ULL(NL80211_STA_INFO_STA_FLAGS) |
++	sinfo->filled |= BIT_ULL(NL80211_STA_INFO_STA_FLAGS) |
+ 			 BIT_ULL(NL80211_STA_INFO_BSS_PARAM) |
+ 			 BIT_ULL(NL80211_STA_INFO_CONNECTED_TIME) |
+ 			 BIT_ULL(NL80211_STA_INFO_ASSOC_AT_BOOTTIME) |
+@@ -3047,9 +3055,19 @@
+ 
+ 	sinfo->connected_time = ktime_get_seconds() - sta->last_connected;
+ 	sinfo->assoc_at = sta->assoc_at;
+-	sinfo->inactive_time =
+-		jiffies_delta_to_msecs(jiffies -
+-				       ieee80211_sta_last_active(sta, -1));
++	{
++		u32 mac_inactive =
++			jiffies_delta_to_msecs(jiffies -
++					       ieee80211_sta_last_active(sta, -1));
++
++		if (!(sinfo->filled & BIT_ULL(NL80211_STA_INFO_INACTIVE_TIME))) {
++			sinfo->inactive_time = mac_inactive;
++			sinfo->filled |= BIT_ULL(NL80211_STA_INFO_INACTIVE_TIME);
++		} else {
++			sinfo->inactive_time =
++				min(sinfo->inactive_time, mac_inactive);
++		}
++	}
+ 
+ 	if (!(sinfo->filled & (BIT_ULL(NL80211_STA_INFO_TX_BYTES64) |
+ 			       BIT_ULL(NL80211_STA_INFO_TX_BYTES)))) {
+--- a/net/wireless/nl80211.c
++++ b/net/wireless/nl80211.c
+@@ -7815,7 +7815,7 @@
+ 	const u64 provided = sinfo->filled;
+ 	struct link_station_info *link_sinfo;
+ 	bool have_signal = false, have_signal_avg = false;
+-	bool have_inactive = false;
++	bool have_inactive = !!(provided & BIT_ULL(NL80211_STA_INFO_INACTIVE_TIME));
+ 	int link_id, init = 0;
+ 
+ 	sinfo->filled &= ~(BIT_ULL(NL80211_STA_INFO_SIGNAL) |
+@@ -7847,7 +7847,7 @@
+ 
+ 		if (link_sinfo->filled &
+ 		    (BIT_ULL(NL80211_STA_INFO_RX_BYTES) |
+-		     BIT_ULL(NL80211_STA_INFO_TX_BYTES64))) {
++		     BIT_ULL(NL80211_STA_INFO_RX_BYTES64))) {
+ 			sinfo->rx_bytes += link_sinfo->rx_bytes;
+ 			sinfo->filled |= BIT_ULL(NL80211_STA_INFO_RX_BYTES);
+ 		}

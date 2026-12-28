@@ -1142,6 +1142,36 @@ fn codex_2b_11_paused_mlo_targets_only_managed_mld_with_sae_default() {
         .uci_sets
         .iter()
         .any(|(k, v, _)| k == "wireless.default_radio1.encryption" && v == "sae-mixed"));
+
+    // Setting a Wi-Fi password on an OWE AP cleanly upgrades encryption (never leaving owe + key).
+    let owe_uci = crate::domains_net::parse_uci_str(
+        "config wifi-device 'radio1'\n\toption band '5g'\n\toption channel '36'\n\toption htmode 'EHT160'\n\toption country 'CN'\n\toption disabled '0'\n\n\
+         config wifi-iface 'default_radio1'\n\toption device 'radio1'\n\toption mode 'ap'\n\toption network 'lan'\n\toption ssid 'Home5G'\n\toption encryption 'owe'\n",
+    );
+    let owe_plan = plan_wifi_optimize_ops(
+        &owe_uci,
+        "radio1",
+        "radio0",
+        "EHT160",
+        false,
+        false,
+        true,
+        "CN",
+        None,
+        None,
+        "",
+        "StrongPass123",
+        None,
+    )
+    .unwrap();
+    assert!(owe_plan
+        .uci_sets
+        .iter()
+        .any(|(k, v, _)| k == "wireless.default_radio1.encryption" && v == "sae-mixed"));
+    assert!(owe_plan
+        .uci_sets
+        .iter()
+        .any(|(k, v, sens)| k == "wireless.default_radio1.key" && v == "StrongPass123" && *sens));
 }
 
 #[test]

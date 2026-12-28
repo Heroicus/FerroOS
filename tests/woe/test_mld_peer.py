@@ -83,6 +83,8 @@ typedef uint32_t __le32;
 #define dev_warn_ratelimited(...) ((void)0)
 #define mt7996_woe_ps_owner(c,l,m,p,b) assert((l)->woe_vport==(p))
 #define mt7996_woe_ps_binding(d,l,b) assert(!(b) || (l)->woe_vport)
+#define mt7996_zte_woe_add_ta_aliases(c,s) ((void)0)
+#define mt7996_zte_woe_del_ta_aliases(c,m) ((void)0)
 #define queue_work(...) ((void)0)
 #define zte_wifi_get_vport(...) (-1)
 struct net_device { int unused; };

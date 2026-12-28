@@ -230,9 +230,9 @@ static inline void zmesh_host_band_cred(const struct zmesh_mod_host_api *host,
 	if (akm_mask)
 		*akm_mask = !host ? 0U :
 			    ((hi && host->akm_mask_5g != 0U) ? host->akm_mask_5g : host->akm_mask);
-	/* An open 5G never inherits the 2.4G passphrase (as #386) */
+	/* An open/OWE 5G never inherits the 2.4G passphrase (as #386) */
 	if (passphrase && hi &&
-	    ((host->akm_mask_5g != 0U ? host->akm_mask_5g : host->akm_mask) & 0x04U) != 0U)
+	    ((host->akm_mask_5g != 0U ? host->akm_mask_5g : host->akm_mask) & (0x04U | 0x08U)) != 0U)
 		*passphrase = "";
 }
 

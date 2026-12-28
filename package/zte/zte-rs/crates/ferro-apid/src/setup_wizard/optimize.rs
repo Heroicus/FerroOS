@@ -217,7 +217,7 @@ pub(super) fn plan_wifi_optimize_ops(
                     uci_dirty = true;
                 }
                 if !wifi_password.is_empty() {
-                    if enc.is_empty() || enc == "none" {
+                    if enc.is_empty() || enc == "none" || enc == "owe" {
                         uci_sets.push((
                             format!("{ap_ref}.encryption"),
                             t.default_encryption.to_string(),

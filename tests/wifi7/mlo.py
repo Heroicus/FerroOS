@@ -240,9 +240,13 @@ fi
     assert get("zte_wifi7_mlo.ocv") == "0"
     assert (base / "sync.calls").exists()
     for name, value in {"encryption":"sae", "ieee80211w":"2", "ieee80211r":"0",
-                        "device":"lowradio highradio", "mlo":"1", "sae_ext_key":"1",
-                        "gcmp256":"1", "network":"lan"}.items():
+                        "device":"lowradio highradio", "mlo":"1", "network":"lan"}.items():
         assert get("zte_wifi7_mlo." + name) == value
+    for absent in ("gcmp256", "sae_ext_key"):
+        rc = subprocess.run([base / "uci", "-q", "-c", cfg.parent, "get",
+                             "wireless.zte_wifi7_mlo." + absent],
+                            capture_output=True).returncode
+        assert rc != 0, f"unexpected {absent} on zte_wifi7_mlo"
 
     assert not call("set-mlo","1")["mlo"]["pending"]
     iw = base / "iw"

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
-// FerroOS 6.1.4 Security Domain: Global Proxy, VPN, Firewall, Port Forwarding Presets & Access/DDNSTO
+// FerroOS 6.1.5 Security Domain: Global Proxy, VPN, Firewall, Port Forwarding Presets & Access/DDNSTO
 
 import { readout } from '../../lib/readout.js';
 import {

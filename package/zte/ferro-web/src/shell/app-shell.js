@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
-// FerroOS 6.1.4 Apple macOS 27 / iOS 27 Liquid Glass Shell (Zero Jargon, Safe Logout Dialog, Real-Time SSE)
+// FerroOS 6.1.5 Apple macOS 27 / iOS 27 Liquid Glass Shell (Zero Jargon, Safe Logout Dialog, Real-Time SSE)
 
 import { overviewLink, optical } from '../views/overview/link.js';
 import { h, clearEl as clear, ponInfo, renderAlert, fmtDuration, fmtBitRate, fmtTimestamp, renderForgeField, isUserBusyIn, preserveUiState } from '../lib/ui-kit.js';

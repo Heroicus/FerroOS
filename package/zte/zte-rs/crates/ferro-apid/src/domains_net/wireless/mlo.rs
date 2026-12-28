@@ -354,9 +354,13 @@ pub(super) fn parse_set_mlo_params(body: &str) -> Result<(bool, String), String>
     let encryption = extract_json_string(body, "encryption")
         .map(|s| s.trim().to_ascii_lowercase())
         .unwrap_or_default();
-    if !matches!(encryption.as_str(), "" | "sae" | "sae-compat") {
+    if !matches!(
+        encryption.as_str(),
+        "" | "sae" | "sae-mixed" | "sae-compat" | "owe"
+    ) {
         return Err(
-            "MLO 加密模式仅支持 sae (WPA3-SAE) 或 sae-compat (WPA2/WPA3 兼容模式)".to_string(),
+            "MLO 加密模式仅支持 sae-mixed (WPA2/WPA3 混合)、sae (WPA3-SAE)、sae-compat (兼容模式) 或 owe (OWE 增强开放)，不支持 WPA2-PSK 或开放模式"
+                .to_string(),
         );
     }
 
@@ -775,7 +779,7 @@ pub(super) fn handle_sysroot_set_mlo_tx(
     let enc = extract_json_string(body, "encryption")
         .map(|s| s.trim().to_ascii_lowercase())
         .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "sae".to_string());
+        .unwrap_or_else(|| "sae-mixed".to_string());
 
     let mut roam_raw_opt: Option<String> = None;
     let mut zmesh_raw_opt: Option<String> = None;
@@ -840,7 +844,20 @@ pub(super) fn handle_sysroot_set_mlo_tx(
         }
         pkg.set("zte_wifi7_mlo", "ssid", &fallback_ssid);
         pkg.set("zte_wifi7_mlo", "encryption", &enc);
-        pkg.set("zte_wifi7_mlo", "key", &fallback_key);
+        let pmf = match enc.as_str() {
+            "sae" | "owe" => "2",
+            "sae-mixed" => "1",
+            "sae-compat" => "0",
+            _ => "1",
+        };
+        pkg.set("zte_wifi7_mlo", "ieee80211w", pmf);
+        pkg.delete_option("zte_wifi7_mlo", "gcmp256");
+        pkg.delete_option("zte_wifi7_mlo", "sae_ext_key");
+        if enc == "owe" {
+            pkg.delete_option("zte_wifi7_mlo", "key");
+        } else {
+            pkg.set("zte_wifi7_mlo", "key", &fallback_key);
+        }
     } else if pkg.section_by_name("zte_wifi7_mlo").is_some() {
         pkg.set("zte_wifi7_mlo", "disabled", "1");
         pkg.set("zte_wifi7_mlo", "mlo", "0");

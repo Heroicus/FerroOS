@@ -1019,7 +1019,7 @@ test('app-shell and multiwan single confirmation banner sends tx_id/tx_kind, dis
   }
 });
 
-test('MLO state, reversed radios, third-party readonly, sae/sae-compat, EHT-only modes, 1-click enable and snapshot restore', async () => {
+test('MLO state, reversed radios, third-party readonly, sae-mixed/sae/sae-compat/owe, EHT-only modes, 1-click enable and snapshot restore', async () => {
   const emptyMlo = resolveMlo({}, []);
   assert.equal(emptyMlo.canEnable, false);
   assert.equal(emptyMlo.managed, false);
@@ -1060,7 +1060,7 @@ test('MLO state, reversed radios, third-party readonly, sae/sae-compat, EHT-only
 
   const dom = installMiniDom();
   try {
-    // 1a. Streamlined 1-click enable: no mandatory WPA3 checkbox block, defaults to sae-compat & 5g source,
+    // 1a. Streamlined 1-click enable: no mandatory WPA3 checkbox block, defaults to sae-mixed & 5g source,
     // sends disable_80211r: true + upgrade_wpa3: true automatically, shows calm 1-line 802.11r hint
     const store = createStore();
     const posts = [];
@@ -1104,9 +1104,12 @@ test('MLO state, reversed radios, third-party readonly, sae/sae-compat, EHT-only
     assert.ok(modalTxt.includes('将自动临时关闭 802.11r 快速漫游，关闭 MLO 后自动恢复'));
     assert.equal(dom.findAll(modal.content, (n) => n.tagName === 'INPUT' && n.attrs?.type === 'checkbox').length, 0, 'must not have any mandatory checkbox gate');
     const encPick = dom.findAll(modal.content, (n) => n.tagName === 'SELECT')[0];
-    assert.equal(encPick.value, 'sae-compat', 'WPA2/mixed setup must default to sae-compat');
-    assert.ok(modalTxt.includes('RSN Override 2'));
+    assert.equal(encPick.value, 'sae-mixed', 'WPA2/mixed setup must default to sae-mixed');
+    assert.equal(modalTxt.includes('RSN Override 2'), false, 'must not expose stale RSN Override 2 copy');
+    assert.ok(modalTxt.includes('WPA2/WPA3 混合模式'));
     assert.ok(modalTxt.includes('纯 WPA3-SAE'));
+    assert.ok(modalTxt.includes('RSN Override'));
+    assert.ok(modalTxt.includes('OWE 增强开放'));
     const r5g = dom.findAll(modal.content, (n) => n.tagName === 'INPUT' && n.attrs?.name === 'mlo-source-band' && n.attrs?.value === '5g')[0];
     assert.equal(r5g.checked, true, '5G source radio must be pre-selected');
     const okBtn = dom.findAll(modal.footer, (n) => n.tagName === 'BUTTON' && dom.collectText(n).includes('确认开启 MLO'))[0];
@@ -1114,7 +1117,7 @@ test('MLO state, reversed radios, third-party readonly, sae/sae-compat, EHT-only
     assert.equal(posts.length, 1, 'must enable MLO in 1 click without checkbox gate');
     assert.deepEqual(posts[0].body, {
       action: 'set_mlo', mlo: true, enabled: true,
-      disable_80211r: true, upgrade_wpa3: true, encryption: 'sae-compat', source_band: '5g',
+      disable_80211r: true, upgrade_wpa3: true, encryption: 'sae-mixed', source_band: '5g',
     });
 
     // Switching to 2.4G source and pure sae is respected
@@ -1130,6 +1133,19 @@ test('MLO state, reversed radios, third-party readonly, sae/sae-compat, EHT-only
     assert.deepEqual(posts[0].body, {
       action: 'set_mlo', mlo: true, enabled: true,
       disable_80211r: true, upgrade_wpa3: true, encryption: 'sae', source_band: '2g',
+    });
+
+    // Switching to owe in enable modal sends encryption='owe' cleanly
+    posts.length = 0;
+    await openBtn.click();
+    const modalOwe = store.getState().modal;
+    const encPickOwe = dom.findAll(modalOwe.content, (n) => n.tagName === 'SELECT')[0];
+    encPickOwe.value = 'owe';
+    await encPickOwe.dispatch('change');
+    await dom.findAll(modalOwe.footer, (n) => n.tagName === 'BUTTON' && dom.collectText(n).includes('确认开启 MLO'))[0].click();
+    assert.deepEqual(posts[0].body, {
+      action: 'set_mlo', mlo: true, enabled: true,
+      disable_80211r: true, upgrade_wpa3: true, encryption: 'owe', source_band: '5g',
     });
 
     // 1b. Pure WPA3-SAE identical dual-band setup defaults to sae and hides source picker & 802.11r hint
@@ -1166,6 +1182,43 @@ test('MLO state, reversed radios, third-party readonly, sae/sae-compat, EHT-only
       disable_80211r: true, upgrade_wpa3: true, encryption: 'sae',
     });
     saeView._cleanup();
+
+    // 1c. Mixed (2.4G keyed, 5G OWE/unkeyed) defaults sourceBand to '2g' alongside sae-mixed
+    const storeMixedOwe = createStore();
+    const postsMixedOwe = [];
+    const mixedOweSsids = [
+      { uci_section: 'default_radio1', name: 'default_radio1', device: 'radio1', ssid: 'Home-2G', encryption: 'sae-mixed', has_key: true, disabled: false, ap_enabled: true, role: 'primary', is_primary: true },
+      { uci_section: 'default_radio0', name: 'default_radio0', device: 'radio0', ssid: 'Home-5G', encryption: 'owe', has_key: false, disabled: false, ap_enabled: true, role: 'primary', is_primary: true },
+    ];
+    const mixedOweView = await renderRadiosTab({
+      store: storeMixedOwe,
+      api: {
+        isReplayMode: () => false,
+        get: async (url) => (url === '/api/wireless/radios'
+          ? {
+              radios: [
+                { name: 'radio0', band: '5g', channel: '36', htmode: 'EHT160', ap_enabled: true },
+                { name: 'radio1', band: '2g', channel: '6', htmode: 'EHT40', ap_enabled: true },
+              ],
+              wifi7_live: { mlo: { managed: false, configured: false, active: false, pending: false, can_enable: true, required_confirmations: [] } },
+            }
+          : url === '/api/wireless/ssids' ? { ssids: mixedOweSsids } : { ieee80211r: false }),
+        post: async (url, body) => { postsMixedOwe.push({ url, body }); return { ok: true, pending: false }; },
+      },
+    });
+    await dom.findAll(mixedOweView, (n) => n.tagName === 'BUTTON' && dom.collectText(n).includes('开启 Wi-Fi 7 MLO'))[0].click();
+    const mixedOweModal = storeMixedOwe.getState().modal;
+    assert.equal(dom.findAll(mixedOweModal.content, (n) => n.tagName === 'SELECT')[0].value, 'sae-mixed');
+    const r2gMixed = dom.findAll(mixedOweModal.content, (n) => n.tagName === 'INPUT' && n.attrs?.name === 'mlo-source-band' && n.attrs?.value === '2g')[0];
+    const r5gMixed = dom.findAll(mixedOweModal.content, (n) => n.tagName === 'INPUT' && n.attrs?.name === 'mlo-source-band' && n.attrs?.value === '5g')[0];
+    assert.equal(r2gMixed.checked, true, 'mixed (2.4G keyed, 5G unkeyed/OWE) must default sourceBand to 2g');
+    assert.equal(r5gMixed.checked, false);
+    await dom.findAll(mixedOweModal.footer, (n) => n.tagName === 'BUTTON' && dom.collectText(n).includes('确认开启 MLO'))[0].click();
+    assert.deepEqual(postsMixedOwe[0].body, {
+      action: 'set_mlo', mlo: true, enabled: true,
+      disable_80211r: true, upgrade_wpa3: true, encryption: 'sae-mixed', source_band: '2g',
+    });
+    mixedOweView._cleanup();
     offView._cleanup();
 
     // 2. Managed MLO unified card: EHT-only htmodes, sae-compat preselected, blank-password save, third-party MLD readonly, disable snapshot restore
@@ -1200,13 +1253,101 @@ test('MLO state, reversed radios, third-party readonly, sae/sae-compat, EHT-only
     assert.equal(optVals.includes('VHT80'), false);
     assert.ok(optVals.includes('EHT40') && optVals.includes('EHT160'));
     const mloSelect = dom.findAll(form, (n) => n.tagName === 'SELECT').find((s) => dom.findAll(s, (o) => o.tagName === 'OPTION' && (o.attrs?.value ?? o.value) === 'sae-compat').length > 0);
+    const mloOptVals = dom.findAll(mloSelect, (o) => o.tagName === 'OPTION').map((o) => o.attrs?.value ?? o.value);
+    assert.deepEqual(mloOptVals, ['sae-mixed', 'sae', 'sae-compat', 'owe']);
     assert.equal(mloSelect.value, 'sae-compat');
+    const pwdInput = dom.findAll(form, (n) => n.tagName === 'INPUT' && n.attrs?.type === 'password')[0];
+    const pwdField = dom.findAll(form, (n) => n.className === 'field' && dom.findAll(n, (c) => c === pwdInput).length > 0)[0];
+    assert.equal(pwdInput.disabled, false);
+    assert.equal(pwdField.style.display, 'flex');
     await form.dispatch('submit');
     assert.equal(posts.length, 1);
     assert.equal(posts[0].body.action, 'save_mlo_unified');
     assert.equal(posts[0].body.encryption, 'sae-compat');
     assert.equal(posts[0].body.hidden, true);
     assert.equal('key' in posts[0].body, false);
+
+    // Switching unified MLO card to sae-mixed saves encryption='sae-mixed' (not clamped to binary sae/sae-compat)
+    posts.length = 0;
+    mloSelect.value = 'sae-mixed';
+    await mloSelect.dispatch('change');
+    assert.equal(pwdInput.disabled, false);
+    await form.dispatch('submit');
+    assert.equal(posts.length, 1);
+    assert.equal(posts[0].body.encryption, 'sae-mixed');
+
+    // Switching unified MLO card to owe hides & disables password input, clears typed value, and omits key from payload
+    posts.length = 0;
+    pwdInput.value = 'TempPass1234';
+    mloSelect.value = 'owe';
+    await mloSelect.dispatch('change');
+    assert.equal(pwdInput.disabled, true);
+    assert.equal(pwdInput.value, '');
+    assert.equal(pwdField.style.display, 'none');
+    await form.dispatch('submit');
+    assert.equal(posts.length, 1);
+    assert.equal(posts[0].body.encryption, 'owe');
+    assert.equal('key' in posts[0].body, false);
+
+    // Switching back from owe to sae re-enables and reveals the password field
+    posts.length = 0;
+    mloSelect.value = 'sae';
+    await mloSelect.dispatch('change');
+    assert.equal(pwdInput.disabled, false);
+    assert.equal(pwdField.style.display, 'flex');
+    await form.dispatch('submit');
+    assert.equal(posts.length, 1);
+    assert.equal(posts[0].body.encryption, 'sae');
+
+    // 2b. Initial OWE unified MLO card (has_key=false): hides password & allows saving OWE; switching to sae-mixed requires password
+    const owePosts = [];
+    const oweMld = { ...managedMld, encryption: 'owe', has_key: false };
+    const oweView = await renderRadiosTab({
+      store: createStore(),
+      api: {
+        isReplayMode: () => false,
+        get: async (url) => (url === '/api/wireless/radios'
+          ? {
+              radios: [
+                { name: 'radio0', band: '2g', channel: '6', htmode: 'EHT40', country: 'CN', ap_enabled: true },
+                { name: 'radio1', band: '5g', channel: '36', htmode: 'EHT160', country: 'CN', ap_enabled: true },
+              ],
+              wifi7_live: {
+                mlo: {
+                  managed: true, configured: true, active: true, pending: false, links: 2,
+                  can_disable: true, ifname: 'zte-mld0', ssid: 'RealMLO', encryption: 'owe',
+                },
+              },
+            }
+          : url === '/api/wireless/ssids' ? { ssids: [oweMld] } : {}),
+        post: async (url, body) => { owePosts.push({ url, body }); return { ok: true, pending: false }; },
+      },
+    });
+    const oweForm = dom.findAll(oweView, (n) => n.tagName === 'FORM')[0];
+    const oweSel = dom.findAll(oweForm, (n) => n.tagName === 'SELECT').find((s) => dom.findAll(s, (o) => o.tagName === 'OPTION' && (o.attrs?.value ?? o.value) === 'owe').length > 0);
+    const owePwd = dom.findAll(oweForm, (n) => n.tagName === 'INPUT' && n.attrs?.type === 'password')[0];
+    const owePwdField = dom.findAll(oweForm, (n) => n.className === 'field' && dom.findAll(n, (c) => c === owePwd).length > 0)[0];
+    assert.equal(oweSel.value, 'owe');
+    assert.equal(owePwd.disabled, true);
+    assert.equal(owePwdField.style.display, 'none');
+    await oweForm.dispatch('submit');
+    assert.equal(owePosts.length, 1);
+    assert.equal(owePosts[0].body.encryption, 'owe');
+    assert.equal('key' in owePosts[0].body, false);
+    // Switching from OWE (has_key=false) to sae-mixed re-enables password and blocks empty password submit
+    owePosts.length = 0;
+    oweSel.value = 'sae-mixed';
+    await oweSel.dispatch('change');
+    assert.equal(owePwd.disabled, false);
+    assert.equal(owePwdField.style.display, 'flex');
+    await oweForm.dispatch('submit');
+    assert.equal(owePosts.length, 0, 'switching from passwordless OWE to sae-mixed without password must be blocked');
+    owePwd.value = 'NewMloPass123';
+    await oweForm.dispatch('submit');
+    assert.equal(owePosts.length, 1);
+    assert.equal(owePosts[0].body.encryption, 'sae-mixed');
+    assert.equal(owePosts[0].body.key, 'NewMloPass123');
+    oweView._cleanup();
 
     const foreignRow = dom.findAll(onView, (n) => n.tagName === 'TR' && n.children.length === 5 && n.children[0].tagName === 'TD').find((r) => dom.collectText(r.children[0]).includes('ForeignMLD'));
     assert.ok(foreignRow && dom.collectText(foreignRow).includes('第三方 MLD · 只读'));

@@ -12,6 +12,7 @@ typedef uint32_t u32;
 #define ETH_ALEN 6
 #define ZX279133_WIFI_MAX_WCIDS 1024U
 #define ZX279133_WIFI_MAX_STA_SLOTS 148U
+#define ZX279133_WIFI_MAX_TA_ALIASES 4U
 #define ZTE_WOE_REORDER_MAX_BAIDS 32U
 #define ZX279133_WIFI_VPORT_BASE 16U
 #define ZX279133_WIFI_DYN_VPORT_MAX 46U
@@ -52,6 +53,7 @@ struct zx279133_eth {
     u32 wifi_reorder_max_baids;
     struct zte_nppt *flow_offload;
     struct zx279133_wifi_sta_entry wifi_stas[ZX279133_WIFI_MAX_WCIDS];
+    struct zx279133_wifi_ta_alias wifi_ta_aliases[ZX279133_WIFI_MAX_TA_ALIASES];
     struct zx279133_wifi_ba_entry wifi_bas[ZTE_WOE_REORDER_MAX_BAIDS];
     unsigned long wifi_wcid_valid[1];
     unsigned long long wifi_zcam_inplace, wifi_zcam_retries;
@@ -64,6 +66,14 @@ struct zx279133_eth {
     } wifi_slots[32];
 };
 static struct zx279133_eth state;
+static struct zx279133_wifi_sta_entry *
+zx279133_wifi_sta_find_by_mac_locked(struct zx279133_eth *e, const u8 *mac)
+{
+    for (unsigned int i = 0; i < ZX279133_WIFI_MAX_WCIDS; i++)
+        if (e->wifi_stas[i].valid && ether_addr_equal(e->wifi_stas[i].mac, mac))
+            return &e->wifi_stas[i];
+    return NULL;
+}
 static struct zte_nppt np;
 static struct zx279133_wifi_sta_entry *const s=&state.wifi_stas[1];
 static bool withdraw_at_lookup,locked,fixture_retry,fixture_peer_changed,fail_lookup,fail_erase,visible,reserved,fail_alloc;

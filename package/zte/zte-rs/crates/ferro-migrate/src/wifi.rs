@@ -845,13 +845,28 @@ fn compute_mlo_owner_digest(w: &UciPackage) -> Option<String> {
     Some(sha256_hex_bytes(shown.as_bytes()))
 }
 
-fn sync_cleaned_mlo_backup_snapshot(env: &Env, live_w: &UciPackage, live_bytes: &[u8]) {
+fn sync_mlo_backup_snapshot<F>(
+    env: &Env,
+    live_w: &UciPackage,
+    old_owner_digest: Option<&str>,
+    old_live_bytes: &[u8],
+    new_live_bytes: &[u8],
+    live_changed: bool,
+    mut clean_fn: F,
+) where
+    F: FnMut(&mut UciPackage) -> bool,
+{
     let backup = env.path("/etc/config/.zte-wifi7-original");
-    if !backup.is_dir() || backup.join("migrate-lowlat.undo").exists() {
+    if !fs::symlink_metadata(&backup)
+        .is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink())
+        || backup.join("migrate-lowlat.undo").exists()
+    {
         return;
     }
     for req in ["original", "aps", "enabled", "owner", "manifest"] {
-        if !backup.join(req).is_file() {
+        if !fs::symlink_metadata(backup.join(req))
+            .is_ok_and(|m| m.is_file() && !m.file_type().is_symlink())
+        {
             return;
         }
     }
@@ -864,9 +879,15 @@ fn sync_cleaned_mlo_backup_snapshot(env: &Env, live_w: &UciPackage, live_bytes: 
     let Ok(old_manifest) = fs::read_to_string(backup.join("manifest")) else {
         return;
     };
+    let Ok(old_enabled) = fs::read(backup.join("enabled")) else {
+        return;
+    };
+    let Ok(old_owner) = fs::read(backup.join("owner")) else {
+        return;
+    };
 
     let mut orig_pkg = UciPackage::parse(&orig_text);
-    let orig_changed = clean_wireless_package_v602(&mut orig_pkg);
+    let orig_changed = clean_fn(&mut orig_pkg);
     let new_orig_bytes = if orig_changed {
         orig_pkg.render().into_bytes()
     } else {
@@ -874,28 +895,44 @@ fn sync_cleaned_mlo_backup_snapshot(env: &Env, live_w: &UciPackage, live_bytes: 
     };
 
     let mut aps_pkg = UciPackage::parse(&aps_text);
-    let aps_changed = clean_wireless_package_v602(&mut aps_pkg);
+    let aps_changed = clean_fn(&mut aps_pkg);
     let new_aps_bytes = if aps_changed {
         aps_pkg.render().into_bytes()
     } else {
         aps_text.into_bytes()
     };
 
-    let new_enabled = if live_w.get("zte_wifi7_mlo", "zte_owner") == Some("zte-wifi7-v2") {
-        format!("{}\n", sha256_hex_bytes(live_bytes)).into_bytes()
+    if !live_changed && !orig_changed && !aps_changed {
+        return;
+    }
+
+    let is_managed_mlo = live_w.get("zte_wifi7_mlo", "zte_owner") == Some("zte-wifi7-v2");
+    let new_enabled = if live_changed
+        && is_managed_mlo
+        && String::from_utf8_lossy(&old_enabled).trim() == sha256_hex_bytes(old_live_bytes)
+    {
+        format!("{}\n", sha256_hex_bytes(new_live_bytes)).into_bytes()
     } else {
-        fs::read(backup.join("enabled")).unwrap_or_default()
+        old_enabled
     };
-    let new_owner = if let Some(digest) = compute_mlo_owner_digest(live_w) {
-        format!("{digest}\n").into_bytes()
+    let new_owner = if live_changed
+        && is_managed_mlo
+        && old_owner_digest.is_some_and(|d| String::from_utf8_lossy(&old_owner).trim() == d)
+    {
+        if let Some(digest) = compute_mlo_owner_digest(live_w) {
+            format!("{digest}\n").into_bytes()
+        } else {
+            old_owner
+        }
     } else {
-        fs::read(backup.join("owner")).unwrap_or_default()
+        old_owner
     };
 
     let has_merged = old_manifest
         .lines()
         .any(|line| line.ends_with("  merged_creds"))
-        && backup.join("merged_creds").is_file();
+        && fs::symlink_metadata(backup.join("merged_creds"))
+            .is_ok_and(|m| m.is_file() && !m.file_type().is_symlink());
     let merged_bytes = if has_merged {
         fs::read(backup.join("merged_creds")).ok()
     } else {
@@ -945,15 +982,25 @@ pub fn step_wifi_clean_v602(env: &Env) -> Result<bool, String> {
         return Ok(false);
     }
 
+    let old_live_bytes = fs::read(env.path("/etc/config/wireless")).unwrap_or_default();
     let mut w = env
         .load_uci("wireless")
         .map_err(|e| format!("v602 wifi clean load wireless failed: {e}"))?;
+    let old_owner_digest = compute_mlo_owner_digest(&w);
     let changed = clean_wireless_package_v602(&mut w);
     w.save_if_dirty()
         .map_err(|e| format!("v602 wifi clean commit wireless failed: {e}"))?;
 
     if let Ok(live_bytes) = fs::read(env.path("/etc/config/wireless")) {
-        sync_cleaned_mlo_backup_snapshot(env, &w, &live_bytes);
+        sync_mlo_backup_snapshot(
+            env,
+            &w,
+            old_owner_digest.as_deref(),
+            &old_live_bytes,
+            &live_bytes,
+            changed,
+            clean_wireless_package_v602,
+        );
     }
 
     let mut sys = env
@@ -965,6 +1012,94 @@ pub fn step_wifi_clean_v602(env: &Env) -> Result<bool, String> {
     sys.set("@system[0]", "g100s_wifi_clean_v602", "1");
     sys.save_if_dirty()
         .map_err(|e| format!("v602 wifi clean commit system failed: {e}"))?;
+
+    Ok(changed)
+}
+
+fn clean_wireless_package_mlo_sec_v615(w: &mut UciPackage) -> bool {
+    let mut changed = false;
+    let iface_specs = collect_iface_specs(w);
+    for spec in iface_specs {
+        let is_target = spec == "zte_wifi7_mlo"
+            || is_truthy(w.get(&spec, "mlo"))
+            || matches!(
+                w.get(&spec, "encryption"),
+                Some(
+                    "sae"
+                        | "sae-mixed"
+                        | "sae-compat"
+                        | "owe"
+                        | "sae+ccmp"
+                        | "sae-mixed+ccmp"
+                        | "psk3"
+                        | "psk3-mixed"
+                )
+            );
+        if !is_target {
+            continue;
+        }
+        for opt in ["gcmp256", "sae_ext_key", "beacon_prot"] {
+            if w.get(&spec, opt) == Some("1") {
+                changed |= w.delete_option(&spec, opt);
+            }
+        }
+    }
+    changed
+}
+
+/// Strict one-shot v6.1.5 MLO security auto-heal (`system.@system[0].g100s_wifi_mlo_sec_v615 = '1'`):
+/// - Runs on Wi-Fi 7 boards when `/etc/config/wireless` has a committed `wifi-device` (before `netifd`);
+/// - Deletes stale `gcmp256='1'`, `sae_ext_key='1'`, and `beacon_prot='1'` on `zte_wifi7_mlo`,
+///   any `mlo='1'` iface, and any `sae`/`sae-mixed`/`sae-compat`/`owe` iface while preserving
+///   `ssid`, `key`, `encryption`, `ieee80211w`, `channel`, and MLO state untouched;
+/// - Atomically syncs `/etc/config/.zte-wifi7-original/{original,aps,enabled,owner,manifest}`
+///   so `zte-wifi7 status` preserves `valid_backup=true` and `intact_snapshot=true`;
+/// - Writes `g100s_wifi_mlo_sec_v615='1'` so future manual user opt-ins are never overridden.
+pub fn step_wifi_mlo_sec_v615(env: &Env) -> Result<bool, String> {
+    if !(env.has_mt7996_wifi7()
+        || env.is_g7715v5()
+        || env.is_bpi_r4_board()
+        || env.is_filogic_wifi7_board())
+    {
+        return Ok(false);
+    }
+    if sys_opt(env, "g100s_wifi_mlo_sec_v615").as_deref() == Some("1") {
+        return Ok(false);
+    }
+    if !has_committed_wifi_device(env) {
+        return Ok(false);
+    }
+
+    let old_live_bytes = fs::read(env.path("/etc/config/wireless")).unwrap_or_default();
+    let mut w = env
+        .load_uci("wireless")
+        .map_err(|e| format!("v615 wifi mlo sec load wireless failed: {e}"))?;
+    let old_owner_digest = compute_mlo_owner_digest(&w);
+    let changed = clean_wireless_package_mlo_sec_v615(&mut w);
+    w.save_if_dirty()
+        .map_err(|e| format!("v615 wifi mlo sec commit wireless failed: {e}"))?;
+
+    if let Ok(live_bytes) = fs::read(env.path("/etc/config/wireless")) {
+        sync_mlo_backup_snapshot(
+            env,
+            &w,
+            old_owner_digest.as_deref(),
+            &old_live_bytes,
+            &live_bytes,
+            changed,
+            clean_wireless_package_mlo_sec_v615,
+        );
+    }
+
+    let mut sys = env
+        .load_uci_or_empty("system")
+        .map_err(|e| format!("v615 wifi mlo sec load system failed: {e}"))?;
+    if sys.resolve_section("@system[0]").is_none() {
+        sys.add_unnamed_section("system");
+    }
+    sys.set("@system[0]", "g100s_wifi_mlo_sec_v615", "1");
+    sys.save_if_dirty()
+        .map_err(|e| format!("v615 wifi mlo sec commit system failed: {e}"))?;
 
     Ok(changed)
 }

@@ -514,11 +514,11 @@ fn test_wifi7_mlo_enable_disable_merge_and_rollback() {
     let doc = UciDoc::parse_strict(&enabled_cfg).unwrap();
     let sec = doc.section_by_name("zte_wifi7_mlo").unwrap();
     assert_eq!(sec.get_option("zte_owner"), Some("zte-wifi7-v2"));
-    assert_eq!(sec.get_option("encryption"), Some("sae-compat"));
-    assert_eq!(sec.get_option("ieee80211w"), Some("0"));
+    assert_eq!(sec.get_option("encryption"), Some("sae-mixed"));
+    assert_eq!(sec.get_option("ieee80211w"), Some("1"));
     assert_eq!(sec.get_option("ieee80211r"), Some("0"));
-    assert_eq!(sec.get_option("gcmp256"), Some("1"));
-    assert_eq!(sec.get_option("sae_ext_key"), Some("1"));
+    assert_eq!(sec.get_option("gcmp256"), None);
+    assert_eq!(sec.get_option("sae_ext_key"), None);
     assert_eq!(sec.get_option("ssid"), Some("Home's \"test\""));
     assert_eq!(sec.get_option("key"), Some("fixture'$home\\test!#&"));
     assert_eq!(sec.get_option("macaddr"), Some(expected_macs[0].as_str()));
@@ -960,7 +960,7 @@ fn test_wifi7_diff_ssid_wpa2_upgrade_and_preserved_guest_ap() {
     fx.write("sync", "#!/bin/sh\nexit 0\n", true);
     fx.write("sleep", "#!/bin/sh\nexit 0\n", true);
 
-    // 1. Default options auto-select 5G + auto-upgrade WPA2 to sae-compat with ZERO confirmation deadlocks.
+    // 1. Default options auto-select 5G + auto-upgrade WPA2 to sae-mixed with ZERO confirmation deadlocks.
     let mut ctx = zte_sqm_helpers::wifi7::engine::Wifi7Context::new();
     ctx.prepare();
     assert!(ctx.state.can_enable);
@@ -969,7 +969,7 @@ fn test_wifi7_diff_ssid_wpa2_upgrade_and_preserved_guest_ap() {
     assert_eq!(ctx.state.primary_2g, "zmesh_ap_radio0");
     assert_eq!(ctx.state.primary_5g, "zmesh_ap_radio1");
     assert_eq!(ctx.state.ssid, "Home5G");
-    assert_eq!(ctx.state.encryption, "sae-compat");
+    assert_eq!(ctx.state.encryption, "sae-mixed");
 
     // 2. Explicit source_band="2g" and encryption="sae" are still honored in preflight.
     ctx.prepare_with_options(&ApplyOptions {
@@ -981,7 +981,7 @@ fn test_wifi7_diff_ssid_wpa2_upgrade_and_preserved_guest_ap() {
     assert_eq!(ctx.state.ssid, "Home2G");
     assert_eq!(ctx.state.encryption, "sae");
 
-    // 3. Default 1-click enable merges using 5G creds, upgrades WPA2 -> sae-compat (ieee80211w=0),
+    // 3. Default 1-click enable merges using 5G creds, upgrades WPA2 -> sae-mixed (ieee80211w=1, no gcmp256/sae_ext_key),
     //    pins CN EHT160 ch=36 + background_radar=0, normalizes hidden, AND preserves Guest2G untouched!
     let opts_ok = ApplyOptions::default();
     assert_eq!(run_with_options(&svec(&["set-mlo", "1"]), ApplyMode::Sync, &opts_ok), 0);
@@ -991,8 +991,10 @@ fn test_wifi7_diff_ssid_wpa2_upgrade_and_preserved_guest_ap() {
     let mlo = doc.section_by_name("zte_wifi7_mlo").unwrap();
     assert_eq!(mlo.get_option("ssid"), Some("Home5G"));
     assert_eq!(mlo.get_option("key"), Some("pass5g5678"));
-    assert_eq!(mlo.get_option("encryption"), Some("sae-compat"));
-    assert_eq!(mlo.get_option("ieee80211w"), Some("0"));
+    assert_eq!(mlo.get_option("encryption"), Some("sae-mixed"));
+    assert_eq!(mlo.get_option("ieee80211w"), Some("1"));
+    assert_eq!(mlo.get_option("gcmp256"), None);
+    assert_eq!(mlo.get_option("sae_ext_key"), None);
     assert_eq!(doc.section_by_name("radio1").unwrap().get_option("channel"), Some("36"));
     assert_eq!(doc.section_by_name("radio1").unwrap().get_option("background_radar"), Some("0"));
     let guest = doc.section_by_name("zmesh_guest_radio0").unwrap();
@@ -1447,4 +1449,54 @@ fn test_g7715v5_ath12k_hwmon_and_wifi_telemetry_without_mt7996e_woe() {
     assert!(wifi_sw.mode.is_none());
     assert!(wifi_sw.woe_enabled.is_none());
     assert!(wifi_sw.peers.is_none());
+}
+
+#[test]
+fn test_wifi7_v615_all_four_mlo_modes_e2e_without_gcmp256_or_sae_ext_key() {
+    use zte_sqm_helpers::wifi7::parsers::ApplyOptions;
+    use zte_sqm_helpers::wifi7::run_with_options;
+
+    let _guard = ENV_LOCK.lock().unwrap();
+    let fx = Fixture::new("zte-wifi7-v615-4modes-", false);
+    let (base_cfg, _seed, _macs) = setup_wifi7_fixture(&fx);
+    let cfg_path = fx.path("etc/config/wireless");
+    let backup_dir = fx.path("etc/config/.zte-wifi7-original");
+
+    for (enc, expected_11w, expect_key) in [
+        ("sae-mixed", "1", true),
+        ("sae", "2", true),
+        ("sae-compat", "0", true),
+        ("owe", "2", false),
+    ] {
+        fs::write(&cfg_path, &base_cfg).unwrap();
+        let opts = ApplyOptions {
+            encryption: enc.to_string(),
+            ..ApplyOptions::default()
+        };
+        assert_eq!(run_with_options(&svec(&["set-mlo", "1"]), ApplyMode::Sync, &opts), 0);
+        let err = read_op_field(&fx, "op_result");
+        assert_eq!(err.trim(), "", "enable {enc} failed: {err}");
+
+        let doc = UciDoc::load_file(&cfg_path).unwrap();
+        let mlo = doc.section_by_name("zte_wifi7_mlo").unwrap();
+        assert_eq!(mlo.get_option("encryption"), Some(enc));
+        assert_eq!(mlo.get_option("ieee80211w"), Some(expected_11w));
+        assert_eq!(mlo.get_entry("gcmp256"), None, "{enc} must not write gcmp256");
+        assert_eq!(mlo.get_entry("sae_ext_key"), None, "{enc} must not write sae_ext_key");
+        if expect_key {
+            assert_eq!(mlo.get_option("key"), Some("fixture'$home\\test!#&"));
+        } else {
+            assert_eq!(mlo.get_entry("key"), None, "owe must omit key");
+        }
+
+        // Disable restoring original bytes cleanly before next mode.
+        let off_opts = ApplyOptions {
+            keep_current_creds: false,
+            ..ApplyOptions::default()
+        };
+        assert_eq!(run_with_options(&svec(&["set-mlo", "0"]), ApplyMode::Sync, &off_opts), 0);
+        assert_eq!(read_op_field(&fx, "op_result").trim(), "");
+        assert_eq!(fs::read_to_string(&cfg_path).unwrap(), base_cfg);
+        assert!(!backup_dir.exists());
+    }
 }

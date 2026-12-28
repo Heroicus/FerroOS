@@ -144,6 +144,7 @@ static int zte_wltbl_sta_update(u16 idx,u8 port,const u8 *addr,bool valid) {
     withdrawals++;
     return ack;
 }
+#define mt7996_zte_woe_del_ta_aliases(c,m) ((void)(c),(void)(m))
 static void mt7996_woe_ps_binding(struct mt7996_dev *d,struct mt7996_sta_link *s,bool on) {
     assert(!held && !d->mt76.woe->ps.io.busy && !s->woe_vport && !on);
     unbinds++;

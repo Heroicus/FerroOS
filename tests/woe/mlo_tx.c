@@ -10,6 +10,7 @@
 #include <string.h>
 
 typedef uint8_t u8;
+typedef int8_t s8;
 typedef uint16_t u16, __le16;
 typedef uint32_t u32, __le32;
 typedef unsigned int atomic_t;
@@ -70,6 +71,7 @@ enum mt76_txq_id { MT_TXQ_BE=2, MT_TXQ_PSD=4 };
 #define IEEE80211_TX_CTL_REQ_TX_STATUS BIT(6)
 #define RATE_INFO_FLAGS_EHT_MCS BIT(7)
 #define time_after_eq(a,b) ((long)((a)-(b))>=0)
+#define HZ 100
 #define msecs_to_jiffies(n) (n)
 static unsigned long jiffies;
 static unsigned long cmpxchg(unsigned long *p, unsigned long old, unsigned long val)
@@ -127,22 +129,38 @@ struct ieee80211_hw { void *priv; };
 struct ieee80211_tx_control { struct ieee80211_sta *sta; };
 struct mt76_tx_info { struct sk_buff *skb; int nbuf; struct { u32 len,addr; bool skip_unmap; } buf[2]; };
 #define RATE_INFO_FLAGS_SHORT_GI BIT(2)
+#define NL80211_STA_INFO_INACTIVE_TIME 1
+#define NL80211_STA_INFO_SIGNAL 7
 #define NL80211_STA_INFO_TX_BITRATE 8
+#define NL80211_STA_INFO_RX_PACKETS 9
+#define NL80211_STA_INFO_TX_RETRIES 11
+#define NL80211_STA_INFO_TX_FAILED 12
+#define NL80211_STA_INFO_SIGNAL_AVG 13
+#define NL80211_STA_INFO_RX_BITRATE 21
 #define BIT_ULL(i) (1ULL<<(i))
+#define jiffies_to_msecs(j) ((u32)(j))
+#define ewma_avg_signal_read(e) (*(e))
 struct rate_info { u16 legacy,flags; u8 mcs,nss; };
-struct link_station_info { struct rate_info txrate; uint64_t filled; };
+struct link_station_info {
+    struct rate_info txrate,rxrate;
+    u32 inactive_time,rx_packets,tx_retries,tx_failed;
+    s8 signal,signal_avg;
+    uint64_t filled;
+};
 struct mt76_wcid {
     struct sk_buff *pktid; int list;
-    struct rate_info rate;
+    struct rate_info rate,rx_rate;
+    unsigned long last_active;
     u16 idx; u8 phy_idx,link_id,hw_key_idx2;
     bool sta,link_valid,sta_disabled,offchannel,amsdu;
     unsigned long flags,ampdu_state;
     struct mt76_wcid *def_wcid; struct ieee80211_sta *peer;
-    struct { unsigned tx_retries,tx_failed; } stats;
+    struct { unsigned tx_retries,tx_failed,rx_packets; } stats;
 };
 struct mt7996_v7_drop { atomic_t key,headers,no_try,no_try_ps; };
 struct mt7996_sta_link {
     struct mt76_wcid wcid; struct mt7996_sta *sta;
+    int ack_signal; unsigned long avg_ack_signal;
     bool woe_ptk_ready,woe_mld_secure; u8 woe_vport,rx_pm;
     struct { u8 flowid_mask; } twt;
     atomic_t free_stat[3],free_no_try,free_ps,host_free,woe_free;
@@ -206,6 +224,7 @@ static bool mt7993=true;
 #define wcid_to_sta(w) ((w) ? (w)->peer : NULL)
 #define mt7996_sta_link(m,i) ((i)<3 ? (m)->link[i] : NULL)
 #define mt76_zte_woe_active(d) ((d)->woe!=NULL)
+#define mt7996_zte_woe_rx_enabled(d) false
 #define mt76_connac_lmac_mapping(q) (q)
 #define skb_get_queue_mapping(s) 0
 #define rcu_dereference(p) (p)
@@ -411,13 +430,17 @@ int main(void)
     hi->wcid.rate=(struct rate_info){.flags=BIT(7),.mcs=11,.nss=2};
     lo->wcid.rate.legacy=60;
     mt7996_link_sta_statistics(&hw,&vif,&ls[0],&info);
-    assert(info.txrate.legacy==60 && info.filled==BIT_ULL(NL80211_STA_INFO_TX_BITRATE));
+    assert(info.txrate.legacy==60 &&
+           info.filled==(BIT_ULL(NL80211_STA_INFO_TX_BITRATE)|
+                         BIT_ULL(NL80211_STA_INFO_TX_FAILED)|
+                         BIT_ULL(NL80211_STA_INFO_TX_RETRIES)));
     mt7996_link_sta_statistics(&hw,&vif,&ls[1],&info);
     assert(!info.txrate.legacy && info.txrate.mcs==11 && !chip.mt76.status_lock && !rcu);
     info.filled=0; lo->wcid.rate=(struct rate_info){.flags=RATE_INFO_FLAGS_SHORT_GI};
     mt7996_link_sta_statistics(&hw,&vif,&ls[0],&info);
-    assert(!info.filled);
-    chip.mt76.wcid[5]=NULL;
+    assert(info.filled==(BIT_ULL(NL80211_STA_INFO_TX_FAILED)|
+                         BIT_ULL(NL80211_STA_INFO_TX_RETRIES)));
+    info.filled=0; chip.mt76.wcid[5]=NULL;
     mt7996_link_sta_statistics(&hw,&vif,&ls[1],&info);
     assert(!info.filled && !rcu);
     chip.mt76.wcid[5]=&hi->wcid;

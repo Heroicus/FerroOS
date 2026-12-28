@@ -275,9 +275,12 @@ int main(void)
             worker_full = body(wifi, "static void zx279133_wifi_sta_work_fn(")
             # ZFP V4.0 OEM-ordered 4-phase worker: Phase 1 deletes invalidated
             # BAs before STA passes; Phase 4 installs valid BAs & deferred BARs.
+            phase1_end = ("\t/*\n\t * TA Alias Delete pass"
+                          if "\t/*\n\t * TA Alias Delete pass" in worker_full
+                          else "\tfor (unsigned int pass = 0; pass < 2U; pass++) {")
             phase1 = worker_full[
                 worker_full.index("\tfor (unsigned int b = 0; b < ZTE_WOE_REORDER_MAX_BAIDS; b++) {"):
-                worker_full.index("\tfor (unsigned int pass = 0; pass < 2U; pass++) {")
+                worker_full.index(phase1_end)
             ]
             phase4 = worker_full[
                 worker_full.index("\t/* Phase 4: BA Setup"):

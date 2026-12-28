@@ -1140,6 +1140,8 @@ function apply_radio(r, ov) {
 function normalize_sec(req_enc, req_key, band) {
 	let e = trim('' + (req_enc || 'sae-mixed'));
 	let k = trim('' + (req_key || ''));
+	if (e == 'owe')
+		return { enc: 'owe', key: '' };
 	if (e == 'none' || length(k) < 8)
 		return { enc: 'none', key: '' };
 	if (!(e in [ 'sae-mixed', 'sae-compat', 'sae', 'psk2', 'psk-mixed', 'psk2+ccmp' ]))
@@ -1334,7 +1336,7 @@ for (let r in radios) {
 		const cur_ssid = trim('' + (primary.ssid || ''));
 		const cur_enc = trim('' + (primary.encryption || ''));
 		const cur_key = trim('' + (primary.key || ''));
-		const incomplete_creds = (!force && t_enc != 'none' && length(t_key) < 8 && length(cur_key) >= 8);
+		const incomplete_creds = (!force && t_enc != 'none' && t_enc != 'owe' && length(t_key) < 8 && length(cur_key) >= 8);
 		if (incomplete_creds) {
 			if (length(cur_ssid) > 0)
 				t_ssid = cur_ssid;
@@ -1347,7 +1349,9 @@ for (let r in radios) {
 		if (!incomplete_creds) {
 			set_if_diff(psec, 'ssid', t_ssid);
 			set_if_diff(psec, 'encryption', sec_cfg.enc);
-			if (sec_cfg.enc == 'none') {
+			if (sec_cfg.enc == 'owe') {
+				del_if_set(psec, 'key');
+			} else if (sec_cfg.enc == 'none') {
 				if (t_enc == 'none' || length(cur_key) < 8)
 					del_if_set(psec, 'key');
 			} else {
@@ -1356,17 +1360,15 @@ for (let r in radios) {
 			set_if_diff(psec, 'hidden', hidden);
 			if (sec_cfg.enc == 'sae-compat') {
 				set_if_diff(psec, 'ieee80211w', '0');
-				set_if_diff(psec, 'gcmp256', '1');
-				set_if_diff(psec, 'sae_ext_key', '1');
-			} else if (sec_cfg.enc == 'sae') {
+			} else if (sec_cfg.enc == 'sae' || sec_cfg.enc == 'owe') {
 				set_if_diff(psec, 'ieee80211w', '2');
-				del_if_set(psec, 'gcmp256');
-				del_if_set(psec, 'sae_ext_key');
+			} else if (sec_cfg.enc == 'sae-mixed') {
+				set_if_diff(psec, 'ieee80211w', '1');
 			} else {
 				del_if_set(psec, 'ieee80211w');
-				del_if_set(psec, 'gcmp256');
-				del_if_set(psec, 'sae_ext_key');
 			}
+			del_if_set(psec, 'gcmp256');
+			del_if_set(psec, 'sae_ext_key');
 		}
 		set_if_diff(psec, 'ieee80211k', r11k);
 		set_if_diff(psec, 'bss_transition', r11v);

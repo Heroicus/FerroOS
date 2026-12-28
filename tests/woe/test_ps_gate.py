@@ -31,6 +31,7 @@ typedef uint16_t __be16;
 #define ETH_ALEN 6
 #define ZX279133_WIFI_MAX_WCIDS 8
 #define ZX279133_WIFI_MAX_STA_SLOTS 4
+#define ZX279133_WIFI_MAX_TA_ALIASES 4
 #define ZX279133_WIFI_VPORT_BASE 16
 #define ZX279133_WIFI_VPORT_MAX 18
 #define ZTE_WOE_REORDER_MAX_BAIDS 2
@@ -421,6 +422,7 @@ def make_src(work):
         'static struct net_device *zx279133_mtk_woe_vport_ndev_rcu(const struct zx279133_eth *eth, u8 vport);\n'
     )
     parts = [PREFIX, body(hdr, 'struct zx279133_wifi_sta_entry {', '};'),
+             body(hdr, 'struct zx279133_wifi_ta_alias {', '};') if 'struct zx279133_wifi_ta_alias {' in hdr else '',
              body(hdr, 'struct zx279133_wifi_ba_entry {', '};'),
              body(hdr, 'struct zx279133_mld_retire {', '};'), stub, FIXTURE,
              tables, body(woe, 'bool zte_woe_any_enabled('),
@@ -434,6 +436,8 @@ def make_src(work):
              body(wifi, 'static bool zx279133_wifi_sta_pending('),
              body(wifi, 'static bool zx279133_mld5_policy_ready('),
              body(wifi, 'static bool zx279133_mld5_eligible('),
+             body(wifi, 'static void zx279133_wifi_ta_alias_invalidate_sta_locked(')
+             if 'static void zx279133_wifi_ta_alias_invalidate_sta_locked(' in wifi else '',
              body(wifi[wifi.index('/* Shared by AP link removal'):], 'static void zx279133_mld5_retire('),
              body(wifi, 'int zte_wifi_mld_add_ps('),
              body(wifi, 'int zte_wifi_mld_add('),

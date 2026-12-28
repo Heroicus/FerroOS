@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
-// FerroOS 6.1.4 Persistent Traffic Analytics & Tightly-Aligned Client Leaderboard
+// FerroOS 6.1.5 Persistent Traffic Analytics & Tightly-Aligned Client Leaderboard
 
 import {
   h, clearEl, createAutoRefresh, preserveUiState, fmtBytes, fmtBitRate, fmtTimestamp,

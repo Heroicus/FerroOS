@@ -60,6 +60,7 @@ struct zx279133_eth {
 	int datapath_lock;
 	struct hlist_head wifi_sta_by_mac[256];
 	struct zx279133_wifi_sta_entry wifi_stas[ZX279133_WIFI_MAX_WCIDS];
+	struct zx279133_wifi_ta_alias wifi_ta_aliases[ZX279133_WIFI_MAX_TA_ALIASES];
 	struct zx279133_wifi_ba_entry wifi_bas[ZTE_WOE_REORDER_MAX_BAIDS];
 	struct zx279133_wifi_slot wifi_slots[3];
 	unsigned long wifi_sta_slot_used[1];

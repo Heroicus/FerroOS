@@ -20,17 +20,14 @@ export function parse_encryption(config, dev_config, phy_features) {
 	config.auth_type = encryption[0] ?? 'none';
 
 	/*
-	 * GCMP-256 and the SAE-EXT-KEY (SAE-GDH) AKM are only mandatory for
-	 * EHT/MLO and break interoperability with many clients, so only default
-	 * them on where they are both required and safe to offer: on Compatibility
-	 * mode (sae-compat) BSSes that run an EHT htmode, which carry them in a
-	 * separate RSN Override element that legacy clients ignore. They stay off
-	 * for WPA3-Personal (sae) and Transition (sae-mixed) mode and on non-EHT
-	 * BSSes. Explicit gcmp256 and sae_ext_key options override this per BSS.
+	 * GCMP-256 and the SAE-EXT-KEY (SAE-GDH) AKM break interoperability with
+	 * many Wi-Fi 7 clients (including iOS 18+ preferring RSNO2 over RSNO1 on
+	 * MT7993 / mt76), so default them off across sae, sae-mixed, and
+	 * sae-compat BSSes. Explicit gcmp256 and sae_ext_key UCI options still
+	 * override this per BSS.
 	 */
-	let compat = (config.auth_type == 'sae-compat');
-	config.gcmp256 ??= compat && wildcard(dev_config?.htmode ?? '', 'EHT*');
-	config.sae_ext_key ??= compat && wildcard(dev_config?.htmode ?? '', 'EHT*');
+	config.gcmp256 ??= false;
+	config.sae_ext_key ??= false;
 
 	switch(config.auth_type) {
 	case 'owe':

@@ -283,12 +283,12 @@ class Upgrade(unittest.TestCase):
         self.pub.write_bytes(pub_bytes)
         raw_17n3 = self.d / "raw-17n3.bin"
         raw_17n3.write_bytes(fixtures["image"]("zte,g100s-17n3"))
-        unified = self.d / "FerroOS-G100-17N3-6.1.4.bin"
-        bridge = self.d / "FerroOS-G100-17N3-6.1.4-256M-ota-bridge.bin"
-        ota["sign_image"](raw_17n3, unified, pub_bytes, secret, "pynacl", "6.1.4", "a" * 40, 613)
+        unified = self.d / "FerroOS-G100-17N3-6.1.5.bin"
+        bridge = self.d / "FerroOS-G100-17N3-6.1.5-256M-ota-bridge.bin"
+        ota["sign_image"](raw_17n3, unified, pub_bytes, secret, "pynacl", "6.1.5", "a" * 40, 613)
         u_desc = ota["verify_image"](unified, pub_bytes)
         b_desc = ota["repack_256m_ota_bridge"](
-            unified, bridge, pub_bytes, secret, "pynacl", "6.1.4", "a" * 40, 613
+            unified, bridge, pub_bytes, secret, "pynacl", "6.1.5", "a" * 40, 613
         )
         self.assertEqual(b_desc["board"], "zte,g100p-17n3-256m")
         self.assertEqual(b_desc["compat_version"], "1.0")

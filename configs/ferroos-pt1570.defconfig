@@ -1,5 +1,5 @@
 # =============================================================================
-# FerroOS 6.1.4 — Youhua PT1570-H10-CT / CU 2.5G (Realtek RTL9617C Taurus)
+# FerroOS 6.1.5 — Youhua PT1570-H10-CT / CU 2.5G (Realtek RTL9617C Taurus)
 # All-in-One Wi-Fi 6 (`rtw89` + Open-Source WFO) + USB 3.0 + 2.5G Gateway Defconfig
 #
 # Verified against upstream crysister/rtl9617c-immortalwrt & OpenONU/OpenONU DTS:
@@ -66,7 +66,7 @@ CONFIG_KERNEL_ZRAM_BACKEND_LZ4=y
 CONFIG_KERNEL_ZRAM_BACKEND_ZSTD=y
 CONFIG_KERNEL_ZRAM_DEF_COMP_LZ4=y
 
-# --- Pure FerroOS 6.1.4 Control Plane & Web Workbench (Zero LuCI / Zero iStoreOS) ---
+# --- Pure FerroOS 6.1.5 Control Plane & Web Workbench (Zero LuCI / Zero iStoreOS) ---
 CONFIG_PACKAGE_zte-core=y
 CONFIG_PACKAGE_ferro-web=y
 CONFIG_PACKAGE_ferro-ipsec-gw=y
@@ -232,11 +232,11 @@ CONFIG_PACKAGE_kmod-ipsec=y
 CONFIG_PACKAGE_kmod-ipsec4=y
 CONFIG_PACKAGE_kmod-ipsec6=y
 
-# --- FerroOS 6.1.4 Branding ---
+# --- FerroOS 6.1.5 Branding ---
 CONFIG_IMAGEOPT=y
 CONFIG_VERSIONOPT=y
 CONFIG_VERSION_DIST="FerroOS"
-CONFIG_VERSION_CODE="FerroOS-6.1.4-pt1570"
+CONFIG_VERSION_CODE="FerroOS-6.1.5-pt1570"
 CONFIG_VERSION_HOME_URL="https://github.com/Heroicus/ZWRT-G100S-17N3"
 CONFIG_VERSION_BUG_URL="https://github.com/Heroicus/ZWRT-G100S-17N3/issues"
 # CONFIG_VERSION_FILENAMES is not set

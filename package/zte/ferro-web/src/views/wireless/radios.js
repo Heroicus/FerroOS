@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
-// FerroOS 6.1.4 Unified Wi-Fi 7 MLO Settings — Single Merged Shared Form + Side-by-Side Physical RF Panels
+// FerroOS 6.1.5 Unified Wi-Fi 7 MLO Settings — Single Merged Shared Form + Side-by-Side Physical RF Panels
 
 import {
   h,
@@ -63,9 +63,12 @@ const ENC_OPTIONS = [
   ['none', '开放无密码（不加密）'],
 ];
 const MLO_ENC_OPTIONS = [
-  ['sae-compat', 'WPA2/WPA3 兼容模式 (RSN Override 2，推荐)'],
-  ['sae', '纯 WPA3-SAE'],
+  ['sae-mixed', 'WPA2/WPA3 混合模式（推荐 · 兼顾旧设备与全终端 MLO）'],
+  ['sae', '纯 WPA3-SAE（高安全 · 兼容 iPhone / Wi-Fi 7）'],
+  ['sae-compat', 'WPA2/WPA3 兼容模式（RSN Override · 老旧 IoT 兼容）'],
+  ['owe', 'OWE 增强开放（无密码加密 · 支持 MLO）'],
 ];
+const isValidMloEnc = (v) => MLO_ENC_OPTIONS.some(([opt]) => opt === v);
 const ENC_SHORT = {
   sae: 'WPA3-SAE',
   'sae-compat': 'WPA2/WPA3 兼容 (RSN Override)',
@@ -543,6 +546,7 @@ function openMloModal(ctx, { nextVal, has11r, mlo, mloState, primary2g, primary5
   const enc2 = String(primary2g?.encryption || '').trim().toLowerCase();
   const enc5 = String(primary5g?.encryption || '').trim().toLowerCase();
   const bothPureSae = Boolean(primary2g && primary5g && enc2 === 'sae' && enc5 === 'sae');
+  const bothOwe = Boolean(primary2g && primary5g && enc2 === 'owe' && enc5 === 'owe');
   const show11rHint = nextVal && (Boolean(has11r) || reqSet.has('disable_80211r'));
   const credsDiffer = Boolean(
     primary2g && primary5g && (
@@ -555,8 +559,9 @@ function openMloModal(ctx, { nextVal, has11r, mlo, mloState, primary2g, primary5
     reqSet.has('select_source_band') ||
     /source_band|名称.*不同|密码.*不同|不一致/i.test(mloState?.reason || '')
   );
-  let sourceBand = '5g';
-  let mloEncryption = bothPureSae ? 'sae' : 'sae-compat';
+  const prefer2gSource = Boolean(!primary5g?.has_key && primary2g?.has_key);
+  let sourceBand = prefer2gSource ? '2g' : '5g';
+  let mloEncryption = bothPureSae ? 'sae' : bothOwe ? 'owe' : 'sae-mixed';
   let keepCurrentCreds = true;
   const canRestoreSnapshot = Boolean(mloState?.snapshotAvailable);
 
@@ -576,8 +581,13 @@ function openMloModal(ctx, { nextVal, has11r, mlo, mloState, primary2g, primary5
     }
     if (nextVal) {
       const encPick = buildSel(MLO_ENC_OPTIONS, mloEncryption, false);
-      encPick.addEventListener('change', () => { mloEncryption = encPick.value; });
+      const oweHint = h('div', { class: 'hint', style: { display: mloEncryption === 'owe' ? 'block' : 'none' } }, 'OWE 增强开放模式无需密码，启用后将不设置无线密码并使用无密码加密连接。');
+      encPick.addEventListener('change', () => {
+        mloEncryption = encPick.value;
+        oweHint.style.display = mloEncryption === 'owe' ? 'block' : 'none';
+      });
       extraHost.appendChild(fld('安全加密模式', encPick));
+      extraHost.appendChild(oweHint);
       if (showSourceBand) {
         const mkBandOpt = (val, title, subTxt) => {
           const r = h('input', { type: 'radio', name: 'mlo-source-band', value: val, checked: sourceBand === val, onChange: () => { sourceBand = val; } });
@@ -586,8 +596,8 @@ function openMloModal(ctx, { nextVal, has11r, mlo, mloState, primary2g, primary5
         extraHost.appendChild(h('div', { class: 'stack', style: { gap: '6px' } },
           h('div', { class: 't-caption t-muted' }, '2.4G 与 5G 名称或密码不同，合并时采用：'),
           h('div', { class: 'row', style: { gap: '8px', flexWrap: 'wrap' } },
-            mkBandOpt('5g', '5 GHz 主热点（推荐）', primary5g?.ssid || '5 GHz 主热点'),
-            mkBandOpt('2g', '2.4 GHz 主热点', primary2g?.ssid || '2.4 GHz 主热点'))));
+            mkBandOpt('5g', prefer2gSource ? '5 GHz 主热点' : '5 GHz 主热点（推荐）', primary5g?.ssid || '5 GHz 主热点'),
+            mkBandOpt('2g', prefer2gSource ? '2.4 GHz 主热点（推荐）' : '2.4 GHz 主热点', primary2g?.ssid || '2.4 GHz 主热点'))));
       }
       if (show11rHint) {
         extraHost.appendChild(h('div', { class: 'hint' }, '将自动临时关闭 802.11r 快速漫游，关闭 MLO 后自动恢复。'));
@@ -1054,8 +1064,22 @@ export async function renderRadiosTab(ctx, opts = {}) {
         const bcSw = h('input', { type: 'checkbox', class: 'apple-switch', checked: primaryMlo ? !primaryMlo.disabled : false, disabled: mloEditDisabled });
         const ssidIn = h('input', { class: 'input', type: 'text', maxlength: 32, disabled: mloEditDisabled, placeholder: '统一无线名称 (1–32 字节)', value: primaryMlo?.ssid || mlo.ssid || '' });
         const pwdIn = h('input', { class: 'input mono', type: 'password', autocomplete: 'new-password', maxlength: 63, disabled: mloEditDisabled, style: { flex: '1 1 0', minWidth: 0 }, placeholder: primaryMlo?.has_key ? '已设密码，留空保持不变' : '8–63 字节无线密码' });
-        const initMloEnc = String(primaryMlo?.encryption || mlo?.encryption || 'sae').trim().toLowerCase() === 'sae-compat' ? 'sae-compat' : 'sae';
+        const pwdEye = renderPasswordToggle(pwdIn);
+        const pwdLbl = h('label', null, primaryMlo?.has_key ? '无线密码（留空保持不变）' : '无线密码');
+        const pwdField = h('div', { class: 'field' }, pwdLbl, pwdWrap(pwdIn, pwdEye));
+        const rawMloEnc = String(primaryMlo?.encryption || mlo?.encryption || 'sae-mixed').trim().toLowerCase();
+        const initMloEnc = isValidMloEnc(rawMloEnc) ? rawMloEnc : 'sae-mixed';
         const mloEncSel = buildSel(MLO_ENC_OPTIONS, initMloEnc, mloEditDisabled);
+        const syncMloEnc = () => {
+          const isOwe = mloEncSel.value === 'owe';
+          pwdField.style.display = isOwe ? 'none' : 'flex';
+          pwdIn.disabled = mloEditDisabled || isOwe;
+          pwdEye.disabled = mloEditDisabled || isOwe;
+          if (isOwe) pwdIn.value = '';
+          pwdLbl.textContent = !isOwe && primaryMlo?.has_key ? '无线密码（留空保持不变）' : '无线密码';
+        };
+        mloEncSel.addEventListener('change', syncMloEnc);
+        syncMloEnc();
         const hidChk = h('input', { type: 'checkbox', checked: Boolean(primaryMlo?.hidden), disabled: mloEditDisabled });
         const ctrySel = buildSel(COUNTRY_OPTIONS, initCountry, isReplay || mloTargetMissing, (v) => `${v} · 自定义地区`);
 
@@ -1117,9 +1141,11 @@ export async function renderRadiosTab(ctx, opts = {}) {
               }
               const ssid = ssidIn.value.trim();
               if (!ssid || utf8Len(ssid) > 32) return ctx.store.toast('请输入 1–32 字节的统一无线名称', 'warn');
-              const key = pwdIn.value;
-              if (!primaryMlo?.has_key && !key) return ctx.store.toast('MLO 无线网络必须设置 8–63 字节密码', 'warn');
-              if (key && (utf8Len(key) < 8 || utf8Len(key) > 63)) return ctx.store.toast('无线密码需在 8–63 字节之间', 'warn');
+              const enc = isValidMloEnc(mloEncSel.value) ? mloEncSel.value : 'sae-mixed';
+              const isOwe = enc === 'owe';
+              const key = isOwe ? '' : pwdIn.value;
+              if (!isOwe && !primaryMlo?.has_key && !key) return ctx.store.toast('MLO 无线网络必须设置 8–63 字节密码', 'warn');
+              if (!isOwe && key && (utf8Len(key) < 8 || utf8Len(key) > 63)) return ctx.store.toast('无线密码需在 8–63 字节之间', 'warn');
               const p2 = pwr2.read();
               if (!p2.ok) return ctx.store.toast(`2.4 GHz：${p2.error}`, 'warn');
               const p5 = pwr5.read();
@@ -1158,14 +1184,14 @@ export async function renderRadiosTab(ctx, opts = {}) {
               const payload = {
                 action: 'save_mlo_unified',
                 ssid,
-                encryption: mloEncSel.value === 'sae-compat' ? 'sae-compat' : 'sae',
+                encryption: enc,
                 hidden: hidChk.checked,
                 disabled: !bcSw.checked,
                 enabled: bcSw.checked,
                 country,
                 radios: radiosPatch,
               };
-              if (key) payload.key = key;
+              if (!isOwe && key) payload.key = key;
 
               const bcChanged = Boolean(primaryMlo) && Boolean(primaryMlo.disabled) !== !bcSw.checked;
               saveBtn.disabled = true;
@@ -1220,7 +1246,7 @@ export async function renderRadiosTab(ctx, opts = {}) {
               { class: 'form-grid' },
               fld('统一无线名称 (SSID)', ssidIn),
               fld('安全加密模式', mloEncSel),
-              fld(primaryMlo?.has_key ? '无线密码（留空保持不变）' : '无线密码', pwdWrap(pwdIn, renderPasswordToggle(pwdIn))),
+              pwdField,
               fld('国家 / 地区码', ctrySel)
             ),
             h(

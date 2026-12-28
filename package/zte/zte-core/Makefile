@@ -2,7 +2,7 @@
 include $(TOPDIR)/rules.mk
 
 PKG_NAME:=zte-core
-PKG_VERSION:=6.1.4
+PKG_VERSION:=6.1.5
 PKG_RELEASE:=1
 PKG_LICENSE:=GPL-2.0-only
 
@@ -22,7 +22,7 @@ define Package/zte-core
 endef
 
 define Package/zte-core/description
-  Production hardware control, signed OTA updates, and FerroOS 6.1.4 ferro-apid
+  Production hardware control, signed OTA updates, and FerroOS 6.1.5 ferro-apid
   deterministic HTTP-over-UDS control plane for OpenWrt (zero standalone
   legacy cockpit, zero AI/MCP features).
 endef

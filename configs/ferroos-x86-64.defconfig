@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: GPL-2.0-only
 # ==============================================================================
-# FerroOS 6.1.4 — Universal x86_64 Edition (OpenWrt 25.12.6 / Linux 6.12)
+# FerroOS 6.1.5 — Universal x86_64 Edition (OpenWrt 25.12.6 / Linux 6.12)
 # Targets: Intel N100 / N150 / N305 Mini PCs, Soft-Routers, PVE / ESXi / QEMU VMs
 # Features: Combined UEFI GPT + Legacy BIOS SquashFS, AES-NI IPsec, Linux
 #           nf_flowtable offload, Pure FerroOS Cockpit (Zero LuCI)
@@ -17,7 +17,7 @@ CONFIG_GRUB_EFI_IMAGES=y
 CONFIG_GRUB_CONSOLE=y
 CONFIG_GRUB_BAUDRATE=115200
 CONFIG_GRUB_TIMEOUT="3"
-CONFIG_GRUB_TITLE="FerroOS 6.1.4 (x86_64)"
+CONFIG_GRUB_TITLE="FerroOS 6.1.5 (x86_64)"
 CONFIG_TARGET_KERNEL_PARTSIZE=32
 CONFIG_TARGET_ROOTFS_PARTSIZE=256
 
@@ -89,7 +89,7 @@ CONFIG_PACKAGE_smartmontools=y
 CONFIG_PACKAGE_ethtool-full=y
 CONFIG_PACKAGE_pciutils=y
 
-# --- Pure FerroOS 6.1.4 Control Plane & Web Workbench (Zero LuCI) ---
+# --- Pure FerroOS 6.1.5 Control Plane & Web Workbench (Zero LuCI) ---
 # `zte-core` provides the unified Rust multi-call binary (`ferro-apid`, `ferro-migrate`,
 # `ferro-upgrade`, `ferro-pkg-restore`, `ferro-ipsec`, `ferro-ops`, `zte-ota`).
 CONFIG_PACKAGE_zte-core=y
@@ -157,11 +157,11 @@ CONFIG_PACKAGE_ip-full=y
 # CONFIG_PACKAGE_zte-wlan-caldata is not set
 # CONFIG_PACKAGE_zx-sec-ctl is not set
 
-# --- FerroOS 6.1.4 Release Version Metadata ---
+# --- FerroOS 6.1.5 Release Version Metadata ---
 CONFIG_IMAGEOPT=y
 CONFIG_VERSIONOPT=y
 CONFIG_VERSION_DIST="FerroOS"
-CONFIG_VERSION_CODE="FerroOS-6.1.4"
+CONFIG_VERSION_CODE="FerroOS-6.1.5"
 CONFIG_VERSION_HOME_URL="https://github.com/Heroicus/ZWRT-G100S-17N3"
 CONFIG_VERSION_BUG_URL="https://github.com/Heroicus/ZWRT-G100S-17N3/issues"
 # CONFIG_VERSION_FILENAMES is not set

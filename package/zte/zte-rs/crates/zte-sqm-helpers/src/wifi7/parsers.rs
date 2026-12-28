@@ -16,7 +16,7 @@ pub const CONFIRM_DISABLE_80211R: &str = "disable_80211r";
 pub const CONFIRM_SELECT_SOURCE_BAND: &str = "select_source_band";
 pub const CONFIRM_UPGRADE_WPA3: &str = "upgrade_wpa3";
 
-pub const COPYABLE_OPTIONS: [&str; 13] = [
+pub const COPYABLE_OPTIONS: [&str; 14] = [
     "ieee80211k",
     "bss_transition",
     "hidden",
@@ -30,6 +30,7 @@ pub const COPYABLE_OPTIONS: [&str; 13] = [
     "uapsd_advertisement_enabled",
     "macfilter",
     "maclist",
+    "beacon_prot",
 ];
 
 pub const FT_OPTIONS: [&str; 11] = [
@@ -89,6 +90,7 @@ pub fn is_allowed_ap_option(opt: &str) -> bool {
             | "gcmp256"
             | "sae_ext_key"
             | "sae_pwe"
+            | "beacon_prot"
     )
 }
 
@@ -149,6 +151,7 @@ pub fn is_supported_encryption(enc: &str) -> bool {
             | "sae-mixed+ccmp"
             | "psk3"
             | "psk3-mixed"
+            | "owe"
     )
 }
 
@@ -499,9 +502,13 @@ pub fn parse_apply_options_json(input: &str) -> Result<ApplyOptions, String> {
             }
             "encryption" => {
                 let enc = p.parse_string()?.trim().to_ascii_lowercase();
-                if !matches!(enc.as_str(), "" | "sae" | "sae-compat") {
+                if !matches!(
+                    enc.as_str(),
+                    "" | "sae" | "sae-mixed" | "sae-compat" | "owe"
+                ) {
                     return Err(
-                        "encryption 仅支持 \"sae\"、\"sae-compat\" 或空字符串".to_string(),
+                        "encryption 仅支持 \"sae-mixed\"、\"sae\"、\"sae-compat\"、\"owe\" 或空字符串（不支持 WPA2-PSK 或开放模式）"
+                            .to_string(),
                     );
                 }
                 opts.encryption = enc;
@@ -911,10 +918,21 @@ mod tests {
 
     #[test]
     fn test_lowlat_ap_options_allowed_and_validated() {
-        for opt in ["dtim_period", "uapsd", "uapsd_advertisement_enabled", "macfilter", "maclist"] {
+        for opt in [
+            "dtim_period",
+            "uapsd",
+            "uapsd_advertisement_enabled",
+            "macfilter",
+            "maclist",
+            "beacon_prot",
+        ] {
             assert!(is_allowed_ap_option(opt), "{opt} must be allowed");
             assert!(COPYABLE_OPTIONS.contains(&opt), "{opt} must be copyable");
         }
+        assert!(is_supported_encryption("owe"));
+        assert!(is_supported_encryption("sae-mixed"));
+        assert!(!is_supported_encryption("psk2"));
+        assert!(!is_supported_encryption("none"));
         assert!(!COPYABLE_OPTIONS.contains(&"ocv"));
         assert!(!is_allowed_ap_option("vlan_file"));
         assert_eq!(classify_ap_option("zmesh_managed"), ApOptionClass::Metadata);
@@ -968,6 +986,16 @@ mod tests {
         assert!(parse_apply_options_json(r#"{"unknown":true}"#).is_err());
         assert!(parse_apply_options_json("[]").is_err());
         assert!(parse_apply_options_json("{bad").is_err());
+        for enc in ["", "sae", "sae-mixed", "sae-compat", "owe"] {
+            let parsed_enc =
+                parse_apply_options_json(&format!(r#"{{"encryption":"{enc}"}}"#)).unwrap();
+            assert_eq!(parsed_enc.encryption, enc);
+        }
+        for bad_enc in ["psk2", "none", "psk-mixed", "wep"] {
+            let err =
+                parse_apply_options_json(&format!(r#"{{"encryption":"{bad_enc}"}}"#)).unwrap_err();
+            assert!(err.contains("sae-mixed") && err.contains("owe"), "{err}");
+        }
 
         assert_eq!(resolve_and_validate_radio_channel("2g", "EHT40", "CN", "auto").unwrap(), "6");
         assert_eq!(resolve_and_validate_radio_channel("5g", "EHT160", "CN", "0").unwrap(), "36");

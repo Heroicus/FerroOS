@@ -569,12 +569,13 @@ pub(super) fn apply_wireless_ssids_tx(
         .or_else(|| existing_sec.and_then(|s| s.opt("encryption")))
         .unwrap_or(if req_mlo { "sae" } else { "sae-mixed" });
 
-    // P0 MLO encryption guard: MLO requires pure WPA3-SAE (`sae`), NEVER `sae-mixed`/WPA2!
-    if req_mlo && matches!(eff_enc, "sae-mixed" | "psk2" | "psk-mixed" | "psk2+ccmp") {
+    // MLO encryption guard: allow sae-mixed / sae / sae-compat / owe; reject WPA2-PSK / open (`none`).
+    if req_mlo && !matches!(eff_enc, "sae" | "sae-mixed" | "sae-compat" | "owe") {
         return Err((
             400,
             "VALIDATION_ERROR",
-            "Wi-Fi 7 MLO 网络必须使用 WPA3-SAE (sae) 加密，禁止写入 sae-mixed/WPA2".to_string(),
+            "Wi-Fi 7 MLO 网络仅支持 sae-mixed (WPA2/WPA3 混合)、sae (WPA3-SAE)、sae-compat (兼容模式) 或 owe (OWE 增强开放)，不支持 WPA2-PSK 或开放模式"
+                .to_string(),
         ));
     }
     if req_mlo
@@ -676,29 +677,34 @@ pub(super) fn apply_wireless_ssids_tx(
     }
     if let Some(ref enc) = enc_opt {
         pkg.set(&sec_ref, "encryption", enc);
-        if enc == "sae-compat" {
-            pkg.set(&sec_ref, "ieee80211w", "0");
-        } else if enc == "sae" {
-            pkg.set(&sec_ref, "ieee80211w", "2");
-            pkg.delete_option(&sec_ref, "gcmp256");
-            pkg.delete_option(&sec_ref, "sae_ext_key");
-        } else {
-            pkg.delete_option(&sec_ref, "ieee80211w");
-            pkg.delete_option(&sec_ref, "gcmp256");
-            pkg.delete_option(&sec_ref, "sae_ext_key");
+        // ALWAYS delete gcmp256 & sae_ext_key across all modes to prevent stale RSNO2/GCMP-256.
+        pkg.delete_option(&sec_ref, "gcmp256");
+        pkg.delete_option(&sec_ref, "sae_ext_key");
+        match enc.as_str() {
+            "sae" | "owe" => {
+                pkg.set(&sec_ref, "ieee80211w", "2");
+            }
+            "sae-mixed" => {
+                pkg.set(&sec_ref, "ieee80211w", "1");
+            }
+            "sae-compat" => {
+                pkg.set(&sec_ref, "ieee80211w", "0");
+            }
+            _ => {
+                pkg.delete_option(&sec_ref, "ieee80211w");
+            }
         }
         if enc == "none" || enc == "owe" {
             pkg.delete_option(&sec_ref, "key");
         }
     } else if action == "create" {
-        pkg.set(
-            &sec_ref,
-            "encryption",
-            if req_mlo { "sae" } else { "sae-mixed" },
-        );
+        pkg.set(&sec_ref, "encryption", "sae-mixed");
     }
     if let Some(ref key) = key_opt {
-        if !key.is_empty() && is_valid_uci_value(key) && enc_opt.as_deref() != Some("none") {
+        if !key.is_empty()
+            && is_valid_uci_value(key)
+            && !matches!(eff_enc, "none" | "owe")
+        {
             pkg.set(&sec_ref, "key", key);
         }
     }

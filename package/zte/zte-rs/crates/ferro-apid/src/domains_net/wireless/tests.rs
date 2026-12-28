@@ -290,63 +290,67 @@ fn v420_wireless_no_auto_channel_unified_mlo_save_roaming_and_spectrum() {
     let uni_tsv = fs::read_to_string(tx.join("wireless_radios.tsv")).unwrap();
     assert!(!uni_tsv.contains("UltraMloPass99"), "MLO key leaked to TSV!");
 
-    // Reject sae-mixed/none on MLO unified save, while allowing Wi-Fi 7 RSN Override sae-compat
-    let r_uni_compat = handle_wireless_state_post(
-        "radios",
-        &make_req(
-            r#"{"action":"save_mlo_unified","country":"CN","ssid":"Ferro-MLO",
-                    "encryption":"sae-compat","key":"UltraMloPass99","disabled":false,
-                    "radios":{"radio0":{"band":"2g","channel":"6"},"radio1":{"band":"5g","channel":"36"}}}"#,
-        ),
-        &tx,
-        &board,
-        "w-uni-compat",
-    );
-    assert_eq!(r_uni_compat.status, 200, "{}", resp_body(&r_uni_compat));
+    // Allow all 4 valid 802.11be MLO modes (sae-mixed, sae, sae-compat, owe); reject psk2/none!
+    for (tag, enc, key_field) in [
+        ("w-uni-mixed", "sae-mixed", r#","key":"UltraMloPass99""#),
+        ("w-uni-compat", "sae-compat", r#","key":"UltraMloPass99""#),
+        ("w-uni-owe", "owe", ""),
+    ] {
+        let r_ok = handle_wireless_state_post(
+            "radios",
+            &make_req(&format!(
+                r#"{{"action":"save_mlo_unified","country":"CN","ssid":"Ferro-MLO","encryption":"{enc}"{key_field},"disabled":false,"radios":{{"radio0":{{"band":"2g","channel":"6"}},"radio1":{{"band":"5g","channel":"36"}}}}}}"#
+            )),
+            &tx,
+            &board,
+            tag,
+        );
+        assert_eq!(r_ok.status, 200, "{tag}: {}", resp_body(&r_ok));
+    }
 
-    let r_uni_bad = handle_wireless_state_post(
-        "radios",
-        &make_req(
-            r#"{"action":"save_mlo_unified","encryption":"sae-mixed",
-                    "radios":{"radio0":{"band":"2g","channel":"6"},"radio1":{"band":"5g","channel":"36"}}}"#,
-        ),
-        &tx,
-        &board,
-        "w-uni-bad",
-    );
-    assert_eq!(r_uni_bad.status, 400);
+    for (tag, bad_enc) in [("w-uni-psk2", "psk2"), ("w-uni-none", "none")] {
+        let r_bad_enc = handle_wireless_state_post(
+            "radios",
+            &make_req(&format!(
+                r#"{{"action":"save_mlo_unified","encryption":"{bad_enc}","radios":{{"radio0":{{"band":"2g","channel":"6"}},"radio1":{{"band":"5g","channel":"36"}}}}}}"#
+            )),
+            &tx,
+            &board,
+            tag,
+        );
+        assert_eq!(r_bad_enc.status, 400, "{tag}: {}", resp_body(&r_bad_enc));
+        let b = resp_body(&r_bad_enc);
+        assert!(b.contains("sae-mixed") && b.contains("owe"), "{tag}: {b}");
+    }
 
-    let r_uni_none = handle_wireless_state_post(
-        "radios",
-        &make_req(
-            r#"{"action":"save_mlo_unified","encryption":"none",
-                    "radios":{"radio0":{"band":"2g","channel":"6"},"radio1":{"band":"5g","channel":"36"}}}"#,
-        ),
-        &tx,
-        &board,
-        "w-uni-none",
-    );
-    assert_eq!(r_uni_none.status, 400);
+    for enc in ["sae", "sae-mixed", "sae-compat", "owe"] {
+        let (en_ok, stdin_enc) = parse_set_mlo_params(&format!(
+            r#"{{"action":"set_mlo","enabled":true,"encryption":"{enc}"}}"#
+        ))
+        .unwrap();
+        assert!(en_ok);
+        assert!(stdin_enc.contains(&format!(r#""encryption":"{enc}""#)), "{stdin_enc}");
+    }
+    for bad_enc in ["psk2", "none"] {
+        let err = parse_set_mlo_params(&format!(
+            r#"{{"action":"set_mlo","enabled":true,"encryption":"{bad_enc}"}}"#
+        ))
+        .unwrap_err();
+        assert!(err.contains("sae-mixed") && err.contains("owe"), "{bad_enc}: {err}");
+    }
 
-    let (en_compat, stdin_compat) = parse_set_mlo_params(
-        r#"{"action":"set_mlo","enabled":true,"encryption":"sae-compat"}"#,
-    )
-    .unwrap();
-    assert!(en_compat);
-    assert!(stdin_compat.contains(r#""encryption":"sae-compat""#), "{stdin_compat}");
-    assert!(parse_set_mlo_params(
-        r#"{"action":"set_mlo","enabled":true,"encryption":"psk2"}"#,
-    )
-    .is_err());
-
-    let s_mlo_bad = handle_wireless_state_post(
-        "ssids",
-        &make_req(r#"{"action":"save","name":"default_mlo","mlo":true,"encryption":"sae-mixed","key":"ValidPass99"}"#),
-        &tx,
-        &board,
-        "s-mlo-bad",
-    );
-    assert_eq!(s_mlo_bad.status, 400);
+    for bad_enc in ["psk2", "none"] {
+        let s_mlo_bad = handle_wireless_state_post(
+            "ssids",
+            &make_req(&format!(
+                r#"{{"action":"save","name":"default_mlo","mlo":true,"encryption":"{bad_enc}","key":"ValidPass99"}}"#
+            )),
+            &tx,
+            &board,
+            "s-mlo-bad",
+        );
+        assert_eq!(s_mlo_bad.status, 400, "{bad_enc}: {}", resp_body(&s_mlo_bad));
+    }
 
     // Reject empty password when switching open -> encrypted without existing key
     let s_empty_pw = handle_wireless_state_post(
@@ -1914,6 +1918,202 @@ fn issue56_roaming_profile_zmesh_sync_no_11r_race_and_ft_status() {
     assert!(get_psk.contains(r#""effective_11r":true"#), "{get_psk}");
     assert!(get_psk.contains(r#""zte_ft":true"#), "{get_psk}");
     assert!(get_psk.contains(r#""ft_block_reason":"forced_on_zte""#), "{get_psk}");
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn v615_mlo_unified_and_ssids_support_four_modes_without_gcmp256_or_sae_ext_key() {
+    let dir = temp_dir("v615_mlo_4modes");
+    let sr = dir.join("sys");
+    let tx_dir = dir.join("tx");
+    fs::create_dir_all(sr.join("etc/config")).unwrap();
+    fs::create_dir_all(&tx_dir).unwrap();
+    let board = BoardCapabilities::g100s_17n3();
+
+    // Start with a v6.1.4 managed MLD carrying stale gcmp256='1' & sae_ext_key='1'
+    // plus a sibling guest AP also carrying stale gcmp256='1' & sae_ext_key='1'.
+    let base_wireless = "\
+config wifi-device 'radio0'
+\toption type 'mac80211'
+\toption band '2g'
+\toption country 'CN'
+\toption channel '6'
+\toption htmode 'EHT20'
+
+config wifi-device 'radio1'
+\toption type 'mac80211'
+\toption band '5g'
+\toption country 'CN'
+\toption channel '36'
+\toption htmode 'EHT160'
+
+config wifi-iface 'zte_wifi7_mlo'
+\toption zte_owner 'zte-wifi7-v2'
+\toption ifname 'zte-mld0'
+\tlist device 'radio0'
+\tlist device 'radio1'
+\toption mode 'ap'
+\toption network 'lan'
+\toption mlo '1'
+\toption ssid 'FerroMLO'
+\toption encryption 'sae'
+\toption key 'InitPass1234'
+\toption ieee80211w '2'
+\toption gcmp256 '1'
+\toption sae_ext_key '1'
+\toption disabled '0'
+
+config wifi-iface 'guest_ap'
+\toption device 'radio1'
+\toption mode 'ap'
+\toption network 'guest'
+\toption ssid 'GuestWiFi'
+\toption encryption 'sae-compat'
+\toption key 'GuestPass1234'
+\toption gcmp256 '1'
+\toption sae_ext_key '1'
+\toption isolate '1'
+\toption disabled '0'
+";
+    fs::write(sr.join("etc/config/wireless"), base_wireless).unwrap();
+
+    // Helper to confirm timed tx so subsequent mutations start cleanly.
+    let confirm_if_tx = |resp: &crate::http::HttpResponse| {
+        let body = resp_body(resp);
+        if let Some(tx_id) = crate::http::extract_json_string(&body, "tx_id") {
+            crate::infra::tx::confirm_tx(Some(&sr), Some(&tx_id), None).unwrap();
+        }
+    };
+
+    // 1. Cycle all 4 valid modes on save_mlo_unified and assert exact UCI output.
+    for (enc, want_11w, key_json, want_key) in [
+        ("sae-mixed", "1", r#","key":"InitPass1234""#, Some("InitPass1234")),
+        ("sae", "2", r#","key":"InitPass1234""#, Some("InitPass1234")),
+        ("sae-compat", "0", r#","key":"InitPass1234""#, Some("InitPass1234")),
+        ("owe", "2", "", None),
+    ] {
+        let req = make_req(&format!(
+            r#"{{"action":"save_mlo_unified","ssid":"FerroMLO","encryption":"{enc}"{key_json},"radios":{{"radio0":{{"channel":"6","htmode":"EHT20"}},"radio1":{{"channel":"36","htmode":"EHT160"}}}}}}"#
+        ));
+        let resp = handle_wireless_state_post_with_sysroot(
+            "radios",
+            &req,
+            Some(&sr),
+            &tx_dir,
+            &board,
+            &format!("v615-uni-{enc}"),
+        );
+        assert_eq!(resp.status, 200, "{enc}: {}", resp_body(&resp));
+        confirm_if_tx(&resp);
+
+        let uci = parse_uci_file(&sr.join("etc/config/wireless"));
+        let mlo = uci.iter().find(|s| s.name == "zte_wifi7_mlo").unwrap();
+        assert_eq!(mlo.opt("encryption"), Some(enc));
+        assert_eq!(mlo.opt("ieee80211w"), Some(want_11w));
+        assert_eq!(mlo.opt("gcmp256"), None, "{enc} must delete gcmp256");
+        assert_eq!(mlo.opt("sae_ext_key"), None, "{enc} must delete sae_ext_key");
+        assert_eq!(mlo.opt("key"), want_key, "{enc} key mismatch");
+    }
+
+    // 1b. Direct save_mlo_unified POST omitting "encryption" on an existing encryption='owe' MLD
+    //     MUST NOT write `option key` even if "key" is supplied in the JSON payload.
+    let owe_omit_enc_req = make_req(
+        r#"{"action":"save_mlo_unified","ssid":"FerroMLO-OWE","key":"ShouldNeverStick99","radios":{"radio0":{"channel":"6"},"radio1":{"channel":"36"}}}"#,
+    );
+    let owe_omit_enc_resp = handle_wireless_state_post_with_sysroot(
+        "radios",
+        &owe_omit_enc_req,
+        Some(&sr),
+        &tx_dir,
+        &board,
+        "v615-owe-omit-enc",
+    );
+    assert_eq!(owe_omit_enc_resp.status, 200, "{}", resp_body(&owe_omit_enc_resp));
+    confirm_if_tx(&owe_omit_enc_resp);
+    let uci_owe = parse_uci_file(&sr.join("etc/config/wireless"));
+    let mlo_owe = uci_owe.iter().find(|s| s.name == "zte_wifi7_mlo").unwrap();
+    assert_eq!(mlo_owe.opt("ssid"), Some("FerroMLO-OWE"));
+    assert_eq!(mlo_owe.opt("encryption"), Some("owe"));
+    assert_eq!(mlo_owe.opt("key"), None, "must never write key onto existing owe MLD");
+
+    // 2. While on passwordless OWE, switching back to sae-mixed WITHOUT key is rejected (400),
+    //    while providing a key succeeds and writes sae-mixed + ieee80211w='1' + key.
+    let no_key_req = make_req(
+        r#"{"action":"save_mlo_unified","ssid":"FerroMLO","encryption":"sae-mixed","radios":{"radio0":{"channel":"6"},"radio1":{"channel":"36"}}}"#,
+    );
+    let no_key_resp = handle_wireless_state_post_with_sysroot(
+        "radios",
+        &no_key_req,
+        Some(&sr),
+        &tx_dir,
+        &board,
+        "v615-owe-to-sae-nokey",
+    );
+    assert_eq!(no_key_resp.status, 400, "{}", resp_body(&no_key_resp));
+
+    let with_key_req = make_req(
+        r#"{"action":"save_mlo_unified","ssid":"FerroMLO","encryption":"sae-mixed","key":"BackToPass99","radios":{"radio0":{"channel":"6"},"radio1":{"channel":"36"}}}"#,
+    );
+    let with_key_resp = handle_wireless_state_post_with_sysroot(
+        "radios",
+        &with_key_req,
+        Some(&sr),
+        &tx_dir,
+        &board,
+        "v615-owe-to-sae-ok",
+    );
+    assert_eq!(with_key_resp.status, 200, "{}", resp_body(&with_key_resp));
+    confirm_if_tx(&with_key_resp);
+    let uci_back = parse_uci_file(&sr.join("etc/config/wireless"));
+    let mlo_back = uci_back.iter().find(|s| s.name == "zte_wifi7_mlo").unwrap();
+    assert_eq!(mlo_back.opt("encryption"), Some("sae-mixed"));
+    assert_eq!(mlo_back.opt("ieee80211w"), Some("1"));
+    assert_eq!(mlo_back.opt("key"), Some("BackToPass99"));
+
+    // 3. Reject psk2 / none on save_mlo_unified without mutating disk.
+    for bad in ["psk2", "none"] {
+        let req = make_req(&format!(
+            r#"{{"action":"save_mlo_unified","ssid":"FerroMLO","encryption":"{bad}","key":"BackToPass99","radios":{{"radio0":{{"channel":"6"}},"radio1":{{"channel":"36"}}}}}}"#
+        ));
+        let resp = handle_wireless_state_post_with_sysroot(
+            "radios",
+            &req,
+            Some(&sr),
+            &tx_dir,
+            &board,
+            &format!("v615-bad-{bad}"),
+        );
+        assert_eq!(resp.status, 400, "{bad}: {}", resp_body(&resp));
+    }
+
+    // 4. ssids save on guest_ap cleans stale gcmp256/sae_ext_key and sets exact ieee80211w + OWE key removal.
+    for (enc, want_11w, want_key) in [
+        ("sae-compat", Some("0"), Some("GuestPass1234")),
+        ("sae-mixed", Some("1"), Some("GuestPass1234")),
+        ("sae", Some("2"), Some("GuestPass1234")),
+        ("owe", Some("2"), None),
+    ] {
+        let req = make_req(&format!(
+            r#"{{"action":"save","name":"guest_ap","ssid":"GuestWiFi","encryption":"{enc}","key":"GuestPass1234"}}"#
+        ));
+        let resp = handle_wireless_state_post_with_sysroot(
+            "ssids",
+            &req,
+            Some(&sr),
+            &tx_dir,
+            &board,
+            &format!("v615-ssid-{enc}"),
+        );
+        assert_eq!(resp.status, 200, "guest {enc}: {}", resp_body(&resp));
+        let uci = parse_uci_file(&sr.join("etc/config/wireless"));
+        let g = uci.iter().find(|s| s.name == "guest_ap").unwrap();
+        assert_eq!(g.opt("encryption"), Some(enc));
+        assert_eq!(g.opt("ieee80211w"), want_11w);
+        assert_eq!(g.opt("gcmp256"), None, "guest {enc} must delete gcmp256");
+        assert_eq!(g.opt("sae_ext_key"), None, "guest {enc} must delete sae_ext_key");
+        assert_eq!(g.opt("key"), want_key, "guest {enc} key mismatch");
+    }
 
     let _ = fs::remove_dir_all(&dir);
 }

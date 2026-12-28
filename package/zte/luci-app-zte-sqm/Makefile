@@ -5,7 +5,7 @@ LUCI_TITLE:=智能流量管理
 LUCI_DESCRIPTION:=按设备查看应用流量、使用时长和定时上网策略
 LUCI_DEPENDS:=@TARGET_zte_zx279133 +luci-base +zte-sqm-runtime +zte-wifi7-runtime +sqm-npu-policy +zte-core
 PKG_VERSION:=3.3.1
-PKG_RELEASE:=22
+PKG_RELEASE:=23
 PKG_LICENSE:=GPL-2.0-only
 
 # P0-02: Strip headless SQM/Wi-Fi 7 CLI symlinks & sysupgrade keep.d from LuCI staging root

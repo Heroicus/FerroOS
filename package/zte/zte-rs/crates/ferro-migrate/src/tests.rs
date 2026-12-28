@@ -2507,3 +2507,295 @@ fn nanopi_r6s_and_r5s_migration_preserves_rockchip_freqs_sets_sw_flowtable_and_s
         assert_eq!(rep2.end_schema, CURRENT_SCHEMA);
     }
 }
+
+#[test]
+fn v615_mlo_sec_auto_heal_cleans_stale_flags_preserves_valid_backup_and_is_one_shot() {
+    use ferro_common::sha256::Sha256;
+
+    let sha256_hex = |data: &[u8]| -> String {
+        let mut h = Sha256::new();
+        h.update(data);
+        h.finalize_hex()
+    };
+    let build_manifest = |entries: &[(&str, &[u8])]| -> String {
+        let mut out = String::new();
+        for (name, bytes) in entries {
+            out.push_str(&sha256_hex(bytes));
+            out.push_str("  ");
+            out.push_str(name);
+            out.push('\n');
+        }
+        out
+    };
+
+    let root = TestRoot::new("v615-mlo-sec-heal");
+    root.setup_board("zte,g100s-17n3", MTD_UNIFIED_20, 524_288, 102_400, "6.1.5");
+    root.write(
+        "/etc/config/ferroos",
+        "config migration 'migration'\n\toption schema_version '14'\n\toption last_firmware '6.1.4'\n",
+    );
+    root.write(
+        "/etc/config/system",
+        "config system\n\toption hostname 'FerroOS'\n\toption g100s_wifi_lowlat_v213 '1'\n\toption g100s_wifi_uapsd_v507 '1'\n\toption g100s_wifi_clean_v602 '1'\n",
+    );
+    root.mkdir("/sys/class/ieee80211/phy0");
+
+    let live_wireless = "\
+config wifi-device 'radio0'
+\toption type 'mac80211'
+\toption band '2g'
+\toption channel '6'
+\toption htmode 'EHT20'
+\toption country 'CN'
+
+config wifi-device 'radio1'
+\toption type 'mac80211'
+\toption band '5g'
+\toption channel '36'
+\toption htmode 'EHT160'
+\toption country 'CN'
+
+config wifi-iface 'zte_wifi7_mlo'
+\toption zte_owner 'zte-wifi7-v2'
+\toption ifname 'zte-mld0'
+\tlist device 'radio0'
+\tlist device 'radio1'
+\toption mode 'ap'
+\toption network 'lan'
+\toption mlo '1'
+\toption ssid 'Ferro7'
+\toption encryption 'sae'
+\toption key 'StrongPass99'
+\toption ieee80211w '2'
+\toption ieee80211r '0'
+\toption gcmp256 '1'
+\toption sae_ext_key '1'
+\toption beacon_prot '1'
+\toption disabled '0'
+
+config wifi-iface 'custom_mld'
+\tlist device 'radio0'
+\tlist device 'radio1'
+\toption mode 'ap'
+\toption network 'lan'
+\toption mlo '1'
+\toption ssid 'CustomMLD'
+\toption encryption 'sae-mixed'
+\toption key 'StrongPass99'
+\toption gcmp256 '1'
+\toption sae_ext_key '1'
+\toption beacon_prot '1'
+
+config wifi-iface 'guest_compat'
+\toption device 'radio1'
+\toption mode 'ap'
+\toption network 'guest'
+\toption ssid 'GuestCompat'
+\toption encryption 'sae-compat'
+\toption key 'GuestPass99'
+\toption gcmp256 '1'
+\toption sae_ext_key '1'
+\toption beacon_prot '0'
+
+config wifi-iface 'owe_ap'
+\toption device 'radio1'
+\toption mode 'ap'
+\toption network 'lan'
+\toption ssid 'OpenOWE'
+\toption encryption 'owe'
+\toption gcmp256 '1'
+\toption beacon_prot '1'
+
+config wifi-iface 'legacy_psk2'
+\toption device 'radio0'
+\toption mode 'ap'
+\toption network 'iot'
+\toption ssid 'LegacyIoT'
+\toption encryption 'psk2'
+\toption key 'IoTPass1234'
+\toption gcmp256 '1'
+";
+    root.write("/etc/config/wireless", live_wireless);
+
+    // Build an authentic intact .zte-wifi7-original backup matching zte-wifi7's exact digests.
+    let orig_backup = "\
+config wifi-device 'radio0'
+\toption type 'mac80211'
+\toption band '2g'
+\toption channel '6'
+\toption htmode 'EHT20'
+
+config wifi-device 'radio1'
+\toption type 'mac80211'
+\toption band '5g'
+\toption channel '36'
+\toption htmode 'EHT160'
+
+config wifi-iface 'default_radio0'
+\toption device 'radio0'
+\toption mode 'ap'
+\toption ssid 'Ferro7'
+\toption encryption 'sae-compat'
+\toption key 'StrongPass99'
+\toption gcmp256 '1'
+\toption sae_ext_key '1'
+
+config wifi-iface 'default_radio1'
+\toption device 'radio1'
+\toption mode 'ap'
+\toption ssid 'Ferro7'
+\toption encryption 'sae-compat'
+\toption key 'StrongPass99'
+\toption gcmp256 '1'
+\toption sae_ext_key '1'
+";
+    let aps_backup = "\
+config wifi-iface 'default_radio0'
+\toption device 'radio0'
+\toption mode 'ap'
+\toption ssid 'Ferro7'
+\toption encryption 'sae-compat'
+\toption key 'StrongPass99'
+\toption gcmp256 '1'
+\toption sae_ext_key '1'
+
+config wifi-iface 'default_radio1'
+\toption device 'radio1'
+\toption mode 'ap'
+\toption ssid 'Ferro7'
+\toption encryption 'sae-compat'
+\toption key 'StrongPass99'
+\toption gcmp256 '1'
+\toption sae_ext_key '1'
+";
+    let pre_show = "\
+snapshot.zte_wifi7_mlo=wifi-iface
+snapshot.zte_wifi7_mlo.zte_owner='zte-wifi7-v2'
+snapshot.zte_wifi7_mlo.ifname='zte-mld0'
+snapshot.zte_wifi7_mlo.device='radio0' 'radio1'
+snapshot.zte_wifi7_mlo.mode='ap'
+snapshot.zte_wifi7_mlo.network='lan'
+snapshot.zte_wifi7_mlo.mlo='1'
+snapshot.zte_wifi7_mlo.ssid='Ferro7'
+snapshot.zte_wifi7_mlo.encryption='sae'
+snapshot.zte_wifi7_mlo.key='StrongPass99'
+snapshot.zte_wifi7_mlo.ieee80211w='2'
+snapshot.zte_wifi7_mlo.ieee80211r='0'
+snapshot.zte_wifi7_mlo.gcmp256='1'
+snapshot.zte_wifi7_mlo.sae_ext_key='1'
+snapshot.zte_wifi7_mlo.beacon_prot='1'
+snapshot.zte_wifi7_mlo.disabled='0'
+";
+    let enabled_before = format!("{}\n", sha256_hex(live_wireless.as_bytes()));
+    let owner_before = format!("{}\n", sha256_hex(pre_show.as_bytes()));
+    let merged_creds = format!("{}\n", sha256_hex(b"6:Ferro7\n12:StrongPass99"));
+    let manifest_before = build_manifest(&[
+        ("original", orig_backup.as_bytes()),
+        ("aps", aps_backup.as_bytes()),
+        ("enabled", enabled_before.as_bytes()),
+        ("owner", owner_before.as_bytes()),
+        ("merged_creds", merged_creds.as_bytes()),
+    ]);
+    root.write("/etc/config/.zte-wifi7-original/original", orig_backup);
+    root.write("/etc/config/.zte-wifi7-original/aps", aps_backup);
+    root.write("/etc/config/.zte-wifi7-original/enabled", &enabled_before);
+    root.write("/etc/config/.zte-wifi7-original/owner", &owner_before);
+    root.write("/etc/config/.zte-wifi7-original/merged_creds", &merged_creds);
+    root.write("/etc/config/.zte-wifi7-original/manifest", &manifest_before);
+
+    // 1. First Phase::Main run heals live wireless + syncs backup snapshot atomically.
+    let rep1 = run_phase(root.path(), Phase::Main).unwrap();
+    assert_eq!(rep1.end_schema, CURRENT_SCHEMA);
+    assert_eq!(
+        root.uci("system").get("@system[0]", "g100s_wifi_mlo_sec_v615"),
+        Some("1")
+    );
+
+    let w = root.uci("wireless");
+    // zte_wifi7_mlo healed without touching ssid/key/encryption/channel/MLO state
+    assert_eq!(w.get("zte_wifi7_mlo", "ssid"), Some("Ferro7"));
+    assert_eq!(w.get("zte_wifi7_mlo", "key"), Some("StrongPass99"));
+    assert_eq!(w.get("zte_wifi7_mlo", "encryption"), Some("sae"));
+    assert_eq!(w.get("zte_wifi7_mlo", "ieee80211w"), Some("2"));
+    assert_eq!(w.get("zte_wifi7_mlo", "mlo"), Some("1"));
+    assert_eq!(w.get("zte_wifi7_mlo", "gcmp256"), None);
+    assert_eq!(w.get("zte_wifi7_mlo", "sae_ext_key"), None);
+    assert_eq!(w.get("zte_wifi7_mlo", "beacon_prot"), None);
+    assert_eq!(w.get("radio1", "channel"), Some("36"));
+
+    // custom_mld, guest_compat, owe_ap healed; explicit beacon_prot='0' and legacy psk2 preserved
+    assert_eq!(w.get("custom_mld", "gcmp256"), None);
+    assert_eq!(w.get("custom_mld", "sae_ext_key"), None);
+    assert_eq!(w.get("custom_mld", "beacon_prot"), None);
+    assert_eq!(w.get("guest_compat", "gcmp256"), None);
+    assert_eq!(w.get("guest_compat", "sae_ext_key"), None);
+    assert_eq!(w.get("guest_compat", "beacon_prot"), Some("0"));
+    assert_eq!(w.get("owe_ap", "gcmp256"), None);
+    assert_eq!(w.get("owe_ap", "beacon_prot"), None);
+    assert_eq!(w.get("legacy_psk2", "gcmp256"), Some("1"));
+
+    // Backup snapshot cleaned AND passes full zte-wifi7 intact_snapshot + valid_backup verification!
+    let orig_after = fs::read(root.join("/etc/config/.zte-wifi7-original/original")).unwrap();
+    let aps_after = fs::read(root.join("/etc/config/.zte-wifi7-original/aps")).unwrap();
+    let enabled_after = fs::read(root.join("/etc/config/.zte-wifi7-original/enabled")).unwrap();
+    let owner_after = fs::read(root.join("/etc/config/.zte-wifi7-original/owner")).unwrap();
+    let merged_after = fs::read(root.join("/etc/config/.zte-wifi7-original/merged_creds")).unwrap();
+    let manifest_after = root.read("/etc/config/.zte-wifi7-original/manifest");
+
+    assert!(!String::from_utf8_lossy(&orig_after).contains("gcmp256"));
+    assert!(!String::from_utf8_lossy(&orig_after).contains("sae_ext_key"));
+    assert!(!String::from_utf8_lossy(&aps_after).contains("gcmp256"));
+    assert!(!String::from_utf8_lossy(&aps_after).contains("sae_ext_key"));
+
+    let live_after = fs::read(root.join("/etc/config/wireless")).unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&enabled_after).trim(),
+        sha256_hex(&live_after),
+        "backup/enabled must track healed wireless bytes"
+    );
+    let post_show = "\
+snapshot.zte_wifi7_mlo=wifi-iface
+snapshot.zte_wifi7_mlo.zte_owner='zte-wifi7-v2'
+snapshot.zte_wifi7_mlo.ifname='zte-mld0'
+snapshot.zte_wifi7_mlo.device='radio0' 'radio1'
+snapshot.zte_wifi7_mlo.mode='ap'
+snapshot.zte_wifi7_mlo.network='lan'
+snapshot.zte_wifi7_mlo.mlo='1'
+snapshot.zte_wifi7_mlo.ssid='Ferro7'
+snapshot.zte_wifi7_mlo.encryption='sae'
+snapshot.zte_wifi7_mlo.key='StrongPass99'
+snapshot.zte_wifi7_mlo.ieee80211w='2'
+snapshot.zte_wifi7_mlo.ieee80211r='0'
+snapshot.zte_wifi7_mlo.disabled='0'
+";
+    assert_eq!(
+        String::from_utf8_lossy(&owner_after).trim(),
+        sha256_hex(post_show.as_bytes()),
+        "backup/owner must match healed zte_wifi7_mlo show digest"
+    );
+    let expected_manifest = build_manifest(&[
+        ("original", &orig_after),
+        ("aps", &aps_after),
+        ("enabled", &enabled_after),
+        ("owner", &owner_after),
+        ("merged_creds", &merged_after),
+    ]);
+    assert_eq!(manifest_after, expected_manifest, "backup/manifest must stay 100% valid");
+
+    // 2. Second pass is 100% idempotent (byte-for-byte unchanged).
+    run_phase(root.path(), Phase::Main).unwrap();
+    assert_eq!(fs::read(root.join("/etc/config/wireless")).unwrap(), live_after);
+    assert_eq!(root.read("/etc/config/.zte-wifi7-original/manifest"), expected_manifest);
+
+    // 3. Strict one-shot: future explicit user opt-in to gcmp256/sae_ext_key/beacon_prot is preserved!
+    let mut w_optin = root.uci("wireless");
+    w_optin.set("zte_wifi7_mlo", "gcmp256", "1");
+    w_optin.set("zte_wifi7_mlo", "sae_ext_key", "1");
+    w_optin.set("zte_wifi7_mlo", "beacon_prot", "1");
+    w_optin.save_if_dirty().unwrap();
+    run_phase(root.path(), Phase::Main).unwrap();
+    let w_after_optin = root.uci("wireless");
+    assert_eq!(w_after_optin.get("zte_wifi7_mlo", "gcmp256"), Some("1"));
+    assert_eq!(w_after_optin.get("zte_wifi7_mlo", "sae_ext_key"), Some("1"));
+    assert_eq!(w_after_optin.get("zte_wifi7_mlo", "beacon_prot"), Some("1"));
+}

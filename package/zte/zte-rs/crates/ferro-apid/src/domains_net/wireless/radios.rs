@@ -935,10 +935,11 @@ pub(super) fn validate_mlo_unified_constraints(
     patches: &[ParsedRadioPatch],
     existing_uci: Option<&[UciSection]>,
 ) -> Result<(), String> {
-    if let Some(enc) = extract_json_string(body, "encryption") {
-        if !matches!(enc.as_str(), "sae" | "sae-compat") {
+    let enc_opt = extract_json_string(body, "encryption");
+    if let Some(ref enc) = enc_opt {
+        if !matches!(enc.as_str(), "sae" | "sae-mixed" | "sae-compat" | "owe") {
             return Err(
-                "Wi-Fi 7 MLO 网络仅支持 WPA3-SAE (sae) 或 WPA2/WPA3 兼容模式 (sae-compat)，不支持普通 sae-mixed/WPA2"
+                "Wi-Fi 7 MLO 网络仅支持 WPA2/WPA3 混合 (sae-mixed)、WPA3-SAE (sae)、兼容模式 (sae-compat) 或 OWE 增强开放 (owe)，不支持 WPA2-PSK (psk2) 或开放模式 (none)"
                     .to_string(),
             );
         }
@@ -952,7 +953,7 @@ pub(super) fn validate_mlo_unified_constraints(
         }
     }
     if let Some(key) = extract_json_string(body, "key") {
-        if !key.is_empty() && !is_valid_mlo_key(&key) {
+        if enc_opt.as_deref() != Some("owe") && !key.is_empty() && !is_valid_mlo_key(&key) {
             return Err("Wi-Fi 密码长度必须为 8 至 63 字节且不能包含控制字符".to_string());
         }
     }
@@ -1097,7 +1098,7 @@ pub(super) fn apply_wireless_radios_tx_with_mru(
                 "未找到受管的 Wi-Fi 7 MLO 接口 (zte_wifi7_mlo)，请先开启 MLO；禁止回退修改普通 AP".to_string(),
             ));
         }
-        if unified_enc.is_some()
+        if unified_enc.as_deref().is_some_and(|e| e != "owe")
             && mlo_targets.iter().any(|(_, has_key, _)| !has_key)
             && unified_key.as_deref().is_none_or(str::is_empty)
         {
@@ -1135,29 +1136,40 @@ pub(super) fn apply_wireless_radios_tx_with_mru(
     }
 
     if has_unified_cred {
-        for (uref, _, is_mld) in &target_ifaces {
+        for (uref, _, _) in &target_ifaces {
+            // ALWAYS delete gcmp256 & sae_ext_key (never force '1' on MLD or sae-compat!).
+            pkg.delete_option(uref, "gcmp256");
+            pkg.delete_option(uref, "sae_ext_key");
             if let Some(ref enc) = unified_enc {
-                if matches!(enc.as_str(), "sae" | "sae-compat") {
+                if matches!(enc.as_str(), "sae" | "sae-mixed" | "sae-compat" | "owe") {
                     pkg.set(uref, "encryption", enc);
-                    pkg.set(uref, "ieee80211w", if enc == "sae-compat" { "0" } else { "2" });
-                    if enc == "sae-compat" || *is_mld {
-                        pkg.set(uref, "gcmp256", "1");
-                        pkg.set(uref, "sae_ext_key", "1");
-                    } else {
-                        pkg.delete_option(uref, "gcmp256");
-                        pkg.delete_option(uref, "sae_ext_key");
+                    let pmf = match enc.as_str() {
+                        "sae" | "owe" => "2",
+                        "sae-mixed" => "1",
+                        "sae-compat" => "0",
+                        _ => "1",
+                    };
+                    pkg.set(uref, "ieee80211w", pmf);
+                    if enc == "owe" {
+                        pkg.delete_option(uref, "key");
                     }
-                } else {
-                    pkg.delete_option(uref, "gcmp256");
-                    pkg.delete_option(uref, "sae_ext_key");
                 }
+            }
+            let is_eff_owe = unified_enc
+                .as_deref()
+                .or_else(|| pkg.get(uref, "encryption"))
+                == Some("owe");
+            if is_eff_owe {
+                pkg.delete_option(uref, "key");
             }
             if let Some(ref s) = unified_ssid {
                 pkg.set(uref, "ssid", s.trim());
             }
-            if let Some(ref k) = unified_key {
-                if !k.is_empty() {
-                    pkg.set(uref, "key", k);
+            if !is_eff_owe {
+                if let Some(ref k) = unified_key {
+                    if !k.is_empty() {
+                        pkg.set(uref, "key", k);
+                    }
                 }
             }
             if let Some(hid) = unified_hidden {

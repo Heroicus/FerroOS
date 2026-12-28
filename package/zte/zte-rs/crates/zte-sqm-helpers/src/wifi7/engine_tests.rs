@@ -336,8 +336,10 @@ echo "ssid[0]=Edited"
     let ap5 = split.section_by_name("default_radio1").unwrap();
     assert_eq!(ap2.get_option("ssid"), Some("Edited"));
     assert_eq!(ap5.get_option("ssid"), Some("Edited"));
-    assert_eq!(ap2.get_option("encryption"), Some("sae-compat"));
-    assert_eq!(ap2.get_option("ieee80211w"), Some("0"));
+    assert_eq!(ap2.get_option("encryption"), Some("sae-mixed"));
+    assert_eq!(ap2.get_option("ieee80211w"), Some("1"));
+    assert_eq!(ap2.get_entry("gcmp256"), None);
+    assert_eq!(ap2.get_entry("sae_ext_key"), None);
     assert_ne!(ap2.get_option("macaddr"), ap5.get_option("macaddr"));
     assert_eq!(split.section_by_name("radio1").unwrap().get_option("channel"), Some("36"));
     assert_eq!(split.section_by_name("uplink").unwrap().get_option("mode"), Some("sta"));
@@ -425,8 +427,10 @@ fn disable_requires_intact_snapshot_and_managed_identity() {
         assert_ne!(ap2.get_option("macaddr"), Some(mld_mac.as_str()));
         assert_ne!(ap5.get_option("macaddr"), Some(mld_mac.as_str()));
         assert_ne!(ap2.get_option("macaddr"), ap5.get_option("macaddr"));
-        assert_eq!(ap2.get_option("encryption"), Some("sae-compat"));
-        assert_eq!(ap2.get_option("ieee80211w"), Some("0"));
+        assert_eq!(ap2.get_option("encryption"), Some("sae-mixed"));
+        assert_eq!(ap2.get_option("ieee80211w"), Some("1"));
+        assert_eq!(ap2.get_entry("gcmp256"), None);
+        assert_eq!(ap2.get_entry("sae_ext_key"), None);
         assert!(ap2.get_entry("mlo").is_none() && ap2.get_entry("zte_owner").is_none() && ap2.get_entry("ifname").is_none() && ap2.get_entry("radio_macaddr").is_none());
         assert!(split_doc.section_by_name("guest").is_some());
 
@@ -1405,9 +1409,17 @@ fn mlo_sae_compat_enable_sets_rsn_override_pmf_zero_and_safe_split_roundtrips() 
     assert!(ctx.make_candidate(1), "failure={}", ctx.failure);
     let cand = String::from_utf8(ctx.candidate_bytes.clone()).unwrap();
     let mlo = UciDoc::parse_strict(&cand).unwrap().section_by_name(SECTION).unwrap().clone();
-    assert_eq!((mlo.get_option("encryption"), mlo.get_option("ieee80211w"), mlo.get_option("gcmp256"), mlo.get_option("sae_ext_key")), (Some("sae-compat"), Some("0"), Some("1"), Some("1")));
+    assert_eq!(
+        (
+            mlo.get_option("encryption"),
+            mlo.get_option("ieee80211w"),
+            mlo.get_option("gcmp256"),
+            mlo.get_option("sae_ext_key"),
+        ),
+        (Some("sae-compat"), Some("0"), None, None)
+    );
 
-    // Safe-split without backup preserves sae-compat + ieee80211w='0' and re-enables cleanly.
+    // Safe-split without backup preserves sae-compat + ieee80211w='0' (NO gcmp256/sae_ext_key) and re-enables cleanly.
     env.write("etc/config/wireless", &cand, false);
     fs::remove_dir_all(resolve_path(BACKUP_DIR)).unwrap();
     let opts_def = ApplyOptions::default();
@@ -1425,7 +1437,7 @@ fn mlo_sae_compat_enable_sets_rsn_override_pmf_zero_and_safe_split_roundtrips() 
                 ap.get_option("gcmp256"),
                 ap.get_option("sae_ext_key"),
             ),
-            (Some("sae-compat"), Some("0"), Some("1"), Some("1"))
+            (Some("sae-compat"), Some("0"), None, None)
         );
     }
 
@@ -1435,7 +1447,15 @@ fn mlo_sae_compat_enable_sets_rsn_override_pmf_zero_and_safe_split_roundtrips() 
     ctx.original_bytes = ctx.plan.snapshot_bytes.clone();
     assert!(ctx.make_candidate(1), "failure={}", ctx.failure);
     let reen = UciDoc::parse_strict(std::str::from_utf8(&ctx.candidate_bytes).unwrap()).unwrap().section_by_name(SECTION).unwrap().clone();
-    assert_eq!((reen.get_option("encryption"), reen.get_option("ieee80211w"), reen.get_option("gcmp256"), reen.get_option("sae_ext_key")), (Some("sae-compat"), Some("0"), Some("1"), Some("1")));
+    assert_eq!(
+        (
+            reen.get_option("encryption"),
+            reen.get_option("ieee80211w"),
+            reen.get_option("gcmp256"),
+            reen.get_option("sae_ext_key"),
+        ),
+        (Some("sae-compat"), Some("0"), None, None)
+    );
 }
 
 #[test]
@@ -1502,7 +1522,8 @@ fn sae_compat_reason_and_zmesh_mlo_enable_sync() {
 
     let mut ctx = Wifi7Context::new();
     ctx.prepare_with_options(&ApplyOptions { encryption: "sae-compat".to_string(), ..ApplyOptions::default() });
-    assert!(ctx.state.supported && ctx.state.reason.contains("RSN Override 2"), "{}", ctx.state.reason);
+    assert!(ctx.state.supported && ctx.state.reason.contains("RSN Override"), "{}", ctx.state.reason);
+    assert!(!ctx.state.reason.contains("RSN Override 2"), "{}", ctx.state.reason);
     assert!(!ctx.state.reason.contains("强制 PMF") && !ctx.state.reason.contains("断开"));
 
     let root_s = env.root.display().to_string();
@@ -1605,7 +1626,7 @@ fn bug_2b_04_diff_band_disable_keeps_current_creds_by_default() {
     assert!(ctx.state.snapshot_available && ctx.state.credentials_changed);
     assert_eq!(ctx.state.restore_mode, "split");
 
-    // Default/explicit keep_current_creds=true splits both bands to current MLO creds + sae-compat opts.
+    // Default/explicit keep_current_creds=true splits both bands to current MLO creds + sae-compat (no gcmp256/sae_ext_key).
     ctx.prepare_with_options(&ApplyOptions {
         keep_current_creds: true,
         ..ApplyOptions::default()
@@ -1624,7 +1645,7 @@ fn bug_2b_04_diff_band_disable_keeps_current_creds_by_default() {
                 ap.get_option("gcmp256"),
                 ap.get_option("sae_ext_key"),
             ),
-            (Some("Home5G"), Some("pass5g5678"), Some("sae-compat"), Some("0"), Some("1"), Some("1"))
+            (Some("Home5G"), Some("pass5g5678"), Some("sae-compat"), Some("0"), None, None)
         );
     }
 
@@ -1646,7 +1667,7 @@ fn bug_2b_10_disable_keep_creds_syncs_zmesh_global() {
     let cfg = fs::read_to_string(resolve_path(CFG_PATH)).unwrap()
         .replace("option ssid 'ParityHome'", "option ssid 'New'\\''MLO'")
         .replace("12345678", "newpass99")
-        .replace("option encryption 'sae'", "option encryption 'sae-compat'");
+        .replace("option encryption 'sae-mixed'", "option encryption 'sae-compat'");
     env.write("etc/config/wireless", &cfg, false);
     let zmesh_with_5g = "\
 config zmesh 'global'
@@ -1767,7 +1788,7 @@ config wifi-iface 'default_radio1'
     assert_eq!(ctx.plan.pin_high_channel.as_deref(), Some("36"));
     assert!(ctx.plan.pin_high_bg_radar_zero);
     assert_eq!(ctx.state.ssid, "Home5G");
-    assert_eq!(ctx.state.encryption, "sae-compat");
+    assert_eq!(ctx.state.encryption, "sae-mixed");
 
     // Live run_apply(1, 0) succeeds even though radio0/default_radio0 were originally disabled
     // (only ap1 is running before enable; zte-mld0 brings both links up after reload).
@@ -1811,7 +1832,7 @@ config wifi-iface 'default_radio1'
     assert_eq!(fs::read_to_string(resolve_path(CFG_PATH)).unwrap(), cfg);
     assert!(!resolve_path(BACKUP_DIR).exists());
 
-    // 2. Successful enable applies disabled='0', EHT20/EHT160, safe ch 6/36, background_radar='0', sae-compat.
+    // 2. Successful enable applies disabled='0', EHT20/EHT160, safe ch 6/36, background_radar='0', sae-mixed (ieee80211w=1, no gcmp256/sae_ext_key).
     ctx.prepare_for_write();
     ctx.run_apply(1, 0);
     assert_eq!(ctx.state.op_phase, "succeeded", "{}", ctx.failure);
@@ -1821,7 +1842,17 @@ config wifi-iface 'default_radio1'
     let mlo = enabled_doc.section_by_name(SECTION).unwrap();
     assert_eq!((r0.get_option("disabled"), r0.get_option("htmode"), r0.get_option("channel")), (Some("0"), Some("EHT20"), Some("6")));
     assert_eq!((r1.get_option("disabled"), r1.get_option("htmode"), r1.get_option("channel"), r1.get_option("background_radar")), (Some("0"), Some("EHT160"), Some("36"), Some("0")));
-    assert_eq!((mlo.get_option("ssid"), mlo.get_option("key"), mlo.get_option("encryption"), mlo.get_option("ieee80211w")), (Some("Home5G"), Some("pass5g5678"), Some("sae-compat"), Some("0")));
+    assert_eq!(
+        (
+            mlo.get_option("ssid"),
+            mlo.get_option("key"),
+            mlo.get_option("encryption"),
+            mlo.get_option("ieee80211w"),
+            mlo.get_option("gcmp256"),
+            mlo.get_option("sae_ext_key"),
+        ),
+        (Some("Home5G"), Some("pass5g5678"), Some("sae-mixed"), Some("1"), None, None)
+    );
 
     // 3. Disabling with keep_current_creds=false restores exact pre-MLO config byte-for-byte!
     ctx.prepare_for_write_with_options(&ApplyOptions {
@@ -1921,8 +1952,9 @@ config wifi-iface 'default_radio1'
     assert!(ctx.state.supported && ctx.state.can_enable, "{}", ctx.state.reason);
     assert!(ctx.state.required_confirmations.is_empty());
     assert!(ctx.state.warning.contains("802.11r"), "{}", ctx.state.warning);
-    // Pure SAE 5G AP defaults to "sae" when opts.encryption is empty.
-    assert_eq!(ctx.state.encryption, "sae");
+    // Mixed 2.4G (psk-mixed) + 5G (sae) defaults to "sae-mixed" when opts.encryption is empty
+    // so 2.4G WPA2 clients are never silently kicked off.
+    assert_eq!(ctx.state.encryption, "sae-mixed");
     assert_eq!(ctx.plan.upgrade_low_htmode.as_deref(), Some("EHT20"));
     assert_eq!(ctx.plan.upgrade_high_htmode.as_deref(), Some("EHT80"));
     assert_eq!(ctx.plan.pin_high_channel.as_deref(), Some("149"));
@@ -1937,9 +1969,11 @@ config wifi-iface 'default_radio1'
     let mlo = cand.section_by_name(SECTION).unwrap();
     assert_eq!(mlo.get_option("ssid"), Some("Main5G"));
     assert_eq!(mlo.get_option("key"), Some("key5g_5678"));
-    assert_eq!(mlo.get_option("encryption"), Some("sae"));
-    assert_eq!(mlo.get_option("ieee80211w"), Some("2"));
+    assert_eq!(mlo.get_option("encryption"), Some("sae-mixed"));
+    assert_eq!(mlo.get_option("ieee80211w"), Some("1"));
     assert_eq!(mlo.get_option("ieee80211r"), Some("0"));
+    assert!(mlo.get_entry("gcmp256").is_none());
+    assert!(mlo.get_entry("sae_ext_key").is_none());
     // Inherited directly from chosen_sec (5G) despite 2.4G having different values!
     assert_eq!(mlo.get_option("hidden"), Some("0"));
     assert_eq!(mlo.get_option("isolate"), Some("1"));
@@ -1972,7 +2006,7 @@ config wifi-iface 'default_radio1'
         assert!(mlo.get_entry(scrubbed).is_none(), "{scrubbed} should be scrubbed");
     }
 
-    // Explicit source_band="2g" respects 2G creds (psk-mixed -> sae-compat) & 2G copyable opts!
+    // Explicit source_band="2g" respects 2G creds (psk-mixed -> sae-mixed) & 2G copyable opts!
     let _ = fs::remove_dir_all(resolve_path(BACKUP_DIR));
     let mut ctx_2g = Wifi7Context::new();
     ctx_2g.prepare_with_options(&ApplyOptions {
@@ -1981,7 +2015,7 @@ config wifi-iface 'default_radio1'
     });
     assert!(ctx_2g.state.supported && ctx_2g.state.can_enable);
     assert_eq!(ctx_2g.state.ssid, "Diff2G");
-    assert_eq!(ctx_2g.state.encryption, "sae-compat");
+    assert_eq!(ctx_2g.state.encryption, "sae-mixed");
     ctx_2g.original_bytes = ctx_2g.plan.snapshot_bytes.clone();
     assert!(ctx_2g.make_candidate(1), "{}", ctx_2g.failure);
     let cand2 = UciDoc::parse_strict(std::str::from_utf8(&ctx_2g.candidate_bytes).unwrap()).unwrap();
@@ -2137,4 +2171,209 @@ config wifi-iface 'default_radio1'
     assert!(restored.section_by_name(SECTION).is_none());
     assert!(restored.section_by_name("guest_5g").is_some());
     assert!(restored.section_by_name("iot_2g").is_some());
+}
+
+#[test]
+fn v615_mlo_four_modes_auto_select_no_gcmp256_owe_and_beacon_prot() {
+    let _lock = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let env = TestEnvGuard::new("zte-wifi7-v615-modes.");
+    env.install_mock_bins();
+    env.write("sys/class/ieee80211/phy0/macaddress", "00:11:22:33:44:00\n", false);
+
+    // 1. Auto-selection matrix when options.encryption is empty:
+    //    both sae -> sae (11w=2)
+    //    both owe -> owe (11w=2, no key)
+    //    both sae-compat -> sae-compat (11w=0)
+    //    mixed (sae + sae-mixed, psk2 + psk2, sae-mixed + sae-mixed) -> sae-mixed (11w=1)
+    let make_pair = |enc2: &str, enc5: &str, with_key: bool| {
+        let key_line = if with_key { "\toption key '12345678'\n" } else { "" };
+        format!(
+            "config wifi-device 'radio0'\n\toption type 'mac80211'\n\toption path 'test/phy'\n\toption band '2g'\n\toption radio '0'\n\toption htmode 'EHT20'\n\toption channel '6'\n\n\
+             config wifi-device 'radio1'\n\toption type 'mac80211'\n\toption path 'test/phy'\n\toption band '5g'\n\toption radio '1'\n\toption htmode 'EHT160'\n\toption channel '36'\n\n\
+             config wifi-iface 'default_radio0'\n\toption device 'radio0'\n\toption mode 'ap'\n\toption network 'lan'\n\toption ssid 'ParityHome'\n\toption encryption '{enc2}'\n{key_line}\toption disabled '0'\n\n\
+             config wifi-iface 'default_radio1'\n\toption device 'radio1'\n\toption mode 'ap'\n\toption network 'lan'\n\toption macaddr '02:00:00:00:00:4d'\n\toption ssid 'ParityHome'\n\toption encryption '{enc5}'\n{key_line}\toption disabled '0'\n"
+        )
+    };
+
+    for (enc2, enc5, with_key, expected_enc, expected_11w) in [
+        ("sae", "sae", true, "sae", "2"),
+        ("owe", "owe", false, "owe", "2"),
+        ("sae-compat", "sae-compat", true, "sae-compat", "0"),
+        ("sae-mixed", "sae-mixed", true, "sae-mixed", "1"),
+        ("sae", "sae-mixed", true, "sae-mixed", "1"),
+        ("psk2", "sae", true, "sae-mixed", "1"),
+        ("psk2", "psk2", true, "sae-mixed", "1"),
+    ] {
+        let _ = fs::remove_dir_all(resolve_path(BACKUP_DIR));
+        let cfg = make_pair(enc2, enc5, with_key);
+        env.write("etc/config/wireless", &cfg, false);
+        let mut ctx = Wifi7Context::new();
+        ctx.prepare();
+        assert!(
+            ctx.state.supported && ctx.state.can_enable,
+            "pair ({enc2}, {enc5}) failed: {}",
+            ctx.state.reason
+        );
+        assert_eq!(ctx.state.encryption, expected_enc, "pair ({enc2}, {enc5})");
+        ctx.original_bytes = ctx.plan.snapshot_bytes.clone();
+        assert!(ctx.make_candidate(1), "pair ({enc2}, {enc5}): {}", ctx.failure);
+        let cand = UciDoc::parse_strict(std::str::from_utf8(&ctx.candidate_bytes).unwrap()).unwrap();
+        let mlo = cand.section_by_name(SECTION).unwrap();
+        assert_eq!(mlo.get_option("encryption"), Some(expected_enc));
+        assert_eq!(mlo.get_option("ieee80211w"), Some(expected_11w));
+        assert_eq!(mlo.get_entry("gcmp256"), None, "gcmp256 must be absent for {expected_enc}");
+        assert_eq!(mlo.get_entry("sae_ext_key"), None, "sae_ext_key must be absent for {expected_enc}");
+        if expected_enc == "owe" {
+            assert_eq!(mlo.get_entry("key"), None, "owe must omit key");
+        } else {
+            assert_eq!(mlo.get_option("key"), Some("12345678"));
+        }
+    }
+
+    // 2. Explicit OWE from encrypted AP omits key, safe-splits without key (ieee80211w='2'),
+    //    and deletes stale passphrase/key in zmesh global!
+    let _ = fs::remove_dir_all(resolve_path(BACKUP_DIR));
+    let base = make_pair("sae-mixed", "sae-mixed", true);
+    env.write("etc/config/wireless", &base, false);
+    env.write(
+        "etc/config/zmesh",
+        "config zmesh 'global'\n\toption enabled '1'\n\toption mlo_enable '1'\n\toption ssid 'Old'\n\toption passphrase 'oldpass123'\n\toption key 'oldpass123'\n\toption encryption 'sae-mixed'\n",
+        false,
+    );
+    let mut ctx_owe = Wifi7Context::new();
+    ctx_owe.prepare_with_options(&ApplyOptions {
+        encryption: "owe".to_string(),
+        ..ApplyOptions::default()
+    });
+    assert!(ctx_owe.state.can_enable && ctx_owe.state.encryption == "owe", "{}", ctx_owe.state.reason);
+    ctx_owe.original_bytes = ctx_owe.plan.snapshot_bytes.clone();
+    assert!(ctx_owe.make_candidate(1), "{}", ctx_owe.failure);
+    let owe_cand = String::from_utf8(ctx_owe.candidate_bytes.clone()).unwrap();
+    let owe_mlo = UciDoc::parse_strict(&owe_cand).unwrap().section_by_name(SECTION).unwrap().clone();
+    assert_eq!(owe_mlo.get_option("encryption"), Some("owe"));
+    assert_eq!(owe_mlo.get_option("ieee80211w"), Some("2"));
+    assert!(owe_mlo.get_entry("key").is_none());
+    assert!(owe_mlo.get_entry("gcmp256").is_none());
+    assert!(owe_mlo.get_entry("sae_ext_key").is_none());
+
+    // Safe-split OWE (no backup) -> both APs have encryption='owe', ieee80211w='2', no key, no gcmp256/sae_ext_key
+    env.write("etc/config/wireless", &owe_cand, false);
+    fs::remove_dir_all(resolve_path(BACKUP_DIR)).unwrap();
+    let mut ctx_split = Wifi7Context::new();
+    ctx_split.prepare();
+    assert!(ctx_split.state.can_disable, "{}", ctx_split.state.reason);
+    assert!(ctx_split.make_candidate(0), "{}", ctx_split.failure);
+    let split_doc = UciDoc::parse_strict(std::str::from_utf8(&ctx_split.candidate_bytes).unwrap()).unwrap();
+    for name in ["default_radio0", "default_radio1"] {
+        let ap = split_doc.section_by_name(name).unwrap();
+        assert_eq!(ap.get_option("encryption"), Some("owe"));
+        assert_eq!(ap.get_option("ieee80211w"), Some("2"));
+        assert!(ap.get_entry("key").is_none());
+        assert!(ap.get_entry("gcmp256").is_none());
+        assert!(ap.get_entry("sae_ext_key").is_none());
+    }
+    let zm_edit = ctx_split.side_edits.iter().find(|e| e.path.ends_with("zmesh")).unwrap();
+    let zm_doc = UciDoc::parse_strict(std::str::from_utf8(&zm_edit.new_bytes).unwrap()).unwrap();
+    let g = zm_doc.section_by_name("global").unwrap();
+    assert_eq!(g.get_option("encryption"), Some("owe"));
+    assert!(g.get_entry("key").is_none() && g.get_entry("passphrase").is_none());
+
+    // 3. Explicit psk2 / none rejected in preflight with clear Chinese error.
+    let _ = fs::remove_dir_all(resolve_path(BACKUP_DIR));
+    env.write("etc/config/wireless", &base, false);
+    for bad in ["psk2", "none"] {
+        let mut ctx_bad = Wifi7Context::new();
+        ctx_bad.prepare_with_options(&ApplyOptions {
+            encryption: bad.to_string(),
+            ..ApplyOptions::default()
+        });
+        assert!(!ctx_bad.state.can_enable && !ctx_bad.state.supported);
+        assert!(
+            ctx_bad.state.reason.contains("sae-mixed") && ctx_bad.state.reason.contains("owe"),
+            "{bad}: {}",
+            ctx_bad.state.reason
+        );
+    }
+
+    // 4. Explicit beacon_prot option on AP survives MLO enable.
+    let _ = fs::remove_dir_all(resolve_path(BACKUP_DIR));
+    let with_bp = make_wireless_cfg("\toption beacon_prot '0'\n", "\toption beacon_prot '0'\n");
+    env.write("etc/config/wireless", &with_bp, false);
+    let mut ctx_bp = Wifi7Context::new();
+    ctx_bp.prepare();
+    assert!(ctx_bp.state.can_enable, "{}", ctx_bp.state.reason);
+    ctx_bp.original_bytes = ctx_bp.plan.snapshot_bytes.clone();
+    assert!(ctx_bp.make_candidate(1), "{}", ctx_bp.failure);
+    let bp_doc = UciDoc::parse_strict(std::str::from_utf8(&ctx_bp.candidate_bytes).unwrap()).unwrap();
+    assert_eq!(bp_doc.section_by_name(SECTION).unwrap().get_option("beacon_prot"), Some("0"));
+
+    // 5. Mixed (2.4G keyed, 5G OWE) auto-selects 2.4G source when source_band is empty
+    //    so preflight returns can_enable=true instead of locking out MLO enable!
+    let _ = fs::remove_dir_all(resolve_path(BACKUP_DIR));
+    let mixed_2g_keyed_5g_owe = "\
+config wifi-device 'radio0'
+\toption type 'mac80211'
+\toption path 'test/phy'
+\toption band '2g'
+\toption radio '0'
+\toption htmode 'EHT20'
+\toption channel '6'
+
+config wifi-device 'radio1'
+\toption type 'mac80211'
+\toption path 'test/phy'
+\toption band '5g'
+\toption radio '1'
+\toption htmode 'EHT160'
+\toption channel '36'
+
+config wifi-iface 'default_radio0'
+\toption device 'radio0'
+\toption mode 'ap'
+\toption network 'lan'
+\toption ssid 'Keyed2G'
+\toption encryption 'sae-mixed'
+\toption key 'Pass2G1234'
+\toption disabled '0'
+
+config wifi-iface 'default_radio1'
+\toption device 'radio1'
+\toption mode 'ap'
+\toption network 'lan'
+\toption macaddr '02:00:00:00:00:4d'
+\toption ssid 'Open5GOWE'
+\toption encryption 'owe'
+\toption disabled '0'
+";
+    env.write("etc/config/wireless", mixed_2g_keyed_5g_owe, false);
+    let mut ctx_mixed_owe = Wifi7Context::new();
+    ctx_mixed_owe.prepare();
+    assert!(
+        ctx_mixed_owe.state.supported && ctx_mixed_owe.state.can_enable,
+        "mixed (2.4G keyed, 5G owe) must succeed default preflight: {}",
+        ctx_mixed_owe.state.reason
+    );
+    assert_eq!(ctx_mixed_owe.state.ssid, "Keyed2G");
+    assert_eq!(ctx_mixed_owe.state.encryption, "sae-mixed");
+    ctx_mixed_owe.original_bytes = ctx_mixed_owe.plan.snapshot_bytes.clone();
+    assert!(ctx_mixed_owe.make_candidate(1), "{}", ctx_mixed_owe.failure);
+    let mixed_doc =
+        UciDoc::parse_strict(std::str::from_utf8(&ctx_mixed_owe.candidate_bytes).unwrap()).unwrap();
+    let mixed_mlo = mixed_doc.section_by_name(SECTION).unwrap();
+    assert_eq!(mixed_mlo.get_option("ssid"), Some("Keyed2G"));
+    assert_eq!(mixed_mlo.get_option("key"), Some("Pass2G1234"));
+    assert_eq!(mixed_mlo.get_option("encryption"), Some("sae-mixed"));
+    assert_eq!(mixed_mlo.get_option("ieee80211w"), Some("1"));
+    assert_eq!(mixed_mlo.get_entry("gcmp256"), None);
+    assert_eq!(mixed_mlo.get_entry("sae_ext_key"), None);
+
+    // Explicit encryption="owe" still honors 5G SSID cleanly without key.
+    let _ = fs::remove_dir_all(resolve_path(BACKUP_DIR));
+    let mut ctx_explicit_owe = Wifi7Context::new();
+    ctx_explicit_owe.prepare_with_options(&ApplyOptions {
+        encryption: "owe".to_string(),
+        ..ApplyOptions::default()
+    });
+    assert!(ctx_explicit_owe.state.can_enable && ctx_explicit_owe.state.ssid == "Open5GOWE");
+    assert_eq!(ctx_explicit_owe.state.encryption, "owe");
 }

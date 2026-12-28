@@ -398,8 +398,6 @@ config wifi-iface '$section'
 	option key $quoted_key
 	option ieee80211w '2'
 	option ieee80211r '0'
-	option gcmp256 '1'
-	option sae_ext_key '1'
 	option disabled '0'
 EOF
 		cat "$work/options" >> "$work/snapshot" || return 1

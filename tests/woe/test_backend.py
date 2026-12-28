@@ -36,8 +36,12 @@ class BackendTests(unittest.TestCase):
             hdr = (work / 'zx279133-wifi.h').read_text()
             types = ''.join(body(hdr, f'struct zx279133_wifi_{k}_entry {{', '};')
                             for k in ('sta', 'ba'))
+            if 'struct zx279133_wifi_ta_alias {' in hdr:
+                types += body(hdr, 'struct zx279133_wifi_ta_alias {', '};')
             types += body(hdr, 'struct zx279133_mld_retire {', '};')
             logic = body(src, 'static bool zx279133_wifi_sta_ready(')
+            if 'static void zx279133_wifi_ta_alias_invalidate_sta_locked(' in src:
+                logic += body(src, 'static void zx279133_wifi_ta_alias_invalidate_sta_locked(')
             logic += body(src[src.index('/* Shared by AP link removal'):],
                           'static void zx279133_mld5_retire(')
             for name in ('staid', 'mul'):
@@ -65,6 +69,8 @@ class BackendTests(unittest.TestCase):
             hdr = (work / 'zx279133-wifi.h').read_text()
             woe = (work / 'zx279133-woe.c').read_text()
             parts = [body(hdr, f'struct zx279133_wifi_{k}_entry {{', '};') for k in ('sta', 'ba')]
+            if 'struct zx279133_wifi_ta_alias {' in hdr:
+                parts.append(body(hdr, 'struct zx279133_wifi_ta_alias {', '};'))
             parts += [body(hdr, 'struct zx279133_mld_retire {', '};'), '#include "hardware.h"\n']
             parts += [body(src, f'static bool zx279133_wifi_sta_{k}(')
                       for k in ('ready', 'pending', 'retry', 'retiring')]
@@ -76,6 +82,8 @@ class BackendTests(unittest.TestCase):
             parts += ['static void requeue_after_reset(struct zx279133_eth *eth) {\n'
                       'unsigned int i, b; unsigned long flags; bool any_sta_dirty = false;\n',
                       reprogram[reprogram.index('/* Re-queue active STAs'):],
+                      body(src, 'static void zx279133_wifi_ta_alias_invalidate_sta_locked(')
+                      if 'static void zx279133_wifi_ta_alias_invalidate_sta_locked(' in src else '',
                       body(src[src.index('/* Shared by AP link removal'):],
                            'static void zx279133_mld5_retire('),
                       body(src, 'static bool zx279133_mld5_retire_parent('),
@@ -140,12 +148,14 @@ class BackendTests(unittest.TestCase):
                 '#define ETH_ALEN 6\n'
                 '#define ZX279133_WIFI_MAX_WCIDS 64\n'
                 '#define ZX279133_WIFI_MAX_STA_SLOTS 32\n'
+                '#define ZX279133_WIFI_MAX_TA_ALIASES 4\n'
                 '#define ZX279133_WIFI_VPORT_BASE 16\n'
                 '#define ZX279133_WIFI_VPORT_MAX 46\n'
                 '#define ZTE_WOE_REORDER_MAX_BAIDS 2\n'
                 'struct hlist_node { struct hlist_node *next, **pprev; };\n'
                 'struct hlist_head { struct hlist_node *first; };\n',
                 body(hdr, 'struct zx279133_wifi_sta_entry {', '};'),
+                body(hdr, 'struct zx279133_wifi_ta_alias {', '};') if 'struct zx279133_wifi_ta_alias {' in hdr else '',
                 body(hdr, 'struct zx279133_wifi_ba_entry {', '};'),
                 body(hdr, 'struct zx279133_mld_retire {', '};'),
                 hw,

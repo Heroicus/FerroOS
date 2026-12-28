@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
-// FerroOS 6.1.4 Bespoke 16-Piece Precision Hardware & Network SVG Pack (Pure DOM, Zero innerHTML)
+// FerroOS 6.1.5 Bespoke 16-Piece Precision Hardware & Network SVG Pack (Pure DOM, Zero innerHTML)
 // Pixel-aligned 1.5px strokes, light/dark semantic CSS vars (--fo-accent/--fo-link/--fo-metal/--fo-alert),
 // and automatic unique gradient IDs for repeated inline marks.
 

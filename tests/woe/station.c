@@ -12,6 +12,7 @@ typedef uint32_t u32;
 #define ETH_ALEN 6
 #define ZX279133_WIFI_MAX_WCIDS 8
 #define ZX279133_WIFI_MAX_STA_SLOTS 4
+#define ZX279133_WIFI_MAX_TA_ALIASES 4
 #define ZX279133_WIFI_VPORT_BASE 16
 #define ZX279133_WIFI_VPORT_MAX 18
 #define ZTE_WOE_REORDER_MAX_BAIDS 2
@@ -59,6 +60,7 @@ int main(void)
 	assert(!zx279133_wifi_sta_retiring(eth, other));
 	fail_erase = 1;
 	assert(zte_wltbl_sta_update(3, 16, first, false) == -EIO);
+	assert(flushes == 4);
 	for (int i = 0; i < 3; i++)
 		assert(zx279133_wifi_sta_retry(old));
 	assert(!zx279133_wifi_sta_retry(old));
@@ -68,9 +70,9 @@ int main(void)
 	assert(!zx279133_wifi_sta_retiring(eth, first));
 	assert(zx279133_wifi_sta_ready(new));
 	assert(!zte_wltbl_sta_update(3, 16, first, false));
-	assert(flushes == 2 && new->valid);
+	assert(flushes == 5 && new->valid);
 	assert(!zte_wltbl_sta_update(1, 17, first, false));
-	assert(zx279133_wifi_woe_tables_empty() && flushes == 3);
+	assert(zx279133_wifi_woe_tables_empty() && flushes == 6);
 	/* The shared host vport has no explicit radio owner. Its 5 GHz
 	 * BSS must come from the selected link, independent of vport parity.
 	 */
@@ -185,7 +187,7 @@ int main(void)
 		zx279133_mld5_netdev_event(eth, &dev, events[k], &info);
 		assert(!new->valid && new->dirty && new->mld5 && sl->mld5_pinned);
 		assert(!eth->wifi_bas[0].valid && eth->wifi_bas[0].dirty);
-		assert(pending_work && flushes == 3 && !locked && !spinning);
+		assert(pending_work && flushes == 6 && !locked && !spinning);
 	}
 	/* A worker unable to acquire the powered-down NPU leaves an
 	 * unpublished withdrawal dirty. No BA work can mask a missed retry.

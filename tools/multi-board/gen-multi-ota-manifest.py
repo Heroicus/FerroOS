@@ -1275,7 +1275,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Add an explicit firmware image path (optional BOARD= prefix for x86,generic or cross-check).",
     )
     parser.add_argument("--no-recursive", action="store_true", help="Do not recurse into subdirectories of --release-dir.")
-    parser.add_argument("--tag", help="Release tag (e.g. v6.1.4).")
+    parser.add_argument("--tag", help="Release tag (e.g. v6.1.5).")
     parser.add_argument("--channel", choices=VALID_CHANNELS, default="stable", help="Target channel (default: stable).")
     parser.add_argument("--output", type=str, help="Output path (omit or '-' for stdout).")
     parser.add_argument("--base-url", help="HTTPS download URL prefix (default: GitHub Releases for Heroicus/FerroOS).")
@@ -1284,7 +1284,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     notes_group.add_argument("--notes-file", type=Path, help="UTF-8 file containing release notes.")
     parser.add_argument("--min-version", default="1.0.0", help="Minimum OTA version (default: 1.0.0).")
     parser.add_argument("--build-id", help="40-char lowercase git commit SHA (required for zte-ota compatibility).")
-    parser.add_argument("--sequence", type=int, help="Monotonic integer release_sequence (e.g. 614).")
+    parser.add_argument("--sequence", type=int, help="Monotonic integer release_sequence (e.g. 615).")
     parser.add_argument("--expires-at", type=int, help="UTC Unix timestamp expiry (default: published_at + --ttl-days).")
     parser.add_argument("--ttl-days", type=int, default=180, help="Expiry TTL in days when --expires-at omitted (default: 180).")
     parser.add_argument("--merge-existing", type=Path, metavar="PREV_LATEST_JSON", help="Preserve the other channel from an existing manifest.")

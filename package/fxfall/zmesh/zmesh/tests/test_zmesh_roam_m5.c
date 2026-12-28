@@ -710,7 +710,7 @@ static void test_sync_local_wifi_mlo_guard(const char *ucode_bin)
 	      "    \"radio0\": { \".type\": \"wifi-device\", \"band\": \"2g\", \"channel\": \"6\" },\n"
 	      "    \"radio1\": { \".type\": \"wifi-device\", \"band\": \"5g\", \"channel\": \"36\" },\n"
 	      "    \"default_radio0\": { \".type\": \"wifi-iface\", \"device\": \"radio0\", \"mode\": \"ap\", \"network\": \"lan\", \"ssid\": \"Old\" },\n"
-	      "    \"default_radio1\": { \".type\": \"wifi-iface\", \"device\": \"radio1\", \"mode\": \"ap\", \"network\": \"lan\", \"ssid\": \"Old\" }\n"
+	      "    \"default_radio1\": { \".type\": \"wifi-iface\", \"device\": \"radio1\", \"mode\": \"ap\", \"network\": \"lan\", \"ssid\": \"Old\", \"gcmp256\": \"1\", \"sae_ext_key\": \"1\" }\n"
 	      "  }\n"
 	      "}\n", fp);
 	fclose(fp);
@@ -729,7 +729,8 @@ static void test_sync_local_wifi_mlo_guard(const char *ucode_bin)
 		"const db = json(readfile('%s'));\n"
 		"const r1 = db.wireless.default_radio1;\n"
 		"if (r1.encryption !== 'sae-compat') die('5G encryption != sae-compat: ' + r1.encryption);\n"
-		"if (r1.ieee80211w !== '0' || r1.gcmp256 !== '1' || r1.sae_ext_key !== '1') die('5G sae-compat flags missing');\n"
+		"if (r1.ieee80211w !== '0') die('5G sae-compat ieee80211w != 0');\n"
+		"if (r1.gcmp256 != null || r1.sae_ext_key != null) die('5G sae-compat must delete stale gcmp256/sae_ext_key');\n"
 		"if (r1.ft_psk_generate_local !== '0') die('5G sae-compat ft_psk_generate_local != 0');\n"
 		"if (db.wireless.default_radio0.encryption !== 'psk2') die('2G encryption != psk2');\n",
 		db_json);
@@ -754,6 +755,8 @@ struct m5_owrt_mock {
 	char     first_rpc_after_iwinfo[48];
 	char     set_2g[1024];
 	char     set_5g[1024];
+	char     del_2g[1024];
+	char     del_5g[1024];
 };
 
 static int m5_owrt_dial(const char *host, uint16_t port, void *ctx)
@@ -927,6 +930,12 @@ static void m5_owrt_pump_srv(struct m5_owrt_mock *m)
 		else if (strstr(buf, "\"default_radio1\""))
 			(void)snprintf(m->set_5g, sizeof(m->set_5g), "%s", body + 4);
 		m5_owrt_reply_json(m->srv_fd, "{\"jsonrpc\":\"2.0\",\"id\":5,\"result\":[0]}");
+	} else if (strstr(buf, "\"uci\",\"delete\"")) {
+		if (strstr(buf, "\"default_radio0\""))
+			(void)snprintf(m->del_2g, sizeof(m->del_2g), "%s", body + 4);
+		else if (strstr(buf, "\"default_radio1\""))
+			(void)snprintf(m->del_5g, sizeof(m->del_5g), "%s", body + 4);
+		m5_owrt_reply_json(m->srv_fd, "{\"jsonrpc\":\"2.0\",\"id\":6,\"result\":[0]}");
 	} else {
 		m5_owrt_reply_json(m->srv_fd, "{\"jsonrpc\":\"2.0\",\"id\":6,\"result\":[0,{}]}");
 	}
@@ -988,6 +997,8 @@ static void test_owrt_mlo_and_split_5g_overrides(void)
 	srv.uci_set_calls = 0U;
 	srv.set_2g[0] = '\0';
 	srv.set_5g[0] = '\0';
+	srv.del_2g[0] = '\0';
+	srv.del_5g[0] = '\0';
 	memset(&nd, 0, sizeof(nd));
 	memcpy(nd.al_mac, mac_b, 6U);
 	(void)snprintf(nd.proto_id, sizeof(nd.proto_id), "owrt_ubus");
@@ -1004,9 +1015,48 @@ static void test_owrt_mlo_and_split_5g_overrides(void)
 	assert(strstr(srv.set_5g, "\"ssid\":\"MainNet\"") != NULL);
 	assert(strstr(srv.set_5g, "\"encryption\":\"sae-compat\"") != NULL);
 	assert(strstr(srv.set_5g, "\"ieee80211w\":\"0\"") != NULL);
-	assert(strstr(srv.set_5g, "\"gcmp256\":\"1\"") != NULL);
-	assert(strstr(srv.set_5g, "\"sae_ext_key\":\"1\"") != NULL);
+	assert(strstr(srv.set_5g, "\"gcmp256\"") == NULL);
+	assert(strstr(srv.set_5g, "\"sae_ext_key\"") == NULL);
+	assert(strstr(srv.del_5g, "\"gcmp256\"") != NULL);
+	assert(strstr(srv.del_5g, "\"sae_ext_key\"") != NULL);
+	assert(strstr(srv.del_5g, "\"ieee80211w\"") == NULL);
+	assert(strstr(srv.del_2g, "\"gcmp256\"") != NULL);
+	assert(strstr(srv.del_2g, "\"sae_ext_key\"") != NULL);
 	assert(strstr(srv.set_5g, "\"ft_psk_generate_local\":\"0\"") != NULL);
+
+	/* Split-band keyed 2.4G + OWE 5G: 5G gets encryption="owe", key="", ieee80211w="2", and uci.delete removes "key" */
+	{
+		const uint8_t mac_e[6] = { 0x02, 0x00, 0x5E, 0x00, 0x01, 0x05 };
+		uint8_t prev_akm5 = hapi.akm_mask_5g;
+
+		hapi.akm_mask_5g = ZMESH_AKM_OWE;
+		srv.mode = 0;
+		srv.uci_set_calls = 0U;
+		srv.set_2g[0] = '\0';
+		srv.set_5g[0] = '\0';
+		srv.del_2g[0] = '\0';
+		srv.del_5g[0] = '\0';
+		memset(&nd, 0, sizeof(nd));
+		memcpy(nd.al_mac, mac_e, 6U);
+		(void)snprintf(nd.proto_id, sizeof(nd.proto_id), "owrt_ubus");
+		nd.online = true;
+		assert(zmeshd_ir_exec_action(&ir, &hapi, &nd, &act) == ZMESH_OK);
+		for (i = 0; i < 60 && strcmp(nd.tx_status, "synced") != 0; ++i) {
+			m5_owrt_pump_srv(&srv);
+			hapi.now_ms += 100ULL;
+			zmeshd_ir_dispatch_tick(&ir, &hapi, &nd, 1U);
+		}
+		assert(srv.uci_set_calls == 2U);
+		assert(strstr(srv.set_5g, "\"encryption\":\"owe\"") != NULL);
+		assert(strstr(srv.set_5g, "\"key\":\"\"") != NULL);
+		assert(strstr(srv.set_5g, "MainPass#2026") == NULL);
+		assert(strstr(srv.set_5g, "\"ieee80211w\":\"2\"") != NULL);
+		assert(strstr(srv.del_5g, "\"gcmp256\"") != NULL);
+		assert(strstr(srv.del_5g, "\"sae_ext_key\"") != NULL);
+		assert(strstr(srv.del_5g, "\"key\"") != NULL);
+		assert(strstr(srv.del_5g, "\"ieee80211w\"") == NULL);
+		hapi.akm_mask_5g = prev_akm5;
+	}
 
 	/* Polish-3 2B P1 #1: select plain default_radio0, convert in-place to MLD, re-probe -> cache cleared & zero uci.set/iwinfo */
 	srv.mode = 2;
@@ -1272,11 +1322,61 @@ static void test_m5_zte_stock_ft(void)
 	printf("[PASS] M5-R9: 802.11r on stock ZTE slaves with WPA2-PSK only\n");
 }
 
+static void test_m5_owe_akm_and_passphrase_clear(void)
+{
+	struct zmeshd_state *st = zmeshd_state_alloc();
+	struct zmesh_host_bss bss;
+	char resp[512];
+
+	assert(st != NULL);
+	assert(parse_encryption_akm("owe") == ZMESH_AKM_OWE);
+	assert(parse_encryption_akm("OWE") == ZMESH_AKM_OWE);
+
+	fh_bss_set(&bss, "OweNet", "Secret1234", ZMESH_AKM_OWE, 0U);
+	assert(bss.akm_mask == ZMESH_AKM_OWE);
+	assert(bss.passphrase[0] == '\0');
+
+	st->role = ZMESH_ROLE_CONTROLLER;
+	st->intent.akm_mask = ZMESH_AKM_PSK2_SAE;
+	(void)snprintf(st->intent.ssid, sizeof(st->intent.ssid), "OldNet");
+	(void)snprintf(st->intent.passphrase, sizeof(st->intent.passphrase), "OldSecret#2026");
+	st->intent.split_band = true;
+	st->intent.akm_mask_5g = ZMESH_AKM_SAE;
+	(void)snprintf(st->intent.ssid_5g, sizeof(st->intent.ssid_5g), "OldNet-5G");
+	(void)snprintf(st->intent.passphrase_5g, sizeof(st->intent.passphrase_5g), "OldSecret5G#26");
+
+	/* Split-band 5G OWE clears passphrase_5g and never inherits 2.4G passphrase */
+	rpc_handle_sync(st,
+			"{\"remote_only\":true,\"smart_connect\":false,"
+			"\"ssid\":\"Home2G\",\"encryption\":\"sae-mixed\",\"passphrase\":\"Keep2GPass#26\","
+			"\"ssid_5g\":\"Home5G\",\"encryption_5g\":\"owe\",\"passphrase_5g\":\"\"}",
+			resp, sizeof(resp));
+	assert(st->intent.akm_mask == ZMESH_AKM_PSK2_SAE);
+	assert(strcmp(st->intent.passphrase, "Keep2GPass#26") == 0);
+	assert(st->intent.akm_mask_5g == ZMESH_AKM_OWE);
+	assert(st->intent.passphrase_5g[0] == '\0');
+	fh_primary_set(st, 1U, &bss);
+	assert(bss.akm_mask == ZMESH_AKM_OWE);
+	assert(bss.passphrase[0] == '\0');
+
+	/* Primary OWE clears stale primary passphrase */
+	rpc_handle_sync(st,
+			"{\"remote_only\":true,\"smart_connect\":true,"
+			"\"ssid\":\"HomeOWE\",\"encryption\":\"owe\",\"passphrase\":\"\"}",
+			resp, sizeof(resp));
+	assert(st->intent.akm_mask == ZMESH_AKM_OWE);
+	assert(st->intent.passphrase[0] == '\0');
+
+	zmeshd_state_free(st);
+	printf("[PASS] M5-OWE: parse_encryption_akm('owe'), fh_bss_set & rpc_handle_sync OWE key clear verified\n");
+}
+
 int main(void)
 {
 	char ucode_bin[256] = "";
 
 	test_m5_zte_stock_ft();
+	test_m5_owe_akm_and_passphrase_clear();
 	assert(find_host_ucode(ucode_bin, sizeof(ucode_bin)));
 	test_m5_r1_zero_wire_key_and_vectors(ucode_bin);
 	test_m5_r2_and_r4_ucode_ft_sae_and_luci(ucode_bin);

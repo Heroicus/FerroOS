@@ -177,6 +177,7 @@ fn detect_is_upgrade(env: &Env, state: &MigrationState) -> bool {
         "g100s_wifi_lowlat_v213",
         "g100s_wifi_mlo_lowlat_v221",
         "g100s_wifi_clean_v602",
+        "g100s_wifi_mlo_sec_v615",
         "g100s_mt7996e_mru_init",
         "ferro_apid_uhttpd_init",
         "zte_duid_ll_migrated",
@@ -347,6 +348,7 @@ pub fn run_phase(root: &Path, phase: Phase) -> Result<RunReport, String> {
                 state.schema_version = 14;
             }
             wifi::step_wifi_clean_v602(&env)?;
+            wifi::step_wifi_mlo_sec_v615(&env)?;
 
             // Per-upgrade / invariant reconcilers R1–R10 (strictly idempotent & non-destructive;
             // failures in non-critical reconcilers log warnings instead of blocking subsequent ones).

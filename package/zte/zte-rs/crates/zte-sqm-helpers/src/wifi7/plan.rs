@@ -379,10 +379,48 @@ impl Wifi7Context {
         let low_key = low_sec.get_option("key").unwrap_or("");
         let low_enc = low_sec.get_option("encryption").unwrap_or("");
 
-        // Smoothly default to 5G source when 2.4G/5G differ and `source_band` is empty;
-        // still honor explicit `"2g"` or `"5g"`.
+        // Resolve target MLO encryption mode (4 valid 802.11be MLO modes; reject psk2/none).
+        // Auto-selection when options.encryption is empty:
+        //   both pure SAE -> "sae"
+        //   both OWE      -> "owe"
+        //   both sae-compat -> "sae-compat"
+        //   otherwise     -> "sae-mixed" (OEM G100S parity, full-device MLO + WPA2 fallback)
+        let is_pure_sae = |e: &str| matches!(e, "sae" | "sae+ccmp" | "psk3");
+        let target_enc = match self.plan.opts.encryption.as_str() {
+            "" => {
+                if is_pure_sae(low_enc) && is_pure_sae(src_enc) {
+                    "sae"
+                } else if low_enc == "owe" && src_enc == "owe" {
+                    "owe"
+                } else if low_enc == "sae-compat" && src_enc == "sae-compat" {
+                    "sae-compat"
+                } else {
+                    "sae-mixed"
+                }
+            }
+            "sae" => "sae",
+            "sae-mixed" => "sae-mixed",
+            "sae-compat" => "sae-compat",
+            "owe" => "owe",
+            _ => {
+                self.state.reason =
+                    "MLO 加密模式仅支持 WPA2/WPA3 混合 (sae-mixed)、WPA3-SAE (sae)、兼容模式 (sae-compat) 或 OWE 增强开放 (owe)，不支持 WPA2-PSK 或开放模式"
+                        .to_string();
+                return;
+            }
+        };
+
+        // Smoothly default to 5G source when 2.4G/5G differ and `source_band` is empty,
+        // EXCEPT when target mode needs a passphrase and 5G has none (e.g. mixed 2.4G keyed + 5G OWE/open)
+        // while 2.4G has a valid non-open passphrase — auto-select 2.4G instead of locking out MLO enable.
+        // Still honor explicit `"2g"` or `"5g"`.
+        let auto_pick_2g = self.plan.opts.source_band.is_empty()
+            && target_enc != "owe"
+            && (is_open_encryption(src_enc) || src_key.is_empty())
+            && !is_open_encryption(low_enc)
+            && !low_key.is_empty();
         let (chosen_sec, other_sec, chosen_ssid, chosen_key, chosen_enc) =
-            if self.plan.opts.source_band == "2g" {
+            if self.plan.opts.source_band == "2g" || auto_pick_2g {
                 (low_sec, src_sec, low_ssid, low_key, low_enc)
             } else {
                 (src_sec, low_sec, src_ssid, src_key, src_enc)
@@ -390,30 +428,52 @@ impl Wifi7Context {
 
         self.state.ssid = chosen_ssid.to_string();
 
-        // Genuine protocol safety invariant: Open Wi-Fi requires setting an 8–63B password first.
-        if is_open_encryption(chosen_enc) || chosen_key.is_empty() {
-            self.state.reason = "开放热点不支持开启 MLO，请先设置 WPA2/WPA3 密码".to_string();
-            return;
-        }
-        if !is_supported_encryption(chosen_enc) && !is_wpa2_upgradeable_encryption(chosen_enc) {
-            self.state.reason =
-                "仅支持 WPA3-SAE、WPA2/WPA3 混合或 WPA2-PSK 热点开启 MLO".to_string();
-            return;
-        }
+        if target_enc == "owe" {
+            if !is_open_encryption(chosen_enc)
+                && !is_supported_encryption(chosen_enc)
+                && !is_wpa2_upgradeable_encryption(chosen_enc)
+            {
+                self.state.reason =
+                    "仅支持 WPA3-SAE、WPA2/WPA3 混合、WPA2-PSK 或 OWE 热点开启 MLO".to_string();
+                return;
+            }
+            let valid_ssid = !chosen_ssid.is_empty()
+                && chosen_ssid.len() <= 32
+                && !has_control_bytes(chosen_ssid)
+                && is_single_line_option(chosen_sec, "ssid");
+            if !valid_ssid {
+                self.state.reason = "热点名称长度须为 1 至 32 字节且不含控制字符".to_string();
+                return;
+            }
+        } else {
+            // Genuine protocol safety invariant: Open Wi-Fi requires setting an 8–63B password first
+            // (or explicitly choosing OWE passwordless MLO).
+            if is_open_encryption(chosen_enc) || chosen_key.is_empty() {
+                self.state.reason =
+                    "开放热点不支持开启 MLO，请先设置 WPA2/WPA3 密码或选择 OWE 增强开放模式"
+                        .to_string();
+                return;
+            }
+            if !is_supported_encryption(chosen_enc) && !is_wpa2_upgradeable_encryption(chosen_enc) {
+                self.state.reason =
+                    "仅支持 WPA3-SAE、WPA2/WPA3 混合、WPA2-PSK 或 OWE 热点开启 MLO".to_string();
+                return;
+            }
 
-        let valid_ap_creds = |sec: &UciOrderedSection, ssid: &str, key: &str| {
-            (8..=63).contains(&key.len())
-                && !ssid.is_empty()
-                && ssid.len() <= 32
-                && !has_control_bytes(key)
-                && !has_control_bytes(ssid)
-                && is_single_line_option(sec, "key")
-                && is_single_line_option(sec, "ssid")
-        };
-        if !valid_ap_creds(chosen_sec, chosen_ssid, chosen_key) {
-            self.state.reason = "热点名称长度须为 1 至 32 字节，共享口令长度须为 8 至 63 字节"
-                .to_string();
-            return;
+            let valid_ap_creds = |sec: &UciOrderedSection, ssid: &str, key: &str| {
+                (8..=63).contains(&key.len())
+                    && !ssid.is_empty()
+                    && ssid.len() <= 32
+                    && !has_control_bytes(key)
+                    && !has_control_bytes(ssid)
+                    && is_single_line_option(sec, "key")
+                    && is_single_line_option(sec, "ssid")
+            };
+            if !valid_ap_creds(chosen_sec, chosen_ssid, chosen_key) {
+                self.state.reason = "热点名称长度须为 1 至 32 字节，共享口令长度须为 8 至 63 字节"
+                    .to_string();
+                return;
+            }
         }
 
         // Inherit safe copyable options directly from `chosen_sec` (defaulting to 5G),
@@ -481,21 +541,12 @@ impl Wifi7Context {
         self.plan.preserved_ap_indices = preserved_indices;
         self.plan.copy_opts = copy_opts;
         self.plan.copy_lists = copy_lists;
-        // Honor explicit encryption; otherwise keep pure SAE as "sae" and default
-        // WPA2 / mixed / sae-compat to "sae-compat" (RSN Override 2) so legacy devices stay online.
-        let target_enc = match self.plan.opts.encryption.as_str() {
-            "sae-compat" => "sae-compat",
-            "sae" => "sae",
-            _ => {
-                if matches!(chosen_enc, "sae" | "sae+ccmp" | "psk3") {
-                    "sae"
-                } else {
-                    "sae-compat"
-                }
-            }
-        };
         self.plan.target_ssid = chosen_ssid.to_string();
-        self.plan.target_key = chosen_key.to_string();
+        self.plan.target_key = if target_enc == "owe" {
+            String::new()
+        } else {
+            chosen_key.to_string()
+        };
         self.plan.target_encryption = target_enc.to_string();
         self.state.encryption = target_enc.to_string();
         self.plan.pin_low_channel = low_needs_pin.then_some(low_resolved);
@@ -516,16 +567,27 @@ impl Wifi7Context {
             self.state.warning =
                 "开启 MLO 将自动临时关闭 802.11r 快速漫游，关闭 MLO 后自动恢复".to_string();
         }
-        self.state.reason = if target_enc == "sae-compat" {
-            if self.plan.stale_backup_present {
-                "发现残留恢复快照，开启时将自动隔离旧快照并原位合并为双频 WPA2/WPA3 兼容热点（RSN Override 2），兼顾老旧 WPA2 终端与 Wi-Fi 7 MLO"
-            } else {
-                "原位合并为双频 WPA2/WPA3 兼容热点（RSN Override 2），兼顾老旧 WPA2 终端与 Wi-Fi 7 MLO"
+        self.state.reason = match (target_enc, self.plan.stale_backup_present) {
+            ("sae-mixed", true) => {
+                "发现残留恢复快照，开启时将自动隔离旧快照并原位合并为双频 WPA2/WPA3 混合热点，兼顾旧设备与全终端 Wi-Fi 7 MLO"
             }
-        } else if self.plan.stale_backup_present {
-            "发现残留恢复快照，开启时将自动隔离旧快照并原位合并为双频 WPA3-SAE 热点"
-        } else {
-            "原位合并为双频 WPA3-SAE 热点，强制 PMF；仅支持 WPA2 的终端将断开"
+            ("sae-mixed", false) => {
+                "原位合并为双频 WPA2/WPA3 混合热点，兼顾旧设备与全终端 Wi-Fi 7 MLO"
+            }
+            ("sae-compat", true) => {
+                "发现残留恢复快照，开启时将自动隔离旧快照并原位合并为双频 WPA2/WPA3 兼容热点（RSN Override），兼顾老旧 IoT 与 Wi-Fi 7 MLO"
+            }
+            ("sae-compat", false) => {
+                "原位合并为双频 WPA2/WPA3 兼容热点（RSN Override），兼顾老旧 IoT 与 Wi-Fi 7 MLO"
+            }
+            ("owe", true) => {
+                "发现残留恢复快照，开启时将自动隔离旧快照并原位合并为双频 OWE 增强开放热点（无密码加密 · 支持 MLO）"
+            }
+            ("owe", false) => {
+                "原位合并为双频 OWE 增强开放热点（无密码加密 · 支持 MLO）"
+            }
+            (_, true) => "发现残留恢复快照，开启时将自动隔离旧快照并原位合并为双频 WPA3-SAE 热点",
+            (_, false) => "原位合并为双频 WPA3-SAE 热点，强制 PMF；仅支持 WPA2 的终端将断开",
         }
         .to_string();
     }
@@ -685,6 +747,13 @@ impl Wifi7Context {
             else {
                 return false;
             };
+            let target_enc = match self.plan.target_encryption.as_str() {
+                "sae" => "sae",
+                "sae-mixed" => "sae-mixed",
+                "sae-compat" => "sae-compat",
+                "owe" => "owe",
+                _ => "sae-mixed",
+            };
             let orig_ssid = if !self.plan.target_ssid.is_empty() {
                 self.plan.target_ssid.clone()
             } else {
@@ -693,7 +762,9 @@ impl Wifi7Context {
                     .unwrap_or("")
                     .to_string()
             };
-            let orig_key = if !self.plan.target_key.is_empty() {
+            let orig_key = if target_enc == "owe" {
+                String::new()
+            } else if !self.plan.target_key.is_empty() {
                 self.plan.target_key.clone()
             } else {
                 self.plan.snapshot_doc.sections[src_idx]
@@ -772,14 +843,14 @@ impl Wifi7Context {
                 }
             }
 
-            let target_enc = if self.plan.target_encryption == "sae-compat" {
-                "sae-compat"
-            } else {
-                "sae"
+            // Map PMF (`ieee80211w`) accurately for all 4 valid 802.11be MLO modes;
+            // NEVER force `gcmp256='1'` or `sae_ext_key='1'` (breaks MT7993 / iPhone 16 PM EAPOL).
+            let target_11w = match target_enc {
+                "sae" | "owe" => "2",
+                "sae-mixed" => "1",
+                "sae-compat" => "0",
+                _ => "1",
             };
-            // `sae-compat` keeps primary RSN IE at ieee80211w=0 for legacy WPA2 compatibility
-            // while OpenWrt `ap.uc` enforces rsn_override_mfp=2 / rsn_override_mfp_2=2 for WPA3/MLO.
-            let target_11w = if target_enc == "sae-compat" { "0" } else { "2" };
 
             let opt_entry = |k: &str, v: &str| UciEntry {
                 key: k.to_string(),
@@ -805,13 +876,15 @@ impl Wifi7Context {
                 opt_entry("mlo", "1"),
                 opt_entry("ssid", &orig_ssid),
                 opt_entry("encryption", target_enc),
-                opt_entry("key", &orig_key),
+            ];
+            if target_enc != "owe" {
+                mlo_entries.push(opt_entry("key", &orig_key));
+            }
+            mlo_entries.extend([
                 opt_entry("ieee80211w", target_11w),
                 opt_entry("ieee80211r", "0"),
-                opt_entry("gcmp256", "1"),
-                opt_entry("sae_ext_key", "1"),
                 opt_entry("disabled", "0"),
-            ];
+            ]);
             for (opt, val) in &self.plan.copy_opts {
                 mlo_entries.push(opt_entry(opt, val));
             }
@@ -853,15 +926,22 @@ impl Wifi7Context {
             }
             let expected_devs = format!("{} {}", self.plan.low_dev, self.plan.high_dev);
             let expected_rmacs = format!("{low_addr} {high_addr}");
+            let key_ok = if target_enc == "owe" {
+                mlo_sec.get_entry("key").is_none()
+            } else {
+                mlo_sec.get_option("key") == Some(orig_key.as_str())
+            };
             if mlo_sec.get_str_joined("device").as_deref() != Some(expected_devs.as_str())
                 || mlo_sec.get_option("macaddr") != Some(mld_addr.as_str())
                 || mlo_sec.get_str_joined("radio_macaddr").as_deref()
                     != Some(expected_rmacs.as_str())
                 || mlo_sec.get_option("ssid") != Some(orig_ssid.as_str())
-                || mlo_sec.get_option("key") != Some(orig_key.as_str())
+                || !key_ok
                 || mlo_sec.get_option("encryption") != Some(target_enc)
                 || mlo_sec.get_option("ieee80211w") != Some(target_11w)
                 || mlo_sec.get_option("ieee80211r") != Some("0")
+                || mlo_sec.get_entry("gcmp256").is_some()
+                || mlo_sec.get_entry("sae_ext_key").is_some()
                 || mlo_sec.get_entry("ieee80211v").is_some()
             {
                 return false;
@@ -1271,33 +1351,40 @@ fn validate_split_eligible(doc: &UciDoc, sec: &UciOrderedSection) -> Result<(Str
     let (Some(low), Some(high)) = (low_dev, high_dev) else { return Err("受管 MLO 未同时绑定有效的 2.4G 和 5G 射频".to_string()) };
     if sec.get_option("network") != Some("lan") { return Err("受管 MLO 未接入 lan 网络，无法安全拆分".to_string()); }
     let (ssid, key, enc) = (sec.get_option("ssid").unwrap_or(""), sec.get_option("key").unwrap_or(""), sec.get_option("encryption").unwrap_or(""));
-    if ssid.is_empty() || ssid.len() > 32 || has_control_bytes(ssid) || !(8..=63).contains(&key.len()) || has_control_bytes(key) || !is_single_line_option(sec, "ssid") || !is_single_line_option(sec, "key") {
-        return Err("受管 MLO 当前名称或密码异常，无法安全拆分".to_string());
-    }
     if is_open_encryption(enc) || !is_supported_encryption(enc) {
         return Err("受管 MLO 当前加密方式不支持安全拆分（禁止降级为开放或 WPA2）".to_string());
+    }
+    let ssid_ok = !ssid.is_empty() && ssid.len() <= 32 && !has_control_bytes(ssid) && is_single_line_option(sec, "ssid");
+    let key_ok = if enc == "owe" {
+        true
+    } else {
+        (8..=63).contains(&key.len()) && !has_control_bytes(key) && is_single_line_option(sec, "key")
+    };
+    if !ssid_ok || !key_ok {
+        return Err("受管 MLO 当前名称或密码异常，无法安全拆分".to_string());
     }
     Ok((low, high))
 }
 
 fn build_split_ap_section(name: &str, radio: &str, bssid: &str, mlo_sec: &UciOrderedSection) -> Result<UciOrderedSection, String> {
-    let enc = mlo_sec.get_option("encryption").unwrap_or("sae");
+    let enc = mlo_sec.get_option("encryption").unwrap_or("sae-mixed");
     if !is_supported_encryption(enc) { return Err("受管 MLO 加密方式异常，拒绝降级拆分".to_string()); }
     let pmf = match enc {
         "sae-compat" => "0",
         "sae-mixed" | "sae-mixed+ccmp" | "psk3-mixed" => mlo_sec.get_option("ieee80211w").unwrap_or("1"),
+        "sae" | "sae+ccmp" | "psk3" | "owe" => "2",
         _ => "2",
     };
     let kv = |k: &str, v: &str| UciEntry { key: k.into(), value: UciValue::Option(v.into()) };
     let mut entries = vec![
         kv("device", radio), kv("mode", "ap"), kv("network", mlo_sec.get_option("network").unwrap_or("lan")),
         kv("macaddr", bssid), kv("ssid", mlo_sec.get_option("ssid").unwrap_or("")), kv("encryption", enc),
-        kv("key", mlo_sec.get_option("key").unwrap_or("")), kv("ieee80211w", pmf), kv("disabled", "0"),
     ];
-    if enc == "sae-compat" {
-        entries.push(kv("gcmp256", "1"));
-        entries.push(kv("sae_ext_key", "1"));
+    if enc != "owe" {
+        entries.push(kv("key", mlo_sec.get_option("key").unwrap_or("")));
     }
+    entries.push(kv("ieee80211w", pmf));
+    entries.push(kv("disabled", "0"));
     for opt in COPYABLE_OPTIONS.into_iter().chain(std::iter::once("ieee80211r")) {
         if let Some(entry) = mlo_sec.get_entry(opt) {
             entries.push(UciEntry {
@@ -1357,7 +1444,7 @@ fn verify_preserved_aps_in_doc(orig_doc: &UciDoc, preserved_indices: &[usize], c
     })
 }
 
-fn build_side_edit(abs_path: &str, set_kvs: &[(&str, &str)], del_k: Option<&str>) -> Result<Option<SideFileEdit>, String> {
+fn build_side_edit(abs_path: &str, set_kvs: &[(&str, &str)], del_ks: &[&str]) -> Result<Option<SideFileEdit>, String> {
     let path = resolve_path(abs_path);
     if !path.is_file() { return Ok(None); }
     let orig_bytes = fs::read(&path).map_err(|_| format!("无法读取 {abs_path}"))?;
@@ -1365,7 +1452,7 @@ fn build_side_edit(abs_path: &str, set_kvs: &[(&str, &str)], del_k: Option<&str>
     for &(k, v) in set_kvs {
         updated = set_uci_global_option(&updated, k, v).map_err(|e| format!("更新 {abs_path} 失败：{e}"))?;
     }
-    if let Some(dk) = del_k { updated = delete_uci_global_option(&updated, dk); }
+    for &dk in del_ks { updated = delete_uci_global_option(&updated, dk); }
     UciDoc::parse_strict(&updated).map_err(|_| format!("更新后的 {abs_path} 语法校验失败"))?;
     Ok((updated.as_bytes() != orig_bytes.as_slice()).then(|| SideFileEdit { path, orig_bytes, new_bytes: updated.into_bytes(), applied: false }))
 }
@@ -1378,8 +1465,8 @@ fn prepare_side_edits(
     let mut edits = Vec::new();
     let mut warn_msg = None;
     if disable_80211r {
-        for (abs_path, del_k) in [(ZTE_ROAM_CFG, Some("ieee80211v")), (ZTE_MESH_CFG, None)] {
-            if let Some(edit) = build_side_edit(abs_path, &[("ieee80211r", "0")], del_k)? { edits.push(edit); }
+        for (abs_path, del_ks) in [(ZTE_ROAM_CFG, &["ieee80211v"][..]), (ZTE_MESH_CFG, &[][..])] {
+            if let Some(edit) = build_side_edit(abs_path, &[("ieee80211r", "0")], del_ks)? { edits.push(edit); }
         }
     }
     let mlo_val = if mlo_enable { "1" } else { "0" };
@@ -1388,31 +1475,41 @@ fn prepare_side_edits(
     } else {
         vec![("mlo_enable", mlo_val)]
     };
+    let mut zmesh_dels: Vec<&str> = Vec::new();
     if let Some((ssid, key, enc)) = kept_creds {
         if let Ok(text) = fs::read_to_string(resolve_path(ZMESH_CFG)) {
             if let Ok(doc) = UciDoc::parse_strict(&text) {
                 if let Some(g) = doc.section_by_name("global").filter(|s| s.stype == "zmesh") {
-                    zmesh_kvs.extend([
-                        ("ssid", ssid),
-                        ("passphrase", key),
-                        ("key", key),
-                        ("encryption", enc),
-                    ]);
-                    for (k5, v) in [
-                        ("ssid_5g", ssid),
-                        ("passphrase_5g", key),
-                        ("key_5g", key),
-                        ("encryption_5g", enc),
-                    ] {
-                        if g.get_entry(k5).is_some() {
-                            zmesh_kvs.push((k5, v));
+                    zmesh_kvs.extend([("ssid", ssid), ("encryption", enc)]);
+                    if enc == "owe" {
+                        zmesh_dels.extend(["passphrase", "key"]);
+                    } else {
+                        zmesh_kvs.extend([("passphrase", key), ("key", key)]);
+                    }
+                    if g.get_entry("ssid_5g").is_some() {
+                        zmesh_kvs.push(("ssid_5g", ssid));
+                    }
+                    if g.get_entry("encryption_5g").is_some() {
+                        zmesh_kvs.push(("encryption_5g", enc));
+                    }
+                    if enc == "owe" {
+                        for k5 in ["passphrase_5g", "key_5g"] {
+                            if g.get_entry(k5).is_some() {
+                                zmesh_dels.push(k5);
+                            }
+                        }
+                    } else {
+                        for (k5, v) in [("passphrase_5g", key), ("key_5g", key)] {
+                            if g.get_entry(k5).is_some() {
+                                zmesh_kvs.push((k5, v));
+                            }
                         }
                     }
                 }
             }
         }
     }
-    match build_side_edit(ZMESH_CFG, &zmesh_kvs, None) {
+    match build_side_edit(ZMESH_CFG, &zmesh_kvs, &zmesh_dels) {
         Ok(Some(edit)) => edits.push(edit),
         Ok(None) => {}
         Err(e) if disable_80211r => return Err(e),

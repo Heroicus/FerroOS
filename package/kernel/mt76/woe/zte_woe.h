@@ -9,7 +9,9 @@ struct mt7996_sta;
 struct mt7996_sta_link;
 struct ieee80211_vif;
 struct ieee80211_sta;
+struct napi_struct;
 struct rate_info;
+struct seq_file;
 
 #ifdef CONFIG_MT7996_ZTE_WOE
 
@@ -61,6 +63,23 @@ void mt7996_zte_woe_ser_enter(struct mt7996_dev *dev);
 void mt7996_zte_woe_ser_begin(struct mt7996_dev *dev);
 bool mt7996_zte_woe_ser_reset(struct mt7996_dev *dev);
 void mt7996_zte_woe_ser_resume(struct mt7996_dev *dev, bool recovered);
+
+bool mt7996_zte_woe_rx_use_emi(struct mt7996_dev *dev);
+bool mt7996_zte_woe_rx_enabled(struct mt7996_dev *dev);
+bool mt7996_zte_woe_rx_start(struct mt7996_dev *dev);
+int mt7996_zte_woe_rxdmad_c_poll(struct napi_struct *napi, int budget);
+void mt7996_zte_woe_rx_ser_drain(struct mt7996_dev *dev, bool force);
+void mt7996_zte_woe_rx_ser_part2(struct mt7996_dev *dev);
+void mt7996_zte_woe_rx_cleanup(struct mt7996_dev *dev);
+void mt7996_zte_woe_sta_ta_clear(struct mt7996_dev *dev,
+				 struct ieee80211_sta *sta);
+bool mt7996_zte_woe_sta_hw_active(struct mt7996_dev *dev, const u8 *mac,
+				  unsigned long max_age_jiffies);
+bool mt7996_zte_woe_sta_get_hw_stats(struct mt7996_dev *dev, const u8 *mac,
+				     u64 *rx_pkts, u64 *rx_bytes,
+				     u64 *tx_pkts, u64 *tx_bytes);
+void mt7996_zte_woe_rx_debugfs_show(struct mt7996_dev *dev,
+				    struct seq_file *s);
 
 #else
 
@@ -204,6 +223,76 @@ static inline void mt7996_zte_woe_ser_resume(struct mt7996_dev *dev,
 {
 	(void)dev;
 	(void)recovered;
+}
+static inline bool mt7996_zte_woe_rx_use_emi(struct mt7996_dev *dev)
+{
+	(void)dev;
+	return false;
+}
+static inline bool mt7996_zte_woe_rx_enabled(struct mt7996_dev *dev)
+{
+	(void)dev;
+	return false;
+}
+static inline bool mt7996_zte_woe_rx_start(struct mt7996_dev *dev)
+{
+	(void)dev;
+	return false;
+}
+static inline int mt7996_zte_woe_rxdmad_c_poll(struct napi_struct *napi,
+					       int budget)
+{
+	(void)napi;
+	(void)budget;
+	return 0;
+}
+static inline void mt7996_zte_woe_rx_ser_drain(struct mt7996_dev *dev,
+					       bool force)
+{
+	(void)dev;
+	(void)force;
+}
+static inline void mt7996_zte_woe_rx_ser_part2(struct mt7996_dev *dev)
+{
+	(void)dev;
+}
+static inline void mt7996_zte_woe_rx_cleanup(struct mt7996_dev *dev)
+{
+	(void)dev;
+}
+static inline void mt7996_zte_woe_sta_ta_clear(struct mt7996_dev *dev,
+					       struct ieee80211_sta *sta)
+{
+	(void)dev;
+	(void)sta;
+}
+static inline bool mt7996_zte_woe_sta_hw_active(struct mt7996_dev *dev,
+						const u8 *mac,
+						unsigned long max_age_jiffies)
+{
+	(void)dev;
+	(void)mac;
+	(void)max_age_jiffies;
+	return false;
+}
+static inline bool mt7996_zte_woe_sta_get_hw_stats(struct mt7996_dev *dev,
+						   const u8 *mac,
+						   u64 *rx_pkts, u64 *rx_bytes,
+						   u64 *tx_pkts, u64 *tx_bytes)
+{
+	(void)dev;
+	(void)mac;
+	(void)rx_pkts;
+	(void)rx_bytes;
+	(void)tx_pkts;
+	(void)tx_bytes;
+	return false;
+}
+static inline void mt7996_zte_woe_rx_debugfs_show(struct mt7996_dev *dev,
+						  struct seq_file *s)
+{
+	(void)dev;
+	(void)s;
 }
 
 #endif /* CONFIG_MT7996_ZTE_WOE */

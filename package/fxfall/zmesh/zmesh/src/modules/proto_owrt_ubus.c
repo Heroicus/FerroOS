@@ -769,6 +769,8 @@ static int open_nonblock_ubus_conn(const struct zmesh_node_cred *cred, bool *con
 
 static const char *akm_to_uci_encryption(uint8_t akm_mask, const char *passphrase)
 {
+	if ((akm_mask & ZMESH_AKM_OWE) != 0U)
+		return "owe";
 	if (!passphrase || !passphrase[0] || (akm_mask & ZMESH_AKM_OPEN) != 0U)
 		return "none";
 	if ((akm_mask & ZMESH_AKM_SAE_COMPAT) == ZMESH_AKM_SAE_COMPAT)
@@ -1130,32 +1132,36 @@ static bool build_ubus_http_req(struct owrt_peer *p,
 		if (step == OWRT_STEP_UCI_SET_5G && host->split_band) {
 			if (host->ssid_5g[0])
 				eff_ssid = host->ssid_5g;
-			if (host->passphrase_5g[0] || (host->akm_mask_5g & ZMESH_AKM_OPEN) != 0U)
+			if (host->passphrase_5g[0] ||
+			    (host->akm_mask_5g & (ZMESH_AKM_OPEN | ZMESH_AKM_OWE)) != 0U)
 				eff_pass = host->passphrase_5g;
 			if (host->akm_mask_5g != 0U)
 				eff_akm = host->akm_mask_5g;
-			/* An open 5G never gets the 2.4G passphrase */
-			if ((eff_akm & ZMESH_AKM_OPEN) != 0U)
+			/* An open/OWE 5G never gets the 2.4G passphrase */
+			if ((eff_akm & (ZMESH_AKM_OPEN | ZMESH_AKM_OWE)) != 0U)
 				eff_pass = "";
 		}
 		enc = akm_to_uci_encryption(eff_akm, eff_pass);
 		if (step == OWRT_STEP_UCI_SET_2G)
-			p->del_compat_2g = (strcmp(enc, "sae-compat") != 0);
+			p->del_compat_2g = true;
 		else
-			p->del_compat_5g = (strcmp(enc, "sae-compat") != 0);
+			p->del_compat_5g = true;
 		zmesh_json_escape(esec, sizeof(esec), sec);
 		zmesh_json_escape(essid, sizeof(essid), eff_ssid);
-		zmesh_json_escape(ekey, sizeof(ekey), eff_pass);
+		zmesh_json_escape(ekey, sizeof(ekey), strcmp(enc, "owe") == 0 ? "" : eff_pass);
 		if (strcmp(enc, "sae-compat") == 0) {
 			(void)snprintf(sec_ext, sizeof(sec_ext),
-				       ",\"ieee80211w\":\"0\",\"gcmp256\":\"1\",\"sae_ext_key\":\"1\"");
-		} else if (strcmp(enc, "sae") == 0) {
+				       ",\"ieee80211w\":\"0\"");
+		} else if (strcmp(enc, "sae") == 0 || strcmp(enc, "owe") == 0) {
 			(void)snprintf(sec_ext, sizeof(sec_ext),
 				       ",\"ieee80211w\":\"2\"");
+		} else if (strcmp(enc, "sae-mixed") == 0) {
+			(void)snprintf(sec_ext, sizeof(sec_ext),
+				       ",\"ieee80211w\":\"1\"");
 		}
 		if (p->ft_state_known) {
 			bool can_ft = p->ft_enabled && strcmp(enc, "none") != 0 &&
-				      strlen(eff_pass) >= 8U;
+				      strcmp(enc, "owe") != 0 && strlen(eff_pass) >= 8U;
 			bool is_sae = (strcmp(enc, "sae") == 0 || strcmp(enc, "sae-mixed") == 0 ||
 				       strcmp(enc, "sae-compat") == 0);
 			uint16_t mdid = p->ft_mdid ? p->ft_mdid : 0x5A4DU;
@@ -1199,11 +1205,21 @@ static bool build_ubus_http_req(struct owrt_peer *p,
 		char esec[64], opts[192];
 		size_t opos = 0U;
 
-		zmesh_host_band_cred(host, (step == OWRT_STEP_UCI_DEL_FT_2G) ? 0U : 1U,
-				     NULL, &b_key, &b_akm);
+		b_key = host->passphrase;
+		b_akm = host->akm_mask;
+		if (step == OWRT_STEP_UCI_DEL_FT_5G && host->split_band) {
+			if (host->passphrase_5g[0] ||
+			    (host->akm_mask_5g & (ZMESH_AKM_OPEN | ZMESH_AKM_OWE)) != 0U)
+				b_key = host->passphrase_5g;
+			if (host->akm_mask_5g != 0U)
+				b_akm = host->akm_mask_5g;
+			if ((b_akm & (ZMESH_AKM_OPEN | ZMESH_AKM_OWE)) != 0U)
+				b_key = "";
+		}
 		enc = akm_to_uci_encryption(b_akm, b_key);
 		need_del_ft = p->ft_state_known && !p->ft_enabled;
 		keep_psk_gen = p->ft_enabled && strcmp(enc, "none") != 0 &&
+			       strcmp(enc, "owe") != 0 &&
 			       strcmp(enc, "sae") != 0 && strcmp(enc, "sae-mixed") != 0 &&
 			       strcmp(enc, "sae-compat") != 0;
 		opts[0] = '\0';
@@ -1218,12 +1234,19 @@ static bool build_ubus_http_req(struct owrt_peer *p,
 					opos += (size_t)w;
 			}
 		}
-		if (strcmp(enc, "sae-compat") != 0) {
+		{
 			int w = snprintf(opts + opos, sizeof(opts) - opos,
 					 "%s\"gcmp256\",\"sae_ext_key\"", opos ? "," : "");
 			if (w > 0 && opos + (size_t)w < sizeof(opts))
 				opos += (size_t)w;
-			if (strcmp(enc, "sae") != 0) {
+			if (strcmp(enc, "owe") == 0 || strcmp(enc, "none") == 0) {
+				w = snprintf(opts + opos, sizeof(opts) - opos,
+					     "%s\"key\"", opos ? "," : "");
+				if (w > 0 && opos + (size_t)w < sizeof(opts))
+					opos += (size_t)w;
+			}
+			if (strcmp(enc, "sae-compat") != 0 && strcmp(enc, "sae") != 0 &&
+			    strcmp(enc, "sae-mixed") != 0 && strcmp(enc, "owe") != 0) {
 				w = snprintf(opts + opos, sizeof(opts) - opos,
 					     "%s\"ieee80211w\"", opos ? "," : "");
 				if (w > 0 && opos + (size_t)w < sizeof(opts))
