@@ -76,9 +76,23 @@ let hostapd = {
     remove_iface: (name) => push(events, "remove:" + name)
 };
 function phy_open(phy, radio) { return { phy, radio }; }
-function open() { return null; }
+let fake_files = {};
+function open(path) {
+    let lines = fake_files[path];
+    if (!lines) return null;
+    let idx = 0;
+    return {
+        read: () => idx < length(lines) ? lines[idx++] + "\\n" : null,
+        close: () => {}
+    };
+}
+function access() { return true; }
+function readfile() { return ""; }
+function is_equal(a, b) { return sprintf("%J", a) == sprintf("%J", b); }
+function phy_is_fullmac() { return false; }
 function wdev_remove(name) { push(events, "delete:" + name); }
 function wdev_set_radio_mask(name, mask) { push(events, "mask:" + mask); }
+function wdev_set_up() {}
 function init() {
 """ + src[src.index("let ubus = libubus.connect"):] + """
 }
@@ -122,6 +136,65 @@ api.mld_set.call({ args: { config: {} } });
 assert(events[-1] == "delete:shared");
 assert(index(events, "abort") >= 0 && index(events, "remove:phy0.1") > index(events, "abort"));
 assert(index(events, "remove:phy0.0") >= 0);
+
+// Non-first MLD BSS transitions must force iface_restart instead of hot-reload.
+let real_phy_open = phy_open;
+hostapd.data.ubus.defer = () => ({ abort: () => {} });
+hostapd.interfaces = { "phy0.1": { state: () => "ENABLED" } };
+hostapd.add_iface = () => 0;
+function conf_lines(bsses) {
+    let out = [ "driver=nl80211", "channel=36" ];
+    for (let i = 0; i < length(bsses); i++) {
+        let b = bsses[i];
+        push(out, (i == 0 ? "interface=" : "bss=") + b.ifname);
+        push(out, "bssid=" + b.bssid);
+        push(out, "ssid=" + (b.ssid ?? "S"));
+        if (b.mld_ap) push(out, "mld_ap=1");
+    }
+    return out;
+}
+function check_restart(old_bsses, new_bsses, expect_restart) {
+    events = [];
+    logs = [];
+    hostapd.data.pending_config = {};
+    hostapd.data.mld = {
+        "zte-mld0": {
+            ifname: "zte-mld0", macaddr: "02:aa:bb:cc:dd:00",
+            has_wdev: true, iface: { "phy0.0": true }
+        }
+    };
+    phy_open = (phy, radio) => ({
+        phy, radio, name: radio != null ? phy + "." + radio : phy,
+        macaddr_init: () => {}, macaddr_next: () => "02:aa:bb:cc:dd:99",
+        wdev_add: () => null
+    });
+    fake_files["/tmp/old.conf"] = conf_lines(old_bsses);
+    fake_files["/tmp/new.conf"] = conf_lines(new_bsses);
+    hostapd.data.config["phy0.1"] = null;
+    api.config_set.call({ args: { phy: "phy0", radio: 1, config: "/tmp/old.conf" } });
+    // Clear pending state so the next config_set attempts iface_reload_config.
+    hostapd.data.pending_config = {};
+    events = [];
+    logs = [];
+    api.config_set.call({ args: { phy: "phy0", radio: 1, config: "/tmp/new.conf" } });
+    let restarted = length(filter(logs, (l) => index(l, "Restart interface for phy phy0.1") >= 0)) > 0;
+    assert(restarted == expect_restart, sprintf("expected restart=%J got=%J logs=%J", expect_restart, restarted, logs));
+}
+let ap0 = { ifname: "phy0.1-ap0", bssid: "02:00:00:00:01:01", ssid: "Extra5G" };
+let ap1 = { ifname: "phy0.1-ap1", bssid: "02:00:00:00:01:02", ssid: "Main5G" };
+let mld1 = { ifname: "zte-mld0", bssid: "02:aa:bb:cc:dd:02", ssid: "MainMLO", mld_ap: 1 };
+let mld1_new_bssid = { ifname: "zte-mld0", bssid: "02:aa:bb:cc:dd:12", ssid: "MainMLO", mld_ap: 1 };
+// 1. Add MLD at BSS 1 -> must restart
+check_restart([ ap0 ], [ ap0, mld1 ], true);
+// 2. Remove MLD at BSS 1 -> must restart
+check_restart([ ap0, mld1 ], [ ap0 ], true);
+// 3. Toggle non-MLO BSS 1 -> MLD BSS 1 -> must restart
+check_restart([ ap0, ap1 ], [ ap0, mld1 ], true);
+// 4. Reorder MLD from BSS 1 to BSS 0 -> must restart
+check_restart([ ap0, mld1 ], [ mld1, ap0 ], true);
+// 5. Change BSSID of MLD at BSS 1 -> must restart
+check_restart([ ap0, mld1 ], [ ap0, mld1_new_bssid ], true);
+phy_open = real_phy_open;
 """
         subprocess.run([UCODE, "-e", prog], check=True)
 

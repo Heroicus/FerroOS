@@ -37,14 +37,14 @@ static bool zte_mld_partner_ps_gate;
 module_param(zte_mld_partner_ps_gate, bool, 0644);
 MODULE_PARM_DESC(zte_mld_partner_ps_gate,
 		 "Punt MLO direct TX to IDM whenever the partner link sleeps (default=0)");
-/* OEM MT7993 mode: never punt MLO unicast frames to CPU via IDM on PS
- * transitions; let MT7993 firmware SDO/RED handle per-link PS in hardware.
- * Set to 0 at runtime to re-enable IDM PS gating for A/B comparison.
+/* Optional OEM MT7993 bypass: skip IDM CPU punting on MLO PS transitions and
+ * rely on firmware SDO/RED per-link PS handling. Default off (0) to keep IDM
+ * PS gating active for MLO clients; set to 1 at runtime for A/B comparison.
  */
-static bool zte_mlo_ps_bypass = true;
+static bool zte_mlo_ps_bypass;
 module_param(zte_mlo_ps_bypass, bool, 0644);
 MODULE_PARM_DESC(zte_mlo_ps_bypass,
-		 "OEM mode: keep MLO unicast in HW WOE without IDM CPU punt on PS (default=1)");
+		 "Skip IDM CPU punt on MLO PS transitions (default=0)");
 MODULE_PARM_DESC(zte_woe_en,
 		 "Enable ZTE WOE at probe time (default=0)");
 

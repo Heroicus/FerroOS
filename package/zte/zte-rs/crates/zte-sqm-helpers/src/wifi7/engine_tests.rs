@@ -2026,3 +2026,115 @@ fn genuine_safety_invariants_still_block_open_bad_creds_and_hardware_mismatch() 
     ctx.prepare();
     assert!(!ctx.state.can_enable && !ctx.state.supported);
 }
+
+#[test]
+fn mlo_candidate_places_zte_wifi7_mlo_before_preserved_sibling_aps() {
+    let _lock = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let env = TestEnvGuard::new("zte-wifi7-mlo-bss0.");
+    env.install_mock_bins();
+
+    // Preserved 5G sibling AP (`guest_5g`) and 2.4G sibling AP (`iot_2g`) appear in UCI
+    // BEFORE the merged primary APs (and even interleaved with wifi-device).
+    let cfg = "\
+config wifi-device 'radio0'
+\toption type 'mac80211'
+\toption path 'test/phy'
+\toption band '2g'
+\toption radio '0'
+\toption htmode 'EHT20'
+\toption channel '6'
+
+config wifi-iface 'iot_2g'
+\toption device 'radio0'
+\toption mode 'ap'
+\toption network 'lan'
+\toption zte_role 'iot'
+\toption ssid 'IoT_2G'
+\toption key '12345678'
+\toption encryption 'psk2'
+\toption disabled '0'
+
+config wifi-device 'radio1'
+\toption type 'mac80211'
+\toption path 'test/phy'
+\toption band '5g'
+\toption radio '1'
+\toption htmode 'EHT160'
+\toption channel '36'
+
+config wifi-iface 'guest_5g'
+\toption device 'radio1'
+\toption mode 'ap'
+\toption network 'lan'
+\toption zte_role 'extra'
+\toption ssid 'E70777_5G'
+\toption key '12345678'
+\toption encryption 'sae-mixed'
+\toption ieee80211r '1'
+\toption disabled '0'
+
+config wifi-iface 'default_radio0'
+\toption device 'radio0'
+\toption mode 'ap'
+\toption network 'lan'
+\toption ssid 'MainHome'
+\toption key '12345678'
+\toption encryption 'sae-mixed'
+\toption disabled '0'
+
+config wifi-iface 'default_radio1'
+\toption device 'radio1'
+\toption mode 'ap'
+\toption network 'lan'
+\toption macaddr '02:00:00:00:00:4d'
+\toption ssid 'MainHome'
+\toption key '12345678'
+\toption encryption 'sae-mixed'
+\toption disabled '0'
+";
+    env.write("etc/config/wireless", cfg, false);
+
+    let mut ctx = Wifi7Context::new();
+    ctx.prepare();
+    assert!(ctx.state.supported && ctx.state.can_enable, "{}", ctx.state.reason);
+    ctx.original_bytes = ctx.plan.snapshot_bytes.clone();
+    assert!(ctx.make_candidate(1), "{}", ctx.failure);
+
+    let cand = UciDoc::parse_strict(std::str::from_utf8(&ctx.candidate_bytes).unwrap()).unwrap();
+    let order: Vec<(&str, Option<&str>)> = cand
+        .sections
+        .iter()
+        .map(|s| (s.stype.as_str(), s.name.as_deref()))
+        .collect();
+    assert_eq!(
+        order,
+        vec![
+            ("wifi-device", Some("radio0")),
+            ("wifi-device", Some("radio1")),
+            ("wifi-iface", Some(SECTION)),
+            ("wifi-iface", Some("iot_2g")),
+            ("wifi-iface", Some("guest_5g")),
+        ],
+        "zte_wifi7_mlo must sit immediately after wifi-device sections and before all preserved wifi-iface sections"
+    );
+
+    // Preserved 5G sibling AP keeps its SSID and has 802.11r scrubbed.
+    let guest_5g = cand.section_by_name("guest_5g").unwrap();
+    assert_eq!(guest_5g.get_option("ssid"), Some("E70777_5G"));
+    assert_eq!(guest_5g.get_option("ieee80211r"), Some("0"));
+
+    // Both snapshot restore and split restore continue to work cleanly.
+    env.write("etc/config/wireless", std::str::from_utf8(&ctx.candidate_bytes).unwrap(), false);
+    let mut ctx_split = Wifi7Context::new();
+    ctx_split.prepare_with_options(&ApplyOptions {
+        keep_current_creds: true,
+        ..ApplyOptions::default()
+    });
+    assert!(ctx_split.state.can_disable, "{}", ctx_split.state.reason);
+    assert!(ctx_split.make_candidate(0), "{}", ctx_split.failure);
+    let restored =
+        UciDoc::parse_strict(std::str::from_utf8(&ctx_split.candidate_bytes).unwrap()).unwrap();
+    assert!(restored.section_by_name(SECTION).is_none());
+    assert!(restored.section_by_name("guest_5g").is_some());
+    assert!(restored.section_by_name("iot_2g").is_some());
+}

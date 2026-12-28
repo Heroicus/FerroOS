@@ -551,11 +551,23 @@ function iface_reload_config(name, phydev, config, old_config)
 	if (!old_config.bss || !old_config.bss[0])
 		return false;
 
-	// Never rename the shared MLD netdev into an ordinary BSS or vice versa.
-	let first = config.bss[0], old_first = old_config.bss[0];
-	if ((first.mld_ap || old_first.mld_ap) &&
-	    (first.mld_ap != old_first.mld_ap || first.ifname != old_first.ifname))
-		return false;
+	// Never hot-reload across any MLD BSS addition, removal, reordering,
+	// mld_ap toggle, or ifname/bssid/mld_bssid change; force a clean restart.
+	let max_bss = length(config.bss) > length(old_config.bss)
+		? length(config.bss)
+		: length(old_config.bss);
+	for (let i = 0; i < max_bss; i++) {
+		let cur = config.bss[i];
+		let prev = old_config.bss[i];
+		if (!cur?.mld_ap && !prev?.mld_ap)
+			continue;
+		if (!cur || !prev ||
+		    cur.mld_ap != prev.mld_ap ||
+		    cur.ifname != prev.ifname ||
+		    cur.bssid != prev.bssid ||
+		    cur.mld_bssid != prev.mld_bssid)
+			return false;
+	}
 
 	let iface = hostapd.interfaces[name];
 	let iface_name = old_config.bss[0].ifname;

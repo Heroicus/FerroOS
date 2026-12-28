@@ -22,7 +22,7 @@ Subject: [PATCH] AP: prefer a ready 5 GHz MLD partner on first discovery only
 +# Bias discovery towards an active 5 GHz partner. On a 2.4 GHz MLD BSS,
 +# skip one strong broadcast probe (wildcard or matching SSID) per EHT
 +# source, then admit retries until 120 seconds of inactivity.
-+#mlo_prefer_5ghz=1
++#mlo_prefer_5ghz=0
 +
  # AP MLD MAC address
  # The configured address will be set as the interface hardware address and used
@@ -33,7 +33,7 @@ Subject: [PATCH] AP: prefer a ready 5 GHz MLD partner on first discovery only
  
  #ifdef CONFIG_IEEE80211BE
  	bss->mld_link_id = -1;
-+	bss->mlo_prefer_5ghz = true;
++	bss->mlo_prefer_5ghz = false;
  #endif
  }
  

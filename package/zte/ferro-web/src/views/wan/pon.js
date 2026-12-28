@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
-// FerroOS 6.1.3 Optical PON Telemetry, Registration & Flat Configuration Console (Zero Folded Details)
+// FerroOS 6.1.4 Optical PON Telemetry, Registration & Flat Configuration Console (Zero Folded Details)
 
 import { createCircuitPanel } from '../../lib/workbench.js';
 import {

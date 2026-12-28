@@ -214,9 +214,10 @@ __uc_hostapd_bss_stop(struct hostapd_data *hapd)
 	hostapd_bss_link_deinit(hapd);
 
 #ifdef CONFIG_IEEE80211BE
+	/* Non-first MLD BSSes remove their link inside hostapd_free_hapd_data(). */
 	if (hapd == iface->bss[0] && hapd->conf->mld_ap)
-	        hostapd_if_link_remove(hapd, WPA_IF_AP_BSS, hapd->conf->iface,
-                       hapd->mld_link_id);
+		hostapd_if_link_remove(hapd, WPA_IF_AP_BSS, hapd->conf->iface,
+				       hapd->mld_link_id);
 #endif
 
 	hostapd_free_hapd_data(hapd);
@@ -360,9 +361,17 @@ uc_hostapd_bss_delete(uc_vm_t *vm, size_t nargs)
 
 	iface->num_bss--;
 
-	iface->bss[0]->interface_added = 0;
+#ifdef CONFIG_IEEE80211BE
+	if (!iface->bss[0]->conf->mld_ap)
+#endif
+		iface->bss[0]->interface_added = 0;
 	hostapd_drv_set_first_bss(iface->bss[0]);
-	hapd->interface_added = 1;
+#ifdef CONFIG_IEEE80211BE
+	if (hapd->conf->mld_ap)
+		hapd->interface_added = 0;
+	else
+#endif
+		hapd->interface_added = 1;
 
 	hostapd_drv_stop_ap(hapd);
 	hostapd_bss_deinit(hapd);
@@ -513,9 +522,15 @@ uc_hostapd_iface_set_bss_order(uc_vm_t *vm, size_t nargs)
 		new_conf[i] = bss->conf;
 	}
 
-	new_bss[0]->interface_added = 0;
+#ifdef CONFIG_IEEE80211BE
+	if (!new_bss[0]->conf->mld_ap)
+#endif
+		new_bss[0]->interface_added = 0;
 	for (size_t i = 1; i < iface->num_bss; i++)
-		new_bss[i]->interface_added = 1;
+#ifdef CONFIG_IEEE80211BE
+		if (!new_bss[i]->conf->mld_ap)
+#endif
+			new_bss[i]->interface_added = 1;
 
 	free(iface->bss);
 	iface->bss = new_bss;

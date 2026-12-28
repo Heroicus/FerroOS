@@ -794,7 +794,8 @@ def run_dispatch(case):
 
 class PowerDispatchTests(unittest.TestCase):
     def test_oem_mlo_ps_bypass_default(self):
-        self.assertIn('static bool zte_mlo_ps_bypass = true;', SRC)
+        self.assertIn('static bool zte_mlo_ps_bypass;', SRC)
+        self.assertNotIn('static bool zte_mlo_ps_bypass = true;', SRC)
         run_dispatch("#define USE_TCF 1\n" + MLO.split("int main(void)", 1)[0] + DIRECT_STATUS + r"""
 int main(void) {
     u8 id;

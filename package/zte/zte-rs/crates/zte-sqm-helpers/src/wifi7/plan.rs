@@ -10,7 +10,7 @@ use crate::common::{
     command_exists, create_temp_dir, fs_sync, list_dir_prefixed, resolve_path, run_cmd_timeout,
     set_mode, sha256_hex, write_file_mode,
 };
-use crate::uci_compat::{uci_quote, UciDoc, UciEntry, UciOrderedSection, UciValue};
+use crate::uci_compat::{UciDoc, UciEntry, UciOrderedSection, UciValue};
 use crate::wifi7::parsers::{
     allocate_addresses_from_seed, delete_uci_global_option, extract_macs_into,
     format_sha256_manifest, has_control_bytes, is_excluded_primary_name, is_ft_option,
@@ -719,8 +719,11 @@ impl Wifi7Context {
             }
             self.aps_bytes = aps_str.into_bytes();
 
-            // Build candidate document removing the 2 primary AP sections and appending zte_wifi7_mlo.
-            let mut remaining = UciDoc::default();
+            // Build candidate document removing the 2 primary AP sections and placing
+            // zte_wifi7_mlo right after wifi-device sections (before any preserved wifi-iface)
+            // so zte-mld0 is always BSS 0 on both radio0 and radio1.
+            let mut device_sections = Vec::new();
+            let mut other_sections = Vec::new();
             for (idx, sec) in self.plan.snapshot_doc.sections.iter().enumerate() {
                 if idx == low_idx || idx == src_idx {
                     continue;
@@ -754,20 +757,20 @@ impl Wifi7Context {
                             set_section_option(&mut sec, "channel", pinned);
                         }
                     }
-                } else if sec.stype == "wifi-iface" {
-                    // Always auto-scrub 802.11r & FT options on sibling APs while MLO is active
-                    // (original config is preserved atomically in BACKUP_DIR/original).
-                    let has_11r = is_uci_bool_enabled(sec.get_option("ieee80211r"))
-                        || sec.option_keys().any(is_ft_option);
-                    if has_11r {
-                        scrub_ft_options(&mut sec);
+                    device_sections.push(sec);
+                } else {
+                    if sec.stype == "wifi-iface" {
+                        // Always auto-scrub 802.11r & FT options on sibling APs while MLO is active
+                        // (original config is preserved atomically in BACKUP_DIR/original).
+                        let has_11r = is_uci_bool_enabled(sec.get_option("ieee80211r"))
+                            || sec.option_keys().any(is_ft_option);
+                        if has_11r {
+                            scrub_ft_options(&mut sec);
+                        }
                     }
+                    other_sections.push(sec);
                 }
-                remaining.sections.push(sec);
             }
-            let mut cand = remaining.export_all();
-            let quoted_ssid = uci_quote(&orig_ssid);
-            let quoted_key = uci_quote(&orig_key);
 
             let target_enc = if self.plan.target_encryption == "sae-compat" {
                 "sae-compat"
@@ -778,36 +781,60 @@ impl Wifi7Context {
             // while OpenWrt `ap.uc` enforces rsn_override_mfp=2 / rsn_override_mfp_2=2 for WPA3/MLO.
             let target_11w = if target_enc == "sae-compat" { "0" } else { "2" };
 
-            cand.push_str(&format!(
-                "\nconfig wifi-iface '{SECTION}'\n\
-                 \toption zte_owner '{OWNER}'\n\
-                 \toption ifname '{IFNAME}'\n\
-                 \tlist device '{}'\n\
-                 \tlist device '{}'\n\
-                 \toption macaddr '{mld_addr}'\n\
-                 \tlist radio_macaddr '{low_addr}'\n\
-                 \tlist radio_macaddr '{high_addr}'\n\
-                 \toption mode 'ap'\n\
-                 \toption network 'lan'\n\
-                 \toption mlo '1'\n\
-                 \toption ssid {quoted_ssid}\n\
-                 \toption encryption '{target_enc}'\n\
-                 \toption key {quoted_key}\n\
-                 \toption ieee80211w '{target_11w}'\n\
-                 \toption ieee80211r '0'\n\
-                 \toption gcmp256 '1'\n\
-                 \toption sae_ext_key '1'\n\
-                 \toption disabled '0'\n",
-                self.plan.low_dev, self.plan.high_dev
-            ));
+            let opt_entry = |k: &str, v: &str| UciEntry {
+                key: k.to_string(),
+                value: UciValue::Option(v.to_string()),
+            };
+            let mut mlo_entries = vec![
+                opt_entry("zte_owner", OWNER),
+                opt_entry("ifname", IFNAME),
+                UciEntry {
+                    key: "device".to_string(),
+                    value: UciValue::List(vec![
+                        self.plan.low_dev.clone(),
+                        self.plan.high_dev.clone(),
+                    ]),
+                },
+                opt_entry("macaddr", &mld_addr),
+                UciEntry {
+                    key: "radio_macaddr".to_string(),
+                    value: UciValue::List(vec![low_addr.clone(), high_addr.clone()]),
+                },
+                opt_entry("mode", "ap"),
+                opt_entry("network", "lan"),
+                opt_entry("mlo", "1"),
+                opt_entry("ssid", &orig_ssid),
+                opt_entry("encryption", target_enc),
+                opt_entry("key", &orig_key),
+                opt_entry("ieee80211w", target_11w),
+                opt_entry("ieee80211r", "0"),
+                opt_entry("gcmp256", "1"),
+                opt_entry("sae_ext_key", "1"),
+                opt_entry("disabled", "0"),
+            ];
             for (opt, val) in &self.plan.copy_opts {
-                cand.push_str(&format!("\toption {opt} {}\n", uci_quote(val)));
+                mlo_entries.push(opt_entry(opt, val));
             }
             for (opt, items) in &self.plan.copy_lists {
-                for item in items {
-                    cand.push_str(&format!("\tlist {opt} {}\n", uci_quote(item)));
+                if !items.is_empty() {
+                    mlo_entries.push(UciEntry {
+                        key: opt.clone(),
+                        value: UciValue::List(items.clone()),
+                    });
                 }
             }
+            let mlo_section = UciOrderedSection {
+                stype: "wifi-iface".to_string(),
+                name: Some(SECTION.to_string()),
+                anon_id: String::new(),
+                entries: mlo_entries,
+            };
+
+            let mut remaining = UciDoc::default();
+            remaining.sections.extend(device_sections);
+            remaining.sections.push(mlo_section);
+            remaining.sections.extend(other_sections);
+            let cand = remaining.export_all();
 
             // Round-trip verify candidate UCI syntax, MLO critical fields, and preserved APs.
             let Ok(parsed_cand) = UciDoc::parse_strict(&cand) else {
@@ -816,6 +843,14 @@ impl Wifi7Context {
             let Some(mlo_sec) = parsed_cand.section_by_name(SECTION) else {
                 return false;
             };
+            if parsed_cand
+                .sections_by_type("wifi-iface")
+                .next()
+                .and_then(|s| s.name.as_deref())
+                != Some(SECTION)
+            {
+                return false;
+            }
             let expected_devs = format!("{} {}", self.plan.low_dev, self.plan.high_dev);
             let expected_rmacs = format!("{low_addr} {high_addr}");
             if mlo_sec.get_str_joined("device").as_deref() != Some(expected_devs.as_str())

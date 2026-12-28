@@ -6,40 +6,50 @@ OEM G100S mt7993.ko/mtk_pci.ko/mt_wifi.ko:
 - Add writable 0644 module parameter zte_hwrro (default true), setting
   hwrro_mode=MT76_HWRRO_V3_1 and rx_token_size=35872 (OEM 0..0x8c1f) on
   is_mt7990() before mt7996_dma_init().
-- dma.c: use READ_ONCE(dmad->data3) + dma_rmb() on ARM64 RXDMAD_C
-  dequeue; add WRITE_ONCE() + dma_wmb() after EMI cpu_idx stores; skip
-  mt76_put_page_pool_buf() for all mt76_queue_is_wed_rro() queues in
-  mt76_dma_rx_cleanup() to avoid 3,070x page_pool double-free with
-  mt7996_rx_token_put() on SER and module unload.
+- dma.c & dma.h: use READ_ONCE(dmad->data3) + dma_rmb() on ARM64 RXDMAD_C
+  dequeue; add WRITE_ONCE() + dma_wmb() after EMI cpu_idx stores; drop
+  RXDMAD_C frames with MT_DMA_CTL_PN_CHK_FAIL (data1 BIT(13)) or
+  ind_reason == 13 (MT_DMA_WED_IND_REASON_PN_CHK_FAIL) matching OEM
+  mtk_pci.ko; skip mt76_put_page_pool_buf() for all mt76_queue_is_wed_rro()
+  queues in mt76_dma_rx_cleanup() to avoid 3,070x page_pool double-free
+  with mt7996_rx_token_put() on SER and module unload.
 - mac80211.c: bypass redundant SW mt76_rx_aggr_reorder() on
-  MT_RXQ_RRO_RXDMAD_C and mark RX_FLAG_DUP_VALIDATED on aggregated frames.
+  MT_RXQ_RRO_RXDMAD_C and mark RX_FLAG_DUP_VALIDATED only when the peer's
+  def_wcid has an active BA session on the frame's TID (avoiding dup-check
+  bypass on non-BA unicast QoS Data / EAPOL).
 - mt7996/dma.c & regs.h: guard MT_RXQ_MSDU_PAGE_BAND0..2 prefetch with
   HWRRO_V3 (prevents clobbering RX0 MCU_WM at 0xd4680); omit
   MT_WFDMA0_GLO_CFG_OMIT_RX_INFO_PFET2 (BIT(21)) on is_mt7990() matching
   OEM mt7993.ko; use direct MMIO 0xa658 (no MT_QFLAG_EMI_EN) for
   standalone MT7993 Host RXDMAD_C; allocate MT_RXQ_RRO_BAND1 for
   is_mt7990(); align WFDMA0 GLO_CFG2 (0xd425c clear BIT(7)), RST_DRX_PTR
-  (0xd4280 = ~0), and PAUSE_RX_Q_RRO_TH (0xd427c = 0x03300020); re-init
+  (0xd4280 = ~0), and PAUSE_RX_Q_RRO_TH (0xd427c = 0x03300020); fix
+  MT_RRO_3_1_GLOBAL_CONFIG_INTERLEAVE_EN to BIT(1) matching OEM; re-init
   RRO HW in mt7996_dma_reset() and include MT_INT_RRO_RX_DONE in
   mt7996_dma_start() for SER recovery.
-- mt7996/init.c: pass UNI_RRO_SET_TXFREE_PATH=0 on !mt7996_has_wa()
-  (fixes UNI_CMD_RRO tag=5 val=1 failed: -1073741823 on MT7993) and send
-  UNI_CMD_RRO in OEM hwifi_init_hw_ring_setting() order; program
+- mt7996/init.c: skip UNI_RRO_SET_TXFREE_PATH when !mt7996_has_wa()
+  (MT7993 FW defaults to MAC=0 and rejects val=1 with -1073741823) and
+  send UNI_CMD_RRO in OEM hwifi_init_hw_ring_setting() order; program
   0xa6f0/0xa6f4 before enabling EMI bits on non-MT7990 paths and use
   direct MMIO 0xa604=0x40 (clearing EMI & INTERLEAVE_EN) on is_mt7990();
   skip unused 8 MiB addr_elem/session/EMI DMA allocations in V3_1 and
   guard mt7996_wed_rro_work(); quiesce WOE before mt7996_mcu_exit() so
   MT7993 remains in DRIVER_OWN while WOE drains on rmmod, and move
   mt7996_wed_rro_free() strictly after mt7996_dma_cleanup().
-- mt7996/mcu.c: match exact OEM UNI_CMD_RRO (0x57) wire TLV lengths
-  (len=8 / 12B total for Tags 2/4/5/6; len=12 / 16B total for Tag 7)
-  and warn on non-zero return codes.
+- mt7996/mcu.c & mcu.h: match exact OEM UNI_CMD_RRO (0x57) wire TLV
+  lengths (len=8 / 12B total for Tags 2/4/5/6; len=12 / 16B total for
+  Tag 7) and warn on non-zero return codes; fix
+  struct mt7996_mcu_wed_rro_ba_delete_event to exact 12 bytes matching
+  OEM uni_event_rro_del_chk() (tag/len/session_id/mld_id/tid/rsv[3]) and
+  parse MCU_UNI_EVENT_WED_RRO TLV-by-TLV advancing by le16_to_cpu(hdr->len)
+  with def_wcid lookup on UNI_WED_RRO_BA_SESSION_STATUS (continuing on
+  missing entries or non-zero status instead of breaking batched TLVs).
 - mt7996/mac.c: restore RRO 3.1 HW registers, RXDMAD_C ring, and
   MT_INT_RRO_RX_DONE after firmware reload in mt7996_mac_restart().
 
 ---
 diff --git a/dma.c b/dma.c
-index 13fe2a7..08571f3 100644
+index 13fe2a7..44ed76e 100644
 --- a/dma.c
 +++ b/dma.c
 @@ -195,6 +195,11 @@ mt76_dma_read_dma_idx(struct mt76_queue *q, int fallback)
@@ -86,7 +96,18 @@ index 13fe2a7..08571f3 100644
  }
  
  static void
-@@ -619,9 +628,10 @@ mt76_dma_dequeue(struct mt76_dev *dev, struct mt76_queue *q, bool flush,
+@@ -508,7 +517,9 @@ mt76_dma_get_rxdmad_c_buf(struct mt76_dev *dev, struct mt76_queue *q,
+ 	buf = t->ptr;
+ 	ind_reason = FIELD_GET(RRO_RXDMAD_DATA2_IND_REASON_MASK, data2);
+ 	if (ind_reason == MT_DMA_WED_IND_REASON_REPEAT ||
+-	    ind_reason == MT_DMA_WED_IND_REASON_OLDPKT) {
++	    ind_reason == MT_DMA_WED_IND_REASON_OLDPKT ||
++	    ind_reason == MT_DMA_WED_IND_REASON_PN_CHK_FAIL ||
++	    (data1 & MT_DMA_CTL_PN_CHK_FAIL)) {
+ 		mt76_put_page_pool_buf(buf, false);
+ 		buf = ERR_PTR(-EAGAIN);
+ 	}
+@@ -619,9 +630,10 @@ mt76_dma_dequeue(struct mt76_dev *dev, struct mt76_queue *q, bool flush,
  
  		dmad = q->entry[idx].buf;
  		magic_cnt = FIELD_GET(RRO_RXDMAD_DATA3_MAGIC_CNT_MASK,
@@ -98,7 +119,7 @@ index 13fe2a7..08571f3 100644
  
  		if (q->tail == q->ndesc - 1)
  			q->magic_cnt = (q->magic_cnt + 1) % MT_DMA_MAGIC_CNT;
-@@ -949,8 +959,7 @@ mt76_dma_rx_cleanup(struct mt76_dev *dev, struct mt76_queue *q)
+@@ -949,8 +961,7 @@ mt76_dma_rx_cleanup(struct mt76_dev *dev, struct mt76_queue *q)
  		    mt76_queue_is_wed_rro(q))
  			continue;
  
@@ -108,11 +129,23 @@ index 13fe2a7..08571f3 100644
  			mt76_put_page_pool_buf(buf, false);
  	} while (1);
  
+diff --git a/dma.h b/dma.h
+index a2cf82c..c1dc3e5 100644
+--- a/dma.h
++++ b/dma.h
+@@ -161,6 +161,7 @@ enum mt76_dma_wed_ind_reason {
+ 	MT_DMA_WED_IND_REASON_NORMAL,
+ 	MT_DMA_WED_IND_REASON_REPEAT,
+ 	MT_DMA_WED_IND_REASON_OLDPKT,
++	MT_DMA_WED_IND_REASON_PN_CHK_FAIL = 13,
+ };
+ 
+ int mt76_dma_rx_poll(struct napi_struct *napi, int budget);
 diff --git a/mac80211.c b/mac80211.c
-index d16f807..ccd8b2b 100644
+index d16f807..aaefd01 100644
 --- a/mac80211.c
 +++ b/mac80211.c
-@@ -1574,10 +1574,18 @@ void mt76_rx_poll_complete(struct mt76_dev *dev, enum mt76_rxq_id q,
+@@ -1574,10 +1574,29 @@ void mt76_rx_poll_complete(struct mt76_dev *dev, enum mt76_rxq_id q,
  	while ((skb = __skb_dequeue(&dev->rx_skb[q])) != NULL) {
  		mt76_check_sta(dev, skb);
  		if (mtk_wed_device_active(&dev->mmio.wed) ||
@@ -123,9 +156,20 @@ index d16f807..ccd8b2b 100644
 +		} else if (q == MT_RXQ_RRO_RXDMAD_C) {
 +			struct mt76_rx_status *status =
 +				(struct mt76_rx_status *)skb->cb;
++			struct mt76_wcid *wcid = status->wcid;
 +
-+			if (status->aggr)
-+				status->flag |= RX_FLAG_DUP_VALIDATED;
++			if (status->aggr && wcid && wcid_to_sta(wcid)) {
++				u8 ackp = status->qos_ctl &
++					  IEEE80211_QOS_CTL_ACK_POLICY_MASK;
++				u8 tidno = status->qos_ctl &
++					   IEEE80211_QOS_CTL_TID_MASK;
++
++				if (wcid->def_wcid)
++					wcid = wcid->def_wcid;
++				if (ackp != IEEE80211_QOS_CTL_ACK_POLICY_NOACK &&
++				    rcu_dereference(wcid->aggr[tidno]))
++					status->flag |= RX_FLAG_DUP_VALIDATED;
++			}
 +			__skb_queue_tail(&frames, skb);
 +		} else {
  			mt76_rx_aggr_reorder(skb, &frames);
@@ -473,10 +517,123 @@ index 75e67f8..c93ddea 100644
  
  	if (mtk_wed_device_active(&dev->mt76.mmio.wed_hif2)) {
 diff --git a/mt7996/mcu.c b/mt7996/mcu.c
-index 39b76b8..74f1eb5 100644
+index 39b76b8..cdcd840 100644
 --- a/mt7996/mcu.c
 +++ b/mt7996/mcu.c
-@@ -6024,29 +6024,43 @@ int mt7996_mcu_set_rro(struct mt7996_dev *dev, u16 tag, u16 val)
+@@ -971,47 +971,69 @@ mt7996_mcu_rx_unsolicited_event(struct mt7996_dev *dev, struct sk_buff *skb)
+ static void
+ mt7996_mcu_wed_rro_event(struct mt7996_dev *dev, struct sk_buff *skb)
+ {
+-	struct mt7996_mcu_wed_rro_event *event = (void *)skb->data;
+-
+ 	if (!mt7996_has_hwrro(dev))
+ 		return;
+ 
++	if (skb->len < sizeof(struct mt7996_mcu_rxd) + 4)
++		return;
++
+ 	skb_pull(skb, sizeof(struct mt7996_mcu_rxd) + 4);
+ 
+-	switch (le16_to_cpu(event->tag)) {
+-	case UNI_WED_RRO_BA_SESSION_STATUS: {
+-		struct mt7996_mcu_wed_rro_ba_event *e;
++	while (skb->len >= sizeof(struct tlv)) {
++		struct tlv *hdr = (struct tlv *)skb->data;
++		u16 tag = le16_to_cpu(hdr->tag);
++		u16 len = le16_to_cpu(hdr->len);
++
++		if (len < sizeof(*hdr) || len > skb->len)
++			break;
+ 
+-		while (skb->len >= sizeof(*e)) {
++		switch (tag) {
++		case UNI_WED_RRO_BA_SESSION_STATUS: {
++			struct mt7996_mcu_wed_rro_ba_event *e =
++				(void *)skb->data;
+ 			struct mt76_rx_tid *tid;
+ 			struct mt76_wcid *wcid;
++			u32 status;
+ 			u16 idx;
+ 
+-			e = (void *)skb->data;
+-			idx = le16_to_cpu(e->wlan_id);
+-			wcid = mt76_wcid_ptr(dev, idx);
+-			if (!wcid || !wcid->sta)
+-				break;
+-
+-			if (e->tid >= ARRAY_SIZE(wcid->aggr))
++			BUILD_BUG_ON(sizeof(*e) != 16);
++			if (len < sizeof(*e))
+ 				break;
+ 
+-			tid = rcu_dereference(wcid->aggr[e->tid]);
+-			if (!tid)
++			idx = le16_to_cpu(e->wlan_id);
++			status = le32_to_cpu(e->status);
++			if (status) {
++				if (status > 2)
++					dev_warn_ratelimited(dev->mt76.dev,
++						"RRO BA status=%u wcid=%u tid=%u seid=%u\n",
++						status, idx, e->tid,
++						le16_to_cpu(e->id));
+ 				break;
++			}
+ 
+-			tid->id = le16_to_cpu(e->id);
+-			skb_pull(skb, sizeof(*e));
++			rcu_read_lock();
++			wcid = mt76_wcid_ptr(dev, idx);
++			if (wcid && wcid->sta) {
++				if (wcid->def_wcid)
++					wcid = wcid->def_wcid;
++				if (e->tid < ARRAY_SIZE(wcid->aggr)) {
++					tid = rcu_dereference(wcid->aggr[e->tid]);
++					if (tid)
++						tid->id = le16_to_cpu(e->id);
++				}
++			}
++			rcu_read_unlock();
++			break;
+ 		}
+-		break;
+-	}
+-	case UNI_WED_RRO_BA_SESSION_DELETE: {
+-		struct mt7996_mcu_wed_rro_ba_delete_event *e;
+-
+-		while (skb->len >= sizeof(*e)) {
++		case UNI_WED_RRO_BA_SESSION_DELETE: {
++			struct mt7996_mcu_wed_rro_ba_delete_event *e =
++				(void *)skb->data;
+ 			struct mt7996_wed_rro_session_id *session;
+ 
+-			e = (void *)skb->data;
++			BUILD_BUG_ON(sizeof(*e) != 12);
++			if (len < sizeof(*e))
++				break;
++
+ 			session = kzalloc(sizeof(*session), GFP_ATOMIC);
+ 			if (!session)
+ 				break;
+@@ -1023,12 +1044,13 @@ mt7996_mcu_wed_rro_event(struct mt7996_dev *dev, struct sk_buff *skb)
+ 			spin_unlock_bh(&dev->wed_rro.lock);
+ 
+ 			ieee80211_queue_work(mt76_hw(dev), &dev->wed_rro.work);
+-			skb_pull(skb, sizeof(*e));
++			break;
+ 		}
+-		break;
+-	}
+-	default:
+-		break;
++		default:
++			break;
++		}
++
++		skb_pull(skb, len);
+ 	}
+ }
+ 
+@@ -6024,29 +6046,43 @@ int mt7996_mcu_set_rro(struct mt7996_dev *dev, u16 tag, u16 val)
  		};
  	} __packed req = {
  		.tag = cpu_to_le16(tag),
@@ -523,7 +680,7 @@ index 39b76b8..74f1eb5 100644
  }
  
  int mt7996_mcu_get_all_sta_info(struct mt7996_phy *phy, u16 tag)
-@@ -6074,13 +6088,14 @@ int mt7996_mcu_wed_rro_reset_sessions(struct mt7996_dev *dev, u16 id)
+@@ -6074,13 +6110,14 @@ int mt7996_mcu_wed_rro_reset_sessions(struct mt7996_dev *dev, u16 id)
  		__le16 tag;
  		__le16 len;
  		__le16 session_id;
@@ -539,6 +696,21 @@ index 39b76b8..74f1eb5 100644
  	return mt76_mcu_send_msg(&dev->mt76, MCU_WM_UNI_CMD(RRO), &req,
  				 sizeof(req), true);
  }
+diff --git a/mt7996/mcu.h b/mt7996/mcu.h
+index 883e793..00cbdf3 100644
+--- a/mt7996/mcu.h
++++ b/mt7996/mcu.h
+@@ -284,7 +284,9 @@ struct mt7996_mcu_wed_rro_ba_delete_event {
+ 	__le16 len;
+ 
+ 	__le16 session_id;
+-	u8 __rsv2[2];
++	__le16 mld_id;
++	u8 tid;
++	u8 __rsv2[3];
+ } __packed;
+ 
+ enum  {
 diff --git a/mt7996/mt7996.h b/mt7996/mt7996.h
 index 8b0526b..25ca6c7 100644
 --- a/mt7996/mt7996.h
@@ -552,9 +724,18 @@ index 8b0526b..25ca6c7 100644
  #define MT7996_CFEND_RATE_DEFAULT	0x49	/* OFDM 24M */
  #define MT7996_CFEND_RATE_11B		0x03	/* 11B LP, 11M */
 diff --git a/mt7996/regs.h b/mt7996/regs.h
-index 8ff78cf..6c44e92 100644
+index 8ff78cf..91a6b3c 100644
 --- a/mt7996/regs.h
 +++ b/mt7996/regs.h
+@@ -125,7 +125,7 @@ enum offs_rev {
+ #define MT_RRO_3_1_GLOBAL_CONFIG_RXDMAD_SEL	BIT(6)
+ #define MT_RRO_3_1_GLOBAL_CONFIG_RX_CIDX_RD_EN	BIT(3)
+ #define MT_RRO_3_1_GLOBAL_CONFIG_RX_DIDX_WR_EN	BIT(2)
+-#define MT_RRO_3_1_GLOBAL_CONFIG_INTERLEAVE_EN	BIT(0)
++#define MT_RRO_3_1_GLOBAL_CONFIG_INTERLEAVE_EN	BIT(1)
+ 
+ #define MT_RRO_MSDU_PG_SEG_ADDR0		MT_RRO_TOP(0x620)
+ #define MT_RRO_RX_RING_AP_CIDX_ADDR		MT_RRO_TOP(0x6f0)
 @@ -454,8 +454,12 @@ enum offs_rev {
  
  #define MT_WFDMA0_PAUSE_RX_Q_45_TH		MT_WFDMA0(0x268)

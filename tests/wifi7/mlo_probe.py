@@ -225,7 +225,7 @@ int main(void) {
         beacon = additions(patch, 'src/ap/beacon.c')
         helpers = beacon.split('\tbool ml_probe;')[0]
         gate = beacon[beacon.index('if ((res == WILDCARD_SSID_MATCH'):beacon.index('if (ml_probe) {')]
-        self.assertIn('bss->mlo_prefer_5ghz = true;', additions(patch, 'src/ap/ap_config.c'))
+        self.assertIn('bss->mlo_prefer_5ghz = false;', additions(patch, 'src/ap/ap_config.c'))
         self.assertNotIn('hostapd_mlo_probe_remember', patch)
         self.assertNotIn('recent[', state)
         code = PRELUDE + state + FIXTURE + helpers + '''
