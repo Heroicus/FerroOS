@@ -1157,11 +1157,20 @@ function resolve_effective_11r(raw_mode) {
 	const m = lc(trim('' + (raw_mode ?? 'auto')));
 	if (m == '0' || m == 'false' || m == 'off')
 		return false;
-	if (m == '1' || m == 'true' || m == 'on')
-		return true;
 
 	const rt_path = getenv('ZMESH_FT_RUNTIME_JSON') || '/var/run/zmesh/ft_runtime.json';
 	const rt_txt = readfile(rt_path);
+	if (m == '1' || m == 'true' || m == 'on') {
+		if (rt_txt) {
+			try {
+				const rt = json(rt_txt);
+				if (type(rt) == 'object' && rt.roam_11r_mode == '1' && rt.effective_11r === false)
+					return false;
+			} catch (e) {}
+		}
+		return true;
+	}
+
 	if (rt_txt) {
 		try {
 			const rt = json(rt_txt);

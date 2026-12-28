@@ -2,8 +2,8 @@
 include $(TOPDIR)/rules.mk
 
 PKG_NAME:=zte-core
-PKG_VERSION:=6.1.2
-PKG_RELEASE:=2
+PKG_VERSION:=6.1.3
+PKG_RELEASE:=1
 PKG_LICENSE:=GPL-2.0-only
 
 ZTE_RS_DIR ?= $(if $(wildcard $(CURDIR)/../zte-rs/Cargo.toml),$(CURDIR)/../zte-rs,$(TOPDIR)/package/zte/zte-rs)
@@ -22,7 +22,7 @@ define Package/zte-core
 endef
 
 define Package/zte-core/description
-  Production hardware control, signed OTA updates, and FerroOS 6.1.2 ferro-apid
+  Production hardware control, signed OTA updates, and FerroOS 6.1.3 ferro-apid
   deterministic HTTP-over-UDS control plane for OpenWrt (zero standalone
   legacy cockpit, zero AI/MCP features).
 endef
@@ -89,6 +89,7 @@ define Package/zte-core/install
 	$(INSTALL_BIN) ./files/etc/init.d/zte-ota-confirm $(1)/etc/init.d/zte-ota-confirm
 	$(INSTALL_BIN) ./files/etc/init.d/ferro-apid $(1)/etc/init.d/ferro-apid
 	$(INSTALL_BIN) ./files/etc/init.d/ferro-led $(1)/etc/init.d/ferro-led
+	$(INSTALL_BIN) ./files/etc/init.d/ferro-wifi-gate $(1)/etc/init.d/ferro-wifi-gate
 	$(INSTALL_BIN) ./files/etc/init.d/socat-fwd $(1)/etc/init.d/socat-fwd
 	if [ -f ./files/usr/share/zte-ota/keys/release-current.pub ]; then \
 		$(INSTALL_DATA) ./files/usr/share/zte-ota/keys/release-current.pub $(1)/usr/share/zte-ota/keys/; \
@@ -96,6 +97,7 @@ define Package/zte-core/install
 	$(INSTALL_CONF) ./files/etc/config/zte_ota $(1)/etc/config/zte_ota
 	$(INSTALL_CONF) ./files/etc/config/ferroos $(1)/etc/config/ferroos
 	$(INSTALL_CONF) ./files/etc/config/socat $(1)/etc/config/socat
+	$(INSTALL_DATA) ./files/etc/hotplug.d/iface/97-ferro-wifi-gate $(1)/etc/hotplug.d/iface/97-ferro-wifi-gate
 	$(INSTALL_DATA) ./files/etc/hotplug.d/iface/98-ferro-pkg-restore $(1)/etc/hotplug.d/iface/98-ferro-pkg-restore
 	$(INSTALL_DATA) ./files/etc/hotplug.d/iface/99-zte-ota-check $(1)/etc/hotplug.d/iface/99-zte-ota-check
 	$(INSTALL_DATA) ./files/etc/hotplug.d/ntp/98-ferro-pkg-restore $(1)/etc/hotplug.d/ntp/98-ferro-pkg-restore

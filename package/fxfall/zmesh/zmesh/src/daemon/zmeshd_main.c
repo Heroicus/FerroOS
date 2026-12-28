@@ -1267,6 +1267,7 @@ static bool load_json_config_ex(struct zmeshd_state *st, const char *conf_path,
 		st->roam_cfg.roam_hysteresis = (int8_t)iv;
 	if (json_get_int(buf, "roam_cooldown", &iv) && iv >= 5 && iv <= 3600)
 		st->roam_cfg.roam_cooldown_sec = (uint16_t)iv;
+	st->roam.cooldown_sec = st->roam_cfg.roam_cooldown_sec;
 	if (json_get_bool(buf, "roam_auto_steer", &bv))
 		st->roam_cfg.roam_auto_steer = bv;
 	if (json_get_bool(buf, "roam_force", &bv))
@@ -4254,7 +4255,7 @@ static void zmeshd_reconcile_ft_state_ex(struct zmeshd_state *st,
 					 bool allow_local_sync)
 {
 	bool enc_allows_ft, has_hetero = false, want_11r = false, flipped = false;
-	bool has_zte = false, zte_ft, zte_again;
+	bool has_zte = false, has_non_zte_ft_peer = false, zte_ft, zte_again;
 	bool zte_allowed[ZMESH_MAX_NODES] = { false };
 	char blocker[48] = "none";
 	uint16_t mdid;
@@ -4288,6 +4289,8 @@ static void zmeshd_reconcile_ft_state_ex(struct zmeshd_state *st,
 				has_hetero = true;
 				(void)snprintf(blocker, sizeof(blocker), "%s", rbuf);
 			}
+		} else if (!node_is_zte_oem(nd)) {
+			has_non_zte_ft_peer = true;
 		}
 	}
 	if (has_hetero)
@@ -4332,9 +4335,17 @@ static void zmeshd_reconcile_ft_state_ex(struct zmeshd_state *st,
 		 has_zte && zte_ft_enc_ok(st);
 	if (zte_ft)
 		st->zte_ft_used = true;
-	if (want_11r && st->roam_cfg.roam_11r_mode == ZMESH_11R_ON && has_zte)
+	if (want_11r && st->roam_cfg.roam_11r_mode == ZMESH_11R_ON && has_zte) {
 		(void)snprintf(st->ft_block_reason, sizeof(st->ft_block_reason),
 			       zte_ft ? "forced_on_zte" : "forced_on_zte_no_sae");
+		/*
+		 * Asymmetric 11r guard (Issue #56): when ALL bound peers are stock ZTE
+		 * slaves with zte_ft == false (e.g. sae-mixed), keep MAIN 11r OFF so
+		 * MAIN does not advertise MDIE/FT-SAE while every slave has 11r OFF.
+		 */
+		if (!zte_ft && !has_non_zte_ft_peer)
+			want_11r = false;
+	}
 	if (st->zte_ft != zte_ft) {
 		st->zte_ft = zte_ft;
 		st->nr_sync_pending = true;
@@ -4723,6 +4734,7 @@ static void zmeshd_run_roam_arbitrator_tick(struct zmeshd_state *st, uint64_t no
 				     st->roam_cfg.roam_rssi_2g,
 				     st->roam_cfg.roam_rssi_5g,
 				     st->roam_cfg.roam_hysteresis,
+				     st->roam_cfg.roam_cooldown_sec,
 				     st->effective_11r, now_ms,
 				     st->roam.plan_scratch,
 				     ZMESH_ROAM_MAX_PLANS_TICK);
@@ -8071,14 +8083,15 @@ static void format_roam_status_json(struct zmeshd_state *st, char *out, size_t o
 	off += (size_t)snprintf(
 		out + off, out_sz - off,
 		"{\"effective_11r\":%s,\"roam_11r_mode\":\"%s\",\"mdid\":\"%04x\","
-		"\"has_hetero_nodes\":%s,\"ft_block_reason\":\"%s\",\"ft_transitions\":%llu,"
+		"\"zte_ft\":%s,\"has_hetero_nodes\":%s,\"ft_block_reason\":\"%s\",\"ft_transitions\":%llu,"
 		"\"roam_11k\":%s,\"roam_11v\":%s,\"band_steering\":%s,"
-		"\"roam_auto_steer\":%s,\"roam_hysteresis\":%d,"
+		"\"roam_auto_steer\":%s,\"roam_hysteresis\":%d,\"roam_cooldown\":%u,"
 		"\"roam_rssi_2g\":%d,\"roam_rssi_5g\":%d,\"fast_roam_offload\":%s,"
 		"\"local_radios\":[",
 		st->effective_11r ? "true" : "false",
 		roam_11r_mode_str(st->roam_cfg.roam_11r_mode),
 		(unsigned)mdid,
+		st->zte_ft ? "true" : "false",
 		st->has_hetero_11r ? "true" : "false",
 		ereason,
 		(unsigned long long)st->ft_transitions,
@@ -8087,6 +8100,7 @@ static void format_roam_status_json(struct zmeshd_state *st, char *out, size_t o
 		st->roam_cfg.band_steering ? "true" : "false",
 		st->roam_cfg.roam_auto_steer ? "true" : "false",
 		(int)st->roam_cfg.roam_hysteresis,
+		(unsigned)st->roam_cfg.roam_cooldown_sec,
 		(int)st->roam_cfg.roam_rssi_2g,
 		(int)st->roam_cfg.roam_rssi_5g,
 		st->roam_cfg.fast_roam_offload ? "true" : "false");

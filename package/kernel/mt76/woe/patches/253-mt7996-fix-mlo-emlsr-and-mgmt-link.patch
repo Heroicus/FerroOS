@@ -71,13 +71,12 @@ Subject: [PATCH] wifi: mt7996: fix MT7990 eMLSR, MLD mgmt/nullfunc awake-link TX
  
  	msta_link = mt76_dereference(msta->link[eml_params->link_id],
  				     &dev->mt76);
-@@ -3076,6 +3079,9 @@
+@@ -3076,6 +3079,8 @@
  
  	for (i = 0; i < ARRAY_SIZE(eht_mld->str_cap); i++)
  		eht_mld->str_cap[i] = 0x7;
 +
-+	if (!is_mt7990(&dev->mt76))
-+		eht_mld->eml_cap = cpu_to_le16(sta->eml_cap);
++	eht_mld->eml_cap = is_mt7990(&dev->mt76) ? 0 : cpu_to_le16(sta->eml_cap);
  }
  
  /* The generic parser also returns success for non-result replies.

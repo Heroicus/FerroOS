@@ -37,6 +37,9 @@ static void write_sysfs_str(const char *path, const char *val)
 	close(fd);
 }
 
+_Static_assert(FTTR_MAX_ONUS <= 32,
+	       "FTTR_MAX_ONUS exceeds 32-bit fttr_onu_mask / NPU fttr_onu_gem[32]");
+
 void fttr_sync_datapath_sysfs(struct fttr_ctx *ctx, bool force)
 {
 	uint32_t mask = 0;
@@ -75,7 +78,7 @@ void fttr_flush_onu_datapath(uint8_t onu_id)
 
 static int fttr_stop_hw_only(void)
 {
-	struct fttr_ctx tmp;
+	static struct fttr_ctx tmp;
 	int s;
 
 	memset(&tmp, 0, sizeof(tmp));

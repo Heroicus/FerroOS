@@ -498,11 +498,13 @@ typedef uint64_t u64;
 #define ZTE_WOE_CPU_RING_DEPTH 8U
 #define READ_ONCE(x) (x)
 #define likely(x) (x)
+#define unlikely(x) (x)
 #define spin_lock_irqsave(l, f) do { assert(!*(l)); *(l)=1; (f)=1; } while (0)
 #define spin_unlock_irqrestore(l, f) do { assert(*(l) && (f)); *(l)=0; } while (0)
 struct zte_woe_port_ctx {
     bool initialized;
     int tx_lock;
+    u32 cpu_ring_depth;
     u32 cpu_dmad_wr, cpu_dmad_rd;
     u64 cpu_dmad_submitted, cpu_dmad_consumed;
 };
@@ -526,6 +528,7 @@ int main(void) {
     u64 sub = 0, cons = 0;
     assert(zte_woe_cpu_dmad_epoch(1, &sub, &cons) == -ENODEV);
     dev_inst.ports[1].initialized = true;
+    dev_inst.ports[1].cpu_ring_depth = ZTE_WOE_CPU_RING_DEPTH;
     /* Advance across ring wraparound (depth=8): 0 -> 5 -> 2 (delta 5 + 5 = 10) */
     dev_inst.ports[1].cpu_dmad_submitted = 12;
     fake_rd_reg[1] = 5;
@@ -538,6 +541,20 @@ int main(void) {
     /* Final 2 descriptors -> catches up to 12 */
     fake_rd_reg[1] = 4;
     assert(zte_woe_cpu_dmad_epoch(1, &sub, &cons) == 0 && sub == 12 && cons == 12);
+    fake_rd_reg[1] = 8;
+    assert(zte_woe_cpu_dmad_epoch(1, &sub, &cons) == -EIO);
+    assert(!dev_inst.ports[1].tx_lock && dev_inst.ports[1].cpu_dmad_consumed == 12);
+    /* Expanded 2048-entry CPU DMAD wraparound: 0 -> 1500 -> 200 (delta 1500 + 748 = 2248) */
+    dev_inst.ports[0].initialized = true;
+    dev_inst.ports[0].cpu_ring_depth = 2048U;
+    dev_inst.ports[0].cpu_dmad_submitted = 2248;
+    fake_rd_reg[0] = 1500;
+    assert(zte_woe_cpu_dmad_epoch(0, &sub, &cons) == 0 && sub == 2248 && cons == 1500);
+    fake_rd_reg[0] = 200;
+    assert(zte_woe_cpu_dmad_epoch(0, &sub, &cons) == 0 && sub == 2248 && cons == 2248);
+    fake_rd_reg[0] = 2048;
+    assert(zte_woe_cpu_dmad_epoch(0, &sub, &cons) == -EIO);
+    assert(!dev_inst.ports[0].tx_lock && dev_inst.ports[0].cpu_dmad_consumed == 2248);
     return 0;
 }
 """

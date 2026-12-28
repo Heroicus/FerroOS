@@ -779,6 +779,9 @@ fn run_unattended_blackbox_loop(shared: Arc<SharedState>) {
         Some(root) => UnattendedPaths::from_root(root),
         None => UnattendedPaths::default(),
     };
+    let mut telemetry = zwrt_flight::telemetry::LiveSampler::new(
+        shared.cfg.sysroot.as_deref().unwrap_or_else(|| std::path::Path::new("/")),
+    );
     let interval = Duration::from_millis(shared.cfg.blackbox_interval_ms.max(10));
     let board_caps = BoardCapabilities::detect(shared.cfg.sysroot.as_deref());
     let cap_rev_u16 = board_caps.capability_rev_u16();
@@ -814,6 +817,8 @@ fn run_unattended_blackbox_loop(shared: Arc<SharedState>) {
             config_gen.min(u32::MAX as u64) as u32,
             cap_rev_u16 as u32,
         );
+        let freeze_active = shared.blackbox.lock().unwrap().freeze().is_active();
+        let detailed = active_viewers > 0 || freeze_active;
         if sysroot.is_none() {
             // O(1) tmpfs generation-counter check (`/run/ferro/reconcile-apps.gen`, plus legacy
             // `.trigger` fallback) to reconcile newly restored APK apps, kmods, mwan3, connlimit,
@@ -824,8 +829,7 @@ fn run_unattended_blackbox_loop(shared: Arc<SharedState>) {
             // unattended flight recorder captures real CPU/temp/mem/WAN/ZCAM fields.
             crate::live_hw::enrich_blackbox_raw_o1(&mut raw);
             raw.hw_rate_slots_used = Some(shared.hw_slots.lock().unwrap().counts().used as u16);
-            let freeze_active = shared.blackbox.lock().unwrap().freeze().is_active();
-            if active_viewers > 0 || freeze_active {
+            if detailed {
                 let (snap, _) = shared.snapshots.get_or_refresh();
                 raw.conntrack = Some(zwrt_flight::ConntrackObservation {
                     complete: snap.conntrack.complete,
@@ -833,20 +837,18 @@ fn run_unattended_blackbox_loop(shared: Arc<SharedState>) {
                     hw_offload: snap.conntrack.hw_offload as u32,
                     sw_offload: snap.conntrack.sw_offload as u32,
                 });
-            } else if let Ok(s) = fs::read_to_string("/proc/sys/net/netfilter/nf_conntrack_count") {
-                if let Ok(total) = s.trim().parse::<u32>() {
-                    raw.conntrack = Some(zwrt_flight::ConntrackObservation {
-                        complete: true,
-                        total,
-                        hw_offload: 0,
-                        sw_offload: 0,
-                    });
-                }
             }
+            // A count-only sysctl has no offload information. Do not synthesize
+            // a complete observation with zero HW and SW flows on unattended ticks.
         }
-        let frame = {
+        let primary = (sysroot.is_none() && detailed)
+            .then(crate::live_hw::blackbox_primary_wan).flatten();
+        let detail = telemetry.sample(&mut raw, detailed, primary.as_deref());
+        let (frame, freeze) = {
             let mut bb = shared.blackbox.lock().unwrap();
-            bb.record_raw(raw, active_viewers)
+            let frame = bb.record_with_detail(raw, active_viewers, detail);
+            let freeze = (active_viewers > 0).then(|| bb.freeze().metadata());
+            (frame, freeze)
         };
         if active_viewers == 0 {
             // Unattended 0-viewer invariant: strictly ZERO SHM viewer heartbeat touch,
@@ -854,7 +856,7 @@ fn run_unattended_blackbox_loop(shared: Arc<SharedState>) {
             last_tx_sig = None;
         } else {
             let mut frame_json = JsonWriter::with_capacity(256);
-            frame.write_json(&mut frame_json);
+            shared.blackbox.lock().unwrap().write_live_frame(&frame, &mut frame_json);
             let frame_raw = frame_json.into_string();
             let now_ms = monotonic_ms();
             // Atomic sequence assignment: `data.seq` and SSE wire `id:` are guaranteed identical.
@@ -870,6 +872,11 @@ fn run_unattended_blackbox_loop(shared: Arc<SharedState>) {
                 w.kv_str("kind", "frame_1hz");
                 w.kv_str("severity", "info");
                 w.kv_raw("frame", &frame_raw);
+                if let Some(ref meta) = freeze {
+                    w.key_obj("freeze");
+                    meta.write_fields(&mut w);
+                    w.end_obj();
+                }
                 w.end_obj();
                 w.into_string()
             });
@@ -2728,21 +2735,13 @@ fn dispatch_rest(
         ("POST", "/api/blackbox/freeze")
         | ("POST", "/api/flight/freeze")
         | ("POST", "/api/flight/plan") => {
-            let body_str = std::str::from_utf8(&req.body).unwrap_or("");
-            let reason = extract_json_string(body_str, "reason")
-                .unwrap_or_else(|| "manual_freeze".to_string());
-            let meta = shared.blackbox.lock().unwrap().trigger_freeze(&reason, 60);
+            // Only expose a controlled reason, never caller-supplied addresses or notes.
+            let meta = shared.blackbox.lock().unwrap().trigger_freeze("manual_freeze", 60);
             let mut w = JsonWriter::with_capacity(256);
             w.begin_obj();
             w.kv_str("board_id", &board.board_id);
             w.kv_str("compatible", &board.compatible);
-            w.kv_u64("freeze_id", meta.freeze_id);
-            w.kv_str("reason", &meta.reason);
-            w.kv_u64("trigger_seq", meta.trigger_seq);
-            w.kv_u64("pre_trigger_count", meta.pre_trigger_count as u64);
-            w.kv_u64("post_trigger_count", meta.post_trigger_count as u64);
-            w.kv_bool("active", meta.active);
-            w.kv_bool("sealed", meta.sealed);
+            meta.write_fields(&mut w);
             w.end_obj();
             HttpResponse::json(200, w.into_string())
         }
@@ -2756,13 +2755,7 @@ fn dispatch_rest(
             w.begin_obj();
             w.kv_str("board_id", &board.board_id);
             w.kv_str("compatible", &board.compatible);
-            w.kv_u64("freeze_id", meta.freeze_id);
-            w.kv_str("reason", &meta.reason);
-            w.kv_u64("trigger_seq", meta.trigger_seq);
-            w.kv_u64("pre_trigger_count", meta.pre_trigger_count as u64);
-            w.kv_u64("post_trigger_count", meta.post_trigger_count as u64);
-            w.kv_bool("active", meta.active);
-            w.kv_bool("sealed", meta.sealed);
+            meta.write_fields(&mut w);
             w.end_obj();
             HttpResponse::json(200, w.into_string())
         }
@@ -2777,6 +2770,17 @@ fn dispatch_rest(
                         && (bb.freeze().is_active() || bb.freeze().metadata().sealed)
                 }
             };
+            if use_freeze {
+                let meta = bb.freeze().metadata();
+                if req.query_param("freeze_id").is_some_and(|id| id.parse::<u64>().ok() != Some(meta.freeze_id)) {
+                    return HttpResponse::error_json(409, "CAPTURE_REPLACED", "现场快照已更新，请重新选择", req_id);
+                }
+                if req.query_param("final") == Some("1")
+                    && (!meta.sealed || meta.post_trigger_count < zwrt_flight::blackbox::BLACKBOX_FREEZE_POST)
+                {
+                    return HttpResponse::error_json(409, "CAPTURE_INCOMPLETE", "采样未完成，可先下载即时快照", req_id);
+                }
+            }
             if req.query_param("format") == Some("json") {
                 let raw = bb.export_json_source(0, 1024, use_freeze);
                 HttpResponse::json(200, inject_board_into_json_obj(raw, &board))
@@ -4052,6 +4056,14 @@ mod tests {
             "GET /api/blackbox/export?source=freeze&format=json HTTP/1.1\r\nHost: 127.0.0.1\r\nCookie: {cookie}\r\n\r\n"
         ));
         assert!(exp_freeze.contains(r#""source":"freeze""#), "{exp_freeze}");
+        assert!(exp_freeze.contains(r#""post_trigger_target":60"#));
+        assert!(exp_freeze.contains(r#""final_ready":false"#));
+        for query in ["final=1", "freeze_id=999"] {
+            let early = send_tcp(&format!(
+                "GET /api/blackbox/export?source=freeze&format=json&{query} HTTP/1.1\r\nHost: 127.0.0.1\r\nCookie: {cookie}\r\n\r\n"
+            ));
+            assert!(early.starts_with("HTTP/1.1 409"), "stale or premature final capture");
+        }
 
         let seal_resp = send_tcp(&format!(
             "POST /api/blackbox/freeze/seal HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: http://127.0.0.1\r\nCookie: {cookie}\r\nX-Ferro-CSRF: {csrf}\r\nContent-Length: 2\r\n\r\n{{}}"

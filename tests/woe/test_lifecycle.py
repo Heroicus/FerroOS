@@ -43,7 +43,7 @@ class WoeLifecycleTests(unittest.TestCase):
                     'of_machine_is_compatible("zte,g100p-17n6")',
                     "woe_init_all(i, mt76_chip(mdev)", "token_start < 1024",
                     "token_start <= ctx->bands[0].token_end", "zte_woe_register_wifi_ops",
-                    "mdev->token_size = 1024", "fail:", "zte_woe_unregister_wifi_ops")
+                    "mdev->token_size = ctx->bands[0].token_start", "fail:", "zte_woe_unregister_wifi_ops")
         self.assertNotIn("module_param(zte_woe_rx_bind", DRIVER)
         self.assertNotIn("zte_woe_bind_rx_ring(", DRIVER)
 
@@ -86,6 +86,36 @@ class WoeLifecycleTests(unittest.TestCase):
         self.assertIn("if (!mt76_zte_woe_active(mdev))", ADDED)
         self.assertIn("if (!woe)", ADDED)
 
+    def test_l1_ser_in_place_recovery(self):
+        patch272 = next((WOE / "patches").glob("272-*")).read_text()
+        dma272 = patch272.split("--- a/mt7996/dma.c", 1)[1].split("--- a/mt7996/mac.c", 1)[0]
+        mac272 = patch272.split("--- a/mt7996/mac.c", 1)[1]
+        check_order(self, dma272, "if (!force)", "mt7996_zte_woe_ser_begin(dev)",
+                    "mt7996_zte_woe_ser_enter(dev)",
+                    "if (force || !mt7996_zte_woe_ser_reset(dev))",
+                    "mt7996_zte_woe_exit(dev)", "mt7996_tx_token_put(dev)",
+                    "idr_init(&dev->mt76.token)")
+        check_order(self, mac272, "mt7996_dma_start(dev, false, false)",
+                    "mt7996_zte_woe_ser_resume(dev, recovered)")
+        check_order(self, DRIVER,
+                    "mt7996_woe_band_by_txq_any(",
+                    "mt7996_woe_op_tx_sync_idx(", "mt7996_woe_band_by_txq_any(ctx, q)",
+                    "void mt7996_zte_woe_ser_begin(", "ctx->ser_l1_recover = true",
+                    "zte_woe_ser_begin()",
+                    "void mt7996_zte_woe_ser_enter(", "b->reset_ready = false",
+                    "static void mt7996_woe_detach(", "zte_woe_ser_abort()",
+                    "bool mt7996_zte_woe_ser_reset(", "zte_woe_tcf_ser_pair()",
+                    "woe_ser_reset_tx(i)", "woe_set_ser_mode(i, 0)",
+                    "for_each_possible_cpu(cpu)", "b->cpu_dmad_pending = false",
+                    "zte_woe_register_wifi_ops(i, &mt7996_zte_woe_hw_ops, b)",
+                    "b->configured = true",
+                    "static void mt7996_woe_ps_resume(", "ps->stopped = false",
+                    "peer->wanted = false", "mt7996_ps_reschedule(ps)",
+                    "void mt7996_zte_woe_ser_resume(", "if (!recovered)",
+                    "woe_enable(i, 1U)", "zte_woe_ser_commit()",
+                    "mt7996_woe_ps_resume(&ctx->ps)",
+                    "mt7996_zte_woe_exit(dev)", "mt76_queue_reset(dev, q[i], true)")
+
     def test_station_retirement(self):
         check_order(self, DRIVER, "int mt7996_zte_woe_sta_update(", "vport = READ_ONCE(link->woe_vport)",
                     "zte_wltbl_sta_update(wcid, vport, sta->addr, valid)", "ret == -ESTALE",
@@ -113,9 +143,9 @@ class WoeLifecycleTests(unittest.TestCase):
                     'msta->woe_setup_wcid != msta->deflink.wcid.idx',
                     '!msta->deflink.woe_mld_secure', '!ls->woe_mld_secure',
                     'static int mt7996_mld5_vport(', '!mt7996_mld5_target(sta)',
-                    'vif->type != NL80211_IFTYPE_AP', 'hweight16(sta->valid_links) != (sta->mlo ? 2 : 1)',
+                    'vif->type != NL80211_IFTYPE_AP', 'hweight16(sta->valid_links) != 1',
                     'sta->mlo && (!ieee80211_vif_is_mld(vif) ||', '!mt7996_mld5_members(dev, vif, sta)',
-                    'band = msta->deflink.wcid.phy_idx', '(!band && (sta->mlo || !zte_mld2))',
+                    'band = msta->deflink.wcid.phy_idx', '(!band && !zte_mld2)',
                     'sta->valid_links != BIT(id)', '!ls->woe_ptk_ready',
                     'rcu_access_pointer(dev->mt76.wcid[ls->wcid.idx])',
                     'ls->wcid.link_id != id', 'vl->mt76.band_idx != band',
@@ -245,6 +275,18 @@ int main(void) {
                         "switch (key->cipher)", "mt7996_set_hw_key(hw, cmd, vif")
             check_order(self, main, "void mt7996_mac_sta_deinit_link(", "msta_link->woe_vport &&",
                         "return;", "mt76_wcid_mask_clear(")
+            dma_src = (base / "mt7996/dma.c").read_text()
+            dma_reset = dma_src.split("void mt7996_dma_reset(", 1)[1].split("\n}", 1)[0]
+            check_order(self, dma_reset, "if (!force)", "mt7996_zte_woe_ser_begin(dev)",
+                        "mt7996_zte_woe_ser_enter(dev)", "mt7996_dma_disable(dev, force)",
+                        "if (force || !mt7996_zte_woe_ser_reset(dev))",
+                        "mt7996_zte_woe_exit(dev)", "mt7996_tx_token_put(dev)",
+                        "idr_init(&dev->mt76.token)", "mt76_dma_reset_tx_queue")
+            mac_src = (base / "mt7996/mac.c").read_text()
+            mac_reset = mac_src.split("void mt7996_mac_reset_work(", 1)[1].split("\n}", 1)[0]
+            check_order(self, mac_reset, "mt7996_dma_reset(dev, false)",
+                        "mt7996_dma_start(dev, false, false)",
+                        "mt7996_zte_woe_ser_resume(dev, recovered)")
 
 
 if __name__ == "__main__":

@@ -30,6 +30,9 @@ typedef int64_t s64;
 #define WRITE_ONCE(x,v) ((x)=(v))
 #define BIT(i) (1U << (i))
 #define IEEE80211_MLD_MAX_NUM_LINKS 15
+#define IEEE80211_LINK_UNSPECIFIED 15
+static bool zte_mld_partner_ps_gate;
+static bool zte_mlo_ps_bypass;
 static int reconciles, withdrawals, ack, unbinds;
 #define wiphy_work_queue(w,p) do{reconciles++;}while(0)
 #define is_valid_ether_addr(mac) ((mac)[0]==2)
@@ -104,9 +107,9 @@ struct mt7996_woe_band {struct mt7996_zte_woe_ctx *parent;};
 struct mt7996_dev {int woe_wake_suppressed;struct {struct mt7996_zte_woe_ctx *woe; struct mt76_wcid *wcid[1024]; struct mutex mutex;} mt76;};
 static struct mt7996_ps_hw_snap mock_hw = {.valid=true};
 static int hw_snaps;
-static void mt7996_ps_hw_snapshot(struct mt7996_dev *d, u8 band_idx,
+static void mt7996_ps_hw_snapshot(struct mt7996_dev *d, u8 band_idx, bool dual,
                                   struct mt7996_ps_hw_snap *hw) {
-    (void)band_idx;
+    (void)band_idx; (void)dual;
     assert(!held && d->mt76.woe->ps.io.busy);
     hw_snaps++;
     *hw = mock_hw;
@@ -122,6 +125,8 @@ struct mt7996_sta {
     struct mt7996_vif *vif;
     u8 deflink_id,seclink_id,woe_auth_bss,woe_auth_bssid[6];u32 woe_link_gen;
     bool woe_rekey_allowed,woe_rearm_tried,woe_mlo_pending;
+    bool woe_authorized,woe_recheck; unsigned long woe_recheck_after;
+    int woe_route_status; u32 woe_reassess;
     u8 woe_mlo_rearms,woe_setup_id;
     u16 woe_setup_wcid;
 };
@@ -448,14 +453,14 @@ static struct mt7996_sta_link partner={
 static struct mt7996_woe_band band={.parent=&ctx};
 static struct mt7996_woe_ps_peer *p=&ctx.ps.peers[1];
 static void bind_peer(void) {
-    msta.seclink_id=1; msta.secondary=&partner;
+    msta.seclink_id=1; msta.secondary=&partner; msta.woe_authorized=true;
     dev.mt76.wcid[8]=&partner.wcid;
     link->sta=&msta;
     link->woe_vport=17;
     dev.mt76.wcid[7]=&link->wcid;
-    stas[7].mlo=true; stas[7].drv_priv=&msta;
+    stas[7].mlo=true; stas[7].drv_priv=&msta; stas[7].valid_links=BIT(0)|BIT(1);
     memcpy(stas[7].addr,m1,6);
-    target[17]=true;
+    target[17]=!zte_mlo_ps_bypass;
     mt7996_woe_ps_owner(&ctx,link,m1,17,true);
 }
 static void tick(unsigned int delta) {
@@ -479,9 +484,12 @@ int main(void) {
     bind_peer();
     assert(p->bound && p->mlo && p->applied && !p->wanted);
     assert(drain() && !target[17] && writes==1);
-    /* A sleeping secondary must trap D-16 without marking the setup WCID
-     * asleep. Repeated setup wakes cannot override the other member. */
+    /* Default (zte_mld_partner_ps_gate=0): an idle sleeping partner must not
+     * punt an awake setup link back to CPU IDM while firmware owns MLO PS. */
     partner.wcid.flags=BIT(MT_WCID_FLAG_PS);
+    notify(&partner,true,true); assert(!drain() && !target[17]);
+    /* Opt-in zte_mld_partner_ps_gate=1 restores strict dual-awake gating. */
+    zte_mld_partner_ps_gate=true;
     notify(&partner,true,true); tick(0);
     assert(target[17] && p->wanted && !link->wcid.flags && !stas[7].cap);
     notify(link,false,true); assert(!drain() && target[17]);
@@ -492,6 +500,7 @@ int main(void) {
     notify(&partner,false,true); assert(!drain());
     dev.mt76.wcid[8]=&partner.wcid; notify(&partner,false,true);
     assert(drain() && !target[17]);
+    zte_mld_partner_ps_gate=false;
     link->wcid.flags=BIT(MT_WCID_FLAG_PS);
     notify(&partner,false,true); assert(drain() && target[17]);
     link->wcid.flags=0; notify(link,false,true); assert(drain() && !target[17]);
@@ -576,14 +585,18 @@ int main(void) {
     mock_hw.idm_started=10; mock_hw.idm_pending=2; mock_hw.dmad_submitted=30;
     tick(59); assert(!p->hw_target_set && target[17]);
     link->host_free+=2000; tick(10); assert(!p->hw_target_set && target[17]);
+    stas[7].depth=9; tick(1);
+    assert(!p->hw_target_set && target[17]);
     stas[7].depth=8; tick(1);
-    assert(p->hw_target_set && p->idm_target==12 && p->dmad_target==30);
+    assert(p->hw_target_set && p->idm_target==12 && !p->dmad_target_set);
     mock_hw.idm_started=90; mock_hw.dmad_submitted=99; mock_hw.idm_done=11;
     tick(1); assert(target[17] && p->idm_waits==2);
     mock_hw.idm_done=12; mock_hw.dmad_consumed=29;
     tick(1); assert(target[17] && p->dmad_waits==1);
-    mock_hw.dmad_consumed=30; tick(1);
+    mock_hw.dmad_consumed=30; tick(1); assert(target[17] && p->dmad_target==99);
+    mock_hw.dmad_consumed=99; tick(1);
     assert(!target[17] && !p->pending && ctx.ps.clears==1 && stas[7].depth==8);
+    stas[7].depth=0;
 
     /* Sleep past the deadline. No polling or budget use until a genuine
      * setup-link wake, even though the old binding has been detached. */
@@ -700,6 +713,72 @@ int main(void) {
 """
 
 
+DIRECT_STATUS = SRC[SRC.index("const char *mt7996_zte_woe_status("):SRC.index("/* Kernel 428 WOE wifi_ops")]
+DUAL_FENCE = MLO.split("int main(void)", 1)[0] + DIRECT_STATUS + r"""
+int main(void) {
+    u8 id;
+    u16 wc;
+    (void)keys; (void)retired; (void)wake_after_hold; (void)b; (void)tick;
+    mt7996_woe_ps_init(&ctx.ps,&dev);
+    ctx.ps.tcf=USE_TCF;
+    link->wcid.phy_idx=0; partner.wcid.phy_idx=1;
+    partner.wcid.flags=BIT(MT_WCID_FLAG_PS);
+    /* With default zte_mld_partner_ps_gate=0, sleeping partner stays direct. */
+    bind_peer(); assert(drain() && !target[17]);
+    assert(!strcmp(mt7996_zte_woe_status(&dev,&stas[7],&id,&wc),"eligible"));
+    assert(id==0 && wc==7 && !partner.woe_vport);
+    /* Under opt-in partner PS gate, sleeping partner traps to IDM, and wake
+     * drains both rings cleanly. */
+    zte_mld_partner_ps_gate=true;
+    notify(&partner,true,true); assert(drain() && target[17]);
+    assert(!strcmp(mt7996_zte_woe_status(&dev,&stas[7],&id,&wc),"ps"));
+    assert(id==255 && wc==65535);
+    notify(link,false,true); assert(!drain() && target[17]);
+    partner.wcid.flags=0; notify(&partner,false,true);
+    mock_hw.idm_started=17; mock_hw.idm_pending=2; mock_hw.idm_done=16;
+    tick(2); assert(hw_snaps && p->idm_target==19 && target[17]);
+    mock_hw.idm_started=mock_hw.idm_done=19; mock_hw.idm_pending=0;
+    mock_hw.dmad_submitted=30; mock_hw.dmad_consumed=29;
+    mock_hw.partner_submitted=52; mock_hw.partner_consumed=50;
+    tick(1); assert(target[17] && p->dmad_target_set);
+    assert(!strcmp(mt7996_zte_woe_status(&dev,&stas[7],&id,&wc),"drain"));
+    mock_hw.dmad_consumed=30; mock_hw.partner_consumed=51;
+    tick(1); assert(target[17] && p->partner_target==52);
+    mock_hw.partner_submitted=98; mock_hw.partner_consumed=52;
+    tick(1); assert(!target[17] && !p->pending);
+    assert(!strcmp(mt7996_zte_woe_status(&dev,&stas[7],&id,&wc),"eligible"));
+    assert(id==0 && wc==7 && !partner.woe_vport);
+    /* Continuous heavy backlog must still escape IDM at 250ms, never livelock. */
+    zte_mld_partner_ps_gate=false;
+    link->wcid.flags=BIT(MT_WCID_FLAG_PS); notify(link,true,true);
+    assert(drain() && target[17]);
+    stas[7].depth=500; link->wcid.flags=0; notify(link,false,true);
+    tick(2); tick(247); assert(target[17] && !ctx.ps.expired);
+    tick(1); assert(!target[17] && ctx.ps.expired==1 && !p->pending);
+    stas[7].depth=0;
+    /* Single-link MLO (seclink_id == deflink_id as set by upstream mt7996)
+     * also wakes cleanly into direct offload. */
+    msta.seclink_id=0; msta.secondary=NULL;
+    stas[7].valid_links=BIT(0);
+    link->wcid.flags=BIT(MT_WCID_FLAG_PS); notify(link,true,true);
+    assert(drain() && target[17]);
+    link->wcid.flags=0; notify(link,false,true);
+    assert(drain() && !target[17]);
+    assert(!strcmp(mt7996_zte_woe_status(&dev,&stas[7],&id,&wc),"eligible"));
+    assert(id==0 && wc==7);
+    link->wcid.flags=BIT(MT_WCID_FLAG_PS);notify(link,true,true);
+    assert(drain() && target[17]);
+    link->wcid.flags=0;notify(link,false,true);msta.woe_authorized=false;
+    tick(2); assert(target[17] && !p->pending);
+    assert(!strcmp(mt7996_zte_woe_status(&dev,&stas[7],&id,&wc),"wait_key"));
+    mt7996_woe_ps_owner(&ctx,link,m1,17,false);
+    assert(!p->bound && !p->pending);
+    mt7996_woe_ps_stop(&ctx.ps);
+    return 0;
+}
+"""
+
+
 def run_dispatch(case):
     with tempfile.TemporaryDirectory() as tmp:
         exe = Path(tmp) / 'dispatch'
@@ -714,6 +793,46 @@ def run_dispatch(case):
 
 
 class PowerDispatchTests(unittest.TestCase):
+    def test_oem_mlo_ps_bypass_default(self):
+        self.assertIn('static bool zte_mlo_ps_bypass = true;', SRC)
+        run_dispatch("#define USE_TCF 1\n" + MLO.split("int main(void)", 1)[0] + DIRECT_STATUS + r"""
+int main(void) {
+    u8 id;
+    u16 wc;
+    (void)keys; (void)retired; (void)wake_after_hold; (void)b; (void)tick;
+    zte_mlo_ps_bypass = true;
+    mt7996_woe_ps_init(&ctx.ps, &dev);
+    ctx.ps.tcf = 1;
+    bind_peer();
+    /* OEM mode: MLO starts directly on HW WOE with zero IDM CPU punting. */
+    assert(p->bound && p->mlo && !p->applied && !p->wanted && writes == 0);
+    assert(!strcmp(mt7996_zte_woe_status(&dev, &stas[7], &id, &wc), "eligible"));
+    assert(id == 0 && wc == 7);
+    /* PS sleep on setup or partner link never calls zte_wifi_mld_ps_set(true). */
+    link->wcid.flags = BIT(MT_WCID_FLAG_PS);
+    partner.wcid.flags = BIT(MT_WCID_FLAG_PS);
+    notify(link, true, true);
+    notify(&partner, true, true);
+    assert(!drain() && !target[17] && writes == 0);
+    assert(!strcmp(mt7996_zte_woe_status(&dev, &stas[7], &id, &wc), "eligible"));
+    /* Runtime A/B toggle 1->0 re-enables IDM gating; 0->1 releases back to HW. */
+    zte_mlo_ps_bypass = false;
+    notify(link, true, true);
+    assert(drain() && target[17] && writes == 1);
+    zte_mlo_ps_bypass = true;
+    notify(link, true, true);
+    assert(drain() && !target[17] && writes == 2);
+    mt7996_woe_ps_owner(&ctx, link, m1, 17, false);
+    mt7996_woe_ps_stop(&ctx.ps);
+    return 0;
+}
+""")
+
+    def test_2g_setup_5g_partner_both_dma_rings_fence_before_resume(self):
+        for tcf in (0, 1):
+            with self.subTest(tcf=tcf):
+                run_dispatch(f"#define USE_TCF {tcf}\n" + DUAL_FENCE)
+
     def test_non_mlo_fast_wake_hold(self):
         run_dispatch(NONMLO_WAKE)
 

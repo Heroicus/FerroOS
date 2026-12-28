@@ -28,6 +28,23 @@ module_param(zte_woe_en, bool, 0444);
 static bool zte_tcf = true;
 module_param(zte_tcf, bool, 0400);
 MODULE_PARM_DESC(zte_tcf, "Cold-start hardware queues on a provisioned G100S");
+/* Native MT7993 firmware MLO owns per-link PS scheduling when zte_mlo_fl=0.
+ * Keeping partner identity/key/offchannel checks mandatory while not punting
+ * an awake setup link whenever its idle partner sleeps prevents 99%+ CPU IDM
+ * fallback on asymmetric-PS MLO phones (Xiaomi, Huawei, Honor).
+ */
+static bool zte_mld_partner_ps_gate;
+module_param(zte_mld_partner_ps_gate, bool, 0644);
+MODULE_PARM_DESC(zte_mld_partner_ps_gate,
+		 "Punt MLO direct TX to IDM whenever the partner link sleeps (default=0)");
+/* OEM MT7993 mode: never punt MLO unicast frames to CPU via IDM on PS
+ * transitions; let MT7993 firmware SDO/RED handle per-link PS in hardware.
+ * Set to 0 at runtime to re-enable IDM PS gating for A/B comparison.
+ */
+static bool zte_mlo_ps_bypass = true;
+module_param(zte_mlo_ps_bypass, bool, 0644);
+MODULE_PARM_DESC(zte_mlo_ps_bypass,
+		 "OEM mode: keep MLO unicast in HW WOE without IDM CPU punt on PS (default=1)");
 MODULE_PARM_DESC(zte_woe_en,
 		 "Enable ZTE WOE at probe time (default=0)");
 
@@ -79,9 +96,11 @@ struct mt7996_woe_band {
 #define MT7996_PS_WAKE_HOLD_MS	2U
 #define MT7996_PS_WAKE_HOLD_NONMLO_MS 0U
 #define MT7996_MLO_REARMS	2U
+#define MT7996_MLO_RECHECK_MS	1000U
 struct mt7996_ps_hw_snap {
 	u64 idm_started, idm_done;
 	u64 dmad_submitted, dmad_consumed;
+	u64 partner_submitted, partner_consumed;
 	u32 idm_pending;
 	bool valid;
 };
@@ -97,10 +116,11 @@ struct mt7996_woe_ps_peer {
 	bool revoked;
 	bool mlo, sleep_pending, drained, rearm;
 	bool hw_target_set;
+	bool dmad_target_set;
 	u8 rearms;
 	u32 generation;
 	u32 tcf_cookie;
-	u64 idm_target, dmad_target;
+	u64 idm_target, dmad_target, partner_target;
 	u32 idm_waits, dmad_waits, backoffs;
 	unsigned long due;
 	bool timing;
@@ -136,6 +156,7 @@ struct mt7996_zte_woe_ctx {
 	struct mt7996_woe_ps ps;
 	bool active;
 	bool ser_in_progress;
+	bool ser_l1_recover;
 	u16 native_token_size;
 	u16 native_token_start;
 	bool red_relaxed;
@@ -158,7 +179,7 @@ bool mt7996_zte_tcf_active(struct mt7996_dev *dev)
 	       READ_ONCE(ctx->ps.tcf) && !READ_ONCE(ctx->ps.stopped);
 }
 
-static void mt7996_ps_hw_snapshot(struct mt7996_dev *dev, u8 band_idx,
+static void mt7996_ps_hw_snapshot(struct mt7996_dev *dev, u8 band_idx, bool dual,
 				  struct mt7996_ps_hw_snap *hw);
 
 /* Caller holds ps->lock and RCU. Only the original authorized child
@@ -199,6 +220,7 @@ static void mt7996_woe_ps_request(struct mt7996_woe_ps *ps,
 		peer->wake_at = jiffies;
 	}
 	peer->hw_target_set = false;
+	peer->dmad_target_set = false;
 	peer->due = jiffies;
 	peer->queued_at = ktime_get();
 	peer->timing = true;
@@ -271,9 +293,11 @@ static void mt7996_ps_reschedule(struct mt7996_woe_ps *ps)
 	spin_unlock_irqrestore(&ps->lock, flags);
 }
 
-/* Keep the direct path behind the queued software TXQ data and one
- * completion barrier across IDM Q11 and WOE CPU_DMAD (when TCF is active),
- * with a bounded 250 ms fallback timeout so wake cutover can never deadlock.
+/* A fixed, per-edge barrier: wait for the IDM packets already in flight,
+ * then sample the CPU DMAD producers they can have used. A host MLO frame
+ * may have selected either band. Both G100 variants have these counters; no
+ * TCF arena is needed. Retain the bounded 250 ms escape hatch so continuous
+ * downlink traffic flowing through IDM can never livelock direct cutover.
  */
 static bool mt7996_ps_draining(struct mt7996_woe_ps *ps,
 			       struct mt7996_woe_ps_peer *peer,
@@ -281,6 +305,7 @@ static bool mt7996_ps_draining(struct mt7996_woe_ps *ps,
 {
 	struct ieee80211_sta *sta;
 	unsigned long age = jiffies - peer->wake_at;
+	bool overdue = age >= msecs_to_jiffies(MT7996_PS_CLEAR_MS);
 	u32 depth;
 
 	if (!peer->applied)
@@ -296,44 +321,46 @@ static bool mt7996_ps_draining(struct mt7996_woe_ps *ps,
 
 	if (depth > ps->peak)
 		ps->peak = depth;
-	if (age >= msecs_to_jiffies(MT7996_PS_CLEAR_MS)) {
+	if (overdue) {
 		ps->expired++;
 		return false;
 	}
 	if (depth > MT7996_PS_LOW) {
 		peer->hw_target_set = false;
-		mt7996_ps_defer(peer, 1);
-		ps->deferred++;
-		return true;
+		peer->dmad_target_set = false;
+		goto wait;
 	}
-	if (ps->tcf) {
-		bool idm_ok, dmad_ok;
-
-		if (!hw || !hw->valid) {
-			mt7996_ps_defer(peer, 1);
-			ps->deferred++;
-			return true;
-		}
+	if (ps->tcf || peer->mlo) {
+		if (!hw || !hw->valid)
+			goto wait;
 		if (!peer->hw_target_set) {
 			peer->idm_target = hw->idm_started + hw->idm_pending;
-			peer->dmad_target = hw->dmad_submitted;
 			peer->hw_target_set = true;
+			peer->dmad_target_set = !peer->mlo;
+			peer->dmad_target = hw->dmad_submitted;
 		}
-		idm_ok = hw->idm_done >= peer->idm_target ||
-			 (!hw->idm_pending && hw->idm_done == hw->idm_started);
-		dmad_ok = hw->dmad_consumed >= peer->dmad_target;
-		if (!idm_ok || !dmad_ok) {
-			if (!idm_ok)
-				peer->idm_waits++;
-			else
-				peer->dmad_waits++;
-			mt7996_ps_defer(peer, 1);
-			ps->deferred++;
-			return true;
+		if (hw->idm_done < peer->idm_target &&
+		    (hw->idm_pending || hw->idm_done != hw->idm_started)) {
+			peer->idm_waits++;
+			goto wait;
+		}
+		if (!peer->dmad_target_set) {
+			peer->dmad_target = hw->dmad_submitted;
+			peer->partner_target = hw->partner_submitted;
+			peer->dmad_target_set = true;
+		}
+		if (hw->dmad_consumed < peer->dmad_target ||
+		    (peer->mlo && hw->partner_consumed < peer->partner_target)) {
+			peer->dmad_waits++;
+			goto wait;
 		}
 	}
 	ps->clears++;
 	return false;
+wait:
+	mt7996_ps_defer(peer, 1);
+	ps->deferred++;
+	return true;
 }
 
 /* ps->lock protects these maxima. Time only the first dispatch of an
@@ -346,23 +373,46 @@ static void mt7996_ps_elapsed(ktime_t start, u32 *peak)
 		*peak = min_t(s64, us, U32_MAX);
 }
 
-/* D-16 has one setup WCID and no per-packet FL selector. If either
- * member sleeps, send the MLD through IDM for host link selection.
- * This is an egress gate, not a change to either member's PS bit.
+static bool mt7996_mlo_single_link(struct ieee80211_sta *sta,
+				   struct mt7996_sta *msta)
+{
+	u8 id = READ_ONCE(msta->deflink_id);
+	u8 sec = READ_ONCE(msta->seclink_id);
+
+	return sta && sta->mlo && id < IEEE80211_MLD_MAX_NUM_LINKS &&
+	       (sec == IEEE80211_LINK_UNSPECIFIED || sec == id) &&
+	       READ_ONCE(sta->valid_links) == BIT(id);
+}
+
+/* Verify the MLO partner link's identity, radio and keys before opening D-16
+ * direct TX. Single-link MLO stations have no partner link. Gate on partner
+ * power-save only when zte_mld_partner_ps_gate is explicitly enabled.
  * Caller holds RCU and ps->lock.
  */
 static bool mt7996_mlo_partner_ready(struct mt7996_dev *dev,
 				      struct mt7996_sta *msta)
 {
+	struct ieee80211_sta *sta = wcid_to_sta(&msta->deflink.wcid);
 	u8 id = READ_ONCE(msta->seclink_id);
-	struct mt7996_sta_link *sec = mt7996_sta_link(msta, id);
+	struct mt7996_sta_link *sec;
+
+	if (mt7996_mlo_single_link(sta, msta))
+		return true;
+	if (id >= IEEE80211_MLD_MAX_NUM_LINKS ||
+	    id == READ_ONCE(msta->deflink_id))
+		return false;
+	sec = mt7996_sta_link(msta, id);
 
 	return sec && sec != &msta->deflink && sec->sta == msta &&
-	       sec->wcid.link_valid && sec->wcid.link_id == id &&
+	       sec->wcid.sta && sec->wcid.link_valid && sec->wcid.link_id == id &&
+	       sec->wcid.idx < MT7996_ZTE_WOE_WTBL_MAX &&
+	       sec->wcid.phy_idx == (msta->deflink.wcid.phy_idx ^ 1) &&
+	       !READ_ONCE(sec->wcid.hw_key_idx) &&
 	       !sec->wcid.sta_disabled && !sec->wcid.offchannel &&
 	       mt76_wcid_ptr(dev, sec->wcid.idx) == &sec->wcid &&
 	       READ_ONCE(sec->woe_mld_secure) && READ_ONCE(sec->woe_ptk_ready) &&
-	       !test_bit(MT_WCID_FLAG_PS, &sec->wcid.flags);
+	       (!READ_ONCE(zte_mld_partner_ps_gate) ||
+		!test_bit(MT_WCID_FLAG_PS, &sec->wcid.flags));
 }
 
 /* ps->io pins the binding, ps->lock pins the requested edge. Never
@@ -386,17 +436,39 @@ static bool mt7996_ps_wake_ready(struct mt7996_woe_ps *ps,
 	sta = mt7996_ps_station(ps, peer);
 	w = mt76_wcid_ptr(ps->dev, peer->wcid);
 	ready = sta && w && wcid_to_sta(w) == sta && !w->sta_disabled &&
-		!w->offchannel && !test_bit(MT_WCID_FLAG_PS, &w->flags);
+		!w->offchannel &&
+		((peer->mlo && READ_ONCE(zte_mlo_ps_bypass)) ||
+		 !test_bit(MT_WCID_FLAG_PS, &w->flags));
 	if (ready && peer->mlo) {
 		struct mt7996_sta *msta = (void *)sta->drv_priv;
+		u8 sec_id = READ_ONCE(msta->seclink_id);
+		bool single = mt7996_mlo_single_link(sta, msta);
 
-		ready = sta->mlo && w == &msta->deflink.wcid &&
+		ready = sta->mlo && READ_ONCE(msta->woe_authorized) &&
+			w == &msta->deflink.wcid && w->link_valid &&
+			w->link_id == READ_ONCE(msta->deflink_id) &&
+			!READ_ONCE(w->hw_key_idx) &&
 			READ_ONCE(msta->woe_setup_id) == READ_ONCE(msta->deflink_id) &&
-			msta->woe_setup_wcid == w->idx && msta->vif &&
+			READ_ONCE(msta->woe_setup_wcid) == w->idx && msta->vif &&
+			w->link_id < IEEE80211_MLD_MAX_NUM_LINKS &&
+			(single ?
+			 READ_ONCE(sta->valid_links) == BIT(w->link_id) :
+			 (sec_id < IEEE80211_MLD_MAX_NUM_LINKS &&
+			  READ_ONCE(sta->valid_links) == (BIT(w->link_id) | BIT(sec_id)))) &&
 			READ_ONCE(msta->woe_link_gen) == READ_ONCE(msta->vif->woe_link_gen) &&
 			READ_ONCE(msta->deflink.woe_ptk_ready) &&
 			READ_ONCE(msta->deflink.woe_mld_secure) &&
 			mt7996_mlo_partner_ready(ps->dev, msta);
+		/* A member can be off-channel for a scan or between publications.
+		 * Do not infer an awake edge. Let a later verified RX/PS event
+		 * re-evaluate both members even if its PM bit did not change.
+		 */
+		if (!ready && sta->mlo && READ_ONCE(msta->woe_authorized) &&
+		    msta->woe_setup_wcid == peer->wcid) {
+			WRITE_ONCE(msta->woe_recheck_after,
+				   jiffies + msecs_to_jiffies(MT7996_MLO_RECHECK_MS));
+			WRITE_ONCE(msta->woe_recheck, true);
+		}
 	}
 	rcu_read_unlock();
 	return ready;
@@ -423,11 +495,11 @@ static void mt7996_woe_ps_work(struct work_struct *work)
 		/* Sample NPU monotonic epochs and flush pending CPU_DMAD
 		 * strictly outside ps->lock (serialized by ps->io).
 		 */
-		if (ps->tcf && READ_ONCE(peer->bound) &&
+		if ((ps->tcf || READ_ONCE(peer->mlo)) && READ_ONCE(peer->bound) &&
 		    READ_ONCE(peer->applied) && !READ_ONCE(peer->wanted) &&
 		    !time_after(READ_ONCE(peer->due), jiffies))
 			mt7996_ps_hw_snapshot(ps->dev, READ_ONCE(peer->phy_idx),
-					      &hw);
+					      READ_ONCE(peer->mlo), &hw);
 
 		spin_lock_irqsave(&ps->lock, flags);
 		if (!peer->pending || time_after(peer->due, jiffies))
@@ -444,6 +516,11 @@ static void mt7996_woe_ps_work(struct work_struct *work)
 		}
 		if (!target)
 			peer->sleep_pending = false;
+		if (target && peer->mlo && READ_ONCE(zte_mlo_ps_bypass)) {
+			peer->sleep_pending = false;
+			peer->wanted = peer->applied;
+			goto unlock;
+		}
 		if (!target && peer->applied && !mt7996_ps_wake_ready(ps, peer)) {
 			/* A later valid wake may retry a failed identity check. */
 			if (!peer->pending)
@@ -645,6 +722,7 @@ static void mt7996_woe_ps_owner(struct mt7996_zte_woe_ctx *ctx,
 		peer->rearms = peer->mlo ? link->sta->woe_mlo_rearms : 0;
 		peer->timing = false;
 		peer->hw_target_set = false;
+		peer->dmad_target_set = false;
 		peer->idm_waits = 0;
 		peer->dmad_waits = 0;
 		peer->backoffs = 0;
@@ -671,11 +749,12 @@ static void mt7996_woe_ps_owner(struct mt7996_zte_woe_ctx *ctx,
 		peer->phy_idx = link->wcid.phy_idx;
 		ether_addr_copy(peer->mac, mac);
 		peer->pending = false;
-		/* MLO reservations start on IDM. Only the live binding may
-		 * release that gate, through the normal verified wake path.
+		/* In OEM mode (zte_mlo_ps_bypass=1), MLO starts directly on HW
+		 * WOE without IDM CPU punting. Legacy IDM mode starts behind
+		 * the IDM wake fence until verified awake.
 		 */
-		peer->applied = peer->mlo;
-		peer->wanted = peer->mlo;
+		peer->applied = peer->mlo && !READ_ONCE(zte_mlo_ps_bypass);
+		peer->wanted = peer->applied;
 		peer->retries = 0;
 		/* Atomic lookup also catches a drain completed before bind. */
 		status = zte_wifi_mld_generation(peer->wcid, port, mac, &peer->generation);
@@ -687,11 +766,20 @@ static void mt7996_woe_ps_owner(struct mt7996_zte_woe_ctx *ctx,
 			wiphy_work_queue(mt76_hw(ps->dev)->wiphy, &ps->dev->woe_rekey_work);
 		}
 		if (peer->mlo) {
-			rcu_read_lock();
-			mt7996_woe_ps_request(ps, peer,
-				test_bit(MT_WCID_FLAG_PS, &link->wcid.flags) ||
-				!mt7996_mlo_partner_ready(ps->dev, link->sta));
-			rcu_read_unlock();
+			if (READ_ONCE(zte_mlo_ps_bypass)) {
+				WRITE_ONCE(link->sta->woe_recheck, false);
+			} else {
+				bool gate;
+
+				rcu_read_lock();
+				gate = test_bit(MT_WCID_FLAG_PS, &link->wcid.flags) ||
+				       !mt7996_mlo_partner_ready(ps->dev, link->sta);
+				WRITE_ONCE(link->sta->woe_recheck_after,
+					   jiffies + msecs_to_jiffies(MT7996_MLO_RECHECK_MS));
+				WRITE_ONCE(link->sta->woe_recheck, gate);
+				mt7996_woe_ps_request(ps, peer, gate);
+				rcu_read_unlock();
+			}
 		} else if (!READ_ONCE(link->twt.flowid_mask) &&
 		    (test_bit(MT_WCID_FLAG_PS, &link->wcid.flags) ||
 		     (READ_ONCE(link->woe_pm_fallback) &&
@@ -755,6 +843,16 @@ void mt7996_zte_woe_ps_event(struct mt7996_dev *dev,
 		asleep = test_bit(MT_WCID_FLAG_PS, &link->wcid.flags);
 	}
 	port = READ_ONCE(link->woe_vport);
+	if (!port && !asleep && !ps->stopped && link->sta &&
+	    READ_ONCE(link->sta->woe_authorized) &&
+	    READ_ONCE(link->sta->woe_recheck) &&
+	    !time_after(READ_ONCE(link->sta->woe_recheck_after), jiffies)) {
+		if (mt7996_mlo_partner_ready(dev, link->sta))
+			wiphy_work_queue(mt76_hw(dev)->wiphy, &dev->woe_rekey_work);
+		else
+			WRITE_ONCE(link->sta->woe_recheck_after,
+				   jiffies + msecs_to_jiffies(MT7996_MLO_RECHECK_MS));
+	}
 	if (port < MT7996_PS_BASE || port >= MT7996_PS_END)
 		goto out;
 	peer = &ps->peers[port - MT7996_PS_BASE];
@@ -765,8 +863,24 @@ void mt7996_zte_woe_ps_event(struct mt7996_dev *dev,
 			ps->mcu++;
 		else
 			ps->rx++;
-		if (peer->mlo)
-			asleep |= !mt7996_mlo_partner_ready(dev, link->sta);
+		if (peer->mlo) {
+			struct mt7996_sta *msta = link->sta;
+
+			if (READ_ONCE(zte_mlo_ps_bypass)) {
+				WRITE_ONCE(msta->woe_recheck, false);
+				if (peer->applied || peer->wanted)
+					mt7996_woe_ps_request(ps, peer, false);
+				goto out;
+			}
+			asleep |= !mt7996_mlo_partner_ready(dev, msta);
+			if (asleep) {
+				WRITE_ONCE(msta->woe_recheck_after,
+					   jiffies + msecs_to_jiffies(MT7996_MLO_RECHECK_MS));
+				WRITE_ONCE(msta->woe_recheck, true);
+			} else {
+				WRITE_ONCE(msta->woe_recheck, false);
+			}
+		}
 		mt7996_woe_ps_request(ps, peer, asleep);
 	}
 out:
@@ -786,16 +900,20 @@ static void mt7996_mlo_admit(struct mt7996_woe_ps *ps, struct ieee80211_vif *vif
 	int ret;
 
 	spin_lock_irqsave(&ps->lock, flags);
-	if (ps->stopped || !msta->woe_mlo_pending || link->woe_vport)
+	if (ps->stopped || !READ_ONCE(msta->woe_authorized) ||
+	    !msta->woe_mlo_pending || link->woe_vport)
 		goto out;
 	if (READ_ONCE(link->woe_retry)) {
 		if (time_after(link->woe_retry_due, jiffies) ||
-		    test_bit(MT_WCID_FLAG_PS, &link->wcid.flags))
+		    (!READ_ONCE(zte_mlo_ps_bypass) &&
+		     test_bit(MT_WCID_FLAG_PS, &link->wcid.flags)))
 			goto out;
 		msta->woe_mlo_rearms++;
 	}
 	spin_unlock_irqrestore(&ps->lock, flags);
+	WRITE_ONCE(msta->woe_reassess, READ_ONCE(msta->woe_reassess) + 1);
 	ret = mt7996_zte_woe_sta_update(ps->dev, vif, sta, true);
+	WRITE_ONCE(msta->woe_route_status, ret);
 	spin_lock_irqsave(&ps->lock, flags);
 	if (!ps->stopped && !link->woe_vport && mt7996_mlo_transient(ret) &&
 	    msta->woe_mlo_rearms < MT7996_MLO_REARMS) {
@@ -805,6 +923,13 @@ static void mt7996_mlo_admit(struct mt7996_woe_ps *ps, struct ieee80211_vif *vif
 	msta->woe_mlo_pending = false;
 	/* A successful admission may already have retired again. */
 	if (!link->woe_vport) {
+		/* Exhaustion is not a lifetime ban. A genuine awake RX/MCU
+		 * report can request another key walk, rate-limited per STA.
+		 */
+		WRITE_ONCE(msta->woe_recheck_after,
+			   jiffies + msecs_to_jiffies(MT7996_MLO_RECHECK_MS));
+		WRITE_ONCE(msta->woe_recheck,
+			   mt7996_mlo_transient(ret) && !ps->stopped);
 		WRITE_ONCE(link->woe_retry, false);
 		__clear_bit(link->wcid.idx, ps->retry_wait);
 		spin_unlock_irqrestore(&ps->lock, flags);
@@ -910,7 +1035,8 @@ void mt7996_zte_woe_reconcile(struct mt7996_dev *dev,
 		msta->woe_mlo_pending = msta->vif == (void *)vif->drv_priv &&
 			msta->woe_link_gen == msta->vif->woe_link_gen &&
 			msta->woe_setup_wcid == idx && msta->woe_setup_id == msta->deflink_id &&
-			link->woe_ptk_ready && link->woe_mld_secure && !link->wcid.hw_key_idx;
+			READ_ONCE(msta->woe_authorized) && link->woe_ptk_ready &&
+			link->woe_mld_secure && !link->wcid.hw_key_idx;
 		if (msta->woe_mlo_pending)
 			mt7996_mlo_admit(ps, vif, sta);
 		else {
@@ -969,6 +1095,75 @@ mt7996_woe_band_by_txq(struct mt7996_zte_woe_ctx *ctx, struct mt76_queue *q)
 	return NULL;
 }
 
+static struct mt7996_woe_band *
+mt7996_woe_band_by_txq_any(struct mt7996_zte_woe_ctx *ctx, struct mt76_queue *q)
+{
+	u32 i;
+
+	if (!ctx)
+		return NULL;
+	for (i = 0; i < ZTE_WOE_MAX_PORTS; i++) {
+		if (ctx->bands[i].configured && ctx->bands[i].tx_q == q)
+			return &ctx->bands[i];
+	}
+	return NULL;
+}
+
+/* Called by woe_tx under RCU. Report the requested owner separately from
+ * the programmed hardware state exported in zx279133_wifi. Do no MMIO,
+ * rate polling or per-packet accounting here.
+ */
+const char *mt7996_zte_woe_status(struct mt7996_dev *dev, struct ieee80211_sta *sta,
+				   u8 *id, u16 *wcid)
+{
+	struct mt7996_zte_woe_ctx *ctx = READ_ONCE(dev->mt76.woe);
+	struct mt7996_sta *msta = (void *)sta->drv_priv;
+	struct mt7996_sta_link *link = &msta->deflink;
+	struct mt7996_woe_ps_peer *peer;
+	const char *why = "stale";
+	unsigned long flags;
+	u8 port;
+
+	*id = 0xff;
+	*wcid = 0xffff;
+	if (!ctx || !READ_ONCE(ctx->active) || READ_ONCE(ctx->ser_in_progress))
+		return "disabled";
+	if (!sta->mlo)
+		return "none";
+	if (!READ_ONCE(msta->woe_authorized) || !READ_ONCE(link->woe_ptk_ready) ||
+	    !READ_ONCE(link->woe_mld_secure))
+		return "wait_key";
+	spin_lock_irqsave(&ctx->ps.lock, flags);
+	port = READ_ONCE(link->woe_vport);
+	if (!port) {
+		if (READ_ONCE(msta->woe_route_status) == -ENOSPC)
+			why = "wait_slot";
+		else if (READ_ONCE(link->woe_retry) || READ_ONCE(msta->woe_recheck))
+			why = "retry";
+		else
+			why = "wait_link";
+		goto out;
+	}
+	if (port < MT7996_PS_BASE || port >= MT7996_PS_END)
+		goto out;
+	peer = &ctx->ps.peers[port - MT7996_PS_BASE];
+	if (!peer->bound || ctx->ps.stopped || !peer->mlo ||
+	    peer->wcid != link->wcid.idx || mt7996_ps_station(&ctx->ps, peer) != sta)
+		goto out;
+	if (!READ_ONCE(zte_mlo_ps_bypass) &&
+	    (peer->wanted || test_bit(MT_WCID_FLAG_PS, &link->wcid.flags) ||
+	     !mt7996_mlo_partner_ready(dev, msta))) {
+		why = "ps";
+		goto out;
+	}
+	*id = link->wcid.link_id;
+	*wcid = peer->wcid;
+	why = peer->applied || peer->sleep_pending ? "drain" : "eligible";
+out:
+	spin_unlock_irqrestore(&ctx->ps.lock, flags);
+	return why;
+}
+
 /* Kernel 428 WOE wifi_ops callbacks */
 static u32 mt7996_woe_cb_read_hw_didx(void *priv, u32 woe_id)
 {
@@ -1015,26 +1210,41 @@ static void mt7996_woe_cb_notify_cpu_dmad_done(void *priv, u32 woe_id)
 	mt7996_woe_flush_pending_cpu_dmad(b);
 }
 
-static void mt7996_ps_hw_snapshot(struct mt7996_dev *dev, u8 band_idx,
+static bool mt7996_ps_ring_snapshot(struct mt7996_zte_woe_ctx *ctx, u8 band,
+				     u64 *submitted, u64 *consumed)
+{
+	struct mt7996_woe_band *b;
+
+	if (band >= ZTE_WOE_MAX_PORTS)
+		return false;
+	b = &ctx->bands[band];
+	if (!b->configured || !b->enabled)
+		return false;
+	mt7996_woe_flush_pending_cpu_dmad(b);
+	if (READ_ONCE(b->cpu_dmad_pending))
+		return false;
+	return !zte_woe_cpu_dmad_epoch(b->woe_id, submitted, consumed);
+}
+
+static void mt7996_ps_hw_snapshot(struct mt7996_dev *dev, u8 band_idx, bool dual,
 				  struct mt7996_ps_hw_snap *hw)
 {
 	struct mt7996_zte_woe_ctx *ctx = READ_ONCE(dev->mt76.woe);
-	struct mt7996_woe_band *b;
-	u64 sub = 0, cons = 0;
 
 	memset(hw, 0, sizeof(*hw));
-	if (ctx && band_idx < ZTE_WOE_MAX_PORTS &&
-	    ctx->bands[band_idx].configured) {
-		b = &ctx->bands[band_idx];
-		mt7996_woe_flush_pending_cpu_dmad(b);
-		if (!zte_woe_cpu_dmad_epoch(b->woe_id, &sub, &cons)) {
-			hw->dmad_submitted = sub;
-			hw->dmad_consumed = cons;
-			hw->valid = true;
-		}
-	}
-	zte_wifi_idm_q11_epoch(&hw->idm_started, &hw->idm_done,
-			       &hw->idm_pending);
+	if (!ctx || !READ_ONCE(ctx->active) || READ_ONCE(ctx->ser_in_progress))
+		return;
+	zte_wifi_idm_q11_epoch(&hw->idm_started, &hw->idm_done, &hw->idm_pending);
+	if (!mt7996_ps_ring_snapshot(ctx, band_idx, &hw->dmad_submitted,
+				       &hw->dmad_consumed))
+		return;
+	if (dual && (band_idx ^ 1) < ZTE_WOE_MAX_PORTS &&
+	    ctx->bands[band_idx ^ 1].configured &&
+	    ctx->bands[band_idx ^ 1].enabled &&
+	    !mt7996_ps_ring_snapshot(ctx, band_idx ^ 1,
+				     &hw->partner_submitted, &hw->partner_consumed))
+		return;
+	hw->valid = true;
 }
 
 static const struct zte_woe_wifi_ops mt7996_zte_woe_hw_ops = {
@@ -1049,7 +1259,10 @@ static bool mt7996_woe_op_tx_sync_idx(struct mt76_dev *mdev,
 				      struct mt76_queue *q)
 {
 	struct mt7996_zte_woe_ctx *ctx = mdev->woe;
-	struct mt7996_woe_band *b = mt7996_woe_band_by_txq(ctx, q);
+	/* Match configured WOE TX queues even while ctx->ser_in_progress is set
+	 * so mt76_dma_reset_tx_queue() preserves tx_dmad_ring_pa during L1 SER.
+	 */
+	struct mt7996_woe_band *b = mt7996_woe_band_by_txq_any(ctx, q);
 
 	if (!b || !b->info.tx_dmad_ring_pa || !q->regs)
 		return false;
@@ -1437,6 +1650,8 @@ void mt7996_zte_woe_init(struct mt7996_dev *dev)
 
 		b->token_start = b->info.token_start;
 		b->token_end = b->token_start + b->info.token_count - 1;
+		if (!i && b->token_start > ctx->native_token_size)
+			goto fail;
 		if (i && b->token_start <= ctx->bands[0].token_end)
 			goto fail;
 		if (zte_woe_register_wifi_ops(i, &mt7996_zte_woe_hw_ops, b)) {
@@ -1466,7 +1681,7 @@ void mt7996_zte_woe_init(struct mt7996_dev *dev)
 	 * submit until both physical queues exist and have been validated.
 	 */
 	mdev->token_start = 0;
-	mdev->token_size = 1024;
+	mdev->token_size = ctx->bands[0].token_start;
 	mdev->woe = ctx;
 	mdev->woe_ops = &mt7996_mt76_woe_ops;
 	return;
@@ -1475,6 +1690,41 @@ fail:
 	while (i)
 		zte_woe_unregister_wifi_ops(--i);
 	dev_warn(mdev->dev, "WOE port setup failed, using native TX\n");
+}
+
+void mt7996_zte_woe_get_red_tokens(struct mt7996_dev *dev, u16 pools[4])
+{
+	struct mt7996_zte_woe_ctx *ctx = READ_ONCE(dev->mt76.woe);
+
+	if (ctx && ctx->bands[0].configured && ctx->bands[1].configured &&
+	    !READ_ONCE(ctx->ser_in_progress)) {
+		u16 b0 = ctx->bands[0].info.token_count;
+		u16 b1 = ctx->bands[1].info.token_count;
+
+		pools[0] = b0 ?: 16384;
+		pools[1] = b1 ?: 16384;
+		pools[2] = b1 ?: 16384;
+		pools[3] = dev->mt76.token_size;
+		return;
+	}
+
+	pools[0] = 16384;
+	pools[1] = 16384;
+	pools[2] = 16384;
+	pools[3] = min_t(u16, dev->mt76.token_size, 16384);
+}
+
+/* Hold kernel WOE datapath mode across an in-place L1 SER window so
+ * woe_enable(i, 0) does not disarm PPU D-16 / WLTBL / MLD child vports.
+ */
+void mt7996_zte_woe_ser_begin(struct mt7996_dev *dev)
+{
+	struct mt7996_zte_woe_ctx *ctx = dev->mt76.woe;
+
+	if (!ctx || !READ_ONCE(ctx->active) || ctx->ser_in_progress)
+		return;
+	ctx->ser_l1_recover = true;
+	zte_woe_ser_begin();
 }
 
 /* Called with no active TX worker or RX pollers during reset/removal.
@@ -1495,6 +1745,7 @@ void mt7996_zte_woe_ser_enter(struct mt7996_dev *dev)
 	for (i = 0; i < ZTE_WOE_MAX_PORTS; i++) {
 		struct mt7996_woe_band *b = &ctx->bands[i];
 
+		b->reset_ready = false;
 		if (b->enabled && !woe_set_ser_mode(i, 1))
 			b->reset_ready = true;
 	}
@@ -1560,6 +1811,208 @@ static void mt7996_woe_detach(struct mt7996_dev *dev, bool probe_rollback)
 	mdev->token_start = ctx->native_token_start;
 	mdev->token_size = ctx->native_token_size;
 	WRITE_ONCE(mdev->woe, NULL);
+	if (ctx->ser_l1_recover) {
+		ctx->ser_l1_recover = false;
+		zte_woe_ser_abort();
+	}
+}
+
+/* Reset WOE TX rings and software state in place during L1 SER after WFDMA
+ * has stopped and before mt76_dma_reset_tx_queue() re-syncs ring bases.
+ * Returns false on any error so caller falls back cleanly to mt7996_zte_woe_exit().
+ */
+bool mt7996_zte_woe_ser_reset(struct mt7996_dev *dev)
+{
+	struct mt76_dev *mdev = &dev->mt76;
+	struct mt7996_zte_woe_ctx *ctx = mdev->woe;
+	unsigned int i;
+	int cpu;
+
+	if (!ctx || !ctx->ser_l1_recover || !ctx->ser_in_progress)
+		return false;
+
+	for (i = 0; i < ZTE_WOE_MAX_PORTS; i++) {
+		struct mt7996_woe_band *b = &ctx->bands[i];
+
+		if (!b->tx_q || !b->reset_ready) {
+			dev_warn(mdev->dev,
+				 "WOE%u not ready for in-place L1 SER reset\n", i);
+			return false;
+		}
+	}
+
+	if (ctx->ps.tcf) {
+		int ret = zte_woe_tcf_ser_pair();
+
+		if (ret) {
+			dev_warn(mdev->dev,
+				 "WOE TCF L1 SER pair reset failed: %d\n", ret);
+			for (i = 0; i < ZTE_WOE_MAX_PORTS; i++)
+				ctx->bands[i].reset_ready = false;
+			return false;
+		}
+	} else {
+		for (i = 0; i < ZTE_WOE_MAX_PORTS; i++) {
+			int ret = woe_ser_reset_tx(i);
+
+			if (ret) {
+				dev_warn(mdev->dev,
+					 "WOE%u L1 SER tx_reset failed: %d\n",
+					 i, ret);
+				goto fail_fence;
+			}
+		}
+		for (i = 0; i < ZTE_WOE_MAX_PORTS; i++) {
+			int ret = woe_set_ser_mode(i, 0);
+
+			if (ret) {
+				dev_warn(mdev->dev,
+					 "WOE%u L1 SER exit mode failed: %d\n",
+					 i, ret);
+				goto fail_fence;
+			}
+		}
+	}
+
+	/* All NAPIs and tx_worker are stopped: clear any stale pre-SER state. */
+	if (ctx->pcpu_free) {
+		for_each_possible_cpu(cpu) {
+			struct mt7996_zte_woe_free_batch *batch =
+				per_cpu_ptr(ctx->pcpu_free, cpu);
+
+			for (i = 0; i < ZTE_WOE_MAX_PORTS; i++) {
+				batch->count[i] = 0;
+				batch->need_sync[i] = false;
+			}
+		}
+	}
+	for (i = 0; i < ZTE_WOE_MAX_PORTS; i++) {
+		struct mt7996_woe_band *b = &ctx->bands[i];
+		unsigned long flags;
+
+		spin_lock_irqsave(&b->cpu_tx_lock, flags);
+		b->cpu_dmad_pending = false;
+		b->pending_cpu_dmad_wr = 0;
+		spin_unlock_irqrestore(&b->cpu_tx_lock, flags);
+	}
+
+	for (i = 0; i < ZTE_WOE_MAX_PORTS; i++) {
+		struct mt7996_woe_band *b = &ctx->bands[i];
+
+		if (zte_woe_register_wifi_ops(i, &mt7996_zte_woe_hw_ops, b)) {
+			dev_warn(mdev->dev,
+				 "WOE%u L1 SER register_wifi_ops failed\n", i);
+			while (i) {
+				--i;
+				zte_woe_unregister_wifi_ops(i);
+				ctx->bands[i].configured = false;
+			}
+			goto fail_fence;
+		}
+		b->configured = true;
+	}
+
+	return true;
+
+fail_fence:
+	for (i = 0; i < ZTE_WOE_MAX_PORTS; i++) {
+		(void)woe_set_ser_mode(i, 1);
+		ctx->bands[i].reset_ready = false;
+	}
+	return false;
+}
+
+static void mt7996_woe_ps_resume(struct mt7996_woe_ps *ps)
+{
+	unsigned long flags;
+	unsigned int i;
+
+	spin_lock_irqsave(&ps->lock, flags);
+	ps->stopped = false;
+	for (i = 0; i < ARRAY_SIZE(ps->peers); i++) {
+		struct mt7996_woe_ps_peer *peer = &ps->peers[i];
+
+		if (!peer->bound)
+			continue;
+		/* mt7996_mac_reset_sta_ps() woke every STA while ps was stopped;
+		 * queue an immediate wake sync for any peer still marked asleep.
+		 */
+		if (peer->wanted || peer->applied || peer->sleep_pending) {
+			peer->sleep_pending = false;
+			peer->hw_target_set = false;
+			peer->dmad_target_set = false;
+			peer->wanted = false;
+			peer->pending = true;
+			peer->due = jiffies;
+			peer->retries = 0;
+		}
+	}
+	spin_unlock_irqrestore(&ps->lock, flags);
+	mt7996_ps_reschedule(ps);
+}
+
+/* Called in mt7996_mac_reset_work() immediately after mt7996_dma_start() while
+ * NAPIs, tx_worker, and mac80211 TX queues are still stopped.
+ */
+void mt7996_zte_woe_ser_resume(struct mt7996_dev *dev, bool recovered)
+{
+	struct mt76_dev *mdev = &dev->mt76;
+	struct mt7996_zte_woe_ctx *ctx = mdev->woe;
+	struct mt76_queue *q[ZTE_WOE_MAX_PORTS] = {};
+	unsigned int i;
+
+	if (!ctx || !ctx->ser_l1_recover)
+		return;
+
+	if (!recovered) {
+		dev_warn(mdev->dev,
+			 "L1 SER firmware recovery incomplete, detaching WOE\n");
+		goto fail;
+	}
+
+	for (i = 0; i < ZTE_WOE_MAX_PORTS; i++) {
+		struct mt7996_woe_band *b = &ctx->bands[i];
+
+		if (!b->configured || !b->tx_q || woe_enable(i, 1U)) {
+			dev_warn(mdev->dev,
+				 "WOE%u L1 SER re-enable failed, detaching WOE\n", i);
+			goto fail;
+		}
+		WRITE_ONCE(b->enabled, true);
+	}
+
+	ctx->ser_l1_recover = false;
+	WRITE_ONCE(ctx->ser_in_progress, false);
+	WRITE_ONCE(ctx->active, true);
+	zte_woe_ser_commit();
+	mt7996_woe_ps_resume(&ctx->ps);
+	dev_info(mdev->dev, "WOE L1 SER recovered in place\n");
+	return;
+
+fail:
+	for (i = 0; i < ZTE_WOE_MAX_PORTS; i++) {
+		struct mt7996_woe_band *b = &ctx->bands[i];
+
+		q[i] = b->tx_q;
+		b->reset_ready = false;
+		if (b->enabled)
+			(void)woe_enable(i, 0U);
+		WRITE_ONCE(b->enabled, false);
+		(void)woe_set_ser_mode(i, 1);
+		if (b->configured)
+			zte_woe_unregister_wifi_ops(i);
+		b->configured = false;
+	}
+	mt76_clear(dev, MT_WFDMA0_GLO_CFG, MT_WFDMA0_GLO_CFG_TX_DMA_EN);
+	usleep_range(1000, 2000);
+	mt7996_zte_woe_exit(dev);
+	for (i = 0; i < ZTE_WOE_MAX_PORTS; i++) {
+		if (q[i])
+			mt76_queue_reset(dev, q[i], true);
+	}
+	mt76_set(dev, MT_WFDMA0_GLO_CFG, MT_WFDMA0_GLO_CFG_TX_DMA_EN);
+	dev_warn(mdev->dev,
+		 "WOE disabled after L1 SER resume failure, using native TX\n");
 }
 
 /* Called once, after band 1 registration but before ieee80211_register_hw.
@@ -1733,7 +2186,7 @@ void mt7996_zte_woe_check_tx_ba(struct mt7996_dev *dev,
 	unsigned long now, next;
 	u16 idx;
 
-	if (!dev || !wcid || !wcid->sta || wcid->sta_disabled || tid >= 6U)
+	if (!dev || !wcid || !wcid->sta || wcid->sta_disabled || tid >= 8U)
 		return;
 	def_wcid = READ_ONCE(wcid->def_wcid) ?: wcid;
 	if (!def_wcid->sta || def_wcid->sta_disabled)
@@ -1903,11 +2356,10 @@ static bool mt7996_mld5_members(struct mt7996_dev *dev,
 	u8 id = msta->woe_setup_id, other = msta->seclink_id;
 	u8 other_band = msta->deflink.wcid.phy_idx == 1 ? 0 : 1;
 
-	if (!msta->woe_mlo_pending || msta->vif != mvif ||
+	if (!READ_ONCE(msta->woe_authorized) || !msta->woe_mlo_pending ||
+	    msta->vif != mvif ||
 	    msta->woe_link_gen != mvif->woe_link_gen ||
 	    id >= IEEE80211_MLD_MAX_NUM_LINKS ||
-	    other >= IEEE80211_MLD_MAX_NUM_LINKS || other == id ||
-	    sta->valid_links != (BIT(id) | BIT(other)) ||
 	    (sta->valid_links & vif->active_links) != sta->valid_links ||
 	    (sta->valid_links & vif->valid_links) != sta->valid_links ||
 	    id != sta->deflink.link_id || id != msta->deflink_id ||
@@ -1916,6 +2368,14 @@ static bool mt7996_mld5_members(struct mt7996_dev *dev,
 	    !msta->deflink.woe_mld_secure || msta->deflink.wcid.hw_key_idx ||
 	    !sta->deflink.eht_cap.has_eht || sta->deflink.sta != sta ||
 	    !is_valid_ether_addr(sta->deflink.addr))
+		return false;
+
+	if ((other == IEEE80211_LINK_UNSPECIFIED || other == id) &&
+	    sta->valid_links == BIT(id))
+		return true;
+
+	if (other >= IEEE80211_MLD_MAX_NUM_LINKS || other == id ||
+	    sta->valid_links != (BIT(id) | BIT(other)))
 		return false;
 
 	ls = mt7996_sta_link_protected(dev, msta, other);
@@ -1940,7 +2400,8 @@ static bool mt7996_mld5_members(struct mt7996_dev *dev,
 		return false;
 
 	phy = mt76_vif_link_phy(&vl->mt76);
-	return phy && phy->band_idx == other_band && vl->mt76.ctx->def.chan &&
+	return phy && phy->band_idx == other_band && vl->mt76.ctx &&
+	       vl->mt76.ctx->def.chan &&
 	       vl->mt76.ctx->def.chan->band ==
 		       (other_band ? NL80211_BAND_5GHZ : NL80211_BAND_2GHZ) &&
 	       conf->chanreq.oper.chan == vl->mt76.ctx->def.chan;
@@ -1971,17 +2432,32 @@ static int mt7996_mld5_vport(struct mt7996_dev *dev, struct ieee80211_vif *vif,
 	    !dev->recovery.hw_init_done || dev->recovery.hw_full_reset ||
 	    dev->recovery.restart ||
 	    (ieee80211_vif_is_mld(vif) ?
-	     hweight16(sta->valid_links) != (sta->mlo ? 2 : 1) :
+	     (sta->mlo ? (hweight16(sta->valid_links) != 1 &&
+			  hweight16(sta->valid_links) != 2) :
+			 hweight16(sta->valid_links) != 1) :
 	     (sta->mlo || sta->valid_links != 0)))
 		return ret;
 
 	mutex_lock(&dev->mt76.mutex);
 	if (sta->mlo && (!ieee80211_vif_is_mld(vif) ||
-			 !mt7996_mld5_members(dev, vif, sta)))
+			 !mt7996_mld5_members(dev, vif, sta))) {
+		/* Missing peer publication can race authorization. Do not
+		 * turn an invalidated association into a new retry.
+		 */
+		if (READ_ONCE(msta->woe_authorized) && msta->woe_mlo_pending &&
+		    msta->woe_setup_id == msta->deflink_id &&
+		    msta->woe_setup_wcid == msta->deflink.wcid.idx &&
+		    msta->vif == mvif && msta->woe_link_gen == mvif->woe_link_gen)
+			ret = -EAGAIN;
 		goto out;
+	}
 	id = msta->deflink_id;
 	band = msta->deflink.wcid.phy_idx;
-	if (band > 1 || (!band && (sta->mlo || !zte_mld2)) || msta->vif != mvif ||
+	/* Use the actual setup WCID and its matching BSS/ring on either band.
+	 * A live 5 GHz member must never impersonate a 2.4 GHz setup WCID.
+	 * Dual-link admission always starts behind the IDM wake fence.
+	 */
+	if (band > 1 || (!band && !zte_mld2) || msta->vif != mvif ||
 	    id >= IEEE80211_MLD_MAX_NUM_LINKS)
 		goto out;
 	if (ieee80211_vif_is_mld(vif)) {
@@ -2015,11 +2491,28 @@ static int mt7996_mld5_vport(struct mt7996_dev *dev, struct ieee80211_vif *vif,
 	    conf->link_id != id || conf->csa_active ||
 	    !conf->enable_beacon || !conf->bssid ||
 	    !ether_addr_equal(conf->addr, conf->bssid) || !is_valid_ether_addr(conf->addr) ||
-	    (ieee80211_vif_is_mld(vif) && ether_addr_equal(conf->addr, vif->addr)))
+	    (!sta->mlo && ieee80211_vif_is_mld(vif) &&
+	     ether_addr_equal(conf->addr, vif->addr)))
 		goto out;
+	if (sta->mlo && msta->seclink_id < IEEE80211_MLD_MAX_NUM_LINKS &&
+	    msta->seclink_id != id) {
+		/* The AP MLD address may coincide with one link address. It is
+		 * the two distinct BSS rows, not the netdev address, that own
+		 * the hardware mapping. Both were validated under this mutex.
+		 */
+		u8 other = msta->seclink_id;
+		struct ieee80211_bss_conf *alt;
+		struct mt7996_vif_link *avl;
+
+		alt = link_conf_dereference_protected(vif, other);
+		avl = mt7996_vif_link(dev, vif, other);
+		if (!alt || !avl || vl->mt76.idx == avl->mt76.idx ||
+		    ether_addr_equal(conf->addr, alt->addr))
+			goto out;
+	}
 
 	phy = mt76_vif_link_phy(&vl->mt76);
-	if (!phy || phy->band_idx != band || !vl->mt76.ctx->def.chan ||
+	if (!phy || phy->band_idx != band || !vl->mt76.ctx || !vl->mt76.ctx->def.chan ||
 	    vl->mt76.ctx->def.chan->band !=
 		    (band ? NL80211_BAND_5GHZ : NL80211_BAND_2GHZ) ||
 	    !conf->chanreq.oper.chan ||
@@ -2044,7 +2537,8 @@ out:
 
 	if (sta->mlo)
 		ret = zte_wifi_mld_add_ps(ndev, bssid, bss_idx, wcid, sta->addr,
-					  zte_mld5_direct, band, true);
+					  zte_mld5_direct, band,
+					  !READ_ONCE(zte_mlo_ps_bypass));
 	else if (band)
 		ret = zte_wifi_mld5_add(ndev, bssid, bss_idx, wcid, sta->addr,
 					zte_mld5_direct);

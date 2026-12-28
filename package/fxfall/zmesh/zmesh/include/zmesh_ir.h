@@ -349,6 +349,7 @@ struct zmesh_roam_req_ir {
 	uint8_t  dst_op_class;
 	uint16_t disassoc_timer;
 	uint8_t  steer_flags;  /* ZMESH_STEER_F_* */
+	bool     wildcard_target; /* 1905.1 TLV 0x9B wildcard FF:FF:FF:FF:FF:FF target */
 	uint8_t  cand_count;
 	char     cand_nr_hex[ZMESH_MAX_BTM_CANDS][34];
 	char     ifname[16];

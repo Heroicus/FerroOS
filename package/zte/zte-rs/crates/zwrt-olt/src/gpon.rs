@@ -419,7 +419,7 @@ impl GponMacHal {
         fabric::validate_pon_port(pon)?;
         let raw = self.bus.read32(regs::pon_reg(greg::ROGUE_RESULT, pon))?;
         if (raw & 0x8000_0000) != 0 {
-            Ok(Some((raw & 0x0f) as u8))
+            Ok(Some((raw & 0x7f) as u8))
         } else {
             Ok(None)
         }

@@ -16,6 +16,9 @@
 //!    opt-in policy outside this module.
 
 use std::fs;
+use std::sync::Arc;
+use std::collections::BTreeMap;
+use crate::telemetry::FrameDetails;
 use std::path::{Path, PathBuf};
 
 use zte_sys::json::JsonWriter;
@@ -29,6 +32,10 @@ pub const BLACKBOX_RING_CAPACITY: usize = 1024;
 pub const BLACKBOX_FREEZE_CAPACITY: usize = 512;
 /// Maximum pre-trigger frames copied into a freeze window (leaves >=256 slots for post-trigger).
 pub const BLACKBOX_FREEZE_MAX_PRE: usize = 256;
+/// Manual captures retain 60 historical and 60 subsequent observations.
+pub const BLACKBOX_FREEZE_POST: usize = 60;
+/// Only attended/triggered samples get the extra in-memory JSON detail.
+const DETAIL_WINDOW: u64 = 120;
 /// Fixed binary frame ABI version.
 pub const BLACKBOX_FRAME_VERSION: u16 = 1;
 /// Binary export magic header (`"F4BB"`).
@@ -56,6 +63,8 @@ pub const VALID_WAN_STATE: u64 = 1 << 11;
 pub const VALID_RATE_SLOTS: u64 = 1 << 12;
 pub const VALID_SEC_HW: u64 = 1 << 13;
 pub const VALID_FTTR: u64 = 1 << 14;
+pub const VALID_ZCAM_SYNC: u64 = 1 << 15;
+pub const VALID_SEC_FALLBACK: u64 = 1 << 16;
 
 /// `anomaly_flags` bitmask.
 pub const ANOMALY_PPU_RED_DROP: u16 = 1 << 0;
@@ -339,6 +348,10 @@ impl FlightFrame128 {
 
     /// Serialize this frame to honest JSON (`null` for any missing/uncollected field).
     pub fn write_json(&self, w: &mut JsonWriter) {
+        self.write_json_with_detail(w, None);
+    }
+
+    fn write_json_with_detail(&self, w: &mut JsonWriter, detail: Option<&FrameDetails>) {
         w.begin_obj();
         w.kv_u64("seq", self.seq);
         w.kv_u64("ts_sec", self.ts_sec);
@@ -392,9 +405,12 @@ impl FlightFrame128 {
         }
         if self.has_field(VALID_ZCAM) {
             w.kv_u64("zcam_used", self.zcam_used as u64);
-            w.kv_u64("zcam_sync_err_delta", self.zcam_sync_err_delta as u64);
         } else {
             w.kv_null("zcam_used");
+        }
+        if self.has_field(VALID_ZCAM_SYNC) {
+            w.kv_u64("zcam_sync_err_delta", self.zcam_sync_err_delta as u64);
+        } else {
             w.kv_null("zcam_sync_err_delta");
         }
         if self.has_field(VALID_WAN_RATE) {
@@ -419,6 +435,11 @@ impl FlightFrame128 {
         } else {
             w.kv_null("woe_punt_delta");
         }
+        if self.has_field(VALID_MLD_PS) {
+            w.kv_u64("mld_ps_err_delta", self.mld_ps_err_delta as u64);
+        } else {
+            w.kv_null("mld_ps_err_delta");
+        }
         if self.has_field(VALID_OPTICAL) && self.optical_rx_dbm_x100 != i16::MIN {
             w.kv_f64("optical_rx_dbm", self.optical_rx_dbm_x100 as f64 / 100.0, 2);
             if self.optical_tx_dbm_x100 != i16::MIN {
@@ -442,10 +463,18 @@ impl FlightFrame128 {
         }
         if self.has_field(VALID_SEC_HW) {
             w.kv_u64("sec_hw_pkts_delta", self.sec_hw_pkts_delta as u64);
-            w.kv_u64("sec_fallback_delta", self.sec_fallback_delta as u64);
         } else {
             w.kv_null("sec_hw_pkts_delta");
+        }
+        if self.has_field(VALID_SEC_FALLBACK) {
+            w.kv_u64("sec_fallback_delta", self.sec_fallback_delta as u64);
+        } else {
             w.kv_null("sec_fallback_delta");
+        }
+        if let Some(extra) = detail {
+            extra.write_json(w);
+        } else {
+            w.kv_null("detail");
         }
         w.kv_u64("crc32", self.crc32 as u64);
         w.end_obj();
@@ -464,6 +493,8 @@ pub struct ConntrackObservation {
 /// Raw counter reading fed into `BlackboxEngine::record_raw`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct RawBlackboxInput {
+    pub observation_gap: bool,
+    pub reset_hint: u32,
     pub ts_sec: u64,
     pub uptime_ms: u64,
     pub config_gen: u32,
@@ -507,17 +538,13 @@ pub struct DeltaTracker {
 
 impl DeltaTracker {
     fn step(prev: &mut Option<u64>, curr: Option<u64>, reset_bit: u32, reset_mask: &mut u32) -> Option<u64> {
+        // No extrapolation through a missing sample, rollover or source restart.
+        let old = std::mem::replace(prev, curr)?;
         let now = curr?;
-        let delta = match *prev {
-            Some(old) if now >= old => now - old,
-            Some(_) => {
-                *reset_mask |= reset_bit;
-                0
-            }
-            None => 0,
-        };
-        *prev = Some(now);
-        Some(delta)
+        if now < old {
+            *reset_mask |= reset_bit;
+        }
+        now.checked_sub(old)
     }
 
     pub fn compute_frame(
@@ -534,7 +561,13 @@ impl DeltaTracker {
 
         let mut valid = 0u64;
         let mut anomaly = 0u16;
-        let mut reset_mask = 0u32;
+        let mut reset_mask = input.reset_hint;
+        if input.observation_gap {
+            *self = Self::default();
+        }
+        if reset_mask & RESET_PPU_RED != 0 { self.prev_ppu_red = None; }
+        if reset_mask & RESET_WOE_PUNT != 0 { self.prev_woe_punt = None; }
+        if reset_mask & RESET_MLD_PS != 0 { self.prev_mld_ps = None; }
 
         if let Some(cpu) = input.cpu_total_x10 {
             f.cpu_total_x10 = cpu.min(1000);
@@ -568,13 +601,14 @@ impl DeltaTracker {
         }
         if let Some(zcam) = input.zcam_used {
             f.zcam_used = zcam;
-            if let Some(d) = Self::step(&mut self.prev_zcam_err, input.zcam_sync_err_total, RESET_ZCAM_ERR, &mut reset_mask) {
-                f.zcam_sync_err_delta = d.min(u16::MAX as u64) as u16;
-                if d > 0 {
-                    anomaly |= ANOMALY_ZCAM_SYNC_ERR;
-                }
-            }
             valid |= VALID_ZCAM;
+        }
+        if let Some(d) = Self::step(&mut self.prev_zcam_err, input.zcam_sync_err_total, RESET_ZCAM_ERR, &mut reset_mask) {
+            f.zcam_sync_err_delta = d.min(u16::MAX as u64) as u16;
+            if d > 0 {
+                anomaly |= ANOMALY_ZCAM_SYNC_ERR;
+            }
+            valid |= VALID_ZCAM_SYNC;
         }
         if let (Some(rx), Some(tx)) = (input.wan_rx_kbps, input.wan_tx_kbps) {
             f.wan_rx_kbps = rx;
@@ -635,13 +669,14 @@ impl DeltaTracker {
         }
         if let Some(d) = Self::step(&mut self.prev_sec_hw, input.sec_hw_pkts_total, RESET_SEC_HW, &mut reset_mask) {
             f.sec_hw_pkts_delta = d.min(u32::MAX as u64) as u32;
-            if let Some(fb) = Self::step(&mut self.prev_sec_fallback, input.sec_fallback_total, RESET_SEC_FALLBACK, &mut reset_mask) {
-                f.sec_fallback_delta = fb.min(u32::MAX as u64) as u32;
-                if fb > 0 {
-                    anomaly |= ANOMALY_SEC_FALLBACK;
-                }
-            }
             valid |= VALID_SEC_HW;
+        }
+        if let Some(fb) = Self::step(&mut self.prev_sec_fallback, input.sec_fallback_total, RESET_SEC_FALLBACK, &mut reset_mask) {
+            f.sec_fallback_delta = fb.min(u32::MAX as u64) as u32;
+            if fb > 0 {
+                anomaly |= ANOMALY_SEC_FALLBACK;
+            }
+            valid |= VALID_SEC_FALLBACK;
         }
         if let Some(onus) = input.fttr_online_onus {
             f.fttr_online_onus = onus;
@@ -801,6 +836,23 @@ pub struct FreezeWindow {
     sealed: bool,
 }
 
+impl FreezeMetadata {
+    pub fn write_fields(&self, w: &mut JsonWriter) {
+        w.kv_u64("freeze_id", self.freeze_id);
+        w.kv_str("reason", &self.reason);
+        w.kv_u64("trigger_seq", self.trigger_seq);
+        w.kv_u64("trigger_ts_sec", self.trigger_ts_sec);
+        w.kv_u64("pre_trigger_count", self.pre_trigger_count as u64);
+        w.kv_u64("post_trigger_count", self.post_trigger_count as u64);
+        w.kv_u64("post_trigger_target", BLACKBOX_FREEZE_POST as u64);
+        w.kv_bool("active", self.active);
+        w.kv_bool("sealed", self.sealed);
+        w.kv_bool("complete", self.post_trigger_count >= BLACKBOX_FREEZE_POST);
+        w.kv_bool("snapshot_ready", self.pre_trigger_count + self.post_trigger_count > 0);
+        w.kv_bool("final_ready", self.sealed && self.post_trigger_count >= BLACKBOX_FREEZE_POST);
+    }
+}
+
 impl Default for FreezeWindow {
     fn default() -> Self {
         Self::new()
@@ -876,7 +928,7 @@ impl FreezeWindow {
         frame.finalize_crc();
         slots[idx] = frame;
         self.post_count += 1;
-        if self.pre_count + self.post_count >= BLACKBOX_FREEZE_CAPACITY {
+        if self.post_count >= BLACKBOX_FREEZE_POST || self.pre_count + self.post_count >= BLACKBOX_FREEZE_CAPACITY {
             self.active = false;
             self.sealed = true;
         }
@@ -931,6 +983,8 @@ impl FreezeWindow {
 /// 64 KiB two-phase freeze window, and wrap-safe delta tracker.
 #[derive(Clone, Debug)]
 pub struct BlackboxEngine {
+    recent: BTreeMap<u64, Arc<FrameDetails>>,
+    captured: BTreeMap<u64, Arc<FrameDetails>>,
     ring: BlackboxRing,
     freeze: FreezeWindow,
     deltas: DeltaTracker,
@@ -948,6 +1002,8 @@ impl Default for BlackboxEngine {
 impl BlackboxEngine {
     pub fn new() -> Self {
         Self {
+            recent: BTreeMap::new(),
+            captured: BTreeMap::new(),
             ring: BlackboxRing::new(),
             freeze: FreezeWindow::new(),
             deltas: DeltaTracker::default(),
@@ -960,6 +1016,11 @@ impl BlackboxEngine {
     /// Record one sample tick. Even when `active_viewers == 0`, the unattended 1 Hz
     /// base ring keeps advancing with O(1) counters only (never touching NAND).
     pub fn record_raw(&mut self, input: RawBlackboxInput, active_viewers: usize) -> FlightFrame128 {
+        self.record_with_detail(input, active_viewers, None)
+    }
+
+    pub fn record_with_detail(&mut self, input: RawBlackboxInput, active_viewers: usize,
+                               detail: Option<FrameDetails>) -> FlightFrame128 {
         let tier = if active_viewers == 0 {
             self.unattended_ticks += 1;
             SAMPLING_TIER_UNATTENDED_1HZ
@@ -969,15 +1030,31 @@ impl BlackboxEngine {
         };
         let frame = self.deltas.compute_frame(&input, tier);
         let stored = self.ring.push(frame);
-        if self.freeze.is_active() {
-            self.freeze.record_post_trigger(stored);
+        let frozen = self.freeze.record_post_trigger(stored);
+        self.recent.remove(&stored.seq.saturating_sub(DETAIL_WINDOW));
+        if let Some(mut detail) = detail {
+            detail.add_counter_flags(stored.counter_reset_mask);
+            let entry = Arc::new(detail);
+            if frozen { self.captured.insert(stored.seq, Arc::clone(&entry)); }
+            self.recent.insert(stored.seq, entry);
         }
         stored
     }
 
+    pub fn write_live_frame(&self, frame: &FlightFrame128, w: &mut JsonWriter) {
+        frame.write_json_with_detail(w, self.recent.get(&frame.seq).map(Arc::as_ref));
+    }
+
     /// Trigger a two-phase freeze capture without retroactively inventing fields.
     pub fn trigger_freeze(&mut self, reason: &str, pre_frames: usize) -> FreezeMetadata {
-        self.freeze.trigger(reason, &self.ring, pre_frames)
+        let meta = self.freeze.trigger(reason, &self.ring, pre_frames);
+        self.captured.clear();
+        for f in self.freeze.pre_trigger_frames() {
+            if let Some(entry) = self.recent.get(&f.seq) {
+                self.captured.insert(f.seq, Arc::clone(entry));
+            }
+        }
+        meta
     }
 
     pub fn seal_freeze(&mut self) {
@@ -1085,7 +1162,13 @@ impl BlackboxEngine {
         let mut w = JsonWriter::with_capacity(512 + frames.len() * 320);
         w.begin_obj();
         w.kv_str("source", if use_freeze { "freeze" } else { "ring" });
+        w.kv_u64("json_version", 2);
         w.kv_u64("frame_bytes", BLACKBOX_FRAME_BYTES as u64);
+        w.kv_u64("detail_window_frames", DETAIL_WINDOW);
+        w.kv_str("offload_scope", "hardware_conntrack_entries_over_total");
+        w.kv_str("wan_scope", "primary_interface_kbps_rx_download_tx_upload");
+        w.kv_str("mld_scope", "linux_visible_tx_to_clients_rx_from_clients");
+        w.kv_str("tx_free_scope", "completions_not_acks_or_bytes");
         w.kv_u64("ring_capacity", BLACKBOX_RING_CAPACITY as u64);
         w.kv_u64("ring_ram_bytes", self.ring.ram_bytes() as u64);
         w.kv_u64("freeze_ram_bytes", self.freeze.ram_bytes() as u64);
@@ -1096,18 +1179,12 @@ impl BlackboxEngine {
         w.kv_u64("nand_writes", self.nand_writes);
         w.kv_bool("ram_only_invariant", true);
         w.key_obj("freeze");
-        w.kv_u64("freeze_id", fmeta.freeze_id);
-        w.kv_str("reason", &fmeta.reason);
-        w.kv_u64("trigger_seq", fmeta.trigger_seq);
-        w.kv_u64("trigger_ts_sec", fmeta.trigger_ts_sec);
-        w.kv_u64("pre_trigger_count", fmeta.pre_trigger_count as u64);
-        w.kv_u64("post_trigger_count", fmeta.post_trigger_count as u64);
-        w.kv_bool("active", fmeta.active);
-        w.kv_bool("sealed", fmeta.sealed);
+        fmeta.write_fields(&mut w);
         w.end_obj();
         w.key_arr("frames");
+        let details = if use_freeze { &self.captured } else { &self.recent };
         for f in &frames {
-            f.write_json(&mut w);
+            f.write_json_with_detail(&mut w, details.get(&f.seq).map(Arc::as_ref));
         }
         w.end_arr();
         w.end_obj();
@@ -1233,8 +1310,11 @@ pub fn sample_unattended_o1(
         }
 
         if read_file_reuse_buf(&paths.proc_netstat, &mut buf) {
-            let parsed = crate::sampler::parse_proc_netstat(&buf);
-            raw.tcp_ofo_total = Some(parsed.tcp_ofo_queue);
+            let mut lines = buf.lines().filter_map(|s| s.trim().strip_prefix("TcpExt:"));
+            if let (Some(h), Some(v)) = (lines.next(), lines.next()) {
+                raw.tcp_ofo_total = h.split_ascii_whitespace().zip(v.split_ascii_whitespace())
+                    .find(|(k, _)| *k == "TCPOFOQueue").and_then(|(_, v)| v.parse().ok());
+            }
         }
     });
 

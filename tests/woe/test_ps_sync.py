@@ -139,8 +139,10 @@ enum mt7996_ps_source { MT7996_PS_RX, MT7996_PS_MCU, MT7996_PS_BITMAP };
 unsigned long jiffies;
 #define time_before(a,b) ((long)((a)-(b))<0)
 #define msecs_to_jiffies(ms) (ms)
+#define time_after(a,b) ((long)((b)-(a))<0)
 struct mt7996_sta_link {
     struct mt76_wcid wcid;
+    struct mt7996_sta *sta;
     struct {u8 flowid_mask;} twt;
     int woe_ps_lock, woe_ps_sleep, woe_ps_wake;
     unsigned long rx_pm_at;
@@ -154,6 +156,7 @@ struct mt7996_sta {
     struct mt7996_sta_link deflink;
     struct mt7996_sta_link *link[4];
     u8 deflink_id, seclink_id, woe_setup_id;
+    bool woe_recheck; unsigned long woe_recheck_after;
     u16 ttlm_mask;
     u16 woe_setup_wcid;
     int mlo_ps_lock;
@@ -331,7 +334,7 @@ static void init(void)
     }
     for(int i=0;i<3;i++){
         struct mt76_wcid *w=&links[i].wcid;
-        dev->wcid[3+i]=w;
+        dev->wcid[3+i]=w; links[i].sta=&mstas[i];
         w->idx=3+i;w->sta=true;w->link_valid=true;w->peer=&stas[i].sta;w->phy_idx=i%2;
         stas[i].sta.mlo=i>0;stas[i].sta.drv_priv=&mstas[i];
         mstas[i].deflink_id=IEEE80211_LINK_UNSPECIFIED;
@@ -722,7 +725,7 @@ int main(void)
     assert(asleep(1) && events==count);
     init(); link=&links[1];
 
-    /* Detached retries accept only the original, published 5 GHz setup WCID. */
+    /* A retry must track the original setup WCID, irrespective of band. */
     struct mt7996_sta *msta=&mstas[1];
     msta->deflink=*link;
     link=&msta->deflink;
@@ -744,6 +747,8 @@ int main(void)
     msta->woe_setup_wcid=4;
     link->wcid.phy_idx=MT_BAND0;
     mt7996_mac_rx_pm(&chip,link,true);
+    assert(test_bit(MT_WCID_FLAG_PS,&link->wcid.flags));
+    mt7996_mac_rx_pm(&chip,link,false);
     assert(!test_bit(MT_WCID_FLAG_PS,&link->wcid.flags));
     link->wcid.phy_idx=MT_BAND1;
     mt7996_mac_rx_pm(&chip,link,true);
@@ -1077,7 +1082,7 @@ static bool match_chip=true;
                             ('mt76_ps_schedule_sta', 'mt76_sta_ps_transition'))
             funcs += ''.join(function(ops, n) for n in
                              ('mt7996_mlo_link_awake', 'mt7996_sta_sync_mlo_ps',
-                              'mt7996_ps_retry_link',
+                              'mt7996_ps_setup_link', 'mt7996_ps_retry_link',
                               'mt7996_woe_ps_binding', 'mt7996_mac_ps_update',
                               'mt7996_mac_rx_pm',
                               'mt7996_mac_twt_ps_release', 'mt7996_mac_reset_sta_ps'))
@@ -1425,7 +1430,7 @@ int main(void)
                               'mt76_txq_send_burst', 'mt76_txq_schedule_list'))
             funcs += ''.join(function(ops, name) for name in
                              ('mt7996_mlo_link_awake', 'mt7996_sta_sync_mlo_ps',
-                              'mt7996_ps_retry_link',
+                              'mt7996_ps_setup_link', 'mt7996_ps_retry_link',
                               'mt7996_woe_ps_binding', 'mt7996_mac_ps_update',
                               'mt7996_mac_reset_sta_ps',
                               'mt7996_mlo_link_usable', 'mt7996_mlo_tx_link_id'))

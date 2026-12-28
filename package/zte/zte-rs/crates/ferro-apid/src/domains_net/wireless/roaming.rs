@@ -180,6 +180,15 @@ fn plan_wireless_roaming_uci_ops_with_zmesh(
     }
     plan.ops.push(WirelessUciOp::Commit("zte_roam"));
 
+    let zmesh_owns_primary_11r = has_zmesh
+        && zmesh_sec.is_some_and(|s| {
+            s.opt_bool("enabled", false)
+                && s.opt("role").unwrap_or("controller") != "agent"
+                && !s.opt_bool("fttr_slave", false)
+                && s.opt("arch_mode").unwrap_or("zmesh_hybrid") != "prplmesh"
+        });
+    let hyst_opt = extract_json_i64_flex(body, "roam_hysteresis");
+    let cooldown_opt = extract_json_i64_flex(body, "roam_cooldown");
     if has_zmesh {
         let mut zmesh_dirty = false;
         let mut push_zmesh = |key: &str, val: &str| {
@@ -212,8 +221,29 @@ fn plan_wireless_roaming_uci_ops_with_zmesh(
             let clamped = rssi2.clamp(-95, -40).to_string();
             push_zmesh("zmesh.global.roam_rssi_2g", &clamped);
         }
+        let mapped_profile = prof_opt.as_deref().and_then(|p| match p {
+            "aggressive" => Some(("4", "15")),
+            "balanced" => Some(("6", "30")),
+            "conservative" => Some(("10", "60")),
+            _ => None,
+        });
+        if let Some(h) = hyst_opt {
+            let clamped = h.clamp(2, 25).to_string();
+            push_zmesh("zmesh.global.roam_hysteresis", &clamped);
+        } else if let Some((h, _)) = mapped_profile {
+            push_zmesh("zmesh.global.roam_hysteresis", h);
+        }
+        if let Some(c) = cooldown_opt {
+            let clamped = c.clamp(5, 3600).to_string();
+            push_zmesh("zmesh.global.roam_cooldown", &clamped);
+        } else if let Some((_, c)) = mapped_profile {
+            push_zmesh("zmesh.global.roam_cooldown", c);
+        }
         if zmesh_dirty {
             plan.ops.push(WirelessUciOp::Commit("zmesh"));
+            plan.zmesh_changed = true;
+        } else if zmesh_owns_primary_11r && r_opt == Some(true) {
+            // Trigger zmeshd reload/reconcile even if roam_11r was already '1'
             plan.zmesh_changed = true;
         }
     }
@@ -270,34 +300,41 @@ fn plan_wireless_roaming_uci_ops_with_zmesh(
             }
             if let Some(v) = r_opt {
                 if v {
-                    let enc = sec.opt("encryption").unwrap_or("sae-mixed");
-                    let enc_base = enc
-                        .split('+')
-                        .next()
-                        .unwrap_or("")
-                        .trim()
-                        .to_ascii_lowercase();
-                    let is_open = matches!(enc_base.as_str(), "none" | "owe");
-                    let is_guest = sec.opt("network") == Some("guest")
-                        || sec.opt_bool("guest", false)
-                        || sec.opt_bool("isolate", false)
-                        || sec.name.to_ascii_lowercase().contains("_guest");
-                    if !is_open && !is_guest {
-                        let is_pure_wpa2_psk =
-                            matches!(enc_base.as_str(), "psk" | "psk2" | "psk-mixed");
-                        plan.ops.push(WirelessUciOp::Set(
-                            format!("wireless.{uref}.ieee80211r"),
-                            "1".to_string(),
-                        ));
-                        plan.ops.push(WirelessUciOp::Set(
-                            format!("wireless.{uref}.ft_over_ds"),
-                            "0".to_string(),
-                        ));
-                        plan.ops.push(WirelessUciOp::Set(
-                            format!("wireless.{uref}.ft_psk_generate_local"),
-                            if is_pure_wpa2_psk { "1" } else { "0" }.to_string(),
-                        ));
-                        plan.wireless_changed = true;
+                    // When zmeshd controller is active, let zmeshd + sync-local-wifi.uc own
+                    // primary zmesh_ap_* 11r/MDID/r0kh/r1kh so we never race or force
+                    // asymmetric 11r while stock ZTE slaves have 11r OFF (Issue #56).
+                    if zmesh_owns_primary_11r && sec.name.starts_with("zmesh_ap_") {
+                        // Managed by zmeshd reload -> sync-local-wifi.uc
+                    } else {
+                        let enc = sec.opt("encryption").unwrap_or("sae-mixed");
+                        let enc_base = enc
+                            .split('+')
+                            .next()
+                            .unwrap_or("")
+                            .trim()
+                            .to_ascii_lowercase();
+                        let is_open = matches!(enc_base.as_str(), "none" | "owe");
+                        let is_guest = sec.opt("network") == Some("guest")
+                            || sec.opt_bool("guest", false)
+                            || sec.opt_bool("isolate", false)
+                            || sec.name.to_ascii_lowercase().contains("_guest");
+                        if !is_open && !is_guest {
+                            let is_pure_wpa2_psk =
+                                matches!(enc_base.as_str(), "psk" | "psk2" | "psk-mixed");
+                            plan.ops.push(WirelessUciOp::Set(
+                                format!("wireless.{uref}.ieee80211r"),
+                                "1".to_string(),
+                            ));
+                            plan.ops.push(WirelessUciOp::Set(
+                                format!("wireless.{uref}.ft_over_ds"),
+                                "0".to_string(),
+                            ));
+                            plan.ops.push(WirelessUciOp::Set(
+                                format!("wireless.{uref}.ft_psk_generate_local"),
+                                if is_pure_wpa2_psk { "1" } else { "0" }.to_string(),
+                            ));
+                            plan.wireless_changed = true;
+                        }
                     }
                 } else if append_disable_11r_cleanup_ops(&mut plan.ops, &uref, sec) {
                     plan.wireless_changed = true;
@@ -646,10 +683,50 @@ pub fn handle_wireless_roaming_get(
     let roam_11r_mode = zmesh_sec
         .and_then(|s| s.opt("roam_11r"))
         .unwrap_or("");
+    let zmesh_ctrl_active = zmesh_sec.is_some_and(|s| {
+        s.opt_bool("enabled", false)
+            && s.opt("role").unwrap_or("controller") != "agent"
+            && !s.opt_bool("fttr_slave", false)
+            && s.opt("arch_mode").unwrap_or("zmesh_hybrid") != "prplmesh"
+    });
+    let ft_runtime_raw = std::fs::read_to_string(resolve_in_sysroot(
+        sysroot,
+        "/var/run/zmesh/ft_runtime.json",
+    ))
+    .ok()
+    .or_else(|| {
+        if sysroot.is_none() && zmesh_ctrl_active {
+            crate::zmesh::zmesh_rpc_call(None, "zmesh.roam.status", None, 400).ok()
+        } else {
+            None
+        }
+    });
+    let rt_effective_11r = ft_runtime_raw
+        .as_deref()
+        .and_then(|raw| extract_json_bool(raw, "effective_11r"));
+    let rt_ft_block_reason = ft_runtime_raw
+        .as_deref()
+        .and_then(|raw| extract_json_string(raw, "ft_block_reason"))
+        .unwrap_or_default();
+    let rt_zte_ft_raw = ft_runtime_raw
+        .as_deref()
+        .and_then(|raw| extract_json_bool(raw, "zte_ft"))
+        .unwrap_or(false);
+    // ft_runtime.json persists zte_ft_used for MDID continuity; live zte_ft is active only when
+    // effective_11r is true and not blocked by SAE incompatibility.
+    let rt_zte_ft = rt_zte_ft_raw
+        && rt_effective_11r.unwrap_or(ieee80211r)
+        && rt_ft_block_reason != "forced_on_zte_no_sae";
+
     w.kv_bool("ieee80211r", ieee80211r);
     if !roam_11r_mode.is_empty() {
         w.kv_str("roam_11r_mode", roam_11r_mode);
     }
+    if let Some(eff_11r) = rt_effective_11r {
+        w.kv_bool("effective_11r", eff_11r);
+    }
+    w.kv_bool("zte_ft", rt_zte_ft);
+    w.kv_str("ft_block_reason", &rt_ft_block_reason);
     w.key_arr("effective_11r_sections");
     for s in &effective_11r_sections {
         w.val_str(s);

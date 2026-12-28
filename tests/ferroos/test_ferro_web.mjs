@@ -5114,3 +5114,45 @@ test('FerroOS Multi-Board UI Gating: hides unavailable PON/FTTR/Wi-Fi tabs, rend
     dom.restore();
   }
 });
+
+test('blackbox: frozen JSON status, directions, nulls, and SSE completion without polling', async () => {
+  const dom = installMiniDom();
+  try {
+    const { captureState, summarizeWindowHealth, telemetryRows, renderView } =
+      await import('../../package/zte/ferro-web/src/views/lab/index.js');
+    const freeze = { freeze_id: 4, active: true, sealed: false, post_trigger_count: 1,
+      post_trigger_target: 60, trigger_seq: 50, pre_trigger_count: 50, final_ready: false };
+    const f = { seq: 50, ts_sec: 100, uptime_ms: 100000, frame_version: 1, detail: {
+      interval_ms: 1000, cpu: [{ core: 0, busy_pct: 5.5, softirq_pct: 1.0 }],
+      interfaces: [{ slot: 1, kind: 'ppp', rx_kbps: 1000, tx_kbps: 20, primary: true },
+        { slot: 2, kind: 'mld', rx_kbps: 20, tx_kbps: 1000 }],
+      mlo_links: [{ link_id: 1, band_index: 1, members: 1, direct_reasons: { ps: 1 } }],
+    } };
+    const final = { ...freeze, active: false, sealed: true, post_trigger_count: 60, final_ready: true };
+    assert.equal(captureState(freeze).final, false);
+    assert.equal(captureState(final).final, true);
+    assert.equal(captureState({ sealed: true, post_trigger_count: 1 }).final, false);
+    assert.equal(summarizeWindowHealth([f]).peakText, '--');
+    assert.match(summarizeWindowHealth([f]).errText, /— RED/);
+    assert.match(summarizeWindowHealth([{ ppu_red_drop_delta: 0 }]).errText, /0 RED/);
+    assert.equal(telemetryRows(f).filter(([, text]) => text === '↓ 1.00 Mbps · ↑ 0.02 Mbps').length, 2);
+    const store = createStore();
+    let calls = 0;
+    const ctx = { store, api: { get: async () => {
+      calls++;
+      return { source: 'freeze', freeze: calls === 1 ? freeze : final, frames: [f] };
+    } } };
+    const view = await renderView(ctx, 'blackbox');
+    assert.match(dom.collectText(view), /下载即时 JSON/);
+    assert.match(dom.collectText(view), /CPU0/);
+    store.setState({ recentEvents: [{ freeze: { ...freeze, post_trigger_count: 5 } }] });
+    await new Promise((r) => setImmediate(r));
+    assert.equal(calls, 1);
+    assert.match(dom.collectText(view), /5\/60/);
+    store.setState({ recentEvents: [{ freeze: final }] });
+    await new Promise((r) => setImmediate(r));
+    assert.equal(calls, 2);
+    assert.match(dom.collectText(view), /下载完整 JSON/);
+    view._cleanup();
+  } finally { dom.restore(); }
+});

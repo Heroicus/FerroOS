@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
-// FerroOS 6.1.2 Intranet Services — Symmetrical Navigation, Zero Collapsibles, Strict Table Alignment
+// FerroOS 6.1.3 Intranet Services — Symmetrical Navigation, Zero Collapsibles, Strict Table Alignment
 
 import {
   fmtBytes, fmtDuration, fmtTimestamp, h, copyText, clearEl,

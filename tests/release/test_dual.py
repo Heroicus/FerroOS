@@ -229,10 +229,10 @@ class ReleaseTests(unittest.TestCase):
             "/soc/usb@15008000": {"compatible": b"snps,dwc3\0"},
             "/soc/usb3@15010000": {"compatible": b"snps,dwc3\0"},
             "/soc/pcie@15200000": {"dma-coherent": b""},
-            "/reserved-memory/buffer@93000000": {
+            "/reserved-memory/buffer@92000000": {
                 "phandle": ph_woe,
                 "no-map": b"",
-                "reg": struct.pack(">QQ", 0x93000000, 0x02000000),
+                "reg": struct.pack(">QQ", 0x92000000, 0x03000000),
             },
         }
         g100s = {
@@ -276,9 +276,9 @@ class ReleaseTests(unittest.TestCase):
             ("/soc/spi/lan1", "compatible", b"wrong\0"),
             ("/soc/usb@15008000", "dma-coherent", b""),
             ("/soc/usb3@15010000", "dma-coherent", b""),
-            ("/reserved-memory/buffer@93000000", "phandle", b"other"),
-            ("/reserved-memory/buffer@93000000", "reg", struct.pack(">QQ", 0x91000000, 1)),
-            ("/reserved-memory/buffer@93000000", "no-map", None),
+            ("/reserved-memory/buffer@92000000", "phandle", b"other"),
+            ("/reserved-memory/buffer@92000000", "reg", struct.pack(">QQ", 0x91000000, 1)),
+            ("/reserved-memory/buffer@92000000", "no-map", None),
             ("/reserved-memory/buffer@95000000", "reusable", b""),
             ("/reserved-memory/buffer@95000000", "reg", struct.pack(">QQ", 0x94000000, 0x01200000)),
         ):
@@ -478,8 +478,8 @@ class ReleaseTests(unittest.TestCase):
 
     def companion_fixture(self, suffix="", compress=bytes):
         pkg = "kmod-zte-zx279201"
-        version = "7.3.10-r32"
-        kernel = "7.3.10~" + "a" * 32 + "-r32"
+        version = "7.3.10-r33"
+        kernel = "7.3.10~" + "a" * 32 + "-r33"
         files = {}
         for path in (VERIFY["AUTOLOAD"], VERIFY["BOOT"]):
             files[path] = b"spi-zx279133-ssp\nzx279201\n"
@@ -542,25 +542,25 @@ class ReleaseTests(unittest.TestCase):
 
     def test_lan1_manifest(self):
         _, packages = self.companion_fixture()
-        packages["kernel"] = "7.3.10~" + "a" * 32 + "-r32"
-        packages["kmod-zte-zx279201"] = "7.3.10-r32"
+        packages["kernel"] = "7.3.10~" + "a" * 32 + "-r33"
+        packages["kmod-zte-zx279201"] = "7.3.10-r33"
         for name, ver in (
-            ("kmod-mt7996e", "7.3.10.2026.03.19~39c960c3-r33"),
-            ("kmod-zte-npu", "7.3.10-r32"),
-            ("kmod-zte-npu-pon", "7.3.10-r32"),
-            ("kmod-nf-flow", "7.3.10-r32"),
-            ("kmod-nft-offload", "7.3.10-r32"),
+            ("kmod-mt7996e", "7.3.10.2026.03.19~39c960c3-r37"),
+            ("kmod-zte-npu", "7.3.10-r33"),
+            ("kmod-zte-npu-pon", "7.3.10-r33"),
+            ("kmod-nf-flow", "7.3.10-r33"),
+            ("kmod-nft-offload", "7.3.10-r33"),
             ("kmod-cfg80211", "7.3.10.6.18.55-r16"),
             ("kmod-mac80211", "7.3.10.6.18.55-r16"),
-            ("kmod-fs-ksmbd", "7.3.10-r32"),
-            ("kmod-fs-cifs", "7.3.10-r32"),
-            ("kmod-fs-netfs", "7.3.10-r32"),
-            ("kmod-fs-ntfs3", "7.3.10-r32"),
-            ("kmod-npu-tun", "7.3.10-r32"),
-            ("wpad-openssl", "2025.08.26-r21"),
-            ("hostapd-common", "2025.08.26-r21"),
-            ("wifi-scripts", "1.0-r8"),
-            ("usteer", "2025.10.04-r5"),
+            ("kmod-fs-ksmbd", "7.3.10-r33"),
+            ("kmod-fs-cifs", "7.3.10-r33"),
+            ("kmod-fs-netfs", "7.3.10-r33"),
+            ("kmod-fs-ntfs3", "7.3.10-r33"),
+            ("kmod-npu-tun", "7.3.10-r33"),
+            ("wpad-openssl", "2025.08.26-r23"),
+            ("hostapd-common", "2025.08.26-r23"),
+            ("wifi-scripts", "1.0-r11"),
+            ("usteer", "2025.10.04-r6"),
             ("zte-core", f"{VERIFY['VERSION']}-r1"),
             ("ferro-web", f"{VERIFY['VERSION']}-r1"),
             ("ferro-base-defaults", "1.0-r1"),
@@ -571,7 +571,7 @@ class ReleaseTests(unittest.TestCase):
             ("uhttpd", "2026.01.01-r1"),
             ("libustream-openssl20201210", "2024.07.28-r1"),
             ("zte-pon-core", "2.1-r19"),
-            ("zte-pon-tools", "2.1-r19"),
+            ("zte-pon-tools", "2.1-r21"),
             ("zte-pon-runtime", "4.0.0-r16"),
             ("zte-sqm-runtime", "3.3.1-r22"),
             ("zte-wifi7-runtime", "3.3.1-r22"),
@@ -580,11 +580,11 @@ class ReleaseTests(unittest.TestCase):
             ("zte-iptv-omcproxy", "1.0.0-r8"),
             ("zte-iptv-msd", "1.0.0-r6"),
             ("sqm-npu-policy", "31"),
-            ("zmeshd", "1.1.0-r23"),
-            ("zmeshd-ir", "1.1.0-r23"),
-            ("zmesh-ctl", "1.1.0-r23"),
+            ("zmeshd", "1.1.0-r24"),
+            ("zmeshd-ir", "1.1.0-r24"),
+            ("zmesh-ctl", "1.1.0-r24"),
             ("zmesh-agent", "3.0.0-r8"),
-            ("zte-fttrd", "1.0.0-r23"),
+            ("zte-fttrd", "1.0.0-r25"),
             ("ferro-ipsec-gw", "1.0.0-r7"),
             ("nftables-json", "1.1.0-r4"),
             ("strongswan-mod-x509", "5.9.14-r1"),

@@ -51,10 +51,17 @@ assert(length(notices) == 1);
         # Only imports and I/O are mocked. Enter via the registered ubus handlers.
         src = AP.read_text()
         common = (WIFI / "files/usr/share/hostap/common.uc").read_text()
-        start = common.index("function txpower_min(")
+        start = common.index("function txpower_mld(")
         limiter = common[start:common.index("\n}", start) + 2]
         prog = limiter + """
 let powers = [];
+let logs = [];
+assert(txpower_mld([ 14, 17 ]) == 17);
+assert(txpower_mld([ 17, 14 ]) == 17);
+assert(txpower_mld([ null, 14 ]) == -1);
+assert(txpower_mld([ -1, 23 ]) == -1);
+assert(txpower_mld([ null, null ]) == null);
+assert(txpower_mld([ 20 ]) == 20);
 function wdev_set_txpower(name, limit) { push(powers, [name, limit]); }
 let events = [];
 let api;
@@ -65,7 +72,7 @@ let libubus = {
     guard: () => {}
 };
 let hostapd = {
-    data: {}, bss: {}, getpid: () => 1, printf: () => {}, udebug_set: () => {},
+    data: {}, bss: {}, getpid: () => 1, printf: (msg) => push(logs, msg), udebug_set: () => {},
     remove_iface: (name) => push(events, "remove:" + name)
 };
 function phy_open(phy, radio) { return { phy, radio }; }
@@ -95,7 +102,9 @@ callbacks.bss_create("phy0.0", "shared");
 callbacks.bss_create("phy0.1", "shared");
 assert(!length(events));
 assert(length(powers) == 2);
-for (let p in powers) assert(p[0] == "shared" && p[1] == 14);
+// One wdev, no per-link TX power API: never clamp both links to the weaker radio.
+for (let p in powers) assert(p[0] == "shared" && p[1] == 19);
+assert(length(filter(logs, (l) => index(l, "19/14 -> 19") >= 0)) == 2);
 callbacks.bss_create("phy0.1", "ordinary");
 assert(join(",", events) == "mask:2");
 events = [];

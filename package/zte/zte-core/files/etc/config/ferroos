@@ -1,3 +1,8 @@
 config migration 'migration'
 	option schema_version '0'
 	option last_firmware ''
+
+config wifi_boot_gate 'wifi_boot_gate'
+	option enabled '1'
+	option timeout '30'
+	option max_boot_sec '75'

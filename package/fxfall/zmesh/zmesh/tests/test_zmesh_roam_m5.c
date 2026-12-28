@@ -1208,11 +1208,23 @@ static void test_m5_zte_stock_ft(void)
 	assert(!st->zte_ft_used && st->intent.mdid == 0x5A4DU);
 	memcpy(st->enrolled[st->enrolled_count++], z_al, 6U);
 
-	/* 2. on with SAE in any band: not on the slave either */
+	/* 2. on with SAE in any band: all-ZTE cluster disables MAIN 11r too (Issue #56 asymmetric guard) */
 	st->intent.akm_mask = ZMESH_AKM_PSK2_SAE;
 	assert(m5_zte_run(st, z_al, t0 + 300ULL, &on) == 0U);
-	assert(st->effective_11r && !node_has_11r(st, nd) && st->intent.mdid == 0x5A4DU);
+	assert(!st->effective_11r && !node_has_11r(st, nd) && st->intent.mdid == 0x5A4DU);
 	assert(strcmp(st->ft_block_reason, "forced_on_zte_no_sae") == 0);
+
+	/* 2b. Mixed ZTE + whitebox zmesh_ext on SAE: MAIN keeps 11r for whitebox peer, ZTE slave stays off */
+	{
+		static const uint8_t ext_al[6] = { 0x02, 0x5a, 0x4d, 0x00, 0x09, 0x02 };
+		struct zmesh_node_ir *n_ext = host_find_or_add_node(st, ext_al, "zmesh_ext");
+		assert(n_ext != NULL);
+		n_ext->online = true;
+		assert(m5_zte_run(st, z_al, t0 + 350ULL, &on) == 0U);
+		assert(st->effective_11r && !node_has_11r(st, nd) && node_has_11r(st, n_ext));
+		assert(strcmp(st->ft_block_reason, "forced_on_zte_no_sae") == 0);
+		remove_node_at(st, (size_t)find_node_idx(st, ext_al));
+	}
 
 	/* 3. on with WPA2-PSK: switched on once, all APs in the slave's domain */
 	st->intent.akm_mask = ZMESH_AKM_PSK2;

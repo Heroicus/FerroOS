@@ -1,0 +1,26 @@
+#!/bin/sh /etc/rc.common
+# SPDX-License-Identifier: GPL-2.0-only
+# Cold-boot Wi-Fi readiness gate (one-shot after S95done).
+# Holds early Wi-Fi beacons until system boot + WAN default route are ready,
+# with a guaranteed fail-safe timeout so offline management is never locked out.
+
+START=99
+USE_PROCD=1
+
+FERRO_OPS_BIN="${FERRO_OPS_BIN:-/usr/sbin/ferro-ops}"
+FERRO_WIFI_BOOT_READY="${FERRO_WIFI_BOOT_READY:-/var/run/ferro-wifi-boot-ready}"
+
+is_ram_rescue() {
+	[ -e /proc/device-tree/chosen/linux,initrd-start ] && return 0
+	grep -qE '^rootfs / rootfs |^tmpfs / tmpfs ' /proc/mounts 2>/dev/null && return 0
+	return 1
+}
+
+start_service() {
+	is_ram_rescue && return 0
+	[ -f "$FERRO_WIFI_BOOT_READY" ] && return 0
+	[ -x "$FERRO_OPS_BIN" ] || return 0
+	procd_open_instance
+	procd_set_param command "$FERRO_OPS_BIN" wifi-boot-gate watch
+	procd_close_instance
+}

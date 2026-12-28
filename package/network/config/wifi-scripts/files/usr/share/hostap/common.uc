@@ -100,13 +100,39 @@ function wdev_set_txpower(name, txpower)
 	nl80211.request(nl80211.const.NL80211_CMD_SET_WIPHY, 0, req);
 }
 
-/* An MLD has one limit for all its links: use the lowest of its radios */
+/* Lowest limit of two radios (station/mesh interfaces sharing one wdev) */
 function txpower_min(a, b)
 {
 	if (a == null || b == null)
 		return a ?? b;
 
 	return a < 0 || b < 0 ? max(a, b) : min(a, b);
+}
+
+/*
+ * An AP MLD is a single wdev and this nl80211 has no per-radio/per-link TX
+ * power attribute: SET_WIPHY on the MLD netdev sets user_power_level on every
+ * link. Never clamp every link to the weakest radio's limit; use the highest
+ * radio limit (mac80211 still caps each link to its own channel's regulatory
+ * maximum). A radio without a limit, or set to auto, leaves the MLD on auto.
+ * Returns null only when no radio sets a limit (do not touch).
+ */
+function txpower_mld(limits)
+{
+	let res = null, unset = false;
+
+	for (let l in limits) {
+		if (l == null) {
+			unset = true;
+			continue;
+		}
+		if (l < 0 || res < 0)
+			res = -1;
+		else
+			res = res == null ? l : max(res, l);
+	}
+
+	return (res != null && unset) ? -1 : res;
 }
 
 function wdev_create(phy, name, data)
@@ -458,4 +484,4 @@ function vlist_new(cb) {
 	}, vlist_proto);
 }
 
-export { wdev_remove, wdev_create, wdev_set_mesh_params, wdev_set_radio_mask, wdev_set_txpower, txpower_min, wdev_set_up, is_equal, wdev_config_equal, vlist_new, phy_is_fullmac, phy_open };
+export { wdev_remove, wdev_create, wdev_set_mesh_params, wdev_set_radio_mask, wdev_set_txpower, txpower_min, txpower_mld, wdev_set_up, is_equal, wdev_config_equal, vlist_new, phy_is_fullmac, phy_open };

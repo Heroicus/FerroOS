@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
-// FerroOS 6.1.2 Precision Hardware Engine Instrument & 17-Minute RAM Blackbox Console
+// FerroOS 6.1.3 Precision Hardware Engine Instrument & 17-Minute RAM Blackbox Console
 
 import {
   h,
@@ -23,16 +23,16 @@ import { svgEl } from '../../lib/dom.js';
 import { renderUiIconSvg } from '../../lib/icons.js';
 
 const SENTINELS = [
-  ['转发引擎零丢包', '转发丢包', 'danger'],
-  ['硬件流表零冲突', '流表冲突', 'danger'],
-  ['无线加速零回退', '无线回退', 'warn'],
-  ['TCP 序列零乱序', 'TCP乱序', 'warn'],
-  ['光路功率零突变', '光衰突变', 'danger'],
-  ['WAN 链路零闪断', 'WAN丢包', 'danger'],
-  ['MLO 双链零失步', 'MLO异常', 'warn'],
-  ['物理内存充裕', '内存紧张', 'danger'],
-  ['硬件加密零回退', '加密回退', 'warn'],
-  ['计数器连续无重置', '计数重置', 'info'],
+  ['转发引擎丢包', '转发丢包', 'danger'],
+  ['硬件流表同步', '流表冲突', 'danger'],
+  ['无线加速回退', '无线回退', 'warn'],
+  ['TCP 乱序入队', 'TCP乱序', 'warn'],
+  ['光路功率', '光衰突变', 'danger'],
+  ['WAN 丢包', 'WAN丢包', 'danger'],
+  ['MLO 省电同步', 'MLO异常', 'warn'],
+  ['物理内存', '内存紧张', 'danger'],
+  ['硬件加密回退', '加密回退', 'warn'],
+  ['计数器重置', '计数重置', 'info'],
 ];
 const NO_ZX = new Set(['f7715tv3', 'g7615v2']);
 const GOV_LABEL = {
@@ -940,11 +940,65 @@ function buildChart({ title, unit, frames, axis, series, minB = null, maxB = nul
   };
 }
 
-function summarizeWindowHealth(frames) {
+// Keep legacy files legible while distinguishing "no measurement" from a measured zero.
+const SENTINEL_KEYS = ['ppu_red_drop_delta', 'zcam_sync_err_delta', 'woe_punt_delta',
+  'tcp_ofo_delta', 'optical_rx_dbm', 'wan_loss_pct', 'mld_ps_err_delta', 'mem_avail_kb',
+  'sec_fallback_delta', 'counter_reset_mask'];
+const DIRECT_REASONS = {
+  none: '无请求', eligible: '可直送', ps: '省电', drain: '排空中', wait_link: '等链路',
+  wait_key: '等密钥安装', wait_slot: '等硬件槽', stale: '状态变化', retry: '重试',
+  disabled: '已关闭', other: '其他',
+};
+
+export function captureState(meta = {}) {
+  const post = num(meta.post_trigger_count) ?? 0;
+  const target = pos(meta.post_trigger_target);
+  const final = meta.sealed === true && meta.final_ready === true && target != null && post >= target;
+  const progress = meta.active
+    ? (target ? `采集中 · 后续 ${post}/${target} 帧` : `采集中 · 后续 ${post} 帧`)
+    : final ? '采集完成' : meta.sealed ? '已封存快照' : '即时快照';
+  return { final, progress, label: final ? '下载完整 JSON' : meta.active ? '下载即时 JSON' : '下载快照 JSON' };
+}
+
+export function telemetryRows(f) {
+  const d = f.detail;
+  const rows = [];
+  const v = (n) => num(n) === null ? '—' : fi(n);
+  const add = (label, value) => rows.push([label, value]);
+  const speed = (n) => num(n) === null ? '—' : `${(+n / 1000).toFixed(2)} Mbps`;
+  if (d?.observation_gap) add('采样间隔', '中断后重新建立基线');
+  if (d?.source_changed_mask) add('计数源已变化', '该段不可直接比较');
+  if (d?.counter_decreased_mask) add('计数器回退', '可能回绕或重置，本段不计算增量');
+  for (const c of arr(d?.cpu)) {
+    add(`CPU${c.core}`, `忙碌 ${fPct(c.busy_pct)} · 软中断 ${fPct(c.softirq_pct)}`);
+  }
+  for (const path of arr(d?.interfaces)) {
+    const mld = path.kind === 'mld';
+    const title = mld ? 'MLD 接口 · 内核可见' : `${path.kind === 'ppp' ? '拨号' : '外网'} #${path.slot}${path.primary ? ' · 主线路' : ''}`;
+    add(title, `↓ ${speed(mld ? path.tx_kbps : path.rx_kbps)} · ↑ ${speed(mld ? path.rx_kbps : path.tx_kbps)}`);
+  }
+  if (d?.interfaces_truncated) add('线路明细', '已达到单帧采集上限');
+  add('PPU RED 丢弃', `合计 ${v(f.ppu_red_drop_delta)} · 下行 ${v(d?.red_down_delta)} · 上行 ${v(d?.red_up_delta)}`);
+  add('WOE 专属口', `${d?.woe_enabled === true ? '启用' : d?.woe_enabled === false ? '停用' : '未知'} · 已编程 ${v(d?.mld_programmed)}/${v(d?.mld_outputs)} · 省电 ${v(d?.mld_ps_active)}`);
+  add('MLD 转交 IDM', `${v(f.woe_punt_delta)} 包 · ${v(d?.idm_punt_bytes_delta)} 字节 · 丢弃 ${v(d?.mld_drop_delta)}`);
+  add('IDM / 省电', `Trap64 ${v(d?.idm_trap64_tx_delta)} · 省电同步错误 ${v(f.mld_ps_err_delta)}`);
+  add('队列与省电门控', `队列未追平 ${v(d?.lagging_queues)} · 等待切换 ${v(d?.tcf_pending)} · 延后 ${v(d?.ps_deferred_delta)} · 过期 ${v(d?.ps_expired_delta)} · 错误 ${v(d?.ps_gate_error_delta)}`);
+  add('IPsec 硬件加密', `完成 ${v(f.sec_hw_pkts_delta)} · 回退 ${v(f.sec_fallback_delta)} · 错误 ${v(d?.sec_error_delta)}`);
+  for (const l of arr(d?.mlo_links)) {
+    const label = `链路 ${l.link_id} / 射频 ${l.band_index}`;
+    add(label, `成员 ${v(l.members)} · 首连 ${v(l.setup_members)} · 省电 ${v(l.ps_members)} · 直送请求 ${v(l.direct_requested)} · 已编程 ${v(l.direct_programmed)}`);
+    add(`${label} 完成事件`, `硬件 ${v(l.hw_free_delta)} · 主机 ${v(l.host_free_delta)} · 未尝试 ${v(l.no_try_delta)} · 状态 2 ${v(l.stat2_delta)}`);
+    const reasons = Object.entries(l.direct_reasons || {}).map(([r, n]) => `${Object.hasOwn(DIRECT_REASONS, r) ? DIRECT_REASONS[r] : '其他'} ${v(n)}`);
+    add(`${label} 省电与选路`, `休眠 ${v(l.sleep_delta)} · 唤醒 ${v(l.wake_delta)} · ${reasons.join('、') || '选路原因未知'}`);
+  }
+  return rows;
+}
+
+export function summarizeWindowHealth(frames) {
   let hwSum = 0;
   let totSum = 0;
-  let maxRxK = 0;
-  let maxTxK = 0;
+  let maxRxK = null;
+  let maxTxK = null;
   let minOpt = Infinity;
   let maxOpt = -Infinity;
   let optN = 0;
@@ -970,20 +1024,22 @@ function summarizeWindowHealth(frames) {
     syncErr += Math.max(0, num(f?.zcam_sync_err_delta) ?? 0);
   }
 
-  const hwRatio = totSum > 0 ? fmtHwOffloadRatio(Math.round(hwSum / frames.length), Math.round(totSum / frames.length)) : null;
+  const hwRatio = totSum > 0 ? fmtHwOffloadRatio(hwSum, totSum) : null;
+  const seen = (k) => frames.some((f) => num(f?.[k]) !== null);
+  const amount = (k, n) => seen(k) ? fi(n) : '—';
   const optDelta = optN >= 2 ? (maxOpt - minOpt) / 2 : optN === 1 ? 0 : null;
   return {
     hwText: hwRatio ? hwRatio.text : '--',
     hwTone: hwRatio ? hwRatio.tone : 'muted',
-    hwSub: totSum > 0 ? '窗口期平均硬件流命中比例' : '暂无活跃连接样本',
-    peakText: frames.length ? `↓ ${fmtBitRate(maxRxK * 1000)}` : '--',
-    peakSub: frames.length ? `窗口峰值上行 ↑ ${fmtBitRate(maxTxK * 1000)}` : '--',
+    hwSub: totSum > 0 ? '硬件卸载连接数 / 总连接数，并非流量占比' : '暂无活跃连接样本',
+    peakText: maxRxK !== null ? `↓ ${fmtBitRate(maxRxK * 1000)}` : '--',
+    peakSub: maxTxK !== null ? `窗口峰值上行 ↑ ${fmtBitRate(maxTxK * 1000)}` : '--',
     optText: optDelta !== null ? `±${optDelta.toFixed(2)} dBm` : '未接入光口',
     optTone: optDelta === null ? 'muted' : optDelta > 1.2 ? 'warn' : 'ok',
     optSub: optN > 0 ? `极值区间 ${minOpt.toFixed(2)} ~ ${maxOpt.toFixed(2)} dBm` : '纯以太网或无光功率样本',
-    errText: `${fi(drops)} 丢包 · ${fi(ofo)} 乱序`,
-    errTone: drops > 0 || syncErr > 0 ? 'warn' : 'ok',
-    errSub: `流表同步误差 ${fi(syncErr)} · 帧校验完整`,
+    errText: `${amount('ppu_red_drop_delta', drops)} RED 丢弃 · ${amount('tcp_ofo_delta', ofo)} TCP 乱序入队`,
+    errTone: drops > 0 || syncErr > 0 ? 'warn' : seen('ppu_red_drop_delta') && seen('zcam_sync_err_delta') ? 'ok' : 'muted',
+    errSub: `流表同步错误 ${amount('zcam_sync_err_delta', syncErr)} · 仅统计有效采样`,
   };
 }
 
@@ -993,8 +1049,8 @@ function buildBlackbox(ctx, bb, act) {
   const n = frames.length;
   const frz = data?.freeze || {};
   const fid = frz.freeze_id || 1;
+  const capture = captureState(frz);
   const preC = +(frz.pre_trigger_count || 0);
-  const postC = +(frz.post_trigger_count || 0);
   const hasFrz = Boolean(frz.freeze_id > 0 || preC + postC > 0);
   const src = data?.source === 'freeze' || bbSrc === 'freeze' ? 'freeze' : 'ring';
   const replay = ctx.api?.isReplayMode?.() === true || ctx.store?.getState?.()?.viewMode === 'replay';
@@ -1022,7 +1078,7 @@ function buildBlackbox(ctx, bb, act) {
   }
 
   const root = D('stack');
-  const expSrc = src === 'freeze' || hasFrz ? 'freeze' : 'ring';
+  const expSrc = src;
   const expBtn = (fmt, s, label, cls = '') => {
     const b = h(
       'button',
@@ -1044,18 +1100,19 @@ function buildBlackbox(ctx, bb, act) {
   };
 
   // Crown-Jewel Hero Action Buttons (#23: Large Primary "捕获当前现场" + Prominent Level-1 "导出诊断包")
-  const exportHeroBtn = expBtn('json', expSrc, [renderUiIconSvg('down', 15), '导出诊断包'], '');
+  const exportHeroBtn = expBtn('json', expSrc, [renderUiIconSvg('down', 15), src === 'freeze' ? capture.label : '导出诊断包'], '');
+  const captureLabel = S('t-caption', frz.active ? capture.progress : '捕获当前现场');
   const captureHeroBtn = h(
     'button',
     {
       type: 'button',
       class: 'btn btn-primary blackbox-capture-cta',
       style: { height: '40px', padding: '0 22px', fontSize: '14px', fontWeight: '600' },
-      disabled: replay || loading,
+      disabled: replay || loading || frz.active === true,
       onClick: () => act.onFreeze(hasFrz),
     },
     renderUiIconSvg('stopwatch', 16),
-    '捕获当前现场'
+    captureLabel
   );
 
   const ramKb = (v) => num(v) == null ? '—' : Math.round(Number(v) / 1024);
@@ -1243,6 +1300,8 @@ function buildBlackbox(ctx, bb, act) {
   const f0 = frames[0];
   const fM = frames[(n - 1) >> 1];
   const fL = frames[n - 1];
+  const detailRows = D('grid-2');
+  const detailStamp = S('hint mono');
   function syncView(i) {
     const f = frames[i];
     if (!f) return;
@@ -1257,7 +1316,7 @@ function buildBlackbox(ctx, bb, act) {
     tSlot.appendChild(tierB(f.sampling_tier));
     const an = decAnom(f.anomaly_flags);
     clearEl(aSlot);
-    aSlot.appendChild(an.length ? rb(anomTone(f.anomaly_flags), an.map((a) => a.label).join(' · ')) : rb('ok', '该帧无异常'));
+    aSlot.appendChild(an.length ? rb(anomTone(f.anomaly_flags), an.map((a) => a.label).join(' · ')) : rb('ok', '该帧未触发阈值'));
 
     const c = frameCpu(f);
     const mm = fMemMb(f);
@@ -1276,6 +1335,11 @@ function buildBlackbox(ctx, bb, act) {
       ms[k].sub.textContent = s;
     });
 
+    detailStamp.textContent = cat(`#${f.seq}`, f.detail?.interval_ms ? `增量跨度 ${f.detail.interval_ms} ms` : '基础帧');
+    clearEl(detailRows);
+    for (const [name, val] of telemetryRows(f)) {
+      detailRows.appendChild(D('soft-panel stack', S('t-caption', name), S('hint mono', val)));
+    }
     tCur.style.left = `${(axis.ratio(i) * 100).toFixed(3)}%`;
     for (const ch of charts) ch.setCursor(i);
   }
@@ -1333,7 +1397,7 @@ function buildBlackbox(ctx, bb, act) {
             'spread t-caption mono',
             S(
               't-muted',
-              `回放时间窗：-${fspan(axis.span)} 至 现在（已缓存 ${fi(num(data?.buffered_frames) ?? n)} / ${fi(src === 'freeze' ? 512 : pos(data?.ring_capacity) ?? 1024)} 帧）${
+              `回放时间窗：-${fspan(axis.span)} 至 ${src === 'freeze' ? '快照末帧' : '现在'}（${fi(n)} 帧）${
                 hasFrz ? ` · 最近定格 #${fid} (${fclk(frz.trigger_ts_sec)})` : ''
               }`
             ),
@@ -1358,18 +1422,26 @@ function buildBlackbox(ctx, bb, act) {
     )
   );
 
+  root.appendChild(renderCard(
+    cHead('当前帧 · 各核、线路与无线转发', detailStamp),
+    D('stack', detailRows,
+      S('hint', '↓ 为下载、↑ 为上传，各线路不重复相加。完成事件是 TX_FREE 次数，不代表成功确认或吞吐；没有逐链字节统计时仅显示 MLD 接口速率。'),
+      S('hint', '— 表示未采集、重置或尚无比较基线。选路是软件请求，已编程数来自硬件口状态。'))
+  ));
+
   const healthSummaryCard = renderCard(
     cHead('硬件引擎实时健康摘要', rb(wh.errTone === 'ok' && !aIdx.length ? 'ok' : 'warn', !aIdx.length ? '未见异常标记' : '存在波动记录')),
     D(
       'grid-2',
-      metricTile('硬件流表命中率', wh.hwText, wh.hwSub, wh.hwTone),
-      metricTile('窗口峰值吞吐', wh.peakText, wh.peakSub, 'info'),
+      metricTile('硬件卸载连接占比', wh.hwText, wh.hwSub, wh.hwTone),
+      metricTile('主线路峰值吞吐', wh.peakText, wh.peakSub, 'info'),
       metricTile('光路收光功率波动', wh.optText, wh.optSub, wh.optTone),
       metricTile('底层转发丢包与乱序', wh.errText, wh.errSub, wh.errTone)
     )
   );
 
   const snapshotRows = [];
+  const progressLabel = S('hint mono', capture.progress);
   if (hasFrz) {
     snapshotRows.push(
       D(
@@ -1378,12 +1450,15 @@ function buildBlackbox(ctx, bb, act) {
           'stack',
           { style: { gap: '2px' } },
           D('row', dot(frz.active ? 'warn' : 'ok'), h('strong', null, `已定格现场快照 #${fid} · ${fclk(frz.trigger_ts_sec)}`)),
-          S('hint mono', `触发帧 #${frz.trigger_seq || '--'} · 保留前 ${preC} 帧 + 后 ${postC} 帧独立内存数据 (${fKb} KB)`)
+          S('hint mono', `触发帧 #${frz.trigger_seq || '--'} · 前 ${preC} 帧（含触发帧） · 基础缓冲 ${fKb} KB`),
+          progressLabel,
+          S('hint', 'JSON 含对应帧扩展数据；.f4bb 保留兼容的基础帧。')
         ),
         D(
           'row',
           src !== 'freeze' ? B('切换查看', () => act.onSrc('freeze')) : rb('info', '当前查看中'),
-          B('下载 JSON', () => act.onExp('json', 'freeze', fid), 'btn-primary'),
+          frz.active ? B('更新进度', () => act.onReload(true)) : null,
+          B(capture.label, () => act.onExp('json', 'freeze', fid), 'btn-primary'),
           B('原始包 (.f4bb)', () => act.onExp('bin', 'freeze', fid))
         )
       )
@@ -1396,7 +1471,7 @@ function buildBlackbox(ctx, bb, act) {
           'stack',
           { style: { gap: '2px' } },
           D('row', dot('info'), h('strong', null, '现场定格独立快照槽位（空闲待命）')),
-          S('hint', '遇到断流、延迟跳变或掉线时点击「捕获当前现场」，即可将故障前后 512 帧锁定至独立内存区防覆盖。')
+          S('hint', '捕获时保留前 60 帧，并继续采集 60 帧后自动封存。采集中可先下载即时快照。')
         ),
         B('立即定格现场', () => act.onFreeze(false), 'btn-primary', { disabled: replay || loading })
       )
@@ -1433,10 +1508,11 @@ function buildBlackbox(ctx, bb, act) {
           .map(({ item: [fullLbl, , sevTone], idx }) => {
           const hit = sentinelHits[idx];
           const triggered = hit.count > 0;
-          const cellTone = triggered ? sevTone : 'ok';
+          const observed = frames.some((f) => num(f?.[SENTINEL_KEYS[idx]]) !== null);
+          const cellTone = triggered ? sevTone : observed ? 'ok' : 'muted';
           const content = [
             D('row', { style: { gap: '6px', minWidth: '0', flex: '1' } }, dot(cellTone), S('t-caption', fullLbl)),
-            S(`t-micro mono ${triggered ? (sevTone === 'danger' ? 't-danger' : 't-warn') : 't-muted'}`, triggered ? `${hit.count}帧` : '正常'),
+            S(`t-micro mono ${triggered ? (sevTone === 'danger' ? 't-danger' : 't-warn') : 't-muted'}`, triggered ? `${hit.count}帧` : observed ? '未触发' : '未采集'),
           ];
           return triggered
             ? h(
@@ -1493,7 +1569,7 @@ function buildBlackbox(ctx, bb, act) {
             h(
               'tr',
               null,
-              ...['采样序号', '采样时间', '精度', '处理器', '可用内存', 'WAN 吞吐', '硬解 / 总连接', '流表槽', '收光功率', '诊断状态'].map((l, idx) =>
+              ...['采样序号', '采样时间', '精度', '处理器', '可用内存', 'WAN 吞吐', '硬件卸载 / 总连接', '流表槽', '收光功率', '诊断状态'].map((l, idx) =>
                 h('th', idx === 2 || idx === 7 ? { class: 'bb-col-opt' } : idx === 9 ? { class: 'ta-right' } : null, l)
               )
             )
@@ -1506,7 +1582,10 @@ function buildBlackbox(ctx, bb, act) {
 
   syncView(sIdx);
   drawTbl();
-  return { root, pickIdx, getIdx: () => sIdx, count: n };
+  return { root, pickIdx, getIdx: () => sIdx, count: n, progress: (meta) => {
+    progressLabel.textContent = captureState(meta).progress;
+    if (meta.active) captureLabel.textContent = progressLabel.textContent;
+  } };
 }
 
 async function renderBlackboxTab(ctx) {
@@ -1614,14 +1693,16 @@ async function renderBlackboxTab(ctx) {
   async function onExp(fmt, src, fid) {
     const frz = src === 'freeze';
     const isJ = fmt === 'json';
-    const url = `/api/blackbox/export?source=${frz ? 'freeze' : 'ring'}${isJ ? '&format=json' : ''}`;
+    const final = frz && captureState(bb.data?.freeze).final;
+    const gate = frz ? `&freeze_id=${encodeURIComponent(fid)}${final ? '&final=1' : ''}` : '';
+    const url = `/api/blackbox/export?source=${frz ? 'freeze' : 'ring'}${isJ ? '&format=json' : ''}${gate}`;
     try {
       const res = await ctx.api.get(url, isJ ? { timeoutMs: 30000 } : { raw: true, timeoutMs: 30000 });
       const blob = new Blob([isJ ? (typeof res === 'string' ? res : JSON.stringify(res, null, 2)) : res], {
         type: isJ ? 'application/json;charset=utf-8' : 'application/octet-stream',
       });
-      downloadBlob(blob, `ferroos-blackbox-${frz ? `snapshot-${fid || 1}-` : ''}${exportStamp()}.${isJ ? 'json' : 'f4bb'}`);
-      toast(ctx, `已导出${frz ? '现场定格快照' : '17分钟诊断包'} (${fmtBytes(blob.size)})`, 'ok');
+      downloadBlob(blob, `ferroos-blackbox-${frz ? `snapshot-${fid || 1}-${final ? 'complete' : 'instant'}-` : ''}${exportStamp()}.${isJ ? 'json' : 'f4bb'}`);
+      toast(ctx, `已导出${frz ? (final ? '完整定格快照' : '即时定格快照') : '17分钟诊断包'} (${fmtBytes(blob.size)})`, 'ok');
     } catch (e) {
       toast(ctx, `导出诊断包失败：${errMsg(e)}`, 'danger');
     }
@@ -1724,6 +1805,25 @@ async function renderBlackboxTab(ctx) {
         if (f.length) bb.selSeq = f[f.length - 1].seq;
         paint();
         return;
+      }
+      if (ch.includes('recentEvents') && bb.data && !bb.loading) {
+        const meta = arr(st.recentEvents)[0]?.freeze;
+        const prev = bb.data.freeze;
+        if (meta && meta.freeze_id > 0 && (prev?.active || meta.active || meta.freeze_id !== prev?.freeze_id)) {
+          if (meta.freeze_id !== prev?.freeze_id || (prev?.active && !meta.active)) {
+            // Fetch final frames once, with their genuine frozen tier, sequence and CRC.
+            // Never fabricate replay frames from the live ring or add an idle polling loop.
+            if (bb.src === 'freeze' || prev?.active) {
+              load(false, bb.src);
+              return;
+            }
+            bb.data = { ...bb.data, freeze: meta };
+            paint();
+          } else {
+            bb.data = { ...bb.data, freeze: meta };
+            view?.progress?.(meta);
+          }
+        }
       }
       if (ch.includes('recentEvents') && bb.src === 'ring' && bb.data && !bb.play) {
         const nf = arr(st.recentEvents)[0]?.frame;

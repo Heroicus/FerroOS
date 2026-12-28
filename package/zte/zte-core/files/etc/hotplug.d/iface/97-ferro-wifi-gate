@@ -1,0 +1,29 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# Fast-path wakeup for FerroOS cold-boot Wi-Fi gate once WAN comes up after boot.
+
+FERRO_WIFI_BOOT_READY="${FERRO_WIFI_BOOT_READY:-/var/run/ferro-wifi-boot-ready}"
+FERRO_BOOT_DONE="${FERRO_BOOT_DONE:-/var/run/ferro-boot-done}"
+FERRO_OPS_BIN="${FERRO_OPS_BIN:-/usr/sbin/ferro-ops}"
+
+[ -f "$FERRO_WIFI_BOOT_READY" ] && exit 0
+[ -f "$FERRO_BOOT_DONE" ] || exit 0
+
+case "${ACTION:-}" in
+	ifup|ifupdate) ;;
+	*) exit 0 ;;
+esac
+
+case "${INTERFACE:-}" in
+	""|loopback|lo|zx201*|fttr*|mini*|zte_iptv*|xfrm*) exit 0 ;;
+esac
+
+if [ -x "$FERRO_OPS_BIN" ]; then
+	if [ -n "${FERRO_WIFI_GATE_SYNC:-}" ]; then
+		"$FERRO_OPS_BIN" wifi-boot-gate probe ${FERRO_WIFI_GATE_ROOT:+--root "$FERRO_WIFI_GATE_ROOT"} --reason "iface_${INTERFACE}" >/dev/null 2>&1 || true
+	else
+		"$FERRO_OPS_BIN" wifi-boot-gate probe ${FERRO_WIFI_GATE_ROOT:+--root "$FERRO_WIFI_GATE_ROOT"} --reason "iface_${INTERFACE}" </dev/null >/dev/null 2>&1 &
+	fi
+fi
+
+exit 0

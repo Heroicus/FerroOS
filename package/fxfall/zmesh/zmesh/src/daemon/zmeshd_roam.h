@@ -31,6 +31,8 @@ extern "C" {
 #define ZMESH_ROAM_BACKOFF_1_MS      45000ULL
 #define ZMESH_ROAM_BACKOFF_2_MS      120000ULL
 #define ZMESH_ROAM_BACKOFF_3_MS      1800000ULL
+#define ZMESH_ROAM_CLIFF_BYPASS_FLOOR_MS 10000ULL
+#define ZMESH_ROAM_CLIFF_FRESH_MS    15000ULL
 /* 3 steered moves within 60 s: no steering of this client for 20 minutes */
 #define ZMESH_ROAM_BOUNCE_MOVES      3U
 #define ZMESH_ROAM_BOUNCE_WINDOW_MS  60000ULL
@@ -78,9 +80,11 @@ struct zmesh_sta_track_entry {
 	uint64_t assoc_since_ms;
 	uint64_t last_seen_ms;
 
-	/* M4: Two-phase Soft->Hard BTM & 45s->120s->1800s exponential backoff state */
+	/* M4: Two-phase Soft->Hard BTM & adaptive exponential backoff state */
 	uint64_t cooldown_until_ms;
+	uint64_t reject_at_ms;
 	uint8_t  reject_streak;
+	bool     reject_from_weak;
 	uint64_t critical_low_since_ms;
 	bool     btm_inflight;
 	bool     btm_was_hard;
@@ -184,6 +188,7 @@ struct zmeshd_roam_engine {
 
 	struct zmesh_roam_pin        pins[ZMESH_ROAM_MAX_PINS];
 	size_t                       pin_count;
+	uint16_t                     cooldown_sec; /* 0 = default 45s */
 	zmesh_roam_meas_fn           meas_req;	/* NULL: no measurements */
 	void                        *meas_ctx;
 
@@ -324,6 +329,7 @@ size_t zmeshd_roam_arbitrate(struct zmeshd_roam_engine *eng,
 			     int8_t thr_2g_dbm,
 			     int8_t thr_5g_dbm,
 			     int8_t hysteresis_db,
+			     uint16_t cooldown_sec,
 			     bool effective_11r,
 			     uint64_t now_ms,
 			     struct zmesh_roam_steer_plan *plans_out,

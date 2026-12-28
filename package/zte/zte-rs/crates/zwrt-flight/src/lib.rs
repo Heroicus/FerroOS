@@ -8,6 +8,7 @@ pub mod heal;
 pub mod redact;
 pub mod ring;
 pub mod sampler;
+pub mod telemetry;
 
 pub use blackbox::{
     sample_unattended_o1, BlackboxEngine, BlackboxError, BlackboxRing, ConntrackObservation,

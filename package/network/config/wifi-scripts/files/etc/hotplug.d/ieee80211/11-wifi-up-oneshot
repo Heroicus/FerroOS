@@ -1,8 +1,16 @@
 #!/bin/sh
 
-[ "${ACTION}" = "add" ] && {
-	[ -f /tmp/.wifi-up ] && exit 0
-	touch /tmp/.wifi-up
+WIFI_UP_MARKER="${WIFI_UP_MARKER:-/tmp/.wifi-up}"
+WIFI_BIN="${WIFI_BIN:-/sbin/wifi}"
+FERRO_WIFI_BOOT_READY="${FERRO_WIFI_BOOT_READY:-/var/run/ferro-wifi-boot-ready}"
+FERRO_OPS_BIN="${FERRO_OPS_BIN:-/usr/sbin/ferro-ops}"
 
-	/sbin/wifi isup || /sbin/wifi up
+[ "${ACTION}" = "add" ] && {
+	[ -f "$WIFI_UP_MARKER" ] && exit 0
+	if [ ! -f "$FERRO_WIFI_BOOT_READY" ] && [ -x "$FERRO_OPS_BIN" ]; then
+		"$FERRO_OPS_BIN" wifi-boot-gate is-holding ${FERRO_WIFI_GATE_ROOT:+--root "$FERRO_WIFI_GATE_ROOT"} >/dev/null 2>&1 && exit 0
+	fi
+	touch "$WIFI_UP_MARKER"
+
+	"$WIFI_BIN" isup || "$WIFI_BIN" up
 }

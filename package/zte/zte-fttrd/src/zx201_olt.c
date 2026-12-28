@@ -851,11 +851,11 @@ static struct fttr_onu *alloc_or_find_onu(struct fttr_ctx *ctx, const char *sn,
 }
 
 /* Verified FPP indirect table helpers (live-verified on ZX279201):
- * 1. Write data words FIRST (data1 then data0)
- * 2. Write cmd = ((mem_id & 0x0f) << 20) | (addr & 0xfffff) with read_write=0 (WRITE)
+ * 1. Write cmd = ((mem_id & mask) << 20) | (addr & 0xfffff) with rw=0 (WRITE)
+ *    - PON engines (GURX/GDTX/TDBA): rw=BIT28, mem_id[27:20] (mapA=0x0, mapB=0x1, sn_mem=0x3, urx_tcont=0x3)
+ *    - PUB URSM (0x040005): rw=BIT29, 9-bit mem_id[28:20] (rsm_des_0=0x001, rsm_des_1=0x011)
+ * 2. Write data words (data1 then data0)
  * 3. Poll sta BIT0 (indirect_access_done)
- * Note: g_fpp_reg_info raw encodes (word_count << 24) | (mem_id << 20);
- * hardware mem_id is the low nibble [23:20]: mapA=0x0, mapB=0x1, sn_mem=0x3, urx_tcont=0x3, rsm_des=0x1.
  */
 static int zx201_ind_read1(struct fttr_ctx *ctx, uint32_t cmd_reg,
 			   uint32_t sta_reg, uint32_t data0_reg,
@@ -886,7 +886,7 @@ static int zx201_ind_write1(struct fttr_ctx *ctx, uint32_t cmd_reg,
 			    uint32_t sta_reg, uint32_t data0_reg,
 			    uint32_t mem_id, uint32_t addr, uint32_t val)
 {
-	uint32_t cmd = ((mem_id & 0x0fU) << 20) | (addr & 0xfffffU);
+	uint32_t cmd = ((mem_id & 0x1ffU) << 20) | (addr & 0xfffffU);
 	uint32_t sta = 0;
 
 	if (zx201_reg_write(ctx, cmd_reg, cmd) < 0 ||
@@ -931,12 +931,25 @@ static int zx201_set_tcont_entry(struct fttr_ctx *ctx, uint16_t alloc_id,
 				0x03U, alloc_id, val);
 }
 
-/* PUB/URSM rsm_des_0 (mem_id=0x01 via 0x040005): 2=OMCI(0x0701), 1=ETH(0x0702), 0=drop */
+/* PUB/URSM rsm_des_0 (mem_id=0x01, GEM 0..2047) and rsm_des_1 (mem_id=0x11,
+ * GEM 2048..4095) via 0x040005: 2=OMCI(0x0701), 1=ETH(0x0702), 0=drop
+ */
 static int zx201_set_gem_dest(struct fttr_ctx *ctx, uint16_t gem_port, uint8_t dest)
 {
+	uint32_t mem_id, idx;
+
+	if (gem_port >= 4096U)
+		return -EINVAL;
+	if (gem_port < 2048U) {
+		mem_id = 0x01U;
+		idx = gem_port;
+	} else {
+		mem_id = 0x11U;
+		idx = gem_port - 2048U;
+	}
 	return zx201_ind_write1(ctx, ZX201_REG_URSM_IND_CMD,
 				ZX201_REG_URSM_IND_STA, ZX201_REG_URSM_IND_DATA0,
-				0x01U, gem_port & 0x07ffU, dest & 0x7U);
+				mem_id, idx, dest & 0x7U);
 }
 
 /* 64-bit TDMDBA GPON BWmap entry (g_ponmac_gpon_tdmdba_indir_mapa_gpon_reg) */
@@ -1162,7 +1175,7 @@ static void zx201_dba_rebuild_steady_map(struct fttr_ctx *ctx)
 	 * When an ONU has rate_limit_us_kbps > 0, cap its data grant ceiling
 	 * (1 byte per 125us frame = 64 kbps); 0 restores the full default grant.
 	 */
-	const uint16_t omci_len = 256;
+	const uint16_t omci_len = 192;
 	const uint16_t share = (uint16_t)((19300U - 64U) / (uint32_t)n_on);
 	const uint16_t max_data_bytes = (share > (uint16_t)(omci_len + FTTR_BURST_GAP)) ?
 					(uint16_t)(share - omci_len - FTTR_BURST_GAP) : 8U;
@@ -1980,11 +1993,12 @@ bool zx201_olt_poll_ploam_and_ranging(struct fttr_ctx *ctx)
 	if (ctx->cfg.rogue_detect &&
 	    zx201_reg_read(ctx, ZX201_REG_ROGUE_RESULT, &rogue) == 0 &&
 	    (rogue & 0x80000000U)) {
-		uint8_t bad_id = (uint8_t)(rogue & 0x0fU);
+		uint8_t bad_id = (uint8_t)(rogue & 0x7fU);
 		ctx->rogue_alarm = true;
 		ctx->rogue_slot = bad_id;
 		active = true;
-		if (ctx->onus[bad_id].present && !ctx->onus[bad_id].blocked)
+		if (bad_id < FTTR_MAX_ONUS &&
+		    ctx->onus[bad_id].present && !ctx->onus[bad_id].blocked)
 			(void)zx201_olt_isolate_onu(ctx, bad_id, true);
 	}
 

@@ -1,0 +1,49 @@
+Subject: [PATCH] net: zte: validate CPU ring epoch and expose per-output IDM counters
+
+--- a/drivers/net/ethernet/zte/zx279133-wifi.c
++++ b/drivers/net/ethernet/zte/zx279133-wifi.c
+@@ -4784,7 +4784,8 @@
+ 			last = sl->mld_last;
+ 			spin_unlock_irqrestore(&eth->wifi_sta_lock, flags);
+ 			seq_printf(s, "mld_output=%u parent=%u programmed=%u draining=%u punt_tx=%lld dropped=%lld ps=%d ps_changes=%u ps_errors=%u ps_errno=%d "
+-				   "gen=%u retire_stage=%s retire_errno=%d retire_wcid=%u retire_gen=%u\n",
++				   "gen=%u retire_stage=%s retire_errno=%d retire_wcid=%u retire_gen=%u "
++				   "punt_bytes=%lld wcid=%u band=%u\n",
+ 				   ZX279133_WIFI_VPORT_BASE + i, sl->mld5_parent,
+ 				   READ_ONCE(sl->hw_programmed), sl->mld5_draining,
+ 				   atomic64_read(&sl->dn_xmit_packets),
+@@ -4792,7 +4793,9 @@
+ 				   sl->hw_programmed ? (int)sl->mld_ps_active : -1,
+ 				   sl->mld_ps_changes, sl->mld_ps_errors,
+ 				   sl->mld_ps_errno, sl->mld_gen, last.stage ?: "none",
+-				   last.error, last.wcid, last.gen);
++				   last.error, last.wcid, last.gen,
++				   (long long)atomic64_read(&sl->dn_xmit_bytes),
++				   sl->mld5_wcid, sl->band_idx);
+ 			continue;
+ 		}
+ 		if (!sl->used || sl->is_usb)
+--- a/drivers/net/ethernet/zte/zx279133-woe.c
++++ b/drivers/net/ethernet/zte/zx279133-woe.c
+@@ -3371,12 +3371,15 @@
+ 	rd = zte_woe_is_132(w) ?
+ 	     zte_woe_readl(p, ZX132_WOE_TX_CPU_DMAD_RD) :
+ 	     readl(w->base + ZX133_WOE_TX_CPU_DMAD_RD(zte_woe_133_band(woe_id)));
+-	if (likely(rd < ZTE_WOE_CPU_RING_DEPTH)) {
+-		p->cpu_dmad_consumed +=
+-			(rd - p->cpu_dmad_rd + ZTE_WOE_CPU_RING_DEPTH) %
+-			ZTE_WOE_CPU_RING_DEPTH;
+-		p->cpu_dmad_rd = rd;
+-	}
++	/* A corrupt or resetting ring is not proof of completion. */
++	if (unlikely(rd >= ZTE_WOE_CPU_RING_DEPTH)) {
++		spin_unlock_irqrestore(&p->tx_lock, flags);
++		return -EIO;
++	}
++	p->cpu_dmad_consumed +=
++		(rd - p->cpu_dmad_rd + ZTE_WOE_CPU_RING_DEPTH) %
++		ZTE_WOE_CPU_RING_DEPTH;
++	p->cpu_dmad_rd = rd;
+ 	if (submitted)
+ 		*submitted = p->cpu_dmad_submitted;
+ 	if (consumed)

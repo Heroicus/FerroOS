@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
-// FerroOS 6.1.2 Smart QoS Dual-Panel Workbench & Brand App Control
+// FerroOS 6.1.3 Smart QoS Dual-Panel Workbench & Brand App Control
 
 import { createNpuPanel } from './npu.js';
 import { readout } from '../../lib/readout.js';

@@ -109,7 +109,7 @@ struct mt7996_sta {
     u16 woe_setup_wcid;
     unsigned woe_link_gen;
     struct mt7996_vif *vif;
-    bool woe_mlo_pending, woe_rekey_allowed;
+    bool woe_mlo_pending, woe_rekey_allowed, woe_authorized;
 };
 struct ieee80211_bss_conf { int link_id; bool csa_active, enable_beacon;
     u8 addr[6], *bssid; struct { struct chandef oper; } chanreq;
@@ -152,6 +152,7 @@ static struct context ctxt[2];
 static struct channel channel[2];
 static int adds, checks, withdrawals, unpins;
 static bool reset_race, deny, fail_retire;
+static bool zte_mlo_ps_bypass = true;
 #define mt7996_woe_vif_ndev(v) (&host)
 static int mac_pton(const char *s, u8 *a) {
     if (strcmp(s,"02:00:00:00:00:03")) return 0;
@@ -169,7 +170,15 @@ static int zte_wifi_mld5_add(struct net_device *dev, const u8 *addr, u8 idx,
 }
 static int zte_wifi_mld_add_ps(struct net_device *dev, const u8 *addr, u8 idx,
                                u16 wcid, const u8 *mac, bool direct, u8 band, bool start_ps) {
-    assert(client.mlo && band==1 && start_ps);
+    assert(client.mlo && band==owner.deflink.wcid.phy_idx && start_ps==!zte_mlo_ps_bypass);
+    if (!band) {
+        assert(!device.mt76.mutex && dev==&host && wcid==99 && idx==43);
+        assert(ether_addr_equal(addr,bss[0].addr) && ether_addr_equal(mac,client.addr));
+        checks++;
+        if (deny) return -EBUSY;
+        if (direct) adds++;
+        return 18;
+    }
     return zte_wifi_mld5_add(dev,addr,idx,wcid,mac,direct);
 }
 static int zte_wifi_mld_add(struct net_device *dev, const u8 *addr, u8 idx,
@@ -207,7 +216,7 @@ static void setup(bool mlo) {
     iface=(struct ieee80211_vif){.drv_priv=&ap,.addr={2,0,0,0,0,4},
         .mld=true,.type=NL80211_IFTYPE_AP,.valid_links=9,.active_links=9};
     owner=(struct mt7996_sta){.deflink_id=3,.seclink_id=0,.woe_setup_id=3,
-        .woe_setup_wcid=99,.woe_mlo_pending=mlo,.vif=&ap};
+        .woe_setup_wcid=99,.woe_mlo_pending=mlo,.woe_authorized=mlo,.vif=&ap};
     client=(struct ieee80211_sta){.drv_priv=&owner,.mlo=mlo,.wme=true,
         .valid_links=mask,.addr={2,0,0,0,0,3}};
     for (int n=0;n<2;n++) {
@@ -278,9 +287,8 @@ static void gate_tests(void) {
     setup(false); client.deflink.he_cap.has_he=client.deflink.eht_cap.has_eht=false;
     publish(); assert(adds==1 && owner.deflink.woe_vport==19);
     REJECT(client.deflink.he_cap.has_he=false);
-    /* Single-link 2.4 GHz peer still admits under zte_mld2, while dual-link
-     * MLO setup on 2.4 GHz is strictly rejected to avoid trapping MLO downlink
-     * on a sleeping 20 MHz 2.4 GHz link instead of awake 5 GHz.
+    /* With zte_mld2 enabled, both bands may own the *actual* setup
+     * WCID. MLO starts on IDM with a matching BSS; never borrow its peer.
      */
     setup(false); low_band(); publish(); assert(!checks);
     zte_mld2=true; publish(); assert(adds==1 && owner.deflink.woe_vport==18);
@@ -288,7 +296,28 @@ static void gate_tests(void) {
     mt7996_zte_woe_sta_update(&device,&iface,&client,false);
     assert(withdrawals==1 && !owner.deflink.woe_vport);
     setup(true); low_band(); publish(); assert(!checks);
-    zte_mld2=true; publish(); assert(!checks && !adds && !owner.deflink.woe_vport);
+    zte_mld2=true; publish();
+    assert(checks==1 && adds==1 && owner.deflink.woe_vport==18);
+    assert(!secondary.woe_vport && owner.woe_setup_id==3 && owner.woe_setup_wcid==99);
+    assert(ether_addr_equal(ap.woe_setup_bssid[0],bss[0].addr));
+    mt7996_zte_woe_sta_update(&device,&iface,&client,false);
+    assert(withdrawals==1 && !owner.deflink.woe_vport);
+    setup(true); low_band(); zte_mld2=true;
+    ether_addr_copy(iface.addr,bss[0].addr); publish();
+    assert(adds==1 && owner.deflink.woe_vport==18);
+    mt7996_zte_woe_sta_update(&device,&iface,&client,false);
+    assert(withdrawals==1 && !owner.deflink.woe_vport);
+    REJECT(low_band(); zte_mld2=true; owner.woe_authorized=false);
+    REJECT(low_band(); zte_mld2=true; vlinks[0].mt76.ctx=NULL);
+    REJECT(low_band(); zte_mld2=true; vlinks[1].mt76.ctx=NULL);
+    REJECT(low_band(); zte_mld2=true; vlinks[0].mt76.idx=44);
+    REJECT(low_band(); zte_mld2=true; ether_addr_copy(bss[0].addr,bss[1].addr));
+    REJECT(low_band(); zte_mld2=true; secondary.woe_ptk_ready=false);
+    REJECT(low_band(); zte_mld2=true; secondary.woe_mld_secure=false);
+    REJECT(low_band(); zte_mld2=true; secondary.wcid.offchannel=true);
+    REJECT(low_band(); zte_mld2=true; owner.woe_link_gen++);
+    REJECT(low_band(); zte_mld2=true; bss[1].csa_active=true);
+    REJECT(low_band(); zte_mld2=true; device.mt76.wcid[98]=NULL);
     setup(false); low_band(); zte_mld2=true; owner.deflink.wcid.hw_key_idx=1; publish();
     assert(!checks);
     setup(true); zte_mld5_all=false; zte_mld5_direct=false;
@@ -318,6 +347,19 @@ static void gate_tests(void) {
     REJECT(secondary.wcid.sta_disabled=true);
     REJECT(client.link[3]=&partner);
     REJECT(client.valid_links=BIT(3));
+    /* A verified single-link 5 GHz MLD client (no partner link, e.g. Wi-Fi 7
+     * tablet on link1 only; upstream mt7996 sets seclink_id == deflink_id)
+     * must admit into hardware WOE direct offload. */
+    for (u8 sec = 0; sec < 2; sec++) {
+        setup(true);
+        client.valid_links=BIT(3);
+        owner.seclink_id=sec ? 3 : IEEE80211_LINK_UNSPECIFIED;
+        client.link[0]=NULL; owner.link[0]=NULL;
+        publish();
+        assert(adds==1 && owner.deflink.woe_vport==19);
+        mt7996_zte_woe_sta_update(&device,&iface,&client,false);
+        assert(withdrawals==1 && !owner.deflink.woe_vport);
+    }
     /* Static eMLSR/eMLMR capability bits in ML IE do not activate eMLSR;
      * dual-link MLO peers advertising them must still admit into HW WOE. */
     setup(true);
@@ -582,8 +624,10 @@ static void lifecycle_tests(void) {
     for (unsigned count=0; count<=1; count++) {
         struct ieee80211_channel_switch sw={.count=count};
         associate(false); low_band(); zte_mld2=true;
-        assert(!authorize()); drain(); assert(!adds && !owner.deflink.woe_vport);
-        assert(links[1].bss_idx==43);
+        assert(!authorize()); drain(); assert(adds==1 && owner.deflink.woe_vport==18);
+        assert(links[1].bss_idx==43 && mld->setup_wcid==99);
+        assert(!transition(IEEE80211_STA_AUTHORIZED,IEEE80211_STA_ASSOC));
+        assert(withdrawals==1 && !owner.deflink.woe_vport);
         associate(false); zte_mld2=true;
         assert(!authorize()); drain(); assert(owner.deflink.woe_vport==19);
         ap.woe_setup_bss[0]=43; ether_addr_copy(ap.woe_setup_bssid[0],bss[0].addr);

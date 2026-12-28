@@ -24,7 +24,7 @@ Rebased for the G100 mt76 patch stack.
 
 --- a/mt7996/mcu.c
 +++ b/mt7996/mcu.c
-@@ -1655,7 +1655,7 @@
+@@ -1644,7 +1644,7 @@
  		mt7996_mcu_bss_txcmd_tlv(skb, true);
  		mt7996_mcu_bss_ifs_timing_tlv(skb, phy);
  

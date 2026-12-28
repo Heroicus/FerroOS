@@ -190,4 +190,101 @@ class ControllerTests(unittest.TestCase):
             subprocess.run(['cc','-Wall','-Wextra','-Werror','-Wno-unused-function','-std=gnu11','-O2',
                             '-I',H,unit,'-o',d/'ctrl'],check=True)
             subprocess.run([d/'ctrl'],check=True,timeout=8)
+
+    def test_ser_recovering_hooks(self):
+        """Exercise actual 771 zte_woe_ser_begin/commit/abort and zte_woe_any_enabled."""
+        with tempfile.TemporaryDirectory() as tmp:
+            d=Path(tmp)
+            build_sources(d)
+            src=(d/'zx279133-woe.c').read_text()
+            funcs=''.join(body(src,s+'(') for s in [
+                'bool zte_woe_any_enabled',
+                'void zte_woe_ser_begin',
+                'void zte_woe_ser_commit',
+                'void zte_woe_ser_abort'])
+            harness=r'''
+#include <assert.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+typedef int64_t atomic64_t;
+#define READ_ONCE(x) (x)
+#define smp_load_acquire(p) (*(p))
+#define smp_store_release(p,v) (*(p)=(v))
+#define atomic64_inc(p) (++*(p))
+#define mutex_lock(x) do { assert(!*(x)); *(x)=true; } while(0)
+#define mutex_unlock(x) do { assert(*(x)); *(x)=false; } while(0)
+struct zte_woe_dev {
+    bool paired_ports, pair_ready, ser_recovering, lock;
+    atomic64_t ser_recover_ok, ser_recover_abort;
+};
+static struct zte_woe_dev dev, *g_zte_woe = &dev;
+static bool port_running;
+static int notify_calls, last_notify;
+static bool zte_woe_port_running(void) { return port_running; }
+static void zx279133_wifi_notify_woe_mode(bool active) {
+    assert(!dev.lock);
+    notify_calls++;
+    last_notify = active ? 1 : 0;
+}
+''' + funcs + r'''
+int main(void) {
+    /* 1. Inactive WOE: ser_begin is a safe no-op. */
+    dev = (struct zte_woe_dev){ .paired_ports = true, .pair_ready = false };
+    zte_woe_ser_begin();
+    assert(!dev.ser_recovering && !zte_woe_any_enabled() && !dev.lock);
+
+    /* 2. Active paired WOE: ser_begin holds logical enabled across pair_ready=false. */
+    dev.pair_ready = true;
+    zte_woe_ser_begin();
+    assert(dev.ser_recovering && zte_woe_any_enabled());
+    dev.pair_ready = false;
+    assert(zte_woe_any_enabled());
+    /* Idempotent double begin while pair_ready is false. */
+    zte_woe_ser_begin();
+    assert(dev.ser_recovering && zte_woe_any_enabled());
+
+    /* 3. Happy-path L1 SER commit after both ports re-enabled. */
+    dev.pair_ready = true;
+    zte_woe_ser_commit();
+    assert(!dev.ser_recovering && zte_woe_any_enabled() && !dev.lock);
+    assert(dev.ser_recover_ok == 1 && dev.ser_recover_abort == 0);
+    assert(notify_calls == 1 && last_notify == 1);
+
+    /* 4. Fallback L1 SER abort (e.g. TCF -EBUSY or HW timeout). */
+    zte_woe_ser_begin();
+    dev.pair_ready = false;
+    assert(dev.ser_recovering && zte_woe_any_enabled());
+    zte_woe_ser_abort();
+    assert(!dev.ser_recovering && !zte_woe_any_enabled() && !dev.lock);
+    assert(dev.ser_recover_ok == 1 && dev.ser_recover_abort == 1);
+    assert(notify_calls == 2 && last_notify == 0);
+
+    /* 5. Defensive commit when ports did not re-enable counts as abort and notifies false. */
+    dev.pair_ready = true;
+    zte_woe_ser_begin();
+    dev.pair_ready = false;
+    zte_woe_ser_commit();
+    assert(!dev.ser_recovering && !zte_woe_any_enabled());
+    assert(dev.ser_recover_ok == 1 && dev.ser_recover_abort == 2);
+    assert(notify_calls == 3 && last_notify == 0);
+
+    /* 6. Unpaired (non-G100) mode also works. */
+    dev = (struct zte_woe_dev){ .paired_ports = false };
+    port_running = true;
+    zte_woe_ser_begin();
+    port_running = false;
+    assert(dev.ser_recovering && zte_woe_any_enabled());
+    zte_woe_ser_abort();
+    assert(!dev.ser_recovering && !zte_woe_any_enabled() && dev.ser_recover_abort == 1);
+
+    puts("PASS: 771 L1 SER begin/commit/abort hooks");
+    return 0;
+}
+'''
+            unit=d/'ser_hooks.c'
+            unit.write_text(harness)
+            subprocess.run(['cc','-Wall','-Wextra','-Werror','-std=gnu11','-O2',
+                            unit,'-o',d/'ser_hooks'],check=True)
+            subprocess.run([d/'ser_hooks'],check=True,timeout=8)
 if __name__=='__main__':unittest.main()

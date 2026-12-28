@@ -1283,7 +1283,10 @@ pub(super) fn invalidate_wan_selection_cache() {
 fn record_wan_ring_sample(g: &mut WanHistoryRing, dev: &str, rx: u64, tx: u64, now_ms: u64, ts: u64) {
     if g.last_dev == dev && g.last_ms > 0 && now_ms > g.last_ms {
         let dt_ms = now_ms - g.last_ms;
-        if dt_ms >= 250 {
+        if rx < g.last_rx || tx < g.last_tx || dt_ms > 5000 {
+            // Lost a sample or the interface restarted: never replay the old rate.
+            g.samples.clear();
+        } else if dt_ms >= 250 {
             // Store bits per second (bytes * 8000 / dt_ms) to match home wan.rx_bps/tx_bps!
             let rx_bps = rx.saturating_sub(g.last_rx).saturating_mul(8000) / dt_ms;
             let tx_bps = tx.saturating_sub(g.last_tx).saturating_mul(8000) / dt_ms;
@@ -1367,9 +1370,19 @@ pub fn sample_wan_throughput_tick(sysroot: Option<&Path>) {
     }
 }
 
+/// Private selection hint for the recorder. Never exported as an interface name.
+pub(crate) fn blackbox_primary_wan() -> Option<String> {
+    let g = wan_ring().lock().ok()?;
+    if g.last_dev.is_empty() || monotonic_ms().saturating_sub(g.last_ms) > 2000 {
+        return None;
+    }
+    Some(g.last_dev.clone())
+}
+
 /// Return the latest 1 Hz WAN throughput sample in kbps (O(1) in-memory read, zero I/O).
 pub fn latest_wan_rate_kbps() -> Option<(u32, u32)> {
     let g = wan_ring().lock().ok()?;
+    if g.last_dev.is_empty() || monotonic_ms().saturating_sub(g.last_ms) > 2000 { return None; }
     let &(_, rx_bps, tx_bps) = g.samples.back()?;
     let rx_kbps = (rx_bps / 1000).min(u32::MAX as u64) as u32;
     let tx_kbps = (tx_bps / 1000).min(u32::MAX as u64) as u32;

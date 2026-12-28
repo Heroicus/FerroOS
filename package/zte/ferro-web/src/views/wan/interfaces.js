@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
-// FerroOS 6.1.2 Dual-stack network interfaces and device ports
+// FerroOS 6.1.3 Dual-stack network interfaces and device ports
 
 import { readout } from '../../lib/readout.js';
 import { createCircuitPanel } from '../../lib/workbench.js';

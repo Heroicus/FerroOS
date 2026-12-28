@@ -6,7 +6,7 @@ Exhausted WOE budgets still request worker continuation.
 
 --- a/tx.c
 +++ b/tx.c
-@@ -1038,7 +1038,8 @@
+@@ -911,7 +911,8 @@
  	mt76_txq_schedule_all(&dev->phy);
  	for (i = 0; i < ARRAY_SIZE(dev->phys); i++) {
  		phy = dev->phys[i];

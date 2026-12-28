@@ -70,8 +70,6 @@ const CANDIDATE_MAX_PROBES: u8 = 4;
 const ARP_PROCFS_REFRESH_SEC: u32 = 16;
 const PIN_SWEEP_INTERVAL_SEC: u32 = 30;
 const STATE_FLUSH_INTERVAL_SEC: u32 = 30;
-const MLO_BTM_COOLDOWN_SEC: u64 = 600;
-const MLO_BTM_MIN_SIGNAL_DBM: i32 = -68;
 const FW4_DEBOUNCE_SEC: u32 = 4;
 const FW4_BRIDGE_RETRY_SEC: u32 = 2;
 const FW4_BRIDGE_RETRY_MAX: u32 = 3;
@@ -2443,282 +2441,6 @@ pub fn restore_defaults(paths: &LowlatPaths, ops: &dyn ProcessControl) {
     );
 }
 
-/// Compact ASCII whitespace outside strings for simple hostapd ubus JSON inspection.
-fn compact_ascii_ws(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    let mut in_str = false;
-    let mut esc = false;
-    for ch in s.chars() {
-        if in_str {
-            out.push(ch);
-            if esc {
-                esc = false;
-            } else if ch == '\\' {
-                esc = true;
-            } else if ch == '"' {
-                in_str = false;
-            }
-        } else {
-            if ch == '"' {
-                in_str = true;
-                out.push(ch);
-            } else if !ch.is_ascii_whitespace() {
-                out.push(ch);
-            }
-        }
-    }
-    out
-}
-
-/// True iff `hostapd.zte-mld0.link1 get_status` shows 5GHz ENABLED and NOT inside DFS CAC.
-pub fn link1_ready_outside_dfs(status_json: &str) -> bool {
-    let c = compact_ascii_ws(status_json);
-    c.contains("\"status\":\"ENABLED\"") && !c.contains("\"cac_active\":true")
-}
-
-/// Extract the 3rd element (Neighbor Report hex IE) from `rrm_nr_get_own` ubus JSON.
-pub fn extract_rrm_nr_hex(nr_json: &str) -> Option<String> {
-    let c = compact_ascii_ws(nr_json);
-    let idx = c.find("\"value\":[")?;
-    let arr = &c[idx + "\"value\":[".len()..];
-    let mut strings = Vec::new();
-    let bytes = arr.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() && bytes[i] != b']' {
-        if bytes[i] == b'"' {
-            i += 1;
-            let start = i;
-            let mut esc = false;
-            while i < bytes.len() {
-                if esc {
-                    esc = false;
-                } else if bytes[i] == b'\\' {
-                    esc = true;
-                } else if bytes[i] == b'"' {
-                    break;
-                }
-                i += 1;
-            }
-            if i < bytes.len() {
-                strings.push(&arr[start..i]);
-                i += 1;
-            }
-        } else {
-            i += 1;
-        }
-    }
-    let nr = strings.get(2)?;
-    if nr.len() >= 24 && nr.len() <= 128 && nr.len() % 2 == 0 && nr.bytes().all(|b| b.is_ascii_hexdigit()) {
-        Some((*nr).to_string())
-    } else {
-        None
-    }
-}
-
-fn is_mac_literal(s: &str) -> bool {
-    let b = s.as_bytes();
-    b.len() == 17
-        && (0..17).all(|i| if i % 3 == 2 { b[i] == b':' } else { b[i].is_ascii_hexdigit() })
-}
-
-/// Parse top-level `"clients": { "<mac>": { ... }, ... }` entries from hostapd `get_clients` JSON.
-fn parse_hostapd_client_blocks(json: &str) -> Vec<(String, String)> {
-    let c = compact_ascii_ws(json);
-    let Some(start_key) = c.find("\"clients\":{") else {
-        return Vec::new();
-    };
-    let s = &c[start_key + "\"clients\":{".len()..];
-    let bytes = s.as_bytes();
-    let mut i = 0;
-    let mut out = Vec::new();
-    while i < bytes.len() && bytes[i] != b'}' {
-        while i < bytes.len() && (bytes[i] == b',' || bytes[i].is_ascii_whitespace()) {
-            i += 1;
-        }
-        if i >= bytes.len() || bytes[i] != b'"' {
-            break;
-        }
-        i += 1;
-        let kstart = i;
-        while i < bytes.len() && bytes[i] != b'"' {
-            i += 1;
-        }
-        if i >= bytes.len() {
-            break;
-        }
-        let mac = &s[kstart..i];
-        i += 1; // closing '"'
-        if i >= bytes.len() || bytes[i] != b':' {
-            break;
-        }
-        i += 1; // ':'
-        if i >= bytes.len() || bytes[i] != b'{' {
-            break;
-        }
-        let bstart = i;
-        let mut depth = 0i32;
-        let mut in_str = false;
-        let mut esc = false;
-        while i < bytes.len() {
-            let ch = bytes[i];
-            if in_str {
-                if esc {
-                    esc = false;
-                } else if ch == b'\\' {
-                    esc = true;
-                } else if ch == b'"' {
-                    in_str = false;
-                }
-            } else if ch == b'"' {
-                in_str = true;
-            } else if ch == b'{' {
-                depth += 1;
-            } else if ch == b'}' {
-                depth -= 1;
-                if depth == 0 {
-                    i += 1;
-                    break;
-                }
-            }
-            i += 1;
-        }
-        if depth == 0 && is_mac_literal(mac) {
-            out.push((mac.to_ascii_lowercase(), s[bstart..i].to_string()));
-        }
-    }
-    out
-}
-
-fn client_block_supports_btm(block: &str) -> bool {
-    let Some(idx) = block.find("\"extended_capabilities\":[") else {
-        return false;
-    };
-    let rest = &block[idx + "\"extended_capabilities\":[".len()..];
-    let Some(end) = rest.find(']') else {
-        return false;
-    };
-    let mut parts = rest[..end].split(',');
-    let _b0 = parts.next();
-    let _b1 = parts.next();
-    let Some(b2) = parts.next() else {
-        return false;
-    };
-    b2.parse::<u16>().is_ok_and(|v| (v & 0x08) != 0)
-}
-
-fn client_block_signal_dbm(block: &str) -> Option<i32> {
-    let idx = block.find("\"signal\":")?;
-    let rest = &block[idx + "\"signal\":".len()..];
-    let end = rest
-        .find(|ch: char| !(ch == '-' || ch.is_ascii_digit()))
-        .unwrap_or(rest.len());
-    rest[..end].parse::<i32>().ok()
-}
-
-/// Find Wi-Fi 7 MLO clients stranded on 2.4GHz (`mld_assoc_link_id == 0`, absent from 5GHz
-/// `link1`) that advertise IEEE 802.11v BTM support and strong signal (`>= min_signal_dbm`).
-pub fn find_stranded_2g_mlo_clients(
-    link0_clients_json: &str,
-    link1_clients_json: &str,
-    min_signal_dbm: i32,
-) -> Vec<String> {
-    let link1_macs: HashSet<String> = parse_hostapd_client_blocks(link1_clients_json)
-        .into_iter()
-        .map(|(m, _)| m)
-        .collect();
-    let mut out = Vec::new();
-    for (mac, block) in parse_hostapd_client_blocks(link0_clients_json) {
-        if link1_macs.contains(&mac) {
-            continue;
-        }
-        if !block.contains("\"authorized\":true")
-            || !block.contains("\"mld_sta\":true")
-            || !block.contains("\"mld_assoc_link_id\":0")
-        {
-            continue;
-        }
-        if !client_block_supports_btm(&block) {
-            continue;
-        }
-        if client_block_signal_dbm(&block).is_some_and(|sig| sig >= min_signal_dbm) {
-            out.push(mac);
-        }
-    }
-    out
-}
-
-fn run_ubus_stdout(args: &[&str]) -> Option<String> {
-    let out = Command::new("ubus").args(args).output().ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    String::from_utf8(out.stdout).ok()
-}
-
-/// Polite one-shot IEEE 802.11v BTM upgrade for MLO clients stranded on 2.4GHz during 5GHz DFS CAC.
-/// Never kicks clients (`disassociation_imminent: false`), skips IoT (`mld_sta: false`) and weak
-/// clients (`signal < -68 dBm`), and enforces a strict 600s per-MAC cooldown.
-fn steer_stranded_2g_mlo_clients(
-    last_nudged: &mut HashMap<String, u64>,
-    now_sec: u64,
-    mlo_configured: bool,
-) -> u32 {
-    if !mlo_configured {
-        return 0;
-    }
-    let Some(st1) = run_ubus_stdout(&["-t", "2", "call", "hostapd.zte-mld0.link1", "get_status"]) else {
-        return 0;
-    };
-    if !link1_ready_outside_dfs(&st1) {
-        return 0;
-    }
-    let Some(c0) = run_ubus_stdout(&["-t", "2", "call", "hostapd.zte-mld0", "get_clients"]) else {
-        return 0;
-    };
-    let c1 = run_ubus_stdout(&["-t", "2", "call", "hostapd.zte-mld0.link1", "get_clients"])
-        .unwrap_or_default();
-    let candidates: Vec<String> =
-        find_stranded_2g_mlo_clients(&c0, &c1, MLO_BTM_MIN_SIGNAL_DBM)
-            .into_iter()
-            .filter(|mac| {
-                last_nudged
-                    .get(mac)
-                    .is_none_or(|&ts| now_sec.saturating_sub(ts) >= MLO_BTM_COOLDOWN_SEC)
-            })
-            .collect();
-    if candidates.is_empty() {
-        return 0;
-    }
-    let Some(nr_json) =
-        run_ubus_stdout(&["-t", "2", "call", "hostapd.zte-mld0.link1", "rrm_nr_get_own"])
-    else {
-        return 0;
-    };
-    let Some(nr_hex) = extract_rrm_nr_hex(&nr_json) else {
-        return 0;
-    };
-    let mut nudged = 0u32;
-    for mac in candidates {
-        let payload = format!(
-            "{{\"addr\":\"{mac}\",\"disassociation_imminent\":false,\"abridged\":true,\"validity_period\":20,\"neighbors\":[\"{nr_hex}\"]}}"
-        );
-        if run_ubus_stdout(&[
-            "-t",
-            "2",
-            "call",
-            "hostapd.zte-mld0",
-            "bss_transition_request",
-            &payload,
-        ])
-        .is_some()
-        {
-            last_nudged.insert(mac, now_sec);
-            nudged = nudged.saturating_add(1);
-        }
-    }
-    nudged
-}
-
 fn is_mlo_configured_in_uci(text: &str) -> bool {
     let mut in_iface = false;
     let mut mlo_on = false;
@@ -2993,8 +2715,7 @@ fn cmd_supervise(paths: &LowlatPaths) -> i32 {
         }
     }
 
-    let mut mlo_heals = 0u32;
-    let mut mlo_btm_last_nudged: HashMap<String, u64> = HashMap::new();
+    let mlo_heals = 0u32;
     // Cold-boot / restart safety net: `hostapd` creates `zte-mld0` before `netifd`
     // enslaves it into `br-lan` and before `g100s-lowlat` (START=99) starts. Arm one
     // debounced `fw4 reload` when flow offloading is enabled so `zte-mld0` enters `@ft`.
@@ -3353,7 +3074,7 @@ fn cmd_supervise(paths: &LowlatPaths) -> i32 {
             next_eff
         };
 
-        // Step F: Periodic CPU/IRQ isolation sweep + post-DFS 802.11v BTM upgrade + SIGHUP reapply.
+        // Step F: Periodic CPU/IRQ isolation sweep + SIGHUP reapply.
         if reloaded || pin_tick >= PIN_SWEEP_INTERVAL_SEC {
             pin_tick = 0;
             let (c_ok, i_ok) = apply_isolation(paths, &ops);
@@ -3361,17 +3082,6 @@ fn cmd_supervise(paths: &LowlatPaths) -> i32 {
                 cpu_ok = c_ok;
                 irq_ok = i_ok;
                 state_dirty = true;
-            }
-            if allow_kernel_netlink && mlo_configured {
-                let n = steer_stranded_2g_mlo_clients(
-                    &mut mlo_btm_last_nudged,
-                    now_unix_sec(),
-                    mlo_configured,
-                );
-                if n > 0 {
-                    mlo_heals = mlo_heals.saturating_add(n);
-                    state_dirty = true;
-                }
             }
             if reloaded {
                 let (re_eff, _) = fsm.step(mode, status.active_game_flows, 0);
@@ -4958,65 +4668,14 @@ ipv4     2 udp      17 175 src=192.168.10.50 dst=101.32.10.20 sport=53010 dport=
     }
 
     #[test]
-    fn post_dfs_btm_selects_only_strong_stranded_mlo_clients() {
-        assert!(!link1_ready_outside_dfs(
-            r#"{"status":"DFS","dfs":{"cac_active":true,"cac_seconds_left":42}}"#
-        ));
-        assert!(!link1_ready_outside_dfs(
-            r#"{"status":"ENABLED","dfs":{"cac_active":true}}"#
-        ));
-        assert!(link1_ready_outside_dfs(
-            r#"{"status":"ENABLED","dfs":{"cac_active":false,"cac_seconds_left":0}}"#
-        ));
-
-        let nr = r#"{"value":["02:00:00:00:87:02","Demo","020000008702ff592000812c090603033200"]}"#;
-        assert_eq!(
-            extract_rrm_nr_hex(nr).as_deref(),
-            Some("020000008702ff592000812c090603033200")
-        );
-        assert_eq!(extract_rrm_nr_hex(r#"{"value":["a","b","not-hex!"]}"#), None);
-
-        let link0 = r#"{
-            "freq": 2437,
-            "clients": {
-                "02:00:00:00:00:01": {
-                    "authorized": true, "mld_sta": true, "mld_assoc_link_id": 0,
-                    "extended_capabilities": [5, 0, 74, 2], "bytes": {"rx": 1, "tx": 2},
-                    "signal": -31
-                },
-                "02:00:00:00:00:02": {
-                    "authorized": true, "mld_sta": false,
-                    "extended_capabilities": [0, 0, 0], "signal": -22
-                },
-                "02:00:00:00:00:03": {
-                    "authorized": true, "mld_sta": true, "mld_assoc_link_id": 0,
-                    "extended_capabilities": [5, 0, 74, 2], "signal": -75
-                },
-                "02:00:00:00:00:04": {
-                    "authorized": true, "mld_sta": true, "mld_assoc_link_id": 1,
-                    "extended_capabilities": [4, 0, 8, 0], "signal": -44
-                },
-                "02:00:00:00:00:05": {
-                    "authorized": true, "mld_sta": true, "mld_assoc_link_id": 0,
-                    "extended_capabilities": [5, 0, 74, 2], "signal": -45
-                }
-            }
-        }"#;
-        let link1 = r#"{
-            "freq": 5220,
-            "clients": {
-                "02:00:00:00:00:04": {"authorized": true, "signal": -44},
-                "02:00:00:00:00:05": {"authorized": true, "signal": -46}
-            }
-        }"#;
-        // Only 02:00:00:00:00:01 qualifies:
-        // - :02 is IoT (mld_sta=false)
-        // - :03 is weak (-75 < -68)
-        // - :04 already has mld_assoc_link_id=1 and is on link1
-        // - :05 is already present on link1
-        assert_eq!(
-            find_stranded_2g_mlo_clients(link0, link1, MLO_BTM_MIN_SIGNAL_DBM),
-            vec!["02:00:00:00:00:01".to_string()]
-        );
+    fn lowlat_never_steers_wifi_clients_with_btm() {
+        // An 802.11v BTM to an associated MLD makes it run MLD link reconfiguration:
+        // the setup link is deleted, firmware keeps a stale MLD record, 12x
+        // "did not acknowledge authentication response" and a mac80211 BA WARN follow.
+        let src = include_str!("lowlat.rs");
+        for needle in [concat!("bss_transition", "_request"), concat!("rrm_nr", "_get_own")] {
+            assert!(!src.contains(needle), "lowlat must not drive {needle}");
+        }
     }
+
 }

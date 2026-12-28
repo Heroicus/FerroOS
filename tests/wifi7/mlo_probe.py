@@ -6,7 +6,7 @@ import tempfile
 import unittest
 
 PATCH = (Path(__file__).resolve().parents[2] / 'package/network/services/hostapd'
-         / 'patches/806-mld-prefer-5ghz.patch')
+         / 'patches/877-mld-prefer-ready-5ghz.patch')
 
 
 def additions(patch, filename):

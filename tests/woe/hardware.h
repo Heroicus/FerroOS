@@ -68,7 +68,7 @@ struct zx279133_eth {
 	unsigned long long wifi_zcam_inplace;
 	unsigned long long wifi_zcam_retries;
 };
-struct zte_woe_dev { bool paired_ports, pair_ready; };
+struct zte_woe_dev { bool paired_ports, pair_ready, ser_recovering; };
 static struct zte_woe_dev woe_context, *g_zte_woe = &woe_context;
 static struct zx279133_eth eth_context, *zx279133_wifi_primary_eth = &eth_context;
 static int locked, reading, spinning, pending_work, flushes, fail_erase, individual_port;

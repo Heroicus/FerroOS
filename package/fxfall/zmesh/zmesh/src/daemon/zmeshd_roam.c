@@ -103,6 +103,8 @@ static void roam_move_done(struct zmeshd_roam_engine *eng,
 
 	e->btm_inflight = false;
 	e->reject_streak = 0U;
+	e->reject_from_weak = false;
+	e->reject_at_ms = 0ULL;
 	e->cooldown_until_ms = now_ms + ZMESH_ROAM_ACCEPT_LOCK_MS;
 	eng->btm_accepted++;
 	if (e->move_ms[0] != 0ULL && now_ms - e->move_ms[0] <= ZMESH_ROAM_BOUNCE_WINDOW_MS) {
@@ -407,20 +409,24 @@ zmeshd_roam_observe_sta(struct zmeshd_roam_engine *eng,
 
 			sm_dbm = zmeshd_roam_smoothed_dbm(e);
 			/*
-			 * M4-T2 / M4-R3: Signal recovery >= -62 dBm unlocks rejection exponential
-			 * backoff immediately while preserving any 30s post-accept stability lock!
+			 * M4-T2 / M4-R3: Signal recovery >= -62 dBm unlocks weak-signal roam
+			 * rejection backoff immediately while preserving any 30s post-accept
+			 * stability lock, without clearing strong-signal band-steering backoff!
 			 */
-			if (e->reject_streak > 0U && sm_dbm >= -62) {
+			if (e->reject_streak > 0U && e->reject_from_weak && sm_dbm >= -62) {
 				e->reject_streak = 0U;
+				e->reject_from_weak = false;
+				e->reject_at_ms = 0ULL;
 				if (!e->btm_inflight)
 					e->cooldown_until_ms = 0ULL;
 			}
 
-			/* Track critical cliff (<= -84 dBm after Soft BTM reject, <= -86 dBm, or low rate) for Phase-2 Hard BTM */
-			if (sm_dbm <= -84 &&
-			    (e->reject_streak > 0U || sm_dbm <= -86 ||
-			     ((e->tx_mbps > 0U || e->rx_mbps > 0U) &&
-			      e->tx_mbps <= 24U && e->rx_mbps <= 24U))) {
+			/* Track critical cliff (<= -82 dBm after Soft BTM reject, <= -86 dBm, or <= -84 dBm low rate) for Phase-2 Hard BTM */
+			if ((e->reject_streak > 0U && sm_dbm <= -82) ||
+			    (sm_dbm <= -84 &&
+			     (sm_dbm <= -86 ||
+			      ((e->tx_mbps > 0U || e->rx_mbps > 0U) &&
+			       e->tx_mbps <= 24U && e->rx_mbps <= 24U)))) {
 				if (e->critical_low_since_ms == 0ULL)
 					e->critical_low_since_ms = now_ms;
 			} else {
@@ -686,16 +692,38 @@ static void roam_apply_reject_backoff(struct zmeshd_roam_engine *eng,
 				      uint64_t now_ms)
 {
 	uint64_t wait_ms;
+	uint16_t base_sec = eng->cooldown_sec;
 
 	e->btm_inflight = false;
+	e->reject_at_ms = now_ms;
+	if (e->has_rssi && zmeshd_roam_smoothed_dbm(e) < -62)
+		e->reject_from_weak = true;
 	if (e->reject_streak < 10U)
 		e->reject_streak++;
-	if (e->reject_streak == 1U)
-		wait_ms = ZMESH_ROAM_BACKOFF_1_MS; /* 45s */
-	else if (e->reject_streak == 2U)
-		wait_ms = ZMESH_ROAM_BACKOFF_2_MS; /* 120s */
-	else
-		wait_ms = ZMESH_ROAM_BACKOFF_3_MS; /* 1800s (30m) */
+	if (base_sec == 0U || base_sec == 45U) {
+		if (e->reject_streak == 1U)
+			wait_ms = ZMESH_ROAM_BACKOFF_1_MS; /* 45s */
+		else if (e->reject_streak == 2U)
+			wait_ms = ZMESH_ROAM_BACKOFF_2_MS; /* 120s */
+		else
+			wait_ms = ZMESH_ROAM_BACKOFF_3_MS; /* 1800s (30m) */
+	} else {
+		uint64_t b = (uint64_t)base_sec;
+		if (b < 5ULL)
+			b = 5ULL;
+		if (e->reject_streak == 1U) {
+			wait_ms = b * 1000ULL;
+		} else if (e->reject_streak == 2U) {
+			wait_ms = b * 3000ULL;
+		} else {
+			uint64_t cap_s = b * 15ULL;
+			if (cap_s > 600ULL)
+				cap_s = 600ULL;
+			if (cap_s < b * 3ULL)
+				cap_s = b * 3ULL;
+			wait_ms = cap_s * 1000ULL;
+		}
+	}
 	e->cooldown_until_ms = now_ms + wait_ms;
 	eng->btm_rejected++;
 	zmeshd_roam_push_trace(eng, now_ms, "btm_reject",
@@ -838,12 +866,13 @@ void zmeshd_roam_on_datapath_roam(struct zmeshd_roam_engine *eng,
 			       zmeshd_roam_smoothed_dbm(e));
 }
 
-int16_t zmeshd_roam_score_bss(const struct zmeshd_roam_engine *eng,
-			      const struct zmesh_sta_track_entry *sta,
-			      uint8_t src_slot,
-			      int8_t cur_rssi_dbm,
-			      bool is_current_bss,
-			      const struct zmesh_roam_cand_bss *cand)
+static int16_t roam_score_bss_ex(const struct zmeshd_roam_engine *eng,
+				 const struct zmesh_sta_track_entry *sta,
+				 uint8_t src_slot,
+				 int8_t cur_rssi_dbm,
+				 bool is_current_bss,
+				 const struct zmesh_roam_cand_bss *cand,
+				 int8_t unmeas_cross_dbm)
 {
 	int est_rssi, band_bonus, util_pen, bh_pen, adj_bonus = 0;
 
@@ -857,7 +886,7 @@ int16_t zmeshd_roam_score_bss(const struct zmeshd_roam_engine *eng,
 	} else if (cand->slot == src_slot) {
 		est_rssi = (int)cur_rssi_dbm - 6; /* Intra-node 2.4G -> 5G propagation delta */
 	} else {
-		est_rssi = -60; /* Cross-node baseline when no 11k Beacon Report available (R-RM058) */
+		est_rssi = (int)unmeas_cross_dbm; /* Cross-node baseline when no 11k Beacon Report available */
 	}
 
 	band_bonus = (((sta->cap_flags & ZMESH_STA_CAP_DUAL_BAND) != 0U) && cand->band >= 1U) ? 6 : 0;
@@ -874,6 +903,16 @@ int16_t zmeshd_roam_score_bss(const struct zmeshd_roam_engine *eng,
 	}
 
 	return (int16_t)(est_rssi + band_bonus - util_pen - bh_pen + adj_bonus);
+}
+
+int16_t zmeshd_roam_score_bss(const struct zmeshd_roam_engine *eng,
+			      const struct zmesh_sta_track_entry *sta,
+			      uint8_t src_slot,
+			      int8_t cur_rssi_dbm,
+			      bool is_current_bss,
+			      const struct zmesh_roam_cand_bss *cand)
+{
+	return roam_score_bss_ex(eng, sta, src_slot, cur_rssi_dbm, is_current_bss, cand, -60);
 }
 
 static const struct zmesh_roam_cand_bss *
@@ -1047,8 +1086,11 @@ static bool evaluate_one_sta_plan(const struct zmeshd_roam_engine *eng,
 	int top_idx[ZMESH_MAX_BTM_CANDS] = { -1, -1, -1 };
 	int16_t top_sc[ZMESH_MAX_BTM_CANDS] = { -1000, -1000, -1000 };
 	int16_t s_cur, s_cur_meas;
-	int8_t cur_rssi, d;
-	bool has_remote_cand = false, is_cross, is_hard;
+	int8_t cur_rssi, d, unmeas_base;
+	int eff_hyst_base, base_v;
+	bool has_remote_cand = false, is_cross, is_hard, hard_allowed, is_1905_slave;
+	uint32_t remote_slot_mask = 0U;
+	uint8_t remote_slot_cnt = 0U;
 	size_t j;
 	uint8_t k, out_cnt = 0U;
 
@@ -1061,16 +1103,26 @@ static bool evaluate_one_sta_plan(const struct zmeshd_roam_engine *eng,
 	cur_rssi = zmeshd_roam_smoothed_dbm(e);
 	if (cur_rssi == ZMESH_RSSI_INVALID)
 		return false;
-	s_cur = zmeshd_roam_score_bss(eng, e, cur->slot, cur_rssi, true, cur);
+	eff_hyst_base = (hysteresis_db > 0) ? (int)hysteresis_db : 8;
+	/* Avoid blind -60 vs hysteresis deadlock when threshold is aggressive (e.g. -66 dBm) */
+	base_v = (int)zmeshd_roam_effective_weak_thr(e, thr_2g_dbm, thr_5g_dbm) + eff_hyst_base;
+	if (base_v < -60)
+		base_v = -60;
+	else if (base_v > -45)
+		base_v = -45;
+	unmeas_base = (int8_t)base_v;
+
+	s_cur = roam_score_bss_ex(eng, e, cur->slot, cur_rssi, true, cur, unmeas_base);
 	/* Like with like: the client's own view of this AP, when it reported it */
 	d = roam_meas_dbm(e, cur->bssid, now_ms);
 	s_cur_meas = (d == ZMESH_RSSI_INVALID) ? s_cur :
-		     zmeshd_roam_score_bss(eng, e, cur->slot, d, true, cur);
+		     roam_score_bss_ex(eng, e, cur->slot, d, true, cur, unmeas_base);
 
 	for (j = 0U; j < cand_count; ++j) {
 		const struct zmesh_roam_cand_bss *cj = &cands[j];
 		struct zmesh_roam_cand_bss cm;
 		int16_t sj;
+		bool beats_top0;
 
 		if (memcmp(cj->bssid, cur->bssid, 6U) == 0)
 			continue;
@@ -1094,10 +1146,18 @@ static bool evaluate_one_sta_plan(const struct zmeshd_roam_engine *eng,
 			else if (heard_only || (eng->meas_req && roam_meas_answered(e, cj)))
 				continue;	/* It listened there and did not hear this AP */
 			has_remote_cand = true;
+			if (cj->slot < 32U && (remote_slot_mask & (1U << cj->slot)) == 0U) {
+				remote_slot_mask |= (1U << cj->slot);
+				remote_slot_cnt++;
+			}
 		}
 
-		sj = zmeshd_roam_score_bss(eng, e, cur->slot, cur_rssi, false, &cm);
-		if (sj > top_sc[0]) {
+		sj = roam_score_bss_ex(eng, e, cur->slot, cur_rssi, false, &cm, unmeas_base);
+		/* Prefer controller slot 0 on equal unmeasured scores when steering off a slave */
+		beats_top0 = (sj > top_sc[0]) ||
+			     (sj == top_sc[0] && top_idx[0] >= 0 &&
+			      cj->slot == 0U && cands[top_idx[0]].slot != 0U);
+		if (beats_top0) {
 			top_measured = cm.est_sta_rssi_dbm != ZMESH_RSSI_INVALID;
 			top_sc[2] = top_sc[1]; top_idx[2] = top_idx[1];
 			top_sc[1] = top_sc[0]; top_idx[1] = top_idx[0];
@@ -1121,7 +1181,7 @@ static bool evaluate_one_sta_plan(const struct zmeshd_roam_engine *eng,
 	} else if (is_cross) {
 		bool native_bsd = (strcmp(cur->proto_id, "tplink_tpds") == 0 ||
 				   strcmp(cur->proto_id, "aimesh") == 0);
-		int eff_hyst = (hysteresis_db > 0) ? (int)hysteresis_db : 8;
+		int eff_hyst = eff_hyst_base;
 		if (native_bsd && eff_hyst < 10)
 			eff_hyst = 10;
 		if (!weak)
@@ -1135,11 +1195,21 @@ static bool evaluate_one_sta_plan(const struct zmeshd_roam_engine *eng,
 			return false;
 	}
 
-	/* A client is only thrown out when it is known to hear the other AP */
-	is_hard = is_cross && has_remote_cand && top_measured && !pin_move &&
-		  (cur_rssi <= -84) &&
+	/*
+	 * Phase-2 Hard BTM:
+	 *  - On controller / measured target: require top_measured && cur_rssi <= -84 dBm.
+	 *  - On remote slave (controller cannot run hostapd REQ_BEACON): try Soft BTM first;
+	 *    if STA rejected/ignored Soft BTM (reject_streak >= 1) and stays <= -82 dBm for
+	 *    >= HARD_DWELL, escalate to Hard BTM (0xE0) so STAs never stall on a slave.
+	 */
+	hard_allowed = (top_measured && cur_rssi <= -84) ||
+		       (cur->slot != 0U && e->reject_streak >= 1U && cur_rssi <= -82);
+	is_hard = is_cross && has_remote_cand && hard_allowed && !pin_move &&
 		  (e->critical_low_since_ms != 0ULL) &&
 		  (now_ms >= e->critical_low_since_ms + ZMESH_ROAM_HARD_DWELL_MS);
+	is_1905_slave = (cur->slot != 0U) &&
+			(strcmp(cur->proto_id, "zte_oem") == 0 ||
+			 strcmp(cur->proto_id, "easymesh") == 0);
 
 	memset(plan_out, 0, sizeof(*plan_out));
 	plan_out->src_slot         = cur->slot;
@@ -1155,10 +1225,13 @@ static bool evaluate_one_sta_plan(const struct zmeshd_roam_engine *eng,
 	memcpy(plan_out->req.sta_mac, e->mac, 6U);
 	memcpy(plan_out->req.src_bssid, cur->bssid, 6U);
 	memcpy(plan_out->req.dst_bssid, cands[top_idx[0]].bssid, 6U);
-	plan_out->req.dst_channel    = cands[top_idx[0]].channel;
-	plan_out->req.dst_op_class   = cands[top_idx[0]].op_class;
-	plan_out->req.steer_flags    = is_hard ? ZMESH_STEER_F_HARD : ZMESH_STEER_F_SOFT;
-	plan_out->req.disassoc_timer = is_hard ? 100U : 0U;
+	plan_out->req.dst_channel     = cands[top_idx[0]].channel;
+	plan_out->req.dst_op_class    = cands[top_idx[0]].op_class;
+	plan_out->req.steer_flags     = is_hard ? ZMESH_STEER_F_HARD : ZMESH_STEER_F_SOFT;
+	plan_out->req.wildcard_target = is_cross && is_1905_slave &&
+					!top_measured && !pin_move &&
+					(remote_slot_cnt >= 2U);
+	plan_out->req.disassoc_timer  = is_hard ? 100U : 0U;
 
 	for (k = 0U; k < ZMESH_MAX_BTM_CANDS; ++k) {
 		const struct zmesh_roam_cand_bss *ck;
@@ -1191,6 +1264,7 @@ size_t zmeshd_roam_arbitrate(struct zmeshd_roam_engine *eng,
 			     int8_t thr_2g_dbm,
 			     int8_t thr_5g_dbm,
 			     int8_t hysteresis_db,
+			     uint16_t cooldown_sec,
 			     bool effective_11r,
 			     uint64_t now_ms,
 			     struct zmesh_roam_steer_plan *plans_out,
@@ -1201,8 +1275,10 @@ size_t zmeshd_roam_arbitrate(struct zmeshd_roam_engine *eng,
 
 	if (!eng)
 		return 0U;
+	if (cooldown_sec > 0U)
+		eng->cooldown_sec = cooldown_sec;
 
-	/* 1. Reap 8s BTM inflight timeouts into 45s->120s->30m exponential backoff */
+	/* 1. Reap 12s BTM inflight timeouts into adaptive exponential backoff */
 	for (i = 0U; i < ZMESH_STA_CACHE_SLOTS; ++i) {
 		struct zmesh_sta_track_entry *e = &eng->sta_cache[i];
 		if (e->used && e->btm_inflight &&
@@ -1240,8 +1316,25 @@ size_t zmeshd_roam_arbitrate(struct zmeshd_roam_engine *eng,
 			if (picked[i] || !e->used || e->is_wired || e->is_mlo_active ||
 			    !e->has_rssi || e->btm_inflight)
 				continue;
-			if (now_ms < e->cooldown_until_ms || now_ms < e->bounce_until_ms)
+			if (now_ms < e->bounce_until_ms)
 				continue;
+			if (now_ms < e->cooldown_until_ms) {
+				int8_t eff_thr = zmeshd_roam_effective_weak_thr(e, thr_2g_dbm, thr_5g_dbm);
+				int cliff_thr = (int)eff_thr - 10;
+				bool cliff_bypass;
+				if (cliff_thr > -80)
+					cliff_thr = -80;
+				/* Critical-RSSI cliff bypass: rescue active STAs at <= min(eff_thr-10, -80) after 10s */
+				cliff_bypass = (e->reject_streak > 0U) &&
+					       (e->reject_at_ms > 0ULL) &&
+					       (now_ms >= e->reject_at_ms + ZMESH_ROAM_CLIFF_BYPASS_FLOOR_MS) &&
+					       (e->last_seen_ms > e->reject_at_ms) &&
+					       (now_ms >= e->last_seen_ms) &&
+					       (now_ms - e->last_seen_ms <= ZMESH_ROAM_CLIFF_FRESH_MS) &&
+					       ((int)zmeshd_roam_smoothed_dbm(e) <= cliff_thr);
+				if (!cliff_bypass)
+					continue;
+			}
 			if (now_ms >= e->assoc_since_ms &&
 			    now_ms - e->assoc_since_ms < ZMESH_ROAM_ASSOC_GRACE_MS)
 				continue;

@@ -13,6 +13,8 @@ struct rate_info;
 
 #ifdef CONFIG_MT7996_ZTE_WOE
 
+const char *mt7996_zte_woe_status(struct mt7996_dev *dev, struct ieee80211_sta *sta,
+				   u8 *id, u16 *wcid);
 bool mt7996_zte_tcf_active(struct mt7996_dev *dev);
 void mt7996_zte_woe_ps_event(struct mt7996_dev *dev,
 			     struct mt7996_sta_link *link, bool asleep, bool from_mcu);
@@ -20,6 +22,7 @@ void mt7996_zte_woe_ps_event(struct mt7996_dev *dev,
 void mt7996_zte_woe_reconcile(struct mt7996_dev *dev,
 			      struct ieee80211_vif *vif, struct ieee80211_sta *sta);
 void mt7996_zte_woe_init(struct mt7996_dev *dev);
+void mt7996_zte_woe_get_red_tokens(struct mt7996_dev *dev, u16 pools[4]);
 void mt7996_zte_woe_attach_queues(struct mt7996_dev *dev,
 				  struct mt7996_phy *phy2);
 void mt7996_zte_woe_quiesce(struct mt7996_dev *dev, bool probe_failed);
@@ -55,8 +58,17 @@ void mt7996_zte_woe_ba_bar(struct mt7996_dev *dev,
 			   u16 wcid, u8 tid, u16 ssn);
 
 void mt7996_zte_woe_ser_enter(struct mt7996_dev *dev);
+void mt7996_zte_woe_ser_begin(struct mt7996_dev *dev);
+bool mt7996_zte_woe_ser_reset(struct mt7996_dev *dev);
+void mt7996_zte_woe_ser_resume(struct mt7996_dev *dev, bool recovered);
 
 #else
+
+static inline const char *mt7996_zte_woe_status(struct mt7996_dev *dev,
+					       struct ieee80211_sta *sta, u8 *id, u16 *wcid)
+{
+	return "disabled";
+}
 
 static inline void mt7996_zte_woe_ps_event(struct mt7996_dev *dev,
 					   struct mt7996_sta_link *link,
@@ -69,6 +81,14 @@ static inline void mt7996_zte_woe_reconcile(struct mt7996_dev *dev,
 {
 }
 static inline void mt7996_zte_woe_init(struct mt7996_dev *dev) { (void)dev; }
+static inline void mt7996_zte_woe_get_red_tokens(struct mt7996_dev *dev,
+						 u16 pools[4])
+{
+	pools[0] = 16384;
+	pools[1] = 16384;
+	pools[2] = 16384;
+	pools[3] = min_t(u16, dev->mt76.token_size, 16384);
+}
 static inline void mt7996_zte_woe_attach_queues(struct mt7996_dev *dev,
 						struct mt7996_phy *phy2)
 {
@@ -173,6 +193,18 @@ static inline void mt7996_zte_woe_ba_bar(struct mt7996_dev *dev,
 	(void)ssn;
 }
 static inline void mt7996_zte_woe_ser_enter(struct mt7996_dev *dev) { (void)dev; }
+static inline void mt7996_zte_woe_ser_begin(struct mt7996_dev *dev) { (void)dev; }
+static inline bool mt7996_zte_woe_ser_reset(struct mt7996_dev *dev)
+{
+	(void)dev;
+	return false;
+}
+static inline void mt7996_zte_woe_ser_resume(struct mt7996_dev *dev,
+					     bool recovered)
+{
+	(void)dev;
+	(void)recovered;
+}
 
 #endif /* CONFIG_MT7996_ZTE_WOE */
 #endif /* __MT7996_ZTE_WOE_H */

@@ -20,14 +20,10 @@ timeout is not a rate sample; preserve real attempted CCK reports.
  int mt7996_mcu_add_sta(struct mt7996_dev *dev,
 --- a/mt7996/mcu.c
 +++ b/mt7996/mcu.c
-@@ -1655,6 +1655,23 @@
- 	mt7996_mcu_bss_mbssid_tlv(skb, link_conf, enable);
+@@ -1659,6 +1659,23 @@
+ 				     MCU_WMWA_UNI_CMD(BSS_INFO_UPDATE), true);
+ }
  
- out:
-+	return mt76_mcu_skb_send_msg(&dev->mt76, skb,
-+				     MCU_WMWA_UNI_CMD(BSS_INFO_UPDATE), true);
-+}
-+
 +int mt7996_mcu_update_bss_bmc(struct mt7996_phy *phy,
 +			       struct mt76_vif_link *mlink)
 +{
@@ -41,9 +37,13 @@ timeout is not a rate sample; preserve real attempted CCK reports.
 +
 +	mt7996_mcu_bss_bmc_tlv(skb, mlink, phy);
 +
- 	return mt76_mcu_skb_send_msg(&dev->mt76, skb,
- 				     MCU_WMWA_UNI_CMD(BSS_INFO_UPDATE), true);
- }
++	return mt76_mcu_skb_send_msg(&dev->mt76, skb,
++				     MCU_WMWA_UNI_CMD(BSS_INFO_UPDATE), true);
++}
++
+ int mt7996_mcu_update_bss_rfch(struct mt7996_phy *phy, struct mt7996_vif_link *link)
+ {
+ 	struct mt7996_dev *dev = phy->dev;
 --- a/mt7996/main.c
 +++ b/mt7996/main.c
 @@ -1063,6 +1063,7 @@
@@ -54,11 +54,10 @@ timeout is not a rate sample; preserve real attempted CCK reports.
  
  	if (vif->type == NL80211_IFTYPE_AP &&
  	    ((changed & BSS_CHANGED_BSSID) ||
-@@ -1080,6 +1081,24 @@
- 		goto out;
+@@ -1081,6 +1082,24 @@
  
  	phy = mphy->priv;
-+
+ 
 +	/* The BSS update consumes the cached indices immediately. An
 +	 * unspecified multicast rate follows the current basic rates,
 +	 * not the basic rate from a previous link configuration.
@@ -76,9 +75,10 @@ timeout is not a rate sample; preserve real attempted CCK reports.
 +		link->mt76.mcast_rates_idx = info->mcast_rate[band] > 0 ?
 +			mt7996_get_rates_table(phy, info, false, true) : 0;
 +	}
- 
++
  	/* station mode uses BSSID to map the wlan entry to a peer,
  	 * and then peer references bss_info_rfch to set bandwidth cap.
+ 	 */
 @@ -1091,6 +1110,13 @@
  		mt7996_mcu_add_sta(dev, info, NULL, link, NULL,
  				   CONN_STATE_PORT_SECURE,
@@ -107,29 +107,18 @@ timeout is not a rate sample; preserve real attempted CCK reports.
  		link->mt76.basic_rates_idx =
  			mt7996_get_rates_table(phy, info, false, false);
  
-@@ -1325,7 +1351,18 @@
+@@ -1325,7 +1351,7 @@
  	msta_link->woe_retry = false;
  	msta_link->woe_pm_fallback = false;
  	msta_link->woe_rx_ps = false;
 -	clear_bit(MT_WCID_FLAG_PS, &msta_link->wcid.flags);
-+	/* The association proves only the setup link is awake. Keep a new
-+	 * partner out of the awake mask until its own PS_SYNC or PM=0 RX.
-+	 * Publish this before the WCID becomes visible to RX and TX.
-+	 */
-+	if (is_mt7990(&dev->mt76) && sta->mlo &&
-+	    link_conf->vif->type == NL80211_IFTYPE_AP &&
-+	    ieee80211_vif_is_mld(link_conf->vif) &&
-+	    msta->woe_setup_id == msta->deflink_id &&
-+	    link_id != msta->woe_setup_id)
-+		set_bit(MT_WCID_FLAG_PS, &msta_link->wcid.flags);
-+	else
-+		clear_bit(MT_WCID_FLAG_PS, &msta_link->wcid.flags);
++	if (is_mt7990(&dev->mt76) && sta->mlo && link_conf->vif->type == NL80211_IFTYPE_AP && ieee80211_vif_is_mld(link_conf->vif) && msta->woe_setup_id == msta->deflink_id && link_id != msta->woe_setup_id) set_bit(MT_WCID_FLAG_PS, &msta_link->wcid.flags); else clear_bit(MT_WCID_FLAG_PS, &msta_link->wcid.flags);
  	msta_link->rx_pm_at = 0;
  	msta_link->rx_pm = 0;
  	msta_link->woe_vport = 0;
 --- a/mt7996/mac.c
 +++ b/mt7996/mac.c
-@@ -2103,6 +2103,16 @@
+@@ -2102,6 +2102,16 @@
  		ieee80211_refresh_tx_agg_session_timer(sta, tid);
  	}
  

@@ -5,7 +5,6 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{BufRead, BufReader};
 use std::path::Path;
-use std::sync::{Mutex, OnceLock};
 
 use zte_sqm_ctl::parse::{format_mac_str, parse_mac_str};
 use zte_sys::json::JsonWriter;
@@ -810,44 +809,11 @@ pub fn fetch_pon_home_json(sysroot: Option<&Path>) -> Option<String> {
     })
 }
 
-/// Enrich a 1 Hz blackbox `RawBlackboxInput` with genuine O(1) CPU, SoftIRQ, zRAM, thermal,
+/// Enrich a 1 Hz blackbox `RawBlackboxInput` with genuine O(1) zRAM, thermal,
 /// WAN throughput, and read-only PON optical power readings (strictly zero-fork, zero NAND write,
 /// and zero SHM viewer-heartbeat touch).
 pub fn enrich_blackbox_raw_o1(raw: &mut zwrt_flight::RawBlackboxInput) {
-    // 1. CPU total & SoftIRQ percentage (x10) via O(1) `/proc/stat` first-line delta
-    static BB_CPU_PREV: OnceLock<Mutex<Option<(u64, u64, u64)>>> = OnceLock::new();
-    if let Some(first) = read_line_trimmed("/proc/stat") {
-        if first.starts_with("cpu ") {
-            let nums: Vec<u64> = first
-                .split_ascii_whitespace()
-                .skip(1)
-                .filter_map(|t| t.parse::<u64>().ok())
-                .collect();
-            if nums.len() >= 7 {
-                let total: u64 = nums.iter().copied().sum();
-                let idle_all = nums[3].saturating_add(nums[4]);
-                let softirq = nums[6];
-                let mut prev = BB_CPU_PREV
-                    .get_or_init(|| Mutex::new(None))
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
-                if let Some((pt, pi, ps)) = *prev {
-                    let dt = total.saturating_sub(pt);
-                    if dt > 0 {
-                        let di = idle_all.saturating_sub(pi);
-                        let ds = softirq.saturating_sub(ps);
-                        let busy = dt.saturating_sub(di);
-                        let cpu_x10 = ((busy.saturating_mul(1000)) / dt).min(1000) as u16;
-                        let sirq_x10 = ((ds.saturating_mul(1000)) / dt).min(1000) as u16;
-                        raw.cpu_total_x10 = Some(cpu_x10);
-                        raw.cpu_softirq_x10 = Some(sirq_x10);
-                    }
-                }
-                *prev = Some((total, idle_all, softirq));
-            }
-        }
-    }
-
+    // CPU and per-core SoftIRQ deltas now share a single /proc/stat read in LiveSampler.
     // 2. zRAM physical memory used (KiB) via O(1) `/sys/block/zram0/mm_stat`
     if let Some(line) = read_line_trimmed("/sys/block/zram0/mm_stat") {
         if let Some((_, _, phys_bytes, _, _)) = parse_zram_mm_stat(&line) {
@@ -2222,6 +2188,7 @@ fn compute_internet_verdict(
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Mutex;
     use super::*;
 
     #[test]

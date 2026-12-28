@@ -72,6 +72,15 @@ fn system_and_overview_keep_visible_ram_separate_from_dt_carveouts() {
     let general = resp_body(&handle_system_general_get(Some(&root), &BoardCapabilities::g100s_17n3()));
     assert!(general.contains(r#""mem_physical_kib":524288"#));
     assert!(general.contains(r#""mem_hw_reserved_kib":92736"#));
+
+    // Expanded 48 MiB MT7993 WOE DDR carveout at 0x92000000 classifies as woe_ddr.
+    fs::remove_dir_all(pools.join("buffer@93000000")).unwrap();
+    reg(&pools.join("buffer@92000000"), 0x92000000, 48 << 20);
+    fs::write(root.join("proc/meminfo"), "MemTotal: 381948 kB\nMemAvailable: 234480 kB\n").unwrap();
+    let json48 = snapshot();
+    assert!(json48.contains(r#""hw_reserved_kb":109120"#), "{json48}");
+    assert!(json48.contains(r#""hw_pools_kb":{"bmu":19456,"se_hash":16384,"idm":3072,"ipsec":2048,"woe_ddr":49152,"tcf":18432,"secmon":576}"#), "{json48}");
+
     fs::remove_file(pools.join("buffer@95000000/reg")).unwrap();
     assert!(snapshot().contains(r#""hw_reserved_kb":null"#));
     assert!(!snapshot().contains("hw_pools_kb"));

@@ -1,0 +1,37 @@
+From: Heroicus <163228373+Heroicus@users.noreply.github.com>
+Subject: [PATCH] AP MLD: reject Link Reconfiguration delete of the assoc link
+
+mt7996 firmware keeps the link pair of the MLD setup (assoc) link and can
+not move it. When a non-AP MLD deletes its assoc link, hostapd moves
+mld_assoc_link_id to another link and frees the old link STA, but the
+driver/firmware keep a stale MLD record: every following Auth response
+is sent to the dead setup WCID and never ACKed (12x "did not acknowledge
+authentication response"), and BA teardown fails at STA destroy
+(__ieee80211_stop_tx_ba_session WARN, "HW problem - can not stop rx
+aggregation"). Reject such a delete request with
+WLAN_STATUS_UNSPECIFIED_FAILURE; other links can still be added/removed.
+
+---
+--- a/src/ap/ieee802_11_eht.c
++++ b/src/ap/ieee802_11_eht.c
+@@ -2275,6 +2275,20 @@
+ 			goto add_to_list;
+ 		}
+ 
++		/*
++		 * The driver/firmware keeps the link pair of the MLD setup (assoc)
++		 * link and can not move it. Deleting the assoc link leaves a stale
++		 * MLD STA behind (Auth responses are never ACKed, BA teardown
++		 * fails at destroy), so keep the setup link.
++		 */
++		if (link_id == lsta->mld_assoc_link_id) {
++			wpa_printf(MSG_INFO,
++				   "MLD: Reject delete of assoc link %u for MLD addr="
++				   MACSTR, link_id, MAC2STR(req->sta_mld_addr));
++			ret = 1; /* reject this per-STA profile */
++			goto add_to_list;
++		}
++
+ 		status = WLAN_STATUS_SUCCESS;
+ 		ret = 0;
+ 		goto add_to_list;

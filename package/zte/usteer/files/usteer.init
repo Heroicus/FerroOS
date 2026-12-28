@@ -216,7 +216,18 @@ _usteer_active_check_cb() {
 # policy in /etc/config/usteer is enabled; avoids idle 1Hz usteerd/hostapd wakeups
 # on standalone single-router deployments without touching /etc/config/usteer on disk.
 usteer_has_active_role() {
-	local roam_en mesh_en
+	local roam_en mesh_en zmesh_en zmesh_role zmesh_arch zmesh_fttr_slave
+
+	# Yield to zmeshd when ZMesh controller is active so usteerd and zmeshd
+	# never split-brain steer local hostapd VAPs on the main router (Issue #56).
+	zmesh_en="$(uci -q get zmesh.global.enabled 2>/dev/null)"
+	zmesh_role="$(uci -q get zmesh.global.role 2>/dev/null)"
+	zmesh_arch="$(uci -q get zmesh.global.arch_mode 2>/dev/null)"
+	zmesh_fttr_slave="$(uci -q get zmesh.global.fttr_slave 2>/dev/null)"
+	if [ "$zmesh_en" = "1" ] && [ "$zmesh_role" != "agent" ] && \
+	   [ "$zmesh_arch" != "prplmesh" ] && [ "$zmesh_fttr_slave" != "1" ]; then
+		return 1
+	fi
 
 	roam_en="$(uci -q get zte_roam.global.enabled 2>/dev/null)"
 	[ "$roam_en" = "1" ] && return 0
@@ -260,7 +271,7 @@ service_started() {
 }
 
 service_triggers() {
-	procd_add_reload_trigger usteer zte_roam zte_mesh
+	procd_add_reload_trigger usteer zte_roam zte_mesh zmesh
 	procd_add_raw_trigger "interface.*" 2000 /etc/init.d/usteer reload
 }
 

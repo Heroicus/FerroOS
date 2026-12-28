@@ -32,7 +32,7 @@ fttr_log_err(const char *fmt, ...)
 	fflush(stderr);
 }
 
-#define FTTR_MAX_ONUS		16
+#define FTTR_MAX_ONUS		32
 #define FTTR_MAX_UNIS		4
 #define UX3326_I2C_ADDR		0x60
 #define UX3326_CAL_SIZE		1344
@@ -54,10 +54,11 @@ fttr_log_err(const char *fmt, ...)
  */
 #define FTTR_TEQD_FRAMES	2U
 #define FTTR_EQD_AT_ZERO_M	265300U		/* measured: 265249 bits over a few metres of fibre */
-/* Gap between bursts of two ONUs, in bytes (factory GPON value). It has to hold
- * the guard time, preamble and delimiter sent ahead of StartTime (~42 bytes).
+/* Gap between bursts of two ONUs, in bytes. It must hold guard time (0x20),
+ * worst-case tuned Type-3 preamble (0x70 in zx201_tune_onu) and 3-byte
+ * delimiter (147 bytes total) ahead of StartTime without tail/head overlap.
  */
-#define FTTR_BURST_GAP		0x90U
+#define FTTR_BURST_GAP		0x98U
 #define FTTR_QWIN_CYCLES	4U	/* quiet windows played per discovery, 250 us each */
 /* Type 3 preamble in bytes (Extended_Burst_Length): before and after ranging */
 #define FTTR_T3_PRERANGED	0x28U

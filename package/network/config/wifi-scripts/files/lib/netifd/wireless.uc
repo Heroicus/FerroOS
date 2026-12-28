@@ -1,7 +1,8 @@
 'use strict';
 
 import * as ubus from "ubus";
-import { realpath } from "fs";
+import * as uloop from "uloop";
+import { access, readfile, realpath, writefile } from "fs";
 import {
 	handler_load, handler_attributes,
 	parse_attribute_list, parse_bool, parse_array,
@@ -108,8 +109,180 @@ function update_config(new_devices, mlo_vifs)
 	}
 }
 
+const BOOT_GATE_READY_FILE = "/var/run/ferro-wifi-boot-ready";
+const BOOT_GATE_FAILSAFE_FILE = "/tmp/.failsafe";
+const BOOT_GATE_INIT_FILE = "/etc/init.d/ferro-wifi-gate";
+const BOOT_GATE_DEFAULT_TIMEOUT = 30;
+const BOOT_GATE_UPTIME_MARGIN = 45;
+const BOOT_GATE_MIN_MAX_BOOT = 15;
+const BOOT_GATE_MAX_MAX_BOOT = 240;
+
+let boot_gate = {
+	ready: false,
+	enabled: false,
+	max_boot_sec: 75,
+	logged: false,
+	timer: null,
+};
+
+function boot_gate_clear_timer()
+{
+	if (boot_gate.timer) {
+		boot_gate.timer.cancel();
+		boot_gate.timer = null;
+	}
+}
+
+function boot_gate_parse_uint(val)
+{
+	if (val == null)
+		return null;
+	let m = match("" + val, /^\s*(\d+)\s*$/);
+	return m ? int(m[1]) : null;
+}
+
+function boot_gate_clamp(val, min_v, max_v)
+{
+	if (val < min_v)
+		return min_v;
+	if (val > max_v)
+		return max_v;
+	return val;
+}
+
+function boot_gate_uptime_sec()
+{
+	let raw = readfile("/proc/uptime");
+	if (!raw)
+		return null;
+
+	let m = match(raw, /^\s*(\d+)/);
+	return m ? int(m[1]) : null;
+}
+
+function boot_gate_load_config(uci)
+{
+	if (boot_gate.ready || access(BOOT_GATE_READY_FILE, "r")) {
+		boot_gate_clear_timer();
+		boot_gate.ready = true;
+		boot_gate.enabled = false;
+		return;
+	}
+
+	let fcfg = uci ? uci.get_all("ferroos") : null;
+	let sec = fcfg?.wifi_boot_gate;
+	if (!sec && fcfg) {
+		for (let _, data in fcfg) {
+			if (type(data) == "object" && data[".type"] == "wifi_boot_gate") {
+				sec = data;
+				break;
+			}
+		}
+	}
+
+	// Default ON on FerroOS (keep-config compatible when wifi_boot_gate section is absent).
+	let active = !!fcfg || !!access(BOOT_GATE_INIT_FILE, "r");
+	if (!active) {
+		boot_gate_clear_timer();
+		boot_gate.enabled = false;
+		return;
+	}
+
+	let enabled = true;
+	if (sec && sec.enabled != null) {
+		let norm = lc(trim("" + sec.enabled));
+		if (norm == "0" || norm == "false" || norm == "no" || norm == "off")
+			enabled = false;
+		else if (norm == "1" || norm == "true" || norm == "yes" || norm == "on")
+			enabled = true;
+	}
+
+	let timeout = BOOT_GATE_DEFAULT_TIMEOUT;
+	let parsed_timeout = sec ? boot_gate_parse_uint(sec.timeout) : null;
+	if (parsed_timeout != null && parsed_timeout > 0)
+		timeout = boot_gate_clamp(parsed_timeout, 5, 180);
+
+	let max_boot = boot_gate_clamp(timeout + BOOT_GATE_UPTIME_MARGIN, 45, BOOT_GATE_MAX_MAX_BOOT);
+	let parsed_max = sec ? boot_gate_parse_uint(sec.max_boot_sec) : null;
+	if (parsed_max != null && parsed_max > 0)
+		max_boot = boot_gate_clamp(parsed_max, BOOT_GATE_MIN_MAX_BOOT, BOOT_GATE_MAX_MAX_BOOT);
+
+	if (boot_gate.max_boot_sec != max_boot || !enabled)
+		boot_gate_clear_timer();
+	boot_gate.enabled = enabled;
+	boot_gate.max_boot_sec = max_boot;
+}
+
+function boot_gate_mark_ready(reason)
+{
+	boot_gate_clear_timer();
+	boot_gate.ready = true;
+	if (boot_gate.enabled && !access(BOOT_GATE_READY_FILE, "r")) {
+		let up = boot_gate_uptime_sec() ?? 0;
+		writefile(BOOT_GATE_READY_FILE, `reason=${reason}\nuptime=${up}\n`);
+	}
+}
+
+function boot_gate_fallback_release()
+{
+	boot_gate.timer = null;
+	if (boot_gate.ready || access(BOOT_GATE_READY_FILE, "r")) {
+		boot_gate.ready = true;
+		return;
+	}
+
+	netifd.log(netifd.L_WARNING, `wireless: boot gate hard ceiling (${boot_gate.max_boot_sec}s) reached; releasing radios\n`);
+	boot_gate_mark_ready("netifd_fallback_timeout");
+	hostapd_update_mlo();
+	for (let name, dev in wireless.devices)
+		dev.retry_setup();
+}
+
+function boot_gate_hold(wdev)
+{
+	if (boot_gate.ready || access(BOOT_GATE_READY_FILE, "r")) {
+		boot_gate_clear_timer();
+		boot_gate.ready = true;
+		return false;
+	}
+
+	if (!boot_gate.enabled || access(BOOT_GATE_FAILSAFE_FILE, "r")) {
+		boot_gate_clear_timer();
+		boot_gate.ready = true;
+		return false;
+	}
+
+	let up = boot_gate_uptime_sec();
+	if (up == null) {
+		boot_gate_clear_timer();
+		boot_gate.ready = true;
+		return false;
+	}
+
+	if (up >= boot_gate.max_boot_sec) {
+		boot_gate_mark_ready("netifd_uptime_ceiling");
+		return false;
+	}
+
+	if (!boot_gate.timer) {
+		let delay_ms = (boot_gate.max_boot_sec - up + 1) * 1000;
+		boot_gate.timer = uloop.timer(delay_ms, boot_gate_fallback_release);
+	}
+
+	if (!boot_gate.logged) {
+		boot_gate.logged = true;
+		netifd.log(netifd.L_WARNING, `wireless: deferring cold-boot radio bring-up until system/WAN ready (hard ceiling ${boot_gate.max_boot_sec}s)\n`);
+	}
+
+	return true;
+}
+
+wireless.boot_gate_hold = boot_gate_hold;
+
 function config_init(uci)
 {
+	boot_gate_load_config(uci);
+
 	let config = uci.get_all("wireless");
 
 	let handlers = {};
@@ -465,6 +638,7 @@ const ubus_obj = {
 	up: {
 		args: wdev_args,
 		call: function(req) {
+			boot_gate_mark_ready("manual_up");
 			hostapd_update_mlo();
 
 			return wdev_call(req, (dev) => {

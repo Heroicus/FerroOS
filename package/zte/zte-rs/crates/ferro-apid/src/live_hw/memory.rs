@@ -26,7 +26,7 @@ fn pool_index(name: &str) -> usize {
         "se-hash-reserved-memory" | "se-hash" | "se" => 1,
         "idm-reserved-memory" | "idm" => 2,
         "buffer@8f800000" => 3,
-        "buffer@93000000" => 4,
+        "buffer@92000000" | "buffer@93000000" => 4,
         "buffer@95000000" => 5,
         "buffer@9ff70000" | "buffer@9ef80000" => 6,
         _ => {

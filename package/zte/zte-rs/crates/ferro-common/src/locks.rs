@@ -27,6 +27,7 @@ pub const FERRO_BLOCKMOUNT_LOCK: &str = "/var/lock/ferro-blockmount.lock";
 pub const FERRO_DHCP_FP_LOCK: &str = "/var/lock/ferro-dhcp-fp.lock";
 pub const FERRO_CPUFREQ_LOCK: &str = "/var/lock/ferro-cpufreq.lock";
 pub const FERRO_IPTV_LOCK: &str = "/var/lock/zte-iptv.flock";
+pub const FERRO_WIFI_BOOT_GATE_LOCK: &str = "/var/lock/ferro-wifi-boot-gate.lock";
 
 /// Resolve a canonical absolute lock path under an optional alternate sysroot.
 ///
@@ -87,9 +88,10 @@ mod tests {
             FERRO_DHCP_FP_LOCK,
             FERRO_CPUFREQ_LOCK,
             FERRO_IPTV_LOCK,
+            FERRO_WIFI_BOOT_GATE_LOCK,
         ];
         let set: BTreeSet<&str> = all.iter().copied().collect();
-        assert_eq!(set.len(), 15);
+        assert_eq!(set.len(), 16);
         for p in all {
             assert!(
                 p.starts_with("/var/lock/") || p.starts_with("/tmp/"),

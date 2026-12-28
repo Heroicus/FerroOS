@@ -1800,3 +1800,120 @@ fn wave3_wireless_radios_mlo_ssids_roaming_mru_tx_and_schema_rejection() {
     let _ = (before_roam, before_zmesh, before_wireless);
     let _ = fs::remove_dir_all(&sr);
 }
+
+#[test]
+fn issue56_roaming_profile_zmesh_sync_no_11r_race_and_ft_status() {
+    let dir = temp_dir("issue56_roaming");
+    let sys = dir.join("sys");
+    let tx = dir.join("tx");
+    fs::create_dir_all(sys.join("etc/config")).unwrap();
+    fs::create_dir_all(sys.join("var/run/zmesh")).unwrap();
+    fs::create_dir_all(&tx).unwrap();
+    let board = BoardCapabilities::g100s_17n3();
+
+    let base_wireless = concat!(
+        "config wifi-device 'radio0'\n\toption band '2g'\n\toption disabled '0'\n\n",
+        "config wifi-device 'radio1'\n\toption band '5g'\n\toption disabled '0'\n\n",
+        "config wifi-iface 'zmesh_ap_radio0'\n\toption device 'radio0'\n\toption mode 'ap'\n",
+        "\toption network 'lan'\n\toption ssid 'Home56'\n\toption encryption 'sae-mixed'\n",
+        "\toption key 'HomePass1234'\n\toption ieee80211r '0'\n\toption disabled '0'\n\n",
+        "config wifi-iface 'zmesh_ap_radio1'\n\toption device 'radio1'\n\toption mode 'ap'\n",
+        "\toption network 'lan'\n\toption ssid 'Home56'\n\toption encryption 'sae-mixed'\n",
+        "\toption key 'HomePass1234'\n\toption ieee80211r '0'\n\toption disabled '0'\n",
+    );
+    let base_zmesh = concat!(
+        "config zmesh 'global'\n",
+        "\toption enabled '1'\n",
+        "\toption role 'controller'\n",
+        "\toption ssid 'Home56'\n",
+        "\toption encryption 'sae-mixed'\n",
+        "\toption roam_11r 'auto'\n",
+        "\toption roam_rssi_5g '-72'\n",
+        "\toption roam_rssi_2g '-78'\n",
+        "\toption roam_hysteresis '8'\n",
+        "\toption roam_cooldown '45'\n",
+    );
+    fs::write(sys.join("etc/config/wireless"), base_wireless).unwrap();
+    fs::write(sys.join("etc/config/zmesh"), base_zmesh).unwrap();
+    fs::write(
+        sys.join("etc/config/zte_roam"),
+        "config roam 'global'\n\toption enabled '1'\n\toption profile 'balanced'\n",
+    )
+    .unwrap();
+
+    // 1. profile=aggressive + ieee80211r=true under active zmeshd controller:
+    //    - maps aggressive -> zmesh.global.roam_hysteresis='4' & roam_cooldown='15'
+    //    - does NOT directly mutate wireless.zmesh_ap_radio0/1.ieee80211r (owned by zmeshd sync-local-wifi)
+    let r_agg = handle_wireless_state_post_with_sysroot(
+        "roaming",
+        &make_req(r#"{"enabled":true,"profile":"aggressive","ieee80211k":true,"bss_transition":true,"ieee80211r":true,"roam_rssi_5g":-66,"roam_rssi_2g":-72}"#),
+        Some(&sys),
+        &tx,
+        &board,
+        "i56-agg",
+    );
+    assert_eq!(r_agg.status, 200, "{}", resp_body(&r_agg));
+    let zm_after_agg = fs::read_to_string(sys.join("etc/config/zmesh")).unwrap();
+    assert!(zm_after_agg.contains("option roam_hysteresis '4'"), "{zm_after_agg}");
+    assert!(zm_after_agg.contains("option roam_cooldown '15'"), "{zm_after_agg}");
+    assert!(zm_after_agg.contains("option roam_rssi_5g '-66'"), "{zm_after_agg}");
+    assert!(zm_after_agg.contains("option roam_rssi_2g '-72'"), "{zm_after_agg}");
+    assert!(zm_after_agg.contains("option roam_11r '1'"), "{zm_after_agg}");
+    let w_after_agg = fs::read_to_string(sys.join("etc/config/wireless")).unwrap();
+    assert!(!w_after_agg.contains("option ieee80211r '1'"), "zmeshd must own zmesh_ap_* 11r: {w_after_agg}");
+
+    // Confirm tx if any before next profile check
+    if let Some(tx_id) = crate::http::extract_json_string(&resp_body(&r_agg), "tx_id") {
+        crate::infra::tx::confirm_tx(Some(&sys), Some(&tx_id), None).unwrap();
+    }
+
+    // 2. balanced -> hyst=6, cooldown=30; conservative -> hyst=10, cooldown=60
+    let r_bal = handle_wireless_state_post_with_sysroot(
+        "roaming",
+        &make_req(r#"{"profile":"balanced","roam_rssi_5g":-72,"roam_rssi_2g":-78}"#),
+        Some(&sys),
+        &tx,
+        &board,
+        "i56-bal",
+    );
+    assert_eq!(r_bal.status, 200, "{}", resp_body(&r_bal));
+    let zm_bal = fs::read_to_string(sys.join("etc/config/zmesh")).unwrap();
+    assert!(zm_bal.contains("option roam_hysteresis '6'"), "{zm_bal}");
+    assert!(zm_bal.contains("option roam_cooldown '30'"), "{zm_bal}");
+
+    let r_con = handle_wireless_state_post_with_sysroot(
+        "roaming",
+        &make_req(r#"{"profile":"conservative","roam_rssi_5g":-78,"roam_rssi_2g":-82}"#),
+        Some(&sys),
+        &tx,
+        &board,
+        "i56-con",
+    );
+    assert_eq!(r_con.status, 200, "{}", resp_body(&r_con));
+    let zm_con = fs::read_to_string(sys.join("etc/config/zmesh")).unwrap();
+    assert!(zm_con.contains("option roam_hysteresis '10'"), "{zm_con}");
+    assert!(zm_con.contains("option roam_cooldown '60'"), "{zm_con}");
+
+    // 3. GET /api/wireless/roaming exposes effective_11r, zte_ft, and ft_block_reason from ft_runtime.json
+    fs::write(
+        sys.join("var/run/zmesh/ft_runtime.json"),
+        "{\"effective_11r\":false,\"roam_11r_mode\":\"1\",\"mdid\":\"5a4d\",\"zte_ft\":true,\"has_hetero_nodes\":true,\"ft_block_reason\":\"forced_on_zte_no_sae\"}\n",
+    )
+    .unwrap();
+    let get_sae = resp_body(&handle_wireless_roaming_get(Some(&sys), &board));
+    assert!(get_sae.contains(r#""effective_11r":false"#), "{get_sae}");
+    assert!(get_sae.contains(r#""zte_ft":false"#), "{get_sae}");
+    assert!(get_sae.contains(r#""ft_block_reason":"forced_on_zte_no_sae""#), "{get_sae}");
+
+    fs::write(
+        sys.join("var/run/zmesh/ft_runtime.json"),
+        "{\"effective_11r\":true,\"roam_11r_mode\":\"1\",\"mdid\":\"5254\",\"zte_ft\":true,\"has_hetero_nodes\":true,\"ft_block_reason\":\"forced_on_zte\"}\n",
+    )
+    .unwrap();
+    let get_psk = resp_body(&handle_wireless_roaming_get(Some(&sys), &board));
+    assert!(get_psk.contains(r#""effective_11r":true"#), "{get_psk}");
+    assert!(get_psk.contains(r#""zte_ft":true"#), "{get_psk}");
+    assert!(get_psk.contains(r#""ft_block_reason":"forced_on_zte""#), "{get_psk}");
+
+    let _ = fs::remove_dir_all(&dir);
+}

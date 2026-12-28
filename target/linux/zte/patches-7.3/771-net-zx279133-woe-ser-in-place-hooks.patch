@@ -1,0 +1,265 @@
+From: FerroOS <dev@openwrt.org>
+Subject: [PATCH] net: zx279133: add in-place L1 SER quiesce hooks and OEM TX SER drain check
+
+Add zte_woe_ser_begin(), zte_woe_ser_commit(), and zte_woe_ser_abort() so
+mt7996 L1 SER (mt7996_dma_reset(dev, false)) can quiesce, reset, and
+re-enable WOE TX rings in place without triggering transient
+zx279133_wifi_notify_woe_mode(false) flaps that disarm PPU D-16 / WLTBL /
+TM RED or mass-retire active MLD child vports during the ~20-100 ms L1
+recovery window, and replace the deprecated 0x4750 TX ready poll on
+ZX279133 with OEM hardware drain counter checks:
+
+- Track w->ser_recovering under w->lock, armed only if WOE was already
+  active when zte_woe_ser_begin() is called.
+- While w->ser_recovering is set:
+  * woe_enable(i, 0/1) still updates HW rings, p->enabled, and
+    w->pair_ready (preserving zx279133_tcf_ser_locked() and IRQ teardown
+    invariants), while suppressing transient notify_woe_mode() calls.
+  * zte_woe_any_enabled() continues reporting true so concurrent
+    wifi_sync_work / zx279133_mld5_eligible() callers do not disarm WOE
+    datapath state mid-SER.
+- zte_woe_ser_commit() clears ser_recovering after woe_enable(0..1, 1) and
+  reconciles logical mode via zx279133_wifi_notify_woe_mode().
+- zte_woe_ser_abort() clears ser_recovering and notifies false on any
+  recovery failure (e.g. non-empty TCF -EBUSY or HW reset timeout) so
+  mt7996 cleanly falls back to native host TX with zero stale state.
+- Replace deprecated ZX133_WOE_TX_PTR_CLR_RDY (0x4750 bit[5:0]) polling in
+  woe_get_ser_tx_ready() on ZX279133 with OEM np.ko:woe_tx_ring_ser() and
+  woe_token_ser() hardware drain counter & TXBM storage FIFO empty checks
+  (0x5d40/0x5d64, 0x5fb8/0x5fdc/0x5f88, and non-TCF 0x5c80/0x5d10).
+- Expose ser_rec/ser_ok/ser_abort counters in zx279133-woe debugfs.
+
+--- a/drivers/net/ethernet/zte/zx279133-woe.c
++++ b/drivers/net/ethernet/zte/zx279133-woe.c
+@@ -306,6 +306,9 @@ struct zte_woe_dev {
+ 	u32 port_ddr_size[ZTE_WOE_MAX_PORTS];
+ 	bool paired_ports;
+ 	bool pair_ready;
++	bool ser_recovering;
++	atomic64_t ser_recover_ok;
++	atomic64_t ser_recover_abort;
+ 	bool tcf_enabled;
+ 	bool tcf_fenced;
+ 	phys_addr_t tcf_pa;
+@@ -1538,6 +1541,8 @@ bool zte_woe_any_enabled(void)
+ {
+ 	struct zte_woe_dev *w = READ_ONCE(g_zte_woe);
+ 
++	if (w && smp_load_acquire(&w->ser_recovering))
++		return true;
+ 	if (w && w->paired_ports)
+ 		return smp_load_acquire(&w->pair_ready);
+ 	return zte_woe_port_running();
+@@ -2545,6 +2550,7 @@ int woe_enable(u32 woe_id, u32 enable)
+ {
+ 	struct zte_woe_dev *w = READ_ONCE(g_zte_woe);
+ 	struct zte_woe_port_ctx *p;
++	bool notify;
+ 	u32 val;
+ 
+ 	if (!zte_woe_port_valid(w, woe_id))
+@@ -2668,13 +2674,84 @@ int woe_enable(u32 woe_id, u32 enable)
+ 		}
+ 		spin_unlock_irqrestore(&w->hw_reg_lock, hflags);
+ 	}
++	notify = !w->ser_recovering;
+ 	mutex_unlock(&w->lock);
+ 
+-	zx279133_wifi_notify_woe_mode(zte_woe_any_enabled());
++	if (notify)
++		zx279133_wifi_notify_woe_mode(zte_woe_any_enabled());
+ 	return 0;
+ }
+ EXPORT_SYMBOL_GPL(woe_enable);
+ 
++/* Hold logical WOE datapath mode active across an in-place L1 SER window so
++ * woe_enable(i, 0) and concurrent wifi_sync_work/MLD checks do not disarm
++ * PPU D-16 / WLTBL / TM RED or mass-retire active MLD child vports while
++ * WFDMA and WOE TX rings are reset and re-enabled in place.
++ */
++void zte_woe_ser_begin(void)
++{
++	struct zte_woe_dev *w = READ_ONCE(g_zte_woe);
++	bool active;
++
++	if (!w)
++		return;
++
++	mutex_lock(&w->lock);
++	if (!w->ser_recovering) {
++		active = w->paired_ports ? smp_load_acquire(&w->pair_ready) :
++			 zte_woe_port_running();
++		if (active)
++			smp_store_release(&w->ser_recovering, true);
++	}
++	mutex_unlock(&w->lock);
++}
++EXPORT_SYMBOL_GPL(zte_woe_ser_begin);
++
++void zte_woe_ser_commit(void)
++{
++	struct zte_woe_dev *w = READ_ONCE(g_zte_woe);
++	bool active;
++
++	if (!w)
++		return;
++
++	mutex_lock(&w->lock);
++	active = w->paired_ports ? smp_load_acquire(&w->pair_ready) :
++		 zte_woe_port_running();
++	if (w->ser_recovering) {
++		smp_store_release(&w->ser_recovering, false);
++		if (active)
++			atomic64_inc(&w->ser_recover_ok);
++		else
++			atomic64_inc(&w->ser_recover_abort);
++	}
++	mutex_unlock(&w->lock);
++
++	zx279133_wifi_notify_woe_mode(active);
++}
++EXPORT_SYMBOL_GPL(zte_woe_ser_commit);
++
++void zte_woe_ser_abort(void)
++{
++	struct zte_woe_dev *w = READ_ONCE(g_zte_woe);
++	bool active;
++
++	if (!w)
++		return;
++
++	mutex_lock(&w->lock);
++	if (w->ser_recovering) {
++		smp_store_release(&w->ser_recovering, false);
++		atomic64_inc(&w->ser_recover_abort);
++	}
++	active = w->paired_ports ? smp_load_acquire(&w->pair_ready) :
++		 zte_woe_port_running();
++	mutex_unlock(&w->lock);
++
++	zx279133_wifi_notify_woe_mode(active);
++}
++EXPORT_SYMBOL_GPL(zte_woe_ser_abort);
++
+ int woe_soft_reset_enable(u32 woe_id, u32 enable)
+ {
+ 	struct zte_woe_dev *w = READ_ONCE(g_zte_woe);
+@@ -2793,14 +2870,49 @@ EXPORT_SYMBOL_GPL(woe_set_ser_mode);
+ u32 woe_get_ser_tx_ready(u32 woe_id)
+ {
+ 	struct zte_woe_dev *w = READ_ONCE(g_zte_woe);
++	u32 band, ring, cpu_ins, cpu_req, tok_eop, tok_cmd, txbm_sta;
+ 
+ 	if (!zte_woe_port_valid(w, woe_id))
+ 		return 0;
+ 	if (zte_woe_is_132(w))
+ 		return !!(zte_woe_readl(&w->ports[woe_id], ZX132_WOE_SER_CTRL) &
+ 			  ZX132_WOE_SER_TX_IDLE);
+-	return !!(readl(w->base + ZX133_WOE_TX_PTR_CLR_RDY) &
+-		  BIT(zte_woe_133_ring(woe_id)));
++
++	band = zte_woe_133_band(woe_id);
++	ring = zte_woe_133_ring(woe_id);
++
++	/*
++	 * OEM np.ko:woe_get_ser_tx_ready() (@0x10ac8) is deprecated on ZX279133
++	 * and 0x4750 bit[5:0] (wrp_idle_rdy) is never polled by OEM SER.
++	 * Use the OEM np.ko:woe_tx_ring_ser() (@0x11320) + woe_token_ser()
++	 * (@0x11718) hardware drain checks instead:
++	 *  1) CPU DMAD drained: 0x5d40+4*r == 0x5d64+4*b
++	 *  2) TXBM token prefetch drained (16-bit) & storage FIFO empty:
++	 *     (0x5fb8+4*b & 0xffff) == (0x5fdc+4*b & 0xffff) &&
++	 *     (0x5f88 & BIT(b*10 + 5))
++	 *  3) Non-TCF DMAD drained: 0x5c80+4*r == 0x5d10+4*r
++	 *     (TCF mode verifies QMG template RAM via zx133_tcf_empty()).
++	 */
++	cpu_ins = readl(w->base + ZX133_WOE_TX_CNT_CPU_INS_DMAD(ring));
++	cpu_req = readl(w->base + ZX133_WOE_TX_CNT_CPU_REQ_DMAD(band));
++	if (cpu_ins != cpu_req)
++		return 0;
++
++	tok_eop = readl(w->base + ZX133_WOE_TXBM_PREFETCH_EOP_CNT(band)) & 0xffffU;
++	tok_cmd = readl(w->base + ZX133_WOE_TXBM_PREFETCH_CMD_CNT(band)) & 0xffffU;
++	txbm_sta = readl(w->base + ZX133_WOE_TXBM_STORAGE_FIFO_STA);
++	if (tok_eop != tok_cmd || !(txbm_sta & ZX133_WOE_TXBM_STORAGE_EMPTY(band)))
++		return 0;
++
++	if (!w->tcf_enabled) {
++		u32 dmad_in = readl(w->base + ZX133_WOE_TX_CNT_DMAD_IN(ring));
++		u32 dmad_out = readl(w->base + ZX133_WOE_TX_CNT_DMAD_OUT(ring));
++
++		if (dmad_in != dmad_out)
++			return 0;
++	}
++
++	return 1;
+ }
+ EXPORT_SYMBOL_GPL(woe_get_ser_tx_ready);
+ 
+@@ -4284,12 +4396,15 @@ static int zx279133_woe_debugfs_show(struct seq_file *s, void *unused)
+ 	unsigned int i;
+ 
+ 	if (zte_woe_is_132(w)) {
+-		seq_printf(s, "soc=zx279132-dual mmio=%pa size=%#llx ddr_mode=%s woe_ddr=%pa size=%lluMiB tkpla=0(rdp=0) tkpla_err=0\n",
++		seq_printf(s, "soc=zx279132-dual mmio=%pa size=%#llx ddr_mode=%s woe_ddr=%pa size=%lluMiB tkpla=0(rdp=0) tkpla_err=0 ser_rec=%u ser_ok=%lld ser_abort=%lld\n",
+ 			   &w->reg_phys, (unsigned long long)w->reg_size,
+ 			   w->has_reserved_ddr ? "reserved" : "dynamic-coherent",
+-			   &w->ddr_phys, (unsigned long long)(w->ddr_size >> 20));
++			   &w->ddr_phys, (unsigned long long)(w->ddr_size >> 20),
++			   smp_load_acquire(&w->ser_recovering) ? 1U : 0U,
++			   (long long)atomic64_read(&w->ser_recover_ok),
++			   (long long)atomic64_read(&w->ser_recover_abort));
+ 	} else {
+-		seq_printf(s, "soc=zx279133-unified mmio=%pa size=%#llx ddr_mode=%s woe_ddr=%pa size=%lluMiB tkpla=%u(rdp=%u) rx_en=%#x rx_sta=%#x stray=%#x tkpla_err=%lld\n",
++		seq_printf(s, "soc=zx279133-unified mmio=%pa size=%#llx ddr_mode=%s woe_ddr=%pa size=%lluMiB tkpla=%u(rdp=%u) rx_en=%#x rx_sta=%#x stray=%#x tkpla_err=%lld ser_rec=%u ser_ok=%lld ser_abort=%lld\n",
+ 			   &w->reg_phys, (unsigned long long)w->reg_size,
+ 			   w->has_reserved_ddr ? "reserved" : "dynamic-coherent",
+ 			   &w->ddr_phys, (unsigned long long)(w->ddr_size >> 20),
+@@ -4297,7 +4412,10 @@ static int zx279133_woe_debugfs_show(struct seq_file *s, void *unused)
+ 			   readl(w->base + ZX133_WOE_RX_INT_EN),
+ 			   readl(w->base + ZX133_WOE_RX_THROW_INT_STA),
+ 			   READ_ONCE(w->last_133_rx_stray),
+-			   (long long)atomic64_read(&w->tkpla_err_count));
++			   (long long)atomic64_read(&w->tkpla_err_count),
++			   smp_load_acquire(&w->ser_recovering) ? 1U : 0U,
++			   (long long)atomic64_read(&w->ser_recover_ok),
++			   (long long)atomic64_read(&w->ser_recover_abort));
+ 	}
+ 	for (i = 0; i < w->soc->num_ports; i++) {
+ 		struct zte_woe_port_ctx *p = &w->ports[i];
+@@ -4904,6 +5022,7 @@ static void zx279133_woe_remove(struct platform_device *pdev)
+ 	if (READ_ONCE(g_zte_woe) == w)
+ 		WRITE_ONCE(g_zte_woe, NULL);
+ 	mutex_unlock(&g_zte_woe_singleton_lock);
++	smp_store_release(&w->ser_recovering, false);
+ 	zx279133_wifi_notify_woe_mode(false);
+ }
+ 
+--- a/include/linux/zte_woe.h
++++ b/include/linux/zte_woe.h
+@@ -245,6 +245,15 @@
+ #define ZX133_WOE_RX_CNT_PROD_DATA(r)	(0x5af4U + 0x04U * (r))
+ #define ZX133_WOE_RX_CNT_CONS_CMD(r)	(0x5b14U + 0x04U * (r))
+ #define ZX133_WOE_RX_CNT_CONS_DATA(r)	(0x5b2cU + 0x04U * (r))
++/* OEM np.ko:woe_tx_ring_ser / woe_token_ser TX SER drain counters */
++#define ZX133_WOE_TX_CNT_DMAD_IN(r)	(0x5c80U + 0x04U * (r))
++#define ZX133_WOE_TX_CNT_DMAD_OUT(r)	(0x5d10U + 0x04U * (r))
++#define ZX133_WOE_TX_CNT_CPU_INS_DMAD(r) (0x5d40U + 0x04U * (r))
++#define ZX133_WOE_TX_CNT_CPU_REQ_DMAD(b) (0x5d64U + 0x04U * (b))
++#define ZX133_WOE_TXBM_STORAGE_FIFO_STA	0x5f88U
++#define   ZX133_WOE_TXBM_STORAGE_EMPTY(b) BIT((b) * 10U + 5U)
++#define ZX133_WOE_TXBM_PREFETCH_EOP_CNT(b) (0x5fb8U + 0x04U * (b))
++#define ZX133_WOE_TXBM_PREFETCH_CMD_CNT(b) (0x5fdcU + 0x04U * (b))
+ 
+ /* ZX279133 NPPT / IDM companion offsets (relative to NPPT base 0x19000000) */
+ #define ZX133_NPPT_REORDER_AUTO_GATE	0x0000b8U /* BIT(3): clear around Reorder cfg */
+@@ -558,6 +567,9 @@ void *woe_init_all(u32 woe_id, u32 chip_id, u32 bus_type);
+ /* Optional cold probe: 1 = verified G100S TCF, 0 = EXT, <0 = do not attach. */
+ int zte_woe_tcf_start(bool requested);
+ int zte_woe_tcf_ser_pair(void);
++void zte_woe_ser_begin(void);
++void zte_woe_ser_commit(void);
++void zte_woe_ser_abort(void);
+ int woe_enable(u32 woe_id, u32 enable);
+ int woe_soft_reset_enable(u32 woe_id, u32 enable);
+ int woe_set_ser_mode(u32 woe_id, u32 mode);

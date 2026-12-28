@@ -1048,11 +1048,105 @@ function createSiliconCtrl(ctx, getOv, expanded = false) {
     ];
   }
   const zcam = m => m.zcC && m.zcU != null ? m.zcU + ' / ' + m.zcC : '未采集';
-  const tile = (key, title, colors, route, link) => {
+  const setTxt = (n, v) => { if (n && n.textContent !== v) txt(n, v); };
+  const fmtGhzNum = (mhz) => (mhz % 100 === 0 ? (mhz / 1000).toFixed(1) : (mhz / 1000).toFixed(2).replace(/0$/, ''));
+  const fmtFreq = (mhz) => {
+    if (mhz == null || !(mhz > 0)) return '';
+    return mhz >= 1000 ? fmtGhzNum(mhz) + 'GHz' : mhz + 'MHz';
+  };
+  const fmtFreqRange = (lo, hi) => {
+    if (lo == null || hi == null) return '';
+    if (lo === hi) return fmtFreq(hi);
+    if (hi >= 1000) {
+      const a = fmtGhzNum(lo), b = fmtGhzNum(hi);
+      return a === b ? b + 'GHz' : `${a}–${b}GHz`;
+    }
+    return `${lo}–${hi}MHz`;
+  };
+  const loadTone = (pct) => (pct == null ? '' : pct >= 85 ? 'danger' : pct >= 65 ? 'warn' : '');
+
+  function createCpuCoresStrip() {
+    const box = el('span', 'cpu-cores');
+    box.hidden = true;
+    let slotKey = '';
+    let slots = [];
+
+    const ensureSlots = (layout, count) => {
+      const nextKey = layout + ':' + count;
+      if (slotKey === nextKey) return;
+      slotKey = nextKey;
+      box.dataset.layout = layout;
+      clearEl(box);
+      slots = Array.from({ length: count }, () => {
+        const id = el('span', 'cpu-core-id');
+        const freq = el('span', 'cpu-core-freq');
+        const pct = el('span', 'cpu-core-pct');
+        const item = el('span', 'cpu-core-item', id, freq, pct);
+        box.appendChild(item);
+        return { item, id, freq, pct };
+      });
+    };
+
+    const patchSlot = (s, idText, freqText, pctText, tone = '') => {
+      setTxt(s.id, idText);
+      setTxt(s.freq, freqText);
+      setTxt(s.pct, pctText);
+      const hasFreq = freqText ? '1' : '0';
+      const hasPct = pctText ? '1' : '0';
+      if (s.item.dataset.hasFreq !== hasFreq) s.item.dataset.hasFreq = hasFreq;
+      if (s.item.dataset.hasPct !== hasPct) s.item.dataset.hasPct = hasPct;
+      if ((s.item.dataset.tone || '') !== tone) s.item.dataset.tone = tone;
+    };
+
+    function update(cores) {
+      const list = Array.isArray(cores) ? cores : [];
+      const hasData = list.some((c) => (c.mhz != null && c.mhz > 0) || c.pct != null);
+      if (!hasData) {
+        box.hidden = true;
+        for (const s of slots) patchSlot(s, '', '', '', '');
+        return;
+      }
+      box.hidden = false;
+      const n = list.length;
+      if (n <= 4 || (expanded && n <= 8)) {
+        const layout = n <= 2 ? 'dual' : n <= 4 ? 'quad' : 'octa';
+        ensureSlots(layout, n);
+        for (let i = 0; i < n; i++) {
+          const c = list[i];
+          patchSlot(slots[i], 'C' + c.id, fmtFreq(c.mhz), c.pct != null ? c.pct + '%' : '', loadTone(c.pct));
+        }
+        return;
+      }
+      ensureSlots('summary', 2);
+      const mhzVals = list.map((c) => c.mhz).filter((v) => v != null && v > 0);
+      const minMhz = mhzVals.length ? Math.min(...mhzVals) : null;
+      const maxMhz = mhzVals.length ? Math.max(...mhzVals) : null;
+      const freqSpread = minMhz != null && maxMhz != null && minMhz !== maxMhz;
+      let peak = list[0];
+      for (let i = 1; i < n; i++) {
+        const c = list[i];
+        if (freqSpread) {
+          if ((c.mhz ?? -1) > (peak.mhz ?? -1) || ((c.mhz ?? -1) === (peak.mhz ?? -1) && (c.pct ?? -1) > (peak.pct ?? -1))) peak = c;
+        } else if ((c.pct ?? -1) > (peak.pct ?? -1)) {
+          peak = c;
+        }
+      }
+      const rangeText = fmtFreqRange(minMhz, maxMhz);
+      const validPcts = list.map((c) => c.pct).filter((v) => v != null);
+      const maxPct = validPcts.length ? Math.max(...validPcts) : null;
+      patchSlot(slots[0], n + '核', rangeText, rangeText ? '' : (maxPct != null ? '峰值 ' + maxPct + '%' : ''), '');
+      patchSlot(slots[1], '峰 C' + peak.id, fmtFreq(peak.mhz), peak.pct != null ? peak.pct + '%' : '', loadTone(peak.pct));
+    }
+
+    return { el: box, update };
+  }
+
+  const cpuCores = createCpuCoresStrip();
+  const tile = (key, title, colors, route, link, extraEl = null) => {
     const ring = createRing(title, colors);
     const note = el('span', 'gauge-note');
     const name = el('b', 'gauge-title', title);
-    const node = btn('gauge-button gauge-' + key, [name, ring.el, note], () => {
+    const node = btn('gauge-button gauge-' + key, [name, ring.el, note, extraEl], () => {
       const rows = details(key, extractSys(getOv()));
       ctx.store.openModal(title + '详情', kvDl(rows), modalFooter(ctx, [route, link, true]));
     }, { 'aria-haspopup': 'dialog' });
@@ -1076,7 +1170,7 @@ function createSiliconCtrl(ctx, getOv, expanded = false) {
       node.setAttribute('title', details(key, m).map(([k, v]) => k + '：' + v).join('\n'));
     } };
   };
-  const cpu = tile('cpu', 'CPU', ['blue'], 'system/general', '系统设置');
+  const cpu = tile('cpu', 'CPU', ['blue'], 'system/general', '系统设置', cpuCores.el);
   const mem = tile('memory', '可用内存', ['blue', 'mint', 'ice'], 'system/logs', '日志与进程');
   const npu = tile('npu', '硬件转发', ['mint'], 'traffic/qos', '流控与加速');
   const chip = (title, route, iconKey, accentVar) => {
@@ -1102,6 +1196,7 @@ function createSiliconCtrl(ctx, getOv, expanded = false) {
     const temp = thermalMeta(m.therms[0]);
     cpu.update(m, m.cTot, expanded && m.cpu.load1 != null ? '平均负载 ' + m.cpu.load1
       : temp.n == null ? '' : temp.n.toFixed(1) + ' °C');
+    cpuCores.update(m.cores);
     const shares = m.shares;
     installed.hidden = !shares?.layout;
     if (shares?.layout) txt(installed, '物理内存 ' + mb(shares.total) + ' MB');

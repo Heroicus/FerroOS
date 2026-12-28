@@ -48,6 +48,22 @@ static bool dba_ploam_restored;
 static bool dba_tmctrl_restored;
 static bool dba_burst_write_seen;
 
+struct bwm_write_rec {
+	uint32_t cmd;
+	uint32_t hi;
+	uint32_t lo;
+};
+
+struct ursm_write_rec {
+	uint32_t cmd;
+	uint32_t val;
+};
+
+static struct bwm_write_rec bwm_writes[128];
+static unsigned int bwm_write_cnt;
+static struct ursm_write_rec ursm_writes[16];
+static unsigned int ursm_write_cnt;
+
 /* Stubs for external symbols referenced by zx201_olt.c */
 void fttr_sync_datapath_sysfs(struct fttr_ctx *ctx, bool force) { (void)ctx; (void)force; }
 void fttr_flush_onu_datapath(uint8_t onu_id) { (void)onu_id; }
@@ -104,6 +120,19 @@ static int sim_ioctl(int fd, unsigned long cmd, ...)
 		if (reg == ZX201_REG_DBA_BWMCMD)
 			dba_burst_write_seen = true;
 		regs[reg] = val;
+		if (reg == ZX201_REG_DBA_BWMDAT0 &&
+		    bwm_write_cnt < (sizeof(bwm_writes) / sizeof(bwm_writes[0]))) {
+			bwm_writes[bwm_write_cnt].cmd = regs[ZX201_REG_DBA_BWMCMD];
+			bwm_writes[bwm_write_cnt].hi = regs[ZX201_REG_DBA_BWMDAT1];
+			bwm_writes[bwm_write_cnt].lo = val;
+			bwm_write_cnt++;
+		}
+		if (reg == ZX201_REG_URSM_IND_DATA0 &&
+		    ursm_write_cnt < (sizeof(ursm_writes) / sizeof(ursm_writes[0]))) {
+			ursm_writes[ursm_write_cnt].cmd = regs[ZX201_REG_URSM_IND_CMD];
+			ursm_writes[ursm_write_cnt].val = val;
+			ursm_write_cnt++;
+		}
 		if (counters && reg == ZX201_REG_URX_IND_CMD && (val >> 20) == 0x100U)
 			count_read(&cnt_up[val & 0xfffffU], ZX201_REG_URX_IND_DATA0);
 		else if (counters && reg == ZX201_REG_DTX_IND_CMD && (val >> 20) == 0x103U)
@@ -179,7 +208,7 @@ static void test_onu_stats(void)
 	assert(zx201_olt_onu_stats(&ctx, 0, &s) == -ENETDOWN);
 	ctx.laser_on = true;
 
-	/* Per-ONU readback + clear-on-read for all 16 slots */
+	/* Per-ONU readback + clear-on-read for all 32 slots (including 16..31) */
 	for (unsigned int id = 0; id < FTTR_MAX_ONUS; id++) {
 		ctx.onus[id].present = ctx.onus[id].online = true;
 		ctx.onus[id].onu_id = (uint8_t)id;
@@ -310,9 +339,120 @@ static void test_dba_recovery(void)
 	printf("test_dba_recovery: OK (streak=3 trigger, 30s cooldown, throttle, CPU_CTRL release)\n");
 }
 
+static void test_32_onu_scaling(void)
+{
+	static struct fttr_ctx ctx;
+	uint8_t raw_sn[8] = { 'Z', 'T', 'E', 'G', 0x00, 0x00, 0x00, 0x00 };
+	char sn[17];
+
+	assert(FTTR_MAX_ONUS == 32);
+	init_ctx(&ctx);
+	counters = false;
+	dba_stall = false;
+	ctx.cfg.auto_auth = true;
+	ctx.cfg.rogue_detect = true;
+
+	/* 1. Allocate all 32 ONU slots (0..31), verify GEM/AllocID mapping, 33rd returns NULL */
+	for (unsigned int i = 0; i < FTTR_MAX_ONUS; i++) {
+		struct fttr_onu *o;
+
+		raw_sn[7] = (uint8_t)(i + 1U);
+		format_gpon_sn(raw_sn, sn);
+		o = alloc_or_find_onu(&ctx, sn, raw_sn);
+		assert(o != NULL);
+		assert(o == &ctx.onus[i]);
+		assert(o->onu_id == i);
+		assert(o->omci_gem == i);
+		assert(o->data_gem == 0x0100U + i);
+		assert(o->alloc_id == 0x0100U + i);
+		o->online = true;
+		o->state = ONU_STATE_OMCI_SYNCED;
+	}
+	raw_sn[7] = 33U;
+	format_gpon_sn(raw_sn, sn);
+	assert(alloc_or_find_onu(&ctx, sn, raw_sn) == NULL);
+
+	/* 2. 32-ONU steady DBA BWmap: 64 grants, strictly non-overlapping, gap >= 152B (>= 147B max preamble) */
+	bwm_write_cnt = 0;
+	zx201_dba_rebuild_steady_map(&ctx);
+	assert(bwm_write_cnt == FTTR_MAX_ONUS * 2U);
+	uint16_t grant_32 = ctx.us_data_grant_bytes;
+	assert(grant_32 == 257U);
+	uint16_t prev_end = 0;
+	uint16_t first_start = 0;
+	for (unsigned int k = 0; k < FTTR_MAX_ONUS; k++) {
+		const struct bwm_write_rec *r_omci = &bwm_writes[k * 2U];
+		const struct bwm_write_rec *r_data = &bwm_writes[k * 2U + 1U];
+		uint16_t s1 = (uint16_t)(r_omci->lo >> 16);
+		uint16_t e1 = (uint16_t)(r_omci->lo & 0xffffU);
+		uint16_t s2 = (uint16_t)(r_data->lo >> 16);
+		uint16_t e2 = (uint16_t)(r_data->lo & 0xffffU);
+		uint16_t alloc1 = (uint16_t)((r_omci->hi >> 12) & 0x0fffU);
+		uint16_t alloc2 = (uint16_t)((r_data->hi >> 12) & 0x0fffU);
+		uint32_t expected_end_flags = (k == FTTR_MAX_ONUS - 1U) ?
+			(ZX201_BWM_END_OF_FRM | ZX201_BWM_END_OF_MAP) : 0U;
+
+		assert((r_omci->cmd & 0xfffffU) == k * 2U);
+		assert((r_data->cmd & 0xfffffU) == k * 2U + 1U);
+		assert(alloc1 == k);
+		assert(alloc2 == 0x0100U + k);
+		assert(s1 >= 64U && e1 >= s1);
+		assert(s2 == (uint16_t)(e1 + 1U)); /* contiguous single burst */
+		assert(e2 >= s2 && e2 < 19300U);
+		assert((r_omci->hi & (ZX201_BWM_FIRST_OF_BURST | ZX201_BWM_PLOAM_EN)) ==
+		       (ZX201_BWM_FIRST_OF_BURST | ZX201_BWM_PLOAM_EN));
+		assert((r_data->hi & ZX201_BWM_LAST_OF_BURST) == ZX201_BWM_LAST_OF_BURST);
+		assert((r_data->hi & (ZX201_BWM_END_OF_FRM | ZX201_BWM_END_OF_MAP)) ==
+		       expected_end_flags);
+		if (k == 0) {
+			first_start = s1;
+		} else {
+			assert(s1 > prev_end);
+			assert((uint32_t)s1 - ((uint32_t)prev_end + 1U) >= FTTR_BURST_GAP);
+			assert((uint32_t)s1 - ((uint32_t)prev_end + 1U) >= (0x70U + 0x20U + 3U));
+		}
+		prev_end = e2;
+	}
+	/* Frame wrap-around gap between ONU 31 and next frame's ONU 0 */
+	assert((19440U - ((uint32_t)prev_end + 1U)) + first_start >= FTTR_BURST_GAP);
+
+	/* 3. Rogue ONU-ID >= 16 isolates exact ONU 23 (NOT aliased ONU 7); out-of-range >= 32 is safe */
+	regs[ZX201_REG_ROGUE_RESULT] = 0x80000017U; /* BIT31 + onu_id=23 */
+	(void)zx201_olt_poll_ploam_and_ranging(&ctx);
+	assert(ctx.rogue_alarm && ctx.rogue_slot == 23);
+	assert(ctx.onus[23].blocked && !ctx.onus[23].online &&
+	       ctx.onus[23].state == ONU_STATE_ROGUE_ISOLATED);
+	assert(!ctx.onus[7].blocked && ctx.onus[7].online);
+	assert(ctx.us_data_grant_bytes == 276U); /* 31 remaining ONUs */
+
+	regs[ZX201_REG_ROGUE_RESULT] = 0x80000055U; /* BIT31 + onu_id=85 (>= FTTR_MAX_ONUS) */
+	(void)zx201_olt_poll_ploam_and_ranging(&ctx);
+	assert(ctx.rogue_alarm && ctx.rogue_slot == 85);
+	assert(!ctx.onus[21].blocked && ctx.onus[21].online); /* 85 & 0x1f = 21 untouched */
+	assert(!ctx.onus[5].blocked && ctx.onus[5].online);   /* 85 & 0x0f = 5 untouched */
+	regs[ZX201_REG_ROGUE_RESULT] = 0U;
+
+	/* 4. URSM GEM destination routing: rsm_des_0 (0x01) for 0..2047, rsm_des_1 (0x11) for 2048..4095 */
+	ursm_write_cnt = 0;
+	assert(zx201_set_gem_dest(&ctx, 0x001fU, 2U) == 0); /* ONU 31 OMCI */
+	assert(zx201_set_gem_dest(&ctx, 0x011fU, 1U) == 0); /* ONU 31 data */
+	assert(zx201_set_gem_dest(&ctx, 0x0ffdU, 1U) == 0); /* Multicast GEM (4093) */
+	assert(zx201_set_gem_dest(&ctx, 0x0ffeU, 1U) == 0); /* Broadcast GEM (4094) */
+	assert(zx201_set_gem_dest(&ctx, 0x1000U, 1U) == -EINVAL);
+	assert(ursm_write_cnt == 4U);
+	assert(ursm_writes[0].cmd == 0x0010001fU && ursm_writes[0].val == 2U);
+	assert(ursm_writes[1].cmd == 0x0010011fU && ursm_writes[1].val == 1U);
+	assert(ursm_writes[2].cmd == 0x011007fdU && ursm_writes[2].val == 1U);
+	assert(ursm_writes[3].cmd == 0x011007feU && ursm_writes[3].val == 1U);
+
+	printf("test_32_onu_scaling: OK (32 ONUs, 64 BWmap grants data32=%uB data31=%uB gap>=%uB, rogue23/oob85, URSM rsm_des_0/1)\n",
+	       grant_32, ctx.us_data_grant_bytes, FTTR_BURST_GAP);
+}
+
 int main(void)
 {
 	test_onu_stats();
 	test_dba_recovery();
+	test_32_onu_scaling();
 	return 0;
 }

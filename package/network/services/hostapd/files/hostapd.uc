@@ -1,6 +1,6 @@
 let libubus = require("ubus");
 import { open, readfile, access } from "fs";
-import { wdev_remove, is_equal, vlist_new, phy_is_fullmac, phy_open, wdev_set_radio_mask, wdev_set_txpower, txpower_min, wdev_set_up } from "common";
+import { wdev_remove, is_equal, vlist_new, phy_is_fullmac, phy_open, wdev_set_radio_mask, wdev_set_txpower, txpower_mld, wdev_set_up } from "common";
 
 let ubus = libubus.connect(null, 60);
 
@@ -73,13 +73,19 @@ function iface_remove(cfg)
 
 function bss_set_txpower(name)
 {
-	let txpower;
+	let limits = [];
 
 	/* only an MLD is in the config of more than one radio */
 	for (let phy, config in hostapd.data.config)
 		for (let bss in config?.bss)
 			if (bss.ifname == name)
-				txpower = txpower_min(txpower, config.txpower);
+				push(limits, config.txpower);
+
+	let txpower = limits[0];
+	if (length(limits) > 1) {
+		txpower = txpower_mld(limits);
+		hostapd.printf(`MLD ${name}: radio txpower limits ${join("/", map(limits, (l) => l ?? "unset"))} -> ${txpower ?? "unchanged"} on every link (no per-link TX power API; never min() across radios)`);
+	}
 
 	wdev_set_txpower(name, txpower);
 }

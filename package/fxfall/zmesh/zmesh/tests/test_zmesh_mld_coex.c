@@ -768,13 +768,13 @@ static void test_nr_and_arbitrator_mld_coexistence(void)
 	assert(e != NULL);
 	e->cap_flags |= ZMESH_STA_CAP_DUAL_BAND;
 
-	assert(zmeshd_roam_arbitrate(&st->roam, cands, 2U, true, true, -78, -72, 8, false,
+	assert(zmeshd_roam_arbitrate(&st->roam, cands, 2U, true, true, -78, -72, 8, 45U, false,
 				     t + 10000ULL, plans, 2U) == 0U);
 
 	/* Arbitrator case 2: non-MLD intra-slot band steer MUST still fire */
 	memset(cands[0].mld_addr, 0, 6U);
 	memset(cands[1].mld_addr, 0, 6U);
-	assert(zmeshd_roam_arbitrate(&st->roam, cands, 2U, true, true, -78, -72, 8, false,
+	assert(zmeshd_roam_arbitrate(&st->roam, cands, 2U, true, true, -78, -72, 8, 45U, false,
 				     t + 10000ULL, plans, 2U) == 1U);
 	assert(plans[0].is_intra_band_up && memcmp(plans[0].req.dst_bssid, bss1, 6U) == 0);
 
@@ -793,7 +793,7 @@ static void test_nr_and_arbitrator_mld_coexistence(void)
 	cli.signal_dbm = -82;
 	(void)zmeshd_roam_observe_sta(&st->roam, ctrl, 0, &cli, -78, -72, t + 11000ULL);
 	(void)zmeshd_roam_observe_sta(&st->roam, ctrl, 0, &cli, -78, -72, t + 12000ULL);
-	assert(zmeshd_roam_arbitrate(&st->roam, cands, 3U, true, true, -78, -72, 8, false,
+	assert(zmeshd_roam_arbitrate(&st->roam, cands, 3U, true, true, -78, -72, 8, 45U, false,
 				     t + 12000ULL, plans, 2U) == 1U);
 	assert(!plans[0].is_intra_band_up && memcmp(plans[0].req.dst_bssid, bss_r, 6U) == 0);
 

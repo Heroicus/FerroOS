@@ -305,6 +305,11 @@ function setup()
 	if (!this.autostart || this.retry_setup_failed)
 		return;
 
+	if (netifd.wireless.boot_gate_hold && netifd.wireless.boot_gate_hold(this)) {
+		this.dbg("setup deferred by boot gate");
+		return;
+	}
+
 	wdev_proc_reset(this);
 	delete this.config_change;
 	this.state = "setup";

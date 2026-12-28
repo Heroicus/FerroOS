@@ -12,12 +12,16 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use zte_sys::libc_ffi;
-use zte_sys::uapi_pon::{ZTE_PON_MODE_10GEPON_ASYM, ZTE_PON_MODE_EPON, ZTE_PON_MODE_GPON, ZTE_PON_MODE_XGPON};
+use zte_sys::uapi_pon::{
+    ZTE_PON_MODE_10GEPON_ASYM, ZTE_PON_MODE_10GEPON_SYM, ZTE_PON_MODE_EPON, ZTE_PON_MODE_GPON,
+    ZTE_PON_MODE_XGPON, ZTE_PON_MODE_XGSPON,
+};
 use zte_sys::uci::UciPackage;
 
 pub const ZTE_PON_CALIB_LOCK: &str = "/var/lock/zte-pon-calib.lock";
 pub const ZTE_PON_CALIB_STATE: &str = "/var/run/zte-pon-calib.state";
 pub const ZTE_PON_CALIB_CACHE_DIR: &str = "/tmp/.zte-pon-calib-cache";
+pub const ZTE_PON_BOB_OVERRIDE_DIR: &str = "/etc/zte-pon/bob";
 pub const ZTE_FTTR_CTRL_PATH: &str = "/sys/devices/platform/soc/19000000.ethernet/zx279201_fttr_ctrl";
 
 /* --- Directory Lock (compatible with zte_is_calib_lock_active) --- */
@@ -247,6 +251,19 @@ impl CalibMountSet {
             };
         }
 
+        let override_dir = resolve_sys_path(root_override, ZTE_PON_BOB_OVERRIDE_DIR);
+        let override_has_files = fs::read_dir(&override_dir)
+            .ok()
+            .is_some_and(|mut rd| rd.any(|e| e.is_ok()));
+        if override_has_files {
+            mounts.push(CalibMount {
+                dir: override_dir,
+                part_idx: "override".to_string(),
+                part_name: "override".to_string(),
+                mounted: false,
+            });
+        }
+
         let cache_dir = resolve_sys_path(root_override, ZTE_PON_CALIB_CACHE_DIR);
         let cache_has_files = fs::read_dir(&cache_dir)
             .ok()
@@ -369,6 +386,13 @@ fn is_param_mount_name(name: &str) -> bool {
         || name.eq_ignore_ascii_case("tagparam")
 }
 
+pub(crate) fn is_override_mount(m: &CalibMount) -> bool {
+    m.part_idx == "override"
+        || m.part_name == "override"
+        || m.dir == Path::new(ZTE_PON_BOB_OVERRIDE_DIR)
+        || m.dir.ends_with("etc/zte-pon/bob")
+}
+
 fn scan_oem_bob_config_dir(dir: &Path, mnt_idx: i32, cfg: &mut CalibCfgMap) {
     const CHIP_SEL_PATHS: &[&str] = &[
         "GN28L95_datas_backup/BOB_CHIP_SELECT",
@@ -446,11 +470,17 @@ fn scan_oem_bob_config_dir(dir: &Path, mnt_idx: i32, cfg: &mut CalibCfgMap) {
 
 pub(crate) fn scan_oem_bob_config(mounts: &[CalibMount], cfg: &mut CalibCfgMap) {
     for (i, m) in mounts.iter().enumerate() {
+        if is_override_mount(m) {
+            continue;
+        }
         if is_param_mount_name(&m.part_name) {
             scan_oem_bob_config_dir(&m.dir, i as i32, cfg);
         }
     }
     for (i, m) in mounts.iter().enumerate() {
+        if is_override_mount(m) {
+            continue;
+        }
         if !is_param_mount_name(&m.part_name) {
             scan_oem_bob_config_dir(&m.dir, i as i32, cfg);
         }
@@ -470,6 +500,9 @@ pub(crate) struct CalibTarget {
     pub(crate) kind: CalibTargetKind,
     pub(crate) mnt_idx: usize,
     pub(crate) src_path: PathBuf,
+    pub(crate) used_fallback: bool,
+    pub(crate) validation_mode: u8,
+    pub(crate) flat_uncalibrated: bool,
 }
 
 pub(crate) fn find_ux_ini_in_mounts(mounts: &[CalibMount], is_ux3361: bool) -> Option<CalibTarget> {
@@ -497,6 +530,9 @@ pub(crate) fn find_ux_ini_in_mounts(mounts: &[CalibMount], is_ux3361: bool) -> O
                     },
                     mnt_idx: m_idx,
                     src_path: fp,
+                    used_fallback: false,
+                    validation_mode: 0,
+                    flat_uncalibrated: false,
                 });
             }
         }
@@ -534,13 +570,49 @@ pub(crate) fn find_gn_ascii_in_mounts(mounts: &[CalibMount], is_gn97: bool) -> O
                 },
                 mnt_idx: m_idx,
                 src_path: cand_dir,
+                used_fallback: false,
+                validation_mode: 0,
+                flat_uncalibrated: false,
             });
         }
     }
     None
 }
 
-pub(crate) fn find_bin_in_mounts(mounts: &[CalibMount], mode: u8, n6: bool) -> Option<CalibTarget> {
+/// Detect whether a 1024B/1028B binary calibration blob targets Semtech GN28L96 or GN28L97.
+fn bin_blob_is_gn28l96_or_97(path: &Path, data: &[u8]) -> bool {
+    if let Some(tag) = data.get(0x28..0x2f) {
+        if tag == b"GN28L96" || tag == b"GN28L97" {
+            return true;
+        }
+        if tag == b"GN28L95" || tag == b"GN25L95" {
+            return false;
+        }
+    }
+    let lower = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    lower.contains("gn28l96") || lower.contains("gn28l97")
+}
+
+/// Detect ZTE uncalibrated GN28L96/GN28L97 default template blobs: Page 0x83
+/// APD temperature LUT (`blob+0x3c0`, 64 B = 32 big-endian u16 entries) is filled
+/// with a constant placeholder (e.g. `0x004a` repeated 32 times) instead of a
+/// real factory-calibrated temperature ramp.
+pub(crate) fn bin_apd_lut_is_flat(path: &Path, data: &[u8]) -> bool {
+    if !bin_blob_is_gn28l96_or_97(path, data) {
+        return false;
+    }
+    let Some(lut) = data.get(0x3c0..0x400) else {
+        return false;
+    };
+    let first = [lut[0], lut[1]];
+    lut.chunks_exact(2).skip(1).all(|entry| entry == first)
+}
+
+fn bin_candidate_names(mode: u8, n6: bool) -> Vec<&'static str> {
     let mut names = Vec::new();
     if let Some((file, _)) = zte_sys::pon::gn28l96_profile(mode) {
         names.push(file);
@@ -571,24 +643,119 @@ pub(crate) fn find_bin_in_mounts(mounts: &[CalibMount], mode: u8, n6: bool) -> O
             "bobdefault.bin",
         ]);
     }
+    names
+}
+
+fn sibling_modes_for_flat_fallback(mode: u8, n6: bool) -> &'static [u8] {
+    if n6 {
+        return &[];
+    }
+    match mode {
+        ZTE_PON_MODE_EPON | ZTE_PON_MODE_10GEPON_ASYM => &[ZTE_PON_MODE_XGPON, ZTE_PON_MODE_GPON],
+        ZTE_PON_MODE_GPON | ZTE_PON_MODE_XGPON => &[ZTE_PON_MODE_10GEPON_ASYM, ZTE_PON_MODE_EPON],
+        ZTE_PON_MODE_10GEPON_SYM => &[ZTE_PON_MODE_XGSPON, ZTE_PON_MODE_XGPON],
+        ZTE_PON_MODE_XGSPON => &[ZTE_PON_MODE_10GEPON_SYM, ZTE_PON_MODE_10GEPON_ASYM],
+        _ => &[],
+    }
+}
+
+fn find_bin_matching_mounts(
+    mounts: &[CalibMount],
+    mode: u8,
+    n6: bool,
+    only_override: bool,
+    require_non_flat: bool,
+) -> Option<(usize, PathBuf, bool)> {
+    let names = bin_candidate_names(mode, n6);
     for name in names {
         for (mnt_idx, m) in mounts.iter().enumerate() {
+            if is_override_mount(m) != only_override {
+                continue;
+            }
             for base in [m.dir.clone(), m.dir.join("bob")] {
                 let Some((path, 1024 | 1028)) = file_nonempty(&base, name) else {
                     continue;
                 };
-                let Ok(data) = fs::read(&path) else { continue };
+                let Ok(data) = fs::read(&path) else {
+                    continue;
+                };
                 if validate_bin_for_mode(name, &data, mode, n6).is_ok() {
-                    return Some(CalibTarget {
-                        kind: CalibTargetKind::Bin,
-                        mnt_idx,
-                        src_path: path,
-                    });
+                    let is_flat = bin_apd_lut_is_flat(&path, &data);
+                    if require_non_flat && is_flat {
+                        continue;
+                    }
+                    return Some((mnt_idx, path, is_flat));
                 }
             }
         }
     }
     None
+}
+
+pub(crate) fn find_bin_in_mounts(mounts: &[CalibMount], mode: u8, n6: bool) -> Option<CalibTarget> {
+    // Preserve explicit `/etc/zte-pon/bob/` overrides over factory MTD (never flat-fallback overrides).
+    if let Some((mnt_idx, src_path, _)) = find_bin_matching_mounts(mounts, mode, n6, true, false) {
+        return Some(CalibTarget {
+            kind: CalibTargetKind::Bin,
+            mnt_idx,
+            src_path,
+            used_fallback: false,
+            validation_mode: mode,
+            flat_uncalibrated: false,
+        });
+    }
+
+    let (mnt_idx, src_path, is_flat) = find_bin_matching_mounts(mounts, mode, n6, false, false)?;
+    if !is_flat {
+        return Some(CalibTarget {
+            kind: CalibTargetKind::Bin,
+            mnt_idx,
+            src_path,
+            used_fallback: false,
+            validation_mode: mode,
+            flat_uncalibrated: false,
+        });
+    }
+
+    // Prefer a calibrated copy of the requested mode from another factory mount if present.
+    if let Some((cal_mnt, cal_path, _)) = find_bin_matching_mounts(mounts, mode, n6, false, true) {
+        return Some(CalibTarget {
+            kind: CalibTargetKind::Bin,
+            mnt_idx: cal_mnt,
+            src_path: cal_path,
+            used_fallback: false,
+            validation_mode: mode,
+            flat_uncalibrated: false,
+        });
+    }
+
+    // Some GN28L96/GN28L97 boards (e.g. G7606V6 on 10G-EPON, F7615UV3b on XG-PON) store
+    // both bob_GN28L96_gpon.bin and bob_GN28L96_epon.bin in factory MTD, where one is
+    // calibrated and the other is a flat default template (Page 0x83 APD LUT at blob+0x3c0
+    // filled with constant 0x004a). Prefer the calibrated sibling mode blob when available.
+    for &sib_mode in sibling_modes_for_flat_fallback(mode, n6) {
+        if let Some((sib_mnt, sib_path, _)) =
+            find_bin_matching_mounts(mounts, sib_mode, n6, false, true)
+        {
+            return Some(CalibTarget {
+                kind: CalibTargetKind::Bin,
+                mnt_idx: sib_mnt,
+                src_path: sib_path,
+                used_fallback: true,
+                validation_mode: sib_mode,
+                flat_uncalibrated: false,
+            });
+        }
+    }
+
+    Some(CalibTarget {
+        kind: CalibTargetKind::Bin,
+        mnt_idx,
+        src_path,
+        used_fallback: false,
+        validation_mode: mode,
+        flat_uncalibrated: true,
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -625,5 +792,193 @@ pub(crate) fn write_calib_state_file(
     let _ = atomic_write_file(&st_path, body.as_bytes(), false);
     if echo_stdout {
         print!("{body}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::common::crc32_ieee;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static NEXT_TEST_ID: AtomicU64 = AtomicU64::new(1);
+
+    struct TestDir(PathBuf);
+
+    impl TestDir {
+        fn new(tag: &str) -> Self {
+            let n = NEXT_TEST_ID.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!(
+                "zte-pon-sources-{tag}-{}-{n}",
+                std::process::id()
+            ));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+    }
+
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn make_bosa_blob(chip: &[u8; 7], label: &[u8], flat_val: Option<u16>) -> Vec<u8> {
+        let mut bytes = vec![0u8; 1024];
+        bytes[0x28..0x2f].copy_from_slice(chip);
+        bytes[0x30..0x30 + label.len()].copy_from_slice(label);
+        for i in 0..32usize {
+            let entry: u16 = match flat_val {
+                Some(v) => v,
+                None => 0x0040u16 + (i as u16) * 3,
+            };
+            bytes[0x3c0 + i * 2..0x3c0 + i * 2 + 2].copy_from_slice(&entry.to_be_bytes());
+        }
+        bytes.extend_from_slice(&crc32_ieee(&bytes).to_le_bytes());
+        bytes
+    }
+
+    #[test]
+    fn flat_apd_lut_detection_matches_gn28l96_and_gn28l97_only() {
+        let flat96 = make_bosa_blob(b"GN28L96", b"XEPON", Some(0x004a));
+        let cal96 = make_bosa_blob(b"GN28L96", b"XGPON", None);
+        let flat97 = make_bosa_blob(b"GN28L97", b"XEPON", Some(0x004a));
+        let cal97 = make_bosa_blob(b"GN28L97", b"XGPON", None);
+        let flat95 = make_bosa_blob(b"GN28L95", b"", Some(0x004a));
+
+        assert!(bin_apd_lut_is_flat(Path::new("bob_GN28L96_epon.bin"), &flat96));
+        assert!(!bin_apd_lut_is_flat(Path::new("bob_GN28L96_gpon.bin"), &cal96));
+        assert!(bin_apd_lut_is_flat(Path::new("bob_GN28L97_epon.bin"), &flat97));
+        assert!(!bin_apd_lut_is_flat(Path::new("bob_GN28L97_gpon.bin"), &cal97));
+        assert!(!bin_apd_lut_is_flat(Path::new("bob_GN28L95_epon.bin"), &flat95));
+    }
+
+    #[test]
+    fn flat_gn28l96_template_falls_back_to_calibrated_sibling() {
+        let td = TestDir::new("flat-fallback");
+        let factory = td.0.join("mtd3");
+        fs::create_dir_all(&factory).unwrap();
+        let mounts = vec![CalibMount {
+            dir: factory.clone(),
+            part_idx: "mtd3".to_string(),
+            part_name: "parameter tags".to_string(),
+            mounted: false,
+        }];
+
+        // G7606V6 10G-EPON: flat epon template (constant 0x004a) + calibrated gpon sibling
+        let epon_path = factory.join("bob_GN28L96_epon.bin");
+        let gpon_path = factory.join("bob_GN28L96_gpon.bin");
+        fs::write(&epon_path, make_bosa_blob(b"GN28L96", b"XEPON", Some(0x004a))).unwrap();
+        fs::write(&gpon_path, make_bosa_blob(b"GN28L96", b"XGPON", None)).unwrap();
+
+        let tgt = find_bin_in_mounts(&mounts, ZTE_PON_MODE_10GEPON_ASYM, false).unwrap();
+        assert_eq!(tgt.src_path, gpon_path);
+        assert!(tgt.used_fallback);
+        assert!(!tgt.flat_uncalibrated);
+        assert_eq!(tgt.validation_mode, ZTE_PON_MODE_XGPON);
+        let sib_data = fs::read(&tgt.src_path).unwrap();
+        assert!(validate_bin_for_mode(
+            tgt.src_path.to_str().unwrap(),
+            &sib_data,
+            tgt.validation_mode,
+            false
+        )
+        .is_ok());
+
+        // F7615UV3b XG-PON: flat gpon template (constant 0x004a) + calibrated epon sibling
+        fs::write(&gpon_path, make_bosa_blob(b"GN28L96", b"XGPON", Some(0x004a))).unwrap();
+        fs::write(&epon_path, make_bosa_blob(b"GN28L96", b"XEPON", None)).unwrap();
+
+        let tgt2 = find_bin_in_mounts(&mounts, ZTE_PON_MODE_XGPON, false).unwrap();
+        assert_eq!(tgt2.src_path, epon_path);
+        assert!(tgt2.used_fallback);
+        assert!(!tgt2.flat_uncalibrated);
+        assert_eq!(tgt2.validation_mode, ZTE_PON_MODE_10GEPON_ASYM);
+
+        // If both blobs are flat, keep requested mode blob rather than failing
+        fs::write(&epon_path, make_bosa_blob(b"GN28L96", b"XEPON", Some(0x004a))).unwrap();
+        let tgt3 = find_bin_in_mounts(&mounts, ZTE_PON_MODE_XGPON, false).unwrap();
+        assert_eq!(tgt3.src_path, gpon_path);
+        assert!(!tgt3.used_fallback);
+        assert!(tgt3.flat_uncalibrated);
+        assert_eq!(tgt3.validation_mode, ZTE_PON_MODE_XGPON);
+    }
+
+    #[test]
+    fn calibrated_gn28l96_blob_is_kept_without_fallback() {
+        let td = TestDir::new("cal-kept");
+        let factory = td.0.join("mtd3");
+        fs::create_dir_all(&factory).unwrap();
+        let mounts = vec![CalibMount {
+            dir: factory.clone(),
+            part_idx: "mtd3".to_string(),
+            part_name: "parameter tags".to_string(),
+            mounted: false,
+        }];
+
+        let epon_path = factory.join("bob_GN28L96_epon.bin");
+        let gpon_path = factory.join("bob_GN28L96_gpon.bin");
+        fs::write(&epon_path, make_bosa_blob(b"GN28L96", b"XEPON", None)).unwrap();
+        fs::write(&gpon_path, make_bosa_blob(b"GN28L96", b"XGPON", None)).unwrap();
+
+        let tgt_epon = find_bin_in_mounts(&mounts, ZTE_PON_MODE_10GEPON_ASYM, false).unwrap();
+        assert_eq!(tgt_epon.src_path, epon_path);
+        assert!(!tgt_epon.used_fallback);
+        assert!(!tgt_epon.flat_uncalibrated);
+        assert_eq!(tgt_epon.validation_mode, ZTE_PON_MODE_10GEPON_ASYM);
+
+        let tgt_xgpon = find_bin_in_mounts(&mounts, ZTE_PON_MODE_XGPON, false).unwrap();
+        assert_eq!(tgt_xgpon.src_path, gpon_path);
+        assert!(!tgt_xgpon.used_fallback);
+        assert!(!tgt_xgpon.flat_uncalibrated);
+        assert_eq!(tgt_xgpon.validation_mode, ZTE_PON_MODE_XGPON);
+    }
+
+    #[test]
+    fn etc_zte_pon_bob_override_is_preserved_over_factory_fallback() {
+        let td = TestDir::new("override-preserved");
+        let ovr_dir = td.0.join("etc/zte-pon/bob");
+        let cache_dir = td.0.join("tmp/.zte-pon-calib-cache");
+        fs::create_dir_all(&ovr_dir).unwrap();
+        fs::create_dir_all(&cache_dir).unwrap();
+
+        // Factory cache has flat epon template + calibrated gpon sibling
+        fs::write(cache_dir.join(".part_meta"), "mtd3\nparameter tags\n").unwrap();
+        fs::write(
+            cache_dir.join("bob_GN28L96_epon.bin"),
+            make_bosa_blob(b"GN28L96", b"XEPON", Some(0x004a)),
+        )
+        .unwrap();
+        let factory_gpon = cache_dir.join("bob_GN28L96_gpon.bin");
+        fs::write(&factory_gpon, make_bosa_blob(b"GN28L96", b"XGPON", None)).unwrap();
+
+        // Explicit /etc/zte-pon/bob/ override (even with flat LUT) MUST win and never fallback
+        let ovr_epon = ovr_dir.join("bob_GN28L96_epon.bin");
+        fs::write(&ovr_epon, make_bosa_blob(b"GN28L96", b"XEPON", Some(0x0055))).unwrap();
+        // Override dir config files must not hijack OEM factory BOB_CHIP_SELECT
+        fs::write(ovr_dir.join("BOB_CHIP_SELECT"), "3\n").unwrap();
+
+        let mset = CalibMountSet::open_lazy(Some(&td.0));
+        assert_eq!(mset.mounts.len(), 2);
+        assert!(is_override_mount(&mset.mounts[0]));
+        assert!(!is_override_mount(&mset.mounts[1]));
+
+        let mut cfg = CalibCfgMap::default();
+        scan_oem_bob_config(&mset.mounts, &mut cfg);
+        assert_eq!(cfg.chip_sel, -1, "override mount must be excluded from OEM config scan");
+
+        let tgt = find_bin_in_mounts(&mset.mounts, ZTE_PON_MODE_10GEPON_ASYM, false).unwrap();
+        assert_eq!(tgt.src_path, ovr_epon);
+        assert!(!tgt.used_fallback);
+        assert_eq!(tgt.mnt_idx, 0);
+
+        // Remove the epon override (leave unrelated file so override mount still exists):
+        // factory flat epon template should now fall back to calibrated factory gpon sibling.
+        fs::remove_file(&ovr_epon).unwrap();
+        let tgt2 = find_bin_in_mounts(&mset.mounts, ZTE_PON_MODE_10GEPON_ASYM, false).unwrap();
+        assert_eq!(tgt2.src_path, factory_gpon);
+        assert!(tgt2.used_fallback);
+        assert_eq!(tgt2.mnt_idx, 1);
     }
 }

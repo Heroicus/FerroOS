@@ -1102,6 +1102,24 @@ zmesh_err_t zmesh_radio_cfg_check(const struct zmesh_radio_ir *r, uint8_t set, u
 	return ZMESH_OK;
 }
 
+static bool zmesh_is_valid_primary_channel(uint8_t band, uint8_t ch)
+{
+	if (ch == 0U)
+		return false;
+	if (band == 0U)
+		return ch >= 1U && ch <= 14U;
+	if (band == 2U)
+		return ch == 2U || (ch >= 1U && ch <= 233U && ((ch - 1U) % 4U) == 0U);
+	/* 5 GHz IEEE 802.11 20 MHz primary channels (exclude 80/160 MHz centers like 42/50/58/114) */
+	if (ch >= 36U && ch <= 64U)
+		return ((ch - 36U) % 4U) == 0U;
+	if (ch >= 100U && ch <= 144U)
+		return ((ch - 100U) % 4U) == 0U;
+	if (ch >= 149U && ch <= 177U)
+		return ((ch - 149U) % 4U) == 0U;
+	return false;
+}
+
 static void fill_radio_htmode(struct zmesh_radio_ir *r, uint16_t mtype)
 {
 	const char *pfx = "HE";
@@ -1466,19 +1484,37 @@ void zmesh_1905_extract_topo_tlvs(const struct zmesh_tlv_index *tlvs,
 					}
 					if (mlen >= 10U) {
 						uint8_t bw_code = t->val[pos + 7U];
+						uint8_t raw_ch = t->val[pos + 8U];
 						role_nibble = (uint8_t)(t->val[pos + 6U] & 0xF0U);
-						det_ch = t->val[pos + 8U];
-						if (det_ch > 0U || bw_code > 0U) {
-							if (bw_code == 0U) det_bw = 20U;
-							else if (bw_code == 1U) det_bw = 40U;
-							else if (bw_code == 2U) det_bw = 80U;
-							else if (bw_code == 3U || bw_code == 4U) det_bw = 160U;
-							else if (bw_code >= 5U) det_bw = 320U;
+						if (raw_ch > 0U) {
+							uint8_t ch_band = (det_band == 2U) ? 2U :
+									  ((raw_ch <= 14U) ? 0U : 1U);
+							if (det_band != 2U) {
+								det_band = ch_band;
+								det_conf = 3U;
+							}
+							if (zmesh_is_valid_primary_channel(ch_band, raw_ch))
+								det_ch = raw_ch;
 						}
-						if (det_ch > 0U) {
-							det_band = (det_ch <= 14U) ? 0U : 1U;
-							det_conf = 3U;
-						} else if (det_bw >= 80U && det_conf == 0U) {
+						/*
+						 * Stock ZTE agents leave bytes 6..9 all-zero when
+						 * media-specific info is unpopulated; do not turn
+						 * bw_code=0 with no valid primary channel into 20MHz.
+						 */
+						if (bw_code == 0U) {
+							if (det_ch > 0U)
+								det_bw = 20U;
+						} else if (bw_code == 1U) {
+							det_bw = 40U;
+						} else if (bw_code == 2U) {
+							det_bw = 80U;
+						} else if (bw_code == 3U || bw_code == 4U) {
+							det_bw = 160U;
+						} else if (bw_code >= 5U) {
+							det_bw = 320U;
+						}
+						if (det_ch == 0U && raw_ch == 0U &&
+						    det_bw >= 80U && det_conf == 0U) {
 							det_band = 1U;
 							det_conf = 1U;
 						}
@@ -2268,9 +2304,16 @@ zmesh_err_t zmesh_1905_build_client_steer(uint8_t *buf, size_t cap, size_t *out_
 	steer[11] = 1U;
 	memcpy(steer + 12, req->sta_mac, 6U);
 	steer[18] = 1U;
-	memcpy(steer + 19, req->dst_bssid, 6U);
-	steer[25] = op_class;
-	steer[26] = ch;
+	if (req->wildcard_target) {
+		/* WFA Multi-AP R2 §17.2.29: wildcard target lets agent/STA pick strongest peer */
+		memset(steer + 19, 0xFF, 6U);
+		steer[25] = 0U;
+		steer[26] = 0U;
+	} else {
+		memcpy(steer + 19, req->dst_bssid, 6U);
+		steer[25] = op_class;
+		steer[26] = ch;
+	}
 
 	zmesh_cmdu_init(&w, buf, cap, ZMESH_CMDU_CLIENT_STEER_REQ, mid,
 			ZMESH_1905_FLAG_LAST_FRAG);
@@ -3377,7 +3420,7 @@ size_t zmesh_build_11k_nr_body(const uint8_t bssid[6], uint8_t band, uint8_t ch,
 	size_t len = with_pref ? 16U : 13U;
 	size_t i;
 
-	if (!bssid || ch == 0U)
+	if (!bssid || !zmesh_is_valid_primary_channel(band, ch))
 		return 0U;
 
 	/*

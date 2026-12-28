@@ -42,7 +42,7 @@ Rebased for the G100 mt76 patch stack.
  static void
  mt7996_mcu_set_sta_he_mcs(struct ieee80211_link_sta *link_sta,
  			  struct mt7996_vif_link *link,
-@@ -1352,7 +1363,7 @@
+@@ -1341,7 +1352,7 @@
  	struct bss_info_uni_he *he;
  	struct tlv *tlv;
  
@@ -51,7 +51,7 @@ Rebased for the G100 mt76 patch stack.
  	if (!cap)
  		return;
  
-@@ -2297,7 +2308,7 @@
+@@ -2286,7 +2297,7 @@
  	const struct ieee80211_sta_he_cap *vc;
  	u8 snd_dim, sts;
  

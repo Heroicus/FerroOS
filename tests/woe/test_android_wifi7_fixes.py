@@ -350,7 +350,11 @@ int main(void)
 	assert(mock_start_calls == 0);
 
 	reset_fixture(&f, true);
-	mt7996_zte_woe_check_tx_ba(&f.dev, &f.sec_wcid, 6);
+	mt7996_zte_woe_check_tx_ba(&f.dev, &f.sec_wcid, 7);
+	assert(mock_start_calls == 1 && mock_last_tid == 7);
+
+	reset_fixture(&f, true);
+	mt7996_zte_woe_check_tx_ba(&f.dev, &f.sec_wcid, 8);
 	assert(mock_start_calls == 0);
 
 	/* 6. Non-MLO single-link HT/HE peer unaffected */

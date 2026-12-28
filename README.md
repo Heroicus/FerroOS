@@ -1,139 +1,108 @@
-# FerroOS v6.1.2 — 纯 Rust 多平台光猫与万兆硬路由操作系统
+# FerroOS 6.1.3 · 铁核旗舰版
 
-<p align="center">
-  <strong>Zero-LuCI · Pure-Rust Control Plane · Glacier Blue Shadcn UI · 5 大 SoC 家族 / 19 款设备</strong><br/>
-  基于 OpenWrt 25.12.x（Linux 6.12 / 7.3 LTS）深度重构：零依赖 Rust 控制面 <code>zte-core</code>（<code>ferro-apid</code> / <code>zte-ota</code> / <code>ferro-migrate</code> / <code>ferro-ipsec</code>）+ 158 KiB 首屏 Glacier Blue Web 控制台 + 全链路 8 域原子事务回滚。
-</p>
+[![稳定版 6.1.3](https://img.shields.io/badge/FerroOS-6.1.3-0759c7)][release] ![稳定通道序号 613](https://img.shields.io/badge/OTA-613-087d72) [![Linux 7.3.10](https://img.shields.io/badge/Linux-7.3.10-273b52)][kmods] [![OpenWrt 25.12](https://img.shields.io/badge/OpenWrt-25.12-007da5)](https://openwrt.org/) [![GPL-2.0-only](https://img.shields.io/badge/license-GPL--2.0--only-536175)](COPYING)
 
-<p align="center">
-  <a href="https://heroicus.github.io/FerroOS/demo/"><strong>⚡ 1 秒免刷机在线试玩（/demo/ 沙盒）</strong></a> · 
-  <a href="https://heroicus.github.io/FerroOS/"><strong>🌐 多平台官网与 19 机型下载矩阵</strong></a> · 
-  <a href="https://github.com/Heroicus/FerroOS/releases"><strong>📦 分类固件 Release</strong></a>
-</p>
+面向中兴 ZTE ZXEN **G100S-17N3、G100P-17N3、G100P-17N6** 的开源全栈 **C + Rust** 10G 光猫路由系统，把光纤接入、Wi-Fi 7、FTTR 和硬件转发放进同一个 Web 工作台。
 
----
+**[下载固件][release]** · [SHA-256 校验][sums] · [安装与迁移](docs/INSTALL_GUIDE_ZH.md) · [256M 专页](docs/G100P_256M_PORT_ZH.md) · [常见问题](docs/FAQ_TROUBLESHOOTING_ZH.md) · [历次发布](https://github.com/Heroicus/ZWRT-G100S-17N3/releases)
 
-## 核心亮点与四大旗舰超能力
+> **已有 FerroOS？** 优先在「系统设置 → 常规与固件」检查更新。**仍在原厂系统？** 先看下方机型表和迁移指南，不要把日常升级包写进原厂分区。
 
-| 能力 | 技术实现 | 核心价值 |
-| --- | --- | --- |
-| **Glacier Blue Shadcn 控制台 + 16 件定制工业 SVG** | 零第三方框架 ES2022 + 16 件纯矢量定制 SVG（158 KiB gzip 首屏），按 `BoardCapabilities` 动态门控光口 / FTTR / 无线 / 动态端口背板 | 彻底移除 LuCI，支持多平台自适应 UI；`G100S-17N3` 8 口阳极铝背板零回归 |
-| **Ferro MCP（AI 运维协议）** | [`tools/ferro-mcp/`](tools/ferro-mcp/README.md) — 零依赖 Node.js 22 Stdio MCP Server（10 工具 + 6 资源），直连 Claude Desktop / Cursor / Windsurf / OpenClaw | 默认严格只读 + 全链路凭证脱敏（SN/LOID/PSK/Token 零回显）；仅显式 `FERRO_ALLOW_WRITE=1` 才放行受控写操作 |
-| **Ferro Doctor（一键全链路体检）** | `GET/POST /api/ops/doctor` + `POST /api/ops/doctor/fix`（[`doctor.rs`](package/zte/zte-rs/crates/ferro-apid/src/domains_ops/doctor.rs)） | 3 秒 6 维全链路硬件/光路/WAN/DNS/IPsec/NPU 体检评分（0–100）+ 一键自动修复 ESP-50 黑洞等故障 |
-| **Ferro Vault（跨硬件加密迁移）** | `POST /api/system/vault/{export,preview,import}`（[`ferro_vault.rs`](package/zte/zte-rs/crates/ferro-apid/src/ferro_vault.rs)） | 零外部依赖纯 Rust ChaCha20 + PBKDF2-HMAC-SHA256 (100k) + Encrypt-then-MAC HMAC-SHA256 加密配置包，支持 `G100S → F7015TV3 / G7715V5 / BPI-R4 / NanoPi / x86_64` 跨平台无痛迁徙，自动剥离硬件 MAC/PCIe 路径并接入 90s 原子事务回滚 |
-| **ARM64 GICv3 双核硬中断隔离 + Post-DFS 802.11v BTM** | `zte-lowlat` 实测分离 CPU0/CPU1 中断亲和（`mt76-tx*` 绑定 CPU1）+ 5G DFS 恢复后自动发送 IEEE 802.11v BTM 引导滞留 2.4G MLO 终端回归 5G/MLO | 高负载压测零抢核抖动，DFS 切换后无线终端自动满速回切 |
-| **硬件加速 & IPsec UDP-4500 故障自愈** | ZX279133 NPU/ZCAM/BTTL SEC · MTK Filogic PPE/WED/ARMv8-CE · RTL9617C PE/WFO · x86_64 AES-NI + `nf_flowtable` | IPsec Gateway 默认开启 UDP-4500 NAT-T (`encap=1`)，支持黑洞检测 fail-open 自动切回直连，永不断网 |
-| **多层防砖体系（Anti-Brick）** | `zte-ota` 严格绑定 `board_id` + `compat_version` + `FlashTopology` + 48 MiB RAM 余量守卫 + 90s 网络失联自动回滚 | 严禁跨板刷写、严禁在常规 OTA 刷入 `transit/recovery/factory/initramfs`，保护原厂 Bootloader/Factory 分区 |
+## 6.1.3 核心亮点
 
----
+| 功能 | 本版变化 | 在哪里查看 |
+| :-- | :-- | :-- |
+| **Wi-Fi 7 硬件卸载与 MLO** | `woe_ddr` 扩容至 48 MiB（Band0 7168 / Band1 16384 Token）并启用 MT7993 原生 HW RRO 3.1 硬件重排与 L1 SER 恢复；修复 Wi-Fi 7 MLO 关联阻塞与高负载游戏抖动。 | 网络总览、无线与 Wi-Fi 7 |
+| **开机 Wi-Fi 联网门禁** | 冷启动阶段暂缓广播 Wi-Fi，待全部系统服务就绪且路由 WAN 连通后自动释放；离线或旁路由场景按超时与安全兜底放行，避免终端连上无网热区。 | 系统设置、无线日志 |
+| **网络总览分核主频** | CPU 圆环下方直接展示每个核心的实时占用率与运行主频，免点击弹窗即可查看双核/多核调度与调频状态。 | 网络总览 |
+| **FTTR 32 从猫与漫游互通** | FTTR 在线管理容量扩容至 32 台从猫；优化 ZMesh 与 `usteer` 跨厂漫游参数，合入上游 ZWRT 光口与 EPON 兼容性更新。 | 光猫与 FTTR、无线漫游 |
+| **NPU、直连旁路与环形工作台** | 延续 ZCAM 流表、BTTL IPsec 硬件加速、TPROXY 直连硬件旁路、DNS 极速缓存与液态玻璃环形工作台。 | 流控与加速、安全与代理 |
 
-## 硬件支持矩阵（5 大 SoC 家族 · 19 款设备）
+在 **512 MiB** 机型上，约 **107 MiB** 由 NPU 与 48 MiB WOE 硬件引擎独占，Linux 可见约 **373 MiB**，其余为内核等系统开销。可用内存是可见内存的一部分，随负载变化。各机型按实际检测值显示。
 
-> **诚实成熟度分级说明**：
-> - **🟢 真机实测正式版**：已完成真机多轮完整刷机、压力测试、OTA 升级与 90s 回滚验收，可直接用于主力生产环境。
-> - **🧪 社区编译尝鲜版（欢迎实机反馈）**：已完成完整多平台 HAL 适配、防砖分区守卫、独立 defconfig 与主机单元测试验证，等待更多社区真机实测回报并持续完善。
+### NPU：从策略分流到显式流表
 
-### 1. 中兴 `ZX279133` 旗舰 10G 光猫家族（5 款）
+| 层级 | 接口 | 工作方式 |
+| :-- | :-- | :-- |
+| L1 · 策略 | TPROXY / `fw4` | `DIRECT` 流量通过 `0x0200` 标记进入 ZCAM 硬件旁路；`flow_offloading_xfrm` 可选，默认关闭。 |
+| L2 · 隧道 | TUN / XDP | 挂载 XDP 程序时保留软件回退路径，避免硬件旁路跳过程序处理。 |
+| L3 · 流表 | `/dev/zx279133-ctl` | 通过 `0x0f FLOW_OP` 或 `npu-qos flow` 管理双向流、句柄和租期。 |
 
-| 型号 | 成熟度 | SoC / 内存 / 闪存 | 端口 & 无线 | 硬件加速 | Defconfig |
-| --- | --- | --- | --- | --- | --- |
-| **中兴 ZXEN G100S-17N3** | **🟢 真机实测正式版** | ZX279133 (2×A53@1.2G) · 512M · 512M/1G/2G NAND | 10G PON + FTTR + 2.5G SFP光电复用 + 4×1G + USB 3.0 · MT7993 Wi-Fi 7 BE7200 (MLO/MRU/WOE) | ZTE NPU + ZCAM + WOE + BTTL SEC | [`g100s-17n3-istoreos-25.12.defconfig`](configs/g100s-17n3-istoreos-25.12.defconfig) |
-| **中兴 ZXEN G100P-17N6** | **🟢 真机实测正式版** | ZX279133 (2×A53@1.2G) · 512M · 512M+ NAND | 对称 10G PON + FTTR + 2.5G SFP光电复用 + 4×1G · MT7993 Wi-Fi 7 BE7200 | ZTE NPU + ZCAM + WOE + BTTL SEC | [`g100p-17n6-istoreos-25.12.defconfig`](configs/g100p-17n6-istoreos-25.12.defconfig) |
-| **中兴 ZXEN G100P-17N3 (256M)** | **🟢 真机实测正式版** | ZX279133 (2×A53@1.2G) · 512M · 256M NAND | 10G PON + FTTR + 2.5G + 4×1G · MT7993 Wi-Fi 7 BE7200（含合扬 HYF2GQ4U 只读防砖保护） | ZTE NPU + ZCAM + WOE + BTTL SEC | [`g100p-17n3-256m-istoreos-25.12.defconfig`](configs/g100p-17n3-256m-istoreos-25.12.defconfig) |
-| **中兴 ZXHN G7715V5** | **🧪 社区编译尝鲜版** | ZX279133 (2×A53@1.2G) · 512M · 256M NAND | 10G PON + FTTR + 1×2.5G + 3×1G · 高通 QCN9224 Wi-Fi 7 BE5000 (`ath12k` + MLO) | ZTE NPU + ZCAM + BTTL SEC | [`ferroos-g7715v5.defconfig`](configs/ferroos-g7715v5.defconfig) |
-| **中兴 ZXHN F7015TV3** | **🧪 社区编译尝鲜版** | ZX279133 (2×A53@1.2G) · 512M · 256M NAND | 10G PON + 1×2.5G + 3×1G（纯有线、无 Wi-Fi/无 FTTR/无 USB） | ZTE NPU + ZCAM + BTTL SEC | [`ferroos-f7015tv3.defconfig`](configs/ferroos-f7015tv3.defconfig) |
+## 选对镜像
 
-### 2. 中兴 `ZX279132` 四核光猫家族（2 款）
+先核对铭牌和系统报告的板型，再看闪存型号。**17N3 与 17N6 不可互刷**，即使容量和兼容版本相同。下表中的容量指闪存，不是运行内存。
 
-| 型号 | 成熟度 | SoC / 内存 / 闪存 | 端口 & 无线 | 硬件加速 | Defconfig |
-| --- | --- | --- | --- | --- | --- |
-| **中兴 ZXHN G7615A (HW V1.5)** | **🧪 社区编译尝鲜版** | ZX279132 (4×A53@1.1G) · 512M · 256M 双 UBI (`prod-single-104`) | 10G PON + 1×2.5G + 3×1G · MT7916 Wi-Fi 6 AX3000 (`mt7915e`) | ZX279132 NPU + BTTL SEC | [`ferroos-g7615-132.defconfig`](configs/ferroos-g7615-132.defconfig) |
-| **中兴 ZXHN G7615 (联通/电信版)** | **🧪 社区编译尝鲜版** | ZX279132 (4×A53@1.1G) · 512M · 256M 双 UBI (`prod-single-104`) | 10G PON + 1×2.5G + 3×1G · MT7916 Wi-Fi 6 AX3000（严格拦截 CMCC/HX5-FM1Pro 变砖版） | ZX279132 NPU + BTTL SEC | [`ferroos-g7615-132.defconfig`](configs/ferroos-g7615-132.defconfig) |
+| 机型与系统标识 | 日常升级 | 首次迁移与恢复 |
+| :-- | :-- | :-- |
+| **G100S-17N3**（512 MiB）及已统一布局的 **G100P-17N3**（256 MiB）<br>`zte,g100s-17n3` · 兼容 2.0 | [17N3 固件 .bin][n3-bin] · [软件清单][n3-pkgs] | [17N3 内存启动 .itb][n3-ram] · [512M 指南](docs/INSTALL_GUIDE_ZH.md) · [256M 指南](docs/G100P_256M_PORT_ZH.md) |
+| **G100P-17N6**（512 MiB）<br>`zte,g100p-17n6` · 兼容 2.0 | [17N6 固件 .bin][n6-bin] · [软件清单][n6-pkgs] | [17N6 内存启动 .itb][n6-ram] · [17N6 指南](docs/INSTALL_GUIDE_ZH.md#n6-transit) |
+| **旧布局 G100P-17N3**（256 MiB）<br>`zte,g100p-17n3-256m` · 兼容 1.0 | 仅用于旧布局过渡：[256M OTA 桥接包][bridge]，优先让 OTA 自动匹配 | 不用于原厂迁移；过渡后按系统报告的统一 17N3 板型升级。 |
 
-### 3. Realtek 螃蟹 `RTL9617C / RTL9607DM` Taurus 家族（4 款 · 免拆机 U-Boot `fitblk`）
+> [!WARNING]
+> **256M 先确认闪存。** Winbond W25N02GV（`ef,aa,22`）按专用指南操作。禾扬 HYF2GQ4UTACAE（`01,25,01,25`）仍受只读保护，仅限备份与临时内存启动。不要擦写闪存、保存启动环境或使用桥接包。型号不明时先停止迁移。
 
-> 所有 Taurus 机型均遵循 OpenWrt `fitblk` 单 UBI 架构，严格执行 `.itb < 48 MiB` 与未压缩内核 `Image < 16 MiB` 双红线，使用 `rtl9617c-uboot` 内置 1GE Web Failsafe 救砖。
+### 从原厂迁移
 
-| 型号 | 成熟度 | SoC / 内存 / 闪存 | 端口 & 无线 | 硬件加速 | Defconfig / 脚本 |
-| --- | --- | --- | --- | --- | --- |
-| **天邑 TYFZA1 2.5G (FPGA/ASIC)** | **🧪 社区编译尝鲜版** | RTL9617C (4×A55@1.2G + 2×MIPS PE) · 512M · 256M NAND | 10G PON + 2.5G FTTR + 1×2.5G + 3×1G · RTL8852CE+8192XBE Wi-Fi 6 (`rtw89`+WFO) | RTL9617C PE + WFO + ARMv8-CE | [`ferroos-tyfza1.defconfig`](configs/ferroos-tyfza1.defconfig) |
-| **友华 PT1500-H10 / H01 (纯有线)** | **🧪 社区编译尝鲜版** | RTL9617C (4×A55@1.2G + 2×MIPS PE) · 512M · 256M NAND | 10G PON + 1×2.5G + 3×1G（纯有线、无 Wi-Fi，PE0/PE1 双空闲转发） | RTL9617C PE + ARMv8-CE | [`ferroos-pt1500.defconfig`](configs/ferroos-pt1500.defconfig) |
-| **友华 PT1570-H10 / R10** | **🧪 社区编译尝鲜版** | RTL9617C (4×A55@1.2G + 2×MIPS PE) · 512M · 256M NAND | 10G PON + 1×2.5G+3×1G (或 4×1G) + USB 3.0 · Wi-Fi 6 (`rtw89`+WFO) | RTL9617C PE + WFO + ARMv8-CE | [`ferroos-pt1570.defconfig`](configs/ferroos-pt1570.defconfig) |
-| **天邑 TYFCA1 2.5G (GPON/EPON)** | **🧪 社区编译尝鲜版** | RTL9607DM (4×A55@1.05G + PE) · 512M · 256M NAND | GPON/EPON + 1×2.5G + 1×1G · Wi-Fi 6 (`rtw89`+WFO) | RTL9607DM PE + WFO + ARMv8-CE | [`ferroos-tyfca1.defconfig`](configs/ferroos-tyfca1.defconfig) |
+1. 按对应指南备份原厂分区和配置，确认串口恢复与有线管理可用。指南中保留了历史文件名，下载以本版机型表为准。
+2. 从**同一次发布**取得对应的 `.bin`、`-transit.itb`、迁移工具和校验清单。17N3 的 512M、256M 分别使用 `g100s-migrate-464m.sh`、`g100p-migrate-256m.sh`；17N6 使用 `g100p-17n6-migrate.sh` 和配套 Python 工具。
+3. 在电脑上核对 [SHA-256][sums]，用相应脚本的 `--check --dir <发布文件目录>` 离线检查。**过渡 .itb 只用于内存启动，不能上传到升级页面。** 分区或板型检查未通过时不要强刷。
 
-### 4. MediaTek Filogic 880 / 860 / 830 万兆 & Wi-Fi 7 硬路由家族（5 款）
+全新安装后，17N3 默认访问 `http://192.168.100.1/`，17N6 默认访问 `http://192.168.1.1/`。保留配置升级沿用原管理地址，根路径自动进入 `/ferro/`。
 
-| 型号 | 成熟度 | SoC / 内存 / 存储 | 端口 & 无线 | 硬件加速 | Defconfig / 脚本 |
-| --- | --- | --- | --- | --- | --- |
-| **Banana Pi BPI-R4 / R4 PoE** | **🧪 社区编译尝鲜版** | MT7988A Filogic 880 (4×A73@1.8G) · 4G/8G · SD/eMMC/NAND | 双 10G SFP+ + 4×1G (PoE 版 1×2.5G) · MT7996A BE19000 Wi-Fi 7 (`mt7996e`+MLO) | MTK PPE + WED + ARMv8-CE | [`ferroos-bpi-r4.defconfig`](configs/ferroos-bpi-r4.defconfig) |
-| **ASUS ZenWiFi BT8 (原厂 / U-Boot mod)** | **🧪 社区编译尝鲜版** | MT7988D Filogic 880 (3×A73@1.8G) · 1G · 128M SPI-NAND | 2×2.5G + 2×1G · MT7996 BE14000 三频 Wi-Fi 7 (`mt7996e`+MLO) | MTK PPE + WED + ARMv8-CE | [`ferroos-zenwifi-bt8.defconfig`](configs/ferroos-zenwifi-bt8.defconfig) |
-| **GL.iNet GL-MT3600BE (Slate 7)** | **🧪 社区编译尝鲜版** | MT7987A Filogic 860 (4×A53@2.0G) · 512M · 512M SPI-NAND | 双 2.5G (`eth0`/`eth1`) · MT7990 BE3600 双频 Wi-Fi 7 (`mt7996e`+MLO) | MTK PPE + WED + ARMv8-CE | [`ferroos-gl-mt3600be.defconfig`](configs/ferroos-gl-mt3600be.defconfig) |
-| **GL.iNet GL-MT6000 (Flint 2)** | **🧪 社区编译尝鲜版** | MT7986A Filogic 830 (4×A53@2.0G) · 1G · 8G eMMC GPT | 2×2.5G + 4×1G · AX6000 Wi-Fi 6 (`mt7915e`) | MTK PPE + WED + ARMv8-CE | [`ferroos-gl-mt6000.defconfig`](configs/ferroos-gl-mt6000.defconfig) |
-| **Redmi AX6000 (OpenWrt U-Boot Mod)** | **🧪 社区编译尝鲜版** | MT7986A Filogic 830 (4×A53@2.0G) · 512M · 128M SPI-NAND FIT | 4×1G · AX6000 Wi-Fi 6 (`mt7915e`，仅支持 U-Boot Mod 单 `ubi` 分区) | MTK PPE + WED + ARMv8-CE | [`ferroos-redmi-ax6000.defconfig`](configs/ferroos-redmi-ax6000.defconfig) |
+### 在线升级与软件源
 
-### 5. Rockchip ARM64 & Universal `x86_64` 软路由家族（3 款）
+1. 先导出配置，单独备份自装应用数据，确认供电稳定。
+2. 在「系统设置 → 常规与固件」检查更新，核对目标版本、板型及保留配置选项，再下载升级。重启后检查版本、网络、无线和应用状态。
+3. 本版稳定通道为 **`6.1.3` / `seq=613`**。客户端检查[更新清单][ota]、[清单签名][ota-sig]、镜像签名与防降级序号。离线升级只上传对应板型的 `.bin`。
+4. 安装内核模块时使用[本版签名软件源][kmods]。内核版本相同也要核对构建 ABI，勿混装其他版本的模块或强行忽略依赖。
 
-| 型号 | 成熟度 | SoC / 架构 / 存储 | 端口 & 特性 | 硬件加速 | Defconfig / 脚本 |
-| --- | --- | --- | --- | --- | --- |
-| **友善 NanoPi R6S / R6C** | **🧪 社区编译尝鲜版** | RK3588S (4×A76@2.4G + 4×A55@1.8G) · 8G · 32G eMMC / SD | R6S: 2×2.5G + 1×1G / R6C: 1×2.5G + 1×1G + NVMe（支持热插拔 USB Wi-Fi） | Linux `nf_flowtable` + ARMv8-CE | [`ferroos-nanopi-r6s.defconfig`](configs/ferroos-nanopi-r6s.defconfig) |
-| **友善 NanoPi R5S** | **🧪 社区编译尝鲜版** | RK3568 (4×A55@2.0G) · 4G · 16G/32G eMMC / SD | 2×2.5G + 1×1G + M.2 NVMe（无风扇金属机身） | Linux `nf_flowtable` + ARMv8-CE | [`ferroos-nanopi-r5s.defconfig`](configs/ferroos-nanopi-r5s.defconfig) |
-| **Universal `x86_64` (N100/N150/PVE/QEMU)** | **🧪 社区编译尝鲜版** | Intel/AMD `x86_64` · UEFI GPT + Legacy BIOS Combined SquashFS | 动态发现全部物理 NIC（i225/i226/r8125/r8169/virtio/vmxnet3）+ 12B `epoll_event` ABI 修复 | Linux `nf_flowtable` + AES-NI | [`ferroos-x86-64.defconfig`](configs/ferroos-x86-64.defconfig) |
+### 常用命令
 
-完整参数、刷机拓扑、分区防砖约束与恢复指南请参阅 **[`docs/SUPPORTED_DEVICES.md`](docs/SUPPORTED_DEVICES.md)**。
-
----
-
-## 快速构建与本地测试
-
-### 1. Rust 控制面离线自检（零外部 crates.io 依赖）
-
-```bash
-RUSTFLAGS="-D warnings" cargo test --manifest-path package/zte/zte-rs/Cargo.toml --workspace --offline --locked
+```sh
+cat /tmp/sysinfo/board_name
+cat /etc/zwrt_version /etc/zwrt_sequence /etc/zwrt_build
+zte-ota status
+zte-ota check --force
+npu-qos flow --help
 ```
 
-### 2. Web 控制台构建与 6/6 发布门禁
+命令行升级时，确认清单匹配并已备份后执行 `zte-ota download`，再用 `zte-ota verify` 验证；最后执行 `zte-ota apply --keep-config` 会刷写并重启。
 
-```bash
-node package/zte/ferro-web/scripts/build.mjs
-python3 -B tools/g100s-17n3/verify-ferro40-gates.py --require-dist
-node --test tests/ferroos/test_ferro_web.mjs
-node --test tools/ferro-mcp/test_ferro_mcp.mjs
-python3 -B -m unittest discover -s tools/multi-board -p 'test_*.py' -v
-```
+## 安全与支持
 
-### 3. 各平台镜像编译脚本
+- 社区独立维护，免费提供；与中兴通讯、中兴微电子及运营商无隶属或合作关系。请勿商业预刷、打包售卖或收费代刷。
+- 仅在自有或获授权的设备上操作。管理页面限可信网络访问，首次使用请设置独立的管理凭据。反馈时仅提供脱敏日志，勿公开设备标识、认证信息、备份或原始抓包。
+- 本项目聚焦光接入、路由和无线功能，不支持模拟电话口（FXS / VoIP / RJ11）。技术交流 QQ 群：`828206147`。
 
-```bash
-# MediaTek Filogic (BPI-R4 / GL-MT6000 / Redmi AX6000 / ZenWiFi BT8 / GL-MT3600BE)
-bash tools/multi-board/build-bpi-r4.sh
-bash tools/multi-board/build-filogic.sh gl-mt6000
-bash tools/multi-board/build-filogic.sh redmi-ax6000
+## 开源源码核心目录与文档索引
 
-# Realtek Taurus (RTL9617C / RTL9607DM: TYFZA1 / PT1500 / PT1570 / TYFCA1)
-bash tools/multi-board/build-taurus.sh tyfza1
+| 主题 | 源码与文档 |
+| --- | --- |
+| 新手与排障 | **[常见问题与排障速查](docs/FAQ_TROUBLESHOOTING_ZH.md)** · [512M 安装与升级指南](docs/INSTALL_GUIDE_ZH.md) · [256M 移植指南](docs/G100P_256M_PORT_ZH.md) · **[内置硬件加速 IPsec 网关教程](docs/IPSEC_SEC_OFFLOAD_GUIDE_ZH.md)** |
+| 平台与硬件 | [设备树与内核](target/linux/zte/) · [多平台支持矩阵](docs/SUPPORTED_DEVICES.md) · [天邑 TYFZA1 适配](docs/boards/tyfza1.md) · [硬件档案](docs/HARDWARE_ROADMAP_ZH.md) · [01 NPU、流控与调频](docs/architecture/01-zx279133-npu-sqm-cpufreq.md) · [IPsec SEC 硬件加速指南](docs/IPSEC_SEC_OFFLOAD_GUIDE_ZH.md) |
+| 无线与漫游 | [mt76 驱动](package/kernel/mt76/) · [Wi-Fi 7 开关](docs/WIFI7_SWITCHES_ZH.md) · [MLO 与 Mesh](docs/WIFI7_MLO_MESH_GUIDE_ZH.md) · [无线实测](docs/G100_WIFI_VALIDATION_ZH.md) · [02 无线卸载](docs/architecture/02-mt7993-woe-ps-and-wifi7-mlo.md) · [04 FTTR 漫游](docs/architecture/04-fttr-roaming.md) |
+| 光口与控制面 | [Rust 核心 (`ferro-apid` / `zte-core`)](package/zte/zte-rs/) · [原生前端 (`ferro-web`)](package/zte/ferro-web/) · [光猫功能验证](docs/PON_VALIDATION_ZH.md) · [03 Mini-OLT 与 10G-EPON](docs/architecture/03-zx279201-miniolt-and-10gepon.md) · [05 历史 LuCI 入口](docs/architecture/05-luci-single-entry-and-quickstart-card.md) · [09 多拨与页面审计](docs/architecture/09-multidial-and-ui-audit-zh.md) · [10 FTTR 发布报告](docs/architecture/10-fttr-zx279201-gm232-release-zh.md) · [11 上行 BWmap 授权](docs/architecture/11-upstream-bwmap-grant-and-rc-verification-zh.md) · [12 历史前端/rpcd Review](docs/architecture/12-frontend-rpcd-release-review-zh.md) |
+| 升级与架构 | [07 OTA 接口](docs/architecture/07-zte-ota-api.md) · [08 升级、签名与遥测](docs/architecture/08-upgrade-and-telemetry-contracts.md) · [升级保留用户插件](docs/architecture/15-user-packages-preserve-zh.md) · [补丁与软件包索引](docs/architecture/PATCH-INDEX.md) |
+| 开发与验证 | [构建与迁移工具](tools/g100s-17n3/) · [自动化测试](tests/) · [3.1.0 独立审计报告](docs/architecture/13-3.1.0-audit-zh.md) · [社区技术文章](docs/COMMUNITY-POST.md) |
 
-# Rockchip ARM64 (NanoPi R6S / R6C / R5S)
-bash tools/multi-board/build-rockchip.sh nanopi-r6s
+<details>
+<summary>历史发版 Runbook 归档（v3.1.0 – v3.1.10）</summary>
 
-# Universal x86_64 (UEFI + Combined SquashFS)
-bash tools/multi-board/build-x86-64.sh
+- [FerroOS 3.1.10](docs/RELEASE_3.1.10_RUNBOOK_ZH.md) · [3.1.9](docs/RELEASE_3.1.9_RUNBOOK_ZH.md) · [3.1.8](docs/RELEASE_3.1.8_RUNBOOK_ZH.md) · [3.1.7](docs/RELEASE_3.1.7_RUNBOOK_ZH.md) · [3.1.6](docs/RELEASE_3.1.6_RUNBOOK_ZH.md) · [3.1.5](docs/RELEASE_3.1.5_RUNBOOK_ZH.md) · [3.1.4](docs/RELEASE_3.1.4_RUNBOOK_ZH.md) · [3.1.3](docs/RELEASE_3.1.3_RUNBOOK_ZH.md) · [3.1.2](docs/RELEASE_3.1.2_RUNBOOK_ZH.md) · [3.1.1](docs/RELEASE_3.1.1_RUNBOOK_ZH.md) · [3.1.0](docs/RELEASE_3.1.0_RUNBOOK_ZH.md)
 
-# 一键多平台 GCP/CI 编排（含 SHA256SUMS + 多板 OTA manifest）
-bash tools/multi-board/run-gcp-multi.sh --help
-```
+</details>
 
----
+项目基于 [OpenWrt](https://openwrt.org/)、[iStoreOS](https://github.com/istoreos/istoreos) 和 [ZWRT](https://github.com/fxfall/ZWRT)。感谢 [Allen-1002](https://github.com/Allen-1002)、[mayipashu](https://github.com/mayipashu)、[568379030](https://github.com/568379030) 等社区贡献者对平台、FTTR、物理 WAN 与 Wi-Fi 转发的贡献。项目按 [GPL-2.0-only](COPYING) 发布，各组件遵循各自许可。
 
-## 仓库目录导览
-
-- `package/zte/zte-rs/` — 纯 Rust 多合一控制面工作空间（`ferro-apid`, `zte-ota`, `ferro-migrate`, `ferro-ipsec`, `zte-hal`, `zte-npu-ctl`, `zte-sqm-ctl`, `zte-pon-core`, `zte-core-bin`）
-- `package/zte/ferro-web/` — Glacier Blue Shadcn UI 源码与零依赖 ES2022 构建脚本
-- `configs/` — 全 19 款设备的独立 OpenWrt 25.12 defconfig（全部强制 Zero-LuCI）
-- `tools/ferro-mcp/` — Ferro MCP AI 运维桥接器（零依赖 Node.js Stdio MCP Server）
-- `tools/multi-board/` — 跨平台构建脚本、统一 OTA manifest 生成器与测试套件
-- `.github/workflows/` — `ci-quality.yml`（含秘钥/SN/LOID/真实 MAC 零泄露扫描器）与 `build-matrix.yml`
-- `CONTRIBUTING.md` — 新增板型适配规范与 PR 提交检查清单
-
-## 开源许可
-
-本仓库中 FerroOS 控制面、前端与脚本组件遵循 **GPL-2.0-only** 协议（详见各源文件 SPDX 头），与上游 OpenWrt 保持兼容。
+[release]: https://github.com/Heroicus/ZWRT-G100S-17N3/releases/tag/v6.1.3
+[sums]: https://github.com/Heroicus/ZWRT-G100S-17N3/releases/download/v6.1.3/SHA256SUMS.txt
+[bridge]: https://github.com/Heroicus/ZWRT-G100S-17N3/releases/download/v6.1.3/FerroOS-G100-17N3-6.1.3-256M-ota-bridge.bin
+[n3-bin]: https://github.com/Heroicus/ZWRT-G100S-17N3/releases/download/v6.1.3/FerroOS-G100-17N3-6.1.3.bin
+[n3-ram]: https://github.com/Heroicus/ZWRT-G100S-17N3/releases/download/v6.1.3/FerroOS-G100-17N3-6.1.3-transit.itb
+[n3-pkgs]: https://github.com/Heroicus/ZWRT-G100S-17N3/releases/download/v6.1.3/FerroOS-G100-17N3-6.1.3.manifest
+[n6-ram]: https://github.com/Heroicus/ZWRT-G100S-17N3/releases/download/v6.1.3/FerroOS-G100-17N6-6.1.3-transit.itb
+[n6-bin]: https://github.com/Heroicus/ZWRT-G100S-17N3/releases/download/v6.1.3/FerroOS-G100-17N6-6.1.3.bin
+[n6-pkgs]: https://github.com/Heroicus/ZWRT-G100S-17N3/releases/download/v6.1.3/FerroOS-G100-17N6-6.1.3.manifest
+[kmods]: https://heroicus.github.io/ZWRT-G100S-17N3/kmods/v6.1.3/packages.adb
+[ota]: https://heroicus.github.io/ZWRT-G100S-17N3/ota/latest.json
+[ota-sig]: https://heroicus.github.io/ZWRT-G100S-17N3/ota/latest.json.sig

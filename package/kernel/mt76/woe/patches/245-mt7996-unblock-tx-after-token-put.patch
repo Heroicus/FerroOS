@@ -9,7 +9,7 @@ an SER that hit a full pool.
 
 --- a/mt7996/mac.c
 +++ b/mt7996/mac.c
-@@ -2873,6 +2873,8 @@
+@@ -2872,6 +2872,8 @@
  		mt7996_txwi_free(dev, txwi, NULL, NULL, NULL);
  		dev->mt76.token_count--;
  	}

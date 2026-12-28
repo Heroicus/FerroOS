@@ -935,7 +935,7 @@ static void test_m4_r3_r4_backoff_hysteresis_and_killswitch(void)
 					st->roam.cand_pool[ci].est_sta_rssi_dbm = -68;
 			}
 			pcnt = zmeshd_roam_arbitrate(&st->roam, st->roam.cand_pool, ccnt,
-						     true, true, -76, -72, 8, false, ts,
+						     true, true, -76, -72, 8, 45U, false, ts,
 						     st->roam.plan_scratch,
 						     ZMESH_ROAM_MAX_PLANS_TICK);
 			assert(pcnt == 0U);
@@ -1066,7 +1066,7 @@ meas_setup(struct zmeshd_roam_engine *eng, struct zmesh_roam_cand_bss c[4],
 static size_t meas_tick(struct zmeshd_roam_engine *eng, const struct zmesh_roam_cand_bss c[4],
 			bool on, uint64_t t)
 {
-	return zmeshd_roam_arbitrate(eng, c, 4U, on, false, -78, -74, 8, false, t,
+	return zmeshd_roam_arbitrate(eng, c, 4U, on, false, -78, -74, 8, 45U, false, t,
 				     eng->plan_scratch, ZMESH_ROAM_MAX_PLANS_TICK);
 }
 
@@ -1186,7 +1186,7 @@ static uint64_t meas_run(struct zmeshd_roam_engine *eng, struct zmesh_roam_cand_
 		c[i].bssid[1] = (uint8_t)(i / 2U + 1U);
 	}
 	for (t = t0; t < t0 + 600000ULL; t += 500ULL) {
-		if (zmeshd_roam_arbitrate(eng, c, i, true, false, -78, -74, 8, false, t,
+		if (zmeshd_roam_arbitrate(eng, c, i, true, false, -78, -74, 8, 45U, false, t,
 					  eng->plan_scratch, ZMESH_ROAM_MAX_PLANS_TICK))
 			return t - t0;
 		if (g_meas.calls == calls)
@@ -1221,10 +1221,10 @@ static void test_beacon_many_channels(struct zmeshd_roam_engine *eng)
 	assert(eng->plan_scratch[0].req.steer_flags == ZMESH_STEER_F_SOFT);
 	/* and the first ones asked in the next round */
 	e = zmeshd_roam_find_sta(eng, g_sta);
-	assert(zmeshd_roam_arbitrate(eng, c, 10U, true, false, -78, -74, 8, false, t,
+	assert(zmeshd_roam_arbitrate(eng, c, 10U, true, false, -78, -74, 8, 45U, false, t,
 				     eng->plan_scratch, ZMESH_ROAM_MAX_PLANS_TICK) == 0U);
 	assert(e->meas_step == 1U && e->meas_ch[0].channel == c[8].channel);
-	assert(zmeshd_roam_arbitrate(eng, c, 10U, true, false, -78, -74, 8, false, t + 1000ULL,
+	assert(zmeshd_roam_arbitrate(eng, c, 10U, true, false, -78, -74, 8, 45U, false, t + 1000ULL,
 				     eng->plan_scratch, ZMESH_ROAM_MAX_PLANS_TICK) == 0U);
 	assert(e->meas_step == 2U && e->meas_ch[1].channel == c[9].channel);
 	printf("[PASS] every channel is asked, only an answered one rules an AP out\n");
@@ -1369,10 +1369,138 @@ static void test_hostapd_lines(void)
 	printf("[PASS] beacon request and reports of hostapd\n");
 }
 
+/*
+ * Issue #56 regression suite:
+ *  - Aggressive threshold (-66 dBm) with hysteresis 8 or 4 is NOT deadlocked by -60 baseline
+ *  - roam_cooldown_sec (15s) governs reject backoff (15s -> 45s -> 225s)
+ *  - Critical-RSSI cliff (<= min(eff_thr - 10, -80)) bypasses reject cooldown after 10s
+ *  - Slave node (slot != 0, unmeasured) escalates to Phase-2 Hard BTM (0xE0) after Soft reject
+ *    at <= -82 dBm for >= HARD_DWELL, prefers controller slot 0 on tie, and encodes WFA wildcard
+ *    FF:FF:FF:FF:FF:FF in 1905.1 TLV 0x9B when multiple unmeasured remote peers exist
+ */
+static void test_issue56_aggressive_slave_steering_and_cliff_bypass(void)
+{
+	static const uint8_t wild_ff[6] = { 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF };
+	struct zmeshd_state *st = zmeshd_state_alloc();
+	const uint8_t ctrl_mac[6]  = { 0x02, 0x56, 0x00, 0x00, 0x00, 0x01 };
+	const uint8_t main_5g[6]   = { 0x02, 0x56, 0x00, 0x00, 0x50, 0x01 };
+	const uint8_t al_sr[6]     = { 0x02, 0x56, 0x00, 0x00, 0x00, 0x02 };
+	const uint8_t bss_sr[6]    = { 0x02, 0x56, 0x00, 0x00, 0x50, 0x02 };
+	const uint8_t al_g7[6]     = { 0x02, 0x56, 0x00, 0x00, 0x00, 0x03 };
+	const uint8_t bss_g7[6]    = { 0x02, 0x56, 0x00, 0x00, 0x50, 0x03 };
+	const uint8_t al_g16[6]    = { 0x02, 0x56, 0x00, 0x00, 0x00, 0x04 };
+	const uint8_t bss_g16[6]   = { 0x02, 0x56, 0x00, 0x00, 0x50, 0x04 };
+	const uint8_t phone[6]     = { 0xAA, 0x56, 0x12, 0x53, 0x00, 0x01 };
+	uint64_t t = 500000ULL;
+	struct zmesh_client_ir cli;
+	const struct captured_l2_pkt *pkt;
+	struct zmesh_cmdu_hdr hdr;
+	struct zmesh_tlv_index tlvs;
+	const struct zmesh_tlv_span *sp;
+
+	assert(st != NULL);
+	zmeshd_ir_register_builtins(&st->ir);
+	memcpy(st->net.local_mac, ctrl_mac, 6U);
+	st->net.l2_active = true;
+	st->roam_cfg.roam_auto_steer = true;
+	st->roam_cfg.roam_rssi_5g = -66;
+	st->roam_cfg.roam_rssi_2g = -72;
+	st->roam_cfg.roam_hysteresis = 8; /* Even default 8 dB must not deadlock at -66 dBm */
+	st->roam_cfg.roam_cooldown_sec = 15U;
+	st->roam.cooldown_sec = 15U;
+	(void)snprintf(st->intent.ssid, sizeof(st->intent.ssid), "Home56");
+
+	/* Slot 0: MAIN controller 5G */
+	st->local_hapd.radios[0].present = true;
+	st->local_hapd.radios[0].bssid_verified = true;
+	st->local_hapd.radios[0].band = 1U;
+	st->local_hapd.radios[0].channel = 36U;
+	st->local_hapd.radios[0].bw_mhz = 80U;
+	memcpy(st->local_hapd.radios[0].bssid, main_5g, 6U);
+	(void)snprintf(st->local_hapd.radios[0].ssid, sizeof(st->local_hapd.radios[0].ssid), "Home56");
+	st->local_hapd.radio_count = 1U;
+
+	/* Slots 1..3: 3 wired stock zte_oem slaves (SR6110, G7615TV2, G1612V5) */
+	{
+		struct zmesh_node_ir *n_sr  = host_find_or_add_node(st, al_sr, "zte_oem");
+		struct zmesh_node_ir *n_g7  = host_find_or_add_node(st, al_g7, "zte_oem");
+		struct zmesh_node_ir *n_g16 = host_find_or_add_node(st, al_g16, "zte_oem");
+		n_sr->online = true;  n_sr->backhaul = ZMESH_LINK_WIRED;
+		add_verified_radio(n_sr, 1U, 44U, bss_sr, "wlan1", "Home56");
+		n_g7->online = true;  n_g7->backhaul = ZMESH_LINK_WIRED;
+		add_verified_radio(n_g7, 1U, 149U, bss_g7, "wlan1", "Home56");
+		n_g16->online = true; n_g16->backhaul = ZMESH_LINK_WIRED;
+		add_verified_radio(n_g16, 1U, 157U, bss_g16, "wlan1", "Home56");
+	}
+
+	/* 1. Client on SR6110 at -66 dBm (exact aggressive threshold): MUST steer (no -60 deadlock!) */
+	memset(&cli, 0, sizeof(cli));
+	memcpy(cli.mac, phone, 6U);
+	memcpy(cli.bssid, bss_sr, 6U);
+	(void)snprintf(cli.conn_type, sizeof(cli.conn_type), "wifi");
+	(void)snprintf(cli.band, sizeof(cli.band), "5G");
+	cli.signal_dbm = -66;
+	cli.tx_mbps = 200U;
+	cli.rx_mbps = 200U;
+	host_report_client(st, al_sr, &cli);
+	(void)zmeshd_roam_observe_sta(&st->roam, al_sr, 0, &cli, -72, -66, t);
+	t += 5000ULL;
+	(void)zmeshd_roam_observe_sta(&st->roam, al_sr, 0, &cli, -72, -66, t);
+	t += 5000ULL;
+	(void)zmeshd_roam_observe_sta(&st->roam, al_sr, 0, &cli, -72, -66, t);
+
+	reset_l2_capture();
+	zmeshd_run_roam_arbitrator_tick(st, t);
+	assert(st->roam.soft_btm_sent == 1U && st->roam.hard_btm_sent == 0U);
+	assert(st->roam.plan_scratch[0].dst_slot == 0U); /* Controller slot 0 wins unmeasured tie */
+	assert(st->roam.plan_scratch[0].req.wildcard_target == true);
+	pkt = last_l2_to(al_sr);
+	assert(pkt != NULL);
+	assert(zmesh_cmdu_parse(pkt->buf, pkt->len, &hdr, &tlvs) == ZMESH_OK);
+	sp = zmesh_tlv_find(&tlvs, ZMESH_TLV_STEERING_REQ);
+	assert(sp != NULL && sp->len == 27U);
+	assert(sp->val[6] == 0xA0U && sp->val[18] == 1U);
+	assert(memcmp(sp->val + 19U, wild_ff, 6U) == 0 && sp->val[25] == 0U && sp->val[26] == 0U);
+
+	/* 2. Reject #1 under roam_cooldown=15s -> 15s backoff (NOT 45s!) */
+	zmeshd_roam_on_btm_report(&st->roam, phone, 1U, NULL, t);
+	zmeshd_run_roam_arbitrator_tick(st, t + 14900ULL);
+	assert(st->roam.soft_btm_sent == 1U);
+	t += 15000ULL;
+	zmeshd_run_roam_arbitrator_tick(st, t);
+	assert(st->roam.soft_btm_sent == 2U);
+
+	/* 3. Reject #2 -> 45s backoff (15*3), THEN client drops to -83 dBm cliff on SR6110:
+	 *    after 10s cliff-bypass floor + >=6s HARD_DWELL, MUST bypass 45s cooldown AND
+	 *    escalate to Phase-2 Hard BTM (0xE0) on SR6110 even with top_measured == false! */
+	zmeshd_roam_on_btm_report(&st->roam, phone, 1U, NULL, t);
+	cli.signal_dbm = -83;
+	(void)zmeshd_roam_observe_sta(&st->roam, al_sr, 0, &cli, -72, -66, t + 2000ULL);
+	(void)zmeshd_roam_observe_sta(&st->roam, al_sr, 0, &cli, -72, -66, t + 4000ULL);
+	(void)zmeshd_roam_observe_sta(&st->roam, al_sr, 0, &cli, -72, -66, t + 9000ULL);
+	zmeshd_run_roam_arbitrator_tick(st, t + 9900ULL);
+	assert(st->roam.hard_btm_sent == 0U); /* Still inside 10s cliff floor */
+
+	reset_l2_capture();
+	(void)zmeshd_roam_observe_sta(&st->roam, al_sr, 0, &cli, -72, -66, t + 10500ULL);
+	zmeshd_run_roam_arbitrator_tick(st, t + 10500ULL);
+	assert(st->roam.hard_btm_sent == 1U);
+	pkt = last_l2_to(al_sr);
+	assert(pkt != NULL);
+	assert(zmesh_cmdu_parse(pkt->buf, pkt->len, &hdr, &tlvs) == ZMESH_OK);
+	sp = zmesh_tlv_find(&tlvs, ZMESH_TLV_STEERING_REQ);
+	assert(sp != NULL && sp->val[6] == 0xE0U && sp->val[10] == 100U);
+	assert(memcmp(sp->val + 19U, wild_ff, 6U) == 0);
+
+	zmeshd_state_free(st);
+	printf("[PASS] Issue #56: -66dBm unmeasured steer, 15s cooldown, 10s cliff bypass & slave Hard BTM 0xE0 wildcard\n");
+}
+
 int main(void)
 {
 	test_m4_r1_r2_seven_protocol_matrix();
 	test_m4_r3_r4_backoff_hysteresis_and_killswitch();
+	test_issue56_aggressive_slave_steering_and_cliff_bypass();
 	{
 		struct zmeshd_roam_engine *eng = calloc(1U, sizeof(*eng));
 

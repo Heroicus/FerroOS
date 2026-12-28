@@ -17,7 +17,7 @@ on:
         required: true
         default: 'x86_64,bpi-r4,gl-mt6000,nanopi-r6s'
       release_tag:
-        description: 'Release version tag (e.g. v6.1.2; auto-derived on tag push or defaults to v6.1.2-ci)'
+        description: 'Release version tag (e.g. v6.1.3; auto-derived on tag push or defaults to v6.1.3-ci)'
         type: string
         required: false
         default: ''
@@ -395,7 +395,7 @@ jobs:
               release_tag = ref_name
               publish_release = "true"
           else:
-              release_tag = (os.environ.get("INPUT_RELEASE_TAG") or "").strip() or f"v6.1.2-ci-{build_id[:8]}"
+              release_tag = (os.environ.get("INPUT_RELEASE_TAG") or "").strip() or f"v6.1.3-ci-{build_id[:8]}"
               publish_release = "true" if os.environ.get("INPUT_PUBLISH_RELEASE", "").lower() == "true" else "false"
 
           if not re.fullmatch(r"v?[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?", release_tag):

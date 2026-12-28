@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: GPL-2.0-only
-//! FerroOS 6.0 host operations applets (`blockmount`, `dhcp-fp`, `cpufreq-apply`, `tx-watchdog`).
+//! FerroOS 6.0 host operations applets (`blockmount`, `dhcp-fp`, `cpufreq-apply`, `tx-watchdog`, `wifi-boot-gate`).
 
 pub mod blockmount;
 pub mod cpufreq;
 pub mod dhcp_fp;
 pub mod tx_watchdog;
+pub mod wifi_boot_gate;
 
 use std::path::{Path, PathBuf};
 
@@ -15,7 +16,8 @@ Subcommands:\n\
   blockmount [detect | --dev <DEVNAME> | --event <block|mount> --action <add|remove|change>] [--root <dir>]\n\
   dhcp-fp [--root <dir>]\n\
   cpufreq-apply [--root <dir>]\n\
-  tx-watchdog --tx-dir <dir> --tx-id <id> --lock <lock> [--root <dir>] [--timeout-ms <ms>] [--deadline-mono-ms <ms>] [--hook-log <file>] | --run-hook uhttpd-https [--delay-ms <ms>]\n"
+  tx-watchdog --tx-dir <dir> --tx-id <id> --lock <lock> [--root <dir>] [--timeout-ms <ms>] [--deadline-mono-ms <ms>] [--hook-log <file>] | --run-hook uhttpd-https [--delay-ms <ms>]\n\
+  wifi-boot-gate <watch|probe|release|is-holding|status> [--root <dir>] [--reason <tag>] [--poll-ms <ms>]\n"
 }
 
 pub(crate) fn resolve_root(root: &Path, abs_path: &str) -> PathBuf {
@@ -49,6 +51,7 @@ pub fn run_cli(args: &[String]) -> i32 {
         "dhcp-fp" => dhcp_fp::run_cli(&slice[1..]),
         "cpufreq-apply" => cpufreq::run_cli(&slice[1..]),
         "tx-watchdog" => tx_watchdog::run_cli(&slice[1..]),
+        "wifi-boot-gate" => wifi_boot_gate::run_cli(&slice[1..]),
         other => {
             eprintln!("ferro-ops: unknown subcommand '{other}'\n{}", usage());
             2

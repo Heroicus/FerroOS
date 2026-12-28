@@ -233,21 +233,25 @@ fn run_bin_calib_file(
     blob_path: &str,
     bus: i32,
     force: bool,
-    mode: u8,
+    validation_mode: u8,
+    requested_mode: u8,
     n6: bool,
 ) -> Result<ProgramOutcome, String> {
     let data = fs::read(blob_path).map_err(|e| format!("cannot open {blob_path}: {e}"))?;
-    let val = format::validate_bin_for_mode(blob_path, &data, mode, n6).map_err(|e| {
+    let val = format::validate_bin_for_mode(blob_path, &data, validation_mode, n6).map_err(|e| {
         format!(
             "{} calibration profile rejected: {e}",
-            zte_sys::pon::mode_name(mode)
+            zte_sys::pon::mode_name(requested_mode)
         )
     })?;
     // A per-chip marker cannot prove which symmetric/asymmetric LUT was loaded.
     let force = force
         || (!val.is_gn28l95
             && !fs::read_to_string(resolve_sys_path(None, ZTE_PON_CALIB_STATE)).is_ok_and(|s| {
-                let requested = format!("calib_requested_mode={}", zte_sys::pon::mode_name(mode));
+                let requested = format!(
+                    "calib_requested_mode={}",
+                    zte_sys::pon::mode_name(requested_mode)
+                );
                 s.lines().any(|line| line == requested)
                     && s.lines().any(|line| line == "calib_chip=GN28L96")
                     && s.lines().any(|line| {
@@ -406,7 +410,7 @@ pub fn main_pon_calibrate(args: &[String]) -> i32 {
                     return 1;
                 };
                 let _lock = CalibLockGuard::acquire(None);
-                return match run_bin_calib_file(path, bus, force, pon_mode, n6) {
+                return match run_bin_calib_file(path, bus, force, pon_mode, pon_mode, n6) {
                     Ok(_) => 0,
                     Err(e) => {
                         eprintln!("zte-pon-calibrate: {e}");
@@ -496,7 +500,8 @@ pub fn main_pon_calibrate(args: &[String]) -> i32 {
                 .or_else(|| find_gn_ascii_in_mounts(&mnt_set.mounts, false))
                 .or_else(|| find_bin_in_mounts(&mnt_set.mounts, pon_mode, false));
         }
-        if cand.is_some() || !mnt_set.mount_next_group(None) {
+        let satisfied = cand.as_ref().is_some_and(|t| !t.flat_uncalibrated);
+        if satisfied || !mnt_set.mount_next_group(None) {
             break (cfg, None, cand);
         }
     };
@@ -562,7 +567,14 @@ pub fn main_pon_calibrate(args: &[String]) -> i32 {
 
     // 4. Binary 1028B / 1024B path (F7005MV3 GN28L96 / G7615 GN28L95)
     if tgt.kind == CalibTargetKind::Bin {
-        return match run_bin_calib_file(&src_str, bus, force, pon_mode, n6) {
+        if tgt.used_fallback {
+            eprintln!(
+                "zte-pon-calibrate: flat factory APD LUT template detected for {}; falling back to calibrated sibling {}",
+                zte_sys::pon::mode_name(pon_mode),
+                src_str
+            );
+        }
+        return match run_bin_calib_file(&src_str, bus, force, tgt.validation_mode, pon_mode, n6) {
             Ok(bres) => {
                 let st = if bres.already_calibrated {
                     "already_calibrated"
