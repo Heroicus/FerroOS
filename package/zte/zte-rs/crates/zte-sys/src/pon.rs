@@ -148,30 +148,84 @@ pub fn gn28l96_matches(path: &str, data: &[u8], mode: u8, n6: bool) -> bool {
     if data.len() != 1028 {
         return false;
     }
-    let Some((file, label)) = gn28l96_profile(mode).or_else(|| {
-        if !n6 && matches!(mode, ZTE_PON_MODE_EPON | ZTE_PON_MODE_10GEPON_ASYM) {
-            Some(("bob_GN28L96_epon.bin", b"XEPON".as_slice()))
-        } else {
-            None
+    let a0 = &data[..256];
+    if n6 {
+        let Some((file, label)) = gn28l96_profile(mode) else {
+            return false;
+        };
+        if !name.eq_ignore_ascii_case(file) {
+            return false;
         }
+        if !a0.windows(label.len()).any(|w| w == label)
+            || !a0.windows(7).any(|w| w == b"GN28L96")
+        {
+            return false;
+        }
+        if a0[0x28..].starts_with(b"GN") && !a0[0x28..].starts_with(b"GN28L96") {
+            return false;
+        }
+        return [b"XESPON".as_slice(), b"XGSPON", b"XGPON", b"XEPON"]
+            .iter()
+            .all(|&other| label == other || !a0.windows(other.len()).any(|w| w == other));
+    }
+
+    let Some((file, label)) = gn28l96_profile(mode).or_else(|| match mode {
+        ZTE_PON_MODE_EPON | ZTE_PON_MODE_10GEPON_ASYM => {
+            Some(("bob_GN28L96_epon.bin", b"XEPON".as_slice()))
+        }
+        ZTE_PON_MODE_GPON => Some(("bob_GN28L96_gpon.bin", b"XGPON".as_slice())),
+        _ => None,
     }) else {
         return false;
     };
-    if !name.eq_ignore_ascii_case(file) {
-        return false;
-    }
-    let a0 = &data[..256];
-    if n6
-        && (!a0.windows(label.len()).any(|w| w == label) || !a0.windows(7).any(|w| w == b"GN28L96"))
+    if a0[0x28..].starts_with(b"GN")
+        && !a0[0x28..].starts_with(b"GN28L96")
+        && !a0[0x28..].starts_with(b"GN28L97")
     {
         return false;
     }
-    if a0[0x28..].starts_with(b"GN") && !a0[0x28..].starts_with(b"GN28L96") {
+    let lname = name.to_ascii_lowercase();
+    let filename_ok = if name.eq_ignore_ascii_case(file) {
+        true
+    } else if lname.ends_with("_epons.bin") {
+        mode == ZTE_PON_MODE_10GEPON_SYM
+    } else if lname.ends_with("_gpons.bin") {
+        mode == ZTE_PON_MODE_XGSPON
+    } else if lname.ends_with("_epon.bin") {
+        matches!(
+            mode,
+            ZTE_PON_MODE_EPON | ZTE_PON_MODE_10GEPON_ASYM | ZTE_PON_MODE_10GEPON_SYM
+        )
+    } else if lname.ends_with("_gpon.bin") {
+        matches!(
+            mode,
+            ZTE_PON_MODE_GPON | ZTE_PON_MODE_XGPON | ZTE_PON_MODE_XGSPON
+        )
+    } else {
+        lname.ends_with(".bin")
+    };
+    if !filename_ok {
         return false;
     }
+    let want_epon = matches!(
+        mode,
+        ZTE_PON_MODE_EPON | ZTE_PON_MODE_10GEPON_ASYM | ZTE_PON_MODE_10GEPON_SYM
+    );
+    let exact_mode_file = name.eq_ignore_ascii_case(file);
     [b"XESPON".as_slice(), b"XGSPON", b"XGPON", b"XEPON"]
         .iter()
-        .all(|&other| label == other || !a0.windows(other.len()).any(|window| window == other))
+        .all(|&other| {
+            if label == other {
+                return true;
+            }
+            if !exact_mode_file {
+                let other_is_epon = other == b"XEPON" || other == b"XESPON";
+                if other_is_epon == want_epon {
+                    return true;
+                }
+            }
+            !a0.windows(other.len()).any(|window| window == other)
+        })
 }
 
 pub fn binary_profile_matches(path: &str, data: &[u8], mode: u8, n6: bool, is_l95: bool) -> bool {

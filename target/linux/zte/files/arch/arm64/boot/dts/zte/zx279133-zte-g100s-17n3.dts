@@ -451,12 +451,14 @@ fttr_i2c: &i2c1 {
 #ifndef G100_NO_FTTR
 		/*
 		 * Downstream FTTR mini-OLT: ZX279201 GPIO 6 is UX3326S RST_N,
-		 * active-low. Stock G100S-17N3 (vid=14) initialises the
-		 * companion GPIO block at 0x000038 to 0xffa70058, keeping
-		 * GPIO 6 an output. zx279201.c asserts TX disable and holds
-		 * UX3326S in reset at probe until userspace explicitly powers
-		 * the downstream port up (laser stays dark by default).
+		 * active-low. Stock G100S-17N3 (vid=14) / G100P-17N6 (vid=11)
+		 * initialises 0x000038 to 0xffa70058: drive GPIO 3 (UX3326S RX
+		 * enable) and GPIO 4 (RSSI read enable) as output HIGH (bits
+		 * 20:19 dir=0, bits 4:3 level=1) while leaving GPIO 6 untouched
+		 * at probe so zx279201.c keeps UX3326S in reset and the laser
+		 * dark until userspace enables it.
 		 */
+		zte,gpio-init = <0x00180018 0x00000018>;
 		zte,miniolt-enable;
 		gpio-controller;
 		#gpio-cells = <2>;

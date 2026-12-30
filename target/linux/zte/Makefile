@@ -29,7 +29,7 @@ KERNEL_PATCHVER:=7.3
 # v6.1.3: 770 OEM 48 MiB WOE TX token/buf pool expansion (7168/16384) & 771 L1 SER in-place WOE recovery hooks.
 # v6.3.0: Silicon-Zero ABI (NO_HZ_IDLE, VA_BITS_39, no KPTI/BHB, -mtune=cortex-a53, DTS shared L2, BTTL SEC ZC/split-PD0, SPI zero-IRQ, flowstats/cacheline opt).
 # v6.3.1: schedutil asymmetric up/down rate limits (up_rate_limit_us / down_rate_limit_us).
-LINUX_RELEASE:=41
+LINUX_RELEASE:=42
 
 DEVICE_TYPE:=basic
 

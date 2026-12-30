@@ -27,8 +27,9 @@ pub use decode::{
 };
 pub use proto::{
     build_info_pdu_body, build_oam_frame, epon_auth_is_mac_only, epon_auth_skip_loid,
-    oam_periodic_with, oam_process_frame_with, oam_profile_is_ieee_only, oam_reset_state,
-    OamTransport, OAM_ETHERTYPE_HI, OAM_ETHERTYPE_LO, OAM_SUBTYPE, SLOW_PROTO_MAC,
+    oam_oui_vendor_tag, oam_periodic_with, oam_process_frame_with, oam_profile_is_ieee_only,
+    oam_reset_state, oam_update_olt_identity, OamTransport, OAM_ETHERTYPE_HI, OAM_ETHERTYPE_LO,
+    OAM_SUBTYPE, SLOW_PROTO_MAC,
 };
 pub use transport::{
     oam_close_socket, oam_handle_rx, oam_open_socket, oam_periodic, oam_process_frame,

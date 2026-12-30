@@ -102,6 +102,7 @@ static void roam_move_done(struct zmeshd_roam_engine *eng,
 	size_t i;
 
 	e->btm_inflight = false;
+	e->btm_from_weak = false;
 	e->reject_streak = 0U;
 	e->reject_from_weak = false;
 	e->reject_at_ms = 0ULL;
@@ -494,6 +495,7 @@ void zmeshd_roam_notify_sta_left(struct zmeshd_roam_engine *eng,
 			e->assoc_since_ms = 0ULL;
 			e->btm_inflight = false;
 			e->btm_was_hard = false;
+			e->btm_from_weak = false;
 			e->btm_sent_ms = 0ULL;
 			memset(e->btm_target_bssid, 0, 6U);
 			e->is_mlo_active = false;
@@ -530,6 +532,7 @@ void zmeshd_roam_notify_sta_left(struct zmeshd_roam_engine *eng,
 		e->assoc_since_ms = 0ULL;
 		e->btm_inflight = false;
 		e->btm_was_hard = false;
+		e->btm_from_weak = false;
 		e->btm_sent_ms = 0ULL;
 		memset(e->btm_target_bssid, 0, 6U);
 		e->is_mlo_active = false;
@@ -693,11 +696,13 @@ static void roam_apply_reject_backoff(struct zmeshd_roam_engine *eng,
 {
 	uint64_t wait_ms;
 	uint16_t base_sec = eng->cooldown_sec;
+	bool was_inflight = e->btm_inflight;
 
 	e->btm_inflight = false;
 	e->reject_at_ms = now_ms;
-	if (e->has_rssi && zmeshd_roam_smoothed_dbm(e) < -62)
-		e->reject_from_weak = true;
+	e->reject_from_weak = was_inflight ? e->btm_from_weak :
+			      (e->has_rssi && zmeshd_roam_smoothed_dbm(e) < -62);
+	e->btm_from_weak = false;
 	if (e->reject_streak < 10U)
 		e->reject_streak++;
 	if (base_sec == 0U || base_sec == 45U) {
@@ -745,13 +750,14 @@ void zmeshd_roam_mark_btm_sent(struct zmeshd_roam_engine *eng,
 		return;
 	e = zmeshd_roam_find_sta(eng, sta_mac);
 	if (e) {
+		if (e->has_rssi)
+			rssi = zmeshd_roam_smoothed_dbm(e);
 		e->btm_inflight = true;
 		e->btm_was_hard = is_hard;
+		e->btm_from_weak = (e->has_rssi && rssi < -62);
 		e->btm_sent_ms  = now_ms;
 		if (dst_bssid)
 			memcpy(e->btm_target_bssid, dst_bssid, 6U);
-		if (e->has_rssi)
-			rssi = zmeshd_roam_smoothed_dbm(e);
 	}
 	if (is_hard)
 		eng->hard_btm_sent++;

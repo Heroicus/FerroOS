@@ -773,7 +773,7 @@ pub static ME_SPECS: &[MeSpec] = &[
             a_ro_rt(5, 4), a_ro_rt(6, 4), a_ro_rt(7, 4),
         ],
     },
-    /* ME 350: Huawei vendor ONT Image Mode (non-upload singleton, on-demand Get/Set) */
+    /* ME 350: Huawei ONT Image Mode (runtime-only singleton 0, excluded from MIB Upload) */
     MeSpec {
         class_id: 350,
         origin: MeOrigin::Onu,
@@ -781,6 +781,8 @@ pub static ME_SPECS: &[MeSpec] = &[
         attrs: &[
             a_rw_noupload(1, 1), a_ro_rt(2, 1), a_rw_noupload(3, 1), a_rw_noupload(4, 1),
             a_ro_rt(5, 2), a_rw_noupload(6, 4), a_ro_rt(7, 1), a_rw_noupload(8, 4),
+            a_rw_noupload(9, 4), a_ro_rt(10, 2), a_ro_rt(11, 2), a_ro_rt(12, 1),
+            a_ro_rt(13, 2), a_ro_rt(14, 4), a_rw_noupload(15, 6), a_ro_rt(16, 1),
         ],
     },
     MeSpec {
@@ -789,15 +791,16 @@ pub static ME_SPECS: &[MeSpec] = &[
         actions: ACTS_PM,
         attrs: &[a_ro(1, 1), a_rw_req(2, 2, 0)],
     },
-    /* ME 373: Huawei vendor Extended ONT2 Ability (non-upload singleton, on-demand Get) */
+    /* ME 373: Huawei Extended ONT2 Ability (runtime-only singleton 0, excluded from MIB Upload) */
     MeSpec {
         class_id: 373,
         origin: MeOrigin::Onu,
         actions: ACTS_GET,
         attrs: &[
-            a_ro_rt(1, 1), a_ro_rt(2, 1), a_ro_rt(3, 1), a_ro_rt(4, 1), a_ro_rt(5, 1),
-            a_ro_rt(6, 1), a_ro_rt(7, 1), a_ro_rt(8, 1), a_ro_rt(9, 1), a_ro_rt(10, 1),
-            a_ro_rt(11, 1), a_ro_rt(12, 1), a_ro_rt(13, 1), a_ro_rt(14, 4),
+            a_ro_rt(1, 2), a_ro_rt(2, 2), a_ro_rt(3, 2), a_ro_rt(4, 2),
+            a_ro_rt(5, 2), a_ro_rt(6, 2), a_ro_rt(7, 2), a_ro_rt(8, 2),
+            a_ro_rt(9, 2), a_ro_rt(10, 4), a_ro_rt(11, 4), a_ro_rt(12, 2),
+            a_ro_rt(13, 2), a_ro_rt(14, 2), a_ro_rt(15, 2), a_ro_rt(16, 2),
         ],
     },
     /* ME 425: Ethernet frame extended PM 64-Bit (ITU-T G.988 §9.3.34) */

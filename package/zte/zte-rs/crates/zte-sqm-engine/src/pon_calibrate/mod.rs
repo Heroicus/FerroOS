@@ -569,9 +569,9 @@ pub fn main_pon_calibrate(args: &[String]) -> i32 {
     if tgt.kind == CalibTargetKind::Bin {
         if tgt.used_fallback {
             eprintln!(
-                "zte-pon-calibrate: flat factory APD LUT template detected for {}; falling back to calibrated sibling {}",
-                zte_sys::pon::mode_name(pon_mode),
-                src_str
+                "zte-pon-calibrate: using calibrated fallback {} for {}",
+                src_str,
+                zte_sys::pon::mode_name(pon_mode)
             );
         }
         return match run_bin_calib_file(&src_str, bus, force, tgt.validation_mode, pon_mode, n6) {

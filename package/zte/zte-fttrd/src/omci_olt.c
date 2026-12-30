@@ -188,7 +188,11 @@ static int omci_send_pdu(struct fttr_ctx *ctx, uint16_t gem, uint8_t msg_type,
 			 const uint8_t content[32])
 {
 	struct zx201_omci_frame f;
+	ssize_t n;
 	static const uint8_t peer_mac[6] = { 0x02, 0x00, 0x5a, 0x54, 0x45, 0x01 };
+
+	/* Reserve an ID even on EBADF so retries cannot reuse the previous ID. */
+	const uint16_t tid = (uint16_t)(++ctx->omci_tid_seq | 0x8000U);
 
 	if (ctx->omci_sock < 0)
 		return -EBADF;
@@ -199,7 +203,7 @@ static int omci_send_pdu(struct fttr_ctx *ctx, uint16_t gem, uint8_t msg_type,
 	f.tpid_be = htons(0x0701U);
 	f.gem_be = htons(gem);
 	f.etype_be = htons(0x88b5U);
-	f.tc_id_be = htons(++ctx->omci_tid_seq | 0x8000U);
+	f.tc_id_be = htons(tid);
 	f.msg_type = msg_type; /* AR=1 | action */
 	f.dev_id = 0x0aU;      /* ITU-T G.988 Baseline OMCI */
 	f.me_class_be = htons(me_class);
@@ -208,7 +212,10 @@ static int omci_send_pdu(struct fttr_ctx *ctx, uint16_t gem, uint8_t msg_type,
 		memcpy(f.content, content, 32);
 	f.trailer_len_be = htonl(0x00000028U);
 
-	return send(ctx->omci_sock, &f, sizeof(f), 0) < 0 ? -errno : 0;
+	n = send(ctx->omci_sock, &f, sizeof(f), 0);
+	if (n < 0)
+		return -errno;
+	return n == (ssize_t)sizeof(f) ? 0 : -EIO;
 }
 
 /* --------------------------------------------------------------------------
@@ -1370,6 +1377,7 @@ static void omci_prov_send(struct fttr_ctx *ctx, struct fttr_onu *onu, bool rese
 {
 	struct omci_req r;
 	uint16_t seq = ctx->omci_tid_seq;
+	int rc;
 
 	if (!omci_prov_req(onu, &r)) {
 		bool ok = onu->prov_phase == OMCI_PROV_CONFIG && !onu->prov_failed;
@@ -1388,16 +1396,28 @@ static void omci_prov_send(struct fttr_ctx *ctx, struct fttr_onu *onu, bool rese
 		return;
 	}
 
+	/* A local failure still uses a retry slot. Keep the same ID and
+	 * accept a delayed answer if an earlier attempt was sent.
+	 */
 	if (resend) {
-		/* Same transaction ID, so a slow ONU cannot answer twice */
 		ctx->omci_tid_seq = (uint16_t)(onu->prov_tid - 1U);
-		(void)omci_send_pdu(ctx, onu->omci_gem, r.type, r.me_class, r.me_inst, r.c);
-		ctx->omci_tid_seq = seq;
+		onu->prov_resends++;
 	} else {
-		(void)omci_send_pdu(ctx, onu->omci_gem, r.type, r.me_class, r.me_inst, r.c);
-		onu->prov_tid = (uint16_t)(ctx->omci_tid_seq | 0x8000U);
 		onu->prov_resends = 0U;
+		onu->prov_sent = 0U;
 	}
+	rc = omci_send_pdu(ctx, onu->omci_gem, r.type, r.me_class, r.me_inst, r.c);
+	ctx->omci_tx.provision_attempts++;
+	if (rc) {
+		ctx->omci_tx.provision_errors++;
+		ctx->omci_tx.last_errno = (uint32_t)-rc;
+	} else {
+		onu->prov_sent++;
+	}
+	if (resend)
+		ctx->omci_tid_seq = seq;
+	else
+		onu->prov_tid = (uint16_t)(ctx->omci_tid_seq | 0x8000U);
 	onu->prov_sent_ms = fttr_mono_ms();
 	onu->provision_mono = fttr_mono_sec();
 	fttr_arm_prov_timer();
@@ -1417,6 +1437,9 @@ int omci_olt_provision_onu(struct fttr_ctx *ctx, struct fttr_onu *onu)
 	if (onu->prov_tries < 255U)
 		onu->prov_tries++;
 	onu->prov_failed = false;
+	onu->prov_sent = 0U;
+	onu->prov_resends = 0U;
+	onu->sync_unanswered = 0U;
 	onu->mib_counts = false;
 	onu->mib_check = false;
 	onu->telemetry_turn = 0U;
@@ -1595,10 +1618,14 @@ static void omci_prov_reply(struct fttr_ctx *ctx, struct fttr_onu *onu,
 {
 	struct omci_req r;
 
-	if (onu->prov_phase == OMCI_PROV_IDLE || ntohs(f->tc_id_be) != onu->prov_tid ||
+	if (onu->prov_phase == OMCI_PROV_IDLE || !onu->prov_sent ||
+	    ntohs(f->tc_id_be) != onu->prov_tid ||
 	    !omci_prov_req(onu, &r) || ((f->msg_type ^ r.type) & 0x1fU) != 0U ||
 	    ntohs(f->me_class_be) != r.me_class || ntohs(f->me_inst_be) != r.me_inst)
 		return;
+
+	ctx->omci_rx.provision_matches++;
+	fttr_omci_answered(onu, onu->prov_sent - 1U);
 
 	switch (onu->prov_phase) {
 	case OMCI_PROV_RESET:
@@ -1702,17 +1729,18 @@ bool omci_olt_provision_tick(struct fttr_ctx *ctx)
 				continue;
 			}
 			if (o->prov_resends < OMCI_RESENDS) {
-				uint8_t sent = o->prov_resends;
-
 				omci_prov_send(ctx, o, true);
-				o->prov_resends = (uint8_t)(sent + 1U);
 				pending = true;
 				continue;
 			}
+			if (!o->prov_sent)
+				fttr_log_err("onu=%u all %u OMCI send attempts failed locally (phase %u step %u)\n",
+					     o->onu_id, 1U + o->prov_resends, o->prov_phase, o->prov_step);
 			if (o->prov_phase == OMCI_PROV_RO_UPLOAD ||
 			    o->prov_phase == OMCI_PROV_RO_UPLOAD_NEXT) {
-				fttr_log_err("onu=%u read-only MIB upload stopped at %u/%u\n",
-					     o->onu_id, o->prov_step, o->prov_total);
+				if (o->prov_sent)
+					fttr_log_err("onu=%u read-only MIB upload stopped at %u/%u\n",
+						     o->onu_id, o->prov_step, o->prov_total);
 				if (o->mib_count > 0U)
 					omci_mib_write_snapshot(o);
 				o->prov_phase = OMCI_PROV_IDLE;
@@ -1724,8 +1752,9 @@ bool omci_olt_provision_tick(struct fttr_ctx *ctx)
 			/* The upload only refines the model; go on with the defaults */
 			if (o->prov_phase == OMCI_PROV_UPLOAD ||
 			    o->prov_phase == OMCI_PROV_UPLOAD_NEXT) {
-				fttr_log_err("onu=%u MIB upload stopped at %u/%u\n",
-					     o->onu_id, o->prov_step, o->prov_total);
+				if (o->prov_sent)
+					fttr_log_err("onu=%u MIB upload stopped at %u/%u\n",
+						     o->onu_id, o->prov_step, o->prov_total);
 				if (o->mib_count > 0U)
 					omci_mib_write_snapshot(o);
 				omci_init_unis_from_mib(ctx, o);
@@ -1733,10 +1762,11 @@ bool omci_olt_provision_tick(struct fttr_ctx *ctx)
 				pending = true;
 				continue;
 			}
-			fttr_log_err("onu=%u SN=%s OMCI timeout in phase %u step %u\n",
-				     o->onu_id, o->sn, o->prov_phase, o->prov_step);
+			if (o->prov_sent)
+				fttr_log_err("onu=%u SN=%s OMCI timeout in phase %u step %u\n",
+					     o->onu_id, o->sn, o->prov_phase, o->prov_step);
 			o->prov_phase = OMCI_PROV_IDLE;
-			if (o->omci_timeouts < 255U)
+			if (o->prov_sent && o->omci_timeouts < 255U)
 				o->omci_timeouts++;
 			omci_ctrl_kick(ctx, o);
 		}
@@ -2181,8 +2211,13 @@ int omci_olt_poll_onu_telemetry(struct fttr_ctx *ctx, struct fttr_onu *onu)
 
 	/* Every 4th turn: ONU Data (ME 2) MIB data sync audit */
 	if ((turn & 3U) == 3U) {
+		int rc;
+
 		c[0] = 0x80U;
-		return omci_send_pdu(ctx, onu->omci_gem, OMCI_ACT_GET, 2U, 0U, c);
+		rc = omci_send_pdu(ctx, onu->omci_gem, OMCI_ACT_GET, 2U, 0U, c);
+		if (!rc && onu->sync_unanswered < 255U)
+			onu->sync_unanswered++;
+		return rc;
 	}
 
 	/* Refresh alarms immediately on unsolicited notification or initial sync */
@@ -2279,6 +2314,10 @@ static void omci_mib_lost(struct fttr_ctx *ctx, struct fttr_onu *onu)
  */
 static void omci_audit(struct fttr_ctx *ctx, struct fttr_onu *onu, uint8_t sync)
 {
+	if (onu->sync_unanswered) {
+		fttr_omci_answered(onu, onu->sync_unanswered - 1U);
+		onu->sync_unanswered = 0U;
+	}
 	if (onu->prov_phase != OMCI_PROV_IDLE || onu->state != ONU_STATE_OMCI_SYNCED)
 		return;
 	if (sync) {
@@ -2444,6 +2483,7 @@ static void omci_handle_alarm_reply(struct fttr_ctx *ctx, struct fttr_onu *o,
 
 void omci_olt_handle_rx(struct fttr_ctx *ctx)
 {
+	struct fttr_omci_rx *rx = &ctx->omci_rx;
 	struct zx201_omci_frame f;
 	int64_t mono_now = fttr_mono_sec();
 
@@ -2452,36 +2492,50 @@ void omci_olt_handle_rx(struct fttr_ctx *ctx)
 		if (n < 0) {
 			if (errno == EINTR)
 				continue;
+			if (errno != EAGAIN && errno != EWOULDBLOCK)
+				rx->socket_errors++;
 			break;
 		}
+		rx->socket_frames++;
 		/* Discard short non-OMCI frames (e.g. IPv6 RS/DAD on mini-olt)
 		 * without prematurely breaking the socket drain loop.
 		 */
-		if ((size_t)n < sizeof(f))
+		if ((size_t)n < sizeof(f)) {
+			rx->short_frames++;
 			continue;
+		}
 		/* The chip fills in DA, SA and type itself, so do not match them. */
-		if (ntohs(f.tpid_be) != 0x0701U || f.dev_id != 0x0aU ||
-		    ntohl(f.trailer_len_be) != 0x00000028U)
+		if (ntohs(f.tpid_be) != 0x0701U) {
+			rx->other_tpid++;
 			continue;
+		}
+		if (f.dev_id != 0x0aU || ntohl(f.trailer_len_be) != 0x00000028U) {
+			rx->bad_format++;
+			continue;
+		}
 
 		uint8_t flags = f.msg_type & 0x60U;
 		uint8_t action = f.msg_type & 0x1fU;
 		uint16_t gem = ntohs(f.gem_be);
 
-		if (gem >= FTTR_MAX_ONUS || !ctx->onus[gem].present)
-			continue;
-
-		struct fttr_onu *o = &ctx->onus[gem];
-
-		/* Unsolicited OMCI Alarm Notification (AR=0, AK=0, action=16) */
-		if (flags == 0x00U && action == 0x10U) {
-			o->last_seen_mono = mono_now;
-			o->alarms_dirty = true;
+		/* Includes our own requests and autonomous ONU messages. */
+		if (flags != 0x20U) {
+			rx->non_response++;
+			/* Unsolicited OMCI Alarm Notification (AR=0, AK=0, action=16) */
+			if (flags == 0x00U && action == 0x10U &&
+			    gem < FTTR_MAX_ONUS && ctx->onus[gem].present) {
+				ctx->onus[gem].last_seen_mono = mono_now;
+				ctx->onus[gem].alarms_dirty = true;
+			}
 			continue;
 		}
-		/* AR or a clear AK would be our own request, not a response. */
-		if (flags != 0x20U)
+		if (gem >= FTTR_MAX_ONUS || !ctx->onus[gem].present) {
+			rx->unknown_gem++;
 			continue;
+		}
+
+		rx->responses++;
+		struct fttr_onu *o = &ctx->onus[gem];
 
 		o->last_seen_mono = mono_now;
 		ctx->idle_ticks = 0;

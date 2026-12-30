@@ -203,23 +203,25 @@ pub fn resolve_mode_and_crypto(ctx: &PondCtx, esc: &OmciMe) -> (EnhRowMode, EscC
         EnhRowMode::Auto => {}
     }
 
-    if (cap & 0x02) != 0
-        && ((cap & 0x01) == 0
-            || ctx
-                .olt_vendor_id
-                .as_bytes()
-                .get(..4)
-                .is_some_and(|b| b.eq_ignore_ascii_case(b"HWTC")))
-    {
-        return (EnhRowMode::ItuHmacSha256, EscCrypto::HmacSha256);
-    }
+    // AUTO negotiation (ITU-T G.988 §9.13.11 strongest mutual algorithm):
+    //  - ZTE OLT (ZTEG) -> 17B row prefix + AES-CMAC-128 (unless HMAC-only)
+    //  - Any non-ZTEG OLT advertising HMAC-SHA-256 (0x02), including Huawei
+    //    MA5800 which triggers ME 332 Step 1 before setting OLT-G (class 131)
+    //    so olt_vendor_id is still empty -> ITU-HMAC-SHA256
+    //  - Standard ITU-T OLT advertising AES-CMAC-128 only -> 16B row + AES-CMAC-128
     if ctx
         .olt_vendor_id
         .as_bytes()
         .get(..4)
         .is_some_and(|b| b.eq_ignore_ascii_case(b"ZTEG"))
     {
+        if (cap & 0x02) != 0 && (cap & 0x01) == 0 {
+            return (EnhRowMode::ItuHmacSha256, EscCrypto::HmacSha256);
+        }
         return (EnhRowMode::Zte17, EscCrypto::AesCmac128);
+    }
+    if (cap & 0x02) != 0 {
+        return (EnhRowMode::ItuHmacSha256, EscCrypto::HmacSha256);
     }
     (EnhRowMode::Itu16, EscCrypto::AesCmac128)
 }

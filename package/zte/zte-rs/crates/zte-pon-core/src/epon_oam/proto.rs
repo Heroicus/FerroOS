@@ -106,7 +106,70 @@ pub fn oam_reset_state(ctx: &mut PonRuntimeState) {
     // A ResetONU belongs to the session which is over now.
     ctx.oam_reset_onu_pending = false;
     ctx.oam_reset_seq = ctx.oam_reset_seq.wrapping_add(1);
+    ctx.olt_vendor_id.clear();
+    ctx.olt_equipment_id.clear();
+    ctx.olt_version.clear();
     ctc_reset_state();
+}
+
+/// Maps well-known OLT IEEE 802.3ah OUIs to canonical 4-character vendor tags.
+pub fn oam_oui_vendor_tag(oui: &[u8; 3]) -> Option<&'static str> {
+    match *oui {
+        [0x00, 0xe0, 0xfc]
+        | [0x00, 0x25, 0x9e]
+        | [0x00, 0x18, 0x82]
+        | [0x48, 0x46, 0xfb] => Some("HWTC"),
+        [0x00, 0x19, 0xc6]
+        | [0x00, 0x1e, 0x73]
+        | [0x00, 0x22, 0x93]
+        | [0x00, 0x26, 0xed] => Some("ZTEG"),
+        [0x00, 0x0a, 0xc2] | [0x00, 0x19, 0xbe] | [0x00, 0x25, 0x5e] => Some("FHTT"),
+        [0x11, 0x11, 0x11] => Some("CTC"),
+        _ => None,
+    }
+}
+
+/// Populates `olt_vendor_id`, `olt_equipment_id`, and `olt_version` in EPON / 10G-EPON
+/// mode from the OLT IEEE 802.3ah Local Information TLV (16 B: `[2]` = OAM version,
+/// `[9..12]` = OUI, `[12..16]` = Vendor Specific Info) and negotiated CTC OAM version.
+pub fn oam_update_olt_identity(ctx: &mut PonRuntimeState, peer_local: &[u8; 16]) {
+    let oui = [peer_local[9], peer_local[10], peer_local[11]];
+    let vsi = rd_be32(&peer_local[12..16]);
+    let oui_nonzero = (oui[0] | oui[1] | oui[2]) != 0;
+    let mac_oui = [ctx.oam_olt_mac[0], ctx.oam_olt_mac[1], ctx.oam_olt_mac[2]];
+    let mac_nonzero = (mac_oui[0] | mac_oui[1] | mac_oui[2]) != 0;
+    let id_oui = if oui_nonzero {
+        Some(oui)
+    } else if mac_nonzero {
+        Some(mac_oui)
+    } else {
+        None
+    };
+
+    if let Some(id) = id_oui {
+        ctx.olt_vendor_id = match oam_oui_vendor_tag(&id) {
+            Some(tag) => String::from(tag),
+            None => format!("{:02X}{:02X}{:02X}", id[0], id[1], id[2]),
+        };
+        ctx.olt_equipment_id = if vsi != 0 {
+            format!("OUI {:02X}:{:02X}:{:02X} {:08X}", id[0], id[1], id[2], vsi)
+        } else {
+            format!("OUI {:02X}:{:02X}:{:02X}", id[0], id[1], id[2])
+        };
+    } else {
+        ctx.olt_vendor_id = String::from("EPON");
+        ctx.olt_equipment_id.clear();
+    }
+
+    if ctx.oam_ctc_supported && ctx.oam_ctc_version != 0 {
+        ctx.olt_version = format!(
+            "CTC {}.{}",
+            ctx.oam_ctc_version >> 4,
+            ctx.oam_ctc_version & 0x0f
+        );
+    } else {
+        ctx.olt_version = format!("OAM v{}", peer_local[2]);
+    }
 }
 
 /// Builds a complete IEEE 802.3ah Slow Protocol OAMPDU Ethernet frame (padded to >= 64B).
@@ -305,6 +368,7 @@ pub fn oam_process_frame_with<T: OamTransport>(
         ctx.oam_remote_seen = true;
         ctx.oam_peer_local = peer_local_arr;
         ctx.oam_peer_local_valid = true;
+        oam_update_olt_identity(ctx, &peer_local_arr);
 
         // Step 1-2: OLT in Local Evaluating (Flags BIT(4) == 0)
         if (rx_flags & 0x0010) == 0 {
@@ -337,6 +401,7 @@ pub fn oam_process_frame_with<T: OamTransport>(
                 ctx.oam_remote_stable_ms = 0;
                 ctx.datapath_dirty = true;
                 ctx.datapath_due_ms = now;
+                oam_update_olt_identity(ctx, &peer_local_arr);
                 ctx.backend_state = String::from("oam_discovery");
                 ctx.log_event_prio(
                     LOG_NOTICE,
@@ -390,6 +455,7 @@ pub fn oam_process_frame_with<T: OamTransport>(
                 ctx.oam_ctc_supported = true;
                 ctx.oam_ctc_version = ext_ver;
                 ctx.oam_discovery_complete = true;
+                oam_update_olt_identity(ctx, &peer_local_arr);
                 if first {
                     ctx.oam_disc_done_ms = now;
                     ctx.oam_local_rev = ctx.oam_local_rev.wrapping_add(1);

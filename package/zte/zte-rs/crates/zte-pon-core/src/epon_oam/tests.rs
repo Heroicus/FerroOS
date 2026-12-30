@@ -1064,3 +1064,106 @@ fn test_huawei_e7_challenge_table_cmac_and_hybrid_set_ack() {
     let rh = tx.pop_tx();
     assert_eq!(&rh[18..31], &[0xbc, 0x61, 0x4e, CTC_OPCODE_EXT_SET_RESP, 0x36, 0x00, 0x01, 0x01, 0x01, 0xe7, 0x00, 0x06, CTC_VAR_IND_OK]);
 }
+
+#[test]
+fn test_epon_olt_identity_from_info_tlv_ctc_version_restart_and_reset() {
+    use crate::epon_oam::{oam_oui_vendor_tag, oam_update_olt_identity};
+
+    // 1. Known OUI vendor tag mappings
+    assert_eq!(oam_oui_vendor_tag(&[0x00, 0xe0, 0xfc]), Some("HWTC"));
+    assert_eq!(oam_oui_vendor_tag(&[0x00, 0x25, 0x9e]), Some("HWTC"));
+    assert_eq!(oam_oui_vendor_tag(&[0x00, 0x18, 0x82]), Some("HWTC"));
+    assert_eq!(oam_oui_vendor_tag(&[0x48, 0x46, 0xfb]), Some("HWTC"));
+    assert_eq!(oam_oui_vendor_tag(&[0x00, 0x19, 0xc6]), Some("ZTEG"));
+    assert_eq!(oam_oui_vendor_tag(&[0x00, 0x1e, 0x73]), Some("ZTEG"));
+    assert_eq!(oam_oui_vendor_tag(&[0x00, 0x22, 0x93]), Some("ZTEG"));
+    assert_eq!(oam_oui_vendor_tag(&[0x00, 0x26, 0xed]), Some("ZTEG"));
+    assert_eq!(oam_oui_vendor_tag(&[0x00, 0x0a, 0xc2]), Some("FHTT"));
+    assert_eq!(oam_oui_vendor_tag(&[0x00, 0x19, 0xbe]), Some("FHTT"));
+    assert_eq!(oam_oui_vendor_tag(&[0x00, 0x25, 0x5e]), Some("FHTT"));
+    assert_eq!(oam_oui_vendor_tag(&[0x11, 0x11, 0x11]), Some("CTC"));
+    assert_eq!(oam_oui_vendor_tag(&[0xaa, 0xbb, 0xcc]), None);
+
+    // Helper to build a 16-byte Local Information TLV
+    let make_local_tlv = |oam_ver: u8, oui: [u8; 3], vsi: u32| -> [u8; 16] {
+        let mut tlv = [0u8; 16];
+        tlv[0] = 0x01;
+        tlv[1] = 16;
+        tlv[2] = oam_ver;
+        tlv[9..12].copy_from_slice(&oui);
+        tlv[12..16].copy_from_slice(&vsi.to_be_bytes());
+        tlv
+    };
+
+    // 2. Full OAM handshake: Local Info TLV -> CTC 3.0 confirm -> Discovery restart -> Reset
+    let mut ctx = make_ctx(0x00);
+    ctx.oam_discovery_complete = false;
+    ctx.oam_remote_stable = false;
+    ctx.oam_ctc_supported = false;
+    ctx.oam_ctc_version = 0;
+    let mut tr = TestOamTransport::new(None);
+    let olt_mac = [0x00, 0xe0, 0xfc, 0x11, 0x22, 0x33];
+
+    // Step 1: OLT Local Evaluating (flags=0x0008), Huawei OUI + VSI 0x58000001
+    let hw_tlv = make_local_tlv(1, [0x00, 0xe0, 0xfc], 0x5800_0001);
+    let mut info_body = Vec::new();
+    info_body.extend_from_slice(&hw_tlv);
+    info_body.push(0x00);
+    let f1 = build_oam_frame(&olt_mac, 0x0008, 0x00, &info_body).unwrap();
+    oam_process_frame_with(&mut ctx, &mut tr, &f1);
+    let _ = tr.pop_tx();
+    assert_eq!(ctx.olt_vendor_id, "HWTC");
+    assert_eq!(ctx.olt_equipment_id, "OUI 00:E0:FC 58000001");
+    assert_eq!(ctx.olt_version, "OAM v1");
+
+    // Step 2: OLT Local Stable + CTC 3.0 confirm (0xfe, len=7, OUI=11:11:11, sup=1, ver=0x30)
+    let mut ctc_confirm = Vec::new();
+    ctc_confirm.extend_from_slice(&hw_tlv);
+    ctc_confirm.extend_from_slice(&[0xfe, 7, 0x11, 0x11, 0x11, 0x01, 0x30, 0x00]);
+    let f2 = build_oam_frame(&olt_mac, 0x0050, 0x00, &ctc_confirm).unwrap();
+    oam_process_frame_with(&mut ctx, &mut tr, &f2);
+    let _ = tr.pop_tx();
+    assert!(ctx.oam_ctc_supported);
+    assert_eq!(ctx.oam_ctc_version, 0x30);
+    assert_eq!(ctx.olt_vendor_id, "HWTC");
+    assert_eq!(ctx.olt_equipment_id, "OUI 00:E0:FC 58000001");
+    assert_eq!(ctx.olt_version, "CTC 3.0");
+
+    // Step 3: OLT restarts OAM discovery (rx_flags=0x0008) -> clears CTC state and MUST refresh
+    // olt_version back to "OAM v1" instead of retaining stale "CTC 3.0" (upstream 5031fa64).
+    let f3 = build_oam_frame(&olt_mac, 0x0008, 0x00, &info_body).unwrap();
+    oam_process_frame_with(&mut ctx, &mut tr, &f3);
+    let _ = tr.pop_tx();
+    assert!(!ctx.oam_ctc_supported);
+    assert_eq!(ctx.oam_ctc_version, 0);
+    assert_eq!(ctx.olt_vendor_id, "HWTC");
+    assert_eq!(ctx.olt_equipment_id, "OUI 00:E0:FC 58000001");
+    assert_eq!(ctx.olt_version, "OAM v1");
+
+    // Step 4: OAM link reset clears all OLT identity fields.
+    oam_reset_state(&mut ctx);
+    assert!(ctx.olt_vendor_id.is_empty());
+    assert!(ctx.olt_equipment_id.is_empty());
+    assert!(ctx.olt_version.is_empty());
+
+    // 3. Fallback paths: unknown OUI without VSI, zero TLV OUI falling back to OLT MAC OUI,
+    //    and both zero falling back to generic "EPON".
+    let unk_tlv = make_local_tlv(2, [0xaa, 0xbb, 0xcc], 0);
+    oam_update_olt_identity(&mut ctx, &unk_tlv);
+    assert_eq!(ctx.olt_vendor_id, "AABBCC");
+    assert_eq!(ctx.olt_equipment_id, "OUI AA:BB:CC");
+    assert_eq!(ctx.olt_version, "OAM v2");
+
+    ctx.oam_olt_mac = [0x00, 0x19, 0xc6, 0xde, 0xad, 0xbe];
+    let zero_oui_tlv = make_local_tlv(1, [0, 0, 0], 0);
+    oam_update_olt_identity(&mut ctx, &zero_oui_tlv);
+    assert_eq!(ctx.olt_vendor_id, "ZTEG");
+    assert_eq!(ctx.olt_equipment_id, "OUI 00:19:C6");
+    assert_eq!(ctx.olt_version, "OAM v1");
+
+    ctx.oam_olt_mac = [0; 6];
+    oam_update_olt_identity(&mut ctx, &zero_oui_tlv);
+    assert_eq!(ctx.olt_vendor_id, "EPON");
+    assert!(ctx.olt_equipment_id.is_empty());
+    assert_eq!(ctx.olt_version, "OAM v1");
+}

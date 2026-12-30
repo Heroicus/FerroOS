@@ -900,6 +900,35 @@ pub fn mib_reset(ctx: &mut PondCtx) {
     for &cid in &[350u16, 373] {
         let _ = mib_instantiate(ctx, find_me_spec(cid).unwrap(), 0, false);
     }
+    apply_huawei_vendor_attrs(ctx);
+}
+
+fn apply_huawei_vendor_attrs(ctx: &mut PondCtx) {
+    // Stock Huawei HG8321R ME 350 defaults (Issue #599 / #680):
+    //   - ME 350 mask 0x0200 (0x8000 >> 6)  -> Attr 7 (1B, default 0x01)
+    //   - ME 373 mask 0x0004 (0x8000 >> 13) -> Attr 14 (2B, default 0x0000)
+    if let Some(idx) = mib_find_idx(ctx, 350, 0) {
+        const ATT14_DEF: [u8; 4] = [0x01, 0x08, 0x01, 0x08];
+        const ATT15_DEF: [u8; 6] = [0x05, 0x39, 0x77, 0x05, 0x39, 0x77];
+
+        let e = &mut ctx.mibs[idx];
+        set_u8(e, 1, 0x00);
+        set_u8(e, 2, 0x02);
+        set_u8(e, 3, 0x01);
+        set_u8(e, 4, 0x02);
+        set_u16(e, 5, 0x0000);
+        set_u32(e, 6, 600);
+        set_u8(e, 7, 0x01);
+        set_u32(e, 8, 0x07ea_0c1b);
+        set_u32(e, 9, 0x0000_0000);
+        set_u16(e, 10, 0x0000);
+        set_u16(e, 11, 0x0000);
+        set_u8(e, 12, 0x00);
+        set_u16(e, 13, 0x0000);
+        e.attrs[14].val[..4].copy_from_slice(&ATT14_DEF);
+        e.attrs[15].val[..6].copy_from_slice(&ATT15_DEF);
+        set_u8(e, 16, 0x00);
+    }
 }
 
 pub fn refresh_identity(ctx: &mut PondCtx) {
@@ -2082,7 +2111,12 @@ pub fn handle_pdu(ctx: &mut PondCtx, rx: &[u8], tx: &mut [u8]) -> Result<usize, 
         }
 
         OMCI_ACT_TEST => {
-            let test_type = payload.first().copied().unwrap_or(0x07);
+            // Support both general/OEM layout (test type bits 3..0 = 0x07 in payload[0]) and
+            // ITU-T G.988 A.2.18/A.3.18 optical line supervision (2-byte test config header +
+            // test type bits 3..0 = 0x07 in payload[2], as used by Huawei MA5800 OLTs).
+            let first = payload.first().copied().unwrap_or(0x07);
+            let is_self_test =
+                (first & 0x0f) == 0x07 || (payload.len() >= 3 && (payload[2] & 0x0f) == 0x07);
             let tx_len = resp_result_only(
                 ctx,
                 tci,
@@ -2093,13 +2127,13 @@ pub fn handle_pdu(ctx: &mut PondCtx, rx: &[u8], tx: &mut [u8]) -> Result<usize, 
                 OMCI_RES_SUCCESS,
                 tx,
             );
-            if class_id == 263 && test_type == 0x07 {
+            if class_id == 263 && is_self_test {
                 let mut tlv = [0u8; 15];
                 let anig_idx = mib_find_aliased_idx(ctx, 263, entity_id);
                 let live = anig_read_and_encode_ddm(ctx, anig_idx, Some(&mut tlv));
                 mib_queue_test_result(ctx, tci, dev_id, class_id, entity_id, &tlv);
                 log_anig_result(ctx, tci, live);
-            } else if class_id == 256 && test_type == 0x07 {
+            } else if class_id == 256 && is_self_test {
                 mib_queue_test_result(ctx, tci, dev_id, class_id, entity_id, &[0x55]);
             }
             Ok(tx_len)
@@ -2597,7 +2631,7 @@ mod dedup_tests {
         ctx.log_to_stderr = false;
         mib_reset(&mut ctx);
 
-        // Direct GET / SET on ME 350 (inst 0)
+        // Direct GET / SET on ME 350 (inst 0) — verify stock HG8321R defaults across all 16 attrs
         let r_g350 = send_baseline(
             &mut ctx,
             0x0301,
@@ -2608,6 +2642,47 @@ mod dedup_tests {
         );
         assert_eq!(r_g350[8], OMCI_RES_SUCCESS);
         assert_eq!(r_g350[11], 0x00);
+
+        // Attr 7 (mask 0x0200) default = 0x01, Attr 2 = 0x02, Attr 3 = 0x01, Attr 4 = 0x02, Attr 6 = 600
+        let mask_350_a = attr_bit(2) | attr_bit(3) | attr_bit(4) | attr_bit(6) | attr_bit(7) | attr_bit(8);
+        let r_g350_a = send_baseline(
+            &mut ctx,
+            0x030a,
+            OMCI_ACT_GET,
+            350,
+            0,
+            &mask_350_a.to_be_bytes(),
+        );
+        assert_eq!(r_g350_a[8], OMCI_RES_SUCCESS);
+        assert_eq!(u16::from_be_bytes([r_g350_a[9], r_g350_a[10]]), mask_350_a);
+        assert_eq!(r_g350_a[11], 0x02); // Att2
+        assert_eq!(r_g350_a[12], 0x01); // Att3
+        assert_eq!(r_g350_a[13], 0x02); // Att4
+        assert_eq!(&r_g350_a[14..18], &600u32.to_be_bytes()); // Att6
+        assert_eq!(r_g350_a[18], 0x01); // Att7 (0x0200)
+        assert_eq!(&r_g350_a[19..23], &0x07ea_0c1bu32.to_be_bytes()); // Att8
+
+        // Attrs 9..16 including 4B Att14 and 6B Att15
+        let mask_350_b = attr_bit(9) | attr_bit(10) | attr_bit(11) | attr_bit(12) | attr_bit(13)
+            | attr_bit(14) | attr_bit(15) | attr_bit(16);
+        let r_g350_b = send_baseline(
+            &mut ctx,
+            0x030b,
+            OMCI_ACT_GET,
+            350,
+            0,
+            &mask_350_b.to_be_bytes(),
+        );
+        assert_eq!(r_g350_b[8], OMCI_RES_SUCCESS);
+        assert_eq!(u16::from_be_bytes([r_g350_b[9], r_g350_b[10]]), mask_350_b);
+        assert_eq!(&r_g350_b[11..15], &[0x00, 0x00, 0x00, 0x00]); // Att9 (4B)
+        assert_eq!(&r_g350_b[15..17], &[0x00, 0x00]); // Att10 (2B)
+        assert_eq!(&r_g350_b[17..19], &[0x00, 0x00]); // Att11 (2B)
+        assert_eq!(r_g350_b[19], 0x00); // Att12 (1B)
+        assert_eq!(&r_g350_b[20..22], &[0x00, 0x00]); // Att13 (2B)
+        assert_eq!(&r_g350_b[22..26], &[0x01, 0x08, 0x01, 0x08]); // Att14 (4B)
+        assert_eq!(&r_g350_b[26..32], &[0x05, 0x39, 0x77, 0x05, 0x39, 0x77]); // Att15 (6B)
+        assert_eq!(r_g350_b[32], 0x00); // Att16 (1B)
 
         let mut set350 = [0u8; 3];
         set350[0..2].copy_from_slice(&attr_bit(1).to_be_bytes());
@@ -2625,7 +2700,7 @@ mod dedup_tests {
         assert_eq!(r_g350_after[8], OMCI_RES_SUCCESS);
         assert_eq!(r_g350_after[11], 0x01);
 
-        // Direct GET on ME 373 (inst 0), specifically attr 14 mask 0x0004
+        // Direct GET on ME 373 (inst 0): 16 attrs (2B for 1..9 & 12..16, 4B for 10..11)
         let mask_attr14 = 0x0004u16;
         assert_eq!(attr_bit(14), mask_attr14);
         let r_g373 = send_baseline(
@@ -2638,7 +2713,7 @@ mod dedup_tests {
         );
         assert_eq!(r_g373[8], OMCI_RES_SUCCESS);
         assert_eq!(u16::from_be_bytes([r_g373[9], r_g373[10]]), mask_attr14);
-        assert_eq!(&r_g373[11..15], &[0u8; 4]);
+        assert_eq!(&r_g373[11..13], &[0u8; 2]);
 
         let r_g373_ext = send_extended(
             &mut ctx,
@@ -2649,8 +2724,22 @@ mod dedup_tests {
             &mask_attr14.to_be_bytes(),
         );
         assert_eq!(r_g373_ext[10], OMCI_RES_SUCCESS);
+        assert_eq!(u16::from_be_bytes([r_g373_ext[8], r_g373_ext[9]]) as usize, 7 + 2);
         assert_eq!(u16::from_be_bytes([r_g373_ext[11], r_g373_ext[12]]), mask_attr14);
-        assert_eq!(&r_g373_ext[13..17], &[0u8; 4]);
+        assert_eq!(&r_g373_ext[13..15], &[0u8; 2]);
+
+        // Extended GET all 16 attrs of ME 373: 14*2B + 2*4B = 36 bytes
+        let r_g373_all = send_extended(
+            &mut ctx,
+            0x030c,
+            OMCI_ACT_GET,
+            373,
+            0,
+            &0xffffu16.to_be_bytes(),
+        );
+        assert_eq!(r_g373_all[10], OMCI_RES_SUCCESS);
+        assert_eq!(u16::from_be_bytes([r_g373_all[11], r_g373_all[12]]), 0xffff);
+        assert_eq!(u16::from_be_bytes([r_g373_all[8], r_g373_all[9]]) as usize, 7 + 36);
 
         // Direct Create/Get on other vendor-range MEs (247, 351) still succeed
         assert_eq!(
@@ -2721,5 +2810,107 @@ mod dedup_tests {
                 "MIB Upload must not advertise vendor singleton ME {cid}"
             );
         }
+    }
+
+    #[test]
+    fn ma5800_me332_auto_hmac_before_oltg_and_zteg_preserved() {
+        // 1. Empty olt_vendor_id (Huawei MA5800 runs ME 332 Step 1 before setting OLT-G 131)
+        //    advertising both AES-CMAC-128 + HMAC-SHA-256 (cap = 0x03) -> ITU-HMAC-SHA256.
+        let mut ctx = PondCtx::new_boxed();
+        ctx.log_to_stderr = false;
+        ctx.cfg.enh_row_mode = EnhRowMode::Auto;
+        mib_reset(&mut ctx);
+        assert!(ctx.olt_vendor_id.is_empty());
+
+        let mut cap_both = [0u8; 16];
+        cap_both[15] = 0x03; // AES-CMAC-128 (0x01) | HMAC-SHA-256 (0x02)
+        let mut a1_pl = vec![0x80, 0x00];
+        a1_pl.extend_from_slice(&cap_both);
+        assert_eq!(
+            send_baseline(&mut ctx, 0x0501, OMCI_ACT_SET, 332, 0, &a1_pl)[8],
+            OMCI_RES_SUCCESS
+        );
+        let mut a2_pl = vec![0x40, 0x00, 0x01];
+        a2_pl.extend_from_slice(&[0xab; 16]);
+        assert_eq!(
+            send_baseline(&mut ctx, 0x0502, OMCI_ACT_SET, 332, 0, &a2_pl)[8],
+            OMCI_RES_SUCCESS
+        );
+        assert_eq!(
+            send_baseline(&mut ctx, 0x0503, OMCI_ACT_SET, 332, 0, &[0x20, 0x00, 0x01])[8],
+            OMCI_RES_SUCCESS
+        );
+        assert_eq!(ctx.esc_active_mode, EnhRowMode::ItuHmacSha256);
+        assert_eq!(ctx.esc_active_crypto, EscCrypto::HmacSha256);
+        assert_eq!(ctx.esc_auth_state, 2);
+
+        // 2. Empty olt_vendor_id advertising AES-CMAC-128 only (cap = 0x01) -> ITU-16B + AES-CMAC.
+        let mut cap_cmac = [0u8; 16];
+        cap_cmac[15] = 0x01;
+        let esc_idx = mib_find_idx(&ctx, 332, 0).unwrap();
+        ctx.mibs[esc_idx].attrs[1].val[..16].copy_from_slice(&cap_cmac);
+        assert_eq!(
+            me332::resolve_mode_and_crypto(&ctx, &ctx.mibs[esc_idx]),
+            (EnhRowMode::Itu16, EscCrypto::AesCmac128)
+        );
+
+        // 3. ZTEG OLT advertising both (cap = 0x03) MUST still pick ZTE-17B + AES-CMAC-128.
+        ctx.olt_vendor_id = String::from("ZTEG");
+        ctx.mibs[esc_idx].attrs[1].val[..16].copy_from_slice(&cap_both);
+        assert_eq!(
+            me332::resolve_mode_and_crypto(&ctx, &ctx.mibs[esc_idx]),
+            (EnhRowMode::Zte17, EscCrypto::AesCmac128)
+        );
+
+        // 4. ZTEG OLT advertising HMAC-only (cap = 0x02, bit 0 clear) -> ITU-HMAC-SHA256.
+        let mut cap_hmac_only = [0u8; 16];
+        cap_hmac_only[15] = 0x02;
+        ctx.mibs[esc_idx].attrs[1].val[..16].copy_from_slice(&cap_hmac_only);
+        assert_eq!(
+            me332::resolve_mode_and_crypto(&ctx, &ctx.mibs[esc_idx]),
+            (EnhRowMode::ItuHmacSha256, EscCrypto::HmacSha256)
+        );
+    }
+
+    #[test]
+    fn omci_test_accepts_g988_a318_byte2_0x07_for_anig_and_ontg() {
+        let mut ctx = PondCtx::new_boxed();
+        ctx.log_to_stderr = false;
+        mib_reset(&mut ctx);
+        let mut tr_pdu = [0u8; 64];
+
+        // 1. ITU-T G.988 A.2.18/A.3.18 ANI-G Test: 2B header + byte[2] low nibble = 0x07 (Huawei MA5800)
+        let r_anig = send_baseline(&mut ctx, 0x0601, OMCI_ACT_TEST, 263, 0x8001, &[0x00, 0x00, 0x07]);
+        assert_eq!(r_anig[8], OMCI_RES_SUCCESS);
+        let tr_len = pop_test_result_pdu(&mut ctx, &mut tr_pdu);
+        assert_eq!(tr_len, 44);
+        assert_eq!(tr_pdu[2], OMCI_ACT_TEST_RESULT);
+        assert_eq!(u16::from_be_bytes([tr_pdu[4], tr_pdu[5]]), 263);
+        assert_eq!(tr_pdu[8], 0x01); // Vcc TLV type
+
+        // 2. A.3.18 with upper bits set in payload[2] (e.g. 0x87 -> low nibble 0x07)
+        let r_anig_hi = send_baseline(&mut ctx, 0x0602, OMCI_ACT_TEST, 263, 0x8001, &[0x01, 0x02, 0x87]);
+        assert_eq!(r_anig_hi[8], OMCI_RES_SUCCESS);
+        assert_eq!(pop_test_result_pdu(&mut ctx, &mut tr_pdu), 44);
+
+        // 3. A.3.18 ONT-G (256) Test with byte[2] low nibble = 0x07 -> queues 0x55 self-test pass
+        let r_ontg = send_baseline(&mut ctx, 0x0603, OMCI_ACT_TEST, 256, 0, &[0x00, 0x00, 0x07]);
+        assert_eq!(r_ontg[8], OMCI_RES_SUCCESS);
+        let tr_len = pop_test_result_pdu(&mut ctx, &mut tr_pdu);
+        assert_eq!(tr_len, 44);
+        assert_eq!(tr_pdu[2], OMCI_ACT_TEST_RESULT);
+        assert_eq!(u16::from_be_bytes([tr_pdu[4], tr_pdu[5]]), 256);
+        assert_eq!(tr_pdu[8], 0x55);
+
+        // 4. General/OEM payload[0] low nibble = 0x07 (e.g. 0x87) still works
+        let r_oem = send_baseline(&mut ctx, 0x0604, OMCI_ACT_TEST, 256, 0, &[0x87]);
+        assert_eq!(r_oem[8], OMCI_RES_SUCCESS);
+        assert_eq!(pop_test_result_pdu(&mut ctx, &mut tr_pdu), 44);
+        assert_eq!(tr_pdu[8], 0x55);
+
+        // 5. Non-self-test type (neither byte 0 nor byte 2 low nibble == 0x07) must NOT queue TestResult
+        let r_other = send_baseline(&mut ctx, 0x0605, OMCI_ACT_TEST, 263, 0x8001, &[0x00, 0x00, 0x02]);
+        assert_eq!(r_other[8], OMCI_RES_SUCCESS);
+        assert_eq!(pop_test_result_pdu(&mut ctx, &mut tr_pdu), 0);
     }
 }

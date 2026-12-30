@@ -499,11 +499,16 @@ stop_service() {
 		# service_stopped() drains the process, quiesces HW, and cleans the owner lock
 		# after procd_kill cancels respawn.
 		if command -v ubus >/dev/null 2>&1; then
-			ubus call zte.fttr action '{"cmd":"laser_off"}' >/dev/null 2>&1 || true
+			ubus -t 2 call zte.fttr action '{"cmd":"laser_off"}' >/dev/null 2>&1 || true
 		fi
 		return 0
 	fi
 	if fttr_hw_present; then
+		# procd only sends SIGTERM after this. Have any running daemon switch the
+		# laser off itself first so a relock cannot switch it on again in between.
+		if command -v ubus >/dev/null 2>&1; then
+			ubus -t 2 call zte.fttr action '{"cmd":"laser_off"}' >/dev/null 2>&1 || true
+		fi
 		if fttr_lock; then
 			fttr_quiesce_hw
 			fttr_release_own_owner_lock

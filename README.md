@@ -1,6 +1,6 @@
-# FerroOS 6.3.0 · 铁核旗舰版
+# FerroOS 6.3.1 · 铁核旗舰版
 
-[![稳定版 6.3.0](https://img.shields.io/badge/FerroOS-6.3.0-0759c7)][release] ![稳定通道序号 630](https://img.shields.io/badge/OTA-630-087d72) [![Linux 7.3.10](https://img.shields.io/badge/Linux-7.3.10-273b52)][kmods] [![OpenWrt 25.12](https://img.shields.io/badge/OpenWrt-25.12-007da5)](https://openwrt.org/) [![GPL-2.0-only](https://img.shields.io/badge/license-GPL--2.0--only-536175)](COPYING)
+[![稳定版 6.3.1](https://img.shields.io/badge/FerroOS-6.3.1-0759c7)][release] ![稳定通道序号 631](https://img.shields.io/badge/OTA-631-087d72) [![Linux 7.3.10](https://img.shields.io/badge/Linux-7.3.10-273b52)][kmods] [![OpenWrt 25.12](https://img.shields.io/badge/OpenWrt-25.12-007da5)](https://openwrt.org/) [![GPL-2.0-only](https://img.shields.io/badge/license-GPL--2.0--only-536175)](COPYING)
 
 面向中兴 ZTE ZXEN **G100S-17N3、G100P-17N3、G100P-17N6** 的开源全栈 **C + Rust** 10G 光猫路由系统，把光纤接入、Wi-Fi 7、FTTR 和硬件转发放进同一个 Web 工作台。
 
@@ -8,15 +8,17 @@
 
 > **已有 FerroOS？** 优先在「系统设置 → 常规与固件」检查更新。**仍在出厂系统？** 先看下方机型表和迁移指南，不要把日常升级包写进出厂分区。
 
-## 6.3.0 核心亮点
+## 6.3.1 核心更新
 
 | 功能 | 本版变化 | 在哪里查看 |
 | :-- | :-- | :-- |
-| **底层「Silicon-Zero」零损耗数据面与硬件加速重构（`r41`）** | **BTTL SEC 原地零拷贝 DMA**：AES-GCM / IPsec 零拷贝命中率达 **99.995%**（`kmalloc=0`、`Fallbacks=0`）并开启双核中断合并；**MT7996 Direct-NAPI**：消除冗余 TASKLET 调度开销（CPU1 软中断降 99%）；**SPI-NAND 轮询零中断**（开机后 IRQ 19=`0`）；**WOE RX 原始快速路径**与 **NPU 流统计去重/缓存行对齐**；**`zte-lowlat` 内核 cBPF 过滤**、**`skb_defer_max=0`**、**非对称 `schedutil` 调频**（2ms 升频 / 500ms 稳态保频）与 **`usteer` 零探针 IPC**。实机双栈满载 365 Mbps 时路由器有线 CPU 仅 **2.2%**、纯 Wi-Fi 7 CPU 仅 **3.9%**、WOE 硬件卸载率 **99.98%**。 | 网络总览、流控与加速 |
+| **G100P-17N6 下联 FTTR 修复与 `zte-fttrd` 接收机升级（`r42`）** | 修复 `G100P-17N6` 伴随芯片 `ZX279201` 下联光模块接收使能（GPIO3/GPIO4）未初始化与方向位读写缺陷（解决从光猫如 `ZXHN G1612V5` 卡 O2/O3 无法注册问题，#7）；下联 `zte-fttrd` 2× 过采样默认切换标准稳定接收参数与前导码长度，并补齐乱码 SN 自动关光重锁、DOWi EqD 漂移跟踪、UX3326S 复位/掉电 POR 自愈、UX3326 温度补偿、断光秒级下线及 OMCI 收发计数与本地发送失败隔离。 | 光猫与 FTTR |
+| **长稳内存泄漏治理、上联 PON 兼容与 Mesh 健壮性** | 修复 `ucode` 6 处 `nl80211`/`ubus`/VM 内存泄漏与 `zmesh-backhaul` 优雅退出；修复 `zmeshd` 11k 邻居报告缓冲区初始化与主信道校验；纯 Rust `zte-core` 补齐 GN28L96/97 APD 温度查表高位控制位掩码、上联 OMCI HMAC-SHA-256 协商与 G.988 Test 兼容，以及 EPON OAM 局端厂商/版本识别。**Wi-Fi 7 MLO / WOE / SQM / Silicon-Zero 转发链保持 6.3.0 实测基线零改动。** | 网络总览、光猫与 FTTR、无线与 Mesh |
+| **底层「Silicon-Zero」零损耗数据面与硬件加速（延续 6.3.0）** | **BTTL SEC 原地零拷贝 DMA**：AES-GCM / IPsec 零拷贝命中率达 **99.995%**（`kmalloc=0`、`Fallbacks=0`）并开启双核中断合并；**MT7996 Direct-NAPI**：消除冗余 TASKLET 调度开销（CPU1 软中断降 99%）；**SPI-NAND 轮询零中断**（开机后 IRQ 19=`0`）；**WOE RX 原始快速路径**与 **NPU 流统计去重/缓存行对齐**；**`zte-lowlat` 内核 cBPF 过滤**、**`skb_defer_max=0`**、**非对称 `schedutil` 调频**（2ms 升频 / 500ms 稳态保频）与 **`usteer` 零探针 IPC**。实机双栈满载 365 Mbps 时路由器有线 CPU 仅 **2.2%**、纯 Wi-Fi 7 CPU 仅 **3.9%**、WOE 硬件卸载率 **99.98%**。 | 网络总览、流控与加速 |
 | **Wi-Fi 7 MLO 双核中断隔离与超低延迟节电调度** | 恢复 `mt7996-woe-ps` 非绑定高优队列并固化 `zx-woe-tx`（CPU0）与 `mt7996e` / `zx-woe-rx`（CPU1）双核硬隔离：MLO 终端节电唤醒延迟峰值压低 5.6×~9.7×（`4.4 ms`）、排空积压峰值下降 116×（`peak=30`）；iPhone / 小米 17 Pro Max 等 Wi-Fi 7 MLO 终端实测 **99.2%~99.7% 硬件转发、零异常、零断连**。 | 无线与 Wi-Fi 7、网络总览 |
 | **SQM 硬件限速精准校准与双栈无损稳态** | 校准 ZX279133 硬件 `PLCR 4095` 字节级突发桶（100ms 窗口）与 **`+8.0%` IPv4/IPv6 + PPPoE/VLAN 线速开销补偿**（实测双栈 365 Mbps 零削峰、96% ECN 标记）；高优先级队列触发门控严格限定至已识别实时应用，清除误降级与高频 2× Nyquist 混叠抖动，动态限速（`autorate`）可按需 1 秒内压低运营商 OLT 缓冲延迟。 | 流控与加速 |
 | **重置必弹 3 步开箱新手引导与 Wi-Fi 法规防呆** | 全新刷机或长按重置后自动弹出 3 步新手向导（置顶「当作路由器使用」与「宽带拨号」场景卡片，一步配齐 Wi-Fi 密码与后台管理密码，默认无线名 `FerroOS`）；前后端按真实法规与硬件能力联动约束信道、频宽与功率上限，新增 **`PA · 巴拿马（免 DFS · 高功率）`** 国家码；机身 WLAN 键支持 2 秒长按防误触并与 MLO 同步。 | 初始化向导、无线与 Wi-Fi 7 |
-| **双向 WOE RX → NPU 全硬件卸载、动态面板口与 ABI 常青软件源** | 延续 MT7993 HW RRO 3.1 → WOE → NPU 双向全硬件直通、FTTR 32 从猫与跨厂漫游、运行期自动识别 `17N3`/`17N6` 面板口、原生 `/ubus` JSON-RPC 代理、满频等效 CPU 展示与按内核 ABI 复用的常青 kmods 软件源（`abi-7.3.10-...-r41`）。 | 网络总览、光猫与 FTTR、系统设置 |
+| **双向 WOE RX → NPU 全硬件卸载、动态面板口与 ABI 常青软件源** | 延续 MT7993 HW RRO 3.1 → WOE → NPU 双向全硬件直通、FTTR 32 从猫与跨厂漫游、运行期自动识别 `17N3`/`17N6` 面板口、原生 `/ubus` JSON-RPC 代理、满频等效 CPU 展示与按内核 ABI 复用的常青 kmods 软件源（`abi-7.3.10-...-r42`）。 | 网络总览、光猫与 FTTR、系统设置 |
 
 在 **512 MiB** 机型上，约 **107 MiB** 由 NPU 与 48 MiB WOE 硬件引擎独占，Linux 可见约 **373 MiB**，其余为内核等系统开销。可用内存是可见内存的一部分，随负载变化。各机型按实际检测值显示。
 
@@ -53,7 +55,7 @@
 
 1. 先导出配置，单独备份自装应用数据，确认供电稳定。
 2. 在「系统设置 → 常规与固件」检查更新，核对目标版本、板型及保留配置选项，再下载升级。重启后检查版本、网络、无线和应用状态。
-3. 本版稳定通道为 **`6.3.0` / `seq=630`**。客户端检查[更新清单][ota]、[清单签名][ota-sig]、镜像签名与防降级序号。离线升级只上传对应板型的 `.bin`。
+3. 本版稳定通道为 **`6.3.1` / `seq=631`**。客户端检查[更新清单][ota]、[清单签名][ota-sig]、镜像签名与防降级序号。离线升级只上传对应板型的 `.bin`。
 4. 安装内核模块时使用[本版签名软件源][kmods]。内核版本相同也要核对构建 ABI，勿混装其他版本的模块或强行忽略依赖。
 
 ### 常用命令
@@ -94,15 +96,15 @@ npu-qos flow --help
 
 项目基于 [OpenWrt](https://openwrt.org/)、[iStoreOS](https://github.com/istoreos/istoreos) 和 [ZWRT](https://github.com/fxfall/ZWRT)。感谢 [Allen-1002](https://github.com/Allen-1002)、[mayipashu](https://github.com/mayipashu)、[568379030](https://github.com/568379030) 等社区贡献者对平台、FTTR、物理 WAN 与 Wi-Fi 转发的贡献。项目按 [GPL-2.0-only](COPYING) 发布，各组件遵循各自许可。
 
-[release]: https://github.com/Heroicus/FerroOS/releases/tag/v6.3.0
-[sums]: https://github.com/Heroicus/FerroOS/releases/download/v6.3.0/SHA256SUMS.txt
-[bridge]: https://github.com/Heroicus/FerroOS/releases/download/v6.3.0/FerroOS-G100-17N3-6.3.0-256M-ota-bridge.bin
-[n3-bin]: https://github.com/Heroicus/FerroOS/releases/download/v6.3.0/FerroOS-G100-17N3-6.3.0.bin
-[n3-ram]: https://github.com/Heroicus/FerroOS/releases/download/v6.3.0/FerroOS-G100-17N3-6.3.0-transit.itb
-[n3-pkgs]: https://github.com/Heroicus/FerroOS/releases/download/v6.3.0/FerroOS-G100-17N3-6.3.0.manifest
-[n6-ram]: https://github.com/Heroicus/FerroOS/releases/download/v6.3.0/FerroOS-G100-17N6-6.3.0-transit.itb
-[n6-bin]: https://github.com/Heroicus/FerroOS/releases/download/v6.3.0/FerroOS-G100-17N6-6.3.0.bin
-[n6-pkgs]: https://github.com/Heroicus/FerroOS/releases/download/v6.3.0/FerroOS-G100-17N6-6.3.0.manifest
+[release]: https://github.com/Heroicus/FerroOS/releases/tag/v6.3.1
+[sums]: https://github.com/Heroicus/FerroOS/releases/download/v6.3.1/SHA256SUMS.txt
+[bridge]: https://github.com/Heroicus/FerroOS/releases/download/v6.3.1/FerroOS-G100-17N3-6.3.1-256M-ota-bridge.bin
+[n3-bin]: https://github.com/Heroicus/FerroOS/releases/download/v6.3.1/FerroOS-G100-17N3-6.3.1.bin
+[n3-ram]: https://github.com/Heroicus/FerroOS/releases/download/v6.3.1/FerroOS-G100-17N3-6.3.1-transit.itb
+[n3-pkgs]: https://github.com/Heroicus/FerroOS/releases/download/v6.3.1/FerroOS-G100-17N3-6.3.1.manifest
+[n6-ram]: https://github.com/Heroicus/FerroOS/releases/download/v6.3.1/FerroOS-G100-17N6-6.3.1-transit.itb
+[n6-bin]: https://github.com/Heroicus/FerroOS/releases/download/v6.3.1/FerroOS-G100-17N6-6.3.1.bin
+[n6-pkgs]: https://github.com/Heroicus/FerroOS/releases/download/v6.3.1/FerroOS-G100-17N6-6.3.1.manifest
 [kmods]: https://github.com/Heroicus/ZWRT-G100S-17N3/tree/gh-pages/kmods
 [ota]: https://heroicus.github.io/ZWRT-G100S-17N3/ota/latest.json
 [ota-sig]: https://heroicus.github.io/ZWRT-G100S-17N3/ota/latest.json.sig

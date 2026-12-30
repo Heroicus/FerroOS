@@ -1102,7 +1102,7 @@ zmesh_err_t zmesh_radio_cfg_check(const struct zmesh_radio_ir *r, uint8_t set, u
 	return ZMESH_OK;
 }
 
-static bool zmesh_is_valid_primary_channel(uint8_t band, uint8_t ch)
+bool zmesh_is_valid_primary_channel(uint8_t band, uint8_t ch)
 {
 	if (ch == 0U)
 		return false;
@@ -1861,7 +1861,7 @@ void zmesh_1905_extract_topo_tlvs(const struct zmesh_tlv_index *tlvs,
 						if (idx >= 0 && idx < (int)ZMESH_MAX_RADIOS)
 							band_conf[idx] = 4U;
 					}
-					if (ch > 0U) {
+					if (zmesh_is_valid_primary_channel(r->band, ch)) {
 						uint16_t eff_bw = bw ? bw : 20U;
 						if (best_ch == 0U || eff_bw < best_ch_bw) {
 							best_ch = ch;
@@ -3420,6 +3420,8 @@ size_t zmesh_build_11k_nr_body(const uint8_t bssid[6], uint8_t band, uint8_t ch,
 	size_t len = with_pref ? 16U : 13U;
 	size_t i;
 
+	if (hex_out && hex_cap > 0U)
+		hex_out[0] = '\0';
 	if (!bssid || !zmesh_is_valid_primary_channel(band, ch))
 		return 0U;
 
