@@ -1,119 +1,129 @@
 From: ZWRT <dev@zwrt.local>
-Subject: [PATCH] mfd: zx279201: G100S SEL on P1_2, clear P1_1 SERDES_EN, G100P via vid
+Subject: [PATCH] mfd: zx279201: share 17N3 SFP mux wiring and protect Wi-Fi power
 
-G100S-17N3 board table: pin_mux=0xba (PCA9535 0x22 P1_2 = SEL),
-P1_1 = SERDES_EN (must be low).  G100P-17N3 uses P1_1 as SEL instead.
-The 512M image is shared, so select the mux bit from the live
-/chosen/bootargs vid=10 (or the G100P model fallback).  Always clear
-P1_1 before applying the selected SEL bit.
+G100P-17N3 (vid=10) links at 2.5G with port 1 at 0xfd, not 0xfb.
+Like G100S-17N3 (vid=14, pin_mux=0xba) and G100S-17N6 (vid=13),
+it uses P1_2 as SEL and P1_1 as active-low SERDES_EN. Retain the
+separate P1_1 SEL mapping only for G100P-17N6 (vid=11).
+
+Keep P1_0 (MT7993 power) unchanged on every transition, including
+initial RJ45 selection. Never compare against a modified latch.
 
 ---
 
 --- a/drivers/mfd/zx279201.c
 +++ b/drivers/mfd/zx279201.c
-@@ -2218,10 +2218,68 @@
+@@ -2131,8 +2131,8 @@
+ 	u32 frame_gap_us;
+ 	bool split_write;
+ 	/*
+-	 * 2.5G SFP/RJ45 combo: SGM7300AN SEL is PCA9535 @ 0x22 P1_1
+-	 * (register 0x03 bit 1) on the bit-banged i2c_pca9535 bus.
++	 * 2.5G SFP/RJ45 combo: SGM7300AN SEL is on PCA9535 @ 0x22
++	 * output port 1. The SEL bit depends on the board wiring.
+ 	 */
+ 	struct i2c_adapter *sfp_mux_adap;
+ 	u32 sfp_mux_addr;
+@@ -2217,10 +2217,41 @@
+ 	return "auto";
  }
  
++/* Only G100P-17N6 has a separate SEL mapping. Live VID wins over DT. */
++static bool zx201_sfp_is_g100p_17n6(void)
++{
++	struct device_node *chosen;
++	const char *p;
++	bool use_p1_1 = of_machine_is_compatible("zte,g100p-17n6");
++
++	chosen = of_find_node_by_path("/chosen");
++	if (!chosen)
++		return use_p1_1;
++	if (of_property_read_string(chosen, "bootargs", &p))
++		goto out;
++
++	while (*p) {
++		const char *tok = p + strspn(p, " \t;");
++
++		p = tok + strcspn(tok, " \t;");
++		if (p - tok != 6 || strncmp(tok, "vid=1", 5))
++			continue;
++		/* VID 10/13/14 take precedence over a duplicate VID 11. */
++		if (tok[5] == '0' || tok[5] == '3' || tok[5] == '4') {
++			use_p1_1 = false;
++			break;
++		}
++		if (tok[5] == '1')
++			use_p1_1 = true;
++	}
++out:
++	of_node_put(chosen);
++	return use_p1_1;
++}
++
  /*
 - * Single-bit read-modify-write of PCA9535 @ 0x22 output port 1 (register
 - * 0x03). Only the SGM7300AN SEL bit is touched; port 0 (register 0x02)
 - * carries the Wi-Fi power rails and must never be written from here.
-+ * Dual-role read-modify-write of PCA9535 @ 0x22 output port 1 (register 0x03).
-+ * G100S-17N3: P1_1 is SERDES_EN (active low), P1_2 is the SFP SEL (active high).
-+ * G100P-17N3: P1_1 is the SFP SEL (active high); P1_2 belongs to another board
-+ * function and must not be touched. Port 0 (register 0x02) carries Wi-Fi power
-+ * rails and is never written from here.
++ * PCA9535 @ 0x22, register 0x03: P1_0 powers MT7993, not the mux.
++ * Never change its latch or write output port 0 (register 0x02).
   */
-+static bool zx201_bootargs_has_token(const char *bootargs, const char *tok)
-+{
-+	const char *p = bootargs;
-+	size_t len;
-+
-+	if (!p || !tok)
-+		return false;
-+	len = strlen(tok);
-+	while ((p = strstr(p, tok))) {
-+		char next = p[len];
-+
-+		if ((p == bootargs || p[-1] == ' ' || p[-1] == '\t' ||
-+		     p[-1] == ';') &&
-+		    (next == '\0' || next == ' ' || next == '\t' || next == ';'))
-+			return true;
-+		p += len;
-+	}
-+	return false;
-+}
-+
-+static bool zx201_sfp_is_g100p(void)
-+{
-+	struct device_node *chosen, *root;
-+	const char *bootargs, *model;
-+	int len;
-+	bool g100p = false;
-+
-+	chosen = of_find_node_by_path("/chosen");
-+	if (chosen) {
-+		bootargs = of_get_property(chosen, "bootargs", &len);
-+		/* Explicit live VID wins over shared DT model string:
-+		 *  - vid=14 (G100S-17N3) & vid=13 (G100S-17N6): G100S (P1_2 + P1_1 SERDES_EN)
-+		 *  - vid=10 (G100P-17N3) & vid=11 (G100P-17N6): G100P (P1_1)
-+		 */
-+		if (zx201_bootargs_has_token(bootargs, "vid=14") ||
-+		    zx201_bootargs_has_token(bootargs, "vid=13")) {
-+			of_node_put(chosen);
-+			return false;
-+		}
-+		if (zx201_bootargs_has_token(bootargs, "vid=10") ||
-+		    zx201_bootargs_has_token(bootargs, "vid=11")) {
-+			of_node_put(chosen);
-+			return true;
-+		}
-+		of_node_put(chosen);
-+	}
-+	root = of_find_node_by_path("/");
-+	if (!root)
-+		return false;
-+	model = of_get_property(root, "model", &len);
-+	if (model && strstr(model, "G100P"))
-+		g100p = true;
-+	of_node_put(root);
-+	return g100p;
-+}
-+
  static int zx201_sfp_set_mux(struct zx201_bus *bus, bool enable_sfp)
  {
- 	struct i2c_adapter *adap = bus->sfp_mux_adap;
-@@ -2251,10 +2309,11 @@
+@@ -2232,8 +2263,8 @@
+ 
+ 	if (!adap)
+ 		return -ENODEV;
+-	if (bus->sfp_mux_addr > 0x3ff || bus->sfp_mux_reg > 0xff ||
+-	    bus->sfp_mux_bit > 7)
++	if (bus->sfp_mux_addr > 0x3ff || bus->sfp_mux_reg != 0x03 ||
++	    bus->sfp_mux_bit == 0 || bus->sfp_mux_bit > 7)
+ 		return -EINVAL;
+ 
+ 	msgs[0].addr = (u16)bus->sfp_mux_addr;
+@@ -2251,12 +2282,16 @@
  		return ret < 0 ? ret : -EIO;
  
  	/*
 -	 * G100S-17N3 RF verification with a 2.5G peer: SEL low selects
 -	 * the SFP cage and SEL high selects the RTL8221B copper PHY.
 -	 * Earlier G100P handover notes had this polarity inverted.
-+	 * Drive P1_1 low first: on G100S this enables the SerDes (active-low
-+	 * SERDES_EN), on G100P this is the SEL itself and the following line
-+	 * sets or clears it again. G100S SEL lives on P1_2 (bit 2, active high).
++	 * Both 17N3 boards and G100S-17N6 use P1_2 SEL (high = SFP)
++	 * and active-low P1_1 SERDES_EN. G100P-17N6 uses P1_1 as SEL
++	 * instead. Compare against the unmodified latch, even if only
++	 * SERDES_EN needs to change (e.g. 0xff -> 0xfd).
  	 */
-+	val &= ~BIT(1);
  	new_val = enable_sfp ? (val | BIT(bus->sfp_mux_bit)) :
  			       (val & ~BIT(bus->sfp_mux_bit));
++	if (bus->sfp_mux_bit == 2)
++		new_val &= ~BIT(1);
++	new_val = (new_val & ~BIT(0)) | (val & BIT(0));
  	if (new_val == val)
-@@ -3223,6 +3282,18 @@
+ 		return 0;
+ 
+@@ -3216,14 +3251,24 @@
+ 
+ 		bus->sfp_mux_addr = 0x22;
+ 		bus->sfp_mux_reg = 0x03;
+-		bus->sfp_mux_bit = 1;
++		bus->sfp_mux_bit = 2;
+ 		of_property_read_u32(spi->dev.of_node, "zte,sfp-mux-addr",
+ 				     &bus->sfp_mux_addr);
+ 		of_property_read_u32(spi->dev.of_node, "zte,sfp-mux-reg",
  				     &bus->sfp_mux_reg);
  		of_property_read_u32(spi->dev.of_node, "zte,sfp-mux-bit",
  				     &bus->sfp_mux_bit);
-+		/*
-+		 * The 512M image is shared by G100S-17N3 (vid=14) and
-+		 * G100P-17N3 (vid=10). U-Boot leaves the live vid in
-+		 * /chosen/bootargs; the 256M G100P model name also identifies it.
-+		 */
-+		if (zx201_sfp_is_g100p()) {
+-		if (bus->sfp_mux_addr > 0x3ff || bus->sfp_mux_reg > 0xff ||
++		if (zx201_sfp_is_g100p_17n6()) {
 +			u32 g100p_bit = 1;
 +
 +			of_property_read_u32(spi->dev.of_node,
 +					     "zte,sfp-mux-bit-g100p", &g100p_bit);
 +			bus->sfp_mux_bit = g100p_bit;
 +		}
- 		if (bus->sfp_mux_addr > 0x3ff || bus->sfp_mux_reg > 0xff ||
++		if (bus->sfp_mux_bit == 0)
++			return dev_err_probe(&spi->dev, -EINVAL,
++					     "SFP mux cannot use Wi-Fi power P1_0\n");
++		if (bus->sfp_mux_addr > 0x3ff || bus->sfp_mux_reg != 0x03 ||
  		    bus->sfp_mux_bit > 7)
  			return dev_err_probe(&spi->dev, -EINVAL,
+ 					     "invalid SFP mux DT properties\n");

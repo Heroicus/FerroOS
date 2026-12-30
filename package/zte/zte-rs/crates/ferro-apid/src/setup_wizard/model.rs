@@ -175,6 +175,7 @@ pub(super) enum WanAction {
     Keep,
     Pppoe,
     Dhcp,
+    EthRouter,
 }
 
 impl WanAction {
@@ -183,6 +184,7 @@ impl WanAction {
             "keep" => Some(Self::Keep),
             "pppoe" => Some(Self::Pppoe),
             "dhcp" => Some(Self::Dhcp),
+            "eth_router" => Some(Self::EthRouter),
             _ => None,
         }
     }

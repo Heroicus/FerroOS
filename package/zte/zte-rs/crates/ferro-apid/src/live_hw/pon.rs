@@ -11,7 +11,8 @@ use zte_pon_core::crypto::secure_zero;
 use zte_pon_core::types::{
     auth_meaning_str, mode_to_str, onu_state_str, ZTE_PON_CALIB_STATE, ZTE_PON_SOCK_PATH,
 };
-use zte_pon_core::uci_cfg::{load_factory_info, load_uci_cfg, read_bosa_ddm_raw};
+use zte_pon_core::uci_cfg::io::cached_factory_info;
+use zte_pon_core::uci_cfg::{load_uci_cfg, read_bosa_ddm_raw};
 use zte_sys::json::JsonWriter;
 use zte_sys::libc_ffi::{
     close, connect, copy_str_to_buf, cstr_from_buf, ioctl_ptr, monotonic_ms, read, setsockopt,
@@ -701,7 +702,7 @@ fn collect_pon_detail_in_process() -> Option<LivePonDetail> {
     let mut info = zte_pon_info::default();
     ioctl_ptr(fd.raw(), ZTE_PON_IOC_GET_INFO, &mut info).ok()?;
 
-    let mut fac = load_factory_info(false).unwrap_or_default();
+    let mut fac = cached_factory_info().unwrap_or_default();
     let mut ucfg = load_uci_cfg(
         Some("/etc/config/pon"),
         Some("/etc/config/zte-pon"),

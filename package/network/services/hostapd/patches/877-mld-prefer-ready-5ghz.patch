@@ -2,7 +2,7 @@ Subject: [PATCH] AP: prefer a ready 5 GHz MLD partner on first discovery only
 
 --- a/hostapd/config_file.c
 +++ b/hostapd/config_file.c
-@@ -4958,6 +4958,10 @@
+@@ -5280,6 +5280,10 @@
  		conf->punct_acs_threshold = val;
  	} else if (os_strcmp(buf, "mld_ap") == 0) {
  		bss->mld_ap = !!atoi(pos);
@@ -11,35 +11,35 @@ Subject: [PATCH] AP: prefer a ready 5 GHz MLD partner on first discovery only
 +			return 1;
 +		bss->mlo_prefer_5ghz = *pos == '1';
  	} else if (os_strcmp(buf, "mld_link_id") == 0) {
- 		bss->mld_link_id = atoi(pos);
- 	} else if (os_strcmp(buf, "mld_addr") == 0) {
+ 		int val = atoi(pos);
+ 
 --- a/hostapd/hostapd.conf
 +++ b/hostapd/hostapd.conf
-@@ -1108,6 +1108,11 @@
+@@ -1170,6 +1170,11 @@
  # 1 = yes (MLO)
  #mld_ap=0
  
 +# Bias discovery towards an active 5 GHz partner. On a 2.4 GHz MLD BSS,
-+# skip one strong broadcast probe (wildcard or matching SSID) per EHT
++# skip one strong broadcast probe (wildcard or matching SSID) per EHT/HE/VHT
 +# source, then admit retries until 120 seconds of inactivity.
-+#mlo_prefer_5ghz=0
++#mlo_prefer_5ghz=1
 +
- # AP MLD MAC address
- # The configured address will be set as the interface hardware address and used
- # as the AP MLD MAC address. If not set, the current interface hardware address
+ # AP MLD link ID
+ # The link ID (0..14) of this AP within the AP MLD. The link ID of each
+ # affiliated AP of an AP MLD must be different. If not set, the AP gets the
 --- a/src/ap/ap_config.c
 +++ b/src/ap/ap_config.c
-@@ -180,6 +180,7 @@
- 
+@@ -192,6 +192,7 @@
+ 	bss->urnm_mfpr_x20 = -1;
+ 	bss->urnm_mfpr = -1;
  #ifdef CONFIG_IEEE80211BE
++	bss->mlo_prefer_5ghz = true;
  	bss->mld_link_id = -1;
-+	bss->mlo_prefer_5ghz = false;
- #endif
- }
- 
+ #endif /* CONFIG_IEEE80211BE */
+ #ifdef CONFIG_ENC_ASSOC
 --- a/src/ap/ap_config.h
 +++ b/src/ap/ap_config.h
-@@ -964,6 +964,7 @@
+@@ -1019,6 +1019,7 @@
  #ifdef CONFIG_IEEE80211BE
  	/* The AP is part of an AP MLD */
  	u8 mld_ap;
@@ -49,7 +49,7 @@ Subject: [PATCH] AP: prefer a ready 5 GHz MLD partner on first discovery only
  	u8 mld_id;
 --- a/src/ap/hostapd.h
 +++ b/src/ap/hostapd.h
-@@ -204,6 +204,16 @@
+@@ -199,6 +199,16 @@
  		u64 bss_transition_response_rx;
  	} wnm;
  };
@@ -66,7 +66,7 @@ Subject: [PATCH] AP: prefer a ready 5 GHz MLD partner on first discovery only
  
  /**
   * struct hostapd_data - hostapd per-BSS data structure
-@@ -519,6 +529,7 @@
+@@ -533,6 +543,7 @@
  	struct hostapd_mld *mld;
  	struct dl_list link;
  	u8 mld_link_id;
@@ -76,7 +76,7 @@ Subject: [PATCH] AP: prefer a ready 5 GHz MLD partner on first discovery only
  	struct mld_link_info partner_links[MAX_NUM_MLD_LINKS];
 --- a/src/ap/beacon.c
 +++ b/src/ap/beacon.c
-@@ -1336,6 +1336,76 @@
+@@ -1428,6 +1428,79 @@
  
  
  #ifdef CONFIG_IEEE80211BE
@@ -121,8 +121,11 @@ Subject: [PATCH] AP: prefer a ready 5 GHz MLD partner on first discovery only
 +		return false;
 +
 +	if (!ml_discovery &&
-+	    (!elems->eht_capabilities ||
-+	     elems->eht_capabilities_len < IEEE80211_EHT_CAPAB_MIN_LEN))
++	    !((elems->eht_capabilities &&
++	       elems->eht_capabilities_len >= IEEE80211_EHT_CAPAB_MIN_LEN) ||
++	      (elems->he_capabilities &&
++	       elems->he_capabilities_len >= IEEE80211_HE_CAPAB_MIN_LEN) ||
++	      elems->vht_capabilities))
 +		return false;
 +	if (ap_get_sta(hapd, addr) || !mlo_5ghz_available(hapd) ||
 +	    os_get_reltime(&now) < 0)
@@ -153,7 +156,7 @@ Subject: [PATCH] AP: prefer a ready 5 GHz MLD partner on first discovery only
  static bool parse_ml_probe_req(const struct ieee80211_eht_ml *ml, size_t ml_len,
  			       int *mld_id, u16 *links)
  {
-@@ -1441,6 +1511,7 @@
+@@ -1533,6 +1606,7 @@
  #ifdef CONFIG_IEEE80211BE
  	int mld_id;
  	u16 links;
@@ -161,7 +164,7 @@ Subject: [PATCH] AP: prefer a ready 5 GHz MLD partner on first discovery only
  #endif /* CONFIG_IEEE80211BE */
  	struct hostapd_ubus_request req = {
  		.type = HOSTAPD_UBUS_PROBE_REQ,
-@@ -1703,9 +1774,15 @@
+@@ -1816,9 +1890,15 @@
  	os_memset(&params, 0, sizeof(params));
  
  #ifdef CONFIG_IEEE80211BE

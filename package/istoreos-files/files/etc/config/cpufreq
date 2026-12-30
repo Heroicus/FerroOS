@@ -1,4 +1,4 @@
 config cpufreq
 	option governor 'performance'
-	option minfreq '688128'
+	option minfreq '500000'
 	option maxfreq '1200000'

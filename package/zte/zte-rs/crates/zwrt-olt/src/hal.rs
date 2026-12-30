@@ -80,6 +80,32 @@ impl PonFamily {
         }
     }
 
+    /// Upstream DBA BWmap scheduling budget in `GrantEntry` start/stop units per 125 us frame.
+    ///
+    /// On ZX279201 TDBA (`mapa_gpon`/`mapb_gpon`), both `Gpon` (1 byte/tick) and `GponSym`
+    /// (2 bytes/tick at 2.48832 Gbps) share the fixed 19,440-tick frame (`0..=19_439`).
+    /// For `XgPon`/`XgsPon` (`ODBA`), `GrantEntry` uses wire bytes (`38_880`/`155_520`),
+    /// which `XgponMacHal` converts to 4-byte XGTC words.
+    #[inline]
+    pub const fn bwmap_frame_units(self) -> u32 {
+        match self {
+            Self::Gpon | Self::GponSym => 19_440,
+            Self::XgPon => 38_880,
+            Self::XgsPon => 155_520,
+            Self::Epon1G | Self::Epon10G => 0,
+        }
+    }
+
+    /// Number of upstream wire bytes carried per `GrantEntry` unit.
+    /// (`GponSym` runs TDBA on 1.25G-byte ticks, so 1 tick = 2 wire bytes = 128 kbps.)
+    #[inline]
+    pub const fn bwmap_bytes_per_unit(self) -> u32 {
+        match self {
+            Self::GponSym => 2,
+            _ => 1,
+        }
+    }
+
     /// Upstream line rate in bits per second.
     #[inline]
     pub const fn upstream_rate_bps(self) -> u64 {
@@ -494,6 +520,14 @@ mod tests {
         assert_eq!(PonFamily::GponSym.upstream_frame_bytes(), 38_880);
         assert_eq!(PonFamily::XgPon.upstream_frame_bytes(), 38_880);
         assert_eq!(PonFamily::XgsPon.upstream_frame_bytes(), 155_520);
+        assert_eq!(PonFamily::Gpon.bwmap_frame_units(), 19_440);
+        assert_eq!(PonFamily::GponSym.bwmap_frame_units(), 19_440);
+        assert_eq!(PonFamily::XgPon.bwmap_frame_units(), 38_880);
+        assert_eq!(PonFamily::XgsPon.bwmap_frame_units(), 155_520);
+        assert_eq!(PonFamily::Epon1G.bwmap_frame_units(), 0);
+        assert_eq!(PonFamily::Gpon.bwmap_bytes_per_unit(), 1);
+        assert_eq!(PonFamily::GponSym.bwmap_bytes_per_unit(), 2);
+        assert_eq!(PonFamily::XgPon.bwmap_bytes_per_unit(), 1);
         assert_eq!(PonFamily::Gpon.default_traffic_alloc_id(1, 1), 256);
         assert_eq!(PonFamily::XgPon.default_traffic_alloc_id(1, 1), 1024);
     }

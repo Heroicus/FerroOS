@@ -8,12 +8,12 @@ export const NAV_DOMAINS = [
     id: 'F1',
     menuId: 'M1',
     key: 'overview',
-    title: '网络总览',
+    title: '运行总览',
     icon: 'grid',
     group: 'main',
     defaultSub: 'overview',
     routes: [
-      { id: 'overview', route: 'overview', title: '网络总览' },
+      { id: 'overview', route: 'overview', title: '运行总览' },
       { id: 'timemachine', route: 'overview/timemachine', title: '运行回放' },
       { id: 'resources', route: 'overview/resources', title: '系统资源' },
       { id: 'connections', route: 'overview/connections', title: '连接列表' },
@@ -95,7 +95,7 @@ export const NAV_DOMAINS = [
       { id: 'vpn', route: 'security/vpn', title: 'IPsec 与 VPN' },
       { id: 'access', route: 'security/access', title: '访问安全' },
     ],
-    subAliases: { rules: 'rules', ipsec: 'ipsec', 'ipsec-gw': 'ipsec-gw', wireguard: 'wireguard', proxy: 'proxy', portal: 'portal', pppoe: 'pppoe' },
+    subAliases: { rules: 'rules', ipsec: 'ipsec', 'ipsec-gw': 'ipsec-gw', 'npu-proxy': 'npu-proxy', wireguard: 'wireguard', proxy: 'proxy', portal: 'portal', pppoe: 'pppoe' },
   },
   {
     id: 'F7',
@@ -126,7 +126,7 @@ export const NAV_DOMAINS = [
     group: 'sys',
     defaultSub: 'ota',
     routes: [
-      { id: 'setup', route: 'system/setup', title: '初始化设置' },
+      { id: 'setup', route: 'system/setup', title: '一键满速向导' },
       { id: 'general', route: 'system/general', title: '常规设置' },
       { id: 'ledger', route: 'system/ledger', title: '配置记录' },
       { id: 'artifacts', route: 'system/artifacts', title: '备份恢复' },
@@ -158,11 +158,7 @@ export const NAV_DOMAINS = [
 ];
 
 export const SIDEBAR_SUBMENUS = {
-  overview: [
-    { route: 'overview', title: '运行总览' },
-    { route: 'overview/connections', title: '活跃连接' },
-    { route: 'overview/resources', title: '系统资源' },
-  ],
+  overview: [],
   clients: [
     { route: 'clients/list', title: '在线终端' },
     { route: 'clients/policy', title: '分组与管控' },
@@ -171,6 +167,7 @@ export const SIDEBAR_SUBMENUS = {
     { route: 'traffic/qos', title: '智能流控' },
     { route: 'traffic/apps', title: '应用管控' },
     { route: 'traffic/history', title: '流量统计' },
+    { route: 'overview/connections', title: '活跃连接' },
   ],
   wan: [
     { route: 'wan/pon', title: '光模块与 PON' },
@@ -192,9 +189,8 @@ export const SIDEBAR_SUBMENUS = {
     { route: 'security/access', title: '访问与远程' },
   ],
   services: [
-    { route: 'services/dhcp', title: 'DHCP 与绑定' },
+    { route: 'services/dhcp', title: 'DHCP 与局域网' },
     { route: 'services/dns', title: 'DNS 策略' },
-    { route: 'services/lan', title: '局域网与路由' },
     { route: 'services/access', title: '接入认证' },
     { route: 'services/ddns', title: 'DDNS 与转发' },
     { route: 'services/storage', title: '存储与共享' },
@@ -202,6 +198,7 @@ export const SIDEBAR_SUBMENUS = {
   ],
   system: [
     { route: 'system/ota', title: '常规与更新' },
+    { route: 'overview/resources', title: '系统资源' },
     { route: 'system/extensions', title: '软件商店' },
     { route: 'system/services', title: '服务与计划' },
     { route: 'system/logs', title: '日志与进程' },
@@ -213,36 +210,69 @@ export const SIDEBAR_SUBMENUS = {
   ],
 };
 
-const CROSS_DOMAIN_REDIRECTS = {
+const ROUTE_ALIASES = {
   'overview/timemachine': { domain: 'lab', subRoute: 'blackbox', hash: '#lab/blackbox' },
+  'traffic/connections': { domain: 'overview', subRoute: 'connections', hash: '#overview/connections' },
   'traffic/limits': { domain: 'clients', subRoute: 'list', hash: '#clients/list' },
-  'traffic/routing': { domain: 'wan', subRoute: 'multiwan', hash: '#wan/multiwan', initialTab: 'routes' },
+  'traffic/routing': { domain: 'wan', subRoute: 'multiwan', hash: '#wan/multiwan', tab: 'routes' },
+  'traffic/iface-limits': { domain: 'traffic', subRoute: 'qos', hash: '#traffic/qos', tab: 'iface' },
+  'wan/uplink': { domain: 'wan', subRoute: 'multiwan', hash: '#wan/multiwan' },
+  'wan/pon-alarms': { domain: 'wan', subRoute: 'pon', hash: '#wan/pon', tab: 'status' },
+  'wan/port-vlan': { domain: 'wan', subRoute: 'interfaces', hash: '#wan/interfaces', tab: 'devices' },
+  'wireless/smart': { domain: 'wireless', subRoute: 'roaming', hash: '#wireless/roaming', tab: 'tuning' },
+  'wireless/wifi-smart': { domain: 'wireless', subRoute: 'roaming', hash: '#wireless/roaming', tab: 'tuning' },
+  'clients/behavior': { domain: 'clients', subRoute: 'policy', hash: '#clients/policy', tab: 'web' },
   'security/portal': { domain: 'services', subRoute: 'access', hash: '#services/access' },
   'security/pppoe': { domain: 'services', subRoute: 'access-pppoe', hash: '#services/access-pppoe' },
+  'security/lan-guard': { domain: 'security', subRoute: 'firewall', hash: '#security/firewall', tab: 'languard' },
+  'security/web-port': { domain: 'security', subRoute: 'access', hash: '#security/access', tab: 'ssh' },
+  'services/lan': { domain: 'services', subRoute: 'dhcp', hash: '#services/dhcp', tab: 'lan' },
+  'services/routes': { domain: 'services', subRoute: 'dhcp', hash: '#services/dhcp', tab: 'routes' },
+  'services/devices': { domain: 'wan', subRoute: 'interfaces', hash: '#wan/interfaces', tab: 'devices' },
+  'services/speedtest': { domain: 'services', subRoute: 'tools', hash: '#services/tools', tab: 'speed' },
+  'system/resources': { domain: 'overview', subRoute: 'resources', hash: '#overview/resources' },
+  'system/power': { domain: 'system', subRoute: 'ota', hash: '#system/ota', tab: 'power' },
+  'system/ops-quick': { domain: 'system', subRoute: 'services', hash: '#system/services', tab: 'cron' },
 };
 
 const SIDEBAR_SUB_ALIASES = {
   'overview/overview': 'overview',
+  'clients/behavior': 'clients/policy',
+  'traffic/connections': 'overview/connections',
   'traffic/lowlat': 'traffic/qos',
+  'traffic/iface-limits': 'traffic/qos',
   'wan/ipv6': 'wan/interfaces',
   'wan/usb': 'wan/multiwan',
+  'wan/uplink': 'wan/multiwan',
+  'wan/pon-alarms': 'wan/pon',
+  'wan/port-vlan': 'wan/interfaces',
   'wireless/ssids': 'wireless/radios',
   'wireless/wifi7': 'wireless/radios',
   'wireless/spectrum': 'wireless/radios',
   'wireless/roam': 'wireless/roaming',
+  'wireless/smart': 'wireless/roaming',
+  'wireless/wifi-smart': 'wireless/roaming',
   'security/rules': 'security/firewall',
+  'security/lan-guard': 'security/firewall',
   'security/ipsec': 'security/vpn',
   'security/ipsec-gw': 'security/proxy',
+  'security/npu-proxy': 'security/proxy',
   'security/wireguard': 'security/vpn',
   'security/ddnsto': 'security/access',
-  'services/routes': 'services/lan',
-  'services/devices': 'services/lan',
+  'security/web-port': 'security/access',
+  'services/lan': 'services/dhcp',
+  'services/routes': 'services/dhcp',
+  'services/devices': 'services/dhcp',
   'services/access-pppoe': 'services/access',
   'services/apps': 'services/ddns',
   'services/upnp': 'services/ddns',
   'services/socat': 'services/ddns',
   'services/terminal': 'services/tools',
+  'services/speedtest': 'services/tools',
+  'system/resources': 'overview/resources',
   'system/setup': 'system/ota',
+  'system/power': 'system/ota',
+  'system/ops-quick': 'system/services',
   'system/artifacts': 'system/backup',
   'system/maintenance': 'system/backup',
   'system/transactions': 'system/backup',
@@ -255,6 +285,10 @@ const SIDEBAR_SUB_ALIASES = {
   'lab/probe': 'lab/hwdiag',
   'lab/verdicts': 'lab/hwdiag',
   'lab/ab': 'lab/hwdiag',
+};
+
+const ROUTE_PAGE_TITLES = {
+  'system/setup': '一键满速向导',
 };
 
 export function isSubVisibleForCaps(route, caps) {
@@ -287,12 +321,32 @@ export function defaultRouteForDomain(dom, caps) {
   return subs[0]?.route || defRoute;
 }
 
-export function resolveSidebarSubItem(domainKey, subRoute) {
-  const list = SIDEBAR_SUBMENUS[domainKey] || [];
-  if (!list.length) return null;
-  const raw = subRoute && subRoute !== domainKey ? `${domainKey}/${subRoute}` : domainKey;
+export function resolveSidebarDomain(domainKey, subRoute) {
+  const dom = domainKey || 'overview';
+  const raw = subRoute && subRoute !== dom ? `${dom}/${subRoute}` : dom;
   const target = SIDEBAR_SUB_ALIASES[raw] || raw;
+  for (const [k, items] of Object.entries(SIDEBAR_SUBMENUS)) {
+    if (items.some((it) => it.route === target)) return k;
+  }
+  return dom;
+}
+
+export function resolveSidebarSubItem(domainKey, subRoute) {
+  const dom = domainKey || 'overview';
+  const raw = subRoute && subRoute !== dom ? `${dom}/${subRoute}` : dom;
+  const target = SIDEBAR_SUB_ALIASES[raw] || raw;
+  const ownerDomain = resolveSidebarDomain(dom, subRoute);
+  const list = SIDEBAR_SUBMENUS[ownerDomain] || [];
+  if (!list.length) return null;
   return list.find((it) => it.route === target) || list[0];
+}
+
+export function resolveRouteTitle(domainKey, subRoute) {
+  const dom = domainKey || 'overview';
+  const raw = subRoute && subRoute !== dom ? `${dom}/${subRoute}` : dom;
+  if (Object.hasOwn(ROUTE_PAGE_TITLES, raw)) return ROUTE_PAGE_TITLES[raw];
+  const activeSub = resolveSidebarSubItem(dom, subRoute);
+  return activeSub ? activeSub.title : findDomain(resolveSidebarDomain(dom, subRoute)).title;
 }
 
 const VIEW_LOADERS = {
@@ -322,12 +376,14 @@ export function getAllCanonicalRoutes() {
 }
 
 const EXTRA_SEARCH_ENTRIES = [
+  { domain: 'overview', domainTitle: '运行总览', route: 'overview', title: '运行总览', keywords: '首页 总览 仪表盘 光路 拓扑 流量 端口 概览' },
   { domain: 'system', domainTitle: '系统设置', route: 'system/setup', title: '一键满速配置向导', keywords: '新手 向导 一键 优化 满速 提速 跑不满 千兆 2.5g 初始化' },
   { domain: 'clients', domainTitle: '终端管理', route: 'clients/list', title: '在线终端与硬件限速', keywords: '设备 终端 限速 速率 上行 下行 配额 黑名单 mac' },
   { domain: 'clients', domainTitle: '终端管理', route: 'clients/policy', title: '终端分组、连接数与分时段管控', keywords: '分组 管控 策略 连接数 connlimit 分时段 定时 断网' },
   { domain: 'traffic', domainTitle: '流控与加速', route: 'traffic/qos', title: '智能流控与低延迟加速', keywords: 'qos sqm 延迟 游戏 满速 流控 队列' },
   { domain: 'traffic', domainTitle: '流控与加速', route: 'traffic/apps', title: '应用识别与 L7 管控', keywords: '应用 识别 拦截 限速 自定义 协议 微信 抖音 游戏' },
   { domain: 'traffic', domainTitle: '流控与加速', route: 'traffic/history', title: '流量统计与排行榜 (24h/7d/30d)', keywords: '流量 报表 统计 排行 导出 csv 历史' },
+  { domain: 'traffic', domainTitle: '流控与加速', route: 'overview/connections', title: '活跃连接与会话追踪', keywords: '活跃 连接 会话 conntrack 流量 五元组 加速' },
   { domain: 'wan', domainTitle: '宽带与光口', route: 'wan/pon', title: '光模块、PON 注册与光衰', keywords: '光猫 pon gpon xgpon epon loid sn 光功率 光衰' },
   { domain: 'wan', domainTitle: '宽带与光口', route: 'wan/multiwan', title: '多线拨号、负载均衡与运营商分流', keywords: '宽带 拨号 pppoe 多拨 重拨 电信 联通 移动 教育网 权重 均衡 分流' },
   { domain: 'wan', domainTitle: '宽带与光口', route: 'wan/interfaces', title: '接口与端口 (IPv6 / SFP / LAN)', keywords: '接口 设备 网桥 lan wan wan6 ipv6 pd sfp 2.5g' },
@@ -338,15 +394,16 @@ const EXTRA_SEARCH_ENTRIES = [
   { domain: 'security', domainTitle: '安全与代理', route: 'security/firewall', title: '防火墙与自定义规则', keywords: '防火墙 规则 端口 放行 拦截' },
   { domain: 'security', domainTitle: '安全与代理', route: 'security/nat', title: '端口转发与 DMZ', keywords: '端口转发 端口映射 nat dmz' },
   { domain: 'security', domainTitle: '安全与代理', route: 'security/access', title: '访问安全、SSH 与 DDNSTO 远程控制', keywords: '访问 密码 会话 ssh ddnsto 远程控制 内网穿透' },
-  { domain: 'services', domainTitle: '内网服务', route: 'services/dhcp', title: 'DHCP 与静态 IP 绑定', keywords: 'dhcp 静态绑定 租约 arp 邻居' },
+  { domain: 'services', domainTitle: '内网服务', route: 'services/dhcp', title: 'DHCP、局域网与静态路由', keywords: 'dhcp 静态绑定 租约 arp 邻居 lan 局域网 静态路由 网关 路由表' },
   { domain: 'services', domainTitle: '内网服务', route: 'services/dns', title: 'DNS 策略与上游解析', keywords: 'dns 解析 缓存 上游 doh' },
-  { domain: 'services', domainTitle: '内网服务', route: 'services/lan', title: '局域网网段与静态路由', keywords: 'lan 局域网 静态路由 网关 路由表' },
+  { domain: 'services', domainTitle: '内网服务', route: 'services/dhcp?tab=routes', title: '静态路由与局域网网段', keywords: 'lan 局域网 静态路由 网关 路由表' },
   { domain: 'services', domainTitle: '内网服务', route: 'services/access', title: '接入认证 (访客 Portal / PPPoE 服务器)', keywords: 'portal 访客 认证 门户 授权码 pppoe 拨号 服务器 账号' },
   { domain: 'services', domainTitle: '内网服务', route: 'services/ddns', title: 'DDNS 动态域名与 UPnP 映射', keywords: 'ddns 动态域名 upnp natpmp 自动映射' },
   { domain: 'services', domainTitle: '内网服务', route: 'services/socat', title: 'IPv4/IPv6 端口转发 (socat)', keywords: 'socat ipv6 ipv4 端口转发 转发 映射 穿透' },
   { domain: 'services', domainTitle: '内网服务', route: 'services/storage', title: '存储与共享 (USB / SMB / 远程 CIFS)', keywords: '存储 共享 usb 磁盘 挂载 smb ksmbd samba cifs 文件' },
   { domain: 'services', domainTitle: '内网服务', route: 'services/tools', title: '网络工具箱 (Ping / 路由追踪 / 终端)', keywords: 'ping traceroute nslookup 诊断 终端 ttyd' },
   { domain: 'system', domainTitle: '系统设置', route: 'system/ota', title: '常规设置与固件在线升级 (OTA)', keywords: '常规 主机名 时区 固件 升级 ota 刷机' },
+  { domain: 'system', domainTitle: '系统设置', route: 'overview/resources', title: '系统资源与芯片温控', keywords: '资源 cpu 内存 温度 npu 硬件 负载' },
   { domain: 'system', domainTitle: '系统设置', route: 'system/extensions', title: '软件商店与中文插件管理', keywords: '软件商店 软件包 插件 apk 安装 卸载 升级 tailscale zerotier frpc aria2' },
   { domain: 'system', domainTitle: '系统设置', route: 'system/services', title: '系统服务与计划任务 (Cron)', keywords: '服务 启动项 计划任务 cron 定时重启' },
   { domain: 'system', domainTitle: '系统设置', route: 'system/logs', title: '系统日志与运行进程', keywords: '日志 内核 进程 内存 排查' },
@@ -382,7 +439,7 @@ export function parseHash(rawHash) {
   }
   const qIdx = clean.indexOf('?');
   const pathPart = qIdx >= 0 ? clean.slice(0, qIdx) : clean;
-  const query = qIdx >= 0 ? clean.slice(qIdx) : '';
+  const rawQuery = qIdx >= 0 ? clean.slice(qIdx + 1) : '';
   const [seg0, ...rest] = pathPart.split('/').filter(Boolean);
   const dom = NAV_DOMAINS.find((d) => d.key === seg0);
   if (!dom) {
@@ -390,12 +447,38 @@ export function parseHash(rawHash) {
   }
   const sub = rest.join('/') || dom.defaultSub;
   const rawKey = sub && sub !== dom.key ? `${dom.key}/${sub}` : dom.key;
-  if (CROSS_DOMAIN_REDIRECTS[rawKey]) {
-    const redir = CROSS_DOMAIN_REDIRECTS[rawKey];
-    return query ? { ...redir, hash: `${redir.hash}${query}` } : { ...redir };
+  const params = rawQuery ? new URLSearchParams(rawQuery) : null;
+  const explicitTab = params ? String(params.get('tab') || '').trim() : '';
+
+  const alias = ROUTE_ALIASES[rawKey];
+  if (alias) {
+    const mergedParams = new URLSearchParams(rawQuery);
+    const effectiveTab = explicitTab || alias.tab || '';
+    if (effectiveTab && !mergedParams.has('tab')) mergedParams.set('tab', effectiveTab);
+    const qs = mergedParams.toString();
+    const out = {
+      domain: alias.domain,
+      subRoute: alias.subRoute,
+      hash: qs ? `${alias.hash}?${qs}` : alias.hash,
+    };
+    if (effectiveTab) {
+      out.tab = effectiveTab;
+      out.initialTab = effectiveTab;
+    }
+    return out;
   }
+
   const canonicalHash = sub && sub !== dom.key ? `#${dom.key}/${sub}` : `#${dom.key}`;
-  return { domain: dom.key, subRoute: sub, hash: query ? `${canonicalHash}${query}` : canonicalHash };
+  const out = {
+    domain: dom.key,
+    subRoute: sub,
+    hash: rawQuery ? `${canonicalHash}?${rawQuery}` : canonicalHash,
+  };
+  if (explicitTab) {
+    out.tab = explicitTab;
+    out.initialTab = explicitTab;
+  }
+  return out;
 }
 
 function renderFallbackView(domainMeta, subRoute, err) {

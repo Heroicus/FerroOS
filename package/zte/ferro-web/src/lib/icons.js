@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
-// FerroOS 6.1.5 Apple Precision Hardware & Multi-Layer Vector Icon System (Pure DOM SVG, Zero Raster)
+// FerroOS 6.2.0 Apple Precision Hardware & Multi-Layer Vector Icon System (Pure DOM SVG, Zero Raster)
 
 import { h, svgEl } from './dom.js';
 import { renderBespokeSvg } from './bespoke-svgs.js';

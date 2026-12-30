@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-only
-// FerroOS 6.1.5 Apple macOS 27 / iOS 27 Liquid Glass Shell (Zero Jargon, Safe Logout Dialog, Real-Time SSE)
+// FerroOS 6.2.0 Apple macOS 27 / iOS 27 Liquid Glass Shell (Zero Jargon, Safe Logout Dialog, Real-Time SSE)
 
 import { overviewLink, optical } from '../views/overview/link.js';
-import { h, clearEl as clear, ponInfo, renderAlert, fmtDuration, fmtBitRate, fmtTimestamp, renderForgeField, isUserBusyIn, preserveUiState } from '../lib/ui-kit.js';
+import { h, clearEl as clear, morphNode, patchChildren, isSubtreeEqual, ponInfo, renderAlert, fmtDuration, fmtBitRate, fmtTimestamp, renderForgeField, isUserBusyIn, preserveUiState } from '../lib/ui-kit.js';
 import { normalizeTxPayload, isTxPending, isTxFailed, formatTxDomains } from '../lib/api.js';
 import {
   defaultRouteForDomain,
@@ -11,6 +11,8 @@ import {
   findDomain,
   getSearchableRoutes,
   renderDomainRoute,
+  resolveRouteTitle,
+  resolveSidebarDomain,
   resolveSidebarSubItem,
 } from '../lib/router.js';
 
@@ -39,9 +41,8 @@ export const ROUTE_TOPIC_MAP = {
   'security/firewall': ['firewall'],
   'security/nat': ['nat'],
   'security/access': ['access'],
-  'services/dhcp': ['dhcp'],
+  'services/dhcp': ['dhcp', 'lan'],
   'services/dns': ['dns'],
-  'services/lan': ['lan'],
   'services/access': ['portal'],
   'services/ddns': ['ddns', 'upnp'],
   'services/storage': ['storage'],
@@ -244,6 +245,10 @@ export function mountAppShell({ rootEl, store, api, sse = null, onLoginSuccess, 
   };
   let passwordStatusProbed = false;
   let passwordPromptShown = false;
+  let setupStatusProbed = false;
+  let setupProbePending = false;
+  let showSetupPill = false;
+  let setupAutoNavigated = false;
   let otaInfo = null;
   let otaProbed = false;
   let otaPromptShown = false;
@@ -251,7 +256,7 @@ export function mountAppShell({ rootEl, store, api, sse = null, onLoginSuccess, 
   const isCompactViewport = () => typeof window !== 'undefined' && window.innerWidth <= 640;
   let compactTopbar = isCompactViewport();
   let lastRouteDomain = '';
-  let expandedDomains = new Set([store.getState().route?.domain || 'overview']);
+  let expandedDomains = new Set([resolveSidebarDomain(store.getState().route?.domain, store.getState().route?.subRoute)]);
 
   let sidebarHost, topbarHost, bannerHost, subnavHost, viewHost, dockHost, moreSheetHost, drawerHost, modalHost, logoutModalHost, cmdkHost, netAlertHost, toastHost, veilHost;
   const dismissedAlertIds = new Set();
@@ -398,14 +403,58 @@ export function mountAppShell({ rootEl, store, api, sse = null, onLoginSuccess, 
     setTimeout(() => { try { f1.input.focus(); } catch (_) {} }, 30);
   }
 
+  const isInSetupRoute = () => {
+    const r = store.getState().route;
+    return r?.domain === 'system' && r?.subRoute === 'setup';
+  };
+
   function maybePromptSetPassword() {
     if (!isPasswordEmpty() || passwordPromptShown || !shellMounted) return;
+    if (setupProbePending || showSetupPill || isInSetupRoute()) return;
     passwordPromptShown = true;
     Promise.resolve().then(() => {
       if (!isPasswordEmpty() || !shellMounted || !store.getState().auth.authenticated) return;
+      if (showSetupPill || isInSetupRoute()) { passwordPromptShown = false; return; }
       if (store.getState().modal?.open) { passwordPromptShown = false; return; }
       openSetPasswordModal();
     });
+  }
+
+  async function probeSetupStatus() {
+    if (setupStatusProbed) return;
+    setupStatusProbed = true;
+    setupProbePending = true;
+    if (typeof api?.get !== 'function') {
+      setupProbePending = false;
+      return;
+    }
+    try {
+      const res = await api.get('/api/system/setup/audit');
+      if (!shellMounted || !store.getState().auth.authenticated) return;
+      if (res && typeof res.setup_completed === 'boolean') {
+        if (res.setup_completed === false) {
+          try { if (typeof localStorage !== 'undefined') localStorage.removeItem('ferro_setup_done'); } catch (_) {}
+          showSetupPill = true;
+          renderTopbar();
+          const st = store.getState();
+          if (!setupAutoNavigated && st.viewMode !== 'replay' && !isInSetupRoute()) {
+            setupAutoNavigated = true;
+            if (st.modal?.open) store.closeModal();
+            store.navigate('system/setup');
+          }
+        } else {
+          showSetupPill = false;
+          setupAutoNavigated = true;
+          renderTopbar();
+        }
+      }
+    } catch (_) {
+    } finally {
+      setupProbePending = false;
+      if (shellMounted && store.getState().auth.authenticated && isPasswordEmpty()) {
+        maybePromptSetPassword();
+      }
+    }
   }
 
   async function probePasswordStatus() {
@@ -741,12 +790,12 @@ export function mountAppShell({ rootEl, store, api, sse = null, onLoginSuccess, 
     const st = store.getState();
     const board = extractBoardIdentity(st);
     const home = st.overview?.home || null;
-    const activeDomain = st.route.domain || 'overview';
+    const activeDomain = resolveSidebarDomain(st.route.domain, st.route.subRoute);
     if (activeDomain !== lastRouteDomain) {
       lastRouteDomain = activeDomain;
       expandedDomains = new Set([activeDomain]);
     }
-    const activeSub = resolveSidebarSubItem(activeDomain, st.route.subRoute);
+    const activeSub = resolveSidebarSubItem(st.route.domain, st.route.subRoute);
     const activeSubRoute = activeSub ? activeSub.route : '';
     const clientTotal = home?.clients?.total;
     const uptime = home?.device?.uptime_sec;
@@ -908,7 +957,7 @@ export function mountAppShell({ rootEl, store, api, sse = null, onLoginSuccess, 
   function renderMobileSubnav(st = store.getState()) {
     if (!subnavHost) return;
     clear(subnavHost);
-    const activeDomain = st.route.domain || 'overview';
+    const activeDomain = resolveSidebarDomain(st.route.domain, st.route.subRoute);
     const caps = st.capabilities || st.overview?.capabilities || null;
     const subItems = filterSubmenusForCaps(activeDomain, caps);
     if (subItems.length <= 1) {
@@ -918,25 +967,33 @@ export function mountAppShell({ rootEl, store, api, sse = null, onLoginSuccess, 
     }
     subnavHost.hidden = false;
     subnavHost.removeAttribute('hidden');
-    const activeSub = resolveSidebarSubItem(activeDomain, st.route.subRoute);
+    const activeSub = resolveSidebarSubItem(st.route.domain, st.route.subRoute);
     const activeSubRoute = activeSub ? activeSub.route : '';
+    let activePillEl = null;
     for (const sub of subItems) {
       const isCur = sub.route === activeSubRoute;
-      subnavHost.appendChild(
-        h(
-          'button',
-          {
-            type: 'button',
-            class: `wb-subnav-pill${isCur ? ' active' : ''}`,
-            'aria-current': isCur ? 'page' : null,
-            onClick: () => {
-              store.setMobileNav(false);
-              store.navigate(sub.route);
-            },
+      const pill = h(
+        'button',
+        {
+          type: 'button',
+          class: `wb-subnav-pill${isCur ? ' active' : ''}`,
+          'aria-current': isCur ? 'page' : null,
+          onClick: () => {
+            store.setMobileNav(false);
+            store.navigate(sub.route);
           },
-          sub.title
-        )
+        },
+        sub.title
       );
+      if (isCur) activePillEl = pill;
+      subnavHost.appendChild(pill);
+    }
+    if (activePillEl && typeof activePillEl.scrollIntoView === 'function') {
+      const reveal = () => {
+        try { activePillEl.scrollIntoView({ inline: 'nearest', block: 'nearest' }); } catch (_) {}
+      };
+      if (typeof requestAnimationFrame === 'function') requestAnimationFrame(reveal);
+      else reveal();
     }
   }
 
@@ -944,7 +1001,7 @@ export function mountAppShell({ rootEl, store, api, sse = null, onLoginSuccess, 
     if (!dockHost) return;
     clear(dockHost);
     dockClientCountEl = null;
-    const activeDomain = st.route.domain || 'overview';
+    const activeDomain = resolveSidebarDomain(st.route.domain, st.route.subRoute);
     const caps = st.capabilities || st.overview?.capabilities || null;
     const clientTotal = st.overview?.home?.clients?.total;
     const hasWireless = !(caps?.has_wifi === false && caps?.has_fttr === false);
@@ -1006,8 +1063,8 @@ export function mountAppShell({ rootEl, store, api, sse = null, onLoginSuccess, 
     if (!st.mobileNavOpen) return;
     const board = extractBoardIdentity(st);
     const uptime = st.overview?.home?.device?.uptime_sec;
-    const activeDomain = st.route.domain || 'overview';
-    const activeSub = resolveSidebarSubItem(activeDomain, st.route.subRoute);
+    const activeDomain = resolveSidebarDomain(st.route.domain, st.route.subRoute);
+    const activeSub = resolveSidebarSubItem(st.route.domain, st.route.subRoute);
     const activeSubRoute = activeSub ? activeSub.route : '';
     const caps = st.capabilities || st.overview?.capabilities || null;
     const subItems = filterSubmenusForCaps(activeDomain, caps);
@@ -1184,8 +1241,7 @@ export function mountAppShell({ rootEl, store, api, sse = null, onLoginSuccess, 
     if (!topbarHost) return;
     clear(topbarHost);
     const st = store.getState();
-    const dom = findDomain(st.route.domain);
-    const activeSub = resolveSidebarSubItem(st.route.domain, st.route.subRoute);
+    const pageTitle = resolveRouteTitle(st.route.domain, st.route.subRoute);
 
     topbarHost.appendChild(
       h(
@@ -1201,7 +1257,7 @@ export function mountAppShell({ rootEl, store, api, sse = null, onLoginSuccess, 
       )
     );
     topbarHost.appendChild(h('span', { class: 'mobile-only-logo' }, renderBrandLogoSvg({ size: 28 })));
-    topbarHost.appendChild(h('h1', { class: 'tb-title stage-page-title page-title' }, activeSub ? activeSub.title : dom.title));
+    topbarHost.appendChild(h('h1', { class: 'tb-title stage-page-title page-title' }, pageTitle));
     tbStatusTextEl = h('span', null, '');
     tbRttEl = h('span', { class: 'mono', style: { display: 'none' } }, '');
     tbStatusEl = h('span', { class: 'tb-status live-sync-pill is-warn' }, h('i', { class: 'tb-dot' }), tbStatusTextEl, tbRttEl);
@@ -1241,51 +1297,78 @@ export function mountAppShell({ rootEl, store, api, sse = null, onLoginSuccess, 
     const tools = h(
       'div',
       { class: 'tb-tools utility-cluster' },
-      dismissedCount > 0
-        ? h(
-            'button',
-            {
-              type: 'button',
-              class: 'btn btn-sm net-alert-reopen-pill',
-              title: '查看当前未恢复的隧道或代理异常提醒',
-              onClick: () => {
-                for (const a of activeNetAlerts) dismissedAlertIds.delete(a.id);
-                renderNetworkAlerts();
-                renderTopbar();
+      ...(() => {
+        const pills = [];
+        if (dismissedCount > 0) {
+          pills.push(
+            h(
+              'button',
+              {
+                type: 'button',
+                class: 'btn btn-sm net-alert-reopen-pill',
+                title: '查看当前未恢复的隧道或代理异常提醒',
+                onClick: () => {
+                  for (const a of activeNetAlerts) dismissedAlertIds.delete(a.id);
+                  renderNetworkAlerts();
+                  renderTopbar();
+                },
               },
-            },
-            renderUiIconSvg('warn', 14),
-            `异常提醒 (${dismissedCount})`
-          )
-        : null,
-      isPasswordEmpty()
-        ? h(
-            'button',
-            {
-              type: 'button',
-              class: 'btn btn-sm pw-empty-pill',
-              title: '点击设置管理员密码',
-              'aria-label': '设置管理员密码',
-              onClick: () => {
-                store.setMobileNav(false);
-                openSetPasswordModal();
+              renderUiIconSvg('warn', 14),
+              `异常提醒 (${dismissedCount})`
+            )
+          );
+        }
+        if (isPasswordEmpty()) {
+          pills.push(
+            h(
+              'button',
+              {
+                type: 'button',
+                class: 'btn btn-sm pw-empty-pill',
+                title: '点击设置管理员密码',
+                'aria-label': '设置管理员密码',
+                onClick: () => {
+                  store.setMobileNav(false);
+                  openSetPasswordModal();
+                },
               },
-            },
-            '未设密码'
-          )
-        : null,
-      otaEligible(otaInfo)
-        ? h(
-            'button',
-            {
-              type: 'button',
-              class: 'btn btn-sm wizard-pill',
-              title: `发现系统新版本 v${fmtVer(otaInfo.latest_version)}，点击前往升级`,
-              onClick: () => { store.setMobileNav(false); openOtaUpdateModal(otaInfo); },
-            },
-            `新版 v${fmtVer(otaInfo.latest_version)}`
-          )
-        : null,
+              '未设密码'
+            )
+          );
+        }
+        if (showSetupPill && !isInSetupRoute()) {
+          pills.push(
+            h(
+              'button',
+              {
+                type: 'button',
+                class: 'btn btn-sm wizard-pill',
+                title: '完成新机初始化与上网配置引导',
+                onClick: () => {
+                  store.setMobileNav(false);
+                  store.navigate('system/setup');
+                },
+              },
+              '新手引导'
+            )
+          );
+        }
+        if (otaEligible(otaInfo)) {
+          pills.push(
+            h(
+              'button',
+              {
+                type: 'button',
+                class: 'btn btn-sm wizard-pill',
+                title: `发现系统新版本 v${fmtVer(otaInfo.latest_version)}，点击前往升级`,
+                onClick: () => { store.setMobileNav(false); openOtaUpdateModal(otaInfo); },
+              },
+              `新版 v${fmtVer(otaInfo.latest_version)}`
+            )
+          );
+        }
+        return compactTopbar ? pills.slice(0, 1) : pills;
+      })(),
       h(
         'button',
         {
@@ -1640,6 +1723,14 @@ export function mountAppShell({ rootEl, store, api, sse = null, onLoginSuccess, 
             // Settled txStatus from POST response; ignore transient reload drop.
           }
           if (isRollback) notifyTxReverted();
+          else if (
+            isConfirm
+            && typeof window !== 'undefined'
+            && typeof window.dispatchEvent === 'function'
+            && typeof CustomEvent === 'function'
+          ) {
+            window.dispatchEvent(new CustomEvent('ferro:tx-confirmed'));
+          }
         } catch (err) {
           txActionInFlight = false;
           if (isConfirm) txConfirmSucceeded = false;
@@ -1864,8 +1955,9 @@ export function mountAppShell({ rootEl, store, api, sse = null, onLoginSuccess, 
     });
 
     const domainIconOf = (route) => {
-      const domKey = String(route || '').split('/')[0];
-      return findDomain(domKey)?.icon || 'overview';
+      const [seg0, ...rest] = String(route || '').split('?')[0].split('/');
+      const ownerKey = resolveSidebarDomain(seg0, rest.join('/'));
+      return findDomain(ownerKey)?.icon || 'overview';
     };
 
     const appendGroup = (label, items) => {
@@ -1969,7 +2061,7 @@ export function mountAppShell({ rootEl, store, api, sse = null, onLoginSuccess, 
     }
 
     const closeCmdk = () => { alive = false; store.setCmdkOpen(false); };
-    cmdkHost.appendChild(h('div', { class: 'overlay-backdrop', onClick: closeCmdk }));
+    cmdkHost.appendChild(h('div', { class: 'overlay-backdrop modal-top-backdrop', onClick: closeCmdk }));
     cmdkHost.appendChild(
       h(
         'div',
@@ -2043,7 +2135,7 @@ export function mountAppShell({ rootEl, store, api, sse = null, onLoginSuccess, 
     const visible = active.filter((a) => !dismissedAlertIds.has(a.id)).slice(0, 3);
     const nextDismissedCount = active.length - visible.length;
 
-    clear(netAlertHost);
+    const alertNodes = [];
     for (const a of visible) {
       const isErr = a.severity === 'error';
       const isProxy = a.source === 'proxy';
@@ -2126,7 +2218,7 @@ export function mountAppShell({ rootEl, store, api, sse = null, onLoginSuccess, 
         renderUiIconSvg('x', 14)
       );
 
-      netAlertHost.appendChild(
+      alertNodes.push(
         h(
           'article',
           {
@@ -2134,6 +2226,7 @@ export function mountAppShell({ rootEl, store, api, sse = null, onLoginSuccess, 
             role: 'alertdialog',
             'aria-label': a.title || '网络异常警告',
             'data-alert-id': a.id,
+            'data-key': a.id,
           },
           h(
             'div',
@@ -2162,6 +2255,7 @@ export function mountAppShell({ rootEl, store, api, sse = null, onLoginSuccess, 
         )
       );
     }
+    patchChildren(netAlertHost, alertNodes);
 
     if (nextDismissedCount !== lastDismissedAlertCount && shellMounted) {
       renderTopbar();
@@ -2170,17 +2264,19 @@ export function mountAppShell({ rootEl, store, api, sse = null, onLoginSuccess, 
 
   function renderToasts() {
     if (!toastHost) return;
-    clear(toastHost);
-    for (const t of store.getState().toasts) {
-      toastHost.appendChild(h('div', { class: `toast liquid-pill toast-${t.tone}` }, t.message));
-    }
+    patchChildren(
+      toastHost,
+      store.getState().toasts.map((t) => h('div', { class: `toast liquid-pill toast-${t.tone}`, 'data-key': String(t.id ?? t.message) }, t.message))
+    );
   }
 
   async function renderActiveView(force = false, { animate = true } = {}) {
     if (!viewHost) return;
     const st = store.getState();
-    const key = `${st.route.domain}/${st.route.subRoute}`;
-    viewHost.setAttribute('data-view', key);
+    const viewKey = `${st.route.domain}/${st.route.subRoute}`;
+    const routeTab = st.route?.tab || st.route?.initialTab || '';
+    const key = routeTab ? `${viewKey}?tab=${routeTab}` : viewKey;
+    viewHost.setAttribute('data-view', viewKey);
     if (!force && key === lastRenderRouteKey) return;
     const routeChanged = key !== lastRenderRouteKey;
     lastRenderRouteKey = key;
@@ -2226,10 +2322,11 @@ export function mountAppShell({ rootEl, store, api, sse = null, onLoginSuccess, 
     const routeKey = lastRenderRouteKey;
     silentRefreshInFlight = true;
     try {
-      const renderFn = () => renderDomainRoute(buildCtx(), st.route.domain, st.route.subRoute);
-      const nextNode = typeof api?.withSilentReuse === 'function'
-        ? await api.withSilentReuse(renderFn)
-        : await renderFn();
+      const ctx = buildCtx();
+      // A view loader can await imports. Only this render's reads may reuse the cache.
+      ctx.api = { ...api, get: (path, opts) => api.get(path, { silentReuse: true, ...opts }) };
+      const nextNode = await renderDomainRoute(ctx, st.route.domain, st.route.subRoute);
+      ctx.api.get = api.get; // handlers retained by the mounted view are foreground reads
       if (
         shellDestroyed
         || seq !== renderSeq
@@ -2244,7 +2341,59 @@ export function mountAppShell({ rootEl, store, api, sse = null, onLoginSuccess, 
         return;
       }
       if (!nextNode) return;
+      const hasInteractiveControl = (node) => {
+        if (!node || node.nodeType !== 1) return false;
+        const tag = String(node.tagName || '').toUpperCase();
+        if (tag === 'FORM' || tag === 'INPUT' || tag === 'SELECT' || tag === 'TEXTAREA') return true;
+        const kids = node.childNodes ? Array.from(node.childNodes) : (node.children || []);
+        for (const k of kids) if (hasInteractiveControl(k)) return true;
+        return false;
+      };
       preserveUiState(viewHost, () => {
+        const cur = viewHost.firstChild;
+        const sameShell = Boolean(
+          cur
+          && cur.nodeType === 1
+          && nextNode.nodeType === 1
+          && cur.tagName === nextNode.tagName
+          && (cur.namespaceURI || '') === (nextNode.namespaceURI || '')
+          && typeof cur._cleanup !== 'function'
+          && typeof nextNode._cleanup !== 'function'
+        );
+        if (sameShell && isSubtreeEqual(cur, nextNode)) {
+          return;
+        }
+        if (sameShell && (nextNode._morphSafe === true || (!hasInteractiveControl(cur) && !hasInteractiveControl(nextNode)))) {
+          morphNode(cur, nextNode);
+          cur._handlesSse = nextNode._handlesSse;
+          cur._sseBusy = nextNode._sseBusy;
+          return;
+        }
+        // For mixed views containing legacy closure-bound forms alongside live telemetry cards:
+        // morph changed non-form sibling cards in-place while leaving identical form cards untouched.
+        if (sameShell) {
+          const curKids = cur.childNodes ? Array.from(cur.childNodes) : (cur.children || []);
+          const nextKids = nextNode.childNodes ? Array.from(nextNode.childNodes) : (nextNode.children || []);
+          const canPatchNonFormSiblings = curKids.length === nextKids.length
+            && curKids.every((ck, idx) => {
+              const nk = nextKids[idx];
+              if (!hasInteractiveControl(ck) && !hasInteractiveControl(nk)) return ck.nodeType === nk.nodeType && ck.tagName === nk.tagName;
+              return isSubtreeEqual(ck, nk);
+            });
+          if (canPatchNonFormSiblings) {
+            for (let i = 0; i < curKids.length; i += 1) {
+              if (!hasInteractiveControl(curKids[i]) && !isSubtreeEqual(curKids[i], nextKids[i])) {
+                morphNode(curKids[i], nextKids[i]);
+              }
+            }
+            const prevBusy = cur._sseBusy;
+            const nextBusy = nextNode._sseBusy;
+            if (prevBusy || nextBusy) {
+              cur._sseBusy = () => Boolean(prevBusy?.() || nextBusy?.());
+            }
+            return;
+          }
+        }
         for (const ch of viewHost.children || []) ch?._cleanup?.();
         clear(viewHost);
         viewHost.appendChild(nextNode);
@@ -2295,6 +2444,11 @@ export function mountAppShell({ rootEl, store, api, sse = null, onLoginSuccess, 
   function onOtaUpdated(ev) {
     if (ev?.detail) { otaInfo = ev.detail; if (shellMounted) renderTopbar(); }
   }
+  function onSetupDone() {
+    showSetupPill = false;
+    setupAutoNavigated = true;
+    if (shellMounted) renderTopbar();
+  }
   function onDocVisibility() {
     if (shellDestroyed || !shellMounted) return;
     if (typeof document !== 'undefined' && document.visibilityState === 'visible' && txDeadlineAtMs > 0 && txTickTimer) {
@@ -2307,6 +2461,7 @@ export function mountAppShell({ rootEl, store, api, sse = null, onLoginSuccess, 
   if (typeof window !== 'undefined') {
     window.addEventListener('keydown', onKeyDown);
     window.addEventListener('ferro:ota-updated', onOtaUpdated);
+    window.addEventListener('ferro:setup-done', onSetupDone);
     window.addEventListener('resize', onResize);
   }
   if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
@@ -2345,6 +2500,10 @@ export function mountAppShell({ rootEl, store, api, sse = null, onLoginSuccess, 
       if (viewEnterTimer) { clearTimeout(viewEnterTimer); viewEnterTimer = null; }
       passwordStatusProbed = false;
       passwordPromptShown = false;
+      setupStatusProbed = false;
+      setupProbePending = false;
+      showSetupPill = false;
+      setupAutoNavigated = false;
       otaInfo = null;
       otaProbed = false;
       otaPromptShown = false;
@@ -2380,6 +2539,7 @@ export function mountAppShell({ rootEl, store, api, sse = null, onLoginSuccess, 
       renderActiveView(true);
     }
     if (wasUnmounted || changed.includes('auth')) {
+      probeSetupStatus();
       probePasswordStatus();
       scheduleOtaProbe();
     }
@@ -2392,6 +2552,7 @@ export function mountAppShell({ rootEl, store, api, sse = null, onLoginSuccess, 
     renderBanners();
     renderNetworkAlerts();
     renderActiveView(true);
+    probeSetupStatus();
     probePasswordStatus();
     scheduleOtaProbe();
   } else if (store.getState().auth.checked) {
@@ -2413,6 +2574,7 @@ export function mountAppShell({ rootEl, store, api, sse = null, onLoginSuccess, 
       if (typeof window !== 'undefined') {
         window.removeEventListener('keydown', onKeyDown);
         window.removeEventListener('ferro:ota-updated', onOtaUpdated);
+        window.removeEventListener('ferro:setup-done', onSetupDone);
         window.removeEventListener('resize', onResize);
       }
       if (typeof document !== 'undefined' && typeof document.removeEventListener === 'function') {

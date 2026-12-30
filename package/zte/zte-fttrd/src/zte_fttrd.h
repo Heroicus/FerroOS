@@ -551,6 +551,11 @@ int omci_olt_config_uni(struct fttr_ctx *ctx, struct fttr_onu *onu,
 			uint8_t port, const char *speed_mode, int vlan_id);
 int omci_olt_set_rate_limit(struct fttr_ctx *ctx, struct fttr_onu *onu,
 			    int32_t rate_us_kbps, int32_t rate_ds_kbps);
+int omci_olt_set_poe_control(struct fttr_ctx *ctx, struct fttr_onu *onu,
+			     uint8_t port, bool enable, int32_t me_inst,
+			     int32_t max_power_mw);
+int omci_olt_set_led_control(struct fttr_ctx *ctx, struct fttr_onu *onu,
+			     bool enable, int32_t me_class, int32_t me_inst);
 int omci_olt_refresh_alarms(struct fttr_ctx *ctx, struct fttr_onu *onu);
 bool omci_mib_is_priority_std(uint16_t me_class);
 void omci_olt_free_onu(struct fttr_onu *onu);

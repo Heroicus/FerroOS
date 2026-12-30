@@ -24,92 +24,91 @@ def compile_run(program):
         subprocess.run([binary], check=True, cwd=tmp)
 
 
+def postimage(number, filename):
+    patch, = SUBSYS.glob(f'{number}-*.patch')
+    part = patch.read_text().split(f'+++ b/{filename}\n', 1)[1].split('\n--- ', 1)[0]
+    return '\n'.join(line[1:] for line in part.splitlines() if line[:1] in (' ', '+'))
+
+
 class Mac80211(unittest.TestCase):
     def test_mld_rate_sources_and_station_airtime(self):
-        patch, = SUBSYS.glob('701-*.patch')
-        post = '\n'.join(line[1:] for line in patch.read_text().splitlines()
-                         if line.startswith((' ', '+')) and not line.startswith('+++'))
-        # Run the actual initializers and branches; omit unrelated BSS,
-        # traffic and per-TID accounting that isn't in the patch.
-        start = post[post.index('static bool\n'):post.index('for_each_valid_link')]
-        idle = post[post.index('/* Update MLO signal, signal_avg'):post.index('if (link_sinfo->filled & BIT_ULL(NL80211_STA_INFO_BSS_PARAM)')]
-        rates = post[post.index('/* Compare against'):post.index('init++;')]
+        # In 7.2 the two sides of the accounting contract are separate patches:
+        # mac80211 removes the overlap before cfg80211 sums the link samples.
+        cfg = postimage(414, 'net/wireless/nl80211.c')
+        mac = postimage(507, 'net/mac80211/sta_info.c')
+        init = next(l for l in cfg.splitlines() if 'u32 txrate_inactive_time' in l)
+        rates = cfg[cfg.index('/* Update MLO rates'):]
+        subtract = mac[mac.index('static void sta_sinfo_link_durations_subtract'):mac.index('void sta_set_sinfo(')]
+        self.assertIn('sta_sinfo_link_durations_subtract(sinfo, tx_duration_own,', mac)
         compile_run(r"""
 #include <assert.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stddef.h>
 typedef uint64_t u64;
+typedef uint32_t u32;
+#define U32_MAX UINT32_MAX
+#define min(a,b) ((a)<(b)?(a):(b))
+#define for_each_valid_link(s,i) for ((i)=0; (i)<3; (i)++) if ((s)->valid_links & (1U << (i)))
 #define BIT_ULL(x) (1ULL << (x))
-enum {NL80211_STA_INFO_INACTIVE_TIME=1,NL80211_STA_INFO_TX_BITRATE,
-      NL80211_STA_INFO_RX_BITRATE,NL80211_STA_INFO_SIGNAL,NL80211_STA_INFO_SIGNAL_AVG,
-      NL80211_STA_INFO_TX_DURATION=33,NL80211_STA_INFO_RX_DURATION};
+enum { NL80211_STA_INFO_TX_BITRATE=2, NL80211_STA_INFO_RX_BITRATE,
+       NL80211_STA_INFO_TX_DURATION=33, NL80211_STA_INFO_RX_DURATION };
 #define RX BIT_ULL(NL80211_STA_INFO_RX_BITRATE)
 #define TX BIT_ULL(NL80211_STA_INFO_TX_BITRATE)
-#define IDLE BIT_ULL(NL80211_STA_INFO_INACTIVE_TIME)
 #define TXTIME BIT_ULL(NL80211_STA_INFO_TX_DURATION)
 #define RXTIME BIT_ULL(NL80211_STA_INFO_RX_DURATION)
-#define SIGNAL BIT_ULL(NL80211_STA_INFO_SIGNAL)
-#define AVG BIT_ULL(NL80211_STA_INFO_SIGNAL_AVG)
-#define FIELDS u64 filled, tx_duration, rx_duration; unsigned inactive_time,txrate,rxrate; int signal,signal_avg
+#define FIELDS u64 filled, tx_duration, rx_duration; u32 inactive_time, txrate, rxrate
 struct link_station_info { FIELDS; };
-struct station_info { FIELDS; struct link_station_info *links[3]; };
-@START@
-    (void)init;
-    for (link_id=0; link_id<3; link_id++) {
-        link_sinfo=sinfo->links[link_id];
-        if (!link_sinfo) continue;
-        @IDLE@
+struct station_info { FIELDS; unsigned valid_links; struct link_station_info *links[3]; };
+@SUBTRACT@
+static void aggregate(struct station_info *sinfo) {
+    @INIT@
+    int i;
+    for_each_valid_link(sinfo,i) {
+        struct link_station_info *link_sinfo=sinfo->links[i];
         @RATES@
+        } /* last RX duration hunk ends before the closing brace */
     }
 }
-int main(void)
-{
-    struct link_station_info a={.filled=IDLE|TX|RX|TXTIME|RXTIME,.inactive_time=10460,
-        .txrate=60,.rxrate=1720,.tx_duration=7541612,.rx_duration=9};
+int main(void) {
+    struct link_station_info a={.filled=TX|RX|TXTIME|RXTIME,.inactive_time=10460,
+        .txrate=60,.rxrate=1720,.tx_duration=600,.rx_duration=7};
     struct link_station_info b={.filled=a.filled,.inactive_time=40,
-        .txrate=12009,.rxrate=9608,.tx_duration=7541612,.rx_duration=9};
-    struct station_info out={.filled=TXTIME|RXTIME,.tx_duration=7541612,.rx_duration=9,.links={&a,&b}};
-    cfg80211_sta_set_mld_sinfo(&out);
-    assert(out.txrate==12009 && out.rxrate==9608 && out.inactive_time==40);
-    assert(out.tx_duration==7541612 && out.rx_duration==9 && out.filled==a.filled);
-
-    /* Discard stale aggregates; even weak per-link samples below -99 are valid. */
-    out.filled |= SIGNAL | AVG;
-    out.signal = out.signal_avg = -1;
-    cfg80211_sta_set_mld_sinfo(&out);
-    assert(!(out.filled & (SIGNAL | AVG)));
-    a.filled |= SIGNAL | AVG; a.signal = -110; a.signal_avg = -101;
-    b.filled |= SIGNAL | AVG; b.signal = -105; b.signal_avg = -108;
-    cfg80211_sta_set_mld_sinfo(&out);
-    assert((out.filled & (SIGNAL | AVG)) == (SIGNAL | AVG));
-    assert(out.signal == -105 && out.signal_avg == -101);
-    a.filled &= ~(SIGNAL | AVG); b.filled &= ~(SIGNAL | AVG);
-
-    /* Not a max-rate rule. Keep a valid rate if the busiest link lacks it. */
+        .txrate=12009,.rxrate=9608,.tx_duration=200,.rx_duration=2};
+    struct station_info out={.filled=TXTIME|RXTIME,.tx_duration=960,.rx_duration=9,
+        .valid_links=5,.links={&a,NULL,&b}};
+    sta_sinfo_link_durations_subtract(&out,true,true);
+    assert(out.tx_duration==160 && !out.rx_duration);
+    aggregate(&out);
+    assert(out.txrate==12009 && out.rxrate==9608 && out.filled==a.filled);
+    assert(out.tx_duration==960 && out.rx_duration==9);
+    /* Clamp the overlapping part, never wrap; do not subtract driver totals. */
+    out.tx_duration=1;
+    sta_sinfo_link_durations_subtract(&out,true,false);
+    assert(!out.tx_duration && out.rx_duration==9);
+    out.valid_links=0;
+    sta_sinfo_link_durations_subtract(&out,true,true);
+    assert(out.rx_duration==9);
+    /* This is freshness, not max rate. Each direction has its own timer. */
     a.inactive_time=1;
-    out=(struct station_info){.links={&b,NULL,&a}};
-    cfg80211_sta_set_mld_sinfo(&out);
-    assert(out.txrate==60 && out.rxrate==1720 && out.inactive_time==1);
-    assert(out.tx_duration==15083224 && out.rx_duration==18);
-    a.filled=IDLE|RX;
-    out=(struct station_info){.links={&a,&b}};
-    cfg80211_sta_set_mld_sinfo(&out);
+    out=(struct station_info){.valid_links=5,.links={&b,NULL,&a}};
+    aggregate(&out);
+    assert(out.txrate==60 && out.rxrate==1720 && out.tx_duration==800 && out.rx_duration==9);
+    a.filled=RX;
+    out=(struct station_info){.valid_links=3,.links={&a,&b}};
+    aggregate(&out);
     assert(out.txrate==12009 && out.rxrate==1720);
-    a.filled=TX|RX; /* missing time must not beat a known sample */
-    out=(struct station_info){.links={&a,&b}};
-    cfg80211_sta_set_mld_sinfo(&out);
-    assert(out.txrate==12009 && out.rxrate==9608);
-    a.inactive_time=b.inactive_time; a.filled=IDLE|TX|RX;
-    out=(struct station_info){.links={&a,&b}};
-    cfg80211_sta_set_mld_sinfo(&out);
-    assert(out.txrate==60 && out.rxrate==1720);
-    a.filled=IDLE;
-    out=(struct station_info){.filled=TX,.txrate=42,.links={&a}};
-    cfg80211_sta_set_mld_sinfo(&out);
-    assert(out.txrate==42 && out.filled==(IDLE|TX));
+    a.filled=TX|RX;
+    a.inactive_time=b.inactive_time;
+    out=(struct station_info){.valid_links=3,.links={&a,&b}};
+    aggregate(&out);
+    assert(out.txrate==12009 && out.rxrate==9608); /* <= selects last reported tie */
+    a.filled=0;
+    out=(struct station_info){.filled=TX,.txrate=42,.valid_links=1,.links={&a}};
+    aggregate(&out);
+    assert(out.txrate==42 && out.filled==TX);
 }
-""".replace('@START@', start).replace('@IDLE@', idle).replace('@RATES@', rates))
+""".replace('@SUBTRACT@', subtract).replace('@INIT@', init).replace('@RATES@', rates))
 
     def test_airtime_follows_txq_on_both_completion_paths(self):
         tx = hunk(320, 'tx.c', 'encap_out:')
@@ -125,22 +124,37 @@ int main(void)
 #define IEEE80211_SKB_CB(s) (info)
 #define skb_get_queue_mapping(s) ((s)->ac)
 #define skb_set_queue_mapping(s,n) ((s)->ac = (n))
-static int pending[5];
+static int pending[5], charges, returns;
 static void ieee80211_sta_update_pending_airtime(int local, int sta, int ac, int t, bool done, bool mc) {
     (void)local;
     (void)sta;
     assert(ac >= 0 && ac < 4);
+    if (done) returns++; else charges++;
     pending[mc ? 4 : ac] += done ? -t : t;
 }
-static void cycle(int q, int prior, int peer, int resolved, int path) {
-    struct { int sta, ac; } tx = {resolved, 0}, queue = {peer, q}, *txq = &queue;
+/* tx_dequeue() zeroes tx and resolves tx.sta from txq->sta. Completion
+ * may have a different STA lookup result; the stored MC bit must win. */
+static void cycle(int q, int prior, int peer, int completion, int path) {
+    struct { int sta, ac; } tx = {peer, 0}, queue = {peer, q}, *txq = &queue;
     struct { bool tx_time_mc; } cb = {peer != 0}, *info = &cb;
     struct { int ac; } packet = {prior}, *skb = &packet;
-    int local = 0, sta = peer, airtime = 16, tx_time_est = 16;
+    int local = 0, sta = completion, airtime = 16, tx_time_est = 16;
+    charges=returns=0;
+    for (int i=0;i<5;i++) pending[i]=0;
     @CHARGE@
+    assert(info->tx_time_mc == !peer);
     assert(pending[peer ? q : 4] == 16);
     if (path) { @RETURN0@ } else { @RETURN1@ }
-    for (int i = 0; i < 5; i++) assert(pending[i] == 0);
+    assert(charges==1 && returns==1);
+    /* 7.2 charges the TXQ AC and completes the SKB AC. Check the two
+     * independently, including deliberately mismatched input mappings.
+     * A real per-AC balance requires them to agree for unicast. */
+    for (int i=0;i<5;i++) {
+        int charged = peer ? q : 4;
+        int returned = peer ? skb_get_queue_mapping(skb) : 4;
+        assert(pending[i] == 16 * ((i == charged) - (i == returned)));
+        if (!peer || prior == q) assert(pending[i] == 0);
+    }
 }
 int main(void) {
     for (int q = 0; q < 4; q++)
@@ -151,26 +165,44 @@ int main(void) {
 '''.replace('@CHARGE@', charge).replace('@RETURN0@', returns[0]).replace('@RETURN1@', returns[1]))
 
     def test_non_mld_station_reports_link_without_mld_address(self):
-        info = hunk(380, 'sta_info.c', 'sta_set_sinfo')
-        branch = info.split('int link_id;', 1)[1].split('/* assign valid links', 1)[0]
-        compile_run(r'''
+        # 7.2 fills these fields in sta_set_sinfo() itself. Check both wire
+        # paths, including legacy, missing and explicit MLD address cases.
+        post = postimage(415, 'net/wireless/nl80211.c')
+        self.assertIn('nl80211_put_sta_mlo_params(msg, sinfo)', post)
+        self.assertIn('nl80211_put_sta_mlo_params(skb, &ctx->sinfo)', post)
+        branch = post[post.index('static int nl80211_put_sta_mlo_params('):post.index('static int nl80211_send_station(')]
+        compile_run(r"""
 #include <assert.h>
 #include <stdbool.h>
-#define ether_addr_copy(d,s) ((d) = (s))
-static void check(int link, bool mlo) {
-    struct { struct { bool mlo; } sta; struct { int link_id; } deflink; int addr; }
-        station = {{mlo}, {link}, 42}, *sta = &station;
-    struct { bool mlo_params_valid; int assoc_link_id, mld_addr; } out = {0}, *sinfo = &out;
-    @REPORT@
-    assert(out.mlo_params_valid && out.assoc_link_id == link);
-    assert(out.mld_addr == (mlo ? 42 : 0));
+#include <errno.h>
+#define ETH_ALEN 6
+enum { NL80211_ATTR_MLO_LINK_ID, NL80211_ATTR_MLD_ADDR };
+struct sk_buff { unsigned count, id, addr, fail; };
+struct station_info { bool mlo_params_valid; unsigned assoc_link_id, mld_addr; };
+#define is_zero_ether_addr(a) (!(a))
+static int nla_put_u8(struct sk_buff *m, int k, unsigned v) {
+    assert(k==NL80211_ATTR_MLO_LINK_ID); m->id=v; return ++m->count==m->fail;
 }
+static int nla_put(struct sk_buff *m, int k, int n, unsigned v) {
+    assert(k==NL80211_ATTR_MLD_ADDR && n==6); m->addr=v; return ++m->count==m->fail;
+}
+@REPORT@
 int main(void) {
-    check(0, false);
-    check(1, false);
-    check(1, true);
+    struct station_info info={0};
+    struct sk_buff msg={0};
+    assert(!nl80211_put_sta_mlo_params(&msg,&info) && !msg.count);
+    for (unsigned link=0;link<2;link++) for (unsigned mlo=0;mlo<2;mlo++) {
+        info=(struct station_info){true,link,mlo ? 42U : 0U};
+        msg=(struct sk_buff){0};
+        assert(!nl80211_put_sta_mlo_params(&msg,&info));
+        assert(msg.count==1+mlo && msg.id==link && msg.addr==info.mld_addr);
+        for (unsigned fail=1;fail<=1+mlo;fail++) {
+            msg=(struct sk_buff){.fail=fail};
+            assert(nl80211_put_sta_mlo_params(&msg,&info)==-EMSGSIZE);
+        }
+    }
 }
-'''.replace('@REPORT@', branch))
+""".replace('@REPORT@', branch))
 
 
 if __name__ == '__main__':

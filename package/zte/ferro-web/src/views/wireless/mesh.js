@@ -2,7 +2,7 @@
 // FerroOS 4.2 Mesh Networking View — Interactive Multi-Level SVG Topology, Room Grouping & Engine Isolation
 
 import {
-  h, clearEl, createAutoRefresh, preserveUiState, renderAlert as alrt, renderBadge as bdg,
+  h, clearEl, patchChildren, onEvent, createAutoRefresh, preserveUiState, isUserBusyIn, renderAlert as alrt, renderBadge as bdg,
   renderCard as crd, renderDataTable as tbl, renderStatTile as tile, renderSwitchRow as swRow,
 } from '../../lib/ui-kit.js';
 import { svgEl } from '../../lib/dom.js';
@@ -29,11 +29,12 @@ const MAC_RE = /^([0-9a-f]{2}:){5}[0-9a-f]{2}$/i;
 const CLI_MAX = 5;
 
 const cls = (c, ...ch) => h('div', { class: c }, ...ch);
+const liveEl = (el) => el?.__ferroLive || el;
 const row = (g, ...ch) => h('div', { class: 'row', style: { gap: `${g}px` } }, ...ch);
 const spr = (g, ...ch) => h('div', { class: 'spread', style: { gap: `${g}px` } }, ...ch);
 const fld = (l, el, hint) => h('div', { class: 'field' }, h('label', null, l), el, hint ? h('small', { class: 'hint' }, hint) : null);
 const btn = (t, c, dis, onClick) => h('button', { type: 'button', class: c ? `btn ${c}` : 'btn', disabled: !!dis, onClick }, t);
-const chk = (on, dis) => h('input', { type: 'checkbox', checked: !!on, disabled: !!dis });
+const chk = (on, dis) => h('input', { type: 'checkbox', class: 'apple-switch', checked: !!on, disabled: !!dis });
 const inp = (o) => h('input', { class: 'input', ...o });
 const pwIn = (placeholder, disabled) => inp({ type: 'password', autocomplete: 'new-password', disabled: !!disabled, placeholder });
 const sel = (opts, val, dis) => {
@@ -515,13 +516,13 @@ function svgTopo(ctx, topo, expSet, onToggle, d, arch, aCfg, ro, reload, cliErr,
     items.push(it);
     if (p) edges.push([p, it]);
     let cy = y0 + Math.round((it.sh - it.chH) / 2);
-    it.ch.forEach((c, i) => { if (i) cy += gy(it.ch[i - 1], c); place(c, x + it.w + (c.k === 'r' ? 136 : 108), cy, it); cy += c.sh; });
+    it.ch.forEach((c, i) => { if (i) cy += gy(it.ch[i - 1], c); place(c, x + it.w + (c.k === 'r' ? 184 : 168), cy, it); cy += c.sh; });
   };
   place(tree, 20, 18, null);
 
-  const W = Math.max(620, maxR + 20), H = Math.max(144, tree.sh + 36);
+  const W = Math.max(680, maxR + 20), H = Math.max(144, tree.sh + 36);
   const sr = (x, y, w, h, rx, fill, stroke, sw = 1.2, ex) => svgEl('rect', { x, y, width: w, height: h, rx, fill, stroke, 'stroke-width': sw, ...ex });
-  const st = (x, y, s, fill, fs = 11, ex) => svgEl('text', { x, y, fill, 'font-size': Math.max(11, fs), ...ex }, s);
+  const st = (x, y, s, fill, fs = 12, ex) => svgEl('text', { x, y, fill, 'font-size': Math.max(12, fs), ...ex }, s);
   const sp = (dp, stroke, sw, dash, op) => svgEl('path', { d: dp, fill: 'none', stroke, 'stroke-width': sw, 'stroke-dasharray': dash || null, 'stroke-opacity': op });
   const sc = (cx, cy, r, fill, op, tip) => svgEl('circle', { cx, cy, r, fill, 'fill-opacity': op }, tip ? svgEl('title', {}, tip) : null);
   const ic = (x, y, sz, rx, bg, bd, fg, dp, s2 = 1, fo) => [
@@ -530,26 +531,92 @@ function svgTopo(ctx, topo, expSet, onToggle, d, arch, aCfg, ro, reload, cliErr,
   ];
   const svg = svgEl('svg', { width: W, height: H, viewBox: `0 0 ${W} ${H}`, role: 'img', 'aria-label': 'Mesh 网络拓扑图', style: `min-width:${W}px;width:${W}px;height:${H}px;margin:0 auto;user-select:none` },
     svgEl('style', {}, '.mt{cursor:pointer}.mt:hover .mb{stroke-width:2.2}.mc{text-anchor:middle;font-weight:600}.mm{font-family:var(--font-mono)}.mi{fill:none;stroke-width:1.75;stroke-linecap:round;stroke-linejoin:round}.b6{font-weight:600}.b7{font-weight:600}'));
-  const hit = (c, sty, fn, ...ch) => { const g = svgEl('g', { class: c, style: sty }, ...ch); if (fn) g.addEventListener('click', fn); svg.appendChild(g); };
-  const pill = (mx, my, txt, stroke, fg, fs, hp, mw) => {
-    const nfs = Math.max(11, fs);
-    const [fit, tw] = fitTxt(txt, mw - 14, nfs), pw = Math.min(mw, Math.max(46, tw + 16));
-    svg.appendChild(sr(Math.round(mx - pw / 2), Math.round(my - hp / 2), Math.round(pw), hp, 6, BG, stroke, 1, { 'stroke-opacity': 0.55 }));
-    svg.appendChild(st(mx, my + nfs * 0.34, fit, fg, nfs, { class: 'mc' }));
+  const hit = (c, sty, fn, ...ch) => { const g = svgEl('g', { class: c, style: sty }, ...ch); if (fn) onEvent(g, 'click', fn); svg.appendChild(g); };
+
+  const bezPt = (t, x1, y1, cx1, cy1, cx2, cy2, x2, y2) => {
+    const u = 1 - t;
+    return [
+      Math.round(u * u * u * x1 + 3 * u * u * t * cx1 + 3 * u * t * t * cx2 + t * t * t * x2),
+      Math.round(u * u * u * y1 + 3 * u * u * t * cy1 + 3 * u * t * t * cy2 + t * t * t * y2),
+    ];
+  };
+  const pillWidth = (txt, nfs, mw) => {
+    let w = 0;
+    for (const ch of String(txt || '')) w += ch.charCodeAt(0) > 127 ? nfs * 0.98 : nfs * 0.64;
+    const needed = Math.ceil(w) + 18;
+    if (needed <= mw) return [String(txt || ''), Math.max(48, needed)];
+    const [fit, tw] = fitTxt(txt, Math.max(28, mw - 18), nfs);
+    return [fit, Math.min(mw, Math.max(48, Math.ceil(tw * 1.08) + 18))];
   };
 
+  const T_SLOTS = [0.35, 0.5, 0.65];
+  const parentCounts = new Map();
   for (const [p, c] of edges) {
-    const x1 = p.x + p.w, y1 = p.cy, x2 = c.x, y2 = c.cy, mx = Math.round((x1 + x2) / 2), my = Math.round((y1 + y2) / 2);
+    if (c.k === 'r' || c.k === 'c') parentCounts.set(p, (parentCounts.get(p) || 0) + 1);
+  }
+  const parentIdx = new Map();
+  const pendingPills = [];
+
+  for (const [p, c] of edges) {
+    const x1 = p.x + p.w, y1 = p.cy, x2 = c.x, y2 = c.cy, mx = Math.round((x1 + x2) / 2);
     const dp = `M ${x1} ${y1} C ${mx} ${y1}, ${mx} ${y2}, ${x2} ${y2}`;
     if (c.k === 'r') {
       const { node: n, bh, disc } = c.e, on = isOn(n), warn = disc || n.need_re_pair;
       const col = !on ? 'var(--muted)' : warn ? 'var(--amber-dot)' : bh.color;
       svg.appendChild(sp(dp, col, on && bh.k === 'fttr' ? 2.4 : 2, !on ? '4,4' : warn ? '5,3' : bh.dash, on ? 0.9 : 0.55));
-      pill(mx, my, !on ? '节点离线' : disc ? `待纳管 · ${bh.label}` : n.need_re_pair ? '需重同步' : bh.label, col, on ? 'var(--ink)' : 'var(--muted)', 11, 22, Math.max(84, x2 - x1 - 14));
+      const idx = parentIdx.get(p) || 0;
+      parentIdx.set(p, idx + 1);
+      const total = parentCounts.get(p) || 1;
+      const tPref = total === 1 ? 0.5 : T_SLOTS[idx % T_SLOTS.length];
+      pendingPills.push({
+        x1, y1, mx, x2, y2, tPref,
+        txt: !on ? '节点离线' : disc ? `待纳管 · ${bh.label}` : n.need_re_pair ? '需重同步' : bh.label,
+        stroke: col, fg: on ? 'var(--ink)' : 'var(--muted)', fs: 12, hp: 24, mw: Math.max(108, x2 - x1 - 12),
+      });
     } else if (c.k === 'c') {
       svg.appendChild(sp(dp, c.c._l.color, 1.5, '4,3', 0.62));
-      pill(mx, my, c.c._l.label, BD, 'var(--muted)', 11, 20, Math.max(58, x2 - x1 - 12));
+      const idx = parentIdx.get(p) || 0;
+      parentIdx.set(p, idx + 1);
+      const total = parentCounts.get(p) || 1;
+      const tPref = total === 1 ? 0.5 : T_SLOTS[idx % T_SLOTS.length];
+      pendingPills.push({
+        x1, y1, mx, x2, y2, tPref,
+        txt: c.c._l.label,
+        stroke: BD, fg: 'var(--muted)', fs: 12, hp: 22, mw: Math.max(108, x2 - x1 - 12),
+      });
     } else svg.appendChild(sp(dp, 'var(--muted)', 1.3, '3,3', 0.45));
+  }
+
+  const placedPills = [];
+  const collides = (l, t, r, b) => placedPills.some((o) => !(r + 4 <= o.l || l - 4 >= o.r || b + 3 <= o.t || t - 3 >= o.b));
+  for (const pl of pendingPills) {
+    const nfs = Math.max(12, pl.fs);
+    const [fit, pw] = pillWidth(pl.txt, nfs, pl.mw);
+    const minX = Math.round(pl.x1 + pw / 2 + 6);
+    const maxX = Math.round(pl.x2 - pw / 2 - 6);
+    const clampX = (x) => (minX <= maxX ? Math.max(minX, Math.min(maxX, x)) : Math.round((pl.x1 + pl.x2) / 2));
+    const tOrder = [pl.tPref, ...T_SLOTS.filter((t) => t !== pl.tPref), 0.25, 0.75];
+    let chosen = null;
+    for (const tv of tOrder) {
+      const [bx, by] = bezPt(tv, pl.x1, pl.y1, pl.mx, pl.y1, pl.mx, pl.y2, pl.x2, pl.y2);
+      const px = clampX(bx);
+      const l = px - pw / 2, r = px + pw / 2, t = by - pl.hp / 2, b = by + pl.hp / 2;
+      if (!collides(l, t, r, b)) { chosen = { px, py: by, l, r, t, b }; break; }
+    }
+    if (!chosen) {
+      const [bx, by] = bezPt(pl.tPref, pl.x1, pl.y1, pl.mx, pl.y1, pl.mx, pl.y2, pl.x2, pl.y2);
+      const px = clampX(bx);
+      let py = by;
+      for (let step = 1; step <= 6; step += 1) {
+        const cand = step % 2 ? by + Math.ceil(step / 2) * (pl.hp + 4) : by - Math.ceil(step / 2) * (pl.hp + 4);
+        const l = px - pw / 2, r = px + pw / 2, t = cand - pl.hp / 2, b = cand + pl.hp / 2;
+        if (t >= 4 && b <= H - 4 && !collides(l, t, r, b)) { py = cand; break; }
+      }
+      chosen = { px, py, l: px - pw / 2, r: px + pw / 2, t: py - pl.hp / 2, b: py + pl.hp / 2 };
+    }
+    placedPills.push(chosen);
+    svg.appendChild(sr(Math.round(chosen.l), Math.round(chosen.t), Math.round(pw), pl.hp, 6, BG, pl.stroke, 1, { 'stroke-opacity': 0.6 }));
+    svg.appendChild(st(chosen.px, chosen.py + nfs * 0.34, fit, pl.fg, nfs, { class: 'mc' }));
   }
 
   const localIsAgent = String(d.role || '').toLowerCase() === 'agent';
@@ -646,7 +713,8 @@ export async function renderMeshTab(ctx) {
     onToggle: ev => { if (ev.currentTarget.isConnected) expanded.set(key, ev.currentTarget.open); },
   });
   const clearTimers = () => { if (pairTick) clearInterval(pairTick); if (pollTick) clearTimeout(pollTick); pairTick = pollTick = null; };
-  wrap._cleanup = clearTimers;
+  let disposed = false, revision = 0;
+  wrap._cleanup = () => { disposed = true; ++loadSeq; clearTimers(); };
   createAutoRefresh({
     root: wrap,
     ctx,
@@ -656,27 +724,29 @@ export async function renderMeshTab(ctx) {
         if (ev === 'mesh.delta') ctx.api?.primeCache?.(API, payload, 5000);
         else if (ev === 'clients.delta') ctx.api?.primeCache?.('/api/clients/list', payload, 5000);
       }
-      const run = () => (typeof ctx.api?.withSilentReuse === 'function' ? ctx.api.withSilentReuse(load) : load());
-      preserveUiState(wrap, run);
+      preserveUiState(wrap, () => load(true, { silentReuse: true }));
     },
     intervalMs: 8000,
     shouldPause: () => Boolean(pollTick) || formDirty,
-    onTick: () => load(),
+    onTick: () => load(true),
   });
-  host.addEventListener('input', () => { formDirty = true; });
-  host.addEventListener('change', () => { formDirty = true; });
+  const changed = () => { formDirty = true; ++revision; };
+  host.addEventListener('input', changed);
+  host.addEventListener('change', changed);
 
-  async function load() {
-    const seq = ++loadSeq;
-    const [mRes, cRes] = await Promise.allSettled([ctx.api.get(API), ctx.api.get('/api/clients/list')]);
-    if (seq !== loadSeq) return;
+  const paused = () => formDirty || ctx.store?.getState?.()?.livePaused || isUserBusyIn(wrap, ctx);
+  async function load(background = false, opts) {
+    if (disposed || (background === true && paused())) return;
+    const seq = ++loadSeq, rev = revision;
+    const [mRes, cRes] = await Promise.allSettled([ctx.api.get(API, opts), ctx.api.get('/api/clients/list', opts)]);
+    if (seq !== loadSeq || rev !== revision || (background === true && paused())) return;
     formDirty = false;
     clearTimers();
-    clearEl(host);
     if (mRes.status === 'rejected') {
-      host.appendChild(alrt('danger', '读取 Mesh 组网状态失败', spr(10, h('span', null, String(mRes.reason?.message || mRes.reason)), btn('重试', 'btn-sm', false, load))));
+      patchChildren(host, [alrt('danger', '读取 Mesh 组网状态失败', spr(10, h('span', null, String(mRes.reason?.message || mRes.reason)), btn('重试', 'btn-sm', false, load)))]);
       return;
     }
+    const hostNodes = [];
     const d = mRes.value || {};
     const clients = cRes.status === 'fulfilled' && Array.isArray(cRes.value?.clients) ? cRes.value.clients : [];
     const cliErr = cRes.status === 'rejected' ? String(cRes.reason?.message || cRes.reason || '请求失败') : '';
@@ -692,12 +762,14 @@ export async function renderMeshTab(ctx) {
     const localIsAgent = String(d.role || '').toLowerCase() === 'agent';
 
     if (disc.length) {
-      const adoptAllB = !localIsAgent ? btn('一键全部纳管', 'btn-sm btn-primary', ro || isPrpl, () =>
+      const adoptAllB = !localIsAgent ? btn('一键全部纳管', 'btn-sm btn-primary', ro || isPrpl, (ev) =>
         mPost(ctx, { action: 'adopt_all_discovered' }, (r) => {
           const rpc = r?.rpc_result || r || {}, okC = rpc.adopted ?? disc.length, fC = rpc.failed ?? 0;
           return fC > 0 ? `已纳管 ${okC} 台，${fC} 台失败（请点击节点单独配置凭据）` : `已一键纳管全部 ${okC} 台子节点`;
-        }, load, adoptAllB, '正在批量纳管…', ro || isPrpl)) : null;
-      host.appendChild(alrt('info', `发现 ${disc.length} 台在线子节点尚未纳管`, spr(10, h('span', null, localIsAgent ? '当前本机处于 Agent 模式，仅主路由可执行纳管操作。' : isPrpl ? 'prplMesh 引擎请通过配对窗或节点详情查看入网状态。' : '点击右侧一键纳管并同步主路由 Wi-Fi；也可点击拓扑节点单独配置房间标签与凭据。'), !isPrpl && !localIsAgent ? adoptAllB : null)));
+        }, load, ev?.currentTarget || liveEl(adoptAllB), '正在批量纳管…', ro || isPrpl)) : null;
+      const discAlert = alrt('info', `发现 ${disc.length} 台在线子节点尚未纳管`, spr(10, h('span', null, localIsAgent ? '当前本机处于 Agent 模式，仅主路由可执行纳管操作。' : isPrpl ? 'prplMesh 引擎请通过配对窗或节点详情查看入网状态。' : '点击右侧一键纳管并同步主路由 Wi-Fi；也可点击拓扑节点单独配置房间标签与凭据。'), !isPrpl && !localIsAgent ? adoptAllB : null));
+      discAlert.setAttribute('data-key', 'mesh-disc-banner');
+      hostNodes.push(discAlert);
     }
 
     const topo = buildTopo(ctx, ctrlNode, managed, disc, d, clients);
@@ -706,7 +778,7 @@ export async function renderMeshTab(ctx) {
     const wlCnt = managed.filter((n) => bhOf(n, false).k === 'wireless').length;
     const bhSummary = [fttrCnt ? `光纤 ${fttrCnt}` : '', wiredCnt ? `有线 ${wiredCnt}` : '', wlCnt ? `无线 ${wlCnt}` : ''].filter(Boolean).join(' · ') || (managed.length ? '回程类型未知' : '单机运行');
     const totalCli = [topo.root, ...topo.kids].reduce((acc, e) => acc + Math.max(e.clis.length, cliOf(e.node) ?? 0), 0);
-    host.appendChild(h('div', { class: 'stat-grid' },
+    hostNodes.push(h('div', { class: 'stat-grid', 'data-key': 'mesh-stats' },
       tile('Mesh 节点', `${onN}/${totN}`, disc.length ? `待纳管 ${disc.length} 台` : localIsAgent ? '本机 Agent' : '主控运行中', run ? 'ok' : 'neutral'),
       tile('回程构成', String(managed.length), bhSummary, fttrCnt || wiredCnt ? 'info' : wlCnt ? 'warn' : 'neutral'),
       tile('拓扑终端', cliErr ? '—' : String(totalCli), cliErr ? '终端采集异常' : '全网实时关联', 'info'),
@@ -716,19 +788,21 @@ export async function renderMeshTab(ctx) {
     const openPair = () => pairDlg(ctx, { running: run, pairRem: rem, arch }, ro, load);
     const pLbl = (s) => (s > 0 ? `配对扫描中 (${s}s)` : '开启配对 / 扫描');
     const pairBtn = btn(pLbl(rem), 'btn-sm btn-primary', ro, openPair);
-    const tabs = [['graph', '拓扑图'], ['list', '节点列表']].map(([id, l]) => [id, h('button', { type: 'button', class: `scenario-chip${topoView === id ? ' active' : ''}`, onClick: () => { if (topoView !== id) { topoView = id; paintTopo(); } } }, l)]);
+    const tabs = [['graph', '拓扑图'], ['list', '节点列表']].map(([id, l]) => [id, h('button', { type: 'button', 'data-key': id, class: `scenario-chip${topoView === id ? ' active' : ''}`, onClick: () => { if (topoView !== id) { topoView = id; paintTopo(); } } }, l)]);
     const paintTopo = () => {
-      tabs.forEach(([id, b]) => { b.setAttribute('aria-pressed', String(topoView === id)); b.className = `scenario-chip${topoView === id ? ' active' : ''}`; });
-      clearEl(topoSlot);
-      topoSlot.appendChild(topoView === 'graph'
+      tabs.forEach(([id, b]) => { const lb = liveEl(b); lb.setAttribute('aria-pressed', String(topoView === id)); lb.className = `scenario-chip${topoView === id ? ' active' : ''}`; });
+      patchChildren(liveEl(topoSlot), [topoView === 'graph'
         ? svgTopo(ctx, topo, expCli, (k) => { expCli.has(k) ? expCli.delete(k) : expCli.add(k); paintTopo(); }, d, arch, aCfg, ro, load, cliErr, openPair)
-        : nodeTbl(ctx, topo, arch, aCfg, ro, load, localIsAgent, d.controller_ip || '', d));
+        : nodeTbl(ctx, topo, arch, aCfg, ro, load, localIsAgent, d.controller_ip || '', d)]);
     };
     paintTopo();
 
     if (rem > 0) {
-      pairTick = setInterval(() => { if (!wrap.isConnected) return clearTimers(); rem = Math.max(0, rem - 1); pairBtn.textContent = pLbl(rem); if (rem <= 0) clearInterval(pairTick); }, 1000);
-      pollTick = setTimeout(() => { if (wrap.isConnected) load(); }, 6000);
+      pairTick = setInterval(() => { if (!wrap.isConnected) return clearTimers(); rem = Math.max(0, rem - 1); liveEl(pairBtn).textContent = pLbl(rem); if (rem <= 0) clearInterval(pairTick); }, 1000);
+      pollTick = setTimeout(() => {
+        pollTick = null;
+        if (wrap.isConnected) load(true);
+      }, 6000);
     }
 
     const topoHead = spr(10,
@@ -736,7 +810,7 @@ export async function renderMeshTab(ctx) {
       row(8, h('div', { class: 'scenario-inline', role: 'group', 'aria-label': '拓扑显示方式' }, ...tabs.map(([, b]) => b)), pairBtn)
     );
     const syncDis = ro || localIsAgent;
-    const syncB = !isPrpl ? btn('同步主路由 Wi-Fi 到节点', 'btn-sm', syncDis, () => mPost(ctx, { action: 'sync_all' }, (r) => `已下发全网同步${r?.dispatched != null ? `（${r.dispatched} 台节点）` : ''}`, load, syncB, '同步中…', syncDis)) : null;
+    const syncB = !isPrpl ? btn('同步主路由 Wi-Fi 到节点', 'btn-sm', syncDis, (ev) => mPost(ctx, { action: 'sync_all' }, (r) => `已下发全网同步${r?.dispatched != null ? `（${r.dispatched} 台节点）` : ''}`, load, ev?.currentTarget || liveEl(syncB), '同步中…', syncDis)) : null;
     if (syncB && localIsAgent) syncB.title = '当前本机处于子节点 (Agent) 模式，不可发起主路由 Wi-Fi 同步';
 
     const bhPolicy = String(d.backhaul_policy || d.backhaul_mode || d.backhaul || 'wired').toLowerCase();
@@ -747,17 +821,18 @@ export async function renderMeshTab(ctx) {
       cb.className = 'apple-switch';
       cb.dataset.meshBand = band;
       cb.setAttribute('aria-label', label);
-      cb.addEventListener('change', async (ev) => {
+      onEvent(cb, 'change', async (ev) => {
         ev?.stopPropagation?.();
-        const nextDisabled = !cb.checked;
+        const curCb = ev?.currentTarget || liveEl(cb);
+        const nextDisabled = !curCb.checked;
         if (!nextDisabled) {
-          cb.disabled = true;
+          curCb.disabled = true;
           const res = await mPost(ctx, { action: 'switch_bands', band, disabled: false }, `已开启${label}频段`, load, null, '', ro);
-          if (!res) { cb.checked = false; cb.disabled = ro; }
+          if (!res) { curCb.checked = false; curCb.disabled = ro; }
           return;
         }
         // Revert until confirmed so ESC/backdrop dismiss never leaves toggle out of sync.
-        cb.checked = true;
+        curCb.checked = true;
         const riskLines = [`关闭${label}将同时停用主路由及支持远程射频控制的有线子节点的对应频段（90 秒内未确认将自动回滚）。`];
         if (hasWirelessBhPolicy || wirelessSatCount > 0) {
           const policyTxt = bhPolicy === 'wireless' ? '无线回程' : '自动/无线回程';
@@ -767,7 +842,7 @@ export async function renderMeshTab(ctx) {
               : `回程风险提示：${wirelessSatCount > 0 ? `检测到 ${wirelessSatCount} 台无线回程子节点（关闭时将自动跳过非有线节点以免失联）` : `当前回程策略为「${policyTxt}」`}，请确认回程链路不受影响。`
           );
         }
-        const cancelB = btn('取消', '', false, () => { cb.checked = true; ctx.store.closeModal(); });
+        const cancelB = btn('取消', '', false, () => { curCb.checked = true; ctx.store.closeModal(); });
         const confirmB = btn(`确认关闭${label}`, 'btn-danger', ro, () =>
           mPost(ctx, { action: 'switch_bands', band, disabled: true }, `已关闭${label}频段`, load, confirmB, '应用中…', ro, true)
         );
@@ -786,12 +861,14 @@ export async function renderMeshTab(ctx) {
         )
       : null;
 
-    host.appendChild(crd(topoHead, cls('stack',
+    const topoCard = crd(topoHead, cls('stack',
       h('div', { class: 'spread air-toolbar' },
         bandBar || h('span', { class: 'hint' }, localIsAgent ? '当前本机为子节点 (Agent)，上游主控为只读视图。' : '点击节点可设置房间标签、查看回程速率/终端或执行定位与解绑。'),
         row(8, syncB, !isPrpl && !localIsAgent ? btn('+ 手动纳管', 'btn-sm', ro, () => adoptDlg(ctx, null, aCfg, ro, load)) : null)
       ), topoSlot
-    )));
+    ));
+    topoCard.setAttribute('data-key', 'mesh-topo');
+    hostNodes.push(topoCard);
 
     const noPrpl = d.prplmesh_installed === false;
     const enC = chk(d.enabled, ro);
@@ -827,15 +904,15 @@ export async function renderMeshTab(ctx) {
     const box5g = bandBox(h('strong', { class: 'sub-head' }, '5 GHz 同步网络'), bdg('info', '5 GHz'), ssid5I, enc5S, pass5I);
     const wifiGrid = cls('rf-dual-grid', box2g, box5g);
     const syncSc = () => {
-      const on = scC.checked;
-      b2Title.textContent = on ? '统一同步网络 (2.4G + 5G)' : '2.4 GHz 同步网络';
-      b2Bdg.textContent = on ? '双频合一' : '2.4 GHz';
-      b2Bdg.className = `badge ${on ? 'badge-info' : 'badge-ok'}`;
-      box5g.style.display = on ? 'none' : '';
-      wifiGrid.className = on ? 'stack' : 'rf-dual-grid';
+      const on = liveEl(scC).checked;
+      liveEl(b2Title).textContent = on ? '统一同步网络 (2.4G + 5G)' : '2.4 GHz 同步网络';
+      liveEl(b2Bdg).textContent = on ? '双频合一' : '2.4 GHz';
+      liveEl(b2Bdg).className = `badge ${on ? 'badge-info' : 'badge-ok'}`;
+      liveEl(box5g).style.display = on ? 'none' : '';
+      liveEl(wifiGrid).className = on ? 'stack' : 'rf-dual-grid';
     };
     syncSc();
-    scC.addEventListener('change', syncSc);
+    onEvent(scC, 'change', syncSc);
 
     const r5 = d.roam_rssi_5g ?? d.roam_rssi_threshold, r2 = d.roam_rssi_2g;
     const rProtos = [d.roam_11k !== false ? '11k' : '', d.roam_11v !== false ? '11v' : '', d.roam_11r ? '11r' : ''].filter(Boolean);
@@ -852,13 +929,14 @@ export async function renderMeshTab(ctx) {
       cls('grid-2', fld('OpenWrt / QWRT 纳管账号', uUsrI), fld('OpenWrt / QWRT 纳管密码', cls('stack', uPasI, d.has_ubus_pass ? h('label', { class: 'row hint' }, clrU, '清空已存纳管密码') : null))),
       protos.length ? row(6, h('span', { class: 'hint' }, '已加载协议：'), ...protos.map((p) => bdg(p.loaded !== false && p.enabled !== false ? 'info' : 'muted', `${p.label || p.name || P_MAP[p.id] || p.id}${p.rx_matched > 0 ? ` · ${p.rx_matched}` : ''}`))) : cls('hint', '协议模块在 Mesh 引擎运行后按需加载。')
     );
-    const syncArch = () => { zOnly.style.display = archS.value === 'prplmesh' ? 'none' : ''; };
+    const syncArch = () => { liveEl(zOnly).style.display = liveEl(archS).value === 'prplmesh' ? 'none' : ''; };
     syncArch();
-    archS.addEventListener('change', syncArch);
+    onEvent(archS, 'change', syncArch);
 
-    const instB = noPrpl ? btn('一键安装 prplMesh 插件', 'btn-sm btn-primary', ro, async () => {
-      const idle = instB.textContent;
-      instB.disabled = true; instB.textContent = '正在下载安装…';
+    const instB = noPrpl ? btn('一键安装 prplMesh 插件', 'btn-sm btn-primary', ro, async (ev) => {
+      const bEl = ev?.currentTarget || liveEl(instB);
+      const idle = bEl.textContent;
+      bEl.disabled = true; bEl.textContent = '正在下载安装…';
       try {
         const r = await ctx.api.post('/api/system/packages', { action: 'install', package: 'prplmesh-helper', name: 'prplmesh-helper' }, { timeoutMs: 60000 });
         if (r?.ok === false || (r?.exit_code != null && +r.exit_code !== 0)) throw new Error(r?.message || r?.error || r?.output || `退出码 ${r?.exit_code}`);
@@ -866,7 +944,7 @@ export async function renderMeshTab(ctx) {
         await load();
       } catch (e) {
         ctx.store.toast(`安装失败：${e?.message || e}`, 'danger');
-        instB.disabled = ro; instB.textContent = idle;
+        bEl.disabled = ro; bEl.textContent = idle;
       }
     }) : null;
 
@@ -875,13 +953,16 @@ export async function renderMeshTab(ctx) {
       class: 'stack',
       onSubmit: (ev) => {
         ev.preventDefault();
-        if (noPrpl && enC.checked && archS.value === 'prplmesh') return ctx.store.toast('请先安装 prplMesh 插件', 'warn');
-        const s2 = ssidI.value.trim(), s5 = ssid5I.value.trim(), badPw = (p) => p && (utf8Len(p) < 8 || utf8Len(p) > 63);
-        if ((s2 && utf8Len(s2) > 32) || (!scC.checked && s5 && utf8Len(s5) > 32)) return ctx.store.toast('Wi-Fi 名称不能超过 32 字节', 'warn');
-        if (badPw(passI.value) || (!scC.checked && badPw(pass5I.value))) return ctx.store.toast('Wi-Fi 密码需为 8–63 字节（留空保持不变）', 'warn');
-        const body = { action: 'save', enabled: enC.checked, arch_mode: archS.value, role: roleS.value, backhaul_policy: bhS.value, backhaul_mode: bhS.value, smart_connect: scC.checked, ssid: s2, encryption: encS.value };
-        if (passI.value) body.passphrase = passI.value;
-        if (!scC.checked) {
+        const en = liveEl(enC).checked, archVal = liveEl(archS).value, scOn = liveEl(scC).checked;
+        if (noPrpl && en && archVal === 'prplmesh') return ctx.store.toast('请先安装 prplMesh 插件', 'warn');
+        const s2 = liveEl(ssidI).value.trim(), s5 = liveEl(ssid5I).value.trim(), badPw = (p) => p && (utf8Len(p) < 8 || utf8Len(p) > 63);
+        const p2 = liveEl(passI).value, p5 = liveEl(pass5I).value;
+        const enc2 = liveEl(encS).value, enc5 = liveEl(enc5S).value;
+        if ((s2 && utf8Len(s2) > 32) || (!scOn && s5 && utf8Len(s5) > 32)) return ctx.store.toast('Wi-Fi 名称不能超过 32 字节', 'warn');
+        if (badPw(p2) || (!scOn && badPw(p5))) return ctx.store.toast('Wi-Fi 密码需为 8–63 字节（留空保持不变）', 'warn');
+        const body = { action: 'save', enabled: en, arch_mode: archVal, role: liveEl(roleS).value, backhaul_policy: liveEl(bhS).value, backhaul_mode: liveEl(bhS).value, smart_connect: scOn, ssid: s2, encryption: enc2 };
+        if (p2) body.passphrase = p2;
+        if (!scOn) {
           let effS5 = s5;
           if (!effS5) {
             const prev5 = String(d.ssid_5g || '').trim();
@@ -891,19 +972,19 @@ export async function renderMeshTab(ctx) {
             else if (base && !/^(zmesh|zwrt)$/i.test(base)) {
               const cand = `${base}${suf}`;
               if (utf8Len(cand) <= 32) effS5 = cand;
-              else if (enc5S.value !== encS.value) return ctx.store.toast(`请填写 5 GHz Wi-Fi 名称（自动拼接 ${suf} 超过 32 字节）`, 'warn');
+              else if (enc5 !== enc2) return ctx.store.toast(`请填写 5 GHz Wi-Fi 名称（自动拼接 ${suf} 超过 32 字节）`, 'warn');
             }
           }
           body.ssid_5g = effS5;
-          body.encryption_5g = enc5S.value;
-          if (pass5I.value) body.passphrase_5g = pass5I.value;
+          body.encryption_5g = enc5;
+          if (p5) body.passphrase_5g = p5;
         }
-        if (archS.value !== 'prplmesh') {
-          Object.assign(body, { blind_plug_wan: blC.checked, oem_direct_pair: oemC.checked, wps_gate_1905: wpsC.checked, fttr_auto_enroll: ftAutoC.checked, fttr_cascade: ftCascC.checked, ubus_user: uUsrI.value.trim() || 'root' });
-          if (uPasI.value) body.ubus_pass = uPasI.value;
-          else if (clrU.checked) body.clear_ubus_pass = true;
+        if (archVal !== 'prplmesh') {
+          Object.assign(body, { blind_plug_wan: liveEl(blC).checked, oem_direct_pair: liveEl(oemC).checked, wps_gate_1905: liveEl(wpsC).checked, fttr_auto_enroll: liveEl(ftAutoC).checked, fttr_cascade: liveEl(ftCascC).checked, ubus_user: liveEl(uUsrI).value.trim() || 'root' });
+          if (liveEl(uPasI).value) body.ubus_pass = liveEl(uPasI).value;
+          else if (liveEl(clrU).checked) body.clear_ubus_pass = true;
         }
-        mPost(ctx, body, enC.checked ? 'Mesh 引擎配置已保存并应用' : 'Mesh 引擎已停用', load, saveB, '应用中…', ro);
+        mPost(ctx, body, en ? 'Mesh 引擎配置已保存并应用' : 'Mesh 引擎已停用', load, liveEl(saveB), '应用中…', ro);
       },
     },
       instB ? h('div', { class: 'ota-box ota-box-hi spread', style: { gap: '12px' } }, h('div', { class: 'stack', style: { gap: '3px' } }, h('strong', { style: { color: 'var(--accent)' } }, 'prplMesh EasyMesh 插件未安装（按需下载）'), h('span', { class: 'hint' }, '内置 ZMesh 可直接启用；需 EasyMesh 异品牌组网可一键安装。')), instB) : null,
@@ -916,7 +997,7 @@ export async function renderMeshTab(ctx) {
       cls('spread', h('span', { class: 'hint mono' }, d.al_mac ? `本机 AL ${d.al_mac}` : eng), saveB)
     );
 
-    host.appendChild(h('details', section('engine', !d.enabled),
+    hostNodes.push(h('details', { ...section('engine', !d.enabled), 'data-key': 'mesh-engine' },
       h('summary', null, h('span', { class: 'row', style: { gap: '8px' } }, h('span', null, 'Mesh 引擎与同步配置'), bdg(d.enabled ? 'info' : 'muted', eng))),
       cls('details-body', cfgForm)
     ));
@@ -957,24 +1038,25 @@ export async function renderMeshTab(ctx) {
       const iotFields = cls('grid-2', fld('IoT Wi-Fi 名称 (SSID)', iotSsidI), fld('IoT Wi-Fi 密码', iotKeyI, '留空保持原密码不变'));
       const aclListBox = fld('MAC 访问控制列表', aclMacsTa, '中兴原厂从猫单频段最多应用前 32 条（双频合计 64 条）');
       const syncAcdVis = () => {
-        guestFields.style.display = guestEnC.checked ? '' : 'none';
-        iotFields.style.display = iotEnC.checked ? '' : 'none';
-        aclListBox.style.display = aclModeS.value === 'disabled' ? 'none' : '';
+        liveEl(guestFields).style.display = liveEl(guestEnC).checked ? '' : 'none';
+        liveEl(iotFields).style.display = liveEl(iotEnC).checked ? '' : 'none';
+        liveEl(aclListBox).style.display = liveEl(aclModeS).value === 'disabled' ? 'none' : '';
       };
       syncAcdVis();
-      guestEnC.addEventListener('change', syncAcdVis);
-      iotEnC.addEventListener('change', syncAcdVis);
-      aclModeS.addEventListener('change', syncAcdVis);
+      onEvent(guestEnC, 'change', syncAcdVis);
+      onEvent(iotEnC, 'change', syncAcdVis);
+      onEvent(aclModeS, 'change', syncAcdVis);
 
-      const acdSaveB = btn('保存并同步到节点', 'btn-primary btn-sm', ro || localIsAgent, async () => {
-        const gSsid = guestSsidI.value.trim(), iSsid = iotSsidI.value.trim();
+      const acdSaveB = btn('保存并同步到节点', 'btn-primary btn-sm', ro || localIsAgent, async (ev) => {
+        const gSsid = liveEl(guestSsidI).value.trim(), iSsid = liveEl(iotSsidI).value.trim();
+        const gKey = liveEl(guestKeyI).value, iKey = liveEl(iotKeyI).value;
         const badPw = (p) => p && (utf8Len(p) < 8 || utf8Len(p) > 63);
         if (gSsid && utf8Len(gSsid) > 32) return ctx.store.toast('访客 SSID 不能超过 32 字节', 'warn');
         if (iSsid && utf8Len(iSsid) > 32) return ctx.store.toast('IoT SSID 不能超过 32 字节', 'warn');
-        if (badPw(guestKeyI.value)) return ctx.store.toast('访客 Wi-Fi 密码需为 8–63 字节（留空不改）', 'warn');
-        if (badPw(iotKeyI.value)) return ctx.store.toast('IoT Wi-Fi 密码需为 8–63 字节（留空不改）', 'warn');
+        if (badPw(gKey)) return ctx.store.toast('访客 Wi-Fi 密码需为 8–63 字节（留空不改）', 'warn');
+        if (badPw(iKey)) return ctx.store.toast('IoT Wi-Fi 密码需为 8–63 字节（留空不改）', 'warn');
 
-        const rawTokens = aclMacsTa.value.split(/[\s,;]+/).map((s) => s.trim()).filter(Boolean);
+        const rawTokens = liveEl(aclMacsTa).value.split(/[\s,;]+/).map((s) => s.trim()).filter(Boolean);
         const aclMacs = [];
         for (const tok of rawTokens) {
           const norm = nMac(tok);
@@ -985,34 +1067,34 @@ export async function renderMeshTab(ctx) {
         }
         if (aclMacs.length > 128) return ctx.store.toast('MAC 列表最多支持 128 条', 'warn');
 
-        const bInt = Math.round(Number(beaconI.value));
+        const bInt = Math.round(Number(liveEl(beaconI).value));
         if (!Number.isFinite(bInt) || bInt < 20 || bInt > 1000) return ctx.store.toast('Beacon 间隔需在 20–1000 ms 之间', 'warn');
-        const mHop = Math.round(Number(maxHopI.value));
+        const mHop = Math.round(Number(liveEl(maxHopI).value));
         if (!Number.isFinite(mHop) || mHop < 1 || mHop > 8) return ctx.store.toast('最大跳数需在 1–8 之间', 'warn');
-        const p2 = Math.round(Number(txp2gI.value));
-        const p5 = Math.round(Number(txp5gI.value));
+        const p2 = Math.round(Number(liveEl(txp2gI).value));
+        const p5 = Math.round(Number(liveEl(txp5gI).value));
         if (!Number.isFinite(p2) || p2 < 0 || p2 > 100 || !Number.isFinite(p5) || p5 < 0 || p5 > 100) {
           return ctx.store.toast('发射功率百分比需在 0–100 之间（0=跟随从猫默认）', 'warn');
         }
 
         const payload = {
           action: 'save',
-          zte_acd: acdC.checked,
-          guest_enabled: guestEnC.checked,
+          zte_acd: liveEl(acdC).checked,
+          guest_enabled: liveEl(guestEnC).checked,
           guest_ssid: gSsid,
-          iot_enabled: iotEnC.checked,
+          iot_enabled: liveEl(iotEnC).checked,
           iot_ssid: iSsid,
-          hidden: hiddenC.checked,
-          acl_mode: aclModeS.value,
+          hidden: liveEl(hiddenC).checked,
+          acl_mode: liveEl(aclModeS).value,
           acl_macs: aclMacs,
           beacon_interval: bInt,
           max_hop: mHop,
           txpower_2g: p2,
           txpower_5g: p5,
         };
-        if (guestKeyI.value) payload.guest_key = guestKeyI.value;
-        if (iotKeyI.value) payload.iot_key = iotKeyI.value;
-        await mPost(ctx, payload, 'ZTE OEM 高级同步配置已保存并触发下发', load, acdSaveB, '保存并同步中…', ro || localIsAgent);
+        if (gKey) payload.guest_key = gKey;
+        if (iKey) payload.iot_key = iKey;
+        await mPost(ctx, payload, 'ZTE OEM 高级同步配置已保存并触发下发', load, ev?.currentTarget || liveEl(acdSaveB), '保存并同步中…', ro || localIsAgent);
       });
 
       const acdBody = cls('stack',
@@ -1039,11 +1121,12 @@ export async function renderMeshTab(ctx) {
         spr(8, h('span', { class: 'hint' }, localIsAgent ? '当前本机为 Agent 模式，仅主路由可修改高级同步策略。' : '保存后将重载 zmeshd 并通过 1905.1 / ZTE 0x0B 自动推送至在线从猫。'), acdSaveB)
       );
 
-      host.appendChild(h('details', section('sync', !!d.zte_acd),
+      hostNodes.push(h('details', { ...section('sync', !!d.zte_acd), 'data-key': 'mesh-acd' },
         h('summary', null, h('span', { class: 'row', style: { gap: '8px' } }, h('span', null, 'ZTE OEM 高级同步 (zte_acd)'), bdg(d.zte_acd ? 'ok' : 'muted', d.zte_acd ? '已开启' : '未开启'))),
         cls('details-body', acdBody)
       ));
     }
+    patchChildren(host, hostNodes);
   }
 
   await load();

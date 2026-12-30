@@ -33,17 +33,29 @@ fn survey_freq_matches_band(freq_mhz: u32, band: &str) -> bool {
     }
 }
 
-/// Pure-Rust `nl80211` `NL80211_CMD_NEW_SURVEY_RESULTS` TLV decoder (Issue #27-5).
+fn channel_freq_mhz(band: &str, channel: &str) -> Option<u32> {
+    let ch = channel.parse::<u32>().ok()?;
+    match (band, ch) {
+        ("2g" | "2.4g", 1..=13) => Some(2407 + 5 * ch),
+        ("2g" | "2.4g", 14) => Some(2484),
+        ("5g", 1..=180) => Some(5000 + 5 * ch),
+        ("6g", 2) => Some(5935),
+        ("6g", 1..=233) => Some(5950 + 5 * ch),
+        _ => None,
+    }
+}
+
+/// Pure-Rust nl80211 survey TLV decoder.
 /// Extracts `noise_dbm` (`NL80211_SURVEY_INFO_NOISE`) and `busy_pct` (`time_busy / time_active`)
 /// preferring the `IN_USE` channel matching `band`.
-#[cfg(any(target_os = "linux", test))]
+#[cfg(test)]
 pub(super) fn parse_nl80211_survey_metrics(
     buf: &[u8],
     band: &str,
     in_use_match: &mut Option<RadioSurveySample>,
-    any_match: &mut Option<RadioSurveySample>,
+    freq_match: &mut Option<RadioSurveySample>,
 ) -> bool {
-    parse_nl80211_survey_metrics_seq(buf, band, 0, in_use_match, any_match)
+    parse_nl80211_survey_metrics_seq(buf, band, 0, None, in_use_match, freq_match)
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -51,8 +63,9 @@ pub(super) fn parse_nl80211_survey_metrics_seq(
     buf: &[u8],
     band: &str,
     expected_seq: u32,
+    active_mhz: Option<u32>,
     in_use_match: &mut Option<RadioSurveySample>,
-    any_match: &mut Option<RadioSurveySample>,
+    freq_match: &mut Option<RadioSurveySample>,
 ) -> bool {
     use zwrt_netd::netlink::{NlAttrIter, NlMsgIter, NLMSG_DONE, NLMSG_ERROR};
 
@@ -147,8 +160,8 @@ pub(super) fn parse_nl80211_survey_metrics_seq(
             };
             if in_use {
                 *in_use_match = Some(sample);
-            } else if any_match.is_none() {
-                *any_match = Some(sample);
+            } else if active_mhz.is_some() && freq_mhz == active_mhz {
+                *freq_match = Some(sample);
             }
         }
     }
@@ -156,7 +169,7 @@ pub(super) fn parse_nl80211_survey_metrics_seq(
 }
 
 #[cfg(target_os = "linux")]
-fn query_nl80211_survey_linux(ifname: &str, band: &str) -> Option<RadioSurveySample> {
+fn query_nl80211_survey_linux(ifname: &str, band: &str, active_mhz: Option<u32>) -> Option<RadioSurveySample> {
     use std::ffi::CString;
     use zwrt_netd::netlink::{NlAttrIter, NlMsgIter, NLMSG_DONE, NLMSG_ERROR};
 
@@ -303,23 +316,26 @@ fn query_nl80211_survey_linux(ifname: &str, band: &str) -> Option<RadioSurveySam
         return None;
     }
     let mut in_use_match = None;
-    let mut any_match = None;
+    let mut freq_match = None;
     for _ in 0..32 {
         let nr = unsafe { recv(fd, rx.as_mut_ptr(), rx.len(), 0) };
         if nr <= 0 {
             break;
         }
-        if parse_nl80211_survey_metrics_seq(&rx[..nr as usize], band, 2, &mut in_use_match, &mut any_match) {
+        if parse_nl80211_survey_metrics_seq(
+            &rx[..nr as usize], band, 2, active_mhz, &mut in_use_match, &mut freq_match,
+        ) {
             break;
         }
     }
-    in_use_match.or(any_match)
+    in_use_match.or(freq_match)
 }
 
 fn query_radio_survey(
     sysroot: Option<&Path>,
     candidates: &[String],
     band: &str,
+    active_mhz: Option<u32>,
 ) -> Option<RadioSurveySample> {
     if let Some(root) = sysroot {
         let tsv = load_tsv_map(&root.join("tmp/wifi_survey.tsv"));
@@ -343,13 +359,13 @@ fn query_radio_survey(
     #[cfg(target_os = "linux")]
     {
         for ifn in candidates {
-            if let Some(s) = query_nl80211_survey_linux(ifn, band) {
+            if let Some(s) = query_nl80211_survey_linux(ifn, band, active_mhz) {
                 return Some(s);
             }
         }
     }
     #[cfg(not(target_os = "linux"))]
-    let _ = (candidates, band);
+    let _ = active_mhz;
     None
 }
 
@@ -400,12 +416,13 @@ pub fn handle_wireless_spectrum(sysroot: Option<&Path>, board: &BoardCapabilitie
             matched_iface.copied(),
             &discovered_aps,
         );
-        let survey = query_radio_survey(sysroot, &cands, band);
         let live_band = match_live_band(&live_bands, Some(band), idx);
         let active_channel = live_band
             .filter(|lb| lb.channel > 0)
             .map(|lb| lb.channel.to_string())
             .unwrap_or_else(|| r.opt("channel").unwrap_or("auto").to_string());
+        let active_mhz = channel_freq_mhz(band, &active_channel);
+        let survey = query_radio_survey(sysroot, &cands, band, active_mhz);
         let active_width = live_band.filter(|lb| lb.width_mhz > 0).map(|lb| lb.width_mhz);
         let has_telemetry = survey
             .as_ref()

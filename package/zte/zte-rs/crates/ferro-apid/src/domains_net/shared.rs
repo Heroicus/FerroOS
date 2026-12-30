@@ -29,7 +29,7 @@ pub(crate) use crate::infra::sys::{
 pub(crate) use crate::infra::uci::canonical_uci_ref;
 pub(super) use crate::infra::json::{
     extract_json_str_flex_uci as extract_json_str_flex, extract_json_string_array,
-    json_key_is_explicit_clear, split_json_object_entries,
+    json_key_is_explicit_clear,
 };
 pub(super) use crate::infra::sys::read_sys_str;
 

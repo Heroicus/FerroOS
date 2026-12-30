@@ -1,15 +1,22 @@
 // SPDX-License-Identifier: GPL-2.0-only
-// FerroOS 6.1.5 Optical PON Telemetry, Registration & Flat Configuration Console (Zero Folded Details)
+// FerroOS 6.2.0 Optical PON Telemetry, Registration & Diagnostics Console (3 Symmetric Sub-Tabs)
 
 import { createCircuitPanel } from '../../lib/workbench.js';
 import {
-  h, createAutoRefresh, fmtTimestamp, ponInfo, renderAlert, renderBadge, renderButton, renderCard,
+  h, patchChildren, createAutoRefresh, fmtTimestamp, ponInfo, renderAlert, renderBadge, renderButton, renderCard,
   renderDataTable, renderField, renderSelect, renderSwitchRow,
 } from '../../lib/ui-kit.js';
 import {
   WAN_WRITE_TIMEOUT_MS, clearEl, mkHead, mkIn, mkSecret, normMac,
-  openConfirmModal, renderErrorBox, validUnicastMac,
+  openConfirmModal, renderErrorBox, resolveRouteTab, validUnicastMac,
 } from './common.js';
+import { renderPonAlarmsCard } from './pon-oem-extras.js';
+
+const PON_TABS = [
+  ['status', '光路遥测与告警'],
+  ['auth', '认证与克隆配置'],
+  ['diag', '光路诊断与维护'],
+];
 
 const MODE_LBL = {
   xgpon: 'XG-PON (10G / 2.5G)', gpon: 'GPON (2.5G / 1.25G)', xgspon: 'XGS-PON (10G 对称)',
@@ -18,8 +25,8 @@ const MODE_LBL = {
 const DEF_MODES = Object.keys(MODE_LBL);
 const OPTS = {
   opId: [['', '默认 / 自动识别'], ['CTC', '中国电信 (CTC)'], ['CMCC', '中国移动 (CMCC)'], ['CUCC', '中国联通 (CUCC)']],
-  omcc: [['', '自动匹配制式'], ['0x86', '0x86 基础协议'], ['0xa0', '0xa0 华为 / 移动推荐'], ['0xb0', '0xb0 扩展协议'], ['0xb4', '0xb4 10G PON 标准'], ['0xc0', '0xc0 扩展协议 v2']],
-  enh: [['auto', '自动协商'], ['itu-hmac-sha256', 'ITU-HMAC-SHA256（华为局端）'], ['itu', 'ITU-T 16 字节 AES-CMAC'], ['zte', '中兴 17 字节 AES-CMAC']],
+  omcc: [['', '自动匹配制式'], ['0x86', '0x86 基础协议'], ['0xa0', '0xa0 扩展兼容（移动推荐）'], ['0xb0', '0xb0 扩展协议'], ['0xb4', '0xb4 10G PON 标准'], ['0xc0', '0xc0 扩展协议 v2']],
+  enh: [['auto', '自动协商'], ['itu-hmac-sha256', 'ITU-HMAC-SHA256 认证'], ['itu', 'ITU-T 16 字节 AES-CMAC'], ['zte', '17 字节扩展 AES-CMAC']],
   tx: [['5', '双通道自动（推荐）'], ['0', '硬件队列通道'], ['1', '高速直接内存通道'], ['2', '双路冗余镜像']],
   ik: [['1', '应答下一帧激活（推荐）'], ['0', '立即激活'], ['2', '确认事件后激活']],
   oam: [['ctc', '中国电信 (CTC)'], ['cmcc', '中国移动 (CMCC)'], ['cucc', '中国联通 (CUCC)'], ['standard', 'IEEE 802.3ah 标准']],
@@ -287,65 +294,143 @@ function openToolDrawer(ctx, title, action, res, onRerun) {
   ctx.store.openDrawer(title, h('div', { class: 'stack', style: { gap: '12px' } }, h('div', { class: 'spread' }, h('span', { class: 'hint' }, '实时采集输出'), rerun), content), { subtitle: '只读在线诊断输出', wide: true });
 }
 
-export async function renderPonTab(ctx) {
+export async function renderPonTab(ctx, subRoute = '') {
   const heroHost = h('div', { class: 'stack' });
-  const formHost = h('div', { class: 'stack' });
-  const wrap = h('div', { class: 'stack' }, heroHost, formHost);
+  const alarmsHost = h('div', { class: 'stack' });
+  const authHost = h('div', { class: 'stack' });
+  const diagHost = h('div', { class: 'stack' });
+
+  const statusPane = h('div', { class: 'stack' }, heroHost, alarmsHost);
+  const authPane = h('div', { class: 'stack' }, authHost);
+  const diagPane = h('div', { class: 'stack' }, diagHost);
+
+  let activeTab = resolveRouteTab(ctx, ['status', 'auth', 'diag'], subRoute === 'pon-alarms' ? 'status' : 'status');
+  const paneHost = h('div', { class: 'stack' });
+  const tabBtns = PON_TABS.map(([id, label]) => h('button', {
+    type: 'button',
+    role: 'tab',
+    'data-pon-tab': id,
+    class: `subtab${activeTab === id ? ' active' : ''}`,
+    'aria-selected': String(activeTab === id),
+    onClick: () => {
+      if (activeTab === id) return;
+      activeTab = id;
+      syncTabs();
+    },
+  }, label));
+  const syncTabs = () => {
+    PON_TABS.forEach(([id], i) => {
+      tabBtns[i].className = `subtab${activeTab === id ? ' active' : ''}`;
+      tabBtns[i].setAttribute('aria-selected', String(activeTab === id));
+    });
+    const curPane = activeTab === 'auth' ? authPane : activeTab === 'diag' ? diagPane : statusPane;
+    if (paneHost.firstChild !== curPane) {
+      clearEl(paneHost);
+      paneHost.appendChild(curPane);
+    }
+  };
+  syncTabs();
+
+  const dis = ctx.api.isReplayMode();
+  const tabBar = h('div', { class: 'spread', style: { gap: '10px', flexWrap: 'wrap' } },
+    h('div', { class: 'sym-subtabs subtabs', role: 'tablist', 'aria-label': '光模块与 PON 分区' }, ...tabBtns),
+    dis ? renderBadge('info', '只读回放') : null);
+
+  const wrap = h('div', { class: 'stack' }, tabBar, paneHost);
   const route = ctx.store.getState?.()?.route;
-  const circuits = route?.domain === 'wan' && route.subRoute === 'pon' ? createCircuitPanel(ctx, 'pon') : null;
+  const circuits = route?.domain === 'wan' && (route.subRoute === 'pon' || route.subRoute === 'pon-alarms')
+    ? createCircuitPanel(ctx, 'pon')
+    : null;
   let frame;
-  if (circuits) { clearEl(wrap); wrap.appendChild(circuits.el); wrap.appendChild(heroHost); wrap.appendChild(formHost); }
+  const ctrl = new AbortController();
+  const { signal } = ctrl;
+  let alarmsCard = null;
+  if (circuits) { clearEl(wrap); wrap.appendChild(circuits.el); wrap.appendChild(tabBar); wrap.appendChild(paneHost); }
   wrap._cleanup = () => {
+    ctrl.abort();
     if (frame != null) cancelAnimationFrame(frame);
     circuits?.stop();
   };
-  const dis = ctx.api.isReplayMode();
   let curPon = null, curFttr = null, curEn = true;
 
   async function refreshHeroOnly() {
-    const [p, f] = await Promise.all([ctx.api.get('/api/wan/pon'), ctx.api.get('/api/wireless/fttr').catch(() => curFttr)]);
+    const p = await ctx.api.get('/api/wan/pon', { signal });
+    if (signal.aborted) return;
     curPon = p;
-    curFttr = f;
-    renderHero(p, f);
+    renderHero(p, curFttr);
   }
+  // pon.delta does not include the alarm ring or FTTR counters.
+  let refreshing = false;
+  async function refreshExtras() {
+    if (refreshing || signal.aborted || dis) return;
+    refreshing = true;
+    try {
+      const [fttr] = await Promise.all([
+        ctx.api.get('/api/wireless/fttr', { signal }).catch(() => curFttr),
+        alarmsCard?._refresh?.(),
+      ]);
+      if (signal.aborted || !curPon) return;
+      curFttr = fttr;
+      renderHero(curPon, curFttr);
+    } finally {
+      refreshing = false;
+    }
+  }
+  createAutoRefresh({ root: wrap, ctx, intervalMs: 6000, onTick: refreshExtras });
   createAutoRefresh({
     root: wrap,
     ctx,
     event: 'pon.delta',
-    onData: (p) => { if (p && typeof p === 'object') { curPon = p; renderHero(p, curFttr); } },
+    onData: (p) => {
+      if (!p || typeof p !== 'object') return;
+      const changed = p.o_state !== curPon?.o_state || p.los !== curPon?.los;
+      curPon = p;
+      renderHero(p, curFttr);
+      if (changed) refreshExtras();
+    },
     intervalMs: 6000,
     onTick: refreshHeroOnly,
   });
 
   function renderHero(pon, fttr) {
     circuits?.update({ pon });
-    clearEl(heroHost);
     const ddm = pon.optical_ddm || {};
     const st = resolvePonState(pon), auth = resolveAuth(pon);
     const modeInfo = ponInfo({ mode: pon?.mode, state: pon?.o_state || pon?.state });
     curEn = st.enabled;
+    const heroNodes = [];
 
-    if (pon.apply_state === 'failed') heroHost.appendChild(renderAlert('danger', '上次光口认证配置应用失败', '请核对下方运营商认证参数或打开光路事件日志排查。'));
-    else if (pon.apply_state === 'pending') heroHost.appendChild(renderAlert('warn', '光口参数正在重新协商', '光纤重新向局端注册约需数秒，状态将自动同步更新。'));
+    if (pon.apply_state === 'failed') heroNodes.push(renderAlert('danger', '上次光口认证配置应用失败', '请核对下方运营商认证参数或打开光路事件日志排查。'));
+    else if (pon.apply_state === 'pending') heroNodes.push(renderAlert('warn', '光口参数正在重新协商', '光纤重新向局端注册约需数秒，状态将自动同步更新。'));
     if (Array.isArray(pon?.l2br?.pon_omci_unmapped) && pon.l2br.pon_omci_unmapped.length) {
-      heroHost.appendChild(renderAlert('warn', '光口桥接存在未映射通道', `以下接口当前由处理器软件桥接：${pon.l2br.pon_omci_unmapped.join(', ')}`));
+      heroNodes.push(renderAlert('warn', '光口桥接存在未映射通道', `以下接口当前由处理器软件桥接：${pon.l2br.pon_omci_unmapped.join(', ')}`));
     }
 
-    const ponSw = h('input', { type: 'checkbox', class: 'apple-switch', checked: st.present && st.enabled, disabled: dis || !st.present, 'aria-label': '内置光猫服务' });
+    let livePonSw = null;
     const setEn = async (next) => {
-      ponSw.disabled = true;
+      const sw = livePonSw || ponSw;
+      sw.disabled = true;
       try {
         await ctx.api.post('/api/wan/pon', { enabled: next }, { timeoutMs: WAN_WRITE_TIMEOUT_MS });
         ctx.store.toast(next ? '已开启内置光猫服务' : '已关闭内置光猫服务', next ? 'ok' : 'warn');
         curPon = await ctx.api.get('/api/wan/pon');
         renderHero(curPon, curFttr);
-      } catch (e) { ponSw.checked = !next; ponSw.disabled = dis || !st.present; ctx.store.toast(`切换失败：${e?.message || e}`, 'danger'); }
+      } catch (e) { sw.checked = !next; sw.disabled = dis || !st.present; ctx.store.toast(`切换失败：${e?.message || e}`, 'danger'); }
     };
-    ponSw.addEventListener('change', () => {
-      if (!ponSw.checked) {
-        ponSw.checked = true;
-        openConfirmModal(ctx, { title: '关闭内置光猫服务', summary: '停用后将立即断开光纤宽带上联', detail: '所有通过光纤的外网连接会随之断开，确认继续？', confirmLabel: '确认关闭', danger: true, onConfirm: () => setEn(false) });
-      } else setEn(true);
+    const ponSw = h('input', {
+      type: 'checkbox',
+      class: 'apple-switch',
+      checked: st.present && st.enabled,
+      disabled: dis || !st.present,
+      'aria-label': '内置光猫服务',
+      ref: (el) => { livePonSw = el; },
+      onChange: (ev) => {
+        const sw = ev?.currentTarget || livePonSw || ponSw;
+        if (!sw.checked) {
+          sw.checked = true;
+          openConfirmModal(ctx, { title: '关闭内置光猫服务', summary: '停用后将立即断开光纤宽带上联', detail: '所有通过光纤的外网连接会随之断开，确认继续？', confirmLabel: '确认关闭', danger: true, onConfirm: () => setEn(false) });
+        } else setEn(true);
+      },
     });
 
     const openDiag = () => openDiagDrawer(ctx, curPon || pon, (f) => { curPon = f; renderHero(f, curFttr); });
@@ -360,7 +445,7 @@ export async function renderPonTab(ctx) {
       h('span', { class: 'mono t-caption t-muted' }, `${pon.mode && pon.mode !== 'auto' ? MODE_LBL[normMode(pon.mode)] || modeInfo.label : '制式待确认'}`),
       renderButton('光路深度诊断 →', 'btn-sm', openDiag));
 
-    heroHost.appendChild(renderCard(
+    const heroCard = renderCard(
       mkHead(`${modeInfo.short} 光模块与链路状态`, renderBadge(st.tone, st.label, true), headRight),
       h('div', { class: 'stack' },
         renderFlatTelemetryTiles(pon, st, auth),
@@ -370,11 +455,15 @@ export async function renderPonTab(ctx) {
         h('div', { class: 'row' }, ponSw,
           h('div', null, h('div', { class: 'switch-title' }, '内置光口上联服务'),
             h('div', { class: 'hint' }, dis ? '只读回放模式已锁定' : st.present ? '控制主光口激光收发、局端 OLT 注册与数据通道' : '未检测到内置 PON 光模块'))),
-        fttrLink)));
+        fttrLink));
+    heroCard.setAttribute('data-key', 'pon-hero');
+    heroNodes.push(heroCard);
+    patchChildren(heroHost, heroNodes);
   }
 
   function renderForm(pon) {
-    clearEl(formHost);
+    clearEl(authHost);
+    clearEl(diagHost);
     const fac = pon.factory || {}, caps = pon.capabilities || {};
     const present = pon.pon_hardware_present !== false && String(pon.o_state || '').toUpperCase() !== 'NOT_PRESENT';
     const facMac = cleanCli(fac.pon_mac || fac.mac || pon.pon_mac);
@@ -399,8 +488,8 @@ export async function renderPonTab(ctx) {
     const geIn = mkIn(pon.ge_ports ?? '', '1–8', dis, { type: 'number', min: 1, max: 8 });
     const omccSel = mkSel(OPTS.omcc, cleanCli(pon.omcc_version), dis);
 
-    const autoCalChk = h('input', { type: 'checkbox', checked: initAutoCal, disabled: dis });
-    const disEnhChk = h('input', { type: 'checkbox', checked: initDisEnh, disabled: dis });
+    const autoCalChk = h('input', { type: 'checkbox', class: 'apple-switch', checked: initAutoCal, disabled: dis });
+    const disEnhChk = h('input', { type: 'checkbox', class: 'apple-switch', checked: initDisEnh, disabled: dis });
     const enhSel = mkSel(OPTS.enh, pon.enh_sec_mode || 'auto', dis);
     const enhPsk = mkSecret(Boolean(pon.has_enh_sec_psk), 'sn_sn / zero / 32 位 Hex', dis);
     const txSel = mkSel(OPTS.tx, pon.omci_tx_mode != null && pon.omci_tx_mode !== '' ? String(pon.omci_tx_mode) : '5', dis);
@@ -412,13 +501,15 @@ export async function renderPonTab(ctx) {
     const oamSel = mkSel(OPTS.oam, rawOam === 'cu' ? 'cucc' : rawOam, dis);
     const ouiIn = mkIn(cleanCli(pon.ctc_oui), '111111 (6 位 Hex)', dis);
     const eponAuthSel = mkSel(OPTS.eponAuth, pon.epon_auth_mode || 'auto', dis);
+    const huaweiCompatChk = h('input', { type: 'checkbox', class: 'apple-switch', checked: Boolean(pon.huawei_compat), disabled: dis });
 
     const eponBox = h('div', { class: 'soft-panel stack' },
-      h('div', { class: 'spread' }, h('strong', { class: 'sub-head' }, 'EPON 运营商扩展参数'), renderBadge('info', 'EPON 模式生效')),
+      h('div', { class: 'spread' }, h('strong', { class: 'sub-head' }, 'EPON 局端扩展参数'), renderBadge('info', 'EPON 模式生效')),
       h('div', { class: 'form-grid' },
         renderField('OAM 运营商规范', oamSel),
         renderField('运营商 OUI', ouiIn, '6 位十六进制（如电信 111111）'),
-        renderField('EPON 认证模式', eponAuthSel)));
+        renderField('EPON 认证模式', eponAuthSel)),
+      renderSwitchRow('特殊局端兼容模式', '用于兼容部分地区特殊 EPON 局端的动态认证与身份协商', huaweiCompatChk));
     const syncEpon = () => { eponBox.hidden = !isEpon(modeSel.value); };
     modeSel.addEventListener('change', syncEpon);
     syncEpon();
@@ -436,7 +527,7 @@ export async function renderPonTab(ctx) {
     const fillXgpon = () => {
       omccSel.value = '0xa0'; autoCalChk.checked = true; disEnhChk.checked = false;
       enhSel.value = 'auto'; txSel.value = '5'; ikSel.value = '1';
-      ctx.store.toast('已填入 XG-PON 推荐兼容参数（未改动认证账号），点击保存即可应用', 'info');
+      ctx.store.toast('已填入 10G PON 推荐兼容参数（未改动认证账号），点击保存即可应用', 'info');
     };
 
     const errHost = h('div', null);
@@ -477,7 +568,7 @@ export async function renderPonTab(ctx) {
         auto_calibrate: Boolean(autoCalChk.checked), disable_enhanced_security: Boolean(disEnhChk.checked),
         enh_sec_mode: enhSel.value, omci_tx_mode: txSel.value, omci_ik_mode: ikSel.value,
         device: devIn.value.trim(), i2c_bus: i2cIn.value.trim() === '' ? '' : Number(i2cIn.value),
-        oam_operator: oamSel.value, ctc_oui: ouiIn.value.trim().toUpperCase(), epon_auth_mode: eponAuthSel.value,
+        oam_operator: oamSel.value, ctc_oui: ouiIn.value.trim().toUpperCase(), epon_auth_mode: eponAuthSel.value, huawei_compat: Boolean(huaweiCompatChk.checked),
       };
       if (loidPass.clearChk.checked) payload.clear_loid_password = true; else if (loidPass.input.value) payload.loid_password = loidPass.input.value;
       if (regId.clearChk.checked) payload.clear_registration_id = true; else if (regId.input.value.trim()) payload.registration_id = regId.input.value.trim();
@@ -490,31 +581,19 @@ export async function renderPonTab(ctx) {
         await loadAll();
       } catch (e) {
         clearEl(errHost); errHost.appendChild(renderErrorBox('保存失败', e));
+      } finally {
         saveBtn.disabled = dis; saveBtn.textContent = '保存光口认证配置';
       }
     };
 
-    const leftAuthCard = renderCard(
-      mkHead('运营商注册与认证参数', renderBadge('info', 'LOID / SN / MAC'), renderButton('补全出厂标识', 'btn-sm', fillFactory, { disabled: dis })),
-      h('div', { class: 'stack' },
-        h('div', { class: 'form-grid' },
-          renderField('光口工作制式', modeSel),
-          renderField('运营商区域规范', opIdSel),
-          renderField('宽带逻辑标识 (LOID)', loidIn),
-          renderField('LOID 认证密码', loidPass.node),
-          renderField('移动 Password / Registration ID', regId.node),
-          renderField('光猫序列号 (SN)', snIn)),
-        renderField('光口克隆 MAC 地址', h('div', { class: 'input-action-row' }, macIn,
-          renderButton('恢复出厂值', 'btn-sm', () => {
-            macIn.value = '';
-            ctx.store.toast('已清空克隆草稿，点击保存即可恢复出厂 MAC', 'info');
-          }, { disabled: dis })), facMac ? `出厂物理 MAC：${facMac}` : '留空默认使用出厂物理 MAC'),
-        eponBox)
-    );
-
-    const rightCompatCard = renderCard(
-      mkHead('设备克隆标识与局端兼容', renderBadge('muted', '全平铺直改'), renderButton('填入 10G PON 推荐值', 'btn-sm', fillXgpon, { disabled: dis })),
-      h('div', { class: 'stack' },
+    const advCompatDetails = h(
+      'details',
+      { class: 'adv-disclosure' },
+      h('summary', null, '局端兼容高级参数'),
+      h('div', { class: 'stack', style: { marginTop: '12px' } },
+        h('div', { class: 'spread' },
+          h('span', { class: 'hint' }, '以下 12 项设备标识与局端握手参数仅在特殊地区局端联调时修改，常规上线保持默认即可。'),
+          renderButton('填入 10G PON 推荐值', 'btn-sm', fillXgpon, { disabled: dis })),
         h('div', { class: 'form-grid' },
           renderField('厂商代码 (Vendor ID)', vendorIn, '4 位字符，留空按 SN 自动派生'),
           renderField('上报设备型号', equipIn, '≤20 字符'),
@@ -527,13 +606,36 @@ export async function renderPonTab(ctx) {
           renderField('安全认证密钥', enhPsk.node, 'sn_sn / zero / 32 位 Hex'),
           renderField('管理报文发送通道', txSel),
           renderField('加密密钥激活时机', ikSel),
-          renderField('底层光口名 / I2C 总线', h('div', { class: 'grid-2', style: { gap: '8px' } }, devIn, i2cIn))),
-        h('div', { class: 'grid-2', style: { gap: '10px' } },
+          renderField('底层光口名 / I2C 总线', h('div', { class: 'grid-2' }, devIn, i2cIn))),
+        h('div', { class: 'grid-2' },
           renderSwitchRow('开机加载光模块校准表', '保持收发光功率采样与激光驱动精准', autoCalChk),
           renderSwitchRow('兼容旧局端免增强加密', '仅在老旧局端无法完成安全握手时开启', disEnhChk)))
     );
 
-    formHost.appendChild(h('form', {
+    const authCard = renderCard(
+      mkHead('运营商认证与克隆配置', renderBadge('info', 'LOID / SN / MAC'), renderButton('补全出厂标识', 'btn-sm', fillFactory, { disabled: dis })),
+      h('div', { class: 'stack' },
+        errHost,
+        h('div', { class: 'grid-3' },
+          renderField('光口工作制式', modeSel),
+          renderField('运营商区域规范', opIdSel),
+          renderField('宽带逻辑标识 (LOID)', loidIn),
+          renderField('LOID 认证密码', loidPass.node),
+          renderField('移动 Password / Registration ID', regId.node),
+          renderField('光猫序列号 (SN)', snIn)),
+        renderField('光口克隆 MAC 地址', h('div', { class: 'input-action-row' }, macIn,
+          renderButton('恢复出厂值', 'btn-sm', () => {
+            macIn.value = '';
+            ctx.store.toast('已清空克隆草稿，点击保存即可恢复出厂 MAC', 'info');
+          }, { disabled: dis })), facMac ? `出厂物理 MAC：${facMac}` : '留空默认使用出厂物理 MAC'),
+        eponBox,
+        advCompatDetails),
+      h('div', { class: 'spread' },
+        h('span', { class: 'hint' }, dis ? '当前处于只读回放模式，已锁定配置写入' : '修改运营商认证、SN/MAC 克隆或高级参数后，一次性原子保存生效。'),
+        saveBtn)
+    );
+
+    authHost.appendChild(h('form', {
       class: 'stack',
       onSubmit: async (ev) => {
         ev.preventDefault(); clearEl(errHost);
@@ -545,17 +647,11 @@ export async function renderPonTab(ctx) {
         if (risks.length) openConfirmModal(ctx, { title: '光口参数变更确认', summary: '保存后将重新向局端注册光口', detail: risks.join('；'), confirmLabel: '确认保存并应用', danger: true, onConfirm: doSave });
         else await doSave();
       },
-    },
-    errHost,
-    h('div', { class: 'dual-panel-grid' }, leftAuthCard, rightCompatCard),
-    h('div', { class: 'card' },
-      h('div', { class: 'card-body spread' },
-        h('span', { class: 'hint' }, dis ? '当前处于只读回放模式，已锁定配置写入' : '修改运营商认证、SN/MAC 克隆或局端兼容参数后，点击右侧按钮一次性原子保存生效。'),
-        saveBtn))));
+    }, authCard));
 
-    const diags = [['omci_capture', 'OMCI 报文实时抓包'], ['events', '光口注册事件日志'], ['peers', '同分光器在线光猫探测']];
+    const diags = [['omci_capture', '管理报文实时抓包'], ['events', '光口注册事件日志'], ['peers', '同分光器在线光猫探测']];
     const ops = [
-      ['reregister', '重新注册局端 OLT', false, '重新向局端注册光口？', '将触发光口重新握手上线，约耗时 5–15 秒。'],
+      ['reregister', '重新注册局端', false, '重新向局端注册光口？', '将触发光口重新握手上线，约耗时 5–15 秒。'],
       ['clear_mac', '恢复出厂光口 MAC', false, '恢复出厂光口物理 MAC？', '将清除自定义克隆 MAC 并重新加载光口绑定。'],
       ['reinit', '重新初始化光模块', true, '重新初始化光口硬件？', '将重启光模块状态机，光纤连接短暂中断约 10–20 秒。'],
     ];
@@ -570,8 +666,10 @@ export async function renderPonTab(ctx) {
       finally { if (btn) btn.disabled = dis || (action !== 'clear_mac' && !present); }
     };
 
-    formHost.appendChild(renderCard(
-      mkHead('光路在线诊断与硬件维护', renderBadge('muted', dis ? '只读回放' : '一键直达')),
+    const openDeepDiagBtn = renderButton('光路深度诊断面板 →', 'btn-sm btn-primary', () => openDiagDrawer(ctx, curPon || pon, (f) => { curPon = f; renderHero(f, curFttr); }));
+
+    diagHost.appendChild(renderCard(
+      mkHead('光路诊断与硬件维护', renderBadge('muted', dis ? '只读回放' : '在线维护'), openDeepDiagBtn),
       h('div', { class: 'dual-panel-grid' },
         h('div', { class: 'soft-panel stack' },
           h('strong', { class: 'sub-head' }, '在线报文抓包与光路探测'),
@@ -592,10 +690,24 @@ export async function renderPonTab(ctx) {
 
   async function loadAll() {
     try {
-      const [p, f] = await Promise.all([ctx.api.get('/api/wan/pon'), ctx.api.get('/api/wireless/fttr').catch(() => null)]);
-      curPon = p; curFttr = f; renderHero(p, f); renderForm(p);
+      const [p, f, alCard] = await Promise.all([
+        ctx.api.get('/api/wan/pon', { signal }),
+        ctx.api.get('/api/wireless/fttr', { signal }).catch(() => null),
+        alarmsCard ? Promise.resolve(alarmsCard) : renderPonAlarmsCard(ctx, signal).catch(() => null),
+      ]);
+      if (signal.aborted) return;
+      curPon = p; curFttr = f;
+      renderHero(p, f);
+      if (alCard && !alarmsCard) {
+        alarmsCard = alCard;
+        clearEl(alarmsHost);
+        alarmsHost.appendChild(alarmsCard);
+      } else if (alarmsCard) {
+        alarmsCard._refresh?.();
+      }
+      renderForm(p);
     } catch (e) {
-      clearEl(heroHost); clearEl(formHost);
+      clearEl(heroHost); clearEl(authHost); clearEl(diagHost);
       heroHost.appendChild(renderErrorBox('无法读取光模块与 PON 状态', e, loadAll));
     }
   }

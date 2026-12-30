@@ -268,6 +268,9 @@ pub(crate) fn collect_network_alerts(sysroot: Option<&Path>) -> Vec<JsonValue> {
             }
         }
     }
+    if let Some(npu_alert) = ferro_npu_proxy::collect_alert_json(root) {
+        alerts.push(npu_alert);
+    }
     alerts.extend(crate::app_store::collect_proxy_network_alerts(sysroot));
     alerts
 }
@@ -444,6 +447,14 @@ pub fn handle_security_ipsec_gw_post(
                 let res = crate::app_store::with_proxy_ctl_lock_under(sysroot, || {
                     match action.as_str() {
                         "up" | "restart" => {
+                            if resolve_in_sysroot(sysroot, "/etc/npu-proxy/enabled").exists() {
+                                return Err(HttpResponse::error_json(
+                                    409,
+                                    "NPU_PROXY_CONFLICT",
+                                    "NPU 硬件隧道正在运行，请先关闭 NPU 硬件隧道再开启 IPsec 分流网关（避免 /etc/config/dhcp 规则冲突）",
+                                    request_id,
+                                ));
+                            }
                             let mut cfg = ferro_ipsec::load_config(root).map_err(|e| {
                                 HttpResponse::error_json(500, "UCI_READ_ERROR", &e, request_id)
                             })?;

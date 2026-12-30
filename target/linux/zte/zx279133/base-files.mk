@@ -1,5 +1,13 @@
 # SPDX-License-Identifier: GPL-2.0-only
 
+# FerroOS publishes its own kernel modules. Only mirror release userspace
+# indices; base-files substitutes the build's release (%V) and package ABI (%A).
+ifeq ($(CONFIG_PACKAGE_ferro-base-defaults),y)
+define FeedSourcesAppendAPK
+	( $(foreach feed,base packages luci routing telephony,echo 'https://mirrors.ustc.edu.cn/openwrt/releases/%V/packages/%A/$(feed)/packages.adb';) ) > $(1)
+endef
+endif
+
 define Package/base-files/postinst
 #!/bin/sh
 

@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: GPL-2.0-only
-// FerroOS 6.1.5 FTTR Sub-ONT Optical Network View — Full Flat Optical Telemetry, Topology Overview & Eye-Safety Guard
+// FerroOS 6.2.0 FTTR Sub-ONT Optical Network View — Full Flat Optical Telemetry, Topology Overview & Eye-Safety Guard
 
 import {
   h,
   clearEl,
+  patchChildren,
+  onEvent,
   createAutoRefresh,
   preserveUiState,
   fmtDuration,
@@ -15,6 +17,7 @@ import {
   renderSwitchRow as swRow,
 } from '../../lib/ui-kit.js';
 import { openSubOntConsole, isOltRxUnsupported, fmtOltRxText } from './subont-drawer.js';
+import { normalizeOnuId, renderFttrBatchToolbar } from './fttr-batch.js';
 
 const mkBtn = (label, cls, dis, onClick) => h('button', { type: 'button', class: cls ? `btn ${cls}` : 'btn', disabled: Boolean(dis), onClick }, label);
 const kvList = (rows, cols = 'minmax(118px, 158px) minmax(0, 1fr)') =>
@@ -118,6 +121,63 @@ function fmtOltRxScalar(val, supported) {
   const n = Number(val);
   if (!Number.isFinite(n) || n <= -39.9) return '未采样';
   return `${n.toFixed(2)} dBm`;
+}
+
+function calcDownstreamLoss(oltTxDbm, onuRxDbm) {
+  const tx = oltTxDbm != null && oltTxDbm !== '' ? Number(oltTxDbm) : NaN;
+  const rx = onuRxDbm != null && onuRxDbm !== '' ? Number(onuRxDbm) : NaN;
+  if (!Number.isFinite(tx) || !Number.isFinite(rx) || rx <= -39.5) return null;
+  const loss = tx - rx;
+  if (!Number.isFinite(loss) || loss < 0 || loss > 60) return null;
+  return loss;
+}
+
+function lossBudgetTone(lossDb) {
+  if (lossDb == null) return 'muted';
+  if (lossDb <= 25) return 'ok';
+  if (lossDb <= 28) return 'warn';
+  return 'danger';
+}
+
+const DBA_REASON_LABELS = {
+  active: { tone: 'ok', label: '动态带宽调度正常' },
+  tdba: { tone: 'ok', label: '动态带宽调度正常' },
+  running: { tone: 'ok', label: '动态带宽调度正常' },
+  ok: { tone: 'ok', label: '动态带宽调度正常' },
+  static: { tone: 'info', label: '静态带宽保障模式' },
+  static_fallback: { tone: 'info', label: '静态带宽保障模式' },
+  fixed: { tone: 'info', label: '静态带宽保障模式' },
+  stall: { tone: 'warn', label: '上行调度自愈恢复中' },
+  bwmap_stall: { tone: 'warn', label: '上行调度自愈恢复中' },
+  recovering: { tone: 'warn', label: '上行调度自愈恢复中' },
+  idle: { tone: 'muted', label: '待命（暂无在线从猫）' },
+  no_onu: { tone: 'muted', label: '待命（暂无在线从猫）' },
+  disabled: { tone: 'muted', label: '已停用' },
+  off: { tone: 'muted', label: '已停用' },
+  error: { tone: 'danger', label: '带宽调度异常' },
+  failed: { tone: 'danger', label: '带宽调度异常' },
+};
+
+function resolveDbaStatus(olt, running, onlineCnt) {
+  const raw = String(olt?.dba_status || olt?.dba_fallback_reason || olt?.dba_reason || olt?.dba_mode || '').trim().toLowerCase();
+  const grantMbps = olt?.us_data_grant_mbps != null && Number.isFinite(Number(olt.us_data_grant_mbps)) && Number(olt.us_data_grant_mbps) > 0
+    ? Number(olt.us_data_grant_mbps)
+    : null;
+  if (raw && Object.hasOwn(DBA_REASON_LABELS, raw)) {
+    const meta = DBA_REASON_LABELS[raw];
+    return { ...meta, detail: grantMbps ? `上行实时授权 ${grantMbps.toFixed(0)} Mbps` : meta.label };
+  }
+  if (!running) return { tone: 'muted', label: '已停用', detail: 'FTTR 下行服务未运行' };
+  if (olt?.dba_active === false && Number(olt?.dba_fail_streak || 0) > 0) {
+    return { tone: 'warn', label: '上行调度自愈恢复中', detail: '检测到上行带宽表停滞，系统自动重置恢复' };
+  }
+  if (grantMbps != null) {
+    return { tone: 'ok', label: '动态带宽调度正常', detail: `上行实时授权 ${grantMbps.toFixed(0)} Mbps` };
+  }
+  if (Number(onlineCnt) > 0) {
+    return { tone: 'ok', label: '上行带宽分配正常', detail: '主从光猫时隙调度平稳' };
+  }
+  return { tone: 'muted', label: '待命（暂无在线从猫）', detail: '从光猫上线后自动分配上行带宽' };
 }
 
 function buildOpticalGauge(rxDbm, txDbm, rxSupported = true) {
@@ -237,7 +297,7 @@ function openSafetyConfirmModal(ctx, { action, configuredEnabled, runState, lase
       }
     : baseCfg;
 
-  const eyeChk = h('input', { type: 'checkbox' });
+  const eyeChk = h('input', { type: 'checkbox', class: 'apple-switch' });
   const confirmBtn = h(
     'button',
     {
@@ -359,7 +419,8 @@ function readOltMetrics(data, olt, opt, ownership) {
   };
 }
 
-function buildFlatHardwareTiles(olt, opt, ownership, m) {
+function buildFlatHardwareTiles(olt, opt, ownership, m, onlineCnt = 0) {
+  const dba = resolveDbaStatus(olt, m.runState.running, onlineCnt);
   const mkCell = (label, val, sub) => h('div', { class: 'metric-cell', style: { gap: '3px' } },
     h('span', { class: 't-micro t-muted' }, label),
     h('strong', { class: 'mono t-body wan-break' }, val),
@@ -367,7 +428,7 @@ function buildFlatHardwareTiles(olt, opt, ownership, m) {
 
   return h('div', { class: 'flat-metrics-3 grid-3', style: { gap: '10px' } },
     mkCell('下行光模块型号', opt['光模块型号'] || '未上报', m.calibrated == null ? '标定状态未上报' : m.calibrated ? '出厂光学标定已加载' : '等待加载标定数据'),
-    mkCell('光路工作制式', olt?.['制式名称'] ? `${olt['制式名称']}${olt['光口号'] != null ? ` · 光口 ${olt['光口号']}` : ''}` : '未上报', `承载模式：${olt?.['业务模式'] || '未上报'}`),
+    mkCell('上行带宽分配 (DBA)', dba.label, dba.detail),
     mkCell('温度 / 电压 / 偏置电流', `${fmtNum(m.tempC, 1, ' °C')} · ${fmtNum(m.vccV, 2, ' V')}`, `激光驱动电流 ${fmtNum(m.biasMa, 1, ' mA')}`),
     mkCell('光链路误码累计 (BIP)', m.bipErrors != null && m.bipErrors !== '' && Number.isFinite(Number(m.bipErrors)) ? Number(m.bipErrors).toLocaleString() : '—', m.rogueAlarm ? '检测到异常常发光告警' : '下行链路累计计数'),
     mkCell('激光安全保护看门狗', olt?.laser_guard ? `${olt.laser_guard}${olt.laser_lease_ms ? ` (${olt.laser_lease_ms} ms)` : ''}` : '未上报', `异常强制关光次数：${olt?.laser_forced_off != null ? String(olt.laser_forced_off) : '—'}`),
@@ -401,6 +462,8 @@ export async function renderFttrTab(ctx) {
   const wrap = h('div', { class: 'stack' });
   const host = h('div', { class: 'stack air-desk' });
   wrap.appendChild(host);
+  const selectedOnuIds = new Set();
+  let lastBatchResult = null;
   let loadSeq = 0;
   createAutoRefresh({
     root: wrap,
@@ -423,12 +486,11 @@ export async function renderFttrTab(ctx) {
       data = await ctx.api.get('/api/wireless/fttr');
     } catch (err) {
       if (seq !== loadSeq) return;
-      clearEl(host);
-      host.appendChild(alrt('danger', '无法读取 FTTR 从光猫状态', h('div', { class: 'spread', style: { gap: '10px', flexWrap: 'wrap', marginTop: '6px' } }, h('span', null, String(err?.message || err)), mkBtn('重试', 'btn-sm', false, loadAndRender))));
+      patchChildren(host, [alrt('danger', '无法读取 FTTR 从光猫状态', h('div', { class: 'spread', style: { gap: '10px', flexWrap: 'wrap', marginTop: '6px' } }, h('span', null, String(err?.message || err)), mkBtn('重试', 'btn-sm', false, loadAndRender)))]);
       return;
     }
     if (seq !== loadSeq) return;
-    clearEl(host);
+    const hostNodes = [];
 
     const cap = data.capabilities || {};
     const ownership = data.ownership || {};
@@ -438,28 +500,30 @@ export async function renderFttrTab(ctx) {
     const m = readOltMetrics(data, olt, opt, ownership);
 
     if (!cap.supported) {
-      host.appendChild(cap.supported === false
+      hostNodes.push(cap.supported === false
         ? alrt('info', '当前设备未配备 FTTR 下行光口硬件', cap.user_facing_note || '如需扩展全屋无线覆盖，请前往 Mesh 组网连接有线或无线子路由。')
         : alrt('info', 'FTTR 下行光口能力未上报', cap.user_facing_note || '暂未获取设备能力信息。'));
       if (hasOltDiag(olt)) {
-        host.appendChild(
+        hostNodes.push(
           crd(
             cardHead(
               h('div', { class: 'row', style: { gap: '8px', flexWrap: 'wrap' } }, h('h3', null, '下行光口硬件只读状态'), bdg('muted', '只读'), bdg(m.laser.tone, `${m.runState.label} · ${m.laser.label}`)),
               ctx.store?.navigate ? mkBtn('前往 Mesh 组网 →', 'btn-sm', false, () => ctx.store.navigate('wireless/mesh')) : null
             ),
-            buildFlatHardwareTiles(olt, opt, ownership, m)
+            buildFlatHardwareTiles(olt, opt, ownership, m, onlineCnt)
           )
         );
       }
+      patchChildren(host, hostNodes);
       return;
     }
 
     const conflictStacks = collectConflictStacks(ownership);
     if (ownership.has_conflict) {
-      const resolveBtn = mkBtn('解决光口占用冲突', 'btn-sm btn-primary', isReplay, async () => {
-        resolveBtn.disabled = true;
-        resolveBtn.textContent = '清理冲突中…';
+      const resolveBtn = mkBtn('解决光口占用冲突', 'btn-sm btn-primary', isReplay, async (ev) => {
+        const btnEl = ev?.currentTarget || resolveBtn.__ferroLive || resolveBtn;
+        btnEl.disabled = true;
+        btnEl.textContent = '清理冲突中…';
         try {
           const res = await ctx.api.post('/api/wireless/fttr/laser', { action: 'resolve_conflict', confirm: true }, { timeoutMs: 60000 });
           assertBackendOk(res, '解决光口占用冲突失败');
@@ -468,12 +532,12 @@ export async function renderFttrTab(ctx) {
           await loadAndRender();
         } catch (err) {
           ctx.store.toast(`解决冲突失败：${err?.message || err}`, 'danger');
-          resolveBtn.disabled = isReplay;
-          resolveBtn.textContent = '解决光口占用冲突';
+          btnEl.disabled = isReplay;
+          btnEl.textContent = '解决光口占用冲突';
         }
       });
 
-      host.appendChild(
+      hostNodes.push(
         alrt(
           'danger',
           '检测到下行光口服务占用冲突',
@@ -562,7 +626,7 @@ export async function renderFttrTab(ctx) {
         : actBtn('start', '启用 FTTR 服务', 'btn-primary', isReplay || ownership.has_conflict);
 
     // Top 4-tile summary strip
-    host.appendChild(h('div', { class: 'flat-metrics-4 stat-grid' },
+    hostNodes.push(h('div', { class: 'flat-metrics-4 stat-grid' },
       statTile('下行光网服务', runState.running ? '运行中' : runState.label, `开机自启：${autoLabel(configuredEnabled)}`, runState.failed ? 'danger' : runState.running ? 'ok' : 'neutral'),
       statTile('1490nm 下行激光', laser.shortLabel, txDbm != null ? `发射功率 ${fmtNum(txDbm, 2, ' dBm')}` : '发射功率未上报', laser.isOn ? 'ok' : 'neutral'),
       statTile('在线从光猫', `${onlineCnt} / ${totalCnt}`, '当前在线 / 已登记', onlineCnt > 0 ? 'info' : 'neutral'),
@@ -632,12 +696,13 @@ export async function renderFttrTab(ctx) {
       )
     );
 
-    host.appendChild(crd(heroHead, heroBody));
+    hostNodes.push(crd(heroHead, heroBody));
 
     // Layer 2: Primary Sub-ONT Registry Table
-    const rescanBtn = mkBtn('扫描发现从光猫', 'btn-primary', isReplay || !runState.running || !laser.isOn, async () => {
-      rescanBtn.disabled = true;
-      rescanBtn.textContent = '扫描中…';
+    const rescanBtn = mkBtn('扫描发现从光猫', 'btn-primary', isReplay || !runState.running || !laser.isOn, async (ev) => {
+      const btnEl = ev?.currentTarget || rescanBtn.__ferroLive || rescanBtn;
+      btnEl.disabled = true;
+      btnEl.textContent = '扫描中…';
       try {
         const res = await ctx.api.post('/api/wireless/fttr/laser', { action: 'rescan', confirm: true }, { timeoutMs: 60000 });
         assertBackendOk(res, '触发从光猫发现失败');
@@ -645,8 +710,8 @@ export async function renderFttrTab(ctx) {
         await loadAndRender();
       } catch (err) {
         ctx.store.toast(`扫描失败：${err?.message || err}`, 'danger');
-        rescanBtn.disabled = isReplay || !runState.running || !laser.isOn;
-        rescanBtn.textContent = '扫描发现从光猫';
+        btnEl.disabled = isReplay || !runState.running || !laser.isOn;
+        btnEl.textContent = '扫描发现从光猫';
       }
     });
 
@@ -657,24 +722,70 @@ export async function renderFttrTab(ctx) {
 
     let onuBody;
     if (onus.length > 0) {
-      onuBody = tbl(
+      const validIds = new Set(onus.map(normalizeOnuId).filter((id) => id !== null));
+      for (const id of [...selectedOnuIds]) {
+        if (!validIds.has(id)) selectedOnuIds.delete(id);
+      }
+      const rowCheckboxes = new Map();
+      const batchBar = renderFttrBatchToolbar(ctx, {
+        onus,
+        isReplay,
+        selectedIds: selectedOnuIds,
+        initialResult: lastBatchResult,
+        onBatchResult: (res) => {
+          lastBatchResult = res;
+        },
+        onSelectionChange: () => {
+          for (const [id, chk] of rowCheckboxes) {
+            chk.checked = selectedOnuIds.has(id);
+          }
+        },
+        onDone: loadAndRender,
+      });
+
+      const onuTable = tbl(
         [
           {
             key: '序列号',
             label: '从光猫 / 型号',
             render: (r) => {
+              const oid = normalizeOnuId(r);
               const sn = r['序列号'] || r.sn || r.serial || '--';
               const title = r.alias && r.alias !== sn ? r.alias : `#${r['编号'] ?? r.onu_id ?? '--'} · ${sn}`;
               const sub = [r.model, r.alias && r.alias !== sn ? sn : ''].filter(Boolean).join(' · ');
+              let chk = null;
+              if (oid !== null) {
+                chk = h('input', {
+                  type: 'checkbox',
+                  class: 'apple-switch',
+                  checked: selectedOnuIds.has(oid),
+                  'aria-label': `选择从光猫 #${oid}`,
+                  style: { flex: 'none' },
+                  onClick: (ev) => ev.stopPropagation(),
+                  onChange: (ev) => {
+                    ev.stopPropagation();
+                    if (chk.checked) selectedOnuIds.add(oid);
+                    else selectedOnuIds.delete(oid);
+                    batchBar._syncSelectionUi?.();
+                  },
+                });
+                rowCheckboxes.set(oid, chk);
+              }
               return h(
-                'button',
-                {
-                  type: 'button',
-                  class: 'fttr-onu-link',
-                  onClick: () => openOnuConsole(ctx, r, data, isReplay, loadAndRender),
-                },
-                h('div', { class: 't-sub t-accent' }, title),
-                sub ? h('div', { class: 'mono t-caption t-muted' }, sub) : null
+                'div',
+                { class: 'row', style: { gap: '10px', alignItems: 'center', flexWrap: 'nowrap' } },
+                chk,
+                h(
+                  'button',
+                  {
+                    type: 'button',
+                    class: 'fttr-onu-link',
+                    style: { minWidth: 0, flex: '1 1 auto' },
+                    onClick: () => openOnuConsole(ctx, r, data, isReplay, loadAndRender),
+                  },
+                  h('div', { class: 't-sub t-accent' }, title),
+                  sub ? h('div', { class: 'mono t-caption t-muted' }, sub) : null
+                )
               );
             },
           },
@@ -688,16 +799,25 @@ export async function renderFttrTab(ctx) {
           },
           {
             key: '接收光功率dBm',
-            label: '从光猫收发光功率 (RX / TX)',
+            label: '收发光功率与光衰预算',
             mono: true,
             render: (r) => {
               const rx = r['接收光功率dBm'] ?? r.onu_rx_dbm;
               const tx = r['发射光功率dBm'] ?? r.onu_tx_dbm;
               const health = r['光链路健康'];
+              const dsLoss = calcDownstreamLoss(txDbm, rx);
+              const lossBadge = dsLoss != null
+                ? bdg(lossBudgetTone(dsLoss), `下行光衰 ${dsLoss.toFixed(2)} dB`)
+                : null;
+              if (lossBadge) {
+                lossBadge.title = `下行全程光衰预算 = 主光猫发光 (${fmtNum(txDbm, 2, ' dBm')}) − 从光猫收光 (${fmtNum(rx, 2, ' dBm')})`;
+              }
               return h(
                 'div',
                 { class: 'stack fttr-opt-cell' },
-                h('div', { class: 'row', style: { gap: '6px' } }, h('span', null, `${fmtNum(rx, 2, ' dBm')} / ${fmtNum(tx, 2, ' dBm')}`), health ? bdg(opticalHealthTone(health), health) : null),
+                h('div', { class: 'row', style: { gap: '6px' } },
+                  h('span', null, `${fmtNum(rx, 2, ' dBm')} / ${fmtNum(tx, 2, ' dBm')}`),
+                  lossBadge || (health ? bdg(opticalHealthTone(health), health) : null)),
                 h('div', { class: 't-micro t-muted' }, `主口回光 ${isOltRxUnsupported(r) ? '未采样' : fmtOltRxText(r, '未采样')}`)
               );
             },
@@ -722,11 +842,11 @@ export async function renderFttrTab(ctx) {
             render: (r) => {
               const oid = r['编号'] ?? r.onu_id;
               const labelName = r.alias || `从光猫 #${oid ?? '--'}`;
-              const consoleB = mkBtn('全控台', 'btn-primary', false, (ev) => {
+              const consoleB = mkBtn('全控台', 'btn-sm btn-primary', false, (ev) => {
                 ev.stopPropagation();
                 openOnuConsole(ctx, r, data, isReplay, loadAndRender);
               });
-              const softRebootB = mkBtn('软重启', '', isReplay, (ev) => {
+              const softRebootB = mkBtn('软重启', 'btn-sm', isReplay, (ev) => {
                 ev.stopPropagation();
                 runQuickOnuAction(ctx, r, {
                   action: 'omci_reboot',
@@ -736,12 +856,12 @@ export async function renderFttrTab(ctx) {
                   okLabel: '确认软重启',
                   okToast: `已向 ${labelName} 发送远程软重启指令`,
                   onDone: loadAndRender,
-                  button: softRebootB,
+                  button: ev?.currentTarget || softRebootB.__ferroLive || softRebootB,
                   busyText: '重启中…',
                   isReplay,
                 });
               });
-              const reregB = mkBtn('重注册', '', isReplay, (ev) => {
+              const reregB = mkBtn('重注册', 'btn-sm', isReplay, (ev) => {
                 ev.stopPropagation();
                 runQuickOnuAction(ctx, r, {
                   action: 'reboot_onu',
@@ -751,25 +871,25 @@ export async function renderFttrTab(ctx) {
                   okLabel: '确认重注册',
                   okToast: `已触发 ${labelName} 重新注册测距`,
                   onDone: loadAndRender,
-                  button: reregB,
+                  button: ev?.currentTarget || reregB.__ferroLive || reregB,
                   busyText: '重注册…',
                   isReplay,
                 });
               });
               const toggleIsoB = r.blocked
-                ? mkBtn('恢复', '', isReplay, (ev) => {
+                ? mkBtn('恢复', 'btn-sm', isReplay, (ev) => {
                     ev.stopPropagation();
                     runQuickOnuAction(ctx, r, {
                       action: 'unisolate_onu',
                       confirmNeeded: false,
                       okToast: `已恢复 ${labelName} 入网`,
                       onDone: loadAndRender,
-                      button: toggleIsoB,
+                      button: ev?.currentTarget || toggleIsoB.__ferroLive || toggleIsoB,
                       busyText: '恢复中…',
                       isReplay,
                     });
                   })
-                : mkBtn('禁用', 'btn-danger', isReplay, (ev) => {
+                : mkBtn('禁用', 'btn-sm btn-danger', isReplay, (ev) => {
                     ev.stopPropagation();
                     runQuickOnuAction(ctx, r, {
                       action: 'isolate_onu',
@@ -779,7 +899,7 @@ export async function renderFttrTab(ctx) {
                       okLabel: '确认禁用',
                       okToast: `已禁用并隔离 ${labelName}`,
                       onDone: loadAndRender,
-                      button: toggleIsoB,
+                      button: ev?.currentTarget || toggleIsoB.__ferroLive || toggleIsoB,
                       busyText: '禁用中…',
                       isReplay,
                     });
@@ -788,18 +908,21 @@ export async function renderFttrTab(ctx) {
             },
           },
         ],
-        onus
+        onus,
+        '暂无数据',
+        { rowKey: (r) => String(r['序列号'] || r.sn || r.serial || r['编号'] || r.onu_id || '') }
       );
-      const trs = onuBody.querySelectorAll?.('tbody tr');
+      const trs = onuTable.querySelectorAll?.('tbody tr');
       if (trs && trs.length === onus.length) {
         trs.forEach((tr, idx) => {
           tr.style.cursor = 'pointer';
-          tr.addEventListener('click', (ev) => {
+          onEvent(tr, 'click', (ev) => {
             if (ev.target && ev.target.closest && ev.target.closest('button, a, input, select')) return;
             openOnuConsole(ctx, onus[idx], data, isReplay, loadAndRender);
           });
         });
       }
+      onuBody = h('div', { class: 'stack', style: { gap: '10px' } }, batchBar, onuTable);
     } else if (totalCnt > 0) {
       onuBody = alrt('info', `已登记 ${totalCnt} 台从光猫（当前在线 ${onlineCnt} 台）`, '正在同步各房间从光猫详细端口与光衰遥测数据，稍后将自动呈现。');
     } else {
@@ -816,10 +939,10 @@ export async function renderFttrTab(ctx) {
       );
     }
 
-    host.appendChild(crd(onuHead, onuBody));
+    hostNodes.push(crd(onuHead, onuBody));
 
     // Layer 3: Flat Unfolded Optical Hardware & Laser Safety Telemetry Card (Zero <details>)
-    host.appendChild(
+    hostNodes.push(
       crd(
         cardHead(
           h('div', { class: 'row', style: { gap: '8px' } },
@@ -827,9 +950,10 @@ export async function renderFttrTab(ctx) {
             bdg(hwReady ? 'ok' : 'muted', hwReady == null ? '未上报' : hwReady ? '硬件就绪' : '未就绪')),
           h('span', { class: 'mono t-caption t-muted' }, '光模块遥测')
         ),
-        buildFlatHardwareTiles(olt, opt, ownership, m)
+        buildFlatHardwareTiles(olt, opt, ownership, m, onlineCnt)
       )
     );
+    patchChildren(host, hostNodes);
   }
 
   await loadAndRender();

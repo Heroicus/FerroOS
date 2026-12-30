@@ -26,6 +26,11 @@ DEFAULT_PACKAGES += \
 	kmod-ipt-ipopt \
 	kmod-ipt-ipset \
 	kmod-nf-nat6 \
+	kmod-nf-nathelper \
+	kmod-nf-nathelper-sip \
+	kmod-nf-nathelper-h323 \
+	kmod-nf-nathelper-pptp \
+	kmod-nft-bridge \
 	kmod-ip6-tunnel \
 	kmod-sit \
 	kmod-ipip \

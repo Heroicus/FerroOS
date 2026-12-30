@@ -29,19 +29,24 @@ use super::shared::{
 use self::mlo::{handle_live_set_mlo_response, handle_sysroot_set_mlo_tx, parse_set_mlo_params};
 use self::radios::{
     apply_wireless_mru_sync, check_mlo_radio_patch_conflicts,
-    parse_and_validate_radio_patches_for_board, validate_mlo_unified_constraints, ParsedRadioPatch,
+    parse_and_validate_radio_patches_for_board, parse_strict_json_object,
+    validate_mlo_unified_constraints, ParsedRadioPatch,
 };
 use self::roaming::apply_wireless_roaming_tx;
-use self::ssids::apply_wireless_ssids_tx;
+use self::ssids::{
+    apply_wireless_ssids_tx, parse_and_validate_ssid_mutation_from_json,
+    validate_ssid_patch_offline,
+};
 
 // ---- Public route/probe exports ----
 pub use radios::{handle_wireless_radios_get, probe_hostapd_ap_enabled};
+pub(crate) use radios::max_txpower_dbm;
 pub use roaming::{handle_wireless_mesh_get, handle_wireless_roaming_get};
 pub use spectrum::handle_wireless_spectrum;
 pub use ssids::handle_wireless_ssids_get;
 
 // ---- Crate-internal exports ----
-pub(crate) use lock::{try_lock_wifi_write, WIFI7_LOCK_PATH};
+pub(crate) use lock::{spawn_full_wifi_restart, try_lock_wifi_write, WIFI7_LOCK_PATH};
 pub(crate) use mlo::{
     classify_set_mlo_reply, is_uci_11r_enabled, select_primary_ap_for_radio,
     select_primary_mlo_section, SetMloReplyOutcome,
@@ -89,7 +94,27 @@ pub(crate) fn handle_wireless_state_post_with_sysroot(
         );
     }
     let body = std::str::from_utf8(&req.body).unwrap_or("");
-    let action = extract_json_string(body, "action").unwrap_or_else(|| "save".to_string());
+    let root_json = if domain == "radios" {
+        match parse_strict_json_object(body) {
+            Ok(v) => v,
+            Err((status, code, msg)) => {
+                return HttpResponse::error_json(status, code, &msg, request_id);
+            }
+        }
+    } else {
+        zte_ota::json::parse_json(body).ok()
+    };
+    let action = root_json
+        .as_ref()
+        .and_then(|v| v.get_str("action").map(str::to_string))
+        .or_else(|| {
+            if domain == "radios" {
+                None
+            } else {
+                extract_json_string(body, "action")
+            }
+        })
+        .unwrap_or_else(|| "save".to_string());
     let live = sysroot.is_none() && is_live_openwrt_host(tx_state_dir);
     let has_sysroot_wireless =
         sysroot.is_some_and(|sr| sr.join("etc/config/wireless").exists());
@@ -264,6 +289,14 @@ pub(crate) fn handle_wireless_state_post_with_sysroot(
                 return HttpResponse::error_json(status, code, &msg, request_id);
             }
         }
+        if action == "save_band" && validated_radio_patches.len() != 1 {
+            return HttpResponse::error_json(
+                400,
+                "VALIDATION_ERROR",
+                "save_band 必须指定唯一的射频设备 name/device",
+                request_id,
+            );
+        }
         if let Some(ref w_uci) = existing_uci {
             if let Err((status, code, msg)) =
                 check_mlo_radio_patch_conflicts(w_uci, &validated_radio_patches)
@@ -278,6 +311,32 @@ pub(crate) fn handle_wireless_state_post_with_sysroot(
                 existing_uci.as_deref(),
             ) {
                 return HttpResponse::error_json(400, "VALIDATION_ERROR", &msg, request_id);
+            }
+        }
+        if let Some(sp_val) = root_json
+            .as_ref()
+            .and_then(|v| v.get("ssid_patch"))
+            .filter(|v| !v.is_null())
+        {
+            if matches!(action.as_str(), "save_mlo_unified" | "save_all")
+                || root_json.as_ref().and_then(|v| v.get("radios")).is_some()
+            {
+                return HttpResponse::error_json(
+                    400,
+                    "VALIDATION_ERROR",
+                    "MLO 统一保存不支持附加 ssid_patch",
+                    request_id,
+                );
+            }
+            let sp_res = if let Some(ref w_uci) = existing_uci {
+                let default_radio = validated_radio_patches.first().map(|p| p.name.as_str());
+                parse_and_validate_ssid_mutation_from_json(sp_val, w_uci, "save", default_radio)
+                    .map(|_| ())
+            } else {
+                validate_ssid_patch_offline(sp_val)
+            };
+            if let Err((status, code, msg)) = sp_res {
+                return HttpResponse::error_json(status, code, &msg, request_id);
             }
         }
     }
@@ -433,6 +492,25 @@ pub(crate) fn handle_wireless_state_post_with_sysroot(
         }
     }
 
+    let top_str_flex = |key: &str| -> Option<String> {
+        if let Some(ref v) = root_json {
+            match v.get(key)? {
+                zte_ota::json::JsonValue::Str(s) => Some(s.clone()),
+                zte_ota::json::JsonValue::Integer(n) => Some(n.to_string()),
+                zte_ota::json::JsonValue::Number(f) => Some(f.to_string()),
+                _ => None,
+            }
+        } else {
+            extract_json_str_flex(body, key)
+        }
+    };
+    let top_bool = |key: &str| -> Option<bool> {
+        if let Some(ref v) = root_json {
+            v.get_bool(key)
+        } else {
+            extract_json_bool(body, key)
+        }
+    };
     let path = tx_state_dir.join(format!("wireless_{domain}.tsv"));
     let mut map = load_tsv_map(&path);
     for key in [
@@ -454,7 +532,7 @@ pub(crate) fn handle_wireless_state_post_with_sysroot(
         "roam_rssi_2g",
         "action",
     ] {
-        if let Some(v) = extract_json_str_flex(body, key) {
+        if let Some(v) = top_str_flex(key) {
             if is_valid_uci_value(&v) {
                 map.insert(key.to_string(), v);
             }
@@ -487,14 +565,14 @@ pub(crate) fn handle_wireless_state_post_with_sysroot(
         "ieee80211k",
         "bss_transition",
     ] {
-        if let Some(v) = extract_json_bool(body, key) {
+        if let Some(v) = top_bool(key) {
             map.insert(
                 key.to_string(),
                 if v { "true" } else { "false" }.to_string(),
             );
         }
     }
-    if let Some(v) = extract_json_bool(body, "ieee80211v") {
+    if let Some(v) = top_bool("ieee80211v") {
         map.entry("bss_transition".to_string())
             .or_insert_with(|| if v { "true" } else { "false" }.to_string());
     }

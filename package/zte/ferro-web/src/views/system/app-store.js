@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
-// FerroOS 6.1.5 Open Ecosystem App Store, APK Repository Browser, Local .apk Installer & Zero-SSH Plugin Hub
+// FerroOS 6.2.0 Open Ecosystem App Store, APK Repository Browser, Local .apk Installer & Zero-SSH Plugin Hub
 
 import { readout } from '../../lib/readout.js';
 import {
@@ -147,7 +147,7 @@ const EXTRA = {
 };
 
 const chk = (on, dis, cls = 'apple-switch') => {
-  const e = h('input', { type: 'checkbox', class: cls || null, checked: Boolean(on), disabled: Boolean(dis) });
+  const e = h('input', { type: 'checkbox', class: cls || 'apple-switch', role: 'switch', checked: Boolean(on), disabled: Boolean(dis) });
   e.checked = Boolean(on);
   return e;
 };
@@ -238,7 +238,7 @@ function buildSegTabs(items, cur, onPick) {
 function secFld(lbl, has, ph, dis, allowClr) {
   const input = h('input', { class: 'input', type: 'password', autocomplete: 'new-password', disabled: dis, placeholder: has ? '已保存，留空不修改' : ph });
   input.value = '';
-  const clrBox = allowClr && has ? chk(false, dis, '') : null;
+  const clrBox = allowClr && has ? chk(false, dis) : null;
   if (clrBox) {
     clrBox.addEventListener('change', () => {
       if (clrBox.checked) input.value = '';
@@ -266,36 +266,12 @@ const appIcon = (it) => {
 };
 
 async function uploadApkFile(ctx, file) {
-  const { api, store } = ctx;
   const url = `/api/system/packages/upload?filename=${encodeURIComponent(file.name)}&size=${file.size}`;
-  if (typeof fetch === 'function') {
-    const csrf = api?.getCsrf?.() || store?.getState?.()?.auth?.csrfToken || '';
-    const res = await fetch(url, {
-      method: 'POST',
-      credentials: 'same-origin',
-      headers: {
-        Accept: 'application/json',
-        'Content-Type': 'application/octet-stream',
-        'X-Ferro-View-Mode': 'live',
-        ...(csrf ? { 'X-Ferro-CSRF': csrf } : {}),
-      },
-      body: file,
-    });
-    const txt = await res.text();
-    let parsed = null;
-    if (txt) {
-      try {
-        parsed = JSON.parse(txt);
-      } catch (_) {
-        parsed = { message: txt };
-      }
-    }
-    if (!res.ok || parsed?.ok === false) {
-      throw new Error(parsed?.message || parsed?.error || `上传安装失败 (HTTP ${res.status})`);
-    }
-    return parsed || { ok: true };
+  const res = await ctx.api.post(url, file, T180);
+  if (res?.ok !== true || res.exit_code !== 0 || (res.size_bytes != null && res.size_bytes !== file.size)) {
+    throw new Error(res?.message || res?.error || '未收到有效的安装成功回执');
   }
-  return api.post(url, file, T180);
+  return res;
 }
 
 function restoreDetails(ctx, locked) {
@@ -500,7 +476,7 @@ export async function renderAppStoreTab(ctx, reload, stateRef = {}, helpers = {}
     const txt = String(out || '').trim();
     if (!txt) return;
     let open = true;
-    const pre = h('pre', { class: 'code-block store-log-pre' }, txt);
+    const pre = h('pre', { class: 'code-block log-scroll' }, txt);
     const tog = btn('收起日志', 'btn-sm btn-ghost', () => {
       open = !open;
       pre.hidden = !open;
@@ -584,15 +560,9 @@ export async function renderAppStoreTab(ctx, reload, stateRef = {}, helpers = {}
       class: 'textarea mono',
       rows: '6',
       disabled: locked,
-      placeholder: 'https://downloads.openwrt.org/releases/25.12/packages/aarch64_cortex-a53/packages/packages.adb',
+      placeholder: 'https://repo.example.org/packages.adb',
     });
     area.value = repos.join('\n');
-
-    const addPresetBtn = dBtn('+ 填入 OpenWrt 25.12 aarch64 官方源模板', 'btn-sm', () => {
-      const sample = 'https://downloads.openwrt.org/releases/25.12-SNAPSHOT/packages/aarch64_cortex-a53/packages/packages.adb';
-      const cur = area.value.trim();
-      if (!cur.includes(sample)) area.value = cur ? `${cur}\n${sample}` : sample;
-    });
 
     const saveB = dBtn('保存软件源', 'btn-primary', async () => {
       clr(eBox);
@@ -630,7 +600,7 @@ export async function renderAppStoreTab(ctx, reload, stateRef = {}, helpers = {}
         alrt('info', '架构兼容性说明', '请添加兼容 OpenWrt 25.12 aarch64_cortex-a53 架构的 APK 软件源索引地址，每行一条。'),
         eBox,
         fld('软件源地址列表', area, '支持 https:// 或 http:// 软件源地址，以 # 开头的注释行将被忽略'),
-        row(8, addPresetBtn, repos.length ? btn('复制当前源', 'btn-sm btn-ghost', () => copyText(ctx, area.value, '已复制软件源列表')) : null)
+        repos.length ? btn('复制当前源', 'btn-sm btn-ghost', () => copyText(ctx, area.value, '已复制软件源列表')) : null
       ),
       mFoot(ctx, saveB)
     );
@@ -708,7 +678,7 @@ export async function renderAppStoreTab(ctx, reload, stateRef = {}, helpers = {}
                 }
               })
             ),
-            h('pre', { class: 'code-block store-log-pre' }, lTxt.trim() || '暂无输出日志')
+            h('pre', { class: 'code-block log-scroll' }, lTxt.trim() || '暂无输出日志')
           )
         );
       };
@@ -1343,12 +1313,17 @@ export async function renderAppStoreTab(ctx, reload, stateRef = {}, helpers = {}
     return all.filter((r) => `${r.name} ${r.zh_name} ${r.zh_desc} ${r.version}`.toLowerCase().includes(kw));
   }
 
+  let searchId = 0;
+  let disposed = false;
   async function queryRepoCatalog(rawQuery) {
+    if (disposed) return;
+    clearTimeout(sTm);
     const q = String(rawQuery || '').trim();
     if (q && (q.startsWith('-') || q.length > 96)) {
       store.toast('请输入有效搜索关键词（1–96 字符，勿以 - 开头）', 'warn');
       return;
     }
+    const id = ++searchId;
     repoLoading = true;
     paintMain();
     busyOps += 1;
@@ -1362,6 +1337,7 @@ export async function renderAppStoreTab(ctx, reload, stateRef = {}, helpers = {}
         } catch (_) {
           rows = [];
         }
+        if (id !== searchId) return;
         if (!rows.length) {
           try {
             const rBroad = await api.post('/api/system/packages', { action: 'search', query: 'a', keyword: 'a', package: 'a' }, T60);
@@ -1370,6 +1346,7 @@ export async function renderAppStoreTab(ctx, reload, stateRef = {}, helpers = {}
             rows = [];
           }
         }
+        if (id !== searchId) return;
         const byName = new Map(buildFallbackRepoList('').map((x) => [x.name, x]));
         for (const r of rows) byName.set(r.name, r);
         repoCache = [...byName.values()];
@@ -1380,6 +1357,7 @@ export async function renderAppStoreTab(ctx, reload, stateRef = {}, helpers = {}
         } catch (_) {
           rows = [];
         }
+        if (id !== searchId) return;
         const localHits = buildFallbackRepoList(q);
         const byName = new Map(rows.map((x) => [x.name, x]));
         for (const lh of localHits) {
@@ -1390,8 +1368,10 @@ export async function renderAppStoreTab(ctx, reload, stateRef = {}, helpers = {}
       repoQueryLoaded = q;
     } finally {
       busyOps = Math.max(0, busyOps - 1);
-      repoLoading = false;
-      paintMain();
+      if (id === searchId) {
+        repoLoading = false;
+        paintMain();
+      }
     }
   }
 
@@ -1407,11 +1387,11 @@ export async function renderAppStoreTab(ctx, reload, stateRef = {}, helpers = {}
         2,
         row(
           6,
-          h('strong', null, r.zh_name && r.zh_name !== r.name ? r.zh_name : r.name),
+          h('strong', { class: 'store-brk' }, r.zh_name && r.zh_name !== r.name ? r.zh_name : r.name),
           r.category && isKnownCat(r.category) ? bdg(normCat(r.category) === 'system_core' ? 'muted' : 'info', CATS[normCat(r.category)][0]) : null,
           showCore && isCore(r) ? bdg('ok', '系统核心') : null
         ),
-        h('span', { class: 'mono hint' }, r.name)
+        h('span', { class: 'mono hint store-brk' }, r.name)
       )
     );
 
@@ -1633,6 +1613,9 @@ export async function renderAppStoreTab(ctx, reload, stateRef = {}, helpers = {}
     type: 'search',
     placeholder: '搜索全部 OpenWrt aarch64 插件包…',
     onInput: (e) => {
+      ++searchId;
+      repoLoading = false;
+      repoQueryLoaded = '';
       sKw = e.target.value;
       fKw = sKw;
       stateRef.storeKeyword = sKw;
@@ -1653,6 +1636,7 @@ export async function renderAppStoreTab(ctx, reload, stateRef = {}, helpers = {}
   qIn.value = sKw;
 
   const sBtn = dBtn('搜索软件源', 'btn-primary', async () => {
+    clearTimeout(sTm);
     const q = qIn.value.trim();
     if (viewTab !== 'repo') {
       viewTab = 'repo';
@@ -1692,8 +1676,9 @@ export async function renderAppStoreTab(ctx, reload, stateRef = {}, helpers = {}
   const apkStatusHost = h('div', null);
   const apkFileIn = h('input', { type: 'file', accept: '.apk', style: { display: 'none' } });
 
+  let uploading = false;
   async function handleApkFile(file) {
-    if (locked || !file) return;
+    if (disposed || uploading || locked || !file) return;
     clr(apkStatusHost);
     const name = String(file.name || '').trim();
     if (!name.toLowerCase().endsWith('.apk')) {
@@ -1714,19 +1699,24 @@ export async function renderAppStoreTab(ctx, reload, stateRef = {}, helpers = {}
         h('span', { class: 'hint mono' }, `正在上传并校验安装 (${fmtBytes(sz)})…`)
       )
     );
+    uploading = pickApkBtn.disabled = true;
     busyOps += 1;
     try {
       const res = await uploadApkFile(ctx, file);
+      if (disposed) return;
       clr(apkStatusHost);
       const out = res?.output || res?.message || `已成功安装本地软件包 ${name}`;
       showCmd(`本地安装完成 · ${name}`, out, 'ok');
       store.toast(`已安装 ${name}`, 'ok');
       await reload();
     } catch (e) {
+      if (disposed) return;
       clr(apkStatusHost);
       apkStatusHost.appendChild(alrt('danger', `安装 ${name} 失败`, errS(e)));
       store.toast(`安装失败：${errS(e)}`, 'danger');
     } finally {
+      uploading = false;
+      pickApkBtn.disabled = locked;
       busyOps = Math.max(0, busyOps - 1);
     }
   }
@@ -1844,6 +1834,7 @@ export async function renderAppStoreTab(ctx, reload, stateRef = {}, helpers = {}
     localCard
   );
 
+  root._cleanup = () => { disposed = true; ++searchId; clearTimeout(sTm); };
   root._sseBusy = () => busyOps > 0 || repoLoading || Boolean(cmdHost.firstChild || cmdHost.children?.length) || Boolean(apkStatusHost.firstChild || apkStatusHost.children?.length);
   return root;
 }

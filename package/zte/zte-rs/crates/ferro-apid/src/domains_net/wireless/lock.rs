@@ -65,7 +65,7 @@ fn wifi_bin() -> &'static str {
 }
 
 /// Non-blocking, serialized, coalesced full dual-band wireless restart (`wifi down` -> `wifi up`).
-pub(super) fn spawn_full_wifi_restart() {
+pub(crate) fn spawn_full_wifi_restart() {
     let my_gen = WIFI_RESTART_GEN.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
     let _ = thread::Builder::new()
         .name("ferro-wifi-rst".to_string())

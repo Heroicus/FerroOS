@@ -1,0 +1,758 @@
+Subject: [PATCH] net: zx279133: add opt-in EEE for G100 copper LAN ports
+
+Use the internal GEPHY shadow window and per-SMAC LPI timers on direct
+GE, and keep the combo port's EEE on the companion XMAC3, not the 10G
+CPU conduit. Serialize copper operations with SFP selection. Start with
+no EEE advertisement and require partner negotiation for TX LPI.
+
+---
+
+--- a/drivers/mfd/zx279201.c
++++ b/drivers/mfd/zx279201.c
+@@ -95,6 +95,9 @@
+ #define ZX201_MAC_FRAME_CFG	0x008
+ #define ZX201_MAC_FLOW_CTRL	0x070
+ #define ZX201_MAC_MODE_CFG	0x0a0
++#define ZX201_MAC_LPI_CTRL	0x0d0
++#define ZX201_MAC_LPI_MASK	0x000b0000
++#define ZX201_MAC_LPI_TIMER	0x0d4
+ #define ZX201_MAC_DUPLEX	0x140
+ #define ZX201_MAC_MISC_CFG	0xd00
+ #define ZX201_MAC_ENABLE	BIT(0)
+@@ -2127,6 +2130,7 @@
+ 	int rj45_cur_speed;
+ 	int rj45_cur_duplex;
+ 	bool rj45_cur_sgmii_an;
++	bool rj45_lpi;
+ 	atomic_t rj45_link_dropped;
+ 	u32 frame_gap_us;
+ 	bool split_write;
+@@ -2153,7 +2157,111 @@
+ 	u8 sfp_retry_cnt;
+ };
+ 
++/* Serialize optional NPU ethtool calls with SPI probe / unbind. */
++static DEFINE_MUTEX(zx201_combo_lock);
+ static struct zx201_bus *zx201_combo_bus;
++
++/* G100 lan1 is companion XMAC3, not the SoC's 10G XMAC0 conduit.
++ * The SPI addresses for XMAC and XPCS use different strides.
++ */
++static int zx201_rj45_set_lpi(struct zx201_bus *bus, bool enable)
++{
++	const struct reg_sequence pcs[] = {
++		{ ZX201_RJ45_PCS_CTRL + 0x20018, 0x81df },
++		{ ZX201_RJ45_PCS_CTRL + 0x20020, 0x1cf2 },
++		{ ZX201_RJ45_PCS_CTRL + 0x20024, enable ? 0x2ffa : 0x35fa },
++	};
++	struct regmap *map = bus->regmap;
++	int ret;
++
++	lockdep_assert_held(&bus->rj45_lock);
++	if (bus->sfp_active)
++		return -EOPNOTSUPP;
++
++	/* Stop LPI before changing PCS mode; arm it last on enable. */
++	if (!enable) {
++		ret = regmap_clear_bits(map, ZX201_RJ45_MAC + ZX201_MAC_LPI_CTRL,
++					ZX201_MAC_LPI_MASK);
++		if (ret)
++			return ret;
++	}
++	ret = regmap_multi_reg_write(map, pcs, ARRAY_SIZE(pcs));
++	if (ret)
++		return ret;
++	ret = regmap_write(map, ZX201_RJ45_MAC + ZX201_MAC_LPI_TIMER,
++			   enable ? 0x03e80020 : 0x03e80000);
++	if (ret)
++		return ret;
++	if (enable) {
++		ret = regmap_set_bits(map, ZX201_RJ45_MAC + ZX201_MAC_LPI_CTRL,
++				      ZX201_MAC_LPI_MASK);
++		if (ret)
++			return ret;
++	}
++	WRITE_ONCE(bus->rj45_lpi, enable);
++	return 0;
++}
++
++int zx201_rj45_eee(struct phy_device *phydev, struct ethtool_keee *eee, bool set);
++
++int zx201_rj45_eee(struct phy_device *phydev, struct ethtool_keee *eee, bool set)
++{
++	struct zx201_bus *bus;
++	struct ethtool_keee old = {};
++	int gate, ret;
++
++	guard(mutex)(&zx201_combo_lock);
++	bus = zx201_combo_bus;
++	if (!bus || !bus->netdev_nb.notifier_call ||
++	    bus->rj45_phy_np != phydev->mdio.dev.of_node ||
++	    !phydev->is_c45 || !zx201_phy_is_realtek_2g5(phydev))
++		return -EOPNOTSUPP;
++
++	/* The poll worker drops this lock before notifying the NPU. */
++	guard(mutex)(&bus->rj45_lock);
++	if (bus->sfp_active || !linkmode_intersects(phydev->supported_eee,
++						    phydev->supported))
++		return -EOPNOTSUPP;
++	if (!set)
++		return phy_ethtool_get_eee(phydev, eee);
++
++	if (eee->tx_lpi_timer)
++		return -EOPNOTSUPP;
++	if (eee->eee_enabled && phydev->autoneg != AUTONEG_ENABLE)
++		return -EINVAL;
++
++	ret = phy_ethtool_get_eee(phydev, &old);
++	if (ret)
++		return ret;
++	if (eee->eee_enabled && !linkmode_subset(eee->advertised, old.supported))
++		return -EINVAL;
++	if (bus->rj45_lpi) {
++		ret = zx201_rj45_set_lpi(bus, false);
++		if (ret)
++			return ret;
++	}
++
++	/* phylib updates AN 7.60/62 and restarts AN. Set the vendor gate
++	 * before that restart so there is no second link flap.
++	 */
++	gate = phy_modify_mmd_changed(phydev, MDIO_MMD_VEND2, 0xa432, BIT(5),
++				      eee->eee_enabled ? BIT(5) : 0);
++	if (gate < 0) {
++		ret = gate;
++	} else {
++		ret = phy_ethtool_set_eee(phydev, eee);
++		if (ret < 0) {
++			if (gate)
++				phy_modify_mmd(phydev, MDIO_MMD_VEND2, 0xa432,
++					       BIT(5), eee->eee_enabled ? 0 : BIT(5));
++			phy_ethtool_set_eee(phydev, &old);
++		}
++	}
++	/* Also covers TX-only changes which need not cycle carrier. */
++	schedule_work(&bus->rj45_sync_work);
++	return ret;
++}
++EXPORT_SYMBOL_GPL(zx201_rj45_eee);
+ 
+ static int zx201_sfp_parse_mode(const char *mode, u8 *out_mode, bool *out_1g)
+ {
+@@ -2397,6 +2505,15 @@
+ 
+ 	if (want_sfp) {
+ 		if (!was_active) {
++			if (bus->rj45_lpi) {
++				ret = zx201_rj45_set_lpi(bus, false);
++				if (ret) {
++					dev_warn_ratelimited(dev,
++						"XMAC3 LPI off failed: %d\n", ret);
++					mutex_unlock(&bus->rj45_lock);
++					goto rearm;
++				}
++			}
+ 			ret = zx201_sfp_set_mux(bus, true);
+ 			if (ret) {
+ 				dev_warn_ratelimited(dev,
+@@ -2956,7 +3073,7 @@
+ 	struct phy_device *phydev;
+ 	phy_interface_t iface, target_iface;
+ 	int speed, duplex, target_speed, target_duplex, ret;
+-	bool link, sgmii_an, changed, dropped;
++	bool link, sgmii_an, changed, dropped, tx_lpi;
+ 
+ 	if (!bus->rj45_phy_np || READ_ONCE(bus->sfp_active))
+ 		return;
+@@ -2965,8 +3082,20 @@
+ 	if (!phydev)
+ 		return;
+ 
++	mutex_lock(&bus->rj45_lock);
++	if (bus->sfp_active) {
++		put_device(&phydev->mdio.dev);
++		goto unlock;
++	}
+ 	mutex_lock(&phydev->lock);
+ 	link = !!phydev->link;
++	tx_lpi = link && phydev->attached_dev && netif_running(phydev->attached_dev) &&
++		 phydev->enable_tx_lpi && phydev->autoneg_complete &&
++		 phydev->autoneg == AUTONEG_ENABLE &&
++		 eeecfg_mac_can_tx_lpi(&phydev->eee_cfg) &&
++		 phydev->duplex == DUPLEX_FULL && phydev->is_c45 &&
++		 zx201_phy_is_realtek_2g5(phydev) &&
++		 genphy_c45_eee_is_active(phydev, NULL) > 0;
+ 	iface = phydev->interface;
+ 	speed = phydev->speed;
+ 	duplex = phydev->duplex;
+@@ -2977,7 +3106,7 @@
+ 
+ 	if (!link) {
+ 		atomic_set(&bus->rj45_link_dropped, 1);
+-		return;
++		goto sync_lpi;
+ 	}
+ 
+ 	/*
+@@ -2999,14 +3128,9 @@
+ 		target_duplex = (duplex == DUPLEX_HALF) ?
+ 				DUPLEX_HALF : DUPLEX_FULL;
+ 	} else {
+-		return;
+-	}
+-
+-	mutex_lock(&bus->rj45_lock);
+-	if (READ_ONCE(bus->sfp_active)) {
+-		mutex_unlock(&bus->rj45_lock);
+-		return;
+-	}
++		goto unlock;
++	}
++
+ 	changed = (target_iface != bus->rj45_cur_iface ||
+ 		   target_speed != bus->rj45_cur_speed ||
+ 		   target_duplex != bus->rj45_cur_duplex ||
+@@ -3016,10 +3140,8 @@
+ 	if (!changed) {
+ 		unsigned int status = 0;
+ 
+-		if (!dropped) {
+-			mutex_unlock(&bus->rj45_lock);
+-			return;
+-		}
++		if (!dropped)
++			goto sync_lpi;
+ 		/*
+ 		 * Fast-path for 2500BASE-X rate-matching PHYs: skip SPI writes
+ 		 * if XMAC3 PCS link is already up; self-heal if link was lost.
+@@ -3028,12 +3150,18 @@
+ 		 */
+ 		if (target_iface == PHY_INTERFACE_MODE_2500BASEX &&
+ 		    !regmap_read(bus->regmap, ZX201_INNERPORT_STATUS, &status) &&
+-		    (status & ZX201_INNERPORT_XMAC3_LINK)) {
+-			mutex_unlock(&bus->rj45_lock);
+-			return;
+-		}
+-	}
+-
++		    (status & ZX201_INNERPORT_XMAC3_LINK))
++			goto sync_lpi;
++	}
++
++	if (bus->rj45_lpi) {
++		ret = zx201_rj45_set_lpi(bus, false);
++		if (ret) {
++			if (dropped)
++				atomic_set(&bus->rj45_link_dropped, 1);
++			goto lpi_error;
++		}
++	}
+ 	ret = zx201_configure_rj45_port(&bus->spi->dev, bus->regmap,
+ 					target_iface, target_speed,
+ 					target_duplex, sgmii_an, true);
+@@ -3043,6 +3171,7 @@
+ 			 "failed to reconfigure XMAC3 for %s %dM/%s: %d\n",
+ 			 phy_modes(target_iface), target_speed,
+ 			 target_duplex == DUPLEX_HALF ? "Half" : "Full", ret);
++		goto unlock;
+ 	} else {
+ 		bus->rj45_cur_iface = target_iface;
+ 		bus->rj45_cur_speed = target_speed;
+@@ -3055,7 +3184,23 @@
+ 			 target_duplex == DUPLEX_HALF ? "Half" : "Full",
+ 			 sgmii_an);
+ 	}
++sync_lpi:
++	if (tx_lpi != bus->rj45_lpi) {
++		ret = zx201_rj45_set_lpi(bus, tx_lpi);
++		if (ret) {
++			/* A failed SPI transfer may have reached the PCS. */
++			if (tx_lpi && zx201_rj45_set_lpi(bus, false))
++				WRITE_ONCE(bus->rj45_lpi, true);
++			goto lpi_error;
++		}
++	}
++unlock:
+ 	mutex_unlock(&bus->rj45_lock);
++	return;
++
++lpi_error:
++	dev_warn_ratelimited(&bus->spi->dev, "XMAC3 LPI update failed: %d\n", ret);
++	goto unlock;
+ }
+ 
+ static int zx201_netdev_event(struct notifier_block *nb, unsigned long event,
+@@ -3078,6 +3223,8 @@
+ 	if (event == NETDEV_DOWN || !netif_running(ndev) ||
+ 	    !netif_carrier_ok(ndev)) {
+ 		atomic_set(&bus->rj45_link_dropped, 1);
++		if (READ_ONCE(bus->rj45_lpi))
++			schedule_work(&bus->rj45_sync_work);
+ 		return NOTIFY_DONE;
+ 	}
+ 
+@@ -3110,8 +3257,10 @@
+ {
+ 	struct zx201_bus *bus = context;
+ 
++	mutex_lock(&zx201_combo_lock);
+ 	if (READ_ONCE(zx201_combo_bus) == bus)
+ 		WRITE_ONCE(zx201_combo_bus, NULL);
++	mutex_unlock(&zx201_combo_lock);
+ 	cancel_delayed_work_sync(&bus->sfp_poll_work);
+ 	cancel_work_sync(&bus->rj45_sync_work);
+ }
+@@ -3296,7 +3445,14 @@
+ 		dev_warn(&spi->dev, "failed to expose companion status: %d\n", ret);
+ 
+ 	if (bus->sfp_mux_adap) {
++		scoped_guard(mutex, &bus->rj45_lock)
++			ret = zx201_rj45_set_lpi(bus, false);
++		if (ret)
++			return dev_err_probe(&spi->dev, ret, "XMAC3 LPI off failed\n");
++
++		mutex_lock(&zx201_combo_lock);
+ 		WRITE_ONCE(zx201_combo_bus, bus);
++		mutex_unlock(&zx201_combo_lock);
+ 		schedule_delayed_work(&bus->sfp_poll_work,
+ 				      msecs_to_jiffies(250));
+ 		dev_info(&spi->dev,
+--- a/drivers/net/ethernet/zte/zx279133-ge.c
++++ b/drivers/net/ethernet/zte/zx279133-ge.c
+@@ -22,6 +22,12 @@
+ #define ZX279133_DIRECT_GE_PORTS	4
+ #define ZX279133_GE_DRV_NAME		"zx279133-ge"
+ 
++#define ZX279133_GEPHY_SELECT		0x10
++#define ZX279133_GEPHY_DATA		0x11
++#define ZX279133_GEPHY_EEE		0x8001
++#define ZX279133_GEPHY_EEE_MASK		(MDIO_EEE_100TX | MDIO_EEE_1000T)
++#define ZX279133_GE_LPI_TIMER		8
++
+ struct zx279133_ge_port {
+ 	struct device *dev;
+ 	struct net_device *ndev;
+@@ -34,11 +40,78 @@
+ 	u8 hw_port;
+ 	phy_interface_t interface;
+ 	bool phy_started;
++	bool has_eee;
+ };
+ 
+ struct zx279133_ge_context {
+ 	struct zx279133_ge_port *ports[ZX279133_DIRECT_GE_PORTS];
+ };
++
++/* Keep the C22 indirect window selected for the entire transaction. A
++ * negative advertisement is a read. Return the previous advertisement.
++ */
++static int zx279133_gephy_eee(struct phy_device *phydev, int adv)
++{
++	int page, val, ret;
++
++	phy_lock_mdio_bus(phydev);
++	page = __phy_read(phydev, ZX279133_GEPHY_SELECT);
++	if (page < 0) {
++		ret = page;
++		goto out;
++	}
++	ret = __phy_write(phydev, ZX279133_GEPHY_SELECT, ZX279133_GEPHY_EEE);
++	if (ret)
++		goto out;
++	val = __phy_read(phydev, ZX279133_GEPHY_DATA);
++	ret = val == 0xffff ? -EIO : val;
++	if (ret >= 0) {
++		ret &= ZX279133_GEPHY_EEE_MASK;
++		if (adv >= 0 && adv != ret) {
++			val = (val & ~ZX279133_GEPHY_EEE_MASK) | adv;
++			val = __phy_write(phydev, ZX279133_GEPHY_DATA, val);
++			if (!val)
++				val = __phy_read(phydev, ZX279133_GEPHY_DATA);
++			if (val < 0)
++				ret = val;
++			else if (val == 0xffff || (val & ZX279133_GEPHY_EEE_MASK) != adv)
++				ret = -EIO;
++		}
++	}
++	val = __phy_write(phydev, ZX279133_GEPHY_SELECT, page);
++	if (val < 0 && ret >= 0)
++		ret = val;
++out:
++	phy_unlock_mdio_bus(phydev);
++	return ret;
++}
++
++/* The internal C22 PHY need not expose a PCS capability register. Never
++ * infer a negotiated link from our own shadow advertisement alone.
++ */
++static bool zx279133_ge_eee_active(struct phy_device *phydev, int adv,
++				   unsigned long *lp)
++{
++	int peer;
++
++	if (!adv || !phydev->link || !phydev->autoneg_complete ||
++	    phydev->autoneg != AUTONEG_ENABLE || phydev->duplex != DUPLEX_FULL)
++		return false;
++
++	peer = phy_read_mmd(phydev, MDIO_MMD_AN, MDIO_AN_EEE_LPABLE);
++	if (peer < 0 || peer == 0xffff)
++		return false;
++	if (lp)
++		mii_eee_cap1_mod_linkmode_t(lp, peer & ZX279133_GEPHY_EEE_MASK);
++
++	return (phydev->speed == SPEED_100 && (adv & peer & MDIO_EEE_100TX)) ||
++	       (phydev->speed == SPEED_1000 && (adv & peer & MDIO_EEE_1000T));
++}
++
++static void zx279133_ge_lpi(struct zx279133_ge_port *port, bool enable)
++{
++	port->service->ops->ge_set_lpi(port->service, port->mac_idx, enable);
++}
+ 
+ static void zx279133_ge_adjust_link(struct net_device *ndev)
+ {
+@@ -57,6 +130,11 @@
+ 						       phydev->speed,
+ 						       phydev->duplex,
+ 						       rx_pause);
++		if (port->has_eee && eeecfg_mac_can_tx_lpi(&phydev->eee_cfg)) {
++			int adv = linkmode_to_mii_eee_cap1_t(phydev->advertising_eee);
++
++			zx279133_ge_lpi(port, zx279133_ge_eee_active(phydev, adv, NULL));
++		}
+ 		netif_carrier_on(ndev);
+ 		netif_tx_wake_all_queues(ndev);
+ 		netdev_info(ndev, "Link is Up - %dMbps/%s\n",
+@@ -64,6 +142,8 @@
+ 			    phydev->duplex == DUPLEX_FULL ? "Full" : "Half");
+ 	} else {
+ 		netif_carrier_off(ndev);
++		if (port->has_eee)
++			zx279133_ge_lpi(port, false);
+ 		if (port->service->ops->ge_link_down)
+ 			port->service->ops->ge_link_down(port->service,
+ 							 port->mac_idx);
+@@ -119,6 +199,93 @@
+ 	}
+ }
+ 
++static void zx279133_ge_eee_modes(struct phy_device *phydev, unsigned long *modes)
++{
++	mii_eee_cap1_mod_linkmode_t(modes, ZX279133_GEPHY_EEE_MASK);
++	linkmode_and(modes, modes, phydev->supported);
++	linkmode_andnot(modes, modes, phydev->eee_disabled_modes);
++}
++
++static int zx279133_ge_get_eee(struct net_device *ndev, struct ethtool_keee *eee)
++{
++	struct zx279133_ge_port *port = netdev_priv(ndev);
++	struct phy_device *phydev = port->phydev;
++	int adv;
++
++	if (!phydev || !port->has_eee)
++		return -EOPNOTSUPP;
++
++	guard(mutex)(&phydev->lock);
++	adv = zx279133_gephy_eee(phydev, -1);
++	if (adv < 0)
++		return adv;
++
++	zx279133_ge_eee_modes(phydev, eee->supported);
++	mii_eee_cap1_mod_linkmode_t(eee->advertised, adv);
++	eeecfg_to_eee(eee, &phydev->eee_cfg);
++	eee->eee_enabled = !!adv;
++	eee->eee_active = zx279133_ge_eee_active(phydev, adv, eee->lp_advertised);
++	return 0;
++}
++
++static int zx279133_ge_set_eee(struct net_device *ndev, struct ethtool_keee *eee)
++{
++	struct zx279133_ge_port *port = netdev_priv(ndev);
++	struct phy_device *phydev = port->phydev;
++	__ETHTOOL_DECLARE_LINK_MODE_MASK(modes) = {};
++	__ETHTOOL_DECLARE_LINK_MODE_MASK(saved);
++	struct eee_config old;
++	int adv, prev, ret;
++
++	if (!phydev || !port->has_eee || eee->tx_lpi_timer != ZX279133_GE_LPI_TIMER)
++		return -EOPNOTSUPP;
++
++	guard(mutex)(&phydev->lock);
++	if (eee->eee_enabled) {
++		if (phydev->autoneg != AUTONEG_ENABLE)
++			return -EINVAL;
++		zx279133_ge_eee_modes(phydev, modes);
++		if (linkmode_empty(modes) || !linkmode_subset(eee->advertised, modes))
++			return -EINVAL;
++		if (!linkmode_empty(eee->advertised))
++			linkmode_copy(modes, eee->advertised);
++	}
++
++	adv = linkmode_to_mii_eee_cap1_t(modes);
++	prev = zx279133_gephy_eee(phydev, adv);
++	if (prev < 0)
++		return prev;
++
++	old = phydev->eee_cfg;
++	linkmode_copy(saved, phydev->advertising_eee);
++	eee_to_eeecfg(&phydev->eee_cfg, eee);
++	linkmode_copy(phydev->advertising_eee, modes);
++	/* Keep phylib's standard AN registers in sync when implemented. */
++	ret = genphy_c45_an_config_eee_aneg(phydev);
++	if (ret < 0)
++		goto restore;
++	if (prev != adv || ret) {
++		if (phydev->autoneg == AUTONEG_ENABLE) {
++			ret = phy_restart_aneg(phydev);
++			if (ret < 0)
++				goto restore;
++		}
++		/* adjust_link() arms the MAC after fresh partner resolution. */
++		zx279133_ge_lpi(port, false);
++	} else {
++		zx279133_ge_lpi(port, eee->tx_lpi_enabled &&
++				zx279133_ge_eee_active(phydev, adv, NULL));
++	}
++	return 0;
++
++restore:
++	phydev->eee_cfg = old;
++	linkmode_copy(phydev->advertising_eee, saved);
++	zx279133_gephy_eee(phydev, prev);
++	genphy_c45_an_config_eee_aneg(phydev);
++	return ret;
++}
++
+ static int zx279133_ge_bind_phy(struct zx279133_ge_port *port)
+ {
+ 	struct phy_device *phydev;
+@@ -137,6 +304,30 @@
+ 	if (ret)
+ 		return ret;
+ 
++	/* SMAC1..3 are wired to the on-die C22 PHYs at 11..13. */
++	if ((of_machine_is_compatible("zte,g100s-17n3") ||
++	     of_machine_is_compatible("zte,g100p-17n3-256m") ||
++	     of_machine_is_compatible("zte,g100p-17n6")) &&
++	    port->mac_idx && port->service->ops->ge_set_lpi &&
++	    phydev->mdio.addr == 10 + port->mac_idx &&
++	    zx279133_is_internal_ge_phy(phydev, port->interface)) {
++		guard(mutex)(&phydev->lock);
++
++		/* Advertise nothing at boot; leave TX policy ready for eee on. */
++		linkmode_zero(phydev->advertising_eee);
++		phydev->eee_cfg = (struct eee_config) {
++			.tx_lpi_enabled = true,
++			.tx_lpi_timer = ZX279133_GE_LPI_TIMER,
++		};
++		ret = zx279133_gephy_eee(phydev, 0);
++		if (ret >= 0)
++			ret = genphy_c45_an_config_eee_aneg(phydev);
++		if (ret < 0)
++			netdev_warn(port->ndev, "GE EEE initialization failed: %d\n", ret);
++		else
++			port->has_eee = true;
++	}
++
+ 	/* The MAC obeys PAUSE frames but does not send any. */
+ 	phy_support_asym_pause(phydev);
+ 	port->phydev = phydev;
+@@ -165,6 +356,8 @@
+ 	}
+ 
+ 	if (port->phydev && !port->phy_started) {
++		if (port->has_eee)
++			zx279133_ge_lpi(port, false);
+ 		zx279133_ge_phy_hw_init(port);
+ 		phy_start(port->phydev);
+ 		phy_start_aneg(port->phydev);
+@@ -394,6 +587,8 @@
+ 	.get_drvinfo = zx279133_ge_get_drvinfo,
+ 	.get_link = zx279133_ge_get_link,
+ 	.nway_reset = phy_ethtool_nway_reset,
++	.get_eee = zx279133_ge_get_eee,
++	.set_eee = zx279133_ge_set_eee,
+ 	.get_pauseparam = zx279133_ge_get_pauseparam,
+ 	.set_pauseparam = zx279133_ge_set_pauseparam,
+ 	.get_link_ksettings = zx279133_ge_get_link_ksettings,
+--- a/drivers/net/ethernet/zte/zx279133-lan.h
++++ b/drivers/net/ethernet/zte/zx279133-lan.h
+@@ -89,11 +89,16 @@
+ 	void (*ge_rx_mode)(struct zx279133_lan_service *service);
+ 	int (*ge_vlan_update)(struct zx279133_lan_service *service,
+ 				    __be16 proto, u16 vid, bool add);
++	void (*ge_set_lpi)(struct zx279133_lan_service *service,
++			   u8 mac_idx, bool enable);
+ };
+ 
+ struct zx279133_lan_service {
+ 	const struct zx279133_lan_service_ops *ops;
++	u8 smac_tx_lpi;	/* active MACs, protected by the parent's xmac_lock */
+ };
++
++void zx279133_ge_set_lpi(struct zx279133_lan_service *service, u8 idx, bool enable);
+ 
+ static inline bool
+ zx279133_lan_service_valid(const struct zx279133_lan_service *service)
+--- a/drivers/net/ethernet/zte/zx279133-mac.c
++++ b/drivers/net/ethernet/zte/zx279133-mac.c
+@@ -1022,6 +1022,41 @@
+ 	}
+ }
+ 
++/* low_power_api_smac_eee_conf_en() uses NPPT word offsets 0x34..0x37. */
++#define ZX279133_SMAC_LPI_CTRL		0xd0
++#define ZX279133_SMAC_LPI_MASK		0x001b0000
++#define ZX279133_SMAC_LPI_TIMER		0xd4
++#define ZX279133_SMAC_LPI_ENTRY		0xd8
++#define ZX279133_SMAC_US_TICK		0xdc
++
++static void zx279133_smac_lpi(void __iomem *smac, bool enable)
++{
++	u32 ctrl;
++
++	ctrl = readl(smac + ZX279133_SMAC_LPI_CTRL) & ~ZX279133_SMAC_LPI_MASK;
++	if (enable) {
++		writel(0x03e80002, smac + ZX279133_SMAC_LPI_TIMER);
++		writel(8, smac + ZX279133_SMAC_LPI_ENTRY);
++		writel(0x99, smac + ZX279133_SMAC_US_TICK);
++		ctrl |= ZX279133_SMAC_LPI_MASK;
++	}
++	writel(ctrl, smac + ZX279133_SMAC_LPI_CTRL);
++}
++
++void zx279133_ge_set_lpi(struct zx279133_lan_service *service, u8 idx, bool enable)
++{
++	struct zx279133_eth *eth = container_of(service, struct zx279133_eth,
++					       lan_service);
++
++	guard(mutex)(&eth->xmac_lock);
++	if (enable)
++		service->smac_tx_lpi |= BIT(idx);
++	else
++		service->smac_tx_lpi &= ~BIT(idx);
++	if (eth->hardware_prepared)
++		zx279133_smac_lpi(eth->base + ZX279133_SMAC_BASE(idx), enable);
++}
++
+ void zx279133_smac_link_up(struct zx279133_eth *eth, unsigned int smac_idx,
+ 			   int speed, int duplex, bool rx_pause)
+ {
+@@ -1065,6 +1100,10 @@
+ 		val &= ~ZX279133_SMAC_RX_FLOW_EN;
+ 	writel(val, smac + ZX279133_SMAC_RX_FLOW_CTRL);
+ 
++	/* smac_init() resets the MAC even on a datapath-only restart. */
++	if (eth->lan_service.smac_tx_lpi & BIT(smac_idx))
++		zx279133_smac_lpi(smac, true);
++
+ 	writel(conf, smac + 0x0000);
+ 
+ 	/* Update SOPC duplex in 0x343f0 (0 = Full, 1 = Half) */
+--- a/drivers/net/ethernet/zte/zx279133-netdev.c
++++ b/drivers/net/ethernet/zte/zx279133-netdev.c
+@@ -2710,12 +2710,47 @@
+ 	return ndev->phydev ? ndev->phydev->link : 0;
+ }
+ 
++/* Optional companion: it owns the SPI regmap and serializes the mux. */
++extern int zx201_rj45_eee(struct phy_device *phydev, struct ethtool_keee *eee, bool set);
++
++static int zx279133_companion_lan_eee(struct net_device *ndev,
++				      struct ethtool_keee *eee, bool set)
++{
++	int (*op)(struct phy_device *phy, struct ethtool_keee *data, bool write);
++	int ret;
++
++	if (READ_ONCE(zx279133_sfp_active))
++		return -EOPNOTSUPP;
++	if (!ndev->phydev)
++		return -ENODEV;
++	op = symbol_get(zx201_rj45_eee);
++	if (!op)
++		return -EOPNOTSUPP;
++	ret = op(ndev->phydev, eee, set);
++	symbol_put(zx201_rj45_eee);
++	return ret;
++}
++
++static int zx279133_companion_lan_get_eee(struct net_device *ndev,
++					  struct ethtool_keee *eee)
++{
++	return zx279133_companion_lan_eee(ndev, eee, false);
++}
++
++static int zx279133_companion_lan_set_eee(struct net_device *ndev,
++					  struct ethtool_keee *eee)
++{
++	return zx279133_companion_lan_eee(ndev, eee, true);
++}
++
+ static const struct ethtool_ops zx279133_companion_lan_ethtool_ops = {
+ 	.get_drvinfo = zx279133_get_drvinfo,
+ 	.get_link_ksettings = zx279133_companion_lan_get_link_ksettings,
+ 	.set_link_ksettings = zx279133_companion_lan_set_link_ksettings,
+ 	.nway_reset = zx279133_companion_lan_nway_reset,
+ 	.get_link = zx279133_companion_lan_get_link,
++	.get_eee = zx279133_companion_lan_get_eee,
++	.set_eee = zx279133_companion_lan_set_eee,
+ 	.get_ts_info = ethtool_op_get_ts_info,
+ };
+ 
+@@ -3578,6 +3613,7 @@
+ 	.ge_open = zx279133_ge_open,
+ 	.ge_stop = zx279133_ge_stop,
+ 	.ge_link_up = zx279133_ge_link_up,
++	.ge_set_lpi = zx279133_ge_set_lpi,
+ 	.ge_link_down = zx279133_ge_link_down,
+ 	.ge_xmit = zx279133_ge_xmit,
+ 	.get_nppt_base = zx279133_get_nppt_base,
+--- a/drivers/net/phy/realtek/realtek_main.c
++++ b/drivers/net/phy/realtek/realtek_main.c
+@@ -2183,6 +2183,36 @@
+ 	return phy_write_mmd(phydev, MDIO_MMD_VEND1, 0x6f11, 0x8020);
+ }
+ 
++/* The G100 combo PHY can be initialized before the NPU attaches. Do
++ * not inherit a boot loader advertisement or autonomous LPI policy.
++ */
++static int rtl822x_zte_eee_init(struct phy_device *phydev)
++{
++	int adv, gate;
++
++	if (phydev->mdio.addr != 1 ||
++	    !(of_machine_is_compatible("zte,g100s-17n3") ||
++	      of_machine_is_compatible("zte,g100p-17n3-256m") ||
++	      of_machine_is_compatible("zte,g100p-17n6")))
++		return 0;
++
++	if (!phydev->attached_dev || phydev->state == PHY_READY) {
++		linkmode_zero(phydev->advertising_eee);
++		phydev->eee_cfg = (struct eee_config) { .tx_lpi_enabled = true };
++	}
++	adv = genphy_c45_an_config_eee_aneg(phydev);
++	if (adv < 0)
++		return adv;
++
++	gate = phy_modify_mmd_changed(phydev, MDIO_MMD_VEND2, 0xa432, BIT(5),
++				      phydev->eee_cfg.eee_enabled ? BIT(5) : 0);
++	if (gate < 0)
++		return gate;
++	if ((adv || gate) && phydev->autoneg == AUTONEG_ENABLE)
++		return phy_restart_aneg(phydev);
++	return 0;
++}
++
+ static int rtl822x_zte_config_init(struct phy_device *phydev, bool gen1)
+ {
+ 	bool is_zte = of_machine_is_compatible("zte,zx279132") ||
+@@ -2210,6 +2240,9 @@
+ 					return ret;
+ 				msleep(20);
+ 			}
++			ret = rtl822x_zte_eee_init(phydev);
++			if (ret < 0)
++				return ret;
+ 		}
+ 		old_opt = phy_read_mmd(phydev, MDIO_MMD_VEND1,
+ 				       RTL822X_VND1_SERDES_OPTION);

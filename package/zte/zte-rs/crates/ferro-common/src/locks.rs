@@ -13,6 +13,7 @@ use std::path::{Path, PathBuf};
 use crate::flock::FileLock;
 
 pub const FERRO_IPSEC_LOCK: &str = "/var/lock/ipsec-gw.lock";
+pub const FERRO_NPU_PROXY_LOCK: &str = "/var/lock/ferro-npu-proxy.lock";
 pub const FERRO_PROXY_CTL_LOCK: &str = "/var/lock/ferro-proxy-ctl.lock";
 pub const FERRO_NET_TX_LOCK: &str = "/tmp/ferro-net-tx.lock";
 pub const FERRO_OLT_OWNER_LOCK: &str = "/var/lock/ferro-olt-owner.lock";
@@ -74,6 +75,7 @@ mod tests {
     fn all_canonical_lock_paths_are_unique_and_absolute() {
         let all = [
             FERRO_IPSEC_LOCK,
+            FERRO_NPU_PROXY_LOCK,
             FERRO_PROXY_CTL_LOCK,
             FERRO_NET_TX_LOCK,
             FERRO_OLT_OWNER_LOCK,
@@ -91,7 +93,7 @@ mod tests {
             FERRO_WIFI_BOOT_GATE_LOCK,
         ];
         let set: BTreeSet<&str> = all.iter().copied().collect();
-        assert_eq!(set.len(), 16);
+        assert_eq!(set.len(), 17);
         for p in all {
             assert!(
                 p.starts_with("/var/lock/") || p.starts_with("/tmp/"),

@@ -496,6 +496,20 @@ body.dark .ziptv-wrap,
 	border-color: var(--ziptv-accent);
 }
 
+.ziptv-port-feedback {
+	margin-top: 6px;
+	font-size: 12px;
+	line-height: 1.45;
+}
+
+.ziptv-port-feedback.is-warning {
+	padding: 6px 10px;
+	background: var(--ziptv-warn-bg);
+	border: 1px solid var(--ziptv-warn-border);
+	color: var(--ziptv-warn-fg);
+	border-radius: 7px;
+}
+
 /* ==================== Live Stream / Group Table ==================== */
 .ziptv-mini-table {
 	width: 100%;

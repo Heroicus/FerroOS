@@ -16,7 +16,6 @@ from unittest.mock import patch
 TOOLS = Path(__file__).resolve().parents[2] / "tools/g100s-17n3"
 VERIFY = runpy.run_path(str(TOOLS / "verify-dual-images.py"))
 S, N6 = VERIFY["BOARDS"]
-P = VERIFY["BRIDGE_BOARD"]
 
 
 def _make_ko_elf64(name: str, release: str = "7.3.10", extra_sec: bytes | None = None) -> bytes:
@@ -354,7 +353,7 @@ class ReleaseTests(unittest.TestCase):
             elf_hdr + b"ld-musl-aarch64.so.1 ZTE_RS_ENGINE alarm_loss --if-active "
             b"/var/run/sqm-npu-time-synced oam_churning_cnt cpupin "
             b"zte-wifi7-v2 original_aps_ready offload_summary zcam_used zte-home-stats.json migrate-lowlat.undo "
-            b"ferro-upgrade ferro-migrate ferro-pkg-restore ferro-ipsec ferro-ops "
+            b"ferro-upgrade ferro-migrate ferro-pkg-restore ferro-ipsec ferro-npu-proxy ferro-ops "
             b"ferro-manifest.json pkg-restore-state.json"
         )
         files[VERIFY["TTYD_BIN"]] = elf_hdr + b"ld-musl-aarch64.so.1 libwebsockets.so.19"
@@ -374,6 +373,8 @@ class ReleaseTests(unittest.TestCase):
         files["usr/sbin/ipsec-gw-ctl"] = b"#!/bin/sh\nexec /usr/sbin/ferro-ipsec \"$@\"\n"
         files["usr/sbin/ipsec-gw-update"] = b"#!/bin/sh\nexec /usr/sbin/ferro-ipsec update \"$@\"\n"
         files["etc/init.d/ferro-ipsec"] = b"#!/bin/sh /etc/rc.common\nprocd_set_param command /usr/sbin/ferro-ipsec watch\n"
+        files["etc/init.d/ferro-npu-proxy"] = b"#!/bin/sh /etc/rc.common\nprocd_set_param command /usr/sbin/ferro-npu-proxy watch\n"
+        files["etc/hotplug.d/iface/98-npu-proxy"] = b"#!/bin/sh\n/usr/sbin/ferro-npu-proxy event\n"
         files["etc/init.d/g100s-lowlat"] += b"cpupin aql_txq_limit zx279133-pon"
         files["sbin/cpuinfo"] += b"zx279133_pvt"
         files["etc/hotplug.d/ntp/30-sqm-npu-time-synced"] = b"date +%s > /var/run/sqm-npu-time-synced\n"
@@ -542,24 +543,24 @@ class ReleaseTests(unittest.TestCase):
 
     def test_lan1_manifest(self):
         _, packages = self.companion_fixture()
-        packages["kernel"] = "7.3.10~" + "a" * 32 + "-r34"
-        packages["kmod-zte-zx279201"] = "7.3.10-r34"
+        packages["kernel"] = "7.3.10~" + "a" * 32 + "-r36"
+        packages["kmod-zte-zx279201"] = "7.3.10-r36"
         for name, ver in (
-            ("kmod-mt7996e", "7.3.10.2026.03.19~39c960c3-r40"),
-            ("kmod-zte-npu", "7.3.10-r34"),
-            ("kmod-zte-npu-pon", "7.3.10-r34"),
-            ("kmod-nf-flow", "7.3.10-r34"),
-            ("kmod-nft-offload", "7.3.10-r34"),
+            ("kmod-mt7996e", "7.3.10.2026.12.17~8ff5a5a1-r50"),
+            ("kmod-zte-npu", "7.3.10-r36"),
+            ("kmod-zte-npu-pon", "7.3.10-r36"),
+            ("kmod-nf-flow", "7.3.10-r36"),
+            ("kmod-nft-offload", "7.3.10-r36"),
             ("kmod-cfg80211", "7.3.10.6.18.55-r17"),
             ("kmod-mac80211", "7.3.10.6.18.55-r17"),
-            ("kmod-fs-ksmbd", "7.3.10-r34"),
-            ("kmod-fs-cifs", "7.3.10-r34"),
-            ("kmod-fs-netfs", "7.3.10-r34"),
-            ("kmod-fs-ntfs3", "7.3.10-r34"),
-            ("kmod-npu-tun", "7.3.10-r34"),
+            ("kmod-fs-ksmbd", "7.3.10-r36"),
+            ("kmod-fs-cifs", "7.3.10-r36"),
+            ("kmod-fs-netfs", "7.3.10-r36"),
+            ("kmod-fs-ntfs3", "7.3.10-r36"),
+            ("kmod-npu-tun", "7.3.10-r36"),
             ("wpad-openssl", "2025.08.26-r24"),
             ("hostapd-common", "2025.08.26-r24"),
-            ("wifi-scripts", "1.0-r11"),
+            ("wifi-scripts", "1.0-r17"),
             ("usteer", "2025.10.04-r6"),
             ("zte-core", f"{VERIFY['VERSION']}-r1"),
             ("ferro-web", f"{VERIFY['VERSION']}-r1"),
@@ -584,7 +585,7 @@ class ReleaseTests(unittest.TestCase):
             ("zmeshd-ir", "1.1.0-r24"),
             ("zmesh-ctl", "1.1.0-r24"),
             ("zmesh-agent", "3.0.0-r8"),
-            ("zte-fttrd", "1.0.0-r25"),
+            ("zte-fttrd", "1.0.0-r26"),
             ("ferro-ipsec-gw", "1.0.0-r7"),
             ("nftables-json", "1.1.0-r4"),
             ("strongswan-mod-x509", "5.9.14-r1"),
@@ -604,7 +605,7 @@ class ReleaseTests(unittest.TestCase):
         for name in ("kernel", "kmod-zte-npu", "kmod-zte-npu-pon", "kmod-zte-zx279201",
                      "kmod-nf-flow", "kmod-nft-offload", "kmod-npu-tun", "kmod-fs-ksmbd",
                      "kmod-cfg80211", "kmod-mac80211", "wpad-openssl", "hostapd-common", "firewall4",
-                     "kmod-mt7996e", "zte-miniolt", "zte-pon-tools", "zte-fttrd", "ferro-ipsec-gw",
+                     "kmod-mt7996e", "wifi-scripts", "zte-miniolt", "zte-pon-tools", "zte-fttrd", "ferro-ipsec-gw",
                      "zte-iptv-msd", "zte-iptv-omcproxy", "zmeshd", "zmeshd-ir", "zmesh-ctl", "odhcpd-ipv6only"):
             with self.subTest(stale=name):
                 version, release = packages[name].rsplit("-r", 1)
@@ -640,24 +641,26 @@ class ReleaseTests(unittest.TestCase):
                 VERIFY["check_feed"](self.directory, "apk", b"expected", {})
             self.assertEqual(run.call_args.args[0][:3], ["apk", "verify", "--keys-dir"])
 
-    def test_signed_index_does_not_permit_bad_apk(self):
+    def test_signed_index_rejects_unlisted_apk_or_size_mismatch(self):
         directory = self.directory
         key = b"test"
         index = directory / "packages.adb"
         package = directory / "kernel-7.apk"
+        stray = directory / "stray-1.apk"
         index.write_bytes(b"index")
         package.write_bytes(b"invalid")
+        stray.write_bytes(b"stray")
         (directory / "public-key.pem").write_bytes(key)
         (directory / "SHA256SUMS.txt").write_text("".join(
             f"{hashlib.sha256(path.read_bytes()).hexdigest()}  {path.name}\n"
             for path in sorted(directory.iterdir())))
         with patch("subprocess.check_output", return_value=
                    b'{"packages":[{"name":"kernel","version":"7","file-size":7}]}'), \
-             patch("subprocess.run", side_effect=[None, subprocess.CalledProcessError(1, "apk")]) as run:
-            with self.assertRaises(subprocess.CalledProcessError):
+             patch("subprocess.run") as run:
+            with self.assertRaisesRegex(ValueError, "Unexpected APK outside the signed index"):
                 VERIFY["check_feed"](directory, "apk", key, {"kernel": "7"})
-            self.assertEqual(run.call_count, 2)
-            self.assertEqual(run.call_args.args[0][-1], str(package))
+            self.assertEqual(run.call_count, 1)
+            self.assertEqual(run.call_args.args[0][:3], ["apk", "verify", "--keys-dir"])
             self.assertNotIn("--allow-untrusted", run.call_args.args[0])
 
     def test_feed_compat_allowlist_and_strictness(self):

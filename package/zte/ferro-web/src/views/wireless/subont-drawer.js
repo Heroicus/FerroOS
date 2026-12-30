@@ -12,6 +12,12 @@ import {
   renderSignalBars,
   renderTabs,
 } from '../../lib/ui-kit.js';
+import {
+  FTTR_OEM_API,
+  renderSubOntLedCard,
+  renderSubOntPoeCard,
+  renderSubOntIptvCard,
+} from './fttr-batch.js';
 
 const MESH_API = '/api/wireless/mesh';
 const FTTR_API = '/api/wireless/fttr';
@@ -143,16 +149,19 @@ const OMCI_ME_NAMES = {
   309: 'Multicast Ops Profile',
   310: 'Multicast Subscriber Config',
   312: 'FEC PMHD',
+  318: 'File Transfer Controller',
   329: 'VEIP (虚拟以太网接口)',
   332: '增强安全控制 (OMCI Sec)',
   334: 'Ethernet Frame Extended PM',
   340: 'BBF TR-069 管理服务器',
   341: 'GEM Port Network CTP PM',
   347: 'IPv6 主机配置',
+  349: 'Power over Ethernet Control (PoE)',
   65307: 'ZTE 射频私有 ME',
   65314: 'ZTE Wi-Fi VAP 私有配置',
   65315: 'ZTE Wi-Fi VAP 私有策略',
   65320: 'ZTE PON/ANI 扩展 ME',
+  65322: 'ZTE 指示灯私有控制 ME',
   65529: 'CTC 扩展能力 ME',
   65530: 'CTC LOID 认证 ME',
 };
@@ -614,6 +623,7 @@ export function openSubOntConsole(ctx, opts = {}) {
     allNodes: Array.isArray(opts.allNodes) ? opts.allNodes : (Array.isArray(opts.meshData?.nodes) ? opts.meshData.nodes : []),
     meshData: opts.meshData || null,
     fttrData: opts.fttrData || null,
+    oemData: opts.oemData || null,
     clients: Array.isArray(opts.clients) ? opts.clients : null,
     globalClients: null,
     hydrating: false,
@@ -728,13 +738,19 @@ export function openSubOntConsole(ctx, opts = {}) {
     );
     const needClients = !state.clients || state.clients.length === 0;
 
-    const [mRes, fRes, cRes] = await Promise.allSettled([
+    const initOid = curOnuId();
+    const [mRes, fRes, cRes, oemRes] = await Promise.allSettled([
       ctx.api.get(MESH_API),
       needFttr ? ctx.api.get(FTTR_API) : Promise.resolve(null),
       needClients ? ctx.api.get('/api/clients/list') : Promise.resolve(null),
+      initOid != null ? ctx.api.get(`${FTTR_OEM_API}?onu_id=${encodeURIComponent(initOid)}`) : Promise.resolve(null),
     ]);
     state.hydrating = false;
     if (state.disposed) return;
+
+    if (oemRes.status === 'fulfilled' && oemRes.value && typeof oemRes.value === 'object') {
+      state.oemData = oemRes.value;
+    }
 
     if (cRes.status === 'fulfilled' && Array.isArray(cRes.value?.clients)) {
       state.globalClients = cRes.value.clients;
@@ -1159,6 +1175,19 @@ export function openSubOntConsole(ctx, opts = {}) {
         ),
         spr(8, h('span', { class: 'hint' }, 'OMCI Traffic Descriptor (ME 280) 实时生效'), applyRateB)
       ));
+
+      rightCol.appendChild(renderSubOntLedCard(ctx, {
+        onuId,
+        alMac,
+        oemData: state.oemData,
+        onu: o,
+        node: n,
+        isReplay: ro,
+        onDone: async () => {
+          await refreshLiveData();
+          if (reloadParent) reloadParent().catch(() => {});
+        },
+      }));
     }
 
     if (rightCol.childElementCount > 0) {
@@ -1506,6 +1535,29 @@ export function openSubOntConsole(ctx, opts = {}) {
 
     if (!ports.length) {
       out.appendChild(h('div', { class: 'empty-box' }, '暂未采集到该节点的物理以太网口信息，请确认从光猫已进入 OMCI_SYNCED 状态后刷新重试。'));
+      if (onuId != null) {
+        const onOemDone = async () => {
+          await refreshLiveData();
+          if (reloadParent) reloadParent().catch(() => {});
+        };
+        out.appendChild(renderSubOntIptvCard(ctx, {
+          onuId,
+          ports: [],
+          oemData: state.oemData,
+          onu: o,
+          node: n,
+          isReplay: ro,
+          onDone: onOemDone,
+        }));
+        out.appendChild(renderSubOntPoeCard(ctx, {
+          onuId,
+          oemData: state.oemData,
+          onu: o,
+          node: n,
+          isReplay: ro,
+          onDone: onOemDone,
+        }));
+      }
       return out;
     }
 
@@ -1615,6 +1667,30 @@ export function openSubOntConsole(ctx, opts = {}) {
     });
     out.appendChild(grid);
 
+    if (onuId != null) {
+      const onOemDone = async () => {
+        await refreshLiveData();
+        if (reloadParent) reloadParent().catch(() => {});
+      };
+      out.appendChild(renderSubOntIptvCard(ctx, {
+        onuId,
+        ports,
+        oemData: state.oemData,
+        onu: o,
+        node: n,
+        isReplay: ro,
+        onDone: onOemDone,
+      }));
+      out.appendChild(renderSubOntPoeCard(ctx, {
+        onuId,
+        oemData: state.oemData,
+        onu: o,
+        node: n,
+        isReplay: ro,
+        onDone: onOemDone,
+      }));
+    }
+
     return out;
   }
 
@@ -1683,7 +1759,7 @@ export function openSubOntConsole(ctx, opts = {}) {
           customBssidIn.style.display = tgtSel.value === '__custom__' ? '' : 'none';
         });
 
-        const hardChk = h('input', { type: 'checkbox', disabled: ro || !alMac });
+        const hardChk = h('input', { type: 'checkbox', class: 'apple-switch', disabled: ro || !alMac });
         const steerB = btn('引导漫游 (0x8014)', 'btn-sm btn-primary', ro || !alMac || !MAC_RE.test(staMac), async () => {
           const dstBssid = (tgtSel.value === '__custom__' ? customBssidIn.value : tgtSel.value).trim();
           if (!MAC_RE.test(dstBssid)) {
@@ -1869,7 +1945,7 @@ export function openSubOntConsole(ctx, opts = {}) {
         return;
       }
       if (!state.mibEntries) {
-        mibHost.appendChild(h('div', { class: 'empty-box' }, '点击上方「加载全量 MIB」即可检视 ONU 全量 ITU-T G.988 与中兴私有扩展 ME 实体。'));
+        mibHost.appendChild(h('div', { class: 'empty-box' }, '点击上方「加载全量快照」即可检视从光猫完整管理对象与扩展参数。'));
         return;
       }
 
@@ -2097,7 +2173,7 @@ export function openSubOntConsole(ctx, opts = {}) {
     || String(state.node?.backhaul_type || state.node?.backhaul || '').toLowerCase() === 'fttr'
     || String(state.node?.proto_id || state.node?.protocol || '').toLowerCase() === 'zte_oem'
     || String(state.node?.backhaul_port || '').toLowerCase().startsWith('fttr')
-  )) || (!state.node && Boolean(state.onu)) || !state.allNodes.length;
+  )) || (!state.node && Boolean(state.onu)) || (curOnuId() != null && !state.oemData) || !state.allNodes.length;
 
   if (shouldHydrate) {
     refreshLiveData().catch(() => {});

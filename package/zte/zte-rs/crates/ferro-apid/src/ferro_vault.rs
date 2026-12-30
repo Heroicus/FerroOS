@@ -4803,7 +4803,7 @@ config wifi-device 'radio1'
 	option phy 'phy1'
 	option band '5g'
 	option channel '149'
-	option htmode 'EHT160'
+	option htmode 'EHT80'
 	option country 'CN'
 	option macaddr '77:15:55:aa:00:02'
 

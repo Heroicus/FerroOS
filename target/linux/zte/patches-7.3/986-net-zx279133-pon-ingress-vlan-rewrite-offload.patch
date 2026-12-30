@@ -1,0 +1,125 @@
+From: FerroOS Kernel Team <dev@ferroos.local>
+Subject: [PATCH] net: zx279133: fix PON ingress VLAN rewrite offload (push_ani/translate)
+
+On untagged PON WAN (OLT ZTE_PON_VLAN_PUSH_ANI) or translated PON VLAN
+(pon.<uni_vid> with ZTE_PON_VLAN_TRANSLATE), upstream dir=orig in
+zx279133_flow_parse() resolves the optical wire VID via
+zte_nppt_dev_vlan_port_pon_vid() and registers reply_flows so
+zx279133_flow_add() can rewrite downstream dir=reply to pop/replace the
+optical wire VID in hardware.
+
+However, the two ingress lookups in zx279133_flow_parse() still called
+zte_nppt_dev_vlan_port() with pon_wire_vid=NULL, causing
+zx279133_pon_lookup_flow_gem_vid() to reject push_ani/translate flows
+with -EOPNOTSUPP ("unsupported ingress device") before reaching
+zx279133_flow_add().
+
+Export zte_nppt_dev_in_vlan_port_pon_vid() (egress=false, forwarding
+pon_wire_vid and pon_rc) and use it for ingress classification in
+zx279133_flow_parse(), propagating -EAGAIN when PON flow mappings are
+not yet ready and enforcing the same active VID key capability gate as
+egress when in_pon_wire_vid != 0. Standard wire-exact pon.<ani_vid>
+returns wire_vid=0 with zero behavior change.
+
+Signed-off-by: FerroOS Kernel Team <dev@ferroos.local>
+---
+--- a/include/linux/zte_nppt_offload.h
++++ b/include/linux/zte_nppt_offload.h
+@@ -176,6 +176,9 @@
+ enum zx279133_flow_port zte_nppt_dev_vlan_port(struct zte_nppt *np,
+ 					       struct net_device *dev,
+ 					       u16 vid, u16 *port);
++enum zx279133_flow_port zte_nppt_dev_in_vlan_port_pon_vid(
++	struct zte_nppt *np, struct net_device *dev, u16 vid, u16 *port,
++	u16 *pon_wire_vid, int *pon_rc);
+ enum zx279133_flow_port zte_nppt_dev_vlan_port_pon(struct zte_nppt *np,
+ 						   struct net_device *dev,
+ 						   u16 vid, u8 pcp, u16 *port,
+--- a/drivers/net/ethernet/zte/zx279133-offload-api.c
++++ b/drivers/net/ethernet/zte/zx279133-offload-api.c
+@@ -1159,6 +1159,16 @@
+ }
+ EXPORT_SYMBOL_GPL(zte_nppt_dev_vlan_port);
+ 
++enum zx279133_flow_port zte_nppt_dev_in_vlan_port_pon_vid(
++	struct zte_nppt *np, struct net_device *dev, u16 vid, u16 *port,
++	u16 *pon_wire_vid, int *pon_rc)
++{
++	return zx279133_flow_dev_vlan_port(np ? np->eth : NULL, dev, vid, 0,
++					   false, port, NULL, pon_wire_vid,
++					   pon_rc);
++}
++EXPORT_SYMBOL_GPL(zte_nppt_dev_in_vlan_port_pon_vid);
++
+ enum zx279133_flow_port zte_nppt_dev_vlan_port_pon_vid(struct zte_nppt *np,
+ 						       struct net_device *dev,
+ 						       u16 vid, u8 pcp,
+--- a/drivers/net/ethernet/zte/zx279133-offload.c
++++ b/drivers/net/ethernet/zte/zx279133-offload.c
+@@ -1665,6 +1665,8 @@
+ 	bool out_dsa_vf = false;
+ 	u16 in_dsa_pvid = 0, in_dsa_proto = 0;
+ 	u16 out_dsa_pvid = 0, out_dsa_proto = 0;
++	u16 in_pon_wire_vid = 0;
++	int in_pon_rc = 0;
+ 	u16 igemport;
+ 	int i, ret;
+ 	const u64 supported_keys = BIT_ULL(FLOW_DISSECTOR_KEY_CONTROL) |
+@@ -1749,10 +1751,10 @@
+ 		idev = dev_get_by_index_rcu(dev_net(bind_dev),
+ 					    meta.key->ingress_ifindex);
+ 		spec->ingress_base_ifindex = zx279133_flow_base_ifindex(idev);
+-		*ingress = zte_nppt_dev_vlan_port(offload->np, idev,
+-						  data->vlan.tagged ?
+-						  data->vlan.vid : 0,
+-						  &igemport);
++		*ingress = zte_nppt_dev_in_vlan_port_pon_vid(
++			offload->np, idev,
++			data->vlan.tagged ? data->vlan.vid : 0,
++			&igemport, &in_pon_wire_vid, &in_pon_rc);
+ 		if (!spec->multi_port && !data->vlan.tagged)
+ 			in_dsa_vf = zx279133_dsa_bridge_vlan_info(idev,
+ 								  &in_dsa_pvid,
+@@ -1760,10 +1762,10 @@
+ 		rcu_read_unlock();
+ 	} else {
+ 		spec->ingress_base_ifindex = zx279133_flow_base_ifindex(idev);
+-		*ingress = zte_nppt_dev_vlan_port(offload->np, idev,
+-						  data->vlan.tagged ?
+-						  data->vlan.vid : 0,
+-						  &igemport);
++		*ingress = zte_nppt_dev_in_vlan_port_pon_vid(
++			offload->np, idev,
++			data->vlan.tagged ? data->vlan.vid : 0,
++			&igemport, &in_pon_wire_vid, &in_pon_rc);
+ 		if (!spec->multi_port && !data->vlan.tagged) {
+ 			rcu_read_lock();
+ 			in_dsa_vf = zx279133_dsa_bridge_vlan_info(idev,
+@@ -1773,6 +1775,11 @@
+ 		}
+ 	}
+ 	if (*ingress == ZX279133_FLOW_PORT_NONE) {
++		if (in_pon_rc == -EAGAIN) {
++			NL_SET_ERR_MSG_MOD(f->common.extack,
++					   "PON flow mapping not ready");
++			return -EAGAIN;
++		}
+ 		NL_SET_ERR_MSG_MOD(f->common.extack, "unsupported ingress device");
+ 		return -EOPNOTSUPP;
+ 	}
+@@ -1791,6 +1798,15 @@
+ 		NL_SET_ERR_MSG_MOD(f->common.extack, "unsupported address family");
+ 		return -EOPNOTSUPP;
+ 	}
++	if (*ingress == ZX279133_FLOW_PORT_WAN && in_pon_wire_vid) {
++		if (!zx279133_vlan_enabled(offload->np) ||
++		    !zx279133_wan_vlan_enabled(offload->np) ||
++		    (*ipv6 && !v6_vlan_ok)) {
++			NL_SET_ERR_MSG_MOD(f->common.extack,
++				"NPPT PON OMCI VLAN translation requires active VID keys");
++			return -EOPNOTSUPP;
++		}
++	}
+ 
+ 	flow_rule_match_basic(rule, &basic);
+ 	if ((basic.key->n_proto != htons(*ipv6 ? ETH_P_IPV6 : ETH_P_IP) &&

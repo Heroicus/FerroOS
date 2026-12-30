@@ -510,9 +510,7 @@ pub(super) fn apply_wireless_roaming_tx(
             if plan.wireless_changed {
                 spawn_full_wifi_restart();
             }
-            if Path::new("/etc/init.d/usteer").exists() {
-                spawn_detached("/etc/init.d/usteer", &["reload"]);
-            }
+            crate::wifi_smart::sync_usteer_service(sysroot);
         }
         Ok(())
     };

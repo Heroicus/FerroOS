@@ -13,12 +13,12 @@ case "$G100_VARIANT" in
 	17n3|464m)
 		MIG_DEVICE="zte_g100s-17n3-migrate"
 		MIG_DTB_NAME="zx279133-zte-g100s-17n3-migrate.dtb"
-		DEF_OUT_NAME="FerroOS-G100-17N3-6.1.5-transit.itb"
+		DEF_OUT_NAME="FerroOS-G100-17N3-6.3.0-transit.itb"
 		;;
 	17n6)
 		MIG_DEVICE="zte_g100p-17n6-migrate"
 		MIG_DTB_NAME="zx279133-zte-g100p-17n6-migrate.dtb"
-		DEF_OUT_NAME="FerroOS-G100-17N6-6.1.5-transit.itb"
+		DEF_OUT_NAME="FerroOS-G100-17N6-6.3.0-transit.itb"
 		;;
 	*)
 		echo "Unknown G100_VARIANT=$G100_VARIANT (expected 17n3, 464m or 17n6)" >&2
@@ -167,6 +167,7 @@ for req in \
 	etc/init.d/g100s-boot-confirm \
 	"rom/usr/share/zte-ota/keys/release-current.pub" \
 	etc/board.d/02_network \
+	etc/board.d/05_compat-version \
 	etc/modules.d/29-zte-zx279201 etc/modules-boot.d/29-zte-zx279201 \
 	"lib/modules/${LINUX_VER}/spi-zx279133-ssp.ko" \
 	"lib/modules/${LINUX_VER}/zx279201.ko" \

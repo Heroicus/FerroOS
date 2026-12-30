@@ -41,3 +41,69 @@ pub fn write_text(abs_path: &str, data: &str) -> std::io::Result<()> {
 pub fn path_exists(abs_path: &str) -> bool {
     resolve_path(abs_path).exists()
 }
+
+/// Strictly parse `vid=<u16>` from `/chosen/bootargs` (U-Boot live board VID).
+/// Matches kernel `zx279133-g100-panel.c` and `zx279201.c`: tokens delimited by
+/// NUL, ASCII whitespace, or `;`, exact `vid=<digits>` syntax, last valid wins.
+pub fn parse_bootargs_vid(bytes: &[u8]) -> Option<u16> {
+    let mut last_vid = None;
+    for tok in bytes.split(|&b| matches!(b, 0 | b' ' | b'\t' | b'\r' | b'\n' | b';')) {
+        if tok.is_empty() {
+            continue;
+        }
+        let Ok(s) = std::str::from_utf8(tok) else {
+            continue;
+        };
+        let Some(rest) = s.strip_prefix("vid=") else {
+            continue;
+        };
+        if !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()) {
+            if let Ok(v) = rest.parse::<u16>() {
+                last_vid = Some(v);
+            }
+        }
+    }
+    last_vid
+}
+
+/// Read the live bootloader `vid=<n>` from `/chosen/bootargs` under `sysroot`
+/// (or `ZTE_SYSROOT` / live `/` when `sysroot` is `None`).
+pub fn read_chosen_bootargs_vid(sysroot: Option<&Path>) -> Option<u16> {
+    for abs in [
+        "/proc/device-tree/chosen/bootargs",
+        "/sys/firmware/devicetree/base/chosen/bootargs",
+    ] {
+        let path = match sysroot {
+            Some(root) => root.join(abs.trim_start_matches('/')),
+            None => resolve_path(abs),
+        };
+        if let Ok(bytes) = fs::read(&path) {
+            if let Some(vid) = parse_bootargs_vid(&bytes) {
+                return Some(vid);
+            }
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_bootargs_vid_handles_strict_tokens_and_edge_cases() {
+        assert_eq!(
+            parse_bootargs_vid(b"console=ttyS0,115200 vid=14 patch=9ff70000\0"),
+            Some(14)
+        );
+        assert_eq!(
+            parse_bootargs_vid(b"root=/dev/mtdblock8;vid=10;mem=512M\0"),
+            Some(10)
+        );
+        assert_eq!(parse_bootargs_vid(b"vid=14 vid=10\0"), Some(10));
+        assert_eq!(parse_bootargs_vid(b"vid=10 vid=bad\0"), Some(10));
+        assert_eq!(parse_bootargs_vid(b"myvid=10 xvid=14\0"), None);
+        assert_eq!(parse_bootargs_vid(b"vid=10x vid= vid=-1 vid=99999\0"), None);
+        assert_eq!(parse_bootargs_vid(b""), None);
+    }
+}

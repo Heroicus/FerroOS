@@ -11,13 +11,14 @@ Verifies all four Issue #24 fixes end-to-end:
    + `network.wireless status`) that executes targeted clean `wifi down radio1 ->
    cleanup mesh0 -> wifi up radio1` recovery without full reboot.
 4. `package/network/services/hostapd/patches/807-AP-ignore-probe-req-when-bss-not-started.patch`
-   applies with `--fuzz=0` cleanly on top of the existing `src/ap/beacon.c` patch chain
-   (`600` -> `720` -> `762` -> `806` -> `807`) and suppresses `handle_probe_req`
-   transmissions whenever `!hapd->started || !hapd->beacon_set_done`.
+   suppresses Probe Responses on unstarted BSSs after the full beacon.c patch
+   chain. Set HOSTAPD_ARCHIVE to the pinned mirror tarball if not cached in dl/.
 """
 from __future__ import annotations
 
+import hashlib
 import json
+import os
 import re
 import subprocess
 import tempfile
@@ -447,68 +448,37 @@ console.log(JSON.stringify({
 
     def test_05_hostapd_807_patch_applies_zero_fuzz_and_blocks_probe_storm_in_c(self):
         self.assertTrue(PATCH_807.is_file(), f"missing {PATCH_807}")
-        p600 = HOSTAPD_PATCHES / "600-ubus_support.patch"
         self.assertFalse((HOSTAPD_PATCHES / "806-mld-prefer-5ghz.patch").exists())
+        mk = (HOSTAPD_PATCHES.parent / "Makefile").read_text()
+        pkg = dict(re.findall(r"^PKG_(\w+):=(\S+)$", mk, re.M))
+        name = f"hostapd-{pkg['SOURCE_DATE'].replace('-', '.')}~{pkg['SOURCE_VERSION'][:8]}"
+        archive = Path(os.environ.get("HOSTAPD_ARCHIVE", ROOT / "dl" / f"{name}.tar.zst"))
+        if not archive.is_file() and "HOSTAPD_ARCHIVE" not in os.environ:
+            self.skipTest("set HOSTAPD_ARCHIVE for the offline beacon.c patch replay")
+        self.assertEqual(hashlib.sha256(archive.read_bytes()).hexdigest(), pkg["MIRROR_HASH"])
 
         with tempfile.TemporaryDirectory(prefix="issue24-hostapd-") as tmp:
             t = Path(tmp)
             beacon = t / "src/ap/beacon.c"
-            beacon.parent.mkdir(parents=True)
+            subprocess.run(["tar", "-xf", str(archive.resolve()), "--strip-components=1",
+                            f"{name}/src/ap/beacon.c"], cwd=t, check=True)
 
-            # Probe steering was retired; 807 now follows 600 directly.
-            lines = [f"/* pad {i} */\n" for i in range(1, 1441)]
-            lines.extend([
-                "#ifdef CONFIG_IEEE80211BE\n",
-                "\tint mld_id;\n",
-                "\tu16 links;\n",
-                "#endif /* CONFIG_IEEE80211BE */\n",
-                "\n",
-                "\tif (hapd->iconf->rssi_ignore_probe_request && ssi_signal &&\n",
-                "\t    ssi_signal < hapd->iconf->rssi_ignore_probe_request)\n",
-                "\t\treturn;\n",
-            ])
-            while len(lines) < 1627:
-                lines.append(f"/* pad {len(lines) + 1} */\n")
-            # L1628..1635: anchor for 600 hunk 2
-            lines.extend([
-                "\t}\n",
-                "#endif /* CONFIG_P2P */\n",
-                "\n",
-                "\t/* TODO: verify that supp_rates contains at least one matching rate\n",
-                "\t * with AP configuration */\n",
-                "\n",
-            ])
-            beacon.write_text("".join(lines), encoding="utf-8")
+            # Include both predecessors and later patches that can alter the guard.
+            for patch in sorted(HOSTAPD_PATCHES.glob("*.patch")):
+                for block in re.split(r"(?m)(?=^--- (?:a/|/dev/null))", patch.read_text()):
+                    if not block.startswith("--- a/src/ap/beacon.c\n"):
+                        continue
+                    r = subprocess.run(["patch", "-p1", "-f", "-F", "0"], cwd=t, input=block,
+                                       text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                       env={**os.environ, "LC_ALL": "C"})
+                    self.assertEqual(r.returncode, 0, f"{patch.name}: {r.stdout}")
+                    self.assertNotRegex(r.stdout.lower(), r"offset|fuzz", patch.name)
 
-            # Extract only the src/ap/beacon.c sections from the multi-file 600 patch
-            def extract_beacon_diff(patch_path: Path, out_name: str) -> Path:
-                raw = patch_path.read_text(encoding="utf-8")
-                start = raw.index("--- a/src/ap/beacon.c")
-                rest = raw[start:]
-                next_file = rest.find("\n--- a/", 1)
-                part = rest if next_file < 0 else rest[:next_file] + "\n"
-                out_p = t / out_name
-                out_p.write_text(part, encoding="utf-8")
-                return out_p
-
-            p600_b = extract_beacon_diff(p600, "600_beacon.patch")
-
-            for label, pp in [("600", p600_b), ("807", PATCH_807)]:
-                r = subprocess.run(
-                    ["patch", "-p1", "-f", "-F", "0", "-i", str(pp)],
-                    cwd=t,
-                    capture_output=True,
-                    text=True,
-                )
-                self.assertEqual(r.returncode, 0, f"patch {label} failed: {r.stdout}\n{r.stderr}")
-                self.assertNotRegex((r.stdout + r.stderr).lower(), r"offset|fuzz")
-
-            patched_text = beacon.read_text(encoding="utf-8")
-            self.assertIn("if (!hapd->started || !hapd->beacon_set_done)\n\t\treturn;\n", patched_text)
-
-            # Compile the actual guard, not a copy of its expected behavior.
-            begin = patched_text.index("if (!hapd->started")
-            end = patched_text.index("/* pad", begin)
+            # Compile the actual start and RSSI guards from handle_probe_req().
+            patched_text = beacon.read_text()
+            begin = patched_text.index("if (!hapd->started", patched_text.index("void handle_probe_req("))
+            end = patched_text.index("if (len < IEEE80211_HDRLEN)", begin)
+            self.assertIn("if (!hapd->started || !hapd->beacon_set_done)\n\t\treturn;", patched_text[begin:end])
             c_src = r"""
 #include <stdio.h>
 #include <stdbool.h>

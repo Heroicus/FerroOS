@@ -25,7 +25,7 @@ def signing():
     return runpy.run_path(str(Path(__file__).with_name("ota_signing.py")))
 
 DEFAULT_BASE_URL_TEMPLATE = (
-    "https://github.com/Heroicus/ZWRT-G100S-17N3/releases/download/{tag}"
+    "https://github.com/Heroicus/FerroOS/releases/download/{tag}"
 )
 VALID_CHANNELS = ("stable", "beta")
 
@@ -356,6 +356,9 @@ def validate_signed_channel_fields(channel_name: str, entry: dict) -> None:
     if legacy_22x:
         require(set(entry["boards"]) == {"zte,g100s-17n3", "zte,g100p-17n3-256m"},
                 "Both legacy production boards are required")
+    elif type(seq) is int and seq >= 620:
+        require(set(entry["boards"]) == {"zte,g100s-17n3", "zte,g100p-17n6"},
+                "Both unified production boards are required")
     else:
         require(set(entry["boards"]) == set(layouts), "All three production boards are required")
     for board in entry["boards"]:
@@ -636,7 +639,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--base-url",
         help=(
             "HTTPS base URL prefix for firmware downloads "
-            "(default: https://github.com/Heroicus/ZWRT-G100S-17N3/releases/download/<tag>)."
+            "(default: https://github.com/Heroicus/FerroOS/releases/download/<tag>)."
         ),
     )
     notes_group = parser.add_mutually_exclusive_group()

@@ -320,8 +320,8 @@ Signed-off-by: OpenWrt ZTE Port <dev@openwrt.org>
 +#define ZX_PD_STATUS_ICV_MASK		0xefffU
 +#define ZX_PD_STATUS_ICV_FAIL		0x0102U /* 0x1102 / 0x2102 masked */
 +
-+static unsigned int coal_pkts = 16;
-+static unsigned int coal_ticks = 16;
++static unsigned int coal_pkts = 64;
++static unsigned int coal_ticks = 40000;
 +static unsigned int sec_spin_us = 15;
 +static unsigned int sec_arena_kb = 1024;
 +static bool force_mux_pd0;
@@ -691,9 +691,9 @@ Signed-off-by: OpenWrt ZTE Port <dev@openwrt.org>
 +};
 +
 +module_param_cb(coal_pkts, &zx_coal_pkts_ops, &coal_pkts, 0644);
-+MODULE_PARM_DESC(coal_pkts, "Hardware IRQ coalescing packet threshold (default: 16)");
++MODULE_PARM_DESC(coal_pkts, "Hardware IRQ coalescing packet threshold (default: 64)");
 +module_param_cb(coal_ticks, &zx_coal_ticks_ops, &coal_ticks, 0644);
-+MODULE_PARM_DESC(coal_ticks, "Hardware IRQ coalescing timer ticks (default: 16)");
++MODULE_PARM_DESC(coal_ticks, "Hardware IRQ coalescing timer ticks (default: 40000)");
 +
 +static inline bool zx_alg_is_sm4_ctr(u8 alg)
 +{

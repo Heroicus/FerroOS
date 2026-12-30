@@ -1,0 +1,56 @@
+From: FerroOS Kernel Team <dev@ferroos.local>
+Subject: [PATCH] mfd: zx279201 / hwmon: zx279133-pvt: back off steady-state SFP and PVT polling
+
+Reduce idle SPI workqueue wakeups and thermal conversion hrtimer bursts:
+
+1. In drivers/mfd/zx279201.c (zx201_sfp_poll_work_fn): keep the 250ms fast
+   poll cadence only while SFP presence debouncing is active
+   (sfp_debounce_cnt > 0 or sfp_present_cand != sfp_present) and back off
+   steady-state polling to 1500ms.
+2. In drivers/hwmon/zx279133-pvt.c: raise ZX279133_PVT_POLL_US from 5us
+   to 50us to eliminate 5us usleep_range hrtimer bursts during every
+   one-shot thermal/voltage conversion.
+
+Signed-off-by: FerroOS Kernel Team <dev@ferroos.local>
+---
+--- a/drivers/mfd/zx279201.c
++++ b/drivers/mfd/zx279201.c
+@@ -2435,7 +2435,7 @@
+ 	struct regmap *map = bus->regmap;
+ 	phy_interface_t target_iface;
+ 	bool raw_present, present_changed = false, present_now = false;
+-	bool was_active, want_sfp, need_rearm = false;
++	bool was_active, want_sfp, need_rearm = false, debouncing = false;
+ 	bool target_an = false;
+ 	bool link = false, notify = false, notify_active = false;
+ 	bool wake_rj45 = false, switched_rj45 = false;
+@@ -2461,6 +2461,8 @@
+ 		present_changed = true;
+ 		present_now = bus->sfp_present;
+ 	}
++	debouncing = bus->sfp_debounce_cnt > 0 ||
++		     bus->sfp_present_cand != bus->sfp_present;
+ 
+ 	was_active = bus->sfp_active;
+ 	if (bus->sfp_mode == 1)
+@@ -2680,7 +2682,8 @@
+ 		schedule_work(&bus->rj45_sync_work);
+ 
+ rearm:
+-	schedule_delayed_work(&bus->sfp_poll_work, msecs_to_jiffies(250));
++	schedule_delayed_work(&bus->sfp_poll_work,
++			      msecs_to_jiffies(debouncing ? 250 : 1500));
+ }
+ 
+ static ssize_t sfp_combo_show(struct device *dev,
+--- a/drivers/hwmon/zx279133-pvt.c
++++ b/drivers/hwmon/zx279133-pvt.c
+@@ -38,7 +38,7 @@
+ #define ZX279133_PVT_TEMP_CTRL		0x13
+ #define ZX279133_PVT_VOLT_CTRL		0x33
+ 
+-#define ZX279133_PVT_POLL_US		5
++#define ZX279133_PVT_POLL_US		50
+ #define ZX279133_PVT_TIMEOUT_US		500000
+ 
+ /* ZX279132 PVT channel 1 (0x00600100). */

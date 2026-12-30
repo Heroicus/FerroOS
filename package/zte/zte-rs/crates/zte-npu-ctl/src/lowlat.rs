@@ -3,8 +3,8 @@
 //!
 //! Replaces fragile shell `sleep` hotplug/init subshells with a single procd-managed
 //! Rust daemon that owns:
-//! - ARM64 GICv3-aware hardware IRQ affinity isolation (`CPU0` = PON / NPU / IDM /
-//!   WOE-TX; `CPU1` = MT7993/QCA PCIe Wi-Fi + WOE-RX + BTTL IPsec; 4-core spreads
+//! - ARM64 GICv3-aware hardware IRQ affinity isolation (`CPU0` = PON / ETH / IDM /
+//!   BTTL-SEC IPsec; `CPU1` = MT7993/QCA PCIe Wi-Fi + WOE-TX/RX; 4-core spreads
 //!   WOE-TX -> CPU2 and WOE1/IPsec -> CPU3) plus `mt76-tx*` kthread pinning to CPU1
 //!   and `dnsmasq` nice recovery (never writing multi-bit `0x3` on GICv3, which
 //!   silently pins 100% of IRQs onto CPU0, and never demoting `dnsmasq`);
@@ -62,14 +62,17 @@ pub const AQL_SCAN_INTERVAL_SEC: u32 = 4;
 pub const MIN_GAME_FLOW_PKTS: u64 = 40;
 pub const POLL_TIMEOUT_ACTIVE_MS: i32 = 1_000;
 pub const POLL_TIMEOUT_CANDIDATE_MS: i32 = 2_000;
-pub const POLL_TIMEOUT_IDLE_MLO_MS: i32 = 5_000;
-pub const POLL_TIMEOUT_IDLE_NO_MLO_MS: i32 = 30_000;
+pub const POLL_TIMEOUT_IDLE_MS: i32 = 30_000;
 pub const POLL_TIMEOUT_FALLBACK_MS: i32 = 4_000;
+pub const SCHEDUTIL_UP_RATE_LIMIT_US: u32 = 2_000;
+pub const SCHEDUTIL_DOWN_RATE_LIMIT_US: u32 = 500_000;
+pub const SCHEDUTIL_RATE_LIMIT_US: u32 = 25_000;
 const CANDIDATE_VERIFY_INTERVAL_SEC: u32 = 2;
 const CANDIDATE_MAX_PROBES: u8 = 4;
+const CANDIDATE_COOLDOWN_SEC: u64 = 20;
+const CANDIDATE_COOLDOWN_MAX_ENTRIES: usize = 256;
 const ARP_PROCFS_REFRESH_SEC: u32 = 16;
-const PIN_SWEEP_INTERVAL_SEC: u32 = 30;
-const STATE_FLUSH_INTERVAL_SEC: u32 = 30;
+const PIN_SWEEP_INTERVAL_SEC: u32 = 300;
 const FW4_DEBOUNCE_SEC: u32 = 4;
 const FW4_BRIDGE_RETRY_SEC: u32 = 2;
 const FW4_BRIDGE_RETRY_MAX: u32 = 3;
@@ -131,6 +134,36 @@ pub const IPS_DYING: u32 = 1 << 9;
 const RTMGRP_NEIGH: u32 = 4;
 const RTM_NEWNEIGH: u16 = 28;
 const RTM_DELNEIGH: u16 = 29;
+const NUD_REACHABLE: u16 = 0x02;
+const NUD_FAILED: u16 = 0x20;
+const NUD_PERMANENT: u16 = 0x80;
+
+// Linux classic BPF (cBPF) opcodes & Netlink ancillary extensions (<linux/bpf_common.h>, <linux/filter.h>).
+const BPF_LD: u16 = 0x00;
+const BPF_LDX: u16 = 0x01;
+const BPF_ST: u16 = 0x02;
+const BPF_JMP: u16 = 0x05;
+const BPF_RET: u16 = 0x06;
+const BPF_MISC: u16 = 0x07;
+const BPF_W: u16 = 0x00;
+const BPF_H: u16 = 0x08;
+const BPF_B: u16 = 0x10;
+const BPF_IMM: u16 = 0x00;
+const BPF_ABS: u16 = 0x20;
+const BPF_IND: u16 = 0x40;
+const BPF_MEM: u16 = 0x60;
+const BPF_JA: u16 = 0x00;
+const BPF_JEQ: u16 = 0x10;
+const BPF_JGT: u16 = 0x20;
+const BPF_JGE: u16 = 0x30;
+const BPF_JSET: u16 = 0x40;
+const BPF_K: u16 = 0x00;
+const BPF_TAX: u16 = 0x00;
+const SKF_AD_OFF: i32 = -0x1000;
+const SKF_AD_NLATTR: i32 = 12;
+const SKF_AD_NLATTR_NEST: i32 = 16;
+const SKF_AD_OFF_NLATTR: u32 = (SKF_AD_OFF + SKF_AD_NLATTR) as u32; // 0xffff_f00c
+const SKF_AD_OFF_NLATTR_NEST: u32 = (SKF_AD_OFF + SKF_AD_NLATTR_NEST) as u32; // 0xffff_f010
 
 #[cfg(target_os = "linux")]
 const IN_NONBLOCK: c_int = 0o4000;
@@ -913,24 +946,222 @@ pub fn resolve_vip_ips(sqm_uci: &str, dhcp_leases: &str, arp_text: &str) -> Vec<
     ips
 }
 
+const BACKGROUND_UDP_SINGLE_PORTS: [u16; 13] = [
+    53, 67, 68, 123, 137, 138, 443, 546, 547, 1900, 5349, 5353, 5355,
+];
+const BACKGROUND_UDP_PORT_RANGES: [(u16, u16); 2] = [(3478, 3481), (19302, 19309)];
+
 fn is_background_udp_port(port: u16) -> bool {
-    matches!(
-        port,
-        53 | 67
-            | 68
-            | 123
-            | 137
-            | 138
-            | 443
-            | 546
-            | 547
-            | 1900
-            | 3478..=3481
-            | 5349
-            | 5353
-            | 5355
-            | 19302..=19309
-    )
+    BACKGROUND_UDP_SINGLE_PORTS.contains(&port)
+        || BACKGROUND_UDP_PORT_RANGES
+            .iter()
+            .any(|&(lo, hi)| port >= lo && port <= hi)
+}
+
+#[derive(Clone, Copy)]
+enum BpfFixup {
+    CondTrue(usize, usize),
+    CondFalse(usize, usize),
+    Jump(usize, usize),
+}
+
+struct BpfBuilder {
+    insns: Vec<libc_ffi::sock_filter>,
+    labels: Vec<Option<usize>>,
+    fixups: Vec<BpfFixup>,
+}
+
+impl BpfBuilder {
+    fn new() -> Self {
+        Self {
+            insns: Vec::with_capacity(112),
+            labels: Vec::new(),
+            fixups: Vec::new(),
+        }
+    }
+
+    fn label(&mut self) -> usize {
+        let id = self.labels.len();
+        self.labels.push(None);
+        id
+    }
+
+    fn bind(&mut self, lbl: usize) {
+        self.labels[lbl] = Some(self.insns.len());
+    }
+
+    fn stmt(&mut self, code: u16, k: u32) {
+        self.insns.push(libc_ffi::sock_filter {
+            code,
+            jt: 0,
+            jf: 0,
+            k,
+        });
+    }
+
+    fn jtrue(&mut self, code: u16, k: u32, target_lbl: usize) {
+        let idx = self.insns.len();
+        self.stmt(code, k);
+        self.fixups.push(BpfFixup::CondTrue(idx, target_lbl));
+    }
+
+    fn jfalse(&mut self, code: u16, k: u32, target_lbl: usize) {
+        let idx = self.insns.len();
+        self.stmt(code, k);
+        self.fixups.push(BpfFixup::CondFalse(idx, target_lbl));
+    }
+
+    fn jmp(&mut self, target_lbl: usize) {
+        let idx = self.insns.len();
+        self.stmt(BPF_JMP | BPF_JA, 0);
+        self.fixups.push(BpfFixup::Jump(idx, target_lbl));
+    }
+
+    fn finish(mut self) -> Vec<libc_ffi::sock_filter> {
+        for fixup in self.fixups {
+            match fixup {
+                BpfFixup::CondTrue(idx, lbl) => {
+                    let target = self.labels[lbl].expect("unbound cBPF label");
+                    assert!(target > idx, "cBPF requires forward-only jumps");
+                    let delta = target - (idx + 1);
+                    assert!(delta <= u8::MAX as usize, "cBPF jt offset overflow");
+                    self.insns[idx].jt = delta as u8;
+                }
+                BpfFixup::CondFalse(idx, lbl) => {
+                    let target = self.labels[lbl].expect("unbound cBPF label");
+                    assert!(target > idx, "cBPF requires forward-only jumps");
+                    let delta = target - (idx + 1);
+                    assert!(delta <= u8::MAX as usize, "cBPF jf offset overflow");
+                    self.insns[idx].jf = delta as u8;
+                }
+                BpfFixup::Jump(idx, lbl) => {
+                    let target = self.labels[lbl].expect("unbound cBPF label");
+                    assert!(target > idx, "cBPF requires forward-only jumps");
+                    self.insns[idx].k = (target - (idx + 1)) as u32;
+                }
+            }
+        }
+        self.insns
+    }
+}
+
+fn emit_drop_background_udp_port(b: &mut BpfBuilder, drop_lbl: usize) {
+    for &port in &BACKGROUND_UDP_SINGLE_PORTS {
+        b.jtrue(BPF_JMP | BPF_JEQ | BPF_K, port as u32, drop_lbl);
+    }
+    for &(lo, hi) in &BACKGROUND_UDP_PORT_RANGES {
+        let next = b.label();
+        b.jfalse(BPF_JMP | BPF_JGE | BPF_K, lo as u32, next);
+        b.jfalse(BPF_JMP | BPF_JGT | BPF_K, hi as u32, drop_lbl);
+        b.bind(next);
+    }
+}
+
+/// Build a kernel-space classic BPF (`SO_ATTACH_FILTER`) program for `NETLINK_NETFILTER`
+/// conntrack multicast sockets that drops non-UDP (TCP/ICMP/ICMPv6), background UDP ports
+/// (identical to `is_background_udp_port`), and unreplied/dying `CT_NEW/UPDATE` messages
+/// in-kernel while preserving `NLMSG_OVERRUN` and `CTA_ID`-only `CT_DELETE` events.
+pub fn build_ctnetlink_udp_bpf() -> Vec<libc_ffi::sock_filter> {
+    let mut b = BpfBuilder::new();
+    let check_overrun = b.label();
+    let check_family = b.label();
+    let lookup_tuple = b.label();
+    let no_tuple_orig = b.label();
+    let check_src_port = b.label();
+    let check_status = b.label();
+    let accept = b.label();
+    let drop_lbl = b.label();
+
+    // 1. Endian-safe nlmsg_type byte checks (aarch64/x86_64 LE u16 at bytes 4..5):
+    //    - buf[5] == 0 && buf[4] == 4 => NLMSG_OVERRUN -> ACCEPT (0xFFFF)
+    //    - buf[5] == 1 (NFNL_SUBSYS_CTNETLINK) && buf[4] in {0 (NEW), 2 (DELETE)}
+    b.stmt(BPF_LD | BPF_B | BPF_ABS, 5);
+    b.jtrue(BPF_JMP | BPF_JEQ | BPF_K, 0, check_overrun);
+    b.jfalse(BPF_JMP | BPF_JEQ | BPF_K, NFNL_SUBSYS_CTNETLINK as u32, drop_lbl);
+    b.stmt(BPF_LD | BPF_B | BPF_ABS, 4);
+    b.jtrue(BPF_JMP | BPF_JEQ | BPF_K, IPCTNL_MSG_CT_NEW as u32, check_family);
+    b.jtrue(BPF_JMP | BPF_JEQ | BPF_K, IPCTNL_MSG_CT_DELETE as u32, check_family);
+    b.jmp(drop_lbl);
+
+    b.bind(check_overrun);
+    b.stmt(BPF_LD | BPF_B | BPF_ABS, 4);
+    b.jtrue(BPF_JMP | BPF_JEQ | BPF_K, NLMSG_OVERRUN as u32, accept);
+    b.jmp(drop_lbl);
+
+    // 2. Require nfgenmsg.nfgen_family (offset 16) in {AF_INET (2), AF_INET6 (10)}.
+    b.bind(check_family);
+    b.stmt(BPF_LD | BPF_B | BPF_ABS, 16);
+    b.jtrue(BPF_JMP | BPF_JEQ | BPF_K, AF_INET_U8 as u32, lookup_tuple);
+    b.jtrue(BPF_JMP | BPF_JEQ | BPF_K, AF_INET6_U8 as u32, lookup_tuple);
+    b.jmp(drop_lbl);
+
+    // 3. Locate CTA_TUPLE_ORIG (1) -> CTA_TUPLE_PROTO (2) -> CTA_PROTO_NUM (1) == UDP (17).
+    //    Linux net/core/filter.c ABI: SKF_AD_NLATTR / SKF_AD_NLATTR_NEST take
+    //    A = byte offset into skb->data, X = target nla_type, returning attr offset in A.
+    b.bind(lookup_tuple);
+    b.stmt(BPF_LD | BPF_W | BPF_IMM, 20);
+    b.stmt(BPF_LDX | BPF_W | BPF_IMM, CTA_TUPLE_ORIG as u32);
+    b.stmt(BPF_LD | BPF_W | BPF_ABS, SKF_AD_OFF_NLATTR);
+    b.jtrue(BPF_JMP | BPF_JEQ | BPF_K, 0, no_tuple_orig);
+
+    // A = offset of CTA_TUPLE_ORIG; find nested CTA_TUPLE_PROTO (2) and cache in M[0].
+    b.stmt(BPF_LDX | BPF_W | BPF_IMM, CTA_TUPLE_PROTO as u32);
+    b.stmt(BPF_LD | BPF_W | BPF_ABS, SKF_AD_OFF_NLATTR_NEST);
+    b.jtrue(BPF_JMP | BPF_JEQ | BPF_K, 0, drop_lbl);
+    b.stmt(BPF_ST, 0);
+
+    // A = offset of CTA_TUPLE_PROTO; find nested CTA_PROTO_NUM (1) and require IPPROTO_UDP (17).
+    b.stmt(BPF_LDX | BPF_W | BPF_IMM, CTA_PROTO_NUM as u32);
+    b.stmt(BPF_LD | BPF_W | BPF_ABS, SKF_AD_OFF_NLATTR_NEST);
+    b.jtrue(BPF_JMP | BPF_JEQ | BPF_K, 0, drop_lbl);
+    b.stmt(BPF_MISC | BPF_TAX, 0);
+    b.stmt(BPF_LD | BPF_B | BPF_IND, 4);
+    b.jfalse(BPF_JMP | BPF_JEQ | BPF_K, IPPROTO_UDP_U8 as u32, drop_lbl);
+
+    // 4. Filter background UDP destination and source ports in-kernel.
+    b.stmt(BPF_LD | BPF_W | BPF_MEM, 0);
+    b.stmt(BPF_LDX | BPF_W | BPF_IMM, CTA_PROTO_DST_PORT as u32);
+    b.stmt(BPF_LD | BPF_W | BPF_ABS, SKF_AD_OFF_NLATTR_NEST);
+    b.jtrue(BPF_JMP | BPF_JEQ | BPF_K, 0, check_src_port);
+    b.stmt(BPF_MISC | BPF_TAX, 0);
+    b.stmt(BPF_LD | BPF_H | BPF_IND, 4);
+    emit_drop_background_udp_port(&mut b, drop_lbl);
+
+    b.bind(check_src_port);
+    b.stmt(BPF_LD | BPF_W | BPF_MEM, 0);
+    b.stmt(BPF_LDX | BPF_W | BPF_IMM, CTA_PROTO_SRC_PORT as u32);
+    b.stmt(BPF_LD | BPF_W | BPF_ABS, SKF_AD_OFF_NLATTR_NEST);
+    b.jtrue(BPF_JMP | BPF_JEQ | BPF_K, 0, check_status);
+    b.stmt(BPF_MISC | BPF_TAX, 0);
+    b.stmt(BPF_LD | BPF_H | BPF_IND, 4);
+    emit_drop_background_udp_port(&mut b, drop_lbl);
+
+    // 5. On CT_NEW/UPDATE (buf[4] == 0), require IPS_SEEN_REPLY && !IPS_DYING when CTA_STATUS present.
+    b.bind(check_status);
+    b.stmt(BPF_LD | BPF_B | BPF_ABS, 4);
+    b.jfalse(BPF_JMP | BPF_JEQ | BPF_K, IPCTNL_MSG_CT_NEW as u32, accept);
+    b.stmt(BPF_LD | BPF_W | BPF_IMM, 20);
+    b.stmt(BPF_LDX | BPF_W | BPF_IMM, CTA_STATUS as u32);
+    b.stmt(BPF_LD | BPF_W | BPF_ABS, SKF_AD_OFF_NLATTR);
+    b.jtrue(BPF_JMP | BPF_JEQ | BPF_K, 0, accept);
+    b.stmt(BPF_MISC | BPF_TAX, 0);
+    b.stmt(BPF_LD | BPF_W | BPF_IND, 4);
+    b.jfalse(BPF_JMP | BPF_JSET | BPF_K, IPS_SEEN_REPLY, drop_lbl);
+    b.jtrue(BPF_JMP | BPF_JSET | BPF_K, IPS_DYING, drop_lbl);
+    b.jmp(accept);
+
+    // CTA_TUPLE_ORIG missing: accept ONLY CT_DELETE (carrying CTA_ID); drop CT_NEW.
+    b.bind(no_tuple_orig);
+    b.stmt(BPF_LD | BPF_B | BPF_ABS, 4);
+    b.jfalse(BPF_JMP | BPF_JEQ | BPF_K, IPCTNL_MSG_CT_DELETE as u32, drop_lbl);
+
+    b.bind(accept);
+    b.stmt(BPF_RET | BPF_K, 0xFFFF);
+
+    b.bind(drop_lbl);
+    b.stmt(BPF_RET | BPF_K, 0);
+
+    b.finish()
 }
 
 fn is_sqm_interactive_mark(mark: u32) -> bool {
@@ -1376,7 +1607,9 @@ pub fn parse_ctnetlink_datagram(buf: &[u8]) -> CtDatagramResult {
     res
 }
 
-/// Inspect a `NETLINK_ROUTE` datagram for `RTM_NEWNEIGH` / `RTM_DELNEIGH` / `NLMSG_OVERRUN`.
+/// Inspect a `NETLINK_ROUTE` datagram for actionable IPv4 neighbor changes
+/// (`RTM_NEWNEIGH` / `RTM_DELNEIGH` with `AF_INET` and `NUD_REACHABLE | NUD_FAILED | NUD_PERMANENT`)
+/// or `NLMSG_OVERRUN`, ignoring IPv6 NDP and `STALE`/`DELAY`/`PROBE` churn.
 pub fn parse_rtnetlink_neigh_datagram(buf: &[u8]) -> bool {
     let mut off = 0usize;
     while off + 16 <= buf.len() {
@@ -1386,8 +1619,17 @@ pub fn parse_rtnetlink_neigh_datagram(buf: &[u8]) -> bool {
         if nlmsg_len < 16 || off + nlmsg_len > buf.len() {
             break;
         }
-        if matches!(nlmsg_type, RTM_NEWNEIGH | RTM_DELNEIGH | NLMSG_OVERRUN) {
+        if nlmsg_type == NLMSG_OVERRUN {
             return true;
+        }
+        if matches!(nlmsg_type, RTM_NEWNEIGH | RTM_DELNEIGH) && nlmsg_len >= 28 {
+            let family = buf[off + 16];
+            let ndm_state = u16::from_ne_bytes([buf[off + 24], buf[off + 25]]);
+            if family == AF_INET_U8
+                && (ndm_state & (NUD_REACHABLE | NUD_FAILED | NUD_PERMANENT)) != 0
+            {
+                return true;
+            }
         }
         let step = nl_align(nlmsg_len);
         off = match off.checked_add(step) {
@@ -1431,16 +1673,23 @@ pub fn parse_inotify_buffer(buf: &[u8]) -> Vec<InotifyRawEvent> {
     out
 }
 
+fn monotonic_sec() -> u64 {
+    libc_ffi::monotonic_ms() / 1000
+}
+
 /// Event-driven active interactive/game UDP flow set.
 ///
 /// Keyed by canonical original 4-tuple (`UdpFlowTuple`) so flows seeded from an initial
 /// `/proc/net/nf_conntrack` snapshot match subsequent `IPCTNL_MSG_CT_NEW/DELETE` Netlink
 /// messages 1:1 without leaking stale entries, while maintaining a bounded `cta_id` index
-/// (`id_index.len() <= active.len()`) for `DELETE` messages carrying only `CTA_ID`.
+/// (`id_index.len() <= active.len()`) for `DELETE` messages carrying only `CTA_ID`, and a
+/// bounded negative cooldown map (`<= 256` entries) preventing repeat low-pps `CT_UPDATE`s
+/// from re-arming `/proc/net/nf_conntrack` scans.
 #[derive(Clone, Debug, Default)]
 pub struct GameFlowTracker {
     active: HashSet<FlowKey>,
     candidates: HashMap<UdpFlowTuple, u8>,
+    candidate_cooldown: HashMap<UdpFlowTuple, u64>,
     id_index: HashMap<u32, FlowKey>,
 }
 
@@ -1448,6 +1697,7 @@ impl GameFlowTracker {
     pub fn clear(&mut self) {
         self.active.clear();
         self.candidates.clear();
+        self.candidate_cooldown.clear();
         self.id_index.clear();
     }
 
@@ -1457,6 +1707,37 @@ impl GameFlowTracker {
 
     pub fn has_pending_candidates(&self) -> bool {
         !self.candidates.is_empty()
+    }
+
+    fn record_candidate_cooldown(&mut self, tuple: UdpFlowTuple, now_sec: u64) {
+        let until = now_sec.saturating_add(CANDIDATE_COOLDOWN_SEC);
+        if self.candidate_cooldown.len() >= CANDIDATE_COOLDOWN_MAX_ENTRIES
+            && !self.candidate_cooldown.contains_key(&tuple)
+        {
+            self.candidate_cooldown.retain(|_, exp| *exp > now_sec);
+            if self.candidate_cooldown.len() >= CANDIDATE_COOLDOWN_MAX_ENTRIES {
+                if let Some(oldest) = self
+                    .candidate_cooldown
+                    .iter()
+                    .min_by_key(|(_, &exp)| exp)
+                    .map(|(&k, _)| k)
+                {
+                    self.candidate_cooldown.remove(&oldest);
+                }
+            }
+        }
+        self.candidate_cooldown.insert(tuple, until);
+    }
+
+    fn in_candidate_cooldown(&mut self, tuple: &UdpFlowTuple, now_sec: u64) -> bool {
+        match self.candidate_cooldown.get(tuple).copied() {
+            Some(until) if now_sec < until => true,
+            Some(_) => {
+                self.candidate_cooldown.remove(tuple);
+                false
+            }
+            None => false,
+        }
     }
 
     pub fn resync_from_proc_conntrack(&mut self, conntrack_text: &str, vip_ips: &HashSet<FlowIp>) {
@@ -1474,11 +1755,21 @@ impl GameFlowTracker {
     /// Verify pending candidate flows (whose Netlink `NEW`/`UPDATE` events lacked packet counters
     /// or had `< MIN_GAME_FLOW_PKTS` packets) against `/proc/net/nf_conntrack`.
     /// Promotes sustained bidirectional flows (`orig_pkts >= 40 && repl_pkts >= 40`) into `active`
-    /// and ages out short 1-2 packet probes so idle polling returns to zero.
+    /// and ages out short 1-2 packet probes into a bounded negative cooldown so idle polling
+    /// returns to zero.
     pub fn verify_candidates_from_proc_conntrack(
         &mut self,
         conntrack_text: &str,
         vip_ips: &HashSet<FlowIp>,
+    ) -> bool {
+        self.verify_candidates_from_proc_conntrack_at(conntrack_text, vip_ips, monotonic_sec())
+    }
+
+    pub fn verify_candidates_from_proc_conntrack_at(
+        &mut self,
+        conntrack_text: &str,
+        vip_ips: &HashSet<FlowIp>,
+        now_sec: u64,
     ) -> bool {
         if self.candidates.is_empty() {
             return false;
@@ -1497,6 +1788,7 @@ impl GameFlowTracker {
         }
 
         let mut evicted_keys: Vec<FlowKey> = Vec::new();
+        let mut cooled_tuples: Vec<UdpFlowTuple> = Vec::new();
         self.candidates.retain(|tuple, rem_probes| {
             let Some(&(mark_val, orig_pkts, repl_pkts)) = observed.get(tuple) else {
                 evicted_keys.push(FlowKey::Tuple(*tuple));
@@ -1513,12 +1805,16 @@ impl GameFlowTracker {
             *rem_probes = rem_probes.saturating_sub(1);
             if *rem_probes == 0 {
                 evicted_keys.push(FlowKey::Tuple(*tuple));
+                cooled_tuples.push(*tuple);
                 false
             } else {
                 true
             }
         });
 
+        for tuple in cooled_tuples {
+            self.record_candidate_cooldown(tuple, now_sec);
+        }
         if !evicted_keys.is_empty() {
             self.id_index
                 .retain(|_, k| self.active.contains(k) || !evicted_keys.contains(k));
@@ -1528,6 +1824,15 @@ impl GameFlowTracker {
 
     /// Apply a decoded `NETLINK_NETFILTER` UDP event and return `true` if `active_count` changed.
     pub fn apply_event(&mut self, ev: CtUdpEvent, vip_ips: &HashSet<FlowIp>) -> bool {
+        self.apply_event_at(ev, vip_ips, monotonic_sec())
+    }
+
+    pub fn apply_event_at(
+        &mut self,
+        ev: CtUdpEvent,
+        vip_ips: &HashSet<FlowIp>,
+        now_sec: u64,
+    ) -> bool {
         let before = self.active.len();
         match ev.kind {
             CtEventKind::Delete => {
@@ -1535,6 +1840,7 @@ impl GameFlowTracker {
                     let key = FlowKey::Tuple(tuple);
                     self.active.remove(&key);
                     self.candidates.remove(&tuple);
+                    self.candidate_cooldown.remove(&tuple);
                     if let Some(id) = ev.cta_id {
                         self.id_index.remove(&id);
                     }
@@ -1543,6 +1849,7 @@ impl GameFlowTracker {
                         self.active.remove(&key);
                         if let FlowKey::Tuple(t) = key {
                             self.candidates.remove(&t);
+                            self.candidate_cooldown.remove(&t);
                         }
                     }
                     self.active.remove(&FlowKey::Id(id));
@@ -1567,6 +1874,7 @@ impl GameFlowTracker {
                                 && repl_pkts >= MIN_GAME_FLOW_PKTS =>
                         {
                             self.candidates.remove(&tuple);
+                            self.candidate_cooldown.remove(&tuple);
                             self.active.insert(key);
                             if let Some(id) = ev.cta_id {
                                 self.id_index.insert(id, key);
@@ -1574,16 +1882,24 @@ impl GameFlowTracker {
                         }
                         Some(_) => {
                             self.active.remove(&key);
-                            self.candidates.insert(tuple, CANDIDATE_MAX_PROBES);
-                            if let Some(id) = ev.cta_id {
-                                self.id_index.insert(id, key);
+                            if !self.in_candidate_cooldown(&tuple, now_sec) {
+                                self.candidates.entry(tuple).or_insert(CANDIDATE_MAX_PROBES);
+                                if let Some(id) = ev.cta_id {
+                                    self.id_index.insert(id, key);
+                                }
+                            } else if let Some(id) = ev.cta_id {
+                                self.id_index.remove(&id);
                             }
                         }
                         None => {
                             if !self.active.contains(&key) {
-                                self.candidates.insert(tuple, CANDIDATE_MAX_PROBES);
-                            }
-                            if let Some(id) = ev.cta_id {
+                                if !self.in_candidate_cooldown(&tuple, now_sec) {
+                                    self.candidates.entry(tuple).or_insert(CANDIDATE_MAX_PROBES);
+                                    if let Some(id) = ev.cta_id {
+                                        self.id_index.insert(id, key);
+                                    }
+                                }
+                            } else if let Some(id) = ev.cta_id {
                                 self.id_index.insert(id, key);
                             }
                         }
@@ -1608,7 +1924,7 @@ pub fn compute_poll_timeout_ms(
     active_game_flows: u32,
     fw4_debounce_countdown: u32,
     post_fw4_repin_countdown: u32,
-    mlo_configured: bool,
+    _mlo_configured: bool,
     ct_netlink_active: bool,
 ) -> i32 {
     if fsm.is_transitioning(mode, active_game_flows)
@@ -1620,11 +1936,7 @@ pub fn compute_poll_timeout_ms(
     if mode == AqlMode::Auto && !ct_netlink_active {
         return POLL_TIMEOUT_FALLBACK_MS;
     }
-    if mlo_configured {
-        POLL_TIMEOUT_IDLE_MLO_MS
-    } else {
-        POLL_TIMEOUT_IDLE_NO_MLO_MS
-    }
+    POLL_TIMEOUT_IDLE_MS
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -1657,6 +1969,7 @@ pub fn classify_inotify_events(
             changes.sqm_changed = true;
             changes.leases_changed = true;
             changes.wireless_changed = true;
+            changes.stopped_created = true;
             changes.rearm_leases = true;
             continue;
         }
@@ -1718,8 +2031,28 @@ fn set_netlink_rcvbuf(fd: c_int, bytes: c_int) {
 }
 
 #[cfg(target_os = "linux")]
+fn attach_ctnetlink_udp_bpf(fd: c_int) {
+    let prog = build_ctnetlink_udp_bpf();
+    let fprog = libc_ffi::sock_fprog {
+        len: prog.len() as u16,
+        filter: prog.as_ptr(),
+    };
+    unsafe {
+        // Non-fatal fallback: userspace parser still filters identically if kernel declines.
+        let _ = libc_ffi::setsockopt(
+            fd,
+            libc_ffi::SOL_SOCKET,
+            libc_ffi::SO_ATTACH_FILTER,
+            &fprog as *const libc_ffi::sock_fprog as *const c_void,
+            std::mem::size_of::<libc_ffi::sock_fprog>() as libc_ffi::socklen_t,
+        );
+    }
+}
+
+#[cfg(target_os = "linux")]
 struct ConntrackNetlink {
     fd: libc_ffi::OwnedFd,
+    buf: Vec<u8>,
 }
 
 #[cfg(target_os = "linux")]
@@ -1737,6 +2070,7 @@ impl ConntrackNetlink {
         }
         let owned = libc_ffi::OwnedFd(fd);
         set_netlink_rcvbuf(owned.raw(), CT_NETLINK_RCVBUF_BYTES);
+        attach_ctnetlink_udp_bpf(owned.raw());
         let addr = SockAddrNl {
             nl_family: libc_ffi::AF_NETLINK as u16,
             nl_pad: 0,
@@ -1753,7 +2087,10 @@ impl ConntrackNetlink {
         if rc != 0 {
             return None;
         }
-        Some(Self { fd: owned })
+        Some(Self {
+            fd: owned,
+            buf: vec![0u8; 16384],
+        })
     }
 
     fn raw_fd(&self) -> c_int {
@@ -1762,23 +2099,23 @@ impl ConntrackNetlink {
 
     /// Drain all queued conntrack Netlink datagrams; returns `true` if `ENOBUFS` or
     /// `NLMSG_OVERRUN` requires a one-shot `/proc/net/nf_conntrack` resync.
-    fn drain(&self, tracker: &mut GameFlowTracker, vip_ips: &HashSet<FlowIp>) -> bool {
-        let mut buf = [0u8; 16384];
+    fn drain(&mut self, tracker: &mut GameFlowTracker, vip_ips: &HashSet<FlowIp>) -> bool {
+        let fd = self.fd.raw();
         let mut need_resync = false;
         let mut enobufs_count = 0u32;
         loop {
             let n = unsafe {
                 libc_ffi::recvfrom(
-                    self.fd.raw(),
-                    buf.as_mut_ptr() as *mut c_void,
-                    buf.len(),
+                    fd,
+                    self.buf.as_mut_ptr() as *mut c_void,
+                    self.buf.len(),
                     0,
                     std::ptr::null_mut(),
                     std::ptr::null_mut(),
                 )
             };
             if n > 0 {
-                let parsed = parse_ctnetlink_datagram(&buf[..n as usize]);
+                let parsed = parse_ctnetlink_datagram(&self.buf[..n as usize]);
                 if parsed.overrun {
                     need_resync = true;
                 }
@@ -1823,7 +2160,7 @@ impl ConntrackNetlink {
         -1
     }
 
-    fn drain(&self, _tracker: &mut GameFlowTracker, _vip_ips: &HashSet<FlowIp>) -> bool {
+    fn drain(&mut self, _tracker: &mut GameFlowTracker, _vip_ips: &HashSet<FlowIp>) -> bool {
         false
     }
 }
@@ -1831,6 +2168,7 @@ impl ConntrackNetlink {
 #[cfg(target_os = "linux")]
 struct NeighNetlink {
     fd: libc_ffi::OwnedFd,
+    buf: Vec<u8>,
 }
 
 #[cfg(target_os = "linux")]
@@ -1864,30 +2202,33 @@ impl NeighNetlink {
         if rc != 0 {
             return None;
         }
-        Some(Self { fd: owned })
+        Some(Self {
+            fd: owned,
+            buf: vec![0u8; 4096],
+        })
     }
 
     fn raw_fd(&self) -> c_int {
         self.fd.raw()
     }
 
-    fn drain(&self) -> bool {
-        let mut buf = [0u8; 4096];
+    fn drain(&mut self) -> bool {
+        let fd = self.fd.raw();
         let mut changed = false;
         let mut enobufs_count = 0u32;
         loop {
             let n = unsafe {
                 libc_ffi::recvfrom(
-                    self.fd.raw(),
-                    buf.as_mut_ptr() as *mut c_void,
-                    buf.len(),
+                    fd,
+                    self.buf.as_mut_ptr() as *mut c_void,
+                    self.buf.len(),
                     0,
                     std::ptr::null_mut(),
                     std::ptr::null_mut(),
                 )
             };
             if n > 0 {
-                if parse_rtnetlink_neigh_datagram(&buf[..n as usize]) {
+                if parse_rtnetlink_neigh_datagram(&self.buf[..n as usize]) {
                     changed = true;
                 }
                 continue;
@@ -1928,7 +2269,7 @@ impl NeighNetlink {
         -1
     }
 
-    fn drain(&self) -> bool {
+    fn drain(&mut self) -> bool {
         false
     }
 }
@@ -1939,6 +2280,7 @@ struct InotifyWatcher {
     wd_leases_dir: c_int,
     wd_leases_file: c_int,
     wd_etc_dir: c_int,
+    watches_stopped: bool,
     leases_path: PathBuf,
     leases_name: String,
     sqm_name: String,
@@ -1963,6 +2305,7 @@ impl InotifyWatcher {
         let owned = libc_ffi::OwnedFd(fd);
         let leases_dir = paths.dhcp_leases_path.parent().unwrap_or_else(|| Path::new("/tmp"));
         let etc_dir = paths.sqm_uci_path.parent().unwrap_or_else(|| Path::new("/etc/config"));
+        let stopped_dir = paths.stopped_path.parent().unwrap_or_else(|| Path::new("/tmp"));
 
         let dir_mask = IN_CLOSE_WRITE | IN_MOVED_TO | IN_CREATE | IN_DELETE;
         let etc_mask = dir_mask | IN_MODIFY;
@@ -1979,6 +2322,7 @@ impl InotifyWatcher {
             &paths.dhcp_leases_path,
             IN_MODIFY | IN_CLOSE_WRITE | IN_DELETE_SELF | IN_MOVE_SELF,
         );
+        let watches_stopped = wd_leases_dir >= 0 && stopped_dir == leases_dir;
 
         let fname = |p: &Path, fallback: &str| -> String {
             p.file_name()
@@ -1992,6 +2336,7 @@ impl InotifyWatcher {
             wd_leases_dir,
             wd_leases_file,
             wd_etc_dir,
+            watches_stopped,
             leases_path: paths.dhcp_leases_path.clone(),
             leases_name: fname(&paths.dhcp_leases_path, "dhcp.leases"),
             sqm_name: fname(&paths.sqm_uci_path, "sqm-npu"),
@@ -2002,6 +2347,10 @@ impl InotifyWatcher {
 
     fn raw_fd(&self) -> c_int {
         self.fd.raw()
+    }
+
+    fn watches_stopped(&self) -> bool {
+        self.watches_stopped
     }
 
     fn rearm_leases_file_watch(&mut self) {
@@ -2073,6 +2422,10 @@ impl InotifyWatcher {
 
     fn raw_fd(&self) -> c_int {
         -1
+    }
+
+    fn watches_stopped(&self) -> bool {
+        false
     }
 
     fn drain(&mut self) -> InotifyChanges {
@@ -2148,9 +2501,10 @@ pub fn apply_aql_profile(aql_root: &Path, profile: AqlProfile) -> u32 {
 ///
 /// IMPORTANT: Linux ARM64 GICv3 (`gic_set_affinity`) picks a single target CPU via
 /// `cpumask_any_and()`, so multi-bit masks like `0x3` silently pin 100% of interrupts
-/// onto CPU0! Always assign explicit single-CPU bitmasks to split NPU/PON/IDM/WOE-TX
-/// (CPU0; CPU2 for WOE-TX on 4+ cores) away from PCIe Wi-Fi (`mt7996e`/`ath12k`),
-/// WOE-RX, and BTTL IPsec (`zx279133-ipsec*`) (CPU1; CPU3 for WOE1/IPsec on 4+ cores).
+/// onto CPU0! Always assign explicit single-CPU bitmasks to split PON/ETH/IDM/BTTL-SEC
+/// (CPU0; CPU2 for WOE-TX and CPU3 for IPsec on 4+ cores) away from PCIe Wi-Fi
+/// (`mt7996e`/`ath12k`) and WOE-TX/RX (CPU1 on dual-core) so CPU0 owns PON/ETH/IDM/IPsec
+/// and CPU1 owns 100% of Wi-Fi/WOE on dual-core G100S/P.
 pub fn plan_irq_affinities(interrupts_text: &str, ncpu: i32) -> Vec<(u32, u32)> {
     if ncpu < 2 {
         return Vec::new();
@@ -2182,8 +2536,10 @@ pub fn plan_irq_affinities(interrupts_text: &str, ncpu: i32) -> Vec<(u32, u32)> 
             || line.contains("zx-woe-rx")
         {
             Some(2u32)
-        } else if line.contains("zx-woe1") || line.contains("zx279133-ipsec") {
+        } else if line.contains("zx-woe1") {
             Some(if ncpu >= 4 { 8 } else { 2 })
+        } else if line.contains("zx279133-ipsec") {
+            Some(if ncpu >= 4 { 8 } else { 1 })
         } else {
             None
         };
@@ -2389,13 +2745,86 @@ pub fn recover_dnsmasq_nice_and_affinity(proc_root: &Path, ops: &dyn ProcessCont
     }
 }
 
-/// Apply GICv3-aware IRQ separation (`CPU0` NPU/PON/WOE-TX vs `CPU1` PCIe Wi-Fi/WOE-RX/IPsec),
+fn write_sysfs_u32_if_changed(path: &Path, val: u32) -> bool {
+    if !path.exists() {
+        return false;
+    }
+    let target = val.to_string();
+    let cur = fs::read_to_string(path).unwrap_or_default();
+    cur.trim() != target && fs::write(path, format!("{target}\n")).is_ok()
+}
+
+fn tune_schedutil_dir(su_dir: &Path) -> u32 {
+    let up_path = su_dir.join("up_rate_limit_us");
+    let down_path = su_dir.join("down_rate_limit_us");
+    let mut wrote = 0u32;
+    if up_path.exists() || down_path.exists() {
+        if write_sysfs_u32_if_changed(&up_path, SCHEDUTIL_UP_RATE_LIMIT_US) {
+            wrote += 1;
+        }
+        if write_sysfs_u32_if_changed(&down_path, SCHEDUTIL_DOWN_RATE_LIMIT_US) {
+            wrote += 1;
+        }
+    } else if write_sysfs_u32_if_changed(&su_dir.join("rate_limit_us"), SCHEDUTIL_RATE_LIMIT_US) {
+        wrote += 1;
+    }
+    wrote
+}
+
+/// When the `schedutil` governor is active, configure asymmetric smooth rate limits
+/// (`up_rate_limit_us = 2000`, `down_rate_limit_us = 500000`) when available, falling back
+/// to legacy `rate_limit_us = 25000` only if asymmetric sysfs knobs are absent.
+pub fn tune_schedutil_rate_limit(cpu_root: &Path) -> u32 {
+    let mut wrote = 0u32;
+    let mut any_schedutil = false;
+
+    let cpufreq_dir = cpu_root.join("cpufreq");
+    if let Ok(rd) = fs::read_dir(&cpufreq_dir) {
+        let mut policies: Vec<PathBuf> = rd
+            .flatten()
+            .filter_map(|e| {
+                let name = e.file_name();
+                name.to_string_lossy()
+                    .starts_with("policy")
+                    .then(|| e.path())
+            })
+            .collect();
+        policies.sort();
+        for pol in policies {
+            let is_schedutil = fs::read_to_string(pol.join("scaling_governor"))
+                .ok()
+                .is_some_and(|g| g.trim() == "schedutil");
+            if !is_schedutil {
+                continue;
+            }
+            any_schedutil = true;
+            wrote += tune_schedutil_dir(&pol.join("schedutil"));
+        }
+    }
+
+    if !any_schedutil {
+        any_schedutil = fs::read_to_string(cpu_root.join("cpu0/cpufreq/scaling_governor"))
+            .ok()
+            .is_some_and(|g| g.trim() == "schedutil");
+    }
+
+    if any_schedutil {
+        wrote += tune_schedutil_dir(&cpufreq_dir.join("schedutil"));
+    }
+
+    wrote
+}
+
+/// Apply GICv3-aware IRQ separation (`CPU0` PON/ETH/IDM/BTTL-SEC vs `CPU1` PCIe Wi-Fi/WOE-TX/RX),
 /// co-locate `mt76-tx*` kthreads on CPU1, keep `CONTROL_PLANE_COMMS` unpinned (`nice 0`), and
 /// recover `dnsmasq` `nice > 0 -> 0`.
 pub fn apply_isolation(paths: &LowlatPaths, ops: &dyn ProcessControl) -> (bool, bool) {
     let ncpu = ops.num_cpus_online();
     let (_, irq_ok) = apply_irq_affinities(&paths.proc_root, &paths.pci_root, ncpu);
     recover_dnsmasq_nice_and_affinity(&paths.proc_root, ops);
+    if paths.proc_root == Path::new(DEFAULT_PROC_ROOT) || sysfs::sysroot().is_some() {
+        let _ = tune_schedutil_rate_limit(&sysfs::resolve_path("/sys/devices/system/cpu"));
+    }
     let mut cpu_ok = false;
     if ncpu >= 2 {
         cpu_ok = pin_threads_in_process(
@@ -2439,41 +2868,6 @@ pub fn restore_defaults(paths: &LowlatPaths, ops: &dyn ProcessControl) {
         false,
         ops,
     );
-}
-
-fn is_mlo_configured_in_uci(text: &str) -> bool {
-    let mut in_iface = false;
-    let mut mlo_on = false;
-    let mut disabled = false;
-    for raw in text.lines() {
-        let line = raw.trim();
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        if let Some(rest) = line.strip_prefix("config ") {
-            if in_iface && mlo_on && !disabled {
-                return true;
-            }
-            let stype = rest.split_ascii_whitespace().next().map(unquote_uci).unwrap_or("");
-            in_iface = stype == "wifi-iface";
-            mlo_on = false;
-            disabled = false;
-            continue;
-        }
-        if in_iface {
-            if let Some(rest) = line.strip_prefix("option ") {
-                let mut toks = rest.splitn(2, char::is_whitespace);
-                let key = toks.next().map(unquote_uci).unwrap_or("");
-                let val = toks.next().map(unquote_uci).unwrap_or("");
-                match key {
-                    "mlo" => mlo_on = matches!(val, "1" | "true" | "on" | "yes"),
-                    "disabled" => disabled = matches!(val, "1" | "true" | "on" | "yes"),
-                    _ => {}
-                }
-            }
-        }
-    }
-    in_iface && mlo_on && !disabled
 }
 
 fn signal_supervisor(paths: &LowlatPaths, sig: c_int) -> bool {
@@ -2676,8 +3070,6 @@ fn cmd_supervise(paths: &LowlatPaths) -> i32 {
     let mut sqm_text = fs::read_to_string(&paths.sqm_uci_path).unwrap_or_default();
     let mut has_mac_policy = sqm_has_mac_policy(&sqm_text);
     let mut mode = parse_aql_mode_from_uci(&sqm_text);
-    let mut mlo_configured =
-        is_mlo_configured_in_uci(&fs::read_to_string(&paths.wireless_uci_path).unwrap_or_default());
     let mut fsm = AdaptiveAqlFsm::new(mode);
 
     let (mut cpu_ok, mut irq_ok) = apply_isolation(paths, &ops);
@@ -2707,7 +3099,7 @@ fn cmd_supervise(paths: &LowlatPaths) -> i32 {
     if mode == AqlMode::Auto {
         let ct_text = fs::read_to_string(&conntrack_path).unwrap_or_default();
         tracker.resync_from_proc_conntrack(&ct_text, &vip_set);
-        if let Some(ref sock) = ct_sock {
+        if let Some(ref mut sock) = ct_sock {
             if sock.drain(&mut tracker, &vip_set) {
                 let ct_retry = fs::read_to_string(&conntrack_path).unwrap_or_default();
                 tracker.resync_from_proc_conntrack(&ct_retry, &vip_set);
@@ -2724,7 +3116,6 @@ fn cmd_supervise(paths: &LowlatPaths) -> i32 {
     let mut post_fw4_repin_countdown = 0u32;
     let mut candidate_verify_tick = 0u32;
     let mut pin_tick = 0u32;
-    let mut flush_tick = 0u32;
     let mut fallback_aql_tick = AQL_SCAN_INTERVAL_SEC;
     let mut fallback_sqm_dirty = false;
     let mut wall_ms_accum = 0u64;
@@ -2746,17 +3137,31 @@ fn cmd_supervise(paths: &LowlatPaths) -> i32 {
         mlo_heals,
         updated_at: now_unix_sec(),
     };
-    let _ = write_atomic_0644(&paths.state_path, &format!("{}\n", render_status_json(&status)));
+    let inotify_watches_stopped = inotify.as_ref().is_some_and(|i| i.watches_stopped());
+    // Close the startup TOCTOU window between `remove_file(stopped_path)` and
+    // `InotifyWatcher::open(paths)`: one-shot existence check after the watch is
+    // armed guarantees zero missed stops and zero steady-state statx in the loop.
+    if paths.stopped_path.exists() {
+        STOP_FLAG.store(true, Ordering::Relaxed);
+    }
+    if !STOP_FLAG.load(Ordering::Relaxed) {
+        let _ = write_atomic_0644(
+            &paths.state_path,
+            &format!("{}\n", render_status_json(&status)),
+        );
+    }
 
     let mut last_mono = Instant::now();
-    while !STOP_FLAG.load(Ordering::Relaxed) && !paths.stopped_path.exists() {
+    while !STOP_FLAG.load(Ordering::Relaxed)
+        && (inotify_watches_stopped || !paths.stopped_path.exists())
+    {
         let mut timeout_ms = compute_poll_timeout_ms(
             &fsm,
             mode,
             status.active_game_flows,
             fw4_debounce_countdown,
             post_fw4_repin_countdown,
-            mlo_configured,
+            false,
             ct_sock.is_some(),
         );
         if mode == AqlMode::Auto && ct_sock.is_some() && tracker.has_pending_candidates() {
@@ -2821,7 +3226,9 @@ fn cmd_supervise(paths: &LowlatPaths) -> i32 {
                 sp.drain();
             }
         }
-        if STOP_FLAG.load(Ordering::Relaxed) || paths.stopped_path.exists() {
+        if STOP_FLAG.load(Ordering::Relaxed)
+            || (!inotify_watches_stopped && paths.stopped_path.exists())
+        {
             break;
         }
 
@@ -2859,7 +3266,6 @@ fn cmd_supervise(paths: &LowlatPaths) -> i32 {
 
         if dt_sec > 0 {
             pin_tick = pin_tick.saturating_add(dt_sec);
-            flush_tick = flush_tick.saturating_add(dt_sec);
             if tracker.has_pending_candidates() {
                 candidate_verify_tick = candidate_verify_tick.saturating_add(dt_sec);
             } else {
@@ -2909,16 +3315,10 @@ fn cmd_supervise(paths: &LowlatPaths) -> i32 {
 
         // Step C: Drain RTNETLINK neighbor events (only armed when sqm_has_mac_policy is true).
         let mut arp_changed = false;
-        if let (Some(ref ns), Some(idx)) = (&neigh_sock, neigh_idx) {
+        if let (Some(ref mut ns), Some(idx)) = (&mut neigh_sock, neigh_idx) {
             if (pfds[idx].revents & libc_ffi::POLLIN) != 0 {
                 arp_changed = ns.drain();
             }
-        }
-
-        if ino_changes.wireless_changed || reloaded || (inotify.is_none() && pin_tick >= PIN_SWEEP_INTERVAL_SEC) {
-            mlo_configured = is_mlo_configured_in_uci(
-                &fs::read_to_string(&paths.wireless_uci_path).unwrap_or_default(),
-            );
         }
 
         // Refresh sqm-npu config on inotify, SIGHUP, or periodic pin sweep when inotify is unavailable.
@@ -2993,7 +3393,7 @@ fn cmd_supervise(paths: &LowlatPaths) -> i32 {
         // Step E: Process Conntrack Netlink events (zero idle /proc/net/nf_conntrack reads!)
         // or controlled 4s fallback when NETLINK_NETFILTER is unavailable.
         let eff = if mode == AqlMode::Auto {
-            if let Some(ref sock) = ct_sock {
+            if let Some(ref mut sock) = ct_sock {
                 if ct_need_resync {
                     let ct_text = fs::read_to_string(&conntrack_path).unwrap_or_default();
                     tracker.resync_from_proc_conntrack(&ct_text, &vip_set);
@@ -3076,6 +3476,9 @@ fn cmd_supervise(paths: &LowlatPaths) -> i32 {
 
         // Step F: Periodic CPU/IRQ isolation sweep + SIGHUP reapply.
         if reloaded || pin_tick >= PIN_SWEEP_INTERVAL_SEC {
+            if paths.stopped_path.exists() {
+                break;
+            }
             pin_tick = 0;
             let (c_ok, i_ok) = apply_isolation(paths, &ops);
             if c_ok != cpu_ok || i_ok != irq_ok {
@@ -3090,8 +3493,12 @@ fn cmd_supervise(paths: &LowlatPaths) -> i32 {
             }
         }
 
-        if state_dirty || flush_tick >= STATE_FLUSH_INTERVAL_SEC {
-            flush_tick = 0;
+        if state_dirty
+            || status.aql_mode != mode
+            || status.aql_effective != eff
+            || status.cpu_isolated != cpu_ok
+            || status.irq_isolated != irq_ok
+        {
             status.aql_mode = mode;
             status.aql_effective = eff;
             status.cpu_isolated = cpu_ok;
@@ -3748,10 +4155,11 @@ config mac_policy 'ipad_vip'\n\
  44: 10 0 GICv3 76 Level zx-woe-tx\n\
  45: 0 900 GICv3 77 Level zx-woe-rx\n";
         // ARM64 GICv3 regression guard: multi-bit masks like 0x3 route 100% to CPU0.
-        // Dual-core MUST split PON/IDM/WOE-TX -> CPU0 (1) and Wi-Fi/WOE-RX/IPsec -> CPU1 (2).
+        // Dual-core MUST keep PON/IDM/IPsec/WOE-TX -> CPU0 (1) and Wi-Fi/WOE-RX -> CPU1 (2)
+        // so high-rate mt7996e IRQs on CPU1 never starve WOE-TX completions or MLO PS transitions.
         assert_eq!(
             plan_irq_affinities(interrupts, 2),
-            vec![(24, 2), (37, 1), (38, 2), (41, 1), (44, 1), (45, 2)]
+            vec![(24, 1), (37, 1), (38, 2), (41, 1), (44, 1), (45, 2)]
         );
         assert_eq!(
             plan_irq_affinities(interrupts, 4),
@@ -4162,15 +4570,48 @@ ipv4     2 udp      17 175 src=192.168.1.196 dst=113.96.10.5 sport=55555 dport=1
 
     #[test]
     fn rtnetlink_neigh_and_inotify_event_classification() {
-        // RTNETLINK: unrelated RTM_NEWLINK (16) -> false; RTM_NEWNEIGH (28) / RTM_DELNEIGH (29) -> true.
+        let build_ndmsg = |family: u8, state: u16| -> [u8; 12] {
+            let mut p = [0u8; 12];
+            p[0] = family;
+            let st = state.to_ne_bytes();
+            p[8] = st[0];
+            p[9] = st[1];
+            p
+        };
+
+        // RTNETLINK: unrelated RTM_NEWLINK (16) -> false.
         let link_only = build_nlmsg(16, &[0u8; 16]);
         assert!(!parse_rtnetlink_neigh_datagram(&link_only));
 
+        // IPv4 actionable states (REACHABLE / FAILED / PERMANENT) -> true.
         let mut neigh_batch = build_nlmsg(16, &[0u8; 16]);
-        neigh_batch.extend(build_nlmsg(RTM_NEWNEIGH, &[0u8; 12]));
+        neigh_batch.extend(build_nlmsg(RTM_NEWNEIGH, &build_ndmsg(AF_INET_U8, NUD_REACHABLE)));
         assert!(parse_rtnetlink_neigh_datagram(&neigh_batch));
-        assert!(parse_rtnetlink_neigh_datagram(&build_nlmsg(RTM_DELNEIGH, &[0u8; 12])));
+        assert!(parse_rtnetlink_neigh_datagram(&build_nlmsg(
+            RTM_DELNEIGH,
+            &build_ndmsg(AF_INET_U8, NUD_FAILED)
+        )));
+        assert!(parse_rtnetlink_neigh_datagram(&build_nlmsg(
+            RTM_NEWNEIGH,
+            &build_ndmsg(AF_INET_U8, NUD_PERMANENT)
+        )));
         assert!(parse_rtnetlink_neigh_datagram(&build_nlmsg(NLMSG_OVERRUN, &[])));
+
+        // IPv6 NDP, non-actionable IPv4 states (STALE/DELAY/PROBE/0), and truncated (<28) -> false.
+        assert!(!parse_rtnetlink_neigh_datagram(&build_nlmsg(
+            RTM_NEWNEIGH,
+            &build_ndmsg(AF_INET6_U8, NUD_REACHABLE)
+        )));
+        for ignored_state in [0x00u16, 0x01, 0x04, 0x08, 0x10] {
+            assert!(
+                !parse_rtnetlink_neigh_datagram(&build_nlmsg(
+                    RTM_NEWNEIGH,
+                    &build_ndmsg(AF_INET_U8, ignored_state)
+                )),
+                "ndm_state 0x{ignored_state:02x} must not trigger ARP refresh"
+            );
+        }
+        assert!(!parse_rtnetlink_neigh_datagram(&build_nlmsg(RTM_NEWNEIGH, &[AF_INET_U8; 8])));
 
         // Build raw inotify_event stream: atomic rename of dhcp.leases + sqm-npu close_write + trailing truncated bytes.
         let push_ino = |dst: &mut Vec<u8>, wd: i32, mask: u32, name: &[u8]| {
@@ -4217,35 +4658,43 @@ ipv4     2 udp      17 175 src=192.168.1.196 dst=113.96.10.5 sport=55555 dport=1
         assert!(!changes.wireless_changed);
         assert!(!changes.stopped_created);
 
-        // Queue overflow refreshes all config/lease state and rearms direct watch.
+        // Queue overflow refreshes all config/lease state, checks stopped marker, and rearms direct watch.
         let mut qbuf = Vec::new();
         push_ino(&mut qbuf, -1, IN_Q_OVERFLOW, b"");
         let qchanges = classify_inotify_events(&parse_inotify_buffer(&qbuf), &spec);
-        assert!(qchanges.sqm_changed && qchanges.leases_changed && qchanges.wireless_changed && qchanges.rearm_leases);
+        assert!(
+            qchanges.sqm_changed
+                && qchanges.leases_changed
+                && qchanges.wireless_changed
+                && qchanges.stopped_created
+                && qchanges.rearm_leases
+        );
     }
 
     #[test]
     fn adaptive_poll_timeout_and_status_json_library_export() {
         let mut fsm = AdaptiveAqlFsm::new(AqlMode::Auto);
-        // Steady-state idle Auto with Netlink active: 5000ms (MLO) / 30000ms (no MLO).
+        assert_eq!(POLL_TIMEOUT_IDLE_MS, 30_000);
+        assert_eq!(PIN_SWEEP_INTERVAL_SEC, 300);
+        // Steady-state idle Auto with Netlink active sleeps 30000ms regardless of MLO.
         assert_eq!(
             compute_poll_timeout_ms(&fsm, AqlMode::Auto, 0, 0, 0, true, true),
-            POLL_TIMEOUT_IDLE_MLO_MS
+            POLL_TIMEOUT_IDLE_MS
         );
         assert_eq!(
             compute_poll_timeout_ms(&fsm, AqlMode::Auto, 0, 0, 0, false, true),
-            POLL_TIMEOUT_IDLE_NO_MLO_MS
+            POLL_TIMEOUT_IDLE_MS
         );
         // Active enter hysteresis (Throughput + flows>0) -> 1000ms.
         assert_eq!(
             compute_poll_timeout_ms(&fsm, AqlMode::Auto, 1, 0, 0, false, true),
             POLL_TIMEOUT_ACTIVE_MS
         );
-        // After entering Gaming with active flow -> steady state (30000ms no MLO).
+        // After entering Gaming with active flow -> steady state (30000ms).
         assert_eq!(fsm.step(AqlMode::Auto, 1, 2), (AqlProfile::Gaming, true));
         assert_eq!(
             compute_poll_timeout_ms(&fsm, AqlMode::Auto, 1, 0, 0, false, true),
-            POLL_TIMEOUT_IDLE_NO_MLO_MS
+            POLL_TIMEOUT_IDLE_MS
         );
         // Active exit hysteresis (Gaming + flows==0) -> 1000ms.
         assert_eq!(
@@ -4546,8 +4995,9 @@ ipv4     2 udp      17 175 src=192.168.10.50 dst=101.32.10.20 sport=53011 dport=
         let vip_vec = vec!["192.168.10.50".to_string()];
         assert_eq!(count_active_game_udp_flows(ct_probes_and_game, &vip_vec), 0);
 
-        // Counterless CTNETLINK UPDATE enters candidates (active=0), ages out on 2-pkt probe,
-        // and promotes to active=1 only once /proc/net/nf_conntrack confirms >=40/40 packets.
+        // Counterless CTNETLINK UPDATE enters candidates (active=0); repeat CT_UPDATEs during
+        // probing must NOT reset remaining probes, and exhaustion enters a 20s negative cooldown
+        // so repeat updates cannot keep re-arming /proc/net/nf_conntrack scans.
         let mut tracker = GameFlowTracker::default();
         let vip_set = vip_ip_set(&vip_vec);
         let probe_msg = build_ctnetlink_msg_with_counters(
@@ -4565,26 +5015,52 @@ ipv4     2 udp      17 175 src=192.168.10.50 dst=101.32.10.20 sport=53011 dport=
             Some(77),
             None,
         );
-        for ev in parse_ctnetlink_datagram(&probe_msg).events {
-            assert!(!tracker.apply_event(ev, &vip_set));
-        }
+        let probe_ev = parse_ctnetlink_datagram(&probe_msg).events[0];
+        assert!(!tracker.apply_event_at(probe_ev, &vip_set, 100));
         assert_eq!(tracker.active_count(), 0);
         assert!(tracker.has_pending_candidates());
-        for _ in 0..CANDIDATE_MAX_PROBES {
-            assert!(!tracker.verify_candidates_from_proc_conntrack(ct_probes_and_game, &vip_set));
+        for step in 0..CANDIDATE_MAX_PROBES {
+            assert!(!tracker.verify_candidates_from_proc_conntrack_at(
+                ct_probes_and_game,
+                &vip_set,
+                100 + step as u64,
+            ));
             assert_eq!(tracker.active_count(), 0);
+            if step + 1 < CANDIDATE_MAX_PROBES {
+                // Repeat CT_UPDATE while probing must NOT reset remaining probes back to CANDIDATE_MAX_PROBES.
+                assert!(!tracker.apply_event_at(probe_ev, &vip_set, 100 + step as u64));
+                assert!(tracker.has_pending_candidates());
+            }
         }
         assert!(!tracker.has_pending_candidates());
 
-        // Real sustained bidirectional game flow (>=40/40) promotes cleanly.
-        for ev in parse_ctnetlink_datagram(&probe_msg).events {
-            tracker.apply_event(ev, &vip_set);
-        }
+        // Within 20s negative cooldown (exhausted at t=103 -> until t=123), repeat CT_UPDATE MUST NOT re-arm!
+        assert!(!tracker.apply_event_at(probe_ev, &vip_set, 110));
+        assert!(!tracker.has_pending_candidates());
+        assert!(!tracker.apply_event_at(probe_ev, &vip_set, 122));
+        assert!(!tracker.has_pending_candidates());
+
+        // Once 20s cooldown expires (t=123), sustained bidirectional flow (>=40/40) promotes cleanly.
+        assert!(!tracker.apply_event_at(probe_ev, &vip_set, 123));
+        assert!(tracker.has_pending_candidates());
         let ct_sustained = "\
 ipv4     2 udp      17 175 src=192.168.10.50 dst=101.32.10.20 sport=53010 dport=10012 packets=55 bytes=4400 src=101.32.10.20 dst=192.168.10.50 sport=10012 dport=53010 packets=48 bytes=3840 [ASSURED] mark=0x530038d9 use=2\n";
-        assert!(tracker.verify_candidates_from_proc_conntrack(ct_sustained, &vip_set));
+        assert!(tracker.verify_candidates_from_proc_conntrack_at(ct_sustained, &vip_set, 125));
         assert_eq!(tracker.active_count(), 1);
         assert!(!tracker.has_pending_candidates());
+
+        // Negative cooldown map stays strictly bounded at CANDIDATE_COOLDOWN_MAX_ENTRIES (256).
+        let mut bounded = GameFlowTracker::default();
+        for i in 0..(CANDIDATE_COOLDOWN_MAX_ENTRIES + 44) {
+            let tuple = UdpFlowTuple {
+                src_ip: FlowIp::V4([192, 168, 10, 50]),
+                dst_ip: FlowIp::V4([101, 32, 10, 20]),
+                sport: 40000 + i as u16,
+                dport: 10012,
+            };
+            bounded.record_candidate_cooldown(tuple, 1000 + (i as u64 % 5));
+        }
+        assert!(bounded.candidate_cooldown.len() <= CANDIDATE_COOLDOWN_MAX_ENTRIES);
 
         // 2. CONTROL_PLANE_COMMS excludes dnsmasq; apply_isolation recovers dnsmasq nice +5 -> 0
         //    (preserving negative/zero nice) and pins all threads/IRQs symmetrically (0x3).
@@ -4668,6 +5144,412 @@ ipv4     2 udp      17 175 src=192.168.10.50 dst=101.32.10.20 sport=53010 dport=
     }
 
     #[test]
+    fn schedutil_rate_limit_tunes_only_when_schedutil_active() {
+        let tmp = env::temp_dir().join(format!("zte_lowlat_schedutil_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let pol0 = tmp.join("cpufreq/policy0");
+        let pol0_su = pol0.join("schedutil");
+        let global_su = tmp.join("cpufreq/schedutil");
+        fs::create_dir_all(&pol0_su).unwrap();
+        fs::create_dir_all(&global_su).unwrap();
+        fs::write(pol0.join("scaling_governor"), "performance\n").unwrap();
+        fs::write(pol0_su.join("rate_limit_us"), "300\n").unwrap();
+        fs::write(global_su.join("rate_limit_us"), "300\n").unwrap();
+
+        // 1. Legacy single-knob layout: under performance governor, rate_limit_us stays untouched.
+        assert_eq!(tune_schedutil_rate_limit(&tmp), 0);
+        assert_eq!(fs::read_to_string(pol0_su.join("rate_limit_us")).unwrap().trim(), "300");
+        assert_eq!(fs::read_to_string(global_su.join("rate_limit_us")).unwrap().trim(), "300");
+
+        // Under schedutil governor with only rate_limit_us present, fall back to 25000.
+        fs::write(pol0.join("scaling_governor"), "schedutil\n").unwrap();
+        assert_eq!(tune_schedutil_rate_limit(&tmp), 2);
+        assert_eq!(fs::read_to_string(pol0_su.join("rate_limit_us")).unwrap().trim(), "25000");
+        assert_eq!(fs::read_to_string(global_su.join("rate_limit_us")).unwrap().trim(), "25000");
+        assert_eq!(tune_schedutil_rate_limit(&tmp), 0);
+
+        // 2. Asymmetric layout (up_rate_limit_us / down_rate_limit_us): prefers 2000 / 500000
+        //    and leaves legacy rate_limit_us untouched.
+        fs::write(pol0.join("scaling_governor"), "performance\n").unwrap();
+        fs::write(pol0_su.join("up_rate_limit_us"), "500\n").unwrap();
+        fs::write(pol0_su.join("down_rate_limit_us"), "500\n").unwrap();
+        fs::write(pol0_su.join("rate_limit_us"), "300\n").unwrap();
+        fs::write(global_su.join("up_rate_limit_us"), "500\n").unwrap();
+        fs::write(global_su.join("down_rate_limit_us"), "500\n").unwrap();
+        fs::write(global_su.join("rate_limit_us"), "300\n").unwrap();
+
+        assert_eq!(tune_schedutil_rate_limit(&tmp), 0);
+        assert_eq!(fs::read_to_string(pol0_su.join("up_rate_limit_us")).unwrap().trim(), "500");
+
+        fs::write(pol0.join("scaling_governor"), "schedutil\n").unwrap();
+        assert_eq!(tune_schedutil_rate_limit(&tmp), 4);
+        assert_eq!(fs::read_to_string(pol0_su.join("up_rate_limit_us")).unwrap().trim(), "2000");
+        assert_eq!(fs::read_to_string(pol0_su.join("down_rate_limit_us")).unwrap().trim(), "500000");
+        assert_eq!(fs::read_to_string(pol0_su.join("rate_limit_us")).unwrap().trim(), "300");
+        assert_eq!(fs::read_to_string(global_su.join("up_rate_limit_us")).unwrap().trim(), "2000");
+        assert_eq!(fs::read_to_string(global_su.join("down_rate_limit_us")).unwrap().trim(), "500000");
+        assert_eq!(fs::read_to_string(global_su.join("rate_limit_us")).unwrap().trim(), "300");
+
+        // Second pass is idempotent (zero redundant writes).
+        assert_eq!(tune_schedutil_rate_limit(&tmp), 0);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    fn sim_nla_find(pkt: &[u8], start: usize, end: usize, attrtype: u32) -> u32 {
+        let mut off = start;
+        while off + 4 <= end {
+            let nla_len = u16::from_ne_bytes([pkt[off], pkt[off + 1]]) as usize;
+            let nla_type = u16::from_ne_bytes([pkt[off + 2], pkt[off + 3]]) & NLA_TYPE_MASK;
+            if nla_len < 4 || off + nla_len > end {
+                break;
+            }
+            if nla_type as u32 == attrtype {
+                return off as u32;
+            }
+            let step = nl_align(nla_len);
+            match off.checked_add(step) {
+                Some(next) if next > off => off = next,
+                _ => break,
+            }
+        }
+        0
+    }
+
+    /// Deterministic Linux classic-BPF interpreter modeling `net/core/filter.c`
+    /// (`bpf_check_classic`, `bpf_skb_get_nlattr`, `bpf_skb_get_nlattr_nest`).
+    fn exec_cbpf_for_test(prog: &[libc_ffi::sock_filter], pkt: &[u8]) -> u32 {
+        let mut reg_a: u32 = 0;
+        let mut reg_x: u32 = 0;
+        let mut mem: [Option<u32>; 16] = [None; 16];
+        let mut pc: usize = 0;
+        let mut steps: usize = 0;
+
+        while pc < prog.len() {
+            steps += 1;
+            assert!(steps <= prog.len() + 1, "cBPF cycle detected at pc={pc}");
+            let insn = prog[pc];
+            let next = pc + 1;
+            match insn.code {
+                c if c == (BPF_LD | BPF_W | BPF_IMM) => {
+                    reg_a = insn.k;
+                    pc = next;
+                }
+                c if c == (BPF_LDX | BPF_W | BPF_IMM) => {
+                    reg_x = insn.k;
+                    pc = next;
+                }
+                c if c == (BPF_LD | BPF_W | BPF_MEM) => {
+                    reg_a = mem[insn.k as usize].expect("cBPF read of uninitialized M[] slot");
+                    pc = next;
+                }
+                c if c == BPF_ST => {
+                    mem[insn.k as usize] = Some(reg_a);
+                    pc = next;
+                }
+                c if c == (BPF_MISC | BPF_TAX) => {
+                    reg_x = reg_a;
+                    pc = next;
+                }
+                c if c == (BPF_LD | BPF_B | BPF_ABS) => {
+                    let off = insn.k as usize;
+                    if off >= pkt.len() {
+                        return 0;
+                    }
+                    reg_a = pkt[off] as u32;
+                    pc = next;
+                }
+                c if c == (BPF_LD | BPF_W | BPF_ABS) => {
+                    if insn.k == SKF_AD_OFF_NLATTR {
+                        let a = reg_a as usize;
+                        reg_a = if pkt.len() < 4 || a > pkt.len() - 4 {
+                            0
+                        } else {
+                            sim_nla_find(pkt, a, pkt.len(), reg_x)
+                        };
+                    } else if insn.k == SKF_AD_OFF_NLATTR_NEST {
+                        let a = reg_a as usize;
+                        reg_a = if pkt.len() < 4 || a > pkt.len() - 4 {
+                            0
+                        } else {
+                            let nla_len = u16::from_ne_bytes([pkt[a], pkt[a + 1]]) as usize;
+                            if nla_len < 4 || nla_len > pkt.len() - a {
+                                0
+                            } else {
+                                sim_nla_find(pkt, a + 4, a + nla_len, reg_x)
+                            }
+                        };
+                    } else {
+                        let off = insn.k as usize;
+                        if off + 4 > pkt.len() {
+                            return 0;
+                        }
+                        reg_a = u32::from_be_bytes([pkt[off], pkt[off + 1], pkt[off + 2], pkt[off + 3]]);
+                    }
+                    pc = next;
+                }
+                c if c == (BPF_LD | BPF_B | BPF_IND) => {
+                    let Some(off) = (reg_x as usize).checked_add(insn.k as usize) else {
+                        return 0;
+                    };
+                    if off >= pkt.len() {
+                        return 0;
+                    }
+                    reg_a = pkt[off] as u32;
+                    pc = next;
+                }
+                c if c == (BPF_LD | BPF_H | BPF_IND) => {
+                    let Some(off) = (reg_x as usize).checked_add(insn.k as usize) else {
+                        return 0;
+                    };
+                    if off + 2 > pkt.len() {
+                        return 0;
+                    }
+                    reg_a = u16::from_be_bytes([pkt[off], pkt[off + 1]]) as u32;
+                    pc = next;
+                }
+                c if c == (BPF_LD | BPF_W | BPF_IND) => {
+                    let Some(off) = (reg_x as usize).checked_add(insn.k as usize) else {
+                        return 0;
+                    };
+                    if off + 4 > pkt.len() {
+                        return 0;
+                    }
+                    reg_a = u32::from_be_bytes([pkt[off], pkt[off + 1], pkt[off + 2], pkt[off + 3]]);
+                    pc = next;
+                }
+                c if c == (BPF_JMP | BPF_JA) => {
+                    pc = next + insn.k as usize;
+                }
+                c if c == (BPF_JMP | BPF_JEQ | BPF_K) => {
+                    pc = next + if reg_a == insn.k { insn.jt } else { insn.jf } as usize;
+                }
+                c if c == (BPF_JMP | BPF_JGT | BPF_K) => {
+                    pc = next + if reg_a > insn.k { insn.jt } else { insn.jf } as usize;
+                }
+                c if c == (BPF_JMP | BPF_JGE | BPF_K) => {
+                    pc = next + if reg_a >= insn.k { insn.jt } else { insn.jf } as usize;
+                }
+                c if c == (BPF_JMP | BPF_JSET | BPF_K) => {
+                    pc = next + if (reg_a & insn.k) != 0 { insn.jt } else { insn.jf } as usize;
+                }
+                c if c == (BPF_RET | BPF_K) => {
+                    return insn.k;
+                }
+                other => panic!("unexpected cBPF opcode 0x{other:04x} at pc={pc}"),
+            }
+        }
+        panic!("cBPF fell off end of program without RET");
+    }
+
+    #[test]
+    fn ctnetlink_cbpf_filter_simulator_matches_kernel_nlattr_semantics() {
+        let prog = build_ctnetlink_udp_bpf();
+        assert!(!prog.is_empty() && prog.len() <= 512, "len={}", prog.len());
+        assert_eq!(prog.last().unwrap().code, BPF_RET | BPF_K);
+
+        // Static verifier: every jump target stays strictly in-bounds and forward-only,
+        // and every scratch M[] access is within 0..16.
+        for (pc, insn) in prog.iter().enumerate() {
+            match insn.code {
+                c if c == (BPF_JMP | BPF_JA) => {
+                    assert!(pc + 1 + (insn.k as usize) < prog.len(), "OOB JA at pc={pc}");
+                }
+                c if c == (BPF_JMP | BPF_JEQ | BPF_K)
+                    || c == (BPF_JMP | BPF_JGT | BPF_K)
+                    || c == (BPF_JMP | BPF_JGE | BPF_K)
+                    || c == (BPF_JMP | BPF_JSET | BPF_K) =>
+                {
+                    assert!(pc + 1 + (insn.jt as usize) < prog.len(), "OOB jt at pc={pc}");
+                    assert!(pc + 1 + (insn.jf as usize) < prog.len(), "OOB jf at pc={pc}");
+                }
+                c if c == BPF_ST || c == (BPF_LD | BPF_W | BPF_MEM) => {
+                    assert!(insn.k < 16, "M[] index out of range at pc={pc}");
+                }
+                _ => {}
+            }
+        }
+
+        let src_v4 = FlowIp::V4([192, 168, 10, 50]);
+        let dst_v4 = FlowIp::V4([101, 32, 10, 20]);
+        let src_v6 = FlowIp::V6([0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+        let dst_v6 = FlowIp::V6([0x24, 0x0e, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2]);
+
+        // 1. NLMSG_OVERRUN -> ACCEPT (0xFFFF).
+        let overrun = build_nlmsg(NLMSG_OVERRUN, &[]);
+        assert_eq!(exec_cbpf_for_test(&prog, &overrun), 0xFFFF);
+
+        // 2. Non-CTNETLINK subsys & unsupported message type / address family -> DROP (0).
+        assert_eq!(exec_cbpf_for_test(&prog, &build_nlmsg((2u16 << 8) | 0, &[AF_INET_U8, 0, 0, 0])), 0);
+        assert_eq!(
+            exec_cbpf_for_test(&prog, &build_ctnetlink_msg(1, AF_INET_U8, Some((src_v4, dst_v4, IPPROTO_UDP_U8, 53000, 10012)), Some(IPS_SEEN_REPLY), None, Some(1))),
+            0
+        );
+        assert_eq!(
+            exec_cbpf_for_test(&prog, &build_ctnetlink_msg(IPCTNL_MSG_CT_NEW, 7, Some((src_v4, dst_v4, IPPROTO_UDP_U8, 53000, 10012)), Some(IPS_SEEN_REPLY), None, Some(1))),
+            0
+        );
+
+        // 3. TCP (6), ICMP (1), ICMPv6 (58) -> DROP (0) in-kernel.
+        for (fam, s, d, proto) in [
+            (AF_INET_U8, src_v4, dst_v4, 6u8),
+            (AF_INET_U8, src_v4, dst_v4, 1u8),
+            (AF_INET6_U8, src_v6, dst_v6, 58u8),
+        ] {
+            let msg = build_ctnetlink_msg(
+                IPCTNL_MSG_CT_NEW,
+                fam,
+                Some((s, d, proto, 53000, 10012)),
+                Some(IPS_SEEN_REPLY),
+                Some(0x5300_38d9),
+                Some(10),
+            );
+            assert_eq!(exec_cbpf_for_test(&prog, &msg), 0, "proto={proto} must be dropped");
+        }
+
+        // 4. Background UDP ports (QUIC:443, DNS:53, STUN:3478, and every single port/range + +/-1
+        //    boundary neighbor on BOTH dport and sport) must match is_background_udp_port() 100%!
+        let mut check_ports: Vec<u16> = vec![443, 53, 3478, 10012, 27015];
+        for &p in &BACKGROUND_UDP_SINGLE_PORTS {
+            check_ports.extend([p.saturating_sub(1), p, p.saturating_add(1)]);
+        }
+        for &(lo, hi) in &BACKGROUND_UDP_PORT_RANGES {
+            check_ports.push(lo.saturating_sub(1));
+            for p in lo..=hi {
+                check_ports.push(p);
+            }
+            check_ports.push(hi.saturating_add(1));
+        }
+        for port in check_ports {
+            let expected = if is_background_udp_port(port) { 0 } else { 0xFFFF };
+            let msg_dport = build_ctnetlink_msg(
+                IPCTNL_MSG_CT_NEW,
+                AF_INET_U8,
+                Some((src_v4, dst_v4, IPPROTO_UDP_U8, 53000, port)),
+                Some(IPS_SEEN_REPLY),
+                Some(0x5300_38d9),
+                Some(20),
+            );
+            assert_eq!(
+                exec_cbpf_for_test(&prog, &msg_dport),
+                expected,
+                "dport={port} parity mismatch with is_background_udp_port"
+            );
+            let msg_sport = build_ctnetlink_msg(
+                IPCTNL_MSG_CT_NEW,
+                AF_INET_U8,
+                Some((src_v4, dst_v4, IPPROTO_UDP_U8, port, 10012)),
+                Some(IPS_SEEN_REPLY),
+                Some(0x5300_38d9),
+                Some(21),
+            );
+            assert_eq!(
+                exec_cbpf_for_test(&prog, &msg_sport),
+                expected,
+                "sport={port} parity mismatch with is_background_udp_port"
+            );
+        }
+
+        // 5. Game UDP !IPS_SEEN_REPLY -> DROP; IPS_DYING -> DROP; IPS_SEEN_REPLY (v4 & v6) -> ACCEPT.
+        let unreplied = build_ctnetlink_msg(
+            IPCTNL_MSG_CT_NEW,
+            AF_INET_U8,
+            Some((src_v4, dst_v4, IPPROTO_UDP_U8, 53000, 10012)),
+            Some(0x08),
+            Some(0x5300_38d9),
+            Some(30),
+        );
+        assert_eq!(exec_cbpf_for_test(&prog, &unreplied), 0);
+
+        let dying = build_ctnetlink_msg(
+            IPCTNL_MSG_CT_NEW,
+            AF_INET_U8,
+            Some((src_v4, dst_v4, IPPROTO_UDP_U8, 53000, 10012)),
+            Some(IPS_SEEN_REPLY | IPS_DYING),
+            Some(0x5300_38d9),
+            Some(31),
+        );
+        assert_eq!(exec_cbpf_for_test(&prog, &dying), 0);
+
+        let game_v4 = build_ctnetlink_msg(
+            IPCTNL_MSG_CT_NEW,
+            AF_INET_U8,
+            Some((src_v4, dst_v4, IPPROTO_UDP_U8, 53000, 10012)),
+            Some(IPS_SEEN_REPLY | 0x08),
+            Some(0x5300_38d9),
+            Some(32),
+        );
+        assert_eq!(exec_cbpf_for_test(&prog, &game_v4), 0xFFFF);
+
+        let game_v6 = build_ctnetlink_msg(
+            IPCTNL_MSG_CT_NEW,
+            AF_INET6_U8,
+            Some((src_v6, dst_v6, IPPROTO_UDP_U8, 60000, 27015)),
+            Some(IPS_SEEN_REPLY),
+            Some(0x5300_4d00),
+            Some(33),
+        );
+        assert_eq!(exec_cbpf_for_test(&prog, &game_v6), 0xFFFF);
+
+        // 6. CT_DELETE without tuple (CTA_ID only) -> ACCEPT; CT_NEW without tuple -> DROP.
+        let del_id_only = build_ctnetlink_msg(
+            IPCTNL_MSG_CT_DELETE,
+            AF_INET6_U8,
+            None,
+            None,
+            None,
+            Some(2002),
+        );
+        assert_eq!(exec_cbpf_for_test(&prog, &del_id_only), 0xFFFF);
+
+        let new_no_tuple = build_ctnetlink_msg(
+            IPCTNL_MSG_CT_NEW,
+            AF_INET_U8,
+            None,
+            Some(IPS_SEEN_REPLY),
+            None,
+            Some(2003),
+        );
+        assert_eq!(exec_cbpf_for_test(&prog, &new_no_tuple), 0);
+
+        // 7. CT_DELETE with game UDP tuple + IPS_DYING -> ACCEPT; CT_DELETE with DNS:53 or TCP -> DROP.
+        let del_game_udp = build_ctnetlink_msg(
+            IPCTNL_MSG_CT_DELETE,
+            AF_INET_U8,
+            Some((src_v4, dst_v4, IPPROTO_UDP_U8, 53000, 10012)),
+            Some(IPS_SEEN_REPLY | IPS_DYING),
+            None,
+            Some(32),
+        );
+        assert_eq!(exec_cbpf_for_test(&prog, &del_game_udp), 0xFFFF);
+
+        let del_dns_udp = build_ctnetlink_msg(
+            IPCTNL_MSG_CT_DELETE,
+            AF_INET_U8,
+            Some((src_v4, dst_v4, IPPROTO_UDP_U8, 53000, 53)),
+            Some(IPS_SEEN_REPLY | IPS_DYING),
+            None,
+            Some(34),
+        );
+        assert_eq!(exec_cbpf_for_test(&prog, &del_dns_udp), 0);
+
+        let del_tcp = build_ctnetlink_msg(
+            IPCTNL_MSG_CT_DELETE,
+            AF_INET_U8,
+            Some((src_v4, dst_v4, 6, 53000, 10012)),
+            Some(IPS_SEEN_REPLY | IPS_DYING),
+            None,
+            Some(35),
+        );
+        assert_eq!(exec_cbpf_for_test(&prog, &del_tcp), 0);
+
+        // 8. Truncated frames never panic and return DROP (0).
+        for n in [0usize, 4, 16, 20] {
+            assert_eq!(exec_cbpf_for_test(&prog, &game_v4[..n]), 0);
+        }
+    }
+
+    #[test]
     fn lowlat_never_steers_wifi_clients_with_btm() {
         // An 802.11v BTM to an associated MLD makes it run MLD link reconfiguration:
         // the setup link is deleted, firmware keeps a stale MLD record, 12x
@@ -4676,6 +5558,37 @@ ipv4     2 udp      17 175 src=192.168.10.50 dst=101.32.10.20 sport=53010 dport=
         for needle in [concat!("bss_transition", "_request"), concat!("rrm_nr", "_get_own")] {
             assert!(!src.contains(needle), "lowlat must not drive {needle}");
         }
+    }
+
+    #[test]
+    fn supervise_closes_stopped_path_startup_toctou_window() {
+        // Regression guard (Wave-2 L3 P1 #3): cmd_supervise must perform a one-shot
+        // `paths.stopped_path.exists()` check AFTER `InotifyWatcher::open(paths)` and
+        // BEFORE publishing `"running": true` / entering the poll loop so a stop
+        // issued during startup cannot be missed until the 300s pin sweep.
+        let src = include_str!("lowlat.rs");
+        let fn_start = src.find("fn cmd_supervise(").expect("cmd_supervise present");
+        let fn_body = &src[fn_start..];
+        let open_pos = fn_body
+            .find("InotifyWatcher::open(paths)")
+            .expect("inotify open");
+        let post_open = &fn_body[open_pos..];
+        let loop_pos = post_open
+            .find("while !STOP_FLAG.load(Ordering::Relaxed)")
+            .expect("supervise loop");
+        let startup_guard = &post_open[..loop_pos];
+        assert!(
+            startup_guard.contains("if paths.stopped_path.exists()"),
+            "cmd_supervise must re-check stopped_path after arming inotify"
+        );
+        let check_pos = startup_guard.find("if paths.stopped_path.exists()").unwrap();
+        let state_pos = startup_guard
+            .find("write_atomic_0644(\n            &paths.state_path")
+            .expect("guarded state publish");
+        assert!(
+            check_pos < state_pos,
+            "stopped_path TOCTOU check must precede publishing running:true state"
+        );
     }
 
 }

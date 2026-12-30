@@ -13,6 +13,11 @@
  */
 /dts-v1/;
 
+/* G100P variants include this file but retain their own wiring. */
+#if !defined(G100_FLASH_256M) && !defined(G100_IS_17N6)
+#define G100S_PANEL_PORTS
+#endif
+
 #include <dt-bindings/input/input.h>
 #include <dt-bindings/leds/common.h>
 #include "zx279133-xgpon-onu.dtsi"
@@ -20,6 +25,9 @@
 
 / {
 	model = "ZTE ZXEN G100S-17N3";
+#ifdef G100S_PANEL_PORTS
+	zte,lan-panel-v1;
+#endif
 	compatible = "zte,g100s-17n3", "zte,zx279133";
 
 	aliases {
@@ -228,6 +236,34 @@
 			default-state = "off";
 		};
 
+#ifdef G100S_PANEL_PORTS
+		led_lan2: led-lan2 {
+			label = "green:lan2";
+			color = <LED_COLOR_ID_GREEN>;
+			function = LED_FUNCTION_LAN;
+			function-enumerator = <2>;
+			gpios = <&pca9535_0 12 GPIO_ACTIVE_LOW>;
+			default-state = "off";
+		};
+
+		led_lan3: led-lan3 {
+			label = "green:lan3";
+			color = <LED_COLOR_ID_GREEN>;
+			function = LED_FUNCTION_LAN;
+			function-enumerator = <3>;
+			gpios = <&pca9535_0 13 GPIO_ACTIVE_LOW>;
+			default-state = "off";
+		};
+
+		led_lan4: led-lan4 {
+			label = "green:lan4";
+			color = <LED_COLOR_ID_GREEN>;
+			function = LED_FUNCTION_LAN;
+			function-enumerator = <4>;
+			gpios = <&pca9535_0 14 GPIO_ACTIVE_LOW>;
+			default-state = "off";
+		};
+#else
 		led_lan5: led-lan5 {
 			label = "green:lan5";
 			color = <LED_COLOR_ID_GREEN>;
@@ -254,6 +290,7 @@
 			gpios = <&pca9535_0 14 GPIO_ACTIVE_LOW>;
 			default-state = "off";
 		};
+#endif
 	};
 };
 
@@ -427,19 +464,14 @@ fttr_i2c: &i2c1 {
 		ux3326-reset-gpios = <&zx279201 6 GPIO_ACTIVE_LOW>;
 #endif
 		/*
-		 * 2.5G SFP/RJ45 Combo on G100S-17N3: SGM7300AN SEL is PCA9535
-		 * @ 0x22 P1_2 (register 0x03 bit 2); P1_1 is SERDES_EN (active
-		 * low).  G100P-17N3 uses P1_1 as SEL instead, so the driver
-		 * selects the bit from the live vid (vid=14 vs vid=10) while
-		 * this DTS is shared by the 512M image.  Only output port 1 is
-		 * touched; pca9535_1 stays disabled so the Wi-Fi power rails on
-		 * register 0x02 are never touched.
+		 * G100S/G100P-17N3 (vid=14/10) and G100S-17N6 (vid=13):
+		 * PCA9535 @ 0x22, port 1: P1_2 = SEL, P1_1 = SERDES_EN
+		 * (active low). P1_0 powers MT7993 and must be preserved.
 		 */
 		zte,sfp-mux-i2c = <&i2c_pca9535>;
 		zte,sfp-mux-addr = <0x22>;
 		zte,sfp-mux-reg = <0x03>;
 		zte,sfp-mux-bit = <2>;
-		zte,sfp-mux-bit-g100p = <1>;
 
 		ports {
 			#address-cells = <1>;
@@ -471,9 +503,9 @@ fttr_i2c: &i2c1 {
 
 			/*
 			 * XMAC3: 2.5G SFP/RTL8221B RJ45 Combo user port (lan1).
-			 * Verified on G100S-17N3: the SGM7300AN mux selects the
-			 * SFP cage with SEL=0 and the RTL8221B copper PHY with
-			 * SEL=1 (the earlier G100P handover polarity was wrong).
+			 * On both 17N3 boards the SGM7300AN SEL (P1_2) selects
+			 * the SFP cage when high and the RTL8221B when low.
+			 * G100P-17N6 uses P1_1 for SEL instead.
 			 */
 			zx201_lan: port@3 {
 				reg = <3>;
@@ -539,24 +571,41 @@ fttr_i2c: &i2c1 {
 	};
 };
 
+/* LAN1 is the 2.5G companion; the four GE PHYs follow it on the N3 panel. */
 &direct_ge_ports {
 	port@0 {
 		reg = <0>;
 		phy-handle = <&phy10>;
 		phy-mode = "gmii";
+#ifdef G100S_PANEL_PORTS
+		label = "lan2";
+#else
 		label = "lan5";
+#endif
 	};
 
 	port@1 {
+#ifdef G100S_PANEL_PORTS
+		label = "lan3";
+#else
 		label = "lan2";
+#endif
 	};
 
 	port@2 {
+#ifdef G100S_PANEL_PORTS
+		label = "lan4";
+#else
 		label = "lan3";
+#endif
 	};
 
 	port@3 {
+#ifdef G100S_PANEL_PORTS
+		label = "lan5";
+#else
 		label = "lan4";
+#endif
 	};
 };
 

@@ -78,8 +78,8 @@ class SignedRelease(unittest.TestCase):
         self.assertEqual(res.returncode == 0, success, res.stderr or res.stdout)
         return res
 
-    def stage(self, version="3.3.1"):
-        for board in OTA["LAYOUTS"]:
+    def stage(self, version="3.3.1", boards=OTA["LAYOUTS"]):
+        for board in boards:
             source = self.tmp / "raw"
             source.write_bytes(image(board))
             signed = self.release / (OTA["ASSET_STEMS"][board] + ".bin")
@@ -96,7 +96,7 @@ class SignedRelease(unittest.TestCase):
         # Historical compatibility fixtures below deliberately stay on 3.3.1.
         version = verifier["WIRE_VERSION"]
         self.build = ["--build-id", BUILD, "--sequence", str(verifier["SEQUENCE"])]
-        self.stage(version)
+        self.stage(version, ("zte,g100s-17n3", "zte,g100p-17n6"))
         latest = self.tmp / "latest.json"
         self.cli(GEN, "--signed", "--release-dir", self.release, "--tag", "v" + version,
                  "--public", self.pub, "--output", latest, "--expires-at", int(time.time()) + 3600,
@@ -159,14 +159,14 @@ class SignedRelease(unittest.TestCase):
 
     def test_signed_channel_rejects_missing_or_swapped_n6(self):
         self.stage()
-        n6 = self.release / "FerroOS-G100-17N6-6.1.5.bin"
+        n6 = self.release / OTA["asset_filename"]("zte,g100p-17n6")
         missing = self.tmp / n6.name
         n6.rename(missing)
         args = [GEN, "--signed", "--release-dir", self.release, "--tag", "v3.3.1",
                 "--public", self.pub, "--output", self.tmp / "latest.json",
                 "--expires-at", int(time.time()) + 3600, *self.build]
         self.assertIn("three production boards", self.cli(*args, success=False).stderr)
-        s = self.release / "FerroOS-G100-17N3-6.1.5.bin"
+        s = self.release / OTA["asset_filename"]("zte,g100s-17n3")
         s.rename(n6)
         missing.rename(s)
         self.assertIn("Wrong signed artifact", self.cli(*args, success=False).stderr)

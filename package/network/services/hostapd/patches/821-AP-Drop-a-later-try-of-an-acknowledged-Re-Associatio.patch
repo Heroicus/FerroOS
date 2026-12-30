@@ -41,16 +41,9 @@ Retry bit and the sequence number, so it does not apply to these frames.
 
 Signed-off-by: Felix Fietkau <nbd@nbd.name>
 ---
-
-OpenWrt backport for hostap ca266cc2; based on:
-  821-AP-Drop-a-later-try-of-an-acknowledged-Re-Associatio.patch
-  OpenWrt blob 3ce9a42a6c570cf7372e13a9e552c940bea89084
-From OpenWrt commit 711475e83a680473410782b69cd6263211550953.
-Keep the existing link accounting in ap_sta_set_authorized_flag().
-
 --- a/src/ap/ieee802_11.c
 +++ b/src/ap/ieee802_11.c
-@@ -3191,6 +3191,58 @@
+@@ -5675,6 +5675,58 @@ static bool assoc_resp_pending(struct st
  }
  
  
@@ -108,8 +101,8 @@ Keep the existing link accounting in ap_sta_set_authorized_flag().
 +
  static void handle_auth(struct hostapd_data *hapd,
  			const struct ieee80211_mgmt *mgmt, size_t len,
- 			int rssi, int from_queue)
-@@ -3557,8 +3609,10 @@
+ 			int rssi, int from_queue, bool frame_no_sta)
+@@ -6079,8 +6131,10 @@ static void handle_auth(struct hostapd_d
  	sta->last_seq_ctrl = seq_ctrl;
  	sta->last_subtype = WLAN_FC_STYPE_AUTH;
  	/* PASN does not start the association over */
@@ -121,7 +114,7 @@ Keep the existing link accounting in ap_sta_set_authorized_flag().
  #ifdef CONFIG_MBO
  	sta->auth_rssi = rssi;
  #endif /* CONFIG_MBO */
-@@ -6066,6 +6120,14 @@
+@@ -9314,6 +9368,14 @@ static void handle_assoc(struct hostapd_
  			       seq_ctrl);
  		return;
  	}
@@ -136,9 +129,9 @@ Keep the existing link accounting in ap_sta_set_authorized_flag().
  	sta->last_seq_ctrl = seq_ctrl;
  	sta->last_subtype = reassoc ? WLAN_FC_STYPE_REASSOC_REQ :
  		WLAN_FC_STYPE_ASSOC_REQ;
-@@ -7224,6 +7286,8 @@
- 	else
- 		status = le_to_host16(mgmt->u.assoc_resp.status_code);
+@@ -10648,6 +10710,8 @@ static void handle_assoc_cb(struct hosta
+ 	wpabuf_free(sta->unacked_assoc_resp);
+ 	sta->unacked_assoc_resp = NULL;
  
 +	assoc_resp_ack_set(sta, ok, status);
 +
@@ -147,16 +140,16 @@ Keep the existing link accounting in ap_sta_set_authorized_flag().
  			       HOSTAPD_LEVEL_DEBUG,
 --- a/src/ap/sta_info.c
 +++ b/src/ap/sta_info.c
-@@ -398,6 +398,8 @@
- 	wpabuf_free(sta->assoc_ie_taxonomy);
- 	sta->assoc_ie_taxonomy = NULL;
+@@ -592,6 +592,8 @@ void ap_free_sta(struct hostapd_data *ha
+ 	sta->assoc_frame_taxonomy = NULL;
  #endif /* CONFIG_TAXONOMY */
-+
-+	ap_sta_clear_assoc_req(sta);
  
++	ap_sta_clear_assoc_req(sta);
++
  	ht40_intolerant_remove(hapd->iface, sta);
  
-@@ -1679,6 +1681,15 @@
+ #ifdef CONFIG_P2P
+@@ -2060,6 +2062,15 @@ const u8 * ap_sta_wpa_get_dpp_pkhash(str
  }
  
  
@@ -172,9 +165,9 @@ Keep the existing link accounting in ap_sta_set_authorized_flag().
  bool ap_sta_set_authorized_flag(struct hostapd_data *hapd, struct sta_info *sta,
  				int authorized)
  {
-@@ -1697,6 +1708,7 @@
- 		}
- #endif /* CONFIG_IEEE80211BE */
+@@ -2081,6 +2092,7 @@ bool ap_sta_set_authorized_flag(struct h
+ 			hostapd_prune_associations(hapd, sta->addr,
+ 						   mld_assoc_link_id);
  		sta->flags |= WLAN_STA_AUTHORIZED;
 +		ap_sta_clear_assoc_req(sta);
  	} else {
@@ -182,7 +175,7 @@ Keep the existing link accounting in ap_sta_set_authorized_flag().
  	}
 --- a/src/ap/sta_info.h
 +++ b/src/ap/sta_info.h
-@@ -246,6 +246,10 @@
+@@ -282,6 +282,10 @@ struct sta_info {
  	/* Last Authentication/(Re)Association Request/Action frame subtype */
  	u8 last_subtype;
  	struct os_reltime assoc_resp_pending_since;
@@ -193,11 +186,11 @@ Keep the existing link accounting in ap_sta_set_authorized_flag().
  
  #ifdef CONFIG_MBO
  	u8 cell_capa; /* 0 = unknown (not an MBO STA); otherwise,
-@@ -393,6 +397,7 @@
+@@ -471,6 +475,7 @@ const u8 * ap_sta_wpa_get_dpp_pkhash(str
  void ap_sta_disconnect(struct hostapd_data *hapd, struct sta_info *sta,
  		       const u8 *addr, u16 reason);
  
 +void ap_sta_clear_assoc_req(struct sta_info *sta);
  bool ap_sta_set_authorized_flag(struct hostapd_data *hapd, struct sta_info *sta,
  				int authorized);
- void ap_sta_set_authorized_event(struct hostapd_data *hapd,
+ const char * ap_sta_auth_alg_txt(u16 auth_alg);

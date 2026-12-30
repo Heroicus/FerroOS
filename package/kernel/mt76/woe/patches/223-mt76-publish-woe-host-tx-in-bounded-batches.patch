@@ -1,14 +1,8 @@
-Subject: [PATCH] mt76: publish WOE host TX in bounded batches
-
-On ZTE WOE queues a fast HE station can fill hundreds of descriptors
-before the next kick. End each burst after 64 successful submissions,
-then let DRR select the next TXQ. Bound the WOE work per AC so that
-concurrent completions cannot sustain a BH-disabled TX loop forever.
-Keep the normal PS, AQL, error and per-burst kick paths intact.
+Subject: [PATCH] wifi: mt76: bound WOE host TX bursts without changing PS scheduling
 
 --- a/tx.c
 +++ b/tx.c
-@@ -540,6 +540,7 @@
+@@ -606,6 +606,7 @@
  	struct ieee80211_tx_info *info;
  	struct sk_buff *skb;
  	int n_frames = 1;
@@ -16,8 +10,8 @@ Keep the normal PS, AQL, error and per-burst kick paths intact.
  	bool stop = false;
  	int idx;
  
-@@ -578,7 +579,10 @@
- 		    test_bit(MT76_RESET, &phy->state) || phy->offchannel)
+@@ -631,7 +632,10 @@
+ 		if (test_bit(MT76_RESET, &phy->state) || phy->offchannel)
  			break;
  
 -		if (stop || mt76_txq_stopped(q))
@@ -28,7 +22,7 @@ Keep the normal PS, AQL, error and per-burst kick paths intact.
  			break;
  
  		skb = mt76_txq_dequeue(phy, mtxq);
-@@ -607,7 +611,8 @@
+@@ -660,7 +664,8 @@
  }
  
  static int
@@ -38,21 +32,9 @@ Keep the normal PS, AQL, error and per-burst kick paths intact.
  {
  	struct mt76_dev *dev = phy->dev;
  	struct ieee80211_txq *txq;
-@@ -651,8 +656,7 @@
- 			 * Completion or PS leave will re-arm it. */
- 			if (n_frames || mt76_txq_stopped(q))
- 				ieee80211_return_txq(phy->hw, txq, false);
--			ret += n_frames;
--			continue;
-+			goto account;
- 		}
- 
- 		if (dev->queue_ops->tx_cleanup &&
-@@ -679,7 +683,13 @@
- 		if (unlikely(n_frames < 0))
+@@ -718,6 +723,11 @@
  			return n_frames;
  
-+account:
  		ret += n_frames;
 +		if (n_frames && mt76_queue_is_zte_woe_tx(q)) {
 +			*woe_budget -= n_frames;
@@ -62,7 +44,7 @@ Keep the normal PS, AQL, error and per-burst kick paths intact.
  	}
  
  	return ret;
-@@ -687,6 +697,7 @@
+@@ -725,6 +735,7 @@
  
  void mt76_txq_schedule(struct mt76_phy *phy, enum mt76_txq_id qid)
  {
@@ -70,7 +52,7 @@ Keep the normal PS, AQL, error and per-burst kick paths intact.
  	int len;
  
  	if (qid >= 4)
-@@ -697,12 +708,19 @@
+@@ -735,12 +746,19 @@
  
  	do {
  		ieee80211_txq_schedule_start(phy->hw, qid);

@@ -757,6 +757,9 @@ fn test_ctl_status_json_fixture_and_flock() {
     fs::write(root.join("sys/class/net/lan1/carrier"), "1\n").unwrap();
     fs::write(root.join("sys/class/net/lan1/speed"), "2500\n").unwrap();
     fs::write(root.join("sys/class/net/lan1/duplex"), "full\n").unwrap();
+    // A present port may have unreadable carrier and stale speed during renegotiation.
+    fs::write(root.join("sys/class/net/lan2/speed"), "1000\n").unwrap();
+    fs::write(root.join("sys/class/net/lan3/carrier"), "0\n").unwrap();
     fs::write(root.join("sys/class/net/br-iptv/operstate"), "up\n").unwrap();
     fs::write(root.join("sys/class/net/br-iptv/carrier"), "1\n").unwrap();
     fs::write(root.join("sys/class/net/br-iptv/bridge/multicast_snooping"), "0\n").unwrap();
@@ -777,8 +780,25 @@ fn test_ctl_status_json_fixture_and_flock() {
     assert!(json.contains(r#""current_ports":["lan1","lan2"]"#));
     assert!(json.contains(r#""pulled_ports":["lan3"]"#));
     assert!(json.contains(r#""igmp_snooping":0,"multicast_querier":0"#));
-    assert!(json.contains(r#""speed":2500,"duplex":"full""#));
+    assert!(json.contains(r#""carrier":1,"speed":2500,"duplex":"full""#));
     assert!(json.contains(r#""url_lan":"http://192.168.1.1:4022""#));
+
+    let check_unknown = |status: &str| {
+        let lan2 = status
+            .split_once(r#""name":"lan2","#)
+            .unwrap().1
+            .split('}')
+            .next()
+            .unwrap();
+        assert!(lan2.contains(r#""present":true"#));
+        assert!(lan2.contains(r#""carrier":null,"speed":null"#), "{lan2}");
+    };
+    check_unknown(&json);
+    assert!(json.contains(r#""carrier":0,"speed":null"#));
+    for bad in ["", "-1", "2", "01", "unknown"] {
+        fs::write(root.join("sys/class/net/lan2/carrier"), bad).unwrap();
+        check_unknown(&build_status_json());
+    }
 
     // Verify shared /var/lock/zte-iptv.flock acquisition & release
     {

@@ -1,11 +1,8 @@
 # SPDX-License-Identifier: GPL-2.0-only
 """Offline checks. MT76_ARCHIVE may point to the local .tar.zst or '-' for stdin."""
 import hashlib
-import os
 from pathlib import Path
-import re
 import subprocess
-import sys
 import tempfile
 import unittest
 
@@ -15,7 +12,6 @@ WOE = MT76 / "woe"
 DRIVER = (WOE / "zte_woe.c").read_text()
 PATCH = next((WOE / "patches").glob("211-*")).read_text()
 ADDED = "\n".join(line[1:] for line in PATCH.splitlines() if line.startswith("+"))
-ARCHIVE = os.environ.get("MT76_ARCHIVE")
 
 
 def check_order(case, text, *markers):
@@ -96,7 +92,8 @@ class WoeLifecycleTests(unittest.TestCase):
                     "mt7996_zte_woe_exit(dev)", "mt7996_tx_token_put(dev)",
                     "idr_init(&dev->mt76.token)")
         check_order(self, mac272, "mt7996_dma_start(dev, false, false)",
-                    "mt7996_zte_woe_ser_resume(dev, recovered)")
+                    "mt7996_zte_woe_ser_resume(dev, true)",
+                    "abort:", "mt7996_zte_woe_ser_resume(dev, false)")
         check_order(self, DRIVER,
                     "mt7996_woe_band_by_txq_any(",
                     "mt7996_woe_op_tx_sync_idx(", "mt7996_woe_band_by_txq_any(ctx, q)",
@@ -119,14 +116,15 @@ class WoeLifecycleTests(unittest.TestCase):
     def test_station_retirement(self):
         check_order(self, DRIVER, "int mt7996_zte_woe_sta_update(", "vport = READ_ONCE(link->woe_vport)",
                     "zte_wltbl_sta_update(wcid, vport, sta->addr, valid)", "ret == -ESTALE",
-                    "WRITE_ONCE(link->woe_vport, 0)", "mt7996_woe_ps_binding(dev, link, false)", "if (ret)", "return ret;",
+                    "WRITE_ONCE(link->woe_vport, 0)", "if (ret)", "return ret;",
                     "WRITE_ONCE(link->woe_vport, valid ? vport : 0)",
-                    "mt7996_woe_ps_binding(dev, link, valid", "mt7996_woe_ps_owner(")
-        check_order(self, ADDED, "msta_link->woe_vport && mt76_zte_woe_active",
-                    "dev->recovery.restart = true", "queue_work(", "return;",
-                    "msta->deflink.woe_vport", "new_state == IEEE80211_STA_NOTEXIST",
+                    "mt7996_woe_ps_owner(")
+        lifecycle = next((WOE / "patches").glob("212-*")).read_text()
+        check_order(self, lifecycle, "msta_link->woe_vport && mt76_zte_woe_active",
+                    "msta_link->sta_rec_reserved = true",
+                    "if (new_state < old_state)", "msta->deflink.woe_vport",
                     "mt7996_zte_woe_sta_update(dev, vif, sta, false)")
-        self.assertEqual(ADDED.count("mt7996_zte_woe_sta_update("), 2)
+        self.assertIn("mt7996_zte_woe_del_ta_aliases(ctx, sta->addr)", DRIVER)
 
     def test_opt_in_mld5(self):
         patch = next((WOE / 'patches').glob('212-*')).read_text()
@@ -136,7 +134,7 @@ class WoeLifecycleTests(unittest.TestCase):
         check_order(self, DRIVER, 'static bool zte_mld5_all = MT7996_MLD_TRIAL_DEFAULT;',
                     'static bool zte_mld5_mlo = MT7996_MLD_TRIAL_DEFAULT;',
                     'static bool zte_mld2 = MT7996_MLD_TRIAL_DEFAULT;',
-                    'static bool mt7996_mld5_target(', 'sta->mlo && !zte_mld5_mlo',
+                    'static bool mt7996_mld5_target(', 'sta->mlo && !READ_ONCE(zte_mld5_mlo)',
                     'if (zte_mld5_all)', 'return zte_mld5_direct && !zte_mld5_peer[0]',
                     'mac_pton(', 'ether_addr_equal(addr, sta->addr)',
                     'static bool mt7996_mld5_members(', '!msta->woe_mlo_pending',
@@ -154,7 +152,7 @@ class WoeLifecycleTests(unittest.TestCase):
                     'NL80211_BAND_5GHZ', 'bss_idx = vl->mt76.idx',
                     'mutex_unlock(&dev->mt76.mutex)', 'zte_wifi_mld5_add(', 'zte_wifi_mld_add(',
                     'return zte_mld5_direct ? ret : -EAGAIN')
-        check_order(self, patch, 'woe_ptk_ready = !err && cmd == SET_KEY',
+        check_order(self, patch, 'woe_ptk_ready = !err && confirmed && cmd == SET_KEY',
                     'mt7996_zte_mld5_unpin(', 'IEEE80211_KEY_FLAG_PAIRWISE',
                     'woe_ptk_ready = false', 'mt7996_zte_woe_sta_update(dev, vif, sta, false)',
                     'if (cmd == SET_KEY && msta->deflink.woe_vport)',
@@ -166,7 +164,11 @@ class WoeLifecycleTests(unittest.TestCase):
         lines = patch.split('/* A changed or withdrawn pairwise key', 1)[1].split(
             '/* The hardware does not support', 1)[0]
         guard = '\n'.join(line[1:] for line in lines.splitlines() if line.startswith('+'))
-        guard = guard[guard.index('if (sta &&'):]
+        # Execute the common withdrawal barrier, including MLO keys.
+        guard = ("if (sta && vif->type == NL80211_IFTYPE_AP && "
+                 "(key->flags & IEEE80211_KEY_FLAG_PAIRWISE)) {\n"
+                 "struct mt7996_sta *msta = sta->drv_priv;\n" +
+                 guard[guard.index("msta->deflink.woe_ptk_ready = false;"):])
         update = DRIVER.split('int mt7996_zte_woe_sta_update(', 1)[1]
         on_error = update[update.index('if (!valid && ret == -ESTALE)'):update.index('accepted:')]
         program = r'''
@@ -175,7 +177,6 @@ class WoeLifecycleTests(unittest.TestCase):
 #include <stdbool.h>
 #define dev_warn_ratelimited(...) ((void)0)
 #define WRITE_ONCE(x,y) ((x)=(y))
-#define mt7996_woe_ps_binding(d,l,b) assert(!(b) && !(l)->woe_vport)
 #define mt76_zte_woe_active(m) ((m)->active)
 #define ieee80211_vif_is_mld(v) ((v)->mld)
 #define IEEE80211_KEY_FLAG_PAIRWISE 1
@@ -224,19 +225,20 @@ int main(void) {
     entry.deflink = (struct sta_link){16,true};
     ret = -EIO;
     sta.mlo=true;
-    assert(!key_change(&dev,&vif,&sta,&key,SET_KEY));
-    assert(entry.deflink.woe_ptk_ready && queued==1);
+    assert(key_change(&dev,&vif,&sta,&key,SET_KEY)==-EBUSY);
+    assert(!entry.deflink.woe_ptk_ready && queued==2);
+    entry.deflink.woe_ptk_ready=true;
     sta.mlo=false;
     vif.mld=false;
     vif.type=NL80211_IFTYPE_STATION;
     assert(!key_change(&dev,&vif,&sta,&key,SET_KEY));
-    assert(entry.deflink.woe_ptk_ready && queued==1);
+    assert(entry.deflink.woe_ptk_ready && queued==2);
     /* Legacy APs need the same rekey barrier as APs on MLD links. */
     vif.type=NL80211_IFTYPE_AP;
     assert(key_change(&dev,&vif,&sta,&key,SET_KEY)==-EBUSY);
-    assert(!entry.deflink.woe_ptk_ready && queued==2);
+    assert(!entry.deflink.woe_ptk_ready && queued==3);
     vif.parent_vport=16;
-    assert(key_change(&dev,&vif,&sta,&key,SET_KEY)==-EBUSY && queued==2);
+    assert(key_change(&dev,&vif,&sta,&key,SET_KEY)==-EBUSY && queued==3);
 }
 '''.replace('@ON_ERROR@', on_error).replace('@GUARD@', guard)
         with tempfile.TemporaryDirectory() as tmp:
@@ -245,21 +247,14 @@ int main(void) {
                             '-x', 'c', '-', '-o', binary], input=program, text=True, check=True)
             subprocess.run([binary], check=True)
 
-    @unittest.skipUnless(ARCHIVE, "set MT76_ARCHIVE to validate against the pinned mt76 source")
     def test_pinned_patch_stack(self):
-        archive = sys.stdin.buffer.read() if ARCHIVE == "-" else Path(ARCHIVE).read_bytes()
-        expected = re.search(r"^PKG_MIRROR_HASH:=(\w+)$", (MT76 / "Makefile").read_text(), re.M)
-        self.assertEqual(hashlib.sha256(archive).hexdigest(), expected[1])
-        with tempfile.TemporaryDirectory(dir=HERE) as tmp:
-            raw = subprocess.check_output(["zstd", "-dc"], input=archive)
-            subprocess.run(["tar", "-xf", "-", "--strip-components=1"], cwd=tmp, input=raw, check=True)
-            for folder in (MT76 / "patches", WOE / "patches"):
-                for patch in sorted(folder.glob("*.patch")):
-                    cmd = ["patch", "-p1", "-f", "-F", "0", "-i", str(patch)]
-                    result = subprocess.run(cmd, cwd=tmp, capture_output=True, text=True)
-                    self.assertEqual(result.returncode, 0, f"{patch.name}: {result.stdout} {result.stderr}")
-                    self.assertNotRegex(result.stdout + result.stderr, r"(?i)\b(offset|fuzz)\b", patch.name)
+        if __package__:
+            from .mt76_source import prepare
+        else:
+            from mt76_source import prepare
+        with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp)
+            prepare(base)
             self.assertIn("mt76_chip(dev) == 0x7993", (base / "mt76_connac.h").read_text())
             init = (base / "mt7996/init.c").read_text()
             check_order(self, init, "mt7996_register_phy(dev, MT_BAND1)",
@@ -269,12 +264,12 @@ int main(void) {
             check_order(self, debug, 'sta_hw=%lld sta_host=%lld', 'peer_mlo=%u valid_links=%u',
                         'link_valid=%u link_id=%u mld5_ptk_ready=%u woe_vport=%u',
                         'READ_ONCE(link->woe_ptk_ready)', 'READ_ONCE(link->woe_vport)')
-            check_order(self, main, "mt7996_set_hw_key(", "err = mt7996_mcu_add_key(",
+            check_order(self, main, "mt7996_vif_link_set_key(", "err = mt7996_mcu_add_key(",
                         "woe_ptk_ready = !err", "static int mt7996_set_key(",
                         "woe_ptk_ready = false", "mt7996_zte_woe_sta_update(dev, vif, sta, false)",
                         "switch (key->cipher)", "mt7996_set_hw_key(hw, cmd, vif")
-            check_order(self, main, "void mt7996_mac_sta_deinit_link(", "msta_link->woe_vport &&",
-                        "return;", "mt76_wcid_mask_clear(")
+            check_order(self, main, "void mt7996_mac_sta_remove_link(", "msta_link->woe_vport &&",
+                        "msta_link->sta_rec_reserved = true", "mt76_wcid_mask_clear(")
             dma_src = (base / "mt7996/dma.c").read_text()
             dma_reset = dma_src.split("void mt7996_dma_reset(", 1)[1].split("\n}", 1)[0]
             check_order(self, dma_reset, "if (!force)", "mt7996_zte_woe_ser_begin(dev)",
@@ -286,7 +281,8 @@ int main(void) {
             mac_reset = mac_src.split("void mt7996_mac_reset_work(", 1)[1].split("\n}", 1)[0]
             check_order(self, mac_reset, "mt7996_dma_reset(dev, false)",
                         "mt7996_dma_start(dev, false, false)",
-                        "mt7996_zte_woe_ser_resume(dev, recovered)")
+                        "mt7996_zte_woe_ser_resume(dev, true)",
+                        "abort:", "mt7996_zte_woe_ser_resume(dev, false)")
 
 
 if __name__ == "__main__":

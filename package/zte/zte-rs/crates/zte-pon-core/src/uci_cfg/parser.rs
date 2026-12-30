@@ -238,6 +238,11 @@ pub fn apply_common_pon_opt(cfg: &mut UciCfg, key: &str, val: &str, only_if_empt
                 cfg.ctc_oui = oui;
             }
         }
+        "huawei_compat" if !val.is_empty() => {
+            cfg.huawei_compat = !(val == "0"
+                || val.eq_ignore_ascii_case("false")
+                || val.eq_ignore_ascii_case("off"));
+        }
         "ge_ports" if !val.is_empty() => {
             if let Ok(gp) = val.parse::<u32>() {
                 if (1..=8).contains(&gp) {

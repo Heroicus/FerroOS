@@ -66,7 +66,17 @@ pub mod me_class {
     pub const PRIORITY_QUEUE: u16 = 277;
     pub const TRAFFIC_SCHEDULER: u16 = 278;
     pub const MULTICAST_GEM_INTERWORKING_TP: u16 = 281;
+    /// ITU-T G.988 §9.3.27 Multicast operations profile.
+    pub const MULTICAST_OPERATIONS_PROFILE: u16 = 309;
+    /// ITU-T G.988 §9.3.28 Multicast subscriber config info.
+    pub const MULTICAST_SUBSCRIBER_CONFIG_INFO: u16 = 310;
+    /// ITU-T G.988 Table 11.2.4-1 ME 318 (File transfer controller).
+    pub const FILE_TRANSFER_CONTROLLER: u16 = 318;
     pub const VEIP: u16 = 329;
+    /// ITU-T G.988 §9.5.6 & Table 11.2.4-1 ME 349 (Power over Ethernet control).
+    pub const POWER_OVER_ETHERNET_CONTROL: u16 = 349;
+    /// ZTE vendor-specific sub-ONT LED indicator control ME (only when exposed in ONU MIB).
+    pub const ZTE_VENDOR_LED_CONTROL: u16 = 65322;
     pub const CTC_LOID: u16 = 65530;
 }
 
@@ -689,6 +699,10 @@ pub struct DiscoveredMib {
     pub priority_queues: Vec<PriorityQueueInfo>,
     /// 发现的 `Traffic scheduler` (ME 278) 实例及其属性。
     pub traffic_schedulers: Vec<TrafficSchedulerInfo>,
+    /// 发现的 `Power over Ethernet control` (ITU-T G.988 §9.5.6 ME 349) 实例号列表。
+    pub poe_instances: Vec<u16>,
+    /// 发现的厂商私有 LED 控制 ME (`ZTE_VENDOR_LED_CONTROL`) 实例号列表。
+    pub led_instances: Vec<u16>,
     /// ONU-G (ME 256) attr 4 `Traffic management option`：
     /// 0/2=优先队列调度（GEM CTP attr4 指向上游 PQ），1=速率整形（attr4 指向 T-CONT）。
     pub onu_traffic_management_option: Option<u8>,
@@ -824,6 +838,122 @@ pub struct AniGOpticalDiag {
     pub bias_current_ma: Option<f64>,
     pub temperature_c: Option<f64>,
     pub voltage_v: Option<f64>,
+}
+
+/// Honest capability-aware OMCI outcome: never fakes success when an ONU lacks an optional ME.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OmciCapResult<T> {
+    Supported(T),
+    Unsupported { me_class: u16, reason: String },
+}
+
+/// ITU-T G.988 §9.5.6 ME 349 Attr 4 `Power detection status` (IEEE 802.3 aPSEPowerDetectionStatus).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PoeDetectionStatus {
+    Disabled,
+    Searching,
+    DeliveringPower,
+    Fault,
+    Test,
+    OtherFault,
+    Unknown(u8),
+}
+
+impl PoeDetectionStatus {
+    pub const fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::Disabled,
+            2 => Self::Searching,
+            3 => Self::DeliveringPower,
+            4 => Self::Fault,
+            5 => Self::Test,
+            6 => Self::OtherFault,
+            other => Self::Unknown(other),
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Disabled => "disabled",
+            Self::Searching => "searching",
+            Self::DeliveringPower => "delivering_power",
+            Self::Fault => "fault",
+            Self::Test => "test",
+            Self::OtherFault => "other_fault",
+            Self::Unknown(_) => "unknown",
+        }
+    }
+}
+
+/// ITU-T G.988 §9.5.6 ME 349 Attr 5 `Power class` (IEEE 802.3af/at PD classification).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PoePowerClass {
+    Class0,
+    Class1,
+    Class2,
+    Class3,
+    Class4,
+    Unknown(u8),
+}
+
+impl PoePowerClass {
+    pub const fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::Class0,
+            2 => Self::Class1,
+            3 => Self::Class2,
+            4 => Self::Class3,
+            5 => Self::Class4,
+            other => Self::Unknown(other),
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Class0 => "Class 0 (≤15.4W)",
+            Self::Class1 => "Class 1 (≤4.0W)",
+            Self::Class2 => "Class 2 (≤7.0W)",
+            Self::Class3 => "Class 3 (≤15.4W)",
+            Self::Class4 => "Class 4 (≤30.0W PoE+)",
+            Self::Unknown(_) => "未知等级",
+        }
+    }
+
+    pub const fn max_power_mw(self) -> u32 {
+        match self {
+            Self::Class0 | Self::Class3 => 15_400,
+            Self::Class1 => 4_000,
+            Self::Class2 => 7_000,
+            Self::Class4 => 30_000,
+            Self::Unknown(_) => 15_400,
+        }
+    }
+}
+
+/// Decoded ITU-T G.988 §9.5.6 ME 349 (`Power over Ethernet control`) port telemetry snapshot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PoePortStatus {
+    pub uni_instance: u16,
+    pub capabilities: u16,
+    pub power_pair_pinout: u8,
+    pub operational_enabled: bool,
+    pub detection_status: PoeDetectionStatus,
+    pub power_class: PoePowerClass,
+    pub power_priority: u8,
+    pub current_power_mw: Option<u32>,
+    pub max_power_mw: Option<u32>,
+}
+
+/// One-click IPTV LAN port VLAN binding parameters (ITU-T G.988 ME 171 + ME 84 + ME 11).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IptvPortBindSpec {
+    pub uni_entity_id: u16,
+    pub bridge_port_inst: u16,
+    pub ext_vlan_entity_id: u16,
+    pub enabled: bool,
+    pub vlan_id: u16,
+    pub multicast_vlan: Option<u16>,
+    pub pbit: u8,
 }
 
 /// 透明桥接完整下发结果报告。
@@ -1110,6 +1240,8 @@ impl OmciMaster {
                 ani_g_instances: vec![0x8001],
                 priority_queues: Vec::new(),
                 traffic_schedulers: Vec::new(),
+                poe_instances: Vec::new(),
+                led_instances: Vec::new(),
                 onu_traffic_management_option: None,
                 used_fallback: true,
                 uploaded_entries: 0,
@@ -1143,6 +1275,8 @@ impl OmciMaster {
         let mut tconts = BTreeSet::new();
         let mut unis = BTreeSet::new();
         let mut ani_gs = BTreeSet::new();
+        let mut poe_instances = BTreeSet::new();
+        let mut led_instances = BTreeSet::new();
         let mut priority_queues: std::collections::BTreeMap<u16, PriorityQueueInfo> =
             std::collections::BTreeMap::new();
         let mut traffic_schedulers: std::collections::BTreeMap<u16, TrafficSchedulerInfo> =
@@ -1188,6 +1322,12 @@ impl OmciMaster {
                 }
                 me_class::ANI_G => {
                     ani_gs.insert(reported_inst);
+                }
+                me_class::POWER_OVER_ETHERNET_CONTROL => {
+                    poe_instances.insert(reported_inst);
+                }
+                me_class::ZTE_VENDOR_LED_CONTROL => {
+                    led_instances.insert(reported_inst);
                 }
                 me_class::ONU_G if reported_inst == 0 => {
                     // ONU-G attrs 1..4: vendor id (4), version (14), serial (8),
@@ -1273,6 +1413,8 @@ impl OmciMaster {
             ani_g_instances: ani_gs.into_iter().collect(),
             priority_queues: priority_queues.into_values().collect(),
             traffic_schedulers: traffic_schedulers.into_values().collect(),
+            poe_instances: poe_instances.into_iter().collect(),
+            led_instances: led_instances.into_iter().collect(),
             onu_traffic_management_option,
             used_fallback: false,
             uploaded_entries,
@@ -2300,6 +2442,487 @@ impl OmciMaster {
             steps_executed: steps,
         })
     }
+
+    /// Read ITU-T G.988 §9.5.6 ME 349 (`Power over Ethernet control`) port telemetry.
+    ///
+    /// Returns [`OmciCapResult::Unsupported`] honestly when the sub-ONT does not expose
+    /// ME 349 (non-PoE sub-ONT) instead of faking success.
+    pub fn query_poe_port_status(
+        &self,
+        transport: &dyn OmciTransport,
+        family: PonFamily,
+        onu_id: u16,
+        format: OmciFormat,
+        uni_instance: u16,
+    ) -> Result<OmciCapResult<PoePortStatus>> {
+        // Attrs 1..=6 (mask 0xFC00): capabilities(2B) + pinout(1B) + oper(1B) + detect(1B) + class(1B) + priority(1B)
+        let req = OmciMessage::new_request(
+            self.alloc_tci(),
+            OmciMsgType::Get,
+            format,
+            me_class::POWER_OVER_ETHERNET_CONTROL,
+            uni_instance,
+            0xFC00u16.to_be_bytes().to_vec(),
+        );
+        let resp = self.send_and_decode(transport, family, onu_id, &req)?;
+        let code = resp.contents.first().copied().unwrap_or(1);
+        let result = OmciResult::from_u8(code);
+        match result {
+            OmciResult::NotSupported | OmciResult::UnknownEntity | OmciResult::UnknownInstance => {
+                return Ok(OmciCapResult::Unsupported {
+                    me_class: me_class::POWER_OVER_ETHERNET_CONTROL,
+                    reason: format!(
+                        "从光猫端口 0x{uni_instance:04X} 未暴露 ITU-T G.988 ME 349 (PoE Control): {}",
+                        result.label_zh()
+                    ),
+                });
+            }
+            OmciResult::Success | OmciResult::AttrFailedOrUnknown => {}
+            other => {
+                return Err(OltError::Protocol(format!(
+                    "读取 PoE ME 349 状态失败: {} (码={})",
+                    other.label_zh(),
+                    code
+                )));
+            }
+        }
+        if resp.contents.len() < 3 {
+            return Err(OltError::Protocol("PoE ME 349 Get 响应长度不足".to_string()));
+        }
+        let ret_mask = u16::from_be_bytes([resp.contents[1], resp.contents[2]]);
+        if ret_mask == 0 {
+            return Ok(OmciCapResult::Unsupported {
+                me_class: me_class::POWER_OVER_ETHERNET_CONTROL,
+                reason: "从光猫未返回任何有效的 ME 349 PoE 属性".to_string(),
+            });
+        }
+        let mut status = parse_poe_me349_attrs(uni_instance, ret_mask, &resp.contents[3..]);
+
+        // Optional Attr 13 (`0x0008`): Current power consumption (4B unsigned milliwatts).
+        let pwr_req = OmciMessage::new_request(
+            self.alloc_tci(),
+            OmciMsgType::Get,
+            format,
+            me_class::POWER_OVER_ETHERNET_CONTROL,
+            uni_instance,
+            0x0008u16.to_be_bytes().to_vec(),
+        );
+        if let Ok(pwr_resp) = self.send_and_decode(transport, family, onu_id, &pwr_req) {
+            if pwr_resp.contents.first().copied() == Some(OmciResult::Success as u8)
+                && pwr_resp.contents.len() >= 7
+            {
+                let p_mask = u16::from_be_bytes([pwr_resp.contents[1], pwr_resp.contents[2]]);
+                if (p_mask & 0x0008) != 0 {
+                    let mw = u32::from_be_bytes([
+                        pwr_resp.contents[3],
+                        pwr_resp.contents[4],
+                        pwr_resp.contents[5],
+                        pwr_resp.contents[6],
+                    ]);
+                    status.current_power_mw = Some(mw);
+                }
+            }
+        }
+
+        Ok(OmciCapResult::Supported(status))
+    }
+
+    /// Control PoE power feed on a PPTP Ethernet UNI (`ME 11 Attr 15 = Power control`, mask `0x0002`,
+    /// ITU-T G.988 §9.5.1) and optionally set `ME 349 Attr 6 = Power priority` (`1=critical, 2=high, 3=low`).
+    ///
+    /// Returns [`OmciCapResult::Unsupported`] honestly if the sub-ONT rejects the PoE attribute.
+    #[allow(clippy::too_many_arguments)]
+    pub fn set_poe_port_power(
+        &self,
+        transport: &dyn OmciTransport,
+        family: PonFamily,
+        onu_id: u16,
+        format: OmciFormat,
+        uni_instance: u16,
+        enabled: bool,
+        power_priority: Option<u8>,
+    ) -> Result<OmciCapResult<()>> {
+        if let Some(prio) = power_priority {
+            if !(1..=3).contains(&prio) {
+                return Err(OltError::InvalidArg(
+                    "PoE power_priority 必须为 1(critical)、2(high) 或 3(low)".to_string(),
+                ));
+            }
+        }
+        // ITU-T G.988 §9.5.1 PPTP Ethernet UNI Attr 15 (Power control, mask 0x0002): 0=disable, 1=enable.
+        let mut body = Vec::with_capacity(3);
+        body.extend_from_slice(&0x0002u16.to_be_bytes());
+        body.push(u8::from(enabled));
+        let req = OmciMessage::new_request(
+            self.alloc_tci(),
+            OmciMsgType::Set,
+            format,
+            me_class::PPTP_ETHERNET_UNI,
+            uni_instance,
+            body,
+        );
+        let resp = self.send_and_decode(transport, family, onu_id, &req)?;
+        let code = resp.contents.first().copied().unwrap_or(1);
+        let res = OmciResult::from_u8(code);
+        match res {
+            OmciResult::NotSupported
+            | OmciResult::UnknownEntity
+            | OmciResult::UnknownInstance
+            | OmciResult::AttrFailedOrUnknown => {
+                return Ok(OmciCapResult::Unsupported {
+                    me_class: me_class::POWER_OVER_ETHERNET_CONTROL,
+                    reason: format!(
+                        "从光猫端口 0x{uni_instance:04X} 不支持 PPTP Ethernet UNI PoE 供电控制: {}",
+                        res.label_zh()
+                    ),
+                });
+            }
+            OmciResult::Success => {}
+            other => {
+                return Err(OltError::Protocol(format!(
+                    "设置 PoE 端口供电开关失败: {} (码={})",
+                    other.label_zh(),
+                    code
+                )));
+            }
+        }
+
+        if let Some(prio) = power_priority {
+            let mut prio_body = Vec::with_capacity(3);
+            prio_body.extend_from_slice(&0x0400u16.to_be_bytes()); // ME 349 Attr 6: Power priority
+            prio_body.push(prio);
+            let prio_req = OmciMessage::new_request(
+                self.alloc_tci(),
+                OmciMsgType::Set,
+                format,
+                me_class::POWER_OVER_ETHERNET_CONTROL,
+                uni_instance,
+                prio_body,
+            );
+            let prio_resp = self.send_and_decode(transport, family, onu_id, &prio_req)?;
+            let p_code = prio_resp.contents.first().copied().unwrap_or(1);
+            let p_res = OmciResult::from_u8(p_code);
+            if matches!(
+                p_res,
+                OmciResult::NotSupported | OmciResult::UnknownEntity | OmciResult::UnknownInstance
+            ) {
+                return Ok(OmciCapResult::Unsupported {
+                    me_class: me_class::POWER_OVER_ETHERNET_CONTROL,
+                    reason: format!(
+                        "从光猫端口 0x{uni_instance:04X} 未暴露 ME 349 PoE 优先级控制: {}",
+                        p_res.label_zh()
+                    ),
+                });
+            }
+            Self::check_result(&prio_resp, false, "设置 ME 349 PoE 优先级")?;
+        }
+
+        Ok(OmciCapResult::Supported(()))
+    }
+
+    /// One-click IPTV port VLAN binding/unbinding on a PPTP Ethernet UNI using ITU-T G.988
+    /// `ME 171` (Extended VLAN Tagging) + `ME 84` (VLAN Tagging Filter) + `ME 11` (PPTP Ethernet UNI).
+    pub fn configure_iptv_port_binding(
+        &self,
+        transport: &dyn OmciTransport,
+        family: PonFamily,
+        onu_id: u16,
+        format: OmciFormat,
+        spec: IptvPortBindSpec,
+    ) -> Result<()> {
+        if spec.pbit > 7 {
+            return Err(OltError::InvalidArg("IPTV pbit 必须在 0..=7 范围内".to_string()));
+        }
+        if spec.enabled {
+            if !(1..=4094).contains(&spec.vlan_id) {
+                return Err(OltError::InvalidArg(
+                    "启用 IPTV 端口绑定时 vlan_id 必须在 1..=4094 范围内".to_string(),
+                ));
+            }
+            if let Some(mv) = spec.multicast_vlan {
+                if !(1..=4094).contains(&mv) {
+                    return Err(OltError::InvalidArg(
+                        "IPTV multicast_vlan 必须在 1..=4094 范围内".to_string(),
+                    ));
+                }
+            }
+
+            // 1. Ensure ME 171 exists with IPTV tagging rules (untagged -> TagPvid, tagged -> pass-through)
+            let create = |kind: u8, ptr: u16| {
+                let [hi, lo] = ptr.to_be_bytes();
+                let req = OmciMessage::new_request(
+                    self.alloc_tci(),
+                    OmciMsgType::Create,
+                    format,
+                    me_class::EXT_VLAN_TAGGING_OP_CONFIG_DATA,
+                    spec.ext_vlan_entity_id,
+                    vec![kind, hi, lo],
+                );
+                self.send_and_decode(transport, family, onu_id, &req)
+            };
+            let mut create_resp = create(2, spec.uni_entity_id)?;
+            if matches!(create_resp.contents.first(), Some(1 | 3)) {
+                create_resp = create(0, spec.bridge_port_inst)?;
+            }
+            Self::check_result(&create_resp, true, "创建 IPTV 扩展 VLAN 实体 (ME 171)")?;
+
+            let mut tpid_body = Vec::with_capacity(7);
+            tpid_body.extend_from_slice(&0x3800u16.to_be_bytes());
+            tpid_body.extend_from_slice(&0x8100u16.to_be_bytes());
+            tpid_body.extend_from_slice(&0x8100u16.to_be_bytes());
+            tpid_body.push(0x00);
+            let tpid_req = OmciMessage::new_request(
+                self.alloc_tci(),
+                OmciMsgType::Set,
+                format,
+                me_class::EXT_VLAN_TAGGING_OP_CONFIG_DATA,
+                spec.ext_vlan_entity_id,
+                tpid_body,
+            );
+            let tpid_resp = self.send_and_decode(transport, family, onu_id, &tpid_req)?;
+            Self::check_result(&tpid_resp, false, "配置 IPTV 扩展 VLAN TPID")?;
+
+            for rule in build_iptv_ext_vlan_rules(spec.vlan_id, spec.pbit, spec.multicast_vlan) {
+                let mut rule_body = Vec::with_capacity(18);
+                rule_body.extend_from_slice(&0x0400u16.to_be_bytes());
+                rule_body.extend_from_slice(&rule);
+                let rule_req = OmciMessage::new_request(
+                    self.alloc_tci(),
+                    OmciMsgType::Set,
+                    format,
+                    me_class::EXT_VLAN_TAGGING_OP_CONFIG_DATA,
+                    spec.ext_vlan_entity_id,
+                    rule_body,
+                );
+                let rule_resp = self.send_and_decode(transport, family, onu_id, &rule_req)?;
+                Self::check_result(&rule_resp, false, "写入 IPTV 扩展 VLAN 规则 (ME 171)")?;
+            }
+
+            // 2. Program ME 84 (VLAN Tagging Filter Data) on UNI bridge port with IPTV VLAN + optional multicast VLAN
+            let mut vids = vec![spec.vlan_id];
+            if let Some(mv) = spec.multicast_vlan {
+                if mv != spec.vlan_id {
+                    vids.push(mv);
+                }
+            }
+            let filter_payload = build_vlan_tagging_filter_payload(&vids)?;
+            let create_f = OmciMessage::new_request(
+                self.alloc_tci(),
+                OmciMsgType::Create,
+                format,
+                me_class::VLAN_TAGGING_FILTER_DATA,
+                spec.bridge_port_inst,
+                filter_payload.clone(),
+            );
+            let f_resp = self.send_and_decode(transport, family, onu_id, &create_f)?;
+            let f_code = f_resp.contents.first().copied().unwrap_or(1);
+            if OmciResult::from_u8(f_code) == OmciResult::InstanceExists {
+                let mut set_body = Vec::with_capacity(2 + filter_payload.len());
+                set_body.extend_from_slice(&0xE000u16.to_be_bytes()); // Attr 1 | Attr 2 | Attr 3
+                set_body.extend_from_slice(&filter_payload);
+                let set_f = OmciMessage::new_request(
+                    self.alloc_tci(),
+                    OmciMsgType::Set,
+                    format,
+                    me_class::VLAN_TAGGING_FILTER_DATA,
+                    spec.bridge_port_inst,
+                    set_body,
+                );
+                let sf_resp = self.send_and_decode(transport, family, onu_id, &set_f)?;
+                Self::check_result(&sf_resp, false, "更新 IPTV VLAN 过滤表 (ME 84)")?;
+            } else {
+                Self::check_result(&f_resp, true, "创建 IPTV VLAN 过滤表 (ME 84)")?;
+            }
+
+            // 3. Ensure PPTP Ethernet UNI (ME 11) is unlocked
+            self.unlock_uni(
+                transport,
+                family,
+                onu_id,
+                format,
+                UniKind::PptpEth,
+                spec.uni_entity_id,
+            )?;
+            Ok(())
+        } else {
+            // Unbind IPTV: restore transparent forwarding on ME 171 and remove ME 84 VLAN filter
+            let _ = self.configure_ext_vlan_tagging(
+                transport,
+                family,
+                onu_id,
+                format,
+                spec.ext_vlan_entity_id,
+                spec.bridge_port_inst,
+                UniKind::PptpEth,
+                spec.uni_entity_id,
+                VlanTagMode::Transparent,
+            )?;
+            let del_f = OmciMessage::new_request(
+                self.alloc_tci(),
+                OmciMsgType::Delete,
+                format,
+                me_class::VLAN_TAGGING_FILTER_DATA,
+                spec.bridge_port_inst,
+                Vec::new(),
+            );
+            let d_resp = self.send_and_decode(transport, family, onu_id, &del_f)?;
+            let d_code = d_resp.contents.first().copied().unwrap_or(1);
+            let d_res = OmciResult::from_u8(d_code);
+            if !matches!(
+                d_res,
+                OmciResult::Success | OmciResult::UnknownInstance | OmciResult::UnknownEntity
+            ) {
+                return Err(OltError::Protocol(format!(
+                    "删除 IPTV VLAN 过滤表 (ME 84) 失败: {} (码={})",
+                    d_res.label_zh(),
+                    d_code
+                )));
+            }
+            Ok(())
+        }
+    }
+
+    /// Toggle sub-ONT LED indicator via a discovered vendor OMCI LED ME (e.g. `ZTE_VENDOR_LED_CONTROL`).
+    ///
+    /// Returns [`OmciCapResult::Unsupported`] honestly if the ONU does not expose the ME.
+    #[allow(clippy::too_many_arguments)]
+    pub fn set_onu_led_indicator(
+        &self,
+        transport: &dyn OmciTransport,
+        family: PonFamily,
+        onu_id: u16,
+        format: OmciFormat,
+        me_class_id: u16,
+        me_instance: u16,
+        enabled: bool,
+    ) -> Result<OmciCapResult<()>> {
+        let mut body = Vec::with_capacity(3);
+        body.extend_from_slice(&0x8000u16.to_be_bytes()); // Attr 1: LED enable (0=off, 1=on)
+        body.push(u8::from(enabled));
+        let req = OmciMessage::new_request(
+            self.alloc_tci(),
+            OmciMsgType::Set,
+            format,
+            me_class_id,
+            me_instance,
+            body,
+        );
+        let resp = self.send_and_decode(transport, family, onu_id, &req)?;
+        let code = resp.contents.first().copied().unwrap_or(1);
+        let res = OmciResult::from_u8(code);
+        match res {
+            OmciResult::NotSupported
+            | OmciResult::UnknownEntity
+            | OmciResult::UnknownInstance
+            | OmciResult::AttrFailedOrUnknown => Ok(OmciCapResult::Unsupported {
+                me_class: me_class_id,
+                reason: format!(
+                    "从光猫未暴露 OMCI 指示灯控制 ME {me_class_id}: {}",
+                    res.label_zh()
+                ),
+            }),
+            OmciResult::Success => Ok(OmciCapResult::Supported(())),
+            other => Err(OltError::Protocol(format!(
+                "设置从光猫 LED 指示灯失败: {} (码={})",
+                other.label_zh(),
+                code
+            ))),
+        }
+    }
+}
+
+/// Decode ITU-T G.988 §9.5.6 ME 349 (`Power over Ethernet control`) attribute bytes given `attr_mask`.
+pub fn parse_poe_me349_attrs(uni_instance: u16, attr_mask: u16, data: &[u8]) -> PoePortStatus {
+    // Attrs 1..=13 byte widths per ITU-T G.988 §9.5.6:
+    // 1: capabilities(2), 2: pinout(1), 3: oper_state(1), 4: detection_status(1),
+    // 5: power_class(1), 6: priority(1), 7..11: 5x 2B counters, 12: pse_class_ctrl(1), 13: current_power_mw(4)
+    const WIDTHS: &[usize] = &[2, 1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 1, 4];
+    let mut capabilities = 0u16;
+    let mut power_pair_pinout = 1u8;
+    let mut operational_enabled = false;
+    let mut detection_status = PoeDetectionStatus::Disabled;
+    let mut power_class = PoePowerClass::Class0;
+    let mut power_priority = 3u8;
+    let mut current_power_mw = None;
+
+    for (attr_num, val) in masked_attributes(attr_mask, WIDTHS, data) {
+        match (attr_num, val.len()) {
+            (1, 2) => capabilities = u16::from_be_bytes([val[0], val[1]]),
+            (2, 1) => power_pair_pinout = val[0],
+            (3, 1) => operational_enabled = val[0] == 0, // G.988: 0 = enabled, 1 = disabled
+            (4, 1) => detection_status = PoeDetectionStatus::from_u8(val[0]),
+            (5, 1) => power_class = PoePowerClass::from_u8(val[0]),
+            (6, 1) => power_priority = val[0],
+            (13, 4) => {
+                current_power_mw = Some(u32::from_be_bytes([val[0], val[1], val[2], val[3]]));
+            }
+            _ => {}
+        }
+    }
+
+    PoePortStatus {
+        uni_instance,
+        capabilities,
+        power_pair_pinout,
+        operational_enabled,
+        detection_status,
+        power_class,
+        power_priority,
+        current_power_mw,
+        max_power_mw: Some(power_class.max_power_mw()),
+    }
+}
+
+/// Build ITU-T G.988 §9.3.13 16-byte Extended VLAN Tagging Operation rules (ME 171)
+/// for one-click IPTV port binding (untagged STB -> TagPvid, plus tagged IPTV / multicast pass-through).
+pub fn build_iptv_ext_vlan_rules(
+    vlan_id: u16,
+    pbit: u8,
+    multicast_vlan: Option<u16>,
+) -> Vec<[u8; 16]> {
+    let mut rules = build_ext_vlan_rules(VlanTagMode::TagPvid { vlan_id, pbit });
+    // Tagged frames matching IPTV VLAN pass through transparently
+    let vid_filter = (8u32 << 28) | (u32::from(vlan_id & 0x0FFF) << 15);
+    rules.push(pack_ext_vlan_rule(
+        0xF800_0000,
+        vid_filter,
+        0x000F_0000,
+        0x000F_0000,
+    ));
+    if let Some(mv) = multicast_vlan {
+        if mv != vlan_id && (1..=4094).contains(&mv) {
+            let mv_filter = (8u32 << 28) | (u32::from(mv & 0x0FFF) << 15);
+            rules.push(pack_ext_vlan_rule(
+                0xF800_0000,
+                mv_filter,
+                0x000F_0000,
+                0x000F_0000,
+            ));
+        }
+    }
+    rules
+}
+
+/// Build ITU-T G.988 §9.3.11 ME 84 (`VLAN tagging filter data`) Create/Set payload:
+/// 24-byte VLAN filter list (up to 12 VIDs) + 1B forward_op (`0x10`) + 1B number_of_entries.
+pub fn build_vlan_tagging_filter_payload(vlan_ids: &[u16]) -> Result<Vec<u8>> {
+    if vlan_ids.is_empty() || vlan_ids.len() > 12 {
+        return Err(OltError::InvalidArg(
+            "ME 84 VLAN 过滤表条目数必须在 1..=12 范围内".to_string(),
+        ));
+    }
+    let mut buf = vec![0u8; 26];
+    for (idx, &vid) in vlan_ids.iter().enumerate() {
+        if !(1..=4094).contains(&vid) {
+            return Err(OltError::InvalidArg(format!(
+                "ME 84 VLAN ID 超出有效范围 (1..=4094): {vid}"
+            )));
+        }
+        buf[idx * 2..idx * 2 + 2].copy_from_slice(&(vid & 0x0FFF).to_be_bytes());
+    }
+    buf[24] = 0x10; // Forward operation 0x10: bridge untagged, filter tagged by VID list
+    buf[25] = vlan_ids.len() as u8;
+    Ok(buf)
 }
 
 /// 构造 ITU-T G.988 §9.3.13 16 字节扩展 VLAN 规则条目。
@@ -2581,5 +3204,343 @@ mod loid_tests {
         ] {
             assert!(get(tx).is_err());
         }
+    }
+}
+
+#[cfg(test)]
+mod oem_me_tests {
+    use super::*;
+    use std::collections::BTreeMap;
+    use std::sync::Mutex;
+
+    #[derive(Default)]
+    struct OemMockState {
+        poe_ports: BTreeMap<u16, (bool, u8, u32)>, // uni_inst -> (enabled, priority, mw)
+        has_led_me: bool,
+        led_enabled: Option<bool>,
+        vlan_filters: BTreeMap<u16, Vec<u16>>,
+        ext_vlan_rules: BTreeMap<u16, Vec<[u8; 16]>>,
+        unlocked_unis: Vec<u16>,
+    }
+
+    struct OemMockTransport {
+        state: Mutex<OemMockState>,
+    }
+
+    impl OemMockTransport {
+        fn new(state: OemMockState) -> Self {
+            Self {
+                state: Mutex::new(state),
+            }
+        }
+    }
+
+    impl OmciTransport for OemMockTransport {
+        fn exchange(&self, _family: PonFamily, _onu_id: u16, tx: &[u8]) -> Result<Vec<u8>> {
+            let req = OmciMessage::decode(tx, true)?;
+            let mut st = self.state.lock().unwrap();
+            let contents = match (req.msg_type, req.me_class) {
+                (OmciMsgType::Get, me_class::POWER_OVER_ETHERNET_CONTROL) => {
+                    if let Some(&(en, prio, mw)) = st.poe_ports.get(&req.me_instance) {
+                        let mask = u16::from_be_bytes([req.contents[0], req.contents[1]]);
+                        let mut out = vec![OmciResult::Success as u8];
+                        if mask == 0xFC00 {
+                            out.extend_from_slice(&0xFC00u16.to_be_bytes());
+                            out.extend_from_slice(&0x0001u16.to_be_bytes()); // capabilities
+                            out.push(1); // Alt A
+                            out.push(if en { 0 } else { 1 }); // oper_state: 0=enabled
+                            out.push(if en { 3 } else { 1 }); // detection: 3=delivering, 1=disabled
+                            out.push(5); // Class 4 (30W PoE+)
+                            out.push(prio);
+                        } else if mask == 0x0008 {
+                            out.extend_from_slice(&0x0008u16.to_be_bytes());
+                            out.extend_from_slice(&(if en { mw } else { 0 }).to_be_bytes());
+                        } else {
+                            out = vec![OmciResult::AttrFailedOrUnknown as u8];
+                        }
+                        out
+                    } else {
+                        vec![OmciResult::UnknownEntity as u8]
+                    }
+                }
+                (OmciMsgType::Set, me_class::PPTP_ETHERNET_UNI) => {
+                    let mask = u16::from_be_bytes([req.contents[0], req.contents[1]]);
+                    if mask == 0x0002 {
+                        if let Some(slot) = st.poe_ports.get_mut(&req.me_instance) {
+                            slot.0 = req.contents[2] != 0;
+                            vec![OmciResult::Success as u8]
+                        } else {
+                            vec![OmciResult::NotSupported as u8]
+                        }
+                    } else if mask == 0x0800 {
+                        if req.contents[2] == 0 && !st.unlocked_unis.contains(&req.me_instance) {
+                            st.unlocked_unis.push(req.me_instance);
+                        }
+                        vec![OmciResult::Success as u8]
+                    } else {
+                        vec![OmciResult::ParameterError as u8]
+                    }
+                }
+                (OmciMsgType::Set, me_class::POWER_OVER_ETHERNET_CONTROL) => {
+                    let mask = u16::from_be_bytes([req.contents[0], req.contents[1]]);
+                    if let Some(slot) = st.poe_ports.get_mut(&req.me_instance) {
+                        if mask == 0x0400 {
+                            slot.1 = req.contents[2];
+                            vec![OmciResult::Success as u8]
+                        } else {
+                            vec![OmciResult::ParameterError as u8]
+                        }
+                    } else {
+                        vec![OmciResult::UnknownEntity as u8]
+                    }
+                }
+                (OmciMsgType::Create, me_class::EXT_VLAN_TAGGING_OP_CONFIG_DATA) => {
+                    st.ext_vlan_rules.entry(req.me_instance).or_default();
+                    vec![OmciResult::Success as u8]
+                }
+                (OmciMsgType::Set, me_class::EXT_VLAN_TAGGING_OP_CONFIG_DATA) => {
+                    let mask = u16::from_be_bytes([req.contents[0], req.contents[1]]);
+                    if (mask & 0x0400) != 0 && req.contents.len() >= 18 {
+                        let mut rule = [0u8; 16];
+                        rule.copy_from_slice(&req.contents[2..18]);
+                        st.ext_vlan_rules
+                            .entry(req.me_instance)
+                            .or_default()
+                            .push(rule);
+                    }
+                    vec![OmciResult::Success as u8]
+                }
+                (OmciMsgType::Create, me_class::VLAN_TAGGING_FILTER_DATA) => {
+                    if st.vlan_filters.contains_key(&req.me_instance) {
+                        vec![OmciResult::InstanceExists as u8]
+                    } else {
+                        let cnt = req.contents[25] as usize;
+                        let vids: Vec<u16> = (0..cnt)
+                            .map(|i| u16::from_be_bytes([req.contents[i * 2], req.contents[i * 2 + 1]]))
+                            .collect();
+                        st.vlan_filters.insert(req.me_instance, vids);
+                        vec![OmciResult::Success as u8]
+                    }
+                }
+                (OmciMsgType::Set, me_class::VLAN_TAGGING_FILTER_DATA) => {
+                    let cnt = req.contents[27] as usize;
+                    let vids: Vec<u16> = (0..cnt)
+                        .map(|i| {
+                            u16::from_be_bytes([req.contents[2 + i * 2], req.contents[2 + i * 2 + 1]])
+                        })
+                        .collect();
+                    st.vlan_filters.insert(req.me_instance, vids);
+                    vec![OmciResult::Success as u8]
+                }
+                (OmciMsgType::Delete, me_class::VLAN_TAGGING_FILTER_DATA) => {
+                    if st.vlan_filters.remove(&req.me_instance).is_some() {
+                        vec![OmciResult::Success as u8]
+                    } else {
+                        vec![OmciResult::UnknownInstance as u8]
+                    }
+                }
+                (OmciMsgType::Set, me_class::ZTE_VENDOR_LED_CONTROL) => {
+                    if st.has_led_me {
+                        st.led_enabled = Some(req.contents[2] != 0);
+                        vec![OmciResult::Success as u8]
+                    } else {
+                        vec![OmciResult::UnknownEntity as u8]
+                    }
+                }
+                _ => vec![OmciResult::NotSupported as u8],
+            };
+            OmciMessage::new_response(
+                req.tci,
+                req.msg_type,
+                req.format,
+                req.me_class,
+                req.me_instance,
+                contents,
+            )
+            .encode()
+        }
+    }
+
+    #[test]
+    fn poe_me349_reports_honest_unsupported_on_non_poe_subont() {
+        let master = OmciMaster::new();
+        let tx = OemMockTransport::new(OemMockState::default());
+
+        let q = master
+            .query_poe_port_status(&tx, PonFamily::Gpon, 1, OmciFormat::Baseline, 0x0101)
+            .unwrap();
+        assert!(matches!(
+            q,
+            OmciCapResult::Unsupported {
+                me_class: me_class::POWER_OVER_ETHERNET_CONTROL,
+                ..
+            }
+        ));
+
+        let s = master
+            .set_poe_port_power(&tx, PonFamily::Gpon, 1, OmciFormat::Baseline, 0x0101, true, Some(2))
+            .unwrap();
+        assert!(matches!(
+            s,
+            OmciCapResult::Unsupported {
+                me_class: me_class::POWER_OVER_ETHERNET_CONTROL,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn poe_me349_reads_watts_class_and_toggles_power_on_poe_subont() {
+        let mut st = OemMockState::default();
+        st.poe_ports.insert(0x0101, (true, 2, 12_450));
+        let tx = OemMockTransport::new(st);
+        let master = OmciMaster::new();
+
+        let OmciCapResult::Supported(p) = master
+            .query_poe_port_status(&tx, PonFamily::Gpon, 1, OmciFormat::Baseline, 0x0101)
+            .unwrap()
+        else {
+            panic!("expected PoE port to be supported");
+        };
+        assert!(p.operational_enabled);
+        assert_eq!(p.detection_status, PoeDetectionStatus::DeliveringPower);
+        assert_eq!(p.power_class, PoePowerClass::Class4);
+        assert_eq!(p.power_priority, 2);
+        assert_eq!(p.current_power_mw, Some(12_450));
+        assert_eq!(p.max_power_mw, Some(30_000));
+
+        // Disable power & change priority to critical (1)
+        let set_res = master
+            .set_poe_port_power(&tx, PonFamily::Gpon, 1, OmciFormat::Baseline, 0x0101, false, Some(1))
+            .unwrap();
+        assert_eq!(set_res, OmciCapResult::Supported(()));
+
+        let OmciCapResult::Supported(p2) = master
+            .query_poe_port_status(&tx, PonFamily::Gpon, 1, OmciFormat::Baseline, 0x0101)
+            .unwrap()
+        else {
+            panic!("expected PoE port to be supported after toggle");
+        };
+        assert!(!p2.operational_enabled);
+        assert_eq!(p2.detection_status, PoeDetectionStatus::Disabled);
+        assert_eq!(p2.power_priority, 1);
+        assert_eq!(p2.current_power_mw, Some(0));
+
+        // Reject invalid priority
+        assert!(master
+            .set_poe_port_power(&tx, PonFamily::Gpon, 1, OmciFormat::Baseline, 0x0101, true, Some(9))
+            .is_err());
+    }
+
+    #[test]
+    fn iptv_port_binding_programs_me171_me84_me11_and_unbinds_cleanly() {
+        let tx = OemMockTransport::new(OemMockState::default());
+        let master = OmciMaster::new();
+
+        let bind_spec = IptvPortBindSpec {
+            uni_entity_id: 0x0104,
+            bridge_port_inst: 0x2104,
+            ext_vlan_entity_id: 0x0204,
+            enabled: true,
+            vlan_id: 43,
+            multicast_vlan: Some(45),
+            pbit: 4,
+        };
+        master
+            .configure_iptv_port_binding(&tx, PonFamily::Gpon, 2, OmciFormat::Baseline, bind_spec)
+            .unwrap();
+        {
+            let st = tx.state.lock().unwrap();
+            assert_eq!(st.vlan_filters.get(&0x2104), Some(&vec![43, 45]));
+            assert_eq!(st.ext_vlan_rules.get(&0x0204).map(Vec::len), Some(3));
+            assert!(st.unlocked_unis.contains(&0x0104));
+        }
+
+        // Re-binding updates existing ME 84 via Set (InstanceExists -> Set path)
+        let rebind_spec = IptvPortBindSpec {
+            vlan_id: 85,
+            multicast_vlan: None,
+            ..bind_spec
+        };
+        master
+            .configure_iptv_port_binding(&tx, PonFamily::Gpon, 2, OmciFormat::Baseline, rebind_spec)
+            .unwrap();
+        assert_eq!(
+            tx.state.lock().unwrap().vlan_filters.get(&0x2104),
+            Some(&vec![85])
+        );
+
+        // Unbind deletes ME 84 filter and restores transparent ME 171
+        let unbind_spec = IptvPortBindSpec {
+            enabled: false,
+            vlan_id: 0,
+            multicast_vlan: None,
+            ..bind_spec
+        };
+        master
+            .configure_iptv_port_binding(&tx, PonFamily::Gpon, 2, OmciFormat::Baseline, unbind_spec)
+            .unwrap();
+        assert!(!tx.state.lock().unwrap().vlan_filters.contains_key(&0x2104));
+
+        // Validation guards
+        assert!(master
+            .configure_iptv_port_binding(
+                &tx,
+                PonFamily::Gpon,
+                2,
+                OmciFormat::Baseline,
+                IptvPortBindSpec { vlan_id: 0, ..bind_spec }
+            )
+            .is_err());
+        assert!(master
+            .configure_iptv_port_binding(
+                &tx,
+                PonFamily::Gpon,
+                2,
+                OmciFormat::Baseline,
+                IptvPortBindSpec { multicast_vlan: Some(4095), ..bind_spec }
+            )
+            .is_err());
+    }
+
+    #[test]
+    fn vendor_led_me_honestly_distinguishes_supported_vs_unsupported() {
+        let master = OmciMaster::new();
+        let tx_no_led = OemMockTransport::new(OemMockState::default());
+        let res_no = master
+            .set_onu_led_indicator(
+                &tx_no_led,
+                PonFamily::Gpon,
+                1,
+                OmciFormat::Baseline,
+                me_class::ZTE_VENDOR_LED_CONTROL,
+                0,
+                false,
+            )
+            .unwrap();
+        assert!(matches!(
+            res_no,
+            OmciCapResult::Unsupported {
+                me_class: me_class::ZTE_VENDOR_LED_CONTROL,
+                ..
+            }
+        ));
+
+        let mut st_led = OemMockState::default();
+        st_led.has_led_me = true;
+        let tx_led = OemMockTransport::new(st_led);
+        let res_yes = master
+            .set_onu_led_indicator(
+                &tx_led,
+                PonFamily::Gpon,
+                1,
+                OmciFormat::Baseline,
+                me_class::ZTE_VENDOR_LED_CONTROL,
+                0,
+                false,
+            )
+            .unwrap();
+        assert_eq!(res_yes, OmciCapResult::Supported(()));
+        assert_eq!(tx_led.state.lock().unwrap().led_enabled, Some(false));
     }
 }

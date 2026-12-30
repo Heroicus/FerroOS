@@ -469,6 +469,12 @@ pub fn handle_wan_pon_get(
         "",
     );
 
+    let huawei_compat = match persisted.get("huawei_compat").map(String::as_str) {
+        Some("1" | "true") => true,
+        Some("0" | "false") => false,
+        _ => sec.map(|s| s.opt_bool("huawei_compat", false)).unwrap_or(false),
+    };
+
     // Strict secret presence booleans (NEVER echo plaintext credentials!)
     let has_loid_password = match persisted.get("has_loid_password").map(String::as_str) {
         Some("1") => true,
@@ -636,6 +642,7 @@ pub fn handle_wan_pon_get(
     }
     w.kv_str("ctc_oui", &ctc_oui);
     w.kv_str("epon_auth_mode", &epon_auth_mode);
+    w.kv_bool("huawei_compat", huawei_compat);
 
     // Hardware capabilities
     w.key_obj("capabilities");
@@ -1228,6 +1235,7 @@ pub(crate) fn handle_wan_pon_set_with_sysroot(
     let i2c_bus_opt = extract_json_u64_flex(body, "i2c_bus");
     let ctc_oui_opt = extract_json_string(body, "ctc_oui");
     let epon_auth_opt = extract_json_string(body, "epon_auth_mode");
+    let huawei_compat_opt = extract_json_bool(body, "huawei_compat");
 
     // 1. Strict schema validation across all 23+ PON options
     if let Some(ref m) = mode_opt {
@@ -1657,6 +1665,9 @@ pub(crate) fn handle_wan_pon_set_with_sysroot(
         }
         uci_set_or_del(&mut pkg_doc, "ctc_oui", &norm_ctc_oui);
         uci_set_or_del(&mut pkg_doc, "epon_auth_mode", &norm_epon_auth);
+        if let Some(v) = huawei_compat_opt {
+            pkg_doc.set(&sec, "huawei_compat", if v { "1" } else { "0" });
+        }
 
         let new_raw = pkg_doc.render();
         let is_class_a = enabled_opt.is_some()
@@ -1676,7 +1687,8 @@ pub(crate) fn handle_wan_pon_set_with_sysroot(
             || omci_ik_mode_opt.is_some()
             || omcc_ver_opt.is_some()
             || device_opt.is_some()
-            || epon_auth_opt.is_some();
+            || epon_auth_opt.is_some()
+            || huawei_compat_opt.is_some();
 
         let bundle = TxBundle::new("pon_uplink")
             .with_file(TxFileChange::uci(

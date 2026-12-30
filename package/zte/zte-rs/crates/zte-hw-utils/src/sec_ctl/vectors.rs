@@ -107,9 +107,13 @@ pub const BENCH_KEY32: [u8; 32] = [
     0x9a, 0xab, 0xbc, 0xcd, 0xde, 0xef, 0xf0, 0x02,
 ];
 
+/// Upper bound (seconds) for timed `diag` / benchmark CLI arguments.
+pub const MAX_DIAG_SEC: f64 = 3600.0;
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum SecCmd {
     Info,
+    Diag(f64),
     Selftest,
     Bench(f64),
     CryptodevSelftest,
@@ -118,21 +122,30 @@ pub enum SecCmd {
     All(f64),
 }
 
+/// Clamp a `diag` duration into `[0.0, MAX_DIAG_SEC]`, mapping `NaN`/±`Inf`/negative to `0.0`.
+pub fn clamp_diag_sec(v: f64) -> f64 {
+    if !v.is_finite() || v <= 0.0 {
+        0.0
+    } else if v > MAX_DIAG_SEC {
+        MAX_DIAG_SEC
+    } else {
+        v
+    }
+}
+
 /// Parse C-style `argv` (`args[0]` = prog name) for `zx-sec-ctl`.
 pub fn parse_args(args: &[String]) -> Result<SecCmd, ()> {
     let cmd = args.get(1).map(|s| s.as_str()).unwrap_or("all");
-    let raw_dur = args
-        .get(2)
-        .and_then(|s| s.trim().parse::<f64>().ok())
-        .unwrap_or(0.5);
-    let dur = if !raw_dur.is_finite() || raw_dur <= 0.05 {
-        0.5
-    } else {
-        raw_dur
+    let parsed_arg = args.get(2).and_then(|s| s.trim().parse::<f64>().ok());
+    let diag_dur = parsed_arg.map(clamp_diag_sec).unwrap_or(0.0);
+    let dur = match parsed_arg {
+        Some(v) if v.is_finite() && v > 0.05 => v.min(MAX_DIAG_SEC),
+        _ => 0.5,
     };
 
     match cmd {
         "info" => Ok(SecCmd::Info),
+        "diag" => Ok(SecCmd::Diag(diag_dur)),
         "selftest" => Ok(SecCmd::Selftest),
         "bench" => Ok(SecCmd::Bench(dur)),
         "cryptodev-selftest" => Ok(SecCmd::CryptodevSelftest),
@@ -143,20 +156,163 @@ pub fn parse_args(args: &[String]) -> Result<SecCmd, ()> {
     }
 }
 
-/// Parse `/sys/kernel/debug/zx279133-ipsec/stats` text for `gcm(aes) <enq> <cmp> <byt>`.
-pub fn parse_debugfs_gcm_completed(text: &str) -> Option<(u64, u64)> {
+/// Parsed snapshot of `/sys/kernel/debug/zx279133-ipsec/stats` (+ sysfs fallback).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SecDiagSnap {
+    pub have_coal: bool,
+    pub have_fifo: bool,
+    pub have_dma: bool,
+    pub have_gcm: bool,
+    pub have_rfc4106: bool,
+    pub coal_pkts: u32,
+    pub coal_ticks: u32,
+    pub spin_us: u32,
+    pub pd0_irqs: u64,
+    pub pd0_tasklets: u64,
+    pub pd0_full: u64,
+    pub zc_full: u64,
+    pub zc_inpl: u64,
+    pub zc_dual: u64,
+    pub half_dst: u64,
+    pub half_src: u64,
+    pub pool: u64,
+    pub kmalloc: u64,
+    pub gcm_enq: u64,
+    pub gcm_cmp: u64,
+    pub gcm_bytes: u64,
+    pub gcm_err: u64,
+    pub gcm_fbk: u64,
+    pub rfc4106_enq: u64,
+    pub rfc4106_cmp: u64,
+    pub rfc4106_bytes: u64,
+    pub rfc4106_err: u64,
+    pub rfc4106_fbk: u64,
+}
+
+impl SecDiagSnap {
+    pub fn has_any(&self) -> bool {
+        self.have_coal || self.have_fifo || self.have_dma || self.have_gcm || self.have_rfc4106
+    }
+}
+
+fn parse_kv_u64(s: &str, key: &str) -> Option<u64> {
+    let idx = s.find(key)?;
+    let rest = &s[idx + key.len()..];
+    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+    if digits.is_empty() {
+        None
+    } else {
+        digits.parse().ok()
+    }
+}
+
+/// Parse `/sys/kernel/debug/zx279133-ipsec/stats` text for coalescing, IRQ, DMA path, and AEAD counters.
+pub fn parse_debugfs_diag(text: &str) -> SecDiagSnap {
+    let mut out = SecDiagSnap::default();
+
     for line in text.lines() {
-        let mut it = line.split_whitespace();
-        let name = it.next()?;
-        if name != "gcm(aes)" {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("coal_pkts/ticks:") {
+            let mut toks = rest.split_whitespace();
+            let pkts = toks.next().and_then(|s| s.parse::<u32>().ok());
+            let slash = toks.next();
+            let ticks = toks.next().and_then(|s| s.parse::<u32>().ok());
+            if let (Some(p), Some("/"), Some(t)) = (pkts, slash, ticks) {
+                out.have_coal = true;
+                out.coal_pkts = p;
+                out.coal_ticks = t;
+                if let Some(sp) = parse_kv_u64(rest, "spin_us=") {
+                    out.spin_us = sp.min(u32::MAX as u64) as u32;
+                }
+            }
             continue;
         }
-        let _enq: u64 = it.next()?.parse().ok()?;
-        let cmp: u64 = it.next()?.parse().ok()?;
-        let byt: u64 = it.next()?.parse().ok()?;
-        return Some((cmp, byt));
+        if trimmed.starts_with("pd0_hw_fifo") {
+            if let (Some(irqs), Some(tasklets), Some(full)) = (
+                parse_kv_u64(trimmed, "irqs="),
+                parse_kv_u64(trimmed, "tasklets="),
+                parse_kv_u64(trimmed, "full="),
+            ) {
+                out.have_fifo = true;
+                out.pd0_irqs = irqs;
+                out.pd0_tasklets = tasklets;
+                out.pd0_full = full;
+            }
+            continue;
+        }
+        if trimmed.starts_with("gcm_dma_paths") {
+            if let (
+                Some(zc_full),
+                Some(zc_inpl),
+                Some(zc_dual),
+                Some(half_dst),
+                Some(half_src),
+                Some(pool),
+                Some(kmalloc),
+            ) = (
+                parse_kv_u64(trimmed, "zc_full="),
+                parse_kv_u64(trimmed, "zc_inpl="),
+                parse_kv_u64(trimmed, "zc_dual="),
+                parse_kv_u64(trimmed, "half_dst="),
+                parse_kv_u64(trimmed, "half_src="),
+                parse_kv_u64(trimmed, "pool="),
+                parse_kv_u64(trimmed, "kmalloc="),
+            ) {
+                out.have_dma = true;
+                out.zc_full = zc_full;
+                out.zc_inpl = zc_inpl;
+                out.zc_dual = zc_dual;
+                out.half_dst = half_dst;
+                out.half_src = half_src;
+                out.pool = pool;
+                out.kmalloc = kmalloc;
+            }
+            continue;
+        }
+
+        let mut it = trimmed.split_whitespace();
+        let Some(name) = it.next() else {
+            continue;
+        };
+        if name == "gcm(aes)" || name == "rfc4106(gcm(aes))" {
+            let (Some(enq), Some(cmp), Some(bytes)) = (
+                it.next().and_then(|s| s.parse::<u64>().ok()),
+                it.next().and_then(|s| s.parse::<u64>().ok()),
+                it.next().and_then(|s| s.parse::<u64>().ok()),
+            ) else {
+                continue;
+            };
+            let err = it.next().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+            let fbk = it.next().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+            if name == "gcm(aes)" {
+                out.have_gcm = true;
+                out.gcm_enq = enq;
+                out.gcm_cmp = cmp;
+                out.gcm_bytes = bytes;
+                out.gcm_err = err;
+                out.gcm_fbk = fbk;
+            } else {
+                out.have_rfc4106 = true;
+                out.rfc4106_enq = enq;
+                out.rfc4106_cmp = cmp;
+                out.rfc4106_bytes = bytes;
+                out.rfc4106_err = err;
+                out.rfc4106_fbk = fbk;
+            }
+        }
     }
-    None
+
+    out
+}
+
+/// Parse `/sys/kernel/debug/zx279133-ipsec/stats` text for `gcm(aes) <enq> <cmp> <byt>`.
+pub fn parse_debugfs_gcm_completed(text: &str) -> Option<(u64, u64)> {
+    let diag = parse_debugfs_diag(text);
+    if diag.have_gcm {
+        Some((diag.gcm_cmp, diag.gcm_bytes))
+    } else {
+        None
+    }
 }
 
 /// Volatile zeroization preventing dead-store elimination of key buffers.

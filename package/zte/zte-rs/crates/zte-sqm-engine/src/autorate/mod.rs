@@ -122,7 +122,7 @@ pub fn main_sqm_npu_autorate(args: &[String]) -> i32 {
         let q0_pct = parse_u32_arg(args, 13, 0).min(100);
         let dl_use_plcr = parse_u32_arg(args, 14, 0) != 0;
         let ecn_ce_mark = parse_u32_arg(args, 15, 1) != 0;
-        let ecn_cir_pct = parse_u32_arg(args, 16, 85);
+        let ecn_cir_pct = parse_u32_arg(args, 16, 96);
         let q_caps = match args.get(17).map(|s| s.trim()).filter(|s| !s.is_empty()) {
             Some(csv) => parse_q_caps_csv(csv),
             None => [q0_pct, 0, 0, 0, 0, 0, 0, 0],
@@ -204,8 +204,7 @@ pub fn main_sqm_npu_autorate(args: &[String]) -> i32 {
             continue;
         };
 
-        let ul_kbps_ach = ((delta.d_ul.saturating_mul(8_000_000)) / delta.dt_ns) as u32;
-        let dl_kbps_ach = ((delta.d_dl.saturating_mul(8_000_000)) / delta.dt_ns) as u32;
+        let (ul_kbps_ach, dl_kbps_ach) = ctrl.smooth_rates_kbps(delta);
         let ach_kbps = ul_kbps_ach.saturating_add(dl_kbps_ach);
 
         let ul_load_pct = if ctrl.applied_up > 0 {
@@ -268,7 +267,7 @@ pub fn main_sqm_npu_autorate(args: &[String]) -> i32 {
                 delta.dl_qlen,
                 ctrl.have_seddr,
             );
-            sleep_ms_interruptible(5000);
+            sleep_ms_interruptible(1500);
             continue;
         }
 
@@ -324,7 +323,8 @@ pub fn main_sqm_npu_autorate(args: &[String]) -> i32 {
             delta.dl_qlen,
             ctrl.have_seddr,
         );
-        sleep_ms_interruptible(1000);
+        let elapsed_ms = (libc_ffi::monotonic_ns().saturating_sub(now_ns) / 1_000_000) as u32;
+        sleep_ms_interruptible(1000u32.saturating_sub(elapsed_ms).max(150));
     }
 
     maybe_flush_mac_history(&mut hs, true);

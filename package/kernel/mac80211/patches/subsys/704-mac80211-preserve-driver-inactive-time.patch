@@ -14,11 +14,11 @@ already populated inactive_time take min(driver_inactive, mac_inactive)
 so the fresher of hardware and mac80211 activity is always preserved.
 In cfg80211_sta_set_mld_sinfo(), seed have_inactive from sinfo->filled
 so station-level hardware activity is also preserved across MLD links,
-and fix the link RX_BYTES64 check (previously checking TX_BYTES64).
+set the inactive-time bit on link updates, and check RX_BYTES64 for RX.
 
 --- a/net/mac80211/sta_info.c
 +++ b/net/mac80211/sta_info.c
-@@ -2778,8 +2778,7 @@
+@@ -2910,8 +2910,7 @@
  				link_sta_info->pub,
  				link_sinfo);
  
@@ -28,7 +28,7 @@ and fix the link RX_BYTES64 check (previously checking TX_BYTES64).
  			 BIT_ULL(NL80211_STA_INFO_RX_DROP_MISC);
  
  	if (sdata->vif.type == NL80211_IFTYPE_STATION) {
-@@ -2788,10 +2787,20 @@
+@@ -2920,10 +2919,20 @@
  		link_sinfo->filled |= BIT_ULL(NL80211_STA_INFO_BEACON_LOSS);
  	}
  
@@ -53,7 +53,7 @@ and fix the link RX_BYTES64 check (previously checking TX_BYTES64).
  
  	if (!(link_sinfo->filled & (BIT_ULL(NL80211_STA_INFO_TX_BYTES64) |
  				    BIT_ULL(NL80211_STA_INFO_TX_BYTES)))) {
-@@ -3032,8 +3041,7 @@
+@@ -3182,8 +3191,7 @@
  		sinfo->rx_beacon = sdata->deflink.u.mgd.count_beacon_signal;
  
  	drv_sta_statistics(local, sdata, &sta->sta, sinfo);
@@ -63,7 +63,7 @@ and fix the link RX_BYTES64 check (previously checking TX_BYTES64).
  			 BIT_ULL(NL80211_STA_INFO_BSS_PARAM) |
  			 BIT_ULL(NL80211_STA_INFO_CONNECTED_TIME) |
  			 BIT_ULL(NL80211_STA_INFO_ASSOC_AT_BOOTTIME) |
-@@ -3047,9 +3055,19 @@
+@@ -3197,9 +3205,19 @@
  
  	sinfo->connected_time = ktime_get_seconds() - sta->last_connected;
  	sinfo->assoc_at = sta->assoc_at;
@@ -88,16 +88,20 @@ and fix the link RX_BYTES64 check (previously checking TX_BYTES64).
  			       BIT_ULL(NL80211_STA_INFO_TX_BYTES)))) {
 --- a/net/wireless/nl80211.c
 +++ b/net/wireless/nl80211.c
-@@ -7815,7 +7815,7 @@
- 	const u64 provided = sinfo->filled;
- 	struct link_station_info *link_sinfo;
- 	bool have_signal = false, have_signal_avg = false;
--	bool have_inactive = false;
-+	bool have_inactive = !!(provided & BIT_ULL(NL80211_STA_INFO_INACTIVE_TIME));
- 	int link_id, init = 0;
+@@ -8807,9 +8807,11 @@
  
- 	sinfo->filled &= ~(BIT_ULL(NL80211_STA_INFO_SIGNAL) |
-@@ -7847,7 +7847,7 @@
+ static void cfg80211_sta_set_mld_sinfo(struct station_info *sinfo)
+ {
++	const u64 provided = sinfo->filled;
++	bool have_inactive = !!(provided & BIT_ULL(NL80211_STA_INFO_INACTIVE_TIME));
+ 	struct link_station_info *link_sinfo;
+ 	int link_id, init = 0;
+-	u32 link_inactive_time;
++	u32 link_inactive_time = have_inactive ? sinfo->inactive_time : U32_MAX;
+ 	u32 txrate_inactive_time = U32_MAX, rxrate_inactive_time = U32_MAX;
+ 
+ 	sinfo->signal = -99;
+@@ -8840,7 +8842,7 @@
  
  		if (link_sinfo->filled &
  		    (BIT_ULL(NL80211_STA_INFO_RX_BYTES) |
@@ -106,3 +110,17 @@ and fix the link RX_BYTES64 check (previously checking TX_BYTES64).
  			sinfo->rx_bytes += link_sinfo->rx_bytes;
  			sinfo->filled |= BIT_ULL(NL80211_STA_INFO_RX_BYTES);
  		}
+@@ -8915,11 +8917,10 @@
+ 		 */
+ 		if ((link_sinfo->filled &
+ 		     BIT_ULL(NL80211_STA_INFO_INACTIVE_TIME)) &&
+-		    (!init ||
+-		     link_inactive_time > link_sinfo->inactive_time)) {
++		    link_sinfo->inactive_time <= link_inactive_time) {
+ 			link_inactive_time = link_sinfo->inactive_time;
+ 			sinfo->inactive_time = link_sinfo->inactive_time;
+-			sinfo->filled |= NL80211_STA_INFO_INACTIVE_TIME;
++			sinfo->filled |= BIT_ULL(NL80211_STA_INFO_INACTIVE_TIME);
+ 		}
+ 
+ 		if (link_sinfo->filled & BIT_ULL(NL80211_STA_INFO_BSS_PARAM) &&

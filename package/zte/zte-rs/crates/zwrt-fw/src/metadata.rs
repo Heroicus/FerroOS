@@ -48,7 +48,8 @@ pub const SQM_CT_F_FINAL: u32 = 1 << 7;
 
 /// Bits `[7:0]`: Multi-WAN egress line selector (`0x00` = default, `0x01..=0xFE` = line ID).
 pub const META_MASK_MULTIWAN: u32 = 0x0000_00FF;
-/// Bits `[15:8]`: TUN-XDP proxy bypass plane (preserves legacy `0x0100` proxy / `0x0200` direct).
+/// Bits `[15:8]`: TUN-XDP proxy bypass & NPU-VPS hardware proxy plane
+/// (`0x0100` userspace proxy bypass / `0x0200` direct bypass / `0x0300` NPU-VPS hardware proxy).
 pub const META_MASK_PROXY_BYPASS: u32 = 0x0000_FF00;
 /// Bits `[19:16]`: VPN / IPsec `xfrm0` / WireGuard exemption & control-plane bits.
 pub const META_MASK_VPN_EXEMPT: u32 = 0x000F_0000;
@@ -56,6 +57,12 @@ pub const META_MASK_VPN_EXEMPT: u32 = 0x000F_0000;
 pub const META_MASK_FLOWTABLE_GATE: u32 = 0x00F0_0000;
 /// Bits `[31:24]`: Rolling 8-bit policy generation epoch (`1..=255`, `0` = untagged).
 pub const META_MASK_POLICY_GEN: u32 = 0xFF00_0000;
+
+/// Proxy plane values inside `META_MASK_PROXY_BYPASS` (`[15:8]`).
+pub const META_PROXY_TUN_BYPASS: u32 = 0x0000_0100;
+pub const META_PROXY_DIRECT: u32 = 0x0000_0200;
+/// NPU-VPS zero-CPU hardware tunnel proxy (`ferro-npu-proxy` -> `dev npu0`, admitted to `@ft`).
+pub const META_PROXY_NPU_VPS: u32 = 0x0000_0300;
 
 /// VPN exemption bit flags inside `META_MASK_VPN_EXEMPT` (`[19:16]`).
 pub const META_VPN_IPSEC_XFRM: u32 = 0x0001_0000;
@@ -92,6 +99,14 @@ const _: () = {
         (SQM_CT_PREFIX_MASK | SQM_CT_META_MASK | SQM_CT_FLAGS_MASK | SQM_CT_QUEUE_MASK)
             == CT_MARK_FULL_MASK
     );
+    assert!((META_PROXY_TUN_BYPASS & !META_MASK_PROXY_BYPASS) == 0);
+    assert!((META_PROXY_DIRECT & !META_MASK_PROXY_BYPASS) == 0);
+    assert!((META_PROXY_NPU_VPS & !META_MASK_PROXY_BYPASS) == 0);
+    assert!(META_PROXY_NPU_VPS != META_PROXY_TUN_BYPASS);
+    assert!(META_PROXY_NPU_VPS != META_PROXY_DIRECT);
+    assert!((META_PROXY_NPU_VPS & META_MASK_MULTIWAN) == 0);
+    assert!((META_PROXY_NPU_VPS & META_MASK_VPN_EXEMPT) == 0);
+    assert!((META_PROXY_NPU_VPS & META_MASK_FLOWTABLE_GATE) == 0);
 };
 
 /// Netfilter mark plane.
@@ -374,7 +389,7 @@ impl PolicyMetadataContract {
                     owner: MetadataOwner::ProxyBypass,
                     plane: MarkPlane::MetaMark,
                     mask: META_MASK_PROXY_BYPASS,
-                    description: "TUN-XDP proxy (0x0100) / direct bypass (0x0200) [15:8]"
+                    description: "TUN-XDP proxy (0x0100) / direct (0x0200) / NPU-VPS HW proxy (0x0300) [15:8]"
                         .to_string(),
                 },
                 BitfieldAllocation {

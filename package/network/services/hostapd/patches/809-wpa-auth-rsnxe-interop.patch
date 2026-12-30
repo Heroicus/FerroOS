@@ -19,13 +19,10 @@ the 4-way handshake to complete.
 ---
 --- a/src/ap/wpa_auth.c
 +++ b/src/ap/wpa_auth.c
-@@ -3721,6 +3721,54 @@ static int wpa_auth_validate_ml_kdes_m2(struct wpa_sta
- #endif /* CONFIG_IEEE80211BE */
+@@ -3866,6 +3866,54 @@
+ }
  
- 	return 0;
-+}
-+
-+
+ 
 +static bool wpa_rsnxe_has_capab(const u8 *rsnxe, size_t rsnxe_len,
 +				unsigned int capab)
 +{
@@ -71,10 +68,13 @@ the 4-way handshake to complete.
 +		return false;
 +
 +	return true;
- }
- 
- 
-@@ -3951,16 +3999,28 @@ SM_STATE(WPA_PTK, PTKCALCNEGOTIATING)
++}
++
++
+ SM_STATE(WPA_PTK, PTKCALCNEGOTIATING)
+ {
+ 	struct wpa_authenticator *wpa_auth = sm->wpa_auth;
+@@ -4095,16 +4143,28 @@
  	    (sm->rsnxe && kde.rsnxe &&
  	     (sm->rsnxe_len != kde.rsnxe_len ||
  	      os_memcmp(sm->rsnxe, kde.rsnxe, sm->rsnxe_len) != 0))) {

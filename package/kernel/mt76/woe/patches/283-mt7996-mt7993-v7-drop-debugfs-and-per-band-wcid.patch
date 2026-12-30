@@ -1,0 +1,311 @@
+From: FerroOS <dev@ferroos.local>
+Subject: [PATCH] wifi: mt76: mt7996: add MT7993 v7 woe_drop histogram and per-band WCID split
+
+Ported from ZWRT@next 241 and 316 onto mt76@8ff5a5a1:
+1. Record per-WCID TX_FREE v7 drop histograms (source=hw|host|mixed|unresolved,
+   stat, reason=0..31, headers, no_try, overflow) on the non-zero-stat slow
+   path and expose them via debugfs mt76/woe_drop on MT7990/MT7993. Also
+   use spin_lock_bh() in mt7996_fl_queue_show() alongside mt76@8ff5a5a1's
+   13-bit PLE/PSE ple_info/pse_info and per-STA hw-queues debugfs.
+2. Separate MT7990/MT7993 Band 0 (1..127) and Band 1 (128..254) station WCID
+   pools in mt7996_mac_sta_init_link() so Band 0 <-> Band 1 roams never reuse a
+   cross-band WCID that stalls TX in the PLE AC queue. Starting Band 1 at 128
+   (32-aligned, avoiding (1 << 31) shift UB in __mt76_wcid_alloc()) and capping
+   the dedicated Band 1 range at min_t(u16, 255, limit) keeps both bands
+   strictly < 255, avoiding both the 0x00ff fw_mld_idx sentinel collision and
+   MT7993 WM's < 256 TXBF/sounding table boundary, with clean fallback to the
+   full 1..limit pool if exhausted (still within Tag 2 ps_span=520 and
+   ZX279133_WIFI_MAX_WCIDS=1024).
+
+diff --git a/mt7996/debugfs.c b/mt7996/debugfs.c
+index d22001c..7ec1bfa 100644
+--- a/mt7996/debugfs.c
++++ b/mt7996/debugfs.c
+@@ -818,11 +818,11 @@ mt7996_fl_queue_show(struct seq_file *s, struct mt7996_dev *dev, bool pse,
+ 	      u32_encode_bits(q->pid, MT_FL_Q0_CTRL_PID) |
+ 	      u32_encode_bits(wlan_idx, MT_FL_Q0_CTRL_WLAN_IDX);
+ 
+-	spin_lock(&lock);
++	spin_lock_bh(&lock);
+ 	mt76_wr(dev, pse ? MT_PSE_FL_Q0_CTRL : MT_FL_Q0_CTRL, val);
+ 	fid = mt76_rr(dev, pse ? MT_PSE_FL_Q2_CTRL : MT_FL_Q2_CTRL);
+ 	num = mt76_rr(dev, pse ? MT_PSE_FL_Q3_CTRL : MT_FL_Q3_CTRL);
+-	spin_unlock(&lock);
++	spin_unlock_bh(&lock);
+ 
+ 	seq_printf(s, "tail/head fid 0x%04x/0x%04x, packets %u",
+ 		   u32_get_bits(fid, MT_FL_Q2_CTRL_TAIL_FID),
+@@ -1334,6 +1334,46 @@ static int mt7996_woe_rx_show(struct seq_file *s, void *data)
+ }
+ DEFINE_SHOW_ATTRIBUTE(mt7996_woe_rx);
+ 
++static int mt7996_woe_drop_show(struct seq_file *s, void *data)
++{
++	static const char * const source[] = {
++		"unresolved", "hw", "host", "mixed"
++	};
++	struct mt7996_dev *dev = s->private;
++	unsigned int i, j;
++
++	seq_puts(s, "version=7 units=status_headers source_scope=wcid_pair\n");
++	rcu_read_lock();
++	for (i = 0; i < ARRAY_SIZE(dev->mt76.wcid); i++) {
++		struct mt76_wcid *wcid = mt76_wcid_ptr(dev, i);
++		struct mt7996_sta_link *link;
++
++		if (!wcid_to_sta(wcid))
++			continue;
++		link = container_of(wcid, struct mt7996_sta_link, wcid);
++		seq_printf(s, "wcid=%u band=%u overflow=%u overflow_no_try=%u\n",
++			   wcid->idx, wcid->phy_idx,
++			   atomic_read(&link->v7_overflow),
++			   atomic_read(&link->v7_overflow_no_try));
++		for (j = 0; j < ARRAY_SIZE(link->v7_drop); j++) {
++			struct mt7996_v7_drop *slot = &link->v7_drop[j];
++			unsigned int key = atomic_read(&slot->key);
++			unsigned int stat = (key >> 5) & 3;
++
++			if (!key)
++				continue;
++			seq_printf(s, "wcid=%u source=%s stat=%u reason=%d headers=%u no_try=%u\n",
++				   wcid->idx, source[(key >> 7) & 3], stat,
++				   stat == 1 ? -1 : (int)(key & 31),
++				   atomic_read(&slot->headers),
++				   atomic_read(&slot->no_try));
++		}
++	}
++	rcu_read_unlock();
++	return 0;
++}
++DEFINE_SHOW_ATTRIBUTE(mt7996_woe_drop);
++
+ int mt7996_init_debugfs(struct mt7996_dev *dev)
+ {
+ 	struct dentry *dir;
+@@ -1346,9 +1386,12 @@ int mt7996_init_debugfs(struct mt7996_dev *dev)
+ 	debugfs_create_file("woe_tx", 0400, dir, dev, &mt7996_woe_tx_fops);
+ 	debugfs_create_atomic_t("tx_nokey_drops", 0400, dir,
+ 				&dev->tx_nokey_drops);
+-	if (is_mt7990(&dev->mt76))
++	if (is_mt7990(&dev->mt76)) {
+ 		debugfs_create_file("woe_rx", 0400, dir, dev,
+ 				    &mt7996_woe_rx_fops);
++		debugfs_create_file("woe_drop", 0400, dir, dev,
++				    &mt7996_woe_drop_fops);
++	}
+ 	debugfs_create_file("sys_recovery", 0600, dir, dev,
+ 			    &mt7996_sys_recovery_ops);
+ 	debugfs_create_file("fw_debug_wm", 0600, dir, dev, &fops_fw_debug_wm);
+diff --git a/mt7996/mac.c b/mt7996/mac.c
+index d3b0a58..ff9f459 100644
+--- a/mt7996/mac.c
++++ b/mt7996/mac.c
+@@ -1701,6 +1701,66 @@ mt7996_count_tx_free(struct mt7996_dev *dev, struct mt76_wcid *wcid,
+ 		atomic64_add(host, &link->host_free);
+ }
+ 
++/* v7 status words carry no token ID. Only assign a source if every token
++ * in this WCID pair was resolved. Mixed pairs stay mixed. A status word
++ * is not a per-MSDU delivery receipt. Scan again only on an error.
++ */
++static void
++mt7996_v7_drop_pair(struct mt76_wcid *wcid, const __le32 *first,
++		    const __le32 *end, u32 tokens, u32 hw, u32 host)
++{
++	struct mt7996_sta_link *link;
++	unsigned int source;
++
++	if (!wcid || !wcid->sta)
++		return;
++
++	link = container_of(wcid, struct mt7996_sta_link, wcid);
++	if (!tokens || hw + host != tokens)
++		source = 0;
++	else
++		source = (!!hw) | ((!!host) << 1);
++
++	for (; first < end; first++) {
++		u32 info = le32_to_cpu(*first);
++		unsigned int stat, key, i;
++		bool no_try;
++
++		if ((info & (MT_TXFREE_INFO_HEADER | MT_TXFREE_INFO_PAIR)) !=
++		    MT_TXFREE_INFO_HEADER)
++			continue;
++
++		stat = FIELD_GET(MT_TXFREE_INFO_STAT, info);
++		if (!stat)
++			continue;
++
++		/* stat 1 has a latency, not a drop reason. */
++		key = (source << 7) | (stat << 5);
++		if (stat >= 2)
++			key |= info & GENMASK(4, 0);
++		no_try = !FIELD_GET(MT_TXFREE_INFO_COUNT, info);
++
++		for (i = 0; i < ARRAY_SIZE(link->v7_drop); i++) {
++			struct mt7996_v7_drop *slot = &link->v7_drop[i];
++			unsigned int old = atomic_read(&slot->key);
++
++			if (!old)
++				old = atomic_cmpxchg(&slot->key, 0, key);
++			if (old && old != key)
++				continue;
++			atomic_inc(&slot->headers);
++			if (no_try)
++				atomic_inc(&slot->no_try);
++			break;
++		}
++		if (i == ARRAY_SIZE(link->v7_drop)) {
++			atomic_inc(&link->v7_overflow);
++			if (no_try)
++				atomic_inc(&link->v7_overflow_no_try);
++		}
++	}
++}
++
+ static void
+ mt7996_mac_tx_free(struct mt7996_dev *dev, void *data, int len)
+ {
+@@ -1716,8 +1776,9 @@ mt7996_mac_tx_free(struct mt7996_dev *dev, void *data, int len)
+ 	struct sk_buff *skb, *tmp;
+ 	void *end = data + len;
+ 	bool wake = false;
+-	u16 total, count = 0;
++	u16 total, count = 0, pair_start = 0;
+ 	u32 hw_free = 0, host_free = 0;
++	const __le32 *first_drop = NULL;
+ 	u8 ver;
+ 
+ 	/* clean DMA queues and unmap buffers first */
+@@ -1753,6 +1814,12 @@ mt7996_mac_tx_free(struct mt7996_dev *dev, void *data, int len)
+ 			unsigned int id;
+ 			u16 idx;
+ 
++			if (unlikely(first_drop))
++				mt7996_v7_drop_pair(wcid, first_drop, cur_info,
++						    count - pair_start,
++						    hw_free, host_free);
++			first_drop = NULL;
++			pair_start = count;
+ 			mt7996_count_tx_free(dev, wcid, hw_free, host_free);
+ 			hw_free = host_free = 0;
+ 			idx = FIELD_GET(MT_TXFREE_INFO_WLAN_ID, info);
+@@ -1793,30 +1860,30 @@ next:
+ 				cur_info++;
+ 			continue;
+ 		} else if (info & MT_TXFREE_INFO_HEADER) {
+-			u32 tx_retries = 0, tx_failed = 0, count;
++			u32 tx_retries = 0, tx_failed = 0, tx_count;
++			u32 stat = FIELD_GET(MT_TXFREE_INFO_STAT, info);
+ 
+ 			if (!msta)
+ 				continue;
+ 
+-			count = FIELD_GET(MT_TXFREE_INFO_COUNT, info);
+-			if (mt76_zte_woe_active(mdev) &&
+-			    FIELD_GET(MT_TXFREE_INFO_STAT, info)) {
++			tx_count = FIELD_GET(MT_TXFREE_INFO_COUNT, info);
++			if (mt76_zte_woe_active(mdev) && stat) {
+ 				struct mt7996_sta_link *link;
+-				u32 stat = FIELD_GET(MT_TXFREE_INFO_STAT, info);
+ 
+ 				link = container_of(wcid, struct mt7996_sta_link, wcid);
+ 				atomic_inc(&link->free_stat[stat - 1]);
+-				if (!count)
++				if (!tx_count)
+ 					atomic_inc(&link->free_no_try);
+-				if (ver == 7 && stat == 3 && !count &&
++				if (ver == 7 && !first_drop)
++					first_drop = cur_info;
++				if (ver == 7 && stat == 3 && !tx_count &&
+ 				    FIELD_GET(GENMASK(4, 0), info) == 0x10) {
+ 					atomic_inc(&link->free_v7_s3_r16_zero);
+ 					mt7996_zte_woe_ps_loss(dev, link);
+ 				}
+ 			}
+-			tx_retries = count ? count - 1 : 0;
+-			tx_failed = tx_retries +
+-				!!FIELD_GET(MT_TXFREE_INFO_STAT, info);
++			tx_retries = tx_count ? tx_count - 1 : 0;
++			tx_failed = tx_retries + !!stat;
+ 
+ 			atomic_add(tx_retries, &msta->tx_retries);
+ 			atomic_add(tx_failed, &msta->tx_failed);
+@@ -1844,6 +1911,9 @@ next:
+ 		}
+ 	}
+ 
++	if (unlikely(first_drop))
++		mt7996_v7_drop_pair(wcid, first_drop, cur_info,
++				    count - pair_start, hw_free, host_free);
+ 	mt7996_count_tx_free(dev, wcid, hw_free, host_free);
+ 	if (wake)
+ 		mt76_set_tx_blocked(&dev->mt76, false);
+diff --git a/mt7996/main.c b/mt7996/main.c
+index b91c25d..bef2ec1 100644
+--- a/mt7996/main.c
++++ b/mt7996/main.c
+@@ -2239,12 +2239,25 @@ mt7996_mac_sta_init_link(struct mt7996_dev *dev,
+ 	struct mt7996_sta *msta = (struct mt7996_sta *)sta->drv_priv;
+ 	struct mt7996_phy *phy = mt7996_vif_link_phy(link);
+ 	struct mt7996_sta_link *msta_link;
+-	int idx;
++	u16 limit = mt7996_wtbl_sta_limit(dev);
++	int idx = -1;
+ 
+ 	if (!phy)
+ 		return -EINVAL;
+ 
+-	idx = mt76_wcid_alloc(dev->mt76.wcid_mask, mt7996_wtbl_sta_limit(dev));
++	/* MT7990: the first station that gets an index which was used on the
++	 * other band before can leave TX frames stuck in its PLE AC queue.
++	 * Keep Band 0 in 1..127 and Band 1 in 128..254: 128 is 32-aligned
++	 * (no shift UB in __mt76_wcid_alloc) and staying < 255 avoids both
++	 * the 0x00ff fw_mld_idx sentinel and MT7993 WM's < 256 TXBF/sounding
++	 * table boundary, falling back to 1..limit if exhausted.
++	 */
++	if (is_mt7990(&dev->mt76) && phy->mt76->band_idx != MT_BAND0 &&
++	    limit > 128)
++		idx = __mt76_wcid_alloc(dev->mt76.wcid_mask, 128,
++					min_t(u16, 255, limit));
++	if (idx < 0)
++		idx = mt76_wcid_alloc(dev->mt76.wcid_mask, limit);
+ 	if (idx < 0)
+ 		return -ENOSPC;
+ 
+@@ -2264,6 +2277,9 @@ mt7996_mac_sta_init_link(struct mt7996_dev *dev,
+ 	INIT_LIST_HEAD(&msta_link->rc_list);
+ 	mt76_wcid_init(&msta_link->wcid, phy->mt76->band_idx);
+ 	atomic_set(&msta_link->free_v7_s3_r16_zero, 0);
++	memset(msta_link->v7_drop, 0, sizeof(msta_link->v7_drop));
++	atomic_set(&msta_link->v7_overflow, 0);
++	atomic_set(&msta_link->v7_overflow_no_try, 0);
+ 	msta_link->sta = msta;
+ 	msta_link->woe_vport = 0;
+ 	msta_link->woe_ps_span = 0;
+diff --git a/mt7996/mt7996.h b/mt7996/mt7996.h
+index 8881044..447af36 100644
+--- a/mt7996/mt7996.h
++++ b/mt7996/mt7996.h
+@@ -283,10 +283,20 @@ struct mt7996_btwt {
+ 
+ DECLARE_EWMA(avg_signal, 10, 8)
+ 
++/* Slots are never recycled until this link is reinitialized. */
++struct mt7996_v7_drop {
++	atomic_t key;
++	atomic_t headers;
++	atomic_t no_try;
++};
++
+ struct mt7996_sta_link {
+ 	struct mt76_wcid wcid; /* must be first */
+ 
+ 	struct mt7996_sta *sta;
++	struct mt7996_v7_drop v7_drop[8];
++	atomic_t v7_overflow;
++	atomic_t v7_overflow_no_try;
+ 	atomic64_t woe_free;
+ 	atomic64_t host_free;
+ 	/* Raw non-zero TX_FREE status headers, not per-MSDU losses. */

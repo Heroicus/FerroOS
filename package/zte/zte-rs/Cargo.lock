@@ -8,6 +8,7 @@ version = "3.3.1"
 dependencies = [
  "ferro-common",
  "ferro-ipsec",
+ "ferro-npu-proxy",
  "ferro-pkg-restore",
  "ferro-upgrade",
  "zte-hal",
@@ -46,6 +47,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "ferro-npu-proxy"
+version = "3.3.1"
+dependencies = [
+ "ferro-common",
+ "zte-sys",
+ "zwrt-fw",
+]
+
+[[package]]
 name = "ferro-ops"
 version = "3.3.1"
 dependencies = [
@@ -76,6 +86,7 @@ dependencies = [
  "ferro-apid",
  "ferro-ipsec",
  "ferro-migrate",
+ "ferro-npu-proxy",
  "ferro-ops",
  "ferro-pkg-restore",
  "ferro-upgrade",

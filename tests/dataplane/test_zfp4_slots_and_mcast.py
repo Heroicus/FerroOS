@@ -3,10 +3,14 @@
 from pathlib import Path
 import re
 import subprocess
+import sys
 import tempfile
 import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "tests"))
+from woe.mt76_source import function, trees
+
 ZTE_PATCHES = ROOT / "target/linux/zte/patches-7.3"
 MT76_DIR = ROOT / "package/kernel/mt76"
 
@@ -119,11 +123,6 @@ class Zfp4SlotsAndHardeningTests(unittest.TestCase):
         self.assertIn("idr_find(&target->pktid, pktid) == t->skb", woe_c)
         self.assertIn("cb->wcid = U16_MAX;", woe_c)
 
-        p236 = (MT76_DIR / "woe/patches/236-mt76-harden-wcid-init-and-tx-status-flush.patch").read_text()
-        self.assertIn("-\t\trcu_assign_pointer(dev->wcid[wcid->idx], wcid);\n \t\tmt76_wcid_init(wcid, phy->band_idx);\n+\t\trcu_assign_pointer(dev->wcid[wcid->idx], wcid);", p236)
-        self.assertIn("+\t\tif (pktid < 0)\n+\t\t\tcb->wcid = U16_MAX;", p236)
-        self.assertIn("+\t\tt->skb = NULL;", p236)
-
         mk = (MT76_DIR / "Makefile").read_text()
         release = re.search(r"^PKG_RELEASE:=\$\(if \$\(CONFIG_TARGET_zte_zx279133\),(\d+),4\)$", mk, re.M)
         self.assertIsNotNone(release)
@@ -136,6 +135,19 @@ class Zfp4SlotsAndHardeningTests(unittest.TestCase):
         self.assertIsNotNone(kernel)
         self.assertGreaterEqual(int(kernel[1]), 31)
         self.assertIn(f'("kernel", {kernel[1]})', gate)
+
+        tree = trees()[2]
+        add = function((tree / "mac80211.c").read_text(), "mt76_sta_add")
+        self.assertLess(add.index("mt76_wcid_init(wcid,"),
+                        add.index("rcu_assign_pointer(dev->wcid[wcid->idx], wcid)"))
+        main = (tree / "mt7996/main.c").read_text()
+        for name in ("mt7996_mac_sta_init_link", "mt7996_vif_link_add"):
+            link = function(main, name)
+            self.assertLess(link.index("mt76_wcid_init(&msta_link->wcid,"),
+                            link.index("rcu_assign_pointer(dev->mt76.wcid[idx], &msta_link->wcid)"))
+        tx = function((tree / "mt7996/mac.c").read_text(), "mt7996_tx_prepare_skb")
+        self.assertRegex(tx, r"id = mt76_token_consume\(mdev, &t\);\s+if \(id < 0\) \{"
+                             r"\s+t->skb = NULL;\s+return id;\s+\}")
 
 
 if __name__ == "__main__":

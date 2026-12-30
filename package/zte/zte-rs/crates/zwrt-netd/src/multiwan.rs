@@ -26,7 +26,7 @@ use zte_sys::libc_ffi::{
     recvfrom, sendto, setsockopt, socket, sockaddr_in, socklen_t, timeval, AF_INET, IPPROTO_ICMP,
     O_RDWR, SOCK_CLOEXEC, SOCK_DGRAM, SOL_SOCKET, SO_RCVTIMEO, SO_SNDTIMEO,
 };
-use zte_sys::sysfs::{read_trimmed, resolve_path};
+use zte_sys::sysfs::{read_chosen_bootargs_vid, read_trimmed, resolve_path};
 use zte_sys::uapi_npu::{
     wan_binding_device, zte_npu_wan_binding_req, ZTE_NPU_CTL_IOC_WAN_BINDING, ZTE_NPU_WAN_BIND_F_FLUSH,
     zte_npu_wan_ports_req, ZTE_NPU_CTL_DEV_PATH, ZTE_NPU_CTL_IOC_SYNC_WAN_PORTS,
@@ -142,8 +142,8 @@ pub trait WanBindingIo {
 /// Truthful USB-WAN PPU D-22 / Patch 435 hardware offload capability (P0-05).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum UsbWanOffload {
-    /// SMAC0 / HW Port 1 / internal PHY10 is occupied (e.g. `ge-ports/port@0` `label = "lan5"`
-    /// on G100S-17N3 / G100P-17N3-256M / G100P-17N6). Software forwarding only.
+    /// SMAC0 / PHY10 belongs to a physical LAN port (lan2 on G100S-17N3,
+    /// lan5 on G100P and older N3 images). Software forwarding only.
     UnsupportedSmac0InUse,
     /// Platform is ZX279132, DSA switch mode, or lacks `zte,direct-multi-port`.
     UnsupportedPlatformTopology,
@@ -217,6 +217,33 @@ fn dt_dir_available(dir: &Path) -> bool {
     }
 }
 
+// A live PHY binding wins over /chosen/bootargs vid= and board defaults, including older N3 images.
+fn smac0_fallback(sysroot: &Path, model: Option<&str>) -> Option<&'static str> {
+    for name in ["lan2", "lan3", "lan4", "lan5"] {
+        let path = sysroot.join(format!("sys/class/net/{name}/phydev"));
+        if fs::read_link(path).is_ok_and(|p| p.ends_with("14f01000.mdio:0a")) {
+            return Some(name);
+        }
+    }
+    let live_vid = read_chosen_bootargs_vid(Some(sysroot));
+    let sysinfo = read_dt_cstr_at(&sysroot.join("tmp/sysinfo/board_name"));
+    for board in [model, sysinfo.as_deref()].into_iter().flatten() {
+        let board = board.strip_prefix("zte,").unwrap_or(board);
+        match board.strip_prefix("zxen-").unwrap_or(board) {
+            "g100s-17n3" => return Some(if live_vid == Some(10) { "lan5" } else { "lan2" }),
+            "g100p-17n3-256m" | "g100p-17n6" => return Some("lan5"),
+            _ => {}
+        }
+    }
+    // Older images lacking board metadata exposed PHY10 as lan5.
+    let drv = fs::read_link(sysroot.join("sys/class/net/lan5/device/driver")).ok()?;
+    matches!(
+        drv.file_name()?.to_str()?,
+        "zx279133-eth" | "zx279133-ge" | "zx279133-sg351-ge"
+    )
+    .then_some("lan5")
+}
+
 /// Real hardware probe checking DTB / sysfs SMAC0 occupancy under `sysroot` (P0-05).
 pub fn probe_usb_wan_offload_from_root(sysroot: &Path) -> UsbWanProbeReport {
     let dt_proc = sysroot.join("proc/device-tree");
@@ -231,20 +258,13 @@ pub fn probe_usb_wan_offload_from_root(sysroot: &Path) -> UsbWanProbeReport {
 
     let patch435_debugfs = sysroot.join("sys/kernel/debug/zx279133-usb").exists();
     let Some(base) = dt_base else {
-        let lan5_drv = fs::read_link(sysroot.join("sys/class/net/lan5/device/driver"))
-            .ok()
-            .and_then(|p| p.file_name().map(|s| s.to_string_lossy().into_owned()));
-        if matches!(
-            lan5_drv.as_deref(),
-            Some("zx279133-eth" | "zx279133-ge" | "zx279133-sg351-ge")
-        ) {
+        if let Some(owner) = smac0_fallback(sysroot, None) {
             return UsbWanProbeReport {
                 status: UsbWanOffload::UnsupportedSmac0InUse,
                 board_compatible: None,
-                smac0_occupant_label: Some("lan5".to_string()),
+                smac0_occupant_label: Some(owner.to_string()),
                 forwarding_path: "software_only",
-                reason: "SMAC0 occupied by physical port 'lan5' (sysfs); USB-WAN D-22 unsupported"
-                    .to_string(),
+                reason: format!("SMAC0 occupied by '{owner}' (fallback); USB-WAN D-22 unsupported"),
             };
         }
         return UsbWanProbeReport {
@@ -268,6 +288,10 @@ pub fn probe_usb_wan_offload_from_root(sysroot: &Path) -> UsbWanProbeReport {
         })
         .filter(|s| !s.is_empty());
 
+    let owner = || {
+        let model = read_dt_cstr_at(&base.join("compatible"));
+        smac0_fallback(sysroot, model.as_deref())
+    };
     let eth = base.join("soc/ethernet@19000000");
     let direct_multi_port = eth.join("zte,direct-multi-port").exists();
     let is_zx279132 = compat
@@ -278,7 +302,7 @@ pub fn probe_usb_wan_offload_from_root(sysroot: &Path) -> UsbWanProbeReport {
         return UsbWanProbeReport {
             status: UsbWanOffload::UnsupportedPlatformTopology,
             board_compatible: compat,
-            smac0_occupant_label: None,
+            smac0_occupant_label: owner().map(str::to_owned),
             forwarding_path: "software_only",
             reason: "Patch 435 USB-WAN D-22 requires ZX279133 direct-multi-port".to_string(),
         };
@@ -317,6 +341,7 @@ pub fn probe_usb_wan_offload_from_root(sysroot: &Path) -> UsbWanProbeReport {
                     read_dt_u32_be_at(&child_path.join("reg")) == Some(0) || child == "port@0";
                 if reg_zero {
                     let label = read_dt_cstr_at(&child_path.join("label"))
+                        .or_else(|| owner().map(str::to_owned))
                         .unwrap_or_else(|| "smac0".to_string());
                     return UsbWanProbeReport {
                         status: UsbWanOffload::UnsupportedSmac0InUse,
@@ -331,6 +356,16 @@ pub fn probe_usb_wan_offload_from_root(sysroot: &Path) -> UsbWanProbeReport {
                 }
             }
         }
+    }
+
+    if let Some(owner) = owner() {
+        return UsbWanProbeReport {
+            status: UsbWanOffload::UnsupportedSmac0InUse,
+            board_compatible: compat,
+            smac0_occupant_label: Some(owner.to_string()),
+            forwarding_path: "software_only",
+            reason: format!("SMAC0 occupied by '{owner}' (fallback); USB-WAN D-22 unsupported"),
+        };
     }
 
     if patch435_debugfs {
@@ -1794,6 +1829,31 @@ mod bind_probe_tests {
     }
 
     #[test]
+    fn usb_wan_probe_smac0_n3_keeps_d22_off_on_incomplete_dt() {
+        let root = std::env::temp_dir().join(format!("zwrt-netd-n3-{}", std::process::id()));
+        let dt = root.join("proc/device-tree");
+        let eth = dt.join("soc/ethernet@19000000");
+        fs::create_dir_all(&eth).unwrap();
+        fs::write(dt.join("compatible"), b"zte,g100s-17n3\0zte,zx279133\0").unwrap();
+        fs::write(eth.join("zte,direct-multi-port"), b"").unwrap();
+        let check = |owner| {
+            let rep = probe_usb_wan_offload_from_root(&root);
+            assert_eq!(rep.status, UsbWanOffload::UnsupportedSmac0InUse);
+            assert_eq!(rep.smac0_occupant_label.as_deref(), Some(owner));
+            assert_eq!(rep.forwarding_path, "software_only");
+        };
+        check("lan2");
+        let net = root.join("sys/class/net/lan5");
+        fs::create_dir_all(&net).unwrap();
+        std::os::unix::fs::symlink("../../14f01000.mdio:0a", net.join("phydev")).unwrap();
+        check("lan5");
+        fs::create_dir_all(eth.join("ge-ports/port@0")).unwrap();
+        fs::write(eth.join("ge-ports/port@0/label"), b"lan2\0").unwrap();
+        check("lan2");
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
     fn usb_wan_probe_sysfs_fallback_recognizes_zx279133_ge_driver_on_lan5() {
         let dir = std::env::temp_dir().join(format!(
             "zwrt-netd-usb-ge-{}",
@@ -1812,5 +1872,29 @@ mod bind_probe_tests {
         assert_eq!(rep.status, UsbWanOffload::UnsupportedSmac0InUse);
         assert_eq!(rep.smac0_occupant_label.as_deref(), Some("lan5"));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn usb_wan_probe_smac0_follows_chosen_bootargs_vid10_vs_vid14() {
+        let root = std::env::temp_dir().join(format!("zwrt-netd-vid-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let dt = root.join("proc/device-tree");
+        let eth = dt.join("soc/ethernet@19000000");
+        fs::create_dir_all(&eth).unwrap();
+        fs::create_dir_all(dt.join("chosen")).unwrap();
+        fs::write(dt.join("compatible"), b"zte,g100s-17n3\0zte,zx279133\0").unwrap();
+        fs::write(eth.join("zte,direct-multi-port"), b"").unwrap();
+
+        fs::write(dt.join("chosen/bootargs"), b"console=ttyS0 vid=10\0").unwrap();
+        let rep10 = probe_usb_wan_offload_from_root(&root);
+        assert_eq!(rep10.status, UsbWanOffload::UnsupportedSmac0InUse);
+        assert_eq!(rep10.smac0_occupant_label.as_deref(), Some("lan5"));
+
+        fs::write(dt.join("chosen/bootargs"), b"console=ttyS0 vid=14\0").unwrap();
+        let rep14 = probe_usb_wan_offload_from_root(&root);
+        assert_eq!(rep14.status, UsbWanOffload::UnsupportedSmac0InUse);
+        assert_eq!(rep14.smac0_occupant_label.as_deref(), Some("lan2"));
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

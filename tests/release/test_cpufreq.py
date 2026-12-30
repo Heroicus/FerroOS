@@ -135,7 +135,7 @@ class CpuDefaultsMigration(unittest.TestCase):
     def test_fresh_install_sets_performance_and_sentinel(self):
         out = self.run_migration({})
         self.assertEqual(out["governor"], "performance")
-        self.assertEqual(out["minfreq"], "688128")
+        self.assertEqual(out["minfreq"], "500000")
         self.assertEqual(out["maxfreq"], "1200000")
         self.assertEqual(out["zwrt_gov_migrated"], "1")
         self.assertEqual(out["ferro40_gov_migrated"], "1")
@@ -163,7 +163,7 @@ class CpuDefaultsMigration(unittest.TestCase):
         # Direct upgrade from v1.2.x-v1.4.2 (schedutil + maxfreq=1000000, empty minfreq)
         out = self.run_migration({"governor": "schedutil", "maxfreq": "1000000"})
         self.assertEqual(out["governor"], "performance")
-        self.assertEqual(out["minfreq"], "688128")
+        self.assertEqual(out["minfreq"], "500000")
         self.assertEqual(out["maxfreq"], "1200000")
         self.assertEqual(out["zwrt_gov_migrated"], "1")
         self.assertEqual(out["ferro40_gov_migrated"], "1")

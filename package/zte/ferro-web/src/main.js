@@ -118,6 +118,9 @@ async function bootstrap() {
   });
 
   window.addEventListener('hashchange', () => {
+    const st = store.getState();
+    if (st.modal?.open) store.closeModal();
+    if (st.drawer?.open) store.closeDrawer();
     store.setState({ route: parseHash(location.hash) });
   });
 

@@ -7,11 +7,15 @@ import re
 import shutil
 import stat
 import subprocess
+import sys
 import tempfile
 import unittest
 
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "tests"))
+from ferro_test_bin import parse_uci_file, run_applet
+
 CPUPIN_C = ROOT / "package/zte/zte-core/src/cpupin.c"
 ZTE_CORE_SRC = ROOT / "package/zte/zte-core/src"
 ZTE_CORE_MK = ROOT / "package/zte/zte-core/Makefile"
@@ -21,7 +25,6 @@ HOTPLUG_IEEE80211 = ROOT / "target/linux/zte/zx279133/base-files/etc/hotplug.d/i
 HOTPLUG_IFACE = ROOT / "target/linux/zte/zx279133/base-files/etc/hotplug.d/iface/99-g100s-lowlat"
 MIGRATE_EARLY = ROOT / "package/zte/zte-core/files/etc/uci-defaults/13-ferro-migrate-early"
 MIGRATE_MAIN = ROOT / "package/zte/zte-core/files/etc/uci-defaults/95-ferro-migrate"
-FERRO_MIGRATE_STEPS = ROOT / "package/zte/zte-rs/crates/ferro-migrate/src/steps.rs"
 FERRO_MIGRATE_RECONCILE = ROOT / "package/zte/zte-rs/crates/ferro-migrate/src/reconcile.rs"
 SQM_NPU_CFG = ROOT / "package/zte/sqm-npu-policy/files/sqm-npu.config"
 CPUPIN_RS = ROOT / "package/zte/zte-rs/crates/zte-npu-ctl/src/cpupin.rs"
@@ -246,10 +249,19 @@ class LowlatBundleTest(unittest.TestCase):
         migrate_reconcile = FERRO_MIGRATE_RECONCILE.read_text(encoding="utf-8")
         self.assertIn("reconcile_r10_lowlat_boot_kick", migrate_reconcile)
         self.assertIn("g100s-lowlat", migrate_reconcile)
-        # Keep safe performance @ 1200 MHz fixed-rail default cap intact in ferro-migrate S06
-        migrate_steps = FERRO_MIGRATE_STEPS.read_text(encoding="utf-8")
-        self.assertIn('cf.set("@cpufreq[0]", "governor", "performance")', migrate_steps)
-        self.assertIn('cf.set("@cpufreq[0]", "maxfreq", "1200000")', migrate_steps)
+        # Check S06's board-specific result, not how it spells the fixed-rail cap.
+        for board in ("zte,g100s-17n3", "zte,g100p-17n3-256m", "zte,g100p-17n6"):
+            with self.subTest(board=board), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                (root / "proc/device-tree").mkdir(parents=True)
+                (root / "proc/device-tree/compatible").write_bytes(board.encode() + b"\0zte,zx279133\0")
+                cfg = root / "etc/config/cpufreq"
+                cfg.parent.mkdir(parents=True)
+                cfg.write_text("config cpufreq\n\toption governor 'schedutil'\n\toption maxfreq '1400000'\n")
+                run_applet("ferro-migrate", "run", "--phase", "main", "--root", tmp)
+                policy = parse_uci_file(cfg)["@cpufreq[0]"]
+                self.assertEqual(policy["governor"], "performance")
+                self.assertEqual(policy["maxfreq"], "1200000")
 
         mk = ZTE_CORE_MK.read_text(encoding="utf-8")
         m_ver = re.search(r"^PKG_VERSION:=(\S+)$", mk, re.M)

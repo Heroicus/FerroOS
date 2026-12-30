@@ -1,0 +1,263 @@
+Subject: [PATCH] mt7996: align MLD host TX and WOE with one PS snapshot
+
+Publish impending sleeps before a wake can schedule the shared TXQ.
+Deliver wake edges first so an exchange cannot fabricate an all-asleep
+interval. Require bitmap coverage of both WCIDs before relying on a
+partner. Reset on link changes and recheck on quiet and TTLM changes.
+
+--- a/mt7996/mt7996.h
++++ b/mt7996/mt7996.h
+@@ -299,6 +299,8 @@
+ 	bool woe_ptk_ready;
+ 	bool woe_mld_secure;
+ 	u8 woe_vport; /* non-zero until the NPU acknowledges withdrawal */
++	u16 woe_ps_span; /* WCIDs covered by last bitmap, zero if unknown */
++	bool woe_ps_sleep; /* reported sleep before TXQ wake */
+ 	u8 woe_rx_pm; /* 0 unknown, 1 PM clear, 2 PM set */
+ 	bool connected;
+ 	bool sta_rec_active;
+--- a/mt7996/main.c
++++ b/mt7996/main.c
+@@ -781,6 +781,17 @@
+ 	bool teardown;
+ };
+ 
++/* Link restrictions may change without another PS edge. */
++static void
++mt7996_woe_policy_recheck(struct mt7996_dev *dev, struct mt7996_sta *msta)
++{
++	if (!mt76_zte_woe_active(&dev->mt76) || !READ_ONCE(msta->deflink.woe_vport))
++		return;
++	rcu_read_lock();
++	mt7996_zte_woe_ps_event(dev, &msta->deflink, false);
++	rcu_read_unlock();
++}
++
+ static void mt7996_vif_quiet_sta_iter(void *priv, struct ieee80211_sta *sta)
+ {
+ 	struct mt7996_sta *msta = (struct mt7996_sta *)sta->drv_priv;
+@@ -801,6 +812,8 @@
+ 		return;
+ 	}
+ 
++	if (!data->teardown)
++		mt7996_woe_policy_recheck(dev, msta);
+ 	if (!data->teardown && msta->peer_mld_links &&
+ 	    (mt7996_mac_sta_links(dev, vif, sta) & data->changed))
+ 		mt7996_mcu_peer_mld_ttlm_req(dev, vif, sta, &msta->neg_ttlm);
+@@ -2148,6 +2161,8 @@
+ 	atomic_set(&msta_link->free_v7_s3_r16_zero, 0);
+ 	msta_link->sta = msta;
+ 	msta_link->woe_vport = 0;
++	msta_link->woe_ps_span = 0;
++	msta_link->woe_ps_sleep = false;
+ 	msta_link->woe_rx_pm = 0;
+ 	msta_link->woe_ptk_ready = false;
+ 	msta_link->woe_mld_secure = false;
+@@ -2373,6 +2388,9 @@
+ 	if (msta_link->wcid.link_valid) {
+ 		mt7996_sta_deflink_release(dev, sta, link_id);
+ 		msta_link->wcid.link_valid = false;
++		WRITE_ONCE(msta_link->woe_ps_span, 0);
++		WRITE_ONCE(msta_link->woe_ps_sleep, false);
++		WRITE_ONCE(msta_link->woe_rx_pm, 0);
+ 		/* odd TIDs leave on the default link until another link joins */
+ 		if (msta->seclink_id == link_id)
+ 			msta->seclink_id = msta->deflink_id;
+@@ -2459,6 +2477,9 @@
+ 
+ 		msta_link = mt76_dereference(msta->link[link_id], &dev->mt76);
+ 		if (msta_link) {
++			WRITE_ONCE(msta_link->woe_ps_span, 0);
++			WRITE_ONCE(msta_link->woe_ps_sleep, false);
++			WRITE_ONCE(msta_link->woe_rx_pm, 0);
+ 			msta_link->wcid.link_valid = true;
+ 			mt7996_sta_link_hdr_trans_set(msta, msta_link);
+ 			if (msta->deflink_id == IEEE80211_LINK_UNSPECIFIED)
+@@ -5317,6 +5338,7 @@
+ 		WRITE_ONCE(msta->neg_ttlm.uplink[tid], ttlm->uplink[tid]);
+ 	}
+ 	WRITE_ONCE(msta->neg_ttlm.valid, ttlm->valid);
++	mt7996_woe_policy_recheck(dev, msta);
+ 	mt7996_sta_scs_sync(dev, sta);
+ 
+ out:
+--- a/mt7996/mac.c
++++ b/mt7996/mac.c
+@@ -657,11 +657,11 @@
+ 		}
+ 	}
+ 
+-	/* Early WOE PS gate on verified 5 GHz MLO RX PM bits before MCU
++	/* Early WOE PS gate on verified MLO RX PM bits before MCU
+ 	 * PS_SYNC arrives; MCU remains sole owner of MT_WCID_FLAG_PS.
+ 	 */
+ 	if (mt76_zte_woe_active(&dev->mt76) && unicast && status->wcid &&
+-	    status->wcid->sta && status->wcid->phy_idx == MT_BAND1 &&
++	    status->wcid->sta && status->wcid->link_valid &&
+ 	    !(status->flag & (RX_FLAG_FAILED_FCS_CRC | RX_FLAG_ONLY_MONITOR)) &&
+ 	    (!hdr_trans || (rxd1 & MT_RXD1_NORMAL_GROUP_4)) &&
+ 	    ieee80211_is_data(fc)) {
+@@ -670,7 +670,8 @@
+ 		u8 pm = ieee80211_has_pm(fc) ? 2 : 1;
+ 
+ 		link = container_of(status->wcid, struct mt7996_sta_link, wcid);
+-		if (sta && sta->mlo && READ_ONCE(link->woe_vport) &&
++		if (sta && sta->mlo && link->sta &&
++		    READ_ONCE(link->sta->deflink.woe_vport) &&
+ 		    READ_ONCE(link->woe_rx_pm) != pm) {
+ 			WRITE_ONCE(link->woe_rx_pm, pm);
+ 			if (pm == 2)
+@@ -1240,6 +1241,7 @@
+ 	u8 sec_id = READ_ONCE(msta->seclink_id);
+ 	struct mt7996_sta_link *def, *sec;
+ 	bool def_ok, sec_ok, def_ps, sec_ps;
++	u16 blocked = READ_ONCE(msta->tx_released_links);
+ 
+ 	if (def_id >= IEEE80211_MLD_MAX_NUM_LINKS ||
+ 	    sec_id >= IEEE80211_MLD_MAX_NUM_LINKS ||
+@@ -1248,15 +1250,21 @@
+ 
+ 	def = mt7996_sta_link(msta, def_id);
+ 	sec = mt7996_sta_link(msta, sec_id);
+-	def_ok = mt7996_mlo_tx_link_usable(dev, vif, sta, def, def_id);
+-	sec_ok = mt7996_mlo_tx_link_usable(dev, vif, sta, sec, sec_id);
++	if (msta->vif)
++		blocked |= READ_ONCE(msta->vif->quiet_links);
++	def_ok = !(blocked & BIT(def_id)) &&
++		 mt7996_mlo_tx_link_usable(dev, vif, sta, def, def_id);
++	sec_ok = !(blocked & BIT(sec_id)) &&
++		 mt7996_mlo_tx_link_usable(dev, vif, sta, sec, sec_id);
+ 	if (!sec_ok)
+ 		return def_id;
+ 	if (!def_ok)
+ 		return sec_id;
+ 
+-	def_ps = test_bit(MT_WCID_FLAG_PS, &def->wcid.flags);
+-	sec_ps = test_bit(MT_WCID_FLAG_PS, &sec->wcid.flags);
++	def_ps = test_bit(MT_WCID_FLAG_PS, &def->wcid.flags) ||
++		 READ_ONCE(def->woe_ps_sleep) || READ_ONCE(def->woe_rx_pm) == 2;
++	sec_ps = test_bit(MT_WCID_FLAG_PS, &sec->wcid.flags) ||
++		 READ_ONCE(sec->woe_ps_sleep) || READ_ONCE(sec->woe_rx_pm) == 2;
+ 	if (def_ps != sec_ps)
+ 		return def_ps ? sec_id : def_id;
+ 	if (def_ps)
+@@ -2939,12 +2947,16 @@
+ 	rcu_read_lock();
+ 	for (i = 0; i < ARRAY_SIZE(dev->mt76.wcid); i++) {
+ 		struct mt76_wcid *wcid = mt76_wcid_ptr(dev, i);
+-
+-		if (!wcid_to_sta(wcid) ||
+-		    !test_bit(MT_WCID_FLAG_PS, &wcid->flags))
++		struct mt7996_sta_link *link;
++
++		if (!wcid_to_sta(wcid))
+ 			continue;
+-
+-		mt7996_mac_sta_ps_set(dev, wcid, false);
++		link = container_of(wcid, struct mt7996_sta_link, wcid);
++		WRITE_ONCE(link->woe_ps_span, 0);
++		WRITE_ONCE(link->woe_ps_sleep, false);
++		WRITE_ONCE(link->woe_rx_pm, 0);
++		if (test_bit(MT_WCID_FLAG_PS, &wcid->flags))
++			mt7996_mac_sta_ps_set(dev, wcid, false);
+ 	}
+ 	rcu_read_unlock();
+ }
+--- a/mt7996/mcu.c
++++ b/mt7996/mcu.c
+@@ -1471,7 +1471,44 @@
+ 		   READ_ONCE(msta_link->twt.btwt_mask)))
+ 		return;
+ 
++	/* A single-WCID report cannot attest to the rest of the pair. */
++	WRITE_ONCE(msta_link->woe_ps_span, 0);
++	WRITE_ONCE(msta_link->woe_ps_sleep, false);
+ 	mt7996_mac_sta_ps_set(dev, wcid, ps);
++}
++
++/* A wake can immediately schedule host TX. Publish the next sleep
++ * hints first, then deliver each native transition once, wakes before
++ * sleeps. Bound the index before converting it to a u16 WCID.
++ */
++static void
++mt7996_mcu_ps_bitmap(struct mt7996_dev *dev, const u8 *bitmap, int len)
++{
++	int limit = min_t(int, len * 8, ARRAY_SIZE(dev->mt76.wcid));
++	int pass, i;
++
++	for (pass = -1; pass < 2; pass++) {
++		for (i = 0; i < limit; i++) {
++			bool sleep = bitmap[i / 8] & BIT(i % 8);
++			struct mt7996_sta_link *link;
++			struct ieee80211_sta *sta;
++			struct mt76_wcid *wcid;
++
++			if (pass >= 0 && sleep != pass)
++				continue;
++			wcid = mt76_wcid_ptr(dev, i);
++			sta = wcid_to_sta(wcid);
++			if (!sta || !sta->mlo || !wcid->link_valid)
++				continue;
++			if (pass < 0) {
++				link = container_of(wcid, struct mt7996_sta_link, wcid);
++				WRITE_ONCE(link->woe_ps_sleep, sleep);
++				WRITE_ONCE(link->woe_ps_span, limit);
++				continue;
++			}
++			mt7996_mac_sta_ps_set(dev, wcid, sleep);
++		}
++	}
+ }
+ 
+ static void
+@@ -1534,23 +1571,10 @@
+ 		case UNI_PS_MULTI_CLIENT_INFO_BITMAP: {
+ 			u8 *bitmap = tlv->data;
+ 			int bitmap_len = tag_len - sizeof(*tlv);
+-			int i;
+ 
+ 			if (bitmap_len)
+ 				atomic64_inc(&dev->ps_tag[2]);
+-			for (i = 0; i < bitmap_len * 8; i++) {
+-				struct ieee80211_sta *sta;
+-				struct mt76_wcid *wcid;
+-				bool ps;
+-
+-				wcid = mt76_wcid_ptr(dev, i);
+-				sta = wcid_to_sta(wcid);
+-				if (!sta || !sta->mlo)
+-					continue;
+-
+-				ps = bitmap[i / 8] & BIT(i % 8);
+-				mt7996_mac_sta_ps_set(dev, wcid, ps);
+-			}
++			mt7996_mcu_ps_bitmap(dev, bitmap, bitmap_len);
+ 			break;
+ 		}
+ 		}
+--- a/mt7996/debugfs.c
++++ b/mt7996/debugfs.c
+@@ -1297,7 +1297,8 @@
+ 			   "peer_mlo=%u valid_links=%u eml_cap=0x%04x "
+ 			   "link_valid=%u link_id=%u mld5_ptk_ready=%u woe_vport=%u "
+ 			   "setup_id=%u fw_mld_idx=%u direct_id=%u direct_wcid=%u "
+-			   "direct_reason=%s reassess=%u hw_cross_band=%u\n",
++			   "direct_reason=%s reassess=%u hw_cross_band=%u "
++			   "link_ps=%u ps_span=%u rx_pm=%u tx_air_us=%llu rx_air_us=%llu\n",
+ 			   sta->addr, wcid->idx, wcid->phy_idx,
+ 			   (long long)atomic64_read(&link->woe_free),
+ 			   (long long)atomic64_read(&link->host_free),
+@@ -1312,7 +1313,11 @@
+ 			   READ_ONCE(link->sta->woe_setup_id),
+ 			   READ_ONCE(link->sta->fw_mld_idx), id, idx, reason,
+ 			   READ_ONCE(link->sta->woe_reassess),
+-			   atomic_read(&link->hw_cross_band));
++			   atomic_read(&link->hw_cross_band),
++			   !!test_bit(MT_WCID_FLAG_PS, &wcid->flags),
++			   READ_ONCE(link->woe_ps_span), READ_ONCE(link->woe_rx_pm),
++			   (unsigned long long)READ_ONCE(link->airtime_tx),
++			   (unsigned long long)READ_ONCE(link->airtime_rx));
+ 	}
+ 	rcu_read_unlock();
+ 

@@ -460,10 +460,14 @@ enum {
 	ACT_CMD,
 	ACT_PORT,
 	ACT_ENABLE,
+	ACT_ENABLED,
 	ACT_VLAN_ID,
 	ACT_SPEED_MODE,
 	ACT_RATE_US_KBPS,
 	ACT_RATE_DS_KBPS,
+	ACT_ME_CLASS,
+	ACT_ME_INST,
+	ACT_MAX_POWER_MW,
 	__ACT_MAX,
 };
 
@@ -472,10 +476,14 @@ static const struct blobmsg_policy act_policy[__ACT_MAX] = {
 	[ACT_CMD]          = { .name = "cmd",          .type = BLOBMSG_TYPE_STRING },
 	[ACT_PORT]         = { .name = "port",         .type = BLOBMSG_TYPE_INT32 },
 	[ACT_ENABLE]       = { .name = "enable",       .type = BLOBMSG_TYPE_BOOL },
+	[ACT_ENABLED]      = { .name = "enabled",      .type = BLOBMSG_TYPE_BOOL },
 	[ACT_VLAN_ID]      = { .name = "vlan_id",      .type = BLOBMSG_TYPE_INT32 },
 	[ACT_SPEED_MODE]   = { .name = "speed_mode",   .type = BLOBMSG_TYPE_STRING },
 	[ACT_RATE_US_KBPS] = { .name = "rate_us_kbps", .type = BLOBMSG_TYPE_INT32 },
 	[ACT_RATE_DS_KBPS] = { .name = "rate_ds_kbps", .type = BLOBMSG_TYPE_INT32 },
+	[ACT_ME_CLASS]     = { .name = "me_class",     .type = BLOBMSG_TYPE_INT32 },
+	[ACT_ME_INST]      = { .name = "me_inst",      .type = BLOBMSG_TYPE_INT32 },
+	[ACT_MAX_POWER_MW] = { .name = "max_power_mw", .type = BLOBMSG_TYPE_INT32 },
 };
 
 static struct uloop_timeout g_relight_timer;
@@ -611,6 +619,37 @@ static int ubus_fttr_action(struct ubus_context *ctx, struct ubus_object *obj,
 						     us, ds);
 	} else if (strcmp(cmd, "refresh_alarms") == 0 && onu_id >= 0 && onu_id < FTTR_MAX_ONUS) {
 		rc = omci_olt_refresh_alarms(&g_ctx, &g_ctx.onus[onu_id]);
+	} else if (strcmp(cmd, "poe_control") == 0 && onu_id >= 0 && onu_id < FTTR_MAX_ONUS) {
+		struct blob_attr *en_attr = tb[ACT_ENABLED] ? tb[ACT_ENABLED] : tb[ACT_ENABLE];
+		if (!tb[ACT_PORT] || !en_attr) {
+			rc = -EINVAL;
+		} else {
+			int32_t port = (int32_t)blobmsg_get_u32(tb[ACT_PORT]);
+			bool enable = blobmsg_get_bool(en_attr);
+			int32_t me_inst = tb[ACT_ME_INST] ?
+					  (int32_t)blobmsg_get_u32(tb[ACT_ME_INST]) : -1;
+			int32_t max_mw = tb[ACT_MAX_POWER_MW] ?
+					 (int32_t)blobmsg_get_u32(tb[ACT_MAX_POWER_MW]) : -1;
+			if (port < 1 || port > FTTR_MAX_UNIS)
+				rc = -EINVAL;
+			else
+				rc = omci_olt_set_poe_control(&g_ctx, &g_ctx.onus[onu_id],
+							      (uint8_t)port, enable,
+							      me_inst, max_mw);
+		}
+	} else if (strcmp(cmd, "led_control") == 0 && onu_id >= 0 && onu_id < FTTR_MAX_ONUS) {
+		struct blob_attr *en_attr = tb[ACT_ENABLED] ? tb[ACT_ENABLED] : tb[ACT_ENABLE];
+		if (!en_attr) {
+			rc = -EINVAL;
+		} else {
+			bool enable = blobmsg_get_bool(en_attr);
+			int32_t me_class = tb[ACT_ME_CLASS] ?
+					   (int32_t)blobmsg_get_u32(tb[ACT_ME_CLASS]) : -1;
+			int32_t me_inst = tb[ACT_ME_INST] ?
+					  (int32_t)blobmsg_get_u32(tb[ACT_ME_INST]) : -1;
+			rc = omci_olt_set_led_control(&g_ctx, &g_ctx.onus[onu_id],
+						      enable, me_class, me_inst);
+		}
 	} else {
 		rc = -EINVAL;
 	}

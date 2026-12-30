@@ -1173,7 +1173,7 @@ Subject: [PATCH] netfilter: flowtable: smart SQM classification, BT learning and
  
 --- /dev/null
 +++ b/net/netfilter/nf_flow_table_sqm.c
-@@ -0,0 +1,7957 @@
+@@ -0,0 +1,7986 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * NPU-SQM v5: 1000-slot PPU SRAM L3/L4/L7 DPI integration (D-07 + D-11),
@@ -1364,7 +1364,7 @@ Subject: [PATCH] netfilter: flowtable: smart SQM classification, BT learning and
 + *   0 = OFF      (pure NPU hardware DWRR, never attach downstream shared PLCR)
 + *   1 = POLICE   (always police Q7 BT; Q6 Bulk policed under heavy foreground)
 + *   2 = SOFTWARE (strip downstream HW offload for BT; Q6 policed under heavy FG)
-+ *   3 = AUTO     (3-stage work-conserving borrowing across Q0..Q4 foreground:
++ *   3 = AUTO     (3-stage work-conserving borrowing across Q0..Q2 foreground:
 + *                 Stage 0 IDLE     -> Q5, Q6, Q7 100% uncapped wire speed
 + *                 Stage 1 LIGHT_FG -> Q7 BT policed; Q5 & Q6 remain uncapped
 + *                 Stage 2 HEAVY_FG -> both Q7 BT & Q6 Bulk policed)
@@ -1563,7 +1563,9 @@ Subject: [PATCH] netfilter: flowtable: smart SQM classification, BT learning and
 +	__be32				last_ipv4;
 +	u32				gen;
 +	unsigned long			last_seen;
++	unsigned long			win_ts;
 +	s64				slot_day;
++	u32				win_bytes;
 +	u16				scope_apps[NF_SQM_MAC_SCOPE_APPS];
 +	u64				rx_bytes;
 +	u64				tx_bytes;
@@ -1660,13 +1662,16 @@ Subject: [PATCH] netfilter: flowtable: smart SQM classification, BT learning and
 +	atomic_t			active_probes;
 +	struct nf_sqm_queue_stats	qstats[NF_SQM_QUEUES];
 +
-+	/* 3-Stage Work-conserving Q0..Q4 contention detector */
++	/* 3-Stage Work-conserving Q0..Q2 contention detector */
 +	atomic64_t			hi_window_pkts;
 +	atomic64_t			hi_window_bytes;
 +	atomic64_t			hi_rt_window_pkts;
 +	unsigned long			hi_sample_jiffies;
 +	unsigned long			hi_busy_until;
 +	u8				hi_prio_busy;	/* 0, 1=LIGHT, 2=HEAVY */
++	u8				last_data_slot;
++	unsigned long			last_mac_data;
++	unsigned long			other_mac_data;
 +
 +	/* Diagnostic & learning counters */
 +	atomic64_t			dpi_bt_handshake;
@@ -2291,6 +2296,22 @@ Subject: [PATCH] netfilter: flowtable: smart SQM classification, BT learning and
 +	}
 +}
 +
++/*
++ * Keep the last traffic time of the second most recent distinct MAC.
++ * Slot allocation and policy lookups also touch last_seen, but are not
++ * traffic. Repeated samples from one MAC must not extend the other one.
++ * Caller holds sqm->lock; only other_mac_data is read locklessly.
++ */
++static void nf_sqm_note_mac_data_locked(struct nf_sqm_net *sqm, u8 slot,
++				       unsigned long now)
++{
++	if (sqm->last_data_slot != slot) {
++		WRITE_ONCE(sqm->other_mac_data, sqm->last_mac_data);
++		sqm->last_data_slot = slot;
++	}
++	sqm->last_mac_data = now;
++}
++
 +/* Caller holds sqm->lock. Accounts bytes/pkts into MAC timeline & Top-12 apps. */
 +static void nf_sqm_mac_acct_locked(struct nf_sqm_net *sqm, u8 mac_slot,
 +				   bool is_dl, u8 q, u8 cat_id, u16 app_id,
@@ -2311,6 +2332,14 @@ Subject: [PATCH] netfilter: flowtable: smart SQM classification, BT learning and
 +		return;
 +
 +	m->last_seen = now;
++	/* Ignore keepalives and light background sync for contention, not accounting. */
++	if (time_after_eq(now, m->win_ts + HZ)) {
++		m->win_ts = now;
++		m->win_bytes = 0;
++	}
++	m->win_bytes = min_t(u64, U32_MAX, (u64)m->win_bytes + bytes);
++	if (bytes && m->win_bytes >= NF_SQM_HI_LIGHT_MIN_BPS)
++		nf_sqm_note_mac_data_locked(sqm, mac_slot, now ?: 1UL);
 +	if (is_dl) {
 +		m->rx_bytes += bytes;
 +		m->rx_pkts += pkts;
@@ -5587,7 +5616,7 @@ Subject: [PATCH] netfilter: flowtable: smart SQM classification, BT learning and
 +
 +/*
 + * 3-Stage Bandwidth-Aware Work-Conserving Contention Detector:
-+ *   - Monitors ONLY Q0..Q4 foreground traffic (Q5/Q6/Q7 NEVER trigger self-throttle!)
++ *   - Monitors ONLY Q0..Q2 foreground traffic (Q3..Q7 never trigger self-throttling)
 + *   - Stage 0 (IDLE):     Q5, Q6, Q7 100% uncapped wire speed
 + *   - Stage 1 (LIGHT_FG): Q7 BT policed; Q5 & Q6 large HTTP/Steam/CDN uncapped
 + *   - Stage 2 (HEAVY_FG): Q7 BT & Q6 Bulk policed to protect 4K video + gaming
@@ -5637,10 +5666,10 @@ Subject: [PATCH] netfilter: flowtable: smart SQM classification, BT learning and
 +			WRITE_ONCE(sqm->hi_prio_busy, NF_SQM_HI_IDLE);
 +	} else if (new_stage > NF_SQM_HI_IDLE) {
 +		if (new_stage >= cur_stage) {
-+			sqm->hi_busy_until = now + NF_SQM_HI_HOLD_JIFFIES;
++			WRITE_ONCE(sqm->hi_busy_until, now + NF_SQM_HI_HOLD_JIFFIES);
 +			WRITE_ONCE(sqm->hi_prio_busy, new_stage);
 +		} else if (time_after_eq(now, sqm->hi_busy_until)) {
-+			sqm->hi_busy_until = now + NF_SQM_HI_HOLD_JIFFIES;
++			WRITE_ONCE(sqm->hi_busy_until, now + NF_SQM_HI_HOLD_JIFFIES);
 +			WRITE_ONCE(sqm->hi_prio_busy, new_stage);
 +		}
 +	} else if (cur_stage > NF_SQM_HI_IDLE &&

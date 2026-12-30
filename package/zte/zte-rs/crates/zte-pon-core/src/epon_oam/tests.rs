@@ -1020,3 +1020,47 @@ fn test_ctc_reset_onu_schedules_and_oam_reset_clears() {
     assert!(ctx.oam_reset_onu_pending, "existing accepted ResetONU must remain set");
     ctc_reset_state();
 }
+
+#[test]
+fn test_huawei_e7_challenge_table_cmac_and_hybrid_set_ack() {
+    let mut ctx = make_ctx(0x30);
+    ctx.oam_olt_mac = [0xbc, 0x61, 0x4e, 0xaa, 0xbb, 0xcc];
+    ctx.cfg.loid = String::from("1234567890");
+    ctx.cfg.loid_passwd = String::from("abcdef");
+    let mut tx = TestOamTransport::new(None);
+    let hw_mac = [0xbc, 0x61, 0x4e, 0xaa, 0xbb, 0xcc];
+
+    // E7/40 challenge SET: bc614e 03 e7 0040 31 01 <48B challenge>
+    let challenge: Vec<u8> = (0..48u8).map(|i| i.wrapping_mul(3).wrapping_add(7)).collect();
+    let mut payload = vec![0xbc, 0x61, 0x4e, CTC_OPCODE_EXT_SET_REQ, 0xe7, 0x00, 0x40, 0x31, 0x01];
+    payload.extend_from_slice(&challenge);
+    let frame = build_oam_frame(&hw_mac, 0x0050, 0xfe, &payload).unwrap();
+    oam_process_frame_with(&mut ctx, &mut tx, &frame);
+    let resp = tx.pop_tx();
+    assert_eq!(&resp[18..26], &[0xbc, 0x61, 0x4e, CTC_OPCODE_EXT_SET_RESP, 0xe7, 0x00, 0x40, CTC_VAR_IND_OK]);
+    assert_ne!(ctx.oam_e7_table, [0u8; 48]);
+    assert_ne!(ctx.oam_e7_cmac, [0u8; 16]);
+
+    // GET E7/41 -> 48-byte table
+    let get41 = vec![0xbc, 0x61, 0x4e, CTC_OPCODE_EXT_VAR_REQ, 0xe7, 0x00, 0x41];
+    oam_process_frame_with(&mut ctx, &mut tx, &build_oam_frame(&hw_mac, 0x0050, 0xfe, &get41).unwrap());
+    let r41 = tx.pop_tx();
+    assert_eq!(&r41[18..26], &[0xbc, 0x61, 0x4e, CTC_OPCODE_EXT_VAR_RESP, 0xe7, 0x00, 0x41, 48]);
+    assert_eq!(&r41[26..74], &ctx.oam_e7_table);
+
+    // GET E7/42 -> 16-byte CMAC
+    let get42 = vec![0xbc, 0x61, 0x4e, CTC_OPCODE_EXT_VAR_REQ, 0xe7, 0x00, 0x42];
+    oam_process_frame_with(&mut ctx, &mut tx, &build_oam_frame(&hw_mac, 0x0050, 0xfe, &get42).unwrap());
+    let r42 = tx.pop_tx();
+    assert_eq!(&r42[18..26], &[0xbc, 0x61, 0x4e, CTC_OPCODE_EXT_VAR_RESP, 0xe7, 0x00, 0x42, 16]);
+    assert_eq!(&r42[26..42], &ctx.oam_e7_cmac);
+
+    // Hybrid SET: bc614e 03 3600010101 e7000602 xx -> echo object TLV + e7 0006 80
+    let hybrid = vec![
+        0xbc, 0x61, 0x4e, CTC_OPCODE_EXT_SET_REQ, 0x36, 0x00, 0x01, 0x01, 0x01, 0xe7, 0x00, 0x06,
+        0x02, 0x00, 0x00,
+    ];
+    oam_process_frame_with(&mut ctx, &mut tx, &build_oam_frame(&hw_mac, 0x0050, 0xfe, &hybrid).unwrap());
+    let rh = tx.pop_tx();
+    assert_eq!(&rh[18..31], &[0xbc, 0x61, 0x4e, CTC_OPCODE_EXT_SET_RESP, 0x36, 0x00, 0x01, 0x01, 0x01, 0xe7, 0x00, 0x06, CTC_VAR_IND_OK]);
+}

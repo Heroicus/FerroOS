@@ -683,9 +683,14 @@ return view.extend({
 		o.validate = validHex6;
 		o.rmempty = true;
 
+		o = s.taboption('advanced', form.Flag, 'huawei_compat', '华为 E7 兼容认证');
+		o.description = '华为 OLT：E7 动态认证、88 字节 LOID、c7 身份块兼容';
+		o.default = '0';
+		o.rmempty = true;
+
 		// Preserve inactive protocol settings when changing the access mode.
 		s.children.forEach(function(field) {
-			var epon = ['oam_operator', 'ctc_oui'].indexOf(field.option) >= 0;
+			var epon = ['oam_operator', 'ctc_oui', 'huawei_compat'].indexOf(field.option) >= 0;
 			if (!epon && ['gemport', 'registration_id', 'omcc_version', 'ge_ports', 'omci_tx_mode',
 				'omci_ik_mode', 'disable_enhanced_security', 'enh_sec_mode', 'enh_sec_psk'].indexOf(field.option) < 0)
 				return;

@@ -16,7 +16,7 @@ use zte_pon_core::types::{
     enh_mode_to_str, mode_from_str, onu_state_str, parse_mac_str, parse_sn_8b,
     pon_label, pon_label_text, pon_override,
 };
-use zte_pon_core::uci_cfg::load_factory_info;
+use zte_pon_core::uci_cfg::{io::cached_factory_info, load_factory_info};
 use zte_pon_core::ux3326s_fttr as fttr;
 use crate::os_ffi::{
     close, copy_str_to_buf, cstr_from_buf, ioctl_ptr, sleep_ms, socket, AF_INET, SOCK_DGRAM,
@@ -118,7 +118,7 @@ fn cmd_peers(dev_path: &str, action: Option<&str>, as_json: bool) -> i32 {
 }
 
 fn cmd_status_json(dev_path: &str, pon_cfg_path: &str, sock_path: &str) -> i32 {
-    let mut fac = load_factory_info(false).unwrap_or_default();
+    let mut fac = cached_factory_info().unwrap_or_default();
     let mut ucfg = load_uci_cfg_or_default(Some(pon_cfg_path), Some("/etc/config/zte-pon"), Some(&fac));
 
     let mut info = zte_pon_info::default();
@@ -179,7 +179,7 @@ fn cmd_status_json(dev_path: &str, pon_cfg_path: &str, sock_path: &str) -> i32 {
 }
 
 fn cmd_status_human(dev_path: &str, pon_cfg_path: &str, sock_path: &str) -> i32 {
-    let mut fac = load_factory_info(false).unwrap_or_default();
+    let mut fac = cached_factory_info().unwrap_or_default();
     let mut ucfg = load_uci_cfg_or_default(Some(pon_cfg_path), Some("/etc/config/zte-pon"), Some(&fac));
 
     let (fd, info) = match open_pon_rdonly(dev_path) {

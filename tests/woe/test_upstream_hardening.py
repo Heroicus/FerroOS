@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-2.0-only
-"""Verify selective backports from fxfall/ZWRT 85b130b6fa for MT7993/ZX279133."""
+"""Verify native mt76 WCID lifetime and ZX279133 offload invariants."""
 from pathlib import Path
 import re
 import subprocess
@@ -12,18 +12,8 @@ else:
     from test_backend import body, build_sources
 
 ROOT = Path(__file__).resolve().parents[2]
-MT76_PATCH_222 = ROOT / "package/kernel/mt76/woe/patches/222-mt7996-share-ps-accounting-across-link-completions.patch"
-MT76_PATCH_234 = ROOT / "package/kernel/mt76/woe/patches/234-mt76-mt7996-unlink-poll-list-pre-rcu.patch"
 ZTE_PATCHES = ROOT / "target/linux/zte/patches-7.3"
 ZTE_PATCH_746 = ZTE_PATCHES / "746-net-zx279133-g100s-tcf-ps-barrier-and-rearm.patch"
-
-
-def _apply_hunk_lines(patch_text, file_rel):
-    marker = f"+++ b/{file_rel}\n"
-    idx = patch_text.index(marker) + len(marker)
-    rest = patch_text[idx:]
-    nxt = rest.find("\n--- ")
-    return rest if nxt == -1 else rest[:nxt]
 
 
 def _build_np_and_wifi(work):
@@ -64,66 +54,31 @@ def _build_np_and_wifi(work):
 
 class UpstreamHardeningTests(unittest.TestCase):
     def test_mt76_poll_list_pre_rcu_hardening(self):
-        patch_234 = MT76_PATCH_234.read_text()
-        touched = re.findall(r"^\+\+\+ b/(\S+)", patch_234, re.M)
-        self.assertEqual(touched, ["mac80211.c", "mt7996/main.c", "mt7996/mac.c"])
-        self.assertNotIn("mt7915", patch_234.split("--- a/", 1)[1])
-
-        # Verify mt7996_mac_sta_poll takes rcu_read_lock() before sta_poll_lock splice.
-        mac_hunk = _apply_hunk_lines(patch_234, "mt7996/mac.c")
-        self.assertIn("+	rcu_read_lock();\n \tspin_lock_bh(&dev->mt76.sta_poll_lock);", mac_hunk)
-        self.assertIn("-	rcu_read_lock();", mac_hunk)
-
-        # Reconstruct patched mt76_sta_pre_rcu_remove, mt76_wcid_add_poll, and mt7996_sta_pre_rcu_remove.
-        mac80211_base = """\
-void mt76_sta_pre_rcu_remove(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
-\t\t\t     struct ieee80211_sta *sta)
-{
-\tstruct mt76_phy *phy = hw->priv;
-\tstruct mt76_dev *dev = phy->dev;
-\tstruct mt76_wcid *wcid = (struct mt76_wcid *)sta->drv_priv;
-
-\tmutex_lock(&dev->mutex);
-\tspin_lock_bh(&dev->status_lock);
-\trcu_assign_pointer(dev->wcid[wcid->idx], NULL);
-\tspin_unlock_bh(&dev->status_lock);
-\tmutex_unlock(&dev->mutex);
-}
-EXPORT_SYMBOL_GPL(mt76_sta_pre_rcu_remove);
-
-void mt76_wcid_add_poll(struct mt76_dev *dev, struct mt76_wcid *wcid)
-{
-\tif (test_bit(MT76_MCU_RESET, &dev->phy.state) || !wcid->sta)
-\t\treturn;
-
-\tspin_lock_bh(&dev->sta_poll_lock);
-\tif (list_empty(&wcid->poll_list))
-\t\tlist_add_tail(&wcid->poll_list, &dev->sta_poll_list);
-\tspin_unlock_bh(&dev->sta_poll_lock);
-}
-EXPORT_SYMBOL_GPL(mt76_wcid_add_poll);
-"""
-        main_222 = MT76_PATCH_222.read_text()
-        added_main = "\n".join(
-            line[1:]
-            for line in main_222.split("+++ b/mt7996/main.c\n", 1)[1].splitlines()
-            if (line.startswith("+") and not line.startswith("+++")) or line.startswith(" ")
-        )
-        mt7996_fn = body(added_main, "static void\nmt7996_sta_pre_rcu_remove(")
-
+        if __package__:
+            from .mt76_source import function, trees
+        else:
+            from mt76_source import function, trees
+        source = trees()[2]
+        core = (source / "mac80211.c").read_text()
+        mac = (source / "mt7996/mac.c").read_text()
+        main = (source / "mt7996/main.c").read_text()
+        poll = function(mac, "mt7996_mac_sta_poll")
+        self.assertLess(poll.index("list_del_init("), poll.index("mt7996_mcu_get_per_sta_rssi("))
+        self.assertIn("sta_list[n] = msta_link->wcid.idx;", poll)
+        removal = function(main, "mt7996_mac_sta_remove_link")
+        self.assertLess(removal.index("list_del_init(&msta_link->wcid.poll_list)"),
+                        removal.index("mt76_wcid_cleanup("))
         with tempfile.TemporaryDirectory() as tmp:
             work = Path(tmp)
-            (work / "mt7996").mkdir()
-            (work / "mac80211.c").write_text(mac80211_base)
-            (work / "mt7996/main.c").write_text(mt7996_fn)
-            for rel in ("mac80211.c", "mt7996/main.c"):
-                block = f"--- a/{rel}\n+++ b/{rel}\n" + _apply_hunk_lines(patch_234, rel)
-                res = subprocess.run(["patch", "-p1", "-f"], cwd=work, input=block, text=True, capture_output=True)
-                self.assertEqual(res.returncode, 0, f"{rel}: {res.stdout} {res.stderr}")
-
-            patched_mac80211 = (work / "mac80211.c").read_text()
-            patched_main = (work / "mt7996/main.c").read_text()
-
+            patched_mac80211 = (function(core, "mt76_sta_pre_rcu_remove") +
+                                 function(core, "mt76_wcid_add_poll") +
+                                 function((source / "mt76.h").read_text(), "__mt76_wcid_ptr"))
+            cleanup = function(core, "mt76_wcid_cleanup")
+            unlink = re.search(r'spin_lock_bh\(&dev->sta_poll_lock\);.*?'
+                               r'spin_unlock_bh\(&dev->sta_poll_lock\);', cleanup, re.S)[0]
+            patched_mac80211 += ("static void unlink_poll(struct mt76_dev *dev, struct mt76_wcid *wcid) {"
+                                 + unlink + "}\n")
+            patched_main = function(main, "mt7996_sta_pre_rcu_remove")
             harness = r"""
 #include <assert.h>
 #include <stdbool.h>
@@ -178,6 +133,7 @@ static struct mt7996_dev g_dev;
 #define spin_lock_bh(l) assert(!(*(l))++)
 #define spin_unlock_bh(l) assert(!(--(*(l))))
 #define rcu_access_pointer(p) (p)
+#define rcu_dereference(p) (p)
 #define rcu_assign_pointer(p, v) ((p) = (v))
 #define test_bit(b, p) (!!((*(p)) & (1UL << (b))))
 """ + patched_mac80211 + "\n" + patched_main + r"""
@@ -201,11 +157,8 @@ int main(void)
     mt76_wcid_add_poll(mdev, &l0.wcid);
     assert(list_empty(&l0.wcid.poll_list));
 
-    /* Out-of-bounds WCID idx must be rejected cleanly without OOB read. */
-    struct mt76_wcid bad = { .idx = 99, .sta = true };
-    INIT_LIST_HEAD(&bad.poll_list);
-    mt76_wcid_add_poll(mdev, &bad);
-    assert(list_empty(&bad.poll_list));
+    /* Untrusted RX indices enter through the bounded WCID lookup. */
+    assert(!__mt76_wcid_ptr(mdev, 99));
 
     /* Publish all three and queue them on sta_poll_list. */
     mdev->wcid[3] = &l0.wcid;
@@ -218,10 +171,12 @@ int main(void)
     assert(!list_empty(&l1.wcid.poll_list));
     assert(!list_empty(&other.wcid.poll_list));
 
-    /* mt7996_sta_pre_rcu_remove unpublishes AND unlinks every link of msta. */
+    /* mt7996_sta_pre_rcu_remove unpublishes every member before per-link cleanup. */
     mt7996_sta_pre_rcu_remove(&hw, NULL, &sta);
     assert(mdev->wcid[3] == NULL && mdev->wcid[7] == NULL);
     assert(mdev->wcid[9] == &other.wcid);
+    /* Run the production cleanup block under its poll-list lock. */
+    unlink_poll(mdev,&l0.wcid); unlink_poll(mdev,&l1.wcid);
     assert(list_empty(&l0.wcid.poll_list) && list_empty(&l1.wcid.poll_list));
     assert(!list_empty(&other.wcid.poll_list));
     assert(!mdev->mutex && !mdev->status_lock && !mdev->sta_poll_lock);
@@ -231,9 +186,11 @@ int main(void)
     mt76_wcid_add_poll(mdev, &l1.wcid);
     assert(list_empty(&l0.wcid.poll_list) && list_empty(&l1.wcid.poll_list));
 
-    /* Generic mt76_sta_pre_rcu_remove also unpublishes and unlinks poll_list. */
+    /* Generic mt76_sta_pre_rcu_remove also excludes late poll adds. */
     struct ieee80211_sta generic_sta = { .drv_priv = &other.wcid };
     mt76_sta_pre_rcu_remove(&hw, NULL, &generic_sta);
+    unlink_poll(mdev,&other.wcid);
+    mt76_wcid_add_poll(mdev, &other.wcid);
     assert(mdev->wcid[9] == NULL && list_empty(&other.wcid.poll_list));
     assert(list_empty(&mdev->sta_poll_list));
     assert(!mdev->mutex && !mdev->status_lock && !mdev->sta_poll_lock);

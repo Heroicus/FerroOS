@@ -1,0 +1,87 @@
+From: FerroOS <dev@ferroos.local>
+Subject: [PATCH] net: zx279133: align WOE MTU, TX trigger thresholds, and EXT watermarks with OEM G100S
+
+Byte-for-byte alignment verified against G100S OEM np.ko, mt_wifi.ko, and
+/etc/woe/woe_global_cfg.dat:
+1. WifiGlobalTable (SDT 0x64) wifi_mtu: match active WOE tx_buf_size (1600B
+   in G100S/17N6 48 MiB OEM layout, matching OEM 0x06400000) instead of
+   hardcoding 2048B, preventing >1600B frames from overrunning 1600B TX slots.
+2. ZX133_WOE_TX_TRIG_THD/TO: align with OEM woe_global_cfg.dat (0x40 / 0x1f4).
+3. EXT mode TX ring HIGH/LOW_THD: align with OEM woeOtherSetting
+   (335 - 2*delta / 235 - 2*delta), matching the TCF mode formula.
+4. Remove out-of-spec 0x4c14 (129-only) and 0x4d80 BIT(22) (undefined in
+   ZX279133 OEM np.ko woe_reg_table).
+
+diff --git a/drivers/net/ethernet/zte/zx279133-np.c b/drivers/net/ethernet/zte/zx279133-np.c
+index aaf5a47..6502f0a 100644
+--- a/drivers/net/ethernet/zte/zx279133-np.c
++++ b/drivers/net/ethernet/zte/zx279133-np.c
+@@ -8093,12 +8093,25 @@ int zx279133_np_wltbl_init_locked(struct zx279133_eth *eth, bool woe_hw_active,
+ 	u32 gnode[4] = {};
+ 
+ 	if (woe_hw_active) {
++		struct zte_woe_ring_info rinfo;
++		u32 wifi_mtu = 2048U;
++
++		/*
++		 * Match OEM WifiGlobalTable (SDT 0x64) wifi_mtu to active WOE
++		 * TX slot size (1600B in G100S/17N6 48 MiB OEM layout) so PPU
++		 * cannot emit a >1600B frame into a 1600B TX buffer slot.
++		 */
++		if ((zte_woe_get_ring_info(0U, &rinfo) == 0 ||
++		     zte_woe_get_ring_info(1U, &rinfo) == 0) &&
++		    rinfo.tx_buf_size >= 1500U && rinfo.tx_buf_size <= 2048U)
++			wifi_mtu = rinfo.tx_buf_size;
++
+ 		r32 = BIT(31) | (ZX279133_WIFI_IDM_PUNT_Q << 9) | 150U;
+ 		if (!(mul_to_uni_en && eth->ppu_wifi_d17_loaded))
+ 			r32 |= BIT(30);
+ 		if (wmm_qos_en && eth->ppu_wifi_d17_loaded)
+ 			r32 |= ZX279133_WIFI_GLOBAL_F_WMM_QOS;
+-		gnode[0] = 2048U << 16;
++		gnode[0] = wifi_mtu << 16;
+ 		gnode[1] = r32;
+ 	}
+ 
+diff --git a/drivers/net/ethernet/zte/zx279133-woe.c b/drivers/net/ethernet/zte/zx279133-woe.c
+index 419b6fc..6f66452 100644
+--- a/drivers/net/ethernet/zte/zx279133-woe.c
++++ b/drivers/net/ethernet/zte/zx279133-woe.c
+@@ -559,9 +559,10 @@ static void zte_woe_133_program_mt7916_fmt(struct zte_woe_dev *w)
+ 	 */
+ 	writel(0x06271187U, w->base + ZX133_WOE_EXT_QUE_MAP0);
+ 	writel(0x0633198aU, w->base + ZX133_WOE_EXT_QUE_MAP1);
+-	ext_delta = readl(w->base + ZX133_WOE_EXT_QUE_THD_CFG) & 0xfU;
+-	hi_thd = 0x145U - ext_delta;
+-	lo_thd = 0xe1U - ext_delta;
++	/* OEM np.ko woeOtherSetting: hi = 315 + 2*(10 - delta), lo = 215 + 2*(10 - delta) */
++	ext_delta = min_t(u32, readl(w->base + ZX133_WOE_EXT_QUE_THD_CFG) & 0xfU, 10U);
++	hi_thd = 335U - 2U * ext_delta;
++	lo_thd = 235U - 2U * ext_delta;
+ 	for (i = 0; i < ZX133_WOE_MAX_TX_RINGS; i++) {
+ 		writel(hi_thd, w->base + ZX133_WOE_TX_RING_HIGH_THD(i));
+ 		writel(lo_thd, w->base + ZX133_WOE_TX_RING_LOW_THD(i));
+@@ -621,10 +622,7 @@ static void zte_woe_133_program_mt7916_fmt(struct zte_woe_dev *w)
+ 		writel(ZTE_WOE_TKPLA_DEPTH, w->base + ZX133_WOE_TKPLA_DEPTH);
+ 		writel(w->expanded_48m ? ZTE_WOE_OEM_TKPLA_INT_THD : 256U,
+ 		       w->base + ZX133_WOE_TKPLA_INT_THD);
+-		writel(0x00030d40U, w->base + ZX133_WOE_TKPLA_INT_TO);
+ 		writel(0U, w->base + ZX133_WOE_TKPLA_WRP_UPD);
+-		v = readl(w->base + ZX133_WOE_TIMEOUT_EN);
+-		writel(v | BIT(22), w->base + ZX133_WOE_TIMEOUT_EN);
+ 		w->tkpla_initialized = true;
+ 	}
+ 
+@@ -2598,9 +2596,9 @@ void *woe_init_all(u32 woe_id, u32 chip_id, u32 bus_type)
+ 			writel(v, w->base + ZX133_WOE_CPU_DMAD_MAP);
+ 		}
+ 
+-		/* Program HW TX doorbell trigger threshold/timeout & enable TX/RX timeouts */
+-		writel(16U, w->base + ZX133_WOE_TX_TRIG_THD(ring));
+-		writel(0x32U, w->base + ZX133_WOE_TX_TRIG_TO(ring));
++		/* Program OEM TX trigger threshold (0x40) / timeout (0x1f4) & enable TX/RX timeouts */
++		writel(0x40U, w->base + ZX133_WOE_TX_TRIG_THD(ring));
++		writel(0x1f4U, w->base + ZX133_WOE_TX_TRIG_TO(ring));
+ 		v = readl(w->base + ZX133_WOE_TIMEOUT_EN);
+ 		writel(v | BIT(1U + ring) | BIT(7U + band) | BIT(10U + ring),
+ 		       w->base + ZX133_WOE_TIMEOUT_EN);

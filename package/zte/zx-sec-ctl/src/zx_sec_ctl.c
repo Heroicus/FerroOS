@@ -8,6 +8,7 @@
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <math.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <stdbool.h>
@@ -193,29 +194,305 @@ static const char *alg_name(enum zx_sec_alg alg)
 	}
 }
 
-static bool read_debugfs_gcm_completed(uint64_t *out_pkts, uint64_t *out_bytes)
+struct zx_sec_diag_snap {
+	bool have_coal;
+	bool have_fifo;
+	bool have_dma;
+	bool have_gcm;
+	bool have_rfc4106;
+	uint32_t coal_pkts;
+	uint32_t coal_ticks;
+	uint32_t spin_us;
+	uint64_t pd0_irqs;
+	uint64_t pd0_tasklets;
+	uint64_t pd0_full;
+	uint64_t zc_full;
+	uint64_t zc_inpl;
+	uint64_t zc_dual;
+	uint64_t half_dst;
+	uint64_t half_src;
+	uint64_t pool;
+	uint64_t kmalloc;
+	uint64_t gcm_enq;
+	uint64_t gcm_cmp;
+	uint64_t gcm_bytes;
+	uint64_t gcm_err;
+	uint64_t gcm_fbk;
+	uint64_t rfc4106_enq;
+	uint64_t rfc4106_cmp;
+	uint64_t rfc4106_bytes;
+	uint64_t rfc4106_err;
+	uint64_t rfc4106_fbk;
+};
+
+static uint64_t u64_delta(uint64_t after, uint64_t before)
 {
-	FILE *fp = fopen("/sys/kernel/debug/zx279133-ipsec/stats", "r");
-	char line[256];
-	bool found = false;
+	return (after >= before) ? (after - before) : 0;
+}
+
+static bool read_uint_file(const char *path, uint32_t *out)
+{
+	FILE *fp = fopen(path, "r");
+	unsigned int val = 0;
+	bool ok;
 
 	if (!fp)
 		return false;
+	ok = (fscanf(fp, "%u", &val) == 1);
+	fclose(fp);
+	if (ok)
+		*out = (uint32_t)val;
+	return ok;
+}
 
-	while (fgets(line, sizeof(line), fp)) {
-		char name[64];
-		unsigned long long enq = 0, cmp = 0, byt = 0;
+static bool read_debugfs_diag(struct zx_sec_diag_snap *out)
+{
+	const char *stats_path = getenv("ZX_SEC_STATS_PATH");
+	const char *params_dir = getenv("ZX_SEC_PARAMS_DIR");
+	FILE *fp;
+	char line[384];
+	bool parsed_any = false;
 
-		if (sscanf(line, "%63s %llu %llu %llu", name, &enq, &cmp, &byt) == 4 &&
-		    strcmp(name, "gcm(aes)") == 0) {
-			*out_pkts = (uint64_t)cmp;
-			*out_bytes = (uint64_t)byt;
-			found = true;
-			break;
+	memset(out, 0, sizeof(*out));
+	if (!stats_path || !stats_path[0])
+		stats_path = "/sys/kernel/debug/zx279133-ipsec/stats";
+	if (!params_dir || !params_dir[0])
+		params_dir = "/sys/module/zx279133_ipsec/parameters";
+
+	fp = fopen(stats_path, "r");
+	if (fp) {
+		while (fgets(line, sizeof(line), fp)) {
+			unsigned int u1 = 0, u2 = 0, u3 = 0, u4 = 0;
+			unsigned long long a = 0, b = 0, c = 0, d = 0, e = 0, f = 0, g = 0;
+			char name[64];
+
+			if (strstr(line, "coal_pkts/ticks:") &&
+			    sscanf(strstr(line, "coal_pkts/ticks:"),
+				   "coal_pkts/ticks: %u / %u (spin_us=%u",
+				   &u1, &u2, &u3) >= 2) {
+				out->have_coal = true;
+				out->coal_pkts = u1;
+				out->coal_ticks = u2;
+				out->spin_us = u3;
+				parsed_any = true;
+				continue;
+			}
+			if (strstr(line, "pd0_hw_fifo") &&
+			    sscanf(strstr(line, "pd0_hw_fifo"),
+				   "pd0_hw_fifo : in_cnt=%u/%u done=%u/%u irqs=%llu tasklets=%llu full=%llu",
+				   &u1, &u2, &u3, &u4, &a, &b, &c) == 7) {
+				out->have_fifo = true;
+				out->pd0_irqs = (uint64_t)a;
+				out->pd0_tasklets = (uint64_t)b;
+				out->pd0_full = (uint64_t)c;
+				parsed_any = true;
+				continue;
+			}
+			if (strstr(line, "gcm_dma_paths") &&
+			    sscanf(strstr(line, "gcm_dma_paths"),
+				   "gcm_dma_paths : zc_full=%llu zc_inpl=%llu zc_dual=%llu half_dst=%llu half_src=%llu pool=%llu kmalloc=%llu",
+				   &a, &b, &c, &d, &e, &f, &g) == 7) {
+				out->have_dma = true;
+				out->zc_full = (uint64_t)a;
+				out->zc_inpl = (uint64_t)b;
+				out->zc_dual = (uint64_t)c;
+				out->half_dst = (uint64_t)d;
+				out->half_src = (uint64_t)e;
+				out->pool = (uint64_t)f;
+				out->kmalloc = (uint64_t)g;
+				parsed_any = true;
+				continue;
+			}
+			if (sscanf(line, "%63s %llu %llu %llu %llu %llu",
+				   name, &a, &b, &c, &d, &e) == 6) {
+				if (strcmp(name, "gcm(aes)") == 0) {
+					out->have_gcm = true;
+					out->gcm_enq = (uint64_t)a;
+					out->gcm_cmp = (uint64_t)b;
+					out->gcm_bytes = (uint64_t)c;
+					out->gcm_err = (uint64_t)d;
+					out->gcm_fbk = (uint64_t)e;
+					parsed_any = true;
+				} else if (strcmp(name, "rfc4106(gcm(aes))") == 0) {
+					out->have_rfc4106 = true;
+					out->rfc4106_enq = (uint64_t)a;
+					out->rfc4106_cmp = (uint64_t)b;
+					out->rfc4106_bytes = (uint64_t)c;
+					out->rfc4106_err = (uint64_t)d;
+					out->rfc4106_fbk = (uint64_t)e;
+					parsed_any = true;
+				}
+			}
+		}
+		fclose(fp);
+	}
+
+	if (!out->have_coal) {
+		char p1[256], p2[256];
+		uint32_t pkts = 0, ticks = 0;
+
+		snprintf(p1, sizeof(p1), "%s/coal_pkts", params_dir);
+		snprintf(p2, sizeof(p2), "%s/coal_ticks", params_dir);
+		if (read_uint_file(p1, &pkts) && read_uint_file(p2, &ticks)) {
+			out->have_coal = true;
+			out->coal_pkts = pkts;
+			out->coal_ticks = ticks;
+			parsed_any = true;
 		}
 	}
-	fclose(fp);
-	return found;
+
+	return parsed_any;
+}
+
+static void print_diag_snapshot(const struct zx_sec_diag_snap *s)
+{
+	if (s->have_coal) {
+		printf("  coal_pkts/ticks : %u / %u (spin_us=%u)\n",
+		       s->coal_pkts, s->coal_ticks, s->spin_us);
+	}
+	if (s->have_fifo) {
+		printf("  pd0_hw_fifo     : irqs=%llu tasklets=%llu full=%llu\n",
+		       (unsigned long long)s->pd0_irqs,
+		       (unsigned long long)s->pd0_tasklets,
+		       (unsigned long long)s->pd0_full);
+	}
+	if (s->have_dma) {
+		printf("  gcm_dma_paths   : zc_full=%llu zc_inpl=%llu zc_dual=%llu half_dst=%llu half_src=%llu pool=%llu kmalloc=%llu\n",
+		       (unsigned long long)s->zc_full,
+		       (unsigned long long)s->zc_inpl,
+		       (unsigned long long)s->zc_dual,
+		       (unsigned long long)s->half_dst,
+		       (unsigned long long)s->half_src,
+		       (unsigned long long)s->pool,
+		       (unsigned long long)s->kmalloc);
+	}
+	if (s->have_rfc4106) {
+		printf("  rfc4106(gcm)    : enq=%llu cmp=%llu bytes=%llu err=%llu fbk=%llu\n",
+		       (unsigned long long)s->rfc4106_enq,
+		       (unsigned long long)s->rfc4106_cmp,
+		       (unsigned long long)s->rfc4106_bytes,
+		       (unsigned long long)s->rfc4106_err,
+		       (unsigned long long)s->rfc4106_fbk);
+	}
+	if (s->have_gcm) {
+		printf("  gcm(aes)        : enq=%llu cmp=%llu bytes=%llu err=%llu fbk=%llu\n",
+		       (unsigned long long)s->gcm_enq,
+		       (unsigned long long)s->gcm_cmp,
+		       (unsigned long long)s->gcm_bytes,
+		       (unsigned long long)s->gcm_err,
+		       (unsigned long long)s->gcm_fbk);
+	}
+}
+
+static double parse_clamped_sec(const char *arg, double default_val,
+				double min_val, double max_val)
+{
+	char *end = NULL;
+	double v;
+
+	if (!arg || !arg[0])
+		return default_val;
+	errno = 0;
+	v = strtod(arg, &end);
+	if (end == arg || errno == ERANGE || !isfinite(v))
+		return default_val;
+	if (v < min_val)
+		return min_val;
+	if (v > max_val)
+		return max_val;
+	return v;
+}
+
+static int cmd_diag(double dur_sec)
+{
+	struct zx_sec_diag_snap a, b;
+
+	if (!isfinite(dur_sec) || dur_sec <= 0.0)
+		dur_sec = 0.0;
+	else if (dur_sec > 3600.0)
+		dur_sec = 3600.0;
+
+	if (!read_debugfs_diag(&a)) {
+		fprintf(stderr,
+			"Failed to read BTTL SEC stats (check debugfs /sys/kernel/debug/zx279133-ipsec/stats)\n");
+		return 1;
+	}
+
+	if (dur_sec <= 0.0) {
+		printf("ZX279133 BTTL SEC PD0 Coalescing & DMA Diagnostics (snapshot):\n");
+		print_diag_snapshot(&a);
+		return 0;
+	}
+
+	uint64_t t0 = mono_ns();
+	struct timespec req;
+	time_t whole_s = (time_t)dur_sec;
+	long nsec = (long)((dur_sec - (double)whole_s) * 1e9);
+	if (nsec < 0L)
+		nsec = 0L;
+	else if (nsec > 999999999L)
+		nsec = 999999999L;
+	req.tv_sec = whole_s;
+	req.tv_nsec = nsec;
+	nanosleep(&req, NULL);
+
+	if (!read_debugfs_diag(&b)) {
+		fprintf(stderr, "Failed to read BTTL SEC post-sample stats\n");
+		return 1;
+	}
+	double sec = (double)(mono_ns() - t0) / 1e9;
+	if (sec <= 0.0)
+		sec = dur_sec;
+
+	printf("ZX279133 BTTL SEC PD0 Coalescing & DMA Diagnostics (%.2fs delta):\n", sec);
+	if (b.have_coal) {
+		printf("  coal_pkts/ticks : %u / %u (spin_us=%u)\n",
+		       b.coal_pkts, b.coal_ticks, b.spin_us);
+	}
+	uint64_t d_irqs = b.have_fifo && a.have_fifo ? u64_delta(b.pd0_irqs, a.pd0_irqs) : 0;
+	uint64_t d_task = b.have_fifo && a.have_fifo ? u64_delta(b.pd0_tasklets, a.pd0_tasklets) : 0;
+	uint64_t d_full = b.have_fifo && a.have_fifo ? u64_delta(b.pd0_full, a.pd0_full) : 0;
+	uint64_t d_rfc_cmp = b.have_rfc4106 ? u64_delta(b.rfc4106_cmp, a.rfc4106_cmp) : 0;
+	uint64_t d_rfc_byt = b.have_rfc4106 ? u64_delta(b.rfc4106_bytes, a.rfc4106_bytes) : 0;
+	uint64_t d_gcm_cmp = b.have_gcm ? u64_delta(b.gcm_cmp, a.gcm_cmp) : 0;
+	uint64_t d_gcm_byt = b.have_gcm ? u64_delta(b.gcm_bytes, a.gcm_bytes) : 0;
+	uint64_t d_tot_cmp = d_rfc_cmp + d_gcm_cmp;
+
+	if (b.have_fifo && a.have_fifo) {
+		double pkts_per_irq = d_irqs ? ((double)d_tot_cmp / (double)d_irqs) : 0.0;
+
+		printf("  pd0_hw_fifo     : irqs=+%llu (%.1f/s) tasklets=+%llu (%.1f/s) full=+%llu pkts/irq=%.2f\n",
+		       (unsigned long long)d_irqs, (double)d_irqs / sec,
+		       (unsigned long long)d_task, (double)d_task / sec,
+		       (unsigned long long)d_full, pkts_per_irq);
+	}
+	if (b.have_dma && a.have_dma) {
+		printf("  gcm_dma_paths   : zc_full=+%llu zc_inpl=+%llu zc_dual=+%llu half_dst=+%llu half_src=+%llu pool=+%llu kmalloc=+%llu\n",
+		       (unsigned long long)u64_delta(b.zc_full, a.zc_full),
+		       (unsigned long long)u64_delta(b.zc_inpl, a.zc_inpl),
+		       (unsigned long long)u64_delta(b.zc_dual, a.zc_dual),
+		       (unsigned long long)u64_delta(b.half_dst, a.half_dst),
+		       (unsigned long long)u64_delta(b.half_src, a.half_src),
+		       (unsigned long long)u64_delta(b.pool, a.pool),
+		       (unsigned long long)u64_delta(b.kmalloc, a.kmalloc));
+	}
+	if (b.have_rfc4106) {
+		printf("  rfc4106(gcm)    : +%llu pkts (%.1f pps), +%llu B (%.2f Mbps), err=+%llu fbk=+%llu\n",
+		       (unsigned long long)d_rfc_cmp, (double)d_rfc_cmp / sec,
+		       (unsigned long long)d_rfc_byt,
+		       ((double)d_rfc_byt * 8.0) / (sec * 1e6),
+		       (unsigned long long)u64_delta(b.rfc4106_err, a.rfc4106_err),
+		       (unsigned long long)u64_delta(b.rfc4106_fbk, a.rfc4106_fbk));
+	}
+	if (b.have_gcm) {
+		printf("  gcm(aes)        : +%llu pkts (%.1f pps), +%llu B (%.2f Mbps), err=+%llu fbk=+%llu\n",
+		       (unsigned long long)d_gcm_cmp, (double)d_gcm_cmp / sec,
+		       (unsigned long long)d_gcm_byt,
+		       ((double)d_gcm_byt * 8.0) / (sec * 1e6),
+		       (unsigned long long)u64_delta(b.gcm_err, a.gcm_err),
+		       (unsigned long long)u64_delta(b.gcm_fbk, a.gcm_fbk));
+	}
+	return 0;
 }
 
 static int cmd_info(void)
@@ -259,6 +536,13 @@ static int cmd_info(void)
 		close(cfd);
 	} else {
 		printf("  /dev/crypto  : UNAVAILABLE (%s)\n", strerror(errno));
+	}
+
+	{
+		struct zx_sec_diag_snap diag;
+
+		if (read_debugfs_diag(&diag))
+			print_diag_snapshot(&diag);
 	}
 
 	zx_sec_close(&h);
@@ -977,8 +1261,7 @@ static int run_ktls_pair_test(uint16_t tls_ver, uint16_t cipher_type,
 	size_t ci_len = 0;
 	uint8_t *tx_buf = NULL, *rx_buf = NULL;
 	const size_t chunk = 16384;
-	uint64_t gcm_pkts_before = 0, gcm_bytes_before = 0;
-	uint64_t gcm_pkts_after = 0, gcm_bytes_after = 0;
+	struct zx_sec_diag_snap diag_before, diag_after;
 	bool have_dbg_before;
 	uint64_t total_bytes = 0, start_ns = 0, end_ns = 0, limit_ns = 0;
 	int one = 1, rc = 1;
@@ -1058,8 +1341,7 @@ static int run_ktls_pair_test(uint16_t tls_ver, uint16_t cipher_type,
 	for (size_t i = 0; i < chunk; i++)
 		tx_buf[i] = (uint8_t)(i * 131U + 17U);
 
-	have_dbg_before = read_debugfs_gcm_completed(&gcm_pkts_before,
-						     &gcm_bytes_before);
+	have_dbg_before = read_debugfs_diag(&diag_before);
 
 	if (use_splice) {
 		if (write(pfd[1], tx_buf, chunk) != (ssize_t)chunk ||
@@ -1127,14 +1409,33 @@ static int run_ktls_pair_test(uint16_t tls_ver, uint16_t cipher_type,
 	printf("  kTLS %s %-11s %-6s (16 KiB): %7.1f Mbps payload (%7.1f Mbps TX+RX crypto)\n",
 	       ver_s, alg_s, use_splice ? "splice" : "send", mbps, mbps * 2.0);
 
-	if (have_dbg_before &&
-	    read_debugfs_gcm_completed(&gcm_pkts_after, &gcm_bytes_after)) {
-		uint64_t d_pkts = gcm_pkts_after - gcm_pkts_before;
-		uint64_t d_bytes = gcm_bytes_after - gcm_bytes_before;
+	if (have_dbg_before && read_debugfs_diag(&diag_after) && diag_after.have_gcm) {
+		uint64_t d_pkts = u64_delta(diag_after.gcm_cmp, diag_before.gcm_cmp);
+		uint64_t d_bytes = u64_delta(diag_after.gcm_bytes, diag_before.gcm_bytes);
 
 		printf("  PD0 gcm(aes) HW delta: +%llu records, +%llu bytes (%s)\n",
 		       (unsigned long long)d_pkts, (unsigned long long)d_bytes,
 		       d_pkts > 0 ? "HARDWARE OFFLOAD CONFIRMED" : "WARNING: 0 HW records");
+		if (diag_after.have_fifo && diag_before.have_fifo) {
+			uint64_t d_irqs = u64_delta(diag_after.pd0_irqs, diag_before.pd0_irqs);
+			uint64_t d_task = u64_delta(diag_after.pd0_tasklets, diag_before.pd0_tasklets);
+			double rec_per_irq = d_irqs ? ((double)d_pkts / (double)d_irqs) : 0.0;
+
+			printf("  PD0 coal=%u/%u irqs=+%llu tasklets=+%llu (%.2f rec/irq)\n",
+			       diag_after.coal_pkts, diag_after.coal_ticks,
+			       (unsigned long long)d_irqs, (unsigned long long)d_task,
+			       rec_per_irq);
+		}
+		if (diag_after.have_dma && diag_before.have_dma) {
+			printf("  PD0 gcm_dma_paths delta: zc_full=+%llu zc_inpl=+%llu zc_dual=+%llu half_dst=+%llu half_src=+%llu pool=+%llu kmalloc=+%llu\n",
+			       (unsigned long long)u64_delta(diag_after.zc_full, diag_before.zc_full),
+			       (unsigned long long)u64_delta(diag_after.zc_inpl, diag_before.zc_inpl),
+			       (unsigned long long)u64_delta(diag_after.zc_dual, diag_before.zc_dual),
+			       (unsigned long long)u64_delta(diag_after.half_dst, diag_before.half_dst),
+			       (unsigned long long)u64_delta(diag_after.half_src, diag_before.half_src),
+			       (unsigned long long)u64_delta(diag_after.pool, diag_before.pool),
+			       (unsigned long long)u64_delta(diag_after.kmalloc, diag_before.kmalloc));
+		}
 		rc = (d_pkts > 0) ? 0 : 1;
 	} else {
 		rc = 0;
@@ -1171,13 +1472,16 @@ static int cmd_ktls_bench(double dur_sec)
 int main(int argc, char **argv)
 {
 	const char *cmd = (argc > 1) ? argv[1] : "all";
-	double dur = (argc > 2) ? atof(argv[2]) : 0.5;
+	double raw_dur = (argc > 2) ? parse_clamped_sec(argv[2], 0.0, 0.0, 3600.0) : 0.0;
+	double dur = (argc > 2) ? parse_clamped_sec(argv[2], 0.5, 0.0, 3600.0) : 0.5;
 
 	if (dur <= 0.05)
 		dur = 0.5;
 
 	if (strcmp(cmd, "info") == 0)
 		return cmd_info();
+	if (strcmp(cmd, "diag") == 0)
+		return cmd_diag(raw_dur);
 	if (strcmp(cmd, "selftest") == 0)
 		return cmd_selftest();
 	if (strcmp(cmd, "bench") == 0)
@@ -1201,7 +1505,7 @@ int main(int argc, char **argv)
 	}
 
 	fprintf(stderr,
-		"Usage: %s [info | selftest | bench [sec] | cryptodev-selftest | cryptodev-bench [sec] | ktls-bench [sec] | all [sec]]\n",
+		"Usage: %s [info | diag [sec] | selftest | bench [sec] | cryptodev-selftest | cryptodev-bench [sec] | ktls-bench [sec] | all [sec]]\n",
 		argv[0]);
 	return 1;
 }

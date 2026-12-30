@@ -7,7 +7,7 @@
 //! attributes/actions (`0x07`/`0x09`), and live SFF-8472 optical DDM telemetry
 //! (`0xC7/0x0005`) with safe fallback when optical hardware is unavailable.
 
-use crate::crypto::secure_zero;
+use crate::crypto::{aes128_cmac, aes128_decrypt, aes128_encrypt, bytes_to_hex, md5, secure_zero};
 use crate::epon_oam::proto::{
     epon_auth_is_mac_only, epon_auth_skip_loid, epon_maybe_mark_service_ready,
     oam_profile_is_ieee_only, pad_fixed_ascii, put_be16, put_be32, rd_be16, rd_be32, send_oam_pdu,
@@ -599,7 +599,7 @@ fn handle_ctc_auth<T: OamTransport>(ctx: &mut PonRuntimeState, tx: &mut T, p: &[
 
     if auth_code == 0x01 && p.len() >= 8 {
         let req_type = p[7];
-        let mut resp = [0u8; 64];
+        let mut resp = [0u8; 96];
         resp[0..3].copy_from_slice(&p[0..3]);
         resp[3] = CTC_OPCODE_ONU_AUTH;
 
@@ -628,9 +628,20 @@ fn handle_ctc_auth<T: OamTransport>(ctx: &mut PonRuntimeState, tx: &mut T, p: &[
                 resp[4] = 0x02; // Auth Response
                 put_be16(&mut resp[5..7], 37);
                 resp[7] = 0x01; // LOID + Password
-                pad_fixed_ascii(&mut resp[8..32], &ctx.cfg.loid);
+                let mut slen = 44usize;
+                if ctx.cfg.huawei_compat {
+                    // Huawei OLT expects the LOID right-aligned in its 24-byte field
+                    // and the whole OAM frame padded to 88 bytes (70-byte payload).
+                    resp[8..32].fill(0);
+                    let lb = ctx.cfg.loid.as_bytes();
+                    let n = lb.len().min(24);
+                    resp[32 - n..32].copy_from_slice(&lb[lb.len() - n..]);
+                    slen = 70;
+                } else {
+                    pad_fixed_ascii(&mut resp[8..32], &ctx.cfg.loid);
+                }
                 pad_fixed_ascii(&mut resp[32..44], &ctx.cfg.loid_passwd);
-                send_oam_pdu(ctx, tx, 0x0050, 0xfe, &resp[..44]);
+                send_oam_pdu(ctx, tx, 0x0050, 0xfe, &resp[..slen]);
                 secure_zero(&mut resp);
                 let loid_disp = if ctx.cfg.loid.is_empty() {
                     "-"
@@ -782,6 +793,20 @@ fn handle_ctc_get<T: OamTransport>(ctx: &mut PonRuntimeState, tx: &mut T, p: &[u
 
         match (branch, leaf) {
             (CTC_BRANCH_EXT_ATTR, CTC_LEAF_ONU_SN) => {
+                if ctx.cfg.huawei_compat && ctx.oam_ctc_version >= 0x30 {
+                    // Huawei-compatible 54-byte identity block:
+                    // SN8 + MAC6 + pad2 + HW6 + pad3 + SW13 + pad2 + region14
+                    resp[roff] = 54;
+                    roff += 1;
+                    let b = &mut resp[roff..roff + 54];
+                    b.fill(0);
+                    pad_fixed_ascii(&mut b[0..8], &ctx.cfg.sn);
+                    b[8..14].copy_from_slice(&ctx.local_mac);
+                    pad_fixed_ascii(&mut b[16..22], &ctx.cfg.hw_ver);
+                    pad_fixed_ascii(&mut b[25..38], &ctx.cfg.sw_ver_a);
+                    pad_fixed_ascii(&mut b[40..54], &ctx.cfg.operator_id);
+                    roff += 54;
+                } else {
                 // ONU-SN: 38B (CTC 2.x) or 54B (CTC 3.0 with 16B Extended_Model)
                 let short_model = if !ctx.cfg.onu_model.is_empty() {
                     &ctx.cfg.onu_model
@@ -800,6 +825,7 @@ fn handle_ctc_get<T: OamTransport>(ctx: &mut PonRuntimeState, tx: &mut T, p: &[u
                     pad_fixed_ascii(&mut resp[roff + 38..roff + 54], &ctx.cfg.equipment_id);
                 }
                 roff += sn_len;
+                }
             }
             (CTC_BRANCH_EXT_ATTR, CTC_LEAF_FIRMWARE_VER) => {
                 resp[roff] = 16;
@@ -834,6 +860,14 @@ fn handle_ctc_get<T: OamTransport>(ctx: &mut PonRuntimeState, tx: &mut T, p: &[u
                 roff += 26;
             }
             (CTC_BRANCH_EXT_ATTR, CTC_LEAF_OPTICAL_DIAG) => {
+                if ctx.cfg.huawei_compat {
+                    // Huawei uses c7/0005 as 10-byte Auth Info (status 0x80 + 9 zero bytes)
+                    resp[roff] = 10;
+                    roff += 1;
+                    resp[roff] = 0x80;
+                    resp[roff + 1..roff + 10].fill(0);
+                    roff += 10;
+                } else {
                 // OpticalTransceiverDiagnosis (10B SFF-8472 A2h BE): live BOSA/SHM or safe fallback
                 let ddm = tx
                     .get_optical_ddm_raw(ctx)
@@ -843,6 +877,7 @@ fn handle_ctc_get<T: OamTransport>(ctx: &mut PonRuntimeState, tx: &mut T, p: &[u
                 roff += 1;
                 resp[roff..roff + 10].copy_from_slice(&ddm);
                 roff += 10;
+                }
             }
             (CTC_BRANCH_EXT_ATTR, CTC_LEAF_SERVICE_SLA) => {
                 if !st.service_sla_raw.is_empty() && st.service_sla_raw.len() <= CTC_MAX_VAR_WIDTH {
@@ -1759,6 +1794,16 @@ pub(crate) fn handle_ctc_ext_oam<T: OamTransport>(
     if p.len() < 4 {
         return;
     }
+    // Huawei OLT: after CTC LOID the OLT requires the proprietary E7 dynamic
+    // device authentication (OUI = OLT MAC prefix, distinct from ctc_oui).
+    if huawei_private_oui(ctx, &p[0..3]) {
+        match p[3] {
+            CTC_OPCODE_EXT_VAR_REQ => handle_huawei_e7_get(ctx, tx, p),
+            CTC_OPCODE_EXT_SET_REQ => handle_huawei_e7_set(ctx, tx, p),
+            _ => {}
+        }
+        return;
+    }
     match p[3] {
         CTC_OPCODE_CHURNING => handle_ctc_churning(ctx, tx, p),
         CTC_OPCODE_ONU_AUTH => handle_ctc_auth(ctx, tx, p),
@@ -1770,4 +1815,218 @@ pub(crate) fn handle_ctc_ext_oam<T: OamTransport>(
         }
         _ => {}
     }
+}
+
+// ---------------------------------------------------------------------------
+// Huawei EPON E7 dynamic device authentication (private vendor OUI)
+// ---------------------------------------------------------------------------
+//
+// Frame layout matches the CTC extended OAM TLV encoding used above:
+//   [OUI(3)][opcode][branch(1)][leaf(2, BE)][width(1)][data(width)]
+//   GET:    [OUI(3)][opcode][branch(1)][leaf(2, BE)] ... (no width)
+// The OLT sends its private OUI (its own MAC prefix, e.g. bc:61:4e) on the
+// E7 frames; it must never be confused with the CTC OUI (11:11:11).
+
+const HUAWEI_E7_BRANCH: u8 = 0xe7;
+const HUAWEI_E7_CHALLENGE: u16 = 0x0040;
+const HUAWEI_E7_TABLE: u16 = 0x0041;
+const HUAWEI_E7_CMAC: u16 = 0x0042;
+
+#[inline]
+fn huawei_private_oui(ctx: &PonRuntimeState, oui: &[u8]) -> bool {
+    oui.len() >= 3
+        && oui[0..3] != ctx.cfg.ctc_oui
+        && oui[0..3] != [0, 0, 0]
+        && oui[0..3] == ctx.oam_olt_mac[0..3]
+}
+
+
+fn e7_psk(ctx: &PonRuntimeState, source: u8) -> [u8; 16] {
+    let mac_hex = bytes_to_hex(&ctx.local_mac, true);
+    let chosen: Vec<u8> = match source {
+        1 => mac_hex.as_bytes().to_vec(),
+        2 => {
+            if !ctx.cfg.loid.is_empty() {
+                ctx.cfg.loid.as_bytes().to_vec()
+            } else {
+                ctx.cfg.loid_passwd.as_bytes().to_vec()
+            }
+        }
+        3 => {
+            if !ctx.cfg.loid_passwd.is_empty() {
+                ctx.cfg.loid_passwd.as_bytes().to_vec()
+            } else {
+                ctx.cfg.loid.as_bytes().to_vec()
+            }
+        }
+        _ => mac_hex.as_bytes().to_vec(),
+    };
+    let chosen = if chosen.is_empty() {
+        mac_hex.as_bytes().to_vec()
+    } else {
+        chosen
+    };
+    let mut psk = [0x55u8; 16];
+    let n = chosen.len().min(16);
+    psk[16 - n..].copy_from_slice(&chosen[chosen.len() - n..]);
+    psk
+}
+
+/// Derives the Huawei E7 response table and CMAC from the 48-byte OLT challenge
+/// (E7/40).  Returns false if the challenge is malformed.
+fn huawei_e7_compute<T: OamTransport>(
+    ctx: &mut PonRuntimeState,
+    tx: &mut T,
+    challenge: &[u8; 48],
+) -> bool {
+    let mac_hex = bytes_to_hex(&ctx.local_mac, true);
+    let mut down_src = Vec::with_capacity(64);
+    down_src.extend_from_slice(b"HWOLT");
+    down_src.extend_from_slice(mac_hex.as_bytes());
+    down_src.extend_from_slice(b"HWONT");
+    down_src.push(0x88);
+    down_src.push(0x77);
+    let down_key = md5(&down_src);
+
+    let mut up_src = Vec::with_capacity(64);
+    up_src.extend_from_slice(b"HWOLT");
+    up_src.extend_from_slice(mac_hex.as_bytes());
+    up_src.extend_from_slice(b"HWONT");
+    up_src.push(0x55);
+    up_src.push(0x66);
+    let up_key = md5(&up_src);
+
+    let mut chal16 = [0u8; 16];
+    chal16.copy_from_slice(&challenge[0..16]);
+    let first = aes128_decrypt(&down_key, &chal16);
+    let source = first[14];
+    let huawei_olt = first[4] == 0x00
+        && first[5] == 0x83
+        && first[6] == 0x00
+        && first[7] == 0x00
+        && &first[10..14] == b"HWTC";
+    let valid_source = huawei_olt && (1..=3).contains(&source);
+    let psk_source = if valid_source { source } else { 3 };
+
+    let mut table = [0u8; 48];
+    table[0] = first[0];
+    table[1] = first[1];
+    table[2] = 0x21;
+    table[3] = 0x0b;
+    table[4] = 0x01;
+    table[9] = 0x05;
+    table[10] = if valid_source { 0 } else { 3 };
+    table[11..15].copy_from_slice(b"HWTC");
+    tx.fill_random(&mut table[15..48]);
+
+    for i in 0..3usize {
+        let mut blk = [0u8; 16];
+        blk.copy_from_slice(&table[i * 16..i * 16 + 16]);
+        let enc = aes128_encrypt(&up_key, &blk);
+        table[i * 16..i * 16 + 16].copy_from_slice(&enc);
+        secure_zero(&mut blk);
+    }
+
+    let psk = e7_psk(ctx, psk_source);
+    let mut msg = Vec::with_capacity(105);
+    msg.push(0x01);
+    msg.extend_from_slice(challenge);
+    msg.extend_from_slice(&table);
+    msg.extend_from_slice(&[0u8; 8]);
+    let cmac = aes128_cmac(&psk, &msg);
+
+    ctx.oam_e7_table = table;
+    ctx.oam_e7_cmac = cmac;
+    ctx.log_event("oam", format!("Huawei E7 challenge processed (source={psk_source})"));
+    true
+}
+
+fn handle_huawei_e7_get<T: OamTransport>(ctx: &mut PonRuntimeState, tx: &mut T, p: &[u8]) {
+    let mut resp = [0u8; 512];
+    let mut roff = 4usize;
+    let mut pos = 4usize;
+    resp[0..3].copy_from_slice(&p[0..3]);
+    resp[3] = CTC_OPCODE_EXT_VAR_RESP;
+
+    while pos + 3 <= p.len() && roff + 64 < resp.len() {
+        let branch = p[pos];
+        if branch == 0x00 {
+            break;
+        }
+        let leaf = rd_be16(&p[pos + 1..pos + 3]);
+        pos += 3;
+        resp[roff] = branch;
+        put_be16(&mut resp[roff + 1..roff + 3], leaf);
+        roff += 3;
+        if branch == HUAWEI_E7_BRANCH && leaf == HUAWEI_E7_TABLE {
+            resp[roff] = 48;
+            roff += 1;
+            resp[roff..roff + 48].copy_from_slice(&ctx.oam_e7_table);
+            roff += 48;
+        } else if branch == HUAWEI_E7_BRANCH && leaf == HUAWEI_E7_CMAC {
+            resp[roff] = 16;
+            roff += 1;
+            resp[roff..roff + 16].copy_from_slice(&ctx.oam_e7_cmac);
+            roff += 16;
+        } else {
+            resp[roff] = CTC_VAR_IND_BAD_PARAM;
+            roff += 1;
+        }
+    }
+    resp[roff] = 0x00;
+    roff += 1;
+    send_oam_pdu(ctx, tx, 0x0050, 0xfe, &resp[..roff]);
+}
+
+fn handle_huawei_e7_set<T: OamTransport>(ctx: &mut PonRuntimeState, tx: &mut T, p: &[u8]) {
+    let mut resp = [0u8; 512];
+    let mut roff = 4usize;
+    let mut pos = 4usize;
+    resp[0..3].copy_from_slice(&p[0..3]);
+    resp[3] = CTC_OPCODE_EXT_SET_RESP;
+
+    while pos + 4 <= p.len() && roff + 80 < resp.len() {
+        let branch = p[pos];
+        if branch == 0x00 {
+            break;
+        }
+        let leaf = rd_be16(&p[pos + 1..pos + 3]);
+        let w = p[pos + 3] as usize;
+        if w >= 0x80 {
+            break;
+        }
+        if pos + 4 + w > p.len() {
+            break;
+        }
+        if is_obj_context(branch) {
+            resp[roff..roff + 4 + w].copy_from_slice(&p[pos..pos + 4 + w]);
+            roff += 4 + w;
+            pos += 4 + w;
+            continue;
+        }
+        let data = &p[pos + 4..pos + 4 + w];
+        resp[roff] = branch;
+        put_be16(&mut resp[roff + 1..roff + 3], leaf);
+        let status = if branch == HUAWEI_E7_BRANCH {
+            if leaf == HUAWEI_E7_CHALLENGE && w >= 49 {
+                let mut challenge = [0u8; 48];
+                challenge.copy_from_slice(&data[1..49]);
+                if huawei_e7_compute(ctx, tx, &challenge) {
+                    CTC_VAR_IND_OK
+                } else {
+                    CTC_VAR_IND_BAD_PARAM
+                }
+            } else {
+                CTC_VAR_IND_OK
+            }
+        } else {
+            CTC_VAR_IND_BAD_PARAM
+        };
+        resp[roff + 3] = status;
+        roff += 4;
+        pos += 4 + w;
+    }
+    resp[roff] = 0x00;
+    roff += 1;
+    send_oam_pdu(ctx, tx, 0x0050, 0xfe, &resp[..roff]);
 }

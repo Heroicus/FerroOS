@@ -1351,3 +1351,43 @@ fn bridge_mode_audit_skips_sqm_and_proxy_preserves_custom_dns() {
     assert!(!body.contains("223.5.5.5"), "must preserve custom DNS when proxy core active: {body}");
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn setup_optimize_eth_router_mode_projects_lan1_dhcp_and_rejects_bad_port() {
+    let dir = make_temp_dir("eth_router");
+    setup_bottlenecked_sysroot(&dir);
+    let tx = dir.join("tx");
+    fs::create_dir_all(&tx).unwrap();
+    let board = BoardCapabilities::g100s_17n3();
+
+    // 1. Valid eth_router request with default lan1 + disable_pon=true
+    let resp = handle_setup_optimize(
+        &post_req(
+            r#"{"profile":"max_speed","wan_action":"eth_router","eth_wan_port":"lan1","disable_pon":true,"wifi_optimize":false,"hw_offload_optimize":false,"qos_optimize":false,"dns_optimize":false}"#,
+        ),
+        Some(&dir),
+        &tx,
+        &board,
+        "req-eth-router-ok",
+    );
+    assert_eq!(resp.status, 200);
+    let body = String::from_utf8(resp.body).unwrap();
+    assert!(body.contains("\"ok\":true"), "{body}");
+    assert!(body.contains("电口纯路由模式"), "{body}");
+    assert!(body.contains("LAN1 已移出局域网桥并设为 DHCP 外网口"), "{body}");
+    assert!(body.contains("内置光口已关闭省电降温"), "{body}");
+    assert!(body.contains("\"applied_count\":1"), "{body}");
+    assert!(body.contains("\"failed_count\":0"), "{body}");
+
+    // 2. Reject invalid eth_wan_port
+    let bad = handle_setup_optimize(
+        &post_req(r#"{"wan_action":"eth_router","eth_wan_port":"pon"}"#),
+        Some(&dir),
+        &tx,
+        &board,
+        "req-eth-router-bad",
+    );
+    assert_eq!(bad.status, 400);
+
+    let _ = fs::remove_dir_all(&dir);
+}

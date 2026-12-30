@@ -442,3 +442,213 @@ pub fn hmac_sha256(key: &[u8], msg: &[u8]) -> [u8; 32] {
     secure_zero(&mut inner);
     mac
 }
+
+#[inline]
+fn gf_mul(mut a: u8, mut b: u8) -> u8 {
+    let mut p = 0u8;
+    for _ in 0..8 {
+        if b & 1 != 0 {
+            p ^= a;
+        }
+        let hi = a & 0x80;
+        a <<= 1;
+        if hi != 0 {
+            a ^= 0x1b;
+        }
+        b >>= 1;
+    }
+    p
+}
+
+/// Decrypts a single 16-byte block with AES-128 (inverse cipher, ECB single block).
+pub fn aes128_decrypt(key: &[u8; 16], input: &[u8; 16]) -> [u8; 16] {
+    const RCON: [u8; 10] = [0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80, 0x1b, 0x36];
+    let mut rk = [0u8; 176];
+    let mut st = [0u8; 16];
+
+    rk[..16].copy_from_slice(key);
+    for i in 4..44usize {
+        let mut tmp = [
+            rk[(i - 1) * 4],
+            rk[(i - 1) * 4 + 1],
+            rk[(i - 1) * 4 + 2],
+            rk[(i - 1) * 4 + 3],
+        ];
+        if (i & 3) == 0 {
+            let t = tmp[0];
+            tmp[0] = AES_SBOX[tmp[1] as usize] ^ RCON[(i / 4) - 1];
+            tmp[1] = AES_SBOX[tmp[2] as usize];
+            tmp[2] = AES_SBOX[tmp[3] as usize];
+            tmp[3] = AES_SBOX[t as usize];
+        }
+        for c in 0..4usize {
+            rk[i * 4 + c] = rk[(i - 4) * 4 + c] ^ tmp[c];
+        }
+    }
+
+    let mut inv_sbox = [0u8; 256];
+    for i in 0..256usize {
+        inv_sbox[AES_SBOX[i] as usize] = i as u8;
+    }
+
+    for i in 0..16 {
+        st[i] = input[i] ^ rk[160 + i];
+    }
+
+    for r in (1..=10usize).rev() {
+        // InvShiftRows
+        let t = st[13];
+        st[13] = st[9];
+        st[9] = st[5];
+        st[5] = st[1];
+        st[1] = t;
+
+        st.swap(2, 10);
+        st.swap(6, 14);
+
+        let t = st[3];
+        st[3] = st[7];
+        st[7] = st[11];
+        st[11] = st[15];
+        st[15] = t;
+
+        // InvSubBytes
+        for b in &mut st {
+            *b = inv_sbox[*b as usize];
+        }
+
+        // AddRoundKey(r-1)
+        for i in 0..16 {
+            st[i] ^= rk[(r - 1) * 16 + i];
+        }
+
+        // InvMixColumns (skipped on the last inverse round)
+        if r > 1 {
+            for c in 0..4usize {
+                let idx = c * 4;
+                let a0 = st[idx];
+                let a1 = st[idx + 1];
+                let a2 = st[idx + 2];
+                let a3 = st[idx + 3];
+                st[idx] = gf_mul(a0, 0x0e) ^ gf_mul(a1, 0x0b) ^ gf_mul(a2, 0x0d) ^ gf_mul(a3, 0x09);
+                st[idx + 1] = gf_mul(a0, 0x09) ^ gf_mul(a1, 0x0e) ^ gf_mul(a2, 0x0b) ^ gf_mul(a3, 0x0d);
+                st[idx + 2] = gf_mul(a0, 0x0d) ^ gf_mul(a1, 0x09) ^ gf_mul(a2, 0x0e) ^ gf_mul(a3, 0x0b);
+                st[idx + 3] = gf_mul(a0, 0x0b) ^ gf_mul(a1, 0x0d) ^ gf_mul(a2, 0x09) ^ gf_mul(a3, 0x0e);
+            }
+        }
+    }
+
+    secure_zero(&mut rk);
+    let out = st;
+    secure_zero(&mut st);
+    out
+}
+
+/// RFC 1321 MD5 message digest.
+pub fn md5(msg: &[u8]) -> [u8; 16] {
+    const S: [u32; 64] = [
+        7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 5, 9, 14, 20, 5, 9, 14, 20, 5,
+        9, 14, 20, 5, 9, 14, 20, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 6, 10,
+        15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21,
+    ];
+    let mut k = [0u32; 64];
+    for i in 0..64 {
+        k[i] = (((i as f64) + 1.0).sin().abs() * 4294967296.0) as u32;
+    }
+
+    let bitlen = (msg.len() as u64).wrapping_mul(8);
+    let mut data = msg.to_vec();
+    data.push(0x80);
+    while data.len() % 64 != 56 {
+        data.push(0);
+    }
+    data.extend_from_slice(&bitlen.to_le_bytes());
+
+    let mut a0: u32 = 0x67452301;
+    let mut b0: u32 = 0xefcdab89;
+    let mut c0: u32 = 0x98badcfe;
+    let mut d0: u32 = 0x10325476;
+
+    for chunk in data.chunks(64) {
+        let mut m = [0u32; 16];
+        for i in 0..16 {
+            m[i] = u32::from_le_bytes([
+                chunk[i * 4],
+                chunk[i * 4 + 1],
+                chunk[i * 4 + 2],
+                chunk[i * 4 + 3],
+            ]);
+        }
+        let (mut a, mut b, mut c, mut d) = (a0, b0, c0, d0);
+        for i in 0..64 {
+            let (f, g) = match i / 16 {
+                0 => ((b & c) | (!b & d), i),
+                1 => ((d & b) | (!d & c), (5 * i + 1) % 16),
+                2 => (b ^ c ^ d, (3 * i + 5) % 16),
+                _ => (c ^ (b | !d), (7 * i) % 16),
+            };
+            let tmp = d;
+            d = c;
+            c = b;
+            let x = a.wrapping_add(f).wrapping_add(k[i]).wrapping_add(m[g]);
+            b = b.wrapping_add(x.rotate_left(S[i]));
+            a = tmp;
+        }
+        a0 = a0.wrapping_add(a);
+        b0 = b0.wrapping_add(b);
+        c0 = c0.wrapping_add(c);
+        d0 = d0.wrapping_add(d);
+    }
+
+    let mut out = [0u8; 16];
+    out[0..4].copy_from_slice(&a0.to_le_bytes());
+    out[4..8].copy_from_slice(&b0.to_le_bytes());
+    out[8..12].copy_from_slice(&c0.to_le_bytes());
+    out[12..16].copy_from_slice(&d0.to_le_bytes());
+    secure_zero(&mut data);
+    out
+}
+
+#[cfg(test)]
+mod huawei_crypto_vectors {
+    use super::*;
+
+    #[test]
+    fn md5_rfc1321_vectors() {
+        assert_eq!(
+            bytes_to_hex(&md5(b""), false),
+            "d41d8cd98f00b204e9800998ecf8427e"
+        );
+        assert_eq!(
+            bytes_to_hex(&md5(b"abc"), false),
+            "900150983cd24fb0d6963f7d28e17f72"
+        );
+        assert_eq!(
+            bytes_to_hex(&md5(b"message digest"), false),
+            "f96b697d7cb7938d525a2f31aaf161d0"
+        );
+    }
+
+    #[test]
+    fn aes128_ecb_roundtrip() {
+        let key: [u8; 16] = *b"0123456789abcdef";
+        let pt: [u8; 16] = *b"huawei-e7-block!";
+        let ct = aes128_encrypt(&key, &pt);
+        assert_eq!(aes128_decrypt(&key, &ct), pt);
+        // FIPS-197 appendix C.1 known answer
+        let k = [
+            0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d,
+            0x0e, 0x0f,
+        ];
+        let pt = [
+            0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd,
+            0xee, 0xff,
+        ];
+        let ct = [
+            0x69, 0xc4, 0xe0, 0xd8, 0x6a, 0x7b, 0x04, 0x30, 0xd8, 0xcd, 0xb7, 0x80, 0x70, 0xb4,
+            0xc5, 0x5a,
+        ];
+        assert_eq!(aes128_encrypt(&k, &pt), ct);
+        assert_eq!(aes128_decrypt(&k, &ct), pt);
+    }
+}

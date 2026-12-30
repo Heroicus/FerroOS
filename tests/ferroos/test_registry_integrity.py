@@ -409,7 +409,8 @@ class FerroRegistryIntegrityTest(unittest.TestCase):
 
         # P0-05: USB-WAN D-22 must NOT be claimed supported on any of the 3 boards
         self.assertEqual(hw["usb_wan_contract"]["all_three_boards_usb_wan_d22_offload"], "unsupported")
-        self.assertEqual(hw["usb_wan_contract"]["all_three_boards_smac0_owner"], "lan5")
+        owners = {"g100s-17n3": "lan2", "g100p-17n3-256m": "lan5", "g100p-17n6": "lan5"}
+        self.assertEqual(hw["usb_wan_contract"]["smac0_owner"], owners)
 
         # P0-06: 32 HW MAC slots, 33rd rejected by default
         npu = hw["npu_resources"]
@@ -435,7 +436,7 @@ class FerroRegistryIntegrityTest(unittest.TestCase):
             self.assertEqual(b["board_id"], bname, f"{bname} must explicitly declare matching board_id")
             self.assertEqual(b["compatible"], f"zte,{bname}", f"{bname} must explicitly declare matching compatible")
             self.assertEqual(b["usb_wan_d22_offload"], "unsupported", f"{bname} falsely claims USB D-22")
-            self.assertEqual(b["dtb_smac0_port0_label"], "lan5", f"{bname} SMAC0 label mismatch")
+            self.assertEqual(b["dtb_smac0_port0_label"], owners[bname], f"{bname} SMAC0 label mismatch")
             self.assertFalse(b["fttr_vlan_aware_tx_microcode"])
             self.assertFalse(b["permanent_rescue_partition"])
 

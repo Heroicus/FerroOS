@@ -47,13 +47,14 @@ assert(length(notices) == 1);
 
     @unittest.skipUnless(UCODE, "requires host ucode")
     def test_remove_last_link_before_netdev(self):
-        subprocess.run([UCODE, "-cdynlink=common,dynlink=fs", "-o", "/dev/null", AP], check=True)
+        subprocess.run([UCODE, "-cdynlink=common,dynlink=fs,dynlink=uloop", "-o", "/dev/null", AP], check=True)
         # Only imports and I/O are mocked. Enter via the registered ubus handlers.
         src = AP.read_text()
         common = (WIFI / "files/usr/share/hostap/common.uc").read_text()
         start = common.index("function txpower_mld(")
         limiter = common[start:common.index("\n}", start) + 2]
-        prog = limiter + """
+        macaddr = common[common.index("function macaddr_args("):common.index("const phy_proto =")]
+        prog = limiter + "\n" + macaddr + """
 let powers = [];
 let logs = [];
 assert(txpower_mld([ 14, 17 ]) == 17);
@@ -67,15 +68,16 @@ let events = [];
 let api;
 let libubus = {
     connect: () => ({
+        defer: () => ({ abort: () => {} }),
         publish: (name, methods) => { if (name == "hostapd") api = methods; }
     }),
     guard: () => {}
 };
 let hostapd = {
-    data: {}, bss: {}, getpid: () => 1, printf: (msg) => push(logs, msg), udebug_set: () => {},
+    data: {}, bss: {}, interfaces: {}, getpid: () => 1, printf: (msg) => push(logs, msg), udebug_set: () => {},
     remove_iface: (name) => push(events, "remove:" + name)
 };
-function phy_open(phy, radio) { return { phy, radio }; }
+function phy_open(phy, radio) { return { phy, radio, name: phy + "." + radio }; }
 let fake_files = {};
 function open(path) {
     let lines = fake_files[path];
@@ -106,7 +108,7 @@ function setup() {
         let bss = [{ ifname: "shared", mld_ap: 1 }];
         hostapd.data.config["phy0." + r] = { phy: "phy0", radio_idx: r, bss, orig_bss: bss };
     }
-    hostapd.data.pending_config["phy0.1"] = { abort: () => push(events, "abort") };
+    hostapd.data.pending_config["phy0.1"] = { phydev: phy_open("phy0", 1), abort: () => push(events, "abort") };
 }
 function down(r) { api.config_set.call({ args: { phy: "phy0", radio: r, config: "" } }); }
 setup();
@@ -165,7 +167,8 @@ function check_restart(old_bsses, new_bsses, expect_restart) {
     };
     phy_open = (phy, radio) => ({
         phy, radio, name: radio != null ? phy + "." + radio : phy,
-        macaddr_init: () => {}, macaddr_next: () => "02:aa:bb:cc:dd:99",
+        macaddr_get: (bus, owner, name, args) => ({ macaddr: args.macaddr ?? "02:aa:bb:cc:dd:99" }),
+        macaddr_sync_entry: (addr, args) => macaddr_sync_entry(phy, radio, addr, args),
         wdev_add: () => null
     });
     fake_files["/tmp/old.conf"] = conf_lines(old_bsses);
@@ -178,6 +181,7 @@ function check_restart(old_bsses, new_bsses, expect_restart) {
     logs = [];
     api.config_set.call({ args: { phy: "phy0", radio: 1, config: "/tmp/new.conf" } });
     let restarted = length(filter(logs, (l) => index(l, "Restart interface for phy phy0.1") >= 0)) > 0;
+    assert(!length(filter(logs, (l) => index(l, "Exception:") >= 0 || index(l, "Error reloading") >= 0)), sprintf("%J", logs));
     assert(restarted == expect_restart, sprintf("expected restart=%J got=%J logs=%J", expect_restart, restarted, logs));
 }
 let ap0 = { ifname: "phy0.1-ap0", bssid: "02:00:00:00:01:01", ssid: "Extra5G" };
@@ -194,6 +198,8 @@ check_restart([ ap0, ap1 ], [ ap0, mld1 ], true);
 check_restart([ ap0, mld1 ], [ mld1, ap0 ], true);
 // 5. Change BSSID of MLD at BSS 1 -> must restart
 check_restart([ ap0, mld1 ], [ ap0, mld1_new_bssid ], true);
+// Unchanged MLD membership and addresses must not trigger a restart.
+check_restart([ ap0, mld1 ], [ ap0, mld1 ], false);
 phy_open = real_phy_open;
 """
         subprocess.run([UCODE, "-e", prog], check=True)

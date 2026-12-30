@@ -156,6 +156,12 @@ static int zx279133_tcf_depth_locked(struct zx279133_eth *eth,u16 qid,u32 *n)
     *n=queue_depth;
     return 0;
 }
+static int zx279133_tcf_doze_locked(struct zx279133_eth *eth,
+        const struct zx279133_wifi_sta_entry *s,bool doze)
+{
+    assert(!locked && !doze);
+    return 0;
+}
 /* WORKER */
 static void init(void)
 {

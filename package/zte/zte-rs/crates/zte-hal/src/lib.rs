@@ -8,17 +8,20 @@ pub mod opp;
 pub mod ports;
 
 pub use boards::{
-    BoardProfile, FlashLayout, OpticalBusSpec, PortRole, PortSpec, PortSpeed, SocFamily,
-    ThermalCpuSpec, WifiSpec, ALL_BOARDS, BOARD_F7015TV3, BOARD_F7715TV3, BOARD_G100P_17N3_256M,
-    BOARD_G100P_17N6, BOARD_G100S_17N3, BOARD_G7615A_132, BOARD_G7615V2, BOARD_G7615_132,
-    BOARD_G7715V5, BOARD_TIANYI_TYFCA1_2P5G, BOARD_YOUHUA_PT1500_H01, BOARD_YOUHUA_PT1500_H10,
+    effective_board_vid, ports_for_board_vid, smac0_owner_for_board_vid, BoardProfile,
+    FlashLayout, OpticalBusSpec, PortRole, PortSpec, PortSpeed, SocFamily, ThermalCpuSpec,
+    WifiSpec, ALL_BOARDS, BOARD_F7015TV3, BOARD_F7715TV3, BOARD_G100P_17N3_256M, BOARD_G100P_17N6,
+    BOARD_G100S_17N3, BOARD_G7615A_132, BOARD_G7615V2, BOARD_G7615_132, BOARD_G7715V5,
+    BOARD_TIANYI_TYFCA1_2P5G, BOARD_YOUHUA_PT1500_H01, BOARD_YOUHUA_PT1500_H10,
     BOARD_YOUHUA_PT1570_H10_CT, BOARD_YOUHUA_PT1570_H10_CU, BOARD_YOUHUA_PT1570_R10_4GE,
 };
 pub use cli::{
-    render_all_boards_json, render_board_json, render_opp_json, render_ports_json, run_cli,
+    render_all_boards_json, render_board_json, render_board_json_with_vid, render_opp_json,
+    render_ports_json, render_ports_json_with_vid, run_cli,
 };
 pub use detect::{
-    all_boards, detect_board, detect_board_from_compat, detect_board_from_path, find_board,
+    all_boards, detect_board, detect_board_from_compat, detect_board_from_path, detect_board_vid,
+    detect_board_vid_from_sysroot, detect_board_vid_near_compat, find_board, parse_bootargs_vid,
     parse_compatible_bytes, read_compatible_list, DEFAULT_COMPATIBLE_PATH,
 };
 pub use opp::{
@@ -320,5 +323,59 @@ mod tests {
         assert!(validate_cpu_freq_mhz(tyfca1, 1100).is_err());
         assert!(validate_cpu_freq_mhz(tyfca1, 1200).is_err());
         assert_eq!(clamp_safe_cpu_mhz(tyfca1, 1200), 1050);
+    }
+
+    #[test]
+    fn g100_17n3_dynamic_vid_selects_g100s_vs_g100p_ports_keeping_compatible() {
+        let b = &BOARD_G100S_17N3;
+        assert_eq!(b.compatible, "zte,g100s-17n3");
+
+        // Default / vid=14 (G100S-17N3): port@0 (MDIO0:0xa) = lan2
+        for vid in [None, Some(14)] {
+            assert_eq!(effective_board_vid(b, vid), 14);
+            assert_eq!(smac0_owner_for_board_vid(b, vid), Some("lan2"));
+            let ports = ports_for_board_vid(b, vid);
+            let lan2 = ports.iter().find(|p| p.ifname == "lan2").unwrap();
+            let lan5 = ports.iter().find(|p| p.ifname == "lan5").unwrap();
+            assert_eq!(lan2.phy_name, "ZX279133-GE@MDIO0:0xa");
+            assert_eq!(lan5.phy_name, "ZX279133-GE@MDIO0:0xd");
+        }
+
+        // vid=10 (G100P-17N3 on unified 17N3 image): compatible unchanged, port@0 (MDIO0:0xa) = lan5
+        assert_eq!(effective_board_vid(b, Some(10)), 10);
+        assert_eq!(smac0_owner_for_board_vid(b, Some(10)), Some("lan5"));
+        let p10 = ports_for_board_vid(b, Some(10));
+        assert_eq!(
+            p10.iter().find(|p| p.ifname == "lan5").unwrap().phy_name,
+            "ZX279133-GE@MDIO0:0xa"
+        );
+        assert_eq!(
+            p10.iter().find(|p| p.ifname == "lan2").unwrap().phy_name,
+            "ZX279133-GE@MDIO0:0xb"
+        );
+        let j10 = render_board_json_with_vid(b, Some(10));
+        assert!(j10.contains("\"compatible\":\"zte,g100s-17n3\""));
+        assert!(j10.contains("\"board_vid\":10"));
+        let pj10 = render_ports_json_with_vid(b, Some(10));
+        assert!(pj10.contains("\"ifname\":\"lan5\",\"panel_label\":\"LAN5\",\"default_role\":\"lan\",\"max_speed_mbps\":1000,\"speed_label\":\"1G\",\"phy_name\":\"ZX279133-GE@MDIO0:0xa\""));
+
+        // Non-17N3 board unaffected by live vid
+        assert_eq!(effective_board_vid(&BOARD_G100P_17N6, Some(14)), 11);
+        assert_eq!(smac0_owner_for_board_vid(&BOARD_G100P_17N6, Some(14)), Some("lan5"));
+
+        // Sysroot & sibling chosen/bootargs detection
+        let root = temp_path("vid10_sysroot");
+        let _ = fs::remove_dir_all(&root);
+        let dt = root.join("proc/device-tree");
+        fs::create_dir_all(dt.join("chosen")).unwrap();
+        fs::write(dt.join("compatible"), b"zte,g100s-17n3\0zte,zx279133\0").unwrap();
+        fs::write(
+            dt.join("chosen/bootargs"),
+            b"console=ttyS0,115200 vid=10 patch=9ff70000\0",
+        )
+        .unwrap();
+        assert_eq!(detect_board_vid_from_sysroot(Some(&root)), Some(10));
+        assert_eq!(detect_board_vid_near_compat(&dt.join("compatible")), Some(10));
+        let _ = fs::remove_dir_all(&root);
     }
 }

@@ -353,7 +353,8 @@ export function createApiClient({ store, fetchImpl = null, onUnauthorized = null
   let csrfToken = '';
   const primedCache = new Map();
   const recentGetCache = new Map();
-  let silentReuseDepth = 0;
+  let cacheGeneration = 0;
+  let syncGetDefaults;
 
   function primeCache(url, data, ttlMs = 5000) {
     const key = String(url || '');
@@ -364,17 +365,17 @@ export function createApiClient({ store, fetchImpl = null, onUnauthorized = null
   }
 
   function clearCache() {
+    cacheGeneration += 1;
     primedCache.clear();
     recentGetCache.clear();
   }
 
   async function withSilentReuse(fn) {
-    silentReuseDepth += 1;
-    try {
-      return await fn();
-    } finally {
-      silentReuseDepth = Math.max(0, silentReuseDepth - 1);
-    }
+    // Legacy callbacks start GETs synchronously. Never carry defaults across an await.
+    const prev = syncGetDefaults;
+    syncGetDefaults = { silentReuse: true };
+    try { return fn(); }
+    finally { syncGetDefaults = prev; }
   }
 
   function getFetch() {
@@ -419,6 +420,7 @@ export function createApiClient({ store, fetchImpl = null, onUnauthorized = null
     if (mutating && !opts.keepCache) {
       clearCache();
     }
+    const generation = cacheGeneration;
     if (upper === 'GET' && !opts.raw && !opts.noCache) {
       const now = Date.now();
       const hit = primedCache.get(url);
@@ -429,7 +431,7 @@ export function createApiClient({ store, fetchImpl = null, onUnauthorized = null
           return hit.data;
         }
       }
-      if (silentReuseDepth > 0) {
+      if (opts.silentReuse) {
         const recent = recentGetCache.get(url);
         if (recent && now - recent.ts <= 60000) {
           return recent.data;
@@ -477,6 +479,9 @@ export function createApiClient({ store, fetchImpl = null, onUnauthorized = null
     const ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
     const timeoutMs = Number(opts.timeoutMs ?? (mutating ? 25000 : 12000));
     const timer = ctrl && timeoutMs > 0 ? setTimeout(() => ctrl.abort(), timeoutMs) : null;
+    const cancel = () => ctrl?.abort();
+    if (opts.signal?.aborted) cancel();
+    else opts.signal?.addEventListener('abort', cancel, { once: true });
 
     let res;
     let parsed = null;
@@ -492,13 +497,14 @@ export function createApiClient({ store, fetchImpl = null, onUnauthorized = null
       const ct = (res.headers && res.headers.get && res.headers.get('content-type')) || '';
       if (opts.raw) {
         parsed = await res.arrayBuffer();
-      } else if (ct.includes('application/json')) {
+      } else if (/[/+]json(?:\s*;|$)/i.test(ct)) {
         const txt = await res.text();
-        if (txt) {
+        if (txt || (res.status !== 204 && res.status !== 205 && upper !== 'HEAD')) {
           try {
             parsed = JSON.parse(txt);
           } catch (_) {
-            parsed = { raw: txt };
+            if (res.ok) throw new ApiError(res.status, 'INVALID_RESPONSE', '服务器返回的 JSON 数据无效');
+            parsed = { code: 'INVALID_RESPONSE', message: '服务器返回的 JSON 数据无效' };
           }
         }
       } else {
@@ -510,6 +516,7 @@ export function createApiClient({ store, fetchImpl = null, onUnauthorized = null
         }
       }
     } catch (err) {
+      if (err instanceof ApiError) throw err;
       const aborted = err && err.name === 'AbortError';
       throw new ApiError(
         0,
@@ -518,7 +525,9 @@ export function createApiClient({ store, fetchImpl = null, onUnauthorized = null
         'client-network-error'
       );
     } finally {
+      if (res?.ok && mutating && !opts.keepCache) clearCache();
       if (timer) clearTimeout(timer);
+      opts.signal?.removeEventListener('abort', cancel);
     }
 
     if (!res.ok) {
@@ -573,7 +582,7 @@ export function createApiClient({ store, fetchImpl = null, onUnauthorized = null
       }
     }
 
-    if (upper === 'GET' && !opts.raw && !opts.noCache && parsed !== null) {
+    if (upper === 'GET' && !opts.raw && !opts.noCache && generation === cacheGeneration && parsed !== null) {
       recentGetCache.set(url, { data: parsed, ts: Date.now() });
       if (recentGetCache.size > 48) {
         const firstKey = recentGetCache.keys().next().value;
@@ -586,7 +595,7 @@ export function createApiClient({ store, fetchImpl = null, onUnauthorized = null
 
   return {
     request,
-    get: (path, opts) => request('GET', path, undefined, opts),
+    get: (path, opts) => request('GET', path, undefined, syncGetDefaults ? { ...syncGetDefaults, ...opts } : opts),
     post: (path, body, opts) => request('POST', path, body, opts),
     put: (path, body, opts) => request('PUT', path, body, opts),
     patch: (path, body, opts) => request('PATCH', path, body, opts),

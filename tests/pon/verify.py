@@ -73,6 +73,29 @@ def verify_driver_fields(work):
     print("PASS: ZX279201 SPI compatibility, backbone, 2500BASE-X, RJ45 and legacy fallback")
 
 
+def verify_passive_factory_cache(root):
+    # Boot and explicit refresh own the flash path, even when a status poll
+    # sees an empty cache. Use a synthetic TAGH0201 so a fallback is observable.
+    (root / "proc").mkdir(parents=True)
+    (root / "tagparam").mkdir()
+    (root / "proc/mtd").write_text('mtd3: 00200000 00020000 "parameter tags"\n')
+    tag = b"TAGH0201" + bytes(12) + bytes.fromhex("0001 0600 0600 020000000001")
+    (root / "tagparam/paramtag").write_bytes(tag)
+    cache = root / "factory"
+    env = dict(os.environ, ZTE_SYSROOT=str(root), ZTE_PON_FACTORY_CACHE_PATH=str(cache))
+    env.pop("ZTE_PON_MTD4_PATH", None)
+
+    def poll():
+        return json.loads(run_applet("zte-ponctl", "status-json", env=env).stdout)["factory"]
+
+    assert poll()["param_partition"] == "missing" and not cache.exists()
+    run_applet("zte-ponctl", "factory", "--refresh", env=env)
+    assert cache.is_file()
+    (root / "tagparam/paramtag").unlink()
+    assert poll()["mac"] == "02:00:00:00:00:01"
+    print("PASS: passive PON status reads only cached identity; explicit refresh still works")
+
+
 def verify():
     run("node", ROOT / "tests/pon/pages.cjs")
     run("node", ROOT / "tests/pon/olt_ui.cjs")
@@ -86,6 +109,7 @@ def verify():
             TOOLS / "tests/test_pon_shm.c", "-o", binary)
         run(binary)
         verify_driver_fields(work)
+        verify_passive_factory_cache(work / "passive")
         verify_manager(work, TOOLS / "files/zte-pond.init")
 
         # Exercise pure-Rust `zte-pon-mgr capabilities` against synthetic DT / calibration / UCI sysroot

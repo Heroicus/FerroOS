@@ -2,13 +2,15 @@
 """Run the actual cold mode selection, idleness and paired reset on host MMIO."""
 from pathlib import Path
 import os
+import re
+import shutil
 import subprocess
 import tempfile
 import unittest
 if __package__:
-    from .test_backend import body, build_sources
+    from .test_backend import PATCHES, body, build_sources
 else:
-    from test_backend import body, build_sources
+    from test_backend import PATCHES, body, build_sources
 HERE=Path(__file__).absolute().parent
 H=HERE.parents[1]/'target/linux/zte/files/drivers/net/ethernet/zte'
 SHIM=r'''
@@ -172,6 +174,17 @@ class ControllerTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             d=Path(tmp)
             build_sources(d)
+            for name in ('zx279133-tcf.h', 'zx279133-tcf-queue.h'):
+                shutil.copy(H / name, d / name)
+            for p in sorted(PATCHES.glob('*.patch')):
+                for block in re.split(r'(?m)(?=^--- (?:a/|/dev/null))', p.read_text(errors='replace')):
+                    if not re.search(r'^\+\+\+ b/drivers/net/ethernet/zte/zx279133-tcf(?:-queue)?\.h$',
+                                     block, re.M):
+                        continue
+                    r = subprocess.run(['patch', '-p5', '-f', '-F', '0'], cwd=d, input=block,
+                                       text=True, capture_output=True)
+                    if r.returncode:
+                        raise AssertionError(f'{p.name}: {r.stdout} {r.stderr}')
             src=(d/'zx279133-woe.c').read_text()
             regs=(HERE/'tcf_registers.c').read_text()
             regs=regs[:regs.index('static void compare(')]
@@ -179,8 +192,10 @@ class ControllerTests(unittest.TestCase):
                   'static int occupied;static int reads_total;\nstatic u32 readl(void *p)\n{\n reads_total++;')
             regs=regs.replace('0x12340000U | (500U+command_qid)','(u32)(occupied==(int)command_qid)')
             self.assertIn('occupied==(int)command_qid',regs)
-            decl='#define ZX279133_WIFI_MAX_STA_SLOTS 148U\nstruct zx133_tcf_owner { u8 qid; };\n'
-            decl+=body((H/'zx279133-tcf-queue.h').read_text(),'struct zx133_tcf_book {','};')
+            tcfq=(d/'zx279133-tcf-queue.h').read_text()
+            decl='#define ETH_ALEN 6\n#define ZX279133_WIFI_MAX_STA_SLOTS 148U\n'
+            decl+=body(tcfq,'struct zx133_tcf_owner {','};')
+            decl+=body(tcfq,'struct zx133_tcf_book {','};')
             funcs=''.join(body(src,s+'(') for s in [
                'static int zx133_tcf_verify_layout','static bool zx133_tcf_ser_clear','static int zx133_tcf_empty',
                'static bool zx133_tcf_owners_empty','int zx279133_tcf_start_locked',
@@ -188,7 +203,7 @@ class ControllerTests(unittest.TestCase):
             unit=d/'control.c'
             unit.write_text(regs+decl+SHIM+funcs+CASES)
             subprocess.run(['cc','-Wall','-Wextra','-Werror','-Wno-unused-function','-std=gnu11','-O2',
-                            '-I',H,unit,'-o',d/'ctrl'],check=True)
+                            '-I',d,'-I',H,unit,'-o',d/'ctrl'],check=True)
             subprocess.run([d/'ctrl'],check=True,timeout=8)
 
     def test_ser_recovering_hooks(self):

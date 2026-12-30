@@ -1,26 +1,13 @@
-From: FerroOS <ferroos@zwrt.local>
-Subject: [PATCH] AP MLD: fix non-first BSS BSSID/teardown, DFS CAC beacon errors, and RSNO2 ciphers
+Subject: [PATCH] AP MLD: preserve non-first link ownership, defer CAC updates and include RSNO ciphers
 
-1. Preserve configured per-link BSSID (`conf->bssid`) and AP MLD address
-   (`conf->mld_addr`) when an AP MLD link is initialized as a non-first
-   BSS (`first != 1`) before any partner link is up (`hostapd_if_add()`
-   with `addr == NULL` previously overwrote `hapd->own_addr` with the
-   netdev MAC / MLD address, yielding `link_bssid == mld_addr`).
-2. Never pass a non-first MLD BSS through the ordinary `hostapd_if_remove()`
-   teardown branch in `hostapd_free_hapd_data()`; remove only its link
-   once via `hostapd_if_link_remove()` without double-remove.
-3. Skip `NL80211_CMD_SET_BEACON` in `__ieee802_11_set_beacon()` while
-   `iface->cac_started` is set, and defer `bss_load` channel-utilization
-   beacon refreshes while `iface->cac_started || iface->state == HAPD_IFACE_DFS`,
-   eliminating repeated "Failed to set beacon parameters" errors during
-   5 GHz DFS CAC while still allowing post-CAC initial beacon setup.
-4. Include `rsn_override_pairwise` and `rsn_override_pairwise_2` (e.g.
-   `GCMP-256` under `sae-compat`) in `params->pairwise_ciphers` passed
-   to `NL80211_CMD_START_AP`, matching `params->key_mgmt_suites`.
+The link BSSID is already restored after if_add. Prefer the configured MLD
+address, and never remove an entire shared netdev when one link stops.
+Do not issue beacon updates while CAC is active. Restore the complete
+cipher set for RSNE Override and RSNE Override 2 at START_AP.
 
 --- a/src/ap/hostapd.c
 +++ b/src/ap/hostapd.c
-@@ -555,7 +555,11 @@ void hostapd_free_hapd_data(struct hosta
+@@ -1686,7 +1686,11 @@
  	/* For single drv, first bss would have interface_added flag set.
  	 * Don't remove interface now. Driver deinit part will take care
  	 */
@@ -33,7 +20,7 @@ Subject: [PATCH] AP MLD: fix non-first BSS BSSID/teardown, DFS CAC beacon errors
  		hapd->interface_added = 0;
  		if (hostapd_if_remove(hapd, WPA_IF_AP_BSS, hapd->conf->iface)) {
  			wpa_printf(MSG_WARNING,
-@@ -573,13 +577,15 @@ void hostapd_free_hapd_data(struct hosta
+@@ -1704,13 +1708,15 @@
  	}
  
  #ifdef CONFIG_IEEE80211BE
@@ -54,37 +41,21 @@ Subject: [PATCH] AP MLD: fix non-first BSS BSSID/teardown, DFS CAC beacon errors
  #endif /* CONFIG_IEEE80211BE */
  
  	wpabuf_free(hapd->time_adv);
-@@ -1518,16 +1524,25 @@ int hostapd_setup_bss(struct hostapd_dat
- 			return -1;
- 		}
- 
-+#ifdef CONFIG_IEEE80211BE
-+		if (!addr && (!hapd->conf->mld_ap ||
-+			      is_zero_ether_addr(conf->bssid)))
-+			os_memcpy(hapd->own_addr, if_addr, ETH_ALEN);
-+#else /* CONFIG_IEEE80211BE */
- 		if (!addr)
- 			os_memcpy(hapd->own_addr, if_addr, ETH_ALEN);
-+#endif /* CONFIG_IEEE80211BE */
- 
- #ifdef CONFIG_IEEE80211BE
- 		if (hapd->conf->mld_ap) {
+@@ -2803,7 +2809,10 @@
  			wpa_printf(MSG_DEBUG,
  				   "Setup of first link (%d) BSS of MLD %s",
  				   hapd->mld_link_id, hapd->conf->iface);
--			os_memcpy(hapd->mld->mld_addr, hapd->own_addr,
--				  ETH_ALEN);
+-			os_memcpy(hapd->mld->mld_addr, if_addr, ETH_ALEN);
 +			os_memcpy(hapd->mld->mld_addr,
-+				  !is_zero_ether_addr(conf->mld_addr) ?
-+				  conf->mld_addr : if_addr,
-+				  ETH_ALEN);
++				  is_zero_ether_addr(conf->mld_addr) ?
++				  if_addr : conf->mld_addr, ETH_ALEN);
 +			hapd->interface_added = 0;
- 		}
- #endif /* CONFIG_IEEE80211BE */
- 	}
+ 			if (!is_zero_ether_addr(conf->bssid))
+ 				os_memcpy(hapd->own_addr, conf->bssid,
+ 					  ETH_ALEN);
 --- a/src/ap/beacon.c
 +++ b/src/ap/beacon.c
-@@ -2650,6 +2650,9 @@ int ieee802_11_build_ap_params(struct ho
+@@ -2801,6 +2801,9 @@
  		params->pairwise_ciphers = hapd->conf->rsn_pairwise;
  	else if (hapd->conf->wpa & WPA_PROTO_WPA)
  		params->pairwise_ciphers = hapd->conf->wpa_pairwise;
@@ -94,22 +65,19 @@ Subject: [PATCH] AP MLD: fix non-first BSS BSSID/teardown, DFS CAC beacon errors
  	params->group_cipher = hapd->conf->wpa_group;
  	params->key_mgmt_suites = hapd->conf->wpa_key_mgmt |
  		hapd->conf->rsn_override_key_mgmt |
-@@ -2775,6 +2778,12 @@ static int __ieee802_11_set_beacon(struc
- 		return -1;
+@@ -2970,6 +2973,9 @@
+ 		return 0;
  	}
- 
-+	if (iface->cac_started) {
-+		wpa_printf(MSG_DEBUG,
-+			   "Cannot set beacons during DFS CAC period");
-+		return 0;
-+	}
+ #endif /* CONFIG_IEEE80211BE */
 +
++	if (iface->cac_started)
++		return 0;
+ 
  	if (hapd->csa_in_progress) {
  		wpa_printf(MSG_ERROR, "Cannot set beacons during CSA period");
- 		return -1;
 --- a/src/ap/bss_load.c
 +++ b/src/ap/bss_load.c
-@@ -49,6 +49,14 @@ static void update_channel_utilization(v
+@@ -49,6 +49,14 @@
  	if (!(hapd->beacon_set_done && hapd->started))
  		return;
  

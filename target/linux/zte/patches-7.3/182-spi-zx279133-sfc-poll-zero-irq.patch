@@ -1,0 +1,154 @@
+From: FerroOS <dev@ferroos.local>
+Subject: [PATCH] spi: zx279133-sfc: poll PIO operations without per-op IRQs
+
+The ZX279133 SPI-NAND flash controller transfers every command synchronously
+through its 64-byte PIO FIFO (sub-microsecond to tens of microseconds per
+operation at 100 MHz quad SPI). Enabling ZX_SFC_IRQ_ALL, waiting on a
+completion, and calling synchronize_irq() on every single op generates
+hundreds of thousands of unnecessary SPI and hrtimer interrupts.
+
+Keep ZX_SFC_IRQ_ENABLE masked at 0 during zx_sfc_exec_op(), poll
+ZX_SFC_CTRL_START via a short atomic spin (50 us) with cond_resched() and
+readl_poll_timeout() fallback so long ops never softlockup, preserve all
+ZX_SFC_IRQ_STATUS / ZX_SFC_STATUS_ERROR checks, and skip synchronize_irq()
+in zx_sfc_stop() when IRQs were not enabled.
+
+diff --git a/drivers/spi/spi-zx279133-sfc.c b/drivers/spi/spi-zx279133-sfc.c
+--- a/drivers/spi/spi-zx279133-sfc.c
++++ b/drivers/spi/spi-zx279133-sfc.c
+@@ -19,6 +19,7 @@
+ #include <linux/platform_device.h>
+ #include <linux/regmap.h>
+ #include <linux/reset.h>
++#include <linux/sched.h>
+ #include <linux/spi/spi.h>
+ #include <linux/spi/spi-mem.h>
+ #include <linux/string.h>
+@@ -62,6 +63,7 @@ struct zx279133_sfc {
+ 	u32 chipselect_offset;
+ 	u32 chipselect_mask;
+ 	int irq;
++	bool irq_enabled;
+ 	struct completion done;
+ 	struct mutex lock; /* Serialize commands and the shared FIFO. */
+ 	u32 irq_status;
+@@ -78,15 +80,32 @@ static inline void zx_sfc_write(struct zx279133_sfc *s
+ 	writel(value, sfc->base + reg);
+ }
+ 
+-static int zx_sfc_wait_idle(struct zx279133_sfc *sfc)
++static int zx_sfc_wait_idle_timeout(struct zx279133_sfc *sfc,
++				    unsigned int timeout_us)
+ {
+ 	u32 value;
++	int ret;
+ 
++	/* Short spin covers fast PIO commands without arming an hrtimer. */
++	ret = readl_poll_timeout_atomic(sfc->base + ZX_SFC_CTRL, value,
++					!(value & ZX_SFC_CTRL_START), 0, 50);
++	if (!ret)
++		return 0;
++
++	if (timeout_us <= 50)
++		return -ETIMEDOUT;
++
++	cond_resched();
+ 	return readl_poll_timeout(sfc->base + ZX_SFC_CTRL, value,
+-				  !(value & ZX_SFC_CTRL_START), 1,
+-				  ZX_SFC_TIMEOUT_US);
++				  !(value & ZX_SFC_CTRL_START), 10,
++				  timeout_us - 50);
+ }
+ 
++static int zx_sfc_wait_idle(struct zx279133_sfc *sfc)
++{
++	return zx_sfc_wait_idle_timeout(sfc, ZX_SFC_TIMEOUT_US);
++}
++
+ static void zx_sfc_collect_irq_status(struct zx279133_sfc *sfc)
+ {
+ 	u32 status = zx_sfc_read(sfc, ZX_SFC_IRQ_STATUS);
+@@ -104,7 +123,10 @@ static int zx_sfc_stop(struct zx279133_sfc *sfc)
+ 
+ 	/* Quiesce the handler before touching the shared IRQ cause accumulator. */
+ 	zx_sfc_write(sfc, ZX_SFC_IRQ_ENABLE, 0);
+-	synchronize_irq(sfc->irq);
++	if (sfc->irq_enabled) {
++		synchronize_irq(sfc->irq);
++		sfc->irq_enabled = false;
++	}
+ 	zx_sfc_collect_irq_status(sfc);
+ 	zx_sfc_write(sfc, ZX_SFC_TRIGGER, 0);
+ 	zx_sfc_collect_irq_status(sfc);
+@@ -160,10 +182,18 @@ static int zx_sfc_wait_fifo(struct zx279133_sfc *sfc, 
+ 	u32 value;
+ 	int ret;
+ 
+-	ret = readl_poll_timeout(sfc->base + ZX_SFC_FIFO_STATUS, value,
+-				 (value & mask) ||
+-				 (zx_sfc_read(sfc, ZX_SFC_STATUS) &
+-				  ZX_SFC_STATUS_ERROR), 1, ZX_SFC_TIMEOUT_US);
++	ret = readl_poll_timeout_atomic(sfc->base + ZX_SFC_FIFO_STATUS, value,
++					(value & mask) ||
++					(zx_sfc_read(sfc, ZX_SFC_STATUS) &
++					 ZX_SFC_STATUS_ERROR), 0, 50);
++	if (ret) {
++		cond_resched();
++		ret = readl_poll_timeout(sfc->base + ZX_SFC_FIFO_STATUS, value,
++					 (value & mask) ||
++					 (zx_sfc_read(sfc, ZX_SFC_STATUS) &
++					  ZX_SFC_STATUS_ERROR), 10,
++					 ZX_SFC_TIMEOUT_US - 50);
++	}
+ 	if (ret)
+ 		return ret;
+ 
+@@ -312,7 +342,6 @@ static int zx_sfc_exec_op(struct spi_mem *mem, const s
+ 	else if (op->data.dir == SPI_MEM_DATA_OUT)
+ 		mode |= ZX_SFC_MODE_DATA_OUT;
+ 
+-	reinit_completion(&sfc->done);
+ 	sfc->irq_status = 0;
+ 	zx_sfc_write(sfc, ZX_SFC_TRIGGER, 1);
+ 	zx_sfc_write(sfc, ZX_SFC_COMMAND, op->cmd.opcode);
+@@ -322,7 +351,7 @@ static int zx_sfc_exec_op(struct spi_mem *mem, const s
+ 	zx_sfc_write(sfc, ZX_SFC_ADDRESS, op->addr.val);
+ 	zx_sfc_write(sfc, ZX_SFC_LENGTH, data_len ? data_len - 1 : 0);
+ 	zx_sfc_write(sfc, ZX_SFC_IRQ_STATUS, 0xff);
+-	zx_sfc_write(sfc, ZX_SFC_IRQ_ENABLE, ZX_SFC_IRQ_ALL);
++	zx_sfc_write(sfc, ZX_SFC_IRQ_ENABLE, 0);
+ 	zx_sfc_write(sfc, ZX_SFC_CTRL, ZX_SFC_CTRL_START);
+ 
+ 	if (op->data.dir == SPI_MEM_DATA_OUT && data_len)
+@@ -332,11 +361,9 @@ static int zx_sfc_exec_op(struct spi_mem *mem, const s
+ 	if (ret)
+ 		goto stop;
+ 
+-	if (!wait_for_completion_timeout(&sfc->done,
+-					 msecs_to_jiffies(ZX_SFC_DONE_TIMEOUT_MS))) {
+-		ret = -ETIMEDOUT;
++	ret = zx_sfc_wait_idle_timeout(sfc, ZX_SFC_DONE_TIMEOUT_MS * 1000);
++	if (ret)
+ 		goto stop;
+-	}
+ 
+ stop:
+ 	stop_ret = zx_sfc_stop(sfc);
+@@ -518,6 +545,8 @@ static int zx_sfc_probe(struct platform_device *pdev)
+ 				     "clock rate %lu exceeds requested %u Hz\n",
+ 				     actual_rate, max_freq);
+ 
++	zx_sfc_write(sfc, ZX_SFC_IRQ_ENABLE, 0);
++	zx_sfc_write(sfc, ZX_SFC_IRQ_STATUS, 0xff);
+ 	irq = platform_get_irq(pdev, 0);
+ 	if (irq < 0)
+ 		return irq;
+@@ -540,7 +569,7 @@ static int zx_sfc_probe(struct platform_device *pdev)
+ 		return dev_err_probe(dev, ret,
+ 				     "failed to register controller\n");
+ 
+-	dev_info(dev, "SPI flash controller at %lu Hz (PIO)\n",
++	dev_info(dev, "SPI flash controller at %lu Hz (PIO poll)\n",
+ 		 clk_get_rate(sfc->clk));
+ 	return 0;
+ }

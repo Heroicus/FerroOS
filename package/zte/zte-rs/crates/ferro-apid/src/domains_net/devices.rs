@@ -276,7 +276,7 @@ pub(super) fn detect_kernel_device_type(sysroot: Option<&Path>, dname: &str) -> 
     ("netdev", String::new(), None)
 }
 
-pub(super) fn resolve_mgmt_bridge_info(doc: &crate::wan_mode::UciDocument) -> (String, Option<String>) {
+pub(crate) fn resolve_mgmt_bridge_info(doc: &crate::wan_mode::UciDocument) -> (String, Option<String>) {
     let raw = doc
         .sections
         .iter()
@@ -717,7 +717,7 @@ fn collect_mgmt_path_devices(
     deps
 }
 
-pub(super) fn is_wired_lan_port(
+pub(crate) fn is_wired_lan_port(
     doc: &crate::wan_mode::UciDocument,
     sysroot: Option<&Path>,
     mgmt_br: &str,
@@ -916,7 +916,7 @@ static NET_OP_SERIAL_LOCK: Mutex<()> = Mutex::new(());
 /// Serialize intra-process network UCI read-modify-write sequences strictly ABOVE `infra::tx::lock_tx`
 /// (`NET_OP_SERIAL_LOCK -> TX_MUTEX -> FERRO_NET_TX_LOCK`) so callers never deadlock on re-entrant
 /// `FERRO_NET_TX_LOCK` acquisition.
-pub(super) fn lock_net_op() -> MutexGuard<'static, ()> {
+pub(crate) fn lock_net_op() -> MutexGuard<'static, ()> {
     NET_OP_SERIAL_LOCK.lock().unwrap_or_else(|e| e.into_inner())
 }
 

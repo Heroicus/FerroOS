@@ -1,0 +1,16 @@
+Subject: [PATCH] mt7996: report untried frames to the doze guard
+
+--- a/mt7996/mac.c
++++ b/mt7996/mac.c
+@@ -1789,8 +1789,10 @@
+ 				if (!count)
+ 					atomic_inc(&link->free_no_try);
+ 				if (ver == 7 && stat == 3 && !count &&
+-				    FIELD_GET(GENMASK(4, 0), info) == 0x10)
++				    FIELD_GET(GENMASK(4, 0), info) == 0x10) {
+ 					atomic_inc(&link->free_v7_s3_r16_zero);
++					mt7996_zte_woe_ps_loss(dev, link);
++				}
+ 			}
+ 			tx_retries = count ? count - 1 : 0;
+ 			tx_failed = tx_retries +

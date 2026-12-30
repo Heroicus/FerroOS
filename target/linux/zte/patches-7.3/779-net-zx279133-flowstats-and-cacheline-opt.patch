@@ -1,0 +1,365 @@
+From: FerroOS Kernel Team <dev@ferroos.local>
+Subject: [PATCH] net: zx279133: flowstats dedup, cropped age sweep, cacheline alignment, and barrier opt
+
+Eliminate NPU flowtable stats fan-out, SMMU0 over-sweeping, SMP cacheline
+false sharing, and redundant ARM64 MMIO write barriers on ZX279133:
+
+1. Fix sw_member (xfrm/wg/tun) poisoning flowtable clients_aggregate_stats:
+   in zx279133_flow_block_cb(), return 0 with aggregate_stats_supported=true
+   for FLOW_CLS_STATS_AGGREGATE on flowtable sw_member callbacks while still
+   returning -EOPNOTSUPP for FLOW_CLS_REPLACE/DESTROY/STATS.
+2. Eliminate 7-8x block_cb stats fan-out per flowtable: track per-(fblock,
+   offload) primary non-sw_member callback via block->is_primary (promoting
+   the next remaining non-sw_member callback atomically on unbind). Skip
+   secondary callbacks on FLOW_CLS_STATS_AGGREGATE (return 0 with
+   aggregate_stats_supported=true) and FLOW_CLS_STATS (return -EOPNOTSUPP so
+   primary -ENOENT/-EIO errors propagate cleanly without lock/MMIO work),
+   leaving FLOW_CLS_REPLACE and FLOW_CLS_DESTROY untouched.
+3. Crop zx279133_flow_stats() Bank0 age sweep via find_last_bit(age_used,
+   age_depth): skip sweep when 0 entries are active, else pass last + 1 so
+   zx279133_fast_age_sweep_bank0() sweeps only DIV_ROUND_UP(last + 1, 128)
+   rows instead of all 1024 rows. Raise ZX279133_AGE_SWEEP_MIN_MS to 2000ms
+   (keeping ZX279133_XMAC_STATS_INTERVAL at 2 * HZ for smooth Ethernet WAN
+   autorate telemetry).
+4. Eliminate dual Cortex-A53 cacheline false sharing by isolating prod and
+   cons in struct zte_woe_spsc_pa_ring and aligning struct zx279133_tx_ring
+   and struct zx279133_rx_stats with ____cacheline_aligned_in_smp.
+5. Remove redundant ARM64 __iowmb() inside writel() immediately following
+   explicit dma_wmb() / wmb() on IDM and WOE hotpaths (preserving DSB ST
+   wmb() where required by hardware errata).
+
+Signed-off-by: FerroOS Kernel Team <dev@ferroos.local>
+---
+--- a/include/linux/zte_woe.h
++++ b/include/linux/zte_woe.h
+@@ -378,8 +378,8 @@
+ struct zte_woe_spsc_pa_ring {
+ 	u32 *entries;
+ 	u32 mask;
+-	u32 prod;
+-	u32 cons;
++	u32 prod ____cacheline_aligned_in_smp;
++	u32 cons ____cacheline_aligned_in_smp;
+ };
+ 
+ static inline bool zte_woe_spsc_pa_push(struct zte_woe_spsc_pa_ring *r, u32 pa)
+--- a/drivers/net/ethernet/zte/zx279133.h
++++ b/drivers/net/ethernet/zte/zx279133.h
+@@ -5,6 +5,7 @@
+ 
+ #include <linux/zte_nppt_offload.h>
+ #include <linux/etherdevice.h>
++#include <linux/cache.h>
+ #include <linux/clk.h>
+ #include <linux/dma-mapping.h>
+ #include <linux/hashtable.h>
+@@ -1013,7 +1014,7 @@
+ 	u16 notify_pending;
+ 	u64 submitted;
+ 	u64 completed;
+-};
++} ____cacheline_aligned_in_smp;
+ 
+ struct zx279133_rx_page_entry {
+ 	union {
+@@ -1085,7 +1086,7 @@
+ 	u64_stats_t rx_tun_fakeip_hits;
+ 	u64_stats_t rx_tun_cn_acl_bypasses;
+ 	u64_stats_t rx_tun_direct_ht_hits;
+-};
++} ____cacheline_aligned_in_smp;
+ 
+ #define ZX279133_DIRECT_BUCKETS		1024U
+ #define ZX279133_DIRECT_WAYS		4U
+--- a/drivers/net/ethernet/zte/zx279133-offload.c
++++ b/drivers/net/ethernet/zte/zx279133-offload.c
+@@ -619,7 +619,7 @@
+ 	struct flow_block *fblock;
+ 	bool flowtable;
+ 	/* Tunnel netdev bound only so it can be a software flowtable member. */
+-	bool sw_member;
++	bool sw_member, is_primary;
+ };
+ 
+ /*
+@@ -3687,6 +3687,8 @@
+ 	}
+ 	mutex_unlock(&offload->lock);
+ }
++
++#define ZX279133_AGE_SWEEP_MIN_MS	2000U
+ 
+ static int zx279133_flow_stats(struct zx279133_flow_offload *offload,
+ 			       struct flow_cls_offload *f)
+@@ -3722,23 +3724,29 @@
+ 
+ 			if (!offload->age_sweep_valid ||
+ 			    time_after_eq(now, offload->age_sweep_jiffies +
+-					       msecs_to_jiffies(500))) {
+-				u32 next_gen = offload->age_sweep_gen + 1U;
++					       msecs_to_jiffies(ZX279133_AGE_SWEEP_MIN_MS))) {
++				unsigned long last = find_last_bit(offload->age_used,
++								   offload->age_depth);
+ 
+-				if (!next_gen)
+-					next_gen = 1U;
+-				ret = zte_nppt_age_sweep_bank0(offload->np,
+-							       offload->age_last_gen,
+-							       offload->age_depth,
+-							       next_gen);
+-				if (ret) {
+-					NL_SET_ERR_MSG_MOD(f->common.extack,
+-							   "NPPT Bank0 age sweep failed");
+-					goto out_unlock;
++				if (last < offload->age_depth) {
++					u32 next_gen = offload->age_sweep_gen + 1U;
++					u32 sweep_depth = (u32)last + 1U;
++
++					if (!next_gen)
++						next_gen = 1U;
++					ret = zte_nppt_age_sweep_bank0(offload->np,
++								       offload->age_last_gen,
++								       sweep_depth,
++								       next_gen);
++					if (ret) {
++						NL_SET_ERR_MSG_MOD(f->common.extack,
++								   "NPPT Bank0 age sweep failed");
++						goto out_unlock;
++					}
++					offload->age_sweep_gen = next_gen;
++					offload->age_sweep_jiffies = now;
++					offload->age_sweep_valid = true;
+ 				}
+-				offload->age_sweep_gen = next_gen;
+-				offload->age_sweep_jiffies = now;
+-				offload->age_sweep_valid = true;
+ 			}
+ 			gen = READ_ONCE(offload->age_last_gen[entry->age]);
+ 			if (gen != entry->age_seen) {
+@@ -3823,13 +3831,25 @@
+ 	struct flow_cls_offload *f = type_data;
+ 	int ret;
+ 
+-	/* Software-only member: refuse without a message, see tunnel_sw_members. */
+-	if (type != TC_SETUP_CLSFLOWER || block->sw_member)
++	if (type != TC_SETUP_CLSFLOWER)
+ 		return -EOPNOTSUPP;
++	if (block->sw_member) {
++		/* Software-only member holds no HW rules; never poison aggregate stats. */
++		if (f->command == FLOW_CLS_STATS_AGGREGATE && block->flowtable) {
++			f->aggregate_stats_supported = true;
++			return 0;
++		}
++		return -EOPNOTSUPP;
++	}
+ 	if (f->command == FLOW_CLS_STATS_AGGREGATE) {
+ 		if (!block->flowtable)
+ 			return -EOPNOTSUPP;
+ 		f->aggregate_stats_supported = true;
++		if (!READ_ONCE(block->is_primary))
++			return 0;
++	} else if (f->command == FLOW_CLS_STATS &&
++		   !READ_ONCE(block->is_primary)) {
++		return -EOPNOTSUPP;
+ 	}
+ 	ret = zte_nppt_begin(block->offload->np);
+ 	if (ret)
+@@ -3913,8 +3933,33 @@
+ 
+ 		/* A software-only member holds no hardware entries. */
+ 		if (block->fblock == fblock && !block->sw_member)
++			return true;
++	}
++	return false;
++}
++
++/* Keep one primary non-sw_member callback per (flow_block, offload). */
++static bool
++zx279133_flow_block_ensure_primary(struct zx279133_flow_offload *offload,
++				   const struct flow_block *fblock)
++{
++	struct flow_block_cb *block_cb;
++	struct zx279133_flow_block *first = NULL;
++
++	list_for_each_entry(block_cb, &offload->block_cb_list, driver_list) {
++		struct zx279133_flow_block *block = block_cb->cb_priv;
++
++		if (block->fblock != fblock || block->sw_member)
++			continue;
++		if (block->is_primary)
+ 			return true;
++		if (!first)
++			first = block;
+ 	}
++	if (first) {
++		WRITE_ONCE(first->is_primary, true);
++		return true;
++	}
+ 	return false;
+ }
+ 
+@@ -3976,16 +4021,19 @@
+ 		}
+ 		kref_get(&offload->ref);
+ 		flow_block_cb_incref(block_cb);
+-		flow_block_cb_add(block_cb, f);
+-		mutex_lock(&offload->lock);
++		mutex_lock(&offload->lock);
++		if (!sw_member && !zx279133_flow_block_bound(offload, f->block))
++			WRITE_ONCE(block->is_primary, true);
+ 		list_add_tail(&block_cb->driver_list, &offload->block_cb_list);
+ 		mutex_unlock(&offload->lock);
++		flow_block_cb_add(block_cb, f);
+ 		return 0;
+ 	case FLOW_BLOCK_UNBIND:
+ 		block_cb = flow_block_cb_lookup(f->block, cb, ndev);
+ 		if (!block_cb)
+ 			return -ENOENT;
+ 		if (!flow_block_cb_decref(block_cb)) {
++			struct zx279133_flow_block *ublock = block_cb->cb_priv;
+ 			bool still_bound;
+ 
+ 			if (indr_cleanup)
+@@ -3993,9 +4041,10 @@
+ 			else
+ 				flow_block_cb_remove(block_cb, f);
+ 			mutex_lock(&offload->lock);
++			WRITE_ONCE(ublock->is_primary, false);
+ 			list_del(&block_cb->driver_list);
+-			still_bound = zx279133_flow_block_bound(offload,
+-								f->block);
++			still_bound = zx279133_flow_block_ensure_primary(offload,
++									 f->block);
+ 			mutex_unlock(&offload->lock);
+ 			if (!still_bound)
+ 				zx279133_flow_entries_clear_block(offload,
+--- a/drivers/net/ethernet/zte/zx279133-idm.c
++++ b/drivers/net/ethernet/zte/zx279133-idm.c
+@@ -324,7 +324,7 @@
+ 	count = eth->rx_refill_pending;
+ 	if (count) {
+ 		dma_wmb();
+-		writel(count, eth->base + ZX279133_IDM_BASE + ZX279133_IDM_BP_REFILL);
++		writel_relaxed(count, eth->base + ZX279133_IDM_BASE + ZX279133_IDM_BP_REFILL);
+ 		eth->rx_refill_pending = 0;
+ 	}
+ 	spin_unlock_bh(&eth->rx_buffer_lock);
+@@ -2376,7 +2376,7 @@
+ 			smp_wmb();
+ 		}
+ 		dma_wmb();
+-		writel(rx_work | (queue << 12), idm + ZX279133_IDM_RX_RELEASE);
++		writel_relaxed(rx_work | (queue << 12), idm + ZX279133_IDM_RX_RELEASE);
+ 		if (queue == 11U)
+ 			atomic64_add(rx_work, &eth->idm_q11_done);
+ 		u64_stats_add(&stats->rx_release_published, rx_work);
+@@ -3210,9 +3210,9 @@
+ 		return;
+ 	/* Vendor idm_cpu_nb_tx_update() requires DSB ST before publication. */
+ 	wmb();
+-	writel(count << ZX279133_IDM_TX_DOORBELL_COUNT_SHIFT,
+-	       eth->base + ZX279133_IDM_BASE +
+-	       zx279133_idm_tx_doorbell_reg(ZX279133_IDM_CPU_TX_FIRST + queue));
++	writel_relaxed(count << ZX279133_IDM_TX_DOORBELL_COUNT_SHIFT,
++		       eth->base + ZX279133_IDM_BASE +
++		       zx279133_idm_tx_doorbell_reg(ZX279133_IDM_CPU_TX_FIRST + queue));
+ 	tx->notify_pending = 0;
+ 	tx->submitted += count;
+ 	eth->tx_doorbell_writes++;
+@@ -3823,8 +3823,8 @@
+ 	eth->omci_tx_packets++;
+ 
+ 	wmb();
+-	writel(1U << ZX279133_IDM_TX_DOORBELL_COUNT_SHIFT,
+-	       idm + zx279133_idm_tx_doorbell_reg(0));
++	writel_relaxed(1U << ZX279133_IDM_TX_DOORBELL_COUNT_SHIFT,
++		       idm + zx279133_idm_tx_doorbell_reg(0));
+ 	spin_unlock_bh(&eth->tx_lock);
+ 	return 0;
+ }
+@@ -4068,8 +4068,8 @@
+ 	eth->omci_tx_packets++;
+ 
+ 	wmb();
+-	writel(1U << ZX279133_IDM_TX_DOORBELL_COUNT_SHIFT,
+-	       idm + zx279133_idm_tx_doorbell_reg(0));
++	writel_relaxed(1U << ZX279133_IDM_TX_DOORBELL_COUNT_SHIFT,
++		       idm + zx279133_idm_tx_doorbell_reg(0));
+ 	spin_unlock_bh(&eth->tx_lock);
+ 	return 0;
+ }
+--- a/drivers/net/ethernet/zte/zx279133-woe.c
++++ b/drivers/net/ethernet/zte/zx279133-woe.c
+@@ -2356,7 +2356,7 @@
+ 				&hw_rd, &bp_dirty, &freed, &redrained);
+ 
+ 		if (freed) {
+-			dma_wmb();
++			/* writel() below already emits __iowmb(). */
+ 			if (bp_dirty && idm)
+ 				writel(p->buf_ring_wr,
+ 				       idm + ZX133_IDM_WOE_BP_WR_PTR(band));
+@@ -2411,7 +2411,7 @@
+ 			atomic64_inc(&p->cpu_dmad_busy);
+ 			ret = -EBUSY;
+ 		} else {
+-			dma_wmb();
++			/* zte_woe_writel() already emits __iowmb(). */
+ 			zte_woe_writel(p, ZX132_WOE_TX_CPU_DMAD_WR,
+ 				       p->cpu_dmad_ready_wr);
+ 		}
+@@ -2419,8 +2419,8 @@
+ 		u32 band = zte_woe_133_band(woe_id);
+ 
+ 		dma_wmb();
+-		writel(p->cpu_dmad_ready_wr,
+-		       w->base + ZX133_WOE_TX_CPU_DMAD_WR(band));
++		writel_relaxed(p->cpu_dmad_ready_wr,
++			       w->base + ZX133_WOE_TX_CPU_DMAD_WR(band));
+ 	}
+ 	spin_unlock_irqrestore(&p->tx_lock, flags);
+ 	return ret;
+@@ -3357,8 +3357,8 @@
+ 			if (likely(raw_wrp < ZTE_WOE_TKPLA_DEPTH)) {
+ 				w->tkpla_rdp = raw_wrp;
+ 				dma_wmb();
+-				writel(raw_wrp, w->base + ZX133_WOE_TKPLA_WRP_UPD);
+-				writel(raw_wrp, w->base + ZX133_WOE_TKPLA_RDP);
++				writel_relaxed(raw_wrp, w->base + ZX133_WOE_TKPLA_WRP_UPD);
++				writel_relaxed(raw_wrp, w->base + ZX133_WOE_TKPLA_RDP);
+ 			}
+ 		}
+ 		spin_unlock_irqrestore(&w->tkpla_lock, tflags);
+--- a/drivers/net/ethernet/zte/zx279133-qca-woe.c
++++ b/drivers/net/ethernet/zte/zx279133-qca-woe.c
+@@ -732,7 +732,7 @@
+ 	       eth->base + 0x280440);
+ 	writel(lower_32_bits(lease->free.dma), eth->base + 0x28044c);
+ 	dma_wmb();
+-	writel(ZTE_NPPT_WOE_ENTRIES - 1, eth->base + WOE_FREE_WRITE);
++	writel_relaxed(ZTE_NPPT_WOE_ENTRIES - 1, eth->base + WOE_FREE_WRITE);
+ 	readl(eth->base + 0x2044b8);
+ 
+ 	lease->free_write = ZTE_NPPT_WOE_ENTRIES - 1;
+@@ -924,9 +924,9 @@
+ 		lease->payload_in_free[i] = true;
+ 	}
+ 	dma_wmb();
+-	writel(0, eth->base + WOE_TCL_HEAD);
+-	writel(0, eth->base + WOE_TCL_TAIL);
+-	writel(ZTE_NPPT_WOE_ENTRIES - 1, eth->base + WOE_FREE_WRITE);
++	writel_relaxed(0, eth->base + WOE_TCL_HEAD);
++	writel_relaxed(0, eth->base + WOE_TCL_TAIL);
++	writel_relaxed(ZTE_NPPT_WOE_ENTRIES - 1, eth->base + WOE_FREE_WRITE);
+ 	readl(eth->base + 0x2044b8);
+ 	lease->free_write = ZTE_NPPT_WOE_ENTRIES - 1;
+ 	lease->free_read = 0;
+@@ -1085,7 +1085,7 @@
+ 		lease->free_slots[next] = indices[i];
+ 	}
+ 	dma_wmb();
+-	writel(next, eth->base + WOE_FREE_WRITE);
++	writel_relaxed(next, eth->base + WOE_FREE_WRITE);
+ 	lease->free_write = next;
+ 	WRITE_ONCE(lease->tx_reclaimed, lease->tx_reclaimed + count);
+ 	goto unlock;

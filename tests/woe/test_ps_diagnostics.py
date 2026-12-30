@@ -218,7 +218,9 @@ struct mutex { int busy; };
 #define MT7996_ZTE_WOE_WTBL_MAX 1024
 #define DECLARE_BITMAP(name,n) bool name[n]
 #define READ_ONCE(v) (*(volatile __typeof__(v) *)&(v))
+#define atomic_read(p) (*(p))
 #define ARRAY_SIZE(a) (sizeof(a)/sizeof((a)[0]))
+struct mt7996_dev { struct { int ps_hold_on, ps_hold_wake, ps_hold_timeout; } mt76; };
 @TYPES@
 struct mt7996_zte_woe_ctx { struct mt7996_woe_ps ps; };
 static int scnprintf(char *dst, size_t size, const char *fmt, ...) {
@@ -235,16 +237,24 @@ static unsigned report(struct mt7996_zte_woe_ctx *ctx, char *buf, unsigned PAGE_
     return n;
 }
 int main(void) {
+    struct mt7996_dev dev = { .mt76 = { .ps_hold_on = 21, .ps_hold_wake = 20, .ps_hold_timeout = 1 } };
     struct mt7996_zte_woe_ctx ctx = { .ps = {
-        .rx=1,.mcu=2,.updates=3,.stale=4,.errors=5,.capped=6,.clears=7,.deferred=8,
-        .peak=9,.forced=10,.expired=11,.queue_us=12,.apply_us=13,.nodev=14,.reaped=15
+        .dev = &dev,
+        .mcu=2,.updates=3,.stale=4,.errors=5,.capped=6,.clears=7,.deferred=8,
+        .peak=9,.forced=10,.expired=11,.queue_us=12,.apply_us=13,.nodev=14,.reaped=15,
+        .doze_active=1,.doze_enter=16,.doze_wake=17,.doze_expire=18,
+        .doze_fuse_pending=19,.doze_fuse_r16=20,.doze_cooldown_skip=21,
+        .doze_busy_skip=22,.doze_pending_peak=1234
     }};
     char bytes[8193];
     unsigned n = report(&ctx, bytes, 8192);
     assert(n == strlen(bytes));
-    assert(!strcmp(bytes, "ps_gate: rx=1 mcu=2 updates=3 stale=4 errors=5\n"
+    assert(!strcmp(bytes, "ps_gate: mcu=2 updates=3 stale=4 errors=5\n"
         "ps_drain: capped=6 clears=7 deferred=8 peak=9 forced=10 expired=11\n"
-        "ps_timing: queue_max_us=12 apply_max_us=13 nodev=14 reaped=15\nps_tcf: enabled=0\n"));
+        "ps_timing: queue_max_us=12 apply_max_us=13 nodev=14 reaped=15\n"
+        "ps_hold: on=21 wake=20 timeout=1\n"
+        "tcf_doze: active=1 enter=16 wake=17 expire=18 fuse_pending=19 fuse_r16=20 cooldown_skip=21 busy_skip=22 pending_peak=1234\n"
+        "ps_tcf: enabled=0\n"));
     ctx.ps.tcf = true;
     ctx.ps.peers[0] = (struct mt7996_woe_ps_peer){
         .bound=true, .wcid=9, .tcf_cookie=UINT32_MAX, .applied=true, .wanted=false,
@@ -254,7 +264,7 @@ int main(void) {
     ctx.ps.peers[30]=ctx.ps.peers[0];
     n = report(&ctx, bytes, 8192);
     assert(n == strlen(bytes) && strstr(bytes, "ps_tcf: enabled=1\n"));
-    assert(strstr(bytes, "port=16 wcid=9 cookie=4294967295 applied=1 wanted=0 backoffs=14 idm_wait=15 dmad_wait=16\n"));
+    assert(strstr(bytes, "port=16 wcid=9 cookie=4294967295 applied=1 wanted=0 backoffs=14 idm_wait=15 dmad_wait=16 shaped=0 pace_on=0 pace_off=0 pace_failed=0 blocked=0 grace=0 grace_on=0 grace_cancel=0 grace_expire=0\n"));
     assert(strstr(bytes, "port=46 wcid=9") && !strstr(bytes, "port=17"));
     for (unsigned size=1; size<=n+1; size++) {
         char shortbuf[8193];
@@ -287,11 +297,16 @@ class Diagnostics(unittest.TestCase):
     def test_phy_counter_order(self):
         if not SNAPSHOTS:
             self.assertEqual(re.findall(r"READ_ONCE\(ctx->ps\.(\w+)\)", REPORT), [
-                "rx", "mcu", "updates", "stale", "errors", "capped", "clears", "deferred",
+                "mcu", "updates", "stale", "errors", "capped", "clears", "deferred",
                 "peak", "forced", "expired", "queue_us", "apply_us", "nodev", "reaped",
+                "doze_active", "doze_enter", "doze_wake", "doze_expire",
+                "doze_fuse_pending", "doze_fuse_r16", "doze_cooldown_skip",
+                "doze_busy_skip", "doze_pending_peak",
             ])
             self.assertEqual(re.findall(r"READ_ONCE\(p->(\w+)\)", REPORT), [
                 "bound", "wcid", "tcf_cookie", "applied", "wanted", "backoffs", "idm_waits", "dmad_waits",
+                "shaped", "pace_on", "pace_off", "pace_failed", "shape_blocked",
+                "grace", "grace_on", "grace_cancel", "grace_expire",
             ])
             return
         self.assertEqual(re.findall(r"fq->(\w+),", image(PHY, "+")),

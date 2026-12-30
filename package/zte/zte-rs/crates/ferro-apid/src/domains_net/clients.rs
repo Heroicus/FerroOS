@@ -1513,29 +1513,52 @@ pub fn handle_client_woe(
         return HttpResponse::error_json(400, "VALIDATION_ERROR", "invalid MAC address", request_id);
     };
     let norm = format_mac_str(&mac_bytes);
-    let wed_path = resolve_in_sysroot(sysroot, "/sys/kernel/debug/mt7993/wed_stats");
-    let raw = fs::read_to_string(&wed_path).ok();
-    let has_wed = raw.is_some();
+    let path = resolve_in_sysroot(sysroot, "/sys/kernel/debug/ieee80211/phy0/mt76/woe_tx");
+    let raw = fs::read_to_string(path);
+    // mt7996 emits one row per WCID, so one MLD can have multiple matching links.
+    let mut rows = Vec::new();
+    let mut hw = 0u64;
+    let mut host = 0u64;
+    if let Ok(text) = &raw {
+        for line in text.lines() {
+            let mut fields = line.split_ascii_whitespace();
+            if !fields.next().is_some_and(|m| m.eq_ignore_ascii_case(&norm)) {
+                continue;
+            }
+            let counter = |key: &str| fields.clone().find_map(|s| s.strip_prefix(key)?.parse::<u64>().ok());
+            if let (Some(h), Some(s)) = (counter("sta_hw="), counter("sta_host=")) {
+                hw = hw.saturating_add(h);
+                host = host.saturating_add(s);
+                rows.push(line);
+            }
+        }
+    }
+    let available = !rows.is_empty();
+    let reason = if raw.is_err() {
+        "mt76/woe_tx 不存在或不可读"
+    } else if !available {
+        "mt76/woe_tx 中没有该 MAC 的有效终端计数"
+    } else {
+        "mt76/woe_tx per-station counters"
+    };
     let receipt = build_read_receipt(
         board,
-        has_wed,
-        if has_wed {
-            HwProgrammed::True
-        } else {
-            HwProgrammed::Unknown
-        },
-        if has_wed {
-            "MT7993 WOE/WED telemetry probed"
-        } else {
-            "MT7993 WOE/WED debugfs counter unavailable"
-        },
+        available,
+        if hw > 0 { HwProgrammed::True } else { HwProgrammed::Unknown },
+        reason,
     );
     let mut w = JsonWriter::with_capacity(512);
     w.begin_obj();
     write_board_header(&mut w, board);
     w.kv_str("mac", &norm);
-    w.kv_bool("woe_debugfs_available", has_wed);
-    w.kv_str("raw_excerpt", raw.as_deref().unwrap_or(""));
+    w.kv_bool("woe_debugfs_available", available);
+    w.kv_str("raw_excerpt", &rows.join("\n"));
+    if available {
+        w.kv_u64("sta_hw", hw);
+        w.kv_u64("sta_host", host);
+    } else {
+        w.kv_str("reason", reason);
+    }
     w.key("receipt");
     receipt.write_json(&mut w);
     w.end_obj();
@@ -2883,6 +2906,29 @@ pub fn handle_client_action(
 mod tests {
     use super::super::shared::test_support::{make_req, resp_body, temp_dir};
     use super::*;
+
+    #[test]
+    fn client_woe_uses_only_matching_station_rows() {
+        let dir = temp_dir("client_woe");
+        let mt76 = dir.join("sys/kernel/debug/ieee80211/phy0/mt76");
+        fs::create_dir_all(&mt76).unwrap();
+        fs::write(mt76.join("woe_ps"), "device_total=999").unwrap();
+        let get = |mac| resp_body(&handle_client_woe(mac, Some(&dir), &BoardCapabilities::g100s_17n3(), "t"));
+        let missing = get("02:aa:bb:cc:dd:01");
+        assert!(missing.contains(r#""woe_debugfs_available":false"#) && missing.contains("不可读"));
+        fs::write(mt76.join("woe_tx"), "wake_suppressed=999\n\
+            02:AA:BB:CC:DD:01 wcid=3 sta_hw=11 sta_host=2\n\
+            02:aa:bb:cc:dd:02 wcid=4 sta_hw=88 sta_host=9\n\
+            02:aa:bb:cc:dd:01 wcid=5 sta_hw=1 sta_host=3\n").unwrap();
+        let first = get("02:aa:bb:cc:dd:01");
+        assert!(first.contains(r#""sta_hw":12"#) && first.contains(r#""sta_host":5"#));
+        assert!(!first.contains("wcid=4") && !first.contains("999"));
+        let second = get("02:AA:BB:CC:DD:02");
+        assert!(second.contains(r#""sta_hw":88"#) && !second.contains("wcid=3"));
+        let absent = get("02:aa:bb:cc:dd:03");
+        assert!(absent.contains(r#""woe_debugfs_available":false"#) && absent.contains("没有该 MAC"));
+        fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn client_rename_static_bind_and_block_reflect_in_clients_list() {

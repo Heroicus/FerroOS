@@ -1248,7 +1248,7 @@ fn apply_enabled_policy_once(
     let strict_mask = resolve_strict_mask_uci(Some(wan), params.is_smart);
     let mut dl_use_plcr = wan.get("dl_pipe_mode", "plcr") != "ssch";
     let ecn_ce_mark = wan.get_bool("ecn_ce_mark", true);
-    let ecn_cir_pct = wan.get_u32("ecn_cir_pct", 85).clamp(50, 100);
+    let ecn_cir_pct = wan.get_u32("ecn_cir_pct", 96).clamp(50, 100);
     let (weights, weights_ok) = parse_weights_str(wan.get_opt("wan_weights"));
     let lan_ports = collect_lan_shaper_ports(io, &wan_phys, &wreq);
     if !weights_ok {

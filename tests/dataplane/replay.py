@@ -10,11 +10,12 @@ ROOT = Path(__file__).resolve().parents[2]
 PATCHES = ROOT / 'target/linux/zte/patches-7.3'
 NET = 'drivers/net/ethernet/zte/'
 SEC = 'drivers/crypto/zte/zx279133-ipsec.c'
+SQM = 'net/netfilter/nf_flow_table_sqm.c'
 FILES = {NET + name for name in (
     'zx279133-host.c', 'zx279133-host.h', 'zx279133-offload.c',
     'zx279133-offload-api.c', 'zx279133-np.c', 'zx279133-main.c', 'zx279133.h',
     'zx279133-tables.c',
-)} | {SEC, 'include/uapi/linux/zte_npu_ctl.h', 'include/linux/zte_nppt_offload.h'}
+)} | {SEC, SQM, 'include/uapi/linux/zte_npu_ctl.h', 'include/linux/zte_nppt_offload.h'}
 
 
 def replay(work, stop=749):

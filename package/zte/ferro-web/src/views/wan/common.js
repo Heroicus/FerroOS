@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
-// FerroOS 6.1.5 Shared WAN Helpers, Validators, SFP Catalog & Wide Dial-Log Drawer
+// FerroOS 6.2.0 Shared WAN Helpers, Validators, SFP Catalog & Wide Dial-Log Drawer
 
 import {
   h, clearEl, copyText, renderAlert, renderBadge, renderButton, renderPasswordToggle,
@@ -37,6 +37,26 @@ export const mkIn = (val, ph, dis, extra = {}) => {
   return el;
 };
 
+export function resolveRouteTab(ctx, validTabs, fallback) {
+  const stRoute = ctx?.store?.getState?.()?.route;
+  const candidates = [];
+  if (stRoute?.initialTab) candidates.push(stRoute.initialTab);
+  if (stRoute?.tab) candidates.push(stRoute.tab);
+  const hashStr = String(stRoute?.hash || (typeof window !== 'undefined' ? window.location?.hash : '') || '');
+  const qIdx = hashStr.indexOf('?');
+  if (qIdx >= 0) {
+    try {
+      const t = new URLSearchParams(hashStr.slice(qIdx + 1)).get('tab');
+      if (t) candidates.push(t);
+    } catch (_) {}
+  }
+  for (const c of candidates) {
+    const norm = String(c || '').trim().toLowerCase();
+    if (validTabs.includes(norm)) return norm;
+  }
+  return fallback;
+}
+
 export const mkHead = (title, badge, right) => h(
   'div',
   { class: 'spread', style: { width: '100%' } },
@@ -59,7 +79,7 @@ export function mkSecret(has, ph, dis) {
     class: 'input mono', type: 'password',
     placeholder: has ? '已设置（留空保持不变）' : ph, disabled: dis,
   });
-  const clearChk = h('input', { type: 'checkbox', disabled: dis });
+  const clearChk = h('input', { type: 'checkbox', class: 'apple-switch', disabled: dis });
   clearChk.addEventListener('change', () => {
     if (clearChk.checked) input.value = '';
     input.disabled = dis || clearChk.checked;
@@ -243,7 +263,7 @@ export function openDialLogModal(ctx, ifaceName = '') {
       host.appendChild(renderAlert('info', all.length ? '无匹配行' : '暂无拨号记录', all.length ? '请清空筛选关键词。' : '近期尚无拨号连接事件。'));
       return;
     }
-    host.appendChild(h('pre', { class: 'code-block dial-log-pre' },
+    host.appendChild(h('pre', { class: 'code-block log-scroll dial-log-pre' },
       ...items.map((l) => h('div', { class: isErr(l) ? 't-danger' : isOk(l) ? 't-ok' : '' }, l))));
   }
 

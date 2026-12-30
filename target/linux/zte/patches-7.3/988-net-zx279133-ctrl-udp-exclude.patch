@@ -1,0 +1,53 @@
+From: FerroOS Kernel Team <dev@ferroos.local>
+Subject: [PATCH] net: zx279133: exclude control UDP ports from NPPT HW flow offload
+
+Exclude the 9 control-plane UDP ports {53, 67, 68, 123, 546, 547, 1900,
+5060, 5353} (matching both sport and dport in host byte order via
+ntohs()) from ZX279133 NPPT hardware flow offload in
+zx279133_flow_parse() so DNS/DHCP/NTP/SSDP/SIP/mDNS stay on the host
+stack while preserving UDP/3478 (STUN/WebRTC) and leaving all
+PPPoE/VLAN/GRE/NAT match keys and paths untouched.
+
+Signed-off-by: FerroOS Kernel Team <dev@ferroos.local>
+---
+--- a/drivers/net/ethernet/zte/zx279133-offload.c
++++ b/drivers/net/ethernet/zte/zx279133-offload.c
+@@ -1633,6 +1633,24 @@
+ 	return cur ? cur->ifindex : 0;
+ }
+ 
++static bool zx279133_flow_ctrl_udp_port(u16 port)
++{
++	switch (port) {
++	case 53:	/* DNS */
++	case 67:	/* DHCPv4 server */
++	case 68:	/* DHCPv4 client */
++	case 123:	/* NTP */
++	case 546:	/* DHCPv6 client */
++	case 547:	/* DHCPv6 server */
++	case 1900:	/* SSDP */
++	case 5060:	/* SIP */
++	case 5353:	/* mDNS */
++		return true;
++	default:
++		return false;
++	}
++}
++
+ static int
+ zx279133_flow_parse(struct zx279133_flow_offload *offload,
+ 		    struct net_device *bind_dev, struct flow_cls_offload *f,
+@@ -1850,6 +1868,13 @@
+ 	if (ports.mask->src != htons(0xffff) ||
+ 	    ports.mask->dst != htons(0xffff)) {
+ 		NL_SET_ERR_MSG_MOD(f->common.extack, "transport port masks must be exact");
++		return -EOPNOTSUPP;
++	}
++	if (*ip_proto == IPPROTO_UDP &&
++	    (zx279133_flow_ctrl_udp_port(ntohs(ports.key->src)) ||
++	     zx279133_flow_ctrl_udp_port(ntohs(ports.key->dst)))) {
++		NL_SET_ERR_MSG_MOD(f->common.extack,
++				   "control UDP port excluded from NPPT HW offload");
+ 		return -EOPNOTSUPP;
+ 	}
+ 	data->tuple.src_port = ports.key->src;

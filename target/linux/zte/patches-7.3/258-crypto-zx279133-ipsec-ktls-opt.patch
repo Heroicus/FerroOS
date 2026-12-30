@@ -43,8 +43,8 @@ Signed-off-by: Nattsu39 <nattsu39@outlook.com>
  #define ZX_CIPHER_AES_CTR		0x11
 @@ -261,14 +271,21 @@
  
- static unsigned int coal_pkts = 16;
- static unsigned int coal_ticks = 16;
+ static unsigned int coal_pkts = 64;
+ static unsigned int coal_ticks = 40000;
 -static unsigned int sec_spin_us = 15;
 +static unsigned int sec_spin_us = 150;
 +static bool sec_cached_arena;

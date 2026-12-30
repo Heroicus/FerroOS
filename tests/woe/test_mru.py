@@ -5,9 +5,9 @@ import tempfile
 import unittest
 
 if __package__:
-    from .test_ps_sync import MT76, compile_run, function, prepare
+    from .mt76_source import MT76, compile_run, function, prepare
 else:
-    from test_ps_sync import MT76, compile_run, function, prepare
+    from mt76_source import MT76, compile_run, function, prepare
 
 
 PRE = r"""
@@ -42,7 +42,7 @@ enum { MT_BAND1 = 1, NL80211_BAND_5GHZ = 1, MT76_STATE_RUNNING = 0,
        MT76_MCU_RESET = 1, MT_MCU_CMD_WDT_MASK = 0xc0000000u };
 struct channel { int band; };
 struct cfg80211_chan_def { struct channel *chan; };
-struct mt76_phy { int band_idx, state; struct cfg80211_chan_def chandef; };
+struct mt76_phy { int band_idx, state, dfs_state; struct cfg80211_chan_def chandef; };
 struct mt7996_dev {
     struct { int mutex; } mt76;
     struct mt76_phy mphy;
@@ -141,6 +141,9 @@ static int rf_error, resume_error;
 #define mt7996_vif_conf_link(d,v,c) (&member)
 #define mt7996_mcu_update_bss_rfch(p,l) (rf_error)
 #define ieee80211_iterate_stations_mtx(...)
+#define MT_DFS_STATE_CAC 2
+#define mt7996_dfs_init_radar_detector(p) (0)
+#define mt7996_vif_csa_quiet_set(...)
 #define mt7996_mcu_rdd_resume_tx(p) (resume_error)
 """
 LIFECYCLE = r"""
@@ -194,17 +197,19 @@ class MruDriverTest(unittest.TestCase):
             reset = function(mac, 'mt7996_mac_reset_work')
             tick = function(mac, 'mt7996_mac_work')
             self.assertLess(full.index('dev->zte_mru_bss = 0'), full.index('mt7996_mac_restart(dev)'))
-            self.assertLess(reset.index('clear_bit(MT76_MCU_RESET'), reset.index('mt7996_update_beacons(dev)'))
-            self.assertIn('recovered = mt7996_wait_reset_state(dev, MT_MCU_CMD_RECOVERY_DONE)', reset)
-            self.assertIn('recovered &= mt7996_wait_reset_state(dev, MT_MCU_CMD_NORMAL_STATE)', reset)
+            self.assertLess(reset.index('clear_bit(MT76_MCU_RESET'), reset.index('mt7996_update_beacons(dev,'))
+            for state in ('RECOVERY_DONE', 'NORMAL_STATE'):
+                self.assertIn(f'if (!mt7996_wait_reset_state(dev, MT_MCU_CMD_{state}))\n\t\tgoto abort;', reset)
+            self.assertLess(reset.index('mt7996_update_beacons(dev,'), reset.index('mt7996_zte_mru_replay(dev);'))
+            self.assertLess(reset.index('mt7996_zte_mru_replay(dev);'), reset.index('abort:'))
             # Execute the locked driver hooks, replacing only the actual DMA/firmware work.
             lock = 'mutex_lock(&dev->mt76.mutex);'
             hooks = ('static void full(void) { struct mt7996_dev *dev = &chip;\n' +
-                     full[full.index(lock):full.index('for (i = 0; i < 10;')] +
+                     lock + full[full.index('dev->zte_mru_bss = 0;'):full.index('for (i = 0; i < 10;')] +
                      'mutex_unlock(&dev->mt76.mutex); }\n' +
                      'static void l1(bool recovered) { struct mt7996_dev *dev = &chip;\n' +
                      reset[reset.index(lock):reset.index('mt76_worker_disable')] +
-                     reset.split('mt7996_update_beacons(dev);')[1].split('mt7996_for_each_phy')[0] + '}\n' +
+                     'if (recovered) ' + reset.split('mt7996_update_beacons(dev, bcn_restored);')[1].split('mt7996_mac_airtime_reset')[0] + 'mutex_unlock(&dev->mt76.mutex); }\n' +
                      'static void tick(struct mt7996_phy *phy) { struct mt76_phy *mphy = phy->mt76;\n' +
                      lock.replace('dev->', 'chip.') + tick.split('mutex_lock(&mphy->dev->mutex);')[1]
                      .split('mt76_update_survey')[0] + 'mutex_unlock(&chip.mt76.mutex); }\n')

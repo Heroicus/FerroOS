@@ -509,6 +509,9 @@ class Mt7993WoeRxD16cTests(unittest.TestCase):
             "int zte_wifi_register_rx_trap_cb(zte_wifi_rx_trap_cb_t cb, void *priv);",
             "int zte_wifi_register_rx_recycle_cb(u32 woe_id, zte_wifi_rx_recycle_cb_t cb,",
             "bool zte_wifi_sta_is_hw_active(const u8 *mac, unsigned long max_age_jiffies);",
+            # Trap info NAPI GRO field (#1949)
+            "#define ZTE_WIFI_RX_TRAP_INFO_NAPI 1",
+            "struct napi_struct *napi;",
         ]:
             self.assertIn(decl, self.woe_h, f"Missing ABI declaration: {decl}")
 
@@ -536,6 +539,7 @@ class Mt7993WoeRxD16cTests(unittest.TestCase):
         self.assertIn("ZX133_WOE_RX_DESC_Q_WR(ring)", wr_code)
 
         # 2. zx133_woe_rx_irq strict ordering: read RD -> rd_cb -> RX_CPU_RD_SOFT -> ~rbit clear + STA readl
+        #    AND storm circuit-breaker only marks progress when RD or RX_CNT_ENTER advances (#1945 P0#2)
         irq_fn = _extract_func(self.woe_c, "static irqreturn_t zx133_woe_rx_irq(")
         p_rd = irq_fn.index("ZX133_WOE_RX_DESC_Q_RD(ring)")
         p_cb = irq_fn.index("rd_cb(rd_priv, i, rd)")
@@ -543,6 +547,11 @@ class Mt7993WoeRxD16cTests(unittest.TestCase):
         p_clr = irq_fn.index("writel(~rbit, w->base + ZX133_WOE_RX_THROW_INT_CLR)")
         p_sta = irq_fn.index("readl(w->base + ZX133_WOE_RX_THROW_INT_STA)", p_clr)
         self.assertTrue(p_rd < p_cb < p_soft < p_clr < p_sta)
+        self.assertIn("if (rd != p->last_rx_irq_rd)", irq_fn)
+        self.assertIn("if (w->rx_rro_enter_acc != prev_enter)", irq_fn)
+        self.assertIn("if (rd_progressed)", irq_fn)
+        # Ensure rd_cb no longer unconditionally sets any_progressed = true
+        self.assertNotRegex(irq_fn, r"rd_cb\(rd_priv,\s*i,\s*rd\);\s*any_progressed\s*=\s*true;")
 
         # 3. RING_STEP_CFG (0x4d8c) sets BIT(1) rxdring_rdp_minus1_en
         fmt_fn = _extract_func(self.woe_c, "static void zte_woe_133_program_mt7916_fmt(")
@@ -587,9 +596,16 @@ class Mt7993WoeRxD16cTests(unittest.TestCase):
         ]:
             self.assertIn(field, dbg_fn)
         self.assertIn("zx133_woe_rx_rro_cnt_reseed_locked(w, true)", bind_fn)
+        self.assertIn("p->last_rx_irq_rd = 0;", bind_fn)
         self.assertIn("zx133_woe_rx_rro_cnt_sample_locked(w)", irq_fn)
         heal_fn = _extract_func(self.woe_c, "static void zte_woe_133_irq_heal_work_fn(")
         self.assertIn("zx133_woe_rx_rro_cnt_sample_locked(w)", heal_fn)
+
+        # 6. IDM group 1 (lan_napi) always excludes Q11 (even under XSK), and Q11 passes napi into tinfo (#1947)
+        poll_grp = _extract_func(self.idm_c, "static int zx279133_idm_rx_poll_group(")
+        self.assertIn("ZX279133_IDM_DIRECT_RX_MASK & ~BIT(ZX279133_WIFI_IDM_PUNT_Q)", poll_grp)
+        proc_q = _extract_func(self.idm_c, "static int zx279133_idm_rx_process_queue(")
+        self.assertIn(".napi = napi,", proc_q)
 
     def test_ser_part1_drain_idm_part2_and_endianness(self):
         p1 = _extract_func(self.woe_c, "int zte_woe_rx_rro_ser_part1(")
@@ -648,6 +664,8 @@ class Mt7993WoeRxD16cTests(unittest.TestCase):
         self.assertIn("ZX133_WOE_RX_SER_GATE(r)", p2)
         self.assertIn("ZX133_WOE_RX_RING_EN", p2)
         self.assertIn("ZX133_WOE_RX_INT_DESC_Q(r)", p2)
+        self.assertIn("p->last_rx_irq_rd = 0;", p1)
+        self.assertIn("p->last_rx_irq_rd = 0;", p2)
         self.assertLess(
             p2.index("zx133_woe_rx_rro_cnt_reseed_locked(w, false)"),
             p2.index("ZX133_WOE_RX_RING_EN"),

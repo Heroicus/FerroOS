@@ -1,0 +1,36 @@
+From: FerroOS Kernel Team <dev@ferroos.local>
+Subject: [PATCH] netfilter: flowtable: single stats kworker and relaxed SQM poll cadence
+
+Eliminate unbound kworker mutex convoys on offload->lock / np_ind_lock and
+reduce routine hardware flowtable stats polling overhead while keeping 1Hz
+clients_aggregate_stats intact for smooth autorate & WAN rate telemetry:
+
+1. In net/netfilter/nf_flow_table_offload.c: set nf_flow_offload_stats_wq
+   max_active back to 1 (avoiding 4 bouncing unbound kworkers contending on
+   the serialized NPPT mutex) and relax routine nf_flow_sqm_hw_poll_fast()
+   elephant-detection polling from 3 * HZ to 6 * HZ while keeping active
+   sqm_hw_probe at HZ.
+
+Signed-off-by: FerroOS Kernel Team <dev@ferroos.local>
+---
+--- a/net/netfilter/nf_flow_table_offload.c
++++ b/net/netfilter/nf_flow_table_offload.c
+@@ -2090,7 +2090,7 @@
+ 		if (READ_ONCE(flow->sqm_hw_probe))
+ 			interval = min_t(u64, interval, HZ);
+ 		else if (nf_flow_sqm_hw_poll_fast(flow))
+-			interval = min_t(u64, interval, 3ULL * HZ);
++			interval = min_t(u64, interval, 6ULL * HZ);
+ #endif
+ 		if (!next) {
+ 			/* Fresh rules already have an installation timestamp. Avoid
+@@ -2412,8 +2412,7 @@
+ 	}
+ 
+ 	nf_flow_offload_stats_wq  = alloc_workqueue("nf_ft_offload_stats",
+-						    WQ_UNBOUND | WQ_SYSFS,
+-						    nf_flow_offload_nr_shards);
++						    WQ_UNBOUND | WQ_SYSFS, 1);
+ 	if (!nf_flow_offload_stats_wq)
+ 		goto err_shard_wq;
+ 

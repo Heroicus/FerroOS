@@ -2,9 +2,9 @@
 // FerroOS 4.0 Clean UI Kit & Shared Formatting Helpers (zero external dependencies).
 
 import { renderForgeCheckSvg, renderNavIconSvg } from './icons.js';
-import { h, clearEl } from './dom.js';
+import { h, clearEl, morphNode, patchChildren, onEvent, isSubtreeEqual } from './dom.js';
 
-export { h, clearEl };
+export { h, clearEl, morphNode, patchChildren, onEvent, isSubtreeEqual };
 
 export function renderField(label, control, hint) {
   return h('div', { class: 'field' }, h('label', null, label), control, hint ? h('small', { class: 'hint' }, hint) : null);
@@ -39,17 +39,21 @@ export function renderModalActions(ctx, ...actions) {
 
 export function renderPasswordToggle(input, cls = 'icon-btn', onToggle) {
   const button = h('button', { type: 'button', class: cls, disabled: input.disabled, onClick: () => {
-    input.type = input.type === 'text' ? 'password' : 'text';
+    const inp = input?.__ferroLive || input;
+    inp.type = inp.type === 'text' ? 'password' : 'text';
     sync();
-    onToggle?.(input.type === 'text');
+    onToggle?.(inp.type === 'text');
   } });
   function sync() {
-    const visible = input.type === 'text';
-    button.title = visible ? '隐藏密码' : '显示密码';
-    button.setAttribute('aria-label', button.title);
-    clearEl(button);
-    button.appendChild(renderNavIconSvg(visible ? 'eyeOff' : 'eye'));
-    if (cls === 'btn btn-sm') button.appendChild(document.createTextNode(visible ? '隐藏' : '显示'));
+    const inp = input?.__ferroLive || input;
+    const btn = button?.__ferroLive || button;
+    const visible = inp.type === 'text';
+    btn.title = visible ? '隐藏密码' : '显示密码';
+    btn.setAttribute('aria-label', btn.title);
+    patchChildren(btn, [
+      renderNavIconSvg(visible ? 'eyeOff' : 'eye'),
+      cls === 'btn btn-sm' ? document.createTextNode(visible ? '隐藏' : '显示') : null,
+    ]);
   }
   sync();
   return button;
@@ -108,9 +112,9 @@ export function fmtBytes(bytes) {
   if (bytes === null || bytes === undefined || Number.isNaN(Number(bytes))) return '--';
   const n = Number(bytes);
   if (n < 1024) return `${Math.round(n)} B`;
-  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
-  if (n < 1024 * 1024 * 1024) return `${(n / (1024 * 1024)).toFixed(1)} MB`;
-  return `${(n / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KiB`;
+  if (n < 1024 * 1024 * 1024) return `${(n / (1024 * 1024)).toFixed(1)} MiB`;
+  return `${(n / (1024 * 1024 * 1024)).toFixed(2)} GiB`;
 }
 
 export function fmtBitRate(bitPerSec) {
@@ -216,7 +220,7 @@ export function renderCard(title, body, footer, extraClass = '') {
 export function renderStatTile(label, value, sub, tone = 'neutral') {
   return h(
     'div',
-    { class: `stat-tile stat-${tone}` },
+    { class: `stat-tile stat-${tone}`, 'data-key': label ? String(label) : undefined },
     h('div', { class: 'stat-label' }, label),
     h('div', { class: 'stat-value mono' }, value),
     sub ? h('div', { class: 'stat-sub' }, sub) : null
@@ -234,12 +238,13 @@ export function renderAlert(tone, title, body) {
 
 export function renderDataTable(columns, rows, emptyText = '暂无记录', opts = {}) {
   if (!rows || rows.length === 0) {
-    return h('div', { class: 'empty-box' }, emptyText);
+    return h('div', { class: 'empty-box', 'data-key': 'empty-table' }, emptyText);
   }
   const tableCls = opts?.scrollOnly ? 'data-table is-scroll-table' : 'data-table';
+  const getRowKey = typeof opts?.rowKey === 'function' ? opts.rowKey : null;
   return h(
     'div',
-    { class: 'table-wrap' },
+    { class: 'table-wrap', 'data-key': 'data-table-wrap' },
     h(
       'table',
       { class: tableCls },
@@ -247,10 +252,11 @@ export function renderDataTable(columns, rows, emptyText = '暂无记录', opts 
       h(
         'tbody',
         null,
-        ...rows.map((row) =>
-          h(
+        ...rows.map((row, idx) => {
+          const rk = getRowKey ? getRowKey(row, idx) : null;
+          return h(
             'tr',
-            null,
+            rk != null && rk !== '' ? { 'data-key': String(rk) } : null,
             ...columns.map((c) => {
               const cls = [c.mono ? 'mono' : '', c.align ? `ta-${c.align}` : ''].filter(Boolean).join(' ') || null;
               return h(
@@ -259,8 +265,8 @@ export function renderDataTable(columns, rows, emptyText = '暂无记录', opts 
                 typeof c.render === 'function' ? c.render(row) : row[c.key] ?? '--'
               );
             })
-          )
-        )
+          );
+        })
       )
     )
   );
@@ -276,6 +282,7 @@ export function renderTabs(items, activeId, onChange) {
         {
           type: 'button',
           role: 'tab',
+          'data-key': String(it.id),
           class: `subtab ${it.id === activeId ? 'active' : ''}`,
           'aria-selected': it.id === activeId ? 'true' : 'false',
           onClick: () => onChange(it.id),
@@ -438,7 +445,7 @@ export function createAutoRefresh({
   let stopped = false;
   let running = false;
   let timer = null;
-  let pendingData = null;
+  const pendingData = new Map();
   let seenConnected = Boolean(root && root.isConnected);
   const unsubs = [];
 
@@ -515,13 +522,14 @@ export function createAutoRefresh({
   }
 
   function flushPending() {
-    if (!pendingData || stopped || !active || isRootGone() || isPausedNow()) return;
-    const item = pendingData;
-    pendingData = null;
-    try {
-      onData(item.payload, item.ev);
-    } catch (_) {}
+    for (const [ev, payload] of pendingData) {
+      if (stopped || !active || isRootGone() || isPausedNow()) return;
+      pendingData.delete(ev);
+      try { onData(payload, ev); } catch (_) {}
+    }
   }
+
+  const onFocusOut = () => queueMicrotask(flushPending);
 
   async function tick() {
     timer = null;
@@ -575,7 +583,8 @@ export function createAutoRefresh({
   function stop() {
     if (stopped) return;
     stopped = true;
-    pendingData = null;
+    pendingData.clear();
+    root?.removeEventListener?.('focusout', onFocusOut);
     clearTimer();
     while (unsubs.length) {
       try { unsubs.pop()(); } catch (_) {}
@@ -587,6 +596,7 @@ export function createAutoRefresh({
 
   if (isBrowserEnv()) {
     if (hasSseHook) {
+      root?.addEventListener?.('focusout', onFocusOut);
       const evList = Array.isArray(event) ? event : [event];
       for (const evName of evList) {
         unsubs.push(ctx.sse.onTopic(evName, (payload) => {
@@ -595,14 +605,8 @@ export function createAutoRefresh({
             stop();
             return;
           }
-          if (!active || isPausedNow()) {
-            pendingData = { ev: evName, payload };
-            return;
-          }
-          pendingData = null;
-          try {
-            onData(payload, evName);
-          } catch (_) {}
+          pendingData.set(evName, payload);
+          flushPending();
         }));
       }
     }
@@ -621,7 +625,7 @@ export function createAutoRefresh({
           if (isSseLiveNow()) clearTimer();
           else if (active && !timer) schedule(intervalMs);
         }
-        if ((changed.includes('modal') || changed.includes('drawer') || changed.includes('viewMode')) && pendingData) {
+        if ((changed.includes('modal') || changed.includes('drawer') || changed.includes('viewMode') || changed.includes('cmdkOpen')) && pendingData.size) {
           flushPending();
         }
       }));

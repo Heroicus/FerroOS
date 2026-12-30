@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
-// FerroOS 6.1.5 Security Domain: Global Proxy, VPN, Firewall, Port Forwarding Presets & Access/DDNSTO
+// FerroOS 6.2.0 Security Domain: Global Proxy, VPN, Firewall, Port Forwarding Presets & Access/DDNSTO
 
 import { readout } from '../../lib/readout.js';
 import {
@@ -16,6 +16,7 @@ import {
   inlineToggle, mkSecret, confirmModal, renderLoadError, createRevMount, installBanner,
   postAct, rightOps, editDel, renderGlobalProxyView, renderPortalTab, renderPppoeServerTab,
 } from './gateway.js';
+import { createLanGuardSection } from './lan-guard.js';
 
 const POLICY_OPTS = [{ value: 'ACCEPT', label: '允许 (ACCEPT)' }, { value: 'REJECT', label: '拒绝 (REJECT)' }, { value: 'DROP', label: '丢弃 (DROP)' }];
 const NAT_PROTO = [{ value: 'tcp', label: 'TCP' }, { value: 'udp', label: 'UDP' }, { value: 'tcp udp', label: 'TCP + UDP' }];
@@ -28,8 +29,53 @@ const NAT_PRESETS = [
   { label: '+ Web / HTTPS', name: 'Web-HTTPS', proto: 'tcp', src_dport: '8443', dest_port: '443', desc: '自建 Web 服务与 HTTPS 反向代理' },
 ];
 const WG_KEY_RE = /^[A-Za-z0-9+/]{42,43}=$/;
+const RESERVED_WEB_PORTS = new Set([22, 53, 67, 68, 123, 139, 445, 500, 514, 1900, 3033, 4500, 5353, 7681, 51820]);
+const UBUS_RPC_OPTS = [
+  { value: 'readonly', label: '仅只读（推荐）' },
+  { value: 'full', label: '完整读写（仅信任内网）' },
+  { value: 'off', label: '关闭' },
+];
 const P_HTTP = ['http', '://'].join('');
 const P_HTTPS = ['https', '://'].join('');
+
+function readSecTabParam(ctx, subRoute, validTabs, fallback) {
+  const fromQs = (raw) => {
+    const s = String(raw || '');
+    const i = s.indexOf('?');
+    if (i < 0) return '';
+    try { return String(new URLSearchParams(s.slice(i + 1)).get('tab') || '').trim().toLowerCase(); } catch (_) { return ''; }
+  };
+  for (const src of [subRoute, ctx?.store?.getState?.()?.route?.hash, globalThis.location?.hash, globalThis.location?.search]) {
+    const v = fromQs(src);
+    if (v && validTabs.includes(v)) return v;
+  }
+  return fallback;
+}
+
+function validateWebPortPair(rawHttp, rawHttps) {
+  const sHttp = String(rawHttp ?? '').trim();
+  const sHttps = String(rawHttps ?? '').trim();
+  if (!/^\d+$/.test(sHttp)) return { ok: false, error: 'HTTP 端口仅支持 80 或 1024–65535' };
+  if (!/^\d+$/.test(sHttps)) return { ok: false, error: 'HTTPS 端口仅支持 443 或 1024–65535' };
+  const httpPort = Number(sHttp);
+  const httpsPort = Number(sHttps);
+  if (!Number.isInteger(httpPort) || (httpPort !== 80 && (httpPort < 1024 || httpPort > 65535))) {
+    return { ok: false, error: 'HTTP 端口仅支持 80 或 1024–65535' };
+  }
+  if (!Number.isInteger(httpsPort) || (httpsPort !== 443 && (httpsPort < 1024 || httpsPort > 65535))) {
+    return { ok: false, error: 'HTTPS 端口仅支持 443 或 1024–65535' };
+  }
+  if (httpPort === httpsPort) {
+    return { ok: false, error: `HTTP 端口与 HTTPS 端口不能冲突（同为 ${httpPort}）` };
+  }
+  if (RESERVED_WEB_PORTS.has(httpPort)) {
+    return { ok: false, error: `HTTP 端口 ${httpPort} 为系统保留服务端口，请改用其他端口` };
+  }
+  if (RESERVED_WEB_PORTS.has(httpsPort)) {
+    return { ok: false, error: `HTTPS 端口 ${httpsPort} 为系统保留服务端口，请改用其他端口` };
+  }
+  return { ok: true, httpPort, httpsPort };
+}
 
 const clean = (v) => String(v ?? '').replace(/[\t\r\n]+/g, ' ').trim();
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -253,23 +299,23 @@ function renderWgSection(ctx, wg, reload, track = passTrack) {
   const peers = wg.peers || [];
   const banner = !inst ? installBanner(ctx, '未检测到 WireGuard 组件', '请先安装 wireguard-tools 后即可创建异地组网隧道。', 'wireguard-tools', '一键安装 WireGuard', reload, rp, 'btn-sm btn-primary', track) : null;
 
-  const ifTable = renderDataTable([
-    { label: '接口名称', render: (r) => h('div', null, h('strong', { class: 'mono' }, r.name || '—'), (+r.rx_bytes || 0) + (+r.tx_bytes || 0) > 0 ? muted(`↓${fmtBytes(r.rx_bytes || 0)} ↑${fmtBytes(r.tx_bytes || 0)}`, true) : null) },
-    { label: '监听端口', mono: true, render: (r) => String(r.listen_port || '—') },
-    { label: '隧道地址', mono: true, render: (r) => Array.isArray(r.addresses) ? (r.addresses.join(', ') || '--') : (r.addresses || r.ipaddr || '--') },
-    { label: '本机公钥', render: (r) => rowBox(6, r.public_key ? mkBtn(shortKey(r.public_key), 'btn-sm btn-ghost mono', () => copyText(ctx, r.public_key, '已复制公钥')) : muted('拉起后生成'), !r.has_private_key ? renderBadge('warn', '缺少私钥') : null) },
-    { label: '状态', render: (r) => renderBadge(!r.disabled ? 'ok' : 'muted', !r.disabled ? '已启用' : '停用', false) },
+  const ifTable = h('div', { class: 'table-scroll-x' }, renderDataTable([
+    { label: '接口', render: (r) => h('div', { class: 'nowrap' }, h('strong', { class: 'mono' }, r.name || '—'), (+r.rx_bytes || 0) + (+r.tx_bytes || 0) > 0 ? muted(`↓${fmtBytes(r.rx_bytes || 0)} ↑${fmtBytes(r.tx_bytes || 0)}`, true) : null) },
+    { label: '端口', mono: true, render: (r) => h('span', { class: 'mono nowrap' }, String(r.listen_port || '—')) },
+    { label: '隧道地址', mono: true, render: (r) => h('span', { class: 'mono nowrap' }, Array.isArray(r.addresses) ? (r.addresses.join(', ') || '--') : (r.addresses || r.ipaddr || '--')) },
+    { label: '公钥', render: (r) => rowBox(6, r.public_key ? mkBtn(shortKey(r.public_key), 'btn-sm btn-ghost mono nowrap', () => copyText(ctx, r.public_key, '已复制公钥')) : muted('拉起后生成'), !r.has_private_key ? renderBadge('warn', '缺少私钥') : null) },
+    { label: '状态', render: (r) => h('span', { class: 'nowrap' }, renderBadge(!r.disabled ? 'ok' : 'muted', !r.disabled ? '已启用' : '停用', false)) },
     { label: '操作', align: 'right', render: (r) => editDel(() => openWgIfaceModal(ctx, r, ifaces, reload, track), trackedCfmBtn(track, ctx, '删除', '删除接口', `确定删除「${r.name}」吗？`, `${SEC_API}wireguard`, { action: 'delete_interface', name: r.name }, `已删除 ${r.name}`, reload, rp), rp || !inst) },
-  ], ifaces, '暂无 WireGuard 接口');
+  ], ifaces, '暂无 WireGuard 接口'));
 
-  const peerTable = tableFinder(ctx.viewState || {}, 'wgPeerFilter', '查找对端、网段或接口', [
+  const peerTable = h('div', { class: 'table-scroll-x' }, tableFinder(ctx.viewState || {}, 'wgPeerFilter', '查找对端、网段或接口', [
     { label: '对端节点 / 接口', render: (r) => h('div', null, h('strong', null, r.description || '未命名节点'), muted(r.interface || '—', true)) },
     { label: '对端公钥', render: (r) => r.public_key ? mkBtn(shortKey(r.public_key), 'btn-sm btn-ghost mono', () => copyText(ctx, r.public_key, '已复制公钥')) : muted('--') },
     { label: '允许网段', mono: true, render: (r) => Array.isArray(r.allowed_ips) ? (r.allowed_ips.join(', ') || '--') : (r.allowed_ips || '--') },
     { label: '远端端点', mono: true, render: (r) => r.endpoint_host ? `${r.endpoint_host}${r.endpoint_port ? `:${r.endpoint_port}` : ''}` : '--' },
     { label: '最近握手 / 流量', render: (r) => { const hs = fmtHs(r.latest_handshake); return h('div', { class: 'stack', style: { gap: '3px' } }, renderBadge(hs.fresh ? 'ok' : 'muted', hs.text, true), (r.rx_bytes != null || r.tx_bytes != null) ? muted(`↓${fmtBytes(r.rx_bytes || 0)} ↑${fmtBytes(r.tx_bytes || 0)}`, true) : null); } },
     { label: '操作', align: 'right', render: (r) => editDel(() => openWgPeerModal(ctx, r, ifaces, reload, track), trackedCfmBtn(track, ctx, '删除', '删除对端', `确定删除「${r.description || shortKey(r.public_key)}」吗？`, `${SEC_API}wireguard`, { action: 'delete_peer', id: r.id || '', interface: r.interface || '', public_key: r.public_key || '' }, '已删除对端', reload, rp), rp || !inst) },
-  ], peers, ifaces.length ? '暂无对端节点' : '请先创建本地接口');
+  ], peers, ifaces.length ? '暂无对端节点' : '请先创建本地接口'));
 
   return renderCard(
     mkHead(headB('WireGuard 异地组网', ifaces.length ? 'info' : 'muted', `${ifaces.length} 接口 · ${peers.length} 对端`), sBtn('+ 新建接口', 'btn-sm btn-primary', () => openWgIfaceModal(ctx, null, ifaces, reload, track), rp || !inst)),
@@ -428,11 +474,16 @@ function openSnatModal(ctx, ex, zones, reload, track = passTrack) {
   ctx.store.openModal(edit ? `编辑 SNAT · ${ex.name || ex.id}` : '新建 SNAT 规则', stk(fgrid(mkField('规则名称', nameIn), mkField('出站区域', srcS), mkField('协议', proS), mkField('转换方式', tgtS)), fgrid(mkField('匹配源地址', sIp), mkField('匹配目标地址', dIp), mkField('重写源 IP', nIp), mkField('重写端口', nPt)), enSw.row), mkFoot(ctx, saveB));
 }
 
-async function renderFirewallView(ctx) {
+async function renderFirewallView(ctx, subRoute = '') {
   const vs = ctx?.viewState || {};
+  const cleanSub = String(subRoute || '').split('?')[0].toLowerCase();
+  const urlTab = readSecTabParam(ctx, subRoute, ['rules', 'languard', 'alg'], '');
+  let topTab = urlTab || (cleanSub === 'lan-guard' ? 'languard' : (['rules', 'languard', 'alg'].includes(vs.fwTopTab) ? vs.fwTopTab : 'rules'));
+  vs.fwTopTab = topTab;
   let subTab = ['rules', 'zones', 'snat'].includes(vs.fwSubTab) ? vs.fwSubTab : 'rules';
   let localDirty = false;
   const { busy, track } = mkBusy();
+  const lanGuard = createLanGuardSection(ctx, track, { section: topTab === 'alg' ? 'alg' : 'guard' });
   const { host, refresh } = createRevMount(async (reload) => {
     const rp = isReplay(ctx);
     const [fwRes, rRes] = await Promise.allSettled([ctx.api.get(`${SEC_API}firewall`), ctx.api.get(`${SEC_API}rules`)]);
@@ -486,15 +537,19 @@ async function renderFirewallView(ctx) {
     const subHost = stk();
     const paintSub = () => {
       clearEl(subHost);
-      const tabBar = symTabs([
+      const pillSwitcher = h('div', { class: 'scenario-pills' }, ...[
         { id: 'rules', label: `通信规则 (${rules.length})` },
         { id: 'zones', label: `安全区域 (${zones.length})` },
-        { id: 'snat', label: `源地址转换 SNAT (${snat.length})` },
-      ], subTab, (id) => { subTab = vs.fwSubTab = id; paintSub(); });
+        { id: 'snat', label: `SNAT (${snat.length})` },
+      ].map((it) => h('button', {
+        type: 'button',
+        class: `scenario-pill${subTab === it.id ? ' active' : ''}`,
+        onClick: () => { subTab = vs.fwSubTab = it.id; paintSub(); },
+      }, it.label)));
 
       if (subTab === 'rules') {
         subHost.appendChild(rOk ? renderCard(
-          mkHead(rowBox(10, tabBar, renderBadge(enR ? 'ok' : 'muted', `${enR}/${rules.length} 启用`)), sBtn('+ 新建规则', 'btn-sm btn-primary', () => openRuleModal(ctx, null, zones, reload, track), rp)),
+          mkHead(rowBox(10, pillSwitcher, renderBadge(enR ? 'ok' : 'muted', `${enR}/${rules.length} 启用`)), sBtn('+ 新建规则', 'btn-sm btn-primary', () => openRuleModal(ctx, null, zones, reload, track), rp)),
           tableFinder(vs, 'fwFilter_' + subTab, '筛选当前列表', [
             { label: '规则名称', render: (r) => h('strong', null, r.name || r.id || '--') },
             { label: '流量方向', render: (r) => h('span', { class: 'sec-flow' }, zoneTag(r.src), h('span', { class: 't-muted' }, '→'), zoneTag(r.dest, true)) },
@@ -513,7 +568,7 @@ async function renderFirewallView(ctx) {
         ) : renderLoadError('通信规则加载失败', rRes.reason, reload));
       } else if (subTab === 'zones') {
         subHost.appendChild(renderCard(
-          mkHead(rowBox(10, tabBar, renderBadge('muted', `${zones.length} 个区域`))),
+          mkHead(rowBox(10, pillSwitcher, renderBadge('muted', `${zones.length} 个区域`))),
           tableFinder(vs, 'fwFilter_' + subTab, '筛选当前列表', [
             { label: '安全区域', render: (r) => zoneTag(r.name) },
             { label: '入站策略', render: (r) => policyB(r.input) },
@@ -526,7 +581,7 @@ async function renderFirewallView(ctx) {
         ));
       } else {
         subHost.appendChild(renderCard(
-          mkHead(rowBox(10, tabBar, renderBadge(snat.length ? 'info' : 'muted', `${snat.length} 条`)), sBtn('+ 新建 SNAT', 'btn-sm btn-primary', () => openSnatModal(ctx, null, zones, reload, track), rp)),
+          mkHead(rowBox(10, pillSwitcher, renderBadge(snat.length ? 'info' : 'muted', `${snat.length} 条`)), sBtn('+ 新建 SNAT', 'btn-sm btn-primary', () => openSnatModal(ctx, null, zones, reload, track), rp)),
           tableFinder(vs, 'fwFilter_' + subTab, '筛选当前列表', [
             { label: '规则名称', render: (r) => h('strong', null, r.name || r.id || '--') },
             { label: '出站区域', render: (r) => zoneTag(r.src || 'wan') },
@@ -555,16 +610,46 @@ async function renderFirewallView(ctx) {
           { label: '匹配方式', key: 'match', mono: true },
           { label: '配置条目', key: 'entry_count', align: 'right', mono: true },
         ], rows, '未配置地址集合') : muted('地址集合未上报'),
-        spread(h('strong', { class: 'sub-head' }, 'nftables 配置片段'),
+        spread(h('strong', { class: 'sub-head' }, '防火墙自定义规则片段'),
           h('span', { class: 'hint mono' }, '策略代次 ' + (generation ?? '—'))),
-        Array.isArray(snippets) ? renderDataTable([{ label: '配置文件', mono: true, render: name => name }],
+        Array.isArray(snippets) ? renderDataTable([{ label: '规则片段', mono: true, render: name => name }],
           snippets, '未配置独立片段') : muted('片段清单未上报')
       );
     });
-    return securityDesk(kpiRow, gCard, subHost, refs);
+
+    const topBarHost = h('div');
+    const bodyHost = stk();
+    const paintTop = () => {
+      clearEl(topBarHost);
+      topBarHost.appendChild(symTabs([
+        { id: 'rules', label: '防火墙与规则' },
+        { id: 'languard', label: '局域网防私接与防风暴' },
+        { id: 'alg', label: 'ALG 协议透传' },
+      ], topTab, (id) => {
+        if (id !== topTab) {
+          topTab = vs.fwTopTab = id;
+          paintTop();
+        }
+      }));
+      clearEl(bodyHost);
+      if (topTab === 'rules') {
+        bodyHost.appendChild(kpiRow);
+        bodyHost.appendChild(gCard);
+        bodyHost.appendChild(subHost);
+        bodyHost.appendChild(refs);
+      } else if (topTab === 'languard') {
+        lanGuard.setSection('guard');
+        bodyHost.appendChild(lanGuard.el);
+      } else {
+        lanGuard.setSection('alg');
+        bodyHost.appendChild(lanGuard.el);
+      }
+    };
+    paintTop();
+    return securityDesk(topBarHost, bodyHost);
   });
-  host._sseBusy = () => localDirty || busy() || Boolean(host.querySelector?.('.bench-readout[open]'));
-  await refresh();
+  host._sseBusy = () => localDirty || lanGuard.isDirty() || busy() || Boolean(host.querySelector?.('.bench-readout[open]'));
+  await Promise.all([refresh(), lanGuard.refresh()]);
   return host;
 }
 
@@ -831,11 +916,11 @@ function openSshKeyModal(ctx, reload, track = passTrack) {
     if (!key.startsWith('ssh-') && !key.startsWith('ecdsa-') && !key.startsWith('sk-')) return warn(ctx, '公钥须以 ssh-/ecdsa-/sk- 开头', area);
     await track(() => postAct(ctx, `${SEC_API}access`, { action: 'add_ssh_key', key }, 'SSH 公钥已添加', async () => { ctx.store.closeModal(); await reload(); }, saveB));
   });
-  ctx.store.openModal('添加 SSH 授权公钥', stk(mkField('公钥内容', area), muted('自动写入 /etc/dropbear/authorized_keys（权限 0600）。')), mkFoot(ctx, saveB));
+  ctx.store.openModal('添加 SSH 信任公钥', stk(mkField('公钥内容', area), muted('保存后自动写入 SSH 信任公钥列表并即时生效。')), mkFoot(ctx, saveB));
 }
 
 async function openDdnstoLogs(ctx) {
-  const pre = h('pre', { class: 'code-block sec-log-modal' }, '读取中…');
+  const pre = h('pre', { class: 'code-block log-scroll' }, '读取中…');
   let raw = '';
   const load = async () => {
     pre.textContent = '读取中…';
@@ -888,7 +973,18 @@ async function renderAccountTab(ctx, reload, track = passTrack, setDraftCheck = 
     sessCard = renderCard(
       mkHead(headB('活跃登录会话', 'info', `${rows.length} 个`)),
       renderDataTable([
-        { label: '管理员账号', render: (r) => rowBox(8, h('strong', null, r.username || 'root'), r.current ? renderBadge('info', '当前窗口') : null) },
+        {
+          label: '管理员账号',
+          render: (r) => {
+            const curBadge = r.current ? renderBadge('info', '当前窗口') : null;
+            if (curBadge) {
+              curBadge.className = `${curBadge.className} nowrap`;
+              curBadge.style.flex = 'none';
+              curBadge.style.whiteSpace = 'nowrap';
+            }
+            return rowBox(8, h('strong', null, r.username || 'root'), curBadge);
+          },
+        },
         { label: '会话编号', mono: true, render: (r) => r.session_ref || r.ref || `会话 #${r._i + 1}` },
         { label: '登录时间', mono: true, render: (r) => fmtTs(r.created_at_sec) },
         { label: '剩余有效期', render: (r) => h('div', null, h('div', null, fmtRemain(r.expires_at_sec)), r.expires_at_sec ? muted(fmtTs(r.expires_at_sec), true) : null) },
@@ -915,14 +1011,145 @@ async function renderAccountTab(ctx, reload, track = passTrack, setDraftCheck = 
   return h('div', { class: 'sec-account-grid' }, pwCard, sessCard);
 }
 
+function buildWebPortCard(ctx, initData, rp, track, onDirtyChange) {
+  let state = {
+    http_port: Number(initData?.http_port || 80),
+    https_port: Number(initData?.https_port || 443),
+    redirect_https: Boolean(initData?.redirect_https || initData?.https_active),
+    rollback_timeout_s: Number(initData?.rollback_timeout_s || 90),
+  };
+  let busy = false;
+  let dirty = false;
+
+  const activeProto = () => (state.redirect_https ? 'HTTPS' : 'HTTP');
+  const activePort = () => (state.redirect_https ? state.https_port : state.http_port);
+  const modeBadge = renderBadge('info', `${activeProto()} :${activePort()}`);
+  const modeHint = h('span', { class: 'hint mono' });
+
+  const httpIn = nIn(state.http_port, 80, 65535, '80', rp);
+  httpIn.setAttribute('aria-label', 'HTTP 管理端口');
+  const httpsIn = nIn(state.https_port, 443, 65535, '443', rp);
+  httpsIn.setAttribute('aria-label', 'HTTPS 管理端口');
+
+  const saveBtn = sBtn('应用端口变更', 'btn-sm btn-primary', () => submit(), rp);
+
+  function syncUi() {
+    httpIn.disabled = httpsIn.disabled = rp || busy;
+    modeBadge.textContent = `${activeProto()} :${activePort()}`;
+    modeHint.textContent = state.redirect_https
+      ? `当前生效：HTTPS 端口 :${state.https_port}（HTTP 自动跳转端口 :${state.http_port}）`
+      : `当前生效：HTTP 端口 :${state.http_port}（HTTPS 备用端口 :${state.https_port}）`;
+    saveBtn.disabled = rp || busy;
+  }
+
+  for (const el of [httpIn, httpsIn]) {
+    el.addEventListener('input', () => { dirty = true; onDirtyChange?.(true); });
+    el.addEventListener('change', () => { dirty = true; onDirtyChange?.(true); });
+  }
+  syncUi();
+
+  async function submit() {
+    if (busy || rp) return;
+    const check = validateWebPortPair(httpIn.value, httpsIn.value);
+    if (!check.ok) {
+      ctx.store?.toast?.(check.error, 'warn');
+      return;
+    }
+    busy = true;
+    syncUi();
+    await track(async () => {
+      try {
+        const res = await ctx.api.post(
+          '/api/system/web-port',
+          { http_port: check.httpPort, https_port: check.httpsPort },
+          { timeoutMs: 20000 }
+        );
+        state = {
+          ...state,
+          http_port: Number(res?.http_port ?? check.httpPort),
+          https_port: Number(res?.https_port ?? check.httpsPort),
+          redirect_https: res?.redirect_https != null ? Boolean(res.redirect_https) : state.redirect_https,
+        };
+        dirty = false;
+        onDirtyChange?.(false);
+        syncUi();
+
+        if (res?.changed === false) {
+          ctx.store?.toast?.('Web 管理端口未发生变化', 'info');
+          return;
+        }
+
+        const tx = normalizeTxPayload(res);
+        const pending = isTxPending(tx);
+        const rem = pending ? (tx.deadline_remaining_s || state.rollback_timeout_s) : state.rollback_timeout_s;
+        const targetUrl = tx?.redirect_url || res?.redirect_url || '';
+
+        try {
+          await ctx.store?.refreshTxStatus?.();
+        } catch (_) {}
+
+        if (targetUrl && ctx.store?.openModal) {
+          ctx.store.toast?.(`Web 管理端口已切换，请在 ${rem} 秒内前往新地址确认保留`, 'warn', 8000);
+          ctx.store.openModal(
+            'Web 管理端口已切换',
+            stk(
+              renderAlert(
+                'warn',
+                `${rem} 秒防失联自动回滚保护已启动`,
+                `请点击下方按钮前往新管理地址，并在顶部事务横幅点击「确认保留改动」。若新端口无法访问，请勿断电，系统将在 ${rem} 秒后自动恢复至原端口。`
+              ),
+              h('div', { class: 'mono sec-break t-sub' }, targetUrl)
+            ),
+            rowBox(
+              8,
+              mkBtn('稍后', '', () => ctx.store.closeModal()),
+              h('a', { class: 'btn btn-primary', href: targetUrl }, '前往新管理地址 ↗')
+            )
+          );
+        } else {
+          ctx.store?.toast?.(`Web 管理端口已更新，请在 ${rem} 秒内确认保留（超时将自动回滚）`, 'warn', 8000);
+        }
+      } catch (err) {
+        ctx.store?.toast?.(`修改 Web 管理端口失败：${errMsg(err)}`, 'danger');
+      } finally {
+        busy = false;
+        syncUi();
+      }
+    });
+  }
+
+  return renderCard(
+    mkHead(h('div', { class: 'row', style: { gap: '8px' } }, h('h3', null, 'Web 管理端口设置'), modeBadge), saveBtn),
+    stk(
+      renderAlert(
+        'warn',
+        '防失联 90 秒自动回滚保护',
+        '修改 Web 管理端口后服务将重启监听并启动 90 秒确认倒计时；若新端口不可达或未确认，系统会自动回滚恢复原端口。'
+      ),
+      h('div', { class: 'grid-2' },
+        mkField('HTTP 管理端口', httpIn, null, '80 或 1024–65535（禁止 22/53/443/51820 等保留端口）'),
+        mkField('HTTPS 管理端口', httpsIn, null, '443 或 1024–65535（须与 HTTP 端口不同）')
+      ),
+      modeHint
+    )
+  );
+}
+
 async function renderSshTab(ctx, reload, track = passTrack, setDraftCheck = null) {
   const rp = isReplay(ctx);
   let dirty = false;
-  setDraftCheck?.(() => dirty);
-  let acc;
-  try { acc = await ctx.api.get(`${SEC_API}access`); } catch (e) { return renderLoadError('SSH 策略加载失败', e, reload); }
+  let wpDirty = false;
+  setDraftCheck?.(() => dirty || wpDirty);
+  const [accRes, wpRes] = await Promise.allSettled([
+    ctx.api.get(`${SEC_API}access`),
+    ctx.api.get('/api/system/web-port', { timeoutMs: 15000 }),
+  ]);
+  if (accRes.status === 'rejected') return renderLoadError('SSH 策略加载失败', accRes.reason, reload);
+  const acc = accRes.value || {};
   const db = { port: String(acc.dropbear?.port || '22'), iface: acc.dropbear?.interface != null ? String(acc.dropbear.interface) : 'lan', pw: acc.dropbear?.password_auth !== undefined ? Boolean(acc.dropbear.password_auth) : true, rootPw: acc.dropbear?.root_password_auth !== undefined ? Boolean(acc.dropbear.root_password_auth) : true };
   const uhHttps = Boolean(acc.uhttpd?.redirect_https);
+  const rawUbusMode = String(acc.ubus_rpc_mode || 'readonly').trim().toLowerCase();
+  const ubusMode = ['readonly', 'full', 'off'].includes(rawUbusMode) ? rawUbusMode : 'readonly';
   const keys = (acc.ssh_keys || []).map((it, i) => (typeof it === 'string' ? { index: i, type: it.trim().split(/\s+/)[0] || 'ssh', comment: it.trim().split(/\s+/)[2] || it.slice(0, 40), fingerprint: '' } : it));
 
   const portIn = nIn(db.port, 1, 65535, '22', rp);
@@ -930,6 +1157,31 @@ async function renderSshTab(ctx, reload, track = passTrack, setDraftCheck = null
   const pwSw = mkSwitch('允许 SSH 密码认证', '关闭前须至少添加一把 SSH 公钥', db.pw, null, rp);
   const rootSw = mkSwitch('允许 root 密码登录', '控制 root 账号是否允许密码方式登录 SSH', db.rootPw, null, rp);
   const httpsSw = mkSwitch('强制 HTTPS 访问管理后台', '切换后自动启动 90 秒保护倒计时，若新协议无法访问将自动回退恢复', uhHttps, null, rp);
+  const ubusSel = mkSelect(UBUS_RPC_OPTS, ubusMode, {
+    disabled: rp,
+    'aria-label': '本地 OpenWrt App 兼容接口 (/ubus)',
+    style: { width: 'auto', minWidth: '150px', maxWidth: '100%', flex: '0 1 auto' },
+  });
+  const ubusWarn = renderAlert(
+    'warn',
+    '完整读写权限提醒',
+    '开启后局域网内已认证客户端可通过兼容接口修改常规配置，仅建议在完全信任的内网环境启用。'
+  );
+  const syncUbusWarn = () => {
+    const show = ubusSel.value === 'full';
+    ubusWarn.hidden = !show;
+    ubusWarn.style.display = show ? '' : 'none';
+  };
+  ubusSel.addEventListener('change', syncUbusWarn);
+  syncUbusWarn();
+
+  const ubusCell = h('div', { class: 'switch-row', style: { flexWrap: 'wrap', gap: '8px 12px' } },
+    h('div', null,
+      h('div', { class: 'switch-title' }, '本地 OpenWrt App 兼容接口 (/ubus)'),
+      h('div', { class: 'hint' }, '供 Home Assistant 与 OpenWrt 手机客户端接入')
+    ),
+    ubusSel
+  );
   const saveB = subBtn('保存访问策略', rp);
 
   const cfgCard = renderCard(
@@ -943,7 +1195,16 @@ async function renderSshTab(ctx, reload, track = passTrack, setDraftCheck = null
         if (!intRange(portIn.value, 1, 65535)) return warn(ctx, 'SSH 端口须 1–65535', portIn);
         if ((!pwSw.chk.checked || !rootSw.chk.checked) && !keys.length) { ctx.store.toast('尚未添加任何 SSH 公钥，禁止关闭密码认证以免锁死命令行管理通道！', 'danger'); return; }
         await track(async () => {
-          const r = await postAct(ctx, `${SEC_API}access`, { action: 'save_settings', port: String(+portIn.value), ssh_port: String(+portIn.value), interface: ifSel.value, password_auth: pwSw.chk.checked, root_password_auth: rootSw.chk.checked, redirect_https: httpsSw.chk.checked }, '访问策略已保存', null, saveB);
+          const r = await postAct(ctx, `${SEC_API}access`, {
+            action: 'save_settings',
+            port: String(+portIn.value),
+            ssh_port: String(+portIn.value),
+            interface: ifSel.value,
+            password_auth: pwSw.chk.checked,
+            root_password_auth: rootSw.chk.checked,
+            redirect_https: httpsSw.chk.checked,
+            ubus_rpc_mode: ubusSel.value,
+          }, '访问策略已保存', null, saveB);
           if (!r) return;
           dirty = false;
           const tx = normalizeTxPayload(r);
@@ -992,19 +1253,33 @@ async function renderSshTab(ctx, reload, track = passTrack, setDraftCheck = null
           await reload();
         });
       },
-    }, fgrid(mkField('SSH 监听端口', portIn), mkField('允许访问范围', ifSel)), h('div', { class: 'sec-switch-grid' }, pwSw.row, rootSw.row, httpsSw.row), spread(muted(`当前监听：${db.iface ? db.iface.toUpperCase() : '全部接口'} :${db.port}`, true), saveB))
+    },
+    fgrid(mkField('SSH 监听端口', portIn), mkField('允许访问范围', ifSel)),
+    h('div', { class: 'sec-switch-grid' }, pwSw.row, rootSw.row, httpsSw.row, ubusCell),
+    ubusWarn,
+    spread(muted(`当前监听：${db.iface ? db.iface.toUpperCase() : '全部接口'} :${db.port}`, true), saveB))
+  );
+
+  const wpRaw = wpRes.status === 'fulfilled' ? wpRes.value : null;
+  const wpValid = wpRaw && validateWebPortPair(wpRaw.http_port, wpRaw.https_port).ok;
+  const webPortCard = buildWebPortCard(
+    ctx,
+    wpValid ? wpRaw : { http_port: 80, https_port: 443, redirect_https: uhHttps, rollback_timeout_s: 90 },
+    rp,
+    track,
+    (d) => { wpDirty = Boolean(d); }
   );
 
   const keysCard = renderCard(
-    mkHead(headB('SSH 授权公钥', keys.length ? 'ok' : 'muted', `${keys.length} 把`), sBtn('+ 添加公钥', 'btn-sm btn-primary', () => openSshKeyModal(ctx, reload, track), rp)),
+    mkHead(headB('SSH 信任公钥列表', keys.length ? 'ok' : 'muted', `${keys.length} 把`), sBtn('+ 添加公钥', 'btn-sm btn-primary', () => openSshKeyModal(ctx, reload, track), rp)),
     renderDataTable([
       { label: '密钥类型', render: (r) => renderBadge('info', r.type || 'ssh') },
       { key: 'comment', label: '公钥备注' },
       { key: 'fingerprint', label: '指纹摘要', mono: true },
       { label: '操作', align: 'right', render: (r) => rightOps(trackedCfmBtn(track, ctx, '删除', '删除 SSH 公钥', (!db.pw || !db.rootPw) && keys.length <= 1 ? '警告：已禁用密码认证，删除最后一把公钥将无法通过 SSH 登录！确认继续吗？' : `确定移除「${r.comment || r.type}」吗？`, `${SEC_API}access`, { action: 'delete_ssh_key', fingerprint: r.fingerprint || '', index: r.index ?? 0 }, '公钥已删除', reload, rp)) },
-    ], keys, '尚未添加 SSH 授权公钥')
+    ], keys, '尚未添加 SSH 信任公钥')
   );
-  return securityDesk(cfgCard, keysCard);
+  return securityDesk(cfgCard, webPortCard, keysCard);
 }
 
 async function renderDdnstoTab(ctx, reload, track = passTrack, setDraftCheck = null) {
@@ -1097,9 +1372,10 @@ async function renderDdnstoTab(ctx, reload, track = passTrack, setDraftCheck = n
   spread(muted('授权令牌与共享密码均单向写入保护，不在前端回显。'), saveB))));
 }
 
-async function renderAccessView(ctx, init = 'account') {
+async function renderAccessView(ctx, init = 'account', subRoute = '') {
   const vs = ctx?.viewState || {};
-  let tab = ['account', 'ssh', 'ddnsto'].includes(vs.accTab) ? vs.accTab : (['account', 'ssh', 'ddnsto'].includes(init) ? init : 'account');
+  const urlTab = readSecTabParam(ctx, subRoute, ['account', 'ssh', 'ddnsto'], '');
+  let tab = urlTab || (['account', 'ssh', 'ddnsto'].includes(vs.accTab) ? vs.accTab : (['account', 'ssh', 'ddnsto'].includes(init) ? init : 'account'));
   vs.accTab = tab;
   const { busy, track } = mkBusy();
   let accDraft = () => false;
@@ -1116,13 +1392,17 @@ async function renderAccessView(ctx, init = 'account') {
 }
 
 export async function renderView(ctx, subRoute) {
-  const s = String(subRoute || 'proxy').toLowerCase();
+  const raw = String(subRoute || 'proxy');
+  const s = raw.split('?')[0].toLowerCase();
   if (s === 'portal') return renderPortalTab(ctx);
   if (s === 'pppoe') return renderPppoeServerTab(ctx);
   if (s === 'vpn' || s === 'ipsec' || s === 'wireguard') return renderVpnView(ctx);
-  if (s === 'firewall' || s === 'rules') return renderFirewallView(ctx);
+  if (s === 'firewall' || s === 'rules' || s === 'lan-guard') return renderFirewallView(ctx, raw);
   if (s === 'nat') return renderNatView(ctx);
-  if (s === 'access' || s === 'ssh' || s === 'ddnsto') return renderAccessView(ctx, s === 'ddnsto' ? 'ddnsto' : s === 'ssh' ? 'ssh' : 'account');
+  if (s === 'access' || s === 'ssh' || s === 'ddnsto' || s === 'web-port') {
+    return renderAccessView(ctx, s === 'ddnsto' ? 'ddnsto' : (s === 'ssh' || s === 'web-port') ? 'ssh' : 'account', raw);
+  }
   if (s === 'ipsec-gw') return renderGlobalProxyView(ctx, 'ipsec');
+  if (s === 'npu-proxy') return renderGlobalProxyView(ctx, 'npu');
   return renderGlobalProxyView(ctx);
 }

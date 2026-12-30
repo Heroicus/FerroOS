@@ -1,16 +1,16 @@
 include $(TOPDIR)/rules.mk
 
 PKG_NAME:=mt76
-PKG_RELEASE:=$(if $(CONFIG_TARGET_zte_zx279133),41,4)
+PKG_RELEASE:=$(if $(CONFIG_TARGET_zte_zx279133),53,4)
 
 PKG_LICENSE:=BSD-3-Clause-Clear
 PKG_LICENSE_FILES:=
 
 PKG_SOURCE_URL:=https://github.com/openwrt/mt76
 PKG_SOURCE_PROTO:=git
-PKG_SOURCE_DATE:=2026-03-19
-PKG_SOURCE_VERSION:=39c960c3ada558b4c2e7915772483d3731573d09
-PKG_MIRROR_HASH:=7a9f8ea21eee5324e6638ace627dd305b3650ae6ca86109317d9ee83702140eb
+PKG_SOURCE_DATE:=2026-12-17
+PKG_SOURCE_VERSION:=8ff5a5a13ace9dc7156bd53644243b30d9ef7df9
+PKG_MIRROR_HASH:=0d3830403a1e03c10671eedf0cce4ad17f71132f69377de5bc839f2c2fea5e21
 
 PKG_MAINTAINER:=Felix Fietkau <nbd@nbd.name>
 PKG_USE_NINJA:=0
@@ -36,8 +36,9 @@ include $(INCLUDE_DIR)/package.mk
 ifeq ($(CONFIG_TARGET_zte_zx279133),y)
   define Build/Prepare
 	$(call Build/Prepare/Default)
-	$(call PatchDir,$(PKG_BUILD_DIR),$(CURDIR)/woe/patches,woe/)
 	$(CP) $(CURDIR)/woe/zte_woe.[ch] $(CURDIR)/woe/zte_mru.c $(PKG_BUILD_DIR)/mt7996/
+	$(CP) $(CURDIR)/woe/firmware/mt7990_rom_patch.bin $(CURDIR)/woe/firmware/mt7990_wm.bin $(PKG_BUILD_DIR)/firmware/mt7996/
+	$(call PatchDir,$(PKG_BUILD_DIR),$(CURDIR)/woe/patches,woe/)
   endef
 endif
 
@@ -197,7 +198,7 @@ endef
 define KernelPackage/mt7622-firmware
   $(KernelPackage/mt76-default)
   TITLE:=MediaTek MT7622 firmware
-  DEPENDS+=+kmod-mt7615e
+  DEPENDS+=@TARGET_mediatek_mt7622 +kmod-mt7615e
 endef
 
 define KernelPackage/mt7663-firmware-ap
@@ -428,6 +429,10 @@ NOSTDINC_FLAGS := \
 
 ifdef CONFIG_PACKAGE_MAC80211_MESH
   NOSTDINC_FLAGS += -DCONFIG_MAC80211_MESH
+endif
+
+ifdef CONFIG_PACKAGE_MAC80211_DEBUGFS
+  NOSTDINC_FLAGS += -DCONFIG_MAC80211_DEBUGFS
 endif
 
 ifdef CONFIG_PACKAGE_CFG80211_TESTMODE

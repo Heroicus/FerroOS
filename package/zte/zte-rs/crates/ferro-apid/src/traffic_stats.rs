@@ -253,8 +253,7 @@ pub fn handle_traffic_history_post(
         }
         "clear" => {
             let res = with_engine(sysroot, |eng| -> Result<String, String> {
-                eng.clear_all();
-                eng.persist_now(sysroot, now_sec)?;
+                eng.clear_all(sysroot, now_sec)?;
                 Ok(eng.render_history_json(
                     eff_range,
                     now_sec,
@@ -286,8 +285,12 @@ pub fn handle_traffic_history_post(
                 );
             }
             let res = with_engine(sysroot, |eng| -> Result<String, String> {
+                let old_interval = eng.flush_interval_sec;
                 eng.flush_interval_sec = interval;
-                eng.persist_now(sysroot, now_sec)?;
+                if let Err(e) = eng.persist_now(sysroot, now_sec) {
+                    eng.flush_interval_sec = old_interval;
+                    return Err(e);
+                }
                 Ok(eng.render_history_json(
                     eff_range,
                     now_sec,
@@ -360,32 +363,24 @@ impl TrafficEngine {
         }
     }
 
-    fn clear_all(&mut self) {
-        self.peak_rx_bps = 0;
-        self.peak_tx_bps = 0;
-        self.hourly.clear();
-        self.daily.clear();
-        self.monthly.clear();
-        for st in self.interfaces.values_mut() {
-            st.rx_bytes = 0;
-            st.tx_bytes = 0;
-            st.rx_bps = 0;
-            st.tx_bps = 0;
-        }
-        self.clients.clear();
-        self.prev_flows.clear();
-        self.scratch_flows.clear();
-        self.flows_baselined = false;
-        self.prev_ft_clients.clear();
-        self.scratch_ft_clients.clear();
-        self.ft_clients_baselined = false;
-        self.dirty = true;
+    fn clear_all(&mut self, sysroot: Option<&Path>, now_sec: u64) -> Result<(), String> {
+        // Take fresh interface baselines without copying the flow tables or counting old deltas.
+        let mut cleared = Self {
+            loaded: true,
+            flush_interval_sec: self.flush_interval_sec,
+            ..Self::default()
+        };
+        cleared.sample_interfaces(sysroot, monotonic_ms());
+        cleared.persist_now(sysroot, now_sec)?;
+        *self = cleared;
+        Ok(())
     }
 
-    fn sample_at(&mut self, sysroot: Option<&Path>, now_sec: u64, now_mono_ms: u64) {
-        let tz_offset = read_tz_offset_sec(sysroot);
-
-        // 1. Sample /proc/net/dev per-interface counters
+    fn sample_interfaces(
+        &mut self,
+        sysroot: Option<&Path>,
+        now_mono_ms: u64,
+    ) -> Vec<(String, u64, u64, u64, u64)> {
         let dev_path = resolve_in_sysroot(sysroot, "/proc/net/dev");
         let mut iface_deltas: Vec<(String, u64, u64, u64, u64)> = Vec::new();
         if let Ok(raw_dev) = fs::read_to_string(&dev_path) {
@@ -439,6 +434,21 @@ impl TrafficEngine {
             }
         }
 
+        for st in self.interfaces.values_mut() {
+            if !iface_deltas.iter().any(|d| d.0 == st.iface) {
+                st.rx_bps = 0;
+                st.tx_bps = 0;
+                st.prev_raw_rx = None;
+                st.prev_raw_tx = None;
+                st.prev_mono_ms = 0;
+            }
+        }
+        iface_deltas
+    }
+
+    fn sample_at(&mut self, sysroot: Option<&Path>, now_sec: u64, now_mono_ms: u64) {
+        let tz_offset = read_tz_offset_sec(sysroot);
+        let iface_deltas = self.sample_interfaces(sysroot, now_mono_ms);
         // Select primary WAN deltas (avoid double-counting pon + pppoe-wan + br-lan)
         let (wan_drx, wan_dtx, wan_rx_bps, wan_tx_bps) = select_primary_wan_delta(&iface_deltas);
         if wan_rx_bps > self.peak_rx_bps {
@@ -897,7 +907,7 @@ impl TrafficEngine {
         }
         w.end_arr();
         w.key_arr("clients");
-        for c in self.ranked_clients() {
+        for c in self.clients.values() {
             w.begin_obj();
             w.kv_str("mac", &c.mac);
             w.kv_str("ip", &c.ip);
@@ -1002,7 +1012,6 @@ impl TrafficEngine {
                 .cmp(&a.rx_bytes.saturating_add(a.tx_bytes))
                 .then_with(|| a.mac.cmp(&b.mac))
         });
-        list.truncate(MAX_CLIENTS_RETURNED);
         list
     }
 
@@ -1065,6 +1074,11 @@ impl TrafficEngine {
         w.kv_u64("peak_rx_bps", range_peak_rx);
         w.kv_u64("peak_tx_bps", range_peak_tx);
         w.kv_u64("client_count", clients.len() as u64);
+        w.kv_u64("returned_count", clients.len().min(MAX_CLIENTS_RETURNED) as u64);
+        let client_total = clients.iter().fold(0u64, |sum, c| {
+            sum.saturating_add(c.rx_bytes).saturating_add(c.tx_bytes)
+        });
+        w.kv_u64("client_total_bytes", client_total);
         w.end_obj();
 
         write_buckets_arr(&mut w, "series", &series);
@@ -1078,12 +1092,13 @@ impl TrafficEngine {
             w.kv_u64("tx_bytes", st.tx_bytes);
             w.kv_u64("rx_bps", st.rx_bps);
             w.kv_u64("tx_bps", st.tx_bps);
+            w.kv_bool("online", st.prev_raw_rx.is_some());
             w.end_obj();
         }
         w.end_arr();
 
         w.key_arr("clients");
-        for c in clients {
+        for c in clients.into_iter().take(MAX_CLIENTS_RETURNED) {
             w.begin_obj();
             w.kv_str("mac", &c.mac);
             w.kv_str("ip", &c.ip);
@@ -1133,6 +1148,7 @@ impl TrafficEngine {
             w.kv_u64("tx_bytes", st.tx_bytes);
             w.kv_u64("rx_bps", st.rx_bps);
             w.kv_u64("tx_bps", st.tx_bps);
+            w.kv_bool("online", st.prev_raw_rx.is_some());
             w.end_obj();
         }
         w.end_arr();
@@ -1416,6 +1432,10 @@ fn parse_proc_net_dev(text: &str) -> Vec<(String, u64, u64)> {
     out
 }
 
+fn is_wireless_iface(iface: &str) -> bool {
+    iface.starts_with("phy") || iface.starts_with("wl") || iface.starts_with("zte-mld")
+}
+
 fn is_tracked_iface(iface: &str) -> bool {
     if iface.is_empty()
         || iface == "lo"
@@ -1439,8 +1459,7 @@ fn is_tracked_iface(iface: &str) -> bool {
         || iface.starts_with("xfrm")
         || iface.starts_with("wg")
         || iface.starts_with("usb")
-        || iface.starts_with("phy")
-        || iface.starts_with("wl")
+        || is_wireless_iface(iface)
 }
 
 fn iface_display_label(iface: &str) -> String {
@@ -1462,7 +1481,7 @@ fn iface_display_label(iface: &str) -> String {
         format!("WireGuard ({iface})")
     } else if iface.starts_with("usb") {
         format!("USB 网卡 ({iface})")
-    } else if iface.starts_with("phy") || iface.starts_with("wl") {
+    } else if is_wireless_iface(iface) {
         format!("无线接口 ({iface})")
     } else {
         iface.to_string()
@@ -1550,7 +1569,7 @@ fn select_primary_wan_delta(deltas: &[(String, u64, u64, u64, u64)]) -> (u64, u6
     if let Some(res) = sum_group(&|s| s == "br-lan", true) {
         return res;
     }
-    sum_group(&|_| true, false).unwrap_or((0, 0, 0, 0))
+    sum_group(&|s| !is_wireless_iface(s), false).unwrap_or((0, 0, 0, 0))
 }
 
 fn parse_flowtable_client_line(line: &str) -> Option<(String, u64, u64)> {
@@ -1951,6 +1970,57 @@ mod tests {
     }
 
     #[test]
+    fn mld_is_wireless_not_wan_and_missing_or_cleared_counters_rebaseline() {
+        let dir = mk_temp_sysroot("mld");
+        let root = Some(dir.as_path());
+        let mut eng = TrafficEngine::default();
+        let write = |n| fs::write(dir.join("proc/net/dev"), format!(
+            "Inter-|\n face |\nwan: {n} 0 0 0 0 0 0 0 {n} 0\nzte-mld0: {n} 0 0 0 0 0 0 0 {n} 0\n"
+        )).unwrap();
+        write(100);
+        eng.sample_at(root, 100, 1000);
+        write(200);
+        eng.sample_at(root, 110, 11000);
+        let mld = &eng.interfaces["zte-mld0"];
+        assert!(mld.label.contains("无线"));
+        assert_eq!((mld.rx_bytes, mld.tx_bps, eng.hourly[0].rx_bytes), (100, 80, 100));
+        fs::write(dir.join("proc/net/dev"), "").unwrap();
+        eng.sample_at(root, 120, 21000);
+        assert_eq!(eng.interfaces["zte-mld0"].tx_bps, 0);
+        write(300);
+        eng.sample_at(root, 130, 31000);
+        assert_eq!(eng.interfaces["zte-mld0"].rx_bytes, 100);
+        write(380);
+        eng.clear_all(root, 140).unwrap();
+        write(400);
+        eng.sample_at(root, 150, 51000);
+        assert_eq!(eng.interfaces["zte-mld0"].rx_bytes, 20);
+        assert_eq!(eng.hourly[0].tx_bytes, 20);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn persist_failure_preserves_counters_and_interval() {
+        let dir = mk_temp_sysroot("persist_failure");
+        let root = Some(dir.as_path());
+        fs::create_dir(dir.join("etc/ferro/traffic-stats.json")).unwrap();
+        with_engine(root, |eng| eng.add_to_rings(100, 0, 42, 10, 1, 2));
+        for body in [r#"{"action":"clear"}"#, r#"{"action":"set_config","flush_interval_sec":301}"#] {
+            let res = handle_traffic_history_post(
+                &mk_req("/api/traffic/history", "", body), root, &BoardCapabilities::g100s_17n3(), "test",
+            );
+            assert_eq!(res.status, 500);
+            sample_tick(root);
+            with_engine(root, |eng| {
+                assert_eq!(eng.hourly[0].rx_bytes, 42);
+                assert_eq!(eng.flush_interval_sec, DEFAULT_FLUSH_INTERVAL_SEC);
+                assert!(!eng.dirty);
+            });
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn civil_calendar_and_posix_tz_parse_are_exact() {
         assert_eq!(parse_posix_tz_offset("CST-8"), Some(8 * 3600));
         assert_eq!(parse_posix_tz_offset("UTC0"), Some(0));
@@ -2262,7 +2332,7 @@ ipv6 10 tcp 6 59 ESTABLISHED src=2001:db8:10::20 dst=2606:4700:4700::1111 sport=
         }
         assert_eq!(eng.monthly.len(), MONTHLY_RING_CAP);
 
-        for i in 0..80u8 {
+        for i in 0..128u8 {
             let mac = format!("02:00:00:00:00:{i:02x}");
             eng.clients.insert(
                 mac.clone(),
@@ -2275,10 +2345,21 @@ ipv6 10 tcp 6 59 ESTABLISHED src=2001:db8:10::20 dst=2606:4700:4700::1111 sport=
                     last_seen: base,
                 },
             );
+            if i == 64 || i == 127 {
+                let n = eng.clients.len();
+                let mut reloaded = TrafficEngine::default();
+                reloaded.load_from_json(&eng.serialize_persist_json(base));
+                assert_eq!(reloaded.clients, eng.clients);
+                assert_eq!(eng.render_export_json(base, tz).matches(r#""mac":"#).count(), n);
+                assert_eq!(eng.render_export_csv().matches("client,").count(), n);
+                let body = eng.render_history_json("all", base, tz, None, None);
+                assert_eq!(extract_json_u64(&body, "client_count"), Some(n as u64));
+                let total = eng.clients.values().map(|c| c.rx_bytes + c.tx_bytes).sum();
+                assert_eq!(extract_json_u64(&body, "client_total_bytes"), Some(total));
+                assert_eq!(body.matches(r#""mac":"#).count(), MAX_CLIENTS_RETURNED);
+                assert!(body.contains(&format!("host-{i}")));
+            }
         }
-        let top = eng.ranked_clients();
-        assert_eq!(top.len(), MAX_CLIENTS_RETURNED);
-        assert_eq!(top[0].hostname, "host-79");
     }
 
     #[test]

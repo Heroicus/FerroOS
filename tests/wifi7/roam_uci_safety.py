@@ -37,7 +37,25 @@ typedef uint32_t u32;
 #define WLAN_EID_SSID 0
 #define UBUS_STATUS_INVALID_ARGUMENT 2
 #define UBUS_STATUS_UNKNOWN_ERROR 7
+#define BLOBMSG_TYPE_UNSPEC 0
+#define BLOBMSG_TYPE_TABLE 2
+#define BLOBMSG_TYPE_INT8 7
+#define BLOBMSG_TYPE_INT16 6
+#define BLOBMSG_TYPE_INT64 4
+#define BLOBMSG_TYPE_BOOL BLOBMSG_TYPE_INT8
 #define BLOBMSG_TYPE_STRING 3
+#define WLAN_BEACON_REQUEST_SUBELEM_SSID 0
+#define WLAN_BEACON_REQUEST_SUBELEM_DETAIL 2
+#define WLAN_BEACON_REQUEST_SUBELEM_REQUEST 10
+#define WLAN_BEACON_REQUEST_SUBELEM_AP_CHANNEL 51
+#define WLAN_BEACON_REQUEST_SUBELEM_LAST_INDICATION 164
+#define get_hapd_from_object(obj) container_of(obj, struct hostapd_data, ubus.obj)
+#define hostapd_ubus_sta_bss(h,a,sta) ((void)(sta), (h))
+#define blobmsg_cast_u64(a) blobmsg_get_u32(a)
+#define blobmsg_get_bool(a) (!!blobmsg_get_u32(a))
+#define blob_buf_init(...) ((void)0)
+#define blobmsg_add_u32(...) ((void)0)
+#define ubus_send_reply(...) ((void)0)
 #define BLOBMSG_TYPE_INT32 5
 #define BLOBMSG_TYPE_ARRAY 1
 #define container_of(p, t, m) ((t *)((char *)(p) - offsetof(t, m)))
@@ -60,7 +78,13 @@ struct blob_attr {
 
 static struct blob_attr *mock_tb[16];
 static int blobmsg_parse(const struct blobmsg_policy *p, int n, struct blob_attr **tb, void *d, int l) {
-    (void)p; (void)d; (void)l;
+    (void)p; (void)l;
+    if (d) {
+        assert(n == 2);
+        tb[0] = (struct blob_attr *)d;
+        tb[1] = tb[0] + 1;
+        return 0;
+    }
     memcpy(tb, mock_tb, n * sizeof(*tb));
     return 0;
 }
@@ -68,7 +92,7 @@ static void *blob_data(struct blob_attr *a) { (void)a; return NULL; }
 static int blob_len(struct blob_attr *a) { (void)a; return 0; }
 static int blobmsg_type(struct blob_attr *a) { return a->type; }
 static u32 blobmsg_get_u32(struct blob_attr *a) { return a->u32_val; }
-static void *blobmsg_data(struct blob_attr *a) { return (void *)a->str_val; }
+static void *blobmsg_data(struct blob_attr *a) { return a->type == BLOBMSG_TYPE_TABLE ? (void *)a->children : (void *)a->str_val; }
 static int blobmsg_data_len(struct blob_attr *a) { return a->str_len; }
 #define blobmsg_for_each_attr(pos, attr, rem) \
     for (rem = (attr)->n_children, pos = (attr)->children; rem > 0; rem--, pos++)
@@ -197,6 +221,14 @@ int main(void) {
     assert(hostapd_rrm_beacon_req(NULL, &hapd.ubus.obj, NULL, NULL, NULL) == UBUS_STATUS_INVALID_ARGUMENT);
     assert(send_calls == 1);
 
+    /* New netifd callers use tables. They must encode the same channel IE. */
+    struct blob_attr table_fields[] = { op, mk_arr(g1 + 1, 3) };
+    struct blob_attr table = { .type = BLOBMSG_TYPE_TABLE, .children = table_fields };
+    struct blob_attr upstream = mk_arr(&table, 1);
+    mock_tb[BEACON_REQ_SSID] = &ssid;
+    mock_tb[BEACON_REQ_CHANNEL_REPORTS] = &upstream;
+    assert(!hostapd_rrm_beacon_req(NULL, &hapd.ubus.obj, NULL, NULL, NULL));
+    assert(send_calls == 2 && last_req_len == 28 && !memcmp(last_req + 22, expected_tail, 6));
     return 0;
 }
 '''

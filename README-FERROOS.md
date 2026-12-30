@@ -1,4 +1,4 @@
-# FerroOS v6.1.5 — 纯 Rust 多平台光猫与万兆硬路由操作系统
+# FerroOS v6.2.0 — 纯 Rust 多平台光猫与万兆硬路由操作系统
 
 <p align="center">
   <strong>Zero-LuCI · Pure-Rust Control Plane · Glacier Blue Shadcn UI · 5 大 SoC 家族 / 19 款设备</strong><br/>

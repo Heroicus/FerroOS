@@ -41,10 +41,10 @@ pub use qos::{
 pub use pon::{handle_wan_pon_get, handle_wan_pon_set, has_pon_hardware_node};
 pub(crate) use pon::handle_wan_pon_set_with_sysroot;
 
-// ---- devices (3 pub(crate)) ----
+// ---- devices (6 pub(crate)) ----
 pub(crate) use devices::{
-    is_port_available_for_wan_bridge, ports_occupied_by_other_bridges,
-    validate_mgmt_bridge_candidate,
+    is_port_available_for_wan_bridge, is_wired_lan_port, lock_net_op,
+    ports_occupied_by_other_bridges, resolve_mgmt_bridge_info, validate_mgmt_bridge_candidate,
 };
 
 // ---- wan (8 pub + 2 pub(crate)) ----
@@ -63,6 +63,7 @@ pub use wireless::{
 };
 pub(crate) use wireless::{
     classify_set_mlo_reply, handle_wireless_state_post_with_sysroot, is_uci_11r_enabled,
-    reject_11r_if_mlo_active, resolve_primary_wifi_targets, select_primary_ap_for_radio,
-    select_primary_mlo_section, try_lock_wifi_write, SetMloReplyOutcome, WIFI7_LOCK_PATH,
+    max_txpower_dbm, reject_11r_if_mlo_active, resolve_primary_wifi_targets,
+    select_primary_ap_for_radio, select_primary_mlo_section, spawn_full_wifi_restart,
+    try_lock_wifi_write, SetMloReplyOutcome, WIFI7_LOCK_PATH,
 };

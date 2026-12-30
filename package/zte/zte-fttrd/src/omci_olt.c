@@ -262,10 +262,13 @@ bool omci_mib_is_priority_std(uint16_t me_class)
 	case 280U: /* Traffic Descriptor */
 	case 281U: /* Multicast GEM Interworking TP */
 	case 296U: /* Ethernet PMHD 3 */
+	case 309U: /* Multicast Operations Profile */
+	case 310U: /* Multicast Subscriber Config Info */
 	case 321U: /* Ethernet Frame PMHD Downstream */
 	case 322U: /* Ethernet Frame PMHD Upstream */
 	case 329U: /* VEIP */
 	case 334U: /* Ethernet Frame Extended PM */
+	case 349U: /* Power over Ethernet Control (PoE) */
 		return true;
 	default:
 		return false;
@@ -469,6 +472,96 @@ static void omci_build_uni_speed_mode(struct fttr_omci_cmd *cmd,
 	cmd->me_inst = uni_inst;
 	put16(&cmd->c[0], 0x2000U); /* Attr 3: Auto detection configuration */
 	cmd->c[2] = code;
+}
+
+/* ITU-T G.988 §9.5.1 PPTP Ethernet UNI Attr 15: Power control (0=off, 1=on) */
+static void omci_build_uni_poe_power(struct fttr_omci_cmd *cmd,
+				     uint16_t uni_inst, bool enable)
+{
+	memset(cmd, 0, sizeof(*cmd));
+	cmd->type = OMCI_ACT_SET;
+	cmd->me_class = 11U;  /* PPTP Ethernet UNI */
+	cmd->me_inst = uni_inst;
+	put16(&cmd->c[0], 0x0002U); /* Attr 15: Power control */
+	cmd->c[2] = enable ? 0x01U : 0x00U;
+}
+
+/* ITU-T G.988 §9.5.6 ME 349 (Power over Ethernet control) Attr 3 Operational state */
+static void omci_build_poe_me349_oper(struct fttr_omci_cmd *cmd,
+				      uint16_t poe_inst, bool enable)
+{
+	memset(cmd, 0, sizeof(*cmd));
+	cmd->type = OMCI_ACT_SET;
+	cmd->me_class = 349U; /* Power over Ethernet control */
+	cmd->me_inst = poe_inst;
+	put16(&cmd->c[0], 0x2000U); /* Attr 3: Operational state (0=enabled, 1=disabled) */
+	cmd->c[2] = enable ? 0x00U : 0x01U;
+	cmd->silent_err = true;
+}
+
+/* ITU-T G.988 §9.5.6 ME 349 Attr 6 Power priority (1=critical, 2=high, 3=low) */
+static void omci_build_poe_me349_priority(struct fttr_omci_cmd *cmd,
+					  uint16_t poe_inst, uint8_t priority)
+{
+	memset(cmd, 0, sizeof(*cmd));
+	cmd->type = OMCI_ACT_SET;
+	cmd->me_class = 349U; /* Power over Ethernet control */
+	cmd->me_inst = poe_inst;
+	put16(&cmd->c[0], 0x0400U); /* Attr 6: Power priority */
+	cmd->c[2] = priority;
+	cmd->silent_err = true;
+}
+
+/* ZTE vendor LED control ME (default ME 65322, Attr 1: 0=off, 1=on) */
+static void omci_build_vendor_led_set(struct fttr_omci_cmd *cmd,
+				      uint16_t me_class, uint16_t me_inst,
+				      bool enable)
+{
+	memset(cmd, 0, sizeof(*cmd));
+	cmd->type = OMCI_ACT_SET;
+	cmd->me_class = me_class;
+	cmd->me_inst = me_inst;
+	put16(&cmd->c[0], 0x8000U); /* Attr 1: LED enable */
+	cmd->c[2] = enable ? 0x01U : 0x00U;
+}
+
+static bool omci_mib_find_me(const struct fttr_onu *onu, uint16_t me_class,
+			     int32_t want_inst, uint8_t port_hint,
+			     uint16_t *found_inst)
+{
+	if (!onu || !onu->mib_entries || onu->mib_count == 0U)
+		return false;
+
+	if (want_inst >= 0) {
+		uint16_t target = (uint16_t)want_inst;
+
+		for (uint32_t i = 0U; i < onu->mib_count; i++) {
+			if (onu->mib_entries[i].me_class == me_class &&
+			    onu->mib_entries[i].me_inst == target) {
+				if (found_inst)
+					*found_inst = target;
+				return true;
+			}
+		}
+		return false;
+	}
+
+	uint8_t match_idx = 0U;
+	for (uint32_t i = 0U; i < onu->mib_count; i++) {
+		if (onu->mib_entries[i].me_class != me_class)
+			continue;
+		uint16_t inst = onu->mib_entries[i].me_inst;
+
+		match_idx++;
+		if (port_hint == 0U ||
+		    (uint8_t)(inst & 0x00ffU) == port_hint ||
+		    match_idx == port_hint) {
+			if (found_inst)
+				*found_inst = inst;
+			return true;
+		}
+	}
+	return false;
 }
 
 /* ME 84 VLAN tagging filter data (ITU-T G.988 9.3.11) on UNI bridge port */
@@ -1877,6 +1970,100 @@ int omci_olt_set_rate_limit(struct fttr_ctx *ctx, struct fttr_onu *onu,
 	fttr_log_info("onu=%u rate_limit us=%u kbps ds=%u kbps\n",
 		      onu->onu_id, onu->rate_limit_us_kbps,
 		      onu->rate_limit_ds_kbps);
+	return 0;
+}
+
+int omci_olt_set_poe_control(struct fttr_ctx *ctx, struct fttr_onu *onu,
+			     uint8_t port, bool enable, int32_t me_inst,
+			     int32_t max_power_mw)
+{
+	uint16_t poe_inst = 0U;
+	uint16_t uni_inst;
+	uint8_t need = 2U;
+
+	if (!ctx || !onu || !onu->present || !onu->online)
+		return -ENOLINK;
+	if (ctx->omci_sock < 0)
+		return -EBADF;
+	if (port < 1U || port > FTTR_MAX_UNIS)
+		return -EINVAL;
+	if (me_inst < -1 || me_inst > 0xffff)
+		return -EINVAL;
+	if (max_power_mw != -1 && (max_power_mw < 1000 || max_power_mw > 90000))
+		return -EINVAL;
+	if (!omci_mib_find_me(onu, 349U, me_inst, port, &poe_inst))
+		return -EOPNOTSUPP;
+
+	if (max_power_mw > 0)
+		need++;
+	if (onu->ctrl_count + need > FTTR_OMCI_CTRL_Q_SIZE)
+		return -ENOSPC;
+
+	uni_inst = (port <= onu->omci_uni_cnt && onu->omci_uni[port - 1U] != 0U) ?
+		   onu->omci_uni[port - 1U] : poe_inst;
+
+	struct fttr_omci_cmd cmd_uni, cmd_poe;
+
+	omci_build_uni_poe_power(&cmd_uni, uni_inst, enable);
+	int rc = omci_ctrl_enqueue(ctx, onu, &cmd_uni);
+	if (rc < 0)
+		return rc;
+
+	omci_build_poe_me349_oper(&cmd_poe, poe_inst, enable);
+	rc = omci_ctrl_enqueue(ctx, onu, &cmd_poe);
+	if (rc < 0)
+		return rc;
+
+	if (max_power_mw > 0) {
+		struct fttr_omci_cmd cmd_prio;
+		uint8_t prio = (max_power_mw >= 25000) ? 1U :
+			       (max_power_mw >= 15000) ? 2U : 3U;
+
+		omci_build_poe_me349_priority(&cmd_prio, poe_inst, prio);
+		rc = omci_ctrl_enqueue(ctx, onu, &cmd_prio);
+		if (rc < 0)
+			return rc;
+	}
+
+	fttr_log_info("onu=%u port=%u poe_control %s (ME 11=0x%04x, ME 349=0x%04x, max_mw=%d)\n",
+		      onu->onu_id, port, enable ? "enable" : "disable",
+		      uni_inst, poe_inst, max_power_mw);
+	return 0;
+}
+
+int omci_olt_set_led_control(struct fttr_ctx *ctx, struct fttr_onu *onu,
+			     bool enable, int32_t me_class, int32_t me_inst)
+{
+	uint16_t target_class;
+	uint16_t target_inst = 0U;
+
+	if (!ctx || !onu || !onu->present || !onu->online)
+		return -ENOLINK;
+	if (ctx->omci_sock < 0)
+		return -EBADF;
+	if (me_class < 0)
+		target_class = 65322U; /* ZTE vendor LED control ME */
+	else if (me_class >= 65280 && me_class <= 65535)
+		target_class = (uint16_t)me_class;
+	else
+		return -EINVAL;
+	if (me_inst < -1 || me_inst > 0xffff)
+		return -EINVAL;
+	if (!omci_mib_find_me(onu, target_class, me_inst, 0U, &target_inst))
+		return -EOPNOTSUPP;
+	if (onu->ctrl_count + 1U > FTTR_OMCI_CTRL_Q_SIZE)
+		return -ENOSPC;
+
+	struct fttr_omci_cmd cmd;
+
+	omci_build_vendor_led_set(&cmd, target_class, target_inst, enable);
+	int rc = omci_ctrl_enqueue(ctx, onu, &cmd);
+	if (rc < 0)
+		return rc;
+
+	fttr_log_info("onu=%u led_control %s (ME %u inst=0x%04x)\n",
+		      onu->onu_id, enable ? "on" : "off",
+		      target_class, target_inst);
 	return 0;
 }
 

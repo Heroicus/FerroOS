@@ -1,0 +1,124 @@
+From: FerroOS Kernel Team <dev@ferroos.local>
+Subject: [PATCH] net: zx279133: calibrate WAN-DL PLCR 4095 byte-unit burst + wire overhead and gate SQM hi_stage to classified apps
+
+Eliminate downstream hardware-SQM throughput jitter and false Q6/Q7 throttling
+verified empirically on live ZX279133 XGPON + Wi-Fi 7 hardware:
+
+1. In drivers/net/ethernet/zte/zx279133-meter.c (`zx279133_meter_wan_dl_pipe_set`):
+   - Live 100 Mbps step calibration proved hardware PLCR `cbs`/`ebs` uses 1-byte
+     raw units and meters full L2 + PPPoE + `packet_offset=24` wire bytes
+     (+6.34% over TCP payload goodput).
+   - Compensate hardware CIR/PIR tokens by +8.0% wire overhead (covering both
+     IPv4 +6.34% and IPv6 +7.86% PPPoE+VLAN+24B overhead while keeping nominal
+     `sqm_wan_dl_{cir,pir}_bps` readback exact) and size both `cbs` and coupled `ebs` to 100 ms of wire rate
+     (`clamp(rate_wire / 80, 131072, 16777216)`): absorbs XGPON/Wi-Fi 7
+     micro-bursts without delaying autorate cuts, while eliminating the tiny
+     `eir_tok` RED drop cliff. Raise fallback ECN CIR ratio from 90% to 96%.
+2. In net/netfilter/nf_flow_table_sqm.c:
+   - Only count small-packet Q1 interactive frames (`q == 1 && bytes <= pkts * 512`)
+     toward `hi_rt_window_pkts`.
+   - Gate `nf_sqm_note_hi_traffic()` in `nf_flow_sqm_account()` and
+     `nf_flow_sqm_account_scope()` to verified classified apps (`cat_id != 0 ||
+     app_id != 0`), calling `nf_sqm_refresh_hi_busy(sqm, false)` otherwise so
+     untrusted LAN DSCP PCDN swarms and generic port marks never latch
+     `hi_stage = 2` (HEAVY_FG) and throttle normal downloads.
+
+Signed-off-by: FerroOS Kernel Team <dev@ferroos.local>
+---
+--- a/drivers/net/ethernet/zte/zx279133-meter.c
++++ b/drivers/net/ethernet/zte/zx279133-meter.c
+@@ -600,7 +600,7 @@
+ 	struct zte_nppt_plcr_profile wanted, actual;
+ 	struct zx279133_meter_pool *p;
+ 	struct zte_nppt_meter *m;
+-	u64 cir_tok, eir_tok = 0, cbs, ebs = 0;
++	u64 cir_wire, pir_wire, cir_tok, pir_tok, eir_tok = 0, cbs, ebs = 0;
+ 	int ret;
+ 
+ 	if (!pool || !eth)
+@@ -624,25 +624,33 @@
+ 	}
+ 
+ 	if (!cir_bps || cir_bps > pir_bps)
+-		cir_bps = ecn_mark ? div_u64(pir_bps * 90ULL, 100ULL) : pir_bps;
++		cir_bps = ecn_mark ? div_u64(pir_bps * 96ULL, 100ULL) : pir_bps;
++	/*
++	 * Hardware PLCR meters L2 + PPPoE/VLAN + packet_offset=24 (+6.34% IPv4,
++	 * +7.86% IPv6 over TCP payload goodput); compensate token rate by +8.0%
++	 * so configured download kbps matches Ethernet SSCH goodput 1:1 on both
++	 * IPv4 and IPv6 while keeping nominal sqm_wan_dl_{cir,pir}_bps exact.
++	 */
++	cir_wire = div_u64(cir_bps * 1080ULL, 1000ULL);
++	pir_wire = div_u64(pir_bps * 1080ULL, 1000ULL);
+ 	{
+ 		u32 unit_bps = zx279133_meter_unit_bps(eth);
+ 
+-		cir_tok = max_t(u64, div_u64(cir_bps, unit_bps), 1ULL);
+-		if (pir_bps > cir_bps) {
+-			u64 pir_tok = max_t(u64, div_u64(pir_bps, unit_bps),
+-					    cir_tok + 1ULL);
++		cir_tok = max_t(u64, div_u64(cir_wire, unit_bps), 1ULL);
++		pir_tok = cir_tok;
++		if (pir_wire > cir_wire) {
++			pir_tok = max_t(u64, div_u64(pir_wire, unit_bps),
++					cir_tok + 1ULL);
+ 
+ 			eir_tok = pir_tok - cir_tok;
+ 		}
+ 	}
+ 	if (cir_tok > 0x3ffffULL || eir_tok > 0x3ffffULL)
+ 		return -ERANGE;
+-	cbs = min_t(u64, max_t(u64, cir_tok * (64ULL * 26ULL), 16384ULL),
+-		    0x7ffffffULL);
++	/* Empirically calibrated 1-byte raw CBS/EBS unit: 100 ms burst cushion. */
++	cbs = clamp_t(u64, div_u64(cir_wire, 80ULL), 131072ULL, 16777216ULL);
+ 	if (eir_tok)
+-		ebs = min_t(u64, max_t(u64, eir_tok * (64ULL * 26ULL), 16384ULL),
+-			    0x7ffffffULL);
++		ebs = clamp_t(u64, div_u64(pir_wire, 80ULL), 131072ULL, 16777216ULL);
+ 	wanted = (struct zte_nppt_plcr_profile) {
+ 		.cir = (u32)cir_tok,
+ 		.cbs = (u32)cbs,
+--- a/net/netfilter/nf_flow_table_sqm.c
++++ b/net/netfilter/nf_flow_table_sqm.c
+@@ -4631,7 +4631,8 @@
+ 	if (q <= 2U) {
+ 		u64 b = (u64)atomic64_add_return(bytes, &sqm->hi_window_bytes);
+ 		u64 p = (u64)atomic64_add_return(pkts, &sqm->hi_window_pkts);
+-		u64 rp = (u64)atomic64_add_return(pkts, &sqm->hi_rt_window_pkts);
++		u64 rp = (q == 1U && pkts > 0 && bytes <= pkts * 512ULL) ?
++			(u64)atomic64_add_return(pkts, &sqm->hi_rt_window_pkts) : 0ULL;
+ 
+ 		if (READ_ONCE(sqm->hi_prio_busy) < NF_SQM_HI_HEAVY &&
+ 		    (b >= NF_SQM_HI_LIGHT_MIN_BPS ||
+@@ -4829,10 +4830,15 @@
+ 	    nf_sqm_flow_queue(sqm, flow, NULL, NULL);
+ 	atomic64_add(pkts, &sqm->qstats[q].pkts);
+ 	atomic64_add(bytes, &sqm->qstats[q].bytes);
+-	if (nf_sqm_split_active(sqm))
+-		nf_sqm_note_hi_traffic(sqm, q, pkts, bytes);
+-	else if (READ_ONCE(sqm->mac_rules_count) > 0)
++	if (nf_sqm_split_active(sqm)) {
++		if (READ_ONCE(flow->sqm_cat_id) != 0U ||
++		    READ_ONCE(flow->sqm_app_id) != 0U)
++			nf_sqm_note_hi_traffic(sqm, q, pkts, bytes);
++		else
++			nf_sqm_refresh_hi_busy(sqm, false);
++	} else if (READ_ONCE(sqm->mac_rules_count) > 0) {
+ 		nf_sqm_refresh_hi_busy(sqm, false);
++	}
+ 
+ 	if (dir >= 0 && dir < FLOW_OFFLOAD_DIR_MAX) {
+ 		atomic64_add(bytes, &flow->sqm_bytes[dir]);
+@@ -5018,7 +5024,10 @@
+ 
+ 	atomic64_add(pkts, &sqm->qstats[q].pkts);
+ 	atomic64_add(bytes, &sqm->qstats[q].bytes);
+-	nf_sqm_note_hi_traffic(sqm, q, pkts, bytes);
++	if (cat_id != 0U || app_id != 0U)
++		nf_sqm_note_hi_traffic(sqm, q, pkts, bytes);
++	else
++		nf_sqm_refresh_hi_busy(sqm, false);
+ 
+ 	if (mac_slot > 0 && mac_slot <= NF_SQM_MAX_MACS && bytes > 0) {
+ 		spin_lock_bh(&sqm->lock);

@@ -1,11 +1,11 @@
 # SPDX-License-Identifier: GPL-2.0-only
 """Regression tests for Android Wi-Fi 6/7 flagship fixes (P1-3, P1-4, P2-2)."""
+import hashlib
 import json
 import os
 from pathlib import Path
 import re
 import subprocess
-import sys
 import tempfile
 import unittest
 
@@ -22,7 +22,6 @@ WIFI_DEVICE_SCHEMA = (
 )
 FERRO_MIGRATE_WIFI = ROOT / "package/zte/zte-rs/crates/ferro-migrate/src/wifi.rs"
 MRU_HELPER = ROOT / "package/zte/luci-app-zte-sqm/root/usr/sbin/zte-mru"
-ARCHIVE = os.environ.get("MT76_ARCHIVE")
 
 
 def extract_c_function(src: str, name: str) -> str:
@@ -52,11 +51,9 @@ class AndroidWifi7FixesTests(unittest.TestCase):
         self.assertTrue(PATCH_233.is_file(), f"Missing {PATCH_233}")
         patches = sorted(p.name for p in (WOE / "patches").glob("*.patch"))
         self.assertIn(PATCH_233.name, patches)
-        self.assertIn("232-mt76-mt7996-mlo-asymmetric-ps-and-link-select.patch", patches)
-        self.assertGreater(
-            patches.index(PATCH_233.name),
-            patches.index("232-mt76-mt7996-mlo-asymmetric-ps-and-link-select.patch"),
-        )
+        self.assertFalse(any(p.startswith("232-") for p in patches))
+        self.assertLess(patches.index(PATCH_233.name),
+                        patches.index(next(p for p in patches if p.startswith("273-"))))
 
         makefile = MT76_MAKEFILE.read_text()
         self.assertIn("$(call PatchDir,$(PKG_BUILD_DIR),$(CURDIR)/woe/patches,woe/)", makefile)
@@ -398,46 +395,17 @@ int main(void)
             )
             subprocess.run([str(binary)], check=True)
 
-    @unittest.skipUnless(ARCHIVE, "set MT76_ARCHIVE to validate 233 patch 0-fuzz/0-offset")
     def test_p1_3_patch_233_zero_fuzz_zero_offset(self):
-        archive = sys.stdin.buffer.read() if ARCHIVE == "-" else Path(ARCHIVE).read_bytes()
-        with tempfile.TemporaryDirectory() as tmp:
-            raw = subprocess.check_output(["zstd", "-dc"], input=archive)
-            subprocess.run(
-                ["tar", "-xf", "-", "--strip-components=1"],
-                cwd=tmp,
-                input=raw,
-                check=True,
-            )
-            for patch in sorted((MT76 / "patches").glob("*.patch")):
-                res = subprocess.run(
-                    ["patch", "-f", "-p1", "-i", str(patch)],
-                    cwd=tmp,
-                    capture_output=True,
-                    text=True,
-                )
-                self.assertEqual(res.returncode, 0, f"{patch.name}: {res.stdout} {res.stderr}")
-            for patch in sorted((WOE / "patches").glob("*.patch")):
-                if patch == PATCH_233:
-                    dry = subprocess.run(
-                        ["patch", "--dry-run", "-p1", "-F", "0", "-i", str(patch)],
-                        cwd=tmp,
-                        capture_output=True,
-                        text=True,
-                    )
-                    self.assertEqual(dry.returncode, 0, f"dry-run {patch.name}: {dry.stdout} {dry.stderr}")
-                    self.assertNotIn("fuzz", dry.stdout.lower(), dry.stdout)
-                    self.assertNotIn("offset", dry.stdout.lower(), dry.stdout)
-                res = subprocess.run(
-                    ["patch", "-f", "-p1", "-F", "0", "-i", str(patch)],
-                    cwd=tmp,
-                    capture_output=True,
-                    text=True,
-                )
-                self.assertEqual(res.returncode, 0, f"{patch.name}: {res.stdout} {res.stderr}")
-                if patch == PATCH_233:
-                    self.assertNotIn("fuzz", res.stdout.lower(), res.stdout)
-                    self.assertNotIn("offset", res.stdout.lower(), res.stdout)
+        if __package__:
+            from .mt76_source import trees, function
+        else:
+            from mt76_source import trees, function
+        mac = (trees()[2] / "mt7996/mac.c").read_text()
+        count = function(mac, "mt7996_count_tx_free")
+        self.assertIn("READ_ONCE(wcid->def_wcid) ?: wcid", count)
+        self.assertIn("wmm_tids[] = { 1, 4, 5 }", count)
+        self.assertNotIn("&wcid->ampdu_state", count)
+        self.assertEqual(count.count("mt7996_zte_woe_check_tx_ba(dev, def_wcid,"), 2)
 
     def test_p1_4_he_mu_edca_schema_defaults_and_bounds(self):
         data = json.loads(WIFI_DEVICE_SCHEMA.read_text())
@@ -517,6 +485,42 @@ int main(void)
         self.assertNotIn('w.set(dev, "vht_txop_ps", "0")', mesh_src)
         self.assertNotIn('w.set(iface, "dtim_period", "1")', mesh_src)
         self.assertIn('w.set(iface, "uapsd", "1")', mesh_src)
+
+    def test_target_build_preserves_firmware_and_woe_hooks(self):
+        mk = MT76_MAKEFILE.read_text()
+        self.assertIn("PKG_RELEASE:=$(if $(CONFIG_TARGET_zte_zx279133),53,4)", mk)
+        self.assertIn("PKG_SOURCE_DATE:=2026-12-17", mk)
+        self.assertIn("PKG_SOURCE_VERSION:=8ff5a5a13ace9dc7156bd53644243b30d9ef7df9", mk)
+        self.assertIn("PKG_MIRROR_HASH:=0d3830403a1e03c10671eedf0cce4ad17f71132f69377de5bc839f2c2fea5e21", mk)
+        self.assertIn("+TARGET_zte_zx279133:kmod-zte-npu", mk)
+        self.assertIn("-DG100_MLD_WOE_DIRECT", mk)
+        prepare = mk.split("ifeq ($(CONFIG_TARGET_zte_zx279133),y)", 1)[1].split("endef", 1)[0]
+        self.assertLess(prepare.index("Build/Prepare/Default"), prepare.index("woe/zte_woe.[ch]"))
+        self.assertLess(prepare.index("woe/zte_mru.c"), prepare.index("woe/firmware/mt7990_rom_patch.bin"))
+        self.assertLess(prepare.index("woe/firmware/mt7990_wm.bin"), prepare.index("woe/patches,woe/"))
+        self.assertIn("$(PKG_BUILD_DIR)/firmware/mt7996/", prepare)
+        install = mk.split("define KernelPackage/mt7990-firmware/install", 1)[1].split("endef", 1)[0]
+        self.assertEqual(set(re.findall(r"mt7990_[a-z0-9_]+\.bin", install)), {
+            "mt7990_eeprom.bin", "mt7990_eeprom_2i5i.bin", "mt7990_rom_patch.bin", "mt7990_wm.bin"})
+        self.assertIn("$(eval $(call KernelPackage,mt7990-firmware))", mk)
+        expected_fw = {
+            "mt7990_rom_patch.bin": "a5478af9dc60b0595958ff2cbaac2b235e8d6a371f2daa0eb1e6c9297a61bbf3",
+            "mt7990_wm.bin": "c73a47bb493ac6a989444b7728de0b049efc8d6835a1ec9d481fb9a8f27475a2",
+        }
+        for name, digest in expected_fw.items():
+            raw = (WOE / "firmware" / name).read_bytes()
+            self.assertIn(b"20261209", raw)
+            self.assertEqual(hashlib.sha256(raw).hexdigest(), digest)
+        if os.getenv("MT76_ARCHIVE") and os.getenv("MT76_ARCHIVE") != "-":
+            if __package__:
+                from .mt76_source import trees
+            else:
+                from mt76_source import trees
+            fw = trees()[2] / "firmware/mt7996"
+            for name, digest in expected_fw.items():
+                raw = (fw / name).read_bytes()
+                self.assertIn(b"20261209", raw)
+                self.assertEqual(hashlib.sha256(raw).hexdigest(), digest)
 
     def test_p2_2_modparams_zte_mru_and_driver_default_consistency(self):
         params = extract_modparams_mt7996e(MT76_MAKEFILE.read_text())

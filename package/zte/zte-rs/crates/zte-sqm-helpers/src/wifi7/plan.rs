@@ -1216,7 +1216,7 @@ pub(super) fn resolve_lowlat_copy_opts(
     let resolved_dtim = parse_dtim(chosen_sec)
         .or_else(|| parse_dtim(other_sec))
         .map(|n| n.to_string())
-        .unwrap_or_else(|| "2".to_string());
+        .unwrap_or_else(|| "1".to_string());
     out.push(("dtim_period".to_string(), resolved_dtim));
 
     let parse_uapsd = |sec: &UciOrderedSection| -> Option<(String, String)> {
@@ -1234,7 +1234,7 @@ pub(super) fn resolve_lowlat_copy_opts(
     };
     let resolved_uapsd = parse_uapsd(chosen_sec)
         .or_else(|| parse_uapsd(other_sec))
-        .unwrap_or_else(|| ("uapsd".to_string(), "1".to_string()));
+        .unwrap_or_else(|| ("uapsd".to_string(), "0".to_string()));
     out.push(resolved_uapsd);
 
     out

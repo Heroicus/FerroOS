@@ -538,7 +538,7 @@ impl AutorateConfig {
             q_caps: [q0_pct, 0, 0, 0, 0, 0, 0, 0],
             dl_use_plcr: false,
             ecn_ce_mark: true,
-            ecn_cir_pct: 85,
+            ecn_cir_pct: 96,
         }
     }
 
@@ -604,7 +604,7 @@ impl AutorateConfig {
             Some("0") | Some("false") | Some("no") | Some("off") => false,
             _ => true,
         };
-        let ecn_cir_pct = parse_uci_u32(wan.get("ecn_cir_pct"), 85);
+        let ecn_cir_pct = parse_uci_u32(wan.get("ecn_cir_pct"), 96);
 
         Some(
             Self::build(
@@ -703,12 +703,17 @@ pub struct AutorateController {
     pub consec_timeouts: u32,
     pub alarm_score: u32,
     pub last_cut_ns: u64,
+    pub last_ul_cut_ns: u64,
+    pub last_dl_cut_ns: u64,
     pub last_idle_probe_ns: u64,
     pub have_seddr: bool,
     pub prev_seddr_ns: u64,
     pub prev_ul_b: u64,
     pub prev_dl_b: u64,
     pub prev_ns: u64,
+    pub win_prev_dt_ns: u64,
+    pub win_prev_ul: u64,
+    pub win_prev_dl: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -746,12 +751,17 @@ impl AutorateController {
             consec_timeouts: 0,
             alarm_score: 0,
             last_cut_ns: 0,
+            last_ul_cut_ns: 0,
+            last_dl_cut_ns: 0,
             last_idle_probe_ns: 0,
             have_seddr,
             prev_seddr_ns,
             prev_ul_b,
             prev_dl_b,
             prev_ns: now_ns,
+            win_prev_dt_ns: 0,
+            win_prev_ul: 0,
+            win_prev_dl: 0,
         }
     }
 
@@ -777,6 +787,9 @@ impl AutorateController {
                     self.prev_ul_b = snap.ul_tx_bytes;
                     self.prev_dl_b = snap.dl_tx_bytes;
                     self.prev_ns = now_ns;
+                    self.win_prev_dt_ns = 0;
+                    self.win_prev_ul = 0;
+                    self.win_prev_dl = 0;
                     return None;
                 }
                 if snap.mono_ns <= self.prev_seddr_ns {
@@ -796,6 +809,9 @@ impl AutorateController {
                 self.prev_ul_b = u;
                 self.prev_dl_b = d;
                 self.prev_ns = now_ns;
+                self.win_prev_dt_ns = 0;
+                self.win_prev_ul = 0;
+                self.win_prev_dl = 0;
                 return None;
             } else {
                 let dt = if now_ns > self.prev_ns {
@@ -830,6 +846,36 @@ impl AutorateController {
             ul_qlen,
             dl_qlen,
         })
+    }
+
+    /// Compute 2-tick sliding-window achieved rates in kbps to eliminate Nyquist 2x
+    /// aliasing when PON offloaded bytes arrive in 1Hz netfilter GC batches.
+    pub fn smooth_rates_kbps(&mut self, delta: CounterDelta) -> (u32, u32) {
+        let (eff_dt, eff_ul, eff_dl) = if self.win_prev_dt_ns > 0
+            && delta.dt_ns <= 2_500_000_000
+            && self.win_prev_dt_ns <= 2_500_000_000
+        {
+            (
+                self.win_prev_dt_ns.saturating_add(delta.dt_ns),
+                self.win_prev_ul.saturating_add(delta.d_ul),
+                self.win_prev_dl.saturating_add(delta.d_dl),
+            )
+        } else {
+            (delta.dt_ns, delta.d_ul, delta.d_dl)
+        };
+        self.win_prev_dt_ns = delta.dt_ns;
+        self.win_prev_ul = delta.d_ul;
+        self.win_prev_dl = delta.d_dl;
+        let dt = eff_dt.max(1);
+        let ul_kbps = ((eff_ul.saturating_mul(8_000_000)) / dt) as u32;
+        let dl_kbps = ((eff_dl.saturating_mul(8_000_000)) / dt) as u32;
+        (ul_kbps, dl_kbps)
+    }
+
+    pub fn reset_rate_window(&mut self) {
+        self.win_prev_dt_ns = 0;
+        self.win_prev_ul = 0;
+        self.win_prev_dl = 0;
     }
 
     fn apply_ul_rate(
@@ -1027,59 +1073,69 @@ impl AutorateController {
         }
 
         if trigger_alarm {
-            let in_cooldown = self.last_cut_ns != 0
-                && now_ns > self.last_cut_ns
-                && (now_ns - self.last_cut_ns) < 2_500_000_000;
-            if in_cooldown {
+            let mut ul_busy = cfg.base_up > 0 && (ul_load_pct >= 55 || ul_qlen >= 4);
+            let mut dl_busy = cfg.base_down > 0 && (dl_load_pct >= 55 || dl_qlen >= 4);
+            if !ul_busy && !dl_busy {
+                if ul_qlen > 0 || dl_qlen > 0 {
+                    if cfg.base_up > 0 && ul_qlen >= dl_qlen {
+                        ul_busy = true;
+                    }
+                    if cfg.base_down > 0 && dl_qlen >= ul_qlen {
+                        dl_busy = true;
+                    }
+                } else {
+                    if cfg.base_up > 0 && ul_load_pct >= 50 && ul_load_pct >= dl_load_pct {
+                        ul_busy = true;
+                    }
+                    if cfg.base_down > 0 && dl_load_pct >= 50 && dl_load_pct >= ul_load_pct {
+                        dl_busy = true;
+                    }
+                }
+            }
+
+            let legacy_cd = self.last_ul_cut_ns == 0 && self.last_dl_cut_ns == 0;
+            let ul_ref = if legacy_cd { self.last_cut_ns } else { self.last_ul_cut_ns };
+            let dl_ref = if legacy_cd { self.last_cut_ns } else { self.last_dl_cut_ns };
+            let ul_in_cd = ul_ref != 0 && now_ns > ul_ref && (now_ns - ul_ref) < 2_500_000_000;
+            let dl_in_cd = dl_ref != 0 && now_ns > dl_ref && (now_ns - dl_ref) < 2_500_000_000;
+            let ul_cut = ul_busy && !ul_in_cd;
+            let dl_cut = dl_busy && !dl_in_cd;
+
+            if !ul_busy && !dl_busy {
+                zone = "hold";
+                self.alarm_score = 0;
+            } else if !ul_cut && !dl_cut {
                 zone = "hold";
             } else {
-                let mut ul_busy = cfg.base_up > 0 && (ul_load_pct >= 55 || ul_qlen >= 4);
-                let mut dl_busy = cfg.base_down > 0 && (dl_load_pct >= 55 || dl_qlen >= 4);
-                if !ul_busy && !dl_busy {
-                    if ul_qlen > 0 || dl_qlen > 0 {
-                        if cfg.base_up > 0 && ul_qlen >= dl_qlen {
-                            ul_busy = true;
-                        }
-                        if cfg.base_down > 0 && dl_qlen >= ul_qlen {
-                            dl_busy = true;
-                        }
-                    } else {
-                        if cfg.base_up > 0 && ul_load_pct >= 50 && ul_load_pct >= dl_load_pct {
-                            ul_busy = true;
-                        }
-                        if cfg.base_down > 0 && dl_load_pct >= 50 && dl_load_pct >= ul_load_pct {
-                            dl_busy = true;
-                        }
-                    }
-                }
-
-                if !ul_busy && !dl_busy {
-                    zone = "hold";
-                    self.alarm_score = 0;
+                zone = if alarm_from_loss {
+                    "alarm_loss"
+                } else if ul_cut && !dl_cut {
+                    "alarm_ul"
+                } else if !ul_cut && dl_cut {
+                    "alarm_dl"
                 } else {
-                    zone = if alarm_from_loss {
-                        "alarm_loss"
-                    } else if ul_busy && !dl_busy {
-                        "alarm_ul"
-                    } else if !ul_busy && dl_busy {
-                        "alarm_dl"
-                    } else {
-                        "alarm"
-                    };
+                    "alarm"
+                };
 
-                    if ul_busy {
-                        let next_up = (((self.cur_up as u64) * 85) / 100) as u32;
-                        let next_up = next_up.max(cfg.min_up);
-                        self.apply_ul_rate(cfg, act, wan_ifs, next_up);
+                if ul_cut {
+                    let next_up = (((self.cur_up as u64) * 85) / 100) as u32;
+                    let next_up = next_up.max(cfg.min_up);
+                    self.apply_ul_rate(cfg, act, wan_ifs, next_up);
+                    if !self.ul_dirty {
+                        self.last_ul_cut_ns = now_ns;
+                        self.last_cut_ns = now_ns;
                     }
-                    if dl_busy {
-                        let next_down = (((self.cur_down as u64) * 85) / 100) as u32;
-                        let next_down = next_down.max(cfg.min_down);
-                        self.apply_dl_rate(cfg, act, lan_ifs, next_down);
-                    }
-                    self.last_cut_ns = now_ns;
-                    self.alarm_score = 0;
                 }
+                if dl_cut {
+                    let next_down = (((self.cur_down as u64) * 85) / 100) as u32;
+                    let next_down = next_down.max(cfg.min_down);
+                    self.apply_dl_rate(cfg, act, lan_ifs, next_down);
+                    if !self.dl_dirty {
+                        self.last_dl_cut_ns = now_ns;
+                        self.last_cut_ns = now_ns;
+                    }
+                }
+                self.alarm_score = 0;
             }
         } else if rtt_us > 0 && delta_us <= dec_us {
             let rtt_clean = delta_us <= inc_us;
@@ -1387,5 +1443,155 @@ mod tests {
         assert!(!ctrl.dl_dirty);
         assert!(act.writes.contains(&("pon".to_string(), 8, 100_000)));
         assert!(act.writes.contains(&("lan1".to_string(), 8, 200_000)));
+    }
+
+    #[test]
+    fn independent_ul_dl_cooldowns_and_no_cooldown_on_failed_write() {
+        let cfg = AutorateConfig::build(
+            "pon",
+            "lan1",
+            100_000,
+            400_000,
+            "223.5.5.5",
+            5,
+            12,
+            35,
+            100,
+            0,
+            65,
+            85,
+            25,
+        )
+        .with_dl_pipe(false, false, 85);
+        let mut ctrl = AutorateController::new(&cfg, None, 1_000_000_000, 0, 0);
+        ctrl.refl_base_rtt_us[0] = 10_000;
+
+        // 1. UL cut at t=4s succeeds -> stamps last_ul_cut_ns only, must NOT block DL cut at t=5s.
+        let mut act = FlakyQueueAct {
+            fail_queue: None,
+            writes: Vec::new(),
+        };
+        ctrl.alarm_score = 1;
+        let (z1, _, _) = ctrl.step_loaded(
+            &cfg,
+            &mut act,
+            &["pon"],
+            &["lan1"],
+            4_000_000_000,
+            0,
+            80,
+            80,
+            10,
+            6,
+            0,
+            30_000,
+            true,
+        );
+        assert_eq!(z1, "alarm_ul");
+        assert_eq!(ctrl.cur_up, 85_000);
+        assert_eq!(ctrl.last_ul_cut_ns, 4_000_000_000);
+        assert_eq!(ctrl.last_dl_cut_ns, 0);
+
+        // 2. At t=5s (inside UL's 2.5s cooldown), DL is busy -> DL cuts independently!
+        ctrl.alarm_score = 1;
+        let (z2, _, _) = ctrl.step_loaded(
+            &cfg,
+            &mut act,
+            &["pon"],
+            &["lan1"],
+            5_000_000_000,
+            0,
+            80,
+            10,
+            80,
+            0,
+            6,
+            30_000,
+            true,
+        );
+        assert_eq!(z2, "alarm_dl");
+        assert_eq!(ctrl.cur_down, 340_000);
+        assert_eq!(ctrl.last_dl_cut_ns, 5_000_000_000);
+
+        // 3. Failed write at t=10s marks ul_dirty and must NOT stamp last_ul_cut_ns.
+        act.fail_queue = Some(8);
+        ctrl.alarm_score = 1;
+        let (z3, _, _) = ctrl.step_loaded(
+            &cfg,
+            &mut act,
+            &["pon"],
+            &["lan1"],
+            10_000_000_000,
+            0,
+            80,
+            80,
+            10,
+            6,
+            0,
+            30_000,
+            true,
+        );
+        assert_eq!(z3, "alarm_ul");
+        assert!(ctrl.ul_dirty);
+        assert_eq!(ctrl.last_ul_cut_ns, 4_000_000_000);
+    }
+
+    #[test]
+    fn smooth_rates_kbps_eliminates_pon_1hz_gc_2x_aliasing() {
+        let cfg = AutorateConfig::build(
+            "pon",
+            "lan1",
+            40_000,
+            365_000,
+            "223.5.5.5",
+            5,
+            12,
+            35,
+            100,
+            0,
+            65,
+            85,
+            25,
+        );
+        let mut ctrl = AutorateController::new(&cfg, None, 1_000_000_000, 0, 0);
+        // Simulate steady 360 Mbps (45 MB/s) arriving in alternating 0 MB / 90 MB 1Hz GC beats.
+        let d0 = CounterDelta {
+            dt_ns: 1_000_000_000,
+            d_ul: 0,
+            d_dl: 0,
+            ul_qlen: 0,
+            dl_qlen: 0,
+        };
+        let d1 = CounterDelta {
+            dt_ns: 1_000_000_000,
+            d_ul: 0,
+            d_dl: 90_000_000, // 720 Mbps raw 1s beat!
+            ul_qlen: 0,
+            dl_qlen: 0,
+        };
+        let d2 = CounterDelta {
+            dt_ns: 1_000_000_000,
+            d_ul: 0,
+            d_dl: 0,
+            ul_qlen: 0,
+            dl_qlen: 0,
+        };
+        let (_, r0) = ctrl.smooth_rates_kbps(d0);
+        let (_, r1) = ctrl.smooth_rates_kbps(d1);
+        let (_, r2) = ctrl.smooth_rates_kbps(d2);
+        assert_eq!(r0, 0);
+        assert_eq!(r1, 360_000);
+        assert_eq!(r2, 360_000);
+
+        // Idle reset clears stale prior tick cleanly.
+        ctrl.reset_rate_window();
+        let (_, r3) = ctrl.smooth_rates_kbps(CounterDelta {
+            dt_ns: 1_000_000_000,
+            d_ul: 0,
+            d_dl: 45_000_000,
+            ul_qlen: 0,
+            dl_qlen: 0,
+        });
+        assert_eq!(r3, 360_000);
     }
 }

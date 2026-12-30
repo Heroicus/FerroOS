@@ -118,6 +118,7 @@ typedef int phy_interface_t;
 #define PHY_INTERFACE_MODE_1000BASEX 6
 #define SPEED_2500 2500
 #define SPEED_1000 1000
+#define AUTONEG_ENABLE 1
 #define DUPLEX_FULL 1
 #define DUPLEX_HALF 0
 #define NETDEV_CHANGE 1
@@ -129,11 +130,13 @@ struct work_struct { int scheduled; };
 struct device { int unused; };
 struct spi_device { struct device dev; };
 struct node { int unused; };
-struct regmap { int up, verify_err, reconfig_err, reconfigs, reads; };
+struct regmap { int up, verify_err, reconfig_err, reconfigs, reads, lpi_err; };
 struct net_device { struct phy_device *phydev; int running, carrier; };
 struct phy_device {
     struct { struct { struct node *of_node; } dev; } mdio;
     int lock, link, interface, speed, duplex;
+    int autoneg;
+    bool enable_tx_lpi, autoneg_complete, is_c45, eee_cfg;
     struct net_device *attached_dev;
 };
 struct zx201_bus {
@@ -147,6 +150,7 @@ struct zx201_bus {
     int rj45_cur_speed, rj45_cur_duplex;
     bool rj45_cur_sgmii_an;
     int rj45_link_dropped;
+    bool rj45_lpi;
     bool sfp_active; /* SFP combo mux active: RJ45 sync must stay idle */
 };
 static struct phy_device phy;
@@ -159,6 +163,10 @@ static bool zx201_phy_uses_sgmii_an(struct phy_device *p) { (void)p; return true
 static int atomic_xchg(int *v, int n) { int old = *v; *v = n; return old; }
 #define atomic_set(v,n) (*(v) = (n))
 #define READ_ONCE(x) (x)
+#define WRITE_ONCE(x,v) ((x) = (v))
+#define eeecfg_mac_can_tx_lpi(cfg) (*(cfg))
+#define zx201_phy_is_realtek_2g5(p) ((p) == &phy)
+#define genphy_c45_eee_is_active(p,lp) ((p)->eee_cfg)
 #define mutex_lock(p) assert(!(*(p))++)
 #define mutex_unlock(p) assert(!(--(*(p))))
 #define put_device(d) ((void)0)
@@ -168,7 +176,16 @@ static int atomic_xchg(int *v, int n) { int old = *v; *v = n; return old; }
 #define netif_carrier_ok(d) ((d)->carrier)
 #define schedule_work(w) ((w)->scheduled++)
 #define dev_warn(...) ((void)0)
+#define dev_warn_ratelimited(...) ((void)0)
 #define dev_info(...) ((void)0)
+static int zx201_rj45_set_lpi(struct zx201_bus *bus, bool enable)
+{
+    assert(bus->rj45_lock && !phy.lock);
+    if (!enable && bus->regmap->lpi_err)
+        return bus->regmap->lpi_err;
+    bus->rj45_lpi = enable;
+    return 0;
+}
 static int regmap_read(struct regmap *map, int reg, unsigned *v)
 {
     assert(!phy.lock && reg == ZX201_INNERPORT_STATUS);
@@ -231,11 +248,26 @@ int main(void)
     /* Steady state: no redundant reconfig. */
     zx201_rj45_sync_work_fn(&bus.rj45_sync_work);
     assert(regs.reconfigs == 2);
+    /* An LPI-off SPI error must not consume a same-mode PCS loss. */
+    phy.autoneg = AUTONEG_ENABLE;
+    phy.enable_tx_lpi = phy.autoneg_complete = phy.is_c45 = phy.eee_cfg = true;
+    zx201_rj45_sync_work_fn(&bus.rj45_sync_work);
+    assert(bus.rj45_lpi && regs.reconfigs == 2);
+    net.carrier = 0;
+    zx201_netdev_event(&bus.netdev_nb, NETDEV_CHANGE, &net);
+    net.carrier = 1;
+    regs.up = regs.reads = 0;
+    regs.lpi_err = -EIO;
+    zx201_rj45_sync_work_fn(&bus.rj45_sync_work);
+    assert(bus.rj45_link_dropped && bus.rj45_lpi && !regs.up && regs.reads == 1 && regs.reconfigs == 2);
+    regs.lpi_err = 0;
+    zx201_rj45_sync_work_fn(&bus.rj45_sync_work);
+    assert(!bus.rj45_link_dropped && bus.rj45_lpi && regs.up && regs.reads == 2 && regs.reconfigs == 3);
     /* Mode switch to SGMII 1000M reconfigures cleanly. */
     phy.interface = PHY_INTERFACE_MODE_SGMII;
     phy.speed = SPEED_1000;
     zx201_rj45_sync_work_fn(&bus.rj45_sync_work);
-    assert(regs.reconfigs == 3 && bus.rj45_cur_iface == PHY_INTERFACE_MODE_SGMII);
+    assert(regs.reconfigs == 4 && bus.rj45_cur_iface == PHY_INTERFACE_MODE_SGMII);
     return 0;
 }
 """)

@@ -5,12 +5,17 @@ use std::path::PathBuf;
 
 use zte_sys::json::JsonWriter;
 
-use crate::boards::BoardProfile;
-use crate::detect::{all_boards, detect_board, detect_board_from_path, find_board};
+use crate::boards::{effective_board_vid, ports_for_board_vid, BoardProfile};
+use crate::detect::{
+    all_boards, detect_board, detect_board_from_path, detect_board_vid,
+    detect_board_vid_near_compat, find_board,
+};
 use crate::opp::opp_table_for_board;
 use crate::ports::{caldata_routing, optical_bus_routing};
 
-fn write_board_json(w: &mut JsonWriter, b: &BoardProfile) {
+fn write_board_json_with_vid(w: &mut JsonWriter, b: &BoardProfile, live_vid: Option<u16>) {
+    let eff_vid = effective_board_vid(b, live_vid);
+    let eff_ports = ports_for_board_vid(b, live_vid);
     w.begin_obj();
     w.kv_str("compatible", b.compatible);
     w.key_arr("aliases");
@@ -19,7 +24,7 @@ fn write_board_json(w: &mut JsonWriter, b: &BoardProfile) {
     }
     w.end_arr();
     w.kv_str("model", b.model);
-    w.kv_u64("board_vid", b.board_vid as u64);
+    w.kv_u64("board_vid", eff_vid as u64);
     w.kv_str("soc", b.soc.as_str());
     w.kv_u64("cpu_cores", b.soc.cpu_cores() as u64);
     w.kv_u64("ram_mb", b.ram_mb as u64);
@@ -91,7 +96,7 @@ fn write_board_json(w: &mut JsonWriter, b: &BoardProfile) {
     w.end_obj();
 
     w.key_arr("ports");
-    for p in b.ports {
+    for p in eff_ports {
         w.begin_obj();
         w.kv_str("ifname", p.ifname);
         w.kv_str("panel_label", p.panel_label);
@@ -107,11 +112,16 @@ fn write_board_json(w: &mut JsonWriter, b: &BoardProfile) {
     w.end_obj();
 }
 
+/// Render full board profile as RFC 8259 JSON with optional live `/chosen/bootargs` VID.
+pub fn render_board_json_with_vid(board: &BoardProfile, live_vid: Option<u16>) -> String {
+    let mut w = JsonWriter::with_capacity(2048);
+    write_board_json_with_vid(&mut w, board, live_vid);
+    w.into_string()
+}
+
 /// Render full board profile as RFC 8259 JSON.
 pub fn render_board_json(board: &BoardProfile) -> String {
-    let mut w = JsonWriter::with_capacity(2048);
-    write_board_json(&mut w, board);
-    w.into_string()
+    render_board_json_with_vid(board, None)
 }
 
 /// Render all registered boards as a JSON array.
@@ -119,19 +129,19 @@ pub fn render_all_boards_json() -> String {
     let mut w = JsonWriter::with_capacity(8192);
     w.begin_arr();
     for b in all_boards() {
-        write_board_json(&mut w, b);
+        write_board_json_with_vid(&mut w, b, None);
     }
     w.end_arr();
     w.into_string()
 }
 
-/// Render port table for one board as JSON.
-pub fn render_ports_json(board: &BoardProfile) -> String {
+/// Render port table for one board as JSON with optional live `/chosen/bootargs` VID.
+pub fn render_ports_json_with_vid(board: &BoardProfile, live_vid: Option<u16>) -> String {
     let mut w = JsonWriter::with_capacity(1024);
     w.begin_obj();
     w.kv_str("board", board.compatible);
     w.key_arr("ports");
-    for p in board.ports {
+    for p in ports_for_board_vid(board, live_vid) {
         w.begin_obj();
         w.kv_str("ifname", p.ifname);
         w.kv_str("panel_label", p.panel_label);
@@ -146,6 +156,11 @@ pub fn render_ports_json(board: &BoardProfile) -> String {
     w.end_arr();
     w.end_obj();
     w.into_string()
+}
+
+/// Render port table for one board as JSON.
+pub fn render_ports_json(board: &BoardProfile) -> String {
+    render_ports_json_with_vid(board, None)
 }
 
 /// Render safe/blocked CPU OPP table as JSON.
@@ -171,9 +186,10 @@ pub fn render_opp_json(board: &BoardProfile) -> String {
     w.into_string()
 }
 
-fn format_board_text(b: &BoardProfile) -> String {
+fn format_board_text(b: &BoardProfile, live_vid: Option<u16>) -> String {
     let opt = optical_bus_routing(b);
     let cal = caldata_routing(b);
+    let eff_vid = effective_board_vid(b, live_vid);
     let mut s = String::new();
     s.push_str(&format!("Model:          {}\n", b.model));
     s.push_str(&format!("Compatible:     {}\n", b.compatible));
@@ -185,7 +201,7 @@ fn format_board_text(b: &BoardProfile) -> String {
     ));
     s.push_str(&format!(
         "Board VID:      {} | Compat Version: {}\n",
-        b.board_vid, b.flash.compat_version
+        eff_vid, b.flash.compat_version
     ));
     s.push_str(&format!(
         "Flash / UBI:    {} MiB SPI-NAND / {} MiB UBI (kernel {} MiB @ 0x{:08x})\n",
@@ -222,10 +238,10 @@ fn format_board_text(b: &BoardProfile) -> String {
     s
 }
 
-fn format_ports_text(b: &BoardProfile) -> String {
+fn format_ports_text(b: &BoardProfile, live_vid: Option<u16>) -> String {
     let mut s = format!("Ports for {} ({}):\n", b.model, b.compatible);
     s.push_str("IFNAME   LABEL         ROLE        SPEED  HW_PORT  PHY\n");
-    for p in b.ports {
+    for p in ports_for_board_vid(b, live_vid) {
         s.push_str(&format!(
             "{:<8} {:<13} {:<11} {:<6} {:<8} {}\n",
             p.ifname,
@@ -266,19 +282,23 @@ fn print_usage() {
 fn resolve_target_board(
     board_override: Option<&str>,
     compat_override: Option<&PathBuf>,
-) -> Result<&'static BoardProfile, String> {
+) -> Result<(&'static BoardProfile, Option<u16>), String> {
     if let Some(id) = board_override {
-        return find_board(id).ok_or_else(|| format!("unknown board '{id}'"));
+        return find_board(id)
+            .map(|b| (b, None))
+            .ok_or_else(|| format!("unknown board '{id}'"));
     }
     if let Some(path) = compat_override {
-        return detect_board_from_path(path).ok_or_else(|| {
-            format!("no supported board matched in '{}'", path.display())
-        });
+        return detect_board_from_path(path)
+            .map(|b| (b, detect_board_vid_near_compat(path)))
+            .ok_or_else(|| format!("no supported board matched in '{}'", path.display()));
     }
-    detect_board().ok_or_else(|| {
-        "could not detect board from /proc/device-tree/compatible (pass --board <id> or --compat <path>)"
-            .to_string()
-    })
+    detect_board()
+        .map(|b| (b, detect_board_vid()))
+        .ok_or_else(|| {
+            "could not detect board from /proc/device-tree/compatible (pass --board <id> or --compat <path>)"
+                .to_string()
+        })
 }
 
 /// CLI entrypoint for `zwrt-hal`. Accepts argv starting either with applet name or subcommand.
@@ -343,11 +363,11 @@ pub fn run_cli(args: &[String]) -> i32 {
             0
         }
         "info" => match resolve_target_board(board_override.as_deref(), compat_override.as_ref()) {
-            Ok(board) => {
+            Ok((board, live_vid)) => {
                 if json {
-                    println!("{}", render_board_json(board));
+                    println!("{}", render_board_json_with_vid(board, live_vid));
                 } else {
-                    print!("{}", format_board_text(board));
+                    print!("{}", format_board_text(board, live_vid));
                 }
                 0
             }
@@ -357,11 +377,11 @@ pub fn run_cli(args: &[String]) -> i32 {
             }
         },
         "ports" => match resolve_target_board(board_override.as_deref(), compat_override.as_ref()) {
-            Ok(board) => {
+            Ok((board, live_vid)) => {
                 if json {
-                    println!("{}", render_ports_json(board));
+                    println!("{}", render_ports_json_with_vid(board, live_vid));
                 } else {
-                    print!("{}", format_ports_text(board));
+                    print!("{}", format_ports_text(board, live_vid));
                 }
                 0
             }
@@ -371,7 +391,7 @@ pub fn run_cli(args: &[String]) -> i32 {
             }
         },
         "opp" => match resolve_target_board(board_override.as_deref(), compat_override.as_ref()) {
-            Ok(board) => {
+            Ok((board, _)) => {
                 if json {
                     println!("{}", render_opp_json(board));
                 } else {

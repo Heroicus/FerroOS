@@ -38,6 +38,8 @@ for (let i, name in [ "CMD_DEL_INTERFACE", "CMD_GET_WIPHY", "CMD_GET_INTERFACE",
 		      "IFTYPE_AP_VLAN" ])
 	consts["NL80211_" + name] = i + 1;
 
+let devices = global.devices ??= {};
+let next_id = 0;
 function request(cmd, flags, req) {
 	let dir = `${global.netdir}/${req.dev ?? req.ifname}`;
 
@@ -45,14 +47,16 @@ function request(cmd, flags, req) {
 	case consts.NL80211_CMD_GET_WIPHY:
 		return { software_iftypes: { monitor: true } };
 	case consts.NL80211_CMD_GET_INTERFACE:
-		return [];
+		return values(devices);
 	case consts.NL80211_CMD_NEW_INTERFACE:
+		devices[req.ifname] = { ifname: req.ifname, wdev: ++next_id };
 		mkdir(dir);
 		writefile(dir + "/ifindex", "1");
 		global.trace(`new ${req.ifname}`);
 		break;
 	case consts.NL80211_CMD_DEL_INTERFACE:
 		if (unlink(dir + "/ifindex")) {
+			delete devices[req.dev];
 			rmdir(dir);
 			global.trace(`del ${req.dev}`);
 		}
@@ -72,6 +76,7 @@ const consts = { RTM_SETLINK: 1 };
 function request(cmd, flags, req) {
 	if (req.change)
 		global.trace(`${req.flags ? "up" : "down"} ${req.dev}`);
+	return true;
 }
 export { consts as "const", request };
 EOT
@@ -81,7 +86,14 @@ return {
 	guard: () => null,
 	connect: () => ({
 		publish: (name, obj) => { if (length(obj)) global.methods = obj; return { notify: () => null }; },
-		call: () => null,
+		call: (obj, method, args) => {
+			if (method == "macaddr_get")
+				return { macaddr: args.macaddr ?? "02:00:5e:00:53:01" };
+			if (method == "macaddr_sync")
+				return {};
+			return null;
+		},
+		error: () => null,
 		disconnect: () => null,
 		defer: (obj, method, arg, cb) => {
 			if (cb)

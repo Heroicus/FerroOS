@@ -41,7 +41,8 @@ HOST_SED="$(subst ${STAGING_DIR_HOST},$${STAGING_DIR_HOST},$(SED))"
 			echo "aarch64_generic" >> "$${IPKG_INSTROOT}/etc/apk/arch"
 		}
 	}
-	[ -f "$${IPKG_INSTROOT}/etc/apk/repositories.d/distfeeds.list" ] && \
+	# ZX279133 base-files already emits the complete userspace list, including luci.
+	[ "$(CONFIG_TARGET_zte_zx279133)" != "y" ] && [ -f "$${IPKG_INSTROOT}/etc/apk/repositories.d/distfeeds.list" ] && \
 		$${HOST_SED} '\#/\(base\|kmods/.*\|packages\|routing\|telephony\|video\)/packages\.adb$$#!d' "$${IPKG_INSTROOT}/etc/apk/repositories.d/distfeeds.list"
 }
 true

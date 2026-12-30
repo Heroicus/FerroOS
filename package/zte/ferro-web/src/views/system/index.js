@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
-// FerroOS 6.1.5 System Settings: General, Processor & Logging, Firmware Partitions & OTA, Services & Cron, Graded Logs, Backup & Change Ledger
+// FerroOS 6.2.0 System Settings: General, Processor & Logging, Firmware Partitions & OTA, Services & Cron, Graded Logs, Backup & Change Ledger
 
 import {
   h,
@@ -7,6 +7,7 @@ import {
   createAutoRefresh,
   preserveUiState,
   clearEl as clr,
+  patchChildren,
   renderButton as mkB,
   renderSelect as mkSel,
   exportStamp as nowStamp,
@@ -26,6 +27,8 @@ import { renderBespokeSvg } from '../../lib/bespoke-svgs.js';
 import { normalizeTxPayload, formatTxDomains } from '../../lib/api.js';
 import { renderSetupWizardView } from './setup.js';
 import { renderAppStoreTab } from './app-store.js';
+import { renderScheduledRebootCard } from './ops-quick.js';
+import { renderUnifiedPowerPanel } from './power-save.js';
 
 const PLUGS = [
   ['ddnsto', 'DDNSTO 远程访问'],
@@ -61,24 +64,12 @@ const NTP_PRESETS = [
   ['腾讯云 + 国家授时', 'ntp.tencent.com, ntp.ntsc.ac.cn'],
 ];
 
-const WDAYS = '日一二三四五六'.split('').map((d, i) => [String(i), `每周${d}`]);
-const RB_MARK = '# ferro-auto-reboot';
 const RB_MARKS = new Set(['# ferro-auto-reboot', '# ferro-scheduled-reboot', '# FerroOS 定时重启']);
 const RB_CMD = 'sleep 70 && touch /etc/banner && /sbin/reboot';
-const isRbCmd = (c) => c === RB_CMD || c === 'sleep 70 && touch /etc/banner && reboot';
+const isRbCmd = (c) => c === RB_CMD || /^(?:\/sbin\/)?reboot(?: -f)?$/.test(c);
 const HOST_RE = /^[A-Za-z0-9](?:[A-Za-z0-9.-]{0,61}[A-Za-z0-9])?$/;
 const OTA_CH = 1048576;
 const OTA_MAX = 67108864;
-const CPU_MAX = 1200000;
-const DEF_F = [500000, 688128, 900000, 1000000, 1100000, 1200000];
-const GOV = {
-  performance: '满速运行',
-  schedutil: '自动调频',
-  ondemand: '按需调频',
-  powersave: '节能模式',
-  conservative: '平稳调频',
-  userspace: '手动定频',
-};
 const T15 = { timeoutMs: 15000 };
 const T30 = { timeoutMs: 30000 };
 const ST_WRAP = { gap: '10px', flexWrap: 'wrap' };
@@ -87,8 +78,24 @@ const MN = { class: 'mono' };
 const MN_B = { class: 'mono sys-brk' };
 const MN_S = { class: 'mono t-caption sys-brk' };
 
-const p2 = (n) => String(n).padStart(2, '0');
 const isRo = (ctx) => Boolean(ctx.api?.isReplayMode?.() || ctx.store?.getState?.()?.viewMode === 'replay');
+const goRoute = (ctx, target) => {
+  const clean = String(target || '').replace(/^#?\/?/, '');
+  if (typeof ctx?.store?.navigate === 'function') ctx.store.navigate(clean);
+  else if (typeof location !== 'undefined') location.hash = `#${clean}`;
+};
+const getRouteTab = (ctx) => {
+  const route = ctx?.store?.getState?.()?.route;
+  const hash = String(route?.hash || (typeof location !== 'undefined' ? location.hash : '') || '');
+  const qIdx = hash.indexOf('?');
+  if (qIdx >= 0) {
+    try {
+      const t = new URLSearchParams(hash.slice(qIdx + 1)).get('tab');
+      if (t) return t.trim().toLowerCase();
+    } catch (_) {}
+  }
+  return route?.initialTab ? String(route.initialTab).trim().toLowerCase() : '';
+};
 const fld = (l, ...k) => h('div', { class: 'field' }, h('label', null, l), ...k);
 const hint = (t) => h('span', { class: 'hint' }, t);
 const stk = (g, ...k) => h('div', { class: 'stack', style: { gap: `${g}px` } }, ...k);
@@ -128,12 +135,6 @@ const mkTabs = (its, cur, lbl, onPick) => {
 };
 const sel = (opts, val, cls = 'select', a) => mkSel(opts, val, { class: cls, ...a });
 const errS = (e) => String(e?.message || e);
-const fMhz = (k) => (Number.isFinite(+k) && +k > 0 ? `${Math.round(+k / 1000)} MHz` : '--');
-const fGov = (g) => {
-  const k = String(g || '').trim().toLowerCase();
-  return GOV[k] || k || '自动调频';
-};
-const nearF = (a, t) => (!a.length || a.includes(t) ? t : a.reduce((b, f) => (Math.abs(f - t) < Math.abs(b - t) ? f : b), a[0]));
 const clock = () => new Date().toTimeString().slice(0, 8);
 const fmtVer = (r) => String(r || '').trim().replace(/^v/i, '').replace(/^(\d+\.\d+)\.0(?=$|-)/, '$1');
 const fVer = (r) => {
@@ -237,7 +238,7 @@ function parseCron(raw) {
   let mg = false;
   for (const ln of String(raw || '').split(/\r?\n/)) {
     const t = ln.trim();
-    if (!t) continue;
+    if (!t) { mg = false; continue; }
     if (RB_MARKS.has(t)) {
       mg = true;
       continue;
@@ -246,8 +247,7 @@ function parseCron(raw) {
       mg = false;
       continue;
     }
-    const lo = t.toLowerCase();
-    const hasInlineMark = lo.includes('# ferro-auto-reboot') || lo.includes('# ferro-scheduled-reboot');
+    const hasInlineMark = /\s+#\s*ferro-(?:auto|scheduled)-reboot$/i.test(t);
     const clean = hasInlineMark ? t.replace(/\s+#\s*ferro-(?:auto|scheduled)-reboot\b.*$/i, '').trim() : t;
     const p = clean.split(/\s+/);
     if (p.length < 6) {
@@ -255,60 +255,11 @@ function parseCron(raw) {
       continue;
     }
     const command = p.slice(5).join(' ');
-    const isReboot = mg || hasInlineMark || isRbCmd(command);
+    const isReboot = (mg || hasInlineMark) && isRbCmd(command);
     mg = false;
     out.push({ raw: t, min: p[0], hour: p[1], dom: p[2], mon: p[3], dow: p[4], schedule: p.slice(0, 5).join(' '), command, isReboot });
   }
   return out;
-}
-
-function fRbDesc(e) {
-  if (!e) return '未启用';
-  const hh = /^\d+$/.test(e.hour) ? p2(e.hour) : e.hour;
-  const mm = /^\d+$/.test(e.min) ? p2(e.min) : e.min;
-  if (e.dom === '*' && e.mon === '*' && e.dow === '*') return `每天 ${hh}:${mm}`;
-  if (e.dom === '*' && e.mon === '*') {
-    const w = WDAYS.find(([v]) => v === e.dow || (e.dow === '7' && v === '0'));
-    if (w) return `${w[1]} ${hh}:${mm}`;
-  }
-  return `定时表达式 ${e.schedule}`;
-}
-
-function upsertRebootCron(raw, mode, dow, hr, mn) {
-  const kept = [];
-  let skip = false;
-  for (const ln of String(raw || '').split(/\r?\n/)) {
-    const t = ln.trim();
-    const lo = t.toLowerCase();
-    if (lo.includes('# ferro-auto-reboot') || lo.includes('# ferro-scheduled-reboot')) {
-      skip = RB_MARKS.has(t);
-      continue;
-    }
-    if (RB_MARKS.has(t)) {
-      skip = true;
-      continue;
-    }
-    if (skip) {
-      if (!t) continue;
-      skip = false;
-      if (!t.startsWith('#')) continue;
-    }
-    if (t && !t.startsWith('#')) {
-      const p = t.split(/\s+/);
-      if (p.length >= 6 && isRbCmd(p.slice(5).join(' '))) continue;
-    }
-    kept.push(ln);
-  }
-  while (kept.length && !kept[kept.length - 1].trim()) kept.pop();
-  if (mode === 'daily' || mode === 'weekly') {
-    const parsedHr = Number(hr);
-    const parsedMn = Number(mn);
-    const safeHr = Number.isFinite(parsedHr) ? Math.max(0, Math.min(23, Math.trunc(parsedHr))) : 4;
-    const safeMn = Number.isFinite(parsedMn) ? Math.max(0, Math.min(59, Math.trunc(parsedMn))) : 0;
-    if (kept.length) kept.push('');
-    kept.push(`${safeMn} ${safeHr} * * ${mode === 'weekly' ? String(dow || '0') : '*'} ${RB_CMD} ${RB_MARK}`);
-  }
-  return kept.length ? `${kept.join('\n')}\n` : '';
 }
 
 function checkCron(raw) {
@@ -370,13 +321,18 @@ function mountProbe(ctx, host, getCard, { waitSec = 60, title, detail, prevBootI
   let okBack = false;
   let busy = false;
   const baseBoot = String(prevBootId || '').trim();
+  const ctrl = new AbortController();
+  let reloadTm = null;
   const stop = () => {
+    ctrl.abort();
+    clearTimeout(reloadTm);
     if (tm) {
       clearInterval(tm);
       tm = null;
     }
   };
   const reloadPage = () => {
+    if (ctrl.signal.aborted || getCard()?.isConnected === false) return;
     if (typeof location !== 'undefined' && typeof location.reload === 'function') location.reload();
   };
   if (onBadge) onBadge('warn', '重启恢复中');
@@ -388,18 +344,21 @@ function mountProbe(ctx, host, getCard, { waitSec = 60, title, detail, prevBootI
   const reBtn = mkB('立即检测上线状态', 'btn-sm', () => (okBack ? reloadPage() : probe(true)), { style: { display: 'none' } });
 
   async function probe(manual = false) {
-    if (okBack || busy || typeof fetch !== 'function') return;
+    if (ctrl.signal.aborted || okBack || busy || typeof fetch !== 'function') return;
     busy = true;
     if (manual) stEl.textContent = '正在核验设备新启动会话…';
     try {
-      const res = await fetchTimed('/api/healthz', { method: 'GET', cache: 'no-store' }, 2500);
+      const res = await fetchTimed('/api/healthz', { method: 'GET', cache: 'no-store', signal: ctrl.signal }, 2500);
+      if (ctrl.signal.aborted) return;
       if (res && res.ok) {
         const d = await res.json().catch(() => null);
+        if (ctrl.signal.aborted) return;
         const cur = String(d?.boot_id || '').trim();
         const chg = Boolean(baseBoot && cur && cur !== baseBoot);
         if (baseBoot ? chg : seenDown) {
           okBack = true;
-          stop();
+          clearInterval(tm);
+          tm = null;
           if (onBadge) onBadge('ok', '已上线');
           fill.style.width = '100%';
           fill.style.background = 'var(--green-dot)';
@@ -411,7 +370,7 @@ function mountProbe(ctx, host, getCard, { waitSec = 60, title, detail, prevBootI
           reBtn.className = 'btn btn-sm btn-primary';
           reBtn.style.display = 'inline-flex';
           ctx.store.toast('路由器已重启上线', 'ok');
-          setTimeout(reloadPage, 1600);
+          reloadTm = setTimeout(reloadPage, 1600);
         } else if (manual || sec >= waitSec) {
           stEl.textContent = '当前服务仍在线，正在等待系统重启切换…';
           reBtn.style.display = 'inline-flex';
@@ -421,6 +380,7 @@ function mountProbe(ctx, host, getCard, { waitSec = 60, title, detail, prevBootI
         stEl.textContent = '路由器正在引导启动，自动检测中…';
       }
     } catch (_) {
+      if (ctrl.signal.aborted) return;
       seenDown = true;
       stEl.textContent = '路由器正在初始化网络接口，自动检测中…';
     } finally {
@@ -589,186 +549,12 @@ function genCard(ctx, g, genErr, ota, reload, ledRow, onSaved) {
   );
 }
 
-function cpuCard(ctx, g, genErr) {
-  const cf = g.cpufreq && typeof g.cpufreq === 'object' ? g.cpufreq : {};
-  const safeMax = Math.min(CPU_MAX, Number(cf.safe_max_khz || (g.cpu_opp_max_mhz || 1200) * 1000) || CPU_MAX);
-  const fSet = new Set();
-  for (const f of Array.isArray(cf.available_freqs_khz) ? cf.available_freqs_khz : []) {
-    const n = +f;
-    if (Number.isFinite(n) && n > 0 && n <= safeMax) fSet.add(Math.round(n));
-  }
-  if (!fSet.size) {
-    for (const f of DEF_F) if (f <= safeMax) fSet.add(f);
-  }
-  const freqs = [...fSet].sort((a, b) => a - b);
-  const lowF = freqs[0] || 500000;
-  const ecoF = freqs.includes(688128) ? 688128 : freqs[1] || lowF;
-  const hiF = freqs[freqs.length - 1] || safeMax;
-
-  const govs = (Array.isArray(cf.available_governors) ? cf.available_governors : []).map((x) => String(x || '').trim().toLowerCase()).filter(Boolean);
-  const hasG = (x) => !govs.length || govs.includes(x);
-  const hasPs = govs.includes('powersave');
-  const autoG = hasG('schedutil') ? 'schedutil' : hasG('ondemand') ? 'ondemand' : govs[0] || 'schedutil';
-  const ecoMax = hasPs ? hiF : ecoF;
-
-  const curK = Number(cf.cur_freq_khz || 0) || (g.cpu_cur_mhz != null ? +g.cpu_cur_mhz * 1000 : 0);
-  const curG = String(cf.governor || cf.saved_governor || '').trim().toLowerCase();
+function syslogConfigDisclosure(ctx, g, genErr) {
   const dis = isRo(ctx) || Boolean(genErr);
-  const iMin = nearF(freqs, Number(cf.saved_min_khz || cf.min_freq_khz || lowF));
-  const iMax = Math.max(iMin, nearF(freqs, Number(cf.saved_max_khz || cf.max_freq_khz || hiF)));
-
-  const ps = [
-    { id: 'perf', g: hasG('performance') ? 'performance' : autoG, l: '满速性能（推荐）', mn: nearF(freqs, 688128), mx: hiF },
-    { id: 'auto', g: autoG, l: '智能自动调频', mn: nearF(freqs, 500000), mx: hiF },
-    { id: 'eco', g: hasPs ? 'powersave' : autoG, l: '低功耗节能', mn: lowF, mx: ecoMax },
-  ];
-  const detId = (gv, mx) =>
-    gv === 'performance' ? 'perf' : gv === 'powersave' ? 'eco' : gv === 'schedutil' || gv === 'ondemand' ? (!hasPs && +mx <= ecoMax ? 'eco' : 'auto') : '';
-  let selG = curG || ps[0].g;
-  let actId = detId(curG, iMax);
-
-  const mnS = sel(
-    freqs.map((f) => [f, fMhz(f)]),
-    iMin,
-    'select mono',
-    { disabled: dis }
-  );
-  const mxS = sel(
-    freqs.map((f) => [f, f === hiF ? `${fMhz(f)}（安全上限）` : fMhz(f)]),
-    iMax,
-    'select mono',
-    { disabled: dis }
-  );
-  const segM = new Map();
-  const syncSeg = () => {
-    for (const [id, b] of segM) {
-      b.setAttribute('aria-pressed', String(actId === id));
-      b.className = actId === id ? 'subtab active' : 'subtab';
-    }
-  };
-  mnS.addEventListener('change', () => {
-    if (+mnS.value > +mxS.value) mxS.value = mnS.value;
-    actId = detId(selG, +mxS.value);
-    syncSeg();
-  });
-  mxS.addEventListener('change', () => {
-    if (+mxS.value < +mnS.value) mnS.value = mxS.value;
-    actId = detId(selG, +mxS.value);
-    syncSeg();
-  });
-
-  const seg = h(
-    'div',
-    { role: 'group', 'aria-label': '处理器调频模式', class: 'subtabs cpu-presets' },
-    ...ps.map((p) => {
-      const b = h(
-        'button',
-        {
-          type: 'button',
-          disabled: dis,
-          onClick: () => {
-            if (dis) return;
-            selG = p.g;
-            actId = p.id;
-            mnS.value = String(p.mn);
-            mxS.value = String(Math.max(p.mn, p.mx));
-            syncSeg();
-          },
-        },
-        p.l
-      );
-      segM.set(p.id, b);
-      return b;
-    })
-  );
-  syncSeg();
-
-  const errBox = h('div', null);
-  const apBtn = mkB(
-    '应用调频策略',
-    'btn-sm btn-primary',
-    async () => {
-      if (dis) return;
-      clr(errBox);
-      const mn = +mnS.value;
-      const mx = +mxS.value;
-      if (!Number.isFinite(mn) || !Number.isFinite(mx) || mn <= 0 || mn > mx || mx > safeMax) {
-        errBox.appendChild(A('warn', '频率范围无效', `请确保最小频率不超过最大频率（上限 ${fMhz(safeMax)}）。`));
-        return;
-      }
-      apBtn.disabled = true;
-      apBtn.textContent = '应用中…';
-      try {
-        const r = await ctx.api.post('/api/system/general', { action: 'set_cpufreq', governor: selG, min_freq_khz: mn, max_freq_khz: mx }, T15);
-        ctx.store.toast(`处理器策略已更新：${fGov(r?.cpufreq?.governor || selG)} (${fMhz(mn)} ~ ${fMhz(mx)})`, 'ok');
-        if (r?.cpufreq) patchLive(r);
-      } catch (e) {
-        const m = errS(e);
-        errBox.appendChild(A('danger', '应用失败', m));
-        ctx.store.toast(`调频失败：${m}`, 'danger');
-      } finally {
-        apBtn.disabled = dis;
-        apBtn.textContent = '应用调频策略';
-      }
-    },
-    { disabled: dis }
-  );
-
-  const temp = g.soc_temp_millic != null ? `${(+g.soc_temp_millic / 1000).toFixed(1)} °C` : '--';
-  const liveBdg = B(curG === 'performance' ? 'ok' : 'info', `${curK > 0 ? fMhz(curK) : '--'} · ${fGov(curG)}`);
-  const tempValEl = h('strong', { class: 'mono t-sub' }, `${temp} · ${g.loadavg || '--'}`);
-  const freqValEl = h('strong', { class: 'mono t-sub' }, `${curK > 0 ? fMhz(curK) : '--'} · ${fGov(curG)}`);
-
-  const el = C(
-    hd(row(8, h('h3', null, '处理器调频与运行温控'), liveBdg), apBtn),
-    stk(
-      12,
-      errBox,
-      seg,
-      h('div', { class: 'form-grid' }, fld('最低运行频率', mnS), fld(`最高运行频率（上限 ${fMhz(safeMax)}）`, mxS)),
-      h(
-        'div',
-        { class: 'grid-2' },
-        h('div', { class: 'metric-cell' }, h('span', { class: 't-caption t-muted' }, '当前主频与调度策略'), freqValEl, hint(`长期稳定安全上限 ${fMhz(safeMax)}`)),
-        h('div', { class: 'metric-cell' }, h('span', { class: 't-caption t-muted' }, '处理器温度与平均负载'), tempValEl, hint('1分钟 / 5分钟 / 15分钟系统负载'))
-      )
-    )
-  );
-
-  let lastKhz = curK;
-  let lastGov = curG;
-  let lastTemp = g.soc_temp_millic;
-  let lastLoad = g.loadavg || '';
-  function patchLive(nextG) {
-    if (!nextG || typeof nextG !== 'object') return;
-    if ('cpufreq' in nextG || 'cpu_cur_mhz' in nextG) {
-      const ncf = nextG.cpufreq && typeof nextG.cpufreq === 'object' ? nextG.cpufreq : {};
-      const nk = Number(ncf.cur_freq_khz || 0) || (nextG.cpu_cur_mhz != null ? +nextG.cpu_cur_mhz * 1000 : 0);
-      const ng = String(ncf.governor || ncf.saved_governor || '').trim().toLowerCase();
-      if (nk > 0 || ncf.cur_freq_khz != null || nextG.cpu_cur_mhz != null) lastKhz = nk;
-      if (ng || ncf.governor != null || ncf.saved_governor != null) lastGov = ng;
-      const freqTxt = `${lastKhz > 0 ? fMhz(lastKhz) : '--'} · ${fGov(lastGov)}`;
-      liveBdg.className = `badge badge-${lastGov === 'performance' ? 'ok' : 'info'}`;
-      liveBdg.textContent = freqTxt;
-      freqValEl.textContent = freqTxt;
-    }
-    if ('soc_temp_millic' in nextG) lastTemp = nextG.soc_temp_millic;
-    if ('loadavg' in nextG) lastLoad = nextG.loadavg || '';
-    if ('soc_temp_millic' in nextG || 'loadavg' in nextG) {
-      const nt = lastTemp != null ? `${(+lastTemp / 1000).toFixed(1)} °C` : '--';
-      tempValEl.textContent = `${nt} · ${lastLoad || '--'}`;
-    }
-  }
-  el._patchLive = patchLive;
-  return { el, patchLive };
-}
-
-function syslogConfigCard(ctx, g, genErr) {
-  const dis = isRo(ctx) || Boolean(genErr);
-  const initSize = String(g.log_size_kb || 512);
-  const initIp = String(g.log_ip || '');
-  const initPort = String(g.log_port || 514);
-  const initProto = String(g.log_proto || 'udp').toLowerCase() === 'tcp' ? 'tcp' : 'udp';
+  const initSize = String(g?.log_size_kb || 512);
+  const initIp = String(g?.log_ip || '');
+  const initPort = String(g?.log_port || 514);
+  const initProto = String(g?.log_proto || 'udp').toLowerCase() === 'tcp' ? 'tcp' : 'udp';
 
   const sizes = [
     ['128', '128 KB（轻量设备）'],
@@ -833,14 +619,21 @@ function syslogConfigCard(ctx, g, genErr) {
     { disabled: dis }
   );
 
-  return C(
-    hd(row(8, h('h3', null, '日志缓冲区与远程 Syslog 转发'), status), saveB),
+  return h(
+    'details',
+    { class: 'adv-disclosure' },
+    h('summary', null, '日志缓冲与远程 Syslog 配置'),
     stk(
       12,
+      hd(row(8, h('strong', { class: 'sub-head' }, '日志缓冲区与远程 Syslog 转发'), status), saveB),
       errBox,
-      fld('内存日志缓冲区大小', sizeSel, hint('日志驻留于环形内存中，自动轮转覆盖旧记录，零闪存写入磨损')),
-      fld('远程 Syslog 接收服务器', ipIn, hint('可将路由器拨号、无线关联与防火墙日志实时同步至群晖 NAS 或日志服务器')),
-      h('div', { class: 'form-grid' }, fld('远程接收端口', portIn), fld('传输协议', protoSel))
+      h(
+        'div',
+        { class: 'grid-2' },
+        fld('内存日志缓冲区大小', sizeSel, hint('环形内存自动轮转，零闪存写入磨损')),
+        fld('远程 Syslog 接收服务器', ipIn, hint('可实时同步至 NAS 或日志服务器'))
+      ),
+      h('div', { class: 'grid-2' }, fld('远程接收端口', portIn), fld('传输协议', protoSel))
     )
   );
 }
@@ -1270,12 +1063,18 @@ function maintCard(ctx, nandRo) {
   return card;
 }
 
-async function otaTab(ctx, reload) {
-  const [oS, gS] = await Promise.allSettled([ctx.api.get('/api/system/ota', T15), ctx.api.get('/api/system/general', T15)]);
+async function otaTab(ctx, reload, stateRef) {
+  const [oS, gS, pS] = await Promise.allSettled([
+    ctx.api.get('/api/system/ota', T15),
+    ctx.api.get('/api/system/general', T15),
+    ctx.api.get('/api/system/power-save', T15),
+  ]);
   const oErr = oS.status === 'rejected' ? errS(oS.reason) : '';
   const gErr = gS.status === 'rejected' ? errS(gS.reason) : '';
+  const pErr = pS.status === 'rejected' ? errS(pS.reason) : '';
   const ota = oS.status === 'fulfilled' && oS.value ? oS.value : {};
   const gr = gS.status === 'fulfilled' && gS.value ? gS.value : {};
+  const powerData = pS.status === 'fulfilled' && pS.value && typeof pS.value === 'object' ? pS.value : null;
   const g = {
     hostname: gr.hostname || 'FerroOS',
     timezone: gr.timezone || 'CST-8',
@@ -1309,23 +1108,25 @@ async function otaTab(ctx, reload) {
   let keep = defaultKeepFor(ota);
   let keepLocked = false;
   let autoAp = false;
-  let pollTm = null;
+  let pollTm = null, pollGeneration = 0;
+  let disposed = false, pollBusy = false;
   let stopRb = null;
   let hero = null;
   const bn = h('div', { style: { display: 'none' } });
   const stopP = () => {
-    if (pollTm) {
-      clearInterval(pollTm);
-      pollTm = null;
-    }
+    ++pollGeneration;
+    clearTimeout(pollTm);
+    pollTm = null;
   };
   const busyP = (p) => p === 'downloading' || p === 'verifying';
 
   async function execApply() {
     autoAp = false;
     stopP();
+    const gen = pollGeneration;
     try {
       const prevBootId = await readBootId();
+      if (disposed || gen !== pollGeneration) return;
       const r = await ctx.api.post('/api/system/ota/apply', { action: 'apply', keep_config: keep }, { timeoutMs: 35000 });
       st = { ...st, phase: 'flashing', keep_config: keep, state_message: r?.message || '正在写入固件并重启…' };
       paintOta(st, '', prevBootId);
@@ -1362,12 +1163,17 @@ async function otaTab(ctx, reload) {
 
   function startPoll() {
     stopP();
-    if (typeof setInterval !== 'function') return;
-    pollTm = setInterval(async () => {
-      if (!bn.isConnected) return stopP();
+    const gen = pollGeneration;
+    const schedule = () => {
+      if (!disposed && gen === pollGeneration) pollTm = setTimeout(poll, 1500);
+    };
+    async function poll() {
+      if (disposed || gen !== pollGeneration) return;
+      if (pollBusy) return schedule();
+      pollBusy = true;
       try {
-        const r = await ctx.api.get('/api/system/ota', { timeoutMs: 12000 });
-        if (!bn.isConnected) return stopP();
+        const r = await ctx.api.get('/api/system/ota', { timeoutMs: 12000, noCache: true });
+        if (gen !== pollGeneration) return;
         st = { ...st, ...(r || {}) };
         if (st.phase === 'ready' && st.ready_to_flash && autoAp) return execApply();
         if (!busyP(st.phase) && st.phase !== 'flashing') {
@@ -1377,24 +1183,34 @@ async function otaTab(ctx, reload) {
         }
         paintOta(st, '');
         if (!busyP(st.phase)) stopP();
-      } catch (_) {}
-    }, 1500);
+      } catch (_) {
+        // Retry transient read errors without overlapping the previous request.
+      } finally {
+        pollBusy = false;
+        schedule();
+      }
+    }
+    schedule();
   }
 
   function startUpgrade() {
-    if (locked || nandRo) return;
+    if (disposed || locked || nandRo) return;
     const nv = fVer(st.latest_version || st.target_version || '新版本');
     const go = mkB('开始下载并升级', 'btn-primary', async () => {
       ctx.store.closeModal();
+      stopP();
+      const gen = pollGeneration;
       autoAp = true;
       keepLocked = true;
       try {
         const r = await ctx.api.post('/api/system/ota/apply', { action: 'download', keep_config: keep }, { timeoutMs: 25000 });
+        if (gen !== pollGeneration) return;
         st = { ...st, ...(r || {}), phase: r?.phase && r.phase !== 'idle' ? r.phase : 'downloading', state_error: null };
         paintOta(st, '');
         if (st.phase === 'ready' && st.ready_to_flash) await execApply();
         else startPoll();
       } catch (e) {
+        if (gen !== pollGeneration) return;
         autoAp = false;
         keepLocked = false;
         keep = true;
@@ -1415,20 +1231,25 @@ async function otaTab(ctx, reload) {
   }
 
   async function cancelOta() {
-    if (locked) return;
+    if (disposed || locked) return;
     autoAp = false;
     stopP();
+    const gen = pollGeneration;
     try {
       const r = await ctx.api.post('/api/system/ota/apply', { action: 'cancel' }, T15);
+      if (gen !== pollGeneration) return;
       st = { ...st, ...(r || {}) };
-      if ((st.phase || 'idle') === 'idle') {
+      if (!busyP(st.phase)) {
         keepLocked = false;
-        keep = true;
+        keep = defaultKeepFor(st);
       }
       paintOta(st, '');
       ctx.store.toast(st.phase === 'idle' ? '已取消在线升级任务' : `当前状态：${st.phase}`, st.phase === 'idle' ? 'info' : 'warn');
+      if (busyP(st.phase)) startPoll();
     } catch (e) {
+      if (gen !== pollGeneration) return;
       ctx.store.toast(`取消失败：${errS(e)}`, 'danger');
+      startPoll();
     }
   }
 
@@ -1436,6 +1257,8 @@ async function otaTab(ctx, reload) {
     const dis = locked || keepLocked || autoAp || busyP(st.phase) || st.phase === 'flashing';
     const c = h('input', {
       type: 'checkbox',
+      class: 'apple-switch',
+      role: 'switch',
       checked: keep,
       disabled: dis,
       onChange: () => {
@@ -1447,8 +1270,10 @@ async function otaTab(ctx, reload) {
   };
 
   function paintOta(s, at, prevBootId = '') {
+    if (disposed) return;
     clr(bn);
     const ph = s.phase || 'idle';
+    chkBtn.disabled = locked || busyP(ph) || ph === 'flashing';
     const vL = fVer(s.current_version || ota.current_version);
     const nv = s.latest_version || s.target_version || '';
     const sv = s.state_version || nv;
@@ -1553,15 +1378,18 @@ async function otaTab(ctx, reload) {
     '检查更新',
     'btn-primary',
     async () => {
-      if (locked || chkBusy) return;
+      if (disposed || locked || chkBusy || busyP(st.phase) || st.phase === 'flashing') return;
+      const gen = pollGeneration;
       chkBusy = true;
       chkBtn.disabled = true;
       chkBtn.textContent = '检查中…';
       try {
         const r = await ctx.api.get('/api/system/ota?check=1', { timeoutMs: 25000 });
+        if (gen !== pollGeneration) return;
         st = { ...st, ...(r || {}) };
         keep = defaultKeepFor(st);
         paintOta(st, clock());
+        if (busyP(st.phase)) startPoll();
         if (typeof window !== 'undefined') window.dispatchEvent(new CustomEvent('ferro:ota-updated', { detail: st }));
         const hasE = Boolean(st.check_error || st.error);
         const ok = +(st.checked_at || 0) > 0;
@@ -1576,13 +1404,14 @@ async function otaTab(ctx, reload) {
           st.update_available ? 'info' : hasE || !ok ? 'warn' : 'ok'
         );
       } catch (e) {
+        if (gen !== pollGeneration) return;
         clr(bn);
         bn.appendChild(A('danger', '检查更新失败', errS(e)));
         bn.style.display = 'block';
         ctx.store.toast(`检查失败：${errS(e)}`, 'danger');
       } finally {
         chkBusy = false;
-        chkBtn.disabled = locked;
+        chkBtn.disabled = locked || busyP(st.phase) || st.phase === 'flashing';
         chkBtn.textContent = '检查更新';
       }
     },
@@ -1605,6 +1434,7 @@ async function otaTab(ctx, reload) {
       .join(' · ');
   const metaEl = h('div', { class: 't-caption t-muted mono' }, fmtMeta());
 
+  const setupBtn = mkB('一键满速向导', '', () => goRoute(ctx, 'system/setup'));
   hero = C(
     null,
     stk(
@@ -1629,7 +1459,7 @@ async function otaTab(ctx, reload) {
             metaEl
           )
         ),
-        chkBtn
+        h('div', { class: 'row', style: { gap: '8px', flexWrap: 'wrap' } }, setupBtn, chkBtn)
       ),
       bn
     )
@@ -1639,22 +1469,45 @@ async function otaTab(ctx, reload) {
     if (busyP(st.phase)) startPoll();
   }
 
-  // Keep forms mounted across saves, live data patches and firmware checks.
+  // Keep both tab panes mounted across saves, live SSE patches, and firmware checks (zero CLS).
   const led = !gErr ? panelLedSwitch(ctx, gr.led_enabled) : null;
   const general = genCard(ctx, g, gErr, ota, reload, led?.el, (hostname, zonename) => {
     liveHost = hostname;
     liveZone = zonename;
     metaEl.textContent = fmtMeta();
   });
-  const cpuLive = cpuCard(ctx, g, gErr);
-  const logs = syslogConfigCard(ctx, g, gErr);
   const flashCard = localFlashCard(ctx, ota, g);
-  const wrap = stk(
+  const powerPanel = renderUnifiedPowerPanel(ctx, { general: g, genErr: gErr, powerData, powerErr: pErr, onReload: reload });
+
+  const overviewPane = stk(
     16,
     hero,
-    h('div', { class: 'dual-panel-grid grid-2' }, general, cpuLive.el),
-    h('div', { class: 'dual-panel-grid grid-2' }, logs, flashCard)
+    h('div', { class: 'dual-panel-grid grid-2' }, general, flashCard)
   );
+  const powerPane = stk(16, powerPanel.el);
+
+  let activeTab = stateRef?.otaTab === 'power' ? 'power' : 'overview';
+  const syncTab = (next) => {
+    activeTab = next === 'power' ? 'power' : 'overview';
+    if (stateRef) stateRef.otaTab = activeTab;
+    tabs.sync(activeTab);
+    overviewPane.hidden = activeTab !== 'overview';
+    overviewPane.style.display = activeTab === 'overview' ? '' : 'none';
+    powerPane.hidden = activeTab !== 'power';
+    powerPane.style.display = activeTab === 'power' ? '' : 'none';
+  };
+  const tabs = mkTabs(
+    [
+      ['overview', '系统概览与固件升级'],
+      ['power', '性能与能效管理'],
+    ],
+    activeTab,
+    '常规与更新',
+    syncTab
+  );
+  syncTab(activeTab);
+
+  const wrap = stk(16, tabs.el, overviewPane, powerPane);
   wrap._handlesSse = true;
   let unsubGen = ctx.sse?.onTopic?.('sys_general.delta', (nextG) => {
     if (!nextG || typeof nextG !== 'object' || !wrap.isConnected || isRo(ctx) || ctx.store?.getState?.()?.livePaused) return;
@@ -1664,11 +1517,13 @@ async function otaTab(ctx, reload) {
     if (nextG.mem_total_kib != null && +nextG.mem_total_kib > 0) liveMemT = +nextG.mem_total_kib * 1024;
     if (nextG.mem_available_kib != null && +nextG.mem_available_kib > 0) liveMemA = +nextG.mem_available_kib * 1024;
     metaEl.textContent = fmtMeta();
-    cpuLive.patchLive(nextG);
+    powerPanel.patchLive(nextG);
     led?.paint(nextG.led_enabled);
   });
-  wrap._sseBusy = () => chkBusy || busyP(st.phase) || st.phase === 'flashing' || Boolean(flashCard._uploadBusy?.());
+  wrap._sseBusy = () => chkBusy || busyP(st.phase) || st.phase === 'flashing' || Boolean(flashCard._uploadBusy?.()) || Boolean(powerPanel.isBusy?.());
   wrap._cleanup = () => {
+    disposed = true;
+    autoAp = false;
     if (unsubGen) {
       const fn = unsubGen;
       unsubGen = null;
@@ -1931,130 +1786,85 @@ async function cronPanel(ctx, reload) {
 
   const rows = parseCron(raw);
   const rb = rows.find((e) => e.isReboot) || null;
-  let m0 = 'off';
-  let d0 = '0';
-  let h0 = '4';
-  let n0 = '0';
-  if (rb) {
-    m0 = rb.dom === '*' && rb.mon === '*' && rb.dow === '*' ? 'daily' : 'weekly';
-    if (m0 === 'weekly' && /^[0-7]$/.test(rb.dow)) d0 = rb.dow === '7' ? '0' : rb.dow;
-    if (/^\d+$/.test(rb.hour)) h0 = String(Math.max(0, Math.min(23, +rb.hour)));
-    if (/^\d+$/.test(rb.min)) n0 = String(Math.max(0, Math.min(59, +rb.min)));
-  }
-
-  const mS = sel(
-    [
-      ['off', '关闭定时自动重启'],
-      ['daily', '每天定时重启'],
-      ['weekly', '每周定时重启'],
-    ],
-    m0,
-    'select',
-    { disabled: locked }
-  );
-  const dS = sel(WDAYS, d0, 'select', { disabled: locked });
-  const hS = sel(
-    Array.from({ length: 24 }, (_, i) => [i, `${p2(i)} 时`]),
-    h0,
-    'select mono',
-    { disabled: locked }
-  );
-  const nS = sel(
-    Array.from({ length: 60 }, (_, i) => [i, `${p2(i)} 分`]),
-    n0,
-    'select mono',
-    { disabled: locked }
-  );
-  const dF = fld('执行星期', dS);
-  const hF = fld('执行小时', hS);
-  const nF = fld('执行分钟', nS);
-  const syncV = () => {
-    dF.style.display = mS.value === 'weekly' ? 'flex' : 'none';
-    hF.style.display = nF.style.display = mS.value === 'off' ? 'none' : 'flex';
+  const fallbackReboot = {
+    enabled: Boolean(rb),
+    cycle: rb && !(rb.dom === '*' && rb.mon === '*' && rb.dow === '*') ? 'weekly' : 'daily',
+    weekday: rb && /^[0-7]$/.test(rb.dow) ? (rb.dow === '7' ? 0 : Number(rb.dow)) : 0,
+    hour: rb && /^\d+$/.test(rb.hour) ? Math.max(0, Math.min(23, +rb.hour)) : 4,
+    minute: rb && /^\d+$/.test(rb.min) ? Math.max(0, Math.min(59, +rb.min)) : 0,
+    other_jobs_count: rows.filter((r) => !r.isReboot).length,
   };
-  syncV();
-  mS.addEventListener('change', syncV);
-
-  const rbE = h('div', null);
-  const svRb = mkB(
-    '保存定时重启',
-    'btn-sm btn-primary',
-    async () => {
-      if (locked) return;
-      clr(rbE);
-      const next = upsertRebootCron(raw, mS.value, dS.value, hS.value, nS.value);
-      svRb.disabled = true;
-      svRb.textContent = '保存中…';
-      try {
-        await ctx.api.post('/api/system/cron', { content: next }, T15);
-        ctx.store.toast(mS.value === 'off' ? '已关闭定时重启（自定义计划任务完整保留）' : '定时重启计划已保存生效', 'ok');
-        await reload();
-      } catch (e) {
-        rbE.appendChild(A('danger', '保存失败', errS(e)));
-        svRb.disabled = locked;
-        svRb.textContent = '保存定时重启';
-      }
-    },
-    { disabled: locked }
-  );
 
   const ta = h('textarea', { class: 'textarea mono', rows: 6, disabled: locked, placeholder: '# 分 时 日 月 周 执行命令\n30 4 * * * /usr/bin/logger daily-check' });
   ta.value = raw;
+  const initialDraft = ta.value;
   const rE = h('div', null);
+  let rawBusy = false;
+
+  const rebootCard = await renderScheduledRebootCard(ctx, {
+    readOnly: locked,
+    fallbackData: fallbackReboot,
+    beforeSave: () => (ta.value !== initialDraft ? '请先保存下方的自定义计划任务草稿，再修改定时重启设置。' : ''),
+    onSaved: reload,
+  });
+
   const svRaw = mkB(
     '保存自定义任务',
     'btn-sm btn-primary',
     async () => {
-      if (locked) return;
+      if (locked || rawBusy) return;
       clr(rE);
       const ce = checkCron(ta.value);
       if (ce) {
         rE.appendChild(A('warn', '计划任务格式有误', ce));
         return;
       }
-      svRaw.disabled = true;
+      rawBusy = true;
+      svRaw.disabled = ta.disabled = true;
       svRaw.textContent = '保存中…';
       try {
+        const latest = await ctx.api.get('/api/system/cron', { ...T15, noCache: true });
+        if (latest?.content !== raw) throw new Error('计划任务已在其他位置更新，请复制草稿并重新打开本页核对后再保存。');
         await ctx.api.post('/api/system/cron', { content: ta.value }, T15);
         ctx.store.toast('自定义计划任务已保存', 'ok');
         await reload();
       } catch (e) {
         rE.appendChild(A('danger', '保存失败', errS(e)));
-        svRaw.disabled = locked;
+        rawBusy = false;
+        svRaw.disabled = ta.disabled = locked;
         svRaw.textContent = '保存自定义任务';
       }
     },
     { disabled: locked }
   );
 
-  // Flat dual-panel layout + active cron table (0 <details>!)
-  return stk(
+  // Single source of truth: Scheduled Reboot shortcut at top, followed by active jobs & custom crontab.
+  const panel = stk(
     16,
+    rebootCard,
     C(
       hd(row(8, h('h3', null, '当前生效计划列表'), B('info', `${rows.length} 条生效中`)), null),
-      T(
-        [
-          { key: 'schedule', label: '时间表达式', mono: true },
-          { key: 'command', label: '执行命令', mono: true },
-          { key: 'isReboot', label: '任务类型', align: 'right', render: (r) => B(r.isReboot ? 'info' : 'muted', r.isReboot ? '定时重启' : '自定义任务') },
-        ],
-        rows,
-        '当前暂无已启用的计划任务'
+      h(
+        'div',
+        { class: 'table-scroll-x' },
+        T(
+          [
+            { key: 'schedule', label: '时间表达式', mono: true },
+            { key: 'command', label: '执行命令', mono: true },
+            { key: 'isReboot', label: '任务类型', align: 'right', render: (r) => B(r.isReboot ? 'info' : 'muted', r.isReboot ? '定时重启' : '自定义任务') },
+          ],
+          rows,
+          '当前暂无已启用的计划任务'
+        )
       )
     ),
-    h(
-      'div',
-      { class: 'dual-panel-grid grid-2' },
-      C(
-        hd(row(8, h('h3', null, '定时自动重启'), B(rb ? 'ok' : 'muted', fRbDesc(rb))), svRb),
-        stk(12, rbE, h('div', { class: 'form-grid' }, fld('重启周期', mS), dF, hF, nF), hint('建议设置在凌晨空闲时段执行，仅管理自动重启条目，绝不覆盖自定义任务。'))
-      ),
-      C(
-        hd(row(8, h('h3', null, '自定义计划任务 (Crontab)'), B('muted', '/etc/crontabs/root')), svRaw),
-        stk(10, rE, fld('标准 5 字段时间表达式 + 执行命令（每行一条）', ta))
-      )
+    C(
+      hd(row(8, h('h3', null, '自定义计划任务 (Crontab)'), B('muted', '高级语法')), svRaw),
+      stk(10, rE, fld('标准 5 字段时间表达式 + 执行命令（每行一条）', ta))
     )
   );
+  panel._sseBusy = () => rawBusy || ta.value !== initialDraft || Boolean(rebootCard?._busy?.());
+  return panel;
 }
 
 async function svcCronTab(ctx, stateRef, initTab = 'services') {
@@ -2122,6 +1932,7 @@ async function logsTab(ctx, initMode = 'syslog') {
   const cBdg = B('info', '0 条');
   const metaEl = hint('');
   const summaryHost = h('div', { class: 'sys-telemetry' });
+  const syslogHost = h('div', null);
   const fHost = h('div', { class: 'scenario-pills' });
   const bHost = stk(8);
   let sTm = null;
@@ -2166,9 +1977,6 @@ async function logsTab(ctx, initMode = 'syslog') {
           .join('\n');
 
   function paint() {
-    clr(summaryHost);
-    clr(fHost);
-    clr(bHost);
     const ts = stamp[mode] ? ` · 实时同步于 ${stamp[mode]}` : '';
 
     if (mode === 'processes') {
@@ -2177,7 +1985,7 @@ async function logsTab(ctx, initMode = 'syslog') {
       const sN = all.filter((p) => ['S', 'I'].includes(String(p.state || '').trim().charAt(0).toUpperCase())).length;
       const rss = all.reduce((a, p) => a + +(p.rss_kib || 0), 0);
 
-      summaryHost.appendChild(
+      patchChildren(summaryHost, [
         h(
           'div',
           { class: 'flat-metrics-4 grid-4' },
@@ -2185,41 +1993,41 @@ async function logsTab(ctx, initMode = 'syslog') {
           S('活跃运行中', `${rN} 个`, '正在占用处理器时间片', rN > 8 ? 'warn' : 'ok'),
           S('休眠待命', `${sN} 个`, '零处理器开销后台等待', 'neutral'),
           S('物理内存占用合计', fmtBytes(rss * 1024), '用户态进程驻留内存总和', 'ok')
-        )
-      );
+        ),
+      ]);
 
-      for (const [id, l] of [
+      const fNodes = [
         ['all', `全部 (${all.length})`],
         ['running', `活跃运行 (${rN})`],
         ['sleeping', `休眠待命 (${sN})`],
-      ]) {
-        fHost.appendChild(
-          h(
-            'button',
-            {
-              type: 'button',
-              class: `scenario-pill${pSt === id ? ' active' : ''}`,
-              onClick: () => {
-                pSt = id;
-                paint();
-              },
+      ].map(([id, l]) =>
+        h(
+          'button',
+          {
+            type: 'button',
+            'data-key': id,
+            class: `scenario-pill${pSt === id ? ' active' : ''}`,
+            onClick: () => {
+              pSt = id;
+              paint();
             },
-            l
-          )
-        );
-      }
-      fHost.appendChild(
+          },
+          l
+        )
+      );
+      fNodes.push(
         mkB(pSort === 'rss' ? '当前：按内存降序' : '当前：按 PID 排序', 'btn-sm', () => {
           pSort = pSort === 'rss' ? 'pid' : 'rss';
           paint();
         })
       );
+      patchChildren(fHost, fNodes);
       titleEl.textContent = '系统运行进程';
       sIn.setAttribute('placeholder', '搜索进程名称或 PID…');
       const rows = fProcs(all);
       cBdg.textContent = rows.length === all.length ? `${all.length} 个` : `${rows.length} / ${all.length}`;
       metaEl.textContent = `实时自动同步${ts}`;
-      bHost.appendChild(
+      patchChildren(bHost, [
         T(
           [
             { key: 'pid', label: 'PID', mono: true },
@@ -2240,9 +2048,10 @@ async function logsTab(ctx, initMode = 'syslog') {
             },
           ],
           rows,
-          kw ? `未找到匹配「${kw}」的进程` : '暂无进程数据'
-        )
-      );
+          kw ? `未找到匹配「${kw}」的进程` : '暂无进程数据',
+          { rowKey: (r) => String(r.pid ?? r.name ?? '') }
+        ),
+      ]);
       return;
     }
 
@@ -2260,7 +2069,7 @@ async function logsTab(ctx, initMode = 'syslog') {
     }
     const totalValid = eN + wN + iN;
 
-    summaryHost.appendChild(
+    patchChildren(summaryHost, [
       h(
         'div',
         { class: 'flat-metrics-4 grid-4' },
@@ -2268,21 +2077,23 @@ async function logsTab(ctx, initMode = 'syslog') {
         S('错误级别', `${eN} 条`, eN === 0 ? '无异常错误事件' : '建议优先排查的故障记录', eN > 0 ? 'danger' : 'ok'),
         S('警告级别', `${wN} 条`, wN === 0 ? '无告警或超时重试' : '超时重试或状态变更提醒', wN > 0 ? 'warn' : 'ok'),
         S('常规信息', `${iN} 条`, '拨号、无线关联与服务常规记录', 'neutral')
-      )
-    );
+      ),
+    ]);
 
-    for (const [id, l] of [
-      ['all', `全部 (${totalValid})`],
-      ['issues', `错误与警告 (${wN + eN})`],
-      ['error', `仅错误 (${eN})`],
-      ['warn', `仅警告 (${wN})`],
-      ['info', `信息 (${iN})`],
-    ]) {
-      fHost.appendChild(
+    patchChildren(
+      fHost,
+      [
+        ['all', `全部 (${totalValid})`],
+        ['issues', `错误与警告 (${wN + eN})`],
+        ['error', `仅错误 (${eN})`],
+        ['warn', `仅警告 (${wN})`],
+        ['info', `信息 (${iN})`],
+      ].map(([id, l]) =>
         h(
           'button',
           {
             type: 'button',
+            'data-key': id,
             class: `scenario-pill${lvl === id ? ' active' : ''}`,
             onClick: () => {
               lvl = id;
@@ -2291,8 +2102,8 @@ async function logsTab(ctx, initMode = 'syslog') {
           },
           l
         )
-      );
-    }
+      )
+    );
 
     titleEl.textContent = mode === 'dmesg' ? '内核日志 (dmesg)' : '系统运行日志';
     sIn.setAttribute('placeholder', '搜索日志关键字、MAC 或模块名…');
@@ -2301,7 +2112,7 @@ async function logsTab(ctx, initMode = 'syslog') {
     metaEl.textContent = `密码与令牌已自动脱敏${ts}`;
 
     if (!hits.length) {
-      bHost.appendChild(h('div', { class: 'empty-box' }, totalValid ? '当前分级或搜索条件下无匹配日志' : '当前暂无系统日志记录'));
+      patchChildren(bHost, [h('div', { class: 'empty-box' }, totalValid ? '当前分级或搜索条件下无匹配日志' : '当前暂无系统日志记录')]);
       return;
     }
 
@@ -2311,7 +2122,7 @@ async function logsTab(ctx, initMode = 'syslog') {
       warn: ['warn', '警告', 'border-left: 3px solid var(--warn); background: var(--warn-soft);'],
       info: ['ok', '信息', ''],
     };
-    bHost.appendChild(
+    patchChildren(bHost, [
       h(
         'div',
         { class: 'stack', style: { gap: '6px', maxHeight: '540px', overflowY: 'auto', paddingRight: '2px' } },
@@ -2325,7 +2136,7 @@ async function logsTab(ctx, initMode = 'syslog') {
                 : { padding: '8px 12px' };
           return h(
             'div',
-            { class: 'soft-panel spread', style: rowStyle },
+            { class: 'soft-panel spread', 'data-key': String(it.idx), style: rowStyle },
             row(
               10,
               h('span', { class: 'mono t-micro t-muted', style: { minWidth: '28px', textAlign: 'right' } }, `#${it.idx}`),
@@ -2334,8 +2145,8 @@ async function logsTab(ctx, initMode = 'syslog') {
             B(tone, badgeTxt)
           );
         })
-      )
-    );
+      ),
+    ]);
   }
 
   const tabs = mkTabs(
@@ -2350,8 +2161,17 @@ async function logsTab(ctx, initMode = 'syslog') {
   );
 
   const searches = new Map();
+  // Each push, tab change or newer GET invalidates outstanding reads of that tab.
+  const versions = { syslog: 0, dmesg: 0, processes: 0 };
+  root._cleanup = () => { ++versions[mode]; clearTimeout(sTm); };
+  function cacheSnapshot(t, path, payload) {
+    cache[t] = t === 'processes' ? (Array.isArray(payload?.processes) ? payload.processes : [])
+      : Array.isArray(payload?.lines) ? payload.lines : payload?.[path] ? String(payload[path]).split(/\r?\n/) : [];
+    stamp[t] = clock();
+  }
   async function load(t, force, silent = false) {
     if (mode !== t) {
+      ++versions[mode];
       searches.set(mode, kw);
       kw = searches.get(t) || '';
       sIn.value = kw;
@@ -2359,27 +2179,22 @@ async function logsTab(ctx, initMode = 'syslog') {
     }
     mode = t;
     tabs.sync(mode);
+    syslogHost.hidden = mode === 'processes';
+    syslogHost.style.display = mode === 'processes' ? 'none' : '';
     ctx.sse?.setTopics?.([mode === 'syslog' ? 'logs' : mode]);
     if (force || cache[mode] === null) {
+      const seq = ++versions[t];
       if (!silent) {
         clr(bHost);
         bHost.appendChild(h('div', { class: 'empty-box' }, '正在读取日志数据…'));
       }
       try {
-        if (mode === 'syslog') {
-          const r = await ctx.api.get('/api/system/logs', T15);
-          cache.syslog = Array.isArray(r?.lines) ? r.lines : r?.logs ? String(r.logs).split(/\r?\n/) : [];
-        } else if (mode === 'dmesg') {
-          const r = await ctx.api.get('/api/system/dmesg', T15);
-          cache.dmesg = Array.isArray(r?.lines) ? r.lines : r?.dmesg ? String(r.dmesg).split(/\r?\n/) : [];
-        } else {
-          const r = await ctx.api.get('/api/system/processes', T15);
-          cache.processes = Array.isArray(r?.processes) ? r.processes : [];
-        }
-        stamp[t] = clock();
-        if (mode !== t) return;
+        const path = t === 'syslog' ? 'logs' : t;
+        const r = await ctx.api.get('/api/system/' + path, T15);
+        if (mode !== t || seq !== versions[t]) return;
+        cacheSnapshot(t, path, r);
       } catch (e) {
-        if (mode !== t) return;
+        if (mode !== t || seq !== versions[t]) return;
         if (!silent) {
           clr(bHost);
           bHost.appendChild(errRetry('读取日志失败', errS(e), () => load(mode, true)));
@@ -2397,19 +2212,11 @@ async function logsTab(ctx, initMode = 'syslog') {
     event: ['logs.delta', 'dmesg.delta', 'processes.delta'],
     onData: (payload, ev) => {
       if (!payload || typeof payload !== 'object') return;
-      if (ev === 'logs.delta' && mode === 'syslog') {
-        cache.syslog = Array.isArray(payload.lines) ? payload.lines : payload.logs ? String(payload.logs).split(/\r?\n/) : [];
-        stamp.syslog = clock();
-        preserveUiState(bHost, paint);
-      } else if (ev === 'dmesg.delta' && mode === 'dmesg') {
-        cache.dmesg = Array.isArray(payload.lines) ? payload.lines : payload.dmesg ? String(payload.dmesg).split(/\r?\n/) : [];
-        stamp.dmesg = clock();
-        preserveUiState(bHost, paint);
-      } else if (ev === 'processes.delta' && mode === 'processes') {
-        cache.processes = Array.isArray(payload.processes) ? payload.processes : [];
-        stamp.processes = clock();
-        preserveUiState(bHost, paint);
-      }
+      const path = mode === 'syslog' ? 'logs' : mode;
+      if (ev !== path + '.delta') return;
+      ++versions[mode];
+      cacheSnapshot(mode, path, payload);
+      preserveUiState(bHost, paint);
     },
     intervalMs: 5000,
     onTick: () => load(mode, true, true),
@@ -2436,9 +2243,15 @@ async function logsTab(ctx, initMode = 'syslog') {
       )
     )
   );
+  root.appendChild(syslogHost);
   root.appendChild(summaryHost);
   root.appendChild(C(hd(row(8, titleEl, cBdg), sIn), stk(12, h('div', { class: 'spread', style: ST_WRAP }, fHost, metaEl), bHost)));
-  await load(mode, true);
+  const [genRes] = await Promise.allSettled([ctx.api.get('/api/system/general', T15), load(mode, true)]);
+  const genData = genRes.status === 'fulfilled' && genRes.value && typeof genRes.value === 'object' ? genRes.value : {};
+  const genErr = genRes.status === 'rejected' ? errS(genRes.reason) : '';
+  syslogHost.appendChild(syslogConfigDisclosure(ctx, genData, genErr));
+  syslogHost.hidden = mode === 'processes';
+  syslogHost.style.display = mode === 'processes' ? 'none' : '';
   return root;
 }
 
@@ -2958,7 +2771,8 @@ export async function renderView(ctx, subRoute) {
   host.className = 'stack system-bench';
   const initBackupTab = subRoute === 'ledger' || subRoute === 'transactions' ? 'ledger' : 'backup';
   const defSt = {
-    svcTab: subRoute === 'cron' ? 'cron' : 'services',
+    otaTab: subRoute === 'power' ? 'power' : 'overview',
+    svcTab: subRoute === 'cron' || subRoute === 'ops-quick' ? 'cron' : 'services',
     backupTab: initBackupTab,
     serviceKeyword: '',
     serviceScope: 'all',
@@ -2969,20 +2783,38 @@ export async function renderView(ctx, subRoute) {
     storeViewTab: 'featured',
   };
   const st = ctx.viewState ? (ctx.viewState.sys ||= defSt) : defSt;
-  if (subRoute === 'ledger' || subRoute === 'transactions') st.backupTab = 'ledger';
-  else if (!st.backupTab) st.backupTab = initBackupTab;
   const act =
     subRoute === 'setup'
       ? 'setup'
       : subRoute === 'extensions' || subRoute === 'packages'
         ? 'extensions'
-        : subRoute === 'services' || subRoute === 'cron'
+        : subRoute === 'services' || subRoute === 'cron' || subRoute === 'ops-quick'
           ? 'services'
           : subRoute === 'logs' || subRoute === 'processes'
             ? 'logs'
             : subRoute === 'backup' || subRoute === 'artifacts' || subRoute === 'maintenance' || subRoute === 'transactions' || subRoute === 'ledger'
               ? 'backup'
               : 'ota';
+  const routeKey = `${subRoute}|${String(ctx?.store?.getState?.()?.route?.hash || (typeof location !== 'undefined' ? location.hash : '') || '')}`;
+  const qTab = getRouteTab(ctx);
+  if (st._routeKey !== routeKey) {
+    st._routeKey = routeKey;
+    if (act === 'ota') {
+      if (qTab === 'power' || subRoute === 'power') st.otaTab = 'power';
+      else if (qTab === 'overview') st.otaTab = 'overview';
+      else st.otaTab = 'overview';
+    } else if (act === 'services') {
+      if (qTab === 'cron' || subRoute === 'cron' || subRoute === 'ops-quick') st.svcTab = 'cron';
+      else if (qTab === 'services') st.svcTab = 'services';
+      else st.svcTab = 'services';
+    } else if (act === 'backup') {
+      if (qTab === 'ledger' || subRoute === 'ledger' || subRoute === 'transactions') st.backupTab = 'ledger';
+      else if (qTab === 'backup') st.backupTab = 'backup';
+      else st.backupTab = initBackupTab;
+    }
+  } else if (!st.backupTab) {
+    st.backupTab = initBackupTab;
+  }
   if (act === 'logs') host._handlesSse = true;
   host._sseBusy = () => Boolean(host.firstChild?._sseBusy?.());
 
@@ -2991,7 +2823,7 @@ export async function renderView(ctx, subRoute) {
     clr(host);
     try {
       if (act === 'setup') host.appendChild(await renderSetupWizardView(ctx));
-      else if (act === 'ota') host.appendChild(await otaTab(ctx, paint));
+      else if (act === 'ota') host.appendChild(await otaTab(ctx, paint, st));
       else if (act === 'services') host.appendChild(await svcCronTab(ctx, st, st.svcTab));
       else if (act === 'logs') host.appendChild(await logsTab(ctx, subRoute === 'processes' ? 'processes' : 'syslog'));
       else if (act === 'extensions') host.appendChild(await renderAppStoreTab(ctx, paint, st, { isReplay: isRo, mkPills, row, stk, headRow: hd }));

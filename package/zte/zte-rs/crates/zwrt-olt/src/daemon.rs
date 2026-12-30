@@ -11,7 +11,7 @@
 //! 3. 提供干净中文 JSON 状态快照与 `status` / `onus` / `discover` / `mode` / `policy` /
 //!    `alarms` / `isolate` CLI 子命令解析执行入口。
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -43,6 +43,12 @@ use crate::ux3326::{Ux3326DiagSnapshot, Ux3326Transceiver};
 pub const FAST_RANGING_POLL_MS: u64 = 150;
 /// Bound retries when an assigned ONU never replies to a ranging grant.
 const RANGING_TIMEOUT_SECS: u64 = 10;
+/// Inter-ONU burst guard gap in GPON/GPON-SYM TDBA ticks (OEM `SetDbaMode(3)` `BrustGap = 0x90 = 144`,
+/// strictly above `TDBA_ACCESS1 GAP = 128` and safely clearing `gpon-sym` GURX `opt_pretm = 57` +
+/// operational PLOu `42.5` ticks + laser-off tail).
+const GPON_INTER_BURST_GUARD_GAP: u32 = 144;
+/// Default inter-burst guard gap for non-GPON families (XG-PON/XGS-PON/EPON).
+const DEFAULT_INTER_BURST_GUARD_GAP: u32 = 64;
 /// Steady-state polling interval when ONUs are online or recently active.
 pub const STEADY_POLL_MS: u64 = 2_000;
 // One shared receive window for a rotating batch, not N serial timeouts.
@@ -250,6 +256,9 @@ pub struct OnuRecord {
     pub provision_retry_at: Option<u64>,
     /// Consecutive unanswered probes for this provisioned session only.
     pub omci_fail_count: u8,
+    /// When true, the ONU receives only a standalone OMCC burst (`alloc=onu_id`, `FOB|LOB|PLOAM_EN`)
+    /// until O5 PLOAM setup and OMCI bridge provisioning complete (OEM `OltDbaCreateDefaultTcont` order).
+    omcc_only_grant: bool,
 }
 
 impl OnuRecord {
@@ -264,6 +273,7 @@ impl OnuRecord {
         self.auth_me = None;
         self.auth_status = 0;
         self.loid.clear();
+        self.omcc_only_grant = false;
         self.clear_bridge();
     }
 
@@ -593,6 +603,7 @@ pub struct OltEngine {
     poll_tick: u64,
     last_omcc_round: Option<Instant>,
     omcc_cursor: u16,
+    deferred_controls: VecDeque<(ControlMsg, RangingMeta)>,
 }
 
 impl OltEngine {
@@ -629,6 +640,7 @@ impl OltEngine {
             poll_tick: 0,
             last_omcc_round: None,
             omcc_cursor: 0,
+            deferred_controls: VecDeque::new(),
         }
     }
 
@@ -1009,6 +1021,7 @@ impl OltEngine {
         self.laser_enabled = false;
         self.initialized = false;
         self.auth_snapshot_file = None;
+        self.deferred_controls.clear();
         if self.auth.enabled() {
             self.onus.clear();
             self.serial_index.clear();
@@ -1441,12 +1454,16 @@ impl OltEngine {
 
         // 限制单次循环最大处理消息数，防异常光猫洪泛饿死主循环
         for _ in 0..64 {
-            let (msg, meta) = match self.hal.poll_control(self.pon_port) {
-                Ok(Some(frame)) => frame,
-                Ok(None) => break,
-                // The HAL popped this peer's bad CRC/MIC frame, not a failed SPI read.
-                Err(OltError::Protocol(_)) => continue,
-                Err(e) => return Err(e),
+            let (msg, meta) = if let Some(frame) = self.deferred_controls.pop_front() {
+                frame
+            } else {
+                match self.hal.poll_control(self.pon_port) {
+                    Ok(Some(frame)) => frame,
+                    Ok(None) => break,
+                    // The HAL popped this peer's bad CRC/MIC frame, not a failed SPI read.
+                    Err(OltError::Protocol(_)) => continue,
+                    Err(e) => return Err(e),
+                }
             };
             summary.control_msgs_processed += 1;
             match self.handle_control_msg(msg, meta, &mut summary) {
@@ -2058,6 +2075,11 @@ impl OltEngine {
                     };
                     self.hal.send_control(self.pon_port, &assign, 3)?;
 
+                    // OEM `Sub_onu_control_inactive_state_activate_event`: bind default OMCC
+                    // `alloc_id == onu_id` in GURX before opening the directed ranging window.
+                    self.hal
+                        .bind_alloc(self.pon_port, assigned, assigned, true)?;
+
                     // 开放定向测距窗口
                     if let Some(rec) = self.onus.get_mut(&assigned) {
                         rec.state = OnuState::Ranging;
@@ -2089,6 +2111,110 @@ impl OltEngine {
         Ok(())
     }
 
+    /// Sends a GPON PLOAMd (3x) in O5 while the target ONU already has a live upstream OMCC
+    /// grant, and polls for ITU-T G.984.3 `US_ACK (0x09)` matching `(onu_id, msg_id)` with
+    /// bounded retries. Any unrelated PLOAMu frames observed while polling are preserved in
+    /// `deferred_controls` so discovery/LOS/Dying_Gasp events are never lost.
+    fn send_gpon_ploamd_wait_ack(
+        &mut self,
+        onu_id: u16,
+        msg_id: u8,
+        data: [u8; 10],
+        hw_max_attempts: usize,
+        test_max_attempts: usize,
+    ) -> Result<bool> {
+        let max_attempts = if cfg!(test) {
+            test_max_attempts
+        } else {
+            hw_max_attempts
+        }
+        .max(1);
+
+        for _ in 0..max_attempts {
+            self.hal.send_control(
+                self.pon_port,
+                &ControlMsg::GponPloam {
+                    onu_id: onu_id as u8,
+                    msg_id,
+                    data,
+                },
+                3,
+            )?;
+
+            #[cfg(not(test))]
+            let deadline = Instant::now() + Duration::from_millis(150);
+            #[cfg(not(test))]
+            let mut last_rearm = Instant::now();
+
+            loop {
+                let mut drained_any = false;
+                for _ in 0..32 {
+                    match self.hal.poll_control(self.pon_port) {
+                        Ok(Some((
+                            ControlMsg::GponPloam {
+                                onu_id: rx_onu,
+                                msg_id: ploam::US_ACK,
+                                data: ack_data,
+                            },
+                            _,
+                        ))) if u16::from(rx_onu) == onu_id
+                            && (ack_data[0] == msg_id || ack_data[0] == 0) =>
+                        {
+                            if let Some(rec) = self.onus.get_mut(&onu_id) {
+                                rec.last_seen_secs = self.now_secs;
+                            }
+                            return Ok(true);
+                        }
+                        Ok(Some((
+                            ControlMsg::GponPloam {
+                                msg_id: ploam::US_NO_MESSAGE,
+                                ..
+                            },
+                            _,
+                        ))) => {
+                            drained_any = true;
+                        }
+                        Ok(Some(other)) => {
+                            self.deferred_controls.push_back(other);
+                            drained_any = true;
+                        }
+                        Ok(None) => break,
+                        Err(OltError::Protocol(_)) => {
+                            drained_any = true;
+                        }
+                        Err(e) => return Err(e),
+                    }
+                }
+
+                #[cfg(test)]
+                {
+                    let _ = drained_any;
+                    break;
+                }
+
+                #[cfg(not(test))]
+                {
+                    if Instant::now() >= deadline {
+                        break;
+                    }
+                    if last_rearm.elapsed() >= Duration::from_millis(120) {
+                        if let Some(keeper) = &self.bwmap_keeper {
+                            keeper.rearm()?;
+                        }
+                        last_rearm = Instant::now();
+                    }
+                    if !drained_any {
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                }
+            }
+        }
+        Ok(false)
+    }
+
+    /// OEM-aligned GPON O4->O5 activation FSM (`Sub_Ranging_Finish_Process` ->
+    /// `OltDbaCreateDefaultTcont` -> `Sub_Config_Omci_Port_id_To_Onu` -> `DS_ASSIGN_ALLOC_ID`
+    /// -> OMCI provisioning -> common-burst traffic promotion).
     fn activate_gpon_onu(
         &mut self,
         onu_id: u16,
@@ -2096,11 +2222,13 @@ impl OltEngine {
         eqd: u32,
         summary: &mut TickSummary,
     ) -> Result<()> {
-        let plan = self
-            .onus
-            .get(&onu_id)
-            .ok_or_else(|| OltError::Protocol(format!("未知 GPON ONU {}", onu_id)))?
-            .plan;
+        let (plan, serial_str) = {
+            let rec = self
+                .onus
+                .get(&onu_id)
+                .ok_or_else(|| OltError::Protocol(format!("未知 GPON ONU {}", onu_id)))?;
+            (rec.plan, rec.serial_str.clone())
+        };
 
         // 1. 下发 Ranging_Time (msg_id = 0x04, path=0, repeat = 3 -> 0x0304a0=0x07)
         let mut rt_data = [0u8; 10];
@@ -2116,62 +2244,108 @@ impl OltEngine {
             3,
         )?;
 
-        // 2. 下发 Configure_Port-ID (OMCI GEM = onu_id, repeat = 3)
+        // 2. OEM `OltDbaCreateDefaultTcont`: give the newly ranged ONU a standalone OMCC
+        //    burst (`alloc = onu_id`, `FOB|LOB|PLOAM_EN|DBR_EN`, separated by 144-tick gap)
+        //    in O5 BEFORE sending Configure_Port-ID / Assign_Alloc-ID, so the ONU can apply
+        //    O5 PLOAMd commands and return upstream `US_ACK (0x09)` while existing ONUs keep
+        //    their traffic grants uninterrupted.
+        if let Some(rec) = self.onus.get_mut(&onu_id) {
+            rec.rtt_bits = rtt_bits;
+            rec.eqd = eqd;
+            rec.omcc_only_grant = true;
+            rec.state = if self.auth.enabled() {
+                OnuState::AuthPending
+            } else {
+                OnuState::Active
+            };
+            rec.last_seen_secs = self.now_secs;
+        }
+        self.hal.bind_alloc(self.pon_port, onu_id, onu_id, true)?;
+        if self.auth.enabled() {
+            self.block_subscriber(onu_id, plan)?;
+        }
+        self.refresh_bwmap_and_gems()?;
+
+        // OEM `CS_ONUPROCESS_TIMEOUT` (100 ms) settle for O4->O5 transition while the
+        // standalone OMCC burst is already live in BWmap.
+        #[cfg(not(test))]
+        {
+            thread::sleep(Duration::from_millis(100));
+            if let Some(keeper) = &self.bwmap_keeper {
+                keeper.rearm()?;
+            }
+        }
+
+        // 3. In O5 with active upstream grant: send `Configure_Port-ID (0x0e)` (OMCI GEM = onu_id)
+        //    and poll for `US_ACK (0x09)` with retry (covers HL202 ~325 ms O4->O5 & ZXHN G2715V6).
         let mut cfg_port = [0u8; 10];
         cfg_port[0] = 0x01; // Activate
         cfg_port[1] = (plan.omci_gem_id >> 4) as u8;
         cfg_port[2] = ((plan.omci_gem_id & 0x0F) << 4) as u8;
-        self.hal.send_control(
-            self.pon_port,
-            &ControlMsg::GponPloam {
-                onu_id: onu_id as u8,
-                msg_id: ploam::DS_CONFIGURE_PORT_ID,
-                data: cfg_port,
-            },
-            3,
-        )?;
+        let _omci_acked =
+            self.send_gpon_ploamd_wait_ack(onu_id, ploam::DS_CONFIGURE_PORT_ID, cfg_port, 4, 2)?;
 
-        // 3. 下发 Assign_Alloc-ID (业务 T-CONT Alloc-ID, repeat = 3)
+        // 4. Enable OMCI hardware tables (`dgem_aesen` + URSM `rsm_des_0/1 = 2`).
+        self.hal
+            .bind_gem_ds(self.pon_port, plan.omci_gem_id, onu_id, false)?;
+        self.hal
+            .bind_gem_route(self.pon_port, plan.omci_gem_id, GemRoute::Omci)?;
+
+        // 5. Optional LOID authentication over the standalone OMCC burst before opening traffic.
+        if self.auth.enabled() {
+            if let Some(path) = &self.auth_snapshot_file {
+                write_file_atomic(path, &self.serve_state_json(true, self.now_secs))?;
+            }
+            let status = self.authenticate_onu(onu_id)?;
+            let rec = self.onus.get_mut(&onu_id).expect("registered ONU");
+            rec.auth_status = status;
+            if status != 1 {
+                rec.state = OnuState::Rejected;
+                rec.omcc_only_grant = false;
+                self.hal.bind_alloc(self.pon_port, onu_id, onu_id, false)?;
+                self.hal
+                    .bind_gem_route(self.pon_port, plan.omci_gem_id, GemRoute::Drop)?;
+                self.hal.unbind_gem_ds(self.pon_port, plan.omci_gem_id)?;
+                return self.refresh_bwmap_and_gems();
+            }
+            rec.state = OnuState::Authenticated;
+        }
+
+        // 6. In O5 (and authenticated if required): send `Assign_Alloc-ID (0x0a)` for the
+        //    traffic T-CONT (`255 + onu_id`) and wait for `US_ACK (0x09)` with retry.
+        //    Keep `omcc_only_grant = true` throughout OMCI `MIB Reset` + `Set T-CONT` so GURX
+        //    never expects a merged common burst before the ONU has bound `plan.alloc_id`.
         let mut alloc_data = [0u8; 10];
         alloc_data[0] = (plan.alloc_id >> 4) as u8;
         alloc_data[1] = ((plan.alloc_id & 0x0F) << 4) as u8;
         alloc_data[2] = 0x01; // GEM payload
-        self.hal.send_control(
-            self.pon_port,
-            &ControlMsg::GponPloam {
-                onu_id: onu_id as u8,
-                msg_id: ploam::DS_ASSIGN_ALLOC_ID,
-                data: alloc_data,
-            },
-            3,
-        )?;
+        let _alloc_acked =
+            self.send_gpon_ploamd_wait_ack(onu_id, ploam::DS_ASSIGN_ALLOC_ID, alloc_data, 3, 2)?;
 
-        // The ONU applies Configure_Port-ID only while it is in O5, and its
-        // O4->O5 transition after Ranging_Time is asynchronous (~325 ms seen on
-        // HL202). Re-send the OMCC assignment once it has settled so ONU-IDs
-        // whose OMCC GEM port is not 1 work.
-        // Do not let the existing subscribers' ~512 ms map lapse while
-        // waiting for the new ONU to reach O5.
-        #[cfg(not(test))]
-        for _ in 0..5 {
-            thread::sleep(Duration::from_millis(100));
-            if self.online_onu_count() > 0 {
-                if let Some(keeper) = &self.bwmap_keeper {
-                    keeper.rearm()?;
-                }
-            }
+        self.policy.clear_link_alarms_on_recovery(onu_id);
+        self.provision_onu_bridge(onu_id, &serial_str, plan, summary)
+    }
+
+    /// Promotes an OMCI-provisioned GPON/GPON-SYM ONU from its standalone OMCC burst into
+    /// the full traffic T-CONT/GEM tables and contiguous `[OMCI, Data]` common burst.
+    fn promote_onu_data_path(&mut self, onu_id: u16, plan: OnuResourcePlan) -> Result<()> {
+        let family = self.family();
+        self.hal
+            .bind_alloc(self.pon_port, plan.alloc_id, onu_id, true)?;
+        self.hal
+            .bind_gem_ds(self.pon_port, plan.traffic_gem_id, onu_id, false)?;
+        self.hal
+            .bind_gem_route(self.pon_port, plan.traffic_gem_id, GemRoute::EthData)?;
+        if family.is_gpon() {
+            self.hal
+                .bind_gem_route(self.pon_port, GPON_MULTICAST_GEM_ID, GemRoute::EthData)?;
+            self.hal
+                .bind_gem_route(self.pon_port, GPON_BROADCAST_GEM_ID, GemRoute::EthData)?;
         }
-        self.hal.send_control(
-            self.pon_port,
-            &ControlMsg::GponPloam {
-                onu_id: onu_id as u8,
-                msg_id: ploam::DS_CONFIGURE_PORT_ID,
-                data: cfg_port,
-            },
-            3,
-        )?;
-
-        self.enable_onu_tables_and_provision_omci(onu_id, rtt_bits, eqd, summary)
+        if let Some(rec) = self.onus.get_mut(&onu_id) {
+            rec.omcc_only_grant = false;
+        }
+        self.refresh_bwmap_and_gems()
     }
 
     fn handle_xgpon_ploam(
@@ -2536,6 +2710,13 @@ impl OltEngine {
             Err(e) => return Err(e),
         };
         self.apply_omci_report(onu_id, serial_str, report, summary);
+        let needs_data_promotion = self
+            .onus
+            .get(&onu_id)
+            .is_some_and(|rec| rec.omcc_only_grant);
+        if needs_data_promotion {
+            self.promote_onu_data_path(onu_id, plan)?;
+        }
         summary.newly_provisioned.push(onu_id);
         Ok(())
     }
@@ -2932,6 +3113,7 @@ impl OltEngine {
                 provision_steps: Vec::new(),
                 omci_fail_count: 0,
                 provision_retry_at: None,
+                omcc_only_grant: false,
             },
         );
         self.serial_index.insert(serial_bytes, candidate);
@@ -3009,12 +3191,29 @@ impl OltEngine {
         Ok(())
     }
 
+    fn inter_burst_guard_gap(family: PonFamily) -> u32 {
+        if family.is_gpon() {
+            GPON_INTER_BURST_GUARD_GAP
+        } else {
+            DEFAULT_INTER_BURST_GUARD_GAP
+        }
+    }
+
+    fn bwmap_head_margin(family: PonFamily, total_slots: usize) -> u32 {
+        if family.is_gpon() && total_slots >= 2 {
+            GPON_INTER_BURST_GUARD_GAP
+        } else {
+            128
+        }
+    }
+
     /// 计算当前在线 ONU 数下的安全 BWmap 业务授权计划。
     ///
-    /// 每个 active 时隙先扣除 192B OMCI/PLOAM 授权，时隙之间保留 64B guard；
-    /// 帧首预留 128B。单 GPON ONU 时业务授权上限 19440-128-192=19120B；
-    /// 多 ONU 时所有业务 T-CONT 等分剩余帧预算（向上取整向下取整字节），
-    /// 实际授权不会超过该值，避免相邻授权重叠/越界。
+    /// 每个 active 时隙先扣除 192 单位 OMCI/PLOAM 授权；GPON/GPON-SYM 在 ZX279201 TDBA
+    /// 中始终使用 `19_440` ticks 帧长（`GponSym` 每 tick = 2 字节），多 ONU 时隙之间与帧首
+    /// 回绕保留 `144` ticks guard（对齐 OEM `SetDbaMode(3)` `BrustGap=0x90`）；单 GPON ONU 时
+    /// 帧首 128 ticks，业务授权上限 `19440 - 128 - 192 = 19120`；多 ONU 时所有业务 T-CONT
+    /// 等分剩余帧预算，避免相邻突发碰撞或超出 `0..=19_439` 硬件 TDBA 帧上限。
     fn bwmap_grant_plan(&self) -> BwmapGrantPlan {
         let family = self.family();
         let default_data_grant: u32 = match family {
@@ -3025,18 +3224,18 @@ impl OltEngine {
             PonFamily::Epon10G => 4096,
         };
         let requested = self.policy.grant_size_bytes(family, default_data_grant);
-        let frame_bytes = family.upstream_frame_bytes();
+        let frame_units = family.bwmap_frame_units();
         let mut total_slots = 0usize;
         let mut data_onus = 0usize;
         for onu in self.onus.values() {
-            if onu.state == OnuState::AuthPending {
+            if onu.state == OnuState::AuthPending || (onu.carries_data() && onu.omcc_only_grant) {
                 total_slots += 1;
             } else if onu.carries_data() {
                 total_slots += 1;
                 data_onus += 1;
             }
         }
-        if frame_bytes == 0 || total_slots == 0 {
+        if frame_units == 0 || total_slots == 0 {
             // EPON has no fixed 125 µs GTC frame; EDBA stores each grant in an
             // 18-bit length field. Keep a conservative per-family cap instead
             // of dividing by a nonexistent frame length.
@@ -3045,7 +3244,7 @@ impl OltEngine {
                 PonFamily::Epon10G => 78_125,
                 _ => 0,
             };
-            let effective = if frame_bytes == 0 && data_onus > 0 {
+            let effective = if frame_units == 0 && data_onus > 0 {
                 requested.min(epon_cap)
             } else {
                 requested
@@ -3056,17 +3255,19 @@ impl OltEngine {
                 max_per_data: None,
                 data_onus,
                 total_slots,
-                frame_bytes,
+                frame_bytes: frame_units,
                 fixed_bytes: 0,
-                clamped: frame_bytes == 0 && data_onus > 0 && effective < requested,
+                clamped: frame_units == 0 && data_onus > 0 && effective < requested,
             };
         }
-        let fixed = 128u32
+        let head_margin = Self::bwmap_head_margin(family, total_slots);
+        let guard_gap = Self::inter_burst_guard_gap(family);
+        let fixed = head_margin
             .saturating_add(192u32.saturating_mul(total_slots as u32))
-            .saturating_add(64u32.saturating_mul(total_slots.saturating_sub(1) as u32));
+            .saturating_add(guard_gap.saturating_mul(total_slots.saturating_sub(1) as u32));
         let max_per_data = if data_onus > 0 {
-            Some(if frame_bytes > fixed {
-                (frame_bytes - fixed) / data_onus as u32
+            Some(if frame_units > fixed {
+                (frame_units - fixed) / data_onus as u32
             } else {
                 0
             })
@@ -3084,7 +3285,7 @@ impl OltEngine {
             max_per_data,
             data_onus,
             total_slots,
-            frame_bytes,
+            frame_bytes: frame_units,
             fixed_bytes: fixed,
             clamped: data_onus > 0 && effective < requested,
         }
@@ -3111,8 +3312,11 @@ impl OltEngine {
         j.kv_u64("占用时隙数", plan.total_slots as u64);
         j.kv_bool("已裁剪", plan.clamped);
         if plan.frame_bytes > 0 {
-            // bytes per 125us frame * 8 bits * 8000 frames/s / 1000 = kbps
-            let kbps = u64::from(plan.effective).saturating_mul(64);
+            // units per 125us frame * wire_bytes_per_unit * 8 bits * 8000 frames/s / 1000 = kbps
+            // (GPON: 64 kbps/tick; GPON-SYM: 2 bytes/tick -> 128 kbps/tick)
+            let kbps = u64::from(plan.effective)
+                .saturating_mul(u64::from(self.family().bwmap_bytes_per_unit()))
+                .saturating_mul(64);
             j.kv_u64("业务上行上限kbps", kbps);
             j.kv_f64("业务上行上限Mbps", kbps as f64 / 1000.0);
         }
@@ -3128,10 +3332,10 @@ impl OltEngine {
         let family = self.family();
         let mut grants = Vec::new();
         let mut active_gems = Vec::new();
-        let mut cursor: u32 = 128; // 留出帧头保护间隔
-        let guard_gap: u32 = 64;
 
         let plan = self.bwmap_grant_plan();
+        let mut cursor: u32 = Self::bwmap_head_margin(family, plan.total_slots);
+        let guard_gap: u32 = Self::inter_burst_guard_gap(family);
         if plan.frame_bytes > 0 && plan.total_slots > 0 && plan.fixed_bytes > plan.frame_bytes {
             return Err(OltError::InvalidArg(format!(
                 "上行BWmap时隙预算不足: {}个时隙需{}B，单帧仅{}B（含OMCI与guard）",
@@ -3150,7 +3354,7 @@ impl OltEngine {
         let data_grant = plan.effective;
 
         for onu in self.onus.values() {
-            if onu.state == OnuState::AuthPending {
+            if onu.state == OnuState::AuthPending || (onu.carries_data() && onu.omcc_only_grant) {
                 // A standalone OMCC allocation must also terminate its burst.
                 grants.push(GrantEntry {
                     alloc_or_llid: onu.onu_id,
@@ -5272,7 +5476,8 @@ mod auth_tests {
         assert_eq!(engine.online_onu_count(), 2, "two ONUs must be online");
 
         // Default 1024B each: every ONU's OMCI→data allocation is contiguous
-        // (no legacy 16-byte hole), guard gap is exactly 64B, and all fit the frame.
+        // (no legacy 16-byte hole), guard gap & multi-ONU head margin are OEM 144 ticks,
+        // and all grants fit within the 19,440-tick TDBA frame.
         let plans: Vec<(u16, u16)> = engine
             .onus()
             .values()
@@ -5282,6 +5487,7 @@ mod auth_tests {
             let bus = bus.lock().unwrap();
             let grants = &bus.last_bwmap;
             assert_eq!(grants.len(), 4);
+            assert_eq!(grants[0].start_time, GPON_INTER_BURST_GUARD_GAP);
             for (idx, &(onu_id, alloc_id)) in plans.iter().enumerate() {
                 let omci_idx = grants
                     .iter()
@@ -5307,7 +5513,10 @@ mod auth_tests {
                 assert_ne!(data.flags & grant_flags::LAST_OF_BURST, 0);
                 if idx + 1 < plans.len() {
                     let next_omci = &grants[data_idx + 1];
-                    assert_eq!(next_omci.start_time, data.start_time + data.grant_size + 64);
+                    assert_eq!(
+                        next_omci.start_time,
+                        data.start_time + data.grant_size + GPON_INTER_BURST_GUARD_GAP
+                    );
                 }
             }
             let last = grants.last().unwrap();
@@ -5316,33 +5525,33 @@ mod auth_tests {
         }
 
         // Request the single-ONU maximum with two active ONUs: each gets the
-        // dynamic frame budget floor((19440 - 128 - 2*192 - 64)/2) = 9432B;
-        // the second data grant ends exactly at byte 19439 (no overlap/overflow).
+        // dynamic frame budget floor((19440 - 144 - 2*192 - 144)/2) = 9384 ticks;
+        // the second data grant ends at tick 19439 with 144-tick inter-ONU & wrap gaps.
         let mut cfg = PolicyConfig::transparent();
         cfg.data_grant_bytes = Some(19_120);
         engine.apply_policy_config(cfg).unwrap();
         let plan = engine.bwmap_grant_plan();
         assert_eq!(plan.requested, 19_120);
-        assert_eq!(plan.max_per_data, Some(9432));
-        assert_eq!(plan.effective, 9432);
+        assert_eq!(plan.max_per_data, Some(9384));
+        assert_eq!(plan.effective, 9384);
         assert!(plan.clamped && plan.data_onus == 2);
         {
             let bus = bus.lock().unwrap();
             let grants = &bus.last_bwmap;
-            let data_grants: Vec<_> = grants.iter().filter(|g| g.grant_size == 9432).collect();
+            let data_grants: Vec<_> = grants.iter().filter(|g| g.grant_size == 9384).collect();
             assert_eq!(data_grants.len(), 2);
-            assert_eq!(data_grants[0].start_time, 320);
-            assert_eq!(data_grants[1].start_time, 320 + 9432 + 64 + 192);
+            assert_eq!(data_grants[0].start_time, 144 + 192);
+            assert_eq!(data_grants[1].start_time, 144 + 192 + 9384 + 144 + 192);
             let last = grants.last().unwrap();
             assert_eq!(last.alloc_or_llid, plans[1].1);
-            assert_eq!(last.grant_size, 9432);
+            assert_eq!(last.grant_size, 9384);
             assert_eq!(last.start_time + last.grant_size - 1, 19_439);
             assert_ne!(last.flags & grant_flags::END_OF_MAP, 0);
             assert_ne!(last.flags & grant_flags::END_OF_FRAME, 0);
         }
         let status = engine.status_json();
         assert!(status.contains("\"请求字节\":19120"), "{status}");
-        assert!(status.contains("\"有效字节\":9432"), "{status}");
+        assert!(status.contains("\"有效字节\":9384"), "{status}");
         assert!(status.contains("\"已裁剪\":true"), "{status}");
         assert!(status.contains("\"数据ONU数\":2"), "{status}");
     }
@@ -5510,29 +5719,383 @@ mod auth_tests {
         engine.tick(1).unwrap();
         let template = engine.onu(1).unwrap().clone();
         engine.onus.get_mut(&1).unwrap().state = OnuState::AuthPending;
-        for id in 2..=75u16 {
+        // With 144-tick head margin and 144-tick inter-burst gap: 57 * (192 + 144) = 19_152 <= 19_440,
+        // while 58 * 336 = 19_488 > 19_440.
+        for id in 2..=57u16 {
             let mut rec = template.clone();
             rec.onu_id = id;
             rec.state = OnuState::AuthPending;
             engine.onus.insert(id, rec);
         }
         let plan = engine.bwmap_grant_plan();
-        assert_eq!(plan.total_slots, 75);
+        assert_eq!(plan.total_slots, 57);
         assert_eq!(plan.data_onus, 0);
-        assert_eq!(plan.fixed_bytes, 19_264);
+        assert_eq!(plan.fixed_bytes, 19_152);
         assert!(plan.fixed_bytes <= plan.frame_bytes);
         engine.refresh_bwmap_and_gems().unwrap();
         let before = bus.lock().unwrap().last_bwmap.clone();
 
         let mut overflow = template;
-        overflow.onu_id = 76;
+        overflow.onu_id = 58;
         overflow.state = OnuState::AuthPending;
-        engine.onus.insert(76, overflow);
+        engine.onus.insert(58, overflow);
         assert!(matches!(
             engine.refresh_bwmap_and_gems(),
             Err(OltError::InvalidArg(message)) if message.contains("时隙预算不足")
         ));
         assert_eq!(bus.lock().unwrap().last_bwmap, before);
+    }
+
+    /// Issue #62 regression: `--mode gpon-sym` with `data_grant_bytes=19120` and 2 ZXHN G2715V6
+    /// ONUs must keep all `mapa_gpon` grants inside the 19,440-tick TDBA frame (`0..=19_439`),
+    /// keep 144-tick inter-burst & wrap gaps, and report 2-bytes/tick (128 kbps/tick) throughput.
+    #[test]
+    fn gpon_sym_two_onus_data_grant_19120_fits_19440_tdba_frame_with_144_gap() {
+        let mut ont1 = MockOnt::zte_zteg();
+        ont1.serial = *b"ZTEG\x27\x15\x00\x01";
+        let mut ont2 = MockOnt::zte_zteg();
+        ont2.serial = *b"ZTEG\x27\x15\x00\x02";
+        let mut cfg = PolicyConfig::transparent();
+        cfg.data_grant_bytes = Some(19_120);
+        let (mut engine, bus, gems) = make_engine(PonFamily::GponSym, vec![ont1, ont2], cfg);
+        engine.start(true).unwrap();
+        engine.trigger_discovery().unwrap();
+        for t in [1u64, 2, 3, 4] {
+            engine.tick(t).unwrap();
+        }
+        assert_eq!(engine.online_onu_count(), 2);
+        for id in [1u16, 2] {
+            let rec = engine.onu(id).unwrap();
+            assert_eq!(rec.state, OnuState::OmciProvisioned, "ONU {id} must finish OMCI");
+            assert_eq!(rec.plan.omci_gem_id, id);
+            assert!(!rec.omcc_only_grant);
+        }
+        assert_eq!(gems.gem_list_snapshot(), vec![256, 257]);
+
+        let plan = engine.bwmap_grant_plan();
+        assert_eq!(plan.frame_bytes, 19_440);
+        assert_eq!(plan.max_per_data, Some(9_384));
+        assert_eq!(plan.effective, 9_384);
+        assert!(plan.clamped);
+
+        {
+            let b = bus.lock().unwrap();
+            let g = &b.last_bwmap;
+            assert_eq!(g.len(), 4);
+            // ONU 1: OMCI 144..335, Data 336..9719
+            assert_eq!((g[0].alloc_or_llid, g[0].start_time, g[0].grant_size), (1, 144, 192));
+            assert_eq!((g[1].alloc_or_llid, g[1].start_time, g[1].grant_size), (256, 336, 9_384));
+            // Inter-ONU gap == 144 ticks (OEM SetDbaMode(3) BrustGap = 0x90)
+            assert_eq!(g[2].start_time - (g[1].start_time + g[1].grant_size), 144);
+            // ONU 2: OMCI 9864..10055, Data 10056..19439 (strictly < 19,440!)
+            assert_eq!((g[2].alloc_or_llid, g[2].start_time, g[2].grant_size), (2, 9_864, 192));
+            assert_eq!(
+                (g[3].alloc_or_llid, g[3].start_time, g[3].grant_size),
+                (257, 10_056, 9_384)
+            );
+            assert_eq!(g[3].start_time + g[3].grant_size - 1, 19_439);
+            // Wrap-around gap from ONU 2 stop (19_439) to next frame's ONU 1 start (144) == 144
+            assert_eq!(19_440 - (g[3].start_time + g[3].grant_size) + g[0].start_time, 144);
+            for entry in g {
+                let stop = entry.start_time + entry.grant_size - 1;
+                assert!(stop < 19_440, "TDBA tick overflow: stop={stop}");
+            }
+        }
+
+        // GponSym throughput reports 2 bytes/tick = 128 kbps/tick (9384 * 128 = 1_201_152 kbps).
+        let status = engine.status_json();
+        assert!(status.contains("\"单帧字节\":19440"), "{status}");
+        assert!(status.contains("\"业务上行上限kbps\":1201152"), "{status}");
+
+        // Scale check: 10 ONUs at default 2048 in GponSym must still fit inside 19,440 ticks.
+        let mut ten_onts = Vec::new();
+        for i in 1..=10u8 {
+            let mut ont = MockOnt::zte_zteg();
+            ont.serial = [b'Z', b'T', b'E', b'G', 0x27, 0x15, 0x10, i];
+            ten_onts.push(ont);
+        }
+        let (mut eng10, bus10, _) =
+            make_engine(PonFamily::GponSym, ten_onts, PolicyConfig::transparent());
+        eng10.start(true).unwrap();
+        eng10.trigger_discovery().unwrap();
+        for t in 1..=12u64 {
+            eng10.tick(t).unwrap();
+        }
+        assert_eq!(eng10.online_onu_count(), 10);
+        let b10 = bus10.lock().unwrap();
+        let last10 = b10.last_bwmap.last().unwrap();
+        assert!(last10.start_time + last10.grant_size <= 19_440);
+        // Verify policy upstream_rate_limit_kbps uses 128 kbps/tick in GponSym.
+        let mut rcfg = PolicyConfig::transparent();
+        rcfg.upstream_rate_limit_kbps = Some(256_000);
+        let pol = MonitoringPolicy::new(rcfg, Box::new(crate::policy::MemoryFttrSysfs::new()));
+        assert_eq!(pol.grant_size_bytes(PonFamily::GponSym, 4096), 2_000);
+    }
+
+    /// Issue #62 regression: OEM O5 activation sequence in `activate_gpon_onu()` must:
+    /// 1) bind default OMCC alloc before directed ranging;
+    /// 2) after `Ranging_Time`, commit a standalone OMCC burst (`FOB|LOB|PLOAM_EN`, no traffic alloc);
+    /// 3) send `Configure_Port-ID` & `Assign_Alloc-ID` in O5, early-exit on matching `US_ACK (0x09)`,
+    ///    and defer unrelated PLOAMu frames without dropping them;
+    /// 4) keep standalone OMCC burst during OMCI provisioning and promote to merged common burst after.
+    #[test]
+    fn gpon_o5_activation_uses_standalone_omcc_grant_waits_for_ack_and_defers_unrelated_ploamu() {
+        use std::sync::Mutex;
+
+        #[derive(Debug, PartialEq, Eq)]
+        enum Ev {
+            BindAlloc(u16, u16, bool),
+            OpenWindow(Option<u16>),
+            PloamTx(u8, u8),
+            BwmapOnu2 { has_omci: bool, omci_lob: bool, has_data: bool },
+            BindGemRoute(u16, GemRoute),
+            OmciEx(u16),
+        }
+
+        struct TraceHal {
+            inner: crate::mock_ont::MockOltHal,
+            bus: Arc<Mutex<crate::mock_ont::MockFiberBus>>,
+            log: Arc<Mutex<Vec<Ev>>>,
+            inject_ack_for_onu2: Arc<Mutex<bool>>,
+            inject_deferred_dying_gasp_once: Arc<Mutex<bool>>,
+        }
+        impl PonMacHal for TraceHal {
+            fn family(&self) -> PonFamily { self.inner.family() }
+            fn init_link(&self, pon: u8) -> Result<()> { self.inner.init_link(pon) }
+            fn set_tx_enable(&self, pon: u8, f: bool, l: bool) -> Result<()> {
+                self.inner.set_tx_enable(pon, f, l)
+            }
+            fn send_control(&self, pon: u8, msg: &ControlMsg, repeat: u8) -> Result<()> {
+                if let ControlMsg::GponPloam { onu_id, msg_id, .. } = *msg {
+                    if onu_id == 2 {
+                        self.log.lock().unwrap().push(Ev::PloamTx(onu_id, msg_id));
+                        if *self.inject_ack_for_onu2.lock().unwrap()
+                            && matches!(msg_id, ploam::DS_CONFIGURE_PORT_ID | ploam::DS_ASSIGN_ALLOC_ID)
+                        {
+                            // Inject an unrelated Dying_Gasp (ONU 99, ignored safely after defer)
+                            // ahead of ONU 2's US_ACK to prove deferred_controls preserves it.
+                            if msg_id == ploam::DS_CONFIGURE_PORT_ID {
+                                let mut once = self.inject_deferred_dying_gasp_once.lock().unwrap();
+                                if *once {
+                                    *once = false;
+                                    self.bus.lock().unwrap().upstream_queue.push_back((
+                                        ControlMsg::GponPloam {
+                                            onu_id: 99,
+                                            msg_id: ploam::US_DYING_GASP,
+                                            data: [0; 10],
+                                        },
+                                        RangingMeta::default(),
+                                    ));
+                                }
+                            }
+                            let mut ack = [0u8; 10];
+                            ack[0] = msg_id;
+                            self.bus.lock().unwrap().upstream_queue.push_back((
+                                ControlMsg::GponPloam {
+                                    onu_id: 2,
+                                    msg_id: ploam::US_ACK,
+                                    data: ack,
+                                },
+                                RangingMeta::default(),
+                            ));
+                        }
+                    }
+                }
+                self.inner.send_control(pon, msg, repeat)
+            }
+            fn poll_control(&self, pon: u8) -> Result<Option<(ControlMsg, RangingMeta)>> {
+                self.inner.poll_control(pon)
+            }
+            fn open_discovery_window(&self, pon: u8, target: Option<u16>) -> Result<()> {
+                if target == Some(2) {
+                    self.log.lock().unwrap().push(Ev::OpenWindow(target));
+                }
+                self.inner.open_discovery_window(pon, target)
+            }
+            fn program_bwmap(&self, pon: u8, grants: &[GrantEntry]) -> Result<()> {
+                if let Some(omci2) = grants.iter().find(|g| g.alloc_or_llid == 2) {
+                    self.log.lock().unwrap().push(Ev::BwmapOnu2 {
+                        has_omci: true,
+                        omci_lob: (omci2.flags & grant_flags::LAST_OF_BURST) != 0,
+                        has_data: grants.iter().any(|g| g.alloc_or_llid == 257),
+                    });
+                }
+                self.inner.program_bwmap(pon, grants)
+            }
+            fn bind_alloc(&self, pon: u8, alloc_id: u16, onu_id: u16, enable: bool) -> Result<()> {
+                if onu_id == 2 {
+                    self.log.lock().unwrap().push(Ev::BindAlloc(alloc_id, onu_id, enable));
+                }
+                self.inner.bind_alloc(pon, alloc_id, onu_id, enable)
+            }
+            fn bind_gem_ds(&self, pon: u8, gem: u16, onu_id: u16, aes: bool) -> Result<()> {
+                self.inner.bind_gem_ds(pon, gem, onu_id, aes)
+            }
+            fn bind_gem_route(&self, pon: u8, gem: u16, route: GemRoute) -> Result<()> {
+                if gem == 2 || gem == 257 {
+                    self.log.lock().unwrap().push(Ev::BindGemRoute(gem, route));
+                }
+                self.inner.bind_gem_route(pon, gem, route)
+            }
+        }
+
+        struct TraceOmci {
+            inner: crate::mock_ont::MockOmciTransport,
+            log: Arc<Mutex<Vec<Ev>>>,
+            first_onu2_recorded: Arc<Mutex<bool>>,
+        }
+        impl OmciTransport for TraceOmci {
+            fn exchange(&self, family: PonFamily, onu_id: u16, tx_omci: &[u8]) -> Result<Vec<u8>> {
+                if onu_id == 2 {
+                    let mut rec = self.first_onu2_recorded.lock().unwrap();
+                    if !*rec {
+                        *rec = true;
+                        self.log.lock().unwrap().push(Ev::OmciEx(2));
+                    }
+                }
+                self.inner.exchange(family, onu_id, tx_omci)
+            }
+        }
+
+        let (mut engine, bus, _) = make_engine(
+            PonFamily::GponSym,
+            vec![MockOnt::huawei_hwtc()],
+            PolicyConfig::transparent(),
+        );
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let hal = TraceHal {
+            inner: crate::mock_ont::MockOltHal::new(bus.clone()),
+            bus: bus.clone(),
+            log: log.clone(),
+            inject_ack_for_onu2: Arc::new(Mutex::new(true)),
+            inject_deferred_dying_gasp_once: Arc::new(Mutex::new(true)),
+        };
+        let omci = TraceOmci {
+            inner: crate::mock_ont::MockOmciTransport::new(bus.clone()),
+            log: log.clone(),
+            first_onu2_recorded: Arc::new(Mutex::new(false)),
+        };
+        engine.hal = Box::new(hal);
+        engine.omci_transport = Box::new(omci);
+        engine.start(true).unwrap();
+        engine.trigger_discovery().unwrap();
+        engine.tick(1).unwrap();
+        assert_eq!(engine.online_onu_count(), 1);
+
+        // Add ONU 2 and discover while ONU 1 is online.
+        bus.lock().unwrap().onts.push(MockOnt::zte_zteg());
+        engine.trigger_discovery().unwrap();
+        let s = engine.tick(2).unwrap();
+        assert_eq!(s.newly_discovered, vec![2]);
+        assert_eq!(s.newly_provisioned, vec![2]);
+        assert_eq!(engine.onu(2).unwrap().state, OnuState::OmciProvisioned);
+        // Deferred ONU 99 Dying_Gasp queued during ACK poll must be drained inside tick(2)
+        // (or immediately available if tick budget ends), leaving deferred_controls empty.
+        assert!(engine.deferred_controls.is_empty());
+
+        let evs = log.lock().unwrap();
+        let pos = |target: Ev| {
+            evs.iter()
+                .position(|e| *e == target)
+                .unwrap_or_else(|| panic!("missing {target:?} in {evs:?}"))
+        };
+        let bind_omcc_pre = pos(Ev::BindAlloc(2, 2, true));
+        let open_rg = pos(Ev::OpenWindow(Some(2)));
+        let tx_rt = pos(Ev::PloamTx(2, ploam::DS_RANGING_TIME));
+        let bwmap_standalone = pos(Ev::BwmapOnu2 {
+            has_omci: true,
+            omci_lob: true,
+            has_data: false,
+        });
+        let tx_cfg_port = pos(Ev::PloamTx(2, ploam::DS_CONFIGURE_PORT_ID));
+        let route_omci = pos(Ev::BindGemRoute(2, GemRoute::Omci));
+        let tx_assign_alloc = pos(Ev::PloamTx(2, ploam::DS_ASSIGN_ALLOC_ID));
+        let first_omci = pos(Ev::OmciEx(2));
+        let bind_data_alloc = pos(Ev::BindAlloc(257, 2, true));
+        let bwmap_merged = pos(Ev::BwmapOnu2 {
+            has_omci: true,
+            omci_lob: false,
+            has_data: true,
+        });
+
+        // Verify strict OEM O4->O5 activation ordering:
+        assert!(bind_omcc_pre < open_rg, "bind_alloc(2) must precede ranging window");
+        assert!(open_rg < tx_rt);
+        assert!(tx_rt < bwmap_standalone, "standalone OMCC grant must precede Configure_Port-ID");
+        assert!(bwmap_standalone < tx_cfg_port);
+        assert!(tx_cfg_port < route_omci);
+        assert!(route_omci < tx_assign_alloc, "Assign_Alloc-ID must run in O5 after Configure_Port-ID");
+        assert!(tx_assign_alloc < first_omci);
+        assert!(first_omci < bind_data_alloc, "OMCI MIB Reset/provisioning runs on standalone OMCC grant");
+        assert!(bind_data_alloc < bwmap_merged, "common burst promotion happens only after OMCI succeeds");
+
+        // With US_ACK received on attempt 1, both O5 PLOAMd commands early-exit in 1 send each.
+        assert_eq!(
+            evs.iter().filter(|e| **e == Ev::PloamTx(2, ploam::DS_CONFIGURE_PORT_ID)).count(),
+            1
+        );
+        assert_eq!(
+            evs.iter().filter(|e| **e == Ev::PloamTx(2, ploam::DS_ASSIGN_ALLOC_ID)).count(),
+            1
+        );
+    }
+
+    /// Issue #62 regression: if initial OMCI provisioning times out for ONU 2, it remains on a
+    /// clean standalone OMCC burst (`FOB|LOB`, no unconfigured data alloc `257`) while ONU 1 keeps
+    /// full traffic service, then promotes smoothly to the merged common burst on retry success.
+    #[test]
+    fn gpon_omci_failure_keeps_standalone_omcc_grant_and_promotes_on_retry() {
+        let mut rig = discover(PonFamily::GponSym, "", vec![MockOnt::huawei_hwtc()]);
+        // Inject ONU 2 discovery + ranging without attaching an ONT responder so OMCI times out.
+        let mut sn_data = [0u8; 10];
+        sn_data[..8].copy_from_slice(b"ZTEG2715");
+        {
+            let mut b = rig.1.lock().unwrap();
+            b.upstream_queue.push_back((
+                ControlMsg::GponPloam {
+                    onu_id: ploam::GPON_ONU_BROADCAST,
+                    msg_id: ploam::US_SERIAL_NUMBER_ONU,
+                    data: sn_data,
+                },
+                RangingMeta::default(),
+            ));
+            b.upstream_queue.push_back((
+                ControlMsg::GponPloam {
+                    onu_id: 2,
+                    msg_id: ploam::US_SERIAL_NUMBER_ONU,
+                    data: sn_data,
+                },
+                RangingMeta::default(),
+            ));
+        }
+        rig.0.tick(2).unwrap();
+        let rec2 = rig.0.onu(2).unwrap();
+        assert_eq!(rec2.state, OnuState::Active);
+        assert!(rec2.omcc_only_grant);
+        assert_eq!(rec2.provision_retry_at, Some(17));
+        {
+            let b = rig.1.lock().unwrap();
+            // ONU 1 still has merged OMCI + Data, ONU 2 has standalone OMCC only (FOB|LOB).
+            let omci2 = b.last_bwmap.iter().find(|g| g.alloc_or_llid == 2).unwrap();
+            assert_ne!(omci2.flags & grant_flags::FIRST_OF_BURST, 0);
+            assert_ne!(omci2.flags & grant_flags::LAST_OF_BURST, 0);
+            assert!(!b.last_bwmap.iter().any(|g| g.alloc_or_llid == 257));
+            assert!(!b.alloc_bindings.contains_key(&257));
+            assert_eq!(rig.2.gem_list_snapshot(), vec![256]);
+        }
+
+        // Attach ONU 2 OMCI responder and advance to retry deadline: promotes to common burst!
+        let mut ont2 = MockOnt::zte_zteg();
+        ont2.serial = *b"ZTEG2715";
+        ont2.assigned_onu_id = Some(2);
+        ont2.registered = true;
+        ont2.configured_omci_port = Some(2);
+        rig.1.lock().unwrap().onts.push(ont2);
+        let s = rig.0.tick(17).unwrap();
+        assert_eq!(s.newly_provisioned, vec![2]);
+        assert!(!rig.0.onu(2).unwrap().omcc_only_grant);
+        assert_data(&rig, 1, true);
+        assert_data(&rig, 2, true);
     }
 }
 

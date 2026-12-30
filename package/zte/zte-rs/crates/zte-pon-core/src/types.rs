@@ -105,6 +105,9 @@ pub struct UciCfg {
     pub oam_profile: String,
     pub epon_auth_mode: String,
     pub ctc_oui: [u8; 3],
+    /// Huawei-compatible CTC extended OAM responses (88-byte LOID response,
+    /// 54-byte c7/0001 identity block, 10-byte c7/0005 Auth Info).
+    pub huawei_compat: bool,
     pub ge_ports: u8,
     /// Set the system clock from the OLT OMCI Synchronize Time (ME 256, action 24).
     pub olt_time: bool,
@@ -152,6 +155,7 @@ impl Default for UciCfg {
             oam_profile: String::from("ctc"),
             epon_auth_mode: String::from("auto"),
             ctc_oui: [0x11, 0x11, 0x11],
+            huawei_compat: false,
             ge_ports: 4,
             olt_time: true,
             olt_time_utc: false,
@@ -241,6 +245,9 @@ pub struct PonRuntimeState {
     pub oam_churning_last_req_idx: u8,
     pub oam_churning_key_idx: u8,
     pub oam_churning_key: [u8; 9],
+    /// Huawei E7 dynamic authentication: 48-byte encrypted table and 16-byte CMAC.
+    pub oam_e7_table: [u8; 48],
+    pub oam_e7_cmac: [u8; 16],
     pub oam_churning_cnt: u32,
     pub oam_disc_done_ms: u64,
     pub oam_remote_stable_ms: u64,
@@ -320,6 +327,8 @@ impl Default for PonRuntimeState {
             oam_churning_last_req_idx: 0xff,
             oam_churning_key_idx: 0,
             oam_churning_key: [0u8; 9],
+            oam_e7_table: [0u8; 48],
+            oam_e7_cmac: [0u8; 16],
             oam_churning_cnt: 0,
             oam_disc_done_ms: 0,
             oam_remote_stable_ms: 0,
@@ -340,6 +349,8 @@ impl Default for PonRuntimeState {
 impl Drop for PonRuntimeState {
     fn drop(&mut self) {
         secure_zero(&mut self.oam_churning_key);
+        secure_zero(&mut self.oam_e7_table);
+        secure_zero(&mut self.oam_e7_cmac);
     }
 }
 

@@ -1670,7 +1670,7 @@ pub fn build_nft_table_with_app_overrides(
         .unwrap_or(true)
     {
         nb.push_str(
-            "\t\tudp dport { 8000-8010, 47998-48010, 49003-49006 } ct mark == 0 counter ct mark set 0x530028d1 comment \"SQM_RULE:Cloud_Gaming\"\n\
+            "\t\tudp dport { 47998-48010, 49003-49006 } ct mark == 0 counter ct mark set 0x530028d1 comment \"SQM_RULE:Cloud_Gaming\"\n\
              \t\ttcp dport { 47984, 47989, 48010 } ct mark == 0 counter ct mark set 0x530028d1 comment \"SQM_RULE:Cloud_Gaming\"\n",
         );
     }
@@ -2253,7 +2253,7 @@ pub fn build_autorate_args_content(
 ) -> Option<String> {
     let dl_use_plcr = wan.get("dl_pipe_mode", "plcr") != "ssch";
     let ecn_ce_mark = wan.get_bool("ecn_ce_mark", true);
-    let ecn_cir_pct = wan.get_u32("ecn_cir_pct", 85).clamp(50, 100);
+    let ecn_cir_pct = wan.get_u32("ecn_cir_pct", 96).clamp(50, 100);
     build_autorate_args_content_v6(
         wan,
         params,

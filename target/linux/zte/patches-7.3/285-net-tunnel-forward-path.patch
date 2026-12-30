@@ -19,7 +19,7 @@ Signed-off-by: Antigravity <noreply@zte-zx279133.local>
  struct net_device_path {
  	enum net_device_path_type	type;
  	const struct net_device		*dev;
-@@ -911,8 +913,15 @@
+@@ -911,8 +913,20 @@
  				struct in_addr	dst_v4;
  				struct in6_addr	dst_v6;
  			};
@@ -27,12 +27,17 @@ Signed-off-by: Antigravity <noreply@zte-zx279133.local>
 +			__be32	label;
 +			__be32	gre_key;
 +			__be32	in_gre_key;
++			__be32	udp_hdr;
 +			__be16	gre_flags;
 +			__be16	in_gre_flags;
++			__be16	udp_sport;
++			__be16	udp_dport;
 +			u8	l3_proto;
  			u8	inner_proto;
 +			u8	tos;
 +			u8	ttl;
++			u8	udp_encap_type;
++			u8	udp_hdr_len;
  		} tun;
  		struct {
  			enum {
@@ -47,10 +52,18 @@ Signed-off-by: Antigravity <noreply@zte-zx279133.local>
  
 --- a/net/ipv4/ipip.c
 +++ b/net/ipv4/ipip.c
-@@ -358,31 +358,53 @@
+@@ -358,31 +358,86 @@
  {
  	struct ip_tunnel *tunnel = netdev_priv(ctx->dev);
  	const struct iphdr *tiph = &tunnel->parms.iph;
++	u16 encap_type = READ_ONCE(tunnel->encap.type);
++	u16 encap_flags = READ_ONCE(tunnel->encap.flags);
++	__be16 encap_sport = READ_ONCE(tunnel->encap.sport);
++	__be16 encap_dport = READ_ONCE(tunnel->encap.dport);
++	int encap_hlen = READ_ONCE(tunnel->encap_hlen);
++	u8 fl4_proto = IPPROTO_IPIP;
++	u8 udp_hdr_len = 0;
++	__be32 udp_hdr = 0;
 +	struct flowi4 fl4;
  	struct rtable *rt;
 -
@@ -61,10 +74,28 @@ Signed-off-by: Antigravity <noreply@zte-zx279133.local>
  		return -EOPNOTSUPP;
  
 -	if (tunnel->collect_md)
-+	if (tunnel->collect_md || tunnel->hlen != 0)
++	if (tunnel->collect_md || READ_ONCE(tunnel->tun_hlen) != 0)
  		return -EOPNOTSUPP;
  
 -	if (tunnel->parms.iph.tos & 0x1)
++	if (encap_type == TUNNEL_ENCAP_NONE) {
++		if (encap_hlen != 0)
++			return -EOPNOTSUPP;
++	} else if (encap_type == TUNNEL_ENCAP_FOU ||
++		   encap_type == TUNNEL_ENCAP_GUE) {
++		/* Fixed-size nocsum UDP tunnel (28B FOU / 32B GUE) for NPU HW offload. */
++		if (encap_flags || !encap_sport || !encap_dport)
++			return -EOPNOTSUPP;
++		udp_hdr_len = (encap_type == TUNNEL_ENCAP_GUE) ? 4U : 0U;
++		if (encap_hlen != (int)(sizeof(struct udphdr) + udp_hdr_len))
++			return -EOPNOTSUPP;
++		fl4_proto = IPPROTO_UDP;
++		if (encap_type == TUNNEL_ENCAP_GUE)
++			udp_hdr = htonl((u32)IPPROTO_IPIP << 16);
++	} else {
++		return -EOPNOTSUPP;
++	}
++
 +	if ((tiph->tos & 0x1) || !tiph->daddr ||
 +	    ipv4_is_multicast(tiph->daddr) || ipv4_is_lbcast(tiph->daddr))
  		return -EOPNOTSUPP;
@@ -74,7 +105,9 @@ Signed-off-by: Antigravity <noreply@zte-zx279133.local>
 -			     tunnel->parms.link, RT_SCOPE_UNIVERSE);
 +	flowi4_init_output(&fl4, tunnel->parms.link, tunnel->fwmark,
 +			   tiph->tos & INET_DSCP_MASK, RT_SCOPE_UNIVERSE,
-+			   IPPROTO_IPIP, 0, tiph->daddr, tiph->saddr, 0, 0,
++			   fl4_proto, 0, tiph->daddr, tiph->saddr,
++			   encap_type ? encap_dport : 0,
++			   encap_type ? encap_sport : 0,
 +			   sock_net_uid(dev_net(ctx->dev), NULL));
 +	rt = ip_route_output_key(dev_net(ctx->dev), &fl4);
  	if (IS_ERR(rt))
@@ -102,6 +135,11 @@ Signed-off-by: Antigravity <noreply@zte-zx279133.local>
  	path->tun.inner_proto = IPPROTO_IPIP;
 +	path->tun.tos = tiph->tos;
 +	path->tun.ttl = ttl;
++	path->tun.udp_encap_type = encap_type;
++	path->tun.udp_sport = encap_type ? encap_sport : 0;
++	path->tun.udp_dport = encap_type ? encap_dport : 0;
++	path->tun.udp_hdr = udp_hdr;
++	path->tun.udp_hdr_len = udp_hdr_len;
  	path->tun.dst = &rt->dst;
  	path->dev = ctx->dev;
  

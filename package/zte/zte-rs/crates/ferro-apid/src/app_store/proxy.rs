@@ -1693,6 +1693,8 @@ table inet ferro_tproxy {{\n\
         type filter hook prerouting priority mangle; policy accept;\n\
         iifname != \"br-lan\" return\n\
         meta mark 0xff return\n\
+        meta mark & 0x0000ff00 == 0x00000300 return\n\
+        meta mark & 0x0000ff00 == 0x00000200 return\n\
         ip daddr @reserved_v4 return\n\
 {v4_fakeip_rule}\
 {v6_fakeip_rule}\
@@ -4663,7 +4665,10 @@ mod tests {
         let plain = render_tproxy_nft_ex(7893, 1, None, true);
         assert!(!plain.contains("direct_v4"));
         assert!(!plain.contains("direct_v6"));
-        assert!(!plain.contains("0x00000200"));
+        assert!(!plain.contains("| 0x00000200"));
+        assert!(!plain.contains("ferro:tproxy-direct-v4"));
+        assert!(plain.contains("meta mark & 0x0000ff00 == 0x00000300 return"));
+        assert!(plain.contains("meta mark & 0x0000ff00 == 0x00000200 return"));
 
         let meta = ProxyEngineMeta {
             enabled: true,

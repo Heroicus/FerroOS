@@ -21,15 +21,9 @@ a station that stays associated.
 
 Signed-off-by: Felix Fietkau <nbd@nbd.name>
 ---
-
-OpenWrt backport for hostap ca266cc2; based on:
-  828-AP-MLD-Report-no-disconnection-for-a-refused-link.patch
-  OpenWrt blob d5234529979875aaf95736dfdb3d8feab834cf85
-Also dispose of the private temporary state of a refused partner link on this hostap.
-
 --- a/src/ap/ieee802_11.c
 +++ b/src/ap/ieee802_11.c
-@@ -5183,8 +5183,18 @@
+@@ -8252,8 +8252,12 @@ out:
  	if (status != WLAN_STATUS_SUCCESS) {
  		wpa_release_link_auth_ref(origin_sta->wpa_sm,
  					  hapd->mld_link_id, true);
@@ -38,12 +32,6 @@ Also dispose of the private temporary state of a refused partner link on this ho
 +			/* Only this link is refused, so no disconnection is
 +			 * reported for the non-AP MLD. */
 +			ap_sta_set_authorized_flag(hapd, sta, 0);
-+			/* This older __check_assoc_ies() can leave a private
-+			 * WPA state machine behind on an early return. */
-+			if (sta->wpa_sm && sta->wpa_sm != origin_sta->wpa_sm) {
-+				wpa_auth_sta_deinit(sta->wpa_sm);
-+				sta->wpa_sm = NULL;
-+			}
  			ap_free_sta(hapd, sta);
 +		}
  		return -1;

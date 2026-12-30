@@ -9,6 +9,7 @@ import unittest
 
 PATCH_DIR = Path(__file__).resolve().parents[2] / "package/kernel/mac80211/patches/subsys"
 PATCH, = PATCH_DIR.glob("381-*.patch")
+NATIVE_AQL, = PATCH_DIR.glob("321-*.patch")
 
 
 def patched_functions():
@@ -18,8 +19,17 @@ def patched_functions():
     # disabled-AQL guards run along with the new station cap.
     postimage = "\n".join(line[1:] for line in source.splitlines()
                           if line.startswith((" ", "+")))
+    # 7.2 already has the u32 pending-airtime API through OpenWrt 321.
+    native = NATIVE_AQL.read_text()
+    declaration, impl = native.split("+++ b/net/mac80211/tx.c\n")
+    if ("+u32 ieee80211_txq_aql_pending(" not in declaration or
+            "+EXPORT_SYMBOL(ieee80211_txq_aql_pending);" not in impl or
+            re.search(r"^\+(?:bool|u32) ieee80211_txq_aql_pending\(", source, re.M)):
+        raise AssertionError("expected one native pending-airtime implementation")
+    yield "\n".join(line[1:] for line in impl.splitlines()
+                    if line.startswith("+") and not line.startswith("+EXPORT_SYMBOL"))
     for name in ("ieee80211_sta_ps_aql_limit", "ieee80211_sta_ps_backlog",
-                 "ieee80211_txq_airtime_check", "ieee80211_txq_aql_pending"):
+                 "ieee80211_txq_airtime_check"):
         if name != "ieee80211_txq_airtime_check":
             if name + "(" not in header or f"EXPORT_SYMBOL_GPL({name});" not in postimage:
                 raise AssertionError("Missing public declaration/export for " + name)
@@ -105,7 +115,7 @@ class PowerSaveAQL(unittest.TestCase):
             q.ac = ac;
             q.sta = &a.sta;
             assert(!ieee80211_txq_airtime_check(&local.hw, &q));
-            assert(ieee80211_txq_aql_pending(&local.hw, &q));
+            assert(ieee80211_txq_aql_pending(&local.hw, &q) == 1500);
             a.airtime[ac].aql_tx_pending--;
             assert(ieee80211_txq_airtime_check(&local.hw, &q));
             q.sta = &b.sta;
@@ -132,7 +142,17 @@ class PowerSaveAQL(unittest.TestCase):
         ieee80211_sta_ps_aql_limit(&a.sta, 0);
         assert(ieee80211_txq_airtime_check(&local.hw, &q));
         assert(a.airtime[0].aql_limit_low == 2000 && a.airtime[0].aql_limit_high == 3000);
-        assert(ieee80211_txq_aql_pending(&local.hw, &q));
+        assert(ieee80211_txq_aql_pending(&local.hw, &q) == 1501);
+        """)
+
+    def test_native_pending_airtime(self):
+        self.run_c(r"""
+        aql_disable = true;
+        assert(ieee80211_txq_aql_pending(&local.hw, &q) == 1500);
+        q.tid = IEEE80211_NUM_TIDS;
+        assert(!ieee80211_txq_aql_pending(&local.hw, &q));
+        local.aql_bc_pending_airtime = 53; q.sta = NULL;
+        assert(ieee80211_txq_aql_pending(&local.hw, &q) == 53);
         """)
 
     def test_management_broadcast_and_disabled_aql(self):

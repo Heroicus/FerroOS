@@ -38,9 +38,12 @@ import {
   filterSubmenusForCaps,
   filterDomainsForCaps,
   defaultRouteForDomain,
+  resolveRouteTitle,
+  resolveSidebarDomain,
+  resolveSidebarSubItem,
 } from '../../package/zte/ferro-web/src/lib/router.js';
 import { createNpuPanel } from '../../package/zte/ferro-web/src/views/traffic/npu.js';
-import { renderView as renderOverviewView } from '../../package/zte/ferro-web/src/views/overview/index.js';
+import { renderView as renderOverviewView, pickPrimaryWanSnapshot } from '../../package/zte/ferro-web/src/views/overview/index.js';
 import { renderView as renderClientsView } from '../../package/zte/ferro-web/src/views/clients/index.js';
 import { renderView as renderTrafficView } from '../../package/zte/ferro-web/src/views/traffic/index.js';
 import { renderIkuaiPoliciesTab } from '../../package/zte/ferro-web/src/views/traffic/ikuai.js';
@@ -1785,14 +1788,31 @@ test('app-shell tx expiry uses single non-overlapping retry chain on pending+1s,
   }
 });
 
-test('topicsForRoute covers all 9 domains / 35 SIDEBAR_SUBMENUS routes and deep-link aliases with valid canonical topics', () => {
+test('topicsForRoute covers all 9 domains / 34 sidebar routes (top-level overview + 33 submenus) and deep-link aliases with valid canonical topics', () => {
   const domainKeys = Object.keys(SIDEBAR_SUBMENUS);
   assert.equal(domainKeys.length, 9);
   assert.deepEqual(domainKeys, NAV_DOMAINS.map((d) => d.key));
 
-  const sidebarRoutes = domainKeys.flatMap((d) => SIDEBAR_SUBMENUS[d].map((item) => item.route));
-  assert.equal(sidebarRoutes.length, 35, `expected 35 SIDEBAR_SUBMENUS routes, got ${sidebarRoutes.length}`);
-  assert.equal(Object.keys(ROUTE_TOPIC_MAP).length, 35);
+  // Overview is a direct top-level 1-click entry; connections moved to traffic, resources moved to system
+  assert.deepEqual(SIDEBAR_SUBMENUS.overview, [], 'overview must be top-level direct item with no redundant submenus');
+  assert.ok(SIDEBAR_SUBMENUS.traffic.some((it) => it.route === 'overview/connections' && it.title === '活跃连接'));
+  assert.ok(SIDEBAR_SUBMENUS.system.some((it) => it.route === 'overview/resources' && it.title === '系统资源'));
+  assert.equal(resolveSidebarDomain('overview', 'overview'), 'overview');
+  assert.equal(resolveRouteTitle('overview', 'overview'), '运行总览');
+  assert.equal(resolveSidebarDomain('overview', 'connections'), 'traffic');
+  assert.equal(resolveSidebarSubItem('overview', 'connections')?.route, 'overview/connections');
+  assert.equal(resolveRouteTitle('overview', 'connections'), '活跃连接');
+  assert.equal(resolveSidebarDomain('overview', 'resources'), 'system');
+  assert.equal(resolveSidebarSubItem('overview', 'resources')?.route, 'overview/resources');
+  assert.equal(resolveRouteTitle('overview', 'resources'), '系统资源');
+  assert.deepEqual(parseHash('#traffic/connections'), { domain: 'overview', subRoute: 'connections', hash: '#overview/connections' });
+  assert.deepEqual(parseHash('#system/resources'), { domain: 'overview', subRoute: 'resources', hash: '#overview/resources' });
+
+  const sidebarSubRoutes = domainKeys.flatMap((d) => SIDEBAR_SUBMENUS[d].map((item) => item.route));
+  assert.equal(sidebarSubRoutes.length, 33, `expected 33 SIDEBAR_SUBMENUS routes, got ${sidebarSubRoutes.length}`);
+  const sidebarRoutes = ['overview', ...sidebarSubRoutes];
+  assert.equal(sidebarRoutes.length, 34);
+  assert.equal(Object.keys(ROUTE_TOPIC_MAP).length, 34);
 
   const sseRust = fs.readFileSync(path.join(REPO_ROOT, 'package/zte/zte-rs/crates/ferro-apid/src/sse.rs'), 'utf8');
   const allTopicsBlock = sseRust.match(/pub const ALL_TOPICS:[\s\S]*?=\s*&\[([\s\S]*?)\];/);
@@ -3644,7 +3664,9 @@ test('overview: 24/24 versus 0 hits, single forwarding gauge, engine status and 
     const gauges = dom.findAll(v1, n => n.className?.includes('gauge-npu'));
     assert.equal(gauges.length, 1);
     assert.match(dom.collectText(gauges[0]), /硬件转发\s+100%.*ZCAM 24 \/ 5120/);
-    assert.doesNotMatch(txt1, /FullCone|硬件流 24|活跃连接 104|NPU 转发|自动回滚保护|8 域事务护盾|Schema v14/);
+    assert.doesNotMatch(txt1, /硬件流 24|NPU 转发|自动回滚保护|8 域事务护盾|Schema v14/);
+    assert.match(txt1, /FullCone 全锥形/);
+    assert.match(txt1, /活跃连接\s+104/);
     await gauges[0].click();
     const forwarding = dom.collectText(store.getState().modal.content);
     assert.match(forwarding, /转发硬解 100% \(24\/24\)/);
@@ -3652,11 +3674,13 @@ test('overview: 24/24 versus 0 hits, single forwarding gauge, engine status and 
     assert.match(forwarding, /FullCone/);
     store.closeModal();
     const chips = dom.findAll(v1, n => n.className === 'engine-chip');
-    assert.equal(chips.length, 2);
-    assert.match(dom.collectText(chips[0]), /WOE Wi-Fi 7 4 台 · 0 错/);
-    assert.match(dom.collectText(chips[1]), /BTTL SEC 硬解在线 · 0 错/);
+    assert.equal(chips.length, 4);
+    assert.match(dom.collectText(chips[0]), /NPU 流表\s+24\/24/);
+    assert.match(dom.collectText(chips[1]), /WOE Wi-Fi 7\s+4 台/);
+    assert.match(dom.collectText(chips[2]), /BTTL 硬加密\s+硬解在线/);
+    assert.match(dom.collectText(chips[3]), /微休眠守护/);
     assert.equal(dom.findAll(v1, n => n.className === 'ferro6-shield').length, 0);
-    const audit = dom.findAll(v1, n => n.attrs?.['aria-label'] === '全链路体检');
+    const audit = dom.findAll(v1, n => n.attrs?.['aria-label'] === '全链路健康体检');
     assert.equal(audit.length, 1);
     await audit[0].click();
     assert.equal(store.getState().modal.open, true);
@@ -3785,13 +3809,16 @@ test('FerroOS 6.0 Flow C: Force HTTPS rollback immediately unchecks checkbox and
   }
 });
 
-test('FerroOS 6.0 #system/ledger 2-tab view, ⌘K EXTRA_SEARCH_ENTRIES (system/ledger, services/socat), and 45/35 route invariants', async () => {
+test('FerroOS 6.0 #system/ledger 2-tab view, ⌘K EXTRA_SEARCH_ENTRIES (system/ledger, services/socat), and 45/34 route invariants', async () => {
   assert.equal(getAllCanonicalRoutes().length, 45, 'canonical route count must remain 45');
   const sidebarRoutes = Object.values(SIDEBAR_SUBMENUS).flat();
-  assert.equal(sidebarRoutes.length, 35, 'sidebar route count must remain 35');
-  assert.equal(Object.keys(ROUTE_TOPIC_MAP).length, 35, 'ROUTE_TOPIC_MAP count must remain 35');
+  assert.equal(sidebarRoutes.length, 33, 'sidebar submenu route count must remain 33 (plus direct top-level overview = 34)');
+  assert.equal(Object.keys(ROUTE_TOPIC_MAP).length, 34, 'ROUTE_TOPIC_MAP count must remain 34');
 
   const searchable = getSearchableRoutes();
+  assert.ok(searchable.some((r) => r.route === 'overview' && r.title === '运行总览'), '⌘K search must include top-level overview');
+  assert.ok(searchable.some((r) => r.route === 'overview/connections' && r.domain === 'traffic' && r.domainTitle === '流控与加速'), '⌘K search must group overview/connections under 流控与加速');
+  assert.ok(searchable.some((r) => r.route === 'overview/resources' && r.domain === 'system' && r.domainTitle === '系统设置'), '⌘K search must group overview/resources under 系统设置');
   assert.ok(searchable.some((r) => r.route === 'system/ledger' && r.title.includes('事务账本')), '⌘K search must include system/ledger');
   assert.ok(searchable.some((r) => r.route === 'services/socat' && r.title.includes('socat')), '⌘K search must include services/socat');
 
@@ -4448,7 +4475,7 @@ test('FerroOS 6.0 final audit fixes: P1-1 backhaul_policy, P1-2 sticky .wb-banne
       },
     }, 'overview');
     assert.equal(globalThis.window.__ferroPendingHealthAudit, false);
-    assert.equal(ft.pendingCount, timersBeforeOv + 4, 'P2-3: 3 stagger timers + 40ms health audit timer must be scheduled');
+    assert.equal(ft.pendingCount, timersBeforeOv + 5, 'P2-3: 4 stagger timers + 40ms health audit timer must be scheduled');
     ovView._cleanup();
     assert.equal(ft.pendingCount, timersBeforeOv, 'P2-3: _cleanup() must cancel the 40ms health audit timer deterministically');
     await ft.advanceBy(100);
@@ -4703,11 +4730,11 @@ test('FerroOS 6.0.2 Apple 27 Liquid Glass Mandates: 1x8 ports strip, open App St
     assert.equal(dom.findAll(ovView, (n) => String(n.className || '').includes('ov-apps-activity-list')).length, 1, 'expected compact activity apps list');
     assert.equal(dom.findAll(ovView, (n) => String(n.className || '').includes('ov-app-meter-bar')).length, 1, 'expected slim progress bar on active app row');
     const bento = dom.findAll(ovView, (n) => String(n.className || '').includes('ov-bento'))[0];
-    assert.equal(bento.children.length, 6, 'expected 6 overview cards in balanced 4-row shadcn bento');
+    assert.equal(bento.children.length, 8, 'expected 8 overview cards in 5-row flagship bento');
     assert.deepEqual(
       bento.children.map((c) => dom.collectText(dom.findAll(c, (n) => n.tagName === 'H3')[0])),
-      ['光路拓扑', '系统与硬件加速', '实时流量', '物理端口', '在线终端', '活跃应用'],
-      'overview cards must follow the 4-row shadcnblocks bento order'
+      ['光路拓扑', '系统与铁核引擎', '实时流量驾驶舱', 'Wi-Fi 7 & MLO 无线概览', '快捷指挥台', '物理端口', '在线终端', '活跃应用'],
+      'overview cards must follow the 5-row flagship bento order'
     );
     assert.equal(dom.findAll(ovView, (n) => String(n.className || '').includes('ov-clients-table')).length, 1, 'expected restored compact online clients table');
     const summary = dom.findAll(ovView, (n) => String(n.className || '').includes('ov-client-summary'));
@@ -4765,12 +4792,12 @@ test('FerroOS 6.0.2 Apple 27 Liquid Glass Mandates: 1x8 ports strip, open App St
     await saveRepoBtn.click();
     assert.equal(storePosts.some((p) => p.body?.action === 'save_repos'), true);
 
-    // 3. System General: zero "一键满速优化" button & exposes LAN NTP + Syslog controls
-    const sysView = await renderSystemView({
-      store: createStore(),
-      api: {
-        isReplayMode: () => false,
-        get: async () => ({
+    // 3. System General: zero "一键满速优化" button & exposes LAN NTP; Syslog lives cleanly under system/logs
+    const sysApi = {
+      isReplayMode: () => false,
+      get: async (url) => {
+        if (url === '/api/system/logs') return { lines: ['FerroOS boot ok'] };
+        return {
           hostname: 'FerroOS',
           timezone: 'CST-8',
           zonename: 'Asia/Shanghai',
@@ -4781,14 +4808,20 @@ test('FerroOS 6.0.2 Apple 27 Liquid Glass Mandates: 1x8 ports strip, open App St
           log_ip: '',
           log_port: 514,
           log_proto: 'udp',
-        }),
-        post: async () => ({ ok: true, saved: true }),
+        };
       },
-    }, 'general');
+      post: async () => ({ ok: true, saved: true }),
+    };
+    const sysView = await renderSystemView({ store: createStore(), api: sysApi }, 'general');
     const sysTxt = dom.collectText(sysView);
     assert.equal(sysTxt.includes('一键满速优化'), false, 'must remove 一键满速优化');
-    assert.ok(sysTxt.includes('局域网内网 NTP 授时服务') && sysTxt.includes('日志缓冲区与远程 Syslog 转发'));
+    assert.ok(sysTxt.includes('局域网内网 NTP 授时服务'));
     sysView._cleanup?.();
+
+    const logsView = await renderSystemView({ store: createStore(), api: sysApi }, 'logs');
+    const logsTxt = dom.collectText(logsView);
+    assert.ok(logsTxt.includes('日志缓冲区与远程 Syslog 转发'), 'Syslog config must live in system/logs');
+    logsView._cleanup?.();
   } finally {
     dom.restore();
   }
@@ -5295,5 +5328,872 @@ test('blackbox: frozen JSON status, directions, nulls, and SSE completion withou
     assert.equal(calls, 2);
     assert.match(dom.collectText(view), /下载完整 JSON/);
     view._cleanup();
+
+    // Regression: idle ring (freeze_id === 0) must evaluate postC without ReferenceError.
+    const idleCtx = { store: createStore(), api: { get: async () => ({
+      source: 'ring',
+      freeze: { freeze_id: 0, active: false, sealed: false, pre_trigger_count: 0, post_trigger_count: 0 },
+      frames: [f],
+    }) } };
+    const idleView = await renderView(idleCtx, 'blackbox');
+    assert.match(dom.collectText(idleView), /捕获当前现场/);
+    assert.doesNotMatch(dom.collectText(idleView), /postC is not defined/);
+    assert.match(dom.collectText(idleView), /CPU0/);
+    idleView._cleanup();
   } finally { dom.restore(); }
+});
+
+test('dom.js morphNode & patchChildren preserve node identity, delegated handlers, details open, focused controls, and keyed order', async () => {
+  const dom = installMiniDom();
+  try {
+    const { h, onEvent, morphNode, patchChildren, isSubtreeEqual } =
+      await import('../../package/zte/ferro-web/src/lib/dom.js');
+
+    const host = h('div', { class: 'wrap' });
+    let clicks = [];
+    const buildTree = (label, count, rows) => [
+      h('section', { 'data-key': 'hero', class: 'card' },
+        h('span', { class: 'val' }, `${label}:${count}`),
+        h('button', { type: 'button', onClick: () => clicks.push(`${label}:${count}`) }, '触发'),
+        h('details', { 'data-key': 'det' }, h('summary', null, '高级'), h('div', null, `内容 ${count}`)),
+        h('input', { type: 'text', value: `init-${count}` }),
+        h('select', null,
+          h('option', { value: 'a', selected: count % 2 === 1 }, 'A'),
+          h('option', { value: 'b', selected: count % 2 === 0 }, 'B'))),
+      h('ul', { 'data-key': 'list' }, ...rows.map((r) => h('li', { 'data-key': r.id }, `${r.id}=${r.v}`))),
+    ];
+
+    patchChildren(host, buildTree('v1', 1, [{ id: 'r1', v: 'one' }, { id: 'r2', v: 'two' }]));
+    const sec0 = host.children[0];
+    const val0 = sec0.children[0];
+    const btn0 = sec0.children[1];
+    const det0 = sec0.children[2];
+    const inp0 = sec0.children[3];
+    const sel0 = sec0.children[4];
+    const ul0 = host.children[1];
+    const liR1 = ul0.children[0];
+    const liR2 = ul0.children[1];
+
+    // User opens <details>, focuses & types into <input>, and triggers first delegated handler
+    det0.setAttribute('open', '');
+    det0.open = true;
+    inp0.value = 'user-typing';
+    globalThis.document.activeElement = inp0;
+    await btn0.click();
+    assert.deepEqual(clicks, ['v1:1']);
+
+    // Second patch: update text, swap delegated handler, reorder keyed <li>, attempt to overwrite focused <input>
+    patchChildren(host, buildTree('v2', 2, [{ id: 'r2', v: 'TWO' }, { id: 'r1', v: 'ONE' }]));
+
+    // Node identity preserved everywhere
+    assert.equal(host.children[0], sec0, 'section DOM identity preserved');
+    assert.equal(sec0.children[0], val0, 'span DOM identity preserved');
+    assert.equal(sec0.children[1], btn0, 'button DOM identity preserved');
+    assert.equal(sec0.children[2], det0, 'details DOM identity preserved');
+    assert.equal(sec0.children[3], inp0, 'focused input DOM identity preserved');
+    assert.equal(sec0.children[4], sel0, 'select DOM identity preserved');
+    assert.equal(host.children[1], ul0, 'ul DOM identity preserved');
+
+    // Text patched in-place & delegated handler updated without duplicate firing
+    assert.equal(dom.collectText(val0).trim(), 'v2:2');
+    assert.equal(btn0.listeners.click.length, 1, 'single delegating proxy listener prevents accumulation');
+    await btn0.click();
+    assert.deepEqual(clicks, ['v1:1', 'v2:2'], 'morphed button executes latest closure');
+
+    // <details open> and focused <input> value preserved
+    assert.equal(det0.getAttribute('open'), '', '<details open> preserved across morph');
+    assert.equal(inp0.value, 'user-typing', 'focused input value preserved across morph');
+    assert.equal(sel0.value, 'b', 'unfocused select synced to latest value');
+
+    // Keyed reordering reused exact <li> DOM nodes in new order
+    assert.equal(ul0.children[0], liR2, 'keyed r2 reused and moved to index 0');
+    assert.equal(ul0.children[1], liR1, 'keyed r1 reused and moved to index 1');
+    assert.equal(dom.collectText(liR2).trim(), 'r2=TWO');
+    assert.equal(dom.collectText(liR1).trim(), 'r1=ONE');
+
+    // Focus blur allows subsequent morph to sync <input> value and verifies onEvent + isSubtreeEqual
+    globalThis.document.activeElement = null;
+    patchChildren(host, buildTree('v3', 3, [{ id: 'r2', v: 'TWO' }, { id: 'r1', v: 'ONE' }]));
+    assert.equal(inp0.value, 'init-3', 'unfocused input syncs to latest value');
+    let extraCount = 0;
+    const rawBtn = h('button', { type: 'button' }, 'x');
+    onEvent(rawBtn, 'click', () => { extraCount += 1; });
+    const nextBtn = h('button', { type: 'button' }, 'x');
+    onEvent(nextBtn, 'click', () => { extraCount += 10; });
+    assert.equal(isSubtreeEqual(rawBtn, nextBtn), true);
+    morphNode(rawBtn, nextBtn);
+    await rawBtn.click();
+    assert.equal(extraCount, 10, 'onEvent handler rebinds cleanly across morphNode');
+  } finally {
+    dom.restore();
+  }
+});
+
+test('radios.js: SSE morphs in-place, atomic 2.4G save_band (EHT20->EHT40) skips /ssids, attaches ssid_patch when needed, gates Wi-Fi 6 EHT*, and recovers on transient errors', async () => {
+  const dom = installMiniDom();
+  const ft = installFakeTimers();
+  try {
+    const { renderRadiosTab } = await import('../../package/zte/ferro-web/src/views/wireless/radios.js');
+
+    const makeRadiosPayload = (overrides = {}) => ({
+      wifi_mlo_supported: true,
+      wifi7_live: { mlo: { supported: true, enabled: false, active: false, state: 'off', can_enable: true } },
+      mru_live: { supported: true, enabled: false },
+      radios: [
+        { name: 'radio0', band: '2g', disabled: false, ap_enabled: true, channel: '6', active_channel: 6, htmode: 'EHT20', active_width_mhz: 20, txpower: 'auto', country: 'CN' },
+        { name: 'radio1', band: '5g', disabled: false, ap_enabled: true, channel: '36', active_channel: 36, htmode: 'EHT160', active_width_mhz: 160, txpower: 'auto', country: 'CN' },
+      ],
+      ...overrides,
+    });
+    const makeSsidsPayload = () => ({
+      ssids: [
+        { name: 'default_radio0', uci_section: 'default_radio0', device: 'radio0', band: '2g', ssid: 'Ferro-2G', encryption: 'sae-mixed', has_key: true, hidden: false, isolate: false, network: 'lan', disabled: false },
+        { name: 'default_radio1', uci_section: 'default_radio1', device: 'radio1', band: '5g', ssid: 'Ferro-5G', encryption: 'sae-mixed', has_key: true, hidden: false, isolate: false, network: 'lan', disabled: false },
+      ],
+    });
+
+    let radiosData = makeRadiosPayload();
+    let ssidsData = makeSsidsPayload();
+    let failNextRadiosGet = false;
+    let failNextPost = false;
+    const posts = [];
+    const topics = new Map();
+    const store = createStore();
+    const ctx = {
+      store,
+      sse: {
+        onTopic(name, fn) {
+          topics.set(name, fn);
+          return () => topics.delete(name);
+        },
+      },
+      api: {
+        isReplayMode: () => false,
+        primeCache() {},
+        async get(url) {
+          if (url === '/api/wireless/radios') {
+            if (failNextRadiosGet) {
+              failNextRadiosGet = false;
+              throw new Error('503 hostapd restarting');
+            }
+            return radiosData;
+          }
+          if (url === '/api/wireless/ssids') return ssidsData;
+          if (url === '/api/wireless/roaming') return { enabled: true, ieee80211r: false };
+          return {};
+        },
+        async post(url, body) {
+          posts.push({ url, body });
+          if (failNextPost) {
+            failNextPost = false;
+            throw new Error('simulated radio save failure');
+          }
+          if (url === '/api/wireless/radios' && body.action === 'save_band' && body.name === 'radio0') {
+            radiosData = makeRadiosPayload({
+              radios: [
+                { ...radiosData.radios[0], htmode: body.htmode, channel: body.channel, disabled: body.disabled, active_width_mhz: /40/.test(body.htmode) ? 40 : 20 },
+                radiosData.radios[1],
+              ],
+            });
+            if (body.ssid_patch) {
+              ssidsData = {
+                ssids: [
+                  { ...ssidsData.ssids[0], ssid: body.ssid_patch.ssid, encryption: body.ssid_patch.encryption, disabled: body.ssid_patch.disabled },
+                  ssidsData.ssids[1],
+                ],
+              };
+            }
+          }
+          return { ok: true };
+        },
+      },
+    };
+
+    const view = await renderRadiosTab(ctx);
+    view.isConnected = true;
+
+    const getCard2g = () => dom.findAll(view, (n) => n.getAttribute?.('data-key') === 'band-2g')[0];
+    const card2gInitial = getCard2g();
+    assert.ok(card2gInitial, '2.4G band card rendered');
+    const form2gInitial = dom.findAll(card2gInitial, (n) => n.tagName === 'FORM')[0];
+    const getHt2Select = () => dom.findAll(card2gInitial, (n) => n.tagName === 'SELECT' && n.options.some((o) => o.value === 'EHT40'))[0];
+    const getSave2gBtn = () => dom.findAll(card2gInitial, (n) => n.tagName === 'BUTTON' && dom.collectText(n).includes('保存 2.4G 设置'))[0];
+    const ht2Sel0 = getHt2Select();
+    assert.equal(ht2Sel0.value, 'EHT20');
+
+    // 1. SSE radios.delta morphs in-place preserving exact card/form/select DOM node identity
+    radiosData = makeRadiosPayload({
+      radios: [
+        { ...radiosData.radios[0], active_channel: 11, channel: '11' },
+        radiosData.radios[1],
+      ],
+    });
+    topics.get('radios.delta')?.(radiosData);
+    await ft.flushMicrotasks(12);
+    assert.equal(getCard2g(), card2gInitial, 'SSE radios.delta must preserve 2.4G card DOM identity');
+    assert.equal(dom.findAll(card2gInitial, (n) => n.tagName === 'FORM')[0], form2gInitial, 'SSE radios.delta must preserve form DOM identity');
+    assert.equal(getHt2Select(), ht2Sel0, 'SSE radios.delta must preserve htmode select DOM identity');
+    assert.match(dom.collectText(card2gInitial), /CH 11/, 'SSE radios.delta updates live telemetry text in-place');
+
+    // 2. Switch 2.4G EHT20 -> EHT40: shows bandwidth-hold hint (without raw noscan=1 jargon), marks localDirty, sends ONE atomic save_band with NO /ssids POST
+    ht2Sel0.value = 'EHT40';
+    await ht2Sel0.dispatch('change');
+    await form2gInitial.dispatch('change');
+    assert.match(dom.collectText(card2gInitial), /已开启频宽保持/, '2.4G 40 MHz must show bandwidth-hold hint');
+    assert.doesNotMatch(dom.collectText(card2gInitial), /noscan=1/, '2.4G 40 MHz hint must not leak raw UCI noscan=1');
+    assert.equal(view._sseBusy(), true, 'htmode edit marks form dirty so SSE cannot clobber it');
+
+    // Trigger post-save transient silent GET failure to verify form stays intact + warning banner shown
+    failNextRadiosGet = true;
+    await form2gInitial.dispatch('submit');
+    await ft.flushMicrotasks(12);
+    assert.equal(posts.length, 1, 'must send exactly ONE atomic POST for pure RF width change');
+    assert.equal(posts[0].url, '/api/wireless/radios');
+    assert.equal(posts[0].body.action, 'save_band');
+    assert.equal(posts[0].body.name, 'radio0');
+    assert.equal(posts[0].body.htmode, 'EHT40');
+    assert.equal(posts[0].body.ssid_patch, undefined, 'must omit ssid_patch when SSID/encryption/password/enabled unchanged');
+    assert.equal(getSave2gBtn().disabled, false, 'save button restored after submit');
+    assert.equal(getSave2gBtn().textContent, '保存 2.4G 设置');
+
+    await ft.advanceBy(1600);
+    await ft.flushMicrotasks(12);
+    assert.equal(getCard2g(), card2gInitial, 'transient silent GET error must NOT wipe rendered 2.4G form');
+    assert.match(dom.collectText(view), /无线配置正在重启同步中/, 'transient silent GET error renders non-destructive banner');
+    // Automatic retry after 2500ms succeeds and clears banner
+    await ft.advanceBy(2600);
+    await ft.flushMicrotasks(12);
+    assert.doesNotMatch(dom.collectText(view), /无线配置正在重启同步中/, 'silent retry clears transient banner');
+
+    // 3. Changing SSID or toggling radio switch attaches ssid_patch in ONE atomic save_band (still 0 /ssids POSTs)
+    const ssid2In = dom.findAll(card2gInitial, (n) => n.tagName === 'INPUT' && n.attrs?.type === 'text')[0];
+    const enSw2 = dom.findAll(card2gInitial, (n) => n.tagName === 'INPUT' && n.attrs?.type === 'checkbox')[0];
+    enSw2.checked = false;
+    await enSw2.dispatch('change');
+    assert.equal(view._sseBusy(), true, 'enSw change marks localDirty');
+    enSw2.checked = true;
+    ssid2In.value = 'Ferro-2G-40M';
+    await form2gInitial.dispatch('input');
+    await form2gInitial.dispatch('submit');
+    await ft.flushMicrotasks(12);
+    assert.equal(posts.length, 2, 'SSID + RF update still uses ONE atomic POST');
+    assert.equal(posts[1].url, '/api/wireless/radios');
+    assert.equal(posts[1].body.action, 'save_band');
+    assert.equal(posts[1].body.ssid_patch?.action, 'save');
+    assert.equal(posts[1].body.ssid_patch?.ssid, 'Ferro-2G-40M');
+    assert.equal(posts[1].body.ssid_patch?.uci_section, 'default_radio0');
+    assert.equal(posts.filter((p) => p.url === '/api/wireless/ssids').length, 0, 'zero separate /api/wireless/ssids POSTs');
+
+    // 4. Failed POST restores save button cleanly in finally
+    failNextPost = true;
+    await form2gInitial.dispatch('submit');
+    await ft.flushMicrotasks(12);
+    assert.equal(getSave2gBtn().disabled, false, 'failed POST restores save button enabled');
+    assert.equal(getSave2gBtn().textContent, '保存 2.4G 设置', 'failed POST restores save button label');
+    view._cleanup?.();
+
+    // 5. Wi-Fi 6 board (wifi_mlo_supported: false) gates EHT* htmode options
+    radiosData = makeRadiosPayload({
+      wifi_mlo_supported: false,
+      wifi7_live: { mlo: { supported: false, enabled: false, active: false, state: 'unsupported', can_enable: false } },
+      radios: [
+        { name: 'radio0', band: '2g', disabled: false, ap_enabled: true, channel: '6', active_channel: 6, htmode: 'HE40', active_width_mhz: 40, txpower: 'auto', country: 'CN' },
+        { name: 'radio1', band: '5g', disabled: false, ap_enabled: true, channel: '36', active_channel: 36, htmode: 'HE160', active_width_mhz: 160, txpower: 'auto', country: 'CN' },
+      ],
+    });
+    const wf6View = await renderRadiosTab(ctx);
+    const wf6Sels = dom.findAll(wf6View, (n) => n.tagName === 'SELECT');
+    const allOptVals = wf6Sels.flatMap((s) => s.options.map((o) => o.value));
+    assert.equal(allOptVals.some((v) => v.startsWith('EHT')), false, 'Wi-Fi 6 board must hide EHT* htmode options');
+    assert.ok(allOptVals.includes('HE40') && allOptVals.includes('HE160'), 'Wi-Fi 6 board keeps HE40/HE160 options');
+    wf6View._cleanup?.();
+  } finally {
+    ft.restore();
+    dom.restore();
+  }
+});
+
+test('review #1932 regressions: svgEl style objects, focused checkbox/radio morph sync, history.js live trend hover, and radios.js enSw/empty-SSID isolation', async () => {
+  const dom = installMiniDom();
+  const ft = installFakeTimers();
+  try {
+    const { h, svgEl, morphNode } = await import('../../package/zte/ferro-web/src/lib/dom.js');
+    const { renderHistoryTab } = await import('../../package/zte/ferro-web/src/views/traffic/history.js');
+    const { renderRadiosTab } = await import('../../package/zte/ferro-web/src/views/wireless/radios.js');
+
+    // [P2-3] svgEl handles style objects without "[object Object]" and morphs CSS custom properties cleanly
+    const svgA = svgEl('svg', { viewBox: '0 0 18 18', style: { '--fo-alert': 'var(--danger)', opacity: '0.9' } });
+    assert.equal(svgA.getAttribute('style'), undefined, 'svgEl must not stringify style object into attrs.style');
+    assert.equal(svgA.style['--fo-alert'], 'var(--danger)');
+    assert.equal(svgA.style.opacity, '0.9');
+    const svgB = svgEl('svg', { viewBox: '0 0 18 18', style: { '--fo-alert': 'var(--warn)' } });
+    morphNode(svgA, svgB);
+    assert.equal(svgA.style['--fo-alert'], 'var(--warn)', 'morphNode updates SVG CSS custom property');
+    assert.equal(svgA.style.opacity, undefined, 'morphNode removes stale SVG style key');
+
+    // [P2-4] Focused checkbox/radio still syncs authoritative checked state during morphNode
+    const chk = h('input', { type: 'checkbox', checked: true });
+    const rad = h('input', { type: 'radio', checked: true });
+    globalThis.document.activeElement = chk;
+    morphNode(chk, h('input', { type: 'checkbox', checked: false }));
+    assert.equal(chk.checked, false, 'focused checkbox must sync reverted checked=false');
+    globalThis.document.activeElement = rad;
+    morphNode(rad, h('input', { type: 'radio', checked: false }));
+    assert.equal(rad.checked, false, 'focused radio must sync reverted checked=false');
+    globalThis.document.activeElement = null;
+
+    // [P1-1] history.js renderChart hover/touch closures update across range switch (24h -> 7d)
+    const histStore = createStore();
+    const histCtx = {
+      store: histStore,
+      api: {
+        isReplayMode: () => false,
+        async get(url) {
+          if (url.includes('range=7d')) {
+            return {
+              range: '7d',
+              summary: { total_rx_bytes: 4096, total_tx_bytes: 2048 },
+              series: [
+                { label: '7D-Day1', rx_bytes: 1024, tx_bytes: 512 },
+                { label: '7D-Day2', rx_bytes: 1024, tx_bytes: 512 },
+                { label: '7D-Day3', rx_bytes: 1024, tx_bytes: 512 },
+                { label: '7D-Day4', rx_bytes: 1024, tx_bytes: 512 },
+              ],
+              clients: [],
+              interfaces: [],
+            };
+          }
+          return {
+            range: '24h',
+            summary: { total_rx_bytes: 2048, total_tx_bytes: 1024 },
+            series: [
+              { label: '24H-00', rx_bytes: 1024, tx_bytes: 512 },
+              { label: '24H-12', rx_bytes: 1024, tx_bytes: 512 },
+            ],
+            clients: [],
+            interfaces: [],
+          };
+        },
+      },
+    };
+    const histView = await renderHistoryTab(histCtx, () => {}, false);
+    const plotWrap0 = dom.findAll(histView, (n) => n.className === 'hist-plot-wrap')[0];
+    const svg0 = dom.findAll(plotWrap0, (n) => n.tagName === 'SVG')[0];
+    const readout0 = dom.findAll(histView, (n) => String(n.className || '').includes('hist-readout'))[0];
+    const band0 = dom.findAll(svg0, (n) => n.getAttribute?.('data-key') === 'hist-hover-band')[0];
+    svg0.getBoundingClientRect = () => ({ left: 0, width: 400 });
+
+    // Hover on 24h (75% across -> bucket index 1 = 24H-12)
+    await plotWrap0.dispatch('mousemove', { clientX: 300 });
+    assert.match(dom.collectText(readout0), /24H-12/);
+    assert.equal(band0.getAttribute('x'), '360.0');
+
+    // Switch range to 7d (4 buckets -> slotW = 180)
+    const tab7d = dom.findAll(histView, (n) => n.tagName === 'BUTTON' && dom.collectText(n).includes('7 天'))[0];
+    await tab7d.click();
+    await ft.flushMicrotasks(12);
+    assert.equal(dom.findAll(histView, (n) => n.className === 'hist-plot-wrap')[0], plotWrap0, 'plotWrap preserved across range switch');
+    assert.equal(plotWrap0.listeners.mousemove.length, 1, 'single delegating mousemove listener');
+
+    // Hover at 75% across on 7d -> bucket index 3 = 7D-Day4 (x = 3 * 180 = 540.0)
+    await plotWrap0.dispatch('mousemove', { clientX: 350 });
+    assert.match(dom.collectText(readout0), /7D-Day4/, 'morphed trend chart must display latest 7d bucket, not stale 24h closure');
+    assert.equal(band0.getAttribute('x'), '540.0');
+    await plotWrap0.dispatch('mouseleave');
+    assert.equal(band0.style.display, 'none');
+    assert.match(dom.collectText(readout0), /7 天 合计/);
+    histView._cleanup?.();
+
+    // [P1-2] radios.js enSw radio isolation (no silent pSsid re-enable / permanent disable) + empty SSID guard
+    const radioPosts = [];
+    const rStore = createStore();
+    let rState = {
+      wifi_mlo_supported: true,
+      wifi7_live: { mlo: { supported: true, enabled: false, active: false, state: 'off', can_enable: true } },
+      radios: [
+        { name: 'radio0', band: '2g', disabled: false, ap_enabled: true, channel: '6', active_channel: 6, htmode: 'EHT20', active_width_mhz: 20, txpower: 'auto', country: 'CN' },
+      ],
+    };
+    let sState = {
+      ssids: [
+        { name: 'default_radio0', uci_section: 'default_radio0', device: 'radio0', band: '2g', ssid: 'GuestHost-2G', encryption: 'sae-mixed', has_key: true, hidden: false, isolate: false, network: 'lan', disabled: true },
+      ],
+    };
+    const rCtx = {
+      store: rStore,
+      api: {
+        isReplayMode: () => false,
+        async get(url) {
+          if (url === '/api/wireless/radios') return rState;
+          if (url === '/api/wireless/ssids') return sState;
+          return {};
+        },
+        async post(url, body) { radioPosts.push({ url, body }); return { ok: true }; },
+      },
+    };
+    const rView = await renderRadiosTab(rCtx);
+    const card2g = dom.findAll(rView, (n) => n.getAttribute?.('data-key') === 'band-2g')[0];
+    const form2g = dom.findAll(card2g, (n) => n.tagName === 'FORM')[0];
+    const ht2 = dom.findAll(card2g, (n) => n.tagName === 'SELECT' && n.options.some((o) => o.value === 'EHT40'))[0];
+    const en2 = dom.findAll(card2g, (n) => n.tagName === 'INPUT' && n.attrs?.type === 'checkbox')[0];
+    const ssid2 = dom.findAll(card2g, (n) => n.tagName === 'INPUT' && n.attrs?.type === 'text')[0];
+
+    // Case A: Radio ON + disabled pSsid + RF-only EHT20->EHT40 must NOT emit ssid_patch or silently re-enable pSsid
+    ht2.value = 'EHT40';
+    await form2g.dispatch('submit');
+    await ft.flushMicrotasks(12);
+    assert.equal(radioPosts.length, 1);
+    assert.equal(radioPosts[0].body.action, 'save_band');
+    assert.equal(radioPosts[0].body.htmode, 'EHT40');
+    assert.equal(radioPosts[0].body.ssid_patch, undefined, 'RF-only save must not silently re-enable disabled pSsid');
+
+    // Case B: Toggling radio enSw OFF must NOT attach ssid_patch forcing pSsid.disabled = true
+    en2.checked = false;
+    await form2g.dispatch('submit');
+    await ft.flushMicrotasks(12);
+    assert.equal(radioPosts.length, 2);
+    assert.equal(radioPosts[1].body.disabled, true);
+    assert.equal(radioPosts[1].body.ssid_patch, undefined, 'toggling radio off must not write ssid_patch.disabled=true');
+
+    // Case C: Clearing SSID on an existing pSsid rejects with toast instead of silently dropping edits
+    en2.checked = true;
+    ssid2.value = '   ';
+    await form2g.dispatch('submit');
+    await ft.flushMicrotasks(12);
+    assert.equal(radioPosts.length, 2, 'empty SSID on existing pSsid must block POST');
+    assert.ok(rStore.getState().toasts.some((t) => t.message.includes('无线名称不能为空')));
+    rView._cleanup?.();
+
+    // Case D: Radio OFF + disabled pSsid -> toggling enSw ON cleanly revives both radio and pSsid
+    rState = {
+      ...rState,
+      radios: [{ ...rState.radios[0], disabled: true, ap_enabled: false }],
+    };
+    const rView2 = await renderRadiosTab(rCtx);
+    const card2g2 = dom.findAll(rView2, (n) => n.getAttribute?.('data-key') === 'band-2g')[0];
+    const form2g2 = dom.findAll(card2g2, (n) => n.tagName === 'FORM')[0];
+    const en2b = dom.findAll(card2g2, (n) => n.tagName === 'INPUT' && n.attrs?.type === 'checkbox')[0];
+    en2b.checked = true;
+    await form2g2.dispatch('submit');
+    await ft.flushMicrotasks(12);
+    assert.equal(radioPosts.length, 3);
+    assert.equal(radioPosts[2].body.disabled, false);
+    assert.equal(radioPosts[2].body.ssid_patch?.disabled, false, 're-enabling radio from off cleanly revives disabled pSsid');
+    rView2._cleanup?.();
+  } finally {
+    ft.restore();
+    dom.restore();
+  }
+});
+
+test('security/npu-proxy: 3rd zero-CPU plan card, ferro-npu:// import, carrier switch, Clash split-brain & Mihomo coexistence', async () => {
+  const dom = installMiniDom();
+  try {
+    const parsed = parseHash('#security/npu-proxy');
+    assert.equal(parsed.domain, 'security');
+    assert.equal(parsed.subRoute, 'npu-proxy');
+
+    const store = createStore();
+    const posts = [];
+    const npuState = {
+      enabled: true,
+      tunnel_up: true,
+      name: 'SG-ZeroCPU',
+      carrier: 'fou',
+      dev_name: 'npu0',
+      server_v4: '203.0.113.55',
+      server_v6: '2001:db8:cafe::1',
+      udp_port: 51820,
+      ctrl_port: 51821,
+      tunnel_v4: '10.251.0.2/30',
+      fwmark: '0x0300',
+      route_mode: 'split',
+      clash_split_brain: true,
+      clash_vps_group: 'NPU-VPS',
+      clash_vps_domains: 42,
+      clash_airport_domains: 12,
+      zcam_ready: true,
+      hw_flows: 128,
+      hw_bytes: 2 * 1024 * 1024 * 1024,
+      routed_packets: 987654,
+      heartbeat_rtt_ms: 28,
+      has_psk: true,
+      failover_active: false,
+      tproxy_coexist: true,
+      network_alerts: [],
+    };
+    const api = {
+      isReplayMode: () => false,
+      get: async (url) => {
+        if (url === '/api/security/npu-proxy') return { ...npuState };
+        if (url === '/api/security/ipsec-gw') return { installed: true, enabled: false, tunnel_up: false, route_mode: 'split' };
+        if (url === '/api/system/app-config?app=all') {
+          return {
+            ok: true,
+            apps: [
+              { id: 'mihomo', zh_name: 'Mihomo', installed: true, running: true, enabled: true, mode: 'tproxy', tproxy_port: 7893 },
+            ],
+          };
+        }
+        return {};
+      },
+      post: async (url, body) => {
+        posts.push({ url, body });
+        if (body.action === 'save') {
+          if (body.carrier) npuState.carrier = body.carrier;
+          if (typeof body.clash_split_brain === 'boolean') npuState.clash_split_brain = body.clash_split_brain;
+        }
+        return { ok: true, ...npuState, message: 'ok' };
+      },
+    };
+    const ctx = { api, store, viewState: {}, board: { board_id: 'g100s-17n3' } };
+
+    const host = await renderGlobalProxyView(ctx, 'npu');
+    const txt = dom.collectText(host);
+
+    // 1. 3-column plan chooser with NPU zero-CPU card active
+    const planBtns = dom.findAll(host, (n) => String(n.className || '').includes('sec-plan-btn'));
+    assert.equal(planBtns.length, 3, 'global proxy chooser must render 3 plan cards');
+    assert.ok(dom.collectText(planBtns[0]).includes('NPU 硬件隧道 · 零 CPU'));
+    assert.equal(planBtns[0].attrs?.['aria-pressed'], 'true');
+
+    // 2. Live ZCAM HW flow/byte telemetry, Clash split-brain counts, and Mihomo coexistence badge
+    assert.ok(txt.includes('128 条流'), `must show ZCAM hw_flows: ${txt}`);
+    assert.ok(txt.includes('2.00 GiB'), `must show ZCAM hw_bytes: ${txt}`);
+    assert.ok(txt.includes('VPS 42 域名'), `must show Clash VPS domain count: ${txt}`);
+    assert.ok(txt.includes('机场共存 12 域名'), `must show Clash airport coexistence count: ${txt}`);
+    assert.ok(txt.includes('与 Mihomo 零冲突共存'), `must display Mihomo coexistence badge: ${txt}`);
+    assert.ok(txt.includes('28 ms'), `must display heartbeat RTT: ${txt}`);
+
+    // 3. ferro-npu:// URI import rejects invalid prefix without POST, then imports valid URI
+    const uriInput = dom.findAll(host, (n) => n.attrs?.['aria-label'] === 'ferro-npu 导入链接')[0];
+    const importBtn = dom.findAll(host, (n) => n.tagName === 'BUTTON' && dom.collectText(n).trim() === '一键导入')[0];
+    assert.ok(uriInput && importBtn, 'URI input and import button must exist');
+    uriInput.value = 'https://not-npu.example/';
+    await importBtn.click();
+    assert.equal(posts.length, 0, 'invalid URI scheme must not issue POST');
+
+    uriInput.value = 'ferro-npu://eyJ2IjoxLCJjYXJyaWVyIjoiZm91In0';
+    await importBtn.click();
+    assert.equal(posts.length, 1);
+    assert.deepEqual(posts[0], {
+      url: '/api/security/npu-proxy',
+      body: { action: 'import_uri', uri: 'ferro-npu://eyJ2IjoxLCJjYXJyaWVyIjoiZm91In0' },
+    });
+
+    // 4. Carrier selector change saves new carrier (`ip6tnl`) and reverts UI value on POST error
+    const carrierSel = dom.findAll(host, (n) => n.attrs?.['aria-label'] === '切换隧道载体')[0];
+    assert.ok(carrierSel, 'carrier selector must exist');
+    carrierSel.value = 'ip6tnl';
+    await carrierSel.dispatch('change');
+    assert.deepEqual(posts.at(-1), {
+      url: '/api/security/npu-proxy',
+      body: { action: 'save', carrier: 'ip6tnl' },
+    });
+
+    const origPost = api.post;
+    api.post = async () => { throw new Error('missing server_v6'); };
+    const carrierSelAfter = dom.findAll(host, (n) => n.attrs?.['aria-label'] === '切换隧道载体')[0];
+    assert.equal(carrierSelAfter.value, 'ip6tnl');
+    carrierSelAfter.value = 'gue';
+    await carrierSelAfter.dispatch('change');
+    assert.equal(carrierSelAfter.value, 'ip6tnl', 'carrier select must revert to previous value on POST failure');
+    api.post = origPost;
+
+    // 5. Clash Split-Brain switch toggles `clash_split_brain`
+    const splitChk = dom.findAll(host, (n) => n.attrs?.['aria-label'] === 'Clash 大脑分流开关')[0];
+    assert.ok(splitChk, 'Clash split-brain switch must exist');
+    assert.equal(splitChk.checked, true);
+    splitChk.checked = false;
+    await splitChk.dispatch('change');
+    assert.deepEqual(posts.at(-1), {
+      url: '/api/security/npu-proxy',
+      body: { action: 'save', clash_split_brain: false },
+    });
+
+    // 6. Node config modal opens and never echoes PSK
+    const cfgBtn = dom.findAll(host, (n) => n.tagName === 'BUTTON' && dom.collectText(n).trim() === '节点配置')[0];
+    assert.ok(cfgBtn, '节点配置 button must exist');
+    await cfgBtn.click();
+    const modal = store.getState().modal;
+    assert.ok(modal && modal.open && modal.content, 'NPU proxy modal must open');
+    const modalText = dom.collectText(modal.content);
+    assert.ok(modalText.includes('控制面 HMAC 密钥 (PSK)'), `modal must include PSK field: ${modalText}`);
+    const pwInputs = dom.findAll(modal.content, (n) => n.tagName === 'INPUT' && n.attrs?.type === 'password');
+    assert.equal(pwInputs.length, 1);
+    assert.equal(pwInputs[0].value, '', 'saved PSK must never be prefilled or echoed');
+    store.closeModal();
+  } finally {
+    dom.restore();
+  }
+});
+
+test('FerroOS 6.2.3 Overview IPv6 PD prefix skips link-local fe80:: on PPPoE wan and reads global wan6 prefix + modal', async () => {
+  const wanIfaces = {
+    interfaces: [
+      {
+        name: 'wan',
+        zone: 'wan',
+        proto: 'pppoe',
+        up: true,
+        uptime: 12345,
+        ipaddr: '116.228.142.87',
+        ipv6addr: 'fe80::e124:ac91:ff6a:f7c6/128',
+        ipv6_prefixes: [],
+      },
+      {
+        name: 'wan6',
+        zone: 'wan',
+        proto: 'dhcpv6',
+        up: true,
+        ipv6addr: '240e:304:4b02:8fac::1/64',
+        ipv6_prefixes: ['240e:304:4bf6:3200::/56'],
+      },
+    ],
+  };
+
+  // Unit check: never let fe80:: on wan shadow global wan6 PD prefix & global address
+  const snap = pickPrimaryWanSnapshot(wanIfaces, {});
+  assert.equal(snap.ipv4, '116.228.142.87');
+  assert.equal(snap.ipv6, '240e:304:4bf6:3200::/56');
+  assert.equal(snap.ipv6Prefix, '240e:304:4bf6:3200::/56');
+  assert.equal(snap.ipv6Addr, '240e:304:4b02:8fac::1/64');
+  assert.equal(snap.ipv6IsPrefix, true);
+
+  // End-to-end Overview DOM + Internet diagnostic modal check
+  const dom = installMiniDom();
+  const prevWin = globalThis.window;
+  globalThis.window = {
+    location: { hash: '#overview' },
+    addEventListener() {},
+    removeEventListener() {},
+  };
+  try {
+    const store = createStore({ route: { domain: 'overview', subRoute: 'overview' }, clients: [] });
+    const view = await renderOverviewView({
+      store,
+      api: {
+        isReplayMode: () => false,
+        get: async (url) => {
+          if (url === '/api/wan/interfaces') return wanIfaces;
+          if (url === '/api/overview') {
+            return {
+              board_id: 'g100s-17n3',
+              home: {
+                pon: { mode: 'xgpon', state: 'O5', rx_dbm: -17.85, tx_dbm: 2.3 },
+                wan: { up: true, proto: 'pppoe', ip: '116.228.142.87', rx_bps: 120000000, tx_bps: 25000000 },
+                npu: { flowtable_hw: 12, flowtable_total: 12, flowtable_hw_pct: 100, ct_total: 24, fullcone: true },
+              },
+            };
+          }
+          return {};
+        },
+        post: async () => ({ ok: true }),
+      },
+    }, 'overview');
+
+    // Wait for the 280ms staggered /api/wan/interfaces fetch to populate Broadband Live Strip
+    await new Promise((r) => setTimeout(r, 340));
+    const ovTxt = dom.collectText(view);
+    assert.ok(ovTxt.includes('240e:304:4bf6:3200::/56'), `expected global IPv6 PD prefix in Overview strip, got: ${ovTxt.slice(0, 400)}`);
+    assert.ok(!ovTxt.includes('fe80::e124'), 'must never display link-local fe80:: as WAN IPv6');
+
+    // Clicking Internet topology node opens diagnostic modal showing both global IPv6 addr & PD prefix
+    const inetBtn = dom.findAll(view, (n) => n.tagName === 'BUTTON' && String(n.className || '').includes('ov-topo-node') && dom.collectText(n).includes('互联网'))[0];
+    assert.ok(inetBtn, 'expected Internet topology node button');
+    await inetBtn.click();
+    const modal = store.getState().modal;
+    assert.equal(modal.open, true);
+    const modalTxt = dom.collectText(modal.content);
+    assert.ok(modalTxt.includes('240e:304:4b02:8fac::1/64'), `modal must display global IPv6 addr: ${modalTxt}`);
+    assert.ok(modalTxt.includes('240e:304:4bf6:3200::/56'), `modal must display IPv6 PD prefix: ${modalTxt}`);
+    store.closeModal();
+    view._cleanup?.();
+  } finally {
+    if (prevWin === undefined) delete globalThis.window;
+    else globalThis.window = prevWin;
+    dom.restore();
+  }
+});
+
+test('v6.2.4 reset-triggered onboarding wizard & regdb-bounded Wi-Fi channel/txpower guards', async () => {
+  const flush = () => new Promise((r) => setTimeout(r, 0));
+  const { maxTxpowerDbm, validateDbmValue } = await import('../../package/zte/ferro-web/src/views/wireless/wifi-smart.js');
+  const { renderRadiosTab } = await import('../../package/zte/ferro-web/src/views/wireless/radios.js');
+
+  // 1. Hardware + regulatory TX power caps reject 30 dBm everywhere
+  assert.equal(maxTxpowerDbm('2g', 'CN', 6, 'EHT20'), 20);
+  assert.equal(maxTxpowerDbm('5g', 'CN', 36, 'EHT80'), 23);
+  assert.equal(maxTxpowerDbm('5g', 'CN', 36, 'EHT160'), 20);
+  assert.equal(maxTxpowerDbm('5g', 'CN', 149, 'EHT80'), 28);
+  assert.equal(maxTxpowerDbm('5g', 'DE', 149, 'EHT80'), 14);
+  assert.equal(maxTxpowerDbm('2g', 'PA', 6, 'EHT20'), 26);
+  assert.equal(maxTxpowerDbm('5g', 'PA', 44, 'EHT160'), 28);
+  assert.equal(validateDbmValue('30').ok, false, 'default validator must reject 30 dBm');
+  assert.equal(validateDbmValue('21', 20).ok, false, 'CN 2.4G cap must reject 21 dBm');
+  assert.equal(validateDbmValue('20', 20).ok, true);
+
+  const dom = installMiniDom();
+  const prevWin = globalThis.window;
+  const prevLs = globalThis.localStorage;
+  const lsMap = new Map([['ferro_setup_done', '1']]);
+  globalThis.localStorage = {
+    getItem: (k) => (lsMap.has(k) ? lsMap.get(k) : null),
+    setItem: (k, v) => lsMap.set(k, String(v)),
+    removeItem: (k) => lsMap.delete(k),
+  };
+  const winEt = new EventTarget();
+  globalThis.window = {
+    innerWidth: 1280,
+    location: { hash: '#overview', hostname: '192.168.10.1' },
+    addEventListener: winEt.addEventListener.bind(winEt),
+    removeEventListener: winEt.removeEventListener.bind(winEt),
+    dispatchEvent: winEt.dispatchEvent.bind(winEt),
+  };
+  try {
+    // 2. radios.js auto-corrects 5G CH149 -> CH36 when switching 80->160 MHz, excludes AU 120-128 & PA 144, and caps txpower slider
+    const rStore = createStore();
+    const rView = await renderRadiosTab({
+      store: rStore,
+      api: {
+        isReplayMode: () => false,
+        get: async (url) => {
+          if (url === '/api/wireless/radios') {
+            return {
+              wifi_mlo_supported: true,
+              wifi7_live: { mlo: { supported: true, managed: false, configured: false, active: false, can_enable: true } },
+              mru_live: { supported: true, configured: false },
+              radios: [
+                { name: 'radio0', band: '2g', disabled: false, ap_enabled: true, channel: '6', active_channel: 6, htmode: 'EHT20', txpower: 'auto', country: 'CN' },
+                { name: 'radio1', band: '5g', disabled: false, ap_enabled: true, channel: '149', active_channel: 149, htmode: 'EHT80', txpower: '28', country: 'CN' },
+              ],
+            };
+          }
+          if (url === '/api/wireless/ssids') {
+            return {
+              ssids: [
+                { name: 'default_radio0', uci_section: 'default_radio0', device: 'radio0', band: '2g', ssid: 'FerroOS', encryption: 'sae-mixed', has_key: true, disabled: false },
+                { name: 'default_radio1', uci_section: 'default_radio1', device: 'radio1', band: '5g', ssid: 'FerroOS', encryption: 'sae-mixed', has_key: true, disabled: false },
+              ],
+            };
+          }
+          return { enabled: true, ieee80211r: false };
+        },
+        post: async () => ({ ok: true }),
+      },
+    });
+    const card5g = dom.findAll(rView, (n) => n.getAttribute?.('data-key') === 'band-5g')[0];
+    const selects5 = dom.findAll(card5g, (n) => n.tagName === 'SELECT');
+    const ctry5 = selects5.find((s) => s.options.some((o) => o.value === 'PA'));
+    const ch5 = selects5.find((s) => s.options.some((o) => o.value === '149'));
+    const ht5 = selects5.find((s) => s.options.some((o) => o.value === 'EHT160'));
+    assert.ok(ctry5 && ch5 && ht5, '5G country (with PA), channel, and htmode selects must exist');
+    assert.equal(ch5.value, '149');
+
+    // Switch 80MHz -> 160MHz on CN: must auto-switch CH149 -> CH36 (never leave zombie invalid CH149)
+    ht5.value = 'EHT160';
+    await ht5.dispatch('change');
+    assert.equal(ch5.value, '36', 'switching CN CH149 to EHT160 must auto-correct channel to 36');
+    assert.equal(ch5.options.some((o) => o.value === '149'), false, 'CH149 must not remain in 160MHz select options');
+
+    // Switch country to AU @ EHT80: 120/124/128 must be excluded
+    ht5.value = 'EHT80';
+    await ht5.dispatch('change');
+    ctry5.value = 'AU';
+    await ctry5.dispatch('change');
+    for (const badCh of ['120', '124', '128', '116']) {
+      assert.equal(ch5.options.some((o) => o.value === badCh), false, `AU EHT80 must exclude ch ${badCh}`);
+    }
+
+    // Switch country to PA @ EHT80: 144 and 132/136/140 must be excluded
+    ctry5.value = 'PA';
+    await ctry5.dispatch('change');
+    for (const badCh of ['132', '136', '140', '144']) {
+      assert.equal(ch5.options.some((o) => o.value === badCh), false, `PA EHT80 must exclude ch ${badCh}`);
+    }
+    rView._cleanup?.();
+
+    // 3. app-shell auto-redirects to system/setup when backend setup_completed=false (even with stale localStorage),
+    //    suppresses interrupting standalone password modal, and clears pill on ferro:setup-done
+    const navCalls = [];
+    const shellStore = createStore({
+      route: { domain: 'overview', subRoute: 'overview' },
+      auth: { checked: true, authenticated: true, username: 'root', csrfToken: 'tok', passwordEmpty: true, error: '' },
+    });
+    shellStore.bindHooks({
+      navigate: (target) => {
+        navCalls.push(target);
+        const [d, s] = String(target).split('/');
+        shellStore.setState({ route: { domain: d, subRoute: s || d } });
+      },
+    });
+    const rootEl = document.createElement('div');
+    const shell = mountAppShell({
+      rootEl,
+      store: shellStore,
+      api: {
+        isReplayMode: () => false,
+        authStatus: async () => ({ authenticated: true, password_empty: true }),
+        get: async (url) => {
+          if (url === '/api/system/setup/audit') return { setup_completed: false, score: 60, checks: [], current: {} };
+          if (url === '/api/system/ota') return { update_available: false };
+          return {};
+        },
+        post: async () => ({ ok: true }),
+      },
+    });
+    await flush();
+    await flush();
+    assert.ok(navCalls.includes('system/setup'), `setup_completed=false must auto-navigate to system/setup: ${JSON.stringify(navCalls)}`);
+    assert.equal(lsMap.has('ferro_setup_done'), false, 'stale ferro_setup_done in localStorage must be cleared on reset');
+    assert.equal(shellStore.getState().modal.open, false, 'must NOT open interrupting standalone password modal during onboarding');
+    winEt.dispatchEvent(new Event('ferro:setup-done'));
+    shell.destroy();
+
+    // 4. setup.js embeds admin password sync when passwordEmpty=true and never writes ferro_setup_done to localStorage
+    const pwCalls = [];
+    const setupPosts = [];
+    const wizStore = createStore({
+      auth: { checked: true, authenticated: true, username: 'root', passwordEmpty: true },
+    });
+    const wizView = await renderSetupWizardView({
+      store: wizStore,
+      api: {
+        isReplayMode: () => false,
+        setPassword: async (np, cp) => { pwCalls.push({ np, cp }); return { ok: true }; },
+        get: async (url) => (url.includes('audit')
+          ? {
+              setup_completed: false, score: 75, issue_count: 1, optimal_count: 2,
+              checks: [{ id: 'wifi', title: 'Wi-Fi 7', status: 'warn', current: 'auto', recommended: '36', auto_fixable: true }],
+              current: { wifi_ssid: 'FerroOS', wifi7_live: { mlo: { managed: true, configured: true, active: true, can_disable: true } } },
+            }
+          : { targets: [] }),
+        post: async (url, body) => {
+          setupPosts.push({ url, body });
+          return { ok: true, applied_live: true, setup_completed: true, applied_count: 2, skipped_count: 0, failed_count: 0, steps: [] };
+        },
+      },
+    });
+    await dom.findAll(wizView, (n) => n.tagName === 'BUTTON' && n.dataset?.step === '2')[0].click();
+    const wifiPwIn = dom.findAll(wizView, (n) => n.tagName === 'INPUT' && n.attrs?.id === 'setup-wifi_password')[0];
+    assert.ok(wifiPwIn, 'Step 2 must directly show Wi-Fi password input');
+    wifiPwIn.value = 'MyNewPass888';
+    await wifiPwIn.dispatch('input');
+    await dom.findAll(wizView, (n) => n.tagName === 'BUTTON' && n.dataset?.step === '3')[0].click();
+    await dom.findAll(wizView, (n) => n.tagName === 'BUTTON' && (dom.collectText(n).includes('应用当前配置') || dom.collectText(n).includes('应用推荐配置')))[0].click();
+    await dom.findAll(wizStore.getState().modal.footer, (n) => n.tagName === 'BUTTON' && dom.collectText(n).includes('确认应用'))[0].click();
+    await flush();
+    await flush();
+    assert.equal(pwCalls.length, 1, 'setup apply must sync admin password when same-as-wifi checked');
+    assert.equal(pwCalls[0].np, 'MyNewPass888');
+    assert.equal(wizStore.getState().auth.passwordEmpty, false);
+    assert.equal(setupPosts[0].body.wifi_password, 'MyNewPass888');
+    assert.equal(lsMap.has('ferro_setup_done'), false, 'setup.js must NOT write ferro_setup_done to localStorage');
+  } finally {
+    if (prevWin === undefined) delete globalThis.window;
+    else globalThis.window = prevWin;
+    if (prevLs === undefined) delete globalThis.localStorage;
+    else globalThis.localStorage = prevLs;
+    dom.restore();
+  }
 });

@@ -35,7 +35,8 @@ pub use metadata::{
     PolicyMetadataContract, SqmCtMarkDecoded, VpnExemptionRule, CT_MARK_FULL_MASK,
     META_FT_DENY_OFFLOAD, META_FT_FULLCONE_984_CANDIDATE, META_FT_STICKY_PINNED,
     META_MASK_FLOWTABLE_GATE, META_MASK_MULTIWAN, META_MASK_POLICY_GEN, META_MASK_PROXY_BYPASS,
-    META_MASK_VPN_EXEMPT, META_VPN_CONTROL_PLANE, META_VPN_IPSEC_XFRM, META_VPN_IPV6_NAT66_XFRM,
+    META_MASK_VPN_EXEMPT, META_PROXY_DIRECT, META_PROXY_NPU_VPS, META_PROXY_TUN_BYPASS,
+    META_VPN_CONTROL_PLANE, META_VPN_IPSEC_XFRM, META_VPN_IPV6_NAT66_XFRM,
     META_VPN_WIREGUARD, SQM_CT_L7_APP_DROP, SQM_CT_PREFIX, SQM_CT_PREFIX_MASK,
 };
 pub use parser::{parse_nft_table_list, FlowtableStatus, LiveQuarantineItem, LiveTableStatus};
@@ -979,12 +980,32 @@ dmz_host = "192.168.1.188"
             AdmissionReason::WireGuardCpuPath
         );
         let tun_flow = FlowCandidate {
-            meta_mark: 0x0000_0100,
+            meta_mark: META_PROXY_TUN_BYPASS,
             ..Default::default()
         };
         assert_eq!(
             policy.evaluate(&tun_flow).reason,
             AdmissionReason::TunProxyBypass
+        );
+        // NPU-VPS hardware tunnel (`0x0300` via `npu0`) and DIRECT bypass (`0x0200`) MUST admit to NPU HW offload!
+        let npu_vps_flow = FlowCandidate {
+            family: FlowFamily::Ipv4,
+            proto: FlowProto::Tcp,
+            iif: "lan1".into(),
+            oif: "npu0".into(),
+            meta_mark: META_PROXY_NPU_VPS,
+            ..Default::default()
+        };
+        let d_npu = policy.evaluate(&npu_vps_flow);
+        assert_eq!(d_npu.action, AdmissionAction::AdmitFlowtableHw);
+        assert!(d_npu.hw_offload_eligible);
+        let direct_flow = FlowCandidate {
+            meta_mark: META_PROXY_DIRECT,
+            ..Default::default()
+        };
+        assert_eq!(
+            policy.evaluate(&direct_flow).action,
+            AdmissionAction::AdmitFlowtableHw
         );
 
         // 4. Rate-limiting: HW 32-slot MAC meter -> Admit HW; Software rate limit / deny bit -> Bypass

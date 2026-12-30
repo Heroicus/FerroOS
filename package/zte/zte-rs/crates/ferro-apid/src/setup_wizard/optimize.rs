@@ -321,10 +321,34 @@ pub fn handle_setup_optimize(
         return HttpResponse::error_json(
             400,
             "VALIDATION_ERROR",
-            "wan_action 仅支持 keep、pppoe 或 dhcp",
+            "wan_action 仅支持 keep、pppoe、dhcp 或 eth_router",
             req_id,
         );
     };
+
+    let eth_wan_port = extract_json_string(body, "eth_wan_port")
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "lan1".to_string());
+    let disable_pon_req = extract_bool_flex(body, "disable_pon").unwrap_or(true);
+    if wan_action == WanAction::EthRouter {
+        let allowed_ports: &[&str] = if !board.lan_ifnames.is_empty() {
+            board.lan_ifnames
+        } else {
+            &crate::wan_mode::ALLOWED_BRIDGE_PORTS
+        };
+        if !allowed_ports.contains(&eth_wan_port.as_str()) {
+            return HttpResponse::error_json(
+                400,
+                "VALIDATION_ERROR",
+                &format!(
+                    "eth_wan_port 无效（仅支持 {}）",
+                    allowed_ports.join(", ")
+                ),
+                req_id,
+            );
+        }
+    }
 
     let dns_preset_str =
         extract_json_string(body, "dns_preset").unwrap_or_else(|| "keep".to_string());
@@ -568,6 +592,153 @@ pub fn handle_setup_optimize(
                     title: "宽带上网设置",
                     status: "applied",
                     detail: "已切换为自动获取 IP (DHCP) 模式".to_string(),
+                });
+            } else {
+                steps.push(OptimizeStep {
+                    id: "wan",
+                    title: "宽带上网设置",
+                    status: "failed",
+                    detail: err_msg,
+                });
+            }
+        }
+        WanAction::EthRouter => {
+            let mut ok = true;
+            let mut err_msg = String::new();
+            let mut pon_turned_off = false;
+            if live {
+                let res = (|| -> Result<(), String> {
+                    let _net_guard = crate::wan_mode::lock_network_write(None)?;
+                    let mut net_pkg = ferro_common::uci::UciPackage::load(Path::new("/"), "network")
+                        .map_err(|e| format!("读取 /etc/config/network 失败: {e}"))?;
+
+                    // Save previous PON WAN device/proto so Uplink Wizard can 1-click restore PON mode.
+                    let prev_dev = net_pkg
+                        .section_by_name("wan")
+                        .and_then(|s| s.get("device").or_else(|| s.get("ifname")))
+                        .unwrap_or("")
+                        .trim()
+                        .to_string();
+                    let prev_proto = net_pkg
+                        .section_by_name("wan")
+                        .and_then(|s| s.get("proto"))
+                        .unwrap_or("")
+                        .trim()
+                        .to_string();
+                    let prev_is_pon = prev_dev == "pon"
+                        || prev_dev == "pon0"
+                        || prev_dev.starts_with("pon.")
+                        || prev_dev.starts_with("pon0.");
+                    if prev_is_pon {
+                        if let Ok(mut meta_pkg) =
+                            ferro_common::uci::UciPackage::load_or_empty(Path::new("/"), "ferro_uplink")
+                        {
+                            meta_pkg.ensure_named_section("uplink", "main");
+                            meta_pkg.set("main", "saved_pon_device", &prev_dev);
+                            if !prev_proto.is_empty() && prev_proto != "none" {
+                                meta_pkg.set("main", "saved_pon_proto", &prev_proto);
+                            }
+                            let _ = meta_pkg.save_if_dirty();
+                        }
+                    }
+
+                    // Detach selected Ethernet WAN port from br-lan while refusing to empty br-lan.
+                    let br_lan_ref = net_pkg
+                        .sections_of_type("device")
+                        .into_iter()
+                        .enumerate()
+                        .find(|(_, s)| s.get("name") == Some("br-lan"))
+                        .map(|(idx, s)| {
+                            s.name()
+                                .filter(|n| !n.is_empty())
+                                .map(str::to_string)
+                                .unwrap_or_else(|| format!("@device[{idx}]"))
+                        });
+                    if let Some(ref bref) = br_lan_ref {
+                        let mut ports: Vec<String> = net_pkg
+                            .section_by_name(bref)
+                            .map(|s| {
+                                let mut out: Vec<String> =
+                                    s.get_list("ports").into_iter().map(str::to_string).collect();
+                                if out.is_empty() {
+                                    if let Some(raw) = s.get("ports") {
+                                        for tok in raw.split_ascii_whitespace() {
+                                            if !tok.is_empty() {
+                                                out.push(tok.to_string());
+                                            }
+                                        }
+                                    }
+                                }
+                                out
+                            })
+                            .unwrap_or_default();
+                        ports.retain(|p| p != &eth_wan_port);
+                        if ports.is_empty() {
+                            return Err("无法移出最后一个局域网口，以免管理后台失联".to_string());
+                        }
+                        let refs: Vec<&str> = ports.iter().map(String::as_str).collect();
+                        net_pkg.set_list(bref, "ports", &refs);
+                    }
+
+                    net_pkg.ensure_named_section("interface", "wan");
+                    net_pkg.set("wan", "device", &eth_wan_port);
+                    net_pkg.set("wan", "proto", "dhcp");
+                    net_pkg.set("wan", "auto", "1");
+                    net_pkg.set("wan", "metric", "10");
+                    net_pkg.delete_option("wan", "disabled");
+                    net_pkg.delete_option("wan", "username");
+                    net_pkg.delete_option("wan", "password");
+                    net_pkg
+                        .save_if_dirty()
+                        .map_err(|e| format!("保存 /etc/config/network 失败: {e}"))?;
+
+                    if disable_pon_req && Path::new("/etc/config/pon").exists() {
+                        if let Ok(mut pon_pkg) = ferro_common::uci::UciPackage::load(Path::new("/"), "pon") {
+                            pon_pkg.ensure_named_section("pon", "main");
+                            pon_pkg.set("main", "enabled", "0");
+                            if pon_pkg.save_if_dirty().is_ok() {
+                                pon_turned_off = true;
+                                if Path::new("/etc/init.d/zte-pond").exists() {
+                                    let _ = std::process::Command::new("/etc/init.d/zte-pond")
+                                        .arg("stop")
+                                        .env_remove("LD_PRELOAD")
+                                        .stdin(std::process::Stdio::null())
+                                        .stdout(std::process::Stdio::null())
+                                        .stderr(std::process::Stdio::null())
+                                        .status();
+                                }
+                            }
+                        }
+                    }
+                    Ok(())
+                })();
+                if let Err(e) = res {
+                    ok = false;
+                    err_msg = e;
+                } else {
+                    need_network_reload = true;
+                }
+            } else if disable_pon_req {
+                pon_turned_off = true;
+            }
+            if ok {
+                projected.has_network_uci = true;
+                projected.wan_proto = "dhcp".to_string();
+                projected.wan_device = eth_wan_port.clone();
+                projected.wan_username.clear();
+                if pon_turned_off {
+                    projected.pon_disabled = true;
+                }
+                let detail = format!(
+                    "已一键切换为电口纯路由模式：{} 已移出局域网桥并设为 DHCP 外网口{}",
+                    eth_wan_port.to_ascii_uppercase(),
+                    if pon_turned_off { "，内置光口已关闭省电降温" } else { "" }
+                );
+                steps.push(OptimizeStep {
+                    id: "wan",
+                    title: "宽带上网设置",
+                    status: "applied",
+                    detail,
                 });
             } else {
                 steps.push(OptimizeStep {

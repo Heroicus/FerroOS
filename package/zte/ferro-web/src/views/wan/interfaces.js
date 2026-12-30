@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: GPL-2.0-only
-// FerroOS 6.1.5 Dual-stack network interfaces and device ports
+// FerroOS 6.2.0 Dual-stack network interfaces and device ports
 
 import { readout } from '../../lib/readout.js';
 import { createCircuitPanel } from '../../lib/workbench.js';
 import {
-  h, createAutoRefresh, isUserBusyIn, preserveUiState, fmtBytes, fmtDuration, renderAlert, renderBadge, renderButton, renderCard,
+  h, patchChildren, createAutoRefresh, isUserBusyIn, preserveUiState, fmtBytes, fmtDuration, renderAlert, renderBadge, renderButton, renderCard,
   renderDataTable, renderField, renderPasswordToggle, renderSelect, renderStatTile, renderSwitchRow,
 } from '../../lib/ui-kit.js';
 import { normalizeTxPayload, isTxPending } from '../../lib/api.js';
@@ -12,8 +12,9 @@ import {
   ALL_SFP_MODES, IPV4_RE, SFP_CORE_MODES, SFP_EXPERT_MODES, WAN_WRITE_TIMEOUT_MS,
   clearEl, fmtIpv4, inRange, isDialWanLine, mkActionFoot, mkChoice, mkHead, mkIn,
   normMac, openConfirmModal, openDialLogModal, parseErrors, parseList,
-  renderErrorBox, validUnicastMac,
+  renderErrorBox, resolveRouteTab, validUnicastMac,
 } from './common.js';
+import { createPortVlanCard } from './port-vlan.js';
 
 const SUB_TABS = [['interfaces', '逻辑接口'], ['devices', '设备与端口']];
 const PROTOS = [['static', '静态地址'], ['dhcp', 'DHCP 客户端'], ['pppoe', 'PPPoE 拨号'], ['dhcpv6', 'DHCPv6 客户端'], ['none', '不配置协议']];
@@ -45,7 +46,7 @@ const asStrArr = (v) => (Array.isArray(v) ? v.map((x) => String(x || '').trim())
 
 const fmtPort = (p) => (/^(phy\d+-ap\d+|wlan\d+)/i.test(String(p || '')) ? 'Wi-Fi' : String(p || ''));
 const mkSel = (o, v, d, fn) => renderSelect(o, v, { disabled: d, onChange: (e) => fn(e.target.value) });
-const mkSw = (t, s, c, fn, d = false) => { const cb = h('input', { type: 'checkbox', checked: Boolean(c), disabled: d, onChange: () => fn(Boolean(cb.checked)) }); return renderSwitchRow(t, s, cb); };
+const mkSw = (t, s, c, fn, d = false) => { const cb = h('input', { type: 'checkbox', class: 'apple-switch', checked: Boolean(c), disabled: d, onChange: () => fn(Boolean(cb.checked)) }); return renderSwitchRow(t, s, cb); };
 const mkBindIn = (v, ph, d, fn, ex = {}) => { const el = mkIn(v, ph, d, { onInput: () => fn(el.value), ...ex }); return el; };
 
 function zoneMeta(z) {
@@ -607,7 +608,7 @@ function openDeviceModal(ctx, { mode = 'edit', dev = null, allDevs = [], onReloa
         cands.length
           ? h('div', { class: 'wan-port-check-grid' },
             ...cands.map((p) => {
-              const cb = h('input', { type: 'checkbox', checked: selP.has(p), disabled: dis, onChange: () => { if (cb.checked) selP.add(p); else selP.delete(p); checkSafe(); } });
+              const cb = h('input', { type: 'checkbox', class: 'apple-switch', checked: selP.has(p), disabled: dis, onChange: () => { if (cb.checked) selP.add(p); else selP.delete(p); checkSafe(); } });
               return h('label', { class: 'soft-panel row wan-port-check' }, cb, h('span', { class: 'mono t-body' }, p));
             }))
           : h('div', { class: 'empty-box' }, '未检测到可用物理网卡，可在下方手动补充或启用空网桥。')
@@ -843,8 +844,8 @@ function renderIfaceRow(ctx, iface, data, devs, devMap, onReload, legacyV6) {
 
   let busy = false, rowEl = null;
   const pAct = isPpp ? 'redial' : 'restart', tAct = up && !off ? 'stop' : 'start';
-  const pBtn = renderButton(isPpp ? '重拨' : '重启', '', () => run(pAct), { disabled: dis });
-  const tBtn = renderButton(tAct === 'stop' ? '停止' : '启动', '', () => {
+  const pBtn = renderButton(isPpp ? '重拨' : '重启', 'btn-sm', () => run(pAct), { disabled: dis });
+  const tBtn = renderButton(tAct === 'stop' ? '停止' : '启动', 'btn-sm', () => {
     if (tAct === 'stop' && core) {
       openConfirmModal(ctx, { title: `停止核心接口 · ${iface.name.toUpperCase()}`, summary: iface.name === 'lan' ? '停止局域网接口将导致管理连接立即中断' : '停止主宽带接口将中断外网访问', confirmLabel: '确认停止', danger: true, onConfirm: () => run('stop') });
     } else run(tAct);
@@ -895,15 +896,15 @@ function renderIfaceRow(ctx, iface, data, devs, devMap, onReload, legacyV6) {
   const traffic = iface.rx_bytes == null && iface.tx_bytes == null ? '--' : `↓${fmtBytes(iface.rx_bytes)} / ↑${fmtBytes(iface.tx_bytes)}`;
   const ops = iface.v6Only ? renderBadge('muted', '仅 IPv6 状态')
     : legacyV6 ? (managedIface ? renderBadge('muted', '受托管') : line ? h('span', { class: 'hint' }, '由宽带线路管理')
-      : renderButton('编辑', 'btn-primary', () => openEditModal(ctx, iface, data, devs, onReload), { disabled: dis }))
+      : renderButton('编辑', 'btn-sm btn-primary', () => openEditModal(ctx, iface, data, devs, onReload), { disabled: dis }))
     : h('div', { class: 'row', style: { justifyContent: 'flex-end', gap: '6px', flexWrap: 'wrap' } },
-    iface.name === 'lan' ? renderButton('局域网设置 →', '', () => ctx.store.navigate('services/lan')) : null,
+    iface.name === 'lan' ? renderButton('局域网设置 →', 'btn-sm', () => ctx.store.navigate('services/lan')) : null,
     !isCritical && !line ? pBtn : null,
     managedIface ? renderBadge('muted', '受托管') : !line && !(protectedIface && tAct === 'stop') ? tBtn : null,
-    isPpp && !line ? renderButton('拨号日志', '', () => openDialLogModal(ctx, iface.name)) : null,
-    !managedIface ? renderButton('编辑', 'btn-primary', () => openEditModal(ctx, iface, data, devs, onReload),
+    isPpp && !line ? renderButton('拨号日志', 'btn-sm', () => openDialLogModal(ctx, iface.name)) : null,
+    !managedIface ? renderButton('编辑', 'btn-sm btn-primary', () => openEditModal(ctx, iface, data, devs, onReload),
       { disabled: dis, title: line ? '高级配置：MTU、DNS、协议扩展与防火墙' : null }) : null,
-    !line && !managedIface && !core && !protectedIface ? renderButton('删除', 'btn-danger', () => openConfirmModal(ctx, {
+    !line && !managedIface && !core && !protectedIface ? renderButton('删除', 'btn-sm btn-danger', () => openConfirmModal(ctx, {
       title: `删除接口 · ${iface.name.toUpperCase()}`, summary: `确认删除「${iface.name.toUpperCase()}」？`, detail: '删除后将重载网络服务。', confirmLabel: '确认删除', danger: true,
       onConfirm: async () => { try { await ctx.api.post('/api/wan/interfaces', { action: 'delete', name: iface.name }, { timeoutMs: WAN_WRITE_TIMEOUT_MS }); ctx.store.toast(`已删除 ${iface.name.toUpperCase()}`, 'ok'); await onReload(); } catch (e) { ctx.store.toast(`删除失败：${e?.message || e}`, 'danger'); } },
     }), { disabled: dis }) : null);
@@ -1059,9 +1060,9 @@ function renderDevicesTab(ctx, data, devs, wm, onReload) {
             return h('span', { class: 'badge badge-muted', title: reason || '受系统业务托管，无需手动修改' }, '受托管');
           }
           return h('div', { class: 'row', style: { justifyContent: 'flex-end', gap: '6px', flexWrap: 'wrap' } },
-            renderButton('编辑', 'btn-primary', () => openDeviceModal(ctx, { mode: 'edit', dev: d, allDevs: devs, onReload }), { disabled: dis }),
+            renderButton('编辑', 'btn-sm btn-primary', () => openDeviceModal(ctx, { mode: 'edit', dev: d, allDevs: devs, onReload }), { disabled: dis }),
             d.can_delete
-              ? renderButton('删除', 'btn-danger', () => openDeleteDeviceModal(ctx, d, onReload), { disabled: dis })
+              ? renderButton('删除', 'btn-sm btn-danger', () => openDeleteDeviceModal(ctx, d, onReload), { disabled: dis })
               : (d.protected || reason ? h('span', { class: 'badge badge-muted', title: reason || '系统保护设备，不可删除' }, d.protected ? '保护' : '禁删') : null));
         },
       },
@@ -1132,7 +1133,7 @@ export async function renderInterfacesTab(ctx, subRoute = '') {
   let frame;
   const content = circuits ? h('div', { class: 'stack' }) : wrap;
   if (circuits) { wrap.appendChild(circuits.el); wrap.appendChild(content); }
-  let tab = subRoute === 'devices' ? 'devices' : 'interfaces';
+  let tab = resolveRouteTab(ctx, ['interfaces', 'devices'], subRoute === 'devices' || subRoute === 'port-vlan' ? 'devices' : 'interfaces');
   let data = null, wm = null, v6 = null, v6Err = null;
   const tunnels = readout(ctx, '隧道接口与承载关系', async () => {
     const data = await ctx.api.get('/api/wan/tunnels');
@@ -1147,6 +1148,8 @@ export async function renderInterfacesTab(ctx, subRoute = '') {
 
   // Keep form and disclosure nodes mounted while status snapshots change.
   const logical = h('div', { class: 'stack' }), devices = h('div', { class: 'stack' });
+  const portVlan = createPortVlanCard(ctx, () => load());
+  const devicesPane = h('div', { class: 'stack' }, devices, portVlan.el);
   const globalsHost = h('div'), access = h('div'), warning = h('div'), count = renderBadge('muted', '—');
   const main = h('div', { class: 'stack' }, logical, access, tunnels, globalsHost);
   let globals = null, globalKey = '', generation = 0, liveRevision = 0, sfpDraft = '';
@@ -1163,7 +1166,7 @@ export async function renderInterfacesTab(ctx, subRoute = '') {
     h('div', { class: 'sym-subtabs subtabs', role: 'tablist' }, ...btns),
     h('div', { class: 'row', style: { gap: '8px' } }, dis ? renderBadge('info', '只读回放') : null, count));
   const pane = h('div');
-  const place = (host, node) => { clearEl(host); host.appendChild(node); };
+  const place = (host, node) => { patchChildren(host, node ? [node] : []); };
   content.appendChild(warning);
   content.appendChild(tabs);
   content.appendChild(pane);
@@ -1177,10 +1180,11 @@ export async function renderInterfacesTab(ctx, subRoute = '') {
       btns[i].setAttribute('aria-selected', String(tab === id));
     });
     if (!data) return;
-    const current = tab === 'interfaces' ? main : devices;
-    if (pane.firstChild !== current) place(pane, current);
+    const current = tab === 'interfaces' ? main : devicesPane;
+    if (pane.firstChild !== current) { clearEl(pane); pane.appendChild(current); }
     if (tab === 'devices') {
-      place(devices, renderDevicesTab(ctx, data, devs, wm, () => load()));
+      place(devices, renderDevicesTab(ctx, data, devs, wm, () => { load(); portVlan.refresh(); }));
+      portVlan.ensureLoaded();
       const select = devices.querySelector?.('.sfp-select');
       if (select && sfpDraft && Array.from(select.options).some(o => o.value === sfpDraft)) {
         if (select.value === sfpDraft) sfpDraft = '';
@@ -1194,7 +1198,8 @@ export async function renderInterfacesTab(ctx, subRoute = '') {
     if (!globals || (!globals.hasDraft() && key !== globalKey)) {
       globalKey = key;
       globals = renderNetworkGlobals(ctx, data, () => load());
-      place(globalsHost, globals);
+      clearEl(globalsHost);
+      globalsHost.appendChild(globals);
     }
   }
 
@@ -1230,7 +1235,7 @@ export async function renderInterfacesTab(ctx, subRoute = '') {
       v6Err = vR.status === 'rejected' ? vR.reason || '服务状态未上报' : null;
     }
     warning.hidden = true;
-    clearEl(warning);
+    patchChildren(warning, []);
     circuits?.update({ interfaces: data });
     devs = normalizeDevices(data);
     devMap = new Map(devs.map(d => [d.name, d]));
@@ -1241,9 +1246,11 @@ export async function renderInterfacesTab(ctx, subRoute = '') {
 
   const onTxReverted = () => {
     if (wrap.isConnected === false) { wrap._cleanup?.(); return; }
+    portVlan.onTxReverted();
     if (isUserBusyIn(wrap, ctx)) return;
     load();
   };
+  wrap._sseBusy = () => tab === 'devices' && portVlan.hasDraft();
   if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
     window.addEventListener('ferro:tx-reverted', onTxReverted);
   }
@@ -1251,6 +1258,7 @@ export async function renderInterfacesTab(ctx, subRoute = '') {
     generation++;
     if (frame != null) cancelAnimationFrame(frame);
     circuits?.stop();
+    portVlan.destroy();
     if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
       window.removeEventListener('ferro:tx-reverted', onTxReverted);
     }

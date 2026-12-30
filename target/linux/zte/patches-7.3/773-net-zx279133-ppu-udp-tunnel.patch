@@ -1,0 +1,1391 @@
+From: Antigravity <noreply@zte-zx279133.local>
+Subject: [PATCH] net: zx279133: add single-pass PPU FOU/GUE UDP-over-IPv4 hardware tunnel offload
+
+Implement 0%-CPU hardware-accelerated NAT/CGNAT-friendly UDP-encapsulated IPv4
+tunnel forwarding (FOU 28B and GUE 32B) in ZX279133 PPU microcode (Zone G
+PC 5748..5907, 160 words) with SDT 0x2a/0x29 SE ERAM templates, WANID
+r32[31:30]==3 / r32[29]=0/1 dispatch, single-cycle RFC 1624 IPv4 header csum,
+UDP csum=0 (RFC 6935/6936), WAN ingress inner-IPv4 parser (PC 638) with up to
+4 active peer entries in SDT 0x2a[16..19], full ZCAM-miss outer metadata and
+h5/h1 restore (PC 1551 -> PC 5891..5900), decap-only HW byte-stats parity
+(zx279133-shared-stats.h & zx279133-offload.c), in-place tunnel endpoint
+invalidation (ARPHRD_TUNNEL/ARPHRD_TUNNEL6), and full coexistence with PPPoE,
+WAN VLAN, inner SNAT/DNAT, D-07 SQM-NPU, 4in6, and D-16a/c Wi-Fi 7 MLO WOE.
+
+Signed-off-by: Antigravity <noreply@zte-zx279133.local>
+---
+--- a/include/linux/zte_nppt_offload.h
++++ b/include/linux/zte_nppt_offload.h
+@@ -40,10 +40,16 @@
+ #define ZX279133_WANID_PPPOE_POP	2
+ #define ZX279133_WANID_4IN6_ENCAP	1
+ #define ZX279133_WANID_4IN6_DECAP	2
++#define ZX279133_WANID_UDP_TUN_MODE	3
++#define ZX279133_WANID_UDP_TUN_ENCAP	1
++#define ZX279133_WANID_UDP_TUN_DECAP	2
++#define ZX279133_WANID_UDP_F_GUE	BIT(0)
++#define ZX279133_WANID_UDP_F_SPORT	BIT(1)
+ #define ZX279133_WANID_USER_SNAT	BIT(0)
+ #define ZX279133_WANID_USER_SNAT6	BIT(1)
+ #define ZX279133_WANID_USER_DNAT6	BIT(2)
+ #define ZX279133_WANID_USER_4IN6	BIT(3)
++#define ZX279133_WANID_USER_UDP_TUN	BIT(4)
+ #define ZTE_NPPT_WANID_COUNT	32
+ #define ZTE_NPPT_DDR_BYTES	0x01000000
+ 
+@@ -68,6 +74,8 @@
+ #define ZTE_NPPT_CAP_USB_OFFLOAD	BIT_ULL(14)
+ #define ZTE_NPPT_CAP_4BULK_DDR		BIT_ULL(15)
+ #define ZTE_NPPT_CAP_AGE_SWEEP		BIT_ULL(16)
++/* Zone G ZFP_UDP_TUN PPU single-pass FOU/GUE UDP-over-IPv4 encap/decap. */
++#define ZTE_NPPT_CAP_TUN_UDP		BIT_ULL(17)
+ 
+ enum zx279133_flow_port {
+ 	ZX279133_FLOW_PORT_NONE,
+@@ -86,10 +94,20 @@
+ 	u32 sipv6[4];
+ 	u32 dipv6[4];
+ 	u32 hl_words[2];
++	u32 tun_udp_sip;
++	u32 tun_udp_dip;
++	u32 tun_udp_hdr;
+ 	u16 mtu;
+ 	u16 sid;
++	u16 tun_udp_sport;
++	u16 tun_udp_dport;
+ 	u8 pppoe;
+ 	u8 tun_4in6;
++	u8 tun_udp;
++	u8 tun_udp_hlen;
++	u8 tun_udp_ttl;
++	u8 tun_udp_tos;
++	u8 tun_udp_flags;
+ 	u8 nat_users;
+ };
+ 
+--- a/drivers/net/ethernet/zte/zx279133.h
++++ b/drivers/net/ethernet/zte/zx279133.h
+@@ -90,7 +90,11 @@
+ #define ZFP_TNL_DISP_WORDS			8U
+ #define ZFP_TNL_RSS_DISP_PC			5724U
+ #define ZFP_TNL_RSS_DISP_WORDS			24U
+-#define ZFP_GOLDEN_RESERVE_PC			5748U
++#define ZFP_UDP_TUN_PC				5748U
++#define ZFP_UDP_TUN_WORDS			160U
++#define ZFP_UDP_TUN_PARSE_PC			5834U
++#define ZFP_UDP_TUN_MISS_PC			5891U
++#define ZFP_GOLDEN_RESERVE_PC			5908U
+ 
+ /* Zone E1 (8192..10799): Common >= 8192 zero-self-CBR extension modules */
+ #define ZFP_RSS0_PC				8192U
+@@ -1204,20 +1208,39 @@
+  * One WANID entry lent to flows that share a profile. The entry's own image
+  * is saved on first use and written back when the last flow returns it.
+  */
++#define ZX279133_UDP_TUN_MAX_PEERS		4U
++#define ZX279133_UDP_TUN_PEER_BASE_IDX		16U
++
++struct zx279133_udp_tun_peer {
++	u32 sip;
++	u32 hdr;
++	u16 sport;
++	u16 dport;
++	u8 hlen;
++	u8 flags;
++	unsigned int users;
++};
++
+ struct zx279133_wanid_slot {
+ 	struct zx279133_wanid_profile profile;
+ 	u32 saved[ZX279133_SMMU0_WORDS];
+ 	u32 saved_snat6[ZX279133_SMMU0_WORDS];
+ 	u32 saved_dnat6[ZX279133_SMMU0_WORDS];
+ 	u32 saved_hl[2];
++	u32 saved_udp_meta[ZX279133_SMMU0_WORDS];
++	u32 saved_udp_hdr[ZX279133_SMMU0_WORDS];
+ 	unsigned int users;
+ 	unsigned int snat_users;
+ 	unsigned int snat6_users;
+ 	unsigned int dnat6_users;
+ 	unsigned int tun4in6_users;
++	unsigned int tun_udp_users;
+ 	bool snat6_saved;
+ 	bool dnat6_saved;
+ 	bool hl_saved;
++	bool udp_meta_saved;
++	bool udp_hdr_saved;
++	bool udp_peer_held;
+ };
+ 
+ #define ZX279133_L2BR_MAX_HW_PORT	8
+@@ -1561,6 +1584,11 @@
+ 	bool rx_hash_esp_active;
+ 	bool zfp_tnl_4in6_active;
+ 	bool zfp_tnl_rss_active;
++	bool zfp_udp_tun_active;
++	u32 udp_tun_meta_base;
++	u32 udp_tun_hdr_base;
++	u32 udp_tun_peers_active;
++	struct zx279133_udp_tun_peer udp_tun_peers[ZX279133_UDP_TUN_MAX_PEERS];
+ 	bool zfp_mesh_loaded;
+ 	bool ppu_tun_ext_active;
+ 	bool ppu_tun_classify_active;
+--- a/drivers/net/ethernet/zte/zx279133-main.c
++++ b/drivers/net/ethernet/zte/zx279133-main.c
+@@ -2431,13 +2431,15 @@
+ 		return -ENODEV;
+ 
+ 	return sysfs_emit(buf,
+-			  "enabled=%u active=%u ipv6=%u zfp_esp_pc=%u..%u zfp_tnl_4in6=%u zfp_tnl_rss=%u ppu_pc=%u..%u rx_esp_hash_packets=%lld\n",
++			  "enabled=%u active=%u ipv6=%u zfp_esp_pc=%u..%u zfp_tnl_4in6=%u zfp_tnl_rss=%u zfp_udp_tun=%u udp_tun_peers=%u ppu_pc=%u..%u rx_esp_hash_packets=%lld\n",
+ 			  zx279133_np_esp_rss_enabled(),
+ 			  READ_ONCE(eth->rx_hash_esp_active),
+ 			  READ_ONCE(eth->rx_hash_ipv6_active),
+ 			  ZFP_ESP_PC, ZFP_ESP_PC + ZFP_ESP_WORDS - 1U,
+ 			  READ_ONCE(eth->zfp_tnl_4in6_active) ? 1U : 0U,
+ 			  READ_ONCE(eth->zfp_tnl_rss_active) ? 1U : 0U,
++			  READ_ONCE(eth->zfp_udp_tun_active) ? 1U : 0U,
++			  READ_ONCE(eth->udp_tun_peers_active),
+ 			  ZFP_ESP_PC, ZFP_ESP_PC + ZFP_ESP_WORDS - 1U,
+ 			  (long long)atomic64_read(&eth->rx_esp_hash_packets));
+ }
+--- a/drivers/net/ethernet/zte/zx279133-np.c
++++ b/drivers/net/ethernet/zte/zx279133-np.c
+@@ -10,6 +10,7 @@
+ #include <linux/if_arp.h>
+ #include <linux/if_vlan.h>
+ #include <linux/inetdevice.h>
++#include <linux/ip.h>
+ #if IS_ENABLED(CONFIG_IPV6)
+ #include <net/addrconf.h>
+ #endif
+@@ -1381,13 +1382,162 @@
+ #define ZX279133_DSLITE_HL_TCLASS	GENMASK(11, 4)
+ #define ZX279133_WANID_PPPOE_SID	GENMASK(31, 16)
+ #define ZX279133_WANID_4IN6_MODE	GENMASK(31, 30)
++#define ZX279133_WANID_UDP_TUN_DECAP_B	BIT(29)
+ #define ZX279133_WANID_VXLAN_MODE	GENMASK(25, 24)
+ #define ZX279133_WANID_PPPOE_MODE	GENMASK(27, 26)
+ #define ZX279133_WANID_NAT_MASK		(ZX279133_WANID_USER_SNAT | \
+ 					 ZX279133_WANID_USER_SNAT6 | \
+ 					 ZX279133_WANID_USER_DNAT6 | \
+-					 ZX279133_WANID_USER_4IN6)
++					 ZX279133_WANID_USER_4IN6 | \
++					 ZX279133_WANID_USER_UDP_TUN)
++
++static u16 zx279133_udp_tun_ip4_base_csum(u8 tos, u8 ttl, u32 sip, u32 dip)
++{
++	u32 sum = (0x4500U | tos) +
++		  (((u32)ttl << 8) | IPPROTO_UDP) +
++		  (sip >> 16) + (sip & 0xffffU) +
++		  (dip >> 16) + (dip & 0xffffU);
++
++	while (sum >> 16)
++		sum = (sum & 0xffffU) + (sum >> 16);
++	return (u16)(~sum & 0xffffU);
++}
++
++static int zx279133_udp_tun_eram_write(struct zx279133_eth *eth, u32 base_block,
++				       unsigned int idx, const u32 *words)
++{
++	if (!base_block)
++		return -EOPNOTSUPP;
++	return zx279133_smmu0_write(eth, (base_block + idx) << 7, words,
++				    ZX279133_SMMU0_WORDS,
++				    ZX279133_SMMU0_CMD_WRITE);
++}
++
++static int zx279133_udp_tun_eram_read(struct zx279133_eth *eth, u32 base_block,
++				      unsigned int idx, u32 *words)
++{
++	if (!base_block)
++		return -EOPNOTSUPP;
++	return zx279133_smmu0_read(eth, (base_block + idx) << 7, words,
++				   ZX279133_SMMU0_WORDS,
++				   ZX279133_SMMU0_CMD_READ);
++}
++
++static int zx279133_udp_tun_peers_sync_locked(struct zx279133_eth *eth)
++{
++	u32 active = 0, i, slot = 0;
++	u32 row[ZX279133_SMMU0_WORDS];
++	int ret;
++
++	for (i = 0; i < ZX279133_UDP_TUN_MAX_PEERS; i++)
++		if (eth->udp_tun_peers[i].users)
++			active++;
++
++	for (i = 0; i < ZX279133_UDP_TUN_MAX_PEERS; i++) {
++		const struct zx279133_udp_tun_peer *peer = &eth->udp_tun_peers[i];
++		u32 flags;
++
++		if (!peer->users)
++			continue;
++		flags = BIT(31) | ((u32)peer->hlen << 8);
++		if (slot + 1U < active)
++			flags |= BIT(30);
++		if (peer->flags & ZX279133_WANID_UDP_F_GUE)
++			flags |= BIT(1);
++		if (peer->flags & ZX279133_WANID_UDP_F_SPORT)
++			flags |= BIT(0);
++		/* SMMU0 words[3..0] map to PPU r48..r51 on se_dir002 SDT 0x2a. */
++		row[3] = peer->sip;
++		row[2] = ((u32)peer->sport << 16) | peer->dport;
++		row[1] = peer->hdr;
++		row[0] = flags;
++		ret = zx279133_udp_tun_eram_write(
++			eth, eth->udp_tun_hdr_base,
++			ZX279133_UDP_TUN_PEER_BASE_IDX + slot, row);
++		if (ret)
++			return ret;
++		slot++;
++	}
++	memset(row, 0, sizeof(row));
++	while (slot < ZX279133_UDP_TUN_MAX_PEERS) {
++		ret = zx279133_udp_tun_eram_write(
++			eth, eth->udp_tun_hdr_base,
++			ZX279133_UDP_TUN_PEER_BASE_IDX + slot, row);
++		if (ret)
++			return ret;
++		slot++;
++	}
++	WRITE_ONCE(eth->udp_tun_peers_active, active);
++	return 0;
++}
+ 
++static int zx279133_udp_tun_peer_get_locked(struct zx279133_eth *eth,
++					    const struct zx279133_wanid_profile *profile)
++{
++	u32 i, free_idx = ZX279133_UDP_TUN_MAX_PEERS;
++	struct zx279133_udp_tun_peer *peer;
++	int ret;
++
++	for (i = 0; i < ZX279133_UDP_TUN_MAX_PEERS; i++) {
++		peer = &eth->udp_tun_peers[i];
++		if (!peer->users) {
++			if (free_idx == ZX279133_UDP_TUN_MAX_PEERS)
++				free_idx = i;
++			continue;
++		}
++		if (peer->sip == profile->tun_udp_sip &&
++		    peer->sport == profile->tun_udp_sport &&
++		    peer->dport == profile->tun_udp_dport &&
++		    peer->hdr == profile->tun_udp_hdr &&
++		    peer->hlen == profile->tun_udp_hlen &&
++		    peer->flags == profile->tun_udp_flags) {
++			peer->users++;
++			return 0;
++		}
++	}
++	if (free_idx == ZX279133_UDP_TUN_MAX_PEERS)
++		return -ENOSPC;
++	peer = &eth->udp_tun_peers[free_idx];
++	peer->sip = profile->tun_udp_sip;
++	peer->sport = profile->tun_udp_sport;
++	peer->dport = profile->tun_udp_dport;
++	peer->hdr = profile->tun_udp_hdr;
++	peer->hlen = profile->tun_udp_hlen;
++	peer->flags = profile->tun_udp_flags;
++	peer->users = 1;
++	ret = zx279133_udp_tun_peers_sync_locked(eth);
++	if (ret)
++		memset(peer, 0, sizeof(*peer));
++	return ret;
++}
++
++static void zx279133_udp_tun_peer_put_locked(struct zx279133_eth *eth,
++					     const struct zx279133_wanid_profile *profile)
++{
++	u32 i;
++
++	for (i = 0; i < ZX279133_UDP_TUN_MAX_PEERS; i++) {
++		struct zx279133_udp_tun_peer *peer = &eth->udp_tun_peers[i];
++
++		if (!peer->users)
++			continue;
++		if (peer->sip == profile->tun_udp_sip &&
++		    peer->sport == profile->tun_udp_sport &&
++		    peer->dport == profile->tun_udp_dport &&
++		    peer->hdr == profile->tun_udp_hdr &&
++		    peer->hlen == profile->tun_udp_hlen &&
++		    peer->flags == profile->tun_udp_flags) {
++			if (!--peer->users) {
++				memset(peer, 0, sizeof(*peer));
++				if (zx279133_udp_tun_peers_sync_locked(eth))
++					dev_warn(eth->dev,
++						 "failed to sync UDP tunnel peer table\n");
++			}
++			return;
++		}
++	}
++}
++
+ static int zx279133_wanid_ext_write(struct zx279133_eth *eth, u32 base_block,
+ 				    unsigned int wanid, const u32 *words)
+ {
+@@ -1472,10 +1622,18 @@
+ 	data[0] |= FIELD_PREP(ZX279133_WANID_PPPOE_SID, profile->sid) | mtu;
+ 	data[1] = (nat & ZX279133_WANID_USER_SNAT) ? profile->sip : 0;
+ 	data[2] = get_unaligned_be32(profile->mac + 2);
+-	data[3] &= ~(ZX279133_WANID_4IN6_MODE | ZX279133_WANID_PPPOE_MODE |
+-		     ZX279133_WANID_VXLAN_MODE | GENMASK(15, 0));
+-	data[3] |= FIELD_PREP(ZX279133_WANID_4IN6_MODE, profile->tun_4in6) |
+-		   FIELD_PREP(ZX279133_WANID_PPPOE_MODE, profile->pppoe) |
++	data[3] &= ~(ZX279133_WANID_4IN6_MODE | ZX279133_WANID_UDP_TUN_DECAP_B |
++		     ZX279133_WANID_PPPOE_MODE | ZX279133_WANID_VXLAN_MODE |
++		     GENMASK(15, 0));
++	if (profile->tun_udp)
++		data[3] |= FIELD_PREP(ZX279133_WANID_4IN6_MODE,
++				      ZX279133_WANID_UDP_TUN_MODE) |
++			   (profile->tun_udp == ZX279133_WANID_UDP_TUN_DECAP ?
++			    ZX279133_WANID_UDP_TUN_DECAP_B : 0);
++	else
++		data[3] |= FIELD_PREP(ZX279133_WANID_4IN6_MODE,
++				      profile->tun_4in6);
++	data[3] |= FIELD_PREP(ZX279133_WANID_PPPOE_MODE, profile->pppoe) |
+ 		   get_unaligned_be16(profile->mac);
+ 
+ 	ret = zx279133_smmu0_write(eth,
+@@ -1524,13 +1682,31 @@
+ 		    sizeof(profile->dipv6)) ||
+ 	     memcmp(slot->profile.hl_words, profile->hl_words,
+ 		    sizeof(profile->hl_words))))
++		return false;
++	if ((nat & ZX279133_WANID_USER_UDP_TUN) &&
++	    (slot->tun4in6_users || slot->snat6_users || slot->dnat6_users ||
++	     (slot->tun_udp_users &&
++	      (slot->profile.tun_udp != profile->tun_udp ||
++	       slot->profile.tun_udp_hlen != profile->tun_udp_hlen ||
++	       slot->profile.tun_udp_sip != profile->tun_udp_sip ||
++	       slot->profile.tun_udp_dip != profile->tun_udp_dip ||
++	       slot->profile.tun_udp_sport != profile->tun_udp_sport ||
++	       slot->profile.tun_udp_dport != profile->tun_udp_dport ||
++	       slot->profile.tun_udp_ttl != profile->tun_udp_ttl ||
++	       slot->profile.tun_udp_tos != profile->tun_udp_tos ||
++	       slot->profile.tun_udp_hdr != profile->tun_udp_hdr ||
++	       slot->profile.tun_udp_flags != profile->tun_udp_flags))))
+ 		return false;
++	if ((nat & (ZX279133_WANID_USER_4IN6 | ZX279133_WANID_USER_SNAT6 |
++		    ZX279133_WANID_USER_DNAT6)) && slot->tun_udp_users)
++		return false;
+ 
+ 	return ether_addr_equal(slot->profile.mac, profile->mac) &&
+ 	       (slot->profile.mtu ?: ZX279133_WANID_L3_MTU) ==
+ 	       (profile->mtu ?: ZX279133_WANID_L3_MTU) &&
+ 	       slot->profile.pppoe == profile->pppoe &&
+ 	       slot->profile.tun_4in6 == profile->tun_4in6 &&
++	       slot->profile.tun_udp == profile->tun_udp &&
+ 	       slot->profile.sid == profile->sid &&
+ 	       (!!(nat & ZX279133_WANID_USER_SNAT) == !!slot->snat_users) &&
+ 	       (!(nat & ZX279133_WANID_USER_SNAT) ||
+@@ -1557,21 +1733,30 @@
+ 	struct zx279133_wanid_slot *slot;
+ 	u8 nat = profile->nat_users |
+ 		 (profile->sip ? ZX279133_WANID_USER_SNAT : 0);
+-	bool encap_4in6;
++	bool encap_4in6, encap_udp, decap_udp;
+ 	int ret = 0;
+ 
+ 	if (profile->pppoe > 3 ||
+ 	    profile->tun_4in6 > ZX279133_WANID_4IN6_DECAP ||
++	    profile->tun_udp > ZX279133_WANID_UDP_TUN_DECAP ||
++	    (profile->tun_4in6 && profile->tun_udp) ||
+ 	    (nat & ~ZX279133_WANID_NAT_MASK) ||
+ 	    ((nat & ZX279133_WANID_USER_SNAT) && (!profile->sip || downstream)) ||
+ 	    (!!profile->tun_4in6 != !!(nat & ZX279133_WANID_USER_4IN6)) ||
+-	    ((nat & ZX279133_WANID_USER_4IN6) &&
++	    (!!profile->tun_udp != !!(nat & ZX279133_WANID_USER_UDP_TUN)) ||
++	    ((nat & (ZX279133_WANID_USER_4IN6 | ZX279133_WANID_USER_UDP_TUN)) &&
+ 	     (nat & (ZX279133_WANID_USER_SNAT6 | ZX279133_WANID_USER_DNAT6))) ||
+ 	    (profile->tun_4in6 == ZX279133_WANID_4IN6_ENCAP && downstream) ||
+-	    (profile->tun_4in6 == ZX279133_WANID_4IN6_DECAP && !downstream))
++	    (profile->tun_4in6 == ZX279133_WANID_4IN6_DECAP && !downstream) ||
++	    (profile->tun_udp == ZX279133_WANID_UDP_TUN_ENCAP && downstream) ||
++	    (profile->tun_udp == ZX279133_WANID_UDP_TUN_DECAP && !downstream) ||
++	    (profile->tun_udp &&
++	     profile->tun_udp_hlen != 28U && profile->tun_udp_hlen != 32U))
+ 		return -EINVAL;
+ 
+ 	encap_4in6 = profile->tun_4in6 == ZX279133_WANID_4IN6_ENCAP;
++	encap_udp = profile->tun_udp == ZX279133_WANID_UDP_TUN_ENCAP;
++	decap_udp = profile->tun_udp == ZX279133_WANID_UDP_TUN_DECAP;
+ 
+ 	mutex_lock(&eth->wanid_lock);
+ 	for (i = first; i < first + ZX279133_WANID_DOWNSTREAM; i++) {
+@@ -1699,8 +1884,22 @@
+ 			if (ret)
+ 				goto out_unlock;
+ 		}
++		if (encap_udp || decap_udp) {
++			ret = zx279133_udp_tun_eram_read(eth,
++							 eth->udp_tun_meta_base,
++							 i, slot->saved_udp_meta);
++			if (ret)
++				goto out_unlock;
++		}
++		if (encap_udp) {
++			ret = zx279133_udp_tun_eram_read(eth,
++							 eth->udp_tun_hdr_base,
++							 i, slot->saved_udp_hdr);
++			if (ret)
++				goto out_unlock;
++		}
+ 
+-		/* Program SDT 0x14/0x15/0x19 before activating SDT 0x02 mode. */
++		/* Program SDT 0x14/0x15/0x19 or SDT 0x29/0x2a before SDT 0x02. */
+ 		if (need_s6) {
+ 			const u32 *s6_words = encap_4in6 ? profile->sipv6 :
+ 							   profile->snat6;
+@@ -1735,12 +1934,80 @@
+ 				zx279133_wanid_ext_write(eth,
+ 					ZX279133_NAT66_SIP_BASE_BLOCK,
+ 					i, slot->saved_snat6);
++				goto out_unlock;
++			}
++		}
++		if (encap_udp) {
++			u32 hdr_w[ZX279133_SMMU0_WORDS];
++			u32 meta_w[ZX279133_SMMU0_WORDS];
++			u8 ttl = profile->tun_udp_ttl ?: 64;
++			u16 base_csum = zx279133_udp_tun_ip4_base_csum(
++				profile->tun_udp_tos, ttl,
++				profile->tun_udp_sip, profile->tun_udp_dip);
++			u16 udp_extra = profile->tun_udp_hlen - sizeof(struct iphdr);
++
++			/* SDT 0x2a[wanid]: r48..r51 = outer IPv4 header template. */
++			hdr_w[3] = ((u32)(0x4500U | profile->tun_udp_tos)) << 16;
++			hdr_w[2] = (((u32)ttl << 24) | ((u32)IPPROTO_UDP << 16) |
++				    base_csum);
++			hdr_w[1] = profile->tun_udp_sip;
++			hdr_w[0] = profile->tun_udp_dip;
++			/* SDT 0x29[wanid]: r48..r51 = UDP ports + GUE word + lens. */
++			meta_w[3] = ((u32)profile->tun_udp_sport << 16) |
++				    profile->tun_udp_dport;
++			meta_w[2] = profile->tun_udp_hdr;
++			meta_w[1] = ((u32)udp_extra << 16) | profile->tun_udp_hlen;
++			meta_w[0] = (profile->tun_udp_flags &
++				     ZX279133_WANID_UDP_F_GUE) ? 1U : 0U;
++
++			ret = zx279133_udp_tun_eram_write(eth,
++							  eth->udp_tun_hdr_base,
++							  i, hdr_w);
++			if (ret)
+ 				goto out_unlock;
++			ret = zx279133_udp_tun_eram_write(eth,
++							  eth->udp_tun_meta_base,
++							  i, meta_w);
++			if (ret) {
++				zx279133_udp_tun_eram_write(eth,
++							    eth->udp_tun_hdr_base,
++							    i, slot->saved_udp_hdr);
++				goto out_unlock;
+ 			}
++		} else if (decap_udp) {
++			u32 meta_w[ZX279133_SMMU0_WORDS] = { 0, 0, 0,
++							     profile->tun_udp_hlen };
++
++			ret = zx279133_udp_tun_eram_write(eth,
++							  eth->udp_tun_meta_base,
++							  i, meta_w);
++			if (ret)
++				goto out_unlock;
++			ret = zx279133_udp_tun_peer_get_locked(eth, profile);
++			if (ret) {
++				zx279133_udp_tun_eram_write(eth,
++							    eth->udp_tun_meta_base,
++							    i, slot->saved_udp_meta);
++				goto out_unlock;
++			}
+ 		}
+ 
+ 		ret = zx279133_wanid_write(eth, i, profile, slot->saved);
+ 		if (ret) {
++			if (decap_udp) {
++				zx279133_udp_tun_peer_put_locked(eth, profile);
++				zx279133_udp_tun_eram_write(eth,
++							    eth->udp_tun_meta_base,
++							    i, slot->saved_udp_meta);
++			}
++			if (encap_udp) {
++				zx279133_udp_tun_eram_write(eth,
++							    eth->udp_tun_meta_base,
++							    i, slot->saved_udp_meta);
++				zx279133_udp_tun_eram_write(eth,
++							    eth->udp_tun_hdr_base,
++							    i, slot->saved_udp_hdr);
++			}
+ 			if (encap_4in6)
+ 				zx279133_wanid_hl_write(eth, i, slot->saved_hl);
+ 			if (need_d6)
+@@ -1757,6 +2024,9 @@
+ 		slot->snat6_saved = need_s6;
+ 		slot->dnat6_saved = need_d6;
+ 		slot->hl_saved = encap_4in6;
++		slot->udp_meta_saved = encap_udp || decap_udp;
++		slot->udp_hdr_saved = encap_udp;
++		slot->udp_peer_held = decap_udp;
+ 		slot->profile = *profile;
+ 		slot->profile.nat_users = nat;
+ 	}
+@@ -1770,6 +2040,8 @@
+ 		slot->dnat6_users++;
+ 	if (nat & ZX279133_WANID_USER_4IN6)
+ 		slot->tun4in6_users++;
++	if (nat & ZX279133_WANID_USER_UDP_TUN)
++		slot->tun_udp_users++;
+ 	*wanid = i;
+ 
+ out_unlock:
+@@ -1790,7 +2062,8 @@
+ 		    ((nat_users & ZX279133_WANID_USER_SNAT) && !slot->snat_users) ||
+ 		    ((nat_users & ZX279133_WANID_USER_SNAT6) && !slot->snat6_users) ||
+ 		    ((nat_users & ZX279133_WANID_USER_DNAT6) && !slot->dnat6_users) ||
+-		    ((nat_users & ZX279133_WANID_USER_4IN6) && !slot->tun4in6_users)))
++		    ((nat_users & ZX279133_WANID_USER_4IN6) && !slot->tun4in6_users) ||
++		    ((nat_users & ZX279133_WANID_USER_UDP_TUN) && !slot->tun_udp_users)))
+ 		goto out_unlock;
+ 	if ((nat_users & ZX279133_WANID_USER_SNAT) && !--slot->snat_users)
+ 		slot->profile.nat_users &= ~ZX279133_WANID_USER_SNAT;
+@@ -1822,12 +2095,34 @@
+ 	}
+ 	if ((nat_users & ZX279133_WANID_USER_4IN6) && !--slot->tun4in6_users)
+ 		slot->profile.nat_users &= ~ZX279133_WANID_USER_4IN6;
++	if ((nat_users & ZX279133_WANID_USER_UDP_TUN) && !--slot->tun_udp_users)
++		slot->profile.nat_users &= ~ZX279133_WANID_USER_UDP_TUN;
+ 	if (--slot->users)
+ 		goto out_unlock;
+-	/* Deactivate SDT 0x02 mode first before restoring SDT 0x19/0x15/0x14. */
++	/* Deactivate SDT 0x02 mode first before restoring auxiliary SDTs. */
+ 	if (zx279133_wanid_ext_write(eth, ZX279133_WANID_BASE_BLOCK, wanid,
+ 				     slot->saved))
+ 		dev_warn(eth->dev, "failed to restore WANID %u\n", wanid);
++	if (slot->udp_peer_held) {
++		zx279133_udp_tun_peer_put_locked(eth, &slot->profile);
++		slot->udp_peer_held = false;
++	}
++	if (slot->udp_meta_saved) {
++		if (zx279133_udp_tun_eram_write(eth, eth->udp_tun_meta_base,
++						wanid, slot->saved_udp_meta))
++			dev_warn(eth->dev,
++				 "failed to restore WANID %u SDT 0x29\n",
++				 wanid);
++		slot->udp_meta_saved = false;
++	}
++	if (slot->udp_hdr_saved) {
++		if (zx279133_udp_tun_eram_write(eth, eth->udp_tun_hdr_base,
++						wanid, slot->saved_udp_hdr))
++			dev_warn(eth->dev,
++				 "failed to restore WANID %u SDT 0x2a\n",
++				 wanid);
++		slot->udp_hdr_saved = false;
++	}
+ 	if (slot->hl_saved) {
+ 		if (zx279133_wanid_hl_write(eth, wanid, slot->saved_hl))
+ 			dev_warn(eth->dev,
+@@ -1929,6 +2224,18 @@
+ 				   FIELD_GET(ZX279133_DSLITE_HL_TCLASS, hl[1]),
+ 				   FIELD_GET(ZX279133_DSLITE_HL_FLOWLABEL, hl[1]));
+ 		}
++		if (slot->tun_udp_users) {
++			__be32 usip = cpu_to_be32(slot->profile.tun_udp_sip);
++			__be32 udip = cpu_to_be32(slot->profile.tun_udp_dip);
++
++			seq_printf(s, " tun_udp %u hlen %u %pI4:%u->%pI4:%u hdr %#010x users %u",
++				   slot->profile.tun_udp,
++				   slot->profile.tun_udp_hlen,
++				   &usip, slot->profile.tun_udp_sport,
++				   &udip, slot->profile.tun_udp_dport,
++				   slot->profile.tun_udp_hdr,
++				   slot->tun_udp_users);
++		}
+ 		seq_putc(s, '\n');
+ 	}
+ 	mutex_unlock(&eth->wanid_lock);
+@@ -4644,6 +4951,27 @@
+ 				return dev_err_probe(eth->dev, ret,
+ 					"SE ERAM SDT %#x write failed\n",
+ 					sdt_no);
++			if (sdt_no == 0x29) {
++				eth->udp_tun_meta_base = base;
++			} else if (sdt_no == 0x2a) {
++				u32 zero_row[ZX279133_SMMU0_WORDS] = {};
++				u32 p;
++
++				eth->udp_tun_hdr_base = base;
++				memset(eth->udp_tun_peers, 0,
++				       sizeof(eth->udp_tun_peers));
++				WRITE_ONCE(eth->udp_tun_peers_active, 0);
++				for (p = 0; p < ZX279133_UDP_TUN_MAX_PEERS; p++) {
++					ret = zx279133_udp_tun_eram_write(
++						eth, base,
++						ZX279133_UDP_TUN_PEER_BASE_IDX + p,
++						zero_row);
++					if (ret)
++						return dev_err_probe(eth->dev, ret,
++							"SE SDT 0x2a peer slot %u clear failed\n",
++							p);
++				}
++			}
+ 			if (sdt_no == 0x34) {
+ 				u32 tag_map[ZX279133_SMMU0_WORDS] = {
+ 					0xc0450000U, 0x80398045U,
+@@ -5409,8 +5737,65 @@
+ static_assert((ZFP_TNL_DISP_PC % 4U) == 0U &&
+ 	      ZFP_TNL_DISP_PC + ZFP_TNL_DISP_WORDS == ZFP_TNL_RSS_DISP_PC &&
+ 	      (ZFP_TNL_RSS_DISP_PC % 4U) == 0U &&
+-	      ZFP_TNL_RSS_DISP_PC + ZFP_TNL_RSS_DISP_WORDS == ZFP_GOLDEN_RESERVE_PC &&
++	      ZFP_TNL_RSS_DISP_PC + ZFP_TNL_RSS_DISP_WORDS == ZFP_UDP_TUN_PC &&
++	      (ZFP_UDP_TUN_PC % 4U) == 0U &&
++	      (ZFP_UDP_TUN_WORDS % 4U) == 0U &&
++	      ZFP_UDP_TUN_PC + ZFP_UDP_TUN_WORDS == ZFP_GOLDEN_RESERVE_PC &&
+ 	      ZFP_GOLDEN_RESERVE_PC < ZFP_CBR_TARGET_LIMIT);
++
++/*
++ * zfp-udp-tun @ Zone G PC 5748..5907 (160 words = 40 hash blocks, CBR < 8192):
++ * Single-pass NAT-friendly FOU (28B) / GUE (32B) UDP-over-IPv4 hardware tunnel
++ * encap, decap, WAN ingress inner-IPv4 parser (PC 638), and ZCAM-miss outer
++ * metadata restore (PC 1551). Dispatched on WANID r32[31:30]==3, r32[29]=0/1.
++ * Zero 0x533 opcodes; zero 1-cycle whole-register RAW hazards.
++ */
++#define ZFP_UDP_TUN_PC638_ORIG		0x01100000061dd8a0ULL
++#define ZFP_UDP_TUN_PC638_HOOK		0x011000000b650520ULL
++#define ZFP_UDP_TUN_PC1551_ORIG		0x0500e05080008524ULL
++
++static const u64 zx279133_zfp_udp_tun_prog[ZFP_UDP_TUN_WORDS] = {
++	0x0290b50740048020ULL, 0x01080b3b0a5e2c80ULL, 0x0500c13600008524ULL, 0x0000000000000000ULL,
++	0x0540001800000523ULL, 0x0018000522000002ULL, 0x001200000000001fULL, 0x0506c1900000852fULL,
++	0x0501a0a400000527ULL, 0x0502009200000527ULL, 0x061520a41b0000e7ULL, 0x025060400000c0e7ULL,
++	0x050180a400000527ULL, 0x0210600c000040e7ULL, 0x040800006800800fULL, 0x02c0000816821684ULL,
++	0x01080b428b431c40ULL, 0x040800006800800bULL, 0x01080b438b441c20ULL, 0x0408000028000009ULL,
++	0x0011a0000000000fULL, 0x0601a092148000e7ULL, 0x001780000000001fULL, 0x0617a0a0080001efULL,
++	0x040001800001028bULL, 0x0607a0f4328001efULL, 0x0290b59800020000ULL, 0x040001880001038bULL,
++	0x040000f00001030bULL, 0x0018000542000002ULL, 0x061780a0080001efULL, 0x0017c0000000001fULL,
++	0x060780f01b0001efULL, 0x0507a1840000052fULL, 0x0500c1880000052fULL, 0x040000f80001000fULL,
++	0x0507a1800000052fULL, 0x040001980001018fULL, 0x0680c0181e80000fULL, 0x0500e18c0000052fULL,
++	0x0000000000000000ULL, 0x040000180001010bULL, 0x060500a01b0001efULL, 0x0300000040017fc9ULL,
++	0x0102880002000520ULL, 0x0102860000000520ULL, 0x0102960000000520ULL, 0x01080b520a5e0520ULL,
++	0x0500c13600008524ULL, 0x0000000000000000ULL, 0x0540001800000523ULL, 0x0018000522000002ULL,
++	0x0506c1800000852fULL, 0x0501a0a400000527ULL, 0x061210921b0000e7ULL, 0x060520a41b0000e7ULL,
++	0x025060420000c0e7ULL, 0x061500a01b0001efULL, 0x0210600c000040e7ULL, 0x050180a400000527ULL,
++	0x0000000000000000ULL, 0x040800006800800fULL, 0x02c0000816b116b3ULL, 0x01080b5a0b5a9d40ULL,
++	0x040800006800800bULL, 0x01080b5b0b5b9d20ULL, 0x0408000068008009ULL, 0x061490921b0000e7ULL,
++	0x01080b5c8b5fa9c0ULL, 0x01080b5d0b5fa9a0ULL, 0x0011a0000000000fULL, 0x0601a092148000e7ULL,
++	0x0000000000000000ULL, 0x0300000040017fc9ULL, 0x01080b5f81938520ULL, 0x029019068004e041ULL,
++	0x0011a0000000000fULL, 0x0601a092148000e7ULL, 0x0000000000000000ULL, 0x0707e0002ff80521ULL,
++	0x0000000000000000ULL, 0x0617e0fc1b0001efULL, 0x0107c0004200052fULL, 0x0000000000000000ULL,
++	0x040000f800017f8bULL, 0x01080b6501938520ULL, 0x001080000000001fULL, 0x0508000800002c80ULL,
++	0x0508000800002ca0ULL, 0x0508000800002aa0ULL, 0x0011a0000000000fULL, 0x0601a092148000e7ULL,
++	0x06018090148000e7ULL, 0x0000000000000000ULL, 0x0700c00028008520ULL, 0x07010000280c8521ULL,
++	0x0701400028180523ULL, 0x0707800008000523ULL, 0x0290b818001044a7ULL, 0x0290b8200000440dULL,
++	0x0106c00020008527ULL, 0x0000000000000000ULL, 0x054000d800000523ULL, 0x0018000542000002ULL,
++	0x0290b99fc0004000ULL, 0x0690b6f03107c5efULL, 0x0690b6283007c7ffULL, 0x0290b79800042000ULL,
++	0x0690b6f43187c5efULL, 0x0290b7984004a000ULL, 0x0707c00008100523ULL, 0x0000000000000000ULL,
++	0x0690b6f83207c7ffULL, 0x0501c09200008527ULL, 0x0502019a00008527ULL, 0x0611c0a0070001efULL,
++	0x02020040000501efULL, 0x0601a034334000e7ULL, 0x0698b838080059efULL, 0x0700c00028008520ULL,
++	0x07010000280c8521ULL, 0x0707c00028128520ULL, 0x0290b818001044a7ULL, 0x0290b8200000440dULL,
++	0x0500909200000527ULL, 0x0500805080000524ULL, 0x0100be0002000520ULL, 0x06049092334000e7ULL,
++	0x0000000000000000ULL, 0x02048092000500e7ULL, 0x01028a0000000521ULL, 0x0290b6f8000740c7ULL,
++	0x0290b6f800078227ULL, 0x0508000800000520ULL, 0x01028c0002000520ULL, 0x0508000800000520ULL,
++	0x01028a0002000520ULL, 0x0508000800000520ULL, 0x0290b99f80004000ULL, 0x0206c0d8000040e7ULL,
++	0x0000000000000000ULL, 0x0298b6d800035a87ULL, 0x0508000800000520ULL, 0x01080b820b8597e0ULL,
++	0x0502841000000524ULL, 0x0504901200000527ULL, 0x02048012000500e7ULL, 0x0000000000000000ULL,
++	0x0601a092148000e7ULL, 0x06018090148000e7ULL, 0x0000000000000000ULL, 0x0500e05080008524ULL,
++	0x01080b8683080520ULL, 0x0000000000000000ULL, 0x0000000000000000ULL, 0x0000000000000000ULL,
++	0x0000000000000000ULL, 0x0000000000000000ULL, 0x0000000000000000ULL, 0x0000000000000000ULL,
++};
+ static_assert(ZFP_RSS0_PC == ZFP_ZONE_E1_START &&
+ 	      ZFP_RSS0_PC + ZFP_RSS0_WORDS == ZFP_RSS1_PC &&
+ 	      ZFP_RSS1_PC + ZFP_RSS1_WORDS == ZFP_RSS2_PC &&
+@@ -6133,7 +6518,7 @@
+ 					   ZFP_TNL_DISP_WORDS) &&
+ 	    !zx279133_ppu_check_idle_range(fw, ZFP_TNL_RET_PC,
+ 					   ZFP_TNL_RET_WORDS)) {
+-		static const u64 zfp_tnl_disp[ZFP_TNL_DISP_WORDS] = {
++		u64 zfp_tnl_disp[ZFP_TNL_DISP_WORDS] = {
+ 			0x02905f078004e041ULL, /* 5716: r32[31:30]==2 -> 3047 (DECAP) */
+ 			ZFP_CBR_INSN(ZFP_TNL_DISP_PC + 4U, 32U, 30U, 2U, 1U, 0U),
+ 			ZX279133_PPU_JMP_INSN(806U, ZFP_TNL_DISP_PC + 2U),
+@@ -6151,7 +6536,22 @@
+ 			0x0000000000000000ULL,
+ 		};
+ 		u64 rblk[4];
++		bool udp_tun_ok =
++			eth->udp_tun_meta_base && eth->udp_tun_hdr_base &&
++			get_unaligned_be64(fw->data + 16 + 638 * 8) ==
++				ZFP_UDP_TUN_PC638_ORIG &&
++			get_unaligned_be64(fw->data + 16 + 1551 * 8) ==
++				ZFP_UDP_TUN_PC1551_ORIG &&
++			!zx279133_ppu_check_idle_range(fw, ZFP_UDP_TUN_PC,
++						       ZFP_UDP_TUN_WORDS);
+ 
++		if (udp_tun_ok) {
++			zfp_tnl_disp[2] = ZFP_CBR_INSN(ZFP_UDP_TUN_PC,
++						       32U, 30U, 2U, 3U, 0U);
++			zfp_tnl_disp[3] = ZX279133_PPU_JMP_INSN(
++				806U, ZFP_TNL_DISP_PC + 3U);
++		}
++
+ 		for (i = 0; i < ARRAY_SIZE(zfp_tnl_disp); i += 4) {
+ 			ret = zx279133_ppu_hash_write(
+ 				eth, ZFP_TNL_DISP_PC + i, &zfp_tnl_disp[i]);
+@@ -6186,6 +6586,34 @@
+ 		if (ret)
+ 			return ret;
+ 
++		if (udp_tun_ok) {
++			for (i = 0; i < ARRAY_SIZE(zx279133_zfp_udp_tun_prog);
++			     i += 4) {
++				ret = zx279133_ppu_hash_write(
++					eth, ZFP_UDP_TUN_PC + i,
++					&zx279133_zfp_udp_tun_prog[i]);
++				if (ret)
++					return ret;
++			}
++			/* Hook 2 @ PC 638: WAN ingress FOU/GUE inner parser. */
++			ret = zx279133_ppu_instruction_read(eth, 636, rblk);
++			if (ret)
++				return ret;
++			rblk[2] = ZFP_UDP_TUN_PC638_HOOK;
++			ret = zx279133_ppu_hash_write(eth, 636, rblk);
++			if (ret)
++				return ret;
++			/* Hook 3 @ PC 1551: ZCAM-miss outer metadata restore. */
++			ret = zx279133_ppu_instruction_read(eth, 1548, rblk);
++			if (ret)
++				return ret;
++			rblk[3] = ZX279133_PPU_JMP_INSN(ZFP_UDP_TUN_MISS_PC,
++							1551U);
++			ret = zx279133_ppu_hash_write(eth, 1548, rblk);
++			if (ret)
++				return ret;
++			WRITE_ONCE(eth->zfp_udp_tun_active, true);
++		}
+ 		WRITE_ONCE(eth->zfp_tnl_4in6_active, true);
+ 	}
+ 
+@@ -10770,6 +11198,7 @@
+ 	WRITE_ONCE(eth->rx_hash_esp_active, false);
+ 	WRITE_ONCE(eth->zfp_tnl_4in6_active, false);
+ 	WRITE_ONCE(eth->zfp_tnl_rss_active, false);
++	WRITE_ONCE(eth->zfp_udp_tun_active, false);
+ 	WRITE_ONCE(eth->zfp_mesh_loaded, false);
+ 	WRITE_ONCE(eth->zfp_fttr_active, false);
+ 	WRITE_ONCE(eth->ppu_tun_ext_active, false);
+@@ -11193,6 +11622,7 @@
+ 	WRITE_ONCE(eth->rx_hash_esp_active, false);
+ 	WRITE_ONCE(eth->zfp_tnl_4in6_active, false);
+ 	WRITE_ONCE(eth->zfp_tnl_rss_active, false);
++	WRITE_ONCE(eth->zfp_udp_tun_active, false);
+ 	WRITE_ONCE(eth->zfp_mesh_loaded, false);
+ 	WRITE_ONCE(eth->zfp_fttr_active, false);
+ }
+--- a/drivers/net/ethernet/zte/zx279133-offload-api.c
++++ b/drivers/net/ethernet/zte/zx279133-offload-api.c
+@@ -187,7 +187,9 @@
+ 				(np->eth && np->eth->ppu_ddr4_chain_active ?
+ 				 ZTE_NPPT_CAP_4BULK_DDR : 0) |
+ 				(np->eth && np->eth->age_rclr128_mode ?
+-				 ZTE_NPPT_CAP_AGE_SWEEP : 0),
++				 ZTE_NPPT_CAP_AGE_SWEEP : 0) |
++				(np->eth && READ_ONCE(np->eth->zfp_udp_tun_active) ?
++				 ZTE_NPPT_CAP_TUN_UDP : 0),
+ 		.ppu_version_major = np->eth ? np->eth->ppu_version_major : 0,
+ 		.ppu_version_minor = np->eth ? np->eth->ppu_version_minor : 0,
+ 		.ppu_version_valid = np->eth && np->eth->ppu_mcode_prepared &&
+--- a/drivers/net/ethernet/zte/zx279133-shared-stats.h
++++ b/drivers/net/ethernet/zte/zx279133-shared-stats.h
+@@ -43,6 +43,8 @@
+ 	key->frame_bytes = ETH_HLEN + ETH_FCS_LEN +
+ 		(entry->pppoe ? PPPOE_SES_HLEN : 0) +
+ 		(entry->tun_4in6 ? sizeof(struct ipv6hdr) : 0) +
++		(entry->tun_udp == ZX279133_WANID_UDP_TUN_DECAP ?
++		 entry->tun_udp_hlen : 0) +
+ 		(entry->wan_vlan ? VLAN_HLEN : 0);
+ }
+ 
+--- a/drivers/net/ethernet/zte/zx279133-offload.c
++++ b/drivers/net/ethernet/zte/zx279133-offload.c
+@@ -11,6 +11,7 @@
+ #include <linux/delay.h>
+ #include <linux/etherdevice.h>
+ #include <linux/ip.h>
++#include <linux/if_arp.h>
+ #include <linux/if_bridge.h>
+ #include <linux/if_vlan.h>
+ #include <linux/if_pppox.h>
+@@ -102,6 +103,12 @@
+ static bool tun_4in6_preserve_flowlabel;
+ module_param(tun_4in6_preserve_flowlabel, bool, 0644);
+ MODULE_PARM_DESC(tun_4in6_preserve_flowlabel, "Preserve per-flow IPv6 flowlabel in 4in6 WANID profiles instead of normalizing to 0");
++static bool tun_udp_offload = true;
++module_param(tun_udp_offload, bool, 0644);
++MODULE_PARM_DESC(tun_udp_offload, "Admit single-pass PPU FOU/GUE UDP-over-IPv4 hardware tunnel offload rules");
++static bool tun_udp_pppoe = true;
++module_param(tun_udp_pppoe, bool, 0644);
++MODULE_PARM_DESC(tun_udp_pppoe, "Admit stacked PPPoE + FOU/GUE UDP hardware tunnel offload rules (default: Y)");
+ static bool multi_port_queues;
+ module_param(multi_port_queues, bool, 0644);
+ MODULE_PARM_DESC(multi_port_queues, "Enable multi-queue SQM hashing on multi-port PON boards (disabled pre-32M; flat Q0)");
+@@ -113,6 +120,15 @@
+ 	zte_nppt_get_info(np, &info);
+ 	return READ_ONCE(tun_4in6_offload) &&
+ 		(info.capabilities & ZTE_NPPT_CAP_TUN_4IN6);
++}
++
++static bool zx279133_tun_udp_enabled(struct zte_nppt *np)
++{
++	struct zte_nppt_info info;
++
++	zte_nppt_get_info(np, &info);
++	return READ_ONCE(tun_udp_offload) &&
++		(info.capabilities & ZTE_NPPT_CAP_TUN_UDP);
+ }
+ 
+ static bool zx279133_multi_port_enabled(struct zte_nppt *np)
+@@ -268,6 +284,17 @@
+ 			u32 tun_sipv6[4];
+ 			u32 tun_dipv6[4];
+ 			u32 tun_hl[2];
++		};
++		struct {
++			u32 tun_udp_sip;
++			u32 tun_udp_dip;
++			u32 tun_udp_hdr;
++			u16 tun_udp_sport;
++			u16 tun_udp_dport;
++			u8 tun_udp_hlen;
++			u8 tun_udp_ttl;
++			u8 tun_udp_tos;
++			u8 tun_udp_flags;
+ 		};
+ 	};
+ 	enum zx279133_flow_port ingress;
+@@ -281,6 +308,7 @@
+ 	u16 pon_wire_vid;
+ 	u8 ip_proto;
+ 	u8 tun_4in6;
++	u8 tun_udp;
+ 	u8 nat_users;
+ 	bool ipv6;
+ 	bool multi_port;
+@@ -330,6 +358,8 @@
+ 	unsigned long lastused;
+ 	u8 nat_users;
+ 	u8 tun_4in6;
++	u8 tun_udp;
++	u8 tun_udp_hlen;
+ 	u8 ddr_way:2;
+ 	u8 rx_counted:1;
+ 	u8 retired:1;
+@@ -450,6 +480,10 @@
+ 	__be32 dead_v4[8];
+ 	u8 dead_v4_count;
+ 	bool dead_v4_overflow;
++	bool tun_flush_all;
++	u64 tun_udp_encap_added;
++	u64 tun_udp_decap_added;
++	u64 tun_udp_flushes;
+ 	struct in6_addr dead_v6[16];
+ 	u8 dead_v6_plen[16];
+ 	u8 dead_v6_count;
+@@ -1129,7 +1163,8 @@
+ 	}
+ 	{
+ 		u32 half_delta = (pppoe ? 4U : 0U) +
+-				 (spec->tun_4in6 ? 20U : 0U);
++				 (spec->tun_4in6 ? 20U : 0U) +
++				 (spec->tun_udp ? (spec->tun_udp_hlen >> 1) : 0U);
+ 
+ 		put_unaligned(half_delta, (u32 *)(fast + 16));
+ 	}
+@@ -1824,40 +1859,128 @@
+ 			*pppoe_sid = act->pppoe.sid;
+ 			break;
+ 		case FLOW_ACTION_TUNNEL_ENCAP:
+-			if (*ipv6 || spec->tun_4in6 || !act->tunnel ||
++			if (*ipv6 || spec->tun_4in6 || spec->tun_udp ||
++			    !act->tunnel ||
+ 			    !(act->tunnel->mode & IP_TUNNEL_INFO_TX) ||
+-			    ip_tunnel_info_af(act->tunnel) != AF_INET6 ||
+ 			    act->tunnel->options_len ||
+-			    !ip_tunnel_flags_empty(act->tunnel->key.tun_flags) ||
+-			    ipv6_addr_any(&act->tunnel->key.u.ipv6.src) ||
+-			    ipv6_addr_any(&act->tunnel->key.u.ipv6.dst) ||
+-			    !zx279133_tun_4in6_enabled(offload->np)) {
++			    !ip_tunnel_flags_empty(act->tunnel->key.tun_flags)) {
+ 				NL_SET_ERR_MSG_MOD(f->common.extack,
+-					"NPPT tunnel encap supports fixed 40B IPv4-in-IPv6 only");
++					"NPPT tunnel encap unsupported parameters");
+ 				return -EOPNOTSUPP;
+ 			}
+-			zx279133_encode_ipv6_words(&act->tunnel->key.u.ipv6.src,
+-						   spec->tun_sipv6);
+-			zx279133_encode_ipv6_words(&act->tunnel->key.u.ipv6.dst,
+-						   spec->tun_dipv6);
+-			zx279133_encode_dslite_hl(act->tunnel->key.ttl ?: 64,
+-						  act->tunnel->key.tos,
+-						  READ_ONCE(tun_4in6_preserve_flowlabel) ?
+-						  (be32_to_cpu(act->tunnel->key.label) &
+-						   0xfffffU) : 0U,
+-						  spec->tun_hl);
+-			spec->tun_4in6 = ZX279133_WANID_4IN6_ENCAP;
+-			spec->nat_users |= ZX279133_WANID_USER_4IN6;
+-			break;
+-		case FLOW_ACTION_TUNNEL_DECAP:
+-			if (*ipv6 || spec->tun_4in6 ||
+-			    !zx279133_tun_4in6_enabled(offload->np)) {
++			if (ip_tunnel_info_af(act->tunnel) == AF_INET6) {
++				if (ipv6_addr_any(&act->tunnel->key.u.ipv6.src) ||
++				    ipv6_addr_any(&act->tunnel->key.u.ipv6.dst) ||
++				    !zx279133_tun_4in6_enabled(offload->np)) {
++					NL_SET_ERR_MSG_MOD(f->common.extack,
++						"NPPT 4in6 encap unavailable or missing endpoint");
++					return -EOPNOTSUPP;
++				}
++				zx279133_encode_ipv6_words(
++					&act->tunnel->key.u.ipv6.src,
++					spec->tun_sipv6);
++				zx279133_encode_ipv6_words(
++					&act->tunnel->key.u.ipv6.dst,
++					spec->tun_dipv6);
++				zx279133_encode_dslite_hl(
++					act->tunnel->key.ttl ?: 64,
++					act->tunnel->key.tos,
++					READ_ONCE(tun_4in6_preserve_flowlabel) ?
++					(be32_to_cpu(act->tunnel->key.label) &
++					 0xfffffU) : 0U,
++					spec->tun_hl);
++				spec->tun_4in6 = ZX279133_WANID_4IN6_ENCAP;
++				spec->nat_users |= ZX279133_WANID_USER_4IN6;
++			} else if (ip_tunnel_info_af(act->tunnel) == AF_INET &&
++				   (act->tunnel->encap.type == TUNNEL_ENCAP_FOU ||
++				    act->tunnel->encap.type == TUNNEL_ENCAP_GUE)) {
++				u8 hlen = act->tunnel->encap.type ==
++						  TUNNEL_ENCAP_GUE ?
++					  32U : 28U;
++
++				if (act->tunnel->encap.flags ||
++				    !act->tunnel->key.u.ipv4.src ||
++				    !act->tunnel->key.u.ipv4.dst ||
++				    !act->tunnel->encap.sport ||
++				    !act->tunnel->encap.dport ||
++				    !zx279133_tun_udp_enabled(offload->np)) {
++					NL_SET_ERR_MSG_MOD(f->common.extack,
++						"NPPT FOU/GUE encap unavailable or invalid endpoint");
++					return -EOPNOTSUPP;
++				}
++				spec->tun_udp = ZX279133_WANID_UDP_TUN_ENCAP;
++				spec->tun_udp_hlen = hlen;
++				spec->tun_udp_sip =
++					be32_to_cpu(act->tunnel->key.u.ipv4.src);
++				spec->tun_udp_dip =
++					be32_to_cpu(act->tunnel->key.u.ipv4.dst);
++				spec->tun_udp_sport =
++					be16_to_cpu(act->tunnel->encap.sport);
++				spec->tun_udp_dport =
++					be16_to_cpu(act->tunnel->encap.dport);
++				spec->tun_udp_ttl = act->tunnel->key.ttl ?: 64;
++				spec->tun_udp_tos = act->tunnel->key.tos;
++				spec->tun_udp_hdr =
++					(u32)be64_to_cpu(act->tunnel->key.tun_id);
++				spec->tun_udp_flags =
++					(hlen == 32U ? ZX279133_WANID_UDP_F_GUE : 0U) |
++					ZX279133_WANID_UDP_F_SPORT;
++				spec->nat_users |= ZX279133_WANID_USER_UDP_TUN;
++			} else {
+ 				NL_SET_ERR_MSG_MOD(f->common.extack,
+-					"NPPT tunnel decap supports IPv4-in-IPv6 only");
++					"NPPT tunnel encap supports 4in6 or FOU/GUE UDP-IPv4 only");
+ 				return -EOPNOTSUPP;
+ 			}
+-			spec->tun_4in6 = ZX279133_WANID_4IN6_DECAP;
+-			spec->nat_users |= ZX279133_WANID_USER_4IN6;
++			break;
++		case FLOW_ACTION_TUNNEL_DECAP:
++			if (*ipv6 || spec->tun_4in6 || spec->tun_udp) {
++				NL_SET_ERR_MSG_MOD(f->common.extack,
++					"NPPT tunnel decap supports inner IPv4 single tunnel only");
++				return -EOPNOTSUPP;
++			}
++			if (act->tunnel &&
++			    ip_tunnel_info_af(act->tunnel) == AF_INET &&
++			    (act->tunnel->encap.type == TUNNEL_ENCAP_FOU ||
++			     act->tunnel->encap.type == TUNNEL_ENCAP_GUE)) {
++				u8 hlen = act->tunnel->encap.type ==
++						  TUNNEL_ENCAP_GUE ?
++					  32U : 28U;
++
++				if (act->tunnel->encap.flags ||
++				    !act->tunnel->key.u.ipv4.src ||
++				    !act->tunnel->key.u.ipv4.dst ||
++				    !act->tunnel->encap.sport ||
++				    !act->tunnel->encap.dport ||
++				    !zx279133_tun_udp_enabled(offload->np)) {
++					NL_SET_ERR_MSG_MOD(f->common.extack,
++						"NPPT FOU/GUE decap unavailable or invalid peer");
++					return -EOPNOTSUPP;
++				}
++				spec->tun_udp = ZX279133_WANID_UDP_TUN_DECAP;
++				spec->tun_udp_hlen = hlen;
++				spec->tun_udp_sip =
++					be32_to_cpu(act->tunnel->key.u.ipv4.src);
++				spec->tun_udp_dip =
++					be32_to_cpu(act->tunnel->key.u.ipv4.dst);
++				spec->tun_udp_sport =
++					be16_to_cpu(act->tunnel->encap.sport);
++				spec->tun_udp_dport =
++					be16_to_cpu(act->tunnel->encap.dport);
++				spec->tun_udp_hdr =
++					(u32)be64_to_cpu(act->tunnel->key.tun_id);
++				spec->tun_udp_flags =
++					(hlen == 32U ? ZX279133_WANID_UDP_F_GUE : 0U) |
++					ZX279133_WANID_UDP_F_SPORT;
++				spec->nat_users |= ZX279133_WANID_USER_UDP_TUN;
++			} else if (!act->tunnel &&
++				   zx279133_tun_4in6_enabled(offload->np)) {
++				spec->tun_4in6 = ZX279133_WANID_4IN6_DECAP;
++				spec->nat_users |= ZX279133_WANID_USER_4IN6;
++			} else {
++				NL_SET_ERR_MSG_MOD(f->common.extack,
++					"NPPT tunnel decap supports 4in6 or FOU/GUE UDP-IPv4 only");
++				return -EOPNOTSUPP;
++			}
+ 			break;
+ 		case FLOW_ACTION_VLAN_PUSH:
+ 			ret = zx279133_flow_vlan_push(act, data, f->common.extack);
+@@ -2035,7 +2158,9 @@
+ 		u32 dev_mtu = READ_ONCE(odev->mtu);
+ 		u32 encap_hlen = (*pppoe_sid ? PPPOE_SES_HLEN : 0U) +
+ 				 (spec->tun_4in6 == ZX279133_WANID_4IN6_ENCAP ?
+-				  sizeof(struct ipv6hdr) : 0U);
++				  sizeof(struct ipv6hdr) : 0U) +
++				 (spec->tun_udp == ZX279133_WANID_UDP_TUN_ENCAP ?
++				  spec->tun_udp_hlen : 0U);
+ 		u32 l3_mtu = dev_mtu > encap_hlen ? dev_mtu - encap_hlen : ETH_MIN_MTU;
+ 		spec->egress_mtu = clamp_t(u32, l3_mtu, 576U, 1996U);
+ 	}
+@@ -2157,6 +2282,20 @@
+ 				   "NPPT 4in6 decap requires WAN-to-LAN path");
+ 		return -EOPNOTSUPP;
+ 	}
++	if (spec->tun_udp == ZX279133_WANID_UDP_TUN_ENCAP &&
++	    (*ingress != ZX279133_FLOW_PORT_LAN ||
++	     *egress != ZX279133_FLOW_PORT_WAN)) {
++		NL_SET_ERR_MSG_MOD(f->common.extack,
++				   "NPPT UDP tunnel encap requires LAN-to-WAN path");
++		return -EOPNOTSUPP;
++	}
++	if (spec->tun_udp == ZX279133_WANID_UDP_TUN_DECAP &&
++	    (*ingress != ZX279133_FLOW_PORT_WAN ||
++	     *egress != ZX279133_FLOW_PORT_LAN)) {
++		NL_SET_ERR_MSG_MOD(f->common.extack,
++				   "NPPT UDP tunnel decap requires WAN-to-LAN path");
++		return -EOPNOTSUPP;
++	}
+ 	if (data->vlan.tagged &&
+ 	    ((*ipv6 && !v6_vlan_ok) ||
+ 	     (*ingress == *egress &&
+@@ -2356,6 +2495,17 @@
+ 	       !memcmp(a->tun_hl, b->tun_hl, sizeof(a->tun_hl)) &&
+ 	       a->egress_mtu == b->egress_mtu &&
+ 	       a->tun_4in6 == b->tun_4in6 &&
++	       a->tun_udp == b->tun_udp &&
++	       (!a->tun_udp ||
++		(a->tun_udp_hlen == b->tun_udp_hlen &&
++		 a->tun_udp_sip == b->tun_udp_sip &&
++		 a->tun_udp_dip == b->tun_udp_dip &&
++		 a->tun_udp_sport == b->tun_udp_sport &&
++		 a->tun_udp_dport == b->tun_udp_dport &&
++		 a->tun_udp_ttl == b->tun_udp_ttl &&
++		 a->tun_udp_tos == b->tun_udp_tos &&
++		 a->tun_udp_hdr == b->tun_udp_hdr &&
++		 a->tun_udp_flags == b->tun_udp_flags)) &&
+ 	       a->nat_users == b->nat_users &&
+ 	       a->ingress == b->ingress && a->egress == b->egress &&
+ 	       a->ingress_base_ifindex == b->ingress_base_ifindex &&
+@@ -2387,6 +2537,8 @@
+ 		frame += PPPOE_SES_HLEN;
+ 	if (entry->tun_4in6)
+ 		frame += sizeof(struct ipv6hdr);
++	if (entry->tun_udp == ZX279133_WANID_UDP_TUN_DECAP)
++		frame += entry->tun_udp_hlen;
+ 	if (entry->wan_vlan)
+ 		frame += VLAN_HLEN;
+ 	frame *= packets;
+@@ -2467,6 +2619,17 @@
+ 	       !memcmp(a->tun_hl, b->tun_hl, sizeof(a->tun_hl)) &&
+ 	       a->egress_mtu == b->egress_mtu &&
+ 	       a->tun_4in6 == b->tun_4in6 &&
++	       a->tun_udp == b->tun_udp &&
++	       (!a->tun_udp ||
++		(a->tun_udp_hlen == b->tun_udp_hlen &&
++		 a->tun_udp_sip == b->tun_udp_sip &&
++		 a->tun_udp_dip == b->tun_udp_dip &&
++		 a->tun_udp_sport == b->tun_udp_sport &&
++		 a->tun_udp_dport == b->tun_udp_dport &&
++		 a->tun_udp_ttl == b->tun_udp_ttl &&
++		 a->tun_udp_tos == b->tun_udp_tos &&
++		 a->tun_udp_hdr == b->tun_udp_hdr &&
++		 a->tun_udp_flags == b->tun_udp_flags)) &&
+ 	       a->nat_users == b->nat_users &&
+ 	       a->ingress == b->ingress && a->egress == b->egress &&
+ 	       a->ingress_base_ifindex == b->ingress_base_ifindex &&
+@@ -2755,6 +2918,8 @@
+ #endif
+ 	entry->nat_users = spec.nat_users;
+ 	entry->tun_4in6 = spec.tun_4in6;
++	entry->tun_udp = spec.tun_udp;
++	entry->tun_udp_hlen = spec.tun_udp_hlen;
+ 	entry->snat = !!(spec.nat_users & ZX279133_WANID_USER_SNAT);
+ 	write_pnet(&entry->net, dev_net(bind_dev));
+ 	entry->fblock = block->fblock;
+@@ -2837,6 +3002,9 @@
+ 				else if (peer->tun_4in6)
+ 					NL_SET_ERR_MSG_MOD(f->common.extack,
+ 						"stacked PPPoE + 4in6 offload is disabled");
++				else if (peer->tun_udp)
++					NL_SET_ERR_MSG_MOD(f->common.extack,
++						"stacked PPPoE + UDP tunnel offload is disabled");
+ 				else
+ 					NL_SET_ERR_MSG_MOD(f->common.extack,
+ 						"PPPoE LAN route is unsupported");
+@@ -2922,6 +3090,8 @@
+ 	if ((entry->lan_routed && spec.pppoe_sid) ||
+ 	    (spec.tun_4in6 && spec.pppoe_sid &&
+ 	     !READ_ONCE(tun_4in6_pppoe)) ||
++	    (spec.tun_udp && spec.pppoe_sid &&
++	     !READ_ONCE(tun_udp_pppoe)) ||
+ 	    (spec.egress == ZX279133_FLOW_PORT_WAN &&
+ 	     !zte_nppt_wan_mac_admitted(offload->np,
+ 					spec.data.eth.h_source))) {
+@@ -2933,6 +3103,9 @@
+ 		else if (spec.tun_4in6)
+ 			NL_SET_ERR_MSG_MOD(f->common.extack,
+ 					   "stacked PPPoE + 4in6 offload is disabled");
++		else if (spec.tun_udp)
++			NL_SET_ERR_MSG_MOD(f->common.extack,
++					   "stacked PPPoE + UDP tunnel offload is disabled");
+ 		else
+ 			NL_SET_ERR_MSG_MOD(f->common.extack,
+ 					   "PPPoE LAN route is unsupported");
+@@ -3003,6 +3176,12 @@
+ 			ret = -EOPNOTSUPP;
+ 			goto out_free;
+ 		}
++		if (!!spec.tun_udp != !!peer->tun_udp) {
++			NL_SET_ERR_MSG_MOD(f->common.extack,
++				"NPPT UDP tunnel reverse action does not match upstream peer");
++			ret = -EOPNOTSUPP;
++			goto out_free;
++		}
+ 		if ((spec.data.vlan.tagged || spec.data.vlan_push ||
+ 		     peer->spec.data.vlan.tagged || peer->spec.data.vlan_push) &&
+ 		    !zx279133_flow_vlan_peer_matches(&spec.data, &peer->spec.data,
+@@ -3020,6 +3199,13 @@
+ 		    !READ_ONCE(tun_4in6_pppoe)) {
+ 			NL_SET_ERR_MSG_MOD(f->common.extack,
+ 				"stacked PPPoE + 4in6 offload is disabled");
++			ret = -EOPNOTSUPP;
++			goto out_free;
++		}
++		if (pppoe && spec.tun_udp &&
++		    !READ_ONCE(tun_udp_pppoe)) {
++			NL_SET_ERR_MSG_MOD(f->common.extack,
++				"stacked PPPoE + UDP tunnel offload is disabled");
+ 			ret = -EOPNOTSUPP;
+ 			goto out_free;
+ 		}
+@@ -3135,6 +3321,17 @@
+ 			memcpy(profile.hl_words, spec.tun_hl,
+ 			       sizeof(profile.hl_words));
+ 		}
++	} else if (spec.tun_udp) {
++		profile.tun_udp = spec.tun_udp;
++		profile.tun_udp_hlen = spec.tun_udp_hlen;
++		profile.tun_udp_sip = spec.tun_udp_sip;
++		profile.tun_udp_dip = spec.tun_udp_dip;
++		profile.tun_udp_sport = spec.tun_udp_sport;
++		profile.tun_udp_dport = spec.tun_udp_dport;
++		profile.tun_udp_ttl = spec.tun_udp_ttl;
++		profile.tun_udp_tos = spec.tun_udp_tos;
++		profile.tun_udp_hdr = spec.tun_udp_hdr;
++		profile.tun_udp_flags = spec.tun_udp_flags;
+ 	}
+ 	if (pppoe && entry->upstream) {
+ 		profile.pppoe = ZX279133_WANID_PPPOE_PUSH;
+@@ -3237,6 +3434,10 @@
+ 		zx279133_flows_erase(offload, f->cookie);
+ 		goto out_clear_ikey;
+ 	}
++	if (entry->tun_udp == ZX279133_WANID_UDP_TUN_ENCAP)
++		offload->tun_udp_encap_added++;
++	else if (entry->tun_udp == ZX279133_WANID_UDP_TUN_DECAP)
++		offload->tun_udp_decap_added++;
+ 	/* An unindexed entry only keeps its reply in software. */
+ 	if (entry->upstream) {
+ 		ret = rhashtable_lookup_insert_fast(&offload->reply_flows,
+@@ -3911,11 +4112,12 @@
+ 				   entry->tun_4in6);
+ 			continue;
+ 		}
+-		seq_printf(s, "%16phN %s %s wanid %u pppoe %d tun4in6 %u snat %d snat6 %d dnat6 %d age %u wan_vlan %d queue %u",
++		seq_printf(s, "%16phN %s %s wanid %u pppoe %d tun4in6 %u tun_udp %u snat %d snat6 %d dnat6 %d age %u wan_vlan %d queue %u",
+ 			   entry->key, entry->lan_routed ? "lan" :
+ 			   entry->upstream ? "up" : "down",
+ 			   entry->full ? "full" : "multi", entry->wanid,
+-			   entry->pppoe, entry->tun_4in6, entry->snat,
++			   entry->pppoe, entry->tun_4in6, entry->tun_udp,
++			   entry->snat,
+ 			   !!(entry->nat_users & ZX279133_WANID_USER_SNAT6),
+ 			   !!(entry->nat_users & ZX279133_WANID_USER_DNAT6),
+ 			   entry->age,
+@@ -3934,6 +4136,10 @@
+ 				   entry->stat, packets, bytes);
+ 		seq_putc(s, '\n');
+ 	}
++	seq_printf(s, "udp_tun_stats encap_added=%llu decap_added=%llu flushes=%llu\n",
++		   offload->tun_udp_encap_added,
++		   offload->tun_udp_decap_added,
++		   offload->tun_udp_flushes);
+ 	zte_nppt_hosts_show(offload->np, s);
+ 	mutex_unlock(&offload->lock);
+ 	zte_nppt_end(offload->np);
+@@ -4008,7 +4214,7 @@
+ 	struct zx279133_flow_entry *entry;
+ 	struct hlist_node *tmp;
+ 	u32 bkt;
+-	bool overflow, overflow6, retired = false;
++	bool overflow, overflow6, tun_flush_all, retired = false;
+ 	u8 dead_cnt, dead6_cnt, dead_mac_cnt, neigh_cnt;
+ 	int ret;
+ 
+@@ -4055,6 +4261,8 @@
+ 		memcpy(neigh_ev, offload->neigh_ev,
+ 		       neigh_cnt * sizeof(neigh_ev[0]));
+ 	offload->neigh_ev_count = 0;
++	tun_flush_all = offload->tun_flush_all;
++	offload->tun_flush_all = false;
+ 	spin_unlock_bh(&offload->addr_lock);
+ 
+ 	mutex_lock(&offload->lock);
+@@ -4121,8 +4329,40 @@
+ 			continue;
+ 		}
+ 
++		if (entry->spec.tun_udp) {
++			__be32 usip = cpu_to_be32(entry->spec.tun_udp_sip);
++			__be32 udip = cpu_to_be32(entry->spec.tun_udp_dip);
++			__be32 local_ip = entry->spec.tun_udp ==
++						  ZX279133_WANID_UDP_TUN_ENCAP ?
++					  usip : udip;
++
++			if (tun_flush_all || overflow ||
++			    !zx279133_ipv4_local_active(read_pnet(&entry->net),
++							local_ip))
++				match = true;
++			for (k = 0; !match && k < dead_cnt; k++) {
++				if (usip == dead[k] || udip == dead[k])
++					match = true;
++			}
++			if (!match && !entry->spec.pppoe_sid &&
++			    entry->spec.tun_udp == ZX279133_WANID_UDP_TUN_ENCAP) {
++				for (k = 0; !match && k < neigh_cnt; k++) {
++					if (neigh_ev[k].family != AF_INET ||
++					    udip != neigh_ev[k].v4)
++						continue;
++					if (!neigh_ev[k].valid ||
++					    !ether_addr_equal(
++						    entry->spec.data.eth.h_dest,
++						    neigh_ev[k].ha))
++						match = true;
++				}
++			}
++			if (match)
++				offload->tun_udp_flushes++;
++		}
++
+ 		if (entry->spec.tun_4in6) {
+-			if (overflow6)
++			if (tun_flush_all || overflow6)
+ 				match = true;
+ 			if (!match && (dead6_cnt || neigh_cnt)) {
+ 				struct in6_addr tun_s, tun_d;
+@@ -4167,7 +4407,8 @@
+ 			}
+ 		}
+ 		if (!match && !entry->spec.pppoe_sid &&
+-		    entry->spec.tun_4in6 != ZX279133_WANID_4IN6_ENCAP) {
++		    entry->spec.tun_4in6 != ZX279133_WANID_4IN6_ENCAP &&
++		    entry->spec.tun_udp != ZX279133_WANID_UDP_TUN_ENCAP) {
+ 			for (k = 0; !match && k < neigh_cnt; k++) {
+ 				if (neigh_ev[k].family != AF_INET ||
+ 				    entry->spec.xlate.dst_addr !=
+@@ -4482,7 +4723,37 @@
+ static struct notifier_block zx279133_offload_netevent_nb = {
+ 	.notifier_call = zx279133_offload_netevent,
+ };
++
++static int zx279133_offload_netdev_event(struct notifier_block *nb,
++					 unsigned long event, void *ptr)
++{
++	struct net_device *dev = netdev_notifier_info_to_dev(ptr);
++	struct zx279133_flow_offload *offload;
++
++	if (!dev)
++		return NOTIFY_DONE;
++	if (event != NETDEV_CHANGEADDR &&
++	    !(event == NETDEV_CHANGE &&
++	      (dev->type == ARPHRD_TUNNEL || dev->type == ARPHRD_TUNNEL6)))
++		return NOTIFY_DONE;
+ 
++	mutex_lock(&zx279133_offload_instances_lock);
++	list_for_each_entry(offload, &zx279133_offload_instances, instance_node) {
++		if (READ_ONCE(offload->detached))
++			continue;
++		spin_lock_bh(&offload->addr_lock);
++		offload->tun_flush_all = true;
++		spin_unlock_bh(&offload->addr_lock);
++		mod_delayed_work(system_dfl_wq, &offload->addr_work, 0);
++	}
++	mutex_unlock(&zx279133_offload_instances_lock);
++	return NOTIFY_DONE;
++}
++
++static struct notifier_block zx279133_offload_netdev_nb = {
++	.notifier_call = zx279133_offload_netdev_event,
++};
++
+ static struct zte_nppt *zx279133_sqm_active_np;
+ 
+ static void zx279133_sqm_hw_sync_port_hint(u16 port, u8 hint)
+@@ -6563,9 +6834,12 @@
+ 	ret = register_netevent_notifier(&zx279133_offload_netevent_nb);
+ 	if (ret)
+ 		goto err_inet6;
+-	ret = misc_register(&zx279133_ctl_misc);
++	ret = register_netdevice_notifier(&zx279133_offload_netdev_nb);
+ 	if (ret)
+ 		goto err_netevent;
++	ret = misc_register(&zx279133_ctl_misc);
++	if (ret)
++		goto err_netdev;
+ 	ret = flow_indr_dev_register(zx279133_offload_indr_setup_cb,
+ 				     &zx279133_indr_cookie);
+ 	if (ret)
+@@ -6581,6 +6855,8 @@
+ 				 zx279133_flow_block_release);
+ err_misc:
+ 	misc_deregister(&zx279133_ctl_misc);
++err_netdev:
++	unregister_netdevice_notifier(&zx279133_offload_netdev_nb);
+ err_netevent:
+ 	unregister_netevent_notifier(&zx279133_offload_netevent_nb);
+ err_inet6:
+@@ -6600,6 +6876,7 @@
+ 				 &zx279133_indr_cookie,
+ 				 zx279133_flow_block_release);
+ 	misc_deregister(&zx279133_ctl_misc);
++	unregister_netdevice_notifier(&zx279133_offload_netdev_nb);
+ 	unregister_netevent_notifier(&zx279133_offload_netevent_nb);
+ #if IS_ENABLED(CONFIG_IPV6)
+ 	unregister_inet6addr_notifier(&zx279133_offload_inet6addr_nb);

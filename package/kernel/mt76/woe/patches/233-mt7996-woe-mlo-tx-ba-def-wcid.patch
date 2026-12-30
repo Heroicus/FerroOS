@@ -1,13 +1,9 @@
-Subject: [PATCH] mt7996: resolve def_wcid before checking WOE TX BA state
-
-For MLO stations, mt7996_ampdu_action() tracks TX Block Ack state on
-msta->deflink.wcid.ampdu_state. Secondary link WCIDs never have their own
-ampdu_state bit set, so resolve def_wcid in mt7996_count_tx_free() before
-testing bit 0 and invoking mt7996_zte_woe_check_tx_ba().
+Subject: [PATCH] wifi: mt76: resolve the primary WCID before checking direct TX BA
 
 --- a/mt7996/mac.c
 +++ b/mt7996/mac.c
-@@ -1628,10 +1628,12 @@
+@@ -1558,10 +1558,12 @@
+ 
  	link = container_of(wcid, struct mt7996_sta_link, wcid);
  	if (hw) {
 +		struct mt76_wcid *def_wcid = READ_ONCE(wcid->def_wcid) ?: wcid;
@@ -21,4 +17,3 @@ testing bit 0 and invoking mt7996_zte_woe_check_tx_ba().
  	}
  	if (host)
  		atomic64_add(host, &link->host_free);
- }

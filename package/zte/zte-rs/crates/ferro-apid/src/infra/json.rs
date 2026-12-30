@@ -3,7 +3,58 @@
 
 use std::collections::BTreeMap;
 
+pub(crate) use ferro_common::json::JsonValue;
+
 use crate::http::{extract_json_bool, extract_json_string, extract_json_u64};
+
+/// Default recursion nesting depth ceiling for untrusted JSON-RPC payloads.
+pub(crate) const MAX_RPC_JSON_DEPTH: usize = 16;
+
+/// Verify that a JSON string's container nesting (`{}` / `[]`) does not exceed `max_depth`.
+/// Ignores braces/brackets inside string literals.
+pub(crate) fn check_json_nesting_depth(input: &str, max_depth: usize) -> Result<(), String> {
+    let bytes = input.as_bytes();
+    let mut i = 0usize;
+    let mut depth = 0usize;
+    let mut in_str = false;
+    let mut esc = false;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_str {
+            if esc {
+                esc = false;
+            } else if b == b'\\' {
+                esc = true;
+            } else if b == b'"' {
+                in_str = false;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'"' => in_str = true,
+            b'{' | b'[' => {
+                depth += 1;
+                if depth > max_depth {
+                    return Err(format!("JSON nesting depth exceeds limit ({max_depth})"));
+                }
+            }
+            b'}' | b']' => {
+                depth = depth.saturating_sub(1);
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    Ok(())
+}
+
+/// Zero-dependency strict RFC 8259 JSON parser enforcing a caller-chosen nesting ceiling (`<= 16` for `/ubus`).
+pub(crate) fn parse_json_value_bounded(input: &str, max_depth: usize) -> Result<JsonValue, String> {
+    check_json_nesting_depth(input, max_depth)?;
+    JsonValue::parse(input)
+}
 
 /// Extract a balanced raw RFC-8259 JSON value slice for a top-level (`depth == 1`) `"key": <val>`.
 ///
@@ -622,10 +673,27 @@ mod tests {
             extract_json_string_array(r#"{"s": null}"#, "s"),
             Some(vec![])
         );
-        assert_eq!(
-            extract_json_string_array(r#"{"s": "  "}"#, "s"),
-            Some(vec![])
-        );
+        assert_eq!(extract_json_string_array(r#"{"s": "  "}"#, "s"), Some(vec![]));
         assert_eq!(extract_json_string_array(r#"{"s": 123}"#, "s"), None);
+    }
+
+    #[test]
+    fn parse_json_value_bounded_enforces_depth_and_escapes() {
+        // Valid nested object with unicode escapes and string braces
+        let ok = parse_json_value_bounded(
+            r#"{"jsonrpc":"2.0","id":1,"method":"call","params":["sid","uci","get",{"text":"[[[{{{\u4e2d\u6587"}]}"#,
+            MAX_RPC_JSON_DEPTH,
+        )
+        .expect("valid json");
+        assert_eq!(ok.get_str("method"), Some("call"));
+        let serialized = ok.to_json_string();
+        assert!(serialized.contains("\"method\":\"call\""));
+        assert!(serialized.contains("中文"));
+
+        // Depth 16 accepted, depth 17 rejected
+        let d16 = format!("{}1{}", "[".repeat(16), "]".repeat(16));
+        assert!(parse_json_value_bounded(&d16, 16).is_ok());
+        let d17 = format!("{}1{}", "[".repeat(17), "]".repeat(17));
+        assert!(parse_json_value_bounded(&d17, 16).is_err());
     }
 }

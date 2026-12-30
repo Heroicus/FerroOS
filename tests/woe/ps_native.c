@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 // The native queue path has no private holding FIFO, page pool or pressure
 // worker. Exercise the active mac80211 sampling/airtime helpers on the actual
-// queue objects instead. The Python runner supplies those helpers from 381.
+// queue objects instead. The Python runner supplies those helpers from mac80211.
 #include <stdio.h>
 #include <string.h>
 
@@ -53,7 +53,7 @@ int main(int argc, char **argv)
         assert(!ieee80211_txq_airtime_check(&local.hw, &q[0].txq));
         aql_disable = true;
         assert(ieee80211_txq_airtime_check(&local.hw, &q[0].txq));
-        assert(!ieee80211_txq_aql_pending(&local.hw, &q[0].txq));
+        assert(ieee80211_txq_aql_pending(&local.hw, &q[0].txq) == 1500);
     } else if (!strcmp(name, "draining")) {
         q[0].tin.backlog_packets = 12;
         q[0].frags.qlen = 4;

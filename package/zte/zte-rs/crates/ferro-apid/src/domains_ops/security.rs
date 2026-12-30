@@ -1927,6 +1927,9 @@ pub fn handle_security_access_get(
     let force_https = uh_sec
         .map(|s| s.opt_bool("redirect_https", false))
         .unwrap_or(false);
+    let ubus_mode = crate::ubus_rpc::read_ubus_rpc_mode(sysroot);
+    w.kv_str("ubus_rpc_mode", ubus_mode.as_str());
+    w.kv_bool("ubus_rpc_enabled", ubus_mode != crate::ubus_rpc::UbusRpcMode::Off);
     w.key_obj("uhttpd");
     w.kv_bool("redirect_https", force_https);
     w.kv_bool("force_https", force_https);
@@ -1976,7 +1979,8 @@ pub fn handle_security_access_post(
         || extract_json_bool_flex(body, "root_password_auth").is_some()
         || extract_json_string(body, "interface").is_some()
         || extract_json_bool_flex(body, "redirect_https").is_some()
-        || extract_json_bool_flex(body, "force_https").is_some();
+        || extract_json_bool_flex(body, "force_https").is_some()
+        || extract_json_string(body, "ubus_rpc_mode").is_some();
 
     let action = explicit_action.unwrap_or_else(|| {
         if has_access_settings && extract_json_string(body, "key").is_none() {
@@ -2015,6 +2019,20 @@ pub fn handle_security_access_post(
         }
         let redirect_https = extract_json_bool_flex(body, "redirect_https")
             .or_else(|| extract_json_bool_flex(body, "force_https"));
+        let ubus_rpc_mode = match extract_json_string(body, "ubus_rpc_mode") {
+            Some(raw) => match crate::ubus_rpc::UbusRpcMode::parse(&raw) {
+                Some(m) => Some(m),
+                None => {
+                    return HttpResponse::error_json(
+                        400,
+                        "VALIDATION_ERROR",
+                        "ubus_rpc_mode must be 'readonly', 'full', or 'off'",
+                        request_id,
+                    );
+                }
+            },
+            None => None,
+        };
 
         let ak_path = resolve_in_sysroot(sysroot, "/etc/dropbear/authorized_keys");
         if (pw_auth == Some(false) || root_pw_auth == Some(false))
@@ -2034,6 +2052,7 @@ pub fn handle_security_access_post(
         let dropbear_touched =
             port.is_some() || pw_auth.is_some() || root_pw_auth.is_some() || iface.is_some();
         let uhttpd_touched = redirect_https.is_some();
+        let ferro_access_touched = ubus_rpc_mode.is_some();
 
         let uh_raw = fs::read_to_string(&uh_path).unwrap_or_default();
         let uh_secs = parse_uci_file(&uh_path);
@@ -2047,7 +2066,7 @@ pub fn handle_security_access_post(
         let schedule_https_reload = live && rh_changed;
 
         let mut tx_commit: Option<TxCommitResult> = None;
-        if dropbear_touched || uhttpd_touched {
+        if dropbear_touched || uhttpd_touched || ferro_access_touched {
             let mut bundle = TxBundle::new("system_access");
             if dropbear_touched {
                 let db_raw = fs::read_to_string(&db_path).unwrap_or_default();
@@ -2100,6 +2119,17 @@ pub fn handle_security_access_post(
                         uh_doc.sections.len() - 1
                     });
                 uh_doc.sections[uh_idx].set_option("redirect_https", if rh { "1" } else { "0" });
+                // Keep both /api and /ubus proxied to ferro-apid UDS under HTTPS :443 mode.
+                const API_PROXY: &str = "/api=unix:/run/ferro/apid.sock";
+                const UBUS_PROXY: &str = "/ubus=unix:/run/ferro/apid.sock";
+                let mut prefixes = uh_doc.sections[uh_idx].get_list("proxy_prefix");
+                if !prefixes.iter().any(|p| p == API_PROXY) {
+                    prefixes.push(API_PROXY.to_string());
+                }
+                if !prefixes.iter().any(|p| p == UBUS_PROXY) {
+                    prefixes.push(UBUS_PROXY.to_string());
+                }
+                uh_doc.sections[uh_idx].set_list("proxy_prefix", &prefixes);
                 bundle = bundle.with_file(TxFileChange::uci(
                     "uhttpd",
                     "/etc/config/uhttpd",
@@ -2113,6 +2143,29 @@ pub fn handle_security_access_post(
                         .with_hook(ReloadHook::UhttpdHttps)
                         .with_redirect_url(Some(format!("{scheme}://{host}/")));
                 }
+            }
+            if let Some(mode) = ubus_rpc_mode {
+                let ferro_path = resolve_in_sysroot(sysroot, "/etc/config/ferro");
+                let ferro_raw = fs::read_to_string(&ferro_path).unwrap_or_default();
+                let mut ferro_doc = UciDoc::parse(&ferro_raw);
+                let acc_idx = ferro_doc
+                    .sections
+                    .iter()
+                    .position(|s| s.stype == "access" && s.name.as_deref() == Some("access"))
+                    .or_else(|| ferro_doc.sections.iter().position(|s| s.stype == "access"))
+                    .unwrap_or_else(|| {
+                        ferro_doc
+                            .sections
+                            .push(UciDocSection::new_named("access", "access"));
+                        ferro_doc.sections.len() - 1
+                    });
+                ferro_doc.sections[acc_idx].set_option("ubus_rpc_mode", mode.as_str());
+                bundle = bundle.with_file(TxFileChange::uci(
+                    "ferro",
+                    "/etc/config/ferro",
+                    ferro_doc.render(),
+                    0o644,
+                ));
             }
 
             let is_class_a = dropbear_touched || rh_changed;
@@ -2163,6 +2216,10 @@ pub fn handle_security_access_post(
         w.kv_str("action", &action);
         w.kv_bool("saved", true);
         w.kv_bool("applied_live", live);
+        w.kv_str(
+            "ubus_rpc_mode",
+            crate::ubus_rpc::read_ubus_rpc_mode(sysroot).as_str(),
+        );
         w.kv_bool("reloading_http_plane", schedule_https_reload);
         if let Some(ref tx) = tx_commit {
             tx.to_json_fields(&mut w);
@@ -2634,8 +2691,43 @@ mod tests {
         assert!(acc_ok_body.contains("\"tx_id\":\"tx-"), "{acc_ok_body}");
         assert!(acc_ok_body.contains("\"tx\":{"), "{acc_ok_body}");
         assert!(acc_ok_body.contains("\"redirect_url\":\"https://"), "{acc_ok_body}");
+        let uh_after = fs::read_to_string(sysroot.join("etc/config/uhttpd")).unwrap();
+        assert!(uh_after.contains("/api=unix:/run/ferro/apid.sock"), "{uh_after}");
+        assert!(uh_after.contains("/ubus=unix:/run/ferro/apid.sock"), "{uh_after}");
         let _ = crate::infra::tx::confirm_tx(Some(&sysroot), None, None);
 
+        // ubus_rpc_mode validation + GET/POST roundtrip
+        let auth_ro = AuthEngine::new(crate::auth::AuthConfig::for_test_only("root", "Pass#1"));
+        let g0 = handle_security_access_get(Some(&sysroot), &auth_ro, &board);
+        assert!(resp_body(&g0).contains(r#""ubus_rpc_mode":"readonly""#));
+        assert_eq!(
+            handle_security_access_post(
+                &make_post("/api/security/access", r#"{"ubus_rpc_mode":"bogus"}"#),
+                Some(&sysroot),
+                &board,
+                "req-ubus-bad",
+            )
+            .status,
+            400
+        );
+        let u_full = handle_security_access_post(
+            &make_post("/api/security/access", r#"{"ubus_rpc_mode":"full"}"#),
+            Some(&sysroot),
+            &board,
+            "req-ubus-full",
+        );
+        assert_eq!(u_full.status, 200);
+        assert!(resp_body(&u_full).contains(r#""ubus_rpc_mode":"full""#));
+        let g1 = handle_security_access_get(Some(&sysroot), &auth_ro, &board);
+        assert!(resp_body(&g1).contains(r#""ubus_rpc_mode":"full""#));
+        let u_off = handle_security_access_post(
+            &make_post("/api/security/access", r#"{"ubus_rpc_mode":"off"}"#),
+            Some(&sysroot),
+            &board,
+            "req-ubus-off",
+        );
+        assert_eq!(u_off.status, 200);
+        assert!(resp_body(&u_off).contains(r#""ubus_rpc_mode":"off""#));
 
         let _ = fs::remove_dir_all(&dir);
     }

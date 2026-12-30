@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: GPL-2.0-only
-// FerroOS 6.1.5 Precision Hardware Engine Instrument & 17-Minute RAM Blackbox Console
+// FerroOS 6.2.0 Precision Hardware Engine Instrument & 17-Minute RAM Blackbox Console
 
 import {
   h,
   clearEl,
+  patchChildren,
+  onEvent,
   copyText,
   exportStamp,
   downloadBlob,
@@ -45,6 +47,7 @@ const GOV_LABEL = {
 };
 
 const arr = (x) => (Array.isArray(x) ? x : []);
+const liveEl = (el) => el?.__ferroLive || el;
 const cat = (...a) => a.filter(Boolean).join(' · ') || '--';
 const chipOf = (id) =>
   id === 'g7615v2' ? 'MT7916 (Wi-Fi 6)' : id === 'g7715v5' ? 'QCN9224 (Wi-Fi 7)' : /^(g100|f7715tv3)/.test(id) ? 'MT7993 (Wi-Fi 7)' : 'Wi-Fi 无线射频';
@@ -103,10 +106,6 @@ const tTone = (v) => {
   const t = num(v);
   return t === null ? 'muted' : t >= 80 ? 'danger' : t >= 65 ? 'warn' : 'ok';
 };
-const tStatus = (v) => {
-  const t = num(v);
-  return t === null ? '待采集' : t >= 80 ? '偏高告警' : t >= 65 ? '温升关注' : '散热优良';
-};
 const toast = (ctx, m, t = 'info', ttl) => ctx.store?.toast?.(m, t, ttl);
 const go = (ctx, r) => () => ctx.store?.navigate?.(r);
 
@@ -139,7 +138,15 @@ const anomTone = (m) => {
   return !a.length ? 'ok' : a.some((x) => x.tone === 'danger') ? 'danger' : a.some((x) => x.tone === 'warn') ? 'warn' : 'info';
 };
 
-const D = (c, ...k) => h('div', c ? { class: c } : null, ...k);
+const isPlainProps = (v) => Boolean(v && typeof v === 'object' && !Array.isArray(v) && !('nodeType' in v) && typeof v.appendChild !== 'function');
+const D = (c, ...k) => {
+  if (k.length && isPlainProps(k[0])) {
+    const [props, ...rest] = k;
+    const cls = [c, props.class].filter(Boolean).join(' ');
+    return h('div', { ...props, ...(cls ? { class: cls } : {}) }, ...rest);
+  }
+  return h('div', c ? { class: c } : null, ...k);
+};
 const S = (c, ...k) => h('span', c ? { class: c } : null, ...k);
 const dot = (t = 'muted') => h('span', { class: `status-dot${/^(ok|warn|danger|info)$/.test(t) ? ` is-${t}` : ''}`, 'aria-hidden': 'true' });
 const B = (l, fn, c = '', ex = null) => h('button', { type: 'button', class: `btn btn-sm${c ? ` ${c}` : ''}`, onClick: fn, ...ex }, l);
@@ -325,19 +332,6 @@ function buildSecCard(ctx, sec, err, diagPre) {
   return renderCard(cHead('硬件加密协处理引擎', rb(bt, bl), navB(ctx, 'security/vpn', 'VPN 设置')), D('stack', ...nodes));
 }
 
-function buildThermalCell(name, val) {
-  const tone = tTone(val);
-  const t = num(val);
-  const pct = t === null ? 0 : Math.max(8, Math.min(100, Math.round(((t - 20) / 75) * 100)));
-  const barCol = tone === 'danger' ? 'var(--danger)' : tone === 'warn' ? 'var(--warn)' : 'var(--ok)';
-  return D(
-    'metric-cell',
-    D('spread', D('row', dot(tone), S('t-caption t-muted', name)), S('t-micro t-muted', tStatus(t))),
-    D('spread', h('strong', { class: 'mono t-title' }, fTmp(t)), S('t-micro mono t-muted', t !== null ? '阈值 85°C' : '--')),
-    D('meter-track', h('i', { style: { width: `${pct}%`, background: barCol } }))
-  );
-}
-
 function buildHwDiag(ctx, st, act) {
   const { diag, ov, rad, cli, sec, errs, upd, prb } = st;
   const hasCore = Boolean(diag || ov);
@@ -398,27 +392,7 @@ function buildHwDiag(ctx, st, act) {
     return k ? Math.round(k / 1000) : null;
   };
   const c0M = khzM(hc.cpu0_khz, sl.cpu_cur_khz);
-  const c1M = khzM(hc.cpu1_khz, hc.cpu0_khz, sl.cpu_cur_khz);
-  const cMax = khzM(hc.max_khz, sl.cpu_max_khz) || pos(diag?.cpu_opp_max_mhz);
   const cTot = num(hc.total_pct);
-  const c0P = num(hc.cpu0_pct, hc.total_pct);
-  const c1P = num(hc.cpu1_pct, hc.total_pct);
-  const rawCorePcts = Array.isArray(hc.per_core_pct) && hc.per_core_pct.length ? hc.per_core_pct
-    : Array.isArray(hc.cores_pct) && hc.cores_pct.length ? hc.cores_pct : null;
-  const rawCoreKhz = Array.isArray(hc.per_core_khz) && hc.per_core_khz.length ? hc.per_core_khz : null;
-  const nCores = Math.max(
-    rawCorePcts ? rawCorePcts.length : 0,
-    rawCoreKhz ? rawCoreKhz.length : 0,
-    +(hc.core_count || hc.cores || hm.device?.cpu_cores || ov?.board_capabilities?.cpu_cores || 0),
-    2,
-  );
-  const coreSummary = Array.from({ length: nCores }, (_, i) => {
-    const pv = rawCorePcts ? num(rawCorePcts[i]) : (i === 0 ? c0P : i === 1 ? c1P : cTot);
-    const mv = rawCoreKhz ? khzM(rawCoreKhz[i], hc.cpu0_khz, sl.cpu_cur_khz) : (i === 0 ? c0M : i === 1 ? c1M : c0M);
-    return nCores <= 4
-      ? `核心${i} ${fPct(pv, 0)}${mv ? ` (${mv}M)` : ''}`
-      : `C${i} ${fPct(pv, 0)}`;
-  }).join(' · ');
   const rawGov = String(hc.governor || sl.cpu_gov || '').trim().toLowerCase();
   const govText = GOV_LABEL[rawGov] || rawGov || '自动调频';
   const memT = pos(hMem.total_kb, sl.mem_total_kb, ov?.memory?.total_kb);
@@ -428,6 +402,7 @@ function buildHwDiag(ctx, st, act) {
   const tW24 = num(ht.wifi24_c, sl.temp_wifi24_c);
   const tOpt = num(ht.optical_c, hp.temp_c);
   const ponOpt = optMeta(hp.rx_dbm);
+  const hasPon = (ctx.board?.capabilities?.has_pon ?? ov?.capabilities?.has_pon) !== false;
 
   const bands = arr(wl.bands);
   const radios = arr(rad?.radios);
@@ -480,51 +455,24 @@ function buildHwDiag(ctx, st, act) {
   if (hwZero) root.appendChild(actAlert('warn', '当前活跃连接尚未命中硬件转发流表', `活跃连接 ${fi(ctTot)} 条，硬件流表 0 条（软件快转 ${fi(ctSw)} 条）。`, '流控设置', go(ctx, 'traffic/qos')));
   if (mloWarn || deg.length) root.appendChild(actAlert('danger', deg.length ? `${deg.join(' / ')} 无线射频未广播` : 'Wi-Fi 7 MLO 双频聚合待就绪', cat(num(mlo?.links) !== null && `活跃链路 ${mlo.links}/2`, mlo?.reason || mlo?.last_error || '请检查无线信道与频宽配置'), '无线设置', go(ctx, 'wireless/radios')));
 
-  // Row 1: Compact Dual-Panel — Core Compute/Memory/Optical + 4-Way Precision Thermal
+  // Compact 1-Row Chip Health Bar (generic CPU/RAM/4-temp lives in #overview/resources)
   const maxTemp = [tSoc, tW5, tW24, tOpt].filter((x) => x !== null).reduce((m, x) => Math.max(m, x), -Infinity);
   const thermTone = Number.isFinite(maxTemp) ? tTone(maxTemp) : 'muted';
-  const coreCard = renderCard(
-    cHead('核心算力、内存与光路', rb(cTot >= 85 ? 'danger' : 'ok', c0M ? `${c0M} MHz · ${govText}` : govText), navB(ctx, 'overview/resources', '系统资源')),
+  const chipHealthBar = renderCard(
+    null,
     D(
-      'grid-2',
-      metricTile(
-        nCores === 2 ? '双核处理器占用' : `${nCores} 核处理器占用`,
-        cTot !== null ? `${Math.round(cTot)}%` : c0M ? `${c0M} MHz` : '--',
-        coreSummary,
-        cTot >= 85 ? 'danger' : cTot !== null ? 'info' : 'muted'
+      'lab-chip-bar',
+      D(
+        'lab-chip-pills',
+        pill('处理器', cTot !== null ? `${Math.round(cTot)}%${c0M ? ` · ${c0M}MHz` : ''}` : (c0M ? `${c0M} MHz` : '--'), cTot >= 85 ? 'danger' : cTot !== null ? 'ok' : 'muted'),
+        pill('调频策略', govText, 'info'),
+        pill('可用内存', memA !== null ? `${Math.round(memA / 1024)} MB${memT ? ` / ${Math.round(memT / 1024)}M` : ''}` : '--', memA !== null && memA < 98304 ? 'warn' : memA !== null ? 'ok' : 'muted'),
+        pill('整机峰值温度', Number.isFinite(maxTemp) ? fTmp(maxTemp) : '--', thermTone),
+        hasPon ? pill(`${pi.short} 收光`, ponOpt.text, ponOpt.tone) : null
       ),
-      metricTile(
-        '可用物理内存',
-        memA !== null ? `${Math.round(memA / 1024)} MB` : '--',
-        `${memT ? `总量 ${Math.round(memT / 1024)} MB` : '系统可用内存'} · 软中断 ${fPct(hc.sirq_pct, 0)}`,
-        memA !== null && memA < 98304 ? 'warn' : memA !== null ? 'ok' : 'muted'
-      ),
-      metricTile(
-        `${pi.short} 主光口收光`,
-        ponOpt.text,
-        `${ponOpt.label}${hp.tx_dbm != null ? ` · 发光 ${(+hp.tx_dbm).toFixed(2)} dBm` : ''}`,
-        ponOpt.tone
-      ),
-      metricTile(
-        '系统平均负载',
-        hc.load1 || sl.load1 || '--',
-        `5分钟 ${hc.load5 || '--'} · 15分钟 ${hc.load15 || '--'}${cMax ? ` · 上限 ${cMax}M` : ''}`,
-        'ok'
-      )
+      navB(ctx, 'overview/resources', '系统资源详情 →')
     )
   );
-
-  const thermalCard = renderCard(
-    cHead('四路精密温控监测', rb(thermTone, Number.isFinite(maxTemp) ? `峰值 ${fTmp(maxTemp)}` : '待采集')),
-    D(
-      'grid-2',
-      buildThermalCell('处理器核心', tSoc),
-      buildThermalCell('5G 无线射频', tW5),
-      buildThermalCell('2.4G 无线射频', tW24),
-      buildThermalCell('光收发模块', tOpt)
-    )
-  );
-  const compute = D('dual-panel-grid grid-2', coreCard, thermalCard);
 
   // Row 2: Hardware Forwarding Engine & Flow Tables (100% flat, zero <details>)
   const tCol = (t, title, tag, val, cap, pct, pTxt, col, cells) =>
@@ -642,8 +590,11 @@ function buildHwDiag(ctx, st, act) {
       )
     );
 
+  const tcfPoolMib = pos(diag?.tcf_pool_mib, ctx.board?.capabilities?.tcf_pool_mib);
+  const woeEng = hm.engines?.woe || ov?.engines?.woe || null;
+  const woeErrCnt = num(woeEng?.errors);
   const woeCard = renderCard(
-    cHead('无线硬件直通加速', rb(deg.length ? 'danger' : woeOn ? 'ok' : 'muted', deg.length ? '射频待检查' : woeOn ? '硬件直通已激活' : woeOn === false ? '已关闭' : '--'), navB(ctx, 'wireless/radios', '无线设置')),
+    cHead('无线硬件直通加速 (WOE / 微休眠)', rb(deg.length ? 'danger' : woeOn ? 'ok' : 'muted', deg.length ? '射频待检查' : woeOn ? '硬件直通已激活' : woeOn === false ? '已关闭' : '--'), navB(ctx, 'wireless/radios', '无线设置')),
     D(
       'stack',
       bRow('5 GHz 高速频段', b5, 'var(--green)'),
@@ -652,6 +603,12 @@ function buildHwDiag(ctx, st, act) {
         'spread soft-panel',
         S('hint', `当前在线无线终端 ${fi(wifiCnt)} 台${woeSta !== null && woeSta !== wifiCnt ? ` · 硬件直通关联 ${fi(woeSta)} 台` : ''}`),
         h('strong', { class: 'mono' }, `累计直通 ${fp(woeTot)}`)
+      ),
+      D(
+        'lab-sub-metrics',
+        pill('有界微休眠守护', mlo?.active ? 'MLO 已就绪' : woeOn ? 'WOE 直通中' : '待机', mlo?.active || woeOn ? 'ok' : 'muted'),
+        pill('TCF 硬件缓冲池', tcfPoolMib ? `${tcfPoolMib} MiB` : '--', tcfPoolMib ? 'info' : 'muted'),
+        pill('WOE / 省电错误', woeErrCnt !== null ? `${fi(woeErrCnt)} 次` : '--', woeErrCnt > 0 ? 'warn' : woeErrCnt === 0 ? 'ok' : 'muted')
       ),
       wl.peers
         ? D('hint mono', `MLO 双频终端 ${fp(wl.peers.mlo?.hw_free ?? 0)} · 单链终端 ${fp(wl.peers.mld_single?.hw_free ?? 0)} · 传统终端 ${fp(wl.peers.ordinary?.hw_free ?? 0)}`)
@@ -662,7 +619,7 @@ function buildHwDiag(ctx, st, act) {
 
   // Row 4: Multi-Target Latency Probe
   const probes = buildProbeCard(ctx, prb, act.onRunProbe);
-  for (const panel of [forwarding, wireless, compute, probes]) root.appendChild(panel);
+  for (const panel of [forwarding, wireless, probes, chipHealthBar]) root.appendChild(panel);
   return root;
 }
 
@@ -672,8 +629,7 @@ async function renderHwDiagTab(ctx) {
   let pSeq = 0;
   const st = { diag: null, ov: null, rad: null, cli: null, sec: null, errs: [], upd: 0, prb: { loading: false, targets: [], error: '', upd: 0 } };
   const paint = () => {
-    clearEl(box);
-    box.appendChild(buildHwDiag(ctx, st, { onRetry: () => load(true), onRunProbe: runProbe }));
+    patchChildren(box, [buildHwDiag(ctx, st, { onRetry: () => load(true), onRunProbe: runProbe })]);
   };
 
   async function runProbe() {
@@ -874,29 +830,30 @@ function buildChart({ title, unit, frames, axis, series, minB = null, maxB = nul
   if (n > 1 && onPick) {
     let dn = false;
     const pk = (ev) => {
-      const r = inner.getBoundingClientRect?.();
+      const stage = liveEl(inner);
+      const r = stage.getBoundingClientRect?.();
       if (r?.width) onPick(axis.near((ev.clientX - r.left) / r.width), true);
     };
-    inner.addEventListener('pointerdown', (ev) => {
+    onEvent(inner, 'pointerdown', (ev) => {
       dn = true;
       try {
-        inner.setPointerCapture?.(ev.pointerId);
+        liveEl(inner).setPointerCapture?.(ev.pointerId);
       } catch (_) {}
       pk(ev);
     });
-    inner.addEventListener('pointermove', (ev) => {
+    onEvent(inner, 'pointermove', (ev) => {
       if (dn) pk(ev);
     });
     const end = (ev) => {
       if (!dn) return;
       dn = false;
       try {
-        inner.releasePointerCapture?.(ev.pointerId);
+        liveEl(inner).releasePointerCapture?.(ev.pointerId);
       } catch (_) {}
       onPick(null, false);
     };
-    inner.addEventListener('pointerup', end);
-    inner.addEventListener('pointercancel', end);
+    onEvent(inner, 'pointerup', end);
+    onEvent(inner, 'pointercancel', end);
   }
 
   const readEl = h('strong', { class: 'mono' }, '--');
@@ -922,20 +879,22 @@ function buildChart({ title, unit, frames, axis, series, minB = null, maxB = nul
       const c = Math.max(0, Math.min(n - 1, i));
       const x = `${xp(c).toFixed(3)}%`;
       const out = [];
-      guide.style.left = x;
-      guide.style.display = 'block';
+      const g = liveEl(guide);
+      g.style.left = x;
+      g.style.display = 'block';
       for (const d of dots) {
+        const dotEl = liveEl(d.el);
         const v = d.vals[c];
         if (v != null) {
-          d.el.style.left = x;
-          d.el.style.top = `${ys(v).toFixed(2)}%`;
-          d.el.style.display = 'block';
+          dotEl.style.left = x;
+          dotEl.style.top = `${ys(v).toFixed(2)}%`;
+          dotEl.style.display = 'block';
           out.push(d.fmt ? d.fmt(v) : `${v}${unit}`);
         } else {
-          d.el.style.display = 'none';
+          dotEl.style.display = 'none';
         }
       }
-      readEl.textContent = out.length ? out.join(' / ') : '--';
+      liveEl(readEl).textContent = out.length ? out.join(' / ') : '--';
     },
   };
 }
@@ -1051,6 +1010,7 @@ function buildBlackbox(ctx, bb, act) {
   const fid = frz.freeze_id || 1;
   const capture = captureState(frz);
   const preC = +(frz.pre_trigger_count || 0);
+  const postC = +(frz.post_trigger_count || 0);
   const hasFrz = Boolean(frz.freeze_id > 0 || preC + postC > 0);
   const src = data?.source === 'freeze' || bbSrc === 'freeze' ? 'freeze' : 'ring';
   const replay = ctx.api?.isReplayMode?.() === true || ctx.store?.getState?.()?.viewMode === 'replay';
@@ -1254,47 +1214,46 @@ function buildBlackbox(ctx, bb, act) {
   const td = (v, m = 1, cls = '') => h('td', m || cls ? { class: `${m ? 'mono' : ''}${m && cls ? ' ' : ''}${cls}` } : null, v);
 
   function drawTbl() {
-    clearEl(tbody);
+    const tb = liveEl(tbody);
+    const cnt = liveEl(tCnt);
     const list = [];
     if (curMode === 'anomaly') {
       for (let i = aIdx.length - 1; i >= 0 && list.length < 60; i -= 1) list.push(aIdx[i]);
-      tCnt.textContent = list.length ? `共 ${aIdx.length} 帧异常记录` : '窗口内零异常帧';
+      cnt.textContent = list.length ? `共 ${aIdx.length} 帧异常记录` : '窗口内零异常帧';
     } else if (curMode === 'latest') {
       for (let i = n - 1; i >= Math.max(0, n - 30); i -= 1) list.push(i);
-      tCnt.textContent = `最新 ${list.length} 帧`;
+      cnt.textContent = `最新 ${list.length} 帧`;
     } else {
       const e = Math.min(n - 1, Math.max(0, sIdx - 12) + 24);
       const s = Math.max(0, e - 24);
       for (let i = e; i >= s; i -= 1) list.push(i);
-      tCnt.textContent = `帧 #${frames[sIdx]?.seq ?? '--'} 前后 ${list.length} 帧`;
+      cnt.textContent = `帧 #${frames[sIdx]?.seq ?? '--'} 前后 ${list.length} 帧`;
     }
     if (!list.length) {
-      tbody.appendChild(h('tr', null, h('td', { colspan: '10', class: 'ta-center hint' }, '当前筛选条件下无异常或匹配采样帧')));
+      patchChildren(tb, [h('tr', null, h('td', { colspan: '10', class: 'ta-center hint' }, '当前筛选条件下无异常或匹配采样帧'))]);
       return;
     }
-    for (const i of list) {
+    patchChildren(tb, list.map((i) => {
       const f = frames[i];
       const sel = i === sIdx;
       const c = frameCpu(f);
       const an = decAnom(f.anomaly_flags);
       const mm = fMemMb(f);
-      tbody.appendChild(
-        h(
-          'tr',
-          { class: `bb-row-hit${sel ? ' bb-row-sel' : ''}`, onClick: () => pickIdx(i, true, true, true) },
-          h('td', { class: 'mono' }, `#${f.seq ?? i} `, sel ? S('badge badge-info', '当前帧') : null),
-          td(fclk(f.ts_sec)),
-          td(tierB(f.sampling_tier), 0, 'bb-col-opt'),
-          td(fPct(c)),
-          td(mm !== null ? `${mm} MB` : '--'),
-          td(f.wan_rx_kbps != null || f.wan_tx_kbps != null ? `↓${fMbps(f.wan_rx_kbps)} / ↑${fMbps(f.wan_tx_kbps)}M` : '--'),
-          td(f.conntrack_complete === true && f.ct_total != null ? `${fi(f.ct_hw_offload)} / ${fi(f.ct_total)}` : '--'),
-          td(f.zcam_used != null ? fi(f.zcam_used) : '--', 1, 'bb-col-opt'),
-          td(f.optical_rx_dbm != null ? optMeta(f.optical_rx_dbm).text : '--'),
-          td(an.length ? rb(anomTone(f.anomaly_flags), an.slice(0, 2).map((a) => a.label).join(' · ')) : rb('ok', '正常'), 0, 'ta-right')
-        )
+      return h(
+        'tr',
+        { 'data-key': String(f.seq ?? i), class: `bb-row-hit${sel ? ' bb-row-sel' : ''}`, onClick: () => pickIdx(i, true, true, true) },
+        h('td', { class: 'mono' }, `#${f.seq ?? i} `, sel ? S('badge badge-info', '当前帧') : null),
+        td(fclk(f.ts_sec)),
+        td(tierB(f.sampling_tier), 0, 'bb-col-opt'),
+        td(fPct(c)),
+        td(mm !== null ? `${mm} MB` : '--'),
+        td(f.wan_rx_kbps != null || f.wan_tx_kbps != null ? `↓${fMbps(f.wan_rx_kbps)} / ↑${fMbps(f.wan_tx_kbps)}M` : '--'),
+        td(f.conntrack_complete === true && f.ct_total != null ? `${fi(f.ct_hw_offload)} / ${fi(f.ct_total)}` : '--'),
+        td(f.zcam_used != null ? fi(f.zcam_used) : '--', 1, 'bb-col-opt'),
+        td(f.optical_rx_dbm != null ? optMeta(f.optical_rx_dbm).text : '--'),
+        td(an.length ? rb(anomTone(f.anomaly_flags), an.slice(0, 2).map((a) => a.label).join(' · ')) : rb('ok', '正常'), 0, 'ta-right')
       );
-    }
+    }));
   }
 
   const f0 = frames[0];
@@ -1310,13 +1269,11 @@ function buildBlackbox(ctx, bb, act) {
     const lt = pos(fL?.ts_sec);
     const ct = pos(f.ts_sec);
     const diff = lu !== null && cu !== null && lu >= cu ? (lu - cu) / 1000 : lt && ct && lt >= ct ? lt - ct : Math.max(0, n - 1 - i);
-    curB.textContent = `帧 #${f.seq ?? i} · ${fclk(f.ts_sec)}`;
-    offB.textContent = i === n - 1 ? '当前最新' : `回溯 -${fspan(diff)}`;
-    clearEl(tSlot);
-    tSlot.appendChild(tierB(f.sampling_tier));
+    liveEl(curB).textContent = `帧 #${f.seq ?? i} · ${fclk(f.ts_sec)}`;
+    liveEl(offB).textContent = i === n - 1 ? '当前最新' : `回溯 -${fspan(diff)}`;
+    patchChildren(liveEl(tSlot), [tierB(f.sampling_tier)]);
     const an = decAnom(f.anomaly_flags);
-    clearEl(aSlot);
-    aSlot.appendChild(an.length ? rb(anomTone(f.anomaly_flags), an.map((a) => a.label).join(' · ')) : rb('ok', '该帧未触发阈值'));
+    patchChildren(liveEl(aSlot), [an.length ? rb(anomTone(f.anomaly_flags), an.map((a) => a.label).join(' · ')) : rb('ok', '该帧未触发阈值')]);
 
     const c = frameCpu(f);
     const mm = fMemMb(f);
@@ -1331,16 +1288,16 @@ function buildBlackbox(ctx, bb, act) {
       [ctOk ? fi(f.ct_hw_offload) : '--', ctOk ? cat(`总连接 ${fi(f.ct_total)}`, f.hw_offload_pct != null && `占比 ${fPct(f.hw_offload_pct)}`) : f.zcam_used != null ? `流表槽 ${fi(f.zcam_used)}` : '--'],
       [op.text, f.optical_rx_dbm != null ? cat(op.label, f.optical_tx_dbm != null && `发光 ${(+f.optical_tx_dbm).toFixed(2)} dBm`) : '未接入光模块'],
     ].forEach(([v, s], k) => {
-      ms[k].val.textContent = v;
-      ms[k].sub.textContent = s;
+      liveEl(ms[k].val).textContent = v;
+      liveEl(ms[k].sub).textContent = s;
     });
 
-    detailStamp.textContent = cat(`#${f.seq}`, f.detail?.interval_ms ? `增量跨度 ${f.detail.interval_ms} ms` : '基础帧');
-    clearEl(detailRows);
-    for (const [name, val] of telemetryRows(f)) {
-      detailRows.appendChild(D('soft-panel stack', S('t-caption', name), S('hint mono', val)));
-    }
-    tCur.style.left = `${(axis.ratio(i) * 100).toFixed(3)}%`;
+    liveEl(detailStamp).textContent = cat(`#${f.seq}`, f.detail?.interval_ms ? `增量跨度 ${f.detail.interval_ms} ms` : '基础帧');
+    patchChildren(
+      liveEl(detailRows),
+      telemetryRows(f).map(([name, val]) => h('div', { class: 'soft-panel stack', 'data-key': name }, S('t-caption', name), S('hint mono', val)))
+    );
+    liveEl(tCur).style.left = `${(axis.ratio(i) * 100).toFixed(3)}%`;
     for (const ch of charts) ch.setCursor(i);
   }
 
@@ -1348,22 +1305,22 @@ function buildBlackbox(ctx, bb, act) {
   function pickIdx(ni, rebuild = true, enterRep = false, fromUser = false) {
     if (fromUser && bb.play) {
       act.onStop?.();
-      playBtn.textContent = '自动回放';
+      liveEl(playBtn).textContent = '自动回放';
     }
     sIdx = Math.max(0, Math.min(n - 1, Math.round(ni)));
-    slider.value = String(sIdx);
+    liveEl(slider).value = String(sIdx);
     act.onPick(frames[sIdx], enterRep);
     if (enterRep && !paused) {
       paused = true;
-      liveResumeBtn.style.display = 'inline-flex';
-      captureHeroBtn.disabled = true;
+      liveEl(liveResumeBtn).style.display = 'inline-flex';
+      liveEl(captureHeroBtn).disabled = true;
     }
     syncView(sIdx);
     if (rebuild) drawTbl();
   }
 
-  slider.addEventListener('input', () => pickIdx(+slider.value, false, true, true));
-  slider.addEventListener('change', () => pickIdx(+slider.value, true, true, true));
+  onEvent(slider, 'input', (ev) => pickIdx(+(ev?.target?.value ?? liveEl(slider).value), false, true, true));
+  onEvent(slider, 'change', (ev) => pickIdx(+(ev?.target?.value ?? liveEl(slider).value), true, true, true));
   const jumpA = (d) => {
     if (aIdx.length) {
       pickIdx(d < 0 ? [...aIdx].reverse().find((i) => i < sIdx) ?? aIdx[aIdx.length - 1] : aIdx.find((i) => i > sIdx) ?? aIdx[0], true, true, true);
@@ -1446,9 +1403,9 @@ function buildBlackbox(ctx, bb, act) {
     snapshotRows.push(
       D(
         'soft-panel spread',
-        D(
-          'stack',
-          { style: { gap: '2px' } },
+        h(
+          'div',
+          { class: 'stack', style: { gap: '2px' } },
           D('row', dot(frz.active ? 'warn' : 'ok'), h('strong', null, `已定格现场快照 #${fid} · ${fclk(frz.trigger_ts_sec)}`)),
           S('hint mono', `触发帧 #${frz.trigger_seq || '--'} · 前 ${preC} 帧（含触发帧） · 基础缓冲 ${fKb} KB`),
           progressLabel,
@@ -1467,9 +1424,9 @@ function buildBlackbox(ctx, bb, act) {
     snapshotRows.push(
       D(
         'soft-panel spread',
-        D(
-          'stack',
-          { style: { gap: '2px' } },
+        h(
+          'div',
+          { class: 'stack', style: { gap: '2px' } },
           D('row', dot('info'), h('strong', null, '现场定格独立快照槽位（空闲待命）')),
           S('hint', '捕获时保留前 60 帧，并继续采集 60 帧后自动封存。采集中可先下载即时快照。')
         ),
@@ -1480,9 +1437,9 @@ function buildBlackbox(ctx, bb, act) {
   snapshotRows.push(
     D(
       'soft-panel spread',
-      D(
-        'stack',
-        { style: { gap: '2px' } },
+      h(
+        'div',
+        { class: 'stack', style: { gap: '2px' } },
         D('row', dot('ok'), h('strong', null, '17 分钟连续环形遥测缓冲包')),
         S('hint mono', `当前连续记录 ${fi(num(data?.buffered_frames) ?? n)} 帧 · 时间跨度 ${fspan(axis.span)} (${rKb} KB 环形内存)`)
       ),
@@ -1511,7 +1468,7 @@ function buildBlackbox(ctx, bb, act) {
           const observed = frames.some((f) => num(f?.[SENTINEL_KEYS[idx]]) !== null);
           const cellTone = triggered ? sevTone : observed ? 'ok' : 'muted';
           const content = [
-            D('row', { style: { gap: '6px', minWidth: '0', flex: '1' } }, dot(cellTone), S('t-caption', fullLbl)),
+            h('div', { class: 'row', style: { gap: '6px', minWidth: '0', flex: '1' } }, dot(cellTone), S('t-caption', fullLbl)),
             S(`t-micro mono ${triggered ? (sevTone === 'danger' ? 't-danger' : 't-warn') : 't-muted'}`, triggered ? `${hit.count}帧` : observed ? '未触发' : '未采集'),
           ];
           return triggered
@@ -1535,8 +1492,7 @@ function buildBlackbox(ctx, bb, act) {
   // Section 5: Level-1 Flat Key Frame Inspection Table (0 <details>!)
   const modeSlot = S();
   const drawModes = () => {
-    clearEl(modeSlot);
-    modeSlot.appendChild(
+    patchChildren(liveEl(modeSlot), [
       subtabs(
         [
           ['cursor', '游标附近帧'],
@@ -1550,8 +1506,8 @@ function buildBlackbox(ctx, bb, act) {
           drawModes();
           drawTbl();
         }
-      )
-    );
+      ),
+    ]);
   };
   drawModes();
 
@@ -1709,7 +1665,6 @@ async function renderBlackboxTab(ctx) {
   }
 
   function paint() {
-    clearEl(box);
     const built = buildBlackbox(ctx, bb, {
       onReload: (n) => load(n, bb.src),
       onSrc: (ns) => {
@@ -1750,7 +1705,7 @@ async function renderBlackboxTab(ctx) {
       },
     });
     view = built?.root ? built : null;
-    box.appendChild(built?.root ? built.root : built);
+    patchChildren(box, [built?.root ? built.root : built]);
   }
 
   async function load(notify = false, tgt = bb.src) {

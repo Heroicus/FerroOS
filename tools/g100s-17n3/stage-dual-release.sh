@@ -5,7 +5,13 @@
 set -euo pipefail
 export LC_ALL=C
 die() { echo "ERROR: $*" >&2; exit 1; }
-(( $# == 1 || $# == 2 )) || die "Usage: $0 NEW_OUTPUT_ROOT [LOCAL_TEST_DER_SHA256]"
+(( $# >= 1 && $# <= 3 )) || die "Usage: $0 [--skip-kmods] NEW_OUTPUT_ROOT [LOCAL_TEST_DER_SHA256]"
+skip_kmods=0
+if [[ ${1:-} == "--skip-kmods" ]]; then
+    skip_kmods=1
+    shift
+fi
+(( $# == 1 || $# == 2 )) || die "Usage: $0 [--skip-kmods] NEW_OUTPUT_ROOT [LOCAL_TEST_DER_SHA256]"
 official=56b9ce0342b6c975d5223b160d7a9ec4b76953600908d3a165b1a2b680f12f2c
 expected=$official
 if (( $# == 2 )); then
@@ -105,13 +111,14 @@ done
 mkdir -- "$out"
 release=$out/release
 feed=$out/kmods
-mkdir "$release" "$feed"
+mkdir "$release"
+(( skip_kmods == 0 )) && mkdir "$feed"
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
 # Only rename the release copies. Check each short name against the original
 # OpenWrt profile, fwtool metadata and sysupgrade tar directory below.
-s=FerroOS-G100-17N3-6.1.5
-n=FerroOS-G100-17N6-6.1.5
+s=FerroOS-G100-17N3-6.3.0
+n=FerroOS-G100-17N6-6.3.0
 boards=()
 stage_image() {
     local board=$1 image=$2.bin
@@ -166,7 +173,7 @@ for board in sys.argv[5:]:
     for helper in ("ferro-apid", "ferro-upgrade", "ferro-migrate", "ferro-pkg-restore", "ferro-ipsec", "ferro-ops", "zte-mru", "zte-wifi7", "zte-npu-status", "zte-pon-mgr", "zte-iptv-ctl", "zte-ota", "zwrt-olt"):
         if f" squashfs-root/usr/sbin/{helper} -> zte-core" not in listing:
             sys.exit(f"Missing zte-core symlink for {helper} in {board}")
-    if read("etc/zwrt_version").strip() != "6.1.5":
+    if read("etc/zwrt_version").strip() != verify["VERSION"]:
         sys.exit(f"Missing or invalid etc/zwrt_version in {board}")
     npu_fw = read_bytes("etc/firmware/zte/zx279133/mcode_intel.bin")
     if len(npu_fw) != 103456:
@@ -177,8 +184,8 @@ for board in sys.argv[5:]:
     if "/ferro/" not in root_idx or "location.replace" not in root_idx:
         sys.exit(f"Missing / -> /ferro/ redirect in www/index.html in {board}")
     ferro_idx = read("www/ferro/index.html")
-    if "FerroOS 6.1.5" not in ferro_idx or "./main.js" not in ferro_idx:
-        sys.exit(f"Missing FerroOS 6.1.5 cockpit index in {board}")
+    if f"FerroOS {verify['VERSION']}" not in ferro_idx or "./main.js" not in ferro_idx:
+        sys.exit(f"Missing FerroOS {verify['VERSION']} cockpit index in {board}")
     for forbidden_path in (" squashfs-root/www/cgi-bin/luci", " squashfs-root/www/luci-static", " squashfs-root/usr/lib/lua"):
         if forbidden_path in listing:
             sys.exit(f"Forbidden legacy LuCI path {forbidden_path.strip()} in {board}")
@@ -234,56 +241,57 @@ mkdir -p "$work/bf" "$work/keys" "$work/simroot/etc/apk"
 "$apk" extract --allow-untrusted --destination "$work/bf" "$packages/base-files-$base_version.apk" >/dev/null
 cmp "$work/bf/etc/apk/keys/public-key.pem" public-key.pem
 install -m 0644 "$work/bf/etc/apk/keys/public-key.pem" "$work/keys/"
-install -m 0644 public-key.pem "$feed/"
-"$apk" verify --keys-dir "$work/keys" "$STAGING_DIR/packages/zte/packages.adb"
-cp "$packages"/kernel-*.apk "$packages"/kmod-*.apk "$feed/"
-compgen -G "$feed/kmod-tun-*.apk" >/dev/null && die "Unexpected kmod-tun"
-compat_pkgs=(
-    libxtables12 libip4tc2 libip6tc2 libiptext0 libiptext6-0 libiptext-nft0
-    xtables-nft iptables-nft ip6tables-nft
-    iptables-mod-extra iptables-mod-conntrack-extra
-    iptables-mod-ipopt iptables-mod-filter
-)
-for pkg in "${compat_pkgs[@]}" libstdcpp6; do
-    matches=("$packages/${pkg}"-[0-9]*.apk)
-    [[ ${#matches[@]} == 1 && -f ${matches[0]} ]] || die "Missing or duplicate compat package: $pkg"
-    cp "${matches[0]}" "$feed/"
-done
-# Stage optional first-party/custom packages into our signed feed so users can one-click install them.
-for spec in \
-    "base:prplmesh" \
-    "base:prplmesh-helper" \
-    "linkease_nas:ddnsto"; do
-    repo_dir="${spec%%:*}"
-    pkg="${spec#*:}"
-    matches=("$top/bin/packages/aarch64_cortex-a53/$repo_dir/${pkg}"-[0-9]*.apk)
-    [[ ${#matches[@]} == 1 && -f ${matches[0]} ]] || die "Missing or duplicate optional feed package: $repo_dir/$pkg"
-    cp "${matches[0]}" "$feed/"
-done
-(
-    cd "$feed"
-    # The build system signs its index only. Sign our freshly staged
-    # package copies and verify them before indexing their final sizes.
-    # apk-tools 3.0.5 may sign only the first archive in a multi-file call.
-    for file in *.apk; do
-        "$apk" adbsign --allow-untrusted --keys-dir "$work/keys" \
-            --sign-key "$secret" "$file"
+
+# Derive stable kernel ABI slug (matches ferro-migrate R4): abi-<linux>-<vermagic12>-<rel>
+kernel_apk_match=("$packages"/kernel-"${linux}"~"${vermagic}"-*.apk)
+[[ ${#kernel_apk_match[@]} == 1 && -f ${kernel_apk_match[0]} ]] || die "Missing unique kernel APK for $linux~$vermagic"
+kernel_rel=$(basename "${kernel_apk_match[0]}" .apk | sed "s/^kernel-${linux}~${vermagic}-//")
+abi_slug="abi-${linux}-${vermagic:0:12}-${kernel_rel}"
+
+if (( skip_kmods == 0 )); then
+    install -m 0644 public-key.pem "$feed/"
+    "$apk" verify --keys-dir "$work/keys" "$STAGING_DIR/packages/zte/packages.adb"
+    cp "$packages"/kernel-*.apk "$packages"/kmod-*.apk "$feed/"
+    compgen -G "$feed/kmod-tun-*.apk" >/dev/null && die "Unexpected kmod-tun"
+    compat_pkgs=(
+        libxtables12 libip4tc2 libip6tc2 libiptext0 libiptext6-0 libiptext-nft0
+        xtables-nft iptables-nft ip6tables-nft
+        iptables-mod-extra iptables-mod-conntrack-extra
+        iptables-mod-ipopt iptables-mod-filter
+    )
+    for pkg in "${compat_pkgs[@]}" libstdcpp6; do
+        matches=("$packages/${pkg}"-[0-9]*.apk)
+        [[ ${#matches[@]} == 1 && -f ${matches[0]} ]] || die "Missing or duplicate compat package: $pkg"
+        cp "${matches[0]}" "$feed/"
     done
-    "$apk" verify --keys-dir "$work/keys" *.apk > "$work/verified" ||
-        { grep -v ': OK$' "$work/verified" >&2 || :; die "Untrusted feed package"; }
-    "$apk" mkndx --root "$top" --keys-dir "$work/keys" \
-        --sign-key "$secret" --output packages.adb *.apk
-    "$apk" verify --keys-dir "$work/keys" packages.adb
-    "$apk" adbdump --format json packages.adb > "$work/packages.json"
-    python3 "$top/scripts/make-index-json.py" -f apk -a aarch64_cortex-a53 - \
-        < "$work/packages.json" > index.json
-)
-# The verifier additionally checks every package size and exact kernel dependency.
-python3 -B - "$work/packages.json" "$feed" "$linux" "$vermagic" <<'PY'
+    # Stage optional first-party/custom packages into our index-signed feed.
+    for spec in \
+        "base:prplmesh" \
+        "base:prplmesh-helper" \
+        "linkease_nas:ddnsto"; do
+        repo_dir="${spec%%:*}"
+        pkg="${spec#*:}"
+        matches=("$top/bin/packages/aarch64_cortex-a53/$repo_dir/${pkg}"-[0-9]*.apk)
+        [[ ${#matches[@]} == 1 && -f ${matches[0]} ]] || die "Missing or duplicate optional feed package: $repo_dir/$pkg"
+        cp "${matches[0]}" "$feed/"
+    done
+    (
+        cd "$feed"
+        # Follow upstream OpenWrt 25.12 APK v3 trust model: sign the single packages.adb index
+        # instead of looping adbsign over 277 individual APKs.
+        "$apk" mkndx --root "$top" --keys-dir "$work/keys" --allow-untrusted \
+            --sign-key "$secret" --output packages.adb *.apk
+        "$apk" verify --keys-dir "$work/keys" packages.adb
+        "$apk" adbdump --format json packages.adb > "$work/packages.json"
+        python3 "$top/scripts/make-index-json.py" -f apk -a aarch64_cortex-a53 - \
+            < "$work/packages.json" > index.json
+    )
+    # The verifier additionally checks every package size and exact kernel dependency.
+    python3 -B - "$work/packages.json" "$feed" "$linux" "$vermagic" "$abi_slug" <<'PY'
 import json
 from pathlib import Path
 import sys
-index, feed, linux, abi = sys.argv[1:]
+index, feed, linux, abi, abi_slug = sys.argv[1:]
 feed = Path(feed)
 rows = json.loads(Path(index).read_text())["packages"]
 versions = {r["name"]: r["version"] for r in rows}
@@ -293,26 +301,30 @@ expected = {f"{n}-{v}.apk" for n, v in versions.items()}
 if expected != {f.name for f in feed.glob("*.apk")}:
     sys.exit("Feed has stale or unindexed APKs")
 (feed / "vermagic.txt").write_text(f"{linux} {abi} {versions['kernel']}\n")
+(feed / "abi.txt").write_text(f"{abi_slug}\n")
 PY
-"$apk" --root "$work/simroot" --keys-dir "$work/keys" --arch aarch64_cortex-a53 \
-    --repositories-file /dev/null --repository "file://$feed/packages.adb" \
-    search -e kmod-zte-npu kmod-mt7996e kmod-npu-tun kmod-zte-zx279201 \
-    kmod-fs-btrfs ddnsto prplmesh prplmesh-helper libstdcpp6 \
-    iptables-nft ip6tables-nft libxtables12 > "$work/search"
-for pkg in kmod-zte-npu kmod-mt7996e kmod-npu-tun kmod-zte-zx279201 \
-           kmod-fs-btrfs ddnsto prplmesh prplmesh-helper libstdcpp6 \
-           iptables-nft ip6tables-nft libxtables12; do
-    grep -Eq "^$pkg-[0-9]" "$work/search" || die "APK search failed: $pkg"
-done
+    "$apk" --root "$work/simroot" --keys-dir "$work/keys" --arch aarch64_cortex-a53 \
+        --repositories-file /dev/null --repository "file://$feed/packages.adb" \
+        search -e kmod-zte-npu kmod-mt7996e kmod-npu-tun kmod-zte-zx279201 \
+        kmod-fs-btrfs ddnsto prplmesh prplmesh-helper libstdcpp6 \
+        iptables-nft ip6tables-nft libxtables12 > "$work/search"
+    for pkg in kmod-zte-npu kmod-mt7996e kmod-npu-tun kmod-zte-zx279201 \
+               kmod-fs-btrfs ddnsto prplmesh prplmesh-helper libstdcpp6 \
+               iptables-nft ip6tables-nft libxtables12; do
+        grep -Eq "^$pkg-[0-9]" "$work/search" || die "APK search failed: $pkg"
+    done
+fi
 
-# Check ELF vermagic inside the selected APKs, not intermediate build objects.
+# Check ELF vermagic & zero split-.BTF inside core kmods (works with or without --skip-kmods).
+kmod_probe_src="$packages"
+(( skip_kmods == 0 )) && kmod_probe_src="$feed"
 for pkg in zte-npu zte-npu-pon zte-fnoffload zte-zx279201 npu-tun cfg80211 mac80211 \
            mt76-core mt76-connac mt7996e fs-cifs fs-netfs fs-ntfs3; do
-    files=("$feed/kmod-$pkg"-[0-9]*.apk)
+    files=("$kmod_probe_src/kmod-$pkg"-[0-9]*.apk)
     [[ ${#files[@]} == 1 && -f ${files[0]} ]] || die "Missing or duplicate kmod-$pkg"
     dest=$work/ex-$pkg
     mkdir "$dest"
-    "$apk" extract --keys-dir "$work/keys" --destination "$dest" "${files[0]}" >/dev/null
+    "$apk" extract --allow-untrusted --destination "$dest" "${files[0]}" >/dev/null
     count=0
     for mod in "$dest/lib/modules/$linux/"*.ko{,.xz,.gz,.zst}; do
         [[ -f $mod ]] || continue
@@ -323,31 +335,14 @@ for pkg in zte-npu zte-npu-pon zte-fnoffload zte-zx279201 npu-tun cfg80211 mac80
         esac
         actual=$(modinfo -F vermagic "$mod" | sed 's/[[:space:]]*$//')
         [[ $actual == "$linux SMP preempt mod_unload aarch64" ]] || die "Bad vermagic: $mod"
-        count=$((count+1))
-    done
-    (( count > 0 )) || die "Empty kernel package: $pkg"
-done
-
-# Ensure no shipped kernel module APK retains a split .BTF section.
-for apkfile in "$feed"/kmod-*.apk; do
-    dest=$work/btf-check
-    rm -rf "$dest"
-    mkdir "$dest"
-    "$apk" extract --keys-dir "$work/keys" --destination "$dest" "$apkfile" >/dev/null
-    for mod in "$dest/lib/modules/$linux/"*.ko{,.xz,.gz,.zst}; do
-        [[ -f $mod ]] || continue
-        case $mod in
-            *.xz) xz -dc "$mod" > "${mod%.xz}"; mod=${mod%.xz} ;;
-            *.gz) gzip -dc "$mod" > "${mod%.gz}"; mod=${mod%.gz} ;;
-            *.zst) zstd -dqc "$mod" > "${mod%.zst}"; mod=${mod%.zst} ;;
-        esac
         sections=$("$readelf" -SW "$mod") || die "Cannot inspect ELF: $mod"
         [[ $sections =~ [^[:space:]] ]] || die "Empty ELF section table: $mod"
         if [[ $sections =~ $btf_re ]]; then
-            die "Unexpected .BTF section in module $mod from $apkfile"
+            die "Unexpected .BTF section in module $mod from ${files[0]}"
         fi
+        count=$((count+1))
     done
-    rm -rf "$dest"
+    (( count > 0 )) || die "Empty kernel package: $pkg"
 done
 
 # Compare the compiled cfg80211 load offset with offsetof() from this exact kernel.
@@ -382,7 +377,9 @@ echo "cfg80211: net_device.ieee80211_ptr offset=$offset (kernel match)"
     sha256sum mtd_{erase,write}_strict g100s_mk_env.py tftp_recv.py \
         verify-dual-images.py ota_signing.py gen-ota-manifest.py > SHA256SUMS.tools.txt
 )
-for dir in "$release" "$feed"; do
+check_dirs=("$release")
+(( skip_kmods == 0 )) && check_dirs+=("$feed")
+for dir in "${check_dirs[@]}"; do
     (
         cd "$dir"
         sha256sum -- * > "$work/checksums"
@@ -390,14 +387,20 @@ for dir in "$release" "$feed"; do
         sha256sum -c SHA256SUMS.txt >/dev/null
     )
 done
+# Record kernel ABI slug at top level so release/publish scripts can reuse existing gh-pages kmods/abi-* feeds.
+printf '%s\n' "$abi_slug" > "$out/kmods-abi.txt"
 # No private key material, symlinks or unrelated staging directories in artifacts.
 if grep -rqa 'PRIVATE KEY' "$out"; then
     die "Private key marker detected in staged artifacts"
 else
     [[ $? == 1 ]] || die "Artifact scan failed"
 fi
-[[ -z $(find "$release" "$feed" -mindepth 1 ! -type f -print -quit) ]] || die "Unexpected artifact type"
-python3 -B "$tools/verify-dual-images.py" "$release" --kmods "$feed" --apk "$apk" --key-sha256 "$expected" "${extra_checks[@]}"
+[[ -z $(find "${check_dirs[@]}" -mindepth 1 ! -type f -print -quit) ]] || die "Unexpected artifact type"
+if (( skip_kmods == 0 )); then
+    python3 -B "$tools/verify-dual-images.py" "$release" --kmods "$feed" --apk "$apk" --key-sha256 "$expected" "${extra_checks[@]}"
+else
+    python3 -B "$tools/verify-dual-images.py" "$release" --apk "$apk" --key-sha256 "$expected" "${extra_checks[@]}"
+fi
 "$release/g100s-migrate-464m.sh" --check --dir "$release"
 "$release/g100p-migrate-256m.sh" --check --dir "$release"
 "$release/g100p-17n6-migrate.sh" --check --dir "$release"

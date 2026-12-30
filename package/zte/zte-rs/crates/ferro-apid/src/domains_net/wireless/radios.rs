@@ -22,15 +22,15 @@ use crate::receipt::{
 use crate::snapshot::{resolve_in_sysroot, BoardCapabilities};
 
 use super::super::shared::{
-    canonical_uci_ref, extract_json_str_flex, find_json_array_body, find_json_object_body,
-    is_valid_netdev_name, is_valid_uci_section, parse_uci_file, read_sys_str,
-    split_json_array_objects, split_json_object_entries, write_board_header, UciSection,
+    canonical_uci_ref, is_valid_netdev_name, is_valid_uci_section, parse_uci_file, read_sys_str,
+    write_board_header, UciSection,
 };
 use super::lock::{spawn_full_wifi_restart, try_lock_wifi_write, WIFI7_LOCK_PATH};
 use super::mlo::{
     is_managed_mlo_active_in_uci, is_managed_mlo_iface, is_valid_eht_htmode, is_valid_mlo_key,
     is_valid_mlo_ssid,
 };
+use super::ssids::{apply_planned_ssid_mutation, parse_and_validate_ssid_mutation_from_json};
 
 // ============================================================================
 // M5 Wireless (`/api/wireless/*` — with real Issue #24 hostapd AP-ENABLED check!)
@@ -352,10 +352,168 @@ pub(super) fn match_live_band<'a>(
     live_bands.get(idx)
 }
 
-/// P0 MT7993 `channel="auto"` kill fix & channel/htmode/country validator:
+/// Real-world hardware + Linux `wireless-regdb` maximum effective TX power (dBm)
+/// for MT7993 / ZX279133 (`2.4G <= 26 dBm`, `5G <= 28 dBm`), aligned with
+/// `/lib/firmware/regulatory.db` so users can never push invalid 30+ dBm limits.
+pub(crate) fn max_txpower_dbm(band: &str, country: &str, channel: Option<u32>, htmode: &str) -> u32 {
+    let is_2g = is_2g_band(band);
+    let hw_cap: u32 = if is_2g { 26 } else { 28 };
+    let cc = country.trim().to_ascii_uppercase();
+    let is_160 = htmode.trim().to_ascii_uppercase().ends_with("160");
+
+    let reg_cap: u32 = if is_2g {
+        match cc.as_str() {
+            "CN" | "JP" | "DE" | "GB" | "BO" => 20,
+            "SG" => 23,
+            "US" | "TW" => 30,
+            "HK" | "AU" | "PA" => 36,
+            _ => hw_cap,
+        }
+    } else {
+        let ch = channel.unwrap_or(if is_160 { 36 } else { 149 });
+        let sub_cap = |c: u32| -> u32 {
+            match cc.as_str() {
+                "CN" => match c {
+                    36..=48 => 23,
+                    52..=64 => 20,
+                    149..=165 => 33,
+                    _ => 20,
+                },
+                "HK" => match c {
+                    36..=64 => 23,
+                    100..=144 => 27,
+                    149..=165 => 36,
+                    _ => 23,
+                },
+                "US" => match c {
+                    36..=48 => 23,
+                    52..=144 => 24,
+                    149..=165 => 30,
+                    _ => 23,
+                },
+                "JP" => match c {
+                    36..=64 => 20,
+                    100..=144 => 23,
+                    _ => 20,
+                },
+                "DE" => match c {
+                    36..=48 => 23,
+                    52..=64 => 20,
+                    100..=140 => 27,
+                    149..=165 => 14,
+                    _ => 20,
+                },
+                "GB" => match c {
+                    36..=48 => 23,
+                    52..=64 => 20,
+                    100..=144 => 27,
+                    149..=165 => 23,
+                    _ => 20,
+                },
+                "SG" => match c {
+                    36..=48 => 23,
+                    52..=64 => 20,
+                    100..=144 => 27,
+                    149..=165 => 30,
+                    _ => 20,
+                },
+                "TW" => match c {
+                    36..=144 => 23,
+                    149..=165 => 30,
+                    _ => 23,
+                },
+                "AU" => match c {
+                    36..=48 => 23,
+                    52..=64 => 20,
+                    100..=144 => 27,
+                    149..=165 => 36,
+                    _ => 20,
+                },
+                "PA" => match c {
+                    36..=48 | 149..=165 => 36,
+                    52..=140 => 30,
+                    _ => 30,
+                },
+                "BO" => 30,
+                _ => hw_cap,
+            }
+        };
+        if is_160 && (36..=64).contains(&ch) {
+            sub_cap(36).min(sub_cap(52))
+        } else {
+            sub_cap(ch)
+        }
+    };
+
+    hw_cap.min(reg_cap)
+}
+
+/// Validate that `htmode` is physically legal for `band` (no 80/160/320 MHz on 2.4G,
+/// no 320 MHz on 5G without 6 GHz hardware).
+pub(crate) fn validate_band_htmode(band: &str, htmode: &str) -> Result<(), String> {
+    let ht = htmode.trim();
+    if ht.is_empty() {
+        return Ok(());
+    }
+    let up = ht.to_ascii_uppercase();
+    if is_2g_band(band) {
+        const VALID_2G: &[&str] = &[
+            "NOHT", "HT20", "HT40", "HT40+", "HT40-", "VHT20", "VHT40", "HE20", "HE40", "EHT20",
+            "EHT40",
+        ];
+        if !VALID_2G.contains(&up.as_str()) {
+            return Err(format!(
+                "2.4G 频段不支持频宽模式 '{ht}'（仅支持 20/40 MHz）"
+            ));
+        }
+        return Ok(());
+    }
+    const VALID_5G: &[&str] = &[
+        "NOHT", "HT20", "HT40", "HT40+", "HT40-", "VHT20", "VHT40", "VHT80", "VHT160", "HE20",
+        "HE40", "HE80", "HE160", "EHT20", "EHT40", "EHT80", "EHT160",
+    ];
+    if !VALID_5G.contains(&up.as_str()) {
+        return Err(format!(
+            "5G 频段不支持频宽模式 '{ht}'（仅支持 20/40/80/160 MHz，不支持 320 MHz）"
+        ));
+    }
+    Ok(())
+}
+
+/// Validate and clamp TX power to real hardware + regulatory bounds.
+/// Rejects `0`, negative, non-integer, or `> 30`; clamps `1..=30` down to
+/// `max_txpower_dbm(band, country, channel, htmode)` so over-spec values never break `mac80211`.
+pub(crate) fn sanitize_and_validate_txpower(
+    rname: &str,
+    band: &str,
+    country: &str,
+    channel: Option<u32>,
+    htmode: &str,
+    raw: &str,
+) -> Result<String, String> {
+    let p = raw.trim();
+    if p.is_empty() || p.eq_ignore_ascii_case("auto") {
+        return Ok("auto".to_string());
+    }
+    if !p.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(format!("射频 '{rname}' 发射功率 '{p}' 无效（仅支持 auto 或整数 dBm）"));
+    }
+    let val: u32 = p
+        .parse()
+        .map_err(|_| format!("射频 '{rname}' 发射功率 '{p}' 无效"))?;
+    let max_dbm = max_txpower_dbm(band, country, channel, htmode);
+    if val == 0 || val > 30 {
+        return Err(format!(
+            "射频 '{rname}' 发射功率 {val} dBm 超出有效范围（当前地区/频段支持 1–{max_dbm} dBm 或 auto）"
+        ));
+    }
+    Ok(val.min(max_dbm).to_string())
+}
+
+/// P0 MT7993 `channel="auto"` kill fix & real `regulatory.db` channel/htmode/country validator:
 /// NEVER allow writing `option channel 'auto'` to UCI; resolve `"auto"` / `""` / `"0"` to a
-/// safe fixed non-DFS channel (`6` for 2.4G, `36` for 5G@160MHz, `149` for 5G@<=80MHz), and
-/// validate channel/bandwidth legality (rejecting 160MHz on ch>=149, 40/80/160MHz on ch165, US/TW ch12/13).
+/// safe fixed channel, and strictly enforce per-country / per-width channel legality
+/// (`CN`, `JP`, `AU`, `DE`, `PA`, `BO`, `US`, `TW`, `HK`, `GB`, `SG`).
 pub(crate) fn resolve_and_validate_radio_channel(
     band: &str,
     htmode: &str,
@@ -367,13 +525,17 @@ pub(crate) fn resolve_and_validate_radio_channel(
     let is_5g = !is_2g && (bl == "5g" || bl.contains('5'));
     let ht_up = htmode.trim().to_ascii_uppercase();
     let is_160 = ht_up.ends_with("160");
-    let is_20 = ht_up.ends_with("20");
+    let is_80 = ht_up.ends_with("80");
+    let is_20 = ht_up.ends_with("20") || ht_up == "NOHT";
     let cc = country.trim().to_ascii_uppercase();
     let t = raw_channel.trim();
 
     if t.is_empty() || t.eq_ignore_ascii_case("auto") || t == "0" {
         if is_2g {
             return Ok("6".to_string());
+        }
+        if cc == "BO" {
+            return Ok("149".to_string());
         }
         if is_160 || matches!(cc.as_str(), "JP" | "DE" | "GB" | "FR" | "EU") {
             return Ok("36".to_string());
@@ -415,16 +577,57 @@ pub(crate) fn resolve_and_validate_radio_channel(
                 "当前国家码 JP 不支持 5G 信道 {ch}，请改用 36–144 信道"
             ));
         }
+        if cc == "AU" && matches!(ch, 120 | 124 | 128) {
+            return Err(format!(
+                "当前国家码 AU 禁用气象雷达信道 {ch}，请改用 36–64、100–116、132–144 或 149–165"
+            ));
+        }
+        if matches!(cc.as_str(), "DE" | "PA") && ch == 144 {
+            return Err(format!(
+                "当前国家码 {cc} 不支持 5G 信道 144（频段上限 5725 MHz），请改用其他信道"
+            ));
+        }
+        if cc == "BO" && !((52..=64).contains(&ch) || (149..=161).contains(&ch)) {
+            return Err(format!(
+                "当前国家码 BO 仅支持 5G 信道 52–64 与 149–161，不支持信道 {ch}"
+            ));
+        }
         if ch == 165 && !is_20 && !ht_up.is_empty() {
             return Err(
                 "5G 信道 165 仅支持 20MHz 频宽，不能搭配 40/80/160MHz（请改用 36/44/149 等信道）"
                     .to_string(),
             );
         }
-        if is_160 && (ch >= 149 || (132..=144).contains(&ch)) {
+        if cc == "AU" && ch == 116 && !is_20 && !ht_up.is_empty() {
+            return Err(
+                "当前国家码 AU 的 5G 信道 116 仅支持 20MHz 频宽，请改用 36–64、100–112 或 149–161"
+                    .to_string(),
+            );
+        }
+        if matches!(cc.as_str(), "DE" | "PA") && ch == 140 && !is_20 && !ht_up.is_empty() {
             return Err(format!(
-                "5G 160MHz 频宽不支持信道 {ch}（无连续 160MHz 频谱），请改用 36–64 信道或降为 80MHz"
+                "当前国家码 {cc} 的 5G 信道 140 无上邻信道 144，仅支持 20MHz 频宽"
             ));
+        }
+        if matches!(cc.as_str(), "DE" | "PA") && matches!(ch, 132 | 136) && (is_80 || is_160) {
+            return Err(format!(
+                "当前国家码 {cc} 的 5G 信道 {ch} 无法组成 80/160MHz（缺少信道 144），请降为 40MHz 或改用 36–64 / 100–128 / 149–161"
+            ));
+        }
+        if is_160 {
+            if cc == "BO" {
+                return Err("当前国家码 BO 不支持 160MHz 频宽，请降为 80MHz 或切换国家码".to_string());
+            }
+            if cc == "AU" && ch >= 100 {
+                return Err(format!(
+                    "当前国家码 AU 的 5G 160MHz 仅支持 36–64 信道，不支持信道 {ch}"
+                ));
+            }
+            if ch >= 149 || (132..=144).contains(&ch) {
+                return Err(format!(
+                    "5G 160MHz 频宽不支持信道 {ch}（无连续 160MHz 频谱），请改用 36–64 信道或降为 80MHz"
+                ));
+            }
         }
         return Ok(ch.to_string());
     }
@@ -478,6 +681,7 @@ pub fn handle_wireless_radios_get(
         write_board_header(&mut w, board);
         w.kv_bool("has_wifi", false);
         w.kv_bool("supported", false);
+        w.kv_bool("wifi_mlo_supported", board.wifi_mlo_supported);
         w.key_arr("radios");
         w.end_arr();
         w.kv_bool("mlo_enabled", false);
@@ -534,6 +738,7 @@ pub fn handle_wireless_radios_get(
     w.kv_str("wifi_driver", board.wifi_driver);
     w.kv_str("wifi_chipset", board.wifi_chipset);
     w.kv_str("wifi_offload", board.wifi_offload);
+    w.kv_bool("wifi_mlo_supported", board.wifi_mlo_supported);
     w.kv_bool("wifi_mru_supported", mru_supported);
     if let Some(ref wfo) = taurus_wfo {
         w.key("wfo");
@@ -605,6 +810,13 @@ pub fn handle_wireless_radios_get(
         } else {
             "HE80"
         };
+        let eff_ht = r.opt("htmode").unwrap_or(default_htmode);
+        let eff_cc = r.opt("country").unwrap_or("CN");
+        let eff_ch_num = active_channel
+            .parse::<u32>()
+            .ok()
+            .or_else(|| cfg_channel.parse::<u32>().ok());
+        let max_pwr = max_txpower_dbm(band_str, eff_cc, eff_ch_num, eff_ht);
         w.begin_obj();
         w.kv_str("name", &r.name);
         w.kv_str("band", band_str);
@@ -614,9 +826,10 @@ pub fn handle_wireless_radios_get(
             Some(wm) => w.kv_u64("active_width_mhz", wm),
             None => w.kv_null("active_width_mhz"),
         }
-        w.kv_str("htmode", r.opt("htmode").unwrap_or(default_htmode));
-        w.kv_str("country", r.opt("country").unwrap_or("CN"));
+        w.kv_str("htmode", eff_ht);
+        w.kv_str("country", eff_cc);
         w.kv_str("txpower", r.opt("txpower").unwrap_or("auto"));
+        w.kv_u64("max_txpower_dbm", u64::from(max_pwr));
         w.kv_bool("disabled", disabled);
         w.kv_str("primary_ifname", &ifname);
         w.kv_bool("ap_enabled", ap_enabled);
@@ -711,6 +924,7 @@ pub fn handle_wireless_radios_get(
 #[derive(Clone, Debug)]
 pub(super) struct ParsedRadioPatch {
     pub(super) name: String,
+    pub(super) band: String,
     pub(super) channel: Option<String>,
     pub(super) htmode: Option<String>,
     pub(super) txpower: Option<String>,
@@ -718,7 +932,47 @@ pub(super) struct ParsedRadioPatch {
     disabled: Option<bool>,
 }
 
-/// Extract & strictly validate single or dual-radio payloads (including `save_mlo_unified` / `radios: {...}` / `radios: [...]`).
+fn is_2g_band(band: &str) -> bool {
+    let b = band.trim().to_ascii_lowercase();
+    b == "2g" || b == "2.4g" || b.contains("2.4")
+}
+
+fn is_valid_htmode_token(ht: &str) -> bool {
+    matches!(ht, "HT40+" | "HT40-") || is_valid_uci_section(ht)
+}
+
+fn json_obj_str_flex(val: &zte_ota::json::JsonValue, key: &str) -> Option<String> {
+    match val.get(key)? {
+        zte_ota::json::JsonValue::Str(s) => Some(s.clone()),
+        zte_ota::json::JsonValue::Integer(n) => Some(n.to_string()),
+        zte_ota::json::JsonValue::Number(f) => Some(f.to_string()),
+        _ => None,
+    }
+}
+
+/// Strictly parse a non-empty JSON body as a JSON object (`Ok(None)` only for empty/whitespace).
+/// Rejects malformed JSON or non-object payloads with `400 VALIDATION_ERROR` so nested fields
+/// (e.g. `ssid_patch`) can never be silently dropped or cross-contaminate radio fields.
+pub(super) fn parse_strict_json_object(
+    body: &str,
+) -> Result<Option<zte_ota::json::JsonValue>, (u16, &'static str, String)> {
+    if body.trim().is_empty() {
+        return Ok(None);
+    }
+    let val = zte_ota::json::parse_json(body)
+        .map_err(|e| (400, "VALIDATION_ERROR", format!("无效的 JSON 请求体: {e}")))?;
+    if val.as_object().is_none() {
+        return Err((
+            400,
+            "VALIDATION_ERROR",
+            "请求体必须是 JSON 对象".to_string(),
+        ));
+    }
+    Ok(Some(val))
+}
+
+/// Extract & strictly validate single or dual-radio payloads (including `save_band` with nested
+/// `ssid_patch`, `save_mlo_unified`, `radios: {...}`, and `radios: [...]`).
 #[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn parse_and_validate_radio_patches(
     body: &str,
@@ -732,33 +986,78 @@ pub(super) fn parse_and_validate_radio_patches_for_board(
     existing_uci: Option<&[UciSection]>,
     mlo_supported: bool,
 ) -> Result<Vec<ParsedRadioPatch>, (u16, &'static str, String)> {
-    let global_country = extract_json_string(body, "country")
+    let Some(root_json) = parse_strict_json_object(body)? else {
+        return Ok(Vec::new());
+    };
+    let global_country = root_json
+        .get_str("country")
         .map(|s| s.trim().to_ascii_uppercase())
         .filter(|c| c.len() == 2 && c.bytes().all(|b| b.is_ascii_uppercase()));
 
-    let mut raw_entries: Vec<(String, &str)> = Vec::new();
-    if let Some(robj) = find_json_object_body(body, "radios") {
-        for (k, v) in split_json_object_entries(robj) {
-            raw_entries.push((k, v));
-        }
-    } else if let Some(rarr) = find_json_array_body(body, "radios") {
-        for obj in split_json_array_objects(rarr) {
-            let rname = extract_json_string(obj, "name")
-                .or_else(|| extract_json_string(obj, "device"))
-                .unwrap_or_default();
-            raw_entries.push((rname, obj));
+    // Distinguish multi-radio (`radios: {...}` / `radios: [...]`) from top-level single-radio
+    // (`save` / `save_band` — which may carry a nested `ssid_patch` with overlapping field names!).
+    let mut raw_entries: Vec<(String, &zte_ota::json::JsonValue)> = Vec::new();
+    if let Some(radios_val) = root_json.get("radios").filter(|v| !v.is_null()) {
+        if let Some(map) = radios_val.as_object() {
+            for (k, v) in map {
+                if v.as_object().is_none() {
+                    return Err((
+                        400,
+                        "VALIDATION_ERROR",
+                        format!("radios.{k} 必须是 JSON 对象"),
+                    ));
+                }
+                raw_entries.push((k.clone(), v));
+            }
+        } else if let Some(arr) = radios_val.as_array() {
+            for item in arr {
+                if item.as_object().is_none() {
+                    return Err((
+                        400,
+                        "VALIDATION_ERROR",
+                        "radios 数组元素必须是 JSON 对象".to_string(),
+                    ));
+                }
+                let rname = item
+                    .get_str("name")
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| item.get_str("device").map(str::trim).filter(|s| !s.is_empty()))
+                    .unwrap_or_default()
+                    .to_string();
+                raw_entries.push((rname, item));
+            }
+        } else {
+            return Err((
+                400,
+                "VALIDATION_ERROR",
+                "radios 必须是 JSON 对象或数组".to_string(),
+            ));
         }
     } else {
-        let rname = extract_json_string(body, "name")
-            .or_else(|| extract_json_string(body, "device"))
-            .unwrap_or_default();
+        let rname = root_json
+            .get_str("name")
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                root_json
+                    .get_str("device")
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            })
+            .unwrap_or_default()
+            .to_string();
         if !rname.is_empty() {
-            raw_entries.push((rname, body));
+            raw_entries.push((rname, &root_json));
         }
     }
 
     let mut out = Vec::with_capacity(raw_entries.len());
     for (rname, obj) in raw_entries {
+        let get_str = |key: &str| -> Option<String> { obj.get_str(key).map(str::to_string) };
+        let get_str_flex = |key: &str| -> Option<String> { json_obj_str_flex(obj, key) };
+        let get_bool = |key: &str| -> Option<bool> { obj.get_bool(key) };
+
         if !is_valid_uci_section(&rname) {
             return Err((
                 400,
@@ -790,18 +1089,21 @@ pub(super) fn parse_and_validate_radio_patches_for_board(
         } else {
             None
         };
-        let band_str = extract_json_string(obj, "band")
+        let band_str = get_str("band")
             .filter(|s| !s.trim().is_empty())
             .or_else(|| uci_sec.and_then(|s| s.opt("band").map(str::to_string)))
             .unwrap_or_else(|| infer_radio_band_from_name(&rname, None).to_string());
-        let htmode_opt = extract_json_string(obj, "htmode").filter(|s| !s.is_empty());
+        let htmode_opt = get_str("htmode").filter(|s| !s.is_empty());
         if let Some(ref ht) = htmode_opt {
-            if !is_valid_uci_section(ht) {
+            if !is_valid_htmode_token(ht) {
                 return Err((
                     400,
                     "VALIDATION_ERROR",
                     format!("invalid htmode '{ht}' for {rname}"),
                 ));
+            }
+            if let Err(e) = validate_band_htmode(&band_str, ht) {
+                return Err((400, "VALIDATION_ERROR", e));
             }
             if !mlo_supported && ht.to_ascii_uppercase().starts_with("EHT") {
                 return Err((
@@ -822,7 +1124,7 @@ pub(super) fn parse_and_validate_radio_patches_for_board(
             .as_deref()
             .or_else(|| uci_sec.and_then(|s| s.opt("htmode")))
             .unwrap_or(default_ht);
-        let country_opt = extract_json_string(obj, "country")
+        let country_opt = get_str("country")
             .map(|s| s.trim().to_ascii_uppercase())
             .filter(|c| c.len() == 2 && c.bytes().all(|b| b.is_ascii_uppercase()))
             .or_else(|| global_country.clone());
@@ -832,7 +1134,7 @@ pub(super) fn parse_and_validate_radio_patches_for_board(
             .unwrap_or("CN");
 
         // Resolve & validate channel if channel OR htmode OR country changed; NEVER allow "auto"!
-        let ch_in = extract_json_str_flex(obj, "channel");
+        let ch_in = get_str_flex("channel");
         let resolved_ch = if let Some(ref raw_ch) = ch_in {
             Some(
                 resolve_and_validate_radio_channel(&band_str, eff_htmode, eff_country, raw_ch)
@@ -851,21 +1153,42 @@ pub(super) fn parse_and_validate_radio_patches_for_board(
             None
         };
 
-        let txpower = extract_json_str_flex(obj, "txpower").map(|p| p.trim().to_string());
-        if let Some(ref p) = txpower {
-            if !p.is_empty() && !p.eq_ignore_ascii_case("auto") && !p.bytes().all(|b| b.is_ascii_digit()) {
-                return Err((
-                    400,
-                    "VALIDATION_ERROR",
-                    format!("invalid txpower '{p}' for {rname}"),
-                ));
+        let eff_ch_num = resolved_ch
+            .as_deref()
+            .or_else(|| uci_sec.and_then(|s| s.opt("channel")))
+            .and_then(|s| s.trim().parse::<u32>().ok());
+        let txpower = match get_str_flex("txpower") {
+            Some(raw_pwr) => Some(
+                sanitize_and_validate_txpower(
+                    &rname,
+                    &band_str,
+                    eff_country,
+                    eff_ch_num,
+                    eff_htmode,
+                    &raw_pwr,
+                )
+                .map_err(|e| (400, "VALIDATION_ERROR", e))?,
+            ),
+            None => {
+                // If country/channel/htmode changed while existing fixed txpower exceeds new ceiling,
+                // clamp it safely instead of leaving an out-of-range value in UCI.
+                if (country_opt.is_some() || htmode_opt.is_some() || resolved_ch.is_some())
+                    && uci_sec
+                        .and_then(|s| s.opt("txpower"))
+                        .and_then(|p| p.trim().parse::<u32>().ok())
+                        .is_some_and(|cur_p| cur_p > max_txpower_dbm(&band_str, eff_country, eff_ch_num, eff_htmode))
+                {
+                    Some(max_txpower_dbm(&band_str, eff_country, eff_ch_num, eff_htmode).to_string())
+                } else {
+                    None
+                }
             }
-        }
-        let disabled = extract_json_bool(obj, "disabled")
-            .or_else(|| extract_json_bool(obj, "enabled").map(|en| !en));
+        };
+        let disabled = get_bool("disabled").or_else(|| get_bool("enabled").map(|en| !en));
 
         out.push(ParsedRadioPatch {
             name: rname,
+            band: band_str,
             channel: resolved_ch,
             htmode: htmode_opt,
             txpower,
@@ -1022,7 +1345,11 @@ pub(super) fn apply_wireless_radios_tx_with_mru(
     let lock_path = resolve_in_sysroot(sysroot, WIFI7_LOCK_PATH);
     let _wifi_lock =
         try_lock_wifi_write(&lock_path, 250).map_err(|e| (409, "WIFI_BUSY", e))?;
-    let action = extract_json_string(body, "action").unwrap_or_default();
+    let root_json = parse_strict_json_object(body)?;
+    let action = root_json
+        .as_ref()
+        .and_then(|v| v.get_str("action").map(str::to_string))
+        .unwrap_or_default();
     if action == "reload" {
         if live {
             spawn_full_wifi_restart();
@@ -1034,13 +1361,45 @@ pub(super) fn apply_wireless_radios_tx_with_mru(
     let w_uci = parse_uci_file(&wireless_path);
     let patches =
         parse_and_validate_radio_patches_for_board(body, Some(&w_uci), mlo_supported)?;
+    if action == "save_band" && patches.len() != 1 {
+        return Err((
+            400,
+            "VALIDATION_ERROR",
+            "save_band 必须指定唯一的射频设备 name/device".to_string(),
+        ));
+    }
     check_mlo_radio_patch_conflicts(&w_uci, &patches)?;
     let is_unified = action == "save_mlo_unified"
         || action == "save_all"
-        || find_json_object_body(body, "radios").is_some()
-        || find_json_array_body(body, "radios").is_some();
+        || root_json
+            .as_ref()
+            .and_then(|v| v.get("radios"))
+            .is_some_and(|v| !v.is_null());
 
-    if patches.is_empty() && !is_unified {
+    let ssid_patch_val = root_json
+        .as_ref()
+        .and_then(|v| v.get("ssid_patch"))
+        .filter(|v| !v.is_null());
+    if is_unified && ssid_patch_val.is_some() {
+        return Err((
+            400,
+            "VALIDATION_ERROR",
+            "MLO 统一保存不支持附加 ssid_patch".to_string(),
+        ));
+    }
+    let planned_ssid = if let Some(sp) = ssid_patch_val {
+        let default_radio = patches.first().map(|p| p.name.as_str());
+        Some(parse_and_validate_ssid_mutation_from_json(
+            sp,
+            &w_uci,
+            "save",
+            default_radio,
+        )?)
+    } else {
+        None
+    };
+
+    if patches.is_empty() && !is_unified && planned_ssid.is_none() {
         if live {
             spawn_full_wifi_restart();
         }
@@ -1119,6 +1478,21 @@ pub(super) fn apply_wireless_radios_tx_with_mru(
         }
         if let Some(ref ht) = p.htmode {
             pkg.set(&p.name, "htmode", ht);
+            let is_2g = pkg
+                .get(&p.name, "band")
+                .map(is_2g_band)
+                .unwrap_or_else(|| is_2g_band(&p.band));
+            if is_2g {
+                match ht.trim().to_ascii_uppercase().as_str() {
+                    "HT40" | "HT40+" | "HT40-" | "VHT40" | "HE40" | "EHT40" => {
+                        pkg.set(&p.name, "noscan", "1");
+                    }
+                    "HT20" | "VHT20" | "HE20" | "EHT20" | "NOHT" => {
+                        pkg.delete_option(&p.name, "noscan");
+                    }
+                    _ => {}
+                }
+            }
         }
         if let Some(ref pwr) = p.txpower {
             if pwr.is_empty() || pwr.eq_ignore_ascii_case("auto") {
@@ -1133,6 +1507,69 @@ pub(super) fn apply_wireless_radios_tx_with_mru(
         if let Some(dis) = p.disabled {
             pkg.set(&p.name, "disabled", if dis { "1" } else { "0" });
         }
+    }
+
+    // Single-wiphy regulatory coherence guard: cfg80211 country is chip-global.
+    // Whenever any radio updates `country`, synchronize untouched sibling radios to the same
+    // country and auto-heal any sibling channel/htmode/txpower that becomes illegal under the new country.
+    if let Some(new_cc) = patches.iter().rev().find_map(|p| p.country.as_deref()) {
+        let patched_names: BTreeSet<&str> = patches.iter().map(|p| p.name.as_str()).collect();
+        let sibling_radios: Vec<(String, String, String, String, Option<String>)> = pkg
+            .sections_of_type("wifi-device")
+            .into_iter()
+            .filter_map(|s| {
+                let name = s.name()?.to_string();
+                if patched_names.contains(name.as_str()) {
+                    return None;
+                }
+                let band = s
+                    .get("band")
+                    .map(str::to_string)
+                    .unwrap_or_else(|| infer_radio_band_from_name(&name, None).to_string());
+                let ht = s.get("htmode").unwrap_or("").to_string();
+                let ch = s.get("channel").unwrap_or("").to_string();
+                let pwr = s.get("txpower").map(str::to_string);
+                Some((name, band, ht, ch, pwr))
+            })
+            .collect();
+
+        for (sname, sband, mut sht, sch, spwr) in sibling_radios {
+            pkg.set(&sname, "country", new_cc);
+            let ch_is_auto = sch.is_empty() || sch.eq_ignore_ascii_case("auto") || sch == "0";
+            let mut eff_ch_num = sch.trim().parse::<u32>().ok();
+            if !ch_is_auto {
+                // If BO disallows 160MHz on 5G, downgrade sibling htmode cleanly before resolving channel.
+                if !is_2g_band(&sband) && new_cc == "BO" && sht.to_ascii_uppercase().ends_with("160") {
+                    let downgraded = if sht.to_ascii_uppercase().starts_with("EHT") {
+                        "EHT80"
+                    } else if sht.to_ascii_uppercase().starts_with("HE") {
+                        "HE80"
+                    } else {
+                        "VHT80"
+                    };
+                    pkg.set(&sname, "htmode", downgraded);
+                    sht = downgraded.to_string();
+                }
+                if resolve_and_validate_radio_channel(&sband, &sht, new_cc, &sch).is_err() {
+                    if let Ok(safe_ch) = resolve_and_validate_radio_channel(&sband, &sht, new_cc, "auto") {
+                        eff_ch_num = safe_ch.parse::<u32>().ok();
+                        pkg.set(&sname, "channel", &safe_ch);
+                    }
+                }
+            }
+            if let Some(raw_p) = spwr {
+                if let Ok(cur_p) = raw_p.trim().parse::<u32>() {
+                    let cap = max_txpower_dbm(&sband, new_cc, eff_ch_num, &sht);
+                    if cur_p == 0 || cur_p > cap {
+                        pkg.set(&sname, "txpower", &cap.to_string());
+                    }
+                }
+            }
+        }
+    }
+
+    if let Some(ref sp_plan) = planned_ssid {
+        apply_planned_ssid_mutation(&mut pkg, sp_plan);
     }
 
     if has_unified_cred {
@@ -1177,6 +1614,36 @@ pub(super) fn apply_wireless_radios_tx_with_mru(
             }
             if let Some(dis) = unified_disabled {
                 pkg.set(uref, "disabled", if dis { "1" } else { "0" });
+            }
+            // Self-heal stale radio-level `disabled='1'` (e.g. from legacy rfkill/UCI edits)
+            // whenever the managed MLD AP is saved enabled so Web UI can always restore Wi-Fi.
+            let mld_effectively_enabled = pkg.get(uref, "disabled") != Some("1");
+            if mld_effectively_enabled {
+                let bound_devs: Vec<String> = pkg
+                    .section_by_name(uref)
+                    .map(|sec| {
+                        let mut out: Vec<String> =
+                            sec.get_list("device").into_iter().map(str::to_string).collect();
+                        if out.is_empty() {
+                            if let Some(d) = sec.get("device") {
+                                for tok in d.split_ascii_whitespace() {
+                                    if !tok.is_empty() {
+                                        out.push(tok.to_string());
+                                    }
+                                }
+                            }
+                        }
+                        out
+                    })
+                    .unwrap_or_default();
+                for dev in bound_devs {
+                    if pkg
+                        .section_by_name(&dev)
+                        .is_some_and(|r| r.stype == "wifi-device" && r.get("disabled") == Some("1"))
+                    {
+                        pkg.delete_option(&dev, "disabled");
+                    }
+                }
             }
         }
     }
@@ -1420,6 +1887,120 @@ config wifi-iface 'default_radio1'
         let mru_body = String::from_utf8_lossy(&mru_resp.body);
         assert!(mru_body.contains("\"UNSUPPORTED\""), "{mru_body}");
         assert!(!root.join("etc/modules.d/mt7996e").exists());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn regdb_txpower_clamping_channel_width_guards_and_sibling_country_sync() {
+        let root = temp_radio_sysroot("regdb-guards");
+        let wireless = "\
+config wifi-device 'radio0'
+\toption type 'mac80211'
+\toption band '2g'
+\toption country 'CN'
+\toption channel '13'
+\toption htmode 'EHT20'
+\toption txpower '20'
+
+config wifi-device 'radio1'
+\toption type 'mac80211'
+\toption band '5g'
+\toption country 'CN'
+\toption channel '149'
+\toption htmode 'EHT80'
+\toption txpower '28'
+
+config wifi-iface 'default_radio0'
+\toption device 'radio0'
+\toption mode 'ap'
+\toption ssid 'FerroOS-2G'
+\toption encryption 'sae-mixed'
+\toption key 'SuperSecretPass1'
+
+config wifi-iface 'default_radio1'
+\toption device 'radio1'
+\toption mode 'ap'
+\toption ssid 'FerroOS-5G'
+\toption encryption 'sae-mixed'
+\toption key 'SuperSecretPass1'
+";
+        fs::write(root.join("etc/config/wireless"), wireless).unwrap();
+
+        // 1. Over-spec txpower=30 on CN 2.4G clamps safely to 20 dBm (never writes 30); 0 and 35 are rejected (400)
+        let (_, tx1) = apply_wireless_radios_tx(
+            r#"{"action":"save_band","name":"radio0","band":"2g","channel":"13","htmode":"EHT20","txpower":"30","country":"CN"}"#,
+            Some(&root),
+            false,
+            true,
+        )
+        .expect("txpower=30 should clamp to CN 2.4G max 20 dBm");
+        crate::infra::tx::confirm_tx(Some(&root), Some(&tx1.unwrap().tx_id), None).unwrap();
+        let raw1 = fs::read_to_string(root.join("etc/config/wireless")).unwrap();
+        assert!(raw1.contains("option txpower '20'"), "CN 2.4G must clamp 30 -> 20:\n{raw1}");
+        assert!(!raw1.contains("option txpower '30'"), "must never persist 30 dBm:\n{raw1}");
+
+        for bad_pwr in ["0", "31", "99", "-5", "abc"] {
+            let err = apply_wireless_radios_tx(
+                &format!(r#"{{"action":"save_band","name":"radio0","band":"2g","channel":"6","htmode":"EHT20","txpower":"{bad_pwr}","country":"CN"}}"#),
+                Some(&root),
+                false,
+                true,
+            )
+            .unwrap_err();
+            assert_eq!(err.0, 400, "txpower={bad_pwr} must be rejected: {err:?}");
+        }
+
+        // 2. Illegal band/htmode/country/channel combinations must be rejected (400)
+        for bad_body in [
+            r#"{"action":"save_band","name":"radio0","band":"2g","channel":"6","htmode":"EHT80","country":"CN"}"#,
+            r#"{"action":"save_band","name":"radio1","band":"5g","channel":"36","htmode":"EHT320","country":"PA"}"#,
+            r#"{"action":"save_band","name":"radio1","band":"5g","channel":"120","htmode":"EHT80","country":"AU"}"#,
+            r#"{"action":"save_band","name":"radio1","band":"5g","channel":"100","htmode":"EHT160","country":"AU"}"#,
+            r#"{"action":"save_band","name":"radio1","band":"5g","channel":"144","htmode":"EHT80","country":"DE"}"#,
+            r#"{"action":"save_band","name":"radio1","band":"5g","channel":"144","htmode":"EHT80","country":"PA"}"#,
+            r#"{"action":"save_band","name":"radio1","band":"5g","channel":"132","htmode":"EHT80","country":"PA"}"#,
+            r#"{"action":"save_band","name":"radio1","band":"5g","channel":"140","htmode":"EHT40","country":"DE"}"#,
+            r#"{"action":"save_band","name":"radio1","band":"5g","channel":"149","htmode":"EHT160","country":"CN"}"#,
+        ] {
+            let err = apply_wireless_radios_tx(bad_body, Some(&root), false, true).unwrap_err();
+            assert_eq!(err.0, 400, "illegal combo must fail: {bad_body} -> {err:?}");
+        }
+
+        // 3. Single-wiphy sibling country sync: switching radio1 to US auto-syncs radio0 to US AND heals radio0 ch13 -> ch6!
+        let (_, tx2) = apply_wireless_radios_tx(
+            r#"{"action":"save_band","name":"radio1","band":"5g","channel":"36","htmode":"EHT80","txpower":"30","country":"US"}"#,
+            Some(&root),
+            false,
+            true,
+        )
+        .expect("switching radio1 to US must auto-sync and heal sibling radio0 ch13");
+        crate::infra::tx::confirm_tx(Some(&root), Some(&tx2.unwrap().tx_id), None).unwrap();
+        let pkg = UciPackage::load(&root, "wireless").unwrap();
+        assert_eq!(pkg.get("radio0", "country"), Some("US"));
+        assert_eq!(pkg.get("radio0", "channel"), Some("6"), "radio0 ch13 must auto-heal under US");
+        assert_eq!(pkg.get("radio1", "country"), Some("US"));
+        assert_eq!(pkg.get("radio1", "txpower"), Some("23"), "US 5G CH36 must clamp 30 -> 23 dBm");
+
+        // 4. PA 5G CH44@EHT160 clamps 30 -> 28 dBm (hardware ceiling) and syncs sibling to PA
+        let (_, tx3) = apply_wireless_radios_tx(
+            r#"{"action":"save_band","name":"radio1","band":"5g","channel":"44","htmode":"EHT160","txpower":"30","country":"PA"}"#,
+            Some(&root),
+            false,
+            true,
+        )
+        .expect("PA 5G CH44@EHT160 must succeed with hw cap 28 dBm");
+        crate::infra::tx::confirm_tx(Some(&root), Some(&tx3.unwrap().tx_id), None).unwrap();
+        let pkg3 = UciPackage::load(&root, "wireless").unwrap();
+        assert_eq!(pkg3.get("radio0", "country"), Some("PA"));
+        assert_eq!(pkg3.get("radio1", "txpower"), Some("28"));
+
+        // 5. GET /api/wireless/radios exposes real max_txpower_dbm
+        let resp = handle_wireless_radios_get(Some(&root), &BoardCapabilities::g100s_17n3());
+        assert_eq!(resp.status, 200);
+        let body = String::from_utf8_lossy(&resp.body);
+        assert!(body.contains("\"max_txpower_dbm\":26"), "{body}");
+        assert!(body.contains("\"max_txpower_dbm\":28"), "{body}");
 
         let _ = fs::remove_dir_all(&root);
     }

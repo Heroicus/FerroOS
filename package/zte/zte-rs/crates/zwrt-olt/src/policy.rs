@@ -718,24 +718,26 @@ impl MonitoringPolicy {
         })
     }
 
-    /// 根据可配置业务授权与限速策略计算每 125us 帧的基础授权字节数。
+    /// 根据可配置业务授权与限速策略计算每 125us 帧的基础授权单位数。
     /// `data_grant_bytes` 是主要配置；`upstream_rate_limit_kbps` 若非空则再取较小值
-    /// （保留旧限速行为，并与显式授权取安全交集）。多 ONU 帧预算裁剪在 daemon 中执行。
+    /// （保留旧限速行为，并与显式授权取安全交集）。`GponSym` 在 ZX279201 TDBA 中每 tick
+    /// 代表 2 字节（128 kbps/tick），帧上限与 `Gpon` 同样为 `19_440` ticks。多 ONU 帧预算裁剪在 daemon 中执行。
     pub fn grant_size_bytes(&self, family: PonFamily, default_grant_bytes: u32) -> u32 {
         let mut grant = self.config.data_grant_bytes.unwrap_or(default_grant_bytes);
         let Some(kbps) = self.config.upstream_rate_limit_kbps else {
             return grant;
         };
-        // kbps * 1000 / 8 bits/byte / 8000 frames/sec = kbps / 64 bytes per 125us frame
-        let limit_bytes = (kbps / 64).max(128);
-        let max_frame_bytes = match family {
-            PonFamily::Gpon => 19_440,
-            PonFamily::GponSym | PonFamily::XgPon => 38_880,
+        // 1 byte per 125us frame = 64 kbps; GponSym carries 2 bytes per TDBA tick = 128 kbps.
+        let kbps_per_unit = 64u32.saturating_mul(family.bwmap_bytes_per_unit());
+        let limit_units = (kbps / kbps_per_unit).max(128);
+        let max_frame_units = match family {
+            PonFamily::Gpon | PonFamily::GponSym => 19_440,
+            PonFamily::XgPon => 38_880,
             PonFamily::XgsPon => 155_520,
             PonFamily::Epon1G => 15_625,
             PonFamily::Epon10G => 156_250,
         };
-        grant = grant.min(limit_bytes).min(max_frame_bytes / 2);
+        grant = grant.min(limit_units).min(max_frame_units / 2);
         grant
     }
 

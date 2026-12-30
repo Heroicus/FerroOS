@@ -119,6 +119,8 @@ g100_layout && platform_ram_only_upgrade && echo "$(zte_g100s_device) $compat"
         src = (BASE / "lib/preinit/05_zte_ubi_overlay_prepare").read_text()
         src = src.replace("/proc/", "./proc/").replace("/tmp/", "./tmp/").replace(
             "/sys/", "./sys/").replace("/dev/", "./dev/")
+        # Express BusyBox sed's one-or-more digits as a POSIX BRE for BSD sed.
+        src = src.replace(r"[0-9]\+", "[0-9][0-9]*")
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             for sub in ("proc", "tmp/sysinfo", "sys/class/ubi/ubi0", "dev"):

@@ -106,7 +106,7 @@ global.hostapd = {
 		let phy = match(arg, /^bss_config=([^:]+):/)[1];
 		let names = map(match(arg, /\n(interface|bss)=([^\n]+)/g), (m) => m[2]);
 		this.interfaces[phy] = {
-			state: () => 'ENABLED',
+			state: () => 'ENABLED', csa_in_progress: () => false,
 			set_bss_order: () => true,
 			add_bss: (config, i) => bss_new(phy, match(config, /\n(interface|bss)=([^\n]+)/g)[i][2], true),
 		};

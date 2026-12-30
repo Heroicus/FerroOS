@@ -91,7 +91,7 @@ class ThermalPolicy(unittest.TestCase):
                     opp = '/opp-table-cpu'
                     zone = '/thermal-zones/soc-thermal'
                     self.assertEqual(nodes('/thermal-zones').count('soc-thermal'), 1)
-                    self.assertEqual(get(zone, 'polling-delay'), '2000')
+                    self.assertEqual(get(zone, 'polling-delay'), '5000')
                     self.assertEqual(get(zone, 'polling-delay-passive'), '1000')
                     sensor = '/soc/temperature-sensor@10e70000'
                     self.assertEqual(get(sensor, 'status', 's'), 'okay')

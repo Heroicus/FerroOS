@@ -16,15 +16,18 @@ def parts(source):
         i = source.index(start)
         return source[i:source.index(end, i)]
     lifecycle = sub('static uintptr_t reconnect_generation;', 'static bool hostapd_ubus_init(')
-    lifecycle += sub('static void hostapd_ubus_ref_inc(', 'void hostapd_ubus_add_iface(')
-    registration = sub('void hostapd_ubus_add_bss(', 'static void\nhostapd_ubus_vlan_action(')
+    lifecycle += sub('static void ubus_connect_timeout(void *eloop_data, void *user_ctx)\n{',
+                     'void hostapd_ubus_add_iface(')
+    mld = '#ifdef CONFIG_IEEE80211BE\n' + sub(
+        'struct hostapd_ubus_mld {', 'static inline struct hostapd_ubus_bss *hostapd_ubus_obj_state(')
+    registration = sub('static void hostapd_ubus_obj_add(', 'static void\nhostapd_ubus_vlan_action(')
     status = sub('hostapd_bss_get_status(', '\nenum {')
     dfs = next(line for line in status.splitlines() if '"cac_active"' in line)
     status = status[status.index('blobmsg_add_string(&b, "status"'):status.index('\n\tmemset(ssid,')] + dfs
-    clients = sub('hostapd_bss_get_clients(', '\nstatic int\nhostapd_bss_get_features')
+    clients = sub('hostapd_bss_clients_add(', '\nstatic int\nhostapd_bss_get_clients')
     clients = clients[clients.index('#ifdef CONFIG_IEEE80211BE'):clients.index('#ifdef CONFIG_MBO')]
     btm = sub('enum {\n\tBSS_TR_ADDR,', '\n}\n#endif\n\n#ifdef CONFIG_AIRTIME_POLICY') + '\n}\n'
-    return lifecycle + registration + '\nstatic void status(struct hostapd_data *hapd) {\n' + status + '''
+    return mld + lifecycle + registration + '\nstatic void status(struct hostapd_data *hapd) {\n' + status + '''
 }
 static void client(struct hostapd_data *hapd, struct sta_info *sta) {
 ''' + clients + '\n}\n' + btm
@@ -44,8 +47,41 @@ PRELUDE = r'''
 typedef uint8_t u8;
 typedef uint32_t u32;
 struct object_type { int methods, n_methods; };
-struct ubus_object { const char *name; u32 id; struct object_type *type; int methods,n_methods; };
-struct ubus_context { int sock; };
+struct ubus_object { const char *name; u32 id; struct object_type *type; int methods,n_methods; void *subscribe_cb; };
+struct ubus_context { struct { bool eof; } sock; };
+struct dl_list { struct dl_list *next; };
+struct hostapd_ubus_bss {
+    struct ubus_object obj;
+    struct dl_list pending;
+    int banned, robust_av_disallow_num[1], mgmt_flags; void *robust_av_disallow[1];
+    bool mld, mld_link;
+};
+#define __HOSTAPD_ROBUST_AV_MAX 0
+#define hostapd_ubus_deauth_flush(h) ((void)0)
+#define hostapd_bss_flush_bans(u) ((void)0)
+#define MAX_NUM_MLD_LINKS 16
+struct hostapd_mld { struct hostapd_data *fbss; };
+#define DEFINE_DL_LIST(name) struct dl_list name
+#define dl_list_for_each(p,head,ty,member) for ((p)=(ty *)(head)->next; (p); (p)=NULL)
+#define dl_list_add(head,item) do { assert(!(head)->next); (head)->next=(item); } while(0)
+#define __hostapd_bss_mgmt_enable(h,flags) ((void)0)
+#define hostapd_rrm_nr_set_list(h,list) ((void)0)
+#define os_zalloc(n) calloc(1,n)
+#define IFNAMSIZ 16
+#define os_snprintf snprintf
+#define os_free free
+#define hostapd_bss_subscribe_cb NULL
+#define MBO_TRANSITION_REASON_UNSPECIFIED 0
+#define MBO_CELL_PREF_NO_USE 1
+#define dl_list_for_each_safe(p,tmp,list,ty,member) for ((p)=queued; (p); (p)=NULL)
+#define dl_list_add_tail(head,item) do { queued=container_of(item,struct hostapd_ubus_bss,pending); (item)->next=(item); } while(0)
+#ifdef CONFIG_IEEE80211BE
+#define dl_list_del(item) do { if ((item)==ubus_mlds.next) ubus_mlds.next=NULL; else queued=NULL; (item)->next=NULL; } while(0)
+#else
+#define dl_list_del(item) do { queued=NULL; (item)->next=NULL; } while(0)
+#endif
+static struct hostapd_ubus_bss *queued;
+#define eloop_is_timeout_registered(...) (!!pending.fn)
 struct ubus_request_data { int ignored; };
 struct blob_attr { u32 val; };
 struct blobmsg_policy { const char *name; int type; };
@@ -63,8 +99,9 @@ struct hostapd_data {
     struct config *conf;
     struct hostapd_iface *iface;
     struct driver *driver;
-    struct { struct ubus_object obj; int banned; } ubus;
+    struct hostapd_ubus_bss ubus;
 #ifdef CONFIG_IEEE80211BE
+    struct hostapd_mld *mld;
     unsigned int mld_link_id;
     struct { unsigned steered, fallback_admit; } mlo_probe;
     const char *own_addr;
@@ -149,7 +186,7 @@ static void ubus_remove_object(struct ubus_context *c,struct ubus_object *o) {
 #define hwaddr_aton(...) 0
 #define blobmsg_get_u32(x) ((x)->val)
 #define blobmsg_get_bool(x) (!!(x)->val)
-#define hostapd_bss_tr_send(h,a,im,ab,tm,v,t,n,r,p,d)     (imminent=(im),abridged_out=(ab),timer=(tm),reason=(r),pref=(p),delay=(d),0)
+#define hostapd_bss_tr_send(h,a,im,ab,lr,tm,v,t,n,mbo,r,p,d)     (imminent=(im),abridged_out=(ab),timer=(tm),reason=(r),pref=(mbo)?(p):0,delay=(d),0)
 '''
 
 MAIN = r'''
@@ -255,6 +292,36 @@ int main(void) {
     hostapd_ubus_free_bss(&b);
     assert(!ctx_ref);
 #endif
+#ifdef CONFIG_IEEE80211BE
+    /* Driver order is not link order: link 1 can complete CAC first. */
+    struct hostapd_mld mld={.fbss=&b};
+    a.mld=b.mld=&mld; b.mld_link_id=1;
+    hostapd_ubus_add_bss(&b);
+    struct hostapd_ubus_mld *shared=hostapd_ubus_mld_get(&mld);
+    assert(shared && ctx_ref==2);
+    assert(!strcmp(shared->ubus.obj.name,"hostapd.fixture0"));
+    assert(!strcmp(b.ubus.obj.name,"hostapd.fixture0.link1"));
+    assert(get_hapd_from_object(&b.ubus.obj)==&b);
+    hostapd_ubus_add_bss(&a);
+    hostapd_ubus_add_bss(&a);
+    assert(ctx_ref==2 && get_hapd_from_object(&shared->ubus.obj)==&a);
+    hostapd_ubus_free_bss(&a);
+    assert(ctx_ref==2 && get_hapd_from_object(&shared->ubus.obj)==&b);
+    hostapd_ubus_free_bss(&b);
+    assert(!ctx_ref && !ctx && !ubus_mlds.next);
+    a.mld=b.mld=NULL;
+#endif
+    /* The new upstream pending queue retains one ref across ubusd downtime. */
+    context.sock.eof=true; failures=1;
+    hostapd_ubus_add_bss(&a);
+    assert(queued==&a.ubus && ctx_ref==1 && !a.ubus.obj.id);
+    hostapd_ubus_add_bss(&a);
+    assert(ctx_ref==1);
+    context.sock.eof=false; failures=0;
+    hostapd_ubus_pending_flush();
+    assert(!queued && ctx_ref==1 && a.ubus.obj.id);
+    hostapd_ubus_free_bss(&a);
+    assert(!ctx && !ctx_ref);
     struct blob_attr one={1}, pref_arg={255};
     params[BSS_TR_ADDR]=&one;
     assert(hostapd_bss_transition_request(NULL,&a.ubus.obj,NULL,NULL,NULL)==0);

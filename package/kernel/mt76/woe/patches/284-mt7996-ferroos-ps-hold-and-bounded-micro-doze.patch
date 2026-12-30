@@ -1,0 +1,438 @@
+From: FerroOS <dev@ferroos.local>
+Subject: [PATCH] wifi: mt76: mt7996: add Layer-1 PS_HOLD host r16 guard and early RX-PM inflight limit
+
+Eliminate the host TX v7 stat=3 reason=16 drop burst during active Apple
+AWDL/Handoff micro-sleeps and establish a zero-leak Layer-1 host PS base:
+1. Layer 1A: include woe_rx_pm == 2 and woe_ps_sleep in
+   mt7996_mac_sta_ps_update() and trigger it on RX PM edge changes in
+   mt7996_mac_fill_rx() so tx_inflight_limit = MT_PS_TX_LIMIT is armed
+   before WOE->IDM punting begins (closing the RX PM=1 to MCU PS_SYNC
+   uncapped host-TX gap while keeping MCU sole owner of MT_WCID_FLAG_PS).
+   Ensure mt7996_mac_reset_sta_ps() clears tx_inflight_limit and ps_start
+   after L1 SER even when MT_WCID_FLAG_PS was not set.
+2. Layer 1B: add dedicated MT_WCID_FLAG_PS_HOLD (distinct from quiet_links
+   MT_WCID_FLAG_TX_HOLD) with bounded 100 ms ps_hold_until deadline,
+   lockless atomic counters (ps_hold_on/wake/timeout), Dekker memory
+   ordering against concurrent wake (tx_inflight_limit = 0 + smp_mb() vs
+   test_and_set_bit + smp_mb__after_atomic()), and a lightweight
+   dev->ps_hold_timer (timer_reduce / timer_delete_sync / timer_shutdown_sync)
+   that reschedules expired STAs so queues can never orphan off active_txqs.
+
+diff --git a/mac80211.c b/mac80211.c
+index de49fe2..5ec0854 100644
+--- a/mac80211.c
++++ b/mac80211.c
+@@ -775,6 +775,7 @@ mt76_alloc_device(struct device *pdev, unsigned int size,
+ 	init_waitqueue_head(&dev->mcu.wait);
+ 	mutex_init(&dev->mcu.mutex);
+ 	dev->tx_worker.fn = mt76_tx_worker;
++	timer_setup(&dev->ps_hold_timer, mt76_ps_hold_timer_fn, 0);
+ 
+ 	hw->wiphy->flags |= WIPHY_FLAG_IBSS_RSN;
+ 	hw->wiphy->interface_modes =
+@@ -890,12 +891,14 @@ void mt76_unregister_device(struct mt76_dev *dev)
+ 	mt76_tx_status_check(dev, true);
+ 	mt76_wcid_cleanup(dev, &dev->global_wcid);
+ 	ieee80211_unregister_hw(hw);
++	timer_delete_sync(&dev->ps_hold_timer);
+ 	mt76_rx_amsdu_flush(dev, NULL);
+ }
+ EXPORT_SYMBOL_GPL(mt76_unregister_device);
+ 
+ void mt76_free_device(struct mt76_dev *dev)
+ {
++	timer_shutdown_sync(&dev->ps_hold_timer);
+ 	mt76_worker_teardown(&dev->tx_worker);
+ 	if (dev->wq) {
+ 		destroy_workqueue(dev->wq);
+diff --git a/mt76.h b/mt76.h
+index 7079f11..bf72ec3 100644
+--- a/mt76.h
++++ b/mt76.h
+@@ -31,6 +31,7 @@
+ 
+ #define MT_MAX_NON_AQL_PKT	16
+ #define MT_PS_TX_LIMIT		8
++#define MT_PS_HOLD_MS		100U
+ #define MT_TXQ_FREE_THR		32
+ 
+ #define MT76_TOKEN_FREE_THR	64
+@@ -388,6 +389,7 @@ enum mt76_wcid_flags {
+ 	MT_WCID_FLAG_TDLS_PEER,
+ 	MT_WCID_FLAG_TX_HOLD,
+ 	MT_WCID_FLAG_SW_CRYPTO,
++	MT_WCID_FLAG_PS_HOLD,
+ };
+ 
+ #define MT76_N_WCIDS 1088
+@@ -431,6 +433,8 @@ struct mt76_wcid {
+ 	unsigned long flags;
+ 	/* jiffies of the power save enter, 0 while awake */
+ 	unsigned long ps_start;
++	/* jiffies deadline for bounded PS host-TX hold, 0 while inactive */
++	unsigned long ps_hold_until;
+ 
+ 	struct ewma_signal rssi;
+ 	int inactive_count;
+@@ -1097,6 +1101,10 @@ struct mt76_dev {
+ 	enum mt76_hwrro_mode hwrro_mode;
+ 
+ 	struct mt76_worker tx_worker;
++	struct timer_list ps_hold_timer;
++	atomic_t ps_hold_on;
++	atomic_t ps_hold_wake;
++	atomic_t ps_hold_timeout;
+ 	struct napi_struct tx_napi;
+ 	/* protects the tx_list of every phy */
+ 	spinlock_t tx_lock;
+@@ -1712,6 +1720,10 @@ void mt76_wcid_tx_limit_set(struct mt76_dev *dev, struct mt76_wcid *wcid,
+ 			    u16 limit);
+ void mt76_wcid_tx_hold_set(struct mt76_dev *dev, struct mt76_wcid *wcid,
+ 			   bool hold);
++void mt76_wcid_ps_hold_set(struct mt76_dev *dev, struct mt76_wcid *wcid,
++			   unsigned long timeout_jiffies);
++void mt76_wcid_ps_hold_clear(struct mt76_dev *dev, struct mt76_wcid *wcid);
++void mt76_ps_hold_timer_fn(struct timer_list *t);
+ bool mt76_has_tx_pending(struct mt76_phy *phy);
+ int mt76_update_channel(struct mt76_phy *phy);
+ void mt76_update_survey(struct mt76_phy *phy);
+diff --git a/mt7996/mac.c b/mt7996/mac.c
+index ff9f459..1e82b7b 100644
+--- a/mt7996/mac.c
++++ b/mt7996/mac.c
+@@ -688,15 +688,22 @@ mt7996_mac_fill_rx(struct mt7996_dev *dev, enum mt76_rxq_id q,
+ 		if (sta && link->sta &&
+ 		    (!(sta->mlo || READ_ONCE(sta->valid_links)) ||
+ 		     status->wcid->link_valid) &&
+-		    READ_ONCE(link->sta->deflink.woe_vport) &&
+ 		    !(pm == 2 && (READ_ONCE(link->twt.flowid_mask) ||
+-				  READ_ONCE(link->twt.btwt_mask))) &&
+-		    READ_ONCE(link->woe_rx_pm) != pm) {
+-			WRITE_ONCE(link->woe_rx_pm, pm);
+-			if (pm == 2)
+-				mt7996_zte_woe_ps_event(dev, link, true);
+-			else if (!test_bit(MT_WCID_FLAG_PS, &status->wcid->flags))
+-				mt7996_zte_woe_ps_event(dev, link, false);
++				  READ_ONCE(link->twt.btwt_mask)))) {
++			if (READ_ONCE(link->woe_rx_pm) != pm) {
++				WRITE_ONCE(link->woe_rx_pm, pm);
++				mt7996_mac_sta_ps_update(dev, link->sta);
++				if (READ_ONCE(link->sta->deflink.woe_vport)) {
++					if (pm == 2)
++						mt7996_zte_woe_ps_event(dev, link, true);
++					else if (!test_bit(MT_WCID_FLAG_PS, &status->wcid->flags))
++						mt7996_zte_woe_ps_event(dev, link, false);
++				}
++			}
++			if (pm == 1 &&
++			    test_bit(MT_WCID_FLAG_PS_HOLD,
++				     &mt76_wcid_primary(status->wcid)->flags))
++				mt76_wcid_ps_hold_clear(&dev->mt76, status->wcid);
+ 		}
+ 	}
+ 
+@@ -1775,7 +1782,7 @@ mt7996_mac_tx_free(struct mt7996_dev *dev, void *data, int len)
+ 	LIST_HEAD(free_list);
+ 	struct sk_buff *skb, *tmp;
+ 	void *end = data + len;
+-	bool wake = false;
++	bool wake = false, pair_r16 = false;
+ 	u16 total, count = 0, pair_start = 0;
+ 	u32 hw_free = 0, host_free = 0;
+ 	const __le32 *first_drop = NULL;
+@@ -1818,7 +1825,12 @@ mt7996_mac_tx_free(struct mt7996_dev *dev, void *data, int len)
+ 				mt7996_v7_drop_pair(wcid, first_drop, cur_info,
+ 						    count - pair_start,
+ 						    hw_free, host_free);
++			if (unlikely(pair_r16 && host_free && wcid && wcid->sta &&
++				     READ_ONCE(mt76_wcid_primary(wcid)->tx_inflight_limit)))
++				mt76_wcid_ps_hold_set(mdev, wcid,
++						      msecs_to_jiffies(MT_PS_HOLD_MS));
+ 			first_drop = NULL;
++			pair_r16 = false;
+ 			pair_start = count;
+ 			mt7996_count_tx_free(dev, wcid, hw_free, host_free);
+ 			hw_free = host_free = 0;
+@@ -1867,6 +1879,9 @@ next:
+ 				continue;
+ 
+ 			tx_count = FIELD_GET(MT_TXFREE_INFO_COUNT, info);
++			if (ver == 7 && stat == 3 && !tx_count &&
++			    FIELD_GET(GENMASK(4, 0), info) == 0x10)
++				pair_r16 = true;
+ 			if (mt76_zte_woe_active(mdev) && stat) {
+ 				struct mt7996_sta_link *link;
+ 
+@@ -1906,6 +1921,10 @@ next:
+ 				continue;
+ 
+ 			host_free++;
++			if (unlikely(pair_r16 && wcid && wcid->sta &&
++				     READ_ONCE(mt76_wcid_primary(wcid)->tx_inflight_limit)))
++				mt76_wcid_ps_hold_set(mdev, wcid,
++						      msecs_to_jiffies(MT_PS_HOLD_MS));
+ 			mt7996_txwi_free(dev, txwi, link_sta, wcid,
+ 					 &free_list);
+ 		}
+@@ -1914,6 +1933,10 @@ next:
+ 	if (unlikely(first_drop))
+ 		mt7996_v7_drop_pair(wcid, first_drop, cur_info,
+ 				    count - pair_start, hw_free, host_free);
++	if (unlikely(pair_r16 && host_free && wcid && wcid->sta &&
++		     READ_ONCE(mt76_wcid_primary(wcid)->tx_inflight_limit)))
++		mt76_wcid_ps_hold_set(mdev, wcid,
++				      msecs_to_jiffies(MT_PS_HOLD_MS));
+ 	mt7996_count_tx_free(dev, wcid, hw_free, host_free);
+ 	if (wake)
+ 		mt76_set_tx_blocked(&dev->mt76, false);
+@@ -3080,7 +3103,9 @@ void mt7996_mac_sta_ps_update(struct mt7996_dev *dev, struct mt7996_sta *msta)
+ 		if (!msta_link)
+ 			continue;
+ 
+-		dozing = test_bit(MT_WCID_FLAG_PS, &msta_link->wcid.flags);
++		dozing = test_bit(MT_WCID_FLAG_PS, &msta_link->wcid.flags) ||
++			 READ_ONCE(msta_link->woe_rx_pm) == 2 ||
++			 READ_ONCE(msta_link->woe_ps_sleep);
+ 		if (!dozing)
+ 			break;
+ 	}
+@@ -3091,6 +3116,11 @@ void mt7996_mac_sta_ps_update(struct mt7996_dev *dev, struct mt7996_sta *msta)
+ 	WRITE_ONCE(wcid->ps_start, ps_start);
+ 
+ 	mt76_wcid_tx_limit_set(&dev->mt76, wcid, dozing ? MT_PS_TX_LIMIT : 0);
++	if (!dozing) {
++		/* Pair with smp_mb__after_atomic() in mt76_wcid_ps_hold_set(). */
++		smp_mb();
++		mt76_wcid_ps_hold_clear(&dev->mt76, wcid);
++	}
+ }
+ 
+ void mt7996_mac_sta_ps_set(struct mt7996_dev *dev, struct mt76_wcid *wcid,
+@@ -3114,16 +3144,25 @@ mt7996_mac_reset_sta_ps(struct mt7996_dev *dev)
+ 	rcu_read_lock();
+ 	for (i = 0; i < ARRAY_SIZE(dev->mt76.wcid); i++) {
+ 		struct mt76_wcid *wcid = mt76_wcid_ptr(dev, i);
++		struct mt76_wcid *primary;
+ 		struct mt7996_sta_link *link;
+ 
+ 		if (!wcid_to_sta(wcid))
+ 			continue;
+ 		link = container_of(wcid, struct mt7996_sta_link, wcid);
++		primary = mt76_wcid_primary(wcid);
+ 		WRITE_ONCE(link->woe_ps_span, 0);
+ 		WRITE_ONCE(link->woe_ps_sleep, false);
+ 		WRITE_ONCE(link->woe_rx_pm, 0);
+ 		if (test_bit(MT_WCID_FLAG_PS, &wcid->flags))
+ 			mt7996_mac_sta_ps_set(dev, wcid, false);
++		else if (link->sta &&
++			 (READ_ONCE(primary->tx_inflight_limit) ||
++			  READ_ONCE(primary->ps_start) ||
++			  test_bit(MT_WCID_FLAG_PS_HOLD, &primary->flags)))
++			mt7996_mac_sta_ps_update(dev, link->sta);
++		else
++			mt76_wcid_ps_hold_clear(&dev->mt76, wcid);
+ 	}
+ 	rcu_read_unlock();
+ }
+diff --git a/mt7996/main.c b/mt7996/main.c
+index 06a05b8..665d7bc 100644
+--- a/mt7996/main.c
++++ b/mt7996/main.c
+@@ -2304,6 +2304,8 @@ mt7996_mac_sta_init_link(struct mt7996_dev *dev,
+ 	msta_link->wcid.link_valid = !!sta->valid_links;
+ 	msta_link->wcid.def_wcid = &msta->deflink.wcid;
+ 	clear_bit(MT_WCID_FLAG_PS, &msta_link->wcid.flags);
++	WRITE_ONCE(msta_link->wcid.ps_hold_until, 0);
++	mt76_wcid_ps_hold_clear(&dev->mt76, &msta_link->wcid);
+ 
+ 	if (link_sta->sta->tdls)
+ 		set_bit(MT_WCID_FLAG_TDLS_PEER, &msta_link->wcid.flags);
+diff --git a/tx.c b/tx.c
+index d560cbf..413323b 100644
+--- a/tx.c
++++ b/tx.c
+@@ -272,6 +272,67 @@ mt76_sta_txq_schedule(struct mt76_dev *dev, struct mt76_wcid *wcid)
+ 	mt76_worker_schedule(&dev->tx_worker);
+ }
+ 
++static bool
++mt76_wcid_ps_held(struct mt76_dev *dev, struct mt76_wcid *wcid)
++{
++	unsigned long until;
++
++	if (!wcid)
++		return false;
++
++	wcid = mt76_wcid_primary(wcid);
++	if (!test_bit(MT_WCID_FLAG_PS_HOLD, &wcid->flags))
++		return false;
++
++	/* Pair with smp_wmb() in mt76_wcid_ps_hold_set(). */
++	smp_rmb();
++	until = READ_ONCE(wcid->ps_hold_until);
++	if (!until || time_after_eq(jiffies, until)) {
++		if (test_and_clear_bit(MT_WCID_FLAG_PS_HOLD, &wcid->flags)) {
++			if (dev)
++				atomic_inc(&dev->ps_hold_timeout);
++		}
++		return false;
++	}
++
++	return true;
++}
++
++void mt76_ps_hold_timer_fn(struct timer_list *t)
++{
++	struct mt76_dev *dev = timer_container_of(dev, t, ps_hold_timer);
++	unsigned long now = jiffies, next_until = 0;
++	bool has_next = false;
++	int i;
++
++	rcu_read_lock();
++	for (i = 0; i < ARRAY_SIZE(dev->wcid); i++) {
++		struct mt76_wcid *wcid = __mt76_wcid_ptr(dev, i);
++		unsigned long until;
++
++		if (!wcid || !wcid->sta || wcid != mt76_wcid_primary(wcid))
++			continue;
++		if (!test_bit(MT_WCID_FLAG_PS_HOLD, &wcid->flags))
++			continue;
++
++		smp_rmb();
++		until = READ_ONCE(wcid->ps_hold_until);
++		if (!until || time_after_eq(now, until)) {
++			if (test_and_clear_bit(MT_WCID_FLAG_PS_HOLD, &wcid->flags)) {
++				atomic_inc(&dev->ps_hold_timeout);
++				mt76_sta_txq_schedule(dev, wcid);
++			}
++		} else if (!has_next || time_before(until, next_until)) {
++			next_until = until;
++			has_next = true;
++		}
++	}
++	rcu_read_unlock();
++
++	if (has_next)
++		timer_reduce(&dev->ps_hold_timer, next_until);
++}
++
+ static void
+ mt76_tx_check_inflight(struct mt76_dev *dev, struct mt76_wcid *wcid)
+ {
+@@ -288,7 +349,7 @@ mt76_tx_check_inflight(struct mt76_dev *dev, struct mt76_wcid *wcid)
+ 		atomic_cmpxchg(&wcid->tx_inflight, pending, 0);
+ 
+ 	limit = READ_ONCE(wcid->tx_inflight_limit);
+-	if (limit && pending == limit - 1)
++	if (limit && pending == limit - 1 && !mt76_wcid_ps_held(dev, wcid))
+ 		mt76_sta_txq_schedule(dev, wcid);
+ }
+ 
+@@ -331,7 +392,8 @@ void __mt76_tx_complete_skb(struct mt76_dev *dev, u16 wcid_idx, struct sk_buff *
+ 	mt76_tx_check_inflight(dev, wcid);
+ 
+ 	if (wcid && (dev->drv->drv_flags & MT_DRV_HW_PS_BUFFERING) &&
+-	    test_bit(MT_WCID_FLAG_PS, &wcid->flags))
++	    test_bit(MT_WCID_FLAG_PS, &wcid->flags) &&
++	    !mt76_wcid_ps_held(dev, wcid))
+ 		mt76_sta_txq_schedule(dev, wcid);
+ 
+ #ifdef CONFIG_NL80211_TESTMODE
+@@ -610,7 +672,7 @@ mt76_txq_send_burst(struct mt76_phy *phy, struct mt76_queue *q,
+ 	bool stop = false;
+ 	int idx;
+ 
+-	if (mt76_wcid_tx_held(wcid))
++	if (mt76_wcid_ps_held(dev, wcid) || mt76_wcid_tx_held(wcid))
+ 		return 0;
+ 
+ 	skb = mt76_txq_dequeue(phy, mtxq);
+@@ -635,7 +697,9 @@ mt76_txq_send_burst(struct mt76_phy *phy, struct mt76_queue *q,
+ 		/* Publish WOE CPU descriptors before filling the whole AQL
+ 		 * window. The normal tail kick covers full and short batches.
+ 		 */
+-		if ((woe && n_frames >= 64) || stop || mt76_txq_stopped(q))
++		if ((woe && n_frames >= 64) || stop || mt76_txq_stopped(q) ||
++		    test_bit(MT_WCID_FLAG_PS_HOLD,
++			     &mt76_wcid_primary(wcid)->flags))
+ 			break;
+ 
+ 		skb = mt76_txq_dequeue(phy, mtxq);
+@@ -696,7 +760,7 @@ mt76_txq_schedule_list(struct mt76_phy *phy, enum mt76_txq_id qid,
+ 		    !(dev->drv->drv_flags & MT_DRV_HW_PS_BUFFERING))
+ 			continue;
+ 
+-		if (mt76_wcid_tx_held(wcid))
++		if (mt76_wcid_ps_held(dev, wcid) || mt76_wcid_tx_held(wcid))
+ 			continue;
+ 		if (dev->queue_ops->tx_cleanup &&
+ 		    q->queued + 2 * MT_TXQ_FREE_THR >= q->ndesc) {
+@@ -838,7 +902,8 @@ mt76_tx_disconnect_qid(struct mt76_wcid *wcid, struct sk_buff *skb)
+ 	unsigned long ps_start = READ_ONCE(primary->ps_start);
+ 
+ 	if (ps_start && time_after(jiffies, ps_start + MT_TX_PS_GONE_TIMEOUT) &&
+-	    mt76_wcid_tx_held(wcid))
++	    (mt76_wcid_tx_held(wcid) ||
++	     test_bit(MT_WCID_FLAG_PS_HOLD, &primary->flags)))
+ 		return MT_TXQ_PSD;
+ 
+ 	skb_set_queue_mapping(skb, IEEE80211_AC_BE);
+@@ -1053,10 +1118,58 @@ void mt76_sta_ps_transition(struct mt76_dev *dev, struct mt76_wcid *wcid,
+ 
+ 	WRITE_ONCE(wcid->ps_start, 0);
+ 	clear_bit(MT_WCID_FLAG_PS, &wcid->flags);
++	mt76_wcid_ps_hold_clear(dev, wcid);
+ 	mt76_sta_txq_schedule(dev, wcid);
+ }
+ EXPORT_SYMBOL_GPL(mt76_sta_ps_transition);
+ 
++void mt76_wcid_ps_hold_set(struct mt76_dev *dev, struct mt76_wcid *wcid,
++			   unsigned long timeout_jiffies)
++{
++	unsigned long until;
++
++	if (!dev || !wcid)
++		return;
++
++	wcid = mt76_wcid_primary(wcid);
++	if (test_bit(MT_WCID_FLAG_PS_HOLD, &wcid->flags))
++		return;
++
++	until = (jiffies + max(timeout_jiffies, 1UL)) ?: 1UL;
++	WRITE_ONCE(wcid->ps_hold_until, until);
++	/* Publish ps_hold_until before setting MT_WCID_FLAG_PS_HOLD. */
++	smp_wmb();
++	if (test_and_set_bit(MT_WCID_FLAG_PS_HOLD, &wcid->flags))
++		return;
++
++	/* Pair with smp_mb() after tx_inflight_limit = 0 on wake so a
++	 * concurrent wake can never leave an awake STA held.
++	 */
++	smp_mb__after_atomic();
++	if (!READ_ONCE(wcid->tx_inflight_limit)) {
++		if (test_and_clear_bit(MT_WCID_FLAG_PS_HOLD, &wcid->flags))
++			mt76_sta_txq_schedule(dev, wcid);
++		return;
++	}
++
++	atomic_inc(&dev->ps_hold_on);
++	timer_reduce(&dev->ps_hold_timer, until);
++}
++EXPORT_SYMBOL_GPL(mt76_wcid_ps_hold_set);
++
++void mt76_wcid_ps_hold_clear(struct mt76_dev *dev, struct mt76_wcid *wcid)
++{
++	if (!dev || !wcid)
++		return;
++
++	wcid = mt76_wcid_primary(wcid);
++	if (test_and_clear_bit(MT_WCID_FLAG_PS_HOLD, &wcid->flags)) {
++		atomic_inc(&dev->ps_hold_wake);
++		mt76_sta_txq_schedule(dev, wcid);
++	}
++}
++EXPORT_SYMBOL_GPL(mt76_wcid_ps_hold_clear);
++
+ void mt76_wcid_tx_limit_set(struct mt76_dev *dev, struct mt76_wcid *wcid,
+ 			    u16 limit)
+ {

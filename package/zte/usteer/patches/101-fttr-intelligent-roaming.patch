@@ -92,6 +92,15 @@
  		usteer_ubus_bss_transition_request(si, query->dialog_token, false, false, validity_period, NULL);
  	}
  
+@@ -1027,7 +1062,7 @@
+ 	bool enabled = !ln->node.disabled;
+ 	bool shared_ap = usteer_shared_ap(&ln->node);
+ 	bool want_notify = enabled && !shared_ap && usteer_want_notify_response();
+-	bool answer_btq = enabled && !want_notify && !shared_ap;
++	bool answer_btq = enabled && !want_notify && (!shared_ap || config.fttr_roam_enabled);
+ 
+ 	if (!ctx)
+ 		return;
 --- a/main.c
 +++ b/main.c
 @@ -29,6 +29,7 @@

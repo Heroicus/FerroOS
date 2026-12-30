@@ -423,7 +423,7 @@ pub fn step_s05_firewall_offload_fullcone(env: &Env) -> Result<(), String> {
 /// Single unified CPUFreq migration respecting BOTH `ferro40_gov_migrated` and
 /// `zwrt_gov_migrated`. Does NOT invoke `cpufreq start` (S20cpufreq applies once).
 pub fn step_s06_cpufreq_v40_policy(env: &Env) -> Result<(), String> {
-    // ZX279133 1200 MHz OPP ceiling / 688128 kHz minfreq must NEVER clamp MT7988A, Rockchip, x86_64, or Taurus!
+    // ZX279133 1200 MHz OPP ceiling / 500000 kHz minfreq must NEVER clamp MT7988A, Rockchip, x86_64, or Taurus!
     if env.is_mtk_filogic_board()
         || env.is_rockchip_board()
         || env.is_x86_64_board()
@@ -438,9 +438,25 @@ pub fn step_s06_cpufreq_v40_policy(env: &Env) -> Result<(), String> {
         return Ok(());
     }
 
+    let default_min = if env.is_taurus_board() {
+        env.cpu_default_min_khz()
+    } else {
+        "500000"
+    };
+
     let m40 = cf.get("@cpufreq[0]", "ferro40_gov_migrated") == Some("1");
     let m_zwrt = cf.get("@cpufreq[0]", "zwrt_gov_migrated") == Some("1");
     if m40 || m_zwrt {
+        let gov = cf.get("@cpufreq[0]", "governor").unwrap_or("");
+        let min = cf.get("@cpufreq[0]", "minfreq").unwrap_or("");
+        if !env.is_taurus_board()
+            && matches!(gov, "" | "schedutil" | "auto")
+            && min == "688128"
+        {
+            cf.set("@cpufreq[0]", "minfreq", default_min);
+            cf.save_if_dirty()
+                .map_err(|e| format!("S06 commit cpufreq failed: {e}"))?;
+        }
         return Ok(());
     }
 
@@ -450,14 +466,13 @@ pub fn step_s06_cpufreq_v40_policy(env: &Env) -> Result<(), String> {
     let m_max = cf.get("@cpufreq[0]", "zwrt_maxfreq_migrated") == Some("1");
     let safe_max = env.cpu_safe_max_khz();
     let safe_max_str = safe_max.to_string();
-    let default_min = env.cpu_default_min_khz();
 
     if gov.is_empty() || gov == "schedutil" {
         cf.set("@cpufreq[0]", "governor", "performance");
-        if min.is_empty() || (!env.is_taurus_board() && min == "500000") {
+        if min.is_empty() || (!env.is_taurus_board() && min == "688128") {
             cf.set("@cpufreq[0]", "minfreq", default_min);
         }
-    } else if min.is_empty() {
+    } else if min.is_empty() || (!env.is_taurus_board() && min == "688128") {
         cf.set("@cpufreq[0]", "minfreq", default_min);
     }
 
@@ -991,7 +1006,7 @@ pub fn step_s08_zmesh_and_fttr_bridge(env: &Env) -> Result<(), String> {
                     };
                     match opt {
                         "ssid" => {
-                            if old_ssid == "ZWRT" && old_key.is_empty() {
+                            if (old_ssid == "ZWRT" || old_ssid == "FerroOS") && old_key.is_empty() {
                                 continue;
                             }
                             zmesh.set("global", "ssid", val);
@@ -1366,6 +1381,7 @@ pub fn step_s11_ferro_apid_uhttpd_baseline(env: &Env) -> Result<(), String> {
 
     if uh.resolve_section("main").is_some() {
         const PROXY_ENTRY: &str = "/api=unix:/run/ferro/apid.sock";
+        const UBUS_PROXY_ENTRY: &str = "/ubus=unix:/run/ferro/apid.sock";
         const LEGACY_V2: &str = "/api/v2=unix:/run/ferro/apid.sock";
         const LEGACY_APPS: &str = "/apps=http://127.0.0.1:19290";
 
@@ -1384,6 +1400,9 @@ pub fn step_s11_ferro_apid_uhttpd_baseline(env: &Env) -> Result<(), String> {
         prefixes.retain(|p| p != LEGACY_V2 && p != LEGACY_APPS);
         if !prefixes.iter().any(|p| p == PROXY_ENTRY) {
             prefixes.push(PROXY_ENTRY.to_string());
+        }
+        if !prefixes.iter().any(|p| p == UBUS_PROXY_ENTRY) {
+            prefixes.push(UBUS_PROXY_ENTRY.to_string());
         }
         let refs: Vec<&str> = prefixes.iter().map(String::as_str).collect();
         uh.set_list("main", "proxy_prefix", &refs);

@@ -13,6 +13,9 @@ struct zx133_tcf_owner {
 	u8 band;
 	u8 bss;
 	bool mld5;
+	bool doze;
+	u32 saved_fill, saved_cap;
+	u32 pace_on, pace_off, pace_errors;
 	u8 qid;  /* zero = not assigned; 24/64 are for multicast */
 };
 
@@ -123,6 +126,8 @@ zx133_tcf_unpin(struct zx133_tcf_book *b, const struct zx279133_wifi_sta_entry *
 		return 0;
 	if (!zx133_tcf_matches(o, s))
 		return -ESTALE;
+	if (o->doze)
+		return -EBUSY;
 	ret = zx133_tcf_route(b, s->sta_slot * 8U, s->band_idx, &q);
 	if (ret)
 		return ret;

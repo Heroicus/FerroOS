@@ -60,9 +60,25 @@ fn fill_fallback_hw_ver(out: &mut FactoryInfo) {
     }
 }
 
-fn load_factory_cache(path: &str) -> Option<FactoryInfo> {
-    let text = fs::read_to_string(path).ok()?;
-    parse_factory_cache_str(&text)
+fn factory_cache_path() -> String {
+    std::env::var("ZTE_PON_FACTORY_CACHE_PATH")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| ZTE_PON_FACTORY_CACHE.to_string())
+}
+
+/// Passive telemetry must not retry flash discovery or JFFS2 mounts on a cache miss.
+/// Boot (apply-mac) and explicit factory refreshes populate the per-boot cache.
+pub fn cached_factory_info() -> Option<FactoryInfo> {
+    let text = fs::read_to_string(factory_cache_path()).ok()?;
+    let mut cached = parse_factory_cache_str(&text)?;
+    if cached.model.is_empty() {
+        if let Some(m) = read_sysinfo_model() {
+            cached.model = m;
+        }
+    }
+    fill_fallback_hw_ver(&mut cached);
+    Some(cached)
 }
 
 fn save_factory_cache(path: &str, info: &FactoryInfo) {
@@ -128,19 +144,9 @@ pub fn load_factory_info(force_refresh: bool) -> Result<FactoryInfo, i32> {
     let override_mtd = std::env::var("ZTE_PON_MTD4_PATH")
         .ok()
         .filter(|s| !s.is_empty());
-    let cache_path = std::env::var("ZTE_PON_FACTORY_CACHE_PATH")
-        .ok()
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| ZTE_PON_FACTORY_CACHE.to_string());
 
     if !force_refresh && override_mtd.is_none() {
-        if let Some(mut cached) = load_factory_cache(&cache_path) {
-            if cached.model.is_empty() {
-                if let Some(m) = read_sysinfo_model() {
-                    cached.model = m;
-                }
-            }
-            fill_fallback_hw_ver(&mut cached);
+        if let Some(cached) = cached_factory_info() {
             return Ok(cached);
         }
     }
@@ -228,7 +234,7 @@ pub fn load_factory_info(force_refresh: bool) -> Result<FactoryInfo, i32> {
         }
     }
     fill_fallback_hw_ver(&mut out);
-    save_factory_cache(&cache_path, &out);
+    save_factory_cache(&factory_cache_path(), &out);
     Ok(out)
 }
 

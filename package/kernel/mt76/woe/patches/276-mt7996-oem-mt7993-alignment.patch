@@ -1,0 +1,484 @@
+From: FerroOS <dev@ferroos.local>
+Subject: [PATCH] wifi: mt76: mt7996: strict byte-level OEM G100S MT7993 control-plane alignment
+
+Aligned directly against G100S OEM mt_wifi.ko, mtk_hwifi.ko, and
+mt7993.b0/b1.dat with zero bundled black-box switches:
+1. Fix UNI_BSS_INFO_MLD_LINK_OP (0x24) struct size from unaligned 17B
+   (rsv[2]) to OEM 16B (rsv[1]).
+2. Send UNI_BSS_INFO_OM_CTRL (Tag 0x28 len=8 enable=1) when EHT is active
+   so firmware matches the advertised EHT OM Control capability.
+3. Restore MT7993 max_rx_aggregation_subframes = 512 (OEM HT_BAWinSize=512).
+4. Align STA_REC_MURU with OEM MuOfdmaDlEnable=0 / MuMimoDlEnable=0 via
+   independent zte_oem_ofdma_dl / zte_oem_mu_mimo (default false, omit TLV
+   when both disabled).
+5. Align single-link STA_REC_HW_AMSDU max_amsdu_num to OEM 31 (0x1f) via
+   independent zte_oem_amsdu_num (1..31), matching MLO PEER_MLD_CAP (31).
+6. Set STA_REC_BA ucBaPnChkEn (+0x0d) on encrypted STAs (wcid->rx_check_pn).
+7. Preserve OEM RTSThreshold=2347 (0x92b) when mac80211 passes U32_MAX.
+8. Send OEM UNI_CMD_MLO_CONFIG (0x59 Tag 6 OP2 str_bmap=0x07) and OEM
+   EDCCA init (0x08 Tag 6/5 + Band 0 MMIO 0x83088554/558) in
+   mt7996_mac_init() (cold boot + full reset), each with an independent
+   module parameter (zte_oem_mlo_cfg=1, zte_oem_edcca=1).
+9. Provide clean, bug-free OEM SDO RED + wildcard PBC behind independent
+   zte_oem_red (default 1) using real dynamic WOE token pools for live A/B.
+
+diff --git a/mt76_connac_mcu.h b/mt76_connac_mcu.h
+index a1737dd..3fc9622 100644
+--- a/mt76_connac_mcu.h
++++ b/mt76_connac_mcu.h
+@@ -1367,6 +1367,7 @@ enum {
+ 	MCU_UNI_CMD_TESTMODE_CTRL = 0x46,
+ 	MCU_UNI_CMD_NAN	= 0x56,
+ 	MCU_UNI_CMD_RRO = 0x57,
++	MCU_UNI_CMD_MLO_CONFIG = 0x59,
+ 	MCU_UNI_CMD_OFFCH_SCAN_CTRL = 0x58,
+ 	MCU_UNI_CMD_PER_STA_INFO = 0x6d,
+ 	MCU_UNI_CMD_ALL_STA_INFO = 0x6e,
+@@ -1462,6 +1463,7 @@ enum {
+ 	UNI_BSS_INFO_EHT = 30,
+ 	UNI_BSS_INFO_BCN_CRIT_UPDATE = 32,
+ 	UNI_BSS_INFO_MLD_LINK_OP = 36,
++	UNI_BSS_INFO_OM_CTRL = 40,
+ 	UNI_BSS_INFO_BCN_PARTNER_CSA = 37,
+ 	UNI_BSS_INFO_BCN_ML_RECONF = 38,
+ 	UNI_BSS_INFO_BCN_ATTLM = 39,
+diff --git a/mt7996/init.c b/mt7996/init.c
+index cff0d0d..5621626 100644
+--- a/mt7996/init.c
++++ b/mt7996/init.c
+@@ -541,8 +541,10 @@ mt7996_init_wiphy(struct ieee80211_hw *hw, struct mtk_wed_device *wed)
+ 	hw->queues = 4;
+ 	hw->max_rx_aggregation_subframes = max_subframes;
+ 	hw->max_tx_aggregation_subframes = max_subframes;
+-	if (is_mt7990(mdev) && dev->has_eht)
++	if (is_mt7990(mdev) && dev->has_eht) {
+ 		hw->max_tx_aggregation_subframes = 512;
++		hw->max_rx_aggregation_subframes = 512;
++	}
+ 
+ 	hw->netdev_features = NETIF_F_RXCSUM;
+ 	if (mtk_wed_device_active(wed) || mt76_npu_device_active(mdev))
+@@ -752,6 +754,7 @@ void mt7996_mac_init(struct mt7996_dev *dev)
+ 		mt7996_vow_init(phy);
+ 
+ 	mt7996_mac_init_basic_rates(dev);
++	mt7996_mcu_oem_mt7993_mac_init(dev);
+ }
+ 
+ int mt7996_txbf_init(struct mt7996_dev *dev)
+diff --git a/mt7996/mcu.c b/mt7996/mcu.c
+index f4c3fca..3c27df4 100644
+--- a/mt7996/mcu.c
++++ b/mt7996/mcu.c
+@@ -6,6 +6,31 @@
+ #include <linux/firmware.h>
+ #include <linux/fs.h>
+ #include "zte_woe.h"
++#include <linux/moduleparam.h>
++
++static bool zte_oem_ofdma_dl;
++module_param(zte_oem_ofdma_dl, bool, 0644);
++MODULE_PARM_DESC(zte_oem_ofdma_dl, "MT7993: enable DL OFDMA in STA_REC_MURU (OEM MuOfdmaDlEnable=0)");
++
++static bool zte_oem_mu_mimo;
++module_param(zte_oem_mu_mimo, bool, 0644);
++MODULE_PARM_DESC(zte_oem_mu_mimo, "MT7993: enable DL MU-MIMO in STA_REC_MURU (OEM MuMimoDlEnable=0)");
++
++static unsigned int zte_oem_amsdu_num = 31;
++module_param(zte_oem_amsdu_num, uint, 0644);
++MODULE_PARM_DESC(zte_oem_amsdu_num, "MT7993: STA_REC_HW_AMSDU max_amsdu_num 1..31 (OEM 31)");
++
++static bool zte_oem_mlo_cfg = true;
++module_param(zte_oem_mlo_cfg, bool, 0444);
++MODULE_PARM_DESC(zte_oem_mlo_cfg, "MT7993: send OEM UNI_CMD_MLO_CONFIG (0x59 Tag 6 OP2 str_bmap=0x07)");
++
++static bool zte_oem_edcca = true;
++module_param(zte_oem_edcca, bool, 0444);
++MODULE_PARM_DESC(zte_oem_edcca, "MT7993: send OEM EDCCA init (0x08 Tag 5/6) and Band 0 thresholds");
++
++static bool zte_oem_red = true;
++module_param(zte_oem_red, bool, 0444);
++MODULE_PARM_DESC(zte_oem_red, "MT7993: enable clean OEM SDO RED + PBC (independent A/B switch)");
+ #include "mt7996.h"
+ #include "mcu.h"
+ #include "mac.h"
+@@ -2929,6 +2954,19 @@ int mt7996_mcu_add_bss_info(struct mt7996_phy *phy, struct ieee80211_vif *vif,
+ 		link = container_of(mlink, struct mt7996_vif_link, mt76);
+ 		mt7996_mcu_bss_mld_tlv(skb, link_conf, link);
+ 
++		if (is_mt7990(&dev->mt76) && link_conf->eht_support) {
++			struct {
++				__le16 tag;
++				__le16 len;
++				u8 enable;
++				u8 __rsv[3];
++			} __packed *om;
++
++			om = (void *)mt7996_mcu_add_uni_tlv(skb, UNI_BSS_INFO_OM_CTRL,
++							    sizeof(*om));
++			om->enable = 1;
++		}
++
+ 		tx_conf = wiphy_dereference(phy->mt76->hw->wiphy,
+ 					    link_conf->tx_bss_conf);
+ 		tx_mlink = mt7996_mbssid_tx_mlink(dev, link_conf, tx_conf,
+@@ -3178,6 +3216,8 @@ mt7996_mcu_sta_ba(struct mt7996_dev *dev, struct mt76_vif_link *mvif,
+ 	ba->amsdu = params->amsdu;
+ 	ba->tid = params->tid;
+ 	ba->ba_rdd_rro = !tx && enable && mt7996_has_hwrro(dev);
++	if (is_mt7990(&dev->mt76))
++		ba->ba_pn_chk = enable && wcid->rx_check_pn;
+ 
+ 	return mt76_mcu_skb_send_msg(&dev->mt76, skb,
+ 				     MCU_WMWA_UNI_CMD(STA_REC_UPDATE), true);
+@@ -3450,7 +3490,8 @@ mt7996_mcu_sta_amsdu_tlv(struct mt7996_dev *dev, struct sk_buff *skb,
+ 
+ 	tlv = mt76_connac_mcu_add_tlv(skb, STA_REC_HW_AMSDU, sizeof(*amsdu));
+ 	amsdu = (struct sta_rec_amsdu *)tlv;
+-	amsdu->max_amsdu_num = 8;
++	amsdu->max_amsdu_num = is_mt7990(&dev->mt76) ?
++		clamp_t(u32, READ_ONCE(zte_oem_amsdu_num), 1U, 31U) : 8;
+ 	amsdu->amsdu_en = true;
+ 	msta_link->wcid.amsdu = true;
+ 
+@@ -3482,14 +3523,25 @@ mt7996_mcu_sta_muru_tlv(struct mt7996_dev *dev, struct sk_buff *skb,
+ 	    link_conf->vif->type != NL80211_IFTYPE_AP)
+ 		return;
+ 
++	bool mimo_dl_en = link_conf->eht_mu_beamformer ||
++			  link_conf->he_mu_beamformer ||
++			  link_conf->vht_mu_beamformer ||
++			  link_conf->vht_mu_beamformee;
++	bool ofdma_dl_en = true;
++
++	if (is_mt7990(&dev->mt76)) {
++		ofdma_dl_en = READ_ONCE(zte_oem_ofdma_dl);
++		if (!READ_ONCE(zte_oem_mu_mimo))
++			mimo_dl_en = false;
++		if (!mimo_dl_en && !ofdma_dl_en)
++			return;
++	}
++
+ 	tlv = mt76_connac_mcu_add_tlv(skb, STA_REC_MURU, sizeof(*muru));
+ 
+ 	muru = (struct sta_rec_muru *)tlv;
+-	muru->cfg.mimo_dl_en = link_conf->eht_mu_beamformer ||
+-			       link_conf->he_mu_beamformer ||
+-			       link_conf->vht_mu_beamformer ||
+-			       link_conf->vht_mu_beamformee;
+-	muru->cfg.ofdma_dl_en = true;
++	muru->cfg.mimo_dl_en = mimo_dl_en;
++	muru->cfg.ofdma_dl_en = ofdma_dl_en;
+ 
+ 	if (link_sta->vht_cap.vht_supported)
+ 		muru->mimo_dl.vht_mu_bfee =
+@@ -8885,6 +8937,224 @@ mt7996_mcu_init_rx_airtime(struct mt7996_dev *dev)
+ 				     MCU_WM_UNI_CMD(VOW), true);
+ }
+ 
++static int mt7996_mcu_oem_mt7993_red_init(struct mt7996_dev *dev)
++{
++	static const u16 full_thld[8] = { 15, 30, 45, 60, 75, 95, 100, 107 };
++	static const u16 drop_thld[4][8] = {
++		{ 0, 100, 100, 100, 100, 100, 100, 100 },
++		{ 0,   0,   0, 100, 100, 100, 100, 100 },
++		{ 0,   0,   0,   0, 100, 100, 100, 100 },
++		{ 0,   0,   0,   0,   0,   0, 100, 100 },
++	};
++	static const u16 ac_drop[5] = { 900, 1500, 1900, 1900, 0 };
++	struct {
++		u8 _rsv[4];
++		__le16 tag;
++		__le16 len;
++		u8 enable;
++		u8 _rsv2[3];
++	} __packed vow_req = {
++		.tag = cpu_to_le16(UNI_VOW_RED_ENABLE),
++		.len = cpu_to_le16(8),
++		.enable = 2, /* OEM SDO/CR4 RED */
++	};
++	struct {
++		u8 _rsv[4];
++		__le16 tag;
++		__le16 len;
++		u8 cmd_type;
++		u8 _rsv2[5];
++		__le16 size;
++		__le16 tcp_offset;
++		__le16 prio_offset;
++		__le16 token_cnt[4];
++		__le16 tkid_tail_drop_thld[4];
++		__le16 red_full_thld[4][8];
++		__le16 red_drop_thld[4][8];
++		__le16 ac_tail_drop_min[4][5];
++		__le16 ac_tail_drop_max[4][5];
++		u8 pad[912];
++	} __packed *red_req;
++	struct {
++		u8 _rsv[4];
++		__le16 tag;
++		__le16 len;
++		u8 bss_idx;
++		u8 ac_num;
++		__le16 wcid;
++		u8 band_idx;
++		u8 _rsv2[3];
++		struct {
++			__le16 min;
++			__le16 max;
++		} __packed ac[5];
++	} __packed pbc_req = {
++		.tag = cpu_to_le16(UNI_CMD_SDO_PKT_BUDGET_CTRL),
++		.len = cpu_to_le16(32),
++		.bss_idx = 0xff,
++		.ac_num = 5,
++		.wcid = cpu_to_le16(0xffff),
++	};
++	u16 hw_tkn[4], sw_tkn;
++	int i, j, ret;
++
++	BUILD_BUG_ON(sizeof(*red_req) != 4 + 0x0480);
++	BUILD_BUG_ON(sizeof(pbc_req) != 4 + 0x20);
++	BUILD_BUG_ON(sizeof(struct bss_mld_link_op_tlv) != 16);
++	BUILD_BUG_ON(sizeof(struct sta_rec_ba_uni) != 16);
++
++	ret = mt76_mcu_send_msg(&dev->mt76, MCU_WM_UNI_CMD(VOW),
++				&vow_req, sizeof(vow_req), true);
++	if (ret)
++		return ret;
++
++	ret = mt7996_mcu_wa_cmd(dev, MCU_WA_PARAM_CMD(SET),
++				MCU_WA_PARAM_RED, 1, 0);
++	if (ret)
++		return ret;
++
++	red_req = kzalloc(sizeof(*red_req), GFP_KERNEL);
++	if (!red_req)
++		return -ENOMEM;
++
++	mt7996_zte_woe_get_red_tokens(dev, hw_tkn, &sw_tkn);
++	red_req->tag = cpu_to_le16(UNI_CMD_SDO_RED_SETTING);
++	red_req->len = cpu_to_le16(0x0480);
++	red_req->cmd_type = 2;
++	red_req->size = cpu_to_le16(0x067c);
++	red_req->tcp_offset = cpu_to_le16(200);
++	red_req->prio_offset = cpu_to_le16(255);
++	for (i = 0; i < 3; i++)
++		red_req->token_cnt[i] = cpu_to_le16(hw_tkn[i]);
++	red_req->token_cnt[3] = cpu_to_le16(sw_tkn);
++	for (i = 0; i < 4; i++)
++		red_req->tkid_tail_drop_thld[i] = cpu_to_le16(hw_tkn[i]);
++	for (i = 0; i < 4; i++) {
++		for (j = 0; j < 8; j++) {
++			red_req->red_full_thld[i][j] = cpu_to_le16(full_thld[j]);
++			red_req->red_drop_thld[i][j] = cpu_to_le16(drop_thld[i][j]);
++		}
++	}
++	for (i = 0; i < 3; i++) {
++		for (j = 0; j < 5; j++) {
++			red_req->ac_tail_drop_min[i][j] = cpu_to_le16(ac_drop[j]);
++			red_req->ac_tail_drop_max[i][j] = cpu_to_le16(ac_drop[j]);
++		}
++	}
++	ret = mt76_mcu_send_msg(&dev->mt76, MCU_WA_UNI_CMD(SDO),
++				red_req, sizeof(*red_req), true);
++	kfree(red_req);
++	if (ret)
++		return ret;
++
++	for (i = 0; i < 5; i++) {
++		pbc_req.ac[i].min = 0;
++		pbc_req.ac[i].max = cpu_to_le16(0xffff);
++	}
++	for (i = MT_BAND0; i <= MT_BAND1; i++) {
++		if (!mt7996_band_valid(dev, i))
++			continue;
++		pbc_req.band_idx = i;
++		ret = mt76_mcu_send_msg(&dev->mt76, MCU_WA_UNI_CMD(SDO),
++					&pbc_req, sizeof(pbc_req), true);
++		if (ret)
++			return ret;
++	}
++
++	dev_info(dev->mt76.dev,
++		 "OEM MT7993 SDO RED+PBC enabled (hw_tkn=%u/%u/%u/%u sw_tkn=%u)\n",
++		 hw_tkn[0], hw_tkn[1], hw_tkn[2], hw_tkn[3], sw_tkn);
++	return 0;
++}
++
++void mt7996_mcu_oem_mt7993_mac_init(struct mt7996_dev *dev)
++{
++	int band, ret;
++
++	if (!is_mt7990(&dev->mt76))
++		return;
++
++	if (READ_ONCE(zte_oem_mlo_cfg)) {
++		struct {
++			u8 _rsv[4];
++			__le16 tag;
++			__le16 len;
++			u8 op;
++			u8 str_bmap;
++			u8 sync_tx;
++			u8 mlo_v1;
++			u8 _rsv2[8];
++		} __packed req = {
++			.tag = cpu_to_le16(0x0006),
++			.len = cpu_to_le16(0x0010),
++			.op = 2,
++			.str_bmap = 0x07,
++		};
++
++		BUILD_BUG_ON(sizeof(req) != 20);
++		ret = mt76_mcu_send_msg(&dev->mt76, MCU_WM_UNI_CMD(MLO_CONFIG),
++					&req, sizeof(req), true);
++		if (ret)
++			dev_warn(dev->mt76.dev,
++				 "OEM MLO_CONFIG (0x59 OP2) failed: %d\n", ret);
++	}
++
++	if (READ_ONCE(zte_oem_edcca)) {
++		for (band = MT_BAND0; band <= MT_BAND1; band++) {
++			struct {
++				u8 band_idx;
++				u8 _rsv[3];
++				__le16 tag;
++				__le16 len;
++				u8 thld[4];
++				u8 init;
++				u8 _rsv2[3];
++			} __packed thld_req = {
++				.band_idx = band,
++				.tag = cpu_to_le16(UNI_BAND_CONFIG_EDCCA_THRESHOLD),
++				.len = cpu_to_le16(12),
++				.thld = { 0x7f, 0x7f, 0x7f, 0x7f },
++				.init = 1,
++			};
++			struct {
++				u8 band_idx;
++				u8 _rsv[3];
++				__le16 tag;
++				__le16 len;
++				u8 enable;
++				u8 std;
++				u8 _rsv2[2];
++			} __packed en_req = {
++				.band_idx = band,
++				.tag = cpu_to_le16(UNI_BAND_CONFIG_EDCCA_ENABLE),
++				.len = cpu_to_le16(8),
++				.enable = 1,
++				.std = 0,
++			};
++
++			if (!mt7996_band_valid(dev, band))
++				continue;
++			ret = mt76_mcu_send_msg(&dev->mt76,
++						MCU_WM_UNI_CMD(BAND_CONFIG),
++						&thld_req, sizeof(thld_req), true);
++			if (ret)
++				dev_warn(dev->mt76.dev,
++					 "OEM EDCCA thld band%d failed: %d\n",
++					 band, ret);
++			ret = mt76_mcu_send_msg(&dev->mt76,
++						MCU_WM_UNI_CMD(BAND_CONFIG),
++						&en_req, sizeof(en_req), true);
++			if (ret)
++				dev_warn(dev->mt76.dev,
++					 "OEM EDCCA enable band%d failed: %d\n",
++					 band, ret);
++		}
++		/* OEM ZTE_wlan_edcca_setting: Band 0 (-50/-40 dBm) */
++		mt76_rmw(dev, 0x83088554, 0xff, 0xce);
++		mt76_rmw(dev, 0x83088558, 0xff, 0xd8);
++	}
++}
++
+ int mt7996_mcu_init_firmware(struct mt7996_dev *dev)
+ {
+ 	int ret;
+@@ -8927,6 +9197,9 @@ int mt7996_mcu_init_firmware(struct mt7996_dev *dev)
+ 	if (ret)
+ 		return ret;
+ 
++	if (is_mt7990(&dev->mt76) && READ_ONCE(zte_oem_red))
++		return mt7996_mcu_oem_mt7993_red_init(dev);
++
+ 	return mt7996_mcu_wa_cmd(dev, MCU_WA_PARAM_CMD(SET),
+ 				 MCU_WA_PARAM_RED, 0, 0);
+ }
+@@ -10541,7 +10814,12 @@ int mt7996_mcu_set_rts_thresh(struct mt7996_phy *phy, u32 val)
+ 		__le16 len;
+ 		__le32 len_thresh;
+ 		__le32 pkt_thresh;
+-	} __packed req = {
++	} __packed req;
++
++	if (is_mt7990(&phy->dev->mt76) && val == U32_MAX)
++		val = MT7996_RTS_LEN_THRES; /* OEM RTSThreshold=2347 (0x92b) */
++
++	req = (typeof(req)) {
+ 		.band_idx = phy->mt76->band_idx,
+ 		.tag = cpu_to_le16(UNI_BAND_CONFIG_RTS_THRESHOLD),
+ 		.len = cpu_to_le16(sizeof(req) - 4),
+diff --git a/mt7996/mcu.h b/mt7996/mcu.h
+index 87a7ac9..b63b9ea 100644
+--- a/mt7996/mcu.h
++++ b/mt7996/mcu.h
+@@ -741,7 +741,7 @@ struct bss_mld_link_op_tlv {
+ 	u8 remap_idx;
+ 	u8 link_operation;
+ 	u8 link_id;
+-	u8 rsv[2];
++	u8 rsv;
+ } __packed;
+ 
+ struct sta_rec_ht_uni {
+@@ -763,7 +763,8 @@ struct sta_rec_ba_uni {
+ 	__le16 ssn;
+ 	__le16 winsize;
+ 	u8 ba_rdd_rro;
+-	u8 __rsv[3];
++	u8 ba_pn_chk;
++	u8 __rsv[2];
+ } __packed;
+ 
+ struct sta_rec_eht {
+@@ -1244,6 +1245,8 @@ enum {
+ 
+ enum {
+ 	UNI_BAND_CONFIG_RADIO_ENABLE,
++	UNI_BAND_CONFIG_EDCCA_ENABLE = 0x05,
++	UNI_BAND_CONFIG_EDCCA_THRESHOLD = 0x06,
+ 	UNI_BAND_CONFIG_RTS_THRESHOLD = 0x08,
+ 	UNI_BAND_CONFIG_MAC_ENABLE_CTRL = 0x0c,
+ 	UNI_BAND_CONFIG_BSSID_MAPPING_ADDR = 0x12,
+@@ -1279,6 +1282,7 @@ enum {
+ 	UNI_VOW_FEATURE_CTRL,
+ 	UNI_VOW_RX_AT_AIRTIME_EN = 0x0b,
+ 	UNI_VOW_RX_AT_AIRTIME_CLR_EN = 0x0e,
++	UNI_VOW_RED_ENABLE = 0x18,
+ };
+ 
+ enum {
+@@ -1381,6 +1385,8 @@ enum {
+ 	UNI_CMD_SDO_QUERY,
+ 	UNI_CMD_SDO_SET_QOS_MAP = 4,
+ 	UNI_CMD_SDO_CP_MODE = 6,
++	UNI_CMD_SDO_RED_SETTING = 7,
++	UNI_CMD_SDO_PKT_BUDGET_CTRL = 8,
+ };
+ 
+ enum {
+diff --git a/mt7996/mt7996.h b/mt7996/mt7996.h
+index 8dd74e4..3061c98 100644
+--- a/mt7996/mt7996.h
++++ b/mt7996/mt7996.h
+@@ -1219,6 +1219,7 @@ int mt7996_mcu_set_radar_th(struct mt7996_dev *dev, int index,
+ 			    const struct mt7996_dfs_pattern *pattern);
+ int mt7996_mcu_set_radio_en(struct mt7996_phy *phy, bool enable);
+ int mt7996_mcu_set_rts_thresh(struct mt7996_phy *phy, u32 val);
++void mt7996_mcu_oem_mt7993_mac_init(struct mt7996_dev *dev);
+ int mt7996_mcu_set_protection(struct mt7996_phy *phy, struct mt7996_vif_link *link,
+ 			      u8 ht_mode, bool use_cts_prot);
+ int mt7996_mcu_set_timing(struct mt7996_phy *phy, struct ieee80211_vif *vif,

@@ -40,6 +40,35 @@ class BootRuntime(unittest.TestCase):
             self.assertEqual((root / "var/log/wtmp").read_bytes(), b"existing")
             self.assertEqual((root / "var/log/lastlog").read_bytes(), b"")
 
+    def test_wifi_detect_matches_board_detect_path(self):
+        repo = Path(__file__).resolve().parents[2]
+        wifi_detect = (repo / "package/network/config/wifi-scripts/files/usr/share/hostap/wifi-detect.uc").read_text()
+        board_detect = (repo / "package/base-files/files/bin/board_detect").read_text()
+        wifi_utils = (repo / "package/network/config/wifi-scripts/files/usr/share/ucode/wifi/utils.uc").read_text()
+
+        # Regression guard for v6.2.1..v6.2.3 factory-reset/fresh-boot Wi-Fi loss:
+        # base-files writes /etc/board.json directly (never /etc/board-base.json),
+        # so wifi-detect.uc must read/write /etc/board.json atomically.
+        self.assertIn('"/etc/board.json"', wifi_detect)
+        self.assertIn('"/var/lock/board_json.lock"', wifi_detect)
+        self.assertIn('"/bin/board_detect"', wifi_detect)
+        self.assertIn('"fsync"', wifi_detect)
+        self.assertNotIn("/etc/board-base.json", wifi_detect)
+        self.assertNotIn("/tmp/sysinfo/board.json", wifi_detect)
+        self.assertIn("REAL_CFG=/etc/board.json", board_detect)
+        self.assertIn('"/etc/board.json"', wifi_utils)
+
+    def test_zte_rfkill_button_is_mlo_safe_and_debounced(self):
+        repo = Path(__file__).resolve().parents[2]
+        rfkill = repo / "target/linux/zte/base-files/etc/rc.button/rfkill"
+        self.assertTrue(rfkill.is_file(), "missing ZTE MLO-safe rfkill handler")
+        self.assertTrue(bool(rfkill.stat().st_mode & 0o111), "rfkill handler must be executable")
+        text = rfkill.read_text()
+        self.assertIn("return 2", text)
+        self.assertIn("-ge 2", text)
+        self.assertIn("wireless.zte_wifi7_mlo", text)
+        subprocess.run(["sh", "-n", str(rfkill)], check=True)
+
 
 if __name__ == "__main__":
     unittest.main()

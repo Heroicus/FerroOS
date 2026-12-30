@@ -391,7 +391,7 @@ function derive_bh_ap_key(profile) {
 function compute_main_ssids_by_band(profile, node_ov) {
 	const p = profile || {};
 	const sfx = p.essid_suffix || '-5G';
-	const raw = node_ov?.ssid_override || p.ssid || 'ZWRT';
+	const raw = node_ov?.ssid_override || p.ssid || 'FerroOS';
 	const s2g = utf8_truncate(raw, 32);
 	let s5g = s2g;
 	let s5gh = s2g;
@@ -1896,7 +1896,7 @@ function load_config() {
 		blind_plug_wan: uci_bool(g.blind_plug_wan, true),
 		oem_direct_pair: uci_bool(g.oem_direct_pair, true),
 		wps_gate_1905: uci_bool(g.wps_gate_1905, true),
-		ssid: g.ssid || 'ZWRT',
+		ssid: g.ssid || 'FerroOS',
 		key: g.key || '',
 		encryption: g.encryption || 'sae-mixed',
 		ssid_5g: g.ssid_5g || '',
@@ -1915,11 +1915,11 @@ function load_config() {
 		wifi5_compat: uci_bool(g.wifi5_compat, false),
 		led_enabled: uci_bool(g.led_enabled, true),
 		iot_enabled: uci_bool(g.iot_enabled, false),
-		iot_ssid: g.iot_ssid || ((g.ssid || 'ZWRT') + '-IoT'),
+		iot_ssid: g.iot_ssid || ((g.ssid || 'FerroOS') + '-IoT'),
 		iot_key: g.iot_key || '',
 		beacon_interval: +(g.beacon_interval || 100),
 		guest_enabled: uci_bool(g.guest_enabled, false),
-		guest_ssid: g.guest_ssid || 'ZWRT-Guest',
+		guest_ssid: g.guest_ssid || 'FerroOS-Guest',
 		guest_key: g.guest_key || '',
 		guest_duration_hours: +(g.guest_duration_hours || 0),
 		ieee80211r: uci_bool(g.ieee80211r, true),
@@ -6053,9 +6053,9 @@ function bootstrap_local_controller(prefer_role, is_tentative_auto) {
 	if (!uci.get('zte_mesh', 'global'))
 		uci.set('zte_mesh', 'global', 'mesh');
 
-	const cur_ssid = uci.get('zte_mesh', 'global', 'ssid') || 'ZWRT';
+	const cur_ssid = uci.get('zte_mesh', 'global', 'ssid') || 'FerroOS';
 	const cur_key = uci.get('zte_mesh', 'global', 'key') || '';
-	if (cur_ssid == 'ZWRT' && !length(cur_key) && uci.load('wireless')) {
+	if ((cur_ssid == 'FerroOS' || cur_ssid == 'ZWRT') && !length(cur_key) && uci.load('wireless')) {
 		let best = null;
 		uci.foreach('wireless', 'wifi-iface', (s) => {
 			if (s.mode != 'ap' || s.disabled == '1' || s.zmesh_managed == '1' || s.isolate == '1')

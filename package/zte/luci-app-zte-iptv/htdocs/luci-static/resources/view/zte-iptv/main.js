@@ -13,7 +13,7 @@ function ensureStylesheet() {
 	var link = document.createElement('link');
 	link.id = CSS_ID;
 	link.rel = 'stylesheet';
-	link.href = L.resource('zte-iptv/zte-iptv.css') + '?v=7';
+	link.href = L.resource('zte-iptv/zte-iptv.css') + '?v=8';
 	document.head.appendChild(link);
 }
 function parseJsonSafe(text, fallback) {
@@ -86,13 +86,20 @@ function fmtBytes(bytes) {
 	if (b >= 1024) return (b / 1024).toFixed(1) + ' KiB';
 	return b + ' B';
 }
+function portLinkState(p) {
+	if (!p || p.present === false) return null;
+	if (p.carrier === 1 || p.carrier === true || p.carrier === '1') return true;
+	if (p.carrier === 0 || p.carrier === false || p.carrier === '0') return false;
+	return null;
+}
 function fmtPortSpeed(p) {
-	if (!p || !p.carrier) return _('未插线');
-	var sp = Number(p.speed) || 0;
-	var dup = p.duplex === 'half' ? 'HD' : 'FD';
-	if (sp >= 1000) return (sp % 1000 === 0 ? sp / 1000 + 'G' : (sp / 1000).toFixed(1) + 'G') + ' ' + dup;
-	if (sp > 0) return sp + 'M ' + dup;
-	return _('已连接');
+	var up = portLinkState(p);
+	if (up === null) return _('状态未知');
+	if (!up) return _('未连接');
+	var sp = Number(p.speed);
+	if (!Number.isFinite(sp) || sp <= 0) return _('已连接');
+	var dup = p.duplex === 'half' ? ' HD' : p.duplex === 'full' ? ' FD' : '';
+	return _('已连接') + ' · ' + (sp >= 1000 ? sp / 1000 + ' Gbps' : sp + ' Mbps') + dup;
 }
 function validateHexOpt60(section_id, value) {
 	if (!value) return true;
@@ -281,7 +288,8 @@ var CBILanPortMulti = form.Value.extend({
 	},
 	updatePortBadges: function (section_id, ports) {
 		if (!Array.isArray(ports)) return;
-		this.portMetaList = ports;
+		// A transient empty scan must not drop the draft or disable the last-port guard.
+		this.portMetaList = ports.length ? ports : this.portMetaList.map(function (p) { return { name: p.name }; });
 		if (typeof document === 'undefined') return;
 		var container = document.getElementById(this.cbid(section_id));
 		if (!container) return;
@@ -290,7 +298,7 @@ var CBILanPortMulti = form.Value.extend({
 			container.parentNode.replaceChild(rebuilt, container);
 			return;
 		}
-		var byName = {};
+		var byName = Object.create(null);
 		ports.forEach(function (p) {
 			if (p && p.name) byName[p.name] = p;
 		});
@@ -298,12 +306,12 @@ var CBILanPortMulti = form.Value.extend({
 			var chk = lbl.querySelector('input[type="checkbox"][data-port]');
 			if (!chk) return;
 			var p = byName[chk.getAttribute('data-port')];
-			if (!p) return;
 			var dot = lbl.querySelector('.ziptv-dot');
-			if (dot) dot.className = 'ziptv-dot' + (p.carrier ? ' is-up' : '');
+			if (dot) dot.className = 'ziptv-dot' + (portLinkState(p) ? ' is-up' : '');
 			var sm = lbl.querySelector('small');
 			if (sm) sm.textContent = '(' + fmtPortSpeed(p) + ')';
 		});
+		this.updateFeedbackNode(section_id, container, this.formvalue(section_id));
 	},
 	renderWidget: function (section_id, option_index, cfgvalue) {
 		var self = this;
@@ -330,12 +338,12 @@ var CBILanPortMulti = form.Value.extend({
 			});
 			return E('label', { class: 'ziptv-port-check' }, [
 				chk,
-				E('span', { class: 'ziptv-dot' + (p.carrier ? ' is-up' : '') }),
+				E('span', { class: 'ziptv-dot' + (portLinkState(p) ? ' is-up' : '') }),
 				E('strong', { style: 'font-family:monospace;' }, p.name),
 				E('small', { style: 'opacity:0.75;' }, '(' + fmtPortSpeed(p) + ')')
 			]);
 		});
-		var feedback = E('div', { class: 'ziptv-port-feedback', style: 'margin-top:6px;font-size:12px;line-height:1.45;display:none;' });
+		var feedback = E('div', { class: 'ziptv-port-feedback', role: 'status', 'aria-live': 'polite' });
 		var wrap = E('div', { id: this.cbid(section_id) }, [E('div', { class: 'ziptv-port-selector' }, items), feedback]);
 		this.updateFeedbackNode(section_id, wrap, Object.keys(selectedMap));
 		return wrap;
@@ -356,11 +364,19 @@ var CBILanPortMulti = form.Value.extend({
 		var curMode = this.getCurrentMode(section_id);
 		var selected = L.toArray(selectedVals);
 		var err = this.validate(section_id, selected);
+		var down = this.portMetaList.filter(function (p) {
+			return portLinkState(p) === false && selected.indexOf(p.name) >= 0;
+		}).map(function (p) { return p.name; });
+		fb.style.color = '';
 		if (err !== true) {
 			fb.style.display = 'block';
 			fb.style.color = '#d93025';
 			fb.className = 'ziptv-port-feedback cbi-value-error';
 			fb.textContent = String(err || '');
+		} else if (curMode !== 'ipoe_wan_only' && down.length) {
+			fb.style.display = 'block';
+			fb.className = 'ziptv-port-feedback is-warning';
+			fb.textContent = _('%s 未连接，可能未接线或选错口。请确认机顶盒已开机，并核对网线对应的端口。').format(down.join('、'));
 		} else if (curMode !== 'ipoe_wan_only' && selected.length === 0) {
 			fb.style.display = 'block';
 			fb.style.color = '#b26a00';
@@ -790,9 +806,9 @@ return view.extend({
 		var allPorts = Array.isArray(brLan.all_ports) ? brLan.all_ports : [];
 		var portChips = allPorts.map(function (p) {
 			return E('span', { class: 'ziptv-port-chip' + (p.in_iptv ? ' is-iptv' : '') }, [
-				E('span', { class: 'ziptv-dot' + (p.carrier ? ' is-up' : '') }),
+				E('span', { class: 'ziptv-dot' + (portLinkState(p) ? ' is-up' : '') }),
 				E('span', {}, p.name + (p.in_iptv ? ' → br-iptv' : ' · br-lan')),
-				p.carrier ? E('small', { style: 'opacity:0.75;' }, fmtPortSpeed(p)) : ''
+				E('small', { style: 'opacity:0.75;' }, fmtPortSpeed(p))
 			]);
 		});
 		var ipoeMainText, ipoeSubNodes;
@@ -1317,7 +1333,9 @@ return view.extend({
 		if (isPoll && typeof document !== 'undefined') {
 			if (document.hidden) return Promise.resolve();
 			var act = document.activeElement;
-			if (act && (act.tagName === 'INPUT' || act.tagName === 'TEXTAREA' || act.tagName === 'SELECT')) return Promise.resolve();
+			// A selected port keeps focus while the user unplugs the cable to identify it.
+			if (act && ((act.tagName === 'INPUT' && !act.hasAttribute('data-port')) ||
+				act.tagName === 'TEXTAREA' || act.tagName === 'SELECT')) return Promise.resolve();
 		}
 		return this.fetchStatus().then(function (st) {
 			self.applyStatusSnapshot(st);
@@ -1624,7 +1642,10 @@ return view.extend({
 		o.rmempty = true;
 		o.depends({ mcast_vlan: /\d+/ });
 		var allPorts = st && st.br_lan && Array.isArray(st.br_lan.all_ports) ? st.br_lan.all_ports : [];
-		o = s.taboption('basic', CBILanPortMulti, 'lan_ports', _('绑定到 br-iptv 的物理 LAN 口'), _('至少保留 1 个 LAN 口在 br-lan'));
+		o = s.taboption(
+			'basic', CBILanPortMulti, 'lan_ports', _('绑定到 br-iptv 的 LAN 口'),
+			_('按实时连接状态选择端口。插拔机顶盒网线后，连接状态和速率会自动更新。至少保留 1 个 LAN 口在 br-lan。')
+		);
 		o.portMetaList = allPorts;
 		o.rmempty = true;
 		o.depends('mode', 'ipoe_route');

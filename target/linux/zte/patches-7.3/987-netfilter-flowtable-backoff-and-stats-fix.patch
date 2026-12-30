@@ -1,0 +1,358 @@
+From: FerroOS Kernel Team <dev@ferroos.local>
+Subject: [PATCH] netfilter: flowtable: tiered HW retry backoff, WANT_STATS drain, and adaptive shards
+
+Harden netfilter hardware flowtable control-plane scheduling on
+dual-core ZX279133:
+
+1. Tiered HW offload retry backoff: -EAGAIN uses fast backoff
+   max(msecs_to_jiffies(250), 1) << min(failures - 1, 5) (250ms..8s),
+   while -ENOSPC uses (16U * HZ) << min(failures - 1, 2) (16s..64s) and
+   is excluded from nf_flow_offload_expedite_retry() to avoid thrashing
+   when the 4096-slot FAST_IKEY table is full.
+2. Drain NF_FLOW_WANT_STATS inside flow_offload_work_handler() before
+   clearing NF_FLOW_PENDING (fixing silently dropped
+   nf_flow_offload_stats_force() requests while work is pending, cleared
+   on NF_FLOW_WANT_DEL), and replace bool hw_resync_pending with
+   atomic_t hw_sync_pending splitting NF_FLOW_SYNC_FORCE_STATS vs
+   NF_FLOW_SYNC_HW_RESYNC.
+3. Scale nf_flow_offload_nr_shards adaptively by CPU count
+   (cpus >= 4 ? 4 : cpus >= 2 ? 2 : 1, i.e. 2 on dual-core ZX279133) and
+   set nf_flow_offload_stats_wq max_active to nf_flow_offload_nr_shards.
+
+Signed-off-by: FerroOS Kernel Team <dev@ferroos.local>
+---
+--- a/include/net/netfilter/nf_flow_table.h
++++ b/include/net/netfilter/nf_flow_table.h
+@@ -85,6 +85,11 @@
+ 	NF_FLOWTABLE_CLOSING = 0,
+ };
+ 
++enum nf_flow_hw_sync_bits {
++	NF_FLOW_SYNC_FORCE_STATS = BIT(0),
++	NF_FLOW_SYNC_HW_RESYNC   = BIT(1),
++};
++
+ struct nf_flowtable {
+ 	unsigned int			flags;		/* readonly in datapath */
+ 	int				priority;	/* control path (padding hole) */
+@@ -93,7 +98,7 @@
+ 	struct list_head		list;		/* slowpath parts */
+ 	const struct nf_flowtable_type	*type;
+ 	struct delayed_work		gc_work;
+-	bool				hw_resync_pending;
++	atomic_t			hw_sync_pending;
+ #ifdef CONFIG_NF_FLOW_TABLE_CLIENT_STATS
+ 	u64 clients_polled_ms;
+ 	bool clients_aggregate_stats;
+@@ -249,6 +254,7 @@
+ 	NF_FLOW_HW_DEAD,
+ 	NF_FLOW_HW_BIDIRECTIONAL,
+ 	NF_FLOW_HW_ESTABLISHED,
++	NF_FLOW_WANT_STATS,
+ };
+ 
+ enum flow_offload_type {
+@@ -457,6 +463,7 @@
+ void nf_flow_table_gc_run(struct nf_flowtable *flow_table);
+ void nf_flow_table_kick_gc(struct net *net);
+ void nf_flow_table_hw_resync(struct net *net);
++void nf_flow_offload_expedite_retry(struct flow_offload *flow);
+ void nf_flow_offload_stats_force(struct nf_flowtable *table,
+ 				 struct flow_offload *flow);
+ void nf_flow_table_gc_cleanup(struct nf_flowtable *flowtable,
+--- a/net/netfilter/nf_flow_table_core.c
++++ b/net/netfilter/nf_flow_table_core.c
+@@ -750,11 +750,18 @@
+ static void nf_flow_offload_gc_step(struct nf_flowtable *flow_table,
+ 				    struct flow_offload *flow, void *data)
+ {
++	unsigned int sync_flags = (unsigned int)(unsigned long)data;
+ 	bool teardown;
+ 
+ 	if (test_bit(NF_FLOW_PENDING, &flow->flags)) {
+-		if (nf_flow_sqm_should_teardown(read_pnet(&flow_table->net), flow))
++		if (nf_flow_sqm_should_teardown(read_pnet(&flow_table->net), flow)) {
+ 			flow_offload_teardown(flow);
++		} else if (test_bit(NF_FLOW_HW, &flow->flags)) {
++			if (sync_flags & NF_FLOW_SYNC_HW_RESYNC)
++				nf_flow_offload_expedite_retry(flow);
++			if (sync_flags & NF_FLOW_SYNC_FORCE_STATS)
++				nf_flow_offload_stats_force(flow_table, flow);
++		}
+ 		return;
+ 	}
+ 
+@@ -791,10 +798,12 @@
+ 		   !test_bit(NF_FLOW_HW_DYING, &flow->flags)) {
+ 		nf_flow_offload_del(flow_table, flow);
+ 	} else if (test_bit(NF_FLOW_HW, &flow->flags)) {
++		if (sync_flags & NF_FLOW_SYNC_HW_RESYNC)
++			nf_flow_offload_expedite_retry(flow);
+ 		/* Reuse the existing GC tick for due retries, even on idle peers. */
+ 		nf_flow_offload_add(flow_table, flow);
+ 		/* Reuse this GC traversal; proc readers must never walk flows. */
+-		if (data)
++		if (sync_flags & NF_FLOW_SYNC_FORCE_STATS)
+ 			nf_flow_offload_stats_force(flow_table, flow);
+ 		else
+ 			nf_flow_offload_stats(flow_table, flow);
+@@ -830,7 +839,8 @@
+ 		if (!net_eq(read_pnet(&flowtable->net), net) ||
+ 		    nf_flowtable_closing(flowtable))
+ 			continue;
+-		WRITE_ONCE(flowtable->hw_resync_pending, true);
++		atomic_or(NF_FLOW_SYNC_FORCE_STATS | NF_FLOW_SYNC_HW_RESYNC,
++			  &flowtable->hw_sync_pending);
+ 		mod_delayed_work(system_power_efficient_wq,
+ 				 &flowtable->gc_work, 0);
+ 	}
+@@ -841,7 +851,7 @@
+ static void nf_flow_offload_work_gc(struct work_struct *work)
+ {
+ 	struct nf_flowtable *flow_table;
+-	bool force_resync;
++	unsigned int sync_flags;
+ #ifdef CONFIG_NF_FLOW_TABLE_CLIENT_STATS
+ 	struct net *net;
+ 	u64 now;
+@@ -851,7 +861,7 @@
+ 	flow_table = container_of(work, struct nf_flowtable, gc_work.work);
+ 	if (nf_flowtable_closing(flow_table))
+ 		return;
+-	force_resync = xchg(&flow_table->hw_resync_pending, false);
++	sync_flags = (unsigned int)atomic_xchg(&flow_table->hw_sync_pending, 0);
+ #ifdef CONFIG_NF_FLOW_TABLE_CLIENT_STATS
+ 	net = read_pnet(&flow_table->net);
+ 	now = ktime_to_ms(ktime_get_boottime());
+@@ -860,11 +870,11 @@
+ 	if (sample || flow_table->clients_aggregate_stats)
+ 		flow_table->clients_aggregate_stats =
+ 			nf_flow_offload_stats_aggregate(flow_table);
++	if (sample && !flow_table->clients_aggregate_stats)
++		sync_flags |= NF_FLOW_SYNC_FORCE_STATS;
+ 	nf_flow_table_iterate(flow_table, nf_flow_offload_gc_step,
+-			      (force_resync ||
+-			       (sample && !flow_table->clients_aggregate_stats)) ?
+-			      flow_table : NULL);
+-	if (force_resync || (sample && !flow_table->clients_aggregate_stats))
++			      (void *)(unsigned long)sync_flags);
++	if (sync_flags & NF_FLOW_SYNC_FORCE_STATS)
+ 		nf_flow_offload_stats_flush();
+ 	if (sample) {
+ 		flow_table->clients_polled_ms = now;
+@@ -886,7 +896,7 @@
+ 	}
+ #else
+ 	nf_flow_table_iterate(flow_table, nf_flow_offload_gc_step,
+-			      force_resync ? flow_table : NULL);
++			      (void *)(unsigned long)sync_flags);
+ #endif
+ 	if (!nf_flowtable_closing(flow_table))
+ 		queue_delayed_work(system_power_efficient_wq, &flow_table->gc_work, HZ);
+--- a/net/netfilter/nf_flow_table_offload.c
++++ b/net/netfilter/nf_flow_table_offload.c
+@@ -29,11 +29,17 @@
+ 	char reason[NF_FLOW_HW_REASON_LEN];
+ };
+ 
+-#define NF_FLOW_OFFLOAD_SHARDS	4
++#define NF_FLOW_OFFLOAD_SHARDS	4U
+ 
++static unsigned int nf_flow_offload_nr_shards __read_mostly = 1U;
+ static struct workqueue_struct *nf_flow_offload_shard_wq[NF_FLOW_OFFLOAD_SHARDS];
+ static struct workqueue_struct *nf_flow_offload_stats_wq;
+ 
++static unsigned int nf_flow_offload_calc_shards(unsigned int cpus)
++{
++	return cpus >= 4U ? 4U : (cpus >= 2U ? 2U : 1U);
++}
++
+ struct flow_offload_work {
+ 	struct list_head	list;
+ 	enum flow_cls_command	cmd;
+@@ -1289,6 +1295,18 @@
+ 	return needed;
+ }
+ 
++static u32 nf_flow_hw_retry_delay(int error, u8 failures)
++{
++	unsigned int shift = failures > 1 ? failures - 1 : 0;
++
++	if (error == -ENOSPC)
++		return (16U * HZ) << min_t(unsigned int, shift, 2U);
++	if (error == -EAGAIN)
++		return max_t(u32, msecs_to_jiffies(250), 1U) <<
++		       min_t(unsigned int, shift, 5U);
++	return (u32)HZ << min_t(unsigned int, shift, NF_FLOW_HW_RETRY_MAX_SHIFT);
++}
++
+ static void nf_flow_hw_record(struct flow_offload *flow, int dir,
+ 			      const struct nf_flow_hw_result *result,
+ 			      bool add_attempt)
+@@ -1316,7 +1334,7 @@
+ 			WRITE_ONCE(hw->retry_at, 0);
+ 		} else {
+ 			WRITE_ONCE(hw->state, NF_FLOW_HW_RETRY);
+-			delay = HZ << (hw->failures - 1);
++			delay = nf_flow_hw_retry_delay(result->error, hw->failures);
+ 			WRITE_ONCE(hw->retry_at, nf_flowtable_time_stamp + delay);
+ 		}
+ 	}
+@@ -1324,6 +1342,32 @@
+ 		WRITE_ONCE(flow->hw_mask, flow->hw_mask | BIT(dir));
+ 	else
+ 		WRITE_ONCE(flow->hw_mask, flow->hw_mask & ~BIT(dir));
++	spin_unlock_bh(&flow->hw_lock);
++}
++
++void nf_flow_offload_expedite_retry(struct flow_offload *flow)
++{
++	int dir;
++
++	if (test_bit(NF_FLOW_TEARDOWN, &flow->flags) ||
++	    test_bit(NF_FLOW_CLOSING, &flow->flags) ||
++	    test_bit(NF_FLOW_WANT_DEL, &flow->flags) ||
++	    test_bit(NF_FLOW_HW_DYING, &flow->flags) ||
++	    test_bit(NF_FLOW_HW_DEAD, &flow->flags))
++		return;
++
++	spin_lock_bh(&flow->hw_lock);
++	for (dir = 0; dir < FLOW_OFFLOAD_DIR_MAX; dir++) {
++		struct nf_flow_hw_dir *hw = &flow->hw[dir];
++
++		if (hw->state != NF_FLOW_HW_RETRY)
++			continue;
++		/* Keep 16s..64s spillover backoff on full FAST_IKEY table. */
++		if (hw->error == -ENOSPC)
++			continue;
++		hw->failures = 0;
++		WRITE_ONCE(hw->retry_at, nf_flowtable_time_stamp);
++	}
+ 	spin_unlock_bh(&flow->hw_lock);
+ }
+ 
+@@ -1806,6 +1850,7 @@
+ 		    !test_bit(NF_FLOW_HW_DEAD, &offload->flow->flags) &&
+ 		    test_and_clear_bit(NF_FLOW_WANT_DEL,
+ 				       &offload->flow->flags)) {
++			clear_bit(NF_FLOW_WANT_STATS, &offload->flow->flags);
+ 			set_bit(NF_FLOW_HW_DYING, &offload->flow->flags);
+ 			if (offload->cmd == FLOW_CLS_STATS) {
+ 				offload->cmd = FLOW_CLS_DESTROY;
+@@ -1816,12 +1861,26 @@
+ 			}
+ 			flow_offload_work_del(offload);
+ 		}
++		if (offload->cmd != FLOW_CLS_DESTROY &&
++		    !test_bit(NF_FLOW_HW_DEAD, &offload->flow->flags) &&
++		    !test_bit(NF_FLOW_HW_DYING, &offload->flow->flags) &&
++		    !test_bit(NF_FLOW_WANT_DEL, &offload->flow->flags) &&
++		    test_and_clear_bit(NF_FLOW_WANT_STATS,
++				       &offload->flow->flags)) {
++			if (!nf_flowtable_closing(offload->flowtable) &&
++			    !test_bit(NF_FLOW_TEARDOWN, &offload->flow->flags) &&
++			    nf_flow_offload_has_hw(offload->flow))
++				flow_offload_work_stats(offload);
++			continue;
++		}
+ 		smp_mb__before_atomic();
+ 		clear_bit(NF_FLOW_PENDING, &offload->flow->flags);
+ 		smp_mb__after_atomic();
+ 		if (offload->cmd == FLOW_CLS_DESTROY ||
+-		    test_bit(NF_FLOW_HW_DEAD, &offload->flow->flags) ||
+-		    !test_bit(NF_FLOW_WANT_DEL, &offload->flow->flags) ||
++		    test_bit(NF_FLOW_HW_DEAD, &offload->flow->flags))
++			break;
++		if ((!test_bit(NF_FLOW_WANT_DEL, &offload->flow->flags) &&
++		     !test_bit(NF_FLOW_WANT_STATS, &offload->flow->flags)) ||
+ 		    test_and_set_bit(NF_FLOW_PENDING, &offload->flow->flags))
+ 			break;
+ 	}
+@@ -1844,7 +1903,7 @@
+ 				   t->src_v6.s6_addr32[2] ^ t->dst_v6.s6_addr32[2] ^
+ 				   t->src_v6.s6_addr32[3] ^ t->dst_v6.s6_addr32[3]);
+ 	}
+-	return jhash_1word(v, 0x46545751U) & (NF_FLOW_OFFLOAD_SHARDS - 1);
++	return jhash_1word(v, 0x46545751U) & (nf_flow_offload_nr_shards - 1U);
+ }
+ 
+ static void flow_offload_queue_work(struct flow_offload_work *offload)
+@@ -1987,6 +2046,7 @@
+ 	    test_bit(NF_FLOW_HW_DEAD, &flow->flags))
+ 		return;
+ 
++	clear_bit(NF_FLOW_WANT_STATS, &flow->flags);
+ 	set_bit(NF_FLOW_WANT_DEL, &flow->flags);
+ 	smp_mb__after_atomic();
+ 
+@@ -2073,9 +2133,15 @@
+ #ifdef CONFIG_NF_FLOW_TABLE_CLIENT_STATS
+ 	WRITE_ONCE(flow->hw_stats_next, 1);
+ #endif
++	set_bit(NF_FLOW_WANT_STATS, &flow->flags);
++	smp_mb__after_atomic();
++
+ 	offload = nf_flow_offload_work_alloc(table, flow, FLOW_CLS_STATS);
+-	if (offload)
+-		flow_offload_queue_work(offload);
++	if (!offload)
++		return;
++
++	clear_bit(NF_FLOW_WANT_STATS, &flow->flags);
++	flow_offload_queue_work(offload);
+ }
+ 
+ #ifdef CONFIG_NF_FLOW_TABLE_CLIENT_STATS
+@@ -2116,7 +2182,7 @@
+ 	if (nf_flowtable_hw_offload(flowtable)) {
+ 		unsigned int i;
+ 
+-		for (i = 0; i < NF_FLOW_OFFLOAD_SHARDS; i++)
++		for (i = 0; i < nf_flow_offload_nr_shards; i++)
+ 			flush_workqueue(nf_flow_offload_shard_wq[i]);
+ 		nf_flow_table_gc_run(flowtable);
+ 	}
+@@ -2191,7 +2257,7 @@
+ 	if (nf_flowtable_hw_offload(flowtable)) {
+ 		unsigned int i;
+ 
+-		for (i = 0; i < NF_FLOW_OFFLOAD_SHARDS; i++)
++		for (i = 0; i < nf_flow_offload_nr_shards; i++)
+ 			flush_workqueue(nf_flow_offload_shard_wq[i]);
+ 		flush_workqueue(nf_flow_offload_stats_wq);
+ 	}
+@@ -2331,11 +2397,14 @@
+ {
+ 	unsigned int i;
+ 
++	nf_flow_offload_nr_shards =
++		nf_flow_offload_calc_shards(num_possible_cpus());
++
+ 	nf_flow_rule_scratch = alloc_percpu(struct nf_flow_rule_scratch);
+ 	if (!nf_flow_rule_scratch)
+ 		return -ENOMEM;
+ 
+-	for (i = 0; i < NF_FLOW_OFFLOAD_SHARDS; i++) {
++	for (i = 0; i < nf_flow_offload_nr_shards; i++) {
+ 		nf_flow_offload_shard_wq[i] =
+ 			alloc_ordered_workqueue("nf_ft_hw_%u", WQ_SYSFS, i);
+ 		if (!nf_flow_offload_shard_wq[i])
+@@ -2343,7 +2412,8 @@
+ 	}
+ 
+ 	nf_flow_offload_stats_wq  = alloc_workqueue("nf_ft_offload_stats",
+-						    WQ_UNBOUND | WQ_SYSFS, 1);
++						    WQ_UNBOUND | WQ_SYSFS,
++						    nf_flow_offload_nr_shards);
+ 	if (!nf_flow_offload_stats_wq)
+ 		goto err_shard_wq;
+ 
+@@ -2363,7 +2433,7 @@
+ {
+ 	unsigned int i;
+ 
+-	for (i = 0; i < NF_FLOW_OFFLOAD_SHARDS; i++) {
++	for (i = 0; i < nf_flow_offload_nr_shards; i++) {
+ 		destroy_workqueue(nf_flow_offload_shard_wq[i]);
+ 		nf_flow_offload_shard_wq[i] = NULL;
+ 	}

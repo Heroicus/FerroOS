@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
-// FerroOS 6.1.5 Initial Network & Wi-Fi 7 Guided Setup Assistant
+// FerroOS 6.2.0 Initial Network & Wi-Fi 7 Guided Setup Assistant
 
 import {
   h,
@@ -23,9 +23,9 @@ const API = '/api/system/setup/';
 const API_R = '/api/overview/radar';
 
 const STEPS = [
-  [1, '宽带接入与速率', '拨号方式与签约带宽', 'globe'],
-  [2, '无线网络与加速', 'Wi-Fi 7 信道、硬件转发与 DNS', 'wifi'],
-  [3, '核对并应用生效', '配置体检与一键生效', 'shield'],
+  [1, '选择上网方式', '当路由器、宽带拨号或保持现状', 'globe'],
+  [2, 'Wi-Fi 与管理密码', '无线名称密码、管理密码与加速', 'wifi'],
+  [3, '核对并一键生效', '配置清单、体检与一键生效', 'shield'],
 ];
 const BW = [
   [300, 30, '300M / 30M'],
@@ -45,9 +45,10 @@ const DNS = [
   ['keep', '保持当前 DNS 设置'],
 ];
 const WANS = [
-  ['keep', '保持当前联网方式（推荐）', '不断网、不改动现有宽带账号'],
-  ['pppoe', '设置宽带拨号 (PPPoE)', '首次装机或更换宽带账号密码'],
-  ['dhcp', '动态获取 IP (DHCP)', '由上级光猫或主路由负责拨号'],
+  ['eth_router', '当作路由器使用（上级光猫已拨号）', '网线插 LAN1 即自动上网，最适合小白即插即用'],
+  ['pppoe', '宽带账号拨号上网 (PPPoE)', '光纤直插或光猫改桥接后，由本机拨号上网'],
+  ['keep', '保持当前联网方式', '老用户调优或已配好上网，不断网不改动现有接入'],
+  ['dhcp', '动态获取 IP (DHCP)', '沿用当前外网接口自动获取 IP 地址'],
 ];
 const STM = {
   optimal: ['ok', '正常'],
@@ -60,6 +61,8 @@ const STM = {
 };
 const DEF = {
   wan_action: 'keep',
+  eth_wan_port: 'lan1',
+  disable_pon: true,
   pppoe_user: '',
   pppoe_pass: '',
   down_mbps: 1000,
@@ -68,6 +71,8 @@ const DEF = {
   wifi_mlo: true,
   wifi_ssid: '',
   wifi_password: '',
+  admin_same_as_wifi: true,
+  admin_password: '',
   profile: 'max_speed',
   hw_offload_optimize: true,
   qos_optimize: true,
@@ -107,10 +112,8 @@ const enc = new TextEncoder();
 const bLen = (v) => enc.encode(v).length;
 const okSsid = (v) => !BAD.test(v) && bLen(v.trim()) <= 32;
 const okKey = (v) => !v || (!BAD.test(v) && bLen(v) >= 8 && bLen(v) <= 63);
+const okAdminPw = (v) => !v || (v.length >= 4 && v.length <= 128 && !/[\x00\r\n]/.test(v));
 const markDone = () => {
-  try {
-    localStorage.setItem('ferro_setup_done', '1');
-  } catch (_) {}
   try {
     window.dispatchEvent(new CustomEvent('ferro:setup-done'));
   } catch (_) {}
@@ -258,7 +261,19 @@ export async function renderSetupWizardView(ctx) {
     dirty: false,
     wPw: false,
     fPw: false,
+    aPw: false,
+    wifiChangedOnApply: false,
+    appliedWifiSsid: '',
     f: { ...DEF },
+  };
+  const isAdminPwEmpty = () => Boolean(store?.getState?.()?.auth?.passwordEmpty);
+  const resolvedAdminPassword = (f) => {
+    if (!isAdminPwEmpty()) return '';
+    if (f.admin_same_as_wifi) {
+      const wp = String(f.wifi_password || '');
+      return wp.length >= 4 ? wp : '';
+    }
+    return String(f.admin_password || '');
   };
   let rTm = null;
   let issuesOnly = false;
@@ -431,6 +446,9 @@ export async function renderSetupWizardView(ctx) {
       if (!okSsid(String(f.wifi_ssid || ''))) return [2, '无线名称不得超过 32 字节且不含特殊控制字符'];
       if (!okKey(String(f.wifi_password || ''))) return [2, '无线密码长度须为 8 ~ 63 字节'];
     }
+    if (isAdminPwEmpty() && !f.admin_same_as_wifi && f.admin_password && !okAdminPw(String(f.admin_password))) {
+      return [2, '后台管理密码长度须为 4 ~ 128 位且不含换行或空字符'];
+    }
     return null;
   }
 
@@ -482,10 +500,13 @@ export async function renderSetupWizardView(ctx) {
       wifi_mlo: effWifiMlo,
       pppoe_user: f.wan_action === 'pppoe' ? String(f.pppoe_user || '').trim() : '',
       pppoe_pass: f.wan_action === 'pppoe' ? String(f.pppoe_pass || '') : '',
+      eth_wan_port: f.wan_action === 'eth_router' ? String(f.eth_wan_port || 'lan1').trim().toLowerCase() : '',
+      disable_pon: f.wan_action === 'eth_router' ? Boolean(f.disable_pon) : undefined,
       wifi_ssid: f.wifi_optimize && !togglingMlo ? String(f.wifi_ssid || '').trim() : '',
       wifi_password: f.wifi_optimize && !togglingMlo ? String(f.wifi_password || '') : '',
     };
-    for (const k of ['pppoe_user', 'pppoe_pass', 'wifi_ssid', 'wifi_password']) if (!b[k]) delete b[k];
+    for (const k of ['pppoe_user', 'pppoe_pass', 'eth_wan_port', 'wifi_ssid', 'wifi_password']) if (!b[k]) delete b[k];
+    if (b.disable_pon === undefined) delete b.disable_pon;
 
     st.step = 3;
     st.busy = true;
@@ -495,15 +516,29 @@ export async function renderSetupWizardView(ctx) {
     st.resResolved = false;
     st.pre = st.audit?.score ?? null;
     st.wait = 0;
+    const nextAdminPw = resolvedAdminPassword(f);
+    const willChangeWifi = Boolean(b.wifi_ssid || b.wifi_password);
+    const nextWifiSsid = b.wifi_ssid || st.audit?.current?.wifi_ssid || 'FerroOS';
     paint(true);
     try {
+      if (nextAdminPw && typeof api?.setPassword === 'function') {
+        await api.setPassword(nextAdminPw, '');
+        store?.setState?.((cur) => ({ auth: { ...cur.auth, passwordEmpty: false } }));
+        st.f.admin_password = '';
+        st.aPw = false;
+        toast('后台管理员密码已同步设置', 'ok');
+      }
       const r = await api.post(`${API}optimize`, b, { timeoutMs: 35000 });
       if (typeof r?.ok !== 'boolean') throw new Error('未收到有效响应');
       st.res = r;
+      st.wifiChangedOnApply = willChangeWifi && r.applied_live !== false;
+      st.appliedWifiSsid = nextWifiSsid;
       st.f.pppoe_pass = '';
       st.f.wifi_password = '';
+      st.f.admin_password = '';
       st.wPw = false;
       st.fPw = false;
+      st.aPw = false;
       const aN = +(r.applied_count ?? 0);
       const fN = +(r.failed_count ?? 0);
       const w = r.ok === false || fN > 0;
@@ -567,12 +602,20 @@ export async function renderSetupWizardView(ctx) {
       return;
     }
     const f = st.f;
+    const nextAdminPw = resolvedAdminPassword(f);
     const sum = [
-      `${pName(f.profile)} (${f.down_mbps}M / ${f.up_mbps}M)`,
-      f.wifi_optimize ? `主无线锁定最优低干扰固定信道${f.wifi_mlo ? '并开启 Wi-Fi 7 MLO' : ''}（不影响访客与智能家居热点）` : '无线参数保持不变',
+      f.wan_action === 'eth_router'
+        ? `电口纯路由模式（${String(f.eth_wan_port || 'lan1').toUpperCase()} 设为 DHCP 外网口${f.disable_pon ? '并关闭光口省电' : ''}）`
+        : f.wan_action === 'pppoe'
+          ? `PPPoE 宽带拨号（账号 ${String(f.pppoe_user || '').trim() || '沿用现有'}）`
+          : `${pName(f.profile)} (${f.down_mbps}M / ${f.up_mbps}M)`,
+      f.wifi_optimize
+        ? `Wi-Fi 7 满血信道${f.wifi_mlo ? ' + MLO 双频合一' : ''}${f.wifi_ssid ? ` · 名称「${f.wifi_ssid.trim()}」` : ''}${f.wifi_password ? ' · 更新密码' : ''}`
+        : '无线参数保持不变',
+      nextAdminPw ? '同步设置路由器后台管理员密码' : null,
       f.hw_offload_optimize ? '开启有线与无线全链路硬件转发加速' : '硬件转发保持不变',
       f.dns_optimize ? `DNS：${DNS.find((d) => d[0] === f.dns_preset)?.[1] || f.dns_preset}` : 'DNS 保持不变',
-    ].join('；');
+    ].filter(Boolean).join('；');
     const go = () => {
       store?.closeModal?.();
       runApply();
@@ -589,7 +632,7 @@ export async function renderSetupWizardView(ctx) {
     );
   }
 
-  async function dismiss() {
+  async function dismiss(goOverview = false) {
     if (ro()) return toast(RO, 'warn');
     st.busy = true;
     paint(true);
@@ -599,7 +642,8 @@ export async function renderSetupWizardView(ctx) {
         st.done = true;
         if (st.audit) st.audit.setup_completed = true;
         markDone();
-        toast('已关闭向导提醒', 'ok');
+        toast('已跳过新手引导，日后可随时在「系统设置」重新打开', 'ok');
+        if (goOverview) store?.navigate?.('overview');
       }
     } catch (e) {
       toast(`${e?.message || e}`, 'danger');
@@ -633,8 +677,13 @@ export async function renderSetupWizardView(ctx) {
       });
     const dn = rate('down_mbps', '签约下行带宽 (Mbps)', 'down', 10, 10000);
     const up = rate('up_mbps', '签约上行带宽 (Mbps)', 'up', 5, 10000);
+    const isFirstRun = !(st.done || st.audit?.setup_completed === true);
+    const offlineFirstRun = isFirstRun && !c.wan_ipv4 && !pon.on;
     return dv(
       'stack forge-stagger',
+      offlineFirstRun
+        ? A('info', '欢迎使用 FerroOS · 先选您的上网方式', '如果家里已有光猫负责拨号，选「当作路由器使用」并用网线把上级光猫接到本机 LAN1 即可上网；若光纤直接插本机，选「宽带账号拨号上网」。')
+        : null,
       dv(
         'grid-3 forge-stagger forge-d1',
         isEth(c)
@@ -649,7 +698,7 @@ export async function renderSetupWizardView(ctx) {
         )
       ),
       dv(
-        'grid-3 forge-stagger forge-d2',
+        'grid-2 forge-stagger forge-d2',
         ...WANS.map(([id, t, s]) =>
           h(
             'button',
@@ -665,6 +714,36 @@ export async function renderSetupWizardView(ctx) {
           )
         )
       ),
+      f.wan_action === 'eth_router'
+        ? dv(
+            'forge-fold stack',
+            A('info', '电口纯路由接线提示', `将自动把 ${String(f.eth_wan_port || 'lan1').toUpperCase()} 移出局域网桥作为 DHCP 外网口（接上级已拨号光猫）；其余网口与 Wi-Fi 保持管理可达，原有 PON 参数无损保留。`),
+            dv(
+              'form-grid',
+              dv(
+                'field',
+                h('label', { for: 'setup-eth-wan-port' }, '外网接入电口 (WAN)'),
+                h(
+                  'select',
+                  {
+                    id: 'setup-eth-wan-port',
+                    class: 'select',
+                    disabled: dis,
+                    value: f.eth_wan_port || 'lan1',
+                    onChange: (e) => set('eth_wan_port', e.target.value, true),
+                  },
+                  ...[
+                    ['lan1', 'LAN1（2.5G 口 · 推荐）'],
+                    ['lan2', 'LAN2（千兆口）'],
+                    ['lan3', 'LAN3（千兆口）'],
+                    ['lan4', 'LAN4（千兆口）'],
+                  ].map(([v, l]) => h('option', { value: v, selected: (f.eth_wan_port || 'lan1') === v }, l))
+                )
+              ),
+              swRow('关闭内置光口服务（省电降温）', '纯路由模式无需光口注册，日后可在外网设置一键恢复光猫模式', chk('disable_pon', true, dis))
+            )
+          )
+        : null,
       f.wan_action === 'pppoe'
         ? dv(
             'forge-fold',
@@ -724,10 +803,73 @@ export async function renderSetupWizardView(ctx) {
               : mlo.reason || '2.4G + 5G 双频并发聚合，兼顾高速率与穿墙稳定性';
     const c5 = c.wifi_5g_configured_channel || c.wifi_5g_channel || '';
     const c2 = c.wifi_2g_channel || '';
+    const effMlo =
+      mlo.pending || mlo.thirdParty || (!mlo.managed && mlo.requiredConfirmations.length > 0)
+        ? mlo.managed
+        : f.wifi_mlo
+          ? mlo.managed || mlo.canEnable
+          : mlo.managed && !mlo.canDisable;
+    const togglingMlo = Boolean(f.wifi_optimize && effMlo !== Boolean(mlo.managed));
+    const needAdminPw = isAdminPwEmpty();
     return dv(
       'stack forge-stagger',
       dv(
         'stack forge-stagger forge-d1',
+        dv(
+          'forge-fold stack',
+          dv(
+            'spread',
+            h('strong', null, '设置主 Wi-Fi 名称与密码'),
+            B(togglingMlo ? 'warn' : 'info', togglingMlo ? '切换 MLO 期间暂不改名改密' : `当前名称：${c.wifi_ssid || 'FerroOS'}`)
+          ),
+          dv(
+            'form-grid',
+            field('wifi_ssid', '主 Wi-Fi 名称 (SSID)', 'wifi', okSsid, {
+              maxlength: 32,
+              autocomplete: 'off',
+              disabled: dis || !f.wifi_optimize || togglingMlo,
+              placeholder: togglingMlo ? '完成 MLO 切换后可单独修改' : `留空保持「${c.wifi_ssid || 'FerroOS'}」`,
+            }).el,
+            field(
+              'wifi_password',
+              '主 Wi-Fi 密码（推荐设置 8 位以上）',
+              'lock',
+              okKey,
+              {
+                disabled: dis || !f.wifi_optimize || togglingMlo,
+                placeholder: togglingMlo ? '完成 MLO 切换后可单独修改' : '8 ~ 63 位字符，留空保持原密码',
+              },
+              'fPw'
+            ).el
+          )
+        ),
+        needAdminPw
+          ? dv(
+              'forge-fold stack',
+              dv('spread', h('strong', null, '设置路由器后台管理密码'), B('warn', '当前尚未设置密码')),
+              swRow(
+                '后台管理密码与 Wi-Fi 密码相同（推荐）',
+                '勾选后将直接使用上方填写的 Wi-Fi 密码作为后台登录密码，省去多记一套密码',
+                chk('admin_same_as_wifi', true, dis)
+              ),
+              !f.admin_same_as_wifi
+                ? dv(
+                    'form-grid',
+                    field(
+                      'admin_password',
+                      '独立后台管理密码（至少 4 位）',
+                      'lock',
+                      okAdminPw,
+                      {
+                        disabled: dis,
+                        placeholder: '输入 4 ~ 128 位后台登录密码（留空则稍后设置）',
+                      },
+                      'aPw'
+                    ).el
+                  )
+                : sub(f.wifi_password ? '应用配置时将同步把此 Wi-Fi 密码设为后台管理员密码。' : '如暂不修改 Wi-Fi 密码，可取消上方勾选以单独设置后台密码。')
+            )
+          : null,
         isAuto(c5) || isAuto(c2)
           ? A('warn', '建议锁定黄金固定无线信道', '使用自动信道在环境干扰波动时可能触发重新扫描导致 5G 短暂断流。应用后将自动锁定低干扰黄金信道（2.4G 信道 6 · 5G 信道 36）。')
           : A('info', '黄金固定无线信道已就绪', `当前无线信道已固定（2.4G 信道 ${c2 || '6'} · 5G 信道 ${c5 || '36'}），可稳定发挥 160MHz 大频宽与双频聚合性能。`),
@@ -735,45 +877,7 @@ export async function renderSetupWizardView(ctx) {
         mlo.warning ? A('warn', 'MLO 状态提示', mlo.warning) : null,
         mlo.lastError ? A('danger', 'MLO 上次切换未成功', mlo.lastError) : null,
         swRow('启用 5G 160MHz 大频宽与固定信道', `当前频宽 ${c.wifi_5g_htmode || NA} · 区域 ${c.wifi_country || NA}`, chk('wifi_optimize', true, dis)),
-        swRow('启用 Wi-Fi 7 MLO 双频聚合', mloDesc, chk('wifi_mlo', true, mloDis)),
-        f.wifi_optimize
-          ? (() => {
-              const effMlo =
-                mlo.pending || mlo.thirdParty || (!mlo.managed && mlo.requiredConfirmations.length > 0)
-                  ? mlo.managed
-                  : f.wifi_mlo
-                    ? mlo.managed || mlo.canEnable
-                    : mlo.managed && !mlo.canDisable;
-              const togglingMlo = Boolean(effMlo !== Boolean(mlo.managed));
-              return dv(
-                'forge-fold',
-                dv(
-                  'spread',
-                  h('strong', null, '修改主无线名称与密码（选填）'),
-                  B(togglingMlo ? 'warn' : 'info', togglingMlo ? '切换 MLO 期间暂不改名改密' : '仅修改主网络，不影响访客与智能家居热点')
-                ),
-                dv(
-                  'form-grid',
-                  field('wifi_ssid', '主 Wi-Fi 名称', 'wifi', okSsid, {
-                    maxlength: 32,
-                    disabled: dis || togglingMlo,
-                    placeholder: togglingMlo ? '完成 MLO 切换后可单独修改' : c.wifi_ssid || '留空保持现有名称',
-                  }).el,
-                  field(
-                    'wifi_password',
-                    '主 Wi-Fi 密码',
-                    'lock',
-                    okKey,
-                    {
-                      disabled: dis || togglingMlo,
-                      placeholder: togglingMlo ? '完成 MLO 切换后可单独修改' : '8 ~ 63 位字符，留空保持原密码',
-                    },
-                    'fPw'
-                  ).el
-                )
-              );
-            })()
-          : null
+        swRow('启用 Wi-Fi 7 MLO 双频聚合', mloDesc, chk('wifi_mlo', true, mloDis))
       ),
       dv(
         'stack forge-stagger forge-d2',
@@ -858,6 +962,9 @@ export async function renderSetupWizardView(ctx) {
     const tg = Array.isArray(st.radar?.targets) ? st.radar.targets : [];
     return dv(
       'forge-fold forge-stagger',
+      st.wifiChangedOnApply && ok
+        ? A('warn', `请重新连接新 Wi-Fi「${st.appliedWifiSsid || 'FerroOS'}」`, '您已修改主无线名称或密码，无线设备将在几秒内自动断开，请使用新密码重新连接后继续访问管理后台。')
+        : null,
       pend ? A('info', 'MLO 正在后台切换中…', '请勿重复提交，待双频射频链路就绪后自动完成确认。') : null,
       st.wait > 0 ? A('info', `无线与网络服务正在平滑重载（剩余约 ${st.wait} 秒）`, '重载完成后将自动复检配置评分与出口延迟。') : null,
       dv(
@@ -900,8 +1007,30 @@ export async function renderSetupWizardView(ctx) {
     const ls = [...(issuesOnly ? issues : checks)].sort((a, b) => priority(a) - priority(b));
     const pend = isCurrentlyPending();
     const dis = ro() || st.busy || st.load || Boolean(st.err) || !st.audit || pend;
+    const f = st.f;
+    const c = st.audit?.current || {};
+    const wanDesc =
+      f.wan_action === 'eth_router'
+        ? `电口纯路由 (${String(f.eth_wan_port || 'lan1').toUpperCase()} 外网口${f.disable_pon ? ' · 关闭光口' : ''})`
+        : f.wan_action === 'pppoe'
+          ? `PPPoE 拨号 (${String(f.pppoe_user || '').trim() || '沿用原账号'})`
+          : f.wan_action === 'dhcp'
+            ? 'DHCP 自动获取 IP'
+            : '保持当前联网方式';
+    const wifiDesc = f.wifi_optimize
+      ? `${String(f.wifi_ssid || '').trim() || c.wifi_ssid || 'FerroOS'}${f.wifi_password ? ' · 更新密码' : ''}${f.wifi_mlo ? ' · MLO 双频合一' : ''}`
+      : '保持当前无线不变';
+    const adminDesc = isAdminPwEmpty()
+      ? (resolvedAdminPassword(f) ? '本次同步设置' : '暂不设置（稍后可在顶栏设置）')
+      : '已设置';
     return dv(
       'stack forge-stagger',
+      dv(
+        'grid-3 forge-stagger forge-d1',
+        S('上网方式', wanDesc, `${f.down_mbps}M / ${f.up_mbps}M`, f.wan_action === 'keep' ? 'neutral' : 'info'),
+        S('主 Wi-Fi 网络', wifiDesc, f.wifi_optimize ? '5G 160MHz 黄金信道' : '未改动', 'info'),
+        S('后台管理密码', adminDesc, f.hw_offload_optimize ? '硬件加速 + 高速 DNS 已开启' : '按当前选择生效', isAdminPwEmpty() && !resolvedAdminPassword(f) ? 'warn' : 'ok')
+      ),
       checks.length ? dv('spread sys-review',
         dv('row', h('strong', null, '应用前核对'), B(issues.length ? 'warn' : 'ok', `${issues.length} / ${checks.length} 项待核对`)),
         issues.length ? bt('btn btn-sm', issuesOnly ? '查看全部' : '只看待核对项', () => { issuesOnly = !issuesOnly; paint(); }, { disabled: st.busy }) : null) : null,
@@ -942,20 +1071,33 @@ export async function renderSetupWizardView(ctx) {
     const a = st.audit;
     const sc = a?.score ?? null;
     const iss = okN(a?.issue_count) ? +a.issue_count : null;
-    const ttl = st.err ? '配置检测未完成' : !a ? '正在检测网络配置…' : iss > 0 ? `发现 ${iss} 项可调优配置` : !okN(sc) ? '等待检测' : sc >= 95 ? '当前网络配置状态优良' : '网络配置检测摘要';
+    const isFirstRun = !(st.done || a?.setup_completed === true);
+    const ttl = st.err
+      ? '配置检测未完成'
+      : !a
+        ? '正在检测网络配置…'
+        : isFirstRun
+          ? '新机初始化新手引导'
+          : iss > 0
+            ? `发现 ${iss} 项可调优配置`
+            : !okN(sc)
+              ? '等待检测'
+              : sc >= 95
+                ? '当前网络配置状态优良'
+                : '网络配置检测摘要';
     hero.appendChild(
       dv(
         'wizard-hero',
         ringSvg(sc),
-        dv('stack', h('h2', { class: 'section-title' }, ttl), sub(st.err || (a ? `状态优良 ${a.optimal_count ?? '--'} 项 · 可调优 ${iss ?? '--'} 项` : '正在读取设备状态…')), dv('row', ...heroBdgs(a?.current)))
+        dv('stack', h('h2', { class: 'section-title' }, ttl), sub(st.err || (a ? (isFirstRun ? `3 步完成上网、Wi-Fi 与安全密码配置 · 状态优良 ${a.optimal_count ?? '--'} 项 · 可调优 ${iss ?? '--'} 项` : `状态优良 ${a.optimal_count ?? '--'} 项 · 可调优 ${iss ?? '--'} 项`) : '正在读取设备状态…')), dv('row', ...heroBdgs(a?.current)))
       )
     );
     hero.appendChild(
       dv(
         'row',
         bt('btn', st.load ? '检测中…' : '重新体检', () => fetchAudit(true), { disabled: st.load || st.busy }),
-        !(st.done || a?.setup_completed === true)
-          ? bt('btn btn-ghost btn-sm', '不再提醒', dismiss, { disabled: ro() || st.busy || st.load, 'data-mutates-hw': 'true' })
+        isFirstRun
+          ? bt('btn btn-ghost btn-sm', '跳过引导，进后台', () => dismiss(true), { disabled: ro() || st.busy || st.load, 'data-mutates-hw': 'true' })
           : null
       )
     );
@@ -1001,7 +1143,7 @@ export async function renderSetupWizardView(ctx) {
               },
               { disabled: st.busy }
             )
-          : bt('btn', '返回网络总览', () => store.navigate('overview'))
+          : bt(ap ? 'btn btn-primary' : 'btn', ap ? '完成并进入运行总览' : '返回网络总览', () => store.navigate('overview'))
       ),
     ];
     for (const el of panels) if (el) card.appendChild(el);

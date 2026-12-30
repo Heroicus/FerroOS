@@ -1,68 +1,13 @@
 # SPDX-License-Identifier: GPL-2.0-only
-"""Run mt7996 callback bodies with stub hardware before and after 213/214.
-
-CI supplies MT76_ARCHIVE. For an offline review MT76_AFTER_212 may instead
-point to an expanded mt76 tree ending at patch 212. No radio is accessed.
-"""
-import hashlib
-import os
+"""Exercise the upstream STA lifecycle and WOE key-rotation hooks together."""
 from pathlib import Path
-import re
-import subprocess
 import tempfile
 import unittest
 
-MT76 = Path(__file__).resolve().parents[2] / "package/kernel/mt76"
-PATCHES = MT76 / "woe/patches"
-
-
-def apply_patch(path, work):
-    cmd = ["patch", "-f", "-p1", "-i", str(path)]
-    if path.parent == PATCHES:
-        cmd += ["-F", "0"]
-    result = subprocess.run(cmd, cwd=work, capture_output=True, text=True)
-    if result.returncode:
-        raise AssertionError(f"{path.name}: {result.stdout} {result.stderr}")
-
-
-def sources(work):
-    archive = os.environ.get("MT76_ARCHIVE")
-    snapshot = os.environ.get("MT76_AFTER_212")
-    if archive and archive != "-":
-        raw = Path(archive).read_bytes()
-        expected = re.search(r"^PKG_MIRROR_HASH:=(\w+)$", (MT76 / "Makefile").read_text(), re.M)
-        if hashlib.sha256(raw).hexdigest() != expected[1]:
-            raise AssertionError("Unrecognized mt76 source archive")
-        subprocess.run(["tar", "-xf", "-", "--strip-components=1"], cwd=work,
-                       input=subprocess.check_output(["zstd", "-dc"], input=raw), check=True)
-        for path in sorted((MT76 / "patches").glob("*.patch")):
-            apply_patch(path, work)
-        for num in (210, 211, 212):
-            apply_patch(next(PATCHES.glob(f"{num}-*.patch")), work)
-    elif snapshot:
-        (work / "mt7996").mkdir()
-        for name in ("main.c", "init.c", "mt7996.h"):
-            (work / "mt7996" / name).write_bytes((Path(snapshot) / "mt7996" / name).read_bytes())
-    else:
-        raise unittest.SkipTest("set MT76_ARCHIVE or MT76_AFTER_212 to run driver callbacks")
-    before = (work / "mt7996/main.c").read_text()
-    for num in (213, 214):
-        apply_patch(next(PATCHES.glob(f"{num}-*.patch")), work)
-    return before, (work / "mt7996/main.c").read_text()
-
-
-def callbacks(source, fixed):
-    names = ["mt7996_stop", "mt7996_set_hw_key", "mt7996_set_key",
-             "mt7996_mac_sta_change_links", "mt7996_mac_sta_event", "mt7996_sta_state"]
-    if fixed:
-        names[2:2] = ["mt7996_woe_rekey_iter", "mt7996_woe_rekey_work"]
-    out = []
-    for name in names:
-        match = re.search(r"^(?:static )?(?:int|void)\s+" + name + r"\(.*?^\}", source, re.M | re.S)
-        if not match:
-            raise AssertionError(f"Missing {name}")
-        out.append(match.group())
-    return "\n".join(out)
+if __package__:
+    from .mt76_source import PATCHES, compile_run, function, trees
+else:
+    from mt76_source import PATCHES, compile_run, function, trees
 
 
 STUBS = r"""
@@ -84,6 +29,13 @@ enum { WLAN_CIPHER_SUITE_TKIP, WLAN_CIPHER_SUITE_CCMP, WLAN_CIPHER_SUITE_CCMP_25
     WLAN_CIPHER_SUITE_GCMP, WLAN_CIPHER_SUITE_GCMP_256, WLAN_CIPHER_SUITE_SMS4,
     WLAN_CIPHER_SUITE_AES_CMAC, WLAN_CIPHER_SUITE_BIP_CMAC_256, WLAN_CIPHER_SUITE_BIP_GMAC_128,
     WLAN_CIPHER_SUITE_BIP_GMAC_256, WLAN_CIPHER_SUITE_WEP40, WLAN_CIPHER_SUITE_WEP104 };
+enum { MT_WCID_FLAG_CHECK_PS, MT_WCID_FLAG_PS, MT_WCID_FLAG_4ADDR,
+    MT_WCID_FLAG_HDR_TRANS, MT_WCID_FLAG_TDLS_PEER, MT_WCID_FLAG_TX_HOLD,
+    MT_WCID_FLAG_SW_CRYPTO };
+enum { MT7996_STA_FLAG_DISCONNECT_QUEUED };
+static inline void set_bit(int nr, unsigned long *addr) { *addr |= 1UL << nr; }
+static inline void clear_bit(int nr, unsigned long *addr) { *addr &= ~(1UL << nr); }
+static inline bool test_bit(int nr, const unsigned long *addr) { return (*addr & (1UL << nr)) != 0; }
 #define IEEE80211_KEY_FLAG_PAIRWISE 1
 #define IEEE80211_KEY_FLAG_NO_AUTO_TX 2
 #define IEEE80211_KEY_FLAG_GENERATE_MMIE 4
@@ -101,14 +53,21 @@ struct ieee80211_link_sta { int unused; };
 struct ieee80211_bss_conf { bool enable_beacon; };
 struct ieee80211_sta { void *drv_priv; bool mlo; unsigned long valid_links; };
 struct ieee80211_vif { void *drv_priv; bool mld; int type; unsigned long valid_links;
-                         struct ieee80211_bss_conf bss_conf; };
+                         struct ieee80211_bss_conf bss_conf; u8 addr[6]; };
 struct mt7996_dev { struct { int mutex; bool active; } mt76;
     struct { bool hw_init_done, restart, hw_full_reset; } recovery;
     struct wiphy_work woe_rekey_work; };
-struct mt7996_vif { unsigned woe_link_gen; };
-struct mt7996_sta_link { struct { int sta, sta_disabled, tx_info; u8 hw_key_idx, hw_key_idx2; } wcid;
-    bool woe_ptk_ready; u8 woe_vport; struct { int flow[2]; } twt; };
-struct mt7996_sta { struct mt7996_sta_link deflink; bool woe_rekey_allowed;
+struct mt7996_vif {
+    unsigned woe_link_gen,woe_beacon_gen,quiet_links;
+    u8 woe_setup_bssid[2][6],woe_setup_bss[2];struct {struct {u8 idx;}mt76;}deflink;
+};
+struct mt7996_sta_link { struct { int sta, sta_disabled, tx_info; u8 hw_key_idx, hw_key_idx2, phy_idx; u16 idx; unsigned long flags; } wcid;
+    bool woe_ptk_ready,woe_mld_secure,woe_retry,sta_rec_active,connected; u8 woe_vport; struct { int flow[2]; } twt; };
+struct mt7996_sta { struct mt7996_sta_link deflink; bool woe_rekey_allowed; struct {bool valid;} neg_ttlm;
+    bool woe_recheck,woe_authorized,woe_mlo_pending,woe_rearm_tried;
+    u8 woe_mlo_rearms,woe_setup_id,deflink_id,fw_mld_link_id,woe_auth_bss,woe_auth_bssid[6];
+    u16 woe_setup_wcid,peer_mld_links,fw_mld_idx;
+    int woe_reassess,woe_route_status,conn_state;unsigned long flags,woe_recheck_after,wcid_flags;
     unsigned woe_link_gen; struct mt7996_vif *vif; };
 struct mt7996_vif_link { struct { int cipher; } mt76; struct mt7996_sta_link msta_link; };
 static struct mt7996_dev device;
@@ -136,22 +95,53 @@ static bool uploaded, allow, refuse_delete, link_up;
 #define link_conf_dereference_protected(v,i) (&(v)->bss_conf)
 #define mt76_connac_mcu_get_cipher(c) (c)
 #define mt7996_mcu_add_bss_info(...) ((void)0)
-#define mt76_wcid_key_setup(...) ((void)0)
+#define mt76_wcid_key_setup(d,w,k) ((void)(w))
 #define mt7996_mcu_add_beacon(...) ((void)0)
-#define mt7996_mcu_add_key(...) (assert(device.mt76.mutex && !station.deflink.woe_vport), mcu_error)
+#define READ_ONCE(x) (x)
+#define WRITE_ONCE(x,v) ((x)=(v))
+#define time_after(a,b) ((long)((b)-(a))<0)
+#define jiffies 100
+#define IEEE80211_LINK_UNSPECIFIED 15
+#define mt7996_sta_pair_key_idx_set(...) ((void)0)
+#define mt7996_vif_link_cipher_update(...) ((void)0)
+#define mt76_wcid_key_link_setup(...) ((void)0)
+#define mt7996_mcu_add_key(d,v,k,c,w,cmd,out) \
+    (assert(device.mt76.mutex && !station.deflink.woe_vport), *((bool *)(out))=!mcu_error, mcu_error)
+#define mt7996_zte_woe_sta_ta_sync(...) ((void)0)
+#define mt7996_zte_woe_mlo_target(s) ((s)->mlo)
+#define mt7996_zte_woe_reconcile(...) ((void)0)
+#define mt7996_mac_sta_links_stats_reset(...) ((void)0)
+#define mt7996_mac_sta_links_reset(...) ((void)0)
+#define mt7996_mac_sta_links_bss_add(...) ((void)0)
+#define mt7996_mac_sta_links_sync(...) (0)
+#define mt7996_mcu_peer_mld_ttlm_req(...) ((void)0)
+#define mt7996_sta_epcs_sync(...) ((void)0)
+#define mt7996_mac_sta_rec_teardown(...) ((void)0)
+#define mt7996_mac_sta_link_connect(d,c,s,l,m) add_sta(m,CONN_STATE_CONNECT)
+#define link_sta_dereference_protected(v,i) ((struct ieee80211_link_sta *)NULL)
+#define is_valid_ether_addr(a) (false)
+#define ether_addr_copy(...) ((void)0)
+#define mt7996_mac_sta_links(d,v,s) ((s)->valid_links)
+#define mt7996_mac_sta_peer_mld(...) (0)
+#define mt7996_mac_sta_links_ps_leave(...) ((void)0)
+#define mt7996_sta_ttlm_active(...) (false)
+#define mt7996_mac_sta_clear_connected(...) ((void)0)
+#define mt7996_sta_scs_sync(...) ((void)0)
+
 #define mt7996_mac_twt_teardown_flow(...) ((void)0)
 #define mt7996_mcu_teardown_mld_sta(...) ((void)0)
 #define mt7996_mac_sta_add(...) 0
 #define mt7996_mac_sta_remove(...) ((void)0)
 #define mt7996_mac_sta_add_links(d,v,s,add) ((void)(add),0)
-#define mt7996_mac_sta_remove_links(d,v,s,rem) ((void)(rem))
+#define mt7996_mac_sta_remove_links(d,v,s,rem,flush) ((void)(rem))
 #define mt7996_set_active_links(v) ((void)0)
-#define mt7996_mcu_add_sta(d,c,ls,l,m,s,b) ((void)(ls), add_sta((m),(s)))
+#define mt7996_mcu_add_sta(d,c,ls,l,m,s,b) ((void)(ls), (void)(c), (void)(l), add_sta((m),(s)))
 #define mt7996_mcu_add_rate_ctrl(...) add_sta(&station.deflink,CONN_STATE_CONNECT)
 static int add_sta(struct mt7996_sta_link *link, int state) {
     assert(device.mt76.mutex);
     if (state == CONN_STATE_CONNECT && (!link->wcid.sta || link->wcid.sta_disabled))
         return -EINVAL;
+    if (state==CONN_STATE_PORT_SECURE) link->woe_mld_secure=!mcu_error;
     return mcu_error;
 }
 static void mt7996_zte_woe_sta_update(struct mt7996_dev *d, struct ieee80211_vif *v,
@@ -166,7 +156,6 @@ static void mt7996_zte_woe_sta_update(struct mt7996_dev *d, struct ieee80211_vif
         publishes++;
     }
 }
-#if FIXED
 static void wiphy_work_queue(struct wiphy *w, struct wiphy_work *work) {
     assert(w->locked && !device.mt76.mutex);
     work->pending=true;
@@ -181,17 +170,14 @@ static void ieee80211_iter_keys(struct ieee80211_hw *h, struct ieee80211_vif *v,
     assert(h->wiphy->locked && !v);
     if (uploaded) cb(h, &vif, &sta, &key, data);
 }
-#endif
 """
 
 SCENARIOS = r"""
 static void drain(void) {
-#if FIXED
     if (device.woe_rekey_work.pending) {
         device.woe_rekey_work.pending = false;
         mt7996_woe_rekey_work(&radio, &device.woe_rekey_work);
     }
-#endif
 }
 static int step(enum ieee80211_sta_state from, enum ieee80211_sta_state to) {
     return mt7996_sta_state(&hw, &vif, &sta, from, to);
@@ -224,13 +210,12 @@ int main(void) {
     replace();
     assert(withdrawn==1 && publishes==1);
     drain();
-    assert(publishes==(FIXED ? 2 : 1));
+    assert(publishes==2);
     assert(!step(IEEE80211_STA_AUTHORIZED, IEEE80211_STA_ASSOC));
     assert(!step(IEEE80211_STA_ASSOC, IEEE80211_STA_AUTH));
     assert(!station.deflink.wcid.sta && station.deflink.wcid.sta_disabled);
-    assert(step(IEEE80211_STA_AUTH, IEEE80211_STA_ASSOC)==(FIXED ? 0 : -EINVAL));
+    assert(step(IEEE80211_STA_AUTH, IEEE80211_STA_ASSOC)==0);
     assert(!device.mt76.mutex);
-#if FIXED
     assert(station.deflink.wcid.sta && !station.deflink.wcid.sta_disabled);
     reset(true);
     assert(!command(SET_KEY)); /* direct replacement */
@@ -279,7 +264,6 @@ int main(void) {
         drain();
         assert(publishes==1 && !station.deflink.woe_vport);
     }
-#endif
     return 0;
 }
 """
@@ -287,24 +271,22 @@ int main(void) {
 
 class ReassociationTests(unittest.TestCase):
     def test_live_key_enumeration(self):
-        patch = next(PATCHES.glob("214-*")).read_text()
+        patch = next(PATCHES.glob("212-*")).read_text()
         self.assertIn("wiphy_work_init(&dev->woe_rekey_work", patch)
         self.assertIn("wiphy_work_cancel(hw->wiphy, &dev->woe_rekey_work)", patch)
         self.assertIn("ieee80211_iter_keys(mt76_hw(dev), NULL, mt7996_woe_rekey_iter", patch)
         self.assertIn("mvif->woe_link_gen++", patch)
 
     def test_reassoc_and_ptk0(self):
+        src = (trees()[2] / "mt7996/main.c").read_text()
+        names = ("mt7996_stop", "mt7996_vif_link_set_key", "mt7996_set_hw_key",
+                 "mt7996_woe_rekey_iter", "mt7996_woe_rekey_work", "mt7996_cancel_mlo_retry",
+                 "mt7996_mark_sw_crypto_locked", "mt7996_set_key",
+                 "mt7996_mac_sta_change_links", "mt7996_mac_sta_links_event",
+                 "mt7996_mac_sta_event", "mt7996_sta_state")
+        code = STUBS + "".join(function(src, name) for name in names) + SCENARIOS
         with tempfile.TemporaryDirectory() as tmp:
-            work = Path(tmp)
-            for fixed, source in enumerate(sources(work)):
-                with self.subTest(patch=214 if fixed else 212):
-                    code = STUBS + callbacks(source, fixed) + SCENARIOS
-                    binary = work / f"callbacks-{fixed}"
-                    subprocess.run(["cc", "-std=c11", "-Wall", "-Wextra", "-Werror",
-                                    "-Wno-unused-parameter", "-Wno-unused-function",
-                                    f"-DFIXED={fixed}", "-x", "c", "-", "-o", binary],
-                                   input=code, text=True, check=True)
-                    subprocess.run([binary], check=True)
+            compile_run(Path(tmp), code)
 
 
 if __name__ == "__main__":

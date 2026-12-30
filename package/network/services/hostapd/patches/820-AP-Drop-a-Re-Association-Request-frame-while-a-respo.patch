@@ -38,17 +38,10 @@ start the association over.
 Fixes: 5f5db9366cde ("AP: MLO: Process Multi-Link element from (Re)Association Request frame")
 Signed-off-by: Felix Fietkau <nbd@nbd.name>
 ---
-
-OpenWrt backport for hostap ca266cc2; based on:
-  820-AP-Drop-a-Re-Association-Request-frame-while-a-respo.patch
-  OpenWrt blob 58f42241fb4bc920bb8feaba462f756d064ea811
-Adapt to the extra send_assoc_resp() argument and the legacy-shadow
-check in this tree. Do not change any retransmission limit or timer.
-
 --- a/src/ap/ieee802_11.c
 +++ b/src/ap/ieee802_11.c
-@@ -3160,6 +3160,37 @@
- #endif /* CONFIG_PASN */
+@@ -5644,6 +5644,37 @@ static const u8 * auth_peer_link_addr(st
+ #endif /* CONFIG_IEEE80211BE */
  
  
 +/* Bounds the wait for a TX status that the driver never reports */
@@ -84,8 +77,8 @@ check in this tree. Do not change any retransmission limit or timer.
 +
  static void handle_auth(struct hostapd_data *hapd,
  			const struct ieee80211_mgmt *mgmt, size_t len,
- 			int rssi, int from_queue)
-@@ -3525,6 +3556,9 @@
+ 			int rssi, int from_queue, bool frame_no_sta)
+@@ -6047,6 +6078,9 @@ static void handle_auth(struct hostapd_d
  
  	sta->last_seq_ctrl = seq_ctrl;
  	sta->last_subtype = WLAN_FC_STYPE_AUTH;
@@ -95,15 +88,15 @@ check in this tree. Do not change any retransmission limit or timer.
  #ifdef CONFIG_MBO
  	sta->auth_rssi = rssi;
  #endif /* CONFIG_MBO */
-@@ -5760,6 +5794,7 @@
+@@ -8983,6 +9017,7 @@ void fils_hlp_finish_assoc(struct hostap
+ 				    sta->fils_pending_assoc_is_reassoc,
  				    sta->fils_pending_assoc_req,
- 				    sta->fils_pending_assoc_req_len, 0, 0,
- 				    true);
+ 				    sta->fils_pending_assoc_req_len, 0, 0);
 +	assoc_resp_pending_set(sta, WLAN_STATUS_SUCCESS, reply_res);
  	os_free(sta->fils_pending_assoc_req);
  	sta->fils_pending_assoc_req = NULL;
  	sta->fils_pending_assoc_req_len = 0;
-@@ -6024,6 +6059,13 @@
+@@ -9272,6 +9307,13 @@ static void handle_assoc(struct hostapd_
  			       seq_ctrl);
  		return;
  	}
@@ -117,18 +110,18 @@ check in this tree. Do not change any retransmission limit or timer.
  	sta->last_seq_ctrl = seq_ctrl;
  	sta->last_subtype = reassoc ? WLAN_FC_STYPE_REASSOC_REQ :
  		WLAN_FC_STYPE_ASSOC_REQ;
-@@ -6285,6 +6327,8 @@
- 					    mgmt->sa, resp, reassoc,
- 					    pos, left, rssi, omit_rsnxe,
- 					    !mld_addrs_not_translated);
+@@ -9597,6 +9639,8 @@ static void handle_assoc(struct hostapd_
+ 					    NULL : sta,
+ 					    dst, resp, reassoc,
+ 					    pos, left, rssi, omit_rsnxe);
 +	if (sta)
 +		assoc_resp_pending_set(sta, resp, reply_res);
- 	os_free(tmp);
  
- 	/*
-@@ -7153,6 +7197,8 @@
- 	if (ap_sta_legacy_shadow(hapd, sta))
- 		return;
+ 	if (set_beacon)
+ 		ieee802_11_update_beacons(hapd->iface);
+@@ -10574,6 +10618,8 @@ static void handle_assoc_cb(struct hosta
+ 	epp_sta = sta->epp_sta;
+ #endif /* CONFIG_ENC_ASSOC */
  
 +	assoc_resp_pending_clear(sta);
 +
@@ -137,7 +130,7 @@ check in this tree. Do not change any retransmission limit or timer.
  	    hapd->mld_link_id != sta->mld_assoc_link_id) {
 --- a/src/ap/sta_info.h
 +++ b/src/ap/sta_info.h
-@@ -245,6 +245,7 @@
+@@ -281,6 +281,7 @@ struct sta_info {
  	u16 last_seq_ctrl;
  	/* Last Authentication/(Re)Association Request/Action frame subtype */
  	u8 last_subtype;

@@ -7,9 +7,9 @@ import tempfile
 import unittest
 
 if __package__:
-    from .replay import NET, SEC, replay
+    from .replay import NET, SEC, SQM, replay
 else:
-    from replay import NET, SEC, replay
+    from replay import NET, SEC, SQM, replay
 
 
 def region(src, start, end):
@@ -81,6 +81,188 @@ class VendorKernels(unittest.TestCase):
         self.assertLess(remove.index('zx279133_flow_entry_hw_clear'), remove.index('zx279133_wan_unindex'))
         self.assertLess(remove.index('zx279133_wan_unindex'), remove.index('zte_nppt_wanid_put'))
         self.assertIn('static_assert(sizeof(struct hlist_node) * 2 <= 32)', self.flow)
+
+    def test_sqm_elephant_contention(self):
+        sqm = (self.root / SQM).read_text()
+        self.assertIn('nf_sqm_account_hw_demote(net, sqm, flow, q);', sqm)
+        self.run_c(r'''
+#include <assert.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <limits.h>
+#include <string.h>
+typedef uint8_t u8;
+typedef uint16_t u16;
+typedef uint32_t u32, __be32;
+typedef uint64_t u64;
+typedef int64_t s64;
+#define U32_MAX UINT32_MAX
+#define U64_MAX UINT64_MAX
+#define HZ 250
+#define BIT(b) (1U << (b))
+#define READ_ONCE(x) (x)
+#define WRITE_ONCE(x,y) ((x) = (y))
+#define time_before(a,b) ((long)((a) - (b)) < 0)
+#define time_after_eq(a,b) (!time_before(a,b))
+#define jiffies_to_msecs(n) ((n) * 1000 / HZ)
+#define div_u64(a,b) ((a) / (b))
+#define min_t(t,a,b) ((t)(a) < (t)(b) ? (t)(a) : (t)(b))
+#define max_t(t,a,b) ((t)(a) > (t)(b) ? (t)(a) : (t)(b))
+#define atomic64_read(p) (*(p))
+#define atomic64_inc(p) (++*(p))
+#define atomic64_add_return(n,p) (*(p) += (n))
+#define atomic64_xchg(p,n) __atomic_exchange_n(p,n,__ATOMIC_RELAXED)
+#define noinline
+#define ETH_ALEN 6
+struct hlist_node { void *next, *pprev; };
+''' + region(sqm, '#define NF_SQM_MAX_MACS', '#define NF_SQM_RULE_F_QMASK') +
+            region(sqm, 'enum nf_sqm_cat_id {', 'enum nf_sqm_audit_event {') +
+            region(sqm, 'struct nf_sqm_mac_app_slot {', 'struct nf_sqm_audit_entry {') + r'''
+enum { FLOW_OFFLOAD_DIR_ORIGINAL, FLOW_OFFLOAD_DIR_REPLY };
+struct net;
+struct nf_conn { u32 mark; };
+struct flow_offload {
+    struct nf_conn *ct;
+    u64 sqm_bytes[2];
+    unsigned long sqm_demote_ts;
+    u8 sqm_hw_demoted, sqm_mac_pol_applied, sqm_mac_slot, queue;
+    bool probe;
+};
+struct nf_sqm_net {
+    u64 elephant_bytes, demotions_elephant, demotions_bulk, demotions_retroactive;
+    struct nf_sqm_mac_entry macs_pool[2];
+    struct nf_sqm_mac_policy_rule mac_rules[1];
+    u32 mac_rules_count, mac_policy_mask_hash;
+    u64 hi_window_bytes, hi_window_pkts, hi_rt_window_pkts, bw_down_bytes_ps;
+    unsigned long hi_sample_jiffies;
+    unsigned long last_mac_data, other_mac_data, hi_busy_until;
+    u8 last_data_slot, hi_prio_busy;
+    int gc_kick_work;
+};
+static unsigned long jiffies;
+#define nf_sqm_mono_sec() (jiffies / HZ)
+#define nf_sqm_local_clock_cached(s,d,w,m,t,c) (*(d)=0, *(w)=0, *(m)=0, *(t)=0, *(c)=false)
+#define nf_sqm_local_clock_raw nf_sqm_local_clock_cached
+#define ether_addr_equal(a,b) (!memcmp(a,b,ETH_ALEN))
+#define nf_sqm_mac_rule_time_match(...) false
+#define nf_sqm_rule_l7_matches(...) false
+#define nf_sqm_bump_policy_locked(s) ((void)0)
+#define jhash_1word(i,h) (h)
+#define nf_sqm_split_active(s) true
+#define spin_trylock_bh(p) true
+#define nf_sqm_tuple_egress_is_wan(n,s,f,d) true
+#define nf_sqm_flow_update_bound_queue(s,f,q) ((f)->queue = (q))
+#define nf_sqm_flow_release_probe(s,f) ((f)->probe = false)
+#define schedule_work(p) (++*(p))
+#define spin_lock_bh(p) ((void)0)
+#define spin_unlock_bh(p) ((void)0)
+#define nf_sqm_mac_slot_valid_locked(...) false
+#define nf_sqm_audit_push_locked(...) ((void)0)
+''' + region(sqm, '#define NF_SQM_MARK_PREFIX_MASK', '/*\n * Downstream BT') +
+            region(sqm, 'enum nf_sqm_hi_stage {', 'enum nf_sqm_sensitivity {') +
+            region(sqm, 'static u32 nf_sqm_encode_final_mark(', 'static __maybe_unused u8 nf_sqm_web_queue_ct') +
+            region(sqm, 'static u8 nf_sqm_default_cat_for_queue(', 'static void nf_sqm_ct_tag_invalidate(') +
+            region(sqm, 'static void nf_sqm_refresh_hi_busy_locked(', 'static inline bool nf_sqm_ds_bt_plcr_active(') +
+            region(sqm, 'static bool nf_sqm_elephant_contended(', 'void nf_flow_sqm_account(') + r'''
+#define MB (1ULL << 20)
+static void check_speedtest(u8 peer_q) {
+    struct nf_sqm_net s = {.elephant_bytes = 24 * MB};
+    struct nf_conn ct = {.mark = nf_sqm_encode_final_mark(4, 0, 0)};
+    struct flow_offload f = {.ct = &ct, .queue = 4, .probe = true, .sqm_bytes = {0, 24 * MB}};
+    s.macs_pool[0].used = s.macs_pool[1].used = true;
+    jiffies = 0; /* A valid sample at wrap must not look like an idle MAC. */
+    nf_sqm_mac_acct_locked(&s, 1, true, 4, 0, 0, 1, 24 * MB, false, jiffies);
+    if (peer_q > 2) {
+        /* A new one-second window must not inherit the previous 256 KiB - 1. */
+        for (int i = 0; i < 2; i++) {
+            jiffies = i * HZ;
+            nf_sqm_mac_acct_locked(&s, 2, false, peer_q, 0, 0, 12, NF_SQM_HI_LIGHT_MIN_BPS - 1, false, jiffies);
+            nf_sqm_account_hw_demote(0, &s, &f, 4);
+            assert(f.queue == 4 && f.probe && !s.demotions_elephant);
+        }
+        nf_sqm_mac_acct_locked(&s, 2, false, peer_q, 0, 0, 1, 1, false, jiffies);
+    } else {
+        /* 25 short foreground packets trip fast attack well below 16 KiB. */
+        nf_sqm_mac_acct_locked(&s, 2, false, peer_q, 0, 0, 25, 25 * 52, false, jiffies);
+        nf_sqm_note_hi_traffic(&s, peer_q, 25, 25 * 52);
+        assert(s.hi_prio_busy == NF_SQM_HI_LIGHT && !s.other_mac_data);
+    }
+    nf_sqm_account_hw_demote(0, &s, &f, 4);
+    assert(f.queue == 6 && !f.probe && s.demotions_elephant == 1);
+}
+
+int main(void) {
+    struct nf_sqm_net s = {.elephant_bytes = 24 * MB};
+    struct nf_conn ct = {.mark = nf_sqm_encode_final_mark(4, 0, NF_SQM_FIN_ECT)};
+    struct flow_offload f = {.ct = &ct, .queue = 4, .probe = true, .sqm_bytes = {0, 24 * MB}};
+    u32 initial = ct.mark;
+
+    /* Sparse WAN keepalives add up to over 16 KiB, but never in one window. */
+    s.macs_pool[0].used = s.macs_pool[1].used = true;
+    jiffies = 10 * HZ;
+    for (int i = 0; i < 10; i++) {
+        u32 bytes = i == 0 ? 52 : i == 1 ? 1 : 2048;
+        nf_sqm_mac_acct_locked(&s, 1, true, 4, 0, 0, 1, 24 * MB, false, jiffies);
+        nf_sqm_mac_acct_locked(&s, 2, false, 4, 0, 0, 1, bytes, false, jiffies);
+        nf_sqm_account_hw_demote(0, &s, &f, 4);
+        assert(ct.mark == initial && f.queue == 4 && f.probe && !f.sqm_demote_ts);
+        assert(!f.sqm_hw_demoted && !s.demotions_elephant && !s.demotions_bulk && !s.gc_kick_work);
+        f.sqm_bytes[1] += 24 * MB;
+        jiffies += HZ;
+    }
+    assert(s.macs_pool[1].tx_bytes == 52 + 1 + 8 * 2048);
+    /* Distinct clients, then one goes idle. Repeated polls cannot extend its lifetime. */
+    nf_sqm_note_mac_data_locked(&s, 2, jiffies);
+    nf_sqm_note_mac_data_locked(&s, 1, ++jiffies);
+    assert(nf_sqm_elephant_contended(&s, 4, jiffies));
+    jiffies += NF_SQM_HI_HOLD_JIFFIES - 1;
+    nf_sqm_note_mac_data_locked(&s, 1, jiffies);
+    assert(!nf_sqm_elephant_contended(&s, 4, jiffies));
+    s.hi_prio_busy = NF_SQM_HI_LIGHT;
+    s.hi_busy_until = jiffies + NF_SQM_HI_HOLD_JIFFIES;
+    assert(!nf_sqm_elephant_contended(&s, 4, s.hi_busy_until));
+    nf_sqm_account_hw_demote(0, &s, &f, 2); /* Hardware queue differs from CT hint. */
+    assert(ct.mark == initial && !s.demotions_elephant);
+    nf_sqm_account_hw_demote(0, &s, &f, 4); /* Same flow now sees interactive traffic. */
+    assert(f.queue == 6 && !f.probe && f.sqm_hw_demoted == 1 && f.sqm_demote_ts == jiffies);
+    assert((ct.mark & NF_SQM_FIN_ECT) && s.demotions_elephant == 1 && s.demotions_bulk == 1);
+    assert(s.gc_kick_work == 1);
+    jiffies += 6 * HZ;
+    nf_sqm_account_hw_demote(0, &s, &f, 6);
+    assert(s.demotions_elephant == 1 && s.gc_kick_work == 1);
+
+    s.hi_prio_busy = NF_SQM_HI_IDLE;
+    jiffies = ULONG_MAX - 8;
+    nf_sqm_note_mac_data_locked(&s, 1, jiffies);
+    nf_sqm_note_mac_data_locked(&s, 2, jiffies);
+    jiffies += 10;
+    f = (struct flow_offload){.ct = &ct, .queue = 4, .sqm_bytes = {0, 24 * MB - 1}};
+    ct.mark = initial;
+    nf_sqm_account_hw_demote(0, &s, &f, 4);
+    assert(f.queue == 4);
+    f.sqm_bytes[1]++;
+    const u8 skip[] = {NF_SQM_F_PINNED, NF_SQM_F_EXEMPT, NF_SQM_F_BT};
+    for (unsigned i = 0; i < sizeof(skip); i++) {
+        ct.mark = nf_sqm_encode_final_mark(4, skip[i], 0);
+        nf_sqm_account_hw_demote(0, &s, &f, 4);
+        assert(!f.sqm_hw_demoted && f.queue == 4);
+    }
+    ct.mark = initial;
+    nf_sqm_account_hw_demote(0, &s, &f, 4);
+    assert(f.queue == 6 && s.demotions_elephant == 2 && s.demotions_bulk == 2);
+
+    /* The independent upload/PCDN path still triggers without contention. */
+    jiffies += 10 * HZ;
+    f = (struct flow_offload){.ct = &ct, .queue = 4, .sqm_bytes = {64 * MB, 0}};
+    ct.mark = initial;
+    nf_sqm_account_hw_demote(0, &s, &f, 4);
+    assert(f.queue == 7 && (ct.mark & NF_SQM_F_BT) && f.sqm_hw_demoted == 2);
+    assert(s.demotions_retroactive == 1 && s.demotions_elephant == 2);
+    check_speedtest(4);
+    for (u8 q = 0; q <= 2; q++)
+        check_speedtest(q);
+}
+''')
 
     def test_idle_deadline_rollback_and_busy(self):
         self.run_c(r'''
@@ -553,3 +735,7 @@ int main(void) {
         subprocess.run(['clang', '-std=gnu11', '-Wall', '-Werror', '-pthread', '-x', 'c',
                         '-o', binary, '-'], input=src, text=True, check=True)
         subprocess.run([binary], check=True)
+
+
+if __name__ == '__main__':
+    unittest.main()

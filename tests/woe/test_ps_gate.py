@@ -28,6 +28,9 @@ typedef uint16_t u16;
 typedef uint32_t u32;
 typedef uint16_t __be16;
 #define BIT(n) (1U << (n))
+#ifndef EUCLEAN
+#define EUCLEAN 117
+#endif
 #define ETH_ALEN 6
 #define ZX279133_WIFI_MAX_WCIDS 8
 #define ZX279133_WIFI_MAX_STA_SLOTS 4
@@ -234,6 +237,16 @@ static void enter_sleep(void)
 }
 int main(void)
 {
+    init();
+    assert(zte_wifi_mld_tcf_doze_gen(1,17,first,out->mld_gen)==-EOPNOTSUPP);
+    publish(1);
+    assert(zte_wifi_mld_tcf_doze_gen(1,17,first,0)==-ESTALE);
+    assert(zte_wifi_mld_tcf_doze_gen(1,17,first,out->mld_gen+1)==-ESTALE);
+    assert(!zte_wifi_mld_tcf_doze_gen(1,17,first,out->mld_gen) && paced);
+    assert(!sta->mld_ps && !(bss_rows[1][3]&BIT(29)));
+    assert(!zte_wifi_mld_ps_set_gen(1,17,first,false,out->mld_gen) && !paced);
+    enter_sleep();
+    assert(zte_wifi_mld_tcf_doze_gen(1,17,first,out->mld_gen)==-EOPNOTSUPP);
     /* The NPU worker may run before radio binding or any PS callback. */
     init_ps(true);
     assert(sta->dirty && sta->mld_ps && !eth->wifi_stas[2].mld_ps);
@@ -445,7 +458,15 @@ def make_src(work):
              body(wifi, 'void zx279133_mld5_drain_complete('),
              body(wifi, 'static bool zx279133_mld_ps_owned('),
              body(wifi, 'int zte_wifi_mld_generation('),
+             """static int paced;
+static int zx279133_tcf_doze_locked(struct zx279133_eth *e,
+                 const struct zx279133_wifi_sta_entry *s,bool doze) {
+    assert(e == eth && !spinning && locked && s->vport>=17);
+    paced=doze;
+    return 0;
+}""",
              body(wifi, 'static int zx279133_mld_ps_set('),
+             body(wifi, 'int zte_wifi_mld_tcf_doze_gen('),
              body(wifi, 'int zte_wifi_mld_ps_set_gen('),
              body(wifi, 'int zte_wifi_mld_ps_set('),
              body(wifi, 'int zx279133_wifi_peer_port('),

@@ -257,6 +257,10 @@ fn suite1_fresh_g100s_17n3() {
     assert!(!r_main.is_upgrade);
     assert_eq!(r_main.end_schema, CURRENT_SCHEMA);
     assert_eq!(r_main.last_firmware, "6.0.0");
+    assert_eq!(
+        root.uci("dhcp").get_list("@dnsmasq[0]", "rebind_domain"),
+        ["/cn.ntp.org.cn/"]
+    );
 
     // LAN IP = 192.168.100.1, br-lan vlan_filtering = 0, fttr0 bridged
     let net = root.uci("network");
@@ -290,7 +294,7 @@ fn suite1_fresh_g100s_17n3() {
     // CPUFreq migrated once
     let cf = root.uci("cpufreq");
     assert_eq!(cf.get("@cpufreq[0]", "governor"), Some("performance"));
-    assert_eq!(cf.get("@cpufreq[0]", "minfreq"), Some("688128"));
+    assert_eq!(cf.get("@cpufreq[0]", "minfreq"), Some("500000"));
     assert_eq!(cf.get("@cpufreq[0]", "maxfreq"), Some("1200000"));
 
     // Wi-Fi fresh ZWRT + EHT160 + lowlat + uapsd=1 + mt7996e zte_mru=1
@@ -299,8 +303,8 @@ fn suite1_fresh_g100s_17n3() {
     assert_eq!(wifi.get("radio0", "htmode"), Some("EHT20"));
     assert_eq!(wifi.get("radio1", "country"), Some("CN"));
     assert_eq!(wifi.get("radio1", "htmode"), Some("EHT160"));
-    assert_eq!(wifi.get("default_radio0", "ssid"), Some("ZWRT"));
-    assert_eq!(wifi.get("default_radio1", "ssid"), Some("ZWRT"));
+    assert_eq!(wifi.get("default_radio0", "ssid"), Some("FerroOS"));
+    assert_eq!(wifi.get("default_radio1", "ssid"), Some("FerroOS"));
     assert_eq!(wifi.get("default_radio1", "disabled"), Some("0"));
     assert_eq!(wifi.get("default_radio1", "dtim_period"), None);
     assert_eq!(wifi.get("default_radio1", "uapsd"), Some("1"));
@@ -317,7 +321,10 @@ fn suite1_fresh_g100s_17n3() {
     let uh = root.uci("uhttpd");
     assert_eq!(
         uh.get_list("main", "proxy_prefix"),
-        vec!["/api=unix:/run/ferro/apid.sock"]
+        vec![
+            "/api=unix:/run/ferro/apid.sock",
+            "/ubus=unix:/run/ferro/apid.sock",
+        ]
     );
     assert_eq!(uh.get("defaults", "commonname"), Some("FerroOS"));
     assert!(!root.is_rc_enabled("uhttpd"));
@@ -704,9 +711,10 @@ fn suite5_v507_v5010_user_revert_guard() {
         "#!/bin/sh\necho 'MUST NOT BE CALLED' >&2\nexit 99\n",
     );
     // User reverted CPUFreq to schedutil via ferro-apid (ONLY zwrt_gov_migrated='1', NO ferro40_gov_migrated!)
+    // Legacy minfreq '688128' under schedutil migrates cleanly to the 500 MHz idle floor.
     root.write(
         "/etc/config/cpufreq",
-        "config cpufreq\n\toption governor 'schedutil'\n\toption minfreq '500000'\n\toption maxfreq '1200000'\n\toption zwrt_gov_migrated '1'\n",
+        "config cpufreq\n\toption governor 'schedutil'\n\toption minfreq '688128'\n\toption maxfreq '1200000'\n\toption zwrt_gov_migrated '1'\n",
     );
     // User raised dnsmasq cachesize='4096' while IPsec-GW is enabled in compact mode
     root.write("/etc/ipsec-gw/enabled", "1\n");
@@ -1135,7 +1143,7 @@ fn redteam_regressions_failed_restore_legacy_disabled_phy_defer_prerelease_kmods
     assert!(!rep_m.is_upgrade);
     assert_eq!(r_fail.uci("network").get("lan", "ipaddr"), Some("192.168.100.1"));
     assert_eq!(r_fail.uci("system").get("@system[0]", "timezone"), Some("CST-8"));
-    assert_eq!(r_fail.uci("wireless").get("default_radio1", "ssid"), Some("ZWRT"));
+    assert_eq!(r_fail.uci("wireless").get("default_radio1", "ssid"), Some("FerroOS"));
     assert_eq!(r_fail.uci("wireless").get("default_radio1", "disabled"), Some("0"));
 
     // 2. Legacy & v6.0 single-quoted 10_disable_services parsing + S10 non-re-enable guard (#1250)
@@ -1180,7 +1188,7 @@ fn redteam_regressions_failed_restore_legacy_disabled_phy_defer_prerelease_kmods
     r_phy.setup_fresh_wifi_with_eht160();
     let rep_ok = run_phase(r_phy.path(), Phase::Main).unwrap();
     assert_eq!(rep_ok.end_schema, CURRENT_SCHEMA);
-    assert_eq!(r_phy.uci("wireless").get("default_radio1", "ssid"), Some("ZWRT"));
+    assert_eq!(r_phy.uci("wireless").get("default_radio1", "ssid"), Some("FerroOS"));
     assert_eq!(r_phy.uci("wireless").get("default_radio1", "disabled"), Some("0"));
 
     // 4. R4 prerelease hyphenated version upgrade (v6.0.0-rc1 -> v6.0.0)
@@ -1195,6 +1203,30 @@ fn redteam_regressions_failed_restore_legacy_disabled_phy_defer_prerelease_kmods
     let updated = r_pre.read("/etc/apk/repositories.d/g100s-kmods.list");
     assert!(updated.contains("/kmods/v6.0.0/packages.adb"));
     assert!(!updated.contains("v6.0.0-rc1"));
+
+    // 5. R4 kernel-ABI pinned feed: migrates legacy v6.2.3 URL to abi-7.3.10-<vermagic12>-r36
+    //    and reuses the exact same URL across minor releases sharing the same kernel ABI!
+    let r_abi = TestRoot::new("rt-abi-kmods");
+    r_abi.setup_board("zte,g100s-17n3", MTD_UNIFIED_20, 524_288, 102_400, "6.2.4");
+    r_abi.write(
+        "/etc/apk/repositories.d/g100s-kmods.list",
+        "# G100S / G100P signed kernel modules\nhttps://heroicus.github.io/ZWRT-G100S-17N3/kmods/v6.2.3/packages.adb\n",
+    );
+    r_abi.write(
+        "/rom/lib/apk/db/installed",
+        "P:base-files\nV:16~4d0d0056a\n\nP:kernel\nV:7.3.10~e13cb57e123b5f9d8978b88e8ca9f035-r36\nA:aarch64_cortex-a53\n\n",
+    );
+    run_phase(r_abi.path(), Phase::Main).unwrap();
+    let abi_list = r_abi.read("/etc/apk/repositories.d/g100s-kmods.list");
+    assert!(
+        abi_list.contains("/kmods/abi-7.3.10-e13cb57e123b-r36/packages.adb"),
+        "expected ABI-pinned feed URL: {abi_list}"
+    );
+    assert!(!abi_list.contains("v6.2.3"));
+    // Bumping firmware to 6.2.5 with same kernel ABI keeps the exact same feed URL (zero change)
+    r_abi.write("/etc/zwrt_version", "6.2.5\n");
+    run_phase(r_abi.path(), Phase::Main).unwrap();
+    assert_eq!(r_abi.read("/etc/apk/repositories.d/g100s-kmods.list"), abi_list);
 }
 
 #[test]
@@ -1415,7 +1447,7 @@ fn zx279132_g7615_and_g7615a_migration_respects_1100mhz_syzygy_and_wifi6_isolati
         let w = root.uci("wireless");
         assert_eq!(w.get("radio1", "htmode"), Some("HE80"));
         assert_eq!(w.get("radio1", "country"), Some("CN"));
-        assert_eq!(w.get("default_radio1", "ssid"), Some("ZWRT"));
+        assert_eq!(w.get("default_radio1", "ssid"), Some("FerroOS"));
         assert_eq!(w.get("default_radio1", "disabled"), Some("0"));
         // R1: NO zx201_conduit section added
         assert!(root.uci("network").section_by_name("zx201_conduit").is_none());
@@ -2798,4 +2830,526 @@ snapshot.zte_wifi7_mlo.disabled='0'
     assert_eq!(w_after_optin.get("zte_wifi7_mlo", "gcmp256"), Some("1"));
     assert_eq!(w_after_optin.get("zte_wifi7_mlo", "sae_ext_key"), Some("1"));
     assert_eq!(w_after_optin.get("zte_wifi7_mlo", "beacon_prot"), Some("1"));
+}
+
+#[test]
+fn wifi_mlo_sae_mixed_v620_migrates_mlo_sae_compat_once_and_preserves_non_mlo() {
+    let root = TestRoot::new("v620-mlo-sae-mixed");
+    root.setup_board("zte,g100s-17n3", MTD_UNIFIED_20, 524_288, 102_400, "6.2.0");
+    root.write(
+        "/etc/config/ferroos",
+        "config migration 'migration'\n\toption schema_version '14'\n\toption last_firmware '6.1.5'\n",
+    );
+    root.write(
+        "/etc/config/system",
+        "config system\n\toption hostname 'FerroOS'\n\toption g100s_wifi_lowlat_v213 '1'\n\toption g100s_wifi_uapsd_v507 '1'\n\toption g100s_wifi_clean_v602 '1'\n\toption g100s_wifi_mlo_sec_v615 '1'\n",
+    );
+    root.mkdir("/sys/class/ieee80211/phy0");
+    root.write(
+        "/etc/config/wireless",
+        "\
+config wifi-device 'radio0'
+\toption type 'mac80211'
+\toption band '2g'
+\toption channel '6'
+\toption htmode 'EHT20'
+
+config wifi-device 'radio1'
+\toption type 'mac80211'
+\toption band '5g'
+\toption channel '44'
+\toption htmode 'EHT160'
+
+config wifi-iface 'zte_wifi7_mlo'
+\toption zte_owner 'zte-wifi7-v2'
+\toption ifname 'zte-mld0'
+\tlist device 'radio0'
+\tlist device 'radio1'
+\toption mode 'ap'
+\toption network 'lan'
+\toption mlo '1'
+\toption ssid 'Ferro7'
+\toption encryption 'sae-compat'
+\toption key 'StrongPass99'
+\toption ieee80211w '0'
+\toption disabled '0'
+
+config wifi-iface 'guest_non_mlo'
+\toption device 'radio1'
+\toption mode 'ap'
+\toption network 'lan'
+\toption mlo '0'
+\toption ssid 'GuestCompat'
+\toption encryption 'sae-compat'
+\toption key 'GuestPass88'
+\toption ieee80211w '0'
+",
+    );
+
+    run_phase(root.path(), Phase::Main).unwrap();
+    let w = root.uci("wireless");
+    assert_eq!(w.get("zte_wifi7_mlo", "encryption"), Some("sae-mixed"));
+    assert_eq!(w.get("zte_wifi7_mlo", "ieee80211w"), Some("1"));
+    assert_eq!(w.get("zte_wifi7_mlo", "ssid"), Some("Ferro7"));
+    assert_eq!(w.get("zte_wifi7_mlo", "key"), Some("StrongPass99"));
+    assert_eq!(w.get("guest_non_mlo", "encryption"), Some("sae-compat"));
+    assert_eq!(w.get("guest_non_mlo", "ieee80211w"), Some("0"));
+    assert_eq!(
+        root.uci("system")
+            .get("@system[0]", "g100s_wifi_mlo_sae_mixed_v620"),
+        Some("1")
+    );
+
+    // One-shot: explicit later user opt-in back to sae-compat is preserved.
+    let mut w2 = root.uci("wireless");
+    w2.set("zte_wifi7_mlo", "encryption", "sae-compat");
+    w2.set("zte_wifi7_mlo", "ieee80211w", "0");
+    w2.save_if_dirty().unwrap();
+    run_phase(root.path(), Phase::Main).unwrap();
+    let w3 = root.uci("wireless");
+    assert_eq!(w3.get("zte_wifi7_mlo", "encryption"), Some("sae-compat"));
+    assert_eq!(w3.get("zte_wifi7_mlo", "ieee80211w"), Some("0"));
+}
+
+#[test]
+fn upgrade_uses_rom_userspace_feeds_and_preserves_custom_dns_and_repos() {
+    let root = TestRoot::new("onu-defaults");
+    root.setup_board("zte,g100s-17n3", MTD_UNIFIED_20, 524_288, 102_400, "6.2.4");
+    root.setup_fresh_base_configs();
+    root.write(
+        "/etc/config/ferroos",
+        "config migration 'migration'\n option schema_version '14'\n option last_firmware '6.1.5'\n",
+    );
+    root.write(
+        "/etc/config/dhcp",
+        "config dnsmasq\n option rebind_protection '1'\n list rebind_domain '/office.lan/'\n\
+         config dnsmasq 'guest'\n option rebind_protection '1'\n",
+    );
+    let dist = "/etc/apk/repositories.d/distfeeds.list";
+    let custom = "/etc/apk/repositories.d/customfeeds.list";
+    let rom: String = ["base", "packages", "luci", "routing", "telephony"]
+        .iter()
+        .map(|feed| format!("https://mirrors.ustc.edu.cn/openwrt/releases/25.12.6/packages/aarch64_cortex-a53/{feed}/packages.adb\n"))
+        .collect();
+    root.write(&format!("/rom{dist}"), &rom);
+    let extra = "# local settings\nhttps://repo.example.org/packages.adb\n\
+        https://repo.example.org/targets/zte/zx279133/packages/packages.adb\n\
+        https://downloads.openwrt.org.example.org/releases/25.12.6/targets/zte/zx279133/packages.adb\n\
+        https://downloads.openwrt.org/releases/24.10.4/packages/aarch64_cortex-a53/routing/packages.adb\n\
+        https://mirrors.ustc.edu.cn/openwrt/releases/24.10.4/targets/zte/zx279133/packages.adb\n";
+    let old = "https://downloads.openwrt.org/releases/25.12.5/packages/aarch64_cortex-a53";
+    let target =
+        "https://mirrors.ustc.edu.cn/openwrt/releases/25.12.6/targets/zte/zx279133/packages.adb";
+    let preset = "https://downloads.openwrt.org/releases/25.12-SNAPSHOT/packages/aarch64_cortex-a53/packages/packages.adb";
+    root.write(
+        dist,
+        &format!(
+            "{extra}{old}/base/packages.adb\n{old}/video/packages.adb\n{target}\n{preset} # keep\n"
+        ),
+    );
+    root.write(custom, &format!("{extra}  {preset}\r\n{preset} # keep\n"));
+    for file in [dist, custom] {
+        fs::set_permissions(root.join(file), fs::Permissions::from_mode(0o600)).unwrap();
+    }
+
+    for _ in 0..2 {
+        run_phase(root.path(), Phase::Main).unwrap();
+        let dhcp = root.uci("dhcp");
+        assert_eq!(dhcp.get("@dnsmasq[0]", "rebind_protection"), Some("1"));
+        assert_eq!(
+            dhcp.get_list("@dnsmasq[0]", "rebind_domain"),
+            ["/office.lan/", "/cn.ntp.org.cn/"]
+        );
+        assert!(dhcp.get_list("guest", "rebind_domain").is_empty());
+        assert_eq!(
+            root.read(dist),
+            format!("{extra}{rom}# {target} (custom target built locally)\n{preset} # keep\n")
+        );
+        assert_eq!(root.read(custom), format!("{extra}{preset} # keep\n"));
+        for file in [dist, custom] {
+            assert_eq!(fs::metadata(root.join(file)).unwrap().mode() & 0o777, 0o600);
+        }
+        assert!(root
+            .read("/etc/apk/repositories.d/g100s-kmods.list")
+            .contains("/kmods/v6.2.4/"));
+    }
+}
+
+fn panel_fixture(board: &str) -> TestRoot {
+    let r = TestRoot::new("n3-panel");
+    r.setup_board(board, MTD_UNIFIED_20, 524_288, 102_400, "6.2.4");
+    r.setup_fresh_base_configs();
+    r.write("/proc/device-tree/zte,lan-panel-v1", "");
+    r.write("/etc/config/ferroos", "config migration 'migration'\n\toption schema_version '14'\n\toption last_firmware '6.2.4'\n");
+    r.write(
+        "/etc/config/network",
+        "\
+config device 'bridge'
+    option name 'br-lan'
+    list ports 'lan1'
+    list ports 'lan2:u*' # keep lan2 comment
+    list ports 'lan3'
+    list ports 'lan4'
+
+config device 'zte_iptv_br'
+    option name 'br-iptv'
+    list ports 'lan5'
+    list ports 'pon.43'
+    list ports 'pon.3990'
+config interface 'lan5'
+    option device 'lan3.43'
+    option ifname 'lan1 lan2,lan5 lan50 mylan5 @lan5 lan5_backup'
+    option ferro_bridge_port 'lan4'
+    option username 'lan5'
+    option password 'lan2 lan5'
+config bridge-vlan
+    option device 'br-lan'
+    list ports 'lan3:t'
+    list ports 'lan2:u*'
+",
+    );
+    r.write(
+        "/etc/config/zte_iptv",
+        "\
+config iptv 'main'
+    option lan_ports 'lan5'
+    list _pulled_ports 'lan5'
+    list _pulled_port_specs 'lan5:u*'
+    option vlan_id '43'
+    option mcast_vlan '3990'
+    option vlan_prio '3'
+    option mode 'ipoe_bridge'
+    option auth_user 'lan5'
+",
+    );
+    r.write(
+        "/etc/config/pon",
+        "\
+config pon 'main'
+    list _l2br_pulled_bvlan '@bridge-vlan[0]|lan5:t'
+    list _l2br_pulled_bvlan 'lan5|lan4:u*'
+    list _l2br_pulled_specs 'lan2:u*'
+    list _l2br_pulled_ports 'lan2'
+    option loid 'lan5'
+",
+    );
+    r
+}
+
+#[test]
+fn n3_panel_preserves_physical_iptv_and_return_paths_once() {
+    let r = panel_fixture("zte,g100s-17n3");
+    let mode = std::fs::Permissions::from_mode(0o600);
+    fs::set_permissions(r.join("/etc/config/network"), mode).unwrap();
+    r.write(
+        "/etc/config/ferro_uplink",
+        "config uplink 'main'\n option lan_port 'lan3'\n",
+    );
+    r.write(
+        "/etc/config/ferro_sec_guard",
+        "config guard 'main'\n list trusted_port 'lan5.10'\n",
+    );
+    r.write("/etc/config/ferro_iface_limits", "config iface_limit 'lan2'\n option ifname 'lan2'\n option label 'lan2'\nconfig iface_limit 'guest'\n option kind 'ssid'\n option ifname 'lan3'\n");
+    r.write(
+        "/etc/config/wireless",
+        "config wifi-iface 'lan5'\n option ssid 'lan5'\n option key 'lan2'\n",
+    );
+    let wifi = r.read("/etc/config/wireless");
+    run_phase(r.path(), Phase::Early).unwrap();
+    let net = r.uci("network");
+    assert_eq!(net.file_mode(), 0o600);
+    assert_eq!(
+        net.get_list("bridge", "ports"),
+        ["lan1", "lan3:u*", "lan4", "lan5"]
+    );
+    assert_eq!(
+        net.get_list("zte_iptv_br", "ports"),
+        ["lan2", "pon.43", "pon.3990"]
+    );
+    assert_eq!(
+        net.get("lan5", "ifname"),
+        Some("lan1 lan3,lan2 lan50 mylan5 @lan5 lan5_backup")
+    );
+    assert_eq!(net.get("lan5", "device"), Some("lan4.43"));
+    assert_eq!(net.get("lan5", "ferro_bridge_port"), Some("lan5"));
+    assert_eq!(net.get("lan5", "username"), Some("lan5"));
+    assert_eq!(net.get("lan5", "password"), Some("lan2 lan5"));
+    assert_eq!(
+        net.get_list("@bridge-vlan[0]", "ports"),
+        ["lan4:t", "lan3:u*"]
+    );
+    assert!(net
+        .render()
+        .contains("list ports 'lan3:u*' # keep lan2 comment"));
+    let iptv = r.uci("zte_iptv");
+    assert_eq!(iptv.get("main", "lan_ports"), Some("lan2"));
+    assert_eq!(iptv.get_list("main", "_pulled_ports"), ["lan2"]);
+    assert_eq!(iptv.get_list("main", "_pulled_port_specs"), ["lan2:u*"]);
+    assert_eq!(iptv.get("main", "auth_user"), Some("lan5"));
+    assert_eq!(iptv.get("main", "vlan_prio"), Some("3"));
+    let pon = r.uci("pon");
+    assert_eq!(
+        pon.get_list("main", "_l2br_pulled_bvlan"),
+        ["@bridge-vlan[0]|lan2:t", "lan5|lan5:u*"]
+    );
+    assert_eq!(pon.get_list("main", "_l2br_pulled_specs"), ["lan3:u*"]);
+    assert_eq!(pon.get_list("main", "_l2br_pulled_ports"), ["lan3"]);
+    assert_eq!(pon.get("main", "loid"), Some("lan5"));
+    assert_eq!(r.uci("ferro_uplink").get("main", "lan_port"), Some("lan4"));
+    assert_eq!(
+        r.uci("ferro_sec_guard").get_list("main", "trusted_port"),
+        ["lan2.10"]
+    );
+    assert_eq!(
+        r.uci("ferro_iface_limits").get("lan2", "ifname"),
+        Some("lan3")
+    );
+    assert_eq!(
+        r.uci("ferro_iface_limits").get("lan2", "label"),
+        Some("lan2")
+    );
+    assert_eq!(
+        r.uci("ferro_iface_limits").get("guest", "ifname"),
+        Some("lan3")
+    );
+    assert_eq!(r.read("/etc/config/wireless"), wifi);
+    run_phase(r.path(), Phase::Main).unwrap();
+    run_phase(r.path(), Phase::Early).unwrap();
+    assert_eq!(r.uci("zte_iptv").render(), iptv.render());
+    assert_eq!(
+        r.uci("network").get_list("zte_iptv_br", "ports"),
+        ["lan2", "pon.43", "pon.3990"]
+    );
+    assert_eq!(
+        r.uci("ferroos").get("migration", "g100s_port_layout"),
+        Some("panel-v1")
+    );
+    assert!(r
+        .uci("ferroos")
+        .get_list("migration", "g100s_port_pending")
+        .is_empty());
+}
+
+#[test]
+fn n3_panel_scope_and_fresh_install() {
+    for board in ["zte,g100p-17n6", "zte,g100p-17n3-256m", "zte,g100s-17n3"] {
+        let r = panel_fixture(board);
+        if board == "zte,g100s-17n3" {
+            fs::remove_file(r.join("/proc/device-tree/zte,lan-panel-v1")).unwrap();
+        }
+        let net = r.read("/etc/config/network");
+        run_phase(r.path(), Phase::Early).unwrap();
+        assert_eq!(r.read("/etc/config/network"), net);
+        assert_eq!(r.uci("ferroos").get("migration", "g100s_port_layout"), None);
+    }
+    let r = panel_fixture("zte,zxen-g100s-17n3");
+    r.setup_fresh_base_configs();
+    let old = r.read("/etc/config/network");
+    assert!(!run_phase(r.path(), Phase::Early).unwrap().is_upgrade);
+    assert_eq!(old, r.read("/etc/config/network"));
+    r.write("/tmp/zwrt-config-restored", "ok\n");
+    run_phase(r.path(), Phase::Early).unwrap();
+    assert_eq!(old, r.read("/etc/config/network"));
+    assert_eq!(
+        r.uci("ferroos").get("migration", "g100s_port_layout"),
+        Some("panel-v1")
+    );
+}
+
+#[test]
+fn n3_panel_resume_checks_both_images_and_refuses_conflicts() {
+    use ferro_common::sha256::sha256_hex;
+    let r = panel_fixture("zte,g100s-17n3");
+    let env = crate::env::Env::new(r.path());
+    let raw = r.read("/etc/config/ferroos");
+    let mut journal = raw.clone();
+    let mut staged = Vec::new();
+    for pkg in ["network", "zte_iptv", "pon"] {
+        let name = format!("/etc/config/{pkg}");
+        let before = r.read(&name);
+        let after = crate::lan_panel::rewrite(pkg, &before);
+        journal.push_str(&format!(
+            " list g100s_port_pending '{pkg} {} {}'\n",
+            sha256_hex(before.as_bytes()),
+            sha256_hex(after.as_bytes())
+        ));
+        staged.push((name, before, after));
+    }
+    r.write("/etc/config/ferroos", &journal);
+    r.write(&staged[0].0, &staged[0].2);
+    r.write(
+        &staged[2].0,
+        "config pon 'main'\n option custom 'external change'\n",
+    );
+    assert!(crate::lan_panel::migrate(&env, true).is_err());
+    assert_eq!(r.read(&staged[0].0), staged[0].2);
+    assert_eq!(r.read(&staged[1].0), staged[1].1);
+    r.write(&staged[2].0, &staged[2].1);
+    crate::lan_panel::migrate(&env, false).unwrap();
+    for (name, _, target) in staged {
+        assert_eq!(r.read(&name), target);
+    }
+    assert!(!r.read("/etc/config/ferroos").contains("g100s_port_pending"));
+}
+
+#[test]
+fn n3_panel_retires_only_stock_missing_lan5_led() {
+    for board in ["zte,g100s-17n3", "zte,g100p-17n6"] {
+        let r = panel_fixture(board);
+        r.write(
+            "/etc/config/system",
+            "\
+config led 'led_lan5'
+ option name 'LAN5'
+ option trigger 'netdev'
+ option sysfs 'green:lan5'
+ option dev 'lan5'
+ option mode 'link'
+config led 'custom'
+ option name 'Custom'
+ option trigger 'netdev'
+ option sysfs 'green:lan5'
+ option dev 'lan5'
+ option mode 'link'
+",
+        );
+        r.mkdir("/sys/class/leds/green:lan4");
+        let e = crate::env::Env::new(r.path());
+        crate::reconcile::reconcile_r9_leds(&e).unwrap();
+        let sys = r.uci("system");
+        assert_eq!(
+            sys.section_by_name("led_lan5").is_none(),
+            board == "zte,g100s-17n3"
+        );
+        assert!(sys.section_by_name("custom").is_some());
+        assert_eq!(sys.get("led_lan4", "dev"), Some("lan4"));
+        if board == "zte,g100s-17n3" {
+            assert_eq!(sys.get("led_lan4", "mode"), Some("link"));
+        }
+        assert!(!crate::reconcile::reconcile_r9_leds(&e).unwrap());
+    }
+}
+
+#[test]
+fn n3_panel_main_only_restored_and_preflight() {
+    let r = panel_fixture("zte,g100s-17n3");
+    r.write("/tmp/zwrt-config-restored", "ok\n");
+    r.write("/etc/config/ferroos", "config migration 'migration'\n option schema_version '14'\n option bootstrap_mode 'fresh'\n");
+    let before = r.read("/etc/config/network");
+    let old = r.read("/etc/config/zte_iptv");
+    r.write(
+        "/etc/config/zte_iptv",
+        "config iptv 'main'\n list lan_ports 'lan5\n",
+    );
+    assert!(run_phase(r.path(), Phase::Main).is_err());
+    assert_eq!(r.read("/etc/config/network"), before);
+    assert_eq!(r.uci("ferroos").get("migration", "g100s_port_layout"), None);
+    r.write(
+        "/etc/config/zte_iptv",
+        &old.replace("option lan_ports", "list lan_ports"),
+    );
+    run_phase(r.path(), Phase::Main).unwrap();
+    assert_eq!(r.uci("zte_iptv").get_list("main", "lan_ports"), ["lan2"]);
+    assert_eq!(
+        r.uci("network").get_list("zte_iptv_br", "ports"),
+        ["lan2", "pon.43", "pon.3990"]
+    );
+}
+
+#[test]
+fn n3_panel_bootargs_vid10_blocks_migration_and_preserves_g100p_leds() {
+    // G100P-17N3 (vid=10) booting unified zte,g100s-17n3 image: MUST NEVER permute UCI,
+    // even if a stale /proc/device-tree/zte,lan-panel-v1 marker is present!
+    let r10 = panel_fixture("zte,g100s-17n3");
+    r10.write(
+        "/proc/device-tree/chosen/bootargs",
+        "console=ttyS0,115200 vid=10 patch=9ff70000\0",
+    );
+    let net_before = r10.read("/etc/config/network");
+    let iptv_before = r10.read("/etc/config/zte_iptv");
+    let pon_before = r10.read("/etc/config/pon");
+    let e10 = crate::env::Env::new(r10.path());
+    assert!(!crate::lan_panel::active(&e10));
+    run_phase(r10.path(), Phase::Early).unwrap();
+    assert_eq!(r10.read("/etc/config/network"), net_before);
+    assert_eq!(r10.read("/etc/config/zte_iptv"), iptv_before);
+    assert_eq!(r10.read("/etc/config/pon"), pon_before);
+    assert_eq!(
+        r10.uci("ferroos").get("migration", "g100s_port_layout"),
+        None
+    );
+
+    // R9 LED reconciliation on vid=10 preserves green:lan5 and prunes nonexistent green:lan4
+    r10.write(
+        "/etc/config/system",
+        "\
+config led 'led_lan4'
+ option name 'LAN4'
+ option trigger 'netdev'
+ option sysfs 'green:lan4'
+ option dev 'lan4'
+ option mode 'link'
+",
+    );
+    r10.mkdir("/sys/class/leds/green:lan5");
+    crate::reconcile::reconcile_r9_leds(&e10).unwrap();
+    let sys10 = r10.uci("system");
+    assert!(sys10.section_by_name("led_lan4").is_none());
+    assert_eq!(sys10.get("led_lan5", "sysfs"), Some("green:lan5"));
+    assert_eq!(sys10.get("led_lan5", "dev"), Some("lan5"));
+    assert_eq!(sys10.get("led_lan5", "mode"), Some("link"));
+
+    // G100S-17N3 (vid=14) with zte,lan-panel-v1 migrates cleanly as expected
+    let r14 = panel_fixture("zte,g100s-17n3");
+    r14.write(
+        "/proc/device-tree/chosen/bootargs",
+        "console=ttyS0,115200 vid=14 patch=9ff70000\0",
+    );
+    let e14 = crate::env::Env::new(r14.path());
+    assert!(crate::lan_panel::active(&e14));
+    run_phase(r14.path(), Phase::Early).unwrap();
+    assert_eq!(
+        r14.uci("zte_iptv").get("main", "lan_ports"),
+        Some("lan2")
+    );
+    assert_eq!(
+        r14.uci("ferroos").get("migration", "g100s_port_layout"),
+        Some("panel-v1")
+    );
+}
+
+#[test]
+fn uhttpd_s11_and_r7_ensure_ubus_uds_proxy_prefix_idempotently() {
+    // 1. Fresh S11 populates both /api and /ubus UDS proxy_prefix
+    let r1 = TestRoot::new("uhttpd-s11-ubus");
+    r1.setup_board("zte,g100s-17n3", MTD_UNIFIED_20, 524_288, 102_400, "6.2.4");
+    r1.write(
+        "/etc/config/uhttpd",
+        "config uhttpd 'main'\n\toption redirect_https '1'\n",
+    );
+    run_phase(r1.path(), Phase::Main).unwrap();
+    let uh1 = r1.uci("uhttpd");
+    let prefixes1 = uh1.get_list("main", "proxy_prefix");
+    assert!(prefixes1.contains(&"/api=unix:/run/ferro/apid.sock"));
+    assert!(prefixes1.contains(&"/ubus=unix:/run/ferro/apid.sock"));
+
+    // 2. Upgraded router where S11 already ran (only /api present): R7 adds /ubus once and stays idempotent
+    let r2 = TestRoot::new("uhttpd-r7-ubus");
+    r2.setup_board("zte,g100s-17n3", MTD_UNIFIED_20, 524_288, 102_400, "6.2.4");
+    r2.write(
+        "/etc/config/system",
+        "config system\n\toption ferro_apid_uhttpd_init '1'\n",
+    );
+    r2.write(
+        "/etc/config/uhttpd",
+        "config uhttpd 'main'\n\toption redirect_https '1'\n\tlist proxy_prefix '/api=unix:/run/ferro/apid.sock'\n",
+    );
+    let env2 = crate::env::Env::new(r2.path());
+    assert!(crate::reconcile::reconcile_r7_uhttpd_http_mode(&env2).unwrap());
+    let uh2 = r2.uci("uhttpd");
+    let prefixes2 = uh2.get_list("main", "proxy_prefix");
+    assert!(prefixes2.contains(&"/api=unix:/run/ferro/apid.sock"));
+    assert!(prefixes2.contains(&"/ubus=unix:/run/ferro/apid.sock"));
+    // Pass 2 is strictly idempotent (zero writes)
+    assert!(!crate::reconcile::reconcile_r7_uhttpd_http_mode(&env2).unwrap());
 }

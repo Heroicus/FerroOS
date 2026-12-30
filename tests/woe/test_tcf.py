@@ -57,6 +57,12 @@ class TcfTests(unittest.TestCase):
     def test_bad_reads_and_cleanup(self):
         self.case('read-errors')
 
+    def test_private_queue_shaping_and_restore(self):
+        self.case('shape')
+
+    def test_shaper_guards_and_rollback(self):
+        self.case('shape-faults')
+
     def test_unicast_exhaustion_and_multicast(self):
         self.case('capacity')
 

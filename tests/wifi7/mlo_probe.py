@@ -23,6 +23,7 @@ typedef uint8_t u8;
 typedef uint32_t u32;
 #define ETH_ALEN 6
 #define IEEE80211_EHT_CAPAB_MIN_LEN 11
+#define IEEE80211_HE_CAPAB_MIN_LEN (6 + 11)
 #define ARRAY_SIZE(a) (sizeof(a)/sizeof((a)[0]))
 #define os_memcpy memcpy
 #define ether_addr_equal(a,b) (memcmp((a),(b),ETH_ALEN)==0)
@@ -40,7 +41,10 @@ static bool os_reltime_before(struct os_reltime *a, struct os_reltime *b) {
 }
 static bool is_24ghz_freq(int f) { return f >= 2400 && f <= 2484; }
 struct ieee80211_mgmt { u8 sa[6], da[6], bssid[6]; };
-struct ieee802_11_elems { const u8 *probe_req_mle, *eht_capabilities; int eht_capabilities_len; };
+struct ieee802_11_elems {
+    const u8 *probe_req_mle, *eht_capabilities, *he_capabilities, *vht_capabilities;
+    int eht_capabilities_len, he_capabilities_len;
+};
 struct sta_info { u8 addr[6]; };
 struct config { bool mld_ap, mlo_prefer_5ghz, send_probe_response, ignore_broadcast_ssid; };
 struct iface { int freq, state; bool cac_started; };
@@ -71,7 +75,10 @@ static struct hostapd_data ap = {.conf=&low, .iface=&a, .next=&partner, .mld=1,
                                  .own_addr={2,0,0,0,0,1}};
 static struct ieee80211_mgmt frame;
 static struct ieee802_11_elems elems;
-static const u8 eht[IEEE80211_EHT_CAPAB_MIN_LEN] = {1}, ml[] = {1,0,1};
+static const u8 eht[IEEE80211_EHT_CAPAB_MIN_LEN] = {1},
+                he[IEEE80211_HE_CAPAB_MIN_LEN] = {1},
+                vht[12] = {1},
+                ml[] = {1,0,1};
 static bool ml_probe, sent;
 static int mld_id=-1, links=0xffff, res=WILDCARD_SSID_MATCH;
 
@@ -95,7 +102,16 @@ static void discovery(int match) {
     memcpy(sta.addr,frame.sa,6);
     elems.eht_capabilities=NULL;
     elems.eht_capabilities_len=0;
-    assert(!defer(-20)); /* Wi-Fi 4/5/6: no EHT IE */
+    elems.he_capabilities=NULL;
+    elems.he_capabilities_len=0;
+    elems.vht_capabilities=NULL;
+    assert(!defer(-20)); /* 2.4G-only legacy/HT IoT: no EHT/HE/VHT IE */
+    /* Truncated HE IE alone is rejected */
+    elems.he_capabilities=he;
+    elems.he_capabilities_len=IEEE80211_HE_CAPAB_MIN_LEN-1;
+    assert(!defer(-45));
+    elems.he_capabilities=NULL;
+    elems.he_capabilities_len=0;
     elems.eht_capabilities=eht;
     elems.eht_capabilities_len=sizeof(eht);
     BYPASS(elems.eht_capabilities_len,IEEE80211_EHT_CAPAB_MIN_LEN-1);
@@ -170,11 +186,29 @@ int main(void) {
     assert(defer(-45));
     now.sec+=120;
 
-    /* A valid, non-directed ML discovery suffices even without EHT IE. */
+    /* A valid, non-directed ML discovery suffices even without EHT/HE/VHT IE. */
     elems.probe_req_mle=ml; ml_probe=true;
     elems.eht_capabilities=NULL;
     elems.eht_capabilities_len=0;
+    elems.he_capabilities=NULL;
+    elems.he_capabilities_len=0;
+    elems.vht_capabilities=NULL;
     assert(defer(-45) && !defer(-45));
+
+    /* Wi-Fi 6 / 6E (HE-only, no EHT/VHT) defers first probe once, admits retry. */
+    elems.probe_req_mle=NULL; ml_probe=false;
+    now.sec+=120;
+    elems.he_capabilities=he;
+    elems.he_capabilities_len=sizeof(he);
+    assert(defer(-45) && !defer(-45));
+    elems.he_capabilities=NULL;
+    elems.he_capabilities_len=0;
+
+    /* Wi-Fi 5 (VHT-only, no EHT/HE) defers first probe once, admits retry. */
+    now.sec+=120;
+    elems.vht_capabilities=vht;
+    assert(defer(-45) && !defer(-45));
+    elems.vht_capabilities=NULL;
     return 0;
 }
 '''
@@ -225,7 +259,7 @@ int main(void) {
         beacon = additions(patch, 'src/ap/beacon.c')
         helpers = beacon.split('\tbool ml_probe;')[0]
         gate = beacon[beacon.index('if ((res == WILDCARD_SSID_MATCH'):beacon.index('if (ml_probe) {')]
-        self.assertIn('bss->mlo_prefer_5ghz = false;', additions(patch, 'src/ap/ap_config.c'))
+        self.assertIn('bss->mlo_prefer_5ghz = true;', additions(patch, 'src/ap/ap_config.c'))
         self.assertNotIn('hostapd_mlo_probe_remember', patch)
         self.assertNotIn('recent[', state)
         code = PRELUDE + state + FIXTURE + helpers + '''

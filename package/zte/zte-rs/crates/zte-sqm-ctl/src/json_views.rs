@@ -883,7 +883,7 @@ fn build_status_json_inner(io: &dyn CtlIo, include_nft_rules: bool) -> String {
     let mut hw_secsch_sp = 0u16;
     let mut dl_pipe_mode = "plcr";
     let mut ecn_ce_mark = true;
-    let mut ecn_cir_pct = 85u32;
+    let mut ecn_cir_pct = 96u32;
     let mut pon_secsch_en = false;
     if let Ok(uci_doc) = UciDoc::load(io, SQM_UCI_PATH) {
         if let Some(wan_sec) = uci_doc.find_named(Some("wan"), Some("wan")) {
@@ -899,7 +899,7 @@ fn build_status_json_inner(io: &dyn CtlIo, include_nft_rules: bool) -> String {
             strict_mask = resolve_strict_mask_uci(Some(wan_sec), is_smart);
             strict_q0 = (strict_mask & 1) != 0;
             ecn_ce_mark = wan_sec.get_bool("ecn_ce_mark", true);
-            ecn_cir_pct = wan_sec.get_u32("ecn_cir_pct", 85).clamp(50, 100);
+            ecn_cir_pct = wan_sec.get_u32("ecn_cir_pct", 96).clamp(50, 100);
             pon_secsch_en = wan_sec.get_bool("pon_secsch_enable", false);
             if wan_sec.get("dl_pipe_mode", "plcr") == "ssch" {
                 dl_pipe_mode = "ssch";

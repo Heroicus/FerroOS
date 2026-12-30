@@ -260,7 +260,7 @@ while keeping existing http://IP:port and http://[IPv6]:port backends intact:
  }
  
  static bool is_trusted_peer(struct uh_addr *addr)
-@@ -644,6 +813,7 @@
+@@ -645,6 +814,7 @@
  	}
  
  	p->header_complete = true;
@@ -268,7 +268,7 @@ while keeping existing http://IP:port and http://[IPv6]:port backends intact:
  	ustream_set_read_blocked(cl->us, true);
  
  	if (!proxy_rewrite_request_headers(cl, header_end)) {
-@@ -726,11 +896,19 @@
+@@ -727,11 +897,19 @@
  			break;
  
  		ret = ustream_write(cl->us, buf, len, false);
@@ -288,7 +288,7 @@ while keeping existing http://IP:port and http://[IPv6]:port backends intact:
  		ustream_consume(us, ret);
  
  		if (ret < len) {
-@@ -813,6 +991,21 @@
+@@ -814,6 +992,21 @@
  	proxy_open_upstream(cl, fd->fd);
  }
  
@@ -310,7 +310,7 @@ while keeping existing http://IP:port and http://[IPv6]:port backends intact:
  static int proxy_connect_backend(struct client *cl)
  {
  	struct dispatch_proxy *p = &cl->dispatch.proxy;
-@@ -826,7 +1019,7 @@
+@@ -827,7 +1020,7 @@
  	if (fd < 0)
  		return -1;
  
@@ -319,7 +319,7 @@ while keeping existing http://IP:port and http://[IPv6]:port backends intact:
  		goto error;
  
  	ret = connect(fd, (struct sockaddr *)&p->target->addr, p->target->addrlen);
-@@ -835,6 +1028,24 @@
+@@ -836,6 +1029,24 @@
  		return 0;
  	}
  
@@ -344,7 +344,7 @@ while keeping existing http://IP:port and http://[IPv6]:port backends intact:
  	if (errno == EINPROGRESS) {
  		p->conn.fd = fd;
  		p->conn.cb = proxy_connect_cb;
-@@ -939,6 +1150,46 @@
+@@ -940,6 +1151,46 @@
  	}
  }
  
@@ -391,7 +391,7 @@ while keeping existing http://IP:port and http://[IPv6]:port backends intact:
  static struct proxy_prefix *proxy_check_request_target(char *buf, int len)
  {
  	struct proxy_prefix *target;
-@@ -1021,6 +1272,9 @@
+@@ -1022,6 +1273,9 @@
  		if (!strchr(backend, '/'))
  			backend_valid = proxy_parse_backend_addr(backend, &addr,
  								 &addrlen, &family);
@@ -401,7 +401,7 @@ while keeping existing http://IP:port and http://[IPv6]:port backends intact:
  	}
  
  	target = calloc(1, sizeof(*target));
-@@ -1113,7 +1367,7 @@
+@@ -1114,7 +1368,7 @@
  	p->client_eof = true;
  	ustream_set_read_blocked(cl->us, true);
  

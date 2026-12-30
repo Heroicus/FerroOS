@@ -5730,8 +5730,8 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
 +				    data->meter_flow_id < ZX279133_WAN_DL_PIPE_FLOW_ID)
 +					fast[23] |= ZX279133_FAST23_SQM_CASCADE_4095;
 +				if (data->egress_queue >= 5U &&
-+				    (data->police.cm_flag ||
-+				     (is_wan_dl && spec->sqm_wan_dl_pipe)))
++				    data->police.cm_flag &&
++				    !(is_wan_dl && spec->sqm_wan_dl_pipe))
 +					fast[23] |= ZX279133_FAST23_SQM_PRE_YELLOW;
 +				if (not_decap &&
 +				    (data->police_is_trtcm ||
@@ -5744,8 +5744,8 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
 +			zx279133_meter_response_ext(fast,
 +						    ZX279133_WAN_DL_PIPE_BUCKET,
 +						    ZX279133_WAN_DL_PIPE_FLOW_ID);
-+			if (data->egress_queue >= 5U)
-+				fast[23] |= ZX279133_FAST23_SQM_PRE_YELLOW;
++			/* Use measured color, not queue priority,
++			 * on the shared WAN download meter. */
 +			if (spec->sqm_wan_dl_ecn && not_decap)
 +				fast[23] |= ZX279133_FAST23_SQM_YELLOW_ECN;
 +		}

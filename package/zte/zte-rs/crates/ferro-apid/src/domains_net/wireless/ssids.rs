@@ -427,6 +427,530 @@ fn is_ssid_class_a(w_uci: &[UciSection], target_idx: usize, body: &str) -> bool 
     extract_json_string(body, "network").as_deref() == Some("lan")
 }
 
+const FT_ONLY_OPTS: &[&str] = &[
+    "mobility_domain",
+    "ft_over_ds",
+    "ft_psk_generate_local",
+    "r0kh",
+    "r1kh",
+    "pmk_r1_push",
+    "nasid",
+    "r1_key_holder",
+    "r0_key_lifetime",
+    "reassociation_deadline",
+    "ft_iface",
+];
+
+/// Keep 802.11r / FT options consistent whenever an AP's `encryption` changes:
+/// - `none` / `owe`: delete `key`, `ieee80211r`, and all FT-only options so OpenWrt `ap.uc:iface_roaming`
+///   never triggers `netifd.setup_failed('FT_KEY_CANT_BE_DERIVED')`.
+/// - `psk*` / `sae*` while `ieee80211r` is enabled: sync `ft_psk_generate_local` (`1` for PSK, `0` for SAE),
+///   matching `roaming.rs:324-336`.
+fn sync_11r_for_encryption(pkg: &mut UciPackage, sec_ref: &str, enc: &str) {
+    if matches!(enc, "none" | "owe") {
+        pkg.delete_option(sec_ref, "key");
+        pkg.delete_option(sec_ref, "ieee80211r");
+        for opt in FT_ONLY_OPTS {
+            pkg.delete_option(sec_ref, opt);
+        }
+    } else if super::mlo::is_uci_11r_enabled(pkg.get(sec_ref, "ieee80211r")) {
+        pkg.set(
+            sec_ref,
+            "ft_psk_generate_local",
+            if enc.starts_with("psk") { "1" } else { "0" },
+        );
+    }
+}
+
+fn is_valid_ssid_text(s: &str) -> bool {
+    !s.trim().is_empty()
+        && s.len() <= 32
+        && !s.bytes().any(|b| b < 0x20 || b == 0x7f)
+        && is_valid_uci_value(s)
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct PlannedSsidMutation {
+    pub(super) is_create: bool,
+    pub(super) sec_ref_planned: Option<String>,
+    pub(super) create_named: bool,
+    pub(super) device: Option<String>,
+    pub(super) band: String,
+    pub(super) ssid: Option<String>,
+    pub(super) encryption: Option<String>,
+    pub(super) eff_enc: String,
+    pub(super) key: Option<String>,
+    pub(super) network: Option<String>,
+    pub(super) hidden: Option<bool>,
+    pub(super) isolate: Option<bool>,
+    pub(super) disabled: Option<bool>,
+}
+
+/// Offline pre-validation for `ssid_patch` when no `/etc/config/wireless` sysroot exists
+/// (e.g. TSV-only unit tests). Enforces the exact same protected-MLD, encryption, SSID, and
+/// passphrase guards as `parse_and_validate_ssid_mutation_from_json`.
+pub(super) fn validate_ssid_patch_offline(
+    val: &zte_ota::json::JsonValue,
+) -> Result<(), (u16, &'static str, String)> {
+    if val.as_object().is_none() {
+        return Err((
+            400,
+            "VALIDATION_ERROR",
+            "ssid_patch 必须是 JSON 对象".to_string(),
+        ));
+    }
+    let sub_action = val
+        .get_str("action")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("save");
+    if !matches!(sub_action, "save" | "create") {
+        return Err((
+            400,
+            "VALIDATION_ERROR",
+            "ssid_patch.action 仅支持 save 或 create".to_string(),
+        ));
+    }
+    let non_empty_str = |k: &str| val.get_str(k).map(str::trim).filter(|s| !s.is_empty());
+    let name_opt = non_empty_str("uci_section")
+        .or_else(|| non_empty_str("section"))
+        .or_else(|| non_empty_str("name"));
+    let ssid_opt = val.get_str("ssid");
+    let enc_opt = val.get_str("encryption").map(str::trim).filter(|s| !s.is_empty());
+    let key_opt = val.get_str("key");
+    let req_mlo = val.get_bool("mlo").unwrap_or(false);
+    let ifname_opt = val.get_str("ifname").map(str::trim);
+    let mld_opt = val.get_str("mld").map(str::trim);
+
+    if matches!(name_opt, Some("zte_wifi7_mlo" | "zte-mld0" | "zte_mld0")) {
+        return Err((
+            409,
+            "PROTECTED_MLO_IFACE",
+            "受管或第三方 MLD 接口禁止通过 ssid_patch 修改，请通过 MLO 控制器操作".to_string(),
+        ));
+    }
+    let eff_enc = enc_opt.unwrap_or(if req_mlo { "sae" } else { "sae-mixed" });
+    if req_mlo && !matches!(eff_enc, "sae" | "sae-mixed" | "sae-compat" | "owe") {
+        return Err((
+            400,
+            "VALIDATION_ERROR",
+            "Wi-Fi 7 MLO 网络仅支持 sae-mixed (WPA2/WPA3 混合)、sae (WPA3-SAE)、sae-compat (兼容模式) 或 owe (OWE 增强开放)，不支持 WPA2-PSK 或开放模式"
+                .to_string(),
+        ));
+    }
+    if req_mlo
+        || ifname_opt == Some("zte-mld0")
+        || mld_opt.is_some_and(|s| !s.is_empty())
+    {
+        return Err((
+            409,
+            "PROTECTED_MLO_IFACE",
+            "通用热点 CRUD 禁止创建或变更为 MLD 拓扑，请通过 MLO 开关操作".to_string(),
+        ));
+    }
+    if let Some(dev_raw) = val.get_str("device") {
+        let dev_count = dev_raw
+            .split(|c: char| c == ',' || c.is_ascii_whitespace())
+            .filter(|s| !s.trim().is_empty())
+            .count();
+        if dev_count > 1 {
+            return Err((
+                409,
+                "PROTECTED_MLO_IFACE",
+                "通用热点 CRUD 禁止写入多射频 MLD 设备列表".to_string(),
+            ));
+        }
+    }
+    if sub_action == "create" {
+        let Some(s) = ssid_opt else {
+            return Err((
+                400,
+                "VALIDATION_ERROR",
+                "创建无线热点必须填写 1 至 32 字节的 SSID".to_string(),
+            ));
+        };
+        if !is_valid_ssid_text(s) {
+            return Err((
+                400,
+                "VALIDATION_ERROR",
+                "Wi-Fi 名称（SSID）长度须为 1 至 32 字节且不能包含控制字符".to_string(),
+            ));
+        }
+    } else if let Some(s) = ssid_opt {
+        if !is_valid_ssid_text(s) {
+            return Err((
+                400,
+                "VALIDATION_ERROR",
+                "Wi-Fi 名称（SSID）长度须为 1 至 32 字节且不能包含控制字符".to_string(),
+            ));
+        }
+    }
+    if let Some(enc) = enc_opt {
+        if !matches!(
+            enc,
+            "sae" | "sae-compat" | "sae-mixed" | "psk2" | "psk-mixed" | "psk2+ccmp" | "none" | "owe"
+        ) {
+            return Err((
+                400,
+                "VALIDATION_ERROR",
+                format!("不支持的 Wi-Fi 加密模式 '{enc}'"),
+            ));
+        }
+    }
+    let has_existing_key = val
+        .get_bool("has_existing_key")
+        .or_else(|| val.get_bool("has_key"))
+        .unwrap_or(sub_action != "create");
+    if !matches!(eff_enc, "none" | "owe") {
+        let provided_nonempty = key_opt.is_some_and(|k| !k.is_empty());
+        if !has_existing_key && !provided_nonempty {
+            return Err((
+                400,
+                "VALIDATION_ERROR",
+                "当前无线网络尚未设置密码，开启加密前请填写至少 8 位 Wi-Fi 密码".to_string(),
+            ));
+        }
+        if let Some(k) = key_opt {
+            if !k.is_empty() && (!(8..=63).contains(&k.len()) || !is_valid_uci_value(k)) {
+                return Err((
+                    400,
+                    "VALIDATION_ERROR",
+                    "Wi-Fi 密码长度须为 8 至 63 字节且不能包含控制字符".to_string(),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Strictly parse & validate a nested `ssid_patch` JSON object against `/etc/config/wireless`
+/// BEFORE any UCI mutation occurs (reused by atomic `POST /api/wireless/radios` `save_band`).
+pub(super) fn parse_and_validate_ssid_mutation_from_json(
+    val: &zte_ota::json::JsonValue,
+    w_uci: &[UciSection],
+    default_action: &str,
+    default_radio: Option<&str>,
+) -> Result<PlannedSsidMutation, (u16, &'static str, String)> {
+    if val.as_object().is_none() {
+        return Err((
+            400,
+            "VALIDATION_ERROR",
+            "ssid_patch 必须是 JSON 对象".to_string(),
+        ));
+    }
+    let sub_action = val
+        .get_str("action")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(default_action);
+    if !matches!(sub_action, "save" | "create") {
+        return Err((
+            400,
+            "VALIDATION_ERROR",
+            "ssid_patch.action 仅支持 save 或 create".to_string(),
+        ));
+    }
+    let non_empty_str = |k: &str| val.get_str(k).map(str::trim).filter(|s| !s.is_empty());
+    let name_opt = non_empty_str("uci_section")
+        .or_else(|| non_empty_str("section"))
+        .or_else(|| non_empty_str("name"));
+    let ssid_opt = val.get_str("ssid");
+    let enc_opt = val
+        .get_str("encryption")
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let key_opt = val.get_str("key");
+    let ifname_opt = val.get_str("ifname").map(str::trim);
+    let mld_opt = val.get_str("mld").map(str::trim);
+    let req_mlo = val.get_bool("mlo").unwrap_or(false);
+
+    if sub_action == "create"
+        && (ifname_opt == Some("zte-mld0") || mld_opt.is_some_and(|s| !s.is_empty()))
+    {
+        return Err((
+            409,
+            "PROTECTED_MLO_IFACE",
+            "通用热点 CRUD 禁止创建 MLD/zte-mld0 接口，请通过 MLO 开关操作".to_string(),
+        ));
+    }
+    if matches!(name_opt, Some("zte_wifi7_mlo" | "zte-mld0" | "zte_mld0")) {
+        return Err((
+            409,
+            "PROTECTED_MLO_IFACE",
+            "受管或第三方 MLD 接口为只读，禁止通过普通热点编辑器或 ssid_patch 修改".to_string(),
+        ));
+    }
+
+    let (existing_idx, sec_ref_planned, create_named) = if sub_action == "create" {
+        let custom = name_opt
+            .filter(|s| is_valid_uci_section(s))
+            .map(|s| s.to_string());
+        if let Some(sec_name) = custom {
+            if let Some(existing) = w_uci.iter().find(|s| s.name == sec_name) {
+                if is_managed_mlo_iface(existing) || section_is_mlo_iface(existing) {
+                    return Err((
+                        409,
+                        "PROTECTED_MLO_IFACE",
+                        format!("目标接口 '{sec_name}' 为受管或第三方 MLD 接口，禁止覆盖创建"),
+                    ));
+                }
+                return Err((
+                    409,
+                    "SECTION_EXISTS",
+                    format!("目标配置节 '{sec_name}' 已存在，请使用 save 修改或更换名称"),
+                ));
+            }
+            (None, Some(sec_name), true)
+        } else {
+            (None, None, false)
+        }
+    } else {
+        let (idx, uref) = resolve_wifi_iface_in_uci(w_uci, name_opt, ssid_opt)
+            .ok_or_else(|| (404, "SSID_NOT_FOUND", "target wifi-iface not found".to_string()))?;
+        (Some(idx), Some(uref), false)
+    };
+
+    let existing_sec = existing_idx.map(|idx| &w_uci[idx]);
+    if existing_sec.is_some_and(|s| is_managed_mlo_iface(s) || section_is_mlo_iface(s)) {
+        return Err((
+            409,
+            "PROTECTED_MLO_IFACE",
+            "受管或第三方 MLD 接口为只读，禁止通过普通热点编辑器修改".to_string(),
+        ));
+    }
+    let has_existing_key = existing_sec
+        .and_then(|s| s.opt("key"))
+        .is_some_and(|k| !k.is_empty());
+
+    let eff_enc = enc_opt
+        .or_else(|| existing_sec.and_then(|s| s.opt("encryption")))
+        .unwrap_or(if req_mlo { "sae" } else { "sae-mixed" });
+
+    if req_mlo && !matches!(eff_enc, "sae" | "sae-mixed" | "sae-compat" | "owe") {
+        return Err((
+            400,
+            "VALIDATION_ERROR",
+            "Wi-Fi 7 MLO 网络仅支持 sae-mixed (WPA2/WPA3 混合)、sae (WPA3-SAE)、sae-compat (兼容模式) 或 owe (OWE 增强开放)，不支持 WPA2-PSK 或开放模式"
+                .to_string(),
+        ));
+    }
+    if req_mlo || ifname_opt == Some("zte-mld0") || mld_opt.is_some_and(|s| !s.is_empty()) {
+        return Err((
+            409,
+            "PROTECTED_MLO_IFACE",
+            "通用热点 CRUD 禁止创建或变更为 MLD 拓扑，请通过 MLO 开关操作".to_string(),
+        ));
+    }
+
+    let mut device_out: Option<String> = None;
+    if let Some(dev_raw) = val.get_str("device") {
+        let toks: Vec<&str> = dev_raw
+            .split(|c: char| c == ',' || c.is_ascii_whitespace())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .collect();
+        if toks.len() > 1 {
+            return Err((
+                409,
+                "PROTECTED_MLO_IFACE",
+                "通用热点 CRUD 禁止写入多射频 MLD 设备列表".to_string(),
+            ));
+        }
+        if let Some(&d) = toks.first() {
+            if !is_valid_uci_section(d) {
+                return Err((
+                    400,
+                    "VALIDATION_ERROR",
+                    format!("无效的射频设备名 '{d}'"),
+                ));
+            }
+            if w_uci.iter().any(|s| s.stype == "wifi-device")
+                && !w_uci
+                    .iter()
+                    .any(|s| s.stype == "wifi-device" && s.name == d)
+            {
+                return Err((
+                    400,
+                    "INVALID_RADIO",
+                    format!("未找到 ssid_patch 指定的射频设备 '{d}'"),
+                ));
+            }
+            device_out = Some(d.to_string());
+        }
+    } else if sub_action == "create" {
+        if let Some(dr) = default_radio.filter(|s| is_valid_uci_section(s)) {
+            device_out = Some(dr.to_string());
+        }
+    }
+
+    if sub_action == "create" {
+        let Some(s) = ssid_opt else {
+            return Err((
+                400,
+                "VALIDATION_ERROR",
+                "创建无线热点必须填写 1 至 32 字节的 SSID".to_string(),
+            ));
+        };
+        if !is_valid_ssid_text(s) {
+            return Err((
+                400,
+                "VALIDATION_ERROR",
+                "Wi-Fi 名称（SSID）长度须为 1 至 32 字节且不能包含控制字符".to_string(),
+            ));
+        }
+    } else if let Some(s) = ssid_opt {
+        if !is_valid_ssid_text(s) {
+            return Err((
+                400,
+                "VALIDATION_ERROR",
+                "Wi-Fi 名称（SSID）长度须为 1 至 32 字节且不能包含控制字符".to_string(),
+            ));
+        }
+    }
+
+    if let Some(enc) = enc_opt {
+        if !matches!(
+            enc,
+            "sae" | "sae-compat" | "sae-mixed" | "psk2" | "psk-mixed" | "psk2+ccmp" | "none" | "owe"
+        ) {
+            return Err((
+                400,
+                "VALIDATION_ERROR",
+                format!("不支持的 Wi-Fi 加密模式 '{enc}'"),
+            ));
+        }
+    }
+
+    if !matches!(eff_enc, "none" | "owe") {
+        let provided_nonempty = key_opt.is_some_and(|k| !k.is_empty());
+        if !has_existing_key && !provided_nonempty {
+            return Err((
+                400,
+                "VALIDATION_ERROR",
+                "当前无线网络尚未设置密码，开启加密前请填写至少 8 位 Wi-Fi 密码".to_string(),
+            ));
+        }
+        if let Some(k) = key_opt {
+            if !k.is_empty() && (!(8..=63).contains(&k.len()) || !is_valid_uci_value(k)) {
+                return Err((
+                    400,
+                    "VALIDATION_ERROR",
+                    "Wi-Fi 密码长度须为 8 至 63 字节且不能包含控制字符".to_string(),
+                ));
+            }
+        }
+    }
+
+    let network = val
+        .get_str("network")
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && is_valid_uci_section(s))
+        .map(str::to_string);
+    let hidden = val.get_bool("hidden");
+    let isolate = val
+        .get_bool("isolate")
+        .or_else(|| val.get_bool("guest").filter(|&g| g));
+    let disabled = val
+        .get_bool("disabled")
+        .or_else(|| val.get_bool("enabled").map(|en| !en));
+
+    Ok(PlannedSsidMutation {
+        is_create: sub_action == "create",
+        sec_ref_planned,
+        create_named,
+        device: device_out,
+        band: val.get_str("band").unwrap_or("").to_string(),
+        ssid: ssid_opt.map(str::to_string),
+        encryption: enc_opt.map(str::to_string),
+        eff_enc: eff_enc.to_string(),
+        key: key_opt.map(str::to_string),
+        network,
+        hidden,
+        isolate,
+        disabled,
+    })
+}
+
+/// Apply a pre-validated [`PlannedSsidMutation`] onto an in-memory wireless [`UciPackage`].
+pub(super) fn apply_planned_ssid_mutation(pkg: &mut UciPackage, plan: &PlannedSsidMutation) {
+    let sec_ref = if plan.is_create {
+        if plan.create_named {
+            let name = plan.sec_ref_planned.clone().unwrap_or_default();
+            pkg.ensure_named_section("wifi-iface", &name);
+            name
+        } else {
+            let idx = pkg.add_unnamed_section("wifi-iface");
+            format!("@wifi-iface[{idx}]")
+        }
+    } else {
+        plan.sec_ref_planned.clone().unwrap_or_default()
+    };
+
+    if plan.is_create {
+        pkg.set(&sec_ref, "mode", "ap");
+    }
+    if let Some(ref d) = plan.device {
+        pkg.set(&sec_ref, "device", d);
+    } else if plan.is_create {
+        let default_radio = if plan.band == "2g" { "radio0" } else { "radio1" };
+        pkg.set(&sec_ref, "device", default_radio);
+    }
+
+    if let Some(ref ssid) = plan.ssid {
+        if !ssid.is_empty() && is_valid_uci_value(ssid) {
+            pkg.set(&sec_ref, "ssid", ssid);
+        }
+    }
+    if let Some(ref enc) = plan.encryption {
+        pkg.set(&sec_ref, "encryption", enc);
+        // ALWAYS delete gcmp256 & sae_ext_key across all modes to prevent stale RSNO2/GCMP-256.
+        pkg.delete_option(&sec_ref, "gcmp256");
+        pkg.delete_option(&sec_ref, "sae_ext_key");
+        match enc.as_str() {
+            "sae" | "owe" => {
+                pkg.set(&sec_ref, "ieee80211w", "2");
+            }
+            "sae-mixed" => {
+                pkg.set(&sec_ref, "ieee80211w", "1");
+            }
+            "sae-compat" => {
+                pkg.set(&sec_ref, "ieee80211w", "0");
+            }
+            _ => {
+                pkg.delete_option(&sec_ref, "ieee80211w");
+            }
+        }
+        sync_11r_for_encryption(pkg, &sec_ref, enc);
+    } else if plan.is_create {
+        pkg.set(&sec_ref, "encryption", "sae-mixed");
+        pkg.set(&sec_ref, "ieee80211w", "1");
+        pkg.delete_option(&sec_ref, "gcmp256");
+        pkg.delete_option(&sec_ref, "sae_ext_key");
+    }
+    if let Some(ref key) = plan.key {
+        if !key.is_empty()
+            && is_valid_uci_value(key)
+            && !matches!(plan.eff_enc.as_str(), "none" | "owe")
+        {
+            pkg.set(&sec_ref, "key", key);
+        }
+    }
+    if let Some(ref net) = plan.network {
+        pkg.set(&sec_ref, "network", net);
+    } else if plan.is_create {
+        pkg.set(&sec_ref, "network", "lan");
+    }
+    if let Some(hid) = plan.hidden {
+        pkg.set(&sec_ref, "hidden", if hid { "1" } else { "0" });
+    }
+    if let Some(iso) = plan.isolate {
+        pkg.set(&sec_ref, "isolate", if iso { "1" } else { "0" });
+    }
+    if let Some(dis) = plan.disabled {
+        pkg.set(&sec_ref, "disabled", if dis { "1" } else { "0" });
+    }
+}
+
 pub(super) fn apply_wireless_ssids_tx(
     body: &str,
     action: &str,
@@ -694,9 +1218,7 @@ pub(super) fn apply_wireless_ssids_tx(
                 pkg.delete_option(&sec_ref, "ieee80211w");
             }
         }
-        if enc == "none" || enc == "owe" {
-            pkg.delete_option(&sec_ref, "key");
-        }
+        sync_11r_for_encryption(&mut pkg, &sec_ref, enc);
     } else if action == "create" {
         pkg.set(&sec_ref, "encryption", "sae-mixed");
     }

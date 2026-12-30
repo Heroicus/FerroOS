@@ -33,6 +33,12 @@ def changed_paths():
     return sorted(paths)
 
 
+def host_tool(name):
+    return shutil.which(name) or next(
+        (str(p) for p in ROOT.glob(f'staging_dir/host*/bin/{name}')
+         if p.is_file() and os.access(p, os.X_OK)), None)
+
+
 def main():
     failed = []
     ran = 0
@@ -61,10 +67,7 @@ def main():
         run(*py, 'tests/' + path)
     # Parser/evaluator only: no remote runners, packets or live optical link.
     run(*py, 'tests/dataplane/verify_751_transport_matrix.py', '--self-test')
-    uci = shutil.which('uci')
-    if not uci:
-        uci = next((str(p) for p in ROOT.glob('staging_dir/host*/bin/uci')
-                    if p.is_file() and os.access(p, os.X_OK)), None)
+    uci = host_tool('uci')
     if uci:
         run(*py, 'tests/wifi7/mlo.py', '--uci', uci)
     else:
@@ -72,11 +75,14 @@ def main():
         # mlo.py normally chains this Rust-backed suite. It needs no host UCI.
         run(*py, 'tests/wifi7/defaults.py')
     run('node', '--test', 'tests/ferroos/test_ferro_web.mjs')
+    run('node', '--test', 'tests/ui/iptv-links.mjs')
     for path in ('home/test_zte_home.js', 'accel/test_home_apps.js', 'accel/pon_runtime.js',
                  'accel/test_view.js', 'pon/pages.cjs', 'pon/olt_ui.cjs',
-                 'ui/test_global_theme.js', 'ui/test_simplified_pages.cjs', 'wifi7/ui.js', 'wifi7/roam_ui.js'):
+                 'ui/test_global_theme.js', 'ui/test_simplified_pages.cjs', 'ui/luci-iptv-links.cjs',
+                 'wifi7/ui.js', 'wifi7/roam_ui.js'):
         run('node', 'tests/' + path)
     run('clang', '-std=c11', '-fsyntax-only', '-x', 'c', 'package/zte/zte-pon-tools/src/zte_pon_shm.h')
+    ucode = host_tool('ucode')
     for rel in changed_paths():
         p = ROOT / rel
         if p.is_symlink() or not p.is_file():
@@ -84,7 +90,14 @@ def main():
         with p.open('rb') as f:
             first = f.readline(256)
         path = rel.as_posix()
-        if re.search(br'^#!.*\bbash\b', first):
+        if re.search(br'^#!.*\bucode\b', first):
+            if not ucode:
+                print(f'SKIP {rel}: no offline host ucode')
+                continue
+            # Syntax only: imports live on the target, not on the build host.
+            imports = re.findall(r"""\bfrom\s+['"]([\w./-]+)['"]""", p.read_text())
+            run(ucode, '-c' + ','.join('dynlink=' + m for m in imports), '-o', os.devnull, rel)
+        elif re.search(br'^#!.*\bbash\b', first):
             run('bash', '-n', rel)
         elif (re.search(br'^#!.*\bsh\b', first) or p.suffix in ('.sh', '.init')
               or any(s in path for s in ('/lib/upgrade/', '/lib/preinit/', '/etc/hotplug.d/',

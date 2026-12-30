@@ -14,7 +14,12 @@ export function renderPortVisualSvg(rawName, up, speedMbps, extra = {}) {
   const live = enabled(up);
   const running = enabled(extra.running);
   const present = enabled(extra.present);
-  const fast = Number(speedMbps || 0) >= 2500 || kind === 'rj45_25g' || /^lan\s*1\b|2[.p]5g|2500|10g/i.test(name);
+  const maxMbps = Number(extra.maxMbps || 0);
+  const capStr = String(extra.cap || '');
+  const fast = Number(speedMbps || 0) >= 2500
+    || maxMbps >= 2500
+    || kind === 'rj45_25g'
+    || /2[.p]5g|2500|10g/i.test(capStr || name);
 
   let key = fast ? 'port-rj45-25g' : 'port-rj45-1g';
   const style = {};

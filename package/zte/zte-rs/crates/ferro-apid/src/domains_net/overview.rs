@@ -19,7 +19,7 @@ pub fn handle_overview_connections(
     let limit = req
         .query_param("limit")
         .and_then(|v| v.parse::<usize>().ok())
-        .unwrap_or(200)
+        .unwrap_or(300)
         .clamp(1, 512);
     let ip_filter = req
         .query_param_decoded("ip")
@@ -97,6 +97,22 @@ mod tests {
     use super::*;
     use std::collections::BTreeMap;
     use std::fs;
+
+    #[test]
+    fn connections_sse_default_matches_initial_get_for_250_rows() {
+        let dir = super::super::shared::test_support::temp_dir("ov_sse");
+        fs::create_dir_all(dir.join("proc/net")).unwrap();
+        let row = "ipv4 2 udp 17 30 src=192.168.1.2 dst=1.1.1.1 sport=2000 dport=53 packets=1 bytes=80 src=1.1.1.1 dst=192.168.1.2 sport=53 dport=2000 packets=1 bytes=80\n";
+        fs::write(dir.join("proc/net/nf_conntrack"), row.repeat(250)).unwrap();
+        for query in ["limit=300", ""] {
+            let mut req = super::super::shared::test_support::make_req("");
+            req.query = query.into();
+            let resp = handle_overview_connections(&req, Some(&dir), &BoardCapabilities::g100s_17n3());
+            let body = String::from_utf8(resp.body).unwrap();
+            assert!(body.contains(r#""total":250"#) && body.contains(r#""complete":true"#));
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn overview_connections_filters_ip_before_limit_and_handles_truncation() {

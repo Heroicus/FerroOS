@@ -290,7 +290,15 @@ impl OmciTransport for LinuxOmciTransport {
             match exchange_wire_with_deadline(onu_id, slice, self.cancel, |dl, cancel, buf| {
                 sock.recv_wire_deadline(buf, dl, cancel)
             }) {
-                Ok(payload) if tci.is_none() || payload.get(..2) == tci => return Ok(payload),
+                // Ignore outbound request echoes and unsolicited notifications (AK=0);
+                // only accept a real OMCI response (AK=1, bit 0x20) matching this TCI.
+                Ok(payload)
+                    if payload.len() >= 3
+                        && (payload[2] & 0x20) != 0
+                        && (tci.is_none() || payload.get(..2) == tci) =>
+                {
+                    return Ok(payload);
+                }
                 Ok(_) => {}
                 Err(OltError::Timeout(_)) if Instant::now() < deadline => rearm(),
                 Err(e) => return Err(e),

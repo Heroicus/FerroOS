@@ -58,7 +58,7 @@ function fttrData(p) {
 export function portDetail(p, ov) {
   const home = ov?.home || {}, npu = home.npu || {};
   const body = (fields, ...details) => h('div', { class: 'ov-jack-detail' },
-    h('div', { class: 'ov-jack-head' }, renderPortVisualSvg(p.name, p.up, p.speed, { present: p.present }), fields),
+    h('div', { class: 'ov-jack-head' }, renderPortVisualSvg(p.name, p.up, p.speed, { present: p.present, running: p.running, kind: p.kind, maxMbps: p.maxMbps, cap: p.cap }), fields),
     ...details);
   if (p.name === 'usb') {
     const usb = home.usb || {}, mounted = usb.mounted ?? p.mounted;

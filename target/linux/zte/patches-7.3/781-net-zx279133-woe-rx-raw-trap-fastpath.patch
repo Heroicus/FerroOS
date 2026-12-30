@@ -1,0 +1,269 @@
+From: FerroOS Kernel Team <dev@ferroos.local>
+Subject: [PATCH] net: zx279133: zero-SKB zero-page-alloc WOE RX raw trap fastpath
+
+Add an additive zero-SKB, zero-page-alloc IDM Q11 raw trap fastpath for
+MT7993 HW RRO 3.1 WOE RX (trap_type 0x62) while keeping the existing
+zte_wifi_register_rx_trap_cb() and ZTE_WOE_RX_RRO_V31_API ABI untouched:
+
+1. Export ZTE_WOE_RX_RAW_TRAP_API (zte_wifi_register_rx_trap_raw_cb /
+   zte_wifi_unregister_rx_trap_raw_cb) with optional per-poll flush_cb
+   and !CONFIG_ZTE_ZX279133_ETH inline stubs in include/linux/zte_woe.h.
+2. Store RCU-protected raw/flush callbacks alongside wifi_rx_trap_cb,
+   synchronizing RCU on unregister, and expose zx279133_wifi_rx_trap_raw_deliver()
+   and zx279133_wifi_rx_trap_raw_flush() preserving identical rx_rro_diag stats.
+3. In zx279133_idm_rx_process_queue(), intercept non-XSK non-reorder 0x62
+   traps before page_pool_dev_alloc_pages() / napi_build_skb(), sync only
+   len payload bytes, invoke raw_deliver(), sync back for device, and jump
+   to reuse_buffer; flush once per poll batch after IDM RX release/refill.
+
+Signed-off-by: FerroOS Kernel Team <dev@ferroos.local>
+---
+--- a/include/linux/zte_woe.h
++++ b/include/linux/zte_woe.h
+@@ -649,7 +649,35 @@
+ /* MLO Link-MAC (TA) -> SDT 0x6e alias pointing to same (vport, wcid, tid_addr) */
+ int zte_wltbl_sta_ta_alias_add(const u8 *ta_mac, const u8 *mld_mac);
+ void zte_wltbl_sta_ta_alias_del(const u8 *ta_mac);
++
++#define ZTE_WOE_RX_RAW_TRAP_API 1
++
++typedef void (*zte_wifi_rx_trap_raw_cb_t)(void *priv,
++					  const struct zte_wifi_rx_trap_info *info,
++					  const void *data, unsigned int len);
++typedef void (*zte_wifi_rx_trap_flush_cb_t)(void *priv,
++					    struct napi_struct *napi);
++
++#if IS_ENABLED(CONFIG_ZTE_ZX279133_ETH)
++int zte_wifi_register_rx_trap_raw_cb(zte_wifi_rx_trap_raw_cb_t cb,
++				     zte_wifi_rx_trap_flush_cb_t flush_cb,
++				     void *priv);
++void zte_wifi_unregister_rx_trap_raw_cb(zte_wifi_rx_trap_raw_cb_t cb);
++#else
++static inline int
++zte_wifi_register_rx_trap_raw_cb(zte_wifi_rx_trap_raw_cb_t cb,
++				 zte_wifi_rx_trap_flush_cb_t flush_cb,
++				 void *priv)
++{
++	return -EOPNOTSUPP;
++}
+ 
++static inline void
++zte_wifi_unregister_rx_trap_raw_cb(zte_wifi_rx_trap_raw_cb_t cb)
++{
++}
++#endif
++
+ /* Per-STA NPU HW stats for mac80211 sta_statistics (returns false if unavailable) */
+ bool zte_wifi_sta_get_hw_stats(const u8 *mac, u64 *rx_pkts, u64 *rx_bytes,
+ 			       u64 *tx_pkts, u64 *tx_bytes);
+--- a/drivers/net/ethernet/zte/zx279133.h
++++ b/drivers/net/ethernet/zte/zx279133.h
+@@ -1721,6 +1721,9 @@
+ 	atomic64_t wifi_zcam_retries;
+ 	zte_wifi_rx_trap_cb_t __rcu wifi_rx_trap_cb;
+ 	void *wifi_rx_trap_priv;
++	zte_wifi_rx_trap_raw_cb_t __rcu wifi_rx_trap_raw_cb;
++	zte_wifi_rx_trap_flush_cb_t __rcu wifi_rx_trap_flush_cb;
++	void *wifi_rx_trap_raw_priv;
+ 	spinlock_t wifi_rx_rls_lock[ZX279133_WIFI_MAX_RLS_RINGS];
+ 	zte_wifi_rx_recycle_cb_t wifi_rx_rls_cb[ZX279133_WIFI_MAX_RLS_RINGS];
+ 	void *wifi_rx_rls_priv[ZX279133_WIFI_MAX_RLS_RINGS];
+--- a/drivers/net/ethernet/zte/zx279133-wifi.h
++++ b/drivers/net/ethernet/zte/zx279133-wifi.h
+@@ -331,6 +331,12 @@
+ void zx279133_wifi_get_rx_rro_diag(u64 *rls_ok, u64 *np1_traps, u32 *last_info,
+ 				   u64 *reason_cnt, size_t max_reasons);
+ u64 zx279133_wifi_get_rls_zero_skips(void);
++bool zx279133_wifi_rx_trap_raw_deliver(struct zx279133_eth *eth,
++				       u32 word0, u32 word1,
++				       const void *data, unsigned int len,
++				       struct napi_struct *napi);
++void zx279133_wifi_rx_trap_raw_flush(struct zx279133_eth *eth,
++				     struct napi_struct *napi);
+ int zx279133_idm_wifi_xmit_ppu(struct zx279133_eth *eth, struct sk_buff *skb,
+ 			       u8 vport);
+ struct zx279133_wifi_sta_snap {
+--- a/drivers/net/ethernet/zte/zx279133-wifi.c
++++ b/drivers/net/ethernet/zte/zx279133-wifi.c
+@@ -1944,6 +1944,125 @@
+ }
+ EXPORT_SYMBOL_GPL(zte_wifi_unregister_rx_trap_cb);
+ 
++int zte_wifi_register_rx_trap_raw_cb(zte_wifi_rx_trap_raw_cb_t cb,
++				     zte_wifi_rx_trap_flush_cb_t flush_cb,
++				     void *priv)
++{
++	struct zx279133_eth *eth;
++
++	if (!cb)
++		return -EINVAL;
++	rcu_read_lock();
++	eth = rcu_dereference(zx279133_wifi_primary_eth);
++	if (!eth) {
++		rcu_read_unlock();
++		return -ENODEV;
++	}
++	WRITE_ONCE(eth->wifi_rx_trap_raw_priv, priv);
++	rcu_assign_pointer(eth->wifi_rx_trap_flush_cb, flush_cb);
++	rcu_assign_pointer(eth->wifi_rx_trap_raw_cb, cb);
++	rcu_read_unlock();
++	return 0;
++}
++EXPORT_SYMBOL_GPL(zte_wifi_register_rx_trap_raw_cb);
++
++void zte_wifi_unregister_rx_trap_raw_cb(zte_wifi_rx_trap_raw_cb_t cb)
++{
++	struct zx279133_eth *eth;
++	bool cleared = false;
++
++	rcu_read_lock();
++	eth = rcu_dereference(zx279133_wifi_primary_eth);
++	if (eth && (!cb || rcu_access_pointer(eth->wifi_rx_trap_raw_cb) == cb)) {
++		RCU_INIT_POINTER(eth->wifi_rx_trap_raw_cb, NULL);
++		RCU_INIT_POINTER(eth->wifi_rx_trap_flush_cb, NULL);
++		cleared = true;
++	}
++	rcu_read_unlock();
++	if (!cleared)
++		return;
++	synchronize_rcu();
++	rcu_read_lock();
++	eth = rcu_dereference(zx279133_wifi_primary_eth);
++	if (eth && !rcu_access_pointer(eth->wifi_rx_trap_raw_cb))
++		WRITE_ONCE(eth->wifi_rx_trap_raw_priv, NULL);
++	rcu_read_unlock();
++}
++EXPORT_SYMBOL_GPL(zte_wifi_unregister_rx_trap_raw_cb);
++
++bool zx279133_wifi_rx_trap_raw_deliver(struct zx279133_eth *eth,
++				       u32 word0, u32 word1,
++				       const void *data, unsigned int len,
++				       struct napi_struct *napi)
++{
++	u8 trap_type = word0 & 0xffU;
++	u8 trap_reason = (word0 >> 8) & 0xffU;
++	u8 source_port = (word1 >> 16) & 0x3fU;
++	zte_wifi_rx_trap_raw_cb_t raw_cb;
++	void *raw_priv;
++
++	if (unlikely(!eth || !data ||
++		     trap_type != ZX279133_PPU_TRAP_WIFI_RX_ERR ||
++		     (word1 & BIT(29))))
++		return false;
++
++	rcu_read_lock();
++	raw_cb = rcu_dereference(eth->wifi_rx_trap_raw_cb);
++	raw_priv = READ_ONCE(eth->wifi_rx_trap_raw_priv);
++	if (unlikely(!raw_cb || !raw_priv)) {
++		rcu_read_unlock();
++		return false;
++	}
++
++	if (len < ETH_HLEN)
++		atomic64_inc(&eth->wifi_short_rx_packets);
++	atomic64_inc(&eth->wifi_trap62_rx_packets);
++	if (source_port == 49U)
++		atomic64_inc(&eth->wifi_trap62_p49_packets);
++	else if (source_port == 51U)
++		atomic64_inc(&eth->wifi_trap62_p51_packets);
++	if (trap_reason == 0x14U)
++		atomic64_inc(&eth->wifi_trap62_r14_packets);
++	if (trap_reason < ARRAY_SIZE(eth->wifi_trap62_reason_cnt))
++		atomic64_inc(&eth->wifi_trap62_reason_cnt[trap_reason]);
++	WRITE_ONCE(eth->wifi_trap62_last_info,
++		   ((u32)source_port << 16) |
++		   ((u32)trap_reason << 8) |
++		   trap_type);
++
++	{
++		struct zte_wifi_rx_trap_info tinfo = {
++			.trap_type = trap_type,
++			.trap_reason = trap_reason,
++			.source_port = source_port,
++			.reorder_flag = 0,
++			.low_power_flag = 0,
++			.napi = napi,
++		};
++
++		raw_cb(raw_priv, &tinfo, data, len);
++	}
++	rcu_read_unlock();
++	return true;
++}
++
++void zx279133_wifi_rx_trap_raw_flush(struct zx279133_eth *eth,
++				     struct napi_struct *napi)
++{
++	zte_wifi_rx_trap_flush_cb_t flush_cb;
++	void *raw_priv;
++
++	if (unlikely(!eth))
++		return;
++
++	rcu_read_lock();
++	flush_cb = rcu_dereference(eth->wifi_rx_trap_flush_cb);
++	raw_priv = READ_ONCE(eth->wifi_rx_trap_raw_priv);
++	if (likely(flush_cb && raw_priv))
++		flush_cb(raw_priv, napi);
++	rcu_read_unlock();
++}
++
+ int zte_wifi_register_rx_recycle_cb(u32 woe_id, zte_wifi_rx_recycle_cb_t cb,
+ 				    void *priv)
+ {
+--- a/drivers/net/ethernet/zte/zx279133-idm.c
++++ b/drivers/net/ethernet/zte/zx279133-idm.c
+@@ -1473,6 +1473,7 @@
+ 	struct page_pool *pool = secondary ? eth->lan_rx_page_pool : eth->rx_page_pool;
+ 	struct net_device *ndev = eth->ndev;
+ 	void __iomem *idm = eth->base + ZX279133_IDM_BASE;
++	bool wifi_trap_pending = false;
+ 	u16 refill = 0;
+ 	u16 rx_work = 0;
+ 
+@@ -1634,6 +1635,35 @@
+ 				goto reuse_buffer;
+ 			}
+ 		}
++		if (unlikely(!buffer.xsk && !usb_frame && !eth->woe_ext_desc_32b &&
++			     rcu_access_pointer(eth->wifi_rx_trap_raw_cb) &&
++			     (READ_ONCE(eth->wifi_woe_hw_active) ||
++			      READ_ONCE(eth->wifi_woe_ppu_armed) ||
++			      READ_ONCE(eth->ppu_wifi_d16c_active)))) {
++			u32 meta0_raw = le32_to_cpu(READ_ONCE(desc->metadata[0]));
++			u32 meta3_raw = le32_to_cpu(READ_ONCE(desc->metadata[3]));
++
++			if ((meta0_raw & 0xffU) == ZX279133_PPU_TRAP_WIFI_RX_ERR &&
++			    !(word1 & BIT(29)) &&
++			    (meta3_raw & ZX279133_PPU_META3_WIFI_MASK) !=
++			    ZX279133_PPU_META3_WIFI_MAGIC) {
++				if (queue >= ZX279133_IDM_WIFI_RX_QUEUE_BASE)
++					atomic64_inc(&eth->wifi_q16_23_rx_packets);
++				page_pool_dma_sync_for_cpu(
++					zx279133_rx_page_pool(page),
++					page, 0, len);
++				data = page_address(page) +
++				       ZX279133_IDM_RX_PAYLOAD_OFFSET;
++				if (zx279133_wifi_rx_trap_raw_deliver(
++					    eth, meta0_raw, word1, data, len,
++					    napi)) {
++					wifi_trap_pending = true;
++					zx279133_idm_rx_sync_for_device(
++						eth, page, len);
++					goto reuse_buffer;
++				}
++			}
++		}
+ 		/*
+ 		 * A LAN port switched to WAN-type hands its frames for the CPU
+ 		 * to the WAN queues, whole, with its transport VID in word 1.
+@@ -2385,6 +2415,9 @@
+ 			      zx279133_idm_rx_flush_refill(eth));
+ 	}
+ 
++	if (wifi_trap_pending)
++		zx279133_wifi_rx_trap_raw_flush(eth, napi);
++
+ 	return rx_work;
+ }
+ 

@@ -101,6 +101,8 @@ const WORKER_STACK_BYTES: usize = 128 * 1024;
 const SHORT_TASK_STACK_BYTES: usize = 64 * 1024;
 const OVERVIEW_SSE_INTERVAL_MS: u64 = 3_000;
 const CLIENTS_SSE_INTERVAL_MS: u64 = 4_000;
+const UNATTENDED_BLACKBOX_IDLE_MULTIPLIER: u64 = 5;
+const UNATTENDED_BLACKBOX_IDLE_MIN_ACTIVE_MS: u64 = 1_000;
 const MAX_STATIC_FILE_BYTES: u64 = 16 * 1024 * 1024;
 
 /// Build the canonical `/api/overview` JSON payload shared identically by REST
@@ -406,18 +408,48 @@ fn inject_board_into_json_obj(raw_json: String, board: &BoardCapabilities) -> St
     }
 }
 
+#[derive(Default)]
+struct SamplerSignal {
+    stopped: bool,
+    wake_seq: u64,
+}
+
 struct SharedState {
     cfg: ApidConfig,
     tx_state_dir: PathBuf,
     auth: AuthEngine,
+    ubus_sessions: crate::ubus_rpc::UbusSessionStore,
     sse: Arc<SseBus>,
     snapshots: SharedSnapshotCache,
     blackbox: Mutex<BlackboxEngine>,
     hw_slots: Mutex<HwRateSlotManager>,
     stop: AtomicBool,
-    stop_signal: (Mutex<bool>, Condvar),
+    stop_signal: (Mutex<SamplerSignal>, Condvar),
     active_conns: AtomicUsize,
     dev_id_running: AtomicBool,
+}
+
+fn wake_blackbox_loop(shared: &SharedState) {
+    let (lock, cvar) = &shared.stop_signal;
+    let mut sig = lock.lock().unwrap();
+    sig.wake_seq = sig.wake_seq.wrapping_add(1);
+    cvar.notify_all();
+}
+
+fn blackbox_loop_sleep(
+    base_interval_ms: u64,
+    active_viewers: usize,
+    freeze_active: bool,
+    is_live: bool,
+) -> Duration {
+    let active_ms = base_interval_ms.max(10);
+    if active_viewers > 0 || freeze_active {
+        Duration::from_millis(active_ms)
+    } else if is_live || active_ms >= UNATTENDED_BLACKBOX_IDLE_MIN_ACTIVE_MS {
+        Duration::from_millis(active_ms.saturating_mul(UNATTENDED_BLACKBOX_IDLE_MULTIPLIER))
+    } else {
+        Duration::from_millis(active_ms)
+    }
 }
 
 /// Running handle for a bound `ApidServer`.
@@ -507,11 +539,11 @@ impl ApidHandle {
         remove_file_if_same_inode(&self.ready_marker_path, self.ready_marker_identity);
         // Wake event-driven Multi-WAN RTNETLINK/prober watcher immediately
         crate::mwan_isp::wake_mwan_watcher();
-        // Wake Condvar-paced 1 Hz blackbox loop immediately (zero polling delay)
+        // Wake Condvar-paced blackbox loop immediately (zero polling delay)
         {
             let (lock, cvar) = &self.shared.stop_signal;
-            let mut stopped = lock.lock().unwrap();
-            *stopped = true;
+            let mut sig = lock.lock().unwrap();
+            sig.stopped = true;
             cvar.notify_all();
         }
         self.shared.sse.shutdown_all();
@@ -642,12 +674,13 @@ impl ApidServer {
             cfg: cfg.clone(),
             tx_state_dir: tx_state_dir.clone(),
             auth,
+            ubus_sessions: crate::ubus_rpc::UbusSessionStore::new(),
             sse,
             snapshots,
             blackbox: Mutex::new(BlackboxEngine::new()),
             hw_slots: Mutex::new(hw_slots),
             stop: AtomicBool::new(false),
-            stop_signal: (Mutex::new(false), Condvar::new()),
+            stop_signal: (Mutex::new(SamplerSignal::default()), Condvar::new()),
             active_conns: AtomicUsize::new(0),
             dev_id_running: AtomicBool::new(false),
         });
@@ -743,13 +776,17 @@ impl Drop for ResetAtomicBoolOnDrop<'_> {
     }
 }
 
-fn maybe_spawn_ephemeral_device_discovery(shared: &Arc<SharedState>, live_ticks: u64) {
-    let init_delay = crate::device_id::DEVICE_DISCOVERY_INITIAL_DELAY_SECS;
+fn maybe_spawn_ephemeral_device_discovery(
+    shared: &Arc<SharedState>,
+    elapsed_sec: u64,
+    next_due_sec: &mut u64,
+) {
     let period = crate::device_id::DEVICE_DISCOVERY_INTERVAL_SECS.max(1);
-    let due = live_ticks == init_delay
-        || (live_ticks > init_delay && (live_ticks - init_delay) % period == 0);
-    if !due || shared.stop.load(Ordering::Acquire) {
+    if elapsed_sec < *next_due_sec || shared.stop.load(Ordering::Acquire) {
         return;
+    }
+    while *next_due_sec <= elapsed_sec {
+        *next_due_sec = next_due_sec.saturating_add(period);
     }
     if shared
         .dev_id_running
@@ -782,7 +819,6 @@ fn run_unattended_blackbox_loop(shared: Arc<SharedState>) {
     let mut telemetry = zwrt_flight::telemetry::LiveSampler::new(
         shared.cfg.sysroot.as_deref().unwrap_or_else(|| std::path::Path::new("/")),
     );
-    let interval = Duration::from_millis(shared.cfg.blackbox_interval_ms.max(10));
     let board_caps = BoardCapabilities::detect(shared.cfg.sysroot.as_deref());
     let cap_rev_u16 = board_caps.capability_rev_u16();
     let cap_rev_str = board_caps.capability_rev_str();
@@ -791,22 +827,27 @@ fn run_unattended_blackbox_loop(shared: Arc<SharedState>) {
     if shared.cfg.sysroot.is_none() {
         crate::mwan_isp::restore_on_boot(None);
         crate::ikuai_ctrl::restore_on_boot(None);
+        crate::behavior_filter::restore_on_boot(None);
         crate::gateway_opt::restore_on_boot(None);
         crate::app_store::restore_on_boot(None);
+        crate::sec_guard::restore_on_boot(None);
+        crate::oem_ops::restore_iface_limits_on_boot(None);
     }
 
     let (lock, cvar) = &shared.stop_signal;
     let mut last_tx_sig: Option<(String, String)> = None;
-    let mut live_ticks: u64 = 0;
-    let mut stopped = lock.lock().unwrap();
-    while !*stopped && !shared.stop.load(Ordering::Acquire) {
-        drop(stopped);
+    let loop_start_ms = monotonic_ms();
+    let mut next_discovery_sec = crate::device_id::DEVICE_DISCOVERY_INITIAL_DELAY_SECS;
+    let mut sig = lock.lock().unwrap();
+    while !sig.stopped && !shared.stop.load(Ordering::Acquire) {
+        let loop_wake_seq = sig.wake_seq;
+        drop(sig);
 
         let active_viewers = shared.sse.active_clients();
         let sysroot = shared.snapshots.sysroot();
         if sysroot.is_none() {
-            live_ticks = live_ticks.saturating_add(1);
-            maybe_spawn_ephemeral_device_discovery(&shared, live_ticks);
+            let elapsed_sec = monotonic_ms().saturating_sub(loop_start_ms) / 1000;
+            maybe_spawn_ephemeral_device_discovery(&shared, elapsed_sec, &mut next_discovery_sec);
         }
         crate::live_hw::sample_wan_throughput_tick(sysroot);
         crate::traffic_stats::sample_tick(sysroot);
@@ -941,12 +982,21 @@ fn run_unattended_blackbox_loop(shared: Arc<SharedState>) {
             }
         }
 
-        stopped = lock.lock().unwrap();
-        if *stopped || shared.stop.load(Ordering::Acquire) {
+        sig = lock.lock().unwrap();
+        if sig.stopped || shared.stop.load(Ordering::Acquire) {
             break;
         }
-        let (guard, _) = cvar.wait_timeout(stopped, interval).unwrap();
-        stopped = guard;
+        if sig.wake_seq != loop_wake_seq {
+            continue;
+        }
+        let sleep_dur = blackbox_loop_sleep(
+            shared.cfg.blackbox_interval_ms,
+            active_viewers,
+            freeze_active,
+            sysroot.is_none(),
+        );
+        let (guard, _) = cvar.wait_timeout(sig, sleep_dur).unwrap();
+        sig = guard;
     }
 }
 
@@ -1036,7 +1086,7 @@ fn sample_topic_payload(
             board,
         )),
         TOPIC_CONNECTIONS => {
-            let req = synthetic_get_req("/api/overview/connections", "limit=200");
+            let req = synthetic_get_req("/api/overview/connections", "");
             response_ok_json(handle_overview_connections(&req, sysroot, board))
         }
         TOPIC_PON => response_ok_json(handle_wan_pon_get(sysroot, &shared.tx_state_dir, board)),
@@ -1575,7 +1625,7 @@ fn backoff_on_transient_accept_err(shared: &Arc<SharedState>) -> bool {
     }
     let (lock, cvar) = &shared.stop_signal;
     let guard = lock.lock().unwrap();
-    if *guard {
+    if guard.stopped {
         return true;
     }
     let _ = cvar.wait_timeout(guard, Duration::from_millis(50));
@@ -2038,10 +2088,11 @@ fn handle_connection(mut stream: ConnStream, shared: &Arc<SharedState>) {
     let trusted_proxy_peer = stream.is_trusted_proxy_peer();
     let direct_peer_ip = stream.peer_ip_string();
     let trusted_forwarded_ip = if trusted_proxy_peer && !stream.is_direct_tcp() {
-        req.header("x-real-ip")
-            .or_else(|| req.header("x-forwarded-for").and_then(|v| v.split(',').next()))
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
+        // Authoritative proxy peer IP comes from the rightmost non-empty `X-Forwarded-For`
+        // entry emitted by `uhttpd` (never client-spoofable `X-Real-IP`).
+        req.header("x-forwarded-for")
+            .and_then(|v| v.rsplit(',').map(str::trim).find(|s| !s.is_empty()))
+            .map(str::to_string)
     } else {
         None
     };
@@ -2136,6 +2187,25 @@ fn handle_connection(mut stream: ConnStream, shared: &Arc<SharedState>) {
         let _ = stream.set_write_timeout(Some(Duration::from_secs(60)));
     }
 
+    // Native OpenWrt `/ubus` JSON-RPC 2.0 compatibility endpoint (LAN-only, AuthEngine-backed)
+    if req.path == "/ubus" || req.path == "/ubus/" {
+        let resp = crate::ubus_rpc::handle_ubus_http_request(
+            &req,
+            shared.snapshots.sysroot(),
+            &shared.auth,
+            &shared.ubus_sessions,
+            client_peer_ip.as_deref(),
+            trusted_forwarded_host.as_deref(),
+            trusted_proxy_peer,
+        );
+        let _ = if req.method == "HEAD" {
+            resp.write_head_to(&mut stream)
+        } else {
+            resp.write_to(&mut stream)
+        };
+        return;
+    }
+
     // Non-API requests serve hardened `/www/ferro/` static assets (enabling native HTTP :80)
     if !req.path.starts_with("/api/") && req.path != "/api" {
         let resp = serve_static_www(&req, &shared.cfg.www_root, &req_id);
@@ -2209,7 +2279,10 @@ fn handle_sse_stream(
         .sse
         .subscribe_with_topics(session_id, last_event_id, topics_mask)
     {
-        Ok(s) => s,
+        Ok(s) => {
+            wake_blackbox_loop(shared);
+            s
+        }
         Err(_) => {
             let _ = HttpResponse::error_json_reason(
                 503,
@@ -2569,6 +2642,7 @@ fn dispatch_rest(
             session_opt.as_ref().map(|s| s.session_id.as_str()),
         ) {
             Ok(revoked_ids) => {
+                shared.ubus_sessions.invalidate_all();
                 let mut disconnected_sse = 0usize;
                 for sid in &revoked_ids {
                     disconnected_sse += shared.sse.disconnect_session(sid);
@@ -2737,6 +2811,7 @@ fn dispatch_rest(
         | ("POST", "/api/flight/plan") => {
             // Only expose a controlled reason, never caller-supplied addresses or notes.
             let meta = shared.blackbox.lock().unwrap().trigger_freeze("manual_freeze", 60);
+            wake_blackbox_loop(shared);
             let mut w = JsonWriter::with_capacity(256);
             w.begin_obj();
             w.kv_str("board_id", &board.board_id);
@@ -2862,6 +2937,10 @@ fn dispatch_rest(
                 req_id,
             )
         }
+        ("GET", "/api/wan/port-vlan") => crate::port_vlan::handle_port_vlan_get(sysroot, &board),
+        ("POST", "/api/wan/port-vlan") => {
+            crate::port_vlan::handle_port_vlan_post(req, sysroot, &board, req_id)
+        }
         ("GET", "/api/wan/ipv6") => handle_wan_ipv6(sysroot, &board),
         ("GET", "/api/wan/iptv") => handle_wan_iptv_get(sysroot, &shared.tx_state_dir, &board),
         ("POST", "/api/wan/iptv") => {
@@ -2874,6 +2953,18 @@ fn dispatch_rest(
         ("POST", "/api/wan/mwan-policy") => {
             crate::mwan_isp::handle_mwan_policy_post(req, sysroot, &board, req_id)
         }
+        ("GET", "/api/wan/pon-alarms") => {
+            crate::oem_power_pon::handle_wan_pon_alarms_get(sysroot, &board)
+        }
+        ("POST", "/api/wan/pon-alarms") => {
+            crate::oem_power_pon::handle_wan_pon_alarms_post(req, sysroot, &board, req_id)
+        }
+        ("GET", "/api/wan/uplink-wizard") => {
+            crate::oem_power_pon::handle_wan_uplink_wizard_get(sysroot, &board)
+        }
+        ("POST", "/api/wan/uplink-wizard") => {
+            crate::oem_power_pon::handle_wan_uplink_wizard_post(req, sysroot, &board, req_id)
+        }
 
         // --- M3 Clients ---
         ("GET", "/api/clients") | ("GET", "/api/clients/list") => {
@@ -2883,6 +2974,12 @@ fn dispatch_rest(
         ("GET", "/api/clients/groups") => handle_clients_groups(sysroot, &board),
         ("POST", "/api/clients/groups") => {
             handle_clients_groups_post(req, sysroot, &board, req_id)
+        }
+        ("GET", "/api/clients/behavior-filter") => {
+            crate::behavior_filter::handle_behavior_filter_get(sysroot, &board)
+        }
+        ("POST", "/api/clients/behavior-filter") => {
+            crate::behavior_filter::handle_behavior_filter_post(req, sysroot, &board, req_id)
         }
 
         // --- M4 Traffic (32-Slot HW Rate Limits, QoS, Apps Override, Lowlat, Routing) ---
@@ -2933,6 +3030,12 @@ fn dispatch_rest(
         ("POST", "/api/traffic/ikuai") => {
             crate::ikuai_ctrl::handle_ikuai_post(req, sysroot, &board, req_id)
         }
+        ("GET", "/api/traffic/iface-limits") => {
+            crate::oem_ops::handle_traffic_iface_limits_get(sysroot, &board)
+        }
+        ("POST", "/api/traffic/iface-limits") => {
+            crate::oem_ops::handle_traffic_iface_limits_post(req, sysroot, &board, req_id)
+        }
 
         // --- M5 Wireless & FTTR ---
         ("GET", "/api/wireless/radios") | ("GET", "/api/wireless/wifi7") => {
@@ -2976,11 +3079,29 @@ fn dispatch_rest(
                 req_id,
             )
         }
+        ("GET", "/api/wireless/smart-tuning") => {
+            crate::wifi_smart::handle_wireless_smart_tuning_get(sysroot, &board)
+        }
+        ("POST", "/api/wireless/smart-tuning") => {
+            crate::wifi_smart::handle_wireless_smart_tuning_post(
+                req,
+                sysroot,
+                &shared.tx_state_dir,
+                &board,
+                req_id,
+            )
+        }
         ("GET", "/api/wireless/spectrum") => handle_wireless_spectrum(sysroot, &board),
         ("GET", "/api/wireless/fttr") => handle_fttr_status(sysroot, &board),
         ("POST", "/api/wireless/fttr/laser") => handle_fttr_laser_req(req, sysroot, &board, req_id),
         ("POST", "/api/wireless/fttr/onu") => handle_fttr_onu_action(req, sysroot, &board, req_id),
         ("GET", "/api/wireless/fttr/mib") => handle_fttr_mib_get(req, sysroot, &board, req_id),
+        ("GET", "/api/wireless/fttr/oem") => {
+            crate::fttr_oem::handle_fttr_oem_status_get(req, sysroot, &board, req_id)
+        }
+        ("POST", "/api/wireless/fttr/batch") => {
+            crate::fttr_oem::handle_fttr_batch_post(req, sysroot, &board, req_id)
+        }
 
         // --- M6 Security & VPN ---
         ("GET", "/api/security/firewall") => {
@@ -3010,6 +3131,12 @@ fn dispatch_rest(
             let (_, gen, _) = read_tx_health(sysroot);
             handle_security_nftables(sysroot, gen, &board)
         }
+        ("GET", "/api/security/lan-guard") => {
+            crate::sec_guard::handle_security_lan_guard_get(sysroot, &board)
+        }
+        ("POST", "/api/security/lan-guard") => {
+            crate::sec_guard::handle_security_lan_guard_post(req, sysroot, &board, req_id)
+        }
         ("GET", "/api/security/ipsec") | ("GET", "/api/security/vpn") => {
             handle_security_ipsec_get(sysroot, &shared.tx_state_dir, &board)
         }
@@ -3021,6 +3148,12 @@ fn dispatch_rest(
         }
         ("POST", "/api/security/ipsec-gw") => {
             crate::ipsec_gw::handle_security_ipsec_gw_post(req, sysroot, &board, req_id)
+        }
+        ("GET", "/api/security/npu-proxy") => {
+            crate::npu_proxy::handle_security_npu_proxy_get(sysroot, &board)
+        }
+        ("POST", "/api/security/npu-proxy") => {
+            crate::npu_proxy::handle_security_npu_proxy_post(req, sysroot, &board, req_id)
         }
         ("POST", "/api/security/vpn/pd0-reclaim") => {
             handle_security_pd0_reclaim(&shared.tx_state_dir, &board, req_id)
@@ -3137,6 +3270,18 @@ fn dispatch_rest(
         | ("POST", "/api/services/wol") => {
             handle_services_tools_run(req, &shared.tx_state_dir, &board, req_id)
         }
+        ("GET", "/api/services/port-mirror") => {
+            crate::port_mirror_speed::handle_port_mirror_get(sysroot, &board)
+        }
+        ("POST", "/api/services/port-mirror") => {
+            crate::port_mirror_speed::handle_port_mirror_post(req, sysroot, &board, req_id)
+        }
+        ("GET", "/api/services/speedtest") => {
+            crate::port_mirror_speed::handle_speedtest_get(sysroot, &board)
+        }
+        ("POST", "/api/services/speedtest") => {
+            crate::port_mirror_speed::handle_speedtest_post(req, sysroot, &board, req_id)
+        }
         ("GET", "/api/services/files") => handle_services_files(sysroot, &board),
 
         // --- M8 Ferro Lab (Statistical Non-AI Experiments & HW Diagnostics) ---
@@ -3179,6 +3324,24 @@ fn dispatch_rest(
         ("GET", "/api/system/cron") => handle_system_cron_get(sysroot, &board),
         ("POST", "/api/system/cron") => {
             handle_system_cron_post(req, sysroot, &board, req_id)
+        }
+        ("GET", "/api/system/scheduled-reboot") => {
+            crate::oem_ops::handle_system_scheduled_reboot_get(sysroot, &board)
+        }
+        ("POST", "/api/system/scheduled-reboot") => {
+            crate::oem_ops::handle_system_scheduled_reboot_post(req, sysroot, &board, req_id)
+        }
+        ("GET", "/api/system/web-port") => {
+            crate::oem_ops::handle_system_web_port_get(sysroot, &board)
+        }
+        ("POST", "/api/system/web-port") => {
+            crate::oem_ops::handle_system_web_port_post(req, sysroot, &board, req_id)
+        }
+        ("GET", "/api/system/power-save") => {
+            crate::oem_power_pon::handle_system_power_save_get(sysroot, &board)
+        }
+        ("POST", "/api/system/power-save") => {
+            crate::oem_power_pon::handle_system_power_save_post(req, sysroot, &board, req_id)
         }
         ("GET", "/api/system/processes") => handle_system_processes(sysroot, &board),
         ("POST", "/api/system/processes") => {
@@ -3240,6 +3403,93 @@ fn dispatch_rest(
 mod tests {
     use super::*;
     use std::io::{BufRead, BufReader};
+
+    #[test]
+    fn unattended_blackbox_paces_5s_idle_and_wakes_immediately_on_freeze() {
+        assert_eq!(blackbox_loop_sleep(1000, 0, false, true), Duration::from_millis(5000));
+        assert_eq!(blackbox_loop_sleep(1000, 1, false, true), Duration::from_millis(1000));
+        assert_eq!(blackbox_loop_sleep(1000, 0, true, true), Duration::from_millis(1000));
+        assert_eq!(blackbox_loop_sleep(1000, 0, false, false), Duration::from_millis(5000));
+
+        let dir = std::env::temp_dir().join(format!(
+            "ferro_apid_bb_idle_wake_{}_{}",
+            std::process::id(),
+            monotonic_ms()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let sys = dir.join("sys");
+        fs::create_dir_all(sys.join("proc/device-tree")).unwrap();
+        fs::create_dir_all(sys.join("proc/sys/kernel/random")).unwrap();
+        fs::write(sys.join("proc/device-tree/compatible"), b"zte,g100s-17n3\0").unwrap();
+        fs::write(sys.join("proc/sys/kernel/random/boot_id"), "boot-bb-idle\n").unwrap();
+
+        let sock = dir.join("apid.sock");
+        let cfg = ApidConfig {
+            socket_path: sock.clone(),
+            sysroot: Some(sys),
+            auth: AuthConfig::for_test_only("root", "IdleWake1!"),
+            blackbox_interval_ms: 1000,
+            ..ApidConfig::default()
+        };
+        let handle = ApidServer::start(cfg).expect("start server");
+
+        // Wait for initial tick (1 frame) then verify loop stays idle instead of ticking at 1 Hz.
+        let t0 = monotonic_ms();
+        while handle.blackbox_len() == 0 && monotonic_ms().saturating_sub(t0) < 500 {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(handle.blackbox_len(), 1);
+
+        // Login and trigger freeze while loop is in its 5000ms idle sleep -> wakes immediately!
+        let send = |raw_req: &str| -> String {
+            let mut s = UnixStream::connect(&sock).unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            s.write_all(raw_req.as_bytes()).unwrap();
+            let mut resp = String::new();
+            let _ = s.read_to_string(&mut resp);
+            resp
+        };
+        let login_body = r#"{"username":"root","password":"IdleWake1!"}"#;
+        let login_resp = send(&format!(
+            "POST /api/auth/login HTTP/1.1\r\nHost: 192.168.10.1\r\nOrigin: https://192.168.10.1\r\nX-Forwarded-Proto: https\r\nContent-Length: {}\r\n\r\n{}",
+            login_body.len(),
+            login_body
+        ));
+        let cookie = login_resp
+            .lines()
+            .find(|l| l.to_ascii_lowercase().starts_with("set-cookie:"))
+            .unwrap()
+            .split_once(':')
+            .unwrap()
+            .1
+            .trim()
+            .split(';')
+            .next()
+            .unwrap()
+            .trim()
+            .to_string();
+        let csrf = extract_json_string(&login_resp, "csrf_token").unwrap();
+
+        let before_freeze = handle.blackbox_len();
+        let freeze_started = monotonic_ms();
+        let fr = send(&format!(
+            "POST /api/blackbox/freeze HTTP/1.1\r\nHost: 192.168.10.1\r\nOrigin: https://192.168.10.1\r\nX-Forwarded-Proto: https\r\nCookie: {cookie}\r\nX-Ferro-CSRF: {csrf}\r\nContent-Length: 2\r\n\r\n{{}}"
+        ));
+        assert!(fr.starts_with("HTTP/1.1 200 OK"), "{fr}");
+
+        while handle.blackbox_len() <= before_freeze
+            && monotonic_ms().saturating_sub(freeze_started) < 600
+        {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            handle.blackbox_len() > before_freeze,
+            "freeze trigger must immediately wake blackbox loop from 5s idle sleep"
+        );
+
+        handle.stop();
+        let _ = fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn sse_dedup_hash_ignores_volatile_timestamps_and_detects_real_changes() {

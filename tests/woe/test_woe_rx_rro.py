@@ -5,7 +5,6 @@ Validates both structural invariants (patch 274, ABI alignment, EAPOL 0x888e
 blacklist, 64B cacheline headroom isolation, SER/rmmod ordering, control-plane
 closure) and compiled C runtime behavior of the real zte_woe.c / mcu.c code.
 """
-import os
 from pathlib import Path
 import re
 import subprocess
@@ -49,28 +48,10 @@ def extract_added_code(patch_text: str, filename: str) -> str:
     return "\n".join(lines) + "\n"
 
 
-def apply_all_mt76_patches(archive: Path, work: Path) -> None:
-    subprocess.run(
-        ["tar", "--zstd", "-xf", str(archive), "--strip-components=1", "-C", str(work)],
-        check=True,
-    )
-    for patch_dir in (MT76 / "patches", WOE_DIR / "patches"):
-        for patch in sorted(patch_dir.glob("*.patch")):
-            res = subprocess.run(
-                ["patch", "-p1", "-f", "-F", "0", "-i", str(patch)],
-                cwd=work,
-                text=True,
-                capture_output=True,
-            )
-            if res.returncode != 0:
-                raise AssertionError(
-                    f"Patch {patch.name} failed with --fuzz=0:\n{res.stdout}\n{res.stderr}"
-                )
-            if "with fuzz" in res.stdout or "offset" in res.stdout:
-                raise AssertionError(
-                    f"Patch {patch.name} applied with fuzz/offset:\n{res.stdout}"
-                )
-
+if __package__:
+    from .mt76_source import prepare
+else:
+    from mt76_source import prepare
 
 class WoeRxRroTests(unittest.TestCase):
     def setUp(self):
@@ -79,9 +60,9 @@ class WoeRxRroTests(unittest.TestCase):
         self.patch_274 = PATCH_274.read_text()
 
     def test_frozen_c_abi_and_module_param(self):
-        # Module parameter zte_woe_rx (bool, 0444, default true) for A/B switch.
+        # Module parameter zte_woe_rx (bool, 0644, default true) for A/B switch.
         self.assertRegex(self.woe_c, r"static\s+bool\s+zte_woe_rx\s*=\s*true;")
-        self.assertRegex(self.woe_c, r"module_param\(zte_woe_rx,\s*bool,\s*0444\);")
+        self.assertRegex(self.woe_c, r"module_param\(zte_woe_rx,\s*bool,\s*0644\);")
 
         # Exact frozen C ABI symbols required by Phase 2 contract.
         required_symbols = [
@@ -113,6 +94,7 @@ class WoeRxRroTests(unittest.TestCase):
             "mt7996_zte_woe_rx_ser_part2",
             "mt7996_zte_woe_rx_cleanup",
             "mt7996_zte_woe_sta_ta_clear",
+            "mt7996_zte_woe_sta_ta_sync",
             "mt7996_zte_woe_sta_hw_active",
             "mt7996_zte_woe_sta_get_hw_stats",
             "mt7996_zte_woe_rx_debugfs_show",
@@ -124,7 +106,8 @@ class WoeRxRroTests(unittest.TestCase):
 
         # Dependency gate: zte_woe_rx + MT76_HWRRO_V3_1 + is_mt7990 + mdev->woe.
         use_emi = extract_c_func(self.woe_c, "bool mt7996_zte_woe_rx_use_emi(")
-        for token in ("zte_woe_rx", "MT76_HWRRO_V3_1", "is_mt7990",
+        self.assertIn("ctx->rx.requested = READ_ONCE(zte_woe_rx)", self.woe_c)
+        for token in ("ctx->rx.requested", "MT76_HWRRO_V3_1", "is_mt7990",
                       "READ_ONCE(mdev->woe)", "ctx->rx.failed"):
             self.assertIn(token, use_emi)
 
@@ -185,9 +168,10 @@ class WoeRxRroTests(unittest.TestCase):
         reconcile = extract_c_func(self.woe_c, "void mt7996_zte_woe_reconcile(")
         self.assertIn("mt7996_zte_woe_del_ta_aliases(ctx, sta->addr);", reconcile)
 
-        # P2c: mac_reset_work detaches WOE before mt7996_dma_start when !recovered.
-        self.assertIn("if (!recovered)\n+\t\tmt7996_zte_woe_ser_resume(dev, false);",
-                      self.patch_274)
+        # Upstream failure branches go straight to abort, never to DMA start.
+        ser = next((WOE_DIR / "patches").glob("272-*")).read_text()
+        self.assertLess(ser.index("mt7996_zte_woe_ser_resume(dev, false)"),
+                        ser.index("mt7996_mac_reset_l1_abort(dev)"))
 
         quiesce = extract_c_func(self.woe_c, "void mt7996_zte_woe_quiesce(")
         self.assertIn("mt7996_zte_woe_ser_enter(dev);", quiesce)
@@ -212,7 +196,8 @@ class WoeRxRroTests(unittest.TestCase):
             rx_cleanup.index("mt7996_zte_woe_rx_detach_hw(dev, true)"),
         )
 
-        # Detach sequence: disable flag -> rro_unbind -> unregister trap -> unregister recycle,
+        # Detach sequence: disable flag -> rro_unbind -> unregister trap -> unregister recycle
+        # -> drop_trap_head -> flush_amsdu -> clear bound (STRICTLY after synchronize_rcu),
         # and on permanent detach also flush all MLO TA aliases (P0 #1 part 4).
         detach = extract_c_func(self.woe_c, "static void mt7996_zte_woe_rx_detach_hw(")
         self.assertLess(
@@ -227,7 +212,45 @@ class WoeRxRroTests(unittest.TestCase):
             detach.index("zte_wifi_unregister_rx_trap_cb()"),
             detach.index("zte_wifi_unregister_rx_recycle_cb(0)"),
         )
+        self.assertLess(
+            detach.index("zte_wifi_unregister_rx_recycle_cb(0)"),
+            detach.index("mt7996_zte_woe_rx_flush_amsdu(dev)"),
+        )
+        self.assertLess(
+            detach.index("mt7996_zte_woe_rx_flush_amsdu(dev)"),
+            detach.index("WRITE_ONCE(ctx->rx.bound, false)"),
+        )
         self.assertIn("mt7996_zte_woe_del_ta_aliases(ctx, NULL);", detach)
+
+        # rx_start sets bound=true BEFORE registering trap_cb so rxdmad_c_poll never
+        # enters mt76_dma_rx_poll concurrently with an active trap_cb.
+        self.assertLess(
+            rx_start.index("WRITE_ONCE(ctx->rx.bound, true)"),
+            rx_start.index("zte_wifi_register_rx_trap_cb("),
+        )
+        # rx_ser_drain flushes pending phy->rx_amsdu[MT_RXQ_RRO_RXDMAD_C].
+        ser_drain = extract_c_func(self.woe_c, "void mt7996_zte_woe_rx_ser_drain(")
+        self.assertIn("mt7996_zte_woe_rx_flush_amsdu(dev);", ser_drain)
+
+        # The RX rate cache is serialized; A-MSDU, queue sizing,
+        # TA aliases and AP MLD beacon refresh stay connected.
+        self.assertIn("spin_lock_bh(&dev->mt76.rx_lock);", self.patch_274)
+        self.assertIn("spin_unlock_bh(&dev->mt76.rx_lock);", self.patch_274)
+        # 8ff5a5a1 polls firmware via MCU, not the old shared WTBL window.
+        self.assertNotIn("wtbl_lock", self.patch_274)
+        self.assertIn("mt76_wcid_add_poll(&dev->mt76, wcid);", self.patch_274)
+        self.assertIn("pp_params.pool_size = 2048;", self.patch_274)
+        self.assertIn("case MT_RXQ_RRO_BAND0:", self.patch_274)
+        self.assertIn("case MT_RXQ_RRO_BAND1:", self.patch_274)
+        self.assertIn("case MT_RXQ_RRO_BAND2:", self.patch_274)
+        self.assertIn("status->amsdu = false;", self.patch_274)
+        self.assertIn("status->first_amsdu = false;", self.patch_274)
+        self.assertIn("status->last_amsdu = false;", self.patch_274)
+        self.assertIn("mt7996_zte_woe_sta_ta_sync(dev, sta);", self.patch_274)
+        self.assertIn("mvif->woe_beacon_gen = mvif->woe_link_gen;", self.patch_274)
+        self.assertIn("spin_lock_init(&ctx->rx.deliver_lock);", self.woe_c)
+        self.assertIn("mt76_rx_poll_complete(mdev, MT_RXQ_RRO_RXDMAD_C, info->napi);",
+                      self.woe_c)
 
         # Control plane: MLD/MLO link_sta_statistics + sta_statistics + jiffies?:1UL + debugfs woe_rx.
         self.assertIn("mt7996_zte_woe_sta_ta_clear(dev, sta);", self.patch_274)
@@ -236,21 +259,16 @@ class WoeRxRroTests(unittest.TestCase):
         self.assertIn("NL80211_STA_INFO_RX_BYTES64", self.patch_274)
         self.assertIn("NL80211_STA_INFO_SIGNAL", self.patch_274)
         self.assertIn("u16 valid_links = READ_ONCE(sta->valid_links);", self.patch_274)
-        self.assertIn("if (!valid_links || id >= IEEE80211_MLD_MAX_NUM_LINKS ||", self.patch_274)
-        self.assertIn("bool has_links = !!READ_ONCE(sta->valid_links);", self.patch_274)
-        self.assertIn("if (!has_links) {", self.patch_274)
+        self.assertIn("if (valid_links && !(valid_links & BIT(link_id)))", self.patch_274)
+        self.assertIn("if (!valid_links) {", self.patch_274)
         self.assertIn("WRITE_ONCE(wcid->last_active, jiffies ?: 1UL);", self.patch_274)
-        self.assertIn("mt7996_mac_sta_poll(phy->dev);", self.patch_274)
+        self.assertIn("mt7996_mcu_queue_rx_sta_poll(dev, wcid);", self.patch_274)
         self.assertIn('debugfs_create_file("woe_rx", 0400', self.patch_274)
 
     def test_patch_stack_zero_fuzz_and_eapol_blacklist(self):
-        archive_env = os.environ.get("MT76_ARCHIVE", "")
-        if not archive_env or not Path(archive_env).is_file():
-            self.skipTest("Set MT76_ARCHIVE to mt76 tarball to verify full patch stack")
-
         with tempfile.TemporaryDirectory() as tmp:
             work = Path(tmp)
-            apply_all_mt76_patches(Path(archive_env), work)
+            prepare(work)
 
             # Verify EAPOL 0x888e (ETH_P_PAE) is in HW HDR_TRANS blacklist.
             mcu_c = (work / "mt7996/mcu.c").read_text()
@@ -281,36 +299,611 @@ class WoeRxRroTests(unittest.TestCase):
                 self.assertGreater(pos, last_pos, f"SER order violated at: {step}")
                 last_pos = pos
 
-            # Verify rmmod order in patched mt7996/init.c: unregister -> quiesce -> mcu_exit -> dma_cleanup.
+            # Verify rmmod order in patched mt7996/init.c: unregister -> shared stop -> WOE drain -> DMA cleanup.
             init_c = (work / "mt7996/init.c").read_text()
             unreg_fn = extract_c_func(init_c, "void mt7996_unregister_device(")
-            rmmod_steps = [
-                "mt76_unregister_device(&dev->mt76);",
-                "mt7996_zte_woe_quiesce(dev, false);",
-                "mt7996_mcu_exit(dev);",
-                "mt7996_dma_cleanup(dev);",
-            ]
-            last_pos = -1
-            for step in rmmod_steps:
-                pos = unreg_fn.index(step)
-                self.assertGreater(pos, last_pos, f"rmmod order violated at: {step}")
-                last_pos = pos
+            self.assertLess(unreg_fn.index("mt76_unregister_device(&dev->mt76);"),
+                            unreg_fn.index("mt7996_stop_hardware(dev, false);"))
+            stop = extract_c_func(init_c, "static void mt7996_stop_hardware(")
+            steps = ["mt7996_dma_rx_napi_disable(dev);", "mt7996_mcu_exit(dev);",
+                     "mt7996_zte_woe_quiesce(dev, probe_failed);",
+                     "mt7996_dma_cleanup(dev);", "mt7996_zte_woe_exit(dev);"]
+            self.assertEqual([stop.index(s) for s in steps], sorted(stop.index(s) for s in steps))
+            self.assertEqual(stop.count("mt7996_dma_rx_napi_disable(dev)"), 1)
 
-            # Verify mt76_rx_complete safely handles napi == NULL (used by trap_cb).
+            # Verify mt76_rx_complete safely handles napi == NULL (fallback) and
+            # mt76_create_page_pool sizes MT_RXQ_RRO_BAND0/1/2 to 2048 pages.
             mac80211_c = (work / "mac80211.c").read_text()
             rx_comp = extract_c_func(mac80211_c, "void mt76_rx_complete(")
             self.assertIn("if (!napi)", rx_comp)
             self.assertIn("netif_receive_skb_list(", rx_comp)
+            pp_fn = extract_c_func(mac80211_c, "int mt76_create_page_pool(")
+            self.assertIn("case MT_RXQ_RRO_BAND0:", pp_fn)
+            self.assertIn("case MT_RXQ_RRO_BAND1:", pp_fn)
+            self.assertIn("case MT_RXQ_RRO_BAND2:", pp_fn)
+            self.assertIn("pp_params.pool_size = 2048;", pp_fn)
+
+            mac_c = (work / "mt7996/mac.c").read_text()
+            sta_poll = extract_c_func(mac_c, "void mt7996_mac_sta_poll(")
+            self.assertIn("mt7996_mcu_get_per_sta_rssi(", sta_poll)
+            self.assertNotIn("mt76_rr(", sta_poll)
+            self.assertIn("spin_lock_bh(&dev->mt76.sta_poll_lock)", sta_poll)
+            self.assertIn("mt7996_mac_sta_poll(phy->dev)", mac_c)
+            fill_rx = extract_c_func(mac_c, "mt7996_mac_fill_rx(")
+            self.assertLess(
+                fill_rx.index("status->flag |= RX_FLAG_8023;"),
+                fill_rx.index("status->amsdu = false;"),
+            )
+            self.assertLess(fill_rx.index("status->qos_ctl = qos_ctl;"), fill_rx.index("if (hw_aggr)"))
+            self.assertIn("mt76_npu_check_ppe(", fill_rx)
+            self.assertIn("mt7996_npu_hw_init(dev)", init_c)
+
+            # Verify #1949 P1 #4/#5: change_links TA sync + AP MLD beacon refresh re-admission.
+            main_c = (work / "mt7996/main.c").read_text()
+            chg_links = extract_c_func(main_c, "mt7996_mac_sta_change_links(")
+            rekey_iter = extract_c_func(main_c, "mt7996_woe_rekey_iter(")
+            link_info = extract_c_func(main_c, "mt7996_link_info_changed(")
+            self.assertIn("if (msta->deflink.woe_vport && (rem || !sta->mlo))", chg_links)
+            self.assertIn("mt7996_zte_woe_sta_ta_sync(dev, sta);", chg_links)
+            self.assertIn("mvif->woe_beacon_gen != mvif->woe_link_gen", link_info)
+            self.assertIn("for_each_set_bit(link_id, &links,", link_info)
+            self.assertIn("link_conf_dereference_protected(vif,", link_info)
+            self.assertIn("!lconf || !lconf->enable_beacon ||", link_info)
+            self.assertIn("lconf->csa_active", link_info)
+            self.assertIn("mvif->woe_beacon_gen = mvif->woe_link_gen;", link_info)
+            self.assertIn("mvif->woe_beacon_gen == mvif->woe_link_gen", rekey_iter)
+
+            # Compile and execute real patched mt7996_link_info_changed() +
+            # mt7996_mac_sta_change_links() + mt7996_woe_rekey_iter() to prove:
+            # - dynamic link add TA sync
+            # - #1977 dual-link CSA / sequential beacon-up does NOT prematurely advance
+            #   woe_beacon_gen while Link 1 still has csa_active=true or enable_beacon=false,
+            #   and re-admits 5G-deflink MLO STA once Link 1 finishes CSA / enables beacon!
+            mlo_harness = r"""
+#include <assert.h>
+#include <errno.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+typedef uint8_t u8;
+typedef uint16_t u16;
+typedef uint32_t u32;
+typedef uint64_t u64;
+#define BIT(i) (1UL << (i))
+#define IEEE80211_MLD_MAX_NUM_LINKS 15
+#define IEEE80211_LINK_UNSPECIFIED 0x0f
+#define NL80211_IFTYPE_AP 3
+#define NL80211_IFTYPE_STATION 2
+#define IEEE80211_KEY_FLAG_PAIRWISE BIT(1)
+#define IEEE80211_KEY_FLAG_NO_AUTO_TX BIT(2)
+#define MT_WCID_TX_INFO_SET BIT(0)
+#define BSS_CHANGED_BSSID BIT(0)
+#define BSS_CHANGED_BEACON_ENABLED BIT(1)
+#define BSS_CHANGED_BEACON BIT(2)
+#define BSS_CHANGED_BASIC_RATES BIT(3)
+#define BSS_CHANGED_MCAST_RATE BIT(4)
+#define BSS_CHANGED_HT BIT(5)
+#define BSS_CHANGED_ERP_CTS_PROT BIT(6)
+#define BSS_CHANGED_ERP_SLOT BIT(7)
+#define BSS_CHANGED_QOS BIT(8)
+#define BSS_CHANGED_HE_OBSS_PD BIT(9)
+#define BSS_CHANGED_HE_BSS_COLOR BIT(10)
+#define BSS_CHANGED_UNSOL_BCAST_PROBE_RESP BIT(11)
+#define BSS_CHANGED_FILS_DISCOVERY BIT(12)
+#define BSS_CHANGED_MU_GROUPS BIT(13)
+#define BSS_CHANGED_TXPOWER BIT(14)
+#define HW_BSSID_MAX 4
+#define CONN_STATE_PORT_SECURE 1
+#define READ_ONCE(x) (x)
+#define WRITE_ONCE(x, v) ((x) = (v))
+#define time_after(a, b) ((long)((b) - (a)) < 0)
+#define for_each_set_bit(b, addr, sz) \
+    for ((b) = 0; (b) < (sz); (b)++) \
+        if ((*(addr)) & BIT(b))
+
+static unsigned long jiffies = 1000;
+struct wiphy { int unused; };
+struct wiphy_work { int queued; };
+struct ieee80211_hw { struct wiphy *wiphy; };
+struct ieee80211_key_conf { int keyidx, link_id, flags; };
+struct ieee80211_bss_conf {
+    int link_id; bool tx_blocked;
+    bool enable_beacon, csa_active, use_cts_prot, use_short_slot, eht_support;
+    u8 bssid[6];
+    u32 basic_rates;
+    int mcast_rate[4];
+    int ht_operation_mode, he_obss_pd, he_bss_color, txpower;
+};
+struct ieee80211_vif {
+    void *drv_priv;
+    int type;
+    bool mld;
+    unsigned long valid_links;
+    struct ieee80211_bss_conf *link_conf[IEEE80211_MLD_MAX_NUM_LINKS];
+};
+struct ieee80211_sta { void *drv_priv; bool mlo; };
+struct mt7996_vif { unsigned long quiet_links, tx_blocked_links; u32 woe_link_gen, woe_beacon_gen; };
+enum nl80211_band { NL80211_BAND_2GHZ, NL80211_BAND_5GHZ };
+struct ieee80211_channel { enum nl80211_band band; };
+struct mt76_phy { struct { struct ieee80211_channel *chan; } chandef; void *priv; };
+struct mt7996_phy { int slottime, txpower; };
+struct mt7996_vif_link {
+    struct {
+        u8 idx, omac_idx;
+        bool offchannel;
+        int basic_rates_idx, mcast_rates_idx, beacon_rates_idx;
+    } mt76;
+    int msta_link;
+};
+struct mt7996_sta_link {
+    struct { u16 idx; u8 hw_key_idx; int tx_info; } wcid;
+    u8 woe_vport;
+    bool woe_ptk_ready, woe_mld_secure, woe_retry;
+};
+struct mt7996_sta {
+    struct mt7996_sta_link deflink;
+    struct mt7996_vif *vif;
+    u8 deflink_id, woe_setup_id, woe_mlo_rearms;
+    u16 woe_setup_wcid, fw_mld_idx, peer_mld_links; u8 fw_mld_link_id, fw_sec_link_id;
+    u32 woe_link_gen;
+    unsigned long woe_recheck_after;
+    bool woe_authorized, woe_recheck, woe_mlo_pending, woe_rekey_allowed;
+};
+struct mt7996_dev {
+    struct { int mutex; bool mt7993, active; int dev; } mt76;
+    struct { bool hw_init_done, restart, hw_full_reset; } recovery;
+    struct wiphy_work woe_rekey_work;
+};
+static struct mt7996_dev g_dev = { .mt76 = { .mt7993 = true, .active = true }, .recovery.hw_init_done = true };
+static int g_sta_withdraws, g_ta_syncs, g_mld_info_sets, g_reconciles, g_admits, g_rekey_queues, g_leaves;
+#define mt7996_hw_dev(hw) (&g_dev)
+#define is_mt7990(m) ((m)->mt7993)
+#define ieee80211_vif_is_mld(v) ((v)->mld)
+#define mt76_zte_woe_active(m) ((m)->active)
+#define mutex_lock(m) do { assert(!*(m)); *(m) = 1; } while (0)
+#define mutex_unlock(m) do { assert(*(m) == 1); *(m) = 0; } while (0)
+#define link_conf_dereference_protected(v, id) ((v)->link_conf[(id)])
+#define mt7996_vif_conf_link(d, v, info) ((struct mt7996_vif_link *)NULL)
+#define mt76_vif_link_phy(l) ((struct mt76_phy *)NULL)
+#define is_zero_ether_addr(a) (0)
+#define mt7996_get_rates_table(...) (0)
+#define mt7996_mcu_add_bss_info(...) ((void)0)
+#define mt7996_mcu_add_sta(...) ((void)0)
+#define mt7996_mcu_update_bss_bmc(...) (0)
+#define mt7996_mcu_set_protection(...) ((void)0)
+#define mt7996_mcu_set_timing(...) ((void)0)
+#define mt7996_mcu_set_tx(...) ((void)0)
+#define mt7996_mcu_add_obss_spr(...) ((void)0)
+#define mt7996_mcu_update_bss_color(...) ((void)0)
+#define mt7996_mcu_add_beacon(...) ((void)0)
+#define mt7996_zte_mru_bss(...) ((void)0)
+#define mt7996_mcu_beacon_inband_discov(...) ((void)0)
+#define mt7996_update_mu_group(...) ((void)0)
+#define mt7996_mcu_set_txpower_sku(...) ((void)0)
+#define dev_warn_ratelimited(...) ((void)0)
+static void wiphy_work_queue(struct wiphy *w, struct wiphy_work *work) {
+    (void)w;
+    work->queued++;
+    g_rekey_queues++;
+}
+static void mt7996_woe_mlo_leave(struct ieee80211_vif *vif) {
+    struct mt7996_vif *mv = vif->drv_priv;
+    mv->woe_link_gen++;
+    g_leaves++;
+}
+static void mt7996_cancel_mlo_retry(struct mt7996_sta *s) {
+    s->woe_mlo_pending = false; s->deflink.woe_retry = false;
+}
+static int mt7996_zte_woe_sta_update(struct mt7996_dev *d, struct ieee80211_vif *v,
+                                     struct ieee80211_sta *s, bool valid) {
+    struct mt7996_sta *m = s->drv_priv;
+    (void)d; (void)v;
+    if (!valid) { g_sta_withdraws++; m->deflink.woe_vport = 0; }
+    return 0;
+}
+static void mt7996_mac_sta_remove_links(struct mt7996_dev *d, struct ieee80211_vif *v,
+                                        struct ieee80211_sta *s, unsigned long rem, bool flush) {
+    (void)d; (void)v; (void)s; (void)rem;
+}
+static int mt7996_mac_sta_add_links(struct mt7996_dev *d, struct ieee80211_vif *v,
+                                    struct ieee80211_sta *s, unsigned long add) {
+    (void)d; (void)v; (void)s; (void)add;
+    return 0;
+}
+#define mt7996_mac_sta_links_stats_reset(...) ((void)0)
+#define mt7996_mac_sta_links_reset(...) ((void)0)
+#define mt7996_mac_sta_links_bss_add(...) ((void)0)
+#define mt7996_mac_sta_links_sync(...) (0)
+#define mt7996_sta_scs_sync(...) ((void)0)
+#define mt7996_sta_epcs_sync(...) ((void)0)
+#define mt7996_mcu_peer_mld_ttlm_req(...) ((void)0)
+#define mt7996_update_mu_group(...) ((void)0)
+#define mt7996_link_beacon_update(...) ((void)0)
+#define mt7996_vif_link_bss_add(...) ((void)0)
+#define mt7996_vif_quiet_update(...) ((void)0)
+#define BSS_CHANGED_TX_BLOCKED BIT(15)
+static void mt7996_zte_woe_sta_ta_sync(struct mt7996_dev *d, struct ieee80211_sta *s) {
+    (void)d; (void)s;
+    g_ta_syncs++;
+}
+static bool mt7996_zte_woe_mlo_target(struct ieee80211_sta *s) { return s->mlo; }
+static void mt7996_zte_woe_reconcile(struct mt7996_dev *d, struct ieee80211_vif *v,
+                                     struct ieee80211_sta *s) {
+    struct mt7996_sta *m = s->drv_priv;
+    struct mt7996_vif *mv = v->drv_priv;
+    (void)d;
+    g_reconciles++;
+    if (m->deflink.woe_vport && m->woe_link_gen != mv->woe_link_gen) {
+        m->deflink.woe_vport = 0; /* simulate stale vport reap after leave */
+        return;
+    }
+    if (!m->deflink.woe_vport && m->woe_mlo_pending) {
+        m->woe_mlo_pending = false;
+        if (m->woe_link_gen == mv->woe_link_gen) {
+            m->deflink.woe_vport = 19;
+            g_admits++;
+        }
+    }
+}
+static void
+""" + rekey_iter + "\nstatic void\n" + link_info + "\nstatic int\n" + chg_links + r"""
+int main(void) {
+    struct wiphy w = {0};
+    struct ieee80211_hw hw = { .wiphy = &w };
+    struct mt7996_vif mvif = { .woe_link_gen = 0, .woe_beacon_gen = 0 };
+    struct ieee80211_bss_conf conf0 = { .link_id = 0, .enable_beacon = true, .csa_active = false };
+    struct ieee80211_bss_conf conf1 = { .link_id = 1, .enable_beacon = true, .csa_active = false };
+    struct ieee80211_vif vif = {
+        .drv_priv = &mvif, .type = NL80211_IFTYPE_AP, .mld = true,
+        .valid_links = BIT(0) | BIT(1),
+        .link_conf = { [0] = &conf0, [1] = &conf1 },
+    };
+    /* 5G-deflink (link 1) MLO client bound with woe_vport=19 */
+    struct mt7996_sta msta = {
+        .deflink = { .wcid = { .idx = 4, .tx_info = MT_WCID_TX_INFO_SET },
+                     .woe_vport = 19, .woe_ptk_ready = true, .woe_mld_secure = true },
+        .vif = &mvif, .deflink_id = 1, .woe_setup_id = 1, .woe_setup_wcid = 4,
+        .woe_link_gen = 0, .woe_authorized = true,
+    };
+    struct ieee80211_sta sta = { .drv_priv = &msta, .mlo = true };
+    struct ieee80211_key_conf key = { .keyidx = 0, .link_id = -1, .flags = IEEE80211_KEY_FLAG_PAIRWISE };
+
+    /* 1. rem==0 && add!=0 on bound MLO STA keeps woe_vport and calls sta_ta_sync */
+    assert(mt7996_mac_sta_change_links(&hw, &vif, &sta, BIT(1), BIT(0) | BIT(1)) == 0);
+    assert(msta.deflink.woe_vport == 19 && g_sta_withdraws == 0);
+    assert(g_mld_info_sets == 0 && g_ta_syncs == 1);
+
+    /* 2. #1977 P1 regression: 5G (Link 1) enters CSA -> leave bumps woe_link_gen=1,
+     * conf1.csa_active=true. Partner 2.4G (Link 0) immediately fires BSS_CHANGED_BEACON
+     * (Critical Update). MUST NOT advance woe_beacon_gen or overwrite msta.woe_link_gen! */
+    mt7996_woe_mlo_leave(&vif);
+    conf1.csa_active = true;
+    mt7996_link_info_changed(&hw, &vif, &conf0, BSS_CHANGED_BEACON);
+    assert(mvif.woe_link_gen == 1 && mvif.woe_beacon_gen == 0 && g_rekey_queues == 0);
+    /* Stale vport reaped during CSA, but msta.woe_link_gen stays 0 (NOT prematurely synced) */
+    mt7996_woe_rekey_iter(&hw, &vif, &sta, &key, &g_dev);
+    assert(msta.deflink.woe_vport == 0 && msta.woe_link_gen == 0 && g_admits == 0);
+
+    /* 3. Link 1 finishes CSA (csa_active=false) and fires BSS_CHANGED_BEACON ->
+     * BOTH links are now enable_beacon && !csa_active -> advances woe_beacon_gen=1
+     * and queues woe_rekey_work -> re-admits 5G-deflink MLO STA cleanly! */
+    conf1.csa_active = false;
+    mt7996_link_info_changed(&hw, &vif, &conf1, BSS_CHANGED_BEACON);
+    assert(mvif.woe_beacon_gen == 1 && g_rekey_queues == 1);
+    mt7996_woe_rekey_iter(&hw, &vif, &sta, &key, &g_dev);
+    assert(msta.woe_link_gen == 1 && msta.deflink.woe_vport == 19 && g_admits == 1);
+
+    /* 4. Sequential beacon startup (Link 0 up before Link 1 enable_beacon=true):
+     * Link 0 BSS_CHANGED_BEACON_ENABLED while conf1.enable_beacon=false MUST NOT advance! */
+    conf1.enable_beacon = false;
+    mt7996_link_info_changed(&hw, &vif, &conf1, BSS_CHANGED_BEACON_ENABLED); /* triggers leave -> gen=2 */
+    assert(mvif.woe_link_gen == 2 && mvif.woe_beacon_gen == 1);
+    mt7996_link_info_changed(&hw, &vif, &conf0, BSS_CHANGED_BEACON_ENABLED);
+    assert(mvif.woe_beacon_gen == 1 && g_rekey_queues == 1);
+    /* Once Link 1 enables beacon, both links are ready -> advances woe_beacon_gen=2 & re-admits */
+    conf1.enable_beacon = true;
+    mt7996_link_info_changed(&hw, &vif, &conf1, BSS_CHANGED_BEACON_ENABLED);
+    assert(mvif.woe_beacon_gen == 2 && g_rekey_queues == 2);
+    mt7996_woe_rekey_iter(&hw, &vif, &sta, &key, &g_dev);
+    assert(msta.woe_link_gen == 2 && msta.deflink.woe_vport == 19 && g_admits == 2);
+
+    /* 5. Subsequent rekey_iter / steady-state BSS_CHANGED_BEACON is idempotent (no work loop) */
+    int prev_admits = g_admits, prev_queues = g_rekey_queues;
+    mt7996_link_info_changed(&hw, &vif, &conf0, BSS_CHANGED_BEACON);
+    mt7996_woe_rekey_iter(&hw, &vif, &sta, &key, &g_dev);
+    assert(g_admits == prev_admits && g_rekey_queues == prev_queues);
+
+    /* 6. rem!=0 still withdraws woe_vport, clears authorization, does NOT call sta_ta_sync */
+    assert(mt7996_mac_sta_change_links(&hw, &vif, &sta, BIT(0) | BIT(1), BIT(1)) == 0);
+    assert(msta.deflink.woe_vport == 0 && g_sta_withdraws == 1 && !msta.woe_authorized);
+    assert(msta.woe_setup_id == IEEE80211_LINK_UNSPECIFIED && g_ta_syncs == 1);
+    return 0;
+}
+"""
+            mlo_exe = work / "test_mlo_change_and_beacon"
+            subprocess.run(
+                [
+                    "cc", "-std=gnu11", "-O2", "-Wall", "-Wextra", "-Werror",
+                    "-Wno-unused-parameter",
+                    "-x", "c", "-", "-o", str(mlo_exe),
+                ],
+                input=mlo_harness,
+                text=True,
+                check=True,
+            )
+            subprocess.run([str(mlo_exe)], check=True, timeout=8)
+
+    def test_c_runtime_mld5_vport_deflink_eagain(self):
+        # Verify #1977 item 2: mt7996_mld5_vport() returns retryable -EAGAIN (not
+        # permanent -EOPNOTSUPP) when an authorized pending MLO STA's deflink is
+        # transiently in CSA, !enable_beacon, or channel sync mismatch.
+        extracted = "\n".join([
+            extract_c_func(self.woe_c, "static bool mt7996_mld5_members("),
+            extract_c_func(self.woe_c, "static int mt7996_mld5_vport("),
+        ])
+        harness = r"""
+#include <assert.h>
+#include <errno.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <string.h>
+
+typedef uint8_t u8;
+typedef uint16_t u16;
+typedef uint32_t u32;
+#define BIT(n) (1U << (n))
+#define ETH_ALEN 6U
+#define IEEE80211_MLD_MAX_NUM_LINKS 15U
+#define IEEE80211_LINK_UNSPECIFIED 0x0fU
+#define MT7996_ZTE_WOE_WTBL_MAX 1024U
+#define IEEE80211_OFFLOAD_ENCAP_ENABLED 1U
+#define NL80211_IFTYPE_AP 3
+#define NL80211_BAND_2GHZ 0
+#define NL80211_BAND_5GHZ 1
+enum { MT_WCID_FLAG_4ADDR, MT_WCID_FLAG_SW_CRYPTO };
+static inline bool test_bit(int nr, const unsigned long *addr) {
+    return (*addr & (1UL << nr)) != 0;
+}
+#define READ_ONCE(x) (x)
+#define hweight16(x) __builtin_popcount((u16)(x))
+#define ether_addr_equal(a, b) (memcmp((a), (b), ETH_ALEN) == 0)
+#define ether_addr_copy(d, s) memcpy((d), (s), ETH_ALEN)
+#define is_valid_ether_addr(a) (!((a)[0] & 1) && memcmp((a), "\0\0\0\0\0\0", 6) != 0)
+#define dev_info_ratelimited(...) ((void)0)
+#define rcu_access_pointer(p) (p)
+#define mutex_lock(m) do { assert(!*(m)); *(m) = 1; } while (0)
+#define mutex_unlock(m) do { assert(*(m) == 1); *(m) = 0; } while (0)
+
+struct net_device { int unused; };
+struct mt76_phy { int band_idx; };
+struct channel { int band; };
+struct chandef { struct channel *chan; };
+struct context { struct chandef def; };
+struct mt76_wcid {
+    bool sta, link_valid, sta_disabled, offchannel;
+    u16 idx;
+    u8 link_id, phy_idx, hw_key_idx;
+    unsigned long flags;
+};
+struct mt7996_sta;
+struct mt7996_sta_link {
+    struct mt7996_sta *sta;
+    struct mt76_wcid wcid;
+    bool woe_ptk_ready, woe_mld_secure;
+    u8 woe_vport;
+};
+struct mt7996_vif_link {
+    struct { struct mt76_phy *phy; struct context *ctx; u8 idx, band_idx; bool offchannel; } mt76;
+    struct mt7996_sta_link msta_link;
+};
+struct mt7996_vif { u32 woe_link_gen; u8 woe_setup_bss[2], woe_setup_bssid[2][ETH_ALEN]; };
+struct mt7996_sta {
+    struct mt7996_sta_link deflink, *link[IEEE80211_MLD_MAX_NUM_LINKS];
+    struct mt7996_vif *vif;
+    u8 deflink_id, seclink_id, woe_setup_id;
+    u16 woe_setup_wcid, fw_mld_idx, peer_mld_links; u8 fw_mld_link_id, fw_sec_link_id;
+    u32 woe_link_gen;
+    unsigned long wcid_flags;
+    bool woe_authorized, woe_mlo_pending;
+};
+struct ieee80211_bss_conf {
+    int link_id;
+    bool csa_active, enable_beacon;
+    u8 addr[ETH_ALEN], *bssid;
+    struct { struct chandef oper; } chanreq;
+};
+struct ieee80211_vif {
+    void *drv_priv;
+    u8 addr[ETH_ALEN];
+    unsigned active_links, valid_links, offload_flags;
+    bool mld;
+    int type;
+    struct ieee80211_bss_conf *cfg[IEEE80211_MLD_MAX_NUM_LINKS];
+    struct mt7996_vif_link *links[IEEE80211_MLD_MAX_NUM_LINKS];
+};
+struct ieee80211_link_sta {
+    struct ieee80211_sta *sta;
+    int link_id;
+    u8 addr[ETH_ALEN];
+    struct { bool has_he; } he_cap;
+    struct { bool has_eht; } eht_cap;
+};
+struct ieee80211_sta {
+    void *drv_priv;
+    u8 addr[ETH_ALEN];
+    unsigned valid_links;
+    bool mlo;
+    struct ieee80211_link_sta deflink, *link[IEEE80211_MLD_MAX_NUM_LINKS];
+};
+struct mt7996_zte_woe_ctx { bool active, ser_in_progress; struct { bool enabled; } bands[2]; };
+struct mt76_dev {
+    int mutex, dev;
+    bool mt7993;
+    struct mt76_wcid *wcid[MT7996_ZTE_WOE_WTBL_MAX];
+    struct mt7996_zte_woe_ctx *woe;
+};
+struct mt7996_dev {
+    struct mt76_dev mt76;
+    struct { bool hw_init_done, hw_full_reset, restart; } recovery;
+};
+
+static bool zte_mld5_direct = true, zte_mld2 = true, zte_mlo_ps_bypass = true;
+#define is_mt7990(m) ((m)->mt7993)
+#define ieee80211_vif_is_mld(v) ((v)->mld)
+#define mt76_vif_link_phy(l) ((l)->phy)
+#define mt7996_vif_link(d, v, id) ((v)->links[(id)])
+#define link_conf_dereference_protected(v, id) ((v)->cfg[(id)])
+#define link_sta_dereference_protected(s, id) ((s)->link[(id)])
+#define mt7996_sta_link_protected(d, m, id) ((m)->link[(id)])
+static bool mt7996_mld5_target(struct ieee80211_sta *s) { (void)s; return true; }
+static int g_add_ps_calls;
+static int zte_wifi_mld_add_ps(struct net_device *d, const u8 *bssid, u8 bss_idx,
+                               u16 wcid, const u8 *mac, bool direct, u8 band, bool ps) {
+    (void)d; (void)bssid; (void)bss_idx; (void)wcid; (void)mac; (void)direct; (void)band; (void)ps;
+    g_add_ps_calls++;
+    return 19;
+}
+static int zte_wifi_mld5_add(struct net_device *d, const u8 *bssid, u8 bss_idx,
+                             u16 wcid, const u8 *mac, bool direct) {
+    (void)d; (void)bssid; (void)bss_idx; (void)wcid; (void)mac; (void)direct;
+    return 19;
+}
+static int zte_wifi_mld_add(struct net_device *d, const u8 *bssid, u8 bss_idx,
+                            u16 wcid, const u8 *mac, bool direct, u8 band) {
+    (void)d; (void)bssid; (void)bss_idx; (void)wcid; (void)mac; (void)direct; (void)band;
+    return 18;
+}
+""" + extracted + r"""
+int main(void) {
+    struct mt7996_zte_woe_ctx ctx = { .active = true, .bands = { {true}, {true} } };
+    struct mt7996_dev dev = {
+        .mt76 = { .mt7993 = true, .woe = &ctx },
+        .recovery.hw_init_done = true,
+    };
+    struct net_device ndev = {0};
+    struct channel ch2 = { NL80211_BAND_2GHZ }, ch5 = { NL80211_BAND_5GHZ }, ch5_old = { NL80211_BAND_5GHZ };
+    struct context c2 = { { &ch2 } }, c5 = { { &ch5 } };
+    struct mt76_phy phy2 = { 0 }, phy5 = { 1 };
+    struct mt7996_vif_link vl0 = { .mt76 = { &phy2, &c2, 43, 0, false } };
+    struct mt7996_vif_link vl1 = { .mt76 = { &phy5, &c5, 44, 1, false } };
+    struct ieee80211_bss_conf conf0 = {
+        .link_id = 0, .enable_beacon = true, .csa_active = false,
+        .addr = {0x02, 0, 0, 0, 0, 0x10}, .chanreq = { { &ch2 } },
+    };
+    struct ieee80211_bss_conf conf1 = {
+        .link_id = 1, .enable_beacon = true, .csa_active = false,
+        .addr = {0x02, 0, 0, 0, 0, 0x20}, .chanreq = { { &ch5 } },
+    };
+    conf0.bssid = conf0.addr;
+    conf1.bssid = conf1.addr;
+    struct mt7996_vif mvif = { .woe_link_gen = 1 };
+    struct ieee80211_vif vif = {
+        .drv_priv = &mvif, .addr = {0x02, 0, 0, 0, 0, 0x99},
+        .active_links = BIT(0) | BIT(1), .valid_links = BIT(0) | BIT(1),
+        .offload_flags = IEEE80211_OFFLOAD_ENCAP_ENABLED,
+        .mld = true, .type = NL80211_IFTYPE_AP,
+        .cfg = { [0] = &conf0, [1] = &conf1 },
+        .links = { [0] = &vl0, [1] = &vl1 },
+    };
+    struct mt7996_sta msta = {
+        .deflink = {
+            .wcid = { .sta = true, .link_valid = true, .idx = 99, .link_id = 1, .phy_idx = 1 },
+            .woe_ptk_ready = true, .woe_mld_secure = true,
+        },
+        .vif = &mvif, .deflink_id = 1, .seclink_id = 0, .woe_setup_id = 1,
+        .woe_setup_wcid = 99, .fw_mld_idx = 99, .peer_mld_links = 3, .fw_mld_link_id = 1, .woe_link_gen = 1,
+        .woe_authorized = true, .woe_mlo_pending = true,
+    };
+    struct mt7996_sta_link sec = {
+        .sta = &msta,
+        .wcid = { .sta = true, .link_valid = true, .idx = 98, .link_id = 0, .phy_idx = 0 },
+        .woe_ptk_ready = true, .woe_mld_secure = true,
+    };
+    msta.deflink.sta = &msta;
+    msta.link[1] = &msta.deflink;
+    msta.link[0] = &sec;
+    dev.mt76.wcid[99] = &msta.deflink.wcid;
+    dev.mt76.wcid[98] = &sec.wcid;
+
+    struct ieee80211_link_sta l0 = {
+        .link_id = 0, .addr = {0x02, 0, 0, 0, 0, 0x31},
+        .he_cap.has_he = true, .eht_cap.has_eht = true,
+    };
+    struct ieee80211_sta sta = {
+        .drv_priv = &msta, .addr = {0x02, 0, 0, 0, 0, 0x30},
+        .valid_links = BIT(0) | BIT(1), .mlo = true,
+        .deflink = {
+            .link_id = 1, .addr = {0x02, 0, 0, 0, 0, 0x32},
+            .he_cap.has_he = true, .eht_cap.has_eht = true,
+        },
+    };
+    sta.deflink.sta = &sta;
+    l0.sta = &sta;
+    sta.link[1] = &sta.deflink;
+    sta.link[0] = &l0;
+
+    /* 1. deflink (5G Link 1) csa_active=true -> retryable -EAGAIN (not -EOPNOTSUPP!) */
+    conf1.csa_active = true;
+    assert(mt7996_mld5_vport(&dev, &vif, &sta, &ndev) == -EAGAIN);
+    assert(g_add_ps_calls == 0 && !dev.mt76.mutex);
+    conf1.csa_active = false;
+
+    /* 2. deflink (5G Link 1) !enable_beacon -> retryable -EAGAIN */
+    conf1.enable_beacon = false;
+    assert(mt7996_mld5_vport(&dev, &vif, &sta, &ndev) == -EAGAIN);
+    conf1.enable_beacon = true;
+
+    /* 3. deflink oper.chan != ctx->def.chan -> retryable -EAGAIN */
+    conf1.chanreq.oper.chan = &ch5_old;
+    assert(mt7996_mld5_vport(&dev, &vif, &sta, &ndev) == -EAGAIN);
+    conf1.chanreq.oper.chan = &ch5;
+
+    /* 4. Non-MLO STA under deflink CSA still gets -EOPNOTSUPP */
+    sta.mlo = false;
+    sta.valid_links = BIT(1);
+    ether_addr_copy(sta.deflink.addr, sta.addr);
+    conf1.csa_active = true;
+    assert(mt7996_mld5_vport(&dev, &vif, &sta, &ndev) == -EOPNOTSUPP);
+    conf1.csa_active = false;
+    sta.mlo = true;
+    sta.valid_links = BIT(0) | BIT(1);
+
+    /* 5. Once deflink CSA/beacon/chan are ready -> admits cleanly (vport 19) */
+    assert(mt7996_mld5_vport(&dev, &vif, &sta, &ndev) == 19);
+    assert(g_add_ps_calls == 1 && !dev.mt76.mutex);
+    return 0;
+}
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            exe = Path(tmp) / "test_mld5_vport_eagain"
+            subprocess.run(
+                [
+                    "cc", "-std=gnu11", "-O2", "-Wall", "-Wextra", "-Werror",
+                    "-Wno-unused-function",
+                    "-x", "c", "-", "-o", str(exe),
+                ],
+                input=harness,
+                text=True,
+                check=True,
+            )
+            subprocess.run([str(exe)], check=True, timeout=8)
 
     def test_c_runtime_recycle_trap_doorbell_and_ta_aliases(self):
         # Extract real C functions directly from zte_woe.c and exercise every path.
         extracted = "\n".join([
+            extract_c_func(self.woe_c, "static bool mt7996_mlo_transient("),
             extract_c_func(self.woe_c, "static void mt7996_zte_woe_del_ta_aliases("),
             extract_c_func(self.woe_c, "static void mt7996_zte_woe_add_ta_aliases("),
             extract_c_func(self.woe_c, "void mt7996_zte_woe_sta_ta_clear("),
+            extract_c_func(self.woe_c, "void mt7996_zte_woe_sta_ta_sync("),
             extract_c_func(self.woe_c, "static void mt7996_zte_woe_rx_drop_trap_head("),
+            extract_c_func(self.woe_c, "static void mt7996_zte_woe_rx_flush_amsdu("),
             extract_c_func(self.woe_c, "static void mt7996_zte_woe_rx_rd_cb("),
             extract_c_func(self.woe_c, "static void mt7996_zte_woe_rx_recycle_pa("),
+            extract_c_func(self.woe_c, "static void mt7996_zte_woe_rx_classify_r24("),
+            extract_c_func(self.woe_c, "static void mt7996_zte_woe_rx_trap_dmad("),
             extract_c_func(self.woe_c, "static void mt7996_zte_woe_rx_trap_cb("),
             extract_c_func(self.woe_c, "int mt7996_zte_woe_rxdmad_c_poll("),
             extract_c_func(self.woe_c, "void mt7996_zte_woe_rx_debugfs_show("),
@@ -318,6 +911,7 @@ class WoeRxRroTests(unittest.TestCase):
 
         harness = r"""
 #include <assert.h>
+#include <errno.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -352,6 +946,8 @@ typedef long long atomic64_t;
 #define WRITE_ONCE(x, v) ((x) = (v))
 #define dma_rmb() do {} while (0)
 #define dma_wmb() do {} while (0)
+#define smp_rmb() do {} while (0)
+#define smp_wmb() do {} while (0)
 #define cpu_to_le16(v) ((__le16)(v))
 #define le16_to_cpu(v) ((u16)(v))
 #define cpu_to_le32(v) ((__le32)(v))
@@ -370,6 +966,7 @@ typedef long long atomic64_t;
 #define MT_RXQ_RRO_BAND1 5
 #define MT_RXQ_RRO_RXDMAD_C 7
 #define __MT_RXQ_MAX 10
+#define __MT_MAX_BAND 3
 #define MT_INT_RX(q) BIT(q)
 #define MT_DMA_CTL_SDP0_H GENMASK(19, 16)
 #define MT_DMA_CTL_PN_CHK_FAIL BIT(13)
@@ -382,6 +979,16 @@ typedef long long atomic64_t;
 #define MT_DMA_WED_IND_REASON_PN_CHK_FAIL 13
 #define SKB_DATA_OVERHEAD 320U
 #define SKB_WITH_OVERHEAD(sz) ((sz) - SKB_DATA_OVERHEAD)
+#define PKT_TYPE_NORMAL 2
+#define MT_RXD0_PKT_TYPE GENMASK(31, 27)
+#define MT_RXD2_NORMAL_HDR_TRANS BIT(7)
+#define MT_RXD2_NORMAL_NULL_FRAME BIT(28)
+#define MT_RXD2_NORMAL_NDATA BIT(29)
+#define MT_RXD3_NORMAL_ADDR_TYPE GENMASK(17, 16)
+#define MT_RXD3_NORMAL_U2M BIT(0)
+#define likely(x) (x)
+#define unlikely(x) (x)
+#define READ_ONCE(x) (x)
 
 struct mt76_zte_woe_rx_tag {
     u32 magic;
@@ -398,12 +1005,15 @@ struct mt76_rro_rxdmad_c {
     __le32 data3;
 };
 
+struct napi_struct;
+
 struct zte_wifi_rx_trap_info {
     u8 trap_type;
     u8 trap_reason;
     u8 source_port;
     u8 reorder_flag;
     u8 low_power_flag;
+    struct napi_struct *napi;
 };
 
 struct page {
@@ -490,6 +1100,7 @@ struct mt7996_zte_woe_rx {
     bool ser_part1_ok;
     u32 last_didx;
     int trap_lock;
+    int deliver_lock;
     struct sk_buff *trap_head;
     u8 trap_head_qid;
     int ta_lock;
@@ -513,9 +1124,15 @@ struct mt7996_zte_woe_rx {
     atomic64_t didx_pushes;
     atomic64_t cidx_updates;
     atomic64_t ser_recycles;
+    atomic64_t r24_mc_bc;
+    atomic64_t r24_non_hdrt;
+    atomic64_t r24_null_ndata;
+    atomic64_t r24_non_data;
+    atomic64_t r24_uc_hdrt;
 };
 
 struct mt7996_zte_woe_ctx {
+    bool active;
     bool ser_in_progress;
     struct mt7996_zte_woe_rx rx;
 };
@@ -524,11 +1141,21 @@ struct mt76_driver_ops {
     bool (*rx_check)(void *dev, void *data, int len);
 };
 
+struct mt76_phy {
+    struct {
+        struct sk_buff *head;
+        struct sk_buff **tail;
+        u16 seqno;
+        int lock;
+    } rx_amsdu[__MT_RXQ_MAX];
+};
+
 struct mt76_dev {
     int dev;
     int dma_dev;
     struct mt76_driver_ops *drv;
     struct mt7996_zte_woe_ctx *woe;
+    struct mt76_phy *phys[__MT_MAX_BAND];
     struct mt76_queue q_rx[__MT_RXQ_MAX];
 };
 
@@ -552,7 +1179,16 @@ struct ieee80211_link_sta {
     u8 addr[ETH_ALEN];
 };
 
+struct mt7996_sta_link {
+    u8 woe_vport;
+};
+
+struct mt7996_sta {
+    struct mt7996_sta_link deflink;
+};
+
 struct ieee80211_sta {
+    void *drv_priv;
     u8 addr[ETH_ALEN];
     bool mlo;
     unsigned long valid_links;
@@ -613,6 +1249,9 @@ static size_t g_last_dma_sync_len;
 static dma_addr_t g_last_dma_sync_pa;
 static int g_deliveries, g_poll_completes;
 static struct sk_buff *g_last_delivered;
+static struct napi_struct *g_last_poll_napi;
+static bool g_deliver_lock_held_on_queue;
+static bool g_deliver_lock_held_on_complete;
 static bool g_wrapper_freed_before_deliver;
 static int g_rx_check_calls;
 static void *g_last_rx_check_data;
@@ -674,6 +1313,9 @@ static struct sk_buff *build_skb(void *buf, unsigned int frag_size) {
     s->data = buf;
     return s;
 }
+static struct sk_buff *napi_build_skb(void *buf, unsigned int frag_size) {
+    return build_skb(buf, frag_size);
+}
 static void skb_reserve(struct sk_buff *s, int len) { s->data += len; }
 static void skb_mark_for_recycle(struct sk_buff *s) { s->recycled = true; }
 static void *__skb_put(struct sk_buff *s, unsigned int len) {
@@ -689,15 +1331,17 @@ static void skb_add_rx_frag(struct sk_buff *s, int i, struct page *page,
     s->len += (unsigned int)size;
 }
 static void mt7996_queue_rx_skb(struct mt76_dev *m, int qid, struct sk_buff *skb, u32 *info) {
-    (void)m; (void)info;
+    (void)info;
     assert(g_rcu == 1 && qid == MT_RXQ_RRO_RXDMAD_C && skb && !skb->is_wrapper);
+    g_deliver_lock_held_on_queue = (m->woe && m->woe->rx.deliver_lock == 1);
     g_deliveries++;
     g_last_delivered = skb;
     g_wrapper_freed_before_deliver = (g_wrapper_frees > 0);
 }
 static void mt76_rx_poll_complete(struct mt76_dev *m, int qid, struct napi_struct *napi) {
-    (void)m;
-    assert(g_rcu == 1 && qid == MT_RXQ_RRO_RXDMAD_C && napi == NULL);
+    assert(g_rcu == 1 && qid == MT_RXQ_RRO_RXDMAD_C);
+    g_deliver_lock_held_on_complete = (m->woe && m->woe->rx.deliver_lock == 1);
+    g_last_poll_napi = napi;
     g_poll_completes++;
 }
 static int woe_set_rx_wr_index(u32 woe_id, u32 ring_idx, u32 wr_idx) {
@@ -783,9 +1427,14 @@ int main(void) {
     struct mt76_driver_ops drv = { .rx_check = mock_rx_check };
     struct net_device ndev = { .mdev = &dev.mt76 };
     struct napi_struct napi = { .dev = &ndev };
+    struct napi_struct idm_napi = { .dev = &ndev };
+    struct mt76_phy phy0 = {0}, phy1 = {0};
 
     dev.mt76.drv = &drv;
     dev.mt76.woe = &ctx;
+    dev.mt76.phys[0] = &phy0;
+    dev.mt76.phys[1] = &phy1;
+    ctx.active = true;
     dev.wed_rro.emi_rings_cpu.ptr = &emi_cpu;
     dev.wed_rro.emi_rings_dma.ptr = &emi_dma;
     dev.mt76.q_rx[MT_RXQ_RRO_BAND0] = (struct mt76_queue){
@@ -826,10 +1475,23 @@ int main(void) {
     assert(work == 1 && g_wr_pushes == 1 && g_last_wr_idx == 42);
     assert(g_irq_enables == 1 && g_last_irq_mask == MT_INT_RX(MT_RXQ_RRO_RXDMAD_C));
     assert(atomic64_read(&ctx.rx.didx_pushes) == 1);
-    /* Fallback when rx.enabled == false delegates cleanly to mt76_dma_rx_poll */
+    /* #1949 P0/P1 #2-1: bound=true && enabled=false (SER/detach pause) MUST NOT
+     * fall back to mt76_dma_rx_poll or re-enable IRQ! */
     ctx.rx.enabled = false;
+    assert(mt7996_zte_woe_rxdmad_c_poll(&napi, 64) == 0);
+    assert(g_host_poll_calls == 0 && g_irq_enables == 1);
+    /* Only once bound=false (post synchronize_rcu) may it delegate to mt76_dma_rx_poll */
+    ctx.rx.bound = false;
     assert(mt7996_zte_woe_rxdmad_c_poll(&napi, 64) == 63 && g_host_poll_calls == 1);
+    ctx.rx.bound = true;
     ctx.rx.enabled = true;
+
+    /* #1949 P1 #3: hw_didx != last_didx while EMI DIDX does not advance (done==0)
+     * MUST exit cleanly via napi_complete_done(0) + irq_enable, NOT return budget forever! */
+    regs.dma_idx = 55; /* differs from last_didx=42 while emi_dma stays 42 */
+    assert(mt7996_zte_woe_rxdmad_c_poll(&napi, 64) == 0);
+    assert(g_irq_enables == 2 && g_wr_pushes == 1);
+    regs.dma_idx = 42;
 
     /* 3. Path A recycle_pa: valid reclaim, magic clear, duplicate rejection, SER count */
     u32 pa1 = install_buf(&dev, 3, 1);
@@ -854,7 +1516,8 @@ int main(void) {
     assert(g_pool_puts == 2 && atomic64_read(&ctx.rx.rls_ok) == 2);
     assert(atomic64_read(&ctx.rx.ser_recycles) == 1);
 
-    /* 4. Path B trap_cb: 16B LE32 rxdmad_c, wrapper freed first, exact dma_sync len, napi=NULL */
+    /* 4. Path B trap_cb: 16B LE32 rxdmad_c, wrapper freed first, exact dma_sync len,
+     * deliver_lock held across queue+poll_complete, and info->napi passed for GRO! */
     u32 pa4 = install_buf(&dev, 6, 4);
     struct mt76_rro_rxdmad_c dmad = {
         .data0 = cpu_to_le32(pa4),
@@ -863,10 +1526,12 @@ int main(void) {
         .data2 = cpu_to_le32(FIELD_PREP(RRO_RXDMAD_DATA2_RX_TOKEN_ID_MASK, 6)),
     };
     struct sk_buff wrap = make_trap_skb(&dmad);
-    struct zte_wifi_rx_trap_info info = { .trap_type = 0x62 };
+    struct zte_wifi_rx_trap_info info = { .trap_type = 0x62, .napi = &idm_napi };
     mt7996_zte_woe_rx_trap_cb(&dev, &info, &wrap);
     assert(wrap.freed && g_wrapper_freed_before_deliver);
-    assert(g_dma_syncs == 1 && g_last_dma_sync_pa == pa4 && g_last_dma_sync_len == 1800U);
+    assert(g_deliver_lock_held_on_queue && g_deliver_lock_held_on_complete);
+    assert(g_last_poll_napi == &idm_napi && !ctx.rx.deliver_lock);
+    assert(g_dma_syncs == 1 && g_last_dma_sync_pa == pa4 && g_last_dma_sync_len == 128U);
     assert(g_rx_check_calls == 1 && g_last_rx_check_data == (g_arena + 4 * 4096U + L1_CACHE_BYTES));
     assert(g_last_rx_check_len == 128);
     assert(g_deliveries == 1 && g_poll_completes == 1 && atomic64_read(&ctx.rx.trap_ok) == 1);
@@ -1043,22 +1708,50 @@ int main(void) {
     mt7996_zte_woe_rx_trap_cb(&dev, &info, &wrap);
     g_rx_check_ret = true;
 
-    /* 5. MLO Link-MAC (TA) alias add / refresh / clear */
+    /* 5. MLO Link-MAC (TA) alias add / refresh / sync / clear + -ENODEV transient */
+    assert(mt7996_mlo_transient(-ENODEV));
+    assert(mt7996_mlo_transient(-EAGAIN) && mt7996_mlo_transient(-EBUSY));
+    assert(!mt7996_mlo_transient(-EINVAL) && !mt7996_mlo_transient(-EOPNOTSUPP));
+
+    /* #1949 P1 #3: flush_amsdu frees pending rx_amsdu[MT_RXQ_RRO_RXDMAD_C] across bands */
+    struct sk_buff *amsdu0 = build_skb(g_arena, 4096);
+    struct sk_buff *amsdu1 = build_skb(g_arena + 4096, 4096);
+    phy0.rx_amsdu[MT_RXQ_RRO_RXDMAD_C].head = amsdu0;
+    phy0.rx_amsdu[MT_RXQ_RRO_RXDMAD_C].tail = &amsdu0;
+    phy1.rx_amsdu[MT_RXQ_RRO_RXDMAD_C].head = amsdu1;
+    phy1.rx_amsdu[MT_RXQ_RRO_RXDMAD_C].tail = &amsdu1;
+    prev_data_frees = g_data_frees;
+    mt7996_zte_woe_rx_flush_amsdu(&dev);
+    assert(g_data_frees == prev_data_frees + 2);
+    assert(!phy0.rx_amsdu[MT_RXQ_RRO_RXDMAD_C].head && !phy0.rx_amsdu[MT_RXQ_RRO_RXDMAD_C].tail);
+    assert(!phy1.rx_amsdu[MT_RXQ_RRO_RXDMAD_C].head && !phy1.rx_amsdu[MT_RXQ_RRO_RXDMAD_C].tail);
+    assert(!ctx.rx.deliver_lock);
+
     struct ieee80211_link_sta l0 = { .addr = {0x02, 0, 0, 0, 0, 0x01} }; /* same as MLD */
     struct ieee80211_link_sta l1 = { .addr = {0x02, 0, 0, 0, 0, 0x11} }; /* distinct 2G TA */
     struct ieee80211_link_sta l2 = { .addr = {0x02, 0, 0, 0, 0, 0x22} }; /* distinct 5G TA */
+    struct mt7996_sta msta_ta = { .deflink.woe_vport = 0 };
     struct ieee80211_sta sta = {
+        .drv_priv = &msta_ta,
         .addr = {0x02, 0, 0, 0, 0, 0x01},
         .mlo = true,
-        .valid_links = BIT(0) | BIT(1) | BIT(2),
+        .valid_links = BIT(0) | BIT(1),
         .deflink = { .addr = {0x02, 0, 0, 0, 0, 0x01} },
         .link = { [0] = &l0, [1] = &l1, [2] = &l2 },
     };
-    mt7996_zte_woe_add_ta_aliases(&ctx, &sta);
-    assert(g_ta_add_calls == 2 && atomic_read(&ctx.rx.ta_alias_cnt) == 2);
+    /* sta_ta_sync is a no-op while unbound (woe_vport == 0) */
+    mt7996_zte_woe_sta_ta_sync(&dev, &sta);
+    assert(g_ta_add_calls == 0 && atomic_read(&ctx.rx.ta_alias_cnt) == 0);
+    /* Once bound, dynamic link addition (add l2) syncs both TA aliases cleanly */
+    msta_ta.deflink.woe_vport = 19;
+    mt7996_zte_woe_sta_ta_sync(&dev, &sta);
+    assert(g_ta_add_calls == 1 && atomic_read(&ctx.rx.ta_alias_cnt) == 1);
+    sta.valid_links = BIT(0) | BIT(1) | BIT(2);
+    mt7996_zte_woe_sta_ta_sync(&dev, &sta);
+    assert(g_ta_del_calls == 1 && g_ta_add_calls == 3 && atomic_read(&ctx.rx.ta_alias_cnt) == 2);
     /* Re-sync refreshes cleanly without leaking slots or inflating ta_alias_cnt */
     mt7996_zte_woe_add_ta_aliases(&ctx, &sta);
-    assert(g_ta_del_calls == 2 && g_ta_add_calls == 4 && atomic_read(&ctx.rx.ta_alias_cnt) == 2);
+    assert(g_ta_del_calls == 3 && g_ta_add_calls == 5 && atomic_read(&ctx.rx.ta_alias_cnt) == 2);
 
     /* 6. Debugfs woe_rx shows all 11 base fields + 9 trap_drop_reasons (exact sum) */
     struct seq_file sf = {0};
@@ -1074,17 +1767,17 @@ int main(void) {
     assert(strstr(sf.buf, "cidx_updates=3 ") != NULL);
     assert(strstr(sf.buf, "ta_aliases=2 ") != NULL);
     assert(strstr(sf.buf, "ser_recycles=1 ") != NULL);
-    assert(strstr(sf.buf, "trap_drop_reasons=hdr:3,tok:0,rep:1,old:1,pn:3,len:0,frag:0,rxchk:1,oom:0\n") != NULL);
+    assert(strstr(sf.buf, "trap_drop_reasons=hdr:3,tok:0,rep:1,old:1,pn:3,len:0,frag:0,rxchk:1,oom:0 ") != NULL);
     /* Verify !ctx zeroed debugfs template also includes trap_drop_reasons */
     dev.mt76.woe = NULL;
     struct seq_file sf0 = {0};
     mt7996_zte_woe_rx_debugfs_show(&dev, &sf0);
-    assert(strstr(sf0.buf, "trap_drop_reasons=hdr:0,tok:0,rep:0,old:0,pn:0,len:0,frag:0,rxchk:0,oom:0\n") != NULL);
+    assert(strstr(sf0.buf, "trap_drop_reasons=hdr:0,tok:0,rep:0,old:0,pn:0,len:0,frag:0,rxchk:0,oom:0 ") != NULL);
     dev.mt76.woe = &ctx;
 
     mt7996_zte_woe_sta_ta_clear(&dev, &sta);
-    assert(g_ta_del_calls == 4 && atomic_read(&ctx.rx.ta_alias_cnt) == 0);
-    assert(!g_rcu && !ctx.rx.trap_lock && !ctx.rx.ta_lock);
+    assert(g_ta_del_calls == 5 && atomic_read(&ctx.rx.ta_alias_cnt) == 0);
+    assert(!g_rcu && !ctx.rx.trap_lock && !ctx.rx.deliver_lock && !ctx.rx.ta_lock);
     return 0;
 }
 """

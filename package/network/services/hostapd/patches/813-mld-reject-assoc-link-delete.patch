@@ -14,7 +14,7 @@ WLAN_STATUS_UNSPECIFIED_FAILURE; other links can still be added/removed.
 ---
 --- a/src/ap/ieee802_11_eht.c
 +++ b/src/ap/ieee802_11_eht.c
-@@ -2275,6 +2275,20 @@
+@@ -2307,6 +2307,20 @@
  			goto add_to_list;
  		}
  

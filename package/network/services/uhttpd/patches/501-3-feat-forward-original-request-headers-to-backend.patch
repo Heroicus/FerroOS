@@ -3,13 +3,14 @@ From: jannson <jannon.wei@gmail.com>
 Date: Tue, 28 Jul 2026 03:13:31 +0000
 Subject: [PATCH 3/3] feat: forward authoritative request headers to backend
 
-Always overwrite client-supplied X-Forwarded-Proto, X-Forwarded-Host, and
-X-Forwarded-Port from uhttpd's authoritative TLS state (cl->tls) and Host
-header so LAN/WAN clients cannot spoof HTTPS or Host origin downstream.
+Always overwrite client-supplied X-Forwarded-Proto, X-Forwarded-Host,
+X-Forwarded-Port, and strip client X-Real-IP from uhttpd's authoritative TLS
+state (cl->tls) and Host header so LAN/WAN clients cannot spoof HTTPS, peer IP,
+or Host origin downstream.
 
 ---
- proxy_prefix.c | 287 ++++++++++++++++++++++++++++++++++++++++++++++---
- 1 file changed, 272 insertions(+), 15 deletions(-)
+ proxy_prefix.c | 288 ++++++++++++++++++++++++++++++++++++++++++++++---
+ 1 file changed, 273 insertions(+), 15 deletions(-)
 
 --- a/proxy_prefix.c
 +++ b/proxy_prefix.c
@@ -296,7 +297,7 @@ header so LAN/WAN clients cannot spoof HTTPS or Host origin downstream.
  
  	out = rewritten;
  	memcpy(out, p->initial, line_end + 2 - p->initial);
-@@ -316,16 +549,32 @@
+@@ -316,16 +549,33 @@
  		line_end = memmem(line, headers_end - line, "\r\n", 2);
  		if (!line_end) {
  			free(rewritten);
@@ -320,7 +321,8 @@ header so LAN/WAN clients cannot spoof HTTPS or Host origin downstream.
 +
 +			if (proxy_header_name_eq(line, name_len, "X-Forwarded-Proto") ||
 +			    proxy_header_name_eq(line, name_len, "X-Forwarded-Host") ||
-+			    proxy_header_name_eq(line, name_len, "X-Forwarded-Port"))
++			    proxy_header_name_eq(line, name_len, "X-Forwarded-Port") ||
++			    proxy_header_name_eq(line, name_len, "X-Real-IP"))
 +				skip = true;
 +
 +			if (!trusted_peer &&
@@ -332,7 +334,7 @@ header so LAN/WAN clients cannot spoof HTTPS or Host origin downstream.
  			memcpy(out, line, line_end + 2 - line);
  			out += line_end + 2 - line;
  		}
-@@ -333,8 +582,15 @@
+@@ -333,8 +583,15 @@
  		line = line_end + 2;
  	}
  
@@ -350,7 +352,7 @@ header so LAN/WAN clients cannot spoof HTTPS or Host origin downstream.
  	memcpy(out, "\r\n", 2);
  	out += 2;
  
-@@ -390,7 +646,7 @@
+@@ -390,7 +647,7 @@
  	p->header_complete = true;
  	ustream_set_read_blocked(cl->us, true);
  

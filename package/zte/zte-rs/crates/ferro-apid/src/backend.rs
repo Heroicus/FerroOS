@@ -2033,15 +2033,19 @@ fn omci_me_class_name(me_class: u64) -> &'static str {
         281 => "Multicast GEM Interworking TP",
         296 => "Ethernet Frame Extended PM",
         309 => "Multicast Ops Profile",
+        310 => "Multicast Subscriber Config",
         312 => "FEC PMHD",
+        318 => "File Transfer Controller",
         329 => "VEIP",
         332 => "增强安全控制 (OMCI Sec)",
         340 => "BBF TR-069 管理服务器",
         347 => "IPv6 主机配置",
+        349 => "Power over Ethernet Control (PoE)",
         65307 => "ZTE 射频私有 ME",
         65314 => "ZTE Wi-Fi VAP 私有配置",
         65315 => "ZTE Wi-Fi VAP 私有策略",
         65320 => "ZTE PON/ANI 扩展 ME",
+        65322 => "ZTE 指示灯私有控制 ME",
         65529 => "CTC 扩展能力 ME",
         65530 => "CTC LOID 认证 ME",
         65280..=65535 => "ZTE 私有 ME",
@@ -3456,6 +3460,21 @@ pub fn handle_fttr_onu_action(
         );
     }
 
+    if let Some(oem_action) = extract_top_json_string(body, "action") {
+        if matches!(
+            oem_action.as_str(),
+            "led_control" | "poe_control" | "poe_status" | "iptv_bind" | "batch_action"
+        ) {
+            return crate::fttr_oem::handle_fttr_oem_action(
+                &oem_action,
+                body,
+                sysroot,
+                board,
+                request_id,
+            );
+        }
+    }
+
     let Some(onu_id) = extract_top_json_u64(body, "onu_id") else {
         return HttpResponse::error_json(
             400,
@@ -4004,7 +4023,7 @@ pub fn handle_ota_status_req(
     } else {
         None
     };
-    handle_ota_status_with_check_error(sysroot, board, check_err.as_deref())
+    ota_status_response(sysroot, board, check_err.as_deref(), None)
 }
 
 fn run_live_ota_cmd(args: &[&str], timeout_ms: u64) -> Result<(i32, String, String), String> {
@@ -4056,13 +4075,26 @@ fn check_heyang_read_only_guard(
 }
 
 pub fn handle_ota_status(sysroot: Option<&Path>, board: &BoardCapabilities) -> HttpResponse {
-    handle_ota_status_with_check_error(sysroot, board, None)
+    ota_status_response(sysroot, board, None, None)
 }
 
-fn handle_ota_status_with_check_error(
+fn ota_cancel_error(result: Result<(i32, String, String), String>) -> Option<(u16, String)> {
+    match result {
+        Ok((0, _, _)) => None,
+        Ok((code, out, err)) => {
+            let detail = extract_json_string(&out, "error")
+                .unwrap_or_else(|| if err.trim().is_empty() { out } else { err });
+            Some((409, format!("zte-ota cancel exit={code}: {}", detail.trim())))
+        }
+        Err(e) => Some((500, format!("zte-ota cancel: {e}"))),
+    }
+}
+
+fn ota_status_response(
     sysroot: Option<&Path>,
     board: &BoardCapabilities,
     check_err_override: Option<&str>,
+    cancel_error: Option<(u16, String, &str)>,
 ) -> HttpResponse {
     let dev = detect_device(sysroot);
     let mut state = OtaState::load(sysroot);
@@ -4083,12 +4115,12 @@ fn handle_ota_status_with_check_error(
 
     let receipt = Receipt5D {
         config_saved: true,
-        runtime_applied: true,
+        runtime_applied: cancel_error.is_none(),
         hw_programmed: HwProgrammed::NotApplicable,
         evidence_verified: EvidenceLevel::Direct,
         rollback_ready: dev.flash_topology.supports_automatic_slot_rollback(),
         stage: ExecutionStage::Observed,
-        health: if failed_marker {
+        health: if failed_marker || cancel_error.is_some() {
             HealthStatus::Failed
         } else if pending_receipt {
             HealthStatus::Degraded
@@ -4122,6 +4154,16 @@ fn handle_ota_status_with_check_error(
     w.kv_str("layout_description", &dev.layout_description);
     w.kv_str("current_version", &dev.current_version);
     w.kv_str("phase", state.phase.as_str());
+    if let Some((_, message, request_id)) = &cancel_error {
+        w.kv_bool("ok", false);
+        w.kv_str("code", "OTA_CANCEL_FAILED");
+        w.kv_str("message", message);
+        w.kv_str("cancel_error", message);
+        w.kv_str("request_id", request_id);
+        w.key_obj("details");
+        w.kv_str("phase", state.phase.as_str());
+        w.end_obj();
+    }
     w.kv_bool("boot_confirmed", boot_confirmed);
     if let Some(ref cc) = check_cache {
         w.kv_bool("update_available", cc.update_available);
@@ -4184,7 +4226,10 @@ fn handle_ota_status_with_check_error(
     w.key("receipt");
     receipt.write_json(&mut w);
     w.end_obj();
-    HttpResponse::json(200, w.into_string())
+    match cancel_error {
+        Some((status, _, id)) => HttpResponse::json(status, w.into_string()).with_header("X-Request-Id", id),
+        None => HttpResponse::json(200, w.into_string()),
+    }
 }
 
 pub fn handle_ota_apply_guard(
@@ -4202,7 +4247,7 @@ pub fn handle_ota_apply_guard(
             } else {
                 None
             };
-            return handle_ota_status_with_check_error(sysroot, board, check_err.as_deref());
+            return ota_status_response(sysroot, board, check_err.as_deref(), None);
         }
         Some("download") => {
             if let Some(resp) = check_heyang_read_only_guard(sysroot, board, request_id) {
@@ -4299,10 +4344,13 @@ pub fn handle_ota_apply_guard(
             return HttpResponse::json(202, w.into_string());
         }
         Some("cancel") => {
-            if is_live_openwrt_sysroot(sysroot) {
-                let _ = run_live_ota_cmd(&["cancel"], 6_000);
-            }
-            return handle_ota_status(sysroot, board);
+            let failure = if is_live_openwrt_sysroot(sysroot) {
+                ota_cancel_error(run_live_ota_cmd(&["cancel"], 6_000))
+                    .map(|(status, msg)| (status, msg, request_id))
+            } else {
+                None
+            };
+            return ota_status_response(sysroot, board, None, failure);
         }
         _ => {}
     }
@@ -4930,6 +4978,19 @@ mod tests {
         let resp_ap = handle_ota_apply_guard(&req_ap, Some(&dir), &board, "req-ota-ap");
         assert_eq!(resp_ap.status, 202);
         assert!(String::from_utf8_lossy(&resp_ap.body).contains(r#""phase":"flashing""#));
+
+        for (result, expected) in [
+            (Err("timeout".into()), 500),
+            (Ok((1, r#"{"error":"busy"}"#.into(), String::new())), 409),
+            (Ok((0, String::new(), String::new())), 200),
+        ] {
+            let failure = ota_cancel_error(result).map(|(status, msg)| (status, msg, "cancel"));
+            let res = ota_status_response(Some(&dir), &board, None, failure);
+            let body = String::from_utf8(res.body).unwrap();
+            assert_eq!(res.status, expected);
+            assert!(body.contains(r#""phase":"ready""#));
+            assert_eq!(body.contains("OTA_CANCEL_FAILED"), expected != 200);
+        }
 
         // Heyang read-only NAND must block OTA download & apply
         let mut hy_board = BoardCapabilities::g100p_17n3_256m();

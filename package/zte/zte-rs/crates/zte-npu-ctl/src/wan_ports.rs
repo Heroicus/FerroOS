@@ -12,6 +12,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use zte_sys::json::JsonWriter;
 use zte_sys::libc_ffi::{copy_str_to_buf, cstr_from_buf, EIO, ENODEV, ENOTTY, EOPNOTSUPP};
+use zte_sys::sysfs::parse_bootargs_vid;
 use zte_sys::uapi_npu::{
     wan_binding_device, zte_npu_wan_binding_req, ZTE_NPU_WAN_BIND_F_FLUSH,
     zte_npu_wan_ports_req, ZTE_NPU_CTL_VERSION, ZTE_NPU_WAN_MAX_PORTS, ZTE_NPU_WAN_OP_GET,
@@ -1316,7 +1317,7 @@ pub fn flush_wan_binding(
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum UsbWanOffload {
     /// SMAC0 / HW Port 1 / internal PHY10 is occupied by an enabled physical GE port
-    /// (e.g. `ge-ports/port@0` label `lan5` on G100S-17N3 / G100P-17N3-256M / G100P-17N6).
+    /// (e.g. `ge-ports/port@0` label `lan2` on G100S-17N3 or `lan5` on G100P).
     /// USB WAN adapters MUST run on Linux software forwarding only.
     UnsupportedSmac0InUse,
     /// Platform is ZX279132, DSA switch mode, or does not enable `zte,direct-multi-port`.
@@ -1408,13 +1409,56 @@ fn dt_node_is_available(fs_ops: &dyn TopologyFs, node_dir: &str) -> bool {
     }
 }
 
+fn chosen_bootargs_vid(fs_ops: &dyn TopologyFs) -> Option<u16> {
+    for path in [
+        "/proc/device-tree/chosen/bootargs",
+        "/sys/firmware/devicetree/base/chosen/bootargs",
+    ] {
+        if let Some(bytes) = fs_ops.read_bytes(path) {
+            if let Some(vid) = parse_bootargs_vid(&bytes) {
+                return Some(vid);
+            }
+        }
+    }
+    None
+}
+
+// Without a live DT label, prefer MDIO0 PHY10, then live /chosen/bootargs vid=,
+// to static board defaults. Distinguishes G100P-17N3 (vid=10 -> lan5) and legacy
+// N3 images from G100S-17N3 (vid=14 -> lan2) on the unified 17N3 compatible.
+fn smac0_fallback(fs_ops: &dyn TopologyFs, model: Option<&str>) -> Option<&'static str> {
+    for name in ["lan2", "lan3", "lan4", "lan5"] {
+        let path = format!("/sys/class/net/{name}/phydev");
+        let target = fs_ops.read_link(&path);
+        if target.as_deref().is_some_and(|p| Path::new(p).ends_with("14f01000.mdio:0a")) {
+            return Some(name);
+        }
+    }
+    let live_vid = chosen_bootargs_vid(fs_ops);
+    let sysinfo = read_dt_cstr(fs_ops, "/tmp/sysinfo/board_name");
+    for board in [model, sysinfo.as_deref()].into_iter().flatten() {
+        let board = board.strip_prefix("zte,").unwrap_or(board);
+        match board.strip_prefix("zxen-").unwrap_or(board) {
+            "g100s-17n3" => return Some(if live_vid == Some(10) { "lan5" } else { "lan2" }),
+            "g100p-17n3-256m" | "g100p-17n6" => return Some("lan5"),
+            _ => {}
+        }
+    }
+    // Older images lacking board metadata exposed PHY10 as lan5.
+    matches!(
+        read_driver_basename(fs_ops, "lan5").as_deref(),
+        Some("zx279133-eth" | "zx279133-ge" | "zx279133-sg351-ge")
+    )
+    .then_some("lan5")
+}
+
 /// Real hardware probe for USB-WAN D-22 / Patch 435 offload capability (P0-05).
 ///
 /// Mirrors kernel `zx279133_usb_smac0_available()` (`K/435:233-284`):
 /// - Checks `/proc/device-tree` (and `/sys/firmware/devicetree/base`) for `ge-ports` /
 ///   `sg351-ge-ports` child `port@*` with `reg == <0>` (SMAC0 / HW Port 1 / internal PHY 10).
 /// - On all three official G100 boards (`g100s-17n3`, `g100p-17n3-256m`, `g100p-17n6`),
-///   `port@0` is enabled with `label = "lan5"`, so this ALWAYS returns
+///   `port@0` is enabled regardless of the LAN label, so this ALWAYS returns
 ///   [`UsbWanOffload::UnsupportedSmac0InUse`] and NEVER falsely claims D-22 hardware offload!
 pub fn probe_usb_wan_offload_with(fs_ops: &dyn TopologyFs) -> UsbWanCapabilityReport {
     let dt_base = if fs_ops.exists("/proc/device-tree/compatible")
@@ -1433,21 +1477,17 @@ pub fn probe_usb_wan_offload_with(fs_ops: &dyn TopologyFs) -> UsbWanCapabilityRe
     let patch435_debugfs_present = fs_ops.exists("/sys/kernel/debug/zx279133-usb");
 
     let Some(base) = dt_base else {
-        // Sysfs fallback: if `lan5` is bound to ZX279133 direct-GE driver, SMAC0 is occupied.
-        if matches!(
-            read_driver_basename(fs_ops, "lan5").as_deref(),
-            Some("zx279133-eth" | "zx279133-ge" | "zx279133-sg351-ge")
-        ) {
+        if let Some(owner) = smac0_fallback(fs_ops, None) {
             return UsbWanCapabilityReport {
                 status: UsbWanOffload::UnsupportedSmac0InUse,
                 board_compatible: None,
-                smac0_occupant_label: Some("lan5".to_string()),
+                smac0_occupant_label: Some(owner.to_string()),
                 smac0_dt_node: None,
                 direct_multi_port: true,
                 dsa_topology,
                 patch435_debugfs_present,
                 forwarding_path: "software_only",
-                reason: "SMAC0/HW Port 1 occupied by physical port 'lan5' (sysfs fallback); USB-WAN D-22 offload unsupported".to_string(),
+                reason: format!("SMAC0 occupied by '{owner}' (fallback); USB-WAN D-22 unsupported"),
             };
         }
         return UsbWanCapabilityReport {
@@ -1476,6 +1516,10 @@ pub fn probe_usb_wan_offload_with(fs_ops: &dyn TopologyFs) -> UsbWanCapabilityRe
         })
         .filter(|s| !s.is_empty());
 
+    let owner = || {
+        let model = read_dt_cstr(fs_ops, &format!("{base}/compatible"));
+        smac0_fallback(fs_ops, model.as_deref())
+    };
     let eth_node = format!("{base}/soc/ethernet@19000000");
     let direct_multi_port = fs_ops.exists(&format!("{eth_node}/zte,direct-multi-port"));
 
@@ -1488,7 +1532,7 @@ pub fn probe_usb_wan_offload_with(fs_ops: &dyn TopologyFs) -> UsbWanCapabilityRe
         return UsbWanCapabilityReport {
             status: UsbWanOffload::UnsupportedPlatformTopology,
             board_compatible,
-            smac0_occupant_label: None,
+            smac0_occupant_label: owner().map(str::to_owned),
             smac0_dt_node: None,
             direct_multi_port,
             dsa_topology,
@@ -1537,6 +1581,7 @@ pub fn probe_usb_wan_offload_with(fs_ops: &dyn TopologyFs) -> UsbWanCapabilityRe
                     || child == "port@0";
                 if reg_zero {
                     let label = read_dt_cstr(fs_ops, &format!("{child_path}/label"))
+                        .or_else(|| owner().map(str::to_owned))
                         .unwrap_or_else(|| "smac0".to_string());
                     return UsbWanCapabilityReport {
                         status: UsbWanOffload::UnsupportedSmac0InUse,
@@ -1557,21 +1602,18 @@ pub fn probe_usb_wan_offload_with(fs_ops: &dyn TopologyFs) -> UsbWanCapabilityRe
         }
     }
 
-    // 4. Secondary sysfs check: if `lan5` exists on ZX279133 GE driver despite minimal DT fixture
-    if matches!(
-        read_driver_basename(fs_ops, "lan5").as_deref(),
-        Some("zx279133-eth" | "zx279133-ge" | "zx279133-sg351-ge")
-    ) {
+    // 4. Incomplete DT: never treat a known G100 direct port as free.
+    if let Some(owner) = owner() {
         return UsbWanCapabilityReport {
             status: UsbWanOffload::UnsupportedSmac0InUse,
             board_compatible,
-            smac0_occupant_label: Some("lan5".to_string()),
+            smac0_occupant_label: Some(owner.to_string()),
             smac0_dt_node: None,
             direct_multi_port,
             dsa_topology,
             patch435_debugfs_present,
             forwarding_path: "software_only",
-            reason: "SMAC0 occupied by active netdev 'lan5'; USB-WAN D-22 hardware offload unsupported".to_string(),
+            reason: format!("SMAC0 occupied by '{owner}' (fallback); USB-WAN D-22 unsupported"),
         };
     }
 
@@ -2560,12 +2602,43 @@ mod tests {
     }
 
     #[test]
+    fn usb_wan_smac0_prefers_phy_over_model_without_port_label() {
+        let root = TempRoot::new("usb_n3");
+        root.write("tmp/sysinfo/board_name", b"zte,g100s-17n3\n");
+        root.write("sys/kernel/debug/zx279133-usb", b"ready\n");
+        root.mk_netdev("lan2", Some("zx279133-ge"));
+        root.mk_netdev("lan5", Some("zx279133-ge"));
+        let check = |owner| {
+            let rep = probe_usb_wan_offload_with(&root.fs());
+            assert_eq!(rep.status, UsbWanOffload::UnsupportedSmac0InUse);
+            assert_eq!(rep.smac0_occupant_label.as_deref(), Some(owner));
+            assert_eq!(rep.forwarding_path, "software_only");
+        };
+        check("lan2");
+        root.write("tmp/sysinfo/board_name", b"zte,g100p-17n6\n");
+        check("lan5");
+        symlink("../../14f01000.mdio:0a", root.0.join("sys/class/net/lan2/phydev")).unwrap();
+        check("lan2");
+        fs::remove_file(root.0.join("sys/class/net/lan2/phydev")).unwrap();
+        root.write("tmp/sysinfo/board_name", b"zte,zxen-g100s-17n3\n");
+        check("lan2");
+        symlink("../../14f01000.mdio:0a", root.0.join("sys/class/net/lan5/phydev")).unwrap();
+        check("lan5");
+        root.write("proc/device-tree/compatible", b"zte,g100s-17n3\0zte,zx279133\0");
+        root.write("proc/device-tree/soc/ethernet@19000000/zte,direct-multi-port", b"");
+        check("lan5");
+        root.write("proc/device-tree/soc/ethernet@19000000/ge-ports/port@0/label", b"lan2\0");
+        check("lan2");
+    }
+
+    #[test]
     fn p005_usb_wan_dtb_truth_probe_reports_unsupported_smac0_in_use_on_all_three_g100_boards() {
-        // Replicate exact formal DTB layout of all three G100 boards (`ge-ports/port@0` -> `lan5`)
-        for compat in [
-            "zte,g100s-17n3\0zte,zx279133\0",
-            "zte,g100p-17n3-256m\0zte,zx279133\0",
-            "zte,g100p-17n6\0zte,zx279133\0",
+        // Exercise current and legacy DT labels
+        for (compat, owner) in [
+            ("zte,g100s-17n3\0zte,zx279133\0", "lan2"),
+            ("zte,g100s-17n3\0zte,zx279133\0", "lan5"), // legacy DT takes precedence
+            ("zte,g100p-17n3-256m\0zte,zx279133\0", "lan5"),
+            ("zte,g100p-17n6\0zte,zx279133\0", "lan5"),
         ] {
             let root = TempRoot::new("usb_dtb_g100");
             root.write("proc/device-tree/compatible", compat.as_bytes());
@@ -2587,7 +2660,7 @@ mod tests {
             );
             root.write(
                 "proc/device-tree/soc/ethernet@19000000/ge-ports/port@0/label",
-                b"lan5\0",
+                format!("{owner}\0").as_bytes(),
             );
             root.write(
                 "proc/device-tree/soc/ethernet@19000000/ge-ports/port@1/reg",
@@ -2595,7 +2668,7 @@ mod tests {
             );
             root.write(
                 "proc/device-tree/soc/ethernet@19000000/ge-ports/port@1/label",
-                b"lan2\0",
+                if owner == "lan2" { b"lan5\0" } else { b"lan2\0" },
             );
 
             let rep = probe_usb_wan_offload_with(&root.fs());
@@ -2605,12 +2678,12 @@ mod tests {
                 "board {compat} MUST report UnsupportedSmac0InUse"
             );
             assert!(!rep.status.is_hw_supported());
-            assert_eq!(rep.smac0_occupant_label.as_deref(), Some("lan5"));
+            assert_eq!(rep.smac0_occupant_label.as_deref(), Some(owner));
             assert_eq!(rep.forwarding_path, "software_only");
             let json = rep.to_json();
             assert!(json.contains("\"status\":\"unsupported_smac0_in_use\""));
             assert!(json.contains("\"usb_wan_d22_supported\":false"));
-            assert!(json.contains("\"smac0_occupant_label\":\"lan5\""));
+            assert!(json.contains(&format!("\"smac0_occupant_label\":\"{owner}\"")));
         }
 
         // Positive control: a 3-GE board (e.g. f7615uv3b) with NO port@0 and live Patch 435 debugfs
@@ -3008,5 +3081,49 @@ mod tests {
             0
         );
         assert!(*ctl.calls.borrow() > calls_before_expiry);
+    }
+
+    #[test]
+    fn smac0_fallback_honors_chosen_bootargs_vid10_vs_vid14_on_unified_17n3() {
+        let root = TempRoot::new("vid_smac0");
+        root.write(
+            "proc/device-tree/compatible",
+            b"zte,g100s-17n3\0zte,zx279133\0",
+        );
+        root.write(
+            "proc/device-tree/soc/ethernet@19000000/zte,direct-multi-port",
+            b"",
+        );
+        root.write(
+            "proc/device-tree/soc/ethernet@19000000/zte,companion-fttr",
+            b"",
+        );
+        let fs_ops = root.fs();
+
+        // No bootargs -> G100S-17N3 default (lan2, vid=14)
+        let rep_def = probe_usb_wan_offload_with(&fs_ops);
+        assert_eq!(rep_def.status, UsbWanOffload::UnsupportedSmac0InUse);
+        assert_eq!(rep_def.smac0_occupant_label.as_deref(), Some("lan2"));
+        assert_eq!(crate::fttr::probe_fttr_capabilities_with(&fs_ops).board_vid, Some(14));
+
+        // vid=10 (G100P-17N3) -> lan5, vid=10
+        root.write(
+            "proc/device-tree/chosen/bootargs",
+            b"console=ttyS0,115200 vid=10 patch=9ff70000\0",
+        );
+        let rep10 = probe_usb_wan_offload_with(&fs_ops);
+        assert_eq!(rep10.status, UsbWanOffload::UnsupportedSmac0InUse);
+        assert_eq!(rep10.smac0_occupant_label.as_deref(), Some("lan5"));
+        assert_eq!(crate::fttr::probe_fttr_capabilities_with(&fs_ops).board_vid, Some(10));
+
+        // vid=14 (G100S-17N3) -> lan2, vid=14
+        root.write(
+            "proc/device-tree/chosen/bootargs",
+            b"console=ttyS0,115200 vid=14 patch=9ff70000\0",
+        );
+        let rep14 = probe_usb_wan_offload_with(&fs_ops);
+        assert_eq!(rep14.status, UsbWanOffload::UnsupportedSmac0InUse);
+        assert_eq!(rep14.smac0_occupant_label.as_deref(), Some("lan2"));
+        assert_eq!(crate::fttr::probe_fttr_capabilities_with(&fs_ops).board_vid, Some(14));
     }
 }

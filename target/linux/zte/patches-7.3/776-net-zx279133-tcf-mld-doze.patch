@@ -1,0 +1,198 @@
+Subject: [PATCH] net: zx279133: pace confirmed MLD doze on the owned TCF queue
+
+Keep the existing firmware WCID and BSS. Only pace a live direct route
+on a private G100S queue, restore before unpin, and keep the original
+IDM path for all non-eligible peers. Never change shared ring selection.
+
+--- a/include/linux/zte_woe.h
++++ b/include/linux/zte_woe.h
+@@ -545,6 +545,7 @@
+  * Only an existing MLD link output owned by this WCID and MAC may change.
+  */
+ int zte_wifi_mld_ps_set(u16 wcid, u8 vport, const u8 *mac, bool asleep);
++int zte_wifi_mld_tcf_doze_gen(u16 wcid, u8 vport, const u8 *mac, u32 gen);
+ int zte_wifi_mld_ps_set_gen(u16 wcid, u8 vport, const u8 *mac, bool asleep, u32 gen);
+ /* Start gated until the radio has bound and rechecked the live WCID. */
+ int zte_wifi_mld_add_ps(struct net_device *dev, const u8 *bssid, u8 bss_idx,
+--- a/drivers/net/ethernet/zte/zx279133-wifi.h
++++ b/drivers/net/ethernet/zte/zx279133-wifi.h
+@@ -236,6 +236,8 @@
+ void zx279133_wifi_sync_rls_irq(void);
+ void __iomem *zx279133_wifi_get_nppt_base(void);
+ int zx279133_tcf_start_locked(struct zx279133_eth *eth, bool requested);
++int zx279133_tcf_doze_locked(struct zx279133_eth *eth,
++			      const struct zx279133_wifi_sta_entry *sta, bool doze);
+ int zx279133_tcf_depth_locked(struct zx279133_eth *eth, u16 qid, u32 *depth);
+ int zx279133_tcf_layout_locked(struct zx279133_eth *eth);
+ int zx279133_tcf_ser_locked(struct zx279133_eth *eth);
+--- a/drivers/net/ethernet/zte/zx279133-woe.c
++++ b/drivers/net/ethernet/zte/zx279133-woe.c
+@@ -5302,6 +5302,54 @@
+ 	return ret;
+ }
+ 
++/* The slot, generation and parent policy are pinned by the caller.
++ * Only the scheduler's per-queue token buckets change. Do not redirect
++ * other clients sharing the same ring or any multicast traffic.
++ */
++int zx279133_tcf_doze_locked(struct zx279133_eth *eth,
++			      const struct zx279133_wifi_sta_entry *sta, bool doze)
++{
++	struct zx133_tcf_book *b = &eth->tcf;
++	struct zx133_tcf_owner *o;
++	u32 gate, qid;
++	int ret;
++
++	lockdep_assert_held(&eth->datapath_lock);
++	if (!b->enabled || sta->sta_slot >= ARRAY_SIZE(b->owner))
++		return doze ? -EOPNOTSUPP : 0;
++	o = &b->owner[sta->sta_slot];
++	if (!doze && !o->doze)
++		return 0;
++	if (!sta->mld5 || !zx133_tcf_matches(o, sta) ||
++	    zx133_tcf_route(b, sta->sta_slot * 8U, sta->band_idx, &qid) ||
++	    qid != o->qid || qid == zx133_tcf_default(sta->band_idx))
++		return -ESTALE;
++	if (!eth->hardware_prepared || !eth->qmg_prepared || !eth->woe_sch_prepared)
++		return -ENODEV;
++	if (doze == o->doze)
++		return 0;
++
++	mutex_lock(&eth->np_ind_lock);
++	gate = zx279133_nppt_gate_get(eth, BIT(6));
++	ret = zx133_tcf_shape(eth->base, qid, doze,
++			      &o->saved_fill, &o->saved_cap);
++	zx279133_nppt_gate_put(eth, gate);
++	mutex_unlock(&eth->np_ind_lock);
++	if (ret) {
++		o->pace_errors++;
++		if (ret == -EUCLEAN)
++			o->doze = true; /* quarantine until verified restore */
++		return ret;
++	}
++
++	o->doze = doze;
++	if (doze)
++		o->pace_on++;
++	else
++		o->pace_off++;
++	return 0;
++}
++
+ /* Compare all direct TCF fields. The reserved region is fixed by the
+  * checked S-board binding above; WOE is within this NPPT mapping.
+  */
+--- a/drivers/net/ethernet/zte/zx279133-wifi.c
++++ b/drivers/net/ethernet/zte/zx279133-wifi.c
+@@ -2922,8 +2922,10 @@
+ }
+ EXPORT_SYMBOL_GPL(zte_wifi_mld_generation);
+ 
+-static int zx279133_mld_ps_set(u16 wcid, u8 vport, const u8 *mac, bool asleep, u32 gen)
+-{
++static int zx279133_mld_ps_set(u16 wcid, u8 vport, const u8 *mac, bool asleep,
++			       u32 gen, bool doze)
++{
++	struct zx279133_wifi_sta_entry snap;
+ 	struct zx279133_wifi_slot *child, *parent;
+ 	struct zx279133_wifi_sta_entry *sta;
+ 	struct zx279133_eth *eth;
+@@ -2965,7 +2967,21 @@
+ 	/* The STA worker holds datapath_lock while taking and publishing
+ 	 * its snapshot. A pending admission or reset can safely inherit PS.
+ 	 */
++	if (doze && (sta->dirty || sta->mld_ps || child->mld_ps_active)) {
++		ret = -EOPNOTSUPP;
++		goto release;
++	}
++	snap = *sta;
+ 	if (sta->dirty) {
++		spin_unlock_irqrestore(&eth->wifi_sta_lock, flags);
++		ret = zx279133_tcf_doze_locked(eth, &snap, false);
++		spin_lock_irqsave(&eth->wifi_sta_lock, flags);
++		if (ret)
++			goto release;
++		if (!zx279133_mld_ps_owned(eth, child, wcid, vport, mac)) {
++			ret = -ESTALE;
++			goto release;
++		}
+ 		sta->mld_ps = asleep;
+ 		ret = 0;
+ 		goto release;
+@@ -2982,9 +2998,26 @@
+ 		ret = -EAGAIN;
+ 		goto unlock;
+ 	}
+-	ret = zx279133_np_mld_ps_locked(eth, vport, child->mld5_bssid,
+-					 child->bss_idx, parent->mld5_policy,
+-					 child->band_idx, asleep);
++	if (doze) {
++		ret = zx279133_np_mld_verify_locked(eth, vport, child->mld5_bssid,
++						     child->bss_idx, parent->mld5_policy,
++						     child->band_idx);
++		if (!ret) {
++			ret = zx279133_tcf_doze_locked(eth, &snap, true);
++			if (ret && ret != -EUCLEAN) {
++				/* Clean failure: caller must take the IDM route. */
++				ret = -EOPNOTSUPP;
++				goto unlock;
++			}
++		}
++	} else {
++		/* Gate new arrivals first if abandoning hardware buffering. */
++		ret = zx279133_np_mld_ps_locked(eth, vport, child->mld5_bssid,
++						 child->bss_idx, parent->mld5_policy,
++						 child->band_idx, asleep);
++		if (!ret)
++			ret = zx279133_tcf_doze_locked(eth, &snap, false);
++	}
+ 	spin_lock_irqsave(&eth->wifi_sta_lock, flags);
+ 	if (!zx279133_mld_ps_owned(eth, child, wcid, vport, mac)) {
+ 		ret = -ESTALE;
+@@ -3031,13 +3064,21 @@
+ {
+ 	if (!gen)
+ 		return -ESTALE;
+-	return zx279133_mld_ps_set(wcid, vport, mac, asleep, gen);
++	return zx279133_mld_ps_set(wcid, vport, mac, asleep, gen, false);
+ }
+ EXPORT_SYMBOL_GPL(zte_wifi_mld_ps_set_gen);
+ 
++int zte_wifi_mld_tcf_doze_gen(u16 wcid, u8 vport, const u8 *mac, u32 gen)
++{
++	if (!gen)
++		return -ESTALE;
++	return zx279133_mld_ps_set(wcid, vport, mac, false, gen, true);
++}
++EXPORT_SYMBOL_GPL(zte_wifi_mld_tcf_doze_gen);
++
+ int zte_wifi_mld_ps_set(u16 wcid, u8 vport, const u8 *mac, bool asleep)
+ {
+-	return zx279133_mld_ps_set(wcid, vport, mac, asleep, 0);
++	return zx279133_mld_ps_set(wcid, vport, mac, asleep, 0, false);
+ }
+ EXPORT_SYMBOL_GPL(zte_wifi_mld_ps_set);
+ 
+@@ -3166,6 +3207,9 @@
+ 		return 0;
+ 	if (!zx133_tcf_matches(&b->owner[s->sta_slot], s))
+ 		return -ESTALE;
++	ret = zx279133_tcf_doze_locked(eth, s, false);
++	if (ret)
++		return ret;
+ 	ret = zx279133_tcf_depth_locked(eth, qid, &depth);
+ 	if (!ret && !depth) {
+ 		udelay(2);
+@@ -5378,9 +5422,10 @@
+ 			if (!o->qid)
+ 				continue;
+ 			ret = zx279133_tcf_depth_locked(eth, o->qid, &depth);
+-			seq_printf(s, "slot=%u wcid=%u band=%u port=%u qid=%u shared=%u count_status=%d pending=%u\n",
++			seq_printf(s, "slot=%u wcid=%u band=%u port=%u qid=%u shared=%u count_status=%d pending=%u doze=%u pace_on=%u pace_off=%u pace_errors=%u\n",
+ 				   i, o->wcid, o->band, o->port, o->qid,
+-				   o->qid == zx133_tcf_default(o->band), ret, depth);
++				   o->qid == zx133_tcf_default(o->band), ret, depth,
++				   o->doze, o->pace_on, o->pace_off, o->pace_errors);
+ 		}
+ 	}
+ 	mutex_unlock(&eth->datapath_lock);

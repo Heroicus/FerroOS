@@ -1,0 +1,155 @@
+From: FerroOS Kernel <kernel@ferroos.local>
+Subject: [PATCH] mt7996: prefer awake 5 GHz link across all MLO TIDs and early-gate WOE PS on 5 GHz RX PM
+
+Port the proven 3.3.1 MLO host TX link selection onto 2026-12 mt76:
+- When negotiated TTLM is inactive, select an awake MLO link and prefer
+  5 GHz (higher phy_idx) across all TIDs instead of spraying odd TIDs
+  (TID 1/3/5/7) onto the 20 MHz 2.4 GHz link or onto sleeping links.
+- Add a lock-free hot-path check on verified 5 GHz MLO RX PM bits to
+  pause WOE direct TX immediately on PM=1 before MCU PS_SYNC arrives,
+  while keeping MCU PS_SYNC as the sole owner of MT_WCID_FLAG_PS.
+
+diff --git a/mt7996/mac.c b/mt7996/mac.c
+index 560d99c..0cfd9e6 100644
+--- a/mt7996/mac.c
++++ b/mt7996/mac.c
+@@ -657,6 +657,29 @@ mt7996_mac_fill_rx(struct mt7996_dev *dev, enum mt76_rxq_id q,
+ 		}
+ 	}
+ 
++	/* Early WOE PS gate on verified 5 GHz MLO RX PM bits before MCU
++	 * PS_SYNC arrives; MCU remains sole owner of MT_WCID_FLAG_PS.
++	 */
++	if (mt76_zte_woe_active(&dev->mt76) && unicast && status->wcid &&
++	    status->wcid->sta && status->wcid->phy_idx == MT_BAND1 &&
++	    !(status->flag & (RX_FLAG_FAILED_FCS_CRC | RX_FLAG_ONLY_MONITOR)) &&
++	    (!hdr_trans || (rxd1 & MT_RXD1_NORMAL_GROUP_4)) &&
++	    ieee80211_is_data(fc)) {
++		struct mt7996_sta_link *link;
++		struct ieee80211_sta *sta = wcid_to_sta(status->wcid);
++		u8 pm = ieee80211_has_pm(fc) ? 2 : 1;
++
++		link = container_of(status->wcid, struct mt7996_sta_link, wcid);
++		if (sta && sta->mlo && READ_ONCE(link->woe_vport) &&
++		    READ_ONCE(link->woe_rx_pm) != pm) {
++			WRITE_ONCE(link->woe_rx_pm, pm);
++			if (pm == 2)
++				mt7996_zte_woe_ps_event(dev, link, true);
++			else if (!test_bit(MT_WCID_FLAG_PS, &status->wcid->flags))
++				mt7996_zte_woe_ps_event(dev, link, false);
++		}
++	}
++
+ 	if (!status->wcid || !ieee80211_is_data_qos(fc))
+ 		return 0;
+ 
+@@ -1195,6 +1218,56 @@ mt7996_tx_group_stopped(struct mt7996_vif *mvif, struct mt76_wcid *wcid)
+ 	return mlink && mlink->wcid == wcid;
+ }
+ 
++static bool
++mt7996_mlo_tx_link_usable(struct mt7996_dev *dev, struct ieee80211_vif *vif,
++			  struct ieee80211_sta *sta,
++			  struct mt7996_sta_link *link, u8 link_id)
++{
++	return link && link_id < IEEE80211_MLD_MAX_NUM_LINKS &&
++	       link->wcid.sta && !link->wcid.sta_disabled &&
++	       !link->wcid.offchannel && link->wcid.link_valid &&
++	       link->wcid.link_id == link_id &&
++	       (!vif || (READ_ONCE(vif->active_links) & BIT(link_id))) &&
++	       (READ_ONCE(sta->valid_links) & BIT(link_id)) &&
++	       mt76_wcid_ptr(dev, link->wcid.idx) == &link->wcid;
++}
++
++static u8
++mt7996_mlo_tx_link_id(struct mt7996_dev *dev, struct ieee80211_vif *vif,
++		      struct ieee80211_sta *sta, struct mt7996_sta *msta)
++{
++	u8 def_id = READ_ONCE(msta->deflink_id);
++	u8 sec_id = READ_ONCE(msta->seclink_id);
++	struct mt7996_sta_link *def, *sec;
++	bool def_ok, sec_ok, def_ps, sec_ps;
++
++	if (def_id >= IEEE80211_MLD_MAX_NUM_LINKS ||
++	    sec_id >= IEEE80211_MLD_MAX_NUM_LINKS ||
++	    sec_id == def_id)
++		return def_id;
++
++	def = mt7996_sta_link(msta, def_id);
++	sec = mt7996_sta_link(msta, sec_id);
++	def_ok = mt7996_mlo_tx_link_usable(dev, vif, sta, def, def_id);
++	sec_ok = mt7996_mlo_tx_link_usable(dev, vif, sta, sec, sec_id);
++	if (!sec_ok)
++		return def_id;
++	if (!def_ok)
++		return sec_id;
++
++	def_ps = test_bit(MT_WCID_FLAG_PS, &def->wcid.flags);
++	sec_ps = test_bit(MT_WCID_FLAG_PS, &sec->wcid.flags);
++	if (def_ps != sec_ps)
++		return def_ps ? sec_id : def_id;
++	if (def_ps)
++		return def_id;
++
++	/* Prefer 5 GHz (higher phy_idx) across all TIDs when both links are
++	 * awake so odd TIDs do not spill onto the narrow 2.4 GHz link.
++	 */
++	return (sec->wcid.phy_idx > def->wcid.phy_idx) ? sec_id : def_id;
++}
++
+ int mt7996_tx_prepare_skb(struct mt76_dev *mdev, void *txwi_ptr,
+ 			  enum mt76_txq_id qid, struct mt76_wcid *wcid,
+ 			  struct ieee80211_sta *sta,
+@@ -1245,7 +1318,10 @@ int mt7996_tx_prepare_skb(struct mt76_dev *mdev, void *txwi_ptr,
+ 		   (is_8023 || (ieee80211_is_data_qos(hdr->frame_control) &&
+ 				ieee80211_is_data_present(hdr->frame_control)))) {
+ 		tid = tx_info->skb->priority & IEEE80211_QOS_CTL_TID_MASK;
+-		link_id = (tid % 2) ? msta->seclink_id : msta->deflink_id;
++		if (READ_ONCE(msta->neg_ttlm.valid))
++			link_id = (tid % 2) ? msta->seclink_id : msta->deflink_id;
++		else
++			link_id = mt7996_mlo_tx_link_id(dev, vif, sta, msta);
+ 	} else if (msta && pae && !is_8023) {
+ 		link_id = mt7996_sta_tx_enabled_link_get(msta, wcid->link_id,
+ 							 skb_get_queue_mapping(tx_info->skb));
+@@ -1295,7 +1371,7 @@ int mt7996_tx_prepare_skb(struct mt76_dev *mdev, void *txwi_ptr,
+ 	if (mt7996_tx_group_stopped(mvif, wcid))
+ 		return MT76_TX_DROPPED;
+ 
+-	if (tid >= 0)
++	if (tid >= 0 && READ_ONCE(msta->neg_ttlm.valid))
+ 		tx_wcid = mt7996_sta_tx_tid_wcid(msta, wcid, tid);
+ 	else
+ 		tx_wcid = mt7996_get_tx_wcid(wcid);
+@@ -2848,6 +2924,7 @@ void mt7996_mac_sta_ps_set(struct mt7996_dev *dev, struct mt76_wcid *wcid,
+ 	struct mt7996_sta_link *msta_link;
+ 
+ 	msta_link = container_of(wcid, struct mt7996_sta_link, wcid);
++	WRITE_ONCE(msta_link->woe_rx_pm, 0);
+ 	mt76_sta_ps_transition(&dev->mt76, wcid, ps);
+ 	mt7996_mac_sta_ps_update(dev, msta_link->sta);
+ 	if (mt76_zte_woe_active(&dev->mt76))
+diff --git a/mt7996/main.c b/mt7996/main.c
+index edc1eb9..ed1331e 100644
+--- a/mt7996/main.c
++++ b/mt7996/main.c
+@@ -2148,6 +2148,7 @@ mt7996_mac_sta_init_link(struct mt7996_dev *dev,
+ 	atomic_set(&msta_link->free_v7_s3_r16_zero, 0);
+ 	msta_link->sta = msta;
+ 	msta_link->woe_vport = 0;
++	msta_link->woe_rx_pm = 0;
+ 	msta_link->woe_ptk_ready = false;
+ 	msta_link->woe_mld_secure = false;
+ 	msta_link->woe_retry = false;
+diff --git a/mt7996/mt7996.h b/mt7996/mt7996.h
+index 13612b7..8dd74e4 100644
+--- a/mt7996/mt7996.h
++++ b/mt7996/mt7996.h
+@@ -299,6 +299,7 @@ struct mt7996_sta_link {
+ 	bool woe_ptk_ready;
+ 	bool woe_mld_secure;
+ 	u8 woe_vport; /* non-zero until the NPU acknowledges withdrawal */
++	u8 woe_rx_pm; /* 0 unknown, 1 PM clear, 2 PM set */
+ 	bool connected;
+ 	bool sta_rec_active;
+ 	bool sta_rec_reserved;

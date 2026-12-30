@@ -381,8 +381,18 @@ pub fn probe_fttr_capabilities_with(fs_ops: &dyn TopologyFs) -> FttrCapabilityMa
             "/sys/firmware/devicetree/base/soc/ethernet@19000000/zte,companion-miniolt",
         );
 
+    let live_vid = [
+        "/proc/device-tree/chosen/bootargs",
+        "/sys/firmware/devicetree/base/chosen/bootargs",
+    ]
+    .into_iter()
+    .find_map(|p| fs_ops.read_bytes(p).and_then(|b| zte_sys::sysfs::parse_bootargs_vid(&b)));
+
     match board_id {
-        FttrBoardId::G100s17n3 => FttrCapabilityMatrix::build_17n3(FttrBoardId::G100s17n3, 14, dt_fttr),
+        FttrBoardId::G100s17n3 => {
+            let vid = if live_vid == Some(10) { 10 } else { 14 };
+            FttrCapabilityMatrix::build_17n3(FttrBoardId::G100s17n3, vid, dt_fttr)
+        }
         FttrBoardId::G100p17n3_256m => {
             FttrCapabilityMatrix::build_17n3(FttrBoardId::G100p17n3_256m, 10, dt_fttr)
         }

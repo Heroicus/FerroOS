@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0-only
-// FerroOS 6.1.5 Unified WAN Mode Switcher, Broadband Dial, Multi-WAN Load Balancing & Policy Routing
+// FerroOS 6.2.0 Unified WAN Mode Switcher, Broadband Dial, Multi-WAN Load Balancing & Policy Routing
 
 import { createCircuitPanel } from '../../lib/workbench.js';
 import {
-  h, createAutoRefresh, isUserBusyIn, preserveUiState, fmtBytes, fmtDuration, renderAlert, renderBadge, renderButton, renderCard,
+  h, patchChildren, createAutoRefresh, isUserBusyIn, preserveUiState, fmtBytes, fmtDuration, renderAlert, renderBadge, renderButton, renderCard,
   renderDataTable, renderField, renderModalActions, renderPasswordToggle,
   renderSelect, renderStatTile, renderSwitchRow,
 } from '../../lib/ui-kit.js';
@@ -13,6 +13,7 @@ import {
   mkActionFoot, mkChoice, mkHead, mkIn, openConfirmModal, openDialLogModal,
   parseErrors, renderErrorBox,
 } from './common.js';
+import { renderUplinkWizardCard } from './pon-oem-extras.js';
 
 export { openDialLogModal };
 
@@ -108,7 +109,7 @@ function openWanModeModal(ctx, target, wm, onReload) {
       h('dt', null, '已存宽带账号'), h('dd', { class: 'mono' }, wm.wan_username || '未填写'),
       h('dt', null, '已存宽带密码'), h('dd', null, wm.has_wan_password ? '已保留' : '未设置'),
       h('dt', null, '上联物理接口'), h('dd', { class: 'mono' }, `${wm.wan_device || 'pon'}${Number(wm.wan_vlan) > 0 ? ` (VLAN ${wm.wan_vlan})` : ''}`),
-      h('dt', null, '归还局域网口'), h('dd', { class: 'mono' }, `${pShort(wm.bridge_port || 'lan1')} → br-lan`)));
+      h('dt', null, '归还局域网口'), h('dd', { class: 'mono' }, `${pShort(wm.bridge_port || 'lan1')} → 局域网`)));
   }
 
   ctx.store.openModal(toBr ? '切换为光猫桥接模式' : '切回路由拨号模式', body, mkActionFoot(ctx, {
@@ -250,7 +251,7 @@ function openRouteModal(ctx, wanOpts, route, onSaved) {
   const typeSel = renderSelect([['cidr', '目标 IP / 网段 (CIDR)'], ['domain', '目标域名 (Domain)']], route?.match_type || 'cidr', { disabled: dis });
   const valIn = mkIn(route?.value || '', (route?.match_type || 'cidr') === 'domain' ? 'example.com' : '1.2.3.0/24（已填源终端时留空代表全部目标）', dis);
   const wanSel = renderSelect(wanOpts, route?.wan_iface || wanOpts[0]?.[0] || 'wan', { disabled: dis }, (v) => v.toUpperCase());
-  const enChk = h('input', { type: 'checkbox', checked: route ? route.enabled !== false : true, disabled: dis });
+  const enChk = h('input', { type: 'checkbox', class: 'apple-switch', checked: route ? route.enabled !== false : true, disabled: dis });
   typeSel.addEventListener('change', () => { valIn.placeholder = typeSel.value === 'domain' ? 'example.com' : '1.2.3.0/24（已填源终端时留空代表全部目标）'; });
 
   const go = renderButton(isEdit ? '保存规则' : '添加规则', 'btn-primary', async () => {
@@ -285,13 +286,15 @@ function openRouteModal(ctx, wanOpts, route, onSaved) {
 
 export async function renderMultiwanTab(ctx, subRoute = '') {
   const dis = ctx.api.isReplayMode();
-  const circuits = ['multiwan', 'routes', 'balance'].includes(subRoute) ? createCircuitPanel(ctx, 'multiwan') : null;
+  const circuits = ['multiwan', 'routes', 'balance', 'uplink'].includes(subRoute) ? createCircuitPanel(ctx, 'multiwan') : null;
   const section = (key, title) => h('section', { class: 'stack mw-' + key, 'aria-label': title });
+  const uplinkHost = section('uplink', '单/双上行模式一键向导');
   const dial = section('dial', '上网模式与拨号');
   const balance = section('balance', '多线负载与分流');
   const routes = section('routes', '自定义策略路由');
   const wrap = h('div', { class: 'stack mw-workbench' },
     circuits?.el, dis ? renderBadge('info', '只读回放') : null,
+    uplinkHost,
     h('div', { class: 'mw-workspace' }, dial, balance, routes));
   let frame, disposed = false;
   let readSeq = 0, lineSeq = 0, policySeq = 0, revision = 0, saving = false;
@@ -386,30 +389,31 @@ export async function renderMultiwanTab(ctx, subRoute = '') {
     const name = line.logical_wan_id;
     const stop = isOnline(line), label = stop ? '停止' : '启动';
     if (stop && line.protected) return null;
-    const run = async () => {
+    const run = async (ev) => {
       if (ctx.api.isReplayMode() || switching.has(name) || redialing.has(name)) return;
+      const btnNode = ev?.currentTarget || button.__ferroLive || button;
       switching.add(name);
-      button.disabled = true;
-      button.textContent = label + '中…';
+      btnNode.disabled = true;
+      btnNode.textContent = label + '中…';
       try {
         const res = await ctx.api.post('/api/wan/interfaces', { action: stop ? 'stop' : 'start', name }, { timeoutMs: WAN_WRITE_TIMEOUT_MS });
         if (res?.ok === false || res?.error) throw new Error(res.message || res.error || '操作失败');
         ctx.store.toast(res?.message || `${name.toUpperCase()} 操作完成`, 'ok');
         switching.delete(name);
-        await loadAll();
+        await Promise.all([loadAll(), uplinkLoaded ? Promise.resolve() : loadUplinkWizard()]);
       } catch (e) {
         ctx.store.toast(`${label}失败：${e?.message || e}`, 'danger');
       } finally {
         switching.delete(name);
-        button.disabled = dis;
-        button.textContent = label;
+        btnNode.disabled = dis;
+        btnNode.textContent = label;
       }
     };
-    const button = renderButton(label, '', () => {
+    const button = renderButton(label, 'btn-sm', (ev) => {
       if (stop && name === 'wan') return openConfirmModal(ctx, {
-        title: '停止核心接口 · WAN', summary: '停止主宽带接口将中断外网访问', confirmLabel: '确认停止', danger: true, onConfirm: run,
+        title: '停止核心接口 · WAN', summary: '停止主宽带接口将中断外网访问', confirmLabel: '确认停止', danger: true, onConfirm: () => run(ev),
       });
-      return run();
+      return run(ev);
     }, { disabled: dis || redialing.has(name) || switching.has(name) });
     return button;
   }
@@ -430,28 +434,27 @@ export async function renderMultiwanTab(ctx, subRoute = '') {
   }
 
   function renderDial(host) {
-    if (multiErr && !wm) { host.appendChild(renderErrorBox('无法读取宽带线路', multiErr, loadAll)); return; }
+    if (multiErr && !wm) { patchChildren(host, [renderErrorBox('无法读取宽带线路', multiErr, loadAll)]); return; }
     const lines = dialLines(multi), phys = (multi?.physical_wan_ports || []).filter(Boolean), ids = lines.map((l) => l.logical_wan_id);
     const allocated = (Array.isArray(multi?.lines) ? multi.lines : []).map(l => l?.logical_wan_id).filter(Boolean);
-
-    host.appendChild(renderModeCard(lines));
-    if (multiErr) { host.appendChild(renderErrorBox('无法读取多线宽带列表', multiErr, loadAll)); return; }
+    const dialNodes = [renderModeCard(lines)];
+    if (multiErr) { dialNodes.push(renderErrorBox('无法读取多线宽带列表', multiErr, loadAll)); patchChildren(host, dialNodes); return; }
 
     const sts = lines.map((l) => lineStatus(l, redialing.has(l.logical_wan_id)));
     const onCnt = sts.filter((s) => s.online).length, errCnt = sts.filter((s) => s.errors.length && !s.online).length;
     const pIdx = lines.findIndex((_, i) => sts[i].online), pLine = pIdx >= 0 ? lines[pIdx] : null;
     const pIp = pLine ? lineIp(pLine) : '';
 
-    host.appendChild(h('div', { class: 'flat-metrics-3 grid-3', style: { gap: '12px' } },
+    dialNodes.push(h('div', { class: 'flat-metrics-3 grid-3', style: { gap: '12px' } },
       renderStatTile('在线宽带线路', `${onCnt} / ${lines.length}`, errCnt ? `${errCnt} 条拨号异常` : onCnt ? '线路已连接' : '暂无已确认在线的线路', errCnt ? 'danger' : onCnt ? 'ok' : 'neutral'),
       renderStatTile('在线线路地址', pIp || '--', pLine ? `${pLine.logical_wan_id.toUpperCase()}${Number(pLine.uptime || 0) > 0 ? ` · 在线 ${fmtDuration(pLine.uptime)}` : ''}` : '暂无活跃线路', pIp ? 'info' : 'neutral'),
       renderStatTile('物理上联与多线策略', phys.length ? phys.join(', ').toUpperCase() : '--', pol?.enabled ? '已启用多线负载均衡 / 分流' : pol?.enabled === false ? '未启用多线策略' : '策略状态未知', pol?.enabled ? 'ok' : 'info')));
 
-    if (subRoute === 'usb') host.appendChild(renderAlert('info', 'USB 移动网卡 / 手机应急共享', '插入 USB 网卡或开启手机 USB 网络共享后，点击下方「+ 新增线路」绑定 usb0（动态 IP）即可作为应急宽带。'));
+    if (subRoute === 'usb') dialNodes.push(renderAlert('info', 'USB 移动网卡 / 手机应急共享', '插入 USB 网卡或开启手机 USB 网络共享后，点击下方「+ 新增线路」绑定 usb0（动态 IP）即可作为应急宽带。'));
 
     const errLines = lines.map((l, i) => ({ l, s: sts[i] })).filter(({ s }) => s.errors.length && !s.online);
     if (errLines.length) {
-      host.appendChild(renderAlert('danger', `${errLines.length} 条宽带线路拨号异常`,
+      dialNodes.push(renderAlert('danger', `${errLines.length} 条宽带线路拨号异常`,
         errLines.map(({ l, s }) => `${l.logical_wan_id.toUpperCase()}：${s.errors[0].label}`).join(' ｜ ')));
     }
 
@@ -460,7 +463,7 @@ export async function renderMultiwanTab(ctx, subRoute = '') {
       'aria-label': '拨号日志范围', style: { width: 'auto' },
       onChange: e => { logLine = e.target.value; },
     });
-    host.appendChild(renderCard(
+    dialNodes.push(renderCard(
       mkHead(`宽带线路列表 (${lines.length})`, renderBadge(errCnt ? 'danger' : onCnt ? 'ok' : 'muted', errCnt ? `${errCnt} 异常` : `${onCnt} 在线`),
         renderButton('+ 新增线路', 'btn-primary', () => openLineModal(ctx, { mode: 'create', line: null, physPorts: phys, existingIds: allocated, onSaved: loadAll }), { disabled: dis })),
       renderDataTable([
@@ -473,12 +476,12 @@ export async function renderMultiwanTab(ctx, subRoute = '') {
           key: 'ops', label: '操作', align: 'right',
           render: (r) => {
             const busy = redialing.has(r.logical_wan_id);
-            const rb = renderButton(busy ? '重拨中…' : '重拨', '', () => redial(r, rb), { disabled: dis || busy || switching.has(r.logical_wan_id) });
+            const rb = renderButton(busy ? '重拨中…' : '重拨', 'btn-sm', (ev) => redial(r, ev?.currentTarget || rb.__ferroLive || rb), { disabled: dis || busy || switching.has(r.logical_wan_id) });
             return h('div', { class: 'row', style: { justifyContent: 'flex-end', gap: '6px', flexWrap: 'wrap' } },
               rb, sessionButton(r),
-              renderButton('编辑', '', () => openLineModal(ctx, { mode: 'edit', line: r, physPorts: phys, existingIds: ids, onSaved: loadAll }), { disabled: dis }),
+              renderButton('编辑', 'btn-sm', () => openLineModal(ctx, { mode: 'edit', line: r, physPorts: phys, existingIds: ids, onSaved: loadAll }), { disabled: dis }),
               !r.protected && r.logical_wan_id !== 'wan'
-                ? renderButton('删除', 'btn-danger', () => openConfirmModal(ctx, {
+                ? renderButton('删除', 'btn-sm btn-danger', () => openConfirmModal(ctx, {
                     title: `移除线路 · ${r.logical_wan_id.toUpperCase()}`, summary: `确认移除宽带线路「${r.logical_wan_id.toUpperCase()}」？`, detail: '移除后将自动更新默认路由与多线策略。', confirmLabel: '确认移除', danger: true,
                     onConfirm: async () => {
                       try { await ctx.api.post('/api/wan/multiwan', { action: 'delete', name: r.logical_wan_id, logical_wan_id: r.logical_wan_id }, { timeoutMs: WAN_WRITE_TIMEOUT_MS }); ctx.store.toast(`已移除 ${r.logical_wan_id.toUpperCase()}`, 'warn'); await loadAll(); }
@@ -488,10 +491,11 @@ export async function renderMultiwanTab(ctx, subRoute = '') {
                 : null);
           },
         },
-      ], lines, '暂无宽带线路，请点击「+ 新增线路」创建。'),
+      ], lines, '暂无宽带线路，请点击「+ 新增线路」创建。', { rowKey: (r) => r.logical_wan_id || '' }),
       h('div', { class: 'spread', style: { gap: '10px', flexWrap: 'wrap' } },
         h('span', null, dis ? '只读回放已锁定修改' : '支持单光口多 VLAN 多拨、LAN 口第二宽带或 USB 应急备线并发接入'),
         h('div', { class: 'row' }, logScope, renderButton('查看拨号日志', 'btn-sm', () => openDialLogModal(ctx, logLine))))));
+    patchChildren(host, dialNodes);
   }
 
   const wanState = w => w?.up === true ? '在线' : w?.up === false ? '离线' : '待确认';
@@ -508,7 +512,7 @@ export async function renderMultiwanTab(ctx, subRoute = '') {
       '在上方新增线路后，可设置多线负载均衡、主备切换或运营商分流。'));
 
     const enChk = h('input', { type: 'checkbox', class: 'apple-switch', checked: Boolean(p.enabled), disabled: dis });
-    const stickyChk = h('input', { type: 'checkbox', checked: p.sticky_hash !== false, disabled: dis });
+    const stickyChk = h('input', { type: 'checkbox', class: 'apple-switch', checked: p.sticky_hash !== false, disabled: dis });
     let curMode = MWAN_MODES.some(([id]) => id === p.mode) ? p.mode : 'failover';
     const wVals = new Map(wans.map((w) => [w.iface, Math.max(1, Math.min(100, Math.round(Number(p.weights?.[w.iface] ?? w.weight ?? 1) || 1)))]));
     const ispById = new Map((p.isps || []).map((it) => [String(it.id), it]));
@@ -626,7 +630,7 @@ export async function renderMultiwanTab(ctx, subRoute = '') {
         if (!ok || disposed) return;
         // A second edit while the write was in flight is a different draft.
         if (submitted === revision) { policyDirty = false; draftBadge.hidden = true; lastPolicy = ''; }
-        await loadAll();
+        await Promise.all([loadAll(), uplinkLoaded ? Promise.resolve() : loadUplinkWizard()]);
       } finally {
         saving = false;
         saveB.disabled = dis;
@@ -645,14 +649,15 @@ export async function renderMultiwanTab(ctx, subRoute = '') {
   }
 
   function renderRoutes(host) {
-    if (polErr) { host.appendChild(renderErrorBox('无法读取自定义策略路由', polErr, loadAll)); return; }
+    if (polErr) { patchChildren(host, [renderErrorBox('无法读取自定义策略路由', polErr, loadAll)]); return; }
     const p = pol || {}, wans = wanListOf();
     const wanOpts = wans.map((w) => [w.iface, `${w.iface.toUpperCase()}（${wanState(w)}）`]);
     const routes = Array.isArray(p.custom_routes) ? p.custom_routes : [];
+    const routeNodes = [];
 
-    if (!p.enabled) host.appendChild(renderAlert('warn', '多线分流未开启', '启用多线负载均衡后，以下自定义规则才会生效。'));
+    if (!p.enabled) routeNodes.push(renderAlert('warn', '多线分流未开启', '启用多线负载均衡后，以下自定义规则才会生效。'));
 
-    host.appendChild(renderCard(
+    routeNodes.push(renderCard(
       mkHead(`自定义策略路由规则 (${routes.length})`, renderBadge(p.nft_active ? 'ok' : p.enabled ? 'warn' : 'muted', p.nft_active ? '规则生效中' : p.enabled ? '待激活' : '总开关未开'),
         renderButton('+ 新增分流规则', 'btn-primary', () => openRouteModal(ctx, wanOpts, null, loadAll), { disabled: dis || !wanOpts.length })),
       renderDataTable([
@@ -674,13 +679,14 @@ export async function renderMultiwanTab(ctx, subRoute = '') {
         {
           key: 'ops', label: '操作', align: 'right',
           render: (r) => h('div', { class: 'row', style: { justifyContent: 'flex-end', gap: '6px' } },
-            renderButton('编辑', '', () => openRouteModal(ctx, wanOpts, r, loadAll), { disabled: dis }),
-            renderButton('删除', 'btn-danger', () => openConfirmModal(ctx, {
+            renderButton('编辑', 'btn-sm', () => openRouteModal(ctx, wanOpts, r, loadAll), { disabled: dis }),
+            renderButton('删除', 'btn-sm btn-danger', () => openConfirmModal(ctx, {
               title: `删除规则 · ${r.name || ''}`, summary: `确认删除「${r.name || r.value}」？`, detail: '删除后匹配该规则的流量将恢复走默认出口策略。', confirmLabel: '确认删除', danger: true,
               onConfirm: () => postPolicy(ctx, { action: 'delete_custom_route', id: r.id }, `已删除「${r.name || ''}」`, loadAll),
             }), { disabled: dis })),
         },
-      ], routes, '暂无自定义策略路由，支持按源设备 IP、目标网段或域名指定宽带出口。')));
+      ], routes, '暂无自定义策略路由，支持按源设备 IP、目标网段或域名指定宽带出口。', { rowKey: (r) => r.id || `${r.match_type}:${r.value}` })));
+    patchChildren(host, routeNodes);
   }
 
   // Only the owning section may replace an editor. Independent refreshes retain
@@ -688,12 +694,12 @@ export async function renderMultiwanTab(ctx, subRoute = '') {
   function draw(refreshLines = true) {
     if (disposed) return;
     if (multi) circuits?.update({ multiwan: multi });
-    if (refreshLines) preserveUiState(dial, () => { clearEl(dial); renderDial(dial); });
+    if (refreshLines) preserveUiState(dial, () => { renderDial(dial); });
     const wans = wanListOf();
     const routesKey = JSON.stringify([polErr?.message, !!polErr, pol?.enabled, pol?.nft_active,
       pol?.custom_routes, wans.map(w => [w.iface, w.up])]);
     if (routesKey !== lastRoutes) {
-      preserveUiState(routes, () => { clearEl(routes); renderRoutes(routes); });
+      preserveUiState(routes, () => { renderRoutes(routes); });
       lastRoutes = routesKey;
     }
     const balanceKey = JSON.stringify([polErr?.message, !!polErr, pol?.enabled, pol?.mode,
@@ -756,9 +762,23 @@ export async function renderMultiwanTab(ctx, subRoute = '') {
     draw(wasEnabled !== pol?.enabled);
   }
 
+  let uplinkLoaded = false;
+  async function loadUplinkWizard() {
+    try {
+      const card = await renderUplinkWizardCard(ctx);
+      if (disposed || !card) return;
+      uplinkLoaded = true;
+      clearEl(uplinkHost);
+      uplinkHost.appendChild(card);
+    } catch (_) {
+      // Optional wizard fails gracefully if endpoint unsupported in mock/replay.
+    }
+  }
+
   const onTxReverted = () => {
     if (wrap.isConnected === false) { wrap._cleanup?.(); return; }
     if (isUserBusyIn(wrap, ctx)) return;
+    loadUplinkWizard();
     loadAll();
   };
   if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
@@ -798,7 +818,7 @@ export async function renderMultiwanTab(ctx, subRoute = '') {
     shouldPause: () => saving || !(ctx.sse?.isConnected?.() || ctx.store.getState()?.sseStatus === 'connected'),
   }) : null;
 
-  await loadAll();
+  await Promise.all([loadAll(), uplinkLoaded ? Promise.resolve() : loadUplinkWizard()]);
   if (circuits && typeof requestAnimationFrame === 'function') frame = requestAnimationFrame(() => {
     if (wrap.isConnected) circuits.start();
   });

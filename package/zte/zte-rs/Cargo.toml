@@ -7,6 +7,7 @@ members = [
     "crates/ferro-migrate",
     "crates/ferro-pkg-restore",
     "crates/ferro-ipsec",
+    "crates/ferro-npu-proxy",
     "crates/ferro-ops",
     "crates/zte-hal",
     "crates/zwrt-flight",
@@ -38,6 +39,7 @@ ferro-upgrade = { path = "crates/ferro-upgrade" }
 ferro-migrate = { path = "crates/ferro-migrate" }
 ferro-pkg-restore = { path = "crates/ferro-pkg-restore" }
 ferro-ipsec = { path = "crates/ferro-ipsec" }
+ferro-npu-proxy = { path = "crates/ferro-npu-proxy" }
 ferro-ops = { path = "crates/ferro-ops" }
 
 [profile.release]

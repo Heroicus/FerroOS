@@ -1,0 +1,672 @@
+From: FerroOS <dev@ferroos.local>
+Subject: [PATCH] net: zx279133: add calibrated bounded TCF micro-doze and pending depth API
+
+Upgrade ZX279133 private TCF micro-doze support for the FerroOS bounded
+adaptive micro-doze engine while preserving 100% compatibility with existing
+EXT/256M boards and host tests:
+1. Export zte_wifi_mld_tcf_doze_rate_gen() and zte_wifi_mld_tcf_pending_gen()
+   in include/linux/zte_woe.h (with !CONFIG_ZTE_ZX279133_ETH -EOPNOTSUPP stubs).
+2. Add zx133_tcf_shape_rate() and zx279133_tcf_doze_rate_locked() supporting
+   calibrated fill (default 10, clamped [1, 64], never 0) and cap (default
+   4096, clamped [2048, 16384]), live rate updates without clobbering original
+   saved_fill/saved_cap, and recoverable self-quarantine (doze_quarantine) on
+   partial-write + rollback failure while keeping foreign tamper fail-closed.
+3. Restore all active o->doze queues to (saved_fill, saved_cap) inside
+   zx279133_tcf_ser_locked() so L1 SER never leaves driver/kernel desynced.
+4. Preserve Iron Rule #4 on escalation (r36[29] IDM fence BEFORE WOESCH RAM 2/3
+   restore so residual BMU buffers drain cleanly), while restoring WOESCH
+   RAM 2/3 first on fast wake from TCF micro-doze when r36[29] is already clear.
+5. Provide low-overhead zte_wifi_mld_tcf_pending_gen() (skips wifi_reg_lock;
+   lockless -EOPNOTSUPP on 256M/non-TCF) and expose WOESCH CFG/FILL_TIME plus
+   hw_fill/hw_cap/saved_fill/saved_cap/doze_fill/doze_cap/quarantine in
+   zx279133_tcf debugfs for 1-command live calibration.
+
+--- a/include/linux/zte_woe.h
++++ b/include/linux/zte_woe.h
+@@ -4,6 +4,8 @@
+ 
+ #include <asm/barrier.h>
+ #include <linux/bitops.h>
++#include <linux/errno.h>
++#include <linux/kconfig.h>
+ #include <linux/netdevice.h>
+ #include <linux/processor.h>
+ #include <linux/types.h>
+@@ -546,6 +548,26 @@
+  */
+ int zte_wifi_mld_ps_set(u16 wcid, u8 vport, const u8 *mac, bool asleep);
+ int zte_wifi_mld_tcf_doze_gen(u16 wcid, u8 vport, const u8 *mac, u32 gen);
++#if IS_ENABLED(CONFIG_ZTE_ZX279133_ETH)
++int zte_wifi_mld_tcf_doze_rate_gen(u16 wcid, u8 vport, const u8 *mac,
++				   u32 gen, u32 fill, u32 cap);
++int zte_wifi_mld_tcf_pending_gen(u16 wcid, u8 vport, const u8 *mac,
++				 u32 gen, u32 *pending);
++#else
++static inline int zte_wifi_mld_tcf_doze_rate_gen(u16 wcid, u8 vport,
++						 const u8 *mac, u32 gen,
++						 u32 fill, u32 cap)
++{
++	return -EOPNOTSUPP;
++}
++
++static inline int zte_wifi_mld_tcf_pending_gen(u16 wcid, u8 vport,
++					       const u8 *mac, u32 gen,
++					       u32 *pending)
++{
++	return -EOPNOTSUPP;
++}
++#endif
+ int zte_wifi_mld_ps_set_gen(u16 wcid, u8 vport, const u8 *mac, bool asleep, u32 gen);
+ /* Start gated until the radio has bound and rechecked the live WCID. */
+ int zte_wifi_mld_add_ps(struct net_device *dev, const u8 *bssid, u8 bss_idx,
+--- a/drivers/net/ethernet/zte/zx279133-tcf-queue.h
++++ b/drivers/net/ethernet/zte/zx279133-tcf-queue.h
+@@ -14,7 +14,9 @@
+ 	u8 bss;
+ 	bool mld5;
+ 	bool doze;
++	bool doze_quarantine;
+ 	u32 saved_fill, saved_cap;
++	u32 doze_fill, doze_cap;
+ 	u32 pace_on, pace_off, pace_errors;
+ 	u8 qid;  /* zero = not assigned; 24/64 are for multicast */
+ };
+--- a/drivers/net/ethernet/zte/zx279133-tcf.h
++++ b/drivers/net/ethernet/zte/zx279133-tcf.h
+@@ -14,7 +14,12 @@
+ #define ZX133_TCF_FILL_TIME	0x2c828U
+ #define ZX133_TCF_FILL_MASK	0x1fffU
+ #define ZX133_TCF_CAP_MASK	0x3fffffU
+-#define ZX133_TCF_DOZE_CAP	4096U
++#define ZX133_TCF_DOZE_FILL_DEFAULT	10U
++#define ZX133_TCF_DOZE_FILL_MIN		1U
++#define ZX133_TCF_DOZE_FILL_MAX		64U
++#define ZX133_TCF_DOZE_CAP		4096U
++#define ZX133_TCF_DOZE_CAP_MIN		2048U
++#define ZX133_TCF_DOZE_CAP_MAX		16384U
+ #define ZX133_TCF_CMD		0x2c814U
+ #define ZX133_TCF_DONE		0x2c818U
+ #define ZX133_TCF_DATA		0x2c81cU
+@@ -244,6 +249,138 @@
+ 	return ret;
+ }
+ 
++static inline u32 zx133_tcf_clamp_u32(u32 val, u32 lo, u32 hi)
++{
++	if (val < lo)
++		return lo;
++	if (val > hi)
++		return hi;
++	return val;
++}
++
++/* Bounded micro-doze shaper with live rate updates, strict original
++ * (saved_fill, saved_cap) preservation, and recoverable self-quarantine.
++ * Caller holds np_ind_lock and SCH gate BIT(6). A zero fill is NEVER
++ * written to hardware (0 is not pause).
++ *
++ * *quarantined is set ONLY when our own write AND rollback both fail
++ * (-EUCLEAN). On a later restore (doze=false), *quarantined allows a forced
++ * writeback + readback verification of (*saved_fill, *saved_cap) even if HW
++ * was left in a half-written intermediate state (e.g. during a live update),
++ * while non-quarantined foreign policy tampering still fails closed (-EUCLEAN).
++ */
++static inline int zx133_tcf_shape_rate(void __iomem *nppt, u16 qid, bool doze,
++				       bool already_doze, bool *quarantined,
++				       u32 req_fill, u32 req_cap,
++				       u32 *saved_fill, u32 *saved_cap,
++				       u32 *active_fill, u32 *active_cap)
++{
++	u32 cfg, timing, old_fill, old_cap, fill, cap;
++	bool tighten, is_quarantined;
++	int ret;
++
++	if (!nppt || !quarantined || !saved_fill || !saved_cap ||
++	    saved_fill == saved_cap || !active_fill || !active_cap ||
++	    active_fill == active_cap || !zx133_tcf_private_qid(qid))
++		return -EINVAL;
++	is_quarantined = *quarantined;
++	if ((!doze || already_doze) &&
++	    (!*saved_fill || *saved_fill > ZX133_TCF_FILL_MASK ||
++	     !*saved_cap || *saved_cap > ZX133_TCF_CAP_MASK))
++		return -EINVAL;
++	if (already_doze && !is_quarantined &&
++	    (!*active_fill || *active_fill > ZX133_TCF_FILL_MASK ||
++	     !*active_cap || *active_cap > ZX133_TCF_CAP_MASK))
++		return -EINVAL;
++	if (readl(nppt + ZX133_TCF_EXT) & BIT(0))
++		return -EOPNOTSUPP;
++	if (readl(nppt + ZX133_TCF_GATE) & BIT(6))
++		return -EBUSY;
++	cfg = readl(nppt + ZX133_TCF_CFG);
++	timing = readl(nppt + ZX133_TCF_FILL_TIME);
++	if (cfg == U32_MAX || timing == U32_MAX)
++		return -EIO;
++	if (!(cfg & BIT(0)) || (timing & 0x3ffffU) != 0x400U)
++		return -EOPNOTSUPP;
++
++	ret = zx133_tcf_shape_read(nppt, qid, &old_fill, &old_cap);
++	if (ret)
++		return ret;
++	if (doze) {
++		u32 target_fill = req_fill ?
++			zx133_tcf_clamp_u32(req_fill, ZX133_TCF_DOZE_FILL_MIN,
++					    ZX133_TCF_DOZE_FILL_MAX) :
++			ZX133_TCF_DOZE_FILL_DEFAULT;
++		u32 target_cap = req_cap ?
++			zx133_tcf_clamp_u32(req_cap, ZX133_TCF_DOZE_CAP_MIN,
++					    ZX133_TCF_DOZE_CAP_MAX) :
++			ZX133_TCF_DOZE_CAP;
++		u32 base_fill, base_cap;
++
++		/* Never enter or update a quarantined queue; restore first. */
++		if (is_quarantined)
++			return -EUCLEAN;
++		if (!already_doze) {
++			/* Never relax a stricter or unknown pre-existing policy. */
++			if (!old_fill || !old_cap)
++				return -EOPNOTSUPP;
++			*saved_fill = old_fill;
++			*saved_cap = old_cap;
++			base_fill = old_fill;
++			base_cap = old_cap;
++		} else {
++			/* Preserve saved_fill/saved_cap; verify active HW state. */
++			if (old_fill != *active_fill || old_cap != *active_cap)
++				return -EUCLEAN;
++			base_fill = *saved_fill;
++			base_cap = *saved_cap;
++		}
++		fill = base_fill < target_fill ? base_fill : target_fill;
++		cap = base_cap < target_cap ? base_cap : target_cap;
++		tighten = fill <= old_fill;
++	} else {
++		fill = *saved_fill;
++		cap = *saved_cap;
++		if (!is_quarantined) {
++			if (already_doze) {
++				if ((old_fill != fill && old_fill != *active_fill) ||
++				    (old_cap != cap && old_cap != *active_cap))
++					return -EUCLEAN;
++			} else if (old_fill != fill || old_cap != cap) {
++				return -EUCLEAN;
++			}
++		}
++		tighten = false;
++	}
++
++	if (old_fill == fill && old_cap == cap) {
++		*quarantined = false;
++		*active_fill = doze ? fill : 0U;
++		*active_cap = doze ? cap : 0U;
++		return 0;
++	}
++	ret = zx133_tcf_shape_write(nppt, qid, fill, cap, tighten);
++	if (!ret) {
++		*quarantined = false;
++		*active_fill = doze ? fill : 0U;
++		*active_cap = doze ? cap : 0U;
++		return 0;
++	}
++	/* On a quarantined restore failure, remain quarantined for retry. */
++	if (!doze && is_quarantined)
++		return -EUCLEAN;
++	/* Even a timed-out write may have landed. Verify the prior pair. */
++	if (zx133_tcf_shape_write(nppt, qid, old_fill, old_cap, !tighten)) {
++		*quarantined = true;
++		if (doze && !already_doze) {
++			*active_fill = fill;
++			*active_cap = cap;
++		}
++		return -EUCLEAN;
++	}
++	return ret;
++}
++
+ static int zx133_tcf_pending(void __iomem *nppt, u16 qid, u32 *count)
+ {
+ 	u32 gate, value;
+--- a/drivers/net/ethernet/zte/zx279133-wifi.h
++++ b/drivers/net/ethernet/zte/zx279133-wifi.h
+@@ -236,9 +236,16 @@
+ void zx279133_wifi_sync_rls_irq(void);
+ void __iomem *zx279133_wifi_get_nppt_base(void);
+ int zx279133_tcf_start_locked(struct zx279133_eth *eth, bool requested);
++int zx279133_tcf_doze_rate_locked(struct zx279133_eth *eth,
++				  const struct zx279133_wifi_sta_entry *sta,
++				  bool doze, u32 fill, u32 cap);
+ int zx279133_tcf_doze_locked(struct zx279133_eth *eth,
+ 			      const struct zx279133_wifi_sta_entry *sta, bool doze);
+ int zx279133_tcf_depth_locked(struct zx279133_eth *eth, u16 qid, u32 *depth);
++int zx279133_tcf_hw_info_locked(struct zx279133_eth *eth, u32 *cfg,
++				u32 *fill_time);
++int zx279133_tcf_shape_read_locked(struct zx279133_eth *eth, u16 qid,
++				   u32 *fill, u32 *cap);
+ int zx279133_tcf_layout_locked(struct zx279133_eth *eth);
+ int zx279133_tcf_ser_locked(struct zx279133_eth *eth);
+ bool zx279133_tcf_reap_locked(struct zx279133_eth *eth);
+--- a/drivers/net/ethernet/zte/zx279133-woe.c
++++ b/drivers/net/ethernet/zte/zx279133-woe.c
+@@ -5476,11 +5476,13 @@
+  * Only the scheduler's per-queue token buckets change. Do not redirect
+  * other clients sharing the same ring or any multicast traffic.
+  */
+-int zx279133_tcf_doze_locked(struct zx279133_eth *eth,
+-			      const struct zx279133_wifi_sta_entry *sta, bool doze)
++int zx279133_tcf_doze_rate_locked(struct zx279133_eth *eth,
++				  const struct zx279133_wifi_sta_entry *sta,
++				  bool doze, u32 fill, u32 cap)
+ {
+ 	struct zx133_tcf_book *b = &eth->tcf;
+ 	struct zx133_tcf_owner *o;
++	bool was_doze;
+ 	u32 gate, qid;
+ 	int ret;
+ 
+@@ -5496,13 +5498,14 @@
+ 		return -ESTALE;
+ 	if (!eth->hardware_prepared || !eth->qmg_prepared || !eth->woe_sch_prepared)
+ 		return -ENODEV;
+-	if (doze == o->doze)
+-		return 0;
+-
++
++	was_doze = o->doze;
+ 	mutex_lock(&eth->np_ind_lock);
+ 	gate = zx279133_nppt_gate_get(eth, BIT(6));
+-	ret = zx133_tcf_shape(eth->base, qid, doze,
+-			      &o->saved_fill, &o->saved_cap);
++	ret = zx133_tcf_shape_rate(eth->base, qid, doze, was_doze,
++				   &o->doze_quarantine, fill, cap,
++				   &o->saved_fill, &o->saved_cap,
++				   &o->doze_fill, &o->doze_cap);
+ 	zx279133_nppt_gate_put(eth, gate);
+ 	mutex_unlock(&eth->np_ind_lock);
+ 	if (ret) {
+@@ -5513,13 +5516,61 @@
+ 	}
+ 
+ 	o->doze = doze;
+-	if (doze)
+-		o->pace_on++;
+-	else
++	if (doze) {
++		if (!was_doze)
++			o->pace_on++;
++	} else {
+ 		o->pace_off++;
++	}
+ 	return 0;
+ }
+ 
++int zx279133_tcf_doze_locked(struct zx279133_eth *eth,
++			      const struct zx279133_wifi_sta_entry *sta, bool doze)
++{
++	return zx279133_tcf_doze_rate_locked(eth, sta, doze, 0U, 0U);
++}
++
++int zx279133_tcf_hw_info_locked(struct zx279133_eth *eth, u32 *cfg,
++				u32 *fill_time)
++{
++	u32 gate;
++
++	lockdep_assert_held(&eth->datapath_lock);
++	if (!eth->tcf.enabled || !eth->hardware_prepared ||
++	    !eth->qmg_prepared || !eth->woe_sch_prepared)
++		return -ENODEV;
++	mutex_lock(&eth->np_ind_lock);
++	gate = zx279133_nppt_gate_get(eth, BIT(6));
++	if (cfg)
++		*cfg = readl(eth->base + ZX133_TCF_CFG);
++	if (fill_time)
++		*fill_time = readl(eth->base + ZX133_TCF_FILL_TIME);
++	zx279133_nppt_gate_put(eth, gate);
++	mutex_unlock(&eth->np_ind_lock);
++	return 0;
++}
++
++int zx279133_tcf_shape_read_locked(struct zx279133_eth *eth, u16 qid,
++				   u32 *fill, u32 *cap)
++{
++	u32 gate;
++	int ret;
++
++	lockdep_assert_held(&eth->datapath_lock);
++	if (!eth->tcf.enabled || !eth->hardware_prepared ||
++	    !eth->qmg_prepared || !eth->woe_sch_prepared)
++		return -ENODEV;
++	if (!zx133_tcf_private_qid(qid))
++		return -EINVAL;
++	mutex_lock(&eth->np_ind_lock);
++	gate = zx279133_nppt_gate_get(eth, BIT(6));
++	ret = zx133_tcf_shape_read(eth->base, qid, fill, cap);
++	zx279133_nppt_gate_put(eth, gate);
++	mutex_unlock(&eth->np_ind_lock);
++	return ret;
++}
++
+ /* Compare all direct TCF fields. The reserved region is fixed by the
+  * checked S-board binding above; WOE is within this NPPT mapping.
+  */
+@@ -5575,6 +5626,28 @@
+ 	mutex_lock(&eth->np_ind_lock);
+ 	gate = zx279133_nppt_gate_get(eth, BIT(6));
+ 	ret = zx133_tcf_empty(eth->base);
++	for (i = 0; !ret && i < ARRAY_SIZE(eth->tcf.owner); i++) {
++		struct zx133_tcf_owner *o = &eth->tcf.owner[i];
++
++		if (!o->doze)
++			continue;
++		if (!o->qid || !zx133_tcf_private_qid(o->qid)) {
++			o->pace_errors++;
++			ret = -EUCLEAN;
++			break;
++		}
++		ret = zx133_tcf_shape_rate(eth->base, o->qid, false, true,
++					   &o->doze_quarantine, 0U, 0U,
++					   &o->saved_fill, &o->saved_cap,
++					   &o->doze_fill, &o->doze_cap);
++		if (ret) {
++			o->pace_errors++;
++			break;
++		}
++		o->doze = false;
++		o->doze_quarantine = false;
++		o->pace_off++;
++	}
+ 	zx279133_nppt_gate_put(eth, gate);
+ 	mutex_unlock(&eth->np_ind_lock);
+ 	if (ret)
+--- a/drivers/net/ethernet/zte/zx279133-wifi.c
++++ b/drivers/net/ethernet/zte/zx279133-wifi.c
+@@ -2944,7 +2944,7 @@
+ 	struct zx279133_eth *eth;
+ 	struct net_device *dev;
+ 	unsigned long flags;
+-	bool retire = false;
++	bool retire = false, was_ps_active = false;
+ 	int ret = -ENODEV;
+ 
+ 	if (!mac || !is_valid_ether_addr(mac) ||
+@@ -2985,6 +2985,7 @@
+ 		goto release;
+ 	}
+ 	snap = *sta;
++	was_ps_active = child->mld_ps_active;
+ 	if (sta->dirty) {
+ 		spin_unlock_irqrestore(&eth->wifi_sta_lock, flags);
+ 		ret = zx279133_tcf_doze_locked(eth, &snap, false);
+@@ -3023,8 +3024,19 @@
+ 				goto unlock;
+ 			}
+ 		}
++	} else if (!asleep && !snap.mld_ps && !was_ps_active) {
++		/* Waking from TCF micro-doze (IDM bit already clear): restore
++		 * WOESCH RAM 2/3 first for low-latency release, then verify ERAM.
++		 */
++		ret = zx279133_tcf_doze_locked(eth, &snap, false);
++		if (!ret)
++			ret = zx279133_np_mld_ps_locked(eth, vport, child->mld5_bssid,
++							 child->bss_idx, parent->mld5_policy,
++							 child->band_idx, false);
+ 	} else {
+-		/* Gate new arrivals first if abandoning hardware buffering. */
++		/* Gate new arrivals to IDM first before restoring WOESCH RAM 2/3
++		 * to drain any residual TCF/BMU backlog cleanly.
++		 */
+ 		ret = zx279133_np_mld_ps_locked(eth, vport, child->mld5_bssid,
+ 						 child->bss_idx, parent->mld5_policy,
+ 						 child->band_idx, asleep);
+@@ -3095,6 +3107,212 @@
+ }
+ EXPORT_SYMBOL_GPL(zte_wifi_mld_ps_set);
+ 
++/* Calibrated bounded micro-doze entry / live rate update on a private TCF
++ * queue. Returns -EOPNOTSUPP cleanly on non-TCF / 256M boards or when the
++ * station is already IDM-fenced, allowing seamless fallback to IDM PS.
++ * Lock order: wifi_retire_lock -> datapath_lock -> wifi_reg_lock ->
++ *             (wifi_sta_lock | np_ind_lock -> gate_lock).
++ */
++int zte_wifi_mld_tcf_doze_rate_gen(u16 wcid, u8 vport, const u8 *mac,
++				   u32 gen, u32 fill, u32 cap)
++{
++	struct zx279133_wifi_sta_entry snap;
++	struct zx279133_wifi_slot *child, *parent;
++	struct zx279133_wifi_sta_entry *sta;
++	struct zx279133_eth *eth;
++	struct net_device *dev;
++	unsigned long flags;
++	bool retire = false;
++	int ret = -EOPNOTSUPP;
++
++	if (!gen)
++		return -ESTALE;
++	if (!mac || !is_valid_ether_addr(mac) ||
++	    wcid >= ZX279133_WIFI_MAX_WCIDS ||
++	    vport < ZX279133_WIFI_VPORT_BASE || vport > ZX279133_WIFI_DYN_VPORT_MAX)
++		return -EINVAL;
++
++	/* Lockless fast exit for 256M / non-TCF boards. */
++	rcu_read_lock();
++	eth = rcu_dereference(zx279133_wifi_primary_eth);
++	if (!eth || eth->is_zx279132 ||
++	    READ_ONCE(eth->woe_ops) != &zx279133_mtk_woe_ops ||
++	    !READ_ONCE(eth->tcf.enabled)) {
++		rcu_read_unlock();
++		return -EOPNOTSUPP;
++	}
++	rcu_read_unlock();
++
++	mutex_lock(&zx279133_wifi_retire_lock);
++	eth = rcu_dereference_protected(zx279133_wifi_primary_eth,
++			lockdep_is_held(&zx279133_wifi_retire_lock));
++	if (!eth || eth->is_zx279132 ||
++	    READ_ONCE(eth->woe_ops) != &zx279133_mtk_woe_ops ||
++	    !READ_ONCE(eth->tcf.enabled))
++		goto out;
++	mutex_lock(&eth->datapath_lock);
++	mutex_lock(&zx279133_wifi_reg_lock);
++	child = &eth->wifi_slots[vport - ZX279133_WIFI_VPORT_BASE];
++	sta = &eth->wifi_stas[wcid];
++
++	ret = -ESTALE;
++	spin_lock_irqsave(&eth->wifi_sta_lock, flags);
++	if (child->mld_gen != gen ||
++	    !zx279133_mld_ps_owned(eth, child, wcid, vport, mac))
++		goto release;
++	parent = &eth->wifi_slots[sta->mld5_parent - ZX279133_WIFI_VPORT_BASE];
++	if (!parent->mld5_pinned || parent->vport != sta->mld5_parent ||
++	    !parent->used || parent->mld5_reserved || parent->is_usb ||
++	    parent->is_wan || !rcu_access_pointer(parent->ndev))
++		goto release;
++	if (sta->dirty || sta->mld_ps || child->mld_ps_active) {
++		ret = -EOPNOTSUPP;
++		goto release;
++	}
++	if (!zx279133_wifi_sta_ready(sta) || !child->hw_programmed) {
++		ret = -EAGAIN;
++		goto release;
++	}
++	snap = *sta;
++	spin_unlock_irqrestore(&eth->wifi_sta_lock, flags);
++
++	dev = rcu_dereference_protected(parent->ndev,
++			lockdep_is_held(&zx279133_wifi_reg_lock));
++	if (!zx279133_mld5_eligible(eth, parent, dev, child->mld5_bssid)) {
++		ret = -EAGAIN;
++		goto unlock;
++	}
++
++	ret = zx279133_np_mld_verify_locked(eth, vport, child->mld5_bssid,
++					    child->bss_idx, parent->mld5_policy,
++					    child->band_idx);
++	if (!ret) {
++		ret = zx279133_tcf_doze_rate_locked(eth, &snap, true, fill, cap);
++		if (ret && ret != -EUCLEAN) {
++			/* Clean failure: caller falls back to IDM route. */
++			ret = -EOPNOTSUPP;
++			goto unlock;
++		}
++	}
++
++	spin_lock_irqsave(&eth->wifi_sta_lock, flags);
++	if (!zx279133_mld_ps_owned(eth, child, wcid, vport, mac)) {
++		ret = -ESTALE;
++		goto release;
++	}
++	if (ret) {
++		zx279133_mld5_retire(eth, sta, "ps", ret);
++	} else if (!zx279133_mld5_policy_ready(eth, parent) ||
++		   !READ_ONCE(eth->wifi_woe_hw_active) ||
++		   !READ_ONCE(eth->wifi_woe_ppu_armed)) {
++		zx279133_mld5_retire(eth, sta, "policy", -ESTALE);
++		ret = -EAGAIN;
++	}
++	child->mld_ps_errno = ret;
++	if (ret) {
++		child->mld_ps_errors++;
++		WRITE_ONCE(child->hw_programmed, false);
++		retire = true;
++	}
++release:
++	spin_unlock_irqrestore(&eth->wifi_sta_lock, flags);
++unlock:
++	mutex_unlock(&zx279133_wifi_reg_lock);
++	mutex_unlock(&eth->datapath_lock);
++	if (retire)
++		mod_delayed_work(system_percpu_wq, &eth->wifi_sta_work, 0);
++out:
++	mutex_unlock(&zx279133_wifi_retire_lock);
++	return ret;
++}
++EXPORT_SYMBOL_GPL(zte_wifi_mld_tcf_doze_rate_gen);
++
++/* Low-overhead WOESCH RAM 1 depth query for bounded TCF micro-doze midpoint
++ * fuse checks. Skips wifi_reg_lock; keeps retire_lock -> datapath_lock ->
++ * (wifi_sta_lock | np_ind_lock -> gate_lock) for clock and owner safety.
++ */
++int zte_wifi_mld_tcf_pending_gen(u16 wcid, u8 vport, const u8 *mac,
++				 u32 gen, u32 *pending)
++{
++	struct zx279133_wifi_sta_entry snap;
++	const struct zx279133_wifi_slot *child;
++	const struct zx279133_wifi_sta_entry *sta;
++	struct zx133_tcf_owner *o;
++	struct zx279133_eth *eth;
++	unsigned long flags;
++	u32 qid = 0, depth = 0;
++	int ret = -EOPNOTSUPP;
++
++	if (!pending)
++		return -EINVAL;
++	*pending = 0;
++	if (!gen)
++		return -ESTALE;
++	if (!mac || !is_valid_ether_addr(mac) ||
++	    wcid >= ZX279133_WIFI_MAX_WCIDS ||
++	    vport < ZX279133_WIFI_VPORT_BASE || vport > ZX279133_WIFI_DYN_VPORT_MAX)
++		return -EINVAL;
++
++	/* Lockless fast exit for 256M / non-TCF boards. */
++	rcu_read_lock();
++	eth = rcu_dereference(zx279133_wifi_primary_eth);
++	if (!eth || eth->is_zx279132 ||
++	    READ_ONCE(eth->woe_ops) != &zx279133_mtk_woe_ops ||
++	    !READ_ONCE(eth->tcf.enabled)) {
++		rcu_read_unlock();
++		return -EOPNOTSUPP;
++	}
++	rcu_read_unlock();
++
++	mutex_lock(&zx279133_wifi_retire_lock);
++	eth = rcu_dereference_protected(zx279133_wifi_primary_eth,
++			lockdep_is_held(&zx279133_wifi_retire_lock));
++	if (!eth || eth->is_zx279132 ||
++	    READ_ONCE(eth->woe_ops) != &zx279133_mtk_woe_ops ||
++	    !READ_ONCE(eth->tcf.enabled))
++		goto out;
++
++	mutex_lock(&eth->datapath_lock);
++	if (!eth->tcf.enabled) {
++		ret = -EOPNOTSUPP;
++		goto unlock_dp;
++	}
++
++	child = &eth->wifi_slots[vport - ZX279133_WIFI_VPORT_BASE];
++	sta = &eth->wifi_stas[wcid];
++	spin_lock_irqsave(&eth->wifi_sta_lock, flags);
++	if (child->mld_gen != gen ||
++	    !zx279133_mld_ps_owned(eth, child, wcid, vport, mac)) {
++		spin_unlock_irqrestore(&eth->wifi_sta_lock, flags);
++		ret = -ESTALE;
++		goto unlock_dp;
++	}
++	snap = *sta;
++	spin_unlock_irqrestore(&eth->wifi_sta_lock, flags);
++
++	if (snap.sta_slot >= ARRAY_SIZE(eth->tcf.owner)) {
++		ret = -ESTALE;
++		goto unlock_dp;
++	}
++	o = &eth->tcf.owner[snap.sta_slot];
++	if (!zx133_tcf_matches(o, &snap) ||
++	    zx133_tcf_route(&eth->tcf, snap.sta_slot * 8U, snap.band_idx, &qid) ||
++	    qid != o->qid || qid == zx133_tcf_default(snap.band_idx)) {
++		ret = -ESTALE;
++		goto unlock_dp;
++	}
++
++	ret = zx279133_tcf_depth_locked(eth, qid, &depth);
++	if (!ret)
++		*pending = depth;
++unlock_dp:
++	mutex_unlock(&eth->datapath_lock);
++out:
++	mutex_unlock(&zx279133_wifi_retire_lock);
++	return ret;
++}
++EXPORT_SYMBOL_GPL(zte_wifi_mld_tcf_pending_gen);
++
+ void zte_wifi_idm_q11_epoch(u64 *started, u64 *done, u32 *pending)
+ {
+ 	struct zx279133_eth *eth;
+@@ -5419,27 +5637,34 @@
+ {
+ 	struct zx279133_eth *eth = s->private;
+ 	struct zx133_tcf_book *b = &eth->tcf;
++	u32 woesch_cfg = 0, woesch_fill_time = 0;
+ 	unsigned int i;
+ 
+ 	if (!mutex_trylock(&eth->datapath_lock))
+ 		return -EAGAIN;
+-	seq_printf(s, "enabled=%u status=%d layout=%d binds=%u retired=%u waits=%u errors=%u exhausted=%u tid_checked=%u\n",
++	(void)zx279133_tcf_hw_info_locked(eth, &woesch_cfg, &woesch_fill_time);
++	seq_printf(s, "enabled=%u status=%d layout=%d binds=%u retired=%u waits=%u errors=%u exhausted=%u tid_checked=%u woesch_cfg=0x%x woesch_fill_time=0x%x\n",
+ 		   b->enabled, b->status, zx279133_tcf_layout_locked(eth),
+ 		   b->binds, b->retired, b->waits, b->errors, b->exhausted,
+-		   b->tid_checked);
++		   b->tid_checked, woesch_cfg, woesch_fill_time);
+ 	if (b->enabled && eth->hardware_prepared) {
+ 		for (i = 0; i < ARRAY_SIZE(b->owner); i++) {
+ 			struct zx133_tcf_owner *o = &b->owner[i];
+-			u32 depth = 0;
++			u32 depth = 0, hw_fill = 0, hw_cap = 0;
+ 			int ret;
+ 
+ 			if (!o->qid)
+ 				continue;
+ 			ret = zx279133_tcf_depth_locked(eth, o->qid, &depth);
+-			seq_printf(s, "slot=%u wcid=%u band=%u port=%u qid=%u shared=%u count_status=%d pending=%u doze=%u pace_on=%u pace_off=%u pace_errors=%u\n",
++			(void)zx279133_tcf_shape_read_locked(eth, o->qid,
++							     &hw_fill, &hw_cap);
++			seq_printf(s, "slot=%u wcid=%u band=%u port=%u qid=%u shared=%u count_status=%d pending=%u doze=%u quarantine=%u pace_on=%u pace_off=%u pace_errors=%u hw_fill=%u hw_cap=%u saved_fill=%u saved_cap=%u doze_fill=%u doze_cap=%u\n",
+ 				   i, o->wcid, o->band, o->port, o->qid,
+ 				   o->qid == zx133_tcf_default(o->band), ret, depth,
+-				   o->doze, o->pace_on, o->pace_off, o->pace_errors);
++				   o->doze, o->doze_quarantine, o->pace_on,
++				   o->pace_off, o->pace_errors,
++				   hw_fill, hw_cap, o->saved_fill, o->saved_cap,
++				   o->doze_fill, o->doze_cap);
+ 		}
+ 	}
+ 	mutex_unlock(&eth->datapath_lock);

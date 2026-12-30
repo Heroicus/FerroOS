@@ -1,18 +1,19 @@
 // SPDX-License-Identifier: GPL-2.0-only
-// FerroOS 6.1.5 Intranet Services — Symmetrical Navigation, Zero Collapsibles, Strict Table Alignment
+// FerroOS 6.2.0 Intranet Services — Symmetrical Navigation, Zero Collapsibles, Strict Table Alignment
 
 import {
-  fmtBytes, fmtDuration, fmtTimestamp, h, copyText, clearEl,
+  fmtBytes, fmtDuration, fmtTimestamp, h, copyText, clearEl, patchChildren,
   renderField as fi, renderSelect as so, renderModalActions as mf,
   renderSwitchRow as sw, renderPasswordToggle as pwdEye, renderAlert as al,
   renderBadge as bg, renderCard as cd, renderDataTable as dt, renderStatTile as tile, renderTabs as tabs,
 } from '../../lib/ui-kit.js';
 import { normalizeTxPayload, isTxPending } from '../../lib/api.js';
 import { renderPortalTab, renderPppoeServerTab } from '../security/gateway.js';
+import { createMirrorSpeedPanels } from './mirror-speed.js';
 
-const SUBS = new Set(['dhcp', 'dns', 'lan', 'access', 'ddns', 'storage', 'tools']);
+const SUBS = new Set(['dhcp', 'dns', 'access', 'ddns', 'storage', 'tools']);
 const S = '/api/services/';
-const API = { dhcp: `${S}dhcp`, dns: `${S}dns`, lan: `${S}lan`, rt: `${S}routes`, np: `${S}netports`, ddns: `${S}ddns`, upnp: `${S}upnp`, sc: `${S}socat`, st: `${S}storage`, ft: `${S}filetransfer`, tl: `${S}tools`, ifs: '/api/wan/interfaces' };
+const API = { dhcp: `${S}dhcp`, dns: `${S}dns`, lan: `${S}lan`, rt: `${S}routes`, ddns: `${S}ddns`, upnp: `${S}upnp`, sc: `${S}socat`, st: `${S}storage`, ft: `${S}filetransfer`, tl: `${S}tools`, ifs: '/api/wan/interfaces' };
 const DNS_PRE = [['阿里云 DNS', '223.5.5.5'], ['腾讯云 DNS', '119.29.29.29'], ['114 公共 DNS', '114.114.114.114'], ['Cloudflare', '1.1.1.1']];
 const DDNS_BUILT_IN = new Set([
   'duckdns.org', 'dynv6.com', '3322.org', 'oray.com',
@@ -59,7 +60,7 @@ const epChip = (c, nodes, copyVal, label) => h('button', {
 }, ...(Array.isArray(nodes) ? nodes : [nodes]));
 const inp = (v, ph, o, cls = 'input mono') => h('input', { class: typeof o === 'string' ? o : cls, value: v ?? '', placeholder: ph || '', ...(typeof o === 'object' ? o : null) });
 const num = (v, min, max) => inp(String(v), String(v), { type: 'number', min: String(min), max: String(max) });
-const chk = (c, ex) => h('input', { type: 'checkbox', checked: Boolean(c), ...ex });
+const chk = (c, ex) => h('input', { type: 'checkbox', class: 'apple-switch', role: 'switch', checked: Boolean(c), ...ex });
 const bt = (t, fn, cls = SM, ex) => h('button', { type: 'button', class: cls, onClick: fn, ...ex }, t);
 const on = (x, e, fn) => x.addEventListener(e, fn);
 const loc = () => typeof location !== 'undefined' ? location : {};
@@ -69,6 +70,23 @@ const head = (t, b, r, dtTone) => h('div', { class: 'spread', style: { width: '1
 const card = (t, b, r, ...body) => cd(head(t, b, r), body.length === 1 ? body[0] : st(...body));
 const modal = (c, t, b, f) => c.store.openModal(t, b, f);
 const goHash = (u) => () => { if (globalThis.location) globalThis.location.hash = u; };
+const goRoute = (c, target) => () => {
+  const clean = String(target || '').replace(/^#?\/?/, '');
+  if (typeof c?.store?.navigate === 'function') c.store.navigate(clean);
+  else if (globalThis.location) globalThis.location.hash = `#${clean}`;
+};
+const getRouteTab = (c) => {
+  const route = c?.store?.getState?.()?.route;
+  const hash = String(route?.hash || loc().hash || '');
+  const qIdx = hash.indexOf('?');
+  if (qIdx >= 0) {
+    try {
+      const t = new URLSearchParams(hash.slice(qIdx + 1)).get('tab');
+      if (t) return lo(t);
+    } catch (_) {}
+  }
+  return route?.initialTab ? lo(route.initialTab) : '';
+};
 const onBg = (v, y = '已启用', n = '已停用') => bg(v ? 'ok' : 'muted', v ? y : n);
 
 const tbl = (cols, rows, empty) => dt(cols.map(([key, label, opt, fn]) => ({
@@ -304,12 +322,19 @@ export async function openClientBinding(c, device, { draft, onDone, active }) {
 }
 
 async function renderDhcp(c, rel, vs) {
-  const d = await c.api.get(API.dhcp), pools = arr(d.pools), leases = arr(d.leases), statics = arr(d.static_leases), neighs = arr(d.neighbors);
-  const lanIp = isV4(d.lan_ip) ? d.lan_ip : '192.168.10.1', pf = pfx(lanIp);
+  if (!['leases', 'lan', 'routes'].includes(vs.dhcpTab)) vs.dhcpTab = 'leases';
+  const [[dOk, dV], [lOk, lanV], [rOk, rtV], [iOk, ifV]] = await getAll(c, API.dhcp, API.lan, API.rt, API.ifs);
+  const d = dOk ? dV : {}, pools = arr(d.pools), leases = arr(d.leases), statics = arr(d.static_leases), neighs = arr(d.neighbors);
+  const lan = lOk && isV4(lanV.ipaddr) ? lanV : null, rt = rOk ? rtV : {};
+  const ifs = iOk ? arr(ifV.interfaces).filter((i) => i?.name && i.name !== 'loopback') : [];
+  const lanIp = isV4(lan?.ipaddr) ? lan.ipaddr : isV4(d.lan_ip) ? d.lan_ip : '192.168.10.1', pf = pfx(lanIp);
+  const raw6 = lan && Object.prototype.hasOwnProperty.call(lan, 'ip6assign') ? tr(lan.ip6assign) : tr(ifs.find((i) => i.name === 'lan')?.ip6assign);
+  const ip6 = !raw6 || raw6 === '0' || raw6 === 'disabled' ? '' : raw6;
   const bindings = staticBindings(c, d, rel);
   const pFl = (r) => (Array.isArray(r) ? r : tr(r).split(/[\s,]+/)).map(tr).filter(Boolean);
   const isWan = (p) => /^wan/i.test(tr(p?.interface || p?.name));
   const pV6 = (p) => ({ w: isWan(p) && Boolean(p.ignore), v6: p.dhcpv6 || 'disabled', ra: p.ra || 'disabled', ndp: p.ndp || 'disabled' });
+  const lanP = pools.find((p) => lo(p.interface || p.name) === 'lan');
 
   function openPool(p) {
     if (!gW(c)) return;
@@ -342,72 +367,215 @@ async function renderDhcp(c, rel, vs) {
     ), mf(c, sv));
   }
 
-  const lanP = pools.find((p) => lo(p.interface || p.name) === 'lan');
-  if (!['leases', 'static', 'neighbors'].includes(vs.dTab)) vs.dTab = 'leases';
-  let famF = vs.nFam || 'all';
-  const qI = inp(vs.dQ || '', '搜索设备名称、IP 或 MAC…', { type: 'search' }, 'input filter-input'), tH = h('div'), nH = h('div'), tbH = h('div');
-
-  function paint() {
-    const tab = vs.dTab, q = lo(qI.value); vs.dQ = qI.value;
-    clearEl(tH); tH.appendChild(symTabs([
-      { id: 'leases', label: `活跃租约 (${leases.length})` },
-      { id: 'static', label: `静态 IP 绑定 (${statics.length})` },
-      { id: 'neighbors', label: `局域网邻居 (${neighs.length})` },
-    ], tab, (id) => { vs.dTab = id; paint(); }));
-    clearEl(nH);
-    if (tab === 'neighbors') {
-      nH.appendChild(pills([['全部协议', 'all', famF === 'all'], ['仅 IPv4 (ARP)', 'ipv4', famF === 'ipv4'], ['仅 IPv6 (NDP)', 'ipv6', famF === 'ipv6']], (k) => { famF = vs.nFam = k; paint(); }));
-    }
-    clearEl(tbH);
-    if (tab === 'leases') {
-      tbH.appendChild(tbl([
-        ['hostname', '终端设备', (r) => h('strong', null, r.hostname || '未命名终端')],
-        ['ip', '分配 IPv4', 1],
-        ['mac', 'MAC 地址', 1, (r) => up(r.mac) || '--'],
-        ['expiry', '剩余租期', 1, (r) => fmtRem(r.expiry)],
-        ['_ops', '操作', 2, (r) => { const b = bindings.find(r.mac); return re(b ? (b.ip && b.ip !== r.ip ? bg('warn', `下次续租 → ${b.ip}`) : bg('ok', '已固定 IP')) : actBtn(c, '设为固定 IP', () => bindings.forDevice(r))); }],
-      ], q ? leases.filter((l) => lo(`${l.hostname || ''} ${l.ip || ''} ${l.mac || ''}`).includes(q)) : leases, '当前暂无活跃 DHCP 租约'));
-    } else if (tab === 'static') {
-      tbH.appendChild(tbl([
-        ['name', '设备主机名', (r) => mn(r.name || '--', 1)],
-        ['mac', '绑定 MAC 地址', 1, (r) => getMacs(r).join(', ') || '--'],
-        ['ip', '固定 IPv4', 1],
-        ['hostid', 'IPv6 后缀', 1, (r) => r.hostid || '--'],
-        ['_ops', '操作', 2, (r) => re(actBtn(c, '编辑', () => bindings.open(r)), bindings.removeButton(r))],
-      ], q ? statics.filter((s) => lo(`${s.name || ''} ${s.ip || ''} ${getMacs(s).join(' ')} ${s.hostid || ''}`).includes(q)) : statics, '暂无静态 IP 绑定，点击右上角「+ 新增静态绑定」固定常用设备地址'));
-    } else {
-      tbH.appendChild(tbl([
-        ['ip', 'IP 地址', 1],
-        ['mac', 'MAC 地址', 1, (r) => up(r.mac) || '--'],
-        ['device', '关联接口', 1],
-        ['family', '协议族', (r) => { const v = lo(r.family) === 'ipv6' || tr(r.ip).includes(':'); return bg(v ? 'info' : 'muted', v ? 'IPv6' : 'IPv4'); }],
-        ['state', '可达状态', 2, (r) => re(bg(r.state === 'REACHABLE' ? 'ok' : r.state === 'STALE' ? 'warn' : 'muted', r.state === 'REACHABLE' ? '在线可达' : r.state === 'STALE' ? '缓存待确认' : (r.state || '--')))],
-      ], neighs.filter((n) => (famF === 'all' || (lo(n.family) || (tr(n.ip).includes(':') ? 'ipv6' : 'ipv4')) === famF) && (!q || lo(`${n.ip || ''} ${n.mac || ''} ${n.device || ''} ${n.state || ''}`).includes(q))), '暂无局域网邻居表记录'));
-    }
+  function openLan() {
+    if (!gW(c) || !lan) return;
+    const ipI = inp(lan.ipaddr, '192.168.10.1'), mI = inp(lan.netmask || '255.255.255.0', '255.255.255.0');
+    const v6S = so([['60', '/60'], ['64', '/64'], ['56', '/56'], ['48', '/48'], ['62', '/62'], ['disabled', '禁用']], ip6 || 'disabled', null, (v) => `/${v}`);
+    let nIp = lan.ipaddr;
+    const sv = mSave(c, '保存并应用', () => {
+      const ipaddr = tr(ipI.value), netmask = tr(mI.value), ip6assign = v6S.value === 'disabled' ? '' : v6S.value;
+      if (!isHostV4(ipaddr, netmask)) { msg(c, '管理 IPv4 或子网掩码无效', 'warn'); return null; }
+      nIp = ipaddr; const chg = ipaddr !== lan.ipaddr;
+      return {
+        u: API.rt, b: { action: 'edit_lan', ipaddr, netmask, ip6assign }, ok: chg ? null : `局域网设置已保存 (${ipaddr})`, rel: chg ? null : rel,
+        done: async (r) => {
+          const tx = normalizeTxPayload(r);
+          const rem = isTxPending(tx) ? (tx.deadline_remaining_s || 90) : 90;
+          if (isTxPending(tx)) {
+            msg(c, `LAN 配置已应用，请在 ${rem} 秒内确认保留，超时自动回滚`, 'warn');
+          }
+          if (!chg) return rel();
+          if (r?.applied_live === false) { okMsg(c, r, `LAN 已暂存为 ${nIp}`); return rel(); }
+          const L = loc();
+          const u = tx?.redirect_url || `${L.protocol === 'https:' ? 'https:' : 'http:'}//${nIp}${L.port ? `:${L.port}` : ''}/#services/dhcp?tab=lan`;
+          modal(c, '管理地址已变更', st(al('info', `已变更为 ${nIp}`, `网络重载后请访问新地址，并在顶部横幅确认保留（${rem} 秒超时自动回滚）。`), mn(u, 1)), rw(bt('关闭', () => c.store.closeModal(), 'btn'), h('a', { class: 'btn btn-primary', href: u }, '前往新地址 ↗')));
+        },
+      };
+    }, rel);
+    modal(c, '修改局域网网关地址', st(al('warn', '保存后将重载局域网（含 90 秒失联自动回滚保护）', `当前网关地址：${lan.ipaddr}`), gr(fi('管理网关 IPv4', ipI), fi('子网掩码', mI), fi('IPv6 前缀委派长度', v6S))), mf(c, sv));
   }
-  on(qI, 'input', paint); paint();
 
-  const lanTile = h('div', { class: 'stat-tile stat-info' },
-    h('div', { class: 'stat-label' }, '局域网分配范围'),
-    h('div', { class: 'svc-kpi-val-compact mono' }, lanP?.ignore ? '未启用分配' : isV4(d.lan_ip) && lanP?.start != null && lanP?.limit != null ? poolRng(lanIp, lanP.start, lanP.limit) : '--'),
-    h('div', { class: 'stat-sub' }, `当前活跃租约 ${leases.length} 台`));
+  // --- Tab 1: 地址租约与绑定 ---
+  function buildLeasesPane() {
+    if (!dOk) return errC('DHCP 地址租约与绑定', dV, rel);
+    if (!['leases', 'static', 'neighbors'].includes(vs.dTab)) vs.dTab = 'leases';
+    let famF = vs.nFam || 'all';
+    const qI = inp(vs.dQ || '', '搜索设备名称、IP 或 MAC…', { type: 'search' }, 'input filter-input'), tH = h('div'), nH = h('div'), tbH = h('div');
 
-  const allocation = card('地址租约、固定绑定与邻居表', null, actBtn(c, '+ 新增静态绑定', () => bindings.open(), { cls: PRI }), el('div', 'spread', tH, qI), nH, tbH);
-  const poolCard = card('DHCP 地址池配置', bg('muted', `${pools.length} 个接口`), null, tbl([
-      ['interface', '网络接口', (r) => mn(r.interface || r.name, 1)],
-      ['start', 'IPv4 地址段', 1, (r) => r.ignore ? '未启用分配' : `从 .${r.start ?? 100} 起 · 容量 ${r.limit ?? 150} 台`],
-      ['leasetime', '默认租期', 1, (r) => r.ignore ? '--' : (r.leasetime || '12h')],
-      ['dhcpv6', 'IPv6 分配模式', 1, (r) => {
-        const v = pV6(r); if (v.v6 === 'disabled' && v.ra === 'disabled' && v.ndp === 'disabled') return v.w ? '已关闭 (外网口)' : '已关闭';
-        const fl = pFl(r.ra_flags).map((f) => f === 'managed-config' ? 'M' : f === 'other-config' ? 'O' : f);
-        return `${v.v6}/${v.ra} (${[asB(r.ra_slaac, !v.w) ? 'SLAAC' : '无SLAAC', ...(fl.length ? [fl.join('+')] : [])].join(', ')})`;
-      }],
-      ['ignore', '状态', (r) => onBg(!r.ignore)],
-      ['_ops', '操作', 2, (r) => re(actBtn(c, '配置', () => openPool(r)))],
-    ], pools));
-  return st(
-    el('div', 'svc-kpi-grid', lanTile, tile('静态 IP 绑定', String(statics.length), '固定分配预留设备', 'ok'), tile('局域网发现邻居', String(neighs.length), 'IPv4 ARP 与 IPv6 NDP', 'neutral')),
-    allocation, poolCard);
+    function paint() {
+      const tab = vs.dTab, q = lo(qI.value); vs.dQ = qI.value;
+      patchChildren(tH, [pills([
+        [`活跃租约 (${leases.length})`, 'leases', tab === 'leases'],
+        [`静态 IP 绑定 (${statics.length})`, 'static', tab === 'static'],
+        [`局域网邻居 (${neighs.length})`, 'neighbors', tab === 'neighbors'],
+      ], (id) => { vs.dTab = id; paint(); })]);
+      patchChildren(nH, tab === 'neighbors' ? [pills([['全部协议', 'all', famF === 'all'], ['仅 IPv4 (ARP)', 'ipv4', famF === 'ipv4'], ['仅 IPv6 (NDP)', 'ipv6', famF === 'ipv6']], (k) => { famF = vs.nFam = k; paint(); })] : []);
+      if (tab === 'leases') {
+        patchChildren(tbH, [el('div', 'table-scroll-x', tbl([
+          ['hostname', '终端设备', (r) => h('strong', null, r.hostname || '未命名终端')],
+          ['ip', '分配 IPv4', 1],
+          ['mac', 'MAC 地址', 1, (r) => up(r.mac) || '--'],
+          ['expiry', '剩余租期', 1, (r) => fmtRem(r.expiry)],
+          ['_ops', '操作', 2, (r) => { const b = bindings.find(r.mac); return re(b ? (b.ip && b.ip !== r.ip ? bg('warn', `下次续租 → ${b.ip}`) : bg('ok', '已固定 IP')) : actBtn(c, '设为固定 IP', () => bindings.forDevice(r))); }],
+        ], q ? leases.filter((l) => lo(`${l.hostname || ''} ${l.ip || ''} ${l.mac || ''}`).includes(q)) : leases, '当前暂无活跃 DHCP 租约'))]);
+      } else if (tab === 'static') {
+        patchChildren(tbH, [el('div', 'table-scroll-x', tbl([
+          ['name', '设备主机名', (r) => mn(r.name || '--', 1)],
+          ['mac', '绑定 MAC 地址', 1, (r) => getMacs(r).join(', ') || '--'],
+          ['ip', '固定 IPv4', 1],
+          ['hostid', 'IPv6 后缀', 1, (r) => r.hostid || '--'],
+          ['_ops', '操作', 2, (r) => re(actBtn(c, '编辑', () => bindings.open(r)), bindings.removeButton(r))],
+        ], q ? statics.filter((s) => lo(`${s.name || ''} ${s.ip || ''} ${getMacs(s).join(' ')} ${s.hostid || ''}`).includes(q)) : statics, '暂无静态 IP 绑定，点击右上角「+ 新增静态绑定」固定常用设备地址'))]);
+      } else {
+        patchChildren(tbH, [el('div', 'table-scroll-x', tbl([
+          ['ip', 'IP 地址', 1],
+          ['mac', 'MAC 地址', 1, (r) => up(r.mac) || '--'],
+          ['device', '关联接口', 1],
+          ['family', '协议族', (r) => { const v = lo(r.family) === 'ipv6' || tr(r.ip).includes(':'); return bg(v ? 'info' : 'muted', v ? 'IPv6' : 'IPv4'); }],
+          ['state', '可达状态', 2, (r) => re(bg(r.state === 'REACHABLE' ? 'ok' : r.state === 'STALE' ? 'warn' : 'muted', r.state === 'REACHABLE' ? '在线可达' : r.state === 'STALE' ? '缓存待确认' : (r.state || '--')))],
+        ], neighs.filter((n) => (famF === 'all' || (lo(n.family) || (tr(n.ip).includes(':') ? 'ipv6' : 'ipv4')) === famF) && (!q || lo(`${n.ip || ''} ${n.mac || ''} ${n.device || ''} ${n.state || ''}`).includes(q))), '暂无局域网邻居表记录'))]);
+      }
+    }
+    on(qI, 'input', paint); paint();
+
+    const lanTile = h('div', { class: 'stat-tile stat-info' },
+      h('div', { class: 'stat-label' }, '局域网分配范围'),
+      h('div', { class: 'svc-kpi-val-compact mono' }, lanP?.ignore ? '未启用分配' : isV4(lanIp) && lanP?.start != null && lanP?.limit != null ? poolRng(lanIp, lanP.start, lanP.limit) : '--'),
+      h('div', { class: 'stat-sub' }, `当前活跃租约 ${leases.length} 台`));
+
+    return st(
+      el('div', 'svc-kpi-grid', lanTile, tile('静态 IP 绑定', String(statics.length), '固定分配预留设备', 'ok'), tile('局域网发现邻居', String(neighs.length), 'IPv4 ARP 与 IPv6 NDP', 'neutral')),
+      card('地址租约、固定绑定与邻居表', null, actBtn(c, '+ 新增静态绑定', () => bindings.open(), { cls: PRI }), el('div', 'spread', tH, qI), nH, tbH)
+    );
+  }
+
+  // --- Tab 2: 局域网网关与地址池 ---
+  function buildLanPoolPane() {
+    const poolSummary = lanP
+      ? (lanP.ignore ? '未启用动态分配' : `${poolRng(lanIp, lanP.start, lanP.limit)}（最多 ${lanP.limit ?? 150} 台）`)
+      : '--';
+    const lanCard = lan
+      ? card('局域网网关设置 (LAN)', bg('ok', `${lan.ipaddr}/${maskBits(lan.netmask || '255.255.255.0') || 24}`), actBtn(c, '修改网关 IP', openLan, { cls: PRI }),
+        kv(
+          ['管理网关 IPv4', lan.ipaddr, 1],
+          ['子网掩码', lan.netmask || '255.255.255.0', 1],
+          ['IPv6 前缀分配', ip6 ? `/${ip6} 子网委派` : '未开启', 1],
+          ['DHCP 地址池与容量', poolSummary, 1]
+        ))
+      : card('局域网网关设置 (LAN)', bg('danger', '读取失败'), rw(bt('重试读取', rel), bt('修改网关 IP', null, SM, { disabled: true })), al('danger', '无法读取 LAN 配置，已锁定编辑', lOk ? '缺少有效 IPv4' : eTxt(lanV)));
+
+    const portShortcut = el('div', 'soft-panel spread',
+      st(
+        h('strong', { class: 'sub-head' }, '物理网口状态与 VLAN 划分'),
+        mt('物理电口速率、链路状态及单线复用 VLAN 已统一收敛至「接口与端口」，避免重复配置。')
+      ),
+      bt('管理物理网口与 VLAN →', goRoute(c, 'wan/interfaces?tab=devices'), PRI)
+    );
+
+    const poolCard = dOk
+      ? card('DHCP 地址池与终端容量', bg('muted', `${pools.length} 个接口`), null, el('div', 'table-scroll-x', tbl([
+          ['interface', '网络接口', (r) => mn(r.interface || r.name, 1)],
+          ['start', 'IPv4 地址段与最大终端数', 1, (r) => r.ignore ? '未启用分配' : `从 .${r.start ?? 100} 起 · 最多 ${r.limit ?? 150} 台`],
+          ['leasetime', '默认租期', 1, (r) => r.ignore ? '--' : (r.leasetime || '12h')],
+          ['dhcpv6', 'IPv6 分配模式', 1, (r) => {
+            const v = pV6(r); if (v.v6 === 'disabled' && v.ra === 'disabled' && v.ndp === 'disabled') return v.w ? '已关闭 (外网口)' : '已关闭';
+            const fl = pFl(r.ra_flags).map((f) => f === 'managed-config' ? 'M' : f === 'other-config' ? 'O' : f);
+            return `${v.v6}/${v.ra} (${[asB(r.ra_slaac, !v.w) ? 'SLAAC' : '无SLAAC', ...(fl.length ? [fl.join('+')] : [])].join(', ')})`;
+          }],
+          ['ignore', '状态', (r) => onBg(!r.ignore)],
+          ['_ops', '操作', 2, (r) => re(actBtn(c, '配置', () => openPool(r)))],
+        ], pools)))
+      : errC('DHCP 地址池配置', dV, rel);
+
+    return st(lanCard, poolCard, portShortcut);
+  }
+
+  // --- Tab 3: 静态路由 ---
+  function buildRoutesPane() {
+    if (!rOk) return errC('静态路由与活跃路由表', rtV, rel);
+    const k4 = arr(rt.routes), k6 = arr(rt.kernel_routes6 || rt.routes6_kernel), allS = arr(rt.static_routes);
+    const isV6R = (r) => lo(r.family) === 'ipv6' || tr(r.target || r.destination).includes(':');
+    const s4 = allS.filter((r) => !isV6R(r)), s6 = Array.isArray(rt.static_routes6 || rt.routes6 || lan?.routes6) ? (rt.static_routes6 || rt.routes6 || lan?.routes6) : allS.filter(isV6R);
+    const ifOps = ifs.length ? ifs.map((i) => [i.name, `${i.name}${i.proto ? ` (${i.proto})` : ''}`]) : [['lan', 'lan'], ['wan', 'wan'], ['wan6', 'wan6']];
+    if (!['ipv4', 'ipv6', 'kernel4', 'kernel6'].includes(vs.rFam)) vs.rFam = 'ipv4';
+    const rT = h('div'), rTb = h('div');
+
+    function openRt(fam = vs.rFam.startsWith('ipv6') || vs.rFam === 'kernel6' ? 'ipv6' : 'ipv4') {
+      if (!gW(c)) return;
+      const fS = so([['ipv4', 'IPv4 静态路由'], ['ipv6', 'IPv6 静态路由']], fam);
+      const ifS = so(ifOps, fam === 'ipv6' && ifOps.some(([k]) => k === 'wan6') ? 'wan6' : ifOps.some(([k]) => k === 'lan') ? 'lan' : ifOps[0][0]);
+      const tI = inp('', fam === 'ipv6' ? 'fd00:10::/48' : '10.10.0.0/16'), mI = inp('255.255.255.0', '255.255.255.0'), mBox = fi('子网掩码（目标不含 / 时生效）', mI);
+      if (fam === 'ipv6') mBox.style.display = 'none';
+      const gI = inp('', fam === 'ipv6' ? 'fe80::1' : `${pfx(lan?.ipaddr)}.254`), mtI = num(10, 0, 9999);
+      on(fS, 'change', () => { mBox.style.display = fS.value === 'ipv6' ? 'none' : ''; });
+      const sv = mSave(c, '添加路由', () => {
+        const v6 = fS.value === 'ipv6', target = tr(tI.value), gateway = tr(gI.value), mask = tr(mI.value), metric = Number(mtI.value === '' ? 10 : mtI.value);
+        if (!Number.isInteger(metric) || metric < 0 || metric > 9999 || (v6 ? (!isCidr(target, isV6, 128) || (gateway && !isV6(gateway))) : (!isCidr(target, isV4, 32) || (!target.includes('/') && !maskBits(mask)) || (gateway && !isV4(gateway))))) { msg(c, '目标网段、下一跳或跃点数无效', 'warn'); return null; }
+        vs.rFam = v6 ? 'ipv6' : 'ipv4';
+        return { u: API.rt, ok: `静态路由 ${target} 已添加`, b: { action: v6 ? 'add_route6' : 'add_route', family: vs.rFam, interface: ifS.value, target, netmask: v6 || target.includes('/') ? '' : mask, gateway, metric } };
+      }, rel);
+      modal(c, '新增静态路由', gr(fi('地址族', fS), fi('出站接口', ifS), fi('目标网段', tI), mBox, fi('下一跳网关', gI), fi('路由跃点数', mtI)), mf(c, sv));
+    }
+
+    function paintRt() {
+      clearEl(rT);
+      rT.appendChild(pills([
+        [`静态 IPv4 (${s4.length})`, 'ipv4', vs.rFam === 'ipv4'],
+        [`静态 IPv6 (${s6.length})`, 'ipv6', vs.rFam === 'ipv6'],
+        [`活跃 IPv4 路由表 (${k4.length})`, 'kernel4', vs.rFam === 'kernel4'],
+        [`活跃 IPv6 路由表 (${k6.length})`, 'kernel6', vs.rFam === 'kernel6'],
+      ], (id) => { vs.rFam = id; paintRt(); }));
+      clearEl(rTb);
+      const routeList = (...args) => findRecords(el('div', 'table-scroll-x', tbl(...args)), '搜索目标网段、下一跳或接口', vs, 'routeQ');
+      if (vs.rFam === 'kernel4') {
+        rTb.appendChild(routeList([
+          ['target', 'IPv4 目标网段', 1, (r) => { const t = r.target || r.destination || '0.0.0.0'; return t === '0.0.0.0' ? '默认出站路由 (0.0.0.0)' : t; }],
+          ['gateway', '下一跳网关', 1, (r) => r.gateway && r.gateway !== '0.0.0.0' ? r.gateway : '本地直连'],
+          ['netmask', '子网掩码', 1, (r) => r.netmask || r.mask || '--'],
+          ['interface', '出站接口', 1],
+          ['metric', '跃点', 2, (r) => mn(String(r.metric ?? 0))],
+        ], k4, '暂无活跃 IPv4 路由记录'));
+      } else if (vs.rFam === 'kernel6') {
+        rTb.appendChild(routeList([
+          ['target', 'IPv6 目标网段', 1, (r) => { const t = r.target || r.destination || '::/0'; return t === '::/0' ? '默认出站路由 (::/0)' : t; }],
+          ['gateway', '下一跳网关', 1, (r) => r.gateway || '本地直连'],
+          ['interface', '出站接口', 1],
+          ['metric', '跃点', 2, (r) => mn(String(r.metric ?? 0))],
+        ], k6, '暂无活跃 IPv6 路由记录'));
+      } else {
+        const v6 = vs.rFam === 'ipv6';
+        rTb.appendChild(routeList([
+          ['target', '目标网段', 1, (r) => r.target || r.destination || '--'],
+          ...(v6 ? [] : [['netmask', '子网掩码', 1, (r) => r.netmask || r.mask || '--']]),
+          ['gateway', '下一跳网关', 1, (r) => r.gateway || '--'],
+          ['interface', '出站接口', 1],
+          ['metric', '跃点', 1, (r) => String(r.metric ?? 0)],
+          ['_ops', '操作', 2, (r) => re(delB(c, r.target || r.destination, API.rt, { action: v6 ? 'delete_route6' : 'delete_route', family: v6 ? 'ipv6' : 'ipv4', id: r.id || '', target: r.target || r.destination || '', netmask: r.netmask || r.mask || '', gateway: r.gateway || '', interface: r.interface || '' }, rel))],
+        ], v6 ? s6 : s4, '暂无自定义静态路由，点击右上角「+ 添加静态路由」创建跨网段转发'));
+      }
+    }
+    paintRt();
+
+    return card('静态路由与活跃路由表', bg('muted', `静态 ${s4.length + s6.length} · 活跃 ${k4.length + k6.length}`), actBtn(c, '+ 添加静态路由', () => openRt(), { cls: PRI }), rT, rTb);
+  }
+
+  const navHost = h('div'), bodyHost = st();
+  function paintTop() {
+    clearEl(navHost);
+    navHost.appendChild(subHeaderBar(
+      'DHCP 与局域网',
+      '统一管理活跃租约、静态 IP 绑定、局域网网关地址池与 IPv4/IPv6 静态路由',
+      symTabs([
+        { id: 'leases', label: '地址租约与绑定' },
+        { id: 'lan', label: '局域网网关与地址池' },
+        { id: 'routes', label: '静态路由' },
+      ], vs.dhcpTab, (id) => { vs.dhcpTab = id; paintTop(); })
+    ));
+    clearEl(bodyHost);
+    bodyHost.appendChild(vs.dhcpTab === 'lan' ? buildLanPoolPane() : vs.dhcpTab === 'routes' ? buildRoutesPane() : buildLeasesPane());
+  }
+  paintTop();
+  return st(navHost, bodyHost);
 }
 
 // ============================================================================
@@ -539,170 +707,7 @@ async function renderDns(c, rel, vs) {
   return node;
 }
 
-const isVirtPort = (p) => {
-  if (typeof p?.is_virtual === 'boolean') return p.is_virtual;
-  const n = lo(p?.name);
-  return n === 'lo' || /^(br-|ip6?tnl|gre|gretap|erspan|sit|tun|tap|wg|veth|docker|ifb|teql|dummy|ip_vti|ip6_vti|xfrm|miireg|bond|pppoe-|ppp\d|zte-mld)/.test(n);
-};
-const fmtPortSpeed = (p) => {
-  const raw = tr(p?.speed);
-  const n = raw !== '' && !Number.isNaN(Number(raw)) ? Number(raw) : NaN;
-  const upSt = lo(p?.operstate) === 'up';
-  if (Number.isFinite(n) && n > 0 && n < 1000000) {
-    return n >= 10000 ? `${(n / 1000).toFixed(0)} Gbps` : n >= 2500 ? `${(n / 1000).toFixed(1).replace(/\.0$/, '')} Gbps` : n >= 1000 ? '1 Gbps' : `${n} Mbps`;
-  }
-  if (raw && raw !== '-1' && !/^-\d+/.test(raw) && !Number.isFinite(n)) return raw;
-  return upSt ? '--' : '未连接';
-};
-const portStateBdg = (p) => {
-  const s = lo(p?.operstate);
-  if (s === 'up') return bg('ok', '已连接');
-  if (s === 'down') return bg('muted', '未连接');
-  if (s === 'dormant') return bg('warn', '休眠');
-  if (s === 'unknown' && isVirtPort(p)) return bg('info', '虚拟就绪');
-  return bg('muted', p?.operstate || '未知');
-};
-
-// ============================================================================
-// 3. 局域网网关 (LAN)、物理/虚拟网口与路由表（全一级平铺无折叠）
-// ============================================================================
-async function renderLan(c, rel, vs) {
-  const [[lOk, lanV], [rOk, rtV], [iOk, ifV], [nOk, npV]] = await getAll(c, API.lan, API.rt, API.ifs, API.np);
-  const lan = lOk && isV4(lanV.ipaddr) ? lanV : null, rt = rOk ? rtV : {};
-  const ifs = iOk ? arr(ifV.interfaces).filter((i) => i?.name && i.name !== 'loopback') : [];
-  const raw6 = lan && Object.prototype.hasOwnProperty.call(lan, 'ip6assign') ? tr(lan.ip6assign) : tr(ifs.find((i) => i.name === 'lan')?.ip6assign);
-  const ip6 = !raw6 || raw6 === '0' || raw6 === 'disabled' ? '' : raw6;
-  const k4 = arr(rt.routes), k6 = arr(rt.kernel_routes6 || rt.routes6_kernel), allS = arr(rt.static_routes);
-  const isV6R = (r) => lo(r.family) === 'ipv6' || tr(r.target || r.destination).includes(':');
-  const s4 = allS.filter((r) => !isV6R(r)), s6 = Array.isArray(rt.static_routes6 || rt.routes6 || lan?.routes6) ? (rt.static_routes6 || rt.routes6 || lan?.routes6) : allS.filter(isV6R);
-  const netPorts = nOk ? arr(npV.ports) : [];
-  const physPorts = netPorts.filter((p) => !isVirtPort(p));
-  const virtPorts = netPorts.filter((p) => isVirtPort(p));
-  if (!['phys', 'virt', 'all'].includes(vs.pGrp)) vs.pGrp = physPorts.length ? 'phys' : 'all';
-  if (vs.pGrp === 'phys' && !physPorts.length && netPorts.length) vs.pGrp = 'all';
-  const pF = h('div'), pTb = h('div');
-
-  function paintPorts() {
-    clearEl(pF);
-    if (netPorts.length) {
-      pF.appendChild(symTabs([
-        { id: 'phys', label: `物理端口 (${physPorts.length})` },
-        { id: 'virt', label: `虚拟与隧道 (${virtPorts.length})` },
-        { id: 'all', label: `全部 (${netPorts.length})` },
-      ], vs.pGrp, (k) => { vs.pGrp = k; paintPorts(); }));
-    }
-    const rows = vs.pGrp === 'phys' ? physPorts : vs.pGrp === 'virt' ? virtPorts : netPorts;
-    clearEl(pTb);
-    pTb.appendChild(findRecords(tbl([
-      ['name', '接口名称', (r) => rw(mn(r.name || '--', 1), isVirtPort(r) ? bg('muted', '虚拟') : null)],
-      ['operstate', '链路状态', (r) => portStateBdg(r)],
-      ['speed', '协商速率', 1, (r) => fmtPortSpeed(r)],
-      ['mtu', 'MTU', 1, (r) => r.mtu || '--'],
-      ['address', 'MAC 地址', 1, (r) => up(r.address) || '--'],
-    ], rows, vs.pGrp === 'virt' ? '暂无虚拟或隧道接口' : '暂无网口设备'), '搜索接口、MAC 或链路状态', vs, 'portQ'));
-  }
-  if (nOk) paintPorts();
-  const physUp = physPorts.filter((p) => lo(p.operstate) === 'up').length;
-
-  function openLan() {
-    if (!gW(c) || !lan) return;
-    const ipI = inp(lan.ipaddr, '192.168.10.1'), mI = inp(lan.netmask || '255.255.255.0', '255.255.255.0');
-    const v6S = so([['60', '/60'], ['64', '/64'], ['56', '/56'], ['48', '/48'], ['62', '/62'], ['disabled', '禁用']], ip6 || 'disabled', null, (v) => `/${v}`);
-    let nIp = lan.ipaddr;
-    const sv = mSave(c, '保存并应用', () => {
-      const ipaddr = tr(ipI.value), netmask = tr(mI.value), ip6assign = v6S.value === 'disabled' ? '' : v6S.value;
-      if (!isHostV4(ipaddr, netmask)) { msg(c, '管理 IPv4 或子网掩码无效', 'warn'); return null; }
-      nIp = ipaddr; const chg = ipaddr !== lan.ipaddr;
-      return {
-        u: API.rt, b: { action: 'edit_lan', ipaddr, netmask, ip6assign }, ok: chg ? null : `局域网设置已保存 (${ipaddr})`, rel: chg ? null : rel,
-        done: async (r) => {
-          const tx = normalizeTxPayload(r);
-          const rem = isTxPending(tx) ? (tx.deadline_remaining_s || 90) : 90;
-          if (isTxPending(tx)) {
-            msg(c, `LAN 配置已应用，请在 ${rem} 秒内确认保留，超时自动回滚`, 'warn');
-          }
-          if (!chg) return rel();
-          if (r?.applied_live === false) { okMsg(c, r, `LAN 已暂存为 ${nIp}`); return rel(); }
-          const L = loc();
-          const u = tx?.redirect_url || `${L.protocol === 'https:' ? 'https:' : 'http:'}//${nIp}${L.port ? `:${L.port}` : ''}/#services/lan`;
-          modal(c, '管理地址已变更', st(al('info', `已变更为 ${nIp}`, `网络重载后请访问新地址，并在顶部横幅确认保留（${rem} 秒超时自动回滚）。`), mn(u, 1)), rw(bt('关闭', () => c.store.closeModal(), 'btn'), h('a', { class: 'btn btn-primary', href: u }, '前往新地址 ↗')));
-        },
-      };
-    }, rel);
-    modal(c, '修改局域网网关地址', st(al('warn', '保存后将重载局域网（含 90 秒失联自动回滚保护）', `当前网关地址：${lan.ipaddr}`), gr(fi('管理网关 IPv4', ipI), fi('子网掩码', mI), fi('IPv6 前缀委派长度', v6S))), mf(c, sv));
-  }
-
-  const ifOps = ifs.length ? ifs.map((i) => [i.name, `${i.name}${i.proto ? ` (${i.proto})` : ''}`]) : [['lan', 'lan'], ['wan', 'wan'], ['wan6', 'wan6']];
-  if (!['ipv4', 'ipv6', 'kernel4', 'kernel6'].includes(vs.rFam)) vs.rFam = 'ipv4';
-  const rT = h('div'), rTb = h('div');
-
-  function openRt(fam = vs.rFam.startsWith('ipv6') || vs.rFam === 'kernel6' ? 'ipv6' : 'ipv4') {
-    if (!gW(c)) return;
-    const fS = so([['ipv4', 'IPv4 静态路由'], ['ipv6', 'IPv6 静态路由']], fam);
-    const ifS = so(ifOps, fam === 'ipv6' && ifOps.some(([k]) => k === 'wan6') ? 'wan6' : ifOps.some(([k]) => k === 'lan') ? 'lan' : ifOps[0][0]);
-    const tI = inp('', fam === 'ipv6' ? 'fd00:10::/48' : '10.10.0.0/16'), mI = inp('255.255.255.0', '255.255.255.0'), mBox = fi('子网掩码（目标不含 / 时生效）', mI);
-    if (fam === 'ipv6') mBox.style.display = 'none';
-    const gI = inp('', fam === 'ipv6' ? 'fe80::1' : `${pfx(lan?.ipaddr)}.254`), mtI = num(10, 0, 9999);
-    on(fS, 'change', () => { mBox.style.display = fS.value === 'ipv6' ? 'none' : ''; });
-    const sv = mSave(c, '添加路由', () => {
-      const v6 = fS.value === 'ipv6', target = tr(tI.value), gateway = tr(gI.value), mask = tr(mI.value), metric = Number(mtI.value === '' ? 10 : mtI.value);
-      if (!Number.isInteger(metric) || metric < 0 || metric > 9999 || (v6 ? (!isCidr(target, isV6, 128) || (gateway && !isV6(gateway))) : (!isCidr(target, isV4, 32) || (!target.includes('/') && !maskBits(mask)) || (gateway && !isV4(gateway))))) { msg(c, '目标网段、下一跳或跃点数无效', 'warn'); return null; }
-      vs.rFam = v6 ? 'ipv6' : 'ipv4';
-      return { u: API.rt, ok: `静态路由 ${target} 已添加`, b: { action: v6 ? 'add_route6' : 'add_route', family: vs.rFam, interface: ifS.value, target, netmask: v6 || target.includes('/') ? '' : mask, gateway, metric } };
-    }, rel);
-    modal(c, '新增静态路由', gr(fi('地址族', fS), fi('出站接口', ifS), fi('目标网段', tI), mBox, fi('下一跳网关', gI), fi('路由跃点数', mtI)), mf(c, sv));
-  }
-
-  function paintRt() {
-    clearEl(rT);
-    rT.appendChild(symTabs([
-      { id: 'ipv4', label: `静态 IPv4 (${s4.length})` },
-      { id: 'ipv6', label: `静态 IPv6 (${s6.length})` },
-      { id: 'kernel4', label: `活跃 IPv4 路由表 (${k4.length})` },
-      { id: 'kernel6', label: `活跃 IPv6 路由表 (${k6.length})` },
-    ], vs.rFam, (id) => { vs.rFam = id; paintRt(); }));
-    clearEl(rTb);
-    const routeList = (...args) => findRecords(tbl(...args), '搜索目标网段、下一跳或接口', vs, 'routeQ');
-    if (vs.rFam === 'kernel4') {
-      rTb.appendChild(routeList([
-        ['target', 'IPv4 目标网段', 1, (r) => { const t = r.target || r.destination || '0.0.0.0'; return t === '0.0.0.0' ? '默认出站路由 (0.0.0.0)' : t; }],
-        ['gateway', '下一跳网关', 1, (r) => r.gateway && r.gateway !== '0.0.0.0' ? r.gateway : '本地直连'],
-        ['netmask', '子网掩码', 1, (r) => r.netmask || r.mask || '--'],
-        ['interface', '出站接口', 1],
-        ['metric', '跃点', 2, (r) => mn(String(r.metric ?? 0))],
-      ], k4, '暂无活跃 IPv4 路由记录'));
-    } else if (vs.rFam === 'kernel6') {
-      rTb.appendChild(routeList([
-        ['target', 'IPv6 目标网段', 1, (r) => { const t = r.target || r.destination || '::/0'; return t === '::/0' ? '默认出站路由 (::/0)' : t; }],
-        ['gateway', '下一跳网关', 1, (r) => r.gateway || '本地直连'],
-        ['interface', '出站接口', 1],
-        ['metric', '跃点', 2, (r) => mn(String(r.metric ?? 0))],
-      ], k6, '暂无活跃 IPv6 路由记录'));
-    } else {
-      const v6 = vs.rFam === 'ipv6';
-      rTb.appendChild(routeList([
-        ['target', '目标网段', 1, (r) => r.target || r.destination || '--'],
-        ...(v6 ? [] : [['netmask', '子网掩码', 1, (r) => r.netmask || r.mask || '--']]),
-        ['gateway', '下一跳网关', 1, (r) => r.gateway || '--'],
-        ['interface', '出站接口', 1],
-        ['metric', '跃点', 1, (r) => String(r.metric ?? 0)],
-        ['_ops', '操作', 2, (r) => re(delB(c, r.target || r.destination, API.rt, { action: v6 ? 'delete_route6' : 'delete_route', family: v6 ? 'ipv6' : 'ipv4', id: r.id || '', target: r.target || r.destination || '', netmask: r.netmask || r.mask || '', gateway: r.gateway || '', interface: r.interface || '' }, rel))],
-      ], v6 ? s6 : s4, '暂无自定义静态路由，点击右上角「+ 添加静态路由」创建跨网段转发'));
-    }
-  }
-  paintRt();
-
-  const lanCard = lan
-    ? card('局域网网关设置 (LAN)', bg('ok', `${lan.ipaddr}/${maskBits(lan.netmask || '255.255.255.0') || 24}`), rw(bt('接口与网桥 ↗', goHash('#wan/interfaces'), GHO), actBtn(c, '修改网关 IP', openLan, { cls: PRI })),
-      kv(['局域网网桥', lan.device || 'br-lan', 1], ['管理网关 IPv4', lan.ipaddr, 1], ['子网掩码', lan.netmask || '255.255.255.0', 1], ['IPv6 前缀分配', ip6 ? `/${ip6} 子网委派` : '未开启', 1]))
-    : card('局域网网关设置 (LAN)', bg('danger', '读取失败'), rw(bt('重试读取', rel), bt('修改网关 IP', null, SM, { disabled: true })), al('danger', '无法读取 LAN 配置，已锁定编辑', lOk ? '缺少有效 IPv4' : eTxt(lanV)));
-
-  return st(
-    lanCard,
-    nOk ? card('物理端口与虚拟网络设备', bg(physUp ? 'ok' : 'muted', `物理 ${physUp}/${physPorts.length} 在线`), pF, pTb) : errC('网口与网络设备', npV, rel),
-    rOk ? card('静态路由与活跃路由表', bg('muted', `静态 ${s4.length + s6.length} · 活跃 ${k4.length + k6.length}`), actBtn(c, '+ 添加静态路由', () => openRt(), { cls: PRI }), rT, rTb) : errC('路由表管理', rtV, rel)
-  );
-}
+// (LAN Gateway & Static Routes are now unified in renderDhcp's 3-tab hub above)
 
 // ============================================================================
 // 4. 接入认证 — 访客网页认证 Portal 与内网 PPPoE 拨号服务
@@ -873,22 +878,47 @@ async function renderDdns(c, rel, vs) {
   let uBusy = false;
   const togU = busy(c, async () => { if (uBusy) return; uBusy = true; try { await post(c, API.upnp, { enabled: !uOn }, { ok: uOn ? 'UPnP 已停用' : 'UPnP 已启用', rel }); } finally { uBusy = false; } }, () => upnp.installed === false);
 
+  function ddnsLivePill(r, inst) {
+    if (!inst) return bg('warn', '未安装', true);
+    if (!r.enabled) return bg('muted', '已停用');
+    const log = tr(r.last_log);
+    if (/(?:error|fail|err\b|timeout|denied|refused|invalid|异常|失败)/i.test(log)) {
+      return bg('danger', '更新异常', true);
+    }
+    if (/(?:update|register|changed|no change|ok\b|success|成功|一致|完成)/i.test(log)) {
+      return bg('ok', '同步正常', true);
+    }
+    return bg('info', '运行中', true);
+  }
+
   function buildDdnsUpnp() {
     return st(
       dOk ? card('DDNS 动态域名解析', bg('muted', `${list.length} 项`), actBtn(c, '+ 新增 DDNS', () => openDdns(null), { cls: PRI }),
         dd.installed === false ? al('warn', '未安装动态域名组件', '请先前往软件商店安装 ddns-scripts。') : null,
-        findRecords(tbl([
+        findRecords(el('div', 'table-scroll-x', tbl([
           ['name', '配置名', (r) => mn(r.name || '--', 1)],
           ['service_name', '服务商', (r) => {
             const sn = tr(r.service_name);
             if (!sn) return bg('info', r.update_script ? '自定义脚本' : r.update_url ? '自定义 URL' : '自定义');
             return rw(mn(sn), bg(DDNS_BUILT_IN.has(sn) ? 'ok' : 'info', DDNS_BUILT_IN.has(sn) ? '官方支持' : '自定义'));
           }],
-          ['domain', '绑定域名', (r) => { const v = asB(r.use_ipv6, r.interface === 'wan6' || r.interface === 'wan_6'); return st(rw(mn(r.domain || '--'), bg(v ? 'info' : 'muted', v ? 'IPv6' : 'IPv4')), r.last_log ? mt(r.last_log) : null); }],
+          ['domain', '绑定域名', (r) => {
+            const v = asB(r.use_ipv6, r.interface === 'wan6' || r.interface === 'wan_6');
+            const hostStr = tr(r.domain);
+            const copyBtn = hostStr ? bt('复制', () => copyText(c, hostStr, `已复制 ${hostStr}`), GHO, {
+              style: { minHeight: '24px', padding: '0 8px', fontSize: '11.5px' },
+              title: `点击复制 ${hostStr}`,
+              'aria-label': `复制域名 ${hostStr}`,
+            }) : null;
+            return st(
+              rw(mn(hostStr || '--', 1), copyBtn, bg(v ? 'info' : 'muted', v ? 'IPv6' : 'IPv4')),
+              r.last_log ? h('div', { class: 'hint', title: r.last_log }, r.last_log) : null
+            );
+          }],
           ['has_password', '凭据状态', (r) => bg(r.has_password ? 'info' : 'muted', r.has_password ? '已配置' : '未配置')],
-          ['enabled', '状态', (r) => onBg(r.enabled)],
+          ['enabled', '实时状态', (r) => ddnsLivePill(r, dd.installed !== false)],
           ['_ops', '操作', 2, (r) => re(actBtn(c, '立即更新', busy(c, () => post(c, API.ddns, { action: 'force_update', name: r.name }, { ok: `已触发 ${r.name} 更新`, rel }))), actBtn(c, '编辑', () => openDdns(r)), delB(c, r.name, API.ddns, { action: 'delete', name: r.name }, rel))],
-        ], list, '暂无动态域名配置，支持阿里云、腾讯云 DNSPod、Cloudflare 等主流服务商'), '搜索域名、配置名或服务商', vs, 'ddnsQ')
+        ], list, '暂无动态域名配置，支持阿里云、腾讯云 DNSPod、Cloudflare 等主流服务商')), '搜索域名、配置名或服务商', vs, 'ddnsQ')
       ) : errC('DDNS 动态域名', dd, rel),
       uOk ? card('UPnP 自动端口映射', onBg(uOn, `已开启 · ${ls.length} 条活跃`, '已停用'), actBtn(c, uOn ? '停用 UPnP' : '启用 UPnP', togU, { cls: uOn ? SM : PRI, dis: upnp.installed === false }),
         upnp.installed === false ? al('warn', '未安装 UPnP 服务组件', '请先前往软件商店安装 miniupnpd。') : null,
@@ -1297,9 +1327,10 @@ async function renderStorage(c, rel, vs) {
 }
 
 // ============================================================================
-// 7. 网络诊断工具箱与浏览器 Web 终端 (双面板紧凑并行)
+// 7. 网络工具箱 — 连通性诊断 | 局域网测速 (iPerf3) | Web 终端与端口镜像
 // ============================================================================
-async function renderTools(c, rel) {
+async function renderTools(c, rel, vs) {
+  if (!['diag', 'speed', 'terminal'].includes(vs.tTab)) vs.tTab = 'diag';
   const [[tOk, info], [iOk, ifV], [dOk, dV]] = await getAll(c, API.tl, API.ifs, API.dhcp);
   if (!tOk) return errC('网络工具箱', info, rel);
   const ifs = iOk ? arr(ifV.interfaces) : [];
@@ -1319,7 +1350,7 @@ async function renderTools(c, rel) {
   let runBsy = false, seq = 0, rec = [...arr(info.recent_tasks)]; const recH = h('div');
   const tBg = (s) => { const x = lo(s); return /^(completed|done|ok)$/.test(x) ? bg('ok', '已完成') : /^(failed|error)$/.test(x) ? bg('danger', '异常') : /^timed?_?out$/.test(x) ? bg('warn', '超时') : /^(queued|running)$/.test(x) ? bg('info', '执行中') : bg('muted', x === 'cancelled' ? '已取消' : (s || '未知')); };
 
-  function paintQ() { clearEl(qH); const p = pills(tS.value === 'wol' ? wolD.slice(0, 8) : netT, (v) => { tgI.value = v; run(tS.value, v); }, { disabled: isRep(c) || runBsy, 'data-mutates-hw': 'true' }); if (p) qH.appendChild(p); }
+  function paintQ() { const p = pills(tS.value === 'wol' ? wolD.slice(0, 8) : netT, (v) => { tgI.value = v; run(tS.value, v); }, { disabled: isRep(c) || runBsy, 'data-mutates-hw': 'true' }); patchChildren(qH, p ? [p] : []); }
   function syncUi() {
     const w = tS.value === 'wol'; tgL.textContent = w ? '唤醒设备 MAC 地址' : '探测目标地址';
     if (w && !isMac(tgI.value)) tgI.value = wolD[0]?.[1] || '';
@@ -1328,13 +1359,13 @@ async function renderTools(c, rel) {
   }
   on(tS, 'change', syncUi);
   function paintR() {
-    clearEl(recH); if (!rec.length) return;
-    recH.appendChild(card('最近诊断与唤醒记录', bg('muted', `${rec.length} 条`), null, tbl([
+    if (!rec.length) { patchChildren(recH, []); return; }
+    patchChildren(recH, [card('最近诊断与唤醒记录', bg('muted', `${rec.length} 条`), null, tbl([
       ['tool', '诊断工具', 1],
       ['target', '目标地址 / MAC', 1],
       ['status', '执行结果', (r) => tBg(r.status)],
       ['_ops', '操作', 2, (r) => re(actBtn(c, '再次执行', () => { tS.value = ['ping', 'nslookup', 'traceroute', 'wol'].includes(r.tool) ? r.tool : 'ping'; syncUi(); tgI.value = r.target || ''; run(tS.value, tgI.value); }, { dis: runBsy }))],
-    ], rec.slice(0, 10))));
+    ], rec.slice(0, 10)))]);
   }
 
   async function run(tool, target) {
@@ -1344,14 +1375,14 @@ async function renderTools(c, rel) {
     if (tool === 'wol') { cl = up(cl).replace(/-/g, ':'); if (!isMac(cl)) return msg(c, 'MAC 地址格式无效', 'warn'); tgI.value = cl; }
     else if (/[\s'"`$;|&\\<>\/]/.test(cl)) return msg(c, '目标地址含非法字符', 'warn');
     const id = ++seq; runBsy = true; runB.disabled = true; runB.textContent = '执行中…'; paintQ(); paintR();
-    outW.style.display = 'block'; outT.textContent = `$ ${tool} ${cl}`; clearEl(outS); outS.appendChild(bg('info', '执行中')); outP.textContent = `正在执行 ${tool} ${cl}…`;
+    outW.style.display = 'block'; outT.textContent = `$ ${tool} ${cl}`; patchChildren(outS, [bg('info', '执行中')]); outP.textContent = `正在执行 ${tool} ${cl}…`;
     try {
       const r = await c.api.post(`${API.tl}/run`, { tool, target: cl }, LTO); if (id !== seq) return;
       const out = r?.output || r?.stdout || r?.stderr || '', isTo = /timed?\s*out/i.test(tr(r?.status)) || /timed out/i.test(out);
       const isF = r?.ok === false || r?.status === 'failed' || (r?.exit_code != null && Number(r.exit_code) !== 0), s = isTo ? 'timeout' : isF ? 'failed' : (r?.status || 'completed');
-      clearEl(outS); outS.appendChild(tBg(s)); outP.textContent = out || (r?.task_id ? `已记录 (${s})` : tool === 'wol' ? `已发送魔术包唤醒 ${cl}` : '执行完成');
+      patchChildren(outS, [tBg(s)]); outP.textContent = out || (r?.task_id ? `已记录 (${s})` : tool === 'wol' ? `已发送魔术包唤醒 ${cl}` : '执行完成');
       try { const l = await c.api.get(API.tl); if (id === seq && Array.isArray(l?.recent_tasks)) rec = l.recent_tasks; } catch (_) {}
-    } catch (e) { if (id === seq) { clearEl(outS); outS.appendChild(bg('danger', '请求失败')); outP.textContent = eTxt(e); } }
+    } catch (e) { if (id === seq) { patchChildren(outS, [bg('danger', '请求失败')]); outP.textContent = eTxt(e); } }
     finally { if (id === seq) { runBsy = false; runB.disabled = isRep(c); runB.textContent = '开始测试'; paintQ(); paintR(); } }
   }
   paintQ(); paintR();
@@ -1389,7 +1420,7 @@ async function renderTools(c, rel) {
   const openB = bt(tRun ? '打开命令行终端 ↗' : '启动并打开终端 ↗', openT, PRI, { disabled: !tCfg || (isRep(c) && !tRun), ...(tRun ? {} : { 'data-mutates-hw': 'true' }) });
   const diagCard = card('网络连通性诊断与远程唤醒', bg('info', 'Ping / DNS / 路由 / WOL'), null,
     h('form', { class: 'stack', onSubmit: (e) => { e.preventDefault(); run(tS.value, tgI.value); } },
-      gr(fi('诊断工具', tS), el('div', 'field', tgL, tgI)),
+      el('div', 'grid-2', fi('诊断工具', tS), el('div', 'field', tgL, tgI)),
       el('div', 'spread', mt('选择快捷目标会立即执行'), runB),
       qH,
       outW));
@@ -1397,14 +1428,38 @@ async function renderTools(c, rel) {
     !tCfg ? al('warn', '未检测到 ttyd 组件', '可前往软件商店安装 ttyd 或使用 SSH 客户端连接。') : null,
     isHttps && !ty.ssl ? al('info', '协议访问提示', `当前终端监听明文端口 :${tP}，远程访问受限时建议使用 SSH。`) : null,
     mt(tRun ? '终端服务运行中，维护完毕后可点击「停止服务」关闭端口监听。' : '平时保持按需待机状态，点击下方按钮将自动拉起并在新标签页打开终端。'),
-    kv(['监听端口', tP, 1], ['绑定范围', ty.interface || '@lan', 1], ['访问地址', epChip(c, tUrl, tUrl), 0]),
+    kv(['监听端口', tP, 1], ['绑定范围', ty.interface || '局域网', 1], ['访问地址', epChip(c, tUrl, tUrl), 0]),
     tRun ? rw(openB, actBtn(c, '重启终端', ctlT('restart', '重启')), actBtn(c, '停止服务', ctlT('stop', '停止'), { cls: DNG })) : rw(openB)
   ));
 
-  const node = st(
-    el('div', 'svc-tools-layout', st(diagCard, recH), ttydCard)
-  );
-  node._sseBusy = () => runBsy || tBsy || outW.style.display !== 'none';
+  const { speedEl, mirrorEl, _sseBusy: msBusy } = await createMirrorSpeedPanels(c, rel);
+  const diagPane = st(diagCard, recH);
+  const speedPane = st(speedEl);
+  const termPane = el('div', 'dual-panel-grid grid-2', ttydCard, mirrorEl);
+  const panes = { diag: diagPane, speed: speedPane, terminal: termPane };
+  const navHost = h('div');
+
+  function syncTab() {
+    clearEl(navHost);
+    navHost.appendChild(subHeaderBar(
+      '网络工具箱',
+      '分区提供连通性诊断、宽带与 iPerf3 测速、浏览器终端与工程师抓包镜像',
+      symTabs([
+        { id: 'diag', label: '连通性诊断' },
+        { id: 'speed', label: '局域网测速 (iPerf3)' },
+        { id: 'terminal', label: 'Web 终端与端口镜像' },
+      ], vs.tTab, (id) => { vs.tTab = id; syncTab(); })
+    ));
+    for (const [id, pane] of Object.entries(panes)) {
+      const active = vs.tTab === id;
+      pane.hidden = !active;
+      pane.style.display = active ? '' : 'none';
+    }
+  }
+  syncTab();
+
+  const node = st(navHost, diagPane, speedPane, termPane);
+  node._sseBusy = () => runBsy || tBsy || outW.style.display !== 'none' || Boolean(msBusy?.());
   return node;
 }
 
@@ -1415,23 +1470,47 @@ export async function renderView(c, sub) {
   let act = sub, acc = 'portal';
   if (sub === 'access-pppoe' || sub === 'pppoe') { act = 'access'; acc = 'pppoe'; }
   else if (sub === 'portal') act = 'access';
-  else if (sub === 'routes' || sub === 'devices') act = 'lan';
+  else if (sub === 'lan' || sub === 'routes' || sub === 'devices') act = 'dhcp';
   else if (sub === 'upnp' || sub === 'apps' || sub === 'socat') act = 'ddns';
-  else if (sub === 'terminal') act = 'tools';
+  else if (sub === 'terminal' || sub === 'speedtest') act = 'tools';
   if (!SUBS.has(act)) act = 'dhcp';
 
-  const defVs = { dTab: 'leases', dQ: '', nFam: 'all', rFam: 'ipv4', pGrp: 'phys', aTab: acc, ddTab: sub === 'socat' ? 'socat' : 'ddns', sTab: 'local' };
+  const defVs = {
+    dhcpTab: 'leases', dTab: 'leases', dQ: '', nFam: 'all', rFam: 'ipv4',
+    aTab: acc, ddTab: sub === 'socat' ? 'socat' : 'ddns', sTab: 'local', tTab: 'diag',
+  };
   const vs = c?.viewState ? (c.viewState.svc ||= defVs) : defVs;
-  if (sub === 'socat') vs.ddTab = 'socat';
-  else if (sub === 'upnp') vs.ddTab = 'ddns';
+  const routeKey = `${sub}|${String(c?.store?.getState?.()?.route?.hash || loc().hash || '')}`;
+  const qTab = getRouteTab(c);
+  if (vs._routeKey !== routeKey) {
+    vs._routeKey = routeKey;
+    if (act === 'dhcp') {
+      if (['leases', 'lan', 'routes'].includes(qTab)) vs.dhcpTab = qTab;
+      else if (sub === 'lan' || sub === 'devices') vs.dhcpTab = 'lan';
+      else if (sub === 'routes') vs.dhcpTab = 'routes';
+      else vs.dhcpTab = 'leases';
+    } else if (act === 'tools') {
+      if (['diag', 'speed', 'terminal'].includes(qTab)) vs.tTab = qTab;
+      else if (sub === 'speedtest') vs.tTab = 'speed';
+      else if (sub === 'terminal') vs.tTab = 'terminal';
+      else vs.tTab = 'diag';
+    } else if (act === 'ddns') {
+      if (sub === 'socat' || qTab === 'socat') vs.ddTab = 'socat';
+      else if (sub === 'upnp' || qTab === 'ddns') vs.ddTab = 'ddns';
+    } else if (act === 'access') {
+      if (sub === 'access-pppoe' || sub === 'pppoe' || qTab === 'pppoe') vs.aTab = 'pppoe';
+      else if (sub === 'portal' || qTab === 'portal') vs.aTab = 'portal';
+    }
+  }
   const host = st(), root = el('div', 'stack svc-desk', host);
   root._sseBusy = () => Boolean(host.firstChild?._sseBusy?.());
   let pG = 0;
   async function paint() {
     const g = ++pG;
     try {
-      const n = act === 'dhcp' ? await renderDhcp(c, paint, vs) : act === 'dns' ? await renderDns(c, paint, vs) : act === 'lan' ? await renderLan(c, paint, vs)
-        : act === 'access' ? await renderAccess(c, vs) : act === 'ddns' ? await renderDdns(c, paint, vs) : act === 'storage' ? await renderStorage(c, paint, vs) : await renderTools(c, paint);
+      const n = act === 'dhcp' ? await renderDhcp(c, paint, vs) : act === 'dns' ? await renderDns(c, paint, vs)
+        : act === 'access' ? await renderAccess(c, vs) : act === 'ddns' ? await renderDdns(c, paint, vs)
+          : act === 'storage' ? await renderStorage(c, paint, vs) : await renderTools(c, paint, vs);
       if (g === pG) { clearEl(host); host.appendChild(n); }
     } catch (e) { if (g === pG) { clearEl(host); host.appendChild(errC('页面加载', e, paint)); } }
   }

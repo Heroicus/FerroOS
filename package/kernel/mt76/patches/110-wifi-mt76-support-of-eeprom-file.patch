@@ -1,4 +1,4 @@
-Subject: [PATCH] wifi: mt76: support mediatek,eeprom-file firmware loading
+Subject: [PATCH] wifi: mt76: load ZX279133 board calibration from mediatek,eeprom-file
 
 --- a/eeprom.c
 +++ b/eeprom.c
@@ -10,10 +10,11 @@ Subject: [PATCH] wifi: mt76: support mediatek,eeprom-file firmware loading
  #include "mt76.h"
  #include "mt76_connac.h"
  
-@@ -17,6 +18,36 @@ enum mt76_sku_type {
+@@ -16,6 +17,36 @@
+ 	MT76_SKU_BACKOFF,
  	MT76_SKU_BACKOFF_BF_OFFSET,
  };
- 
++
 +static int mt76_get_of_eeprom_file(struct mt76_dev *dev, void *eep, int len)
 +{
 +	struct device_node *np = dev->dev->of_node;
@@ -43,18 +44,17 @@ Subject: [PATCH] wifi: mt76: support mediatek,eeprom-file firmware loading
 +	release_firmware(fw);
 +	return 0;
 +}
-+
+ 
  static int mt76_get_of_eeprom_data(struct mt76_dev *dev, void *eep, int len)
  {
- 	struct device_node *np = dev->dev->of_node;
-@@ -159,6 +190,10 @@ static int mt76_get_of_eeprom(struct mt76_dev *dev, void *eep, int len)
+@@ -158,6 +189,10 @@
+ 
  	if (!np)
  		return -ENOENT;
- 
++
 +	ret = mt76_get_of_eeprom_file(dev, eep, len);
 +	if (!ret)
 +		return 0;
-+
+ 
  	ret = mt76_get_of_eeprom_data(dev, eep, len);
  	if (!ret)
- 		return 0;

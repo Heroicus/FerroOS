@@ -10,6 +10,7 @@ ferro-common = { path = "../ferro-common" }
 ferro-upgrade = { path = "../ferro-upgrade" }
 ferro-pkg-restore = { path = "../ferro-pkg-restore" }
 ferro-ipsec = { path = "../ferro-ipsec" }
+ferro-npu-proxy = { path = "../ferro-npu-proxy" }
 zte-sys = { path = "../zte-sys" }
 zte-hal = { path = "../zte-hal" }
 zwrt-flight = { path = "../zwrt-flight" }

@@ -22,6 +22,7 @@ ferro-upgrade = { path = "../ferro-upgrade" }
 ferro-migrate = { path = "../ferro-migrate" }
 ferro-pkg-restore = { path = "../ferro-pkg-restore" }
 ferro-ipsec = { path = "../ferro-ipsec" }
+ferro-npu-proxy = { path = "../ferro-npu-proxy" }
 ferro-ops = { path = "../ferro-ops" }
 zte-ota = { path = "../zte-ota" }
 zwrt-olt = { path = "../zwrt-olt" }

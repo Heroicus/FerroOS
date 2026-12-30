@@ -4,12 +4,36 @@
 use std::fs;
 use std::path::Path;
 
-use zte_sys::sysfs::resolve_path;
+use zte_sys::sysfs::{parse_bootargs_vid as sys_parse_bootargs_vid, read_chosen_bootargs_vid, resolve_path};
 
 use crate::boards::{BoardProfile, ALL_BOARDS};
 
 /// Default Linux device-tree compatible property path.
 pub const DEFAULT_COMPATIBLE_PATH: &str = "/proc/device-tree/compatible";
+
+/// Strictly parse `vid=<u16>` from raw `/chosen/bootargs` bytes.
+pub fn parse_bootargs_vid(bytes: &[u8]) -> Option<u16> {
+    sys_parse_bootargs_vid(bytes)
+}
+
+/// Detect the live U-Boot `vid=<n>` from `/chosen/bootargs` beneath `sysroot`
+/// (or `ZTE_SYSROOT` / live `/` when `sysroot` is `None`).
+pub fn detect_board_vid_from_sysroot(sysroot: Option<&Path>) -> Option<u16> {
+    read_chosen_bootargs_vid(sysroot)
+}
+
+/// Detect the live U-Boot `vid=<n>` from `/proc/device-tree/chosen/bootargs`
+/// (respecting `ZTE_SYSROOT`).
+pub fn detect_board_vid() -> Option<u16> {
+    read_chosen_bootargs_vid(None)
+}
+
+/// Detect `vid=<n>` from a `chosen/bootargs` sibling next to a `--compat <path>` file.
+pub fn detect_board_vid_near_compat(compat_path: &Path) -> Option<u16> {
+    let parent = compat_path.parent()?;
+    let bytes = fs::read(parent.join("chosen/bootargs")).ok()?;
+    parse_bootargs_vid(&bytes)
+}
 
 /// Parse raw bytes from `/proc/device-tree/compatible` (NUL-separated C strings,
 /// or newline/comma-separated text in synthetic fixtures).

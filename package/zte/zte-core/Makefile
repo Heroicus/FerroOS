@@ -2,7 +2,7 @@
 include $(TOPDIR)/rules.mk
 
 PKG_NAME:=zte-core
-PKG_VERSION:=6.1.5
+PKG_VERSION:=6.3.0
 PKG_RELEASE:=1
 PKG_LICENSE:=GPL-2.0-only
 
@@ -31,6 +31,8 @@ define Package/zte-core/conffiles
 /etc/config/zte_ota
 /etc/config/ferroos
 /etc/config/socat
+/etc/config/npu_proxy
+/etc/npu-proxy/
 endef
 
 define Package/zte-core/postinst
@@ -78,7 +80,7 @@ core_links = $(shell awk '($$1=="production" || $$1=="ferro-api") && $$4=="$(1)"
 define Package/zte-core/install
 	$(INSTALL_DIR) $(1)/sbin $(1)/usr/sbin $(1)/usr/libexec \
 		$(1)/etc/config \
-		$(1)/etc/hotplug.d/dhcp $(1)/etc/hotplug.d/iface $(1)/etc/hotplug.d/ntp $(1)/etc/uci-defaults
+		$(1)/etc/hotplug.d/dhcp $(1)/etc/hotplug.d/iface $(1)/etc/hotplug.d/net $(1)/etc/hotplug.d/ntp $(1)/etc/uci-defaults
 	$(INSTALL_BIN) $(PKG_BUILD_DIR)/target/$(RUST_TARGET_TRIPLE)/release/zte-core $(1)/usr/sbin/zte-core
 	$(LN) /usr/sbin/zte-core $(1)/sbin/zwrt-core
 	$(foreach app,$(call core_links,sbin),$(LN) zte-core $(1)/usr/sbin/$(app);)
@@ -90,6 +92,7 @@ define Package/zte-core/install
 	$(INSTALL_BIN) ./files/etc/init.d/ferro-apid $(1)/etc/init.d/ferro-apid
 	$(INSTALL_BIN) ./files/etc/init.d/ferro-led $(1)/etc/init.d/ferro-led
 	$(INSTALL_BIN) ./files/etc/init.d/ferro-wifi-gate $(1)/etc/init.d/ferro-wifi-gate
+	$(INSTALL_BIN) ./files/etc/init.d/ferro-npu-proxy $(1)/etc/init.d/ferro-npu-proxy
 	$(INSTALL_BIN) ./files/etc/init.d/socat-fwd $(1)/etc/init.d/socat-fwd
 	if [ -f ./files/usr/share/zte-ota/keys/release-current.pub ]; then \
 		$(INSTALL_DATA) ./files/usr/share/zte-ota/keys/release-current.pub $(1)/usr/share/zte-ota/keys/; \
@@ -99,7 +102,9 @@ define Package/zte-core/install
 	$(INSTALL_CONF) ./files/etc/config/socat $(1)/etc/config/socat
 	$(INSTALL_DATA) ./files/etc/hotplug.d/iface/97-ferro-wifi-gate $(1)/etc/hotplug.d/iface/97-ferro-wifi-gate
 	$(INSTALL_DATA) ./files/etc/hotplug.d/iface/98-ferro-pkg-restore $(1)/etc/hotplug.d/iface/98-ferro-pkg-restore
+	$(INSTALL_DATA) ./files/etc/hotplug.d/iface/98-npu-proxy $(1)/etc/hotplug.d/iface/98-npu-proxy
 	$(INSTALL_DATA) ./files/etc/hotplug.d/iface/99-zte-ota-check $(1)/etc/hotplug.d/iface/99-zte-ota-check
+	$(INSTALL_DATA) ./files/etc/hotplug.d/net/95-ferro-iface-limits $(1)/etc/hotplug.d/net/95-ferro-iface-limits
 	$(INSTALL_DATA) ./files/etc/hotplug.d/ntp/98-ferro-pkg-restore $(1)/etc/hotplug.d/ntp/98-ferro-pkg-restore
 	$(INSTALL_BIN) ./files/etc/hotplug.d/dhcp/25-ferro-dhcp-fp $(1)/etc/hotplug.d/dhcp/25-ferro-dhcp-fp
 	$(INSTALL_BIN) ./files/etc/uci-defaults/13-ferro-migrate-early $(1)/etc/uci-defaults/13-ferro-migrate-early

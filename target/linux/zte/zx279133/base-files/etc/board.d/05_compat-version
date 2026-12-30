@@ -1,0 +1,67 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+#
+# Populate system.compat_version in /etc/board.json during board_detect so
+# config_generate writes the exact layout-matched compat_version into
+# /etc/config/system on every boot — including minimal RAM transit.itb
+# initramfs where ferro-migrate is not installed (GitHub Issue #63).
+#
+# Logic mirrors ferro-migrate E1 (`compute_compat_version`) 1:1.
+
+. /lib/functions/uci-defaults.sh
+. /lib/functions/system.sh
+
+detect_g100_compat_version() {
+	local board="$1"
+	local mtd_file="${2:-/proc/mtd}"
+	local has_ubi_1c00=0 has_rescue_0100=0 has_any_ubi=0
+	local dev size erase name
+
+	if [ -r "$mtd_file" ]; then
+		while read -r dev size erase name _; do
+			case "$dev" in
+			mtd[0-9]*:) ;;
+			*) continue ;;
+			esac
+			case "$name" in
+			'"ubi"')
+				has_any_ubi=1
+				case "$size" in
+				1[cC]000000) has_ubi_1c00=1 ;;
+				esac
+				;;
+			'"rescue"')
+				case "$size" in
+				01000000) has_rescue_0100=1 ;;
+				esac
+				;;
+			esac
+		done < "$mtd_file"
+	fi
+
+	case "$board" in
+	zte,g100s-17n3|zte,zxen-g100s-17n3|zte,g100p-17n6)
+		if [ "$has_ubi_1c00" = 1 ] && [ "$has_rescue_0100" = 1 ]; then
+			printf '3.0'
+		elif [ "$has_any_ubi" = 1 ]; then
+			printf '2.0'
+		fi
+		;;
+	zte,g100p-17n3-256m)
+		if [ "$has_ubi_1c00" = 1 ] && [ "$has_rescue_0100" = 1 ]; then
+			printf '3.0'
+		else
+			printf '1.0'
+		fi
+		;;
+	esac
+}
+
+board_config_update
+
+compat="$(detect_g100_compat_version "$(board_name)" /proc/mtd)"
+[ -n "$compat" ] && ucidef_set_compat_version "$compat"
+
+board_config_flush
+
+exit 0

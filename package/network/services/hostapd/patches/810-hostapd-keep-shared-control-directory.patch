@@ -5,7 +5,7 @@ the sockets as usual, but only attempt rmdir for private control paths.
 
 --- a/hostapd/ctrl_iface.c
 +++ b/hostapd/ctrl_iface.c
-@@ -5104,6 +5104,7 @@
+@@ -5347,6 +5347,7 @@
  		}
  
  		if (mld->ctrl_interface &&
@@ -13,7 +13,7 @@ the sockets as usual, but only attempt rmdir for private control paths.
  		    rmdir(mld->ctrl_interface) < 0) {
  			if (errno == ENOTEMPTY) {
  				wpa_printf(MSG_DEBUG,
-@@ -5444,6 +5445,7 @@
+@@ -5695,6 +5696,7 @@
  		os_free(fname);
  
  		if (hapd->conf->ctrl_interface &&
@@ -21,7 +21,7 @@ the sockets as usual, but only attempt rmdir for private control paths.
  		    rmdir(hapd->conf->ctrl_interface) < 0) {
  			if (errno == ENOTEMPTY) {
  				wpa_printf(MSG_DEBUG, "Control interface "
-@@ -6202,6 +6204,7 @@
+@@ -6489,6 +6491,7 @@
  		}
  
  		if (interfaces->global_iface_path &&

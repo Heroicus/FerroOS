@@ -11,7 +11,9 @@ use std::io;
 #[cfg(target_os = "linux")]
 use std::os::raw::c_void;
 use std::os::raw::c_int;
+use std::path::{Path, PathBuf};
 use std::ptr;
+use std::time::Duration;
 
 use zte_sys::libc_ffi::{self, cstr_from_buf, monotonic_ns, OwnedFd, O_CLOEXEC, O_RDWR};
 
@@ -29,14 +31,14 @@ use self::device::{
     ZxSecHandle,
 };
 use self::vectors::{
-    parse_args, SecCmd, BENCH_KEY32, CTR192_EXP_CT16,
-    CTR192_EXP_NEXT_IV, CTR192_IV0, CTR192_KEY, CTR192_PT16, EXP_HMAC_SHA256, GCM256_EXP_CT60,
-    GCM256_EXP_TAG16, GCM_AAD20, GCM_IV12, GCM_KEY256, GCM_PT60, RFC4231_KEY, RFC4231_MSG,
-    SM4_EXP_CT, SM4_KEY_PT,
+    clamp_diag_sec, parse_args, parse_debugfs_diag, SecCmd, SecDiagSnap, BENCH_KEY32,
+    CTR192_EXP_CT16, CTR192_EXP_NEXT_IV, CTR192_IV0, CTR192_KEY, CTR192_PT16, EXP_HMAC_SHA256,
+    GCM256_EXP_CT60, GCM256_EXP_TAG16, GCM_AAD20, GCM_IV12, GCM_KEY256, GCM_PT60, RFC4231_KEY,
+    RFC4231_MSG, SM4_EXP_CT, SM4_KEY_PT,
 };
 
 #[cfg(target_os = "linux")]
-use self::vectors::{parse_debugfs_gcm_completed, wipe_struct};
+use self::vectors::wipe_struct;
 #[cfg(target_os = "linux")]
 use self::device::{create_loopback_tcp_pair, pipe2, recv, send, splice};
 #[cfg(target_os = "linux")]
@@ -48,10 +50,211 @@ use self::abi::{
 #[cfg(target_os = "linux")]
 use zte_sys::libc_ffi::socklen_t;
 
-#[cfg(target_os = "linux")]
-fn read_debugfs_gcm_completed() -> Option<(u64, u64)> {
-    let text = std::fs::read_to_string("/sys/kernel/debug/zx279133-ipsec/stats").ok()?;
-    parse_debugfs_gcm_completed(&text)
+const DEFAULT_STATS_PATH: &str = "/sys/kernel/debug/zx279133-ipsec/stats";
+const DEFAULT_PARAMS_DIR: &str = "/sys/module/zx279133_ipsec/parameters";
+
+fn resolve_diag_paths() -> (PathBuf, PathBuf) {
+    let stats = std::env::var("ZX_SEC_STATS_PATH")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(DEFAULT_STATS_PATH));
+    let params = std::env::var("ZX_SEC_PARAMS_DIR")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(DEFAULT_PARAMS_DIR));
+    (stats, params)
+}
+
+fn read_u32_file(path: &Path) -> Option<u32> {
+    std::fs::read_to_string(path).ok()?.trim().parse::<u32>().ok()
+}
+
+/// Read BTTL SEC PD0 coalescing, IRQ, and GCM DMA path diagnostics from explicit paths.
+pub fn read_debugfs_diag_from(stats_path: &Path, params_dir: &Path) -> Option<SecDiagSnap> {
+    let mut out = match std::fs::read_to_string(stats_path) {
+        Ok(text) => parse_debugfs_diag(&text),
+        Err(_) => SecDiagSnap::default(),
+    };
+
+    if !out.have_coal {
+        if let (Some(pkts), Some(ticks)) = (
+            read_u32_file(&params_dir.join("coal_pkts")),
+            read_u32_file(&params_dir.join("coal_ticks")),
+        ) {
+            out.have_coal = true;
+            out.coal_pkts = pkts;
+            out.coal_ticks = ticks;
+        }
+    }
+
+    if out.has_any() {
+        Some(out)
+    } else {
+        None
+    }
+}
+
+fn read_debugfs_diag() -> Option<SecDiagSnap> {
+    let (stats, params) = resolve_diag_paths();
+    read_debugfs_diag_from(&stats, &params)
+}
+
+fn print_diag_snapshot(s: &SecDiagSnap) {
+    if s.have_coal {
+        println!(
+            "  coal_pkts/ticks : {} / {} (spin_us={})",
+            s.coal_pkts, s.coal_ticks, s.spin_us
+        );
+    }
+    if s.have_fifo {
+        println!(
+            "  pd0_hw_fifo     : irqs={} tasklets={} full={}",
+            s.pd0_irqs, s.pd0_tasklets, s.pd0_full
+        );
+    }
+    if s.have_dma {
+        println!(
+            "  gcm_dma_paths   : zc_full={} zc_inpl={} zc_dual={} half_dst={} half_src={} pool={} kmalloc={}",
+            s.zc_full, s.zc_inpl, s.zc_dual, s.half_dst, s.half_src, s.pool, s.kmalloc
+        );
+    }
+    if s.have_rfc4106 {
+        println!(
+            "  rfc4106(gcm)    : enq={} cmp={} bytes={} err={} fbk={}",
+            s.rfc4106_enq, s.rfc4106_cmp, s.rfc4106_bytes, s.rfc4106_err, s.rfc4106_fbk
+        );
+    }
+    if s.have_gcm {
+        println!(
+            "  gcm(aes)        : enq={} cmp={} bytes={} err={} fbk={}",
+            s.gcm_enq, s.gcm_cmp, s.gcm_bytes, s.gcm_err, s.gcm_fbk
+        );
+    }
+}
+
+pub fn cmd_diag_with_paths(dur_sec: f64, stats_path: &Path, params_dir: &Path) -> i32 {
+    let dur = clamp_diag_sec(dur_sec);
+    let Some(a) = read_debugfs_diag_from(stats_path, params_dir) else {
+        eprintln!(
+            "Failed to read BTTL SEC stats (check debugfs {DEFAULT_STATS_PATH})"
+        );
+        return 1;
+    };
+
+    if dur <= 0.0 {
+        println!("ZX279133 BTTL SEC PD0 Coalescing & DMA Diagnostics (snapshot):");
+        print_diag_snapshot(&a);
+        return 0;
+    }
+
+    let t0 = monotonic_ns();
+    std::thread::sleep(Duration::from_secs_f64(dur));
+    let Some(b) = read_debugfs_diag_from(stats_path, params_dir) else {
+        eprintln!("Failed to read BTTL SEC post-sample stats");
+        return 1;
+    };
+    let elapsed_ns = monotonic_ns().saturating_sub(t0);
+    let sec = if elapsed_ns > 0 {
+        elapsed_ns as f64 / 1e9
+    } else {
+        dur
+    };
+
+    println!("ZX279133 BTTL SEC PD0 Coalescing & DMA Diagnostics ({sec:.2}s delta):");
+    if b.have_coal {
+        println!(
+            "  coal_pkts/ticks : {} / {} (spin_us={})",
+            b.coal_pkts, b.coal_ticks, b.spin_us
+        );
+    }
+
+    let d_irqs = if b.have_fifo && a.have_fifo {
+        b.pd0_irqs.saturating_sub(a.pd0_irqs)
+    } else {
+        0
+    };
+    let d_task = if b.have_fifo && a.have_fifo {
+        b.pd0_tasklets.saturating_sub(a.pd0_tasklets)
+    } else {
+        0
+    };
+    let d_full = if b.have_fifo && a.have_fifo {
+        b.pd0_full.saturating_sub(a.pd0_full)
+    } else {
+        0
+    };
+    let d_rfc_cmp = if b.have_rfc4106 {
+        b.rfc4106_cmp.saturating_sub(a.rfc4106_cmp)
+    } else {
+        0
+    };
+    let d_rfc_byt = if b.have_rfc4106 {
+        b.rfc4106_bytes.saturating_sub(a.rfc4106_bytes)
+    } else {
+        0
+    };
+    let d_gcm_cmp = if b.have_gcm {
+        b.gcm_cmp.saturating_sub(a.gcm_cmp)
+    } else {
+        0
+    };
+    let d_gcm_byt = if b.have_gcm {
+        b.gcm_bytes.saturating_sub(a.gcm_bytes)
+    } else {
+        0
+    };
+    let d_tot_cmp = d_rfc_cmp.saturating_add(d_gcm_cmp);
+
+    if b.have_fifo && a.have_fifo {
+        let pkts_per_irq = if d_irqs > 0 {
+            d_tot_cmp as f64 / d_irqs as f64
+        } else {
+            0.0
+        };
+        println!(
+            "  pd0_hw_fifo     : irqs=+{d_irqs} ({:.1}/s) tasklets=+{d_task} ({:.1}/s) full=+{d_full} pkts/irq={pkts_per_irq:.2}",
+            d_irqs as f64 / sec,
+            d_task as f64 / sec
+        );
+    }
+    if b.have_dma && a.have_dma {
+        println!(
+            "  gcm_dma_paths   : zc_full=+{} zc_inpl=+{} zc_dual=+{} half_dst=+{} half_src=+{} pool=+{} kmalloc=+{}",
+            b.zc_full.saturating_sub(a.zc_full),
+            b.zc_inpl.saturating_sub(a.zc_inpl),
+            b.zc_dual.saturating_sub(a.zc_dual),
+            b.half_dst.saturating_sub(a.half_dst),
+            b.half_src.saturating_sub(a.half_src),
+            b.pool.saturating_sub(a.pool),
+            b.kmalloc.saturating_sub(a.kmalloc),
+        );
+    }
+    if b.have_rfc4106 {
+        println!(
+            "  rfc4106(gcm)    : +{d_rfc_cmp} pkts ({:.1} pps), +{d_rfc_byt} B ({:.2} Mbps), err=+{} fbk=+{}",
+            d_rfc_cmp as f64 / sec,
+            (d_rfc_byt as f64 * 8.0) / (sec * 1e6),
+            b.rfc4106_err.saturating_sub(a.rfc4106_err),
+            b.rfc4106_fbk.saturating_sub(a.rfc4106_fbk),
+        );
+    }
+    if b.have_gcm {
+        println!(
+            "  gcm(aes)        : +{d_gcm_cmp} pkts ({:.1} pps), +{d_gcm_byt} B ({:.2} Mbps), err=+{} fbk=+{}",
+            d_gcm_cmp as f64 / sec,
+            (d_gcm_byt as f64 * 8.0) / (sec * 1e6),
+            b.gcm_err.saturating_sub(a.gcm_err),
+            b.gcm_fbk.saturating_sub(a.gcm_fbk),
+        );
+    }
+    0
+}
+
+pub fn cmd_diag(dur_sec: f64) -> i32 {
+    let (stats, params) = resolve_diag_paths();
+    cmd_diag_with_paths(dur_sec, &stats, &params)
 }
 
 pub fn cmd_info() -> i32 {
@@ -107,6 +310,10 @@ pub fn cmd_info() -> i32 {
         Err(e) => {
             println!("  /dev/crypto  : UNAVAILABLE ({e})");
         }
+    }
+
+    if let Some(diag) = read_debugfs_diag() {
+        print_diag_snapshot(&diag);
     }
 
     0
@@ -1043,7 +1250,7 @@ fn run_ktls_pair_test(tls_ver: u16, cipher_type: u16, use_splice: bool, dur_sec:
             *b = i.wrapping_mul(131).wrapping_add(17) as u8;
         }
 
-        let dbg_before = read_debugfs_gcm_completed();
+        let dbg_before = read_debugfs_diag();
 
         if let Some((ref pr, ref pw)) = pipe_fds {
             let w = unsafe { libc_ffi::write(pw.raw(), tx_buf.as_ptr() as *const c_void, CHUNK) };
@@ -1156,20 +1363,49 @@ fn run_ktls_pair_test(tls_ver: u16, cipher_type: u16, use_splice: bool, dur_sec:
             mbps * 2.0
         );
 
-        if let (Some((pkts_before, bytes_before)), Some((pkts_after, bytes_after))) =
-            (dbg_before, read_debugfs_gcm_completed())
-        {
-            let d_pkts = pkts_after.saturating_sub(pkts_before);
-            let d_bytes = bytes_after.saturating_sub(bytes_before);
-            println!(
-                "  PD0 gcm(aes) HW delta: +{d_pkts} records, +{d_bytes} bytes ({})",
-                if d_pkts > 0 {
-                    "HARDWARE OFFLOAD CONFIRMED"
-                } else {
-                    "WARNING: 0 HW records"
+        if let (Some(diag_before), Some(diag_after)) = (dbg_before, read_debugfs_diag()) {
+            if diag_after.have_gcm {
+                let d_pkts = diag_after.gcm_cmp.saturating_sub(diag_before.gcm_cmp);
+                let d_bytes = diag_after.gcm_bytes.saturating_sub(diag_before.gcm_bytes);
+                println!(
+                    "  PD0 gcm(aes) HW delta: +{d_pkts} records, +{d_bytes} bytes ({})",
+                    if d_pkts > 0 {
+                        "HARDWARE OFFLOAD CONFIRMED"
+                    } else {
+                        "WARNING: 0 HW records"
+                    }
+                );
+                if diag_after.have_fifo && diag_before.have_fifo {
+                    let d_irqs = diag_after.pd0_irqs.saturating_sub(diag_before.pd0_irqs);
+                    let d_task = diag_after
+                        .pd0_tasklets
+                        .saturating_sub(diag_before.pd0_tasklets);
+                    let rec_per_irq = if d_irqs > 0 {
+                        d_pkts as f64 / d_irqs as f64
+                    } else {
+                        0.0
+                    };
+                    println!(
+                        "  PD0 coal={}/{} irqs=+{d_irqs} tasklets=+{d_task} ({rec_per_irq:.2} rec/irq)",
+                        diag_after.coal_pkts, diag_after.coal_ticks
+                    );
                 }
-            );
-            rc = if d_pkts > 0 { 0 } else { 1 };
+                if diag_after.have_dma && diag_before.have_dma {
+                    println!(
+                        "  PD0 gcm_dma_paths delta: zc_full=+{} zc_inpl=+{} zc_dual=+{} half_dst=+{} half_src=+{} pool=+{} kmalloc=+{}",
+                        diag_after.zc_full.saturating_sub(diag_before.zc_full),
+                        diag_after.zc_inpl.saturating_sub(diag_before.zc_inpl),
+                        diag_after.zc_dual.saturating_sub(diag_before.zc_dual),
+                        diag_after.half_dst.saturating_sub(diag_before.half_dst),
+                        diag_after.half_src.saturating_sub(diag_before.half_src),
+                        diag_after.pool.saturating_sub(diag_before.pool),
+                        diag_after.kmalloc.saturating_sub(diag_before.kmalloc),
+                    );
+                }
+                rc = if d_pkts > 0 { 0 } else { 1 };
+            } else {
+                rc = 0;
+            }
         } else {
             rc = 0;
         }
@@ -1200,6 +1436,7 @@ pub fn main_zx_sec_ctl(args: &[String]) -> i32 {
     let prog = args.first().map(|s| s.as_str()).unwrap_or("zx-sec-ctl");
     match parse_args(args) {
         Ok(SecCmd::Info) => cmd_info(),
+        Ok(SecCmd::Diag(dur)) => cmd_diag(dur),
         Ok(SecCmd::Selftest) => cmd_selftest(),
         Ok(SecCmd::Bench(dur)) => cmd_bench(dur),
         Ok(SecCmd::CryptodevSelftest) => cmd_cryptodev_selftest(),
@@ -1217,7 +1454,7 @@ pub fn main_zx_sec_ctl(args: &[String]) -> i32 {
         }
         Err(()) => {
             eprintln!(
-                "Usage: {prog} [info | selftest | bench [sec] | cryptodev-selftest | cryptodev-bench [sec] | ktls-bench [sec] | all [sec]]"
+                "Usage: {prog} [info | diag [sec] | selftest | bench [sec] | cryptodev-selftest | cryptodev-bench [sec] | ktls-bench [sec] | all [sec]]"
             );
             1
         }

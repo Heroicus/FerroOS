@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-only
-// FerroOS 6.1.5 Brand App Policy Engine & Protocol Feature Library
+// FerroOS 6.2.0 Brand App Policy Engine & Protocol Feature Library
 
 import {
-  h, clearEl, createAutoRefresh, preserveUiState, renderAlert, renderBadge, renderButton, renderCard,
+  h, clearEl, patchChildren, createAutoRefresh, preserveUiState, renderAlert, renderBadge, renderButton, renderCard,
   renderDataTable, renderField, renderModalActions, renderSelect, renderSwitchRow,
 } from '../../lib/ui-kit.js';
 import { renderOverviewAppIcon } from '../overview/brands.js';
@@ -30,9 +30,10 @@ const headRow = (title, badge, right) => h('div', { class: 'spread' }, h('div', 
 const drawerFoot = (ctx, btn) => h('div', { class: 'row', style: { justifyContent: 'flex-end', gap: '8px', paddingTop: '12px', borderTop: '1px solid var(--line)' } },
   renderButton('取消', '', () => ctx.store.closeDrawer()), btn);
 const showErr = (el, title, err, retry) => {
-  clearEl(el);
-  el.appendChild(renderAlert('danger', title, String(err?.message || err)));
-  el.appendChild(h('div', { class: 'row' }, renderButton('重试', 'btn-sm btn-primary', retry)));
+  patchChildren(el, [
+    renderAlert('danger', title, String(err?.message || err)),
+    h('div', { class: 'row' }, renderButton('重试', 'btn-sm btn-primary', retry)),
+  ]);
 };
 
 function extractWans(mw) {
@@ -210,7 +211,7 @@ function openPolicyEditor(ctx, st, { ex = null, prefillApp = null, client, readO
   if (client) ctx.api.get('/api/wan/multiwan').then(mw => setWans(extractWans(mw)), e => setWans([], String(e?.message || e)));
   else setWans(st.wanLines, st.wanErr);
   const warnAll = renderAlert('warn', '全网阻断提示', '该策略将阻断局域网全部终端访问所选应用，请确认影响范围。');
-  const enChk = h('input', { type: 'checkbox', checked: ex ? ex.enabled !== false : true, disabled: readOnly });
+  const enChk = h('input', { type: 'checkbox', class: 'apple-switch', role: 'switch', checked: ex ? ex.enabled !== false : true, disabled: readOnly });
 
   unitSel.addEventListener('change', () => {
     const v = Number(rateIn.value || 0);
@@ -301,7 +302,7 @@ function openCustomDrawer(ctx, { ex = null, readOnly, onDone }) {
   const portsIn = mkIn({ class: 'input mono', placeholder: 'tcp:8080,udp:3478-3480', disabled: readOnly }, ex?.ports || '');
   const domIn = mkIn({ class: 'input mono', placeholder: 'example.com,cdn.example.net', disabled: readOnly }, ex?.domains || '');
   const cidrIn = mkIn({ class: 'input mono', placeholder: '10.10.0.0/16', disabled: readOnly }, ex?.cidrs || '');
-  const enChk = h('input', { type: 'checkbox', checked: ex ? ex.enabled !== false : true, disabled: readOnly });
+  const enChk = h('input', { type: 'checkbox', class: 'apple-switch', role: 'switch', checked: ex ? ex.enabled !== false : true, disabled: readOnly });
 
   const btn = renderButton(ex ? '保存协议' : '创建协议', 'btn-primary', async () => {
     const name = nameIn.value.trim(), ports = portsIn.value.trim(), domains = domIn.value.trim(), cidrs = cidrIn.value.trim();
@@ -348,11 +349,12 @@ export async function renderIkuaiPoliciesTab(ctx, readOnly = false, opts = {}) {
         ? renderBadge('muted', '空闲 · 暂无启用策略')
         : h('span', { class: 'badge badge-warn' }, h('span', { class: 'status-dot is-warn' }), '待同步转发规则');
 
+    const hostNodes = [];
     if (enabledN > 0 && !nftOn) {
-      const retry = renderButton('立即同步规则', 'btn-sm btn-primary', () => runBusy(async () => {
-        if (await sendIkuai(ctx, { action: 'apply' }, '应用管控策略已同步生效', retry)) await load();
+      const retry = renderButton('立即同步规则', 'btn-sm btn-primary', (ev) => runBusy(async () => {
+        if (await sendIkuai(ctx, { action: 'apply' }, '应用管控策略已同步生效', ev?.currentTarget || retry.__ferroLive || retry)) await load();
       }), { disabled: readOnly });
-      host.appendChild(h('div', { class: 'alert alert-warn' },
+      hostNodes.push(h('div', { class: 'alert alert-warn', 'data-key': 'ikuai-unsynced' },
         h('div', { class: 'spread' },
           h('div', null, h('strong', { class: 'alert-title' }, `${enabledN} 条启用策略尚未激活`), h('div', { class: 'alert-body' }, '点击右侧按钮重新同步转发管控表。')),
           retry)));
@@ -370,6 +372,7 @@ export async function renderIkuaiPoliciesTab(ctx, readOnly = false, opts = {}) {
       const stTone = activePol ? (activePol.enabled === false ? 'muted' : activePol.action === 'block' ? 'danger' : activePol.action === 'limit' ? 'warn' : 'info') : 'muted';
       return h('button', {
         type: 'button',
+        'data-key': bName,
         class: `app-row app-rank-btn${activePol ? ' is-overridden' : ''}`,
         disabled: readOnly,
         onClick: () => {
@@ -384,14 +387,14 @@ export async function renderIkuaiPoliciesTab(ctx, readOnly = false, opts = {}) {
       renderBadge(stTone, stLabel));
     }));
 
-    const ruleHost = h('div', { class: 'traffic-rank' });
+    let liveRuleHost = null;
+    const ruleHost = h('div', { class: 'traffic-rank', ref: (el) => { liveRuleHost = el; } });
     const filter = renderSelect([['all', `全部策略 · ${policies.length}`], ['on', `启用 · ${enabledN}`], ['off', `停用 · ${policies.length - enabledN}`]], policyFilter, {
-      'aria-label': '筛选策略状态', onChange: () => { policyFilter = filter.value; paintRules(); },
+      'aria-label': '筛选策略状态', onChange: (ev) => { policyFilter = ev.target.value; paintRules(); },
     });
     function paintRules() {
       const rows = policies.filter((p) => policyFilter === 'all' || (p.enabled !== false) === (policyFilter === 'on'));
-      clearEl(ruleHost);
-      ruleHost.appendChild(renderDataTable([
+      patchChildren(liveRuleHost || ruleHost, [renderDataTable([
         {
           key: 'app_id', label: '目标应用',
           render: (r) => {
@@ -423,21 +426,26 @@ export async function renderIkuaiPoliciesTab(ctx, readOnly = false, opts = {}) {
             renderButton('删除', 'btn-sm btn-danger', () => runBusy(() => deleteAppPolicy(ctx, r.id, load)), { disabled: readOnly, style: ACT_BTN_STYLE })
           ),
         },
-      ], rows, policies.length ? '当前筛选没有匹配策略' : '暂无应用流控或分流策略，点击右上角「+ 新建策略」支持多选应用批量下发'));
+      ], rows, policies.length ? '当前筛选没有匹配策略' : '暂无应用流控或分流策略，点击右上角「+ 新建策略」支持多选应用批量下发', { rowKey: (r) => r.id || `${r.app_id}:${r.target_mac || 'all'}` })]);
     }
     paintRules();
-    host.appendChild(renderCard(
+    const policyCard = renderCard(
       headRow(`应用流控与分流策略 (${policies.length})`, badge,
         renderButton('+ 新建策略', 'btn-sm btn-primary', () => openPolicyEditor(ctx, st, { readOnly, onDone: load, onGoCustom: opts.onGoCustom }), { disabled: readOnly })),
       h('div', { class: 'stack' }, h('div', { class: 'traffic-filters' }, filter), ruleHost),
       h('span', null, '策略变更后即时同步至硬件流表与域名识别分流引擎。')
-    ));
+    );
+    policyCard.setAttribute('data-key', 'ikuai-policies');
+    hostNodes.push(policyCard);
 
-    host.appendChild(renderCard(
+    const quickCard = renderCard(
       headRow('主流应用快捷策略', renderBadge('muted', `支持 ${allApps.length} 款应用特征`),
         h('span', { class: 't-caption t-muted' }, '点击应用即可按终端限速、阻断或指定出口')),
       brandQuickCards
-    ));
+    );
+    quickCard.setAttribute('data-key', 'ikuai-quick');
+    hostNodes.push(quickCard);
+    patchChildren(host, hostNodes);
 
     if (prefill && !readOnly) {
       const target = prefill; prefill = null;
@@ -471,7 +479,6 @@ export async function renderIkuaiCustomTab(ctx, readOnly = false, opts = {}) {
     let st;
     try { st = await fetchCtx(ctx); } catch (err) { if (seq === reqSeq) showErr(host, '加载协议库失败', err, load); return; }
     if (seq !== reqSeq) return;
-    clearEl(host);
 
     const { builtin, custom, policies } = st;
     const delCustom = (r) => {
@@ -483,7 +490,7 @@ export async function renderIkuaiCustomTab(ctx, readOnly = false, opts = {}) {
       ctx.store.openModal('确认删除协议', renderAlert('warn', `${refs} 条管控策略正引用「${r.name || r.id}」`, '删除后引用该协议的策略将失效。'), renderModalActions(ctx, go));
     };
 
-    host.appendChild(renderCard(
+    const customCard = renderCard(
       headRow(`自定义协议库 (${custom.length})`, renderBadge('muted', '端口 / 域名 / 网段特征'),
         renderButton('+ 新建协议', 'btn-sm btn-primary', () => openCustomDrawer(ctx, { readOnly, onDone: load }), { disabled: readOnly })),
       renderDataTable([
@@ -510,26 +517,27 @@ export async function renderIkuaiCustomTab(ctx, readOnly = false, opts = {}) {
             renderButton('删除', 'btn-sm btn-danger', () => delCustom(r), { disabled: readOnly, style: ACT_BTN_STYLE })
           ),
         },
-      ], custom, '暂无自定义协议，点击右上角「+ 新建协议」添加业务特征')
-    ));
+      ], custom, '暂无自定义协议，点击右上角「+ 新建协议」添加业务特征', { rowKey: (r) => r.id || r.name || '' })
+    );
 
-    const listHost = h('div', null);
+    let liveListHost = null;
+    const listHost = h('div', { ref: (el) => { liveListHost = el; } });
     const searchIn = h('input', {
       class: 'input filter-input',
       placeholder: '搜索内置应用名称、分类或编号…', value: kw,
       onInput: (e) => { kw = e.target.value; page = 0; paintBuiltin(); },
     });
     const paintBuiltin = () => {
-      clearEl(listHost);
       const q = kw.trim().toLowerCase();
       const rows = q ? builtin.filter((b) => `${b.name} ${b.category} ${b.id}`.toLowerCase().includes(q)) : builtin;
       const pages = Math.max(1, Math.ceil(rows.length / 60));
       page = Math.min(page, pages - 1);
-      if (pages > 1) listHost.appendChild(h('div', { class: 'traffic-filters' },
+      const listNodes = [];
+      if (pages > 1) listNodes.push(h('div', { class: 'traffic-filters' },
         h('span', { class: 'mono hint' }, `${rows.length} 项 · ${page + 1} / ${pages} 页`),
         renderButton('上一页', 'btn-sm', () => { page--; paintBuiltin(); }, { disabled: page === 0 }),
         renderButton('下一页', 'btn-sm', () => { page++; paintBuiltin(); }, { disabled: page + 1 === pages })));
-      listHost.appendChild(renderDataTable([
+      listNodes.push(renderDataTable([
         {
           key: 'name', label: '应用名称',
           render: (b) => h('div', { class: 'row app-tbl-cell' },
@@ -543,14 +551,16 @@ export async function renderIkuaiCustomTab(ctx, readOnly = false, opts = {}) {
           render: (b) => h('div', { class: 'row sec-row-end' },
             renderButton('创建策略', 'btn-sm', () => opts.onCreatePolicyFor?.(b), { disabled: readOnly || !opts.onCreatePolicyFor, style: ACT_BTN_STYLE })),
         },
-      ], rows.slice(page * 60, (page + 1) * 60), '未找到匹配的内置应用特征'));
+      ], rows.slice(page * 60, (page + 1) * 60), '未找到匹配的内置应用特征', { rowKey: (b) => b.id || b.name || '' }));
+      patchChildren(liveListHost || listHost, listNodes);
     };
     paintBuiltin();
 
-    host.appendChild(renderCard(
+    const builtinCard = renderCard(
       headRow(`内置应用特征目录 (${builtin.length})`, renderBadge('info', '官方特征库'), searchIn),
       listHost
-    ));
+    );
+    patchChildren(host, [customCard, builtinCard]);
   }
   await load();
   return host;

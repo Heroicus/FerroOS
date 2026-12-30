@@ -4,7 +4,6 @@
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 use zte_sys::json::JsonWriter;
@@ -21,9 +20,11 @@ use crate::domains_net::{
     write_board_header,
 };
 use crate::http::{extract_json_string, HttpRequest, HttpResponse};
-use crate::infra::sys::write_file_atomic;
 use crate::infra::tx::tx_ledger;
 use crate::infra::uci::{UciDoc, UciDocSection};
+use crate::oem_ops::{
+    commit_cron_files, read_crontab_file, strip_managed_reboot_cron_lines, CRON_LOCK,
+};
 use crate::receipt::{
     EvidenceLevel, ExecutionStage, Freshness, HealthStatus, HwProgrammed, Receipt5D, SupportLevel,
 };
@@ -1028,45 +1029,9 @@ pub fn handle_system_general_post(
     HttpResponse::json(200, w.into_string())
 }
 
-fn read_crontab_strict(path: &Path) -> Result<(String, bool), String> {
-    match fs::read_to_string(path) {
-        Ok(s) => Ok((s, true)),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok((String::new(), false)),
-        Err(e) => Err(format!("failed to read crontab {}: {e}", path.display())),
-    }
-}
-
-/// Strip ONLY FerroOS-managed auto-reboot cron entries (marked with `# ferro-auto-reboot`
-/// / `# ferro-scheduled-reboot` or legacy `# FerroOS 定时重启` header + following reboot command),
-/// strictly preserving every other user cron job.
-fn strip_managed_reboot_cron_lines(existing: &str) -> Vec<String> {
-    let mut kept = Vec::new();
-    let mut drop_next_legacy_reboot = false;
-    for raw_line in existing.lines() {
-        let t = raw_line.trim();
-        let lower = t.to_ascii_lowercase();
-        if t == "# FerroOS 定时重启" || lower == "# ferro-auto-reboot" || lower == "# ferro-scheduled-reboot" {
-            drop_next_legacy_reboot = true;
-            continue;
-        }
-        if lower.contains("# ferro-auto-reboot") || lower.contains("# ferro-scheduled-reboot") {
-            drop_next_legacy_reboot = false;
-            continue;
-        }
-        if drop_next_legacy_reboot {
-            drop_next_legacy_reboot = false;
-            if t.contains("/sbin/reboot") && t.contains("touch /etc/banner") {
-                continue;
-            }
-        }
-        kept.push(raw_line.to_string());
-    }
-    kept
-}
-
 pub fn handle_system_cron_get(sysroot: Option<&Path>, board: &BoardCapabilities) -> HttpResponse {
     let cron_path = resolve_in_sysroot(sysroot, "/etc/crontabs/root");
-    let (content, exists) = match read_crontab_strict(&cron_path) {
+    let (content, exists) = match read_crontab_file(&cron_path) {
         Ok(pair) => pair,
         Err(e) => {
             return HttpResponse::error_json(500, "IO_ERROR", &e, "cron-get");
@@ -1082,6 +1047,7 @@ pub fn handle_system_cron_get(sysroot: Option<&Path>, board: &BoardCapabilities)
     w.begin_obj();
     write_board_header(&mut w, board);
     w.kv_str("content", &content);
+    w.kv_str("version", &bytes_to_hex(&sha256(content.as_bytes())));
     w.key("receipt");
     receipt.write_json(&mut w);
     w.end_obj();
@@ -1108,10 +1074,12 @@ pub fn handle_system_cron_post(
 
     let cron_path = resolve_in_sysroot(sysroot, "/etc/crontabs/root");
 
-    if matches!(action.as_str(), "set_reboot" | "scheduled_reboot")
+    let _guard = CRON_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut reboot_mode = None;
+    let content = if matches!(action.as_str(), "set_reboot" | "scheduled_reboot")
         || (raw_content.is_none() && reboot_mode_opt.is_some())
     {
-        let (existing, _) = match read_crontab_strict(&cron_path) {
+        let (existing, _) = match read_crontab_file(&cron_path) {
             Ok(pair) => pair,
             Err(e) => {
                 return HttpResponse::error_json(500, "IO_ERROR", &e, request_id);
@@ -1121,7 +1089,7 @@ pub fn handle_system_cron_post(
             .unwrap_or_else(|| "off".to_string())
             .trim()
             .to_ascii_lowercase();
-        let mut lines = strip_managed_reboot_cron_lines(&existing);
+        let mut content = strip_managed_reboot_cron_lines(&existing);
         match mode.as_str() {
             "off" | "disabled" | "none" | "" => {}
             "daily" | "weekly" => {
@@ -1151,8 +1119,11 @@ pub fn handle_system_cron_post(
                 } else {
                     "*".to_string()
                 };
-                lines.push(format!(
-                    "{minute} {hour} * * {dow_field} sleep 70 && touch /etc/banner && /sbin/reboot # ferro-auto-reboot"
+                if !content.is_empty() && !content.ends_with('\n') {
+                    content.push('\n');
+                }
+                content.push_str(&format!(
+                    "{minute} {hour} * * {dow_field} sleep 70 && touch /etc/banner && /sbin/reboot # ferro-auto-reboot\n"
                 ));
             }
             _ => {
@@ -1164,72 +1135,57 @@ pub fn handle_system_cron_post(
                 );
             }
         }
-        let mut final_content = lines.join("\n");
-        if !final_content.is_empty() && !final_content.ends_with('\n') {
-            final_content.push('\n');
+        reboot_mode = Some(mode);
+        content
+    } else {
+        let Some(content) = raw_content else {
+            return HttpResponse::error_json(400, "VALIDATION_ERROR", "missing crontab content", request_id);
+        };
+        if content.contains('\0') || content.len() > 16 * 1024 {
+            return HttpResponse::error_json(400, "VALIDATION_ERROR", "invalid crontab content", request_id);
         }
-        if let Some(p) = cron_path.parent() {
-            let _ = fs::create_dir_all(p);
+        for line in content.lines() {
+            let t = line.trim();
+            if !t.is_empty() && !t.starts_with('#') && t.split_ascii_whitespace().count() < 6 {
+                return HttpResponse::error_json(
+                    400,
+                    "VALIDATION_ERROR",
+                    "malformed cron entry (expected 5 schedule fields + command)",
+                    request_id,
+                );
+            }
         }
-        if let Err(e) = write_file_atomic(&cron_path, &final_content) {
-            return HttpResponse::error_json(500, "INTERNAL_ERROR", &e, request_id);
+        if let Some(expected) = extract_json_string(body, "version") {
+            let (current, _) = match read_crontab_file(&cron_path) {
+                Ok(pair) => pair,
+                Err(e) => return HttpResponse::error_json(500, "IO_ERROR", &e, request_id),
+            };
+            if expected != bytes_to_hex(&sha256(current.as_bytes())) {
+                return HttpResponse::error_json(
+                    409, "CRON_CONFLICT", "计划任务已更新，请重新读取后合并", request_id,
+                );
+            }
         }
-        let _ = fs::set_permissions(&cron_path, fs::Permissions::from_mode(0o600));
-        if is_live_openwrt_sysroot(sysroot) && Path::new("/etc/init.d/cron").exists() {
-            let _ = crate::live_hw::run_cmd_capture_timeout("/etc/init.d/cron", &["reload"], 5000);
-        }
-        let receipt = build_write_receipt(
-            board,
-            HwProgrammed::NotApplicable,
-            format!("scheduled reboot updated ({mode}); existing user cron entries preserved"),
-        );
-        let mut w = JsonWriter::with_capacity(1024);
-        w.begin_obj();
-        write_board_header(&mut w, board);
-        w.kv_bool("saved", true);
-        w.kv_str("reboot_mode", &mode);
-        w.kv_str("content", &final_content);
-        w.key("receipt");
-        receipt.write_json(&mut w);
-        w.end_obj();
-        return HttpResponse::json(200, w.into_string());
-    }
-
-    let Some(content) = raw_content else {
-        return HttpResponse::error_json(400, "VALIDATION_ERROR", "missing crontab content", request_id);
+        content
     };
-    if content.contains('\0') || content.len() > 16 * 1024 {
-        return HttpResponse::error_json(400, "VALIDATION_ERROR", "invalid crontab content", request_id);
-    }
-    for line in content.lines() {
-        let t = line.trim();
-        if t.is_empty() || t.starts_with('#') {
-            continue;
-        }
-        if t.split_ascii_whitespace().count() < 6 {
-            return HttpResponse::error_json(
-                400,
-                "VALIDATION_ERROR",
-                "malformed cron entry (expected 5 schedule fields + command)",
-                request_id,
-            );
-        }
-    }
-    if let Some(p) = cron_path.parent() {
-        let _ = fs::create_dir_all(p);
-    }
-    if let Err(e) = write_file_atomic(&cron_path, &content) {
-        return HttpResponse::error_json(500, "INTERNAL_ERROR", &e, request_id);
-    }
-    let _ = fs::set_permissions(&cron_path, fs::Permissions::from_mode(0o600));
-    if is_live_openwrt_sysroot(sysroot) && Path::new("/etc/init.d/cron").exists() {
-        let _ = crate::live_hw::run_cmd_capture_timeout("/etc/init.d/cron", &["reload"], 5000);
-    }
-    let receipt = build_write_receipt(board, HwProgrammed::NotApplicable, "root crontab written atomically");
+    let live = match commit_cron_files(sysroot, Some(&content), None) {
+        Ok(reloaded) => reloaded,
+        Err(e) => return e.to_http_response(request_id),
+    };
+    let mut receipt = build_write_receipt(board, HwProgrammed::NotApplicable, "root crontab written and verified");
+    receipt.runtime_applied = live;
     let mut w = JsonWriter::with_capacity(512);
     w.begin_obj();
     write_board_header(&mut w, board);
     w.kv_bool("saved", true);
+    w.kv_bool("applied_live", live);
+    w.kv_bool("cron_reloaded", live);
+    w.kv_bool("readback_verified", true);
+    w.kv_str("version", &bytes_to_hex(&sha256(content.as_bytes())));
+    if let Some(mode) = reboot_mode {
+        w.kv_str("reboot_mode", &mode);
+        w.kv_str("content", &content);
+    }
     w.key("receipt");
     receipt.write_json(&mut w);
     w.end_obj();

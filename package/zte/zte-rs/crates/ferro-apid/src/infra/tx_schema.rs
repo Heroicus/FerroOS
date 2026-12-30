@@ -410,15 +410,37 @@ pub fn validate_wireless_uci(files: &[TxFileChange]) -> Result<(), TxError> {
             )));
         }
 
-        if let Some(htmode) = radio.get("htmode").filter(|s| !s.is_empty()) {
+        let htmode_str = radio.get("htmode").unwrap_or("").trim();
+        if !htmode_str.is_empty() {
             const ALLOWED_HTMODES: &[&str] = &[
                 "NOHT", "HT20", "HT40", "HT40+", "HT40-", "VHT20", "VHT40", "VHT80", "VHT160",
-                "HE20", "HE40", "HE80", "HE160", "EHT20", "EHT40", "EHT80", "EHT160", "EHT320",
+                "HE20", "HE40", "HE80", "HE160", "EHT20", "EHT40", "EHT80", "EHT160",
             ];
-            if !ALLOWED_HTMODES.contains(&htmode) {
+            if !ALLOWED_HTMODES.contains(&htmode_str) {
                 return Err(TxError::validation(format!(
-                    "射频 '{rname}' 不支持的 htmode '{htmode}'"
+                    "射频 '{rname}' 不支持的 htmode '{htmode_str}'"
                 )));
+            }
+            if band.eq_ignore_ascii_case("2g")
+                && (htmode_str.ends_with("80") || htmode_str.ends_with("160"))
+            {
+                return Err(TxError::validation(format!(
+                    "2.4G 射频 '{rname}' 不支持宽频模式 '{htmode_str}'（仅支持 20/40 MHz）"
+                )));
+            }
+        }
+
+        if let Some(pwr) = radio.get("txpower").map(str::trim).filter(|s| !s.is_empty()) {
+            if !pwr.eq_ignore_ascii_case("auto") {
+                let pnum: u32 = pwr.parse().map_err(|_| {
+                    TxError::validation(format!("射频 '{rname}' 发射功率值无效: '{pwr}'"))
+                })?;
+                let hw_max: u32 = if band.eq_ignore_ascii_case("2g") { 26 } else { 28 };
+                if !(1..=hw_max).contains(&pnum) {
+                    return Err(TxError::validation(format!(
+                        "射频 '{rname}' 发射功率 {pnum} dBm 超出硬件安全范围 1..={hw_max} dBm"
+                    )));
+                }
             }
         }
 
@@ -430,8 +452,12 @@ pub fn validate_wireless_uci(files: &[TxFileChange]) -> Result<(), TxError> {
             let ch_num: u16 = ch.parse().map_err(|_| {
                 TxError::validation(format!("射频 '{rname}' 信道值无效: '{ch}'"))
             })?;
+            let ht_up = htmode_str.to_ascii_uppercase();
+            let is_160 = ht_up.ends_with("160");
+            let is_80 = ht_up.ends_with("80");
+            let is_20 = ht_up.ends_with("20") || ht_up == "NOHT";
             if band.eq_ignore_ascii_case("2g") {
-                let max_ch = if country == "US" { 11 } else { 13 };
+                let max_ch = if matches!(country, "US" | "TW") { 11 } else { 13 };
                 if !(1..=max_ch).contains(&ch_num) {
                     return Err(TxError::validation(format!(
                         "2.4G 射频 '{rname}' 信道 {ch_num} 超出国家码 {country} 允许范围 1..={max_ch}"
@@ -448,10 +474,47 @@ pub fn validate_wireless_uci(files: &[TxFileChange]) -> Result<(), TxError> {
                 } else {
                     VALID_5G_ALL
                 };
-                if !allowed.contains(&ch_num) {
+                if !allowed.contains(&ch_num)
+                    || (country == "JP" && ch_num >= 149)
+                    || (country == "AU" && matches!(ch_num, 120 | 124 | 128))
+                    || (matches!(country, "DE" | "PA") && ch_num == 144)
+                    || (country == "BO" && !((52..=64).contains(&ch_num) || (149..=161).contains(&ch_num)))
+                {
                     return Err(TxError::validation(format!(
                         "5G 射频 '{rname}' 信道 {ch_num} 不在国家码 {country} 允许列表内"
                     )));
+                }
+                if !ht_up.is_empty() {
+                    if ch_num == 165 && !is_20 {
+                        return Err(TxError::validation(format!(
+                            "5G 射频 '{rname}' 信道 165 仅支持 20MHz，不能搭配 '{htmode_str}'"
+                        )));
+                    }
+                    if country == "AU" && ch_num == 116 && !is_20 {
+                        return Err(TxError::validation(format!(
+                            "5G 射频 '{rname}' AU 信道 116 仅支持 20MHz，不能搭配 '{htmode_str}'"
+                        )));
+                    }
+                    if matches!(country, "DE" | "PA") && ch_num == 140 && !is_20 {
+                        return Err(TxError::validation(format!(
+                            "5G 射频 '{rname}' {country} 信道 140 仅支持 20MHz，不能搭配 '{htmode_str}'"
+                        )));
+                    }
+                    if matches!(country, "DE" | "PA") && matches!(ch_num, 132 | 136) && (is_80 || is_160) {
+                        return Err(TxError::validation(format!(
+                            "5G 射频 '{rname}' {country} 信道 {ch_num} 不支持 80/160MHz"
+                        )));
+                    }
+                    if is_160
+                        && (country == "BO"
+                            || (country == "AU" && ch_num >= 100)
+                            || ch_num >= 149
+                            || (132..=144).contains(&ch_num))
+                    {
+                        return Err(TxError::validation(format!(
+                            "5G 射频 '{rname}' {country} 160MHz 频宽不支持信道 {ch_num}"
+                        )));
+                    }
                 }
             }
         }

@@ -911,7 +911,7 @@ pub(super) fn handle_sysroot_set_mlo_tx(
 pub(super) fn is_valid_eht_htmode(ht: &str) -> bool {
     matches!(
         ht.trim().to_ascii_uppercase().as_str(),
-        "EHT20" | "EHT40" | "EHT80" | "EHT160" | "EHT320"
+        "EHT20" | "EHT40" | "EHT80" | "EHT160"
     )
 }
 

@@ -461,7 +461,8 @@ pub(super) fn rollback_iptv_cfg(
 
 fn push_wired_lan_port(ports: &mut Vec<String>, raw: &str) {
     let base = extract_base_port(raw).trim();
-    let is_wired_lan = is_candidate_lan_port(base)
+    let is_wired_lan = is_valid_netdev_name(base)
+        && is_candidate_lan_port(base)
         && !base.starts_with("wl")
         && !base.starts_with("zte-mld")
         && !base.starts_with("fttr");
@@ -471,6 +472,7 @@ fn push_wired_lan_port(ports: &mut Vec<String>, raw: &str) {
 }
 
 fn discover_iptv_lan_ports(
+    board: &BoardCapabilities,
     sysroot: Option<&Path>,
     net_uci: &[UciSection],
     iptv_sec: Option<&UciSection>,
@@ -516,6 +518,15 @@ fn discover_iptv_lan_ports(
             }
         }
     }
+    // Before either bridge is populated, N3 still has five LAN sockets.
+    // Never append unlisted devices to a populated bridge inventory.
+    if ports.is_empty() && board.board_id == "g100s-17n3" {
+        for port in &board.ports {
+            if port.kind == "rj45" && port.id.starts_with("lan") {
+                push_wired_lan_port(&mut ports, &port.id);
+            }
+        }
+    }
     if ports.is_empty() {
         for p in ["lan1", "lan2", "lan3", "lan4"] {
             ports.push(p.to_string());
@@ -524,6 +535,56 @@ fn discover_iptv_lan_ports(
         ports.sort();
     }
     ports
+}
+
+// Only read links already eligible for this IPTV configuration. A carrier
+// transition is a hint for identifying the cable, never a port assignment.
+fn write_iptv_lan_port_status(
+    w: &mut JsonWriter,
+    sysroot: Option<&Path>,
+    ports: &[String],
+) {
+    let net = resolve_in_sysroot(sysroot, "/sys/class/net");
+    w.key_arr("lan_port_status");
+    for name in ports {
+        let dev = net.join(name);
+        let carrier = match read_sys_str(&dev.join("carrier")).as_deref() {
+            Some("1") => Some(true),
+            Some("0") => Some(false),
+            _ => None,
+        };
+        // Do not report stale link speed after unplug, or SPEED_UNKNOWN (-1).
+        let speed = if carrier == Some(true) {
+            read_sys_str(&dev.join("speed"))
+                .and_then(|s| s.parse::<i32>().ok())
+                .filter(|v| *v > 0)
+        } else {
+            None
+        };
+        w.begin_obj();
+        w.kv_str("name", name);
+        match carrier {
+            Some(up) => w.kv_bool("carrier", up),
+            None => w.kv_null("carrier"),
+        }
+        match speed {
+            Some(mbps) => w.kv_u64("speed", mbps as u64),
+            None => w.kv_null("speed"),
+        }
+        // Read the actual PHY behind this netdev. Never infer a panel
+        // position from the LAN suffix or from a sibling board.
+        if let Ok(path) = fs::read_link(dev.join("phydev")) {
+            if let Some(addr) = path.file_name().and_then(|x| x.to_str())
+                .and_then(|s| s.strip_prefix("14f01000.mdio:"))
+                .and_then(|suffix| u8::from_str_radix(suffix, 16).ok())
+                .filter(|id| matches!(*id, 1 | 10..=13))
+            {
+                w.kv_u64("mdio0_phy", addr as u64);
+            }
+        }
+        w.end_obj();
+    }
+    w.end_arr();
 }
 
 pub fn handle_wan_iptv_get(
@@ -655,7 +716,7 @@ pub fn handle_wan_iptv_get(
             list
         }
     };
-    let available_lan_ports = discover_iptv_lan_ports(sysroot, &net_uci, sec);
+    let available_lan_ports = discover_iptv_lan_ports(board, sysroot, &net_uci, sec);
     let out_auth_type: &'static str = if let Some(at) = persisted.get("auth_type") {
         let low = at.trim().to_ascii_lowercase();
         if low == "pppoe" {
@@ -826,6 +887,7 @@ pub fn handle_wan_iptv_get(
         w.val_str(p);
     }
     w.end_arr();
+    write_iptv_lan_port_status(&mut w, sysroot, &available_lan_ports);
     w.kv_u64("vlan_id", vlan_id);
     w.kv_u64("mcast_vlan", mcast_vlan);
     w.kv_bool("igmp_snooping", igmp_snooping);

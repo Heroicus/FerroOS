@@ -2,7 +2,9 @@
 //! Unit tests for `zx-sec-ctl` ABI structs, ioctl encodings, algorithm names,
 //! CLI argument parsing, debugfs stats parsing, and volatile key wiping.
 
+use std::fs;
 use std::mem::{offset_of, size_of};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use zte_hw_utils::sec_ctl::abi::{
     crypt_auth_op, crypt_op, session_info_op, session_op, zx_sec_arena_req, zx_sec_batch,
@@ -11,12 +13,12 @@ use zte_hw_utils::sec_ctl::abi::{
     CIOCFSESSION, CIOCGSESSINFO, CIOCGSESSION, CRIOGET, ZX_SEC_IOC_ALLOC_SESS,
     ZX_SEC_IOC_FREE_SESS, ZX_SEC_IOC_GET_INFO, ZX_SEC_IOC_INIT_ARENA, ZX_SEC_IOC_SUBMIT_BATCH,
 };
-use zte_hw_utils::sec_ctl::main_zx_sec_ctl;
+use zte_hw_utils::sec_ctl::{cmd_diag_with_paths, main_zx_sec_ctl, read_debugfs_diag_from};
 use zte_hw_utils::sec_ctl::vectors::{
-    parse_args, parse_debugfs_gcm_completed, wipe_bytes, wipe_struct, SecCmd, CTR192_EXP_CT16,
-    CTR192_EXP_NEXT_IV, CTR192_IV0, CTR192_KEY, CTR192_PT16, EXP_HMAC_SHA256, GCM256_EXP_CT60,
-    GCM256_EXP_TAG16, GCM_AAD20, GCM_IV12, GCM_KEY256, GCM_PT60, RFC4231_KEY, RFC4231_MSG,
-    SM4_EXP_CT, SM4_KEY_PT,
+    clamp_diag_sec, parse_args, parse_debugfs_diag, parse_debugfs_gcm_completed, wipe_bytes,
+    wipe_struct, SecCmd, CTR192_EXP_CT16, CTR192_EXP_NEXT_IV, CTR192_IV0, CTR192_KEY, CTR192_PT16,
+    EXP_HMAC_SHA256, GCM256_EXP_CT60, GCM256_EXP_TAG16, GCM_AAD20, GCM_IV12, GCM_KEY256, GCM_PT60,
+    MAX_DIAG_SEC, RFC4231_KEY, RFC4231_MSG, SM4_EXP_CT, SM4_KEY_PT,
 };
 
 #[test]
@@ -85,12 +87,34 @@ fn test_cli_arg_parsing() {
     assert_eq!(parse_args(&s(&["zx-sec-ctl", "all"])), Ok(SecCmd::All(0.5)));
     assert_eq!(parse_args(&s(&["zx-sec-ctl", "verify", "1.5"])), Ok(SecCmd::All(1.5)));
     assert_eq!(parse_args(&s(&["zx-sec-ctl", "info"])), Ok(SecCmd::Info));
+    assert_eq!(parse_args(&s(&["zx-sec-ctl", "diag"])), Ok(SecCmd::Diag(0.0)));
+    assert_eq!(parse_args(&s(&["zx-sec-ctl", "diag", "5"])), Ok(SecCmd::Diag(5.0)));
+    assert_eq!(parse_args(&s(&["zx-sec-ctl", "diag", "0.25"])), Ok(SecCmd::Diag(0.25)));
+    assert_eq!(parse_args(&s(&["zx-sec-ctl", "diag", "-3"])), Ok(SecCmd::Diag(0.0)));
+    assert_eq!(parse_args(&s(&["zx-sec-ctl", "diag", "nan"])), Ok(SecCmd::Diag(0.0)));
+    assert_eq!(parse_args(&s(&["zx-sec-ctl", "diag", "inf"])), Ok(SecCmd::Diag(0.0)));
+    assert_eq!(parse_args(&s(&["zx-sec-ctl", "diag", "-inf"])), Ok(SecCmd::Diag(0.0)));
+    assert_eq!(
+        parse_args(&s(&["zx-sec-ctl", "diag", "99999"])),
+        Ok(SecCmd::Diag(MAX_DIAG_SEC))
+    );
+    assert_eq!(parse_args(&s(&["zx-sec-ctl", "diag", "bogus"])), Ok(SecCmd::Diag(0.0)));
     assert_eq!(parse_args(&s(&["zx-sec-ctl", "selftest"])), Ok(SecCmd::Selftest));
     assert_eq!(parse_args(&s(&["zx-sec-ctl", "bench"])), Ok(SecCmd::Bench(0.5)));
     assert_eq!(parse_args(&s(&["zx-sec-ctl", "bench", "2.25"])), Ok(SecCmd::Bench(2.25)));
-    // <= 0.05 clamped back to default 0.5
+    // <= 0.05 or non-finite clamped back to default 0.5; extreme finite clamped to MAX_DIAG_SEC
     assert_eq!(parse_args(&s(&["zx-sec-ctl", "bench", "0.01"])), Ok(SecCmd::Bench(0.5)));
     assert_eq!(parse_args(&s(&["zx-sec-ctl", "bench", "nan"])), Ok(SecCmd::Bench(0.5)));
+    assert_eq!(parse_args(&s(&["zx-sec-ctl", "bench", "inf"])), Ok(SecCmd::Bench(0.5)));
+    assert_eq!(
+        parse_args(&s(&["zx-sec-ctl", "bench", "1e20"])),
+        Ok(SecCmd::Bench(MAX_DIAG_SEC))
+    );
+    assert_eq!(clamp_diag_sec(f64::NAN), 0.0);
+    assert_eq!(clamp_diag_sec(f64::INFINITY), 0.0);
+    assert_eq!(clamp_diag_sec(f64::NEG_INFINITY), 0.0);
+    assert_eq!(clamp_diag_sec(-1.5), 0.0);
+    assert_eq!(clamp_diag_sec(9999.0), MAX_DIAG_SEC);
     assert_eq!(
         parse_args(&s(&["zx-sec-ctl", "cryptodev-selftest"])),
         Ok(SecCmd::CryptodevSelftest)
@@ -149,4 +173,88 @@ hmac(sha256)             10          10         280
     assert_eq!(CTR192_PT16.len(), 16);
     assert_eq!(CTR192_EXP_CT16.len(), 16);
     assert_eq!(CTR192_EXP_NEXT_IV.len(), 16);
+}
+
+#[test]
+fn test_diag_parser_sysfs_fallback_and_cmd_diag() {
+    let full_stats = "\
+ZTE ZX279133/ZX279132 BTTL SEC Adaptive Multi-Queue + TRNG Accelerator
+  coal_pkts/ticks: 64 / 40000 (spin_us=150, arena_kb=1024, force_mux=0)
+  pd0_slots_free : 2048 / 2048 (sw_enc=0 sw_dec=0)
+  gcm_dma_paths  : zc_full=12 zc_inpl=340 zc_dual=5 half_dst=78 half_src=9012 pool=3 kmalloc=4
+  pd0_hw_fifo    : in_cnt=0/0 done=0/0 irqs=145 tasklets=145 full=0
+Algorithm                            Enqueued  Completed          Bytes   Errors Fallbacks
+gcm(aes)                                  100        100        1638400        0         0
+rfc4106(gcm(aes))                        9012       9012       12688896        1         2
+";
+    let parsed = parse_debugfs_diag(full_stats);
+    assert!(parsed.have_coal);
+    assert_eq!(parsed.coal_pkts, 64);
+    assert_eq!(parsed.coal_ticks, 40000);
+    assert_eq!(parsed.spin_us, 150);
+    assert!(parsed.have_fifo);
+    assert_eq!(parsed.pd0_irqs, 145);
+    assert_eq!(parsed.pd0_tasklets, 145);
+    assert_eq!(parsed.pd0_full, 0);
+    assert!(parsed.have_dma);
+    assert_eq!(
+        (
+            parsed.zc_full,
+            parsed.zc_inpl,
+            parsed.zc_dual,
+            parsed.half_dst,
+            parsed.half_src,
+            parsed.pool,
+            parsed.kmalloc
+        ),
+        (12, 340, 5, 78, 9012, 3, 4)
+    );
+    assert!(parsed.have_gcm);
+    assert_eq!((parsed.gcm_enq, parsed.gcm_cmp, parsed.gcm_bytes), (100, 100, 1_638_400));
+    assert!(parsed.have_rfc4106);
+    assert_eq!(
+        (
+            parsed.rfc4106_enq,
+            parsed.rfc4106_cmp,
+            parsed.rfc4106_bytes,
+            parsed.rfc4106_err,
+            parsed.rfc4106_fbk
+        ),
+        (9012, 9012, 12_688_896, 1, 2)
+    );
+
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!("sec_ctl_diag_test_{}_{}", std::process::id(), nonce));
+    let params = dir.join("params");
+    fs::create_dir_all(&params).unwrap();
+
+    let stats_file = dir.join("stats");
+    fs::write(&stats_file, full_stats).unwrap();
+    fs::write(params.join("coal_pkts"), "64\n").unwrap();
+    fs::write(params.join("coal_ticks"), "40000\n").unwrap();
+
+    // 1. Full debugfs snapshot & short delta & non-finite safety
+    assert_eq!(cmd_diag_with_paths(0.0, &stats_file, &params), 0);
+    assert_eq!(cmd_diag_with_paths(f64::NAN, &stats_file, &params), 0);
+    assert_eq!(cmd_diag_with_paths(f64::INFINITY, &stats_file, &params), 0);
+    assert_eq!(cmd_diag_with_paths(-5.0, &stats_file, &params), 0);
+    assert_eq!(cmd_diag_with_paths(0.01, &stats_file, &params), 0);
+
+    // 2. Missing debugfs falls back cleanly to sysfs coal_pkts / coal_ticks
+    let missing_stats = dir.join("does_not_exist");
+    let fb = read_debugfs_diag_from(&missing_stats, &params).expect("sysfs fallback");
+    assert!(fb.have_coal);
+    assert!(!fb.have_fifo);
+    assert_eq!((fb.coal_pkts, fb.coal_ticks), (64, 40000));
+    assert_eq!(cmd_diag_with_paths(0.0, &missing_stats, &params), 0);
+
+    // 3. Missing both debugfs and sysfs returns exit code 1 cleanly
+    let empty_params = dir.join("no_params");
+    assert!(read_debugfs_diag_from(&missing_stats, &empty_params).is_none());
+    assert_eq!(cmd_diag_with_paths(0.0, &missing_stats, &empty_params), 1);
+
+    let _ = fs::remove_dir_all(&dir);
 }

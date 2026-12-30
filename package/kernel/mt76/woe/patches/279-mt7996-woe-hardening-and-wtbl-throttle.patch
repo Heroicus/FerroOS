@@ -1,0 +1,184 @@
+Subject: [PATCH] mt7996: woe hardening, WTBL poll throttle, VHT A-MSDU cap, punct fix
+
+Throttle hot-path WTBL stat polling to 250 ms while WOE is active,
+cap MT7990 VHT <=80 MHz A-MSDU at 7991B, only set UNI_CMD_PP_EN_CTRL
+force_bitmap_ctrl=2 when chandef->punctured is non-zero (openwrt/mt76#1229),
+guard TXS byte subtraction against unsigned underflow, guard SER NAPI
+loops against NULL dev, and avoid overwriting mac80211 RX counters when
+WOE RX counts are 0.
+
+diff --git a/mt76_connac_mac.c b/mt76_connac_mac.c
+index 488c7b5..e6646e1 100644
+--- a/mt76_connac_mac.c
++++ b/mt76_connac_mac.c
+@@ -745,9 +745,11 @@ bool mt76_connac2_mac_fill_txs(struct mt76_dev *dev, struct mt76_wcid *wcid,
+ 	/* PPDU based reporting */
+ 	if (mt76_is_mmio(dev) && mtk_wed_device_active(&dev->mmio.wed) &&
+ 	    FIELD_GET(MT_TXS0_TXS_FORMAT, txs) > 1) {
+-		stats->tx_bytes +=
+-			le32_get_bits(txs_data[5], MT_TXS5_MPDU_TX_BYTE) -
+-			le32_get_bits(txs_data[7], MT_TXS7_MPDU_RETRY_BYTE);
++		u32 tx_b = le32_get_bits(txs_data[5], MT_TXS5_MPDU_TX_BYTE);
++		u32 rty_b = le32_get_bits(txs_data[7], MT_TXS7_MPDU_RETRY_BYTE);
++
++		if (tx_b > rty_b)
++			stats->tx_bytes += tx_b - rty_b;
+ 		stats->tx_failed +=
+ 			le32_get_bits(txs_data[6], MT_TXS6_MPDU_FAIL_CNT);
+ 		stats->tx_retries +=
+diff --git a/mt7996/mac.c b/mt7996/mac.c
+index 1a29d4c..7e8bd73 100644
+--- a/mt7996/mac.c
++++ b/mt7996/mac.c
+@@ -55,6 +55,15 @@ static struct mt76_wcid *mt7996_rx_get_wcid(struct mt7996_dev *dev,
+ 	return &msta_link->wcid;
+ }
+ 
++static void mt7996_wcid_add_poll(struct mt7996_dev *dev,
++				 struct mt76_wcid *wcid)
++{
++	if (!mt7996_zte_woe_should_poll_sta(dev, wcid->idx))
++		return;
++
++	mt76_wcid_add_poll(&dev->mt76, wcid);
++}
++
+ static void mt7996_mac_sta_poll(struct mt7996_dev *dev)
+ {
+ 	u16 sta_list[MT7996_PER_STA_INFO_MAX_NUM];
+@@ -413,7 +422,7 @@ mt7996_mac_fill_rx(struct mt7996_dev *dev, enum mt76_rxq_id q,
+ 		msta_link = container_of(status->wcid, struct mt7996_sta_link,
+ 					 wcid);
+ 		msta = msta_link->sta;
+-		mt76_wcid_add_poll(&dev->mt76, &msta_link->wcid);
++		mt7996_wcid_add_poll(dev, &msta_link->wcid);
+ 	}
+ 
+ 	mt76_connac_get_rx_freq_info(mphy, status,
+@@ -1763,8 +1772,7 @@ mt7996_mac_tx_free(struct mt7996_dev *dev, void *data, int len)
+ 				if (!msta_link)
+ 					continue;
+ 
+-				mt76_wcid_add_poll(&dev->mt76,
+-						   &msta_link->wcid);
++				mt7996_wcid_add_poll(dev, &msta_link->wcid);
+ 			}
+ next:
+ 			/* ver 7 has a new DW with pair = 1, skip it */
+@@ -1982,7 +1990,7 @@ static void mt7996_mac_add_txs(struct mt7996_dev *dev, void *data)
+ 		goto out;
+ 
+ 	msta_link = container_of(wcid, struct mt7996_sta_link, wcid);
+-	mt76_wcid_add_poll(&dev->mt76, &msta_link->wcid);
++	mt7996_wcid_add_poll(dev, &msta_link->wcid);
+ 
+ out:
+ 	rcu_read_unlock();
+@@ -2724,7 +2732,7 @@ mt7996_mac_restart(struct mt7996_dev *dev)
+ 		    mt76_queue_is_wed_rro(&mdev->q_rx[i]))
+ 			continue;
+ 
+-		if (mdev->q_rx[i].ndesc)
++		if (mdev->q_rx[i].ndesc && dev->mt76.napi[i].dev)
+ 			napi_disable(&dev->mt76.napi[i]);
+ 	}
+ 	napi_disable(&dev->mt76.tx_napi);
+@@ -2742,7 +2750,7 @@ mt7996_mac_restart(struct mt7996_dev *dev)
+ 		    mt76_queue_is_wed_rro(&mdev->q_rx[i]))
+ 			continue;
+ 
+-		if (mdev->q_rx[i].ndesc) {
++		if (mdev->q_rx[i].ndesc && dev->mt76.napi[i].dev) {
+ 			napi_enable(&dev->mt76.napi[i]);
+ 			local_bh_disable();
+ 			napi_schedule(&dev->mt76.napi[i]);
+@@ -3135,6 +3143,9 @@ mt7996_mac_reset_napi_enable(struct mt7996_dev *dev)
+ 		if (mt76_queue_is_npu_txfree(&dev->mt76.q_rx[i]))
+ 			continue;
+ 
++		if (!dev->mt76.napi[i].dev)
++			continue;
++
+ 		napi_enable(&dev->mt76.napi[i]);
+ 		local_bh_disable();
+ 		napi_schedule(&dev->mt76.napi[i]);
+@@ -3254,6 +3265,9 @@ void mt7996_mac_reset_work(struct work_struct *work)
+ 		if (mt76_queue_is_npu_txfree(&dev->mt76.q_rx[i]))
+ 			continue;
+ 
++		if (!dev->mt76.napi[i].dev)
++			continue;
++
+ 		napi_disable(&dev->mt76.napi[i]);
+ 	}
+ 	napi_disable(&dev->mt76.tx_napi);
+diff --git a/mt7996/main.c b/mt7996/main.c
+index f61f822..37d490d 100644
+--- a/mt7996/main.c
++++ b/mt7996/main.c
+@@ -4143,9 +4143,11 @@ static void mt7996_sta_statistics(struct ieee80211_hw *hw,
+ 		}
+ 		if (mt7996_zte_woe_sta_get_hw_stats(dev, sta->addr, &rx_pkts,
+ 						   &rx_octets, &tx_pkts, &tx_octets)) {
+-			sinfo->rx_bytes = rx_octets;
+-			sinfo->filled |= BIT_ULL(NL80211_STA_INFO_RX_BYTES64);
+-			if (!valid_links) {
++			if (rx_pkts > 0 && rx_octets) {
++				sinfo->rx_bytes = rx_octets;
++				sinfo->filled |= BIT_ULL(NL80211_STA_INFO_RX_BYTES64);
++			}
++			if (!valid_links && (rx_packets || rx_pkts)) {
+ 				sinfo->rx_packets = rx_packets ?: rx_pkts;
+ 				sinfo->filled |= BIT_ULL(NL80211_STA_INFO_RX_PACKETS);
+ 			}
+@@ -4201,12 +4203,16 @@ static void mt7996_link_sta_statistics(struct ieee80211_hw *hw,
+ 		spin_unlock_bh(&dev->mt76.rx_lock);
+ 		if (link_sinfo->rxrate.legacy || link_sinfo->rxrate.flags)
+ 			link_sinfo->filled |= BIT_ULL(NL80211_STA_INFO_RX_BITRATE);
+-		link_sinfo->rx_bytes = wcid->stats.rx_bytes;
+-		link_sinfo->rx_packets = wcid->stats.rx_packets;
+-		link_sinfo->tx_packets = wcid->stats.tx_packets;
+-		link_sinfo->filled |= BIT_ULL(NL80211_STA_INFO_RX_BYTES64) |
+-				      BIT_ULL(NL80211_STA_INFO_RX_PACKETS) |
+-				      BIT_ULL(NL80211_STA_INFO_TX_PACKETS);
++		if (wcid->stats.rx_packets > 0) {
++			link_sinfo->rx_bytes = wcid->stats.rx_bytes;
++			link_sinfo->rx_packets = wcid->stats.rx_packets;
++			link_sinfo->filled |= BIT_ULL(NL80211_STA_INFO_RX_BYTES64) |
++					      BIT_ULL(NL80211_STA_INFO_RX_PACKETS);
++		}
++		if (wcid->stats.tx_packets > 0) {
++			link_sinfo->tx_packets = wcid->stats.tx_packets;
++			link_sinfo->filled |= BIT_ULL(NL80211_STA_INFO_TX_PACKETS);
++		}
+ 	}
+ 
+ 	msta_link->tx_bytes_last = READ_ONCE(msta_link->wcid.stats.tx_bytes);
+diff --git a/mt7996/mcu.c b/mt7996/mcu.c
+index a4c36d6..044a946 100644
+--- a/mt7996/mcu.c
++++ b/mt7996/mcu.c
+@@ -3521,6 +3521,14 @@ mt7996_mcu_sta_amsdu_tlv(struct mt7996_dev *dev, struct sk_buff *skb,
+ 
+ 	switch (link_sta->agg.max_amsdu_len) {
+ 	case IEEE80211_MAX_MPDU_LEN_VHT_11454:
++		if (is_mt7990(&dev->mt76) &&
++		    link_sta->vht_cap.vht_supported &&
++		    !link_sta->he_cap.has_he &&
++		    link_sta->bandwidth <= IEEE80211_STA_RX_BW_80) {
++			amsdu->max_mpdu_size =
++				IEEE80211_VHT_CAP_MAX_MPDU_LENGTH_7991;
++			return;
++		}
+ 		amsdu->max_mpdu_size =
+ 			IEEE80211_VHT_CAP_MAX_MPDU_LENGTH_11454;
+ 		return;
+@@ -9673,7 +9681,7 @@ int mt7996_mcu_set_punct(struct mt7996_phy *phy)
+ 		.len = cpu_to_le16(sizeof(req) - 4),
+ 		.mgmt_mode = 1,
+ 		.band_idx = phy->mt76->band_idx,
+-		.force_bitmap_ctrl = 2,
++		.force_bitmap_ctrl = chandef->punctured ? 2 : 0,
+ 		.bitmap = cpu_to_le16(chandef->punctured),
+ 	};
+ 

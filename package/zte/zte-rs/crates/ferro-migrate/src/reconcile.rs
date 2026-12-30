@@ -203,10 +203,32 @@ pub fn reconcile_r3_fw4_and_ota_mirror(env: &Env) -> Result<bool, String> {
 }
 
 fn is_published_g100_kmods_url(s: &str) -> bool {
-    let Some(rest) = s.strip_prefix("https://heroicus.github.io/ZWRT-G100S-17N3/kmods/v") else {
+    let Some(rest) = s.strip_prefix("https://heroicus.github.io/ZWRT-G100S-17N3/kmods/") else {
         return false;
     };
-    let Some(ver) = rest.strip_suffix("/packages.adb") else {
+    let Some(slug) = rest.strip_suffix("/packages.adb") else {
+        return false;
+    };
+    if let Some(abi) = slug.strip_prefix("abi-") {
+        // abi-<linux_ver>-<12hex_vermagic>-r<rel>, e.g. abi-7.3.10-e13cb57e123b-r36
+        let parts: Vec<&str> = abi.split('-').collect();
+        if parts.len() == 3 {
+            let ver_ok = !parts[0].is_empty()
+                && parts[0]
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || b == b'.');
+            let hash_ok = parts[1].len() == 12
+                && parts[1].bytes().all(|b| b.is_ascii_hexdigit());
+            let rel_ok = parts[2]
+                .strip_prefix('r')
+                .is_some_and(|r| !r.is_empty() && r.bytes().all(|b| b.is_ascii_digit()));
+            if ver_ok && hash_ok && rel_ok {
+                return true;
+            }
+        }
+        return false;
+    }
+    let Some(ver) = slug.strip_prefix('v') else {
         return false;
     };
     let (base, pre) = match ver.split_once('-') {
@@ -229,8 +251,71 @@ fn is_published_g100_kmods_url(s: &str) -> bool {
     base_ok && pre_ok
 }
 
+/// Extract stable kernel ABI feed slug `abi-<ver>-<vermagic12>-<rel>` from APK installed DB
+/// (`P:kernel` / `V:7.3.10~e13cb57e123b5f9d8978b88e8ca9f035-r36` -> `abi-7.3.10-e13cb57e123b-r36`).
+/// Allows all minor FerroOS releases sharing the same kernel ABI to reuse one kmods feed!
+fn resolve_kernel_abi_slug(env: &Env) -> Option<String> {
+    for rel_path in ["/rom/lib/apk/db/installed", "/lib/apk/db/installed"] {
+        let Some(raw) = env.read_to_string(rel_path) else {
+            continue;
+        };
+        let mut in_kernel = false;
+        for line in raw.lines() {
+            let line = line.strip_suffix('\r').unwrap_or(line);
+            if line.is_empty() {
+                in_kernel = false;
+                continue;
+            }
+            if line == "P:kernel" {
+                in_kernel = true;
+                continue;
+            }
+            if in_kernel {
+                if let Some(ver) = line.strip_prefix("V:") {
+                    let (kver, rest) = ver.trim().split_once('~')?;
+                    let (hash, rel) = rest.split_once('-')?;
+                    if !kver.is_empty()
+                        && kver.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+                        && hash.len() >= 12
+                        && hash[..12].bytes().all(|b| b.is_ascii_hexdigit())
+                        && rel
+                            .strip_prefix('r')
+                            .is_some_and(|r| !r.is_empty() && r.bytes().all(|b| b.is_ascii_digit()))
+                    {
+                        return Some(format!("abi-{kver}-{}-{rel}", &hash[..12].to_ascii_lowercase()));
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+const USTC_RELEASES: &str = "https://mirrors.ustc.edu.cn/openwrt/releases/";
+const OLD_APK_PRESET: &str = "https://downloads.openwrt.org/releases/25.12-SNAPSHOT/packages/aarch64_cortex-a53/packages/packages.adb";
+
+fn openwrt_release(url: &str) -> Option<(&str, &str)> {
+    let source = url
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"))?;
+    source
+        .strip_prefix("downloads.openwrt.org/releases/")
+        .or_else(|| source.strip_prefix("mirrors.ustc.edu.cn/openwrt/releases/"))?
+        .split_once('/')
+}
+
+fn is_distfeed(path: &str) -> bool {
+    let Some(feed) = path.strip_prefix("packages/aarch64_cortex-a53/") else {
+        return false;
+    };
+    matches!(
+        feed.strip_suffix("/packages.adb"),
+        Some("base" | "packages" | "luci" | "routing" | "telephony" | "video")
+    )
+}
+
 /// R4 — `kmods_feed_and_distfeeds_sync`:
-/// Comment non-existent `targets/zte/zx279133` in `distfeeds.list` and sync published
+/// Sync release userspace indices from ROM, retire the old custom preset and sync published
 /// `g100s-kmods.list` URL dynamically from `/etc/zwrt_version` (zero hardcoded version!).
 pub fn reconcile_r4_kmods_and_distfeeds(env: &Env) -> Result<bool, String> {
     if !env.is_ferro_onu_board() {
@@ -238,37 +323,81 @@ pub fn reconcile_r4_kmods_and_distfeeds(env: &Env) -> Result<bool, String> {
     }
     let mut changed = false;
 
-    // 1. Silence non-existent upstream targets/zte/zx279133 entries in distfeeds.list
+    // Use the new ROM as the release/ABI authority on a retained overlay.
+    // Preserve unrelated user repositories and never source kernel modules upstream.
+    let rom = env
+        .read_to_string("/rom/etc/apk/repositories.d/distfeeds.list")
+        .unwrap_or_default();
+    let defaults: Vec<_> = rom
+        .lines()
+        .filter(|u| {
+            u.starts_with(USTC_RELEASES) && openwrt_release(u).is_some_and(|(_, p)| is_distfeed(p))
+        })
+        .collect();
+    let rom_version = defaults
+        .first()
+        .and_then(|u| openwrt_release(u))
+        .map(|(v, _)| v);
     let dist_path = env.path("/etc/apk/repositories.d/distfeeds.list");
     if env.is_regular_file("/etc/apk/repositories.d/distfeeds.list") {
         if let Ok(text) = fs::read_to_string(&dist_path) {
-            let mut dirty = false;
-            let mut out = Vec::new();
-            for raw in text.lines() {
-                let line = raw.strip_suffix('\r').unwrap_or(raw);
-                if (line.starts_with("http://") || line.starts_with("https://"))
-                    && line
-                        .split_whitespace()
-                        .next()
-                        .is_some_and(|u| u.contains("/targets/zte/zx279133/"))
+            let mut inserted = false;
+            let mut rendered = String::new();
+            for raw in text.split_inclusive('\n') {
+                let url = raw.trim();
+                // Only migrate previously shipped defaults and the current ROM release.
+                let path = openwrt_release(url)
+                    .filter(|(v, _)| {
+                        matches!(*v, "25.12" | "25.12.5" | "25.12.6") || Some(*v) == rom_version
+                    })
+                    .map(|(_, p)| p);
+                if !defaults.is_empty() && (url == OLD_APK_PRESET || path.is_some_and(is_distfeed))
                 {
-                    out.push(format!("# {line} (custom target built locally)"));
-                    dirty = true;
+                    if !inserted {
+                        rendered.push_str(&defaults.join("\n"));
+                        rendered.push('\n');
+                        inserted = true;
+                    }
+                } else if path.is_some_and(|p| p.starts_with("targets/zte/zx279133/")) {
+                    rendered.push_str(&format!(
+                        "# {} (custom target built locally)\n",
+                        raw.trim_end()
+                    ));
                 } else {
-                    out.push(line.to_string());
+                    rendered.push_str(raw);
                 }
             }
-            if dirty {
-                let mut rendered = out.join("\n");
-                rendered.push('\n');
-                atomic_io::write_atomic_str(&dist_path, &rendered, 0o644)
+            if rendered != text {
+                let mode = atomic_io::file_mode(&dist_path)
+                    .ok_or("R4 stat distfeeds.list failed")?
+                    & 0o777;
+                atomic_io::write_atomic_str(&dist_path, &rendered, mode)
                     .map_err(|e| format!("R4 write distfeeds.list failed: {e}"))?;
                 changed = true;
             }
         }
     }
 
-    // 2. Remove legacy zwrt-g100s-kmods.list
+    // Only remove the old UI's exact snapshot preset, not user-added mirrors.
+    let custom = "/etc/apk/repositories.d/customfeeds.list";
+    if env.is_regular_file(custom) {
+        if let Some(text) = env.read_to_string(custom) {
+            let clean: String = text
+                .split_inclusive('\n')
+                .filter(|l| l.trim() != OLD_APK_PRESET)
+                .collect();
+            if clean != text {
+                let path = env.path(custom);
+                let mode =
+                    atomic_io::file_mode(&path).ok_or("R4 stat customfeeds.list failed")? & 0o777;
+                atomic_io::write_atomic_str(&path, &clean, mode)
+                    .map_err(|e| format!("R4 write customfeeds.list failed: {e}"))?;
+                changed = true;
+            }
+        }
+    }
+
+    // G100 kmods feeds apply only to ZX279133, never ZX279132.
     if !env.is_g100_board() {
         return Ok(changed);
     }
@@ -278,12 +407,7 @@ pub fn reconcile_r4_kmods_and_distfeeds(env: &Env) -> Result<bool, String> {
         changed = true;
     }
 
-    // G100S/G100P signed kmods feed applies strictly to G100 ZX279133 boards, never ZX279132.
-    if !env.is_g100_board() {
-        return Ok(changed);
-    }
-
-    // 3. Dynamic g100s-kmods.list URL from /etc/zwrt_version
+    // Dynamic g100s-kmods.list URL from /etc/zwrt_version
     let repo_dir = env.path("/etc/apk/repositories.d");
     let feed_path = env.path("/etc/apk/repositories.d/g100s-kmods.list");
     let feed_is_symlink = fs::symlink_metadata(&feed_path)
@@ -319,16 +443,20 @@ pub fn reconcile_r4_kmods_and_distfeeds(env: &Env) -> Result<bool, String> {
         return Ok(changed);
     }
 
-    let ver = env.current_firmware_version();
-    let ver_clean = ver.trim().trim_start_matches(['v', 'V']);
-    if ver_clean.is_empty()
-        || !ver_clean
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'))
-    {
-        return Ok(changed);
-    }
-    let target_url = format!("https://heroicus.github.io/ZWRT-G100S-17N3/kmods/v{ver_clean}/packages.adb");
+    let target_url = if let Some(abi_slug) = resolve_kernel_abi_slug(env) {
+        format!("https://heroicus.github.io/ZWRT-G100S-17N3/kmods/{abi_slug}/packages.adb")
+    } else {
+        let ver = env.current_firmware_version();
+        let ver_clean = ver.trim().trim_start_matches(['v', 'V']);
+        if ver_clean.is_empty()
+            || !ver_clean
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'))
+        {
+            return Ok(changed);
+        }
+        format!("https://heroicus.github.io/ZWRT-G100S-17N3/kmods/v{ver_clean}/packages.adb")
+    };
 
     if repo_dir.is_dir() && !feed_path.exists() && !feed_is_symlink {
         let content = format!("# G100S / G100P signed kernel modules\n{target_url}\n");
@@ -684,21 +812,53 @@ pub fn reconcile_r6_ota_crontab_ensure(env: &Env) -> Result<bool, String> {
 }
 
 /// R7 — `uhttpd_http_mode_reconcile`:
-/// When `uhttpd.main.redirect_https != '1'`, ensure `uhttpd` is disabled during `S10boot`
-/// BEFORE `S50uhttpd` runs (eliminates `:80` bind race with `S45ferro-apid`).
+/// 1. Ensure `uhttpd.main.proxy_prefix` includes `/ubus=unix:/run/ferro/apid.sock` alongside
+///    `/api=unix:/run/ferro/apid.sock` so HTTPS :443 mode proxies native `/ubus` cleanly on
+///    upgraded routers where S11 already ran.
+/// 2. When `uhttpd.main.redirect_https != '1'`, ensure `uhttpd` is disabled during `S10boot`
+///    BEFORE `S50uhttpd` runs (eliminates `:80` bind race with `S45ferro-apid`).
 pub fn reconcile_r7_uhttpd_http_mode(env: &Env) -> Result<bool, String> {
-    if !env.exists("/etc/config/uhttpd") || !env.exists("/etc/init.d/uhttpd") {
+    if !env.exists("/etc/config/uhttpd") {
         return Ok(false);
     }
-    let uh = env
+    let mut uh = env
         .load_uci("uhttpd")
         .map_err(|e| format!("R7 load uhttpd failed: {e}"))?;
+    let mut changed = false;
+
+    if uh.resolve_section("main").is_some() {
+        const API_PROXY: &str = "/api=unix:/run/ferro/apid.sock";
+        const UBUS_PROXY: &str = "/ubus=unix:/run/ferro/apid.sock";
+        let mut prefixes: Vec<String> = uh
+            .get_list("main", "proxy_prefix")
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+        if prefixes.is_empty() {
+            if let Some(single) = uh.get("main", "proxy_prefix") {
+                for tok in single.split_whitespace() {
+                    prefixes.push(tok.to_string());
+                }
+            }
+        }
+        if prefixes.iter().any(|p| p == API_PROXY) && !prefixes.iter().any(|p| p == UBUS_PROXY) {
+            prefixes.push(UBUS_PROXY.to_string());
+            let refs: Vec<&str> = prefixes.iter().map(String::as_str).collect();
+            uh.set_list("main", "proxy_prefix", &refs);
+            changed |= uh
+                .save_if_dirty()
+                .map_err(|e| format!("R7 save uhttpd proxy_prefix failed: {e}"))?;
+        }
+    }
+
+    if !env.exists("/etc/init.d/uhttpd") {
+        return Ok(changed);
+    }
     let redirect_https = uh.get("main", "redirect_https").unwrap_or("0");
     if redirect_https != "1" && env.service_is_enabled("uhttpd") {
-        let disabled = env.service_disable("uhttpd", true);
-        return Ok(disabled);
+        changed |= env.service_disable("uhttpd", true);
     }
-    Ok(false)
+    Ok(changed)
 }
 
 /// R8 — `ttyd_init_guard_nonfatal`:
@@ -864,6 +1024,7 @@ pub fn reconcile_r9_leds(env: &Env) -> Result<bool, String> {
     let mut stale_specs: Vec<String> = Vec::new();
     let mut mode_fixes: Vec<(String, &'static str)> = Vec::new();
 
+    let panel = crate::lan_panel::active(env);
     for (idx, sec) in sys.sections_of_type("led").iter().enumerate() {
         let Some(sysfs) = sec.get("sysfs").filter(|s| !s.is_empty()) else {
             continue;
@@ -878,7 +1039,14 @@ pub fn reconcile_r9_leds(env: &Env) -> Result<bool, String> {
 
         let led_dir = env.path(&format!("/sys/class/leds/{sysfs}"));
         if fs::symlink_metadata(&led_dir).is_err() {
-            if is_port_led_entry(sysfs, trigger, dev) {
+            let old_lan5 = panel
+                && sec.name() == Some("led_lan5")
+                && sec.get("name") == Some("LAN5")
+                && sysfs == "green:lan5"
+                && trigger == "netdev"
+                && dev == "lan5"
+                && sec.get("mode") == Some("link");
+            if old_lan5 || is_port_led_entry(sysfs, trigger, dev) {
                 stale_specs.push(spec);
             }
             continue;
@@ -975,7 +1143,9 @@ pub fn reconcile_r9_leds(env: &Env) -> Result<bool, String> {
             if let Some(led_sysfs) = names.iter().find(|n| n.ends_with(&suffix)) {
                 let is_phy = fs::symlink_metadata(leds_dir.join(led_sysfs).join("device/phy_id"))
                     .is_ok();
-                let mode = if is_phy {
+                let mode = if panel && led_sysfs == "green:lan4" {
+                    "link"
+                } else if is_phy {
                     "link_10 link_100 link_1000 link_2500 tx rx"
                 } else {
                     "link tx rx"
@@ -990,6 +1160,17 @@ pub fn reconcile_r9_leds(env: &Env) -> Result<bool, String> {
                     mode,
                 );
             }
+        }
+        if !panel && env.is_g100_board() && names.iter().any(|n| n == "green:lan5") {
+            add_netdev_led(
+                &mut sys,
+                &mut bound_sysfs,
+                "lan5",
+                "LAN5",
+                "green:lan5",
+                "lan5",
+                "link",
+            );
         }
     }
 
@@ -1011,7 +1192,7 @@ pub fn reconcile_r10_lowlat_boot_kick(env: &Env) {
 /// R11 — `v602_daemon_and_sysctl_hygiene`:
 /// Idempotently converges existing `v6.0.1` devices upgrading to `v6.0.2`:
 /// - `ubihealthd.@ubihealthd[0].interval='86400'` (eliminates 90.4/s idle SPI interrupts);
-/// - `dhcp.odhcpd.loglevel='3'` (silences 13 normal `LOG_WARNING` RFC9096 PIO notices);
+/// - `dhcp.odhcpd.loglevel='3'` and a narrow DNS rebind exception for the China NTP service;
 /// - Managed `/etc/sysctl.d/96-g100-conntrack.conf` aligned to `nf_conntrack_max=16384`
 ///   (preserving any user-customized file without FerroOS managed header);
 /// - Disables/stops `swanctl` when `ferro-ipsec` is disabled (reclaims `2.46 MiB` RAM).
@@ -1052,14 +1233,15 @@ pub fn reconcile_r11_v602_daemon_and_sysctl_hygiene(env: &Env) -> Result<bool, S
         if let Some(s) = spec {
             if dhcp.get(s, "loglevel") == Some("4") {
                 dhcp.set(s, "loglevel", "3");
-                if dhcp
-                    .save_if_dirty()
-                    .map_err(|e| format!("R11 commit dhcp failed: {e}"))?
-                {
-                    changed = true;
-                }
             }
         }
+        // Permit private answers for this NTP name only; keep rebind protection on.
+        if env.is_ferro_onu_board() {
+            dhcp.add_list_unique("@dnsmasq[0]", "rebind_domain", "/cn.ntp.org.cn/");
+        }
+        changed |= dhcp
+            .save_if_dirty()
+            .map_err(|e| format!("R11 commit dhcp failed: {e}"))?;
     }
 
     // 3. Managed 96-g100-conntrack.conf -> nf_conntrack_max=16384 (skip on Filogic / Rockchip / x86_64)

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
-import { h, clearEl, fmtBitRate } from './ui-kit.js';
+import { h, clearEl, patchChildren, fmtBitRate } from './ui-kit.js';
 import { circuitRows } from './circuits.js';
 
 // Bootstrap list-group and progress, scoped locally. No Bootstrap runtime.
@@ -23,10 +23,21 @@ export function createCircuitPanel(ctx, mode) {
     rowsHost);
   let change = null;
   let running = false, timer = null, stamp = null, prev = null, multi = null, verdict = null;
-  let pending = false, signature = '', seq = 0;
+  let pending = false, signature = '', seq = 0, lastExternalAt = 0;
   function publish() {
     if (running && el.isConnected) ctx.store.setState({ circuitVerdict: verdict });
     change?.();
+  }
+  function clearTimer() {
+    if (timer != null) {
+      clearTimeout(timer);
+      timer = null;
+    }
+  }
+  function nextPollDelay() {
+    if (mode === 'multiwan') return 5000;
+    if (mode === 'overview') return el.hidden ? 30000 : 12000;
+    return 12000;
   }
   function reset() {
     const notify = verdict !== null;
@@ -64,22 +75,35 @@ export function createCircuitPanel(ctx, mode) {
     label.textContent = total ? online + '/' + total + ' 在线' : '全部停用';
     gauge.hidden = !total;
     meter.style.width = (total ? 100 * online / total : 0) + '%';
-    clearEl(rowsHost);
-    for (const r of rows) {
-      rowsHost.appendChild(h('div', { class: 'bench-line', 'data-state': r.state },
-        h('b', {class: 'mono'}, r.id),
-        h('span', {class: 'mono bench-parent'}, (r.parent || '承载待确认') + ' · ' + (r.proto === 'pppoe' ? 'PPPoE' : r.proto.toUpperCase())),
-        h('span', {class: 'bench-line-status'}, labels[r.state]),
-        h('span', {class: 'mono bench-dn'}, '↓ ' + fmtBitRate(r.down)),
-        h('span', {class: 'mono bench-up'}, '↑ ' + fmtBitRate(r.up))));
-    }
+    patchChildren(rowsHost, rows.map((r) => h('div', { class: 'bench-line', 'data-key': String(r.id), 'data-state': r.state },
+      h('b', { class: 'mono' }, r.id),
+      h('span', { class: 'mono bench-parent' }, (r.parent || '承载待确认') + ' · ' + (r.proto === 'pppoe' ? 'PPPoE' : r.proto.toUpperCase())),
+      h('span', { class: 'bench-line-status' }, labels[r.state]),
+      h('span', { class: 'mono bench-dn' }, '↓ ' + fmtBitRate(r.down)),
+      h('span', { class: 'mono bench-up' }, '↑ ' + fmtBitRate(r.up)))));
+  }
+  function scheduleNext(delayMs = nextPollDelay()) {
+    clearTimer();
+    if (!running || !el.isConnected || mode === 'interfaces' || (typeof document !== 'undefined' && document.hidden)) return;
+    timer = setTimeout(async () => {
+      timer = null;
+      await poll();
+      if (running && el.isConnected && !(typeof document !== 'undefined' && document.hidden)) {
+        scheduleNext();
+      }
+    }, delayMs);
   }
   function update(data) {
     if (Array.isArray(data.multiwan?.lines)) {
       multi = {lines: data.multiwan.lines.map(({logical_wan_id, lower_device, device, vlan_id, disabled, pending, carrier, proto}) =>
         ({logical_wan_id, lower_device, device, vlan_id, disabled, pending, carrier, proto}))};
     }
-    if (data.interfaces) { seq++; render(data.interfaces, Date.now()); }
+    if (data.interfaces) {
+      lastExternalAt = Date.now();
+      seq++;
+      render(data.interfaces, lastExternalAt);
+      if (running && timer != null && mode !== 'interfaces') scheduleNext();
+    }
   }
   function pause() {
     const st = ctx.store.getState();
@@ -100,12 +124,16 @@ export function createCircuitPanel(ctx, mode) {
     } finally { pending = false; }
   }
   function visible() {
-    if (timer != null) clearInterval(timer);
-    timer = null;
+    clearTimer();
     if (!running || !el.isConnected || document.hidden) { seq++; prev = stamp = null; return; }
     if (mode !== 'interfaces') {
-      poll();
-      timer = setInterval(poll, 4000);
+      if (lastExternalAt > 0 && (Date.now() - lastExternalAt) < 5000) {
+        scheduleNext();
+      } else {
+        poll().finally(() => {
+          if (running && el.isConnected && !document.hidden) scheduleNext();
+        });
+      }
     }
   }
   function start() {
@@ -120,9 +148,10 @@ export function createCircuitPanel(ctx, mode) {
     running = false;
     change = null;
     seq++;
-    clearInterval(timer);
+    clearTimer();
     if (typeof document !== 'undefined') document.removeEventListener?.('visibilitychange', visible);
-    timer = prev = multi = stamp = null;
+    prev = multi = stamp = null;
+    lastExternalAt = 0;
   }
   return { el, update, verdict: () => verdict, start, stop, onChange(fn) { change = fn; } };
 }

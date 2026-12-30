@@ -1,0 +1,4 @@
+#!/bin/sh
+[ "${ACTION:-}" = "ifup" ] || [ "${ACTION:-}" = "ifupdate" ] || [ "${ACTION:-}" = "ifdown" ] || exit 0
+case "${INTERFACE:-}" in ""|lo|loopback|lan|lan*|zte_iptv*) exit 0 ;; esac
+[ -f /etc/npu-proxy/enabled ] && [ -x /usr/sbin/ferro-npu-proxy ] && /usr/sbin/ferro-npu-proxy event --action "${ACTION:-}" --iface "${INTERFACE:-}" </dev/null >/dev/null 2>&1 &

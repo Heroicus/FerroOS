@@ -94,6 +94,8 @@ pub fn oam_reset_state(ctx: &mut PonRuntimeState) {
     ctx.oam_churning_last_req_idx = 0xff;
     ctx.oam_churning_key_idx = 0;
     secure_zero(&mut ctx.oam_churning_key);
+    ctx.oam_e7_table = [0u8; 48];
+    ctx.oam_e7_cmac = [0u8; 16];
     ctx.oam_disc_done_ms = 0;
     ctx.oam_remote_stable_ms = 0;
     ctx.oam_last_rx_ms = 0;

@@ -1543,14 +1543,28 @@ fn wireless_country_5g_nl80211_ack_seq_and_roaming_11r_rules() {
     push_msg(&mut stream, 28, 0x0010, 2, &surv_payload); // NLM_F_DUMP_INTR
     let mut iu = None;
     let mut any = None;
-    assert!(!parse_nl80211_survey_metrics_seq(&stream, "5g", 2, &mut iu, &mut any));
+    assert!(!parse_nl80211_survey_metrics_seq(&stream, "5g", 2, None, &mut iu, &mut any));
     assert!(iu.is_none() && any.is_none());
 
     let mut tail = Vec::new();
     push_msg(&mut tail, 28, 0, 2, &surv_payload); // valid seq=2
     push_msg(&mut tail, 3, 0, 2, &[]); // NLMSG_DONE
-    assert!(parse_nl80211_survey_metrics_seq(&tail, "5g", 2, &mut iu, &mut any));
+    assert!(parse_nl80211_survey_metrics_seq(&tail, "5g", 2, None, &mut iu, &mut any));
     assert_eq!(iu.unwrap().noise_dbm, Some(-88));
+
+    // Without IN_USE, CH36 must not be relabeled as CH44; accept an exact match later.
+    let mut fallback = None;
+    for freq in [5180u32, 5220] {
+        let mut attrs = Vec::new();
+        put_attr(&mut attrs, 1, &freq.to_ne_bytes());
+        put_attr(&mut attrs, 2, &[(-85i8) as u8]);
+        let mut payload = vec![51u8, 1, 0, 0];
+        put_attr(&mut payload, 84, &attrs);
+        let mut frame = Vec::new();
+        push_msg(&mut frame, 28, 0, 2, &payload);
+        parse_nl80211_survey_metrics_seq(&frame, "5g", 2, Some(5220), &mut None, &mut fallback);
+        assert_eq!(fallback.as_ref().and_then(|s| s.freq_mhz), (freq == 5220).then_some(freq));
+    }
 
     // 3. Roaming 11r enable skips open/owe/guest, sets ft_over_ds=0 and ft_psk_generate_local appropriately,
     //    and preserves roam_11r='auto' when roam_11r_mode='auto'.
@@ -2114,6 +2128,478 @@ config wifi-iface 'guest_ap'
         assert_eq!(g.opt("sae_ext_key"), None, "guest {enc} must delete sae_ext_key");
         assert_eq!(g.opt("key"), want_key, "guest {enc} key mismatch");
     }
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn v615_save_band_atomic_tx_noscan_2g_40mhz_and_wifi_mlo_supported() {
+    let dir = temp_dir("v615_save_band_noscan");
+    let sr = dir.join("sys");
+    let tx_dir = dir.join("tx");
+    fs::create_dir_all(sr.join("etc/config")).unwrap();
+    fs::create_dir_all(&tx_dir).unwrap();
+    let board_wifi7 = BoardCapabilities::g100s_17n3();
+    let board_wifi6 = BoardCapabilities::g7615_132();
+
+    let base_wireless = "\
+config wifi-device 'radio0'
+\toption type 'mac80211'
+\toption band '2g'
+\toption country 'CN'
+\toption channel '6'
+\toption htmode 'EHT20'
+\toption disabled '0'
+
+config wifi-device 'radio1'
+\toption type 'mac80211'
+\toption band '5g'
+\toption country 'CN'
+\toption channel '36'
+\toption htmode 'EHT160'
+\toption disabled '0'
+
+config wifi-iface 'default_radio0'
+\toption device 'radio0'
+\toption mode 'ap'
+\toption network 'lan'
+\toption ssid 'Home2G'
+\toption encryption 'sae-mixed'
+\toption key 'Pass2G12345'
+\toption gcmp256 '1'
+\toption sae_ext_key '1'
+\toption disabled '0'
+
+config wifi-iface 'open_radio0'
+\toption device 'radio0'
+\toption mode 'ap'
+\toption network 'guest'
+\toption ssid 'OpenGuest'
+\toption encryption 'none'
+\toption disabled '0'
+";
+    fs::write(sr.join("etc/config/wireless"), base_wireless).unwrap();
+
+    // 0. GET /api/wireless/radios exposes wifi_mlo_supported accurately (true on G100S, false on G7615).
+    let get_w7 = resp_body(&handle_wireless_radios_get(Some(&sr), &board_wifi7));
+    assert!(get_w7.contains(r#""wifi_mlo_supported":true"#), "{get_w7}");
+    let get_w6 = resp_body(&handle_wireless_radios_get(Some(&sr), &board_wifi6));
+    assert!(get_w6.contains(r#""wifi_mlo_supported":false"#), "{get_w6}");
+
+    let confirm_tx = |resp: &crate::http::HttpResponse| -> String {
+        let body = resp_body(resp);
+        let tx_id = crate::http::extract_json_string(&body, "tx_id")
+            .unwrap_or_else(|| panic!("expected Class A tx_id in {body}"));
+        crate::infra::tx::confirm_tx(Some(&sr), Some(&tx_id), None).unwrap();
+        tx_id
+    };
+
+    // 1. save_band on radio0 (EHT20 -> EHT40, NO ssid_patch): sets htmode='EHT40' + noscan='1',
+    //    leaves default_radio0 untouched, single commit_timed_tx.
+    let r_eht40 = handle_wireless_state_post_with_sysroot(
+        "radios",
+        &make_req(
+            r#"{"action":"save_band","name":"radio0","device":"radio0","band":"2g","disabled":false,"enabled":true,"channel":"6","htmode":"EHT40","txpower":"auto","country":"CN"}"#,
+        ),
+        Some(&sr),
+        &tx_dir,
+        &board_wifi7,
+        "sb-eht40",
+    );
+    assert_eq!(r_eht40.status, 200, "{}", resp_body(&r_eht40));
+    confirm_tx(&r_eht40);
+    let uci1 = parse_uci_file(&sr.join("etc/config/wireless"));
+    let r0 = uci1.iter().find(|s| s.name == "radio0").unwrap();
+    assert_eq!(r0.opt("htmode"), Some("EHT40"));
+    assert_eq!(r0.opt("noscan"), Some("1"));
+    let ap0 = uci1.iter().find(|s| s.name == "default_radio0").unwrap();
+    assert_eq!(ap0.opt("ssid"), Some("Home2G"));
+    assert_eq!(ap0.opt("gcmp256"), Some("1"), "untouched AP must stay unchanged without ssid_patch");
+
+    // 2. save_band switching EHT40 -> EHT20 deletes noscan cleanly.
+    let r_eht20 = handle_wireless_state_post_with_sysroot(
+        "radios",
+        &make_req(
+            r#"{"action":"save_band","name":"radio0","band":"2g","channel":"6","htmode":"EHT20"}"#,
+        ),
+        Some(&sr),
+        &tx_dir,
+        &board_wifi7,
+        "sb-eht20",
+    );
+    assert_eq!(r_eht20.status, 200, "{}", resp_body(&r_eht20));
+    confirm_tx(&r_eht20);
+    let uci2 = parse_uci_file(&sr.join("etc/config/wireless"));
+    let r0_2 = uci2.iter().find(|s| s.name == "radio0").unwrap();
+    assert_eq!(r0_2.opt("htmode"), Some("EHT20"));
+    assert_eq!(r0_2.opt("noscan"), None, "20MHz must delete noscan");
+
+    // 5G radio EHT40/EHT80 must NEVER set noscan.
+    let r_5g = handle_wireless_state_post_with_sysroot(
+        "radios",
+        &make_req(
+            r#"{"action":"save_band","name":"radio1","band":"5g","channel":"36","htmode":"EHT40"}"#,
+        ),
+        Some(&sr),
+        &tx_dir,
+        &board_wifi7,
+        "sb-5g-40",
+    );
+    assert_eq!(r_5g.status, 200, "{}", resp_body(&r_5g));
+    confirm_tx(&r_5g);
+    let uci_5g = parse_uci_file(&sr.join("etc/config/wireless"));
+    assert_eq!(
+        uci_5g.iter().find(|s| s.name == "radio1").unwrap().opt("noscan"),
+        None,
+        "5G radio must not get 2.4G noscan"
+    );
+
+    // 3. save_band with BOTH htmode='EHT40' AND ssid_patch (action='save', even with ssid_patch placed
+    //    FIRST in JSON and distinct disabled flags!): atomically updates radio0 + default_radio0 in ONE tx,
+    //    clears stale gcmp256/sae_ext_key, sets ieee80211w='2', and rollback restores both!
+    let before_save_raw = fs::read_to_string(sr.join("etc/config/wireless")).unwrap();
+    let r_both_save = handle_wireless_state_post_with_sysroot(
+        "radios",
+        &make_req(
+            r#"{"ssid_patch":{"action":"save","uci_section":"default_radio0","device":"radio0","ssid":"Home2G-Fast","encryption":"sae","key":"NewPass2G99","hidden":true,"disabled":true},"action":"save_band","name":"radio0","band":"2g","channel":"11","htmode":"EHT40","disabled":false}"#,
+        ),
+        Some(&sr),
+        &tx_dir,
+        &board_wifi7,
+        "sb-both-save",
+    );
+    assert_eq!(r_both_save.status, 200, "{}", resp_body(&r_both_save));
+    let both_body = resp_body(&r_both_save);
+    let both_tx = crate::http::extract_json_string(&both_body, "tx_id").unwrap();
+    let uci3 = parse_uci_file(&sr.join("etc/config/wireless"));
+    let r0_3 = uci3.iter().find(|s| s.name == "radio0").unwrap();
+    assert_eq!(r0_3.opt("channel"), Some("11"));
+    assert_eq!(r0_3.opt("htmode"), Some("EHT40"));
+    assert_eq!(r0_3.opt("noscan"), Some("1"));
+    assert_eq!(r0_3.opt("disabled"), Some("0"), "radio0 disabled must NOT collide with ssid_patch.disabled");
+    let ap0_3 = uci3.iter().find(|s| s.name == "default_radio0").unwrap();
+    assert_eq!(ap0_3.opt("ssid"), Some("Home2G-Fast"));
+    assert_eq!(ap0_3.opt("encryption"), Some("sae"));
+    assert_eq!(ap0_3.opt("ieee80211w"), Some("2"));
+    assert_eq!(ap0_3.opt("key"), Some("NewPass2G99"));
+    assert_eq!(ap0_3.opt("hidden"), Some("1"));
+    assert_eq!(ap0_3.opt("disabled"), Some("1"));
+    assert_eq!(ap0_3.opt("gcmp256"), None);
+    assert_eq!(ap0_3.opt("sae_ext_key"), None);
+
+    // Single atomic rollback restores BOTH radio0 AND default_radio0 byte-for-byte!
+    crate::infra::tx::rollback_tx(Some(&sr), Some(&both_tx), None).unwrap();
+    assert_eq!(fs::read_to_string(sr.join("etc/config/wireless")).unwrap(), before_save_raw);
+
+    // 4. save_band with htmode='HT40+' + ssid_patch (action='create') creates AP & sets noscan='1' in ONE tx.
+    let r_both_create = handle_wireless_state_post_with_sysroot(
+        "radios",
+        &make_req(
+            r#"{"action":"save_band","name":"radio0","band":"2g","channel":"1","htmode":"HT40+","ssid_patch":{"action":"create","name":"iot_2g","ssid":"IoT-40MHz","encryption":"sae-mixed","key":"IoTPass12345","isolate":true,"network":"lan"}}"#,
+        ),
+        Some(&sr),
+        &tx_dir,
+        &board_wifi7,
+        "sb-both-create",
+    );
+    assert_eq!(r_both_create.status, 200, "{}", resp_body(&r_both_create));
+    confirm_tx(&r_both_create);
+    let uci4 = parse_uci_file(&sr.join("etc/config/wireless"));
+    let r0_4 = uci4.iter().find(|s| s.name == "radio0").unwrap();
+    assert_eq!(r0_4.opt("htmode"), Some("HT40+"));
+    assert_eq!(r0_4.opt("noscan"), Some("1"));
+    let iot = uci4.iter().find(|s| s.name == "iot_2g").unwrap();
+    assert_eq!(iot.opt("device"), Some("radio0"));
+    assert_eq!(iot.opt("mode"), Some("ap"));
+    assert_eq!(iot.opt("ssid"), Some("IoT-40MHz"));
+    assert_eq!(iot.opt("encryption"), Some("sae-mixed"));
+    assert_eq!(iot.opt("ieee80211w"), Some("1"));
+    assert_eq!(iot.opt("key"), Some("IoTPass12345"));
+    assert_eq!(iot.opt("isolate"), Some("1"));
+    assert_eq!(iot.opt("gcmp256"), None);
+    assert_eq!(iot.opt("sae_ext_key"), None);
+
+    // 5. Reject PROTECTED_MLO_IFACE (409) & empty password on open AP (400) with ZERO disk mutations!
+    let snap_before_rej = fs::read_to_string(sr.join("etc/config/wireless")).unwrap();
+    for (tag, bad_patch, want_status, want_code) in [
+        (
+            "sb-rej-mld-name",
+            r#"{"action":"save","name":"zte_wifi7_mlo","ssid":"HackMLO"}"#,
+            409,
+            "PROTECTED_MLO_IFACE",
+        ),
+        (
+            "sb-rej-mld-flag",
+            r#"{"action":"save","name":"default_radio0","mlo":true,"encryption":"sae","key":"ValidPass99"}"#,
+            409,
+            "PROTECTED_MLO_IFACE",
+        ),
+        (
+            "sb-rej-multi-dev",
+            r#"{"action":"save","name":"default_radio0","device":"radio0,radio1","ssid":"Multi"}"#,
+            409,
+            "PROTECTED_MLO_IFACE",
+        ),
+        (
+            "sb-rej-empty-pw",
+            r#"{"action":"save","name":"open_radio0","encryption":"sae-mixed","key":""}"#,
+            400,
+            "VALIDATION_ERROR",
+        ),
+        (
+            "sb-rej-short-pw",
+            r#"{"action":"save","name":"default_radio0","encryption":"sae-mixed","key":"1234"}"#,
+            400,
+            "VALIDATION_ERROR",
+        ),
+        (
+            "sb-rej-long-ssid",
+            r#"{"action":"save","name":"default_radio0","ssid":"123456789012345678901234567890123"}"#,
+            400,
+            "VALIDATION_ERROR",
+        ),
+    ] {
+        let resp = handle_wireless_state_post_with_sysroot(
+            "radios",
+            &make_req(&format!(
+                r#"{{"action":"save_band","name":"radio0","band":"2g","channel":"6","htmode":"EHT20","ssid_patch":{bad_patch}}}"#
+            )),
+            Some(&sr),
+            &tx_dir,
+            &board_wifi7,
+            tag,
+        );
+        assert_eq!(resp.status, want_status, "{tag}: {}", resp_body(&resp));
+        assert!(resp_body(&resp).contains(want_code), "{tag}: {}", resp_body(&resp));
+        assert_eq!(
+            fs::read_to_string(sr.join("etc/config/wireless")).unwrap(),
+            snap_before_rej,
+            "{tag}: rejected save_band must perform 0 disk writes"
+        );
+    }
+
+    // 6. [P1-2] Malformed JSON with ssid_patch, save_band without radio target, and nonexistent
+    //    ssid_patch.device are ALL rejected with 400 and ZERO disk writes (never cross-contaminating radio0).
+    for (tag, raw_body, want_code) in [
+        (
+            "sb-malformed-json",
+            r#"{"action":"save_band","name":"radio0","channel":"6","htmode":"EHT40","ssid_patch":{"name":"default_radio0","disabled":true,}}"#,
+            "VALIDATION_ERROR",
+        ),
+        (
+            "sb-missing-radio",
+            r#"{"action":"save_band","htmode":"EHT40"}"#,
+            "VALIDATION_ERROR",
+        ),
+        (
+            "sb-bad-ssid-dev",
+            r#"{"action":"save_band","name":"radio0","channel":"6","htmode":"EHT20","ssid_patch":{"action":"save","name":"default_radio0","device":"radio9","ssid":"BadDev"}}"#,
+            "INVALID_RADIO",
+        ),
+    ] {
+        let resp = handle_wireless_state_post_with_sysroot(
+            "radios",
+            &make_req(raw_body),
+            Some(&sr),
+            &tx_dir,
+            &board_wifi7,
+            tag,
+        );
+        assert_eq!(resp.status, 400, "{tag}: {}", resp_body(&resp));
+        assert!(resp_body(&resp).contains(want_code), "{tag}: {}", resp_body(&resp));
+        assert_eq!(
+            fs::read_to_string(sr.join("etc/config/wireless")).unwrap(),
+            snap_before_rej,
+            "{tag}: rejected payload must perform 0 disk writes"
+        );
+    }
+
+    // 7. [P1-1] 802.11r AP encryption transitions via BOTH save_band(ssid_patch) AND POST /api/wireless/ssids:
+    //    - psk2 <-> sae-mixed syncs ft_psk_generate_local ('1' for psk*, '0' for sae*)
+    //    - switching to owe or none deletes key, ieee80211r, and ALL FT-only options (incl. r0kh/r1kh lists).
+    let ft_wireless = "\
+config wifi-device 'radio0'
+\toption type 'mac80211'
+\toption band '2g'
+\toption country 'CN'
+\toption channel '6'
+\toption htmode 'EHT20'
+\toption disabled '0'
+
+config wifi-iface 'default_radio0'
+\toption device 'radio0'
+\toption mode 'ap'
+\toption network 'lan'
+\toption ssid 'Roam2G'
+\toption encryption 'sae-mixed'
+\toption key 'RoamPass1234'
+\toption ieee80211r '1'
+\toption mobility_domain '5a4d'
+\toption ft_over_ds '0'
+\toption ft_psk_generate_local '0'
+\tlist r0kh 'ff:ff:ff:ff:ff:ff,*,00112233445566778899aabbccddeeff'
+\tlist r1kh '00:00:00:00:00:00,00:00:00:00:00:00,00112233445566778899aabbccddeeff'
+\toption nasid 'ferro1'
+\toption pmk_r1_push '1'
+\toption disabled '0'
+
+config wifi-iface 'guest_11r'
+\toption device 'radio0'
+\toption mode 'ap'
+\toption network 'guest'
+\toption ssid 'GuestRoam'
+\toption encryption 'psk2'
+\toption key 'GuestPass1234'
+\toption ieee80211r '1'
+\toption mobility_domain '5a4d'
+\toption ft_over_ds '0'
+\toption ft_psk_generate_local '1'
+\toption isolate '1'
+\toption disabled '0'
+";
+    fs::write(sr.join("etc/config/wireless"), ft_wireless).unwrap();
+
+    // 7a. save_band(ssid_patch): sae-mixed -> psk2 syncs ft_psk_generate_local='1'
+    let r_to_psk = handle_wireless_state_post_with_sysroot(
+        "radios",
+        &make_req(
+            r#"{"action":"save_band","name":"radio0","channel":"6","htmode":"EHT20","ssid_patch":{"action":"save","name":"default_radio0","encryption":"psk2"}}"#,
+        ),
+        Some(&sr),
+        &tx_dir,
+        &board_wifi7,
+        "ft-sae-to-psk",
+    );
+    assert_eq!(r_to_psk.status, 200, "{}", resp_body(&r_to_psk));
+    confirm_tx(&r_to_psk);
+    let u_psk = parse_uci_file(&sr.join("etc/config/wireless"));
+    let ap_psk = u_psk.iter().find(|s| s.name == "default_radio0").unwrap();
+    assert_eq!(ap_psk.opt("encryption"), Some("psk2"));
+    assert_eq!(ap_psk.opt("ieee80211r"), Some("1"));
+    assert_eq!(ap_psk.opt("ft_psk_generate_local"), Some("1"));
+
+    // 7b. POST /api/wireless/ssids: psk2 -> sae-mixed syncs ft_psk_generate_local='0'
+    let r_to_sae = handle_wireless_state_post_with_sysroot(
+        "ssids",
+        &make_req(r#"{"action":"save","name":"guest_11r","encryption":"sae-mixed"}"#),
+        Some(&sr),
+        &tx_dir,
+        &board_wifi7,
+        "ft-psk-to-sae",
+    );
+    assert_eq!(r_to_sae.status, 200, "{}", resp_body(&r_to_sae));
+    let u_sae = parse_uci_file(&sr.join("etc/config/wireless"));
+    let g_sae = u_sae.iter().find(|s| s.name == "guest_11r").unwrap();
+    assert_eq!(g_sae.opt("encryption"), Some("sae-mixed"));
+    assert_eq!(g_sae.opt("ieee80211r"), Some("1"));
+    assert_eq!(g_sae.opt("ft_psk_generate_local"), Some("0"));
+
+    // 7c. save_band(ssid_patch): switch default_radio0 -> owe clears key, ieee80211r, and ALL FT options!
+    let r_to_owe = handle_wireless_state_post_with_sysroot(
+        "radios",
+        &make_req(
+            r#"{"action":"save_band","name":"radio0","channel":"6","htmode":"EHT20","ssid_patch":{"action":"save","name":"default_radio0","encryption":"owe"}}"#,
+        ),
+        Some(&sr),
+        &tx_dir,
+        &board_wifi7,
+        "ft-to-owe",
+    );
+    assert_eq!(r_to_owe.status, 200, "{}", resp_body(&r_to_owe));
+    confirm_tx(&r_to_owe);
+    let u_owe = parse_uci_file(&sr.join("etc/config/wireless"));
+    let ap_owe = u_owe.iter().find(|s| s.name == "default_radio0").unwrap();
+    assert_eq!(ap_owe.opt("encryption"), Some("owe"));
+    assert_eq!(ap_owe.opt("ieee80211w"), Some("2"));
+    assert_eq!(ap_owe.opt("key"), None);
+    for ft in [
+        "ieee80211r",
+        "mobility_domain",
+        "ft_over_ds",
+        "ft_psk_generate_local",
+        "nasid",
+        "pmk_r1_push",
+    ] {
+        assert_eq!(ap_owe.opt(ft), None, "owe must clear {ft}");
+    }
+    assert!(!ap_owe.lists.contains_key("r0kh") && !ap_owe.lists.contains_key("r1kh"));
+
+    // 7d. POST /api/wireless/ssids: switch guest_11r -> none clears key, ieee80211r, and FT options!
+    let r_to_none = handle_wireless_state_post_with_sysroot(
+        "ssids",
+        &make_req(r#"{"action":"save","name":"guest_11r","encryption":"none"}"#),
+        Some(&sr),
+        &tx_dir,
+        &board_wifi7,
+        "ft-to-none",
+    );
+    assert_eq!(r_to_none.status, 200, "{}", resp_body(&r_to_none));
+    let u_none = parse_uci_file(&sr.join("etc/config/wireless"));
+    let g_none = u_none.iter().find(|s| s.name == "guest_11r").unwrap();
+    assert_eq!(g_none.opt("encryption"), Some("none"));
+    assert_eq!(g_none.opt("key"), None);
+    assert_eq!(g_none.opt("ieee80211r"), None);
+    assert_eq!(g_none.opt("mobility_domain"), None);
+    assert_eq!(g_none.opt("ft_psk_generate_local"), None);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn save_mlo_unified_clears_stale_radio_disabled_when_enabling_mlo() {
+    let dir = temp_dir("mlo-self-heal-radio-disabled");
+    let sr = dir.join("sr");
+    let tx_dir = dir.join("tx");
+    fs::create_dir_all(sr.join("etc/config")).unwrap();
+    fs::create_dir_all(&tx_dir).unwrap();
+    fs::write(
+        sr.join("etc/config/wireless"),
+        "config wifi-device 'radio0'\n\
+         \toption type 'mac80211'\n\
+         \toption band '2g'\n\
+         \toption channel '6'\n\
+         \toption htmode 'EHT20'\n\
+         \toption country 'CN'\n\
+         \toption disabled '1'\n\n\
+         config wifi-device 'radio1'\n\
+         \toption type 'mac80211'\n\
+         \toption band '5g'\n\
+         \toption channel '44'\n\
+         \toption htmode 'EHT160'\n\
+         \toption country 'CN'\n\
+         \toption disabled '1'\n\n\
+         config wifi-iface 'zte_wifi7_mlo'\n\
+         \toption zte_owner 'zte-wifi7-v2'\n\
+         \toption ifname 'zte-mld0'\n\
+         \tlist device 'radio0'\n\
+         \tlist device 'radio1'\n\
+         \toption mode 'ap'\n\
+         \toption network 'lan'\n\
+         \toption mlo '1'\n\
+         \toption ssid 'FerroOS'\n\
+         \toption encryption 'sae-mixed'\n\
+         \toption key 'TestPass1234'\n\
+         \toption disabled '0'\n",
+    )
+    .unwrap();
+
+    let board = BoardCapabilities::g100s_17n3();
+    let r = handle_wireless_state_post_with_sysroot(
+        "radios",
+        &make_req(r#"{"action":"save_mlo_unified","ssid":"FerroOS","encryption":"sae-mixed","disabled":false}"#),
+        Some(&sr),
+        &tx_dir,
+        &board,
+        "mlo-heal-1",
+    );
+    assert_eq!(r.status, 200, "{}", resp_body(&r));
+    let u = parse_uci_file(&sr.join("etc/config/wireless"));
+    let r0 = u.iter().find(|s| s.name == "radio0").unwrap();
+    let r1 = u.iter().find(|s| s.name == "radio1").unwrap();
+    let mld = u.iter().find(|s| s.name == "zte_wifi7_mlo").unwrap();
+    assert_eq!(r0.opt("disabled"), None, "stale radio0.disabled='1' must be cleared");
+    assert_eq!(r1.opt("disabled"), None, "stale radio1.disabled='1' must be cleared");
+    assert_eq!(mld.opt("disabled"), Some("0"));
 
     let _ = fs::remove_dir_all(&dir);
 }

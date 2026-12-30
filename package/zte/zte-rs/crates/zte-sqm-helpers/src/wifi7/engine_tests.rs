@@ -144,13 +144,13 @@ fn parse_pair(extra_2g: &str, extra_5g: &str) -> (UciOrderedSection, UciOrderedS
 
 #[test]
 fn test_resolve_lowlat_copy_opts_defaults_and_user_overrides() {
-    // 1. Both unset -> defaults dtim_period='2', uapsd='1'
+    // 1. Both unset -> defaults dtim_period='1', uapsd='0' (FerroOS 3.3.1 low-latency MLO)
     let (src, low) = parse_pair("", "");
     assert_eq!(
         resolve_lowlat_copy_opts(&src, &low),
         vec![
-            ("dtim_period".to_string(), "2".to_string()),
-            ("uapsd".to_string(), "1".to_string()),
+            ("dtim_period".to_string(), "1".to_string()),
+            ("uapsd".to_string(), "0".to_string()),
         ]
     );
 
@@ -208,7 +208,7 @@ fn test_resolve_lowlat_copy_opts_defaults_and_user_overrides() {
     assert_eq!(
         resolve_lowlat_copy_opts(&src, &low),
         vec![
-            ("dtim_period".to_string(), "2".to_string()),
+            ("dtim_period".to_string(), "1".to_string()),
             ("uapsd".to_string(), "0".to_string()),
         ]
     );
@@ -219,7 +219,7 @@ fn test_resolve_lowlat_copy_opts_defaults_and_user_overrides() {
         resolve_lowlat_copy_opts(&src, &low),
         vec![
             ("dtim_period".to_string(), "1".to_string()),
-            ("uapsd".to_string(), "1".to_string()),
+            ("uapsd".to_string(), "0".to_string()),
         ]
     );
 
@@ -227,7 +227,7 @@ fn test_resolve_lowlat_copy_opts_defaults_and_user_overrides() {
     assert_eq!(
         resolve_lowlat_copy_opts(&src, &low),
         vec![
-            ("dtim_period".to_string(), "2".to_string()),
+            ("dtim_period".to_string(), "1".to_string()),
             ("uapsd".to_string(), "0".to_string()),
         ]
     );
@@ -240,7 +240,7 @@ fn test_resolve_lowlat_copy_opts_defaults_and_user_overrides() {
     assert_eq!(
         resolve_lowlat_copy_opts(&src, &low),
         vec![
-            ("dtim_period".to_string(), "2".to_string()),
+            ("dtim_period".to_string(), "1".to_string()),
             ("uapsd_advertisement_enabled".to_string(), "1".to_string()),
         ]
     );
@@ -255,8 +255,8 @@ fn test_resolve_lowlat_copy_opts_defaults_and_user_overrides() {
         assert_eq!(
             resolve_lowlat_copy_opts(&src, &low),
             vec![
-                ("dtim_period".to_string(), "2".to_string()),
-                ("uapsd".to_string(), "1".to_string()),
+                ("dtim_period".to_string(), "1".to_string()),
+                ("uapsd".to_string(), "0".to_string()),
             ]
         );
     }
@@ -940,8 +940,8 @@ fn test_mlo_merge_allows_5g_dtim1_uapsd0_and_preserves_custom_values() {
         UciDoc::parse_strict(std::str::from_utf8(&ctx.candidate_bytes).expect("utf8"))
             .expect("valid candidate uci");
     let mlo = cand_doc.section_by_name(SECTION).expect("mlo section");
-    assert_eq!(mlo.get_option("dtim_period"), Some("2"));
-    assert_eq!(mlo.get_option("uapsd"), Some("1"));
+    assert_eq!(mlo.get_option("dtim_period"), Some("1"));
+    assert_eq!(mlo.get_option("uapsd"), Some("0"));
     let _ = fs::remove_dir_all(&backup);
 
     // Case C: User custom dtim_period='3' and uapsd='1' respected on zte_wifi7_mlo

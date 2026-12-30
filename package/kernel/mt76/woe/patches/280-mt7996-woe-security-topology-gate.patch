@@ -1,0 +1,245 @@
+Subject: [PATCH] mt7996: woe security and topology admission gate
+
+Track MT_WCID_FLAG_SW_CRYPTO on STA and VIF links during mt7996_set_key
+(excluding management BIP keys), and withdraw any active woe_vport after
+releasing dev->mt76.mutex on SW_CRYPTO fallback, 4-addr enable, or decap
+offload disable.
+
+diff --git a/mt76.h b/mt76.h
+index 08f6b1a..7079f11 100644
+--- a/mt76.h
++++ b/mt76.h
+@@ -387,6 +387,7 @@ enum mt76_wcid_flags {
+ 	MT_WCID_FLAG_HDR_TRANS,
+ 	MT_WCID_FLAG_TDLS_PEER,
+ 	MT_WCID_FLAG_TX_HOLD,
++	MT_WCID_FLAG_SW_CRYPTO,
+ };
+ 
+ #define MT76_N_WCIDS 1088
+diff --git a/mt7996/main.c b/mt7996/main.c
+index 37d490d..b91c25d 100644
+--- a/mt7996/main.c
++++ b/mt7996/main.c
+@@ -1287,6 +1287,38 @@ static void mt7996_cancel_mlo_retry(struct mt7996_sta *msta)
+ 	WRITE_ONCE(msta->deflink.woe_retry, false);
+ }
+ 
++static void
++mt7996_mark_sw_crypto_locked(struct mt7996_dev *dev,
++			     struct ieee80211_vif *vif,
++			     struct ieee80211_sta *sta,
++			     unsigned long links)
++{
++	unsigned int link_id;
++
++	if (sta) {
++		struct mt7996_sta *msta = (struct mt7996_sta *)sta->drv_priv;
++
++		set_bit(MT_WCID_FLAG_SW_CRYPTO, &msta->wcid_flags);
++		for_each_set_bit(link_id, &links, IEEE80211_MLD_MAX_NUM_LINKS) {
++			struct mt7996_sta_link *slink =
++				mt7996_sta_link_protected(dev, msta, link_id);
++
++			if (slink)
++				set_bit(MT_WCID_FLAG_SW_CRYPTO,
++					&slink->wcid.flags);
++		}
++	} else {
++		for_each_set_bit(link_id, &links, IEEE80211_MLD_MAX_NUM_LINKS) {
++			struct mt7996_vif_link *link =
++				mt7996_vif_link(dev, vif, link_id);
++
++			if (link)
++				set_bit(MT_WCID_FLAG_SW_CRYPTO,
++					&link->msta_link.wcid.flags);
++		}
++	}
++}
++
+ static int mt7996_set_key(struct ieee80211_hw *hw, enum set_key_cmd cmd,
+ 			  struct ieee80211_vif *vif, struct ieee80211_sta *sta,
+ 			  struct ieee80211_key_conf *key)
+@@ -1295,6 +1327,7 @@ static int mt7996_set_key(struct ieee80211_hw *hw, enum set_key_cmd cmd,
+ 	struct mt7996_sta *rekey = NULL, *mlo_rekey = NULL;
+ 	unsigned int link_id;
+ 	unsigned long links;
++	bool is_mgmt_key = false;
+ 	int err = 0;
+ 
+ 	/* A changed or withdrawn pairwise key invalidates a WOE mapping.
+@@ -1331,6 +1364,15 @@ static int mt7996_set_key(struct ieee80211_hw *hw, enum set_key_cmd cmd,
+ 		}
+ 	}
+ 
++	if (key->link_id >= 0)
++		links = BIT(key->link_id);
++	else if (sta && sta->valid_links)
++		links = sta->valid_links;
++	else if (vif->valid_links)
++		links = vif->valid_links;
++	else
++		links = BIT(0);
++
+ 	/* The hardware does not support per-STA RX GTK, fallback
+ 	 * to software mode for these.
+ 	 */
+@@ -1338,8 +1380,22 @@ static int mt7996_set_key(struct ieee80211_hw *hw, enum set_key_cmd cmd,
+ 	     vif->type == NL80211_IFTYPE_MESH_POINT) &&
+ 	    (key->cipher == WLAN_CIPHER_SUITE_TKIP ||
+ 	     key->cipher == WLAN_CIPHER_SUITE_CCMP) &&
+-	    !(key->flags & IEEE80211_KEY_FLAG_PAIRWISE))
++	    !(key->flags & IEEE80211_KEY_FLAG_PAIRWISE)) {
++		if (cmd == SET_KEY) {
++			mutex_lock(&dev->mt76.mutex);
++			mt7996_mark_sw_crypto_locked(dev, vif, sta, links);
++			mutex_unlock(&dev->mt76.mutex);
++			if (sta) {
++				struct mt7996_sta *msta =
++					(struct mt7996_sta *)sta->drv_priv;
++
++				if (READ_ONCE(msta->deflink.woe_vport))
++					mt7996_zte_woe_sta_update(dev, vif, sta,
++								  false);
++			}
++		}
+ 		return -EOPNOTSUPP;
++	}
+ 
+ 	/* fall back to sw encryption for unsupported ciphers */
+ 	switch (key->cipher) {
+@@ -1354,12 +1410,26 @@ static int mt7996_set_key(struct ieee80211_hw *hw, enum set_key_cmd cmd,
+ 	case WLAN_CIPHER_SUITE_BIP_CMAC_256:
+ 	case WLAN_CIPHER_SUITE_BIP_GMAC_128:
+ 	case WLAN_CIPHER_SUITE_BIP_GMAC_256:
++		is_mgmt_key = true;
+ 		if (key->keyidx == 6 || key->keyidx == 7)
+ 			break;
+-		fallthrough;
++		return -EOPNOTSUPP;
+ 	case WLAN_CIPHER_SUITE_WEP40:
+ 	case WLAN_CIPHER_SUITE_WEP104:
+ 	default:
++		if (cmd == SET_KEY) {
++			mutex_lock(&dev->mt76.mutex);
++			mt7996_mark_sw_crypto_locked(dev, vif, sta, links);
++			mutex_unlock(&dev->mt76.mutex);
++			if (sta) {
++				struct mt7996_sta *msta =
++					(struct mt7996_sta *)sta->drv_priv;
++
++				if (READ_ONCE(msta->deflink.woe_vport))
++					mt7996_zte_woe_sta_update(dev, vif, sta,
++								  false);
++			}
++		}
+ 		return -EOPNOTSUPP;
+ 	}
+ 
+@@ -1370,9 +1440,9 @@ static int mt7996_set_key(struct ieee80211_hw *hw, enum set_key_cmd cmd,
+ 	 */
+ 	if (sta && sta->mlo && (key->flags & IEEE80211_KEY_FLAG_PAIRWISE)) {
+ 		struct mt7996_sta *msta = (void *)sta->drv_priv;
++		unsigned long clear_links = sta->valid_links;
+ 
+-		links = sta->valid_links;
+-		for_each_set_bit(link_id, &links, IEEE80211_MLD_MAX_NUM_LINKS) {
++		for_each_set_bit(link_id, &clear_links, IEEE80211_MLD_MAX_NUM_LINKS) {
+ 			struct mt7996_sta_link *ls;
+ 
+ 			ls = mt7996_sta_link_protected(dev, msta, link_id);
+@@ -1381,15 +1451,6 @@ static int mt7996_set_key(struct ieee80211_hw *hw, enum set_key_cmd cmd,
+ 		}
+ 	}
+ 
+-	if (key->link_id >= 0)
+-		links = BIT(key->link_id);
+-	else if (sta && sta->valid_links)
+-		links = sta->valid_links;
+-	else if (vif->valid_links)
+-		links = vif->valid_links;
+-	else
+-		links = BIT(0);
+-
+ 	/* the links of a station share one RX PN state, seeded before the
+ 	 * key reaches any of them
+ 	 */
+@@ -1407,11 +1468,55 @@ static int mt7996_set_key(struct ieee80211_hw *hw, enum set_key_cmd cmd,
+ 			mt76_wcid_key_setup(&dev->mt76, &link->msta_link.wcid, key);
+ 
+ 		err = mt7996_set_hw_key(hw, cmd, vif, sta, link_id, key);
+-		if (err)
++		if (err) {
++			if (cmd == SET_KEY && !is_mgmt_key &&
++			    err == -EOPNOTSUPP) {
++				if (sta) {
++					struct mt7996_sta *msta =
++						(struct mt7996_sta *)sta->drv_priv;
++					struct mt7996_sta_link *slink =
++						mt7996_sta_link_protected(dev, msta,
++									  link_id);
++
++					set_bit(MT_WCID_FLAG_SW_CRYPTO,
++						&msta->wcid_flags);
++					if (slink)
++						set_bit(MT_WCID_FLAG_SW_CRYPTO,
++							&slink->wcid.flags);
++				} else if (link) {
++					set_bit(MT_WCID_FLAG_SW_CRYPTO,
++						&link->msta_link.wcid.flags);
++				}
++			}
+ 			break;
++		} else if (cmd == SET_KEY && !is_mgmt_key && link) {
++			if (sta) {
++				struct mt7996_sta *msta =
++					(struct mt7996_sta *)sta->drv_priv;
++				struct mt7996_sta_link *slink =
++					mt7996_sta_link_protected(dev, msta,
++								  link_id);
++
++				clear_bit(MT_WCID_FLAG_SW_CRYPTO,
++					  &msta->wcid_flags);
++				if (slink)
++					clear_bit(MT_WCID_FLAG_SW_CRYPTO,
++						  &slink->wcid.flags);
++			} else if (link) {
++				clear_bit(MT_WCID_FLAG_SW_CRYPTO,
++					  &link->msta_link.wcid.flags);
++			}
++		}
+ 	}
+ 	mutex_unlock(&dev->mt76.mutex);
+ 
++	if (err == -EOPNOTSUPP && cmd == SET_KEY && !is_mgmt_key && sta) {
++		struct mt7996_sta *msta = (struct mt7996_sta *)sta->drv_priv;
++
++		if (READ_ONCE(msta->deflink.woe_vport))
++			mt7996_zte_woe_sta_update(dev, vif, sta, false);
++	}
++
+ 	/* PTK0 replacement is DISABLE_KEY followed by SET_KEY while the
+ 	 * station remains authorized. A failed withdrawal retains its vport.
+ 	 */
+@@ -4446,6 +4551,10 @@ static void mt7996_sta_set_4addr(struct ieee80211_hw *hw,
+ 	}
+ 
+ 	mutex_unlock(&dev->mt76.mutex);
++
++	if (enabled && mt76_zte_woe_active(&dev->mt76) &&
++	    READ_ONCE(msta->deflink.woe_vport))
++		mt7996_zte_woe_sta_update(dev, vif, sta, false);
+ }
+ 
+ static u16 mt7996_sta_scs_update(struct mt7996_dev *dev,
+@@ -4592,6 +4701,10 @@ static void mt7996_sta_set_decap_offload(struct ieee80211_hw *hw,
+ 	}
+ 
+ 	mutex_unlock(&dev->mt76.mutex);
++
++	if (!enabled && mt76_zte_woe_active(&dev->mt76) &&
++	    READ_ONCE(msta->deflink.woe_vport))
++		mt7996_zte_woe_sta_update(dev, vif, sta, false);
+ }
+ 
+ static const char mt7996_gstrings_stats[][ETH_GSTRING_LEN] = {

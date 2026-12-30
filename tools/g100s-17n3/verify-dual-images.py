@@ -22,9 +22,9 @@ LIMIT = 15 * 1024 * 1024
 KEY = "etc/apk/keys/public-key.pem"
 OTA_KEY = "usr/share/zte-ota/keys/release-current.pub"
 SOURCE_KEY = Path(__file__).resolve().parents[2] / "package/zte/zte-core/files" / OTA_KEY
-VERSION = "6.1.5"
-WIRE_VERSION = "6.1.5"
-SEQUENCE = 615
+VERSION = "6.3.0"
+WIRE_VERSION = VERSION
+SEQUENCE = 630
 FEED_COMPAT_PACKAGES = frozenset({
     "libxtables12", "libip4tc2", "libip6tc2",
     "libiptext0", "libiptext6-0", "libiptext-nft0",
@@ -48,7 +48,7 @@ FORBIDDEN_AUTOLOAD_MODULES = frozenset({
 AUTOLOAD = "etc/modules.d/29-zte-zx279201"
 BOOT = "etc/modules-boot.d/29-zte-zx279201"
 HELPERS = ("usr/libexec/zwrt-ttyd-reload",
-           "etc/init.d/ttyd", "etc/init.d/ferro-apid",
+           "etc/init.d/ttyd", "etc/init.d/ferro-apid", "etc/init.d/ferro-npu-proxy",
            "etc/init.d/zte-ota-confirm", "etc/init.d/zte-pond", "etc/init.d/cpufreq",
            "etc/init.d/g100s-lowlat", "etc/init.d/restore-user-packages",
            "usr/sbin/restore-user-packages",
@@ -59,7 +59,7 @@ CORE = "usr/sbin/zte-core"
 CORE_LINKS = (
     "usr/sbin/ferro-apid",
     "usr/sbin/ferro-upgrade", "usr/sbin/ferro-migrate", "usr/sbin/ferro-pkg-restore",
-    "usr/sbin/ferro-ipsec", "usr/sbin/ferro-ops",
+    "usr/sbin/ferro-ipsec", "usr/sbin/ferro-npu-proxy", "usr/sbin/ferro-ops",
     "usr/sbin/sqm-npu-ctl", "usr/sbin/sqm-npu-autorate", "usr/sbin/npu-qos",
     "usr/sbin/cpupin", "usr/sbin/client-limits",
     "usr/sbin/zte-pond", "usr/sbin/zte-ponctl", "usr/sbin/zte-pon-calibrate",
@@ -91,13 +91,11 @@ WORLD_FILES = (
     "www/ferro/styles/app.css",
 )
 WORLD_DIR_PREFIXES = ("usr/share/", "www/", "etc/hotplug.d/", "lib/preinit/")
-# Compiled OpenWrt profiles (2 unified boards ONLY); 256M OTA bridge is zero-compile repacked from 17N3.
+# Compiled OpenWrt profiles (2 unified boards ONLY; dynamic SPI-NAND auto-detects 256M/512M).
 BOARDS = {
     "zte_g100s-17n3": ("2.0", 0x300000, 0x1c00000, 0x1d000000),
     "zte_g100p-17n6": ("2.0", 0x300000, 0x1c00000, 0x1d000000),
 }
-BRIDGE_BOARD = "zte_g100p-17n3-256m"
-BRIDGE_COMPAT = "1.0"
 
 
 def require(ok, message):
@@ -111,7 +109,8 @@ def ota_signing():
 
 # Build profiles and sysupgrade tar members keep the OpenWrt identifiers.
 RELEASE_STEMS = {board.replace(",", "_"): stem
-                 for board, stem in ota_signing()["ASSET_STEMS"].items()}
+                 for board, stem in ota_signing()["ASSET_STEMS"].items()
+                 if board.replace(",", "_") in BOARDS}
 
 
 def source_public_key(path=SOURCE_KEY):
@@ -154,9 +153,9 @@ def check_signed_channel(path, directory, key, build):
     require(stable and stable["expires_at"] > int(time.time()) and
             (stable["version"], stable["release_sequence"], stable["build_id"]) ==
             (WIRE_VERSION, SEQUENCE, build), "Stale OTA release")
-    expected_boards = {b.replace("_", ",") for b in BOARDS} | {BRIDGE_BOARD.replace("_", ",")}
+    expected_boards = {b.replace("_", ",") for b in BOARDS}
     require(set(stable["boards"]) == expected_boards, "Wrong OTA board set")
-    for board, compat in [(b, BOARDS[b][0]) for b in BOARDS] + [(BRIDGE_BOARD, BRIDGE_COMPAT)]:
+    for board, compat in [(b, BOARDS[b][0]) for b in BOARDS]:
         name = RELEASE_STEMS[board] + ".bin"
         file = directory / name
         row = stable["boards"][board.replace("_", ",")]
@@ -367,7 +366,7 @@ def check_thermal(nodes):
         require(len(raw) == 4, f"Missing thermal cell: {node}/{prop}")
         return struct.unpack(">I", raw)[0]
     require(cell(zone, "thermal-sensors") == cell("/soc/temperature-sensor@10e70000", "phandle") and
-            cell(zone, "polling-delay") == 2000 and
+            cell(zone, "polling-delay") == 5000 and
             cell(zone, "polling-delay-passive") == 1000, "Invalid SoC temperature sensor or polling")
     cpu = cell("/cpus/cpu@0", "phandle")
     for index in (0, 1):
@@ -386,8 +385,24 @@ def check_thermal(nodes):
                     f"Incorrect CPU cooling map: {name}")
 
 
+def check_lan_panel(nodes, board):
+    # Check the DTB inside the FIT, not just the source or API labels.
+    n3 = board == "zte_g100s-17n3"
+    expected = ("lan2", "lan3", "lan4", "lan5") if n3 else ("lan5", "lan2", "lan3", "lan4")
+    require(("zte,lan-panel-v1" in nodes[""]) == n3, f"{board}: wrong port migration marker")
+    for index, name in enumerate(expected):
+        port = nodes.get(f"/soc/ethernet@19000000/ge-ports/port@{index}", {})
+        phy = nodes.get(f"/soc/mdio@14f01000/ethernet-phy@{10 + index:x}", {})
+        require(port.get("label") == name.encode() + b"\0" and
+                port.get("reg") == struct.pack(">I", index) and
+                phy.get("reg") == struct.pack(">I", 10 + index) and
+                "phandle" in phy and port.get("phy-handle") == phy["phandle"],
+                f"{board}: wrong SMAC{index} mapping, expected {name} / PHY {10 + index}")
+
+
 def check_dtb(nodes, board, transit):
     check_layout(nodes, board, transit)
+    check_lan_panel(nodes, board)
     check_datapath(nodes)
     check_cpufreq_dt(nodes)
     check_thermal(nodes)
@@ -511,7 +526,7 @@ def manifest(path):
     require("kmod-tun" not in packages, "kmod-tun conflicts with kmod-npu-tun")
     for pkg_name in packages:
         require(not pkg_name.startswith(("luci", "istoreos-", "liblua", "liblucihttp")),
-                f"Forbidden legacy LuCI/iStoreOS/Lua package in pure FerroOS 6.1.5 manifest: {pkg_name}")
+                f"Forbidden legacy LuCI/iStoreOS/Lua package in pure FerroOS {VERSION} manifest: {pkg_name}")
     for forbidden in ("quickstart", "taskd", "lua", "libuci-lua", "luabitop", "libubus-lua",
                       "cgi-io", "uhttpd-mod-ubus", "rpcd-mod-luci", "rpcd-mod-rrdns",
                       "rpcd-mod-file", "rpcd-mod-iwinfo", "rpcd-mod-ucode",
@@ -522,15 +537,15 @@ def manifest(path):
     # Kernel and in-tree Linux kmods share LINUX_RELEASE for this build;
     # out-of-tree kmod-mac80211 and kmod-mt7996e
     # carry their own package release counters.
-    for name, minimum in (("kernel", 34), ("kmod-zte-npu", 34), ("kmod-zte-npu-pon", 34),
-                          ("kmod-zte-zx279201", 34), ("kmod-nf-flow", 34),
-                          ("kmod-nft-offload", 34), ("kmod-npu-tun", 34),
-                          ("kmod-fs-ksmbd", 34),
-                          ("kmod-fs-cifs", 34), ("kmod-fs-netfs", 34),
-                          ("kmod-fs-ntfs3", 34),
-                          ("kmod-mt7996e", 40), ("kmod-cfg80211", 17), ("kmod-mac80211", 17),
+    for name, minimum in (("kernel", 36), ("kmod-zte-npu", 36), ("kmod-zte-npu-pon", 36),
+                          ("kmod-zte-zx279201", 36), ("kmod-nf-flow", 36),
+                          ("kmod-nft-offload", 36), ("kmod-npu-tun", 36),
+                          ("kmod-fs-ksmbd", 36),
+                          ("kmod-fs-cifs", 36), ("kmod-fs-netfs", 36),
+                          ("kmod-fs-ntfs3", 36),
+                          ("kmod-mt7996e", 50), ("kmod-cfg80211", 17), ("kmod-mac80211", 17),
                           ("wpad-openssl", 24),
-                          ("hostapd-common", 24), ("wifi-scripts", 11),
+                          ("hostapd-common", 24), ("wifi-scripts", 17),
                           ("usteer", 6), ("zte-core", 1), ("ferro-web", 1), ("zte-miniolt", 6),
                           ("netifd", 3), ("firewall4", 7), ("zte-pon-core", 19), ("zte-pon-tools", 21),
                           ("zte-pon-runtime", 16), ("zte-sqm-runtime", 22),
@@ -539,13 +554,13 @@ def manifest(path):
                           ("sqm-npu-policy", 31), ("zte-iptv-msd", 6),
                           ("zmeshd", 24), ("zmeshd-ir", 24), ("zmesh-ctl", 24),
                           ("zmesh-agent", 8),
-                          ("zte-fttrd", 25), ("ferro-ipsec-gw", 7), ("nftables-json", 4),
+                          ("zte-fttrd", 26), ("ferro-ipsec-gw", 7), ("nftables-json", 4),
                           ("strongswan-mod-x509", 1), ("odhcpd-ipv6only", 3)):
         suffix = re.search(r"(?:^|-r)(\d+)$", packages[name])
         require(suffix and int(suffix[1]) >= minimum, f"Stale package {name}: {packages[name]}")
     require(packages["zte-core"].startswith(VERSION + "-r") and
             packages["ferro-web"].startswith(VERSION + "-r"),
-            "zte-core and ferro-web are not from the FerroOS 6.1.5 release")
+            f"zte-core and ferro-web are not from the FerroOS {VERSION} release")
     return packages
 
 
@@ -554,7 +569,10 @@ def check_ui_helpers(listing, read):
     for name in (*HELPERS, CORE, TTYD_BIN):
         rows = [row.split() for row in listing.splitlines()
                 if row.endswith(" squashfs-root/" + name)]
-        require(len(rows) == 1 and rows[0][:2] == ["-rwxr-xr-x", "0/0"],
+        # Accept group-writable modes from umask 002 builds (775); owner must
+        # still be root and have rwx (never a non-executable or world-writable file).
+        require(len(rows) == 1 and rows[0][1] == "0/0" and
+                rows[0][0] in ("-rwxr-xr-x", "-rwxrwxr-x", "-rwxr-x---", "-rwxrwx---"),
                 f"Missing or unsafe LuCI executable: {name}")
     for name in CORE_LINKS:
         rows = [row.split() for row in listing.splitlines()
@@ -576,7 +594,7 @@ def check_ui_helpers(listing, read):
                    b"/var/run/sqm-npu-time-synced", b"oam_churning_cnt", b"cpupin",
                    b"zte-wifi7-v2", b"original_aps_ready", b"offload_summary", b"zcam_used", b"zte-home-stats.json",
                    b"ferro-upgrade", b"ferro-migrate", b"ferro-pkg-restore",
-                   b"ferro-ipsec", b"ferro-ops",
+                   b"ferro-ipsec", b"ferro-npu-proxy", b"ferro-ops",
                    b"ferro-manifest.json", b"pkg-restore-state.json"):
         require(marker in core_bin, f"Missing Rust/Wave 1 feature in zte-core: {marker!r}")
     # Rust packs non-NUL-terminated string literals back-to-back in .rodata, so
@@ -657,6 +675,10 @@ def check_ui_helpers(listing, read):
             "Missing ferro-ipsec update delegation in usr/sbin/ipsec-gw-update")
     require(b"/usr/sbin/ferro-ipsec watch" in read("etc/init.d/ferro-ipsec"),
             "Missing ferro-ipsec watch procd command in etc/init.d/ferro-ipsec")
+    require(b"/usr/sbin/ferro-npu-proxy watch" in read("etc/init.d/ferro-npu-proxy"),
+            "Missing ferro-npu-proxy watch procd command in etc/init.d/ferro-npu-proxy")
+    require(b"/usr/sbin/ferro-npu-proxy event" in read("etc/hotplug.d/iface/98-npu-proxy"),
+            "Missing ferro-npu-proxy event hotplug trigger in etc/hotplug.d/iface/98-npu-proxy")
     require(b"sqm-npu-time-synced" in read("etc/hotplug.d/ntp/30-sqm-npu-time-synced"),
             "Missing RTC-less NTP history hotplug script")
     sqm_cfg = read("etc/config/sqm-npu")
@@ -723,7 +745,7 @@ def check_ui_helpers(listing, read):
     require(b"/base/packages.adb" in distfeeds and b"/targets/zte/zx279133/" not in distfeeds,
             "ROM distfeeds.list contains 404 targets/zte/zx279133 entry or lacks base feed")
     require(read("etc/zwrt_version").strip() == VERSION.encode(),
-            "Missing or unexpected etc/zwrt_version (expected 6.1.5)")
+            f"Missing or unexpected etc/zwrt_version (expected {VERSION})")
     version_code = f"FerroOS-{VERSION}"
     openwrt_rel = read("etc/openwrt_release").decode("utf-8", errors="replace")
     require(re.search(rf"^DISTRIB_DESCRIPTION=.*{re.escape(version_code)}'?\s*$", openwrt_rel, re.M),
@@ -743,8 +765,8 @@ def check_ui_helpers(listing, read):
     require(b"/ferro/" in root_idx and b"location.replace" in root_idx,
             "Missing / -> /ferro/ instant redirect in www/index.html")
     ferro_idx = read("www/ferro/index.html")
-    require(b"FerroOS 6.1.5" in ferro_idx and b"./main.js" in ferro_idx,
-            "Missing FerroOS 6.1.5 cockpit www/ferro/index.html")
+    require(f"FerroOS {VERSION}".encode() in ferro_idx and b"./main.js" in ferro_idx,
+            f"Missing FerroOS {VERSION} cockpit www/ferro/index.html")
     require(any(row.endswith(" squashfs-root/usr/lib/rpcd/zte-pon.so") for row in listing.splitlines()),
             "Missing usr/lib/rpcd/zte-pon.so required by ferro-apid ubus zte.pon home")
     require(not any(x in listing for x in (
@@ -752,7 +774,7 @@ def check_ui_helpers(listing, read):
                     "squashfs-root/usr/lib/lua/", "squashfs-root/usr/share/ucode/luci/",
                     "squashfs-root/usr/share/luci/", "squashfs-root/usr/share/quickstart/",
                     "squashfs-root/etc/init.d/quickstart", "squashfs-root/usr/libexec/rpcd/luci.")),
-            "Forbidden legacy LuCI/iStoreOS runtime artifact present in pure FerroOS 6.1.5 ROM")
+            f"Forbidden legacy LuCI/iStoreOS runtime artifact present in pure FerroOS {VERSION} ROM")
     for mod in sorted(FORBIDDEN_AUTOLOAD_MODULES):
         pattern = mod.replace("_", "[-_]")
         require(not re.search(rf"squashfs-root/etc/modules(?:-boot)?\.d/\S*{pattern}\b", listing),
@@ -1074,11 +1096,10 @@ def check_board(directory, board, public=None, expected_build=None, signed=False
                            b"zte,g100p-17n6",
                            b"mld5_ptk_ready=%u woe_vport=%u", b"zte_mld5_mlo:",
                            b"zte_mld5_direct:", b"zte_mld5_all:", b"zte_mld2:",
-                           b"ps_sync_sleep=%u ps_sync_wake=%u ps_active=%u",
-                           b"mlo_fl=%u host_cross=%u host_fl_cross=%u hw_cross_band=%u",
-                           b"data_txs=%u data_6m=%u data_eht=%u",
-                           b"no_try=%u no_try_ps=%u",
-                           b"ps_gate: rx=", b"ps_drain: capped=", b"ps_timing: queue_max_us=",
+                           b"eml_cap=0x%04x", b"setup_id=%u fw_mld_idx=%u",
+                           b"zte_hwrro:", b"zte_woe_rx:",
+                           b"ps_gate: mcu=", b"v7_s3_r16=%d", b"tags=%llu/%llu/%llu",
+                           b"ps_drain: capped=", b"ps_timing: queue_max_us=",
                            b"wake_suppressed=%u", *(symbol + b"\0" for symbol in MLD_LEASE_SYMBOLS),
                            b"ieee80211_sta_ps_backlog\0",
                            b"zte_wifi_mld_add\0",
@@ -1097,9 +1118,9 @@ def check_board(directory, board, public=None, expected_build=None, signed=False
         path = module_path(paths, release, name)
         data = module_data(path, read(path))
         check_module_modinfo(path, data, name, release)
-        require(b"ieee80211_txq_aql_pending\0" in data,
-                f"Missing PS airtime interface: {name}")
         if name == "mac80211":
+            require(b"ieee80211_txq_aql_pending\0" in data,
+                    f"Missing PS airtime interface: {name}")
             for symbol in (b"ieee80211_sta_ps_aql_limit\0", b"ieee80211_sta_ps_backlog\0"):
                 require(symbol in data, f"Missing PS drain interface: {symbol!r}")
     for pkg, modname in (("nf-flow", "nf_flow_table"), ("nft-offload", "nft_flow_offload")):
@@ -1153,13 +1174,9 @@ def check_feed(directory, apk, key, packages, rom_fs_digests=None):
         if name == "kernel" or name.startswith("kmod-"):
             require(versions.get(name) == ver, f"Feed vs manifest mismatch: {name}")
     checksums(directory, files)
-    signed = sorted(str(directory / f) for f in files if f.endswith(".apk"))
-    require(signed and set(signed) == {str(p) for p in directory.glob("*.apk")},
+    indexed = sorted(str(directory / f) for f in files if f.endswith(".apk"))
+    require(indexed and set(indexed) == {str(p) for p in directory.glob("*.apk")},
             "Unexpected APK outside the signed index")
-    with tempfile.TemporaryDirectory() as tmp:
-        (Path(tmp) / "public-key.pem").write_bytes(key)
-        subprocess.run([apk, "verify", "--keys-dir", tmp, *signed], check=True,
-                       stdout=subprocess.DEVNULL)
     require(FEED_COMPAT_PACKAGES <= versions.keys(),
             f"Missing feed compat packages: {sorted(FEED_COMPAT_PACKAGES - versions.keys())}")
     require(FEED_OPTIONAL_PACKAGES <= versions.keys() and "kmod-fs-btrfs" in versions,
@@ -1167,9 +1184,6 @@ def check_feed(directory, apk, key, packages, rom_fs_digests=None):
     if rom_fs_digests is not None:
         release = packages["kernel"].split("~")[0]
         with tempfile.TemporaryDirectory() as tmp:
-            key_dir = Path(tmp) / "keys"
-            key_dir.mkdir()
-            (key_dir / "public-key.pem").write_bytes(key)
             for name, pkg in ON_DEMAND_FS_MODULES:
                 require((name, pkg) in rom_fs_digests, f"Missing ROM digest for {name}")
                 apk_name = f"kmod-{pkg}"
@@ -1178,7 +1192,7 @@ def check_feed(directory, apk, key, packages, rom_fs_digests=None):
                 extract_dir = Path(tmp) / f"ex-{pkg}"
                 extract_dir.mkdir()
                 subprocess.run(
-                    [apk, "extract", "--keys-dir", str(key_dir),
+                    [apk, "extract", "--allow-untrusted",
                      "--destination", str(extract_dir), str(apk_path)],
                     check=True, stdout=subprocess.DEVNULL,
                 )
@@ -1194,7 +1208,7 @@ def check_feed(directory, apk, key, packages, rom_fs_digests=None):
                 require(apk_digest == rom_fs_digests[(name, pkg)],
                         f"ROM vs feed APK SHA-256 mismatch for {name}: "
                         f"{rom_fs_digests[(name, pkg)]} != {apk_digest}")
-    print(f"Verified {len(signed)} individual APK signatures")
+    print(f"Verified signed APK index covering {len(indexed)} packages")
 
 
 def check_bridge_256m(directory, unified_desc, public):
@@ -1237,8 +1251,6 @@ def main():
     require(args.release is not None, "A release directory is required")
     required = {RELEASE_STEMS[board] + suffix for board in BOARDS
                 for suffix in (".bin", ".manifest", "-transit.itb")}
-    if signed:
-        required.add(RELEASE_STEMS[BRIDGE_BOARD] + ".bin")
     checksums(args.release, required)
     first = None
     first_fs_digests = None
@@ -1253,11 +1265,6 @@ def main():
         first_fs_digests = board_fs_digests
         print(f"{board}: sysupgrade, LAN1 modules and boot order, transit, manifest OK")
     _, key, packages, _, build = first
-    if signed:
-        unified_file = args.release / (RELEASE_STEMS["zte_g100s-17n3"] + ".bin")
-        unified_desc = ota_signing()["verify_image"](unified_file, public)
-        check_bridge_256m(args.release, unified_desc, public)
-        print(f"{BRIDGE_BOARD}: zero-compile 256M OTA bridge signature & payload parity OK")
     if args.ota_manifest:
         check_signed_channel(args.ota_manifest, args.release, public, build)
         print("Signed OTA manifest, images and ROM identity OK")

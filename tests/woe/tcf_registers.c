@@ -121,7 +121,9 @@ static unsigned int reads[384];
 static u32 bad_reg, corrupt_qid, calls, writes, timeout_at, skip_restore, busy;
 static bool wait_data, fail_done, bad_count, fail_gate_restore;
 static u32 fail_verify, edits, selector_writes;
-static unsigned int command_qid;
+static unsigned int command_qid, command_table;
+static u32 fill_ram[384], cap_ram[384], shape_writes, skip_shape, shape_order;
+static bool shaping;
 
 static u32 addr_of(void *p)
 {
@@ -192,23 +194,44 @@ static void writel(u32 v, void *p)
 		assert(!((v ^ WORD(CMD)) & ~0xffc001ffU));
 		calls++;
 		command_qid=v&0x1ff;
-		assert(command_qid<384 && t<=1 && !(v>>28));
+		assert(command_qid<384 && t<=3 && !(v>>28));
+		assert((t>=2) == shaping);
+		command_table=t;
 		if (v&BIT(27)) {
-			if (!t)
+			if (!t) {
 				reads[command_qid]++;
-			WORD(DATA) = t ? 0x12340000U | (500U+command_qid) : ram0[command_qid];
+				WORD(DATA)=ram0[command_qid];
+			} else if (t==1) {
+				WORD(DATA)=0x12340000U | (500U+command_qid);
+			} else {
+				u32 value = t==2 ? fill_ram[command_qid] : cap_ram[command_qid];
+				WORD(DATA)=0xa5400000U | value;
+			}
 			busy=1;
 		} else {
-			assert(t==0);
+			assert(t!=1);
 			wait_data=true;
 		}
 	} else if (a == DATA) {
-		assert(wait_data && v<=15);
-		selector_writes++;
-		if (command_qid!=corrupt_qid)
-			ram0[command_qid]=v;
-		else
-			corrupt_qid=U32_MAX;
+		assert(wait_data);
+		if (command_table>=2) {
+			assert(v <= (command_table==2 ? 0x1fffU : 0x3fffffU));
+			shape_order=(shape_order<<4)|command_table;
+			if (!(skip_shape & BIT(shape_writes%32))) {
+				if (command_table==2)
+					fill_ram[command_qid]=v;
+				else
+					cap_ram[command_qid]=v;
+			}
+			shape_writes++;
+		} else {
+			assert(!command_table && v<=15);
+			selector_writes++;
+			if (command_qid!=corrupt_qid)
+				ram0[command_qid]=v;
+			else
+				corrupt_qid=U32_MAX;
+		}
 		busy=1;
 		wait_data=false;
 	}
@@ -264,6 +287,8 @@ static void setup(phys_addr_t pa, u32 delta, bool gate)
 	expected[MODE/4]|=4;
 	calls=writes=timeout_at=bad_reg=skip_restore=busy=0;
 	fail_verify = edits = selector_writes = 0;
+	shaping = false;
+	shape_writes = skip_shape = shape_order = 0;
 	fail_done = bad_count = fail_gate_restore = false;
 	corrupt_qid=U32_MAX;
 	wait_data=false;
@@ -458,6 +483,161 @@ static void test_read_errors(void)
 	assert(zx133_tcf_pending(NP, 191, &depth) == -EUCLEAN);
 	assert(depth == 0xcafed00d && !(WORD(GATE) & BIT(6)));
 	puts("PASS: failed verification, all-ones reads and gate recovery");
+}
+
+static void shape_setup(void)
+{
+	setup(BASE, 1, false);
+	shaping=true;
+	WORD(EXT) &= ~1U;
+	WORD(0x2c800) = 0xa5a50001U;
+	WORD(0x2c828) = 0x34000400U;
+	for (u32 i=0; i<384; ++i) {
+		fill_ram[i] = 900+i;
+		cap_ram[i] = 200000+i;
+	}
+	memcpy(initial,mmio,sizeof(mmio));
+}
+
+static void test_shape(void)
+{
+	u32 fill=0, cap=0;
+
+	shape_setup();
+	for (u16 q=0;q<384;q++) {
+		bool allowed = (q>=25 && q<=63) || (q>=65 && q<=191);
+		u32 before=writes;
+		if (!allowed) {
+			assert(zx133_tcf_shape(NP,q,true,&fill,&cap)==-EINVAL);
+			assert(writes==before);
+			continue;
+		}
+		shape_order=0;
+		assert(!zx133_tcf_shape(NP,q,true,&fill,&cap));
+		assert(fill==900U+q && cap==200000U+q && shape_order==0x23);
+		assert(fill_ram[q]==1 && cap_ram[q]==4096);
+		for (u32 i=0;i<384;i++)
+			if (i!=q)
+				assert(fill_ram[i]==900+i && cap_ram[i]==200000+i);
+		assert(!zx133_tcf_shape(NP,q,false,&fill,&cap));
+		assert(shape_order==0x2332 && fill_ram[q]==fill && cap_ram[q]==cap);
+		assert(!zx133_tcf_shape(NP,q,false,&fill,&cap));
+		assert(shape_order==0x2332);
+	}
+	assert(shape_writes==166*4 && !selector_writes && !edits);
+	compare(true);
+
+	shape_setup();
+	fill_ram[25]=0x1fff;cap_ram[25]=0x3fffff;
+	assert(!zx133_tcf_shape(NP,25,true,&fill,&cap));
+	assert(fill==0x1fff && cap==0x3fffff);
+	assert(!zx133_tcf_shape(NP,25,false,&fill,&cap));
+	assert(fill_ram[25]==0x1fff && cap_ram[25]==0x3fffff);
+	fill_ram[66]=2;cap_ram[66]=1800;
+	assert(!zx133_tcf_shape(NP,66,true,&fill,&cap));
+	assert(fill_ram[66]==1 && cap_ram[66]==1800);
+	assert(!zx133_tcf_shape(NP,66,false,&fill,&cap));
+	assert(fill_ram[66]==2 && cap_ram[66]==1800);
+	assert(!zx133_tcf_shape(NP,66,true,&fill,&cap));
+	u32 before=shape_writes;
+	/* A 4096-byte cap is not our setting when the original was tighter. */
+	cap_ram[66]=4096;
+	assert(zx133_tcf_shape(NP,66,false,&fill,&cap)==-EUCLEAN);
+	assert(shape_writes==before);
+	cap_ram[66]=1800;
+	assert(!zx133_tcf_shape(NP,66,false,&fill,&cap));
+	fill_ram[66]=1;
+	before=shape_writes;
+	assert(!zx133_tcf_shape(NP,66,true,&fill,&cap));
+	assert(!zx133_tcf_shape(NP,66,false,&fill,&cap));
+	assert(shape_writes==before);
+	compare(true);
+	puts("PASS: 166 private queues, multicast isolation, tighter caps and ordered restore");
+}
+
+static void test_shape_faults(void)
+{
+	u32 fill=19,cap=5000;
+
+	shape_setup();
+	assert(zx133_tcf_shape(NULL,25,true,&fill,&cap)==-EINVAL);
+	assert(zx133_tcf_shape(NP,25,true,NULL,&cap)==-EINVAL);
+	assert(zx133_tcf_shape(NP,25,true,&fill,NULL)==-EINVAL);
+	assert(zx133_tcf_shape(NP,25,true,&fill,&fill)==-EINVAL);
+	assert(zx133_tcf_shape(NP,65535,true,&fill,&cap)==-EINVAL);
+	assert(zx133_tcf_ind(NP,25,4,false,&fill)==-EINVAL);
+	assert(zx133_tcf_ind(NP,25,1,true,&fill)==-EINVAL);
+	assert(zx133_tcf_ind(NP,24,2,true,&fill)==-EINVAL);
+	assert(zx133_tcf_ind(NP,64,3,true,&cap)==-EINVAL);
+	fill=0x2000;cap=0x400000;
+	assert(zx133_tcf_ind(NP,25,2,true,&fill)==-EINVAL);
+	assert(zx133_tcf_ind(NP,25,3,true,&cap)==-EINVAL);
+	assert(zx133_tcf_shape(NP,25,false,&fill,&cap)==-EINVAL);
+	WORD(GATE)|=BIT(6);
+	assert(zx133_tcf_shape(NP,25,true,&fill,&cap)==-EBUSY);
+	WORD(GATE)&=~BIT(6);
+	WORD(EXT)|=1;
+	assert(zx133_tcf_shape(NP,25,true,&fill,&cap)==-EOPNOTSUPP);
+	WORD(EXT)&=~1U;
+	WORD(0x2c800)&=~1U;
+	assert(zx133_tcf_shape(NP,25,true,&fill,&cap)==-EOPNOTSUPP);
+	WORD(0x2c800)=U32_MAX;
+	assert(zx133_tcf_shape(NP,25,true,&fill,&cap)==-EIO);
+	WORD(0x2c800)=1;WORD(0x2c828)=0x401;
+	assert(zx133_tcf_shape(NP,25,true,&fill,&cap)==-EOPNOTSUPP);
+	WORD(0x2c828)=0x400;
+	fail_done=true;
+	assert(zx133_tcf_shape(NP,25,true,&fill,&cap)==-EIO);
+	assert(!writes && !calls && fill==0x2000 && cap==0x400000);
+	fail_done=false;
+	bad_count=true;
+	assert(zx133_tcf_shape(NP,25,true,&fill,&cap)==-EIO);
+	bad_count=false;
+	fill_ram[25]=0;
+	assert(zx133_tcf_shape(NP,25,true,&fill,&cap)==-EOPNOTSUPP);
+	fill_ram[25]=19;cap_ram[25]=0;
+	assert(zx133_tcf_shape(NP,25,true,&fill,&cap)==-EOPNOTSUPP);
+	assert(!shape_writes && fill==0x2000 && cap==0x400000);
+
+	for (u32 i=0;i<2;i++) {
+		shape_setup();
+		skip_shape=BIT(i);
+		assert(zx133_tcf_shape(NP,65,true,&fill,&cap)==-EIO);
+		assert(fill_ram[65]==965 && cap_ram[65]==200065);
+		assert(fill==965 && cap==200065);
+		compare(true);
+
+		shape_setup();
+		assert(!zx133_tcf_shape(NP,65,true,&fill,&cap));
+		skip_shape=BIT(2+i);
+		assert(zx133_tcf_shape(NP,65,false,&fill,&cap)==-EIO);
+		assert(fill_ram[65]==1 && cap_ram[65]==4096);
+		assert(!zx133_tcf_shape(NP,65,false,&fill,&cap));
+		assert(fill_ram[65]==965 && cap_ram[65]==200065);
+		compare(true);
+	}
+	shape_setup();
+	skip_shape=BIT(1)|BIT(3);
+	assert(zx133_tcf_shape(NP,65,true,&fill,&cap)==-EUCLEAN);
+	assert(fill_ram[65]==1 && cap_ram[65]==200065);
+	assert(!zx133_tcf_shape(NP,65,false,&fill,&cap));
+	assert(fill_ram[65]==965 && cap_ram[65]==200065);
+	assert(!zx133_tcf_shape(NP,65,true,&fill,&cap));
+	fill_ram[65]=9;
+	u32 before=shape_writes;
+	assert(zx133_tcf_shape(NP,65,false,&fill,&cap)==-EUCLEAN);
+	assert(shape_writes==before && fill_ram[65]==9);
+	compare(true);
+
+	shape_setup();
+	timeout_at=3;
+	assert(zx133_tcf_shape(NP,65,true,&fill,&cap)==-EUCLEAN);
+	assert(fill_ram[65]==1 && cap_ram[65]==200065 && fill==965 && cap==200065);
+	timeout_at=0;
+	assert(!zx133_tcf_shape(NP,65,false,&fill,&cap));
+	assert(fill_ram[65]==965 && cap_ram[65]==200065);
+	compare(true);
+	puts("PASS: access guards, rollback, unverified state quarantine and restore retry");
 }
 
 /* Minimal kernel type shims. The allocator, matching logic, TID route,
@@ -683,6 +863,10 @@ int main(int argc, char **argv)
 		test_layout();
 	else if (!strcmp(argv[1], "read-errors"))
 		test_read_errors();
+	else if (!strcmp(argv[1], "shape"))
+		test_shape();
+	else if (!strcmp(argv[1], "shape-faults"))
+		test_shape_faults();
 	else if (!strcmp(argv[1], "capacity"))
 		test_capacity();
 	else if (!strcmp(argv[1], "owner"))

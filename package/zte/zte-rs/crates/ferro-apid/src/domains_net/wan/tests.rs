@@ -559,6 +559,82 @@ fn sfp_combo_get_set_and_sysfs_parser_roundtrip() {
 }
 
 #[test]
+fn iptv_get_tracks_each_link_without_rebinding_panel_numbers() {
+    let dir = temp_dir("iptv_port_links");
+    let sys = dir.join("sys");
+    let tx = dir.join("tx");
+    let etc = sys.join("etc/config");
+    let net = sys.join("sys/class/net");
+    fs::create_dir_all(&etc).unwrap();
+    fs::create_dir_all(net.join("br-iptv/brif/lan5")).unwrap();
+    fs::write(
+        etc.join("network"),
+        "config device\n\toption name 'br-lan'\n\tlist ports 'lan2:u*'\n\tlist ports 'lan1'\n\
+         config device\n\toption name 'br-iptv'\n\tlist ports 'lan5'\n\tlist ports 'pon.43'\n\tlist ports 'pon.3990'\n",
+    )
+    .unwrap();
+    let cfg = "config iptv 'main'\n\toption enabled '1'\n\toption mode 'ipoe_bridge'\n\
+               \toption vlan_id '43'\n\toption mcast_vlan '3990'\n\tlist lan_ports 'lan5'\n";
+    fs::write(etc.join("zte_iptv"), cfg).unwrap();
+    for (name, carrier, speed) in [("lan1", "1", "2500"), ("lan5", "0", "1000"), ("lan2", "1", "100")] {
+        let port = net.join(name);
+        fs::create_dir_all(&port).unwrap();
+        fs::write(port.join("carrier"), format!("{carrier}\n")).unwrap();
+        fs::write(port.join("speed"), format!("{speed}\n")).unwrap();
+    }
+    let get = |board: &BoardCapabilities| resp_body(&handle_wan_iptv_get(Some(&sys), &tx, board));
+    let n3 = BoardCapabilities::g100s_17n3();
+    let body = get(&n3);
+    assert!(body.contains(r#""available_lan_ports":["lan1","lan2","lan5"]"#));
+    assert!(body.contains(r#""lan_ports":["lan5"]"#));
+    assert!(body.contains(r#""lan_port_status":[{"name":"lan1","carrier":true,"speed":2500}"#));
+    assert!(body.contains(r#"{"name":"lan5","carrier":false,"speed":null}"#));
+    assert!(body.contains(r#"{"name":"lan2","carrier":true,"speed":100}"#));
+    assert!(get(&BoardCapabilities::g100p_17n6())
+        .contains(r#"{"name":"lan2","carrier":true,"speed":100}"#));
+
+    // Same logical port may be attached to different PHYs on two builds.
+    #[cfg(unix)]
+    {
+        let phy = net.join("lan2/phydev");
+        for id in [11, 10] {
+            std::os::unix::fs::symlink(format!("../../14f01000.mdio:{id:02x}"), &phy).unwrap();
+            assert!(get(&n3).contains(&format!(
+                r#""name":"lan2","carrier":true,"speed":100,"mdio0_phy":{id}"#
+            )));
+            fs::remove_file(&phy).unwrap();
+        }
+    }
+    fs::write(net.join("lan2/carrier"), "0\n").unwrap();
+    let after = get(&n3);
+    assert!(after.contains(r#"{"name":"lan2","carrier":false,"speed":null"#));
+    assert!(after.contains(r#""lan_ports":["lan5"]"#));
+    assert_eq!(fs::read_to_string(etc.join("zte_iptv")).unwrap(), cfg);
+    assert!(!tx.join("iptv_preset.tsv").exists());
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn iptv_get_reports_unknown_links_and_invalid_speed_as_null() {
+    let dir = temp_dir("iptv_port_unknown");
+    let net = dir.join("sys/class/net");
+    for (name, carrier, speed) in [("lan1", "?", "100"), ("lan2", "1", "-1"), ("lan3", "1", "0")] {
+        let port = net.join(name);
+        fs::create_dir_all(&port).unwrap();
+        fs::write(port.join("carrier"), carrier).unwrap();
+        fs::write(port.join("speed"), speed).unwrap();
+    }
+    let body = resp_body(&handle_wan_iptv_get(Some(&dir), &dir.join("tx"), &BoardCapabilities::g100s_17n3()));
+    for name in ["lan1", "lan4", "lan5"] {
+        assert!(body.contains(&format!(r#""name":"{name}","carrier":null,"speed":null"#)));
+    }
+    for name in ["lan2", "lan3"] {
+        assert!(body.contains(&format!(r#""name":"{name}","carrier":true,"speed":null"#)));
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn v420_wan_iptv_real_uci_dial_log_name_and_interfaces_safety() {
     let dir = temp_dir("v420_wan_iptv");
     let sys = dir.join("sys");

@@ -100,24 +100,44 @@
 		#address-cells = <2>;
 		#size-cells = <0>;
 
-		cpu@0 {
+		cpu0: cpu@0 {
 			compatible = "arm,cortex-a53";
 			device_type = "cpu";
 			reg = <0x0 0x0>;
 			clocks = <&topcrm ZX279133_TOPCRM_CLK_A53_MCLK>;
 			cpu-supply = <&cpu_regulator>;
 			operating-points-v2 = <&cpu_opp_table>;
+			next-level-cache = <&l2_cache0>;
 			enable-method = "psci";
 		};
 
-		cpu@1 {
+		cpu1: cpu@1 {
 			compatible = "arm,cortex-a53";
 			device_type = "cpu";
 			reg = <0x0 0x1>;
 			clocks = <&topcrm ZX279133_TOPCRM_CLK_A53_MCLK>;
 			cpu-supply = <&cpu_regulator>;
 			operating-points-v2 = <&cpu_opp_table>;
+			next-level-cache = <&l2_cache0>;
 			enable-method = "psci";
+		};
+
+		l2_cache0: l2-cache0 {
+			compatible = "cache";
+			cache-level = <2>;
+			cache-unified;
+		};
+
+		cpu-map {
+			cluster0 {
+				core0 {
+					cpu = <&cpu0>;
+				};
+
+				core1 {
+					cpu = <&cpu1>;
+				};
+			};
 		};
 	};
 

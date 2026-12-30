@@ -89,7 +89,10 @@ npu_resources:
 
 usb_wan_contract:
   patch_435_requires_free_smac0: true
-  all_three_boards_smac0_owner: "lan5"
+  smac0_owner:
+    g100s-17n3: "lan2"
+    g100p-17n3-256m: "lan5"
+    g100p-17n6: "lan5"
   all_three_boards_usb_wan_d22_offload: "unsupported"
   usb_nic_kmod_default_installed: false
   usb_nic_supported_path_after_kmod_install: "kernel_software_forwarding"
@@ -212,8 +215,8 @@ boards:
     permanent_rescue_partition: false
     uplink_bosa: "GN28L95"
     physical_ports: ["pon", "lan1_2500m_sfp_combo", "lan2", "lan3", "lan4", "lan5", "fttr0", "usb3"]
-    dtb_smac0_port0_label: "lan5"
-    sfp_mux_gpio: "PCA9535@0x22 P1_2 (SERDES_EN P1_1)"
+    dtb_smac0_port0_label: "lan2"
+    sfp_mux_gpio: "PCA9535@0x22 P1_2 (SERDES_EN P1_1, Wi-Fi power P1_0)"
     usb_wan_d22_offload: "unsupported"
     fttr_capability: "experimental"
     fttr_vlan_aware_tx_microcode: false
@@ -243,7 +246,7 @@ boards:
     uplink_bosa: "GN28L95"
     physical_ports: ["pon", "lan1_2500m_sfp_combo", "lan2", "lan3", "lan4", "lan5", "fttr0", "usb3"]
     dtb_smac0_port0_label: "lan5"
-    sfp_mux_gpio: "PCA9535@0x22 P1_1 (zte,sfp-mux-bit-g100p)"
+    sfp_mux_gpio: "PCA9535@0x22 P1_2 (SERDES_EN P1_1, Wi-Fi power P1_0)"
     usb_wan_d22_offload: "unsupported"
     fttr_capability: "experimental"
     fttr_vlan_aware_tx_microcode: false
@@ -275,9 +278,10 @@ boards:
     ubi_mib: 464
     permanent_rescue_partition: false
     uplink_bosa: "GN28L96"
-    physical_ports: ["pon", "lan1_2500m_rj45", "lan2", "lan3", "lan4", "lan5", "usb3"]
+    physical_ports: ["pon", "lan1_2500m_sfp_combo", "lan2", "lan3", "lan4", "lan5", "usb3"]
     dtb_smac0_port0_label: "lan5"
-    sfp_mux_enabled: false
+    sfp_mux_enabled: true
+    sfp_mux_gpio: "PCA9535@0x22 P1_1 (vid=11, Wi-Fi power P1_0)"
     usb_wan_d22_offload: "unsupported"
     fttr_capability: "unsupported"
     fttr_user_facing_statement: "当前板型的下行 FTTR 与相关控制路径尚未启用，当前固件不支持该能力"

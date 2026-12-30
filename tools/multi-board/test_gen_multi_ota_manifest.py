@@ -86,7 +86,7 @@ class MultiBoardOtaManifestTests(unittest.TestCase):
 
             # 1. ZTE ZX279133 (G100S-17N3 compat 2.0 + alias normalization + outer sig record)
             make_fwtool_image(
-                root / "zte" / "FerroOS-G100-17N3-6.1.5.bin",
+                root / "zte" / "FerroOS-G100-17N3-6.2.0.bin",
                 payload=b"ZTE-17N3-SYSUPGRADE-TAR" * 64,
                 supported_devices=["zte,g100s-17n3", "zte,zxen-g100s-17n3"],
                 compat_version="2.0",
@@ -144,7 +144,7 @@ class MultiBoardOtaManifestTests(unittest.TestCase):
                 make_gzip_bytes(b"X86-BIOS-DISK" * 128)
             )
             # Non-OTA recovery / transit / factory artifacts MUST be cleanly ignored during scan
-            (root / "zte" / "FerroOS-G100-17N3-6.1.5-transit.itb").write_bytes(MOD.FDT_MAGIC + b"\x00" * 64)
+            (root / "zte" / "FerroOS-G100-17N3-6.2.0-transit.itb").write_bytes(MOD.FDT_MAGIC + b"\x00" * 64)
             (root / "taurus" / "ferroos-taurus-generic-tianyi_tyfza1_2p5g-initramfs-recovery.itb").write_bytes(
                 MOD.FDT_MAGIC + b"\x00" * 64
             )
@@ -152,11 +152,11 @@ class MultiBoardOtaManifestTests(unittest.TestCase):
 
             manifest = MOD.build_multi_manifest(
                 release_dir=root,
-                tag="v6.1.5",
+                tag="v6.2.0",
                 channel="stable",
-                notes="FerroOS 6.1.5 multi-platform release",
+                notes="FerroOS 6.2.0 multi-platform release",
                 build_id=SAMPLE_BUILD_ID,
-                sequence=615,
+                sequence=620,
                 now_iso=SAMPLE_NOW,
             )
 
@@ -166,9 +166,9 @@ class MultiBoardOtaManifestTests(unittest.TestCase):
             self.assertIsNone(manifest["channels"]["beta"])
 
             stable = manifest["channels"]["stable"]
-            self.assertEqual(stable["version"], "6.1.5")
+            self.assertEqual(stable["version"], "6.2.0")
             self.assertEqual(stable["build_id"], SAMPLE_BUILD_ID)
-            self.assertEqual(stable["release_sequence"], 615)
+            self.assertEqual(stable["release_sequence"], 620)
             self.assertGreater(stable["expires_at"], 1798351200)
 
             boards = stable["boards"]
@@ -199,7 +199,7 @@ class MultiBoardOtaManifestTests(unittest.TestCase):
             for bkey, entry in boards.items():
                 for req in ("filename", "size", "sha256", "compat_version", "url"):
                     self.assertIn(req, entry, f"{bkey} missing {req}")
-                self.assertTrue(entry["url"].startswith("https://github.com/Heroicus/FerroOS/releases/download/v6.1.5/"))
+                self.assertTrue(entry["url"].startswith("https://github.com/Heroicus/FerroOS/releases/download/v6.2.0/"))
                 self.assertTrue(entry["url"].endswith("/" + entry["filename"]))
                 self.assertEqual(len(entry["sha256"]), 64)
                 self.assertGreater(entry["size"], 0)
@@ -212,11 +212,11 @@ class MultiBoardOtaManifestTests(unittest.TestCase):
                     "--release-dir",
                     str(root),
                     "--tag",
-                    "v6.1.5",
+                    "v6.2.0",
                     "--build-id",
                     SAMPLE_BUILD_ID,
                     "--sequence",
-                    "615",
+                    "620",
                     "--output",
                     str(out_json),
                 ]
@@ -254,12 +254,12 @@ class MultiBoardOtaManifestTests(unittest.TestCase):
                 "generated_at": SAMPLE_NOW,
                 "channels": {
                     "stable": {
-                        "version": "6.1.5",
+                        "version": "6.2.0",
                         "published_at": SAMPLE_NOW,
                         "notes": "",
                         "min_version": "1.0.0",
                         "build_id": SAMPLE_BUILD_ID,
-                        "release_sequence": 615,
+                        "release_sequence": 620,
                         "expires_at": 1900000000,
                         "boards": {
                             "tianyi,tyfza1-2p5g": {
@@ -267,7 +267,7 @@ class MultiBoardOtaManifestTests(unittest.TestCase):
                                 "size": MOD.TAURUS_ITB_HARD_LIMIT_BYTES,
                                 "sha256": "a" * 64,
                                 "compat_version": "1.0",
-                                "url": "https://github.com/Heroicus/FerroOS/releases/download/v6.1.5/ferroos-taurus-tyfza1-squashfs-sysupgrade.itb",
+                                "url": "https://github.com/Heroicus/FerroOS/releases/download/v6.2.0/ferroos-taurus-tyfza1-squashfs-sysupgrade.itb",
                             }
                         },
                     },
@@ -280,7 +280,7 @@ class MultiBoardOtaManifestTests(unittest.TestCase):
     def test_zte_rejects_itb_and_wrong_compat(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             bad_ext = make_fwtool_image(
-                Path(tmp) / "FerroOS-G100-17N3-6.1.5-sysupgrade.itb",
+                Path(tmp) / "FerroOS-G100-17N3-6.2.0-sysupgrade.itb",
                 payload=MOD.FDT_MAGIC + b"\x00" * 512,
                 supported_devices=["zte,g100s-17n3"],
                 compat_version="2.0",
@@ -290,7 +290,7 @@ class MultiBoardOtaManifestTests(unittest.TestCase):
                 MOD.inspect_firmware_image(bad_ext)
 
             bad_compat = make_fwtool_image(
-                Path(tmp) / "FerroOS-G100-17N6-6.1.5.bin",
+                Path(tmp) / "FerroOS-G100-17N6-6.2.0.bin",
                 payload=b"N6-TAR" * 64,
                 supported_devices=["zte,g100p-17n6"],
                 compat_version="1.0",
@@ -313,9 +313,9 @@ class MultiBoardOtaManifestTests(unittest.TestCase):
 
             m = MOD.build_multi_manifest(
                 release_dir=root,
-                tag="v6.1.5",
+                tag="v6.2.0",
                 build_id=SAMPLE_BUILD_ID,
-                sequence=615,
+                sequence=620,
                 now_iso=SAMPLE_NOW,
             )
             self.assertEqual(m["channels"]["stable"]["boards"]["friendlyarm,nanopi-r5s"]["sha256"], good_sha)
@@ -325,9 +325,9 @@ class MultiBoardOtaManifestTests(unittest.TestCase):
             with self.assertRaisesRegex(MOD.ManifestError, "SHA-256 mismatch"):
                 MOD.build_multi_manifest(
                     release_dir=root,
-                    tag="v6.1.5",
+                    tag="v6.2.0",
                     build_id=SAMPLE_BUILD_ID,
-                    sequence=615,
+                    sequence=620,
                     now_iso=SAMPLE_NOW,
                 )
 
@@ -337,7 +337,7 @@ class MultiBoardOtaManifestTests(unittest.TestCase):
             s_dir = root / "stable"
             b_dir = root / "beta"
             make_fwtool_image(
-                s_dir / "FerroOS-G100-17N3-6.1.5.bin",
+                s_dir / "FerroOS-G100-17N3-6.2.0.bin",
                 payload=b"STABLE-17N3" * 64,
                 supported_devices=["zte,g100s-17n3"],
                 compat_version="2.0",
@@ -354,10 +354,10 @@ class MultiBoardOtaManifestTests(unittest.TestCase):
             stable_path = root / "latest-stable.json"
             m1 = MOD.build_multi_manifest(
                 release_dir=s_dir,
-                tag="v6.1.5",
+                tag="v6.2.0",
                 channel="stable",
                 build_id=SAMPLE_BUILD_ID,
-                sequence=615,
+                sequence=620,
                 now_iso=SAMPLE_NOW,
                 minimal_v1=True,
             )
@@ -376,7 +376,7 @@ class MultiBoardOtaManifestTests(unittest.TestCase):
                 now_iso=SAMPLE_NOW,
                 merge_existing=stable_path,
             )
-            self.assertEqual(m2["channels"]["stable"]["version"], "6.1.5")
+            self.assertEqual(m2["channels"]["stable"]["version"], "6.2.0")
             self.assertEqual(m2["channels"]["beta"]["version"], "6.2.0-rc1")
             self.assertIn("glinet,gl-mt3600be", m2["channels"]["beta"]["boards"])
 
@@ -421,9 +421,9 @@ class MultiBoardOtaManifestTests(unittest.TestCase):
             with self.assertRaisesRegex(MOD.ManifestError, "Duplicate OTA image"):
                 MOD.build_multi_manifest(
                     release_dir=root,
-                    tag="v6.1.5",
+                    tag="v6.2.0",
                     build_id=SAMPLE_BUILD_ID,
-                    sequence=615,
+                    sequence=620,
                     now_iso=SAMPLE_NOW,
                 )
 

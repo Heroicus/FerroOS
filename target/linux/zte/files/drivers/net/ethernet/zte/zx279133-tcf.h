@@ -2,7 +2,7 @@
 /* G100S, ZX279133 only. Private to zx279133-woe.c.
  * Caller serializes the entire operation, including the shared SCH gate,
  * and owns cold-start quiescence, QMG readiness and the cleared DMA carveout.
- * No device discovery, traffic admission, queue shaping or power policy here.
+ * No device discovery, traffic admission or station ownership policy here.
  */
 #ifndef ZX279133_TCF_H
 #define ZX279133_TCF_H
@@ -10,6 +10,11 @@
 #define ZX133_TCF_GATE		0x00b8U
 #define ZX133_TCF_EXT		0x018cU
 #define ZX133_TCF_DESC		0x0190U
+#define ZX133_TCF_CFG		0x2c800U
+#define ZX133_TCF_FILL_TIME	0x2c828U
+#define ZX133_TCF_FILL_MASK	0x1fffU
+#define ZX133_TCF_CAP_MASK	0x3fffffU
+#define ZX133_TCF_DOZE_CAP	4096U
 #define ZX133_TCF_CMD		0x2c814U
 #define ZX133_TCF_DONE		0x2c818U
 #define ZX133_TCF_DATA		0x2c81cU
@@ -101,23 +106,36 @@ static int zx133_tcf_wait(void __iomem *nppt)
 	return v == U32_MAX ? -EIO : 0;
 }
 
-/* Table 0 = four-bit dequeue selector. Table 1 = queue count, read only.
+static inline bool zx133_tcf_private_qid(u16 qid)
+{
+	return (qid >= 25 && qid <= 63) || (qid >= 65 && qid <= 191);
+}
+
+/* OEM WOESCH RAM 0: dequeue selector, 1: read-only depth, 2/3: fill/cap.
  * Busy polling must never return success on timeout or all-ones MMIO.
  * The command is issued before the data write, not the other way round.
  */
-static int zx133_tcf_ind(void __iomem *nppt, u16 qid, bool count,
+static int zx133_tcf_ind(void __iomem *nppt, u16 qid, unsigned int table,
 			 bool write, u32 *data)
 {
+	static const u32 masks[] = {
+		0xfU, 0xffffU, ZX133_TCF_FILL_MASK, ZX133_TCF_CAP_MASK
+	};
 	u32 cmd, v;
 	int ret;
 
-	if (qid >= ZX133_TCF_QIDS || (write && (count || *data > 15)))
+	if (!nppt || !data || table >= ARRAY_SIZE(masks) || qid >= ZX133_TCF_QIDS ||
+	    (table >= 2 && !zx133_tcf_private_qid(qid)) ||
+	    (write && (table == 1 || *data > masks[table])))
 		return -EINVAL;
 	ret = zx133_tcf_wait(nppt);
 	if (ret)
 		return ret;
-	cmd = readl(nppt + ZX133_TCF_CMD) & ~0xffc001ffU;
-	cmd |= qid | (count ? BIT(22) : 0) | (write ? 0 : BIT(27));
+	cmd = readl(nppt + ZX133_TCF_CMD);
+	if (cmd == U32_MAX)
+		return -EIO;
+	cmd &= ~0xffc001ffU;
+	cmd |= qid | (table << 22) | (write ? 0 : BIT(27));
 	writel(cmd, nppt + ZX133_TCF_CMD);
 	if (write)
 		writel(*data, nppt + ZX133_TCF_DATA);
@@ -127,8 +145,103 @@ static int zx133_tcf_ind(void __iomem *nppt, u16 qid, bool count,
 	v = readl(nppt + ZX133_TCF_DATA);
 	if (v == U32_MAX)
 		return -EIO;
-	*data = v & (count ? 0xffffU : 0xfU);
+	*data = v & masks[table];
 	return 0;
+}
+
+static inline int zx133_tcf_shape_read(void __iomem *nppt, u16 qid,
+				       u32 *fill, u32 *cap)
+{
+	int ret = zx133_tcf_ind(nppt, qid, 2, false, fill);
+
+	return ret ? ret : zx133_tcf_ind(nppt, qid, 3, false, cap);
+}
+
+/* Keep the low refill rate in effect while changing the cap. Do not
+ * toggle global shaping: other stations may be transmitting concurrently.
+ */
+static inline int zx133_tcf_shape_write(void __iomem *nppt, u16 qid,
+					u32 fill, u32 cap, bool tighten)
+{
+	u32 got_fill, got_cap;
+	int ret;
+
+	if (tighten) {
+		ret = zx133_tcf_ind(nppt, qid, 2, true, &fill);
+		if (ret)
+			return ret;
+	}
+	ret = zx133_tcf_ind(nppt, qid, 3, true, &cap);
+	if (ret)
+		return ret;
+	if (!tighten) {
+		ret = zx133_tcf_ind(nppt, qid, 2, true, &fill);
+		if (ret)
+			return ret;
+	}
+	ret = zx133_tcf_shape_read(nppt, qid, &got_fill, &got_cap);
+	if (ret)
+		return ret;
+	return got_fill == fill && got_cap == cap ? 0 : -EIO;
+}
+
+/* Caller owns this private queue, holds np_ind_lock and has acquired SCH
+ * gate BIT(6). Enter once per doze interval; the saved pair belongs to
+ * this binding until a successful restore. A zero fill is NOT a pause API.
+ * -EUCLEAN means the queue must not be handed to another station.
+ */
+static inline int zx133_tcf_shape(void __iomem *nppt, u16 qid, bool doze,
+				  u32 *saved_fill, u32 *saved_cap)
+{
+	u32 cfg, timing, old_fill, old_cap, fill, cap;
+	int ret;
+
+	if (!nppt || !saved_fill || !saved_cap || saved_fill == saved_cap ||
+	    !zx133_tcf_private_qid(qid))
+		return -EINVAL;
+	if (!doze && (!*saved_fill || *saved_fill > ZX133_TCF_FILL_MASK ||
+		       !*saved_cap || *saved_cap > ZX133_TCF_CAP_MASK))
+		return -EINVAL;
+	if (readl(nppt + ZX133_TCF_EXT) & BIT(0))
+		return -EOPNOTSUPP;
+	if (readl(nppt + ZX133_TCF_GATE) & BIT(6))
+		return -EBUSY;
+	cfg = readl(nppt + ZX133_TCF_CFG);
+	timing = readl(nppt + ZX133_TCF_FILL_TIME);
+	if (cfg == U32_MAX || timing == U32_MAX)
+		return -EIO;
+	if (!(cfg & BIT(0)) || (timing & 0x3ffffU) != 0x400U)
+		return -EOPNOTSUPP;
+
+	ret = zx133_tcf_shape_read(nppt, qid, &old_fill, &old_cap);
+	if (ret)
+		return ret;
+	if (doze) {
+		/* Never relax a stricter or unknown pre-existing policy. */
+		if (!old_fill || !old_cap)
+			return -EOPNOTSUPP;
+		*saved_fill = old_fill;
+		*saved_cap = old_cap;
+		fill = 1;
+		cap = old_cap < ZX133_TCF_DOZE_CAP ? old_cap : ZX133_TCF_DOZE_CAP;
+	} else {
+		fill = *saved_fill;
+		cap = *saved_cap;
+		/* A foreign policy must not be overwritten on a stale retry. */
+		if ((old_fill != fill && old_fill != 1) ||
+		    (old_cap != cap && (cap < ZX133_TCF_DOZE_CAP ||
+					old_cap != ZX133_TCF_DOZE_CAP)))
+			return -EUCLEAN;
+	}
+	if (old_fill == fill && old_cap == cap)
+		return 0;
+	ret = zx133_tcf_shape_write(nppt, qid, fill, cap, doze);
+	if (!ret)
+		return 0;
+	/* Even a timed-out write may have landed. Verify the prior pair. */
+	if (zx133_tcf_shape_write(nppt, qid, old_fill, old_cap, !doze))
+		return -EUCLEAN;
+	return ret;
 }
 
 static int zx133_tcf_pending(void __iomem *nppt, u16 qid, u32 *count)
@@ -143,7 +256,7 @@ static int zx133_tcf_pending(void __iomem *nppt, u16 qid, u32 *count)
 	gate = readl(nppt + ZX133_TCF_GATE);
 	ret = zx133_tcf_update(nppt + ZX133_TCF_GATE, BIT(6), 0);
 	if (!ret)
-		ret = zx133_tcf_ind(nppt, qid, true, false, &value);
+		ret = zx133_tcf_ind(nppt, qid, 1, false, &value);
 	if (zx133_tcf_update(nppt + ZX133_TCF_GATE, BIT(6), gate))
 		return -EUCLEAN;
 	if (!ret)
@@ -298,7 +411,7 @@ static int zx133_tcf_selectors(void __iomem *nppt, struct zx133_tcf_state *st,
 
 	for (q = 0; q < (restore ? st->sel_num : ZX133_TCF_QIDS); q++) {
 		if (!restore) {
-			ret = zx133_tcf_ind(nppt, q, false, false, &value);
+			ret = zx133_tcf_ind(nppt, q, 0, false, &value);
 			if (ret)
 				return ret;
 			st->old_sel[q] = value;
@@ -307,13 +420,13 @@ static int zx133_tcf_selectors(void __iomem *nppt, struct zx133_tcf_state *st,
 		if (!st->old_sel[q])
 			continue;
 		value = restore ? st->old_sel[q] : 0;
-		ret = zx133_tcf_ind(nppt, q, false, true, &value);
+		ret = zx133_tcf_ind(nppt, q, 0, true, &value);
 		if (ret)
 			return ret;
 	}
 	/* Independent full pass also catches shared-RAM or address aliases. */
 	for (q = 0; q < (restore ? st->sel_num : ZX133_TCF_QIDS); q++) {
-		ret = zx133_tcf_ind(nppt, q, false, false, &value);
+		ret = zx133_tcf_ind(nppt, q, 0, false, &value);
 		if (ret)
 			return ret;
 		expect = restore ? st->old_sel[q] : 0;

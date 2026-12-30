@@ -1,0 +1,295 @@
+From: FerroOS <dev@ferroos.local>
+Subject: [PATCH] wifi: mt76: mt7996: direct-NAPI single-HIF IRQ and MCU poll dedup
+
+Eliminate the 2.0x irq_tasklet softirq amplification on single-HIF non-WED
+MT7993 silicon and remove redundant periodic MCU polling and empty tx_worker
+wakeups:
+1. Direct-NAPI HardIRQ & CSR unmask with edge-MSI safety:
+   - On single-HIF non-WED (!dev->hif2 && !mtk_wed_device_active()), handle
+     RX/TX interrupts directly in mt7996_irq_handler() under mmio.irq_lock,
+     mask only the fired bits in MT_INT_MASK_CSR, drain until
+     (MT_INT_SOURCE_CSR & irqmask) reads back zero (flushing posted PCIe
+     writes and guaranteeing IRQ_OUT drops low for edge-triggered MSI), and
+     schedule NAPI via napi_schedule_irqoff(). Abnormal/SER bits such as
+     MT_INT_MCU_CMD remain un-acked with MT_INT_MASK_CSR=0 and dispatch to
+     irq_tasklet.
+   - In mt7996_irq_enable(), write MT_INT_MASK_CSR directly on single-HIF
+     non-WED without scheduling irq_tasklet, then read back
+     MT_INT_SOURCE_CSR & mask and schedule irq_tasklet only if pending.
+   - Serialize the single-HIF non-WED fallback path in mt7996_irq_tasklet()
+     with mmio.irq_lock and edge-MSI readback check.
+   - Keep dual-HIF (dev->hif2) and WED paths unchanged.
+2. Deduplicate and throttle mt7996_mac_work():
+   - Move mt76_update_survey() out of the 100 ms watchdog fast tick into
+     the 1000 ms periodic bucket while keeping mt7996_zte_mru_replay(),
+     mt76_beacon_mon_check(), and mt76_tx_status_check() at 100 ms.
+   - Run device-wide PLE stats and UNI_ALL_STA_* / per-STA RSSI queries only
+     on the first running band at 1000 ms cadence, and skip STA MCU queries
+     when no stations are associated.
+3. Guard mt76_worker_schedule(&dev->mt76.tx_worker) in mt7996_mac_tx_free():
+   - Skip waking mt76-tx on pure-WOE HW TX_FREE events when zero host tokens
+     were freed and TX is not unblocked.
+
+diff --git a/mt7996/mac.c b/mt7996/mac.c
+--- a/mt7996/mac.c
++++ b/mt7996/mac.c
+@@ -1784,7 +1784,7 @@ mt7996_mac_tx_free(struct mt7996_dev *dev, void *data,
+ 	void *end = data + len;
+ 	bool wake = false, pair_r16 = false;
+ 	u16 total, count = 0, pair_start = 0;
+-	u32 hw_free = 0, host_free = 0;
++	u32 hw_free = 0, host_free = 0, total_host_free = 0;
+ 	const __le32 *first_drop = NULL;
+ 	u8 ver;
+ 
+@@ -1921,6 +1921,7 @@ next:
+ 				continue;
+ 
+ 			host_free++;
++			total_host_free++;
+ 			if (unlikely(pair_r16 && wcid && wcid->sta &&
+ 				     READ_ONCE(mt76_wcid_primary(wcid)->tx_inflight_limit)))
+ 				mt76_wcid_ps_hold_set(mdev, wcid,
+@@ -1941,7 +1942,8 @@ next:
+ 	if (wake)
+ 		mt76_set_tx_blocked(&dev->mt76, false);
+ 
+-	mt76_worker_schedule(&dev->mt76.tx_worker);
++	if (total_host_free || wake || !mt76_zte_woe_active(mdev))
++		mt76_worker_schedule(&dev->mt76.tx_worker);
+ 
+ 	list_for_each_entry_safe(skb, tmp, &free_list, list) {
+ 		skb_list_del_init(skb);
+@@ -3880,6 +3882,52 @@ static void mt7996_mac_airtime_request(struct mt7996_p
+ 	mt7996_mcu_get_all_sta_info(phy, UNI_ALL_STA_TXRX_AIR_TIME);
+ }
+ 
++static bool mt7996_mac_has_sta(struct mt7996_dev *dev)
++{
++	struct mt76_dev *mdev = &dev->mt76;
++	int i;
++
++	if (!mdev->vif_mask)
++		return false;
++
++	for (i = 0; i < ARRAY_SIZE(mdev->phys); i++) {
++		struct mt76_phy *mphy = mdev->phys[i];
++
++		if (mphy && mphy->num_sta)
++			return true;
++	}
++
++	return false;
++}
++
++static void mt76_update_survey_periodic(struct mt7996_phy *phy)
++{
++	struct mt76_phy *mphy = phy->mt76;
++
++	if (++mphy->mac_work_count < 10)
++		return;
++
++	mphy->mac_work_count = 0;
++
++	mt76_update_survey(mphy);
++	mt7996_mac_update_stats(phy);
++
++	if (!mt7996_mac_work_first_band(phy))
++		return;
++
++	mt7996_mac_update_ple_stats(phy->dev);
++	if (!mt7996_mac_has_sta(phy->dev))
++		return;
++
++	mt7996_mcu_get_all_sta_info(phy, UNI_ALL_STA_TXRX_RATE);
++	mt7996_mac_airtime_request(phy);
++	mt7996_mac_sta_poll(phy->dev);
++	mt7996_mcu_get_all_sta_info(phy, UNI_ALL_STA_TXRX_ADM_STAT);
++	if (mtk_wed_device_active(&phy->dev->mt76.mmio.wed) ||
++	    mt76_zte_woe_active(&phy->dev->mt76))
++		mt7996_mcu_get_all_sta_info(phy, UNI_ALL_STA_TXRX_MSDU_COUNT);
++}
++
+ void mt7996_mac_work(struct work_struct *work)
+ {
+ 	struct mt7996_phy *phy;
+@@ -3894,24 +3942,7 @@ void mt7996_mac_work(struct work_struct *work)
+ 	if (mphy->band_idx == MT_BAND1 && phy->dev->zte_mru_pending)
+ 		mt7996_zte_mru_replay(phy->dev);
+ 
+-	mt76_update_survey(mphy);
+-	if (++mphy->mac_work_count == 5) {
+-		mphy->mac_work_count = 0;
+-
+-		mt7996_mac_update_stats(phy);
+-		mt7996_mac_update_ple_stats(phy->dev);
+-
+-		mt7996_mcu_get_all_sta_info(phy, UNI_ALL_STA_TXRX_RATE);
+-		if (mt7996_mac_work_first_band(phy)) {
+-			mt7996_mac_airtime_request(phy);
+-			mt7996_mac_sta_poll(phy->dev);
+-			mt7996_mcu_get_all_sta_info(phy, UNI_ALL_STA_TXRX_ADM_STAT);
+-			if (mtk_wed_device_active(&phy->dev->mt76.mmio.wed) ||
+-			    mt76_zte_woe_active(&phy->dev->mt76))
+-				mt7996_mcu_get_all_sta_info(phy,
+-							    UNI_ALL_STA_TXRX_MSDU_COUNT);
+-		}
+-	}
++	mt76_update_survey_periodic(phy);
+ 
+ 	mutex_unlock(&mphy->dev->mutex);
+ 
+diff --git a/mt7996/mmio.c b/mt7996/mmio.c
+--- a/mt7996/mmio.c
++++ b/mt7996/mmio.c
+@@ -774,20 +774,39 @@ static void mt7996_irq_tasklet(struct tasklet_struct *
+ 		mtk_wed_device_irq_set_mask(wed, 0);
+ 		intr = mtk_wed_device_irq_get(wed, dev->mt76.mmio.irqmask);
+ 		intr |= (intr1 & ~MT_INT_TX_RX_DONE_EXT);
++	} else if (!dev->hif2) {
++		unsigned long flags;
++
++		spin_lock_irqsave(&dev->mt76.mmio.irq_lock, flags);
++		intr = mt76_rr(dev, MT_INT_SOURCE_CSR);
++		intr &= dev->mt76.mmio.irqmask;
++		if (intr)
++			mt76_wr(dev, MT_INT_SOURCE_CSR, intr);
++
++		mask = intr & MT_INT_RX_DONE_ALL;
++		if (intr & MT_INT_TX_DONE_MCU)
++			mask |= MT_INT_TX_DONE_MCU;
++		dev->mt76.mmio.irqmask &= ~mask;
++		mt76_wr(dev, MT_INT_MASK_CSR, dev->mt76.mmio.irqmask);
++		if (unlikely(mt76_rr(dev, MT_INT_SOURCE_CSR) &
++			     dev->mt76.mmio.irqmask))
++			tasklet_schedule(&dev->mt76.irq_tasklet);
++		spin_unlock_irqrestore(&dev->mt76.mmio.irq_lock, flags);
++
++		trace_dev_irq(&dev->mt76, intr,
++			      READ_ONCE(dev->mt76.mmio.irqmask));
++		goto dispatch;
+ 	} else {
+ 		mt76_wr(dev, MT_INT_MASK_CSR, 0);
+-		if (dev->hif2)
+-			mt76_wr(dev, MT_INT1_MASK_CSR, 0);
++		mt76_wr(dev, MT_INT1_MASK_CSR, 0);
+ 
+ 		intr = mt76_rr(dev, MT_INT_SOURCE_CSR);
+ 		intr &= dev->mt76.mmio.irqmask;
+ 		mt76_wr(dev, MT_INT_SOURCE_CSR, intr);
+-		if (dev->hif2) {
+-			intr1 = mt76_rr(dev, MT_INT1_SOURCE_CSR);
+-			intr1 &= dev->mt76.mmio.irqmask;
+-			mt76_wr(dev, MT_INT1_SOURCE_CSR, intr1);
+-			intr |= intr1;
+-		}
++		intr1 = mt76_rr(dev, MT_INT1_SOURCE_CSR);
++		intr1 &= dev->mt76.mmio.irqmask;
++		mt76_wr(dev, MT_INT1_SOURCE_CSR, intr1);
++		intr |= intr1;
+ 	}
+ 
+ 	trace_dev_irq(&dev->mt76, intr, dev->mt76.mmio.irqmask);
+@@ -797,6 +816,7 @@ static void mt7996_irq_tasklet(struct tasklet_struct *
+ 		mask |= MT_INT_TX_DONE_MCU;
+ 	mt7996_irq_disable(dev, mask);
+ 
++dispatch:
+ 	if (intr & MT_INT_TX_DONE_MCU)
+ 		napi_schedule(&dev->mt76.tx_napi);
+ 
+@@ -819,7 +839,65 @@ irqreturn_t mt7996_irq_handler(int irq, void *dev_inst
+ irqreturn_t mt7996_irq_handler(int irq, void *dev_instance)
+ {
+ 	struct mt7996_dev *dev = dev_instance;
++	struct mt76_dev *mdev = &dev->mt76;
++
++	if (!dev->hif2 && !mtk_wed_device_active(&mdev->mmio.wed)) {
++		u32 intr, total_intr = 0, mask;
++		bool sched_tasklet = false;
++		unsigned long flags;
++		int i;
++
++		if (!test_bit(MT76_STATE_INITIALIZED, &dev->mphy.state)) {
++			mt76_wr(dev, MT_INT_MASK_CSR, 0);
++			return IRQ_NONE;
++		}
+ 
++		/*
++		 * Drain enabled RX/TX bits directly in HardIRQ and loop until
++		 * (MT_INT_SOURCE_CSR & irqmask) reads back zero so edge-triggered
++		 * PCIe MSI can never stall with IRQ_OUT stuck high.
++		 */
++		spin_lock_irqsave(&mdev->mmio.irq_lock, flags);
++		while ((intr = mt76_rr(dev, MT_INT_SOURCE_CSR) &
++			       mdev->mmio.irqmask)) {
++			if (unlikely(intr & ~(MT_INT_RX_DONE_ALL |
++					      MT_INT_TX_DONE_MCU))) {
++				mt76_wr(dev, MT_INT_MASK_CSR, 0);
++				sched_tasklet = true;
++				break;
++			}
++
++			mt76_wr(dev, MT_INT_SOURCE_CSR, intr);
++			total_intr |= intr;
++
++			mask = intr & MT_INT_RX_DONE_ALL;
++			if (intr & MT_INT_TX_DONE_MCU)
++				mask |= MT_INT_TX_DONE_MCU;
++
++			mdev->mmio.irqmask &= ~mask;
++			mt76_wr(dev, MT_INT_MASK_CSR, mdev->mmio.irqmask);
++		}
++		spin_unlock_irqrestore(&mdev->mmio.irq_lock, flags);
++
++		if (!total_intr && !sched_tasklet)
++			return IRQ_NONE;
++
++		trace_dev_irq(mdev, total_intr, READ_ONCE(mdev->mmio.irqmask));
++
++		if (total_intr & MT_INT_TX_DONE_MCU)
++			napi_schedule_irqoff(&mdev->tx_napi);
++
++		for (i = 0; i < __MT_RXQ_MAX; i++) {
++			if (total_intr & MT_INT_RX(i))
++				napi_schedule_irqoff(&mdev->napi[i]);
++		}
++
++		if (unlikely(sched_tasklet))
++			tasklet_schedule(&mdev->irq_tasklet);
++
++		return IRQ_HANDLED;
++	}
++
+ 	if (mtk_wed_device_active(&dev->mt76.mmio.wed))
+ 		mtk_wed_device_irq_set_mask(&dev->mt76.mmio.wed, 0);
+ 	else
+diff --git a/mt7996/mt7996.h b/mt7996/mt7996.h
+--- a/mt7996/mt7996.h
++++ b/mt7996/mt7996.h
+@@ -1329,12 +1329,22 @@ static inline void mt7996_irq_enable(struct mt7996_dev
+ 
+ static inline void mt7996_irq_enable(struct mt7996_dev *dev, u32 mask)
+ {
+-	if (dev->hif2)
++	if (dev->hif2) {
+ 		mt7996_dual_hif_set_irq_mask(dev, false, 0, mask);
+-	else
++		tasklet_schedule(&dev->mt76.irq_tasklet);
++		return;
++	}
++
++	if (mtk_wed_device_active(&dev->mt76.mmio.wed)) {
+ 		mt76_set_irq_mask(&dev->mt76, 0, 0, mask);
++		tasklet_schedule(&dev->mt76.irq_tasklet);
++		return;
++	}
+ 
+-	tasklet_schedule(&dev->mt76.irq_tasklet);
++	mt76_set_irq_mask(&dev->mt76, MT_INT_MASK_CSR, 0, mask);
++	/* Flush the posted PCIe mask write and catch any edge latched while masked. */
++	if (unlikely(mt76_rr(dev, MT_INT_SOURCE_CSR) & mask))
++		tasklet_schedule(&dev->mt76.irq_tasklet);
+ }
+ 
+ static inline void mt7996_irq_disable(struct mt7996_dev *dev, u32 mask)

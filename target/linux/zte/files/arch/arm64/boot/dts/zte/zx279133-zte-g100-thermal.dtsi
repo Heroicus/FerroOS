@@ -18,7 +18,7 @@
 
 	thermal-zones {
 		soc-thermal {
-			polling-delay = <2000>;
+			polling-delay = <5000>;
 			polling-delay-passive = <1000>;
 
 			trips {

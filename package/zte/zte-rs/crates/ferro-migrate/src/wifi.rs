@@ -292,7 +292,7 @@ fn apply_usteer_rom_defaults(env: &Env) {
 
 /// S12 — `wifi_mru_and_fresh_baseline`:
 /// Patches `mt7996e zte_mru=1` (ONLY on MT7996/MT7993 boards), applies passive usteer ROM
-/// defaults if untouched, and sets fresh-only `ZWRT` open Wi-Fi + `EHT160` + `CN` + 802.11k/v
+/// defaults if untouched, and sets fresh-only `FerroOS` open Wi-Fi + `EHT160` + `CN` + 802.11k/v
 /// baseline. If no Wi-Fi PHY is present, skips cleanly without boot-looping!
 pub fn step_s12_wifi_mru_and_fresh_baseline(env: &Env, is_upgrade: bool) -> Result<(), String> {
     if !env.is_ferro_onu_board() || env.is_wired_only_taurus_board() {
@@ -357,7 +357,7 @@ pub fn step_s12_wifi_mru_and_fresh_baseline(env: &Env, is_upgrade: bool) -> Resu
         let dev = w.get(iface, "device").unwrap_or("").to_string();
         let band = w.section_by_name(&dev).and_then(wifi_device_band);
         if band != Some("6g") {
-            w.set(iface, "ssid", "ZWRT");
+            w.set(iface, "ssid", "FerroOS");
             w.set(iface, "encryption", "none");
             w.set(iface, "disabled", "0");
         }
@@ -1100,6 +1100,80 @@ pub fn step_wifi_mlo_sec_v615(env: &Env) -> Result<bool, String> {
     sys.set("@system[0]", "g100s_wifi_mlo_sec_v615", "1");
     sys.save_if_dirty()
         .map_err(|e| format!("v615 wifi mlo sec commit system failed: {e}"))?;
+
+    Ok(changed)
+}
+
+fn migrate_wireless_package_mlo_sae_mixed_v620(w: &mut UciPackage) -> bool {
+    let mut changed = false;
+    let iface_specs = collect_iface_specs(w);
+    for spec in iface_specs {
+        let is_mlo = is_truthy(w.get(&spec, "mlo"));
+        if !is_mlo {
+            continue;
+        }
+        if w.get(&spec, "encryption") == Some("sae-compat") {
+            changed |= w.set(&spec, "encryption", "sae-mixed");
+            if w.get(&spec, "ieee80211w") != Some("1") {
+                changed |= w.set(&spec, "ieee80211w", "1");
+            }
+        }
+    }
+    changed
+}
+
+/// Strict one-shot v6.2.0 MLO encryption upgrade (`system.@system[0].g100s_wifi_mlo_sae_mixed_v620 = '1'`):
+/// - Migrates legacy `mlo='1'` interfaces still carrying `encryption='sae-compat'` (which omits RSNO2
+///   and causes Qualcomm FastConnect 7900 Wi-Fi 7 phones to downgrade to single-link Wi-Fi 6 HE)
+///   to OEM-aligned `encryption='sae-mixed'` + `ieee80211w='1'` (WPA3-SAE-Transition), preserving
+///   `ssid`, `key`, `channel`, and non-MLO `sae-compat` BSSes untouched;
+/// - Atomically syncs `/etc/config/.zte-wifi7-original/` manifest digests;
+/// - Sets `g100s_wifi_mlo_sae_mixed_v620='1'` so any subsequent explicit user opt-in is never overridden.
+pub fn step_wifi_mlo_sae_mixed_v620(env: &Env) -> Result<bool, String> {
+    if !(env.has_mt7996_wifi7()
+        || env.is_g7715v5()
+        || env.is_bpi_r4_board()
+        || env.is_filogic_wifi7_board())
+    {
+        return Ok(false);
+    }
+    if sys_opt(env, "g100s_wifi_mlo_sae_mixed_v620").as_deref() == Some("1") {
+        return Ok(false);
+    }
+    if !has_committed_wifi_device(env) {
+        return Ok(false);
+    }
+
+    let old_live_bytes = fs::read(env.path("/etc/config/wireless")).unwrap_or_default();
+    let mut w = env
+        .load_uci("wireless")
+        .map_err(|e| format!("v620 wifi mlo sae-mixed load wireless failed: {e}"))?;
+    let old_owner_digest = compute_mlo_owner_digest(&w);
+    let changed = migrate_wireless_package_mlo_sae_mixed_v620(&mut w);
+    w.save_if_dirty()
+        .map_err(|e| format!("v620 wifi mlo sae-mixed commit wireless failed: {e}"))?;
+
+    if let Ok(live_bytes) = fs::read(env.path("/etc/config/wireless")) {
+        sync_mlo_backup_snapshot(
+            env,
+            &w,
+            old_owner_digest.as_deref(),
+            &old_live_bytes,
+            &live_bytes,
+            changed,
+            migrate_wireless_package_mlo_sae_mixed_v620,
+        );
+    }
+
+    let mut sys = env
+        .load_uci_or_empty("system")
+        .map_err(|e| format!("v620 wifi mlo sae-mixed load system failed: {e}"))?;
+    if sys.resolve_section("@system[0]").is_none() {
+        sys.add_unnamed_section("system");
+    }
+    sys.set("@system[0]", "g100s_wifi_mlo_sae_mixed_v620", "1");
+    sys.save_if_dirty()
+        .map_err(|e| format!("v620 wifi mlo sae-mixed commit system failed: {e}"))?;
 
     Ok(changed)
 }

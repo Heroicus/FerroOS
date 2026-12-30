@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
-// FerroOS 6.1.5 Global Proxy Workbench, Captive Portal, PPPoE Server & Shared Security Helpers
+// FerroOS 6.2.0 Global Proxy Workbench, Captive Portal, PPPoE Server & Shared Security Helpers
 
 import {
   h, copyText, clearEl, renderButton as mkBtn, renderModalActions as mkFoot,
@@ -72,14 +72,14 @@ export function mkSelect(opts, curVal, extra = {}) {
 }
 
 export function mkSwitch(title, desc, checked, onChange, disabled = false) {
-  const chk = h('input', { type: 'checkbox', class: 'apple-switch', checked: Boolean(checked), disabled: Boolean(disabled), onChange: onChange ? () => onChange(chk.checked) : null });
+  const chk = h('input', { type: 'checkbox', class: 'apple-switch', role: 'switch', checked: Boolean(checked), disabled: Boolean(disabled), onChange: onChange ? () => onChange(chk.checked) : null });
   chk.checked = Boolean(checked);
   return { row: renderSwitchRow(title, desc, chk), chk };
 }
 
 export function inlineToggle(checked, disabled, onToggle, aria) {
   const chk = h('input', {
-    type: 'checkbox', class: 'apple-switch', checked: Boolean(checked), disabled: Boolean(disabled),
+    type: 'checkbox', class: 'apple-switch', role: 'switch', checked: Boolean(checked), disabled: Boolean(disabled),
     ...(aria ? { 'aria-label': aria } : {}),
     onChange: async () => {
       const next = chk.checked;
@@ -93,10 +93,10 @@ export function inlineToggle(checked, disabled, onToggle, aria) {
 
 export function mkSecret({ label, placeholder, hasSaved, savedText = '已保存', clearText = '', disabled = false }) {
   const input = mkInput({ class: 'input mono', type: 'password', autocomplete: 'new-password', placeholder, disabled: Boolean(disabled) });
-  const clearChk = h('input', { type: 'checkbox', disabled: Boolean(disabled), onChange: () => { if (clearChk.checked) input.value = ''; input.disabled = Boolean(disabled) || clearChk.checked; } });
+  const clearChk = h('input', { type: 'checkbox', class: 'apple-switch', role: 'switch', disabled: Boolean(disabled), onChange: () => { if (clearChk.checked) input.value = ''; input.disabled = Boolean(disabled) || clearChk.checked; } });
   const wrap = h('div', { class: 'stack', style: { gap: '6px' } },
     mkField(label, h('div', { class: 'sec-input-row' }, input, renderPasswordToggle(input)), renderBadge(hasSaved ? 'ok' : 'muted', hasSaved ? savedText : '未配置')),
-    hasSaved && clearText ? h('label', { class: 'row t-caption t-muted', style: { gap: '6px', cursor: disabled ? 'not-allowed' : 'pointer' } }, clearChk, h('span', null, clearText)) : null
+    hasSaved && clearText ? h('label', { class: 'row t-caption t-muted', style: { gap: '8px', cursor: disabled ? 'not-allowed' : 'pointer' } }, clearChk, h('span', null, clearText)) : null
   );
   return { wrap, input, clearChk };
 }
@@ -438,7 +438,7 @@ function renderIpsecGwSection(ctx, gw, reload, activeProxy, track = null) {
       ),
       gw.sa_summary ? h('div', { class: 'soft-panel stack' },
         spread(h('strong', { class: 'sub-head' }, '活跃加密协商摘要（已脱敏）'), mkBtn('复制摘要', 'btn-sm btn-ghost', () => copyText(ctx, gw.sa_summary, '已复制协商摘要'))),
-        h('pre', { class: 'code-block sec-log-pre' }, gw.sa_summary)
+        h('pre', { class: 'code-block log-scroll' }, gw.sa_summary)
       ) : null
     )
   );
@@ -486,7 +486,7 @@ function directCidrs(input, version) {
 function directPanel(ctx, cfg, rp) {
   const supported = typeof cfg.direct_offload === 'boolean';
   const locked = rp || !supported;
-  const sw = mkSwitch('TPROXY 直连硬件旁路', supported ? '国内地址优先直连，符合条件的流量交给 ZCAM' : '当前设备未提供旁路配置',
+  const sw = mkSwitch('TPROXY 直连硬件旁路', supported ? '国内地址优先直连，符合条件的流量直接硬件加速转发' : '当前设备未提供旁路配置',
     cfg.direct_offload === true, null, locked);
   sw.chk.setAttribute('aria-label', 'TPROXY 直连硬件旁路');
   const field = (version, example) => {
@@ -630,7 +630,7 @@ async function openProxyDrawer(ctx, c, reload, ipsecOn = false, focusSub = false
       });
 
       const logText = fmtLog(d) || '暂无运行日志。';
-      const pre = h('pre', { class: 'code-block sec-log-pre' }, logText);
+      const pre = h('pre', { class: 'code-block log-scroll' }, logText);
 
       const advanced = h('details', { class: 'proxy-more', open: wantFocus || !hasSaved },
         h('summary', null, '订阅、端口与配置文件'));
@@ -752,7 +752,7 @@ function buildEnginesCard(ctx, apps, reload, ipsecOn = false, track = null) {
       if (c.wu && wp > 0) chips.push(h('span', { class: 'sec-chip' }, `面板 :${wp}`));
       if (!inst && hasSaved && cfgBytes > 0) chips.push(h('span', { class: 'sec-chip' }, fmtBytes(cfgBytes)));
     } else {
-      chips.push(h('span', { class: 'sec-chip' }, c.cfg));
+      chips.push(h('span', { class: 'sec-chip' }, c.json ? 'JSON 配置' : 'YAML 配置'));
     }
     const subPrev = a.sub_url_preview || a.sub_url_host || '';
     if (a.has_sub_url && subPrev) {
@@ -787,20 +787,305 @@ function buildEnginesCard(ctx, apps, reload, ipsecOn = false, track = null) {
   );
 }
 
+const NPU_CARRIERS = [
+  { value: 'fou', label: 'UDP FOU 硬件直通 (28B · NAT 推荐)' },
+  { value: 'gue', label: 'UDP GUE 硬件直通 (32B · 扩展头)' },
+  { value: 'ip6tnl', label: 'IPv6 4in6 硬件直通 (40B · 现网零改)' },
+];
+const NPU_CARRIER_LBL = {
+  fou: 'UDP FOU 硬件直通',
+  gue: 'UDP GUE 硬件直通',
+  ip6tnl: 'IPv6 4in6 硬件直通',
+};
+
+function openNpuProxyModal(ctx, npu, reload) {
+  const rp = isReplay(ctx);
+  const nameIn = mIn(npu.name || '', '如 Tokyo-NPU-01', rp);
+  const carS = mkSelect(NPU_CARRIERS, npu.carrier || 'fou', { disabled: rp, 'aria-label': 'NPU 隧道载体' });
+  const v4In = mIn(npu.server_v4 || '', 'VPS 公网 IPv4（FOU/GUE 必填）', rp);
+  const v6In = mIn(npu.server_v6 || '', 'VPS 公网 IPv6（4in6 必填）', rp);
+  const udpIn = nIn(npu.udp_port ?? 51820, 1, 65535, '51820', rp);
+  const ctrlIn = nIn(npu.ctrl_port ?? 51821, 1, 65535, '51821', rp);
+  const tunIn = mIn(npu.tunnel_v4 || '10.251.0.2/30', '10.251.0.2/30', rp);
+  const grpIn = mIn(npu.clash_vps_group || 'NPU-VPS', 'NPU-VPS', rp);
+  const cnDns = mIn(npu.cn_dns || '223.5.5.5', '223.5.5.5', rp);
+  const vpsDns = mIn(npu.vps_dns || '10.251.0.1', '10.251.0.1', rp);
+  const modeS = mkSelect(
+    [{ value: 'split', label: '国内直连 / 海外 NPU 硬件分流' }, { value: 'global', label: '全局 NPU 硬件转发' }],
+    npu.route_mode === 'global' ? 'global' : 'split',
+    { disabled: rp }
+  );
+  const splitSw = mkSwitch(
+    'Clash 大脑分流共存',
+    'VPS 策略组走零 CPU 硬件转发，机场策略组保留 Mihomo Fake-IP 共存',
+    npu.clash_split_brain !== false,
+    null,
+    rp
+  );
+  const psk = mkSecret({
+    label: '控制面 HMAC 密钥 (PSK)',
+    placeholder: npu.has_psk ? '已配置（留空不变）' : '与 VPS 端一致的 PSK',
+    hasSaved: Boolean(npu.has_psk),
+    savedText: '已配置',
+    clearText: '清空 PSK',
+    disabled: rp,
+  });
+
+  const v4Field = mkField('VPS 公网 IPv4', v4In);
+  const v6Field = mkField('VPS 公网 IPv6', v6In);
+  const udpField = mkField('数据 UDP 端口 (FOU/GUE)', udpIn);
+  const grpField = mkField('Clash VPS 策略组名', grpIn);
+
+  const syncCarrierFields = () => {
+    const isV6 = carS.value === 'ip6tnl';
+    v4In.disabled = rp || isV6;
+    udpIn.disabled = rp || isV6;
+    v6In.disabled = rp || !isV6;
+    v4Field.hidden = isV6;
+    v4Field.style.display = isV6 ? 'none' : '';
+    udpField.hidden = isV6;
+    udpField.style.display = isV6 ? 'none' : '';
+    v6Field.hidden = !isV6;
+    v6Field.style.display = isV6 ? '' : 'none';
+    grpIn.disabled = rp || !splitSw.chk.checked;
+  };
+  carS.addEventListener('change', syncCarrierFields);
+  splitSw.chk.addEventListener('change', syncCarrierFields);
+  syncCarrierFields();
+
+  const saveB = sBtn('保存配置', 'btn-primary', async () => {
+    const car = carS.value;
+    const isV6 = car === 'ip6tnl';
+    const s4 = v4In.value.trim();
+    const s6 = v6In.value.trim();
+    if (!isV6 && !validIpv4(s4)) return warn(ctx, 'UDP FOU/GUE 载体须填写有效 VPS IPv4', v4In);
+    if (isV6 && !s6.includes(':')) return warn(ctx, 'IPv6 4in6 载体须填写有效 VPS IPv6', v6In);
+    if (!isV6 && !intRange(udpIn.value, 1, 65535)) return warn(ctx, '数据 UDP 端口须为 1–65535', udpIn);
+    if (!intRange(ctrlIn.value, 1, 65535)) return warn(ctx, '心跳端口须为 1–65535', ctrlIn);
+    if (tunIn.value.trim() && !validIpv4Cidr(tunIn.value.trim())) return warn(ctx, '隧道网段须为有效 IPv4 CIDR', tunIn);
+    const pl = {
+      action: 'save',
+      name: nameIn.value.trim(),
+      carrier: car,
+      server_v4: s4,
+      server_v6: s6,
+      udp_port: isV6 ? (+npu.udp_port || 51820) : +udpIn.value,
+      ctrl_port: +ctrlIn.value,
+      tunnel_v4: tunIn.value.trim() || '10.251.0.2/30',
+      route_mode: modeS.value,
+      clash_split_brain: splitSw.chk.checked,
+      clash_vps_group: grpIn.value.trim() || 'NPU-VPS',
+      cn_dns: cnDns.value.trim() || '223.5.5.5',
+      vps_dns: vpsDns.value.trim() || '10.251.0.1',
+    };
+    const pv = psk.input.value.trim();
+    if (psk.clearChk.checked) pl.clear_psk = true;
+    else if (pv) pl.psk = pv;
+    await postAct(
+      ctx,
+      `${SEC_API}npu-proxy`,
+      pl,
+      'NPU 硬件隧道配置已保存',
+      async () => { ctx.store.closeModal(); await reload(); },
+      saveB
+    );
+  }, rp);
+
+  ctx.store.openModal('NPU 硬件隧道 · 节点与载体配置', stk(
+    fgrid(mkField('节点名称', nameIn), mkField('隧道硬件载体', carS), v4Field, v6Field),
+    fgrid(udpField, mkField('控制心跳 UDP 端口', ctrlIn), mkField('隧道内网 IPv4 (CIDR)', tunIn), grpField),
+    mkField('出站分流模式', modeS, null, 'NPU 硬件流表直通转发，零 CPU 额外开销'),
+    splitSw.row,
+    psk.wrap,
+    fgrid(mkField('国内直连 DNS', cnDns), mkField('VPS 隧道纯净 DNS', vpsDns))
+  ), mkFoot(ctx, saveB));
+}
+
+function renderNpuProxySection(ctx, npu, reload, activeProxy, track = null) {
+  const rp = isReplay(ctx);
+  const en = Boolean(npu.enabled);
+  const up = en && Boolean(npu.tunnel_up);
+  const failover = Boolean(npu.failover_active);
+  const carrier = String(npu.carrier || 'fou').toLowerCase();
+  const carrierLabel = NPU_CARRIER_LBL[carrier] || carrier.toUpperCase();
+  const hwFlows = Number(npu.hw_flows || 0);
+  const hwBytes = Number(npu.hw_bytes || 0);
+  const routedPkts = Number(npu.routed_packets || 0);
+  const vpsDoms = Number(npu.clash_vps_domains || 0);
+  const airDoms = Number(npu.clash_airport_domains || 0);
+  const splitOn = npu.clash_split_brain !== false;
+  const rtt = npu.heartbeat_rtt_ms != null ? Number(npu.heartbeat_rtt_ms) : null;
+  const coexist = Boolean(npu.tproxy_coexist || activeProxy);
+  const tone = failover ? 'danger' : up ? 'ok' : en ? 'warn' : 'muted';
+  const lbl = failover ? '故障旁路' : up ? (hwFlows > 0 ? '已连接 · 零 CPU 卸载' : '已连接') : en ? '等待就绪' : '未开启';
+  const wrap = (fn) => (track ? track(fn) : fn());
+
+  const runAct = (payload, text, trig, onFail) => {
+    if (rp) return;
+    return wrap(async () => {
+      if (trig) trig.disabled = true;
+      try {
+        const r = await ctx.api.post(`${SEC_API}npu-proxy`, payload, LONG_OPTS);
+        ctx.store.toast(r?.message || `已${text}`, 'ok');
+        await reload();
+        return r;
+      } catch (e) {
+        ctx.store.toast(`${text}失败：${errMsg(e)}`, 'danger');
+        if (trig) trig.disabled = rp;
+        onFail?.();
+        return null;
+      }
+    });
+  };
+
+  const sw = h('input', {
+    type: 'checkbox',
+    class: 'apple-switch',
+    checked: en,
+    disabled: rp,
+    'aria-label': 'NPU 硬件隧道开关',
+    onChange: async () => {
+      if (sw.checked) {
+        await runAct({ action: 'up' }, '开启', sw, () => { sw.checked = false; });
+        return;
+      }
+      sw.checked = true;
+      confirmModal(ctx, {
+        title: '关闭 NPU 硬件隧道',
+        message: '关闭将撤除硬件隧道与分流规则并恢复宽带直连，确认关闭吗？',
+        confirmLabel: '确认关闭',
+        onConfirm: () => wrap(async () => {
+          const r = await ctx.api.post(`${SEC_API}npu-proxy`, { action: 'down' }, LONG_OPTS);
+          ctx.store.toast(r?.message || '已关闭', 'ok');
+          await reload();
+        }),
+      });
+    },
+  });
+  sw.checked = en;
+
+  const uriIn = mkInput({
+    class: 'input mono',
+    disabled: rp,
+    'aria-label': 'ferro-npu 导入链接',
+    placeholder: '粘贴 VPS 脚本输出的 ferro-npu://... 一键导入配置',
+  });
+  const impB = sBtn('一键导入', 'btn-sm btn-primary', async () => {
+    const raw = uriIn.value.trim();
+    if (!raw.startsWith('ferro-npu://')) return warn(ctx, '链接须以 ferro-npu:// 开头', uriIn);
+    const r = await runAct({ action: 'import_uri', uri: raw }, '导入节点', impB);
+    if (r) uriIn.value = '';
+  }, rp);
+  const expB = sBtn('导出链接', 'btn-sm', async () => {
+    const r = await runAct({ action: 'export_uri' }, '导出链接', expB);
+    if (r?.uri) copyText(ctx, r.uri, '已复制 ferro-npu:// 导入链接');
+  }, rp || (!npu.server_v4 && !npu.server_v6));
+
+  const carSel = mkSelect(NPU_CARRIERS, carrier, {
+    disabled: rp,
+    'aria-label': '切换隧道载体',
+    onChange: async () => {
+      await runAct({ action: 'save', carrier: carSel.value }, '切换载体', carSel, () => {
+        carSel.value = carrier;
+      });
+    },
+  });
+
+  const isG = npu.route_mode === 'global';
+  const setMode = (next) => {
+    if (rp || next === (isG ? 'global' : 'split')) return;
+    return runAct({ action: 'set_mode', route_mode: next }, '切换分流模式');
+  };
+  const sBtnMode = h('button', { type: 'button', class: `subtab${!isG ? ' active' : ''}`, disabled: rp, onClick: () => setMode('split') }, '国内直连 / 海外 NPU');
+  const gBtnMode = h('button', { type: 'button', class: `subtab${isG ? ' active' : ''}`, disabled: rp, onClick: () => setMode('global') }, '全局 NPU 转发');
+
+  const splitSwitch = mkSwitch(
+    'Clash 大脑分流（与 Mihomo 零冲突共存）',
+    coexist
+      ? '已检测到 Mihomo 运行：VPS 组走零 CPU 硬件转发，机场组保留 Mihomo Fake-IP'
+      : '自动将 Clash VPS 策略组域名导向硬件加速隧道，降低 CPU 负载',
+    splitOn,
+    async (next) => {
+      await runAct({ action: 'save', clash_split_brain: next }, next ? '开启 Clash 大脑分流' : '关闭 Clash 大脑分流', splitSwitch.chk, () => {
+        splitSwitch.chk.checked = !next;
+      });
+    },
+    rp
+  );
+  splitSwitch.chk.setAttribute('aria-label', 'Clash 大脑分流开关');
+
+  const epTxt = carrier === 'ip6tnl'
+    ? (npu.server_v6 || '未配置 IPv6')
+    : (npu.server_v4 ? `${npu.server_v4}:${npu.udp_port || 51820}` : '未配置 IPv4');
+
+  const syncB = sBtn('同步 Clash 规则', 'btn-sm', () => runAct({ action: 'sync_clash' }, '同步 Clash 规则', syncB), rp, { style: ACT_BTN_STYLE });
+  const hbB = sBtn('心跳探测', 'btn-sm', () => runAct({ action: 'heartbeat' }, '心跳探测', hbB), rp || !npu.has_psk, { style: ACT_BTN_STYLE });
+  const rcB = sBtn('重连隧道', 'btn-sm', () => runAct({ action: 'restart' }, '重连隧道', rcB), rp || !en, { style: ACT_BTN_STYLE });
+
+  return renderCard(
+    mkHead(
+      headB('NPU 硬件隧道 · 零 CPU', tone, lbl, true),
+      rowBox(
+        10,
+        h('label', { class: 'row t-caption t-muted', style: { gap: '6px', cursor: rp ? 'not-allowed' : 'pointer' } }, h('span', null, '总开关'), sw),
+        sBtn('节点配置', 'btn-sm btn-primary', () => openNpuProxyModal(ctx, npu, reload), rp)
+      )
+    ),
+    stk(
+      failover ? renderAlert('danger', 'NPU 隧道心跳超时（已自动旁路直连）', npu.failover_reason || 'VPS 连续心跳失败，已撤回隧道劫持防断网，恢复后自动接管。') : null,
+      telGrid([
+        ['隧道载体与接口', carrierLabel, `隧道网段 ${npu.tunnel_v4 || '10.251.0.2/30'}`, tone === 'muted' ? 'neutral' : tone],
+        ['NPU 硬件卸载', `${fmtNum(hwFlows)} 条流 · ${fmtBytes(hwBytes)}`, npu.zcam_ready ? `硬件引擎就绪 · 分流 ${fmtNum(routedPkts)} 包` : `分流 ${fmtNum(routedPkts)} 包 · 零 CPU 数据面`, hwFlows > 0 ? 'ok' : 'info'],
+        ['Clash 大脑分流', splitOn ? `VPS ${fmtNum(vpsDoms)} 域名` : '独立分流模式', splitOn ? `机场共存 ${fmtNum(airDoms)} 域名 · 策略组 ${npu.clash_vps_group || 'NPU-VPS'}` : '按 GeoIP / 默认海外规则分流', splitOn ? 'ok' : 'neutral'],
+        ['VPS 漂移心跳', rtt != null ? `${rtt} ms` : (npu.has_psk ? '就绪待测' : '未配 PSK'), coexist ? 'Mihomo TPROXY 共存已激活' : `远端 ${epTxt}`, rtt != null ? 'ok' : 'neutral'],
+      ]),
+      h('div', { class: 'sec-panel stack', style: { gap: '8px' } },
+        spread(h('strong', { class: 'sub-head' }, 'VPS 一键导入 (ferro-npu://)'), expB),
+        h('div', { class: 'sec-input-row' }, uriIn, impB),
+        muted('在服务端运行一键部署脚本或按向导完成服务端部署后，复制输出的导入链接粘贴即可')
+      ),
+      h('div', { class: 'sec-panel sec-endpoint-strip' },
+        h('div', { class: 'sec-ep-chain' },
+          h('span', { class: 't-caption t-muted' }, '硬件载体'),
+          carSel,
+          renderBadge(coexist ? 'ok' : 'info', coexist ? '与 Mihomo 零冲突共存' : '零 CPU 硬件直通')
+        ),
+        h('div', { class: 'subtabs sym-subtabs', role: 'group', 'aria-label': 'NPU 分流模式' }, sBtnMode, gBtnMode)
+      ),
+      splitSwitch.row,
+      spread(
+        muted(npu.name ? `节点 ${npu.name} · ${epTxt}` : `远端 ${epTxt}`, true),
+        rowBox(8, syncB, hbB, rcB)
+      )
+    )
+  );
+}
+
 export async function renderGlobalProxyView(ctx, forceTab = null) {
   const vs = ctx?.viewState || {};
   const requested = new URLSearchParams((ctx.store.getState?.().route?.hash || '').split('?')[1] || '').get('core');
   const selected = PROXY_CORES.find(c => c.id === requested);
-  let tab = forceTab === 'ipsec' ? 'ipsec' : selected && !vs.proxyOpened ? 'proxy' : ['ipsec', 'proxy'].includes(vs.proxyTab) ? vs.proxyTab : null;
+  let tab = forceTab === 'npu' ? 'npu' : forceTab === 'ipsec' ? 'ipsec' : selected && !vs.proxyOpened ? 'proxy' : ['npu', 'ipsec', 'proxy'].includes(vs.proxyTab) ? vs.proxyTab : null;
   const { busy, track } = mkBusy();
   const { host, refresh } = createRevMount(async (reload) => {
-    const [gwRes, appRes] = await Promise.allSettled([ctx.api.get(`${SEC_API}ipsec-gw`), ctx.api.get(`${APP_API}?app=all`)]);
+    const [npuRes, gwRes, appRes] = await Promise.allSettled([
+      ctx.api.get(`${SEC_API}npu-proxy`),
+      ctx.api.get(`${SEC_API}ipsec-gw`),
+      ctx.api.get(`${APP_API}?app=all`),
+    ]);
     const apps = appRes.status === 'fulfilled' && Array.isArray(appRes.value?.apps) ? appRes.value.apps : [];
+    const npu = npuRes.status === 'fulfilled' ? (npuRes.value || {}) : {};
+    const npuOk = npuRes.status === 'fulfilled';
     const gw = gwRes.status === 'fulfilled' ? (gwRes.value || {}) : {};
     const gwOk = gwRes.status === 'fulfilled';
     if (gwOk && Array.isArray(gw.network_alerts)) {
       ctx.store.setNetworkAlerts?.(gw.network_alerts);
+    } else if (npuOk && Array.isArray(npu.network_alerts)) {
+      ctx.store.setNetworkAlerts?.(npu.network_alerts);
     }
+    const npuEn = npuOk && Boolean(npu.enabled);
+    const npuUp = npuEn && Boolean(npu.tunnel_up);
+    const npuHwFlows = Number(npu.hw_flows || 0);
     const ipsecEn = gwOk && Boolean(gw.enabled);
     const ipsecUp = Boolean(gw.installed) && ipsecEn && Boolean(gw.tunnel_up);
     const hwOn = ipsecUp && Boolean(gw.hw_enabled) && Number(gw.hw_packets || 0) > 0;
@@ -810,10 +1095,12 @@ export async function renderGlobalProxyView(ctx, forceTab = null) {
       return !a?.installed && Boolean(a?.has_saved_config || a?.has_sub_url || Number(a?.config_bytes || 0) > 0);
     });
     const activeProxy = apps.find((a) => PROXY_CORES.some((c) => c.id === a.id) && a.installed && a.running && ['tproxy', 'tun', 'mixed'].includes(String(a.mode || 'tproxy').toLowerCase()));
-    if (tab === null) tab = vs.proxyTab = ipsecEn ? 'ipsec' : (anyRun || anySavedProxy) ? 'proxy' : 'ipsec';
+    if (tab === null) tab = vs.proxyTab = npuEn ? 'npu' : ipsecEn ? 'ipsec' : (anyRun || anySavedProxy) ? 'proxy' : 'ipsec';
 
+    const npuNode = npuOk ? renderNpuProxySection(ctx, npu, reload, activeProxy || null, track) : renderLoadError('NPU 硬件隧道 · 零 CPU', npuRes.reason, reload);
     const gwNode = gwOk ? renderIpsecGwSection(ctx, gw, reload, activeProxy || null, track) : renderLoadError('硬件加密加速 IPsec 分流网关', gwRes.reason, reload);
     const engNode = appRes.status === 'rejected' ? renderLoadError('订阅分流代理内核', appRes.reason, reload) : buildEnginesCard(ctx, apps, reload, ipsecEn, track);
+    const npuB = !npuOk ? ['warn', '异常'] : npu.failover_active ? ['danger', '故障旁路'] : npuUp ? ['ok', npuHwFlows > 0 ? `零 CPU · ${fmtNum(npuHwFlows)} 流` : '已连接'] : npuEn ? ['warn', '待就绪'] : ['muted', '未开启'];
     const ipB = !gwOk ? ['warn', '异常'] : !gw.installed ? ['warn', '未安装'] : (gw.dataplane_blackhole || gw.failover_active) ? ['danger', '故障旁路'] : hwOn ? ['ok', '运行中 · 硬件加速'] : ipsecUp ? ['ok', '已连接'] : ipsecEn ? ['warn', '待建连'] : ['muted', '未开启'];
     const pxB = appRes.status === 'rejected' ? ['warn', '读取异常'] : anyRun ? ['ok', `运行中 · ${anyRun.t}`] : anySavedProxy ? ['warn', `待恢复 · ${anySavedProxy.t}`] : ['muted', '未启用'];
 
@@ -824,7 +1111,8 @@ export async function renderGlobalProxyView(ctx, forceTab = null) {
         b.el.className = `sec-plan-btn${b.id === tab ? ' is-active' : ''}`;
         b.el.setAttribute('aria-pressed', String(b.id === tab));
       }
-      clearEl(panel); panel.appendChild(tab === 'proxy' ? engNode : gwNode);
+      clearEl(panel);
+      panel.appendChild(tab === 'npu' ? npuNode : tab === 'proxy' ? engNode : gwNode);
     };
     const mkScen = (id, title, [t, l], spec) => {
       const el = h('button', { type: 'button', class: 'sec-plan-btn', onClick: () => { if (tab !== id) { tab = vs.proxyTab = id; sync(); } } },
@@ -833,7 +1121,8 @@ export async function renderGlobalProxyView(ctx, forceTab = null) {
       );
       btns.push({ id, el }); return el;
     };
-    const sw = h('div', { class: 'sec-plan-grid' },
+    const sw = h('div', { class: 'sec-plan-grid is-3' },
+      mkScen('npu', 'NPU 硬件隧道 · 零 CPU', npuB, 'UDP FOU/GUE · IPv6 4in6 · Clash 大脑'),
       mkScen('ipsec', 'IPsec 专线', ipB, '硬件加密与智能分流'),
       mkScen('proxy', '订阅代理', pxB, 'Mihomo · Sing-box · Xray')
     );

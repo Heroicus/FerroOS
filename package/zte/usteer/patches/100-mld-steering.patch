@@ -358,12 +358,39 @@
  
  	uloop_timeout_set(timeout, config.local_sta_update);
  }
-@@ -837,22 +1013,67 @@
+@@ -837,28 +1013,97 @@ usteer_check_node_enabled(struct usteer_local_node *ln)
  	usteer_node_run_update_script(&ln->node);
  }
  
--static void
++static bool
++usteer_want_notify_response(void)
++{
++	return config.probe_steering || config.assoc_steering ||
++	       config.min_snr != 0;
++}
++
+ static void
 -usteer_register_node(struct ubus_context *ctx, const char *name, uint32_t id)
++usteer_local_node_sync_notify(struct ubus_context *ctx,
++			      struct usteer_local_node *ln)
++{
++	bool enabled = !ln->node.disabled;
++	bool shared_ap = usteer_shared_ap(&ln->node);
++	bool want_notify = enabled && !shared_ap && usteer_want_notify_response();
++	bool answer_btq = enabled && !want_notify && !shared_ap;
++
++	if (!ctx)
++		return;
++
++	blob_buf_init(&b, 0);
++	blobmsg_add_u32(&b, "notify_response", want_notify ? 1 : 0);
++	ubus_invoke(ctx, ln->obj_id, "notify_response", b.head, NULL, NULL, 1000);
++
++	blob_buf_init(&b, 0);
++	blobmsg_add_u8(&b, "answer", answer_btq);
++	ubus_invoke(ctx, ln->obj_id, "bss_transition_query_answer", b.head, NULL, NULL, 1000);
++}
++
 +static void node_list_cb(struct ubus_context *ctx, struct ubus_object_data *obj, void *priv);
 +static struct uloop_timeout rediscover;
 +static unsigned int retry_delay;
@@ -391,17 +418,15 @@
  	struct usteer_node_handler *h;
  	const char *iface;
  	int offset = sizeof("hostapd.") - 1;
--
 +	char path_copy[256];
 +	struct usteer_link_identity link = {};
-+
+ 
 +	if (strncmp(name, "hostapd.", offset) || !name[offset] || strlen(name) >= sizeof(path_copy))
 +		return;
 +	/* A nested ubus request can invalidate the discovery callback's path. */
 +	name = strcpy(path_copy, name);
  	iface = name + offset;
 -	if (strncmp(name, "hostapd.", iface - name) != 0)
--		return;
 +	blob_buf_init(&b, 0);
 +	ln = avl_find_element(&local_nodes, name, ln, node.avl);
 +	if (ln && ln->obj_id == id)
@@ -411,7 +436,7 @@
 +	if (ubus_invoke(ctx, id, "get_status", b.head, read_link_cb, &link, 1000) ||
 +	    !link.replied) {
 +		schedule_discovery();
-+		return;
+ 		return;
 +	}
 +	if (link.invalid || (link.mld && !link_name_matches(&link, name)) ||
 +	    !if_nametoindex(link.mld ? link.ifname : iface)) {
@@ -431,11 +456,21 @@
 +	}
  	ln->ifindex = if_nametoindex(ln->iface);
  
+-	blob_buf_init(&b, 0);
+-	blobmsg_add_u32(&b, "notify_response", 1);
+-	ubus_invoke(ctx, id, "notify_response", b.head, NULL, NULL, 1000);
+-
  	blob_buf_init(&b, 0);
-@@ -878,6 +1099,18 @@
- }
+ 	blobmsg_add_u8(&b, "neighbor_report", 1);
+ 	blobmsg_add_u8(&b, "link_measurement", 1);
+@@ -875,6 +1120,19 @@ usteer_register_node(struct ubus_context *ctx, const char *name, uint32_t id)
  
- static void
+ 	ln->node.disabled = true;
+ 	usteer_check_node_enabled(ln);
++	usteer_local_node_sync_notify(ctx, ln);
++}
++
++static void
 +usteer_register_node(struct ubus_context *ctx, const char *name, uint32_t id)
 +{
 +	if (registering) {
@@ -445,13 +480,10 @@
 +	registering = true;
 +	register_one_node(ctx, name, id);
 +	registering = false;
-+}
-+
-+static void
- usteer_event_handler(struct ubus_context *ctx, struct ubus_event_handler *ev,
- 		    const char *type, struct blob_attr *msg)
- {
-@@ -894,6 +1127,8 @@
+ }
+ 
+ static void
+@@ -894,6 +1152,8 @@ usteer_event_handler(struct ubus_context *ctx, struct ubus_event_handler *ev,
  		return;
  
  	path = blobmsg_data(tb[1]);
@@ -460,9 +492,44 @@
  	usteer_register_node(ctx, path, blobmsg_get_u32(tb[0]));
  }
  
+@@ -958,7 +1218,7 @@ void config_get_node_up_script(struct blob_buf *buf)
+ 
+ void config_set_ssid_list(struct blob_attr *data)
+ {
+-	struct usteer_local_node *ln;
++	struct usteer_local_node *ln, *tmp;
+ 
+ 	free(config.ssid_list);
+ 
+@@ -967,8 +1227,10 @@ void config_get_node_up_script(struct blob_buf *buf)
+ 	else
+ 		config.ssid_list = NULL;
+ 
+-	avl_for_each_element(&local_nodes, ln, node.avl)
++	avl_for_each_element_safe(&local_nodes, ln, node.avl, tmp) {
+ 		usteer_check_node_enabled(ln);
++		usteer_local_node_sync_notify(ubus_ctx, ln);
++	}
+ }
+ 
+ void config_get_ssid_list(struct blob_buf *buf)
 --- a/main.c
 +++ b/main.c
-@@ -99,6 +99,7 @@
+@@ -87,18 +87,19 @@ void usteer_init_defaults(void)
+ 	config.sta_block_timeout = 30 * 1000;
+ 	config.local_sta_timeout = 120 * 1000;
+ 	config.measurement_report_timeout = 120 * 1000;
+-	config.local_sta_update = 1 * 1000;
++	config.local_sta_update = 3 * 1000;
+ 	config.max_retry_band = 5;
+ 	config.max_neighbor_reports = 8;
+ 	config.seen_policy_timeout = 30 * 1000;
+ 	config.band_steering_threshold = 5;
+ 	config.load_balancing_threshold = 0;
+-	config.remote_update_interval = 1000;
++	config.remote_update_interval = 3000;
+ 	config.initial_connect_delay = 0;
+ 	config.remote_node_timeout = 10;
  
  	config.steer_reject_timeout = 60000;
  

@@ -878,12 +878,15 @@ impl GponMacHal {
     }
 
     fn grant_to_bwmap(&self, grant: &GrantEntry, is_last: bool) -> GponBwmapEntry {
-        let max_byte = self.family.upstream_frame_bytes().saturating_sub(1);
-        let start = grant.start_time.min(max_byte) as u16;
+        // ZX279201 TDBA `mapa_gpon`/`mapb_gpon` always runs on the fixed 19,440-tick clock
+        // (`0..=19_439`, 1 byte/tick in GPON and 2 bytes/tick in GPON-SYM). Never clamp against
+        // physical 38,880 wire bytes, which would encode out-of-frame grants past TDBA_ASC_CFG.
+        let max_tick = DBA_FRAME_BYTES.saturating_sub(1);
+        let start = grant.start_time.min(max_tick) as u16;
         let stop = grant
             .start_time
             .saturating_add(grant.grant_size.saturating_sub(1))
-            .min(max_byte) as u16;
+            .min(max_tick) as u16;
         let f = grant.flags;
         let dbr = if (f & grant_flags::DBR_MODE1) != 0 {
             2
@@ -1314,24 +1317,35 @@ impl GponActivationFsm {
             .collect();
         active.sort_by_key(|s| s.onu_id);
 
+        const INTER_BURST_GAP: u32 = 144; // OEM SetDbaMode(3) BrustGap = 0x90
+        const OMCI_TICKS: u32 = 192;
         let mut grants = Vec::with_capacity(active.len() * 2);
-        let mut cursor: u32 = 120;
-        let max_bytes = hal.family().upstream_frame_bytes().saturating_sub(64);
+        let head_margin: u32 = if active.len() >= 2 { INTER_BURST_GAP } else { 128 };
+        let mut cursor: u32 = head_margin;
+        let fixed = head_margin
+            .saturating_add(OMCI_TICKS.saturating_mul(active.len() as u32))
+            .saturating_add(INTER_BURST_GAP.saturating_mul(active.len().saturating_sub(1) as u32));
         let slot_size: u32 = if active.is_empty() {
             0
         } else {
-            ((max_bytes.saturating_sub(cursor)) / (active.len() as u32 * 2)).clamp(64, 2048)
+            (DBA_FRAME_BYTES.saturating_sub(fixed) / active.len() as u32).clamp(64, 2048)
         };
 
         for sess in active {
-            grants.push(GrantEntry::data_burst(sess.omci_gem_id, cursor, 128));
-            cursor = cursor.saturating_add(160);
-            grants.push(GrantEntry::data_burst(
-                sess.traffic_alloc_id,
-                cursor,
-                slot_size,
-            ));
-            cursor = cursor.saturating_add(slot_size + 32);
+            grants.push(GrantEntry {
+                alloc_or_llid: sess.omci_gem_id,
+                start_time: cursor,
+                grant_size: OMCI_TICKS,
+                flags: grant_flags::FIRST_OF_BURST | grant_flags::PLOAM_OR_REPORT | grant_flags::DBR_EN,
+            });
+            cursor = cursor.saturating_add(OMCI_TICKS);
+            grants.push(GrantEntry {
+                alloc_or_llid: sess.traffic_alloc_id,
+                start_time: cursor,
+                grant_size: slot_size,
+                flags: grant_flags::LAST_OF_BURST | grant_flags::DBR_EN,
+            });
+            cursor = cursor.saturating_add(slot_size + INTER_BURST_GAP);
         }
         hal.program_bwmap(self.pon, &grants)
     }
@@ -2014,5 +2028,39 @@ mod tests {
         let bus_ok = Arc::new(InMemoryBus::new_zx279201());
         let hal_ok = GponMacHal::new(bus_ok, PonFamily::Gpon).unwrap();
         assert!(matches!(hal_ok.init_link(1), Err(OltError::InvalidArg(_))));
+    }
+
+    #[test]
+    fn gpon_sym_grant_to_bwmap_clamps_to_tdba_19440_tick_ceiling() {
+        let bus = Arc::new(InMemoryBus::new_zx279201());
+        let hal = GponMacHal::new(bus.clone(), PonFamily::GponSym).unwrap();
+        hal.init_link(0).unwrap();
+
+        // Even if a caller passes coordinates >= 19_440 (e.g. mistakenly using 38_880 wire bytes),
+        // GponMacHal must clamp to the 19_439 hardware TDBA tick ceiling and set only rate_mode.
+        let grants = [
+            GrantEntry {
+                alloc_or_llid: 2,
+                start_time: 19_504,
+                grant_size: 192,
+                flags: grant_flags::FIRST_OF_BURST
+                    | grant_flags::LAST_OF_BURST
+                    | grant_flags::PLOAM_OR_REPORT,
+            },
+        ];
+        hal.program_bwmap(0, &grants).unwrap();
+        let active_b = (bus.peek_reg(reg::TDBA_CBAS) & (1 << 16)) != 0;
+        let sub = if active_b {
+            reg::SUB_TDBA_MAPB
+        } else {
+            reg::SUB_TDBA_MAPA
+        };
+        let words = bus.peek_indir(IndirBase::GponTdba, 0, sub as u16, 0).unwrap();
+        let entry = GponBwmapEntry::decode_words([words[0], words[1]]);
+        assert_eq!(entry.start_time, 19_439);
+        assert_eq!(entry.stop_time, 19_439);
+        assert!(entry.rate_mode);
+        assert!(!entry.sym_mode);
+        assert!(entry.end_of_frm && entry.end_of_map);
     }
 }

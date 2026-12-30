@@ -4,10 +4,11 @@ Subject: [PATCH] net: zx279133: add MT7993 HW RRO 3.1 WOE RX (D-16c) NPU offload
 Implement the ZX279133 kernel-side support for MT7993 HW RRO 3.1 unified
 rxdmad_c WOE RX (D-16c) offload:
 - Freeze and export the cross-module C ABI in include/linux/zte_woe.h
-  (ZTE_WOE_RX_RRO_V31_API, zte_woe_rx_rro_bind/unbind, SER part1/drain/part2,
-  zte_wltbl_sta_ta_alias_add/del, zte_wifi_sta_get_hw_stats).
+  (ZTE_WOE_RX_RRO_V31_API, ZTE_WIFI_RX_TRAP_INFO_NAPI, zte_woe_rx_rro_bind/unbind,
+  SER part1/drain/part2, zte_wltbl_sta_ta_alias_add/del, zte_wifi_sta_get_hw_stats).
 - Fix woe_set_rx_wr_index() RX_CPU_RD_SOFT (0x5354) deadlock, enforce strict
-  zx133_woe_rx_irq() ordering (read RD -> rd_cb -> RX_CPU_RD_SOFT -> clear),
+  zx133_woe_rx_irq() ordering (read RD -> rd_cb -> RX_CPU_RD_SOFT -> clear)
+  with real RD/RX_CNT_ENTER progress tracking for SPI 173 storm protection,
   set RING_STEP_CFG BIT(1), implement ring-0-only RRO bind/unbind and full
   OEM SER part1 / IDM drain / part2 (with TCF-clean WOE_CTRL & SER register
   teardown), and add 64-bit accumulated enter/sop/eop debugfs telemetry.
@@ -16,6 +17,8 @@ rxdmad_c WOE RX (D-16c) offload:
 - Add MLO Link-MAC (TA) SDT 0x6e aliases sharing primary STA SDT 0x67 slots,
   race-free disconnect/rekey teardown flushing, MLD child-vport parent
   resolution for TUN XDP uplink & roam_flush.
+- Keep IDM group 1 (lan_napi) strictly excluded from Wi-Fi Q11 even under XSK,
+  and pass active NAPI pointer in zte_wifi_rx_trap_info.napi for GRO.
 - Use spin_lock_bh/spin_unlock_bh for wifi_rx_rls_lock to prevent single-core
   do_softirq() self-deadlock when recycle callbacks use BH locks.
 - Add NETDEV_PCPU_STAT_DSTATS accounting in zx279133-idm.c and
@@ -57,14 +60,34 @@ Signed-off-by: FerroOS Kernel Team <dev@ferroos.local>
  #define ZX133_CRM_IDM_WOE_RST		0x2c0010U /* active-low BIT(25+b)|BIT(28+b) per-band IDM WOE reset */
  #define ZX_IDM_REORDER_RLS_ACK01	0x007cU /* [15:0]=ring0, [31:16]=ring1 */
  #define ZX_IDM_REORDER_RLS_CNT0		0x008cU
-@@ -595,4 +606,24 @@
+@@ -433,6 +444,10 @@
+ 	u32 token_count;
+ 	u32 tx_buf_size;
+ };
++
++struct napi_struct;
++
++#define ZTE_WIFI_RX_TRAP_INFO_NAPI 1
+ 
+ struct zte_wifi_rx_trap_info {
+ 	u8 trap_type;		/* 0x62 = Origin Desc, 0x63 = Reorder Desc */
+@@ -440,6 +455,7 @@
+ 	u8 source_port;		/* 49 (WOE0/Band0) .. 54 */
+ 	u8 reorder_flag;	/* 1 if IDM desc word1 BIT(29) is set */
+ 	u8 low_power_flag;	/* 1 if Queue 15 13B low-power RX_DMAD */
++	struct napi_struct *napi;
+ };
+ 
+ typedef void (*zte_wifi_rx_trap_cb_t)(void *priv,
+@@ -594,5 +610,25 @@
+ int woe_handle_tx_free_by_buffer_addr(u32 woe_id, u32 buf_pa);
  int woe_handle_tx_free_set_woe_reg(u32 woe_id, u32 val);
  int woe_handle_wifidmad_tx_done(u32 woe_id);
- 
++
 +#define ZTE_WOE_RX_RRO_V31_API 1
 +
 +typedef void (*zte_woe_rx_rd_cb_t)(void *priv, u32 woe_id, u32 rd_idx);
-+
+ 
 +/* MT7993 HW RRO 3.1 unified rxdmad_c WOE RX (D-16c) hooks */
 +int zte_woe_rx_rro_bind(u32 woe_id, dma_addr_t desc_pa, u32 depth,
 +			u32 buf_sz, zte_woe_rx_rd_cb_t rd_cb, void *priv);
@@ -1198,10 +1221,11 @@ Signed-off-by: FerroOS Kernel Team <dev@ferroos.local>
  #include <linux/ip.h>
  #include <linux/ipv6.h>
  #include <linux/interrupt.h>
-@@ -32,6 +33,15 @@
+@@ -31,6 +32,15 @@
+ #include <uapi/linux/zte_npu_ctl.h>
  
  #include "zx279133.h"
- 
++
 +static inline void zx279133_ndev_rx_stats_add(struct net_device *dev,
 +					      unsigned int len)
 +{
@@ -1210,11 +1234,10 @@ Signed-off-by: FerroOS Kernel Team <dev@ferroos.local>
 +	else if (dev->pcpu_stat_type == NETDEV_PCPU_STAT_DSTATS && dev->dstats)
 +		dev_dstats_rx_add(dev, len);
 +}
-+
+ 
  void zx279133_idm_set_masked(struct zx279133_eth *eth, u32 mask, bool masked)
  {
- 	void __iomem *idm = eth->base + ZX279133_IDM_BASE;
-@@ -955,14 +965,26 @@
+@@ -955,15 +965,27 @@
  	int headroom;
  	u16 meta0_hi;
  	u8 raw_port = (word1 >> 16) & 0x3fU;
@@ -1228,7 +1251,7 @@ Signed-off-by: FerroOS Kernel Team <dev@ferroos.local>
  	bool is_v6, csum_valid = false, route_hit = false;
  	bool has_tun_hint = !!(meta3 & ZX279133_PPU_META3_TUN_HINT);
  	bool hw_dport_ok;
-+
+ 
 +	if (!(word1 & BIT(29)) &&
 +	    raw_port >= ZX279133_WIFI_VPORT_BASE &&
 +	    raw_port <= ZX279133_WIFI_DYN_VPORT_MAX) {
@@ -1242,9 +1265,10 @@ Signed-off-by: FerroOS Kernel Team <dev@ferroos.local>
 +		     lan_port >= ZX279133_WIFI_VPORT_BASE &&
 +		     lan_port <= ZX279133_WIFI_VPORT_MAX &&
 +		     (ctx->lan_port_mask & BIT_ULL(lan_port));
- 
++
  	if (unlikely(queue >= ZX279133_IDM_CPU_RX_QUEUES || len < ETH_HLEN))
  		return false;
+ 	if (likely(!(meta3 & hint_mask) &&
 @@ -1395,9 +1417,7 @@
  	if (!wifi_vport) {
  		dev_sw_netstats_rx_add(rx_ndev, len);
@@ -1300,7 +1324,15 @@ Signed-off-by: FerroOS Kernel Team <dev@ferroos.local>
  					trap_priv = READ_ONCE(eth->wifi_rx_trap_priv);
  					if (trap_cb && trap_priv) {
  						struct zte_wifi_rx_trap_info tinfo = {
-@@ -2282,11 +2307,14 @@
+@@ -2005,6 +2030,7 @@
+ 							.source_port = source_port,
+ 							.reorder_flag = reorder_flag ? 1U : 0U,
+ 							.low_power_flag = low_power_flag ? 1U : 0U,
++							.napi = napi,
+ 						};
+ 
+ 						trap_cb(trap_priv, &tinfo, skb);
+@@ -2282,11 +2308,14 @@
  				zx279133_nppt_l2br_observe_skb(eth, rx_ndev,
  							       skb);
  			skb->protocol = eth_type_trans(skb, rx_ndev);
@@ -1319,7 +1351,7 @@ Signed-off-by: FerroOS Kernel Team <dev@ferroos.local>
  			if (companion_rcu_held)
  				rcu_read_unlock();
  		}
-@@ -2470,7 +2498,6 @@
+@@ -2470,7 +2499,6 @@
  	void __iomem *ring_mem;
  	zte_wifi_rx_recycle_cb_t cb;
  	void *priv;
@@ -1327,7 +1359,7 @@ Signed-off-by: FerroOS Kernel Team <dev@ferroos.local>
  	u32 cnt, idx, i, pass, max_rings;
  
  	if (!eth || !eth->idm_mem)
-@@ -2479,11 +2506,11 @@
+@@ -2479,11 +2507,11 @@
  	if (ring >= max_rings)
  		return;
  
@@ -1341,7 +1373,7 @@ Signed-off-by: FerroOS Kernel Team <dev@ferroos.local>
  		return;
  	}
  
-@@ -2500,7 +2527,7 @@
+@@ -2500,7 +2528,7 @@
  		dma_rmb();
  		idx = eth->wifi_rx_rls_idx[ring] &
  		      (ZX_IDM_REORDER_RLS_RING_DEPTH - 1U);
@@ -1350,13 +1382,13 @@ Signed-off-by: FerroOS Kernel Team <dev@ferroos.local>
  			for (i = 0; i < cnt; i++) {
  				u32 pa = be32_to_cpu((__force __be32)
  						     readl_relaxed(ring_mem + idx * 4U));
-@@ -2540,9 +2567,133 @@
+@@ -2540,7 +2568,131 @@
  		if (cnt < ZX_IDM_REORDER_RLS_POLL_CAP)
  			break;
  	}
 -	spin_unlock_irqrestore(&eth->wifi_rx_rls_lock[ring], flags);
 +	spin_unlock_bh(&eth->wifi_rx_rls_lock[ring]);
- }
++}
 +
 +int zx279133_idm_wifi_rx_ser_drain(struct zx279133_eth *eth, u32 *drained_out)
 +{
@@ -1369,7 +1401,7 @@ Signed-off-by: FerroOS Kernel Team <dev@ferroos.local>
 +		*drained_out = 0;
 +	if (!eth || !eth->idm_mem || eth->is_zx279132)
 +		return -EOPNOTSUPP;
- 
++
 +	idm = eth->base + ZX279133_IDM_BASE;
 +	max_r = ZX279133_WIFI_MAX_RLS_RINGS;
 +
@@ -1480,11 +1512,26 @@ Signed-off-by: FerroOS Kernel Team <dev@ferroos.local>
 +	if (drained_out)
 +		*drained_out = total_drained;
 +	return ret;
-+}
-+
+ }
+ 
  static int zx279133_idm_rx_poll_group(struct zx279133_eth *eth,
- 				      struct napi_struct *napi,
- 				      unsigned int group, int budget)
+@@ -2551,8 +2703,14 @@
+ 	bool xdp_redirect = false;
+ 	bool xdp_tx = false;
+ 	bool xsk = !!eth->xsk_pool;
+-	u32 mask = xsk ? ZX279133_IDM_NAPI_MASK :
+-		   group ? ZX279133_IDM_DIRECT_RX_MASK : ZX279133_IDM_LOCAL_MASK;
++	/*
++	 * Group 0 (eth->napi) is the sole owner of Wi-Fi trap Q11
++	 * (ZX279133_WIFI_IDM_PUNT_Q) even when XSK is active; never allow
++	 * group 1 (eth->lan_napi) to poll Q11 concurrently into trap_cb.
++	 */
++	u32 mask = group ?
++		   (ZX279133_IDM_DIRECT_RX_MASK & ~BIT(ZX279133_WIFI_IDM_PUNT_Q)) :
++		   (xsk ? ZX279133_IDM_NAPI_MASK : ZX279133_IDM_LOCAL_MASK);
+ 	u32 unmask = group ? mask : (mask | ZX279133_IDM_WIFI_MASK);
+ 	unsigned int cpu = raw_smp_processor_id();
+ 	u8 cursor = eth->rx_poll_cursor[group];
 --- a/drivers/net/ethernet/zte/zx279133-woe.c
 +++ b/drivers/net/ethernet/zte/zx279133-woe.c
 @@ -223,6 +223,7 @@
@@ -1495,16 +1542,17 @@ Signed-off-by: FerroOS Kernel Team <dev@ferroos.local>
  
  	/* Ring pointers (protected by tx_lock) */
  	u32 buf_ring_wr;
-@@ -260,6 +261,8 @@
+@@ -260,6 +261,9 @@
  	/* Optional registered Wi-Fi driver callbacks */
  	const struct zte_woe_wifi_ops *wifi_ops;
  	void *wifi_priv;
 +	zte_woe_rx_rd_cb_t rx_rd_cb;
 +	void *rx_rd_priv;
++	u32 last_rx_irq_rd;
  
  	/* Softirq RX buffer recycle (avoids HardIRQ page_pool/page_frag free) */
  	struct tasklet_struct rx_recycle_tasklet;
-@@ -319,6 +322,16 @@
+@@ -319,6 +323,16 @@
  	int shared_tx_irq;
  	int shared_rx_irq;
  	u32 shared_irq_users;
@@ -1521,7 +1569,7 @@ Signed-off-by: FerroOS Kernel Team <dev@ferroos.local>
  	bool fmt_133_programmed;
  	bool tkpla_initialized;
  	spinlock_t tkpla_lock;
-@@ -533,7 +546,9 @@
+@@ -533,7 +547,9 @@
  	writel(0x00000000U, w->base + ZX133_WOE_TXD_LOC_RSVD1);
  	writel(0x00000801U, w->base + ZX133_WOE_SDP0_LOC_DMAD);
  	writel(0x00002801U, w->base + ZX133_WOE_SDP1_LOC_DMAD);
@@ -1532,7 +1580,7 @@ Signed-off-by: FerroOS Kernel Team <dev@ferroos.local>
  
  	/*
  	 * OEM f7005mv3/np.ko woeExtModeQueueInit + woeOtherSetting:
-@@ -972,6 +987,36 @@
+@@ -972,6 +988,36 @@
  	if (notify_rx && ops && ops->notify_rx_ready) {
  		tasklet_hi_schedule(&p->rx_recycle_tasklet);
  		ops->notify_rx_ready(priv, p->woe_id);
@@ -1569,7 +1617,7 @@ Signed-off-by: FerroOS Kernel Team <dev@ferroos.local>
  	}
  }
  
-@@ -993,16 +1038,31 @@
+@@ -993,16 +1039,32 @@
  	 * clearing 0x5050 and re-unmasking 0x504c / GIC SPI 173.
  	 */
  	if (READ_ONCE(w->rx_133_irq_throttled)) {
@@ -1599,12 +1647,13 @@ Signed-off-by: FerroOS Kernel Team <dev@ferroos.local>
 +				rd_cb(rd_priv, i, rd);
 +			spin_lock_irqsave(&p->tx_lock, pflags);
 +			writel(rd, w->base + ZX133_WOE_RX_CPU_RD_SOFT(ring));
++			p->last_rx_irq_rd = rd;
 +			if (rro_bound && i == 0U)
 +				zx133_woe_rx_rro_cnt_sample_locked(w);
  			spin_unlock_irqrestore(&p->tx_lock, pflags);
  		}
  	}
-@@ -1028,6 +1088,8 @@
+@@ -1028,6 +1090,8 @@
  		writel(tx_int_en, w->base + ZX133_WOE_TX_INT_EN);
  	}
  	if (w->rx_133_irq_throttled) {
@@ -1613,7 +1662,7 @@ Signed-off-by: FerroOS Kernel Team <dev@ferroos.local>
  		healed_rx = true;
  		w->rx_133_irq_throttled = false;
  		w->consec_empty_133_rx_irqs = 0;
-@@ -1037,6 +1099,11 @@
+@@ -1037,6 +1101,11 @@
  			struct zte_woe_port_ctx *p = &w->ports[i];
  			u32 ring = zte_woe_133_ring(i);
  
@@ -1625,7 +1674,7 @@ Signed-off-by: FerroOS Kernel Team <dev@ferroos.local>
  			if (!READ_ONCE(p->enabled))
  				continue;
  			rx_int_en |= ZX133_WOE_RX_INT_DESC_Q(ring);
-@@ -1405,10 +1472,11 @@
+@@ -1405,10 +1474,12 @@
  		struct zte_woe_port_ctx *p = &w->ports[i];
  		u32 ring = zte_woe_133_ring(i);
  		u32 rbit = ZX133_WOE_RX_INT_DESC_Q(ring);
@@ -1635,10 +1684,11 @@ Signed-off-by: FerroOS Kernel Team <dev@ferroos.local>
  		void *priv;
  		unsigned long flags;
 -		bool do_rx_ready = false;
++		bool rd_progressed = false;
  		u32 rd;
  
  		if (!(raw_sta & rbit))
-@@ -1417,46 +1485,76 @@
+@@ -1417,47 +1488,93 @@
  		handled_mask |= rbit;
  		atomic64_inc(&p->rx_irq_count);
  
@@ -1651,6 +1701,10 @@ Signed-off-by: FerroOS Kernel Team <dev@ferroos.local>
 +		 *     and legacy notify_rx_ready()
 +		 *  3. Write RX_CPU_RD_SOFT(ring) = rd
 +		 *  4. Clear 0x5050 = ~BIT(1 + ring) + readl barrier
++		 *
++		 * Only mark any_progressed when RD or RX_CNT_ENTER actually
++		 * advanced so a stuck level-high SPI 173 trips the storm
++		 * circuit-breaker instead of livelocking CPU0.
 +		 */
 +		spin_lock_irqsave(&p->tx_lock, flags);
  		rd = readl(w->base + ZX133_WOE_RX_DESC_Q_RD(ring));
@@ -1661,30 +1715,42 @@ Signed-off-by: FerroOS Kernel Team <dev@ferroos.local>
 +		rd_priv = p->rx_rd_priv;
  		ops = p->wifi_ops;
  		priv = p->wifi_priv;
-+		spin_unlock_irqrestore(&p->tx_lock, flags);
-+
-+		if (rd_cb) {
-+			rd_cb(rd_priv, i, rd);
-+			any_progressed = true;
-+		}
- 		if (ops && ops->notify_rx_ready) {
+-		if (ops && ops->notify_rx_ready) {
 -			do_rx_ready = true;
-+			ops->notify_rx_ready(priv, i);
- 			any_progressed = true;
+-			any_progressed = true;
++		if (rd != p->last_rx_irq_rd) {
++			p->last_rx_irq_rd = rd;
++			rd_progressed = true;
  		}
++		if (i == 0U && READ_ONCE(w->rx_rro_bound)) {
++			u64 prev_enter = w->rx_rro_enter_acc;
 +
-+		spin_lock_irqsave(&p->tx_lock, flags);
-+		if (i == 0U && READ_ONCE(w->rx_rro_bound))
 +			zx133_woe_rx_rro_cnt_sample_locked(w);
-+		writel(rd, w->base + ZX133_WOE_RX_CPU_RD_SOFT(ring));
-+		writel(~rbit, w->base + ZX133_WOE_RX_THROW_INT_CLR);
-+		(void)readl(w->base + ZX133_WOE_RX_THROW_INT_STA);
++			if (w->rx_rro_enter_acc != prev_enter)
++				rd_progressed = true;
++		}
  		spin_unlock_irqrestore(&p->tx_lock, flags);
  
 -		/* Defer IDM RX release polling to softirq */
 -		tasklet_hi_schedule(&p->rx_recycle_tasklet);
 -		if (do_rx_ready)
--			ops->notify_rx_ready(priv, i);
++		if (rd_cb) {
++			rd_cb(rd_priv, i, rd);
++			if (rd_progressed)
++				any_progressed = true;
++		}
++		if (ops && ops->notify_rx_ready) {
+ 			ops->notify_rx_ready(priv, i);
++			if (!READ_ONCE(w->rx_rro_bound) || rd_progressed)
++				any_progressed = true;
++		}
++
++		spin_lock_irqsave(&p->tx_lock, flags);
++		writel(rd, w->base + ZX133_WOE_RX_CPU_RD_SOFT(ring));
++		writel(~rbit, w->base + ZX133_WOE_RX_THROW_INT_CLR);
++		(void)readl(w->base + ZX133_WOE_RX_THROW_INT_STA);
++		spin_unlock_irqrestore(&p->tx_lock, flags);
++
 +		/* Defer legacy slab IDM RX release polling to softirq */
 +		if (!READ_ONCE(w->rx_rro_bound))
 +			tasklet_hi_schedule(&p->rx_recycle_tasklet);
@@ -1721,15 +1787,17 @@ Signed-off-by: FerroOS Kernel Team <dev@ferroos.local>
 +			rd = readl(w->base + ZX133_WOE_RX_DESC_Q_RD(ring));
 +			rd_cb = p->rx_rd_cb;
 +			rd_priv = p->rx_rd_priv;
-+			spin_unlock_irqrestore(&p->tx_lock, flags);
+ 			spin_unlock_irqrestore(&p->tx_lock, flags);
 +			if (rd_cb)
 +				rd_cb(rd_priv, i, rd);
 +			spin_lock_irqsave(&p->tx_lock, flags);
++			p->last_rx_irq_rd = rd;
 +			writel(rd, w->base + ZX133_WOE_RX_CPU_RD_SOFT(ring));
- 			spin_unlock_irqrestore(&p->tx_lock, flags);
++			spin_unlock_irqrestore(&p->tx_lock, flags);
  		}
  
-@@ -1682,7 +1780,7 @@
+ 		spin_lock_irqsave(&w->hw_reg_lock, hflags);
+@@ -1682,7 +1799,7 @@
  					return ret;
  				}
  			}
@@ -1738,7 +1806,7 @@ Signed-off-by: FerroOS Kernel Team <dev@ferroos.local>
  				ret = request_irq(w->shared_rx_irq,
  						  zx133_woe_rx_irq, 0,
  						  "zx-woe-rx", w);
-@@ -1692,6 +1790,7 @@
+@@ -1692,6 +1809,7 @@
  					mutex_unlock(&w->lock);
  					return ret;
  				}
@@ -1746,7 +1814,7 @@ Signed-off-by: FerroOS Kernel Team <dev@ferroos.local>
  			}
  		}
  		w->shared_irq_users++;
-@@ -1772,8 +1871,11 @@
+@@ -1772,8 +1890,11 @@
  				enable_irq(w->shared_rx_irq);
  			if (w->shared_tx_irq > 0)
  				free_irq(w->shared_tx_irq, w);
@@ -1759,7 +1827,7 @@ Signed-off-by: FerroOS Kernel Team <dev@ferroos.local>
  			tasklet_kill(&w->tkpla_tasklet);
  		} else {
  			if (w->shared_tx_irq > 0)
-@@ -2605,6 +2707,7 @@
+@@ -2605,6 +2726,7 @@
  				  (p->hw_tx_doorbell ? 0U : BIT(ring));
  		unsigned long hflags;
  		u32 v;
@@ -1767,7 +1835,7 @@ Signed-off-by: FerroOS Kernel Team <dev@ferroos.local>
  		bool any_still_on = false;
  		unsigned int i;
  
-@@ -2623,10 +2726,20 @@
+@@ -2623,10 +2745,20 @@
  		writel(v, w->base + ZX133_WOE_TX_RING_EN);
  
  		v = readl(w->base + ZX133_WOE_RX_RING_EN);
@@ -1792,7 +1860,7 @@ Signed-off-by: FerroOS Kernel Team <dev@ferroos.local>
  		writel(v, w->base + ZX133_WOE_RX_RING_EN);
  
  		if (!w->tx_133_irq_throttled) {
-@@ -2645,10 +2758,15 @@
+@@ -2645,10 +2777,15 @@
  			/*
  			 * Never leave BIT(0) (rx_desc_throw_int_en) or
  			 * BIT(12:7) (rx_pcie_int_en) enabled in 0x504c.
@@ -1809,7 +1877,7 @@ Signed-off-by: FerroOS Kernel Team <dev@ferroos.local>
  				writel(~ZX133_WOE_RX_INT_DESC_Q(ring),
  				       w->base + ZX133_WOE_RX_THROW_INT_CLR);
  				(void)readl(w->base + ZX133_WOE_RX_THROW_INT_STA);
-@@ -2660,12 +2778,18 @@
+@@ -2660,12 +2797,18 @@
  		}
  
  		val = readl(w->base + ZX133_WOE_CTRL);
@@ -1830,7 +1898,7 @@ Signed-off-by: FerroOS Kernel Team <dev@ferroos.local>
  		writel(val, w->base + ZX133_WOE_CTRL);
  		if (w->paired_ports && enable) {
  			(void)readl(w->base + ZX133_WOE_CTRL);
-@@ -3432,28 +3556,471 @@
+@@ -3432,28 +3575,475 @@
  	struct zte_woe_dev *w = READ_ONCE(g_zte_woe);
  	struct zte_woe_port_ctx *p;
  	unsigned long flags;
@@ -1934,7 +2002,7 @@ Signed-off-by: FerroOS Kernel Team <dev@ferroos.local>
 +	writel(ZX133_WOE_RX_CLR_ALL_VAL, w->base + ZX133_WOE_RX_THROW_INT_CLR);
 +	(void)readl(w->base + ZX133_WOE_RX_THROW_INT_STA);
 +	spin_unlock_irqrestore(&w->hw_reg_lock, hflags);
- 
++
 +	if (nppt) {
 +		v = readl(nppt + ZX133_SPA_WOE_RING2BAND_SEL);
 +		v &= ~0x3U; /* ring 0 -> band 0 (FREE_RING2) */
@@ -1971,6 +2039,7 @@ Signed-off-by: FerroOS Kernel Team <dev@ferroos.local>
 +
 +	mutex_lock(&w->lock);
 +	spin_lock_irqsave(&p->tx_lock, flags);
++	p->last_rx_irq_rd = 0;
 +	zx133_woe_rx_rro_cnt_reseed_locked(w, true);
 +	spin_unlock_irqrestore(&p->tx_lock, flags);
 +	WRITE_ONCE(w->rx_rro_bound, true);
@@ -2040,6 +2109,7 @@ Signed-off-by: FerroOS Kernel Team <dev@ferroos.local>
 +	spin_lock_irqsave(&p->tx_lock, flags);
 +	if (READ_ONCE(w->rx_rro_bound))
 +		zx133_woe_rx_rro_cnt_sample_locked(w);
++	p->last_rx_irq_rd = 0;
 +	p->rx_rd_cb = NULL;
 +	p->rx_rd_priv = NULL;
 +	spin_unlock_irqrestore(&p->tx_lock, flags);
@@ -2183,6 +2253,7 @@ Signed-off-by: FerroOS Kernel Team <dev@ferroos.local>
 +	writel(~ZX133_WOE_RX_INT_DESC_Q(r),
 +	       w->base + ZX133_WOE_RX_THROW_INT_CLR);
 +	(void)readl(w->base + ZX133_WOE_RX_THROW_INT_STA);
++	p->last_rx_irq_rd = 0;
 +	zx133_woe_rx_rro_cnt_reseed_locked(w, false);
 +	spin_unlock(&w->hw_reg_lock);
 +	spin_unlock_irqrestore(&p->tx_lock, flags);
@@ -2272,7 +2343,7 @@ Signed-off-by: FerroOS Kernel Team <dev@ferroos.local>
 +	writel(0U, w->base + ZX133_WOE_RX_CUR_PTR(r));
 +	(void)readl(w->base + ZX133_WOE_RX_CUR_PTR(r));
 +	writel(ptr_en & ~BIT(r), w->base + ZX133_WOE_PTR_SET_EN);
-+
+ 
 +	/* 3. Release 0x4ffc read-empty gate BIT(12+r) & ptr_clr BIT(6+r) */
 +	v = readl(w->base + ZX133_WOE_RX_SER_CTRL);
 +	writel(v & ~(ZX133_WOE_RX_SER_GATE(r) | ZX133_WOE_RX_SER_PTR_CLR(r)),
@@ -2280,6 +2351,7 @@ Signed-off-by: FerroOS Kernel Team <dev@ferroos.local>
 +	(void)readl(w->base + ZX133_WOE_RX_SER_CTRL);
 +
 +	/* 4. Reseed 16-bit HW counter baselines, then re-enable ring 0 */
++	p->last_rx_irq_rd = 0;
 +	zx133_woe_rx_rro_cnt_reseed_locked(w, false);
 +	w->consec_empty_133_rx_irqs = 0;
 +	v = (readl(w->base + ZX133_WOE_RX_RING_EN) & ~BIT(2)) | BIT(r);
@@ -2307,7 +2379,7 @@ Signed-off-by: FerroOS Kernel Team <dev@ferroos.local>
  u32 woe_get_num_of_ept_cpu_txd(u32 woe_id)
  {
  	struct zte_woe_dev *w = READ_ONCE(g_zte_woe);
-@@ -4416,6 +4983,38 @@
+@@ -4416,6 +5006,38 @@
  			   smp_load_acquire(&w->ser_recovering) ? 1U : 0U,
  			   (long long)atomic64_read(&w->ser_recover_ok),
  			   (long long)atomic64_read(&w->ser_recover_abort));
@@ -2346,7 +2418,7 @@ Signed-off-by: FerroOS Kernel Team <dev@ferroos.local>
  	}
  	for (i = 0; i < w->soc->num_ports; i++) {
  		struct zte_woe_port_ctx *p = &w->ports[i];
-@@ -4949,7 +5548,9 @@
+@@ -4949,7 +5571,9 @@
  	debugfs_remove(w->debugfs);
  #endif
  	cancel_delayed_work_sync(&w->irq_133_heal_work);
@@ -2357,7 +2429,7 @@ Signed-off-by: FerroOS Kernel Team <dev@ferroos.local>
  		unsigned long flags;
  		bool en_tx, en_rx;
  
-@@ -4969,10 +5570,12 @@
+@@ -4969,10 +5593,12 @@
  			enable_irq(w->shared_tx_irq);
  		if (en_rx && w->shared_rx_irq > 0)
  			enable_irq(w->shared_rx_irq);

@@ -135,6 +135,7 @@ pub const SO_REUSEPORT: c_int = 15;
 pub const SO_RCVTIMEO: c_int = if cfg!(target_os = "macos") { 0x1006 } else { 20 };
 pub const SO_SNDTIMEO: c_int = if cfg!(target_os = "macos") { 0x1005 } else { 21 };
 pub const SO_BINDTODEVICE: c_int = 25;
+pub const SO_ATTACH_FILTER: c_int = 26;
 
 pub const IP_TOS: c_int = 1;
 pub const IP_TTL: c_int = 2;
@@ -437,6 +438,22 @@ pub struct cmsghdr {
 }
 
 #[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct sock_filter {
+    pub code: u16,
+    pub jt: u8,
+    pub jf: u8,
+    pub k: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct sock_fprog {
+    pub len: u16,
+    pub filter: *const sock_filter,
+}
+
+#[repr(C)]
 #[derive(Clone, Copy, Default)]
 pub struct i2c_msg {
     pub addr: u16,
@@ -689,5 +706,25 @@ mod tests {
             assert_eq!(std::mem::offset_of!(epoll_event, events), 0);
             assert_eq!(std::mem::offset_of!(epoll_event, data), 8);
         }
+    }
+
+    #[test]
+    fn cbpf_sock_filter_and_fprog_match_linux_abi() {
+        assert_eq!(SO_ATTACH_FILTER, 26);
+        assert_eq!(std::mem::size_of::<sock_filter>(), 8);
+        assert_eq!(std::mem::align_of::<sock_filter>(), 4);
+        assert_eq!(std::mem::offset_of!(sock_filter, code), 0);
+        assert_eq!(std::mem::offset_of!(sock_filter, jt), 2);
+        assert_eq!(std::mem::offset_of!(sock_filter, jf), 3);
+        assert_eq!(std::mem::offset_of!(sock_filter, k), 4);
+        assert_eq!(std::mem::offset_of!(sock_fprog, len), 0);
+        assert_eq!(
+            std::mem::offset_of!(sock_fprog, filter),
+            std::mem::align_of::<*const sock_filter>()
+        );
+        assert_eq!(
+            std::mem::size_of::<sock_fprog>(),
+            2 * std::mem::size_of::<*const sock_filter>()
+        );
     }
 }

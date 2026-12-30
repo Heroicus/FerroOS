@@ -1590,7 +1590,7 @@ fn test_end_to_end_apply_sync_stop_and_cli_commands() {
             v6.op == zte_sqm_engine::qos_v6::ZTE_NPU_QOS_OP_WAN_DL_PIPE_SET
                 && v6.queue == zte_sqm_engine::qos_v6::ZTE_NPU_QOS_QUEUE_WAN_DL_PIPE
                 && v6.rate_kbps == 500000
-                && v6.cir_kbps == 425000
+                && v6.cir_kbps == 480000
                 && v6.pipe_flags == zte_sqm_engine::qos_v6::ZTE_NPU_QOS_PIPE_F_ECN_MARK
         }));
         assert!(st.qos_ops.iter().any(|o| o.op == ZTE_NPU_QOS_OP_SET_SCHED));
@@ -1630,7 +1630,7 @@ fn test_end_to_end_apply_sync_stop_and_cli_commands() {
     assert_eq!(ar_lines[4], "223.5.5.5 119.29.29.29 114.114.114.114");
     assert_eq!(ar_lines[13], "1"); // dl_use_plcr
     assert_eq!(ar_lines[14], "1"); // ecn_ce_mark
-    assert_eq!(ar_lines[15], "85"); // ecn_cir_pct
+    assert_eq!(ar_lines[15], "96"); // ecn_cir_pct
     assert_eq!(ar_lines[16], "25,0,0,0,0,0,0,0"); // q_caps_csv
     assert!(tmp.path("/var/run/sqm-npu-mac-guard.enable").exists());
     assert!(tmp.path(SQM_HIST_FLAG_PATH).exists());

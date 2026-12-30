@@ -14,6 +14,25 @@ dt_read_label() {
 	[ -n "$lbl" ] && printf '%s' "$lbl" || printf '%s' "$fallback"
 }
 
+dt_bootargs_vid() {
+	local raw="" tok="" vid=""
+
+	if [ -r /proc/device-tree/chosen/bootargs ]; then
+		raw="$(tr '\0;\t\r\n' '     ' < /proc/device-tree/chosen/bootargs 2>/dev/null)"
+	fi
+	for tok in $raw; do
+		case "$tok" in
+		vid=*)
+			case "${tok#vid=}" in
+			""|*[!0-9]*) ;;
+			*) vid="${tok#vid=}" ;;
+			esac
+			;;
+		esac
+	done
+	printf '%s' "$vid"
+}
+
 board_config_update
 
 case "$(board_name)" in
@@ -50,7 +69,21 @@ zte,g100s-17n3|zte,zxen-g100s-17n3|zte,g100p-17n3-256m|zte,g100p-17n6)
 	ucidef_set_led_netdev "lan1" "LAN1" "green:lan1" "lan1" "link"
 	ucidef_set_led_netdev "lan2" "LAN2" "green:lan2" "lan2" "link"
 	ucidef_set_led_netdev "lan3" "LAN3" "green:lan3" "lan3" "link"
-	ucidef_set_led_netdev "lan5" "LAN5" "green:lan5" "lan5" "link"
+	case "$(dt_bootargs_vid)" in
+	10|11)
+		ucidef_set_led_netdev "lan5" "LAN5" "green:lan5" "lan5" "link"
+		;;
+	14)
+		ucidef_set_led_netdev "lan4" "LAN4" "green:lan4" "lan4" "link"
+		;;
+	*)
+		if [ -e /proc/device-tree/zte,lan-panel-v1 ]; then
+			ucidef_set_led_netdev "lan4" "LAN4" "green:lan4" "lan4" "link"
+		else
+			ucidef_set_led_netdev "lan5" "LAN5" "green:lan5" "lan5" "link"
+		fi
+		;;
+	esac
 	;;
 *)
 	# Board-agnostic Ethernet socket LED discovery for direct-GE / PON ONUs:

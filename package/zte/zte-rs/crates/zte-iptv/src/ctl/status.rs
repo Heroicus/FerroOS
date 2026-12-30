@@ -24,8 +24,8 @@ struct PortInfo {
     present: bool,
     in_iptv: bool,
     operstate: String,
-    carrier: i64,
-    speed: i64,
+    carrier: Option<u64>,
+    speed: Option<u64>,
     duplex: String,
 }
 
@@ -34,9 +34,9 @@ fn read_port_info(name: &str, in_iptv: bool) -> PortInfo {
         name: name.to_string(),
         present: false,
         in_iptv,
-        operstate: "down".to_string(),
-        carrier: 0,
-        speed: 0,
+        operstate: "unknown".to_string(),
+        carrier: None,
+        speed: None,
         duplex: String::new(),
     };
     if resolve_path(&format!("/sys/class/net/{name}")).is_dir() {
@@ -46,15 +46,17 @@ fn read_port_info(name: &str, in_iptv: bool) -> PortInfo {
                 info.operstate = op;
             }
         }
-        let carrier_val = read_trimmed(&format!("/sys/class/net/{name}/carrier"))
-            .and_then(|s| s.parse::<i64>().ok())
-            .unwrap_or(0);
-        info.carrier = if carrier_val > 0 { carrier_val } else { 0 };
-        if info.carrier == 1 {
-            let speed_val = read_trimmed(&format!("/sys/class/net/{name}/speed"))
-                .and_then(|s| s.parse::<i64>().ok())
-                .unwrap_or(0);
-            info.speed = if speed_val > 0 { speed_val } else { 0 };
+        // Only an explicit 0 means no link; a failed sysfs read is not a cable warning.
+        info.carrier = match read_trimmed(&format!("/sys/class/net/{name}/carrier")).as_deref() {
+            Some("1") => Some(1),
+            Some("0") => Some(0),
+            _ => None,
+        };
+        if info.carrier == Some(1) {
+            info.speed = read_trimmed(&format!("/sys/class/net/{name}/speed"))
+                .and_then(|s| s.parse::<i32>().ok())
+                .filter(|v| *v > 0)
+                .map(|v| v as u64);
             info.duplex = read_trimmed(&format!("/sys/class/net/{name}/duplex")).unwrap_or_default();
         }
     }
@@ -412,8 +414,14 @@ pub fn build_status_json() -> String {
         w.kv_bool("present", pi.present);
         w.kv_bool("in_iptv", pi.in_iptv);
         w.kv_str("operstate", &pi.operstate);
-        w.kv_i64("carrier", pi.carrier);
-        w.kv_i64("speed", pi.speed);
+        match pi.carrier {
+            Some(value) => w.kv_u64("carrier", value),
+            None => w.kv_null("carrier"),
+        }
+        match pi.speed {
+            Some(mbps) => w.kv_u64("speed", mbps),
+            None => w.kv_null("speed"),
+        }
         w.kv_str("duplex", &pi.duplex);
         w.end_obj();
     }
