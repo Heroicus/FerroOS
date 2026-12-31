@@ -1577,7 +1577,17 @@ pub(crate) fn handle_wan_pon_set_with_sysroot(
         if let Some(ref v) = mode_opt {
             let t = v.trim();
             if !t.is_empty() {
-                pkg_doc.set(&sec, "mode", t);
+                // Taurus boards: /etc/init.d/pon writes this value verbatim into the
+                // kernel sysfs `serdes` attribute, which only accepts the native
+                // rtl9617c-pon tokens (epon-d10g / epon-bi10g / ...). Persisting the
+                // canonical FerroOS token (10gepon_asym) makes SerDes init fail with
+                // -EINVAL, so convert at this boundary only for Taurus hardware.
+                let stored = if board.is_realtek_taurus() {
+                    crate::live_hw::taurus::canonical_pon_mode_to_taurus(t)
+                } else {
+                    t
+                };
+                pkg_doc.set(&sec, "mode", stored);
             }
         }
         uci_set_or_del(&mut pkg_doc, "loid", &loid_opt);
@@ -1744,7 +1754,12 @@ pub(crate) fn handle_wan_pon_set_with_sysroot(
         }
         if let Some(ref v) = mode_opt {
             if !v.trim().is_empty() {
-                map.insert("mode".to_string(), v.trim().to_string());
+                let stored = if board.is_realtek_taurus() {
+                    crate::live_hw::taurus::canonical_pon_mode_to_taurus(v.trim())
+                } else {
+                    v.trim()
+                };
+                map.insert("mode".to_string(), stored.to_string());
             }
         }
         stage_opt_str(&mut map, "loid", &loid_opt);
@@ -1876,6 +1891,70 @@ pub(crate) fn handle_wan_pon_set_with_sysroot(
 mod tests {
     use super::*;
     use super::super::shared::test_support::{make_req, resp_body, temp_dir};
+
+    /// Regression: on Realtek Taurus boards `/etc/init.d/pon` copies the UCI mode
+    /// verbatim into the kernel sysfs `serdes` attribute, which only understands the
+    /// native rtl9617c-pon tokens. Persisting the canonical FerroOS token
+    /// (`10gepon_asym`) makes SerDes init fail with -EINVAL and the ONU never
+    /// leaves O1. Non-Taurus boards must keep the canonical token untouched.
+    #[test]
+    fn taurus_board_persists_native_pon_mode_token() {
+        let dir = temp_dir("pon_native_mode");
+        let sys = dir.join("sys");
+        let tx = dir.join("tx");
+        fs::create_dir_all(sys.join("etc/config")).unwrap();
+        fs::create_dir_all(&tx).unwrap();
+        let pon_path = sys.join("etc/config/pon");
+        fs::write(
+            &pon_path,
+            "config pon 'main'\n\toption enabled '1'\n\toption mode 'epon-d10g'\n",
+        )
+        .unwrap();
+
+        let board = BoardCapabilities::pt1570_r10_4ge();
+        assert!(board.is_realtek_taurus(), "fixture must be a Taurus board");
+        assert!(board.has_pon, "fixture must expose PON");
+
+        let resp = handle_wan_pon_set_with_sysroot(
+            &make_req(r#"{"mode":"10gepon_asym","loid":"0000000000000000DEMO0001"}"#),
+            Some(&sys),
+            &tx,
+            &board,
+            "pon-native-mode",
+        );
+        assert_eq!(resp.status, 200, "{}", resp_body(&resp));
+
+        let stored = fs::read_to_string(&pon_path).unwrap();
+        assert!(
+            stored.contains("option mode 'epon-d10g'"),
+            "Taurus must persist the native kernel token, got: {stored}"
+        );
+        assert!(
+            !stored.contains("10gepon_asym"),
+            "canonical FerroOS token must not reach /etc/config/pon on Taurus: {stored}"
+        );
+
+        // Non-Taurus boards must not be rewritten.
+        fs::write(
+            &pon_path,
+            "config pon 'main'\n\toption enabled '1'\n\toption mode '10gepon_asym'\n",
+        )
+        .unwrap();
+        let zte = BoardCapabilities::g100s_17n3();
+        let resp2 = handle_wan_pon_set_with_sysroot(
+            &make_req(r#"{"mode":"10gepon_asym"}"#),
+            Some(&sys),
+            &tx,
+            &zte,
+            "pon-canonical-mode",
+        );
+        assert_eq!(resp2.status, 200, "{}", resp_body(&resp2));
+        let stored2 = fs::read_to_string(&pon_path).unwrap();
+        assert!(
+            stored2.contains("option mode '10gepon_asym'"),
+            "non-Taurus must keep the canonical token, got: {stored2}"
+        );
+    }
 
     #[test]
     fn pon_23_fields_roundtrip_secret_redaction_partial_enabled_and_actions() {

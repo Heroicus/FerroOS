@@ -1188,7 +1188,17 @@ pub fn handle_wan_interfaces_set_with_sysroot(
                             }
                         }
                     };
-                    set_or_del("device", &device_opt);
+                    // Persist the 802.1q tag into the device name so netifd actually
+                    // creates the VLAN subinterface. The UI already composes <base>.<vid>,
+                    // but vlan_id is also part of the public API, so an API caller that
+                    // sends device=pon0, vlan_id=820 must not silently lose the tag.
+                    let device_with_vlan = match (&device_opt, vlan_id_opt) {
+                        (Some(dev), Some(vid)) if vid > 0 && vid <= 4094 && !dev.contains('.') => {
+                            Some(format!("{dev}.{vid}"))
+                        }
+                        _ => device_opt.clone(),
+                    };
+                    set_or_del("device", &device_with_vlan);
                     set_or_del("ipaddr", &ipaddr_opt);
                     set_or_del("netmask", &netmask_opt);
                     set_or_del("gateway", &gateway_opt);
