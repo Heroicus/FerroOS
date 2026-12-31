@@ -28,6 +28,16 @@ use super::state::{
     ZMESH_CFG, ZTE_MESH_CFG, ZTE_ROAM_CFG,
 };
 
+fn dfs_cac_reason(cac_time_left_seconds: u32) -> String {
+    if cac_time_left_seconds > 0 {
+        format!(
+            "5G 正在进行 DFS 雷达检测（预计剩余 {cac_time_left_seconds} 秒），检测完成后自动恢复双链路 MLO"
+        )
+    } else {
+        "5G 正在进行 DFS 雷达检测/信道初始化，完成后自动恢复双链路 MLO".to_string()
+    }
+}
+
 impl Wifi7Context {
     pub fn prepare(&mut self) {
         self.prepare_with_options(&ApplyOptions::default());
@@ -148,9 +158,12 @@ impl Wifi7Context {
                         self.state.can_disable = true;
                         self.state.supported = true;
                         self.state.restore_mode = "split".to_string();
-                        self.state.reason =
+                        self.state.reason = if !self.state.active && self.state.dfs_cac {
+                            dfs_cac_reason(self.state.cac_time_left_seconds)
+                        } else {
                             "恢复快照缺失或损坏，关闭将从当前受管 MLO 安全拆分为双频普通热点"
-                                .to_string();
+                                .to_string()
+                        };
                     }
                     Err(msg) => {
                         self.state.can_disable = false;
@@ -182,19 +195,24 @@ impl Wifi7Context {
                 self.state.restore_mode = "split".to_string();
                 self.state.reason = if auto_5g {
                     "5G 信道设为 auto 会导致 MLO 5G 链路无法就绪，请改用固定信道（如 149）或关闭 MLO"
+                        .to_string()
+                } else if !self.state.active && self.state.dfs_cac {
+                    dfs_cac_reason(self.state.cac_time_left_seconds)
                 } else {
                     "托管热点名称或密码已修改；关闭默认保留当前新凭据并拆分为双频，也可选择恢复开启前原配置"
-                }
-                .to_string();
+                        .to_string()
+                };
             } else {
                 self.state.restore_mode = "snapshot".to_string();
                 if !self.state.active {
                     self.state.reason = if auto_5g {
                         "5G 信道设为 auto 会导致 MLO 5G 链路无法就绪，请改用固定信道（如 149）或关闭 MLO"
+                            .to_string()
+                    } else if self.state.dfs_cac {
+                        dfs_cac_reason(self.state.cac_time_left_seconds)
                     } else {
-                        "双频 MLO 尚未就绪，请检查两条链路或关闭以恢复原热点"
-                    }
-                    .to_string();
+                        "双频 MLO 尚未就绪，请检查两条链路或关闭以恢复原热点".to_string()
+                    };
                 } else if !Self::owner_matches(&sec) {
                     self.state.reason =
                         "托管热点已被手动修改；关闭将恢复开启 MLO 前的原双频配置".to_string();

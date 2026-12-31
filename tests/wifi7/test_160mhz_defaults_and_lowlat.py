@@ -294,7 +294,7 @@ class Wifi160DefaultsAndLowlatTests(unittest.TestCase):
             self.assertNotIn("wireless.radio1.background_radar", out)
             self.assertNotIn("wireless.radio0.background_radar", out)
             for idx in (0, 1):
-                self.assertEqual(out.get(f"wireless.default_radio{idx}.ssid"), "ZWRT", board)
+                self.assertEqual(out.get(f"wireless.default_radio{idx}.ssid"), "FerroOS", board)
                 self.assertEqual(out.get(f"wireless.default_radio{idx}.encryption"), "none", board)
                 self.assertEqual(out.get(f"wireless.default_radio{idx}.disabled"), "0", board)
                 self.assertEqual(out.get(f"wireless.default_radio{idx}.ieee80211k"), "1", board)
@@ -333,7 +333,7 @@ class Wifi160DefaultsAndLowlatTests(unittest.TestCase):
         out_17n6 = self.run_migrate(kv_17n6, board="g100p-17n6")
         self.assertEqual(out_17n6.get("wireless.radio0.htmode"), "HE20")
         for idx in (0, 1):
-            self.assertEqual(out_17n6.get(f"wireless.default_radio{idx}.ssid"), "ZWRT")
+            self.assertEqual(out_17n6.get(f"wireless.default_radio{idx}.ssid"), "FerroOS")
             self.assertEqual(out_17n6.get(f"wireless.default_radio{idx}.encryption"), "none")
             self.assertEqual(out_17n6.get(f"wireless.default_radio{idx}.disabled"), "0")
 

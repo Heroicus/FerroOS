@@ -169,7 +169,7 @@ export function normalizeOemCapabilities(oemData, onu, node) {
   const ledReason = String(
     rawLed?.reason
     || (ledStatus === 'unknown'
-      ? '暂未采集到该从光猫的指示灯远程控制能力，请刷新核验'
+      ? '暂未采集到该从光猫的指示灯远程控制能力，系统将自动同步'
       : !ledSupported
         ? '该从光猫未关联支持指示灯远程控制的组网节点，暂不支持面板灯开关'
         : '')

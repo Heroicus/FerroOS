@@ -30,8 +30,8 @@ pub use status::redact_public_ips_in_line;
 use daemon::{cmd_boot_reconcile, cmd_event, run_watch_daemon, signal_watch_daemon};
 use dataplane::{
     apply_fw_zone, apply_nft_rules, check_tproxy_conflict, clear_routes,
-    discover_all_live_global_v6, discover_wan_devs, discover_wan_global_v6, remove_fw_zone,
-    setup_routes, setup_xfrm_dev,
+    discover_all_live_global_v6, discover_wan_devs, discover_wan_global_v6,
+    ensure_xfrm_flowtable_member, remove_fw_zone, setup_routes, setup_xfrm_dev_tracked,
 };
 use dns::{apply_dhcp_dns_state, remove_cn_domains_for_global_mode, restore_dhcp_dns_state};
 use lists::{ensure_cn_domains_up_to_date_locked, update_lists_locked_with};
@@ -214,19 +214,29 @@ pub fn cmd_up_locked_with(
 
     // 7. Configure xfrm0 & scoped policy routes.
     let wan_devs = discover_wan_devs(&cfg, runner);
-    if let Err(e) = setup_xfrm_dev(&cfg, &wan_devs, runner) {
-        rollback(false);
-        return Err(e);
-    }
+    let xfrm_created = match setup_xfrm_dev_tracked(&cfg, &wan_devs, runner) {
+        Ok(created) => created,
+        Err(e) => {
+            rollback(false);
+            return Err(e);
+        }
+    };
     if let Err(e) = setup_routes(root, &cfg, &remotes_v4, &remotes_v6, runner) {
         rollback(false);
         return Err(e);
     }
 
-    // 8. Wire firewall wan zone & apply validated nftables ruleset (ZERO fw-hook.sh index-0 bypass!).
-    if let Err(e) = apply_fw_zone(root, runner) {
-        rollback(false);
-        return Err(e);
+    // 8. Wire firewall wan zone, flow_offloading_xfrm, & stateless ESP/NAT-T accept BEFORE
+    //    applying validated nftables ruleset (including scoped `raw` `notrack`).
+    let fw_reloaded = match apply_fw_zone(root, runner) {
+        Ok(reloaded) => reloaded,
+        Err(e) => {
+            rollback(false);
+            return Err(e);
+        }
+    };
+    if xfrm_created && !fw_reloaded {
+        ensure_xfrm_flowtable_member(root, runner);
     }
     if let Err(e) = apply_nft_rules(root, &cfg, &remotes_v4, &remotes_v6, runner) {
         rollback(false);
@@ -425,6 +435,7 @@ pub fn reload_nft_locked(root: &Path, runner: &dyn CmdRunner) -> Result<String, 
     let (_, remotes_v4, remotes_v6) = discover_profile_endpoints(root, &cfg);
 
     setup_routes(root, &cfg, &remotes_v4, &remotes_v6, runner)?;
+    let _ = apply_fw_zone(root, runner)?;
     apply_nft_rules(root, &cfg, &remotes_v4, &remotes_v6, runner)?;
 
     let dns_changed = if cfg.route_mode == "global" {

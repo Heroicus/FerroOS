@@ -5,9 +5,9 @@ import tempfile
 import unittest
 
 if __package__:
-    from .mt76_source import MT76, compile_run, function, prepare
+    from .mt76_source import LINUX_ERRNO_SHIM, MT76, compile_run, function, prepare
 else:
-    from mt76_source import MT76, compile_run, function, prepare
+    from mt76_source import LINUX_ERRNO_SHIM, MT76, compile_run, function, prepare
 
 
 PRE = r"""
@@ -16,6 +16,7 @@ PRE = r"""
 #include <stdbool.h>
 #include <stdint.h>
 #include <stddef.h>
+#include "ferro_wifi_kcore.h"
 #undef static_assert
 #define static_assert(cond) _Static_assert(cond, #cond)
 #ifndef EREMOTEIO
@@ -24,6 +25,7 @@ PRE = r"""
 typedef uint8_t u8;
 typedef uint16_t __le16;
 typedef uint64_t u64;
+#define clamp_t(t, v, lo, hi) ((t)(v) < (t)(lo) ? (t)(lo) : ((t)(v) > (t)(hi) ? (t)(hi) : (t)(v)))
 #define __packed __attribute__((packed))
 #define BIT_ULL(i) (1ULL << (i))
 #define READ_ONCE(x) (x)
@@ -185,7 +187,8 @@ int main(void) {
 class MruDriverTest(unittest.TestCase):
     def test_policy(self):
         with tempfile.TemporaryDirectory() as tmp:
-            compile_run(Path(tmp), PRE + POLICY + COMMON + TEST)
+            compile_run(Path(tmp), PRE + LINUX_ERRNO_SHIM + POLICY + COMMON + TEST,
+                        kcore_pkg="ferro-wifi-kcore")
 
     def test_recovery_and_csa(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -213,8 +216,9 @@ class MruDriverTest(unittest.TestCase):
                      'static void tick(struct mt7996_phy *phy) { struct mt76_phy *mphy = phy->mt76;\n' +
                      lock.replace('dev->', 'chip.') + tick.split('mutex_lock(&mphy->dev->mutex);')[1]
                      .split('mt76_update_survey')[0] + 'mutex_unlock(&chip.mt76.mutex); }\n')
-            compile_run(work, PRE + POLICY + COMMON + CSA + function(main, 'mt7996_post_channel_switch')
-                        + hooks + LIFECYCLE)
+            compile_run(work, PRE + LINUX_ERRNO_SHIM + POLICY + COMMON + CSA
+                        + function(main, 'mt7996_post_channel_switch') + hooks + LIFECYCLE,
+                        kcore_pkg="ferro-wifi-kcore")
 
 
 if __name__ == '__main__':

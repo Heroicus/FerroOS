@@ -155,7 +155,7 @@ export function buildWebPortCard(ctx, initData, readOnly = false, opts = {}) {
               renderAlert(
                 'warn',
                 `${rem} 秒防失联自动回滚保护已启动`,
-                `请点击下方按钮前往新管理地址，并在顶部事务横幅点击「确认保留改动」。若新端口无法访问，请勿断电，系统将在 ${rem} 秒后自动恢复至原端口。`
+                `请点击下方按钮前往新管理地址，并在居中确认弹窗点击「确认保留」。若新端口无法访问，请勿断电，系统将在 ${rem} 秒后自动恢复至原端口。`
               ),
               h('div', { class: 'mono sec-break t-sub' }, targetUrl)),
             h('div', { class: 'row', style: { gap: '8px' } },

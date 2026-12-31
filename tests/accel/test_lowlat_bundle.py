@@ -14,11 +14,13 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tests"))
-from ferro_test_bin import parse_uci_file, run_applet
+from ferro_test_bin import parse_uci_file, run_applet, zte_core_binary
 
 CPUPIN_C = ROOT / "package/zte/zte-core/src/cpupin.c"
 ZTE_CORE_SRC = ROOT / "package/zte/zte-core/src"
 ZTE_CORE_MK = ROOT / "package/zte/zte-core/Makefile"
+APPLETS_LIST = ROOT / "package/zte/zte-rs/crates/zte-core-bin/applets.list"
+ZTE_RS_MANIFEST = ROOT / "package/zte/zte-rs/Cargo.toml"
 LOWLAT_INIT = ROOT / "target/linux/zte/zx279133/base-files/etc/init.d/g100s-lowlat"
 HOTPLUG_FW4 = ROOT / "target/linux/zte/zx279133/base-files/etc/hotplug.d/net/99-zte-wifi-fw4"
 HOTPLUG_IEEE80211 = ROOT / "target/linux/zte/zx279133/base-files/etc/hotplug.d/ieee80211/99-g100s-lowlat"
@@ -43,36 +45,13 @@ def _mk_proc(proc_root: Path, pid: int, comm: str, cmdline: bytes, tids):
 
 class LowlatBundleTest(unittest.TestCase):
     def test_cpupin_compile_and_proc_matching(self):
-        cc = shutil.which("cc") or shutil.which("gcc") or shutil.which("clang")
-        self.assertIsNotNone(cc, "Need host C compiler for cpupin.c unit test")
+        # Legacy cpupin.c is deleted; test the real compiled pure-Rust `cpupin` applet directly.
+        self.assertFalse(CPUPIN_C.exists(), "Legacy cpupin.c must stay deleted")
+        self.assertTrue(CPUPIN_RS.is_file(), f"Missing pure-Rust {CPUPIN_RS}")
+        self.assertTrue(LOWLAT_RS.is_file(), f"Missing pure-Rust {LOWLAT_RS}")
 
         with tempfile.TemporaryDirectory() as tmp:
-            tmp_path = Path(tmp)
-            harness = tmp_path / "harness.c"
-            binary = tmp_path / "test_cpupin"
-            harness.write_text(
-                '#include "zte_core.h"\n'
-                'int main(int argc, char **argv) { return zte_cpupin_main(argc, argv); }\n',
-                encoding="utf-8",
-            )
-            subprocess.run(
-                [
-                    cc,
-                    "-std=c11",
-                    "-D_GNU_SOURCE",
-                    "-Wall",
-                    "-Wextra",
-                    "-Werror",
-                    f"-I{ZTE_CORE_SRC}",
-                    str(CPUPIN_C),
-                    str(harness),
-                    "-o",
-                    str(binary),
-                ],
-                check=True,
-            )
-
-            proc = tmp_path / "proc"
+            proc = Path(tmp) / "proc"
             proc.mkdir()
             _mk_proc(proc, 101, "uhttpd", b"/usr/sbin/uhttpd\0-f\0", [101])
             _mk_proc(proc, 201, "odhcpd", b"/usr/sbin/odhcpd\0", [201, 202, 203, 204])
@@ -87,25 +66,22 @@ class LowlatBundleTest(unittest.TestCase):
             _mk_proc(proc, 401, "zte-pond", b"/usr/sbin/zte-pond\0", [401, 402])
             _mk_proc(proc, 501, "hostapd", b"/usr/sbin/hostapd\0-s\0", [501])
             _mk_proc(proc, 601, "ksoftirqd/1", b"", [601])
+            _mk_proc(proc, 701, "mt76-tx phy0", b"", [701])
+            _mk_proc(proc, 702, "mt76-tx-fake", b"/usr/bin/mt76-tx-fake\0", [702])
 
             # 1) Match by full cmdline argv[0] basename ("sqm-npu-autorate") + comm
-            res = subprocess.run(
-                [
-                    str(binary),
-                    "--proc-root",
-                    str(proc),
-                    "--cpu",
-                    "0",
-                    "--nice",
-                    "5",
-                    "--comm",
-                    "uhttpd,odhcpd,sqm-npu-autorate,zte-pond",
-                    "--dry-run",
-                    "--verbose",
-                ],
-                check=True,
-                capture_output=True,
-                text=True,
+            res = run_applet(
+                "cpupin",
+                "--proc-root",
+                str(proc),
+                "--cpu",
+                "0",
+                "--nice",
+                "5",
+                "--comm",
+                "uhttpd,odhcpd,sqm-npu-autorate,zte-pond",
+                "--dry-run",
+                "--verbose",
             )
             lines = res.stdout.splitlines()
             matches = [ln for ln in lines if ln.startswith("match ")]
@@ -121,29 +97,41 @@ class LowlatBundleTest(unittest.TestCase):
             self.assertIn("cpupin: procs=4 tids=9 cpu=0 nice=5", lines[-1])
 
             # 2) Restore mode: --cpu all --nice 0
-            res_all = subprocess.run(
-                [
-                    str(binary),
-                    "--proc-root",
-                    str(proc),
-                    "--cpu",
-                    "all",
-                    "--nice",
-                    "0",
-                    "--comm",
-                    "sqm-npu-autorat",
-                    "--dry-run",
-                    "--verbose",
-                ],
-                check=True,
-                capture_output=True,
-                text=True,
+            res_all = run_applet(
+                "cpupin",
+                "--proc-root",
+                str(proc),
+                "--cpu",
+                "all",
+                "--nice",
+                "0",
+                "--comm",
+                "sqm-npu-autorat",
+                "--dry-run",
+                "--verbose",
             )
             self.assertIn("match pid=301 tid=301 name=sqm-npu-autorat cpu=all nice=0", res_all.stdout)
             self.assertIn("match pid=301 tid=302 name=sqm-npu-autorat cpu=all nice=0", res_all.stdout)
             self.assertIn("cpupin: procs=1 tids=2 cpu=all nice=0", res_all.stdout)
 
-            # 3) Argument validation rejects bad inputs cleanly
+            # 3) Prefix wildcard + --kthread-only isolates mt76-tx* kernel threads on CPU1
+            res_kt = run_applet(
+                "cpupin",
+                "--proc-root",
+                str(proc),
+                "--cpu",
+                "1",
+                "--comm",
+                "mt76-tx*",
+                "--kthread-only",
+                "--dry-run",
+                "--verbose",
+            )
+            self.assertIn("match pid=701 tid=701 name=mt76-tx phy0 cpu=1", res_kt.stdout)
+            self.assertNotIn("mt76-tx-fake", res_kt.stdout)
+            self.assertIn("cpupin: procs=1 tids=1 cpu=1", res_kt.stdout)
+
+            # 4) Argument validation rejects bad inputs cleanly
             for bad_args in (
                 ["--cpu", "0"],
                 ["--comm", "uhttpd", "--cpu", "-1"],
@@ -153,8 +141,51 @@ class LowlatBundleTest(unittest.TestCase):
                 ["--comm", "uhttpd,"],
                 ["--unknown"],
             ):
-                bad = subprocess.run([str(binary), *bad_args], capture_output=True, text=True)
+                bad = run_applet("cpupin", *bad_args, check=False)
                 self.assertEqual(bad.returncode, 2, f"Expected rc=2 for {bad_args}, got {bad.returncode}")
+
+        # 5) Verify pure-Rust cpupin.rs + lowlat.rs SPI/I2C/USB CPU0 + RPS/XPS single-bit GICv3 invariants
+        lowlat_rs = LOWLAT_RS.read_text(encoding="utf-8")
+        for expected in (
+            'line.contains("14f05000.spi")',
+            'lower.contains("zx279201")',
+            'line.contains("14f03000.i2c")',
+            'line.contains("14f04000.i2c")',
+            'lower.contains("xhci-hcd")',
+            'lower.contains("usb")',
+            "pub fn plan_rps_xps(",
+            "pub fn apply_rps_xps(",
+            'return Some(("0", "1"));',
+            'return Some(("0", "2"));',
+            '"rps_cpus"',
+            '"xps_cpus"',
+            "fn irq_plan_isolates_fttr_spi_i2c_usb_to_cpu0_and_enforces_single_bit_gicv3_masks()",
+        ):
+            self.assertIn(expected, lowlat_rs)
+
+        target_dir = os.environ.get("CARGO_TARGET_DIR") or "/tmp/ferro-pytests-target"
+        cargo_res = subprocess.run(
+            [
+                "cargo",
+                "test",
+                "--manifest-path",
+                str(ZTE_RS_MANIFEST),
+                "-p",
+                "zte-npu-ctl",
+                "--offline",
+                "--locked",
+                "irq_plan_isolates_fttr_spi_i2c_usb_to_cpu0_and_enforces_single_bit_gicv3_masks",
+            ],
+            env=dict(os.environ, CARGO_TARGET_DIR=target_dir),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(
+            cargo_res.returncode,
+            0,
+            f"zte-npu-ctl GICv3 SPI/I2C/USB/RPS/XPS test failed:\n{cargo_res.stdout}\n{cargo_res.stderr}",
+        )
 
     def test_scripts_syntax_and_permissions(self):
         for script in (LOWLAT_INIT, HOTPLUG_FW4, HOTPLUG_IEEE80211, HOTPLUG_IFACE, MIGRATE_EARLY, MIGRATE_MAIN):
@@ -270,8 +301,18 @@ class LowlatBundleTest(unittest.TestCase):
         self.assertIsNotNone(m_rel)
         major = int(m_ver.group(1).split(".", 1)[0])
         self.assertTrue(major >= 5 or int(m_rel.group(1)) >= 21)
-        main_c = (ZTE_CORE_SRC / "zte_core_main.c").read_text(encoding="utf-8")
-        self.assertIn('{ "cpupin",', main_c)
+        self.assertFalse((ZTE_CORE_SRC / "zte_core_main.c").exists())
+        applets_txt = APPLETS_LIST.read_text(encoding="utf-8")
+        self.assertIn("production cpupin zte_npu_ctl::main_cpupin sbin", applets_txt)
+        self.assertIn("production zte-lowlat zte_npu_ctl::main_zte_lowlat sbin", applets_txt)
+        listed = subprocess.run(
+            [str(zte_core_binary()), "--list"],
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout.splitlines()
+        self.assertIn("cpupin", listed)
+        self.assertIn("zte-lowlat", listed)
 
         # Verify PPU D-17b hardware WMM QoS remains enabled in kernel patch 428
         p428 = PATCH_428.read_text(encoding="utf-8")

@@ -9,7 +9,7 @@ import { openHealthAuditModal } from './health-audit.js';
 import { createTopologyCtrl } from './topology.js';
 import { createSiliconCtrl } from './hardware.js';
 import { createTrafficCardCtrl } from './traffic-card.js';
-import { createWifiOverviewCtrl, createCommandDeckCtrl } from './wifi-deck.js';
+import { createWifiOverviewCtrl, createCommandDeckCtrl, mergeWirelessRadiosAndSsids } from './wifi-deck.js';
 import { createPortsCtrl } from './ports-card.js';
 import { createOnlineClientsCtrl } from './clients-card.js';
 import { createAppsCtrl } from './apps-card.js';
@@ -210,9 +210,18 @@ export async function renderView(ctx, subRoute) {
       setTimeout(() => {
         if (!alive()) return;
         if ((ctx?.board?.capabilities?.has_wifi ?? curOv?.capabilities?.has_wifi) !== false) {
-          ctx.api.get('/api/wireless/radios').then((r) => {
-            if (alive() && r && typeof r === 'object') { radiosData = overviewCache.radios = r; wifiCard.update(curOv, cl, radiosData, smartWifi); }
-          }).catch(() => {});
+          Promise.allSettled([
+            ctx.api.get('/api/wireless/radios'),
+            ctx.api.get('/api/wireless/ssids'),
+          ]).then(([rRes, sRes]) => {
+            if (!alive()) return;
+            const rVal = rRes.status === 'fulfilled' && rRes.value && typeof rRes.value === 'object' ? rRes.value : null;
+            const sVal = sRes.status === 'fulfilled' && sRes.value && typeof sRes.value === 'object' ? sRes.value : null;
+            if (!rVal && !sVal) return;
+            const base = rVal ? { ...(radiosData || {}), ...rVal } : radiosData;
+            radiosData = overviewCache.radios = mergeWirelessRadiosAndSsids(base, sVal);
+            wifiCard.update(curOv, cl, radiosData, smartWifi);
+          });
           ctx.api.get('/api/wireless/smart-tuning').then((r) => {
             if (alive() && r && typeof r === 'object') { smartWifi = overviewCache.smartWifi = r; wifiCard.update(curOv, cl, radiosData, smartWifi); }
           }).catch(() => {});

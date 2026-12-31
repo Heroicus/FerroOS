@@ -209,9 +209,28 @@ class FlowstatsAndCachelineTests(unittest.TestCase):
             self.qca_c,
         )
 
-        # 780: PVT 50us + SFP 250ms debounce / 1500ms steady-state
+        # 780: PVT 50us + SFP 250ms debounce / 1500ms steady-state (delegated to ferro-fttr-kcore)
         self.assertIn("#define ZX279133_PVT_POLL_US\t\t50\n", self.pvt_c)
-        self.assertIn("msecs_to_jiffies(debouncing ? 250 : 1500)", self.zx201_c)
+        self.assertIn("ferro_fttr_sfp_pvt_poll_plan(debouncing ? 1U : 0U, 0U, 0U,", self.zx201_c)
+        self.assertIn("msecs_to_jiffies(poll_plan.sfp_poll_ms)", self.zx201_c)
+        subprocess.run(
+            [
+                "cargo",
+                "test",
+                "--manifest-path",
+                str(ROOT / "package/zte/ferro-kcore/Cargo.toml"),
+                "-p",
+                "ferro-fttr-kcore",
+                "--offline",
+                "--locked",
+                "--target-dir",
+                "/tmp/ferro-kcore-target",
+                "--",
+                "test_sfp_safe_mux_sequencing_and_780_poll_throttle",
+            ],
+            cwd=ROOT,
+            check=True,
+        )
 
         # 989: single stats wq max_active=1, 6*HZ SQM fast poll (preserve 1Hz aggregate for autorate)
         raw_989 = PATCH_989.read_text()

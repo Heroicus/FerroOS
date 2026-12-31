@@ -23,9 +23,9 @@ use zte_sys::libc_ffi::{
 
 use crate::config::load_config;
 use crate::dataplane::{
-    apply_nft_rules, discover_all_live_global_v6, discover_wan_devs, discover_wan_global_v6,
-    setup_routes, setup_routes_with_policy, setup_xfrm_dev, tunnel_peer_v4,
-    withdraw_bypass_policy_rules,
+    apply_fw_zone, apply_nft_rules, discover_all_live_global_v6, discover_wan_devs,
+    discover_wan_global_v6, ensure_xfrm_flowtable_member, setup_routes, setup_routes_with_policy,
+    setup_xfrm_dev_tracked, tunnel_peer_v4, withdraw_bypass_policy_rules,
 };
 use crate::dns::{apply_dhcp_dns_state, apply_failopen_dns_state};
 use crate::lock::{acquire_ipsec_and_proxy_locks, acquire_ipsec_lock};
@@ -944,7 +944,7 @@ impl WatchOps for LiveWatchOps<'_> {
         let cfg = load_config(self.root)?;
         self.npu.disarm_tun(self.root)?;
         let wan_devs = discover_wan_devs(&cfg, self.runner);
-        setup_xfrm_dev(&cfg, &wan_devs, self.runner)?;
+        let xfrm_created = setup_xfrm_dev_tracked(&cfg, &wan_devs, self.runner)?;
         setup_routes_with_policy(
             self.root,
             &cfg,
@@ -953,6 +953,10 @@ impl WatchOps for LiveWatchOps<'_> {
             self.runner,
             !self.bypass_active,
         )?;
+        let fw_reloaded = apply_fw_zone(self.root, self.runner)?;
+        if xfrm_created && !fw_reloaded {
+            ensure_xfrm_flowtable_member(self.root, self.runner);
+        }
         apply_nft_rules(
             self.root,
             &cfg,
@@ -1054,7 +1058,7 @@ impl WatchOps for LiveWatchOps<'_> {
         let cfg = load_config(self.root)?;
         self.npu.disarm_tun(self.root)?;
         let wan_devs = discover_wan_devs(&cfg, self.runner);
-        setup_xfrm_dev(&cfg, &wan_devs, self.runner)?;
+        let xfrm_created = setup_xfrm_dev_tracked(&cfg, &wan_devs, self.runner)?;
         setup_routes(
             self.root,
             &cfg,
@@ -1062,6 +1066,10 @@ impl WatchOps for LiveWatchOps<'_> {
             &self.remotes_v6,
             self.runner,
         )?;
+        let fw_reloaded = apply_fw_zone(self.root, self.runner)?;
+        if xfrm_created && !fw_reloaded {
+            ensure_xfrm_flowtable_member(self.root, self.runner);
+        }
         apply_nft_rules(
             self.root,
             &cfg,

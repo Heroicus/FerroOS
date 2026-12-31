@@ -29,15 +29,15 @@ class Contract(unittest.TestCase):
         expected_compiled = {'zte,g100s-17n3': '2.0', 'zte,g100p-17n6': '2.0'}
         ota = VERIFY['ota_signing']()
         self.assertEqual(ota['LAYOUTS'], expected_ota)
-        self.assertEqual(ota['DEFAULT_RELEASE_VERSION'], '6.5.0')
-        self.assertEqual(ota['asset_stem']('zte,g100s-17n3', '6.5.0'), 'FerroOS-G100-17N3-6.5.0')
-        self.assertEqual(ota['asset_filename']('zte,g100s-17n3', '6.5.0'), 'FerroOS-G100-17N3-6.5.0.bin')
+        self.assertEqual(ota['DEFAULT_RELEASE_VERSION'], '6.6.0')
+        self.assertEqual(ota['asset_stem']('zte,g100s-17n3', '6.6.0'), 'FerroOS-G100-17N3-6.6.0')
+        self.assertEqual(ota['asset_filename']('zte,g100s-17n3', '6.6.0'), 'FerroOS-G100-17N3-6.6.0.bin')
         self.assertEqual(ota['asset_stem']('zte,g100p-17n6', '5.0.0'), 'FerroOS-G100-17N6-5.0')
-        self.assertEqual(ota['asset_filename']('zte,g100p-17n3-256m', '6.5.0'), 'FerroOS-G100-17N3-6.5.0-256M-ota-bridge.bin')
+        self.assertEqual(ota['asset_filename']('zte,g100p-17n3-256m', '6.6.0'), 'FerroOS-G100-17N3-6.6.0-256M-ota-bridge.bin')
         self.assertEqual({k.replace('_', ','): v[0] for k, v in VERIFY['BOARDS'].items()}, expected_compiled)
         self.assertEqual(VERIFY['RELEASE_STEMS'], {
-            'zte_g100s-17n3': 'FerroOS-G100-17N3-6.5.0',
-            'zte_g100p-17n6': 'FerroOS-G100-17N6-6.5.0',
+            'zte_g100s-17n3': 'FerroOS-G100-17N3-6.6.0',
+            'zte_g100p-17n6': 'FerroOS-G100-17N6-6.6.0',
         })
         profiles = (ROOT / 'target/linux/zte/image/pon-onus.mk').read_text()
         stage = (TOOLS / 'stage-dual-release.sh').read_text()
@@ -86,7 +86,7 @@ class Contract(unittest.TestCase):
     def test_ota_build_and_sequence(self):
         etc = ROOT / 'target/linux/zte/zx279133/base-files/etc'
         self.assertEqual((etc / 'zwrt_version').read_text().strip(), VERIFY['VERSION'])
-        self.assertEqual((VERIFY['VERSION'], VERIFY['SEQUENCE']), ('6.5.0', 650))
+        self.assertEqual((VERIFY['VERSION'], VERIFY['SEQUENCE']), ('6.6.0', 660))
         build = 'cafe' * 10
         rom = {'etc/zwrt_sequence': (etc / 'zwrt_sequence').read_bytes(), 'etc/zwrt_build': build.encode()}
         check = VERIFY['check_ota_payload']
@@ -105,7 +105,7 @@ class Contract(unittest.TestCase):
                 b'Ed' + bytes(range(8)) + bytes(SigningKey.generate().verify_key)) + b'\n'
         public, wrong = key(), key()
         build = 'cafe' * 10
-        rom = {'etc/zwrt_sequence': b'650\n', 'etc/zwrt_build': build.encode(), VERIFY['OTA_KEY']: public}
+        rom = {'etc/zwrt_sequence': b'660\n', 'etc/zwrt_build': build.encode(), VERIFY['OTA_KEY']: public}
         check = VERIFY['check_ota_payload']
         self.assertEqual(check(rom.__getitem__, public, build), build)
         with self.assertRaisesRegex(ValueError, 'Wrong OTA public key'):
@@ -114,7 +114,7 @@ class Contract(unittest.TestCase):
     def test_production_graph_and_links(self):
         crates = {p.parent.name: tomllib.loads(p.read_text()) for p in (RUST / 'crates').glob('*/Cargo.toml')}
         lock = tomllib.loads((RUST / 'Cargo.lock').read_text())['package']
-        self.assertEqual(len(lock), 26)
+        self.assertEqual(len(lock), 30)
         self.assertEqual({p['name'] for p in lock}, set(crates))
         self.assertTrue(all('source' not in row for row in lock), 'External crates.io dependencies forbidden')
         version = tomllib.loads((RUST / 'Cargo.toml').read_text())['workspace']['package']['version']
@@ -138,14 +138,14 @@ class Contract(unittest.TestCase):
                     visit(target, stack + [name])
         visit('zte-core-bin', [])
         self.assertTrue({'zte-ota', 'zwrt-olt', 'zte-pon-core', 'zte-sqm-ctl'} <= seen)
-        self.assertFalse(any((n.startswith('zwrt-') and n not in ('zwrt-olt', 'zwrt-fw'))
+        self.assertFalse(any((n.startswith('zwrt-') and n not in ('zwrt-olt', 'zwrt-fw', 'zwrt-netd'))
                              or n in ('zte-agentd', 'zte-mcp') for n in seen))
         self.assertNotIn('zte-sqm-ctl', crates['zte-pon-core']['dependencies'])
         applets = [l.split() for l in (RUST / 'crates/zte-core-bin/applets.list').read_text().splitlines()
                    if l and not l.startswith('#')]
         self.assertEqual(len(applets), len({a[1] for a in applets}))
         prod = {n for f, n, _, _ in applets if f == 'production'}
-        self.assertEqual(len(prod), 32)
+        self.assertEqual(len(prod), 39)
         self.assertTrue({'ferro-upgrade', 'ferro-migrate', 'ferro-pkg-restore', 'ferro-ipsec', 'ferro-ops', 'ferro-gate'} <= prod)
         self.assertNotIn('init', prod)
         self.assertNotIn('sysupgrade', prod)

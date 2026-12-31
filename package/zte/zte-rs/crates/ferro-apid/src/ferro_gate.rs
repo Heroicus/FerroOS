@@ -1594,11 +1594,7 @@ fn collect_fttr_topology_status(
     board: &BoardCapabilities,
 ) -> (u64, u64, Vec<FttrSubOntRow>) {
     if is_live_openwrt_sysroot(sysroot) && board.has_fttr {
-        if let Ok((0, stdout, _)) = crate::live_hw::run_cmd_capture_timeout(
-            "ubus",
-            &["call", "zte.fttr", "status"],
-            1200,
-        ) {
+        if let Ok(stdout) = crate::backend::call_fttr_rpc("status", None, 1200) {
             if !stdout.trim().is_empty() {
                 return parse_fttr_topology_json(&stdout);
             }

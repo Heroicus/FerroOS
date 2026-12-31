@@ -701,36 +701,63 @@ int main(void)
             from . import test_ps_dispatch as dispatch
         else:
             import test_ps_dispatch as dispatch
-        dispatch.run_dispatch(dispatch.TCF_SETUP + r"""
+        dispatch.run_live_ps_glue(r"""
 int main(void) {
-    struct mt7996_woe_ps_peer *p = &ctx.ps.peers[1];
-    attach();
+    struct ieee80211_sta *sta = &stas[7];
+    struct mt7996_sta *msta = sta->drv_priv;
+    struct mt7996_sta_link *a = &msta->deflink;
+    struct mt7996_vif mvif = { .woe_link_gen = 1 };
+
+    init_live_ctx(true);
+    memcpy(sta->addr, M1, 6);
+    sta->wme = true;
+    msta->vif = &mvif;
+    msta->woe_authorized = true;
+    a->sta = msta;
+    a->wcid = (struct mt76_wcid){
+        .idx = 7, .sta = true, .link_valid = true, .phy_idx = 1, .link_id = 1,
+    };
+    a->woe_vport = 17;
+    a->woe_ptk_ready = true;
+    a->woe_mld_secure = true;
+    g_dev.mt76.wcid[7] = &a->wcid;
+    mt7996_woe_ps_owner(&g_ctx, a, M1, 17, true);
+    advance_us(10000);
+    assert(!target_idm[17] && eram_writes == 0);
 
     /* 1. Non-MLO repeated awake PS_SYNC is a zero-work, zero-counter no-op. */
-    notify(&a, false, true);
-    notify(&a, false, true);
-    assert(!ctx.ps.work.queued && ctx.ps.mcu == 0 && !writes);
+    mt7996_zte_woe_ps_event(&g_dev, a, false);
+    mt7996_zte_woe_ps_event(&g_dev, a, false);
+    assert(!g_ctx.ps.work.queued && !g_ctx.ps.timer.armed && g_ctx.ps.mcu == 0 && eram_writes == 0);
 
-    /* 2. Real sleep transition fires immediately and applies to NPU. */
-    notify(&a, true, true);
-    assert(ctx.ps.work.queued && ctx.ps.mcu == 1);
-    assert(drain() == 1 && target[17] && p->applied && p->wanted && !p->pending);
+    /* 2. Real sleep transition arms grace hrtimer or work and applies to NPU. */
+    a->wcid.flags |= BIT(MT_WCID_FLAG_PS);
+    mt7996_zte_woe_ps_event(&g_dev, a, true);
+    assert((g_ctx.ps.work.queued || g_ctx.ps.timer.armed) && g_ctx.ps.mcu == 1);
+    advance_us(10000);
+    assert(target_idm[17] && eram_writes == 1);
 
-    /* 3. Repeated asleep PS_SYNC while settled is a no-op (0 mod_delayed_work, 0 mcu bump). */
-    notify(&a, true, true);
-    notify(&a, true, true);
-    assert(!ctx.ps.work.queued && ctx.ps.mcu == 1 && writes == 1);
+    /* 3. Repeated asleep PS_SYNC while settled is a no-op (0 work, unchanged PS_HOLD timer, 0 mcu bump). */
+    bool timer_before = g_ctx.ps.timer.armed;
+    u64 due_before = g_ctx.ps.timer.due_us;
+    mt7996_zte_woe_ps_event(&g_dev, a, true);
+    mt7996_zte_woe_ps_event(&g_dev, a, true);
+    assert(!g_ctx.ps.work.queued && g_ctx.ps.timer.armed == timer_before &&
+           g_ctx.ps.timer.due_us == due_before && g_ctx.ps.mcu == 1 && eram_writes == 1);
 
     /* 4. Real wake transition still wakes cleanly. */
-    notify(&a, false, true);
-    assert(ctx.ps.work.queued && ctx.ps.mcu == 2);
-    assert(drain() == 1 && !target[17] && !p->applied && !p->wanted && !p->pending);
+    a->wcid.flags &= ~BIT(MT_WCID_FLAG_PS);
+    mt7996_zte_woe_ps_event(&g_dev, a, false);
+    assert((g_ctx.ps.work.queued || g_ctx.ps.timer.armed) && g_ctx.ps.mcu == 2);
+    advance_us(10000);
+    assert(!target_idm[17] && eram_writes == 2);
 
     /* 5. Repeated awake after wake is again a no-op. */
-    notify(&a, false, true);
-    assert(!ctx.ps.work.queued && ctx.ps.mcu == 2 && writes == 2);
+    mt7996_zte_woe_ps_event(&g_dev, a, false);
+    assert(!g_ctx.ps.work.queued && !g_ctx.ps.timer.armed && g_ctx.ps.mcu == 2 && eram_writes == 2);
 
-    finish();
+    mt7996_woe_ps_stop(&g_ctx.ps, 2);
+    free(g_kcore_buf);
     return 0;
 }
 """)

@@ -11,7 +11,10 @@ import sys
 
 ROOT = Path(__file__).resolve().parents[2]
 ZTE = ROOT / 'target/linux/zte'
-CORE = ROOT / 'package/zte/zte-core/src'
+LEGACY_CORE_SRC = ROOT / 'package/zte/zte-core/src'
+ZTE_RS_MANIFEST = ROOT / 'package/zte/zte-rs/Cargo.toml'
+WAN_PORTS_RS = ROOT / 'package/zte/zte-rs/crates/zte-npu-ctl/src/wan_ports.rs'
+SQM_TOPOLOGY_RS = ROOT / 'package/zte/zte-rs/crates/zte-sqm-ctl/src/topology.rs'
 NPPT = 'proc/device-tree/soc/ethernet@19000000/'
 
 sys.path.insert(0, str(ROOT / 'tests'))
@@ -136,48 +139,94 @@ def function(src, name):
 
 class PortSelection(Fixture):
     def test_candidates(self):
-        wan = (CORE / 'wan_ports.c').read_text()
-        sqm = (CORE / 'sqm_ctl.c').read_text()
-        self.build('''
-#include <stdbool.h>
-#include <ctype.h>
-#include <dirent.h>
-#include <stdio.h>
-#include <string.h>
-#include <sys/stat.h>
-#include <unistd.h>
-static const char *zc_rel_path(const char *name, char *buf, size_t size)
-{
-    return name + 1;
-}
-''' + ''.join(function(wan, func) for func in (
-            'path_exists_rel', 'read_driver_basename', 'strip_vlan_or_link',
-            'zc_is_companion_internal_port', 'is_eligible_wan_port')) +
-            function(sqm, 'sqm_is_direct_eth_port') + '''
-int main(int argc, char **argv)
-{
-    printf("%d%d", is_eligible_wan_port(argv[1], false),
-                   sqm_is_direct_eth_port(argv[1]));
-}
-''')
-        def candidates(dev):
-            return subprocess.check_output(['./fixture', dev], cwd=self.root, text=True)
+        # Dead legacy C implementations are retired in favor of pure-Rust zte-npu-ctl & zte-sqm-ctl.
+        for dead in ('wan_ports.c', 'sqm_ctl.c'):
+            self.assertFalse(
+                (LEGACY_CORE_SRC / dead).exists(),
+                f'Legacy {dead} must stay deleted',
+            )
+
+        wan_rs = WAN_PORTS_RS.read_text(encoding='utf-8')
+        sqm_rs = SQM_TOPOLOGY_RS.read_text(encoding='utf-8')
+        for marker in (
+            'pub fn is_companion_internal_port_with(',
+            'pub fn is_eligible_wan_port_with(',
+            'zte,companion-lan',
+            'mini-olt',
+            'fttr0',
+        ):
+            self.assertIn(marker, wan_rs)
+        for marker in (
+            'pub fn is_companion_internal_port(',
+            'fn is_eligible_wan_port(',
+            'pub fn sqm_is_direct_eth_port(',
+            'pub fn collect_lan_shaper_ports(',
+            'zte,companion-lan',
+        ):
+            self.assertIn(marker, sqm_rs)
+
+        # Exercise the real compiled pure-Rust `sqm-npu-ctl status` applet across every
+        # companion conduit / label / brport state transition via ZTE_SYSROOT.
         for dev in ['eth0', 'eth0.2', 'lan1', 'wan', 'mini-olt', 'fttr0']:
             base = self.root / 'sys/class/net' / dev / 'device'
             base.mkdir(parents=True)
             (base / 'driver').symlink_to('../../../zx279133-eth')
-        self.assertEqual(candidates('eth0'), '11')
+        self.write(
+            'etc/config/firewall',
+            "config zone\n\toption name 'wan'\n\tlist network 'wan'\n\toption masq '1'\n",
+        )
+
+        def resolved_wan_phys(dev):
+            self.write(
+                'etc/config/network',
+                f"config interface 'wan'\n\toption proto 'dhcp'\n\toption device '{dev}'\n",
+            )
+            res = run_applet(
+                'sqm-npu-ctl',
+                'status',
+                env=dict(os.environ, ZTE_SYSROOT=str(self.root)),
+            )
+            return json.loads(res.stdout)['config']['wan_phys']
+
+        self.assertEqual(resolved_wan_phys('eth0'), 'eth0')
         self.write(NPPT + 'zte,companion-lan', 'present')
-        self.assertEqual(candidates('eth0'), '00')
+        self.assertEqual(resolved_wan_phys('eth0'), '')
         self.write(NPPT + 'label', 'eth0\0')
         for dev in ('eth0', 'eth0.2', 'mini-olt', 'fttr0'):
-            self.assertEqual(candidates(dev), '00')
-        self.assertEqual(candidates('lan1'), '11')
+            self.assertEqual(resolved_wan_phys(dev), '', dev)
+        self.assertEqual(resolved_wan_phys('lan1'), 'lan1')
         (self.root / 'sys/class/net/lan1/brport').mkdir()
-        self.assertEqual(candidates('lan1'), '01')
+        self.assertEqual(resolved_wan_phys('lan1'), '')
         self.write(NPPT + 'label', 'wan\0')
-        self.assertEqual(candidates('wan'), '00')
-        self.assertEqual(candidates('eth0'), '11')
+        self.assertEqual(resolved_wan_phys('wan'), '')
+        self.assertEqual(resolved_wan_phys('eth0'), 'eth0')
+
+        # Also run the direct pure-Rust unit tests covering BOTH `is_eligible_wan_port_with`
+        # (zte-npu-ctl) and `sqm_is_direct_eth_port` (zte-sqm-ctl, including brport -> 0/1).
+        target_dir = os.environ.get('CARGO_TARGET_DIR') or '/tmp/ferro-pytests-target'
+        cargo_env = dict(os.environ, CARGO_TARGET_DIR=target_dir)
+        for pkg, flt in (
+            ('zte-npu-ctl', 'wan_ports::tests::test_companion_internal_port_matches_test_companion_py'),
+            ('zte-sqm-ctl', 'test_companion_port_and_topology_discovery'),
+        ):
+            res = subprocess.run(
+                [
+                    'cargo', 'test',
+                    '--manifest-path', str(ZTE_RS_MANIFEST),
+                    '-p', pkg,
+                    '--offline', '--locked',
+                    flt,
+                ],
+                env=cargo_env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(
+                res.returncode,
+                0,
+                f'cargo test -p {pkg} {flt} failed:\n{res.stdout}\n{res.stderr}',
+            )
 
 
 class KernelSlots(Fixture):

@@ -94,9 +94,107 @@ def function(code, name):
     return found[0] + "\n"
 
 
-def compile_run(work, prog):
+KCORE_MANIFEST = ROOT / "package/zte/ferro-kcore/Cargo.toml"
+
+# On macOS host, <errno.h> uses BSD errno values (e.g. ENETDOWN=50, EAGAIN=35),
+# whereas `ferro-*-kcore` returns Linux asm-generic negative -errno values.
+LINUX_ERRNO_SHIM = r"""
+#ifdef __APPLE__
+#undef EAGAIN
+#define EAGAIN 11
+#undef EOPNOTSUPP
+#define EOPNOTSUPP 95
+#undef ENETDOWN
+#define ENETDOWN 100
+#undef ETIMEDOUT
+#define ETIMEDOUT 110
+#undef ESTALE
+#define ESTALE 116
+#undef EUCLEAN
+#define EUCLEAN 117
+#undef EREMOTEIO
+#define EREMOTEIO 121
+#endif
+"""
+
+
+@lru_cache(maxsize=4)
+def kcore_staticlib(pkg: str):
+    """Build (or reuse cached) host Rust `ferro-*-kcore` staticlib for live C+Rust FFI tests."""
+    target_dir = Path(os.environ.get("CARGO_TARGET_DIR") or "/tmp/ferro-pytests-kcore")
+    env = dict(os.environ, CARGO_TARGET_DIR=str(target_dir))
+    subprocess.run(
+        [
+            "cargo",
+            "rustc",
+            "--manifest-path",
+            str(KCORE_MANIFEST),
+            "-p",
+            pkg,
+            "--crate-type",
+            "staticlib",
+            "--offline",
+            "--locked",
+            "--",
+            "--cfg",
+            "test",
+            "-C",
+            "embed-bitcode=no",
+            "-A",
+            "warnings",
+        ],
+        env=env,
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    lib_name = f"lib{pkg.replace('-', '_')}.a"
+    lib_path = target_dir / "debug" / lib_name
+    inc_dir = ROOT / "package/zte/ferro-kcore/crates" / pkg / "include"
+    if not lib_path.is_file():
+        raise FileNotFoundError(f"Expected host kcore staticlib at {lib_path}")
+    return inc_dir, lib_path
+
+
+def kcore_link_args(pkg: str) -> tuple[list[str], list[str]]:
+    """Return (cflags, ldflags) to compile and link a host C harness against `pkg`."""
+    inc_dir, lib_path = kcore_staticlib(pkg)
+    cflags = ["-I", str(inc_dir)]
+    ldflags = [str(lib_path)]
+    if sys.platform != "darwin":
+        ldflags.extend(["-lpthread", "-ldl", "-lm"])
+    return cflags, ldflags
+
+
+def run_kcore_cargo_tests(pkg: str, *filters: str) -> None:
+    cmd = [
+        "cargo",
+        "test",
+        "--manifest-path",
+        str(KCORE_MANIFEST),
+        "-p",
+        pkg,
+        "--offline",
+        "--locked",
+        "--target-dir",
+        "/tmp/ferro-kcore-target",
+    ]
+    if filters:
+        cmd.append("--")
+        cmd.extend(filters)
+    subprocess.run(cmd, cwd=ROOT, check=True)
+
+
+def compile_run(work, prog, kcore_pkg: str | None = None):
     binary = work / "test"
-    subprocess.run(["cc", "-std=gnu11", "-O2", "-Wall", "-Werror",
-                    "-Wno-unused-function", "-Wno-unused-parameter",
-                    "-x", "c", "-", "-o", binary], input=prog, text=True, check=True)
+    cflags, ldflags = kcore_link_args(kcore_pkg) if kcore_pkg else ([], [])
+    cmd = [
+        "cc", "-std=gnu11", "-O2", "-Wall", "-Werror",
+        "-Wno-unused-function", "-Wno-unused-parameter",
+        *cflags, "-x", "c", "-",
+    ]
+    if ldflags:
+        cmd.extend(["-x", "none", *ldflags])
+    cmd.extend(["-o", str(binary)])
+    subprocess.run(cmd, input=prog, text=True, check=True)
     subprocess.run([binary], timeout=8, check=True)

@@ -167,9 +167,10 @@ export function renderPonAuthForm(ctx, authHost, pon, { dis, getCurEnabled, onSa
   };
 
   const buildPayload = () => {
+    const modeVal = String(modeSel.value || '').trim().toLowerCase();
     const payload = {
       enabled: getCurEnabled(),
-      mode: modeSel.value,
+      ...(modeVal && modeVal !== 'auto' ? { mode: modeVal } : {}),
       operator_id: opIdSel.value.trim().toUpperCase(),
       loid: loidIn.value.trim(),
       serial_number: snIn.value.trim(),

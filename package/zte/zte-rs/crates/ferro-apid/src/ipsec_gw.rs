@@ -338,6 +338,11 @@ fn collect_ipsec_gw_json(
         alerts.insert(0, live_alert.to_network_alert_json());
     }
     pairs.push(("network_alerts".to_string(), JsonValue::Array(alerts)));
+    let sec_udp = crate::domains_ops::npu::read_sec_udp_status(sysroot);
+    pairs.push((
+        "sec_udp".to_string(),
+        crate::domains_ops::npu::sec_udp_to_json_value(sec_udp.as_ref()),
+    ));
 
     if let Some(act) = extra_action {
         pairs.push(("action".to_string(), JsonValue::Str(act.to_string())));
@@ -1607,6 +1612,46 @@ table inet ipsec_gw {
         assert_eq!(rec_alerts[0].get_bool("can_retry"), Some(false));
 
         let _ = crate::infra::tx::rollback_tx(Some(&dir), None, None);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ipsec_gw_exposes_patch_785_sec_udp_telemetry_in_process() {
+        let dir = setup_sysroot("sec_udp_785");
+        let board = BoardCapabilities::g100s_17n3();
+
+        // 1. Absent debugfs file -> sec_udp: null
+        let g0 = handle_security_ipsec_gw_get(Some(&dir), &board);
+        assert_eq!(g0.status, 200);
+        let j0 = JsonValue::parse(&String::from_utf8_lossy(&g0.body)).unwrap();
+        assert_eq!(j0.get("sec_udp"), Some(&JsonValue::Null));
+
+        // 2. Populated Patch 785 debugfs file -> full sec_udp telemetry object
+        fs::create_dir_all(dir.join("sys/kernel/debug/zx279133-sec-udp")).unwrap();
+        fs::write(
+            dir.join("sys/kernel/debug/zx279133-sec-udp/status"),
+            "enabled=1 active_kid=0 direct_avail=1 link_ops=1 db_batch_ok=1\n\
+             slot0 spi=0xdeadbeef lport=4500 rport=4500\n\
+             slot1 spi=0x00000000 lport=0 rport=0\n\
+             tx_pkts=88000 rx_pkts=91000 icv_err=1 replay_drop=4 zc_inplace=87500 db_batch_submits=2100 fallback=5\n",
+        )
+        .unwrap();
+
+        let g1 = handle_security_ipsec_gw_get(Some(&dir), &board);
+        assert_eq!(g1.status, 200);
+        let j1 = JsonValue::parse(&String::from_utf8_lossy(&g1.body)).unwrap();
+        let su = j1.get("sec_udp").expect("sec_udp object");
+        assert_eq!(su.get_bool("enabled"), Some(true));
+        assert_eq!(su.get_u64("active_kid"), Some(0));
+        assert_eq!(su.get_bool("direct_avail"), Some(true));
+        assert_eq!(su.get_bool("db_batch_ok"), Some(true));
+        assert_eq!(su.get_u64("tx_pkts"), Some(88_000));
+        assert_eq!(su.get_u64("rx_pkts"), Some(91_000));
+        assert_eq!(su.get_u64("icv_err"), Some(1));
+        assert_eq!(su.get_u64("replay_drop"), Some(4));
+        assert_eq!(su.get_u64("zc_inplace"), Some(87_500));
+        assert_eq!(su.get_u64("fallback"), Some(5));
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

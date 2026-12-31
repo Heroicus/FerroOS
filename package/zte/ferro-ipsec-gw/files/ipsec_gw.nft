@@ -25,9 +25,20 @@ table inet ipsec_gw {
         }
     }
 
+    chain raw_prerouting {
+        type filter hook prerouting priority raw; policy accept;
+        # Peer-scoped outer ESP (proto 50) & UDP-4500 NAT-T notrack rules are populated dynamically by ferro-ipsec.
+    }
+
+    chain raw_output {
+        type filter hook output priority raw; policy accept;
+        # Peer-scoped outer ESP (proto 50) & UDP-4500 NAT-T notrack rules are populated dynamically by ferro-ipsec.
+    }
+
     chain input {
         type filter hook input priority filter; policy accept;
         meta l4proto esp counter accept comment "ipsec-gw-esp"
+        udp sport 4500 udp dport 4500 counter accept comment "ipsec-gw-natt"
     }
 
     chain prerouting {

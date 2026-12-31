@@ -6,6 +6,11 @@ import subprocess
 import tempfile
 import unittest
 
+if __package__:
+    from .mt76_source import LINUX_ERRNO_SHIM, kcore_link_args
+else:
+    from mt76_source import LINUX_ERRNO_SHIM, kcore_link_args
+
 HERE = Path(__file__).resolve().parent
 PATCHES = HERE.parents[1] / 'target/linux/zte/patches-7.3'
 
@@ -54,11 +59,32 @@ class BackendTests(unittest.TestCase):
             logic += worker.split('zte_nppt_end(np);', 1)[0]
             logic += 'zte_nppt_end(np); fixture_retry = retry; fixture_peer_changed = peer_changed; (void)retry_fast; (void)retry_slow; (void)sta_changed;\n}\n'
             fixture = (HERE / 'table.c').read_text().replace('/* STATION_TYPES */', types)
-            (work / 'test.c').write_text(fixture.replace('/* WORKER */', logic))
+            fixture = fixture.replace(
+                '#include <string.h>\n',
+                '#include <string.h>\n#include "ferro_npu_kcore.h"\n' + LINUX_ERRNO_SHIM,
+                1,
+            )
+            fixture = fixture.replace(
+                'struct zx133_tcf_book tcf;\n',
+                'struct zx133_tcf_book tcf;\n    bool tcf_lock;\n',
+                1,
+            )
+            tcf_stubs = (
+                '#define mutex_lock(x) do { assert(!*(x)); *(x) = true; } while (0)\n'
+                '#define mutex_unlock(x) do { assert(*(x)); *(x) = false; } while (0)\n'
+                'static int zx279133_tcf_doze_rate_tcf_locked(struct zx279133_eth *eth,\n'
+                '        const struct zx279133_wifi_sta_entry *s, bool doze, u32 fill, u32 cap)\n'
+                '{ assert(eth->tcf_lock); (void)fill; (void)cap; return zx279133_tcf_doze_locked(eth, s, doze); }\n'
+                'static int zx279133_tcf_depth_tcf_locked(struct zx279133_eth *eth, u16 qid, u32 *n)\n'
+                '{ assert(eth->tcf_lock); return zx279133_tcf_depth_locked(eth, qid, n); }\n'
+            )
+            (work / 'test.c').write_text(fixture.replace('/* WORKER */', tcf_stubs + logic))
             exe = work / 'test'
+            cflags, ldflags = kcore_link_args('ferro-npu-kcore')
             subprocess.run(['cc', '-std=c11', '-Wall', '-Werror', '-Wno-unused-parameter',
+                            *cflags,
                             '-I', HERE.parents[1] / 'target/linux/zte/files/drivers/net/ethernet/zte',
-                            work / 'test.c', '-o', exe], check=True)
+                            work / 'test.c', *ldflags, '-o', exe], check=True)
             subprocess.run([exe], check=True)
 
     def test_station_ownership(self):
@@ -68,10 +94,21 @@ class BackendTests(unittest.TestCase):
             src = (work / 'zx279133-wifi.c').read_text()
             hdr = (work / 'zx279133-wifi.h').read_text()
             woe = (work / 'zx279133-woe.c').read_text()
-            parts = [body(hdr, f'struct zx279133_wifi_{k}_entry {{', '};') for k in ('sta', 'ba')]
+            parts = ['#include "ferro_npu_kcore.h"\n' + LINUX_ERRNO_SHIM + '#define BIT(n) (1U << (n))\n']
+            parts += [body(hdr, f'struct zx279133_wifi_{k}_entry {{', '};') for k in ('sta', 'ba')]
             if 'struct zx279133_wifi_ta_alias {' in hdr:
                 parts.append(body(hdr, 'struct zx279133_wifi_ta_alias {', '};'))
-            parts += [body(hdr, 'struct zx279133_mld_retire {', '};'), '#include "hardware.h"\n']
+            parts += [
+                body(hdr, 'struct zx279133_mld_retire {', '};'),
+                '#include "hardware.h"\n',
+                'static int zx279133_tcf_doze_locked(struct zx279133_eth *eth,\n'
+                '    const struct zx279133_wifi_sta_entry *sta, bool doze)\n'
+                '{ (void)eth; (void)sta; (void)doze; return 0; }\n'
+                'static int test_ferro_npu_vport_slot_admit_mask(u32 res, u32 pin,\n'
+                '    u32 drain, u32 quar, u32 used, u8 a2g, u8 band, u8 *out)\n'
+                '{ return ferro_npu_vport_slot_admit_mask(res, pin, drain, quar,\n'
+                '    used | (~0U << ZX279133_WIFI_DYN_VPORT_COUNT), a2g, band, out); }\n',
+            ]
             parts += [body(src, f'static bool zx279133_wifi_sta_{k}(')
                       for k in ('ready', 'pending', 'retry', 'retiring')]
             parts += [body(src, 'static inline u32 zx279133_wifi_mac_hash('),
@@ -103,7 +140,10 @@ class BackendTests(unittest.TestCase):
                       body(src, 'int zte_wltbl_sta_update('),
                       body(woe, 'bool zte_woe_any_enabled('),
                       body(src, 'static bool zx279133_mld5_eligible('),
-                      body(src, 'int zte_wifi_mld_add_ps('),
+                      body(src, 'int zte_wifi_mld_add_ps(').replace(
+                          'ferro_npu_vport_slot_admit_mask(',
+                          'test_ferro_npu_vport_slot_admit_mask(',
+                      ),
                       body(src, 'int zte_wifi_mld_add('),
                       body(src, 'int zte_wifi_mld5_add('),
                       body(src, 'static int zx279133_mld5_program('),
@@ -112,8 +152,10 @@ class BackendTests(unittest.TestCase):
                       body(src, 'static struct net_device *\nzx279133_mtk_woe_vport_ndev_rcu(')]
             (work / 'driver.h').write_text(''.join(parts))
             exe = work / 'test'
-            subprocess.run(['cc', '-std=c11', '-Wall', '-Wextra', '-Werror', '-I', work, '-I', HERE,
-                            HERE / 'station.c', '-o', exe], check=True)
+            cflags, ldflags = kcore_link_args('ferro-npu-kcore')
+            subprocess.run(['cc', '-std=c11', '-Wall', '-Wextra', '-Werror', *cflags,
+                            '-I', work, '-I', HERE,
+                            HERE / 'station.c', *ldflags, '-o', exe], check=True)
             subprocess.run([exe], check=True)
             worker = body(src, 'static void zx279133_wifi_sta_work_fn(')
             self.assertLess(worker.index('zx279133_wifi_sta_retiring('), worker.index('snap = eth->wifi_stas[i]'))
@@ -144,7 +186,10 @@ class BackendTests(unittest.TestCase):
             parts = [
                 '#include <assert.h>\n#include <stdbool.h>\n#include <stdint.h>\n'
                 '#include <string.h>\n#include <errno.h>\n'
+                '#include "ferro_npu_kcore.h"\n'
+                + LINUX_ERRNO_SHIM +
                 'typedef uint8_t u8; typedef uint16_t u16; typedef uint32_t u32;\n'
+                '#define BIT(n) (1U << (n))\n'
                 '#define ETH_ALEN 6\n'
                 '#define ZX279133_WIFI_MAX_WCIDS 64\n'
                 '#define ZX279133_WIFI_MAX_STA_SLOTS 32\n'
@@ -220,8 +265,9 @@ int main(void)
             ]
             (work / 'quota.c').write_text(''.join(parts))
             exe = work / 'quota'
+            cflags, ldflags = kcore_link_args('ferro-npu-kcore')
             subprocess.run(['cc', '-std=c11', '-Wall', '-Wextra', '-Werror', '-Wno-unused-function',
-                            '-Wno-unused-parameter', work / 'quota.c', '-o', exe], check=True)
+                            '-Wno-unused-parameter', *cflags, work / 'quota.c', *ldflags, '-o', exe], check=True)
             subprocess.run([exe], check=True)
 
 

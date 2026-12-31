@@ -14,7 +14,9 @@ PATCH_984 = ZTE / "patches-7.3/984-netfilter-flowtable-allow-bcm-fullcone-offloa
 PATCH_982 = ZTE / "patches-7.3/982-add-bcm-fullconenat-support.patch"
 PATCH_360 = ZTE / "patches-7.3/360-net-zx279133-npu-qos.patch"
 HOTPLUG = ZTE / "zx279133/base-files/etc/hotplug.d/net/99-zte-wifi-fw4"
-AUTORATE = ROOT / "package/zte/sqm-npu-policy/src/sqm-npu-autorate.c"
+LEGACY_AUTORATE_C = ROOT / "package/zte/sqm-npu-policy/src/sqm-npu-autorate.c"
+AUTORATE_RS = ROOT / "package/zte/zte-rs/crates/zte-sqm-engine/src/autorate/algo.rs"
+ZTE_RS_MANIFEST = ROOT / "package/zte/zte-rs/Cargo.toml"
 ZTE_MK = ZTE / "Makefile"
 ZTE_CORE_MK = ROOT / "package/zte/zte-core/Makefile"
 
@@ -395,55 +397,58 @@ exit 0
     def test_autorate_10g_hardware_shaper_clamp(self):
         # Kernel hard ceiling in 360-net-zx279133-npu-qos.patch
         self.assertIn("request->rate_kbps > 10000000", PATCH_360.read_text())
-        ar_text = AUTORATE.read_text()
-        self.assertIn("#define NPU_QOS_MAX_RATE_KBPS\t\t10000000U", ar_text)
-        self.assertIn("if (max_up > NPU_QOS_MAX_RATE_KBPS)", ar_text)
-        self.assertIn("if (max_down > NPU_QOS_MAX_RATE_KBPS)", ar_text)
-        self.assertIn("if (target_kbps > NPU_QOS_MAX_RATE_KBPS)", ar_text)
 
-        # Compile and verify arithmetic clamping for 10Gbps + 105%/120% & >10Gbps CLI args
-        c_test = r"""
-#include <assert.h>
-#include <stdint.h>
-#define NPU_QOS_MAX_RATE_KBPS 10000000U
-static void calc_bounds(uint32_t base, uint32_t min_pct, uint32_t max_pct,
-                        uint32_t *base_out, uint32_t *min_out, uint32_t *max_out)
-{
-    if (base > NPU_QOS_MAX_RATE_KBPS)
-        base = NPU_QOS_MAX_RATE_KBPS;
-    uint32_t mn = (uint32_t)(((uint64_t)base * (uint64_t)min_pct) / 100ULL);
-    uint32_t mx = (uint32_t)(((uint64_t)base * (uint64_t)max_pct) / 100ULL);
-    if (mx > NPU_QOS_MAX_RATE_KBPS)
-        mx = NPU_QOS_MAX_RATE_KBPS;
-    if (mn > mx)
-        mn = mx;
-    *base_out = base;
-    *min_out = mn;
-    *max_out = mx;
-}
-int main(void)
-{
-    uint32_t b, mn, mx;
-    calc_bounds(10000000U, 35U, 105U, &b, &mn, &mx);
-    assert(b == 10000000U && mn == 3500000U && mx == 10000000U);
-    calc_bounds(10000000U, 35U, 120U, &b, &mn, &mx);
-    assert(b == 10000000U && mn == 3500000U && mx == 10000000U);
-    calc_bounds(15000000U, 35U, 120U, &b, &mn, &mx);
-    assert(b == 10000000U && mn == 3500000U && mx == 10000000U);
-    calc_bounds(350000U, 35U, 105U, &b, &mn, &mx);
-    assert(b == 350000U && mn == 122500U && mx == 367500U);
-    return 0;
-}
-"""
-        with tempfile.TemporaryDirectory() as tmp:
-            src = Path(tmp) / "clamp_test.c"
-            exe = Path(tmp) / "clamp_test"
-            src.write_text(c_test)
-            subprocess.run(
-                [os.environ.get("CC", "cc"), "-std=c11", "-Wall", "-Wextra", "-Werror", str(src), "-o", str(exe)],
-                check=True,
+        # Dead legacy C autorate source is retired; pure-Rust zte-sqm-engine owns all clamping & v2 logic.
+        self.assertFalse(
+            LEGACY_AUTORATE_C.exists(),
+            "Legacy sqm-npu-autorate.c must stay deleted after pure-Rust cutover",
+        )
+        ar_text = AUTORATE_RS.read_text(encoding="utf-8")
+        for expected in (
+            "pub const NPU_QOS_MAX_RATE_KBPS: u32 = 10_000_000;",
+            "pub const DEFAULT_AUTORATE_MAX_PCT: u32 = 100;",
+            "let base_c = base.min(NPU_QOS_MAX_RATE_KBPS);",
+            "if mx > NPU_QOS_MAX_RATE_KBPS {",
+            "target_kbps.min(NPU_QOS_MAX_RATE_KBPS)",
+            "if self.dl_use_plcr && !self.allow_over_base {",
+            "self.max_pct.min(100)",
+            "pub fn reported_ceiling_mem_kbps(&self, cfg: &AutorateConfig) -> u32",
+            "pub ceiling_mem_kbps: u32,",
+            "ceiling_mem_kbps={ceiling_mem_kbps}",
+        ):
+            self.assertIn(expected, ar_text, f"Missing pure-Rust autorate invariant: {expected}")
+
+        # Execute real pure-Rust autorate unit tests for 10 Gbps clamp, PLCR <= 100% lock,
+        # and ceiling_mem_kbps hold/telemetry.
+        target_dir = os.environ.get("CARGO_TARGET_DIR") or "/tmp/ferro-pytests-target"
+        cargo_env = dict(os.environ, CARGO_TARGET_DIR=target_dir)
+        for test_name in (
+            "test_autorate_10g_hardware_shaper_clamp_exact_vectors",
+            "test_autorate_v6_dl_pipe_plcr_mode_and_uci",
+            "test_autorate_olt_overshoot_and_oscillation_repro",
+        ):
+            res = subprocess.run(
+                [
+                    "cargo",
+                    "test",
+                    "--manifest-path",
+                    str(ZTE_RS_MANIFEST),
+                    "-p",
+                    "zte-sqm-engine",
+                    "--offline",
+                    "--locked",
+                    test_name,
+                ],
+                env=cargo_env,
+                capture_output=True,
+                text=True,
+                check=False,
             )
-            subprocess.run([str(exe)], check=True)
+            self.assertEqual(
+                res.returncode,
+                0,
+                f"cargo test -p zte-sqm-engine {test_name} failed:\n{res.stdout}\n{res.stderr}",
+            )
 
 
 if __name__ == "__main__":

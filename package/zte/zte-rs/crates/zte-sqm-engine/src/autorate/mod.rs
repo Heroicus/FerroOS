@@ -6,14 +6,19 @@ pub mod algo;
 pub mod io;
 
 pub use algo::{
-    build_icmp_echo_packet, calc_q0_kbps, calc_rate_bounds, clamp_target_rate, format_state_json,
-    format_state_kv_stack, icmp_checksum_be, match_icmp_echo_reply, parse_q_caps_csv,
-    parse_reflector_list, parse_state_kv, should_apply_rate, sync_plcr_caps,
-    write_npu_dl_pipe_rate, write_npu_qos_rate, AutorateConfig, AutorateController,
-    AutorateStateSnapshot, CounterDelta, QosActuator, ReflectorAddr, ZteNpuQosTelemetry,
-    ZteSeddrSqmTelemetry, DEFAULT_REFLECTORS, MAX_PORTS, MAX_REFLECTORS, NPU_QOS_MAX_RATE_KBPS,
-    ZTE_NPU_QOS_TELEM_F_HW_READY, ZTE_NPU_QOS_TELEM_F_RED_VALID, ZTE_SEDDR_TELEMETRY_MAGIC,
-    ZTE_SEDDR_TELEMETRY_VERSION,
+    build_icmp_echo_packet, build_icmp_timestamp_packet, calc_icmp_timestamp_owd_us,
+    calc_q0_kbps, calc_rate_bounds, clamp_target_rate, extract_icmp_echo_reply_seq,
+    format_state_json, format_state_kv_stack, icmp_checksum_be, match_icmp_echo_reply,
+    parse_icmp_timestamp_reply, parse_q_caps_csv, parse_reflector_list, parse_state_kv,
+    should_apply_rate, sync_plcr_caps, sync_plcr_caps_v2, write_npu_dl_pipe_rate,
+    write_npu_qos_rate, AutorateConfig, AutorateController, AutorateStateSnapshot, CounterDelta,
+    IcmpTimestampReply, QosActuator, ReflectorAddr, ReflectorSample, ZteNpuQosTelemetry,
+    ZteSeddrSqmTelemetry, AUTORATE_CADENCE_MS, AUTORATE_CUT_COOLDOWN_NS, AUTORATE_HOLD_NS,
+    AUTORATE_INC_INTERVAL_NS, AUTORATE_LOW_LOAD_PCT, AUTORATE_PROBE_INTERVAL_NS,
+    DEFAULT_AUTORATE_DEC_MS, DEFAULT_AUTORATE_INC_MS, DEFAULT_AUTORATE_MAX_PCT,
+    DEFAULT_AUTORATE_MIN_PCT, DEFAULT_ECN_CIR_PCT, DEFAULT_REFLECTORS, MAX_PORTS, MAX_REFLECTORS,
+    NPU_QOS_MAX_RATE_KBPS, ZTE_NPU_QOS_TELEM_F_HW_READY, ZTE_NPU_QOS_TELEM_F_RED_VALID,
+    ZTE_SEDDR_TELEMETRY_MAGIC, ZTE_SEDDR_TELEMETRY_VERSION,
 };
 pub use io::{
     clear_state_file_cache, compute_mac_policy_inputs_fingerprint, detect_active_l3_wan_if,
@@ -50,7 +55,7 @@ fn sleep_ms_interruptible(ms: u32) {
 
 fn print_usage() {
     eprintln!(
-        "Usage:\n  sqm-npu-autorate --policy-guard\n  sqm-npu-autorate --status-json\n  sqm-npu-autorate --from-uci\n  sqm-npu-autorate <wan_ifs> <lan_ifs> <base_up_kbps> <base_down_kbps> [reflectors] [inc_ms] [dec_ms] [min_pct] [max_pct] [ds_mode] [ds_bt_pct] [ds_bulk_pct] [q0_pct] [dl_use_plcr] [ecn_ce_mark] [ecn_cir_pct] [q_caps_csv]"
+        "Usage:\n  sqm-npu-autorate --policy-guard\n  sqm-npu-autorate --status-json\n  sqm-npu-autorate --from-uci\n  sqm-npu-autorate <wan_ifs> <lan_ifs> <base_up_kbps> <base_down_kbps> [reflectors] [inc_ms] [dec_ms] [min_pct] [max_pct] [ds_mode] [ds_bt_pct] [ds_bulk_pct] [q0_pct] [dl_use_plcr] [ecn_ce_mark] [ecn_cir_pct] [q_caps_csv] [allow_over_base]"
     );
 }
 
@@ -112,27 +117,29 @@ pub fn main_sqm_npu_autorate(args: &[String]) -> i32 {
             .get(5)
             .map(|s| s.as_str())
             .unwrap_or(DEFAULT_REFLECTORS);
-        let inc_ms = parse_u32_arg(args, 6, 5);
-        let dec_ms = parse_u32_arg(args, 7, 12);
-        let min_pct = parse_u32_arg(args, 8, 35);
-        let max_pct = parse_u32_arg(args, 9, 105);
+        let inc_ms = parse_u32_arg(args, 6, DEFAULT_AUTORATE_INC_MS);
+        let dec_ms = parse_u32_arg(args, 7, DEFAULT_AUTORATE_DEC_MS);
+        let min_pct = parse_u32_arg(args, 8, DEFAULT_AUTORATE_MIN_PCT);
+        let max_pct = parse_u32_arg(args, 9, DEFAULT_AUTORATE_MAX_PCT);
         let ds_mode = parse_u32_arg(args, 10, 0);
         let ds_bt_pct = parse_u32_arg(args, 11, 65);
         let ds_bulk_pct = parse_u32_arg(args, 12, 85);
         let q0_pct = parse_u32_arg(args, 13, 0).min(100);
         let dl_use_plcr = parse_u32_arg(args, 14, 0) != 0;
         let ecn_ce_mark = parse_u32_arg(args, 15, 1) != 0;
-        let ecn_cir_pct = parse_u32_arg(args, 16, 96);
+        let ecn_cir_pct = parse_u32_arg(args, 16, DEFAULT_ECN_CIR_PCT);
         let q_caps = match args.get(17).map(|s| s.trim()).filter(|s| !s.is_empty()) {
             Some(csv) => parse_q_caps_csv(csv),
             None => [q0_pct, 0, 0, 0, 0, 0, 0, 0],
         };
+        let allow_over_base = parse_u32_arg(args, 18, 0) != 0;
 
         AutorateConfig::build(
             wan_arg, lan_arg, base_up, base_down, refl_arg, inc_ms, dec_ms, min_pct, max_pct,
             ds_mode, ds_bt_pct, ds_bulk_pct, q_caps[0],
         )
         .with_q_caps(q_caps)
+        .with_allow_over_base(allow_over_base)
         .with_dl_pipe(dl_use_plcr, ecn_ce_mark, ecn_cir_pct)
     };
 
@@ -219,12 +226,13 @@ pub fn main_sqm_npu_autorate(args: &[String]) -> i32 {
         };
         let load_pct = ul_load_pct.max(dl_load_pct);
 
-        if load_pct < 25 && delta.ul_qlen == 0 && delta.dl_qlen == 0 {
+        if load_pct < AUTORATE_LOW_LOAD_PCT && delta.ul_qlen == 0 && delta.dl_qlen == 0 {
             ctrl.consec_timeouts = 0;
             ctrl.alarm_score = 0;
-            ctrl.idle_recover_step(&cfg, &mut ctl, wan_ifs, lan_ifs);
-            sync_plcr_caps(
+            ctrl.idle_recover_step_at(&cfg, &mut ctl, wan_ifs, lan_ifs, now_ns);
+            sync_plcr_caps_v2(
                 &mut ctl,
+                cfg.dl_use_plcr,
                 cfg.ds_mode,
                 cfg.ds_bt_pct,
                 cfg.ds_bulk_pct,
@@ -235,19 +243,27 @@ pub fn main_sqm_npu_autorate(args: &[String]) -> i32 {
             );
 
             let mut idle_rtt = 0u32;
+            let any_uninit = (0..cfg.refl_cnt).any(|i| ctrl.refl_base_rtt_us[i] == 0);
             if prober.has_any()
-                && (ctrl.refl_base_rtt_us[ctrl.refl_idx] == 0
-                    || now_ns.saturating_sub(ctrl.last_idle_probe_ns) >= 20_000_000_000)
+                && (any_uninit || now_ns.saturating_sub(ctrl.last_idle_probe_ns) >= 20_000_000_000)
             {
-                let cur_idx = ctrl.refl_idx;
-                ctrl.refl_idx = (ctrl.refl_idx + 1) % cfg.refl_cnt;
-                if let Some(dst) = cfg.reflectors[cur_idx] {
-                    idle_rtt = prober.probe_rtt_us(dst, icmp_ident, icmp_seq, &STOP_FLAG);
-                    icmp_seq = icmp_seq.wrapping_add(1);
-                }
+                let (samples, scnt) = prober.probe_concurrent(
+                    &cfg.reflectors,
+                    cfg.refl_cnt,
+                    icmp_ident,
+                    icmp_seq,
+                    420,
+                    &STOP_FLAG,
+                );
+                icmp_seq = icmp_seq.wrapping_add(cfg.refl_cnt.max(1) as u16);
                 ctrl.last_idle_probe_ns = now_ns;
-                if idle_rtt > 0 {
-                    ctrl.update_idle_baseline(cur_idx, idle_rtt, cfg.dec_ms);
+                for s in &samples[..scnt] {
+                    if s.rtt_us > 0 {
+                        let _ = ctrl.update_rtt_baseline(s.refl_idx, s.rtt_us, load_pct);
+                        if idle_rtt == 0 || s.rtt_us < idle_rtt {
+                            idle_rtt = s.rtt_us;
+                        }
+                    }
                 }
             }
 
@@ -260,6 +276,7 @@ pub fn main_sqm_npu_autorate(args: &[String]) -> i32 {
                 ach_kbps,
                 ctrl.applied_up,
                 ctrl.applied_down,
+                ctrl.reported_ceiling_mem_kbps(&cfg),
                 if idle_rtt > 0 { idle_rtt } else { rep_base },
                 rep_base,
                 0,
@@ -271,35 +288,34 @@ pub fn main_sqm_npu_autorate(args: &[String]) -> i32 {
             continue;
         }
 
-        let cur_idx = ctrl.refl_idx;
-        let rtt_us = match cfg.reflectors[cur_idx] {
-            Some(dst) => {
-                let r = prober.probe_rtt_us(dst, icmp_ident, icmp_seq, &STOP_FLAG);
-                icmp_seq = icmp_seq.wrapping_add(1);
-                r
-            }
-            None => 0,
-        };
-        ctrl.refl_idx = (ctrl.refl_idx + 1) % cfg.refl_cnt;
+        let (samples, scnt) = prober.probe_concurrent(
+            &cfg.reflectors,
+            cfg.refl_cnt,
+            icmp_ident,
+            icmp_seq,
+            420,
+            &STOP_FLAG,
+        );
+        icmp_seq = icmp_seq.wrapping_add(cfg.refl_cnt.max(1) as u16);
 
-        let (zone, cur_base, delta_us) = ctrl.step_loaded(
+        let (zone, rep_rtt, cur_base, delta_us) = ctrl.step_loaded_batch(
             &cfg,
             &mut ctl,
             wan_ifs,
             lan_ifs,
             now_ns,
-            cur_idx,
             load_pct,
             ul_load_pct,
             dl_load_pct,
             delta.ul_qlen,
             delta.dl_qlen,
-            rtt_us,
+            &samples[..scnt],
             prober.has_any(),
         );
 
-        sync_plcr_caps(
+        sync_plcr_caps_v2(
             &mut ctl,
+            cfg.dl_use_plcr,
             cfg.ds_mode,
             cfg.ds_bt_pct,
             cfg.ds_bulk_pct,
@@ -316,7 +332,8 @@ pub fn main_sqm_npu_autorate(args: &[String]) -> i32 {
             ach_kbps,
             ctrl.applied_up,
             ctrl.applied_down,
-            rtt_us,
+            ctrl.reported_ceiling_mem_kbps(&cfg),
+            rep_rtt,
             cur_base,
             delta_us,
             delta.ul_qlen,
@@ -324,7 +341,7 @@ pub fn main_sqm_npu_autorate(args: &[String]) -> i32 {
             ctrl.have_seddr,
         );
         let elapsed_ms = (libc_ffi::monotonic_ns().saturating_sub(now_ns) / 1_000_000) as u32;
-        sleep_ms_interruptible(1000u32.saturating_sub(elapsed_ms).max(150));
+        sleep_ms_interruptible(AUTORATE_CADENCE_MS.saturating_sub(elapsed_ms).max(50));
     }
 
     maybe_flush_mac_history(&mut hs, true);

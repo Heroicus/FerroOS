@@ -102,7 +102,8 @@ config ZTE_ZX279133_ONU_PON_DEPS
 	default y if DEFAULT_kmod-zte-npu-pon
 	select PACKAGE_kmod-zte-direct-ge
 	select PACKAGE_kmod-zte-npu-pon
-	select PACKAGE_zte-pon-tools
+	select PACKAGE_zte-pon-core
+	select PACKAGE_zte-pon-tools if PACKAGE_luci-mod-admin-full
 	select PACKAGE_luci-app-zte-pon if PACKAGE_luci-mod-admin-full
 	select PACKAGE_ubi-utils
 	select PACKAGE_nand-utils

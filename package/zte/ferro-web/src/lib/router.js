@@ -232,7 +232,7 @@ function renderFallbackView(domainMeta, subRoute, err) {
     renderSectionHeader(domainMeta.title, '页面加载失败'),
     renderCard(
       '加载异常',
-      h('div', { class: 'stack' }, renderAlert('warn', '当前模块未能加载，请刷新页面重试。', err ? String(err?.message || err) : ''))
+      h('div', { class: 'stack' }, renderAlert('warn', '当前模块未能加载，请稍候重试或切换其他页面。', err ? String(err?.message || err) : ''))
     )
   );
 }

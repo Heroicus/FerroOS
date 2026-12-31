@@ -246,6 +246,7 @@
 }
 .toast {
   pointer-events: auto;
+  cursor: pointer;
   min-width: 220px;
   max-width: min(380px, 88vw);
   overflow-wrap: anywhere;
@@ -258,6 +259,14 @@
   font-weight: var(--fw-semi);
   color: var(--ink-1);
   animation: forgeModalIn 0.2s var(--spring);
+}
+@keyframes toastFadeOut {
+  from { opacity: 1; transform: translateY(0) scale(1); }
+  to { opacity: 0; transform: translateY(-6px) scale(0.97); }
+}
+.toast.is-leaving {
+  pointer-events: none;
+  animation: toastFadeOut 0.24s ease forwards;
 }
 .toast-ok { border-left: 3.5px solid var(--ok); }
 .toast-warn { border-left: 3.5px solid var(--warn); }

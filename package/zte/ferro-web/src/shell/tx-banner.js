@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-only
-// Sticky replay & multi-domain transaction confirmation countdown banner (.tx-banner + .tx-banner-progress).
+// Replay notice bar & centered multi-domain transaction confirmation modal (.tx-modal-backdrop > .tx-banner + .tx-banner-progress).
 
 import { h, clearEl as clear, renderAlert, fmtTimestamp } from '../lib/ui-kit.js';
-import { normalizeTxPayload, isTxPending, isTxFailed, formatTxDomains } from '../lib/api.js';
+import { normalizeTxPayload, isTxPending, isTxFailed, formatTxDomains, formatTxChangeDetails } from '../lib/api.js';
 import { createTxTimerMachine } from './tx-timer.js';
 
 export function createTxBannerController({
@@ -23,10 +23,12 @@ export function createTxBannerController({
     renderActiveView,
   });
 
+  const changeMetaCache = new Map();
   let txConfirmBtnEl = null;
   let txRollbackBtnEl = null;
   let txProgressBarEl = null;
   let txBannerEl = null;
+  let txDotEl = null;
   let txTimerEl = null;
   let txCountdownEl = null;
 
@@ -39,11 +41,36 @@ export function createTxBannerController({
 
   function clearDomRefs() {
     txConfirmBtnEl = txRollbackBtnEl = txProgressBarEl = null;
-    txBannerEl = txTimerEl = txCountdownEl = null;
+    txBannerEl = txDotEl = txTimerEl = txCountdownEl = null;
+  }
+
+  function mergeCachedChangeMeta(txId, tx) {
+    if (!txId || !tx || typeof tx !== 'object') return tx;
+    const prev = changeMetaCache.get(txId) || {};
+    const merged = { ...prev, ...tx };
+    for (const k of ['summary', 'detail', 'reason', 'label', 'message', 'action', 'files', 'changed_keys', 'changes', 'redirect_url']) {
+      const cur = tx[k];
+      const empty = cur === undefined || cur === null || cur === '' || (Array.isArray(cur) && cur.length === 0);
+      if (empty && prev[k] !== undefined) merged[k] = prev[k];
+    }
+    const snap = {};
+    for (const k of ['summary', 'detail', 'reason', 'label', 'message', 'action', 'files', 'changed_keys', 'changes', 'redirect_url']) {
+      const v = merged[k];
+      if (v !== undefined && v !== null && v !== '' && (!Array.isArray(v) || v.length > 0)) snap[k] = v;
+    }
+    if (Object.keys(snap).length) {
+      changeMetaCache.set(txId, snap);
+      if (changeMetaCache.size > 16) {
+        const firstKey = changeMetaCache.keys().next().value;
+        if (firstKey !== undefined) changeMetaCache.delete(firstKey);
+      }
+    }
+    return merged;
   }
 
   function resetOnLogout() {
     timer.resetAll();
+    changeMetaCache.clear();
     clearDomRefs();
   }
 
@@ -89,9 +116,14 @@ export function createTxBannerController({
           errTitle,
           h(
             'div',
-            { class: 'spread' },
+            { class: 'spread', style: { gap: '8px', flexWrap: 'wrap' } },
             h('span', null, errBody),
-            h('button', { type: 'button', class: 'btn btn-sm', onClick: () => { Promise.resolve(store.refreshTxStatus?.()).catch(() => {}); } }, '重新核验')
+            h(
+              'div',
+              { class: 'row', style: { gap: '6px' } },
+              h('button', { type: 'button', class: 'btn btn-sm', onClick: () => { Promise.resolve(store.refreshTxStatus?.()).catch(() => {}); } }, '重新核验'),
+              h('button', { type: 'button', class: 'btn btn-sm btn-ghost', onClick: () => { store.setState({ txStatus: normalizeTxPayload({ phase: 'idle' }) }); } }, '关闭')
+            )
           )
         )
       )
@@ -122,22 +154,27 @@ export function createTxBannerController({
     }
 
     const { key: checkKey, cleanTxId, cleanTxKind } = timer.syncPendingTx(rawTx, tx);
+    const enrichedTx = mergeCachedChangeMeta(cleanTxId, tx);
     const txPayload = { tx_id: cleanTxId, ...(cleanTxKind ? { tx_kind: cleanTxKind } : {}) };
-    const scopeLabel = formatTxDomains(tx) || '新配置';
+    const scopeLabel = formatTxDomains(enrichedTx) || '新配置';
     const domainChips = scopeLabel.split('、').filter(Boolean);
+    const changeDetails = formatTxChangeDetails(enrichedTx, scopeLabel);
 
     const formatTxText = (sec, exhausted = timer.isExhausted()) => (
       sec <= 0
-        ? (exhausted ? `${scopeLabel}自动恢复核验超时，请点击「重新检测」确认状态。` : `${scopeLabel}确认已超时，正在核验自动恢复状态…`)
-        : `连接正常请点击确认；失联请勿断电，超时自动回滚（剩余 ${sec} 秒）。`
+        ? (exhausted ? `${scopeLabel}自动回退核验超时，请点击「重新检测」确认状态。` : `${scopeLabel}确认已超时，正在自动核验回退恢复状态…`)
+        : `如果当前网络连接正常，请点击「确认保留」；如配置有误可点击「立即回退」，倒计时结束未确认将自动回退原配置（剩余 ${sec} 秒）。`
     );
     const formatTimerChip = (sec, exhausted = timer.isExhausted()) => (
       sec <= 0 ? (exhausted ? '核验超时' : '核验中…') : `剩余 ${sec} 秒`
     );
     const syncUrgency = (sec) => {
-      if (!txBannerEl) return;
-      if (sec > 0 && sec <= 15) txBannerEl.setAttribute?.('data-urgent', '1');
-      else txBannerEl.removeAttribute?.('data-urgent');
+      const urgent = sec > 0 && sec <= 15;
+      if (txBannerEl) {
+        if (urgent) txBannerEl.setAttribute?.('data-urgent', '1');
+        else txBannerEl.removeAttribute?.('data-urgent');
+      }
+      if (txDotEl) txDotEl.className = `status-dot ${urgent ? 'is-danger' : 'is-warn'} tx-pulse-dot`;
     };
     const syncCountdownDom = (sec, exhausted = false) => {
       if (txCountdownEl) txCountdownEl.textContent = formatTxText(sec, exhausted);
@@ -147,34 +184,54 @@ export function createTxBannerController({
     };
 
     const remNow = timer.getRemaining();
+    const initUrgent = remNow > 0 && remNow <= 15;
+    txDotEl = h('span', { class: `status-dot ${initUrgent ? 'is-danger' : 'is-warn'} tx-pulse-dot`, 'aria-hidden': 'true' });
     txTimerEl = h('span', { class: 'tx-timer-pill mono' }, formatTimerChip(remNow));
-    txCountdownEl = h('span', { class: 'tx-banner-msg' }, formatTxText(remNow));
+    txCountdownEl = h('p', { class: 'tx-banner-msg' }, formatTxText(remNow));
     txProgressBarEl = h('i', null);
     syncTxProgress(remNow);
     const txProgressWrap = h('div', { class: 'tx-banner-progress', 'aria-hidden': 'true' }, txProgressBarEl);
 
-    const txMeta = h(
+    const modalHead = h(
       'div',
-      { class: 'tx-banner-main' },
+      { class: 'tx-modal-head' },
+      h(
+        'div',
+        { class: 'tx-modal-title-wrap' },
+        txDotEl,
+        h('h3', { class: 'tx-modal-title' }, '配置变更确认 · 是否保留修改？')
+      ),
+      txTimerEl
+    );
+
+    const changeBox = h(
+      'div',
+      { class: 'tx-change-box' },
       h(
         'div',
         { class: 'tx-banner-meta' },
-        h('span', { class: 'status-dot is-warn tx-pulse-dot', 'aria-hidden': 'true' }),
+        h('span', { class: 'tx-change-label' }, '本次变更内容'),
         ...domainChips.map((lbl) => h('span', { class: 'tx-domain-chip' }, lbl)),
-        cleanTxId ? h('span', { class: 'tx-id-chip mono' }, `#${cleanTxId.slice(0, 12)}`) : null,
-        txTimerEl
+        cleanTxId ? h('span', { class: 'tx-id-chip mono' }, `#${cleanTxId.slice(0, 12)}`) : null
       ),
-      txCountdownEl
+      h('div', { class: 'tx-change-summary' }, changeDetails.summary),
+      changeDetails.items.length
+        ? h('ul', { class: 'tx-change-list' }, ...changeDetails.items.map((it) => h('li', null, it)))
+        : null
     );
 
+    const txMain = h('div', { class: 'tx-banner-main' }, modalHead, changeBox, txCountdownEl);
+
+    const rollbackBtn = h('button', { type: 'button', class: 'btn btn-sm btn-danger' }, '立即回退');
     const confirmBtn = h('button', { type: 'button', class: 'btn btn-sm btn-primary' }, '确认保留');
-    const rollbackBtn = h('button', { type: 'button', class: 'btn btn-sm btn-danger' }, '立即恢复');
     txConfirmBtnEl = confirmBtn;
     txRollbackBtnEl = rollbackBtn;
     confirmBtn.disabled = rollbackBtn.disabled = timer.isActionInFlight() || remNow <= 0;
 
-    const redirectLink = tx.redirect_url ? h('a', { class: 'btn btn-sm', href: tx.redirect_url }, '前往新管理地址 ↗') : null;
-    const actionsRow = h('div', { class: 'row tx-banner-actions' }, redirectLink, confirmBtn, rollbackBtn);
+    const redirectLink = enrichedTx.redirect_url
+      ? h('a', { class: 'btn btn-sm', href: enrichedTx.redirect_url }, '前往新管理地址 ↗')
+      : null;
+    const actionsRow = h('div', { class: 'row tx-banner-actions' }, redirectLink, rollbackBtn, confirmBtn);
 
     let retryBtn = null;
     const ensureRetryBtn = () => {
@@ -227,6 +284,7 @@ export function createTxBannerController({
           store.toast(`${errPrefix}：${normRes.detail || normRes.phase}`, 'danger');
           return;
         }
+        if (cleanTxId) changeMetaCache.delete(cleanTxId);
         store.toast(okMsg, tone);
         if (isTxPending(store.getState().txStatus)) {
           const term = normRes && !normRes.pending
@@ -257,24 +315,34 @@ export function createTxBannerController({
       }
     };
 
-    confirmBtn.addEventListener('click', sendTxAction('/api/tx/confirm', '配置已确认生效', 'ok', '确认失败'));
-    rollbackBtn.addEventListener('click', sendTxAction('/api/tx/rollback', '已撤销并恢复原配置', 'warn', '恢复失败'));
+    confirmBtn.addEventListener('click', sendTxAction('/api/tx/confirm', '配置已确认保留并生效', 'ok', '确认失败'));
+    rollbackBtn.addEventListener('click', sendTxAction('/api/tx/rollback', '已回退并恢复原配置', 'warn', '回退失败'));
 
     txBannerEl = h(
       'div',
-      { class: 'tx-banner', ...(remNow > 0 && remNow <= 15 ? { 'data-urgent': '1' } : {}) },
-      txMeta,
+      {
+        class: 'tx-banner',
+        role: 'alertdialog',
+        'aria-modal': 'true',
+        'aria-label': '配置变更确认 · 是否保留修改？',
+        ...(initUrgent ? { 'data-urgent': '1' } : {}),
+      },
+      txMain,
       actionsRow,
       txProgressWrap
     );
     syncUrgency(remNow);
-    bannerHost.appendChild(txBannerEl);
+    const modalBackdrop = h('div', { class: 'tx-modal-backdrop' }, txBannerEl);
+    bannerHost.appendChild(modalBackdrop);
   }
 
   return {
     renderBanners,
     onDocVisibility: () => timer.onDocVisibility(renderBanners),
     resetOnLogout,
-    destroy: () => timer.destroy(),
+    destroy: () => {
+      changeMetaCache.clear();
+      timer.destroy();
+    },
   };
 }

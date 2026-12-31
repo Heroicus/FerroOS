@@ -54,14 +54,47 @@ function bandInfo(b, r, mlo, mloOn) {
   };
 }
 
-function buildSecCard(ctx, sec, err, diagPre) {
+function buildSecUdpBlock(su) {
+  if (!su || typeof su !== 'object') return null;
+  const enabled = su.enabled === true;
+  const direct = su.direct_avail === true;
+  const dbBatch = su.db_batch_ok === true;
+  const linkOps = su.link_ops === true;
+  const tx = num(su.tx_pkts);
+  const rx = num(su.rx_pkts);
+  const zc = num(su.zc_inplace);
+  const icv = num(su.icv_err);
+  const rep = num(su.replay_drop);
+  const submits = num(su.db_batch_submits);
+  const fallback = num(su.fallback);
+  const kid = num(su.active_kid);
+  const tone = !enabled ? 'muted' : icv > 0 ? 'danger' : direct ? 'ok' : 'warn';
+  const badgeTxt = !enabled ? '待机' : direct ? '直通运行中' : '软件回退';
+  const directSub = cat(dbBatch && '批量门铃已启', linkOps && '直连链路就绪', kid !== null && `密钥槽 #${fi(kid)}`);
+  const totPkts = tx !== null || rx !== null ? (tx ?? 0) + (rx ?? 0) : null;
+  const zcSub = cat(submits !== null && `批量提交 ${fi(submits)} 次`, fallback > 0 && `回退 ${fi(fallback)} 包`);
+  return D(
+    'soft-panel stack',
+    D('spread', D('row', dot(tone), h('strong', null, 'BTTL 硬件零拷贝隧道')), rb(tone, badgeTxt)),
+    D(
+      'grid-2',
+      metricTile('直通状态', enabled ? (direct ? '硬件直通' : '软件回退') : '待机中', directSub === '--' ? (enabled ? '通道在线' : '按需待机') : directSub, tone),
+      metricTile('收发包', `↑${fp(tx)} / ↓${fp(rx)}`, totPkts !== null ? `合计 ${fp(totPkts)}` : '等待流量样本', totPkts > 0 ? 'info' : 'muted'),
+      metricTile('原地零拷贝', fp(zc), zcSub === '--' ? '免拷贝原地加解密' : zcSub, zc > 0 ? 'ok' : 'muted'),
+      metricTile('校验/重放拦截', `${fi(icv)} / ${fi(rep)}`, icv > 0 ? '存在校验失败' : rep > 0 ? '已拦截重放包' : '零异常拦截', icv > 0 ? 'danger' : rep > 0 ? 'warn' : 'ok')
+    )
+  );
+}
+
+function buildSecCard(ctx, sec, err, diagPre, secUdp) {
   const raw = typeof sec?.sec_stats_raw === 'string' ? sec.sec_stats_raw : '';
   const p = parseSec(raw);
   const pre = sec?.sec_debugfs_present ?? diagPre ?? null;
   const tuns = arr(sec?.tunnels);
   const sa = tuns.filter((t) => t && t.enabled !== false).length;
+  const su = secUdp && typeof secUdp === 'object' ? secUdp : null;
   const [bt, bl] =
-    err && !sec ? ['danger', '暂不可用'] : p.kat === 'FAILED' ? ['danger', '自检异常'] : p.kat === 'PASSED' ? ['ok', '硬件自检通过'] : pre ? ['info', '引擎已就绪'] : pre === false ? ['muted', '按需待机'] : ['muted', '未上报'];
+    err && !sec && !su ? ['danger', '暂不可用'] : p.kat === 'FAILED' ? ['danger', '自检异常'] : p.kat === 'PASSED' ? ['ok', '硬件自检通过'] : su?.enabled && su?.direct_avail ? ['ok', '直通引擎在线'] : pre ? ['info', '引擎已就绪'] : pre === false ? ['muted', '按需待机'] : ['muted', '未上报'];
 
   const nodes = [];
   if (err && !sec) {
@@ -92,6 +125,8 @@ function buildSecCard(ctx, sec, err, diagPre) {
       );
     }
   }
+  const secUdpBlock = buildSecUdpBlock(su);
+  if (secUdpBlock) nodes.push(secUdpBlock);
   return renderCard(cHead('硬件加密协处理引擎 (SEC)', rb(bt, bl), navB(ctx, 'security/vpn', 'VPN 设置')), D('stack', ...nodes));
 }
 
@@ -125,7 +160,7 @@ function buildAggregatedAlerts(alerts) {
 }
 
 export function buildHwDiag(ctx, st, act) {
-  const { diag, ov, rad, cli, sec, errs, upd, prb } = st;
+  const { diag, ov, rad, cli, sec, npu, errs, upd, prb } = st;
   const hasCore = Boolean(diag || ov);
   const root = D('stack');
   const hm = ov?.home || {};
@@ -368,7 +403,8 @@ export function buildHwDiag(ctx, st, act) {
     )
   );
 
-  const wirelessCrypto = D('dual-panel-grid grid-2', woeCard, buildSecCard(ctx, sec, errs.find((e) => e.key === 'sec')?.message || '', diag?.sec_debugfs_present));
+  const secUdp = npu?.sec_udp ?? sec?.sec_udp ?? diag?.sec_udp ?? null;
+  const wirelessCrypto = D('dual-panel-grid grid-2', woeCard, buildSecCard(ctx, sec, errs.find((e) => e.key === 'sec')?.message || '', diag?.sec_debugfs_present, secUdp));
   const probes = buildProbeCard(ctx, prb, act.onRunProbe);
   root.appendChild(forwarding);
   root.appendChild(wirelessCrypto);

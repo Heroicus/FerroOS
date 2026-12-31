@@ -1,0 +1,11 @@
+[package]
+name = "ferro-sec-kcore"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+crate-type = ["rlib"]
+
+[dependencies]
+ferro-kcore-abi = { path = "../ferro-kcore-abi" }

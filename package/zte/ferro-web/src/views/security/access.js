@@ -252,17 +252,17 @@ async function renderSshTab(ctx, reload, track = passTrack, setDraftCheck = null
               ctx.store.openModal(
                 `管理协议已切换至 ${protoName}`,
                 stk(
-                  renderAlert('warn', `${rem} 秒自动回滚保护已启动`, `请点击下方按钮前往新地址，并在顶部横幅确认保留。若 ${protoName} 无法访问或证书异常，请勿断电，系统将在 ${rem} 秒倒计时结束后自动回滚至原协议。`),
+                  renderAlert('warn', `${rem} 秒自动回滚保护已启动`, `请点击下方按钮前往新地址，并在居中确认弹窗点击确认保留。若 ${protoName} 无法访问或证书异常，请勿断电，系统将在 ${rem} 秒倒计时结束后自动回退至原协议。`),
                   h('div', { class: 'mono sec-break t-sub' }, targetUrl)
                 ),
                 rowBox(8, mkBtn('关闭', '', () => ctx.store.closeModal()), h('a', { class: 'btn btn-primary', href: targetUrl }, '前往新管理地址 ↗'))
               );
               return;
             }
-            ctx.store.toast(pending ? `Web 管理服务正在重载，请在 ${rem} 秒内点击顶部横幅确认保留；若失联将自动回滚` : `Web 管理协议正在切换至 ${protoName}，约 2 秒后自动刷新…`, pending ? 'warn' : 'info', 6000);
+            ctx.store.toast(pending ? `Web 管理服务正在重载，请在 ${rem} 秒内通过确认弹窗确认保留；若失联将自动回退` : `Web 管理协议正在切换至 ${protoName}，约 2 秒后自动同步…`, pending ? 'warn' : 'info', 4200);
             await sleep(2000);
           } else if (pending) {
-            ctx.store.toast(`管理访问策略已应用，请在 ${rem} 秒内点击顶部横幅确认保留，超时将自动回滚`, 'warn', 8000);
+            ctx.store.toast(`管理访问策略已应用，请在 ${rem} 秒内通过确认弹窗确认保留，超时将自动回退`, 'warn', 4200);
           }
           await reload();
         });

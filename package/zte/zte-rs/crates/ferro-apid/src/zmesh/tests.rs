@@ -3378,3 +3378,55 @@ fn fttr_backhaul_port_promotes_ethernet_to_fttr() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn in_process_sync_local_wifi_applies_zmesh_creds_without_subprocess() {
+    let dir = tmp_dir("inproc_sync_local_wifi");
+    let sys = dir.join("sysroot");
+    fs::create_dir_all(sys.join("etc/config")).unwrap();
+    fs::create_dir_all(sys.join("etc/zmesh")).unwrap();
+    fs::create_dir_all(sys.join("var/run/zmesh")).unwrap();
+    fs::create_dir_all(sys.join("var/run/zte-wifi7")).unwrap();
+    fs::write(
+        sys.join("etc/config/zmesh"),
+        concat!(
+            "config zmesh 'global'\n",
+            "\toption enabled '1'\n",
+            "\toption role 'controller'\n",
+            "\toption ssid 'FerroMeshInProc'\n",
+            "\toption encryption 'sae-mixed'\n",
+            "\toption passphrase 'MeshSecretPass99'\n",
+            "\toption smart_connect '1'\n",
+        ),
+    )
+    .unwrap();
+    fs::write(
+        sys.join("etc/config/wireless"),
+        concat!(
+            "config wifi-device 'radio0'\n",
+            "\toption type 'mac80211'\n",
+            "\toption band '2g'\n",
+            "\toption country 'CN'\n",
+            "\toption channel '6'\n",
+            "\toption htmode 'HE20'\n\n",
+            "config wifi-iface 'default_radio0'\n",
+            "\toption device 'radio0'\n",
+            "\toption mode 'ap'\n",
+            "\toption network 'lan'\n",
+            "\toption ssid 'OldSSID'\n",
+            "\toption encryption 'psk2'\n",
+            "\toption key 'OldSecretPass12'\n",
+        ),
+    )
+    .unwrap();
+
+    let summary = super::actions::run_local_wifi_sync_in_process(Some(&sys), true)
+        .expect("in-process ferro_wifi_ctl::sync_local_wifi");
+    assert!(summary.changed, "expected wireless UCI sync change: {summary:?}");
+    let updated = fs::read_to_string(sys.join("etc/config/wireless")).unwrap();
+    assert!(updated.contains("option ssid 'FerroMeshInProc'"), "{updated}");
+    assert!(updated.contains("option key 'MeshSecretPass99'"), "{updated}");
+    assert!(sys.join("var/run/zmesh/ft_runtime.json").exists());
+
+    let _ = fs::remove_dir_all(&dir);
+}

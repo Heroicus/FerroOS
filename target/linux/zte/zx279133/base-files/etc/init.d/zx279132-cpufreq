@@ -2,118 +2,17 @@
 # SPDX-License-Identifier: GPL-2.0-only
 #
 # ZX279133 / ZX279132 boot-time Cortex-A53 64 KiB contpte mTHP activation &
-# ZX279132 CPUFreq governor + 4-core SMP IRQ affinity tuning:
-#  - Enables 64 KiB contpte mTHP on every boot across all Cortex-A53 boards
-#    (16x L2 TLB reach, with 2 MiB THP explicitly disabled to avoid 512M
-#    fragmentation).
-#  - CPUFreq & 4-core IRQ affinity remain strictly gated on `zte,zx279132` in
-#    /proc/device-tree/compatible so dual-core ZX279133 boards (G100S-17N3 /
-#    G100P-17N6) remain 100% untouched.
-#  - Promotes the kernel's default `userspace` governor to `schedutil` on
-#    every boot when no explicit UCI cpufreq governor is configured, enabling
-#    glitch-free 250..1100 MHz TOPCRM MUX scaling without modifying config-7.3.
-#  - Isolates 4-core SMP interrupts:
-#      * CPU0 (0x1): NPU WAN RX (19000000.ethernet) + IDM-RLS + PON MAC
-#      * CPU1 (0x2): NPU punt/LAN RX + dual USB 3.0 xHCI (15008000.usb/15010000.usb3)
-#      * CPU2 (0x4): Band 0 Wi-Fi master HIF (mt7915e) + WOE0 (zx-woe0-tx/rx)
-#      * CPU3 (0x8): Band 1 5 GHz 160 MHz slave HIF (mt7915e-hif) + WOE1 (zx-woe1-tx/rx)
+# ZX279132 CPUFreq governor + 4-core SMP IRQ affinity tuning.
+# Delegates to pure-Rust `/usr/sbin/ferro-ops boot-tune`.
 
 START=18
 
-is_zx279132_soc() {
-	[ -r /proc/device-tree/compatible ] || return 1
-	tr '\0' '\n' < /proc/device-tree/compatible 2>/dev/null | grep -qx 'zte,zx279132'
-}
-
-set_irq_affinity_by_pat() {
-	local pat="$1" mask="$2" irq
-
-	for irq in $(awk -v p="$pat" '
-		$1 ~ /^[0-9]+:$/ {
-			irq = $1
-			sub(/:$/, "", irq)
-			desc = ""
-			for (i = 2; i <= NF; i++) {
-				if ($i !~ /^[0-9]+$/) {
-					for (j = i; j <= NF; j++)
-						desc = desc (j > i ? " " : "") $j
-					break
-				}
-			}
-			if (desc ~ p)
-				print irq
-		}
-	' /proc/interrupts 2>/dev/null); do
-		[ -w "/proc/irq/$irq/smp_affinity" ] &&
-			printf '%s' "$mask" > "/proc/irq/$irq/smp_affinity" 2>/dev/null || true
-	done
-}
-
-apply_zx279132_tuning() {
-	local pol gov avail uci_gov ncpu
-
-	is_zx279132_soc || return 0
-
-	uci_gov=""
-	if command -v uci >/dev/null 2>&1; then
-		uci_gov="$(uci -q get cpufreq.@cpufreq[0].governor 2>/dev/null || uci -q get cpufreq.cpufreq.governor0 2>/dev/null)"
-	fi
-
-	if [ -z "$uci_gov" ]; then
-		for pol in /sys/devices/system/cpu/cpufreq/policy*; do
-			[ -r "$pol/scaling_governor" ] && [ -w "$pol/scaling_governor" ] || continue
-			gov="$(cat "$pol/scaling_governor" 2>/dev/null)"
-			avail="$(cat "$pol/scaling_available_governors" 2>/dev/null)"
-			if [ "$gov" = "userspace" ]; then
-				case " $avail " in
-				*" schedutil "*)
-					printf 'schedutil' > "$pol/scaling_governor" 2>/dev/null || true
-					;;
-				esac
-			fi
-		done
-	fi
-
-	ncpu="$(grep -c '^processor[[:space:]]*:' /proc/cpuinfo 2>/dev/null || echo 1)"
-	if [ "$ncpu" -ge 4 ] 2>/dev/null && [ -d /sys/devices/system/cpu/cpu3 ]; then
-		set_irq_affinity_by_pat '15008000\.usb|15010000\.usb3|xhci-hcd' 2
-		set_irq_affinity_by_pat '(^|[[:space:]])mt7915e$|zx-woe0' 4
-		set_irq_affinity_by_pat 'mt7915e[-_]hif|zx-woe1' 8
-	fi
-}
-
-apply_mthp_tuning() {
-	local thp_root="${THP_SYSFS_ROOT:-/sys/kernel/mm/transparent_hugepage}"
-	local min_free_path="${VM_MIN_FREE_KBYTES_PATH:-/proc/sys/vm/min_free_kbytes}"
-	local zram_sysctl="${ZRAM_SYSCTL_CONF:-/etc/sysctl.d/90-g100s-zram.conf}"
-	local target_min_free
-
-	# Cortex-A53 64 KiB contpte mTHP (16x L2 TLB reach, 2 MiB disabled to prevent 512M fragmentation)
-	[ -w "$thp_root/enabled" ] && echo madvise > "$thp_root/enabled" 2>/dev/null || true
-	[ -w "$thp_root/defrag" ] && echo madvise > "$thp_root/defrag" 2>/dev/null || true
-	[ -w "$thp_root/hugepages-64kB/enabled" ] && echo always > "$thp_root/hugepages-64kB/enabled" 2>/dev/null || true
-	[ -w "$thp_root/hugepages-2048kB/enabled" ] && echo never > "$thp_root/hugepages-2048kB/enabled" 2>/dev/null || true
-
-	# Writing THP `enabled` triggers khugepaged's set_recommended_min_free_kbytes(),
-	# which assumes 2 MiB PMD hugepages and inflates vm.min_free_kbytes (12288 -> 18160).
-	# Since 2 MiB THP is explicitly disabled and only 64 KiB contpte mTHP is active,
-	# restore our configured vm.min_free_kbytes from 90-g100s-zram.conf.
-	if [ -w "$min_free_path" ] && [ -r "$zram_sysctl" ]; then
-		target_min_free="$(awk -F= '/^[[:space:]]*vm\.min_free_kbytes[[:space:]]*=/ { gsub(/[[:space:]]/, "", $2); print $2; exit }' "$zram_sysctl" 2>/dev/null)"
-		case "$target_min_free" in
-		''|*[!0-9]*) ;;
-		*) printf '%s\n' "$target_min_free" > "$min_free_path" 2>/dev/null || true ;;
-		esac
-	fi
+boot() {
+	[ -x /usr/sbin/ferro-ops ] && /usr/sbin/ferro-ops boot-tune
 	return 0
 }
 
-boot() {
-	apply_mthp_tuning
-	apply_zx279132_tuning
-}
-
 start() {
-	apply_mthp_tuning
-	apply_zx279132_tuning
+	[ -x /usr/sbin/ferro-ops ] && /usr/sbin/ferro-ops boot-tune
+	return 0
 }

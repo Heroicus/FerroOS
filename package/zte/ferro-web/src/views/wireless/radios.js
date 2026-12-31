@@ -23,6 +23,12 @@ const RADIO_TABS = [
   { id: 'ssids', label: '访客与智能家居 SSID' },
   { id: 'spectrum', label: '空口频谱与信道分析' },
 ];
+const MLO_PENDING_POLL_MS = 2000;
+const MLO_PENDING_MAX_RETRIES = 8;
+const MLO_RECOVERY_POLL_MS = 3000;
+const MLO_RECOVERY_MAX_RETRIES = 35;
+const TRANSIENT_RETRY_MS = 2500;
+const TRANSIENT_MAX_RETRIES = 6;
 
 function syncTabUrl(tabId) {
   if (typeof window === 'undefined' || typeof window.history?.replaceState !== 'function') return;
@@ -37,10 +43,11 @@ export async function renderRadiosTab(ctx, opts = {}) {
   const host = h('div', { class: 'stack air-desk' });
   const vs = ctx?.viewState ? (ctx.viewState.radios ||= {}) : {};
 
-  let refreshTimer = null, pendingRetryCount = 0;
-  let pollStoppedOnTimeout = false, transientErr = '', timedOutBanner = '';
+  let refreshTimer = null, refreshTimerKind = '', pendingRetryCount = 0, recoveryRetryCount = 0;
+  let pollStoppedOnTimeout = false, transientErr = '', timedOutBanner = '', transientErrTimer = null;
   let submitting = 0, loading = false, spectrumLoading = false, disposed = false;
-  let repaintSpectrum, triggerSpectrumScan, hasRendered = false, silentRetryUsed = false, unsubSse = null;
+  let repaintSpectrum, triggerSpectrumScan, hasRendered = false, silentRetryCount = 0;
+  let unsubSse = null, unsubStore = null, pendingSsePayload = null, reloadAfterLoad = false;
   let activeTab = resolveWirelessRouteTab(ctx, ['radios', 'ssids', 'spectrum'], 'radios', opts.initialTab || (opts.openSpectrum ? 'spectrum' : ''));
   let mobileBand = '5g';
 
@@ -58,17 +65,48 @@ export async function renderRadiosTab(ctx, opts = {}) {
   wrap.appendChild(host);
 
   const setBanner = (node) => patchChildren(bannerHost, node ? [node] : []);
+  const clearTransientErrTimer = () => {
+    if (transientErrTimer) { clearTimeout(transientErrTimer); transientErrTimer = null; }
+  };
+  const scheduleTransientErrClear = () => {
+    clearTransientErrTimer();
+    if (!transientErr || disposed) return;
+    transientErrTimer = setTimeout(() => {
+      transientErrTimer = null;
+      if (disposed || !transientErr) return;
+      transientErr = '';
+      if (wrap.isConnected && !loading && submitting === 0) setBanner(null);
+      if (pendingSsePayload) deferFlushPendingSse();
+    }, 4500);
+  };
   const mloPoller = createMloPoller(ctx, {
     isConnected: () => wrap.isConnected,
     setBanner,
-    onComplete: async (errMsg) => { transientErr = errMsg; await loadAndRender(); },
-    onTimeout: async (msg) => { pollStoppedOnTimeout = true; timedOutBanner = msg; await loadAndRender(); },
+    onComplete: async (errMsg) => {
+      transientErr = errMsg;
+      if (!errMsg) {
+        pollStoppedOnTimeout = false;
+        timedOutBanner = '';
+        clearTransientErrTimer();
+      }
+      await loadAndRender();
+      if (transientErr) scheduleTransientErrClear();
+    },
+    onTimeout: async (msg) => {
+      pollStoppedOnTimeout = true;
+      timedOutBanner = msg;
+      await loadAndRender();
+      if (!disposed && wrap.isConnected && timedOutBanner) {
+        scheduleSimpleRefresh(4500, true, 'slow-sync');
+      }
+    },
   });
 
   const startMloPoll = (target, opId, deadlineSec) => {
     pollStoppedOnTimeout = false;
     timedOutBanner = '';
     transientErr = '';
+    clearTransientErrTimer();
     mloPoller.start(target, opId, deadlineSec);
   };
 
@@ -87,35 +125,103 @@ export async function renderRadiosTab(ctx, opts = {}) {
   };
   syncPanelVis();
 
+  function clearRefreshTimer() {
+    if (refreshTimer) { clearTimeout(refreshTimer); refreshTimer = null; }
+    refreshTimerKind = '';
+  }
+
+  function flushPendingSse() {
+    if (disposed || !pendingSsePayload) return;
+    if (wrap._sseBusy() || isUserBusyIn(wrap, ctx)) return;
+    const payload = pendingSsePayload;
+    pendingSsePayload = null;
+    if (payload && typeof payload === 'object') ctx.api?.primeCache?.('/api/wireless/radios', payload, 5000);
+    loadAndRender({ silent: true });
+  }
+
+  const deferFlushPendingSse = () => {
+    if (disposed || !pendingSsePayload) return;
+    if (typeof queueMicrotask === 'function') queueMicrotask(flushPendingSse);
+    else Promise.resolve().then(flushPendingSse);
+  };
+
+  const onTxConfirmed = () => {
+    if (disposed || !wrap.isConnected || submitting > 0 || dirty.size > 0) return;
+    pollStoppedOnTimeout = false;
+    timedOutBanner = '';
+    transientErr = '';
+    pendingRetryCount = 0;
+    recoveryRetryCount = 0;
+    silentRetryCount = 0;
+    pendingSsePayload = null;
+    if (loading) {
+      reloadAfterLoad = true;
+      return;
+    }
+    loadAndRender({ silent: true });
+  };
+
+  const hasWinEvents = typeof window !== 'undefined' && typeof window.addEventListener === 'function';
+  if (hasWinEvents) window.addEventListener('ferro:tx-confirmed', onTxConfirmed);
+  wrap.addEventListener?.('focusout', deferFlushPendingSse);
+  if (typeof ctx?.store?.subscribe === 'function') {
+    unsubStore = ctx.store.subscribe((_st, changedKeys) => {
+      if (disposed || !pendingSsePayload || !Array.isArray(changedKeys)) return;
+      if (changedKeys.some((k) => k === 'modal' || k === 'drawer' || k === 'cmdkOpen' || k === 'viewMode')) {
+        deferFlushPendingSse();
+      }
+    });
+  }
+
   wrap._cleanup = () => {
     disposed = true;
+    pendingSsePayload = null;
+    reloadAfterLoad = false;
     mloPoller.stop();
-    if (refreshTimer) { clearTimeout(refreshTimer); refreshTimer = null; }
+    clearRefreshTimer();
+    clearTransientErrTimer();
+    wrap.removeEventListener?.('focusout', deferFlushPendingSse);
+    if (hasWinEvents && typeof window.removeEventListener === 'function') {
+      window.removeEventListener('ferro:tx-confirmed', onTxConfirmed);
+    }
     if (typeof unsubSse === 'function') { try { unsubSse(); } catch (_) {} unsubSse = null; }
+    if (typeof unsubStore === 'function') { try { unsubStore(); } catch (_) {} unsubStore = null; }
   };
-  wrap._sseBusy = () => (mloPoller.isBusy() || Boolean(refreshTimer) || Boolean(timedOutBanner)
+  wrap._sseBusy = () => (mloPoller.isBusy()
+    || (Boolean(refreshTimer) && refreshTimerKind !== 'recovery' && refreshTimerKind !== 'slow-sync')
     || Boolean(transientErr) || submitting > 0 || loading || spectrumLoading || dirty.size > 0);
 
   if (typeof ctx?.sse?.onTopic === 'function') {
     wrap._handlesSse = true;
     unsubSse = ctx.sse.onTopic('radios.delta', (payload) => {
-      if (disposed || wrap._sseBusy() || isUserBusyIn(wrap, ctx)) return;
+      if (disposed) return;
+      if (wrap._sseBusy() || isUserBusyIn(wrap, ctx)) {
+        if (payload && typeof payload === 'object') pendingSsePayload = payload;
+        return;
+      }
+      pendingSsePayload = null;
       if (payload && typeof payload === 'object') ctx.api?.primeCache?.('/api/wireless/radios', payload, 5000);
       loadAndRender({ silent: true });
     });
   }
 
-  function scheduleSimpleRefresh(delayMs = 1500, silent = true) {
+  function scheduleSimpleRefresh(delayMs = 1500, silent = true, kind = 'save') {
     if (disposed) return;
-    if (refreshTimer) clearTimeout(refreshTimer);
-    refreshTimer = setTimeout(() => { refreshTimer = null; if (wrap.isConnected) loadAndRender({ silent }); }, delayMs);
+    clearRefreshTimer();
+    refreshTimerKind = kind;
+    refreshTimer = setTimeout(() => {
+      refreshTimer = null;
+      refreshTimerKind = '';
+      if (wrap.isConnected) loadAndRender({ silent });
+    }, delayMs);
   }
 
   async function loadAndRender({ silent = false } = {}) {
     loading = true;
+    pendingSsePayload = null;
     try {
       mloPoller.stop();
-      if (refreshTimer) { clearTimeout(refreshTimer); refreshTimer = null; }
+      clearRefreshTimer();
       const [radioRes, ssidRes, roamRes] = await Promise.allSettled([
         ctx.api.get('/api/wireless/radios'),
         ctx.api.get('/api/wireless/ssids'),
@@ -127,15 +233,18 @@ export async function renderRadiosTab(ctx, opts = {}) {
         if ((silent || dirty.size) && hasRendered) {
           setBanner(renderAlert('warn', '无线配置正在重启同步中', h('div', { class: 'spread', style: { gap: '10px', flexWrap: 'wrap' } },
             h('span', null, `暂时无法读取无线状态（${String(err?.message || err)}），页面已保留当前配置。`),
-            h('button', { type: 'button', class: 'btn btn-sm', onClick: () => { silentRetryUsed = false; loadAndRender({ silent: true }); } }, '立即重试'))));
-          if (!silentRetryUsed) { silentRetryUsed = true; scheduleSimpleRefresh(2500, true); }
+            h('button', { type: 'button', class: 'btn btn-sm', onClick: () => { silentRetryCount = 0; loadAndRender({ silent: true }); } }, '立即重试'))));
+          if (silentRetryCount < TRANSIENT_MAX_RETRIES) {
+            silentRetryCount += 1;
+            scheduleSimpleRefresh(TRANSIENT_RETRY_MS, true, 'retry');
+          }
           return;
         }
         patchChildren(host, [renderAlert('danger', '无法读取无线射频状态', h('div', { class: 'spread' }, h('span', null, String(err?.message || err)), h('button', { type: 'button', class: 'btn btn-sm', onClick: () => loadAndRender() }, '重试')))]);
         return;
       }
 
-      silentRetryUsed = false;
+      silentRetryCount = 0;
       const data = radioRes.value || {};
       const ssidFailed = ssidRes.status === 'rejected';
       const ssidsData = ssidRes.status === 'fulfilled' ? ssidRes.value || { ssids: [] } : { ssids: [] };
@@ -151,14 +260,28 @@ export async function renderRadiosTab(ctx, opts = {}) {
       const mruState = resolveMru(data.mru_live || ssidsData.mru_live);
       const has11r = Boolean(roamData.ieee80211r) || mloState.requiredConfirmations.includes('disable_80211r') || /802\.11r|快速漫游/i.test(mloState.reason);
       const roamEnabled = roamData.enabled !== false;
-      if (mloState.managed && dirty.size) return;
+      if (mloState.managed) {
+        delete countryHooks['5g'];
+        delete countryHooks['2g'];
+        dirty.delete('5g');
+        dirty.delete('2g');
+        if (dirty.size) return;
+      } else {
+        delete countryHooks.mlo;
+        dirty.delete('mlo');
+      }
+
+      if (!mloState.pending || mloState.active === true) {
+        pollStoppedOnTimeout = false;
+        timedOutBanner = '';
+      }
 
       if (timedOutBanner) {
-        setBanner(renderAlert('warn', 'MLO 状态等待超时', h('div', { class: 'spread', style: { gap: '10px', flexWrap: 'wrap' } },
+        setBanner(renderAlert('info', '后台仍在应用配置', h('div', { class: 'spread', style: { gap: '10px', flexWrap: 'wrap' } },
           h('span', null, timedOutBanner),
-          h('button', { type: 'button', class: 'btn btn-sm', onClick: () => { pollStoppedOnTimeout = false; timedOutBanner = ''; transientErr = ''; loadAndRender(); } }, '重新检测'))));
+          h('button', { type: 'button', class: 'btn btn-sm', onClick: () => { pollStoppedOnTimeout = false; timedOutBanner = ''; transientErr = ''; clearTransientErrTimer(); loadAndRender(); } }, '立即检测'))));
       } else if (transientErr && transientErr !== mloState.lastError) setBanner(renderAlert('danger', 'MLO 切换失败', transientErr));
-      else if (mloState.pending) setBanner(renderAlert('info', '正在切换中…', '后台正在处理 MLO 状态切换，已暂停重复提交。'));
+      else if (mloState.pending) setBanner(renderAlert('info', '正在切换中…', '后台正在处理 MLO 状态切换，完成后将自动同步。'));
       else setBanner(null);
 
       const renderMloAlerts = () => [
@@ -177,6 +300,7 @@ export async function renderRadiosTab(ctx, opts = {}) {
             const chk = mr.chk || mruChk, next = chk.checked;
             chk.disabled = true;
             submitting += 1;
+            pendingSsePayload = null;
             try {
               const r = await ctx.api.post('/api/wireless/radios', { action: 'set_mru', enabled: next, mru: next }, { timeoutMs: 60000 });
               if (r?.ok === false) throw new Error(r?.message || r?.error || '切换失败');
@@ -188,6 +312,7 @@ export async function renderRadiosTab(ctx, opts = {}) {
             } finally {
               chk.disabled = isReplay || !mruState.supported;
               submitting = Math.max(0, submitting - 1);
+              if (submitting === 0 && pendingSsePayload) deferFlushPendingSse();
             }
           },
         });
@@ -210,8 +335,8 @@ export async function renderRadiosTab(ctx, opts = {}) {
       const sharedHooks = {
         dirty, edits, changed, channels, chHooks, countryHooks, onCountryChange: syncCountryFrom,
         getRepaintSpectrum: () => repaintSpectrum,
-        onSubmitStart: () => { submitting += 1; },
-        onSubmitEnd: () => { submitting = Math.max(0, submitting - 1); },
+        onSubmitStart: () => { submitting += 1; pendingSsePayload = null; },
+        onSubmitEnd: () => { submitting = Math.max(0, submitting - 1); if (submitting === 0 && pendingSsePayload) deferFlushPendingSse(); },
         isDisposed: () => disposed, isConnected: () => wrap.isConnected,
         clearTransientErr: () => { transientErr = ''; }, scheduleSimpleRefresh,
       };
@@ -295,10 +420,19 @@ export async function renderRadiosTab(ctx, opts = {}) {
         paintMobileSwitch();
         radiosNodes.push(mobileSwitchBar);
 
+        const isRadioMloBound = (r) => {
+          if (!r) return false;
+          if (mloState.active) return true;
+          const rName = String(r.name || '').trim();
+          return Boolean(
+            rName
+            && mloIfaces.some((s) => !s?.disabled && String(s?.device || '').split(',').map((d) => d.trim()).includes(rName))
+          );
+        };
         const bandBase = { ...sharedHooks, radio5g, radio2g, wifi7Supported, isReplay, ssidFailed, bandGrid };
         patchChildren(bandGrid, [
-          renderBandCard(ctx, { ...bandBase, bandKey: '5g', radio: radio5g, pSsid: primary5g }),
-          renderBandCard(ctx, { ...bandBase, bandKey: '2g', radio: radio2g, pSsid: primary2g }),
+          renderBandCard(ctx, { ...bandBase, bandKey: '5g', radio: radio5g, pSsid: primary5g, mloActive: isRadioMloBound(radio5g) }),
+          renderBandCard(ctx, { ...bandBase, bandKey: '2g', radio: radio2g, pSsid: primary2g, mloActive: isRadioMloBound(radio2g) }),
         ]);
         radiosNodes.push(bandGrid);
       }
@@ -323,14 +457,41 @@ export async function renderRadiosTab(ctx, opts = {}) {
 
       const isActiveMloOp = (mloState.opPhase === 'running' || mloState.opPhase === 'pending')
         && (mloState.opTarget === 'enable' || mloState.opTarget === 'disable') && Boolean(mloState.operationId);
+      const isMloRecovering = !mloState.active && (mloState.dfs_cac || (mloState.managed && mloState.configured));
       if (mloState.pending && isActiveMloOp && !pollStoppedOnTimeout) {
         pendingRetryCount = 0;
+        recoveryRetryCount = 0;
         startMloPoll(mloState.opTarget, mloState.operationId, mlo.op_deadline_sec);
-      } else if (mloState.pending && mloState.opPhase !== 'running' && mloState.opPhase !== 'pending' && !pollStoppedOnTimeout) {
-        if (pendingRetryCount < 8) { pendingRetryCount += 1; scheduleSimpleRefresh(2000, true); }
-      } else pendingRetryCount = 0;
+      } else if (mloState.pending && !isActiveMloOp && !pollStoppedOnTimeout) {
+        recoveryRetryCount = 0;
+        const maxPending = mloState.dfs_cac ? MLO_RECOVERY_MAX_RETRIES : MLO_PENDING_MAX_RETRIES;
+        if (pendingRetryCount < maxPending) {
+          pendingRetryCount += 1;
+          scheduleSimpleRefresh(mloState.dfs_cac ? MLO_RECOVERY_POLL_MS : MLO_PENDING_POLL_MS, true, 'recovery');
+        }
+      } else if (isMloRecovering && !pollStoppedOnTimeout) {
+        pendingRetryCount = 0;
+        if (recoveryRetryCount < MLO_RECOVERY_MAX_RETRIES) {
+          recoveryRetryCount += 1;
+          scheduleSimpleRefresh(MLO_RECOVERY_POLL_MS, true, 'recovery');
+        }
+      } else {
+        pendingRetryCount = 0;
+        recoveryRetryCount = 0;
+      }
     } finally {
       loading = false;
+      if (!disposed) {
+        if (reloadAfterLoad) {
+          reloadAfterLoad = false;
+          pendingSsePayload = null;
+          const runReload = () => { if (!disposed && !loading && submitting === 0 && dirty.size === 0) loadAndRender({ silent: true }); };
+          if (typeof queueMicrotask === 'function') queueMicrotask(runReload);
+          else Promise.resolve().then(runReload);
+        } else if (pendingSsePayload) {
+          deferFlushPendingSse();
+        }
+      }
     }
   }
 

@@ -30,7 +30,7 @@ KERNEL_PATCHVER:=7.3
 # v6.3.0: Silicon-Zero ABI (NO_HZ_IDLE, VA_BITS_39, no KPTI/BHB, -mtune=cortex-a53, DTS shared L2, BTTL SEC ZC/split-PD0, SPI zero-IRQ, flowstats/cacheline opt).
 # v6.3.1: schedutil asymmetric up/down rate limits (up_rate_limit_us / down_rate_limit_us).
 # v6.4.0: Apex Silicon (64KiB contpte mTHP, dead ARM64 CE strip, 784 CPS soft-park, 268+785 BTTL SEC direct batch & zx_sec_udp, 786 PPU Zone-G tunnels).
-LINUX_RELEASE:=43
+LINUX_RELEASE:=46
 
 DEVICE_TYPE:=basic
 
@@ -58,6 +58,60 @@ define Kernel/Prepare
 	$(INSTALL_DIR) $(LINUX_DIR)/firmware/zte/zx279133
 	$(CP) $(SR1010_FIRMWARE_DIR)/zx279133-npu.bin \
 		$(LINUX_DIR)/firmware/zte/zx279133/mcode_intel.bin
+endef
+
+define Ferro/CompileNpuKcore
+	$(TOPDIR)/scripts/zwrt/build-ferro-kcore.sh \
+		ferro-npu-kcore \
+		ferro_npu_ \
+		$(KERNEL_BUILD_DIR)/ferro-npu-kcore-target \
+		$(TARGET_CROSS) \
+		$(LINUX_DIR)/drivers/net/ethernet/zte/ferro_npu_kcore.o.prebuilt
+endef
+
+define Ferro/CompileSecKcore
+	$(TOPDIR)/scripts/zwrt/build-ferro-kcore.sh \
+		ferro-sec-kcore \
+		ferro_sec_ \
+		$(KERNEL_BUILD_DIR)/ferro-sec-kcore-target \
+		$(TARGET_CROSS) \
+		$(LINUX_DIR)/drivers/crypto/zte/ferro_sec_kcore.o.prebuilt
+endef
+
+define Ferro/CompilePonKcore
+	$(TOPDIR)/scripts/zwrt/build-ferro-kcore.sh \
+		ferro-pon-kcore \
+		ferro_pon_ \
+		$(KERNEL_BUILD_DIR)/ferro-pon-kcore-target \
+		$(TARGET_CROSS) \
+		$(LINUX_DIR)/drivers/net/ethernet/zte/ferro_pon_kcore.o.prebuilt
+endef
+
+define Ferro/CompileFttrKcore
+	$(TOPDIR)/scripts/zwrt/build-ferro-kcore.sh \
+		ferro-fttr-kcore \
+		ferro_fttr_ \
+		$(KERNEL_BUILD_DIR)/ferro-fttr-kcore-target \
+		$(TARGET_CROSS) \
+		$(LINUX_DIR)/drivers/mfd/ferro_fttr_kcore.o.prebuilt
+endef
+
+define Ferro/CompileAllKcores
+	$(call Ferro/CompileNpuKcore)
+	$(call Ferro/CompileSecKcore)
+	$(call Ferro/CompilePonKcore)
+	$(call Ferro/CompileFttrKcore)
+endef
+
+define Kernel/CompileModules
+	$(call Ferro/CompileAllKcores)
+	$(call Kernel/CompileModules/Default)
+endef
+
+define Kernel/CompileImage
+	$(call Ferro/CompileAllKcores)
+	$(call Kernel/CompileImage/Default)
+	$(call Kernel/CompileImage/Initramfs)
 endef
 
 $(eval $(call BuildTarget))

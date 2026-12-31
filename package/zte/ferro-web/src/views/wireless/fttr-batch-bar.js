@@ -87,7 +87,7 @@ export function summarizeBatchResult(res) {
       unsupported: 0,
       failed: 0,
       empty: true,
-      summary: '批量执行回执为空，请刷新核对各从光猫状态',
+      summary: '批量执行回执为空，页面将自动同步各从光猫最新状态',
       items: [],
     };
   }
@@ -145,7 +145,13 @@ export function renderFttrBatchToolbar(ctx, {
     }
   };
 
+  let batchDismissTimer = null;
+  const clearBatchDismissTimer = () => {
+    if (batchDismissTimer) { clearTimeout(batchDismissTimer); batchDismissTimer = null; }
+  };
+
   const paintBatchBreakdown = (res) => {
+    clearBatchDismissTimer();
     clearEl(resultSlot);
     if (!res) return;
     const sum = summarizeBatchResult(res);
@@ -159,6 +165,7 @@ export function renderFttrBatchToolbar(ctx, {
       return bdg(tone, label);
     });
     const dismissB = mkBtn('关闭明细', 'btn-sm btn-ghost', false, () => {
+      clearBatchDismissTimer();
       if (onBatchResult) onBatchResult(null);
       clearEl(resultSlot);
     });
@@ -169,6 +176,13 @@ export function renderFttrBatchToolbar(ctx, {
         chips.length ? row(6, ...chips) : null
       )
     );
+    if (sum.tone === 'ok') {
+      batchDismissTimer = setTimeout(() => {
+        batchDismissTimer = null;
+        if (onBatchResult) onBatchResult(null);
+        clearEl(resultSlot);
+      }, 4200);
+    }
   };
 
   const execBatch = async (op, params, btnEl, busyTxt) => {

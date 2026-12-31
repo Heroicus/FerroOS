@@ -208,7 +208,7 @@ export function renderPonTelemetry(ctx, heroHost, pon, { dis, onEnabledChanged, 
   });
 
   const fttrLink = hasFttrCapability(ctx, pon)
-    ? renderButton('下行 FTTR 光网 →', 'btn-sm', () => ctx.store.navigate('wireless/fttr'))
+    ? renderButton('下行 FTTR 光网 →', 'btn-sm', () => ctx.store.navigate('wireless/mesh?tab=fttr'))
     : null;
 
   const headRight = h('div', { class: 'row', style: { gap: '8px', flexWrap: 'wrap' } },

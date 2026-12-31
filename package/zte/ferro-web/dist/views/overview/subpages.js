@@ -1,1 +1,1 @@
-export{renderConnectionsSub}from'./connections-view.js?v=b7a6afec';export{createResources}from'./resources-view.js?v=b7a6afec';
+export{renderConnectionsSub}from'./connections-view.js?v=c04ae6d4';export{createResources}from'./resources-view.js?v=c04ae6d4';

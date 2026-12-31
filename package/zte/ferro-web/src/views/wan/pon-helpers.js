@@ -184,7 +184,9 @@ export function computePonAuthDiff(before, payload) {
   let requiresConfirm = false;
   for (const [key, label, fmt] of DIFF_FIELDS) {
     const prev = before[key];
-    const next = payload[key];
+    const next = key === 'mode' && (payload[key] == null || payload[key] === '')
+      ? (prev || 'auto')
+      : payload[key];
     if (String(prev ?? '') !== String(next ?? '')) {
       changes.push({ key, label, from: fmt(prev), to: fmt(next) });
       if (CONFIRM_KEYS.has(key)) requiresConfirm = true;

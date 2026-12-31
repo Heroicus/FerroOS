@@ -33,44 +33,21 @@ def verify_driver_fields(work):
         (inc / "types.h").write_text(
             "#include <stdint.h>\ntypedef uint8_t __u8; typedef uint16_t __u16; "
             "typedef int16_t __s16; typedef uint32_t __u32; typedef uint64_t __u64;\n")
-    run("cc", "-std=c11", "-D_GNU_SOURCE", "-D_DARWIN_C_SOURCE", "-I", work,
-        "-fsyntax-only", TOOLS / "src/ponctl.c", TOOLS / "src/pon_shm.c",
-        TOOLS / "src/epon_oam.c", TOOLS / "src/main.c",
-        TOOLS / "src/uci_cfg.c", TOOLS / "src/omci_flow.c")
-    run("cc", "-std=c11", "-Wall", "-Wextra", "-Werror", "-Wshadow", "-Wformat=2",
-        "-D_GNU_SOURCE", "-D_DARWIN_C_SOURCE", "-I", work, "-I", TOOLS / "src",
-        "-fsyntax-only", TOOLS / "src/epon_oam.c", TOOLS / "src/ponctl.c")
-    binary = work / "epon_oam_test"
-    run("cc", "-std=c11", "-Wall", "-Wextra", "-Werror", "-D_GNU_SOURCE",
-        "-D_DARWIN_C_SOURCE", "-I", work, "-I", TOOLS / "src",
-        ROOT / "tests/pon/epon_oam_test.c", TOOLS / "src/epon_oam.c",
-        "-lm", "-o", binary)
-    run(binary)
-    print("PASS: CTC 3.0 10G-EPON Sym OAM discovery, 7B confirm, LOID 0x05, 9B churning, Cap-1/2/3 & Port VLAN")
-    binary = work / "fec"
-    run("cc", "-std=c11", "-Wall", "-Wextra", "-I", work, "-I", TOOLS / "src",
-        ROOT / "tests/pon/fec.c", "-o", binary)
-    run(binary)
-    print("PASS: EPON directional FEC flags, missing and inconsistent ioctl snapshots")
-    binary = work / "links"
-    linker = "-Wl,-dead_strip" if sys.platform == "darwin" else "-Wl,--gc-sections"
-    run("cc", "-std=c11", "-D_GNU_SOURCE", "-D_DARWIN_C_SOURCE", "-ffunction-sections",
-        "-I", work, "-I", TOOLS / "src", ROOT / "tests/pon/links.c",
-        TOOLS / "src/ux3326s_fttr.c", linker, "-lm", "-o", binary)
-    samples = subprocess.check_output([binary], cwd=work, text=True)
-    disabled, locked, legacy, zero, invalid = [json.loads(line) for line in samples.splitlines()]
-    for sample in (disabled, locked, legacy, invalid):
-        assert not sample["onu_counts_valid"] and sample["onu_online"] is None and sample["onu_total"] is None
-    for sample in (disabled, locked):
-        assert sample["zx279201"]["ready"] is None and sample["zx279201"]["tx_disable"] is None
-    assert disabled["zx279201"]["serdes_enabled"] is False and disabled["zx279201"]["rx_los"] is True
-    assert all(locked["zx279201"][key] is True for key in
-               ("serdes_enabled", "pll_locked", "cdr_locked", "urxr_init_done", "udbr_init_done"))
-    assert legacy["zx279201"]["ready"] is True and legacy["zx279201"]["tx_disable"] is None
-    assert zero["onu_counts_valid"] and zero["onu_online"] == 0 and zero["onu_total"] == 2
-    assert zero["zx279201"]["tx_disable"] is False
-    print("PASS: FTTR SPI status, independent TX and ONU validity, missing or malformed snapshots")
-    print("PASS: ZX279201 SPI compatibility, backbone, 2500BASE-X, RJ45 and legacy fallback")
+    probe = work / "pon_uapi_probe.c"
+    probe.write_text(
+        '#include <stddef.h>\n'
+        '#include <linux/zte_pon.h>\n'
+        '#include "zte_pon_shm.h"\n'
+        '_Static_assert(sizeof(struct zte_pon_shm) == 3224, "zte_pon_shm v4 size");\n'
+    )
+    run("cc", "-std=c11", "-Wall", "-Wextra", "-Werror", "-I", work, "-I", TOOLS / "src",
+        "-fsyntax-only", probe)
+    for retired in ("src/ponctl.c", "src/pon_shm.c", "src/epon_oam.c",
+                    "src/ux3326s_fttr.c", "tests/test_pon_shm.c"):
+        assert not (TOOLS / retired).exists(), f"Retired legacy C file returned: {retired}"
+    run("cargo", "test", "--manifest-path", ROOT / "package/zte/zte-rs/Cargo.toml",
+        "-p", "zte-pon-core", "-p", "zte-pon-omci", "--offline", "--locked")
+    print("PASS: Pure-Rust zte-pon-core & zte-pon-omci (SHM v4 3224B, 10G-EPON OAM, FEC, FTTR SPI status)")
 
 
 def verify_passive_factory_cache(root):
@@ -104,10 +81,6 @@ def verify():
     assert not (ROOT / "package/zte/luci-app-zte-pon/root/usr/sbin/zte-pon-mgr").exists()
     with tempfile.TemporaryDirectory() as directory:
         work = Path(directory)
-        binary = work / "shm"
-        run("cc", "-std=c11", "-O2", "-Wall", "-Wextra", "-I", TOOLS / "src",
-            TOOLS / "tests/test_pon_shm.c", "-o", binary)
-        run(binary)
         verify_driver_fields(work)
         verify_passive_factory_cache(work / "passive")
         verify_manager(work, TOOLS / "files/zte-pond.init")

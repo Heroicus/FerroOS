@@ -2,47 +2,25 @@
 # SPDX-License-Identifier: GPL-2.0-only
 # FerroOS MLO-aware physical WLAN button handler with 2-second anti-mistouch guard.
 # - Hold >= 2s (LED blinks at 2s timeout) and release to toggle Wi-Fi safely.
-# - In Wi-Fi 7 MLO mode, toggles `zte_wifi7_mlo.disabled` (clearing any stale
-#   radio-level `disabled='1'`) so Web UI state stays 100% consistent and reversible.
-# - In non-MLO mode, toggles all `wifi-device` radios uniformly.
+# - Delegates LED feedback and MLO-safe `wireless.zte_wifi7_mlo` / `wifi-device`
+#   toggling to pure-Rust `/usr/sbin/ferro-wifi-ctl rfkill`.
 
-. /lib/functions.sh
-
-BOARD="$(board_name 2>/dev/null || true)"
+BOARD=""
+[ -r /tmp/sysinfo/board_name ] && read -r BOARD < /tmp/sysinfo/board_name 2>/dev/null || true
 if [ "$BOARD" = "zte,g100-vid121" ]; then
-	[ "${ACTION}" = "released" ] || return 0
-	exec /usr/sbin/ferro-apid --vid121-panel rfkill
+	[ "${ACTION:-}" = "released" ] || return 0
+	[ -x /usr/sbin/ferro-apid ] && exec /usr/sbin/ferro-apid --vid121-panel rfkill
+	return 0
 fi
 
-WLAN_LED="/sys/class/leds/green:wlan"
-
-blink_wlan_led() {
-	[ -w "$WLAN_LED/trigger" ] || return 0
-	echo timer > "$WLAN_LED/trigger" 2>/dev/null || true
-	[ -w "$WLAN_LED/delay_on" ] && echo 100 > "$WLAN_LED/delay_on" 2>/dev/null || true
-	[ -w "$WLAN_LED/delay_off" ] && echo 100 > "$WLAN_LED/delay_off" 2>/dev/null || true
-}
-
-restore_wlan_led() {
-	[ -w "$WLAN_LED/trigger" ] || return 0
-	if grep -qw "phy0radio" "$WLAN_LED/trigger" 2>/dev/null; then
-		echo phy0radio > "$WLAN_LED/trigger" 2>/dev/null || true
-	else
-		echo none > "$WLAN_LED/trigger" 2>/dev/null || true
-	fi
-}
-
-if [ -z "${TYPE}" ]; then
-	case "${ACTION}" in
+if [ -z "${TYPE:-}" ]; then
+	case "${ACTION:-}" in
 	pressed)
 		return 2
 		;;
 	timeout)
-		blink_wlan_led
-		return 0
 		;;
 	released)
-		restore_wlan_led
 		[ "${SEEN:-0}" -ge 2 ] || return 0
 		;;
 	*)
@@ -50,59 +28,11 @@ if [ -z "${TYPE}" ]; then
 		;;
 	esac
 else
-	[ "${ACTION}" = "released" -o "${ACTION}" = "pressed" ] || return 0
+	[ "${ACTION:-}" = "released" ] || [ "${ACTION:-}" = "pressed" ] || return 0
 fi
 
-mlo_mode="$(uci -q get wireless.zte_wifi7_mlo.mlo 2>/dev/null || true)"
-if [ "$mlo_mode" = "1" ] && [ -z "${TYPE}" ]; then
-	mlo_dis="$(uci -q get wireless.zte_wifi7_mlo.disabled 2>/dev/null || echo 0)"
-	bound_devs="$(uci -q get wireless.zte_wifi7_mlo.device 2>/dev/null || true)"
-	[ -n "$bound_devs" ] || bound_devs="radio0 radio1"
-
-	any_radio_dis=0
-	for dev in $bound_devs; do
-		rdis="$(uci -q get "wireless.${dev}.disabled" 2>/dev/null || echo 0)"
-		[ "$rdis" = "1" ] && any_radio_dis=1
-	done
-
-	if [ "$mlo_dis" = "1" ] || [ "$any_radio_dis" = "1" ]; then
-		uci set wireless.zte_wifi7_mlo.disabled='0'
-		for dev in $bound_devs; do
-			uci -q delete "wireless.${dev}.disabled" 2>/dev/null || true
-		done
-		logger -t rfkill "WLAN button (hold ${SEEN}s): re-enabled MLO Wi-Fi"
-	else
-		uci set wireless.zte_wifi7_mlo.disabled='1'
-		logger -t rfkill "WLAN button (hold ${SEEN}s): paused MLO Wi-Fi"
-	fi
-	uci commit wireless
-	wifi reload
-	return 0
+if [ -x /usr/sbin/ferro-wifi-ctl ]; then
+	/usr/sbin/ferro-wifi-ctl rfkill --action "${ACTION:-}" --seen "${SEEN:-0}" --type "${TYPE:-}" || true
 fi
-
-rfkill_state=0
-
-wifi_rfkill_set() {
-	uci set "wireless.$1.disabled=$rfkill_state"
-}
-
-wifi_rfkill_check() {
-	local disabled
-	config_get disabled "$1" disabled
-	[ "$disabled" = "1" ] || rfkill_state=1
-}
-
-config_load wireless
-case "${TYPE}" in
-"switch")
-	[ "${ACTION}" = "released" ] && rfkill_state=1
-	;;
-*)
-	config_foreach wifi_rfkill_check wifi-device
-	;;
-esac
-config_foreach wifi_rfkill_set wifi-device
-uci commit wireless
-wifi reload
 
 return 0

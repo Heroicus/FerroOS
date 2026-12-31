@@ -26,6 +26,13 @@ pub const SYMLINK_ALIASES: &[(&str, &str)] = &[
     ("zte-sqm-ctl", "sqm-npu-ctl"),
     ("omcproxy", "zte-iptv-omcproxy"),
     ("msd", "zte-iptv-msd"),
+    ("ipsec-gw-ctl", "ferro-ipsec"),
+];
+
+/// Symlink aliases that route to a canonical applet AND prepend an implicit subcommand
+/// (`(alias_name, target_applet, injected_subcmd)`).
+pub const SUBCMD_ALIASES: &[(&str, &str, &str)] = &[
+    ("sync-local-wifi", "ferro-wifi-ctl", "sync-local-wifi"),
 ];
 
 #[derive(Debug, PartialEq, Eq)]
@@ -65,7 +72,19 @@ pub fn find_applet(applets: &[Applet], name: &str) -> Option<usize> {
     if let Some((_, target)) = SYMLINK_ALIASES.iter().find(|(alias, _)| *alias == name) {
         return applets.iter().position(|ap| ap.name == *target);
     }
+    if let Some((_, target, _)) = SUBCMD_ALIASES.iter().find(|(alias, _, _)| *alias == name) {
+        return applets.iter().position(|ap| ap.name == *target);
+    }
     None
+}
+
+fn find_applet_with_subcmd(applets: &[Applet], name: &str) -> Option<(usize, Option<&'static str>)> {
+    let idx = find_applet(applets, name)?;
+    let subcmd = SUBCMD_ALIASES
+        .iter()
+        .find(|(alias, _, _)| *alias == name)
+        .map(|(_, _, sc)| *sc);
+    Some((idx, subcmd))
 }
 
 /// Resolve raw process `argv` into a concrete dispatch `Action`.
@@ -79,9 +98,12 @@ pub fn resolve(applets: &[Applet], raw_args: &[String]) -> Action {
         .map(|s| basename(s.as_str()))
         .unwrap_or(PROG_NAME);
 
-    if let Some(idx) = find_applet(applets, prog) {
-        let mut argv = Vec::with_capacity(raw_args.len());
+    if let Some((idx, subcmd)) = find_applet_with_subcmd(applets, prog) {
+        let mut argv = Vec::with_capacity(raw_args.len() + usize::from(subcmd.is_some()));
         argv.push(applets[idx].name.to_string());
+        if let Some(sc) = subcmd {
+            argv.push(sc.to_string());
+        }
         if raw_args.len() > 1 {
             argv.extend_from_slice(&raw_args[1..]);
         }
@@ -108,9 +130,14 @@ pub fn resolve(applets: &[Applet], raw_args: &[String]) -> Action {
             "--list" => return Action::List,
             "-V" | "--version" => return Action::Version,
             sub => {
-                if let Some(idx) = find_applet(applets, sub) {
-                    let mut argv = Vec::with_capacity(raw_args.len().saturating_sub(1));
+                if let Some((idx, subcmd)) = find_applet_with_subcmd(applets, sub) {
+                    let mut argv = Vec::with_capacity(
+                        raw_args.len().saturating_sub(1) + usize::from(subcmd.is_some()),
+                    );
                     argv.push(applets[idx].name.to_string());
+                    if let Some(sc) = subcmd {
+                        argv.push(sc.to_string());
+                    }
                     if raw_args.len() > 2 {
                         argv.extend_from_slice(&raw_args[2..]);
                     }
@@ -202,6 +229,14 @@ mod tests {
             name: "sqm-npu-ctl",
             entry: dummy_b,
         },
+        Applet {
+            name: "ferro-ipsec",
+            entry: dummy_a,
+        },
+        Applet {
+            name: "ferro-wifi-ctl",
+            entry: dummy_c,
+        },
     ];
 
     fn s(items: &[&str]) -> Vec<String> {
@@ -243,6 +278,39 @@ mod tests {
             Action::Run {
                 applet_index: 5,
                 argv: s(&["sqm-npu-ctl", "status"]),
+            }
+        );
+
+        let ipsec_alias = resolve(SAMPLE, &s(&["/usr/sbin/ipsec-gw-ctl", "--help"]));
+        assert_eq!(
+            ipsec_alias,
+            Action::Run {
+                applet_index: 6,
+                argv: s(&["ferro-ipsec", "--help"]),
+            }
+        );
+
+        let sync_alias = resolve(
+            SAMPLE,
+            &s(&["/usr/libexec/zmesh/sync-local-wifi", "--restore"]),
+        );
+        assert_eq!(
+            sync_alias,
+            Action::Run {
+                applet_index: 7,
+                argv: s(&["ferro-wifi-ctl", "sync-local-wifi", "--restore"]),
+            }
+        );
+
+        let sync_master = resolve(
+            SAMPLE,
+            &s(&["/usr/sbin/zte-core", "sync-local-wifi", "--restore"]),
+        );
+        assert_eq!(
+            sync_master,
+            Action::Run {
+                applet_index: 7,
+                argv: s(&["ferro-wifi-ctl", "sync-local-wifi", "--restore"]),
             }
         );
     }

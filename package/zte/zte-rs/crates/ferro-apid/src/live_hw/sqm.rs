@@ -2,16 +2,233 @@
 //! Low-latency/SQM telemetry and 20-second sliding-window active app tracker.
 
 use std::collections::BTreeMap;
+use std::fs;
 use std::path::Path;
 use std::sync::{Mutex, OnceLock};
 
 use zte_sys::json::JsonWriter;
 use zte_sys::libc_ffi::monotonic_ms;
 
+use crate::snapshot::resolve_in_sysroot;
+
 use super::cache::{
     cached_string, extract_json_value_raw, is_valid_json_obj, CACHE_LOWLAT_STATUS,
     CACHE_SQM_STATUS, TTL_LOWLAT_STATUS_MS, TTL_SQM_STATUS_MS,
 };
+
+const AUTORATE_STATE_PATH: &str = "/var/run/sqm-npu-autorate.state";
+const PLCR4095_TELEMETRY_CANDIDATES: &[(&str, bool)] = &[
+    ("/sys/kernel/debug/zx279133_npu/plcr4095", false),
+    ("/sys/kernel/debug/zx279133-npu/plcr4095", false),
+    ("/sys/kernel/debug/npu/plcr4095", false),
+    ("/sys/devices/platform/19000000.ethernet/plcr4095", false),
+    ("/sys/devices/platform/19000000.ethernet/sqm_plcr4095", false),
+    ("/sys/devices/platform/19000000.ethernet/offload_summary", true),
+    ("/proc/net/nf_sqm_learn", true),
+];
+
+/// Downlink SQM v2 live telemetry (`autorate v2` ceiling memory + kernel `PLCR 4095` counters).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SqmDownlinkTelemetry {
+    pub autorate_ceiling_mem_kbps: u64,
+    pub plcr4095_cbs_bytes: Option<u64>,
+    pub plcr4095_yellow_ecn_pkts: Option<u64>,
+    pub plcr4095_red_drop_pkts: Option<u64>,
+}
+
+fn parse_u64_token(raw: &str) -> Option<u64> {
+    let t = raw.trim().trim_end_matches([',', ';']);
+    if t.is_empty() {
+        return None;
+    }
+    if let Some(hex) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
+        u64::from_str_radix(hex, 16).ok()
+    } else {
+        t.parse::<u64>().ok()
+    }
+}
+
+/// Parse `PLCR 4095` CBS bytes, yellow-ECN marked packets, and red-drop packets from kernel
+/// debugfs/sysfs key-value text. When `prefixed_only` is true (shared stats files), only
+/// explicit `plcr4095_*` keys are matched.
+pub fn parse_plcr4095_telemetry_text(
+    text: &str,
+    prefixed_only: bool,
+) -> (Option<u64>, Option<u64>, Option<u64>) {
+    let mut cbs: Option<u64> = None;
+    let mut yellow_ecn: Option<u64> = None;
+    let mut red_drop: Option<u64> = None;
+
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        // Handle `key: value` single-pair lines as well as space-separated `key=value` tokens.
+        if let Some((lhs, rhs)) = trimmed.split_once(':') {
+            let k = lhs.trim().to_ascii_lowercase();
+            let v_tok = rhs.split_whitespace().next().unwrap_or("");
+            if let Some(val) = parse_u64_token(v_tok) {
+                match k.as_str() {
+                    "plcr4095_cbs_bytes" => cbs = Some(val),
+                    "plcr4095_yellow_ecn_pkts" => yellow_ecn = Some(val),
+                    "plcr4095_red_drop_pkts" => red_drop = Some(val),
+                    "cbs_bytes" | "cbs" if !prefixed_only => cbs = Some(val),
+                    "yellow_ecn_pkts" | "yellow_ecn" | "ecn_ce_pkts" if !prefixed_only => {
+                        yellow_ecn = Some(val);
+                    }
+                    "red_drop_pkts" | "red_drop" | "drop_pkts" if !prefixed_only => {
+                        red_drop = Some(val);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        for tok in trimmed.split_whitespace() {
+            let Some((raw_k, raw_v)) = tok.split_once('=') else {
+                continue;
+            };
+            let k = raw_k.trim().to_ascii_lowercase();
+            let Some(val) = parse_u64_token(raw_v) else {
+                continue;
+            };
+            match k.as_str() {
+                "plcr4095_cbs_bytes" => cbs = Some(val),
+                "plcr4095_yellow_ecn_pkts" => yellow_ecn = Some(val),
+                "plcr4095_red_drop_pkts" => red_drop = Some(val),
+                "cbs_bytes" | "cbs" if !prefixed_only => cbs = Some(val),
+                "yellow_ecn_pkts" | "yellow_ecn" | "ecn_ce_pkts" if !prefixed_only => {
+                    yellow_ecn = Some(val);
+                }
+                "red_drop_pkts" | "red_drop" | "drop_pkts" if !prefixed_only => {
+                    red_drop = Some(val);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    (cbs, yellow_ecn, red_drop)
+}
+
+fn read_single_u64_file(sysroot: Option<&Path>, rel: &str) -> Option<u64> {
+    let raw = fs::read_to_string(resolve_in_sysroot(sysroot, rel)).ok()?;
+    parse_u64_token(raw.trim())
+}
+
+/// Read live SQM downlink telemetry (`autorate_ceiling_mem_kbps` + `plcr4095_*`) cleanly
+/// from `/var/run/sqm-npu-autorate.state` and kernel debugfs/sysfs without erroring when absent.
+pub fn read_sqm_downlink_telemetry(sysroot: Option<&Path>) -> SqmDownlinkTelemetry {
+    let mut out = SqmDownlinkTelemetry::default();
+
+    if let Ok(state_text) = fs::read_to_string(resolve_in_sysroot(sysroot, AUTORATE_STATE_PATH)) {
+        let ar = zte_sqm_ctl::parse::parse_autorate_state(&state_text);
+        out.autorate_ceiling_mem_kbps = u64::from(ar.ceiling_mem_kbps);
+    }
+
+    for &(rel, prefixed_only) in PLCR4095_TELEMETRY_CANDIDATES {
+        let Ok(text) = fs::read_to_string(resolve_in_sysroot(sysroot, rel)) else {
+            continue;
+        };
+        let (cbs, yellow, red) = parse_plcr4095_telemetry_text(&text, prefixed_only);
+        if out.plcr4095_cbs_bytes.is_none() {
+            out.plcr4095_cbs_bytes = cbs;
+        }
+        if out.plcr4095_yellow_ecn_pkts.is_none() {
+            out.plcr4095_yellow_ecn_pkts = yellow;
+        }
+        if out.plcr4095_red_drop_pkts.is_none() {
+            out.plcr4095_red_drop_pkts = red;
+        }
+        if out.plcr4095_cbs_bytes.is_some()
+            && out.plcr4095_yellow_ecn_pkts.is_some()
+            && out.plcr4095_red_drop_pkts.is_some()
+        {
+            break;
+        }
+    }
+
+    // Also allow discrete single-counter sysfs/debugfs attributes if exposed by kernel.
+    if out.plcr4095_cbs_bytes.is_none() {
+        out.plcr4095_cbs_bytes = read_single_u64_file(
+            sysroot,
+            "/sys/kernel/debug/zx279133_npu/plcr4095_cbs_bytes",
+        )
+        .or_else(|| {
+            read_single_u64_file(
+                sysroot,
+                "/sys/devices/platform/19000000.ethernet/plcr4095_cbs_bytes",
+            )
+        });
+    }
+    if out.plcr4095_yellow_ecn_pkts.is_none() {
+        out.plcr4095_yellow_ecn_pkts = read_single_u64_file(
+            sysroot,
+            "/sys/kernel/debug/zx279133_npu/plcr4095_yellow_ecn_pkts",
+        )
+        .or_else(|| {
+            read_single_u64_file(
+                sysroot,
+                "/sys/devices/platform/19000000.ethernet/plcr4095_yellow_ecn_pkts",
+            )
+        });
+    }
+    if out.plcr4095_red_drop_pkts.is_none() {
+        out.plcr4095_red_drop_pkts = read_single_u64_file(
+            sysroot,
+            "/sys/kernel/debug/zx279133_npu/plcr4095_red_drop_pkts",
+        )
+        .or_else(|| {
+            read_single_u64_file(
+                sysroot,
+                "/sys/devices/platform/19000000.ethernet/plcr4095_red_drop_pkts",
+            )
+        });
+    }
+
+    out
+}
+
+fn enrich_sqm_live_json_with_telemetry(raw: &str, tel: &SqmDownlinkTelemetry) -> String {
+    let trimmed = raw.trim();
+    let Some(prefix) = trimmed.strip_suffix('}') else {
+        return raw.to_string();
+    };
+    let mut ext = JsonWriter::with_capacity(192);
+    ext.begin_obj();
+    if !trimmed.contains("\"autorate_ceiling_mem_kbps\"") {
+        ext.kv_u64("autorate_ceiling_mem_kbps", tel.autorate_ceiling_mem_kbps);
+    }
+    if !trimmed.contains("\"plcr4095_cbs_bytes\"") {
+        match tel.plcr4095_cbs_bytes {
+            Some(v) => ext.kv_u64("plcr4095_cbs_bytes", v),
+            None => ext.kv_null("plcr4095_cbs_bytes"),
+        }
+    }
+    if !trimmed.contains("\"plcr4095_yellow_ecn_pkts\"") {
+        match tel.plcr4095_yellow_ecn_pkts {
+            Some(v) => ext.kv_u64("plcr4095_yellow_ecn_pkts", v),
+            None => ext.kv_null("plcr4095_yellow_ecn_pkts"),
+        }
+    }
+    if !trimmed.contains("\"plcr4095_red_drop_pkts\"") {
+        match tel.plcr4095_red_drop_pkts {
+            Some(v) => ext.kv_u64("plcr4095_red_drop_pkts", v),
+            None => ext.kv_null("plcr4095_red_drop_pkts"),
+        }
+    }
+    ext.end_obj();
+    let ext_s = ext.into_string();
+    let inner = ext_s
+        .strip_prefix('{')
+        .and_then(|s| s.strip_suffix('}'))
+        .unwrap_or("");
+    if inner.is_empty() {
+        return trimmed.to_string();
+    }
+    let sep = if prefix.trim_end().ends_with('{') { "" } else { "," };
+    format!("{prefix}{sep}{inner}}}")
+}
 
 /// Zero-fork in-process `zte-lowlat status` JSON (AQL effective mode, active game flows, CPU/IRQ isolation).
 pub fn fetch_lowlat_status_json(sysroot: Option<&Path>) -> Option<String> {
@@ -41,7 +258,8 @@ pub fn fetch_sqm_status_json(sysroot: Option<&Path>) -> Option<String> {
         let now_ms = monotonic_ms();
         let mut tracker = live_apps_tracker().lock().unwrap_or_else(|e| e.into_inner());
         tracker.ingest_sqm_json(&s, now_ms);
-        Some(s)
+        let tel = read_sqm_downlink_telemetry(None);
+        Some(enrich_sqm_live_json_with_telemetry(&s, &tel))
     })
 }
 
@@ -760,5 +978,51 @@ mod tests {
         let (j_gap, w_gap) = tracker.export_json(200_000);
         assert!(w_gap, ">60s gap must re-enter warming baseline");
         assert_eq!(j_gap, "[]", ">60s gap must not flash historical apps: {j_gap}");
+    }
+
+    #[test]
+    fn sqm_downlink_telemetry_parses_autorate_ceiling_and_plcr4095_with_absent_fallback() {
+        let dir = std::env::temp_dir().join(format!(
+            "ferro-sqm-dl-tel-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        // 1. Absent files default cleanly to 0 / None with zero errors
+        let empty = read_sqm_downlink_telemetry(Some(&dir));
+        assert_eq!(empty.autorate_ceiling_mem_kbps, 0);
+        assert_eq!(empty.plcr4095_cbs_bytes, None);
+        assert_eq!(empty.plcr4095_yellow_ecn_pkts, None);
+        assert_eq!(empty.plcr4095_red_drop_pkts, None);
+
+        // 2. Populated autorate state + kernel debugfs plcr4095
+        fs::create_dir_all(dir.join("var/run")).unwrap();
+        fs::write(
+            dir.join("var/run/sqm-npu-autorate.state"),
+            "running=1 state=holding load_pct=82 ul_load_pct=15 dl_load_pct=82 ach_kbps=348000 ul_kbps=40000 dl_kbps=345000 ceiling_mem_kbps=356000 rtt_ms=6.4 base_ms=5.8 delta_ms=0.6 ul_qlen=0 dl_qlen=1 seddr=1\n",
+        )
+        .unwrap();
+        fs::create_dir_all(dir.join("sys/kernel/debug/zx279133_npu")).unwrap();
+        fs::write(
+            dir.join("sys/kernel/debug/zx279133_npu/plcr4095"),
+            "plcr4095_cbs_bytes=524288 plcr4095_yellow_ecn_pkts=4123 plcr4095_red_drop_pkts=2\n",
+        )
+        .unwrap();
+
+        let live = read_sqm_downlink_telemetry(Some(&dir));
+        assert_eq!(live.autorate_ceiling_mem_kbps, 356_000);
+        assert_eq!(live.plcr4095_cbs_bytes, Some(524_288));
+        assert_eq!(live.plcr4095_yellow_ecn_pkts, Some(4_123));
+        assert_eq!(live.plcr4095_red_drop_pkts, Some(2));
+
+        let enriched = enrich_sqm_live_json_with_telemetry(r#"{"available":true}"#, &live);
+        assert!(is_valid_json_obj(&enriched), "{enriched}");
+        assert!(enriched.contains(r#""autorate_ceiling_mem_kbps":356000"#), "{enriched}");
+        assert!(enriched.contains(r#""plcr4095_cbs_bytes":524288"#), "{enriched}");
+        assert!(enriched.contains(r#""plcr4095_yellow_ecn_pkts":4123"#), "{enriched}");
+        assert!(enriched.contains(r#""plcr4095_red_drop_pkts":2"#), "{enriched}");
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -1,0 +1,666 @@
+Subject: [PATCH] net: zx279133: fix 763 ctl 0x0f flow_op bugs and wire ferro-npu-kcore codecs
+
+1. Fix all three `763` `/dev/zx279133-ctl` ioctl `0x0f` bugs in `zx279133-offload.c`:
+   - Delegate request & bidirectional tuple symmetry validation to
+     `ferro_npu_ctl_validate_flow_op()`, fixing the inverted `!addr_diff` check.
+   - Eliminate the double `mutex_lock(&o->lock)` self-deadlock around
+     `zx279133_ctl_built_replace()` -> `zx279133_flow_replace()`.
+   - Replace deprecated `system_wq` with `system_dfl_wq`.
+2. Delegate verified CRC32, 4-way DDR bucket, IPv6 CRC32, Fast Multi/Full ZCAM,
+   RFC 6296 NAT66, control-UDP filter, WLTBL Global/BSSID/TID, and PLCR pack/unpack
+   helpers to `ferro_npu_*`.
+
+--- a/drivers/net/ethernet/zte/zx279133-offload.c
++++ b/drivers/net/ethernet/zte/zx279133-offload.c
+@@ -49,6 +49,7 @@
+ #include <linux/zte_nppt_native.h>
+ #include <uapi/linux/zte_npu_ctl.h>
+ #include "zx279133-policy.h"
++#include "ferro_npu_kcore.h"
+ 
+ /* Admission and the NPU cold-load key layout are enabled together by the
+  * platform package. Capability detection remains mandatory for every rule.
+@@ -675,41 +676,11 @@ static struct kmem_cache *zx279133_flow_cache;
+ }
+ 
+ static struct kmem_cache *zx279133_flow_cache;
+-
+-static const u32 zx279132_ddr_way_poly[ZX279133_DDR_WAYS_MAX] = {
+-	ZX279133_HASH_CRC32_POLY,
+-	ZX279132_HASH_CRC32_POLY1,
+-	ZX279132_HASH_CRC32_POLY2,
+-	ZX279132_HASH_CRC32_POLY3,
+-};
+-
+-static const u8 zx279132_ddr_way_selector[ZX279133_DDR_WAYS_MAX] = {
+-	0x00U, 0x08U, 0x0cU, 0x10U,
+-};
+ 
+ static const u8 zx279132_ddr_way_footer[ZX279133_DDR_WAYS_MAX] = {
+ 	0xe0U, 0xe8U, 0xecU, 0xf0U,
+ };
+-
+-static u32 zx279132_crc32_nib[ZX279133_DDR_WAYS_MAX][16];
+-
+-static void zx279132_crc32_tables_init(void)
+-{
+-	unsigned int w, i, bit;
+-
+-	for (w = 0; w < ZX279133_DDR_WAYS_MAX; w++) {
+-		u32 poly = zx279132_ddr_way_poly[w];
+ 
+-		for (i = 0; i < 16U; i++) {
+-			u32 crc = i << 28;
+-
+-			for (bit = 0; bit < 4U; bit++)
+-				crc = crc & BIT(31) ? (crc << 1) ^ poly : crc << 1;
+-			zx279132_crc32_nib[w][i] = crc;
+-		}
+-	}
+-}
+-
+ static inline u8 zx279133_entry_full_footer(const struct zx279133_flow_entry *entry)
+ {
+ 	if (entry->in_ddr && entry->ddr_way < ARRAY_SIZE(zx279132_ddr_way_footer))
+@@ -768,56 +739,17 @@ zx279133_fast_age_release(struct zx279133_flow_offload
+ 	__clear_bit(age, offload->age_used);
+ }
+ 
+-/* Branchless 16-entry MSB-first nibble table for polynomial 0x04c11db7. */
+-static const u32 zx279133_crc32_04c11db7_nib[16] = {
+-	0x00000000U, 0x04c11db7U, 0x09823b6eU, 0x0d4326d9U,
+-	0x130476dcU, 0x17c56b6bU, 0x1a864db2U, 0x1e475005U,
+-	0x2608edb8U, 0x22c9f00fU, 0x2f8ad6d6U, 0x2b4bcb61U,
+-	0x350c9b64U, 0x31cd86d3U, 0x3c8ea00aU, 0x384fbdbdU,
+-};
+-
+-static u32 zx279133_crc32_nib_calc(const u32 nib[16], const u8 *data, size_t len)
+-{
+-	u32 crc = 0;
+-
+-	while (len--) {
+-		u8 b = data[len];
+-
+-		crc = (crc << 4) ^ nib[(crc >> 28) ^ (b >> 4)];
+-		crc = (crc << 4) ^ nib[(crc >> 28) ^ (b & 0xfU)];
+-	}
+-	return crc;
+-}
+-
+ static u32 zx279133_crc32(u32 poly, const u8 *data, size_t len)
+ {
+-	u32 crc = 0;
+-	int bit;
+-
+-	if (likely(poly == ZX279133_HASH_CRC32_POLY))
+-		return zx279133_crc32_nib_calc(zx279133_crc32_04c11db7_nib,
+-					       data, len);
+-
+-	while (len--) {
+-		crc ^= (u32)data[len] << 24;
+-		for (bit = 0; bit < 8; bit++)
+-			crc = crc & BIT(31) ? (crc << 1) ^ poly : crc << 1;
+-	}
+-
+-	return crc;
++	return ferro_npu_crc32_rev(poly, data, len);
+ }
+ 
+ static u32 zx279132_ddr_way_bucket(const u8 *key, u8 way)
+ {
+-	u8 hash_input[49] = {};
+-	u32 crc;
++	u32 bucket = 0;
+ 
+-	hash_input[0] = zx279132_ddr_way_selector[way];
+-	memcpy(hash_input + 1, key, ZX279133_FAST_KEY_SIZE);
+-	crc = zx279133_crc32_nib_calc(zx279132_crc32_nib[way],
+-				      hash_input, sizeof(hash_input));
+-	return ((u32)way * ZX279133_DDR_WAY_BUCKETS) +
+-	       (crc & (ZX279133_DDR_WAY_BUCKETS - 1U));
++	(void)ferro_npu_ddr_way_bucket(key, way, &bucket);
++	return bucket;
+ }
+ 
+ static int zx279133_ddr_alloc(struct zx279133_flow_offload *offload,
+@@ -1059,16 +991,7 @@ static u32 zx279133_ipv6_crc32(u32 crc, const u8 *data
+ 
+ static u32 zx279133_ipv6_crc32(u32 crc, const u8 *data, size_t len)
+ {
+-	while (len--) {
+-		u8 b = *data++;
+-
+-		crc = (crc << 4) ^
+-		      zx279133_crc32_04c11db7_nib[(crc >> 28) ^ (b >> 4)];
+-		crc = (crc << 4) ^
+-		      zx279133_crc32_04c11db7_nib[(crc >> 28) ^ (b & 0xfU)];
+-	}
+-
+-	return crc;
++	return ferro_npu_ipv6_crc32(crc, data, len);
+ }
+ 
+ static void zx279133_fast_key_build_v6(u8 *key,
+@@ -1283,58 +1206,13 @@ static void zx279133_fast_multi_table_build(u32 *table
+ static void zx279133_fast_multi_table_build(u32 *table, const u8 *fast,
+ 					    const u8 *key, u32 age)
+ {
+-	u8 packed[18] = {};
+-	u8 *bytes = (u8 *)table;
+-	u32 tail;
+-	int i;
+-
+-	/* fast_table_write() packs response bytes 17..31 around the age index. */
+-	for (i = 0; i < 14; i++) {
+-		packed[i] |= (fast[17 + i] & 0x3) << 6;
+-		packed[i + 1] |= fast[17 + i] >> 2;
+-	}
+-	tail = (u32)age << 8 | (fast[31] & 0x3) << 6 |
+-	       (u32)(fast[31] & ~0x3) << 24;
+-	packed[14] |= tail;
+-	packed[15] = tail >> 8;
+-	packed[16] = tail >> 16;
+-	packed[17] = tail >> 24;
+-
+-	memset(table, 0, ZX279133_ZCAM_ENTRY_SIZE / 2);
+-	memcpy(bytes, packed + 3, 15);
+-	memcpy(bytes + 15, key, ZX279133_FAST_KEY_SIZE);
+-	bytes[31] = ZX279133_FAST_MULTI_FOOTER;
++	(void)ferro_npu_zcam_fast_multi_encode(fast, key, age, table);
+ }
+ 
+ static void zx279133_fast_full_table_build(u32 *table, const u8 *fast,
+ 					   const u8 *key, u32 age, u8 footer)
+ {
+-	u32 response[ZX279133_FAST_DATA_SIZE / sizeof(u32)];
+-	u8 packed[ZX279133_FAST_DATA_SIZE + 3] = {};
+-	u8 *bytes = (u8 *)table;
+-	u8 *response_bytes = (u8 *)response;
+-	unsigned int i;
+-	u32 tail;
+-
+-	/* fast_table_write() applies this conversion and the 18-bit age prefix
+-	 * before its age-enabled SDT14 fallback.
+-	 */
+-	memcpy(response, fast, sizeof(response));
+-	swap(response[0], response[4]);
+-	response_bytes[26] = 0;
+-	response_bytes[27] &= 0xe0;
+-	for (i = 0; i < ZX279133_FAST_DATA_SIZE - 1; i++) {
+-		packed[i] |= (response_bytes[i] & 0x3) << 6;
+-		packed[i + 1] |= response_bytes[i] >> 2;
+-	}
+-	tail = (age & GENMASK(17, 0)) << 13 |
+-	       (response_bytes[31] & GENMASK(6, 0)) << 6;
+-	for (i = 0; i < sizeof(tail); i++)
+-		packed[31 + i] += tail >> (8 * i);
+-	memset(table, 0, ZX279133_ZCAM_ENTRY_SIZE);
+-	memcpy(bytes + 15, packed + 3, ZX279133_FAST_DATA_SIZE);
+-	memcpy(bytes + 47, key, ZX279133_FAST_KEY_SIZE);
+-	bytes[63] = footer;
++	(void)ferro_npu_zcam_fast_full_encode(fast, key, age, footer, table);
+ }
+ 
+ static void zx279133_flow_mangle_eth(const struct flow_action_entry *act,
+@@ -1420,99 +1298,24 @@ static int zx279133_flow_mangle_ipv6(const struct flow
+ 	return 0;
+ }
+ 
+-static u16 zx279133_ipv6_sum16(const struct in6_addr *addr)
+-{
+-	u32 sum = 0;
+-	int i;
+-
+-	for (i = 0; i < 8; i++)
+-		sum += get_unaligned_be16(&addr->s6_addr[2 * i]);
+-	sum = (sum & 0xffff) + (sum >> 16);
+-	sum = (sum & 0xffff) + (sum >> 16);
+-	return sum == 0xffff ? 0 : sum;
+-}
+-
+-/*
+- * Match np.ko fast_modifyinfo_nat66() + dslite_info_set():
+- * SDT 0x14 (SNAT6) and SDT 0x15 (DNAT6) store [mask_lo, mask_hi,
+- * pfx_lo, pfx_hi] for a <= /64 prefix, while fast[4..7] carries
+- * prefoffset | (adjustment << 16) for one 16-bit halfword.
+- * Arbitrary 128-bit IID rewrites (such as multi-host masq6) exceed this
+- * hardware contract and fall back cleanly to nf_flow_table software NAT66.
+- */
+ static int zx279133_nat66_encode(const struct in6_addr *orig,
+ 				 const struct in6_addr *xlate,
+ 				 u32 words[4], u32 *dip_adj,
+ 				 struct netlink_ext_ack *extack)
+ {
+-	u32 mask_hi, mask_lo, pfx_hi, pfx_lo;
+-	int diff_idx = -1;
+-	u16 prefoffset;
+-	u16 adj_word;
+-	int i;
++	struct ferro_npu_nat66_encoded enc;
++	int ret;
+ 
+-	for (i = 4; i < 8; i++) {
+-		if (get_unaligned_be16(&orig->s6_addr[2 * i]) ==
+-		    get_unaligned_be16(&xlate->s6_addr[2 * i]))
+-			continue;
+-		if (diff_idx >= 0) {
+-			NL_SET_ERR_MSG_MOD(extack,
+-				"NPPT NAT66 supports <= /64 prefix rewrite, not full 128-bit IID NAPT66");
+-			return -EOPNOTSUPP;
+-		}
+-		diff_idx = i;
+-	}
+-
+-	if (READ_ONCE(nat66_require_csum_neutral) &&
+-	    zx279133_ipv6_sum16(orig) != zx279133_ipv6_sum16(xlate)) {
++	ret = ferro_npu_wanid_nat66_encode(
++		orig->s6_addr, xlate->s6_addr,
++		READ_ONCE(nat66_require_csum_neutral) ? 1U : 0U, &enc);
++	if (ret) {
+ 		NL_SET_ERR_MSG_MOD(extack,
+-			"NPPT NAT66 requires RFC 6296 checksum-neutral address rewrite");
+-		return -EOPNOTSUPP;
++			"NPPT NAT66 requires <= /64 RFC 6296 prefix rewrite");
++		return ret;
+ 	}
+-
+-	pfx_hi = get_unaligned_be32(&xlate->s6_addr[0]);
+-	pfx_lo = get_unaligned_be32(&xlate->s6_addr[4]);
+-	mask_hi = ~0U;
+-
+-	if (diff_idx >= 0) {
+-		adj_word = get_unaligned_be16(&xlate->s6_addr[2 * diff_idx]);
+-		if (adj_word == 0xffff) {
+-			NL_SET_ERR_MSG_MOD(extack,
+-				"NPPT NAT66 adjustment word cannot be 0xffff");
+-			return -EOPNOTSUPP;
+-		}
+-		mask_lo = ~0U;
+-		prefoffset = 2 * diff_idx;
+-	} else if (get_unaligned_be16(&xlate->s6_addr[6]) != 0xffff) {
+-		mask_lo = 0xffff0000U;
+-		pfx_lo &= mask_lo;
+-		prefoffset = 6;
+-		adj_word = get_unaligned_be16(&xlate->s6_addr[6]);
+-	} else {
+-		mask_lo = ~0U;
+-		prefoffset = 0;
+-		adj_word = 0xffff;
+-		for (i = 4; i < 8; i++) {
+-			u16 cand = get_unaligned_be16(&xlate->s6_addr[2 * i]);
+-
+-			if (cand != 0xffff) {
+-				prefoffset = 2 * i;
+-				adj_word = cand;
+-				break;
+-			}
+-		}
+-		if (adj_word == 0xffff) {
+-			NL_SET_ERR_MSG_MOD(extack,
+-				"NPPT NAT66 /64 address lacks a non-0xffff halfword");
+-			return -EOPNOTSUPP;
+-		}
+-	}
+-
+-	words[0] = mask_lo;
+-	words[1] = mask_hi;
+-	words[2] = pfx_lo;
+-	words[3] = pfx_hi;
+-	*dip_adj = prefoffset | ((u32)adj_word << 16);
++	memcpy(words, enc.words, sizeof(enc.words));
++	*dip_adj = enc.dip_adj;
+ 	return 0;
+ }
+ 
+@@ -1635,20 +1438,7 @@ static bool zx279133_flow_ctrl_udp_port(u16 port)
+ 
+ static bool zx279133_flow_ctrl_udp_port(u16 port)
+ {
+-	switch (port) {
+-	case 53:	/* DNS */
+-	case 67:	/* DHCPv4 server */
+-	case 68:	/* DHCPv4 client */
+-	case 123:	/* NTP */
+-	case 546:	/* DHCPv6 client */
+-	case 547:	/* DHCPv6 server */
+-	case 1900:	/* SSDP */
+-	case 5060:	/* SIP */
+-	case 5353:	/* mDNS */
+-		return true;
+-	default:
+-		return false;
+-	}
++	return ferro_npu_flow_is_ctrl_udp_port(port, 0U) != 0U;
+ }
+ 
+ static int
+@@ -5763,7 +5553,7 @@ static void zx279133_ctl_lease_work(struct work_struct
+ 	if (READ_ONCE(o->detached))
+ 		return;
+ 	if (zte_nppt_begin(o->np)) {
+-		mod_delayed_work(system_wq, &o->ctl_lease_work,
++		mod_delayed_work(system_dfl_wq, &o->ctl_lease_work,
+ 				 msecs_to_jiffies(1000));
+ 		return;
+ 	}
+@@ -5784,7 +5574,7 @@ static void zx279133_ctl_lease_work(struct work_struct
+ 	mutex_unlock(&o->lock);
+ 	zte_nppt_end(o->np);
+ 	if (again && !READ_ONCE(o->detached))
+-		mod_delayed_work(system_wq, &o->ctl_lease_work,
++		mod_delayed_work(system_dfl_wq, &o->ctl_lease_work,
+ 				 msecs_to_jiffies(1000));
+ }
+ 
+@@ -5849,26 +5639,11 @@ static int zx279133_ctl_flow_add(struct zx279133_flow_
+ 	u32 lease_ms;
+ 	int ret;
+ 
+-	if (req->flags)
+-		return -EINVAL;
+-	if (req->fwd.family != req->rev.family ||
+-	    req->fwd.proto != req->rev.proto)
+-		return -EINVAL;
+-	if (req->rev.ingress_ifindex != req->fwd.egress_ifindex ||
+-	    req->rev.egress_ifindex != req->fwd.ingress_ifindex)
+-		return -EINVAL;
+-	if (!zx279133_ctl_addr_diff(&req->fwd, req->rev.src, req->fwd.xdst) ||
+-	    !zx279133_ctl_addr_diff(&req->fwd, req->rev.dst, req->fwd.xsrc) ||
+-	    !zx279133_ctl_addr_diff(&req->fwd, req->rev.xsrc, req->fwd.dst) ||
+-	    !zx279133_ctl_addr_diff(&req->fwd, req->rev.xdst, req->fwd.src) ||
+-	    req->rev.sport != req->fwd.xdport ||
+-	    req->rev.dport != req->fwd.xsport ||
+-	    req->rev.xsport != req->fwd.dport ||
+-	    req->rev.xdport != req->fwd.sport)
+-		return -EINVAL;
+-	lease_ms = req->lease_ms ?: ZTE_NPU_FLOW_LEASE_DEFAULT_MS;
+-	if (lease_ms > ZTE_NPU_FLOW_LEASE_MAX_MS)
+-		return -EINVAL;
++	static_assert(sizeof(*req) == sizeof(struct ferro_npu_flow_op_req));
++	ret = ferro_npu_ctl_validate_flow_op(
++		(const struct ferro_npu_flow_op_req *)req, &lease_ms);
++	if (ret)
++		return ret;
+ 
+ 	memset(&fwd, 0, sizeof(fwd));
+ 	memset(&rev, 0, sizeof(rev));
+@@ -5895,18 +5670,27 @@ static int zx279133_ctl_flow_add(struct zx279133_flow_
+ 		kfree(lease);
+ 		goto out_built;
+ 	}
+-	mutex_lock(&o->lock);
++	/* zx279133_flow_replace() acquires o->lock internally; never hold o->lock across it. */
+ 	if (READ_ONCE(o->detached)) {
+ 		ret = -ENODEV;
+ 	} else {
+ 		ret = zx279133_ctl_built_replace(o, &fwd, fwd_cookie);
+ 		if (!ret) {
+ 			ret = zx279133_ctl_built_replace(o, &rev, rev_cookie);
+-			if (ret)
+-				ret = zx279133_ctl_remove_cookie_locked(o,
+-								  fwd_cookie) ?: ret;
++			if (ret) {
++				mutex_lock(&o->lock);
++				(void)zx279133_ctl_remove_cookie_locked(o,
++								       fwd_cookie);
++				mutex_unlock(&o->lock);
++			}
+ 		}
+ 	}
++	mutex_lock(&o->lock);
++	if (!ret && READ_ONCE(o->detached)) {
++		(void)zx279133_ctl_remove_cookie_locked(o, fwd_cookie);
++		(void)zx279133_ctl_remove_cookie_locked(o, rev_cookie);
++		ret = -ENODEV;
++	}
+ 	if (!ret) {
+ 		lease->owner = file;
+ 		lease->handle = handle;
+@@ -5921,7 +5705,7 @@ static int zx279133_ctl_flow_add(struct zx279133_flow_
+ 		req->owner_uid = lease->owner_uid;
+ 		req->status = ZTE_NPU_FLOW_S_ACTIVE;
+ 		req->lease_ms = lease_ms;
+-		mod_delayed_work(system_wq, &o->ctl_lease_work,
++		mod_delayed_work(system_dfl_wq, &o->ctl_lease_work,
+ 				 msecs_to_jiffies(1000));
+ 	} else {
+ 		kfree(lease);
+@@ -5946,21 +5730,16 @@ static int zx279133_ctl_flow_op(struct zx279133_flow_o
+ 	req = memdup_user(uarg, sizeof(*req));
+ 	if (IS_ERR(req))
+ 		return PTR_ERR(req);
+-	if (req->version != ZTE_NPU_FLOW_API_VERSION) {
+-		ret = -EINVAL;
+-		goto out;
+-	}
+ 	if (req->op == ZTE_NPU_FLOW_OP_ADD) {
+ 		ret = zx279133_ctl_flow_add(o, req, file);
+ 		if (!ret && copy_to_user(uarg, req, sizeof(*req)))
+ 			ret = -EFAULT;
+ 		goto out;
+ 	}
+-	if (req->op != ZTE_NPU_FLOW_OP_DEL && req->op != ZTE_NPU_FLOW_OP_GET &&
+-	    req->op != ZTE_NPU_FLOW_OP_FLUSH && req->op != ZTE_NPU_FLOW_OP_REFRESH) {
+-		ret = -EINVAL;
++	ret = ferro_npu_ctl_validate_flow_op(
++		(const struct ferro_npu_flow_op_req *)req, NULL);
++	if (ret)
+ 		goto out;
+-	}
+ 	ret = zte_nppt_begin(o->np);
+ 	if (ret)
+ 		goto out;
+@@ -5996,7 +5775,7 @@ static int zx279133_ctl_flow_op(struct zx279133_flow_o
+ 				req->owner_pid = lease->owner_pid;
+ 				req->owner_uid = lease->owner_uid;
+ 				req->status = 0;
+-				mod_delayed_work(system_wq, &o->ctl_lease_work,
++				mod_delayed_work(system_dfl_wq, &o->ctl_lease_work,
+ 						 msecs_to_jiffies(1000));
+ 			}
+ 		} else {
+@@ -7079,7 +6858,6 @@ static int __init zx279133_fnoffload_init(void)
+ {
+ 	int ret;
+ 
+-	zx279132_crc32_tables_init();
+ 	zx279133_flow_cache = kmem_cache_create("zx279133_flow",
+ 						sizeof(struct zx279133_flow_entry),
+ 						0, 0, NULL);
+--- a/drivers/net/ethernet/zte/zx279133-np.c
++++ b/drivers/net/ethernet/zte/zx279133-np.c
+@@ -29,6 +29,7 @@
+ #include "zx279133-native.h"
+ #include "zx279133-rx-hash.h"
+ #include "zx279133-rx-hash-ipv6.h"
++#include "ferro_npu_kcore.h"
+ 
+ /* Cold-load only: key layout and SE mask must never change under live flows. */
+ static bool vlan_offload = true;
+@@ -8301,31 +8302,21 @@ int zx279133_np_wltbl_init_locked(struct zx279133_eth 
+ 	 * Only clear mul_to_uni_dis (BIT(30)) when zfp-wmm (PC 4878 safe trap)
+ 	 * is loaded so SDT 0x6f misses punt cleanly to CPU instead of dropping.
+ 	 */
+-	u32 r32 = 0U;
+ 	u32 gnode[4] = {};
++	u16 tx_buf_sz = 0U;
+ 
+ 	if (woe_hw_active) {
+ 		struct zte_woe_ring_info rinfo;
+-		u32 wifi_mtu = 2048U;
+ 
+-		/*
+-		 * Match OEM WifiGlobalTable (SDT 0x64) wifi_mtu to active WOE
+-		 * TX slot size (1600B in G100S/17N6 48 MiB OEM layout) so PPU
+-		 * cannot emit a >1600B frame into a 1600B TX buffer slot.
+-		 */
+-		if ((zte_woe_get_ring_info(0U, &rinfo) == 0 ||
+-		     zte_woe_get_ring_info(1U, &rinfo) == 0) &&
+-		    rinfo.tx_buf_size >= 1500U && rinfo.tx_buf_size <= 2048U)
+-			wifi_mtu = rinfo.tx_buf_size;
+-
+-		r32 = BIT(31) | (ZX279133_WIFI_IDM_PUNT_Q << 9) | 150U;
+-		if (!(mul_to_uni_en && eth->ppu_wifi_d17_loaded))
+-			r32 |= BIT(30);
+-		if (wmm_qos_en && eth->ppu_wifi_d17_loaded)
+-			r32 |= ZX279133_WIFI_GLOBAL_F_WMM_QOS;
+-		gnode[0] = wifi_mtu << 16;
+-		gnode[1] = r32;
++		if (zte_woe_get_ring_info(0U, &rinfo) == 0 ||
++		    zte_woe_get_ring_info(1U, &rinfo) == 0)
++			tx_buf_sz = (u16)rinfo.tx_buf_size;
+ 	}
++	(void)ferro_npu_wltbl_global_encode(woe_hw_active ? 1U : 0U,
++					    wmm_qos_en ? 1U : 0U,
++					    mul_to_uni_en ? 1U : 0U,
++					    eth->ppu_wifi_d17_loaded ? 1U : 0U,
++					    tx_buf_sz, gnode);
+ 
+ 	return zx279133_smmu0_write(eth, gblk << 7, gnode, 4,
+ 				    ZX279133_SMMU0_CMD_WRITE);
+@@ -8355,29 +8346,11 @@ int zx279133_np_wltbl_bssid_write_locked(struct zx2791
+ 	 *  r38: [31:16] mc_tid_addr | [15:0] bssid[0..1]
+ 	 *  r39: [31:0]  bssid[2..5]
+ 	 */
+-	if (valid) {
+-		u32 woe_qid_132 = (band_idx & 1U) ? 0x192U : 0x191U;
+-		u32 woe_port = (band_idx & 1U) ? 0x32U : 0x31U;
+-		u16 mc_tid_addr = ZX279133_WIFI_MC_TID_SLOT(band_idx) * 8U;
+-		u32 policy_flags = extra_flags &
+-				   (ZX279133_WIFI_VPORT_F_IDM |
+-				    ZX279133_WIFI_VPORT_F_ISOLATE |
+-				    ZX279133_WIFI_VPORT_F_HAIRPIN_CPU |
+-				    ZX279133_WIFI_VPORT_F_MC2UC);
+-
+-		bnode[3] = BIT(31) | ((u32)(band_idx & 1U) << 30) |
+-			   BIT(27) | BIT(25) | policy_flags | (u32)bss_idx;
+-		bnode[2] = (0x3ffU << 21) | (woe_qid_132 << 12) |
+-			   (woe_port << 6) |
+-			   (ZX279133_WIFI_IDM_PUNT_Q << 1);
+-		bnode[1] = ((u32)mc_tid_addr << 16);
+-		if (bssid) {
+-			bnode[1] |= ((u32)bssid[0] << 8) | bssid[1];
+-			bnode[0] = ((u32)bssid[2] << 24) |
+-				   ((u32)bssid[3] << 16) |
+-				   ((u32)bssid[4] << 8) | bssid[5];
+-		}
+-	}
++	ret = ferro_npu_wltbl_bssid_encode(vport, bssid, band_idx & 1U,
++					   bss_idx, extra_flags,
++					   valid ? 1U : 0U, bnode);
++	if (ret)
++		return ret;
+ 	ret = zx279133_smmu0_write(eth, bblk << 7, bnode, 4,
+ 				   ZX279133_SMMU0_CMD_WRITE);
+ 	if (ret)
+@@ -8515,26 +8488,26 @@ int zx279133_np_wltbl_tid_write_locked(struct zx279133
+ 		return ret;
+ 
+ 	if (valid) {
+-		/*
+-		 * r40[7] is the SDT 0x67 valid bit (checked by D-16c PC 10969
+-		 * "[!r40.7] BR trap_0x04" and D-16b); r40[8] enables HW stat
+-		 * on ZX279133.
+-		 */
+-		r40 = BIT(7) | (eth->is_zx279132 ? BIT(9) : BIT(8)) |
+-		      (ZX279133_WIFI_IDM_PUNT_Q << 19);
+-		if (baid_valid)
+-			r40 |= BIT(18) | (((u32)(baid & 0x3fU)) << 24);
+-		if (!eth->is_zx279132) {
+-			u32 woe_qid_133 = (band_idx & 1U) ? 0x1b3U : 0x1b1U;
++		struct ferro_npu_tid_words tw = {};
++		u32 woe_qid_133 = 0U;
++		u8 has_tcf_qid = 0U;
+ 
+-			if (eth->tcf.enabled) {
+-				ret = zx133_tcf_route(&eth->tcf, tid_idx, band_idx,
+-						      &woe_qid_133);
+-				if (ret)
+-					return ret;
+-			}
+-			r41 = (0x300U << 22) | (woe_qid_133 << 13);
++		if (!eth->is_zx279132 && eth->tcf.enabled) {
++			ret = zx133_tcf_route(&eth->tcf, tid_idx, band_idx,
++					      &woe_qid_133);
++			if (ret)
++				return ret;
++			has_tcf_qid = 1U;
+ 		}
++		ret = ferro_npu_wltbl_tid_encode(band_idx & 1U, baid,
++						 baid_valid ? 1U : 0U, 1U,
++						 eth->is_zx279132 ? 1U : 0U,
++						 has_tcf_qid, (u16)woe_qid_133,
++						 &tw);
++		if (ret)
++			return ret;
++		r40 = tw.r40;
++		r41 = tw.r41;
+ 	}
+ 
+ 	if (tid_idx & 1U) {
+--- a/drivers/net/ethernet/zte/zx279133-native.c
++++ b/drivers/net/ethernet/zte/zx279133-native.c
+@@ -8,6 +8,7 @@
+ 
+ #include "zx279133.h"
+ #include "zx279133-native.h"
++#include "ferro_npu_kcore.h"
+ 
+ #define PLCR_PROFILE_BASE	0x40000
+ #define PLCR_MODE		0x280016
+@@ -257,30 +258,37 @@ static int zx279133_plcr_pack(const struct zte_nppt_pl
+ 
+ static int zx279133_plcr_pack(const struct zte_nppt_plcr_profile *p, u32 *w)
+ {
+-	if (!p || p->cir > GENMASK(17, 0) || p->eir > GENMASK(17, 0) ||
+-	    p->cbs > GENMASK(26, 0) || p->ebs > GENMASK(26, 0) ||
+-	    p->cd_mode != 2 || p->cf_flag > 1 || p->cm_flag > 1 ||
+-	    p->pkt_sign > 1)
++	struct ferro_npu_plcr_profile fp;
++
++	if (!p)
+ 		return -EINVAL;
+-	w[0] = p->cir | p->cbs << 18;
+-	w[1] = (p->cbs >> 14) | p->eir << 13 | p->ebs << 31;
+-	w[2] = (p->ebs >> 1) | (u32)p->cd_mode << 26 |
+-		(u32)p->cf_flag << 28 | (u32)p->cm_flag << 29 |
+-		(u32)p->pkt_sign << 30;
+-	return 0;
++	fp = (struct ferro_npu_plcr_profile) {
++		.cir = p->cir,
++		.cbs = p->cbs,
++		.eir = p->eir,
++		.ebs = p->ebs,
++		.cd_mode = p->cd_mode,
++		.cf_flag = p->cf_flag,
++		.cm_flag = p->cm_flag,
++		.pkt_sign = p->pkt_sign,
++	};
++	return ferro_npu_plcr_pack(&fp, w);
+ }
+ 
+ static void zx279133_plcr_unpack(const u32 *w, struct zte_nppt_plcr_profile *p)
+ {
++	struct ferro_npu_plcr_profile fp = {};
++
++	(void)ferro_npu_plcr_unpack(w, &fp);
+ 	*p = (struct zte_nppt_plcr_profile) {
+-		.cir = w[0] & GENMASK(17, 0),
+-		.cbs = (w[0] >> 18) | (w[1] & GENMASK(12, 0)) << 14,
+-		.eir = (w[1] >> 13) & GENMASK(17, 0),
+-		.ebs = (w[1] >> 31) | (w[2] & GENMASK(25, 0)) << 1,
+-		.cd_mode = (w[2] >> 26) & 3,
+-		.cf_flag = (w[2] >> 28) & 1,
+-		.cm_flag = (w[2] >> 29) & 1,
+-		.pkt_sign = (w[2] >> 30) & 1,
++		.cir = fp.cir,
++		.eir = fp.eir,
++		.cbs = fp.cbs,
++		.ebs = fp.ebs,
++		.cd_mode = fp.cd_mode,
++		.cf_flag = fp.cf_flag,
++		.cm_flag = fp.cm_flag,
++		.pkt_sign = fp.pkt_sign,
+ 	};
+ }
+ 

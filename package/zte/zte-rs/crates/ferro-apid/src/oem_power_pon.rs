@@ -350,7 +350,7 @@ fn probe_cpufreq_power(sysroot: Option<&Path>) -> CpufreqPowerStatus {
 
 const SCHEDUTIL_IDLE_MIN_KHZ: u64 = 500_000;
 const SCHEDUTIL_UP_RATE_LIMIT_US: &str = "2000\n";
-const SCHEDUTIL_DOWN_RATE_LIMIT_US: &str = "500000\n";
+const SCHEDUTIL_DOWN_RATE_LIMIT_US: &str = "50000\n";
 const SCHEDUTIL_RATE_LIMIT_US: &str = "25000\n";
 
 fn write_schedutil_rate_limits(su_dir: &Path) {
@@ -1034,11 +1034,21 @@ pub fn handle_system_power_save_post(
 
     let mut cpufreq = probe_cpufreq_power(sysroot);
     let mut warnings = Vec::new();
+    let skip_cpu_governor = extract_json_bool_flex(body, "skip_cpu_governor").unwrap_or(false);
     let toggled = prev_cfg.low_power_mode != cfg.low_power_mode;
-    let target = if !toggled {
+    let preserve_userspace = toggled && !cfg.low_power_mode && cpufreq.governor == "userspace";
+    let target = if !toggled || skip_cpu_governor {
+        if toggled && !cfg.low_power_mode {
+            cfg.previous_governor = None;
+        }
         None
     } else if !cfg.low_power_mode {
-        cfg.previous_governor.take()
+        let prev = cfg.previous_governor.take();
+        if preserve_userspace {
+            None
+        } else {
+            prev
+        }
     } else if cpufreq.governor.is_empty() {
         None
     } else {
@@ -1074,7 +1084,7 @@ pub fn handle_system_power_save_post(
     if let Some(target) = target {
         cpu_applied = apply_cpu_governor(sysroot, &cpufreq, &target, &mut warnings);
         cpufreq = probe_cpufreq_power(sysroot);
-    } else if toggled {
+    } else if toggled && !skip_cpu_governor && !preserve_userspace {
         warnings.push("缺少可用的调频策略或原始记录，已保留当前 CPU 策略".to_string());
     }
     let (lan_ports, ethtool_avail, lan_hw_applied) = apply_lan_power_settings(
@@ -3793,11 +3803,40 @@ config zone
         );
         assert_eq!(resp_asym.status, 200);
         assert_eq!(fs::read_to_string(pol0_su.join("up_rate_limit_us")).unwrap().trim(), "2000");
-        assert_eq!(fs::read_to_string(pol0_su.join("down_rate_limit_us")).unwrap().trim(), "500000");
+        assert_eq!(fs::read_to_string(pol0_su.join("down_rate_limit_us")).unwrap().trim(), "50000");
         assert_eq!(fs::read_to_string(pol0_su.join("rate_limit_us")).unwrap().trim(), "300");
         assert_eq!(fs::read_to_string(su_dir.join("up_rate_limit_us")).unwrap().trim(), "2000");
-        assert_eq!(fs::read_to_string(su_dir.join("down_rate_limit_us")).unwrap().trim(), "500000");
+        assert_eq!(fs::read_to_string(su_dir.join("down_rate_limit_us")).unwrap().trim(), "50000");
         assert_eq!(fs::read_to_string(su_dir.join("rate_limit_us")).unwrap().trim(), "300");
+
+        // Exiting low_power_mode must NOT clobber an active userspace governor with performance
+        fs::write(pol0.join("scaling_governor"), "userspace\n").unwrap();
+        let resp_keep_us = handle_system_power_save_post(
+            &make_req("POST", "/api/system/power-save", r#"{"low_power_mode":false}"#),
+            Some(&root),
+            &board,
+            "req-ps-keep-userspace",
+        );
+        let body_keep_us = resp_str(&resp_keep_us);
+        assert_eq!(resp_keep_us.status, 200, "body: {body_keep_us}");
+        assert_eq!(fs::read_to_string(pol0.join("scaling_governor")).unwrap().trim(), "userspace");
+        assert!(body_keep_us.contains("\"warnings\":[]"), "body: {body_keep_us}");
+
+        // Unified panel skip_cpu_governor preserves live governor without spurious warnings
+        let resp_skip_on = handle_system_power_save_post(
+            &make_req(
+                "POST",
+                "/api/system/power-save",
+                r#"{"low_power_mode":true,"skip_cpu_governor":true}"#,
+            ),
+            Some(&root),
+            &board,
+            "req-ps-skip-on",
+        );
+        let body_skip_on = resp_str(&resp_skip_on);
+        assert_eq!(resp_skip_on.status, 200, "body: {body_skip_on}");
+        assert_eq!(fs::read_to_string(pol0.join("scaling_governor")).unwrap().trim(), "userspace");
+        assert!(body_skip_on.contains("\"warnings\":[]"), "body: {body_skip_on}");
 
         let _ = fs::remove_dir_all(&root);
     }

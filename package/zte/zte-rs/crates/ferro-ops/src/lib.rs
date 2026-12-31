@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: GPL-2.0-only
-//! FerroOS 6.0 host operations applets (`blockmount`, `dhcp-fp`, `cpufreq-apply`, `tx-watchdog`, `wifi-boot-gate`).
+//! FerroOS 6.0 host operations applets (`blockmount`, `boot-tune`, `dhcp-fp`, `cpufreq-apply`, `iface-limits`, `tx-watchdog`, `wifi-boot-gate`).
 
 pub mod blockmount;
+pub mod boot_tune;
 pub mod cpufreq;
 pub mod dhcp_fp;
+pub mod iface_limits;
 pub mod tx_watchdog;
 pub mod wifi_boot_gate;
 
@@ -14,8 +16,10 @@ fn usage() -> &'static str {
 \n\
 Subcommands:\n\
   blockmount [detect | --dev <DEVNAME> | --event <block|mount> --action <add|remove|change>] [--root <dir>]\n\
+  boot-tune [--sysfs-root <dir>]\n\
   dhcp-fp [--root <dir>]\n\
   cpufreq-apply [--root <dir>]\n\
+  iface-limits --dev <ifname> --action <act> [--root <dir>]\n\
   tx-watchdog --tx-dir <dir> --tx-id <id> --lock <lock> [--root <dir>] [--timeout-ms <ms>] [--deadline-mono-ms <ms>] [--hook-log <file>] | --run-hook uhttpd-https [--delay-ms <ms>]\n\
   wifi-boot-gate <watch|probe|release|is-holding|status> [--root <dir>] [--reason <tag>] [--poll-ms <ms>]\n"
 }
@@ -48,8 +52,10 @@ pub fn run_cli(args: &[String]) -> i32 {
             0
         }
         "blockmount" => blockmount::run_cli(&slice[1..]),
+        "boot-tune" => boot_tune::run_cli(&slice[1..]),
         "dhcp-fp" => dhcp_fp::run_cli(&slice[1..]),
         "cpufreq-apply" => cpufreq::run_cli(&slice[1..]),
+        "iface-limits" => iface_limits::run_cli(&slice[1..]),
         "tx-watchdog" => tx_watchdog::run_cli(&slice[1..]),
         "wifi-boot-gate" => wifi_boot_gate::run_cli(&slice[1..]),
         other => {
@@ -67,6 +73,8 @@ mod tests {
     fn cli_help_and_unknown_subcommand_codes() {
         assert_eq!(run_cli(&["ferro-ops".into(), "--help".into()]), 0);
         assert_eq!(run_cli(&["/usr/sbin/ferro-ops".into(), "help".into()]), 0);
+        assert_eq!(run_cli(&["ferro-ops".into(), "boot-tune".into(), "--help".into()]), 0);
+        assert_eq!(run_cli(&["ferro-ops".into(), "iface-limits".into(), "--help".into()]), 0);
         assert_eq!(run_cli(&["ferro-ops".into()]), 2);
         assert_eq!(run_cli(&["ferro-ops".into(), "bogus".into()]), 2);
     }

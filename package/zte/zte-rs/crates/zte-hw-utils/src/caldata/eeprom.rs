@@ -152,12 +152,12 @@ pub fn parse_tagh0201_wifi_macs(buf: &[u8]) -> (Option<[u8; 6]>, Option<[u8; 6]>
         let vlen = u16::from_le_bytes([buf[cur + 2], buf[cur + 3]]) as usize;
         let val = &buf[cur + 6..cur + 6 + vlen];
 
-        if is_valid_unicast_mac(val) {
+        if is_factory_mac(val) {
             let mac = val[..6].try_into().ok();
             match tag {
                 0x0101 => mac0 = mac,
                 0x0102 => mac1 = mac,
-                0x0104 if !eeprom_mac_is_placeholder(val) => alternate = mac,
+                0x0104 => alternate = mac,
                 _ => {}
             }
         }
@@ -167,27 +167,43 @@ pub fn parse_tagh0201_wifi_macs(buf: &[u8]) -> (Option<[u8; 6]>, Option<[u8; 6]>
     (mac0, mac1.or(alternate))
 }
 
-/// Apply factory Wi-Fi MAC overrides parsed from ZTE `paramtag` (`0x0101`/`0x0102`)
+/// Apply factory Wi-Fi MAC overrides parsed from ZTE `paramtag` (`0x0101`/`0x0102`/`0x0104`)
 /// into EEPROM Band 0 (`0x04`) and Band 1 (`0x0a`) slots, matching `11-mt76-caldata`.
 pub fn apply_paramtag_wifi_macs(cal_buf: &mut [u8], paramtag: &[u8]) -> Vec<String> {
+    apply_paramtag_wifi_macs_from(cal_buf, paramtag, "wlan:/paramtag", false)
+}
+
+/// Apply factory Wi-Fi MAC overrides parsed from `paramtag` (`0x0101`/`0x0102`/`0x0104`)
+/// attributed to `source`. When `only_invalid_slots` is true, slots that already hold
+/// a valid factory MAC are preserved.
+pub fn apply_paramtag_wifi_macs_from(
+    cal_buf: &mut [u8],
+    paramtag: &[u8],
+    source: &str,
+    only_invalid_slots: bool,
+) -> Vec<String> {
     let mut logs = Vec::new();
     if cal_buf.len() < MT_EE_MAC_ADDR2 + 6 {
         return logs;
     }
     let (mac0, mac1) = parse_tagh0201_wifi_macs(paramtag);
     if let Some(m0) = mac0 {
-        logs.push(format!(
-            "zte-wlan-caldata: patched Band0 MAC (0x04) from wlan:/paramtag -> {}",
-            fmt_mac(&m0)
-        ));
-        cal_buf[MT_EE_MAC_ADDR..MT_EE_MAC_ADDR + 6].copy_from_slice(&m0);
+        if !only_invalid_slots || !is_factory_mac(&cal_buf[MT_EE_MAC_ADDR..MT_EE_MAC_ADDR + 6]) {
+            logs.push(format!(
+                "zte-wlan-caldata: patched Band0 MAC (0x04) from {source} -> {}",
+                fmt_mac(&m0)
+            ));
+            cal_buf[MT_EE_MAC_ADDR..MT_EE_MAC_ADDR + 6].copy_from_slice(&m0);
+        }
     }
     if let Some(m1) = mac1 {
-        logs.push(format!(
-            "zte-wlan-caldata: patched Band1 MAC (0x0a) from wlan:/paramtag -> {}",
-            fmt_mac(&m1)
-        ));
-        cal_buf[MT_EE_MAC_ADDR2..MT_EE_MAC_ADDR2 + 6].copy_from_slice(&m1);
+        if !only_invalid_slots || !is_factory_mac(&cal_buf[MT_EE_MAC_ADDR2..MT_EE_MAC_ADDR2 + 6]) {
+            logs.push(format!(
+                "zte-wlan-caldata: patched Band1 MAC (0x0a) from {source} -> {}",
+                fmt_mac(&m1)
+            ));
+            cal_buf[MT_EE_MAC_ADDR2..MT_EE_MAC_ADDR2 + 6].copy_from_slice(&m1);
+        }
     }
     logs
 }
@@ -226,6 +242,21 @@ pub fn eeprom_mac_is_placeholder(mac: &[u8]) -> bool {
     }
     // MediaTek / Ralink SDK reference EEPROM OUI (e.g. 00:0c:43:26:60:00)
     mac[0] == 0x00 && mac[1] == 0x0c && mac[2] == 0x43
+}
+
+/// Returns true if `mac` is a valid non-placeholder factory unicast MAC
+/// (non-zero, non-multicast/non-broadcast, and not MediaTek SDK placeholder `00:0c:43`).
+#[inline]
+pub fn is_factory_mac(mac: &[u8]) -> bool {
+    !eeprom_mac_is_placeholder(mac)
+}
+
+/// Returns true if both EEPROM Band 0 (`0x04`) and Band 1 (`0x0a`) slots hold valid factory MACs.
+#[inline]
+pub fn eeprom_has_factory_macs(cal_buf: &[u8]) -> bool {
+    cal_buf.len() >= MT_EE_MAC_ADDR2 + 6
+        && is_factory_mac(&cal_buf[MT_EE_MAC_ADDR..MT_EE_MAC_ADDR + 6])
+        && is_factory_mac(&cal_buf[MT_EE_MAC_ADDR2..MT_EE_MAC_ADDR2 + 6])
 }
 
 /// Derive a locally-administered unicast MAC from `base_mac + add`.

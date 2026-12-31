@@ -1,0 +1,11 @@
+[package]
+name = "ferro-wifi-ctl"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "FerroOS pure-Rust Wi-Fi control plane: ubus wire protocol, hostapd control client, radio guard, sync-local-wifi, hotplug-mac, rfkill, telemetry, and W5 CSA"
+
+[dependencies]
+zte-sys = { path = "../zte-sys" }
+ferro-common = { path = "../ferro-common" }
+zwrt-netd = { path = "../zwrt-netd" }

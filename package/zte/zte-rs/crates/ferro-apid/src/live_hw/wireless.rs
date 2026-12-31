@@ -321,6 +321,31 @@ fn collect_home_wifi_macs_with_ifnames() -> BTreeMap<[u8; 6], (String, bool)> {
     macs
 }
 
+/// Returns `true` when the Wi-Fi 7 MLO JSON indicates a transient/recovering state
+/// (`pending`, active `dfs_cac`, or managed+configured MLO waiting for dual links to become active)
+/// where serving a cached 15s snapshot would hide live progress or recovery.
+pub fn wifi7_status_is_transient(raw: &str) -> bool {
+    match zte_ota::json::parse_json(raw) {
+        Ok(val) => {
+            let Some(mlo) = val.get("mlo") else {
+                return false;
+            };
+            let pending = mlo.get_bool("pending").unwrap_or(false);
+            let dfs_cac = mlo.get_bool("dfs_cac").unwrap_or(false);
+            let managed = mlo.get_bool("managed").unwrap_or(false);
+            let configured = mlo.get_bool("configured").unwrap_or(false);
+            let active = mlo.get_bool("active").unwrap_or(false);
+            pending || dfs_cac || (managed && configured && !active)
+        }
+        Err(_) => true,
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn wifi7_cache_generation() -> u64 {
+    CACHE_WIFI7_GEN.load(std::sync::atomic::Ordering::Acquire)
+}
+
 fn should_bypass_wifi7_cache(
     cached: Option<&str>,
     fetched_ms: u64,
@@ -333,13 +358,7 @@ fn should_bypass_wifi7_cache(
     if now_ms.saturating_sub(fetched_ms) >= ttl_ms {
         return true;
     }
-    match zte_ota::json::parse_json(raw) {
-        Ok(val) => val
-            .get("mlo")
-            .and_then(|m| m.get_bool("pending"))
-            .unwrap_or(false),
-        Err(_) => true,
-    }
+    wifi7_status_is_transient(raw)
 }
 
 fn apply_versioned_wifi7_cache_write(
@@ -368,7 +387,8 @@ fn apply_versioned_wifi7_cache_write(
 
 /// Zero-fork in-process `zte-wifi7 status` JSON (MLO capabilities/state/operation_id/ssid).
 /// Immediately bypasses the 15s cache whenever the previous snapshot reported `pending=true`,
-/// and guards writes with a monotonic generation so slow earlier queries cannot overwrite newer state.
+/// `dfs_cac=true`, or managed+configured MLO not yet `active=true`, and guards writes with a
+/// monotonic generation so slow earlier queries cannot overwrite newer state.
 pub fn fetch_wifi7_status_json(sysroot: Option<&Path>) -> Option<String> {
     if sysroot.is_some() {
         return None;
@@ -1756,15 +1776,81 @@ fn collect_kernel_stations() -> BTreeMap<String, WifiClientInfo> {
 type WifiClients = Arc<BTreeMap<String, WifiClientInfo>>;
 pub(super) static CACHE_WIFI_CLIENTS: OnceLock<Mutex<TtlCache<WifiClients>>> = OnceLock::new();
 
+fn ubus_hostapd_probe_with_wire<F>(
+    ubus_sock: &Path,
+    client_slot: &mut Option<ferro_wifi_ctl::ubus_wire::UbusClient>,
+    wire_failed: &mut bool,
+    args: &[&str],
+    timeout_ms: u64,
+    mut cli_fallback: F,
+) -> Option<String>
+where
+    F: FnMut(&[&str], u64) -> Option<String>,
+{
+    if !*wire_failed {
+        if client_slot.is_none() {
+            match ferro_wifi_ctl::ubus_wire::UbusClient::connect(ubus_sock) {
+                Ok(cli) => *client_slot = Some(cli),
+                Err(_) => *wire_failed = true,
+            }
+        }
+        if let Some(cli) = client_slot.as_mut() {
+            let dur = std::time::Duration::from_millis(timeout_ms.clamp(50, 5_000));
+            let _ = cli.set_timeout(Some(dur));
+            match args {
+                ["list", pat] => match cli.lookup(Some(pat)) {
+                    Ok(entries) => {
+                        let out = entries
+                            .into_iter()
+                            .map(|e| e.path)
+                            .filter(|p| !p.is_empty())
+                            .collect::<Vec<_>>()
+                            .join("\n");
+                        return Some(out);
+                    }
+                    Err(_) => {
+                        *client_slot = None;
+                        *wire_failed = true;
+                    }
+                },
+                ["-S", "call", obj, method] | ["call", obj, method] => {
+                    let empty = ferro_common::json::JsonValue::Object(Vec::new());
+                    match cli.call(obj, method, &empty) {
+                        Ok(val) => return Some(val.to_json_string()),
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
+                        Err(_) => {
+                            *client_slot = None;
+                            *wire_failed = true;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    cli_fallback(args, timeout_ms)
+}
+
 pub fn fetch_wifi_clients_map(sysroot: Option<&Path>) -> WifiClients {
     if sysroot.is_some() {
         return Arc::default();
     }
     cached_probe(&CACHE_WIFI_CLIENTS, 3_000, || {
         let mut map = collect_kernel_stations();
+        let mut wire_cli = None;
+        let mut wire_failed = false;
         enrich_station_bands(&mut map, |args, timeout| {
-            let (code, raw, _) = super::cache::run_cmd_capture_timeout("ubus", args, timeout).ok()?;
-            (code == 0).then_some(raw)
+            ubus_hostapd_probe_with_wire(
+                Path::new(ferro_wifi_ctl::ubus_wire::DEFAULT_UBUS_SOCK),
+                &mut wire_cli,
+                &mut wire_failed,
+                args,
+                timeout,
+                |a, t| {
+                    let (code, raw, _) = super::cache::run_cmd_capture_timeout("ubus", a, t).ok()?;
+                    (code == 0).then_some(raw)
+                },
+            )
         });
         Some(Arc::new(map))
     })
@@ -1974,12 +2060,24 @@ mod tests {
 
     #[test]
     fn wifi7_cache_bypass_and_generation_guard() {
-        // Bypass triggers immediately on pending=true, missing/invalid JSON, or TTL expiry
+        // Bypass triggers immediately on pending=true, dfs_cac=true, managed&&configured&&!active,
+        // missing/invalid JSON, or TTL expiry — while steady healthy active or unmanaged states stay cached.
         let pending_json = r#"{"ok":true,"mlo":{"pending":true,"operation_id":"op-1"}}"#;
+        let dfs_cac_json = r#"{"ok":true,"mlo":{"pending":false,"dfs_cac":true,"cac_time_left_seconds":42,"managed":true,"configured":true,"active":false}}"#;
+        let recovering_json = r#"{"ok":true,"mlo":{"pending":false,"dfs_cac":false,"managed":true,"configured":true,"active":false}}"#;
+        let healthy_active_json = r#"{"ok":true,"mlo":{"pending":false,"dfs_cac":false,"managed":true,"configured":true,"active":true,"links":2}}"#;
+        let disabled_mlo_json = r#"{"ok":true,"mlo":{"pending":false,"dfs_cac":false,"managed":true,"configured":false,"active":false}}"#;
+        let unmanaged_json = r#"{"ok":true,"mlo":{"pending":false,"dfs_cac":false,"managed":false,"configured":false,"active":false}}"#;
         let idle_json = r#"{"ok":true,"mlo":{"pending":false,"operation_id":"op-1"}}"#;
         let newer_json = r#"{"ok":true,"mlo":{"pending":false,"operation_id":"op-2"}}"#;
         assert!(should_bypass_wifi7_cache(Some(pending_json), 1000, 1100, 15_000));
+        assert!(should_bypass_wifi7_cache(Some(dfs_cac_json), 1000, 1100, 15_000));
+        assert!(should_bypass_wifi7_cache(Some(recovering_json), 1000, 1100, 15_000));
+        assert!(!should_bypass_wifi7_cache(Some(healthy_active_json), 1000, 1100, 15_000));
+        assert!(!should_bypass_wifi7_cache(Some(disabled_mlo_json), 1000, 1100, 15_000));
+        assert!(!should_bypass_wifi7_cache(Some(unmanaged_json), 1000, 1100, 15_000));
         assert!(!should_bypass_wifi7_cache(Some(idle_json), 1000, 1100, 15_000));
+        assert!(should_bypass_wifi7_cache(Some(healthy_active_json), 1000, 16_000, 15_000));
         assert!(should_bypass_wifi7_cache(Some(idle_json), 1000, 16_000, 15_000));
         assert!(should_bypass_wifi7_cache(None, 0, 100, 15_000));
         assert!(should_bypass_wifi7_cache(Some("{broken"), 1000, 1100, 15_000));
@@ -2372,5 +2470,107 @@ Station aa:bb:cc:dd:ee:02 (on phy0-ap0)
         assert_eq!(legacy[0].avg_ack_signal_dbm, Some(-60));
         assert_eq!(legacy[0].tx_packets, Some(120));
         assert_eq!(legacy[0].tx_retries, Some(3));
+    }
+
+    #[test]
+    fn enrich_station_bands_uses_in_process_ubus_wire_without_cli_forks() {
+        use std::os::unix::net::UnixListener;
+        use std::thread;
+
+        let sock = std::env::temp_dir().join(format!(
+            "ferro-wl-ubus-wire-{}.sock",
+            std::process::id()
+        ));
+        let _ = fs::remove_file(&sock);
+        let listener = UnixListener::bind(&sock).expect("bind mock ubusd");
+        let srv = thread::spawn(move || {
+            use ferro_wifi_ctl::ubus_wire::*;
+            let (mut conn, _) = listener.accept().unwrap();
+            UbusFrame::new(UBUS_MSG_HELLO, 0, 0x0010_0002, Vec::new())
+                .write_to(&mut conn)
+                .unwrap();
+            while let Ok(frame) = UbusFrame::read_from(&mut conn) {
+                match frame.hdr.msg_type {
+                    UBUS_MSG_LOOKUP => {
+                        let pat = frame
+                            .find_attr(UBUS_ATTR_OBJPATH)
+                            .and_then(|a| a.as_str())
+                            .unwrap_or("");
+                        if pat == "hostapd.*" || pat == "hostapd.phy0.1-ap0" {
+                            let mut d = BlobBuf::new();
+                            d.put_str(UBUS_ATTR_OBJPATH, "hostapd.phy0.1-ap0");
+                            d.put_u32(UBUS_ATTR_OBJID, 0x9901);
+                            d.put_u32(UBUS_ATTR_OBJTYPE, 0x9902);
+                            UbusFrame::new(UBUS_MSG_DATA, frame.hdr.seq, 0, d.into_bytes())
+                                .write_to(&mut conn)
+                                .unwrap();
+                        }
+                        let mut s = BlobBuf::new();
+                        s.put_u32(UBUS_ATTR_STATUS, UBUS_STATUS_OK);
+                        UbusFrame::new(UBUS_MSG_STATUS, frame.hdr.seq, 0, s.into_bytes())
+                            .write_to(&mut conn)
+                            .unwrap();
+                    }
+                    UBUS_MSG_INVOKE => {
+                        let clients = ferro_common::json::JsonValue::Object(vec![(
+                            "aa:bb:cc:dd:ee:10".into(),
+                            ferro_common::json::JsonValue::Object(vec![
+                                ("assoc".into(), ferro_common::json::JsonValue::Bool(true)),
+                                ("he".into(), ferro_common::json::JsonValue::Bool(true)),
+                            ]),
+                        )]);
+                        let resp = ferro_common::json::JsonValue::Object(vec![
+                            ("freq".into(), ferro_common::json::JsonValue::Int(5180)),
+                            ("clients".into(), clients),
+                        ]);
+                        let mut d = BlobBuf::new();
+                        d.put_u32(UBUS_ATTR_OBJID, 0x9901);
+                        d.put_raw(UBUS_ATTR_DATA, &encode_blobmsg_from_json(&resp));
+                        UbusFrame::new(UBUS_MSG_DATA, frame.hdr.seq, 0, d.into_bytes())
+                            .write_to(&mut conn)
+                            .unwrap();
+                        let mut s = BlobBuf::new();
+                        s.put_u32(UBUS_ATTR_STATUS, UBUS_STATUS_OK);
+                        UbusFrame::new(UBUS_MSG_STATUS, frame.hdr.seq, 0, s.into_bytes())
+                            .write_to(&mut conn)
+                            .unwrap();
+                    }
+                    _ => break,
+                }
+            }
+        });
+
+        let mut map = BTreeMap::from([(
+            "aa:bb:cc:dd:ee:10".to_string(),
+            WifiClientInfo {
+                associated: true,
+                is_wireless: true,
+                ifname: "phy0.1-ap0".into(),
+                ..Default::default()
+            },
+        )]);
+        let mut wire_cli = None;
+        let mut wire_failed = false;
+        let mut cli_hits = 0usize;
+        enrich_station_bands(&mut map, |args, timeout| {
+            ubus_hostapd_probe_with_wire(
+                &sock,
+                &mut wire_cli,
+                &mut wire_failed,
+                args,
+                timeout,
+                |_, _| {
+                    cli_hits += 1;
+                    None
+                },
+            )
+        });
+        drop(wire_cli);
+        srv.join().unwrap();
+        let _ = fs::remove_file(&sock);
+
+        assert_eq!(cli_hits, 0, "in-process ubus_wire must not invoke ubus CLI");
+        assert_eq!(map["aa:bb:cc:dd:ee:10"].bands, vec!["5G"]);
+        assert_eq!(map["aa:bb:cc:dd:ee:10"].wifi_standard, "Wi-Fi 6");
     }
 }

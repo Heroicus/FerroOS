@@ -1245,11 +1245,13 @@ pub(super) fn load_fttr_onu_info(sysroot: Option<&Path>) -> Vec<FttrOnuInfo> {
             .map(|raw| parse_fttr_onu_info_json(&raw))
             .unwrap_or_default();
     }
-    if !Path::new(UBUS_SOCK_PATH).exists() {
+    if !Path::new(crate::backend::FERRO_FTTR_SOCK_PATH).exists()
+        && !Path::new(UBUS_SOCK_PATH).exists()
+    {
         return Vec::new();
     }
-    match crate::live_hw::run_cmd_capture_timeout("ubus", &["call", "zte.fttr", "status"], 800) {
-        Ok((0, stdout, _)) if !stdout.trim().is_empty() => parse_fttr_onu_info_json(&stdout),
+    match crate::backend::call_fttr_rpc("status", None, 800) {
+        Ok(stdout) if !stdout.trim().is_empty() => parse_fttr_onu_info_json(&stdout),
         _ => Vec::new(),
     }
 }

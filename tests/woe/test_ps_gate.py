@@ -10,10 +10,12 @@ import tempfile
 import unittest
 
 if __package__:
-    from .test_backend import HERE, body, build_sources
+    from .mt76_source import LINUX_ERRNO_SHIM, kcore_link_args
+    from .test_backend import HERE, PATCHES, body, build_sources
     from .test_dual_readback import sources
 else:
-    from test_backend import HERE, body, build_sources
+    from mt76_source import LINUX_ERRNO_SHIM, kcore_link_args
+    from test_backend import HERE, PATCHES, body, build_sources
     from test_dual_readback import sources
 
 
@@ -23,6 +25,8 @@ PREFIX = r'''
 #include <stdint.h>
 #include <string.h>
 #include <errno.h>
+#include "ferro_npu_kcore.h"
+''' + LINUX_ERRNO_SHIM + r'''
 typedef uint8_t u8;
 typedef uint16_t u16;
 typedef uint32_t u32;
@@ -194,7 +198,8 @@ static void init_ps(bool start_ps)
         eth->wifi_stas[i].sta_slot=ZX279133_WIFI_MAX_STA_SLOTS;
     individual_port=1;
     eth->woe_ops=&zx279133_mtk_woe_ops;
-    eth->hardware_prepared=eth->wifi_woe_hw_active=eth->wifi_woe_ppu_armed=true;
+    eth->hardware_prepared=eth->qmg_prepared=eth->woe_sch_prepared=true;
+    eth->wifi_woe_hw_active=eth->wifi_woe_ppu_armed=true;
     eth->ppu_wifi_d17_loaded=true;
     ap=(struct net_device){.ifindex=8,.running=true,.carrier=true,.bridge=true,
                            .flags=BR_HAIRPIN_MODE|BR_MULTICAST_TO_UNICAST,
@@ -414,13 +419,43 @@ int main(void)
 '''
 
 
+def _build_tcf_queue_h(work: Path) -> str:
+    import re
+    import shutil
+    src_h = HERE.parents[1] / 'target/linux/zte/files/drivers/net/ethernet/zte/zx279133-tcf-queue.h'
+    shutil.copy(src_h, work / 'zx279133-tcf-queue.h')
+    for path in sorted(PATCHES.glob('*.patch')):
+        for block in re.split(r'(?m)(?=^--- (?:a/|/dev/null))', path.read_text(errors='replace')):
+            if not re.search(r'^\+\+\+ b/drivers/net/ethernet/zte/zx279133-tcf-queue\.h$', block, re.M):
+                continue
+            res = subprocess.run(['patch', '-p5', '-f', '-F', '0'], cwd=work,
+                                 input=block, text=True, capture_output=True)
+            if res.returncode:
+                raise AssertionError(f'{path.name}: {res.stdout} {res.stderr}')
+    return (work / 'zx279133-tcf-queue.h').read_text()
+
+
 def make_src(work):
     build_sources(work)
+    tcfq = _build_tcf_queue_h(work)
     wifi = (work / 'zx279133-wifi.c').read_text()
     hdr = (work / 'zx279133-wifi.h').read_text()
     woe = (work / 'zx279133-woe.c').read_text()
     # Reuse the existing lock stubs but run the real driver table helpers.
     stub = (HERE / 'hardware.h').read_text().split('static int zx279133_np_wltbl_bssid_write_locked(')[0]
+    stub = stub.replace(
+        'unsigned long dn_drop_packets, dn_xmit_packets, dn_xmit_bytes;',
+        'unsigned long dn_drop_packets, dn_xmit_packets, dn_xmit_bytes, punt_enqueued, punt_completed;',
+        1,
+    )
+    stub = stub.replace(
+        'struct { bool enabled, initializing, reap_pending; } tcf;',
+        'struct zx133_tcf_book tcf;\n\tint tcf_lock;\n\tbool qmg_prepared, woe_sch_prepared;',
+        1,
+    )
+    stub = stub.replace('static int *lock_stack[3];', 'static int *lock_stack[4];', 1)
+    stub = stub.replace('locked < 3', 'locked < 4', 1)
+    stub += '\n#define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))\n#define lockdep_is_held(p) (locked > 0)\n'
     tables = sources(work / 'registers')
     tables = '\n'.join(line for line in tables.splitlines()
                        if not line.startswith(('#define ZX279133_WIFI_VPORT_', '#define ZX279133_WIFI_DYN_')))
@@ -437,8 +472,13 @@ def make_src(work):
     parts = [PREFIX, body(hdr, 'struct zx279133_wifi_sta_entry {', '};'),
              body(hdr, 'struct zx279133_wifi_ta_alias {', '};') if 'struct zx279133_wifi_ta_alias {' in hdr else '',
              body(hdr, 'struct zx279133_wifi_ba_entry {', '};'),
-             body(hdr, 'struct zx279133_mld_retire {', '};'), stub, FIXTURE,
-             tables, body(woe, 'bool zte_woe_any_enabled('),
+             body(hdr, 'struct zx279133_mld_retire {', '};'),
+             body(tcfq, 'struct zx133_tcf_owner {', '};'),
+             body(tcfq, 'struct zx133_tcf_book {', '};'),
+             stub, FIXTURE,
+             tables,
+             body(tcfq, 'static inline bool\nzx133_tcf_matches('),
+             body(woe, 'bool zte_woe_any_enabled('),
              hdr_fwds, idm_fwds,
              body(wifi, 'void zx279133_wifi_idm_egress_xmit('),
              body(wifi, 'static inline u32\nzx279133_wifi_slot_policy_flags('),
@@ -452,19 +492,41 @@ def make_src(work):
              body(wifi, 'static void zx279133_wifi_ta_alias_invalidate_sta_locked(')
              if 'static void zx279133_wifi_ta_alias_invalidate_sta_locked(' in wifi else '',
              body(wifi[wifi.index('/* Shared by AP link removal'):], 'static void zx279133_mld5_retire('),
-             body(wifi, 'int zte_wifi_mld_add_ps('),
-             body(wifi, 'int zte_wifi_mld_add('),
-             body(wifi, 'static int zx279133_mld5_program('),
-             body(wifi, 'void zx279133_mld5_drain_complete('),
-             body(wifi, 'static bool zx279133_mld_ps_owned('),
-             body(wifi, 'int zte_wifi_mld_generation('),
              """static int paced;
 static int zx279133_tcf_doze_locked(struct zx279133_eth *e,
                  const struct zx279133_wifi_sta_entry *s,bool doze) {
     assert(e == eth && !spinning && locked && s->vport>=17);
     paced=doze;
+    if (s->sta_slot < ARRAY_SIZE(e->tcf.owner)) {
+        struct zx133_tcf_owner *o = &e->tcf.owner[s->sta_slot];
+        if (doze) {
+            e->tcf.enabled = true;
+            o->qid = 65; o->wcid = s->wcid; o->port = s->vport;
+            o->band = s->band_idx; o->bss = s->bss_idx; o->mld5 = s->mld5;
+            ether_addr_copy(o->mac, s->mac);
+            o->doze = true; o->saved_fill = 965; o->saved_cap = 200065;
+            o->doze_fill = 10; o->doze_cap = 4096;
+        } else {
+            o->doze = false;
+            e->tcf.enabled = false;
+        }
+    }
     return 0;
+}
+static int test_ferro_npu_vport_slot_admit_mask(u32 res, u32 pin, u32 drain,
+    u32 quar, u32 used, u8 a2g, u8 band, u8 *out) {
+    return ferro_npu_vport_slot_admit_mask(res, pin, drain, quar,
+        used | (~0U << ZX279133_WIFI_DYN_VPORT_COUNT), a2g, band, out);
 }""",
+             body(wifi, 'int zte_wifi_mld_add_ps(').replace(
+                 'ferro_npu_vport_slot_admit_mask(',
+                 'test_ferro_npu_vport_slot_admit_mask(',
+             ),
+             body(wifi, 'int zte_wifi_mld_add('),
+             body(wifi, 'static int zx279133_mld5_program('),
+             body(wifi, 'void zx279133_mld5_drain_complete('),
+             body(wifi, 'static bool zx279133_mld_ps_owned('),
+             body(wifi, 'int zte_wifi_mld_generation('),
              body(wifi, 'static int zx279133_mld_ps_set('),
              body(wifi, 'int zte_wifi_mld_tcf_doze_gen('),
              body(wifi, 'int zte_wifi_mld_ps_set_gen('),
@@ -482,8 +544,10 @@ class PsGateTest(unittest.TestCase):
             src = work / 'gate.c'
             src.write_text(make_src(work))
             exe = work / 'gate'
+            cflags, ldflags = kcore_link_args('ferro-npu-kcore')
             subprocess.run(['cc', '-std=c11', '-Wall', '-Wextra', '-Werror',
-                            '-Wno-unused-function', '-Wno-unused-variable', src,
+                            '-Wno-unused-function', '-Wno-unused-variable',
+                            *cflags, src, *ldflags,
                             '-o', exe], check=True, cwd=work)
             subprocess.run([exe], check=True, cwd=work)
 
@@ -531,7 +595,7 @@ struct zte_woe_port_ctx {
     int tx_lock;
     u32 cpu_ring_depth;
     u32 cpu_dmad_wr, cpu_dmad_rd;
-    u64 cpu_dmad_submitted, cpu_dmad_consumed;
+    u64 cpu_dmad_submitted, cpu_dmad_kicked, cpu_dmad_consumed;
 };
 struct zte_woe_dev {
     bool is_132;
@@ -556,6 +620,7 @@ int main(void) {
     dev_inst.ports[1].cpu_ring_depth = ZTE_WOE_CPU_RING_DEPTH;
     /* Advance across ring wraparound (depth=8): 0 -> 5 -> 2 (delta 5 + 5 = 10) */
     dev_inst.ports[1].cpu_dmad_submitted = 12;
+    dev_inst.ports[1].cpu_dmad_kicked = 12;
     fake_rd_reg[1] = 5;
     assert(zte_woe_cpu_dmad_epoch(1, &sub, &cons) == 0 && sub == 12 && cons == 5);
     /* Re-reading same RD does not double-count */
@@ -573,6 +638,7 @@ int main(void) {
     dev_inst.ports[0].initialized = true;
     dev_inst.ports[0].cpu_ring_depth = 2048U;
     dev_inst.ports[0].cpu_dmad_submitted = 2248;
+    dev_inst.ports[0].cpu_dmad_kicked = 2248;
     fake_rd_reg[0] = 1500;
     assert(zte_woe_cpu_dmad_epoch(0, &sub, &cons) == 0 && sub == 2248 && cons == 1500);
     fake_rd_reg[0] = 200;

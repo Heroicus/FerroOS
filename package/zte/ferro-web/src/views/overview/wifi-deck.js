@@ -16,10 +16,53 @@ import {
 } from './helpers.js';
 import { openHealthAuditModal } from './health-audit.js';
 
+function isMloSsid(item) {
+  if (!item || typeof item !== 'object') return false;
+  const role = String(item.role || '').trim().toLowerCase();
+  return Boolean(
+    item.mlo
+    || item.mld
+    || String(item.device || '').includes(',')
+    || role === 'mlo'
+    || role === 'third_party_mlo'
+  );
+}
+
+function isManagedMloSsid(item) {
+  if (!item || typeof item !== 'object') return false;
+  const role = String(item.role || '').trim().toLowerCase();
+  const ref = String(item.uci_section || item.section || item.name || '').trim().toLowerCase();
+  return item.managed === true || role === 'mlo' || ref === 'zte_wifi7_mlo';
+}
+
+export function mergeWirelessRadiosAndSsids(radiosRes, ssidsRes) {
+  const base = radiosRes && typeof radiosRes === 'object' ? { ...radiosRes } : {};
+  const sObj = ssidsRes && typeof ssidsRes === 'object' ? ssidsRes : null;
+  const ssids = Array.isArray(sObj?.ssids)
+    ? sObj.ssids
+    : Array.isArray(base.ssids)
+      ? base.ssids
+      : [];
+  const mloIfaces = Array.isArray(sObj?.mlo_ifaces)
+    ? sObj.mlo_ifaces
+    : (sObj ? ssids.filter(isMloSsid) : (Array.isArray(base.mlo_ifaces) && base.mlo_ifaces.length ? base.mlo_ifaces : ssids.filter(isMloSsid)));
+  base.ssids = ssids;
+  base.mlo_ifaces = mloIfaces;
+  if (!base.wifi7_live && sObj?.wifi7_live) base.wifi7_live = sObj.wifi7_live;
+  return base;
+}
+
 function openWifiQrModal(ctx, wifiSnap) {
   const candidates = Array.isArray(wifiSnap?.qrOptions) && wifiSnap.qrOptions.length
     ? wifiSnap.qrOptions
-    : [{ ssid: wifiSnap?.ssid || '', encryption: wifiSnap?.encryption || 'sae-mixed', hasKey: true, key: '', label: wifiSnap?.ssid || '主 Wi-Fi' }];
+    : [{
+      ssid: wifiSnap?.ssid || '',
+      encryption: wifiSnap?.encryption || 'sae-mixed',
+      hasKey: wifiSnap?.hasKey !== false,
+      key: '',
+      hidden: Boolean(wifiSnap?.hidden),
+      label: wifiSnap?.ssid || '主 Wi-Fi',
+    }];
   let pickedIdx = 0;
   const sel = candidates.length > 1
     ? renderSelect(candidates.map((it, i) => [String(i), `${it.label} (${it.ssid})`]), '0')
@@ -57,7 +100,7 @@ function openWifiQrModal(ctx, wifiSnap) {
       return;
     }
     qrHost.appendChild(el('div', 'ov-qr-frame', svg));
-    qrHost.appendChild(el('div', 't-caption t-muted', `手机相机扫码即可直连「${cur.ssid}」· ${ENC_LABELS[enc] || enc}`));
+    qrHost.appendChild(el('div', 't-caption t-muted', `手机相机扫码即可直连「${cur.ssid}」· ${ENC_LABELS[enc] || enc}${cur.hidden ? ' · 隐藏网络' : ''}`));
   };
 
   if (sel) {
@@ -84,10 +127,12 @@ function openWifiQrModal(ctx, wifiSnap) {
 
 export function createWifiOverviewCtrl(ctx) {
   const bdg = renderBadge('muted', '采集中');
-  let latestSnap = { ssid: '', encryption: 'sae-mixed', qrOptions: [] };
+  let latestSnap = { ssid: '', encryption: 'sae-mixed', hidden: false, qrOptions: [] };
   const qrBtn = btn('btn btn-sm btn-primary', 'Wi-Fi 扫码连网', () => openWifiQrModal(ctx, latestSnap));
   const ssidEl = el('strong', 'ov-wifi-ssid', '--');
   const encEl = el('span', 'badge badge-muted', '无线加密');
+  const hiddenEl = el('span', 'badge badge-muted', '隐藏网络');
+  vis(hiddenEl, false);
   const steerBtn = btn('badge badge-muted', '5G 优先引导：待确认', () => ctx.store.navigate('wireless/roaming'), { title: '前往无缝漫游配置 5G 优先引导' });
 
   const mkBandRow = (label) => {
@@ -105,7 +150,7 @@ export function createWifiOverviewCtrl(ctx) {
   const b5Row = mkBandRow('5 GHz 高速频段');
   const b24Row = mkBandRow('2.4 GHz 广覆盖频段');
   const wifiHero = el('div', 'ov-wifi-hero',
-    el('div', 'ov-wifi-ssid-wrap', ssidEl, el('div', 'ov-wifi-sub', encEl, steerBtn)),
+    el('div', 'ov-wifi-ssid-wrap', ssidEl, el('div', 'ov-wifi-sub', encEl, hiddenEl, steerBtn)),
     qrBtn);
   const body = el('div', 'stack', wifiHero, el('div', 'ov-wifi-bands', b5Row.el, b24Row.el));
   const card = renderCard(
@@ -124,35 +169,78 @@ export function createWifiOverviewCtrl(ctx) {
 
     const radios = Array.isArray(radiosData?.radios) ? radiosData.radios : [];
     const ssids = Array.isArray(radiosData?.ssids) ? radiosData.ssids : [];
-    const mloIfs = Array.isArray(radiosData?.mlo_ifaces) ? radiosData.mlo_ifaces : [];
+    const mloIfs = Array.isArray(radiosData?.mlo_ifaces) && radiosData.mlo_ifaces.length
+      ? radiosData.mlo_ifaces
+      : ssids.filter(isMloSsid);
     const liveBands = Array.isArray(ov?.npu_live?.wifi?.bands) ? ov.npu_live.wifi.bands : [];
     let lb24 = null, lb5 = null;
     liveBands.forEach((b, i) => { if (bandLabel(b, i) === '2.4G') lb24 = b; else lb5 = b; });
 
     const r5 = radios.find((r) => /5/.test(String(r?.band || '')) || r?.name === 'radio1') || null;
     const r24 = radios.find((r) => /2/.test(String(r?.band || '')) || r?.name === 'radio0') || null;
-    const pickSsid = (pred) => ssids.find((s) => !s?.disabled && s?.is_primary && pred(s))
-      || ssids.find((s) => !s?.disabled && pred(s)) || ssids.find(pred) || null;
-    const pMlo = mloIfs.find((s) => !s?.disabled) || mloIfs[0] || null;
-    const p5 = pickSsid((s) => /5/.test(String(s?.band || '')) || (r5 && s?.device === r5.name));
-    const p24 = pickSsid((s) => /2/.test(String(s?.band || '')) || (r24 && s?.device === r24.name));
-    const primary = (wf.wifi7.active && pMlo) ? pMlo : (p5 || pMlo || p24 || null);
+    const isApSsid = (s) => s && (!s.mode || String(s.mode).toLowerCase() === 'ap');
+    const isNonPrimaryRole = (s) => ['guest', 'iot', 'extra', 'backhaul'].includes(String(s?.role || '').toLowerCase()) || Boolean(s?.isolate);
+    const isBand5 = (s) => isApSsid(s) && !isMloSsid(s) && (
+      /5/.test(String(s?.band || ''))
+      || (r5 ? s?.device === r5.name : s?.device === 'radio1')
+      || String(s?.device || '').toLowerCase().includes('5g')
+    );
+    const isBand24 = (s) => isApSsid(s) && !isMloSsid(s) && (
+      /2/.test(String(s?.band || ''))
+      || (r24 ? s?.device === r24.name : s?.device === 'radio0')
+      || String(s?.device || '').toLowerCase().includes('2g')
+    );
+    const pickSsid = (pred) => ssids.find((s) => !s?.disabled && (s?.is_primary || String(s?.role || '').toLowerCase() === 'primary') && pred(s))
+      || ssids.find((s) => !s?.disabled && !isNonPrimaryRole(s) && pred(s))
+      || ssids.find((s) => (s?.is_primary || String(s?.role || '').toLowerCase() === 'primary') && pred(s))
+      || ssids.find((s) => !isNonPrimaryRole(s) && pred(s))
+      || null;
+    const pMlo = mloIfs.find((s) => !s?.disabled && isManagedMloSsid(s))
+      || mloIfs.find((s) => !s?.disabled)
+      || mloIfs.find(isManagedMloSsid)
+      || mloIfs[0]
+      || null;
+    const p5 = pickSsid(isBand5);
+    const p24 = pickSsid(isBand24);
+    const mloActive = Boolean((wf.wifi7.active || radiosData?.wifi7_live?.mlo?.active) && pMlo && !pMlo.disabled);
+    const fallbackEnabledAp = ssids.find((s) => !s?.disabled && isApSsid(s) && String(s?.role || '').toLowerCase() !== 'backhaul') || null;
+    const primary = mloActive
+      ? pMlo
+      : ((p5 && !p5.disabled) ? p5 : (pMlo && !pMlo.disabled) ? pMlo : (p24 && !p24.disabled) ? p24 : (fallbackEnabledAp || p5 || pMlo || p24 || null));
     const mainSsid = String(primary?.ssid || wf.wifi7.ssid || p24?.ssid || '').trim();
     const enc = String(primary?.encryption || p5?.encryption || p24?.encryption || 'sae-mixed').toLowerCase();
+    const isHidden = Boolean(primary?.hidden);
 
     const qrOpts = [];
     const addQr = (label, item) => {
-      if (!item?.ssid || qrOpts.some((x) => x.ssid === item.ssid)) return;
-      qrOpts.push({ label, ssid: item.ssid, encryption: item.encryption || 'sae-mixed', hasKey: item.has_key !== false, key: item.key || '', hidden: Boolean(item.hidden) });
+      const ssid = String(item?.ssid || '').trim();
+      if (!ssid || qrOpts.some((x) => x.ssid === ssid)) return;
+      qrOpts.push({
+        label,
+        ssid,
+        encryption: String(item.encryption || 'sae-mixed').toLowerCase(),
+        hasKey: item.has_key !== false,
+        key: item.key || '',
+        hidden: Boolean(item.hidden),
+      });
     };
-    if (pMlo) addQr('MLO 双频合一', pMlo);
-    if (p5) addQr('5 GHz 主网络', p5);
-    if (p24) addQr('2.4 GHz 主网络', p24);
-    if (!qrOpts.length && mainSsid) qrOpts.push({ label: '主 Wi-Fi', ssid: mainSsid, encryption: enc, hasKey: true, key: '', hidden: false });
-    latestSnap = { ssid: mainSsid, encryption: enc, qrOptions: qrOpts };
+    if (pMlo && !pMlo.disabled) addQr('MLO 双频合一', pMlo);
+    if (p5 && !p5.disabled) addQr('5 GHz 主网络', p5);
+    if (p24 && !p24.disabled) addQr('2.4 GHz 主网络', p24);
+    for (const s of ssids) {
+      if (!s || s.disabled || !isApSsid(s) || isMloSsid(s)) continue;
+      const role = String(s.role || '').toLowerCase();
+      if (role === 'backhaul') continue;
+      const lbl = role === 'guest' ? '访客网络' : role === 'iot' ? '智能家居网络' : isBand5(s) ? '5 GHz 独立网络' : '2.4 GHz 独立网络';
+      addQr(lbl, s);
+    }
+    if (!qrOpts.length && primary) addQr(primary === pMlo ? 'MLO 双频合一' : primary === p5 ? '5 GHz 主网络' : '2.4 GHz 主网络', primary);
+    if (!qrOpts.length && mainSsid) qrOpts.push({ label: '主 Wi-Fi', ssid: mainSsid, encryption: enc, hasKey: primary?.has_key !== false, key: '', hidden: isHidden });
+    latestSnap = { ssid: mainSsid, encryption: enc, hidden: isHidden, hasKey: primary?.has_key !== false, qrOptions: qrOpts };
 
     txt(ssidEl, mainSsid || '主网络未配置');
     setBadge(encEl, enc === 'none' ? 'warn' : 'info', ENC_LABELS[enc] || enc.toUpperCase());
+    vis(hiddenEl, isHidden);
 
     const mldSteerRaw = smartData?.load_balance?.mld_band_steering ?? smartData?.mld_band_steering;
     if (typeof mldSteerRaw === 'boolean') {

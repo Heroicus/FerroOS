@@ -57,15 +57,18 @@ export function renderUnifiedPowerPanel(ctx, { general = {}, genErr = '', powerD
       let powerSaved = false;
       let savedWarnings = [];
       try {
+        const willSetCpufreq = !genErr && cpufreqSupported;
         if (hasPower) {
-          const pRes = await ctx.api.post('/api/system/power-save', net.getPayload(cpu.isEco()), WRITE_TIMEOUT);
+          const pPayload = net.getPayload(cpu.isEco());
+          if (willSetCpufreq) pPayload.skip_cpu_governor = true;
+          const pRes = await ctx.api.post('/api/system/power-save', pPayload, WRITE_TIMEOUT);
           powerSaved = true;
           if (pRes && typeof pRes === 'object') {
             if (pRes.config || pRes.live) curPower = { ...curPower, ...pRes };
             savedWarnings = Array.isArray(pRes.warnings) ? pRes.warnings : [];
           }
         }
-        if (!genErr && cpufreqSupported) {
+        if (willSetCpufreq) {
           const payload = cpu.getPayload();
           const gRes = await ctx.api.post('/api/system/general', payload, WRITE_TIMEOUT);
           if (gRes?.cpufreq) cpu.patchLive(gRes);

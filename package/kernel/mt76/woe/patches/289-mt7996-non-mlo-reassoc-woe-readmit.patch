@@ -1,0 +1,63 @@
+From: FerroOS <dev@ferroos.local>
+Subject: [PATCH] wifi: mt76: mt7996: re-admit non-MLO STA to WOE after in-place reassoc
+
+When a non-MLO STA performs in-place SAE re-association on an AP VIF,
+mac80211 can transition STA_ASSOC -> STA_AUTHORIZED before hostapd
+installs PTK0 via SET_KEY. In that window mt7996_sta_state() sees
+!msta->deflink.woe_ptk_ready, mt7996_zte_woe_sta_update() rejects
+admission, and msta->woe_rekey_allowed remains false. When SET_KEY(PTK0)
+runs milliseconds later, mt7996_set_key() skips queueing woe_rekey_work
+and the STA remains permanently stuck at woe_vport=0 (100% CPU host
+forwarding).
+
+Fix this in two places in mt7996/main.c:
+1. In mt7996_sta_state() on MT76_STA_EVENT_AUTHORIZE for non-MLO AP STAs
+   when WOE is active, if !msta->deflink.woe_vport &&
+   !msta->deflink.woe_ptk_ready, reset woe_rearm_tried, clear any stale
+   woe_auth_bssid via eth_zero_addr(), record woe_link_gen, and arm
+   msta->woe_rekey_allowed = true so the imminent SET_KEY(PTK0) queues
+   woe_rekey_work. (STAs where PTK0 was already installed before
+   AUTHORIZE but admission was denied keep woe_rekey_allowed = false.)
+2. In mt7996_woe_rekey_iter() for non-MLO STAs, once deferred
+   mt7996_zte_woe_sta_update() succeeds and assigns woe_vport, populate
+   woe_auth_bss and woe_auth_bssid if not already set, matching
+   mt7996_sta_state().
+
+---
+--- a/mt7996/main.c
++++ b/mt7996/main.c
+@@ -1316,6 +1316,21 @@
+ 
+ 	/* Re-run all opt-in, link, station and NPU ownership checks. */
+ 	mt7996_zte_woe_sta_update(dev, vif, sta, true);
++	if (msta->deflink.woe_vport &&
++	    !is_valid_ether_addr(msta->woe_auth_bssid)) {
++		u8 band = msta->deflink.wcid.phy_idx;
++
++		if (band < ARRAY_SIZE(mvif->woe_setup_bssid)) {
++			if (is_valid_ether_addr(mvif->woe_setup_bssid[band])) {
++				msta->woe_auth_bss = mvif->woe_setup_bss[band];
++				ether_addr_copy(msta->woe_auth_bssid,
++						mvif->woe_setup_bssid[band]);
++			} else if (!ieee80211_vif_is_mld(vif)) {
++				msta->woe_auth_bss = mvif->deflink.mt76.idx;
++				ether_addr_copy(msta->woe_auth_bssid, vif->addr);
++			}
++		}
++	}
+ 	msta->woe_rekey_allowed = !!msta->deflink.woe_vport;
+ }
+ 
+@@ -3809,6 +3824,12 @@
+ 				msta->woe_auth_bss = msta->vif->deflink.mt76.idx;
+ 				ether_addr_copy(msta->woe_auth_bssid, vif->addr);
+ 			}
++			msta->woe_link_gen = msta->vif->woe_link_gen;
++			msta->woe_rekey_allowed = true;
++		} else if (!msta->deflink.woe_vport &&
++			   !msta->deflink.woe_ptk_ready) {
++			msta->woe_rearm_tried = false;
++			eth_zero_addr(msta->woe_auth_bssid);
+ 			msta->woe_link_gen = msta->vif->woe_link_gen;
+ 			msta->woe_rekey_allowed = true;
+ 		}

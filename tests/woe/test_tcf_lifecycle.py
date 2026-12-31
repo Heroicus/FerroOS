@@ -8,12 +8,15 @@ import subprocess
 import tempfile
 import unittest
 if __package__:
+    from .mt76_source import kcore_link_args
     from .test_backend import PATCHES, body, build_sources
 else:
+    from mt76_source import kcore_link_args
     from test_backend import PATCHES, body, build_sources
 HERE=Path(__file__).absolute().parent
 H=HERE.parents[1]/'target/linux/zte/files/drivers/net/ethernet/zte'
 SHIM=r'''
+#include "ferro_npu_kcore.h"
 #define lockdep_assert_held(x) do {assert(*(x));} while(0)
 #define mutex_lock(x) do {assert(!*(x));*(x)=true;}while(0)
 #define mutex_unlock(x) do {assert(*(x));*(x)=false;}while(0)
@@ -44,7 +47,7 @@ struct zte_woe_dev {
     void *tcf_virt,*base;
 };
 struct zx279133_eth {
-    bool datapath_lock, np_ind_lock, hardware_prepared, qmg_prepared, woe_sch_prepared, woe_ext_desc_32b;
+    bool datapath_lock, np_ind_lock, tcf_lock, hardware_prepared, qmg_prepared, woe_sch_prepared, woe_ext_desc_32b;
     struct zx133_tcf_book tcf;
     void *base;
 };
@@ -202,8 +205,9 @@ class ControllerTests(unittest.TestCase):
                'int zx279133_tcf_layout_locked','int zx279133_tcf_ser_locked'])
             unit=d/'control.c'
             unit.write_text(regs+decl+SHIM+funcs+CASES)
+            cflags, ldflags = kcore_link_args('ferro-npu-kcore')
             subprocess.run(['cc','-Wall','-Wextra','-Werror','-Wno-unused-function','-std=gnu11','-O2',
-                            '-I',d,'-I',H,unit,'-o',d/'ctrl'],check=True)
+                            '-I',d,'-I',H,*cflags,unit,*ldflags,'-o',d/'ctrl'],check=True)
             subprocess.run([d/'ctrl'],check=True,timeout=8)
 
     def test_ser_recovering_hooks(self):

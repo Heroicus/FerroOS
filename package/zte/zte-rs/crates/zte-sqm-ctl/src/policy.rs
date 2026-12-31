@@ -19,7 +19,10 @@ use crate::parse::{
     valid_ip_or_cidr_ex, valid_nft_addr_expr, valid_port_spec, ArpEntry, LeaseEntry, AF_INET6_U8,
     AF_INET_U8,
 };
-use crate::uci::{UciDoc, UciSec};
+use crate::uci::{
+    DlShaperMode, UciDoc, UciSec, DEFAULT_AUTORATE_DEC_MS, DEFAULT_AUTORATE_INC_MS,
+    DEFAULT_AUTORATE_MIN_PCT, DEFAULT_AUTORATE_REFLECTORS,
+};
 
 pub const IKUAI_CTRL_JSON_PATH: &str = "/etc/ferro/ikuai-ctrl.json";
 
@@ -1821,6 +1824,9 @@ pub struct ApplyParams {
     pub upload: u32,
     pub download: u32,
     pub is_smart: bool,
+    pub dl_shaper_mode: DlShaperMode,
+    pub dl_use_plcr: bool,
+    pub allow_over_base: bool,
     pub ds_mode: u32,
     pub ds_bt_pct: u32,
     pub ds_bulk_pct: u32,
@@ -1838,6 +1844,9 @@ pub fn compute_apply_params(wan: &UciSec) -> ApplyParams {
     let upload = wan.get_u32("upload", 0);
     let download = wan.get_u32("download", 0);
     let is_smart = is_smart_profile(Some(wan));
+    let dl_shaper_mode = wan.resolve_dl_shaper_mode();
+    let dl_use_plcr = dl_shaper_mode.uses_plcr();
+    let allow_over_base = wan.resolve_allow_over_base();
 
     let sens_s = wan.get("sensitivity", "medium");
     let sens = if sens_s.eq_ignore_ascii_case("high") {
@@ -1862,7 +1871,10 @@ pub fn compute_apply_params(wan: &UciSec) -> ApplyParams {
     let ds_bt_pct = wan.get_u32("ds_bt_percent", 65).min(100);
     let ds_bulk_pct = wan.get_u32("ds_bulk_percent", 85).min(100);
 
-    let mut ds_bt_kbps = if download > 0 && (ds_mode == 1 || ds_mode == 3) {
+    // When PLCR 4095 (`dl_use_plcr`) is active, NEVER apply compounding `ds_bulk * 0.85`
+    // leaf PLCR on top of the global WAN-DL pipe; only apply Q7 BT/P2P leaf PLCR when
+    // explicit `ds_bt_mode == police` (`ds_mode == 1`).
+    let mut ds_bt_kbps = if download > 0 && ((dl_use_plcr && ds_mode == 1) || (!dl_use_plcr && (ds_mode == 1 || ds_mode == 3))) {
         ((download as u64 * ds_bt_pct as u64) / 100) as u32
     } else {
         0
@@ -1871,7 +1883,7 @@ pub fn compute_apply_params(wan: &UciSec) -> ApplyParams {
         ds_bt_kbps = 64;
     }
 
-    let mut ds_bulk_kbps = if download > 0 && ds_bulk_pct > 0 && ds_bulk_pct < 100 {
+    let mut ds_bulk_kbps = if !dl_use_plcr && download > 0 && ds_bulk_pct > 0 && ds_bulk_pct < 100 {
         ((download as u64 * ds_bulk_pct as u64) / 100) as u32
     } else {
         0
@@ -1884,6 +1896,9 @@ pub fn compute_apply_params(wan: &UciSec) -> ApplyParams {
         upload,
         download,
         is_smart,
+        dl_shaper_mode,
+        dl_use_plcr,
+        allow_over_base,
         ds_mode,
         ds_bt_pct,
         ds_bulk_pct,
@@ -2202,7 +2217,7 @@ pub fn build_apply_kcmd_prefix_with_ikuai(
         params.ds_mode,
         params.ds_bt_kbps,
         params.ds_bulk_kbps,
-        wan.get_u32("elephant_mb", 24),
+        wan.resolve_elephant_mb(),
         wan.get_u32("port_ttl", 300),
         wan.get_u32("p2p_ttl", 180),
         wan.get_u32("trust_dscp", 1),
@@ -2251,9 +2266,10 @@ pub fn build_autorate_args_content(
     wan_phys: &str,
     lan_ports: &[String],
 ) -> Option<String> {
-    let dl_use_plcr = wan.get("dl_pipe_mode", "plcr") != "ssch";
-    let ecn_ce_mark = wan.get_bool("ecn_ce_mark", true);
-    let ecn_cir_pct = wan.get_u32("ecn_cir_pct", 96).clamp(50, 100);
+    let dl_mode = wan.resolve_dl_shaper_mode();
+    let dl_use_plcr = dl_mode.uses_plcr();
+    let ecn_ce_mark = dl_mode.effective_ecn_ce_mark(wan.resolve_ecn_ce_mark());
+    let ecn_cir_pct = wan.resolve_ecn_cir_pct();
     build_autorate_args_content_v6(
         wan,
         params,
@@ -2312,10 +2328,7 @@ pub fn build_autorate_args_content_v6_with_caps(
         lan_csv.push_str(lp);
     }
 
-    let raw_refl = wan.get(
-        "autorate_reflectors",
-        "223.5.5.5 119.29.29.29 114.114.114.114",
-    );
+    let raw_refl = wan.get("autorate_reflectors", DEFAULT_AUTORATE_REFLECTORS);
     let mut refl_clean = String::new();
     let mut rcnt = 0usize;
     for rt in raw_refl.split(|c: char| matches!(c, ' ' | '\t' | '\r' | '\n' | ',' | ';')) {
@@ -2336,11 +2349,12 @@ pub fn build_autorate_args_content_v6_with_caps(
         rcnt += 1;
     }
     if rcnt == 0 {
-        refl_clean.push_str("223.5.5.5 119.29.29.29 114.114.114.114");
+        refl_clean.push_str(DEFAULT_AUTORATE_REFLECTORS);
     }
 
-    let mut min_pct = wan.get_u32("autorate_min_pct", 35).clamp(10, 100);
-    let max_pct = wan.get_u32("autorate_max_pct", 105).clamp(10, 120);
+    let allow_over_base = wan.resolve_allow_over_base();
+    let mut min_pct = wan.get_u32("autorate_min_pct", DEFAULT_AUTORATE_MIN_PCT).clamp(10, 100);
+    let max_pct = wan.resolve_autorate_max_pct(dl_use_plcr);
     if min_pct > max_pct {
         min_pct = max_pct;
     }
@@ -2361,26 +2375,28 @@ pub fn build_autorate_args_content_v6_with_caps(
         .collect::<Vec<_>>()
         .join(",");
     let ecn_pct = ecn_cir_pct.clamp(50, 100);
+    let ds_bulk_arg = if dl_use_plcr { 0 } else { params.ds_bulk_pct };
 
     Some(format!(
-        "{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n",
+        "{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n",
         safe_wan_phys,
         safe_lan_csv,
         params.upload,
         params.download,
         refl_clean,
-        wan.get_u32("autorate_inc_ms", 5),
-        wan.get_u32("autorate_dec_ms", 12),
+        wan.get_u32("autorate_inc_ms", DEFAULT_AUTORATE_INC_MS),
+        wan.get_u32("autorate_dec_ms", DEFAULT_AUTORATE_DEC_MS),
         min_pct,
         max_pct,
         params.ds_mode,
         params.ds_bt_pct,
-        params.ds_bulk_pct,
+        ds_bulk_arg,
         ar_q0_pct,
         if dl_use_plcr { 1 } else { 0 },
         if ecn_ce_mark { 1 } else { 0 },
         ecn_pct,
-        ar_caps_csv
+        ar_caps_csv,
+        if allow_over_base { 1 } else { 0 },
     ))
 }
 

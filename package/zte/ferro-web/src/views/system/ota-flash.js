@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 // System General & Firmware OTA Thin Coordinator (Shared Flash Mutex & Zero-Rebuild Live SSE Patching)
 
-import { h, renderButton as mkB } from '../../lib/ui-kit.js';
+import { renderButton as mkB } from '../../lib/ui-kit.js';
 import { renderUnifiedPowerPanel } from './power-save.js';
 import { T15, isRo, goRoute, syncTabQuery, stk, mkTabs, errS } from './common.js';
 import { normalizeGeneral, panelLedSwitch, genCard, createNameplateHero } from './ota-general.js';
@@ -24,22 +24,23 @@ function createFlashMutex() {
   };
 }
 
-async function fetchGeneralAndOta(ctx) {
-  const [oS, gS, pS] = await Promise.allSettled([
+async function fetchGeneralAndOta(ctx, { includePower = true } = {}) {
+  const reqs = [
     ctx.api.get('/api/system/ota', T15),
     ctx.api.get('/api/system/general', T15),
-    ctx.api.get('/api/system/power-save', T15),
-  ]);
+  ];
+  if (includePower) reqs.push(ctx.api.get('/api/system/power-save', T15));
+  const [oS, gS, pS] = await Promise.allSettled(reqs);
   const ota = oS.status === 'fulfilled' && oS.value ? oS.value : {};
   const gr = gS.status === 'fulfilled' && gS.value ? gS.value : {};
   return {
     oErr: oS.status === 'rejected' ? errS(oS.reason) : '',
     gErr: gS.status === 'rejected' ? errS(gS.reason) : '',
-    pErr: pS.status === 'rejected' ? errS(pS.reason) : '',
+    pErr: includePower && pS?.status === 'rejected' ? errS(pS.reason) : '',
     ota,
     gr,
     g: normalizeGeneral(gr, ota),
-    powerData: pS.status === 'fulfilled' && pS.value && typeof pS.value === 'object' ? pS.value : null,
+    powerData: includePower && pS?.status === 'fulfilled' && pS.value && typeof pS.value === 'object' ? pS.value : null,
   };
 }
 
@@ -109,10 +110,10 @@ export async function generalTab(ctx, reload, stateRef) {
 /**
  * `#system/ota`:
  * Clean Firmware Update view (Nameplate Hero + Independent Online OTA Stage Card + Partitions & Local .bin Flash)
- * with shared single flash mutex lock and preserved `性能与能效管理` tab for 100% compatibility.
+ * with shared single flash mutex lock. Power management canonically lives under `#system/general?tab=power`.
  */
-export async function otaTab(ctx, reload, stateRef) {
-  const { oErr, gErr, pErr, ota, gr, g, powerData } = await fetchGeneralAndOta(ctx);
+export async function otaTab(ctx, reload) {
+  const { oErr, ota, gr, g } = await fetchGeneralAndOta(ctx, { includePower: false });
   const flashLock = createFlashMutex();
   let onlineOta = null;
   let flashCard = null;
@@ -144,41 +145,14 @@ export async function otaTab(ctx, reload, stateRef) {
   heroElRef = hero.el;
 
   flashCard = localFlashCard(ctx, ota, g, { flashLock, onLockChange });
-  const powerPanel = renderUnifiedPowerPanel(ctx, { general: g, genErr: gErr, powerData, powerErr: pErr, onReload: reload });
 
-  const overviewPane = stk(16, hero.el, onlineOta.stageCard, flashCard);
-  const powerPane = stk(16, powerPanel.el);
-
-  let activeTab = stateRef?.otaTab === 'power' ? 'power' : 'overview';
-  const syncTab = (next) => {
-    activeTab = next === 'power' ? 'power' : 'overview';
-    if (stateRef) stateRef.otaTab = activeTab;
-    tabs.sync(activeTab);
-    syncTabQuery(activeTab === 'power' ? 'power' : '', ctx);
-    overviewPane.hidden = activeTab !== 'overview';
-    overviewPane.style.display = activeTab === 'overview' ? '' : 'none';
-    powerPane.hidden = activeTab !== 'power';
-    powerPane.style.display = activeTab === 'power' ? '' : 'none';
-  };
-  const tabs = mkTabs(
-    [
-      ['overview', '系统概览与固件升级'],
-      ['power', '性能与能效管理'],
-    ],
-    activeTab,
-    '固件更新',
-    syncTab
-  );
-  syncTab(activeTab);
-
-  const wrap = stk(16, tabs.el, overviewPane, powerPane);
+  const wrap = stk(16, hero.el, onlineOta.stageCard, flashCard);
   wrap._handlesSse = true;
   let unsubGen = ctx.sse?.onTopic?.('sys_general.delta', (nextG) => {
     if (!nextG || typeof nextG !== 'object' || !wrap.isConnected || isRo(ctx) || ctx.store?.getState?.()?.livePaused) return;
     hero.patchLive(nextG);
-    powerPanel.patchLive(nextG);
   });
-  wrap._sseBusy = () => Boolean(onlineOta.isBusy?.() || flashCard._uploadBusy?.() || powerPanel.isBusy?.());
+  wrap._sseBusy = () => Boolean(onlineOta.isBusy?.() || flashCard._uploadBusy?.());
   wrap._cleanup = () => {
     if (unsubGen) { const fn = unsubGen; unsubGen = null; fn(); }
     onlineOta.cleanup();

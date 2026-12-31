@@ -7,6 +7,10 @@ import tempfile
 import unittest
 
 HERE = Path(__file__).resolve().parent
+if __package__:
+    from .mt76_source import run_kcore_cargo_tests
+else:
+    from mt76_source import run_kcore_cargo_tests
 MT76 = HERE.parents[1] / "package/kernel/mt76"
 WOE = MT76 / "woe"
 DRIVER = (WOE / "zte_woe.c").read_text()
@@ -44,7 +48,10 @@ class WoeLifecycleTests(unittest.TestCase):
         self.assertNotIn("zte_woe_bind_rx_ring(", DRIVER)
 
     def test_n6_paired_woe_without_tcf(self):
-        from test_backend import build_sources, body
+        if __package__:
+            from .test_backend import build_sources, body
+        else:
+            from test_backend import build_sources, body
         with tempfile.TemporaryDirectory() as tmp:
             build_sources(Path(tmp))
             src = (Path(tmp) / "zx279133-woe.c").read_text()
@@ -95,23 +102,30 @@ class WoeLifecycleTests(unittest.TestCase):
                     "mt7996_zte_woe_ser_resume(dev, true)",
                     "abort:", "mt7996_zte_woe_ser_resume(dev, false)")
         check_order(self, DRIVER,
-                    "mt7996_woe_band_by_txq_any(",
-                    "mt7996_woe_op_tx_sync_idx(", "mt7996_woe_band_by_txq_any(ctx, q)",
-                    "void mt7996_zte_woe_ser_begin(", "ctx->ser_l1_recover = true",
-                    "zte_woe_ser_begin()",
-                    "void mt7996_zte_woe_ser_enter(", "b->reset_ready = false",
-                    "static void mt7996_woe_detach(", "zte_woe_ser_abort()",
-                    "bool mt7996_zte_woe_ser_reset(", "zte_woe_tcf_ser_pair()",
-                    "woe_ser_reset_tx(i)", "woe_set_ser_mode(i, 0)",
-                    "for_each_possible_cpu(cpu)", "b->cpu_dmad_pending = false",
-                    "zte_woe_register_wifi_ops(i, &mt7996_zte_woe_hw_ops, b)",
-                    "b->configured = true",
                     "static void mt7996_woe_ps_resume(", "ps->stopped = false",
-                    "peer->wanted = false", "mt7996_ps_reschedule(ps)",
-                    "void mt7996_zte_woe_ser_resume(", "if (!recovered)",
-                    "woe_enable(i, 1U)", "zte_woe_ser_commit()",
-                    "mt7996_woe_ps_resume(&ctx->ps)",
+                    "ferro_wifi_ps_resume_after_ser(", "mt7996_ps_reschedule(ps)",
+                    "mt7996_woe_band_by_txq_any(",
+                    "mt7996_woe_op_tx_sync_idx(", "mt7996_woe_band_by_txq_any(mdev->woe, q)",
+                    "void mt7996_zte_woe_ser_begin(", "ctx->ser_l1_recover = true",
+                    "ferro_wifi_ser_begin(", "zte_woe_ser_begin()",
+                    "void mt7996_zte_woe_ser_enter(", "ferro_wifi_ser_enter_quiesce(",
+                    "mt7996_woe_ps_stop(&ctx->ps, sact.ser_epoch)",
+                    "b->reset_ready = false",
+                    "static void mt7996_woe_detach(", "ferro_wifi_ser_rollback(",
+                    "zte_woe_ser_abort()",
+                    "bool mt7996_zte_woe_ser_reset(", "ferro_wifi_ser_on_tx_fenced(",
+                    "zte_woe_tcf_ser_pair()",
+                    "woe_ser_reset_tx(i)", "woe_set_ser_mode(i, 0)",
+                    "for_each_possible_cpu(cpu)", "ferro_wifi_tx_free_batch_reset(",
+                    "ferro_wifi_tx_dmad_reset(", "WRITE_ONCE(b->cpu_dmad_pending, false)",
+                    "zte_woe_register_wifi_ops(i, &mt7996_zte_woe_hw_ops, b)",
+                    "b->configured = true", "ferro_wifi_ser_on_rebind_done(",
+                    "void mt7996_zte_woe_ser_resume(", "if (recovered)",
+                    "woe_enable(i, 1U)", "ferro_wifi_ser_on_resume_done(",
+                    "zte_woe_ser_commit()",
+                    "mt7996_woe_ps_resume(&ctx->ps, sact.ser_epoch)",
                     "mt7996_zte_woe_exit(dev)", "mt76_queue_reset(dev, q[i], true)")
+        run_kcore_cargo_tests("ferro-wifi-kcore", "ser")
 
     def test_station_retirement(self):
         check_order(self, DRIVER, "int mt7996_zte_woe_sta_update(", "vport = READ_ONCE(link->woe_vport)",
@@ -137,21 +151,17 @@ class WoeLifecycleTests(unittest.TestCase):
                     'static bool mt7996_mld5_target(', 'sta->mlo && !READ_ONCE(zte_mld5_mlo)',
                     'if (zte_mld5_all)', 'return zte_mld5_direct && !zte_mld5_peer[0]',
                     'mac_pton(', 'ether_addr_equal(addr, sta->addr)',
-                    'static bool mt7996_mld5_members(', '!msta->woe_mlo_pending',
-                    'msta->woe_setup_wcid != msta->deflink.wcid.idx',
-                    '!msta->deflink.woe_mld_secure', '!ls->woe_mld_secure',
-                    'static int mt7996_mld5_vport(', '!mt7996_mld5_target(sta)',
-                    'vif->type != NL80211_IFTYPE_AP', 'hweight16(sta->valid_links) != 1',
-                    'sta->mlo && (!ieee80211_vif_is_mld(vif) ||', '!mt7996_mld5_members(dev, vif, sta)',
-                    'band = msta->deflink.wcid.phy_idx', '(!band && !zte_mld2)',
-                    'sta->valid_links != BIT(id)', '!ls->woe_ptk_ready',
+                    'static int mt7996_mld5_vport(', 'FWK_STA_F_TARGET_ELIGIBLE',
+                    'FWK_STA_F_HW_READY', 'band = msta->deflink.wcid.phy_idx',
                     'rcu_access_pointer(dev->mt76.wcid[ls->wcid.idx])',
-                    'ls->wcid.link_id != id', 'vl->mt76.band_idx != band',
-                    'ether_addr_equal(peer->addr, sta->addr)',
                     'ether_addr_equal(conf->addr, conf->bssid)',
-                    'NL80211_BAND_5GHZ', 'bss_idx = vl->mt76.idx',
-                    'mutex_unlock(&dev->mt76.mutex)', 'zte_wifi_mld5_add(', 'zte_wifi_mld_add(',
+                    'ether_addr_equal(peer->addr, sta->addr)',
+                    'NL80211_BAND_5GHZ', 'FWK_STA_F_DISTINCT_LINK_ADDRS',
+                    'ferro_wifi_admission_check(ctx->kcore, &snap, &adm)',
+                    'mutex_unlock(&dev->mt76.mutex)', 'zte_wifi_mld_add_ps(',
+                    'zte_wifi_mld5_add(', 'zte_wifi_mld_add(',
                     'return zte_mld5_direct ? ret : -EAGAIN')
+        run_kcore_cargo_tests("ferro-wifi-kcore", "admission_gate")
         check_order(self, patch, 'woe_ptk_ready = !err && confirmed && cmd == SET_KEY',
                     'mt7996_zte_mld5_unpin(', 'IEEE80211_KEY_FLAG_PAIRWISE',
                     'woe_ptk_ready = false', 'mt7996_zte_woe_sta_update(dev, vif, sta, false)',

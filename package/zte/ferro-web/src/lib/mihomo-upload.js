@@ -57,7 +57,12 @@ export function openMihomoUpload(ctx, reload, track = null) {
       status.textContent = result.message || 'Mihomo 内核已恢复';
       store.toast(status.textContent, result.start_failed ? 'warn' : 'ok');
       send.textContent = '已恢复';
-      try { await reload(); } catch { status.textContent += '；请刷新页面查看最新状态。'; }
+      try {
+        await reload();
+      } catch {
+        status.textContent += '；正在后台自动同步最新状态…';
+        setTimeout(() => { Promise.resolve(reload()).catch(() => {}); }, 2000);
+      }
     } catch (err) {
       status.textContent = `恢复失败：${err.message || '请重新选择文件'}`;
       file.disabled = send.disabled = false;

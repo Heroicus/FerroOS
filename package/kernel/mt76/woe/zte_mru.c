@@ -1,14 +1,14 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * G100S/G100P 5 GHz MRU setting. Stock MRUEnable maps to PP_EN_CTRL
- * (WM UNI 0x38, tag 0), not the STA_REC_MURU OFDMA/MU-MIMO fields.
- * The firmware result acknowledges policy only, never per-packet RU use.
+ * G100S/G100P 5 GHz MRU thin C glue delegating policy state, 64-BSS mask,
+ * SER replay, and 16-byte PP_EN_CTRL MCU encoding to `ferro-wifi-kcore`.
  */
 #include <linux/debugfs.h>
 #include <linux/moduleparam.h>
 #include <linux/of.h>
 #include "mt7996.h"
 #include "mcu.h"
+#include "ferro_wifi_kcore.h"
 
 static int mru_boot = -1;
 module_param_named(zte_mru, mru_boot, int, 0444);
@@ -34,94 +34,114 @@ static bool zte_mru_ready(struct mt7996_dev *dev)
 	       !(READ_ONCE(dev->recovery.state) & MT_MCU_CMD_WDT_MASK);
 }
 
+static void zte_mru_load_state(const struct mt7996_dev *dev,
+			       struct fwk_mru_state *st)
+{
+	ferro_wifi_mru_init(st, (int8_t)clamp_t(int, mru_boot, -1, 1));
+	st->bss_mask = dev->zte_mru_bss;
+	st->request = dev->zte_mru_request;
+	st->ack = dev->zte_mru_ack;
+	st->pending = dev->zte_mru_pending;
+}
+
+static void zte_mru_store_state(struct mt7996_dev *dev,
+				const struct fwk_mru_state *st)
+{
+	dev->zte_mru_bss = st->bss_mask;
+	dev->zte_mru_request = st->request;
+	dev->zte_mru_ack = st->ack;
+	dev->zte_mru_pending = st->pending;
+}
+
+static int zte_mru_send_and_commit(struct mt7996_dev *dev,
+				   struct fwk_mru_state *st,
+				   bool enable, u8 cmd[FWK_PP_EN_CTRL_CMD_LEN])
+{
+	int mcu_ret, ret;
+
+	mcu_ret = mt76_mcu_send_msg(&dev->mt76, MCU_WM_UNI_CMD(PP), cmd,
+				    FWK_PP_EN_CTRL_CMD_LEN, true);
+	ret = ferro_wifi_mru_finish_apply(st, enable, mcu_ret,
+					  zte_mru_ready(dev));
+	zte_mru_store_state(dev, st);
+	return ret;
+}
+
 static int zte_mru_apply(struct mt7996_dev *dev, bool enable)
 {
-	struct {
-		u8 reserved[4];
-		__le16 tag, len;
-		u8 management, band, forced_bitmap, automatic;
-		__le16 bitmap;
-		u8 csa, pad;
-	} __packed cmd = {
-		.len = cpu_to_le16(sizeof(cmd) - 4),
-		.management = !enable,
-		.band = MT_BAND1,
-		.automatic = enable,
-	};
+	struct fwk_mru_state st;
+	u8 cmd[FWK_PP_EN_CTRL_CMD_LEN];
 	int ret;
 
-	static_assert(sizeof(cmd) == 16);
 	lockdep_assert_held(&dev->mt76.mutex);
-	if (!zte_mru_supported(dev))
-		return -EOPNOTSUPP;
-	/* Only an ACK from this firmware instance may publish a mode. */
-	dev->zte_mru_ack = 0;
-	if (!dev->zte_mru_bss)
-		return -ENETDOWN;
-	/* A failed debugfs write must not become the next requested mode. */
-	if (!zte_mru_ready(dev)) {
-		dev->zte_mru_pending = true;
-		return -ENETDOWN;
-	}
-
-	dev->zte_mru_pending = false;
-	ret = mt76_mcu_send_msg(&dev->mt76, MCU_WM_UNI_CMD(PP), &cmd,
-				sizeof(cmd), true);
+	zte_mru_load_state(dev, &st);
+	ret = ferro_wifi_mru_begin_apply(&st, zte_mru_supported(dev),
+					 zte_mru_ready(dev), enable, cmd);
+	zte_mru_store_state(dev, &st);
 	if (ret)
-		return ret < 0 ? ret : -EREMOTEIO;
-	/* Reset can be signalled by the IRQ while this thread waits for WM. */
-	if (!zte_mru_ready(dev))
-		return -ENETDOWN;
-	dev->zte_mru_ack = enable + 1;
-	dev->zte_mru_request = enable + 1;
-	return 0;
+		return ret;
+	return zte_mru_send_and_commit(dev, &st, enable, cmd);
 }
 
 void mt7996_zte_mru_replay(struct mt7996_dev *dev)
 {
-	int mode, ret;
+	struct fwk_mru_state st;
+	u8 cmd[FWK_PP_EN_CTRL_CMD_LEN];
+	bool enable = false;
+	int act, ret;
 
 	lockdep_assert_held(&dev->mt76.mutex);
-	dev->zte_mru_pending = false;
-	mode = dev->zte_mru_request ? dev->zte_mru_request - 1 : mru_boot;
-	if (!dev->zte_mru_bss || (mode != 0 && mode != 1))
+	zte_mru_load_state(dev, &st);
+	act = ferro_wifi_mru_prepare_replay(&st, zte_mru_supported(dev),
+					    zte_mru_ready(dev), &enable, cmd);
+	zte_mru_store_state(dev, &st);
+	if (act <= 0) {
+		if (act < 0 && act != -ENETDOWN)
+			dev_warn_ratelimited(dev->mt76.dev,
+					     "5 GHz MRU policy failed: %d\n", act);
 		return;
-
-	ret = zte_mru_apply(dev, mode);
+	}
+	ret = zte_mru_send_and_commit(dev, &st, enable, cmd);
 	if (ret && ret != -ENETDOWN)
-		dev_warn_ratelimited(dev->mt76.dev, "5 GHz MRU policy failed: %d\n", ret);
+		dev_warn_ratelimited(dev->mt76.dev,
+				     "5 GHz MRU policy failed: %d\n", ret);
 }
 
 void mt7996_zte_mru_bss(struct mt7996_phy *phy, u8 idx, bool active)
 {
 	struct mt7996_dev *dev = phy->dev;
+	struct fwk_mru_state st;
+	u8 cmd[FWK_PP_EN_CTRL_CMD_LEN];
+	bool enable = false;
+	int act, ret;
 
 	lockdep_assert_held(&dev->mt76.mutex);
-	if (!zte_mru_supported(dev) || phy->mt76->band_idx != MT_BAND1 ||
-	    idx >= 64)
-		return;
-
-	if (!active) {
-		dev->zte_mru_bss &= ~BIT_ULL(idx);
-		if (!dev->zte_mru_bss) {
-			dev->zte_mru_ack = 0;
-			dev->zte_mru_pending = false;
-		}
+	zte_mru_load_state(dev, &st);
+	act = ferro_wifi_mru_on_bss_change(&st, zte_mru_supported(dev),
+					   zte_mru_ready(dev),
+					   phy->mt76->band_idx, idx, active,
+					   &enable, cmd);
+	zte_mru_store_state(dev, &st);
+	if (act <= 0) {
+		if (act < 0 && act != -ENETDOWN)
+			dev_warn_ratelimited(dev->mt76.dev,
+					     "5 GHz MRU policy failed: %d\n", act);
 		return;
 	}
-
-	dev->zte_mru_bss |= BIT_ULL(idx);
-	mt7996_zte_mru_replay(dev);
+	ret = zte_mru_send_and_commit(dev, &st, enable, cmd);
+	if (ret && ret != -ENETDOWN)
+		dev_warn_ratelimited(dev->mt76.dev,
+				     "5 GHz MRU policy failed: %d\n", ret);
 }
 
 static int zte_mru_get(void *data, u64 *val)
 {
 	struct mt7996_dev *dev = data;
+	struct fwk_mru_state st;
 
 	mutex_lock(&dev->mt76.mutex);
-	/* 2: no policy acknowledgement, 3: no active 5 GHz EHT BSS. */
-	*val = !dev->zte_mru_bss ? 3 :
-		dev->zte_mru_ack && zte_mru_ready(dev) ? dev->zte_mru_ack - 1 : 2;
+	zte_mru_load_state(dev, &st);
+	*val = ferro_wifi_mru_debugfs_get(&st, zte_mru_ready(dev));
 	mutex_unlock(&dev->mt76.mutex);
 	return 0;
 }

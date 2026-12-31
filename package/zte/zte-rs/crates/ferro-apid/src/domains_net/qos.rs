@@ -7,6 +7,10 @@ use std::path::Path;
 
 use ferro_common::uci::UciPackage;
 use zte_sqm_ctl::oaf::{ZoafDb, ZTE_OAF_DB_DEFAULT_PATH};
+use zte_sqm_ctl::uci::{
+    DlShaperMode, DEFAULT_ALLOW_OVER_BASE, DEFAULT_AUTORATE_MAX_PCT, DEFAULT_AUTORATE_REFLECTORS,
+    DEFAULT_ECN_CE_MARK, DEFAULT_ECN_CIR_PCT, DEFAULT_ELEPHANT_MB,
+};
 use zte_sys::json::JsonWriter;
 
 use crate::http::{extract_json_bool, extract_json_string, HttpRequest, HttpResponse};
@@ -130,12 +134,68 @@ pub fn handle_traffic_qos_get(
         .get("ecn")
         .cloned()
         .or_else(|| global.and_then(|g| g.opt("ecn_ce_mark").map(|s| s.to_string())))
-        .unwrap_or_else(|| "auto".to_string());
+        .unwrap_or_else(|| if DEFAULT_ECN_CE_MARK { "1" } else { "0" }.to_string());
     let ecn = match raw_ecn.trim().to_ascii_lowercase().as_str() {
         "1" | "true" | "yes" | "on" => "on",
         "0" | "false" | "no" | "off" => "off",
-        _ => "auto",
+        "auto" => "auto",
+        _ => "on",
     };
+    let ecn_ce_mark = ecn != "off";
+    let dl_shaper_mode = persisted
+        .get("dl_shaper_mode")
+        .and_then(|s| DlShaperMode::parse_opt(s))
+        .or_else(|| {
+            global
+                .and_then(|g| g.opt("dl_shaper_mode"))
+                .and_then(DlShaperMode::parse_opt)
+        })
+        .unwrap_or_else(|| {
+            if global
+                .and_then(|g| g.opt("dl_pipe_mode"))
+                .is_some_and(|m| m.trim().eq_ignore_ascii_case("ssch"))
+            {
+                DlShaperMode::EgressTm
+            } else {
+                DlShaperMode::HybridEcn
+            }
+        });
+    let allow_over_base = persisted
+        .get("allow_over_base")
+        .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
+        .unwrap_or_else(|| {
+            global
+                .map(|g| g.opt_bool("allow_over_base", DEFAULT_ALLOW_OVER_BASE))
+                .unwrap_or(DEFAULT_ALLOW_OVER_BASE)
+        });
+    let ecn_cir_pct = persisted
+        .get("ecn_cir_pct")
+        .and_then(|v| v.parse::<u64>().ok())
+        .or_else(|| global.and_then(|g| g.opt("ecn_cir_pct")?.parse::<u64>().ok()))
+        .unwrap_or(u64::from(DEFAULT_ECN_CIR_PCT))
+        .clamp(50, 100);
+    let elephant_mb = persisted
+        .get("elephant_mb")
+        .and_then(|v| v.parse::<u64>().ok())
+        .or_else(|| global.and_then(|g| g.opt("elephant_mb")?.parse::<u64>().ok()))
+        .unwrap_or(u64::from(DEFAULT_ELEPHANT_MB));
+    let raw_autorate_max_pct = persisted
+        .get("autorate_max_pct")
+        .and_then(|v| v.parse::<u64>().ok())
+        .or_else(|| global.and_then(|g| g.opt("autorate_max_pct")?.parse::<u64>().ok()))
+        .unwrap_or(u64::from(DEFAULT_AUTORATE_MAX_PCT))
+        .clamp(10, 120);
+    let autorate_max_pct = if dl_shaper_mode.uses_plcr() && !allow_over_base {
+        raw_autorate_max_pct.min(100)
+    } else {
+        raw_autorate_max_pct
+    };
+    let reflectors_raw = global
+        .and_then(|g| g.opt("autorate_reflectors"))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(DEFAULT_AUTORATE_REFLECTORS);
+    let dl_telemetry = crate::live_hw::read_sqm_downlink_telemetry(sysroot);
     let upload_bit_s = persisted
         .get("upload_bit_s")
         .and_then(|v| v.parse::<u64>().ok())
@@ -204,9 +264,12 @@ pub fn handle_traffic_qos_get(
     w.kv_bool("strict_q0", strict_q0);
     w.kv_u64("strict_mask", strict_mask as u64);
     w.kv_bool("autorate", autorate);
+    w.kv_u64("autorate_max_pct", autorate_max_pct);
+    w.kv_bool("allow_over_base", allow_over_base);
     w.key_arr("autorate_reflectors");
-    w.val_str("223.5.5.5");
-    w.val_str("119.29.29.29");
+    for tok in reflectors_raw.split_ascii_whitespace() {
+        w.val_str(tok);
+    }
     w.end_arr();
     w.kv_str("tcp_cc", &tcp_cc);
     w.key_arr("available_tcp_cc");
@@ -216,6 +279,23 @@ pub fn handle_traffic_qos_get(
     w.end_arr();
     w.kv_str("aql_mode", &aql_mode);
     w.kv_str("ecn", ecn);
+    w.kv_bool("ecn_ce_mark", ecn_ce_mark);
+    w.kv_u64("ecn_cir_pct", ecn_cir_pct);
+    w.kv_str("dl_shaper_mode", dl_shaper_mode.as_str());
+    w.kv_u64("elephant_mb", elephant_mb);
+    w.kv_u64("autorate_ceiling_mem_kbps", dl_telemetry.autorate_ceiling_mem_kbps);
+    match dl_telemetry.plcr4095_cbs_bytes {
+        Some(v) => w.kv_u64("plcr4095_cbs_bytes", v),
+        None => w.kv_null("plcr4095_cbs_bytes"),
+    }
+    match dl_telemetry.plcr4095_yellow_ecn_pkts {
+        Some(v) => w.kv_u64("plcr4095_yellow_ecn_pkts", v),
+        None => w.kv_null("plcr4095_yellow_ecn_pkts"),
+    }
+    match dl_telemetry.plcr4095_red_drop_pkts {
+        Some(v) => w.kv_u64("plcr4095_red_drop_pkts", v),
+        None => w.kv_null("plcr4095_red_drop_pkts"),
+    }
     w.key_arr("wan_weights");
     for wt in &weights {
         w.val_u64(*wt);
@@ -387,8 +467,95 @@ pub fn handle_traffic_qos_set(
                     );
                 }
             },
+            None => match extract_json_bool(body, "ecn_ce_mark") {
+                Some(true) => Some("on"),
+                Some(false) => Some("off"),
+                None => match extract_json_u64_flex(body, "ecn_ce_mark") {
+                    Some(0) => Some("off"),
+                    Some(1) => Some("on"),
+                    Some(_) => {
+                        return HttpResponse::error_json(
+                            400,
+                            "VALIDATION_ERROR",
+                            "ecn_ce_mark must be 0, 1, or boolean",
+                            request_id,
+                        );
+                    }
+                    None => None,
+                },
+            },
+        },
+    };
+    let dl_shaper_mode_opt = match extract_json_string(body, "dl_shaper_mode") {
+        Some(ref raw) => {
+            let trimmed = raw.trim().to_ascii_lowercase();
+            match trimmed.as_str() {
+                "hybrid_ecn" => Some(DlShaperMode::HybridEcn),
+                "egress_tm" => Some(DlShaperMode::EgressTm),
+                "plcr_only" => Some(DlShaperMode::PlcrOnly),
+                _ => {
+                    return HttpResponse::error_json(
+                        400,
+                        "VALIDATION_ERROR",
+                        "dl_shaper_mode must be hybrid_ecn|egress_tm|plcr_only",
+                        request_id,
+                    );
+                }
+            }
+        }
+        None => None,
+    };
+    let allow_over_base_opt = match extract_json_bool(body, "allow_over_base") {
+        Some(b) => Some(b),
+        None => match extract_json_u64_flex(body, "allow_over_base") {
+            Some(0) => Some(false),
+            Some(1) => Some(true),
+            Some(_) => {
+                return HttpResponse::error_json(
+                    400,
+                    "VALIDATION_ERROR",
+                    "allow_over_base must be 0, 1, or boolean",
+                    request_id,
+                );
+            }
             None => None,
         },
+    };
+    let ecn_cir_pct_opt = match extract_json_u64_flex(body, "ecn_cir_pct") {
+        Some(v) if (50..=100).contains(&v) => Some(v),
+        Some(_) => {
+            return HttpResponse::error_json(
+                400,
+                "VALIDATION_ERROR",
+                "ecn_cir_pct must be 50..=100",
+                request_id,
+            );
+        }
+        None => None,
+    };
+    let elephant_mb_opt = match extract_json_u64_flex(body, "elephant_mb") {
+        Some(v) if v <= 4096 => Some(v),
+        Some(_) => {
+            return HttpResponse::error_json(
+                400,
+                "VALIDATION_ERROR",
+                "elephant_mb must be 0..=4096",
+                request_id,
+            );
+        }
+        None => None,
+    };
+    let autorate_max_pct_opt = match extract_json_u64_flex(body, "autorate_max_pct") {
+        Some(v) if (10..=120).contains(&v) => Some(v),
+        Some(_) => {
+            return HttpResponse::error_json(
+                400,
+                "VALIDATION_ERROR",
+                "autorate_max_pct must be 10..=120",
+                request_id,
+            );
+        }
+        None => None,
     };
 
     if let Some(ref p) = raw_profile_opt {
@@ -537,6 +704,21 @@ pub fn handle_traffic_qos_set(
     if let Some(ecn) = ecn_opt {
         map.insert("ecn".to_string(), ecn.to_string());
     }
+    if let Some(mode) = dl_shaper_mode_opt {
+        map.insert("dl_shaper_mode".to_string(), mode.as_str().to_string());
+    }
+    if let Some(over) = allow_over_base_opt {
+        map.insert("allow_over_base".to_string(), if over { "1" } else { "0" }.to_string());
+    }
+    if let Some(cir) = ecn_cir_pct_opt {
+        map.insert("ecn_cir_pct".to_string(), cir.to_string());
+    }
+    if let Some(mb) = elephant_mb_opt {
+        map.insert("elephant_mb".to_string(), mb.to_string());
+    }
+    if let Some(max_pct) = autorate_max_pct_opt {
+        map.insert("autorate_max_pct".to_string(), max_pct.to_string());
+    }
 
     let upload_kbps = up_bits_opt.map(|b| b / 1000);
     let download_kbps = dn_bits_opt.map(|b| b / 1000);
@@ -586,6 +768,28 @@ pub fn handle_traffic_qos_set(
                 "sqm-npu.wan.ecn_ce_mark",
                 if ecn == "off" { "0" } else { "1" }.to_string(),
             ));
+        }
+        if let Some(mode) = dl_shaper_mode_opt {
+            sets.push(("sqm-npu.wan.dl_shaper_mode", mode.as_str().to_string()));
+            sets.push((
+                "sqm-npu.wan.dl_pipe_mode",
+                mode.legacy_dl_pipe_mode_str().to_string(),
+            ));
+        }
+        if let Some(over) = allow_over_base_opt {
+            sets.push((
+                "sqm-npu.wan.allow_over_base",
+                if over { "1" } else { "0" }.to_string(),
+            ));
+        }
+        if let Some(cir) = ecn_cir_pct_opt {
+            sets.push(("sqm-npu.wan.ecn_cir_pct", cir.to_string()));
+        }
+        if let Some(mb) = elephant_mb_opt {
+            sets.push(("sqm-npu.wan.elephant_mb", mb.to_string()));
+        }
+        if let Some(max_pct) = autorate_max_pct_opt {
+            sets.push(("sqm-npu.wan.autorate_max_pct", max_pct.to_string()));
         }
         if !sets.is_empty() {
             let mut pkg = match UciPackage::load_or_empty(Path::new("/"), "sqm-npu") {
@@ -691,6 +895,22 @@ pub fn handle_traffic_qos_set(
     }
     if let Some(ecn) = ecn_opt {
         w.kv_str("ecn", ecn);
+        w.kv_bool("ecn_ce_mark", ecn != "off");
+    }
+    if let Some(mode) = dl_shaper_mode_opt {
+        w.kv_str("dl_shaper_mode", mode.as_str());
+    }
+    if let Some(over) = allow_over_base_opt {
+        w.kv_bool("allow_over_base", over);
+    }
+    if let Some(cir) = ecn_cir_pct_opt {
+        w.kv_u64("ecn_cir_pct", cir);
+    }
+    if let Some(mb) = elephant_mb_opt {
+        w.kv_u64("elephant_mb", mb);
+    }
+    if let Some(max_pct) = autorate_max_pct_opt {
+        w.kv_u64("autorate_max_pct", max_pct);
     }
     if let Some(uk) = upload_kbps {
         w.kv_u64("upload_kbps", uk);
@@ -1139,8 +1359,37 @@ fn apply_live_traffic_app_override(
     Ok(exit_code)
 }
 
+/// Return `Some(cleaned)` only when `raw` is a non-empty, non-zero app identifier
+/// (filters out empty/whitespace strings and placeholder zero IDs like `"0"`, `"oaf:0"`, `"app:0"`
+/// so callers cleanly fall back to resolving via `app_name`).
+fn non_empty_app_id_candidate(raw: &str) -> Option<String> {
+    let cleaned = clean_tsv_cell(raw);
+    if cleaned.is_empty() {
+        return None;
+    }
+    let stripped = cleaned
+        .strip_prefix("oaf:")
+        .or_else(|| cleaned.strip_prefix("app:"))
+        .unwrap_or(&cleaned);
+    if stripped.is_empty() || stripped.parse::<u64>().ok() == Some(0) {
+        return None;
+    }
+    Some(cleaned)
+}
+
 pub fn handle_traffic_apps_override(
     req: &HttpRequest,
+    tx_state_dir: &Path,
+    board: &BoardCapabilities,
+    is_delete: bool,
+    request_id: &str,
+) -> HttpResponse {
+    handle_traffic_apps_override_with_sysroot(req, None, tx_state_dir, board, is_delete, request_id)
+}
+
+pub(crate) fn handle_traffic_apps_override_with_sysroot(
+    req: &HttpRequest,
+    sysroot: Option<&Path>,
     tx_state_dir: &Path,
     board: &BoardCapabilities,
     is_delete: bool,
@@ -1149,15 +1398,22 @@ pub fn handle_traffic_apps_override(
     let body = std::str::from_utf8(&req.body).unwrap_or("");
     let raw_app_id = req
         .query_param("app_id")
-        .map(|s| s.to_string())
-        .or_else(|| extract_json_str_flex(body, "app_id"))
-        .or_else(|| extract_json_string(body, "app_name"))
+        .and_then(non_empty_app_id_candidate)
+        .or_else(|| {
+            extract_json_str_flex(body, "app_id")
+                .as_deref()
+                .and_then(non_empty_app_id_candidate)
+        })
+        .or_else(|| {
+            extract_json_string(body, "app_name")
+                .as_deref()
+                .and_then(non_empty_app_id_candidate)
+        })
         .unwrap_or_default();
-    let raw_app_id = clean_tsv_cell(&raw_app_id);
     if raw_app_id.is_empty() || !is_valid_uci_value(&raw_app_id) {
         return HttpResponse::error_json(400, "VALIDATION_ERROR", "missing or invalid app_id", request_id);
     }
-    let resolved = resolve_oaf_app_id(None, &raw_app_id);
+    let resolved = resolve_oaf_app_id(sysroot, &raw_app_id);
     let numeric_aid = resolved.as_ref().map(|(id, _)| *id);
     let app_id = numeric_aid
         .map(|id| id.to_string())
@@ -1234,7 +1490,7 @@ pub fn handle_traffic_apps_override(
 
     let mut applied_live = false;
     let mut exit_code = 0i32;
-    if is_live_openwrt_host(tx_state_dir) {
+    if sysroot.is_none() && is_live_openwrt_host(tx_state_dir) {
         match apply_live_traffic_app_override(
             &app_id,
             numeric_aid,
@@ -1839,6 +2095,185 @@ mod tests {
             apps.contains(r#"{"app_id":"5099","app_name":"5099","action":"block""#),
             "{apps}"
         );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sqm_downlink_overhaul_defaults_config_roundtrip_and_live_telemetry() {
+        let dir = temp_dir("sqm_dl_overhaul");
+        let sys = dir.join("sys");
+        let tx = dir.join("tx");
+        fs::create_dir_all(sys.join("etc/config")).unwrap();
+        fs::create_dir_all(&tx).unwrap();
+        let board = BoardCapabilities::g100s_17n3();
+
+        // 1. Aligned fallback defaults when UCI & debugfs are absent
+        let def_body = resp_body(&handle_traffic_qos_get(Some(&sys), &tx, &board));
+        assert!(def_body.contains(r#""dl_shaper_mode":"hybrid_ecn""#), "{def_body}");
+        assert!(def_body.contains(r#""allow_over_base":false"#), "{def_body}");
+        assert!(def_body.contains(r#""ecn_ce_mark":true"#), "{def_body}");
+        assert!(def_body.contains(r#""ecn_cir_pct":94"#), "{def_body}");
+        assert!(def_body.contains(r#""elephant_mb":128"#), "{def_body}");
+        assert!(def_body.contains(r#""autorate_max_pct":100"#), "{def_body}");
+        assert!(def_body.contains(r#""autorate_ceiling_mem_kbps":0"#), "{def_body}");
+        assert!(def_body.contains(r#""plcr4095_cbs_bytes":null"#), "{def_body}");
+        assert!(def_body.contains(r#""plcr4095_yellow_ecn_pkts":null"#), "{def_body}");
+        assert!(def_body.contains(r#""plcr4095_red_drop_pkts":null"#), "{def_body}");
+
+        // 2. Strict validation rejects illegal values with 400
+        for bad in [
+            r#"{"dl_shaper_mode":"invalid_mode"}"#,
+            r#"{"allow_over_base":2}"#,
+            r#"{"ecn_cir_pct":49}"#,
+            r#"{"ecn_cir_pct":101}"#,
+            r#"{"elephant_mb":4097}"#,
+            r#"{"autorate_max_pct":5}"#,
+            r#"{"autorate_max_pct":121}"#,
+        ] {
+            let r = handle_traffic_qos_set(&make_req(bad), &tx, &board, "sqm-bad");
+            assert_eq!(r.status, 400, "expected 400 for {bad}, got {}", resp_body(&r));
+        }
+
+        // 3. Roundtrip POST -> GET for dl_shaper_mode, allow_over_base, ecn_cir_pct, elephant_mb, autorate_max_pct
+        let r_set = handle_traffic_qos_set(
+            &make_req(
+                r#"{"dl_shaper_mode":"plcr_only","allow_over_base":1,"ecn_cir_pct":92,"elephant_mb":256,"autorate_max_pct":105}"#,
+            ),
+            &tx,
+            &board,
+            "sqm-set",
+        );
+        assert_eq!(r_set.status, 200, "{}", resp_body(&r_set));
+        assert!(resp_body(&r_set).contains(r#""dl_shaper_mode":"plcr_only""#));
+        assert!(resp_body(&r_set).contains(r#""allow_over_base":true"#));
+
+        // 4. Populate autorate ceiling_mem + kernel debugfs plcr4095 telemetry -> surfaced cleanly
+        fs::create_dir_all(sys.join("var/run")).unwrap();
+        fs::write(
+            sys.join("var/run/sqm-npu-autorate.state"),
+            "running=1 state=steady load_pct=65 ul_load_pct=10 dl_load_pct=65 ach_kbps=350000 ul_kbps=40000 dl_kbps=350000 ceiling_mem_kbps=358000 rtt_ms=6.2 base_ms=6.0 delta_ms=0.2 ul_qlen=0 dl_qlen=0 seddr=1\n",
+        )
+        .unwrap();
+        fs::create_dir_all(sys.join("sys/kernel/debug/zx279133_npu")).unwrap();
+        fs::write(
+            sys.join("sys/kernel/debug/zx279133_npu/plcr4095"),
+            "cbs_bytes=458752 yellow_ecn_pkts=1980 red_drop_pkts=0\n",
+        )
+        .unwrap();
+
+        let got = resp_body(&handle_traffic_qos_get(Some(&sys), &tx, &board));
+        assert!(got.contains(r#""dl_shaper_mode":"plcr_only""#), "{got}");
+        assert!(got.contains(r#""allow_over_base":true"#), "{got}");
+        assert!(got.contains(r#""ecn_cir_pct":92"#), "{got}");
+        assert!(got.contains(r#""elephant_mb":256"#), "{got}");
+        assert!(got.contains(r#""autorate_max_pct":105"#), "{got}");
+        assert!(got.contains(r#""autorate_ceiling_mem_kbps":358000"#), "{got}");
+        assert!(got.contains(r#""plcr4095_cbs_bytes":458752"#), "{got}");
+        assert!(got.contains(r#""plcr4095_yellow_ecn_pkts":1980"#), "{got}");
+        assert!(got.contains(r#""plcr4095_red_drop_pkts":0"#), "{got}");
+
+        // 5. allow_over_base=0 enforces <= 100 ceiling lock on autorate_max_pct in PLCR modes
+        let r_cap = handle_traffic_qos_set(
+            &make_req(r#"{"allow_over_base":0,"dl_shaper_mode":"hybrid_ecn"}"#),
+            &tx,
+            &board,
+            "sqm-cap",
+        );
+        assert_eq!(r_cap.status, 200);
+        let got_cap = resp_body(&handle_traffic_qos_get(Some(&sys), &tx, &board));
+        assert!(got_cap.contains(r#""allow_over_base":false"#), "{got_cap}");
+        assert!(got_cap.contains(r#""autorate_max_pct":100"#), "{got_cap}");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn apps_override_zero_or_empty_app_id_falls_back_to_app_name() {
+        let dir = temp_dir("apps_override_zero_id");
+        let sys = dir.join("sys");
+        let tx = dir.join("tx");
+        fs::create_dir_all(sys.join("usr/share/sqm-npu")).unwrap();
+        fs::create_dir_all(&tx).unwrap();
+
+        let mut db = ZoafDb::new();
+        db.upsert_app(5020, 4, false, "抖音");
+        fs::write(sys.join("usr/share/sqm-npu/oaf.db"), db.encode_v2()).unwrap();
+
+        let board = BoardCapabilities::g100s_17n3();
+
+        // 1. Numeric 0, string "0", empty/whitespace, and "oaf:0" all fall back to app_name
+        //    and resolve cleanly to OAF app_id 5020 instead of writing a broken app_id="0" rule.
+        for payload in [
+            r#"{"app_id":0,"app_name":"抖音","action":"rate_limit","download_bit_s":10000000}"#,
+            r#"{"app_id":"0","app_name":"抖音","action":"rate_limit","download_bit_s":10000000}"#,
+            r#"{"app_id":"","app_name":"抖音","action":"rate_limit","download_bit_s":10000000}"#,
+            r#"{"app_id":"   ","app_name":"抖音","action":"rate_limit","download_bit_s":10000000}"#,
+            r#"{"app_id":"oaf:0","app_name":"抖音","action":"rate_limit","download_bit_s":10000000}"#,
+        ] {
+            let r = handle_traffic_apps_override_with_sysroot(
+                &make_req(payload),
+                Some(&sys),
+                &tx,
+                &board,
+                false,
+                "ov-zero",
+            );
+            assert_eq!(r.status, 200, "{payload}: {}", resp_body(&r));
+            let body = resp_body(&r);
+            assert!(body.contains(r#""app_id":"5020""#), "{payload}: {body}");
+            assert!(body.contains(r#""resolved_app_id":5020"#), "{payload}: {body}");
+            assert!(body.contains(r#""app_name":"抖音""#), "{payload}: {body}");
+        }
+
+        // Persisted TSV must store "5020", NEVER "0".
+        let tsv = fs::read_to_string(tx.join("app_overrides.tsv")).unwrap();
+        assert!(tsv.contains("5020\trate_limit\t"), "{tsv}");
+        assert!(!tsv.starts_with("0\t") && !tsv.contains("\n0\t"), "{tsv}");
+
+        // 2. Without oaf.db (or unknown app), app_id: 0 falls back to app_name string (never "0").
+        let r_unmapped = handle_traffic_apps_override_with_sysroot(
+            &make_req(r#"{"app_id":0,"app_name":"自定义视频","action":"block"}"#),
+            Some(&sys),
+            &tx,
+            &board,
+            false,
+            "ov-zero-unmapped",
+        );
+        assert_eq!(r_unmapped.status, 200, "{}", resp_body(&r_unmapped));
+        let unmapped_body = resp_body(&r_unmapped);
+        assert!(unmapped_body.contains(r#""app_id":"自定义视频""#), "{unmapped_body}");
+        assert!(unmapped_body.contains(r#""resolved_app_id":null"#), "{unmapped_body}");
+
+        // 3. Query param ?app_id=0 with body app_name also falls back cleanly.
+        let mut q_req = make_req(r#"{"app_name":"抖音","action":"ignore"}"#);
+        q_req.query = "app_id=0".to_string();
+        let r_q = handle_traffic_apps_override_with_sysroot(
+            &q_req,
+            Some(&sys),
+            &tx,
+            &board,
+            false,
+            "ov-zero-q",
+        );
+        assert_eq!(r_q.status, 200, "{}", resp_body(&r_q));
+        assert!(resp_body(&r_q).contains(r#""app_id":"5020""#), "{}", resp_body(&r_q));
+
+        // 4. app_id: 0 / "0" with NO app_name must be rejected with HTTP 400 (never persist app_id="0").
+        for bad in [
+            r#"{"app_id":0,"action":"block"}"#,
+            r#"{"app_id":"0","app_name":"   ","action":"block"}"#,
+        ] {
+            let r_bad = handle_traffic_apps_override_with_sysroot(
+                &make_req(bad),
+                Some(&sys),
+                &tx,
+                &board,
+                false,
+                "ov-zero-bad",
+            );
+            assert_eq!(r_bad.status, 400, "{bad}: {}", resp_body(&r_bad));
+        }
 
         let _ = fs::remove_dir_all(&dir);
     }

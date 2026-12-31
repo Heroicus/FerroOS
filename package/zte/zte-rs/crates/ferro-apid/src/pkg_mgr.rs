@@ -667,7 +667,7 @@ pub fn pkg_zh_meta(name: &str, raw_desc: &str) -> (String, String, &'static str)
         return (format!("系统运行库 · {name}"), format!("供上层软件调用的基础共享库{suffix}"), "system_core");
     }
     if name.starts_with("luci-") {
-        return (format!("旧版 LuCI 扩展 · {name}"), format!("传统 LuCI 界面包，FerroOS 4.0 无需安装{suffix}"), "system_core");
+        return (format!("旧版 LuCI 扩展 · {name}"), format!("传统 LuCI 界面包，FerroOS 无需安装{suffix}"), "system_core");
     }
     if name.starts_with("python3-") {
         return (format!("Python 扩展 · {}", &name[8..]), format!("Python 3 运行时扩展库{suffix}"), "net_tools");

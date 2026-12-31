@@ -68,7 +68,7 @@ export function renderLanTab({
   };
 
   if (!ports.length) {
-    out.appendChild(h('div', { class: 'empty-box' }, '暂未采集到该节点的物理以太网口信息，请确认从光猫光路在线后刷新重试。'));
+    out.appendChild(h('div', { class: 'empty-box' }, '暂未采集到该节点的物理以太网口信息，从光猫光路在线后将自动同步。'));
     appendOemCards([]);
     return out;
   }

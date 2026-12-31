@@ -347,15 +347,7 @@ fn fetch_fttr_status_raw(sysroot: Option<&Path>) -> Option<String> {
         let t = raw.trim();
         return (t.starts_with('{') && t.ends_with('}')).then(|| t.to_string());
     }
-    let (code, stdout, _) = crate::live_hw::run_cmd_capture_timeout(
-        "ubus",
-        &["call", "zte.fttr", "status"],
-        2500,
-    )
-    .ok()?;
-    if code != 0 {
-        return None;
-    }
+    let stdout = crate::backend::call_fttr_rpc("status", None, 2500).ok()?;
     let t = stdout.trim();
     (t.starts_with('{') && t.ends_with('}')).then(|| t.to_string())
 }
@@ -437,11 +429,7 @@ fn fetch_onu_mib_raw(sysroot: Option<&Path>, onu_id: u64) -> Option<String> {
         arg_w.kv_u64("onu_id", onu_id);
         arg_w.end_obj();
         let arg_json = arg_w.into_string();
-        if let Ok((0, stdout, _)) = crate::live_hw::run_cmd_capture_timeout(
-            "ubus",
-            &["call", "zte.fttr", "mib_dump", &arg_json],
-            4000,
-        ) {
+        if let Ok(stdout) = crate::backend::call_fttr_rpc("mib_dump", Some(&arg_json), 4000) {
             let trimmed = stdout.trim();
             if trimmed.starts_with('{')
                 && trimmed.ends_with('}')
@@ -724,22 +712,8 @@ enum FttrUbusOutcome {
 fn dispatch_fttr_ubus_action(sysroot: Option<&Path>, ubus_payload: &str) -> FttrUbusOutcome {
     let live = is_live_openwrt_sysroot(sysroot);
     if live {
-        match crate::live_hw::run_cmd_capture_timeout(
-            "ubus",
-            &["call", "zte.fttr", "action", ubus_payload],
-            10_000,
-        ) {
-            Ok((code, stdout, stderr)) => {
-                if code != 0 {
-                    let msg = if stderr.trim().is_empty() {
-                        stdout.trim()
-                    } else {
-                        stderr.trim()
-                    };
-                    return FttrUbusOutcome::TransportError(format!(
-                        "ubus call zte.fttr action failed (exit={code}): {msg}"
-                    ));
-                }
+        match crate::backend::call_fttr_rpc("action", Some(ubus_payload), 10_000) {
+            Ok(stdout) => {
                 let trimmed = stdout.trim();
                 if trimmed.starts_with('{') && trimmed.ends_with('}') {
                     if extract_json_bool_flex(trimmed, "ok") == Some(false) {
@@ -752,7 +726,7 @@ fn dispatch_fttr_ubus_action(sysroot: Option<&Path>, ubus_payload: &str) -> Fttr
                     FttrUbusOutcome::Ok(r#"{"ok":true}"#.to_string())
                 }
             }
-            Err(e) => FttrUbusOutcome::TransportError(e),
+            Err(e) => FttrUbusOutcome::TransportError(e.message().to_string()),
         }
     } else if let Some(root) = sysroot {
         let tmp_dir = root.join("tmp");

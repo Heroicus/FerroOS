@@ -1,7 +1,7 @@
 #!/bin/sh
 # SPDX-License-Identifier: GPL-2.0-only
 # Read-only extraction of MT7916/MT7915 per-unit 4 KiB RF calibration from
-# ZTE "wlan" MTD partition on demand via firmware hotplug.
+# ZTE "wlan" MTD partition on demand via pure-Rust zte-wlan-caldata.
 
 [ -n "$FIRMWARE" ] || exit 0
 [ -e "/lib/firmware/$FIRMWARE" ] && exit 0
@@ -16,6 +16,14 @@ mediatek/mt7915_eeprom_dbdc.bin)
 	exit 0
 	;;
 esac
+
+core_bin="${ZTE_CORE_BIN:-/usr/sbin/zte-core}"
+if [ -x "$core_bin" ]; then
+	if "$core_bin" zte-wlan-caldata hotplug-fw --firmware "$FIRMWARE" --devpath "$DEVPATH" >/dev/kmsg 2>&1 || \
+	   "$core_bin" zte-wlan-caldata hotplug-fw --firmware "$FIRMWARE" --devpath "$DEVPATH" >/dev/null 2>&1; then
+		exit 0
+	fi
+fi
 
 [ -x /usr/sbin/zte-wlan-caldata ] || exit 0
 

@@ -78,7 +78,7 @@ export function resolveGateServiceState(pOk, p, sOk, stuns) {
   if (!enabled && running) {
     return {
       value: '停止中异常',
-      sub: '配置已关闭但进程仍在运行，请刷新核对',
+      sub: '配置已关闭但进程仍在停止中，状态将自动同步',
       tone: 'warn',
       badgeTone: 'warn',
       badgeText: '停止中异常',

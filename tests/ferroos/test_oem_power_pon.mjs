@@ -456,15 +456,21 @@ test('pon.js, multiwan.js and system/index.js mount Track 6 OEM extras cleanly w
     assert.ok(mwanTxt.includes('单/双上行模式一键向导'), 'multiwan.js must mount uplink wizard card');
     mwanView._cleanup?.();
 
-    const sysView = await renderSystemView({ api, store }, 'ota');
+    const genView = await renderSystemView({ api, store }, 'general');
     await new Promise((r) => setTimeout(r, 10));
-    const powerTab = dom.findAll(sysView, (n) => n.tagName === 'BUTTON' && dom.collectText(n).includes('性能与能效管理'))[0];
-    assert.ok(powerTab, 'system/ota must expose 性能与能效管理 tab');
+    const powerTab = dom.findAll(genView, (n) => n.tagName === 'BUTTON' && dom.collectText(n).includes('性能与能效管理'))[0];
+    assert.ok(powerTab, 'system/general must expose canonical 性能与能效管理 tab');
     await powerTab.click();
     await new Promise((r) => setTimeout(r, 10));
-    const sysTxt = dom.collectText(sysView);
-    assert.ok(sysTxt.includes('处理器性能与硬件能效'), 'system/ota?tab=power must mount unified performance & power-save panel');
-    sysView._cleanup?.();
+    const genTxt = dom.collectText(genView);
+    assert.ok(genTxt.includes('处理器性能与硬件能效'), 'system/general?tab=power must mount unified performance & power-save panel');
+    genView._cleanup?.();
+
+    const otaView = await renderSystemView({ api, store }, 'ota');
+    await new Promise((r) => setTimeout(r, 10));
+    const dupPowerTab = dom.findAll(otaView, (n) => n.tagName === 'BUTTON' && dom.collectText(n).includes('性能与能效管理'))[0];
+    assert.equal(dupPowerTab, undefined, 'system/ota must NOT duplicate 性能与能效管理 tab');
+    otaView._cleanup?.();
   } finally {
     dom.restore();
   }

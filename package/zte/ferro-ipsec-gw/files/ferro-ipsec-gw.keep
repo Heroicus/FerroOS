@@ -1,3 +1,10 @@
 /etc/config/ipsec_gw
-/etc/ipsec-gw/
 /etc/swanctl/
+/etc/ipsec-gw/enabled
+/etc/ipsec-gw/dnsmasq.d/
+/etc/ipsec-gw/geoip_cn.nft
+/etc/ipsec-gw/geoip6_cn.nft
+/etc/ipsec-gw/dns.pre.json
+/etc/ipsec-gw/dns.pre.state
+/etc/ipsec-gw/dns_applied.json
+/etc/ipsec-gw/cn_dns

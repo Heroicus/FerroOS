@@ -12,7 +12,7 @@ include $(INCLUDE_DIR)/package.mk
 define Package/sqm-npu-policy
   SECTION:=net
   CATEGORY:=Network
-  TITLE:=ZX279133/ZX279132 unified NPU SQM v5, ZOAF v2 DPI DB & C11 autorate
+  TITLE:=ZX279133/ZX279132 unified NPU SQM v5, ZOAF v2 DPI DB & Rust autorate v2
   DEPENDS:=@TARGET_zte_zx279133 +zte-core +npu-qos +nftables
 endef
 
@@ -21,7 +21,7 @@ define Package/sqm-npu-policy/description
  PPU SRAM DPI (PC 10800..11799), unconditional 2028-bucket PLCR-4K across all
  5 boards, ZOAF v2 Chinese category/app feature DB (/usr/share/sqm-npu/oaf.db)
  with custom override, zero-NAND MAC behavior telemetry, fw4+NPU time-window
- MAC control, and C11 load-aware autorate.
+ MAC control, and pure-Rust anti-oscillation autorate v2.
 endef
 
 define Package/sqm-npu-policy/conffiles
@@ -31,7 +31,7 @@ endef
 
 define Build/Prepare
 	mkdir -p $(PKG_BUILD_DIR)
-	$(CP) ./src/* $(PKG_BUILD_DIR)/
+	$(CP) ./src/signatures.src $(PKG_BUILD_DIR)/signatures.src
 endef
 
 define Build/Compile

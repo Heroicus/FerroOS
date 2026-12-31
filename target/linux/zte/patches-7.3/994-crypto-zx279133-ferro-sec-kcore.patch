@@ -1,0 +1,141 @@
+Subject: [PATCH] crypto: zx279133: wire ferro-sec-kcore and shim into zx279133-ipsec
+
+Link the verified `#![no_std]` Rust relocatable object `ferro_sec_kcore.o`
+(copied via Kbuild `if_changed,copy` from `ferro_sec_kcore.o.prebuilt`) and
+`zx279133-sec-kcore-shim.o` into `zx279133-ipsec` (using `zx279133-ipsec-core.o`
+to avoid recursive `zx279133-ipsec.o` self-dependency), verify the
+`ferro_sec_kcore_abi_version()` handshake on probe, and route PD status decode,
+GCM split-PD0 ZC/AAD pre-classification, and volatile key zeroization on
+session/tfm teardown through `ferro_sec_*`.
+
+--- a/drivers/crypto/zte/Makefile
++++ b/drivers/crypto/zte/Makefile
+@@ -1,2 +1,8 @@
+ # SPDX-License-Identifier: GPL-2.0-only
+ obj-$(CONFIG_CRYPTO_DEV_ZX279133_IPSEC) += zx279133-ipsec.o
++zx279133-ipsec-y := zx279133-ipsec-core.o zx279133-sec-kcore-shim.o \
++	ferro_sec_kcore.o
++
++targets += ferro_sec_kcore.o
++$(obj)/ferro_sec_kcore.o: $(src)/ferro_sec_kcore.o.prebuilt FORCE
++	$(call if_changed,copy)
+--- a/drivers/crypto/zte/zx279133-ipsec.c
++++ b/drivers/crypto/zte/zx279133-ipsec.c
+@@ -76,6 +76,7 @@
+ #include <uapi/crypto/cryptodev.h>
+ #include <linux/zx279133_sec_direct.h>
+ #include <uapi/linux/zx279133_sec.h>
++#include "ferro_sec_kcore.h"
+ 
+ #define ZX_DRV_NAME			"zx279133-ipsec"
+ #define ZX_CDEV_NAME			"crypto"
+@@ -2666,11 +2667,7 @@
+ 	void __iomem *pd_io = priv->ring_virt + (u32)hw_slot * ZX_DESC_STRIDE;
+ 	u16 raw = be16_to_cpu((__force __be16)__raw_readw(pd_io + ZX_PD_STATUS_OFFSET));
+ 
+-	if (raw == ZX_PD_STATUS_OK)
+-		return 0;
+-	if ((raw & ZX_PD_STATUS_ICV_MASK) == ZX_PD_STATUS_ICV_FAIL)
+-		return -EBADMSG;
+-	return -EIO;
++	return ferro_sec_decode_pd_status(raw);
+ }
+ 
+ struct zx_pd0_batch_acct {
+@@ -3858,6 +3855,10 @@
+ 
+ 	if (ctx->sw_aead)
+ 		crypto_free_aead(ctx->sw_aead);
++	ferro_sec_volatile_zeroize(ctx->enc_key, sizeof(ctx->enc_key));
++	ferro_sec_volatile_zeroize(ctx->dec_key, sizeof(ctx->dec_key));
++	ferro_sec_volatile_zeroize(ctx->auth_key, sizeof(ctx->auth_key));
++	ferro_sec_volatile_zeroize(ctx->nonce, sizeof(ctx->nonce));
+ }
+ 
+ static int zx_gcm_aead_init(struct crypto_aead *tfm)
+@@ -4626,19 +4627,35 @@
+ 	}
+ 
+ 	pay_span = max(pay_in_len, pay_out_len);
+-	if (hw_aad_len > ZX_MAX_PKT_LEN || pay_span > ZX_MAX_PKT_LEN) {
+-		memzero_explicit(iv12, sizeof(iv12));
+-		return zx_aead_do_fallback(req, dir == 0);
+-	}
+-	aad_off = ALIGN(hw_aad_len, 16U);
+-	if (aad_off + pay_span > ZX_MAX_PKT_LEN) {
+-		memzero_explicit(iv12, sizeof(iv12));
+-		return zx_aead_do_fallback(req, dir == 0);
++	{
++		struct ferro_sec_zc_input zc_in = {
++			.pay_in_len = pay_in_len,
++			.pay_out_len = pay_out_len,
++			.total_span = sg_pay_off + pay_span,
++			.aad_len = hw_aad_len,
++			.dcache_line = priv->dcache_line,
++			.dir = dir,
++			.is_rfc4106 = is_rfc4106 ? 1U : 0U,
++			.same_src_dst = (req->src == req->dst) ? 1U : 0U,
++			.hw_unaligned_dma_ok = priv->hw_unaligned_dma_ok ? 1U : 0U,
++			.gcm_dual_dma_ok = priv->gcm_dual_dma_ok ? 1U : 0U,
++			.gcm_ring_aad_ok = priv->gcm_ring_aad_ok ? 1U : 0U,
++			.bpool_ready = (atomic_read_acquire(&priv->bpool_state) ==
++					ZX_BPOOL_READY) ? 1U : 0U,
++		};
++		struct ferro_sec_zc_plan zc_plan = {};
++
++		if (ferro_sec_pd_classify_zc(&zc_in, &zc_plan)) {
++			ferro_sec_volatile_zeroize(iv12, sizeof(iv12));
++			return zx_aead_do_fallback(req, dir == 0);
++		}
++		aad_off = zc_plan.aad_padded_len;
++		stage_aad_in_ring = zc_plan.stage_aad_in_ring != 0;
+ 	}
+ 
+ 	memset(j0, 0, sizeof(j0));
+ 	memcpy(j0, iv12, GCM_AES_IV_SIZE);
+-	memzero_explicit(iv12, sizeof(iv12));
++	ferro_sec_volatile_zeroize(iv12, sizeof(iv12));
+ 	if (priv->gcm_iv_mode == 1)
+ 		put_unaligned_be32(1U, j0 + 12);
+ 
+@@ -4649,9 +4666,6 @@
+ 	prep.authsize = (u16)authsize;
+ 	prep.copy_len = pay_out_len;
+ 	prep.areq = &req->base;
+-
+-	stage_aad_in_ring = (hw_aad_len == 0) ||
+-			    (priv->gcm_ring_aad_ok && aad_off <= ZX_CTX_AAD_MAX);
+ 
+ 	if (stage_aad_in_ring) {
+ 		unsigned int total_span = sg_pay_off + pay_span;
+@@ -5090,6 +5104,7 @@
+ 
+ 	if (ctx->sw_shash)
+ 		crypto_free_shash(ctx->sw_shash);
++	ferro_sec_volatile_zeroize(ctx->auth_key, sizeof(ctx->auth_key));
+ }
+ 
+ static int zx_ahash_setkey(struct crypto_ahash *tfm, const u8 *key,
+@@ -5469,7 +5484,7 @@
+ 	spin_lock_irqsave(&priv->pd1_sess_lock, flags);
+ 	if (likely(priv->ring_virt))
+ 		zx_pd1_sess_wipe_hw(priv, sess_id);
+-	memzero_explicit(sess->raw_enc_key, sizeof(sess->raw_enc_key));
++	ferro_sec_volatile_zeroize(sess->raw_enc_key, sizeof(sess->raw_enc_key));
+ 	sess->owner = NULL;
+ 	sess->alg = ZX_SEC_ALG_NONE;
+ 	sess->is_aead = false;
+@@ -11475,6 +11490,13 @@
+ 	if (READ_ONCE(zx_global_dev))
+ 		return -EBUSY;
+ 
++	if (ferro_sec_kcore_abi_version() != FERRO_SEC_KCORE_ABI_VERSION) {
++		dev_err(dev, "ferro-sec-kcore ABI version mismatch: %u != %u\n",
++			ferro_sec_kcore_abi_version(),
++			FERRO_SEC_KCORE_ABI_VERSION);
++		return -EINVAL;
++	}
++
+ 	ret = dma_set_mask_and_coherent(dev, DMA_BIT_MASK(32));
+ 	if (ret)
+ 		return dev_err_probe(dev, ret, "failed to set 32-bit DMA mask\n");

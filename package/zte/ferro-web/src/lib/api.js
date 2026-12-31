@@ -9,6 +9,8 @@ import {
   TX_TERMINAL_PHASES,
   sanitizeRedirectUrl,
   formatTxDomains,
+  describeTxMutation,
+  formatTxChangeDetails,
   normalizeTxPayload as _normalizeTxPayload,
   isTxFailed,
   isTxPending,
@@ -26,6 +28,8 @@ export {
   TX_DOMAIN_LABELS,
   sanitizeRedirectUrl,
   formatTxDomains,
+  describeTxMutation,
+  formatTxChangeDetails,
   isTxFailed,
   isTxPending,
   isTxTerminal,
@@ -248,6 +252,13 @@ export function createApiClient({ store, fetchImpl = null, onUnauthorized = null
       const tx = normalizeTxPayload(parsed);
       const isTxPath = isTxEndpointPath(pathOnly);
       if (tx && tx.pending) {
+        const hasDesc = Boolean(
+          String(tx.summary || tx.detail || tx.reason || tx.label || tx.message || '').trim()
+        );
+        if (!hasDesc) {
+          const derived = describeTxMutation(pathOnly, body);
+          if (derived) tx.summary = derived;
+        }
         store.setState({ txStatus: tx });
       } else if (tx && TX_TERMINAL_PHASES.has(tx.phase)) {
         const isExplicitTerminal = isTxPath

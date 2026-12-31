@@ -12,6 +12,7 @@ dependencies = [
  "ferro-npu-proxy",
  "ferro-pkg-restore",
  "ferro-upgrade",
+ "ferro-wifi-ctl",
  "zte-hal",
  "zte-iptv",
  "zte-npu-ctl",
@@ -31,6 +32,17 @@ name = "ferro-common"
 version = "3.3.1"
 
 [[package]]
+name = "ferro-fttr"
+version = "3.3.1"
+dependencies = [
+ "ferro-common",
+ "ferro-wifi-ctl",
+ "zte-npu-ctl",
+ "zte-sys",
+ "zwrt-olt",
+]
+
+[[package]]
 name = "ferro-gate"
 version = "3.3.1"
 dependencies = [
@@ -44,6 +56,17 @@ version = "3.3.1"
 dependencies = [
  "ferro-common",
  "zte-sys",
+]
+
+[[package]]
+name = "ferro-mesh"
+version = "3.3.1"
+dependencies = [
+ "ferro-common",
+ "ferro-roam",
+ "ferro-wifi-ctl",
+ "zte-sys",
+ "zwrt-netd",
 ]
 
 [[package]]
@@ -81,6 +104,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "ferro-roam"
+version = "3.3.1"
+dependencies = [
+ "ferro-common",
+ "ferro-wifi-ctl",
+ "zte-sys",
+ "zwrt-netd",
+]
+
+[[package]]
 name = "ferro-upgrade"
 version = "3.3.1"
 dependencies = [
@@ -89,17 +122,30 @@ dependencies = [
 ]
 
 [[package]]
+name = "ferro-wifi-ctl"
+version = "3.3.1"
+dependencies = [
+ "ferro-common",
+ "zte-sys",
+ "zwrt-netd",
+]
+
+[[package]]
 name = "zte-core-bin"
 version = "3.3.1"
 dependencies = [
  "ferro-apid",
+ "ferro-fttr",
  "ferro-gate",
  "ferro-ipsec",
+ "ferro-mesh",
  "ferro-migrate",
  "ferro-npu-proxy",
  "ferro-ops",
  "ferro-pkg-restore",
+ "ferro-roam",
  "ferro-upgrade",
+ "ferro-wifi-ctl",
  "zte-hal",
  "zte-hw-utils",
  "zte-iptv",

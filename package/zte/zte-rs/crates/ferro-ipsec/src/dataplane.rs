@@ -4,7 +4,9 @@
 //! renderer with `nft -c -f` dry-run validation, and `fw4` `wan` zone wiring.
 //!
 //! Note: Does NOT insert `skip_ft_xfrm0` at index 0 of `inet fw4 forward` —
-//! P0-06 `fw4` patch 006 excludes `iifname != "xfrm*" oifname != "xfrm*"` natively.
+//! P0-06 `fw4` patch 006/007 admits `xfrm*` flows to `@ft` (`nf_flow_xmit_xfrm()`)
+//! when `firewall.@defaults[0].flow_offloading_xfrm='1'`, while outer peer ESP
+//! (proto 50) & UDP-4500 NAT-T packets bypass conntrack via scoped `raw` `notrack`.
 
 use std::fs;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
@@ -284,6 +286,15 @@ pub fn setup_xfrm_dev(
     wan_devs: &WanDevs,
     runner: &dyn CmdRunner,
 ) -> Result<(), String> {
+    setup_xfrm_dev_tracked(cfg, wan_devs, runner).map(|_| ())
+}
+
+/// Same as [`setup_xfrm_dev`], returning `Ok(true)` iff `xfrm0` was newly created or recreated.
+pub(crate) fn setup_xfrm_dev_tracked(
+    cfg: &IpsecGwConfig,
+    wan_devs: &WanDevs,
+    runner: &dyn CmdRunner,
+) -> Result<bool, String> {
     let want_parent = wan_devs.xfrm_parent();
     let if_id_str = cfg.if_id.to_string();
     let mtu_str = cfg.mtu.to_string();
@@ -388,7 +399,7 @@ pub fn setup_xfrm_dev(
             ));
         }
     }
-    Ok(())
+    Ok(need_create)
 }
 
 #[derive(Debug, Clone, Default)]
@@ -779,6 +790,31 @@ fn render_remote_bypass_lines(remotes_v4: &[Ipv4Addr], remotes_v6: &[Ipv6Addr]) 
     lines
 }
 
+fn render_raw_notrack_lines(
+    remotes_v4: &[Ipv4Addr],
+    remotes_v6: &[Ipv6Addr],
+    addr_field: &str,
+) -> Vec<String> {
+    let mut lines = Vec::new();
+    for r4 in remotes_v4 {
+        lines.push(format!(
+            "        ip {addr_field} {r4} udp sport 4500 udp dport 4500 counter notrack accept comment \"ipsec-gw-natt-notrack\""
+        ));
+        lines.push(format!(
+            "        ip {addr_field} {r4} ip protocol esp counter notrack accept comment \"ipsec-gw-esp-notrack\""
+        ));
+    }
+    for r6 in remotes_v6 {
+        lines.push(format!(
+            "        ip6 {addr_field} {r6} udp sport 4500 udp dport 4500 counter notrack accept comment \"ipsec-gw-natt-notrack\""
+        ));
+        lines.push(format!(
+            "        ip6 {addr_field} {r6} ip6 nexthdr esp counter notrack accept comment \"ipsec-gw-esp-notrack\""
+        ));
+    }
+    lines
+}
+
 fn render_cn_dns_bypass_line(cfg: &IpsecGwConfig) -> Option<String> {
     match parse_single_ip(&cfg.cn_dns, "cn_dns").ok()? {
         IpAddr::V4(v4) => Some(format!("        ip daddr {v4} return")),
@@ -830,21 +866,53 @@ pub fn render_managed_nft_ruleset(
     out.push_str("    }\n\n");
 
     let remote_lines = render_remote_bypass_lines(remotes_v4, remotes_v6);
+    let raw_pre_lines = render_raw_notrack_lines(remotes_v4, remotes_v6, "saddr");
+    let raw_out_lines = render_raw_notrack_lines(remotes_v4, remotes_v6, "daddr");
 
-    // chain input: explicitly allow inbound native ESP (proto 50) from configured peer(s)
+    // Scoped outer ESP (proto 50) & UDP-4500 NAT-T conntrack bypass (`raw` priority -300).
+    // Only emitted when concrete remote peer IP(s) are known so LAN IPsec VPN clients stay tracked.
+    // Paired with stateless `Allow-IPsec-ESP-Input` + `Allow-IPsec-NAT-T-Input` in `fw4` `input_wan`.
+    if !raw_pre_lines.is_empty() {
+        out.push_str("    chain raw_prerouting {\n");
+        out.push_str("        type filter hook prerouting priority raw; policy accept;\n");
+        out.push_str("        iifname { \"lo\", \"br-lan\", \"xfrm0\" } return\n");
+        for line in &raw_pre_lines {
+            out.push_str(line);
+            out.push('\n');
+        }
+        out.push_str("    }\n\n");
+
+        out.push_str("    chain raw_output {\n");
+        out.push_str("        type filter hook output priority raw; policy accept;\n");
+        out.push_str("        oifname { \"lo\", \"br-lan\", \"xfrm0\" } return\n");
+        for line in &raw_out_lines {
+            out.push_str(line);
+            out.push('\n');
+        }
+        out.push_str("    }\n\n");
+    }
+
+    // chain input: explicitly allow inbound native ESP (proto 50) & UDP-4500 NAT-T from configured peer(s)
     out.push_str("    chain input {\n");
     out.push_str("        type filter hook input priority filter; policy accept;\n");
     if remotes_v4.is_empty() && remotes_v6.is_empty() {
         out.push_str("        meta l4proto esp counter accept comment \"ipsec-gw-esp\"\n");
+        out.push_str("        udp sport 4500 udp dport 4500 counter accept comment \"ipsec-gw-natt\"\n");
     } else {
         for r4 in remotes_v4 {
             out.push_str(&format!(
                 "        ip saddr {r4} ip protocol esp counter accept comment \"ipsec-gw-esp\"\n"
             ));
+            out.push_str(&format!(
+                "        ip saddr {r4} udp sport 4500 udp dport 4500 counter accept comment \"ipsec-gw-natt\"\n"
+            ));
         }
         for r6 in remotes_v6 {
             out.push_str(&format!(
                 "        ip6 saddr {r6} ip6 nexthdr esp counter accept comment \"ipsec-gw-esp\"\n"
+            ));
+            out.push_str(&format!(
+                "        ip6 saddr {r6} udp sport 4500 udp dport 4500 counter accept comment \"ipsec-gw-natt\"\n"
             ));
         }
     }
@@ -953,6 +1021,8 @@ pub fn render_custom_nft_ruleset(
 ) -> String {
     let is_global = cfg.route_mode == "global";
     let remote_lines = render_remote_bypass_lines(remotes_v4, remotes_v6);
+    let raw_pre_lines = render_raw_notrack_lines(remotes_v4, remotes_v6, "saddr");
+    let raw_out_lines = render_raw_notrack_lines(remotes_v4, remotes_v6, "daddr");
     let cn_dns_line = if is_global {
         render_cn_dns_bypass_line(cfg)
     } else {
@@ -998,20 +1068,35 @@ pub fn render_custom_nft_ruleset(
         out.push(raw.to_string());
 
         if let Some(ref chain) = current_chain {
-            if !injected_for_chain
-                && trimmed.starts_with("type ")
-                && trimmed.contains("hook ")
-                && matches!(chain.as_str(), "prerouting" | "output" | "forward")
-            {
-                for rl in &remote_lines {
-                    out.push(rl.clone());
-                }
-                if chain == "output" {
-                    if let Some(ref cn) = cn_dns_line {
-                        out.push(cn.clone());
+            if !injected_for_chain && trimmed.starts_with("type ") && trimmed.contains("hook ") {
+                match chain.as_str() {
+                    "prerouting" | "output" | "forward" => {
+                        for rl in &remote_lines {
+                            out.push(rl.clone());
+                        }
+                        if chain == "output" {
+                            if let Some(ref cn) = cn_dns_line {
+                                out.push(cn.clone());
+                            }
+                        }
+                        injected_for_chain = true;
                     }
+                    "raw_prerouting" if !raw_pre_lines.is_empty() => {
+                        out.push("        iifname { \"lo\", \"br-lan\", \"xfrm0\" } return".to_string());
+                        for rl in &raw_pre_lines {
+                            out.push(rl.clone());
+                        }
+                        injected_for_chain = true;
+                    }
+                    "raw_output" if !raw_out_lines.is_empty() => {
+                        out.push("        oifname { \"lo\", \"br-lan\", \"xfrm0\" } return".to_string());
+                        for rl in &raw_out_lines {
+                            out.push(rl.clone());
+                        }
+                        injected_for_chain = true;
+                    }
+                    _ => {}
                 }
-                injected_for_chain = true;
             }
         }
     }
@@ -1074,8 +1159,36 @@ fn find_wan_zone_spec(pkg: &UciPackage) -> Option<String> {
         .map(|sec| sec.name().map(str::to_string).unwrap_or_else(|| "@zone[1]".to_string()))
 }
 
-/// Add `xfrm0` to firewall `wan` zone `device` list and ensure `Allow-IPsec-ESP-Input` rule
-/// exists for native ESP (proto 50) using zero-fork UCI; reloads `fw4` only if changed.
+fn is_uci_bool_true(v: &str) -> bool {
+    matches!(v, "1" | "true" | "yes" | "on")
+}
+
+fn is_uci_bool_false(v: &str) -> bool {
+    matches!(v, "0" | "false" | "no" | "off")
+}
+
+fn should_enable_flow_offloading_xfrm(pkg: &UciPackage) -> bool {
+    if pkg.resolve_section("@defaults[0]").is_none() {
+        return false;
+    }
+    let flow_sw = pkg
+        .get("@defaults[0]", "flow_offloading")
+        .is_some_and(is_uci_bool_true);
+    let flow_hw = pkg
+        .get("@defaults[0]", "flow_offloading_hw")
+        .is_some_and(is_uci_bool_true);
+    let tunnels_ok = pkg
+        .get("@defaults[0]", "flow_offloading_tunnels")
+        .map(|v| !is_uci_bool_false(v))
+        .unwrap_or(true);
+    (flow_sw || flow_hw) && tunnels_ok
+}
+
+/// Add `xfrm0` to firewall `wan` zone `device` list, enable `flow_offloading_xfrm='1'` when
+/// `flow_offloading` / `flow_offloading_hw` is active (routing inner IPsec flows through
+/// `nf_flow_xmit_xfrm()`), and ensure stateless `Allow-IPsec-ESP-Input` + `Allow-IPsec-NAT-T-Input`
+/// rules exist so `fw4` `input_wan` never drops `ct state untracked` (`raw` `notrack`) outer frames.
+/// Reloads `fw4` only if UCI changed.
 pub fn apply_fw_zone(root: &Path, runner: &dyn CmdRunner) -> Result<bool, String> {
     let fw_path = resolve_root(root, "/etc/config/firewall");
     if !fw_path.exists() {
@@ -1087,11 +1200,21 @@ pub fn apply_fw_zone(root: &Path, runner: &dyn CmdRunner) -> Result<bool, String
         return Ok(false);
     };
     let mut changed = pkg.add_list_unique(&zspec, "device", "xfrm0");
+    if should_enable_flow_offloading_xfrm(&pkg) {
+        changed |= pkg.set("@defaults[0]", "flow_offloading_xfrm", "1");
+    }
     changed |= pkg.ensure_named_section("rule", "ipsec_gw_esp");
     changed |= pkg.set("ipsec_gw_esp", "name", "Allow-IPsec-ESP-Input");
     changed |= pkg.set("ipsec_gw_esp", "src", "wan");
     changed |= pkg.set("ipsec_gw_esp", "proto", "esp");
     changed |= pkg.set("ipsec_gw_esp", "target", "ACCEPT");
+    changed |= pkg.ensure_named_section("rule", "ipsec_gw_natt");
+    changed |= pkg.set("ipsec_gw_natt", "name", "Allow-IPsec-NAT-T-Input");
+    changed |= pkg.set("ipsec_gw_natt", "src", "wan");
+    changed |= pkg.set("ipsec_gw_natt", "proto", "udp");
+    changed |= pkg.set("ipsec_gw_natt", "src_port", "4500");
+    changed |= pkg.set("ipsec_gw_natt", "dest_port", "4500");
+    changed |= pkg.set("ipsec_gw_natt", "target", "ACCEPT");
     if changed {
         pkg.save_if_dirty()
             .map_err(|e| format!("failed saving /etc/config/firewall: {e}"))?;
@@ -1100,7 +1223,40 @@ pub fn apply_fw_zone(root: &Path, runner: &dyn CmdRunner) -> Result<bool, String
     Ok(changed)
 }
 
-/// Remove `xfrm0` from firewall `wan` zone `device` list (and `ipsec_gw_esp` / legacy `ipsec_gw_hook`).
+/// If `xfrm0` was just created/recreated after `fw4` started (e.g. boot or `restart`) and
+/// `flow_offloading_xfrm='1'` is enabled, probe live `flowtable inet fw4 ft` and reload `fw4`
+/// once when `xfrm0` is absent from `@ft` devices.
+pub fn ensure_xfrm_flowtable_member(root: &Path, runner: &dyn CmdRunner) -> bool {
+    let fw_path = resolve_root(root, "/etc/config/firewall");
+    if !fw_path.exists() {
+        return false;
+    }
+    let Ok(pkg) = UciPackage::load(root, "firewall") else {
+        return false;
+    };
+    if !should_enable_flow_offloading_xfrm(&pkg)
+        || !pkg
+            .get("@defaults[0]", "flow_offloading_xfrm")
+            .is_some_and(is_uci_bool_true)
+    {
+        return false;
+    }
+    let Ok(out) = runner.run(
+        "nft",
+        &["list", "flowtable", "inet", "fw4", "ft"],
+        2_000,
+    ) else {
+        return false;
+    };
+    if out.code == 0 && out.stdout.contains("flowtable ft") && !out.stdout.contains("xfrm0") {
+        let _ = runner.run("/etc/init.d/firewall", &["reload"], FW_RELOAD_TIMEOUT_MS);
+        return true;
+    }
+    false
+}
+
+/// Remove `xfrm0` from firewall `wan` zone `device` list, clean `flow_offloading_xfrm`,
+/// and remove `ipsec_gw_esp` / `ipsec_gw_natt` / legacy `ipsec_gw_hook`.
 pub fn remove_fw_zone(root: &Path, runner: &dyn CmdRunner) -> Result<bool, String> {
     let fw_path = resolve_root(root, "/etc/config/firewall");
     if !fw_path.exists() {
@@ -1110,6 +1266,13 @@ pub fn remove_fw_zone(root: &Path, runner: &dyn CmdRunner) -> Result<bool, Strin
         .map_err(|e| format!("failed loading /etc/config/firewall: {e}"))?;
     let mut changed = pkg.delete_section("ipsec_gw_hook");
     changed |= pkg.delete_section("ipsec_gw_esp");
+    changed |= pkg.delete_section("ipsec_gw_natt");
+    if pkg
+        .get("@defaults[0]", "flow_offloading_xfrm")
+        .is_some_and(is_uci_bool_true)
+    {
+        changed |= pkg.delete_option("@defaults[0]", "flow_offloading_xfrm");
+    }
 
     if let Some(zspec) = find_wan_zone_spec(&pkg) {
         let mut devs: Vec<String> = Vec::new();

@@ -31,11 +31,12 @@ pub use clients::{
     load_client_meta, save_client_meta, ClientGroupRecord, ClientMetaStore, CLIENT_META_REL_PATH,
 };
 
-// ---- qos (6 pub) ----
+// ---- qos (6 pub + 1 pub(crate)) ----
 pub use qos::{
     handle_traffic_apps_get, handle_traffic_apps_override, handle_traffic_lowlat,
     handle_traffic_qos_get, handle_traffic_qos_set, handle_traffic_routing_set,
 };
+pub(crate) use qos::handle_traffic_apps_override_with_sysroot;
 
 // ---- pon (3 pub + 1 pub(crate)) ----
 pub use pon::{handle_wan_pon_get, handle_wan_pon_set, has_pon_hardware_node};

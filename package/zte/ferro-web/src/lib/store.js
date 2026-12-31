@@ -147,15 +147,57 @@ export function createStore(initial = {}) {
     });
   }
 
+  const toastTimers = new Map();
+
+  function clearToastTimer(id) {
+    const entry = toastTimers.get(id);
+    if (!entry) return;
+    if (entry.fade) clearTimeout(entry.fade);
+    if (entry.remove) clearTimeout(entry.remove);
+    toastTimers.delete(id);
+  }
+
+  function dismissToast(id) {
+    clearToastTimer(id);
+    if (!state.toasts.some((t) => t.id === id)) return;
+    setState((cur) => ({ toasts: cur.toasts.filter((t) => t.id !== id) }));
+  }
+
   function toast(message, tone = 'info', ttlMs = 3600) {
     const id = ++toastSeq;
-    const next = [...state.toasts.slice(-4), { id, tone, message: String(message || '') }];
-    setState({ toasts: next });
-    if (ttlMs > 0) {
-      setTimeout(() => {
-        setState((cur) => ({ toasts: cur.toasts.filter((t) => t.id !== id) }));
-      }, ttlMs);
+    const rawTtl = Number(ttlMs);
+    const effectiveTtl = Number.isFinite(rawTtl) && rawTtl > 0
+      ? Math.min(rawTtl, 4500)
+      : 3800;
+    const kept = state.toasts.slice(-4);
+    for (const dropped of state.toasts.slice(0, Math.max(0, state.toasts.length - 4))) {
+      clearToastTimer(dropped.id);
     }
+    const next = [...kept, { id, tone, message: String(message || ''), leaving: false }];
+    setState({ toasts: next });
+    const fadeLeadMs = effectiveTtl > 400 ? 240 : 0;
+    const entry = { fade: null, remove: null };
+    if (fadeLeadMs > 0) {
+      entry.fade = setTimeout(() => {
+        if (!state.toasts.some((t) => t.id === id)) {
+          clearToastTimer(id);
+          return;
+        }
+        setState((cur) => ({
+          toasts: cur.toasts.map((t) => (t.id === id ? { ...t, leaving: true } : t)),
+        }));
+        entry.remove = setTimeout(() => {
+          toastTimers.delete(id);
+          setState((cur) => ({ toasts: cur.toasts.filter((t) => t.id !== id) }));
+        }, fadeLeadMs);
+      }, effectiveTtl - fadeLeadMs);
+    } else {
+      entry.remove = setTimeout(() => {
+        toastTimers.delete(id);
+        setState((cur) => ({ toasts: cur.toasts.filter((t) => t.id !== id) }));
+      }, effectiveTtl);
+    }
+    toastTimers.set(id, entry);
     return id;
   }
 
@@ -268,6 +310,7 @@ export function createStore(initial = {}) {
     confirmationPending,
     onConfirmationChange,
     toast,
+    dismissToast,
     setNetworkAlerts,
     openDrawer,
     closeDrawer,

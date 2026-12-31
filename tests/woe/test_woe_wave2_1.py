@@ -20,227 +20,85 @@ import unittest
 
 if __package__:
     from . import test_ps_dispatch as d
-    from .mt76_source import MT76, PATCHES, compile_run, function, trees
+    from .mt76_source import MT76, PATCHES, compile_run, function, run_kcore_cargo_tests, trees
 else:
     import test_ps_dispatch as d
-    from mt76_source import MT76, PATCHES, compile_run, function, trees
+    from mt76_source import MT76, PATCHES, compile_run, function, run_kcore_cargo_tests, trees
 
 
 class Wave21Tests(unittest.TestCase):
+    def test_281_282_283_kcore_offline_proofs(self):
+        """Offline verification of Rust ferro-wifi-kcore BA, WCID split, and v7_drop telemetry."""
+        run_kcore_cargo_tests(
+            "ferro-wifi-kcore",
+            "ba_scheduler_wmm_tids_1s_rate_limit_and_sdo_event_parser",
+            "mt7993_band_split_wcid_allocator_invariants",
+            "telemetry_v7_s3_r16_8slot_histogram_overflow_wtbl_poll_and_txs_guard",
+            "tx_ring_hw_cross_band_and_128_entry_batch_flush",
+        )
+
     def test_281_non_mlo_ps_sync_to_woe_idm_and_wake(self):
-        """Real PS_SYNC Tag 2 + mt7996_zte_woe_ps_event + worker for non-MLO STA."""
-        tree = trees()[2]
-        files = {
-            n: (tree / n).read_text()
-            for n in (
-                "mt76.h",
-                "tx.c",
-                "mt7996/mcu.h",
-                "mt7996/mac.c",
-                "mt7996/mcu.c",
-                "mt7996/zte_woe.c",
-            )
-        }
-        src = files["mt7996/zte_woe.c"]
-        logic = src[
-            src.index("/* Caller holds ps->lock and RCU") : src.index(
-                "static struct mt7996_woe_band *\nmt7996_woe_band_by_txq("
-            )
-        ]
-        hdr = files["mt7996/mcu.h"]
-        pre = d.PRE.replace(
-            "struct mt76_wcid {",
-            "struct mt76_wcid {\n    struct mt76_wcid *def_wcid; unsigned long ps_start, ps_hold_until; u16 tx_inflight_limit;",
-        )
-        pre = pre.replace(
-            "#define MT_WCID_FLAG_PS 0",
-            "#define MT_WCID_FLAG_PS 0\n#define MT_WCID_FLAG_PS_HOLD 2",
-        )
-        pre = pre.replace("u8 flowid_mask;", "u8 flowid_mask, btwt_mask;")
-        pre = pre.replace(
-            "#define wcid_to_sta(w) ((w)?&stas[(w)->idx]:NULL)",
-            """
-static struct ieee80211_sta *wcid_to_sta(struct mt76_wcid *w) {
-    if (!w || !w->sta) return NULL;
-    return &stas[(w->def_wcid ? w->def_wcid : w)->idx];
-}""",
-        )
-        fixture = d.FIXTURE.replace(
-            "int woe_wake_suppressed;", "u64 ps_tag[3]; int woe_wake_suppressed;"
-        )
-        fixture = fixture.replace("*secondary;", "*secondary, *link[2];")
-        fixture = fixture.replace(
-            "return id==0 ? &m->deflink : id==1 ? m->secondary : NULL;",
-            "return (unsigned)id<2 ? m->link[id] : NULL;",
-        )
-        fixture = fixture.replace(
-            "struct {struct mt7996_zte_woe_ctx *woe;",
-            "struct mt76_dev {struct mt7996_zte_woe_ctx *woe; int ps_hold_on, ps_hold_wake, ps_hold_timeout;",
-        )
-        types = src[
-            src.index("#define MT7996_PS_BASE") : src.index("struct mt7996_zte_woe_ctx {")
-        ]
-        extra = r"""
-#define __packed __attribute__((packed))
-typedef u16 __le16;
-#define GENMASK(h,l) ((BIT((h)+1)-1)&~(BIT(l)-1))
-#define FIELD_GET(m,x) ((m)&(x))
-#define le16_to_cpu(x) (x)
-#define atomic64_inc(p) (++*(p))
-#define mt76_zte_woe_active(d) ((d)->woe != NULL)
-#define mt76_worker_schedule(w) ((void)0)
-static int txq_sched_calls;
-#define mt76_sta_txq_schedule(d,w) (++txq_sched_calls)
-#define clear_bit(i,p) (*(p)&=~BIT(i))
-#define smp_mb() ((void)0)
-#define rcu_dereference(p) (p)
-static int test_and_set_bit(int i, unsigned long *p) {
-    int old=test_bit(i,p); *p|=BIT(i); return old;
-}
-static int test_and_clear_bit(int i, unsigned long *p) {
-    int old=test_bit(i,p); *p&=~BIT(i); return old;
-}
-struct mt7996_mcu_rxd {u8 dummy[44];};
-struct tlv {__le16 tag, len; u8 data[];} __packed;
-struct sk_buff {u8 *data; unsigned len;};
-static void skb_pull(struct sk_buff *s, unsigned n) {
-    assert(s->len>=n); s->data+=n; s->len-=n;
-}
-"""
-        case = r"""
-static void send_bitmap(u8 b0, u8 b1) {
-    u8 buf[sizeof(struct mt7996_mcu_ps_sync_event)+6]={0};
-    struct tlv *t=(void *)(buf+sizeof(struct mt7996_mcu_ps_sync_event));
-    struct sk_buff skb={buf, sizeof(buf)};
-    t->tag=UNI_PS_MULTI_CLIENT_INFO_BITMAP; t->len=6;
-    t->data[0]=b0; t->data[1]=b1;
-    mt7996_mcu_rx_ps_sync(&dev, &skb);
-    assert(!skb.len && !readers && !held);
-}
+        """Non-MLO PS_SYNC -> mt7996_zte_woe_ps_event -> IDM fence/wake + TWT safety."""
+        d.run_live_ps_glue(r"""
 int main(void) {
-    (void)wake_after_hold; (void)b;
-    mt7996_woe_ps_init(&ctx.ps, &dev);
-    ctx.ps.tcf = true;
+    struct ieee80211_sta *sta = &stas[7];
+    struct mt7996_sta *msta = sta->drv_priv;
+    struct mt7996_sta_link *ipad = &msta->deflink;
+    struct mt7996_vif mvif = { .woe_link_gen = 1 };
 
-    /* Non-MLO 5G STA on AP MLD (iPad Pro style): wcid=7 (matches HELPERS mock), link_id=1, woe_vport=17. */
-    static struct mt7996_sta ipad = {0};
-    ipad.deflink.sta = &ipad;
-    ipad.deflink.wcid.idx = 7;
-    ipad.deflink.wcid.sta = true;
-    ipad.deflink.wcid.phy_idx = 1;
-    ipad.deflink.wcid.link_id = 1;
-    ipad.deflink.wcid.link_valid = true;
-    ipad.deflink.wcid.def_wcid = &ipad.deflink.wcid;
-    ipad.deflink.woe_vport = 17;
-    ipad.link[1] = &ipad.deflink;
-    stas[7].mlo = false;
-    stas[7].valid_links = BIT(1);
-    stas[7].drv_priv = &ipad;
-    memcpy(stas[7].addr, m1, 6);
-    dev.mt76.wcid[7] = &ipad.deflink.wcid;
-    lease = 1;
-    mt7996_woe_ps_owner(&ctx, &ipad.deflink, stas[7].addr, 17, true);
-    struct mt7996_woe_ps_peer *p = &ctx.ps.peers[1];
-    assert(p->bound && !p->mlo && !p->applied && !p->wanted && !target[17]);
+    init_live_ctx(true);
+    memcpy(sta->addr, M1, 6);
+    sta->wme = true;
+    sta->mlo = false;
+    sta->valid_links = BIT(1);
+    msta->vif = &mvif;
+    msta->woe_authorized = true;
+    ipad->sta = msta;
+    ipad->wcid = (struct mt76_wcid){
+        .idx = 7, .sta = true, .link_valid = true, .phy_idx = 1, .link_id = 1,
+    };
+    ipad->woe_vport = 17;
+    ipad->woe_ptk_ready = true;
+    ipad->woe_mld_secure = true;
+    g_dev.mt76.wcid[7] = &ipad->wcid;
 
-    /* Tag 2 PM=1 on wcid 7: sets MT_WCID_FLAG_PS, tx_inflight_limit=8, fences WOE->IDM! */
-    send_bitmap(BIT(7), 0);
-    assert(test_bit(MT_WCID_FLAG_PS, &ipad.deflink.wcid.flags));
-    assert(ipad.deflink.wcid.tx_inflight_limit == MT_PS_TX_LIMIT);
-    assert(ipad.deflink.woe_ps_span == 16 && ipad.deflink.woe_ps_sleep);
-    drain();
-    assert(target[17] && p->applied && !p->shaped);
+    mt7996_woe_ps_owner(&g_ctx, ipad, M1, 17, true);
+    advance_us(10000);
+    assert(!target_idm[17]);
 
-    /* Tag 2 PM=0 on wcid 7: clears PS/limit and recovers direct WOE with 0ms wake hold! */
-    int before_wake = txq_sched_calls;
-    send_bitmap(0, 0);
-    assert(!test_bit(MT_WCID_FLAG_PS, &ipad.deflink.wcid.flags));
-    assert(ipad.deflink.wcid.tx_inflight_limit == 0);
-    assert(txq_sched_calls > before_wake);
-    drain();
-    assert(!target[17] && !p->applied && !p->wanted);
+    /* Non-MLO PM=1 fences WOE -> IDM cleanly. */
+    ipad->wcid.flags |= BIT(MT_WCID_FLAG_PS);
+    mt7996_zte_woe_ps_event(&g_dev, ipad, true);
+    advance_us(5000);
+    assert(target_idm[17] && !target_doze[17]);
 
-    /* Legacy non-MLD STA (valid_links=0, link_valid=false, no child vport): still tracks PS! */
-    static struct mt7996_sta legacy_sta = {0};
-    legacy_sta.deflink.sta = &legacy_sta;
-    legacy_sta.deflink.wcid.idx = 4;
-    legacy_sta.deflink.wcid.sta = true;
-    legacy_sta.deflink.wcid.link_valid = false;
-    legacy_sta.deflink.wcid.def_wcid = &legacy_sta.deflink.wcid;
-    legacy_sta.link[0] = &legacy_sta.deflink;
-    stas[4].mlo = false;
-    stas[4].valid_links = 0;
-    stas[4].drv_priv = &legacy_sta;
-    dev.mt76.wcid[4] = &legacy_sta.deflink.wcid;
+    /* Non-MLO PM=0 recovers direct WOE with 0ms wake hold. */
+    ipad->wcid.flags &= ~BIT(MT_WCID_FLAG_PS);
+    mt7996_zte_woe_ps_event(&g_dev, ipad, false);
+    advance_us(5000);
+    assert(!target_idm[17]);
 
-    send_bitmap(BIT(4), 0);
-    assert(test_bit(MT_WCID_FLAG_PS, &legacy_sta.deflink.wcid.flags));
-    assert(legacy_sta.deflink.wcid.tx_inflight_limit == MT_PS_TX_LIMIT);
-    send_bitmap(0, 0);
-    assert(!test_bit(MT_WCID_FLAG_PS, &legacy_sta.deflink.wcid.flags));
-    assert(legacy_sta.deflink.wcid.tx_inflight_limit == 0);
+    /* TWT active must NOT trigger early RX PM IDM fence for non-MLO STA
+     * (and bound WOE peer returns false so mac.c performs no unlocked write). */
+    ipad->twt.flowid_mask = 1;
+    assert(!mt7996_zte_woe_rx_pm_event(&g_dev, ipad, 2, sim_now_us));
+    assert(ipad->woe_rx_pm == 0);
+    advance_us(5000);
+    assert(!target_idm[17]);
+    ipad->twt.flowid_mask = 0;
 
-    /* TWT sleep must NOT trigger legacy PS or IDM fence for non-MLO STA. */
-    ipad.deflink.twt.flowid_mask = 1;
-    send_bitmap(BIT(7), 0);
-    assert(!test_bit(MT_WCID_FLAG_PS, &ipad.deflink.wcid.flags));
-    assert(!p->wanted && !target[17]);
-    ipad.deflink.twt.flowid_mask = 0;
-
-    mt7996_woe_ps_stop(&ctx.ps);
+    mt7996_woe_ps_stop(&g_ctx.ps, 2);
+    free(g_kcore_buf);
     return 0;
 }
-"""
-        items = [
-            pre,
-            types,
-            fixture,
-            logic,
-            d.HELPERS,
-            extra,
-            hdr[
-                hdr.index("struct mt7996_mcu_ps_sync_event {") : hdr.index(
-                    "struct mt7996_mcu_thermal_notify {"
-                )
-            ],
-            re.search(r"^#define MT_PS_TX_LIMIT\s+\d+", files["mt76.h"], re.M)[0],
-        ]
-        for path, names in (
-            ("mt76.h", ("mt76_wcid_primary",)),
-            ("tx.c", ("mt76_wcid_ps_hold_clear", "mt76_sta_ps_transition", "mt76_wcid_tx_limit_set")),
-            ("mt7996/mac.c", ("mt7996_mac_sta_ps_update", "mt7996_mac_sta_ps_set")),
-            (
-                "mt7996/mcu.c",
-                ("mt7996_mcu_ps_transition", "mt7996_mcu_ps_bitmap", "mt7996_mcu_rx_ps_sync"),
-            ),
-        ):
-            for name in names:
-                items.append(function(files[path], name))
-        with tempfile.TemporaryDirectory() as tmp:
-            exe = Path(tmp) / "non_mlo_ps"
-            subprocess.run(
-                [
-                    "cc",
-                    "-std=gnu11",
-                    "-Wall",
-                    "-Wextra",
-                    "-Werror",
-                    "-Wno-sign-compare",
-                    "-Wno-unused-variable",
-                    "-Wno-unused-function",
-                    "-Wno-unused-parameter",
-                    "-O2",
-                    "-x",
-                    "c",
-                    "-",
-                    "-o",
-                    exe,
-                ],
-                text=True,
-                input="\n".join(items + [case]),
-                check=True,
-            )
-            subprocess.run([exe], check=True, timeout=8)
+""")
+        # Verify patched mt76 PS_SYNC bitmap hooks when MT76_ARCHIVE/MT76_SOURCE is available.
+        tree = trees()[2]
+        mac = (tree / "mt7996/mac.c").read_text()
+        mcu = (tree / "mt7996/mcu.c").read_text()
+        self.assertIn("mt7996_mcu_ps_bitmap", mcu)
+        self.assertIn("mt7996_mac_sta_ps_set", mac)
+        self.assertIn("mt7996_zte_woe_ps_sync_event", mac + mcu)
 
     def test_281_early_rx_pm_gate_static_guardrails(self):
         mac = (trees()[2] / "mt7996/mac.c").read_text()

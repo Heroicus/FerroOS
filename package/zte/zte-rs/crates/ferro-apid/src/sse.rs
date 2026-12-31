@@ -247,6 +247,7 @@ pub fn event_topic_bit(event: &str) -> TopicMask {
         "sys_backup.delta" => TOPIC_SYS_BACKUP,
         "hwdiag.delta" => TOPIC_HWDIAG,
         "clients_policy.delta" => TOPIC_CLIENTS_POLICY,
+        "gate.delta" => TOPIC_GATE,
         _ => TOPIC_CORE,
     }
 }
@@ -901,5 +902,60 @@ mod tests {
             SseRecv::Event(ev) => assert_eq!(ev.event, "stream.resync"),
             other => panic!("expected stream.resync after shrink, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn gate_delta_and_all_topic_delta_events_map_to_dedicated_topics() {
+        assert_eq!(event_topic_bit("gate.delta"), TOPIC_GATE);
+        assert_eq!(topic_name_to_bit("gate"), TOPIC_GATE);
+        assert_eq!(topic_name_to_bit("topology"), TOPIC_GATE);
+        assert_eq!(topic_name_to_bit("ferro_gate"), TOPIC_GATE);
+
+        // Every registered topic in ALL_TOPICS must round-trip via both topic_name_to_bit
+        // and event_topic_bit("<name>.delta") with a non-zero dedicated topic bit.
+        for &(bit, name) in ALL_TOPICS {
+            assert_ne!(bit, TOPIC_CORE, "topic '{name}' must not be TOPIC_CORE");
+            assert_eq!(topic_name_to_bit(name), bit, "topic_name_to_bit mismatch for '{name}'");
+            let delta_event = format!("{name}.delta");
+            assert_eq!(
+                event_topic_bit(&delta_event),
+                bit,
+                "event_topic_bit('{delta_event}') must match topic bit for '{name}'"
+            );
+        }
+
+        // Legacy overview aliases and global control-plane events preserve expected routing.
+        assert_eq!(event_topic_bit("snapshot.delta"), TOPIC_OVERVIEW);
+        assert_eq!(event_topic_bit("hud.delta"), TOPIC_OVERVIEW);
+        for core_ev in [
+            "tx.state",
+            "blackbox.event",
+            "auth.revoked",
+            "network.alert",
+            "stream.resync",
+        ] {
+            assert_eq!(event_topic_bit(core_ev), TOPIC_CORE, "{core_ev} must stay TOPIC_CORE");
+        }
+
+        // Publishing gate.delta must deliver ONLY to TOPIC_GATE subscribers, never leaking to others.
+        let bus = Arc::new(SseBus::new(4, 16));
+        let sub_overview = bus
+            .subscribe_with_topics("sess-ov".to_string(), None, TOPIC_OVERVIEW)
+            .unwrap();
+        let sub_gate = bus
+            .subscribe_with_topics("sess-gate".to_string(), None, TOPIC_GATE)
+            .unwrap();
+
+        bus.publish("gate.delta", r#"{"nodes":[]}"#.to_string());
+
+        match sub_gate.recv_timeout(Duration::from_millis(50)) {
+            SseRecv::Event(ev) => assert_eq!(ev.event, "gate.delta"),
+            other => panic!("expected gate.delta on gate subscriber, got {other:?}"),
+        }
+        assert_eq!(
+            sub_overview.recv_timeout(Duration::from_millis(20)),
+            SseRecv::Heartbeat,
+            "gate.delta must not leak to overview-only subscriber"
+        );
     }
 }

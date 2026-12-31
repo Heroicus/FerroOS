@@ -18,10 +18,10 @@ export const QUEUE_META = [
 }));
 
 export const QOS_SCENARIOS = [
-  ['smart', '均衡日常', '应用自动识别与 8 队列均衡调度，兼顾交互响应与满速吞吐', 1, 0, 'bbr', 'auto', 1, 'auto'],
+  ['smart', '均衡日常', '应用自动识别与 8 队列均衡调度，兼顾交互响应与满速吞吐', 1, 0, 'bbr', 'auto', 1, 'on'],
   ['gaming', '竞技游戏', '延迟自适应调速与低延迟无线空口队列，优先转发联机对战包', 1, 1, 'bbr', 'gaming', 1, 'on'],
-  ['streaming', '观影直播', '平稳保障 4K 影音与互动直播带宽，降低卡顿与缓冲抖动', 1, 0, 'bbr', 'auto', 1, 'auto'],
-  ['download', '满速下载', '吞吐优先无线调度，充分释放大文件与云盘高速下载带宽', 1, 0, 'bbr', 'throughput', 0, 'auto'],
+  ['streaming', '观影直播', '平稳保障 4K 影音与互动直播带宽，降低卡顿与缓冲抖动', 1, 0, 'bbr', 'auto', 1, 'on'],
+  ['download', '满速下载', '吞吐优先无线调度，充分释放大文件与云盘高速下载带宽', 1, 0, 'bbr', 'throughput', 0, 'on'],
   ['off', '关闭流控', '停用智能队列整形与主动限速，不执行 SQM 队列整形', 0, 0, 'bbr', 'auto', 0, 'off'],
 ].map(([id, label, desc, en, ar, tcp_cc, aql_mode, sq0, ecn]) => ({
   id, label, desc, enabled: Boolean(en), autorate: Boolean(ar), tcp_cc, aql_mode, strict_q0: Boolean(sq0), ecn,
@@ -29,6 +29,16 @@ export const QOS_SCENARIOS = [
 
 export const AQL_OPTS = [['gaming', '电竞低延迟'], ['auto', '均衡自适应'], ['throughput', '极限吞吐']];
 export const ECN_OPTS = [['auto', '自动协商'], ['on', '始终开启'], ['off', '关闭']];
+export const DL_SHAPER_OPTS = [
+  ['hybrid_ecn', '混合 ECN 硬件整形（推荐 · 不限内网）'],
+  ['egress_tm', '纯队列出向整形（极致低延迟 · 同步限内网）'],
+  ['plcr_only', '令牌桶模式'],
+];
+export const DEFAULT_ECN_CE_MARK = true;
+export const DEFAULT_ECN_CIR_PCT = 94;
+export const DEFAULT_ELEPHANT_MB = 128;
+export const DEFAULT_AUTORATE_MAX_PCT = 100;
+export const DEFAULT_DL_SHAPER_MODE = 'hybrid_ecn';
 
 export const clean = (v) => String(v ?? '').replace(/[\t\r\n]+/g, ' ').trim();
 
@@ -46,9 +56,90 @@ export function normAql(raw) {
 
 export const aqlText = (m) => (AQL_OPTS.find(([k]) => k === normAql(m))?.[1] || '均衡自适应').replace(/\s*\([^)]+\)/, '');
 
-export const normEcn = (v) => (v === true || v === 1 || v === '1' || v === 'on')
-  ? 'on'
-  : (v === false || v === 0 || v === '0' || v === 'off') ? 'off' : 'auto';
+export function normEcn(v, fallback = DEFAULT_ECN_CE_MARK ? 'on' : 'off') {
+  if (v === true || v === 1) return 'on';
+  if (v === false || v === 0) return 'off';
+  const s = String(v ?? '').trim().toLowerCase();
+  if (s === '1' || s === 'true' || s === 'yes' || s === 'on') return 'on';
+  if (s === '0' || s === 'false' || s === 'no' || s === 'off') return 'off';
+  if (s === 'auto') return 'auto';
+  return fallback;
+}
+
+export function normDlShaperMode(raw, legacyPipeMode) {
+  const v = String(raw || '').trim().toLowerCase();
+  if (v === 'hybrid_ecn' || v === 'egress_tm' || v === 'plcr_only') return v;
+  if (String(legacyPipeMode || '').trim().toLowerCase() === 'ssch') return 'egress_tm';
+  return DEFAULT_DL_SHAPER_MODE;
+}
+
+export function dlShaperShortText(raw) {
+  const m = normDlShaperMode(raw);
+  return m === 'egress_tm' ? '纯队列出向整形' : m === 'plcr_only' ? '令牌桶模式' : '混合 ECN 整形';
+}
+
+export function dlShaperDesc(raw, { ecnCirPct = DEFAULT_ECN_CIR_PCT, elephantMb = DEFAULT_ELEPHANT_MB } = {}) {
+  const m = normDlShaperMode(raw);
+  if (m === 'egress_tm') return `纯队列出向硬件调度，延迟极低但同步限制内网出向速率（大象流阈值 ${elephantMb} MB）`;
+  if (m === 'plcr_only') return `基础硬件令牌桶整形，不限制内网互访带宽（大象流阈值 ${elephantMb} MB）`;
+  return `ECN 软标记阈值 ${ecnCirPct}% · 大象流阈值 ${elephantMb} MB，兼顾低延迟与内网满速互访`;
+}
+
+export function readBoundedInt(raw, min, max, fallback) {
+  if (raw === null || raw === undefined || raw === '' || typeof raw === 'boolean') return fallback;
+  const n = Number(raw);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.max(min, Math.min(max, Math.round(n)));
+}
+
+export function readDlTelemetry(data) {
+  const live = data?.sqm_live || {};
+  const ar = live.autorate || {};
+  const firstNum = (...vals) => {
+    for (const v of vals) {
+      if (v !== null && v !== undefined && v !== '' && typeof v !== 'boolean') {
+        const n = Number(v);
+        if (Number.isFinite(n) && n >= 0) return n;
+      }
+    }
+    return null;
+  };
+  const rawCeiling = firstNum(data?.autorate_ceiling_mem_kbps, live.autorate_ceiling_mem_kbps, ar.ceiling_mem_kbps);
+  const ceilingKbps = rawCeiling != null && rawCeiling > 0 ? rawCeiling : null;
+  const cbsBytes = firstNum(data?.plcr4095_cbs_bytes, live.plcr4095_cbs_bytes);
+  const yellowEcnPkts = firstNum(data?.plcr4095_yellow_ecn_pkts, live.plcr4095_yellow_ecn_pkts);
+  const redDropPkts = firstNum(data?.plcr4095_red_drop_pkts, live.plcr4095_red_drop_pkts);
+  const available = ceilingKbps != null || cbsBytes != null || yellowEcnPkts != null || redDropPkts != null;
+  return { available, ceilingKbps, cbsBytes, yellowEcnPkts, redDropPkts };
+}
+
+function fmtKib(bytes) {
+  const kib = Number(bytes) / 1024;
+  return `${Math.abs(kib - Math.round(kib)) < 0.05 ? Math.round(kib) : kib.toFixed(1)} KiB`;
+}
+
+export function renderDlTelemetryStrip(tel, autorateEnabled) {
+  if (!tel?.available) return null;
+  const ceilVal = tel.ceilingKbps != null ? `${(tel.ceilingKbps / 1000).toFixed(1)} Mbps` : (autorateEnabled ? '学习中' : '—');
+  const ceilSub = tel.ceilingKbps != null ? '动态调速已记忆稳定上限' : '满载探测后自动收敛记忆';
+  const cbsVal = tel.cbsBytes != null ? fmtKib(tel.cbsBytes) : '—';
+  const cbsSub = tel.cbsBytes != null ? '硬件突发平滑缓存窗口' : '下行整形生效后上报';
+  const hasPktStats = tel.yellowEcnPkts != null || tel.redDropPkts != null;
+  const ecnDropVal = hasPktStats
+    ? `${tel.yellowEcnPkts != null ? fmtCount(tel.yellowEcnPkts) : '—'} / ${tel.redDropPkts != null ? fmtCount(tel.redDropPkts) : '—'} 包`
+    : '—';
+  const ecnDropSub = tel.redDropPkts > 0
+    ? '存在拥塞硬丢包'
+    : tel.yellowEcnPkts > 0 ? 'ECN 软降速平稳生效' : '拥塞标记与丢包计数';
+  const mkCell = (label, val, sub, danger = false) => h('div', { class: 'metric-cell', 'data-key': label },
+    h('span', { class: 't-caption t-muted' }, label),
+    h('strong', { class: `mono t-body${danger ? ' t-danger' : ''}` }, val),
+    h('span', { class: 't-caption t-muted' }, sub));
+  return h('div', { class: 'grid-3 qos-dl-telemetry' },
+    mkCell('动态天花板', ceilVal, ceilSub),
+    mkCell('下行突发桶', cbsVal, cbsSub),
+    mkCell('ECN 软标记 / 硬丢包', ecnDropVal, ecnDropSub, Boolean(tel.redDropPkts > 0)));
+}
 
 export function detectScenario(d) {
   const p = String(d?.profile || '').trim().toLowerCase();

@@ -41,13 +41,15 @@ pub use pon::{
     parse_ponctl_output, read_l2br_debugfs_state, L2brDebugfsState, LivePonDetail,
 };
 pub use sqm::{
-    export_live_apps_json, fetch_lowlat_status_json, fetch_sqm_status_json, LIVE_APP_RESYNC_GAP_MS,
-    LIVE_APP_TTL_MS,
+    export_live_apps_json, fetch_lowlat_status_json, fetch_sqm_status_json,
+    read_sqm_downlink_telemetry, SqmDownlinkTelemetry, LIVE_APP_RESYNC_GAP_MS, LIVE_APP_TTL_MS,
 };
 pub use system::fs_avail_bytes;
 pub(crate) use system::read_soc_temp_millic_in;
+#[cfg(test)]
+pub(crate) use wireless::wifi7_cache_generation;
 pub use wireless::{
     fetch_bridge_wired_fdb, fetch_live_wifi_bands, fetch_mru_status_json,
-    fetch_wifi7_status_json, fetch_wifi_clients_map, format_wired_port_label, LiveWifiBand,
-    WifiClientInfo,
+    fetch_wifi7_status_json, fetch_wifi_clients_map, format_wired_port_label,
+    wifi7_status_is_transient, LiveWifiBand, WifiClientInfo,
 };

@@ -17,6 +17,67 @@ use crate::regs::{self, gpon, top, xgpon, IndirBase};
 pub const ZX201_IOC_READ: u32 = 0x35;
 pub const ZX201_IOC_WRITE: u32 = 0x36;
 pub const ZX201_IOC_READ1: u32 = 0x37;
+/// Kernel laser lease watchdog ioctl (`_IOWR('z', 0x37, Zx201SpiRequest)` = `0xC010_7A37`,
+/// matching `433-mfd-zx279201.patch`).
+pub const ZX201_IOC_LASER_LEASE: u32 = 0xC010_7A37;
+/// Minimum and maximum kernel-clamped laser lease duration in milliseconds.
+pub const ZX201_LASER_LEASE_MIN_MS: u32 = 500;
+pub const ZX201_LASER_LEASE_MAX_MS: u32 = 30_000;
+
+const _: () = assert!(
+    ZX201_IOC_LASER_LEASE
+        == ((3u32 << 30)
+            | ((std::mem::size_of::<Zx201SpiRequest>() as u32) << 16)
+            | ((b'z' as u32) << 8)
+            | 0x37u32)
+);
+
+/// Kernel `ZX201_IOC_LASER_LEASE` state tracked per SPI bus instance.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum LaserLeaseState {
+    #[default]
+    Idle,
+    Armed,
+    Unsupported,
+    Error,
+}
+
+impl LaserLeaseState {
+    pub const fn as_str(self, lease_lost: bool) -> &'static str {
+        if lease_lost {
+            return "forced_off";
+        }
+        match self {
+            Self::Idle => "idle",
+            Self::Armed => "armed",
+            Self::Unsupported => "unsupported",
+            Self::Error => "error",
+        }
+    }
+}
+
+/// Outcome of a single `ZX201_IOC_LASER_LEASE` ioctl call.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LaserLeaseResult {
+    /// Lease armed/renewed (`> 0` effective ms) or disarmed (`0`).
+    Ok(u32),
+    /// Kernel driver does not support `ZX201_IOC_LASER_LEASE` (`-ENOTTY`).
+    Unsupported,
+    /// Kernel forced the 1490 nm laser off because a prior lease expired (`-ETIMEDOUT`).
+    TimedOut,
+    /// Other kernel errno (positive errno code).
+    Err(i32),
+}
+
+/// Snapshot of the tracked kernel laser lease state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct LaserLeaseStatus {
+    pub state: LaserLeaseState,
+    pub timeout_ms: u32,
+    pub lease_lost: bool,
+    pub lease_forced: u32,
+    pub last_errno: i32,
+}
 
 /// Low-byte flag bits placed in `Zx201SpiRequest::addr[3]`.
 pub const SPI_FLAG_READ: u8 = 0x00;
@@ -105,6 +166,20 @@ impl Zx201SpiRequest {
             mode: 0,
             addr: Self::encode_addr(spi_word_addr, SPI_FLAG_WRITE),
             write_data: val.to_be_bytes(),
+            reserved: [0; 2],
+            read_data: [0; 4],
+        }
+    }
+
+    /// Builds a `ZX201_IOC_LASER_LEASE` (`0xC010_7A37`) request with Big-Endian `timeout_ms`
+    /// (`0` disarms the lease; non-zero arms/renews for `500..=30000` ms).
+    #[inline]
+    pub const fn new_laser_lease(timeout_ms: u32) -> Self {
+        Self {
+            bus: 0,
+            mode: 0,
+            addr: [0; 4],
+            write_data: timeout_ms.to_be_bytes(),
             reserved: [0; 2],
             read_data: [0; 4],
         }
@@ -321,6 +396,17 @@ pub trait Zx279201Bus: Send + Sync {
         0
     }
 
+    /// Invokes `ZX201_IOC_LASER_LEASE` (`0xC010_7A37`): `timeout_ms > 0` arms/renews the kernel
+    /// 1490 nm laser watchdog (`500..=30000 ms`), and `timeout_ms == 0` disarms it.
+    fn laser_lease_ioctl(&self, _timeout_ms: u32) -> LaserLeaseResult {
+        LaserLeaseResult::Unsupported
+    }
+
+    /// Returns the bus's tracked laser lease state snapshot.
+    fn laser_lease_status(&self) -> LaserLeaseStatus {
+        LaserLeaseStatus::default()
+    }
+
     /// Checks hardware readback of the FPP TXDisable interlock (`0x030400` bit 0, `pondis_soft`).
     /// Legacy `0x004400` aliases TOP CRM `0x000000` (`0x40104051` on stock with laser ON) on
     /// ZX279201 (`0x201d`) and is not a TXDisable gate.
@@ -382,9 +468,10 @@ mod linux_ffi {
     pub const EAGAIN: i32 = 11;
     const EBUSY: i32 = 16;
     pub const ENODEV: i32 = 19;
-    const ENOTTY: i32 = 25;
+    pub const ENOTTY: i32 = 25;
     const ENOSYS: i32 = 38;
     const EOPNOTSUPP: i32 = 95;
+    pub const ETIMEDOUT: i32 = 110;
 
     #[repr(C)]
     #[derive(Clone, Copy)]
@@ -769,6 +856,7 @@ pub struct LinuxSpiBus {
     /// the laser back off immediately after clearing PONDIS.
     #[allow(dead_code)]
     fd: Mutex<Option<i32>>,
+    lease_status: Mutex<LaserLeaseStatus>,
 }
 
 impl LinuxSpiBus {
@@ -786,6 +874,7 @@ impl LinuxSpiBus {
             reset_epoch: AtomicUsize::new(0),
             io_lock: Mutex::new(()),
             fd: Mutex::new(None),
+            lease_status: Mutex::new(LaserLeaseStatus::default()),
         }
     }
 
@@ -879,6 +968,99 @@ impl LinuxSpiBus {
             self.dev_path.display()
         )))
     }
+
+    #[cfg(target_os = "linux")]
+    fn exec_laser_lease_ioctl(&self, timeout_ms: u32) -> LaserLeaseResult {
+        let Ok(_io_guard) = self.io_lock.lock() else {
+            return LaserLeaseResult::Err(5);
+        };
+        let Ok(mut fd_guard) = self.fd.lock() else {
+            return LaserLeaseResult::Err(5);
+        };
+        let fd = match *fd_guard {
+            Some(fd) => fd,
+            None => match linux_ffi::open_dev(&self.dev_path) {
+                Ok(fd) => {
+                    *fd_guard = Some(fd);
+                    fd
+                }
+                Err(e) => {
+                    let code = e.raw_os_error().unwrap_or(linux_ffi::ENODEV);
+                    if let Ok(mut st) = self.lease_status.lock() {
+                        st.state = LaserLeaseState::Error;
+                        st.last_errno = code;
+                    }
+                    return LaserLeaseResult::Err(code);
+                }
+            },
+        };
+        let mut req = Zx201SpiRequest::new_laser_lease(timeout_ms);
+        let rc = unsafe {
+            linux_ffi::ioctl(
+                fd,
+                ZX201_IOC_LASER_LEASE as std::os::raw::c_ulong,
+                &mut req as *mut Zx201SpiRequest,
+            )
+        };
+        if rc >= 0 {
+            let effective_ms = req.read_value_le();
+            if let Ok(mut st) = self.lease_status.lock() {
+                if timeout_ms == 0 {
+                    st.state = LaserLeaseState::Idle;
+                    st.timeout_ms = 0;
+                    st.lease_lost = false;
+                    st.last_errno = 0;
+                } else {
+                    st.state = LaserLeaseState::Armed;
+                    st.timeout_ms = effective_ms;
+                    st.last_errno = 0;
+                }
+            }
+            return LaserLeaseResult::Ok(effective_ms);
+        }
+        let code = std::io::Error::last_os_error().raw_os_error().unwrap_or(5);
+        if matches!(code, linux_ffi::EBADF | linux_ffi::ENODEV) {
+            if let Some(stale) = fd_guard.take() {
+                unsafe {
+                    linux_ffi::close(stale);
+                }
+            }
+        }
+        if let Ok(mut st) = self.lease_status.lock() {
+            match code {
+                linux_ffi::ENOTTY => {
+                    st.state = LaserLeaseState::Unsupported;
+                    st.timeout_ms = 0;
+                    st.last_errno = 0;
+                    return LaserLeaseResult::Unsupported;
+                }
+                linux_ffi::ETIMEDOUT => {
+                    if !st.lease_lost {
+                        st.lease_lost = true;
+                        st.lease_forced = st.lease_forced.saturating_add(1);
+                    }
+                    st.timeout_ms = 0;
+                    st.last_errno = code;
+                    return LaserLeaseResult::TimedOut;
+                }
+                other => {
+                    st.state = LaserLeaseState::Error;
+                    st.last_errno = other;
+                    return LaserLeaseResult::Err(other);
+                }
+            }
+        }
+        LaserLeaseResult::Err(code)
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn exec_laser_lease_ioctl(&self, _timeout_ms: u32) -> LaserLeaseResult {
+        if let Ok(mut st) = self.lease_status.lock() {
+            st.state = LaserLeaseState::Unsupported;
+            st.timeout_ms = 0;
+        }
+        LaserLeaseResult::Unsupported
+    }
 }
 
 impl Zx279201Bus for LinuxSpiBus {
@@ -938,6 +1120,17 @@ impl Zx279201Bus for LinuxSpiBus {
 
     fn ux3326_reset_epoch(&self) -> usize {
         self.reset_epoch.load(Ordering::SeqCst)
+    }
+
+    fn laser_lease_ioctl(&self, timeout_ms: u32) -> LaserLeaseResult {
+        self.exec_laser_lease_ioctl(timeout_ms)
+    }
+
+    fn laser_lease_status(&self) -> LaserLeaseStatus {
+        self.lease_status
+            .lock()
+            .map(|st| *st)
+            .unwrap_or_default()
     }
 
     fn is_laser_allowed(&self) -> bool {
@@ -1071,6 +1264,14 @@ struct IndirEngineState {
     last_write_offsets: Vec<u32>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum SimLaserLeaseMode {
+    #[default]
+    Normal,
+    Unsupported,
+    Err(i32),
+}
+
 #[derive(Debug, Default)]
 struct InMemoryState {
     reset_epoch: usize,
@@ -1082,6 +1283,10 @@ struct InMemoryState {
     xgpon_rx_fifo: HashMap<u8, VecDeque<SimulatedXgponPloamRx>>,
     gpon_tx_log: Vec<SimulatedPloamTx>,
     xgpon_tx_log: Vec<SimulatedPloamTx>,
+    lease_status: LaserLeaseStatus,
+    lease_mode: SimLaserLeaseMode,
+    lease_forced_off_hw: bool,
+    lease_calls: Vec<u32>,
 }
 
 /// Deterministic in-memory ZX279201 silicon register & indirect RAM simulator.
@@ -1244,6 +1449,39 @@ impl InMemoryBus {
         self.state.lock().unwrap().xgpon_tx_log.clone()
     }
 
+    /// Configures whether simulated `ZX201_IOC_LASER_LEASE` returns `-ENOTTY` (older kernel).
+    pub fn set_laser_lease_unsupported(&self, unsupported: bool) {
+        let mut st = self.state.lock().unwrap();
+        st.lease_mode = if unsupported {
+            SimLaserLeaseMode::Unsupported
+        } else {
+            SimLaserLeaseMode::Normal
+        };
+    }
+
+    /// Configures an explicit errno returned by simulated `ZX201_IOC_LASER_LEASE` (`None` restores normal).
+    pub fn set_laser_lease_error(&self, errno: Option<i32>) {
+        let mut st = self.state.lock().unwrap();
+        st.lease_mode = match errno {
+            Some(e) => SimLaserLeaseMode::Err(e),
+            None => SimLaserLeaseMode::Normal,
+        };
+    }
+
+    /// Simulates kernel `zx201_laser_lease_expire()`: forces hardware laser off and latches
+    /// `-ETIMEDOUT` for subsequent non-zero `ZX201_IOC_LASER_LEASE` renewals until disarmed (`0`).
+    pub fn inject_laser_lease_timeout(&self) {
+        self.set_laser_allowed(false);
+        let mut st = self.state.lock().unwrap();
+        st.lease_forced_off_hw = true;
+        st.lease_status.timeout_ms = 0;
+    }
+
+    /// Returns all `timeout_ms` values passed to `ZX201_IOC_LASER_LEASE` in chronological order.
+    pub fn laser_lease_calls(&self) -> Vec<u32> {
+        self.state.lock().unwrap().lease_calls.clone()
+    }
+
     fn load_gpon_ploamu_head(st: &mut InMemoryState, pon: u8) {
         let head = st.gpon_rx_fifo.get(&pon).and_then(|q| q.front().copied());
         let off = (pon as u32) * regs::PON_SPI_STRIDE;
@@ -1295,6 +1533,7 @@ impl InMemoryBus {
         }
         // Check PUB URSM / MPMG / MOPC / MIPC
         let pub_engines: &[(u32, u32, u32, u32, usize)] = &[
+            (0x040005, 0, 29, 0x1ff, 1),
             (0x041005, regs::PUB_URSM_SPI_STRIDE, 29, 0x1ff, 1),
             (0x040305, regs::PUB_URSM_SPI_STRIDE, 29, 0x1ff, 2),
             (0x041105, regs::PUB_URSM_SPI_STRIDE, 28, 0xff, 1),
@@ -1559,6 +1798,51 @@ impl Zx279201Bus for InMemoryBus {
 
     fn is_laser_allowed(&self) -> bool {
         self.laser_allowed.load(Ordering::SeqCst)
+    }
+
+    fn laser_lease_ioctl(&self, timeout_ms: u32) -> LaserLeaseResult {
+        let mut st = self.state.lock().unwrap();
+        st.lease_calls.push(timeout_ms);
+        match st.lease_mode {
+            SimLaserLeaseMode::Unsupported => {
+                st.lease_status.state = LaserLeaseState::Unsupported;
+                st.lease_status.timeout_ms = 0;
+                st.lease_status.last_errno = 0;
+                return LaserLeaseResult::Unsupported;
+            }
+            SimLaserLeaseMode::Err(e) => {
+                st.lease_status.state = LaserLeaseState::Error;
+                st.lease_status.last_errno = e;
+                return LaserLeaseResult::Err(e);
+            }
+            SimLaserLeaseMode::Normal => {}
+        }
+        if timeout_ms == 0 {
+            st.lease_forced_off_hw = false;
+            st.lease_status.state = LaserLeaseState::Idle;
+            st.lease_status.timeout_ms = 0;
+            st.lease_status.lease_lost = false;
+            st.lease_status.last_errno = 0;
+            return LaserLeaseResult::Ok(0);
+        }
+        if st.lease_forced_off_hw {
+            if !st.lease_status.lease_lost {
+                st.lease_status.lease_lost = true;
+                st.lease_status.lease_forced = st.lease_status.lease_forced.saturating_add(1);
+            }
+            st.lease_status.timeout_ms = 0;
+            st.lease_status.last_errno = 110; // Linux ETIMEDOUT
+            return LaserLeaseResult::TimedOut;
+        }
+        let clamped = timeout_ms.clamp(ZX201_LASER_LEASE_MIN_MS, ZX201_LASER_LEASE_MAX_MS);
+        st.lease_status.state = LaserLeaseState::Armed;
+        st.lease_status.timeout_ms = clamped;
+        st.lease_status.last_errno = 0;
+        LaserLeaseResult::Ok(clamped)
+    }
+
+    fn laser_lease_status(&self) -> LaserLeaseStatus {
+        self.state.lock().unwrap().lease_status
     }
 
     fn set_laser_allowed_state(&self, allowed: bool) {
@@ -3925,5 +4209,90 @@ mod tests {
         ));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn zx201_ioc_laser_lease_abi_and_state_machine() {
+        // Exact Linux _IOWR('z', 0x37, struct zx201_miniolt_request) ABI check
+        assert_eq!(ZX201_IOC_LASER_LEASE, 0xC010_7A37);
+        assert_eq!(std::mem::size_of::<Zx201SpiRequest>(), 16);
+
+        let req_arm = Zx201SpiRequest::new_laser_lease(5_000);
+        assert_eq!(req_arm.bus, 0);
+        assert_eq!(req_arm.mode, 0);
+        assert_eq!(req_arm.addr, [0, 0, 0, 0]);
+        assert_eq!(req_arm.reserved, [0, 0]);
+        assert_eq!(req_arm.write_data, 5_000u32.to_be_bytes());
+        assert_eq!(req_arm.write_value_be(), 5_000);
+
+        let req_disarm = Zx201SpiRequest::new_laser_lease(0);
+        assert_eq!(req_disarm.write_data, [0, 0, 0, 0]);
+
+        let bus = InMemoryBus::new_zx279201();
+        assert_eq!(bus.laser_lease_status().state, LaserLeaseState::Idle);
+        assert_eq!(LaserLeaseState::Idle.as_str(false), "idle");
+
+        // Arm & clamp checks (500..=30000 ms)
+        assert_eq!(bus.laser_lease_ioctl(100), LaserLeaseResult::Ok(500));
+        assert_eq!(bus.laser_lease_ioctl(60_000), LaserLeaseResult::Ok(30_000));
+        assert_eq!(bus.laser_lease_ioctl(5_000), LaserLeaseResult::Ok(5_000));
+        let st = bus.laser_lease_status();
+        assert_eq!(st.state, LaserLeaseState::Armed);
+        assert_eq!(st.timeout_ms, 5_000);
+        assert!(!st.lease_lost);
+        assert_eq!(st.lease_forced, 0);
+        assert_eq!(st.state.as_str(st.lease_lost), "armed");
+
+        // Kernel timeout expiry forces laser off and returns TimedOut on renewal
+        bus.set_laser_allowed(true);
+        bus.write32(gpon::GDTX_TX_CFG, 0x36).unwrap();
+        assert!(!bus.is_laser_disabled_hw().unwrap());
+        bus.inject_laser_lease_timeout();
+        assert!(bus.is_laser_disabled_hw().unwrap());
+        assert_eq!(bus.laser_lease_ioctl(5_000), LaserLeaseResult::TimedOut);
+        let st_lost = bus.laser_lease_status();
+        assert!(st_lost.lease_lost);
+        assert_eq!(st_lost.lease_forced, 1);
+        assert_eq!(st_lost.state.as_str(st_lost.lease_lost), "forced_off");
+        // Second renewal while lost does not double-increment lease_forced
+        assert_eq!(bus.laser_lease_ioctl(5_000), LaserLeaseResult::TimedOut);
+        assert_eq!(bus.laser_lease_status().lease_forced, 1);
+
+        // Disarm clears lease_lost and returns to Idle
+        assert_eq!(bus.laser_lease_ioctl(0), LaserLeaseResult::Ok(0));
+        let st_idle = bus.laser_lease_status();
+        assert_eq!(st_idle.state, LaserLeaseState::Idle);
+        assert!(!st_idle.lease_lost);
+        assert_eq!(st_idle.lease_forced, 1);
+
+        // Error state & recovery
+        bus.set_laser_lease_error(Some(16)); // EBUSY
+        assert_eq!(bus.laser_lease_ioctl(5_000), LaserLeaseResult::Err(16));
+        assert_eq!(bus.laser_lease_status().state, LaserLeaseState::Error);
+        assert_eq!(bus.laser_lease_status().last_errno, 16);
+        assert_eq!(LaserLeaseState::Error.as_str(false), "error");
+        bus.set_laser_lease_error(None);
+        assert_eq!(bus.laser_lease_ioctl(5_000), LaserLeaseResult::Ok(5_000));
+        assert_eq!(bus.laser_lease_status().state, LaserLeaseState::Armed);
+
+        // Unsupported (-ENOTTY)
+        bus.set_laser_lease_unsupported(true);
+        assert_eq!(bus.laser_lease_ioctl(5_000), LaserLeaseResult::Unsupported);
+        assert_eq!(bus.laser_lease_status().state, LaserLeaseState::Unsupported);
+        assert_eq!(LaserLeaseState::Unsupported.as_str(false), "unsupported");
+        assert_eq!(bus.laser_lease_calls().len(), 9);
+    }
+
+    #[test]
+    fn in_memory_bus_simulates_pub_ursm_0x040005_engine() {
+        let bus = InMemoryBus::new_zx279201();
+        // Write rsm_des_0 (mem_id=0x01, idx=0x0100) = 1 (ETH)
+        bus.write32(0x040005, (0x01u32 << 20) | 0x0100).unwrap();
+        bus.write32(0x040007, 1).unwrap();
+        assert_eq!(bus.read32(0x040006).unwrap() & 1, 1);
+        // Read back with bit 29 = 1
+        bus.write32(0x040005, (1u32 << 29) | (0x01u32 << 20) | 0x0100).unwrap();
+        assert_eq!(bus.read32(0x040006).unwrap() & 1, 1);
+        assert_eq!(bus.read32(0x040007).unwrap(), 1);
     }
 }

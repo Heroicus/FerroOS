@@ -348,11 +348,24 @@ test('runtime scripts wire uhttpd.main.listen_http in init.d/ferro-apid and inst
   assert.ok(initScript.includes('--listen-http "[::]:${http_port}"'), 'init.d/ferro-apid must pass dynamic http_port');
 
   const hotplug = fs.readFileSync(path.join(REPO_ROOT, 'package/zte/zte-core/files/etc/hotplug.d/net/95-ferro-iface-limits'), 'utf8');
-  assert.ok(hotplug.includes('config_load ferro_iface_limits'));
-  assert.ok(hotplug.includes('handle 7f00:'));
-  assert.ok(hotplug.includes('pref 49150'));
-  assert.ok(hotplug.includes('handle 0x7f01'));
-  assert.ok(hotplug.includes('matchall action police rate'), 'hotplug tc matchall must include action keyword');
+  assert.ok(hotplug.includes('/etc/config/ferro_iface_limits'), 'hotplug must guard on /etc/config/ferro_iface_limits');
+  assert.ok(
+    hotplug.includes('/usr/sbin/ferro-ops iface-limits --dev "$INTERFACE" --action "$ACTION"'),
+    'thin hotplug wrapper must delegate to /usr/sbin/ferro-ops iface-limits'
+  );
+
+  const ifaceLimitsRs = fs.readFileSync(path.join(REPO_ROOT, 'package/zte/zte-rs/crates/ferro-ops/src/iface_limits.rs'), 'utf8');
+  assert.ok(ifaceLimitsRs.includes('UciPackage::load(root, "ferro_iface_limits")'), 'iface_limits.rs must load ferro_iface_limits UCI');
+  assert.ok(ifaceLimitsRs.includes('pub const MAX_LIMIT_MBPS: u64 = 2_500;'), 'iface_limits.rs must define 2500 Mbps clamp');
+  assert.ok(ifaceLimitsRs.includes('.min(MAX_LIMIT_MBPS)'), 'iface_limits.rs must enforce 2500 Mbps clamping');
+  assert.ok(ifaceLimitsRs.includes('pub const TC_EGRESS_HANDLE: &str = "7f00:";'), 'iface_limits.rs must manage egress handle 7f00:');
+  assert.ok(ifaceLimitsRs.includes('pub const TC_INGRESS_PREF: &str = "49150";'), 'iface_limits.rs must use ingress pref 49150');
+  assert.ok(ifaceLimitsRs.includes('pub const TC_INGRESS_HANDLE: &str = "0x7f01";'), 'iface_limits.rs must manage ingress handle 0x7f01');
+  assert.ok(ifaceLimitsRs.includes('tc_output_has_managed_egress'), 'iface_limits.rs must never delete unmanaged foreign root qdiscs');
+  assert.ok(
+    /"matchall"\.into\(\),\s*"action"\.into\(\),\s*"police"\.into\(\),\s*"rate"\.into\(\)/.test(ifaceLimitsRs),
+    'iface_limits.rs tc matchall command must include action police rate sequence'
+  );
 
   const kcfg = fs.readFileSync(path.join(REPO_ROOT, 'target/linux/zte/zx279133/config-7.3'), 'utf8');
   for (const sym of [

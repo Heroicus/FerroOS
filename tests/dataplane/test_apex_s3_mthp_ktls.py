@@ -17,8 +17,12 @@ import tomllib
 import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "tests"))
+from ferro_test_bin import run_applet
+
 KCONFIG = ROOT / "target/linux/zte/zx279133/config-7.3"
 BOOT_INIT = ROOT / "target/linux/zte/zx279133/base-files/etc/init.d/zx279132-cpufreq"
+BOOT_TUNE_RS = ROOT / "package/zte/zte-rs/crates/ferro-ops/src/boot_tune.rs"
 OPENSSL_MK = ROOT / "package/libs/openssl/Makefile"
 OPENSSL_CFG_IN = ROOT / "package/libs/openssl/Config.in"
 OPENSSL_INIT = ROOT / "package/libs/openssl/files/openssl.init"
@@ -162,62 +166,92 @@ class ApexS3MthpKtlsTests(unittest.TestCase):
         self.assertIn("CONFIG_CRYPTO_AES_ARM64_BS=y", lines)
 
     def test_boot_init_mthp_64k_always_2m_never_behavioral(self):
+        # 1) Thin shell wrapper delegates both boot() and start() to `/usr/sbin/ferro-ops boot-tune`.
         script_text = BOOT_INIT.read_text(encoding="utf-8")
         subprocess.run(["sh", "-n", str(BOOT_INIT)], check=True)
-        self.assertIn("/sys/kernel/mm/transparent_hugepage", script_text)
-        self.assertIn("hugepages-64kB/enabled", script_text)
-        self.assertIn("hugepages-2048kB/enabled", script_text)
-        self.assertIn("echo madvise", script_text)
-        self.assertIn("echo always", script_text)
-        self.assertIn("echo never", script_text)
+        self.assertIn("START=18", script_text)
+        self.assertIn("/usr/sbin/ferro-ops boot-tune", script_text)
+        boot_body = script_text.split("boot() {", 1)[1].split("}", 1)[0]
+        start_body = script_text.split("start() {", 1)[1].split("}", 1)[0]
+        self.assertIn("/usr/sbin/ferro-ops boot-tune", boot_body)
+        self.assertIn("/usr/sbin/ferro-ops boot-tune", start_body)
 
-        # Strip rc.common shebang and exercise both boot() and start() on a mock ZX279133 sysfs
-        body = "\n".join(script_text.splitlines()[1:])
+        # 2) Pure-Rust `ferro-ops/src/boot_tune.rs` enforces all mTHP 64KiB / min_free_kbytes=12288 /
+        #    exact `zte,zx279132` gating invariants.
+        boot_tune_src = BOOT_TUNE_RS.read_text(encoding="utf-8")
+        for expected in (
+            "pub const DEFAULT_MIN_FREE_KBYTES: u32 = 12_288;",
+            'pub const THP_SYSFS_DIR: &str = "/sys/kernel/mm/transparent_hugepage";',
+            '("enabled", "madvise\\n")',
+            '("defrag", "madvise\\n")',
+            '("hugepages-64kB/enabled", "always\\n")',
+            '("hugepages-2048kB/enabled", "never\\n")',
+            'raw.split(|&b| b == 0).any(|entry| entry == b"zte,zx279132")',
+            "if !is_zx279132_soc(root)",
+        ):
+            self.assertIn(expected, boot_tune_src)
+
+        # 3) Behavioral execution of real pure-Rust `ferro-ops boot-tune` on mock ZX279133 sysroot:
+        #    activates 64KiB mTHP, restores min_free_kbytes=12288, and leaves ZX279133 CPUFreq/IRQ untouched.
+        zram_conf = ROOT / "target/linux/zte/zx279133/base-files/etc/sysctl.d/90-g100s-zram.conf"
         with tempfile.TemporaryDirectory(prefix="mthp-boot-") as tmp:
-            thp = Path(tmp) / "transparent_hugepage"
+            root = Path(tmp)
+            thp = root / "sys/kernel/mm/transparent_hugepage"
             (thp / "hugepages-64kB").mkdir(parents=True)
             (thp / "hugepages-2048kB").mkdir(parents=True)
             (thp / "enabled").write_text("always\n", encoding="utf-8")
             (thp / "defrag").write_text("always\n", encoding="utf-8")
             (thp / "hugepages-64kB/enabled").write_text("inherit\n", encoding="utf-8")
             (thp / "hugepages-2048kB/enabled").write_text("always\n", encoding="utf-8")
-            min_free = Path(tmp) / "min_free_kbytes"
-            min_free.write_text("18160\n", encoding="utf-8")
-            zram_conf = ROOT / "target/linux/zte/zx279133/base-files/etc/sysctl.d/90-g100s-zram.conf"
 
-            harness = body + "\nis_zx279132_soc() { return 1; }\nboot\n"
-            res = subprocess.run(
-                ["sh", "-c", harness],
-                env={
-                    "PATH": "/usr/bin:/bin",
-                    "THP_SYSFS_ROOT": str(thp),
-                    "VM_MIN_FREE_KBYTES_PATH": str(min_free),
-                    "ZRAM_SYSCTL_CONF": str(zram_conf),
-                },
-                text=True,
-                capture_output=True,
-                check=False,
-            )
+            min_free = root / "proc/sys/vm/min_free_kbytes"
+            min_free.parent.mkdir(parents=True)
+            min_free.write_text("18160\n", encoding="utf-8")
+
+            zram_dst = root / "etc/sysctl.d/90-g100s-zram.conf"
+            zram_dst.parent.mkdir(parents=True)
+            zram_dst.write_text(zram_conf.read_text(encoding="utf-8"), encoding="utf-8")
+
+            dt_compat = root / "proc/device-tree/compatible"
+            dt_compat.parent.mkdir(parents=True)
+            dt_compat.write_bytes(b"zte,g100s-17n3\0zte,zx279133\0")
+
+            pol0 = root / "sys/devices/system/cpu/cpufreq/policy0"
+            pol0.mkdir(parents=True)
+            (pol0 / "scaling_governor").write_text("userspace\n", encoding="utf-8")
+            (pol0 / "scaling_available_governors").write_text("userspace performance schedutil\n", encoding="utf-8")
+            (root / "proc/interrupts").write_text(" 44: 10 0 GICv3 76 Level zx-woe0-rx\n", encoding="utf-8")
+            aff44 = root / "proc/irq/44/smp_affinity"
+            aff44.parent.mkdir(parents=True)
+            aff44.write_text("2\n", encoding="utf-8")
+
+            res = run_applet("ferro-ops", "boot-tune", "--sysfs-root", str(root))
             self.assertEqual(res.returncode, 0, res.stderr)
             self.assertEqual((thp / "enabled").read_text(encoding="utf-8").strip(), "madvise")
             self.assertEqual((thp / "defrag").read_text(encoding="utf-8").strip(), "madvise")
             self.assertEqual((thp / "hugepages-64kB/enabled").read_text(encoding="utf-8").strip(), "always")
             self.assertEqual((thp / "hugepages-2048kB/enabled").read_text(encoding="utf-8").strip(), "never")
             self.assertEqual(min_free.read_text(encoding="utf-8").strip(), "12288")
+            # ZX279133 must NOT have its userspace governor promoted or IRQs rewritten by ZX279132 branch
+            self.assertEqual((pol0 / "scaling_governor").read_text(encoding="utf-8").strip(), "userspace")
+            self.assertEqual(aff44.read_text(encoding="utf-8").strip(), "2")
 
-            # Missing THP sysfs & sysctl files must still succeed cleanly (idempotent & non-fatal)
-            res_missing = subprocess.run(
-                ["sh", "-c", body + "\nis_zx279132_soc() { return 1; }\nstart\n"],
-                env={
-                    "PATH": "/usr/bin:/bin",
-                    "THP_SYSFS_ROOT": str(Path(tmp) / "nonexistent"),
-                    "VM_MIN_FREE_KBYTES_PATH": str(Path(tmp) / "nonexistent_min_free"),
-                    "ZRAM_SYSCTL_CONF": str(Path(tmp) / "nonexistent_zram.conf"),
-                },
-                text=True,
-                capture_output=True,
-                check=False,
+            # 4) Exact `zte,zx279132` 4-core DT compatible enables schedutil promotion + single-bit IRQ pinning
+            dt_compat.write_bytes(b"zte,zx279132-board\0zte,zx279132\0")
+            (root / "sys/devices/system/cpu/cpu3").mkdir(parents=True)
+            (root / "proc/cpuinfo").write_text(
+                "processor\t: 0\nprocessor\t: 1\nprocessor\t: 2\nprocessor\t: 3\n",
+                encoding="utf-8",
             )
+            res_132 = run_applet("ferro-ops", "boot-tune", "--sysfs-root", str(root))
+            self.assertEqual(res_132.returncode, 0, res_132.stderr)
+            self.assertEqual((pol0 / "scaling_governor").read_text(encoding="utf-8").strip(), "schedutil")
+            self.assertEqual(aff44.read_text(encoding="utf-8").strip(), "4")
+
+            # 5) Missing THP sysfs & sysctl files must still succeed cleanly (idempotent & non-fatal)
+            empty_root = root / "empty"
+            empty_root.mkdir()
+            res_missing = run_applet("ferro-ops", "boot-tune", "--sysfs-root", str(empty_root))
             self.assertEqual(res_missing.returncode, 0, res_missing.stderr)
 
     def test_openssl_ktls_enabled_and_devcrypto_disabled_by_default(self):

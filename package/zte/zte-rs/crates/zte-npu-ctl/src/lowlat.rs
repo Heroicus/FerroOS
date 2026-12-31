@@ -52,8 +52,9 @@ pub const DEFAULT_WIRELESS_UCI: &str = "/etc/config/wireless";
 pub const DEFAULT_DHCP_LEASES: &str = "/tmp/dhcp.leases";
 pub const DEFAULT_WIFI7_BIN: &str = "/usr/sbin/zte-wifi7";
 
-pub const CONTROL_PLANE_COMMS: &str =
-    "uhttpd,rpcd,usteerd,sqm-npu-autorate,sqm-npu-autorat,zte-pond,zte-pon-mgr,zte-lowlat";
+pub const CONTROL_PLANE_COMMS: &str = "uhttpd,rpcd,usteerd,sqm-npu-autorate,sqm-npu-autorat,zte-pond,zte-pon-mgr,zte-lowlat,zte-fttrd,ferro-fttr,zmeshd,zmesh-agent,ferro-ipsec,ferro-npu-proxy,ferro-gate,ferro-apid";
+pub const GAMING_BG_CPU0_COMMS: &str =
+    "zte-pond,zte-fttrd,sqm-npu-autorate,sqm-npu-autorat,ferro-apid";
 pub const WIFI_KTHREAD_COMMS: &str = "mt76-tx*";
 
 pub const ENTER_HYSTERESIS_SEC: u32 = 2;
@@ -65,7 +66,7 @@ pub const POLL_TIMEOUT_CANDIDATE_MS: i32 = 2_000;
 pub const POLL_TIMEOUT_IDLE_MS: i32 = 30_000;
 pub const POLL_TIMEOUT_FALLBACK_MS: i32 = 4_000;
 pub const SCHEDUTIL_UP_RATE_LIMIT_US: u32 = 2_000;
-pub const SCHEDUTIL_DOWN_RATE_LIMIT_US: u32 = 500_000;
+pub const SCHEDUTIL_DOWN_RATE_LIMIT_US: u32 = 50_000;
 pub const SCHEDUTIL_RATE_LIMIT_US: u32 = 25_000;
 pub const VOW_AIRTIME_WEIGHT_MIN: u16 = 1;
 pub const VOW_AIRTIME_WEIGHT_MAX: u16 = 65_535;
@@ -3766,10 +3767,13 @@ pub fn apply_aql_profile(aql_root: &Path, profile: AqlProfile) -> u32 {
 ///
 /// IMPORTANT: Linux ARM64 GICv3 (`gic_set_affinity`) picks a single target CPU via
 /// `cpumask_any_and()`, so multi-bit masks like `0x3` silently pin 100% of interrupts
-/// onto CPU0! Always assign explicit single-CPU bitmasks to split PON/ETH/IDM/BTTL-SEC
-/// (CPU0; CPU2 for WOE-TX and CPU3 for IPsec on 4+ cores) away from PCIe Wi-Fi
-/// (`mt7996e`/`ath12k`) and WOE-TX/RX (CPU1 on dual-core) so CPU0 owns PON/ETH/IDM/IPsec
-/// and CPU1 owns 100% of Wi-Fi/WOE on dual-core G100S/P.
+/// onto CPU0! Always assign explicit single-CPU bitmasks:
+/// - **CPU0 (`0x1`) — NPU / Optical / Crypto / Companion Plane**: PON, ETH, IDM,
+///   WOE-TX (dual-core), BTTL-SEC IPsec (dual-core), FTTR companion SPI (`14f05000.spi`
+///   / `zx279201`), PON/UX3326S I2C (`14f03000.i2c` / `14f04000.i2c`), and USB (`xhci-hcd`
+///   / `usb`) so companion polling & USB never preempt MT7993 Wi-Fi 7 on CPU1;
+/// - **CPU1 (`0x2`) — Dedicated MT7993 Wi-Fi 7 Plane**: PCIe Wi-Fi (`mt7996e`/`mt7915e`/
+///   `ath12k`), `zx-woe0`, `zx-woe-rx`, and `zx-woe1` (dual-core; CPU3 on 4+ cores).
 pub fn plan_irq_affinities(interrupts_text: &str, ncpu: i32) -> Vec<(u32, u32)> {
     if ncpu < 2 {
         return Vec::new();
@@ -3782,6 +3786,7 @@ pub fn plan_irq_affinities(interrupts_text: &str, ncpu: i32) -> Vec<(u32, u32)> 
         let Ok(irq) = lhs.trim().parse::<u32>() else {
             continue;
         };
+        let lower = line.to_ascii_lowercase();
         let mask = if line.contains("zx279133-pon")
             || line.contains("zx279133-eth")
             || line.contains("zx279133-idm")
@@ -3790,6 +3795,12 @@ pub fn plan_irq_affinities(interrupts_text: &str, ncpu: i32) -> Vec<(u32, u32)> 
             || line.contains("zx279133-tx")
             || line.contains("zx-idm")
             || line.contains("19000000.ethernet")
+            || line.contains("14f05000.spi")
+            || lower.contains("zx279201")
+            || line.contains("14f03000.i2c")
+            || line.contains("14f04000.i2c")
+            || lower.contains("xhci-hcd")
+            || lower.contains("usb")
         {
             Some(1u32)
         } else if line.contains("zx-woe-tx") {
@@ -3813,6 +3824,148 @@ pub fn plan_irq_affinities(interrupts_text: &str, ncpu: i32) -> Vec<(u32, u32)> 
         }
     }
     plan
+}
+
+/// Deterministic Cortex-A53 dual-core RPS + XPS affinity planner (`(rps_cpus, xps_cpus)`).
+///
+/// - **RPS (`rps_cpus`)**: Always `"0"` on hardware-offloaded wired, optical, FTTR, and
+///   Wi-Fi 7 netdevs so Linux never generates cross-core software RPS `IPI1` traffic.
+/// - **XPS (`xps_cpus`)**: `"1"` (CPU0) on wired/optical/companion/IPsec netdevs
+///   (`eth0`, `lan1..5`, `pon`, `fttr0`, `mini-olt`, `xfrm0`, `zx_sec_udp`); `"2"` (CPU1)
+///   on MT7993 Wi-Fi 7 netdevs (`phy*-ap*`, `phy*-sta*`, `wlan*`, `zte-mld*`).
+pub fn plan_rps_xps(netdev_name: &str, ncpu: usize) -> Option<(&'static str, &'static str)> {
+    if ncpu < 2 {
+        return None;
+    }
+    let is_cpu0_plane = matches!(
+        netdev_name,
+        "eth0"
+            | "lan1"
+            | "lan2"
+            | "lan3"
+            | "lan4"
+            | "lan5"
+            | "pon"
+            | "fttr0"
+            | "mini-olt"
+            | "xfrm0"
+            | "zx_sec_udp"
+    );
+    if is_cpu0_plane {
+        return Some(("0", "1"));
+    }
+    let is_wifi_plane = (netdev_name.starts_with("phy")
+        && (netdev_name.contains("-ap") || netdev_name.contains("-sta")))
+        || netdev_name.starts_with("wlan")
+        || netdev_name.starts_with("zte-mld");
+    if is_wifi_plane {
+        return Some(("0", "2"));
+    }
+    None
+}
+
+fn write_sysfs_hex_mask_if_changed(path: &Path, target_hex: &str) -> bool {
+    if !path.exists() {
+        return false;
+    }
+    let target_val = u64::from_str_radix(target_hex.trim(), 16).ok();
+    let cur_matches = fs::read_to_string(path)
+        .ok()
+        .and_then(|s| {
+            let trimmed = s.trim().trim_start_matches("0x").trim_start_matches("0X");
+            if trimmed.is_empty() {
+                None
+            } else {
+                u64::from_str_radix(trimmed, 16).ok()
+            }
+        })
+        .is_some_and(|cur| target_val == Some(cur));
+    if cur_matches {
+        return false;
+    }
+    fs::write(path, format!("{target_hex}\n")).is_ok()
+}
+
+/// Apply deterministic `rps_cpus` & `xps_cpus` masks across `<net_root>/*/queues/*`.
+pub fn apply_rps_xps(net_root: &Path, ncpu: usize) -> u32 {
+    if ncpu < 2 {
+        return 0;
+    }
+    let Ok(rd) = fs::read_dir(net_root) else {
+        return 0;
+    };
+    let mut devs: Vec<(String, PathBuf)> = rd
+        .flatten()
+        .filter_map(|e| {
+            let name = e.file_name().to_str()?.to_string();
+            let path = e.path();
+            path.is_dir().then_some((name, path))
+        })
+        .collect();
+    devs.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let mut wrote = 0u32;
+    for (dev_name, dev_path) in devs {
+        let Some((rps, xps)) = plan_rps_xps(&dev_name, ncpu) else {
+            continue;
+        };
+        let queues_dir = dev_path.join("queues");
+        let Ok(qrd) = fs::read_dir(&queues_dir) else {
+            continue;
+        };
+        let mut qentries: Vec<(String, PathBuf)> = qrd
+            .flatten()
+            .filter_map(|e| {
+                let name = e.file_name().to_str()?.to_string();
+                Some((name, e.path()))
+            })
+            .collect();
+        qentries.sort_by(|a, b| a.0.cmp(&b.0));
+        for (qname, qpath) in qentries {
+            if qname.starts_with("rx-") {
+                if write_sysfs_hex_mask_if_changed(&qpath.join("rps_cpus"), rps) {
+                    wrote += 1;
+                }
+            } else if qname.starts_with("tx-") {
+                if write_sysfs_hex_mask_if_changed(&qpath.join("xps_cpus"), xps) {
+                    wrote += 1;
+                }
+            }
+        }
+    }
+    wrote
+}
+
+fn reset_rps_xps(net_root: &Path, ncpu: usize) {
+    if ncpu < 2 {
+        return;
+    }
+    let Ok(rd) = fs::read_dir(net_root) else {
+        return;
+    };
+    for entry in rd.flatten() {
+        let fname = entry.file_name();
+        let Some(dev_name) = fname.to_str() else {
+            continue;
+        };
+        if plan_rps_xps(dev_name, ncpu).is_none() {
+            continue;
+        }
+        let Ok(qrd) = fs::read_dir(entry.path().join("queues")) else {
+            continue;
+        };
+        for q in qrd.flatten() {
+            let qname_os = q.file_name();
+            let Some(qname) = qname_os.to_str() else {
+                continue;
+            };
+            if qname.starts_with("rx-") {
+                let _ = write_sysfs_hex_mask_if_changed(&q.path().join("rps_cpus"), "0");
+            } else if qname.starts_with("tx-") {
+                let _ = write_sysfs_hex_mask_if_changed(&q.path().join("xps_cpus"), "0");
+            }
+        }
+    }
 }
 
 /// Pin PCIe Wi-Fi vendor (`0x14c3` MediaTek / `0x17cb` Qualcomm) MSI & legacy IRQs
@@ -4037,7 +4190,7 @@ fn tune_schedutil_dir(su_dir: &Path) -> u32 {
 }
 
 /// When the `schedutil` governor is active, configure asymmetric smooth rate limits
-/// (`up_rate_limit_us = 2000`, `down_rate_limit_us = 500000`) when available, falling back
+/// (`up_rate_limit_us = 2000`, `down_rate_limit_us = 50000`) when available, falling back
 /// to legacy `rate_limit_us = 25000` only if asymmetric sysfs knobs are absent.
 pub fn tune_schedutil_rate_limit(cpu_root: &Path) -> u32 {
     let mut wrote = 0u32;
@@ -4080,15 +4233,46 @@ pub fn tune_schedutil_rate_limit(cpu_root: &Path) -> u32 {
     wrote
 }
 
-/// Apply GICv3-aware IRQ separation (`CPU0` PON/ETH/IDM/BTTL-SEC vs `CPU1` PCIe Wi-Fi/WOE-TX/RX),
-/// co-locate `mt76-tx*` kthreads on CPU1, keep `CONTROL_PLANE_COMMS` unpinned (`nice 0`), and
-/// recover `dnsmasq` `nice > 0 -> 0`.
+/// In `Gaming` AQL profile on dual-core hardware, pin background control-plane daemons
+/// (`zte-pond`, `zte-fttrd`, `sqm-npu-autorate`, `ferro-apid`) to CPU0 (`nice 0`) so
+/// CPU1 remains 100% jitter-free for MT7993 Wi-Fi 7; in `Throughput` profile, restore
+/// them across all CPUs.
+pub fn apply_gaming_bg_cpupin(
+    proc_root: &Path,
+    profile: AqlProfile,
+    ops: &dyn ProcessControl,
+) -> bool {
+    if ops.num_cpus_online() != 2 {
+        return false;
+    }
+    let target_cpu = match profile {
+        AqlProfile::Gaming => "0",
+        AqlProfile::Throughput => "all",
+    };
+    pin_threads_in_process(
+        proc_root,
+        target_cpu,
+        Some(0),
+        GAMING_BG_CPU0_COMMS,
+        false,
+        ops,
+    )
+}
+
+/// Apply GICv3-aware IRQ separation (`CPU0` PON/ETH/IDM/BTTL-SEC/SPI/I2C/USB vs `CPU1`
+/// PCIe Wi-Fi/WOE-RX), deterministic RPS/XPS masks, co-locate `mt76-tx*` kthreads on
+/// CPU1, keep `CONTROL_PLANE_COMMS` unpinned (`nice 0`), and recover `dnsmasq`
+/// `nice > 0 -> 0`.
 pub fn apply_isolation(paths: &LowlatPaths, ops: &dyn ProcessControl) -> (bool, bool) {
     let ncpu = ops.num_cpus_online();
     let (_, irq_ok) = apply_irq_affinities(&paths.proc_root, &paths.pci_root, ncpu);
     recover_dnsmasq_nice_and_affinity(&paths.proc_root, ops);
     if paths.proc_root == Path::new(DEFAULT_PROC_ROOT) || sysfs::sysroot().is_some() {
         let _ = tune_schedutil_rate_limit(&sysfs::resolve_path("/sys/devices/system/cpu"));
+        let _ = apply_rps_xps(
+            &sysfs::resolve_path("/sys/class/net"),
+            ncpu.max(0) as usize,
+        );
     }
     let mut cpu_ok = false;
     if ncpu >= 2 {
@@ -4112,10 +4296,14 @@ pub fn apply_isolation(paths: &LowlatPaths, ops: &dyn ProcessControl) -> (bool, 
     (cpu_ok, irq_ok)
 }
 
-/// Restore default throughput AQL, unpin IRQs to all CPUs, and unpin threads to all CPUs (`nice 0`).
+/// Restore default throughput AQL, unpin IRQs & RPS/XPS, and unpin threads to all CPUs (`nice 0`).
 pub fn restore_defaults(paths: &LowlatPaths, ops: &dyn ProcessControl) {
+    let ncpu = ops.num_cpus_online();
     let _ = apply_aql_profile(&paths.aql_root, AqlProfile::Throughput);
-    reset_irq_affinities_all(&paths.proc_root, &paths.pci_root, ops.num_cpus_online());
+    reset_irq_affinities_all(&paths.proc_root, &paths.pci_root, ncpu);
+    if paths.proc_root == Path::new(DEFAULT_PROC_ROOT) || sysfs::sysroot().is_some() {
+        reset_rps_xps(&sysfs::resolve_path("/sys/class/net"), ncpu.max(0) as usize);
+    }
     recover_dnsmasq_nice_and_affinity(&paths.proc_root, ops);
     let _ = pin_threads_in_process(
         &paths.proc_root,
@@ -4339,6 +4527,9 @@ fn cmd_supervise(paths: &LowlatPaths) -> i32 {
 
     let (mut cpu_ok, mut irq_ok) = apply_isolation(paths, &ops);
     let _ = apply_aql_profile(&paths.aql_root, fsm.effective());
+    if fsm.effective() == AqlProfile::Gaming {
+        let _ = apply_gaming_bg_cpupin(&paths.proc_root, AqlProfile::Gaming, &ops);
+    }
 
     let mut inotify = InotifyWatcher::open(paths);
     let mut neigh_sock = if has_mac_policy && allow_kernel_netlink {
@@ -4540,6 +4731,7 @@ fn cmd_supervise(paths: &LowlatPaths) -> i32 {
                         fsm.step(mode, status.active_game_flows, fsm_dt);
                     if transitioned {
                         let _ = apply_aql_profile(&paths.aql_root, next_eff);
+                        let _ = apply_gaming_bg_cpupin(&paths.proc_root, next_eff, &ops);
                         state_dirty = true;
                         fsm_ms_accum = 0;
                     }
@@ -4565,6 +4757,9 @@ fn cmd_supervise(paths: &LowlatPaths) -> i32 {
 
         if wifi_added {
             let (c_ok, i_ok) = apply_isolation(paths, &ops);
+            if fsm.effective() == AqlProfile::Gaming {
+                let _ = apply_gaming_bg_cpupin(&paths.proc_root, AqlProfile::Gaming, &ops);
+            }
             cpu_ok = c_ok;
             irq_ok = i_ok;
             fw4_debounce_countdown = FW4_DEBOUNCE_SEC;
@@ -4764,6 +4959,7 @@ fn cmd_supervise(paths: &LowlatPaths) -> i32 {
                     let (next_eff, transitioned) = fsm.step(mode, active_flows, step_dt);
                     if transitioned {
                         let _ = apply_aql_profile(&paths.aql_root, next_eff);
+                        let _ = apply_gaming_bg_cpupin(&paths.proc_root, next_eff, &ops);
                         state_dirty = true;
                     }
                     next_eff
@@ -4781,6 +4977,7 @@ fn cmd_supervise(paths: &LowlatPaths) -> i32 {
             let (next_eff, transitioned) = fsm.step(mode, 0, dt_sec);
             if transitioned {
                 let _ = apply_aql_profile(&paths.aql_root, next_eff);
+                let _ = apply_gaming_bg_cpupin(&paths.proc_root, next_eff, &ops);
                 state_dirty = true;
             }
             next_eff
@@ -4801,6 +4998,9 @@ fn cmd_supervise(paths: &LowlatPaths) -> i32 {
             }
             pin_tick = 0;
             let (c_ok, i_ok) = apply_isolation(paths, &ops);
+            if fsm.effective() == AqlProfile::Gaming {
+                let _ = apply_gaming_bg_cpupin(&paths.proc_root, AqlProfile::Gaming, &ops);
+            }
             if c_ok != cpu_ok || i_ok != irq_ok {
                 cpu_ok = c_ok;
                 irq_ok = i_ok;
@@ -5288,6 +5488,9 @@ fn cmd_apply_once(paths: &LowlatPaths) -> i32 {
         AqlMode::Auto | AqlMode::Throughput => AqlProfile::Throughput,
     };
     let _ = apply_aql_profile(&paths.aql_root, eff);
+    if eff == AqlProfile::Gaming {
+        let _ = apply_gaming_bg_cpupin(&paths.proc_root, AqlProfile::Gaming, &ops);
+    }
     let mut dummy_prev = BTreeSet::new();
     let (vow_weights, epcs_stas) =
         sync_vip_vow_weights_live(paths, &sqm_text, &leases_text, &mut dummy_prev);
@@ -6839,7 +7042,7 @@ ipv4     2 udp      17 175 src=192.168.10.50 dst=101.32.10.20 sport=53010 dport=
         assert_eq!(fs::read_to_string(global_su.join("rate_limit_us")).unwrap().trim(), "25000");
         assert_eq!(tune_schedutil_rate_limit(&tmp), 0);
 
-        // 2. Asymmetric layout (up_rate_limit_us / down_rate_limit_us): prefers 2000 / 500000
+        // 2. Asymmetric layout (up_rate_limit_us / down_rate_limit_us): prefers 2000 / 50000
         //    and leaves legacy rate_limit_us untouched.
         fs::write(pol0.join("scaling_governor"), "performance\n").unwrap();
         fs::write(pol0_su.join("up_rate_limit_us"), "500\n").unwrap();
@@ -6855,10 +7058,10 @@ ipv4     2 udp      17 175 src=192.168.10.50 dst=101.32.10.20 sport=53010 dport=
         fs::write(pol0.join("scaling_governor"), "schedutil\n").unwrap();
         assert_eq!(tune_schedutil_rate_limit(&tmp), 4);
         assert_eq!(fs::read_to_string(pol0_su.join("up_rate_limit_us")).unwrap().trim(), "2000");
-        assert_eq!(fs::read_to_string(pol0_su.join("down_rate_limit_us")).unwrap().trim(), "500000");
+        assert_eq!(fs::read_to_string(pol0_su.join("down_rate_limit_us")).unwrap().trim(), "50000");
         assert_eq!(fs::read_to_string(pol0_su.join("rate_limit_us")).unwrap().trim(), "300");
         assert_eq!(fs::read_to_string(global_su.join("up_rate_limit_us")).unwrap().trim(), "2000");
-        assert_eq!(fs::read_to_string(global_su.join("down_rate_limit_us")).unwrap().trim(), "500000");
+        assert_eq!(fs::read_to_string(global_su.join("down_rate_limit_us")).unwrap().trim(), "50000");
         assert_eq!(fs::read_to_string(global_su.join("rate_limit_us")).unwrap().trim(), "300");
 
         // Second pass is idempotent (zero redundant writes).
@@ -7754,5 +7957,259 @@ Station aa:bb:cc:dd:ee:04 (on zte-mld0)
                 "must reject bad iface '{bad}'"
             );
         }
+    }
+
+    #[test]
+    fn irq_plan_isolates_fttr_spi_i2c_usb_to_cpu0_and_enforces_single_bit_gicv3_masks() {
+        let interrupts = "\
+ 24: 400 0 GICv3 206 Level zx279133-ipsec-pd0\n\
+ 30: 12 0 GICv3 55 Level 14f05000.spi\n\
+ 31: 25 0 GICv3 56 Level zx279201-irq\n\
+ 32: 18 0 GICv3 57 Level 14f03000.i2c\n\
+ 33: 19 0 GICv3 58 Level 14f04000.i2c\n\
+ 34: 80 0 GICv3 59 Level xhci-hcd:usb1\n\
+ 35: 40 0 GICv3 60 Level 15008000.usb\n\
+ 37: 100 0 GICv3 69 Level zx279133-pon\n\
+ 38: 0 500 GICv3 70 Level mt7996e\n\
+ 41: 50 50 GICv3 73 Level zx279133-idm-local\n\
+ 44: 10 0 GICv3 76 Level zx-woe-tx\n\
+ 45: 0 900 GICv3 77 Level zx-woe-rx\n\
+ 46: 0 300 GICv3 78 Level zx-woe0\n\
+ 47: 0 300 GICv3 79 Level zx-woe1\n";
+
+        let plan2 = plan_irq_affinities(interrupts, 2);
+        assert_eq!(
+            plan2,
+            vec![
+                (24, 1),
+                (30, 1),
+                (31, 1),
+                (32, 1),
+                (33, 1),
+                (34, 1),
+                (35, 1),
+                (37, 1),
+                (38, 2),
+                (41, 1),
+                (44, 1),
+                (45, 2),
+                (46, 2),
+                (47, 2),
+            ]
+        );
+        // ARM64 GICv3 single-bit mask invariant: every mask on 2-core MUST be 0x1 or 0x2 (NEVER 0x3!)
+        for (irq, mask) in &plan2 {
+            assert_eq!(
+                mask.count_ones(),
+                1,
+                "IRQ {irq} mask 0x{mask:x} violates GICv3 single-bit invariant"
+            );
+            assert!(
+                *mask == 1 || *mask == 2,
+                "2-core IRQ {irq} mask 0x{mask:x} out of dual-core range"
+            );
+        }
+
+        let plan4 = plan_irq_affinities(interrupts, 4);
+        for (irq, mask) in &plan4 {
+            assert_eq!(
+                mask.count_ones(),
+                1,
+                "4-core IRQ {irq} mask 0x{mask:x} violates GICv3 single-bit invariant"
+            );
+        }
+        assert!(plan_irq_affinities(interrupts, 1).is_empty());
+    }
+
+    #[test]
+    fn plan_and_apply_rps_xps_deterministic_dual_core_isolation() {
+        // Single-core returns None for all devices.
+        assert_eq!(plan_rps_xps("eth0", 1), None);
+        assert_eq!(plan_rps_xps("phy0-ap0", 1), None);
+
+        // CPU0 plane: wired, optical, FTTR companion, IPsec tunnels -> RPS=0, XPS=1.
+        for dev in [
+            "eth0",
+            "lan1",
+            "lan2",
+            "lan3",
+            "lan4",
+            "lan5",
+            "pon",
+            "fttr0",
+            "mini-olt",
+            "xfrm0",
+            "zx_sec_udp",
+        ] {
+            assert_eq!(plan_rps_xps(dev, 2), Some(("0", "1")), "dev={dev}");
+        }
+
+        // CPU1 plane: MT7993 Wi-Fi 7 VAPs/STAs/MLD -> RPS=0, XPS=2.
+        for dev in [
+            "phy0-ap0",
+            "phy0.1-ap0",
+            "phy1-sta0",
+            "wlan0",
+            "wlan1",
+            "zte-mld0",
+        ] {
+            assert_eq!(plan_rps_xps(dev, 2), Some(("0", "2")), "dev={dev}");
+        }
+
+        // Non-offloaded / virtual / bridge devices stay untouched.
+        for dev in ["lo", "br-lan", "pppoe-wan", "tailscale0", "eth0.10"] {
+            assert_eq!(plan_rps_xps(dev, 2), None, "dev={dev}");
+        }
+
+        // Apply against fake /sys/class/net tree and verify idempotency + reset.
+        let tmp = env::temp_dir().join(format!("zte_lowlat_rps_xps_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        for (dev, init_rps, init_xps) in [
+            ("eth0", "3\n", "0\n"),
+            ("lan1", "3\n", "0\n"),
+            ("pon", "2\n", "0\n"),
+            ("fttr0", "3\n", "0\n"),
+            ("xfrm0", "0\n", "0\n"),
+            ("phy0.1-ap0", "3\n", "1\n"),
+            ("zte-mld0", "3\n", "0\n"),
+            ("br-lan", "3\n", "3\n"),
+        ] {
+            let rx0 = tmp.join(dev).join("queues/rx-0");
+            let tx0 = tmp.join(dev).join("queues/tx-0");
+            fs::create_dir_all(&rx0).unwrap();
+            fs::create_dir_all(&tx0).unwrap();
+            fs::write(rx0.join("rps_cpus"), init_rps).unwrap();
+            fs::write(tx0.join("xps_cpus"), init_xps).unwrap();
+        }
+
+        let wrote1 = apply_rps_xps(&tmp, 2);
+        assert!(wrote1 >= 13, "expected >=13 sysfs updates, got {wrote1}");
+        assert_eq!(fs::read_to_string(tmp.join("eth0/queues/rx-0/rps_cpus")).unwrap().trim(), "0");
+        assert_eq!(fs::read_to_string(tmp.join("eth0/queues/tx-0/xps_cpus")).unwrap().trim(), "1");
+        assert_eq!(fs::read_to_string(tmp.join("fttr0/queues/tx-0/xps_cpus")).unwrap().trim(), "1");
+        assert_eq!(fs::read_to_string(tmp.join("xfrm0/queues/tx-0/xps_cpus")).unwrap().trim(), "1");
+        assert_eq!(fs::read_to_string(tmp.join("phy0.1-ap0/queues/rx-0/rps_cpus")).unwrap().trim(), "0");
+        assert_eq!(fs::read_to_string(tmp.join("phy0.1-ap0/queues/tx-0/xps_cpus")).unwrap().trim(), "2");
+        assert_eq!(fs::read_to_string(tmp.join("zte-mld0/queues/rx-0/rps_cpus")).unwrap().trim(), "0");
+        assert_eq!(fs::read_to_string(tmp.join("zte-mld0/queues/tx-0/xps_cpus")).unwrap().trim(), "2");
+        // Untouched bridge device keeps original masks.
+        assert_eq!(fs::read_to_string(tmp.join("br-lan/queues/rx-0/rps_cpus")).unwrap().trim(), "3");
+        assert_eq!(fs::read_to_string(tmp.join("br-lan/queues/tx-0/xps_cpus")).unwrap().trim(), "3");
+
+        // Second pass is strictly idempotent (zero redundant kernel RCU sync writes).
+        assert_eq!(apply_rps_xps(&tmp, 2), 0);
+
+        // Reset restores planned devices' xps_cpus back to "0".
+        reset_rps_xps(&tmp, 2);
+        assert_eq!(fs::read_to_string(tmp.join("eth0/queues/tx-0/xps_cpus")).unwrap().trim(), "0");
+        assert_eq!(fs::read_to_string(tmp.join("phy0.1-ap0/queues/tx-0/xps_cpus")).unwrap().trim(), "0");
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn control_plane_comms_and_gaming_cpu0_pinning_keep_cpu1_jitter_free() {
+        use std::cell::RefCell;
+        use zte_sys::libc_ffi::cpu_set_t;
+
+        let comms: Vec<&str> = CONTROL_PLANE_COMMS.split(',').collect();
+        for required in [
+            "zte-fttrd",
+            "ferro-fttr",
+            "zmeshd",
+            "zmesh-agent",
+            "usteerd",
+            "ferro-ipsec",
+            "ferro-npu-proxy",
+            "ferro-gate",
+            "ferro-apid",
+        ] {
+            assert!(comms.contains(&required), "CONTROL_PLANE_COMMS missing {required}");
+        }
+        assert!(!comms.contains(&"dnsmasq"), "dnsmasq must stay excluded from CONTROL_PLANE_COMMS");
+
+        struct PinSpy {
+            ncpu: i32,
+            aff: RefCell<Vec<(pid_t, cpu_set_t)>>,
+            prio: RefCell<Vec<(pid_t, i32)>>,
+        }
+        impl ProcessControl for PinSpy {
+            fn num_cpus_online(&self) -> i32 {
+                self.ncpu
+            }
+            fn self_pid(&self) -> pid_t {
+                99999
+            }
+            fn set_affinity(&self, tid: pid_t, mask: &cpu_set_t) -> Result<(), i32> {
+                self.aff.borrow_mut().push((tid, *mask));
+                Ok(())
+            }
+            fn set_priority(&self, tid: pid_t, nice: i32) -> Result<(), i32> {
+                self.prio.borrow_mut().push((tid, nice));
+                Ok(())
+            }
+        }
+
+        let tmp = env::temp_dir().join(format!("zte_lowlat_gaming_pin_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        for (pid, comm, cmd) in [
+            (501, "zte-pond", b"/usr/sbin/zte-pond\0".as_slice()),
+            (502, "zte-fttrd", b"/usr/sbin/zte-fttrd\0".as_slice()),
+            (503, "sqm-npu-autorat", b"/usr/sbin/sqm-npu-autorate\0".as_slice()),
+            (504, "ferro-apid", b"/usr/sbin/ferro-apid\0".as_slice()),
+            (505, "dnsmasq", b"/usr/sbin/dnsmasq\0".as_slice()),
+        ] {
+            let pdir = tmp.join(pid.to_string());
+            fs::create_dir_all(pdir.join("task").join(pid.to_string())).unwrap();
+            fs::write(pdir.join("comm"), format!("{comm}\n")).unwrap();
+            fs::write(pdir.join("cmdline"), cmd).unwrap();
+        }
+
+        let spy2 = PinSpy {
+            ncpu: 2,
+            aff: RefCell::new(Vec::new()),
+            prio: RefCell::new(Vec::new()),
+        };
+        assert!(apply_gaming_bg_cpupin(&tmp, AqlProfile::Gaming, &spy2));
+        for pid in [501, 502, 503, 504] {
+            let mask = spy2
+                .aff
+                .borrow()
+                .iter()
+                .find(|&&(t, _)| t == pid)
+                .map(|&(_, m)| m)
+                .expect("expected bg daemon pinned");
+            assert!(mask.is_set(0) && !mask.is_set(1), "pid {pid} must be pinned strictly to CPU0");
+            assert!(spy2.prio.borrow().contains(&(pid, 0)));
+        }
+        assert!(
+            !spy2.aff.borrow().iter().any(|&(t, _)| t == 505),
+            "dnsmasq must not be pinned to CPU0 in Gaming"
+        );
+
+        // Exiting Gaming restores background daemons to all CPUs (0+1).
+        spy2.aff.borrow_mut().clear();
+        assert!(apply_gaming_bg_cpupin(&tmp, AqlProfile::Throughput, &spy2));
+        for pid in [501, 502, 503, 504] {
+            let mask = spy2
+                .aff
+                .borrow()
+                .iter()
+                .find(|&&(t, _)| t == pid)
+                .map(|&(_, m)| m)
+                .unwrap();
+            assert!(mask.is_set(0) && mask.is_set(1), "pid {pid} must be restored to CPU0+1");
+        }
+
+        // 4-core hardware skips 2-core Gaming CPU0 pinning.
+        let spy4 = PinSpy {
+            ncpu: 4,
+            aff: RefCell::new(Vec::new()),
+            prio: RefCell::new(Vec::new()),
+        };
+        assert!(!apply_gaming_bg_cpupin(&tmp, AqlProfile::Gaming, &spy4));
+        assert!(spy4.aff.borrow().is_empty());
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

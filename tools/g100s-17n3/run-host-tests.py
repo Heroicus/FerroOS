@@ -82,6 +82,13 @@ def main():
                  'wifi7/ui.js', 'wifi7/roam_ui.js'):
         run('node', 'tests/' + path)
     run('clang', '-std=c11', '-fsyntax-only', '-x', 'c', 'package/zte/zte-pon-tools/src/zte_pon_shm.h')
+    cargo = host_tool('cargo')
+    if cargo:
+        run(cargo, 'test', '--manifest-path', 'package/zte/ferro-kcore/Cargo.toml',
+            '--workspace', '--offline', '--locked',
+            '--target-dir', '/tmp/ferro-kcore-target')
+    else:
+        print('SKIP ferro-kcore cargo tests: no offline host cargo')
     ucode = host_tool('ucode')
     for rel in changed_paths():
         p = ROOT / rel

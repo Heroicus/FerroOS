@@ -22,9 +22,9 @@ LIMIT = 15 * 1024 * 1024
 KEY = "etc/apk/keys/public-key.pem"
 OTA_KEY = "usr/share/zte-ota/keys/release-current.pub"
 SOURCE_KEY = Path(__file__).resolve().parents[2] / "package/zte/zte-core/files" / OTA_KEY
-VERSION = "6.5.0"
+VERSION = "6.6.0"
 WIRE_VERSION = VERSION
-SEQUENCE = 650
+SEQUENCE = 660
 FEED_COMPAT_PACKAGES = frozenset({
     "libxtables12", "libip4tc2", "libip6tc2",
     "libiptext0", "libiptext6-0", "libiptext-nft0",
@@ -60,6 +60,7 @@ CORE_LINKS = (
     "usr/sbin/ferro-apid",
     "usr/sbin/ferro-upgrade", "usr/sbin/ferro-migrate", "usr/sbin/ferro-pkg-restore",
     "usr/sbin/ferro-ipsec", "usr/sbin/ferro-npu-proxy", "usr/sbin/ferro-ops",
+    "usr/sbin/ferro-wifi-ctl",
     "usr/sbin/sqm-npu-ctl", "usr/sbin/sqm-npu-autorate", "usr/sbin/npu-qos",
     "usr/sbin/cpupin", "usr/sbin/client-limits",
     "usr/sbin/zte-pond", "usr/sbin/zte-ponctl", "usr/sbin/zte-pon-calibrate",
@@ -506,9 +507,9 @@ def manifest(path):
     for name in ("kernel", COMPANION, "kmod-mt7996e", "kmod-zte-npu", "kmod-zte-npu-pon",
                  "kmod-cfg80211", "kmod-mac80211", "kmod-nf-flow", "kmod-nft-offload", "wpad-openssl",
                  "hostapd-common", "wifi-scripts",
-                 "usteer", "zte-core", "ferro-web", "ferro-base-defaults", "zte-miniolt",
+                 "usteer", "zte-core", "ferro-web", "ferro-base-defaults",
                  "netifd", "kmod-npu-tun", "rpcd", "uhttpd",
-                 "zte-pon-core", "zte-pon-tools", "zte-pon-runtime",
+                 "zte-pon-core", "zte-pon-runtime", "zte-fttrd",
                  "zte-sqm-runtime", "zte-wifi7-runtime", "zte-roam-runtime", "zte-iptv-runtime",
                  "zte-iptv-omcproxy", "zte-iptv-msd",
                  "zmeshd", "zmeshd-ir", "zmesh-ctl", "zmesh-agent",
@@ -537,17 +538,17 @@ def manifest(path):
     # Kernel and in-tree Linux kmods share LINUX_RELEASE for this build;
     # out-of-tree kmod-mac80211 and kmod-mt7996e
     # carry their own package release counters.
-    for name, minimum in (("kernel", 43), ("kmod-zte-npu", 43), ("kmod-zte-npu-pon", 43),
-                          ("kmod-zte-zx279201", 43), ("kmod-nf-flow", 43),
-                          ("kmod-nft-offload", 43), ("kmod-npu-tun", 43),
-                          ("kmod-fs-ksmbd", 43),
-                          ("kmod-fs-cifs", 43), ("kmod-fs-netfs", 43),
-                          ("kmod-fs-ntfs3", 43),
-                          ("kmod-mt7996e", 55), ("kmod-cfg80211", 17), ("kmod-mac80211", 17),
+    for name, minimum in (("kernel", 45), ("kmod-zte-npu", 45), ("kmod-zte-npu-pon", 45),
+                          ("kmod-zte-zx279201", 45), ("kmod-nf-flow", 45),
+                          ("kmod-nft-offload", 45), ("kmod-npu-tun", 45),
+                          ("kmod-fs-ksmbd", 45),
+                          ("kmod-fs-cifs", 45), ("kmod-fs-netfs", 45),
+                          ("kmod-fs-ntfs3", 45),
+                          ("kmod-mt7996e", 58), ("kmod-cfg80211", 17), ("kmod-mac80211", 17),
                           ("wpad-openssl", 24),
                           ("hostapd-common", 24), ("wifi-scripts", 17),
-                          ("usteer", 6), ("zte-core", 1), ("ferro-web", 1), ("zte-miniolt", 6),
-                          ("netifd", 3), ("firewall4", 7), ("zte-pon-core", 19), ("zte-pon-tools", 21),
+                          ("usteer", 6), ("zte-core", 1), ("ferro-web", 1),
+                          ("netifd", 3), ("firewall4", 7), ("zte-pon-core", 19),
                           ("zte-pon-runtime", 16), ("zte-sqm-runtime", 22),
                           ("zte-wifi7-runtime", 22), ("zte-roam-runtime", 5),
                           ("zte-iptv-runtime", 15), ("zte-iptv-omcproxy", 8),
@@ -595,6 +596,7 @@ def check_ui_helpers(listing, read):
                    b"zte-wifi7-v2", b"original_aps_ready", b"offload_summary", b"zcam_used", b"zte-home-stats.json",
                    b"ferro-upgrade", b"ferro-migrate", b"ferro-pkg-restore",
                    b"ferro-ipsec", b"ferro-npu-proxy", b"ferro-ops",
+                   b"mld_band_steering", b"link_usable",
                    b"ferro-manifest.json", b"pkg-restore-state.json"):
         require(marker in core_bin, f"Missing Rust/Wave 1 feature in zte-core: {marker!r}")
     # Rust packs non-NUL-terminated string literals back-to-back in .rodata, so
@@ -649,10 +651,14 @@ def check_ui_helpers(listing, read):
             "Missing ferro-migrate preinit-mru delegation in lib/preinit/91_zte_mru")
     for path, markers in (("usr/sbin/wpad", (b"mld_link_id", b"mld_sta", b"dtim_period",
                                             b"uapsd_advertisement_enabled")),
-                          ("sbin/usteerd", (b"mld_band_steering", b"link_usable")),
                           ("etc/init.d/usteer", (b"mld_band_steering",))):
         content = read(path)
         require(all(s in content for s in markers), f"Missing per-link support in {path}")
+    usteerd_link = [row.split() for row in listing.splitlines()
+                    if row.endswith((" squashfs-root/sbin/usteerd -> /usr/sbin/zte-core",
+                                     " squashfs-root/sbin/usteerd -> ../usr/sbin/zte-core"))]
+    require(len(usteerd_link) == 1 and usteerd_link[0][:2] == ["lrwxrwxrwx", "0/0"],
+            "Missing or incorrect zte-core symlink: sbin/usteerd")
     cpufreq_init = read("etc/init.d/cpufreq")
     require(b"/usr/sbin/ferro-ops cpufreq-apply" in cpufreq_init and b"1400000" not in cpufreq_init,
             "Missing ferro-ops cpufreq-apply delegation or unsafe cap in etc/init.d/cpufreq")
@@ -669,8 +675,10 @@ def check_ui_helpers(listing, read):
     require(b"/usr/sbin/zte-pon-mgr prepare-start" in pond_init and
             b"/usr/sbin/zte-pon-mgr apply" in pond_init,
             "Missing zte-pon-mgr prepare-start/apply delegation in etc/init.d/zte-pond")
-    require(b"exec /usr/sbin/ferro-ipsec" in read("usr/sbin/ipsec-gw-ctl"),
-            "Missing ferro-ipsec delegation in usr/sbin/ipsec-gw-ctl")
+    ipsec_ctl = [row.split() for row in listing.splitlines()
+                 if row.endswith(" squashfs-root/usr/sbin/ipsec-gw-ctl -> zte-core")]
+    require(len(ipsec_ctl) == 1 and ipsec_ctl[0][:2] == ["lrwxrwxrwx", "0/0"],
+            "Missing or incorrect zte-core symlink: usr/sbin/ipsec-gw-ctl")
     require(b"exec /usr/sbin/ferro-ipsec update" in read("usr/sbin/ipsec-gw-update"),
             "Missing ferro-ipsec update delegation in usr/sbin/ipsec-gw-update")
     require(b"/usr/sbin/ferro-ipsec watch" in read("etc/init.d/ferro-ipsec"),
@@ -767,8 +775,6 @@ def check_ui_helpers(listing, read):
     ferro_idx = read("www/ferro/index.html")
     require(f"FerroOS {VERSION}".encode() in ferro_idx and b"./main.js" in ferro_idx,
             f"Missing FerroOS {VERSION} cockpit www/ferro/index.html")
-    require(any(row.endswith(" squashfs-root/usr/lib/rpcd/zte-pon.so") for row in listing.splitlines()),
-            "Missing usr/lib/rpcd/zte-pon.so required by ferro-apid ubus zte.pon home")
     require(not any(x in listing for x in (
                     "squashfs-root/www/cgi-bin/luci", "squashfs-root/www/luci-static/",
                     "squashfs-root/usr/lib/lua/", "squashfs-root/usr/share/ucode/luci/",

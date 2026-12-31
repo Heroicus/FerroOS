@@ -52,7 +52,9 @@ use crate::policy::{
     resolve_strict_mask_uci,
 };
 use crate::topology::collect_wan_phys_ports;
-use crate::uci::UciDoc;
+use crate::uci::{
+    DlShaperMode, UciDoc, DEFAULT_ALLOW_OVER_BASE, DEFAULT_ECN_CE_MARK, DEFAULT_ECN_CIR_PCT,
+};
 
 pub const AUTORATE_STATE_PATH: &str = "/var/run/sqm-npu-autorate.state";
 pub const CONN_PREV_PATH: &str = "/tmp/sqm-npu-conn.prev";
@@ -881,9 +883,11 @@ fn build_status_json_inner(io: &dyn CtlIo, include_nft_rules: bool) -> String {
     let mut hw_strict_mask: Option<u8> = None;
     let mut hw_secsch_en = false;
     let mut hw_secsch_sp = 0u16;
+    let mut dl_shaper_mode = DlShaperMode::HybridEcn;
     let mut dl_pipe_mode = "plcr";
-    let mut ecn_ce_mark = true;
-    let mut ecn_cir_pct = 96u32;
+    let mut allow_over_base = DEFAULT_ALLOW_OVER_BASE;
+    let mut ecn_ce_mark = DEFAULT_ECN_CE_MARK;
+    let mut ecn_cir_pct = DEFAULT_ECN_CIR_PCT;
     let mut pon_secsch_en = false;
     if let Ok(uci_doc) = UciDoc::load(io, SQM_UCI_PATH) {
         if let Some(wan_sec) = uci_doc.find_named(Some("wan"), Some("wan")) {
@@ -898,12 +902,12 @@ fn build_status_json_inner(io: &dyn CtlIo, include_nft_rules: bool) -> String {
             is_smart = is_smart_profile(Some(wan_sec));
             strict_mask = resolve_strict_mask_uci(Some(wan_sec), is_smart);
             strict_q0 = (strict_mask & 1) != 0;
-            ecn_ce_mark = wan_sec.get_bool("ecn_ce_mark", true);
-            ecn_cir_pct = wan_sec.get_u32("ecn_cir_pct", 96).clamp(50, 100);
+            dl_shaper_mode = wan_sec.resolve_dl_shaper_mode();
+            dl_pipe_mode = dl_shaper_mode.legacy_dl_pipe_mode_str();
+            allow_over_base = wan_sec.resolve_allow_over_base();
+            ecn_ce_mark = dl_shaper_mode.effective_ecn_ce_mark(wan_sec.resolve_ecn_ce_mark());
+            ecn_cir_pct = wan_sec.resolve_ecn_cir_pct();
             pon_secsch_en = wan_sec.get_bool("pon_secsch_enable", false);
-            if wan_sec.get("dl_pipe_mode", "plcr") == "ssch" {
-                dl_pipe_mode = "ssch";
-            }
         }
     }
 
@@ -1064,6 +1068,8 @@ fn build_status_json_inner(io: &dyn CtlIo, include_nft_rules: bool) -> String {
         jw.kv_u64("hw_strict_mask", hm as u64);
     }
     jw.kv_str("dl_pipe_mode", dl_pipe_mode);
+    jw.kv_str("dl_shaper_mode", dl_shaper_mode.as_str());
+    jw.kv_bool("allow_over_base", allow_over_base);
     jw.kv_bool("ecn_ce_mark", ecn_ce_mark);
     jw.kv_u64("ecn_cir_pct", ecn_cir_pct as u64);
     jw.kv_bool("pon_secsch_enable", pon_secsch_en);
@@ -1091,6 +1097,7 @@ fn build_status_json_inner(io: &dyn CtlIo, include_nft_rules: bool) -> String {
     jw.kv_u64("ach_kbps", ar.ach_kbps as u64);
     jw.kv_u64("ul_kbps", ar.ul_kbps as u64);
     jw.kv_u64("dl_kbps", ar.dl_kbps as u64);
+    jw.kv_u64("ceiling_mem_kbps", ar.ceiling_mem_kbps as u64);
     jw.kv_f64("rtt_ms", ar.rtt_ms, 1);
     jw.kv_f64("base_ms", ar.base_ms, 1);
     jw.kv_f64("delta_ms", ar.delta_ms, 1);

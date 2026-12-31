@@ -4,7 +4,7 @@
 
 import { h, renderBadge as bdg } from '../../lib/ui-kit.js';
 import { parseOpticalDbm, renderOpticalScale } from '../../lib/optical-scale.js';
-import { resolveConfiguredState, resolveLaserState, resolveRunningState } from './shared/laser-state.js';
+import { formatFttrOwnerLabel, resolveConfiguredState, resolveLaserState, resolveRunningState } from './shared/laser-state.js';
 
 export const autoLabel = (enabled) => (enabled == null ? '未上报' : enabled ? '已开启' : '已关闭');
 
@@ -21,15 +21,9 @@ export function fmtOltRxScalar(val, supported) {
 
 export function collectConflictStacks(ownership) {
   const set = new Set();
-  const labelOf = (raw) => {
-    const s = String(raw || '').trim();
-    if (!s) return '';
-    if (/fttr/i.test(s)) return 'FTTR 主控实例';
-    return s;
-  };
-  if (ownership?.active_owner) set.add(labelOf(ownership.active_owner));
-  for (const s of ownership?.enabled_in_uci || []) if (s) set.add(labelOf(s));
-  for (const s of ownership?.legacy_locks_present || []) if (s) set.add(labelOf(s));
+  if (ownership?.active_owner) set.add(formatFttrOwnerLabel(ownership.active_owner));
+  for (const s of ownership?.enabled_in_uci || []) if (s) set.add(formatFttrOwnerLabel(s));
+  for (const s of ownership?.legacy_locks_present || []) if (s) set.add(formatFttrOwnerLabel(s));
   return [...set].filter(Boolean);
 }
 
@@ -74,6 +68,7 @@ export function readOltMetrics(data, olt, opt, ownership) {
     configuredEnabled: resolveConfiguredState(data, ownership),
     laser: resolveLaserState(data, olt, opt),
     runState: resolveRunningState(data, olt, ownership),
+    ownerLabel: formatFttrOwnerLabel(ownership?.active_owner),
     supportsLaserOnlyOff: typeof data?.supports_laser_only_off === 'boolean'
       ? data.supports_laser_only_off
       : (ownership?.active_owner === 'zte-fttrd' || !ownership?.active_owner),
@@ -150,7 +145,7 @@ export function buildFlatHardwareTiles(olt, opt, m, onlineCnt = 0) {
     mkCell('温度 / 电压 / 偏置电流', `${fmtNum(m.tempC, 1, ' °C')} · ${fmtNum(m.vccV, 2, ' V')}`, `激光驱动电流 ${fmtNum(m.biasMa, 1, ' mA')}`),
     mkCell('光链路误码累计 (BIP)', m.bipErrors != null && m.bipErrors !== '' && Number.isFinite(Number(m.bipErrors)) ? Number(m.bipErrors).toLocaleString() : '—', m.rogueAlarm ? '检测到异常常发光告警' : '下行链路累计计数'),
     mkCell('激光安全保护看门狗', olt?.laser_guard ? `${olt.laser_guard}${olt.laser_lease_ms ? ` (${olt.laser_lease_ms} ms)` : ''}` : '未上报', `异常强制关光次数：${m.forcedOffCount != null ? String(m.forcedOffCount) : '—'}`),
-    mkCell('主控服务与自启策略', m.runState.label, `开机自动启动：${autoLabel(m.configuredEnabled)}`));
+    mkCell('主控服务与自启策略', m.runState.label, m.ownerLabel ? `${m.ownerLabel} · 开机自启：${autoLabel(m.configuredEnabled)}` : `开机自动启动：${autoLabel(m.configuredEnabled)}`));
 }
 
 export function renderFttrTopologyStrip(m, onlineCnt, totalCnt, onus) {

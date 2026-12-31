@@ -5,9 +5,11 @@ import subprocess
 import tempfile
 import unittest
 
-PKG = Path(__file__).resolve().parents[2] / 'package'
+ROOT = Path(__file__).resolve().parents[2]
+PKG = ROOT / 'package'
 HOSTAPD = PKG / 'network/services/hostapd/patches/804-mld-legacy-roam.patch'
-USTEER = PKG / 'zte/usteer/patches/100-mld-steering.patch'
+FERRO_ROAM = PKG / 'zte/zte-rs/crates/ferro-roam'
+ZTE_RS_MANIFEST = PKG / 'zte/zte-rs/Cargo.toml'
 
 
 def additions(patch, name):
@@ -205,21 +207,21 @@ class GuardTests(unittest.TestCase):
         self.assertIn('eloop_register_timeout(0, 0, ap_sta_shadow_timeout, hapd, sta);', local)
 
     def test_link_freshness(self):
-        status_fields = additions(USTEER, 'ubus.c')
-        self.assertIn('"link_ready", ln->link.enabled', status_fields)
-        self.assertIn('"link_usable", usteer_link_usable(ln)', status_fields)
-        identity = additions(USTEER, 'node.h').split('};', 1)[0] + '};\n'
-        usable = additions(USTEER, 'band_steering.c').split('\n}', 1)[0] + '\n}\n'
-        poll = USTEER.read_text().split('case REQ_CLIENTS:\n', 1)[1].split('ubus_invoke_async', 1)[0]
-        start = '\n'.join(line[1:] for line in poll.splitlines() if line.startswith('+'))
-        local = additions(USTEER, 'local_node.c')
-        freq = local[local.index('if (ln->link.mld && blobmsg_get_u32(tb[MSG_FREQ])'):]
-        status = local[local.index('if (!ln->link.enabled ||'):]
-        main = LINK_MAIN.replace('POLL_START', start)
-        main = main.replace('FREQ_UPDATE', freq.split('}', 1)[0] + '}')
-        main = main.replace('STATUS_UPDATE', status.split('}', 1)[0] + '}')
-        run_c(COMMON + identity + LINK + usable + main,
-              '-D_DEFAULT_SOURCE', '-D_DARWIN_C_SOURCE')
+        ubus_rs = (FERRO_ROAM / 'src/ubus_svc.rs').read_text()
+        core_rs = (FERRO_ROAM / 'src/core.rs').read_text()
+        self.assertIn('"link_ready"', ubus_rs)
+        self.assertIn('LINK_USABLE_KEY', ubus_rs)
+        self.assertIn('pub const LINK_USABLE_KEY: &str = "link_usable";', core_rs)
+        self.assertIn('pub fn link_usable(', core_rs)
+        subprocess.run(
+            [
+                'cargo', 'test', '--manifest-path', str(ZTE_RS_MANIFEST),
+                '-p', 'ferro-roam', '--offline', '--locked', '--',
+                'guard_mld_link_freshness_and_overlapping_poll_invalidation',
+            ],
+            cwd=ROOT,
+            check=True,
+        )
 
 
 if __name__ == '__main__':

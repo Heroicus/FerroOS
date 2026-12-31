@@ -12,6 +12,10 @@ import unittest
 sys.dont_write_bytecode = True
 
 ROOT = Path(__file__).resolve().parents[2]
+if __package__:
+    from .mt76_source import LINUX_ERRNO_SHIM, kcore_link_args
+else:
+    from mt76_source import LINUX_ERRNO_SHIM, kcore_link_args
 ZTE_PATCHES = ROOT / "target/linux/zte/patches-7.3"
 PATCH_781 = ZTE_PATCHES / "781-net-zx279133-woe-rx-raw-trap-fastpath.patch"
 WOE_C = ROOT / "package/kernel/mt76/woe/zte_woe.c"
@@ -203,13 +207,20 @@ class WoeRxRawTrapTests(unittest.TestCase):
         self.assertLess(p_raw, p_skb)
         self.assertGreater(p_flush, proc_q.index("zx279133_idm_rx_flush_refill(eth)"))
         self.assertIn("wifi_trap_pending = true;", proc_q)
-        self.assertIn("zx279133_idm_rx_sync_for_device(\n\t\t\t\t\t\teth, page, len);", proc_q)
+        self.assertRegex(proc_q, r"zx279133_idm_rx_sync_for_device\(\s*eth,\s*page,\s*len\);")
+        self.assertIn("ferro_npu_rx_trap_classify(&rx_in, &rx_dec)", proc_q)
+        self.assertIn("FERRO_NPU_RX_TRAP_RAW_TRAP62", proc_q)
         self.assertIn("goto reuse_buffer;", proc_q[p_raw:p_alloc])
 
-        # mt76 zte_woe.c structural checks & unbound highpri PS workqueue & PKG_RELEASE bump
-        self.assertIn("PKG_RELEASE:=$(if $(CONFIG_TARGET_zte_zx279133),55,4)", self.mt76_mk)
+        # mt76 zte_woe.c structural checks & WQ_UNBOUND | WQ_MEM_RECLAIM PS workqueue & PKG_RELEASE bump
+        mk_rel = re.search(
+            r"PKG_RELEASE:=\$\(if \$\(CONFIG_TARGET_zte_zx279133\),(\d+),4\)", self.mt76_mk
+        )
+        self.assertIsNotNone(mk_rel)
+        self.assertGreaterEqual(int(mk_rel.group(1)), 56)
         init_fn = _extract_func(self.woe_c, "void mt7996_zte_woe_init(")
-        self.assertIn('devm_alloc_workqueue(mdev->dev, "mt7996-woe-ps",\n\t\t\t\t\t  WQ_HIGHPRI | WQ_UNBOUND, 1);', init_fn)
+        self.assertIn('devm_alloc_workqueue(mdev->dev, "mt7996-woe-ps",\n\t\t\t\t\t  WQ_UNBOUND | WQ_MEM_RECLAIM, 1);', init_fn)
+        self.assertNotIn("WQ_HIGHPRI", init_fn)
         self.assertNotIn("WQ_PERCPU", init_fn)
 
         start_fn = _extract_func(self.woe_c, "bool mt7996_zte_woe_rx_start(")
@@ -386,7 +397,6 @@ int main(void) {
         extracted = "\n".join([
             _extract_func(self.woe_c, "static void mt7996_zte_woe_rx_drop_trap_head("),
             _extract_func(self.woe_c, "static void mt7996_zte_woe_rx_purge_rx_skb("),
-            _extract_func(self.woe_c, "static void mt7996_zte_woe_rx_classify_r24("),
             _extract_func(self.woe_c, "static void mt7996_zte_woe_rx_trap_dmad("),
             _extract_func(self.woe_c, "static void mt7996_zte_woe_rx_trap_cb("),
             _extract_func(self.woe_c, "static void mt7996_zte_woe_rx_trap_raw_cb("),
@@ -396,12 +406,15 @@ int main(void) {
 
         c_src = r"""
 #include <assert.h>
+#include <errno.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include "ferro_wifi_kcore.h"
+""" + LINUX_ERRNO_SHIM + r"""
 
 typedef uint8_t u8;
 typedef uint16_t u16, __le16;
@@ -410,6 +423,7 @@ typedef uint64_t u64;
 typedef uint64_t dma_addr_t;
 typedef int atomic_t;
 typedef long long atomic64_t;
+#define __force
 
 #define ZTE_WOE_RX_RAW_TRAP_API 1
 #define L1_CACHE_BYTES 64U
@@ -515,7 +529,7 @@ struct mt76_driver_ops { bool (*rx_check)(void *dev, void *data, int len); };
 
 struct mt7996_zte_woe_rx {
     bool bound, enabled;
-    int trap_lock, deliver_lock;
+    int trap_lock, deliver_lock, ta_lock;
     struct sk_buff *trap_head;
     u8 trap_head_qid;
     atomic_t ta_alias_cnt;
@@ -526,7 +540,7 @@ struct mt7996_zte_woe_rx {
     atomic64_t trap_dup, didx_pushes, cidx_updates, ser_recycles;
     atomic64_t r24_mc_bc, r24_non_hdrt, r24_null_ndata, r24_non_data, r24_uc_hdrt;
 };
-struct mt7996_zte_woe_ctx { struct mt7996_zte_woe_rx rx; };
+struct mt7996_zte_woe_ctx { struct ferro_wifi_ctx *kcore; struct mt7996_zte_woe_rx rx; };
 struct mt76_dev {
     int dev, dma_dev;
     struct mt76_driver_ops *drv;
@@ -557,6 +571,14 @@ static void spin_lock_bh(int *l) {
 static void spin_unlock_bh(int *l) {
     assert(*l == 1);
     *l = 0;
+}
+static void mutex_lock(int *m) {
+    assert(*m == 0);
+    *m = 1;
+}
+static void mutex_unlock(int *m) {
+    assert(*m == 1);
+    *m = 0;
 }
 #define skb_shinfo(s) (&(s)->shinfo)
 
@@ -660,6 +682,8 @@ static void mt76_rx_poll_complete(struct mt76_dev *m, int qid, struct napi_struc
 }
 static bool mock_rx_check(void *d, void *data, int len) {
     (void)d; (void)data; (void)len;
+    /* Crash-immunity invariant: rx_check MUST NEVER be called while holding trap_lock! */
+    assert(g_ctx_ref && g_ctx_ref->rx.trap_lock == 0);
     return g_rx_check_ret;
 }
 
@@ -695,6 +719,13 @@ static struct mt76_rro_rxdmad_c make_dmad(u32 pa, u16 tok, int sdl0, bool ls, u8
 int main(void) {
     struct mt7996_dev dev = {0};
     struct mt7996_zte_woe_ctx ctx = {0};
+    struct fwk_config cfg;
+    size_t kcore_sz = ferro_wifi_ctx_size();
+    u8 *kcore_buf = calloc(1, kcore_sz);
+    assert(kcore_buf != NULL);
+    ferro_wifi_config_default(&cfg);
+    assert(ferro_wifi_ctx_init(kcore_buf, kcore_sz, &cfg) == 0);
+    ctx.kcore = (struct ferro_wifi_ctx *)kcore_buf;
     struct mt76_driver_ops drv = { .rx_check = mock_rx_check };
     struct napi_struct napi = { .id = 11 };
 
@@ -779,8 +810,8 @@ int main(void) {
     mt7996_zte_woe_rx_trap_raw_cb(&dev, &info24, &m4, sizeof(m4));
     g_rx_check_ret = true;
 
-    /* All 5 ran lock-free (0 trap_lock acquires), used napi_build_skb (0 build_skb),
-     * and buffered 4 frames in rx_skb with 0 mt76_rx_poll_complete calls so far! */
+    /* All 5 single-segment frames used lockless fastpath (0 trap_lock acquires) +
+     * napi_build_skb (0 build_skb) and buffered 4 frames in rx_skb with 0 flushes! */
     assert(g_trap_lock_acquires == 0);
     assert(g_napi_build_skb_calls == 4 && g_build_skb_calls == 0);
     assert(g_queue_calls == 4 && g_poll_complete_calls == 0);
@@ -791,37 +822,49 @@ int main(void) {
     assert(g_poll_complete_calls == 1 && g_completed_skbs == 4 && g_last_complete_napi == &napi);
     assert(skb_queue_empty(&dev.mt76.rx_skb[MT_RXQ_RRO_RXDMAD_C]));
 
-    /* 3. Legacy SKB callback with napi == NULL uses build_skb() & flushes immediately */
+    /* 3. Legacy SKB callback with napi == NULL uses lockless fastpath + build_skb() & flushes immediately */
     u32 q5 = install_rxd(15, 15, MT_RXQ_RRO_BAND0, d_normal, MT_RXD2_NORMAL_HDR_TRANS, u2m);
     struct mt76_rro_rxdmad_c m5 = make_dmad(q5, 15, 80, true, 0, 0);
     struct sk_buff wrap = { .head = (u8 *)&m5, .data = (u8 *)&m5, .len = sizeof(m5), .is_wrapper = true };
     struct zte_wifi_rx_trap_info info_legacy = { .trap_type = 0x62, .trap_reason = 0x10, .napi = NULL };
     mt7996_zte_woe_rx_trap_cb(&dev, &info_legacy, &wrap);
-    assert(wrap.freed && g_build_skb_calls == 1 && g_poll_complete_calls == 2 && g_completed_skbs == 5);
     assert(g_trap_lock_acquires == 0);
-
+    assert(wrap.freed && g_build_skb_calls == 1 && g_poll_complete_calls == 2 && g_completed_skbs == 5);
     /* 4. Multi-segment slowpath takes trap_lock & reassembles fragments cleanly */
+    int locks_before = g_trap_lock_acquires;
     u32 q6 = install_rxd(16, 16, MT_RXQ_RRO_BAND0, d_normal, MT_RXD2_NORMAL_HDR_TRANS, u2m);
     u32 q7 = install_rxd(17, 17, MT_RXQ_RRO_BAND0, 0, 0, 0);
     struct mt76_rro_rxdmad_c mf0 = make_dmad(q6, 16, 1000, false, 0, 0);
     struct mt76_rro_rxdmad_c mf1 = make_dmad(q7, 17, 300, true, 0, 0);
     mt7996_zte_woe_rx_trap_raw_cb(&dev, &info_legacy, &mf0, sizeof(mf0));
-    assert(ctx.rx.trap_head != NULL && g_trap_lock_acquires == 1);
+    assert(ctx.rx.trap_head != NULL && g_trap_lock_acquires == locks_before + 1);
     mt7996_zte_woe_rx_trap_raw_cb(&dev, &info_legacy, &mf1, sizeof(mf1));
-    assert(ctx.rx.trap_head == NULL && g_trap_lock_acquires == 2);
+    assert(ctx.rx.trap_head == NULL && g_trap_lock_acquires == locks_before + 2);
     assert(dev.mt76.rx_skb[MT_RXQ_RRO_RXDMAD_C].qlen == 1);
+
+    /* 4b. Slowpath stale-head drop followed by single-complete frame MUST release
+     * trap_lock BEFORE calling rx_check & build_skb (verified by mock_rx_check assert!). */
+    u32 q8 = install_rxd(18, 18, MT_RXQ_RRO_BAND0, d_normal, MT_RXD2_NORMAL_HDR_TRANS, u2m);
+    u32 q9 = install_rxd(19, 19, MT_RXQ_RRO_BAND1, d_normal, MT_RXD2_NORMAL_HDR_TRANS, u2m);
+    struct mt76_rro_rxdmad_c stale0 = make_dmad(q8, 18, 900, false, 0, 0);
+    struct mt76_rro_rxdmad_c single1 = make_dmad(q9, 19, 120, true, 0, 0);
+    mt7996_zte_woe_rx_trap_raw_cb(&dev, &info_legacy, &stale0, sizeof(stale0));
+    assert(ctx.rx.trap_head != NULL);
+    mt7996_zte_woe_rx_trap_raw_cb(&dev, &info_legacy, &single1, sizeof(single1));
+    assert(ctx.rx.trap_head == NULL && ctx.rx.trap_lock == 0);
+    assert(dev.mt76.rx_skb[MT_RXQ_RRO_RXDMAD_C].qlen == 2);
 
     /* 5. Detach residual purge drains queued rx_skb safely */
     int freed_before = g_freed_skbs;
     mt7996_zte_woe_rx_purge_rx_skb(&dev);
     assert(skb_queue_empty(&dev.mt76.rx_skb[MT_RXQ_RRO_RXDMAD_C]));
-    assert(g_freed_skbs == freed_before + 1);
+    assert(g_freed_skbs == freed_before + 2);
 
     /* 6. Debugfs woe_rx preserves all legacy keys and appends all 5 r24_* counters */
     struct seq_file sf = {0};
     mt7996_zte_woe_rx_debugfs_show(&dev, &sf);
     assert(strstr(sf.buf, "enabled=1 ") != NULL);
-    assert(strstr(sf.buf, "trap_ok=6 ") != NULL);
+    assert(strstr(sf.buf, "trap_ok=7 ") != NULL);
     assert(strstr(sf.buf, "trap_drop=7 ") != NULL);
     assert(strstr(sf.buf, "trap_drop_reasons=hdr:0,tok:0,rep:1,old:1,pn:2,len:2,frag:0,rxchk:1,oom:0 ") != NULL);
     assert(strstr(sf.buf, "r24_mc_bc=1 r24_non_hdrt=1 r24_null_ndata=1 r24_non_data=1 r24_uc_hdrt=1\n") != NULL);
@@ -830,15 +873,17 @@ int main(void) {
     struct seq_file sf0 = {0};
     mt7996_zte_woe_rx_debugfs_show(&dev, &sf0);
     assert(strstr(sf0.buf, "r24_mc_bc=0 r24_non_hdrt=0 r24_null_ndata=0 r24_non_data=0 r24_uc_hdrt=0\n") != NULL);
-    assert(g_rcu_depth == 0 && !ctx.rx.trap_lock && !ctx.rx.deliver_lock);
+    assert(g_rcu_depth == 0 && !ctx.rx.trap_lock && !ctx.rx.deliver_lock && !ctx.rx.ta_lock);
+    free(kcore_buf);
     return 0;
 }
 """
+        cflags, ldflags = kcore_link_args("ferro-wifi-kcore")
         exe = self.work / "test_mt76_raw_trap"
         comp = subprocess.run(
             [cc, "-std=gnu11", "-O2", "-Wall", "-Wextra", "-Werror",
              "-Wno-unused-function", "-Wno-unused-parameter", "-Wno-sign-compare",
-             "-x", "c", "-", "-o", str(exe)],
+             *cflags, "-x", "c", "-", "-x", "none", *ldflags, "-o", str(exe)],
             input=c_src, text=True, capture_output=True,
         )
         self.assertEqual(comp.returncode, 0, f"mt76 raw trap compile failed:\n{comp.stderr}")

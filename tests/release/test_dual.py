@@ -342,7 +342,8 @@ class ReleaseTests(unittest.TestCase):
         listing = "\n".join(f"-rwxr-xr-x 0/0 100 2026-01-01 00:00 squashfs-root/{p}"
                             for p in (*helpers, VERIFY["CORE"], VERIFY["TTYD_BIN"]))
         listing += "\nlrwxrwxrwx 0/0 14 2026-01-01 00:00 squashfs-root/etc/rc.d/S99ttyd -> ../init.d/ttyd"
-        listing += "\n-rwxr-xr-x 0/0 100 2026-01-01 00:00 squashfs-root/usr/lib/rpcd/zte-pon.so"
+        listing += "\nlrwxrwxrwx 0/0 8 2026-01-01 00:00 squashfs-root/usr/sbin/ipsec-gw-ctl -> zte-core"
+        listing += "\nlrwxrwxrwx 0/0 18 2026-01-01 00:00 squashfs-root/sbin/usteerd -> /usr/sbin/zte-core"
         for name in VERIFY["CORE_LINKS"]:
             listing += f"\nlrwxrwxrwx 0/0 8 2026-01-01 00:00 squashfs-root/{name} -> zte-core"
         for name in VERIFY["CORE_REL_LINKS"]:
@@ -354,6 +355,7 @@ class ReleaseTests(unittest.TestCase):
             b"/var/run/sqm-npu-time-synced oam_churning_cnt cpupin "
             b"zte-wifi7-v2 original_aps_ready offload_summary zcam_used zte-home-stats.json migrate-lowlat.undo "
             b"ferro-upgrade ferro-migrate ferro-pkg-restore ferro-ipsec ferro-npu-proxy ferro-ops "
+            b"mld_band_steering link_usable "
             b"ferro-manifest.json pkg-restore-state.json"
         )
         files[VERIFY["TTYD_BIN"]] = elf_hdr + b"ld-musl-aarch64.so.1 libwebsockets.so.19"
@@ -370,7 +372,6 @@ class ReleaseTests(unittest.TestCase):
         files["etc/init.d/zte-ota-confirm"] += b"/usr/sbin/zte-ota boot-watchdog\n"
         files["etc/init.d/zte-pon-mac"] = b"#!/bin/sh /etc/rc.common\n/usr/sbin/zte-ponctl apply-mac --sync-board\n"
         files["etc/init.d/zte-pond"] += b"/usr/sbin/zte-pon-mgr prepare-start\n/usr/sbin/zte-pon-mgr apply\n"
-        files["usr/sbin/ipsec-gw-ctl"] = b"#!/bin/sh\nexec /usr/sbin/ferro-ipsec \"$@\"\n"
         files["usr/sbin/ipsec-gw-update"] = b"#!/bin/sh\nexec /usr/sbin/ferro-ipsec update \"$@\"\n"
         files["etc/init.d/ferro-ipsec"] = b"#!/bin/sh /etc/rc.common\nprocd_set_param command /usr/sbin/ferro-ipsec watch\n"
         files["etc/init.d/ferro-npu-proxy"] = b"#!/bin/sh /etc/rc.common\nprocd_set_param command /usr/sbin/ferro-npu-proxy watch\n"
@@ -417,7 +418,6 @@ class ReleaseTests(unittest.TestCase):
         old_wpad = b"mld_link_id mld_sta"
         capabilities = (b"dtim_period", b"uapsd_advertisement_enabled")
         files["usr/sbin/wpad"] = b" ".join((old_wpad, *capabilities))
-        files["sbin/usteerd"] = b"mld_band_steering link_usable"
         files["etc/init.d/usteer"] = b"mld_band_steering"
         files["usr/share/sqm-npu/oaf.db"] = b"ZOAF" + b"\x00" * 8192
 
@@ -429,7 +429,8 @@ class ReleaseTests(unittest.TestCase):
             with self.subTest(wpad_missing=missing), self.assertRaisesRegex(ValueError, "usr/sbin/wpad"):
                 check(listing, {**files, "usr/sbin/wpad": wpad}.__getitem__)
         for marker in (b"migrate-lowlat.undo", b"ferro-upgrade", b"ferro-migrate",
-                       b"ferro-pkg-restore", b"ferro-ipsec", b"ferro-ops"):
+                       b"ferro-pkg-restore", b"ferro-ipsec", b"ferro-ops",
+                       b"mld_band_steering", b"link_usable"):
             stale = {**files, VERIFY["CORE"]: files[VERIFY["CORE"]].replace(marker, b"")}
             with self.subTest(stale_marker=marker), self.assertRaises(ValueError):
                 check(listing, stale.__getitem__)
@@ -469,6 +470,15 @@ class ReleaseTests(unittest.TestCase):
             check(listing, {**files, "etc/init.d/zte-ota-confirm": b"#!/bin/sh\n/usr/sbin/zte-ota boot-watchdog --ota-only\n"}.__getitem__)
         with self.subTest(case="missing_ota_symlink"), self.assertRaises(ValueError):
             check(listing.replace("usr/sbin/zte-ota -> zte-core", "usr/sbin/zte-ota -> wrong"),
+                  files.__getitem__)
+        with self.subTest(case="missing_ipsec_ctl_symlink"), self.assertRaisesRegex(ValueError, "ipsec-gw-ctl"):
+            check(listing.replace("usr/sbin/ipsec-gw-ctl -> zte-core", "usr/sbin/ipsec-gw-ctl -> wrong"),
+                  files.__getitem__)
+        with self.subTest(case="missing_usteerd_symlink"), self.assertRaisesRegex(ValueError, "usteerd"):
+            check(listing.replace("sbin/usteerd -> /usr/sbin/zte-core", "sbin/usteerd -> /usr/sbin/wrong"),
+                  files.__getitem__)
+        with self.subTest(case="relative_usteerd_symlink"):
+            check(listing.replace("sbin/usteerd -> /usr/sbin/zte-core", "sbin/usteerd -> ../usr/sbin/zte-core"),
                   files.__getitem__)
         with self.subTest(case="missing_s99ttyd"), self.assertRaisesRegex(ValueError, "S99ttyd"):
             check(listing.replace("etc/rc.d/S99ttyd -> ../init.d/ttyd", "etc/rc.d/S99other -> ../init.d/other"),
@@ -543,21 +553,21 @@ class ReleaseTests(unittest.TestCase):
 
     def test_lan1_manifest(self):
         _, packages = self.companion_fixture()
-        packages["kernel"] = "7.3.10~" + "a" * 32 + "-r43"
-        packages["kmod-zte-zx279201"] = "7.3.10-r43"
+        packages["kernel"] = "7.3.10~" + "a" * 32 + "-r45"
+        packages["kmod-zte-zx279201"] = "7.3.10-r45"
         for name, ver in (
-            ("kmod-mt7996e", "7.3.10.2026.12.17~8ff5a5a1-r55"),
-            ("kmod-zte-npu", "7.3.10-r43"),
-            ("kmod-zte-npu-pon", "7.3.10-r43"),
-            ("kmod-nf-flow", "7.3.10-r43"),
-            ("kmod-nft-offload", "7.3.10-r43"),
+            ("kmod-mt7996e", "7.3.10.2026.12.17~8ff5a5a1-r58"),
+            ("kmod-zte-npu", "7.3.10-r45"),
+            ("kmod-zte-npu-pon", "7.3.10-r45"),
+            ("kmod-nf-flow", "7.3.10-r45"),
+            ("kmod-nft-offload", "7.3.10-r45"),
             ("kmod-cfg80211", "7.3.10.6.18.55-r17"),
             ("kmod-mac80211", "7.3.10.6.18.55-r17"),
-            ("kmod-fs-ksmbd", "7.3.10-r43"),
-            ("kmod-fs-cifs", "7.3.10-r43"),
-            ("kmod-fs-netfs", "7.3.10-r43"),
-            ("kmod-fs-ntfs3", "7.3.10-r43"),
-            ("kmod-npu-tun", "7.3.10-r43"),
+            ("kmod-fs-ksmbd", "7.3.10-r45"),
+            ("kmod-fs-cifs", "7.3.10-r45"),
+            ("kmod-fs-netfs", "7.3.10-r45"),
+            ("kmod-fs-ntfs3", "7.3.10-r45"),
+            ("kmod-npu-tun", "7.3.10-r45"),
             ("wpad-openssl", "2025.08.26-r24"),
             ("hostapd-common", "2025.08.26-r24"),
             ("wifi-scripts", "1.0-r17"),
@@ -565,14 +575,12 @@ class ReleaseTests(unittest.TestCase):
             ("zte-core", f"{VERIFY['VERSION']}-r1"),
             ("ferro-web", f"{VERIFY['VERSION']}-r1"),
             ("ferro-base-defaults", "1.0-r1"),
-            ("zte-miniolt", "1.0.0-r6"),
             ("netifd", "2026.02.26-r3"),
             ("firewall4", "2026.01.01-r7"),
             ("rpcd", "2026.01.01-r1"),
             ("uhttpd", "2026.01.01-r1"),
             ("libustream-openssl20201210", "2024.07.28-r1"),
             ("zte-pon-core", "2.1-r19"),
-            ("zte-pon-tools", "2.1-r21"),
             ("zte-pon-runtime", "4.0.0-r16"),
             ("zte-sqm-runtime", "3.3.1-r22"),
             ("zte-wifi7-runtime", "3.3.1-r22"),
@@ -605,7 +613,7 @@ class ReleaseTests(unittest.TestCase):
         for name in ("kernel", "kmod-zte-npu", "kmod-zte-npu-pon", "kmod-zte-zx279201",
                      "kmod-nf-flow", "kmod-nft-offload", "kmod-npu-tun", "kmod-fs-ksmbd",
                      "kmod-cfg80211", "kmod-mac80211", "wpad-openssl", "hostapd-common", "firewall4",
-                     "kmod-mt7996e", "wifi-scripts", "zte-miniolt", "zte-pon-tools", "zte-fttrd", "ferro-ipsec-gw",
+                     "kmod-mt7996e", "wifi-scripts", "zte-pon-core", "zte-fttrd", "ferro-ipsec-gw",
                      "zte-iptv-msd", "zte-iptv-omcproxy", "zmeshd", "zmeshd-ir", "zmesh-ctl", "odhcpd-ipv6only"):
             with self.subTest(stale=name):
                 version, release = packages[name].rsplit("-r", 1)

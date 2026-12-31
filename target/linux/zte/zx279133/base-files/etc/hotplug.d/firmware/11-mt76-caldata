@@ -42,6 +42,13 @@ if caldata_file_valid "$fw_dst"; then
 	exit 0
 fi
 
+core_bin="${ZTE_CORE_BIN:-/usr/sbin/zte-core}"
+if [ -x "$core_bin" ] && \
+   "$core_bin" zte-wlan-caldata hotplug-fw --firmware "$FIRMWARE" --devpath "$DEVPATH" --no-rom-fallback >/dev/null 2>&1; then
+	logger -t mt76-caldata "loaded MT7993 factory caldata from mtd:wlan (userspace)" 2>/dev/null || true
+	exit 0
+fi
+
 tmp="/tmp/mt76-caldata.$$"
 mnt="$tmp/mnt"
 out="$tmp/eeprom.bin"

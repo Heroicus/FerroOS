@@ -7,6 +7,13 @@ production ferro-ipsec ferro_ipsec::run_cli sbin
 production ferro-npu-proxy ferro_npu_proxy::run_cli sbin
 production ferro-gate ferro_gate::run_cli sbin
 production ferro-ops ferro_ops::run_cli sbin
+production ferro-wifi-ctl ferro_wifi_ctl::run_cli sbin
+production usteerd ferro_roam::run_cli -
+production zmeshd ferro_mesh::run_zmeshd -
+production zmesh-agent ferro_mesh::run_agent -
+production zmesh-ctl ferro_mesh::run_ctl -
+production zmesh-upgrade ferro_mesh::run_upgrade -
+production zte-fttrd ferro_fttr::run_cli -
 production zte-ota zte_ota::run_cli sbin
 production zwrt-olt zwrt_olt::run_cli sbin
 production npu-qos zte_npu_ctl::main_npu_qos -

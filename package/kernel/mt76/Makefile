@@ -1,7 +1,7 @@
 include $(TOPDIR)/rules.mk
 
 PKG_NAME:=mt76
-PKG_RELEASE:=$(if $(CONFIG_TARGET_zte_zx279133),55,4)
+PKG_RELEASE:=$(if $(CONFIG_TARGET_zte_zx279133),60,4)
 
 PKG_LICENSE:=BSD-3-Clause-Clear
 PKG_LICENSE_FILES:=
@@ -28,6 +28,7 @@ PKG_CONFIG_DEPENDS += \
 	CONFIG_PACKAGE_CFG80211_TESTMODE
 
 STAMP_CONFIGURED_DEPENDS := $(STAGING_DIR)/usr/include/mac80211-backport/backport/autoconf.h
+PKG_FILE_DEPENDS += $(TOPDIR)/package/zte/ferro-kcore $(TOPDIR)/scripts/zwrt/build-ferro-kcore.sh
 
 include $(INCLUDE_DIR)/kernel.mk
 include $(INCLUDE_DIR)/package.mk
@@ -543,6 +544,12 @@ ifdef CONFIG_PACKAGE_kmod-mt7925e
 endif
 
 define Build/Compile
+	$(if $(CONFIG_TARGET_zte_zx279133),$(TOPDIR)/scripts/zwrt/build-ferro-kcore.sh \
+		ferro-wifi-kcore \
+		ferro_wifi_ \
+		$(KERNEL_BUILD_DIR)/ferro-wifi-kcore-target \
+		$(TARGET_CROSS) \
+		$(PKG_BUILD_DIR)/mt7996/ferro_wifi_kcore.o.prebuilt)
 	+$(KERNEL_MAKE) $(PKG_JOBS) \
 		$(PKG_MAKE_FLAGS) \
 		M="$(PKG_BUILD_DIR)" \

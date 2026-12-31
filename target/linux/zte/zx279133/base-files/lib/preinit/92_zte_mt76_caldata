@@ -43,6 +43,11 @@ zte_mt76_caldata_preinit() {
 	mkdir -p "$fw_dir" 2>/dev/null || return 0
 	[ -w "$fw_dir" ] || return 0
 
+	local core_bin="${ZTE_CORE_BIN:-/usr/sbin/zte-core}"
+	if [ -x "$core_bin" ] && "$core_bin" zte-wlan-caldata preinit >/dev/null 2>&1; then
+		return 0
+	fi
+
 	FIRMWARE="$fw" DEVPATH="" sh "$hotplug" || true
 }
 

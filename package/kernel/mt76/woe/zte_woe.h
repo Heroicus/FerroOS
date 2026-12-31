@@ -18,8 +18,24 @@ struct seq_file;
 const char *mt7996_zte_woe_status(struct mt7996_dev *dev, struct ieee80211_sta *sta,
 				   u8 *id, u16 *wcid);
 void mt7996_zte_woe_ps_loss(struct mt7996_dev *dev, struct mt7996_sta_link *link);
+void mt7996_zte_woe_ps_loss_pair(struct mt7996_dev *dev,
+				 struct mt7996_sta_link *link,
+				 u32 hw_free, u32 host_free, u32 r16_headers);
 void mt7996_zte_woe_ps_event(struct mt7996_dev *dev,
 			     struct mt7996_sta_link *link, bool asleep);
+bool mt7996_zte_woe_rx_pm_event(struct mt7996_dev *dev,
+				struct mt7996_sta_link *link, u8 pm,
+				u64 obs_ts_us);
+bool mt7996_zte_woe_ps_sync_event(struct mt7996_dev *dev,
+				  struct mt7996_sta_link *link, bool asleep,
+				  u64 sync_ts_us);
+void mt7996_zte_woe_ps_clean_tx_ack(struct mt7996_dev *dev,
+				    struct mt7996_sta_link *link,
+				    u64 now_us);
+u8 mt7996_zte_woe_select_tx_link(struct mt7996_dev *dev,
+				 struct ieee80211_vif *vif,
+				 struct ieee80211_sta *sta,
+				 struct mt7996_sta *msta, u64 now_us);
 
 void mt7996_zte_woe_reconcile(struct mt7996_dev *dev,
 			      struct ieee80211_vif *vif, struct ieee80211_sta *sta);
@@ -85,10 +101,46 @@ static inline void mt7996_zte_woe_ps_loss(struct mt7996_dev *dev,
 {
 }
 
+static inline void mt7996_zte_woe_ps_loss_pair(struct mt7996_dev *dev,
+					       struct mt7996_sta_link *link,
+					       u32 hw_free, u32 host_free,
+					       u32 r16_headers)
+{
+}
+
 static inline void mt7996_zte_woe_ps_event(struct mt7996_dev *dev,
 					   struct mt7996_sta_link *link,
 					   bool asleep)
 {
+}
+
+static inline bool mt7996_zte_woe_rx_pm_event(struct mt7996_dev *dev,
+					      struct mt7996_sta_link *link,
+					      u8 pm, u64 obs_ts_us)
+{
+	return true;
+}
+
+static inline bool mt7996_zte_woe_ps_sync_event(struct mt7996_dev *dev,
+						struct mt7996_sta_link *link,
+						bool asleep, u64 sync_ts_us)
+{
+	return false;
+}
+
+static inline void mt7996_zte_woe_ps_clean_tx_ack(struct mt7996_dev *dev,
+						  struct mt7996_sta_link *link,
+						  u64 now_us)
+{
+}
+
+static inline u8 mt7996_zte_woe_select_tx_link(struct mt7996_dev *dev,
+					       struct ieee80211_vif *vif,
+					       struct ieee80211_sta *sta,
+					       struct mt7996_sta *msta,
+					       u64 now_us)
+{
+	return 0;
 }
 
 static inline void mt7996_zte_woe_reconcile(struct mt7996_dev *dev,

@@ -14,6 +14,7 @@ import * as fs from 'fs';
 const NL80211_EXT_FEATURE_ENABLE_FTM_RESPONDER = 32;
 const NL80211_EXT_FEATURE_BEACON_PROTECTION = 41;
 const NL80211_EXT_FEATURE_RADAR_BACKGROUND = 60;
+const HOSTAPD_TWT_RESPONDER_OPT = /^he_twt_responder[ \t]*=[ \t]*([01])$/;
 
 let phy_features = {};
 let phy_capabilities = {};
@@ -566,6 +567,21 @@ function generate(config) {
 		config.legacy_rates = false;
 		append(require_mode[config.require_mode], 1);
 	}
+	/* Normalize raw hostapd_options overrides for structured keys so hostapd.conf
+	 * never emits duplicate he_twt_responder lines. */
+	let raw_options = [];
+	if (config.hostapd_options != null) {
+		let opts = (type(config.hostapd_options) == 'array') ? config.hostapd_options : [ config.hostapd_options ];
+		for (let raw in opts) {
+			let kv = (type(raw) == 'string') ? match(trim(raw), HOSTAPD_TWT_RESPONDER_OPT) : null;
+			if (kv) {
+				config.he_twt_responder = (kv[1] == '1');
+				continue;
+			}
+			push(raw_options, raw);
+		}
+	}
+
 	device_cell_density_append(config);
 	device_htmode_append(config);
 
@@ -577,7 +593,7 @@ function generate(config) {
 		append_vars(config, [ 'reg_power_type' ]);
 
 	/* raw options */
-	for (let raw in config.hostapd_options)
+	for (let raw in raw_options)
 		append_raw(raw);
 }
 

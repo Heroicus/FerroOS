@@ -36,6 +36,28 @@ use super::ssids::{apply_planned_ssid_mutation, parse_and_validate_ssid_mutation
 // M5 Wireless (`/api/wireless/*` — with real Issue #24 hostapd AP-ENABLED check!)
 // ============================================================================
 
+fn probe_hostapd_status_via_ubus_with<F>(
+    ubus_sock: &Path,
+    obj: &str,
+    timeout_ms: u64,
+    cli_fallback: F,
+) -> Option<String>
+where
+    F: FnOnce(&str, u64) -> Option<String>,
+{
+    if let Ok(mut cli) = ferro_wifi_ctl::ubus_wire::UbusClient::connect(ubus_sock) {
+        let dur = std::time::Duration::from_millis(timeout_ms.clamp(100, 5_000));
+        let _ = cli.set_timeout(Some(dur));
+        let empty = ferro_common::json::JsonValue::Object(Vec::new());
+        match cli.call(obj, "get_status", &empty) {
+            Ok(val) => return Some(val.to_json_string()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
+            Err(_) => {}
+        }
+    }
+    cli_fallback(obj, timeout_ms)
+}
+
 /// Probe real `hostapd` `AP-ENABLED` readiness for a wireless interface (Issue #24 + #27-2).
 pub fn probe_hostapd_ap_enabled(sysroot: Option<&Path>, ifname: &str, disabled: bool) -> (bool, &'static str) {
     if disabled {
@@ -74,9 +96,17 @@ pub fn probe_hostapd_ap_enabled(sysroot: Option<&Path>, ifname: &str, disabled: 
     }
     if sysroot.is_none() && (has_ctrl_sock || net_dir.exists()) {
         let obj = format!("hostapd.{ifname}");
-        if let Ok((0, stdout, _)) =
-            crate::live_hw::run_cmd_capture_timeout("ubus", &["call", &obj, "get_status"], 1500)
-        {
+        if let Some(stdout) = probe_hostapd_status_via_ubus_with(
+            Path::new(ferro_wifi_ctl::ubus_wire::DEFAULT_UBUS_SOCK),
+            &obj,
+            1500,
+            |o, tmo| {
+                let (code, out, _) =
+                    crate::live_hw::run_cmd_capture_timeout("ubus", &["call", o, "get_status"], tmo)
+                        .ok()?;
+                (code == 0).then_some(out)
+            },
+        ) {
             if let Some(st) = extract_json_string(&stdout, "status")
                 .or_else(|| extract_json_string(&stdout, "state"))
             {
@@ -707,7 +737,7 @@ pub fn handle_wireless_radios_get(
         .flatten();
     if wifi7_json
         .as_deref()
-        .is_some_and(|j| j.contains("\"pending\":true"))
+        .is_some_and(crate::live_hw::wifi7_status_is_transient)
     {
         crate::live_hw::invalidate_live_caches_for_pkg("wireless");
     }
@@ -929,6 +959,7 @@ pub(super) struct ParsedRadioPatch {
     pub(super) htmode: Option<String>,
     pub(super) txpower: Option<String>,
     country: Option<String>,
+    background_radar: Option<String>,
     disabled: Option<bool>,
 }
 
@@ -1093,7 +1124,9 @@ pub(super) fn parse_and_validate_radio_patches_for_board(
             .filter(|s| !s.trim().is_empty())
             .or_else(|| uci_sec.and_then(|s| s.opt("band").map(str::to_string)))
             .unwrap_or_else(|| infer_radio_band_from_name(&rname, None).to_string());
-        let htmode_opt = get_str("htmode").filter(|s| !s.is_empty());
+        let htmode_opt = get_str("htmode")
+            .map(|s| s.trim().to_ascii_uppercase())
+            .filter(|s| !s.is_empty());
         if let Some(ref ht) = htmode_opt {
             if !is_valid_htmode_token(ht) {
                 return Err((
@@ -1185,6 +1218,45 @@ pub(super) fn parse_and_validate_radio_patches_for_board(
             }
         };
         let disabled = get_bool("disabled").or_else(|| get_bool("enabled").map(|en| !en));
+        let background_radar = match obj.get("background_radar") {
+            None | Some(zte_ota::json::JsonValue::Null) => None,
+            Some(zte_ota::json::JsonValue::Bool(b)) => {
+                Some(if *b { "1".to_string() } else { "0".to_string() })
+            }
+            Some(zte_ota::json::JsonValue::Integer(0)) => Some("0".to_string()),
+            Some(zte_ota::json::JsonValue::Integer(1)) => Some("1".to_string()),
+            Some(zte_ota::json::JsonValue::Str(s)) => match s.trim().to_ascii_lowercase().as_str() {
+                "" => None,
+                "0" | "false" | "no" | "off" => Some("0".to_string()),
+                "1" | "true" | "yes" | "on" => Some("1".to_string()),
+                _ => {
+                    return Err((
+                        400,
+                        "VALIDATION_ERROR",
+                        format!("射频 '{rname}' background_radar 值无效: '{s}'"),
+                    ));
+                }
+            },
+            _ => {
+                return Err((
+                    400,
+                    "VALIDATION_ERROR",
+                    format!("射频 '{rname}' background_radar 必须是布尔值或 0/1"),
+                ));
+            }
+        };
+        if let Err((code, msg)) = ferro_wifi_ctl::guard::validate_radio_params(
+            &band_str,
+            eff_country,
+            resolved_ch.as_deref(),
+            eff_htmode,
+            txpower.as_deref(),
+            background_radar.as_deref(),
+        ) {
+            if code == "CN_160_BG_RADAR_FORBIDDEN" {
+                return Err((400, "VALIDATION_ERROR", msg));
+            }
+        }
 
         out.push(ParsedRadioPatch {
             name: rname,
@@ -1193,6 +1265,7 @@ pub(super) fn parse_and_validate_radio_patches_for_board(
             htmode: htmode_opt,
             txpower,
             country: country_opt,
+            background_radar,
             disabled,
         });
     }
@@ -1233,7 +1306,7 @@ pub(super) fn check_mlo_radio_patch_conflicts(
                     409,
                     "MLO_CONFLICT",
                     format!(
-                        "当前已开启 Wi-Fi 7 MLO，射频 '{}' 必须保持 EHT 模式（EHT20/EHT40/EHT80/EHT160/EHT320），禁止修改为 '{ht}'",
+                        "当前已开启 Wi-Fi 7 MLO，射频 '{}' 必须保持 802.11be (EHT) 工作模式（EHT20/EHT40/EHT80/EHT160），禁止切换为 '{ht}'；请先关闭 MLO 再切换工作模式",
                         p.name
                     ),
                 ));
@@ -1292,7 +1365,7 @@ pub(super) fn validate_mlo_unified_constraints(
         if let Some(ht) = eff_ht {
             if !is_valid_eht_htmode(ht) {
                 return Err(format!(
-                    "Wi-Fi 7 MLO 要求射频 '{}' 使用 EHT 模式（EHT20/EHT40/EHT80/EHT160/EHT320），拒绝 '{ht}'",
+                    "Wi-Fi 7 MLO 要求射频 '{}' 使用 802.11be (EHT) 工作模式（EHT20/EHT40/EHT80/EHT160），拒绝 '{ht}'；请先关闭 MLO 再切换工作模式",
                     p.name
                 ));
             }
@@ -1504,10 +1577,15 @@ pub(super) fn apply_wireless_radios_tx_with_mru(
         if let Some(ref cc) = p.country {
             pkg.set(&p.name, "country", cc);
         }
+        if let Some(ref bg) = p.background_radar {
+            pkg.set(&p.name, "background_radar", bg);
+        }
         if let Some(dis) = p.disabled {
             pkg.set(&p.name, "disabled", if dis { "1" } else { "0" });
         }
     }
+    // Enforce AGENTS.md #6: any CN 160 MHz radio in wireless UCI MUST keep background_radar='0'.
+    ferro_wifi_ctl::guard::enforce_cn_160_background_radar(&mut pkg);
 
     // Single-wiphy regulatory coherence guard: cfg80211 country is chip-global.
     // Whenever any radio updates `country`, synchronize untouched sibling radios to the same
@@ -2001,6 +2079,252 @@ config wifi-iface 'default_radio1'
         let body = String::from_utf8_lossy(&resp.body);
         assert!(body.contains("\"max_txpower_dbm\":26"), "{body}");
         assert!(body.contains("\"max_txpower_dbm\":28"), "{body}");
+
+        // 6. ferro_wifi_ctl::guard CN EHT160 background_radar=0 enforcement:
+        //    Explicit background_radar=true under CN EHT160 -> 400; valid CN EHT160 forces background_radar='0'.
+        let bg_err = apply_wireless_radios_tx(
+            r#"{"action":"save_band","name":"radio1","band":"5g","channel":"36","htmode":"EHT160","country":"CN","background_radar":true}"#,
+            Some(&root),
+            false,
+            true,
+        )
+        .unwrap_err();
+        assert_eq!(bg_err.0, 400, "CN EHT160 background_radar=true must be rejected: {bg_err:?}");
+
+        let (_, tx_cn160) = apply_wireless_radios_tx(
+            r#"{"action":"save_band","name":"radio1","band":"5g","channel":"36","htmode":"EHT160","country":"CN"}"#,
+            Some(&root),
+            false,
+            true,
+        )
+        .expect("CN EHT160 with safe background_radar must succeed");
+        crate::infra::tx::confirm_tx(Some(&root), Some(&tx_cn160.unwrap().tx_id), None).unwrap();
+        let pkg_cn160 = UciPackage::load(&root, "wireless").unwrap();
+        assert_eq!(pkg_cn160.get("radio1", "background_radar"), Some("0"));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn hostapd_get_status_uses_ubus_wire_in_process_with_cli_fallback() {
+        use std::os::unix::net::UnixListener;
+        use std::thread;
+
+        let dir = temp_radio_sysroot("ubus-wire-status");
+        let sock = dir.join("ubus.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+        let srv = thread::spawn(move || {
+            use ferro_wifi_ctl::ubus_wire::*;
+            let (mut conn, _) = listener.accept().unwrap();
+            UbusFrame::new(UBUS_MSG_HELLO, 0, 0x0010_0001, Vec::new())
+                .write_to(&mut conn)
+                .unwrap();
+            while let Ok(frame) = UbusFrame::read_from(&mut conn) {
+                match frame.hdr.msg_type {
+                    UBUS_MSG_LOOKUP => {
+                        let mut d = BlobBuf::new();
+                        d.put_str(UBUS_ATTR_OBJPATH, "hostapd.phy0.1-ap0");
+                        d.put_u32(UBUS_ATTR_OBJID, 0x3333);
+                        d.put_u32(UBUS_ATTR_OBJTYPE, 0x4444);
+                        UbusFrame::new(UBUS_MSG_DATA, frame.hdr.seq, 0, d.into_bytes())
+                            .write_to(&mut conn)
+                            .unwrap();
+                        let mut s = BlobBuf::new();
+                        s.put_u32(UBUS_ATTR_STATUS, UBUS_STATUS_OK);
+                        UbusFrame::new(UBUS_MSG_STATUS, frame.hdr.seq, 0, s.into_bytes())
+                            .write_to(&mut conn)
+                            .unwrap();
+                    }
+                    UBUS_MSG_INVOKE => {
+                        let resp = ferro_common::json::JsonValue::Object(vec![
+                            ("state".into(), ferro_common::json::JsonValue::Str("ENABLED".into())),
+                            ("freq".into(), ferro_common::json::JsonValue::Int(5180)),
+                        ]);
+                        let mut d = BlobBuf::new();
+                        d.put_u32(UBUS_ATTR_OBJID, 0x3333);
+                        d.put_raw(UBUS_ATTR_DATA, &encode_blobmsg_from_json(&resp));
+                        UbusFrame::new(UBUS_MSG_DATA, frame.hdr.seq, 0, d.into_bytes())
+                            .write_to(&mut conn)
+                            .unwrap();
+                        let mut s = BlobBuf::new();
+                        s.put_u32(UBUS_ATTR_STATUS, UBUS_STATUS_OK);
+                        UbusFrame::new(UBUS_MSG_STATUS, frame.hdr.seq, 0, s.into_bytes())
+                            .write_to(&mut conn)
+                            .unwrap();
+                        break;
+                    }
+                    _ => break,
+                }
+            }
+        });
+
+        let mut cli_hits = 0usize;
+        let out = probe_hostapd_status_via_ubus_with(
+            &sock,
+            "hostapd.phy0.1-ap0",
+            1500,
+            |_, _| {
+                cli_hits += 1;
+                None
+            },
+        )
+        .expect("ubus_wire get_status");
+        assert!(out.contains(r#""state":"ENABLED""#), "{out}");
+        assert_eq!(cli_hits, 0, "in-process ubus_wire must not fork CLI");
+        srv.join().unwrap();
+
+        // Missing socket cleanly invokes CLI fallback
+        let fb = probe_hostapd_status_via_ubus_with(
+            &dir.join("absent.sock"),
+            "hostapd.phy0.1-ap0",
+            1500,
+            |_, _| {
+                cli_hits += 1;
+                Some(r#"{"status":"ENABLED"}"#.to_string())
+            },
+        )
+        .expect("CLI fallback");
+        assert!(fb.contains("ENABLED"), "{fb}");
+        assert_eq!(cli_hits, 1);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn oem_work_mode_and_bandwidth_save_band_matrix_and_mlo_guard() {
+        let root = temp_radio_sysroot("oem-work-mode-matrix");
+        let wireless = "\
+config wifi-device 'radio0'
+\toption type 'mac80211'
+\toption band '2g'
+\toption country 'CN'
+\toption channel '6'
+\toption htmode 'EHT20'
+
+config wifi-device 'radio1'
+\toption type 'mac80211'
+\toption band '5g'
+\toption country 'CN'
+\toption channel '36'
+\toption htmode 'EHT160'
+\toption background_radar '0'
+
+config wifi-iface 'default_radio0'
+\toption device 'radio0'
+\toption mode 'ap'
+\toption ssid 'Ferro-2G'
+\toption encryption 'sae-mixed'
+\toption key 'SuperSecretPass1'
+
+config wifi-iface 'default_radio1'
+\toption device 'radio1'
+\toption mode 'ap'
+\toption ssid 'Ferro-5G'
+\toption encryption 'sae-mixed'
+\toption key 'SuperSecretPass1'
+";
+        fs::write(root.join("etc/config/wireless"), wireless).unwrap();
+
+        // 1. All 14 OEM 5 GHz work-mode + bandwidth htmodes succeed end-to-end via save_band
+        for ht in [
+            "EHT20", "EHT40", "EHT80", "EHT160",
+            "HE20", "HE40", "HE80", "HE160",
+            "VHT20", "VHT40", "VHT80", "VHT160",
+            "HT20", "HT40",
+        ] {
+            let body = format!(
+                r#"{{"action":"save_band","name":"radio1","band":"5g","channel":"36","htmode":"{ht}","country":"CN"}}"#
+            );
+            let (_, tx) = apply_wireless_radios_tx(&body, Some(&root), false, true)
+                .unwrap_or_else(|e| panic!("5G save_band {ht} failed: {e:?}"));
+            crate::infra::tx::confirm_tx(Some(&root), Some(&tx.unwrap().tx_id), None).unwrap();
+            let pkg = UciPackage::load(&root, "wireless").unwrap();
+            assert_eq!(pkg.get("radio1", "htmode"), Some(ht));
+            if ht.ends_with("160") {
+                assert_eq!(pkg.get("radio1", "background_radar"), Some("0"));
+            }
+        }
+
+        // 2. All 6 OEM 2.4 GHz work-mode + bandwidth htmodes succeed (and 40MHz toggles noscan='1')
+        for ht in ["EHT20", "EHT40", "HE20", "HE40", "HT20", "HT40"] {
+            let body = format!(
+                r#"{{"action":"save_band","name":"radio0","band":"2g","channel":"6","htmode":"{ht}","country":"CN"}}"#
+            );
+            let (_, tx) = apply_wireless_radios_tx(&body, Some(&root), false, true)
+                .unwrap_or_else(|e| panic!("2.4G save_band {ht} failed: {e:?}"));
+            crate::infra::tx::confirm_tx(Some(&root), Some(&tx.unwrap().tx_id), None).unwrap();
+            let pkg = UciPackage::load(&root, "wireless").unwrap();
+            assert_eq!(pkg.get("radio0", "htmode"), Some(ht));
+            if ht.ends_with("40") {
+                assert_eq!(pkg.get("radio0", "noscan"), Some("1"));
+            } else {
+                assert_eq!(pkg.get("radio0", "noscan"), None);
+            }
+        }
+
+        // 3. Lowercase input is normalized to uppercase UCI htmode cleanly
+        let (_, tx_lc) = apply_wireless_radios_tx(
+            r#"{"action":"save_band","name":"radio1","band":"5g","channel":"36","htmode":"vht80","country":"CN"}"#,
+            Some(&root),
+            false,
+            true,
+        )
+        .expect("lowercase vht80 must normalize to VHT80");
+        crate::infra::tx::confirm_tx(Some(&root), Some(&tx_lc.unwrap().tx_id), None).unwrap();
+        assert_eq!(
+            UciPackage::load(&root, "wireless").unwrap().get("radio1", "htmode"),
+            Some("VHT80")
+        );
+
+        // 4. With managed MLO active, attempting non-EHT work mode returns clear 409 MLO_CONFLICT
+        let mlo_wireless = "\
+config wifi-device 'radio0'
+\toption type 'mac80211'
+\toption band '2g'
+\toption country 'CN'
+\toption channel '6'
+\toption htmode 'EHT20'
+
+config wifi-device 'radio1'
+\toption type 'mac80211'
+\toption band '5g'
+\toption country 'CN'
+\toption channel '36'
+\toption htmode 'EHT160'
+\toption background_radar '0'
+
+config wifi-iface 'zte_wifi7_mlo'
+\toption zte_owner 'zte-wifi7-v2'
+\toption ifname 'zte-mld0'
+\tlist device 'radio0'
+\tlist device 'radio1'
+\toption mode 'ap'
+\toption network 'lan'
+\toption mlo '1'
+\toption ssid 'Ferro7'
+\toption encryption 'sae-mixed'
+\toption key 'SuperSecretPass1'
+";
+        fs::write(root.join("etc/config/wireless"), mlo_wireless).unwrap();
+        for (name, band, ch, ht) in [
+            ("radio1", "5g", "36", "HE80"),
+            ("radio1", "5g", "36", "VHT80"),
+            ("radio1", "5g", "36", "HT40"),
+            ("radio0", "2g", "6", "HE20"),
+            ("radio0", "2g", "6", "HT40"),
+        ] {
+            let body = format!(
+                r#"{{"action":"save_band","name":"{name}","band":"{band}","channel":"{ch}","htmode":"{ht}","country":"CN"}}"#
+            );
+            let err = apply_wireless_radios_tx(&body, Some(&root), false, true).unwrap_err();
+            assert_eq!(err.0, 409, "MLO + {ht} must return 409: {err:?}");
+            assert_eq!(err.1, "MLO_CONFLICT");
+            assert!(
+                err.2.contains("802.11be") && err.2.contains("关闭 MLO"),
+                "expected clear MLO guidance for {ht}, got: {}",
+                err.2
+            );
+        }
 
         let _ = fs::remove_dir_all(&root);
     }

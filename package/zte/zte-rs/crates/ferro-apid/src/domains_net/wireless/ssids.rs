@@ -239,7 +239,7 @@ pub fn handle_wireless_ssids_get(
     };
     if wifi7_json
         .as_deref()
-        .is_some_and(|j| j.contains("\"pending\":true"))
+        .is_some_and(crate::live_hw::wifi7_status_is_transient)
     {
         crate::live_hw::invalidate_live_caches_for_pkg("wireless");
     }

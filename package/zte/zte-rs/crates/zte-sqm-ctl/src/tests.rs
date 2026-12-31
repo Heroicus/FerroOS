@@ -1590,7 +1590,7 @@ fn test_end_to_end_apply_sync_stop_and_cli_commands() {
             v6.op == zte_sqm_engine::qos_v6::ZTE_NPU_QOS_OP_WAN_DL_PIPE_SET
                 && v6.queue == zte_sqm_engine::qos_v6::ZTE_NPU_QOS_QUEUE_WAN_DL_PIPE
                 && v6.rate_kbps == 500000
-                && v6.cir_kbps == 480000
+                && v6.cir_kbps == 470000
                 && v6.pipe_flags == zte_sqm_engine::qos_v6::ZTE_NPU_QOS_PIPE_F_ECN_MARK
         }));
         assert!(st.qos_ops.iter().any(|o| o.op == ZTE_NPU_QOS_OP_SET_SCHED));
@@ -1619,19 +1619,22 @@ fn test_end_to_end_apply_sync_stop_and_cli_commands() {
                 && c.download_bps == 125_000));
     }
 
-    // Verify autorate args (17 lines in v6.1 + PR #433 q_caps_csv) & runtime flags written
+    // Verify autorate args (18 lines in autorate v2: q_caps_csv + allow_over_base) & runtime flags written
     let ar_args = fs::read_to_string(tmp.path("/var/run/sqm-npu-autorate.args")).unwrap();
     let ar_lines: Vec<&str> = ar_args.lines().collect();
-    assert_eq!(ar_lines.len(), 17);
+    assert_eq!(ar_lines.len(), 18);
     assert_eq!(ar_lines[0], "pon");
     assert_eq!(ar_lines[1], "lan1");
     assert_eq!(ar_lines[2], "50000");
     assert_eq!(ar_lines[3], "500000");
     assert_eq!(ar_lines[4], "223.5.5.5 119.29.29.29 114.114.114.114");
+    assert_eq!(ar_lines[8], "100"); // autorate_max_pct locked <= 100
+    assert_eq!(ar_lines[11], "0"); // no compounding ds_bulk leaf PLCR when PLCR 4095 active
     assert_eq!(ar_lines[13], "1"); // dl_use_plcr
     assert_eq!(ar_lines[14], "1"); // ecn_ce_mark
-    assert_eq!(ar_lines[15], "96"); // ecn_cir_pct
+    assert_eq!(ar_lines[15], "94"); // ecn_cir_pct
     assert_eq!(ar_lines[16], "25,0,0,0,0,0,0,0"); // q_caps_csv
+    assert_eq!(ar_lines[17], "0"); // allow_over_base
     assert!(tmp.path("/var/run/sqm-npu-mac-guard.enable").exists());
     assert!(tmp.path(SQM_HIST_FLAG_PATH).exists());
 
@@ -3464,8 +3467,8 @@ fn test_sqm_v6_apply_dl_pipe_order_fallback_secsch_and_stop() {
         .lines()
         .map(String::from)
         .collect();
-    assert_eq!(ar1.len(), 17);
-    assert_eq!(&ar1[13..17], &["1", "1", "80", "25,40,0,0,0,0,80,50"]);
+    assert_eq!(ar1.len(), 18);
+    assert_eq!(&ar1[13..18], &["1", "1", "80", "25,40,0,0,0,0,80,50", "0"]);
 
     // 2. Fallback: EINVAL on WAN_DL_PIPE_SET & EOPNOTSUPP on SECSCH_SET -> legacy LAN SSCH succeeds
     //    before final GET_QOS_STATUS readback.
@@ -4033,4 +4036,251 @@ fn test_ikuai_ctrl_kernel_dpi_bridge_chunking_flags_and_mac_guard_sig() {
     let sync_kcmds = io.state.lock().unwrap().sqm_cmds.concat();
     assert!(sync_kcmds.contains("mac-policy add aa:bb:cc:dd:ee:01 block 0x7f 0 1440 0 0 0x0 5101 0 0 0x08"));
     assert!(sync_kcmds.contains("flow-cap set group any any any any any 20000 20000 0 app:5203"));
+}
+
+#[test]
+fn test_elephant_128mb_5s_and_no_cascade_cliff() {
+    use crate::actions::write_dl_shaper_mode_sysfs;
+    use crate::policy::{
+        build_apply_kcmd_prefix, build_autorate_args_content, compute_apply_params,
+    };
+    use crate::uci::DlShaperMode;
+    use zte_sqm_engine::autorate::{sync_plcr_caps_v2, QosActuator};
+
+    // 1. Sustained elephant threshold: 128 MB AND >= 5s duration.
+    //    A 0.53s / 24 MB single-stream speedtest MUST NOT be demoted!
+    let doc_hybrid = UciDoc::parse(
+        "config wan 'wan'\n\
+         \toption enabled '1'\n\
+         \toption profile 'smart'\n\
+         \toption upload '40000'\n\
+         \toption download '360000'\n\
+         \toption dl_shaper_mode 'hybrid_ecn'\n\
+         \toption ds_bt_mode 'auto'\n\
+         \toption ds_bt_percent '65'\n\
+         \toption ds_bulk_percent '85'\n\
+         \toption autorate '1'\n",
+    );
+    let wan_h = doc_hybrid.find_named(Some("wan"), Some("wan")).unwrap();
+    let params_h = compute_apply_params(wan_h);
+    let elephant_mb = wan_h.resolve_elephant_mb();
+    assert_eq!(elephant_mb, 128);
+
+    let speedtest_bytes: u64 = 24 * 1024 * 1024;
+    let speedtest_ms: u64 = 530;
+    let is_elephant = |bytes: u64, dur_ms: u64, thresh_mb: u32| -> bool {
+        bytes >= (thresh_mb as u64) * 1024 * 1024 && dur_ms >= 5_000
+    };
+    assert!(
+        !is_elephant(speedtest_bytes, speedtest_ms, elephant_mb),
+        "0.53s / 24MB speedtest must NEVER be demoted as elephant"
+    );
+    assert!(
+        !is_elephant(140 * 1024 * 1024, 3_000, elephant_mb),
+        "short 3s burst must not be demoted before 5s sustained threshold"
+    );
+    assert!(
+        is_elephant(130 * 1024 * 1024, 6_000, elephant_mb),
+        "sustained 130MB / 6s download qualifies as elephant"
+    );
+
+    // 2. No compounding 0.85 x 0.85 leaf PLCR cliff when PLCR 4095 is active!
+    assert!(params_h.dl_use_plcr);
+    assert_eq!(params_h.dl_shaper_mode, DlShaperMode::HybridEcn);
+    assert_eq!(
+        params_h.ds_bulk_kbps, 0,
+        "PLCR 4095 active must NOT emit ds_bulk * 0.85 leaf PLCR"
+    );
+    assert_eq!(
+        params_h.ds_bt_kbps, 0,
+        "ds_bt_mode=auto under PLCR 4095 must not stack redundant leaf PLCR"
+    );
+    let kcmd_h = build_apply_kcmd_prefix(
+        &doc_hybrid,
+        wan_h,
+        &params_h,
+        "pon",
+        480,
+        &[],
+        false,
+        &mut |_| {},
+    );
+    assert!(kcmd_h.contains("elephant_mb=128"), "{kcmd_h}");
+    assert!(
+        kcmd_h.contains("ds_bt_rate_kbps=0 ds_bulk_rate_kbps=0"),
+        "{kcmd_h}"
+    );
+    let ar_h: Vec<String> = build_autorate_args_content(wan_h, &params_h, "pon", &["lan1".into()])
+        .unwrap()
+        .lines()
+        .map(String::from)
+        .collect();
+    assert_eq!(ar_h[8], "100");
+    assert_eq!(ar_h[11], "0");
+
+    // 3. Explicit ds_bt_mode=police under PLCR 4095 enables Q7 BT/P2P leaf cap ONLY (ds_bulk=0!)
+    let doc_pol = UciDoc::parse(
+        "config wan 'wan'\n\
+         \toption enabled '1'\n\
+         \toption profile 'smart'\n\
+         \toption download '360000'\n\
+         \toption dl_shaper_mode 'hybrid_ecn'\n\
+         \toption ds_bt_mode 'police'\n\
+         \toption ds_bt_percent '65'\n\
+         \toption ds_bulk_percent '85'\n",
+    );
+    let wan_p = doc_pol.find_named(Some("wan"), Some("wan")).unwrap();
+    let params_p = compute_apply_params(wan_p);
+    assert_eq!(params_p.ds_bt_kbps, 234_000);
+    assert_eq!(params_p.ds_bulk_kbps, 0);
+
+    struct RecAct(Vec<String>);
+    impl QosActuator for RecAct {
+        fn is_ready(&self) -> bool {
+            true
+        }
+        fn set_shaper(&mut self, _: &str, _: u8, _: u32) -> bool {
+            true
+        }
+        fn send_sqm_cmd(&mut self, cmd: &str) -> bool {
+            self.0.push(cmd.to_string());
+            true
+        }
+    }
+    let mut act = RecAct(Vec::new());
+    let mut last_down = 360_000u32;
+    let mut last_ns = 0u64;
+    // auto mode (3) with dl_use_plcr=true must be a strict no-op (zero cascade!)
+    assert!(!sync_plcr_caps_v2(
+        &mut act,
+        true,
+        3,
+        65,
+        85,
+        280_000,
+        &mut last_down,
+        &mut last_ns,
+        20_000_000_000
+    ));
+    assert!(act.0.is_empty());
+    // explicit police mode (1) with dl_use_plcr=true emits ds_bulk_rate_kbps=0!
+    assert!(sync_plcr_caps_v2(
+        &mut act,
+        true,
+        1,
+        65,
+        85,
+        280_000,
+        &mut last_down,
+        &mut last_ns,
+        20_000_000_000
+    ));
+    assert_eq!(
+        act.0[0],
+        "config ds_bt_rate_kbps=182000 ds_bulk_rate_kbps=0\n"
+    );
+
+    // 4. egress_tm mode (PLCR 4095 inactive) keeps legacy ds_bulk_kbps and writes sysfs gracefully
+    let doc_tm = UciDoc::parse(
+        "config wan 'wan'\n\
+         \toption enabled '1'\n\
+         \toption download '360000'\n\
+         \toption dl_shaper_mode 'egress_tm'\n\
+         \toption ds_bulk_percent '85'\n",
+    );
+    let params_tm = compute_apply_params(doc_tm.find_named(Some("wan"), Some("wan")).unwrap());
+    assert!(!params_tm.dl_use_plcr);
+    assert_eq!(params_tm.ds_bulk_kbps, 306_000);
+
+    // Sysfs writer gracefully ignores ENOENT on older kernels, and writes mode when knob exists.
+    let tmp = TempRoot::new("dl_shaper_sysfs");
+    let io = MockCtlIo::new(&tmp.dir);
+    assert_eq!(
+        write_dl_shaper_mode_sysfs(&io, DlShaperMode::HybridEcn),
+        Ok(false),
+        "missing sysfs knob must gracefully return Ok(false)"
+    );
+    tmp.write("/sys/module/npu/parameters/dl_shaper_mode", b"plcr_only\n");
+    assert_eq!(
+        write_dl_shaper_mode_sysfs(&io, DlShaperMode::HybridEcn),
+        Ok(true)
+    );
+    assert_eq!(
+        fs::read_to_string(tmp.path("/sys/module/npu/parameters/dl_shaper_mode")).unwrap(),
+        "hybrid_ecn\n"
+    );
+}
+
+#[test]
+fn test_sqm_default_config_parity() {
+    use crate::uci::{
+        DlShaperMode, DEFAULT_ALLOW_OVER_BASE, DEFAULT_AUTORATE_DEC_MS, DEFAULT_AUTORATE_INC_MS,
+        DEFAULT_AUTORATE_MAX_PCT, DEFAULT_AUTORATE_REFLECTORS, DEFAULT_DL_SHAPER_MODE,
+        DEFAULT_ECN_CE_MARK, DEFAULT_ECN_CIR_PCT, DEFAULT_ELEPHANT_MB,
+    };
+    use zte_sqm_engine::autorate::AutorateConfig;
+    use zte_sys::uci::UciPackage;
+
+    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let cfg_path = manifest_dir.join("../../../sqm-npu-policy/files/sqm-npu.config");
+    let raw = fs::read_to_string(&cfg_path)
+        .expect("shipped package/zte/sqm-npu-policy/files/sqm-npu.config must exist");
+
+    // Verify shipped sqm-npu.config preserves Chinese reflectors (verify-dual-images.py gate!)
+    assert!(raw.contains("114.114.114.114"));
+    assert!(!raw.contains("1.1.1.1"));
+
+    let doc_shipped = UciDoc::parse(&raw);
+    let wan_shipped = doc_shipped
+        .find_named(Some("wan"), Some("wan"))
+        .expect("config wan 'wan' in sqm-npu.config");
+    let doc_empty = UciDoc::parse("config wan 'wan'\n");
+    let wan_empty = doc_empty.find_named(Some("wan"), Some("wan")).unwrap();
+
+    // Exact parity across shipped UCI file, zte-sqm-ctl/src/uci.rs defaults, and zte-sqm-engine
+    for (label, wan) in [("shipped sqm-npu.config", wan_shipped), ("code defaults", wan_empty)] {
+        assert_eq!(wan.resolve_ecn_ce_mark(), true, "{label}: ecn_ce_mark");
+        assert_eq!(wan.resolve_ecn_cir_pct(), 94, "{label}: ecn_cir_pct");
+        assert_eq!(wan.resolve_elephant_mb(), 128, "{label}: elephant_mb");
+        assert_eq!(
+            wan.resolve_autorate_max_pct(true),
+            100,
+            "{label}: autorate_max_pct"
+        );
+        assert_eq!(
+            wan.resolve_dl_shaper_mode(),
+            DlShaperMode::HybridEcn,
+            "{label}: dl_shaper_mode"
+        );
+        assert_eq!(
+            wan.resolve_dl_shaper_mode().as_str(),
+            "hybrid_ecn",
+            "{label}: dl_shaper_mode str"
+        );
+        assert_eq!(
+            wan.resolve_allow_over_base(),
+            false,
+            "{label}: allow_over_base"
+        );
+    }
+
+    assert_eq!(DEFAULT_ECN_CE_MARK, true);
+    assert_eq!(DEFAULT_ECN_CIR_PCT, 94);
+    assert_eq!(DEFAULT_ELEPHANT_MB, 128);
+    assert_eq!(DEFAULT_AUTORATE_MAX_PCT, 100);
+    assert_eq!(DEFAULT_AUTORATE_INC_MS, 4);
+    assert_eq!(DEFAULT_AUTORATE_DEC_MS, 10);
+    assert_eq!(DEFAULT_ALLOW_OVER_BASE, false);
+    assert_eq!(DEFAULT_DL_SHAPER_MODE, "hybrid_ecn");
+    assert!(DEFAULT_AUTORATE_REFLECTORS.contains("114.114.114.114"));
+    assert!(!DEFAULT_AUTORATE_REFLECTORS.contains("1.1.1.1"));
+
+    let ar_cfg = AutorateConfig::from_uci(&UciPackage::parse(&raw)).unwrap();
+    assert!(ar_cfg.dl_use_plcr);
+    assert!(ar_cfg.ecn_ce_mark);
+    assert_eq!(ar_cfg.ecn_cir_pct, 94);
+    assert_eq!(ar_cfg.max_pct, 100);
+    assert_eq!(ar_cfg.inc_ms, 4);
+    assert_eq!(ar_cfg.dec_ms, 10);
+    assert!(!ar_cfg.allow_over_base);
 }

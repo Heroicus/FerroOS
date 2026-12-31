@@ -216,8 +216,9 @@ pub(crate) fn read_soc_temp_c_in(sysroot: Option<&Path>) -> Option<f64> {
     Some(tenths as f64 / 10.0)
 }
 
-pub(super) fn read_os_desc() -> String {
-    if let Ok(text) = fs::read_to_string("/etc/openwrt_release") {
+pub(super) fn read_os_desc_in(sysroot: Option<&Path>) -> String {
+    let rel_path = crate::snapshot::resolve_in_sysroot(sysroot, "/etc/openwrt_release");
+    if let Ok(text) = fs::read_to_string(&rel_path) {
         for raw in text.lines() {
             let line = raw.trim();
             if let Some(val) = line.strip_prefix("DISTRIB_DESCRIPTION=") {
@@ -228,7 +229,23 @@ pub(super) fn read_os_desc() -> String {
             }
         }
     }
-    "FerroOS 4.5".to_string()
+    for ver_path in ["/etc/zwrt_version", "/rom/etc/zwrt_version"] {
+        let p = crate::snapshot::resolve_in_sysroot(sysroot, ver_path);
+        if let Ok(raw) = fs::read_to_string(&p) {
+            if let Some(ver) = raw.lines().next().map(str::trim).filter(|s| !s.is_empty()) {
+                return if ver.starts_with("FerroOS") {
+                    ver.to_string()
+                } else {
+                    format!("FerroOS {ver}")
+                };
+            }
+        }
+    }
+    "FerroOS".to_string()
+}
+
+pub(super) fn read_os_desc() -> String {
+    read_os_desc_in(None)
 }
 
 /// Query available bytes on the filesystem containing `path` via Linux `statvfs` (zero fork).
@@ -844,6 +861,30 @@ cpu3 130 0 70 930 0 0 0 0
         fs::write(dir.join("sys/class/thermal/thermal_zone1/temp"), "45700\n").unwrap();
         assert_eq!(read_soc_temp_millic_in(Some(&dir)), Some(45_700));
         assert_eq!(read_soc_temp_c_in(Some(&dir)), Some(45.7));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn os_desc_prefers_openwrt_release_then_zwrt_version_then_generic_ferroos() {
+        let dir = std::env::temp_dir().join(format!("ferro_sys_os_desc_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("etc")).unwrap();
+
+        // 1. Neither file present -> generic "FerroOS" (no hardcoded stale version)
+        assert_eq!(read_os_desc_in(Some(&dir)), "FerroOS");
+
+        // 2. /etc/zwrt_version fallback
+        fs::write(dir.join("etc/zwrt_version"), "6.2.4\n").unwrap();
+        assert_eq!(read_os_desc_in(Some(&dir)), "FerroOS 6.2.4");
+
+        // 3. /etc/openwrt_release DISTRIB_DESCRIPTION takes precedence
+        fs::write(
+            dir.join("etc/openwrt_release"),
+            "DISTRIB_ID='FerroOS'\nDISTRIB_DESCRIPTION='FerroOS 6.2.4-r1'\n",
+        )
+        .unwrap();
+        assert_eq!(read_os_desc_in(Some(&dir)), "FerroOS 6.2.4-r1");
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

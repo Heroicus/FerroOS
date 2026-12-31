@@ -1,0 +1,126 @@
+Subject: [PATCH] mfd: zx279201: wire ferro-fttr-kcore and shim into zx279201.ko
+
+Link the verified `#![no_std]` Rust relocatable object `ferro_fttr_kcore.o`
+(copied via Kbuild `if_changed,copy` from `ferro_fttr_kcore.o.prebuilt`) and
+`zx279201-fttr-kcore-shim.o` into `zx279201.ko` (using `zx279201-core.o` to
+preserve the exact `zx279201.ko` module filename required by
+`kmod-zte-zx279201` without triggering a recursive Kbuild self-dependency),
+verify `ferro_fttr_kcore_abi_version()` on probe, and wire `ferro_fttr_*`
+safety gates for SPI ioctl allowlist/SerDes guard, laser-lease clamp, PCA9535
+SFP mux RMW (protecting P1_0 MT7993 power), and adaptive SFP poll scheduling.
+
+--- a/drivers/mfd/Makefile
++++ b/drivers/mfd/Makefile
+@@ -305,3 +305,8 @@
+ 
+ obj-$(CONFIG_MFD_LOONGSON_SE)	+= loongson-se.o
+ obj-$(CONFIG_MFD_ZX279201)		+= zx279201.o
++zx279201-y := zx279201-core.o zx279201-fttr-kcore-shim.o ferro_fttr_kcore.o
++
++targets += ferro_fttr_kcore.o
++$(obj)/ferro_fttr_kcore.o: $(src)/ferro_fttr_kcore.o.prebuilt FORCE
++	$(call if_changed,copy)
+--- a/drivers/mfd/zx279201.c
++++ b/drivers/mfd/zx279201.c
+@@ -25,6 +25,7 @@
+ #include <linux/uaccess.h>
+ #include <linux/unaligned.h>
+ #include <linux/workqueue.h>
++#include "ferro_fttr_kcore.h"
+ 
+ #define ZX201_GPIO_OUT_REG		0x000038
+ #define ZX201_GPIO_IN_REG		0x00003c
+@@ -387,9 +388,7 @@
+ 	if (request.bus || request.mode || get_unaligned_be32(request.address) ||
+ 	    request.reserved[0] || request.reserved[1])
+ 		return -EINVAL;
+-	ms = get_unaligned_be32(request.data);
+-	if (ms)
+-		ms = clamp(ms, ZX201_LASER_LEASE_MIN_MS, ZX201_LASER_LEASE_MAX_MS);
++	ms = ferro_fttr_lease_clamp_ms(get_unaligned_be32(request.data));
+ 
+ 	mutex_lock(&zx201_miniolt_lock);
+ 	if (!zx201_miniolt_map) {
+@@ -446,11 +445,14 @@
+ 	if (request.bus || request.mode ||
+ 	    (request.address[3] & 0x7f) != (write ? BIT(6) : 0))
+ 		ret = -EINVAL;
+-	else if (!zx201_miniolt_reg_allowed(reg, write))
++	else if (!zx201_miniolt_reg_allowed(reg, write) ||
++		 ferro_fttr_ioctl_allowed(reg, write ? 1U : 0U, 1U) != 0)
+ 		ret = -EACCES;
+ 	else if (!zx201_miniolt_map)
+ 		ret = -ENODEV;
+-	else if (zx201_reg_needs_pon_serdes(reg) && !zx201_pon_serdes_enabled)
++	else if ((zx201_reg_needs_pon_serdes(reg) && !zx201_pon_serdes_enabled) ||
++		 ferro_fttr_ioctl_allowed(reg, write ? 1U : 0U,
++					  zx201_pon_serdes_enabled ? 1U : 0U) == -ENETDOWN)
+ 		ret = -ENETDOWN;
+ 	else if (write) {
+ 		u32 wval = get_unaligned_be32(request.data);
+@@ -2396,13 +2398,26 @@
+ 	 * instead. Compare against the unmodified latch, even if only
+ 	 * SERDES_EN needs to change (e.g. 0xff -> 0xfd).
+ 	 */
+-	new_val = enable_sfp ? (val | BIT(bus->sfp_mux_bit)) :
+-			       (val & ~BIT(bus->sfp_mux_bit));
+-	if (bus->sfp_mux_bit == 2)
+-		new_val &= ~BIT(1);
+-	new_val = (new_val & ~BIT(0)) | (val & BIT(0));
+-	if (new_val == val)
+-		return 0;
++	{
++		struct ferro_fttr_board_mux_profile prof = {
++			.mux_addr = (u16)bus->sfp_mux_addr,
++			.mux_reg = reg,
++			.sel_bit = (u8)bus->sfp_mux_bit,
++			.has_serdes_en = (bus->sfp_mux_bit == 2) ? 1U : 0U,
++			.serdes_en_bit = 1,
++			.serdes_en_active_low = 1,
++			.protected_mask = FERRO_FTTR_SFP_MUX_WIFI_PWR_MASK,
++		};
++		struct ferro_fttr_mux_rmw_plan rmw = {};
++
++		ret = ferro_fttr_sfp_mux_rmw(&prof, val, enable_sfp ? 1U : 0U,
++					     &rmw);
++		if (ret)
++			return ret;
++		if (!rmw.need_write)
++			return 0;
++		new_val = rmw.new_latch;
++	}
+ 
+ 	wbuf[0] = reg;
+ 	wbuf[1] = new_val;
+@@ -2683,8 +2698,14 @@
+ 		schedule_work(&bus->rj45_sync_work);
+ 
+ rearm:
+-	schedule_delayed_work(&bus->sfp_poll_work,
+-			      msecs_to_jiffies(debouncing ? 250 : 1500));
++	{
++		struct ferro_fttr_poll_plan poll_plan = {};
++
++		ferro_fttr_sfp_pvt_poll_plan(debouncing ? 1U : 0U, 0U, 0U,
++					     &poll_plan);
++		schedule_delayed_work(&bus->sfp_poll_work,
++				      msecs_to_jiffies(poll_plan.sfp_poll_ms));
++	}
+ }
+ 
+ static ssize_t sfp_combo_show(struct device *dev,
+@@ -3302,6 +3323,14 @@
+ 	bool dt_miniolt, en_serdes, en_compat;
+ 	int ret;
+ 
++	if (ferro_fttr_kcore_abi_version() != FERRO_FTTR_KCORE_ABI_VERSION) {
++		dev_err(&spi->dev,
++			"ferro-fttr-kcore ABI version mismatch: %u != %u\n",
++			ferro_fttr_kcore_abi_version(),
++			FERRO_FTTR_KCORE_ABI_VERSION);
++		return -EINVAL;
++	}
++
+ 	bus = devm_kzalloc(&spi->dev, sizeof(*bus), GFP_KERNEL);
+ 	if (!bus)
+ 		return -ENOMEM;

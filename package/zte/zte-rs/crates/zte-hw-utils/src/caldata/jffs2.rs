@@ -116,14 +116,65 @@ struct InodeFrag<'a> {
     data: &'a [u8],
 }
 
-/// Scan a raw JFFS2 partition buffer and extract the latest valid version of `target_name`.
-pub fn extract_jffs2_file(buf: &[u8], target_name: &str) -> Option<Vec<u8>> {
-    let name_bytes = target_name.as_bytes();
-    let len = buf.len();
-    let mut best_dirent_ver = 0u32;
-    let mut target_ino = 0u32;
+struct DirentEntry<'a> {
+    pino: u32,
+    version: u32,
+    ino: u32,
+    name: &'a [u8],
+}
 
-    // Pass 1: locate active dirent with highest valid version.
+fn resolve_dirent_ino(dirents: &[DirentEntry<'_>], target_name: &str) -> Option<u32> {
+    let trimmed = target_name.trim_matches('/');
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    if trimmed.contains('/') {
+        let mut cur_ino = 1u32;
+        for comp in trimmed.split('/').filter(|c| !c.is_empty()) {
+            let comp_bytes = comp.as_bytes();
+            let mut best: Option<(u32, u32)> = None;
+            for d in dirents {
+                if d.pino == cur_ino && d.name == comp_bytes {
+                    if best.map_or(true, |(ver, _)| d.version >= ver) {
+                        best = Some((d.version, d.ino));
+                    }
+                }
+            }
+            let (_, next_ino) = best?;
+            if next_ino == 0 {
+                return None;
+            }
+            cur_ino = next_ino;
+        }
+        Some(cur_ino)
+    } else {
+        let name_bytes = trimmed.as_bytes();
+        let mut best_root: Option<(u32, u32)> = None;
+        let mut best_any: Option<(u32, u32)> = None;
+        for d in dirents {
+            if d.name != name_bytes {
+                continue;
+            }
+            if d.pino == 1 && best_root.map_or(true, |(ver, _)| d.version >= ver) {
+                best_root = Some((d.version, d.ino));
+            }
+            if best_any.map_or(true, |(ver, _)| d.version >= ver) {
+                best_any = Some((d.version, d.ino));
+            }
+        }
+        let (_, ino) = best_root.or(best_any)?;
+        (ino != 0).then_some(ino)
+    }
+}
+
+/// Scan a raw JFFS2 partition buffer and extract the latest valid version of `target_name`
+/// (supporting both root-level filenames and `/`-delimited paths such as `tagparam/paramtag`).
+pub fn extract_jffs2_file(buf: &[u8], target_name: &str) -> Option<Vec<u8>> {
+    let len = buf.len();
+    let mut dirents: Vec<DirentEntry<'_>> = Vec::new();
+
+    // Pass 1: collect all CRC-verified dirents.
     let mut pos = 0usize;
     while pos + UNKNOWN_NODE_LEN <= len {
         let magic = le16(buf, pos);
@@ -145,6 +196,7 @@ pub fn extract_jffs2_file(buf: &[u8], target_name: &str) -> Option<Vec<u8>> {
 
         if nodetype == JFFS2_NODETYPE_DIRENT && totlen >= RAW_DIRENT_LEN {
             let rd = &buf[pos..pos + totlen];
+            let pino = le32(rd, 12);
             let version = le32(rd, 16);
             let ino = le32(rd, 20);
             let nsize = rd[28] as usize;
@@ -155,9 +207,13 @@ pub fn extract_jffs2_file(buf: &[u8], target_name: &str) -> Option<Vec<u8>> {
                 && jffs2_crc32(&rd[..RAW_DIRENT_LEN - 8]) == node_crc
             {
                 let nm = &rd[RAW_DIRENT_LEN..RAW_DIRENT_LEN + nsize];
-                if jffs2_crc32(nm) == name_crc && nm == name_bytes && version >= best_dirent_ver {
-                    best_dirent_ver = version;
-                    target_ino = ino;
+                if jffs2_crc32(nm) == name_crc {
+                    dirents.push(DirentEntry {
+                        pino,
+                        version,
+                        ino,
+                        name: nm,
+                    });
                 }
             }
         }
@@ -166,9 +222,7 @@ pub fn extract_jffs2_file(buf: &[u8], target_name: &str) -> Option<Vec<u8>> {
         pos += if step > 0 { step } else { 4 };
     }
 
-    if target_ino == 0 {
-        return None;
-    }
+    let target_ino = resolve_dirent_ino(&dirents, target_name)?;
 
     // Pass 2: collect all CRC-verified active inode fragments for target_ino.
     let mut frags: Vec<InodeFrag<'_>> = Vec::new();

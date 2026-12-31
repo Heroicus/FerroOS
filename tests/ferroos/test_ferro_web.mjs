@@ -957,7 +957,10 @@ test('app-shell and multiwan single confirmation banner sends tx_id/tx_kind, dis
       const banner = dom.findAll(root, (n) => n.className === 'tx-banner')[0];
       assert.ok(banner, 'tx-banner must render');
       const btns = dom.findAll(banner, (n) => n.tagName === 'BUTTON');
-      return { confirmBtn: btns[0], rollbackBtn: btns[1] };
+      return {
+        confirmBtn: btns.find((b) => dom.collectText(b).includes('确认保留')),
+        rollbackBtn: btns.find((b) => dom.collectText(b).includes('立即回退')),
+      };
     };
     let { confirmBtn, rollbackBtn } = getBtns();
     await confirmBtn.click();
@@ -1462,7 +1465,8 @@ test('MLO finite polling avoids false green, finishes on matching op, and stops 
     assert.equal(ft.pollPendingCount(), 0);
     assert.ok(ft.now - startMs >= 38_000 && ft.now - startMs <= 48_000, `expected ~40s timeout, got ${ft.now - startMs}ms`);
     assert.ok(callsB <= 25, `expected bounded polls (~21), got ${callsB}`);
-    assert.ok(dom.collectText(vB).includes('配置较慢，请手动刷新查看'));
+    assert.ok(dom.collectText(vB).includes('后台仍在应用配置，页面将自动同步最新状态'));
+    assert.equal(dom.collectText(vB).includes('手动刷新'), false);
     vB._cleanup();
 
     // save_mlo_unified with stale op_phase='succeeded' + pending=true must NOT hijack old enable operation_id,
@@ -2224,12 +2228,28 @@ test('system/ota patches sys_general.delta in-place preserving update banner and
     assert.equal(dom.findAll(host, (n) => n === bannerBefore).length, 1, 'check-update result banner node must be preserved');
     const updatedTxt = dom.collectText(host);
     assert.ok(updatedTxt.includes('已运行 2 小时 1 分'), `expected updated runtime in Hero, got: ${updatedTxt}`);
-    assert.ok(updatedTxt.includes('61.5 °C'), `expected updated SoC temp, got: ${updatedTxt}`);
-    assert.ok(updatedTxt.includes('1200 MHz'), `expected updated CPU freq, got: ${updatedTxt}`);
     assert.ok(updatedTxt.includes('当前固件已是最新稳定版'), 'check-update banner text must remain intact');
 
     host._cleanup?.();
     assert.equal(unsubCount, 1, 'system/ota cleanup must unsubscribe sys_general.delta');
+
+    // Verify system/general (canonical owner of power panel) also patches SoC temp & CPU freq in-place
+    const genHost = await renderSystemView({ api, store, sse, board: { board_id: 'g100s-17n3', model: 'G100S-17N3' } }, 'general');
+    const genWrapBefore = genHost.firstChild;
+    genWrapBefore.isConnected = true;
+    listeners.get('sys_general.delta')({
+      uptime_sec: 7265,
+      soc_temp_millic: 61500,
+      loadavg: '0.42 0.38 0.30',
+      cpufreq: { cur_freq_khz: 1200000, governor: 'performance' },
+    });
+    assert.equal(genHost.firstChild, genWrapBefore, 'sys_general.delta must not rebuild system/general DOM');
+    const genUpdatedTxt = dom.collectText(genHost);
+    assert.ok(genUpdatedTxt.includes('已运行 2 小时 1 分'), `expected updated runtime in general Hero, got: ${genUpdatedTxt}`);
+    assert.ok(genUpdatedTxt.includes('61.5 °C'), `expected updated SoC temp in general power panel, got: ${genUpdatedTxt}`);
+    assert.ok(genUpdatedTxt.includes('1200 MHz'), `expected updated CPU freq in general power panel, got: ${genUpdatedTxt}`);
+    genHost._cleanup?.();
+    assert.equal(unsubCount, 2, 'system/general cleanup must unsubscribe sys_general.delta');
 
     // Verify mountAppShell topbar renders ZERO manual live-refresh toggle pill
     const shellRoot = document.createElement('div');
@@ -2794,7 +2814,7 @@ test('api.js global interceptor activates tx banner for any domain POST and clea
 
     // Confirm clears banner immediately even if follow-up GET /api/tx/status drops, without firing ferro:tx-reverted
     dropStatusGet = true;
-    const [confirmBtn] = dom.findAll(banner, (n) => n.tagName === 'BUTTON');
+    const confirmBtn = dom.findAll(banner, (n) => n.tagName === 'BUTTON' && dom.collectText(n).includes('确认保留'))[0];
     await confirmBtn.click();
     await ft.flushMicrotasks();
     assert.equal(dom.findAll(root, (n) => n.className === 'tx-banner').length, 0, 'confirm must clear banner even if GET /api/tx/status fails');
@@ -2815,7 +2835,7 @@ test('api.js global interceptor activates tx banner for any domain POST and clea
     assert.equal(dom.collectText(redirectA).trim(), '前往新管理地址 ↗');
 
     // Rollback immediately clears pending banner even when follow-up GET /api/tx/status throws (Bug 2)
-    const [, rollbackBtn] = dom.findAll(banner, (n) => n.tagName === 'BUTTON');
+    const rollbackBtn = dom.findAll(banner, (n) => n.tagName === 'BUTTON' && dom.collectText(n).includes('立即回退'))[0];
     await rollbackBtn.click();
     await ft.flushMicrotasks();
     assert.equal(dom.findAll(root, (n) => n.className === 'tx-banner').length, 0, 'rollback must clear banner even when GET /api/tx/status throws');
@@ -2960,7 +2980,13 @@ test('txActionInFlight lock survives renderBanners re-render preventing double-s
     const shell = mountAppShell({ rootEl: root, store, api });
     await ft.flushMicrotasks();
 
-    const getBtns = () => dom.findAll(dom.findAll(root, (n) => n.className === 'tx-banner')[0], (n) => n.tagName === 'BUTTON');
+    const getBtns = () => {
+      const btns = dom.findAll(dom.findAll(root, (n) => n.className === 'tx-banner')[0], (n) => n.tagName === 'BUTTON');
+      return [
+        btns.find((b) => dom.collectText(b).includes('确认保留')),
+        btns.find((b) => dom.collectText(b).includes('立即回退')),
+      ];
+    };
     const [firstConfirm] = getBtns();
     const clickPromise = firstConfirm.click();
     assert.equal(postCount, 1);
@@ -3801,9 +3827,9 @@ test('FerroOS 6.0 Flow C: Force HTTPS rollback immediately unchecks checkbox and
       store.closeModal();
       await ft.flushMicrotasks(16);
 
-      // Rollback via topbar tx-banner -> immediately reloads #security/access, unchecks Force HTTPS, and keeps saveB enabled
-      const rbBtn = dom.findAll(root, (n) => n.tagName === 'BUTTON' && dom.collectText(n).includes('立即恢复'))[0];
-      assert.ok(rbBtn, 'expected 立即恢复 button on tx-banner');
+      // Rollback via centered tx-banner modal -> immediately reloads #security/access, unchecks Force HTTPS, and keeps saveB enabled
+      const rbBtn = dom.findAll(root, (n) => n.tagName === 'BUTTON' && dom.collectText(n).includes('立即回退'))[0];
+      assert.ok(rbBtn, 'expected 立即回退 button on tx-banner');
       await rbBtn.click();
       await ft.flushMicrotasks(40);
 
@@ -3866,11 +3892,13 @@ test('FerroOS 6.5 #system/ledger 2-tab view, ⌘K EXTRA_SEARCH_ENTRIES (system/l
   }
 });
 
-test('FerroOS 6.0 PR #40 SMB password validation/badges & hardened structured socat sub-tab inside services/ddns', async () => {
+test('FerroOS 6.0 PR #40 SMB password validation/badges, single-owner DDNS view & hardened structured socat panel in security/nat?tab=ipv6', async () => {
   const dom = installMiniDom();
   try {
     const store = createStore();
     const posts = [];
+    const navigated = [];
+    store.bindHooks({ navigate: (t) => navigated.push(t) });
     const ctx = {
       store,
       viewState: {},
@@ -3891,6 +3919,8 @@ test('FerroOS 6.0 PR #40 SMB password validation/badges & hardened structured so
           }
           if (url === '/api/services/ddns') return { installed: true, services: [] };
           if (url === '/api/services/upnp') return { installed: true, enabled: false, leases: [] };
+          if (url === '/api/security/nat') return { redirects: [], dmz: { enabled: false } };
+          if (url === '/api/clients/list') return { clients: [] };
           if (url === '/api/services/socat') {
             return {
               installed: true,
@@ -3939,11 +3969,24 @@ test('FerroOS 6.0 PR #40 SMB password validation/badges & hardened structured so
     assert.equal(posts[0].body.users, 'alice');
     assert.equal(posts[0].body.password, 'StrongPass#60');
 
-    // 2. Hardened structured socat sub-tab inside services/ddns
-    const scView = await renderServicesView(ctx, 'socat');
-    const scTabs = dom.findAll(scView, (n) => n.attrs?.role === 'tab');
-    assert.deepEqual(scTabs.map((b) => dom.collectText(b).trim()), ['DDNS 与 UPnP', 'IPv4/IPv6 端口转发 (socat)']);
-    assert.ok(dom.collectText(scView).includes('NAS-HTTPS'), 'socat sub-tab must render rules table');
+    // 2. services/ddns owns DDNS cleanly (no duplicate socat tab or UPnP panel; canonical jump links)
+    const ddnsView = await renderServicesView(ctx, 'ddns');
+    assert.equal(dom.findAll(ddnsView, (n) => n.attrs?.role === 'tab').length, 0, 'services/ddns must not duplicate socat/UPnP sub-tabs');
+    assert.equal(dom.collectText(ddnsView).includes('UPnP 自动端口映射'), false, 'services/ddns must not duplicate UPnP panel');
+    const ipv6Jump = dom.findAll(ddnsView, (n) => n.tagName === 'BUTTON' && dom.collectText(n).includes('IPv6 端口转发'))[0];
+    const upnpJump = dom.findAll(ddnsView, (n) => n.tagName === 'BUTTON' && dom.collectText(n).includes('UPnP 映射'))[0];
+    assert.ok(ipv6Jump && upnpJump, 'services/ddns must provide jump links to security/nat');
+    await ipv6Jump.click();
+    await upnpJump.click();
+    assert.deepEqual(navigated, ['security/nat?tab=ipv6', 'security/nat?tab=upnp']);
+
+    // 3. Hardened structured socat panel in its canonical home security/nat?tab=ipv6
+    store.setState({ route: { domain: 'security', subRoute: 'nat', hash: '#security/nat?tab=ipv6', tab: 'ipv6', initialTab: 'ipv6' } });
+    const scView = await renderSecurityView(ctx, 'nat');
+    await new Promise((r) => setTimeout(r, 20));
+    const natTabs = dom.findAll(scView, (n) => n.attrs?.role === 'tab');
+    assert.deepEqual(natTabs.map((b) => dom.collectText(b).trim()), ['IPv4 端口转发', 'IPv6 端口转发 (socat)', 'UPnP 自动映射', 'DMZ 宿主机']);
+    assert.ok(dom.collectText(scView).includes('NAS-HTTPS'), 'security/nat?tab=ipv6 must render socat rules');
 
     const addRuleB = dom.findAll(scView, (n) => n.tagName === 'BUTTON' && dom.collectText(n).includes('新增规则'))[0];
     await addRuleB.click();
@@ -6207,6 +6250,167 @@ test('v6.2.4 reset-triggered onboarding wizard & regdb-bounded Wi-Fi channel/txp
     else globalThis.window = prevWin;
     if (prevLs === undefined) delete globalThis.localStorage;
     else globalThis.localStorage = prevLs;
+    dom.restore();
+  }
+});
+
+test('UI/UX fixes: unstuck .wb-topbar, centered TX confirm/rollback modal with change details, zero manual-refresh prompts & auto-dismiss toasts/alerts', async () => {
+  const dom = installMiniDom();
+  const ft = installFakeTimers();
+  const prevWin = globalThis.window;
+  const winEt = new EventTarget();
+  globalThis.window = {
+    innerWidth: 1280,
+    addEventListener: winEt.addEventListener.bind(winEt),
+    removeEventListener: winEt.removeEventListener.bind(winEt),
+    dispatchEvent: winEt.dispatchEvent.bind(winEt),
+  };
+  try {
+    // 1. Global right-pane .wb-topbar is unstuck (position: relative; top: auto;) across desktop & mobile
+    const topbarCss = fs.readFileSync(path.join(WEB_ROOT, 'src/styles/shell/topbar.css'), 'utf8');
+    const respCss = fs.readFileSync(path.join(WEB_ROOT, 'src/styles/responsive.css'), 'utf8');
+    const bannersCss = fs.readFileSync(path.join(WEB_ROOT, 'src/styles/shell/banners.css'), 'utf8');
+    assert.match(topbarCss, /\.wb-topbar\s*\{[^}]*position:\s*relative;[^}]*top:\s*auto;/, '.wb-topbar must use position: relative; top: auto;');
+    assert.doesNotMatch(topbarCss, /\.wb-topbar\s*\{[^}]*position:\s*sticky;/, '.wb-topbar must NOT use position: sticky');
+    assert.match(respCss, /\.wb-topbar\s*\{[^}]*position:\s*relative;[^}]*top:\s*auto;/, 'responsive .wb-topbar must stay position: relative; top: auto;');
+    assert.match(bannersCss, /\.tx-modal-backdrop\s*\{[^}]*position:\s*fixed;[^}]*inset:\s*0;[^}]*place-items:\s*center;/, '.tx-modal-backdrop must center TX modal in viewport');
+    assert.doesNotMatch(bannersCss, /\.tx-banner\s*\{[^}]*position:\s*sticky;/, '.tx-banner must NOT be sticky at top');
+
+    // 2. Centered TX modal displays what changed (domains, summary, files, changed_keys, changes) & non-secret auto-derived summary
+    const store = createStore({
+      auth: { checked: true, authenticated: true, username: 'root', csrfToken: 't', error: '' },
+    });
+    store.bindHooks({ refreshTxStatus: async () => null, navigate: () => {}, refreshOverview: async () => ({}) });
+    const mkJson = (b) => ({ ok: true, status: 200, headers: new Map([['content-type', 'application/json']]), text: async () => JSON.stringify(b) });
+    const api = createApiClient({
+      store,
+      fetchImpl: async (url) => {
+        if (url === '/api/wireless/radios') {
+          return mkJson({
+            ok: true,
+            tx: {
+              id: 'tx-center-1',
+              kind: 'ferro_tx',
+              domains: ['wireless_core'],
+              phase: 'pending_confirm',
+              remaining_secs: 60,
+              files: ['/etc/config/wireless'],
+              changed_keys: ['radio1.channel', 'radio1.htmode'],
+              changes: [{ label: '5 GHz 信道', from: '149', to: '36' }, { label: '无线密码', to: 'super-secret' }],
+            },
+          });
+        }
+        return mkJson({ ok: true });
+      },
+    });
+    const root = document.createElement('div');
+    const shell = mountAppShell({ rootEl: root, store, api });
+    try {
+      await ft.flushMicrotasks(16);
+      await api.post('/api/wireless/radios', { action: 'save_band', band: '5g', channel: '36', htmode: 'EHT160', key: 'TopSecretPass!' });
+      await ft.flushMicrotasks(16);
+
+      const backdrop = dom.findAll(root, (n) => n.className === 'tx-modal-backdrop')[0];
+      assert.ok(backdrop, 'pending TX must render inside .tx-modal-backdrop');
+      const modalCard = dom.findAll(backdrop, (n) => n.className === 'tx-banner')[0];
+      assert.ok(modalCard, '.tx-banner modal card must be inside .tx-modal-backdrop');
+      const modalTxt = dom.collectText(modalCard);
+      assert.ok(modalTxt.includes('配置变更确认 · 是否保留修改？'), `missing modal header: ${modalTxt}`);
+      assert.ok(modalTxt.includes('无线配置'), `missing domain chip: ${modalTxt}`);
+      assert.ok(modalTxt.includes('5 GHz 射频配置'), `missing auto-derived summary: ${modalTxt}`);
+      assert.ok(modalTxt.includes('5 GHz 信道：149 → 36'), `missing change diff: ${modalTxt}`);
+      assert.ok(modalTxt.includes('无线配置 (wireless)'), `missing formatted file label: ${modalTxt}`);
+      assert.equal(modalTxt.includes('TopSecretPass!'), false, 'must NEVER leak raw password in TX summary');
+      assert.equal(modalTxt.includes('super-secret'), false, 'must redact sensitive change values');
+
+      const rollbackBtn = dom.findAll(modalCard, (n) => n.tagName === 'BUTTON' && dom.collectText(n).trim() === '立即回退')[0];
+      const confirmBtn = dom.findAll(modalCard, (n) => n.tagName === 'BUTTON' && dom.collectText(n).trim() === '确认保留')[0];
+      assert.ok(rollbackBtn && String(rollbackBtn.className).includes('btn-danger'), 'expected 立即回退 danger button');
+      assert.ok(confirmBtn && String(confirmBtn.className).includes('btn-primary'), 'expected 确认保留 primary button');
+
+      // Replay banner remains an inline top notice bar (NOT inside .tx-modal-backdrop)
+      store.enterReplay({ seq: 9, ts_sec: 1700000000 });
+      await ft.flushMicrotasks(8);
+      const replayBar = dom.findAll(root, (n) => n.className === 'replay-banner')[0];
+      assert.ok(replayBar, 'replay-banner must still render inline');
+      assert.equal(dom.findAll(dom.findAll(root, (n) => n.className === 'tx-modal-backdrop')[0], (n) => n.className === 'replay-banner').length, 0);
+      store.exitReplay();
+      await ft.flushMicrotasks(8);
+
+      // Confirm clears centered modal immediately and fires auto-dismissing toast (<= 4.5s with fade-out)
+      const liveConfirm = dom.findAll(root, (n) => n.tagName === 'BUTTON' && dom.collectText(n).trim() === '确认保留')[0];
+      await liveConfirm.click();
+      await ft.flushMicrotasks(16);
+      assert.equal(dom.findAll(root, (n) => n.className === 'tx-modal-backdrop').length, 0, 'confirm must immediately dismiss centered TX modal');
+      assert.equal(store.getState().toasts.length, 1);
+      await ft.advanceBy(3400);
+      assert.equal(store.getState().toasts[0]?.leaving, true, 'toast must enter leaving fade-out state before removal');
+      await ft.advanceBy(300);
+      assert.equal(store.getState().toasts.length, 0, 'toast must auto-dismiss cleanly');
+
+      // Long/zero TTL toasts are clamped and still auto-dismiss within 4.5s
+      store.toast('长期提示测试', 'info', 9000);
+      store.toast('零时长提示测试', 'warn', 0);
+      assert.equal(store.getState().toasts.length, 2);
+      await ft.advanceBy(4600);
+      assert.equal(store.getState().toasts.length, 0, 'all toasts must auto-dismiss within 4.5s');
+
+      // Resolved network alert clears warning card automatically
+      store.setNetworkAlerts([{ id: 'w-1', source: 'proxy', severity: 'warning', state: 'degraded_bypass', title: '代理异常', message: '暂不可用' }]);
+      await ft.flushMicrotasks(8);
+      assert.equal(dom.findAll(root, (n) => String(n.className || '').includes('net-alert-card')).length, 1);
+      store.setNetworkAlerts([{ id: 'w-1-ok', source: 'proxy', severity: 'resolved', state: 'recovered', title: '代理已恢复', message: '代理已恢复' }]);
+      await ft.flushMicrotasks(8);
+      assert.equal(dom.findAll(root, (n) => String(n.className || '').includes('net-alert-card')).length, 0, 'resolved warning card must auto-dismiss');
+      await ft.advanceBy(4500);
+      assert.equal(store.getState().toasts.length, 0, 'recovery toast must auto-dismiss');
+    } finally {
+      shell.destroy();
+    }
+
+    // 3. MLO pending/timeout banner auto-clears the instant SSE radios.delta delivers active=true (zero manual refresh)
+    const sseListeners = new Map();
+    const mloSse = {
+      onTopic: (ev, fn) => { sseListeners.set(ev, fn); return () => sseListeners.delete(ev); },
+    };
+    let mloReady = false;
+    const readyRadios = [
+      { name: 'radio0', band: '2g', disabled: false, country: 'CN', channel: '6', active_channel: '6', htmode: 'EHT40', active_width_mhz: 40, txpower: 'auto' },
+      { name: 'radio1', band: '5g', disabled: false, country: 'CN', channel: '36', active_channel: '36', htmode: 'EHT160', active_width_mhz: 160, txpower: 'auto' },
+    ];
+    const mloRadiosResp = () => ({
+      radios: readyRadios,
+      wifi7_live: {
+        mlo: mloReady
+          ? { managed: true, configured: true, active: true, links: 2, pending: false, operation_id: 'op-auto', op_phase: 'succeeded', can_disable: true }
+          : { managed: true, configured: true, active: false, links: 0, pending: true, operation_id: 'op-auto', op_target: 'enable', op_phase: 'pending', dfs_cac: true, cac_time_left_seconds: 30 },
+      },
+    });
+    const mloView = await renderRadiosTab({
+      store: createStore(),
+      sse: mloSse,
+      api: {
+        isReplayMode: () => false,
+        get: async (url) => (url === '/api/wireless/radios' ? mloRadiosResp() : { ssids: [{ section: 'zte_wifi7_mlo', uci_section: 'zte_wifi7_mlo', name: 'zte_wifi7_mlo', device: 'radio0,radio1', role: 'mlo', managed: true, ssid: 'MyMLO', encryption: 'sae-mixed', has_key: true, disabled: false, ap_enabled: true }] }),
+        post: async () => ({ ok: true }),
+      },
+    });
+    mloView.isConnected = true;
+    await ft.advanceBy(46_000);
+    assert.ok(dom.collectText(mloView).includes('后台仍在应用配置，页面将自动同步最新状态'));
+    assert.equal(dom.collectText(mloView).includes('手动刷新'), false);
+
+    // SSE pushes active=true -> timeout & DFS CAC banners auto-clear immediately without manual refresh
+    mloReady = true;
+    sseListeners.get('radios.delta')?.(mloRadiosResp());
+    await ft.flushMicrotasks(24);
+    const syncedTxt = dom.collectText(mloView);
+    assert.equal(syncedTxt.includes('后台仍在应用配置'), false, 'MLO timeout banner must auto-clear once active=true');
+    assert.equal(syncedTxt.includes('5G DFS 雷达检测中'), false, 'DFS CAC banner must auto-clear once active=true');
+    mloView._cleanup?.();
+  } finally {
+    globalThis.window = prevWin;
+    ft.restore();
     dom.restore();
   }
 });

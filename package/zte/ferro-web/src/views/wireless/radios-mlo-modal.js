@@ -92,8 +92,11 @@ export function createMloPoller(ctx, { isConnected, setBanner, onComplete, onTim
 
     const finishTimeout = async () => {
       stop();
-      const msg = '配置较慢，请手动刷新查看';
-      ctx.store.toast(msg, 'warn', 6000);
+      const msg = '后台仍在应用配置，页面将自动同步最新状态';
+      ctx.store.toast(msg, 'info', 4000);
+      if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function' && typeof CustomEvent === 'function') {
+        window.dispatchEvent(new CustomEvent('ferro:mlo-sync-pending', { detail: { target: normTarget, operationId: cleanId } }));
+      }
       await onTimeout(msg);
     };
 

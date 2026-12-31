@@ -67,6 +67,9 @@ pub fn render_reply_json(st: &MloState, err: &str) -> String {
     w.kv_bool("active", st.active);
     w.kv_u64("links", st.links as u64);
     w.kv_bool("pending", st.pending);
+    w.kv_bool("dfs_cac", st.dfs_cac);
+    w.kv_u64("cac_time_left_seconds", st.cac_time_left_seconds as u64);
+    w.kv_str("link1_state", &st.link1_state);
     w.kv_str("ssid", &clean_ssid);
     w.kv_str("encryption", &st.encryption);
     w.kv_str("reason", &st.reason);
@@ -545,6 +548,9 @@ mod status_json_tests {
             "\"active\":",
             "\"links\":",
             "\"pending\":",
+            "\"dfs_cac\":",
+            "\"cac_time_left_seconds\":",
+            "\"link1_state\":",
             "\"ssid\":",
             "\"reason\":",
             "\"last_error\":",

@@ -84,7 +84,10 @@ export function staticBindings(c, data, onDone) {
     if (!isMac(mac)) return msg(c, '缺少有效终端 MAC', 'warn');
     const hits = matches(mac);
     if (hits.length > 1) return msg(c, '该终端关联多条绑定，请在 DHCP 静态绑定列表中核对。', 'warn');
-    if (!hits.length && device.static_bound) return msg(c, '绑定状态已变化，请刷新终端列表后重试。', 'warn');
+    if (!hits.length && device.static_bound) {
+      Promise.resolve(onDone?.()).catch(() => {});
+      return msg(c, '绑定状态已变化，已自动同步最新列表，请稍候重试。', 'warn');
+    }
     open(hits[0], device, draft);
   }
   return { open, forDevice, removeButton, find: (mac) => matches(mac)[0] };
@@ -163,7 +166,7 @@ export async function renderDhcp(c, rel, vs) {
           if (r?.applied_live === false) { okMsg(c, r, `LAN 已暂存为 ${nIp}`); return rel(); }
           const L = loc();
           const u = tx?.redirect_url || `${L.protocol === 'https:' ? 'https:' : 'http:'}//${nIp}${L.port ? `:${L.port}` : ''}/#services/dhcp?tab=lan`;
-          modal(c, '管理地址已变更', st(al('info', `已变更为 ${nIp}`, `网络重载后请访问新地址，并在顶部横幅确认保留（${rem} 秒超时自动回滚）。`), mn(u, 1)), rw(bt('关闭', () => c.store.closeModal(), 'btn'), h('a', { class: 'btn btn-primary', href: u }, '前往新地址 ↗')));
+          modal(c, '管理地址已变更', st(al('info', `已变更为 ${nIp}`, `网络重载后请访问新地址，并在居中确认弹窗点击确认保留（${rem} 秒超时自动回退）。`), mn(u, 1)), rw(bt('关闭', () => c.store.closeModal(), 'btn'), h('a', { class: 'btn btn-primary', href: u }, '前往新地址 ↗')));
         },
       };
     }, rel);

@@ -24,6 +24,154 @@ use crate::snapshot::{resolve_in_sysroot, BoardCapabilities};
 
 const FIREWALL: &str = "/etc/config/firewall";
 const XFRM: &str = "flow_offloading_xfrm";
+pub(crate) const DEFAULT_SEC_UDP_STATUS_PATH: &str = "/sys/kernel/debug/zx279133-sec-udp/status";
+
+/// Parsed read-only status of Patch 785 `/sys/kernel/debug/zx279133-sec-udp/status`
+/// (exact parity with `zte_hw_utils::sec_ctl::SecUdpStatus`, zero subprocess forks).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct SecUdpStatus {
+    pub enabled: bool,
+    pub active_kid: u8,
+    pub direct_avail: bool,
+    pub link_ops: bool,
+    pub db_batch_ok: bool,
+    pub tx_pkts: u64,
+    pub rx_pkts: u64,
+    pub icv_err: u64,
+    pub replay_drop: u64,
+    pub zc_inplace: u64,
+    pub db_batch_submits: u64,
+    pub fallback: u64,
+}
+
+fn parse_sec_kv_u64(s: &str, key: &str) -> Option<u64> {
+    let idx = s.find(key)?;
+    let rest = &s[idx + key.len()..];
+    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+    if digits.is_empty() {
+        None
+    } else {
+        digits.parse().ok()
+    }
+}
+
+/// Parse Patch 785 `/sys/kernel/debug/zx279133-sec-udp/status` text in-process.
+pub(crate) fn parse_sec_udp_status(text: &str) -> Option<SecUdpStatus> {
+    let mut st = SecUdpStatus::default();
+    let mut have_hdr = false;
+    let mut have_cnt = false;
+
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed.starts_with("enabled=") {
+            if let (Some(en), Some(kid), Some(dir), Some(lops), Some(db)) = (
+                parse_sec_kv_u64(trimmed, "enabled="),
+                parse_sec_kv_u64(trimmed, "active_kid="),
+                parse_sec_kv_u64(trimmed, "direct_avail="),
+                parse_sec_kv_u64(trimmed, "link_ops="),
+                parse_sec_kv_u64(trimmed, "db_batch_ok="),
+            ) {
+                st.enabled = en != 0;
+                st.active_kid = (kid & 0xff) as u8;
+                st.direct_avail = dir != 0;
+                st.link_ops = lops != 0;
+                st.db_batch_ok = db != 0;
+                have_hdr = true;
+            }
+            continue;
+        }
+        if trimmed.starts_with("tx_pkts=") {
+            if let (
+                Some(tx),
+                Some(rx),
+                Some(icv),
+                Some(rep),
+                Some(zc),
+                Some(db_sub),
+                Some(fbk),
+            ) = (
+                parse_sec_kv_u64(trimmed, "tx_pkts="),
+                parse_sec_kv_u64(trimmed, "rx_pkts="),
+                parse_sec_kv_u64(trimmed, "icv_err="),
+                parse_sec_kv_u64(trimmed, "replay_drop="),
+                parse_sec_kv_u64(trimmed, "zc_inplace="),
+                parse_sec_kv_u64(trimmed, "db_batch_submits="),
+                parse_sec_kv_u64(trimmed, "fallback="),
+            ) {
+                st.tx_pkts = tx;
+                st.rx_pkts = rx;
+                st.icv_err = icv;
+                st.replay_drop = rep;
+                st.zc_inplace = zc;
+                st.db_batch_submits = db_sub;
+                st.fallback = fbk;
+                have_cnt = true;
+            }
+        }
+    }
+
+    (have_hdr && have_cnt).then_some(st)
+}
+
+/// Zero-fork in-process reader for Patch 785 `/sys/kernel/debug/zx279133-sec-udp/status`.
+pub(crate) fn read_sec_udp_status(sysroot: Option<&Path>) -> Option<SecUdpStatus> {
+    let path = if sysroot.is_none() {
+        std::env::var("ZX_SEC_UDP_STATUS_PATH")
+            .ok()
+            .filter(|s| !s.is_empty())
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| Path::new(DEFAULT_SEC_UDP_STATUS_PATH).to_path_buf())
+    } else {
+        resolve_in_sysroot(sysroot, DEFAULT_SEC_UDP_STATUS_PATH)
+    };
+    let text = fs::read_to_string(path).ok()?;
+    parse_sec_udp_status(&text)
+}
+
+pub(crate) fn write_sec_udp_json(w: &mut JsonWriter, status: Option<&SecUdpStatus>) {
+    match status {
+        Some(s) => {
+            w.key_obj("sec_udp");
+            w.kv_bool("enabled", s.enabled);
+            w.kv_u64("active_kid", u64::from(s.active_kid));
+            w.kv_bool("direct_avail", s.direct_avail);
+            w.kv_bool("link_ops", s.link_ops);
+            w.kv_bool("db_batch_ok", s.db_batch_ok);
+            w.kv_u64("tx_pkts", s.tx_pkts);
+            w.kv_u64("rx_pkts", s.rx_pkts);
+            w.kv_u64("icv_err", s.icv_err);
+            w.kv_u64("replay_drop", s.replay_drop);
+            w.kv_u64("zc_inplace", s.zc_inplace);
+            w.kv_u64("db_batch_submits", s.db_batch_submits);
+            w.kv_u64("fallback", s.fallback);
+            w.end_obj();
+        }
+        None => w.kv_null("sec_udp"),
+    }
+}
+
+pub(crate) fn sec_udp_to_json_value(status: Option<&SecUdpStatus>) -> JsonValue {
+    match status {
+        Some(s) => JsonValue::Object(vec![
+            ("enabled".to_string(), JsonValue::Bool(s.enabled)),
+            ("active_kid".to_string(), JsonValue::Uint(u64::from(s.active_kid))),
+            ("direct_avail".to_string(), JsonValue::Bool(s.direct_avail)),
+            ("link_ops".to_string(), JsonValue::Bool(s.link_ops)),
+            ("db_batch_ok".to_string(), JsonValue::Bool(s.db_batch_ok)),
+            ("tx_pkts".to_string(), JsonValue::Uint(s.tx_pkts)),
+            ("rx_pkts".to_string(), JsonValue::Uint(s.rx_pkts)),
+            ("icv_err".to_string(), JsonValue::Uint(s.icv_err)),
+            ("replay_drop".to_string(), JsonValue::Uint(s.replay_drop)),
+            ("zc_inplace".to_string(), JsonValue::Uint(s.zc_inplace)),
+            ("db_batch_submits".to_string(), JsonValue::Uint(s.db_batch_submits)),
+            ("fallback".to_string(), JsonValue::Uint(s.fallback)),
+        ]),
+        None => JsonValue::Null,
+    }
+}
 
 /// Handle 0 is not a lease. ENOENT *from the ioctl* means the driver
 /// understood GET; ENOENT opening the character device does not.
@@ -79,6 +227,8 @@ pub(crate) fn get(sysroot: Option<&Path>, board: &BoardCapabilities) -> HttpResp
         w.kv_bool(key, defaults.is_some_and(|d| enabled(d, key)));
     }
     crate::live_hw::write_npu_summary_for_board(&mut w, sysroot, Some(board.crypto_backend));
+    let sec_udp = read_sec_udp_status(sysroot);
+    write_sec_udp_json(&mut w, sec_udp.as_ref());
     if board.is_mtk_wed() {
         let mtk = crate::snapshot::read_mtk_wed_stats(sysroot);
         w.key_obj("mtk_wed");
@@ -312,6 +462,32 @@ mod tests {
         assert_eq!(read(&root).get_u64("bttl_hw_packets"), Some(0));
         fs::write(&stats, "no counters\n").unwrap();
         assert_eq!(read(&root).get("bttl_hw_packets"), Some(&JsonValue::Null));
+        assert_eq!(read(&root).get("sec_udp"), Some(&JsonValue::Null));
+
+        // Patch 785 zx279133-sec-udp debugfs telemetry parsed in-process (zero fork)
+        let sec_udp_path = root.join("sys/kernel/debug/zx279133-sec-udp/status");
+        fs::create_dir_all(sec_udp_path.parent().unwrap()).unwrap();
+        fs::write(
+            &sec_udp_path,
+            "enabled=1 active_kid=1 direct_avail=1 link_ops=1 db_batch_ok=1\n\
+             slot0 spi=0x11223344 lport=4500 rport=4500\n\
+             slot1 spi=0x55667788 lport=4501 rport=4501\n\
+             tx_pkts=12000 rx_pkts=34000 icv_err=0 replay_drop=2 zc_inplace=11800 db_batch_submits=900 fallback=3\n",
+        )
+        .unwrap();
+        let with_sec_udp = read(&root);
+        let su = with_sec_udp.get("sec_udp").expect("sec_udp object");
+        assert_eq!(su.get_bool("enabled"), Some(true));
+        assert_eq!(su.get_u64("active_kid"), Some(1));
+        assert_eq!(su.get_bool("direct_avail"), Some(true));
+        assert_eq!(su.get_bool("db_batch_ok"), Some(true));
+        assert_eq!(su.get_u64("tx_pkts"), Some(12_000));
+        assert_eq!(su.get_u64("rx_pkts"), Some(34_000));
+        assert_eq!(su.get_u64("icv_err"), Some(0));
+        assert_eq!(su.get_u64("replay_drop"), Some(2));
+        assert_eq!(su.get_u64("zc_inplace"), Some(11_800));
+        assert_eq!(su.get_u64("fallback"), Some(3));
+
         assert!(!root.join("tmp/ferro-net-tx").exists());
         fs::remove_dir_all(root).unwrap();
     }

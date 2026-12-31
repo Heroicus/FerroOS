@@ -12,7 +12,6 @@ export const HHMM_RE = /^([01]\d|2[0-3]):([0-5]\d)$/;
 export const WRITE_TIMEOUT = { timeoutMs: 15000 };
 export const CPU_MAX = 1200000;
 const DEF_F = [500000, 688128, 900000, 1000000, 1100000, 1200000];
-const STD_GOVS = new Set(['performance', 'schedutil', 'ondemand', 'powersave']);
 
 const GOV_LABEL = {
   performance: '满速运行',
@@ -20,8 +19,12 @@ const GOV_LABEL = {
   ondemand: '按需调频',
   powersave: '节能模式',
   conservative: '平稳调频',
-  userspace: '手动定频',
+  userspace: '固定频率',
 };
+
+function govBadgeTone(gov) {
+  return gov === 'userspace' || gov === 'performance' ? 'ok' : 'info';
+}
 
 export function isReplay(ctx) {
   return Boolean(ctx?.api?.isReplayMode?.() || ctx?.store?.getState?.()?.viewMode === 'replay');
@@ -63,6 +66,7 @@ export function createCpuControlSection({ general = {}, genErr = '', cfg0 = {}, 
   const hasG = (x) => !govs.length || govs.includes(x);
   const hasPs = govs.includes('powersave');
   const autoG = hasG('schedutil') ? 'schedutil' : hasG('ondemand') ? 'ondemand' : govs[0] || 'schedutil';
+  const fixedGov = hasG('userspace') ? 'userspace' : (hasG('performance') ? 'performance' : autoG);
   const ecoMax = hasPs ? hiF : ecoF;
 
   const curK0 = Number(cf.cur_freq_khz || 0) || (general?.cpu_cur_mhz != null ? +general.cpu_cur_mhz * 1000 : 0);
@@ -71,26 +75,31 @@ export function createCpuControlSection({ general = {}, genErr = '', cfg0 = {}, 
   const iMax = Math.max(iMin, nearestFreq(freqs, Number(cf.saved_max_khz || cf.max_freq_khz || hiF)));
 
   const modes = [
-    { id: 'perf', g: hasG('performance') ? 'performance' : autoG, l: '满速性能', mn: nearestFreq(freqs, 688128), mx: hiF },
+    { id: 'fixed', g: fixedGov, l: '固定频率', mn: hiF, mx: hiF },
     { id: 'auto', g: autoG, l: '智能调频', mn: nearestFreq(freqs, 500000), mx: hiF },
     { id: 'eco', g: hasPs ? 'powersave' : autoG, l: '低功耗节能', mn: lowF, mx: ecoMax },
   ];
 
-  const detMode = (lowPower, gv, mx) => {
-    if (lowPower) return 'eco';
-    if (gv === 'performance') return 'perf';
-    if (gv === 'powersave') return 'eco';
-    if (gv && !STD_GOVS.has(gv)) return 'custom';
-    if ((gv === 'schedutil' || gv === 'ondemand') && !hasPs && +mx <= ecoMax) return 'eco';
+  const detMode = (lowPower, gv, mn, mx) => {
+    if (lowPower || gv === 'powersave' || (!hasPs && (gv === 'schedutil' || gv === 'ondemand') && +mx <= ecoMax)) return 'eco';
+    if (gv === 'userspace' || gv === 'performance' || (+mn === +mx && +mn > 0)) return 'fixed';
     return 'auto';
   };
 
-  let actId = detMode(Boolean(cfg0.low_power_mode), curG0, iMax);
-  // Preserve non-standard governor (e.g. userspace/conservative) until user explicitly picks a preset.
-  let selG = actId === 'custom' ? curG0 : (modes.find((m) => m.id === actId)?.g || curG0 || autoG);
+  let actId = detMode(Boolean(cfg0.low_power_mode), curG0, iMin, iMax);
+  let selG = modes.find((m) => m.id === actId)?.g || autoG;
   let busy = false;
 
+  const iFix = actId === 'fixed'
+    ? (iMin === iMax ? iMax : (curG0 === 'userspace' && curK0 > 0 ? nearestFreq(freqs, curK0) : iMax))
+    : hiF;
+
   const cpuDis = locked || Boolean(genErr);
+  const fixS = renderSelect(
+    freqs.map((f) => [f, f === hiF ? `${fmtMhz(f)}（安全上限）` : fmtMhz(f)]),
+    iFix,
+    { class: 'select mono', disabled: cpuDis, 'aria-label': '固定运行频率' }
+  );
   const mnS = renderSelect(
     freqs.map((f) => [f, fmtMhz(f)]),
     iMin,
@@ -102,25 +111,37 @@ export function createCpuControlSection({ general = {}, genErr = '', cfg0 = {}, 
     { class: 'select mono', disabled: cpuDis, 'aria-label': '最高运行频率' }
   );
 
+  const fixedField = renderField('固定运行频率', fixS);
+  const freqDisclosure = h(
+    'details',
+    { class: 'adv-disclosure' },
+    h('summary', null, '处理器频率上下限微调'),
+    h('div', { class: 'grid-2' }, renderField('最低运行频率', mnS), renderField(`最高运行频率（上限 ${fmtMhz(safeMax)}）`, mxS))
+  );
+
   const segMap = new Map();
   const modeHint = h('span', { class: 'hint' });
   const syncUi = (nextBusy = busy) => {
     busy = Boolean(nextBusy);
+    const isFixed = actId === 'fixed';
     for (const [id, b] of segMap) {
       b.setAttribute('aria-pressed', String(actId === id));
       b.className = `subtab${actId === id ? ' active' : ''}`;
       b.disabled = locked || busy || (Boolean(genErr) && !hasPower);
     }
+    fixS.disabled = cpuDis || busy;
     mnS.disabled = cpuDis || busy;
     mxS.disabled = cpuDis || busy;
+    fixedField.hidden = !isFixed;
+    fixedField.style.display = isFixed ? '' : 'none';
+    freqDisclosure.hidden = isFixed;
+    freqDisclosure.style.display = isFixed ? 'none' : '';
     modeHint.textContent =
-      actId === 'perf'
-        ? '锁定高性能调频，优先保障多线满速转发、Wi-Fi 7 高吞吐与低抖动响应。'
+      isFixed
+        ? '锁定处理器运行在所选单一频率，关闭动态升降频。'
         : actId === 'eco'
           ? '开启低功耗节能策略，自动降低空闲主频并联动网口节能以降低待机温升。'
-          : actId === 'custom'
-            ? `当前保留自定义调频策略（${fmtGovLabel(selG)}），点击上方预设可切换性能模式。`
-            : '根据实时负载动态升降主频，兼顾日常满速响应与空闲功耗。';
+          : '根据实时负载动态升降主频，兼顾日常满速响应与空闲功耗。';
   };
 
   const modeSeg = h(
@@ -133,10 +154,16 @@ export function createCpuControlSection({ general = {}, genErr = '', cfg0 = {}, 
           type: 'button',
           onClick: () => {
             if (locked || busy) return;
-            actId = m.id;
-            selG = m.g;
-            mnS.value = String(m.mn);
-            mxS.value = String(Math.max(m.mn, m.mx));
+            if (m.id === 'fixed') {
+              if (actId !== 'fixed') fixS.value = String(hiF);
+              actId = 'fixed';
+              selG = fixedGov;
+            } else {
+              actId = m.id;
+              selG = m.g;
+              mnS.value = String(m.mn);
+              mxS.value = String(Math.max(m.mn, m.mx));
+            }
             onDirty?.();
             syncUi(busy);
           },
@@ -148,6 +175,9 @@ export function createCpuControlSection({ general = {}, genErr = '', cfg0 = {}, 
     })
   );
 
+  fixS.addEventListener('change', () => {
+    onDirty?.();
+  });
   mnS.addEventListener('change', () => {
     if (+mnS.value > +mxS.value) mxS.value = mnS.value;
     onDirty?.();
@@ -163,7 +193,7 @@ export function createCpuControlSection({ general = {}, genErr = '', cfg0 = {}, 
   let lastLoad = general?.loadavg || '';
 
   const initTempTxt = lastTemp != null ? `${(+lastTemp / 1000).toFixed(1)} °C` : '--';
-  const liveBdg = renderBadge(lastGov === 'performance' ? 'ok' : 'info', `${lastKhz > 0 ? fmtMhz(lastKhz) : '--'} · ${fmtGovLabel(lastGov)}`);
+  const liveBdg = renderBadge(govBadgeTone(lastGov), `${lastKhz > 0 ? fmtMhz(lastKhz) : '--'} · ${fmtGovLabel(lastGov)}`);
   const freqValEl = h('strong', { class: 'mono t-sub' }, `${lastKhz > 0 ? fmtMhz(lastKhz) : '--'} · ${fmtGovLabel(lastGov)}`);
   const tempValEl = h('strong', { class: 'mono t-sub' }, `${initTempTxt} · ${lastLoad || '--'}`);
 
@@ -176,7 +206,7 @@ export function createCpuControlSection({ general = {}, genErr = '', cfg0 = {}, 
       if (nk > 0 || ncf.cur_freq_khz != null || nextG.cpu_cur_mhz != null) lastKhz = nk;
       if (ng || ncf.governor != null || ncf.saved_governor != null) lastGov = ng;
       const freqTxt = `${lastKhz > 0 ? fmtMhz(lastKhz) : '--'} · ${fmtGovLabel(lastGov)}`;
-      liveBdg.className = `badge badge-${lastGov === 'performance' ? 'ok' : 'info'}`;
+      liveBdg.className = `badge badge-${govBadgeTone(lastGov)}`;
       liveBdg.textContent = freqTxt;
       freqValEl.textContent = freqTxt;
     }
@@ -190,13 +220,6 @@ export function createCpuControlSection({ general = {}, genErr = '', cfg0 = {}, 
 
   syncUi(false);
 
-  const freqDisclosure = h(
-    'details',
-    { class: 'adv-disclosure' },
-    h('summary', null, '处理器频率上下限微调'),
-    h('div', { class: 'grid-2' }, renderField('最低运行频率', mnS), renderField(`最高运行频率（上限 ${fmtMhz(safeMax)}）`, mxS))
-  );
-
   const el = h(
     'div',
     { class: 'stack', style: { gap: '12px' } },
@@ -207,6 +230,7 @@ export function createCpuControlSection({ general = {}, genErr = '', cfg0 = {}, 
       h('div', { class: 'metric-cell' }, h('span', { class: 't-caption t-muted' }, '处理器温度与平均负载'), tempValEl, h('span', { class: 'hint' }, '1 / 5 / 15 分钟系统负载'))
     ),
     h('div', { class: 'stack-sm' }, modeSeg, modeHint),
+    fixedField,
     freqDisclosure
   );
 
@@ -219,6 +243,13 @@ export function createCpuControlSection({ general = {}, genErr = '', cfg0 = {}, 
     getLastKhz: () => lastKhz,
     validate: () => {
       if (genErr) return '';
+      if (actId === 'fixed') {
+        const fx = +fixS.value;
+        if (!Number.isFinite(fx) || fx <= 0 || fx > safeMax) {
+          return `请选择有效的固定运行频率（上限 ${fmtMhz(safeMax)}）。`;
+        }
+        return '';
+      }
       const mn = +mnS.value;
       const mx = +mxS.value;
       if (!Number.isFinite(mn) || !Number.isFinite(mx) || mn <= 0 || mn > mx || mx > safeMax) {
@@ -226,11 +257,20 @@ export function createCpuControlSection({ general = {}, genErr = '', cfg0 = {}, 
       }
       return '';
     },
-    getPayload: () => ({
-      action: 'set_cpufreq',
-      governor: selG,
-      min_freq_khz: +mnS.value,
-      max_freq_khz: +mxS.value,
-    }),
+    getPayload: () => (
+      actId === 'fixed'
+        ? {
+            action: 'set_cpufreq',
+            governor: fixedGov,
+            min_freq_khz: +fixS.value,
+            max_freq_khz: +fixS.value,
+          }
+        : {
+            action: 'set_cpufreq',
+            governor: selG,
+            min_freq_khz: +mnS.value,
+            max_freq_khz: +mxS.value,
+          }
+    ),
   };
 }

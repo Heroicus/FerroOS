@@ -5,10 +5,13 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / 'tests'))
+from ferro_test_bin import run_applet
 UBUS_C = ROOT / 'package/network/services/hostapd/src/src/ap/ubus.c'
 USTEER_INIT = ROOT / 'package/zte/usteer/files/usteer.init'
 LUCI_ROAM = ROOT / 'package/zte/luci-app-zte-roam'
@@ -261,16 +264,21 @@ class RoamUciSafetyTests(unittest.TestCase):
         self.assertIn("option legacy_sta_roam '0'", cfg_text)
 
         init_text = USTEER_INIT.read_text()
-        self.assertIn('procd_add_reload_trigger usteer zte_roam', init_text)
+        self.assertIn('procd_add_reload_trigger usteer zte_roam zte_mesh zmesh', init_text)
+        self.assertIn('--check-active', init_text)
+        self.assertNotIn('uci set', init_text)
+        self.assertNotIn('uci commit', init_text)
         subprocess.run(['sh', '-n', str(USTEER_INIT)], check=True)
 
-        # Sandbox run of usteer.init load_config() + load_zte_roam_overlay()
+        # Sandbox run of pure-Rust `usteerd` (`ferro-roam`) `--check-active` & `--dump-config`
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             (root / 'etc/config').mkdir(parents=True)
             usteer_cfg = root / 'etc/config/usteer'
             wireless_cfg = root / 'etc/config/wireless'
             zte_roam_cfg = root / 'etc/config/zte_roam'
+            zte_mesh_cfg = root / 'etc/config/zte_mesh'
+            zmesh_cfg = root / 'etc/config/zmesh'
             usteer_cfg.write_text("config usteer\n\toption network 'lan'\n\toption local_mode '0'\n")
             wireless_cfg.write_text("config wifi-iface 'zte_wifi7_mlo'\n\toption ieee80211r '0'\n")
             zte_roam_cfg.write_text(cfg_text)
@@ -278,72 +286,42 @@ class RoamUciSafetyTests(unittest.TestCase):
             h_usteer_before = hashlib.sha256(usteer_cfg.read_bytes()).hexdigest()
             h_wireless_before = hashlib.sha256(wireless_cfg.read_bytes()).hexdigest()
 
-            def run_load(roam_content, mesh=False):
+            def eval_roam(roam_content, mesh=False, zmesh_controller=False):
                 zte_roam_cfg.write_text(roam_content)
-                log = root / 'ubus.log'
-                log.write_text("")
-                # Extract functions from usteer.init and run with minimal stubs
-                script = f"""
-set -e
-CFG_DIR="{root}/etc/config"
-LOG="{log}"
-uci() {{
-    [ "$1" = "-q" ] && shift
-    [ "$1" = "get" ] || return 0
-    key="$2"
-    case "$key" in
-        usteer.@usteer[-1].network) echo "lan" ;;
-        usteer.@usteer[-1].enabled) echo "1" ;;
-        zte_mesh.global.enabled) echo "{int(mesh)}" ;;
-        zte_roam.global.*)
-            opt="${{key#zte_roam.global.}}"
-            sed -nE "s/^[[:space:]]*option[[:space:]]+$opt[[:space:]]+'([^']*)'/\\1/p" "$CFG_DIR/zte_roam" | head -n 1
-            ;;
-    esac
-}}
-ifstatus() {{ echo '{{"l3_device":"br-lan"}}'; }}
-ubus() {{
-    if [ "$1" = "-t" ]; then return 0; fi
-    echo "$*" >> "$LOG"
-}}
-config_load() {{ :; }}
-config_foreach() {{ :; }}
-config_list_foreach() {{ :; }}
-config_get() {{ :; }}
-config_get_bool() {{ :; }}
-JSON_OUT=""
-json_init() {{ JSON_OUT="{{"; }}
-json_add_array() {{ :; }}
-json_close_array() {{ :; }}
-json_add_string() {{ [ -n "$1" ] && JSON_OUT="${{JSON_OUT}}\\"$1\\":\\"$2\\","; }}
-json_add_boolean() {{
-    if [ "$2" = "1" ]; then v=true; else v=false; fi
-    JSON_OUT="${{JSON_OUT}}\\"$1\\":${{v}},"
-}}
-json_add_int() {{ JSON_OUT="${{JSON_OUT}}\\"$1\\":$2,"; }}
-json_load() {{ :; }}
-json_get_var() {{ eval "$1=br-lan"; }}
-json_dump() {{ echo "${{JSON_OUT%,}}}}"; }}
+                if mesh:
+                    zte_mesh_cfg.write_text("config global 'global'\n\toption enabled '1'\n")
+                elif zte_mesh_cfg.exists():
+                    zte_mesh_cfg.unlink()
+                if zmesh_controller:
+                    zmesh_cfg.write_text("config global 'global'\n\toption enabled '1'\n\toption role 'controller'\n")
+                elif zmesh_cfg.exists():
+                    zmesh_cfg.unlink()
+                active_res = run_applet('usteerd', '--check-active', '--root', str(root), check=False)
+                dump_res = run_applet('usteerd', '--dump-config', '--root', str(root), check=True)
+                return active_res.returncode, active_res.stdout.strip(), json.loads(dump_res.stdout)
 
-ENABLED=1
-{init_text.replace('. /lib/functions/network.sh', ':').replace('. /usr/share/libubox/jshn.sh', ':').replace('. /lib/functions.sh', ':').replace('/etc/config/zte_roam', str(zte_roam_cfg))}
-load_config
-"""
-                subprocess.run(['sh', '-c', script], check=True)
-                return [l for l in log.read_text().splitlines() if l.strip()]
+            # Case A: No active role -> standalone AP stays inactive (0 KB RAM)
+            rc_off, st_off, cfg_off = eval_roam(cfg_text)
+            self.assertEqual((rc_off, st_off), (1, 'inactive'))
+            self.assertIs(cfg_off['fttr_roam_enabled'], False)
 
-            # No active role: a standalone AP must not touch usteer.
-            self.assertEqual(run_load(cfg_text), [])
-            # Mesh still needs set_config, but not the disabled roam overlay.
-            calls_off = run_load(cfg_text, mesh=True)
-            self.assertEqual(len(calls_off), 1)
-            self.assertTrue(calls_off[0].startswith('call usteer set_config '))
+            # Case A2: zte_mesh active -> usteerd active, disabled roam overlay stays off
+            rc_mesh, st_mesh, cfg_mesh = eval_roam(cfg_text, mesh=True)
+            self.assertEqual((rc_mesh, st_mesh), (0, 'active'))
+            self.assertIs(cfg_mesh['fttr_roam_enabled'], False)
+
+            # Case A3: zmeshd controller active -> usteerd yields even when zte_roam enabled
+            rc_yield, st_yield, _ = eval_roam(
+                cfg_text.replace("option enabled '0'", "option enabled '1'"),
+                zmesh_controller=True,
+            )
+            self.assertEqual((rc_yield, st_yield), (1, 'inactive'))
 
             # Case B: shipped default config enabled='1' -> balanced preset works unshadowed
-            calls_bal = run_load(cfg_text.replace("option enabled '0'", "option enabled '1'"))
-            self.assertEqual(len(calls_bal), 2)
-            self.assertTrue(calls_bal[1].startswith('call usteer update_config '))
-            payload_bal = json.loads(calls_bal[1].split('update_config ', 1)[1])
+            rc_bal, st_bal, payload_bal = eval_roam(
+                cfg_text.replace("option enabled '0'", "option enabled '1'")
+            )
+            self.assertEqual((rc_bal, st_bal), (0, 'active'))
             self.assertIs(payload_bal['fttr_roam_enabled'], True)
             self.assertIs(payload_bal['mld_band_steering'], True)
             self.assertIs(payload_bal['fdb_evict_enabled'], True)
@@ -356,11 +334,11 @@ load_config
             self.assertEqual(payload_bal['roam_load_limit'], 80)
 
             # Case C: switching ONLY profile='aggressive' on shipped config changes thresholds
-            calls_agg = run_load(
+            rc_agg, st_agg, payload_agg = eval_roam(
                 cfg_text.replace("option enabled '0'", "option enabled '1'")
                         .replace("option profile 'balanced'", "option profile 'aggressive'")
             )
-            payload_agg = json.loads(calls_agg[1].split('update_config ', 1)[1])
+            self.assertEqual((rc_agg, st_agg), (0, 'active'))
             self.assertEqual(payload_agg['roam_rssi_5g'], -65)
             self.assertEqual(payload_agg['roam_rssi_2g'], -58)
             self.assertEqual(payload_agg['roam_rssi_delta'], 8)
@@ -368,11 +346,11 @@ load_config
             self.assertIs(payload_agg['auto_disassoc_imminent'], True)
 
             # Case D: switching ONLY profile='conservative' on shipped config changes thresholds + disables imminent
-            calls_cons = run_load(
+            rc_cons, st_cons, payload_cons = eval_roam(
                 cfg_text.replace("option enabled '0'", "option enabled '1'")
                         .replace("option profile 'balanced'", "option profile 'conservative'")
             )
-            payload_cons = json.loads(calls_cons[1].split('update_config ', 1)[1])
+            self.assertEqual((rc_cons, st_cons), (0, 'active'))
             self.assertEqual(payload_cons['roam_rssi_5g'], -75)
             self.assertEqual(payload_cons['roam_rssi_2g'], -55)
             self.assertEqual(payload_cons['roam_rssi_delta'], 12)
@@ -380,11 +358,11 @@ load_config
             self.assertIs(payload_cons['auto_disassoc_imminent'], False)
 
             # Case E: explicit user override still takes precedence over preset
-            calls_ovr = run_load(
+            rc_ovr, st_ovr, payload_ovr = eval_roam(
                 cfg_text.replace("option enabled '0'", "option enabled '1'")
                 + "\toption roam_rssi_5g '-68'\n"
             )
-            payload_ovr = json.loads(calls_ovr[1].split('update_config ', 1)[1])
+            self.assertEqual((rc_ovr, st_ovr), (0, 'active'))
             self.assertEqual(payload_ovr['roam_rssi_5g'], -68)
             self.assertEqual(payload_ovr['roam_rssi_2g'], -60)
 

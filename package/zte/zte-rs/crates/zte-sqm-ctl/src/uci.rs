@@ -10,6 +10,75 @@ use zte_sys::libc_ffi::EIO;
 
 use crate::io_adapter::{CtlIo, EBADMSG};
 
+/// Canonical SQM v2 default constants (must match `package/zte/sqm-npu-policy/files/sqm-npu.config`).
+pub const DEFAULT_ECN_CE_MARK: bool = true;
+pub const DEFAULT_ECN_CIR_PCT: u32 = 94;
+pub const DEFAULT_ELEPHANT_MB: u32 = 128;
+pub const DEFAULT_AUTORATE_INC_MS: u32 = 4;
+pub const DEFAULT_AUTORATE_DEC_MS: u32 = 10;
+pub const DEFAULT_AUTORATE_MIN_PCT: u32 = 35;
+pub const DEFAULT_AUTORATE_MAX_PCT: u32 = 100;
+pub const DEFAULT_ALLOW_OVER_BASE: bool = false;
+pub const DEFAULT_DL_SHAPER_MODE: &str = "hybrid_ecn";
+pub const DEFAULT_AUTORATE_REFLECTORS: &str = "223.5.5.5 119.29.29.29 114.114.114.114";
+
+/// Downlink NPU shaper mode (`option dl_shaper_mode`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DlShaperMode {
+    /// Default: PLCR 4095 trTCM with Q0-Q2 bypass, 12 ms CBS, and L4S ECN CE marking.
+    HybridEcn,
+    /// Egress TM scheduler shaping (`SSCH`/`WOE_SCH`, legacy `dl_pipe_mode='ssch'`).
+    EgressTm,
+    /// Pure PLCR 4095 shaping without ECN CE marking.
+    PlcrOnly,
+}
+
+impl DlShaperMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            DlShaperMode::HybridEcn => "hybrid_ecn",
+            DlShaperMode::EgressTm => "egress_tm",
+            DlShaperMode::PlcrOnly => "plcr_only",
+        }
+    }
+
+    pub fn as_kernel_u32(self) -> u32 {
+        match self {
+            DlShaperMode::HybridEcn => 0,
+            DlShaperMode::EgressTm => 1,
+            DlShaperMode::PlcrOnly => 2,
+        }
+    }
+
+    pub fn legacy_dl_pipe_mode_str(self) -> &'static str {
+        if self.uses_plcr() { "plcr" } else { "ssch" }
+    }
+
+    pub fn uses_plcr(self) -> bool {
+        matches!(self, DlShaperMode::HybridEcn | DlShaperMode::PlcrOnly)
+    }
+
+    pub fn effective_ecn_ce_mark(self, uci_ecn_ce_mark: bool) -> bool {
+        match self {
+            DlShaperMode::HybridEcn => uci_ecn_ce_mark,
+            DlShaperMode::EgressTm | DlShaperMode::PlcrOnly => false,
+        }
+    }
+
+    pub fn parse_opt(raw: &str) -> Option<Self> {
+        let s = raw.trim();
+        if s.eq_ignore_ascii_case("hybrid_ecn") || s.eq_ignore_ascii_case("hybrid") {
+            Some(DlShaperMode::HybridEcn)
+        } else if s.eq_ignore_ascii_case("egress_tm") || s.eq_ignore_ascii_case("ssch") {
+            Some(DlShaperMode::EgressTm)
+        } else if s.eq_ignore_ascii_case("plcr_only") {
+            Some(DlShaperMode::PlcrOnly)
+        } else {
+            None
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct UciOpt {
     pub key: String,
@@ -82,6 +151,45 @@ impl UciSec {
             n as u32
         } else {
             defval
+        }
+    }
+
+    /// Resolve `dl_shaper_mode` with legacy `dl_pipe_mode` compatibility fallback (`hybrid_ecn` default).
+    pub fn resolve_dl_shaper_mode(&self) -> DlShaperMode {
+        if let Some(raw) = self.get_opt("dl_shaper_mode").map(str::trim).filter(|s| !s.is_empty()) {
+            return DlShaperMode::parse_opt(raw).unwrap_or(DlShaperMode::HybridEcn);
+        }
+        if self.get("dl_pipe_mode", "plcr").trim().eq_ignore_ascii_case("ssch") {
+            DlShaperMode::EgressTm
+        } else {
+            DlShaperMode::HybridEcn
+        }
+    }
+
+    pub fn resolve_allow_over_base(&self) -> bool {
+        self.get_bool("allow_over_base", DEFAULT_ALLOW_OVER_BASE)
+    }
+
+    pub fn resolve_ecn_ce_mark(&self) -> bool {
+        self.get_bool("ecn_ce_mark", DEFAULT_ECN_CE_MARK)
+    }
+
+    pub fn resolve_ecn_cir_pct(&self) -> u32 {
+        self.get_u32("ecn_cir_pct", DEFAULT_ECN_CIR_PCT).clamp(50, 100)
+    }
+
+    pub fn resolve_elephant_mb(&self) -> u32 {
+        self.get_u32("elephant_mb", DEFAULT_ELEPHANT_MB)
+    }
+
+    /// Resolve `autorate_max_pct`, enforcing the `<= 100` hard ceiling lock when `dl_use_plcr`
+    /// is active unless `allow_over_base` is explicitly enabled.
+    pub fn resolve_autorate_max_pct(&self, dl_use_plcr: bool) -> u32 {
+        let raw = self.get_u32("autorate_max_pct", DEFAULT_AUTORATE_MAX_PCT).clamp(10, 120);
+        if dl_use_plcr && !self.resolve_allow_over_base() {
+            raw.min(100)
+        } else {
+            raw
         }
     }
 }

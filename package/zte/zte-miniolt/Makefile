@@ -16,7 +16,7 @@ define Package/zte-miniolt
   SECTION:=net
   CATEGORY:=Network
   TITLE:=ZTE ZX279201 companion mini-OLT service, libctsgw shim and CLI
-  DEPENDS:=@TARGET_zte +kmod-zte-zx279201 +zte-pon-tools
+  DEPENDS:=@TARGET_zte +kmod-zte-zx279201 +zte-pon-core
 endef
 
 define Package/zte-miniolt/description

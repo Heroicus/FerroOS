@@ -21,7 +21,7 @@ html.is-overlay-open body { overflow: hidden; overscroll-behavior: none; }
   }
 }
 @media (prefers-reduced-transparency: reduce) {
-  .card, .wb-sidebar, .wb-topbar, .wb-bottom-dock, .wb-more-sheet, .tx-banner, .fo-dirty-bar, .liquid-pill, .login-card {
+  .card, .wb-sidebar, .wb-topbar, .wb-bottom-dock, .wb-more-sheet, .tx-banner, .tx-modal-backdrop, .fo-dirty-bar, .liquid-pill, .login-card {
     backdrop-filter: none !important;
     -webkit-backdrop-filter: none !important;
     background: var(--el-0-solid);
@@ -64,14 +64,16 @@ html.is-overlay-open body { overflow: hidden; overscroll-behavior: none; }
   }
   .mobile-only-logo, .tb-mobile-search { display: inline-flex; }
   .wb-topbar {
-    top: calc(8px + env(safe-area-inset-top, 0px));
+    position: relative;
+    top: auto;
     min-height: 50px;
     padding: 5px 8px;
     gap: 6px;
     border-radius: var(--r-lg);
   }
   .tb-title { flex: 1 1 120px; min-width: 96px; font-size: 15px; }
-  .tx-banner { top: calc(64px + env(safe-area-inset-top, 0px)); padding: 10px 12px; flex-wrap: wrap; }
+  .tx-modal-backdrop { padding: 12px; }
+  .tx-banner { padding: 16px 16px 18px; }
   .replay-banner { padding: 10px 12px; flex-wrap: wrap; }
   .wb-subnav-pills { display: flex; }
   .wb-bottom-dock { display: grid; }
@@ -174,7 +176,6 @@ html.is-overlay-open body { overflow: hidden; overscroll-behavior: none; }
     max-height: calc(100dvh - 150px - env(safe-area-inset-top, 0px) - env(safe-area-inset-bottom, 0px));
     overflow-y: auto;
   }
-  body:has(.tx-banner) .net-alert-stack { top: calc(134px + env(safe-area-inset-top, 0px)); }
 
   /* Data Table -> Structured Card Flow (Zero Horizontal Overflow on 375/390/430px) */
   .table-wrap:has(> .data-table:not(.is-scroll-table)) { overflow-x: visible; }
@@ -267,8 +268,8 @@ html.is-overlay-open body { overflow: hidden; overscroll-behavior: none; }
 @media (max-width: 480px) {
   .tb-status { display: none !important; }
   .login-platter, .login-card { padding: 26px 20px 22px; }
-  .tx-banner .row { width: 100%; }
-  .tx-banner .row .btn { flex: 1 1 0; }
+  .tx-banner-actions { width: 100%; }
+  .tx-banner-actions .btn { flex: 1 1 0; }
   .kv-list { grid-template-columns: minmax(0, 1fr); gap: 3px; }
   .kv-list dt + dd { margin-bottom: 6px; }
   .input-action-row { flex-wrap: wrap; }

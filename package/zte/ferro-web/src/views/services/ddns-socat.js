@@ -2,12 +2,12 @@
 // FerroOS 6.5.0 Services Domain: Glass DDNS Cards + Shared UPnP & Dual-Stack Socat Panels
 
 import {
-  h, copyText, patchChildren, renderField as fi, renderSelect as so,
+  h, copyText, renderField as fi, renderSelect as so,
   renderModalActions as mf, renderSwitchRow as sw, renderAlert as al,
   renderBadge as bg, renderCard as cd,
 } from '../../lib/ui-kit.js';
 import {
-  API, SM, PRI, GHO, arr, tr, lo, up, el, st, rw, re, gr, mn, mt, dot, symTabs,
+  API, SM, PRI, GHO, arr, tr, lo, up, el, st, rw, re, gr, mn, mt, dot,
   inp, num, chk, bt, on, pwdR, head, card, modal, goHash, goRoute, onBg, tbl,
   asB, isRep, msg, eTxt, gW, getAll, actBtn, errC, post, mSave, delB, busy,
   findRecords, subHeaderBar, isV4, isV6, isUci, isDom, fmtRem,
@@ -206,8 +206,7 @@ export function renderSocatPanel(c, sOk, sc, rel, vs = {}) {
 }
 
 export async function renderDdns(c, rel, vs) {
-  if (!['ddns', 'socat'].includes(vs.ddTab)) vs.ddTab = 'ddns';
-  const [[dOk, dd], [uOk, upnp], [sOk, sc]] = await getAll(c, API.ddns, API.upnp, API.sc);
+  const [[dOk, dd]] = await getAll(c, API.ddns);
   const list = dOk ? arr(dd.services || dd.entries) : [];
 
   function openDdns(ex = null) {
@@ -328,26 +327,16 @@ export async function renderDdns(c, rel, vs) {
     );
 
     return st(
+      subHeaderBar(
+        '动态域名 (DDNS)',
+        '公网 IPv4 / IPv6 地址变动时自动同步更新域名解析记录'
+      ),
       dOk ? card('DDNS 动态域名解析', bg('muted', `${list.length} 项`), natLinks,
         dd.installed === false ? al('warn', '未安装动态域名组件', '请先前往软件商店安装动态域名组件。') : null,
         findRecords(ddnsGrid, '搜索域名、配置名或服务商', vs, 'ddnsQ')
-      ) : errC('DDNS 动态域名', dd, rel),
-      renderUpnpPanel(c, uOk, upnp, rel, vs)
+      ) : errC('DDNS 动态域名', dd, rel)
     );
   }
 
-  const tH = h('div'), pH = st();
-  function paint() {
-    patchChildren(tH, [subHeaderBar(
-      '动态域名与双栈端口映射',
-      '统一管理公网 DDNS 域名同步、UPnP 自动协商与 IPv6/IPv4 跨栈转发',
-      symTabs([
-        { id: 'ddns', label: 'DDNS 与 UPnP' },
-        { id: 'socat', label: 'IPv4/IPv6 端口转发 (socat)' },
-      ], vs.ddTab, (id) => { vs.ddTab = id; paint(); })
-    )]);
-    patchChildren(pH, [vs.ddTab === 'socat' ? renderSocatPanel(c, sOk, sc, rel, vs) : buildDdnsUpnp()]);
-  }
-  paint();
-  return st(tH, pH);
+  return buildDdnsUpnp();
 }

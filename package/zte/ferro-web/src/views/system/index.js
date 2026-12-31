@@ -80,7 +80,6 @@ export async function renderView(ctx, subRoute) {
   const initBackupTab = subRoute === 'ledger' || subRoute === 'transactions' ? 'ledger' : 'backup';
   const defSt = {
     generalTab: subRoute === 'power' ? 'power' : 'general',
-    otaTab: subRoute === 'power' ? 'power' : 'overview',
     svcTab: subRoute === 'cron' || subRoute === 'ops-quick' ? 'cron' : 'services',
     backupTab: initBackupTab,
     serviceKeyword: '',
@@ -113,8 +112,6 @@ export async function renderView(ctx, subRoute) {
     st._routeKey = routeKey;
     if (act === 'general') {
       st.generalTab = qTab === 'power' || subRoute === 'power' ? 'power' : 'general';
-    } else if (act === 'ota') {
-      st.otaTab = qTab === 'power' ? 'power' : 'overview';
     } else if (act === 'services') {
       st.svcTab = qTab === 'cron' || subRoute === 'cron' || subRoute === 'ops-quick' ? 'cron' : 'services';
     } else if (act === 'backup') {
@@ -135,7 +132,7 @@ export async function renderView(ctx, subRoute) {
     try {
       if (act === 'setup') host.appendChild(await renderSetupWizardView(ctx));
       else if (act === 'general') host.appendChild(await generalTab(ctx, paint, st));
-      else if (act === 'ota') host.appendChild(await otaTab(ctx, paint, st));
+      else if (act === 'ota') host.appendChild(await otaTab(ctx, paint));
       else if (act === 'services') host.appendChild(await svcCronTab(ctx, st, st.svcTab));
       else if (act === 'logs') {
         const logInit = qTab === 'dmesg' ? 'dmesg' : (subRoute === 'processes' || qTab === 'proc' || qTab === 'processes') ? 'processes' : 'syslog';

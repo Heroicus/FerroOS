@@ -82,8 +82,8 @@ fi
 for option in SIGNED_PACKAGES USE_APK SIGNATURE_CHECK TARGET_MULTI_PROFILE \
               PACKAGE_kmod-zte-zx279201 PACKAGE_kmod-npu-tun PACKAGE_kmod-mt7996e \
               PACKAGE_kmod-fs-cifs PACKAGE_kmod-fs-netfs PACKAGE_kmod-fs-ntfs3 \
-              PACKAGE_zte-miniolt PACKAGE_zte-core PACKAGE_ferro-web \
-              PACKAGE_ferro-base-defaults PACKAGE_zte-pon-core PACKAGE_zte-pon-tools \
+              PACKAGE_zte-core PACKAGE_ferro-web \
+              PACKAGE_ferro-base-defaults PACKAGE_zte-pon-core \
               PACKAGE_zte-pon-runtime PACKAGE_zte-sqm-runtime PACKAGE_zte-wifi7-runtime \
               PACKAGE_zte-iptv-runtime PACKAGE_zte-roam-runtime \
               PACKAGE_rpcd PACKAGE_uhttpd PACKAGE_libustream-openssl \
@@ -117,8 +117,8 @@ work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
 # Only rename the release copies. Check each short name against the original
 # OpenWrt profile, fwtool metadata and sysupgrade tar directory below.
-s=FerroOS-G100-17N3-6.5.0
-n=FerroOS-G100-17N6-6.5.0
+s=FerroOS-G100-17N3-6.6.0
+n=FerroOS-G100-17N6-6.6.0
 boards=()
 stage_image() {
     local board=$1 image=$2.bin
@@ -170,7 +170,7 @@ for board in sys.argv[5:]:
     core_bin = read_bytes("usr/sbin/zte-core")
     if not core_bin.startswith(b"\x7fELF\x02\x01") or b"ZTE_RS_ENGINE" not in core_bin:
         sys.exit(f"Missing or non-Rust zte-core ELF in {board}")
-    for helper in ("ferro-apid", "ferro-upgrade", "ferro-migrate", "ferro-pkg-restore", "ferro-ipsec", "ferro-ops", "zte-mru", "zte-wifi7", "zte-npu-status", "zte-pon-mgr", "zte-iptv-ctl", "zte-ota", "zwrt-olt"):
+    for helper in ("ferro-apid", "ferro-upgrade", "ferro-migrate", "ferro-pkg-restore", "ferro-ipsec", "ferro-ops", "ferro-wifi-ctl", "zte-mru", "zte-wifi7", "zte-npu-status", "zte-pon-mgr", "zte-iptv-ctl", "zte-ota", "zwrt-olt"):
         if f" squashfs-root/usr/sbin/{helper} -> zte-core" not in listing:
             sys.exit(f"Missing zte-core symlink for {helper} in {board}")
     if read("etc/zwrt_version").strip() != verify["VERSION"]:

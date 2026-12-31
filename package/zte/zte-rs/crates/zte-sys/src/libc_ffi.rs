@@ -111,6 +111,16 @@ pub const AF_INET6: c_int = 10;
 pub const AF_NETLINK: c_int = 16;
 pub const AF_PACKET: c_int = 17;
 
+// Ethernet protocol IDs (linux/if_ether.h; convert with `.to_be()` for AF_PACKET / sockaddr_ll)
+pub const ETH_P_ALL: u16 = 0x0003;
+pub const ETH_P_RARP: u16 = 0x8035;
+pub const ETH_P_LOOP_GUARD: u16 = 0x88B6;
+pub const ETH_P_LLDP: u16 = 0x88CC;
+pub const ETH_P_1905: u16 = 0x893A;
+
+// prctl (linux/prctl.h)
+pub const PR_SET_NAME: c_int = 15;
+
 pub const SOCK_STREAM: c_int = 1;
 pub const SOCK_DGRAM: c_int = 2;
 pub const SOCK_RAW: c_int = 3;
@@ -576,6 +586,36 @@ pub const F_GETFL: c_int = 3;
 pub const F_SETFL: c_int = 4;
 pub const SIG_IGN: usize = 1;
 
+#[cfg(target_os = "linux")]
+extern "C" {
+    pub fn prctl(option: c_int, ...) -> c_int;
+}
+
+/// Set the calling thread/process comm name (`prctl(PR_SET_NAME, ...)` on Linux,
+/// truncated to 15 bytes + NUL; safe no-op on non-Linux hosts).
+pub fn set_process_name(name: &str) {
+    #[cfg(target_os = "linux")]
+    {
+        let mut buf = [0u8; 16];
+        let bytes = name.as_bytes();
+        let n = bytes.len().min(15);
+        buf[..n].copy_from_slice(&bytes[..n]);
+        unsafe {
+            let _ = prctl(
+                PR_SET_NAME,
+                buf.as_ptr() as c_ulong,
+                0 as c_ulong,
+                0 as c_ulong,
+                0 as c_ulong,
+            );
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = name;
+    }
+}
+
 pub fn open_path(path: &str, flags: c_int, mode: mode_t) -> io::Result<c_int> {
     let c = CString::new(path).map_err(|_| io::Error::from_raw_os_error(EINVAL))?;
     let fd = unsafe { open(c.as_ptr(), flags, mode) };
@@ -726,5 +766,20 @@ mod tests {
             std::mem::size_of::<sock_fprog>(),
             2 * std::mem::size_of::<*const sock_filter>()
         );
+    }
+
+    #[test]
+    fn raw_l2_eth_protocols_sockaddr_ll_and_prctl_helper() {
+        assert_eq!(AF_PACKET, 17);
+        assert_eq!(ETH_P_ALL, 0x0003);
+        assert_eq!(ETH_P_RARP, 0x8035);
+        assert_eq!(ETH_P_LOOP_GUARD, 0x88B6);
+        assert_eq!(ETH_P_LLDP, 0x88CC);
+        assert_eq!(ETH_P_1905, 0x893A);
+        assert_eq!(PR_SET_NAME, 15);
+        assert_eq!(std::mem::size_of::<sockaddr_ll>(), 20);
+        assert_eq!(std::mem::offset_of!(sockaddr_ll, sll_ifindex), 4);
+        assert_eq!(std::mem::offset_of!(sockaddr_ll, sll_addr), 12);
+        set_process_name("ferro-sys-test");
     }
 }

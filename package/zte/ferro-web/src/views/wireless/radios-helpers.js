@@ -38,6 +38,99 @@ export const HTMODE_5G = [
 ];
 export const MLO_HTMODE_2G = HTMODE_2G.filter(([v]) => v.startsWith('EHT'));
 export const MLO_HTMODE_5G = HTMODE_5G.filter(([v]) => v.startsWith('EHT'));
+
+export const WORK_MODES_5G = [
+  ['EHT', 'Mixed(802.11a+802.11n+802.11ac+802.11ax+802.11be) · Wi-Fi 7'],
+  ['HE', 'Mixed(802.11a+802.11n+802.11ac+802.11ax) · Wi-Fi 6'],
+  ['VHT', 'Mixed(802.11a+802.11n+802.11ac) · Wi-Fi 5'],
+  ['HT', 'Mixed(802.11a+802.11n) · Wi-Fi 4'],
+];
+export const WORK_MODES_2G = [
+  ['EHT', 'Mixed(802.11b+802.11g+802.11n+802.11ax+802.11be) · Wi-Fi 7'],
+  ['HE', 'Mixed(802.11b+802.11g+802.11n+802.11ax) · Wi-Fi 6'],
+  ['HT', 'Mixed(802.11b+802.11g+802.11n) · Wi-Fi 4'],
+];
+
+const BAND_WIDTHS_20_40 = [20, 40];
+const BAND_WIDTHS_5G_WIDE = [20, 40, 80, 160];
+
+export function validWidthsFor(band, mode) {
+  const is5g = normBand(band) === '5g';
+  const m = String(mode || '').trim().toUpperCase();
+  if (is5g && m !== 'HT') return [...BAND_WIDTHS_5G_WIDE];
+  return [...BAND_WIDTHS_20_40];
+}
+
+function clampWidthTo(rawWidth, allowed) {
+  if (!Number.isFinite(rawWidth)) return allowed[allowed.length - 1];
+  if (allowed.includes(rawWidth)) return rawWidth;
+  for (let i = allowed.length - 1; i >= 0; i -= 1) {
+    if (allowed[i] <= rawWidth) return allowed[i];
+  }
+  return allowed[0];
+}
+
+function extractWidthNumber(raw) {
+  if (typeof raw === 'number') return Number.isFinite(raw) ? raw : NaN;
+  const s = String(raw ?? '').trim().toUpperCase();
+  if (!s) return NaN;
+  if (s === 'NOHT') return 20;
+  const m = s.match(/(\d{2,3})(?:[+-]|P\d+)?$/);
+  if (m) return Number(m[1]);
+  const anyNum = s.match(/(\d{2,3})/);
+  return anyNum ? Number(anyNum[1]) : NaN;
+}
+
+export function workModeOpts(band, { wifi7Supported = true, currentHtmode = '', mloOnly = false } = {}) {
+  const base = normBand(band) === '5g' ? WORK_MODES_5G : WORK_MODES_2G;
+  if (mloOnly) return base.filter(([v]) => v === 'EHT');
+  const hasCurrentEht = String(currentHtmode || '').trim().toUpperCase().startsWith('EHT');
+  const allowEht = Boolean(wifi7Supported || hasCurrentEht);
+  return allowEht ? base.map((x) => [...x]) : base.filter(([v]) => v !== 'EHT').map((x) => [...x]);
+}
+
+export function workModeLabel(mode, band) {
+  const m = String(mode || '').trim().toUpperCase();
+  const list = normBand(band) === '5g' ? WORK_MODES_5G : WORK_MODES_2G;
+  return list.find(([v]) => v === m)?.[1] || m;
+}
+
+export function parseWorkModeAndWidth(htmode, band, wifi7Supported = true) {
+  const is5g = normBand(band) === '5g';
+  const defaultMode = wifi7Supported ? 'EHT' : 'HE';
+  const defaultWidth = is5g ? 160 : 40;
+  const raw = String(htmode ?? '').trim().toUpperCase();
+  if (!raw) return { mode: defaultMode, width: defaultWidth };
+  if (raw === 'NOHT') return { mode: 'HT', width: 20 };
+
+  const match = raw.match(/^(EHT|HE|VHT|HT)(\d{2,3})(?:[+-]|P\d+)?$/);
+  if (!match) return { mode: defaultMode, width: defaultWidth };
+
+  let mode = match[1];
+  if (!is5g && mode === 'VHT') mode = 'HT';
+  const allowed = validWidthsFor(is5g ? '5g' : '2g', mode);
+  const width = clampWidthTo(Number(match[2]), allowed);
+  return { mode, width };
+}
+
+export function composeHtmode(mode, width, band) {
+  const is5g = normBand(band) === '5g';
+  const rawMode = String(mode ?? '').trim().toUpperCase();
+  const validModes = is5g ? ['EHT', 'HE', 'VHT', 'HT'] : ['EHT', 'HE', 'HT'];
+  const resolvedMode = validModes.includes(rawMode) ? rawMode : (!is5g && rawMode === 'VHT' ? 'HT' : 'HE');
+  const allowed = validWidthsFor(is5g ? '5g' : '2g', resolvedMode);
+  const parsedW = extractWidthNumber(width);
+  const clampedW = clampWidthTo(parsedW, allowed);
+  return `${resolvedMode}${clampedW}`;
+}
+
+export function bandwidthOpts(band, mode) {
+  return validWidthsFor(band, mode).map((w) => [String(w), `${w} MHz`]);
+}
+
+export function bandwidthHtmodeOpts(band, mode) {
+  return validWidthsFor(band, mode).map((w) => [composeHtmode(mode, w, band), `${w} MHz`]);
+}
 export const ENC_OPTIONS = [
   ['sae', 'WPA3-SAE（推荐 · Wi-Fi 7）'],
   ['sae-compat', 'WPA2 / WPA3 兼容模式（Wi-Fi 7 RSN Override）'],
@@ -69,15 +162,21 @@ export const fld = (l, el) => h('div', { class: 'field' }, h('label', null, l), 
 export const row = (gap, ...ch) => h('div', { class: 'row', style: { gap: `${gap}px`, flexWrap: 'wrap' } }, ...ch);
 export const pwdWrap = (inp, eye) => h('div', { style: { display: 'flex', gap: '8px', alignItems: 'center', width: '100%' } }, inp, eye);
 export const utf8Len = (s) => (typeof TextEncoder !== 'undefined' ? new TextEncoder().encode(String(s)).length : String(s).length);
-export const widthOf = (ht) => Number(String(ht || '').match(/(\d{2,3})$/)?.[1] || 80);
+export const widthOf = (ht) => {
+  const s = String(ht ?? '').trim().toUpperCase();
+  if (!s) return 80;
+  if (s === 'NOHT') return 20;
+  const m = s.match(/(\d{2,3})(?:[+-]|P\d+)?$/);
+  return Number(m?.[1] || 80);
+};
 export const buildSel = (opts, cur, dis = false, extra = null, attrs = null) =>
   renderSelect(opts, String(cur ?? '') || opts[0]?.[0] || '', { disabled: dis, ...attrs }, extra);
 
 export const unknownChannel = (v) => `信道 ${v}（请重新选择）`;
 
-export function setOpts(sel, opts, val) {
+export function setOpts(sel, opts, val, fallbackLabel = unknownChannel) {
   const list = [...opts];
-  if (!list.some(([v]) => v === val)) list.push([val, unknownChannel(val)]);
+  if (!list.some(([v]) => v === val)) list.push([val, fallbackLabel(val)]);
   patchChildren(
     sel,
     list.map(([v, l]) => h('option', { value: String(v), 'data-key': String(v), selected: String(v) === String(val) }, l))
@@ -286,6 +385,10 @@ export function resolveMlo(mlo, mloIfaces = []) {
   const opTarget = String(mlo?.op_target || '').trim().toLowerCase();
   const opResult = String(mlo?.op_result || '').trim();
   const pending = mlo?.pending === true || opPhase === 'pending';
+  const dfsCac = mlo?.dfs_cac === true;
+  const cacRaw = Number(mlo?.cac_time_left_seconds);
+  const cacTimeLeft = Number.isFinite(cacRaw) && cacRaw > 0 ? Math.round(cacRaw) : 0;
+  const link1State = String(mlo?.link1_state || '').trim();
   const lastError = String(mlo?.last_error || '').trim();
   const warning = String(mlo?.warning || '').trim();
   const reason = String(mlo?.reason || '').trim();
@@ -308,11 +411,13 @@ export function resolveMlo(mlo, mloIfaces = []) {
     : managed ? (
       active && linksKnown && links >= 2
         ? [lastError || warning ? 'warn' : 'ok', `MLO 双频合一已启用 · ${mlo?.ifname || 'zte-mld0'}`]
-        : active && !linksKnown
-          ? ['warn', '链路待确认']
-          : linksKnown && links === 1
-            ? ['warn', `单链路运行 (${links}/${max})`]
-            : [lastError ? 'danger' : 'warn', `待就绪 (${linksKnown ? links : 0}/${max})`]
+        : !active && dfsCac
+          ? ['info', cacTimeLeft > 0 ? `5G 雷达检测中 (${cacTimeLeft}s)` : '5G 雷达检测中…']
+          : active && !linksKnown
+            ? ['warn', '链路待确认']
+            : linksKnown && links === 1
+              ? ['warn', `单链路运行 (${links}/${max})`]
+              : [lastError ? 'danger' : 'warn', `待就绪 (${linksKnown ? links : 0}/${max})`]
     )
       : thirdParty ? ['warn', '非受管 MLD']
         : !hasStatus ? ['muted', '状态未获取']
@@ -322,6 +427,7 @@ export function resolveMlo(mlo, mloIfaces = []) {
 
   return {
     hasStatus, managed, thirdParty, configured, active, pending, supported: mlo?.supported === true,
+    dfsCac, dfs_cac: dfsCac, cacTimeLeft, cac_time_left_seconds: cacTimeLeft, link1State,
     canEnable, canDisable, restoreMode, snapshotAvailable, credentialsChanged,
     requiredConfirmations, hasRequiredConfirmationsField,
     operationId, opTarget, opPhase, opResult, warning,
@@ -387,7 +493,7 @@ export function resolveMru(mruLive) {
   const m = mruLive?.mru
     || (mruLive && typeof mruLive === 'object' && ('supported' in mruLive || 'configured' in mruLive || 'active' in mruLive || 'enabled' in mruLive) ? mruLive : null);
   if (!m) {
-    return { supported: false, known: false, on: false, tone: 'muted', badgeText: '状态未上报', reason: '暂未获取到 5 GHz 宽频抗干扰状态，请稍后刷新查看。' };
+    return { supported: false, known: false, on: false, tone: 'muted', badgeText: '状态未上报', reason: '暂未获取到 5 GHz 宽频抗干扰状态，页面将自动同步更新。' };
   }
   const sup = m.supported !== false;
   const cfg = Boolean(m.configured ?? m.enabled);

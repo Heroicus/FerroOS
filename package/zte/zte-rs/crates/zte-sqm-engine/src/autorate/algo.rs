@@ -18,6 +18,23 @@ pub const MAX_REFLECTORS: usize = 8;
 /// Hardware NPU QoS shaper hard ceiling (10 Gbps = 10,000,000 kbps).
 pub const NPU_QOS_MAX_RATE_KBPS: u32 = 10_000_000;
 pub const DEFAULT_REFLECTORS: &str = "223.5.5.5 119.29.29.29 114.114.114.114";
+pub const DEFAULT_AUTORATE_INC_MS: u32 = 4;
+pub const DEFAULT_AUTORATE_DEC_MS: u32 = 10;
+pub const DEFAULT_AUTORATE_MIN_PCT: u32 = 35;
+pub const DEFAULT_AUTORATE_MAX_PCT: u32 = 100;
+pub const DEFAULT_ECN_CIR_PCT: u32 = 94;
+/// Autorate v2 cadence (`500 ms`).
+pub const AUTORATE_CADENCE_MS: u32 = 500;
+/// Autorate v2 low-load threshold (`< 20%`) permitting slow upward baseline tracking.
+pub const AUTORATE_LOW_LOAD_PCT: u32 = 20;
+/// Autorate v2 ceiling-memory hold duration (`45 s` = `45_000 ms`).
+pub const AUTORATE_HOLD_NS: u64 = 45_000_000_000;
+/// Minimum interval between consecutive cuts in the same direction (`2.5 s`).
+pub const AUTORATE_CUT_COOLDOWN_NS: u64 = 2_500_000_000;
+/// Recovery rate-step interval (`+2% / 2 s`).
+pub const AUTORATE_INC_INTERVAL_NS: u64 = 2_000_000_000;
+/// Post-hold ceiling-memory upward probe interval (`+1.5% / 4 s`).
+pub const AUTORATE_PROBE_INTERVAL_NS: u64 = 4_000_000_000;
 
 /// Exact kernel ABI layout of `struct zte_npu_qos_telemetry` (96 bytes, ioctl `0x0d` on `/dev/zx279133-ctl`).
 #[repr(C)]
@@ -336,9 +353,12 @@ pub fn write_npu_dl_pipe_rate(
 }
 
 /// Compute downstream BT/bulk PLCR cap update (15% diff & 15s throttle, 64 kbps floor).
+/// When `dl_use_plcr` (`PLCR 4095`) is active, NEVER apply compounding `ds_bulk * 0.85`
+/// leaf PLCR; only update Q7 BT/P2P leaf cap when explicit `ds_bt_mode == police` (`ds_mode == 1`).
 #[allow(clippy::too_many_arguments)]
-pub fn sync_plcr_caps(
+pub fn sync_plcr_caps_v2(
     act: &mut dyn QosActuator,
+    dl_use_plcr: bool,
     ds_mode: u32,
     ds_bt_pct: u32,
     ds_bulk_pct: u32,
@@ -347,7 +367,14 @@ pub fn sync_plcr_caps(
     last_plcr_ns: &mut u64,
     now_ns: u64,
 ) -> bool {
-    if !act.is_ready() || applied_down == 0 || (ds_mode != 1 && ds_mode != 3) {
+    if !act.is_ready() || applied_down == 0 {
+        return false;
+    }
+    if dl_use_plcr {
+        if ds_mode != 1 {
+            return false;
+        }
+    } else if ds_mode != 1 && ds_mode != 3 {
         return false;
     }
     if *last_plcr_down > 0 {
@@ -361,7 +388,11 @@ pub fn sync_plcr_caps(
         }
     }
     let bt_kbps = (((applied_down as u64) * (ds_bt_pct as u64)) / 100).max(64) as u32;
-    let bulk_kbps = (((applied_down as u64) * (ds_bulk_pct as u64)) / 100).max(64) as u32;
+    let bulk_kbps = if dl_use_plcr || ds_bulk_pct == 0 || ds_bulk_pct >= 100 {
+        0
+    } else {
+        (((applied_down as u64) * (ds_bulk_pct as u64)) / 100).max(64) as u32
+    };
     let mut buf = [0u8; 128];
     let mut cur = std::io::Cursor::new(&mut buf[..]);
     if write!(
@@ -382,6 +413,31 @@ pub fn sync_plcr_caps(
         return true;
     }
     false
+}
+
+/// Legacy wrapper for [`sync_plcr_caps_v2`] in non-PLCR (egress TM) mode.
+#[allow(clippy::too_many_arguments)]
+pub fn sync_plcr_caps(
+    act: &mut dyn QosActuator,
+    ds_mode: u32,
+    ds_bt_pct: u32,
+    ds_bulk_pct: u32,
+    applied_down: u32,
+    last_plcr_down: &mut u32,
+    last_plcr_ns: &mut u64,
+    now_ns: u64,
+) -> bool {
+    sync_plcr_caps_v2(
+        act,
+        false,
+        ds_mode,
+        ds_bt_pct,
+        ds_bulk_pct,
+        applied_down,
+        last_plcr_down,
+        last_plcr_ns,
+        now_ns,
+    )
 }
 
 /// RFC 1071 ones-complement ICMP checksum, returned in network (big-endian) byte order as u16
@@ -425,27 +481,151 @@ pub fn match_icmp_echo_reply(
     ident: u16,
     seq: u16,
 ) -> bool {
+    extract_icmp_echo_reply_seq(rbuf, is_v6, is_raw, ident) == Some(seq)
+}
+
+/// Extract sequence number from an ICMP / ICMPv6 Echo Reply matching `ident` (when raw).
+pub fn extract_icmp_echo_reply_seq(
+    rbuf: &[u8],
+    is_v6: bool,
+    is_raw: bool,
+    ident: u16,
+) -> Option<u16> {
     let off = if !is_v6 && is_raw {
         if rbuf.len() < 28 {
-            return false;
+            return None;
         }
-        ((rbuf[0] & 0x0f) as usize) * 4
+        let ihl = ((rbuf[0] & 0x0f) as usize) * 4;
+        if ihl < 20 {
+            return None;
+        }
+        ihl
     } else {
         0
     };
     if rbuf.len() < off + 8 {
-        return false;
+        return None;
     }
     let expected_type = if is_v6 { 129 } else { 0 };
     if rbuf[off] != expected_type {
-        return false;
+        return None;
     }
     let rseq = u16::from_be_bytes([rbuf[off + 6], rbuf[off + 7]]);
     if !is_raw {
-        return rseq == seq;
+        return Some(rseq);
     }
     let rid = u16::from_be_bytes([rbuf[off + 4], rbuf[off + 5]]);
-    rid == ident && rseq == seq
+    (rid == ident).then_some(rseq)
+}
+
+/// RFC 792 ICMP Timestamp Reply (Type 14) fields (ms since UTC midnight).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct IcmpTimestampReply {
+    pub seq: u16,
+    pub orig_ms: u32,
+    pub recv_ms: u32,
+    pub xmit_ms: u32,
+}
+
+/// Build a 20-byte IPv4 ICMP Timestamp Request (Type 13) packet on stack (zero alloc).
+pub fn build_icmp_timestamp_packet(ident: u16, seq: u16, orig_ms: u32) -> [u8; 20] {
+    let mut pkt = [0u8; 20];
+    pkt[0] = 13; // ICMP Timestamp Request
+    pkt[1] = 0;
+    pkt[4..6].copy_from_slice(&ident.to_be_bytes());
+    pkt[6..8].copy_from_slice(&seq.to_be_bytes());
+    pkt[8..12].copy_from_slice(&(orig_ms & 0x7fff_ffff).to_be_bytes());
+    let csum = icmp_checksum_be(&pkt);
+    pkt[2..4].copy_from_slice(&csum);
+    pkt
+}
+
+/// Parse an IPv4 ICMP Timestamp Reply (Type 14) matching `ident` (and optional `expected_seq`).
+/// Rejects non-UTC timestamps (MSB set or `>= 86_400_000`) so callers fall back cleanly to RTT.
+pub fn parse_icmp_timestamp_reply(
+    rbuf: &[u8],
+    is_raw: bool,
+    ident: u16,
+    expected_seq: Option<u16>,
+) -> Option<IcmpTimestampReply> {
+    let off = if is_raw {
+        if rbuf.len() < 40 {
+            return None;
+        }
+        let ihl = ((rbuf[0] & 0x0f) as usize) * 4;
+        if ihl < 20 {
+            return None;
+        }
+        ihl
+    } else {
+        0
+    };
+    if rbuf.len() < off + 20 {
+        return None;
+    }
+    if rbuf[off] != 14 || rbuf[off + 1] != 0 {
+        return None;
+    }
+    let rid = u16::from_be_bytes([rbuf[off + 4], rbuf[off + 5]]);
+    let rseq = u16::from_be_bytes([rbuf[off + 6], rbuf[off + 7]]);
+    if is_raw && rid != ident {
+        return None;
+    }
+    if let Some(exp) = expected_seq {
+        if rseq != exp {
+            return None;
+        }
+    }
+    let orig_ms = u32::from_be_bytes([rbuf[off + 8], rbuf[off + 9], rbuf[off + 10], rbuf[off + 11]]);
+    let recv_ms =
+        u32::from_be_bytes([rbuf[off + 12], rbuf[off + 13], rbuf[off + 14], rbuf[off + 15]]);
+    let xmit_ms =
+        u32::from_be_bytes([rbuf[off + 16], rbuf[off + 17], rbuf[off + 18], rbuf[off + 19]]);
+    if (recv_ms & 0x8000_0000) != 0
+        || (xmit_ms & 0x8000_0000) != 0
+        || recv_ms >= 86_400_000
+        || xmit_ms >= 86_400_000
+    {
+        return None;
+    }
+    Some(IcmpTimestampReply {
+        seq: rseq,
+        orig_ms,
+        recv_ms,
+        xmit_ms,
+    })
+}
+
+#[inline]
+fn wrapping_utc_ms_diff(a: u32, b: u32) -> i64 {
+    let mut d = (a as i64) - (b as i64);
+    if d > 43_200_000 {
+        d -= 86_400_000;
+    } else if d < -43_200_000 {
+        d += 86_400_000;
+    }
+    d
+}
+
+/// Compute signed directional `(ul_owd_us, dl_owd_us)` from an ICMP Timestamp Reply.
+/// Constant host clock skew cancels out identically when subtracting per-reflector baselines.
+pub fn calc_icmp_timestamp_owd_us(rep: IcmpTimestampReply, rx_utc_ms: u32) -> Option<(i64, i64)> {
+    let proc_ms = wrapping_utc_ms_diff(rep.xmit_ms, rep.recv_ms);
+    if !(-100..=5_000).contains(&proc_ms) {
+        return None;
+    }
+    let ul_ms = wrapping_utc_ms_diff(rep.recv_ms, rep.orig_ms);
+    let dl_ms = wrapping_utc_ms_diff(rx_utc_ms % 86_400_000, rep.xmit_ms);
+    Some((ul_ms * 1000, dl_ms * 1000))
+}
+
+/// Single concurrent probe sample from one reflector (`rtt_us == 0` indicates timeout).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ReflectorSample {
+    pub refl_idx: usize,
+    pub rtt_us: u32,
+    pub ul_owd_us: Option<i64>,
+    pub dl_owd_us: Option<i64>,
 }
 
 #[derive(Clone, Debug)]
@@ -472,6 +652,7 @@ pub struct AutorateConfig {
     pub q0_pct: u32,
     pub q_caps: [u32; 8],
     pub dl_use_plcr: bool,
+    pub allow_over_base: bool,
     pub ecn_ce_mark: bool,
     pub ecn_cir_pct: u32,
 }
@@ -537,9 +718,23 @@ impl AutorateConfig {
             q0_pct,
             q_caps: [q0_pct, 0, 0, 0, 0, 0, 0, 0],
             dl_use_plcr: false,
+            allow_over_base: false,
             ecn_ce_mark: true,
-            ecn_cir_pct: 96,
+            ecn_cir_pct: DEFAULT_ECN_CIR_PCT,
         }
+    }
+
+    fn recompute_dl_bounds(&mut self) {
+        let eff_dl_max_pct = if self.dl_use_plcr && !self.allow_over_base {
+            self.max_pct.min(100)
+        } else {
+            self.max_pct
+        };
+        let (base_down, min_down, max_down) =
+            calc_rate_bounds(self.base_down, self.min_pct, eff_dl_max_pct);
+        self.base_down = base_down;
+        self.min_down = min_down;
+        self.max_down = max_down;
     }
 
     /// Configure per-queue WAN UL shaper percentage caps Q0..Q7 (clamped to 0..=100).
@@ -553,7 +748,16 @@ impl AutorateConfig {
         self
     }
 
-    /// Configure v6.1 WAN-DL PLCR 4095 trTCM pipe and L4S ECN CE marking parameters.
+    /// Configure explicit `allow_over_base` override for PLCR 4095 downlink ceiling lock.
+    pub fn with_allow_over_base(mut self, allow_over_base: bool) -> Self {
+        self.allow_over_base = allow_over_base;
+        self.recompute_dl_bounds();
+        self
+    }
+
+    /// Configure WAN-DL PLCR 4095 trTCM pipe and L4S ECN CE marking parameters.
+    /// Enforces `autorate v2` hard ceiling lock (`max_down <= base_down` when `dl_use_plcr`
+    /// is true unless explicit `allow_over_base` is enabled).
     pub fn with_dl_pipe(
         mut self,
         dl_use_plcr: bool,
@@ -563,6 +767,7 @@ impl AutorateConfig {
         self.dl_use_plcr = dl_use_plcr;
         self.ecn_ce_mark = ecn_ce_mark;
         self.ecn_cir_pct = ecn_cir_pct.clamp(50, 100);
+        self.recompute_dl_bounds();
         self
     }
 
@@ -586,25 +791,37 @@ impl AutorateConfig {
             .get("autorate_reflectors")
             .filter(|s| !s.is_empty())
             .unwrap_or(DEFAULT_REFLECTORS);
-        let inc_ms = parse_uci_u32(wan.get("autorate_inc_ms"), 5);
-        let dec_ms = parse_uci_u32(wan.get("autorate_dec_ms"), 12);
-        let min_pct = parse_uci_u32(wan.get("autorate_min_pct"), 35);
-        let max_pct = parse_uci_u32(wan.get("autorate_max_pct"), 105);
-        let ds_mode = match wan.get("ds_bt_mode").unwrap_or("off") {
-            "auto" | "1" => 1,
-            "strict" | "2" => 2,
-            "always" | "3" => 3,
-            _ => 0,
+        let inc_ms = parse_uci_u32(wan.get("autorate_inc_ms"), DEFAULT_AUTORATE_INC_MS);
+        let dec_ms = parse_uci_u32(wan.get("autorate_dec_ms"), DEFAULT_AUTORATE_DEC_MS);
+        let min_pct = parse_uci_u32(wan.get("autorate_min_pct"), DEFAULT_AUTORATE_MIN_PCT);
+        let max_pct = parse_uci_u32(wan.get("autorate_max_pct"), DEFAULT_AUTORATE_MAX_PCT);
+        let allow_over_base = matches!(
+            wan.get("allow_over_base").map(str::trim),
+            Some("1") | Some("true") | Some("yes") | Some("on")
+        );
+        let ds_mode = match wan.get("ds_bt_mode").unwrap_or("auto") {
+            "off" | "0" => 0,
+            "police" | "1" => 1,
+            "software" | "2" => 2,
+            "auto" | "3" => 3,
+            _ => 3,
         };
         let ds_bt_pct = parse_uci_u32(wan.get("ds_bt_percent"), 65);
         let ds_bulk_pct = parse_uci_u32(wan.get("ds_bulk_percent"), 85);
         let q_caps = resolve_q_caps_pct_uci(wan.get("q0_cap_percent"), wan.get("wan_q_caps_pct"));
-        let dl_use_plcr = wan.get("dl_pipe_mode").unwrap_or("plcr") != "ssch";
-        let ecn_ce_mark = match wan.get("ecn_ce_mark") {
-            Some("0") | Some("false") | Some("no") | Some("off") => false,
-            _ => true,
+        let (dl_use_plcr, ecn_ce_mark) = match wan.get("dl_shaper_mode").map(str::trim).filter(|s| !s.is_empty()) {
+            Some("egress_tm") | Some("ssch") => (false, false),
+            Some("plcr_only") => (true, false),
+            _ => {
+                let use_plcr = wan.get("dl_pipe_mode").unwrap_or("plcr") != "ssch";
+                let ecn = match wan.get("ecn_ce_mark") {
+                    Some("0") | Some("false") | Some("no") | Some("off") => false,
+                    _ => true,
+                };
+                (use_plcr, ecn)
+            }
         };
-        let ecn_cir_pct = parse_uci_u32(wan.get("ecn_cir_pct"), 96);
+        let ecn_cir_pct = parse_uci_u32(wan.get("ecn_cir_pct"), DEFAULT_ECN_CIR_PCT);
 
         Some(
             Self::build(
@@ -612,6 +829,7 @@ impl AutorateConfig {
                 ds_mode, ds_bt_pct, ds_bulk_pct, q_caps[0],
             )
             .with_q_caps(q_caps)
+            .with_allow_over_base(allow_over_base)
             .with_dl_pipe(dl_use_plcr, ecn_ce_mark, ecn_cir_pct),
         )
     }
@@ -687,18 +905,29 @@ fn resolve_q_caps_pct_uci(q0_cap_opt: Option<&str>, wan_q_caps_opt: Option<&str>
     out
 }
 
-/// Core autorate loop state — fixed-size struct, zero heap allocations per tick.
+/// Core autorate v2 loop state — fixed-size struct, zero heap allocations per tick.
 #[derive(Clone, Debug)]
 pub struct AutorateController {
     pub cur_up: u32,
     pub cur_down: u32,
     pub applied_up: u32,
     pub applied_down: u32,
+    pub ceiling_mem_up_kbps: u32,
+    pub ceiling_mem_down_kbps: u32,
+    pub ul_hold_until_ns: u64,
+    pub dl_hold_until_ns: u64,
+    pub last_ul_inc_ns: u64,
+    pub last_dl_inc_ns: u64,
+    pub last_ul_probe_ns: u64,
+    pub last_dl_probe_ns: u64,
     pub ul_dirty: bool,
     pub dl_dirty: bool,
     pub last_plcr_down: u32,
     pub last_plcr_ns: u64,
     pub refl_base_rtt_us: [u32; MAX_REFLECTORS],
+    refl_base_rtt_ns: [u64; MAX_REFLECTORS],
+    refl_base_ul_owd_ns: [Option<i64>; MAX_REFLECTORS],
+    refl_base_dl_owd_ns: [Option<i64>; MAX_REFLECTORS],
     pub refl_idx: usize,
     pub consec_timeouts: u32,
     pub alarm_score: u32,
@@ -742,11 +971,22 @@ impl AutorateController {
             cur_down: cfg.base_down,
             applied_up: cfg.base_up,
             applied_down: cfg.base_down,
+            ceiling_mem_up_kbps: cfg.max_up,
+            ceiling_mem_down_kbps: cfg.max_down,
+            ul_hold_until_ns: 0,
+            dl_hold_until_ns: 0,
+            last_ul_inc_ns: 0,
+            last_dl_inc_ns: 0,
+            last_ul_probe_ns: 0,
+            last_dl_probe_ns: 0,
             ul_dirty: false,
             dl_dirty: false,
             last_plcr_down: cfg.base_down,
             last_plcr_ns: 0,
             refl_base_rtt_us: [0; MAX_REFLECTORS],
+            refl_base_rtt_ns: [0; MAX_REFLECTORS],
+            refl_base_ul_owd_ns: [None; MAX_REFLECTORS],
+            refl_base_dl_owd_ns: [None; MAX_REFLECTORS],
             refl_idx: 0,
             consec_timeouts: 0,
             alarm_score: 0,
@@ -762,6 +1002,17 @@ impl AutorateController {
             win_prev_dt_ns: 0,
             win_prev_ul: 0,
             win_prev_dl: 0,
+        }
+    }
+
+    /// Primary telemetry `ceiling_mem_kbps` value exposed to `ferro-apid` (DL ceiling when
+    /// downlink shaping is configured, else UL ceiling).
+    #[inline]
+    pub fn reported_ceiling_mem_kbps(&self, cfg: &AutorateConfig) -> u32 {
+        if cfg.base_down > 0 {
+            self.ceiling_mem_down_kbps
+        } else {
+            self.ceiling_mem_up_kbps
         }
     }
 
@@ -878,12 +1129,13 @@ impl AutorateController {
         self.win_prev_dl = 0;
     }
 
-    fn apply_ul_rate(
+    fn apply_ul_rate_with_force(
         &mut self,
         cfg: &AutorateConfig,
         act: &mut dyn QosActuator,
         wan_ifs: &[&str],
         next_up: u32,
+        force_edge: bool,
     ) {
         let wr = write_npu_qos_rate_inner(
             act,
@@ -894,7 +1146,7 @@ impl AutorateController {
             cfg.min_up,
             cfg.max_up,
             Some(&cfg.q_caps),
-            self.ul_dirty,
+            self.ul_dirty || (force_edge && next_up != self.applied_up),
         );
         if wr > 0 {
             self.cur_up = next_up;
@@ -907,13 +1159,15 @@ impl AutorateController {
         }
     }
 
-    fn apply_dl_rate(
+    fn apply_dl_rate_with_force(
         &mut self,
         cfg: &AutorateConfig,
         act: &mut dyn QosActuator,
         lan_ifs: &[&str],
         next_down: u32,
+        force_edge: bool,
     ) {
+        let force = self.dl_dirty || (force_edge && next_down != self.applied_down);
         let wr = if cfg.dl_use_plcr {
             write_npu_dl_pipe_rate_inner(
                 act,
@@ -924,7 +1178,7 @@ impl AutorateController {
                 cfg.max_down,
                 cfg.ecn_ce_mark,
                 cfg.ecn_cir_pct,
-                self.dl_dirty,
+                force,
             )
         } else {
             write_npu_qos_rate_inner(
@@ -936,7 +1190,7 @@ impl AutorateController {
                 cfg.min_down,
                 cfg.max_down,
                 None,
-                self.dl_dirty,
+                force,
             )
         };
         if wr > 0 {
@@ -950,7 +1204,63 @@ impl AutorateController {
         }
     }
 
-    /// Idle recovery step toward configured `base_up` / `base_down`.
+    /// Idle recovery step toward configured `base_up` / `base_down` (respecting active 45s hold
+    /// ceilings when `now_ns` is inside `hold_until_ns`, relaxing cleanly once hold expires).
+    pub fn idle_recover_step_at(
+        &mut self,
+        cfg: &AutorateConfig,
+        act: &mut dyn QosActuator,
+        wan_ifs: &[&str],
+        lan_ifs: &[&str],
+        now_ns: u64,
+    ) {
+        if cfg.base_up > 0 {
+            let in_hold = self.ul_hold_until_ns != 0 && now_ns < self.ul_hold_until_ns;
+            if !in_hold && self.ceiling_mem_up_kbps < cfg.max_up {
+                self.ceiling_mem_up_kbps = cfg.max_up;
+            }
+            let target_up = if in_hold {
+                cfg.base_up.min(self.ceiling_mem_up_kbps)
+            } else {
+                cfg.base_up
+            };
+            if self.cur_up != target_up || self.applied_up != target_up || self.ul_dirty {
+                let next_up = if self.cur_up < target_up {
+                    (self.cur_up + (target_up - self.cur_up + 3) / 4).min(target_up)
+                } else {
+                    target_up
+                };
+                self.apply_ul_rate_with_force(cfg, act, wan_ifs, next_up, next_up == target_up);
+            }
+        }
+        if cfg.base_down > 0 {
+            let in_hold = self.dl_hold_until_ns != 0 && now_ns < self.dl_hold_until_ns;
+            if !in_hold && self.ceiling_mem_down_kbps < cfg.max_down {
+                self.ceiling_mem_down_kbps = cfg.max_down;
+            }
+            let target_down = if in_hold {
+                cfg.base_down.min(self.ceiling_mem_down_kbps)
+            } else {
+                cfg.base_down
+            };
+            if self.cur_down != target_down || self.applied_down != target_down || self.dl_dirty {
+                let next_down = if self.cur_down < target_down {
+                    (self.cur_down + (target_down - self.cur_down + 3) / 4).min(target_down)
+                } else {
+                    target_down
+                };
+                self.apply_dl_rate_with_force(
+                    cfg,
+                    act,
+                    lan_ifs,
+                    next_down,
+                    next_down == target_down,
+                );
+            }
+        }
+    }
+
+    /// Idle recovery step toward configured `base_up` / `base_down` (unheld / legacy signature).
     pub fn idle_recover_step(
         &mut self,
         cfg: &AutorateConfig,
@@ -958,44 +1268,68 @@ impl AutorateController {
         wan_ifs: &[&str],
         lan_ifs: &[&str],
     ) {
-        if cfg.base_up > 0
-            && (self.cur_up != cfg.base_up || self.applied_up != cfg.base_up || self.ul_dirty)
-        {
-            let next_up = if self.cur_up < cfg.base_up {
-                (self.cur_up + (cfg.base_up - self.cur_up + 3) / 4).min(cfg.base_up)
-            } else {
-                cfg.base_up
-            };
-            self.apply_ul_rate(cfg, act, wan_ifs, next_up);
-        }
-        if cfg.base_down > 0
-            && (self.cur_down != cfg.base_down
-                || self.applied_down != cfg.base_down
-                || self.dl_dirty)
-        {
-            let next_down = if self.cur_down < cfg.base_down {
-                (self.cur_down + (cfg.base_down - self.cur_down + 3) / 4).min(cfg.base_down)
-            } else {
-                cfg.base_down
-            };
-            self.apply_dl_rate(cfg, act, lan_ifs, next_down);
-        }
+        self.idle_recover_step_at(cfg, act, wan_ifs, lan_ifs, u64::MAX);
     }
 
-    /// Update idle reflector RTT EWMA baseline (30% fast down, 1% slow up within `dec_ms`).
-    pub fn update_idle_baseline(&mut self, idx: usize, idle_rtt_us: u32, dec_ms: u32) {
-        if idle_rtt_us == 0 || idx >= MAX_REFLECTORS {
-            return;
+    /// Low-load dual-speed RTT baseline tracker:
+    /// - Fast downward tracking (`alpha_down = 0.01`) at any load.
+    /// - Ultra-slow upward tracking (`alpha_up = 0.0005`) ONLY when `load_pct < 20%`.
+    /// Returns `(updated_base_us, pre_update_delta_us)`.
+    pub fn update_rtt_baseline(&mut self, idx: usize, rtt_us: u32, load_pct: u32) -> (u32, u32) {
+        if rtt_us == 0 || idx >= MAX_REFLECTORS {
+            return (0, 0);
         }
-        let mut b = self.refl_base_rtt_us[idx];
-        if b == 0 {
-            b = idle_rtt_us;
-        } else if idle_rtt_us < b {
-            b = ((b as u64 * 70 + idle_rtt_us as u64 * 30) / 100) as u32;
-        } else if idle_rtt_us - b <= dec_ms.saturating_mul(1000) {
-            b = ((b as u64 * 990 + idle_rtt_us as u64 * 10) / 1000) as u32;
+        // Keep internal nanosecond accumulator coherent if caller mutated `refl_base_rtt_us[idx]`.
+        let pub_us = self.refl_base_rtt_us[idx];
+        if (self.refl_base_rtt_ns[idx] / 1000) as u32 != pub_us {
+            self.refl_base_rtt_ns[idx] = (pub_us as u64) * 1000;
         }
-        self.refl_base_rtt_us[idx] = b;
+        let sample_ns = (rtt_us as u64) * 1000;
+        let mut base_ns = self.refl_base_rtt_ns[idx];
+        if base_ns == 0 {
+            self.refl_base_rtt_ns[idx] = sample_ns;
+            self.refl_base_rtt_us[idx] = rtt_us;
+            return (rtt_us, 0);
+        }
+        let cur_base_us = (base_ns / 1000) as u32;
+        let delta_us = rtt_us.saturating_sub(cur_base_us);
+        if sample_ns < base_ns {
+            // alpha_down = 0.01 (1 / 100)
+            base_ns = base_ns.saturating_sub((base_ns - sample_ns) / 100);
+        } else if load_pct < AUTORATE_LOW_LOAD_PCT {
+            // alpha_up = 0.0005 (5 / 10_000) ONLY when load_pct < 20%
+            base_ns = base_ns.saturating_add(((sample_ns - base_ns) * 5) / 10_000);
+        }
+        self.refl_base_rtt_ns[idx] = base_ns;
+        self.refl_base_rtt_us[idx] = (base_ns / 1000) as u32;
+        (self.refl_base_rtt_us[idx], delta_us)
+    }
+
+    /// Low-load dual-speed OWD baseline tracker (signed ns, skew cancels in delta).
+    fn update_owd_baseline(slot: &mut Option<i64>, owd_us: i64, load_pct: u32) -> u32 {
+        let sample_ns = owd_us.saturating_mul(1000);
+        let Some(mut base_ns) = *slot else {
+            *slot = Some(sample_ns);
+            return 0;
+        };
+        let delta_ns = sample_ns.saturating_sub(base_ns);
+        let delta_us = if delta_ns > 0 {
+            (delta_ns / 1000).min(u32::MAX as i64) as u32
+        } else {
+            0
+        };
+        if sample_ns < base_ns {
+            base_ns -= (base_ns - sample_ns) / 100;
+        } else if load_pct < AUTORATE_LOW_LOAD_PCT {
+            base_ns += ((sample_ns - base_ns) * 5) / 10_000;
+        }
+        *slot = Some(base_ns);
+        delta_us
+    }
+
+    /// Update idle reflector RTT baseline (`load_pct = 0`, dual-speed `alpha_down=0.01`, `alpha_up=0.0005`).
+    pub fn update_idle_baseline(&mut self, idx: usize, idle_rtt_us: u32, _dec_ms: u32) {
+        let _ = self.update_rtt_baseline(idx, idle_rtt_us, 0);
     }
 
     pub fn min_reflector_baseline(&self, refl_cnt: usize) -> u32 {
@@ -1009,7 +1343,268 @@ impl AutorateController {
         rep_base
     }
 
-    /// Evaluate loaded-tick RTT/loss congestion control and adjust UL/DL shapers.
+    /// Evaluate concurrent multi-reflector (`min-of-3`) `autorate v2` tick with ICMP Timestamp
+    /// OWD directional attribution, low-load dual-speed baseline lock, gentle `-8%` backoff,
+    /// `ceiling_mem_kbps` + `45 s` hold, `+2% / 2 s` recovery, and `+1.5% / 4 s` post-hold probe.
+    /// Returns `(zone, rep_rtt_us, rep_base_us, min3_delta_us)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn step_loaded_batch(
+        &mut self,
+        cfg: &AutorateConfig,
+        act: &mut dyn QosActuator,
+        wan_ifs: &[&str],
+        lan_ifs: &[&str],
+        now_ns: u64,
+        load_pct: u32,
+        ul_load_pct: u32,
+        dl_load_pct: u32,
+        ul_qlen: u32,
+        dl_qlen: u32,
+        samples: &[ReflectorSample],
+        has_icmp_sock: bool,
+    ) -> (&'static str, u32, u32, u32) {
+        let mut zone: &'static str = "hold";
+        let dec_us = cfg.dec_ms.saturating_mul(1000);
+        let inc_us = cfg.inc_ms.saturating_mul(1000);
+
+        let mut responding_cnt = 0usize;
+        let mut min3_delta_us = u32::MAX;
+        let mut rep_rtt_us = 0u32;
+        let mut rep_base_us = 0u32;
+        let mut min3_ul_owd_delta_us: Option<u32> = None;
+        let mut min3_dl_owd_delta_us: Option<u32> = None;
+
+        for s in samples {
+            if s.refl_idx >= MAX_REFLECTORS || s.rtt_us == 0 {
+                continue;
+            }
+            let (base_us, delta_us) = self.update_rtt_baseline(s.refl_idx, s.rtt_us, load_pct);
+            responding_cnt += 1;
+            if delta_us < min3_delta_us {
+                min3_delta_us = delta_us;
+                rep_rtt_us = s.rtt_us;
+                rep_base_us = base_us;
+            }
+            if let (Some(u_owd), Some(d_owd)) = (s.ul_owd_us, s.dl_owd_us) {
+                let ud = Self::update_owd_baseline(
+                    &mut self.refl_base_ul_owd_ns[s.refl_idx],
+                    u_owd,
+                    load_pct,
+                );
+                let dd = Self::update_owd_baseline(
+                    &mut self.refl_base_dl_owd_ns[s.refl_idx],
+                    d_owd,
+                    load_pct,
+                );
+                min3_ul_owd_delta_us = Some(min3_ul_owd_delta_us.map_or(ud, |cur| cur.min(ud)));
+                min3_dl_owd_delta_us = Some(min3_dl_owd_delta_us.map_or(dd, |cur| cur.min(dd)));
+            }
+        }
+
+        let mut trigger_alarm = false;
+        let mut alarm_from_loss = false;
+
+        if responding_cnt > 0 {
+            self.consec_timeouts = 0;
+            if min3_delta_us > dec_us {
+                self.alarm_score += 1;
+                if self.alarm_score >= 2 {
+                    trigger_alarm = true;
+                }
+            } else {
+                self.alarm_score = 0;
+            }
+        } else {
+            min3_delta_us = 0;
+            if has_icmp_sock {
+                let loss_thresh = if cfg.refl_cnt > 1 { 2u32 } else { 1u32 };
+                self.consec_timeouts += 1;
+                if self.consec_timeouts >= loss_thresh
+                    && (load_pct >= 50 || ul_qlen >= 4 || dl_qlen >= 4)
+                {
+                    trigger_alarm = true;
+                    alarm_from_loss = true;
+                    min3_delta_us = dec_us.saturating_add(1000);
+                }
+            }
+        }
+
+        if trigger_alarm {
+            let link_active = ul_load_pct >= 50 || dl_load_pct >= 50 || ul_qlen > 0 || dl_qlen > 0;
+            if !link_active {
+                zone = "hold";
+                self.alarm_score = 0;
+            } else {
+                let (owd_strictly_ul, owd_strictly_dl) =
+                    match (min3_ul_owd_delta_us, min3_dl_owd_delta_us) {
+                        (Some(ud), Some(dd)) => (
+                            ud > dec_us && (dd < inc_us || ud > dd.saturating_mul(2)),
+                            dd > dec_us && (ud < inc_us || dd > ud.saturating_mul(2)),
+                        ),
+                        _ => (false, false),
+                    };
+
+                // Directional attribution:
+                // if usch_red_qlen_max > 0 or (ul_load_pct > 50% && dl_load_pct < 30%)
+                // or OWD points strictly to UL -> step UL only; else step DL!
+                let ul_target = cfg.base_up > 0
+                    && (cfg.base_down == 0
+                        || owd_strictly_ul
+                        || (!owd_strictly_dl
+                            && (ul_qlen > 0 || (ul_load_pct >= 50 && dl_load_pct < 30))));
+                let dl_target = cfg.base_down > 0 && !ul_target;
+
+                let legacy_cd = self.last_ul_cut_ns == 0 && self.last_dl_cut_ns == 0;
+                let ul_ref = if legacy_cd {
+                    self.last_cut_ns
+                } else {
+                    self.last_ul_cut_ns
+                };
+                let dl_ref = if legacy_cd {
+                    self.last_cut_ns
+                } else {
+                    self.last_dl_cut_ns
+                };
+                let ul_in_cd =
+                    ul_ref != 0 && now_ns > ul_ref && (now_ns - ul_ref) < AUTORATE_CUT_COOLDOWN_NS;
+                let dl_in_cd =
+                    dl_ref != 0 && now_ns > dl_ref && (now_ns - dl_ref) < AUTORATE_CUT_COOLDOWN_NS;
+                let ul_cut = ul_target && !ul_in_cd;
+                let dl_cut = dl_target && !dl_in_cd;
+
+                if !ul_cut && !dl_cut {
+                    zone = "hold";
+                } else {
+                    zone = if alarm_from_loss {
+                        "alarm_loss"
+                    } else if ul_cut && !dl_cut {
+                        "alarm_ul"
+                    } else if !ul_cut && dl_cut {
+                        "alarm_dl"
+                    } else {
+                        "alarm"
+                    };
+
+                    if ul_cut {
+                        let prev_up = self.cur_up;
+                        let next_up = ((((prev_up as u64) * 92) / 100) as u32).max(cfg.min_up);
+                        let new_ceil = ((((prev_up as u64) * 97) / 100) as u32)
+                            .clamp(cfg.min_up, cfg.max_up);
+                        self.apply_ul_rate_with_force(cfg, act, wan_ifs, next_up, false);
+                        if !self.ul_dirty {
+                            self.ceiling_mem_up_kbps =
+                                self.ceiling_mem_up_kbps.min(new_ceil).max(cfg.min_up);
+                            self.ul_hold_until_ns = now_ns.saturating_add(AUTORATE_HOLD_NS);
+                            self.last_ul_cut_ns = now_ns;
+                            self.last_cut_ns = now_ns;
+                            self.last_ul_inc_ns = now_ns;
+                        }
+                    }
+                    if dl_cut {
+                        let prev_down = self.cur_down;
+                        let next_down =
+                            ((((prev_down as u64) * 92) / 100) as u32).max(cfg.min_down);
+                        let new_ceil = ((((prev_down as u64) * 97) / 100) as u32)
+                            .clamp(cfg.min_down, cfg.max_down);
+                        self.apply_dl_rate_with_force(cfg, act, lan_ifs, next_down, false);
+                        if !self.dl_dirty {
+                            self.ceiling_mem_down_kbps =
+                                self.ceiling_mem_down_kbps.min(new_ceil).max(cfg.min_down);
+                            self.dl_hold_until_ns = now_ns.saturating_add(AUTORATE_HOLD_NS);
+                            self.last_dl_cut_ns = now_ns;
+                            self.last_cut_ns = now_ns;
+                            self.last_dl_inc_ns = now_ns;
+                        }
+                    }
+                    self.alarm_score = 0;
+                }
+            }
+        } else if responding_cnt > 0 && min3_delta_us < inc_us {
+            // Clean latency recovery:
+            // - During 45s hold: clamp R_cur <= ceiling_mem, step +2% / 2s, then lock flat.
+            // - After 45s clean hold: probe ceiling_mem up +1.5% / 4s (bounded by cfg.max_*).
+            if cfg.base_up > 0 {
+                let in_hold = self.ul_hold_until_ns != 0 && now_ns < self.ul_hold_until_ns;
+                if self.ul_dirty {
+                    let retry_target = self.cur_up.min(self.ceiling_mem_up_kbps.min(cfg.max_up));
+                    self.apply_ul_rate_with_force(cfg, act, wan_ifs, retry_target, false);
+                    zone = "safe";
+                } else if ul_load_pct >= 50 {
+                    if !in_hold
+                        && self.ceiling_mem_up_kbps < cfg.max_up
+                        && (self.last_ul_probe_ns == 0
+                            || now_ns.saturating_sub(self.last_ul_probe_ns)
+                                >= AUTORATE_PROBE_INTERVAL_NS)
+                    {
+                        let next_ceil = ((((self.ceiling_mem_up_kbps as u64) * 1015) / 1000)
+                            as u32)
+                            .max(self.ceiling_mem_up_kbps.saturating_add(1))
+                            .min(cfg.max_up);
+                        self.ceiling_mem_up_kbps = next_ceil;
+                        self.last_ul_probe_ns = now_ns;
+                    }
+                    let cap_up = self.ceiling_mem_up_kbps.min(cfg.max_up);
+                    if self.cur_up < cap_up || self.applied_up < cap_up {
+                        if self.last_ul_inc_ns == 0
+                            || now_ns.saturating_sub(self.last_ul_inc_ns)
+                                >= AUTORATE_INC_INTERVAL_NS
+                        {
+                            let next_up = ((((self.cur_up as u64) * 102) / 100) as u32)
+                                .max(self.cur_up.saturating_add(1))
+                                .min(cap_up);
+                            let lock_edge = in_hold && next_up == cap_up;
+                            self.apply_ul_rate_with_force(cfg, act, wan_ifs, next_up, lock_edge);
+                            self.last_ul_inc_ns = now_ns;
+                        }
+                        zone = "safe";
+                    }
+                }
+            }
+
+            if cfg.base_down > 0 {
+                let in_hold = self.dl_hold_until_ns != 0 && now_ns < self.dl_hold_until_ns;
+                if self.dl_dirty {
+                    let retry_target =
+                        self.cur_down.min(self.ceiling_mem_down_kbps.min(cfg.max_down));
+                    self.apply_dl_rate_with_force(cfg, act, lan_ifs, retry_target, false);
+                    zone = "safe";
+                } else if dl_load_pct >= 50 {
+                    if !in_hold
+                        && self.ceiling_mem_down_kbps < cfg.max_down
+                        && (self.last_dl_probe_ns == 0
+                            || now_ns.saturating_sub(self.last_dl_probe_ns)
+                                >= AUTORATE_PROBE_INTERVAL_NS)
+                    {
+                        let next_ceil = ((((self.ceiling_mem_down_kbps as u64) * 1015) / 1000)
+                            as u32)
+                            .max(self.ceiling_mem_down_kbps.saturating_add(1))
+                            .min(cfg.max_down);
+                        self.ceiling_mem_down_kbps = next_ceil;
+                        self.last_dl_probe_ns = now_ns;
+                    }
+                    let cap_down = self.ceiling_mem_down_kbps.min(cfg.max_down);
+                    if self.cur_down < cap_down || self.applied_down < cap_down {
+                        if self.last_dl_inc_ns == 0
+                            || now_ns.saturating_sub(self.last_dl_inc_ns)
+                                >= AUTORATE_INC_INTERVAL_NS
+                        {
+                            let next_down = ((((self.cur_down as u64) * 102) / 100) as u32)
+                                .max(self.cur_down.saturating_add(1))
+                                .min(cap_down);
+                            let lock_edge = in_hold && next_down == cap_down;
+                            self.apply_dl_rate_with_force(cfg, act, lan_ifs, next_down, lock_edge);
+                            self.last_dl_inc_ns = now_ns;
+                        }
+                        zone = "safe";
+                    }
+                }
+            }
+        }
+
+        (zone, rep_rtt_us, rep_base_us, min3_delta_us)
+    }
+
+    /// Single-reflector convenience wrapper over [`Self::step_loaded_batch`].
     /// Returns `(zone, cur_base_us, delta_us)`.
     #[allow(clippy::too_many_arguments)]
     pub fn step_loaded(
@@ -1028,176 +1623,34 @@ impl AutorateController {
         rtt_us: u32,
         has_icmp_sock: bool,
     ) -> (&'static str, u32, u32) {
-        let mut zone: &'static str = "hold";
-        let mut delta_us = 0u32;
-        let mut cur_base = self.refl_base_rtt_us[cur_idx];
-        let mut trigger_alarm = false;
-        let mut alarm_from_loss = false;
-        let dec_us = cfg.dec_ms.saturating_mul(1000);
-        let inc_us = cfg.inc_ms.saturating_mul(1000);
-
-        if rtt_us > 0 {
-            self.consec_timeouts = 0;
-            if cur_base == 0 {
-                cur_base = rtt_us;
-                self.refl_base_rtt_us[cur_idx] = cur_base;
-                delta_us = 0;
-                self.alarm_score = 0;
-            } else {
-                delta_us = rtt_us.saturating_sub(cur_base);
-                if rtt_us < cur_base {
-                    cur_base = ((cur_base as u64 * 95 + rtt_us as u64 * 5) / 100) as u32;
-                    self.refl_base_rtt_us[cur_idx] = cur_base;
-                } else if delta_us <= dec_us {
-                    cur_base = ((cur_base as u64 * 995 + rtt_us as u64 * 5) / 1000) as u32;
-                    self.refl_base_rtt_us[cur_idx] = cur_base;
-                }
-                if delta_us > dec_us {
-                    self.alarm_score += 1;
-                    if self.alarm_score >= 2 {
-                        trigger_alarm = true;
-                    }
-                } else {
-                    self.alarm_score = 0;
-                }
-            }
-        } else if has_icmp_sock {
-            let loss_thresh = if cfg.refl_cnt > 1 { 2u32 } else { 1u32 };
-            self.consec_timeouts += 1;
-            if self.consec_timeouts >= loss_thresh && (load_pct >= 55 || ul_qlen >= 4 || dl_qlen >= 4)
-            {
-                trigger_alarm = true;
-                alarm_from_loss = true;
-                delta_us = dec_us.saturating_add(1000);
-            }
-        }
-
-        if trigger_alarm {
-            let mut ul_busy = cfg.base_up > 0 && (ul_load_pct >= 55 || ul_qlen >= 4);
-            let mut dl_busy = cfg.base_down > 0 && (dl_load_pct >= 55 || dl_qlen >= 4);
-            if !ul_busy && !dl_busy {
-                if ul_qlen > 0 || dl_qlen > 0 {
-                    if cfg.base_up > 0 && ul_qlen >= dl_qlen {
-                        ul_busy = true;
-                    }
-                    if cfg.base_down > 0 && dl_qlen >= ul_qlen {
-                        dl_busy = true;
-                    }
-                } else {
-                    if cfg.base_up > 0 && ul_load_pct >= 50 && ul_load_pct >= dl_load_pct {
-                        ul_busy = true;
-                    }
-                    if cfg.base_down > 0 && dl_load_pct >= 50 && dl_load_pct >= ul_load_pct {
-                        dl_busy = true;
-                    }
-                }
-            }
-
-            let legacy_cd = self.last_ul_cut_ns == 0 && self.last_dl_cut_ns == 0;
-            let ul_ref = if legacy_cd { self.last_cut_ns } else { self.last_ul_cut_ns };
-            let dl_ref = if legacy_cd { self.last_cut_ns } else { self.last_dl_cut_ns };
-            let ul_in_cd = ul_ref != 0 && now_ns > ul_ref && (now_ns - ul_ref) < 2_500_000_000;
-            let dl_in_cd = dl_ref != 0 && now_ns > dl_ref && (now_ns - dl_ref) < 2_500_000_000;
-            let ul_cut = ul_busy && !ul_in_cd;
-            let dl_cut = dl_busy && !dl_in_cd;
-
-            if !ul_busy && !dl_busy {
-                zone = "hold";
-                self.alarm_score = 0;
-            } else if !ul_cut && !dl_cut {
-                zone = "hold";
-            } else {
-                zone = if alarm_from_loss {
-                    "alarm_loss"
-                } else if ul_cut && !dl_cut {
-                    "alarm_ul"
-                } else if !ul_cut && dl_cut {
-                    "alarm_dl"
-                } else {
-                    "alarm"
-                };
-
-                if ul_cut {
-                    let next_up = (((self.cur_up as u64) * 85) / 100) as u32;
-                    let next_up = next_up.max(cfg.min_up);
-                    self.apply_ul_rate(cfg, act, wan_ifs, next_up);
-                    if !self.ul_dirty {
-                        self.last_ul_cut_ns = now_ns;
-                        self.last_cut_ns = now_ns;
-                    }
-                }
-                if dl_cut {
-                    let next_down = (((self.cur_down as u64) * 85) / 100) as u32;
-                    let next_down = next_down.max(cfg.min_down);
-                    self.apply_dl_rate(cfg, act, lan_ifs, next_down);
-                    if !self.dl_dirty {
-                        self.last_dl_cut_ns = now_ns;
-                        self.last_cut_ns = now_ns;
-                    }
-                }
-                self.alarm_score = 0;
-            }
-        } else if rtt_us > 0 && delta_us <= dec_us {
-            let rtt_clean = delta_us <= inc_us;
-
-            if cfg.base_up > 0 {
-                let (cap_up, step_num) = if rtt_clean && ul_load_pct >= 65 {
-                    zone = "safe";
-                    (cfg.max_up, 105u64)
-                } else if (self.cur_up < cfg.base_up
-                    || self.applied_up < cfg.base_up
-                    || self.ul_dirty)
-                    && (rtt_clean || ul_load_pct < 55)
-                {
-                    zone = "safe";
-                    (cfg.base_up, 106u64)
-                } else {
-                    (0, 100)
-                };
-                if cap_up > 0
-                    && (self.cur_up < cap_up || self.applied_up < cap_up || self.ul_dirty)
-                {
-                    let mut next_up = (((self.cur_up as u64) * step_num) / 100) as u32;
-                    if next_up <= self.cur_up {
-                        next_up = self.cur_up.saturating_add(1);
-                    }
-                    if next_up > cap_up {
-                        next_up = cap_up;
-                    }
-                    self.apply_ul_rate(cfg, act, wan_ifs, next_up);
-                }
-            }
-
-            if cfg.base_down > 0 {
-                let (cap_down, step_num) = if rtt_clean && dl_load_pct >= 65 {
-                    zone = "safe";
-                    (cfg.max_down, 105u64)
-                } else if (self.cur_down < cfg.base_down
-                    || self.applied_down < cfg.base_down
-                    || self.dl_dirty)
-                    && (rtt_clean || dl_load_pct < 55)
-                {
-                    zone = "safe";
-                    (cfg.base_down, 106u64)
-                } else {
-                    (0, 100)
-                };
-                if cap_down > 0
-                    && (self.cur_down < cap_down || self.applied_down < cap_down || self.dl_dirty)
-                {
-                    let mut next_down = (((self.cur_down as u64) * step_num) / 100) as u32;
-                    if next_down <= self.cur_down {
-                        next_down = self.cur_down.saturating_add(1);
-                    }
-                    if next_down > cap_down {
-                        next_down = cap_down;
-                    }
-                    self.apply_dl_rate(cfg, act, lan_ifs, next_down);
-                }
-            }
-        }
-
-        (zone, cur_base, delta_us)
+        let sample = [ReflectorSample {
+            refl_idx: cur_idx,
+            rtt_us,
+            ul_owd_us: None,
+            dl_owd_us: None,
+        }];
+        let (zone, _rtt, base_us, delta_us) = self.step_loaded_batch(
+            cfg,
+            act,
+            wan_ifs,
+            lan_ifs,
+            now_ns,
+            load_pct,
+            ul_load_pct,
+            dl_load_pct,
+            ul_qlen,
+            dl_qlen,
+            &sample,
+            has_icmp_sock,
+        );
+        let rep_base = if base_us > 0 {
+            base_us
+        } else if cur_idx < MAX_REFLECTORS {
+            self.refl_base_rtt_us[cur_idx]
+        } else {
+            0
+        };
+        (zone, rep_base, delta_us)
     }
 }
 
@@ -1211,6 +1664,7 @@ pub struct AutorateStateSnapshot {
     pub ach_kbps: u32,
     pub ul_kbps: u32,
     pub dl_kbps: u32,
+    pub ceiling_mem_kbps: u32,
     pub rtt_ms: f64,
     pub base_ms: f64,
     pub delta_ms: f64,
@@ -1221,10 +1675,10 @@ pub struct AutorateStateSnapshot {
     pub seddr: bool,
 }
 
-/// Zero-alloc stack formatting matching exact C `/var/run/sqm-npu-autorate.state` line.
+/// Zero-alloc stack formatting for `/var/run/sqm-npu-autorate.state` (includes `ceiling_mem_kbps`).
 #[allow(clippy::too_many_arguments)]
 pub fn format_state_kv_stack(
-    buf: &mut [u8; 320],
+    buf: &mut [u8],
     zone: &str,
     load_pct: u32,
     ul_load_pct: u32,
@@ -1232,6 +1686,7 @@ pub fn format_state_kv_stack(
     ach_kbps: u32,
     ul_kbps: u32,
     dl_kbps: u32,
+    ceiling_mem_kbps: u32,
     rtt_us: u32,
     base_us: u32,
     delta_us: u32,
@@ -1239,10 +1694,10 @@ pub fn format_state_kv_stack(
     dl_qlen: u32,
     seddr_ok: bool,
 ) -> usize {
-    let mut cur = std::io::Cursor::new(&mut buf[..]);
+    let mut cur = std::io::Cursor::new(buf);
     let _ = writeln!(
         cur,
-        "running=1 state={zone} load_pct={load_pct} ach_kbps={ach_kbps} ul_kbps={ul_kbps} dl_kbps={dl_kbps} rtt_ms={:.1} base_ms={:.1} delta_ms={:.1} ul_load_pct={ul_load_pct} dl_load_pct={dl_load_pct} ul_qlen={ul_qlen} dl_qlen={dl_qlen} seddr={}",
+        "running=1 state={zone} load_pct={load_pct} ach_kbps={ach_kbps} ul_kbps={ul_kbps} dl_kbps={dl_kbps} ceiling_mem_kbps={ceiling_mem_kbps} rtt_ms={:.1} base_ms={:.1} delta_ms={:.1} ul_load_pct={ul_load_pct} dl_load_pct={dl_load_pct} ul_qlen={ul_qlen} dl_qlen={dl_qlen} seddr={}",
         rtt_us as f64 / 1000.0,
         base_us as f64 / 1000.0,
         delta_us as f64 / 1000.0,
@@ -1270,6 +1725,7 @@ pub fn parse_state_kv(line: &str) -> AutorateStateSnapshot {
             "ach_kbps" => st.ach_kbps = v.parse().unwrap_or(0),
             "ul_kbps" => st.ul_kbps = v.parse().unwrap_or(0),
             "dl_kbps" => st.dl_kbps = v.parse().unwrap_or(0),
+            "ceiling_mem_kbps" => st.ceiling_mem_kbps = v.parse().unwrap_or(0),
             "rtt_ms" => st.rtt_ms = v.parse().unwrap_or(0.0),
             "base_ms" => st.base_ms = v.parse().unwrap_or(0.0),
             "delta_ms" => st.delta_ms = v.parse().unwrap_or(0.0),
@@ -1284,7 +1740,7 @@ pub fn parse_state_kv(line: &str) -> AutorateStateSnapshot {
 
 /// Format autorate state as RFC 8259 JSON.
 pub fn format_state_json(st: &AutorateStateSnapshot) -> String {
-    let mut jw = JsonWriter::with_capacity(256);
+    let mut jw = JsonWriter::with_capacity(320);
     jw.begin_obj();
     jw.kv_bool("running", st.running);
     jw.kv_str("state", &st.state);
@@ -1294,6 +1750,7 @@ pub fn format_state_json(st: &AutorateStateSnapshot) -> String {
     jw.kv_u64("ach_kbps", st.ach_kbps as u64);
     jw.kv_u64("ul_kbps", st.ul_kbps as u64);
     jw.kv_u64("dl_kbps", st.dl_kbps as u64);
+    jw.kv_u64("ceiling_mem_kbps", st.ceiling_mem_kbps as u64);
     jw.kv_f64("rtt_ms", st.rtt_ms, 1);
     jw.kv_f64("base_ms", st.base_ms, 1);
     jw.kv_f64("delta_ms", st.delta_ms, 1);
@@ -1375,8 +1832,8 @@ mod tests {
         assert!(ctrl.ul_dirty);
         assert_eq!(ctrl.cur_up, 100_000);
         assert_eq!(ctrl.applied_up, 100_000);
-        // Hardware port Q8 was cut to 85_000 before Q1 failed.
-        assert!(act.writes.contains(&("pon".to_string(), 8, 85_000)));
+        // Hardware port Q8 was cut by -8% to 92_000 before Q1 failed.
+        assert!(act.writes.contains(&("pon".to_string(), 8, 92_000)));
 
         // Next tick is idle with Q1 healthy again; dirty flag forces rewrite of base_up + Q0 + Q1.
         act.fail_queue = None;
@@ -1488,7 +1945,8 @@ mod tests {
             true,
         );
         assert_eq!(z1, "alarm_ul");
-        assert_eq!(ctrl.cur_up, 85_000);
+        assert_eq!(ctrl.cur_up, 92_000);
+        assert_eq!(ctrl.ceiling_mem_up_kbps, 97_000);
         assert_eq!(ctrl.last_ul_cut_ns, 4_000_000_000);
         assert_eq!(ctrl.last_dl_cut_ns, 0);
 
@@ -1510,7 +1968,8 @@ mod tests {
             true,
         );
         assert_eq!(z2, "alarm_dl");
-        assert_eq!(ctrl.cur_down, 340_000);
+        assert_eq!(ctrl.cur_down, 368_000);
+        assert_eq!(ctrl.ceiling_mem_down_kbps, 388_000);
         assert_eq!(ctrl.last_dl_cut_ns, 5_000_000_000);
 
         // 3. Failed write at t=10s marks ul_dirty and must NOT stamp last_ul_cut_ns.

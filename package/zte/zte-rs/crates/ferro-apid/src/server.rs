@@ -42,7 +42,7 @@ use crate::backend::{
 use crate::domains_net::{
     build_clients_list_json, handle_client_action, handle_client_detail, handle_client_woe,
     handle_clients_groups, handle_clients_groups_post, handle_clients_list, handle_clients_policy,
-    handle_overview_connections, handle_traffic_apps_get, handle_traffic_apps_override,
+    handle_overview_connections, handle_traffic_apps_get, handle_traffic_apps_override_with_sysroot,
     handle_traffic_lowlat, handle_traffic_qos_get, handle_traffic_qos_set,
     handle_traffic_routing_set, handle_wan_dial_log, handle_wan_interfaces_get,
     handle_wan_iptv_get, handle_wan_iptv_set, handle_wan_ipv6,
@@ -3014,10 +3014,10 @@ fn dispatch_rest(
             handle_traffic_apps_get(sysroot, &shared.tx_state_dir, &board)
         }
         ("POST", "/api/traffic/apps/override") => {
-            handle_traffic_apps_override(req, &shared.tx_state_dir, &board, false, req_id)
+            handle_traffic_apps_override_with_sysroot(req, sysroot, &shared.tx_state_dir, &board, false, req_id)
         }
         ("DELETE", "/api/traffic/apps/override") => {
-            handle_traffic_apps_override(req, &shared.tx_state_dir, &board, true, req_id)
+            handle_traffic_apps_override_with_sysroot(req, sysroot, &shared.tx_state_dir, &board, true, req_id)
         }
         ("GET", "/api/traffic/lowlat") => handle_traffic_lowlat(sysroot, &board),
         ("GET", "/api/traffic/history") => {
@@ -4755,5 +4755,18 @@ mod tests {
 
         handle.stop();
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sse_topic_specs_all_route_to_their_dedicated_topic_bit() {
+        for spec in SSE_TOPIC_SPECS {
+            assert_ne!(spec.bit, 0, "SSE topic spec '{}' must not use TOPIC_CORE", spec.event);
+            assert_eq!(
+                crate::sse::event_topic_bit(spec.event),
+                spec.bit,
+                "event_topic_bit('{}') drifted from SSE_TOPIC_SPECS bit",
+                spec.event
+            );
+        }
     }
 }

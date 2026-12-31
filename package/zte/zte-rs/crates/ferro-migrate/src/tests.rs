@@ -312,9 +312,20 @@ fn suite1_fresh_g100s_17n3() {
     assert_eq!(wifi.get("radio1", "vht_txop_ps"), None);
     assert_eq!(wifi.get("radio1", "he_mu_edca_ac_be_ecwmin"), None);
     assert_eq!(sys.get("@system[0]", "g100s_wifi_clean_v602"), Some("1"));
-    assert!(wifi
-        .get_list("radio1", "hostapd_options")
-        .contains(&"he_twt_responder=0"));
+    assert_eq!(
+        sys.get("@system[0]", "g100s_wifi_mt7993_hygiene_v651"),
+        Some("1")
+    );
+    for radio in ["radio0", "radio1"] {
+        assert_eq!(wifi.get(radio, "he_twt_responder"), Some("0"));
+        assert!(
+            wifi.get_list(radio, "hostapd_options").is_empty(),
+            "canonical he_twt_responder='0' must not emit duplicate hostapd_options on {radio}"
+        );
+        assert_eq!(wifi.get(radio, "mu_beamformer"), Some("0"));
+        assert_eq!(wifi.get(radio, "he_mu_beamformer"), Some("0"));
+        assert_eq!(wifi.get(radio, "eht_mu_beamformer"), Some("0"));
+    }
     assert!(root.read("/etc/modules.d/mt7996e").contains("zte_mru=1"));
 
     // uhttpd configured & disabled in HTTP mode; rpcd disabled
@@ -1579,6 +1590,13 @@ mtd7: 0d900000 00020000 \"ubi\"
         w.get_list("radio0", "hostapd_options").is_empty(),
         "must not inject mt7996e he_twt_responder=0 onto ath12k"
     );
+    for radio in ["radio0", "radio1"] {
+        assert_eq!(w.get(radio, "he_twt_responder"), None);
+        assert_eq!(w.get(radio, "mu_beamformer"), None);
+        assert_eq!(w.get(radio, "he_mu_beamformer"), None);
+        assert_eq!(w.get(radio, "eht_mu_beamformer"), None);
+    }
+    assert_eq!(sys.get("@system[0]", "g100s_wifi_mt7993_hygiene_v651"), None);
     assert_eq!(w.get("default_radio1", "uapsd"), None);
 
     // distfeeds comments broken upstream target, does NOT create G100-specific g100s-kmods.list
@@ -3374,4 +3392,236 @@ fn reconcile_r2_prevents_dual_odhcp6c_wan6_and_wan_6_idempotently() {
     assert_eq!(net.get("wan3", "ipv6"), Some("0"));
     // Pass 2 must be strictly idempotent
     assert!(!crate::reconcile::reconcile_r2_pon_wan_proto_repair(&env).unwrap());
+}
+
+#[test]
+fn wifi_mt7993_hygiene_v651_strips_duplicate_twt_aligns_mu_bf_and_isolates_ath12k() {
+    use ferro_common::sha256::Sha256;
+
+    let sha256_hex = |data: &[u8]| -> String {
+        let mut h = Sha256::new();
+        h.update(data);
+        h.finalize_hex()
+    };
+    let build_manifest = |entries: &[(&str, &[u8])]| -> String {
+        let mut out = String::new();
+        for (name, bytes) in entries {
+            out.push_str(&sha256_hex(bytes));
+            out.push_str("  ");
+            out.push_str(name);
+            out.push('\n');
+        }
+        out
+    };
+
+    // 1. Upgraded G100S router already at schema 14 + v602/v615/v620 done, still carrying
+    //    legacy `list hostapd_options 'he_twt_responder=0'` and mismatched MU-beamformer ads.
+    let root = TestRoot::new("v651-mt7993-hygiene");
+    root.setup_board("zte,g100s-17n3", MTD_UNIFIED_20, 524_288, 102_400, "6.5.1");
+    root.write(
+        "/etc/config/ferroos",
+        "config migration 'migration'\n\toption schema_version '14'\n\toption last_firmware '6.5.0'\n",
+    );
+    root.write(
+        "/etc/config/system",
+        "config system\n\toption hostname 'FerroOS'\n\toption g100s_wifi_lowlat_v213 '1'\n\toption g100s_wifi_uapsd_v507 '1'\n\toption g100s_wifi_clean_v602 '1'\n\toption g100s_wifi_mlo_sec_v615 '1'\n\toption g100s_wifi_mlo_sae_mixed_v620 '1'\n",
+    );
+    root.mkdir("/sys/class/ieee80211/phy0");
+
+    let live_wireless = "\
+config wifi-device 'radio0'
+\toption type 'mac80211'
+\toption band '2g'
+\toption channel '6'
+\toption htmode 'EHT20'
+\toption country 'CN'
+\toption he_mu_beamformer '1'
+\tlist hostapd_options 'he_twt_responder=0'
+\tlist hostapd_options 'bss_load_update_period=50'
+
+config wifi-device 'radio1'
+\toption type 'mac80211'
+\toption band '5g'
+\toption channel '36'
+\toption htmode 'EHT160'
+\toption country 'CN'
+\toption background_radar '0'
+\tlist hostapd_options 'he_twt_responder=0'
+
+config wifi-iface 'zte_wifi7_mlo'
+\toption zte_owner 'zte-wifi7-v2'
+\toption ifname 'zte-mld0'
+\tlist device 'radio0'
+\tlist device 'radio1'
+\toption mode 'ap'
+\toption network 'lan'
+\toption mlo '1'
+\toption ssid 'Ferro7'
+\toption encryption 'sae-mixed'
+\toption key 'StrongPass99'
+\toption ieee80211w '1'
+";
+    root.write("/etc/config/wireless", live_wireless);
+
+    let orig_backup = "\
+config wifi-device 'radio0'
+\toption type 'mac80211'
+\toption band '2g'
+\toption channel '6'
+\toption htmode 'EHT20'
+\tlist hostapd_options 'he_twt_responder=0'
+
+config wifi-device 'radio1'
+\toption type 'mac80211'
+\toption band '5g'
+\toption channel '36'
+\toption htmode 'EHT160'
+\tlist hostapd_options 'he_twt_responder=0'
+
+config wifi-iface 'default_radio0'
+\toption device 'radio0'
+\toption mode 'ap'
+\toption ssid 'Ferro7'
+
+config wifi-iface 'default_radio1'
+\toption device 'radio1'
+\toption mode 'ap'
+\toption ssid 'Ferro7'
+";
+    let aps_backup = "\
+config wifi-iface 'default_radio0'
+\toption device 'radio0'
+\toption mode 'ap'
+\toption ssid 'Ferro7'
+
+config wifi-iface 'default_radio1'
+\toption device 'radio1'
+\toption mode 'ap'
+\toption ssid 'Ferro7'
+";
+    let owner_show = "\
+snapshot.zte_wifi7_mlo=wifi-iface
+snapshot.zte_wifi7_mlo.zte_owner='zte-wifi7-v2'
+snapshot.zte_wifi7_mlo.ifname='zte-mld0'
+snapshot.zte_wifi7_mlo.device='radio0' 'radio1'
+snapshot.zte_wifi7_mlo.mode='ap'
+snapshot.zte_wifi7_mlo.network='lan'
+snapshot.zte_wifi7_mlo.mlo='1'
+snapshot.zte_wifi7_mlo.ssid='Ferro7'
+snapshot.zte_wifi7_mlo.encryption='sae-mixed'
+snapshot.zte_wifi7_mlo.key='StrongPass99'
+snapshot.zte_wifi7_mlo.ieee80211w='1'
+";
+    let enabled_before = format!("{}\n", sha256_hex(live_wireless.as_bytes()));
+    let owner_before = format!("{}\n", sha256_hex(owner_show.as_bytes()));
+    let manifest_before = build_manifest(&[
+        ("original", orig_backup.as_bytes()),
+        ("aps", aps_backup.as_bytes()),
+        ("enabled", enabled_before.as_bytes()),
+        ("owner", owner_before.as_bytes()),
+    ]);
+    root.write("/etc/config/.zte-wifi7-original/original", orig_backup);
+    root.write("/etc/config/.zte-wifi7-original/aps", aps_backup);
+    root.write("/etc/config/.zte-wifi7-original/enabled", &enabled_before);
+    root.write("/etc/config/.zte-wifi7-original/owner", &owner_before);
+    root.write("/etc/config/.zte-wifi7-original/manifest", &manifest_before);
+
+    // Pass 1: migrates to canonical he_twt_responder='0', strips duplicate hostapd_options,
+    // aligns MU-beamformer='0', and keeps .zte-wifi7-original manifest cryptographically valid.
+    run_phase(root.path(), Phase::Main).unwrap();
+    let w = root.uci("wireless");
+    assert_eq!(w.get("radio0", "he_twt_responder"), Some("0"));
+    assert_eq!(
+        w.get_list("radio0", "hostapd_options"),
+        vec!["bss_load_update_period=50"]
+    );
+    assert_eq!(w.get("radio1", "he_twt_responder"), Some("0"));
+    assert!(w.get_list("radio1", "hostapd_options").is_empty());
+    assert_eq!(w.get("radio1", "hostapd_options"), None);
+    for radio in ["radio0", "radio1"] {
+        assert_eq!(w.get(radio, "mu_beamformer"), Some("0"));
+        assert_eq!(w.get(radio, "he_mu_beamformer"), Some("0"));
+        assert_eq!(w.get(radio, "eht_mu_beamformer"), Some("0"));
+    }
+    let live_raw = root.read("/etc/config/wireless");
+    assert!(!live_raw.contains("he_twt_responder=0"), "{live_raw}");
+    assert_eq!(
+        root.uci("system")
+            .get("@system[0]", "g100s_wifi_mt7993_hygiene_v651"),
+        Some("1")
+    );
+
+    // Verify MLO backup snapshot is healed and manifest remains 100% intact.
+    let orig_after = fs::read(root.join("/etc/config/.zte-wifi7-original/original")).unwrap();
+    let aps_after = fs::read(root.join("/etc/config/.zte-wifi7-original/aps")).unwrap();
+    let enabled_after = fs::read(root.join("/etc/config/.zte-wifi7-original/enabled")).unwrap();
+    let owner_after = fs::read(root.join("/etc/config/.zte-wifi7-original/owner")).unwrap();
+    let manifest_after = root.read("/etc/config/.zte-wifi7-original/manifest");
+    let orig_str = String::from_utf8_lossy(&orig_after);
+    assert!(!orig_str.contains("he_twt_responder=0"), "{orig_str}");
+    assert!(orig_str.contains("option he_twt_responder '0'"), "{orig_str}");
+    assert!(orig_str.contains("option mu_beamformer '0'"), "{orig_str}");
+    assert!(orig_str.contains("option he_mu_beamformer '0'"), "{orig_str}");
+    assert!(orig_str.contains("option eht_mu_beamformer '0'"), "{orig_str}");
+    assert_eq!(
+        String::from_utf8_lossy(&enabled_after).trim(),
+        sha256_hex(live_raw.as_bytes())
+    );
+    assert_eq!(
+        manifest_after,
+        build_manifest(&[
+            ("original", &orig_after),
+            ("aps", &aps_after),
+            ("enabled", &enabled_after),
+            ("owner", &owner_after),
+        ])
+    );
+
+    // Pass 2: strictly idempotent (byte-for-byte unchanged)
+    run_phase(root.path(), Phase::Main).unwrap();
+    assert_eq!(root.read("/etc/config/wireless"), live_raw);
+
+    // Pass 3: strict one-shot — future explicit user opt-in is never overwritten!
+    let mut w_optin = root.uci("wireless");
+    w_optin.set("radio1", "he_twt_responder", "1");
+    w_optin.set("radio1", "he_mu_beamformer", "1");
+    w_optin.save_if_dirty().unwrap();
+    run_phase(root.path(), Phase::Main).unwrap();
+    let w_after = root.uci("wireless");
+    assert_eq!(w_after.get("radio1", "he_twt_responder"), Some("1"));
+    assert_eq!(w_after.get("radio1", "he_mu_beamformer"), Some("1"));
+
+    // 2. ath12k (G7715V5) upgrade isolation: NEVER touches wireless or stamps mt7993 sentinel!
+    let ath = TestRoot::new("v651-ath12k-isolation");
+    ath.setup_board("zte,g7715v5", MTD_UNIFIED_20, 449_536, 98_304, "6.5.1");
+    ath.write(
+        "/etc/config/ferroos",
+        "config migration 'migration'\n\toption schema_version '14'\n\toption last_firmware '6.5.0'\n",
+    );
+    ath.write(
+        "/etc/config/system",
+        "config system\n\toption hostname 'FerroOS'\n\toption g100s_wifi_mlo_sec_v615 '1'\n\toption g100s_wifi_mlo_sae_mixed_v620 '1'\n",
+    );
+    ath.mkdir("/sys/class/ieee80211/phy0");
+    let ath_wireless = "\
+config wifi-device 'radio0'
+\toption type 'mac80211'
+\toption band '2g'
+\toption channel '6'
+\toption htmode 'EHT20'
+
+config wifi-device 'radio1'
+\toption type 'mac80211'
+\toption band '5g'
+\toption channel '36'
+\toption htmode 'EHT160'
+";
+    ath.write("/etc/config/wireless", ath_wireless);
+    run_phase(ath.path(), Phase::Main).unwrap();
+    assert_eq!(ath.read("/etc/config/wireless"), ath_wireless);
+    assert_eq!(
+        ath.uci("system")
+            .get("@system[0]", "g100s_wifi_mt7993_hygiene_v651"),
+        None
+    );
 }

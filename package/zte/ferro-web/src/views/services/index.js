@@ -274,17 +274,21 @@ async function renderTools(c, rel, vs) {
 // Main View Export
 // ============================================================================
 export async function renderView(c, sub) {
+  if (sub === 'socat' || sub === 'upnp') {
+    c?.store?.navigate?.(sub === 'socat' ? 'security/nat?tab=ipv6' : 'security/nat?tab=upnp');
+    return el('div', 'empty-box', sub === 'socat' ? '正在前往 IPv6 端口转发…' : '正在前往 UPnP 自动映射…');
+  }
   let act = sub, acc = 'portal';
   if (sub === 'access-pppoe' || sub === 'pppoe') { act = 'access'; acc = 'pppoe'; }
   else if (sub === 'portal') act = 'access';
   else if (sub === 'lan' || sub === 'routes' || sub === 'devices') act = 'dhcp';
-  else if (sub === 'upnp' || sub === 'apps' || sub === 'socat') act = 'ddns';
+  else if (sub === 'apps') act = 'ddns';
   else if (sub === 'terminal' || sub === 'speedtest') act = 'tools';
   if (!SUBS.has(act)) act = 'dhcp';
 
   const defVs = {
     dhcpTab: 'leases', dTab: 'leases', dQ: '', nFam: 'all', rFam: 'ipv4',
-    aTab: acc, ddTab: sub === 'socat' ? 'socat' : 'ddns', gateTab: 'proxy', sTab: 'local', tTab: 'diag',
+    aTab: acc, gateTab: 'proxy', sTab: 'local', tTab: 'diag',
   };
   const vs = c?.viewState ? (c.viewState.svc ||= defVs) : defVs;
   const routeKey = `${sub}|${String(c?.store?.getState?.()?.route?.hash || loc().hash || '')}`;
@@ -295,9 +299,6 @@ export async function renderView(c, sub) {
       vs.dhcpTab = ['leases', 'lan', 'routes'].includes(qTab) ? qTab : (sub === 'lan' || sub === 'devices') ? 'lan' : sub === 'routes' ? 'routes' : 'leases';
     } else if (act === 'tools') {
       vs.tTab = ['diag', 'speed', 'terminal'].includes(qTab) ? qTab : sub === 'speedtest' ? 'speed' : sub === 'terminal' ? 'terminal' : 'diag';
-    } else if (act === 'ddns') {
-      if (sub === 'socat' || qTab === 'socat') vs.ddTab = 'socat';
-      else if (sub === 'upnp' || qTab === 'ddns') vs.ddTab = 'ddns';
     } else if (act === 'access') {
       if (sub === 'access-pppoe' || sub === 'pppoe' || qTab === 'pppoe') vs.aTab = 'pppoe';
       else if (sub === 'portal' || qTab === 'portal') vs.aTab = 'portal';

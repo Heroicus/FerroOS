@@ -15,6 +15,7 @@ STUBS = r"""
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <string.h>
 #include <errno.h>
 typedef uint8_t u8;
 typedef uint16_t u16;
@@ -64,9 +65,9 @@ struct mt7996_vif {
 struct mt7996_sta_link { struct { int sta, sta_disabled, tx_info; u8 hw_key_idx, hw_key_idx2, phy_idx; u16 idx; unsigned long flags; } wcid;
     bool woe_ptk_ready,woe_mld_secure,woe_retry,sta_rec_active,connected; u8 woe_vport; struct { int flow[2]; } twt; };
 struct mt7996_sta { struct mt7996_sta_link deflink; bool woe_rekey_allowed; struct {bool valid;} neg_ttlm;
-    bool woe_recheck,woe_authorized,woe_mlo_pending,woe_rearm_tried;
+    bool woe_recheck,woe_authorized,woe_mlo_pending,woe_rearm_tried,woe_t2lm_suspended;
     u8 woe_mlo_rearms,woe_setup_id,deflink_id,fw_mld_link_id,woe_auth_bss,woe_auth_bssid[6];
-    u16 woe_setup_wcid,peer_mld_links,fw_mld_idx;
+    u16 woe_setup_wcid,peer_mld_links,fw_mld_idx,woe_t2lm_disabled_links;
     int woe_reassess,woe_route_status,conn_state;unsigned long flags,woe_recheck_after,wcid_flags;
     unsigned woe_link_gen; struct mt7996_vif *vif; };
 struct mt7996_vif_link { struct { int cipher; } mt76; struct mt7996_sta_link msta_link; };
@@ -81,6 +82,7 @@ static struct ieee80211_sta sta = { &station, false, BIT(1) };
 static struct ieee80211_key_conf key;
 static int mcu_error, withdrawn, publishes;
 static bool uploaded, allow, refuse_delete, link_up;
+static u8 mock_setup_bss, mock_setup_bssid[6];
 #define mt7996_hw_dev(hw) (&device)
 #define mt76_hw(device) (&hw)
 #define mt76_zte_woe_active(m) ((m)->active)
@@ -119,8 +121,16 @@ static bool uploaded, allow, refuse_delete, link_up;
 #define mt7996_mac_sta_rec_teardown(...) ((void)0)
 #define mt7996_mac_sta_link_connect(d,c,s,l,m) add_sta(m,CONN_STATE_CONNECT)
 #define link_sta_dereference_protected(v,i) ((struct ieee80211_link_sta *)NULL)
-#define is_valid_ether_addr(a) (false)
-#define ether_addr_copy(...) ((void)0)
+static bool is_valid_ether_addr(const u8 *a) {
+    return (a[0] & 1) == 0 && (a[0] | a[1] | a[2] | a[3] | a[4] | a[5]) != 0;
+}
+static void ether_addr_copy(u8 *dst, const u8 *src) {
+    memcpy(dst, src, 6);
+}
+static void eth_zero_addr(u8 *addr) {
+    memset(addr, 0, 6);
+}
+#define mt7996_t2lm_active_disabled_links(...) (0)
 #define mt7996_mac_sta_links(d,v,s) ((s)->valid_links)
 #define mt7996_mac_sta_peer_mld(...) (0)
 #define mt7996_mac_sta_links_ps_leave(...) ((void)0)
@@ -151,7 +161,13 @@ static void mt7996_zte_woe_sta_update(struct mt7996_dev *d, struct ieee80211_vif
         withdrawn++;
         if (!refuse_delete) station.deflink.woe_vport = 0;
     } else if (allow && station.deflink.woe_ptk_ready) {
-        assert(!s->mlo && v->mld && !station.deflink.woe_vport);
+        assert(!s->mlo && !station.deflink.woe_vport);
+        if (v->mld && is_valid_ether_addr(mock_setup_bssid) &&
+            station.deflink.wcid.phy_idx < ARRAY_SIZE(mvif.woe_setup_bssid)) {
+            mvif.woe_setup_bss[station.deflink.wcid.phy_idx] = mock_setup_bss;
+            ether_addr_copy(mvif.woe_setup_bssid[station.deflink.wcid.phy_idx],
+                            mock_setup_bssid);
+        }
         station.deflink.woe_vport = 16;
         publishes++;
     }
@@ -187,12 +203,20 @@ static int command(enum set_key_cmd cmd) {
     if (!result) uploaded = cmd == SET_KEY;
     return result;
 }
-static void reset(bool opt_in) {
+static void reset_base(bool opt_in, bool mld) {
     device = (struct mt7996_dev){.mt76.active=true, .recovery.hw_init_done=true};
+    mvif = (struct mt7996_vif){0};
+    vif.mld = mld;
+    memset(vif.addr, 0, sizeof(vif.addr));
+    mock_setup_bss = 0;
+    memset(mock_setup_bssid, 0, sizeof(mock_setup_bssid));
     station = (struct mt7996_sta){.vif=&mvif, .deflink.wcid.sta=1};
     key = (struct ieee80211_key_conf){0,-1,IEEE80211_KEY_FLAG_PAIRWISE,WLAN_CIPHER_SUITE_CCMP};
     link_up=true; uploaded=false; allow=opt_in; refuse_delete=false;
     sta.mlo=false; mcu_error=withdrawn=publishes=0;
+}
+static void reset(bool opt_in) {
+    reset_base(opt_in, true);
     assert(!step(IEEE80211_STA_AUTH, IEEE80211_STA_ASSOC));
     assert(!command(SET_KEY));
     assert(!device.woe_rekey_work.pending && !publishes);
@@ -264,6 +288,125 @@ int main(void) {
         drain();
         assert(publishes==1 && !station.deflink.woe_vport);
     }
+
+    /* Bug 3: in-place non-MLO SAE re-association where STA_AUTHORIZED
+     * transitions BEFORE SET_KEY(PTK0):
+     * DISABLE_KEY -> AUTHORIZED->ASSOC -> ASSOC->AUTH -> AUTH->ASSOC ->
+     * ASSOC->AUTHORIZED (before SET_KEY) -> SET_KEY(PTK0) -> drain().
+     */
+    {
+        static const u8 bssid_5g[6] = {0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0x55};
+        static const u8 bssid_2g[6] = {0x02, 0x11, 0x22, 0x33, 0x44, 0x24};
+        static const u8 legacy_addr[6] = {0x02, 0x99, 0x88, 0x77, 0x66, 0x11};
+
+        /* 1. Full in-place re-association sequence on MLD AP (cross-band 2G -> 5G):
+         *    pre-seed stale 2G auth BSSID so AUTHORIZE must clear it via eth_zero_addr
+         *    and mt7996_woe_rekey_iter must record the new 5G setup BSS/BSSID.
+         */
+        reset(true);
+        station.woe_auth_bss = 2;
+        ether_addr_copy(station.woe_auth_bssid, bssid_2g);
+        station.deflink.wcid.phy_idx = 1;
+        station.woe_rearm_tried = true;
+        mock_setup_bss = 5;
+        ether_addr_copy(mock_setup_bssid, bssid_5g);
+        assert(!command(DISABLE_KEY));
+        assert(!station.deflink.woe_vport && !station.deflink.woe_ptk_ready);
+        assert(!step(IEEE80211_STA_AUTHORIZED, IEEE80211_STA_ASSOC));
+        assert(!station.woe_rekey_allowed);
+        assert(!step(IEEE80211_STA_ASSOC, IEEE80211_STA_AUTH));
+        assert(!station.deflink.wcid.sta && station.deflink.wcid.sta_disabled);
+        assert(!step(IEEE80211_STA_AUTH, IEEE80211_STA_ASSOC));
+        assert(station.deflink.wcid.sta && !station.deflink.wcid.sta_disabled);
+        assert(!step(IEEE80211_STA_ASSOC, IEEE80211_STA_AUTHORIZED));
+        assert(publishes == 1 && !station.deflink.woe_vport);
+        assert(!station.deflink.woe_ptk_ready && !station.woe_rearm_tried);
+        assert(!is_valid_ether_addr(station.woe_auth_bssid));
+        assert(station.woe_rekey_allowed && station.woe_link_gen == mvif.woe_link_gen);
+        assert(!command(SET_KEY));
+        assert(station.deflink.woe_ptk_ready && !station.deflink.wcid.hw_key_idx);
+        assert(device.woe_rekey_work.pending && station.woe_rekey_allowed);
+        drain();
+        assert(publishes == 2 && station.deflink.woe_vport == 16);
+        assert(station.woe_rekey_allowed);
+        assert(station.woe_auth_bss == 5);
+        assert(memcmp(station.woe_auth_bssid, bssid_5g, 6) == 0);
+        /* Subsequent PTK0 rekey must keep working and preserve auth_bssid. */
+        mock_setup_bss = 9;
+        ether_addr_copy(mock_setup_bssid, bssid_2g);
+        replace();
+        drain();
+        assert(publishes == 3 && station.deflink.woe_vport == 16);
+        assert(station.woe_rekey_allowed);
+        assert(station.woe_auth_bss == 5);
+        assert(memcmp(station.woe_auth_bssid, bssid_5g, 6) == 0);
+
+        /* 2. Fresh MLD non-MLO assoc with AUTHORIZE before SET_KEY(PTK0),
+         *    and DISABLE_KEY between AUTHORIZE and SET_KEY.
+         */
+        reset_base(true, true);
+        station.deflink.wcid.phy_idx = 1;
+        mock_setup_bss = 4;
+        ether_addr_copy(mock_setup_bssid, bssid_5g);
+        assert(!step(IEEE80211_STA_AUTH, IEEE80211_STA_ASSOC));
+        assert(!step(IEEE80211_STA_ASSOC, IEEE80211_STA_AUTHORIZED));
+        assert(!publishes && station.woe_rekey_allowed);
+        assert(!command(DISABLE_KEY));
+        assert(station.woe_rekey_allowed);
+        assert(!command(SET_KEY));
+        assert(device.woe_rekey_work.pending);
+        drain();
+        assert(publishes == 1 && station.deflink.woe_vport == 16);
+        assert(station.woe_auth_bss == 4);
+        assert(memcmp(station.woe_auth_bssid, bssid_5g, 6) == 0);
+
+        /* 3. Non-MLD AP fallback populates woe_auth_bss / woe_auth_bssid from vif. */
+        reset_base(true, false);
+        mvif.deflink.mt76.idx = 7;
+        ether_addr_copy(vif.addr, legacy_addr);
+        assert(!step(IEEE80211_STA_AUTH, IEEE80211_STA_ASSOC));
+        assert(!step(IEEE80211_STA_ASSOC, IEEE80211_STA_AUTHORIZED));
+        assert(!command(SET_KEY));
+        drain();
+        assert(publishes == 1 && station.deflink.woe_vport == 16);
+        assert(station.woe_auth_bss == 7);
+        assert(memcmp(station.woe_auth_bssid, legacy_addr, 6) == 0);
+
+        /* 4. Non-opt-in STA with AUTHORIZE before SET_KEY is rejected once and disarmed. */
+        reset_base(false, true);
+        assert(!step(IEEE80211_STA_AUTH, IEEE80211_STA_ASSOC));
+        assert(!step(IEEE80211_STA_ASSOC, IEEE80211_STA_AUTHORIZED));
+        assert(!command(SET_KEY));
+        assert(device.woe_rekey_work.pending);
+        drain();
+        assert(!publishes && !station.deflink.woe_vport && !station.woe_rekey_allowed);
+        allow = true;
+        replace();
+        drain();
+        assert(!publishes && !device.woe_rekey_work.pending);
+
+        /* 5. Aborted re-assoc (AUTHORIZED->ASSOC before SET_KEY) disarms readmit. */
+        reset_base(true, true);
+        assert(!step(IEEE80211_STA_AUTH, IEEE80211_STA_ASSOC));
+        assert(!step(IEEE80211_STA_ASSOC, IEEE80211_STA_AUTHORIZED));
+        assert(station.woe_rekey_allowed);
+        assert(!step(IEEE80211_STA_AUTHORIZED, IEEE80211_STA_ASSOC));
+        assert(!station.woe_rekey_allowed);
+        assert(!command(SET_KEY));
+        assert(!device.woe_rekey_work.pending);
+        drain();
+        assert(!publishes && !station.deflink.woe_vport);
+
+        /* 6. Link generation change before drain blocks stale deferred readmit. */
+        reset_base(true, true);
+        assert(!step(IEEE80211_STA_AUTH, IEEE80211_STA_ASSOC));
+        assert(!step(IEEE80211_STA_ASSOC, IEEE80211_STA_AUTHORIZED));
+        assert(!command(SET_KEY));
+        assert(device.woe_rekey_work.pending);
+        mvif.woe_link_gen++;
+        drain();
+        assert(!publishes && !station.deflink.woe_vport && !station.woe_rekey_allowed);
+    }
     return 0;
 }
 """
@@ -276,6 +419,14 @@ class ReassociationTests(unittest.TestCase):
         self.assertIn("wiphy_work_cancel(hw->wiphy, &dev->woe_rekey_work)", patch)
         self.assertIn("ieee80211_iter_keys(mt76_hw(dev), NULL, mt7996_woe_rekey_iter", patch)
         self.assertIn("mvif->woe_link_gen++", patch)
+
+    def test_non_mlo_reassoc_readmit_patch(self):
+        patch = next(PATCHES.glob("289-*")).read_text()
+        self.assertIn("!msta->deflink.woe_vport &&", patch)
+        self.assertIn("!msta->deflink.woe_ptk_ready", patch)
+        self.assertIn("eth_zero_addr(msta->woe_auth_bssid);", patch)
+        self.assertIn("!is_valid_ether_addr(msta->woe_auth_bssid)", patch)
+        self.assertIn("msta->woe_rekey_allowed = true;", patch)
 
     def test_reassoc_and_ptk0(self):
         src = (trees()[2] / "mt7996/main.c").read_text()

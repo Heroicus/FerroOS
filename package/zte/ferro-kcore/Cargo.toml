@@ -1,0 +1,26 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/ferro-kcore-abi",
+    "crates/ferro-wifi-kcore",
+    "crates/ferro-npu-kcore",
+    "crates/ferro-sec-kcore",
+    "crates/ferro-pon-kcore",
+    "crates/ferro-fttr-kcore",
+]
+
+[workspace.package]
+version = "1.0.0"
+edition = "2021"
+license = "GPL-2.0-only"
+
+[workspace.dependencies]
+ferro-kcore-abi = { path = "crates/ferro-kcore-abi" }
+
+[profile.release]
+opt-level = 2
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+debug = 0
+overflow-checks = false

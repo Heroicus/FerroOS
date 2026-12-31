@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 // FerroOS 6.5.0 Liquid Glass 10-Domain Shell Mount Orchestrator
 
-import { h, clearEl as clear } from '../lib/ui-kit.js';
+import { h, clearEl as clear, isUserBusyIn } from '../lib/ui-kit.js';
 import { isTxPending } from '../lib/api.js';
 import { renderDomainRoute, syncUrlTab } from '../lib/router.js';
 import { ROUTE_TOPIC_MAP, DELTA_PRIME_MAP, topicsForRoute, extractBoardIdentity } from './route-topics.js';
@@ -174,7 +174,9 @@ export function mountAppShell({ rootEl, store, api, sse = null, onLoginSuccess, 
     if (viewEnterTimer) { clearTimeout(viewEnterTimer); viewEnterTimer = null; }
     for (const ch of viewHost.children || []) ch?._cleanup?.();
     clear(viewHost);
-    viewHost.appendChild(h('div', { class: 'empty-box' }, '正在加载…'));
+    const loadingEl = h('div', { class: 'empty-box' }, '正在加载…');
+    loadingEl._loading = true;
+    viewHost.appendChild(loadingEl);
     const node = await renderDomainRoute(buildCtx(), st.route.domain, st.route.subRoute);
     if (seq !== renderSeq || shellDestroyed) {
       node?._cleanup?.();
@@ -262,6 +264,10 @@ export function mountAppShell({ rootEl, store, api, sse = null, onLoginSuccess, 
       const topicName = eventName.slice(0, -6);
       const activeTopics = typeof sse.getTopics === 'function' ? sse.getTopics() : topicsForRoute(store.getState().route);
       if (!Array.isArray(activeTopics) || !activeTopics.includes(topicName)) return;
+      const activeNode = viewHost?.firstChild;
+      if (!activeNode || activeNode._loading === true || activeNode._handlesSse === true) return;
+      const st = store.getState();
+      if (st.livePaused || authPrompts.isLogoutOpen() || viewDirty || Boolean(activeNode._sseBusy?.()) || isUserBusyIn(viewHost, buildCtx())) return;
       api?.primeCache?.(url, payload, 6000);
       silentSync.silentRefreshActiveView();
     });

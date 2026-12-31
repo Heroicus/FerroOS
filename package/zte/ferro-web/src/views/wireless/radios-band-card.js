@@ -1,12 +1,13 @@
 // SPDX-License-Identifier: GPL-2.0-only
 // FerroOS 6.5.0 Wi-Fi 7 Radios — Per-Band 5G / 2.4G Config Card (Synced With Global Country Code)
 
-import { h, renderPasswordToggle, renderAlert, renderBadge, renderCard } from '../../lib/ui-kit.js';
+import { h, renderPasswordToggle, renderAlert, renderBadge, renderCard, renderField } from '../../lib/ui-kit.js';
 import { maxTxpowerDbm } from './wifi-smart.js';
 import {
-  COUNTRY_OPTIONS, ENC_OPTIONS, ENC_SHORT, HTMODE_2G, HTMODE_5G,
-  buildSel, ch2gOpts, ch5gOpts, checkWirelessSave, dot, fix2gCh, fix5gCh,
-  fld, fmtLive, pwdWrap, row, secRef, setOpts, unknownChannel, utf8Len,
+  COUNTRY_OPTIONS, ENC_OPTIONS, ENC_SHORT,
+  bandwidthHtmodeOpts, buildSel, ch2gOpts, ch5gOpts, checkWirelessSave, composeHtmode, dot,
+  fix2gCh, fix5gCh, fld, fmtLive, parseWorkModeAndWidth, pwdWrap, row, secRef, setOpts,
+  unknownChannel, utf8Len, widthOf, workModeLabel, workModeOpts,
 } from './radios-helpers.js';
 import { buildTxPower } from './radios-txpower.js';
 import { buildFlatSpectrumCard } from './radios-spectrum.js';
@@ -20,6 +21,7 @@ export function renderBandCard(ctx, {
   radio5g,
   radio2g,
   wifi7Supported,
+  mloActive = false,
   isReplay,
   ssidFailed,
   dirty,
@@ -40,19 +42,26 @@ export function renderBandCard(ctx, {
 }) {
   const is5g = bandKey === '5g';
   if (dirty.has(bandKey)) return bandGrid.children[is5g ? 0 : 1];
-  const ht2Opts = wifi7Supported ? HTMODE_2G : HTMODE_2G.filter(([v]) => !v.startsWith('EHT'));
-  const ht5Opts = wifi7Supported ? HTMODE_5G : HTMODE_5G.filter(([v]) => !v.startsWith('EHT'));
   const title = is5g ? '5 GHz 独立无线网络' : '2.4 GHz 独立无线网络';
   const initC = radio?.country || radio5g?.country || radio2g?.country || 'CN';
-  const initHt = radio?.htmode || (is5g ? (wifi7Supported ? 'EHT160' : 'HE160') : (wifi7Supported ? 'EHT40' : 'HE40'));
+  const modeOpts = workModeOpts(bandKey, { wifi7Supported: wifi7Supported || mloActive, currentHtmode: radio?.htmode });
+  const parsedInit = parseWorkModeAndWidth(radio?.htmode, bandKey, wifi7Supported || mloActive);
+  const initMode = parsedInit.mode;
+  const initHt = composeHtmode(initMode, parsedInit.width, bandKey);
   const san = is5g ? fix5gCh(radio?.channel, initHt, initC) : fix2gCh(radio?.channel, initC);
   const br = {};
 
-  const bandHintFor = (reason, htVal, adjusted = false) => {
+  const curHtmode = () => {
+    const mSel = br.modeSel || modeSel;
+    const bSel = br.bwSel || bwSel;
+    return composeHtmode(mSel?.value || initMode, widthOf(bSel?.value || initHt), bandKey);
+  };
+
+  const bandHintFor = (reason, htVal, adjusted = false, extraNote = '') => {
     const is40 = !is5g && /40[+-]?$/.test(String(htVal || ''));
     const noscan = is40 ? '2.4G 40 MHz 已开启频宽保持，避免受邻近信号干扰自动降回 20 MHz。' : '';
-    const text = [reason, noscan].filter(Boolean).join(' ');
-    const color = adjusted || reason ? 'var(--warn-text)' : is40 ? 'var(--accent)' : 'var(--ink-3)';
+    const text = [extraNote, reason, noscan].filter(Boolean).join(' ');
+    const color = adjusted || reason || extraNote ? 'var(--warn-text)' : is40 ? 'var(--accent)' : 'var(--ink-3)';
     return { text, color };
   };
   const initHint = bandHintFor(san.reason, initHt, san.adjusted);
@@ -87,18 +96,38 @@ export function renderBandCard(ctx, {
   });
   syncP();
 
-  const syncCh = () => {
+  const syncCh = (extraNote = '') => {
     const cSel = br.chSel || chSel;
-    const hSel = br.htSel || htSel;
     const ctSel = br.ctrySel || ctrySel;
     const hintEl = br.hEl || hEl;
-    const r = is5g ? fix5gCh(cSel.value, hSel.value, ctSel.value) : fix2gCh(cSel.value, ctSel.value);
-    setOpts(cSel, is5g ? ch5gOpts(hSel.value, ctSel.value) : ch2gOpts(ctSel.value), r.value);
+    const ht = curHtmode();
+    const r = is5g ? fix5gCh(cSel.value, ht, ctSel.value) : fix2gCh(cSel.value, ctSel.value);
+    setOpts(cSel, is5g ? ch5gOpts(ht, ctSel.value) : ch2gOpts(ctSel.value), r.value);
     pwr?.syncLimit?.();
     getRepaintSpectrum?.()?.();
-    const hm = bandHintFor(r.reason, hSel.value, r.adjusted);
+    const hm = bandHintFor(r.reason, ht, r.adjusted, extraNote);
     hintEl.textContent = hm.text;
     hintEl.style.color = hm.color;
+  };
+
+  const onModeChange = () => {
+    const mSel = br.modeSel || modeSel;
+    const bSel = br.bwSel || bwSel;
+    let nextMode = String(mSel.value || initMode).toUpperCase();
+    if (mloActive && nextMode !== 'EHT') {
+      nextMode = 'EHT';
+      mSel.value = 'EHT';
+      ctx.store?.toast?.('MLO 运行中需保持 802.11be 工作模式', 'warn');
+    }
+    const prevWidth = widthOf(bSel.value);
+    const nextHt = composeHtmode(nextMode, prevWidth, bandKey);
+    const nextWidth = widthOf(nextHt);
+    setOpts(bSel, bandwidthHtmodeOpts(bandKey, nextMode), nextHt, (v) => `${widthOf(v)} MHz`);
+    mSel.title = workModeLabel(nextMode, bandKey);
+    const clampNote = prevWidth !== nextWidth
+      ? `所选工作模式最高支持 ${nextWidth} MHz，信道频宽已自动调整为 ${nextWidth} MHz。`
+      : '';
+    syncCh(clampNote);
   };
 
   const ctrySel = buildSel(COUNTRY_OPTIONS, initC, isReplay || !radio, (v) => `${v} · 自定义地区`, {
@@ -119,16 +148,28 @@ export function renderBandCard(ctx, {
   }
   const chSel = buildSel(is5g ? ch5gOpts(initHt, initC) : ch2gOpts(initC), san.value, isReplay || !radio, unknownChannel, {
     ref: (el) => { br.chSel = el; },
-    onChange: syncCh,
+    onChange: () => syncCh(),
   });
-  const htSel = buildSel(is5g ? ht5Opts : ht2Opts, initHt, isReplay || !radio, (v) => v, {
-    ref: (el) => { br.htSel = el; },
-    onChange: syncCh,
+  const modeSel = buildSel(modeOpts, initMode, isReplay || !radio, (v) => v, {
+    ref: (el) => { br.modeSel = el; },
+    title: workModeLabel(initMode, bandKey),
+    'data-field': 'work_mode',
+    onChange: onModeChange,
+  });
+  if (mloActive) {
+    for (const opt of modeSel.options) {
+      if (opt.value !== 'EHT') opt.disabled = true;
+    }
+  }
+  const bwSel = buildSel(bandwidthHtmodeOpts(bandKey, initMode), initHt, isReplay || !radio, (v) => `${widthOf(v)} MHz`, {
+    ref: (el) => { br.bwSel = el; },
+    'data-field': 'bandwidth',
+    onChange: () => syncCh(),
   });
   const pwr = buildTxPower(radio?.txpower ?? 'auto', isReplay || !radio, {
     band: bandKey,
     liveDbm: radio?.live_txpower_dbm ?? radio?.txpower_dbm ?? null,
-    getMaxDbm: () => maxTxpowerDbm(bandKey, (br.ctrySel || ctrySel)?.value || initC, (br.chSel || chSel)?.value || san.value, (br.htSel || htSel)?.value || initHt),
+    getMaxDbm: () => maxTxpowerDbm(bandKey, (br.ctrySel || ctrySel)?.value || initC, (br.chSel || chSel)?.value || san.value, curHtmode()),
     onChanged: () => changed(bandKey),
     onClamped: (prev, cap) => ctx.store?.toast?.(`${title} 发射功率 ${prev} dBm 超出当前地区/信道上限，已自动限幅为 ${cap} dBm`, 'warn', 4500),
   });
@@ -136,15 +177,15 @@ export function renderBandCard(ctx, {
 
   channels[bandKey] = () => {
     const country = (br.ctrySel || ctrySel).value;
-    return is5g ? ch5gOpts((br.htSel || htSel).value, country) : ch2gOpts(country);
+    return is5g ? ch5gOpts(curHtmode(), country) : ch2gOpts(country);
   };
   chHooks[bandKey] = (ch) => {
     const cSel = br.chSel || chSel;
-    const hSel = br.htSel || htSel;
     const ctSel = br.ctrySel || ctrySel;
     const hintEl = br.hEl || hEl;
-    const r = is5g ? fix5gCh(ch, hSel.value, ctSel.value) : fix2gCh(ch, ctSel.value);
-    setOpts(cSel, is5g ? ch5gOpts(hSel.value, ctSel.value) : ch2gOpts(ctSel.value), r.value);
+    const ht = curHtmode();
+    const r = is5g ? fix5gCh(ch, ht, ctSel.value) : fix2gCh(ch, ctSel.value);
+    setOpts(cSel, is5g ? ch5gOpts(ht, ctSel.value) : ch2gOpts(ctSel.value), r.value);
     pwr?.syncLimit?.();
     changed(bandKey);
     hintEl.textContent = `已采用推荐信道 ${r.value}，点击保存生效。`;
@@ -174,7 +215,10 @@ export function renderBandCard(ctx, {
           if (!open && !pSsid?.has_key && !key) return ctx.store.toast(`${title} 开启加密必须设密码`, 'warn');
           if (!open && key && (utf8Len(key) < 8 || utf8Len(key) > 63)) return ctx.store.toast('密码需在 8–63 字节之间', 'warn');
         }
-        const curHt = (br.htSel || htSel).value;
+        const curHt = curHtmode();
+        if (mloActive && !curHt.startsWith('EHT')) {
+          return ctx.store.toast('MLO 运行中需保持 802.11be 工作模式', 'warn');
+        }
         const curCountry = (br.ctrySel || ctrySel).value || 'CN';
         const curCh = (br.chSel || chSel).value;
         const initRadioEnabled = !radio.disabled;
@@ -261,7 +305,13 @@ export function renderBandCard(ctx, {
           fld('无线名称 (SSID)', ssidIn),
           h('div', { class: 'grid-2' }, fld('安全加密方式', encSel), fld('国家 / 地区码（同步双频）', ctrySel)),
           pwdF,
-          h('div', { class: 'grid-2' }, fld('固定信道', chSel), fld('协议与频宽', htSel)),
+          h(
+            'div',
+            { class: 'grid-2' },
+            renderField('工作模式', modeSel, mloActive ? 'MLO 运行中需保持 802.11be 工作模式' : null),
+            fld('信道频宽', bwSel)
+          ),
+          fld('固定信道', chSel),
           pwr.el,
           hEl,
           h('div', { class: 'spread rf-band-foot' }, h('span', { class: 'hint mono' }, fmtLive(radio)), saveB)

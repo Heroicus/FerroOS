@@ -53,13 +53,39 @@ use crate::topology::{
     collect_lan_shaper_ports, collect_wan_phys_ports, is_companion_internal_port,
     resolve_wan_phys_for_ifname,
 };
-use crate::uci::UciDoc;
+use crate::uci::{DlShaperMode, UciDoc};
 
 const AUTORATE_ARGS_PATH: &str = "/var/run/sqm-npu-autorate.args";
 const MAC_GUARD_FLAG_PATH: &str = "/var/run/sqm-npu-mac-guard.enable";
 const MAC_GUARD_STATE_PATH: &str = "/var/run/sqm-npu-mac-pol.state";
 pub(crate) const EFFECTIVE_POLICY_PATH: &str = "/var/run/sqm-npu-effective.uci";
 const DNSMASQ_SET_PATH: &str = "/tmp/dnsmasq.d/sqm-npu-sets.conf";
+pub const DL_SHAPER_MODE_SYSFS_PATHS: [&str; 2] = [
+    "/sys/module/npu/parameters/dl_shaper_mode",
+    "/sys/module/npu/parameters/sqm_dl_shaper_mode",
+];
+
+/// Write `dl_shaper_mode` to the NPU kernel module sysfs knob cleanly.
+/// Gracefully returns `Ok(false)` on `ENOENT` when an older kernel lacks the knob,
+/// and falls back to numeric mode (`0|1|2`) if the kernel parameter rejects strings with `EINVAL`.
+pub fn write_dl_shaper_mode_sysfs(io: &dyn CtlIo, mode: DlShaperMode) -> Result<bool, i32> {
+    for rel in DL_SHAPER_MODE_SYSFS_PATHS {
+        let path = io.resolve_path(rel);
+        match fs::write(&path, format!("{}\n", mode.as_str())) {
+            Ok(()) => return Ok(true),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) if e.raw_os_error() == Some(EINVAL) => {
+                match fs::write(&path, format!("{}\n", mode.as_kernel_u32())) {
+                    Ok(()) => return Ok(true),
+                    Err(e2) if e2.kind() == std::io::ErrorKind::NotFound => continue,
+                    Err(e2) => return Err(e2.raw_os_error().unwrap_or(EIO)),
+                }
+            }
+            Err(e) => return Err(e.raw_os_error().unwrap_or(EIO)),
+        }
+    }
+    Ok(false)
+}
 
 fn read_qos_status(io: &dyn CtlIo) -> Result<Box<zte_npu_qos_status>, i32> {
     let mut qst = box_zeroed::<zte_npu_qos_status>();
@@ -1246,9 +1272,10 @@ fn apply_enabled_policy_once(
 
     let params = compute_apply_params(wan);
     let strict_mask = resolve_strict_mask_uci(Some(wan), params.is_smart);
-    let mut dl_use_plcr = wan.get("dl_pipe_mode", "plcr") != "ssch";
-    let ecn_ce_mark = wan.get_bool("ecn_ce_mark", true);
-    let ecn_cir_pct = wan.get_u32("ecn_cir_pct", 96).clamp(50, 100);
+    let dl_shaper_mode = params.dl_shaper_mode;
+    let mut dl_use_plcr = params.dl_use_plcr;
+    let ecn_ce_mark = dl_shaper_mode.effective_ecn_ce_mark(wan.resolve_ecn_ce_mark());
+    let ecn_cir_pct = wan.resolve_ecn_cir_pct();
     let (weights, weights_ok) = parse_weights_str(wan.get_opt("wan_weights"));
     let lan_ports = collect_lan_shaper_ports(io, &wan_phys, &wreq);
     if !weights_ok {
@@ -1764,7 +1791,15 @@ fn apply_enabled_policy_once(
                 ));
                 err = 1;
             } else {
-                // 5b. Configure WAN-DL L4S PLCR 4095 pipe (or legacy LAN SSCH fallback) after SQM_ENABLED
+                // 5b. Sync optional kernel `dl_shaper_mode` sysfs knob (ignoring ENOENT on older kernels)
+                //     and configure WAN-DL L4S PLCR 4095 pipe (or egress TM / LAN SSCH) after SQM_ENABLED.
+                if let Err(rc) = write_dl_shaper_mode_sysfs(io, dl_shaper_mode) {
+                    io.write_stderr(&format!(
+                        "sqm-npu-ctl: write dl_shaper_mode '{}' warning: {}\n",
+                        dl_shaper_mode.as_str(),
+                        errno_desc(rc)
+                    ));
+                }
                 let mut dl_cir_kbps = 0u32;
                 if dl_use_plcr && params.download > 0 {
                     let cir_k = calc_dl_pipe_cir_kbps(params.download, ecn_ce_mark, ecn_cir_pct);

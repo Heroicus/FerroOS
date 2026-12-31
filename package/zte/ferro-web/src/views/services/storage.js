@@ -2,7 +2,7 @@
 // FerroOS 6.5.0 Services Domain: USB Disks (Honest Usage Bar), Hoisted SMB Bar, Remote CIFS & File Transfer
 
 import {
-  fmtBytes, fmtTimestamp, h, patchChildren, renderField as fi, renderSelect as so,
+  copyText, fmtBytes, fmtTimestamp, h, patchChildren, renderField as fi, renderSelect as so,
   renderModalActions as mf, renderSwitchRow as sw, renderAlert as al,
   renderBadge as bg, renderStatTile as tile,
 } from '../../lib/ui-kit.js';

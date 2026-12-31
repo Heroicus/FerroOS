@@ -38,6 +38,16 @@
 .npu-switch .apple-switch { flex: none; }
 .npu-switch:has(:checked) { background: var(--ok-soft); border-color: var(--ok-line); }
 .npu-switch:has(:checked) .npu-mode { color: var(--ring-mint, var(--ok)); }
+.npu-sec-udp {
+  margin-top: 14px;
+  padding-top: 12px;
+  border-top: 1px solid var(--line);
+  font-variant-numeric: tabular-nums;
+}
+.npu-sec-udp[hidden] { display: none; }
+.npu-sec-udp .metric-cell, .qos-dl-telemetry .metric-cell { padding: 9px 11px; gap: 3px; }
+.qos-dl-telemetry { font-variant-numeric: tabular-nums; }
+.qos-dl-telemetry[hidden], .qos-dl-telemetry-host[hidden] { display: none; }
 
 /* 8-Queue NPU Spectrum Analyzer */
 .npu-spec-grid {

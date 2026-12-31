@@ -157,13 +157,40 @@ export function renderEmptyState(title, desc = '', action = null, { icon = 'info
   );
 }
 
-export function renderAlert(tone, title, body) {
-  return h(
+export function renderAlert(tone, title, body, opts = null) {
+  const el = h(
     'div',
     { class: `alert alert-${tone}` },
     h('strong', { class: 'alert-title' }, title),
     body ? h('div', { class: 'alert-body' }, body) : null
   );
+  const autoMs = Number(opts?.autoDismissMs || 0);
+  if (Number.isFinite(autoMs) && autoMs > 0) {
+    let fadeTimer = null;
+    let rmTimer = null;
+    const cancel = () => {
+      if (fadeTimer) { clearTimeout(fadeTimer); fadeTimer = null; }
+      if (rmTimer) { clearTimeout(rmTimer); rmTimer = null; }
+    };
+    const fadeLead = autoMs > 400 ? 240 : 0;
+    const finish = () => {
+      cancel();
+      if (el.parentNode?.removeChild) el.parentNode.removeChild(el);
+      else el.remove?.();
+      opts?.onDismiss?.();
+    };
+    if (fadeLead > 0) {
+      fadeTimer = setTimeout(() => {
+        fadeTimer = null;
+        el.className = `${el.className || ''} is-leaving`.trim();
+        rmTimer = setTimeout(finish, fadeLead);
+      }, autoMs - fadeLead);
+    } else {
+      rmTimer = setTimeout(finish, autoMs);
+    }
+    el._cancelAutoDismiss = cancel;
+  }
+  return el;
 }
 
 export function renderDataTable(columns, rows, emptyText = '暂无记录', opts = {}) {

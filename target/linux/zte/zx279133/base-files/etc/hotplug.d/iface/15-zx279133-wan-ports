@@ -9,7 +9,13 @@ case "${ACTION:-}" in
 ifup|ifdown)
 	;;
 ifupdate)
-	[ "${IFUPDATE_ADDRESSES:-0}" = "1" ] || [ "${IFUPDATE_LINK:-0}" = "1" ] || exit 0
+	case "${INTERFACE:-}:${DEVICE:-}" in
+	wan:*|wan[0-9]*:*|wan_*:*|pppoe-*:*|*:pppoe-*)
+		;;
+	*)
+		[ "${IFUPDATE_ADDRESSES:-0}" = "1" ] || [ "${IFUPDATE_LINK:-0}" = "1" ] || [ "${IFUPDATE_PREFIXES:-0}" = "1" ] || [ "${IFUPDATE_ROUTES:-0}" = "1" ] || exit 0
+		;;
+	esac
 	;;
 *)
 	exit 0

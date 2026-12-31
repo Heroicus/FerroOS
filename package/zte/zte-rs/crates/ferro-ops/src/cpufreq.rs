@@ -16,6 +16,9 @@ use ferro_common::uci::UciPackage;
 use crate::resolve_root;
 
 pub const MAX_SAFE_FREQ_KHZ: u64 = 1_200_000;
+pub const SCHEDUTIL_UP_RATE_LIMIT_US: u32 = 2_000;
+pub const SCHEDUTIL_DOWN_RATE_LIMIT_US: u32 = 50_000;
+pub const SCHEDUTIL_RATE_LIMIT_US: u32 = 25_000;
 
 /// DTS `zx279133-zte-g100-thermal.dtsi` cooling state ceilings for `cpufreq-cpu0` (`max_state == 5`).
 pub fn thermal_state_ceiling_khz(state: u32) -> Option<u64> {
@@ -206,6 +209,26 @@ fn verify_freq_readback(
     ))
 }
 
+fn apply_schedutil_rate_limits(sysfs: &dyn CpufreqSysfs, su_dir: &Path) {
+    let up_path = su_dir.join("up_rate_limit_us");
+    let down_path = su_dir.join("down_rate_limit_us");
+    let has_up = up_path.exists();
+    let has_down = down_path.exists();
+    if has_up || has_down {
+        if has_up {
+            let _ = sysfs.write_line(&up_path, &SCHEDUTIL_UP_RATE_LIMIT_US.to_string());
+        }
+        if has_down {
+            let _ = sysfs.write_line(&down_path, &SCHEDUTIL_DOWN_RATE_LIMIT_US.to_string());
+        }
+    } else {
+        let rl_path = su_dir.join("rate_limit_us");
+        if rl_path.exists() {
+            let _ = sysfs.write_line(&rl_path, &SCHEDUTIL_RATE_LIMIT_US.to_string());
+        }
+    }
+}
+
 fn apply_policy(
     root: &Path,
     sysfs: &dyn CpufreqSysfs,
@@ -288,13 +311,21 @@ fn apply_policy(
         return Err(format!("effective minfreq {eff_min} > maxfreq {eff_max}"));
     }
 
-    if cfg.governor == "userspace" {
-        if let Some(spd) = cfg.speed {
-            if spd < eff_min || spd > eff_max || !avail_freqs.contains(&spd) {
-                return Err(format!(
-                    "userspace speed {spd} out of range [{eff_min}..={eff_max}] or unavailable"
-                ));
-            }
+    let userspace_speed = if cfg.governor == "userspace" {
+        cfg.speed.or(cfg.maxfreq)
+    } else {
+        None
+    };
+    if let Some(spd) = userspace_speed {
+        if spd > MAX_SAFE_FREQ_KHZ {
+            return Err(format!(
+                "userspace speed {spd} exceeds safe fixed-rail ceiling {MAX_SAFE_FREQ_KHZ} kHz"
+            ));
+        }
+        if spd < eff_min || spd > eff_max || !avail_freqs.contains(&spd) {
+            return Err(format!(
+                "userspace speed {spd} out of range [{eff_min}..={eff_max}] or unavailable"
+            ));
         }
     }
 
@@ -343,12 +374,13 @@ fn apply_policy(
         write_min(minf)?;
     }
 
-    if cfg.governor == "userspace" {
-        if let Some(spd) = cfg.speed {
-            sysfs
-                .write_line(&policy.join("scaling_setspeed"), &spd.to_string())
-                .map_err(|e| format!("failed writing scaling_setspeed: {e}"))?;
-        }
+    if let Some(spd) = userspace_speed {
+        sysfs
+            .write_line(&policy.join("scaling_setspeed"), &spd.to_string())
+            .map_err(|e| format!("failed writing scaling_setspeed: {e}"))?;
+    }
+    if cfg.governor == "schedutil" {
+        apply_schedutil_rate_limits(sysfs, &policy.join("schedutil"));
     }
     Ok(())
 }
@@ -365,6 +397,12 @@ pub fn apply_cpufreq(root: &Path, sysfs: &dyn CpufreqSysfs) -> Result<(), String
     }
     for policy in &policies {
         apply_policy(root, sysfs, policy, &cfg)?;
+    }
+    if cfg.governor == "schedutil" {
+        apply_schedutil_rate_limits(
+            sysfs,
+            &resolve_root(root, "/sys/devices/system/cpu/cpufreq/schedutil"),
+        );
     }
     Ok(())
 }
@@ -608,6 +646,181 @@ mod tests {
         };
         apply_cpufreq(&root, &delayed).expect("bounded 10x5ms retry must absorb system_wq lag");
         assert_eq!(delayed.stale_reads_left.get(), 0);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn schedutil_writes_asymmetric_50ms_down_rate_limit_and_falls_back_to_25ms() {
+        let root = temp_root("schedutil-rl");
+        setup_policy0(&root, 688_128, 1_200_000, "performance", 0);
+        let pol0_su = root.join("sys/devices/system/cpu/cpufreq/policy0/schedutil");
+        let global_su = root.join("sys/devices/system/cpu/cpufreq/schedutil");
+        fs::create_dir_all(&pol0_su).unwrap();
+        fs::create_dir_all(&global_su).unwrap();
+        fs::write(pol0_su.join("up_rate_limit_us"), "500\n").unwrap();
+        fs::write(pol0_su.join("down_rate_limit_us"), "500000\n").unwrap();
+        fs::write(pol0_su.join("rate_limit_us"), "300\n").unwrap();
+        fs::write(global_su.join("up_rate_limit_us"), "500\n").unwrap();
+        fs::write(global_su.join("down_rate_limit_us"), "500000\n").unwrap();
+        fs::write(global_su.join("rate_limit_us"), "300\n").unwrap();
+
+        fs::create_dir_all(root.join("etc/config")).unwrap();
+        // 1. Non-schedutil governor leaves schedutil rate limits untouched
+        fs::write(
+            root.join("etc/config/cpufreq"),
+            "config cpufreq\n\toption governor 'performance'\n\toption minfreq '688128'\n\toption maxfreq '1200000'\n",
+        )
+        .unwrap();
+        apply_cpufreq(&root, &RealCpufreqSysfs).unwrap();
+        assert_eq!(fs::read_to_string(pol0_su.join("down_rate_limit_us")).unwrap().trim(), "500000");
+
+        // 2. Switching to schedutil writes up=2000, down=50000 to policy0/schedutil and global schedutil
+        fs::write(
+            root.join("etc/config/cpufreq"),
+            "config cpufreq\n\toption governor 'schedutil'\n\toption minfreq '500000'\n\toption maxfreq '1200000'\n",
+        )
+        .unwrap();
+        apply_cpufreq(&root, &RealCpufreqSysfs).unwrap();
+        assert_eq!(fs::read_to_string(pol0_su.join("up_rate_limit_us")).unwrap().trim(), "2000");
+        assert_eq!(fs::read_to_string(pol0_su.join("down_rate_limit_us")).unwrap().trim(), "50000");
+        assert_eq!(fs::read_to_string(pol0_su.join("rate_limit_us")).unwrap().trim(), "300");
+        assert_eq!(fs::read_to_string(global_su.join("up_rate_limit_us")).unwrap().trim(), "2000");
+        assert_eq!(fs::read_to_string(global_su.join("down_rate_limit_us")).unwrap().trim(), "50000");
+        assert_eq!(fs::read_to_string(global_su.join("rate_limit_us")).unwrap().trim(), "300");
+
+        // 3. Legacy single-knob layout without up/down falls back to rate_limit_us = 25000
+        let _ = fs::remove_file(pol0_su.join("up_rate_limit_us"));
+        let _ = fs::remove_file(pol0_su.join("down_rate_limit_us"));
+        let _ = fs::remove_file(global_su.join("up_rate_limit_us"));
+        let _ = fs::remove_file(global_su.join("down_rate_limit_us"));
+        apply_cpufreq(&root, &RealCpufreqSysfs).unwrap();
+        assert_eq!(fs::read_to_string(pol0_su.join("rate_limit_us")).unwrap().trim(), "25000");
+        assert_eq!(fs::read_to_string(global_su.join("rate_limit_us")).unwrap().trim(), "25000");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn userspace_orders_min_max_before_setspeed_and_falls_back_to_maxfreq() {
+        use std::cell::RefCell;
+
+        /// Strict Linux kernel cpufreq simulator:
+        /// - rejects `scaling_min_freq > cur_max` or `scaling_max_freq < cur_min` with EINVAL;
+        /// - rejects `scaling_setspeed` unless governor is `userspace` and target in `[cur_min, cur_max]`;
+        /// - records every write in order.
+        struct StrictUserspaceSysfs {
+            writes: RefCell<Vec<(String, String)>>,
+        }
+        impl StrictUserspaceSysfs {
+            fn new() -> Self {
+                Self { writes: RefCell::new(Vec::new()) }
+            }
+            fn take_writes(&self) -> Vec<(String, String)> {
+                std::mem::take(&mut *self.writes.borrow_mut())
+            }
+        }
+        impl CpufreqSysfs for StrictUserspaceSysfs {
+            fn list_policies(&self, root: &Path) -> io::Result<Vec<PathBuf>> {
+                RealCpufreqSysfs.list_policies(root)
+            }
+            fn read_to_string(&self, path: &Path) -> io::Result<String> {
+                RealCpufreqSysfs.read_to_string(path)
+            }
+            fn write_line(&self, path: &Path, val: &str) -> io::Result<()> {
+                let fname = path.file_name().and_then(|s| s.to_str()).unwrap_or("").to_string();
+                let parent = path.parent().unwrap();
+                match fname.as_str() {
+                    "scaling_min_freq" => {
+                        let req: u64 = val.trim().parse().unwrap();
+                        let cur_max: u64 = fs::read_to_string(parent.join("scaling_max_freq"))?.trim().parse().unwrap();
+                        if req > cur_max {
+                            return Err(io::Error::new(io::ErrorKind::InvalidInput, "min > max"));
+                        }
+                    }
+                    "scaling_max_freq" => {
+                        let req: u64 = val.trim().parse().unwrap();
+                        let cur_min: u64 = fs::read_to_string(parent.join("scaling_min_freq"))?.trim().parse().unwrap();
+                        if req < cur_min {
+                            return Err(io::Error::new(io::ErrorKind::InvalidInput, "max < min"));
+                        }
+                    }
+                    "scaling_setspeed" => {
+                        let gov = fs::read_to_string(parent.join("scaling_governor"))?;
+                        if gov.trim() != "userspace" {
+                            return Err(io::Error::new(io::ErrorKind::InvalidInput, "not userspace"));
+                        }
+                        let req: u64 = val.trim().parse().unwrap();
+                        let cur_min: u64 = fs::read_to_string(parent.join("scaling_min_freq"))?.trim().parse().unwrap();
+                        let cur_max: u64 = fs::read_to_string(parent.join("scaling_max_freq"))?.trim().parse().unwrap();
+                        if req < cur_min || req > cur_max {
+                            return Err(io::Error::new(io::ErrorKind::InvalidInput, "setspeed out of [min,max]"));
+                        }
+                    }
+                    _ => {}
+                }
+                self.writes.borrow_mut().push((fname, val.trim().to_string()));
+                RealCpufreqSysfs.write_line(path, val)
+            }
+            fn list_cooling_devices(&self, root: &Path) -> io::Result<Vec<PathBuf>> {
+                RealCpufreqSysfs.list_cooling_devices(root)
+            }
+        }
+
+        let root = temp_root("userspace-order");
+        let sysfs = StrictUserspaceSysfs::new();
+        // Start pinned high at 1200 MHz
+        setup_policy0(&root, 1_200_000, 1_200_000, "performance", 0);
+        fs::create_dir_all(root.join("etc/config")).unwrap();
+
+        // 1. High (1200) -> Low (500) WITHOUT `option speed`: must lower min BEFORE max, then write setspeed = maxfreq (500000)
+        fs::write(
+            root.join("etc/config/cpufreq"),
+            "config cpufreq\n\toption governor 'userspace'\n\toption minfreq '500000'\n\toption maxfreq '500000'\n",
+        )
+        .unwrap();
+        apply_cpufreq(&root, &sysfs).expect("1200 -> 500 userspace transition must succeed");
+        assert_eq!(
+            sysfs.take_writes(),
+            vec![
+                ("scaling_governor".into(), "userspace".into()),
+                ("scaling_min_freq".into(), "500000".into()),
+                ("scaling_max_freq".into(), "500000".into()),
+                ("scaling_setspeed".into(), "500000".into()),
+            ]
+        );
+
+        // 2. Low (500) -> High (1200) WITH `option speed`: must raise max BEFORE min, then write setspeed = 1200000
+        fs::write(
+            root.join("etc/config/cpufreq"),
+            "config cpufreq\n\toption governor 'userspace'\n\toption minfreq '1200000'\n\toption maxfreq '1200000'\n\toption speed '1200000'\n",
+        )
+        .unwrap();
+        apply_cpufreq(&root, &sysfs).expect("500 -> 1200 userspace transition must succeed");
+        assert_eq!(
+            sysfs.take_writes(),
+            vec![
+                ("scaling_governor".into(), "userspace".into()),
+                ("scaling_max_freq".into(), "1200000".into()),
+                ("scaling_min_freq".into(), "1200000".into()),
+                ("scaling_setspeed".into(), "1200000".into()),
+            ]
+        );
+
+        // 3. Reject unsafe userspace speed > 1200000 kHz even if maxfreq is omitted
+        fs::write(
+            root.join("sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq"),
+            "1400000\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("etc/config/cpufreq"),
+            "config cpufreq\n\toption governor 'userspace'\n\toption speed '1400000'\n",
+        )
+        .unwrap();
+        let err = apply_cpufreq(&root, &sysfs).unwrap_err();
+        assert!(err.contains("1200000"), "unexpected error: {err}");
+        assert!(sysfs.take_writes().is_empty());
+
         let _ = fs::remove_dir_all(&root);
     }
 }

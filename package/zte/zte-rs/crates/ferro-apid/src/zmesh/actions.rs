@@ -2295,21 +2295,9 @@ fn execute_fttr_ubus_action(
         w.end_obj();
         return Ok(w.into_string());
     }
-    let (code, stdout, stderr) = crate::live_hw::run_cmd_capture_timeout(
-        "ubus",
-        &["call", "zte.fttr", "action", payload],
-        5000,
-    )?;
-    if code != 0 {
-        let msg = if stderr.trim().is_empty() {
-            stdout.trim()
-        } else {
-            stderr.trim()
-        };
-        return Err(format!(
-            "ubus call zte.fttr action '{cmd}' failed (exit={code}): {msg}"
-        ));
-    }
+    let stdout = crate::backend::call_fttr_rpc("action", Some(payload), 5000).map_err(|e| {
+        format!("zte.fttr action '{cmd}' failed: {}", e.message())
+    })?;
     let trimmed = stdout.trim();
     if extract_json_bool(trimmed, "ok") == Some(false) {
         let err_msg = extract_json_string(trimmed, "error")
@@ -2328,6 +2316,23 @@ fn execute_fttr_ubus_action(
     }
     w.end_obj();
     Ok(w.into_string())
+}
+
+/// Invoke `ferro_wifi_ctl::sync_local_wifi` in-process (zero subprocess fork!).
+pub(super) fn run_local_wifi_sync_in_process(
+    root: Option<&Path>,
+    no_reload: bool,
+) -> Result<ferro_wifi_ctl::sync_local_wifi::SyncSummary, String> {
+    let mut args = Vec::new();
+    if let Some(r) = root {
+        args.push("--root".to_string());
+        args.push(r.to_string_lossy().into_owned());
+    }
+    if no_reload {
+        args.push("--no-reload".to_string());
+    }
+    let opts = ferro_wifi_ctl::sync_local_wifi::SyncOptions::from_env_and_args(&args)?;
+    ferro_wifi_ctl::sync_local_wifi::execute(&opts)
 }
 
 fn ensure_live_zmesh_creds_before_onboard() {
@@ -2734,12 +2739,12 @@ fn dispatch_zmesh_rpc_action(
             pw.end_obj();
             let res = zmesh_rpc_call(sysroot, "zmesh.sync", Some(&pw.into_string()), 6000)?;
             drop(_skip_guard);
-            if live_host
-                && should_sync_local
-                && resolved_live_creds.is_some()
-                && Path::new("/usr/libexec/zmesh/sync-local-wifi").exists()
-            {
-                spawn_detached("/usr/libexec/zmesh/sync-local-wifi", &[]);
+            if live_host && should_sync_local && resolved_live_creds.is_some() {
+                let _ = std::thread::Builder::new()
+                    .name("ferro-sync-wifi".to_string())
+                    .spawn(|| {
+                        let _ = run_local_wifi_sync_in_process(None, false);
+                    });
             }
             Ok(res)
         }

@@ -94,11 +94,21 @@ class FttrClientIsolateTests(unittest.TestCase):
         self.assertEqual([name[:3] for name in self.checked],
                          ['744', '745', '746', '748', '749', '750', '751', '757', '758', '759', '761',
                           '765', '766', '767', '772', '773', '774', '775', '777', '779', '781', '785',
-                          '786'])
+                          '786', '991', '992', '993'])
         self.assertIn(PATCH_744.name, self.checked)
         self.assertIn(PATCH_757.name, self.checked)
         self.assertIn('775-net-zx279133-oem-woe-alignment.patch', self.checked)
-        self.assertIn('gnode[0] = wifi_mtu << 16;', self.np_c)
+        self.assertIn('ferro_npu_wltbl_global_encode(', self.np_c)
+        subprocess.run(
+            [
+                'cargo', 'test', '--manifest-path',
+                str(ROOT / 'package/zte/ferro-kcore/Cargo.toml'),
+                '-p', 'ferro-npu-kcore', '--offline', '--locked',
+                '--target-dir', '/tmp/ferro-kcore-target', '--',
+                'codecs::wltbl::tests::global_sdt64_mtu_1600_and_2048',
+            ],
+            cwd=ROOT, check=True,
+        )
         for patch_file in (PATCHES / name for name in self.checked):
             for i, line in enumerate(patch_file.read_text().splitlines(), 1):
                 if line.startswith('+') and not line.startswith('+++'):

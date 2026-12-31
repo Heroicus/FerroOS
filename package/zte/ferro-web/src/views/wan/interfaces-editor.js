@@ -175,7 +175,7 @@ export function openEditModal(ctx, iface, data, devices, onReload) {
           ctx.store.openModal(
             '管理地址已变更',
             h('div', { class: 'stack', style: { gap: '12px' } },
-              renderAlert('info', `管理地址已变更为 ${d.ipaddr}`, `网络重载后请访问新地址，并在顶部横幅确认保留（${rem} 秒超时自动回滚）。`),
+              renderAlert('info', `管理地址已变更为 ${d.ipaddr}`, `网络重载后请访问新地址，并在居中确认弹窗点击确认保留（${rem} 秒超时自动回退）。`),
               h('div', { class: 'mono', style: { fontWeight: '600', wordBreak: 'break-all' } }, nextUrl)),
             h('div', { class: 'row' },
               renderButton('关闭', '', () => ctx.store.closeModal()),

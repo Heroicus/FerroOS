@@ -25,6 +25,10 @@ ferro-ipsec = { path = "../ferro-ipsec" }
 ferro-npu-proxy = { path = "../ferro-npu-proxy" }
 ferro-gate = { path = "../ferro-gate" }
 ferro-ops = { path = "../ferro-ops" }
+ferro-wifi-ctl = { path = "../ferro-wifi-ctl" }
+ferro-roam = { path = "../ferro-roam" }
+ferro-mesh = { path = "../ferro-mesh" }
+ferro-fttr = { path = "../ferro-fttr" }
 zte-ota = { path = "../zte-ota" }
 zwrt-olt = { path = "../zwrt-olt" }
 

@@ -62,7 +62,6 @@ jobs:
             package/zte/zte-core/files/etc/hotplug.d/iface/99-zte-ota-check \
             package/zte/zte-core/files/etc/hotplug.d/dhcp/25-ferro-dhcp-fp \
             package/zte/zte-core/files/etc/init.d/zte-ota-confirm \
-            package/zte/ferro-ipsec-gw/files/ipsec-gw-ctl \
             package/zte/ferro-ipsec-gw/files/ipsec-gw-update \
             package/zte/ferro-ipsec-gw/files/ferro-ipsec.init \
             package/zte/ferro-ipsec-gw/files/98-ipsec-gw.hotplug \
@@ -112,7 +111,9 @@ jobs:
           set -euo pipefail
           python3 -B tools/g100s-17n3/verify-dual-images.py --check-source-key
           tools/g100s-17n3/g100p-17n6-migrate.sh --check
-          rustup target add aarch64-unknown-linux-musl
+          rustup target add aarch64-unknown-linux-musl aarch64-unknown-none-softfloat
+          cargo check --manifest-path package/zte/ferro-kcore/Cargo.toml --workspace --offline --locked --target-dir /tmp/ferro-kcore-target
+          cargo test --manifest-path package/zte/ferro-kcore/Cargo.toml --workspace --offline --locked --target-dir /tmp/ferro-kcore-target
           cd package/zte/zte-rs
           cargo check --workspace --offline --locked --all-features
           cargo test --workspace --offline --locked
@@ -142,7 +143,7 @@ jobs:
                         TARGET_ROOTFS_INITRAMFS TARGET_ROOTFS_INITRAMFS_SEPARATE \
                         TARGET_INITRAMFS_COMPRESSION_XZ PACKAGE_kmod-zte-zx279201 \
                         PACKAGE_kmod-npu-tun PACKAGE_kmod-mt7996e PACKAGE_wpad-openssl PACKAGE_usteer \
-                        PACKAGE_zte-miniolt PACKAGE_luci-app-zte-roam \
+                        PACKAGE_zte-roam-runtime PACKAGE_zte-pon-core \
                         TARGET_DEVICE_zte_zx279133_DEVICE_zte_g100s-17n3 \
                         TARGET_DEVICE_zte_zx279133_DEVICE_zte_g100p-17n6; do
             grep -Fxq "CONFIG_$option=y" .config || { echo "::error::Missing CONFIG_$option"; exit 1; }
@@ -158,7 +159,7 @@ jobs:
       - name: Check G100 radio lifecycle, defaults, configuration and LuCI
         run: |
           set -euo pipefail
-          export MT76_ARCHIVE="$PWD/dl/mt76-2026.03.19~39c960c3.tar.zst"
+          export MT76_ARCHIVE="$PWD/dl/mt76-2026.12.17~8ff5a5a1.tar.zst"
           for suite in ota release pon ui fault-injection dataplane ksmbd ferroos; do
             python3 -B -m unittest discover -s "tests/$suite" -v
           done

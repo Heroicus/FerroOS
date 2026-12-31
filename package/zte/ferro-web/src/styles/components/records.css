@@ -84,7 +84,8 @@ td.ta-right > .btn + .btn { margin-left: 6px; }
 [data-theme="dark"] .tx-timer-pill { color: var(--accent-on); }
 
 /* Alerts & Optical Code/Console Wells (Light Glacier / Dark Sapphire, Never Dead-Black) */
-.alert { padding: 11px 14px; border-radius: var(--r-md); border: 1px solid var(--el-1-border); background: var(--el-1-row); font-size: var(--t-caption); }
+.alert { padding: 11px 14px; border-radius: var(--r-md); border: 1px solid var(--el-1-border); background: var(--el-1-row); font-size: var(--t-caption); transition: opacity 0.24s ease, transform 0.24s ease; }
+.alert.is-leaving { opacity: 0; transform: translateY(-4px); pointer-events: none; }
 .alert-title { display: block; font-weight: var(--fw-semi); margin-bottom: 2px; }
 .alert-body { color: var(--ink-2); overflow-wrap: anywhere; }
 .alert-info { background: var(--accent-soft); border-color: var(--accent-line); color: var(--accent); }

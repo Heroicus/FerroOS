@@ -6,7 +6,7 @@ Covers:
 - Patch 287 (`287-mt7996-apex-txbf-stat-ofdma-and-t2lm-woe-safe.patch`) hygiene,
   strict `-F 0` zero-fuzz/zero-offset replay of ALL `woe/patches/*.patch`
   (including 286 and 287) against pinned `openwrt/mt76@8ff5a5a1`, hard red-line
-  isolation, and PKG_RELEASE=55 release-gate alignment.
+  isolation, and PKG_RELEASE=56 release-gate alignment.
 - ASan+UBSan C11 behavioral tests of:
   * `eht160_mcs12_backoff_qdb` clamping (`-8..+8`, default `0` no-op, EHT996x2
     row 6 MCS12/13 only, regulatory upper power bound cap, recovery.restart
@@ -175,18 +175,28 @@ class ApexWave4W4W5W2BW3BTests(unittest.TestCase):
         ):
             self.assertNotIn(forbidden, text, f"Patch 287 must never touch red line '{forbidden}'")
 
-        # Confirm zte_woe.c preserves unbound highpri PS workqueue intact
+        # Confirm zte_woe.c uses normal-priority WQ_MEM_RECLAIM PS workqueue (no WQ_HIGHPRI starvation)
         woe_src = ZTE_WOE_C.read_text(encoding="utf-8")
         self.assertIn("mt7996-woe-ps", woe_src)
-        self.assertIn("WQ_HIGHPRI | WQ_UNBOUND", woe_src)
+        self.assertIn("WQ_MEM_RECLAIM", woe_src)
+        self.assertNotIn("WQ_HIGHPRI", woe_src)
 
-        # PKG_RELEASE bumped 54 -> 55 across Makefile, verify-dual-images.py, and test_dual.py
-        self.assertIn("PKG_RELEASE:=$(if $(CONFIG_TARGET_zte_zx279133),55,4)", MT76_MK.read_text(encoding="utf-8"))
-        self.assertIn('("kmod-mt7996e", 55)', VERIFY_DUAL.read_text(encoding="utf-8"))
-        self.assertIn(
-            '("kmod-mt7996e", "7.3.10.2026.12.17~8ff5a5a1-r55")',
+        # PKG_RELEASE >= 56 across Makefile, verify-dual-images.py, and test_dual.py
+        mk_rel = re.search(
+            r"PKG_RELEASE:=\$\(if \$\(CONFIG_TARGET_zte_zx279133\),(\d+),4\)",
+            MT76_MK.read_text(encoding="utf-8"),
+        )
+        self.assertIsNotNone(mk_rel)
+        self.assertGreaterEqual(int(mk_rel.group(1)), 56)
+        vd_rel = re.search(r'\("kmod-mt7996e",\s*(\d+)\)', VERIFY_DUAL.read_text(encoding="utf-8"))
+        self.assertIsNotNone(vd_rel)
+        self.assertGreaterEqual(int(vd_rel.group(1)), 56)
+        td_rel = re.search(
+            r'\("kmod-mt7996e",\s*"7\.3\.10\.2026\.12\.17~8ff5a5a1-r(\d+)"\)',
             TEST_DUAL.read_text(encoding="utf-8"),
         )
+        self.assertIsNotNone(td_rel)
+        self.assertGreaterEqual(int(td_rel.group(1)), 56)
 
         for marker in (
             "mt7996_txbf_stat_read",
@@ -344,6 +354,7 @@ typedef uint64_t u64;
 
 #define S8_MAX 127
 #define BIT(i) (1U << (i))
+#define ARRAY_SIZE(x) ((int)(sizeof(x) / sizeof((x)[0])))
 #define READ_ONCE(x) (x)
 #define WRITE_ONCE(x, v) ((x) = (v))
 #define time_after(a, b) ((long)((b) - (a)) < 0)
@@ -392,12 +403,15 @@ struct mt7996_vif {
     u32 woe_beacon_gen;
     u16 attlm_stop_links;
     u16 attlm_hold_links;
+    u8 woe_setup_bssid[2][6];
+    u8 woe_setup_bss[2];
+    struct { struct { u8 idx; } mt76; } deflink;
 };
-struct ieee80211_vif { int type; struct mt7996_vif drv_priv[1]; };
+struct ieee80211_vif { int type; bool mld; u8 addr[6]; struct mt7996_vif drv_priv[1]; };
 struct ieee80211_sta { void *drv_priv; bool mlo; u16 valid_links; };
 struct ieee80211_key_conf { u8 keyidx; int link_id; u32 flags; };
 struct ieee80211_neg_ttlm { u16 downlink[IEEE80211_TTLM_NUM_TIDS]; u16 uplink[IEEE80211_TTLM_NUM_TIDS]; bool valid; };
-struct mt76_wcid { u16 idx; u8 hw_key_idx; };
+struct mt76_wcid { u16 idx; u8 hw_key_idx; u8 phy_idx; };
 struct mt7996_sta_link {
     struct mt76_wcid wcid;
     u8 woe_vport;
@@ -412,6 +426,8 @@ struct mt7996_sta {
     u16 woe_setup_wcid;
     u32 woe_link_gen;
     u8 woe_mlo_rearms;
+    u8 woe_auth_bss;
+    u8 woe_auth_bssid[6];
     bool woe_rekey_allowed;
     bool woe_mlo_pending;
     bool woe_authorized;
@@ -462,6 +478,11 @@ static bool mt76_zte_woe_active(struct mt76_dev *d) { return d->woe_active; }
 static bool mt7996_zte_woe_mlo_target(struct ieee80211_sta *sta) { return sta && sta->mlo; }
 static struct ieee80211_hw *mt76_hw(struct mt7996_dev *d) { return d->mt76.hw; }
 static struct mt7996_dev *mt7996_hw_dev(struct ieee80211_hw *hw) { return hw->dev; }
+static bool ieee80211_vif_is_mld(const struct ieee80211_vif *vif) { return vif->mld; }
+static bool is_valid_ether_addr(const u8 *a) {
+    return (a[0] & 1) == 0 && (a[0] | a[1] | a[2] | a[3] | a[4] | a[5]) != 0;
+}
+static void ether_addr_copy(u8 *dst, const u8 *src) { memcpy(dst, src, 6); }
 
 #define mt7996_for_each_phy(dev, phy) \
     for (int _pi = 0; _pi < 2 && ((phy) = (dev)->phys[_pi], 1); _pi++) if (phy)

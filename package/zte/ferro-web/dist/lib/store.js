@@ -1,4 +1,4 @@
-import{isTxPending}from'./api.js?v=b7a6afec';function readPref(key,fallback){try{if(typeof localStorage!=='undefined'){const v=localStorage.getItem(key);if(v)return v}}catch(_){}
+import{isTxPending}from'./api.js?v=c04ae6d4';function readPref(key,fallback){try{if(typeof localStorage!=='undefined'){const v=localStorage.getItem(key);if(v)return v}}catch(_){}
 return fallback}
 function writePref(key,val){try{if(typeof localStorage!=='undefined')localStorage.setItem(key,val);}catch(_){}}
 const ROOT_ATTR_KEYS=['theme','density','viewMode','modal','drawer','cmdkOpen','mobileNavOpen'];const THEME_COLORS={dark:'#09090B',light:'#FAFAFA'};function isDesktopViewport(){return typeof window!=='undefined'&&typeof window.innerWidth==='number'&&window.innerWidth>1120}
@@ -15,8 +15,12 @@ function setNetworkAlerts(alerts){const list=Array.isArray(alerts)?alerts.filter
 function getState(){return state}
 function subscribe(fn){listeners.add(fn);return()=>listeners.delete(fn);}
 const confirmationPending=()=>isTxPending(state.txStatus);function onConfirmationChange(fn){let previous=confirmationPending();return subscribe((_,keys)=>{if(!keys.includes('txStatus'))return;const pending=confirmationPending();if(pending===previous)return;previous=pending;fn(pending);});}
-function toast(message,tone='info',ttlMs=3600){const id=++toastSeq;const next=[...state.toasts.slice(-4),{id,tone,message:String(message||'')}];setState({toasts:next});if(ttlMs>0){setTimeout(()=>{setState((cur)=>({toasts:cur.toasts.filter((t)=>t.id!==id)}));},ttlMs);}
-return id}
+const toastTimers=new Map();function clearToastTimer(id){const entry=toastTimers.get(id);if(!entry)return;if(entry.fade)clearTimeout(entry.fade);if(entry.remove)clearTimeout(entry.remove);toastTimers.delete(id);}
+function dismissToast(id){clearToastTimer(id);if(!state.toasts.some((t)=>t.id===id))return;setState((cur)=>({toasts:cur.toasts.filter((t)=>t.id!==id)}));}
+function toast(message,tone='info',ttlMs=3600){const id=++toastSeq;const rawTtl=Number(ttlMs);const effectiveTtl=Number.isFinite(rawTtl)&&rawTtl>0?Math.min(rawTtl,4500):3800;const kept=state.toasts.slice(-4);for(const dropped of state.toasts.slice(0,Math.max(0,state.toasts.length-4))){clearToastTimer(dropped.id);}
+const next=[...kept,{id,tone,message:String(message||''),leaving:false}];setState({toasts:next});const fadeLeadMs=effectiveTtl>400?240:0;const entry={fade:null,remove:null};if(fadeLeadMs>0){entry.fade=setTimeout(()=>{if(!state.toasts.some((t)=>t.id===id)){clearToastTimer(id);return}
+setState((cur)=>({toasts:cur.toasts.map((t)=>(t.id===id?{...t,leaving:true}:t))}));entry.remove=setTimeout(()=>{toastTimers.delete(id);setState((cur)=>({toasts:cur.toasts.filter((t)=>t.id!==id)}));},fadeLeadMs);},effectiveTtl-fadeLeadMs);}else{entry.remove=setTimeout(()=>{toastTimers.delete(id);setState((cur)=>({toasts:cur.toasts.filter((t)=>t.id!==id)}));},effectiveTtl);}
+toastTimers.set(id,entry);return id}
 function openDrawer(title,content,opts={}){if(state.drawer.open&&typeof state.drawer.onClose==='function'){try{state.drawer.onClose();}catch(_){}}
 setState({drawer:{open:true,title:String(title||''),subtitle:String(opts.subtitle||''),wide:Boolean(opts.wide),variant:opts.variant==='modal'?'modal':'drawer',content,onClose:typeof opts.onClose==='function'?opts.onClose:null}});}
 function closeDrawer(){if(typeof state.drawer.onClose==='function'){try{state.drawer.onClose();}catch(_){}}
@@ -38,4 +42,4 @@ async function refreshOverview(){if(typeof hooks.refreshOverview==='function'){r
 return null}
 async function refreshTxStatus(){if(typeof hooks.refreshTxStatus==='function'){return hooks.refreshTxStatus();}
 return null}
-return{getState,setState,subscribe,confirmationPending,onConfirmationChange,toast,setNetworkAlerts,openDrawer,closeDrawer,openModal,closeModal,enterReplay,exitReplay,setTheme,setDensity,toggleSidebar,setMobileNav,setCmdkOpen,bindHooks,navigate,refreshOverview,refreshTxStatus}}
+return{getState,setState,subscribe,confirmationPending,onConfirmationChange,toast,dismissToast,setNetworkAlerts,openDrawer,closeDrawer,openModal,closeModal,enterReplay,exitReplay,setTheme,setDensity,toggleSidebar,setMobileNav,setCmdkOpen,bindHooks,navigate,refreshOverview,refreshTxStatus}}

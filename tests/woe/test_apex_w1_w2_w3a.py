@@ -132,10 +132,11 @@ class ApexWave1W1W2W3ATests(unittest.TestCase):
         ):
             self.assertNotIn(forbidden, text, f"Patch 286 must never touch red line '{forbidden}'")
 
-        # Confirm zte_woe.c preserves unbound highpri PS workqueue intact
+        # Confirm zte_woe.c uses normal-priority WQ_MEM_RECLAIM PS workqueue (no WQ_HIGHPRI starvation)
         woe_src = ZTE_WOE_C.read_text(encoding="utf-8")
         self.assertIn("mt7996-woe-ps", woe_src)
-        self.assertIn("WQ_HIGHPRI | WQ_UNBOUND", woe_src)
+        self.assertIn("WQ_MEM_RECLAIM", woe_src)
+        self.assertNotIn("WQ_HIGHPRI", woe_src)
 
         # PKG_RELEASE >= 54 (bumped to 55 in Wave-4)
         mk = MT76_MK.read_text(encoding="utf-8")

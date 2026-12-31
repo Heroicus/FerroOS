@@ -3,7 +3,7 @@ include $(TOPDIR)/rules.mk
 
 PKG_NAME:=ferro-ipsec-gw
 PKG_VERSION:=1.0.0
-PKG_RELEASE:=9
+PKG_RELEASE:=10
 PKG_LICENSE:=GPL-2.0-only
 
 include $(INCLUDE_DIR)/package.mk
@@ -27,8 +27,6 @@ endef
 
 define Package/ferro-ipsec-gw/conffiles
 /etc/config/ipsec_gw
-/etc/ipsec-gw/ipsec_gw.nft
-/etc/ipsec-gw/fw-hook.sh
 endef
 
 define Build/Prepare
@@ -41,7 +39,7 @@ endef
 define Package/ferro-ipsec-gw/install
 	$(INSTALL_DIR) $(1)/usr/sbin $(1)/etc/config $(1)/etc/init.d $(1)/etc/hotplug.d/iface
 	$(INSTALL_DIR) $(1)/etc/ipsec-gw $(1)/etc/ipsec-gw/dnsmasq.d $(1)/lib/upgrade/keep.d $(1)/usr/share/ferro-ipsec-gw
-	$(INSTALL_BIN) ./files/ipsec-gw-ctl $(1)/usr/sbin/ipsec-gw-ctl
+	$(LN) zte-core $(1)/usr/sbin/ipsec-gw-ctl
 	$(INSTALL_BIN) ./files/ipsec-gw-update $(1)/usr/sbin/ipsec-gw-update
 	$(INSTALL_BIN) ./files/ferro-ipsec.init $(1)/etc/init.d/ferro-ipsec
 	$(INSTALL_BIN) ./files/98-ipsec-gw.hotplug $(1)/etc/hotplug.d/iface/98-ipsec-gw

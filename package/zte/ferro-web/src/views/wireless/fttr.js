@@ -74,21 +74,35 @@ export async function renderFttrTab(ctx, opts = {}) {
   const selectedOnuIds = new Set();
   let lastBatchResult = null;
   let readbackBanner = null;
+  let readbackDismissTimer = null;
   let loadSeq = 0;
   let disposed = false;
 
+  const clearReadbackTimer = () => {
+    if (readbackDismissTimer) { clearTimeout(readbackDismissTimer); readbackDismissTimer = null; }
+  };
+
   const paintReadback = () => {
+    clearReadbackTimer();
     if (!readbackBanner) {
       patchChildren(readbackHost, []);
       return;
     }
     const rb = readbackBanner;
     const rightEl = h('div', { class: 'row', style: { gap: '6px' } },
-      rb.status !== 'fresh' ? mkBtn('立即刷新核验', 'btn-sm', false, () => { readbackBanner = null; paintReadback(); loadAndRender(); }) : null,
+      rb.status !== 'fresh' ? mkBtn('立即核验', 'btn-sm', false, () => { readbackBanner = null; paintReadback(); loadAndRender(); }) : null,
       mkBtn('关闭', 'btn-sm btn-ghost', false, () => { readbackBanner = null; paintReadback(); }));
     patchChildren(readbackHost, [
       alrt(rb.tone || 'info', h('div', { class: 'spread', style: { gap: '8px', flexWrap: 'wrap' } }, h('span', null, rb.label || '激光状态核验'), rightEl), rb.detail || null),
     ]);
+    if (rb.status === 'fresh') {
+      readbackDismissTimer = setTimeout(() => {
+        readbackDismissTimer = null;
+        if (disposed || readbackBanner !== rb) return;
+        readbackBanner = null;
+        paintReadback();
+      }, 4200);
+    }
   };
 
   createAutoRefresh({
@@ -105,6 +119,7 @@ export async function renderFttrTab(ctx, opts = {}) {
   const prevClean = wrap._cleanup;
   wrap._cleanup = () => {
     disposed = true;
+    clearReadbackTimer();
     ++loadSeq;
     if (typeof prevClean === 'function') prevClean();
   };
@@ -160,8 +175,8 @@ export async function renderFttrTab(ctx, opts = {}) {
             await ctx.api.post(FTTR_LASER_API, { action: 'resolve_conflict', confirm: true }, { timeoutMs: 60000 }),
             '解决光口占用冲突失败'
           );
-          if (res?.resolved === false) ctx.store.toast(res?.message || '仍有其他实例占用光口锁，请稍后重试', 'warn', 5000);
-          else ctx.store.toast('已清理冲突锁并恢复唯一 FTTR 主控服务', 'ok');
+          if (res?.resolved === false) ctx.store.toast(res?.message || '下行光口仍被其他服务占用，请稍后重试', 'warn', 5000);
+          else ctx.store.toast('已清理冲突并恢复 FTTR 光网主控', 'ok');
           await loadAndRender();
         } catch (err) {
           ctx.store.toast(`解决冲突失败：${err?.message || err}`, 'danger');
@@ -170,7 +185,7 @@ export async function renderFttrTab(ctx, opts = {}) {
         }
       });
       hostNodes.push(alrt('danger', '检测到下行光口服务占用冲突', h('div', { class: 'spread', style: { flexWrap: 'wrap', gap: '10px', marginTop: '6px' } },
-        h('div', { style: { flex: '1 1 240px', minWidth: 0 } }, `${conflictStacks.length ? `当前存在多个光口控制实例（${conflictStacks.join(' / ')}）。` : ''}点击右侧按钮将自动停止冗余实例并恢复唯一 FTTR 主控。`),
+        h('div', { style: { flex: '1 1 240px', minWidth: 0 } }, `${conflictStacks.length ? `检测到光口控制冲突（${conflictStacks.join(' / ')}）。` : '检测到下行光口被其他服务占用。'}点击右侧按钮将自动清理冲突并恢复 FTTR 光网主控。`),
         resolveBtn)));
     }
 

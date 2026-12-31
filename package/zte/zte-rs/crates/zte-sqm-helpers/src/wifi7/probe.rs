@@ -22,6 +22,9 @@ impl Wifi7Context {
     pub fn refresh_runtime(&mut self) {
         self.state.links = 0;
         self.state.active = false;
+        self.state.dfs_cac = false;
+        self.state.cac_time_left_seconds = 0;
+        self.state.link1_state.clear();
         if !self.state.managed {
             return;
         }
@@ -29,12 +32,28 @@ impl Wifi7Context {
             .map(|s| parse_iw_mld_links(&s))
             .unwrap_or(0);
         self.state.links = links;
-        if links == 2
-            && self.state.configured
-            && hostapd_link_enabled(IFNAME, "0")
-            && hostapd_link_enabled(IFNAME, "1")
-        {
+        if !self.state.configured {
+            return;
+        }
+        let l0 = hostapd_link_status(IFNAME, "0");
+        let l1 = hostapd_link_status(IFNAME, "1");
+        if let Some(ref st1) = l1 {
+            self.state.link1_state = st1.state.clone();
+        }
+        let l0_enabled = l0.as_ref().is_some_and(|s| s.enabled);
+        let l1_enabled = l1.as_ref().is_some_and(|s| s.enabled);
+        if links == 2 && l0_enabled && l1_enabled {
             self.state.active = true;
+            return;
+        }
+        let l0_dfs = l0.as_ref().is_some_and(|s| s.dfs_cac);
+        let l1_dfs = l1.as_ref().is_some_and(|s| s.dfs_cac);
+        if l0_dfs || l1_dfs {
+            self.state.dfs_cac = true;
+            self.state.cac_time_left_seconds = l0
+                .as_ref()
+                .map_or(0, |s| s.cac_time_left_seconds)
+                .max(l1.as_ref().map_or(0, |s| s.cac_time_left_seconds));
         }
     }
 
@@ -209,13 +228,45 @@ impl Wifi7Context {
     }
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) struct HostapdLinkStatus {
+    pub state: String,
+    pub enabled: bool,
+    pub dfs_cac: bool,
+    pub cac_time_left_seconds: u32,
+}
+
+pub(super) fn parse_hostapd_link_status(status: &str) -> HostapdLinkStatus {
+    let mut out = HostapdLinkStatus::default();
+    for line in status.lines() {
+        let trimmed = line.trim();
+        if let Some(st) = trimmed.strip_prefix("state=") {
+            out.state = st.trim().to_string();
+            out.enabled = out.state == "ENABLED";
+        } else if let Some(val) = trimmed.strip_prefix("cac_time_left_seconds=") {
+            if let Ok(sec) = val.trim().parse::<u32>() {
+                out.cac_time_left_seconds = sec;
+            }
+        }
+    }
+    out.dfs_cac = matches!(
+        out.state.as_str(),
+        "DFS" | "COUNTRY_UPDATE" | "HT_SCAN"
+    ) || out.cac_time_left_seconds > 0;
+    out
+}
+
 fn is_dfs_cac_status(status: &str) -> bool {
-    status.lines().any(|l| {
-        matches!(
-            l,
-            "state=DFS" | "state=COUNTRY_UPDATE" | "state=HT_SCAN" | "cac_time_left_seconds=1"
-        ) || (l.starts_with("cac_time_left_seconds=") && l != "cac_time_left_seconds=0")
-    })
+    parse_hostapd_link_status(status).dfs_cac
+}
+
+pub(super) fn hostapd_link_status(ifname: &str, link_id: &str) -> Option<HostapdLinkStatus> {
+    run_cmd_timeout(
+        "hostapd_cli",
+        &["-i", ifname, "-l", link_id, "status"],
+        CMD_TIMEOUT_MS,
+    )
+    .map(|s| parse_hostapd_link_status(&s))
 }
 
 pub(super) fn hostapd_dfs_state(ifname: &str) -> DfsState {
@@ -393,16 +444,6 @@ pub(super) fn hostapd_any_ap_dfs_cac(aps: &[(String, u8)]) -> bool {
             && run_cmd_timeout("hostapd_cli", &["-i", dev, "status"], CMD_TIMEOUT_MS)
                 .is_some_and(|status| is_dfs_cac_status(&status))
     })
-}
-
-pub(super) fn hostapd_link_enabled(ifname: &str, link_id: &str) -> bool {
-    run_cmd_timeout(
-        "hostapd_cli",
-        &["-i", ifname, "-l", link_id, "status"],
-        CMD_TIMEOUT_MS,
-    )
-    .map(|s| s.lines().any(|l| l == "state=ENABLED"))
-    .unwrap_or(false)
 }
 
 pub(super) fn current_existing_aps_checked() -> Option<Vec<(String, u8)>> {

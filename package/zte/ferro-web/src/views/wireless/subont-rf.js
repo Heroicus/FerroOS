@@ -65,7 +65,7 @@ export function renderRfTab({ ctx, opts, state, ro, curAlMac, canWriteNode, post
 
   const rawRadios = Array.isArray(n?.radios) && n.radios.length > 0 ? n.radios : [];
   if (!rawRadios.length) {
-    out.appendChild(alrt('info', '暂未收到子节点射频能力上报', '该节点尚未上报可用无线频段与信道能力；请确认节点在线后点击顶部「刷新」重试，系统不会伪造未上报的射频控件。'));
+    out.appendChild(alrt('info', '暂未收到子节点射频能力上报', '该节点尚未上报可用无线频段与信道能力；节点在线后将自动同步，系统不会伪造未上报的射频控件。'));
     return out;
   }
 

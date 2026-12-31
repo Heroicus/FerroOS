@@ -699,9 +699,28 @@ class Mt7993WoeRxD16cTests(unittest.TestCase):
         self.assertIn("sta->mld5_parent", roam_fn)
         self.assertIn('zx279133_mld5_retire(eth, sta, "roam_flush", -ECANCELED)', roam_fn)
 
-        # SDT 0x67 valid bit r40[7]
+        # SDT 0x67 valid bit r40[7] (encoded via ferro-npu-kcore and verified on readback)
         tid_fn = _extract_func(self.np_c, "int zx279133_np_wltbl_tid_write_locked(")
-        self.assertIn("r40 = BIT(7)", tid_fn)
+        self.assertIn("ferro_npu_wltbl_tid_encode(", tid_fn)
+        self.assertIn("((node[index + 1] ^ r40) & BIT(7))", tid_fn)
+        subprocess.run(
+            [
+                "cargo",
+                "test",
+                "--manifest-path",
+                str(ROOT / "package/zte/ferro-kcore/Cargo.toml"),
+                "-p",
+                "ferro-npu-kcore",
+                "--offline",
+                "--locked",
+                "--target-dir",
+                "/tmp/ferro-kcore-target",
+                "--",
+                "codecs::wltbl::",
+            ],
+            cwd=ROOT,
+            check=True,
+        )
 
         # DSTATS in zx279133-idm.c and nf_flow_table_offload.c (via 772)
         self.assertIn("NETDEV_PCPU_STAT_DSTATS", self.idm_c)

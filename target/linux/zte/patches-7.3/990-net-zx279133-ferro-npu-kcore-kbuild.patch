@@ -1,0 +1,24 @@
+Subject: [PATCH] net: zx279133: wire ferro-npu-kcore and shim into npu.ko Kbuild
+
+Link the verified `#![no_std]` Rust relocatable object `ferro_npu_kcore.o`
+(copied via Kbuild `if_changed,copy` from `ferro_npu_kcore.o.prebuilt`) and
+`zx279133-kcore-shim.o` into `npu.ko` so both `npu.ko` and `fnoffload.ko`
+share the single linked Rust `.text` image via GPL exports.
+
+--- a/drivers/net/ethernet/zte/Makefile
++++ b/drivers/net/ethernet/zte/Makefile
+@@ -14,8 +14,13 @@ npu-y += zx279133-host.o zx279133-native.o zx279133-me
+ 
+ npu-y += zx279133-host.o zx279133-native.o zx279133-meter.o zx279133-qos.o \
+ 	 zx279133-wifi.o zx279133-woe.o zx279133-qca-woe.o \
+-	 zx279133-fttr.o zx279133-sec-udp.o
++	 zx279133-fttr.o zx279133-sec-udp.o zx279133-kcore-shim.o \
++	 ferro_npu_kcore.o
+ 
++targets += ferro_npu_kcore.o
++$(obj)/ferro_npu_kcore.o: $(src)/ferro_npu_kcore.o.prebuilt FORCE
++	$(call if_changed,copy)
++
+ obj-$(CONFIG_ZTE_ZX279133_LAN_CONDUIT) += zx279133-lan-conduit.o
+ obj-$(CONFIG_ZTE_ZX279133_RTL8372N) += zx279133-rtl8372n.o
+ 

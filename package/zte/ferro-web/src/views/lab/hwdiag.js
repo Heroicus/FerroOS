@@ -15,6 +15,7 @@ export async function renderHwDiagTab(ctx) {
     rad: null,
     cli: null,
     sec: null,
+    npu: null,
     errs: [],
     upd: 0,
     prb: { loading: false, targets: [], error: '', upd: 0 },
@@ -51,8 +52,12 @@ export async function renderHwDiagTab(ctx) {
       ['cli', '终端列表', '/api/clients/list'],
       ['sec', '加密引擎', '/api/security/ipsec'],
     ];
-    const res = await Promise.allSettled(specs.map(([, , u]) => ctx.api.get(u)));
+    const [res, npuRes] = await Promise.all([
+      Promise.allSettled(specs.map(([, , u]) => ctx.api.get(u))),
+      ctx.api.get('/api/traffic/npu').catch(() => null),
+    ]);
     if (seq !== lSeq) return;
+    st.npu = npuRes && typeof npuRes === 'object' ? npuRes : null;
     const errs = [];
     let coreOk = 0;
     res.forEach((r, i) => {

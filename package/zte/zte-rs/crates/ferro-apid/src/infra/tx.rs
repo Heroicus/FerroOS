@@ -556,6 +556,14 @@ fn invalidate_caches_for_manifest(manifest: &TxManifest) {
             }
         }
     }
+    if manifest
+        .domains
+        .iter()
+        .any(|d| d == "wireless" || d == "wireless_core")
+        && pkgs.insert("wireless")
+    {
+        crate::live_hw::invalidate_live_caches_for_pkg("wireless");
+    }
 }
 
 fn validate_tx_kind_opt(tx_kind: Option<&str>) -> Result<String, TxError> {
@@ -1027,7 +1035,7 @@ pub fn confirm_tx(
     tx_kind: Option<&str>,
 ) -> Result<TxActionResult, TxError> {
     let _kind = validate_tx_kind_opt(tx_kind)?;
-    let _guard = lock_tx(sysroot)?;
+    let guard = lock_tx(sysroot)?;
     let tx_dir = tx_dir_path(sysroot);
 
     let manifest = read_manifest(&tx_dir)
@@ -1073,6 +1081,11 @@ pub fn confirm_tx(
         domains: manifest.domains.clone(),
     };
     let _ = write_last_outcome(&tx_dir, &outcome);
+
+    // Release transaction lock before invalidating live_hw caches so callers never
+    // read a stale 15s wifi7/wireless snapshot right after confirming.
+    drop(guard);
+    invalidate_caches_for_manifest(&manifest);
 
     Ok(TxActionResult {
         tx_id: manifest.tx_id,
@@ -2308,6 +2321,39 @@ config uhttpd 'main'
         let rb = rollback_tx(Some(&root), Some(&c.tx_id), Some("net_tx")).unwrap();
         assert_eq!(rb.phase, "rolled_back");
         assert_eq!(fs::read_to_string(&net_p).unwrap(), VALID_NETWORK);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn confirm_tx_invalidates_wireless_and_wifi7_caches() {
+        let root = temp_sysroot("confirm-wireless-cache");
+        let wifi_p = root.join("etc/config/wireless");
+        atomic_io::write_atomic_str(&wifi_p, VALID_WIRELESS, 0o600).unwrap();
+
+        let bundle = TxBundle::new("wireless_core")
+            .with_file(TxFileChange::uci(
+                "wireless",
+                "/etc/config/wireless",
+                VALID_WIRELESS.replace("country 'CN'", "country 'PA'"),
+                0o600,
+            ))
+            .with_hook(ReloadHook::Wireless)
+            .with_min_confirm_ms(0)
+            .with_timeout_secs(Some(30));
+
+        let c = commit_timed_tx(Some(&root), &bundle, validate_wireless_uci, || Ok(()))
+            .expect("wireless tx commit");
+        let gen_before = crate::live_hw::wifi7_cache_generation();
+
+        let res = confirm_tx(Some(&root), Some(&c.tx_id), Some("net_tx"))
+            .expect("wireless tx confirm");
+        assert_eq!(res.phase, "confirmed");
+        let gen_after = crate::live_hw::wifi7_cache_generation();
+        assert!(
+            gen_after > gen_before,
+            "confirm_tx on wireless TX must invalidate wifi7 cache (before={gen_before}, after={gen_after})"
+        );
 
         let _ = fs::remove_dir_all(&root);
     }

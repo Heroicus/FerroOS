@@ -9,7 +9,8 @@
 //! - CLI entrypoint `run_cli` wired into `zte-core-bin` under orthogonal feature `ferro-api`
 
 use std::fs;
-use std::io::{self, Write};
+use std::io::{self, BufRead, BufReader, Write};
+use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -2584,6 +2585,219 @@ fn build_zte_fttrd_olt_live_json(raw_ubus: &str) -> Option<String> {
     Some(w.into_string())
 }
 
+/// Direct Unix domain socket exposed by pure-Rust `ferro-fttr` (`zte-fttrd`).
+pub(crate) const FERRO_FTTR_SOCK_PATH: &str = "/var/run/ferro-fttr.sock";
+const FTTR_UDS_MAX_BYTES: usize = 512 * 1024;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum FttrRpcError {
+    NotFound(String),
+    Transport(String),
+}
+
+impl FttrRpcError {
+    pub(crate) fn message(&self) -> &str {
+        match self {
+            Self::NotFound(m) | Self::Transport(m) => m,
+        }
+    }
+}
+
+enum FttrUdsErr {
+    Unavailable,
+    Protocol(String),
+}
+
+enum FttrUbusWireErr {
+    Unavailable,
+    ObjectNotFound(String),
+}
+
+fn unwrap_fttr_uds_response(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    let val = ferro_common::json::JsonValue::parse(trimmed)
+        .map_err(|e| format!("invalid JSON from ferro-fttr UDS: {e}"))?;
+    let Some(pairs) = val.as_obj() else {
+        return Err("non-object JSON response from ferro-fttr UDS".to_string());
+    };
+    let has_ok_false = val.get_bool("ok") == Some(false);
+    if !has_ok_false {
+        if let Some(err_val) = val.get("error").filter(|v| !v.is_null()) {
+            let msg = err_val
+                .as_str()
+                .map(str::to_string)
+                .or_else(|| err_val.get_str("message").map(str::to_string))
+                .unwrap_or_else(|| err_val.to_json_string());
+            return Err(format!("ferro-fttr UDS RPC error: {msg}"));
+        }
+    }
+    let is_envelope_only = pairs
+        .iter()
+        .all(|(k, _)| matches!(k.as_str(), "jsonrpc" | "id" | "ok" | "result"));
+    if is_envelope_only {
+        if let Some(res) = val.get("result") {
+            if res.as_obj().is_some() {
+                return Ok(res.to_json_string());
+            }
+        }
+    }
+    Ok(trimmed.to_string())
+}
+
+fn call_fttr_uds_at(
+    sock_path: &Path,
+    method: &str,
+    params_json: Option<&str>,
+    timeout_ms: u64,
+) -> Result<String, FttrUdsErr> {
+    let mut stream = UnixStream::connect(sock_path).map_err(|_| FttrUdsErr::Unavailable)?;
+    let dur = Duration::from_millis(timeout_ms.clamp(250, 15_000));
+    let _ = stream.set_read_timeout(Some(dur));
+    let _ = stream.set_write_timeout(Some(dur));
+
+    let mut w = JsonWriter::with_capacity(128 + params_json.map_or(0, str::len));
+    w.begin_obj();
+    w.kv_str("method", method);
+    if let Some(p) = params_json
+        .map(str::trim)
+        .filter(|s| s.starts_with('{') && s.ends_with('}'))
+    {
+        w.kv_raw("params", p);
+    } else {
+        w.kv_raw("params", "{}");
+    }
+    w.end_obj();
+    let mut payload = w.into_string();
+    payload.push('\n');
+
+    stream
+        .write_all(payload.as_bytes())
+        .and_then(|_| stream.flush())
+        .map_err(|e| FttrUdsErr::Protocol(format!("ferro-fttr UDS write failed: {e}")))?;
+
+    let mut reader = BufReader::new(stream);
+    let mut line = String::new();
+    let mut total = 0usize;
+    loop {
+        let mut chunk = Vec::new();
+        let n = reader
+            .read_until(b'\n', &mut chunk)
+            .map_err(|e| FttrUdsErr::Protocol(format!("ferro-fttr UDS read failed: {e}")))?;
+        if n == 0 {
+            break;
+        }
+        total = total.saturating_add(n);
+        if total > FTTR_UDS_MAX_BYTES {
+            return Err(FttrUdsErr::Protocol(
+                "ferro-fttr UDS response exceeded 512 KiB safety cap".to_string(),
+            ));
+        }
+        line.push_str(&String::from_utf8_lossy(&chunk));
+        if chunk.ends_with(b"\n") {
+            break;
+        }
+    }
+    unwrap_fttr_uds_response(&line).map_err(FttrUdsErr::Protocol)
+}
+
+fn call_fttr_ubus_wire_at(
+    ubus_path: &Path,
+    method: &str,
+    params_json: Option<&str>,
+    timeout_ms: u64,
+) -> Result<String, FttrUbusWireErr> {
+    let mut cli = ferro_wifi_ctl::ubus_wire::UbusClient::connect(ubus_path)
+        .map_err(|_| FttrUbusWireErr::Unavailable)?;
+    let dur = Duration::from_millis(timeout_ms.clamp(250, 15_000));
+    let _ = cli.set_timeout(Some(dur));
+    let args = match params_json.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw) => ferro_common::json::JsonValue::parse(raw)
+            .unwrap_or_else(|_| ferro_common::json::JsonValue::Object(Vec::new())),
+        None => ferro_common::json::JsonValue::Object(Vec::new()),
+    };
+    match cli.call("zte.fttr", method, &args) {
+        Ok(val) => Ok(val.to_json_string()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            Err(FttrUbusWireErr::ObjectNotFound(e.to_string()))
+        }
+        Err(_) => Err(FttrUbusWireErr::Unavailable),
+    }
+}
+
+pub(crate) fn call_fttr_rpc_with<F>(
+    uds_path: &Path,
+    ubus_path: &Path,
+    method: &str,
+    params_json: Option<&str>,
+    timeout_ms: u64,
+    cli_fallback: F,
+) -> Result<String, FttrRpcError>
+where
+    F: FnOnce(&str, Option<&str>, u64) -> Result<String, FttrRpcError>,
+{
+    match call_fttr_uds_at(uds_path, method, params_json, timeout_ms) {
+        Ok(resp) => return Ok(resp),
+        Err(FttrUdsErr::Protocol(msg)) => return Err(FttrRpcError::Transport(msg)),
+        Err(FttrUdsErr::Unavailable) => {}
+    }
+    match call_fttr_ubus_wire_at(ubus_path, method, params_json, timeout_ms) {
+        Ok(resp) => return Ok(resp),
+        Err(FttrUbusWireErr::ObjectNotFound(msg)) => return Err(FttrRpcError::NotFound(msg)),
+        Err(FttrUbusWireErr::Unavailable) => {}
+    }
+    cli_fallback(method, params_json, timeout_ms)
+}
+
+/// Zero-fork direct UDS `/var/run/ferro-fttr.sock` RPC helper with graceful fallback to
+/// in-process `ferro_wifi_ctl::ubus_wire` -> `ubus call zte.fttr` only when the UDS socket is absent.
+pub(crate) fn call_fttr_rpc(
+    method: &str,
+    params_json: Option<&str>,
+    timeout_ms: u64,
+) -> Result<String, FttrRpcError> {
+    call_fttr_rpc_with(
+        Path::new(FERRO_FTTR_SOCK_PATH),
+        Path::new(ferro_wifi_ctl::ubus_wire::DEFAULT_UBUS_SOCK),
+        method,
+        params_json,
+        timeout_ms,
+        |m, params, tmo| {
+            let res = match params {
+                Some(p) => crate::live_hw::run_cmd_capture_timeout(
+                    "ubus",
+                    &["call", "zte.fttr", m, p],
+                    tmo,
+                ),
+                None => crate::live_hw::run_cmd_capture_timeout(
+                    "ubus",
+                    &["call", "zte.fttr", m],
+                    tmo,
+                ),
+            };
+            match res {
+                Ok((0, stdout, _)) => Ok(stdout.trim().to_string()),
+                Ok((code, stdout, stderr)) => {
+                    let msg = if stderr.trim().is_empty() {
+                        stdout.trim()
+                    } else {
+                        stderr.trim()
+                    };
+                    if code == 4 || msg.contains("Not found") || msg.contains("not found") {
+                        Err(FttrRpcError::NotFound(format!(
+                            "ubus call zte.fttr {m} failed (exit={code}): {msg}"
+                        )))
+                    } else {
+                        Err(FttrRpcError::Transport(format!(
+                            "ubus call zte.fttr {m} failed (exit={code}): {msg}"
+                        )))
+                    }
+                }
+                Err(e) => Err(FttrRpcError::Transport(e)),
+            }
+        },
+    )
+}
+
 fn fetch_zte_fttrd_live_json(
     sysroot: Option<&Path>,
     ownership: &zte_npu_ctl::fttr::OltOwnershipSnapshot,
@@ -2599,17 +2813,13 @@ fn fetch_zte_fttrd_live_json(
         || ownership
             .enabled_in_uci
             .contains(&OltControllerStack::ZteFttrd)
+        || Path::new(FERRO_FTTR_SOCK_PATH).exists()
         || Path::new("/usr/sbin/zte-fttrd").exists();
     if !fttrd_likely {
         return None;
     }
-    let (code, stdout, _) = crate::live_hw::run_cmd_capture_timeout(
-        "ubus",
-        &["call", "zte.fttr", "status"],
-        2000,
-    )
-    .ok()?;
-    if code != 0 || stdout.trim().is_empty() {
+    let stdout = call_fttr_rpc("status", None, 2000).ok()?;
+    if stdout.trim().is_empty() {
         return None;
     }
     build_zte_fttrd_olt_live_json(&stdout)
@@ -2855,26 +3065,23 @@ fn execute_fttr_laser_action_with_opts(
                             .contains(&OltControllerStack::ZwrtOlt))));
 
         let res: Result<(i32, String), String> = if use_fttrd {
-            // Helper for real `ubus call zte.fttr action '{"cmd":"..."}'` hot-control
+            // Helper for direct `/var/run/ferro-fttr.sock` (fallback `ubus_wire` -> `ubus call zte.fttr action`) hot-control
             let ubus_fttr_cmd = |cmd: &str| -> Result<(i32, String), String> {
                 let payload = format!(r#"{{"cmd":"{cmd}"}}"#);
-                let (c, out, err) = crate::live_hw::run_cmd_capture_timeout(
-                    "ubus",
-                    &["call", "zte.fttr", "action", &payload],
-                    5000,
-                )?;
-                if c != 0 {
-                    let msg = if err.trim().is_empty() { out } else { err };
-                    return Ok((c, msg));
+                match call_fttr_rpc("action", Some(&payload), 5000) {
+                    Ok(out) => {
+                        if extract_json_bool(&out, "ok") == Some(false) {
+                            let err_code = extract_json_u64(&out, "code").unwrap_or(1) as i32;
+                            return Ok((
+                                if err_code == 0 { 1 } else { err_code },
+                                format!("zte.fttr action '{cmd}' rejected: {}", out.trim()),
+                            ));
+                        }
+                        Ok((0, out))
+                    }
+                    Err(FttrRpcError::NotFound(msg)) => Ok((4, msg)),
+                    Err(FttrRpcError::Transport(msg)) => Ok((1, msg)),
                 }
-                if extract_json_bool(&out, "ok") == Some(false) {
-                    let err_code = extract_json_u64(&out, "code").unwrap_or(1) as i32;
-                    return Ok((
-                        if err_code == 0 { 1 } else { err_code },
-                        format!("zte.fttr action '{cmd}' rejected: {}", out.trim()),
-                    ));
-                }
-                Ok((0, out))
             };
             // Persist `zte_fttr` enabled flag reliably across named `global` and anonymous `@fttr[i]` sections.
             let set_zte_fttr_enabled = |want_enabled: bool| -> Result<(), String> {
@@ -3714,27 +3921,8 @@ pub fn handle_fttr_onu_action(
 
     let live = is_live_openwrt_sysroot(sysroot);
     let ubus_result_json = if live {
-        match crate::live_hw::run_cmd_capture_timeout(
-            "ubus",
-            &["call", "zte.fttr", "action", &ubus_payload],
-            10_000,
-        ) {
-            Ok((code, stdout, stderr)) => {
-                if code != 0 {
-                    let msg = if stderr.trim().is_empty() {
-                        stdout.trim()
-                    } else {
-                        stderr.trim()
-                    };
-                    return HttpResponse::error_json(
-                        502,
-                        "FTTR_ACTION_FAILED",
-                        &format!(
-                            "ubus call zte.fttr action '{action_str}' failed (exit={code}): {msg}"
-                        ),
-                        request_id,
-                    );
-                }
+        match call_fttr_rpc("action", Some(&ubus_payload), 10_000) {
+            Ok(stdout) => {
                 let trimmed_out = stdout.trim();
                 if trimmed_out.starts_with('{') && trimmed_out.ends_with('}') {
                     if extract_top_json_bool(trimmed_out, "ok") == Some(false) {
@@ -3762,7 +3950,12 @@ pub fn handle_fttr_onu_action(
                 }
             }
             Err(e) => {
-                return HttpResponse::error_json(502, "FTTR_ACTION_FAILED", &e, request_id);
+                return HttpResponse::error_json(
+                    502,
+                    "FTTR_ACTION_FAILED",
+                    &format!("zte.fttr action '{action_str}' failed: {}", e.message()),
+                    request_id,
+                );
             }
         }
     } else {
@@ -3888,11 +4081,7 @@ pub fn handle_fttr_mib_get(
         arg_w.end_obj();
         let arg_json = arg_w.into_string();
 
-        if let Ok((0, stdout, _)) = crate::live_hw::run_cmd_capture_timeout(
-            "ubus",
-            &["call", "zte.fttr", "mib_dump", &arg_json],
-            5000,
-        ) {
+        if let Ok(stdout) = call_fttr_rpc("mib_dump", Some(&arg_json), 5000) {
             let trimmed = stdout.trim();
             if trimmed.starts_with('{')
                 && trimmed.ends_with('}')
@@ -5965,6 +6154,180 @@ mod tests {
             "req-tyfza1-cross",
         );
         assert_eq!(cross_resp.status, 409, "FPGA <-> ASIC cross-flash must fail");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ferro_fttr_direct_uds_roundtrip_and_ubus_wire_and_cli_fallback() {
+        use std::os::unix::net::UnixListener;
+        use std::thread;
+
+        let dir = std::env::temp_dir().join(format!(
+            "fa4_fttr_uds_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        // 1. Direct UDS `/var/run/ferro-fttr.sock` zero-fork roundtrip for `status`, `onu_stats`, `action`
+        let uds_sock = dir.join("ferro-fttr.sock");
+        let missing_ubus = dir.join("missing-ubus.sock");
+        let listener = UnixListener::bind(&uds_sock).expect("bind mock ferro-fttr.sock");
+        let server = thread::spawn(move || {
+            for expected_method in ["status", "onu_stats", "action"] {
+                let (mut conn, _) = listener.accept().expect("accept client");
+                let mut line = String::new();
+                BufReader::new(&conn).read_line(&mut line).expect("read request");
+                let req = ferro_common::json::JsonValue::parse(line.trim()).expect("valid JSON req");
+                assert_eq!(req.get_str("method"), Some(expected_method));
+                let reply = match expected_method {
+                    "status" => r#"{"ok":true,"result":{"laser_on":true,"onus":[{"onu_id":1,"sn":"ZTEG12345678","online":true}]}}"#,
+                    "onu_stats" => {
+                        assert_eq!(req.get("params").and_then(|p| p.get_u64("onu_id")), Some(1));
+                        r#"{"onu_id":1,"rx_dbm":-18.4,"tx_dbm":2.1,"temp_c":42}"#
+                    }
+                    "action" => {
+                        assert_eq!(
+                            req.get("params").and_then(|p| p.get_str("cmd")),
+                            Some("rescan")
+                        );
+                        r#"{"ok":true,"code":0,"action":"rescan"}"#
+                    }
+                    _ => unreachable!(),
+                };
+                conn.write_all(format!("{reply}\n").as_bytes()).unwrap();
+                conn.flush().unwrap();
+            }
+        });
+
+        let mut fallback_hits = 0usize;
+        let st = call_fttr_rpc_with(
+            &uds_sock,
+            &missing_ubus,
+            "status",
+            None,
+            2000,
+            |_, _, _| {
+                fallback_hits += 1;
+                Ok(String::new())
+            },
+        )
+        .expect("UDS status");
+        assert!(st.contains(r#""laser_on":true"#), "{st}");
+        assert!(st.contains("ZTEG12345678"), "{st}");
+
+        let stats = call_fttr_rpc_with(
+            &uds_sock,
+            &missing_ubus,
+            "onu_stats",
+            Some(r#"{"onu_id":1}"#),
+            2000,
+            |_, _, _| {
+                fallback_hits += 1;
+                Ok(String::new())
+            },
+        )
+        .expect("UDS onu_stats");
+        assert!(stats.contains(r#""onu_id":1"#), "{stats}");
+        assert!(stats.contains("-18.4"), "{stats}");
+
+        let act = call_fttr_rpc_with(
+            &uds_sock,
+            &missing_ubus,
+            "action",
+            Some(r#"{"cmd":"rescan"}"#),
+            2000,
+            |_, _, _| {
+                fallback_hits += 1;
+                Ok(String::new())
+            },
+        )
+        .expect("UDS action");
+        assert!(act.contains(r#""ok":true"#), "{act}");
+        assert_eq!(fallback_hits, 0, "direct UDS must never trigger fallback");
+        server.join().expect("mock UDS server");
+
+        // 2. Absent UDS -> falls back cleanly to in-process `ferro_wifi_ctl::ubus_wire` (zero CLI fork!)
+        let missing_uds = dir.join("absent-ferro-fttr.sock");
+        let ubus_sock = dir.join("mock-ubus.sock");
+        let ubus_listener = UnixListener::bind(&ubus_sock).expect("bind mock ubus.sock");
+        let ubus_server = thread::spawn(move || {
+            use ferro_wifi_ctl::ubus_wire::*;
+            let (mut conn, _) = ubus_listener.accept().unwrap();
+            UbusFrame::new(UBUS_MSG_HELLO, 0, 0x0001_0001, Vec::new())
+                .write_to(&mut conn)
+                .unwrap();
+            while let Ok(frame) = UbusFrame::read_from(&mut conn) {
+                match frame.hdr.msg_type {
+                    UBUS_MSG_LOOKUP => {
+                        let mut d = BlobBuf::new();
+                        d.put_str(UBUS_ATTR_OBJPATH, "zte.fttr");
+                        d.put_u32(UBUS_ATTR_OBJID, 0x4242);
+                        d.put_u32(UBUS_ATTR_OBJTYPE, 0x1111);
+                        UbusFrame::new(UBUS_MSG_DATA, frame.hdr.seq, 0, d.into_bytes())
+                            .write_to(&mut conn)
+                            .unwrap();
+                        let mut s = BlobBuf::new();
+                        s.put_u32(UBUS_ATTR_STATUS, UBUS_STATUS_OK);
+                        UbusFrame::new(UBUS_MSG_STATUS, frame.hdr.seq, 0, s.into_bytes())
+                            .write_to(&mut conn)
+                            .unwrap();
+                    }
+                    UBUS_MSG_INVOKE => {
+                        let resp = ferro_common::json::JsonValue::Object(vec![
+                            ("laser_on".into(), ferro_common::json::JsonValue::Bool(true)),
+                            ("via".into(), ferro_common::json::JsonValue::Str("ubus_wire".into())),
+                        ]);
+                        let mut d = BlobBuf::new();
+                        d.put_u32(UBUS_ATTR_OBJID, 0x4242);
+                        d.put_raw(UBUS_ATTR_DATA, &encode_blobmsg_from_json(&resp));
+                        UbusFrame::new(UBUS_MSG_DATA, frame.hdr.seq, 0, d.into_bytes())
+                            .write_to(&mut conn)
+                            .unwrap();
+                        let mut s = BlobBuf::new();
+                        s.put_u32(UBUS_ATTR_STATUS, UBUS_STATUS_OK);
+                        UbusFrame::new(UBUS_MSG_STATUS, frame.hdr.seq, 0, s.into_bytes())
+                            .write_to(&mut conn)
+                            .unwrap();
+                        break;
+                    }
+                    _ => break,
+                }
+            }
+        });
+        let wire_res = call_fttr_rpc_with(
+            &missing_uds,
+            &ubus_sock,
+            "status",
+            None,
+            2000,
+            |_, _, _| {
+                fallback_hits += 1;
+                Ok(String::new())
+            },
+        )
+        .expect("ubus_wire fallback");
+        assert!(wire_res.contains(r#""via":"ubus_wire""#), "{wire_res}");
+        assert_eq!(fallback_hits, 0, "ubus_wire must satisfy call without CLI fork");
+        ubus_server.join().expect("mock ubus server");
+
+        // 3. Both UDS & ubus.sock absent -> cleanly falls back to CLI closure
+        let cli_res = call_fttr_rpc_with(
+            &missing_uds,
+            &missing_ubus,
+            "status",
+            None,
+            2000,
+            |m, _, _| {
+                fallback_hits += 1;
+                assert_eq!(m, "status");
+                Ok(r#"{"via":"cli_fallback"}"#.to_string())
+            },
+        )
+        .expect("CLI fallback");
+        assert!(cli_res.contains(r#""via":"cli_fallback""#), "{cli_res}");
+        assert_eq!(fallback_hits, 1);
 
         let _ = fs::remove_dir_all(&dir);
     }

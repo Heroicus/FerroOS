@@ -21,8 +21,8 @@ function openAppModal(ctx, a, owners, focusLimit = false) {
   const summary = gateway && count === 1 ? '本机网关' : count ? `${count} 台设备` : '未识别设备';
   const rate = a.liveBps > 0 ? fmtBitRate(a.liveBps) : a.deltaBytes > 0 ? fmtBytes(a.deltaBytes) : '';
   const ro = isReplayCtx(ctx);
-  const dnIn = h('input', { class: 'input mono', type: 'number', min: 0, max: 10000, step: 'any', value: '50', disabled: ro, placeholder: '0 不限' });
-  const upIn = h('input', { class: 'input mono', type: 'number', min: 0, max: 10000, step: 'any', value: '20', disabled: ro, placeholder: '0 不限' });
+  const dnIn = h('input', { class: 'input mono', type: 'number', min: 0, max: 2500, step: 'any', value: '50', disabled: ro, placeholder: '0 不限' });
+  const upIn = h('input', { class: 'input mono', type: 'number', min: 0, max: 2500, step: 'any', value: '20', disabled: ro, placeholder: '0 不限' });
   const actSel = renderSelect([['rate_limit', '应用限速 / 降级队列'], ['block', '阻断该应用流量']], 'rate_limit', { disabled: ro });
   const rateRow = el('div', 'grid-2',
     el('div', 'field', el('label', null, '下行上限 (Mbps)'), dnIn),
@@ -39,14 +39,21 @@ function openAppModal(ctx, a, owners, focusLimit = false) {
     if (act === 'rate_limit' && (!Number.isFinite(dn) || !Number.isFinite(up) || (dn <= 0 && up <= 0))) {
       return ctx.store.toast('请填写大于 0 的下行或上行限速值', 'warn');
     }
+    if (act === 'rate_limit' && (dn > 2500 || up > 2500)) {
+      return ctx.store.toast('单应用限速上限为 2500 Mbps', 'warn');
+    }
     applyBtn.disabled = true;
     try {
-      await ctx.api.post('/api/traffic/apps/override', {
-        app_id: a.appId || 0, app_name: a.name, action: act,
+      const appIdNum = Number(a.appId);
+      const payload = {
+        ...(Number.isFinite(appIdNum) && appIdNum > 0 ? { app_id: appIdNum } : {}),
+        app_name: a.name,
+        action: act,
         queue: act === 'rate_limit' ? 'Q6' : 'Q7',
         upload_bit_s: act === 'rate_limit' ? Math.round(up * 1e6) : 0,
         download_bit_s: act === 'rate_limit' ? Math.round(dn * 1e6) : 0,
-      }, { timeoutMs: 20000 });
+      };
+      await ctx.api.post('/api/traffic/apps/override', payload, { timeoutMs: 20000 });
       ctx.store.toast(act === 'block' ? `已阻断「${a.name}」流量` : `已对「${a.name}」应用限速策略`, 'ok');
       ctx.store.closeModal();
     } catch (e) {

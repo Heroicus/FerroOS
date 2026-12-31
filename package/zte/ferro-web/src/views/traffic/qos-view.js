@@ -4,7 +4,10 @@
 import { createNpuPanel } from './npu.js';
 import { renderIfaceLimitsPanel } from './iface-limits.js';
 import {
-  QOS_TABS, QOS_SCENARIOS, AQL_OPTS, ECN_OPTS, clean, fmtCount, normAql, aqlText, normEcn,
+  QOS_TABS, QOS_SCENARIOS, AQL_OPTS, ECN_OPTS, DL_SHAPER_OPTS,
+  DEFAULT_ECN_CIR_PCT, DEFAULT_ELEPHANT_MB,
+  clean, fmtCount, normAql, aqlText, normEcn, normDlShaperMode, dlShaperShortText, dlShaperDesc,
+  readBoundedInt, readDlTelemetry, renderDlTelemetryStrip,
   detectScenario, readBwMbps, resolveStrictInfo, buildQueues, renderQueueSpectrum,
   resolveQosInitialTab, renderWeightCells, renderRttMeterStrip, createLowlatReadout,
 } from './qos-spectrum.js';
@@ -34,6 +37,11 @@ function createQosController(ctx, data, npu, reload, readOnly) {
   const qStats = buildQueues(data);
   const legacyBalanced = String(data?.profile || '').trim().toLowerCase() === 'balanced' && data?.enabled !== false;
 
+  const ecnCirPct = readBoundedInt(data?.ecn_cir_pct ?? liveCfg.ecn_cir_pct, 50, 100, DEFAULT_ECN_CIR_PCT);
+  const elephantMb = readBoundedInt(data?.elephant_mb ?? liveCfg.elephant_mb, 0, 4096, DEFAULT_ELEPHANT_MB);
+  const allowOverBase = Boolean(data?.allow_over_base ?? liveCfg.allow_over_base ?? false);
+  const dlTelInit = readDlTelemetry(data);
+
   const init = {
     scenario: detectScenario(data),
     enabled: Boolean(data?.enabled),
@@ -42,12 +50,13 @@ function createQosController(ctx, data, npu, reload, readOnly) {
     tcp_cc: clean(data?.tcp_cc) || 'bbr',
     aql_mode: normAql(data?.aql_mode),
     strict_q0: (resolveStrictInfo(data).effectiveMask & 1) !== 0,
-    ecn: normEcn(data?.ecn ?? liveCfg.ecn),
+    ecn: normEcn(data?.ecn ?? data?.ecn_ce_mark ?? liveCfg.ecn ?? liveCfg.ecn_ce_mark),
+    dl_shaper_mode: normDlShaperMode(data?.dl_shaper_mode ?? liveCfg.dl_shaper_mode, liveCfg.dl_pipe_mode),
   };
   const draft = { ...init };
   let busy = false;
   let qSeq = 0;
-  let lastLive = { stats: qStats, ar };
+  let lastLive = { stats: qStats, ar, tel: dlTelInit };
 
   const availCc = Array.isArray(data?.available_tcp_cc) && data.available_tcp_cc.length
     ? [...data.available_tcp_cc] : ['bbr', 'cubic', 'reno'];
@@ -62,6 +71,8 @@ function createQosController(ctx, data, npu, reload, readOnly) {
   upIn.value = String(draft.upMbps);
   const ccSel = renderSelect(availCc.map((c) => [c, c.toUpperCase()]), draft.tcp_cc, { disabled: readOnly });
   const ecnSel = renderSelect(ECN_OPTS, draft.ecn, { disabled: readOnly });
+  const dlShaperSel = renderSelect(DL_SHAPER_OPTS, draft.dl_shaper_mode, { disabled: readOnly, 'aria-label': '下行整形模式' });
+  const dlShaperHint = h('small', { class: 'hint' });
 
   const aqlBtns = new Map();
   const aqlSeg = h('div', { class: 'subtabs sym-subtabs aql-seg', role: 'group', 'aria-label': '无线空口队列模式' }, ...AQL_OPTS.map(([k, lbl]) => {
@@ -91,6 +102,7 @@ function createQosController(ctx, data, npu, reload, readOnly) {
     || Number(draft.upMbps || 0) !== init.upMbps || Number(draft.downMbps || 0) !== init.downMbps
     || draft.tcp_cc !== init.tcp_cc || draft.aql_mode !== init.aql_mode
     || draft.strict_q0 !== init.strict_q0 || draft.ecn !== init.ecn
+    || draft.dl_shaper_mode !== init.dl_shaper_mode
   );
 
   const standby = !init.enabled ? '流控未开启'
@@ -129,9 +141,10 @@ function createQosController(ctx, data, npu, reload, readOnly) {
       b.className = `subtab${k === draft.aql_mode ? ' active' : ''}`;
       b.setAttribute('aria-pressed', k === draft.aql_mode ? 'true' : 'false');
     }
-    const metaTxt = `${draft.tcp_cc.toUpperCase()} · 空口 ${aqlText(draft.aql_mode)} · ${draft.strict_q0 ? 'Q0 优先' : 'Q0 均衡'}`;
+    const metaTxt = `${draft.tcp_cc.toUpperCase()} · 空口 ${aqlText(draft.aql_mode)} · ${draft.strict_q0 ? 'Q0 优先' : 'Q0 均衡'} · ${dlShaperShortText(draft.dl_shaper_mode)}`;
     qosAdvSummary.textContent = metaTxt;
     lowlatAdvMeta.textContent = metaTxt;
+    dlShaperHint.textContent = dlShaperDesc(draft.dl_shaper_mode, { ecnCirPct, elephantMb });
     paintReadings(lastLive.stats, lastLive.ar);
     const dirty = isDirty();
     dirtyBadge.style.display = dirty ? 'inline-flex' : 'none';
@@ -143,7 +156,7 @@ function createQosController(ctx, data, npu, reload, readOnly) {
     Object.assign(draft, init);
     enChk.checked = draft.enabled; arChk.checked = draft.autorate; sq0Chk.checked = draft.strict_q0;
     upIn.value = String(draft.upMbps); dnIn.value = String(draft.downMbps);
-    ccSel.value = draft.tcp_cc; ecnSel.value = draft.ecn;
+    ccSel.value = draft.tcp_cc; ecnSel.value = draft.ecn; dlShaperSel.value = draft.dl_shaper_mode;
     sync();
   }
 
@@ -171,6 +184,8 @@ function createQosController(ctx, data, npu, reload, readOnly) {
         autorate: draft.enabled ? draft.autorate : false,
         tcp_cc: draft.tcp_cc, aql_mode: normAql(draft.aql_mode),
         strict_q0: draft.strict_q0, ecn: draft.ecn,
+        ecn_ce_mark: draft.ecn !== 'off',
+        dl_shaper_mode: draft.dl_shaper_mode,
       }, { timeoutMs: 25000 });
       const ok = res?.applied_live !== false && res?.receipt?.top_status !== 'Degraded';
       ctx.store.toast(ok ? '流控与低延迟参数已保存并生效' : '配置已保存，硬件队列同步进行中', ok ? 'ok' : 'warn');
@@ -192,6 +207,7 @@ function createQosController(ctx, data, npu, reload, readOnly) {
   sq0Chk.addEventListener('change', () => { draft.strict_q0 = sq0Chk.checked; sync(); });
   ccSel.addEventListener('change', () => { draft.tcp_cc = ccSel.value; sync(); });
   ecnSel.addEventListener('change', () => { draft.ecn = ecnSel.value; sync(); });
+  dlShaperSel.addEventListener('change', () => { draft.dl_shaper_mode = dlShaperSel.value; sync(); });
   const syncBw = () => {
     draft.downMbps = dnIn.value === '' ? 0 : Number(dnIn.value);
     draft.upMbps = upIn.value === '' ? 0 : Number(upIn.value);
@@ -219,10 +235,18 @@ function createQosController(ctx, data, npu, reload, readOnly) {
   const qMetaRight = h('span', { class: 'mono t-caption t-muted' }, `活跃流 ${fmtCount(qStats.totalFlows)} · 累计 ${fmtBytes(qStats.totalBytes)}`);
   const qFoot = h('div', null);
   const rttMeterHost = h('div', null);
+  const dlTelHost = h('div', { class: 'qos-dl-telemetry-host', hidden: true });
   const weightSummaryHost = h('div', { class: 'qos-weight-grid' }, ...renderWeightCells(qStats.queues));
 
-  const paintQFoot = (curAr) => {
+  const paintDlTel = (tel) => {
+    const strip = renderDlTelemetryStrip(tel, init.autorate);
+    dlTelHost.hidden = !strip;
+    patchChildren(dlTelHost, strip ? [strip] : []);
+  };
+
+  const paintQFoot = (curAr, tel) => {
     patchChildren(rttMeterHost, [renderRttMeterStrip(curAr, init.autorate, standby)]);
+    paintDlTel(tel);
     patchChildren(qFoot, [curAr?.running
       ? h('div', { class: 'spread t-caption' },
         h('span', null, `自适应调速：${curAr.state || '运行中'} · ↓${Math.round(Number(curAr.dl_kbps || 0) / 1000)}M / ↑${Math.round(Number(curAr.ul_kbps || 0) / 1000)}M`),
@@ -230,20 +254,21 @@ function createQosController(ctx, data, npu, reload, readOnly) {
       : h('div', { class: 'spread t-caption' }, h('span', { class: 't-muted' }, '选择队列查看明细'), qosAdvSummary)]);
   };
 
-  paintQFoot(ar);
+  paintQFoot(ar, dlTelInit);
   sync();
 
   function applyQueues(fresh) {
     const st = buildQueues(fresh);
     const curAr = fresh?.sqm_live?.autorate || {};
-    lastLive = { stats: st, ar: curAr };
+    const tel = readDlTelemetry(fresh);
+    lastLive = { stats: st, ar: curAr, tel };
     patchChildren(qBody, [renderQueueSpectrum(st.queues, st.totalFlows, st.totalBytes, selection)]);
     qBadge.className = `badge badge-${st.qosAvail ? 'ok' : 'muted'}`;
     patchChildren(qBadge, [st.qosAvail ? h('span', { class: 'status-dot is-ok' }) : null, st.qosAvail ? '实时硬件计数' : '等待流量采样']);
     qMetaRight.textContent = `活跃流 ${fmtCount(st.totalFlows)} · 累计 ${fmtBytes(st.totalBytes)}`;
     patchChildren(weightSummaryHost, renderWeightCells(st.queues));
     paintReadings(st, curAr);
-    paintQFoot(curAr);
+    paintQFoot(curAr, tel);
   }
 
   async function refreshQueues() {
@@ -281,16 +306,20 @@ function createQosController(ctx, data, npu, reload, readOnly) {
           h('div', { class: 'kv-pair-2' },
             renderField('下行带宽 · Mbps', dnIn, '0 表示不限速'),
             renderField('上行带宽 · Mbps', upIn, '0 表示不限速')),
+          h('div', { class: 'field' }, h('label', null, '下行整形模式'), dlShaperSel, dlShaperHint),
           renderSwitchRow('硬件智能流控', '按应用分配队列，减少排队延迟', enChk),
-          renderSwitchRow('动态调速', '实时跟踪链路延迟，拥塞时自动微调带宽上限', arChk),
-          rttMeterHost))));
+          renderSwitchRow('动态调速', allowOverBase ? '实时跟踪链路延迟，拥塞时自动微调带宽上限（允许超基线探测）' : '实时跟踪链路延迟，拥塞时自动微调带宽上限', arChk),
+          rttMeterHost,
+          dlTelHost))));
 
   const lowlatPane = h('form', { class: 'stack', onSubmit: (e) => { e.preventDefault(); submit(); } },
     renderCard(
       cardHead('低延迟调优与队列权重', null, lowlatAdvMeta),
       h('div', { class: 'stack' },
         h('div', { class: 'field' }, h('label', null, '无线调度 · AQL'), aqlSeg),
-        h('div', { class: 'grid-2' }, renderField('TCP 拥塞控制算法', ccSel), renderField('ECN 显式拥塞通知', ecnSel)),
+        h('div', { class: 'grid-2' },
+          renderField('TCP 拥塞控制算法', ccSel),
+          renderField('ECN 显式拥塞通知', ecnSel, `默认软标记阈值 ${ecnCirPct}% · 大象流 ${elephantMb} MB`)),
         renderSwitchRow('Q0 严格优先调度', '始终优先转发 DNS 解析、语音通话与实时握手小包', sq0Chk),
         h('div', { class: 'stack stack-sm' }, h('strong', { class: 'sub-head' }, '8 队列权重矩阵'), weightSummaryHost),
         createLowlatReadout(ctx, readOnly))));

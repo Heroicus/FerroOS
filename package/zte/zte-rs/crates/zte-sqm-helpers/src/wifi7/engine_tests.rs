@@ -2377,3 +2377,112 @@ config wifi-iface 'default_radio1'
     assert!(ctx_explicit_owe.state.can_enable && ctx_explicit_owe.state.ssid == "Open5GOWE");
     assert_eq!(ctx_explicit_owe.state.encryption, "owe");
 }
+
+#[test]
+fn dfs_cac_detection_countdown_and_recovery_to_active_mlo() {
+    let _guard = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let env = TestEnvGuard::new("wifi7-dfs-cac-");
+    let mut ctx = managed_ap(&env, &[]);
+
+    // 1. Link 0 ENABLED + Link 1 state=DFS with cac_time_left_seconds=42 (links=1 during CAC)
+    env.write(
+        "iw",
+        "#!/bin/sh\n\
+         [ \"$*\" = \"dev zte-mld0 info\" ] || exit 0\n\
+         echo 'type AP\n\
+         MLD with links:\n\
+         - link ID 0\n\
+           channel 6 (2437 MHz)'\n",
+        true,
+    );
+    env.write(
+        "hostapd_cli",
+        "#!/bin/sh\n\
+         if [ \"$4\" = \"1\" ]; then\n\
+           echo 'state=DFS'\n\
+           echo 'cac_time_left_seconds=42'\n\
+         else\n\
+           echo 'state=ENABLED'\n\
+           echo 'cac_time_left_seconds=N/A'\n\
+         fi\n",
+        true,
+    );
+    ctx.prepare();
+    assert!(ctx.state.managed && ctx.state.configured);
+    assert!(!ctx.state.active);
+    assert_eq!(ctx.state.links, 1);
+    assert!(ctx.state.dfs_cac);
+    assert_eq!(ctx.state.cac_time_left_seconds, 42);
+    assert_eq!(ctx.state.link1_state, "DFS");
+    assert!(
+        ctx.state.reason.contains("42 秒") && ctx.state.reason.contains("DFS 雷达检测"),
+        "expected DFS countdown reason, got: {}",
+        ctx.state.reason
+    );
+    assert!(
+        !ctx.state.reason.contains("尚未就绪"),
+        "must not show misleading error reason during DFS CAC: {}",
+        ctx.state.reason
+    );
+    let reply = crate::wifi7::render_reply_json(&ctx.state, "");
+    assert!(reply.contains("\"dfs_cac\":true"), "{reply}");
+    assert!(reply.contains("\"cac_time_left_seconds\":42"), "{reply}");
+    assert!(reply.contains("\"link1_state\":\"DFS\""), "{reply}");
+
+    // 2. Link 1 in COUNTRY_UPDATE / HT_SCAN without numeric countdown (cac_time_left_seconds=N/A)
+    for transient_state in ["COUNTRY_UPDATE", "HT_SCAN"] {
+        env.write(
+            "hostapd_cli",
+            &format!(
+                "#!/bin/sh\n\
+                 if [ \"$4\" = \"1\" ]; then\n\
+                   echo 'state={transient_state}'\n\
+                   echo 'cac_time_left_seconds=N/A'\n\
+                 else\n\
+                   echo 'state=ENABLED'\n\
+                   echo 'cac_time_left_seconds=N/A'\n\
+                 fi\n"
+            ),
+            true,
+        );
+        ctx.prepare();
+        assert!(!ctx.state.active);
+        assert!(ctx.state.dfs_cac, "state={transient_state} must set dfs_cac=true");
+        assert_eq!(ctx.state.cac_time_left_seconds, 0);
+        assert_eq!(ctx.state.link1_state, transient_state);
+        assert!(
+            ctx.state.reason.contains("DFS 雷达检测/信道初始化")
+                && !ctx.state.reason.contains("尚未就绪"),
+            "state={transient_state} reason={}",
+            ctx.state.reason
+        );
+    }
+
+    // 3. Recovery: both MLD links present and state=ENABLED (even with real hostapd `cac_time_left_seconds=N/A`)
+    env.write(
+        "iw",
+        "#!/bin/sh\n\
+         [ \"$*\" = \"dev zte-mld0 info\" ] || exit 0\n\
+         echo 'type AP\n\
+         MLD with links:\n\
+         - link ID 0\n\
+           channel 6 (2437 MHz)\n\
+         - link ID 1\n\
+           channel 36 (5180 MHz)'\n",
+        true,
+    );
+    env.write(
+        "hostapd_cli",
+        "#!/bin/sh\n\
+         echo 'state=ENABLED'\n\
+         echo 'cac_time_left_seconds=N/A'\n",
+        true,
+    );
+    ctx.prepare();
+    assert!(ctx.state.active, "both ENABLED links must set active=true");
+    assert_eq!(ctx.state.links, 2);
+    assert!(!ctx.state.dfs_cac, "cac_time_left_seconds=N/A must never trigger dfs_cac");
+    assert_eq!(ctx.state.cac_time_left_seconds, 0);
+    assert_eq!(ctx.state.link1_state, "ENABLED");
+    assert!(ctx.state.reason.is_empty(), "healthy active MLO should have empty reason, got: {}", ctx.state.reason);
+}

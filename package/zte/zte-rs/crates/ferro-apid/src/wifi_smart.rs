@@ -6,9 +6,10 @@
 //! - Power presets & exact dBm: `/etc/config/wireless` `wifi-device` (`txpower` deleted for
 //!   `wall`/`auto`, or numeric `1..=30` dBm for `standard`=20 / `balanced`=17 / `eco`=14 / `custom`).
 //! - Throughput booster (`off` | `level1` | `level2`): real `wifi-device` (`he_bss_color_enabled`,
-//!   `tx_burst`, `he_su_beamformer`, `he_mu_beamformer`, `he_su_beamformee`, `eht_su_beamformer`,
-//!   `eht_mu_beamformer`, `max_amsdu`) and AP `wifi-iface` (`uapsd`), strictly preserving v6.1.5
-//!   Wi-Fi 7 MLO compatibility (NEVER injecting `gcmp256`, `sae_ext_key`, `beacon_prot`, or `11r`).
+//!   `tx_burst`, `he_su_beamformer`, `he_su_beamformee`, `eht_su_beamformer`, `eht_su_beamformee`,
+//!   `mu_beamformer='0'`, `he_mu_beamformer='0'`, `eht_mu_beamformer='0'`, `max_amsdu`) and AP
+//!   `wifi-iface` (`uapsd`), strictly preserving v6.1.5 Wi-Fi 7 MLO compatibility (NEVER injecting
+//!   `gcmp256`, `sae_ext_key`, `beacon_prot`, or `11r`) and G100S OEM `MuMimoDlEnable=0` parity.
 //! - Wireless load balancing: real `/etc/config/usteer` `@usteer[0]` options
 //!   (`load_balancing_threshold`, `load_kick_enabled`, `load_kick_threshold`,
 //!   `band_steering_threshold`, `band_steering_interval`, `min_connect_snr`).
@@ -404,6 +405,62 @@ pub fn plan_zero_cac_csa_target(req: &ZeroCacCsaRequest) -> Result<ZeroCacCsaPla
     )
 }
 
+/// Dispatch a validated W5 CSA `ZeroCacCsaPlan` to `hostapd.<ifname> switch_chan`
+/// in-process via `ferro_wifi_ctl::ubus_wire`, guarding CN `EHT160` (`background_radar=0`)
+/// and falling back cleanly to `ubus call` only when the UDS socket is unavailable.
+pub fn dispatch_hostapd_switch_chan_with<F>(
+    ubus_sock: &Path,
+    ifname: &str,
+    plan: &ZeroCacCsaPlan,
+    cli_fallback: F,
+) -> Result<(), String>
+where
+    F: FnOnce(&str, &str) -> Result<(), String>,
+{
+    let htmode = format!("EHT{}", plan.bandwidth);
+    let ch_s = plan.channel.to_string();
+    let bg_s = if plan.background_radar { "1" } else { "0" };
+    ferro_wifi_ctl::guard::validate_radio_params("5g", "CN", Some(&ch_s), &htmode, None, Some(bg_s))
+        .map_err(|(_, msg)| msg)?;
+
+    let obj = format!("hostapd.{ifname}");
+    if let Ok(mut cli) = ferro_wifi_ctl::ubus_wire::UbusClient::connect(ubus_sock) {
+        let _ = cli.set_timeout(Some(std::time::Duration::from_millis(2000)));
+        let args = JsonValue::parse(&plan.ubus_switch_chan_json)
+            .map_err(|e| format!("invalid switch_chan JSON: {e}"))?;
+        if cli.call(&obj, "switch_chan", &args).is_ok() {
+            return Ok(());
+        }
+    }
+    cli_fallback(&obj, &plan.ubus_switch_chan_json)
+}
+
+/// Live in-process W5 CSA `switch_chan` dispatcher (zero fork when `ubus.sock` is available).
+pub fn dispatch_hostapd_switch_chan(ifname: &str, plan: &ZeroCacCsaPlan) -> Result<(), String> {
+    dispatch_hostapd_switch_chan_with(
+        Path::new(ferro_wifi_ctl::ubus_wire::DEFAULT_UBUS_SOCK),
+        ifname,
+        plan,
+        |obj, payload| {
+            let (code, stdout, stderr) = crate::live_hw::run_cmd_capture_timeout(
+                "ubus",
+                &["call", obj, "switch_chan", payload],
+                2000,
+            )?;
+            if code == 0 {
+                Ok(())
+            } else {
+                let msg = if stderr.trim().is_empty() {
+                    stdout.trim()
+                } else {
+                    stderr.trim()
+                };
+                Err(format!("ubus call {obj} switch_chan failed (exit={code}): {msg}"))
+            }
+        },
+    )
+}
+
 /// Intuitive TX power preset aligned with OEM `net_11n_conf_t.gch` (200%/100%/80%/60%)
 /// plus explicit custom dBm mode.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -569,10 +626,12 @@ struct BoosterParamsSnapshot {
     tx_burst: String,
     uapsd: bool,
     qos_map_set: String,
+    mu_beamformer: bool,
     he_su_beamformer: bool,
     he_mu_beamformer: bool,
     he_su_beamformee: bool,
     eht_su_beamformer: bool,
+    eht_su_beamformee: bool,
     eht_mu_beamformer: bool,
     max_amsdu: bool,
 }
@@ -782,10 +841,12 @@ fn detect_booster_state(pkg: &UciPackage) -> (BoosterLevel, BoosterParamsSnapsho
             .map(str::trim)
             .unwrap_or("");
         let has_burst = burst_raw == "2.0" || burst_raw == "2";
+        let mu_bf = is_truthy(r.get("mu_beamformer"));
         let he_su_bf = is_truthy(r.get("he_su_beamformer"));
         let he_mu_bf = is_truthy(r.get("he_mu_beamformer"));
         let he_su_be = is_truthy(r.get("he_su_beamformee"));
         let eht_su_bf = is_truthy(r.get("eht_su_beamformer"));
+        let eht_su_be = is_truthy(r.get("eht_su_beamformee"));
         let eht_mu_bf = is_truthy(r.get("eht_mu_beamformer"));
         let max_amsdu = is_truthy(r.get("max_amsdu"));
 
@@ -793,14 +854,16 @@ fn detect_booster_state(pkg: &UciPackage) -> (BoosterLevel, BoosterParamsSnapsho
         if params.tx_burst.is_empty() && !burst_raw.is_empty() {
             params.tx_burst = burst_raw.to_string();
         }
+        params.mu_beamformer |= mu_bf;
         params.he_su_beamformer |= he_su_bf;
         params.he_mu_beamformer |= he_mu_bf;
         params.he_su_beamformee |= he_su_be;
         params.eht_su_beamformer |= eht_su_bf;
+        params.eht_su_beamformee |= eht_su_be;
         params.eht_mu_beamformer |= eht_mu_bf;
         params.max_amsdu |= max_amsdu;
 
-        let is_l2 = color && has_burst && he_su_bf && he_mu_bf && he_su_be && max_amsdu;
+        let is_l2 = color && has_burst && he_su_bf && he_su_be && max_amsdu;
         let is_l1 = color && has_burst;
         if is_l2 {
             any_l2 = true;
@@ -836,10 +899,23 @@ fn detect_booster_state(pkg: &UciPackage) -> (BoosterLevel, BoosterParamsSnapsho
     (level, params)
 }
 
+fn is_usteer_present(sysroot: Option<&Path>) -> bool {
+    if resolve_in_sysroot(sysroot, "/etc/config/usteer").exists() {
+        return true;
+    }
+    // Keep `usteer_present` true when either `/sbin/usteerd` (real binary or symlink)
+    // OR the pure-Rust multicall `/usr/sbin/zte-core` (`usteerd` applet) is installed.
+    for rel in ["/sbin/usteerd", "/usr/sbin/usteerd"] {
+        if std::fs::symlink_metadata(resolve_in_sysroot(sysroot, rel)).is_ok() {
+            return true;
+        }
+    }
+    resolve_in_sysroot(sysroot, "/usr/sbin/zte-core").exists()
+}
+
 fn read_load_balance_state(sysroot: Option<&Path>) -> LoadBalanceState {
     let root = sysroot.unwrap_or_else(|| Path::new("/"));
-    let usteer_path = resolve_in_sysroot(sysroot, "/etc/config/usteer");
-    let present = usteer_path.exists();
+    let present = is_usteer_present(sysroot);
     let pkg = UciPackage::load_or_empty(root, "usteer").ok();
     let sec = pkg
         .as_ref()
@@ -1011,10 +1087,12 @@ fn write_snapshot_fields(w: &mut JsonWriter, snap: &SmartTuningSnapshot, board: 
     w.kv_str("tx_burst", &snap.booster_params.tx_burst);
     w.kv_bool("uapsd", snap.booster_params.uapsd);
     w.kv_str("qos_map_set", &snap.booster_params.qos_map_set);
+    w.kv_bool("mu_beamformer", snap.booster_params.mu_beamformer);
     w.kv_bool("he_su_beamformer", snap.booster_params.he_su_beamformer);
     w.kv_bool("he_mu_beamformer", snap.booster_params.he_mu_beamformer);
     w.kv_bool("he_su_beamformee", snap.booster_params.he_su_beamformee);
     w.kv_bool("eht_su_beamformer", snap.booster_params.eht_su_beamformer);
+    w.kv_bool("eht_su_beamformee", snap.booster_params.eht_su_beamformee);
     w.kv_bool("eht_mu_beamformer", snap.booster_params.eht_mu_beamformer);
     w.kv_bool("max_amsdu", snap.booster_params.max_amsdu);
     w.end_obj();
@@ -1440,17 +1518,22 @@ fn apply_wireless_mutations(
         }
     }
 
-    // 2. Apply Throughput Booster (`off` | `level1` | `level2`) — strictly preserving MLO compatibility
+    // 2. Apply Throughput Booster (`off` | `level1` | `level2`) — strictly preserving MLO
+    //    compatibility and G100S OEM `MuMimoDlEnable=0` (`mu_beamformer=0`, `he_mu_beamformer=0`,
+    //    `eht_mu_beamformer=0` while keeping SU beamformer/beamformee enabled).
     if let Some(level) = parsed.booster_level {
-        const LEVEL2_ONLY_KEYS: &[&str] = &[
+        const LEVEL2_SU_KEYS: &[&str] = &[
             "he_su_beamformer",
-            "he_mu_beamformer",
             "he_su_beamformee",
             "eht_su_beamformer",
-            "eht_mu_beamformer",
+            "eht_su_beamformee",
             "max_amsdu",
         ];
+        const MU_BF_KEYS: &[&str] = &["mu_beamformer", "he_mu_beamformer", "eht_mu_beamformer"];
+        let keep_oem_mu_off = board.wifi_chipset.eq_ignore_ascii_case("MT7993");
         for (_, uci_ref, _, htmode) in &radio_meta {
+            let enable_eht_bf =
+                board.wifi_mlo_supported || htmode.to_ascii_uppercase().starts_with("EHT");
             match level {
                 BoosterLevel::Off => {
                     for key in ["he_bss_color_enabled", "tx_burst"] {
@@ -1458,8 +1541,17 @@ fn apply_wireless_mutations(
                             changed = true;
                         }
                     }
-                    for key in LEVEL2_ONLY_KEYS {
+                    for key in LEVEL2_SU_KEYS {
                         if pkg.delete_option(uci_ref, key) {
+                            changed = true;
+                        }
+                    }
+                    for key in MU_BF_KEYS {
+                        if keep_oem_mu_off {
+                            if pkg.get(uci_ref, key) == Some("1") && pkg.set(uci_ref, key, "0") {
+                                changed = true;
+                            }
+                        } else if pkg.delete_option(uci_ref, key) {
                             changed = true;
                         }
                     }
@@ -1471,8 +1563,17 @@ fn apply_wireless_mutations(
                     if pkg.set(uci_ref, "tx_burst", "2.0") {
                         changed = true;
                     }
-                    for key in LEVEL2_ONLY_KEYS {
+                    for key in LEVEL2_SU_KEYS {
                         if pkg.delete_option(uci_ref, key) {
+                            changed = true;
+                        }
+                    }
+                    for key in MU_BF_KEYS {
+                        if keep_oem_mu_off {
+                            if pkg.get(uci_ref, key) == Some("1") && pkg.set(uci_ref, key, "0") {
+                                changed = true;
+                            }
+                        } else if pkg.delete_option(uci_ref, key) {
                             changed = true;
                         }
                     }
@@ -1481,8 +1582,9 @@ fn apply_wireless_mutations(
                     for (k, v) in [
                         ("he_bss_color_enabled", "1"),
                         ("tx_burst", "2.0"),
+                        ("mu_beamformer", "0"),
                         ("he_su_beamformer", "1"),
-                        ("he_mu_beamformer", "1"),
+                        ("he_mu_beamformer", "0"),
                         ("he_su_beamformee", "1"),
                         ("max_amsdu", "1"),
                     ] {
@@ -1490,15 +1592,21 @@ fn apply_wireless_mutations(
                             changed = true;
                         }
                     }
-                    let enable_eht_bf =
-                        board.wifi_mlo_supported || htmode.to_ascii_uppercase().starts_with("EHT");
-                    for key in ["eht_su_beamformer", "eht_mu_beamformer"] {
-                        if enable_eht_bf {
-                            if pkg.set(uci_ref, key, "1") {
+                    if enable_eht_bf {
+                        for (k, v) in [
+                            ("eht_su_beamformer", "1"),
+                            ("eht_su_beamformee", "1"),
+                            ("eht_mu_beamformer", "0"),
+                        ] {
+                            if pkg.set(uci_ref, k, v) {
                                 changed = true;
                             }
-                        } else if pkg.delete_option(uci_ref, key) {
-                            changed = true;
+                        }
+                    } else {
+                        for key in ["eht_su_beamformer", "eht_su_beamformee", "eht_mu_beamformer"] {
+                            if pkg.delete_option(uci_ref, key) {
+                                changed = true;
+                            }
                         }
                     }
                 }
@@ -2432,18 +2540,29 @@ config usteer
         for radio in ["radio0", "radio1"] {
             assert_eq!(wl2.get(radio, "he_bss_color_enabled"), Some("1"));
             assert_eq!(wl2.get(radio, "tx_burst"), Some("2.0"));
+            assert_eq!(wl2.get(radio, "mu_beamformer"), Some("0"));
             assert_eq!(wl2.get(radio, "he_su_beamformer"), Some("1"));
-            assert_eq!(wl2.get(radio, "he_mu_beamformer"), Some("1"));
+            assert_eq!(wl2.get(radio, "he_mu_beamformer"), Some("0"));
             assert_eq!(wl2.get(radio, "he_su_beamformee"), Some("1"));
             assert_eq!(wl2.get(radio, "eht_su_beamformer"), Some("1"));
-            assert_eq!(wl2.get(radio, "eht_mu_beamformer"), Some("1"));
+            assert_eq!(wl2.get(radio, "eht_su_beamformee"), Some("1"));
+            assert_eq!(wl2.get(radio, "eht_mu_beamformer"), Some("0"));
             assert_eq!(wl2.get(radio, "max_amsdu"), Some("1"));
         }
         let get2 = handle_wireless_smart_tuning_get(Some(&sr), &board);
         let j2 = JsonValue::parse(&String::from_utf8(get2.body).unwrap()).unwrap();
         assert_eq!(j2.get_str("booster_level"), Some("level2"));
+        let bp2 = j2.get("booster_params").expect("booster_params");
+        assert_eq!(bp2.get_bool("he_su_beamformer"), Some(true));
+        assert_eq!(bp2.get_bool("he_su_beamformee"), Some(true));
+        assert_eq!(bp2.get_bool("eht_su_beamformer"), Some(true));
+        assert_eq!(bp2.get_bool("eht_su_beamformee"), Some(true));
+        assert_eq!(bp2.get_bool("mu_beamformer"), Some(false));
+        assert_eq!(bp2.get_bool("he_mu_beamformer"), Some(false));
+        assert_eq!(bp2.get_bool("eht_mu_beamformer"), Some(false));
 
-        // 3. Downgrade back to off cleanly removes booster overrides
+        // 3. Downgrade back to off cleanly removes SU booster overrides while preserving
+        //    MT7993 OEM `MuMimoDlEnable=0` guards (`'0'`) so hostapd never re-advertises MU-BF.
         let r3 = handle_wireless_smart_tuning_post(
             &post_req(r#"{"booster_level":"off"}"#),
             Some(&sr),
@@ -2457,8 +2576,13 @@ config usteer
             assert_eq!(wl3.get(radio, "he_bss_color_enabled"), None);
             assert_eq!(wl3.get(radio, "tx_burst"), None);
             assert_eq!(wl3.get(radio, "he_su_beamformer"), None);
+            assert_eq!(wl3.get(radio, "he_su_beamformee"), None);
             assert_eq!(wl3.get(radio, "eht_su_beamformer"), None);
+            assert_eq!(wl3.get(radio, "eht_su_beamformee"), None);
             assert_eq!(wl3.get(radio, "max_amsdu"), None);
+            assert_eq!(wl3.get(radio, "mu_beamformer"), Some("0"));
+            assert_eq!(wl3.get(radio, "he_mu_beamformer"), Some("0"));
+            assert_eq!(wl3.get(radio, "eht_mu_beamformer"), Some("0"));
         }
 
         let _ = fs::remove_dir_all(&sr);
@@ -2714,11 +2838,13 @@ config wifi-iface 'default_radio1'
         let wl = UciPackage::load(&sr, "wireless").unwrap();
         assert_eq!(wl.get("radio0", "txpower"), Some("14"));
         assert_eq!(wl.get("radio1", "txpower"), Some("18"));
+        assert_eq!(wl.get("radio1", "mu_beamformer"), Some("0"));
         assert_eq!(wl.get("radio1", "he_su_beamformer"), Some("1"));
-        assert_eq!(wl.get("radio1", "he_mu_beamformer"), Some("1"));
+        assert_eq!(wl.get("radio1", "he_mu_beamformer"), Some("0"));
         assert_eq!(wl.get("radio1", "he_su_beamformee"), Some("1"));
         assert_eq!(wl.get("radio1", "max_amsdu"), Some("1"));
         assert_eq!(wl.get("radio1", "eht_su_beamformer"), None);
+        assert_eq!(wl.get("radio1", "eht_su_beamformee"), None);
         assert_eq!(wl.get("radio1", "eht_mu_beamformer"), None);
         assert_eq!(wl.get("default_radio1", "uapsd_advertisement_enabled"), Some("1"));
         assert_eq!(wl.get("default_radio1", "uapsd"), None);
@@ -3124,5 +3250,92 @@ config wifi-iface 'default_radio1'
             radar_blocked: false,
         });
         assert!(plan_zero_cac_csa_target(&req_unii2c).is_err());
+
+        // In-process ubus_wire dispatch for hostapd.* switch_chan + guard rejection of background_radar=true
+        let mut bad_plan = plan_80.clone();
+        bad_plan.bandwidth = 160;
+        bad_plan.background_radar = true;
+        assert!(dispatch_hostapd_switch_chan_with(
+            Path::new("/nonexistent/ubus.sock"),
+            "phy0.1-ap0",
+            &bad_plan,
+            |_, _| Ok(()),
+        )
+        .is_err());
+
+        let sock = std::env::temp_dir().join(format!(
+            "ferro-csa-ubus-{}.sock",
+            std::process::id()
+        ));
+        let _ = fs::remove_file(&sock);
+        let listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+        let srv = std::thread::spawn(move || {
+            use ferro_wifi_ctl::ubus_wire::*;
+            let (mut conn, _) = listener.accept().unwrap();
+            UbusFrame::new(UBUS_MSG_HELLO, 0, 0x0010_0003, Vec::new())
+                .write_to(&mut conn)
+                .unwrap();
+            while let Ok(frame) = UbusFrame::read_from(&mut conn) {
+                match frame.hdr.msg_type {
+                    UBUS_MSG_LOOKUP => {
+                        let mut d = BlobBuf::new();
+                        d.put_str(UBUS_ATTR_OBJPATH, "hostapd.phy0.1-ap0");
+                        d.put_u32(UBUS_ATTR_OBJID, 0x5151);
+                        d.put_u32(UBUS_ATTR_OBJTYPE, 0x5152);
+                        UbusFrame::new(UBUS_MSG_DATA, frame.hdr.seq, 0, d.into_bytes())
+                            .write_to(&mut conn)
+                            .unwrap();
+                        let mut s = BlobBuf::new();
+                        s.put_u32(UBUS_ATTR_STATUS, UBUS_STATUS_OK);
+                        UbusFrame::new(UBUS_MSG_STATUS, frame.hdr.seq, 0, s.into_bytes())
+                            .write_to(&mut conn)
+                            .unwrap();
+                    }
+                    UBUS_MSG_INVOKE => {
+                        let method = frame
+                            .find_attr(UBUS_ATTR_METHOD)
+                            .and_then(|a| a.as_str())
+                            .unwrap_or("");
+                        assert_eq!(method, "switch_chan");
+                        let mut s = BlobBuf::new();
+                        s.put_u32(UBUS_ATTR_STATUS, UBUS_STATUS_OK);
+                        UbusFrame::new(UBUS_MSG_STATUS, frame.hdr.seq, 0, s.into_bytes())
+                            .write_to(&mut conn)
+                            .unwrap();
+                        break;
+                    }
+                    _ => break,
+                }
+            }
+        });
+        let mut fallback_hits = 0usize;
+        dispatch_hostapd_switch_chan_with(&sock, "phy0.1-ap0", &plan_80, |_, _| {
+            fallback_hits += 1;
+            Ok(())
+        })
+        .expect("in-process ubus_wire switch_chan");
+        assert_eq!(fallback_hits, 0);
+        srv.join().unwrap();
+        let _ = fs::remove_file(&sock);
+    }
+
+    #[test]
+    fn usteer_present_stays_true_for_sbin_symlink_and_zte_core_applet() {
+        // 1. Neither config nor binaries -> false
+        let sr_empty = make_sysroot("usteer_present_empty", SAMPLE_WIRELESS_MLO, None);
+        assert!(!read_load_balance_state(Some(&sr_empty)).usteer_present);
+
+        // 2. `/sbin/usteerd` symlink present (even without /etc/config/usteer) -> true
+        fs::create_dir_all(sr_empty.join("sbin")).unwrap();
+        std::os::unix::fs::symlink("/usr/sbin/zte-core", sr_empty.join("sbin/usteerd")).unwrap();
+        assert!(read_load_balance_state(Some(&sr_empty)).usteer_present);
+        let _ = fs::remove_dir_all(&sr_empty);
+
+        // 3. `/usr/sbin/zte-core` multicall binary present (without /sbin/usteerd or config) -> true
+        let sr_core = make_sysroot("usteer_present_core", SAMPLE_WIRELESS_MLO, None);
+        fs::create_dir_all(sr_core.join("usr/sbin")).unwrap();
+        fs::write(sr_core.join("usr/sbin/zte-core"), b"elf").unwrap();
+        assert!(read_load_balance_state(Some(&sr_core)).usteer_present);
+        let _ = fs::remove_dir_all(&sr_core);
     }
 }

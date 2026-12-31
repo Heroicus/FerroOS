@@ -10,6 +10,10 @@ import tempfile
 import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
+if __package__:
+    from .mt76_source import LINUX_ERRNO_SHIM, kcore_link_args
+else:
+    from mt76_source import LINUX_ERRNO_SHIM, kcore_link_args
 MT76 = ROOT / "package/kernel/mt76"
 WOE = MT76 / "woe"
 PATCH_233 = WOE / "patches/233-mt7996-woe-mlo-tx-ba-def-wcid.patch"
@@ -71,58 +75,66 @@ class AndroidWifi7FixesTests(unittest.TestCase):
         src = ZTE_WOE_C.read_text()
         fn = extract_c_function(src, "mt7996_zte_woe_check_tx_ba")
 
-        # Guardrail 1: def_wcid normalization across idx, ampdu_state, and rate-limit
+        # Guardrail 1: def_wcid normalization across idx, ampdu_state, and Rust BA FFI
         self.assertIn("def_wcid = READ_ONCE(wcid->def_wcid) ?: wcid;", fn)
-        self.assertIn("idx = def_wcid->idx;", fn)
-        self.assertIn("idx >= MT7996_ZTE_WOE_WTBL_MAX", fn)
-        self.assertIn("test_bit(tid, &def_wcid->ampdu_state)", fn)
-        self.assertIn("test_and_set_bit(tid, &def_wcid->ampdu_state)", fn)
-        self.assertIn("clear_bit(tid, &def_wcid->ampdu_state)", fn)
+        self.assertIn("req.def_wcid_idx = READ_ONCE(wcid->def_wcid) ? def_wcid->idx : FWK_WCID_NONE;", fn)
+        self.assertIn("req.ampdu_state_mask = (u16)(READ_ONCE(def_wcid->ampdu_state) & 0xffU);", fn)
+        self.assertIn("ferro_wifi_ba_check_tid(ctx->kcore, &req,", fn)
+        self.assertIn("dec != FWK_BA_DECISION_START_SESSION", fn)
+        self.assertIn("test_and_set_bit(out_tid, &def_wcid->ampdu_state)", fn)
+        self.assertIn("clear_bit(out_tid, &def_wcid->ampdu_state)", fn)
         self.assertNotIn("&wcid->ampdu_state", fn)
-        self.assertNotIn("idx = wcid->idx;", fn)
+        self.assertNotIn("\tidx = wcid->idx;", fn)
 
-        # Guardrail 2: NULL-safe sta check before drv_priv and strict STR MLO gates
-        sta_check_pos = fn.find("if (!sta || !sta->wme)")
-        drv_priv_pos = fn.find("(void *)sta->drv_priv")
-        self.assertNotEqual(sta_check_pos, -1)
-        self.assertNotEqual(drv_priv_pos, -1)
-        self.assertLess(sta_check_pos, drv_priv_pos)
+        # Guardrail 2: NULL-safe sta check before drv_priv and strict STR MLO request fields
+        sta_pos = fn.find("sta = wcid_to_sta(def_wcid);")
+        msta_pos = fn.find("msta = sta ? (void *)sta->drv_priv : NULL;")
+        self.assertNotEqual(sta_pos, -1)
+        self.assertNotEqual(msta_pos, -1)
+        self.assertLess(sta_pos, msta_pos)
 
         for marker in (
-            "if (sta->mlo)",
-            "!mt7996_zte_woe_mlo_target(sta)",
-            "def_wcid != &msta->deflink.wcid",
-            "!READ_ONCE(msta->deflink.woe_vport)",
-            "!READ_ONCE(msta->deflink.woe_mld_secure)",
-            "!(sta->deflink.eht_cap.has_eht || sta->deflink.he_cap.has_he)",
-            "!(sta->deflink.ht_cap.ht_supported ||",
+            "req.sta_wme = sta && sta->wme;",
+            "req.is_mlo = sta && sta->mlo;",
+            "req.mlo_target = sta && mt7996_zte_woe_mlo_target(sta);",
+            "req.def_is_deflink = msta && def_wcid == &msta->deflink.wcid;",
+            "req.woe_vport = msta ? READ_ONCE(msta->deflink.woe_vport) : 0;",
+            "req.woe_mld_secure = msta && READ_ONCE(msta->deflink.woe_mld_secure);",
+            "req.has_ht = sta && sta->deflink.ht_cap.ht_supported;",
+            "req.has_he = sta && sta->deflink.he_cap.has_he;",
+            "req.has_eht = sta && sta->deflink.eht_cap.has_eht;",
         ):
             self.assertIn(marker, fn)
 
     def test_p1_3_check_tx_ba_runtime_behavior(self):
-        """Compile and run the real mt7996_zte_woe_check_tx_ba() against all guardrails."""
+        """Compile and run real mt7996_zte_woe_check_tx_ba() linked against host ferro-wifi-kcore."""
         src = ZTE_WOE_C.read_text()
         fn = extract_c_function(src, "mt7996_zte_woe_check_tx_ba")
 
         harness = r'''
 #include <assert.h>
+#include <errno.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
+#include "ferro_wifi_kcore.h"
+''' + LINUX_ERRNO_SHIM + r'''
 
 typedef uint8_t u8;
 typedef uint16_t u16;
 typedef uint32_t u32;
+typedef uint64_t u64;
 
-#define MT7996_ZTE_WOE_WTBL_MAX 1024
-#define HZ 100UL
-#define MT7996_ZTE_WOE_BA_START_JIFFIES HZ
+#define MT7996_ZTE_WOE_WTBL_MAX FWK_WTBL_MAX
 #define READ_ONCE(x) (x)
 #define WRITE_ONCE(x, v) ((x) = (v))
-#define time_before(a, b) ((long)((a) - (b)) < 0)
+#define spin_lock_irqsave(l, f) do { assert(!*(l)); *(l) = 1; (f) = 1; } while (0)
+#define spin_unlock_irqrestore(l, f) do { assert(*(l) && (f)); *(l) = 0; } while (0)
 
-static unsigned long jiffies = 1000UL;
+static u64 mock_now_us = 5000000ULL;
+static u64 mt7996_woe_now_us(void) { return mock_now_us; }
 static int rcu_depth;
 static void rcu_read_lock(void) { rcu_depth++; }
 static void rcu_read_unlock(void) { assert(rcu_depth > 0); rcu_depth--; }
@@ -182,7 +194,8 @@ struct ieee80211_sta {
 
 struct mt7996_zte_woe_ctx {
 	bool active;
-	unsigned long ba_start_next[MT7996_ZTE_WOE_WTBL_MAX];
+	struct ferro_wifi_ctx *kcore;
+	int ba_lock;
 };
 
 struct mt7996_dev {
@@ -229,9 +242,18 @@ struct test_fixture {
 	struct mt76_wcid stray_def;
 };
 
+static u8 *kcore_buf;
+static size_t kcore_sz;
+
 static void reset_fixture(struct test_fixture *f, bool mlo)
 {
+	struct fwk_config cfg;
+
 	memset(f, 0, sizeof(*f));
+	memset(kcore_buf, 0, kcore_sz);
+	ferro_wifi_config_default(&cfg);
+	assert(ferro_wifi_ctx_init(kcore_buf, kcore_sz, &cfg) == 0);
+	f->ctx.kcore = (struct ferro_wifi_ctx *)kcore_buf;
 	f->ctx.active = true;
 	f->dev.mt76.woe = &f->ctx;
 	f->sta.wme = true;
@@ -255,12 +277,16 @@ static void reset_fixture(struct test_fixture *f, bool mlo)
 	mock_start_calls = 0;
 	mock_last_sta = NULL;
 	mock_last_tid = 0xff;
-	jiffies = 5000UL;
+	mock_now_us = 5000000ULL;
 }
 
 int main(void)
 {
 	struct test_fixture f;
+
+	kcore_sz = ferro_wifi_ctx_size();
+	kcore_buf = calloc(1, kcore_sz);
+	assert(kcore_buf != NULL);
 
 	/* 1. Authorized STR MLO peer triggered via secondary link WCID */
 	reset_fixture(&f, true);
@@ -269,28 +295,25 @@ int main(void)
 	assert(mock_last_sta == &f.sta && mock_last_tid == 0);
 	assert(test_bit(0, &f.sta.drv_priv[0].deflink.wcid.ampdu_state));
 	assert(!test_bit(0, &f.sec_wcid.ampdu_state));
-	assert(f.ctx.ba_start_next[42] != 0);
-	assert(f.ctx.ba_start_next[77] == 0);
-	assert(rcu_depth == 0);
+	assert(rcu_depth == 0 && f.ctx.ba_lock == 0);
 
 	/* Repeated secondary TX_FREE does not re-trigger once def_wcid bit is set */
-	jiffies += 500;
+	mock_now_us += 5000000ULL;
 	mt7996_zte_woe_check_tx_ba(&f.dev, &f.sec_wcid, 0);
 	assert(mock_start_calls == 1);
 
-	/* 2. Failed BA start clears def_wcid bit and honors def_wcid rate-limit */
+	/* 2. Failed BA start clears def_wcid bit and honors def_wcid 1s rate-limit */
 	reset_fixture(&f, true);
 	mock_start_ret = -EBUSY;
 	mt7996_zte_woe_check_tx_ba(&f.dev, &f.sec_wcid, 0);
 	assert(mock_start_calls == 1);
 	assert(!test_bit(0, &f.sta.drv_priv[0].deflink.wcid.ampdu_state));
-	assert(f.ctx.ba_start_next[42] != 0);
-	/* Within backoff window: suppressed */
-	jiffies += 10;
+	/* Within 1s backoff window: suppressed */
+	mock_now_us += 100000ULL;
 	mt7996_zte_woe_check_tx_ba(&f.dev, &f.sec_wcid, 0);
 	assert(mock_start_calls == 1);
-	/* After backoff window: retried and succeeds */
-	jiffies += HZ;
+	/* After 1s backoff window: retried and succeeds */
+	mock_now_us += 1000000ULL;
 	mock_start_ret = 0;
 	mt7996_zte_woe_check_tx_ba(&f.dev, &f.sec_wcid, 0);
 	assert(mock_start_calls == 2);
@@ -370,10 +393,11 @@ int main(void)
 	mt7996_zte_woe_check_tx_ba(&f.dev, &f.sta.drv_priv[0].deflink.wcid, 0);
 	assert(mock_start_calls == 0);
 
+	free(kcore_buf);
 	return 0;
 }
 '''
-        harness = "#include <errno.h>\n" + harness
+        cflags, ldflags = kcore_link_args("ferro-wifi-kcore")
         with tempfile.TemporaryDirectory() as tmp:
             binary = Path(tmp) / "check_tx_ba_test"
             subprocess.run(
@@ -383,9 +407,13 @@ int main(void)
                     "-Wall",
                     "-Wextra",
                     "-Werror",
+                    *cflags,
                     "-x",
                     "c",
                     "-",
+                    "-x",
+                    "none",
+                    *ldflags,
                     "-o",
                     str(binary),
                 ],
@@ -480,7 +508,8 @@ int main(void)
             self.assertEqual(vals, sorted(vals), f"Non-monotonic {field}: {vals}")
         ecwmax_vals = [expected_g100[ac]["ecwmax"] for ac in ("vo", "vi", "be", "bk")]
         self.assertTrue(ecwmax_vals[0] < ecwmax_vals[1] < ecwmax_vals[2] < ecwmax_vals[3])
-        self.assertIn('"he_twt_responder=0"', mesh_src)
+        self.assertIn('w.set(dev, "he_twt_responder", target)', mesh_src)
+        self.assertIn('extracted_twt.unwrap_or("0")', mesh_src)
         self.assertNotIn('w.set(dev, "tx_burst", "0")', mesh_src)
         self.assertNotIn('w.set(dev, "vht_txop_ps", "0")', mesh_src)
         self.assertNotIn('w.set(iface, "dtim_period", "1")', mesh_src)
@@ -488,7 +517,11 @@ int main(void)
 
     def test_target_build_preserves_firmware_and_woe_hooks(self):
         mk = MT76_MAKEFILE.read_text()
-        self.assertIn("PKG_RELEASE:=$(if $(CONFIG_TARGET_zte_zx279133),55,4)", mk)
+        mk_rel = re.search(
+            r"PKG_RELEASE:=\$\(if \$\(CONFIG_TARGET_zte_zx279133\),(\d+),4\)", mk
+        )
+        self.assertIsNotNone(mk_rel)
+        self.assertGreaterEqual(int(mk_rel.group(1)), 56)
         self.assertIn("PKG_SOURCE_DATE:=2026-12-17", mk)
         self.assertIn("PKG_SOURCE_VERSION:=8ff5a5a13ace9dc7156bd53644243b30d9ef7df9", mk)
         self.assertIn("PKG_MIRROR_HASH:=0d3830403a1e03c10671eedf0cce4ad17f71132f69377de5bc839f2c2fea5e21", mk)

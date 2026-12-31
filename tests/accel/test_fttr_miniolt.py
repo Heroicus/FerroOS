@@ -766,58 +766,18 @@ int main(int argc, char **argv)
                         state_dir / 'state.json'], check=True, timeout=10)
 
     def test_ux3326s_fttr_spi_status_merge(self):
-        harness = self.root / 'test_fttr_merge.c'
-        harness.write_text('''
-#include <assert.h>
-#include <stdio.h>
-#include <string.h>
-#include <sys/stat.h>
-#include "zte_pon_shm.h"
-#include "ux3326s_fttr.h"
-
-static void put(const char *p, const char *s)
-{
-    FILE *fp = fopen(p, "w");
-    assert(fp && fputs(s, fp) >= 0 && !fclose(fp));
-}
-
-int main(void)
-{
-    struct zte_fttr_status st = { 0 };
-    char json[2048];
-    assert(mkdir("spi4.2", 0700) == 0);
-    assert(mkdir("spi4.2/of_node", 0700) == 0);
-    put("spi4.2/of_node/compatible", "zte,zx279201");
-    put("spi4.2/miniolt_serdes", "enabled=1 pll_locked=1 rx_los=0 cdr_locked=1\\n");
-    put("spi4.2/miniolt_gpon", "urxr_init_done=1 udbr_init_done=1\\n");
-    put("spi4.2/fttr_status",
-        "ready=1 chip_id=0x201d0000 uid=000000000000000000000000\\n"
-        "miniolt_status=0x00000000 init_sta=0x00000007 serdes_rst=0x00000000 optical_state=0x00000002\\n"
-        "pon_abs=0 bob_reset_n=1 tx_disable=1 fttr_ctrl_en=1 pon_configured=1 compat_active=1\\n"
-        "pon_serdes_mode=0x00200101 serdes_pll=0x00000003 serdes_rxlos=0x00000000\\n"
-        "die_temp_efuse=0x00000000 die_temp_raw=0x00000000\\n"
-        "dtx_tx_cfg=0x00000007 opt_ctrl_cfg=0x00000000 laser_allowed=0\\n");
-
-    assert(zte_fttr_read_spi(".", &st.zx201));
-    assert(st.zx201.present && st.zx201.ready && st.zx201.tx_disable);
-    assert(st.zx201.chip_id == 0x201d0000U);
-    assert(st.zx201.fttr_ctrl_en && !st.zx201.pon_abs && st.zx201.bob_reset_n);
-    assert((st.zx201.flags & (ZTE_FTTR_READY_VALID | ZTE_FTTR_TX_VALID |
-                              ZTE_FTTR_SERDES_VALID | ZTE_FTTR_GPON_VALID)) ==
-           (ZTE_FTTR_READY_VALID | ZTE_FTTR_TX_VALID |
-            ZTE_FTTR_SERDES_VALID | ZTE_FTTR_GPON_VALID));
-    st.present = true;
-    assert(zte_fttr_format_json(&st, json, sizeof(json)) > 0);
-    assert(strstr(json, "\\"tx_disable\\":true"));
-    assert(strstr(json, "\\"fttr_ctrl_en\\":true"));
-    assert(strstr(json, "\\"chip_id\\":\\"0x201d0000\\""));
-    return 0;
-}
-''')
-        exe = self.cc([PON_TOOLS / 'src/ux3326s_fttr.c', harness],
-                      'test_fttr_merge',
-                      extra_args=[f'-I{PON_TOOLS / "src"}'], libs=['-lm'])
-        subprocess.run([exe], cwd=self.root, check=True, timeout=10)
+        # Legacy C ux3326s_fttr.c is retired; pure-Rust zte-pon-core owns FTTR SPI status merge.
+        self.assertFalse((PON_TOOLS / 'src/ux3326s_fttr.c').exists())
+        self.assertTrue((PON_TOOLS / 'src/zte_pon_shm.h').is_file())
+        io_rs = (ROOT / 'package/zte/zte-rs/crates/zte-pon-core/src/ux3326s_fttr/io.rs').read_text()
+        for attr in ('miniolt_serdes', 'miniolt_gpon', 'fttr_status'):
+            self.assertIn(attr, io_rs)
+        subprocess.run(
+            ['cargo', 'test', '--manifest-path', str(ROOT / 'package/zte/zte-rs/Cargo.toml'),
+             '-p', 'zte-pon-core', '--test', 'pon_core_parity', '--offline', '--locked',
+             '--', 'test_ux3326s_fttr_math_ddm_and_laser_interlock'],
+            cwd=ROOT, check=True, timeout=60,
+        )
 
     def test_scripts_trap_laser_off_and_import_oem(self):
         for name in ('run-miniolt.sh', 'zte-miniolt.init', 'zte-miniolt-ctl'):
@@ -988,11 +948,16 @@ int main(void)
 
     def test_pon_onus_mk_symmetric_sp_packages(self):
         txt = PON_ONUS.read_text()
+        common_block = txt.split('ZTE_ONU_COMMON_PACKAGES :=', 1)[1].split('\n\n', 1)[0]
         s_block = txt.split('define Device/zte_g100s-17n3\n', 1)[1].split('endef\n', 1)[0]
         p_block = txt.split('define Device/zte_g100p-17n3-256m\n', 1)[1].split('endef\n', 1)[0]
-        for pkg in ('kmod-zte-zx279201', 'zte-miniolt', 'zte-roam-runtime'):
+        self.assertIn('zte-fttrd', common_block)
+        self.assertNotIn('zte-miniolt', common_block)
+        for pkg in ('kmod-zte-zx279201', 'zte-roam-runtime'):
             self.assertIn(pkg, s_block)
             self.assertIn(pkg, p_block)
+        self.assertNotIn('zte-miniolt', s_block)
+        self.assertNotIn('zte-miniolt', p_block)
 
 
 if __name__ == '__main__':

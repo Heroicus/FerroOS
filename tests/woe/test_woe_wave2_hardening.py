@@ -5,9 +5,9 @@ import tempfile
 import unittest
 
 if __package__:
-    from .mt76_source import MT76, PATCHES, compile_run, function, trees
+    from .mt76_source import LINUX_ERRNO_SHIM, MT76, PATCHES, compile_run, function, trees
 else:
-    from mt76_source import MT76, PATCHES, compile_run, function, trees
+    from mt76_source import LINUX_ERRNO_SHIM, MT76, PATCHES, compile_run, function, trees
 
 WOE_DIR = MT76 / "woe"
 WOE_C = (WOE_DIR / "zte_woe.c").read_text()
@@ -23,18 +23,25 @@ class WoeWave2HardeningTests(unittest.TestCase):
 #include <stdbool.h>
 #include <stdint.h>
 #include <stddef.h>
+#include <stdlib.h>
+#include <string.h>
+#include "ferro_wifi_kcore.h"
+""" + LINUX_ERRNO_SHIM + r"""
 
+typedef uint8_t u8;
 typedef uint16_t u16;
-#define HZ 100UL
-#define MT7996_ZTE_WOE_WTBL_MAX 1024U
-#define MT7996_ZTE_WOE_STA_POLL_JIFFIES (HZ / 4)
+typedef uint32_t u32;
+typedef uint64_t u64;
+#define MT7996_ZTE_WOE_WTBL_MAX FWK_WTBL_MAX
 #define READ_ONCE(x) (x)
 #define WRITE_ONCE(x, v) ((x) = (v))
-#define time_before(a, b) ((long)((a) - (b)) < 0)
+#define spin_lock_irqsave(l, f) do { assert(!*(l)); *(l) = 1; (f) = 1; } while (0)
+#define spin_unlock_irqrestore(l, f) do { assert(*(l) && (f)); *(l) = 0; } while (0)
 
 struct mt7996_zte_woe_ctx {
+    struct ferro_wifi_ctx *kcore;
     bool active;
-    unsigned long sta_poll_next[MT7996_ZTE_WOE_WTBL_MAX];
+    int wtbl_poll_lock;
 };
 struct mt76_dev {
     struct mt7996_zte_woe_ctx *woe;
@@ -43,59 +50,63 @@ struct mt7996_dev {
     struct mt76_dev mt76;
 };
 
-static unsigned long jiffies;
+static u64 mock_now_us;
+static u64 mt7996_woe_now_us(void) { return mock_now_us; }
 """ + fn + r"""
 int main(void) {
-    struct mt7996_zte_woe_ctx ctx = {0};
+    struct fwk_config cfg;
+    size_t kcore_sz = ferro_wifi_ctx_size();
+    u8 *kcore_buf = calloc(1, kcore_sz);
+    assert(kcore_buf != NULL);
+    ferro_wifi_config_default(&cfg);
+    assert(ferro_wifi_ctx_init(kcore_buf, kcore_sz, &cfg) == 0);
+
+    struct mt7996_zte_woe_ctx ctx = { .kcore = (struct ferro_wifi_ctx *)kcore_buf };
     struct mt7996_dev dev = {0};
 
     /* WOE NULL / inactive / out-of-range index never throttle. */
-    jiffies = 100;
+    mock_now_us = 1000000ULL;
     assert(mt7996_zte_woe_should_poll_sta(&dev, 7));
     dev.mt76.woe = &ctx;
     assert(mt7996_zte_woe_should_poll_sta(&dev, 7));
     ctx.active = true;
     assert(mt7996_zte_woe_should_poll_sta(&dev, MT7996_ZTE_WOE_WTBL_MAX));
 
-    /* Active WOE enforces 250 ms (HZ/4 = 25 ticks) window per WCID. */
+    /* Active WOE enforces 250 ms (250,000 us) window per WCID. */
     assert(mt7996_zte_woe_should_poll_sta(&dev, 7));
-    assert(ctx.sta_poll_next[7] == 125UL);
     assert(!mt7996_zte_woe_should_poll_sta(&dev, 7));
-    jiffies = 124;
+    mock_now_us = 1249999ULL;
     assert(!mt7996_zte_woe_should_poll_sta(&dev, 7));
     /* Independent WCID is unaffected. */
     assert(mt7996_zte_woe_should_poll_sta(&dev, 8));
-    /* At deadline (125), polling resumes and arms next deadline (150). */
-    jiffies = 125;
+    /* At deadline (1,250,000 us), polling resumes and arms next deadline. */
+    mock_now_us = 1250000ULL;
     assert(mt7996_zte_woe_should_poll_sta(&dev, 7));
-    assert(ctx.sta_poll_next[7] == 150UL);
     assert(!mt7996_zte_woe_should_poll_sta(&dev, 7));
 
-    /* Bind/rebind reset (sta_poll_next[wcid] = 0UL) immediately allows poll. */
-    ctx.sta_poll_next[7] = 0UL;
+    /* Bind/rebind reset (ferro_wifi_wtbl_poll_clear) immediately allows poll. */
+    ferro_wifi_wtbl_poll_clear(ctx.kcore, 7);
     assert(mt7996_zte_woe_should_poll_sta(&dev, 7));
-    assert(ctx.sta_poll_next[7] == 150UL);
+    assert(!mt7996_zte_woe_should_poll_sta(&dev, 7));
 
-    /* Jiffies wraparound where now + HZ/4 == 0UL must store 1UL, not 0UL. */
-    ctx.sta_poll_next[9] = 0UL;
-    jiffies = ULONG_MAX - MT7996_ZTE_WOE_STA_POLL_JIFFIES + 1UL;
-    assert((jiffies + MT7996_ZTE_WOE_STA_POLL_JIFFIES) == 0UL);
+    /* Near u64 wraparound still advances cleanly without stuck throttling. */
+    ferro_wifi_wtbl_poll_clear(ctx.kcore, 9);
+    mock_now_us = UINT64_MAX - 100000ULL;
     assert(mt7996_zte_woe_should_poll_sta(&dev, 9));
-    assert(ctx.sta_poll_next[9] == 1UL);
-    jiffies = ULONG_MAX;
+    mock_now_us = UINT64_MAX;
     assert(!mt7996_zte_woe_should_poll_sta(&dev, 9));
-    jiffies = 0UL;
-    assert(!mt7996_zte_woe_should_poll_sta(&dev, 9));
-    jiffies = 1UL;
+    mock_now_us = 150000ULL;
     assert(mt7996_zte_woe_should_poll_sta(&dev, 9));
+    assert(ctx.wtbl_poll_lock == 0);
+    free(kcore_buf);
     return 0;
 }
 """
         with tempfile.TemporaryDirectory() as tmp:
-            compile_run(Path(tmp), prog)
+            compile_run(Path(tmp), prog, kcore_pkg="ferro-wifi-kcore")
 
         # Verify bind reset, hot-path call sites, and unthrottled 274 periodic poll.
-        self.assertIn("WRITE_ONCE(ctx->sta_poll_next[wcid], 0UL);",
+        self.assertIn("ferro_wifi_wtbl_poll_clear(ctx->kcore, wcid);",
                       function(WOE_C, "mt7996_zte_woe_sta_update"))
         self.assertIn("bool mt7996_zte_woe_should_poll_sta(struct mt7996_dev *dev, u16 idx);",
                       WOE_H)
@@ -225,7 +236,8 @@ int main(void) {
 
     def test_security_topology_admission_denial_mld5_and_legacy_c_runtime(self):
         extracted = "\n".join(function(WOE_C, name) for name in (
-            "mt7996_mld5_members",
+            "mt7996_woe_fill_link_snap",
+            "mt7996_woe_fill_sta_snap_rcu",
             "mt7996_mld5_vport",
             "mt7996_zte_woe_sta_update",
         ))
@@ -235,20 +247,27 @@ int main(void) {
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
+#include "ferro_wifi_kcore.h"
+""" + LINUX_ERRNO_SHIM + r"""
 
 typedef uint8_t u8;
 typedef uint16_t u16;
+typedef int16_t s16;
 typedef uint32_t u32;
+typedef uint64_t u64;
 #define BIT(n) (1UL << (n))
 #define ETH_ALEN 6U
 #define IEEE80211_MLD_MAX_NUM_LINKS 15U
 #define IEEE80211_LINK_UNSPECIFIED 15U
-#define MT7996_ZTE_WOE_WTBL_MAX 1024U
+#define MT7996_ZTE_WOE_WTBL_MAX FWK_WTBL_MAX
+#define MT7996_PS_BASE FWK_PS_VPORT_BASE
+#define MT7996_PS_END FWK_PS_VPORT_END
 #define IEEE80211_OFFLOAD_ENCAP_ENABLED 1U
 enum { NL80211_IFTYPE_STATION = 1, NL80211_IFTYPE_AP = 3, NL80211_IFTYPE_AP_VLAN = 4 };
 enum { NL80211_BAND_2GHZ = 0, NL80211_BAND_5GHZ = 1 };
-enum { MT_WCID_FLAG_4ADDR, MT_WCID_FLAG_SW_CRYPTO };
+enum { MT_WCID_FLAG_4ADDR, MT_WCID_FLAG_SW_CRYPTO, MT_WCID_FLAG_PS, MT_WCID_FLAG_PS_HOLD };
 static inline bool test_bit(int nr, const unsigned long *addr) {
     return (*addr & (1UL << nr)) != 0;
 }
@@ -257,6 +276,7 @@ static inline void clear_bit(int nr, unsigned long *addr) { *addr &= ~(1UL << nr
 
 #define READ_ONCE(x) (x)
 #define WRITE_ONCE(x, y) ((x) = (y))
+#define container_of(ptr, type, member) ((type *)((char *)(ptr) - offsetof(type, member)))
 #define hweight16(x) __builtin_popcount((u16)(x))
 #define ether_addr_equal(a, b) (memcmp((a), (b), ETH_ALEN) == 0)
 #define ether_addr_copy(d, s) memcpy((d), (s), ETH_ALEN)
@@ -266,6 +286,8 @@ static inline void clear_bit(int nr, unsigned long *addr) { *addr &= ~(1UL << nr
 #define rcu_access_pointer(p) (p)
 #define mutex_lock(m) do { assert(!*(m)); *(m) = 1; } while (0)
 #define mutex_unlock(m) do { assert(*(m) == 1); *(m) = 0; } while (0)
+#define spin_lock_irqsave(l, f) do { assert(!*(l)); *(l) = 1; (f) = 1; } while (0)
+#define spin_unlock_irqrestore(l, f) do { assert(*(l) && (f)); *(l) = 0; } while (0)
 #define queue_work(...) ((void)0)
 
 struct net_device { int unused; };
@@ -283,8 +305,10 @@ struct mt7996_sta;
 struct mt7996_sta_link {
     struct mt7996_sta *sta;
     struct mt76_wcid wcid;
-    bool woe_ptk_ready, woe_mld_secure;
-    u8 woe_vport;
+    bool woe_ptk_ready, woe_mld_secure, woe_ps_sleep;
+    u8 woe_vport, woe_ps_span, woe_rx_pm;
+    int ack_signal;
+    struct { u32 flowid_mask, btwt_mask; } twt;
 };
 struct mt7996_vif_link {
     struct { struct mt76_phy *phy; struct context *ctx; u8 idx, band_idx; bool offchannel; } mt76;
@@ -292,18 +316,19 @@ struct mt7996_vif_link {
 };
 struct mt7996_vif {
     struct mt7996_vif_link deflink;
-    u32 woe_link_gen;
+    u32 woe_link_gen, woe_beacon_gen, quiet_links, attlm_stop_links, attlm_hold_links;
     u8 woe_setup_bss[2], woe_setup_bssid[2][ETH_ALEN];
 };
 struct mt7996_sta {
     struct mt7996_sta_link deflink, *link[IEEE80211_MLD_MAX_NUM_LINKS];
     struct mt7996_vif *vif;
     u8 deflink_id, seclink_id, woe_setup_id;
-    u16 woe_setup_wcid, fw_mld_idx, peer_mld_links;
+    u16 woe_setup_wcid, fw_mld_idx, peer_mld_links, tx_released_links, woe_t2lm_disabled_links;
     u8 fw_mld_link_id, fw_sec_link_id;
     u32 woe_link_gen;
     unsigned long wcid_flags;
-    bool woe_authorized, woe_mlo_pending;
+    struct { bool valid; } neg_ttlm;
+    bool woe_authorized, woe_mlo_pending, woe_t2lm_suspended;
 };
 struct ieee80211_bss_conf {
     int link_id;
@@ -331,14 +356,16 @@ struct ieee80211_sta {
     void *drv_priv;
     u8 addr[ETH_ALEN];
     unsigned valid_links;
-    bool mlo;
+    bool mlo, wme;
     struct ieee80211_link_sta deflink, *link[IEEE80211_MLD_MAX_NUM_LINKS];
 };
+struct mt7996_woe_ps_peer_glue { u64 rx_pm_ts_us[2], mcu_ps_ts_us[2]; };
 struct mt7996_zte_woe_ctx {
+    struct ferro_wifi_ctx *kcore;
     bool active, ser_in_progress;
+    int mlo_tx_lock, ba_lock, wtbl_poll_lock;
     struct { bool enabled; } bands[2];
-    unsigned long sta_poll_next[MT7996_ZTE_WOE_WTBL_MAX];
-    unsigned long ba_start_next[MT7996_ZTE_WOE_WTBL_MAX];
+    struct { int lock; struct mt7996_woe_ps_peer_glue peers[FWK_MAX_PEERS]; } ps;
 };
 struct mt76_dev {
     int mutex, dev, wq;
@@ -352,13 +379,18 @@ struct mt7996_dev {
     int reset_work;
 };
 
-static bool zte_mld5_direct = true, zte_mld2 = true, zte_mlo_ps_bypass = true;
+static bool zte_mld5_direct = true, zte_mlo_ps_bypass = true;
 static bool allow_mld5 = true;
 static struct net_device g_ndev;
 static int g_wltbl_calls, g_mld_calls;
+static u8 *g_kcore_buf;
+static size_t g_kcore_sz;
 
 #define is_mt7990(m) ((m)->mt7993)
 #define ieee80211_vif_is_mld(v) ((v)->mld)
+#define mt76_wcid_ptr(d, i) ((d)->mt76.wcid[(i)])
+#define mt76_wcid_primary(w) (w)
+#define mt7996_sta_link(m, id) ((m)->link[(id)])
 #define mt76_vif_link_phy(l) ((l)->phy)
 #define mt7996_vif_link(d, v, id) ((v)->links[(id)])
 #define link_conf_dereference_protected(v, id) ((v)->cfg[(id)])
@@ -411,10 +443,22 @@ static struct ieee80211_link_sta l0;
 static struct ieee80211_sta sta;
 
 static void init_fixture(bool mlo_mode) {
+    struct fwk_config cfg;
+    if (!g_kcore_buf) {
+        g_kcore_sz = ferro_wifi_ctx_size();
+        g_kcore_buf = calloc(1, g_kcore_sz);
+        assert(g_kcore_buf != NULL);
+    }
+    memset(g_kcore_buf, 0, g_kcore_sz);
+    ferro_wifi_config_default(&cfg);
+    assert(ferro_wifi_ctx_init(g_kcore_buf, g_kcore_sz, &cfg) == 0);
     memset(&ctx, 0, sizeof(ctx));
+    ctx.kcore = (struct ferro_wifi_ctx *)g_kcore_buf;
     ctx.active = true;
     ctx.bands[0].enabled = ctx.bands[1].enabled = true;
-    ctx.sta_poll_next[99] = 999UL;
+    /* Prime wtbl poll deadline for WCID 99 so admission reset can be asserted */
+    assert(ferro_wifi_should_poll_sta(ctx.kcore, true, 99, 1000000ULL));
+    assert(!ferro_wifi_should_poll_sta(ctx.kcore, true, 99, 1000001ULL));
     memset(&dev, 0, sizeof(dev));
     dev.mt76.mt7993 = true;
     dev.mt76.woe = &ctx;
@@ -492,6 +536,7 @@ static void init_fixture(bool mlo_mode) {
     sta.drv_priv = &msta;
     memcpy(sta.addr, (u8[]){0x02, 0, 0, 0, 0, 0x30}, ETH_ALEN);
     sta.mlo = mlo_mode;
+    sta.wme = true;
     sta.valid_links = mlo_mode ? (BIT(0) | BIT(1)) : 0;
     sta.deflink.sta = &sta;
     sta.deflink.link_id = msta.deflink_id;
@@ -547,10 +592,11 @@ int main(void) {
     vif.offload_flags = 0;
     assert(mt7996_zte_woe_sta_update(&dev, &vif, &sta, true) == -EOPNOTSUPP);
 
-    /* Clean MLO peer admits and clears sta_poll_next[wcid]. */
+    /* Clean MLO peer admits and clears wtbl poll deadline for WCID 99. */
     init_fixture(true);
     assert(mt7996_zte_woe_sta_update(&dev, &vif, &sta, true) == 0);
-    assert(msta.deflink.woe_vport == 19 && g_mld_calls == 1 && ctx.sta_poll_next[99] == 0UL);
+    assert(msta.deflink.woe_vport == 19 && g_mld_calls == 1);
+    assert(ferro_wifi_should_poll_sta(ctx.kcore, true, 99, 1000001ULL));
 
     /* === 2. Legacy non-MLD AP parent_vport fallback gates === */
     init_fixture(false);
@@ -578,15 +624,17 @@ int main(void) {
     assert(mt7996_zte_woe_sta_update(&dev, &vif, &sta, true) == -EOPNOTSUPP);
     assert(!g_wltbl_calls);
 
-    /* Clean legacy AP STA admits onto parent_vport 17 and clears sta_poll_next. */
+    /* Clean legacy AP STA admits onto parent_vport 17 and clears wtbl poll deadline. */
     init_fixture(false);
     assert(mt7996_zte_woe_sta_update(&dev, &vif, &sta, true) == 0);
-    assert(msta.deflink.woe_vport == 17 && g_wltbl_calls == 1 && ctx.sta_poll_next[99] == 0UL);
+    assert(msta.deflink.woe_vport == 17 && g_wltbl_calls == 1);
+    assert(ferro_wifi_should_poll_sta(ctx.kcore, true, 99, 1000001ULL));
+    free(g_kcore_buf);
     return 0;
 }
 """
         with tempfile.TemporaryDirectory() as tmp:
-            compile_run(Path(tmp), prog)
+            compile_run(Path(tmp), prog, kcore_pkg="ferro-wifi-kcore")
 
     def test_set_key_sw_crypto_and_4addr_decap_withdrawal_lock_order_c_runtime(self):
         main_c = (trees()[2] / "mt7996/main.c").read_text()
@@ -811,11 +859,13 @@ int main(void) {
         txwi_fn = function(mac, "mt7996_mac_write_txwi_80211")
         self.assertNotIn("if (fixed_link)\n\t\ttxwi[6] |= cpu_to_le32(MT_TXD6_DIS_MAT);", txwi_fn)
 
-        # Wave-2.3 bounded adaptive micro-doze defaults and P7N20-refuted BA-forbid absent.
+        # Strict OEM PS alignment defaults and P7N20-refuted BA-forbid absent.
         self.assertIn("static bool zte_mlo_ps_bypass;", WOE_C)
-        self.assertIn("static bool zte_mlo_tcf_doze = true;", WOE_C)
-        self.assertIn("static unsigned int zte_mlo_ps_wake_hold_ms = 5U;", WOE_C)
-        self.assertIn("static unsigned int zte_mlo_ps_grace_ms;", WOE_C)
+        self.assertIn("static bool zte_mlo_tcf_doze = false;", WOE_C)
+        self.assertIn("static bool zte_woe_rx_pm_fence = false;", WOE_C)
+        self.assertIn("static bool zte_woe_r16_ps_hold = false;", WOE_C)
+        self.assertIn("static unsigned int zte_mlo_ps_wake_hold_ms = 0U;", WOE_C)
+        self.assertIn("static unsigned int zte_mlo_ps_grace_ms = 1U;", WOE_C)
         all_woe = WOE_C + WOE_H + "".join(p.read_text() for p in PATCHES.glob("*.patch"))
         self.assertNotIn("mt7996_woe_ba_awake", all_woe)
 

@@ -1,8 +1,9 @@
 #!/bin/sh /etc/rc.common
 # SPDX-License-Identifier: GPL-2.0-only
-# zmesh-agent — Mandatory-resident zero-touch Mesh Agent (EasyMesh R2 + ZMesh-Ext v1 + FTTR)
-# Always enabled at boot; automatically yields when local board runs as Mesh Controller
-# or active FTTR Master, and auto-recovers interrupted network adoption on crash/power-loss.
+# Pure-Rust zmesh-agent (ferro-mesh inside /usr/sbin/zte-core): on-demand Mesh Agent
+# (EasyMesh R2 + ZMesh-Ext v1 + FTTR). Stays idle at 0 KB RAM on fresh boot when
+# role=controller and zmesh.global.enabled=0 / fttr_slave=0, and auto-recovers
+# interrupted FTTR network adoption on crash/power-loss.
 
 START=86
 STOP=15
@@ -32,14 +33,14 @@ start_service() {
 	# Crash-safe recovery if power was cut mid-adoption before 2PC confirm
 	recover_pending_net_adopt
 
-	# On-demand activation aligned with zmesh_fttr_adopt.c:
+	# Zero-RAM idle gate:
 	# - yield whenever prplmesh is active or agent_disabled/user_disabled='1';
-	# - keep role=controller + enabled='0' stopped (0 RAM);
+	# - keep role=controller + enabled='0' + fttr_slave='0' stopped (0 KB RAM);
 	# - allow unadopted role=agent (onboard_state != 'adopted', user_disabled != '1')
 	#   to keep waiting for its controller when enabled='0', as well as adopted
 	#   FTTR slaves (fttr_slave='1'), agent_enabled='1', or enabled='1'+role='agent'.
 	local enabled role fttr_slave agent_enabled agent_disabled user_disabled onboard_state bridge backend fttr_opt udp_port auto_adopt
-	local prpl_en="0" zte_agent_dis="" zte_user_dis="" zte_auto_adopt=""
+	local prpl_en="0" zte_auto_adopt=""
 	if [ -f /etc/config/prplmesh ]; then
 		config_load prplmesh
 		config_get prpl_en config enabled 0
@@ -72,19 +73,24 @@ start_service() {
 
 	[ -n "$bridge" ] || bridge="br-lan"
 	[ -n "$backend" ] || backend="zwrt"
-	[ -n "$udp_port" ] || udp_port="0"
+	case "$udp_port" in ''|*[!0-9]*) udp_port="0" ;; esac
 	fttr_opt="--fttr-adopt"
 	if [ "$auto_adopt" = "0" ] || [ "$zte_auto_adopt" = "0" ]; then
 		fttr_opt=""
 	fi
 
-	procd_open_instance
+	procd_open_instance zmesh-agent
 	procd_set_param command "$PROG" --backend "$backend" --bridge "$bridge" --udp-port "$udp_port" -v
 	[ -n "$fttr_opt" ] && procd_append_param command "$fttr_opt"
 	procd_set_param respawn 3600 5 5
+	procd_set_param file /etc/config/zmesh
 	procd_set_param stdout 1
 	procd_set_param stderr 1
 	procd_close_instance
+}
+
+reload_service() {
+	start
 }
 
 service_triggers() {

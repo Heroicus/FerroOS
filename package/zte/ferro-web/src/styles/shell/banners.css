@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
-/* FerroOS 6.5.0 — Shell: Sticky Transaction/Replay Banners & High-Visibility Network Alerts */
+/* FerroOS 6.5.0 — Shell: Centered Transaction Confirm Modal, Replay Banner & High-Visibility Network Alerts */
 
 /* Exact CI Test Invariants (tests/ferroos/test_ferro_web.mjs:4320-4321) */
 .wb-banners { display: contents; }
@@ -15,29 +15,102 @@
   font-size: var(--t-body);
 }
 
-/* Sticky Multi-Domain Transaction Confirmation Banner */
+/* Centered Multi-Domain Transaction Confirmation Modal */
+.tx-modal-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 85;
+  display: grid;
+  place-items: center;
+  padding: 16px;
+  background: rgba(15, 23, 42, 0.48);
+  backdrop-filter: blur(4px);
+  -webkit-backdrop-filter: blur(4px);
+  animation: forgeRise 0.16s ease;
+}
 .tx-banner {
-  position: sticky;
-  top: 78px;
-  z-index: 22;
+  position: relative;
+  width: min(520px, 100%);
+  max-height: min(86dvh, 640px);
   overflow: hidden;
-  background: var(--el-2-glass);
-  backdrop-filter: var(--el-2-blur);
-  -webkit-backdrop-filter: var(--el-2-blur);
+  flex-direction: column;
+  align-items: stretch;
+  justify-content: flex-start;
+  gap: 14px;
+  padding: 20px 22px 22px;
+  border-radius: var(--r-lg);
+  background: var(--el-3-surface);
   border: 1px solid var(--warn-line);
-  box-shadow: var(--el-2-shadow);
-  color: var(--warn-text);
+  box-shadow: var(--el-3-shadow);
+  color: var(--ink-1);
+  animation: forgeModalIn 0.2s var(--spring);
 }
 .tx-banner[data-urgent="1"] {
   border-color: var(--danger-line);
-  color: var(--danger-text);
+}
+.tx-modal-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.tx-modal-title-wrap {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex: 1 1 200px;
+}
+.tx-modal-title {
+  margin: 0;
+  font-size: 15.5px;
+  font-weight: 700;
+  letter-spacing: -0.015em;
+  color: var(--ink-1);
+  line-height: 1.3;
+}
+.tx-banner[data-urgent="1"] .tx-modal-title { color: var(--danger-text); }
+.tx-change-box {
+  padding: 12px 14px;
+  border-radius: var(--r-md);
+  background: var(--el-1-well);
+  border: 1px solid var(--el-1-border);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  overflow-y: auto;
+  max-height: 220px;
+}
+.tx-change-label {
+  font-size: var(--t-micro);
+  font-weight: var(--fw-semi);
+  color: var(--ink-3);
+}
+.tx-change-summary {
+  font-size: var(--t-body);
+  font-weight: var(--fw-med);
+  color: var(--ink-1);
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+.tx-change-list {
+  margin: 0;
+  padding-left: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: var(--t-caption);
+  color: var(--ink-2);
+  line-height: 1.45;
+  overflow-wrap: anywhere;
 }
 .tx-banner-progress {
   position: absolute;
   left: 0;
   right: 0;
   bottom: 0;
-  height: 3px;
+  height: 3.5px;
   background: var(--el-1-hairline);
   pointer-events: none;
 }
@@ -49,12 +122,20 @@
 }
 .tx-banner[data-urgent="1"] .tx-banner-progress > i { background: var(--danger); }
 .tx-banner-alert { flex: none; margin: 0; }
-.tx-banner-main { display: flex; flex-direction: column; gap: 4px; min-width: 0; flex: 1 1 260px; }
+.tx-banner-main { display: flex; flex-direction: column; gap: 10px; min-width: 0; }
 .tx-banner-meta { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; min-width: 0; }
 .tx-banner[data-urgent="1"] .tx-domain-chip { background: var(--danger-soft); border-color: var(--danger-line); color: var(--danger-text); }
 .tx-banner[data-urgent="1"] .tx-timer-pill { background: var(--danger); }
-.tx-banner-msg { font-size: var(--t-micro); color: var(--ink-2); line-height: 1.45; }
-.tx-banner-actions { flex: none; }
+.tx-banner-msg { font-size: var(--t-caption); color: var(--ink-2); line-height: 1.55; margin: 0; }
+.tx-banner-actions {
+  flex: none;
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding-top: 2px;
+}
 
 /* Read-Only Replay Banner */
 .replay-banner {
@@ -67,7 +148,7 @@
 /* Global High-Visibility Network Alert Stack */
 .net-alert-stack {
   position: fixed;
-  top: 78px;
+  top: 72px;
   right: 16px;
   z-index: 70;
   width: min(416px, calc(100vw - 24px));

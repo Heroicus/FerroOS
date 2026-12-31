@@ -28,10 +28,12 @@ import tempfile
 import unittest
 
 if __package__:
+    from .mt76_source import LINUX_ERRNO_SHIM, kcore_link_args
     from .test_backend import HERE, PATCHES, body, build_sources
     from .test_ps_gate import FIXTURE as PS_FIXTURE, PREFIX as PS_PREFIX
     from .test_dual_readback import sources as dual_sources
 else:
+    from mt76_source import LINUX_ERRNO_SHIM, kcore_link_args
     from test_backend import HERE, PATCHES, body, build_sources
     from test_ps_gate import FIXTURE as PS_FIXTURE, PREFIX as PS_PREFIX
     from test_dual_readback import sources as dual_sources
@@ -123,8 +125,8 @@ class TcfMicroDoze778Tests(unittest.TestCase):
                 re.M,
             )
             for p in sorted(PATCHES.glob('*.patch')):
-                if p == PATCH_778:
-                    continue
+                if p.name >= PATCH_778.name:
+                    break
                 for block in re.split(r'(?m)(?=^--- (?:a/|/dev/null))',
                                       p.read_text(errors='replace')):
                     if not target_re.search(block):
@@ -156,7 +158,10 @@ class TcfMicroDoze778Tests(unittest.TestCase):
             regs = regs[:regs.index('static void compare(')]
             regs = regs.replace('W+0x5000', 'W+0x5100')
             shim = r'''
+#include "ferro_npu_kcore.h"
+''' + LINUX_ERRNO_SHIM + r'''
 #define ETH_ALEN 6
+#define READ_ONCE(x) (x)
 #define ether_addr_equal(a,b) (memcmp((a),(b),ETH_ALEN) == 0)
 #define ether_addr_copy(a,b) memcpy((a),(b),ETH_ALEN)
 #define ZX279133_WIFI_MAX_STA_SLOTS 148U
@@ -175,7 +180,7 @@ struct zx279133_wifi_sta_entry {
 #include "zx279133-tcf-queue.h"
 
 struct zx279133_eth {
-	bool datapath_lock, np_ind_lock, hardware_prepared, qmg_prepared, woe_sch_prepared;
+	bool datapath_lock, tcf_lock, np_ind_lock, hardware_prepared, qmg_prepared, woe_sch_prepared;
 	struct zx133_tcf_book tcf;
 	void *base;
 };
@@ -194,7 +199,9 @@ static void zx279133_nppt_gate_put(struct zx279133_eth *eth, u32 gate)
 }
 '''
             funcs = ''.join(body(woe, fn + '(') for fn in (
+                'int zx279133_tcf_depth_tcf_locked',
                 'int zx279133_tcf_depth_locked',
+                'int zx279133_tcf_doze_rate_tcf_locked',
                 'int zx279133_tcf_doze_rate_locked',
                 'int zx279133_tcf_doze_locked',
                 'int zx279133_tcf_hw_info_locked',
@@ -366,9 +373,10 @@ int main(void)
             unit = d / 'shape_rate.c'
             unit.write_text(regs + shim + funcs + cases)
             exe = d / 'shape_rate'
+            cflags, ldflags = kcore_link_args('ferro-npu-kcore')
             subprocess.run(['cc', '-Wall', '-Wextra', '-Werror',
                             '-Wno-unused-function', '-std=gnu11', '-O2',
-                            '-I', d, '-I', ZTE_ETH, unit, '-o', exe], check=True)
+                            *cflags, '-I', d, '-I', ZTE_ETH, unit, *ldflags, '-o', exe], check=True)
             subprocess.run([exe], check=True, timeout=8)
 
     def test_c_tcf_ser_restores_doze_and_quarantined_and_fences_on_fault(self):
@@ -388,6 +396,8 @@ int main(void)
             regs = regs.replace('static u32 readl(void *p)\n{',
                                 'static int occupied;\nstatic u32 readl(void *p)\n{')
             shim = r'''
+#include "ferro_npu_kcore.h"
+''' + LINUX_ERRNO_SHIM + r'''
 #define ETH_ALEN 6
 #define ZX279133_WIFI_MAX_STA_SLOTS 148U
 #define lockdep_assert_held(x) do { assert(*(x)); } while (0)
@@ -422,7 +432,7 @@ struct zte_woe_dev {
 	void *tcf_virt, *base;
 };
 struct zx279133_eth {
-	bool datapath_lock, np_ind_lock, hardware_prepared, qmg_prepared, woe_sch_prepared, woe_ext_desc_32b;
+	bool datapath_lock, tcf_lock, np_ind_lock, hardware_prepared, qmg_prepared, woe_sch_prepared, woe_ext_desc_32b;
 	struct zx133_tcf_book tcf;
 	void *base;
 };
@@ -571,9 +581,10 @@ int main(void)
             unit = d / 'ser_doze.c'
             unit.write_text(regs + shim + funcs + cases)
             exe = d / 'ser_doze'
+            cflags, ldflags = kcore_link_args('ferro-npu-kcore')
             subprocess.run(['cc', '-Wall', '-Wextra', '-Werror',
                             '-Wno-unused-function', '-std=gnu11', '-O2',
-                            '-I', d, '-I', ZTE_ETH, unit, '-o', exe], check=True)
+                            *cflags, '-I', d, '-I', ZTE_ETH, unit, *ldflags, '-o', exe], check=True)
             subprocess.run([exe], check=True, timeout=8)
 
     def test_c_mld_doze_rate_pending_gen_wake_and_escalation_order(self):
@@ -593,11 +604,19 @@ int main(void)
                                         '#define ZX279133_WIFI_DYN_'))
             )
             tcfq = (work / 'zx279133-tcf-queue.h').read_text()
-            # Extend struct zx279133_eth in hardware.h stub to carry struct zx133_tcf_book tcf.
+            # Extend struct zx279133_eth and slot in hardware.h stub for 992 Race 4/6 fields.
+            stub = stub.replace(
+                'unsigned long dn_drop_packets, dn_xmit_packets, dn_xmit_bytes;',
+                'unsigned long dn_drop_packets, dn_xmit_packets, dn_xmit_bytes, punt_enqueued, punt_completed;',
+                1,
+            )
             stub = stub.replace(
                 'struct { bool enabled, initializing, reap_pending; } tcf;',
-                'struct zx133_tcf_book tcf;',
+                'struct zx133_tcf_book tcf;\n\tint tcf_lock;\n\tbool qmg_prepared, woe_sch_prepared;',
+                1,
             )
+            stub = stub.replace('static int *lock_stack[3];', 'static int *lock_stack[4];', 1)
+            stub = stub.replace('locked < 3', 'locked < 4', 1)
             extra_shims = r'''
 #include <stdio.h>
 #define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
@@ -607,22 +626,49 @@ static char seq_log[64];
 static int seq_pos;
 static u32 last_fill, last_cap, mock_depth = 37;
 static int mock_doze_ret;
-static bool pending_saw_reg_lock;
+static bool pending_saw_reg_lock, pending_saw_datapath_lock;
 static void seq_push(const char *tag)
 {
 	while (*tag && seq_pos < (int)sizeof(seq_log) - 1)
 		seq_log[seq_pos++] = *tag++;
 	seq_log[seq_pos] = '\0';
 }
+static int mock_doze_apply(struct zx279133_eth *e,
+			   const struct zx279133_wifi_sta_entry *s,
+			   bool doze, u32 fill, u32 cap)
+{
+	last_fill = fill;
+	last_cap = cap;
+	seq_push(doze ? "D1" : "D0");
+	if (!mock_doze_ret && s->sta_slot < ARRAY_SIZE(e->tcf.owner)) {
+		struct zx133_tcf_owner *o = &e->tcf.owner[s->sta_slot];
+		if (doze) {
+			o->doze = true;
+			o->saved_fill = 965;
+			o->saved_cap = 200065;
+			o->doze_fill = fill ? fill : 10;
+			o->doze_cap = cap ? cap : 4096;
+		} else {
+			o->doze = false;
+			o->doze_fill = 0;
+			o->doze_cap = 0;
+		}
+	}
+	return mock_doze_ret;
+}
+static int zx279133_tcf_doze_rate_tcf_locked(struct zx279133_eth *e,
+					     const struct zx279133_wifi_sta_entry *s,
+					     bool doze, u32 fill, u32 cap)
+{
+	assert(e == eth && !spinning && locked >= 2 && s->vport >= 17);
+	return mock_doze_apply(e, s, doze, fill, cap);
+}
 static int zx279133_tcf_doze_rate_locked(struct zx279133_eth *e,
 					 const struct zx279133_wifi_sta_entry *s,
 					 bool doze, u32 fill, u32 cap)
 {
 	assert(e == eth && !spinning && locked >= 3 && s->vport >= 17);
-	last_fill = fill;
-	last_cap = cap;
-	seq_push(doze ? "D1" : "D0");
-	return mock_doze_ret;
+	return mock_doze_apply(e, s, doze, fill, cap);
 }
 static int zx279133_tcf_doze_locked(struct zx279133_eth *e,
 				    const struct zx279133_wifi_sta_entry *s,
@@ -630,12 +676,15 @@ static int zx279133_tcf_doze_locked(struct zx279133_eth *e,
 {
 	return zx279133_tcf_doze_rate_locked(e, s, doze, 0U, 0U);
 }
-static int zx279133_tcf_depth_locked(struct zx279133_eth *e, u16 qid, u32 *depth)
+static int zx279133_tcf_depth_tcf_locked(struct zx279133_eth *e, u16 qid, u32 *depth)
 {
 	assert(e == eth && !spinning && locked == 2 && qid == 65);
-	for (int i = 0; i < locked; i++)
+	for (int i = 0; i < locked; i++) {
 		if (lock_stack[i] == &zx279133_wifi_reg_lock)
 			pending_saw_reg_lock = true;
+		if (lock_stack[i] == &eth->datapath_lock)
+			pending_saw_datapath_lock = true;
+	}
 	*depth = mock_depth;
 	return 0;
 }
@@ -672,7 +721,8 @@ static void setup_sta(bool tcf_on)
 		eth->wifi_stas[i].sta_slot = ZX279133_WIFI_MAX_STA_SLOTS;
 	individual_port = 1;
 	eth->woe_ops = &zx279133_mtk_woe_ops;
-	eth->hardware_prepared = eth->wifi_woe_hw_active = eth->wifi_woe_ppu_armed = true;
+	eth->hardware_prepared = eth->qmg_prepared = eth->woe_sch_prepared = true;
+	eth->wifi_woe_hw_active = eth->wifi_woe_ppu_armed = true;
 	eth->ppu_wifi_d17_loaded = true;
 	eth->tcf.enabled = tcf_on;
 	ap = (struct net_device){
@@ -696,6 +746,7 @@ static void setup_sta(bool tcf_on)
 	seq_log[0] = '\0';
 	mock_doze_ret = 0;
 	pending_saw_reg_lock = false;
+	pending_saw_datapath_lock = false;
 }
 
 int main(void)
@@ -715,10 +766,10 @@ int main(void)
 	assert(zte_wifi_mld_tcf_doze_rate_gen(1, 17, first, out->mld_gen, 14, 8192) == 0);
 	assert(last_fill == 14 && last_cap == 8192 && strcmp(seq_log, "D1") == 0);
 
-	/* 3. pending_gen skips wifi_reg_lock and returns exact RAM 1 depth. */
+	/* 3. pending_gen skips BOTH wifi_reg_lock and datapath_lock (Race 6) & returns RAM 1 depth. */
 	assert(zte_wifi_mld_tcf_pending_gen(1, 17, first, 0, &pend) == -ESTALE && pend == 0);
 	assert(zte_wifi_mld_tcf_pending_gen(1, 17, first, out->mld_gen, &pend) == 0);
-	assert(pend == 37 && !pending_saw_reg_lock && !locked);
+	assert(pend == 37 && !pending_saw_reg_lock && !pending_saw_datapath_lock && !locked);
 
 	/* 4. Fast wake from TCF micro-doze (r36[29] clear): D0 BEFORE I0 (D0I0). */
 	seq_pos = 0;
@@ -726,7 +777,8 @@ int main(void)
 	assert(zte_wifi_mld_ps_set_gen(1, 17, first, false, out->mld_gen) == 0);
 	assert(strcmp(seq_log, "D0I0") == 0);
 
-	/* 5. Iron Rule #4 escalation to IDM PS (asleep=true): I1 BEFORE D0 (I1D0). */
+	/* 5. Iron Rule #4 escalation from active micro-doze to IDM PS (asleep=true): I1 BEFORE D0 (I1D0). */
+	assert(zte_wifi_mld_tcf_doze_rate_gen(1, 17, first, out->mld_gen, 10, 4096) == 0);
 	seq_pos = 0;
 	seq_log[0] = '\0';
 	assert(zte_wifi_mld_ps_set_gen(1, 17, first, true, out->mld_gen) == 0);
@@ -735,11 +787,11 @@ int main(void)
 	/* While IDM-fenced, doze_rate_gen returns -EOPNOTSUPP. */
 	assert(zte_wifi_mld_tcf_doze_rate_gen(1, 17, first, out->mld_gen, 10, 4096) == -EOPNOTSUPP);
 
-	/* 6. Wake from IDM PS (was_ps_active=true): I0 BEFORE D0 (I0D0). */
+	/* 6. Wake from IDM PS (was_ps_active=true, WOESCH already restored): ERAM-only I0. */
 	seq_pos = 0;
 	seq_log[0] = '\0';
 	assert(zte_wifi_mld_ps_set_gen(1, 17, first, false, out->mld_gen) == 0);
-	assert(strcmp(seq_log, "I0D0") == 0);
+	assert(strcmp(seq_log, "I0") == 0);
 
 	/* 7. Clean non-EUCLEAN error maps to -EOPNOTSUPP without retiring STA;
 	 *    -EUCLEAN retires STA for quarantine/unpin path. */
@@ -815,9 +867,10 @@ int main(void)
             unit = work / 'mld_778.c'
             unit.write_text('\n'.join(parts))
             exe = work / 'mld_778'
+            cflags, ldflags = kcore_link_args('ferro-npu-kcore')
             subprocess.run(['cc', '-std=c11', '-Wall', '-Wextra', '-Werror',
                             '-Wno-unused-function', '-Wno-unused-variable',
-                            unit, '-o', exe], check=True, cwd=work)
+                            *cflags, unit, *ldflags, '-o', exe], check=True, cwd=work)
             subprocess.run([exe], check=True, cwd=work, timeout=8)
 
 

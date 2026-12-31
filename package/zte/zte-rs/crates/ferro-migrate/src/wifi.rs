@@ -399,18 +399,103 @@ fn mu_edca_matches_legacy_preset(sec: &UciSection) -> bool {
     )
 }
 
-fn has_hostapd_key(sec: &UciSection, key: &str) -> bool {
-    let needle = format!("{key}=");
-    let check_str = |s: &str| {
-        s.split_whitespace().any(|tok| {
-            let clean = tok.trim_matches(['\'', '"']);
-            clean.starts_with(&needle)
-        })
-    };
-    if sec.get_list("hostapd_options").into_iter().any(check_str) {
-        return true;
+fn parse_hostapd_twt_value(raw: &str) -> Option<&'static str> {
+    let clean = raw.trim().trim_matches(['\'', '"']).trim();
+    let (k, v) = clean.split_once('=')?;
+    if k.trim() != "he_twt_responder" {
+        return None;
     }
-    sec.get("hostapd_options").is_some_and(check_str)
+    match v.trim() {
+        "0" => Some("0"),
+        "1" => Some("1"),
+        _ => None,
+    }
+}
+
+/// Migrate one MT7993 (`mt7996e`) `wifi-device` radio section to canonical UCI hygiene:
+/// - Strips redundant `'he_twt_responder=0|1'` entries from `hostapd_options` (`list` or legacy
+///   `option`) while preserving any unrelated raw hostapd options;
+/// - Sets canonical `option he_twt_responder` (`'0'` by default, or extracted value if unset);
+/// - Aligns VHT/HE/EHT MU-Beamformer flags (`mu_beamformer='0'`, `he_mu_beamformer='0'`,
+///   `eht_mu_beamformer='0'`) with G100S OEM `MuMimoDlEnable=0` (`zte_oem_mu_mimo=0`).
+fn migrate_radio_twt_and_mu_bf(w: &mut UciPackage, dev: &str) -> bool {
+    let mut changed = false;
+
+    let (kept_opts, extracted_twt, had_twt_raw) = match w.resolve_section(dev) {
+        Some(idx) => {
+            let sec = &w.sections()[idx];
+            let mut kept: Vec<String> = Vec::new();
+            let mut twt_val: Option<&'static str> = None;
+            let mut stripped = false;
+            if let Some(scalar) = sec.get("hostapd_options") {
+                for tok in scalar.split_whitespace() {
+                    if let Some(v) = parse_hostapd_twt_value(tok) {
+                        twt_val = Some(v);
+                        stripped = true;
+                    } else {
+                        kept.push(tok.to_string());
+                    }
+                }
+            }
+            for item in sec.get_list("hostapd_options") {
+                if let Some(v) = parse_hostapd_twt_value(item) {
+                    twt_val = Some(v);
+                    stripped = true;
+                } else {
+                    kept.push(item.to_string());
+                }
+            }
+            (kept, twt_val, stripped)
+        }
+        None => return false,
+    };
+
+    if had_twt_raw {
+        if kept_opts.is_empty() {
+            changed |= w.delete_option(dev, "hostapd_options");
+        } else {
+            let refs: Vec<&str> = kept_opts.iter().map(String::as_str).collect();
+            changed |= w.set_list(dev, "hostapd_options", &refs);
+        }
+    }
+
+    if w.get(dev, "he_twt_responder")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .is_none()
+    {
+        let target = extracted_twt.unwrap_or("0");
+        changed |= w.set(dev, "he_twt_responder", target);
+    }
+
+    for key in ["mu_beamformer", "he_mu_beamformer", "eht_mu_beamformer"] {
+        if w.get(dev, key) != Some("0") {
+            changed |= w.set(dev, key, "0");
+        }
+    }
+
+    changed
+}
+
+fn align_mt7993_radio_hygiene(w: &mut UciPackage) -> bool {
+    let dev_specs: Vec<String> = w
+        .sections_of_type("wifi-device")
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, s)| match wifi_device_band(s) {
+            Some("2g") | Some("5g") => Some(
+                s.name()
+                    .map(str::to_string)
+                    .unwrap_or_else(|| format!("@wifi-device[{idx}]")),
+            ),
+            _ => None,
+        })
+        .collect();
+    let mut changed = false;
+    for spec in dev_specs {
+        changed |= migrate_radio_twt_and_mu_bf(w, &spec);
+    }
+    changed
 }
 
 fn peer_dtim_conflicts_with_one(sec: &UciSection) -> bool {
@@ -529,8 +614,10 @@ fn has_2g_peer_conflicts(
 }
 
 /// S13 — `wifi_lowlat_radio_and_ap`:
-/// Applies `he_twt_responder=0` on 2.4G/5G radios and single-band 5G AP `uapsd=1`
-/// (peer-safe; never touches `zte_wifi7_mlo`, `tx_burst`, `vht_txop_ps`, `MU_EDCA`, or `dtim_period`).
+/// Applies canonical `he_twt_responder='0'` (stripping legacy `hostapd_options` duplicates),
+/// aligns MU-Beamformer capabilities with OEM `MuMimoDlEnable=0` on MT7993 2.4G/5G radios,
+/// and enables single-band 5G AP `uapsd=1` (peer-safe; never touches `zte_wifi7_mlo`,
+/// `tx_burst`, `vht_txop_ps`, `MU_EDCA`, or `dtim_period`).
 pub fn step_s13_wifi_lowlat_radio_and_ap(env: &Env) -> Result<(), String> {
     if !env.has_mt7996_wifi7() {
         return Ok(());
@@ -555,21 +642,7 @@ pub fn step_s13_wifi_lowlat_radio_and_ap(env: &Env) -> Result<(), String> {
     let (devs_2g, devs_5g) = collect_radio_bands(&w);
 
     for dev in devs_2g.iter().chain(devs_5g.iter()) {
-        let has_twt = match w.section_by_name(dev) {
-            Some(sec) => has_hostapd_key(sec, "he_twt_responder"),
-            None => continue,
-        };
-        if !has_twt {
-            if let Some(opt_val) = w.get(dev, "hostapd_options").map(str::to_string) {
-                let mut list: Vec<String> =
-                    opt_val.split_whitespace().map(str::to_string).collect();
-                list.push("he_twt_responder=0".to_string());
-                let refs: Vec<&str> = list.iter().map(String::as_str).collect();
-                w.set_list(dev, "hostapd_options", &refs);
-            } else {
-                w.add_list_unique(dev, "hostapd_options", "he_twt_responder=0");
-            }
-        }
+        migrate_radio_twt_and_mu_bf(&mut w, dev);
     }
 
     let ifaces = collect_iface_specs(&w);
@@ -1122,22 +1195,21 @@ fn migrate_wireless_package_mlo_sae_mixed_v620(w: &mut UciPackage) -> bool {
     changed
 }
 
-/// Strict one-shot v6.2.0 MLO encryption upgrade (`system.@system[0].g100s_wifi_mlo_sae_mixed_v620 = '1'`):
-/// - Migrates legacy `mlo='1'` interfaces still carrying `encryption='sae-compat'` (which omits RSNO2
-///   and causes Qualcomm FastConnect 7900 Wi-Fi 7 phones to downgrade to single-link Wi-Fi 6 HE)
-///   to OEM-aligned `encryption='sae-mixed'` + `ieee80211w='1'` (WPA3-SAE-Transition), preserving
-///   `ssid`, `key`, `channel`, and non-MLO `sae-compat` BSSes untouched;
-/// - Atomically syncs `/etc/config/.zte-wifi7-original/` manifest digests;
-/// - Sets `g100s_wifi_mlo_sae_mixed_v620='1'` so any subsequent explicit user opt-in is never overridden.
-pub fn step_wifi_mlo_sae_mixed_v620(env: &Env) -> Result<bool, String> {
-    if !(env.has_mt7996_wifi7()
-        || env.is_g7715v5()
-        || env.is_bpi_r4_board()
-        || env.is_filogic_wifi7_board())
-    {
+/// Strict one-shot MT7993 (`mt7996e`) hostapd hygiene & OEM MU-MIMO alignment
+/// (`system.@system[0].g100s_wifi_mt7993_hygiene_v651 = '1'`):
+/// - Strictly gated on `env.has_mt7996_wifi7()` (never touches ath12k/MT7916/Taurus/BPI-R4);
+/// - Migrates legacy `list hostapd_options 'he_twt_responder=0'` to canonical UCI
+///   `option he_twt_responder '0'` and strips the duplicate raw entry (preserving unrelated
+///   custom `hostapd_options`);
+/// - Aligns `mu_beamformer='0'`, `he_mu_beamformer='0'`, `eht_mu_beamformer='0'` with G100S OEM
+///   `MuMimoDlEnable=0` (`zte_oem_mu_mimo=0`);
+/// - Atomically syncs `/etc/config/.zte-wifi7-original/` backup snapshot digests;
+/// - Sets `g100s_wifi_mt7993_hygiene_v651='1'` so future manual user opt-ins are preserved.
+pub fn step_wifi_mt7993_hygiene_v651(env: &Env) -> Result<bool, String> {
+    if !env.has_mt7996_wifi7() {
         return Ok(false);
     }
-    if sys_opt(env, "g100s_wifi_mlo_sae_mixed_v620").as_deref() == Some("1") {
+    if sys_opt(env, "g100s_wifi_mt7993_hygiene_v651").as_deref() == Some("1") {
         return Ok(false);
     }
     if !has_committed_wifi_device(env) {
@@ -1147,11 +1219,11 @@ pub fn step_wifi_mlo_sae_mixed_v620(env: &Env) -> Result<bool, String> {
     let old_live_bytes = fs::read(env.path("/etc/config/wireless")).unwrap_or_default();
     let mut w = env
         .load_uci("wireless")
-        .map_err(|e| format!("v620 wifi mlo sae-mixed load wireless failed: {e}"))?;
+        .map_err(|e| format!("v651 mt7993 wifi hygiene load wireless failed: {e}"))?;
     let old_owner_digest = compute_mlo_owner_digest(&w);
-    let changed = migrate_wireless_package_mlo_sae_mixed_v620(&mut w);
+    let changed = align_mt7993_radio_hygiene(&mut w);
     w.save_if_dirty()
-        .map_err(|e| format!("v620 wifi mlo sae-mixed commit wireless failed: {e}"))?;
+        .map_err(|e| format!("v651 mt7993 wifi hygiene commit wireless failed: {e}"))?;
 
     if let Ok(live_bytes) = fs::read(env.path("/etc/config/wireless")) {
         sync_mlo_backup_snapshot(
@@ -1161,19 +1233,72 @@ pub fn step_wifi_mlo_sae_mixed_v620(env: &Env) -> Result<bool, String> {
             &old_live_bytes,
             &live_bytes,
             changed,
-            migrate_wireless_package_mlo_sae_mixed_v620,
+            align_mt7993_radio_hygiene,
         );
     }
 
     let mut sys = env
         .load_uci_or_empty("system")
-        .map_err(|e| format!("v620 wifi mlo sae-mixed load system failed: {e}"))?;
+        .map_err(|e| format!("v651 mt7993 wifi hygiene load system failed: {e}"))?;
     if sys.resolve_section("@system[0]").is_none() {
         sys.add_unnamed_section("system");
     }
-    sys.set("@system[0]", "g100s_wifi_mlo_sae_mixed_v620", "1");
+    sys.set("@system[0]", "g100s_wifi_mt7993_hygiene_v651", "1");
     sys.save_if_dirty()
-        .map_err(|e| format!("v620 wifi mlo sae-mixed commit system failed: {e}"))?;
+        .map_err(|e| format!("v651 mt7993 wifi hygiene commit system failed: {e}"))?;
 
+    Ok(changed)
+}
+
+/// Strict one-shot v6.2.0 MLO encryption upgrade (`system.@system[0].g100s_wifi_mlo_sae_mixed_v620 = '1'`):
+/// - Migrates legacy `mlo='1'` interfaces still carrying `encryption='sae-compat'` (which omits RSNO2
+///   and causes Qualcomm FastConnect 7900 Wi-Fi 7 phones to downgrade to single-link Wi-Fi 6 HE)
+///   to OEM-aligned `encryption='sae-mixed'` + `ieee80211w='1'` (WPA3-SAE-Transition), preserving
+///   `ssid`, `key`, `channel`, and non-MLO `sae-compat` BSSes untouched;
+/// - Atomically syncs `/etc/config/.zte-wifi7-original/` manifest digests;
+/// - Sets `g100s_wifi_mlo_sae_mixed_v620='1'` so any subsequent explicit user opt-in is never overridden;
+/// - Also runs strict one-shot MT7993 hostapd TWT/MU-Beamformer hygiene (`v651`) on `mt7996e` boards.
+pub fn step_wifi_mlo_sae_mixed_v620(env: &Env) -> Result<bool, String> {
+    let mut changed = false;
+    if (env.has_mt7996_wifi7()
+        || env.is_g7715v5()
+        || env.is_bpi_r4_board()
+        || env.is_filogic_wifi7_board())
+        && sys_opt(env, "g100s_wifi_mlo_sae_mixed_v620").as_deref() != Some("1")
+        && has_committed_wifi_device(env)
+    {
+        let old_live_bytes = fs::read(env.path("/etc/config/wireless")).unwrap_or_default();
+        let mut w = env
+            .load_uci("wireless")
+            .map_err(|e| format!("v620 wifi mlo sae-mixed load wireless failed: {e}"))?;
+        let old_owner_digest = compute_mlo_owner_digest(&w);
+        changed = migrate_wireless_package_mlo_sae_mixed_v620(&mut w);
+        w.save_if_dirty()
+            .map_err(|e| format!("v620 wifi mlo sae-mixed commit wireless failed: {e}"))?;
+
+        if let Ok(live_bytes) = fs::read(env.path("/etc/config/wireless")) {
+            sync_mlo_backup_snapshot(
+                env,
+                &w,
+                old_owner_digest.as_deref(),
+                &old_live_bytes,
+                &live_bytes,
+                changed,
+                migrate_wireless_package_mlo_sae_mixed_v620,
+            );
+        }
+
+        let mut sys = env
+            .load_uci_or_empty("system")
+            .map_err(|e| format!("v620 wifi mlo sae-mixed load system failed: {e}"))?;
+        if sys.resolve_section("@system[0]").is_none() {
+            sys.add_unnamed_section("system");
+        }
+        sys.set("@system[0]", "g100s_wifi_mlo_sae_mixed_v620", "1");
+        sys.save_if_dirty()
+            .map_err(|e| format!("v620 wifi mlo sae-mixed commit system failed: {e}"))?;
+    }
+
+    changed |= step_wifi_mt7993_hygiene_v651(env)?;
     Ok(changed)
 }

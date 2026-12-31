@@ -1,12 +1,13 @@
 // SPDX-License-Identifier: GPL-2.0-only
 // FerroOS 6.5.0 Wi-Fi 7 Radios — MLO Primary Unified Form (Atomic Dual-Band EHT Commit)
 
-import { h, renderPasswordToggle, renderSwitchRow, renderAlert, renderBadge, renderCard } from '../../lib/ui-kit.js';
+import { h, renderPasswordToggle, renderSwitchRow, renderAlert, renderBadge, renderCard, renderField } from '../../lib/ui-kit.js';
 import { maxTxpowerDbm } from './wifi-smart.js';
 import {
   COUNTRY_OPTIONS, MLO_ENC_OPTIONS, MLO_HTMODE_2G, MLO_HTMODE_5G,
-  buildSel, ch2gOpts, ch5gOpts, checkWirelessSave, dot, fix2gCh, fix5gCh,
-  fld, fmtLive, isValidMloEnc, pwdWrap, row, setOpts, unknownChannel, utf8Len,
+  bandwidthHtmodeOpts, buildSel, ch2gOpts, ch5gOpts, checkWirelessSave, composeHtmode, dot,
+  fix2gCh, fix5gCh, fld, fmtLive, isValidMloEnc, parseWorkModeAndWidth, pwdWrap, row, setOpts,
+  unknownChannel, utf8Len, widthOf, workModeLabel, workModeOpts,
 } from './radios-helpers.js';
 import { buildTxPower } from './radios-txpower.js';
 
@@ -39,8 +40,12 @@ export function buildMloUnifiedCard(ctx, {
   loadAndRender,
 }) {
   const initCountry = radio5g?.country || radio2g?.country || 'CN';
-  const initHt2 = MLO_HTMODE_2G.some(([v]) => v === radio2g?.htmode) ? radio2g.htmode : 'EHT40';
-  const initHt5 = MLO_HTMODE_5G.some(([v]) => v === radio5g?.htmode) ? radio5g.htmode : 'EHT160';
+  const initHt2 = String(radio2g?.htmode || '').trim().toUpperCase().startsWith('EHT')
+    ? composeHtmode('EHT', parseWorkModeAndWidth(radio2g.htmode, '2g', true).width, '2g')
+    : 'EHT40';
+  const initHt5 = String(radio5g?.htmode || '').trim().toUpperCase().startsWith('EHT')
+    ? composeHtmode('EHT', parseWorkModeAndWidth(radio5g.htmode, '5g', true).width, '5g')
+    : 'EHT160';
   const s2 = fix2gCh(radio2g?.channel, initCountry);
   const s5 = fix5gCh(radio5g?.channel, initHt5, initCountry);
   const mr = {};
@@ -134,14 +139,20 @@ export function buildMloUnifiedCard(ctx, {
     ref: (el) => { mr.ch5Sel = el; },
     onChange: sync5,
   });
-  const ht5Sel = buildSel(MLO_HTMODE_5G, initHt5, isReplay || !radio5g || mloTargetMissing, null, {
+  const mode5Sel = buildSel(workModeOpts('5g', { wifi7Supported: true, mloOnly: true }), 'EHT', true, null, {
+    title: workModeLabel('EHT', '5g'),
+    'data-field': 'work_mode',
+    'aria-label': '5G 工作模式',
+  });
+  const ht5Sel = buildSel(bandwidthHtmodeOpts('5g', 'EHT'), initHt5, isReplay || !radio5g || mloTargetMissing, null, {
     ref: (el) => { mr.ht5Sel = el; },
+    'data-field': 'bandwidth',
     onChange: sync5,
   });
   const pwr5 = buildTxPower(radio5g?.txpower ?? 'auto', isReplay || !radio5g || mloTargetMissing, {
     band: '5g',
     liveDbm: radio5g?.live_txpower_dbm ?? radio5g?.txpower_dbm ?? null,
-    getMaxDbm: () => maxTxpowerDbm('5g', (mr.ctrySel || ctrySel)?.value || initCountry, (mr.ch5Sel || ch5Sel)?.value || s5.value, (mr.ht5Sel || ht5Sel)?.value || initHt5),
+    getMaxDbm: () => maxTxpowerDbm('5g', (mr.ctrySel || ctrySel)?.value || initCountry, (mr.ch5Sel || ch5Sel)?.value || s5.value, composeHtmode('EHT', widthOf((mr.ht5Sel || ht5Sel)?.value || initHt5), '5g')),
     onChanged: () => changed('mlo'),
     onClamped: (prev, cap) => ctx.store?.toast?.(`5 GHz 发射功率 ${prev} dBm 超出上限，已自动限幅为 ${cap} dBm`, 'warn', 4500),
   });
@@ -151,13 +162,20 @@ export function buildMloUnifiedCard(ctx, {
     ref: (el) => { mr.ch2Sel = el; },
     onChange: sync2,
   });
-  const ht2Sel = buildSel(MLO_HTMODE_2G, initHt2, isReplay || !radio2g || mloTargetMissing, null, {
+  const mode2Sel = buildSel(workModeOpts('2g', { wifi7Supported: true, mloOnly: true }), 'EHT', true, null, {
+    title: workModeLabel('EHT', '2g'),
+    'data-field': 'work_mode',
+    'aria-label': '2.4G 工作模式',
+  });
+  const ht2Sel = buildSel(bandwidthHtmodeOpts('2g', 'EHT'), initHt2, isReplay || !radio2g || mloTargetMissing, null, {
     ref: (el) => { mr.ht2Sel = el; },
+    'data-field': 'bandwidth',
+    onChange: sync2,
   });
   const pwr2 = buildTxPower(radio2g?.txpower ?? 'auto', isReplay || !radio2g || mloTargetMissing, {
     band: '2g',
     liveDbm: radio2g?.live_txpower_dbm ?? radio2g?.txpower_dbm ?? null,
-    getMaxDbm: () => maxTxpowerDbm('2g', (mr.ctrySel || ctrySel)?.value || initCountry, (mr.ch2Sel || ch2Sel)?.value || s2.value, (mr.ht2Sel || ht2Sel)?.value || initHt2),
+    getMaxDbm: () => maxTxpowerDbm('2g', (mr.ctrySel || ctrySel)?.value || initCountry, (mr.ch2Sel || ch2Sel)?.value || s2.value, composeHtmode('EHT', widthOf((mr.ht2Sel || ht2Sel)?.value || initHt2), '2g')),
     onChanged: () => changed('mlo'),
     onClamped: (prev, cap) => ctx.store?.toast?.(`2.4 GHz 发射功率 ${prev} dBm 超出上限，已自动限幅为 ${cap} dBm`, 'warn', 4500),
   });
@@ -215,8 +233,8 @@ export function buildMloUnifiedCard(ctx, {
         if (!p5.ok) return ctx.store.toast(`5 GHz：${p5.error}`, 'warn');
 
         const country = (mr.ctrySel || ctrySel).value || 'CN';
-        const curHt2 = (mr.ht2Sel || ht2Sel).value;
-        const curHt5 = (mr.ht5Sel || ht5Sel).value;
+        const curHt2 = composeHtmode('EHT', widthOf((mr.ht2Sel || ht2Sel).value), '2g');
+        const curHt5 = composeHtmode('EHT', widthOf((mr.ht5Sel || ht5Sel).value), '5g');
         const ch2 = fix2gCh((mr.ch2Sel || ch2Sel).value, country).value;
         const ch5 = (mr.ch5Sel || ch5Sel).value;
         if (radio5g && !ch5gOpts(curHt5, country).some(([v]) => v === ch5)) {
@@ -269,11 +287,22 @@ export function buildMloUnifiedCard(ctx, {
       : null,
     s2.adjusted || s5.adjusted
       ? renderAlert('warn', '请核对固定信道', `${[s5.adjusted ? `5G：${s5.reason}` : '', s2.adjusted ? `2.4G：${s2.reason}` : ''].filter(Boolean).join(' ')}`)
-      : !mloState.active && mloState.reason
-        ? renderAlert('warn', 'MLO 双链路尚未就绪', mloState.reason)
-        : !mloState.canDisable && !mloState.pending && mloState.reason
-          ? renderAlert('info', '当前暂不可关闭 MLO', mloState.reason)
-          : null,
+      : !mloState.active && mloState.dfs_cac
+        ? renderAlert(
+          'info',
+          '5G DFS 雷达检测中',
+          mloState.reason
+            || (mloState.cac_time_left_seconds > 0
+              ? `5G 正在进行 DFS 雷达检测（预计剩余 ${mloState.cac_time_left_seconds} 秒），检测完成后自动恢复双链路 MLO`
+              : '5G 正在进行 DFS 雷达检测/信道初始化，完成后自动恢复双链路 MLO')
+        )
+        : !mloState.active && mloState.pending
+          ? (mloState.lastError ? renderAlert('info', 'MLO 正在重新同步', mloState.reason || '无线链路正在重新同步，完成后自动恢复双链路 MLO。') : null)
+          : !mloState.active && mloState.reason
+            ? renderAlert('warn', 'MLO 双链路尚未就绪', mloState.reason)
+            : !mloState.canDisable && !mloState.pending && mloState.reason
+              ? renderAlert('info', '当前暂不可关闭 MLO', mloState.reason)
+              : null,
     h('div', { class: 'mlo-shared-box' },
       h('div', { class: 'spread', style: { flexWrap: 'wrap', gap: '10px' } },
         h('div', { class: 'row', style: { gap: '8px', flexWrap: 'wrap' } },
@@ -287,11 +316,13 @@ export function buildMloUnifiedCard(ctx, {
     h('div', { class: 'dual-panel-grid rf-dual-grid' },
       h('div', { class: 'rf-band-col' },
         h('div', { class: 'rf-band-head' }, row(7, dot(radio5g?.ap_enabled ? 'ok' : 'warn'), h('strong', { class: 'sub-head' }, '5G 射频独立参数')), renderBadge(radio5g?.ap_enabled ? 'info' : 'warn', `${fmtLive(radio5g)} · MLO 主高速链`)),
-        h('div', { class: 'grid-2' }, fld('固定信道', ch5Sel), fld('协议与频宽', ht5Sel)),
+        h('div', { class: 'grid-2' }, renderField('工作模式', mode5Sel, 'MLO 模式要求 802.11be'), fld('信道频宽', ht5Sel)),
+        fld('固定信道', ch5Sel),
         pwr5.el, h5),
       h('div', { class: 'rf-band-col' },
         h('div', { class: 'rf-band-head' }, row(7, dot(radio2g?.ap_enabled ? 'ok' : 'warn'), h('strong', { class: 'sub-head' }, '2.4G 射频独立参数')), renderBadge(radio2g?.ap_enabled ? 'ok' : 'warn', `${fmtLive(radio2g)} · MLO 广覆盖副链`)),
-        h('div', { class: 'grid-2' }, fld('固定信道', ch2Sel), fld('协议与频宽', ht2Sel)),
+        h('div', { class: 'grid-2' }, renderField('工作模式', mode2Sel, 'MLO 模式要求 802.11be'), fld('信道频宽', ht2Sel)),
+        fld('固定信道', ch2Sel),
         pwr2.el, h2)),
     h('div', { class: 'spread', style: { flexWrap: 'wrap', gap: '10px' } },
       h('span', { class: 'hint' }, '统一无线参数与双频物理射频一次原子提交生效（约 6–8 秒平滑重连）。'),
@@ -300,7 +331,7 @@ export function buildMloUnifiedCard(ctx, {
 
   const mloCard = renderCard(
     h('div', { class: 'spread', style: { width: '100%', flexWrap: 'wrap', gap: '10px' } },
-      row(8, h('h3', null, 'Wi-Fi 7 MLO 统一无线网络'), renderBadge(mloState.tone, row(6, dot(mloState.tone === 'ok' ? 'ok' : 'warn'), mloState.badgeText))),
+      row(8, h('h3', null, 'Wi-Fi 7 MLO 统一无线网络'), renderBadge(mloState.tone, row(6, dot(mloState.tone === 'ok' ? 'ok' : mloState.tone === 'info' ? 'info' : mloState.tone === 'danger' ? 'danger' : 'warn'), mloState.badgeText))),
       row(10, h('label', { class: 'row t-body rf-sw-lbl', style: { cursor: isReplay || mloState.pending || !mloState.canDisable ? 'not-allowed' : 'pointer' } }, mloState.pending ? '正在切换中…' : 'MLO 双频合一', mloSw))),
     form
   );

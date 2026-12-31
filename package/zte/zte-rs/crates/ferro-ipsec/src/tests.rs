@@ -2154,4 +2154,332 @@ ferro-ipsec-gw: #1, ESTABLISHED, IKEv2, aaaa_i bbbb_r*
     assert_eq!(st_pe.get_u64("hw_errors"), Some(3));
 }
 
+#[test]
+fn group8_flow_offloading_xfrm_and_stateless_natt_fw4_wiring() {
+    // 1. flow_offloading='1' + flow_offloading_hw='1' -> apply_fw_zone enables flow_offloading_xfrm='1',
+    //    adds xfrm0 to wan zone, and installs BOTH Allow-IPsec-ESP-Input and Allow-IPsec-NAT-T-Input
+    //    so fw4 input_wan statelessly accepts `ct state untracked` outer ESP & UDP-4500 packets.
+    let root = TempSysroot::new("g8_fw_xfrm_on");
+    root.write(
+        "/etc/config/firewall",
+        "config defaults\n\
+         \toption input 'REJECT'\n\
+         \toption output 'ACCEPT'\n\
+         \toption forward 'REJECT'\n\
+         \toption flow_offloading '1'\n\
+         \toption flow_offloading_hw '1'\n\n\
+         config zone\n\
+         \toption name 'wan'\n\
+         \tlist network 'wan'\n\
+         \tlist network 'wan6'\n\
+         \toption input 'REJECT'\n",
+    );
+    let r1 = MockCmdRunner::new();
+    assert!(apply_fw_zone(root.path(), &r1).unwrap());
+    assert_eq!(r1.call_count("/etc/init.d/firewall reload"), 1);
+
+    let fw_up = UciPackage::load(root.path(), "firewall").unwrap();
+    assert_eq!(fw_up.get("@defaults[0]", "flow_offloading"), Some("1"));
+    assert_eq!(fw_up.get("@defaults[0]", "flow_offloading_hw"), Some("1"));
+    assert_eq!(
+        fw_up.get("@defaults[0]", "flow_offloading_xfrm"),
+        Some("1"),
+        "apply_fw_zone must enable flow_offloading_xfrm='1' when flow_offloading='1'"
+    );
+    assert!(fw_up.get_list("@zone[0]", "device").contains(&"xfrm0"));
+    assert_eq!(fw_up.get("ipsec_gw_esp", "src"), Some("wan"));
+    assert_eq!(fw_up.get("ipsec_gw_esp", "proto"), Some("esp"));
+    assert_eq!(fw_up.get("ipsec_gw_esp", "target"), Some("ACCEPT"));
+    assert_eq!(
+        fw_up.get("ipsec_gw_natt", "name"),
+        Some("Allow-IPsec-NAT-T-Input")
+    );
+    assert_eq!(fw_up.get("ipsec_gw_natt", "src"), Some("wan"));
+    assert_eq!(fw_up.get("ipsec_gw_natt", "proto"), Some("udp"));
+    assert_eq!(fw_up.get("ipsec_gw_natt", "src_port"), Some("4500"));
+    assert_eq!(fw_up.get("ipsec_gw_natt", "dest_port"), Some("4500"));
+    assert_eq!(fw_up.get("ipsec_gw_natt", "target"), Some("ACCEPT"));
+
+    // Pass 2 strictly idempotent (zero writes, zero reload)
+    let r2 = MockCmdRunner::new();
+    assert!(!apply_fw_zone(root.path(), &r2).unwrap());
+    assert_eq!(r2.call_count("/etc/init.d/firewall reload"), 0);
+
+    // Teardown removes xfrm0, ipsec_gw_esp, ipsec_gw_natt, and flow_offloading_xfrm while preserving base flow_offloading
+    let r3 = MockCmdRunner::new();
+    assert!(remove_fw_zone(root.path(), &r3).unwrap());
+    assert_eq!(r3.call_count("/etc/init.d/firewall reload"), 1);
+    let fw_down = UciPackage::load(root.path(), "firewall").unwrap();
+    assert_eq!(fw_down.get("@defaults[0]", "flow_offloading"), Some("1"));
+    assert_eq!(fw_down.get("@defaults[0]", "flow_offloading_hw"), Some("1"));
+    assert_eq!(fw_down.get("@defaults[0]", "flow_offloading_xfrm"), None);
+    assert!(!fw_down.get_list("@zone[0]", "device").contains(&"xfrm0"));
+    assert!(fw_down.section_by_name("ipsec_gw_esp").is_none());
+    assert!(fw_down.section_by_name("ipsec_gw_natt").is_none());
+    let r4 = MockCmdRunner::new();
+    assert!(!remove_fw_zone(root.path(), &r4).unwrap());
+    assert_eq!(r4.call_count("/etc/init.d/firewall reload"), 0);
+
+    // 2. flow_offloading='0' (and no flow_offloading_hw='1') -> must NOT set flow_offloading_xfrm
+    let root_off = TempSysroot::new("g8_fw_xfrm_off");
+    root_off.write(
+        "/etc/config/firewall",
+        "config defaults\n\toption flow_offloading '0'\n\nconfig zone\n\toption name 'wan'\n\tlist network 'wan'\n",
+    );
+    let r_off = MockCmdRunner::new();
+    assert!(apply_fw_zone(root_off.path(), &r_off).unwrap());
+    let fw_off = UciPackage::load(root_off.path(), "firewall").unwrap();
+    assert_eq!(fw_off.get("@defaults[0]", "flow_offloading_xfrm"), None);
+    assert_eq!(fw_off.get("ipsec_gw_natt", "dest_port"), Some("4500"));
+
+    // 3. flow_offloading_hw='1' alone -> still enables flow_offloading_xfrm='1'
+    let root_hw = TempSysroot::new("g8_fw_xfrm_hw");
+    root_hw.write(
+        "/etc/config/firewall",
+        "config defaults\n\toption flow_offloading_hw '1'\n\nconfig zone\n\toption name 'wan'\n\tlist network 'wan'\n",
+    );
+    let r_hw = MockCmdRunner::new();
+    assert!(apply_fw_zone(root_hw.path(), &r_hw).unwrap());
+    let fw_hw = UciPackage::load(root_hw.path(), "firewall").unwrap();
+    assert_eq!(fw_hw.get("@defaults[0]", "flow_offloading_xfrm"), Some("1"));
+
+    // 4. Explicit flow_offloading_tunnels='0' opt-out -> must NOT force flow_offloading_xfrm='1'
+    let root_notun = TempSysroot::new("g8_fw_xfrm_notun");
+    root_notun.write(
+        "/etc/config/firewall",
+        "config defaults\n\toption flow_offloading '1'\n\toption flow_offloading_tunnels '0'\n\nconfig zone\n\toption name 'wan'\n\tlist network 'wan'\n",
+    );
+    let r_notun = MockCmdRunner::new();
+    assert!(apply_fw_zone(root_notun.path(), &r_notun).unwrap());
+    let fw_notun = UciPackage::load(root_notun.path(), "firewall").unwrap();
+    assert_eq!(fw_notun.get("@defaults[0]", "flow_offloading_xfrm"), None);
+
+    // 5. ensure_xfrm_flowtable_member reloads fw4 only when live @ft exists without xfrm0
+    let r_ft_miss = MockCmdRunner::new();
+    r_ft_miss.set_output(
+        "nft list flowtable inet fw4 ft",
+        CmdOutput {
+            code: 0,
+            stdout: "table inet fw4 {\n\tflowtable ft {\n\t\thook ingress priority filter\n\t\tdevices = { br-lan, eth0.2 }\n\t}\n}\n".to_string(),
+            stderr: String::new(),
+        },
+    );
+    assert!(ensure_xfrm_flowtable_member(root_hw.path(), &r_ft_miss));
+    assert_eq!(r_ft_miss.call_count("/etc/init.d/firewall reload"), 1);
+
+    let r_ft_ok = MockCmdRunner::new();
+    r_ft_ok.set_output(
+        "nft list flowtable inet fw4 ft",
+        CmdOutput {
+            code: 0,
+            stdout: "table inet fw4 {\n\tflowtable ft {\n\t\thook ingress priority filter\n\t\tdevices = { br-lan, eth0.2, xfrm0 }\n\t}\n}\n".to_string(),
+            stderr: String::new(),
+        },
+    );
+    assert!(!ensure_xfrm_flowtable_member(root_hw.path(), &r_ft_ok));
+    assert_eq!(r_ft_ok.call_count("/etc/init.d/firewall reload"), 0);
+}
+
+#[test]
+fn group8_scoped_outer_esp_natt_notrack_dual_stack_and_nft_syntax() {
+    let root = TempSysroot::new("g8_notrack_nft");
+    let cfg = IpsecGwConfig::default();
+    let r4: Ipv4Addr = "203.0.113.10".parse().unwrap();
+    let r6: Ipv6Addr = "2001:db8:cafe::10".parse().unwrap();
+
+    // 1. Dual-stack IPv4 + IPv6 peers: scoped raw_prerouting + raw_output notrack + input stateless accept
+    let nft = render_managed_nft_ruleset(root.path(), &cfg, &[r4], &[r6]);
+
+    // Balanced braces & core table structure
+    assert_eq!(
+        nft.matches('{').count(),
+        nft.matches('}').count(),
+        "unbalanced braces in rendered nft:\n{nft}"
+    );
+    let raw_pre_pos = nft.find("chain raw_prerouting {").expect("missing raw_prerouting");
+    let raw_out_pos = nft.find("chain raw_output {").expect("missing raw_output");
+    let input_pos = nft.find("chain input {").expect("missing chain input");
+    let mangle_pre_pos = nft.find("chain prerouting {").expect("missing chain prerouting");
+    let mangle_out_pos = nft.find("chain output {").expect("missing chain output");
+    let fwd_pos = nft.find("chain forward {").expect("missing chain forward");
+    assert!(raw_pre_pos < raw_out_pos && raw_out_pos < input_pos && input_pos < mangle_pre_pos);
+
+    let raw_pre = &nft[raw_pre_pos..raw_out_pos];
+    let raw_out = &nft[raw_out_pos..input_pos];
+    let input_blk = &nft[input_pos..mangle_pre_pos];
+    let mangle_out = &nft[mangle_out_pos..fwd_pos];
+
+    assert!(
+        raw_pre.contains("type filter hook prerouting priority raw; policy accept;"),
+        "{raw_pre}"
+    );
+    assert!(
+        raw_pre.contains("iifname { \"lo\", \"br-lan\", \"xfrm0\" } return"),
+        "{raw_pre}"
+    );
+    assert!(
+        raw_pre.contains("ip saddr 203.0.113.10 udp sport 4500 udp dport 4500 counter notrack accept comment \"ipsec-gw-natt-notrack\""),
+        "{raw_pre}"
+    );
+    assert!(
+        raw_pre.contains("ip saddr 203.0.113.10 ip protocol esp counter notrack accept comment \"ipsec-gw-esp-notrack\""),
+        "{raw_pre}"
+    );
+    assert!(
+        raw_pre.contains("ip6 saddr 2001:db8:cafe::10 udp sport 4500 udp dport 4500 counter notrack accept comment \"ipsec-gw-natt-notrack\""),
+        "{raw_pre}"
+    );
+    assert!(
+        raw_pre.contains("ip6 saddr 2001:db8:cafe::10 ip6 nexthdr esp counter notrack accept comment \"ipsec-gw-esp-notrack\""),
+        "{raw_pre}"
+    );
+
+    assert!(
+        raw_out.contains("type filter hook output priority raw; policy accept;"),
+        "{raw_out}"
+    );
+    assert!(
+        raw_out.contains("oifname { \"lo\", \"br-lan\", \"xfrm0\" } return"),
+        "{raw_out}"
+    );
+    assert!(
+        raw_out.contains("ip daddr 203.0.113.10 udp sport 4500 udp dport 4500 counter notrack accept comment \"ipsec-gw-natt-notrack\""),
+        "{raw_out}"
+    );
+    assert!(
+        raw_out.contains("ip daddr 203.0.113.10 ip protocol esp counter notrack accept comment \"ipsec-gw-esp-notrack\""),
+        "{raw_out}"
+    );
+    assert!(
+        raw_out.contains("ip6 daddr 2001:db8:cafe::10 udp sport 4500 udp dport 4500 counter notrack accept comment \"ipsec-gw-natt-notrack\""),
+        "{raw_out}"
+    );
+    assert!(
+        raw_out.contains("ip6 daddr 2001:db8:cafe::10 ip6 nexthdr esp counter notrack accept comment \"ipsec-gw-esp-notrack\""),
+        "{raw_out}"
+    );
+
+    // chain input also explicitly accepts peer ESP + UDP 4500/4500
+    assert!(
+        input_blk.contains("ip saddr 203.0.113.10 ip protocol esp counter accept comment \"ipsec-gw-esp\""),
+        "{input_blk}"
+    );
+    assert!(
+        input_blk.contains("ip saddr 203.0.113.10 udp sport 4500 udp dport 4500 counter accept comment \"ipsec-gw-natt\""),
+        "{input_blk}"
+    );
+    assert!(
+        input_blk.contains("ip6 saddr 2001:db8:cafe::10 ip6 nexthdr esp counter accept comment \"ipsec-gw-esp\""),
+        "{input_blk}"
+    );
+    assert!(
+        input_blk.contains("ip6 saddr 2001:db8:cafe::10 udp sport 4500 udp dport 4500 counter accept comment \"ipsec-gw-natt\""),
+        "{input_blk}"
+    );
+
+    // Mangle output still exempts outer peer ESP/UDP-4500 before fwmark 0x42 (never routes outer packets to table 42!)
+    let mark_pos = mangle_out.find("meta mark set").unwrap();
+    assert!(mangle_out.find("meta l4proto esp return").unwrap() < mark_pos);
+    assert!(mangle_out.find("udp dport { 500, 4500 } return").unwrap() < mark_pos);
+    assert!(mangle_out.find("ip daddr 203.0.113.10 return").unwrap() < mark_pos);
+    assert!(mangle_out.find("ip6 daddr 2001:db8:cafe::10 return").unwrap() < mark_pos);
+
+    // 2. IPv6-only peer (typical live NAT-T router): scoped IPv6 notrack only, zero IPv4 peer rules
+    let nft_v6 = render_managed_nft_ruleset(root.path(), &cfg, &[], &[r6]);
+    assert!(nft_v6.contains("ip6 saddr 2001:db8:cafe::10 udp sport 4500 udp dport 4500 counter notrack accept"));
+    assert!(nft_v6.contains("ip6 daddr 2001:db8:cafe::10 udp sport 4500 udp dport 4500 counter notrack accept"));
+    assert!(!nft_v6.contains("ip saddr "));
+
+    // 3. Empty remotes: NEVER emit unscoped notrack (protects LAN IPsec VPN clients!), still keep input accept
+    let nft_empty = render_managed_nft_ruleset(root.path(), &cfg, &[], &[]);
+    let empty_table = &nft_empty[nft_empty.find("table inet ipsec_gw {").unwrap()..];
+    assert!(
+        !empty_table.contains("notrack") && !empty_table.contains("raw_prerouting"),
+        "empty remotes must not emit unscoped notrack:\n{empty_table}"
+    );
+    assert!(empty_table.contains("meta l4proto esp counter accept comment \"ipsec-gw-esp\""));
+    assert!(empty_table.contains("udp sport 4500 udp dport 4500 counter accept comment \"ipsec-gw-natt\""));
+
+    // 3b. Custom ruleset with raw_prerouting / raw_output chains also gets peer-scoped notrack injected
+    let custom_with_raw = "\
+table inet ipsec_gw {
+    chain raw_prerouting {
+        type filter hook prerouting priority raw; policy accept;
+    }
+    chain raw_output {
+        type filter hook output priority raw; policy accept;
+    }
+    chain prerouting {
+        type filter hook prerouting priority mangle; policy accept;
+        meta mark set meta mark & 0xffffff00 | 0x42 counter
+    }
+}
+";
+    let custom_rendered = render_custom_nft_ruleset(custom_with_raw, &cfg, &[r4], &[r6]);
+    assert!(custom_rendered.contains("ip saddr 203.0.113.10 udp sport 4500 udp dport 4500 counter notrack accept"));
+    assert!(custom_rendered.contains("ip6 daddr 2001:db8:cafe::10 ip6 nexthdr esp counter notrack accept"));
+
+    // 3c. Status counter parser ignores raw_prerouting/raw_output/input counters (only sums meta mark set)
+    let sample_terse = "\
+table inet ipsec_gw {
+\tchain raw_prerouting {
+\t\tip6 saddr 2001:db8:cafe::10 udp sport 4500 udp dport 4500 counter packets 99999 bytes 9999999 notrack accept
+\t}
+\tchain prerouting {
+\t\tmeta mark set meta mark & 0xffffff00 | 0x00000042 counter packets 100 bytes 50000
+\t}
+}
+";
+    assert_eq!(parse_nft_ipsec_gw_counters(sample_terse), (100, 50_000));
+
+    // 4. Stock shipped ipsec_gw.nft template stays in sync, valid syntax, and has zero hardcoded peer IPs
+    let tpl_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../../ferro-ipsec-gw/files/ipsec_gw.nft");
+    let tpl = fs::read_to_string(&tpl_path).expect("read shipped ipsec_gw.nft");
+    assert_eq!(tpl.matches('{').count(), tpl.matches('}').count());
+    assert!(tpl.contains("chain raw_prerouting {"));
+    assert!(tpl.contains("type filter hook prerouting priority raw; policy accept;"));
+    assert!(tpl.contains("chain raw_output {"));
+    assert!(tpl.contains("type filter hook output priority raw; policy accept;"));
+    assert!(tpl.contains("udp sport 4500 udp dport 4500 counter accept comment \"ipsec-gw-natt\""));
+    assert!(
+        !tpl.lines()
+            .filter(|l| !l.trim_start().starts_with('#'))
+            .any(|l| l.contains("notrack")),
+        "static template must not emit unscoped notrack rules"
+    );
+
+    // 5. End-to-end cmd_up_with orders apply_fw_zone (flow_offloading_xfrm='1' + ipsec_gw_natt) BEFORE nft -f notrack
+    root.write(
+        "/etc/config/firewall",
+        "config defaults\n\toption flow_offloading '1'\n\toption flow_offloading_hw '1'\n\nconfig zone\n\toption name 'wan'\n\tlist network 'wan'\n\tlist network 'wan6'\n",
+    );
+    root.write(
+        "/etc/swanctl/conf.d/vps.conf",
+        "connections {\n    vps {\n        remote_addrs = 2001:db8:cafe::10\n        children { xfrm0 { if_id_in = 42 } }\n    }\n}\n",
+    );
+    let runner = MockCmdRunner::new();
+    let npu = MockNpuCtl::ok();
+    cmd_up_with(root.path(), &runner, &npu).unwrap();
+
+    let calls = runner.calls();
+    let fw_reload_idx = calls
+        .iter()
+        .position(|(b, a, _)| b == "/etc/init.d/firewall" && a == &["reload"])
+        .expect("firewall reload must run");
+    let nft_apply_idx = calls
+        .iter()
+        .position(|(b, a, _)| b == "nft" && a.first().map(String::as_str) == Some("-f"))
+        .expect("nft -f must run");
+    assert!(
+        fw_reload_idx < nft_apply_idx,
+        "fw4 stateless NAT-T accept & flow_offloading_xfrm must reload BEFORE notrack nft apply!"
+    );
+    let loaded_nft = runner.last_nft().expect("captured nft");
+    assert!(loaded_nft.contains("ip6 saddr 2001:db8:cafe::10 udp sport 4500 udp dport 4500 counter notrack accept"));
+    let fw_live = UciPackage::load(root.path(), "firewall").unwrap();
+    assert_eq!(fw_live.get("@defaults[0]", "flow_offloading_xfrm"), Some("1"));
+    assert_eq!(fw_live.get("ipsec_gw_natt", "dest_port"), Some("4500"));
+}
+
 

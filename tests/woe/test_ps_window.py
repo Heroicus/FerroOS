@@ -193,31 +193,70 @@ class PowerWindowTests(unittest.TestCase):
                 from . import test_ps_dispatch as dispatch
             else:
                 import test_ps_dispatch as dispatch
-            # Pressure feedback now uses live TXQ depth and IDM/DMAD epochs,
-            # with a bounded deadline rather than a second host-side FIFO.
+            # Pressure feedback now uses live TXQ depth and IDM/DMAD epochs in
+            # ferro-wifi-kcore with a bounded 250ms escape hatch rather than a
+            # second host-side FIFO.
             self.assertNotIn("ieee80211_sta_ps_window(", dispatch.LOGIC)
-            dispatch.run_dispatch(dispatch.TCF_SETUP + dispatch.TICK + r"""
+            dispatch.run_live_ps_glue(r"""
 int main(void) {
-    attach();
-    struct mt7996_woe_ps_peer *p = &ctx.ps.peers[1];
-    for (unsigned i=0; i<3; i++) {
-        notify(&a,true,true); tick(0);
-        assert(target[17]);
-        stas[7].depth=MT7996_PS_LOW+1; notify(&a,false,true); tick(0);
-        tick(247);
-        assert(target[17] && p->pending && !p->hw_target_set && !ctx.ps.expired);
-        stas[7].depth=MT7996_PS_LOW; mock_hw.dmad_submitted++;
-        tick(1); assert(target[17] && p->pending && p->hw_target_set);
-        if (i < 2) {
-            mock_hw.dmad_consumed++; tick(1);
-            assert(!ctx.ps.expired && ctx.ps.clears==i+1 && !target[17] && !p->pending);
-        } else {
-            tick(1); assert(target[17] && p->pending && !ctx.ps.expired);
-            tick(1);
-            assert(ctx.ps.expired==1 && !target[17] && !p->pending);
-        }
-    }
-    finish(); return 0;
+    struct ieee80211_sta *sta = &stas[7];
+    struct mt7996_sta *msta = sta->drv_priv;
+    struct mt7996_sta_link *a = &msta->deflink;
+    struct mt7996_vif mvif = { .woe_link_gen = 1 };
+
+    init_live_ctx(true);
+    memcpy(sta->addr, M1, 6);
+    sta->wme = true;
+    msta->vif = &mvif;
+    msta->woe_authorized = true;
+    a->sta = msta;
+    a->wcid = (struct mt76_wcid){
+        .idx = 7, .sta = true, .link_valid = true, .phy_idx = 1, .link_id = 1,
+    };
+    a->woe_vport = 17;
+    a->woe_ptk_ready = true;
+    a->woe_mld_secure = true;
+    g_dev.mt76.wcid[7] = &a->wcid;
+    mt7996_woe_ps_owner(&g_ctx, a, M1, 17, true);
+    advance_us(10000);
+
+    /* Case 1: High TXQ backlog defers wake until depth <= 8 & DMAD epoch catches up. */
+    a->wcid.flags |= BIT(MT_WCID_FLAG_PS);
+    mt7996_zte_woe_ps_event(&g_dev, a, true);
+    advance_us(5000);
+    assert(target_idm[17]);
+
+    sta->depth = 128;
+    a->wcid.flags &= ~BIT(MT_WCID_FLAG_PS);
+    mt7996_zte_woe_ps_event(&g_dev, a, false);
+    advance_us(3000);
+    assert(target_idm[17] && g_ctx.ps.deferred >= 1 && g_ctx.ps.peak == 128 && !g_ctx.ps.expired);
+
+    sta->depth = 8;
+    mock_hw.dmad_submitted = 40;
+    mock_hw.dmad_consumed = 39;
+    advance_us(1000);
+    assert(target_idm[17]);
+    mock_hw.dmad_consumed = 40;
+    advance_us(1000);
+    assert(!target_idm[17] && g_ctx.ps.clears >= 1 && !g_ctx.ps.expired);
+
+    /* Case 2: Continuous backlog still escapes IDM at the tightened 6 ms deadline. */
+    a->wcid.flags |= BIT(MT_WCID_FLAG_PS);
+    mt7996_zte_woe_ps_event(&g_dev, a, true);
+    advance_us(5000);
+    assert(target_idm[17]);
+    sta->depth = 500;
+    a->wcid.flags &= ~BIT(MT_WCID_FLAG_PS);
+    mt7996_zte_woe_ps_event(&g_dev, a, false);
+    advance_us(4000);
+    assert(target_idm[17] && !g_ctx.ps.expired);
+    advance_us(3000);
+    assert(!target_idm[17] && g_ctx.ps.expired == 1);
+
+    mt7996_woe_ps_stop(&g_ctx.ps, 2);
+    free(g_kcore_buf);
+    return 0;
 }
 """)
             return

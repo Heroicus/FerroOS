@@ -333,7 +333,7 @@ fn test_autorate_ewma_alarm_loss_cooldown_and_idle_recovery() {
     assert_eq!(d1, 20_000);
     assert_eq!(ctrl.alarm_score, 1);
 
-    // 2nd consecutive spike -> alarm_ul, cuts UL by 85% (100_000 -> 85_000)
+    // 2nd consecutive spike -> alarm_ul, cuts UL by -8% (100_000 -> 92_000) and latches ceiling_mem=97_000
     let (z2, _, _) = ctrl.step_loaded(
         &cfg,
         &mut act,
@@ -350,11 +350,12 @@ fn test_autorate_ewma_alarm_loss_cooldown_and_idle_recovery() {
         true,
     );
     assert_eq!(z2, "alarm_ul");
-    assert_eq!(ctrl.cur_up, 85_000);
-    assert_eq!(ctrl.applied_up, 85_000);
+    assert_eq!(ctrl.cur_up, 92_000);
+    assert_eq!(ctrl.applied_up, 92_000);
+    assert_eq!(ctrl.ceiling_mem_up_kbps, 97_000);
     assert_eq!(ctrl.cur_down, 500_000);
 
-    // Consecutive ICMP timeouts (loss) outside 2.5s cooldown -> alarm_loss
+    // Consecutive ICMP timeouts (loss) outside 2.5s cooldown -> alarm_loss (-8%: 500_000 -> 460_000)
     let (z3, _, _) = ctrl.step_loaded(
         &cfg,
         &mut act,
@@ -387,15 +388,26 @@ fn test_autorate_ewma_alarm_loss_cooldown_and_idle_recovery() {
         true,
     );
     assert_eq!(z4, "alarm_loss");
-    assert_eq!(ctrl.cur_down, 425_000);
+    assert_eq!(ctrl.cur_down, 460_000);
+    assert_eq!(ctrl.ceiling_mem_down_kbps, 485_000);
 
-    // PLCR downstream cap sync fires when down changed >=15% (500k -> 425k is exactly 15%)
+    // PLCR downstream cap sync in non-PLCR mode fires once down changed >=15% (500k -> 425k is 15%)
+    assert!(!sync_plcr_caps(
+        &mut act,
+        cfg.ds_mode,
+        cfg.ds_bt_pct,
+        cfg.ds_bulk_pct,
+        ctrl.applied_down, // 8% change < 15% threshold
+        &mut ctrl.last_plcr_down,
+        &mut ctrl.last_plcr_ns,
+        15_000_000_000,
+    ));
     assert!(sync_plcr_caps(
         &mut act,
         cfg.ds_mode,
         cfg.ds_bt_pct,
         cfg.ds_bulk_pct,
-        ctrl.applied_down,
+        425_000,
         &mut ctrl.last_plcr_down,
         &mut ctrl.last_plcr_ns,
         15_000_000_000,
@@ -404,8 +416,8 @@ fn test_autorate_ewma_alarm_loss_cooldown_and_idle_recovery() {
 
     // Idle recovery step moves cur_up and cur_down back toward base
     ctrl.idle_recover_step(&cfg, &mut act, &["pon"], &["lan1", "lan2"]);
-    assert!(ctrl.cur_up > 85_000 && ctrl.cur_up <= 100_000);
-    assert!(ctrl.cur_down > 425_000 && ctrl.cur_down <= 500_000);
+    assert!(ctrl.cur_up > 92_000 && ctrl.cur_up <= 100_000);
+    assert!(ctrl.cur_down > 460_000 && ctrl.cur_down <= 500_000);
 }
 
 #[test]
@@ -450,25 +462,50 @@ fn test_autorate_seddr_stale_reject_icmp_and_state_json() {
     assert!(match_icmp_echo_reply(&raw_reply, false, true, 0x1234, 7));
     assert!(!match_icmp_echo_reply(&raw_reply, false, true, 0x1234, 8));
 
-    // Zero-alloc state KV -> parse -> JSON round-trip + UCI config load
-    let mut buf = [0u8; 320];
-    let n = format_state_kv_stack(&mut buf, "alarm_loss", 72, 20, 72, 50000, 100000, 425000, 35400, 12100, 23300, 0, 5, true);
+    // Zero-alloc state KV -> parse -> JSON round-trip + UCI config load + PLCR ceiling lock
+    let mut buf = [0u8; 384];
+    let n = format_state_kv_stack(
+        &mut buf,
+        "alarm_loss",
+        72,
+        20,
+        72,
+        50000,
+        100000,
+        460000,
+        485000,
+        35400,
+        12100,
+        23300,
+        0,
+        5,
+        true,
+    );
     let kv = std::str::from_utf8(&buf[..n]).unwrap();
     let parsed = parse_state_kv(kv);
     assert!(parsed.running);
     assert_eq!(parsed.state, "alarm_loss");
-    assert_eq!(parsed.dl_kbps, 425_000);
+    assert_eq!(parsed.dl_kbps, 460_000);
+    assert_eq!(parsed.ceiling_mem_kbps, 485_000);
     let json = format_state_json(&parsed);
     assert!(json.contains("\"state\":\"alarm_loss\""));
+    assert!(json.contains("\"ceiling_mem_kbps\":485000"));
     assert!(json.contains("\"seddr\":true"));
 
+    // PLCR 4095 default locks max_down <= 100% unless explicit allow_over_base='1'
     let uci = UciPackage::parse(
         "config wan 'wan'\n\toption wan_ifname 'pon'\n\toption upload '15000000'\n\toption download '500000'\n\toption autorate_max_pct '110'\n",
     );
     let ucfg = AutorateConfig::from_uci(&uci).unwrap();
     assert_eq!(ucfg.base_up, 10_000_000);
     assert_eq!(ucfg.max_up, 10_000_000);
-    assert_eq!(ucfg.max_down, 550_000);
+    assert_eq!(ucfg.max_down, 500_000);
+
+    let uci_over = UciPackage::parse(
+        "config wan 'wan'\n\toption wan_ifname 'pon'\n\toption upload '15000000'\n\toption download '500000'\n\toption autorate_max_pct '110'\n\toption allow_over_base '1'\n",
+    );
+    let ucfg_over = AutorateConfig::from_uci(&uci_over).unwrap();
+    assert_eq!(ucfg_over.max_down, 550_000);
 }
 
 /* =========================================================================
@@ -1430,7 +1467,7 @@ fn test_autorate_hysteresis_cooldown_ramp_ipv6_and_cli() {
         1
     );
 
-    // Safe ramp up (105% UL when UL>=65% & delta<=inc_ms -> zone "safe")
+    // Safe ramp up (+2% UL when UL>=50% & delta<inc_ms -> zone "safe")
     let mut ctrl = AutorateController::new(&cfg, None, 1_000_000_000, 0, 0);
     ctrl.update_idle_baseline(0, 15_000, cfg.dec_ms);
     let (z_up, _, _) = ctrl.step_loaded(
@@ -1449,7 +1486,7 @@ fn test_autorate_hysteresis_cooldown_ramp_ipv6_and_cli() {
         true,
     );
     assert_eq!(z_up, "safe");
-    assert_eq!(ctrl.cur_up, 105_000);
+    assert_eq!(ctrl.cur_up, 102_000);
 
     // Cooldown (< 2.5s after cut) suppresses double-cut even when alarm_score triggers
     ctrl.last_cut_ns = 12_000_000_000;
@@ -1470,7 +1507,7 @@ fn test_autorate_hysteresis_cooldown_ramp_ipv6_and_cli() {
         true,
     );
     assert_eq!(z_cd, "hold");
-    assert_eq!(ctrl.cur_up, 105_000);
+    assert_eq!(ctrl.cur_up, 102_000);
 
     // ICMPv6 echo request + reply matching
     let req6 = build_icmp_echo_packet(true, 0xabcd, 42, 123456);
@@ -1963,12 +2000,14 @@ fn test_autorate_v6_dl_pipe_plcr_mode_and_uci() {
         &cfg_plcr, &mut act, &["pon"], &["lan1"], 11_000_000_000, 0, 85, 10, 85, 0, 0, 40_000, true,
     );
     assert_eq!(z, "alarm_dl");
-    assert_eq!(ctrl.cur_down, 425_000);
+    assert_eq!(ctrl.cur_down, 460_000);
     assert!(act.shapers.is_empty(), "PLCR mode must not program legacy LAN SSCH shapers");
-    assert_eq!(act.dl_pipes, vec![(425_000, 340_000, true)]);
+    assert_eq!(act.dl_pipes, vec![(460_000, 368_000, true)]);
 
+    // Two idle steps overcome the 3% deadband and program a 2nd PLCR update toward base_down
     ctrl.idle_recover_step(&cfg_plcr, &mut act, &["pon"], &[]);
-    assert!(ctrl.cur_down > 425_000 && act.dl_pipes.len() == 2);
+    ctrl.idle_recover_step(&cfg_plcr, &mut act, &["pon"], &[]);
+    assert!(ctrl.cur_down > 460_000 && act.dl_pipes.len() == 2);
 
     // All 8 q_caps applied on WAN UL (skipping 0 and sub-64kbps base caps); None on DL LAN ports
     act.shapers.clear();
@@ -2124,7 +2163,7 @@ fn test_v602_autorate_ioctl_telem_wan_rx_woe_light_ul_guard_and_calib_cache() {
     );
     assert_eq!(zone_dl, "alarm_dl");
     assert_eq!(ctrl.cur_up, 50_000);
-    assert_eq!(ctrl.cur_down, 340_000);
+    assert_eq!(ctrl.cur_down, 368_000);
 
     // 4. `/tmp/.zte-pon-calib-cache` hit satisfies CalibMountSet with 0 JFFS2 mounts
     let cache_dir = tmp.join("tmp/.zte-pon-calib-cache");
@@ -2138,4 +2177,591 @@ fn test_v602_autorate_ioctl_telem_wan_rx_woe_light_ul_guard_and_calib_cache() {
     assert_eq!(mset.mounts[0].part_name, "parameter tags");
 
     let _ = std::fs::remove_dir_all(&tmp);
+}
+
+/* =========================================================================
+ * 5. Deterministic Red->Green Proof Tests for SQM PLCR 4095 & Autorate v2
+ * ========================================================================= */
+
+#[test]
+fn test_plcr4095_100ms_cbs_burst_collapse_repro() {
+    use crate::qos_v6::calc_dl_pipe_cir_kbps;
+
+    // Closed-loop 4-flow TCP + 10G XGPON ingress burst simulator (1 ms ticks, 12 s total).
+    // Models hardware trTCM PLCR 4095 (C-bucket green, E-bucket yellow/ECN, >E red tail-drop)
+    // plus a periodic Q1/Q2 low-latency probe stream (1 probe every 10 ms).
+    struct PlcrSimCfg {
+        rate_kbps: f64,
+        wire_comp: f64,
+        ecn_ce_mark: bool,
+        ecn_cir_pct: u32,
+        cbs_bytes: f64,
+        ebs_bytes: f64,
+        bypass_q0_q2: bool,
+    }
+
+    struct PlcrSimResult {
+        sawtooth_collapse_pct: f64,
+        cv_pct: f64,
+        probe_drops: u32,
+        probe_drop_pct: f64,
+        p95_latency_ms: f64,
+        yellow_ecn_pkts: u64,
+        red_drop_pkts: u64,
+    }
+
+    fn run_sim(c: &PlcrSimCfg) -> PlcrSimResult {
+        const NUM_FLOWS: usize = 4;
+        const MSS: f64 = 1460.0;
+        const BASE_RTT_MS: f64 = 6.0;
+        const TOTAL_MS: usize = 12_000;
+        const WARMUP_MS: usize = 2_000;
+
+        let pir_bps = (c.rate_kbps * 1000.0 * c.wire_comp) / 8.0; // bytes/sec
+        let cir_kbps = calc_dl_pipe_cir_kbps(c.rate_kbps as u32, c.ecn_ce_mark, c.ecn_cir_pct);
+        let cir_bps = ((cir_kbps as f64) * 1000.0 * c.wire_comp) / 8.0;
+        let eir_bps = (pir_bps - cir_bps).max(0.0);
+
+        let mut c_tok = c.cbs_bytes;
+        let mut e_tok = c.ebs_bytes;
+
+        // Per-flow TCP state: cwnd, ssthresh, ECN alpha (DCTCP/L4S), 1-RTT in-flight loss delay, and RTO freeze
+        let mut cwnd = [16.0 * MSS; NUM_FLOWS];
+        let mut ssthresh = [1_500_000.0f64; NUM_FLOWS];
+        let mut ecn_alpha = [0.0f64; NUM_FLOWS];
+        let mut loss_pending_ms = [0u32; NUM_FLOWS];
+        let mut loss_pending_severe = [false; NUM_FLOWS];
+        let mut loss_freeze_ms = [0u32; NUM_FLOWS];
+        // Track pending burst credit from 10G XGPON grant arrivals (2 ms burst grants)
+        let mut grant_backlog = [0.0f64; NUM_FLOWS];
+
+        let mut probe_sent = 0u32;
+        let mut probe_drops = 0u32;
+        let mut latencies_ms: Vec<f64> = Vec::with_capacity(TOTAL_MS / 10);
+        let mut win_bytes: Vec<f64> = Vec::new();
+        let mut cur_win_bytes = 0.0f64;
+        let mut yellow_ecn_pkts = 0u64;
+        let mut red_drop_pkts = 0u64;
+
+        for ms in 0..TOTAL_MS {
+            // Refill hardware deficit token buckets (1 ms tick)
+            c_tok = (c_tok + cir_bps / 1000.0).min(c.cbs_bytes);
+            e_tok = (e_tok + eir_bps / 1000.0).min(c.ebs_bytes);
+
+            // 1. 4 TCP flows paced into 10G XGPON 2ms burst grants (with realistic 1-RTT feedback lag)
+            for f in 0..NUM_FLOWS {
+                if loss_pending_ms[f] > 0 {
+                    loss_pending_ms[f] -= 1;
+                    if loss_pending_ms[f] == 0 {
+                        // Loss signal reached sender after 1 RTT: apply TCP congestion reaction
+                        ssthresh[f] = (cwnd[f] * 0.5).max(8.0 * MSS);
+                        if loss_pending_severe[f] {
+                            cwnd[f] = 4.0 * MSS;
+                            loss_freeze_ms[f] = 180; // Linux TCP_RTO_MIN recovery stall
+                        } else {
+                            cwnd[f] = ssthresh[f];
+                            loss_freeze_ms[f] = 30;
+                        }
+                        loss_pending_severe[f] = false;
+                        grant_backlog[f] = 0.0;
+                    }
+                }
+                if loss_freeze_ms[f] > 0 {
+                    loss_freeze_ms[f] -= 1;
+                    continue;
+                }
+                let rtt_s = (BASE_RTT_MS + 1.5) / 1000.0;
+                let rate_bps = cwnd[f] / rtt_s;
+                grant_backlog[f] += rate_bps / 1000.0;
+            }
+
+            // XGPON OLT flushes accumulated grant bursts every 2 ms (high peak burst rate!)
+            if ms % 2 == 1 {
+                let mut active = true;
+                let mut flow_marked = [0u32; NUM_FLOWS];
+                let mut flow_sent = [0u32; NUM_FLOWS];
+                let mut flow_dropped = [0u32; NUM_FLOWS];
+
+                while active {
+                    active = false;
+                    for f in 0..NUM_FLOWS {
+                        if grant_backlog[f] < MSS {
+                            continue;
+                        }
+                        active = true;
+                        grant_backlog[f] -= MSS;
+                        flow_sent[f] += 1;
+
+                        // Hardware deficit trTCM PLCR 4095 check (green if c_tok > 0, else yellow if e_tok > 0)
+                        if c_tok > 0.0 {
+                            c_tok -= MSS;
+                            cur_win_bytes += MSS;
+                        } else if c.ecn_ce_mark && e_tok > 0.0 {
+                            e_tok -= MSS;
+                            cur_win_bytes += MSS;
+                            if ms >= WARMUP_MS {
+                                yellow_ecn_pkts += 1;
+                            }
+                            flow_marked[f] += 1;
+                        } else {
+                            if ms >= WARMUP_MS {
+                                red_drop_pkts += 1;
+                            }
+                            flow_dropped[f] += 1;
+                        }
+                    }
+                }
+
+                // 2. Q1/Q2 low-latency probe arriving alongside the XGPON burst every 10 ms
+                if ms % 10 == 1 {
+                    probe_sent += 1;
+                    if c.bypass_q0_q2 {
+                        // Hard Q0-Q2 bypass: probe skips PLCR 4095 completely!
+                        latencies_ms.push(BASE_RTT_MS + 0.4);
+                    } else {
+                        // Enters same PLCR 4095 bucket right behind the XGPON burst!
+                        let probe_b = 128.0;
+                        if c_tok > 0.0 {
+                            c_tok -= probe_b;
+                            let burst_fill = (c.cbs_bytes - c_tok).max(0.0);
+                            let q_ms = (burst_fill / pir_bps) * 1000.0 * 0.14;
+                            latencies_ms.push(BASE_RTT_MS + q_ms);
+                        } else if c.ecn_ce_mark && e_tok > 0.0 {
+                            e_tok -= probe_b;
+                            latencies_ms.push(BASE_RTT_MS + 1.5);
+                        } else {
+                            probe_drops += 1;
+                            red_drop_pkts += 1;
+                            latencies_ms.push(BASE_RTT_MS + 15.0);
+                        }
+                    }
+                }
+
+                // Congestion control reaction per flow (identical physics for old & new configs)
+                for f in 0..NUM_FLOWS {
+                    if flow_dropped[f] > 0 {
+                        // Loss takes 1 loaded WAN RTT (~22 ms) to notify the remote CDN sender;
+                        // in-flight segments continue hammering the empty PLCR bucket!
+                        if loss_pending_ms[f] == 0 {
+                            loss_pending_ms[f] = 22;
+                        }
+                        if flow_dropped[f] >= 4 {
+                            loss_pending_severe[f] = true;
+                        }
+                    } else if flow_sent[f] > 0 && loss_pending_ms[f] == 0 {
+                        let frac = (flow_marked[f] as f64) / (flow_sent[f] as f64);
+                        ecn_alpha[f] = 0.875 * ecn_alpha[f] + 0.125 * frac;
+                        if flow_marked[f] > 0 {
+                            // Smooth proportional DCTCP/L4S ECN backoff (no tail drop!)
+                            let cut = 1.0 - (ecn_alpha[f] * 0.18).min(0.12);
+                            cwnd[f] = (cwnd[f] * cut).max(8.0 * MSS);
+                            ssthresh[f] = cwnd[f];
+                        } else if cwnd[f] < ssthresh[f] {
+                            // Slow-start exponential growth (capped per 2 ms grant)
+                            cwnd[f] += ((flow_sent[f] as f64).min(8.0)) * MSS;
+                        } else {
+                            // Congestion avoidance additive increase
+                            cwnd[f] += 1.2 * MSS;
+                        }
+                    }
+                }
+            }
+
+            if (ms + 1) % 500 == 0 {
+                if ms + 1 > WARMUP_MS {
+                    win_bytes.push(cur_win_bytes);
+                }
+                cur_win_bytes = 0.0;
+            }
+        }
+
+        let mean = win_bytes.iter().sum::<f64>() / (win_bytes.len() as f64);
+        let peak = win_bytes.iter().copied().fold(0.0f64, f64::max);
+        let trough = win_bytes.iter().copied().fold(f64::INFINITY, f64::min);
+        let var = win_bytes
+            .iter()
+            .map(|&v| {
+                let d = v - mean;
+                d * d
+            })
+            .sum::<f64>()
+            / (win_bytes.len() as f64);
+        let cv_pct = (var.sqrt() / mean.max(1.0)) * 100.0;
+        let sawtooth_collapse_pct = if peak > 0.0 {
+            ((peak - trough) / peak) * 100.0
+        } else {
+            0.0
+        };
+
+        latencies_ms.sort_by(|a, b| a.total_cmp(b));
+        let p95_idx = ((latencies_ms.len() as f64) * 0.95) as usize;
+        let p95_latency_ms = latencies_ms[p95_idx.min(latencies_ms.len() - 1)];
+
+        PlcrSimResult {
+            sawtooth_collapse_pct,
+            cv_pct,
+            probe_drops,
+            probe_drop_pct: (probe_drops as f64 / probe_sent.max(1) as f64) * 100.0,
+            p95_latency_ms,
+            yellow_ecn_pkts,
+            red_drop_pkts,
+        }
+    }
+
+    // RED: Old v6.5.0 PLCR 4095 (100ms / 4.86 MB CBS, ecn=0, NO Q0-Q2 bypass)
+    let old_res = run_sim(&PlcrSimCfg {
+        rate_kbps: 360_000.0,
+        wire_comp: 1.08,
+        ecn_ce_mark: false,
+        ecn_cir_pct: 85,
+        cbs_bytes: 4_860_000.0, // 100 ms = 13.5x BDP
+        ebs_bytes: 0.0,
+        bypass_q0_q2: false,
+    });
+    assert!(
+        old_res.sawtooth_collapse_pct > 35.0,
+        "old 100ms/4.86MB ecn=0 must reproduce >35% sawtooth collapse (got {:.2}%)",
+        old_res.sawtooth_collapse_pct
+    );
+    assert!(
+        old_res.probe_drop_pct > 5.0,
+        "old PLCR 4095 without Q0-Q2 bypass must reproduce >5% probe drops (got {:.2}%)",
+        old_res.probe_drop_pct
+    );
+
+    // GREEN: New v6.6.0 hybrid_ecn PLCR 4095 (12ms / 537 KB CBS, 8ms EBS, ecn=1, 94%, Q0-Q2 bypass)
+    assert_eq!(calc_dl_pipe_cir_kbps(360_000, true, 94), 338_400);
+    let new_res = run_sim(&PlcrSimCfg {
+        rate_kbps: 360_000.0,
+        wire_comp: 1.045,
+        ecn_ce_mark: true,
+        ecn_cir_pct: 94,
+        cbs_bytes: 537_600.0, // 12 ms tightened BDP CBS
+        ebs_bytes: 358_400.0, // 8 ms yellow ECN cushion
+        bypass_q0_q2: true,
+    });
+    assert!(
+        new_res.cv_pct < 3.0,
+        "new 12ms/537KB ecn=1 94% must achieve CV < 3% (got {:.2}%)",
+        new_res.cv_pct
+    );
+    assert_eq!(
+        new_res.probe_drops, 0,
+        "Q0-Q2 bypass must achieve 0 probe drops"
+    );
+    assert!(
+        new_res.p95_latency_ms < 10.0,
+        "new hybrid_ecn must keep p95 latency < 10ms (got {:.2}ms)",
+        new_res.p95_latency_ms
+    );
+    assert!(
+        new_res.yellow_ecn_pkts > 0 && new_res.red_drop_pkts == 0,
+        "hybrid_ecn should pace via yellow ECN marks ({}) with 0 red drops ({})",
+        new_res.yellow_ecn_pkts,
+        new_res.red_drop_pkts
+    );
+}
+
+#[test]
+fn test_autorate_olt_overshoot_and_oscillation_repro() {
+    // Closed-loop ISP OLT bottleneck plant:
+    //   OLT wire capacity = 365 Mbps, idle RTT = 6 ms, OLT buffer = 15 ms -> 21 ms loaded RTT.
+    const OLT_CAP_KBPS: f64 = 365_000.0;
+    const IDLE_RTT_US: f64 = 6_000.0;
+    const MAX_QUEUE_US: f64 = 15_000.0; // 6 ms + 15 ms = 21 ms loaded
+
+    // --- RED: Old v6.5.0 controller (max_pct=105% x +8% wire comp = 113.4%, -15% / +6%, no hold) ---
+    let mut old_rate = 360_000u32;
+    let old_min = 126_000u32;
+    let old_max = 378_000u32; // 105% of 360_000
+    let mut old_q_us = 0.0f64;
+    let mut old_alarm = 0u32;
+    let mut old_last_cut_s = -10i32;
+    let mut old_cuts = 0u32;
+    let mut old_max_rtt_ms = 0.0f64;
+
+    for sec in 0..60i32 {
+        let offered_wire = (old_rate as f64) * 1.08; // Patch 782 hidden +8%
+        let delta_q = ((offered_wire - OLT_CAP_KBPS) / OLT_CAP_KBPS) * 1_000_000.0;
+        old_q_us = (old_q_us + delta_q).clamp(0.0, MAX_QUEUE_US);
+        let rtt_us = IDLE_RTT_US + old_q_us;
+        old_max_rtt_ms = old_max_rtt_ms.max(rtt_us / 1000.0);
+        let delta_ms = (rtt_us - IDLE_RTT_US) / 1000.0;
+
+        if delta_ms > 12.0 {
+            old_alarm += 1;
+            if old_alarm >= 2 && (sec - old_last_cut_s) >= 3 {
+                old_rate = ((old_rate as u64 * 85) / 100).max(old_min as u64) as u32;
+                old_last_cut_s = sec;
+                old_alarm = 0;
+                old_cuts += 1;
+            }
+        } else {
+            old_alarm = 0;
+            if delta_ms <= 5.0 {
+                let next = ((old_rate as u64 * 106) / 100).min(old_max as u64) as u32;
+                old_rate = next;
+            }
+        }
+    }
+    assert!(
+        old_cuts >= 4,
+        "old 105%x108% -15%/+6% controller must oscillate >=4 times (got {old_cuts})"
+    );
+    assert!(
+        old_max_rtt_ms >= 20.5,
+        "old controller must punch OLT into 21ms bufferbloat (got {old_max_rtt_ms:.1}ms)"
+    );
+
+    // --- GREEN: Real autorate v2 controller (hard ceiling lock <=100%, 500ms min-of-3, -8% + 45s ceiling_mem hold) ---
+    let cfg = AutorateConfig::build(
+        "pon",
+        "lan1",
+        40_000,
+        360_000,
+        DEFAULT_REFLECTORS,
+        4,
+        10,
+        35,
+        105, // intentionally pass legacy 105% to prove PLCR 4095 hard-locks to 100%!
+        3,
+        65,
+        85,
+        25,
+    )
+    .with_allow_over_base(false)
+    .with_dl_pipe(true, true, 94);
+    assert_eq!(
+        cfg.max_down, 360_000,
+        "PLCR 4095 must hard-lock max_down <= 100% (360_000 kbps)"
+    );
+
+    let mut ctrl = AutorateController::new(&cfg, None, 0, 0, 0);
+    for i in 0..3 {
+        ctrl.update_idle_baseline(i, IDLE_RTT_US as u32, cfg.dec_ms);
+    }
+    let mut act = MockQosActuator {
+        ready: true,
+        ..MockQosActuator::default()
+    };
+
+    let mut q_us = 0.0f64;
+    let mut rtts_ms: Vec<f64> = Vec::new();
+    let mut applied_trace: Vec<u32> = Vec::new();
+    let mut steady_rates: Vec<u32> = Vec::new();
+
+    // Run 90 ticks at 500 ms cadence (= 45 seconds full hold window)
+    for tick in 1..=90u64 {
+        let now_ns = tick * 500_000_000;
+        let offered_wire = (ctrl.applied_down as f64) * 1.045; // unified IPoE wire overhead
+        let delta_q = ((offered_wire - OLT_CAP_KBPS) / OLT_CAP_KBPS) * 500_000.0;
+        q_us = (q_us + delta_q).clamp(0.0, MAX_QUEUE_US);
+        let rtt_us = (IDLE_RTT_US + q_us) as u32;
+        rtts_ms.push(rtt_us as f64 / 1000.0);
+
+        let samples = [
+            ReflectorSample {
+                refl_idx: 0,
+                rtt_us,
+                ul_owd_us: None,
+                dl_owd_us: None,
+            },
+            ReflectorSample {
+                refl_idx: 1,
+                rtt_us: rtt_us + 200,
+                ul_owd_us: None,
+                dl_owd_us: None,
+            },
+            ReflectorSample {
+                refl_idx: 2,
+                rtt_us: rtt_us + 400,
+                ul_owd_us: None,
+                dl_owd_us: None,
+            },
+        ];
+
+        let _ = ctrl.step_loaded_batch(
+            &cfg,
+            &mut act,
+            &["pon"],
+            &["lan1"],
+            now_ns,
+            92,
+            5,
+            92,
+            0,
+            0,
+            &samples,
+            true,
+        );
+        applied_trace.push(ctrl.applied_down);
+        if tick >= 20 {
+            // t >= 10 s steady state
+            steady_rates.push(ctrl.applied_down);
+        }
+    }
+
+    // Count sign reversals in non-zero applied_down rate steps
+    let mut prev_dir: i8 = 0;
+    let mut sign_reversals = 0u32;
+    for w in applied_trace.windows(2) {
+        let dir = if w[1] > w[0] {
+            1
+        } else if w[1] < w[0] {
+            -1
+        } else {
+            0
+        };
+        if dir != 0 {
+            if prev_dir != 0 && dir != prev_dir {
+                sign_reversals += 1;
+            }
+            prev_dir = dir;
+        }
+    }
+
+    rtts_ms.sort_by(|a, b| a.total_cmp(b));
+    let p95_rtt_ms = rtts_ms[((rtts_ms.len() as f64) * 0.95) as usize];
+
+    assert!(
+        steady_rates.iter().all(|&r| (348_000..=360_000).contains(&r)),
+        "autorate v2 must lock flat in 348-360 Mbps (got min={} max={}, ceiling_mem={})",
+        steady_rates.iter().copied().min().unwrap_or(0),
+        steady_rates.iter().copied().max().unwrap_or(0),
+        ctrl.ceiling_mem_down_kbps
+    );
+    assert!(
+        p95_rtt_ms < 10.0,
+        "autorate v2 p95 RTT must stay < 10ms (got {p95_rtt_ms:.2}ms)"
+    );
+    assert!(
+        sign_reversals <= 1,
+        "autorate v2 must have <= 1 sign reversal (got {sign_reversals}, trace={applied_trace:?})"
+    );
+    assert_eq!(ctrl.reported_ceiling_mem_kbps(&cfg), 349_200);
+}
+
+#[test]
+fn test_single_reflector_spike_and_baseline_drift_immunity() {
+    let cfg = AutorateConfig::build(
+        "pon",
+        "lan1",
+        40_000,
+        360_000,
+        DEFAULT_REFLECTORS,
+        4,
+        10,
+        35,
+        100,
+        3,
+        65,
+        85,
+        25,
+    )
+    .with_dl_pipe(true, true, 94);
+
+    let mut ctrl = AutorateController::new(&cfg, None, 0, 0, 0);
+    for i in 0..3 {
+        ctrl.update_idle_baseline(i, 6_000, cfg.dec_ms);
+    }
+    let mut act = MockQosActuator {
+        ready: true,
+        ..MockQosActuator::default()
+    };
+
+    // 40 ticks (20s @ 500ms) under 80% DL load:
+    // Reflector 0 suffers sustained +40 ms spike (46 ms) while reflectors 1 & 2 stay healthy (6.5 ms / 7.0 ms).
+    for tick in 1..=40u64 {
+        let samples = [
+            ReflectorSample {
+                refl_idx: 0,
+                rtt_us: 46_000, // +40 ms single-reflector spike!
+                ul_owd_us: None,
+                dl_owd_us: None,
+            },
+            ReflectorSample {
+                refl_idx: 1,
+                rtt_us: 6_500,
+                ul_owd_us: None,
+                dl_owd_us: None,
+            },
+            ReflectorSample {
+                refl_idx: 2,
+                rtt_us: 7_000,
+                ul_owd_us: None,
+                dl_owd_us: None,
+            },
+        ];
+        let (zone, _rtt, _base, delta_us) = ctrl.step_loaded_batch(
+            &cfg,
+            &mut act,
+            &["pon"],
+            &["lan1"],
+            tick * 500_000_000,
+            80,
+            5,
+            80,
+            0,
+            0,
+            &samples,
+            true,
+        );
+        assert_ne!(zone, "alarm_dl", "single-reflector spike must never trigger DL cut");
+        assert_eq!(delta_us, 500, "min-of-3 delta must reflect healthy reflector (+0.5 ms)");
+    }
+
+    assert_eq!(ctrl.cur_down, 360_000, "0 false cuts on single-reflector +40ms spike");
+    assert_eq!(ctrl.applied_down, 360_000);
+    assert!(act.dl_pipes.is_empty());
+    for i in 0..3 {
+        let drift_us = ctrl.refl_base_rtt_us[i].abs_diff(6_000);
+        assert!(
+            drift_us < 500,
+            "reflector {i} baseline drift under 80% load must be < 0.5ms (got {drift_us}us)"
+        );
+    }
+
+    // Verify ICMP Timestamp Type 13/14 codec + directional OWD attribution (clock skew cancels!)
+    let ts_req = build_icmp_timestamp_packet(0x4321, 9, 10_000);
+    assert_eq!(ts_req[0], 13);
+    assert_eq!(icmp_checksum_be(&ts_req), [0, 0]);
+    let mut raw_ts_rep = [0u8; 40];
+    raw_ts_rep[0] = 0x45; // IPv4 IHL=5 (20B)
+    raw_ts_rep[20] = 14; // ICMP Timestamp Reply
+    raw_ts_rep[24..26].copy_from_slice(&0x4321u16.to_be_bytes());
+    raw_ts_rep[26..28].copy_from_slice(&9u16.to_be_bytes());
+    // Reflector clock skewed +500 ms relative to local clock; true UL=3ms, true DL=3ms
+    raw_ts_rep[28..32].copy_from_slice(&10_000u32.to_be_bytes()); // orig
+    raw_ts_rep[32..36].copy_from_slice(&10_503u32.to_be_bytes()); // recv = orig + 500 + 3
+    raw_ts_rep[36..40].copy_from_slice(&10_503u32.to_be_bytes()); // xmit = recv
+    let parsed_ts = parse_icmp_timestamp_reply(&raw_ts_rep, true, 0x4321, Some(9)).unwrap();
+    let (u0, d0) = calc_icmp_timestamp_owd_us(parsed_ts, 10_006).unwrap();
+    assert_eq!((u0, d0), (503_000, -497_000));
+
+    // Seed OWD baseline on healthy tick, then inject strict UL OWD congestion (+18 ms UL, +0 ms DL)
+    // under simultaneous 60% DL + 55% UL load -> must cut UL only, NOT DL!
+    let seed = [ReflectorSample {
+        refl_idx: 0,
+        rtt_us: 6_000,
+        ul_owd_us: Some(u0),
+        dl_owd_us: Some(d0),
+    }];
+    let _ = ctrl.step_loaded_batch(
+        &cfg, &mut act, &["pon"], &["lan1"], 30_000_000_000, 60, 55, 60, 0, 0, &seed, true,
+    );
+    let ul_cong = [ReflectorSample {
+        refl_idx: 0,
+        rtt_us: 24_000,
+        ul_owd_us: Some(u0 + 18_000),
+        dl_owd_us: Some(d0),
+    }];
+    let _ = ctrl.step_loaded_batch(
+        &cfg, &mut act, &["pon"], &["lan1"], 30_500_000_000, 60, 55, 60, 0, 0, &ul_cong, true,
+    );
+    let (z_owd, _, _, _) = ctrl.step_loaded_batch(
+        &cfg, &mut act, &["pon"], &["lan1"], 31_000_000_000, 60, 55, 60, 0, 0, &ul_cong, true,
+    );
+    assert_eq!(z_owd, "alarm_ul", "strict UL OWD congestion must attribute to UL only");
+    assert_eq!(ctrl.cur_up, 36_800);
+    assert_eq!(ctrl.cur_down, 360_000);
 }

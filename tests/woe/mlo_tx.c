@@ -25,7 +25,10 @@ typedef uint32_t u32, __le32;
 #define test_bit(b,p) (!!(*(p)&BIT(b)))
 #define MT_PS_HOLD_MS 100U
 #define msecs_to_jiffies(n) (n)
+#define ktime_get_ns() 0ULL
 #define mt7996_zte_woe_ps_loss(d,l) ((void)(l))
+#define mt7996_zte_woe_ps_loss_pair(d,l,hw,ho,c) ((void)(l))
+#define mt7996_zte_woe_ps_clean_tx_ack(d,l,t) ((void)(l))
 static int ps_hold_sets;
 #define mt76_wcid_primary(w) ((w)->def_wcid ? (w)->def_wcid : (w))
 #define mt76_wcid_ps_hold_set(d,w,t) do { (void)(d); (void)(w); (void)(t); ps_hold_sets++; } while (0)
@@ -60,7 +63,7 @@ struct ieee80211_sta {
     struct ieee80211_link_sta *link[4];
 };
 struct mt76_wcid {
-    u16 idx; u8 phy_idx,link_id; bool sta,amsdu;
+    u16 idx; u8 phy_idx,link_id; bool sta,sta_disabled,amsdu;
     u16 tx_inflight_limit;
     unsigned long ampdu_state;
     struct mt76_wcid *def_wcid; struct ieee80211_sta *peer;
@@ -73,6 +76,7 @@ struct mt7996_sta_link {
     struct mt7996_v7_drop v7_drop[8];
     int v7_overflow, v7_overflow_no_try;
     int free_stat[3],free_no_try,free_v7_s3_r16_zero,host_free,woe_free,hw_cross_band;
+    u8 woe_rx_pm;
     unsigned tx_failed,tx_retries;
 };
 struct mt7996_sta {

@@ -15,10 +15,12 @@ use std::path::{Path, PathBuf};
 use std::ptr;
 use std::time::Duration;
 
+use zte_sys::json::JsonWriter;
 use zte_sys::libc_ffi::{self, cstr_from_buf, monotonic_ns, OwnedFd, O_CLOEXEC, O_RDWR};
+use zte_sys::sysfs;
 
 use self::abi::{
-    crypt_auth_op, crypt_op, session_info_op, session_op, zx_sec_op,
+    crypt_auth_op, crypt_op, session_info_op, session_op, zx_sec_info, zx_sec_op,
     ZxSecAlg, CIOCASYMFEAT,
     CIOCAUTHCRYPT, CIOCCRYPT, CIOCFSESSION, CIOCGSESSINFO, CIOCGSESSION, COP_DECRYPT, COP_ENCRYPT,
     COP_FLAG_FINAL, COP_FLAG_WRITE_IV, CRIOGET, CRYPTO_AES_CBC, CRYPTO_AES_CTR, CRYPTO_AES_GCM,
@@ -31,11 +33,13 @@ use self::device::{
     ZxSecHandle,
 };
 use self::vectors::{
-    clamp_diag_sec, parse_args, parse_debugfs_diag, SecCmd, SecDiagSnap, BENCH_KEY32,
+    clamp_diag_sec, parse_cli, parse_debugfs_diag, SecCmd, SecDiagSnap, BENCH_KEY32,
     CTR192_EXP_CT16, CTR192_EXP_NEXT_IV, CTR192_IV0, CTR192_KEY, CTR192_PT16, EXP_HMAC_SHA256,
     GCM256_EXP_CT60, GCM256_EXP_TAG16, GCM_AAD20, GCM_IV12, GCM_KEY256, GCM_PT60, RFC4231_KEY,
     RFC4231_MSG, SM4_EXP_CT, SM4_KEY_PT,
 };
+
+pub use self::vectors::{parse_sec_udp_status, SecUdpSlot, SecUdpStatus};
 
 #[cfg(target_os = "linux")]
 use self::vectors::wipe_struct;
@@ -52,26 +56,47 @@ use zte_sys::libc_ffi::socklen_t;
 
 const DEFAULT_STATS_PATH: &str = "/sys/kernel/debug/zx279133-ipsec/stats";
 const DEFAULT_PARAMS_DIR: &str = "/sys/module/zx279133_ipsec/parameters";
+pub const DEFAULT_SEC_UDP_STATUS_PATH: &str = "/sys/kernel/debug/zx279133-sec-udp/status";
 
 fn resolve_diag_paths() -> (PathBuf, PathBuf) {
     let stats = std::env::var("ZX_SEC_STATS_PATH")
         .ok()
         .filter(|s| !s.is_empty())
         .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(DEFAULT_STATS_PATH));
+        .unwrap_or_else(|| sysfs::resolve_path(DEFAULT_STATS_PATH));
     let params = std::env::var("ZX_SEC_PARAMS_DIR")
         .ok()
         .filter(|s| !s.is_empty())
         .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(DEFAULT_PARAMS_DIR));
+        .unwrap_or_else(|| sysfs::resolve_path(DEFAULT_PARAMS_DIR));
     (stats, params)
+}
+
+fn resolve_sec_udp_status_path() -> PathBuf {
+    std::env::var("ZX_SEC_UDP_STATUS_PATH")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| sysfs::resolve_path(DEFAULT_SEC_UDP_STATUS_PATH))
 }
 
 fn read_u32_file(path: &Path) -> Option<u32> {
     std::fs::read_to_string(path).ok()?.trim().parse::<u32>().ok()
 }
 
-/// Read BTTL SEC PD0 coalescing, IRQ, and GCM DMA path diagnostics from explicit paths.
+/// Read Patch 785 `/sys/kernel/debug/zx279133-sec-udp/status` from an explicit path.
+pub fn read_sec_udp_status_from(path: &Path) -> Option<SecUdpStatus> {
+    let text = std::fs::read_to_string(path).ok()?;
+    parse_sec_udp_status(&text)
+}
+
+/// Read-only library helper for `ferro-ipsec` / `ferro-apid`: reads Patch 785
+/// `/sys/kernel/debug/zx279133-sec-udp/status` (honoring `ZX_SEC_UDP_STATUS_PATH` / `ZTE_SYSROOT`).
+pub fn read_sec_udp_status() -> Option<SecUdpStatus> {
+    read_sec_udp_status_from(&resolve_sec_udp_status_path())
+}
+
+/// Read BTTL SEC PD0 coalescing, IRQ, GCM DMA path, Patch 268 direct fastpath, and PD1 diagnostics.
 pub fn read_debugfs_diag_from(stats_path: &Path, params_dir: &Path) -> Option<SecDiagSnap> {
     let mut out = match std::fs::read_to_string(stats_path) {
         Ok(text) => parse_debugfs_diag(&text),
@@ -101,6 +126,375 @@ fn read_debugfs_diag() -> Option<SecDiagSnap> {
     read_debugfs_diag_from(&stats, &params)
 }
 
+fn write_diag_snapshot_fields(w: &mut JsonWriter, s: &SecDiagSnap) {
+    if s.have_coal {
+        w.key_obj("coal");
+        w.kv_u64("pkts", s.coal_pkts as u64);
+        w.kv_u64("ticks", s.coal_ticks as u64);
+        w.kv_u64("spin_us", s.spin_us as u64);
+        w.end_obj();
+    }
+    if s.have_fifo {
+        w.key_obj("pd0_hw_fifo");
+        w.kv_u64("irqs", s.pd0_irqs);
+        w.kv_u64("tasklets", s.pd0_tasklets);
+        w.kv_u64("full", s.pd0_full);
+        w.end_obj();
+    }
+    if s.have_dma {
+        w.key_obj("gcm_dma_paths");
+        w.kv_u64("zc_full", s.zc_full);
+        w.kv_u64("zc_inpl", s.zc_inpl);
+        w.kv_u64("zc_dual", s.zc_dual);
+        w.kv_u64("half_dst", s.half_dst);
+        w.kv_u64("half_src", s.half_src);
+        w.kv_u64("pool", s.pool);
+        w.kv_u64("kmalloc", s.kmalloc);
+        w.end_obj();
+    }
+    if s.have_direct {
+        w.key_obj("direct_fastpath");
+        w.kv_bool("db_batch_ok", s.direct_db_batch_ok);
+        w.kv_u64("batch_db", s.direct_batch_db);
+        w.kv_u64("ops", s.direct_ops);
+        w.kv_u64("err", s.direct_err);
+        w.kv_u64("sa_active", s.direct_sa_active as u64);
+        w.end_obj();
+    }
+    if s.have_pd1 {
+        w.key_obj("pd1_dev_sec");
+        w.kv_bool("registered", s.pd1_registered);
+        w.kv_str(
+            "device",
+            if s.pd1_registered {
+                ZX_SEC_DEV_PATH
+            } else {
+                "disabled"
+            },
+        );
+        w.kv_u64("queue_id", s.pd1_queue_id as u64);
+        w.kv_u64("open_fds", s.pd1_open_fds as u64);
+        w.kv_u64("active_sess", s.pd1_active_sess as u64);
+        w.kv_u64("max_sess", s.pd1_max_sess as u64);
+        w.kv_u64("slots_free", s.pd1_slots_free as u64);
+        w.kv_u64("slots_total", s.pd1_slots_total as u64);
+        w.kv_u64("sw_enc", s.pd1_sw_enc as u64);
+        w.kv_u64("sw_dec", s.pd1_sw_dec as u64);
+        w.end_obj();
+    }
+    if s.have_rfc4106 {
+        w.key_obj("rfc4106_gcm");
+        w.kv_u64("enq", s.rfc4106_enq);
+        w.kv_u64("cmp", s.rfc4106_cmp);
+        w.kv_u64("bytes", s.rfc4106_bytes);
+        w.kv_u64("err", s.rfc4106_err);
+        w.kv_u64("fbk", s.rfc4106_fbk);
+        w.end_obj();
+    }
+    if s.have_gcm {
+        w.key_obj("gcm_aes");
+        w.kv_u64("enq", s.gcm_enq);
+        w.kv_u64("cmp", s.gcm_cmp);
+        w.kv_u64("bytes", s.gcm_bytes);
+        w.kv_u64("err", s.gcm_err);
+        w.kv_u64("fbk", s.gcm_fbk);
+        w.end_obj();
+    }
+}
+
+/// Format a `diag` snapshot as RFC 8259 JSON via `JsonWriter`.
+pub fn format_diag_snapshot_json(s: &SecDiagSnap) -> String {
+    let mut w = JsonWriter::with_capacity(512);
+    w.begin_obj();
+    w.kv_str("mode", "snapshot");
+    write_diag_snapshot_fields(&mut w, s);
+    w.end_obj();
+    w.into_string()
+}
+
+/// Format a `diag` delta measurement as RFC 8259 JSON via `JsonWriter`.
+pub fn format_diag_delta_json(a: &SecDiagSnap, b: &SecDiagSnap, sec: f64) -> String {
+    let mut w = JsonWriter::with_capacity(768);
+    w.begin_obj();
+    w.kv_str("mode", "delta");
+    w.kv_f64("duration_sec", sec, 3);
+
+    if b.have_coal {
+        w.key_obj("coal");
+        w.kv_u64("pkts", b.coal_pkts as u64);
+        w.kv_u64("ticks", b.coal_ticks as u64);
+        w.kv_u64("spin_us", b.spin_us as u64);
+        w.end_obj();
+    }
+
+    let d_rfc_cmp = if b.have_rfc4106 {
+        b.rfc4106_cmp.saturating_sub(a.rfc4106_cmp)
+    } else {
+        0
+    };
+    let d_rfc_byt = if b.have_rfc4106 {
+        b.rfc4106_bytes.saturating_sub(a.rfc4106_bytes)
+    } else {
+        0
+    };
+    let d_gcm_cmp = if b.have_gcm {
+        b.gcm_cmp.saturating_sub(a.gcm_cmp)
+    } else {
+        0
+    };
+    let d_gcm_byt = if b.have_gcm {
+        b.gcm_bytes.saturating_sub(a.gcm_bytes)
+    } else {
+        0
+    };
+    let d_dir_ops = if b.have_direct && a.have_direct {
+        b.direct_ops.saturating_sub(a.direct_ops)
+    } else {
+        0
+    };
+    let d_tot_cmp = d_rfc_cmp
+        .saturating_add(d_gcm_cmp)
+        .saturating_add(d_dir_ops);
+
+    if b.have_fifo && a.have_fifo {
+        let d_irqs = b.pd0_irqs.saturating_sub(a.pd0_irqs);
+        let d_task = b.pd0_tasklets.saturating_sub(a.pd0_tasklets);
+        let d_full = b.pd0_full.saturating_sub(a.pd0_full);
+        let pkts_per_irq = if d_irqs > 0 {
+            d_tot_cmp as f64 / d_irqs as f64
+        } else {
+            0.0
+        };
+        w.key_obj("pd0_hw_fifo");
+        w.kv_u64("irqs", d_irqs);
+        w.kv_f64("irqs_per_sec", d_irqs as f64 / sec, 1);
+        w.kv_u64("tasklets", d_task);
+        w.kv_f64("tasklets_per_sec", d_task as f64 / sec, 1);
+        w.kv_u64("full", d_full);
+        w.kv_f64("pkts_per_irq", pkts_per_irq, 2);
+        w.end_obj();
+    }
+
+    if b.have_dma && a.have_dma {
+        w.key_obj("gcm_dma_paths");
+        w.kv_u64("zc_full", b.zc_full.saturating_sub(a.zc_full));
+        w.kv_u64("zc_inpl", b.zc_inpl.saturating_sub(a.zc_inpl));
+        w.kv_u64("zc_dual", b.zc_dual.saturating_sub(a.zc_dual));
+        w.kv_u64("half_dst", b.half_dst.saturating_sub(a.half_dst));
+        w.kv_u64("half_src", b.half_src.saturating_sub(a.half_src));
+        w.kv_u64("pool", b.pool.saturating_sub(a.pool));
+        w.kv_u64("kmalloc", b.kmalloc.saturating_sub(a.kmalloc));
+        w.end_obj();
+    }
+
+    if b.have_direct && a.have_direct {
+        let d_batch = b.direct_batch_db.saturating_sub(a.direct_batch_db);
+        let d_err = b.direct_err.saturating_sub(a.direct_err);
+        w.key_obj("direct_fastpath");
+        w.kv_bool("db_batch_ok", b.direct_db_batch_ok);
+        w.kv_u64("batch_db", d_batch);
+        w.kv_f64("batch_db_per_sec", d_batch as f64 / sec, 1);
+        w.kv_u64("ops", d_dir_ops);
+        w.kv_f64("ops_per_sec", d_dir_ops as f64 / sec, 1);
+        w.kv_u64("err", d_err);
+        w.kv_u64("sa_active", b.direct_sa_active as u64);
+        w.end_obj();
+    }
+
+    if b.have_pd1 {
+        w.key_obj("pd1_dev_sec");
+        w.kv_bool("registered", b.pd1_registered);
+        w.kv_str(
+            "device",
+            if b.pd1_registered {
+                ZX_SEC_DEV_PATH
+            } else {
+                "disabled"
+            },
+        );
+        w.kv_u64("queue_id", b.pd1_queue_id as u64);
+        w.kv_u64("open_fds", b.pd1_open_fds as u64);
+        w.kv_u64("active_sess", b.pd1_active_sess as u64);
+        w.kv_u64("max_sess", b.pd1_max_sess as u64);
+        w.kv_u64("slots_free", b.pd1_slots_free as u64);
+        w.kv_u64("slots_total", b.pd1_slots_total as u64);
+        w.kv_u64("sw_enc", b.pd1_sw_enc as u64);
+        w.kv_u64("sw_dec", b.pd1_sw_dec as u64);
+        w.end_obj();
+    }
+
+    if b.have_rfc4106 {
+        w.key_obj("rfc4106_gcm");
+        w.kv_u64("cmp", d_rfc_cmp);
+        w.kv_f64("pps", d_rfc_cmp as f64 / sec, 1);
+        w.kv_u64("bytes", d_rfc_byt);
+        w.kv_f64("mbps", (d_rfc_byt as f64 * 8.0) / (sec * 1e6), 2);
+        w.kv_u64("err", b.rfc4106_err.saturating_sub(a.rfc4106_err));
+        w.kv_u64("fbk", b.rfc4106_fbk.saturating_sub(a.rfc4106_fbk));
+        w.end_obj();
+    }
+
+    if b.have_gcm {
+        w.key_obj("gcm_aes");
+        w.kv_u64("cmp", d_gcm_cmp);
+        w.kv_f64("pps", d_gcm_cmp as f64 / sec, 1);
+        w.kv_u64("bytes", d_gcm_byt);
+        w.kv_f64("mbps", (d_gcm_byt as f64 * 8.0) / (sec * 1e6), 2);
+        w.kv_u64("err", b.gcm_err.saturating_sub(a.gcm_err));
+        w.kv_u64("fbk", b.gcm_fbk.saturating_sub(a.gcm_fbk));
+        w.end_obj();
+    }
+
+    w.end_obj();
+    w.into_string()
+}
+
+fn write_sec_udp_slots(w: &mut JsonWriter, slots: &[SecUdpSlot; 2]) {
+    w.key_arr("slots");
+    for (idx, sl) in slots.iter().enumerate() {
+        w.begin_obj();
+        w.kv_u64("key_id", idx as u64);
+        w.kv_u64("spi", sl.spi as u64);
+        w.kv_str("spi_hex", &format!("0x{:08x}", sl.spi));
+        w.kv_u64("lport", sl.lport as u64);
+        w.kv_u64("rport", sl.rport as u64);
+        w.end_obj();
+    }
+    w.end_arr();
+}
+
+fn write_sec_udp_status_fields(w: &mut JsonWriter, s: &SecUdpStatus) {
+    w.kv_bool("enabled", s.enabled);
+    w.kv_u64("active_kid", s.active_kid as u64);
+    w.kv_bool("direct_avail", s.direct_avail);
+    w.kv_bool("link_ops", s.link_ops);
+    w.kv_bool("db_batch_ok", s.db_batch_ok);
+    write_sec_udp_slots(w, &s.slots);
+    w.kv_u64("tx_pkts", s.tx_pkts);
+    w.kv_u64("rx_pkts", s.rx_pkts);
+    w.kv_u64("icv_err", s.icv_err);
+    w.kv_u64("replay_drop", s.replay_drop);
+    w.kv_u64("zc_inplace", s.zc_inplace);
+    w.kv_u64("db_batch_submits", s.db_batch_submits);
+    w.kv_u64("fallback", s.fallback);
+}
+
+/// Format Patch 785 `sec-udp status` as RFC 8259 JSON via `JsonWriter`.
+pub fn format_sec_udp_status_json(s: &SecUdpStatus) -> String {
+    let mut w = JsonWriter::with_capacity(512);
+    w.begin_obj();
+    w.kv_str("mode", "status");
+    write_sec_udp_status_fields(&mut w, s);
+    w.end_obj();
+    w.into_string()
+}
+
+/// Format Patch 785 `sec-udp diag` delta measurement as RFC 8259 JSON via `JsonWriter`.
+pub fn format_sec_udp_diag_json(a: &SecUdpStatus, b: &SecUdpStatus, sec: f64) -> String {
+    let d_tx = b.tx_pkts.saturating_sub(a.tx_pkts);
+    let d_rx = b.rx_pkts.saturating_sub(a.rx_pkts);
+    let d_icv = b.icv_err.saturating_sub(a.icv_err);
+    let d_rep = b.replay_drop.saturating_sub(a.replay_drop);
+    let d_zc = b.zc_inplace.saturating_sub(a.zc_inplace);
+    let d_db = b.db_batch_submits.saturating_sub(a.db_batch_submits);
+    let d_fbk = b.fallback.saturating_sub(a.fallback);
+
+    let mut w = JsonWriter::with_capacity(640);
+    w.begin_obj();
+    w.kv_str("mode", "delta");
+    w.kv_f64("duration_sec", sec, 3);
+    w.kv_bool("enabled", b.enabled);
+    w.kv_u64("active_kid", b.active_kid as u64);
+    w.kv_bool("direct_avail", b.direct_avail);
+    w.kv_bool("link_ops", b.link_ops);
+    w.kv_bool("db_batch_ok", b.db_batch_ok);
+    write_sec_udp_slots(&mut w, &b.slots);
+    w.kv_u64("tx_pkts", d_tx);
+    w.kv_f64("tx_pps", d_tx as f64 / sec, 1);
+    w.kv_u64("rx_pkts", d_rx);
+    w.kv_f64("rx_pps", d_rx as f64 / sec, 1);
+    w.kv_u64("icv_err", d_icv);
+    w.kv_u64("replay_drop", d_rep);
+    w.kv_u64("zc_inplace", d_zc);
+    w.kv_u64("db_batch_submits", d_db);
+    w.kv_f64("db_batch_submits_per_sec", d_db as f64 / sec, 1);
+    w.kv_u64("fallback", d_fbk);
+    w.end_obj();
+    w.into_string()
+}
+
+/// Format `zx-sec-ctl info --json` as RFC 8259 JSON via `JsonWriter`.
+pub fn format_info_json(
+    info: &zx_sec_info,
+    cryptodev_online: bool,
+    cryptodev_asym_feat: Option<u32>,
+    cryptodev_err: Option<&str>,
+    diag: Option<&SecDiagSnap>,
+    sec_udp: Option<&SecUdpStatus>,
+) -> String {
+    let slots = if info.slot_size > 0 {
+        info.arena_size / info.slot_size
+    } else {
+        0
+    };
+    let mut w = JsonWriter::with_capacity(1024);
+    w.begin_obj();
+    w.kv_str("device", ZX_SEC_DEV_PATH);
+    w.kv_u64("abi_version", info.abi_version as u64);
+    w.kv_u64("queue_id", info.queue_id as u64);
+    w.kv_str(
+        "queue_role",
+        if info.queue_id != 0 {
+            "dedicated userspace ring"
+        } else {
+            "shared PD0 mux ring"
+        },
+    );
+    w.kv_u64("queue_depth", info.queue_depth as u64);
+    w.kv_u64("max_batch", info.max_batch as u64);
+    w.kv_u64("arena_size", info.arena_size as u64);
+    w.kv_u64("slot_size", info.slot_size as u64);
+    w.kv_u64("slots", slots as u64);
+    w.kv_u64("max_op_len", info.max_op_len as u64);
+    w.kv_u64("max_sessions", info.max_sessions as u64);
+    w.key_arr("algorithms");
+    for alg in ZxSecAlg::ALL {
+        if (info.alg_mask & alg.bit()) != 0 {
+            w.val_str(alg.name());
+        }
+    }
+    w.end_arr();
+
+    w.key_obj("cryptodev");
+    w.kv_bool("online", cryptodev_online);
+    if let Some(asym) = cryptodev_asym_feat {
+        w.kv_u64("asym_feat", asym as u64);
+    }
+    if let Some(err) = cryptodev_err {
+        w.kv_str("error", err);
+    }
+    w.end_obj();
+
+    if let Some(d) = diag {
+        w.key_obj("diag");
+        write_diag_snapshot_fields(&mut w, d);
+        w.end_obj();
+    } else {
+        w.kv_null("diag");
+    }
+
+    if let Some(u) = sec_udp {
+        w.key_obj("sec_udp");
+        write_sec_udp_status_fields(&mut w, u);
+        w.end_obj();
+    } else {
+        w.kv_null("sec_udp");
+    }
+
+    w.end_obj();
+    w.into_string()
+}
+
 fn print_diag_snapshot(s: &SecDiagSnap) {
     if s.have_coal {
         println!(
@@ -120,6 +514,34 @@ fn print_diag_snapshot(s: &SecDiagSnap) {
             s.zc_full, s.zc_inpl, s.zc_dual, s.half_dst, s.half_src, s.pool, s.kmalloc
         );
     }
+    if s.have_direct {
+        println!(
+            "  direct_fastpath : db_batch_ok={} batch_db={} ops={} err={} sa_active={}",
+            u8::from(s.direct_db_batch_ok),
+            s.direct_batch_db,
+            s.direct_ops,
+            s.direct_err,
+            s.direct_sa_active
+        );
+    }
+    if s.have_pd1 {
+        println!(
+            "  pd1_dev_sec     : {} [PD{}] (open_fds={} active_sess={}/{} slots_free={}/{} sw={}/{})",
+            if s.pd1_registered {
+                ZX_SEC_DEV_PATH
+            } else {
+                "disabled"
+            },
+            s.pd1_queue_id,
+            s.pd1_open_fds,
+            s.pd1_active_sess,
+            s.pd1_max_sess,
+            s.pd1_slots_free,
+            s.pd1_slots_total,
+            s.pd1_sw_enc,
+            s.pd1_sw_dec
+        );
+    }
     if s.have_rfc4106 {
         println!(
             "  rfc4106(gcm)    : enq={} cmp={} bytes={} err={} fbk={}",
@@ -134,7 +556,12 @@ fn print_diag_snapshot(s: &SecDiagSnap) {
     }
 }
 
-pub fn cmd_diag_with_paths(dur_sec: f64, stats_path: &Path, params_dir: &Path) -> i32 {
+pub fn cmd_diag_with_paths_json(
+    dur_sec: f64,
+    stats_path: &Path,
+    params_dir: &Path,
+    json: bool,
+) -> i32 {
     let dur = clamp_diag_sec(dur_sec);
     let Some(a) = read_debugfs_diag_from(stats_path, params_dir) else {
         eprintln!(
@@ -144,8 +571,12 @@ pub fn cmd_diag_with_paths(dur_sec: f64, stats_path: &Path, params_dir: &Path) -
     };
 
     if dur <= 0.0 {
-        println!("ZX279133 BTTL SEC PD0 Coalescing & DMA Diagnostics (snapshot):");
-        print_diag_snapshot(&a);
+        if json {
+            println!("{}", format_diag_snapshot_json(&a));
+        } else {
+            println!("ZX279133 BTTL SEC PD0 Coalescing & DMA Diagnostics (snapshot):");
+            print_diag_snapshot(&a);
+        }
         return 0;
     }
 
@@ -161,6 +592,11 @@ pub fn cmd_diag_with_paths(dur_sec: f64, stats_path: &Path, params_dir: &Path) -
     } else {
         dur
     };
+
+    if json {
+        println!("{}", format_diag_delta_json(&a, &b, sec));
+        return 0;
+    }
 
     println!("ZX279133 BTTL SEC PD0 Coalescing & DMA Diagnostics ({sec:.2}s delta):");
     if b.have_coal {
@@ -205,7 +641,14 @@ pub fn cmd_diag_with_paths(dur_sec: f64, stats_path: &Path, params_dir: &Path) -
     } else {
         0
     };
-    let d_tot_cmp = d_rfc_cmp.saturating_add(d_gcm_cmp);
+    let d_dir_ops = if b.have_direct && a.have_direct {
+        b.direct_ops.saturating_sub(a.direct_ops)
+    } else {
+        0
+    };
+    let d_tot_cmp = d_rfc_cmp
+        .saturating_add(d_gcm_cmp)
+        .saturating_add(d_dir_ops);
 
     if b.have_fifo && a.have_fifo {
         let pkts_per_irq = if d_irqs > 0 {
@@ -231,6 +674,35 @@ pub fn cmd_diag_with_paths(dur_sec: f64, stats_path: &Path, params_dir: &Path) -
             b.kmalloc.saturating_sub(a.kmalloc),
         );
     }
+    if b.have_direct && a.have_direct {
+        let d_batch = b.direct_batch_db.saturating_sub(a.direct_batch_db);
+        let d_err = b.direct_err.saturating_sub(a.direct_err);
+        println!(
+            "  direct_fastpath : db_batch_ok={} batch_db=+{d_batch} ({:.1}/s) ops=+{d_dir_ops} ({:.1} ops/s) err=+{d_err} sa_active={}",
+            u8::from(b.direct_db_batch_ok),
+            d_batch as f64 / sec,
+            d_dir_ops as f64 / sec,
+            b.direct_sa_active
+        );
+    }
+    if b.have_pd1 {
+        println!(
+            "  pd1_dev_sec     : {} [PD{}] (open_fds={} active_sess={}/{} slots_free={}/{} sw={}/{})",
+            if b.pd1_registered {
+                ZX_SEC_DEV_PATH
+            } else {
+                "disabled"
+            },
+            b.pd1_queue_id,
+            b.pd1_open_fds,
+            b.pd1_active_sess,
+            b.pd1_max_sess,
+            b.pd1_slots_free,
+            b.pd1_slots_total,
+            b.pd1_sw_enc,
+            b.pd1_sw_dec
+        );
+    }
     if b.have_rfc4106 {
         println!(
             "  rfc4106(gcm)    : +{d_rfc_cmp} pkts ({:.1} pps), +{d_rfc_byt} B ({:.2} Mbps), err=+{} fbk=+{}",
@@ -252,12 +724,113 @@ pub fn cmd_diag_with_paths(dur_sec: f64, stats_path: &Path, params_dir: &Path) -
     0
 }
 
-pub fn cmd_diag(dur_sec: f64) -> i32 {
-    let (stats, params) = resolve_diag_paths();
-    cmd_diag_with_paths(dur_sec, &stats, &params)
+pub fn cmd_diag_with_paths(dur_sec: f64, stats_path: &Path, params_dir: &Path) -> i32 {
+    cmd_diag_with_paths_json(dur_sec, stats_path, params_dir, false)
 }
 
-pub fn cmd_info() -> i32 {
+pub fn cmd_diag_json(dur_sec: f64, json: bool) -> i32 {
+    let (stats, params) = resolve_diag_paths();
+    cmd_diag_with_paths_json(dur_sec, &stats, &params, json)
+}
+
+pub fn cmd_diag(dur_sec: f64) -> i32 {
+    cmd_diag_json(dur_sec, false)
+}
+
+fn print_sec_udp_header_and_slots(s: &SecUdpStatus) {
+    println!(
+        "  state           : enabled={} active_kid={} direct_avail={} link_ops={} db_batch_ok={}",
+        u8::from(s.enabled),
+        s.active_kid,
+        u8::from(s.direct_avail),
+        u8::from(s.link_ops),
+        u8::from(s.db_batch_ok)
+    );
+    for (idx, sl) in s.slots.iter().enumerate() {
+        println!(
+            "  slot{idx}           : spi=0x{:08x} lport={} rport={}",
+            sl.spi, sl.lport, sl.rport
+        );
+    }
+}
+
+/// Run Patch 785 `sec-udp [status|diag [sec]] [--json]` against an explicit debugfs status path.
+pub fn cmd_sec_udp_with_path(dur_sec: Option<f64>, status_path: &Path, json: bool) -> i32 {
+    let Some(a) = read_sec_udp_status_from(status_path) else {
+        eprintln!(
+            "Failed to read zx279133-sec-udp status (check debugfs {})",
+            status_path.display()
+        );
+        return 1;
+    };
+
+    let dur = dur_sec.map(clamp_diag_sec).unwrap_or(0.0);
+    if dur <= 0.0 {
+        if json {
+            println!("{}", format_sec_udp_status_json(&a));
+        } else {
+            println!("ZX279133 IDM <-> BTTL SEC UDP-GCM Fastpath (status):");
+            print_sec_udp_header_and_slots(&a);
+            println!(
+                "  counters        : tx_pkts={} rx_pkts={} icv_err={} replay_drop={} zc_inplace={} db_batch_submits={} fallback={}",
+                a.tx_pkts,
+                a.rx_pkts,
+                a.icv_err,
+                a.replay_drop,
+                a.zc_inplace,
+                a.db_batch_submits,
+                a.fallback
+            );
+        }
+        return 0;
+    }
+
+    let t0 = monotonic_ns();
+    std::thread::sleep(Duration::from_secs_f64(dur));
+    let Some(b) = read_sec_udp_status_from(status_path) else {
+        eprintln!("Failed to read zx279133-sec-udp post-sample status");
+        return 1;
+    };
+    let elapsed_ns = monotonic_ns().saturating_sub(t0);
+    let sec = if elapsed_ns > 0 {
+        elapsed_ns as f64 / 1e9
+    } else {
+        dur
+    };
+
+    if json {
+        println!("{}", format_sec_udp_diag_json(&a, &b, sec));
+        return 0;
+    }
+
+    let d_tx = b.tx_pkts.saturating_sub(a.tx_pkts);
+    let d_rx = b.rx_pkts.saturating_sub(a.rx_pkts);
+    let d_icv = b.icv_err.saturating_sub(a.icv_err);
+    let d_rep = b.replay_drop.saturating_sub(a.replay_drop);
+    let d_zc = b.zc_inplace.saturating_sub(a.zc_inplace);
+    let d_db = b.db_batch_submits.saturating_sub(a.db_batch_submits);
+    let d_fbk = b.fallback.saturating_sub(a.fallback);
+
+    println!("ZX279133 IDM <-> BTTL SEC UDP-GCM Fastpath ({sec:.2}s delta):");
+    print_sec_udp_header_and_slots(&b);
+    println!(
+        "  tx_rx           : tx=+{d_tx} ({:.1} pps) rx=+{d_rx} ({:.1} pps)",
+        d_tx as f64 / sec,
+        d_rx as f64 / sec
+    );
+    println!(
+        "  offload         : zc_inplace=+{d_zc} db_batch_submits=+{d_db} ({:.1}/s) fallback=+{d_fbk}",
+        d_db as f64 / sec
+    );
+    println!("  errors          : icv_err=+{d_icv} replay_drop=+{d_rep}");
+    0
+}
+
+pub fn cmd_sec_udp(dur_sec: Option<f64>, json: bool) -> i32 {
+    cmd_sec_udp_with_path(dur_sec, &resolve_sec_udp_status_path(), json)
+}
+
+pub fn cmd_info_json(json: bool) -> i32 {
     let h = match ZxSecHandle::open(0) {
         Ok(h) => h,
         Err(rc) => {
@@ -267,6 +840,38 @@ pub fn cmd_info() -> i32 {
     };
 
     let info = h.info();
+    let (cryptodev_online, cryptodev_asym, cryptodev_err) =
+        match OwnedFd::open("/dev/crypto", O_RDWR | O_CLOEXEC, 0) {
+            Ok(cfd) => {
+                let mut asym = 0u32;
+                let _ = libc_ffi::ioctl_ptr(cfd.raw(), CIOCASYMFEAT, &mut asym);
+                (true, Some(asym), None)
+            }
+            Err(e) => (false, None, Some(e.to_string())),
+        };
+    let diag = read_debugfs_diag();
+    let sec_udp = read_sec_udp_status();
+
+    if json {
+        println!(
+            "{}",
+            format_info_json(
+                info,
+                cryptodev_online,
+                cryptodev_asym,
+                cryptodev_err.as_deref(),
+                diag.as_ref(),
+                sec_udp.as_ref(),
+            )
+        );
+        return 0;
+    }
+
+    let slots = if info.slot_size > 0 {
+        info.arena_size / info.slot_size
+    } else {
+        0
+    };
     println!("ZX279133/ZX279132 BTTL SEC Userspace Zero-Copy Device ({ZX_SEC_DEV_PATH})");
     println!("  abi_version  : {}", info.abi_version);
     println!(
@@ -284,7 +889,7 @@ pub fn cmd_info() -> i32 {
         "  arena_size   : {} KiB (slot_size={} B, slots={})",
         info.arena_size >> 10,
         info.slot_size,
-        info.arena_size / info.slot_size
+        slots
     );
     println!("  max_op_len   : {} B", info.max_op_len);
     println!(
@@ -299,24 +904,27 @@ pub fn cmd_info() -> i32 {
     }
     println!();
 
-    match OwnedFd::open("/dev/crypto", O_RDWR | O_CLOEXEC, 0) {
-        Ok(cfd) => {
-            let mut asym = 0u32;
-            let _ = libc_ffi::ioctl_ptr(cfd.raw(), CIOCASYMFEAT, &mut asym);
-            println!(
-                "  /dev/crypto  : ONLINE (OpenSSL devcrypto ABI v1.14, asym_feat=0x{asym:x})"
-            );
-        }
-        Err(e) => {
-            println!("  /dev/crypto  : UNAVAILABLE ({e})");
-        }
+    if cryptodev_online {
+        println!(
+            "  /dev/crypto  : ONLINE (OpenSSL devcrypto ABI v1.14, asym_feat=0x{:x})",
+            cryptodev_asym.unwrap_or(0)
+        );
+    } else {
+        println!(
+            "  /dev/crypto  : UNAVAILABLE ({})",
+            cryptodev_err.as_deref().unwrap_or("error")
+        );
     }
 
-    if let Some(diag) = read_debugfs_diag() {
-        print_diag_snapshot(&diag);
+    if let Some(d) = diag {
+        print_diag_snapshot(&d);
     }
 
     0
+}
+
+pub fn cmd_info() -> i32 {
+    cmd_info_json(false)
 }
 
 pub fn cmd_selftest() -> i32 {
@@ -1434,27 +2042,31 @@ pub fn cmd_ktls_bench(dur_sec: f64) -> i32 {
 /// Entry point matching C-style `argv` (`args[0]` = applet name, `args[1..]` = CLI args).
 pub fn main_zx_sec_ctl(args: &[String]) -> i32 {
     let prog = args.first().map(|s| s.as_str()).unwrap_or("zx-sec-ctl");
-    match parse_args(args) {
-        Ok(SecCmd::Info) => cmd_info(),
-        Ok(SecCmd::Diag(dur)) => cmd_diag(dur),
-        Ok(SecCmd::Selftest) => cmd_selftest(),
-        Ok(SecCmd::Bench(dur)) => cmd_bench(dur),
-        Ok(SecCmd::CryptodevSelftest) => cmd_cryptodev_selftest(),
-        Ok(SecCmd::CryptodevBench(dur)) => cmd_cryptodev_bench(dur),
-        Ok(SecCmd::KtlsBench(dur)) => cmd_ktls_bench(dur),
-        Ok(SecCmd::All(dur)) => {
-            let mut rc = 0;
-            rc |= cmd_info();
-            rc |= cmd_selftest();
-            rc |= cmd_cryptodev_selftest();
-            rc |= cmd_bench(dur);
-            rc |= cmd_cryptodev_bench(dur);
-            rc |= cmd_ktls_bench(dur);
-            rc
-        }
+    match parse_cli(args) {
+        Ok(cli) => match cli.cmd {
+            SecCmd::Info => cmd_info_json(cli.json),
+            SecCmd::Diag(dur) => cmd_diag_json(dur, cli.json),
+            SecCmd::SecUdpStatus => cmd_sec_udp(None, cli.json),
+            SecCmd::SecUdpDiag(dur) => cmd_sec_udp(Some(dur), cli.json),
+            SecCmd::Selftest => cmd_selftest(),
+            SecCmd::Bench(dur) => cmd_bench(dur),
+            SecCmd::CryptodevSelftest => cmd_cryptodev_selftest(),
+            SecCmd::CryptodevBench(dur) => cmd_cryptodev_bench(dur),
+            SecCmd::KtlsBench(dur) => cmd_ktls_bench(dur),
+            SecCmd::All(dur) => {
+                let mut rc = 0;
+                rc |= cmd_info();
+                rc |= cmd_selftest();
+                rc |= cmd_cryptodev_selftest();
+                rc |= cmd_bench(dur);
+                rc |= cmd_cryptodev_bench(dur);
+                rc |= cmd_ktls_bench(dur);
+                rc
+            }
+        },
         Err(()) => {
             eprintln!(
-                "Usage: {prog} [info | diag [sec] | selftest | bench [sec] | cryptodev-selftest | cryptodev-bench [sec] | ktls-bench [sec] | all [sec]]"
+                "Usage: {prog} [info [--json] | diag [sec] [--json] | sec-udp [status|diag [sec]] [--json] | selftest | bench [sec] | cryptodev-selftest | cryptodev-bench [sec] | ktls-bench [sec] | all [sec]]"
             );
             1
         }

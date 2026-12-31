@@ -7,6 +7,15 @@ export const FTTR_API = '/api/wireless/fttr';
 export const FTTR_LASER_API = '/api/wireless/fttr/laser';
 export const READBACK_DELAYS_MS = Object.freeze([0, 1000, 3000, 8000]);
 
+export function formatFttrOwnerLabel(raw) {
+  const s = String(raw || '').trim();
+  if (!s) return '';
+  if (/fttr/i.test(s)) return 'FTTR 光网主控';
+  if (/miniolt/i.test(s)) return '旧版光口服务';
+  if (/zwrt[-_]?olt|\bolt\b/i.test(s)) return '下联光口服务';
+  return '其他光口服务';
+}
+
 export function extractFttrOnus(data) {
   const olt = data?.olt_live || null;
   const candidates = [
@@ -106,6 +115,7 @@ export function readFttrSummary(fttr) {
     rxDbm,
     forcedOffCount,
     hasConflict: Boolean(ownership.has_conflict),
+    ownerLabel: formatFttrOwnerLabel(ownership.active_owner),
     supportsLaserOnlyOff: typeof fttr.supports_laser_only_off === 'boolean'
       ? fttr.supports_laser_only_off
       : (ownership.active_owner === 'zte-fttrd' || !ownership.active_owner),
@@ -143,7 +153,7 @@ export function evaluateLaserReadback(action, snapshot, prevForcedOff = null) {
         status: 'conflict',
         tone: 'danger',
         label: '状态不一致',
-        detail: '激光状态与控制服务运行态不一致，请刷新核对。',
+        detail: '激光状态与控制服务运行态不一致，系统正在自动核验最新状态。',
       };
     }
     return { status: 'pending', tone: 'warn', label: '核验中', detail: '等待硬件回报激光开启读数…' };
@@ -175,7 +185,7 @@ export function evaluateLaserReadback(action, snapshot, prevForcedOff = null) {
         status: 'conflict',
         tone: 'danger',
         label: '状态不一致',
-        detail: '服务已停止但激光读数仍报告开启，请立即手动刷新核验。',
+        detail: '服务已停止但激光读数仍报告开启，系统正在持续自动核验，请检查光口状态。',
       };
     }
     return { status: 'pending', tone: 'warn', label: '核验中', detail: '等待服务停用与关光读回确认…' };
@@ -192,7 +202,7 @@ export async function verifyLaserActionReadback(ctx, action, {
 } = {}) {
   const schedule = Array.isArray(delaysMs) && delaysMs.length ? delaysMs : READBACK_DELAYS_MS;
   let lastSnapshot = null;
-  let lastEval = { status: 'pending', tone: 'warn', label: '待核验', detail: '读回校验超时，请点击刷新再次核验。' };
+  let lastEval = { status: 'pending', tone: 'warn', label: '待核验', detail: '读回校验超时，页面将继续自动同步硬件状态。' };
 
   for (let i = 0; i < schedule.length; i += 1) {
     if (isCancelled?.()) return { cancelled: true, status: 'cancelled', snapshot: lastSnapshot };
@@ -220,7 +230,7 @@ export async function verifyLaserActionReadback(ctx, action, {
     label: lastEval.status === 'conflict' ? lastEval.label : '待核验（读回超时）',
     detail: lastEval.status === 'conflict'
       ? lastEval.detail
-      : '已下发指令，但 8 秒内未收到硬件最终确认状态，请手动刷新核验。',
+      : '已下发指令，8 秒内尚未收到硬件最终确认，页面将继续自动同步最新状态。',
     snapshot: lastSnapshot,
     attempts: schedule.length,
   };

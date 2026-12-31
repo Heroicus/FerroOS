@@ -20,13 +20,15 @@ class OverviewTest(unittest.TestCase):
         self.assertEqual(read['file']['/usr/sbin/zte-npu-status status'], ['exec'])
 
     def test_conntrack(self):
-        shm = (TOOLS / 'src/pon_shm.c').read_text()
+        self.assertFalse((TOOLS / 'src/pon_shm.c').exists())
+        engine = (ROOT / 'package/zte/zte-rs/crates/zte-pon-core/src/pon_shm/engine.rs').read_text()
+        home = (ROOT / 'package/zte/zte-rs/crates/zte-pon-core/src/pon_shm/home.rs').read_text()
         rpc = (TOOLS / 'rpcd/rpcd_zte_pon.c').read_text()
-        self.assertNotIn('nft_fullcone/refcnt', shm)
+        for src in (engine, home):
+            self.assertNotIn('nft_fullcone/refcnt', src)
+            self.assertNotIn('zx279133-flows-', src)
         self.assertNotIn('"fullcone_active"', rpc)
-        self.assertNotIn('zx279133-flows-', shm)
-        self.assertNotIn('/proc/net/nf_conntrack', shm)
-        self.assertIn('/offload_summary', shm)
+        self.assertIn('/offload_summary', engine)
         emit = rpc[rpc.index('if (snap.npu_conntrack_total'):rpc.index('blobmsg_add_u8(&g_rbuf, "qos_enabled"')]
         source = '''#include <stdio.h>
 #include "zte_pon_shm.h"

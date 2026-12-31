@@ -122,6 +122,16 @@ pub trait TopologyFs {
     fn root_path(&self) -> Option<&Path> {
         None
     }
+    fn write_bytes(&self, abs_path: &str, data: &[u8]) -> io::Result<()> {
+        let Some(root) = self.root_path() else {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "write_bytes not implemented",
+            ));
+        };
+        let path = resolve_root_path(Some(root), abs_path);
+        fs::write(path, data)
+    }
 }
 
 /// Concrete Linux sysfs/procfs/UCI/ubus adapter honoring optional mock root prefix.
@@ -177,6 +187,16 @@ impl TopologyFs for RealTopologyFs {
 
     fn root_path(&self) -> Option<&Path> {
         self.root.as_deref()
+    }
+
+    fn write_bytes(&self, abs_path: &str, data: &[u8]) -> io::Result<()> {
+        let path = self.resolve(abs_path);
+        if self.is_mock_root() {
+            fs::write(path, data)
+        } else {
+            let mut file = fs::OpenOptions::new().write(true).open(path)?;
+            file.write_all(data)
+        }
     }
 
     fn ubus_network_status(&self, net_name: &str) -> Option<String> {
@@ -1047,6 +1067,290 @@ fn unlink_pppoe_sid(fs_ops: &dyn TopologyFs, iface: &str) {
     }
 }
 
+/// Strict guard for PPPoE point-to-point interface names (`Heroicus/FerroOS#10`).
+///
+/// Only accepts `pppoe-<suffix>` containing `[A-Za-z0-9._-]` with no `..` traversal.
+/// Rejects `all`, `default`, `br-lan`, `eth*`, `pon*`, empty suffixes, and any `/`.
+pub fn is_safe_pppoe_dev(pppdev: &str) -> bool {
+    let Some(suffix) = pppdev.strip_prefix("pppoe-") else {
+        return false;
+    };
+    !suffix.is_empty()
+        && pppdev.len() <= 32
+        && !pppdev.contains("..")
+        && pppdev
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+/// Parses Linux `/proc/net/if_inet6` for `dev`, returning `(has_gua, has_ll)`.
+///
+/// - Global unicast (GUA): `scope == 0x00` and first byte in `2000::/3` (`(b0 & 0xe0) == 0x20`).
+/// - Link-local (LL): `scope == 0x20` and prefix `fe80` (`fe80::/16`).
+pub fn pppoe_has_gua_and_ll(if_inet6: &str, dev: &str) -> (bool, bool) {
+    if dev.is_empty() {
+        return (false, false);
+    }
+    let mut has_gua = false;
+    let mut has_ll = false;
+    for line in if_inet6.lines() {
+        let mut cols = line.split_ascii_whitespace();
+        let (Some(addr), Some(_ifidx), Some(_plen), Some(scope_s), Some(_flags), Some(ifname)) = (
+            cols.next(),
+            cols.next(),
+            cols.next(),
+            cols.next(),
+            cols.next(),
+            cols.next(),
+        ) else {
+            continue;
+        };
+        if ifname != dev || addr.len() != 32 || !addr.bytes().all(|b| b.is_ascii_hexdigit()) {
+            continue;
+        }
+        let Ok(scope) = u8::from_str_radix(scope_s, 16) else {
+            continue;
+        };
+        let Ok(b0) = u8::from_str_radix(&addr[0..2], 16) else {
+            continue;
+        };
+        let Ok(b1) = u8::from_str_radix(&addr[2..4], 16) else {
+            continue;
+        };
+        if scope == 0x00 && (b0 & 0xe0) == 0x20 {
+            has_gua = true;
+        } else if scope == 0x20 && b0 == 0xfe && b1 == 0x80 {
+            has_ll = true;
+        }
+        if has_gua && has_ll {
+            break;
+        }
+    }
+    (has_gua, has_ll)
+}
+
+#[cfg(target_os = "linux")]
+fn send_ipv6_router_solicitation(pppdev: &str) {
+    use std::os::raw::{c_int, c_void};
+    use zte_sys::libc_ffi::{
+        ifname_to_index, in6_addr, sa_family_t, sendto, setsockopt, sockaddr_in6, socket,
+        socklen_t, OwnedFd, AF_INET6, IPPROTO_ICMPV6, IPPROTO_IPV6, IPV6_MULTICAST_HOPS,
+        IPV6_MULTICAST_IF, SOCK_CLOEXEC, SOCK_NONBLOCK, SOCK_RAW, SOL_SOCKET, SO_BINDTODEVICE,
+    };
+
+    // Linux IFNAMSIZ is 16 (max 15 chars + NUL).
+    if !is_safe_pppoe_dev(pppdev) || pppdev.len() >= 16 {
+        return;
+    }
+    let ifindex = ifname_to_index(pppdev);
+    if ifindex == 0 {
+        return;
+    }
+    let fd = unsafe {
+        socket(
+            AF_INET6,
+            SOCK_RAW | SOCK_NONBLOCK | SOCK_CLOEXEC,
+            IPPROTO_ICMPV6,
+        )
+    };
+    if fd < 0 {
+        return;
+    }
+    let _fd_guard = OwnedFd(fd);
+
+    // RFC 4861 requires Hop Limit = 255 on Router Solicitations.
+    let hops: c_int = 255;
+    if unsafe {
+        setsockopt(
+            fd,
+            IPPROTO_IPV6,
+            IPV6_MULTICAST_HOPS,
+            (&hops as *const c_int).cast::<c_void>(),
+            std::mem::size_of::<c_int>() as socklen_t,
+        )
+    } < 0
+    {
+        return;
+    }
+
+    // Bind strictly to the target PPPoE point-to-point device.
+    let mut dev_buf = [0u8; 16];
+    dev_buf[..pppdev.len()].copy_from_slice(pppdev.as_bytes());
+    if unsafe {
+        setsockopt(
+            fd,
+            SOL_SOCKET,
+            SO_BINDTODEVICE,
+            dev_buf.as_ptr().cast::<c_void>(),
+            (pppdev.len() + 1) as socklen_t,
+        )
+    } < 0
+    {
+        return;
+    }
+
+    let mcast_if: c_int = ifindex as c_int;
+    let _ = unsafe {
+        setsockopt(
+            fd,
+            IPPROTO_IPV6,
+            IPV6_MULTICAST_IF,
+            (&mcast_if as *const c_int).cast::<c_void>(),
+            std::mem::size_of::<c_int>() as socklen_t,
+        )
+    };
+
+    // Minimal 8-byte RFC 4861 ICMPv6 Router Solicitation:
+    // type = 133, code = 0, checksum = 0 (kernel auto-computes for IPPROTO_ICMPV6), reserved = 0.
+    const RS_PACKET: [u8; 8] = [133, 0, 0, 0, 0, 0, 0, 0];
+    let dst = sockaddr_in6 {
+        sin6_family: AF_INET6 as sa_family_t,
+        sin6_port: 0,
+        sin6_flowinfo: 0,
+        sin6_addr: in6_addr {
+            s6_addr: [0xff, 0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x02],
+        },
+        sin6_scope_id: ifindex,
+    };
+    let _ = unsafe {
+        sendto(
+            fd,
+            RS_PACKET.as_ptr().cast::<c_void>(),
+            RS_PACKET.len(),
+            0,
+            (&dst as *const sockaddr_in6).cast::<c_void>(),
+            std::mem::size_of::<sockaddr_in6>() as socklen_t,
+        )
+    };
+}
+
+#[cfg(not(target_os = "linux"))]
+fn send_ipv6_router_solicitation(_pppdev: &str) {}
+
+/// Enables IPv6 SLAAC RA acceptance strictly on a `pppoe-*` point-to-point netdev
+/// (`Heroicus/FerroOS#10`) so ISP BRASes (e.g. Shanghai Telecom 10G-EPON) immediately
+/// assign a `/64` GUA without ever touching `all`, `default`, or `br-lan`.
+///
+/// When running on a live Linux host (never under mock roots) and the interface already
+/// has a link-local address (`fe80::/16`) without any GUA (`2000::/3`), emits a single
+/// non-blocking RFC 4861 ICMPv6 Router Solicitation to `ff02::2` bound to `pppdev` to
+/// recover from missed initial RAs before `accept_ra` transitioned `0 -> 2`.
+pub fn ensure_pppoe_ipv6_slaac(pppdev: &str, fs_ops: &dyn TopologyFs) -> bool {
+    if !is_safe_pppoe_dev(pppdev) {
+        return false;
+    }
+    const SYSCTLS: [(&str, &[u8]); 4] = [
+        ("accept_ra", b"2\n"),
+        ("accept_ra_pinfo", b"1\n"),
+        ("accept_ra_defrtr", b"1\n"),
+        ("autoconf", b"1\n"),
+    ];
+    let mut wrote_any = false;
+    for (idx, (key, val)) in SYSCTLS.iter().enumerate() {
+        let path = format!("/proc/sys/net/ipv6/conf/{pppdev}/{key}");
+        match fs_ops.write_bytes(&path, val) {
+            Ok(()) => wrote_any = true,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                if idx == 0 {
+                    // IPv6 disabled or interface already vanished; ignore ENOENT.
+                    return false;
+                }
+            }
+            Err(_) => {}
+        }
+    }
+
+    if !fs_ops.is_mock_root() {
+        if let Some(raw) = fs_ops.read_bytes("/proc/net/if_inet6") {
+            if let Ok(text) = std::str::from_utf8(&raw) {
+                let (has_gua, has_ll) = pppoe_has_gua_and_ll(text, pppdev);
+                if has_ll && !has_gua {
+                    send_ipv6_router_solicitation(pppdev);
+                }
+            }
+        }
+    }
+
+    wrote_any
+}
+
+fn collect_active_pppoe_devs(fs_ops: &dyn TopologyFs, hotplug_iface: Option<&str>) -> Vec<String> {
+    let mut devs = Vec::new();
+    let mut push_safe = |cand: &str| {
+        if is_safe_pppoe_dev(cand) && !devs.iter().any(|existing| existing == cand) {
+            devs.push(cand.to_string());
+        }
+    };
+
+    for dir in ["/sys/class/net", "/proc/sys/net/ipv6/conf"] {
+        if let Some(entries) = fs_ops.read_dir_names(dir) {
+            for name in entries {
+                push_safe(&name);
+            }
+        }
+    }
+
+    if let Some(raw) = fs_ops.read_bytes("/proc/net/pppoe") {
+        let text = String::from_utf8_lossy(&raw);
+        for (_, _, dev) in parse_proc_net_pppoe(&text) {
+            push_safe(&dev);
+        }
+    }
+
+    if let Some(net_doc) = uci_load_file(fs_ops, "/etc/config/network") {
+        for sec in &net_doc.sections {
+            if sec.stype != "interface" {
+                continue;
+            }
+            if uci_get_bool(sec, "disabled", false) || !uci_get_bool(sec, "auto", true) {
+                continue;
+            }
+            if uci_get_first(sec, "proto") == Some("pppoe") {
+                if let Some(name) = sec.name.as_deref() {
+                    let cand = format!("pppoe-{name}");
+                    if fs_ops.exists(&format!("/sys/class/net/{cand}"))
+                        || fs_ops.exists(&format!("/proc/sys/net/ipv6/conf/{cand}"))
+                    {
+                        push_safe(&cand);
+                    }
+                }
+            }
+            uci_for_each_val(sec, "device", |v| {
+                for tok in v.split_ascii_whitespace() {
+                    push_safe(tok);
+                }
+            });
+            uci_for_each_val(sec, "ifname", |v| {
+                for tok in v.split_ascii_whitespace() {
+                    push_safe(tok);
+                }
+            });
+        }
+    }
+
+    if let Some(iface) = hotplug_iface {
+        push_safe(iface);
+        let base = iface.strip_suffix("_6").unwrap_or(iface);
+        let cand = format!("pppoe-{base}");
+        push_safe(&cand);
+    }
+
+    if !fs_ops.is_mock_root() {
+        if let Ok(env_dev) = std::env::var("DEVICE") {
+            push_safe(env_dev.trim());
+        }
+    }
+
+    devs.sort();
+    devs
+}
+
+fn ensure_active_pppoe_ipv6_slaac(fs_ops: &dyn TopologyFs, hotplug_iface: Option<&str>) {
+    for dev in collect_active_pppoe_devs(fs_ops, hotplug_iface) {
+        let _ = ensure_pppoe_ipv6_slaac(&dev, fs_ops);
+    }
+}
+
 fn handle_ppp_up(
     fs_ops: &dyn TopologyFs,
     iface: &str,
@@ -1056,6 +1360,16 @@ fn handle_ppp_up(
     if !is_safe_iface_name(iface) {
         let _ = writeln!(stderr, "zx279133-wan-ports: invalid ppp interface '{iface}'");
         return 2;
+    }
+    if !pppdev.is_empty() {
+        let _ = ensure_pppoe_ipv6_slaac(pppdev, fs_ops);
+    } else {
+        let fallback = format!("pppoe-{iface}");
+        if fs_ops.exists(&format!("/sys/class/net/{fallback}"))
+            || fs_ops.exists(&format!("/proc/sys/net/ipv6/conf/{fallback}"))
+        {
+            let _ = ensure_pppoe_ipv6_slaac(&fallback, fs_ops);
+        }
     }
     if let Some(sid) = capture_pppoe_sid(fs_ops, iface, pppdev) {
         let sid_path = locks::resolve_path(
@@ -1902,9 +2216,22 @@ pub fn run_wan_ports_with_stamp(
         return handle_ppp_down(fs_ops, ctl, iface, pppdev, sid_opt, stderr);
     }
 
+    // Zero-click PPPoE IPv6 SLAAC GUA recovery (Heroicus/FerroOS#10):
+    // Run before the 1s NPU-sync stamp short-circuit so a netifd accept_ra=0 reset
+    // during rapid wan / wan_6 ifup/ifupdate bursts is restored immediately.
+    let is_hotplug_down =
+        command == Some("--hotplug") && args.get(3).map(String::as_str) == Some("ifdown");
+    if command.is_none() || (command == Some("--hotplug") && !is_hotplug_down) {
+        let hotplug_iface = if command == Some("--hotplug") {
+            args.get(2).map(String::as_str)
+        } else {
+            None
+        };
+        ensure_active_pppoe_ipv6_slaac(fs_ops, hotplug_iface);
+    }
+
     let eligible_for_stamp = stamp_ttl_ms > 0
-        && (command.is_none()
-            || (command == Some("--hotplug") && args.get(3).map(String::as_str) != Some("ifdown")));
+        && (command.is_none() || (command == Some("--hotplug") && !is_hotplug_down));
     let stamp_info = if eligible_for_stamp {
         let sp = stamp_path_for(fs_ops);
         let dig = compute_wan_ports_state_digest(fs_ops, args);
@@ -3125,5 +3452,266 @@ mod tests {
         assert_eq!(rep14.status, UsbWanOffload::UnsupportedSmac0InUse);
         assert_eq!(rep14.smac0_occupant_label.as_deref(), Some("lan2"));
         assert_eq!(crate::fttr::probe_fttr_capabilities_with(&fs_ops).board_vid, Some(14));
+    }
+
+    #[test]
+    fn ppp_up_enables_pppoe_ipv6_slaac_strictly_without_touching_global_or_lan() {
+        let root = TempRoot::new("pppoe_v6_slaac");
+        for dev in ["all", "default", "br-lan", "pppoe-wan"] {
+            root.write(&format!("proc/sys/net/ipv6/conf/{dev}/accept_ra"), b"0\n");
+            root.write(
+                &format!("proc/sys/net/ipv6/conf/{dev}/accept_ra_pinfo"),
+                b"0\n",
+            );
+            root.write(
+                &format!("proc/sys/net/ipv6/conf/{dev}/accept_ra_defrtr"),
+                b"0\n",
+            );
+            root.write(&format!("proc/sys/net/ipv6/conf/{dev}/autoconf"), b"0\n");
+        }
+        root.mk_netdev("pppoe-wan", None);
+        let fs_ops = root.fs();
+        let ctl = MockCtl::default();
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+
+        assert_eq!(
+            run_wan_ports(
+                &svec(&["zx279133-wan-ports", "--ppp-up", "wan", "pppoe-wan"]),
+                &fs_ops,
+                &ctl,
+                &mut out,
+                &mut err
+            ),
+            0
+        );
+        assert!(err.is_empty());
+
+        // pppoe-wan gets accept_ra=2 + RA pinfo/defrtr/autoconf=1
+        assert_eq!(
+            fs::read_to_string(root.0.join("proc/sys/net/ipv6/conf/pppoe-wan/accept_ra")).unwrap(),
+            "2\n"
+        );
+        assert_eq!(
+            fs::read_to_string(root.0.join("proc/sys/net/ipv6/conf/pppoe-wan/accept_ra_pinfo"))
+                .unwrap(),
+            "1\n"
+        );
+        assert_eq!(
+            fs::read_to_string(root.0.join("proc/sys/net/ipv6/conf/pppoe-wan/accept_ra_defrtr"))
+                .unwrap(),
+            "1\n"
+        );
+        assert_eq!(
+            fs::read_to_string(root.0.join("proc/sys/net/ipv6/conf/pppoe-wan/autoconf")).unwrap(),
+            "1\n"
+        );
+
+        // all, default, br-lan MUST stay strictly untouched at 0 (no rogue-RA exposure!)
+        for untouched in ["all", "default", "br-lan"] {
+            for key in ["accept_ra", "accept_ra_pinfo", "accept_ra_defrtr", "autoconf"] {
+                assert_eq!(
+                    fs::read_to_string(
+                        root.0
+                            .join(format!("proc/sys/net/ipv6/conf/{untouched}/{key}"))
+                    )
+                    .unwrap(),
+                    "0\n",
+                    "{untouched}/{key} must remain untouched"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn ensure_pppoe_ipv6_slaac_rejects_non_pppoe_and_path_traversal_with_zero_writes() {
+        struct RejectSpyFs {
+            writes: RefCell<Vec<String>>,
+        }
+        impl TopologyFs for RejectSpyFs {
+            fn exists(&self, _abs_path: &str) -> bool {
+                true
+            }
+            fn read_bytes(&self, _abs_path: &str) -> Option<Vec<u8>> {
+                None
+            }
+            fn read_link(&self, _abs_path: &str) -> Option<String> {
+                None
+            }
+            fn read_dir_names(&self, _abs_path: &str) -> Option<Vec<String>> {
+                None
+            }
+            fn is_mock_root(&self) -> bool {
+                true
+            }
+            fn ubus_network_status(&self, _net_name: &str) -> Option<String> {
+                None
+            }
+            fn write_bytes(&self, abs_path: &str, _data: &[u8]) -> io::Result<()> {
+                self.writes.borrow_mut().push(abs_path.to_string());
+                Ok(())
+            }
+        }
+
+        let spy = RejectSpyFs {
+            writes: RefCell::new(Vec::new()),
+        };
+        for bad in [
+            "",
+            "pppoe-",
+            "br-lan",
+            "all",
+            "default",
+            "eth0",
+            "pon",
+            "pppoe-../br-lan",
+            "pppoe-wan/x",
+            "pppoe-..",
+            "pppoe-a..b",
+            "pppoe-wan\0",
+        ] {
+            assert!(
+                !is_safe_pppoe_dev(bad),
+                "expected '{bad:?}' to be rejected by is_safe_pppoe_dev"
+            );
+            assert!(
+                !ensure_pppoe_ipv6_slaac(bad, &spy),
+                "expected '{bad:?}' to fail ensure_pppoe_ipv6_slaac"
+            );
+        }
+        assert!(
+            spy.writes.borrow().is_empty(),
+            "rejected devices must perform 0 writes, got {:?}",
+            spy.writes.borrow()
+        );
+
+        // Missing procfs directory (IPv6 disabled / vanished interface) ignores ENOENT cleanly.
+        let empty = TempRoot::new("pppoe_v6_enoent");
+        assert!(!ensure_pppoe_ipv6_slaac("pppoe-gone", &empty.fs()));
+    }
+
+    #[test]
+    fn hotplug_restores_pppoe_accept_ra_after_netifd_reset_even_within_stamp_ttl() {
+        let root = TempRoot::new("pppoe_v6_hotplug_restore");
+        root.mk_netdev("pon", Some("zx279133-pon"));
+        root.write("sys/class/net/pon/ifindex", b"17\n");
+        root.mk_netdev("pppoe-wan", None);
+        root.write(
+            "etc/config/network",
+            b"config interface 'wan'\n\toption proto 'pppoe'\n\toption device 'pon.41'\n",
+        );
+        for dev in ["all", "default", "br-lan", "pppoe-wan"] {
+            root.write(&format!("proc/sys/net/ipv6/conf/{dev}/accept_ra"), b"0\n");
+        }
+        let fs_ops = root.fs();
+        let ctl = MockCtl::default();
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+
+        // 1. Initial hotplug `wan ifup` sets pppoe-wan accept_ra=2 and writes 1s stamp.
+        let up_args = svec(&["zx279133-wan-ports", "--hotplug", "wan", "ifup"]);
+        assert_eq!(
+            run_wan_ports_with_stamp(&up_args, &fs_ops, &ctl, &mut out, &mut err, 20_000, 1_000),
+            0
+        );
+        assert_eq!(
+            fs::read_to_string(root.0.join("proc/sys/net/ipv6/conf/pppoe-wan/accept_ra")).unwrap(),
+            "2\n"
+        );
+        assert_eq!(
+            fs::read_to_string(root.0.join("proc/sys/net/ipv6/conf/pppoe-wan/accept_ra_pinfo"))
+                .unwrap(),
+            "1\n"
+        );
+        assert_eq!(
+            fs::read_to_string(root.0.join("proc/sys/net/ipv6/conf/pppoe-wan/accept_ra_defrtr"))
+                .unwrap(),
+            "1\n"
+        );
+        assert_eq!(
+            fs::read_to_string(root.0.join("proc/sys/net/ipv6/conf/pppoe-wan/autoconf")).unwrap(),
+            "1\n"
+        );
+
+        // 2. Simulate netifd resetting accept_ra back to 0 during rapid wan_6 ifupdate (< 1s TTL!).
+        root.write("proc/sys/net/ipv6/conf/pppoe-wan/accept_ra", b"0\n");
+        let upd_args = svec(&["zx279133-wan-ports", "--hotplug", "wan_6", "ifupdate"]);
+        assert_eq!(
+            run_wan_ports_with_stamp(&upd_args, &fs_ops, &ctl, &mut out, &mut err, 20_150, 1_000),
+            0
+        );
+        assert_eq!(
+            fs::read_to_string(root.0.join("proc/sys/net/ipv6/conf/pppoe-wan/accept_ra")).unwrap(),
+            "2\n",
+            "wan_6 ifupdate must restore accept_ra=2 after netifd reset"
+        );
+
+        // 3. Even an identical `wan ifup` within 1s stamp TTL restores accept_ra=2!
+        root.write("proc/sys/net/ipv6/conf/pppoe-wan/accept_ra", b"0\n");
+        assert_eq!(
+            run_wan_ports_with_stamp(&up_args, &fs_ops, &ctl, &mut out, &mut err, 20_300, 1_000),
+            0
+        );
+        assert_eq!(
+            fs::read_to_string(root.0.join("proc/sys/net/ipv6/conf/pppoe-wan/accept_ra")).unwrap(),
+            "2\n",
+            "hotplug within 1s stamp TTL must still restore accept_ra=2"
+        );
+
+        // 4. Regular sync pass also heals accept_ra=0 -> 2 on active pppoe-wan.
+        root.write("proc/sys/net/ipv6/conf/pppoe-wan/accept_ra", b"0\n");
+        assert_eq!(
+            run_wan_ports(&svec(&["zx279133-wan-ports"]), &fs_ops, &ctl, &mut out, &mut err),
+            0
+        );
+        assert_eq!(
+            fs::read_to_string(root.0.join("proc/sys/net/ipv6/conf/pppoe-wan/accept_ra")).unwrap(),
+            "2\n"
+        );
+
+        // Global/LAN sysctls remain 0 throughout.
+        for untouched in ["all", "default", "br-lan"] {
+            assert_eq!(
+                fs::read_to_string(
+                    root.0
+                        .join(format!("proc/sys/net/ipv6/conf/{untouched}/accept_ra"))
+                )
+                .unwrap(),
+                "0\n"
+            );
+        }
+    }
+
+    #[test]
+    fn pppoe_has_gua_and_ll_parses_if_inet6_correctly() {
+        // (a) Link-local only -> (has_gua=false, has_ll=true) -> needs RS
+        let ll_only = "\
+fe80000000000000123456789abcdef0 1a 40 20 80 pppoe-wan\n\
+00000000000000000000000000000001 01 80 10 80 lo\n";
+        assert_eq!(pppoe_has_gua_and_ll(ll_only, "pppoe-wan"), (false, true));
+
+        // (b) Link-local + Shanghai Telecom 240e::/20 GUA -> (has_gua=true, has_ll=true) -> no RS
+        let ll_and_gua = "\
+240e038c123456780000000000000001 1a 40 00 00 pppoe-wan\n\
+fe80000000000000123456789abcdef0 1a 40 20 80 pppoe-wan\n";
+        assert_eq!(pppoe_has_gua_and_ll(ll_and_gua, "pppoe-wan"), (true, true));
+
+        // (c) ULA fd00:: only (not 2000::/3 GUA!) -> has_gua=false
+        let ula_only = "\
+fd001234567800000000000000000001 1a 40 00 80 pppoe-wan\n\
+fe80000000000000123456789abcdef0 1a 40 20 80 pppoe-wan\n";
+        assert_eq!(pppoe_has_gua_and_ll(ula_only, "pppoe-wan"), (false, true));
+
+        let ula_no_ll = "fd001234567800000000000000000001 1a 40 00 80 pppoe-wan\n";
+        assert_eq!(pppoe_has_gua_and_ll(ula_no_ll, "pppoe-wan"), (false, false));
+
+        // (d) Empty / other device / malformed lines -> (false, false)
+        assert_eq!(pppoe_has_gua_and_ll("", "pppoe-wan"), (false, false));
+        let other_dev = "\
+240e038c123456780000000000000001 05 40 00 80 br-lan\n\
+fe80000000000000123456789abcdef0 05 40 20 80 br-lan\n\
+not-a-valid-line\n\
+zzzz0000000000000000000000000001 1a 40 00 80 pppoe-wan\n";
+        assert_eq!(pppoe_has_gua_and_ll(other_dev, "pppoe-wan"), (false, false));
     }
 }

@@ -6,6 +6,11 @@ import subprocess
 import tempfile
 import unittest
 
+if __package__:
+    from .mt76_source import kcore_link_args
+else:
+    from mt76_source import kcore_link_args
+
 PATCHES = Path(__file__).resolve().parents[2] / 'target/linux/zte/patches-7.3'
 DIR = Path('drivers/net/ethernet/zte')
 
@@ -38,6 +43,7 @@ HARDWARE = r'''
 #include <stdbool.h>
 #include <stdint.h>
 #include <string.h>
+#include "ferro_npu_kcore.h"
 typedef uint8_t u8;
 typedef uint16_t u16;
 typedef uint32_t u32;
@@ -196,7 +202,9 @@ class DualRadioReadback(unittest.TestCase):
             src = work / 'readback.c'
             src.write_text(HARDWARE + sources(work) + '\n' + CASES)
             exe = work / 'readback'
-            subprocess.run(['cc', '-std=c11', '-Wall', '-Wextra', '-Werror', src, '-o', exe],
+            cflags, ldflags = kcore_link_args('ferro-npu-kcore')
+            subprocess.run(['cc', '-std=c11', '-Wall', '-Wextra', '-Werror',
+                            *cflags, src, *ldflags, '-o', exe],
                            check=True)
             subprocess.run([exe], check=True, cwd=work)
 

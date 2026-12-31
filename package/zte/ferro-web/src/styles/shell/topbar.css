@@ -2,8 +2,8 @@
 /* FerroOS 6.5.0 — Shell: E2 Floating Topbar, Status Badges, Rate Pill & Notification Center */
 
 .wb-topbar {
-  position: sticky;
-  top: 16px;
+  position: relative;
+  top: auto;
   z-index: 25;
   min-height: var(--topbar-h);
   padding: 8px 14px;

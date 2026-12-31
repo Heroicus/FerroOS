@@ -114,12 +114,20 @@ pub const MAX_DIAG_SEC: f64 = 3600.0;
 pub enum SecCmd {
     Info,
     Diag(f64),
+    SecUdpStatus,
+    SecUdpDiag(f64),
     Selftest,
     Bench(f64),
     CryptodevSelftest,
     CryptodevBench(f64),
     KtlsBench(f64),
     All(f64),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ParsedCli {
+    pub cmd: SecCmd,
+    pub json: bool,
 }
 
 /// Clamp a `diag` duration into `[0.0, MAX_DIAG_SEC]`, mapping `NaN`/±`Inf`/negative to `0.0`.
@@ -133,27 +141,132 @@ pub fn clamp_diag_sec(v: f64) -> f64 {
     }
 }
 
-/// Parse C-style `argv` (`args[0]` = prog name) for `zx-sec-ctl`.
-pub fn parse_args(args: &[String]) -> Result<SecCmd, ()> {
-    let cmd = args.get(1).map(|s| s.as_str()).unwrap_or("all");
-    let parsed_arg = args.get(2).and_then(|s| s.trim().parse::<f64>().ok());
-    let diag_dur = parsed_arg.map(clamp_diag_sec).unwrap_or(0.0);
-    let dur = match parsed_arg {
-        Some(v) if v.is_finite() && v > 0.05 => v.min(MAX_DIAG_SEC),
-        _ => 0.5,
+/// Parse C-style `argv` (`args[0]` = prog name) for `zx-sec-ctl`, including `--json` and `sec-udp`.
+pub fn parse_cli(args: &[String]) -> Result<ParsedCli, ()> {
+    let mut json = false;
+    let mut pos: Vec<&str> = Vec::with_capacity(args.len());
+    for a in args.iter().skip(1) {
+        if a == "--json" {
+            json = true;
+        } else {
+            pos.push(a.as_str());
+        }
+    }
+
+    let cmd = pos.first().copied().unwrap_or("all");
+    let parse_bench_dur = |s: Option<&str>| -> f64 {
+        match s.and_then(|t| t.trim().parse::<f64>().ok()) {
+            Some(v) if v.is_finite() && v > 0.05 => v.min(MAX_DIAG_SEC),
+            _ => 0.5,
+        }
+    };
+    let parse_diag_dur = |s: Option<&str>| -> f64 {
+        s.and_then(|t| t.trim().parse::<f64>().ok())
+            .map(clamp_diag_sec)
+            .unwrap_or(0.0)
     };
 
     match cmd {
-        "info" => Ok(SecCmd::Info),
-        "diag" => Ok(SecCmd::Diag(diag_dur)),
-        "selftest" => Ok(SecCmd::Selftest),
-        "bench" => Ok(SecCmd::Bench(dur)),
-        "cryptodev-selftest" => Ok(SecCmd::CryptodevSelftest),
-        "cryptodev-bench" => Ok(SecCmd::CryptodevBench(dur)),
-        "ktls-bench" => Ok(SecCmd::KtlsBench(dur)),
-        "all" | "verify" => Ok(SecCmd::All(dur)),
+        "info" => {
+            if pos.len() > 1 {
+                return Err(());
+            }
+            Ok(ParsedCli {
+                cmd: SecCmd::Info,
+                json,
+            })
+        }
+        "diag" => {
+            if pos.len() > 2 {
+                return Err(());
+            }
+            Ok(ParsedCli {
+                cmd: SecCmd::Diag(parse_diag_dur(pos.get(1).copied())),
+                json,
+            })
+        }
+        "sec-udp" => match pos.get(1).copied() {
+            None | Some("status") => {
+                if pos.len() > 2 {
+                    return Err(());
+                }
+                Ok(ParsedCli {
+                    cmd: SecCmd::SecUdpStatus,
+                    json,
+                })
+            }
+            Some("diag") => {
+                if pos.len() > 3 {
+                    return Err(());
+                }
+                Ok(ParsedCli {
+                    cmd: SecCmd::SecUdpDiag(parse_diag_dur(pos.get(2).copied())),
+                    json,
+                })
+            }
+            Some(_) => Err(()),
+        },
+        "selftest" => {
+            if json || pos.len() > 1 {
+                return Err(());
+            }
+            Ok(ParsedCli {
+                cmd: SecCmd::Selftest,
+                json: false,
+            })
+        }
+        "bench" => {
+            if json || pos.len() > 2 {
+                return Err(());
+            }
+            Ok(ParsedCli {
+                cmd: SecCmd::Bench(parse_bench_dur(pos.get(1).copied())),
+                json: false,
+            })
+        }
+        "cryptodev-selftest" => {
+            if json || pos.len() > 1 {
+                return Err(());
+            }
+            Ok(ParsedCli {
+                cmd: SecCmd::CryptodevSelftest,
+                json: false,
+            })
+        }
+        "cryptodev-bench" => {
+            if json || pos.len() > 2 {
+                return Err(());
+            }
+            Ok(ParsedCli {
+                cmd: SecCmd::CryptodevBench(parse_bench_dur(pos.get(1).copied())),
+                json: false,
+            })
+        }
+        "ktls-bench" => {
+            if json || pos.len() > 2 {
+                return Err(());
+            }
+            Ok(ParsedCli {
+                cmd: SecCmd::KtlsBench(parse_bench_dur(pos.get(1).copied())),
+                json: false,
+            })
+        }
+        "all" | "verify" => {
+            if json || pos.len() > 2 {
+                return Err(());
+            }
+            Ok(ParsedCli {
+                cmd: SecCmd::All(parse_bench_dur(pos.get(1).copied())),
+                json: false,
+            })
+        }
         _ => Err(()),
     }
+}
+
+/// Parse C-style `argv` (`args[0]` = prog name) for `zx-sec-ctl`.
+pub fn parse_args(args: &[String]) -> Result<SecCmd, ()> {
+    parse_cli(args).map(|p| p.cmd)
 }
 
 /// Parsed snapshot of `/sys/kernel/debug/zx279133-ipsec/stats` (+ sysfs fallback).
@@ -164,6 +277,8 @@ pub struct SecDiagSnap {
     pub have_dma: bool,
     pub have_gcm: bool,
     pub have_rfc4106: bool,
+    pub have_direct: bool,
+    pub have_pd1: bool,
     pub coal_pkts: u32,
     pub coal_ticks: u32,
     pub spin_us: u32,
@@ -187,12 +302,58 @@ pub struct SecDiagSnap {
     pub rfc4106_bytes: u64,
     pub rfc4106_err: u64,
     pub rfc4106_fbk: u64,
+    pub direct_db_batch_ok: bool,
+    pub direct_batch_db: u64,
+    pub direct_ops: u64,
+    pub direct_err: u64,
+    pub direct_sa_active: u32,
+    pub pd1_registered: bool,
+    pub pd1_queue_id: u32,
+    pub pd1_open_fds: u32,
+    pub pd1_active_sess: u32,
+    pub pd1_max_sess: u32,
+    pub pd1_slots_free: u32,
+    pub pd1_slots_total: u32,
+    pub pd1_sw_enc: u32,
+    pub pd1_sw_dec: u32,
 }
 
 impl SecDiagSnap {
     pub fn has_any(&self) -> bool {
-        self.have_coal || self.have_fifo || self.have_dma || self.have_gcm || self.have_rfc4106
+        self.have_coal
+            || self.have_fifo
+            || self.have_dma
+            || self.have_gcm
+            || self.have_rfc4106
+            || self.have_direct
+            || self.have_pd1
     }
+}
+
+/// One key slot (`slot0` / `slot1`) from Patch 785 `/sys/kernel/debug/zx279133-sec-udp/status`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SecUdpSlot {
+    pub spi: u32,
+    pub lport: u16,
+    pub rport: u16,
+}
+
+/// Parsed read-only status of Patch 785 `/sys/kernel/debug/zx279133-sec-udp/status`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SecUdpStatus {
+    pub enabled: bool,
+    pub active_kid: u8,
+    pub direct_avail: bool,
+    pub link_ops: bool,
+    pub db_batch_ok: bool,
+    pub slots: [SecUdpSlot; 2],
+    pub tx_pkts: u64,
+    pub rx_pkts: u64,
+    pub icv_err: u64,
+    pub replay_drop: u64,
+    pub zc_inplace: u64,
+    pub db_batch_submits: u64,
+    pub fallback: u64,
 }
 
 fn parse_kv_u64(s: &str, key: &str) -> Option<u64> {
@@ -206,7 +367,36 @@ fn parse_kv_u64(s: &str, key: &str) -> Option<u64> {
     }
 }
 
-/// Parse `/sys/kernel/debug/zx279133-ipsec/stats` text for coalescing, IRQ, DMA path, and AEAD counters.
+fn parse_kv_u32_radix(s: &str, key: &str) -> Option<u32> {
+    let idx = s.find(key)?;
+    let rest = &s[idx + key.len()..];
+    let tok = rest.split_whitespace().next()?;
+    if let Some(hex) = tok.strip_prefix("0x").or_else(|| tok.strip_prefix("0X")) {
+        u32::from_str_radix(hex, 16).ok()
+    } else {
+        tok.parse::<u32>().ok()
+    }
+}
+
+fn parse_kv_pair_u32(s: &str, key: &str) -> Option<(u32, u32)> {
+    let idx = s.find(key)?;
+    let rest = &s[idx + key.len()..];
+    let a_len = rest.bytes().take_while(|b| b.is_ascii_digit()).count();
+    if a_len == 0 || rest.as_bytes().get(a_len) != Some(&b'/') {
+        return None;
+    }
+    let after = &rest[a_len + 1..];
+    let b_len = after.bytes().take_while(|b| b.is_ascii_digit()).count();
+    if b_len == 0 {
+        return None;
+    }
+    let a = rest[..a_len].parse::<u32>().ok()?;
+    let b = after[..b_len].parse::<u32>().ok()?;
+    Some((a, b))
+}
+
+/// Parse `/sys/kernel/debug/zx279133-ipsec/stats` text for coalescing, IRQ, DMA path,
+/// Patch 268 `direct_fastpath`, `pd1_dev_sec`, and AEAD counters.
 pub fn parse_debugfs_diag(text: &str) -> SecDiagSnap {
     let mut out = SecDiagSnap::default();
 
@@ -269,6 +459,53 @@ pub fn parse_debugfs_diag(text: &str) -> SecDiagSnap {
             }
             continue;
         }
+        if trimmed.starts_with("direct_fastpath") {
+            if let (Some(db_ok), Some(batch_db), Some(ops), Some(err), Some(sa_active)) = (
+                parse_kv_u64(trimmed, "db_batch_ok="),
+                parse_kv_u64(trimmed, "batch_db="),
+                parse_kv_u64(trimmed, "ops="),
+                parse_kv_u64(trimmed, "err="),
+                parse_kv_u64(trimmed, "sa_active="),
+            ) {
+                out.have_direct = true;
+                out.direct_db_batch_ok = db_ok != 0;
+                out.direct_batch_db = batch_db;
+                out.direct_ops = ops;
+                out.direct_err = err;
+                out.direct_sa_active = sa_active.min(u32::MAX as u64) as u32;
+            }
+            continue;
+        }
+        if trimmed.starts_with("pd1_dev_sec") {
+            if let Some((_, after_colon)) = trimmed.split_once(':') {
+                let dev_tok = after_colon.split_whitespace().next().unwrap_or("");
+                let pd_q = parse_kv_u64(after_colon, "[PD");
+                let open_fds = parse_kv_u64(after_colon, "open_fds=");
+                let active_sess = parse_kv_pair_u32(after_colon, "active_sess=");
+                let slots_free = parse_kv_pair_u32(after_colon, "slots_free=");
+                let sw = parse_kv_pair_u32(after_colon, "sw=");
+                if let (
+                    Some(q),
+                    Some(fds),
+                    Some((asess, msess)),
+                    Some((sfree, stot)),
+                    Some((swe, swd)),
+                ) = (pd_q, open_fds, active_sess, slots_free, sw)
+                {
+                    out.have_pd1 = true;
+                    out.pd1_registered = !dev_tok.is_empty() && dev_tok != "disabled";
+                    out.pd1_queue_id = q.min(u32::MAX as u64) as u32;
+                    out.pd1_open_fds = fds.min(u32::MAX as u64) as u32;
+                    out.pd1_active_sess = asess;
+                    out.pd1_max_sess = msess;
+                    out.pd1_slots_free = sfree;
+                    out.pd1_slots_total = stot;
+                    out.pd1_sw_enc = swe;
+                    out.pd1_sw_dec = swd;
+                }
+            }
+            continue;
+        }
 
         let mut it = trimmed.split_whitespace();
         let Some(name) = it.next() else {
@@ -303,6 +540,86 @@ pub fn parse_debugfs_diag(text: &str) -> SecDiagSnap {
     }
 
     out
+}
+
+/// Parse Patch 785 `/sys/kernel/debug/zx279133-sec-udp/status` text.
+pub fn parse_sec_udp_status(text: &str) -> Option<SecUdpStatus> {
+    let mut st = SecUdpStatus::default();
+    let mut have_hdr = false;
+    let mut have_cnt = false;
+
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed.starts_with("enabled=") {
+            if let (Some(en), Some(kid), Some(dir), Some(lops), Some(db)) = (
+                parse_kv_u64(trimmed, "enabled="),
+                parse_kv_u64(trimmed, "active_kid="),
+                parse_kv_u64(trimmed, "direct_avail="),
+                parse_kv_u64(trimmed, "link_ops="),
+                parse_kv_u64(trimmed, "db_batch_ok="),
+            ) {
+                st.enabled = en != 0;
+                st.active_kid = (kid & 0xff) as u8;
+                st.direct_avail = dir != 0;
+                st.link_ops = lops != 0;
+                st.db_batch_ok = db != 0;
+                have_hdr = true;
+            }
+            continue;
+        }
+        if trimmed.starts_with("slot0") || trimmed.starts_with("slot1") {
+            let idx = if trimmed.starts_with("slot0") { 0 } else { 1 };
+            if let (Some(spi), Some(lport), Some(rport)) = (
+                parse_kv_u32_radix(trimmed, "spi="),
+                parse_kv_u64(trimmed, "lport="),
+                parse_kv_u64(trimmed, "rport="),
+            ) {
+                st.slots[idx] = SecUdpSlot {
+                    spi,
+                    lport: lport.min(u16::MAX as u64) as u16,
+                    rport: rport.min(u16::MAX as u64) as u16,
+                };
+            }
+            continue;
+        }
+        if trimmed.starts_with("tx_pkts=") {
+            if let (
+                Some(tx),
+                Some(rx),
+                Some(icv),
+                Some(rep),
+                Some(zc),
+                Some(db_sub),
+                Some(fbk),
+            ) = (
+                parse_kv_u64(trimmed, "tx_pkts="),
+                parse_kv_u64(trimmed, "rx_pkts="),
+                parse_kv_u64(trimmed, "icv_err="),
+                parse_kv_u64(trimmed, "replay_drop="),
+                parse_kv_u64(trimmed, "zc_inplace="),
+                parse_kv_u64(trimmed, "db_batch_submits="),
+                parse_kv_u64(trimmed, "fallback="),
+            ) {
+                st.tx_pkts = tx;
+                st.rx_pkts = rx;
+                st.icv_err = icv;
+                st.replay_drop = rep;
+                st.zc_inplace = zc;
+                st.db_batch_submits = db_sub;
+                st.fallback = fbk;
+                have_cnt = true;
+            }
+        }
+    }
+
+    if have_hdr && have_cnt {
+        Some(st)
+    } else {
+        None
+    }
 }
 
 /// Parse `/sys/kernel/debug/zx279133-ipsec/stats` text for `gcm(aes) <enq> <cmp> <byt>`.

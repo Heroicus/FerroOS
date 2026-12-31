@@ -571,7 +571,7 @@ pub fn validate_wireless_uci(files: &[TxFileChange]) -> Result<(), TxError> {
                         return Err(TxError::conflict(
                             "MLO_REQUIRES_EHT",
                             format!(
-                                "启用 MLO 的射频 '{dev}' 必须配置 EHT 频宽模式，当前为 '{ht}'"
+                                "启用 Wi-Fi 7 MLO 的射频 '{dev}' 必须保持 802.11be (EHT) 工作模式（EHT20/EHT40/EHT80/EHT160），不能切换为 '{ht}'；请先关闭 MLO 再切换工作模式"
                             ),
                         ));
                     }
@@ -595,6 +595,18 @@ pub fn validate_wireless_uci(files: &[TxFileChange]) -> Result<(), TxError> {
             "启用 Wi-Fi 7 MLO 时射频 '{}' 禁止使用 channel=auto，请指定固定信道",
             auto_radios[0]
         )));
+    }
+
+    // Authoritative in-process guard from `ferro-wifi-ctl` (enforces AGENTS.md #6 CN EHT160
+    // `background_radar=0`, MLO <-> 802.11r mutual exclusion, and regdomain/key invariants).
+    let guard_report = ferro_wifi_ctl::guard::validate_wireless_uci_pkg(&pkg);
+    if !guard_report.ok {
+        if let Some(v) = guard_report.violations.first() {
+            return Err(match v.code {
+                "MLO_11R_CONFLICT" | "MLO_REQUIRES_EHT" => TxError::conflict(v.code, &v.message),
+                _ => TxError::validation(&v.message),
+            });
+        }
     }
 
     Ok(())
@@ -1656,6 +1668,204 @@ config wifi-iface 'zte_wifi7_mlo'
             validate_wireless_uci(&[mlo_ht40plus]).unwrap_err().code,
             "MLO_REQUIRES_EHT"
         );
+
+        // AGENTS.md #6 via ferro_wifi_ctl::guard: CN EHT160 with background_radar='1' MUST fail!
+        let cn_eht160_bg_radar = TxFileChange::uci(
+            "wireless",
+            "/etc/config/wireless",
+            "\
+config wifi-device 'radio1'
+\toption type 'mac80211'
+\toption band '5g'
+\toption country 'CN'
+\toption channel '36'
+\toption htmode 'EHT160'
+\toption background_radar '1'
+",
+            0o600,
+        );
+        let bg_err = validate_wireless_uci(&[cn_eht160_bg_radar]).unwrap_err();
+        assert_eq!(bg_err.status, 400);
+        assert!(bg_err.message.contains("background_radar"), "{}", bg_err.message);
+    }
+
+    #[test]
+    fn oem_work_mode_and_bandwidth_htmode_matrix_validated_properly() {
+        // 1. All 14 OEM 5 GHz work-mode + bandwidth combinations accepted on valid CN channel 36
+        const OEM_5G_MODES: &[&str] = &[
+            "EHT20", "EHT40", "EHT80", "EHT160",
+            "HE20", "HE40", "HE80", "HE160",
+            "VHT20", "VHT40", "VHT80", "VHT160",
+            "HT20", "HT40",
+        ];
+        for &ht in OEM_5G_MODES {
+            let change = TxFileChange::uci(
+                "wireless",
+                "/etc/config/wireless",
+                format!(
+                    "config wifi-device 'radio1'\n\
+                     \toption type 'mac80211'\n\
+                     \toption band '5g'\n\
+                     \toption country 'CN'\n\
+                     \toption channel '36'\n\
+                     \toption htmode '{ht}'\n\
+                     \toption background_radar '0'\n"
+                ),
+                0o600,
+            );
+            assert!(
+                validate_wireless_uci(&[change]).is_ok(),
+                "5 GHz OEM htmode '{ht}' on CN ch 36 must pass"
+            );
+        }
+
+        // 5 GHz channel 149 accepts <=80 MHz modes (including HT40/VHT40/VHT80) and rejects *160
+        for &ht in &["EHT20", "EHT40", "EHT80", "HE20", "HE40", "HE80", "VHT20", "VHT40", "VHT80", "HT20", "HT40"] {
+            let change = TxFileChange::uci(
+                "wireless",
+                "/etc/config/wireless",
+                format!(
+                    "config wifi-device 'radio1'\n\toption band '5g'\n\toption country 'CN'\n\toption channel '149'\n\toption htmode '{ht}'\n"
+                ),
+                0o600,
+            );
+            assert!(
+                validate_wireless_uci(&[change]).is_ok(),
+                "5 GHz OEM htmode '{ht}' on CN ch 149 must pass"
+            );
+        }
+        for &ht in &["EHT160", "HE160", "VHT160"] {
+            let ch149 = TxFileChange::uci(
+                "wireless",
+                "/etc/config/wireless",
+                format!(
+                    "config wifi-device 'radio1'\n\toption band '5g'\n\toption country 'CN'\n\toption channel '149'\n\toption htmode '{ht}'\n"
+                ),
+                0o600,
+            );
+            assert_eq!(validate_wireless_uci(&[ch149]).unwrap_err().status, 400);
+
+            let bg1 = TxFileChange::uci(
+                "wireless",
+                "/etc/config/wireless",
+                format!(
+                    "config wifi-device 'radio1'\n\toption band '5g'\n\toption country 'CN'\n\toption channel '36'\n\toption htmode '{ht}'\n\toption background_radar '1'\n"
+                ),
+                0o600,
+            );
+            assert_eq!(validate_wireless_uci(&[bg1]).unwrap_err().status, 400);
+        }
+
+        // 5 GHz channel 165 accepts only 20 MHz modes and rejects 40/80/160 MHz modes
+        for &ht in &["EHT20", "HE20", "VHT20", "HT20"] {
+            let ch165 = TxFileChange::uci(
+                "wireless",
+                "/etc/config/wireless",
+                format!(
+                    "config wifi-device 'radio1'\n\toption band '5g'\n\toption country 'CN'\n\toption channel '165'\n\toption htmode '{ht}'\n"
+                ),
+                0o600,
+            );
+            assert!(validate_wireless_uci(&[ch165]).is_ok(), "ch165 + {ht} must pass");
+        }
+        for &ht in &["HT40", "VHT40", "HE40", "EHT40", "VHT80", "HE80", "EHT80"] {
+            let ch165 = TxFileChange::uci(
+                "wireless",
+                "/etc/config/wireless",
+                format!(
+                    "config wifi-device 'radio1'\n\toption band '5g'\n\toption country 'CN'\n\toption channel '165'\n\toption htmode '{ht}'\n"
+                ),
+                0o600,
+            );
+            assert_eq!(
+                validate_wireless_uci(&[ch165]).unwrap_err().status,
+                400,
+                "ch165 + {ht} must fail"
+            );
+        }
+
+        // 2. All 6 OEM 2.4 GHz work-mode + bandwidth combinations accepted on CN ch 1/6/13
+        const OEM_2G_MODES: &[&str] = &["EHT20", "EHT40", "HE20", "HE40", "HT20", "HT40"];
+        for &ht in OEM_2G_MODES {
+            let change = TxFileChange::uci(
+                "wireless",
+                "/etc/config/wireless",
+                format!(
+                    "config wifi-device 'radio0'\n\
+                     \toption type 'mac80211'\n\
+                     \toption band '2g'\n\
+                     \toption country 'CN'\n\
+                     \toption channel '6'\n\
+                     \toption htmode '{ht}'\n"
+                ),
+                0o600,
+            );
+            assert!(
+                validate_wireless_uci(&[change]).is_ok(),
+                "2.4 GHz OEM htmode '{ht}' must pass"
+            );
+        }
+
+        // 3. Invalid work-mode/width combos rejected
+        for &bad_2g in &["VHT80", "VHT160", "HE80", "HE160", "EHT80", "EHT160"] {
+            let change = TxFileChange::uci(
+                "wireless",
+                "/etc/config/wireless",
+                format!(
+                    "config wifi-device 'radio0'\n\toption band '2g'\n\toption country 'CN'\n\toption channel '6'\n\toption htmode '{bad_2g}'\n"
+                ),
+                0o600,
+            );
+            assert_eq!(validate_wireless_uci(&[change]).unwrap_err().status, 400);
+        }
+        for &bad_5g in &["HT80", "HT160", "EHT320", "BOGUS"] {
+            let change = TxFileChange::uci(
+                "wireless",
+                "/etc/config/wireless",
+                format!(
+                    "config wifi-device 'radio1'\n\toption band '5g'\n\toption country 'CN'\n\toption channel '36'\n\toption htmode '{bad_5g}'\n"
+                ),
+                0o600,
+            );
+            assert_eq!(validate_wireless_uci(&[change]).unwrap_err().status, 400);
+        }
+
+        // 4. Active MLO rejects every non-EHT work mode with 409 MLO_REQUIRES_EHT and clear guidance
+        for (band, ch, non_eht) in [
+            ("2g", "6", "HE20"),
+            ("2g", "6", "HT40"),
+            ("5g", "36", "HE80"),
+            ("5g", "36", "VHT160"),
+            ("5g", "36", "HT40"),
+        ] {
+            let mlo_bad = TxFileChange::uci(
+                "wireless",
+                "/etc/config/wireless",
+                format!(
+                    "config wifi-device 'radio0'\n\
+                     \toption band '{band}'\n\
+                     \toption country 'CN'\n\
+                     \toption channel '{ch}'\n\
+                     \toption htmode '{non_eht}'\n\n\
+                     config wifi-iface 'zte_wifi7_mlo'\n\
+                     \toption device 'radio0'\n\
+                     \toption mode 'ap'\n\
+                     \toption mlo '1'\n\
+                     \toption ssid 'Ferro-MLO'\n\
+                     \toption encryption 'sae-mixed'\n\
+                     \toption key 'SuperSecretPass1'\n"
+                ),
+                0o600,
+            );
+            let err = validate_wireless_uci(&[mlo_bad]).unwrap_err();
+            assert_eq!(err.status, 409, "MLO + {non_eht} must return 409");
+            assert_eq!(err.code, "MLO_REQUIRES_EHT");
+            assert!(
+                err.message.contains("802.11be") && err.message.contains("关闭 MLO"),
+                "expected clear MLO guidance for {non_eht}, got: {}",
+                err.message
+            );
+        }
     }
 
     #[test]

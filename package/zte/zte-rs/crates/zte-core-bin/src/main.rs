@@ -54,7 +54,7 @@ mod tests {
     #[cfg(not(feature = "ferro-api"))]
     #[test]
     fn production_has_no_alternate_init_or_flash_path() {
-        assert_eq!(APPLETS.len(), 32);
+        assert_eq!(APPLETS.len(), 39);
         for name in [
             "init",
             "sysupgrade",
@@ -71,23 +71,41 @@ mod tests {
         assert!(dispatch::find_applet(APPLETS, "ferro-migrate").is_some());
         assert!(dispatch::find_applet(APPLETS, "ferro-pkg-restore").is_some());
         assert!(dispatch::find_applet(APPLETS, "ferro-ipsec").is_some());
+        assert!(dispatch::find_applet(APPLETS, "ipsec-gw-ctl").is_some());
         assert!(dispatch::find_applet(APPLETS, "ferro-npu-proxy").is_some());
         assert!(dispatch::find_applet(APPLETS, "ferro-gate").is_some());
         assert!(dispatch::find_applet(APPLETS, "ferro-ops").is_some());
+        assert!(dispatch::find_applet(APPLETS, "ferro-wifi-ctl").is_some());
+        assert!(dispatch::find_applet(APPLETS, "sync-local-wifi").is_some());
+        assert!(dispatch::find_applet(APPLETS, "usteerd").is_some());
+        assert!(dispatch::find_applet(APPLETS, "zmeshd").is_some());
+        assert!(dispatch::find_applet(APPLETS, "zmesh-agent").is_some());
+        assert!(dispatch::find_applet(APPLETS, "zmesh-ctl").is_some());
+        assert!(dispatch::find_applet(APPLETS, "zmesh-upgrade").is_some());
+        assert!(dispatch::find_applet(APPLETS, "zte-fttrd").is_some());
     }
 
     #[cfg(feature = "ferro-api")]
     #[test]
     fn ferro_api_registers_ferro_apid_and_excludes_ai_mcp_and_alternate_init() {
-        assert_eq!(APPLETS.len(), 33);
+        assert_eq!(APPLETS.len(), 40);
         assert!(dispatch::find_applet(APPLETS, "ferro-apid").is_some());
         assert!(dispatch::find_applet(APPLETS, "ferro-upgrade").is_some());
         assert!(dispatch::find_applet(APPLETS, "ferro-migrate").is_some());
         assert!(dispatch::find_applet(APPLETS, "ferro-pkg-restore").is_some());
         assert!(dispatch::find_applet(APPLETS, "ferro-ipsec").is_some());
+        assert!(dispatch::find_applet(APPLETS, "ipsec-gw-ctl").is_some());
         assert!(dispatch::find_applet(APPLETS, "ferro-npu-proxy").is_some());
         assert!(dispatch::find_applet(APPLETS, "ferro-gate").is_some());
         assert!(dispatch::find_applet(APPLETS, "ferro-ops").is_some());
+        assert!(dispatch::find_applet(APPLETS, "ferro-wifi-ctl").is_some());
+        assert!(dispatch::find_applet(APPLETS, "sync-local-wifi").is_some());
+        assert!(dispatch::find_applet(APPLETS, "usteerd").is_some());
+        assert!(dispatch::find_applet(APPLETS, "zmeshd").is_some());
+        assert!(dispatch::find_applet(APPLETS, "zmesh-agent").is_some());
+        assert!(dispatch::find_applet(APPLETS, "zmesh-ctl").is_some());
+        assert!(dispatch::find_applet(APPLETS, "zmesh-upgrade").is_some());
+        assert!(dispatch::find_applet(APPLETS, "zte-fttrd").is_some());
         assert!(dispatch::find_applet(APPLETS, "zwrt-olt").is_some());
         assert!(dispatch::find_applet(APPLETS, "zte-ota").is_some());
         for forbidden in [
@@ -140,7 +158,16 @@ mod tests {
         // are intentionally excluded.
         let help_applets: &[&str] = &[
             "ferro-ipsec",
+            "ipsec-gw-ctl",
             "ferro-ops",
+            "ferro-wifi-ctl",
+            "sync-local-wifi",
+            "usteerd",
+            "zmeshd",
+            "zmesh-agent",
+            "zmesh-ctl",
+            "zmesh-upgrade",
+            "zte-fttrd",
             "ferro-upgrade",
             "ferro-migrate",
             "ferro-pkg-restore",
@@ -154,6 +181,8 @@ mod tests {
             "zte-diag",
             "zte-pon-calibrate",
         ];
+
+        assert_eq!(run(&["/sbin/usteerd".into(), "--check-active".into()]), 0);
 
         for &applet in help_applets {
             assert_eq!(

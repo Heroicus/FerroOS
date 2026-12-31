@@ -3,8 +3,10 @@
 //! persistent sysfs WAN RX/TX counters, WAN-bound dual-stack ICMP/ICMPv6 prober, and policy hooks.
 
 use super::algo::{
-    build_icmp_echo_packet, format_state_kv_stack, match_icmp_echo_reply, QosActuator,
-    ReflectorAddr, ZteNpuQosTelemetry, ZteSeddrSqmTelemetry, MAX_PORTS,
+    build_icmp_echo_packet, build_icmp_timestamp_packet, calc_icmp_timestamp_owd_us,
+    extract_icmp_echo_reply_seq, format_state_kv_stack, match_icmp_echo_reply,
+    parse_icmp_timestamp_reply, QosActuator, ReflectorAddr, ReflectorSample, ZteNpuQosTelemetry,
+    ZteSeddrSqmTelemetry, MAX_PORTS, MAX_REFLECTORS,
 };
 use crate::common::{epoch_to_local, resolve_sys_path, MSG_DONTWAIT};
 use crate::sqm_hist::{clock_synced, SQM_HIST_FLAG_PATH, SQM_HIST_NTP_MARKER};
@@ -348,13 +350,32 @@ pub fn detect_active_l3_wan_if(root_override: Option<&Path>) -> Option<String> {
     None
 }
 
-/// Dual-stack IPv4/IPv6 ICMP Echo prober (DGRAM preferred, RAW fallback with ICMP6_FILTER)
+/// Per-reflector ICMP Timestamp (Type 13/14) capability state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TsCap {
+    Unknown,
+    Supported,
+    Unsupported,
+}
+
+fn utc_midnight_ms() -> u32 {
+    let mut ts = libc_ffi::timespec::default();
+    unsafe { libc_ffi::clock_gettime(libc_ffi::CLOCK_REALTIME, &mut ts) };
+    let secs = (ts.tv_sec.rem_euclid(86_400)) as u64;
+    let ms = (ts.tv_nsec.max(0) as u64) / 1_000_000;
+    ((secs * 1000 + ms) % 86_400_000) as u32
+}
+
+/// Dual-stack IPv4/IPv6 concurrent ICMP Echo + ICMP Timestamp (Type 13/14 OWD) prober
 /// with graceful `SO_BINDTODEVICE` binding to the active WAN interface.
 pub struct IcmpProber {
     fd4: c_int,
     raw4: bool,
+    fd4_ts: c_int,
     fd6: c_int,
     raw6: bool,
+    ts_cap: [TsCap; MAX_REFLECTORS],
+    ts_misses: [u8; MAX_REFLECTORS],
     wan_if: [u8; 16],
     wan_if_len: usize,
 }
@@ -379,6 +400,16 @@ impl IcmpProber {
         } else {
             (-1, false)
         };
+        let fd4_ts = if need_v4 {
+            if raw4 && fd4 >= 0 {
+                // Already raw IPv4 ICMP socket: handles both Type 8/0 and Type 13/14 directly.
+                -1
+            } else {
+                open_icmp_raw_v4_socket(bind_opt)
+            }
+        } else {
+            -1
+        };
         let (fd6, raw6) = if need_v6 {
             open_icmp_socket(true, bind_opt)
         } else {
@@ -387,8 +418,11 @@ impl IcmpProber {
         Self {
             fd4,
             raw4,
+            fd4_ts,
             fd6,
             raw6,
+            ts_cap: [TsCap::Unknown; MAX_REFLECTORS],
+            ts_misses: [0; MAX_REFLECTORS],
             wan_if: dev_buf,
             wan_if_len: dev_len,
         }
@@ -422,13 +456,16 @@ impl IcmpProber {
         if self.fd4 >= 0 {
             bind_socket_to_device_best_effort(self.fd4, bind_opt);
         }
+        if self.fd4_ts >= 0 {
+            bind_socket_to_device_best_effort(self.fd4_ts, bind_opt);
+        }
         if self.fd6 >= 0 {
             bind_socket_to_device_best_effort(self.fd6, bind_opt);
         }
     }
 
     pub fn has_any(&self) -> bool {
-        self.fd4 >= 0 || self.fd6 >= 0
+        self.fd4 >= 0 || self.fd4_ts >= 0 || self.fd6 >= 0
     }
 
     pub fn needs_retry(&self, need_v4: bool, need_v6: bool) -> bool {
@@ -441,12 +478,310 @@ impl IcmpProber {
             let (fd, raw) = open_icmp_socket(false, bind_opt);
             self.fd4 = fd;
             self.raw4 = raw;
+            if !raw && self.fd4_ts < 0 {
+                self.fd4_ts = open_icmp_raw_v4_socket(bind_opt);
+            }
         }
         if need_v6 && self.fd6 < 0 {
             let (fd, raw) = open_icmp_socket(true, bind_opt);
             self.fd6 = fd;
             self.raw6 = raw;
         }
+    }
+
+    fn ts_raw_fd(&self) -> c_int {
+        if self.fd4_ts >= 0 {
+            self.fd4_ts
+        } else if self.raw4 && self.fd4 >= 0 {
+            self.fd4
+        } else {
+            -1
+        }
+    }
+
+    /// Probe all configured reflectors concurrently (single burst + shared `poll` window),
+    /// using ICMP Timestamp Type 13/14 OWD when supported and falling back to ICMP Echo RTT.
+    pub fn probe_concurrent(
+        &mut self,
+        reflectors: &[Option<ReflectorAddr>; MAX_REFLECTORS],
+        refl_cnt: usize,
+        ident: u16,
+        base_seq: u16,
+        timeout_ms: u32,
+        stop: &AtomicBool,
+    ) -> ([ReflectorSample; MAX_REFLECTORS], usize) {
+        let cnt = refl_cnt.min(MAX_REFLECTORS);
+        let mut out = [ReflectorSample::default(); MAX_REFLECTORS];
+        if cnt == 0 || !self.has_any() {
+            return (out, 0);
+        }
+
+        let ts_fd = self.ts_raw_fd();
+        let mut t0_ns = [0u64; MAX_REFLECTORS];
+        let mut seqs = [0u16; MAX_REFLECTORS];
+        let mut got_rtt = [false; MAX_REFLECTORS];
+        let mut got_ts = [false; MAX_REFLECTORS];
+        let mut sent_ts = [false; MAX_REFLECTORS];
+        let mut sent_any = [false; MAX_REFLECTORS];
+        let mut active_targets = 0usize;
+
+        let batch_start = libc_ffi::monotonic_ns();
+        for i in 0..cnt {
+            out[i].refl_idx = i;
+            let Some(dst) = reflectors[i] else { continue };
+            let seq = base_seq.wrapping_add(i as u16);
+            seqs[i] = seq;
+            let t0 = libc_ffi::monotonic_ns();
+            t0_ns[i] = t0;
+
+            match dst {
+                ReflectorAddr::V4(oct) => {
+                    let sa = libc_ffi::sockaddr_in {
+                        sin_family: libc_ffi::AF_INET as u16,
+                        sin_port: 0,
+                        sin_addr: libc_ffi::in_addr {
+                            s_addr: u32::from_ne_bytes(oct),
+                        },
+                        sin_zero: [0; 8],
+                    };
+                    let want_ts = ts_fd >= 0 && self.ts_cap[i] != TsCap::Unsupported;
+                    let want_echo = self.fd4 >= 0 && (!want_ts || self.ts_cap[i] == TsCap::Unknown);
+
+                    if want_ts {
+                        let ts_pkt = build_icmp_timestamp_packet(ident, seq, utc_midnight_ms());
+                        let rc = unsafe {
+                            libc_ffi::sendto(
+                                ts_fd,
+                                ts_pkt.as_ptr() as *const c_void,
+                                ts_pkt.len(),
+                                0,
+                                &sa as *const libc_ffi::sockaddr_in as *const c_void,
+                                std::mem::size_of::<libc_ffi::sockaddr_in>() as libc_ffi::socklen_t,
+                            )
+                        };
+                        if rc > 0 {
+                            sent_ts[i] = true;
+                            sent_any[i] = true;
+                        }
+                    }
+                    if want_echo {
+                        let pkt = build_icmp_echo_packet(false, ident, seq, t0);
+                        let rc = unsafe {
+                            libc_ffi::sendto(
+                                self.fd4,
+                                pkt.as_ptr() as *const c_void,
+                                pkt.len(),
+                                0,
+                                &sa as *const libc_ffi::sockaddr_in as *const c_void,
+                                std::mem::size_of::<libc_ffi::sockaddr_in>() as libc_ffi::socklen_t,
+                            )
+                        };
+                        if rc > 0 {
+                            sent_any[i] = true;
+                        }
+                    }
+                }
+                ReflectorAddr::V6(oct) => {
+                    if self.fd6 >= 0 {
+                        let sa = libc_ffi::sockaddr_in6 {
+                            sin6_family: libc_ffi::AF_INET6 as u16,
+                            sin6_port: 0,
+                            sin6_flowinfo: 0,
+                            sin6_addr: libc_ffi::in6_addr { s6_addr: oct },
+                            sin6_scope_id: 0,
+                        };
+                        let pkt = build_icmp_echo_packet(true, ident, seq, t0);
+                        let rc = unsafe {
+                            libc_ffi::sendto(
+                                self.fd6,
+                                pkt.as_ptr() as *const c_void,
+                                pkt.len(),
+                                0,
+                                &sa as *const libc_ffi::sockaddr_in6 as *const c_void,
+                                std::mem::size_of::<libc_ffi::sockaddr_in6>()
+                                    as libc_ffi::socklen_t,
+                            )
+                        };
+                        if rc > 0 {
+                            sent_any[i] = true;
+                        }
+                    }
+                }
+            }
+            if sent_any[i] {
+                active_targets += 1;
+            }
+        }
+
+        if active_targets == 0 {
+            return (out, cnt);
+        }
+
+        let deadline = batch_start.saturating_add((timeout_ms.clamp(50, 750) as u64) * 1_000_000);
+        let mut rbuf = [0u8; 160];
+
+        // Build compact pollfd list (up to 3 fds: fd4, fd4_ts, fd6)
+        let mut pfds = [libc_ffi::pollfd::default(); 3];
+        let mut pfd_kinds = [0u8; 3]; // 1=fd4, 2=fd4_ts, 3=fd6
+        let mut nfds = 0usize;
+        if self.fd4 >= 0 {
+            pfds[nfds] = libc_ffi::pollfd {
+                fd: self.fd4,
+                events: libc_ffi::POLLIN,
+                revents: 0,
+            };
+            pfd_kinds[nfds] = 1;
+            nfds += 1;
+        }
+        if self.fd4_ts >= 0 {
+            pfds[nfds] = libc_ffi::pollfd {
+                fd: self.fd4_ts,
+                events: libc_ffi::POLLIN,
+                revents: 0,
+            };
+            pfd_kinds[nfds] = 2;
+            nfds += 1;
+        }
+        if self.fd6 >= 0 {
+            pfds[nfds] = libc_ffi::pollfd {
+                fd: self.fd6,
+                events: libc_ffi::POLLIN,
+                revents: 0,
+            };
+            pfd_kinds[nfds] = 3;
+            nfds += 1;
+        }
+
+        while !stop.load(Ordering::Relaxed) {
+            let mut remaining = 0usize;
+            for i in 0..cnt {
+                if sent_any[i] && !got_rtt[i] {
+                    remaining += 1;
+                }
+            }
+            if remaining == 0 {
+                break;
+            }
+
+            let now = libc_ffi::monotonic_ns();
+            if now >= deadline {
+                break;
+            }
+            let wait_ms = ((deadline - now) / 1_000_000).max(1) as c_int;
+            for p in pfds.iter_mut().take(nfds) {
+                p.revents = 0;
+            }
+            let prc = unsafe { libc_ffi::poll(pfds.as_mut_ptr(), nfds as c_ulong, wait_ms) };
+            if prc <= 0 {
+                break;
+            }
+
+            for idx_p in 0..nfds {
+                if (pfds[idx_p].revents & libc_ffi::POLLIN) == 0 {
+                    continue;
+                }
+                let fd = pfds[idx_p].fd;
+                let kind = pfd_kinds[idx_p];
+                loop {
+                    let mut from_buf = [0u64; 16];
+                    let mut flen = std::mem::size_of_val(&from_buf) as libc_ffi::socklen_t;
+                    let n = unsafe {
+                        libc_ffi::recvfrom(
+                            fd,
+                            rbuf.as_mut_ptr() as *mut c_void,
+                            rbuf.len(),
+                            MSG_DONTWAIT,
+                            from_buf.as_mut_ptr() as *mut c_void,
+                            &mut flen,
+                        )
+                    };
+                    if n <= 0 {
+                        break;
+                    }
+                    let done_ns = libc_ffi::monotonic_ns();
+                    let rx_ms = utc_midnight_ms();
+                    let pkt = &rbuf[..n as usize];
+
+                    // Match source IP against reflectors
+                    let mut matched_idx = None;
+                    for i in 0..cnt {
+                        let Some(dst) = reflectors[i] else { continue };
+                        let ok = match (kind, dst) {
+                            (1 | 2, ReflectorAddr::V4(oct)) => {
+                                let f4 =
+                                    unsafe { &*(from_buf.as_ptr() as *const libc_ffi::sockaddr_in) };
+                                f4.sin_family == libc_ffi::AF_INET as u16
+                                    && f4.sin_addr.s_addr == u32::from_ne_bytes(oct)
+                            }
+                            (3, ReflectorAddr::V6(oct)) => {
+                                let f6 = unsafe {
+                                    &*(from_buf.as_ptr() as *const libc_ffi::sockaddr_in6)
+                                };
+                                f6.sin6_family == libc_ffi::AF_INET6 as u16
+                                    && f6.sin6_addr.s6_addr == oct
+                            }
+                            _ => false,
+                        };
+                        if ok {
+                            matched_idx = Some(i);
+                            break;
+                        }
+                    }
+                    let Some(ri) = matched_idx else {
+                        continue;
+                    };
+
+                    if kind == 2 || (kind == 1 && self.raw4) {
+                        if let Some(ts_rep) =
+                            parse_icmp_timestamp_reply(pkt, true, ident, Some(seqs[ri]))
+                        {
+                            let rtt_us = (done_ns.saturating_sub(t0_ns[ri]) / 1000).max(1) as u32;
+                            out[ri].rtt_us = rtt_us;
+                            if let Some((u_owd, d_owd)) = calc_icmp_timestamp_owd_us(ts_rep, rx_ms)
+                            {
+                                out[ri].ul_owd_us = Some(u_owd);
+                                out[ri].dl_owd_us = Some(d_owd);
+                                got_ts[ri] = true;
+                            }
+                            got_rtt[ri] = true;
+                            continue;
+                        }
+                    }
+                    if kind == 1 || kind == 3 {
+                        let is_v6 = kind == 3;
+                        let is_raw = if is_v6 { self.raw6 } else { self.raw4 };
+                        if extract_icmp_echo_reply_seq(pkt, is_v6, is_raw, ident) == Some(seqs[ri])
+                        {
+                            let rtt_us = (done_ns.saturating_sub(t0_ns[ri]) / 1000).max(1) as u32;
+                            if out[ri].rtt_us == 0 {
+                                out[ri].rtt_us = rtt_us;
+                            }
+                            got_rtt[ri] = true;
+                        }
+                    }
+                }
+            }
+        }
+
+        // Update per-reflector ICMP Timestamp capability state for graceful fallback.
+        for i in 0..cnt {
+            if sent_ts[i] {
+                if got_ts[i] {
+                    self.ts_cap[i] = TsCap::Supported;
+                    self.ts_misses[i] = 0;
+                } else if got_rtt[i] {
+                    self.ts_misses[i] = self.ts_misses[i].saturating_add(1);
+                    if self.ts_misses[i] >= 3 {
+                        self.ts_cap[i] = TsCap::Unsupported;
+                    }
+                } else if self.ts_cap[i] == TsCap::Supported {
+                    // Reflector previously supported Type 13/14 but missed once -> re-probe with Echo fallback.
+                    self.ts_cap[i] = TsCap::Unknown;
+                }
+            }
+        }
+
+        (out, cnt)
     }
 
     /// Zero-alloc ICMP/ICMPv6 RTT probe (returns RTT in microseconds, or 0 on timeout/error).
@@ -584,12 +919,44 @@ impl Drop for IcmpProber {
                 let _ = libc_ffi::close(self.fd4);
             }
         }
+        if self.fd4_ts >= 0 {
+            unsafe {
+                let _ = libc_ffi::close(self.fd4_ts);
+            }
+        }
         if self.fd6 >= 0 {
             unsafe {
                 let _ = libc_ffi::close(self.fd6);
             }
         }
     }
+}
+
+fn open_icmp_raw_v4_socket(bind_if_cstr: Option<&[u8]>) -> c_int {
+    let tv = libc_ffi::timeval {
+        tv_sec: 0,
+        tv_usec: 450_000,
+    };
+    let fd = unsafe {
+        libc_ffi::socket(
+            libc_ffi::AF_INET,
+            libc_ffi::SOCK_RAW | libc_ffi::SOCK_CLOEXEC,
+            libc_ffi::IPPROTO_ICMP,
+        )
+    };
+    if fd >= 0 {
+        unsafe {
+            let _ = libc_ffi::setsockopt(
+                fd,
+                libc_ffi::SOL_SOCKET,
+                libc_ffi::SO_RCVTIMEO,
+                &tv as *const libc_ffi::timeval as *const c_void,
+                std::mem::size_of::<libc_ffi::timeval>() as libc_ffi::socklen_t,
+            );
+        }
+        bind_socket_to_device_best_effort(fd, bind_if_cstr);
+    }
+    fd
 }
 
 fn bind_socket_to_device_best_effort(fd: c_int, nul_terminated_ifname: Option<&[u8]>) {
@@ -672,7 +1039,7 @@ fn open_icmp_socket(is_v6: bool, bind_if_cstr: Option<&[u8]>) -> (c_int, bool) {
     (-1, false)
 }
 
-static LAST_WRITTEN_STATE: Mutex<([u8; 320], usize)> = Mutex::new(([0u8; 320], 0));
+static LAST_WRITTEN_STATE: Mutex<([u8; 384], usize)> = Mutex::new(([0u8; 384], 0));
 
 pub fn clear_state_file_cache() {
     if let Ok(mut guard) = LAST_WRITTEN_STATE.lock() {
@@ -681,7 +1048,7 @@ pub fn clear_state_file_cache() {
 }
 
 /// Zero-alloc atomic write of `/var/run/sqm-npu-autorate.state`, skipping redundant
-/// tmpfs rewrites every 5s when rendered content is identical.
+/// tmpfs rewrites when rendered content is identical.
 #[allow(clippy::too_many_arguments)]
 pub fn write_state_file_atomic(
     zone: &str,
@@ -691,6 +1058,7 @@ pub fn write_state_file_atomic(
     ach_kbps: u32,
     ul_kbps: u32,
     dl_kbps: u32,
+    ceiling_mem_kbps: u32,
     rtt_us: u32,
     base_us: u32,
     delta_us: u32,
@@ -698,7 +1066,7 @@ pub fn write_state_file_atomic(
     dl_qlen: u32,
     seddr_ok: bool,
 ) {
-    let mut buf = [0u8; 320];
+    let mut buf = [0u8; 384];
     let len = format_state_kv_stack(
         &mut buf,
         zone,
@@ -708,6 +1076,7 @@ pub fn write_state_file_atomic(
         ach_kbps,
         ul_kbps,
         dl_kbps,
+        ceiling_mem_kbps,
         rtt_us,
         base_us,
         delta_us,

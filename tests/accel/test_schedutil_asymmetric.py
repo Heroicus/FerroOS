@@ -12,9 +12,10 @@ import unittest
 ROOT = Path(__file__).resolve().parents[2]
 PATCH_103 = ROOT / "target/linux/zte/patches-7.3/103-sched-cpufreq-schedutil-asymmetric-rate-limits.patch"
 ZTE_MK = ROOT / "target/linux/zte/Makefile"
-USTEER_100 = ROOT / "package/zte/usteer/patches/100-mld-steering.patch"
-USTEER_101 = ROOT / "package/zte/usteer/patches/101-fttr-intelligent-roaming.patch"
 USTEER_MK = ROOT / "package/zte/usteer/Makefile"
+USTEER_INIT = ROOT / "package/zte/usteer/files/usteer.init"
+FERRO_ROAM = ROOT / "package/zte/zte-rs/crates/ferro-roam"
+ZTE_RS_MANIFEST = ROOT / "package/zte/zte-rs/Cargo.toml"
 
 HUNK_RE = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
 
@@ -484,7 +485,9 @@ class SchedutilAsymmetricAndUsteerIpcTest(unittest.TestCase):
         self.assertIn("+	tunables->down_rate_limit_us = tunables->rate_limit_us;", text)
 
         mk = ZTE_MK.read_text(encoding="utf-8")
-        self.assertRegex(mk, r"(?m)^LINUX_RELEASE:=43$")
+        m_rel = re.search(r"(?m)^LINUX_RELEASE:=(\d+)$", mk)
+        self.assertIsNotNone(m_rel)
+        self.assertGreaterEqual(int(m_rel.group(1)), 44)
 
         tarball = _find_local_tarball(("linux-7.3.10.tar.xz", "linux-7.3.10.tar.gz"))
         if tarball is not None:
@@ -624,79 +627,43 @@ static ssize_t rate_limit_us_store(struct gov_attr_set *attr_set, const char *bu
         _run_c(c_src)
 
     def test_usteer_patches_hygiene_defaults_and_optional_replay(self):
-        p100 = _assert_unified_patch_hygiene(self, USTEER_100, check_trailing_ws=False)
-        p101 = _assert_unified_patch_hygiene(self, USTEER_101, check_trailing_ws=False)
-
-        # Ensure our newly touched sections in 100-mld-steering.patch have 0 trailing whitespace
-        for rel in ("main.c", "local_node.c"):
-            sec = _extract_file_section(p100, rel)
-            for ln in sec.splitlines():
-                if ln.startswith("+"):
-                    self.assertFalse(ln.endswith(" ") or ln.endswith("\t"), f"100 {rel}: trailing ws: {ln!r}")
-
+        # Pure-Rust cutover: package/zte/usteer is a zero-C symlink shim to /usr/sbin/zte-core (ferro-roam).
         mk = USTEER_MK.read_text(encoding="utf-8")
-        self.assertRegex(mk, r"(?m)^PKG_RELEASE:=8$")
+        self.assertRegex(mk, r"(?m)^PKG_RELEASE:=9$")
+        self.assertIn("DEPENDS:=+zte-core", mk)
+        self.assertIn("$(LN) /usr/sbin/zte-core $(1)/sbin/usteerd", mk)
 
-        main_sec = _extract_file_section(p100, "main.c")
-        self.assertIn("-\tconfig.remote_update_interval = 1000;", main_sec)
-        self.assertIn("+\tconfig.remote_update_interval = 3000;", main_sec)
-        self.assertIn(" \tconfig.remote_node_timeout = 10;", main_sec)
+        init_txt = USTEER_INIT.read_text(encoding="utf-8")
+        self.assertIn("--check-active", init_txt)
+        self.assertIn("procd_add_reload_trigger usteer zte_roam zte_mesh zmesh", init_txt)
+        subprocess.run(["sh", "-n", str(USTEER_INIT)], check=True)
 
-        ln_sec = _extract_file_section(p100, "local_node.c")
-        self.assertIn('-\tblobmsg_add_u32(&b, "notify_response", 1);', ln_sec)
-        self.assertIn("+\treturn config.probe_steering || config.assoc_steering ||", ln_sec)
-        self.assertIn("+\t       config.min_snr != 0;", ln_sec)
-        self.assertIn("+\tbool shared_ap = usteer_shared_ap(&ln->node);", ln_sec)
-        self.assertIn("+\tbool want_notify = enabled && !shared_ap && usteer_want_notify_response();", ln_sec)
-        self.assertIn("+\tbool answer_btq = enabled && !want_notify && !shared_ap;", ln_sec)
-        self.assertIn('+\tblobmsg_add_u32(&b, "notify_response", want_notify ? 1 : 0);', ln_sec)
-        self.assertIn('+\tblobmsg_add_u8(&b, "answer", answer_btq);', ln_sec)
-        self.assertIn('+\tubus_invoke(ctx, ln->obj_id, "bss_transition_query_answer", b.head, NULL, NULL, 1000);', ln_sec)
-        self.assertIn("+\tusteer_local_node_sync_notify(ctx, ln);", ln_sec)
-        self.assertIn("+\t\tusteer_local_node_sync_notify(ubus_ctx, ln);", ln_sec)
+        cfg_rs = (FERRO_ROAM / "src/config.rs").read_text(encoding="utf-8")
+        self.assertIn("remote_update_interval: 3_000,", cfg_rs)
+        self.assertIn("remote_node_timeout: 10,", cfg_rs)
 
-        ln101_sec = _extract_file_section(p101, "local_node.c")
-        self.assertIn("-\tbool answer_btq = enabled && !want_notify && !shared_ap;", ln101_sec)
-        self.assertIn("+\tbool answer_btq = enabled && !want_notify && (!shared_ap || config.fttr_roam_enabled);", ln101_sec)
-
-        tarball = _find_local_tarball(("usteer-2025.10.04*.tar.*", "usteer-*.tar.*"))
-        if tarball is not None:
-            with tempfile.TemporaryDirectory(prefix="usteer-replay-") as tmp:
-                with tarfile.open(tarball, "r:*") as tf:
-                    tf.extractall(tmp)
-                src_dirs = [p for p in Path(tmp).iterdir() if p.is_dir()]
-                self.assertEqual(len(src_dirs), 1)
-                src_root = src_dirs[0]
-                for label, ptext in (("100", p100), ("101", p101)):
-                    res = subprocess.run(
-                        ["patch", "-p1", "-f", "-F", "0"],
-                        cwd=src_root,
-                        input=ptext,
-                        capture_output=True,
-                        text=True,
-                        check=False,
-                    )
-                    self.assertEqual(res.returncode, 0, f"usteer {label} failed:\n{res.stdout}\n{res.stderr}")
-                    self.assertNotIn("fuzz", res.stdout.lower())
-                    self.assertNotIn("offset", res.stdout.lower())
+        core_rs = (FERRO_ROAM / "src/core.rs").read_text(encoding="utf-8")
+        self.assertIn("pub fn compute_notify_policy(", core_rs)
 
     def test_usteer_conditional_notify_c_behavior(self):
-        p100 = USTEER_100.read_text(encoding="utf-8")
-        ln_sec = _extract_file_section(p100, "local_node.c")
-        hunk = _extract_new_lines_from_hunk(ln_sec, "usteer_want_notify_response(")
-        helpers = hunk[hunk.index("static bool\nusteer_want_notify_response(") :]
-        helpers = helpers[: helpers.index("\nstatic void node_list_cb(")]
-        _run_c(USTEER_SYNC_PRELUDE + "\n" + helpers + "\n" + USTEER_SYNC_MAIN)
-
-        # Also validate post-101 behavior where fttr_roam_enabled opts shared MLD APs into BTM answers
-        p101 = USTEER_101.read_text(encoding="utf-8")
-        ln101_sec = _extract_file_section(p101, "local_node.c")
-        old_line = "\tbool answer_btq = enabled && !want_notify && !shared_ap;"
-        new_line = "\tbool answer_btq = enabled && !want_notify && (!shared_ap || config.fttr_roam_enabled);"
-        self.assertIn("-" + old_line, ln101_sec)
-        self.assertIn("+" + new_line, ln101_sec)
-        helpers_101 = helpers.replace(old_line, new_line, 1)
-        _run_c(USTEER_SYNC_PRELUDE + "\n" + helpers_101 + "\n" + USTEER_SYNC_101_MAIN)
+        # Verify zero-probe-IPC notify_response & BTM Query policy in pure-Rust ferro-roam
+        # (both pre-101 shared-MLD non-FTTR and post-101 fttr_roam_enabled cases).
+        subprocess.run(
+            [
+                "cargo",
+                "test",
+                "--manifest-path",
+                str(ZTE_RS_MANIFEST),
+                "-p",
+                "ferro-roam",
+                "--offline",
+                "--locked",
+                "--",
+                "zero_probe_ipc_notify_and_btq_policy_pre_and_post_101",
+            ],
+            cwd=ROOT,
+            check=True,
+        )
 
 
 if __name__ == "__main__":

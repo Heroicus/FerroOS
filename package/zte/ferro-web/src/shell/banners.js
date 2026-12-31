@@ -167,16 +167,22 @@ export function createOverlaysController({
     const st = store.getState();
     const list = collectNetworkAlerts(st);
 
+    const resolvedSources = new Set();
     for (const a of list) {
       if (a.severity === 'resolved' || a.state === 'recovered') {
+        if (a.source) resolvedSources.add(a.source);
         if (!shownResolvedIds.has(a.id)) {
           shownResolvedIds.add(a.id);
-          store.toast(a.message || a.title || '隧道已恢复，已自动切回加密加速', 'ok', 6000);
+          store.toast(a.message || a.title || '隧道已恢复，已自动切回加密加速', 'ok', 4200);
         }
       }
     }
 
-    const active = list.filter((a) => a.severity === 'error' || a.severity === 'warning');
+    const active = list.filter((a) => (
+      (a.severity === 'error' || a.severity === 'warning')
+      && a.state !== 'recovered'
+      && !(a.severity === 'warning' && a.source && resolvedSources.has(a.source))
+    ));
     const visible = active.filter((a) => !dismissedAlertIds.has(a.id)).slice(0, 3);
     const nextDismissedCount = active.length - visible.length;
 
@@ -285,6 +291,7 @@ export function createOverlaysController({
     patchChildren(netAlertHost, alertNodes);
 
     if (nextDismissedCount !== lastDismissedAlertCount && isShellMounted()) {
+      lastDismissedAlertCount = nextDismissedCount;
       onRenderTopbar();
     }
   }
@@ -294,7 +301,12 @@ export function createOverlaysController({
     if (!toastHost) return;
     patchChildren(
       toastHost,
-      store.getState().toasts.map((t) => h('div', { class: `toast liquid-pill toast-${t.tone}`, 'data-key': String(t.id ?? t.message) }, t.message))
+      store.getState().toasts.map((t) => h('div', {
+        class: `toast liquid-pill toast-${t.tone}${t.leaving ? ' is-leaving' : ''}`,
+        'data-key': String(t.id ?? t.message),
+        role: 'status',
+        onClick: () => store.dismissToast?.(t.id),
+      }, t.message))
     );
   }
 

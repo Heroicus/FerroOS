@@ -1,0 +1,103 @@
+Subject: [PATCH] net: zx279133: wire ferro-pon-kcore and shim into npu-pon.ko
+
+Link the verified `#![no_std]` Rust relocatable object `ferro_pon_kcore.o`
+(copied via Kbuild `if_changed,copy` from `ferro_pon_kcore.o.prebuilt`) and
+`zx279133-pon-kcore-shim.o` into `npu-pon.ko`, verify the
+`ferro_pon_kcore_abi_version()` handshake on probe, and delegate GPON OMCI
+CRC-32 generation/verification and dual-BoB dark-RX detection to `ferro_pon_*`
+while leaving the frozen 3,224-byte `struct zte_pon_shm` UAPI untouched.
+
+--- a/drivers/net/ethernet/zte/Makefile
++++ b/drivers/net/ethernet/zte/Makefile
+@@ -30,4 +30,9 @@
+ obj-$(CONFIG_ZTE_ZX279133_DIRECT_GE) += zx279133-ge.o
+ 
+ obj-$(CONFIG_ZTE_ZX279133_PON) += npu-pon.o
+-npu-pon-y := zx279133-pon.o zx279133-pon-serdes.o
++npu-pon-y := zx279133-pon.o zx279133-pon-serdes.o \
++	zx279133-pon-kcore-shim.o ferro_pon_kcore.o
++
++targets += ferro_pon_kcore.o
++$(obj)/ferro_pon_kcore.o: $(src)/ferro_pon_kcore.o.prebuilt FORCE
++	$(call if_changed,copy)
+--- a/drivers/net/ethernet/zte/zx279133-pon.c
++++ b/drivers/net/ethernet/zte/zx279133-pon.c
+@@ -49,6 +49,7 @@
+ #include <uapi/linux/zte_pon.h>
+ 
+ #include "zx279133-pon.h"
++#include "ferro_pon_kcore.h"
+ static struct zx279133_pon *g_zx279133_pon;
+ static DECLARE_RWSEM(g_zte_pon_rwsem);
+ static DECLARE_WAIT_QUEUE_HEAD(g_zte_pon_waitq);
+@@ -754,7 +755,7 @@
+ 		return false;
+ 	if (reg6e_out)
+ 		*reg6e_out = buf[6];
+-	return buf[0] == 0 && buf[1] == 0 && !!(buf[6] & BIT(1));
++	return ferro_pon_bob_is_rx_dark(buf[0], buf[1], buf[6]) != 0;
+ }
+ 
+ static bool zx279133_pon_aux_bob_read_reg(struct i2c_adapter *adap, u8 reg,
+@@ -785,7 +786,7 @@
+ 		return false;
+ 	if (reg6e_out)
+ 		*reg6e_out = reg6e;
+-	return rx_hi == 0 && rx_lo == 0 && !!(reg6e & BIT(1));
++	return ferro_pon_bob_is_rx_dark(rx_hi, rx_lo, reg6e) != 0;
+ }
+ 
+ static void zx279133_pon_release_xgpon_apd(struct zx279133_pon *pon)
+@@ -908,7 +909,8 @@
+ 
+ 	if (!adap || i2c_transfer(adap, rd_msgs, 2) != 2)
+ 		return false;
+-	next = aux_enable ? (u8)(cur & ~BIT(6)) : (u8)(cur | BIT(6));
++	next = aux_enable ? (u8)(cur & ~FPK_A2_REG6E_SOFT_TX_DIS_BIT) :
++			    (u8)(cur | FPK_A2_REG6E_SOFT_TX_DIS_BIT);
+ 	if (next != cur) {
+ 		wr[0] = 0x6e;
+ 		wr[1] = next;
+@@ -4313,7 +4315,7 @@
+  */
+ static inline u32 zx279133_pon_calc_gpon_omci_crc32(const u8 *pdu, size_t len)
+ {
+-	return ~crc32_be(~0U, pdu, len);
++	return ferro_pon_omci_crc32(pdu, len);
+ }
+ 
+ static bool zx279133_pon_ingest_omci_frame(struct zx279133_pon *pon,
+@@ -4471,16 +4473,16 @@
+ 			}
+ 		}
+ 	} else if (pon->pon_mode == ZTE_PON_MODE_GPON) {
+-		u32 exp_crc = zx279133_pon_calc_gpon_omci_crc32(frame, pdu_len);
+ 		u32 rx_crc = get_unaligned_be32(&frame[pdu_len]);
+ 
+-		mic_ok = (rx_crc == exp_crc) ? 1 : 0;
++		mic_ok = ferro_pon_omci_crc32_verify(frame, pdu_len, rx_crc) == 0 ? 1 : 0;
+ 		if (!mic_ok)
+ 			dev_warn_ratelimited(pon->dev,
+ 				"ZTE PON: Downstream GPON OMCI CRC32 mismatch (path=%s, TID=%#x rx=%08x calc=%08x)\n",
+ 				from_idm ? "idm" : "pon_lp",
+ 				get_unaligned_be16(&frame[0]),
+-				rx_crc, exp_crc);
++				rx_crc,
++				zx279133_pon_calc_gpon_omci_crc32(frame, pdu_len));
+ 	}
+ 
+ 	zx279133_pon_record_omci_cap(pon, frame, pdu_len, 1, mic_ok);
+@@ -9798,6 +9800,13 @@
+ 	if (!service || !service->ops)
+ 		return -EPROBE_DEFER;
+ 
++	if (ferro_pon_kcore_abi_version() != FERRO_PON_KCORE_ABI_VERSION) {
++		dev_err(dev, "ferro-pon-kcore ABI version mismatch: %u != %u\n",
++			ferro_pon_kcore_abi_version(),
++			FERRO_PON_KCORE_ABI_VERSION);
++		return -EINVAL;
++	}
++
+ 	pon = devm_kzalloc(dev, sizeof(*pon), GFP_KERNEL);
+ 	if (!pon)
+ 		return -ENOMEM;

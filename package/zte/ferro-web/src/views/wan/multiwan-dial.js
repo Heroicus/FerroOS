@@ -144,7 +144,7 @@ export function openWanModeModal(ctx, target, wm, onReload) {
       const tx = normalizeTxPayload(res);
       if (isTxPending(tx)) {
         const rem = tx.deadline_remaining_s ?? 90;
-        ctx.store.toast(`${baseMsg}，请在 ${rem} 秒内点击顶部横幅确认保留，超时将自动恢复原模式`, 'warn', 8000);
+        ctx.store.toast(`${baseMsg}，请在 ${rem} 秒内通过确认弹窗确认保留，超时将自动恢复原模式`, 'warn', 4200);
       } else {
         ctx.store.toast(baseMsg, 'ok');
       }
