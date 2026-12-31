@@ -378,7 +378,7 @@ fn validate_sub_payload(app: &str, payload: &str) -> Result<(), String> {
 const ELF_MACHINE_X86_64: u16 = 62;
 const ELF_MACHINE_AARCH64: u16 = 183;
 
-const fn native_elf_machine() -> u16 {
+pub(super) const fn native_elf_machine() -> u16 {
     if cfg!(target_arch = "x86_64") {
         ELF_MACHINE_X86_64
     } else {
@@ -3968,7 +3968,12 @@ mod tests {
                 return Ok(b"v1\n".to_vec());
             }
             if url.starts_with(BUILTIN_MIRROR_PREFIXES[1]) && label == "mihomo-checksums" {
-                return Ok(format!("{}  mihomo-linux-arm64-v1.gz\n", "a".repeat(64)).into_bytes());
+                let expected = if mihomo_native_arch() == "amd64" {
+                    "mihomo-linux-amd64-compatible-v1.gz"
+                } else {
+                    "mihomo-linux-arm64-v1.gz"
+                };
+                return Ok(format!("{}  {expected}\n", "a".repeat(64)).into_bytes());
             }
             Err("offline".into())
         }
@@ -3979,7 +3984,12 @@ mod tests {
         };
         let (tag, assets, _) = resolve_mihomo_release(&sources, None).unwrap();
         assert_eq!(tag, "v1");
-        assert_eq!(assets[0].name, "mihomo-linux-arm64-v1.gz");
+        let expected = if mihomo_native_arch() == "amd64" {
+            "mihomo-linux-amd64-compatible-v1.gz"
+        } else {
+            "mihomo-linux-arm64-v1.gz"
+        };
+        assert_eq!(assets[0].name, expected);
         let urls = [format!("{MIHOMO_RELEASE_BASE}/download/v1/checksums.txt")];
         let sums = fetch_checksum_text(&sources, &urls, &assets).unwrap();
         assert_eq!(parse_sha256_checksums(&sums, &assets[0].name), Some("a".repeat(64)));
@@ -3996,7 +4006,7 @@ mod tests {
             {"name":"mihomo-linux-arm64-v1.gz","browser_download_url":"https://github.com/MetaCubeX/mihomo/releases/download/v1/mihomo-linux-arm64-v1.gz"},
             {"name":"mihomo-linux-arm64-v1.gz","browser_download_url":"https://github.com/MetaCubeX/mihomo/releases/download/v2/other.gz"}
         ]}"#;
-        let (_, assets, _) = parse_mihomo_release_json_assets(json).unwrap();
+        let (_, assets, _) = parse_mihomo_release_json_assets_for_arch(json, "arm64").unwrap();
         assert_eq!(assets.len(), 2);
         assert_eq!(assets[0].name, "mihomo-linux-arm64-v1.gz");
         assert!(assets[1].name.contains("compatible"));
@@ -4088,16 +4098,22 @@ mod tests {
         assert!(verify_elf64_aarch64(b"#!/bin/sh\necho hi").is_err());
         assert!(verify_elf64_aarch64(&good_elf[..10]).is_err());
 
-        // Mihomo release JSON parser prefers the exact standard arm64 asset, then compatible
+        // Mihomo release JSON parser prefers native arch assets in deterministic priority order
         let rel_json = r#"{"tag_name":"v1.19.15","assets":[
             {"name":"mihomo-linux-amd64-v1.19.15.gz","browser_download_url":"https://github.com/MetaCubeX/mihomo/releases/download/v1.19.15/mihomo-linux-amd64-v1.19.15.gz"},
+            {"name":"mihomo-linux-amd64-compatible-v1.19.15.gz","browser_download_url":"https://github.com/MetaCubeX/mihomo/releases/download/v1.19.15/mihomo-linux-amd64-compatible-v1.19.15.gz"},
             {"name":"mihomo-linux-arm64-v1.19.15.gz","browser_download_url":"https://github.com/MetaCubeX/mihomo/releases/download/v1.19.15/mihomo-linux-arm64-v1.19.15.gz"},
             {"name":"mihomo-linux-arm64-compatible-v1.19.15.gz","browser_download_url":"https://github.com/MetaCubeX/mihomo/releases/download/v1.19.15/mihomo-linux-arm64-compatible-v1.19.15.gz"}
         ]}"#;
         let (tag, urls) = parse_mihomo_release_json(rel_json).expect("parse release json");
         assert_eq!(tag, "v1.19.15");
-        assert!(urls[0].ends_with("mihomo-linux-arm64-v1.19.15.gz"));
-        assert!(urls[1].ends_with("mihomo-linux-arm64-compatible-v1.19.15.gz"));
+        if mihomo_native_arch() == "amd64" {
+            assert!(urls[0].ends_with("mihomo-linux-amd64-compatible-v1.19.15.gz"));
+            assert!(urls[1].ends_with("mihomo-linux-amd64-v1.19.15.gz"));
+        } else {
+            assert!(urls[0].ends_with("mihomo-linux-arm64-v1.19.15.gz"));
+            assert!(urls[1].ends_with("mihomo-linux-arm64-compatible-v1.19.15.gz"));
+        }
 
         // ELF64 x86_64 binary verification + amd64 release asset selection (compatible -> v1 -> std)
         assert!(verify_elf64_for_machine(&x86_elf, ELF_MACHINE_X86_64).is_ok());
@@ -4209,7 +4225,8 @@ mod tests {
                 {{"name":"checksums.txt","browser_download_url":"https://github.com/MetaCubeX/mihomo/releases/download/v1.19.15/checksums.txt"}}
             ]}}"#
         );
-        let (tag, assets, cs_urls) = parse_mihomo_release_json_assets(&rel_json).expect("assets");
+        let (tag, assets, cs_urls) =
+            parse_mihomo_release_json_assets_for_arch(&rel_json, "arm64").expect("assets");
         assert_eq!(tag, "v1.19.15");
         assert_eq!(assets[0].sha256.as_deref(), Some(digest));
         assert_eq!(cs_urls.len(), 1);

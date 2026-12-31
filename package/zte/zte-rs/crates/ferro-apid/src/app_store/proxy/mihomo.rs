@@ -328,7 +328,7 @@ mod tests {
     fn elf() -> Vec<u8> {
         let mut binary = vec![0; MIN_BIN + 17];
         binary[..6].copy_from_slice(b"\x7fELF\x02\x01");
-        binary[18..20].copy_from_slice(&183u16.to_le_bytes());
+        binary[18..20].copy_from_slice(&super::super::native_elf_machine().to_le_bytes());
         binary
     }
 
@@ -472,7 +472,8 @@ mod tests {
         let target = dir.join("usr/bin/mihomo");
         let src = dir.join("tmp/input");
         let mut bad = elf();
-        bad[18] = 62;
+        let bad_machine: u16 = if super::super::native_elf_machine() == 62 { 183 } else { 62 };
+        bad[18..20].copy_from_slice(&bad_machine.to_le_bytes());
         fs::write(&target, b"previous").unwrap();
         for data in [
             bad.clone(),
