@@ -218,9 +218,9 @@ class ApexS3MthpKtlsTests(unittest.TestCase):
         p150 = OPENSSL_P150.read_text(encoding="utf-8")
         lines = [f"# line {i}" for i in range(1, 52)]
         lines[42] = "tsa_policy3 = 1.2.3.4.5.7"
-        # Upstream OpenSSL 3.5.9 lines 44..78 (150 uses exact offsets relative to line 52)
+        # Upstream OpenSSL 3.5.9 lines 44..78 (150/155 expect [openssl_init] at line 53)
         skeleton = "\n".join(
-            [f"# pad {i}" for i in range(1, 52)]
+            [f"# pad {i}" for i in range(1, 51)]
             + [
                 "tsa_policy3 = 1.2.3.4.5.7",
                 "",
