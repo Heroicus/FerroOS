@@ -144,7 +144,7 @@ printf '\nsrc-link ferroos %s\n' "${FERRO_FEED}" >> "${OPENWRT_DIR}/feeds.conf"
 OVERLAY_FILES="${OPENWRT_DIR}/files"
 mkdir -p "${OVERLAY_FILES}/etc/modules.d" "${OVERLAY_FILES}/etc"
 printf 'mt7915e wed_enable=Y\n' > "${OVERLAY_FILES}/etc/modules.d/99-ferro-mt7915-wed"
-printf '%s\n' "6.3.1" > "${OVERLAY_FILES}/etc/zwrt_version"
+printf '%s\n' "6.4.0" > "${OVERLAY_FILES}/etc/zwrt_version"
 printf '%s\n' "${ZWRT_BUILD_ID}" > "${OVERLAY_FILES}/etc/zwrt_build"
 
 cd "${OPENWRT_DIR}"

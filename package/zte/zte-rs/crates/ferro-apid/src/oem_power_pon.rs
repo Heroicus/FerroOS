@@ -2760,6 +2760,21 @@ fn build_updated_mwan_json(
     if !pairs.iter().any(|(k, _)| k == "sticky_hash") {
         set_kv(&mut pairs, "sticky_hash", JsonValue::Bool(true));
     }
+    if !pairs.iter().any(|(k, _)| k == "hash_policy") {
+        let sticky = pairs
+            .iter()
+            .find(|(k, _)| k == "sticky_hash")
+            .and_then(|(_, v)| match v {
+                JsonValue::Bool(b) => Some(*b),
+                _ => None,
+            })
+            .unwrap_or(true);
+        set_kv(
+            &mut pairs,
+            "hash_policy",
+            JsonValue::Str(if sticky { "src_ip" } else { "tuple5" }.to_string()),
+        );
+    }
     if !pairs.iter().any(|(k, _)| k == "probe_interval_ms") {
         set_kv(&mut pairs, "probe_interval_ms", JsonValue::Uint(2000));
     }

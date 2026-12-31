@@ -1,0 +1,523 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
+/* FerroOS 6.2.0 — Native SVG Visualizations (Donut, Horizontal Stacked Bars, 24h Bars, App Clusters, 7x24 Heatmap) */
+@media (max-width: 768px) {
+  /* Show active applications and policy badges cleanly on mobile without hiding multi-app clusters or policy states. */
+  .cli-desk:has(.cli-toolbar) .data-table tbody tr:has(td:nth-child(4) :is(.t-caption, .cli-app-cluster)) > td:nth-child(2),
+  .cli-desk:has(.cli-toolbar) .data-table tbody tr > td:nth-child(4):not(:has(.t-caption, .cli-app-cluster, .badge)) { display: none; }
+  .cli-desk:has(.cli-toolbar) .cli-app-cluster { flex-wrap: wrap; gap: 4px; }
+}
+@media (max-width: 540px) {
+  .ferro-hbar-meta {
+    flex-wrap: wrap;
+    row-gap: 2px;
+  }
+  .ferro-hbar-val {
+    margin-left: auto;
+  }
+}
+
+/* ==========================================================================
+   V6.2.3 NATIVE SVG VISUALIZATIONS & SHARED PRIMITIVES (GLACIER / SAPPHIRE)
+   All typography >= 12px; zero external chart libraries; Light + Dark adaptive
+   ========================================================================== */
+
+/* Compact Dual-View Segmented Switch (Overview Clients & Active Apps) */
+.ov-cli-head-ops,
+.ov-apps-head-ops {
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.ov-view-seg {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px;
+  border-radius: var(--r-pill);
+  background: var(--well-bg);
+  border: 1px solid var(--border);
+  gap: 2px;
+  flex: none;
+}
+.ov-view-seg-btn {
+  appearance: none;
+  height: 24px;
+  padding: 0 9px;
+  border: 0;
+  border-radius: var(--r-pill);
+  background: transparent;
+  color: var(--ink-3);
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background-color 0.14s ease, color 0.14s ease, box-shadow 0.14s ease;
+}
+.ov-view-seg-btn:hover { color: var(--ink-1); }
+.ov-view-seg-btn.active {
+  background: var(--bg-card);
+  color: var(--accent-blue);
+  box-shadow: 0 1px 3px rgba(15, 23, 42, 0.08);
+}
+
+/* Overview Active Apps: Horizontal Glass Brand Icon Ribbon */
+.ov-live-apps-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding-bottom: 10px;
+  margin-bottom: 8px;
+  border-bottom: 1px solid var(--border-hairline);
+  min-width: 0;
+}
+.ov-live-apps-label {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--ink-3);
+  white-space: nowrap;
+  flex: none;
+}
+.ov-live-apps-strip {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow-x: auto;
+  scrollbar-width: none;
+  -webkit-overflow-scrolling: touch;
+  padding: 2px 1px;
+}
+.ov-live-apps-strip::-webkit-scrollbar { display: none; }
+.ov-live-app-tile {
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 4px 10px 4px 5px;
+  border-radius: 11px;
+  border: 1px solid var(--border);
+  background: var(--well-bg);
+  color: var(--ink-1);
+  flex: none;
+  cursor: pointer;
+  transition: transform 0.14s ease, border-color 0.14s ease, background-color 0.14s ease;
+}
+.ov-live-app-tile:hover {
+  transform: translateY(-1px);
+  border-color: var(--accent-line);
+  background: var(--accent-soft);
+}
+.ov-live-app-ic {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  border-radius: 7px;
+  flex: none;
+}
+.ov-live-app-ic > img,
+.ov-live-app-ic > svg {
+  width: 28px;
+  height: 28px;
+  border-radius: 7px;
+  display: block;
+  object-fit: cover;
+}
+.ov-live-app-ic .ov-brand-text {
+  font-size: 12px !important;
+  line-height: 1;
+}
+.ov-live-app-dot {
+  position: absolute;
+  right: -2px;
+  bottom: -2px;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--ok);
+  box-shadow: 0 0 0 2px var(--bg-card);
+}
+.ov-live-app-name {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--ink-1);
+  max-width: 84px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* Shared Pure SVG Donut Visualization */
+.ferro-donut-wrap {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 18px;
+  padding: 10px 4px;
+  min-width: 0;
+  width: 100%;
+}
+.ferro-donut-svg {
+  flex: none;
+  width: 164px;
+  height: 164px;
+  overflow: visible;
+}
+.ferro-donut-slice {
+  cursor: pointer;
+  transition: stroke-width 0.16s ease, opacity 0.16s ease;
+}
+.ferro-donut-legend {
+  flex: 1 1 200px;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.ferro-donut-item {
+  appearance: none;
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 8px;
+  border-radius: 8px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--ink-1);
+  font-size: 12.5px;
+  text-align: left;
+  cursor: pointer;
+  transition: background-color 0.14s ease, border-color 0.14s ease;
+}
+.ferro-donut-item:hover,
+.ferro-donut-item.is-active {
+  background: var(--well-bg);
+  border-color: var(--border);
+}
+.ferro-donut-swatch {
+  width: 10px;
+  height: 10px;
+  border-radius: 3px;
+  flex: none;
+}
+.ferro-donut-name {
+  flex: 1 1 auto;
+  min-width: 0;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--ink-1);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.ferro-donut-pct {
+  font-size: 12px;
+  color: var(--ink-3);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  flex: none;
+}
+.ferro-donut-val {
+  font-size: 12.5px;
+  font-weight: 650;
+  color: var(--ink-1);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  flex: none;
+}
+
+/* Shared Horizontal Stacked Bar List (Overview Clients & Traffic History Top 8) */
+.ov-clients-hbar-wrap {
+  padding: 10px 14px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+.ferro-hbar-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.ferro-hbar-legend {
+  display: inline-flex;
+  align-items: center;
+  gap: 12px;
+  font-size: 12px;
+  color: var(--ink-2);
+}
+.ferro-hbar-leg-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 12px;
+  white-space: nowrap;
+}
+.ferro-hbar-dot {
+  width: 9px;
+  height: 9px;
+  border-radius: 3px;
+  display: inline-block;
+  flex: none;
+}
+.ferro-hbar-dot.is-rx { background: linear-gradient(90deg, #0071E3, #38BDF8); }
+.ferro-hbar-dot.is-tx { background: linear-gradient(90deg, #10B981, #34D399); }
+.ferro-hbar-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  width: 100%;
+  min-width: 0;
+}
+.ferro-hbar-row {
+  appearance: none;
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 7px 9px;
+  border-radius: 10px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--ink-1);
+  text-align: left;
+  cursor: pointer;
+  transition: background-color 0.14s ease, border-color 0.14s ease;
+}
+.ferro-hbar-row:hover:not(:disabled) {
+  background: var(--well-bg);
+  border-color: var(--border);
+}
+.ferro-hbar-row:disabled { cursor: default; }
+.ferro-hbar-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+}
+.ferro-hbar-who {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+.ferro-hbar-name {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--ink-1);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  min-width: 0;
+}
+.ferro-hbar-val {
+  font-size: 12px;
+  font-weight: 650;
+  color: var(--ink-1);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  flex: none;
+}
+.ferro-hbar-track {
+  display: flex;
+  align-items: stretch;
+  gap: 1px;
+  width: 100%;
+  height: 9px;
+  border-radius: 9999px;
+  background: var(--track-bg);
+  overflow: hidden;
+}
+.ferro-hbar-rx {
+  display: block;
+  height: 100%;
+  background: linear-gradient(90deg, #0071E3, #38BDF8);
+  border-radius: 9999px 0 0 9999px;
+  transition: width 0.25s var(--spring);
+}
+.ferro-hbar-rx:only-child { border-radius: 9999px; }
+.ferro-hbar-tx {
+  display: block;
+  height: 100%;
+  background: linear-gradient(90deg, #10B981, #34D399);
+  border-radius: 0 9999px 9999px 0;
+  transition: width 0.25s var(--spring);
+}
+.ferro-hbar-tx:only-child { border-radius: 9999px; }
+
+/* Shared 24-Hour Stacked Bar Chart (Client Drawer & Traffic History) */
+.ferro-bar24-wrap {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  width: 100%;
+  min-width: 0;
+  overflow-x: auto;
+  -webkit-overflow-scrolling: touch;
+}
+.ferro-bar24-svg {
+  display: block;
+  width: 100%;
+  min-width: 300px;
+  height: auto;
+  overflow: visible;
+}
+.ferro-bar24-svg text {
+  font-size: 12px;
+  fill: var(--ink-3);
+  font-family: var(--font-mono);
+}
+.ferro-bar24-tip {
+  position: absolute;
+  top: 6px;
+  right: 8px;
+  z-index: 6;
+  pointer-events: none;
+  padding: 6px 10px;
+  border-radius: 9px;
+  background: var(--bg-card);
+  border: 1px solid var(--border);
+  box-shadow: var(--shadow-md);
+  font-size: 12px;
+  font-weight: 550;
+  line-height: 1.4;
+  color: var(--ink-1);
+  white-space: nowrap;
+}
+@media (max-width: 640px) {
+  .ferro-bar24-svg {
+    min-width: 0;
+  }
+  .ferro-bar24-tip {
+    max-width: calc(100% - 16px);
+    white-space: normal;
+  }
+}
+
+/* Shared Inline Active App Icon Cluster (Clients List Table) */
+.cli-app-cluster {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: nowrap;
+  max-width: 100%;
+}
+.cli-app-mini {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  border-radius: 6px;
+  overflow: hidden;
+  background: var(--well-bg);
+  border: 1px solid var(--border-hairline);
+  flex: none;
+  transition: transform 0.14s ease, border-color 0.14s ease;
+}
+.cli-app-mini:hover {
+  transform: translateY(-1px) scale(1.06);
+  border-color: var(--accent-line);
+}
+.cli-app-mini > img,
+.cli-app-mini > svg {
+  width: 22px;
+  height: 22px;
+  border-radius: 5px;
+  object-fit: cover;
+  display: block;
+}
+.cli-app-mini .ov-brand-text {
+  width: 22px !important;
+  height: 22px !important;
+  font-size: 12px !important;
+  line-height: 22px;
+}
+
+/* Shared 7x24 Schedule Heatmap Matrix (Clients Policy) */
+.sched-matrix-box {
+  width: 100%;
+  max-width: 100%;
+  overflow-x: auto;
+  -webkit-overflow-scrolling: touch;
+  padding: 10px 12px;
+  border-radius: 12px;
+  background: var(--well-bg);
+  border: 1px solid var(--border);
+}
+.sched-matrix-table {
+  width: 100%;
+  min-width: 580px;
+  border-collapse: separate;
+  border-spacing: 3px;
+  table-layout: fixed;
+}
+.sched-matrix-table th {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--ink-3);
+  text-align: center;
+  padding: 3px 0;
+  font-family: var(--font-mono);
+  white-space: nowrap;
+}
+.sched-matrix-table th:first-child,
+.sched-matrix-table td:first-child {
+  width: 44px;
+  text-align: left;
+  padding-right: 6px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--ink-2);
+  white-space: nowrap;
+}
+.sched-cell {
+  height: 22px;
+  border-radius: 5px;
+  background: var(--bg-card);
+  border: 1px solid var(--border-hairline);
+  transition: background-color 0.14s ease, border-color 0.14s ease;
+}
+.sched-cell.is-active {
+  background: linear-gradient(135deg, rgba(0, 113, 227, 0.86), rgba(14, 165, 233, 0.84));
+  border-color: rgba(0, 113, 227, 0.45);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.25);
+}
+.sched-cell.is-active.is-warn,
+.sched-cell.is-active.is-block {
+  background: linear-gradient(135deg, rgba(245, 158, 11, 0.88), rgba(217, 119, 6, 0.84));
+  border-color: rgba(217, 119, 6, 0.45);
+}
+:root[data-theme="dark"] .sched-cell {
+  background: rgba(255, 255, 255, 0.04);
+  border-color: rgba(148, 163, 184, 0.12);
+}
+:root[data-theme="dark"] .sched-cell.is-active {
+  background: linear-gradient(135deg, rgba(56, 189, 248, 0.88), rgba(10, 132, 255, 0.9));
+  border-color: rgba(56, 189, 248, 0.5);
+}
+:root[data-theme="dark"] .sched-cell.is-active.is-warn,
+:root[data-theme="dark"] .sched-cell.is-active.is-block {
+  background: linear-gradient(135deg, rgba(251, 191, 36, 0.88), rgba(245, 158, 11, 0.86));
+  border-color: rgba(251, 191, 36, 0.5);
+}
+:root[data-theme="dark"] .ov-view-seg-btn.active {
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.35);
+}
+@media (max-width: 768px) {
+  .ferro-donut-wrap {
+    flex-direction: column;
+    gap: 12px;
+  }
+  .ferro-donut-legend {
+    width: 100%;
+    flex: none;
+  }
+}

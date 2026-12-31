@@ -3,7 +3,7 @@
 
 import {
   h,
-  clearEl,
+  patchChildren,
   ponInfo,
   renderRadarGrid,
   renderSwitchRow as swRow,
@@ -276,8 +276,21 @@ export async function renderSetupWizardView(ctx) {
     return String(f.admin_password || '');
   };
   let rTm = null;
+  let shakeTm = null;
+  let disposed = false;
   let issuesOnly = false;
   wrap._sseBusy = () => st.dirty || st.busy || st.load || st.resPending;
+  wrap._cleanup = () => {
+    disposed = true;
+    if (rTm) {
+      clearInterval(rTm);
+      rTm = null;
+    }
+    if (shakeTm) {
+      clearTimeout(shakeTm);
+      shakeTm = null;
+    }
+  };
 
   const isCurrentlyPending = () => Boolean(st.resPending || st.pendingOpId || resolveSetupMlo(st.audit?.current || {}).pending);
   const syncPendingOp = (current = {}) => {
@@ -380,18 +393,23 @@ export async function renderSetupWizardView(ctx) {
   const shake = () => {
     st.shake = true;
     paint();
-    setTimeout(() => {
+    if (shakeTm) clearTimeout(shakeTm);
+    shakeTm = setTimeout(() => {
+      shakeTm = null;
+      if (disposed) return;
       st.shake = false;
       card.className = 'forge-card';
     }, 380);
   };
 
   async function fetchAudit(say) {
+    if (disposed) return;
     st.load = true;
     st.err = '';
     paint(true);
     try {
       const d = await api.get(`${API}audit`, { timeoutMs: 20000 });
+      if (disposed) return;
       if (!d || typeof d !== 'object') throw new Error('未收到配置检测数据');
       st.audit = d;
       if (d.setup_completed === true) {
@@ -410,26 +428,31 @@ export async function renderSetupWizardView(ctx) {
       else if (!mlo.canEnable || mlo.pending || mlo.requiredConfirmations.length > 0) st.f.wifi_mlo = false;
       if (say) toast('网络配置检测完成', 'ok');
     } catch (e) {
+      if (disposed) return;
       st.err = String(e?.message || e || '检测服务暂不可用');
       if (say) toast(`检测失败：${st.err}`, 'danger');
     } finally {
       st.load = false;
-      paint(true);
+      if (!disposed) paint(true);
     }
   }
 
   async function fetchRadar() {
+    if (disposed) return;
     st.rLoad = true;
     st.rErr = '';
     paint();
     try {
-      st.radar = await api.get(API_R, { timeoutMs: 15000 });
+      const next = await api.get(API_R, { timeoutMs: 15000 });
+      if (disposed) return;
+      st.radar = next;
     } catch (e) {
+      if (disposed) return;
       st.rErr = String(e?.message || e);
       st.radar = null;
     }
     st.rLoad = false;
-    paint();
+    if (!disposed) paint();
   }
 
   function checkForm(f) {
@@ -562,7 +585,7 @@ export async function renderSetupWizardView(ctx) {
         paint(true);
         if (rTm) clearInterval(rTm);
         rTm = setInterval(async () => {
-          if (!wrap.isConnected) {
+          if (disposed || !wrap.isConnected) {
             clearInterval(rTm);
             rTm = null;
             return;
@@ -573,7 +596,7 @@ export async function renderSetupWizardView(ctx) {
             rTm = null;
             st.wait = 0;
             await postRefresh();
-            paint(true);
+            if (!disposed) paint(true);
           } else {
             paint(false);
           }
@@ -582,10 +605,10 @@ export async function renderSetupWizardView(ctx) {
       }
       await postRefresh();
     } catch (e) {
-      toast(`应用失败：${e?.message || e}`, 'danger');
+      if (!disposed) toast(`应用失败：${e?.message || e}`, 'danger');
     } finally {
       st.busy = false;
-      paint(true);
+      if (!disposed) paint(true);
     }
   }
 
@@ -1067,7 +1090,6 @@ export async function renderSetupWizardView(ctx) {
   }
 
   function paintHero() {
-    clearEl(hero);
     const a = st.audit;
     const sc = a?.score ?? null;
     const iss = okN(a?.issue_count) ? +a.issue_count : null;
@@ -1085,25 +1107,24 @@ export async function renderSetupWizardView(ctx) {
               : sc >= 95
                 ? '当前网络配置状态优良'
                 : '网络配置检测摘要';
-    hero.appendChild(
+    patchChildren(hero, [
       dv(
         'wizard-hero',
         ringSvg(sc),
         dv('stack', h('h2', { class: 'section-title' }, ttl), sub(st.err || (a ? (isFirstRun ? `3 步完成上网、Wi-Fi 与安全密码配置 · 状态优良 ${a.optimal_count ?? '--'} 项 · 可调优 ${iss ?? '--'} 项` : `状态优良 ${a.optimal_count ?? '--'} 项 · 可调优 ${iss ?? '--'} 项`) : '正在读取设备状态…')), dv('row', ...heroBdgs(a?.current)))
-      )
-    );
-    hero.appendChild(
+      ),
       dv(
         'row',
         bt('btn', st.load ? '检测中…' : '重新体检', () => fetchAudit(true), { disabled: st.load || st.busy }),
         isFirstRun
           ? bt('btn btn-ghost btn-sm', '跳过引导，进后台', () => dismiss(true), { disabled: ro() || st.busy || st.load, 'data-mutates-hw': 'true' })
           : null
-      )
-    );
+      ),
+    ]);
   }
 
   function paint(rH = false) {
+    if (disposed) return;
     if (rH) paintHero();
     const ap = st.res?.ok && !st.res.failed_count && st.res.applied_live !== false && !isCurrentlyPending() && (st.resResolved || !isResPending(st.res));
     const inv = checkForm(st.f)?.[0];
@@ -1122,7 +1143,7 @@ export async function renderSetupWizardView(ctx) {
       st.err ? A('danger', '配置检测失败', st.err) : null,
       st.step === 1 ? step1() : st.step === 2 ? step2() : step3(),
       dv(
-        'spread',
+        'spread forge-foot',
         bt(
           'btn',
           '上一步',
@@ -1132,7 +1153,7 @@ export async function renderSetupWizardView(ctx) {
           },
           { disabled: st.step <= 1 || st.busy }
         ),
-        sub(`步骤 ${st.step} / 3 · ${STEPS[st.step - 1][1]}`),
+        h('div', { class: 'section-sub forge-step-note' }, `步骤 ${st.step} / 3 · ${STEPS[st.step - 1][1]}`),
         st.step < 3
           ? bt(
               'btn btn-primary',

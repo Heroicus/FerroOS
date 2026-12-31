@@ -1,0 +1,794 @@
+From: FerroOS <dev@ferroos.local>
+Subject: [PATCH] wifi: mt76: mt7996: Apex txbf_stat, EHT160 MCS12/13 backoff hook, runtime DL-OFDMA toggle & WOE-safe T2LM guard
+
+1. Per-PHY eBF Telemetry & Safe EHT160 MCS12/13 Calibration Hook (W4):
+   - Add read-only debugfs node `txbf_stat` (`mt7996_txbf_stat_read`)
+     reporting per-band eBF status (`ebf_en=1`, `ibf_en=0` preserved),
+     active connected beamformee STA counts (`bf_active_stas`,
+     `he_bfee_stas`, `eht_bfee_stas`, skipping disabled/unconnected WCIDs),
+     and verified hardware MIB counters (`tx_bf_cnt`, `tx_bf_ebf_cnt`,
+     `tx_bf_ibf_cnt`, `tx_bf_rx_fb_*`, `tx_mu_bf_cnt`).
+   - Add bounded, default-OFF (`0` = stock EEPROM/SKU 100% unchanged)
+     calibration knob `eht160_mcs12_backoff_qdb` (boot module param 0444 +
+     runtime debugfs, clamped strictly to `-8..+8` quarter-dB = +/-2 dB max,
+     and capped at the regulatory/user `mt76_get_power_bound()` ceiling so
+     negative backoff never exceeds regulatory/user limits), wired into
+     `mt7996_mcu_set_txpower_sku()` only when non-zero on non-2 GHz bands
+     (EHT996x2 row 6, MCS12/13).
+2. Opt-in Runtime Dense-STA DL-OFDMA Toggle (W2B):
+   - Expose `ofdma_dl_enable` (0/1, default `0`) debugfs control for
+     `zte_oem_ofdma_dl`, pushing verified `STA_REC_MURU` updates via
+     `MCU_WMWA_UNI_CMD(STA_REC_UPDATE)` under `wiphy_lock` +
+     `dev->mt76.mutex` only on state transitions (guarded against
+     hw_full_reset and recovery.restart).
+3. WOE-Safe Uniform T2LM Guard (W3B):
+   - Add `mt7996_t2lm_vif_attlm_disabled()`, `mt7996_t2lm_woe_sync_link()`,
+     and `mt7996_t2lm_woe_sync_vif()` combining negotiated T2LM with
+     AP-wide advertised T2LM (`attlm_stop_links | attlm_hold_links`) so
+     negotiated T2LM teardown never clobbers active AP-wide ATTLM, and
+     `mt7996_mcu_mld_attlm_work()` triggers WOE sync on `resend`,
+     `eht_pause`, and countdown-end `bcn_links` wakeups.
+   - Withdraw WOE fastpath before T2LM dormancy, track `woe_t2lm_suspended`
+     across active, pending (`woe_mlo_pending`/`woe_retry`/`woe_recheck`),
+     and authorized MLO STAs to prevent permanent WOE starvation, and gate
+     WOE admission in `mt7996_woe_rekey_iter()`, `mt7996_set_key()`, and
+     `mt7996_sta_state()` (`MT76_STA_EVENT_AUTHORIZE`) while any link is
+     T2LM-dormant (preserving uniform-only T2LM enforcement).
+
+---
+diff --git a/mt7996/debugfs.c b/mt7996/debugfs.c
+index 7ec1bfa..2f7a65a 100644
+--- a/mt7996/debugfs.c
++++ b/mt7996/debugfs.c
+@@ -1264,6 +1264,148 @@ static int mt7996_vow_atf_get(void *data, u64 *val)
+ DEFINE_DEBUGFS_ATTRIBUTE(fops_vow_atf, mt7996_vow_atf_get, mt7996_vow_atf_set,
+ 			 "%lld\n");
+ 
++static void
++mt7996_txbf_stat_phy_count(struct mt7996_dev *dev, u8 band_idx,
++			   u32 *bf_active_cnt, u32 *he_bfee_cnt,
++			   u32 *eht_bfee_cnt)
++{
++	int i;
++
++	*bf_active_cnt = 0;
++	*he_bfee_cnt = 0;
++	*eht_bfee_cnt = 0;
++
++	rcu_read_lock();
++	for (i = 0; i < ARRAY_SIZE(dev->mt76.wcid); i++) {
++		struct mt76_wcid *wcid = mt76_wcid_ptr(dev, i);
++		struct ieee80211_sta *sta = wcid_to_sta(wcid);
++		struct ieee80211_link_sta *link_sta;
++		struct mt7996_sta_link *link;
++
++		if (!sta || wcid->phy_idx != band_idx || wcid->sta_disabled)
++			continue;
++
++		link = container_of(wcid, struct mt7996_sta_link, wcid);
++		if (!link->connected)
++			continue;
++		if (link->bf_active)
++			(*bf_active_cnt)++;
++
++		if (wcid->link_valid &&
++		    wcid->link_id < IEEE80211_MLD_MAX_NUM_LINKS)
++			link_sta = rcu_dereference(sta->link[wcid->link_id]);
++		else
++			link_sta = &sta->deflink;
++		if (!link_sta)
++			continue;
++
++		if (link_sta->eht_cap.has_eht &&
++		    (link_sta->eht_cap.eht_cap_elem.phy_cap_info[0] &
++		     IEEE80211_EHT_PHY_CAP0_SU_BEAMFORMEE))
++			(*eht_bfee_cnt)++;
++		else if (link_sta->he_cap.has_he &&
++			 (link_sta->he_cap.he_cap_elem.phy_cap_info[4] &
++			  IEEE80211_HE_PHY_CAP4_SU_BEAMFORMEE))
++			(*he_bfee_cnt)++;
++	}
++	rcu_read_unlock();
++}
++
++static int mt7996_txbf_stat_read(struct seq_file *s, void *data)
++{
++	struct mt7996_dev *dev = dev_get_drvdata(s->private);
++	struct mt7996_phy *phy;
++
++	mutex_lock(&dev->mt76.mutex);
++	mt7996_for_each_phy(dev, phy) {
++		struct mt76_mib_stats *mib = &phy->mib;
++		u32 bf_active_cnt, he_bfee_cnt, eht_bfee_cnt;
++
++		mt7996_mac_update_stats(phy);
++		mt7996_txbf_stat_phy_count(dev, phy->mt76->band_idx,
++					   &bf_active_cnt, &he_bfee_cnt,
++					   &eht_bfee_cnt);
++		seq_printf(s,
++			   "band=%u ebf_en=1 ibf_en=%u bf_active_stas=%u "
++			   "he_bfee_stas=%u eht_bfee_stas=%u tx_bf_cnt=%u "
++			   "tx_bf_ebf_cnt=%u tx_bf_ibf_cnt=%u "
++			   "tx_bf_rx_fb_all=%u tx_bf_rx_fb_eht=%u "
++			   "tx_bf_rx_fb_he=%u tx_mu_bf_cnt=%u\n",
++			   phy->mt76->band_idx, dev->ibf,
++			   bf_active_cnt, he_bfee_cnt, eht_bfee_cnt,
++			   mib->tx_bf_ebf_ppdu_cnt + mib->tx_bf_ibf_ppdu_cnt,
++			   mib->tx_bf_ebf_ppdu_cnt, mib->tx_bf_ibf_ppdu_cnt,
++			   mib->tx_bf_rx_fb_all_cnt, mib->tx_bf_rx_fb_eht_cnt,
++			   mib->tx_bf_rx_fb_he_cnt, mib->tx_mu_bf_cnt);
++	}
++	seq_printf(s, "eht160_mcs12_backoff_qdb=%d ofdma_dl_enable=%u\n",
++		   mt7996_mcu_get_eht160_mcs12_backoff_qdb(),
++		   mt7996_mcu_ofdma_dl_enabled());
++	mutex_unlock(&dev->mt76.mutex);
++
++	return 0;
++}
++
++static ssize_t
++mt7996_eht160_mcs12_backoff_read(struct file *file, char __user *user_buf,
++				 size_t count, loff_t *ppos)
++{
++	char buf[16];
++	int len;
++
++	len = scnprintf(buf, sizeof(buf), "%d\n",
++			mt7996_mcu_get_eht160_mcs12_backoff_qdb());
++	return simple_read_from_buffer(user_buf, count, ppos, buf, len);
++}
++
++static ssize_t
++mt7996_eht160_mcs12_backoff_write(struct file *file,
++				  const char __user *user_buf,
++				  size_t count, loff_t *ppos)
++{
++	struct mt7996_dev *dev = file->private_data;
++	char buf[16];
++	int val, ret;
++
++	if (count >= sizeof(buf))
++		return -EINVAL;
++
++	if (copy_from_user(buf, user_buf, count))
++		return -EFAULT;
++
++	buf[count] = '\0';
++	if (kstrtoint(strim(buf), 10, &val))
++		return -EINVAL;
++
++	ret = mt7996_mcu_set_eht160_mcs12_backoff_qdb(dev, val);
++	return ret ? ret : count;
++}
++
++static const struct file_operations fops_eht160_mcs12_backoff = {
++	.read = mt7996_eht160_mcs12_backoff_read,
++	.write = mt7996_eht160_mcs12_backoff_write,
++	.open = simple_open,
++	.owner = THIS_MODULE,
++	.llseek = default_llseek,
++};
++
++static int mt7996_ofdma_dl_enable_get(void *data, u64 *val)
++{
++	*val = mt7996_mcu_ofdma_dl_enabled();
++
++	return 0;
++}
++
++static int mt7996_ofdma_dl_enable_set(void *data, u64 val)
++{
++	struct mt7996_dev *dev = data;
++
++	return mt7996_mcu_set_ofdma_dl_enable(dev, !!val);
++}
++
++DEFINE_DEBUGFS_ATTRIBUTE(fops_ofdma_dl_enable, mt7996_ofdma_dl_enable_get,
++			 mt7996_ofdma_dl_enable_set, "%lld\n");
++
+ static int mt7996_woe_ps_show(struct seq_file *s, void *data)
+ {
+ 	struct mt7996_dev *dev = dev_get_drvdata(s->private);
+@@ -1412,6 +1554,12 @@ int mt7996_init_debugfs(struct mt7996_dev *dev)
+ 			    &mt7996_fw_util_wa_fops);
+ 	debugfs_create_file("implicit_txbf", 0600, dir, dev,
+ 			    &fops_implicit_txbf);
++	debugfs_create_devm_seqfile(dev->mt76.dev, "txbf_stat", dir,
++				    mt7996_txbf_stat_read);
++	debugfs_create_file("eht160_mcs12_backoff_qdb", 0600, dir, dev,
++			    &fops_eht160_mcs12_backoff);
++	debugfs_create_file("ofdma_dl_enable", 0600, dir, dev,
++			    &fops_ofdma_dl_enable);
+ 	debugfs_create_devm_seqfile(dev->mt76.dev, "twt_stats", dir,
+ 				    mt7996_twt_stats);
+ 	debugfs_create_file("rf_regval", 0600, dir, dev, &fops_rf_regval);
+diff --git a/mt7996/main.c b/mt7996/main.c
+index 4b418b5..70f24c9 100644
+--- a/mt7996/main.c
++++ b/mt7996/main.c
+@@ -793,6 +793,38 @@ mt7996_woe_policy_recheck(struct mt7996_dev *dev, struct mt7996_sta *msta)
+ 	rcu_read_unlock();
+ }
+ 
++static u16
++mt7996_t2lm_vif_attlm_disabled(struct mt7996_dev *dev,
++			       struct ieee80211_vif *vif)
++{
++	struct mt7996_vif *mvif;
++	u16 disabled;
++
++	if (!vif)
++		return 0;
++
++	mvif = (struct mt7996_vif *)vif->drv_priv;
++	spin_lock_bh(&dev->mt76.lock);
++	disabled = mvif->attlm_stop_links | mvif->attlm_hold_links;
++	spin_unlock_bh(&dev->mt76.lock);
++
++	return disabled;
++}
++
++static u16
++mt7996_t2lm_active_disabled_links(struct mt7996_dev *dev,
++				  struct ieee80211_vif *vif,
++				  struct ieee80211_sta *sta)
++{
++	struct mt7996_sta *msta = (struct mt7996_sta *)sta->drv_priv;
++
++	if (!sta->mlo)
++		return 0;
++
++	return READ_ONCE(msta->woe_t2lm_disabled_links) |
++	       (mt7996_t2lm_vif_attlm_disabled(dev, vif) & sta->valid_links);
++}
++
+ static void mt7996_vif_quiet_sta_iter(void *priv, struct ieee80211_sta *sta)
+ {
+ 	struct mt7996_sta *msta = (struct mt7996_sta *)sta->drv_priv;
+@@ -1223,12 +1255,24 @@ mt7996_woe_rekey_iter(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
+ 		return;
+ 
+ 	msta = (void *)sta->drv_priv;
++	if (sta->mlo) {
++		u16 t2lm_disabled = mt7996_t2lm_active_disabled_links(dev, vif, sta);
++
++		if (t2lm_disabled && !msta->deflink.woe_vport) {
++			msta->woe_mlo_pending = false;
++			WRITE_ONCE(msta->woe_t2lm_disabled_links, t2lm_disabled);
++			if (READ_ONCE(msta->woe_authorized))
++				msta->woe_t2lm_suspended = true;
++			return;
++		}
++	}
+ 	/* A new link event is a hint, not authorization. Only the live
+ 	 * uploaded PTK0 under the wiphy lock may request a new reservation.
+ 	 */
+ 	if (sta->mlo && READ_ONCE(msta->woe_authorized) &&
+ 	    READ_ONCE(msta->woe_recheck) && !msta->woe_mlo_pending &&
+ 	    !msta->deflink.woe_vport && !READ_ONCE(msta->deflink.woe_retry) &&
++	    !READ_ONCE(msta->woe_t2lm_disabled_links) &&
+ 	    !time_after(READ_ONCE(msta->woe_recheck_after), jiffies) &&
+ 	    msta->woe_setup_id == msta->deflink_id &&
+ 	    msta->woe_setup_wcid == msta->deflink.wcid.idx &&
+@@ -1244,6 +1288,7 @@ mt7996_woe_rekey_iter(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
+ 	if (sta->mlo && READ_ONCE(msta->woe_authorized) &&
+ 	    !msta->deflink.woe_vport && !msta->woe_mlo_pending &&
+ 	    !READ_ONCE(msta->deflink.woe_retry) &&
++	    !READ_ONCE(msta->woe_t2lm_disabled_links) &&
+ 	    msta->vif == mvif && msta->woe_link_gen != mvif->woe_link_gen &&
+ 	    mvif->woe_beacon_gen == mvif->woe_link_gen &&
+ 	    msta->woe_setup_id == msta->deflink_id &&
+@@ -1525,9 +1570,18 @@ static int mt7996_set_key(struct ieee80211_hw *hw, enum set_key_cmd cmd,
+ 	    !mlo_rekey->deflink.woe_vport && mlo_rekey->deflink.woe_ptk_ready &&
+ 	    mlo_rekey->deflink.woe_mld_secure &&
+ 	    mt7996_zte_woe_mlo_target(sta)) {
++		u16 t2lm_disabled = mt7996_t2lm_active_disabled_links(dev, vif, sta);
++
+ 		mlo_rekey->woe_mlo_rearms = 0;
+-		mlo_rekey->woe_mlo_pending = true;
+-		wiphy_work_queue(hw->wiphy, &dev->woe_rekey_work);
++		if (t2lm_disabled) {
++			mlo_rekey->woe_mlo_pending = false;
++			WRITE_ONCE(mlo_rekey->woe_t2lm_disabled_links,
++				   t2lm_disabled);
++			mlo_rekey->woe_t2lm_suspended = true;
++		} else {
++			mlo_rekey->woe_mlo_pending = true;
++			wiphy_work_queue(hw->wiphy, &dev->woe_rekey_work);
++		}
+ 	}
+ 	if (rekey && !err && !rekey->deflink.woe_vport) {
+ 		if (cmd == DISABLE_KEY) {
+@@ -3656,8 +3710,11 @@ mt7996_sta_state(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
+ 	if (new_state < old_state) {
+ 		WRITE_ONCE(msta->woe_authorized, false);
+ 		WRITE_ONCE(msta->woe_recheck, false);
+-		if (new_state < IEEE80211_STA_ASSOC)
++		if (new_state < IEEE80211_STA_ASSOC) {
+ 			msta->woe_setup_id = IEEE80211_LINK_UNSPECIFIED;
++			WRITE_ONCE(msta->woe_t2lm_disabled_links, 0);
++			msta->woe_t2lm_suspended = false;
++		}
+ 		if (msta->deflink.woe_vport)
+ 			mt7996_zte_woe_sta_update(dev, vif, sta, false);
+ 	}
+@@ -3721,8 +3778,16 @@ mt7996_sta_state(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
+ 	    msta->woe_setup_id != IEEE80211_LINK_UNSPECIFIED &&
+ 	    msta->deflink.woe_mld_secure && msta->deflink.woe_ptk_ready &&
+ 	    !msta->deflink.woe_vport && mt7996_zte_woe_mlo_target(sta)) {
+-		msta->woe_mlo_pending = true;
+-		wiphy_work_queue(hw->wiphy, &dev->woe_rekey_work);
++		u16 t2lm_disabled = mt7996_t2lm_active_disabled_links(dev, vif, sta);
++
++		if (t2lm_disabled) {
++			msta->woe_mlo_pending = false;
++			WRITE_ONCE(msta->woe_t2lm_disabled_links, t2lm_disabled);
++			msta->woe_t2lm_suspended = true;
++		} else {
++			msta->woe_mlo_pending = true;
++			wiphy_work_queue(hw->wiphy, &dev->woe_rekey_work);
++		}
+ 	}
+ 
+ 	if (!err && ev == MT76_STA_EVENT_AUTHORIZE &&
+@@ -5495,6 +5560,112 @@ mt7996_sta_ttlm_links_uniform(struct ieee80211_sta *sta,
+ 	       mt7996_ttlm_map_uniform(ttlm->uplink, sta->valid_links);
+ }
+ 
++static u16
++mt7996_t2lm_disabled_links(const struct ieee80211_sta *sta,
++			   const struct ieee80211_neg_ttlm *ttlm)
++{
++	u16 valid, active;
++
++	if (!sta || !sta->mlo || !ttlm || !ttlm->valid)
++		return 0;
++
++	valid = sta->valid_links;
++	active = ttlm->downlink[0] & ttlm->uplink[0] & valid;
++	return valid & ~active;
++}
++
++/* Uniform 802.11be T2LM WOE fastpath guard: withdraw WOE forwarding before an
++ * MLO link enters T2LM dormancy so WOE fastpath never blasts frames onto a
++ * disabled link, and re-arm via live PTK0 recheck once all links resume.
++ * Caller holds wiphy_lock and must NOT hold dev->mt76.mutex.
++ */
++void mt7996_t2lm_woe_sync_link(struct mt7996_dev *dev,
++			       struct ieee80211_vif *vif,
++			       struct ieee80211_sta *sta,
++			       u16 disabled_links, bool suspend)
++{
++	struct mt7996_sta *msta;
++
++	if (!sta || !sta->mlo)
++		return;
++
++	msta = (struct mt7996_sta *)sta->drv_priv;
++	disabled_links &= sta->valid_links;
++
++	if (suspend && disabled_links) {
++		bool had_vport = !!READ_ONCE(msta->deflink.woe_vport);
++		bool was_pending = msta->woe_mlo_pending ||
++				   READ_ONCE(msta->deflink.woe_retry) ||
++				   READ_ONCE(msta->woe_recheck);
++
++		WRITE_ONCE(msta->woe_t2lm_disabled_links, disabled_links);
++		WRITE_ONCE(msta->woe_recheck, false);
++		mt7996_cancel_mlo_retry(msta);
++		if (mt76_zte_woe_active(&dev->mt76) && had_vport)
++			mt7996_zte_woe_sta_update(dev, vif, sta, false);
++		if (!READ_ONCE(msta->deflink.woe_vport) &&
++		    (had_vport || was_pending || READ_ONCE(msta->woe_authorized)))
++			msta->woe_t2lm_suspended = true;
++		return;
++	}
++
++	WRITE_ONCE(msta->woe_t2lm_disabled_links, 0);
++	if (msta->woe_t2lm_suspended) {
++		msta->woe_t2lm_suspended = false;
++		if (mt76_zte_woe_active(&dev->mt76) &&
++		    READ_ONCE(msta->woe_authorized) &&
++		    !READ_ONCE(msta->deflink.woe_vport)) {
++			WRITE_ONCE(msta->woe_recheck, true);
++			WRITE_ONCE(msta->woe_recheck_after, jiffies);
++			wiphy_work_queue(mt76_hw(dev)->wiphy,
++					 &dev->woe_rekey_work);
++		}
++		return;
++	}
++
++	if (READ_ONCE(msta->deflink.woe_vport))
++		mt7996_woe_policy_recheck(dev, msta);
++}
++
++struct mt7996_t2lm_woe_vif_data {
++	struct mt7996_dev *dev;
++	struct ieee80211_vif *vif;
++	u16 attlm_disabled_links;
++};
++
++static void
++mt7996_t2lm_woe_sync_vif_iter(void *priv, struct ieee80211_sta *sta)
++{
++	struct mt7996_t2lm_woe_vif_data *data = priv;
++	struct mt7996_sta *msta = (struct mt7996_sta *)sta->drv_priv;
++	u16 disabled;
++
++	if (msta->vif != (struct mt7996_vif *)data->vif->drv_priv || !sta->mlo)
++		return;
++
++	disabled = data->attlm_disabled_links |
++		   mt7996_t2lm_disabled_links(sta, &msta->neg_ttlm);
++	mt7996_t2lm_woe_sync_link(data->dev, data->vif, sta, disabled,
++				  !!disabled);
++}
++
++void mt7996_t2lm_woe_sync_vif(struct mt7996_dev *dev,
++			      struct ieee80211_vif *vif,
++			      u16 attlm_disabled_links)
++{
++	struct mt7996_t2lm_woe_vif_data data = {
++		.dev = dev,
++		.vif = vif,
++		.attlm_disabled_links = attlm_disabled_links,
++	};
++
++	if (!mt76_zte_woe_active(&dev->mt76))
++		return;
++
++	ieee80211_iterate_stations_mtx(mt76_hw(dev),
++				       mt7996_t2lm_woe_sync_vif_iter, &data);
++}
++
+ static int
+ mt7996_set_sta_ttlm(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
+ 		    struct ieee80211_sta *sta,
+@@ -5502,11 +5673,19 @@ mt7996_set_sta_ttlm(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
+ {
+ 	struct mt7996_sta *msta = (struct mt7996_sta *)sta->drv_priv;
+ 	struct mt7996_dev *dev = mt7996_hw_dev(hw);
++	u16 attlm_disabled, disabled_links;
+ 	int ret, tid;
+ 
+ 	if (!mt7996_sta_ttlm_links_uniform(sta, ttlm))
+ 		return -EOPNOTSUPP;
+ 
++	attlm_disabled = mt7996_t2lm_vif_attlm_disabled(dev, vif) &
++			 sta->valid_links;
++	disabled_links = mt7996_t2lm_disabled_links(sta, ttlm) |
++			 attlm_disabled;
++	if (disabled_links)
++		mt7996_t2lm_woe_sync_link(dev, vif, sta, disabled_links, true);
++
+ 	mutex_lock(&dev->mt76.mutex);
+ 	ret = mt7996_mcu_peer_mld_ttlm_req(dev, vif, sta, ttlm);
+ 	if (ret)
+@@ -5523,6 +5702,25 @@ mt7996_set_sta_ttlm(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
+ out:
+ 	mutex_unlock(&dev->mt76.mutex);
+ 
++	attlm_disabled = mt7996_t2lm_vif_attlm_disabled(dev, vif) &
++			 sta->valid_links;
++	if (ret) {
++		u16 rollback_disabled =
++			mt7996_t2lm_disabled_links(sta, &msta->neg_ttlm) |
++			attlm_disabled;
++
++		if (disabled_links)
++			mt7996_t2lm_woe_sync_link(dev, vif, sta,
++						  rollback_disabled,
++						  !!rollback_disabled);
++	} else {
++		u16 eff_disabled = mt7996_t2lm_disabled_links(sta, ttlm) |
++				   attlm_disabled;
++
++		mt7996_t2lm_woe_sync_link(dev, vif, sta, eff_disabled,
++					  !!eff_disabled);
++	}
++
+ 	return ret;
+ }
+ 
+diff --git a/mt7996/mcu.c b/mt7996/mcu.c
+index 64c97d9..cec93c6 100644
+--- a/mt7996/mcu.c
++++ b/mt7996/mcu.c
+@@ -39,6 +39,10 @@ MODULE_PARM_DESC(zte_oem_sdo_ba, "MT7993: enable OEM/softmac UNI_CMD_SDO_AUTO_BA
+ static bool zte_oem_bar_retry;
+ module_param(zte_oem_bar_retry, bool, 0444);
+ MODULE_PARM_DESC(zte_oem_bar_retry, "MT7993: set OEM UNI_CMD_BAND_CONFIG_BAR_RETRY_LIMIT=1 (0x08 Tag 0x0f, opt-in)");
++
++static int eht160_mcs12_backoff_qdb;
++module_param(eht160_mcs12_backoff_qdb, int, 0444);
++MODULE_PARM_DESC(eht160_mcs12_backoff_qdb, "EHT160 MCS12/13 TX power backoff in quarter-dB (-8..8, 0=disabled)");
+ #include "mt7996.h"
+ #include "mcu.h"
+ #include "mac.h"
+@@ -2083,8 +2087,8 @@ void mt7996_mcu_mld_attlm_work(struct work_struct *work)
+ 	wiphy_lock(hw->wiphy);
+ 	for_each_active_interface(vif, hw) {
+ 		struct mt7996_vif *mvif = (struct mt7996_vif *)vif->drv_priv;
+-		u16 bcn_links, disc_links;
+-		bool resend, eht_pause;
++		u16 bcn_links, disc_links, attlm_disabled;
++		bool resend, eht_pause, attlm_sync;
+ 
+ 		if (vif->type != NL80211_IFTYPE_AP || !ieee80211_vif_is_mld(vif))
+ 			continue;
+@@ -2101,7 +2105,9 @@ void mt7996_mcu_mld_attlm_work(struct work_struct *work)
+ 		mvif->attlm_bcn_links = 0;
+ 		disc_links = mvif->attlm_disc_sync & vif->valid_links;
+ 		mvif->attlm_disc_sync = 0;
++		attlm_disabled = mvif->attlm_stop_links | mvif->attlm_hold_links;
+ 		spin_unlock_bh(&dev->mt76.lock);
++		attlm_sync = resend || eht_pause || !!bcn_links;
+ 
+ 		/* a STA_REC_EHT can take the state from before an event of
+ 		 * the firmware and reach the firmware after its pause change
+@@ -2120,6 +2126,9 @@ void mt7996_mcu_mld_attlm_work(struct work_struct *work)
+ 						       &data);
+ 		mt7996_mcu_mld_attlm_beacons(dev, vif, bcn_links, disc_links);
+ 		mutex_unlock(&dev->mt76.mutex);
++
++		if (attlm_sync)
++			mt7996_t2lm_woe_sync_vif(dev, vif, attlm_disabled);
+ 	}
+ 	wiphy_unlock(hw->wiphy);
+ }
+@@ -3560,9 +3569,10 @@ mt7996_mcu_sta_amsdu_tlv(struct mt7996_dev *dev, struct sk_buff *skb,
+ }
+ 
+ static void
+-mt7996_mcu_sta_muru_tlv(struct mt7996_dev *dev, struct sk_buff *skb,
+-			struct ieee80211_bss_conf *link_conf,
+-			struct ieee80211_link_sta *link_sta)
++mt7996_mcu_sta_muru_tlv_ext(struct mt7996_dev *dev, struct sk_buff *skb,
++			    struct ieee80211_bss_conf *link_conf,
++			    struct ieee80211_link_sta *link_sta,
++			    bool force_tlv)
+ {
+ 	struct ieee80211_he_cap_elem *elem = &link_sta->he_cap.he_cap_elem;
+ 	struct sta_rec_muru *muru;
+@@ -3582,7 +3592,7 @@ mt7996_mcu_sta_muru_tlv(struct mt7996_dev *dev, struct sk_buff *skb,
+ 		ofdma_dl_en = READ_ONCE(zte_oem_ofdma_dl);
+ 		if (!READ_ONCE(zte_oem_mu_mimo))
+ 			mimo_dl_en = false;
+-		if (!mimo_dl_en && !ofdma_dl_en)
++		if (!force_tlv && !mimo_dl_en && !ofdma_dl_en)
+ 			return;
+ 	}
+ 
+@@ -3626,6 +3636,87 @@ mt7996_mcu_sta_muru_tlv(struct mt7996_dev *dev, struct sk_buff *skb,
+ 		HE_MAC(CAP3_RX_CTRL_FRAME_TO_MULTIBSS, elem->mac_cap_info[3]);
+ }
+ 
++static void
++mt7996_mcu_sta_muru_tlv(struct mt7996_dev *dev, struct sk_buff *skb,
++			struct ieee80211_bss_conf *link_conf,
++			struct ieee80211_link_sta *link_sta)
++{
++	mt7996_mcu_sta_muru_tlv_ext(dev, skb, link_conf, link_sta, false);
++}
++
++static void
++mt7996_mcu_sta_ofdma_dl_iter(void *data, struct ieee80211_sta *sta)
++{
++	struct mt7996_dev *dev = data;
++	struct mt7996_sta *msta = (struct mt7996_sta *)sta->drv_priv;
++	struct ieee80211_vif *vif;
++	unsigned long links;
++	unsigned int link_id;
++
++	if (!msta->vif)
++		return;
++
++	vif = container_of((void *)msta->vif, struct ieee80211_vif, drv_priv);
++	if (vif->type != NL80211_IFTYPE_AP)
++		return;
++
++	links = sta->valid_links ?: BIT(msta->deflink_id);
++	for_each_set_bit(link_id, &links, IEEE80211_MLD_MAX_NUM_LINKS) {
++		struct ieee80211_bss_conf *link_conf;
++		struct ieee80211_link_sta *link_sta;
++		struct mt7996_sta_link *msta_link;
++		struct mt7996_vif_link *link;
++		struct sk_buff *skb;
++
++		link_conf = link_conf_dereference_protected(vif, link_id);
++		link_sta = link_sta_dereference_protected(sta, link_id);
++		msta_link = mt7996_sta_link_protected(dev, msta, link_id);
++		link = mt7996_vif_link(dev, vif, link_id);
++		if (!link_conf || !link_sta || !link_sta->he_cap.has_he ||
++		    !msta_link || !msta_link->connected || !link)
++			continue;
++
++		skb = __mt76_connac_mcu_alloc_sta_req(&dev->mt76, &link->mt76,
++						      &msta_link->wcid,
++						      MT7996_STA_UPDATE_MAX_SIZE);
++		if (IS_ERR(skb))
++			continue;
++
++		mt7996_mcu_sta_muru_tlv_ext(dev, skb, link_conf, link_sta,
++					    true);
++		mt76_mcu_skb_send_msg(&dev->mt76, skb,
++				      MCU_WMWA_UNI_CMD(STA_REC_UPDATE), true);
++	}
++}
++
++bool mt7996_mcu_ofdma_dl_enabled(void)
++{
++	return READ_ONCE(zte_oem_ofdma_dl);
++}
++
++int mt7996_mcu_set_ofdma_dl_enable(struct mt7996_dev *dev, bool enable)
++{
++	struct ieee80211_hw *hw = mt76_hw(dev);
++
++	wiphy_lock(hw->wiphy);
++	mutex_lock(&dev->mt76.mutex);
++	if (READ_ONCE(zte_oem_ofdma_dl) == enable)
++		goto out;
++
++	WRITE_ONCE(zte_oem_ofdma_dl, enable);
++	if (is_mt7990(&dev->mt76) && dev->recovery.hw_init_done &&
++	    !dev->recovery.hw_full_reset && !dev->recovery.restart)
++		ieee80211_iterate_stations_mtx(hw,
++					       mt7996_mcu_sta_ofdma_dl_iter,
++					       dev);
++
++out:
++	mutex_unlock(&dev->mt76.mutex);
++	wiphy_unlock(hw->wiphy);
++
++	return 0;
++}
++
+ /* mac80211 fills the beamforming fields of link_conf for an AP alone, so a
+  * station takes the capabilities that it advertises on the band
+  */
+@@ -11412,6 +11503,76 @@ int mt7996_mcu_set_tx_power_ctrl(struct mt7996_phy *phy, u8 power_ctrl_id, u8 da
+ 				 &req, sizeof(req), true);
+ }
+ 
++static int mt7996_clamp_eht160_backoff_qdb(int qdb)
++{
++	return clamp_t(int, qdb, MT7996_EHT160_MCS12_BACKOFF_MIN,
++		       MT7996_EHT160_MCS12_BACKOFF_MAX);
++}
++
++static void mt7996_apply_eht160_mcs12_backoff(struct mt76_power_limits *la,
++					      int backoff_qdb,
++					      int max_power_hdb)
++{
++	int qdb = mt7996_clamp_eht160_backoff_qdb(backoff_qdb);
++	int upper = clamp_t(int, max_power_hdb, 0, S8_MAX - 1);
++	int delta_hdb, mcs;
++
++	if (!qdb)
++		return;
++
++	/* Connac3 SKU rate limits use 0.5 dBm steps; positive backoff trims
++	 * EHT160 (EHT996x2, row 6) MCS12/13 power limits for EVM calibration,
++	 * while negative backoff never exceeds the regulatory/user power bound.
++	 */
++	delta_hdb = qdb > 0 ? (qdb + 1) / 2 : (qdb - 1) / 2;
++	for (mcs = 12; mcs <= 13; mcs++) {
++		s8 cur = la->eht[MT7996_SKU_EHT160_IDX][mcs];
++
++		if (cur >= S8_MAX - 1)
++			continue;
++		la->eht[MT7996_SKU_EHT160_IDX][mcs] =
++			clamp_t(int, (int)cur - delta_hdb, 0, upper);
++	}
++}
++
++int mt7996_mcu_get_eht160_mcs12_backoff_qdb(void)
++{
++	return mt7996_clamp_eht160_backoff_qdb(READ_ONCE(eht160_mcs12_backoff_qdb));
++}
++
++int mt7996_mcu_set_eht160_mcs12_backoff_qdb(struct mt7996_dev *dev, int qdb)
++{
++	int clamped = mt7996_clamp_eht160_backoff_qdb(qdb);
++	struct mt7996_phy *phy;
++	int ret = 0;
++
++	mutex_lock(&dev->mt76.mutex);
++	if (mt7996_clamp_eht160_backoff_qdb(READ_ONCE(eht160_mcs12_backoff_qdb)) ==
++	    clamped)
++		goto out;
++
++	WRITE_ONCE(eht160_mcs12_backoff_qdb, clamped);
++	if (!dev->recovery.hw_init_done || dev->recovery.hw_full_reset ||
++	    dev->recovery.restart)
++		goto out;
++
++	mt7996_for_each_phy(dev, phy) {
++		if (!test_bit(MT76_STATE_RUNNING, &phy->mt76->state) ||
++		    !phy->mt76->chandef.chan ||
++		    phy->mt76->chandef.chan->band == NL80211_BAND_2GHZ)
++			continue;
++
++		ret = mt7996_mcu_set_txpower_sku(phy);
++		if (ret)
++			break;
++	}
++
++out:
++	mutex_unlock(&dev->mt76.mutex);
++
++	return ret;
++}
++
+ int mt7996_mcu_set_txpower_sku(struct mt7996_phy *phy)
+ {
+ #define TX_POWER_LIMIT_TABLE_RATE	0
+@@ -11434,16 +11595,25 @@ int mt7996_mcu_set_txpower_sku(struct mt7996_phy *phy)
+ 	};
+ 	struct mt76_power_limits la = {};
+ 	struct sk_buff *skb;
+-	int i, tx_power;
++	int i, tx_power, power_bound;
+ 
+ 	tx_power = mphy->chandef.chan->max_power;
+ 	if (phy->txpower != INT_MIN)
+ 		tx_power = min(tx_power, phy->txpower);
+ 	tx_power = mt76_get_power_bound(mphy, tx_power);
++	power_bound = tx_power;
+ 	tx_power = mt76_get_rate_power_limits(mphy, mphy->chandef.chan,
+ 					      &la, tx_power);
+ 	mphy->txpower_cur = tx_power;
+ 
++	if (mphy->chandef.chan->band != NL80211_BAND_2GHZ) {
++		int backoff_qdb = READ_ONCE(eht160_mcs12_backoff_qdb);
++
++		if (backoff_qdb)
++			mt7996_apply_eht160_mcs12_backoff(&la, backoff_qdb,
++							  power_bound);
++	}
++
+ 	skb = mt76_mcu_msg_alloc(&dev->mt76, NULL,
+ 				 sizeof(req) + MT7996_SKU_PATH_NUM);
+ 	if (!skb)
+diff --git a/mt7996/mt7996.h b/mt7996/mt7996.h
+index ec66dc4..b6c1211 100644
+--- a/mt7996/mt7996.h
++++ b/mt7996/mt7996.h
+@@ -121,6 +121,9 @@
+ 
+ #define MT7996_SKU_RATE_NUM		417
+ #define MT7996_SKU_PATH_NUM		494
++#define MT7996_SKU_EHT160_IDX		6
++#define MT7996_EHT160_MCS12_BACKOFF_MIN	(-8)
++#define MT7996_EHT160_MCS12_BACKOFF_MAX	8
+ 
+ #define MT7996_MAX_TWT_AGRT		16
+ #define MT7996_MAX_STA_TWT_AGRT		8
+@@ -445,6 +448,8 @@ struct mt7996_sta {
+ 	u8 woe_setup_id;
+ 	u16 woe_setup_wcid;
+ 	u32 woe_link_gen;
++	u16 woe_t2lm_disabled_links;
++	bool woe_t2lm_suspended;
+ 	u16 tx_released_links;
+ 	u8 eml_bands;
+ 
+@@ -1253,6 +1258,17 @@ int mt7996_mcu_set_thermal_throttling(struct mt7996_phy *phy, u8 state);
+ int mt7996_mcu_set_thermal_protect(struct mt7996_phy *phy, bool enable);
+ int mt7996_mcu_set_txpower_sku(struct mt7996_phy *phy);
+ int mt7996_mcu_set_tx_power_ctrl(struct mt7996_phy *phy, u8 power_ctrl_id, u8 data);
++int mt7996_mcu_get_eht160_mcs12_backoff_qdb(void);
++int mt7996_mcu_set_eht160_mcs12_backoff_qdb(struct mt7996_dev *dev, int qdb);
++bool mt7996_mcu_ofdma_dl_enabled(void);
++int mt7996_mcu_set_ofdma_dl_enable(struct mt7996_dev *dev, bool enable);
++void mt7996_t2lm_woe_sync_link(struct mt7996_dev *dev,
++			       struct ieee80211_vif *vif,
++			       struct ieee80211_sta *sta,
++			       u16 disabled_links, bool suspend);
++void mt7996_t2lm_woe_sync_vif(struct mt7996_dev *dev,
++			      struct ieee80211_vif *vif,
++			      u16 attlm_disabled_links);
+ int mt7996_mcu_rdd_resume_tx(struct mt7996_phy *phy);
+ void mt7996_mcu_rdd_resume_work(struct work_struct *work);
+ int mt7996_mcu_rdd_cmd(struct mt7996_dev *dev, int cmd, u8 rdd_idx, u8 val);

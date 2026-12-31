@@ -133,7 +133,9 @@ define KernelPackage/mac80211
   $(call KernelPackage/mac80211/Default)
   TITLE:=Linux 802.11 Wireless Networking Stack
   # +kmod-crypto-cmac is a runtime only dependency of net/mac80211/aes_cmac.c
-  DEPENDS+= +kmod-cfg80211 +kmod-crypto-cmac +kmod-crypto-ccm +kmod-crypto-gcm +kmod-crypto-arc4 +hostapd-common
+  # Do NOT add +hostapd-common here: hostapd has PKG_BUILD_DEPENDS:=mac80211 (for nl80211.h),
+  # so adding +hostapd-common creates a circular make dependency; wpad/hostapd already pulls it in.
+  DEPENDS+= +kmod-cfg80211 +kmod-crypto-cmac +kmod-crypto-ccm +kmod-crypto-gcm +kmod-crypto-arc4
   FILES:= $(PKG_BUILD_DIR)/net/mac80211/mac80211.ko
   ABI_VERSION:=$(PKG_VERSION)-$(PKG_RELEASE)
   MENU:=1

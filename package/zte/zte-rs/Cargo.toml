@@ -49,3 +49,14 @@ codegen-units = 1
 panic = "abort"
 strip = "symbols"
 overflow-checks = false
+
+# Hot runtime crates tuned at opt-level = "s" for better Cortex-A53 branch/loop
+# scheduling while keeping the rest of the workspace compact at opt-level = "z".
+[profile.release.package.zte-sqm-engine]
+opt-level = "s"
+
+[profile.release.package.ferro-apid]
+opt-level = "s"
+
+[profile.release.package.zte-npu-ctl]
+opt-level = "s"

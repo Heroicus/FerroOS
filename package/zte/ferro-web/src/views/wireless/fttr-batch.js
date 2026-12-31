@@ -328,13 +328,12 @@ export function renderSubOntPoeCard(ctx, { onuId, oemData = null, onu = null, no
       : 15;
     const maxWIn = h('input', {
       type: 'number',
-      class: 'input',
+      class: 'input poe-maxw-input',
       min: 1,
       max: 90,
       step: 1,
       disabled: isReplay || onuId == null,
       value: String(maxWInit),
-      style: { width: '86px' },
       'aria-label': `LAN${portNum} 最大功率 (W)`,
     });
 

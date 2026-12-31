@@ -504,12 +504,22 @@ const NL80211_ATTR_SURVEY_INFO: u16 = 84;
 #[cfg(any(target_os = "linux", test))]
 const NL80211_ATTR_MLO_LINKS: u16 = 312;
 #[cfg(any(target_os = "linux", test))]
+const NL80211_ATTR_MLO_LINK_ID: u16 = 313;
+#[cfg(any(target_os = "linux", test))]
 const NL80211_ATTR_MLD_ADDR: u16 = 314;
 
 #[cfg(any(target_os = "linux", test))]
 const NL80211_STA_INFO_SIGNAL: u16 = 7;
 #[cfg(any(target_os = "linux", test))]
 const NL80211_STA_INFO_TX_BITRATE: u16 = 8;
+#[cfg(any(target_os = "linux", test))]
+const NL80211_STA_INFO_RX_PACKETS: u16 = 9;
+#[cfg(any(target_os = "linux", test))]
+const NL80211_STA_INFO_TX_PACKETS: u16 = 10;
+#[cfg(any(target_os = "linux", test))]
+const NL80211_STA_INFO_TX_RETRIES: u16 = 11;
+#[cfg(any(target_os = "linux", test))]
+const NL80211_STA_INFO_TX_FAILED: u16 = 12;
 #[cfg(any(target_os = "linux", test))]
 const NL80211_STA_INFO_SIGNAL_AVG: u16 = 13;
 #[cfg(any(target_os = "linux", test))]
@@ -559,6 +569,21 @@ enum NlDumpStep {
     Error(i32),
 }
 
+/// Per-link Wi-Fi 7 MLO telemetry populated from `NL80211_ATTR_MLO_LINKS` or `iw station dump`.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct WifiLinkTelemetry {
+    pub link_id: u8,
+    pub signal_dbm: Option<i32>,
+    pub ack_signal_dbm: Option<i32>,
+    pub avg_ack_signal_dbm: Option<i32>,
+    pub rx_rate_mbps: Option<f64>,
+    pub tx_rate_mbps: Option<f64>,
+    pub tx_packets: Option<u32>,
+    pub rx_packets: Option<u32>,
+    pub tx_retries: Option<u32>,
+    pub tx_failed: Option<u32>,
+}
+
 /// Kernel station telemetry enriched with associated BSS frequencies from hostapd.
 #[derive(Clone, Debug, Default)]
 pub struct WifiClientInfo {
@@ -568,14 +593,18 @@ pub struct WifiClientInfo {
     pub associated: bool,
     pub ifname: String,
     pub signal_dbm: Option<i32>,
+    pub ack_signal_dbm: Option<i32>,
     pub noise_dbm: Option<i32>,
     pub snr: Option<i32>,
     pub rx_rate_mbps: Option<f64>,
     pub tx_rate_mbps: Option<f64>,
+    pub tx_retries: Option<u32>,
+    pub tx_failed: Option<u32>,
     pub wifi_standard: String,
     pub mld_sta: bool,
     /// Association bands from BSS frequencies or an unambiguous single-band AP.
     pub bands: Vec<&'static str>,
+    pub links: Vec<WifiLinkTelemetry>,
     pub ap_conflict: bool,
 }
 
@@ -718,6 +747,20 @@ fn merge_wifi_client_info(
             existing.tx_rate_mbps = Some(r);
         }
     }
+    if let Some(ack) = incoming.ack_signal_dbm {
+        if existing.ack_signal_dbm.map_or(true, |cur| ack > cur) {
+            existing.ack_signal_dbm = Some(ack);
+        }
+    }
+    if let Some(r) = incoming.tx_retries {
+        existing.tx_retries = Some(existing.tx_retries.unwrap_or(0).max(r));
+    }
+    if let Some(f) = incoming.tx_failed {
+        existing.tx_failed = Some(existing.tx_failed.unwrap_or(0).max(f));
+    }
+    for inc_link in incoming.links {
+        merge_link_telemetry(&mut existing.links, inc_link);
+    }
 
     existing.mld_sta |= incoming.mld_sta;
     let inc_rank = wifi_std_rank(&incoming.wifi_standard);
@@ -735,8 +778,48 @@ fn merge_wifi_client_info(
     }
 }
 
+#[allow(dead_code)]
+fn merge_link_telemetry(links: &mut Vec<WifiLinkTelemetry>, inc: WifiLinkTelemetry) {
+    if let Some(cur) = links.iter_mut().find(|l| l.link_id == inc.link_id) {
+        if let Some(v) = inc.signal_dbm {
+            cur.signal_dbm = Some(v);
+        }
+        if let Some(v) = inc.ack_signal_dbm {
+            cur.ack_signal_dbm = Some(v);
+        }
+        if let Some(v) = inc.avg_ack_signal_dbm {
+            cur.avg_ack_signal_dbm = Some(v);
+        }
+        if let Some(v) = inc.rx_rate_mbps {
+            cur.rx_rate_mbps = Some(v);
+        }
+        if let Some(v) = inc.tx_rate_mbps {
+            cur.tx_rate_mbps = Some(v);
+        }
+        if let Some(v) = inc.tx_packets {
+            cur.tx_packets = Some(v);
+        }
+        if let Some(v) = inc.rx_packets {
+            cur.rx_packets = Some(v);
+        }
+        if let Some(v) = inc.tx_retries {
+            cur.tx_retries = Some(v);
+        }
+        if let Some(v) = inc.tx_failed {
+            cur.tx_failed = Some(v);
+        }
+    } else {
+        links.push(inc);
+        links.sort_by_key(|l| l.link_id);
+    }
+}
+
 #[cfg(any(target_os = "linux", test))]
-fn apply_sta_info_attrs(sta_info: &[u8], entry: &mut WifiClientInfo) {
+fn apply_sta_info_attrs(
+    sta_info: &[u8],
+    entry: &mut WifiClientInfo,
+    mut link_out: Option<&mut WifiLinkTelemetry>,
+) {
     let mut sig_last: Option<i32> = None;
     let mut sig_avg: Option<i32> = None;
     let mut ack_sig_last: Option<i32> = None;
@@ -768,9 +851,40 @@ fn apply_sta_info_attrs(sta_info: &[u8], entry: &mut WifiClientInfo) {
                     ack_sig_avg = Some(dbm);
                 }
             }
+            NL80211_STA_INFO_RX_PACKETS if val.len() >= 4 => {
+                let v = u32::from_ne_bytes([val[0], val[1], val[2], val[3]]);
+                if let Some(ref mut l) = link_out {
+                    l.rx_packets = Some(v);
+                }
+            }
+            NL80211_STA_INFO_TX_PACKETS if val.len() >= 4 => {
+                let v = u32::from_ne_bytes([val[0], val[1], val[2], val[3]]);
+                if let Some(ref mut l) = link_out {
+                    l.tx_packets = Some(v);
+                }
+            }
+            NL80211_STA_INFO_TX_RETRIES if val.len() >= 4 => {
+                let v = u32::from_ne_bytes([val[0], val[1], val[2], val[3]]);
+                if let Some(ref mut l) = link_out {
+                    l.tx_retries = Some(v);
+                } else {
+                    entry.tx_retries = Some(v);
+                }
+            }
+            NL80211_STA_INFO_TX_FAILED if val.len() >= 4 => {
+                let v = u32::from_ne_bytes([val[0], val[1], val[2], val[3]]);
+                if let Some(ref mut l) = link_out {
+                    l.tx_failed = Some(v);
+                } else {
+                    entry.tx_failed = Some(v);
+                }
+            }
             NL80211_STA_INFO_RX_BITRATE => {
                 let (rate, std) = parse_nl80211_rate_info(val);
                 if let Some(r) = rate {
+                    if let Some(ref mut l) = link_out {
+                        l.rx_rate_mbps = Some(r);
+                    }
                     if entry.rx_rate_mbps.map_or(true, |cur| r > cur) {
                         entry.rx_rate_mbps = Some(r);
                     }
@@ -784,6 +898,9 @@ fn apply_sta_info_attrs(sta_info: &[u8], entry: &mut WifiClientInfo) {
             NL80211_STA_INFO_TX_BITRATE => {
                 let (rate, std) = parse_nl80211_rate_info(val);
                 if let Some(r) = rate {
+                    if let Some(ref mut l) = link_out {
+                        l.tx_rate_mbps = Some(r);
+                    }
                     if entry.tx_rate_mbps.map_or(true, |cur| r > cur) {
                         entry.tx_rate_mbps = Some(r);
                     }
@@ -797,6 +914,11 @@ fn apply_sta_info_attrs(sta_info: &[u8], entry: &mut WifiClientInfo) {
             _ => {}
         }
     }
+    if let Some(ack) = ack_sig_avg.or(ack_sig_last) {
+        if entry.ack_signal_dbm.map_or(true, |cur| ack > cur) {
+            entry.ack_signal_dbm = Some(ack);
+        }
+    }
     // Wi-Fi 7 MLO stations on mac80211/mt7996e often report 0 dBm for top-level
     // RX SIGNAL/SIGNAL_AVG while providing live firmware ACK RSSI via
     // ACK_SIGNAL_AVG / ACK_SIGNAL. Prefer RX signal when valid, then fall back.
@@ -805,6 +927,185 @@ fn apply_sta_info_attrs(sta_info: &[u8], entry: &mut WifiClientInfo) {
             entry.signal_dbm = Some(sig);
         }
     }
+    if let Some(l) = link_out {
+        if let Some(s) = sig_avg.or(sig_last) {
+            l.signal_dbm = Some(s);
+        }
+        if let Some(a) = ack_sig_last {
+            l.ack_signal_dbm = Some(a);
+        }
+        if let Some(aa) = ack_sig_avg {
+            l.avg_ack_signal_dbm = Some(aa);
+        }
+    }
+}
+
+/// Parse text `iw dev <if> station dump` output (including Wi-Fi 7 MLO per-link blocks)
+/// into per-station, per-link telemetry records (`ack_signal`, `tx_retries`, `tx_failed`,
+/// `tx_packets`, `rx_packets`).
+#[allow(dead_code)]
+pub fn parse_iw_station_dump_links(text: &str) -> BTreeMap<String, Vec<WifiLinkTelemetry>> {
+    let mut out: BTreeMap<String, Vec<WifiLinkTelemetry>> = BTreeMap::new();
+    let mut cur_mac: Option<String> = None;
+    let mut cur_link: Option<WifiLinkTelemetry> = None;
+    let mut top_fallback: Option<WifiLinkTelemetry> = None;
+    let mut saw_explicit_link = false;
+
+    let flush_entry = |out: &mut BTreeMap<String, Vec<WifiLinkTelemetry>>,
+                       mac: &Option<String>,
+                       link: &mut Option<WifiLinkTelemetry>| {
+        if let (Some(m), Some(l)) = (mac, link.take()) {
+            let has_any = l.signal_dbm.is_some()
+                || l.ack_signal_dbm.is_some()
+                || l.avg_ack_signal_dbm.is_some()
+                || l.tx_packets.is_some()
+                || l.rx_packets.is_some()
+                || l.tx_retries.is_some()
+                || l.tx_failed.is_some();
+            if has_any {
+                merge_link_telemetry(out.entry(m.clone()).or_default(), l);
+            }
+        }
+    };
+
+    let finish_station = |out: &mut BTreeMap<String, Vec<WifiLinkTelemetry>>,
+                          mac: &Option<String>,
+                          cur_link: &mut Option<WifiLinkTelemetry>,
+                          top_fallback: &mut Option<WifiLinkTelemetry>,
+                          saw_explicit_link: &mut bool| {
+        if *saw_explicit_link {
+            flush_entry(out, mac, cur_link);
+            *top_fallback = None;
+        } else {
+            flush_entry(out, mac, top_fallback);
+            *cur_link = None;
+        }
+        *saw_explicit_link = false;
+    };
+
+    for raw in text.lines() {
+        let trimmed = raw.trim();
+        if let Some(rest) = trimmed.strip_prefix("Station ") {
+            finish_station(
+                &mut out,
+                &cur_mac,
+                &mut cur_link,
+                &mut top_fallback,
+                &mut saw_explicit_link,
+            );
+            if let Some(mac_tok) = rest.split_ascii_whitespace().next() {
+                cur_mac = Some(mac_tok.to_ascii_lowercase());
+                top_fallback = Some(WifiLinkTelemetry {
+                    link_id: 0,
+                    ..Default::default()
+                });
+                cur_link = None;
+                saw_explicit_link = false;
+            } else {
+                cur_mac = None;
+                cur_link = None;
+                top_fallback = None;
+                saw_explicit_link = false;
+            }
+            continue;
+        }
+        if cur_mac.is_none() {
+            continue;
+        }
+        if let Some(rest) = trimmed
+            .strip_prefix("MLD link ")
+            .or_else(|| trimmed.strip_prefix("link "))
+            .or_else(|| trimmed.strip_prefix("Link "))
+        {
+            if let Some(id_str) = rest.split(|c: char| !c.is_ascii_digit()).next() {
+                if let Ok(lid) = id_str.parse::<u8>() {
+                    if saw_explicit_link {
+                        flush_entry(&mut out, &cur_mac, &mut cur_link);
+                    } else {
+                        // Discard station-level aggregate lines once explicit MLO link
+                        // subsections begin so totals never leak into link_id 0 or
+                        // fabricate a phantom link_id 0.
+                        top_fallback = None;
+                        saw_explicit_link = true;
+                    }
+                    cur_link = Some(WifiLinkTelemetry {
+                        link_id: lid,
+                        ..Default::default()
+                    });
+                    continue;
+                }
+            }
+        }
+        let target_slot = if saw_explicit_link {
+            &mut cur_link
+        } else {
+            &mut top_fallback
+        };
+        let Some(ref mut link) = target_slot else {
+            continue;
+        };
+        let parse_i32_dbm = |val: &str| -> Option<i32> {
+            val.split_ascii_whitespace()
+                .next()?
+                .parse::<i32>()
+                .ok()
+                .filter(|v| (-127..0).contains(v))
+        };
+        let parse_u32_val = |val: &str| -> Option<u32> {
+            val.split_ascii_whitespace().next()?.parse::<u32>().ok()
+        };
+        // OpenWrt iw 6.17 emits `last ack signal:%d dBm` and `avg ack signal:\t%d dBm`;
+        // keep `ack signal:` / `ack signal avg:` aliases for older iw / synthetic fixtures.
+        if let Some(v) = trimmed
+            .strip_prefix("avg ack signal:")
+            .or_else(|| trimmed.strip_prefix("ack signal avg:"))
+        {
+            if let Some(dbm) = parse_i32_dbm(v) {
+                link.avg_ack_signal_dbm = Some(dbm);
+            }
+        } else if let Some(v) = trimmed
+            .strip_prefix("last ack signal:")
+            .or_else(|| trimmed.strip_prefix("ack signal:"))
+        {
+            if let Some(dbm) = parse_i32_dbm(v) {
+                link.ack_signal_dbm = Some(dbm);
+            }
+        } else if let Some(v) = trimmed.strip_prefix("signal avg:") {
+            if let Some(dbm) = parse_i32_dbm(v) {
+                link.signal_dbm = Some(dbm);
+            }
+        } else if let Some(v) = trimmed.strip_prefix("signal:") {
+            if link.signal_dbm.is_none() {
+                if let Some(dbm) = parse_i32_dbm(v) {
+                    link.signal_dbm = Some(dbm);
+                }
+            }
+        } else if let Some(v) = trimmed.strip_prefix("tx retries:") {
+            if let Some(n) = parse_u32_val(v) {
+                link.tx_retries = Some(n);
+            }
+        } else if let Some(v) = trimmed.strip_prefix("tx failed:") {
+            if let Some(n) = parse_u32_val(v) {
+                link.tx_failed = Some(n);
+            }
+        } else if let Some(v) = trimmed.strip_prefix("tx packets:") {
+            if let Some(n) = parse_u32_val(v) {
+                link.tx_packets = Some(n);
+            }
+        } else if let Some(v) = trimmed.strip_prefix("rx packets:") {
+            if let Some(n) = parse_u32_val(v) {
+                link.rx_packets = Some(n);
+            }
+        }
+    }
+    finish_station(
+        &mut out,
+        &cur_mac,
+        &mut cur_link,
+        &mut top_fallback,
+        &mut saw_explicit_link,
+    );
+    out
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -980,20 +1281,33 @@ fn parse_nl80211_stations(
         entry.ifname = ifname.to_string();
 
         if let Some(si) = sta_info_top {
-            apply_sta_info_attrs(si, entry);
+            apply_sta_info_attrs(si, entry, None);
         }
         let mut link_count = 0usize;
         if let Some(links) = mlo_links_raw {
-            for (_idx, link_payload) in NlAttrIter::new(links) {
+            for (idx, link_payload) in NlAttrIter::new(links) {
                 link_count += 1;
+                let mut link_id_opt: Option<u8> = None;
+                let mut link_si_opt: Option<&[u8]> = None;
                 for (lty, lval) in NlAttrIter::new(link_payload) {
-                    if lty == NL80211_ATTR_STA_INFO {
-                        apply_sta_info_attrs(lval, entry);
+                    if lty == NL80211_ATTR_MLO_LINK_ID && !lval.is_empty() {
+                        link_id_opt = Some(lval[0]);
+                    } else if lty == NL80211_ATTR_STA_INFO {
+                        link_si_opt = Some(lval);
                     }
                 }
+                let link_id = link_id_opt.unwrap_or_else(|| idx.saturating_sub(1) as u8);
+                let mut ltel = WifiLinkTelemetry {
+                    link_id,
+                    ..Default::default()
+                };
+                if let Some(lval) = link_si_opt {
+                    apply_sta_info_attrs(lval, entry, Some(&mut ltel));
+                }
+                merge_link_telemetry(&mut entry.links, ltel);
             }
         }
-        if mld_addr_opt.is_some() || link_count >= 2 {
+        if mld_addr_opt.is_some() || link_count >= 2 || entry.links.len() >= 2 {
             entry.mld_sta = true;
         }
         if entry.mld_sta {
@@ -1918,5 +2232,145 @@ mod tests {
         assert!(!is_pure_local_ap_brport("phy0.1-ap0.sta1"));
         assert!(!is_pure_local_ap_brport("phy0.1-sta0"));
         assert!(!is_pure_local_ap_brport("wlan1-wds0"));
+    }
+
+    #[test]
+    fn nl80211_and_iw_parsers_decode_per_link_mlo_ack_signal_retries_and_failed() {
+        // 1. nl80211 MLO station with distinct per-link ACK RSSI, tx_retries, tx_failed, packets
+        let mut sta = NlMsgBuilder::new(29, 0, 11);
+        sta.push_struct(&GenlMsgHdr {
+            cmd: NL80211_CMD_NEW_STATION,
+            version: 1,
+            reserved: 0,
+        });
+        sta.put_attr(NL80211_ATTR_MAC, &[0x32, 0x5a, 0x17, 0x4a, 0xa1, 0x6a]);
+        sta.put_attr(NL80211_ATTR_MLD_ADDR, &[0x32, 0x5a, 0x17, 0x4a, 0xa1, 0x6a]);
+        let top = sta.begin_nested(NL80211_ATTR_STA_INFO);
+        sta.put_attr_u32(NL80211_STA_INFO_TX_RETRIES, 45);
+        sta.put_attr_u32(NL80211_STA_INFO_TX_FAILED, 7);
+        sta.end_nested(top);
+
+        let links = sta.begin_nested(NL80211_ATTR_MLO_LINKS);
+        let l0 = sta.begin_nested(1);
+        sta.put_attr(NL80211_ATTR_MLO_LINK_ID, &[0]);
+        let l0_si = sta.begin_nested(NL80211_ATTR_STA_INFO);
+        sta.put_attr(NL80211_STA_INFO_ACK_SIGNAL, &[(-62i8) as u8]);
+        sta.put_attr(NL80211_STA_INFO_ACK_SIGNAL_AVG, &[(-63i8) as u8]);
+        sta.put_attr_u32(NL80211_STA_INFO_TX_PACKETS, 1000);
+        sta.put_attr_u32(NL80211_STA_INFO_RX_PACKETS, 800);
+        sta.put_attr_u32(NL80211_STA_INFO_TX_RETRIES, 30);
+        sta.put_attr_u32(NL80211_STA_INFO_TX_FAILED, 5);
+        sta.end_nested(l0_si);
+        sta.end_nested(l0);
+
+        let l1 = sta.begin_nested(2);
+        sta.put_attr(NL80211_ATTR_MLO_LINK_ID, &[1]);
+        let l1_si = sta.begin_nested(NL80211_ATTR_STA_INFO);
+        sta.put_attr(NL80211_STA_INFO_ACK_SIGNAL, &[(-47i8) as u8]);
+        sta.put_attr(NL80211_STA_INFO_ACK_SIGNAL_AVG, &[(-48i8) as u8]);
+        sta.put_attr_u32(NL80211_STA_INFO_TX_PACKETS, 9000);
+        sta.put_attr_u32(NL80211_STA_INFO_RX_PACKETS, 8500);
+        sta.put_attr_u32(NL80211_STA_INFO_TX_RETRIES, 15);
+        sta.put_attr_u32(NL80211_STA_INFO_TX_FAILED, 2);
+        sta.end_nested(l1_si);
+        sta.end_nested(l1);
+        sta.end_nested(links);
+
+        let mut map = BTreeMap::new();
+        parse_nl80211_stations(&sta.finish(), 11, "zte-mld0", Some(-94), &mut map);
+        let info = map.get("32:5a:17:4a:a1:6a").expect("parsed MLO STA");
+        assert!(info.mld_sta);
+        assert_eq!(info.signal_dbm, Some(-48));
+        assert_eq!(info.ack_signal_dbm, Some(-48));
+        assert_eq!(info.tx_retries, Some(45));
+        assert_eq!(info.tx_failed, Some(7));
+        assert_eq!(info.links.len(), 2);
+        assert_eq!(info.links[0].link_id, 0);
+        assert_eq!(info.links[0].ack_signal_dbm, Some(-62));
+        assert_eq!(info.links[0].avg_ack_signal_dbm, Some(-63));
+        assert_eq!(info.links[0].tx_retries, Some(30));
+        assert_eq!(info.links[0].tx_failed, Some(5));
+        assert_eq!(info.links[0].tx_packets, Some(1000));
+        assert_eq!(info.links[0].rx_packets, Some(800));
+        assert_eq!(info.links[1].link_id, 1);
+        assert_eq!(info.links[1].ack_signal_dbm, Some(-47));
+        assert_eq!(info.links[1].avg_ack_signal_dbm, Some(-48));
+        assert_eq!(info.links[1].tx_retries, Some(15));
+        assert_eq!(info.links[1].tx_failed, Some(2));
+
+        // 2. Authentic OpenWrt `iw 6.17` `station dump` per-link output parser:
+        //    - `Link N:` subsection headers
+        //    - `last ack signal:-62 dBm` (no space after colon) & `avg ack signal:\t-63 dBm`
+        //    - Idle Link 0 omits tx/rx packets -> station totals MUST NOT leak into Link 0
+        //    - Link-1-only MLO station -> MUST NOT fabricate phantom Link 0
+        //    - Legacy non-MLO station -> still emits Link 0 fallback
+        let iw_dump = "\
+Station 32:5a:17:4a:a1:6a (on zte-mld0)
+\tsignal:\t-50 dBm
+\ttx packets:\t10000
+\trx packets:\t9300
+\ttx retries:\t45
+\ttx failed:\t7
+\tLink 0:
+\t\tlast ack signal:-62 dBm
+\t\tavg ack signal:\t-63 dBm
+\t\ttx retries:\t30
+\t\ttx failed:\t5
+\tLink 1:
+\t\tlast ack signal:-47 dBm
+\t\tavg ack signal:\t-48 dBm
+\t\ttx packets:\t9000
+\t\trx packets:\t8500
+\t\ttx retries:\t15
+\t\ttx failed:\t2
+Station aa:bb:cc:dd:ee:01 (on zte-mld0)
+\tsignal:\t-52 dBm
+\ttx packets:\t500
+\tLink 1:
+\t\tlast ack signal:-51 dBm
+\t\tavg ack signal:\t-52 dBm
+\t\ttx packets:\t500
+Station aa:bb:cc:dd:ee:02 (on phy0-ap0)
+\tsignal:\t-58 dBm
+\tlast ack signal:-59 dBm
+\tavg ack signal:\t-60 dBm
+\ttx packets:\t120
+\ttx retries:\t3
+";
+        let parsed = parse_iw_station_dump_links(iw_dump);
+        let plinks = parsed.get("32:5a:17:4a:a1:6a").expect("parsed iw links");
+        assert_eq!(plinks.len(), 2);
+        assert_eq!(plinks[0].link_id, 0);
+        assert_eq!(plinks[0].signal_dbm, None);
+        assert_eq!(plinks[0].tx_packets, None);
+        assert_eq!(plinks[0].rx_packets, None);
+        assert_eq!(plinks[0].ack_signal_dbm, Some(-62));
+        assert_eq!(plinks[0].avg_ack_signal_dbm, Some(-63));
+        assert_eq!(plinks[0].tx_retries, Some(30));
+        assert_eq!(plinks[0].tx_failed, Some(5));
+        assert_eq!(plinks[1].link_id, 1);
+        assert_eq!(plinks[1].ack_signal_dbm, Some(-47));
+        assert_eq!(plinks[1].avg_ack_signal_dbm, Some(-48));
+        assert_eq!(plinks[1].tx_packets, Some(9000));
+        assert_eq!(plinks[1].rx_packets, Some(8500));
+        assert_eq!(plinks[1].tx_retries, Some(15));
+        assert_eq!(plinks[1].tx_failed, Some(2));
+
+        // Link-1-only MLO station has ONLY link_id == 1 (no phantom link_id 0)
+        let l1_only = parsed.get("aa:bb:cc:dd:ee:01").expect("link1-only MLO");
+        assert_eq!(l1_only.len(), 1);
+        assert_eq!(l1_only[0].link_id, 1);
+        assert_eq!(l1_only[0].ack_signal_dbm, Some(-51));
+        assert_eq!(l1_only[0].avg_ack_signal_dbm, Some(-52));
+
+        // Legacy non-MLO station preserves single fallback entry as link_id 0
+        let legacy = parsed.get("aa:bb:cc:dd:ee:02").expect("legacy non-MLO");
+        assert_eq!(legacy.len(), 1);
+        assert_eq!(legacy[0].link_id, 0);
+        assert_eq!(legacy[0].signal_dbm, Some(-58));
+        assert_eq!(legacy[0].ack_signal_dbm, Some(-59));
+        assert_eq!(legacy[0].avg_ack_signal_dbm, Some(-60));
+        assert_eq!(legacy[0].tx_packets, Some(120));
+        assert_eq!(legacy[0].tx_retries, Some(3));
     }
 }

@@ -35,7 +35,29 @@ const FIRST_SCREEN_REL_PATHS = new Set([
   'lib/sse.js',
   'lib/router.js',
   'shell/app-shell.js',
+  'shell/auth-prompts.js',
+  'shell/banners.js',
+  'shell/cmdk.js',
+  'shell/route-topics.js',
+  'shell/sidebar.js',
+  'shell/topbar.js',
+  'shell/tx-banner.js',
   'views/overview/index.js',
+  'views/overview/apps-card.js',
+  'views/overview/brands.js',
+  'views/overview/clients-card.js',
+  'views/overview/gateway.js',
+  'views/overview/hardware.js',
+  'views/overview/helpers.js',
+  'views/overview/link.js',
+  'views/overview/port-detail.js',
+  'views/overview/ports-card.js',
+  'views/overview/ports.js',
+  'views/overview/qr.js',
+  'views/overview/subpages.js',
+  'views/overview/topology.js',
+  'views/overview/traffic-card.js',
+  'views/overview/wifi-deck.js',
 ]);
 
 function parseOutDir(argv) {
@@ -44,6 +66,183 @@ function parseOutDir(argv) {
     return path.resolve(argv[idx + 1]);
   }
   return path.join(WEB_ROOT, 'dist');
+}
+
+function isPathInside(rootDir, targetPath) {
+  const rel = path.relative(rootDir, targetPath);
+  return rel !== '' && !rel.startsWith('..') && !path.isAbsolute(rel);
+}
+
+function rebaseCssUrls(css, fromFile, entryDir) {
+  const fromDir = path.dirname(fromFile);
+  if (fromDir === entryDir) return css;
+  return css.replace(/url\(\s*(["']?)([^)"']+)\1\s*\)/gi, (full, q, raw) => {
+    const u = raw.trim();
+    if (!u || /^(?:[a-z][a-z0-9+.-]*:|\/\/|\/|#)/i.test(u)) return full;
+    const rebased = path.relative(entryDir, path.resolve(fromDir, u)).split(path.sep).join('/');
+    return `url(${q}${rebased}${q})`;
+  });
+}
+
+// Recursively inline local CSS `@import './...';` / `@import "...";` statements in exact
+// cascade order while guarding against cycles, external URLs, and path traversal.
+function bundleCss(entryPath, stylesRoot = path.dirname(entryPath)) {
+  const resolvedRoot = fs.realpathSync(path.resolve(stylesRoot));
+  const resolvedEntry = fs.realpathSync(path.resolve(entryPath));
+  const entryDir = path.dirname(resolvedEntry);
+  if (resolvedEntry !== resolvedRoot && !isPathInside(resolvedRoot, resolvedEntry)) {
+    throw new Error(`CSS entry escapes styles root: ${entryPath}`);
+  }
+
+  const resolveFile = (filePath, ancestors) => {
+    const css = rebaseCssUrls(fs.readFileSync(filePath, 'utf8'), filePath, entryDir);
+    let out = '';
+    let i = 0;
+    const n = css.length;
+    let quote = '';
+    let braceDepth = 0;
+
+    while (i < n) {
+      const ch = css[i];
+      const next = css[i + 1];
+
+      if (quote) {
+        out += ch;
+        if (ch === '\\' && i + 1 < n) {
+          out += next;
+          i += 2;
+          continue;
+        }
+        if (ch === quote) quote = '';
+        i += 1;
+        continue;
+      }
+
+      if (ch === '/' && next === '*') {
+        const start = i;
+        i += 2;
+        while (i < n && !(css[i] === '*' && css[i + 1] === '/')) i += 1;
+        i = i < n ? i + 2 : n;
+        out += css.slice(start, i);
+        continue;
+      }
+
+      if (ch === '"' || ch === "'") {
+        quote = ch;
+        out += ch;
+        i += 1;
+        continue;
+      }
+
+      if (ch === '{') {
+        braceDepth += 1;
+        out += ch;
+        i += 1;
+        continue;
+      }
+      if (ch === '}') {
+        braceDepth = Math.max(0, braceDepth - 1);
+        out += ch;
+        i += 1;
+        continue;
+      }
+
+      if (
+        braceDepth === 0 &&
+        ch === '@' &&
+        css.slice(i, i + 7).toLowerCase() === '@import' &&
+        (i + 7 >= n || /[\s"'(\/]/.test(css[i + 7]))
+      ) {
+        // Scan until terminating semicolon (ignoring strings, comments, parens)
+        let j = i + 7;
+        let inQ = '';
+        let pDepth = 0;
+        while (j < n) {
+          const c = css[j];
+          const nx = css[j + 1];
+          if (inQ) {
+            if (c === '\\' && j + 1 < n) {
+              j += 2;
+              continue;
+            }
+            if (c === inQ) inQ = '';
+            j += 1;
+            continue;
+          }
+          if (c === '/' && nx === '*') {
+            j += 2;
+            while (j < n && !(css[j] === '*' && css[j + 1] === '/')) j += 1;
+            j = j < n ? j + 2 : n;
+            continue;
+          }
+          if (c === '"' || c === "'") {
+            inQ = c;
+            j += 1;
+            continue;
+          }
+          if (c === '(') pDepth += 1;
+          else if (c === ')') pDepth = Math.max(0, pDepth - 1);
+          else if (c === ';' && pDepth === 0) break;
+          j += 1;
+        }
+        if (j >= n || css[j] !== ';') {
+          throw new Error(`Unterminated @import statement in ${path.relative(resolvedRoot, filePath)}`);
+        }
+
+        const stmtBody = css.slice(i + 7, j).replace(/\/\*[\s\S]*?\*\//g, ' ').trim();
+        const m =
+          stmtBody.match(/^(?:url\(\s*)?(["'])([^"']+)\1\s*\)?(.*)$/s) ||
+          stmtBody.match(/^url\(\s*([^)\s"']+)\s*\)(.*)$/s);
+        if (!m) {
+          throw new Error(`Unsupported @import syntax in ${path.relative(resolvedRoot, filePath)}: @import ${stmtBody};`);
+        }
+
+        const spec = m.length === 4 ? m[2].trim() : m[1].trim();
+        const trailingMedia = (m.length === 4 ? m[3] : m[2]).trim();
+
+        if (/^(?:[a-z][a-z0-9+.-]*:|\/\/)/i.test(spec) || path.isAbsolute(spec)) {
+          throw new Error(`Forbidden non-local CSS @import "${spec}" in ${path.relative(resolvedRoot, filePath)}`);
+        }
+
+        const candidate = path.resolve(path.dirname(filePath), spec);
+        if (candidate !== resolvedRoot && !isPathInside(resolvedRoot, candidate)) {
+          throw new Error(`CSS @import path traversal blocked: "${spec}" in ${path.relative(resolvedRoot, filePath)}`);
+        }
+        if (path.extname(candidate).toLowerCase() !== '.css') {
+          throw new Error(`CSS @import target must be a .css file: "${spec}"`);
+        }
+        if (!fs.existsSync(candidate) || !fs.statSync(candidate).isFile()) {
+          throw new Error(`Missing CSS @import target "${spec}" referenced by ${path.relative(resolvedRoot, filePath)}`);
+        }
+
+        const realTarget = fs.realpathSync(candidate);
+        if (!isPathInside(resolvedRoot, realTarget) && realTarget !== resolvedRoot) {
+          throw new Error(`CSS @import symlink traversal blocked: "${spec}"`);
+        }
+        if (ancestors.has(realTarget)) {
+          throw new Error(`Circular CSS @import detected: ${path.relative(resolvedRoot, realTarget)}`);
+        }
+
+        const nextAncestors = new Set(ancestors);
+        nextAncestors.add(realTarget);
+        const inlined = resolveFile(realTarget, nextAncestors);
+        if (trailingMedia) {
+          out += `\n@media ${trailingMedia} {\n${inlined}\n}\n`;
+        } else {
+          out += `\n${inlined}\n`;
+        }
+        i = j + 1;
+        continue;
+      }
+
+      out += ch;
+      i += 1;
+    }
+
+    return out;
+  };
+
+  return resolveFile(resolvedEntry, new Set([resolvedEntry]));
 }
 
 // Conservative string/template-safe CSS minifier
@@ -789,18 +988,27 @@ function build(outDir) {
   ];
 
   // Pass 1: minify/collect all outputs in deterministic order
+  const stylesRoot = path.join(SRC_DIR, 'styles');
   const staged = [];
   const emittedPaths = new Set();
   for (const item of inputs) {
     if (!fs.existsSync(item.full)) continue;
     const ext = path.extname(item.rel).toLowerCase();
+    // Modular sub-CSS files under src/styles/ are inlined into styles/app.css —
+    // dist/styles/ must emit ONLY app.css (+ app.css.gz) for zero extra HTTP requests.
+    if (ext === '.css' && item.rel.startsWith('styles/') && item.rel !== 'styles/app.css') {
+      continue;
+    }
     const rawBuf = fs.readFileSync(item.full);
     let outBuf = rawBuf;
 
     if (ext === '.js' || ext === '.mjs') {
       outBuf = Buffer.from(minifyJs(rawBuf.toString('utf8')), 'utf8');
     } else if (ext === '.css') {
-      outBuf = Buffer.from(minifyCss(rawBuf.toString('utf8')), 'utf8');
+      const cssSource = item.rel === 'styles/app.css'
+        ? bundleCss(item.full, stylesRoot)
+        : rawBuf.toString('utf8');
+      outBuf = Buffer.from(minifyCss(cssSource), 'utf8');
     } else if (ext === '.html') {
       outBuf = Buffer.from(minifyHtml(rawBuf.toString('utf8')), 'utf8');
     }
@@ -918,6 +1126,7 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
 
 export {
   build,
+  bundleCss,
   minifyCss,
   minifyJs,
   minifyHtml,

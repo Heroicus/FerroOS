@@ -1,0 +1,295 @@
+From: FerroOS Kernel Team <dev@ferroos.local>
+Subject: [PATCH] net: zx279133: flow-churn CPS soft-park, mice gate, and commit barrier opt
+
+Harden the ZX279133 flowtable admission and NPU hardware commit path against
+high-CPS short-flow churn storms without sacrificing latency-sensitive QoS:
+
+1. Mice-flow admission gate (net/netfilter/nft_flow_offload.c):
+   Raise default admit_pkts from 0 to 6 (keeping module_param runtime
+   tunability) while preserving Patch 318's 3-packet fast-track for
+   SQM-marked priority flows (nf_flow_sqm_mark_is_fast(ct->mark)).
+2. Lockless CPS-rate hysteresis soft-park (net/netfilter/nft_flow_offload.c):
+   Track new offload-eligible flows per second in a lockless 1-second
+   rolling jiffies window (using ct->ft_admit_pkts bit 7 so each flow
+   increments the CPS window at most once).  Latch soft_park_active when
+   rate >= soft_park_enter_cps (default 12000; 0 disables) and release when
+   a completed 1-second window drops to <= soft_park_exit_cps (default 6000,
+   clamped <= enter).  While parked, newly arriving non-SQM flows skip
+   flowtable offload allocation/workqueue submission (incrementing RO
+   soft_park_skips), while already-offloaded flows and SQM fast-track flows
+   continue unhindered.
+3. Commit efficiency (zx279133-offload.c & zx279133-offload-api.c):
+   - Add lockless empty-bucket precheck zx279133_flows_bucket_empty() before
+     acquiring offload->lock on parse-failure and secondary FLOW_CLS_DESTROY
+     callbacks.
+   - Eliminate redundant ARM64 DSB ST barriers inside zx279133_zcam_access()
+     data staging writes (before the writel() command doorbell) and
+     back-to-back wmb()+writeb() pairs in zte_nppt_ddr_write() and
+     zte_nppt_ddr_relocate(), preserving exact hardware barrier ordering.
+
+Signed-off-by: FerroOS Kernel Team <dev@ferroos.local>
+---
+--- a/net/netfilter/nft_flow_offload.c
++++ b/net/netfilter/nft_flow_offload.c
+@@ -26,10 +26,141 @@
+ 	      offsetof(struct nf_conn, master) + 16);
+ #endif
+ 
+-static u8 admit_pkts __read_mostly = 0;
++#define NFT_FLOW_ADMIT_COUNTED		0x80U
++#define NFT_FLOW_ADMIT_PKTS_MASK	0x7fU
++
++static u8 admit_pkts __read_mostly = 6;
+ module_param(admit_pkts, byte, 0644);
+ MODULE_PARM_DESC(admit_pkts, "Minimum post-handshake packets before flowtable offload (0 disables)");
+ 
++static unsigned int soft_park_enter_cps __read_mostly = 12000;
++module_param(soft_park_enter_cps, uint, 0644);
++MODULE_PARM_DESC(soft_park_enter_cps,
++		 "New offload candidates/sec threshold to enter soft-park (0 disables)");
++
++static unsigned int soft_park_exit_cps __read_mostly = 6000;
++module_param(soft_park_exit_cps, uint, 0644);
++MODULE_PARM_DESC(soft_park_exit_cps,
++		 "Completed 1s window candidates/sec threshold to exit soft-park");
++
++static bool soft_park_active;
++module_param(soft_park_active, bool, 0444);
++MODULE_PARM_DESC(soft_park_active, "Flow-churn soft-park active state (read-only)");
++
++struct nft_flow_soft_park {
++	unsigned long	win_start;
++	atomic_t	win_cnt;
++	atomic64_t	skips;
++};
++
++static struct nft_flow_soft_park nft_flow_soft_park = {
++	.win_start	= INITIAL_JIFFIES,
++	.win_cnt	= ATOMIC_INIT(0),
++	.skips		= ATOMIC64_INIT(0),
++};
++
++static int soft_park_skips_get(char *buf, const struct kernel_param *kp)
++{
++	return sysfs_emit(buf, "%llu\n",
++			  (unsigned long long)atomic64_read(&nft_flow_soft_park.skips));
++}
++
++static const struct kernel_param_ops soft_park_skips_ops = {
++	.get = soft_park_skips_get,
++};
++module_param_cb(soft_park_skips, &soft_park_skips_ops, NULL, 0444);
++MODULE_PARM_DESC(soft_park_skips, "Offload attempts skipped while soft-park is active");
++
++static bool nft_flow_admit_gate(struct nf_conn *ct, u8 admit_min,
++				bool *count_new, bool *sqm_fast_out)
++{
++	u8 raw = READ_ONCE(ct->ft_admit_pkts);
++	u8 pkts = raw & NFT_FLOW_ADMIT_PKTS_MASK;
++	u8 min_pkts = min_t(u8, admit_min, NFT_FLOW_ADMIT_PKTS_MASK);
++	bool counted = !!(raw & NFT_FLOW_ADMIT_COUNTED);
++	bool sqm_fast = false;
++
++#ifdef CONFIG_NF_CONNTRACK_MARK
++	sqm_fast = nf_flow_sqm_mark_is_fast(READ_ONCE(ct->mark));
++#endif
++	if (pkts < min_pkts) {
++		pkts++;
++		WRITE_ONCE(ct->ft_admit_pkts,
++			   (raw & NFT_FLOW_ADMIT_COUNTED) | pkts);
++	}
++
++	if (pkts < min_pkts) {
++		if (pkts >= 3 && sqm_fast)
++			WRITE_ONCE(ct->ft_admit_pkts,
++				   (raw & NFT_FLOW_ADMIT_COUNTED) | min_pkts);
++		else
++			return false;
++	}
++
++	if (!counted)
++		WRITE_ONCE(ct->ft_admit_pkts,
++			   NFT_FLOW_ADMIT_COUNTED | min_pkts);
++
++	*count_new = !counted;
++	*sqm_fast_out = sqm_fast;
++	return true;
++}
++
++static bool nft_flow_soft_park_eval(struct nft_flow_soft_park *sp,
++				    bool *active, unsigned long now,
++				    bool count_new, bool sqm_fast,
++				    unsigned int enter_cps,
++				    unsigned int exit_cps)
++{
++	unsigned long win;
++	bool parked;
++
++	if (!enter_cps) {
++		if (unlikely(READ_ONCE(*active)))
++			WRITE_ONCE(*active, false);
++		return false;
++	}
++	if (exit_cps > enter_cps)
++		exit_cps = enter_cps;
++
++	win = READ_ONCE(sp->win_start);
++	if (unlikely(time_after_eq(now, win + HZ))) {
++		if (cmpxchg(&sp->win_start, win, now) == win) {
++			unsigned int prev_cnt =
++				(unsigned int)atomic_xchg(&sp->win_cnt, 0);
++			unsigned int prev_cps;
++
++			if (time_after_eq(now, win + 2UL * HZ)) {
++				prev_cps = 0U;
++			} else {
++				u32 elapsed = (u32)(now - win);
++
++				prev_cps = (u32)div_u64((u64)prev_cnt * HZ,
++							elapsed ?: 1U);
++			}
++			if (READ_ONCE(*active) && prev_cps <= exit_cps)
++				WRITE_ONCE(*active, false);
++		}
++	}
++
++	parked = READ_ONCE(*active);
++	if (count_new) {
++		unsigned int cnt = (unsigned int)atomic_inc_return(&sp->win_cnt);
++
++		if (unlikely(!parked && cnt >= enter_cps)) {
++			WRITE_ONCE(*active, true);
++			parked = true;
++		}
++	}
++
++	if (unlikely(parked && !sqm_fast)) {
++		atomic64_inc(&sp->skips);
++		return true;
++	}
++
++	return false;
++}
++
+ struct nft_flow_offload {
+ 	struct nft_flowtable	*flowtable;
+ };
+@@ -82,7 +213,7 @@
+ 	struct flow_offload *flow;
+ 	enum ip_conntrack_dir dir;
+ 	struct nf_conn *ct;
+-	u8 l4proto, admit_min, pkts;
++	u8 l4proto, admit_min;
+ 	int ret;
+ 
+ 	if (nft_flow_offload_skip(pkt))
+@@ -149,21 +280,17 @@
+ 		goto out;
+ 
+ 	admit_min = READ_ONCE(admit_pkts);
+-	pkts = READ_ONCE(ct->ft_admit_pkts);
+-	if (pkts < admit_min) {
+-		pkts++;
+-		WRITE_ONCE(ct->ft_admit_pkts, pkts);
+-	}
++	{
++		bool count_new, sqm_fast;
+ 
+-	if (pkts < admit_min) {
+-#ifdef CONFIG_NF_CONNTRACK_MARK
+-		if (pkts >= 3 && nf_flow_sqm_mark_is_fast(READ_ONCE(ct->mark)))
+-			WRITE_ONCE(ct->ft_admit_pkts, admit_min);
+-		else
++		if (!nft_flow_admit_gate(ct, admit_min, &count_new, &sqm_fast))
+ 			goto out;
+-#else
+-		goto out;
+-#endif
++		if (nft_flow_soft_park_eval(&nft_flow_soft_park,
++					    &soft_park_active, jiffies,
++					    count_new, sqm_fast,
++					    READ_ONCE(soft_park_enter_cps),
++					    READ_ONCE(soft_park_exit_cps)))
++			goto out;
+ 	}
+ 
+ 	if (test_and_set_bit(IPS_OFFLOAD_BIT, &ct->status))
+--- a/drivers/net/ethernet/zte/zx279133-offload.c
++++ b/drivers/net/ethernet/zte/zx279133-offload.c
+@@ -2818,6 +2818,21 @@
+ 					   spec->data.egress_queue);
+ }
+ 
++/*
++ * Lockless empty-bucket precheck before taking offload->lock on negative
++ * lookup paths (parse rejection or secondary FLOW_CLS_DESTROY callbacks).
++ * cookie_ht is immutable after probe and any live or retired member keeps
++ * head->first non-NULL across concurrent sibling updates in the same bucket.
++ */
++static inline bool
++zx279133_flows_bucket_empty(const struct zx279133_flow_offload *o,
++			    unsigned long cookie)
++{
++	if (!o->cookie_ht)
++		return true;
++	return !READ_ONCE(o->cookie_ht[zx279133_cookie_bucket(o, cookie)].first);
++}
++
+ static int zx279133_binding_ifindex(const struct zx279133_flow_entry *e)
+ {
+ 	return e->upstream ? e->spec.egress_base_ifindex :
+@@ -2877,6 +2892,9 @@
+ 	ret = zx279133_flow_parse(offload, bind_dev, f, &spec);
+ 	if (ret) {
+ 		int remove_ret = 0;
++
++		if (zx279133_flows_bucket_empty(offload, f->cookie))
++			return ret;
+ 
+ 		/* An unsupported update must not leave its previous action active. */
+ 		mutex_lock(&offload->lock);
+@@ -3650,6 +3668,9 @@
+ {
+ 	struct zx279133_flow_entry *entry;
+ 	int ret;
++
++	if (zx279133_flows_bucket_empty(offload, f->cookie))
++		return -ENOENT;
+ 
+ 	mutex_lock(&offload->lock);
+ 	entry = zx279133_flows_load(offload, f->cookie);
+--- a/drivers/net/ethernet/zte/zx279133-offload-api.c
++++ b/drivers/net/ethernet/zte/zx279133-offload-api.c
+@@ -1324,8 +1324,8 @@
+ 			zcell << 8 | ((BIT(words / 4) - 1) & 0xf) << 16;
+ 	if (src) {
+ 		for (i = 0; i < words; i++)
+-			writel(src[i],
+-			       eth->pps_base + ZX279133_SE_ALG_WR_DATA + 4 * i);
++			writel_relaxed(src[i],
++				       eth->pps_base + ZX279133_SE_ALG_WR_DATA + 4 * i);
+ 	} else {
+ 		cmd |= ZX279133_SE_ALG_CMD_READ;
+ 	}
+@@ -1379,7 +1379,7 @@
+ 	memcpy_toio(dst, ddr_table, sizeof(ddr_table));
+ 	/* Publish the complete body before making the table valid. */
+ 	wmb();
+-	writeb(ddr_table[0] | BIT(7), dst);
++	writeb_relaxed(ddr_table[0] | BIT(7), dst);
+ 	/* Complete the valid-bit write before reporting the rule in hardware. */
+ 	wmb();
+ 	return 0;
+@@ -1460,10 +1460,10 @@
+ 	raw[0] = new_footer & ~BIT(7);
+ 	memcpy_toio(dst, raw, sizeof(raw));
+ 	wmb();
+-	writeb(new_footer | BIT(7), dst);
++	writeb_relaxed(new_footer | BIT(7), dst);
+ 	wmb();
+ 
+-	writeb(0, src);
++	writeb_relaxed(0, src);
+ 	wmb();
+ 	memset_io(src + 1, 0, sizeof(raw) - 1);
+ 	wmb();

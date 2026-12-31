@@ -1,9 +1,14 @@
 #!/bin/sh /etc/rc.common
 # SPDX-License-Identifier: GPL-2.0-only
 #
-# ZX279132 boot-time CPUFreq governor & 4-core SMP IRQ affinity tuning:
-#  - Strictly gated on `zte,zx279132` in /proc/device-tree/compatible so
-#    dual-core ZX279133 boards (G100S-17N3 / G100P-17N6) remain 100% untouched.
+# ZX279133 / ZX279132 boot-time Cortex-A53 64 KiB contpte mTHP activation &
+# ZX279132 CPUFreq governor + 4-core SMP IRQ affinity tuning:
+#  - Enables 64 KiB contpte mTHP on every boot across all Cortex-A53 boards
+#    (16x L2 TLB reach, with 2 MiB THP explicitly disabled to avoid 512M
+#    fragmentation).
+#  - CPUFreq & 4-core IRQ affinity remain strictly gated on `zte,zx279132` in
+#    /proc/device-tree/compatible so dual-core ZX279133 boards (G100S-17N3 /
+#    G100P-17N6) remain 100% untouched.
 #  - Promotes the kernel's default `userspace` governor to `schedutil` on
 #    every boot when no explicit UCI cpufreq governor is configured, enabling
 #    glitch-free 250..1100 MHz TOPCRM MUX scaling without modifying config-7.3.
@@ -77,10 +82,23 @@ apply_zx279132_tuning() {
 	fi
 }
 
+apply_mthp_tuning() {
+	local thp_root="${THP_SYSFS_ROOT:-/sys/kernel/mm/transparent_hugepage}"
+
+	# Cortex-A53 64 KiB contpte mTHP (16x L2 TLB reach, 2 MiB disabled to prevent 512M fragmentation)
+	[ -w "$thp_root/enabled" ] && echo madvise > "$thp_root/enabled" 2>/dev/null || true
+	[ -w "$thp_root/defrag" ] && echo madvise > "$thp_root/defrag" 2>/dev/null || true
+	[ -w "$thp_root/hugepages-64kB/enabled" ] && echo always > "$thp_root/hugepages-64kB/enabled" 2>/dev/null || true
+	[ -w "$thp_root/hugepages-2048kB/enabled" ] && echo never > "$thp_root/hugepages-2048kB/enabled" 2>/dev/null || true
+	return 0
+}
+
 boot() {
+	apply_mthp_tuning
 	apply_zx279132_tuning
 }
 
 start() {
+	apply_mthp_tuning
 	apply_zx279132_tuning
 }

@@ -49,33 +49,29 @@ function nearestFreq(arr, target) {
 
 function buildPortsTable(lanPorts) {
   if (!Array.isArray(lanPorts) || !lanPorts.length) return null;
-  return h(
-    'div',
-    { class: 'table-scroll-x' },
-    renderDataTable(
-      [
-        { key: 'port', label: '物理网口', mono: true },
-        { key: 'up', label: '链路', render: (r) => renderBadge(r.up ? 'ok' : 'muted', r.up ? `${r.speed_mbps || '--'} Mbps` : '未连接') },
-        {
-          key: 'eee',
-          label: 'EEE 节能',
-          render: (r) => renderBadge(
-            !r.eee_supported ? 'muted' : r.eee_enabled ? 'ok' : 'info',
-            !r.eee_supported ? (r.note || '不支持') : r.eee_enabled == null ? '未核实' : r.eee_enabled ? '已启用' : '未启用'
-          ),
-        },
-        {
-          key: 'downspeed',
-          label: '速率节能',
-          render: (r) => renderBadge(
-            r.downspeed_applied ? 'ok' : 'muted',
-            r.downspeed_applied ? '已限 1G' : (r.capable_2p5g ? '2.5G 全速' : '1G 端口')
-          ),
-        },
-      ],
-      lanPorts,
-      '未发现可管理物理网口'
-    )
+  return renderDataTable(
+    [
+      { key: 'port', label: '物理网口', mono: true },
+      { key: 'up', label: '链路', render: (r) => renderBadge(r.up ? 'ok' : 'muted', r.up ? `${r.speed_mbps || '--'} Mbps` : '未连接') },
+      {
+        key: 'eee',
+        label: 'EEE 节能',
+        render: (r) => renderBadge(
+          !r.eee_supported ? 'muted' : r.eee_enabled ? 'ok' : 'info',
+          !r.eee_supported ? (r.note || '不支持') : r.eee_enabled == null ? '未核实' : r.eee_enabled ? '已启用' : '未启用'
+        ),
+      },
+      {
+        key: 'downspeed',
+        label: '速率节能',
+        render: (r) => renderBadge(
+          r.downspeed_applied ? 'ok' : 'muted',
+          r.downspeed_applied ? '已限 1G' : (r.capable_2p5g ? '2.5G 全速' : '1G 端口')
+        ),
+      },
+    ],
+    lanPorts,
+    '未发现可管理物理网口'
   );
 }
 
@@ -125,16 +121,19 @@ export function renderUnifiedPowerPanel(ctx, { general = {}, genErr = '', powerD
     { id: 'auto', g: autoG, l: '智能调频', mn: nearestFreq(freqs, 500000), mx: hiF },
     { id: 'eco', g: hasPs ? 'powersave' : autoG, l: '低功耗节能', mn: lowF, mx: ecoMax },
   ];
+  const STD_GOVS = new Set(['performance', 'schedutil', 'ondemand', 'powersave']);
   const detMode = (lowPower, gv, mx) => {
     if (lowPower) return 'eco';
     if (gv === 'performance') return 'perf';
     if (gv === 'powersave') return 'eco';
+    if (gv && !STD_GOVS.has(gv)) return 'custom';
     if ((gv === 'schedutil' || gv === 'ondemand') && !hasPs && +mx <= ecoMax) return 'eco';
     return 'auto';
   };
 
   let actId = detMode(Boolean(cfg0.low_power_mode), curG0, iMax);
-  let selG = modes.find((m) => m.id === actId)?.g || curG0 || autoG;
+  // Preserve non-standard governor (e.g. userspace/conservative) until user explicitly picks a preset
+  let selG = actId === 'custom' ? curG0 : (modes.find((m) => m.id === actId)?.g || curG0 || autoG);
   let dirty = false;
   let busy = false;
 
@@ -169,7 +168,9 @@ export function renderUnifiedPowerPanel(ctx, { general = {}, genErr = '', powerD
         ? '锁定高性能调频，优先保障多线满速转发、Wi-Fi 7 高吞吐与低抖动响应。'
         : actId === 'eco'
           ? '开启低功耗节能策略，自动降低空闲主频并联动网口节能以降低待机温升。'
-          : '根据实时负载动态升降主频，兼顾日常满速响应与空闲功耗。';
+          : actId === 'custom'
+            ? `当前保留自定义调频策略（${fmtGovLabel(selG)}），点击上方预设可切换性能模式。`
+            : '根据实时负载动态升降主频，兼顾日常满速响应与空闲功耗。';
   };
 
   const modeSeg = h(
@@ -360,8 +361,9 @@ export function renderUnifiedPowerPanel(ctx, { general = {}, genErr = '', powerD
       saveBtn.textContent = '应用中…';
       syncModeUi();
       syncSleepInputs();
+      let powerSaved = false;
+      let savedWarnings = [];
       try {
-        let savedWarnings = [];
         if (hasPower) {
           const pRes = await ctx.api.post('/api/system/power-save', {
             low_power_mode: actId === 'eco',
@@ -371,6 +373,7 @@ export function renderUnifiedPowerPanel(ctx, { general = {}, genErr = '', powerD
             wifi_sleep_start: startVal,
             wifi_sleep_end: endVal,
           }, WRITE_TIMEOUT);
+          powerSaved = true;
           if (pRes && typeof pRes === 'object') {
             if (pRes.config || pRes.live) curPower = { ...curPower, ...pRes };
             savedWarnings = Array.isArray(pRes.warnings) ? pRes.warnings : [];
@@ -404,12 +407,21 @@ export function renderUnifiedPowerPanel(ctx, { general = {}, genErr = '', powerD
           savedWarnings.length ? 'warn' : 'ok'
         );
       } catch (e) {
+        if (hasPower && powerSaved) {
+          try {
+            const latestP = await ctx.api.get('/api/system/power-save', WRITE_TIMEOUT);
+            if (latestP && typeof latestP === 'object') curPower = latestP;
+          } catch (_) {}
+          renderDynamicBits();
+        }
         errHost.appendChild(renderAlert('danger', '保存性能与能效设置失败', String(e?.message || e)));
         ctx.store?.toast?.(`保存失败：${String(e?.message || e)}`, 'danger');
       } finally {
         busy = false;
-        saveBtn.disabled = locked || (Boolean(genErr) && !hasPower);
-        saveBtn.textContent = '保存性能与能效设置';
+        if (saveBtn.isConnected !== false) {
+          saveBtn.disabled = locked || (Boolean(genErr) && !hasPower);
+          saveBtn.textContent = '保存性能与能效设置';
+        }
         syncModeUi();
         syncSleepInputs();
       }
@@ -602,8 +614,9 @@ export async function renderPowerSaveCard(ctx) {
     wifiSleepSw.addEventListener('change', syncSleepInputs);
 
     const errHost = h('div', null);
+    let busyStandalone = false;
     const saveBtn = renderButton('保存节能配置', 'btn-sm btn-primary', async () => {
-      if (dis) return;
+      if (dis || busyStandalone) return;
       clearEl(errHost);
       const startVal = String(startIn.value || '').trim();
       const endVal = String(endIn.value || '').trim();
@@ -616,6 +629,7 @@ export async function renderPowerSaveCard(ctx) {
         return;
       }
 
+      busyStandalone = true;
       saveBtn.disabled = true;
       saveBtn.textContent = '应用中…';
       try {
@@ -642,8 +656,12 @@ export async function renderPowerSaveCard(ctx) {
       } catch (e) {
         clearEl(errHost);
         errHost.appendChild(renderAlert('danger', '保存节能配置失败', String(e?.message || e)));
-        saveBtn.disabled = dis;
-        saveBtn.textContent = '保存节能配置';
+      } finally {
+        busyStandalone = false;
+        if (saveBtn.isConnected !== false) {
+          saveBtn.disabled = dis;
+          saveBtn.textContent = '保存节能配置';
+        }
       }
     }, { disabled: dis });
 

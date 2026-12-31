@@ -207,7 +207,7 @@ class WoeRxRawTrapTests(unittest.TestCase):
         self.assertIn("goto reuse_buffer;", proc_q[p_raw:p_alloc])
 
         # mt76 zte_woe.c structural checks & unbound highpri PS workqueue & PKG_RELEASE bump
-        self.assertIn("PKG_RELEASE:=$(if $(CONFIG_TARGET_zte_zx279133),53,4)", self.mt76_mk)
+        self.assertIn("PKG_RELEASE:=$(if $(CONFIG_TARGET_zte_zx279133),55,4)", self.mt76_mk)
         init_fn = _extract_func(self.woe_c, "void mt7996_zte_woe_init(")
         self.assertIn('devm_alloc_workqueue(mdev->dev, "mt7996-woe-ps",\n\t\t\t\t\t  WQ_HIGHPRI | WQ_UNBOUND, 1);', init_fn)
         self.assertNotIn("WQ_PERCPU", init_fn)

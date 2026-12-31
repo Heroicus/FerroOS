@@ -1,0 +1,1529 @@
+From: FerroOS Kernel Team <dev@ferroos.local>
+Subject: [PATCH] net: zx279133: expand Zone-G PPU single-pass tunnel offload (IPIP, 6in4/6rd, GREv4, IPv6-inner FOU/GUE)
+
+Extend ZX279133 Zone-G single-pass 0%-CPU PPU hardware tunnel offload beyond
+FOUv4/GUEv4/4in6 via ZFP_EXT_TUN (PC 5908..6131, 224 words = 56 hash blocks,
+ZFP_GOLDEN_RESERVE_PC = 6132 < 8192, 4-word aligned, zero 0x533 opcodes,
+zero 1-cycle whole-register CFG RAW hazards) and wire full kernel flowtable
+hardware-offload admission end-to-end:
+
+1. Outer IPv4 single-pass encap/decap/WAN-ingress-parse/ZCAM-miss-restore for:
+   - IPIP (4in4, 20B outer IPv4 proto=4, inner IPv4)
+   - 6in4 / 6rd (SIT, 20B outer IPv4 proto=41, inner IPv6, 0x86dd <-> 0x0800)
+   - Stateless GREv4 (24B outer IPv4 proto=47 + 4B minimal GRE flags/ver==0,
+     proto 0x0800 or 0x86dd; keyed/csum/seq/ver!=0 GRE safely trapped to CPU)
+   - IPv6-inner FOU (28B) & GUE (32B, 0x00290000) seamlessly extending SDT
+     0x29/0x2a with 8-slot peer table (SDT 0x2a[16..23]) and inner IPv6
+     CRC32 descriptor synthesis (h3+60 SIP32 / h3+56 DIP32).
+2. Kernel flowtable plumbing (after 285/319):
+   - net/ipv6/sit.c: extend sit_fill_forward_path() to accept nocsum FOU/GUE
+     encap (28B FOU / 32B GUE proto=41) and populate path->tun.udp_*.
+   - net/netfilter/nf_flow_table_offload.c: extend
+     nf_flow_offload_tuple_tun_supported(), flow_offload_encap_tunnel(), and
+     flow_offload_decap_tunnel() to emit FLOW_ACTION_TUNNEL_ENCAP/DECAP for
+     IPIP, 6in4/6rd, stateless GREv4 (gre_flags==0 && gre_key==0 only), and
+     IPv6-inner FOU/GUE while keeping keyed/stateful GRE and GREv6 on SW path.
+3. Overlap-safe backward DECAP L2 slide (handles 20B/24B/28B/32B tunnels over
+   14B IPoE, 18B VLAN, 22B PPPoE, and 26B VLAN+PPPoE without corrupting L2).
+4. Move tun_udp_* fields out of the xlate_src_v6/xlate_dst_v6 union in
+   zx279133_flow_spec so IPv6-inner tunnel flows keep intact reply keys, and
+   run outer-IPv4 tunnel address/ARP invalidation before the IPv6 branch in
+   zx279133_offload_addr_work().
+5. Expose ZTE_NPPT_CAP_TUN_EXT (BIT_ULL(18)), zfp_ext_tun=%u sysfs/debugfs
+   telemetry, ARPHRD_SIT/ARPHRD_IPGRE/ARPHRD_TUNNEL invalidation, outer IPv4
+   MTU/DF/TTL verification, decap-only HW byte-stats parity, and strict
+   rejection of unsupported stateful/keyed/GREv6/ESP/fragmented tunnels.
+
+Signed-off-by: FerroOS Kernel Team <dev@ferroos.local>
+---
+--- a/include/linux/zte_nppt_offload.h
++++ b/include/linux/zte_nppt_offload.h
+@@ -45,6 +45,9 @@
+ #define ZX279133_WANID_UDP_TUN_DECAP	2
+ #define ZX279133_WANID_UDP_F_GUE	BIT(0)
+ #define ZX279133_WANID_UDP_F_SPORT	BIT(1)
++#define ZX279133_WANID_UDP_F_IPV6_IN	BIT(2)
++#define ZX279133_WANID_UDP_F_GRE	BIT(3)
++#define ZX279133_WANID_UDP_F_RAW_IP	BIT(4)
+ #define ZX279133_WANID_USER_SNAT	BIT(0)
+ #define ZX279133_WANID_USER_SNAT6	BIT(1)
+ #define ZX279133_WANID_USER_DNAT6	BIT(2)
+@@ -76,6 +79,8 @@
+ #define ZTE_NPPT_CAP_AGE_SWEEP		BIT_ULL(16)
+ /* Zone G ZFP_UDP_TUN PPU single-pass FOU/GUE UDP-over-IPv4 encap/decap. */
+ #define ZTE_NPPT_CAP_TUN_UDP		BIT_ULL(17)
++/* Zone G ZFP_EXT_TUN PPU single-pass IPIP, 6in4/6rd, GREv4 & IPv6-inner FOU/GUE. */
++#define ZTE_NPPT_CAP_TUN_EXT		BIT_ULL(18)
+ 
+ enum zx279133_flow_port {
+ 	ZX279133_FLOW_PORT_NONE,
+@@ -94,20 +99,15 @@
+ 	u32 sipv6[4];
+ 	u32 dipv6[4];
+ 	u32 hl_words[2];
+-	u32 tun_udp_sip;
+-	u32 tun_udp_dip;
+-	u32 tun_udp_hdr;
++	u32 tun_udp_sip, tun_udp_dip, tun_udp_hdr;
+ 	u16 mtu;
+ 	u16 sid;
+-	u16 tun_udp_sport;
+-	u16 tun_udp_dport;
++	u16 tun_udp_sport, tun_udp_dport;
+ 	u8 pppoe;
+ 	u8 tun_4in6;
+ 	u8 tun_udp;
+-	u8 tun_udp_hlen;
+-	u8 tun_udp_ttl;
+-	u8 tun_udp_tos;
+-	u8 tun_udp_flags;
++	u8 tun_udp_hlen, tun_udp_ttl, tun_udp_tos;
++	u8 tun_udp_flags, tun_udp_proto;
+ 	u8 nat_users;
+ };
+ 
+--- a/drivers/net/ethernet/zte/zx279133.h
++++ b/drivers/net/ethernet/zte/zx279133.h
+@@ -95,7 +95,11 @@
+ #define ZFP_UDP_TUN_WORDS			160U
+ #define ZFP_UDP_TUN_PARSE_PC			5834U
+ #define ZFP_UDP_TUN_MISS_PC			5891U
+-#define ZFP_GOLDEN_RESERVE_PC			5908U
++#define ZFP_EXT_TUN_PC				5908U
++#define ZFP_EXT_TUN_WORDS			224U
++#define ZFP_EXT_TUN_PARSE_PC			6015U
++#define ZFP_EXT_TUN_MISS_PC			6119U
++#define ZFP_GOLDEN_RESERVE_PC			6132U
+ 
+ /* Zone E1 (8192..10799): Common >= 8192 zero-self-CBR extension modules */
+ #define ZFP_RSS0_PC				8192U
+@@ -1209,7 +1213,7 @@
+  * One WANID entry lent to flows that share a profile. The entry's own image
+  * is saved on first use and written back when the last flow returns it.
+  */
+-#define ZX279133_UDP_TUN_MAX_PEERS		4U
++#define ZX279133_UDP_TUN_MAX_PEERS		8U
+ #define ZX279133_UDP_TUN_PEER_BASE_IDX		16U
+ 
+ struct zx279133_udp_tun_peer {
+@@ -1219,6 +1223,7 @@
+ 	u16 dport;
+ 	u8 hlen;
+ 	u8 flags;
++	u8 proto;
+ 	unsigned int users;
+ };
+ 
+@@ -1586,6 +1591,7 @@
+ 	bool zfp_tnl_4in6_active;
+ 	bool zfp_tnl_rss_active;
+ 	bool zfp_udp_tun_active;
++	bool zfp_ext_tun_active;
+ 	u32 udp_tun_meta_base;
+ 	u32 udp_tun_hdr_base;
+ 	u32 udp_tun_peers_active;
+--- a/drivers/net/ethernet/zte/zx279133-main.c
++++ b/drivers/net/ethernet/zte/zx279133-main.c
+@@ -2431,7 +2431,7 @@
+ 		return -ENODEV;
+ 
+ 	return sysfs_emit(buf,
+-			  "enabled=%u active=%u ipv6=%u zfp_esp_pc=%u..%u zfp_tnl_4in6=%u zfp_tnl_rss=%u zfp_udp_tun=%u udp_tun_peers=%u ppu_pc=%u..%u rx_esp_hash_packets=%lld\n",
++			  "enabled=%u active=%u ipv6=%u zfp_esp_pc=%u..%u zfp_tnl_4in6=%u zfp_tnl_rss=%u zfp_udp_tun=%u udp_tun_peers=%u zfp_ext_tun=%u ppu_pc=%u..%u rx_esp_hash_packets=%lld\n",
+ 			  zx279133_np_esp_rss_enabled(),
+ 			  READ_ONCE(eth->rx_hash_esp_active),
+ 			  READ_ONCE(eth->rx_hash_ipv6_active),
+@@ -2440,6 +2440,7 @@
+ 			  READ_ONCE(eth->zfp_tnl_rss_active) ? 1U : 0U,
+ 			  READ_ONCE(eth->zfp_udp_tun_active) ? 1U : 0U,
+ 			  READ_ONCE(eth->udp_tun_peers_active),
++			  READ_ONCE(eth->zfp_ext_tun_active) ? 1U : 0U,
+ 			  ZFP_ESP_PC, ZFP_ESP_PC + ZFP_ESP_WORDS - 1U,
+ 			  (long long)atomic64_read(&eth->rx_esp_hash_packets));
+ }
+--- a/drivers/net/ethernet/zte/zx279133-np.c
++++ b/drivers/net/ethernet/zte/zx279133-np.c
+@@ -1391,10 +1391,23 @@
+ 					 ZX279133_WANID_USER_4IN6 | \
+ 					 ZX279133_WANID_USER_UDP_TUN)
+ 
+-static u16 zx279133_udp_tun_ip4_base_csum(u8 tos, u8 ttl, u32 sip, u32 dip)
++static u8 zx279133_udp_tun_outer_proto(const struct zx279133_wanid_profile *profile)
+ {
++	if (profile->tun_udp_proto)
++		return profile->tun_udp_proto;
++	if (profile->tun_udp_flags & ZX279133_WANID_UDP_F_GRE)
++		return IPPROTO_GRE;
++	if (profile->tun_udp_flags & ZX279133_WANID_UDP_F_RAW_IP)
++		return (profile->tun_udp_flags & ZX279133_WANID_UDP_F_IPV6_IN) ?
++		       IPPROTO_IPV6 : IPPROTO_IPIP;
++	return IPPROTO_UDP;
++}
++
++static u16 zx279133_udp_tun_ip4_base_csum(u8 tos, u8 ttl, u8 proto,
++					  u32 sip, u32 dip)
++{
+ 	u32 sum = (0x4500U | tos) +
+-		  (((u32)ttl << 8) | IPPROTO_UDP) +
++		  (((u32)ttl << 8) | proto) +
+ 		  (sip >> 16) + (sip & 0xffffU) +
+ 		  (dip >> 16) + (dip & 0xffffU);
+ 
+@@ -1425,30 +1438,51 @@
+ 
+ static int zx279133_udp_tun_peers_sync_locked(struct zx279133_eth *eth)
+ {
++	bool ext_active = READ_ONCE(eth->zfp_ext_tun_active);
++	u32 max_peers = ext_active ? ZX279133_UDP_TUN_MAX_PEERS : 4U;
+ 	u32 active = 0, i, slot = 0;
+ 	u32 row[ZX279133_SMMU0_WORDS];
+ 	int ret;
+ 
+-	for (i = 0; i < ZX279133_UDP_TUN_MAX_PEERS; i++)
++	for (i = 0; i < max_peers; i++)
+ 		if (eth->udp_tun_peers[i].users)
+ 			active++;
+ 
+-	for (i = 0; i < ZX279133_UDP_TUN_MAX_PEERS; i++) {
++	for (i = 0; i < max_peers; i++) {
+ 		const struct zx279133_udp_tun_peer *peer = &eth->udp_tun_peers[i];
+ 		u32 flags;
+ 
+ 		if (!peer->users)
+ 			continue;
+-		flags = BIT(31) | ((u32)peer->hlen << 8);
+-		if (slot + 1U < active)
+-			flags |= BIT(30);
+-		if (peer->flags & ZX279133_WANID_UDP_F_GUE)
+-			flags |= BIT(1);
+-		if (peer->flags & ZX279133_WANID_UDP_F_SPORT)
+-			flags |= BIT(0);
++		if (ext_active) {
++			flags = BIT(31) | ((u32)peer->proto << 16) |
++				((u32)peer->hlen << 8);
++			if (slot + 1U < active)
++				flags |= BIT(30);
++			if (peer->proto == IPPROTO_UDP) {
++				flags |= BIT(4);
++				if (peer->flags & ZX279133_WANID_UDP_F_GUE)
++					flags |= BIT(1);
++				if (peer->flags & ZX279133_WANID_UDP_F_SPORT)
++					flags |= BIT(0);
++			} else if (peer->proto == IPPROTO_GRE) {
++				flags |= BIT(3);
++			}
++			if (peer->flags & ZX279133_WANID_UDP_F_IPV6_IN)
++				flags |= BIT(2);
++		} else {
++			flags = BIT(31) | ((u32)peer->hlen << 8);
++			if (slot + 1U < active)
++				flags |= BIT(30);
++			if (peer->flags & ZX279133_WANID_UDP_F_GUE)
++				flags |= BIT(1);
++			if (peer->flags & ZX279133_WANID_UDP_F_SPORT)
++				flags |= BIT(0);
++		}
+ 		/* SMMU0 words[3..0] map to PPU r48..r51 on se_dir002 SDT 0x2a. */
+ 		row[3] = peer->sip;
+-		row[2] = ((u32)peer->sport << 16) | peer->dport;
++		row[2] = peer->proto == IPPROTO_UDP ?
++			 (((u32)peer->sport << 16) | peer->dport) : 0U;
+ 		row[1] = peer->hdr;
+ 		row[0] = flags;
+ 		ret = zx279133_udp_tun_eram_write(
+@@ -1474,14 +1508,17 @@
+ static int zx279133_udp_tun_peer_get_locked(struct zx279133_eth *eth,
+ 					    const struct zx279133_wanid_profile *profile)
+ {
+-	u32 i, free_idx = ZX279133_UDP_TUN_MAX_PEERS;
++	u32 max_peers = READ_ONCE(eth->zfp_ext_tun_active) ?
++			ZX279133_UDP_TUN_MAX_PEERS : 4U;
++	u8 proto = zx279133_udp_tun_outer_proto(profile);
++	u32 i, free_idx = max_peers;
+ 	struct zx279133_udp_tun_peer *peer;
+ 	int ret;
+ 
+-	for (i = 0; i < ZX279133_UDP_TUN_MAX_PEERS; i++) {
++	for (i = 0; i < max_peers; i++) {
+ 		peer = &eth->udp_tun_peers[i];
+ 		if (!peer->users) {
+-			if (free_idx == ZX279133_UDP_TUN_MAX_PEERS)
++			if (free_idx == max_peers)
+ 				free_idx = i;
+ 			continue;
+ 		}
+@@ -1490,12 +1527,13 @@
+ 		    peer->dport == profile->tun_udp_dport &&
+ 		    peer->hdr == profile->tun_udp_hdr &&
+ 		    peer->hlen == profile->tun_udp_hlen &&
+-		    peer->flags == profile->tun_udp_flags) {
++		    peer->flags == profile->tun_udp_flags &&
++		    peer->proto == proto) {
+ 			peer->users++;
+ 			return 0;
+ 		}
+ 	}
+-	if (free_idx == ZX279133_UDP_TUN_MAX_PEERS)
++	if (free_idx == max_peers)
+ 		return -ENOSPC;
+ 	peer = &eth->udp_tun_peers[free_idx];
+ 	peer->sip = profile->tun_udp_sip;
+@@ -1504,6 +1542,7 @@
+ 	peer->hdr = profile->tun_udp_hdr;
+ 	peer->hlen = profile->tun_udp_hlen;
+ 	peer->flags = profile->tun_udp_flags;
++	peer->proto = proto;
+ 	peer->users = 1;
+ 	ret = zx279133_udp_tun_peers_sync_locked(eth);
+ 	if (ret)
+@@ -1514,6 +1553,7 @@
+ static void zx279133_udp_tun_peer_put_locked(struct zx279133_eth *eth,
+ 					     const struct zx279133_wanid_profile *profile)
+ {
++	u8 proto = zx279133_udp_tun_outer_proto(profile);
+ 	u32 i;
+ 
+ 	for (i = 0; i < ZX279133_UDP_TUN_MAX_PEERS; i++) {
+@@ -1526,7 +1566,8 @@
+ 		    peer->dport == profile->tun_udp_dport &&
+ 		    peer->hdr == profile->tun_udp_hdr &&
+ 		    peer->hlen == profile->tun_udp_hlen &&
+-		    peer->flags == profile->tun_udp_flags) {
++		    peer->flags == profile->tun_udp_flags &&
++		    peer->proto == proto) {
+ 			if (!--peer->users) {
+ 				memset(peer, 0, sizeof(*peer));
+ 				if (zx279133_udp_tun_peers_sync_locked(eth))
+@@ -1695,7 +1736,9 @@
+ 	       slot->profile.tun_udp_ttl != profile->tun_udp_ttl ||
+ 	       slot->profile.tun_udp_tos != profile->tun_udp_tos ||
+ 	       slot->profile.tun_udp_hdr != profile->tun_udp_hdr ||
+-	       slot->profile.tun_udp_flags != profile->tun_udp_flags))))
++	       slot->profile.tun_udp_flags != profile->tun_udp_flags ||
++	       zx279133_udp_tun_outer_proto(&slot->profile) !=
++	       zx279133_udp_tun_outer_proto(profile)))))
+ 		return false;
+ 	if ((nat & (ZX279133_WANID_USER_4IN6 | ZX279133_WANID_USER_SNAT6 |
+ 		    ZX279133_WANID_USER_DNAT6)) && slot->tun_udp_users)
+@@ -1749,10 +1792,41 @@
+ 	    (profile->tun_4in6 == ZX279133_WANID_4IN6_ENCAP && downstream) ||
+ 	    (profile->tun_4in6 == ZX279133_WANID_4IN6_DECAP && !downstream) ||
+ 	    (profile->tun_udp == ZX279133_WANID_UDP_TUN_ENCAP && downstream) ||
+-	    (profile->tun_udp == ZX279133_WANID_UDP_TUN_DECAP && !downstream) ||
+-	    (profile->tun_udp &&
+-	     profile->tun_udp_hlen != 28U && profile->tun_udp_hlen != 32U))
++	    (profile->tun_udp == ZX279133_WANID_UDP_TUN_DECAP && !downstream))
+ 		return -EINVAL;
++
++	if (profile->tun_udp) {
++		u8 proto = zx279133_udp_tun_outer_proto(profile);
++		bool v6_in = !!(profile->tun_udp_flags &
++				ZX279133_WANID_UDP_F_IPV6_IN);
++		bool need_ext = proto != IPPROTO_UDP || v6_in;
++
++		if (need_ext && !READ_ONCE(eth->zfp_ext_tun_active))
++			return -EOPNOTSUPP;
++		switch (proto) {
++		case IPPROTO_IPIP:
++			if (v6_in || profile->tun_udp_hlen != 20U)
++				return -EINVAL;
++			break;
++		case IPPROTO_IPV6:
++			if (!v6_in || profile->tun_udp_hlen != 20U)
++				return -EINVAL;
++			break;
++		case IPPROTO_GRE:
++			if (!(profile->tun_udp_flags & ZX279133_WANID_UDP_F_GRE) ||
++			    profile->tun_udp_hlen != 24U ||
++			    profile->tun_udp_hdr != (v6_in ? ETH_P_IPV6 : ETH_P_IP))
++				return -EINVAL;
++			break;
++		case IPPROTO_UDP:
++			if (profile->tun_udp_hlen != 28U &&
++			    profile->tun_udp_hlen != 32U)
++				return -EINVAL;
++			break;
++		default:
++			return -EINVAL;
++		}
++	}
+ 
+ 	encap_4in6 = profile->tun_4in6 == ZX279133_WANID_4IN6_ENCAP;
+ 	encap_udp = profile->tun_udp == ZX279133_WANID_UDP_TUN_ENCAP;
+@@ -1941,24 +2015,45 @@
+ 			u32 hdr_w[ZX279133_SMMU0_WORDS];
+ 			u32 meta_w[ZX279133_SMMU0_WORDS];
+ 			u8 ttl = profile->tun_udp_ttl ?: 64;
++			u8 proto = zx279133_udp_tun_outer_proto(profile);
+ 			u16 base_csum = zx279133_udp_tun_ip4_base_csum(
+-				profile->tun_udp_tos, ttl,
++				profile->tun_udp_tos, ttl, proto,
+ 				profile->tun_udp_sip, profile->tun_udp_dip);
+-			u16 udp_extra = profile->tun_udp_hlen - sizeof(struct iphdr);
++			u16 udp_extra = proto == IPPROTO_UDP ?
++					profile->tun_udp_hlen - sizeof(struct iphdr) :
++					0U;
++			u32 encap_flags = 0;
+ 
++			if (READ_ONCE(eth->zfp_ext_tun_active)) {
++				if (proto == IPPROTO_UDP) {
++					encap_flags |= BIT(0);
++					if (profile->tun_udp_flags &
++					    ZX279133_WANID_UDP_F_GUE)
++						encap_flags |= BIT(1);
++				} else if (proto == IPPROTO_GRE) {
++					encap_flags |= BIT(2);
++				}
++				if (profile->tun_udp_flags &
++				    ZX279133_WANID_UDP_F_IPV6_IN)
++					encap_flags |= BIT(3);
++			} else if (profile->tun_udp_flags &
++				   ZX279133_WANID_UDP_F_GUE) {
++				encap_flags = 1U;
++			}
++
+ 			/* SDT 0x2a[wanid]: r48..r51 = outer IPv4 header template. */
+ 			hdr_w[3] = ((u32)(0x4500U | profile->tun_udp_tos)) << 16;
+-			hdr_w[2] = (((u32)ttl << 24) | ((u32)IPPROTO_UDP << 16) |
++			hdr_w[2] = (((u32)ttl << 24) | ((u32)proto << 16) |
+ 				    base_csum);
+ 			hdr_w[1] = profile->tun_udp_sip;
+ 			hdr_w[0] = profile->tun_udp_dip;
+-			/* SDT 0x29[wanid]: r48..r51 = UDP ports + GUE word + lens. */
+-			meta_w[3] = ((u32)profile->tun_udp_sport << 16) |
+-				    profile->tun_udp_dport;
++			/* SDT 0x29[wanid]: r48..r51 = ports + GRE/GUE word + lens + flags. */
++			meta_w[3] = proto == IPPROTO_UDP ?
++				    (((u32)profile->tun_udp_sport << 16) |
++				     profile->tun_udp_dport) : 0U;
+ 			meta_w[2] = profile->tun_udp_hdr;
+ 			meta_w[1] = ((u32)udp_extra << 16) | profile->tun_udp_hlen;
+-			meta_w[0] = (profile->tun_udp_flags &
+-				     ZX279133_WANID_UDP_F_GUE) ? 1U : 0U;
++			meta_w[0] = encap_flags;
+ 
+ 			ret = zx279133_udp_tun_eram_write(eth,
+ 							  eth->udp_tun_hdr_base,
+@@ -1975,8 +2070,11 @@
+ 				goto out_unlock;
+ 			}
+ 		} else if (decap_udp) {
+-			u32 meta_w[ZX279133_SMMU0_WORDS] = { 0, 0, 0,
+-							     profile->tun_udp_hlen };
++			u32 meta_w[ZX279133_SMMU0_WORDS] = {
++				(profile->tun_udp_flags &
++				 ZX279133_WANID_UDP_F_IPV6_IN) ? 1U : 0U,
++				0, 0, profile->tun_udp_hlen,
++			};
+ 
+ 			ret = zx279133_udp_tun_eram_write(eth,
+ 							  eth->udp_tun_meta_base,
+@@ -2228,12 +2326,14 @@
+ 			__be32 usip = cpu_to_be32(slot->profile.tun_udp_sip);
+ 			__be32 udip = cpu_to_be32(slot->profile.tun_udp_dip);
+ 
+-			seq_printf(s, " tun_udp %u hlen %u %pI4:%u->%pI4:%u hdr %#010x users %u",
++			seq_printf(s, " tun_udp %u proto %u hlen %u %pI4:%u->%pI4:%u hdr %#010x flags %#x users %u",
+ 				   slot->profile.tun_udp,
++				   zx279133_udp_tun_outer_proto(&slot->profile),
+ 				   slot->profile.tun_udp_hlen,
+ 				   &usip, slot->profile.tun_udp_sport,
+ 				   &udip, slot->profile.tun_udp_dport,
+ 				   slot->profile.tun_udp_hdr,
++				   slot->profile.tun_udp_flags,
+ 				   slot->tun_udp_users);
+ 		}
+ 		seq_putc(s, '\n');
+@@ -5740,7 +5840,11 @@
+ 	      ZFP_TNL_RSS_DISP_PC + ZFP_TNL_RSS_DISP_WORDS == ZFP_UDP_TUN_PC &&
+ 	      (ZFP_UDP_TUN_PC % 4U) == 0U &&
+ 	      (ZFP_UDP_TUN_WORDS % 4U) == 0U &&
+-	      ZFP_UDP_TUN_PC + ZFP_UDP_TUN_WORDS == ZFP_GOLDEN_RESERVE_PC &&
++	      ZFP_UDP_TUN_PC + ZFP_UDP_TUN_WORDS == ZFP_EXT_TUN_PC &&
++	      (ZFP_EXT_TUN_PC % 4U) == 0U &&
++	      (ZFP_EXT_TUN_WORDS % 4U) == 0U &&
++	      ZFP_EXT_TUN_PC + ZFP_EXT_TUN_WORDS == ZFP_GOLDEN_RESERVE_PC &&
++	      (ZFP_GOLDEN_RESERVE_PC % 4U) == 0U &&
+ 	      ZFP_GOLDEN_RESERVE_PC < ZFP_CBR_TARGET_LIMIT);
+ 
+ /*
+@@ -5796,6 +5900,77 @@
+ 	0x01080b8683080520ULL, 0x0000000000000000ULL, 0x0000000000000000ULL, 0x0000000000000000ULL,
+ 	0x0000000000000000ULL, 0x0000000000000000ULL, 0x0000000000000000ULL, 0x0000000000000000ULL,
+ };
++
++/*
++ * zfp-ext-tun @ Zone G PC 5908..6131 (224 words = 56 hash blocks, CBR < 8192):
++ * Single-pass 0%-CPU hardware tunnel offload extending SDT 0x29/0x2a to IPIP
++ * (20B proto=4), 6in4/6rd (20B proto=41, 0x86dd<->0x0800), stateless GREv4
++ * (24B proto=47, flags/ver==0, inner IPv4/IPv6), and FOU/GUE (28B/32B, inner
++ * IPv4/IPv6) with overlap-safe backward DECAP L2 slide, inner IPv6 CRC32
++ * descriptor synthesis (h3+60/h3+56), 8-slot peer table in SDT 0x2a[16..23],
++ * and exact ZCAM-miss outer metadata/h5/h1 restore (PC 1551 -> PC 6119..6128).
++ * Zero 0x533 opcodes; zero 1-cycle whole-register CFG RAW hazards.
++ */
++#define ZFP_EXT_TUN_PC638_HOOK		0x011000000bbf8520ULL
++
++static const u64 zx279133_zfp_ext_tun_prog[ZFP_EXT_TUN_WORDS] = {
++	0x0290bb0740016020ULL, 0x0500c13600008524ULL, 0x0000000000000000ULL, 0x0540001800000523ULL,
++	0x0018000522000002ULL, 0x001200000000001fULL, 0x0290b998c003a020ULL, 0x01080b8e0a5e2c80ULL,
++	0x01080b8e8b8f0520ULL, 0x01080b8f0a5e2c60ULL, 0x0506c1900000852fULL, 0x0501a0a400000527ULL,
++	0x0502009200000527ULL, 0x061520a41b0000e7ULL, 0x025060400000c0e7ULL, 0x050180a400000527ULL,
++	0x0210600c000040e7ULL, 0x040800006800800fULL, 0x02c0000817251727ULL, 0x01080b940b949c40ULL,
++	0x040800006800800bULL, 0x01080b950b959c20ULL, 0x0408000028000009ULL, 0x0011a0000000000fULL,
++	0x0601a092148000e7ULL, 0x001780000000001fULL, 0x0290b9980006c000ULL, 0x0617a0a0080001efULL,
++	0x040001800001028bULL, 0x0607a0f4328001efULL, 0x0290b99840068000ULL, 0x040001880001038bULL,
++	0x040000f00001030bULL, 0x01080b9b0b9c0520ULL, 0x0290b99880070000ULL, 0x040001880001028bULL,
++	0x0018000542000002ULL, 0x061780a0080001efULL, 0x0017c0000000001fULL, 0x060780f01b0001efULL,
++	0x0507a1840000052fULL, 0x0500c1880000052fULL, 0x040000f80001000fULL, 0x0507a1800000052fULL,
++	0x040001980001018fULL, 0x0680c0181e80000fULL, 0x0500e18c0000052fULL, 0x0000000000000000ULL,
++	0x040000180001010bULL, 0x060500a01b0001efULL, 0x0300000040017fc9ULL, 0x0102880002000520ULL,
++	0x0102860000000520ULL, 0x0102960000000520ULL, 0x01080ba58a5e0520ULL, 0x0500c13600008524ULL,
++	0x0000000000000000ULL, 0x0540001800000523ULL, 0x0018000522000002ULL, 0x001200000000001fULL,
++	0x0506c1800000852fULL, 0x001180000000001fULL, 0x061210921b0000e7ULL, 0x06018092148000e7ULL,
++	0x0601a042148000e7ULL, 0x060520a41b0000e7ULL, 0x025060420000c0e7ULL, 0x061500a01b0001efULL,
++	0x0210600c000040e7ULL, 0x01080bad0baf1d20ULL, 0x040800002ffc7fc9ULL, 0x02118030000080e7ULL,
++	0x0000000000000000ULL, 0x0211a034000080e7ULL, 0x01080baf8bb21d40ULL, 0x040800002ff87f8bULL,
++	0x02118030000100e7ULL, 0x0000000000000000ULL, 0x0211a034000100e7ULL, 0x0000000000000000ULL,
++	0x040800002ff07f0fULL, 0x02118030000200e7ULL, 0x0000000000000000ULL, 0x0211a034000200e7ULL,
++	0x02c0000817641769ULL, 0x061490921b0000e7ULL, 0x01080bb58bb9a9c0ULL, 0x01080bb60bb9a9a0ULL,
++	0x0011a0000000000fULL, 0x0601a092148000e7ULL, 0x0100c0100000052fULL, 0x0100c10dba00286fULL,
++	0x0000000000000000ULL, 0x0400001800017fc9ULL, 0x01080bb981938520ULL, 0x029019068004e041ULL,
++	0x0011a0000000000fULL, 0x0601a092148000e7ULL, 0x0000000000000000ULL, 0x0707e0002ff80521ULL,
++	0x0000000000000000ULL, 0x0617e0fc1b0001efULL, 0x0107c0004200052fULL, 0x0107c000ae00286fULL,
++	0x0000000000000000ULL, 0x040000f800017f8bULL, 0x01080bbf81938520ULL, 0x001080000000001fULL,
++	0x0508000800002c80ULL, 0x0508000800002aa0ULL, 0x05080008000028c0ULL, 0x001180000000001fULL,
++	0x0601a092148000e7ULL, 0x0106c00020008527ULL, 0x02018034000500e7ULL, 0x0000000000000000ULL,
++	0x0700c00028008520ULL, 0x07010000280c8521ULL, 0x0701c00028128520ULL, 0x0701400028180523ULL,
++	0x0707800008000523ULL, 0x0290be180014c4a7ULL, 0x0290be200004c40dULL, 0x054000d800000523ULL,
++	0x0018000542000002ULL, 0x0290bf9fc004c000ULL, 0x0690be38338444e7ULL, 0x0690be28300447ffULL,
++	0x0290bd990003a000ULL, 0x0690bef0310445efULL, 0x0290bd9800030000ULL, 0x0690bef4318445efULL,
++	0x0290bd984003e000ULL, 0x0707c00008100523ULL, 0x0000000000000000ULL, 0x0690bef8320447ffULL,
++	0x01080bce8bcf8520ULL, 0x0290bd98c003e000ULL, 0x0690bef0320447ffULL, 0x0501c09200008527ULL,
++	0x0502019a00008527ULL, 0x0611c0a0070001efULL, 0x0290bd9880070020ULL, 0x02020040000501efULL,
++	0x0601a034334000e7ULL, 0x0698be380804d9efULL, 0x0700c00028008520ULL, 0x07010000280c8521ULL,
++	0x0707c00028128520ULL, 0x0290be180014c4a7ULL, 0x0290be200004c40dULL, 0x0500a09000000527ULL,
++	0x0500909200000527ULL, 0x0500805080000524ULL, 0x0100be0002000520ULL, 0x06049092334000e7ULL,
++	0x0000000000000000ULL, 0x02048092000500e7ULL, 0x0102880002000520ULL, 0x0102860000000520ULL,
++	0x01028a0000000521ULL, 0x0290bef80003c0c7ULL, 0x0290bef800040227ULL, 0x0508000800000520ULL,
++	0x02020040000a01efULL, 0x0601a034334000e7ULL, 0x0698be380804d9efULL, 0x0700c00028008520ULL,
++	0x0707c000280c8520ULL, 0x0290be190004c4c3ULL, 0x0290bef8000000c7ULL, 0x0290bef80004c627ULL,
++	0x0100c00040008527ULL, 0x0750300028100527ULL, 0x0750b00028200524ULL, 0x07510000282a0527ULL,
++	0x07518000283a0527ULL, 0x07520000284a0522ULL, 0x0550001800000522ULL, 0x0018000008000009ULL,
++	0x0750300028300524ULL, 0x07508000283a0527ULL, 0x07510000284a0522ULL, 0x0751300028100527ULL,
++	0x0751b00028200524ULL, 0x07520000282a0522ULL, 0x0018000008400009ULL, 0x040001000000079bULL,
++	0x040001100000071bULL, 0x0500a09000000527ULL, 0x0500909200000527ULL, 0x0500805080000524ULL,
++	0x0100be0002000520ULL, 0x06049092334000e7ULL, 0x0000000000000000ULL, 0x02048092000a00e7ULL,
++	0x0102880000000520ULL, 0x0102860002000520ULL, 0x01028a0000000521ULL, 0x0290bef80003c0c7ULL,
++	0x0290bef800040227ULL, 0x0508000800000520ULL, 0x01028c0002000520ULL, 0x0508000800000520ULL,
++	0x01028a0002000520ULL, 0x0508000800000520ULL, 0x0290bf9f8004c000ULL, 0x0206c0d8000040e7ULL,
++	0x0000000000000000ULL, 0x0298bcd80001fb07ULL, 0x0508000800000520ULL, 0x01080bf40bf797e0ULL,
++	0x0502841000000524ULL, 0x0504901200000527ULL, 0x0504801400000527ULL, 0x001180000000001fULL,
++	0x0601a092148000e7ULL, 0x06018090148000e7ULL, 0x0000000000000000ULL, 0x0500e05080008524ULL,
++	0x01080bf883080520ULL, 0x0000000000000000ULL, 0x0000000000000000ULL, 0x0000000000000000ULL,
++};
+ static_assert(ZFP_RSS0_PC == ZFP_ZONE_E1_START &&
+ 	      ZFP_RSS0_PC + ZFP_RSS0_WORDS == ZFP_RSS1_PC &&
+ 	      ZFP_RSS1_PC + ZFP_RSS1_WORDS == ZFP_RSS2_PC &&
+@@ -6544,8 +6719,17 @@
+ 				ZFP_UDP_TUN_PC1551_ORIG &&
+ 			!zx279133_ppu_check_idle_range(fw, ZFP_UDP_TUN_PC,
+ 						       ZFP_UDP_TUN_WORDS);
++		bool ext_tun_ok =
++			udp_tun_ok &&
++			!zx279133_ppu_check_idle_range(fw, ZFP_EXT_TUN_PC,
++						       ZFP_EXT_TUN_WORDS);
+ 
+-		if (udp_tun_ok) {
++		if (ext_tun_ok) {
++			zfp_tnl_disp[2] = ZFP_CBR_INSN(ZFP_EXT_TUN_PC,
++						       32U, 30U, 2U, 3U, 0U);
++			zfp_tnl_disp[3] = ZX279133_PPU_JMP_INSN(
++				806U, ZFP_TNL_DISP_PC + 3U);
++		} else if (udp_tun_ok) {
+ 			zfp_tnl_disp[2] = ZFP_CBR_INSN(ZFP_UDP_TUN_PC,
+ 						       32U, 30U, 2U, 3U, 0U);
+ 			zfp_tnl_disp[3] = ZX279133_PPU_JMP_INSN(
+@@ -6586,7 +6770,35 @@
+ 		if (ret)
+ 			return ret;
+ 
+-		if (udp_tun_ok) {
++		if (ext_tun_ok) {
++			for (i = 0; i < ARRAY_SIZE(zx279133_zfp_ext_tun_prog);
++			     i += 4) {
++				ret = zx279133_ppu_hash_write(
++					eth, ZFP_EXT_TUN_PC + i,
++					&zx279133_zfp_ext_tun_prog[i]);
++				if (ret)
++					return ret;
++			}
++			/* Hook 2 @ PC 638: WAN ingress extended tunnel parser. */
++			ret = zx279133_ppu_instruction_read(eth, 636, rblk);
++			if (ret)
++				return ret;
++			rblk[2] = ZFP_EXT_TUN_PC638_HOOK;
++			ret = zx279133_ppu_hash_write(eth, 636, rblk);
++			if (ret)
++				return ret;
++			/* Hook 3 @ PC 1551: ZCAM-miss outer metadata restore. */
++			ret = zx279133_ppu_instruction_read(eth, 1548, rblk);
++			if (ret)
++				return ret;
++			rblk[3] = ZX279133_PPU_JMP_INSN(ZFP_EXT_TUN_MISS_PC,
++							1551U);
++			ret = zx279133_ppu_hash_write(eth, 1548, rblk);
++			if (ret)
++				return ret;
++			WRITE_ONCE(eth->zfp_udp_tun_active, true);
++			WRITE_ONCE(eth->zfp_ext_tun_active, true);
++		} else if (udp_tun_ok) {
+ 			for (i = 0; i < ARRAY_SIZE(zx279133_zfp_udp_tun_prog);
+ 			     i += 4) {
+ 				ret = zx279133_ppu_hash_write(
+@@ -11212,6 +11424,7 @@
+ 	WRITE_ONCE(eth->zfp_tnl_4in6_active, false);
+ 	WRITE_ONCE(eth->zfp_tnl_rss_active, false);
+ 	WRITE_ONCE(eth->zfp_udp_tun_active, false);
++	WRITE_ONCE(eth->zfp_ext_tun_active, false);
+ 	WRITE_ONCE(eth->zfp_mesh_loaded, false);
+ 	WRITE_ONCE(eth->zfp_fttr_active, false);
+ 	WRITE_ONCE(eth->ppu_tun_ext_active, false);
+@@ -11636,6 +11849,7 @@
+ 	WRITE_ONCE(eth->zfp_tnl_4in6_active, false);
+ 	WRITE_ONCE(eth->zfp_tnl_rss_active, false);
+ 	WRITE_ONCE(eth->zfp_udp_tun_active, false);
++	WRITE_ONCE(eth->zfp_ext_tun_active, false);
+ 	WRITE_ONCE(eth->zfp_mesh_loaded, false);
+ 	WRITE_ONCE(eth->zfp_fttr_active, false);
+ }
+--- a/drivers/net/ethernet/zte/zx279133-offload-api.c
++++ b/drivers/net/ethernet/zte/zx279133-offload-api.c
+@@ -188,8 +188,8 @@
+ 				 ZTE_NPPT_CAP_4BULK_DDR : 0) |
+ 				(np->eth && np->eth->age_rclr128_mode ?
+ 				 ZTE_NPPT_CAP_AGE_SWEEP : 0) |
+-				(np->eth && READ_ONCE(np->eth->zfp_udp_tun_active) ?
+-				 ZTE_NPPT_CAP_TUN_UDP : 0),
++				(np->eth && READ_ONCE(np->eth->zfp_udp_tun_active) ? ZTE_NPPT_CAP_TUN_UDP : 0) |
++				(np->eth && READ_ONCE(np->eth->zfp_ext_tun_active) ? ZTE_NPPT_CAP_TUN_EXT : 0),
+ 		.ppu_version_major = np->eth ? np->eth->ppu_version_major : 0,
+ 		.ppu_version_minor = np->eth ? np->eth->ppu_version_minor : 0,
+ 		.ppu_version_valid = np->eth && np->eth->ppu_mcode_prepared &&
+--- a/drivers/net/ethernet/zte/zx279133-shared-stats.h
++++ b/drivers/net/ethernet/zte/zx279133-shared-stats.h
+@@ -40,6 +40,11 @@
+ 	key->src = scope->src;
+ 	key->dst = scope->dst;
+ 	memcpy(key->path, scope->path, sizeof(key->path));
++	/*
++	 * HW SDT 0x1d stats run at PC 674 before PC 805 encap/decap, so outer
++	 * tunnel overhead (20B IPIP/6in4, 24B GREv4, 28B FOU, 32B GUE) is
++	 * present on wire bytes only on DECAP flows.
++	 */
+ 	key->frame_bytes = ETH_HLEN + ETH_FCS_LEN +
+ 		(entry->pppoe ? PPPOE_SES_HLEN : 0) +
+ 		(entry->tun_4in6 ? sizeof(struct ipv6hdr) : 0) +
+--- a/drivers/net/ethernet/zte/zx279133-offload.c
++++ b/drivers/net/ethernet/zte/zx279133-offload.c
+@@ -129,6 +129,14 @@
+ 	zte_nppt_get_info(np, &info);
+ 	return READ_ONCE(tun_udp_offload) &&
+ 		(info.capabilities & ZTE_NPPT_CAP_TUN_UDP);
++}
++
++static bool zx279133_tun_ext_enabled(struct zte_nppt *np)
++{
++	struct zte_nppt_info info;
++
++	zte_nppt_get_info(np, &info);
++	return READ_ONCE(tun_udp_offload) && (info.capabilities & ZTE_NPPT_CAP_TUN_EXT);
+ }
+ 
+ static bool zx279133_multi_port_enabled(struct zte_nppt *np)
+@@ -285,18 +293,10 @@
+ 			u32 tun_dipv6[4];
+ 			u32 tun_hl[2];
+ 		};
+-		struct {
+-			u32 tun_udp_sip;
+-			u32 tun_udp_dip;
+-			u32 tun_udp_hdr;
+-			u16 tun_udp_sport;
+-			u16 tun_udp_dport;
+-			u8 tun_udp_hlen;
+-			u8 tun_udp_ttl;
+-			u8 tun_udp_tos;
+-			u8 tun_udp_flags;
+-		};
+ 	};
++	u32 tun_udp_sip, tun_udp_dip, tun_udp_hdr;
++	u16 tun_udp_sport, tun_udp_dport;
++	u8 tun_udp_hlen, tun_udp_ttl, tun_udp_tos, tun_udp_flags, tun_udp_proto;
+ 	enum zx279133_flow_port ingress;
+ 	enum zx279133_flow_port egress;
+ 	int ingress_base_ifindex;
+@@ -1859,7 +1859,7 @@
+ 			*pppoe_sid = act->pppoe.sid;
+ 			break;
+ 		case FLOW_ACTION_TUNNEL_ENCAP:
+-			if (*ipv6 || spec->tun_4in6 || spec->tun_udp ||
++			if (spec->tun_4in6 || spec->tun_udp ||
+ 			    !act->tunnel ||
+ 			    !(act->tunnel->mode & IP_TUNNEL_INFO_TX) ||
+ 			    act->tunnel->options_len ||
+@@ -1869,11 +1869,13 @@
+ 				return -EOPNOTSUPP;
+ 			}
+ 			if (ip_tunnel_info_af(act->tunnel) == AF_INET6) {
+-				if (ipv6_addr_any(&act->tunnel->key.u.ipv6.src) ||
++				if (*ipv6 || act->tunnel->encap.type != TUNNEL_ENCAP_NONE ||
++				    act->tunnel->key.tun_id ||
++				    ipv6_addr_any(&act->tunnel->key.u.ipv6.src) ||
+ 				    ipv6_addr_any(&act->tunnel->key.u.ipv6.dst) ||
+ 				    !zx279133_tun_4in6_enabled(offload->np)) {
+ 					NL_SET_ERR_MSG_MOD(f->common.extack,
+-						"NPPT 4in6 encap unavailable or missing endpoint");
++						"NPPT 4in6 encap unavailable or unsupported IPv6 outer");
+ 					return -EOPNOTSUPP;
+ 				}
+ 				zx279133_encode_ipv6_words(
+@@ -1891,94 +1893,210 @@
+ 					spec->tun_hl);
+ 				spec->tun_4in6 = ZX279133_WANID_4IN6_ENCAP;
+ 				spec->nat_users |= ZX279133_WANID_USER_4IN6;
+-			} else if (ip_tunnel_info_af(act->tunnel) == AF_INET &&
+-				   (act->tunnel->encap.type == TUNNEL_ENCAP_FOU ||
+-				    act->tunnel->encap.type == TUNNEL_ENCAP_GUE)) {
+-				u8 hlen = act->tunnel->encap.type ==
+-						  TUNNEL_ENCAP_GUE ?
+-					  32U : 28U;
++			} else if (ip_tunnel_info_af(act->tunnel) == AF_INET) {
++				__be32 osip = act->tunnel->key.u.ipv4.src;
++				__be32 odip = act->tunnel->key.u.ipv4.dst;
++				u64 tun_id = be64_to_cpu(act->tunnel->key.tun_id);
++				u32 tun_hdr = (u32)tun_id;
++				u8 outer_proto, hlen, flags = 0;
+ 
+-				if (act->tunnel->encap.flags ||
+-				    !act->tunnel->key.u.ipv4.src ||
+-				    !act->tunnel->key.u.ipv4.dst ||
+-				    !act->tunnel->encap.sport ||
+-				    !act->tunnel->encap.dport ||
+-				    !zx279133_tun_udp_enabled(offload->np)) {
++				if (!osip || !odip || tun_id > U32_MAX ||
++				    ipv4_is_zeronet(osip) || ipv4_is_loopback(osip) ||
++				    ipv4_is_multicast(osip) || ipv4_is_lbcast(osip) ||
++				    ipv4_is_zeronet(odip) || ipv4_is_loopback(odip) ||
++				    ipv4_is_multicast(odip) || ipv4_is_lbcast(odip) ||
++				    act->tunnel->encap.flags ||
++				    (act->tunnel->key.tos & 0x1)) {
+ 					NL_SET_ERR_MSG_MOD(f->common.extack,
+-						"NPPT FOU/GUE encap unavailable or invalid endpoint");
++						"NPPT outer IPv4 tunnel invalid endpoint or flags");
+ 					return -EOPNOTSUPP;
+ 				}
++				if (act->tunnel->encap.type == TUNNEL_ENCAP_FOU ||
++				    act->tunnel->encap.type == TUNNEL_ENCAP_GUE) {
++					bool is_gue = act->tunnel->encap.type ==
++						      TUNNEL_ENCAP_GUE;
++
++					if (!act->tunnel->encap.sport ||
++					    !act->tunnel->encap.dport ||
++					    (*ipv6 ? !zx279133_tun_ext_enabled(offload->np) :
++						     !zx279133_tun_udp_enabled(offload->np))) {
++						NL_SET_ERR_MSG_MOD(f->common.extack,
++							"NPPT FOU/GUE encap unavailable or missing ports");
++						return -EOPNOTSUPP;
++					}
++					if (is_gue) {
++						u32 want_gue = (u32)(*ipv6 ? IPPROTO_IPV6 :
++								     IPPROTO_IPIP) << 16;
++
++						if (!tun_hdr)
++							tun_hdr = want_gue;
++						else if (tun_hdr != want_gue)
++							return -EOPNOTSUPP;
++						flags |= ZX279133_WANID_UDP_F_GUE;
++					} else if (tun_hdr) {
++						return -EOPNOTSUPP;
++					}
++					outer_proto = IPPROTO_UDP;
++					hlen = is_gue ? 32U : 28U;
++					flags |= ZX279133_WANID_UDP_F_SPORT;
++				} else if (act->tunnel->encap.type == TUNNEL_ENCAP_NONE) {
++					if (!zx279133_tun_ext_enabled(offload->np) ||
++					    act->tunnel->encap.sport ||
++					    act->tunnel->encap.dport ||
++					    act->tunnel->key.tp_src ||
++					    act->tunnel->key.tp_dst) {
++						NL_SET_ERR_MSG_MOD(f->common.extack,
++							"NPPT extended outer IPv4 encap unavailable");
++						return -EOPNOTSUPP;
++					}
++					if (!tun_hdr) {
++						outer_proto = *ipv6 ? IPPROTO_IPV6 :
++								      IPPROTO_IPIP;
++						hlen = 20U;
++						flags |= ZX279133_WANID_UDP_F_RAW_IP;
++					} else if (tun_hdr == (*ipv6 ? ETH_P_IPV6 : ETH_P_IP)) {
++						/* Stateless GREv4 only: flags/ver == 0x0000. */
++						outer_proto = IPPROTO_GRE;
++						hlen = 24U;
++						flags |= ZX279133_WANID_UDP_F_GRE;
++					} else {
++						NL_SET_ERR_MSG_MOD(f->common.extack,
++							"NPPT rejects stateful/keyed GRE or unknown outer tunnel");
++						return -EOPNOTSUPP;
++					}
++				} else {
++					NL_SET_ERR_MSG_MOD(f->common.extack,
++						"NPPT unsupported outer IPv4 encap type");
++					return -EOPNOTSUPP;
++				}
++				if (*ipv6)
++					flags |= ZX279133_WANID_UDP_F_IPV6_IN;
+ 				spec->tun_udp = ZX279133_WANID_UDP_TUN_ENCAP;
++				spec->tun_udp_proto = outer_proto;
+ 				spec->tun_udp_hlen = hlen;
+-				spec->tun_udp_sip =
+-					be32_to_cpu(act->tunnel->key.u.ipv4.src);
+-				spec->tun_udp_dip =
+-					be32_to_cpu(act->tunnel->key.u.ipv4.dst);
+-				spec->tun_udp_sport =
+-					be16_to_cpu(act->tunnel->encap.sport);
+-				spec->tun_udp_dport =
+-					be16_to_cpu(act->tunnel->encap.dport);
++				spec->tun_udp_sip = be32_to_cpu(osip);
++				spec->tun_udp_dip = be32_to_cpu(odip);
++				spec->tun_udp_sport = outer_proto == IPPROTO_UDP ?
++					be16_to_cpu(act->tunnel->encap.sport) : 0;
++				spec->tun_udp_dport = outer_proto == IPPROTO_UDP ?
++					be16_to_cpu(act->tunnel->encap.dport) : 0;
+ 				spec->tun_udp_ttl = act->tunnel->key.ttl ?: 64;
+ 				spec->tun_udp_tos = act->tunnel->key.tos;
+-				spec->tun_udp_hdr =
+-					(u32)be64_to_cpu(act->tunnel->key.tun_id);
+-				spec->tun_udp_flags =
+-					(hlen == 32U ? ZX279133_WANID_UDP_F_GUE : 0U) |
+-					ZX279133_WANID_UDP_F_SPORT;
++				spec->tun_udp_hdr = tun_hdr;
++				spec->tun_udp_flags = flags;
+ 				spec->nat_users |= ZX279133_WANID_USER_UDP_TUN;
+ 			} else {
+ 				NL_SET_ERR_MSG_MOD(f->common.extack,
+-					"NPPT tunnel encap supports 4in6 or FOU/GUE UDP-IPv4 only");
++					"NPPT tunnel encap supports 4in6, IPIP, 6in4, GREv4 or FOU/GUE only");
+ 				return -EOPNOTSUPP;
+ 			}
+ 			break;
+ 		case FLOW_ACTION_TUNNEL_DECAP:
+-			if (*ipv6 || spec->tun_4in6 || spec->tun_udp) {
++			if (spec->tun_4in6 || spec->tun_udp) {
+ 				NL_SET_ERR_MSG_MOD(f->common.extack,
+-					"NPPT tunnel decap supports inner IPv4 single tunnel only");
++					"NPPT tunnel decap supports single tunnel only");
+ 				return -EOPNOTSUPP;
+ 			}
+-			if (act->tunnel &&
+-			    ip_tunnel_info_af(act->tunnel) == AF_INET &&
+-			    (act->tunnel->encap.type == TUNNEL_ENCAP_FOU ||
+-			     act->tunnel->encap.type == TUNNEL_ENCAP_GUE)) {
+-				u8 hlen = act->tunnel->encap.type ==
+-						  TUNNEL_ENCAP_GUE ?
+-					  32U : 28U;
++			if (act->tunnel) {
++				__be32 osip = act->tunnel->key.u.ipv4.src;
++				__be32 odip = act->tunnel->key.u.ipv4.dst;
++				u64 tun_id = be64_to_cpu(act->tunnel->key.tun_id);
++				u32 tun_hdr = (u32)tun_id;
++				u8 outer_proto, hlen, flags = 0;
+ 
+-				if (act->tunnel->encap.flags ||
+-				    !act->tunnel->key.u.ipv4.src ||
+-				    !act->tunnel->key.u.ipv4.dst ||
+-				    !act->tunnel->encap.sport ||
+-				    !act->tunnel->encap.dport ||
+-				    !zx279133_tun_udp_enabled(offload->np)) {
++				if (ip_tunnel_info_af(act->tunnel) != AF_INET ||
++				    tun_id > U32_MAX ||
++				    act->tunnel->options_len ||
++				    !ip_tunnel_flags_empty(act->tunnel->key.tun_flags) ||
++				    act->tunnel->encap.flags ||
++				    !osip || !odip ||
++				    ipv4_is_zeronet(osip) || ipv4_is_loopback(osip) ||
++				    ipv4_is_multicast(osip) || ipv4_is_lbcast(osip) ||
++				    ipv4_is_zeronet(odip) || ipv4_is_loopback(odip) ||
++				    ipv4_is_multicast(odip) || ipv4_is_lbcast(odip)) {
+ 					NL_SET_ERR_MSG_MOD(f->common.extack,
+-						"NPPT FOU/GUE decap unavailable or invalid peer");
++						"NPPT tunnel decap invalid outer IPv4 peer or flags");
++					return -EOPNOTSUPP;
++				}
++				if (act->tunnel->encap.type == TUNNEL_ENCAP_FOU ||
++				    act->tunnel->encap.type == TUNNEL_ENCAP_GUE) {
++					bool is_gue = act->tunnel->encap.type ==
++						      TUNNEL_ENCAP_GUE;
++
++					if (!act->tunnel->encap.sport ||
++					    !act->tunnel->encap.dport ||
++					    (*ipv6 ? !zx279133_tun_ext_enabled(offload->np) :
++						     !zx279133_tun_udp_enabled(offload->np))) {
++						NL_SET_ERR_MSG_MOD(f->common.extack,
++							"NPPT FOU/GUE decap unavailable or invalid peer");
++						return -EOPNOTSUPP;
++					}
++					if (is_gue) {
++						u32 want_gue = (u32)(*ipv6 ? IPPROTO_IPV6 :
++								     IPPROTO_IPIP) << 16;
++
++						if (!tun_hdr)
++							tun_hdr = want_gue;
++						else if (tun_hdr != want_gue)
++							return -EOPNOTSUPP;
++						flags |= ZX279133_WANID_UDP_F_GUE;
++					} else if (tun_hdr) {
++						return -EOPNOTSUPP;
++					}
++					outer_proto = IPPROTO_UDP;
++					hlen = is_gue ? 32U : 28U;
++					flags |= ZX279133_WANID_UDP_F_SPORT;
++				} else if (act->tunnel->encap.type == TUNNEL_ENCAP_NONE) {
++					if (!zx279133_tun_ext_enabled(offload->np) ||
++					    act->tunnel->encap.sport ||
++					    act->tunnel->encap.dport ||
++					    act->tunnel->key.tp_src ||
++					    act->tunnel->key.tp_dst) {
++						NL_SET_ERR_MSG_MOD(f->common.extack,
++							"NPPT extended outer IPv4 decap unavailable");
++						return -EOPNOTSUPP;
++					}
++					if (!tun_hdr) {
++						outer_proto = *ipv6 ? IPPROTO_IPV6 :
++								      IPPROTO_IPIP;
++						hlen = 20U;
++						flags |= ZX279133_WANID_UDP_F_RAW_IP;
++					} else if (tun_hdr == (*ipv6 ? ETH_P_IPV6 : ETH_P_IP)) {
++						/* Stateless GREv4 only: flags/ver == 0x0000. */
++						outer_proto = IPPROTO_GRE;
++						hlen = 24U;
++						flags |= ZX279133_WANID_UDP_F_GRE;
++					} else {
++						NL_SET_ERR_MSG_MOD(f->common.extack,
++							"NPPT rejects stateful/keyed GRE or unknown decap tunnel");
++						return -EOPNOTSUPP;
++					}
++				} else {
++					NL_SET_ERR_MSG_MOD(f->common.extack,
++						"NPPT unsupported tunnel decap type");
+ 					return -EOPNOTSUPP;
+ 				}
++				if (*ipv6)
++					flags |= ZX279133_WANID_UDP_F_IPV6_IN;
+ 				spec->tun_udp = ZX279133_WANID_UDP_TUN_DECAP;
++				spec->tun_udp_proto = outer_proto;
+ 				spec->tun_udp_hlen = hlen;
+-				spec->tun_udp_sip =
+-					be32_to_cpu(act->tunnel->key.u.ipv4.src);
+-				spec->tun_udp_dip =
+-					be32_to_cpu(act->tunnel->key.u.ipv4.dst);
+-				spec->tun_udp_sport =
+-					be16_to_cpu(act->tunnel->encap.sport);
+-				spec->tun_udp_dport =
+-					be16_to_cpu(act->tunnel->encap.dport);
+-				spec->tun_udp_hdr =
+-					(u32)be64_to_cpu(act->tunnel->key.tun_id);
+-				spec->tun_udp_flags =
+-					(hlen == 32U ? ZX279133_WANID_UDP_F_GUE : 0U) |
+-					ZX279133_WANID_UDP_F_SPORT;
++				spec->tun_udp_sip = be32_to_cpu(osip);
++				spec->tun_udp_dip = be32_to_cpu(odip);
++				spec->tun_udp_sport = outer_proto == IPPROTO_UDP ?
++					be16_to_cpu(act->tunnel->encap.sport) : 0;
++				spec->tun_udp_dport = outer_proto == IPPROTO_UDP ?
++					be16_to_cpu(act->tunnel->encap.dport) : 0;
++				spec->tun_udp_hdr = tun_hdr;
++				spec->tun_udp_flags = flags;
+ 				spec->nat_users |= ZX279133_WANID_USER_UDP_TUN;
+-			} else if (!act->tunnel &&
++			} else if (!*ipv6 &&
+ 				   zx279133_tun_4in6_enabled(offload->np)) {
+ 				spec->tun_4in6 = ZX279133_WANID_4IN6_DECAP;
+ 				spec->nat_users |= ZX279133_WANID_USER_4IN6;
+ 			} else {
+ 				NL_SET_ERR_MSG_MOD(f->common.extack,
+-					"NPPT tunnel decap supports 4in6 or FOU/GUE UDP-IPv4 only");
++					"NPPT tunnel decap supports 4in6, IPIP, 6in4, GREv4 or FOU/GUE only");
+ 				return -EOPNOTSUPP;
+ 			}
+ 			break;
+@@ -2152,17 +2270,34 @@
+ 			data->vlan_tci = out_dsa_pvid;
+ 		}
+ 	}
+-	if (f->mtu) {
+-		spec->egress_mtu = clamp_t(u32, f->mtu, 576U, 1996U);
+-	} else {
++	{
+ 		u32 dev_mtu = READ_ONCE(odev->mtu);
+ 		u32 encap_hlen = (*pppoe_sid ? PPPOE_SES_HLEN : 0U) +
+ 				 (spec->tun_4in6 == ZX279133_WANID_4IN6_ENCAP ?
+ 				  sizeof(struct ipv6hdr) : 0U) +
+ 				 (spec->tun_udp == ZX279133_WANID_UDP_TUN_ENCAP ?
+ 				  spec->tun_udp_hlen : 0U);
+-		u32 l3_mtu = dev_mtu > encap_hlen ? dev_mtu - encap_hlen : ETH_MIN_MTU;
+-		spec->egress_mtu = clamp_t(u32, l3_mtu, 576U, 1996U);
++		u32 min_mtu = *ipv6 ? IPV6_MIN_MTU : 576U;
++
++		if (spec->tun_udp == ZX279133_WANID_UDP_TUN_ENCAP &&
++		    (dev_mtu <= encap_hlen || dev_mtu - encap_hlen < min_mtu)) {
++			NL_SET_ERR_MSG_MOD(f->common.extack,
++				"NPPT tunnel outer IPv4 MTU below inner minimum");
++			return -EOPNOTSUPP;
++		}
++		if (f->mtu) {
++			if (spec->tun_udp == ZX279133_WANID_UDP_TUN_ENCAP &&
++			    f->mtu < min_mtu) {
++				NL_SET_ERR_MSG_MOD(f->common.extack,
++					"NPPT tunnel flow MTU below inner minimum");
++				return -EOPNOTSUPP;
++			}
++			spec->egress_mtu = clamp_t(u32, f->mtu, 576U, 1996U);
++		} else {
++			u32 l3_mtu = dev_mtu > encap_hlen ?
++				     dev_mtu - encap_hlen : ETH_MIN_MTU;
++			spec->egress_mtu = clamp_t(u32, l3_mtu, 576U, 1996U);
++		}
+ 	}
+ 	/*
+ 	 * Besides LAN <-> WAN, a flow may be routed between two LAN ports,
+@@ -2394,6 +2529,11 @@
+ 
+ 		if (!snat6 && !dnat6)
+ 			return 0;
++		if (spec->tun_udp) {
++			NL_SET_ERR_MSG_MOD(f->common.extack,
++				"NPPT NAT66 cannot be combined with Zone-G outer IPv4 tunnel");
++			return -EOPNOTSUPP;
++		}
+ 		if (!READ_ONCE(experimental_nat66)) {
+ 			NL_SET_ERR_MSG_MOD(f->common.extack,
+ 				"NPPT NAT66 offload is disabled; set experimental_nat66=1 to enable");
+@@ -2505,7 +2645,8 @@
+ 		 a->tun_udp_ttl == b->tun_udp_ttl &&
+ 		 a->tun_udp_tos == b->tun_udp_tos &&
+ 		 a->tun_udp_hdr == b->tun_udp_hdr &&
+-		 a->tun_udp_flags == b->tun_udp_flags)) &&
++		 a->tun_udp_flags == b->tun_udp_flags &&
++		 a->tun_udp_proto == b->tun_udp_proto)) &&
+ 	       a->nat_users == b->nat_users &&
+ 	       a->ingress == b->ingress && a->egress == b->egress &&
+ 	       a->ingress_base_ifindex == b->ingress_base_ifindex &&
+@@ -2629,7 +2770,8 @@
+ 		 a->tun_udp_ttl == b->tun_udp_ttl &&
+ 		 a->tun_udp_tos == b->tun_udp_tos &&
+ 		 a->tun_udp_hdr == b->tun_udp_hdr &&
+-		 a->tun_udp_flags == b->tun_udp_flags)) &&
++		 a->tun_udp_flags == b->tun_udp_flags &&
++		 a->tun_udp_proto == b->tun_udp_proto)) &&
+ 	       a->nat_users == b->nat_users &&
+ 	       a->ingress == b->ingress && a->egress == b->egress &&
+ 	       a->ingress_base_ifindex == b->ingress_base_ifindex &&
+@@ -3194,9 +3336,12 @@
+ 			ret = -EOPNOTSUPP;
+ 			goto out_free;
+ 		}
+-		if (!!spec.tun_udp != !!peer->tun_udp) {
++		if (!!spec.tun_udp != !!peer->tun_udp ||
++		    (spec.tun_udp &&
++		     (spec.tun_udp_proto != peer->spec.tun_udp_proto ||
++		      spec.tun_udp_hlen != peer->spec.tun_udp_hlen))) {
+ 			NL_SET_ERR_MSG_MOD(f->common.extack,
+-				"NPPT UDP tunnel reverse action does not match upstream peer");
++				"NPPT tunnel reverse action does not match upstream peer");
+ 			ret = -EOPNOTSUPP;
+ 			goto out_free;
+ 		}
+@@ -3350,6 +3495,7 @@
+ 		profile.tun_udp_tos = spec.tun_udp_tos;
+ 		profile.tun_udp_hdr = spec.tun_udp_hdr;
+ 		profile.tun_udp_flags = spec.tun_udp_flags;
++		profile.tun_udp_proto = spec.tun_udp_proto;
+ 	}
+ 	if (pppoe && entry->upstream) {
+ 		profile.pppoe = ZX279133_WANID_PPPOE_PUSH;
+@@ -4206,10 +4352,11 @@
+ 				   entry->stat, packets, bytes);
+ 		seq_putc(s, '\n');
+ 	}
+-	seq_printf(s, "udp_tun_stats encap_added=%llu decap_added=%llu flushes=%llu\n",
++	seq_printf(s, "udp_tun_stats encap_added=%llu decap_added=%llu flushes=%llu zfp_ext_tun=%u\n",
+ 		   offload->tun_udp_encap_added,
+ 		   offload->tun_udp_decap_added,
+-		   offload->tun_udp_flushes);
++		   offload->tun_udp_flushes,
++		   zx279133_tun_ext_enabled(offload->np) ? 1U : 0U);
+ 	zte_nppt_hosts_show(offload->np, s);
+ 	mutex_unlock(&offload->lock);
+ 	zte_nppt_end(offload->np);
+@@ -4345,7 +4492,8 @@
+ 			continue;
+ 
+ 		if (!entry->spec.pppoe_sid) {
+-			u8 fam = (entry->spec.ipv6 ||
++			u8 fam = ((entry->spec.ipv6 &&
++				   entry->spec.tun_udp != ZX279133_WANID_UDP_TUN_ENCAP) ||
+ 				  entry->spec.tun_4in6 == ZX279133_WANID_4IN6_ENCAP) ?
+ 				 ZX279133_DEAD_MAC_V6 : ZX279133_DEAD_MAC_V4;
+ 
+@@ -4358,6 +4506,38 @@
+ 			}
+ 		}
+ 
++		if (entry->spec.tun_udp) {
++			__be32 usip = cpu_to_be32(entry->spec.tun_udp_sip);
++			__be32 udip = cpu_to_be32(entry->spec.tun_udp_dip);
++			__be32 local_ip = entry->spec.tun_udp ==
++						  ZX279133_WANID_UDP_TUN_ENCAP ?
++					  usip : udip;
++
++			if (tun_flush_all || overflow ||
++			    !zx279133_ipv4_local_active(read_pnet(&entry->net),
++							local_ip))
++				match = true;
++			for (k = 0; !match && k < dead_cnt; k++) {
++				if (usip == dead[k] || udip == dead[k])
++					match = true;
++			}
++			if (!match && !entry->spec.pppoe_sid &&
++			    entry->spec.tun_udp == ZX279133_WANID_UDP_TUN_ENCAP) {
++				for (k = 0; !match && k < neigh_cnt; k++) {
++					if (neigh_ev[k].family != AF_INET ||
++					    udip != neigh_ev[k].v4)
++						continue;
++					if (!neigh_ev[k].valid ||
++					    !ether_addr_equal(
++						    entry->spec.data.eth.h_dest,
++						    neigh_ev[k].ha))
++						match = true;
++				}
++			}
++			if (match)
++				offload->tun_udp_flushes++;
++		}
++
+ 		if (entry->spec.ipv6) {
+ 			if (overflow6)
+ 				match = true;
+@@ -4378,7 +4558,8 @@
+ 				     ipv6_prefix_equal(&entry->spec.xlate_dst_v6, &dead6[k], plen)))
+ 					match = true;
+ 			}
+-			if (!match && !entry->spec.pppoe_sid) {
++			if (!match && !entry->spec.pppoe_sid &&
++			    entry->spec.tun_udp != ZX279133_WANID_UDP_TUN_ENCAP) {
+ 				for (k = 0; !match && k < neigh_cnt; k++) {
+ 					if (neigh_ev[k].family != AF_INET6 ||
+ 					    !ipv6_addr_equal(
+@@ -4397,38 +4578,6 @@
+ 			if (!zx279133_flow_entry_remove(offload, entry, index, NULL, true))
+ 				retired = true;
+ 			continue;
+-		}
+-
+-		if (entry->spec.tun_udp) {
+-			__be32 usip = cpu_to_be32(entry->spec.tun_udp_sip);
+-			__be32 udip = cpu_to_be32(entry->spec.tun_udp_dip);
+-			__be32 local_ip = entry->spec.tun_udp ==
+-						  ZX279133_WANID_UDP_TUN_ENCAP ?
+-					  usip : udip;
+-
+-			if (tun_flush_all || overflow ||
+-			    !zx279133_ipv4_local_active(read_pnet(&entry->net),
+-							local_ip))
+-				match = true;
+-			for (k = 0; !match && k < dead_cnt; k++) {
+-				if (usip == dead[k] || udip == dead[k])
+-					match = true;
+-			}
+-			if (!match && !entry->spec.pppoe_sid &&
+-			    entry->spec.tun_udp == ZX279133_WANID_UDP_TUN_ENCAP) {
+-				for (k = 0; !match && k < neigh_cnt; k++) {
+-					if (neigh_ev[k].family != AF_INET ||
+-					    udip != neigh_ev[k].v4)
+-						continue;
+-					if (!neigh_ev[k].valid ||
+-					    !ether_addr_equal(
+-						    entry->spec.data.eth.h_dest,
+-						    neigh_ev[k].ha))
+-						match = true;
+-				}
+-			}
+-			if (match)
+-				offload->tun_udp_flushes++;
+ 		}
+ 
+ 		if (entry->spec.tun_4in6) {
+@@ -4804,7 +4953,8 @@
+ 		return NOTIFY_DONE;
+ 	if (event != NETDEV_CHANGEADDR &&
+ 	    !(event == NETDEV_CHANGE &&
+-	      (dev->type == ARPHRD_TUNNEL || dev->type == ARPHRD_TUNNEL6)))
++	      (dev->type == ARPHRD_TUNNEL || dev->type == ARPHRD_TUNNEL6 ||
++	       dev->type == ARPHRD_SIT || dev->type == ARPHRD_IPGRE)))
+ 		return NOTIFY_DONE;
+ 
+ 	mutex_lock(&zx279133_offload_instances_lock);
+--- a/net/ipv6/sit.c
++++ b/net/ipv6/sit.c
+@@ -1399,6 +1399,14 @@
+ {
+ 	struct ip_tunnel *tunnel = netdev_priv(ctx->dev);
+ 	const struct iphdr *tiph = &tunnel->parms.iph;
++	u16 encap_type = READ_ONCE(tunnel->encap.type);
++	u16 encap_flags = READ_ONCE(tunnel->encap.flags);
++	__be16 encap_sport = READ_ONCE(tunnel->encap.sport);
++	__be16 encap_dport = READ_ONCE(tunnel->encap.dport);
++	int encap_hlen = READ_ONCE(tunnel->encap_hlen);
++	u8 fl4_proto = IPPROTO_IPV6;
++	u8 udp_hdr_len = 0;
++	__be32 udp_hdr = 0;
+ 	struct flowi4 fl4;
+ 	struct rtable *rt;
+ 	__be32 daddr;
+@@ -1408,8 +1416,27 @@
+ 		return -EOPNOTSUPP;
+ 
+ 	if ((ctx->dev->priv_flags & IFF_ISATAP) || tunnel->collect_md ||
+-	    tunnel->hlen != 0 || (tiph->tos & 0x1))
++	    READ_ONCE(tunnel->tun_hlen) != 0 || (tiph->tos & 0x1))
++		return -EOPNOTSUPP;
++
++	if (encap_type == TUNNEL_ENCAP_NONE) {
++		if (encap_hlen != 0 || READ_ONCE(tunnel->hlen) != 0)
++			return -EOPNOTSUPP;
++	} else if (encap_type == TUNNEL_ENCAP_FOU ||
++		   encap_type == TUNNEL_ENCAP_GUE) {
++		/* Fixed-size nocsum IPv6-inner UDP tunnel (28B FOU / 32B GUE). */
++		if (encap_flags || !encap_sport || !encap_dport)
++			return -EOPNOTSUPP;
++		udp_hdr_len = (encap_type == TUNNEL_ENCAP_GUE) ? 4U : 0U;
++		if (encap_hlen != (int)(sizeof(struct udphdr) + udp_hdr_len) ||
++		    READ_ONCE(tunnel->hlen) != encap_hlen)
++			return -EOPNOTSUPP;
++		fl4_proto = IPPROTO_UDP;
++		if (encap_type == TUNNEL_ENCAP_GUE)
++			udp_hdr = htonl((u32)IPPROTO_IPV6 << 16);
++	} else {
+ 		return -EOPNOTSUPP;
++	}
+ 
+ 	daddr = tiph->daddr;
+ 	if (!daddr) {
+@@ -1435,7 +1462,9 @@
+ 
+ 	flowi4_init_output(&fl4, tunnel->parms.link, tunnel->fwmark,
+ 			   tiph->tos & INET_DSCP_MASK, RT_SCOPE_UNIVERSE,
+-			   IPPROTO_IPV6, 0, daddr, tiph->saddr, 0, 0,
++			   fl4_proto, 0, daddr, tiph->saddr,
++			   encap_type ? encap_dport : 0,
++			   encap_type ? encap_sport : 0,
+ 			   sock_net_uid(dev_net(ctx->dev), NULL));
+ 	rt = ip_route_output_key(dev_net(ctx->dev), &fl4);
+ 	if (IS_ERR(rt))
+@@ -1461,6 +1490,11 @@
+ 	path->tun.inner_proto = IPPROTO_IPV6;
+ 	path->tun.tos = tiph->tos;
+ 	path->tun.ttl = ttl;
++	path->tun.udp_encap_type = encap_type;
++	path->tun.udp_sport = encap_type ? encap_sport : 0;
++	path->tun.udp_dport = encap_type ? encap_dport : 0;
++	path->tun.udp_hdr = udp_hdr;
++	path->tun.udp_hdr_len = udp_hdr_len;
+ 	path->tun.dst = &rt->dst;
+ 	path->dev = ctx->dev;
+ 
+--- a/net/netfilter/nf_flow_table_offload.c
++++ b/net/netfilter/nf_flow_table_offload.c
+@@ -694,7 +694,39 @@
+ 
+ 	entry->id = FLOW_ACTION_REDIRECT;
+ 	entry->dev = dev;
++
++	return 0;
++}
+ 
++static int flow_offload_fill_v4_tun(struct ip_tunnel_info *ti, u8 tuple_l3, u8 inner_proto,
++				    __be32 sip, __be32 dip, __be16 gre_flags, __be32 gre_key,
++				    u8 encap_type, u8 hdr_len, __be16 sport, __be16 dport,
++				    __be32 udp_hdr)
++{
++	bool is_v6 = tuple_l3 == NFPROTO_IPV6;
++	u8 raw = is_v6 ? IPPROTO_IPV6 : IPPROTO_IPIP;
++
++	if ((tuple_l3 != NFPROTO_IPV4 && !is_v6) || gre_flags || gre_key)
++		return -EOPNOTSUPP;
++	if (encap_type == TUNNEL_ENCAP_FOU || encap_type == TUNNEL_ENCAP_GUE) {
++		if (inner_proto != raw || !sport || !dport ||
++		    hdr_len != (encap_type == TUNNEL_ENCAP_GUE ? sizeof(__be32) : 0))
++			return -EOPNOTSUPP;
++		ti->key.tp_src = sport;
++		ti->key.tp_dst = dport;
++		ti->key.tun_id = cpu_to_be64(be32_to_cpu(udp_hdr));
++		ti->encap.type = encap_type;
++		ti->encap.sport = sport;
++		ti->encap.dport = dport;
++	} else if (encap_type == TUNNEL_ENCAP_NONE && !hdr_len && !sport && !dport &&
++		   (inner_proto == raw || inner_proto == IPPROTO_GRE)) {
++		if (inner_proto == IPPROTO_GRE)
++			ti->key.tun_id = cpu_to_be64(is_v6 ? ETH_P_IPV6 : ETH_P_IP);
++	} else {
++		return -EOPNOTSUPP;
++	}
++	ti->key.u.ipv4.src = sip;
++	ti->key.u.ipv4.dst = dip;
+ 	return 0;
+ }
+ 
+@@ -702,70 +734,49 @@
+ 				     enum flow_offload_tuple_dir dir,
+ 				     struct nf_flow_rule *flow_rule)
+ {
+-	const struct flow_offload_tuple *this_tuple;
++	const struct flow_offload_tuple *this_tuple = &flow->tuplehash[dir].tuple;
+ 	struct flow_action_entry *entry;
+ 	struct dst_entry *dst;
+ 
+-	this_tuple = &flow->tuplehash[dir].tuple;
+ 	if (this_tuple->out_tun.active) {
+-		memset(&flow_rule->tun_info, 0, sizeof(flow_rule->tun_info));
+-		if (this_tuple->out_tun.l3_proto == NFPROTO_IPV6 &&
+-		    this_tuple->out_tun.inner_proto == IPPROTO_IPIP) {
+-			flow_rule->tun_info.mode = IP_TUNNEL_INFO_TX |
+-						   IP_TUNNEL_INFO_IPV6;
+-			flow_rule->tun_info.key.u.ipv6.src =
+-				this_tuple->out_tun.src_v6;
+-			flow_rule->tun_info.key.u.ipv6.dst =
+-				this_tuple->out_tun.dst_v6;
+-			flow_rule->tun_info.key.tos = this_tuple->out_tun.tos;
+-			flow_rule->tun_info.key.ttl = this_tuple->out_tun.ttl;
+-			flow_rule->tun_info.key.label =
+-				this_tuple->out_tun.label;
+-		} else if (this_tuple->out_tun.l3_proto == NFPROTO_IPV4 &&
+-			   this_tuple->out_tun.inner_proto == IPPROTO_IPIP &&
+-			   (this_tuple->out_tun.udp_encap_type ==
+-				    TUNNEL_ENCAP_FOU ||
+-			    this_tuple->out_tun.udp_encap_type ==
+-				    TUNNEL_ENCAP_GUE)) {
+-			flow_rule->tun_info.mode = IP_TUNNEL_INFO_TX;
+-			flow_rule->tun_info.key.u.ipv4.src =
+-				this_tuple->out_tun.src_v4.s_addr;
+-			flow_rule->tun_info.key.u.ipv4.dst =
+-				this_tuple->out_tun.dst_v4.s_addr;
+-			flow_rule->tun_info.key.tos = this_tuple->out_tun.tos;
+-			flow_rule->tun_info.key.ttl = this_tuple->out_tun.ttl;
+-			flow_rule->tun_info.key.tp_src =
+-				this_tuple->out_tun.udp_sport;
+-			flow_rule->tun_info.key.tp_dst =
+-				this_tuple->out_tun.udp_dport;
+-			flow_rule->tun_info.key.tun_id = cpu_to_be64(
+-				be32_to_cpu(this_tuple->out_tun.udp_hdr));
+-			flow_rule->tun_info.encap.type =
+-				this_tuple->out_tun.udp_encap_type;
+-			flow_rule->tun_info.encap.sport =
+-				this_tuple->out_tun.udp_sport;
+-			flow_rule->tun_info.encap.dport =
+-				this_tuple->out_tun.udp_dport;
++		const struct flow_offload_out_tunnel *ot = &this_tuple->out_tun;
++		struct ip_tunnel_info *ti = &flow_rule->tun_info;
++
++		memset(ti, 0, sizeof(*ti));
++		if (ot->l3_proto == NFPROTO_IPV6 && ot->inner_proto == IPPROTO_IPIP) {
++			ti->mode = IP_TUNNEL_INFO_TX | IP_TUNNEL_INFO_IPV6;
++			ti->key.u.ipv6.src = ot->src_v6;
++			ti->key.u.ipv6.dst = ot->dst_v6;
++			ti->key.tos = ot->tos;
++			ti->key.ttl = ot->ttl;
++			ti->key.label = ot->label;
++		} else if (ot->l3_proto == NFPROTO_IPV4) {
++			int err = flow_offload_fill_v4_tun(
++				ti, this_tuple->l3proto, ot->inner_proto,
++				ot->src_v4.s_addr, ot->dst_v4.s_addr,
++				ot->gre_flags, ot->gre_key, ot->udp_encap_type,
++				ot->udp_hdr_len, ot->udp_sport, ot->udp_dport, ot->udp_hdr);
++			if (err)
++				return err;
++			ti->mode = IP_TUNNEL_INFO_TX;
++			ti->key.tos = ot->tos;
++			ti->key.ttl = ot->ttl;
+ 		} else {
+ 			return -EOPNOTSUPP;
+ 		}
+-
+ 		entry = flow_action_entry_next(flow_rule);
+ 		if (!entry)
+ 			return -E2BIG;
+ 		entry->id = FLOW_ACTION_TUNNEL_ENCAP;
+-		entry->tunnel = &flow_rule->tun_info;
++		entry->tunnel = ti;
+ 		return 0;
+ 	}
+-
+ 	if (this_tuple->xmit_type == FLOW_OFFLOAD_XMIT_DIRECT)
+ 		return 0;
+-
+ 	dst = this_tuple->dst_cache;
+ 	if (dst && dst->lwtstate) {
+-		struct ip_tunnel_info *tun_info;
++		struct ip_tunnel_info *tun_info = lwt_tun_info(dst->lwtstate);
+ 
+-		tun_info = lwt_tun_info(dst->lwtstate);
+ 		if (tun_info && (tun_info->mode & IP_TUNNEL_INFO_TX)) {
+ 			entry = flow_action_entry_next(flow_rule);
+ 			if (!entry)
+@@ -774,7 +785,6 @@
+ 			entry->tunnel = tun_info;
+ 		}
+ 	}
+-
+ 	return 0;
+ }
+ 
+@@ -782,47 +792,37 @@
+ 				     enum flow_offload_tuple_dir dir,
+ 				     struct nf_flow_rule *flow_rule)
+ {
+-	const struct flow_offload_tuple *this_tuple, *other_tuple;
++	const struct flow_offload_tuple *this_tuple = &flow->tuplehash[dir].tuple;
++	const struct flow_offload_tuple *other_tuple;
+ 	struct flow_action_entry *entry;
+ 	struct dst_entry *dst;
+ 
+-	this_tuple = &flow->tuplehash[dir].tuple;
+ 	if (this_tuple->tun_num == 1) {
+-		if (this_tuple->tun.l3_proto == NFPROTO_IPV6 &&
+-		    this_tuple->tun.inner_proto == IPPROTO_IPIP) {
++		const struct flow_offload_tunnel *it = &this_tuple->tun;
++		if (it->l3_proto == NFPROTO_IPV6 && it->inner_proto == IPPROTO_IPIP) {
+ 			entry = flow_action_entry_next(flow_rule);
+ 			if (!entry)
+ 				return -E2BIG;
+ 			entry->id = FLOW_ACTION_TUNNEL_DECAP;
+ 			return 0;
+ 		}
+-		if (this_tuple->tun.l3_proto == NFPROTO_IPV4 &&
+-		    this_tuple->tun.inner_proto == IPPROTO_IPIP &&
+-		    (this_tuple->tun.udp_encap_type == TUNNEL_ENCAP_FOU ||
+-		     this_tuple->tun.udp_encap_type == TUNNEL_ENCAP_GUE)) {
+-			memset(&flow_rule->tun_info, 0,
+-			       sizeof(flow_rule->tun_info));
+-			flow_rule->tun_info.key.u.ipv4.src =
+-				this_tuple->tun.src_v4.s_addr;
+-			flow_rule->tun_info.key.u.ipv4.dst =
+-				this_tuple->tun.dst_v4.s_addr;
+-			flow_rule->tun_info.key.tp_src =
+-				this_tuple->tun.udp_sport;
+-			flow_rule->tun_info.key.tp_dst =
+-				this_tuple->tun.udp_dport;
+-			flow_rule->tun_info.key.tun_id = cpu_to_be64(
+-				be32_to_cpu(this_tuple->tun.udp_hdr));
+-			flow_rule->tun_info.encap.type =
+-				this_tuple->tun.udp_encap_type;
+-			flow_rule->tun_info.encap.sport =
+-				this_tuple->tun.udp_sport;
+-			flow_rule->tun_info.encap.dport =
+-				this_tuple->tun.udp_dport;
++		if (it->l3_proto == NFPROTO_IPV4) {
++			struct ip_tunnel_info *ti = &flow_rule->tun_info;
++			int err;
++
++			memset(ti, 0, sizeof(*ti));
++			err = flow_offload_fill_v4_tun(
++				ti, this_tuple->l3proto, it->inner_proto,
++				it->src_v4.s_addr, it->dst_v4.s_addr,
++				it->flags, it->key, it->udp_encap_type,
++				it->udp_hdr_len, it->udp_sport, it->udp_dport, it->udp_hdr);
++			if (err)
++				return err;
+ 			entry = flow_action_entry_next(flow_rule);
+ 			if (!entry)
+ 				return -E2BIG;
+ 			entry->id = FLOW_ACTION_TUNNEL_DECAP;
+-			entry->tunnel = &flow_rule->tun_info;
++			entry->tunnel = ti;
+ 			return 0;
+ 		}
+ 		return -EOPNOTSUPP;
+@@ -1889,19 +1889,23 @@
+ 	return offload;
+ }
+ 
+-static bool nf_flow_offload_udp_tun_supported(u8 l3_proto, u8 inner_proto,
+-					      u8 encap_type, u8 hdr_len,
+-					      __be16 sport, __be16 dport)
+-{
+-	if (l3_proto != NFPROTO_IPV4 || inner_proto != IPPROTO_IPIP)
++static bool nf_flow_offload_v4_tun_supported(u8 tuple_l3, u8 l3_proto, u8 inner_proto,
++					     __be16 gre_flags, __be32 gre_key,
++					     u8 encap_type, u8 hdr_len,
++					     __be16 sport, __be16 dport)
++{
++	bool is_v6 = tuple_l3 == NFPROTO_IPV6;
++	u8 raw_proto = is_v6 ? IPPROTO_IPV6 : IPPROTO_IPIP;
++
++	if (l3_proto != NFPROTO_IPV4 || (tuple_l3 != NFPROTO_IPV4 && !is_v6) ||
++	    gre_flags || gre_key)
+ 		return false;
+-	if (!sport || !dport)
+-		return false;
+-	if (encap_type == TUNNEL_ENCAP_FOU)
+-		return hdr_len == 0;
+-	if (encap_type == TUNNEL_ENCAP_GUE)
+-		return hdr_len == sizeof(__be32);
+-	return false;
++	if (encap_type == TUNNEL_ENCAP_FOU || encap_type == TUNNEL_ENCAP_GUE)
++		return inner_proto == raw_proto && sport && dport &&
++		       hdr_len == (encap_type == TUNNEL_ENCAP_GUE ?
++				   sizeof(__be32) : 0);
++	return encap_type == TUNNEL_ENCAP_NONE && !hdr_len && !sport && !dport &&
++	       (inner_proto == raw_proto || inner_proto == IPPROTO_GRE);
+ }
+ 
+ static bool nf_flow_offload_tuple_tun_supported(const struct flow_offload_tuple *t)
+@@ -1914,24 +1918,20 @@
+ 	if (t->tun_num > 1 || (t->tun_num && t->out_tun.active))
+ 		return false;
+ 	if (t->tun_num == 1 &&
+-	    !(t->tun.l3_proto == NFPROTO_IPV6 &&
+-	      t->tun.inner_proto == IPPROTO_IPIP) &&
+-	    !nf_flow_offload_udp_tun_supported(t->tun.l3_proto,
+-					       t->tun.inner_proto,
+-					       t->tun.udp_encap_type,
+-					       t->tun.udp_hdr_len,
+-					       t->tun.udp_sport,
+-					       t->tun.udp_dport))
++	    !(t->tun.l3_proto == NFPROTO_IPV6 && t->tun.inner_proto == IPPROTO_IPIP) &&
++	    !nf_flow_offload_v4_tun_supported(t->l3proto, t->tun.l3_proto,
++					      t->tun.inner_proto, t->tun.flags,
++					      t->tun.key, t->tun.udp_encap_type,
++					      t->tun.udp_hdr_len, t->tun.udp_sport,
++					      t->tun.udp_dport))
+ 		return false;
+ 	if (t->out_tun.active &&
+-	    !(t->out_tun.l3_proto == NFPROTO_IPV6 &&
+-	      t->out_tun.inner_proto == IPPROTO_IPIP) &&
+-	    !nf_flow_offload_udp_tun_supported(t->out_tun.l3_proto,
+-					       t->out_tun.inner_proto,
+-					       t->out_tun.udp_encap_type,
+-					       t->out_tun.udp_hdr_len,
+-					       t->out_tun.udp_sport,
+-					       t->out_tun.udp_dport))
++	    !(t->out_tun.l3_proto == NFPROTO_IPV6 && t->out_tun.inner_proto == IPPROTO_IPIP) &&
++	    !nf_flow_offload_v4_tun_supported(t->l3proto, t->out_tun.l3_proto,
++					      t->out_tun.inner_proto, t->out_tun.gre_flags,
++					      t->out_tun.gre_key, t->out_tun.udp_encap_type,
++					      t->out_tun.udp_hdr_len, t->out_tun.udp_sport,
++					      t->out_tun.udp_dport))
+ 		return false;
+ 	return true;
+ }

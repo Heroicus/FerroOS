@@ -1,0 +1,2232 @@
+From: FerroOS Kernel Team <dev@ferroos.local>
+Subject: [PATCH] net: zx279133: IDM <-> BTTL SEC zero-copy UDP-GCM fastpath
+
+Implement the FerroOS Phase-2 encrypted + obfuscated arbitrary-port UDP-GCM
+fastpath on raw IDM page_pool frames and a dedicated L3 tunnel netdev
+(`zx_sec_udp`) while strictly coexisting with WOE, SQM, and TUN-XDP:
+
+1. Guard the IDM RX intercept hook in zx279133-idm.c behind
+   DEFINE_STATIC_KEY_FALSE(zx279133_sec_udp_key) (single patched-out NOP
+   when disabled) with endian-safe host-order EtherType/VLAN/PPPoE/UDP
+   parsing and strict udp_len <= ip_pay_len bounds checking.
+2. Register an ARPHRD_NONE L3 netdev rtnl_link_ops (`kind = "zx_sec_udp"`)
+   strictly outside rtnl_lock & ctl_lock whose ndo_start_xmit encrypts 100%
+   of TX packets via BTTL SEC HW AES-128-GCM (fail-closed drop if no SA,
+   zero plaintext fallback; direct L2 IDM TX or L3 routed ip_local_out /
+   ip6_local_out for PPPoE/VLAN WANs).
+3. Enforce strict 64B-aligned page_pool DMA span & tail guard contract,
+   RFC 6479 1024-bit anti-replay window (pre-check before BTTL submit,
+   commit only after ZX_PD_STATUS_OK), RCU dual-slot key_id 0/1 rotation
+   with memzero_explicit(), ARPHRD_NONE-only RX delivery, and deadlock-free
+   root-only 0600 debugfs /sys/kernel/debug/zx279133-sec-udp/{status,ctl}.
+
+Signed-off-by: FerroOS Kernel Team <dev@ferroos.local>
+---
+--- a/drivers/net/ethernet/zte/Makefile
++++ b/drivers/net/ethernet/zte/Makefile
+@@ -14,7 +14,7 @@
+ 
+ npu-y += zx279133-host.o zx279133-native.o zx279133-meter.o zx279133-qos.o \
+ 	 zx279133-wifi.o zx279133-woe.o zx279133-qca-woe.o \
+-	 zx279133-fttr.o
++	 zx279133-fttr.o zx279133-sec-udp.o
+ 
+ obj-$(CONFIG_ZTE_ZX279133_LAN_CONDUIT) += zx279133-lan-conduit.o
+ obj-$(CONFIG_ZTE_ZX279133_RTL8372N) += zx279133-rtl8372n.o
+--- a/drivers/net/ethernet/zte/zx279133-idm.c
++++ b/drivers/net/ethernet/zte/zx279133-idm.c
+@@ -34,6 +34,15 @@
+ 
+ #include "zx279133.h"
+ 
++DECLARE_STATIC_KEY_FALSE(zx279133_sec_udp_key);
++void zx279133_sec_udp_init(struct zx279133_eth *eth);
++void zx279133_sec_udp_exit(struct zx279133_eth *eth);
++bool zx279133_sec_udp_rx_intercept(struct zx279133_eth *eth,
++				   struct napi_struct *napi,
++				   struct page *page, void *data, u16 len,
++				   u32 word1, bool lan_source);
++void zx279133_sec_udp_rx_flush(struct zx279133_eth *eth);
++
+ static inline void zx279133_ndev_rx_stats_add(struct net_device *dev,
+ 					      unsigned int len)
+ {
+@@ -1474,6 +1483,7 @@
+ 	struct net_device *ndev = eth->ndev;
+ 	void __iomem *idm = eth->base + ZX279133_IDM_BASE;
+ 	bool wifi_trap_pending = false;
++	bool sec_udp_pending = false;
+ 	u16 refill = 0;
+ 	u16 rx_work = 0;
+ 
+@@ -1877,6 +1887,15 @@
+ 					skip_tun_wifi = true;
+ 			}
+ 
++			if (static_branch_unlikely(&zx279133_sec_udp_key) &&
++			    !xdp_ran && !usb_frame && !is_short_wifi_trap &&
++			    zx279133_sec_udp_rx_intercept(eth, napi, page,
++							  data, len, word1,
++							  lan_source)) {
++				sec_udp_pending = true;
++				goto release_desc;
++			}
++
+ 			if (!xdp_ran && tun_ctx && !skip_tun_wifi && !usb_frame &&
+ 			    zx279133_idm_rx_try_tun(eth, tun_ctx, secondary,
+ 						    queue, page, data, len,
+@@ -2417,6 +2436,8 @@
+ 
+ 	if (wifi_trap_pending)
+ 		zx279133_wifi_rx_trap_raw_flush(eth, napi);
++	if (unlikely(sec_udp_pending))
++		zx279133_sec_udp_rx_flush(eth);
+ 
+ 	return rx_work;
+ }
+@@ -3219,6 +3240,7 @@
+ 			xsk_clear_rx_need_wakeup(eth->xsk_pool);
+ 	}
+ 	eth->rx_prepared = true;
++	zx279133_sec_udp_init(eth);
+ 	return 0;
+ 
+ err_put_pages:
+@@ -3228,6 +3250,7 @@
+ 
+ void zx279133_idm_rx_release(struct zx279133_eth *eth)
+ {
++	zx279133_sec_udp_exit(eth);
+ 	cancel_delayed_work_sync(&eth->rx_refill_work);
+ 	zx279133_idm_rx_put_active_pages(eth);
+ 	eth->rx_prepared = false;
+--- /dev/null
++++ b/drivers/net/ethernet/zte/zx279133-sec-udp.c
+@@ -0,0 +1,2127 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * FerroOS Phase-2 ZX279133 IDM <-> BTTL SEC Zero-Copy UDP-GCM Fastpath.
++ *
++ * Wire format (docs/NPU_PROXY_BTTL_PHASE2_SPEC.md §2):
++ *   Outer L2 (+VLAN/+PPPoE) | Outer IPv4/6 | Outer UDP (8B, csum=0) |
++ *   Ferro-SEC Header (16B, obfuscated via ChaCha-QR mask16(hdr_mask_key, icv)) |
++ *   In-place AES-128-GCM Ciphertext (+ optional pad) | 16B GCM ICV
++ *
++ * Buffer contract (4 KiB owned IDM page_pool / order-0 page, §3):
++ *   [0x000 .. 0x03F] (64B)  : CPU-only op metadata (never DMA'd)
++ *   [0x040 .. 0x0FF] (192B) : Outer L2/VLAN/PPPoE + IP + UDP + Ferro-SEC hdr
++ *   [0x100 .. 0x6FF] (1536B): Payload + 16B GCM ICV (IDM RX offset == 0x100)
++ *   [0x700 .. 0x73F] (64B)  : Dedicated 64B DMA tail guard (zero skb_shared_info)
++ *
++ * L3 tunnel netdev (`ip link add npu0 type zx_sec_udp`):
++ *   - ARPHRD_NONE, IFF_POINTOPOINT | IFF_NOARP.
++ *   - ndo_start_xmit encrypts 100% of TX traffic via BTTL SEC HW AES-128-GCM
++ *     and drops fail-closed when no SA is installed (zero plaintext fallback).
++ *   - rtnl_link_ops registered asynchronously via work_struct & unregistered
++ *     via devm action strictly OUTSIDE rtnl_lock and ctl_lock.
++ */
++
++#include <linux/atomic.h>
++#include <linux/bitmap.h>
++#include <linux/bitops.h>
++#include <linux/capability.h>
++#include <linux/debugfs.h>
++#include <linux/device.h>
++#include <linux/dma-mapping.h>
++#include <linux/etherdevice.h>
++#include <linux/hex.h>
++#include <linux/if_arp.h>
++#include <linux/if_ether.h>
++#include <linux/if_vlan.h>
++#include <linux/in.h>
++#include <linux/in6.h>
++#include <linux/inet.h>
++#include <linux/ip.h>
++#include <linux/ipv6.h>
++#include <linux/jump_label.h>
++#include <linux/kernel.h>
++#include <linux/mm.h>
++#include <linux/module.h>
++#include <linux/mutex.h>
++#include <linux/netdevice.h>
++#include <linux/percpu.h>
++#include <linux/rcupdate.h>
++#include <linux/refcount.h>
++#include <linux/seq_file.h>
++#include <linux/skbuff.h>
++#include <linux/slab.h>
++#include <linux/spinlock.h>
++#include <linux/string.h>
++#include <linux/uaccess.h>
++#include <linux/udp.h>
++#include <linux/unaligned.h>
++#include <linux/wait.h>
++#include <linux/workqueue.h>
++#include <linux/zx279133_sec_direct.h>
++
++#include <net/addrconf.h>
++#include <net/checksum.h>
++#include <net/dsa.h>
++#include <net/dst.h>
++#include <net/flow.h>
++#include <net/ip.h>
++#include <net/ip6_checksum.h>
++#include <net/ip6_route.h>
++#include <net/ipv6.h>
++#include <net/net_namespace.h>
++#include <net/page_pool/helpers.h>
++#include <net/route.h>
++#include <net/rtnetlink.h>
++#include <net/xdp.h>
++
++#include "zx279133.h"
++
++#define ZX_SEC_UDP_DBG_DIR		"zx279133-sec-udp"
++#define ZX_SEC_UDP_LINK_KIND		"zx_sec_udp"
++
++/* Ferro-SEC wire header constants (docs/NPU_PROXY_BTTL_PHASE2_SPEC.md §2.1) */
++#define ZX_SEC_UDP_HDR_LEN		16U
++#define ZX_SEC_UDP_ICV_LEN		16U
++#define ZX_SEC_UDP_VER			1U
++#define ZX_SEC_UDP_FLAG_OBFS		BIT(0)
++#define ZX_SEC_UDP_FLAG_CTRL		BIT(1)
++#define ZX_SEC_UDP_MAX_PAD		63U
++#define ZX_SEC_UDP_PROTO_IPV4		4U
++#define ZX_SEC_UDP_PROTO_IPV6		41U
++#define ZX_SEC_UDP_REKEY_SEQ_LIMIT	(1ULL << 31)
++#define ZX_SEC_UDP_PPP_IP		0x0021U
++#define ZX_SEC_UDP_PPP_IPV6		0x0057U
++#define ZX_SEC_UDP_PPPOE_HDR_LEN	8U
++
++/* 4 KiB IDM page_pool 64B-aligned zero-copy contract (§3) */
++#define ZX_SEC_UDP_META_OFF		0x000U
++#define ZX_SEC_UDP_META_LEN		0x040U
++#define ZX_SEC_UDP_HEADROOM_OFF		0x040U
++#define ZX_SEC_UDP_HEADROOM_LEN		0x0c0U
++#define ZX_SEC_UDP_PAYLOAD_OFF		0x100U
++#define ZX_SEC_UDP_PAYLOAD_MAX		0x600U
++#define ZX_SEC_UDP_TAIL_GUARD_OFF	0x700U
++#define ZX_SEC_UDP_TAIL_GUARD_LEN	0x040U
++#define ZX_SEC_UDP_TX_DMA_LEN		(ZX_SEC_UDP_PAYLOAD_MAX + ZX_SEC_UDP_TAIL_GUARD_LEN)
++#define ZX_SEC_UDP_DMA_ALIGN		64U
++
++/* RFC 6479 1024-bit anti-replay window (§5.1) */
++#define ZX_SEC_UDP_REPLAY_WIN		1024U
++#define ZX_SEC_UDP_SLOTS		2U
++
++enum zx_sec_udp_link_state {
++	ZX_SEC_UDP_LINK_UNREG = 0,
++	ZX_SEC_UDP_LINK_REG = 1,
++	ZX_SEC_UDP_LINK_UNLOADING = 2,
++};
++
++/* Prototypes shared with zx279133-idm.c without touching zx279133.h */
++void zx279133_sec_udp_init(struct zx279133_eth *eth);
++void zx279133_sec_udp_exit(struct zx279133_eth *eth);
++bool zx279133_sec_udp_rx_intercept(struct zx279133_eth *eth,
++				   struct napi_struct *napi,
++				   struct page *page, void *data, u16 len,
++				   u32 word1, bool lan_source);
++void zx279133_sec_udp_rx_flush(struct zx279133_eth *eth);
++int zx279133_sec_udp_tx_submit_page(struct zx279133_eth *eth,
++				    struct page *page, u16 pay_off,
++				    u16 inner_len, u8 inner_proto);
++
++DEFINE_STATIC_KEY_FALSE(zx279133_sec_udp_key);
++
++struct zx_sec_udp_hdr_fields {
++	u8  ver;
++	u8  flags;
++	u8  key_id;
++	u8  pad_len;
++	u8  inner_proto;
++	u32 spi;
++	u64 seq64;
++};
++
++struct zx_sec_udp_outer_info {
++	bool is_v6;
++	const void *src_ip;
++	u16 sport;
++	u16 dport;
++	u16 udp_pay_len;
++	u16 ct_icv_len;
++	u32 wire_hdr_off;
++	u32 pay_off;
++};
++
++struct zx_sec_udp_replay {
++	spinlock_t lock;
++	u64 seq_max;
++	unsigned long bitmap[BITS_TO_LONGS(ZX_SEC_UDP_REPLAY_WIN)];
++};
++
++union zx_sec_udp_addr {
++	__be32 v4;
++	struct in6_addr v6;
++};
++
++struct zx_sec_udp_slot {
++	struct rcu_head rcu;
++	refcount_t refcnt;
++	struct zx_sec_direct_sa *tx_sa;
++	struct zx_sec_direct_sa *rx_sa;
++	u8  tx_salt[ZX_SEC_DIRECT_SALT_LEN];
++	u8  rx_salt[ZX_SEC_DIRECT_SALT_LEN];
++	u8  hdr_mask_key[ZX_SEC_DIRECT_HDR_MASK_KEY_LEN];
++	u32 spi;
++	u8  key_id;
++	bool outer_v6;
++	u16 local_port;
++	u16 remote_port;
++	bool has_remote_ip;
++	bool has_local_ip;
++	union zx_sec_udp_addr remote_ip;
++	union zx_sec_udp_addr local_ip;
++	u8 outer_dmac[ETH_ALEN];
++	u8 outer_smac[ETH_ALEN];
++	bool has_outer_l2;
++	char dev_name[IFNAMSIZ];
++	atomic64_t tx_seq;
++	struct zx_sec_udp_replay replay;
++};
++
++/* Lives in CPU-only scratch [0x000 .. 0x03F] of the owned 4 KiB page (exact 64B) */
++struct zx_sec_udp_op_ctx {
++	struct zx279133_eth *eth;
++	struct page *page;
++	struct zx_sec_udp_slot *slot;
++	u64 seq64;
++	dma_addr_t sec_dma;
++	struct net_device *tun_dev;
++	u16 pay_off;
++	u16 pay_len;
++	u8  dir;
++	u8  inner_proto;
++	u8  pad_len;
++	u8  flags;
++	u8  from_page_pool;
++	u8  rsv[3];
++	u32 word1;
++};
++
++struct zx_sec_udp_pcpu_batch {
++	struct zx_sec_direct_op ops[ZX_SEC_DIRECT_MAX_BATCH];
++	struct zx_sec_udp_slot *slot;
++	struct zx279133_eth *eth;
++	unsigned int count;
++};
++
++struct zx_sec_udp_state {
++	struct mutex ctl_lock;
++	struct zx279133_eth *eth;
++	struct dentry *dbg_dir;
++	struct zx_sec_udp_slot __rcu *slots[ZX_SEC_UDP_SLOTS];
++	u8 active_tx_kid;
++	bool key_enabled;
++	atomic_t devm_bound;
++	atomic_t link_ops_state;
++	struct work_struct link_reg_work;
++	struct zx_sec_udp_pcpu_batch __percpu *rx_batch;
++	atomic_t inflight_ops;
++	wait_queue_head_t drain_wq;
++	atomic64_t tx_pkts;
++	atomic64_t rx_pkts;
++	atomic64_t icv_err;
++	atomic64_t replay_drop;
++	atomic64_t zc_inplace;
++	atomic64_t db_batch_submits;
++	atomic64_t fallback;
++};
++
++static void zx_sec_udp_link_reg_work_fn(struct work_struct *work);
++
++static struct zx_sec_udp_state zx_sec_udp_g = {
++	.ctl_lock = __MUTEX_INITIALIZER(zx_sec_udp_g.ctl_lock),
++	.drain_wq = __WAIT_QUEUE_HEAD_INITIALIZER(zx_sec_udp_g.drain_wq),
++	.link_reg_work = __WORK_INITIALIZER(zx_sec_udp_g.link_reg_work,
++					    zx_sec_udp_link_reg_work_fn),
++};
++
++/* === Pure Wire Format, Outer Parser, Obfuscation, Replay & Page Contract === */
++
++static inline u32 zx_sec_udp_rotl32(u32 v, unsigned int n)
++{
++	return (v << n) | (v >> (32U - n));
++}
++
++static inline void zx_sec_udp_chacha_qr(u32 *a, u32 *b, u32 *c, u32 *d)
++{
++	*a += *b;
++	*d ^= *a;
++	*d = zx_sec_udp_rotl32(*d, 16);
++	*c += *d;
++	*b ^= *c;
++	*b = zx_sec_udp_rotl32(*b, 12);
++	*a += *b;
++	*d ^= *a;
++	*d = zx_sec_udp_rotl32(*d, 8);
++	*c += *d;
++	*b ^= *c;
++	*b = zx_sec_udp_rotl32(*b, 7);
++}
++
++/*
++ * Derive 16-byte wire header obfuscation mask from (hdr_mask_key[16], icv[16]).
++ * 4 ChaCha quarter-round double-rounds with feed-forward: <15 ns CPU, zero DMA,
++ * bit-exact symmetric between TX and RX.
++ */
++static void zx_sec_udp_hdr_mask16(const u8 key[16], const u8 icv[16],
++				  u8 mask_out[16])
++{
++	u32 k0 = get_unaligned_le32(key + 0);
++	u32 k1 = get_unaligned_le32(key + 4);
++	u32 k2 = get_unaligned_le32(key + 8);
++	u32 k3 = get_unaligned_le32(key + 12);
++	u32 x0 = get_unaligned_le32(icv + 0) ^ k0 ^ 0x46534543U;
++	u32 x1 = get_unaligned_le32(icv + 4) ^ k1 ^ 0x61707865U;
++	u32 x2 = get_unaligned_le32(icv + 8) ^ k2 ^ 0x3320646eU;
++	u32 x3 = get_unaligned_le32(icv + 12) ^ k3 ^ 0x79622d32U;
++	u32 s0 = x0, s1 = x1, s2 = x2, s3 = x3;
++	unsigned int r;
++
++	for (r = 0; r < 4; r++) {
++		zx_sec_udp_chacha_qr(&x0, &x1, &x2, &x3);
++		zx_sec_udp_chacha_qr(&x1, &x2, &x3, &x0);
++	}
++	put_unaligned_le32((x0 + s0) ^ k0, mask_out + 0);
++	put_unaligned_le32((x1 + s1) ^ k1, mask_out + 4);
++	put_unaligned_le32((x2 + s2) ^ k2, mask_out + 8);
++	put_unaligned_le32((x3 + s3) ^ k3, mask_out + 12);
++}
++
++static inline void zx_sec_udp_hdr_xor16(u8 dst[16], const u8 src[16],
++					const u8 mask[16])
++{
++	unsigned int i;
++
++	for (i = 0; i < ZX_SEC_UDP_HDR_LEN; i++)
++		dst[i] = src[i] ^ mask[i];
++}
++
++static inline void zx_sec_udp_hdr_encode(u8 out[16],
++					 const struct zx_sec_udp_hdr_fields *f)
++{
++	u32 w0 = ((u32)(f->ver & 0x0fU) << 28) |
++		 ((u32)(f->flags & 0x0fU) << 24) |
++		 ((u32)f->key_id << 16) |
++		 ((u32)f->pad_len << 8) |
++		 (u32)f->inner_proto;
++
++	put_unaligned_be32(w0, out + 0);
++	put_unaligned_be32(f->spi, out + 4);
++	put_unaligned_be64(f->seq64, out + 8);
++}
++
++static inline void zx_sec_udp_hdr_decode(const u8 in[16],
++					 struct zx_sec_udp_hdr_fields *f)
++{
++	u32 w0 = get_unaligned_be32(in + 0);
++
++	f->ver = (u8)((w0 >> 28) & 0x0fU);
++	f->flags = (u8)((w0 >> 24) & 0x0fU);
++	f->key_id = (u8)((w0 >> 16) & 0xffU);
++	f->pad_len = (u8)((w0 >> 8) & 0xffU);
++	f->inner_proto = (u8)(w0 & 0xffU);
++	f->spi = get_unaligned_be32(in + 4);
++	f->seq64 = get_unaligned_be64(in + 8);
++}
++
++static inline void zx_sec_udp_build_iv(u8 iv[12], const u8 salt[4], u64 seq64)
++{
++	memcpy(iv, salt, 4);
++	put_unaligned_be64(seq64, iv + 4);
++}
++
++/*
++ * Endian-safe outer L2 (+802.1Q/802.1AD VLAN +PPPoE) + IPv4/IPv6 + UDP parser.
++ * Uses host-order u16 EtherTypes throughout (never mixes get_unaligned_be16
++ * with htons() __be16 constants) and enforces udp_len <= ip_pay_len so padded
++ * Ethernet frames cannot spoof UDP payload lengths past IP bounds.
++ */
++static bool zx_sec_udp_parse_outer(const u8 *frame, u16 len,
++				   struct zx_sec_udp_outer_info *out)
++{
++	u32 off = ETH_HLEN;
++	u16 proto;
++	u16 ip_pay_len = 0;
++	u16 udp_len, sport, dport;
++	const void *src_ip = NULL;
++	bool is_v6 = false;
++
++	if (unlikely(!frame || len < ETH_HLEN + 20U + 8U +
++		     ZX_SEC_UDP_HDR_LEN + 1U + ZX_SEC_UDP_ICV_LEN))
++		return false;
++
++	proto = get_unaligned_be16(frame + 2U * ETH_ALEN);
++	if (proto == ETH_P_8021Q || proto == ETH_P_8021AD) {
++		if (len < off + VLAN_HLEN)
++			return false;
++		proto = get_unaligned_be16(frame + off + 2U);
++		off += VLAN_HLEN;
++		if (proto == ETH_P_8021Q) {
++			if (len < off + VLAN_HLEN)
++				return false;
++			proto = get_unaligned_be16(frame + off + 2U);
++			off += VLAN_HLEN;
++		}
++	}
++	if (proto == ETH_P_PPP_SES) {
++		u16 ppp_proto;
++
++		if (len < off + ZX_SEC_UDP_PPPOE_HDR_LEN)
++			return false;
++		ppp_proto = get_unaligned_be16(frame + off + 6U);
++		off += ZX_SEC_UDP_PPPOE_HDR_LEN;
++		if (ppp_proto == ZX_SEC_UDP_PPP_IP)
++			proto = ETH_P_IP;
++		else if (ppp_proto == ZX_SEC_UDP_PPP_IPV6)
++			proto = ETH_P_IPV6;
++		else
++			return false;
++	}
++
++	if (proto == ETH_P_IP) {
++		u8 ver_ihl, ip_proto;
++		u16 ip_tot, frag_off;
++
++		if (len < off + 20U + 8U)
++			return false;
++		ver_ihl = frame[off];
++		if ((ver_ihl >> 4) != 4U || (ver_ihl & 0x0fU) != 5U)
++			return false;
++		ip_proto = frame[off + 9U];
++		if (ip_proto != IPPROTO_UDP)
++			return false;
++		frag_off = get_unaligned_be16(frame + off + 6U);
++		if (frag_off & (IP_MF | IP_OFFSET))
++			return false;
++		ip_tot = get_unaligned_be16(frame + off + 2U);
++		if (ip_tot < 20U + 8U || off + ip_tot > len)
++			return false;
++		ip_pay_len = ip_tot - 20U;
++		src_ip = frame + off + 12U;
++		off += 20U;
++		is_v6 = false;
++	} else if (proto == ETH_P_IPV6) {
++		u16 v6_pay;
++
++		if (len < off + 40U + 8U)
++			return false;
++		if ((frame[off] >> 4) != 6U || frame[off + 6U] != IPPROTO_UDP)
++			return false;
++		v6_pay = get_unaligned_be16(frame + off + 4U);
++		if (v6_pay < 8U || off + 40U + v6_pay > len)
++			return false;
++		ip_pay_len = v6_pay;
++		src_ip = frame + off + 8U;
++		off += 40U;
++		is_v6 = true;
++	} else {
++		return false;
++	}
++
++	sport = get_unaligned_be16(frame + off + 0U);
++	dport = get_unaligned_be16(frame + off + 2U);
++	udp_len = get_unaligned_be16(frame + off + 4U);
++	if (udp_len < 8U + ZX_SEC_UDP_HDR_LEN + 1U + ZX_SEC_UDP_ICV_LEN ||
++	    udp_len > ip_pay_len || off + udp_len > len)
++		return false;
++
++	out->is_v6 = is_v6;
++	out->src_ip = src_ip;
++	out->sport = sport;
++	out->dport = dport;
++	out->udp_pay_len = udp_len - 8U;
++	out->ct_icv_len = out->udp_pay_len - ZX_SEC_UDP_HDR_LEN;
++	out->wire_hdr_off = off + 8U;
++	out->pay_off = ZX_SEC_UDP_PAYLOAD_OFF + off + 8U + ZX_SEC_UDP_HDR_LEN;
++	return true;
++}
++
++/*
++ * Validate 64B-aligned page_pool DMA span safety & tail guard invariant:
++ *   - Sync range starts >= 0x100 (never touches [0x000..0x03F] op metadata or
++ *     [0x040..0x0FF] outer header headroom).
++ *   - Sync range ends <= 0x740 (within 64B tail guard [0x700..0x73F]) and
++ *     leaves >= 512B at page end so skb_shared_info can never be clobbered.
++ */
++static inline bool zx_sec_udp_dma_span_safe(u32 pay_off, u32 pay_span_len,
++					    u32 page_size,
++					    u32 *out_sync_off,
++					    u32 *out_sync_len)
++{
++	u32 sync_off, dma_span;
++
++	if (pay_off < ZX_SEC_UDP_PAYLOAD_OFF || !pay_span_len ||
++	    pay_span_len > ZX_SEC_UDP_PAYLOAD_MAX || page_size < 4096U)
++		return false;
++
++	sync_off = round_down(pay_off, ZX_SEC_UDP_DMA_ALIGN);
++	dma_span = ALIGN((pay_off - sync_off) + pay_span_len,
++			 ZX_SEC_UDP_DMA_ALIGN);
++	if (sync_off < ZX_SEC_UDP_PAYLOAD_OFF)
++		return false;
++	if (sync_off + dma_span >
++	    ZX_SEC_UDP_TAIL_GUARD_OFF + ZX_SEC_UDP_TAIL_GUARD_LEN)
++		return false;
++	if (sync_off + dma_span > page_size - 512U)
++		return false;
++
++	if (out_sync_off)
++		*out_sync_off = sync_off;
++	if (out_sync_len)
++		*out_sync_len = dma_span;
++	return true;
++}
++
++/*
++ * RFC 6479 1024-bit anti-replay window:
++ *   - bit 0 represents seq_max; bit d (0..1023) represents seq_max - d.
++ *   - Pre-check is strictly read-only so spoofed ICV-fail packets NEVER shift
++ *     seq_max or pollute bitmap.
++ *   - Commit runs ONLY AFTER BTTL SEC returns ZX_PD_STATUS_OK (status == 0).
++ */
++static bool zx_sec_udp_replay_check_locked(const struct zx_sec_udp_replay *win,
++					   u64 seq)
++{
++	u64 diff;
++
++	if (unlikely(!seq))
++		return false;
++	if (seq > win->seq_max)
++		return true;
++	diff = win->seq_max - seq;
++	if (diff >= ZX_SEC_UDP_REPLAY_WIN)
++		return false;
++	return !test_bit((unsigned long)diff, win->bitmap);
++}
++
++static bool zx_sec_udp_replay_commit_locked(struct zx_sec_udp_replay *win,
++					    u64 seq)
++{
++	u64 diff;
++
++	if (unlikely(!seq))
++		return false;
++	if (seq > win->seq_max) {
++		u64 shift = seq - win->seq_max;
++
++		if (!win->seq_max || shift >= ZX_SEC_UDP_REPLAY_WIN)
++			bitmap_zero(win->bitmap, ZX_SEC_UDP_REPLAY_WIN);
++		else
++			bitmap_shift_left(win->bitmap, win->bitmap,
++					  (unsigned int)shift,
++					  ZX_SEC_UDP_REPLAY_WIN);
++		set_bit(0, win->bitmap);
++		win->seq_max = seq;
++		return true;
++	}
++	diff = win->seq_max - seq;
++	if (diff >= ZX_SEC_UDP_REPLAY_WIN)
++		return false;
++	return !test_and_set_bit((unsigned long)diff, win->bitmap);
++}
++
++static bool zx_sec_udp_replay_check(struct zx_sec_udp_replay *win, u64 seq)
++{
++	unsigned long flags;
++	bool ok;
++
++	spin_lock_irqsave(&win->lock, flags);
++	ok = zx_sec_udp_replay_check_locked(win, seq);
++	spin_unlock_irqrestore(&win->lock, flags);
++	return ok;
++}
++
++static bool zx_sec_udp_replay_commit(struct zx_sec_udp_replay *win, u64 seq)
++{
++	unsigned long flags;
++	bool ok;
++
++	spin_lock_irqsave(&win->lock, flags);
++	ok = zx_sec_udp_replay_commit_locked(win, seq);
++	spin_unlock_irqrestore(&win->lock, flags);
++	return ok;
++}
++
++/* ==================== Slot Lifecycle & Page Recycling ===================== */
++
++static void zx_sec_udp_recycle_page(struct page *page)
++{
++	struct page_pool *pp;
++	netmem_ref netmem;
++
++	if (unlikely(!page || !page_pool_page_is_pp(page)))
++		return;
++	netmem = page_to_netmem(page);
++	pp = netmem_get_pp(netmem);
++	if (unlikely(!pp ||
++		     atomic_long_read(netmem_get_pp_ref_count_ref(netmem)) < 1))
++		return;
++	page_pool_put_full_page(pp, page, false);
++}
++
++static void zx_sec_udp_release_page(struct page *page, bool from_page_pool)
++{
++	if (from_page_pool)
++		zx_sec_udp_recycle_page(page);
++	else if (page)
++		__free_page(page);
++}
++
++static void zx_sec_udp_slot_rcu_free(struct rcu_head *rcu)
++{
++	struct zx_sec_udp_slot *slot =
++		container_of(rcu, struct zx_sec_udp_slot, rcu);
++
++	zx_ipsec_direct_sa_free(slot->tx_sa);
++	zx_ipsec_direct_sa_free(slot->rx_sa);
++	memzero_explicit(slot, sizeof(*slot));
++	kfree(slot);
++}
++
++static inline void zx_sec_udp_slot_put(struct zx_sec_udp_slot *slot)
++{
++	if (slot && refcount_dec_and_test(&slot->refcnt))
++		call_rcu(&slot->rcu, zx_sec_udp_slot_rcu_free);
++}
++
++static inline void zx_sec_udp_inflight_dec(void)
++{
++	if (atomic_dec_and_test(&zx_sec_udp_g.inflight_ops))
++		wake_up_all(&zx_sec_udp_g.drain_wq);
++}
++
++/* ================== Completion Callbacks (BTTL SEC PD0) =================== */
++
++static const struct net_device_ops zx_sec_udp_netdev_ops;
++
++static void zx_sec_udp_dec_done_cb(void *cb_ctx, int status)
++{
++	struct zx_sec_udp_op_ctx ctx = *(struct zx_sec_udp_op_ctx *)cb_ctx;
++	u8 *page_va = page_address(ctx.page);
++	u8 *inner_ptr;
++	u16 plain_len, inner_len;
++	struct net_device *rx_dev = NULL;
++	struct sk_buff *skb;
++
++	if (unlikely(status != 0)) {
++		if (status == -EBADMSG)
++			atomic64_inc(&zx_sec_udp_g.icv_err);
++		else
++			atomic64_inc(&zx_sec_udp_g.fallback);
++		zx_sec_udp_recycle_page(ctx.page);
++		goto out_put;
++	}
++
++	/* Commit anti-replay bit ONLY AFTER valid GCM ICV (ZX_PD_STATUS_OK) */
++	if (unlikely(!zx_sec_udp_replay_commit(&ctx.slot->replay, ctx.seq64))) {
++		atomic64_inc(&zx_sec_udp_g.replay_drop);
++		zx_sec_udp_recycle_page(ctx.page);
++		goto out_put;
++	}
++
++	plain_len = ctx.pay_len - ZX_SEC_UDP_ICV_LEN;
++	if (unlikely(ctx.pad_len >= plain_len)) {
++		atomic64_inc(&zx_sec_udp_g.icv_err);
++		zx_sec_udp_recycle_page(ctx.page);
++		goto out_put;
++	}
++	inner_len = plain_len - ctx.pad_len;
++	if (unlikely(ctx.flags & ZX_SEC_UDP_FLAG_CTRL)) {
++		atomic64_inc(&zx_sec_udp_g.rx_pkts);
++		zx_sec_udp_recycle_page(ctx.page);
++		goto out_put;
++	}
++
++	inner_ptr = page_va + ctx.pay_off;
++	if (ctx.inner_proto == ZX_SEC_UDP_PROTO_IPV4) {
++		const struct iphdr *iph = (const struct iphdr *)inner_ptr;
++
++		if (unlikely(inner_len < sizeof(*iph) || iph->version != 4 ||
++			     ntohs(iph->tot_len) > inner_len)) {
++			atomic64_inc(&zx_sec_udp_g.icv_err);
++			zx_sec_udp_recycle_page(ctx.page);
++			goto out_put;
++		}
++		inner_len = ntohs(iph->tot_len);
++	} else if (ctx.inner_proto == ZX_SEC_UDP_PROTO_IPV6) {
++		const struct ipv6hdr *ip6h = (const struct ipv6hdr *)inner_ptr;
++		u16 v6_tot;
++
++		if (unlikely(inner_len < sizeof(*ip6h) || ip6h->version != 6)) {
++			atomic64_inc(&zx_sec_udp_g.icv_err);
++			zx_sec_udp_recycle_page(ctx.page);
++			goto out_put;
++		}
++		v6_tot = sizeof(*ip6h) + ntohs(ip6h->payload_len);
++		if (unlikely(v6_tot > inner_len)) {
++			atomic64_inc(&zx_sec_udp_g.icv_err);
++			zx_sec_udp_recycle_page(ctx.page);
++			goto out_put;
++		}
++		inner_len = v6_tot;
++	} else {
++		atomic64_inc(&zx_sec_udp_g.fallback);
++		zx_sec_udp_recycle_page(ctx.page);
++		goto out_put;
++	}
++
++	skb = build_skb(page_va, ZX279133_RX_PAGE_SIZE);
++	if (unlikely(!skb)) {
++		atomic64_inc(&zx_sec_udp_g.fallback);
++		zx_sec_udp_recycle_page(ctx.page);
++		goto out_put;
++	}
++	skb_mark_for_recycle(skb);
++	skb_reserve(skb, ctx.pay_off);
++	skb_put(skb, inner_len);
++	skb->protocol = (ctx.inner_proto == ZX_SEC_UDP_PROTO_IPV4) ?
++			htons(ETH_P_IP) : htons(ETH_P_IPV6);
++	skb->ip_summed = CHECKSUM_NONE;
++	skb_reset_mac_header(skb);
++	skb_reset_network_header(skb);
++
++	/*
++	 * Inject decrypted inner L3 packet ONLY into the configured ARPHRD_NONE
++	 * L3 tunnel netdev (`zx_sec_udp`). NEVER fall back to `ctx.eth->ndev`
++	 * (`ARPHRD_ETHER`) with an L3-only skb.
++	 */
++	rcu_read_lock();
++	if (ctx.slot->dev_name[0])
++		rx_dev = dev_get_by_name_rcu(&init_net, ctx.slot->dev_name);
++	if (likely(rx_dev && rx_dev->netdev_ops == &zx_sec_udp_netdev_ops &&
++		   rx_dev->type == ARPHRD_NONE && netif_running(rx_dev))) {
++		skb->dev = rx_dev;
++		dev_sw_netstats_rx_add(rx_dev, inner_len);
++		atomic64_inc(&zx_sec_udp_g.rx_pkts);
++		netif_rx(skb);
++	} else {
++		atomic64_inc(&zx_sec_udp_g.fallback);
++		dev_kfree_skb_any(skb);
++	}
++	rcu_read_unlock();
++
++out_put:
++	zx_sec_udp_slot_put(ctx.slot);
++	zx_sec_udp_inflight_dec();
++}
++
++static bool zx_sec_udp_tx_routed_skb(const struct zx_sec_udp_op_ctx *ctx,
++				     u8 *page_va, const u8 obfs_hdr[16])
++{
++	const struct zx_sec_udp_slot *slot = ctx->slot;
++	u16 udp_len = sizeof(struct udphdr) + ZX_SEC_UDP_HDR_LEN +
++		      ctx->pay_len + ZX_SEC_UDP_ICV_LEN;
++	u16 l3_hdr_len = slot->outer_v6 ? sizeof(struct ipv6hdr) :
++					  sizeof(struct iphdr);
++	u32 l3_off = ctx->pay_off - ZX_SEC_UDP_HDR_LEN -
++		     sizeof(struct udphdr) - l3_hdr_len;
++	u32 total_len = l3_hdr_len + udp_len;
++	struct sk_buff *skb;
++	u8 *p;
++
++	if (unlikely(!slot->has_remote_ip ||
++		     ctx->pay_off < ZX_SEC_UDP_HEADROOM_OFF +
++				    l3_hdr_len + sizeof(struct udphdr) +
++				    ZX_SEC_UDP_HDR_LEN))
++		return false;
++
++	p = page_va + l3_off;
++	if (!slot->outer_v6) {
++		struct iphdr *iph = (struct iphdr *)p;
++		struct udphdr *uh = (struct udphdr *)(p + sizeof(*iph));
++		struct flowi4 fl4 = {
++			.daddr = slot->remote_ip.v4,
++			.saddr = slot->has_local_ip ? slot->local_ip.v4 : 0,
++			.flowi4_proto = IPPROTO_UDP,
++			.fl4_sport = htons(slot->local_port),
++			.fl4_dport = htons(slot->remote_port),
++		};
++		struct rtable *rt;
++
++		rt = ip_route_output_key(&init_net, &fl4);
++		if (IS_ERR(rt))
++			return false;
++		if (unlikely(ctx->tun_dev && rt->dst.dev == ctx->tun_dev)) {
++			ip_rt_put(rt);
++			return false;
++		}
++
++		memset(iph, 0, sizeof(*iph));
++		iph->version = 4;
++		iph->ihl = 5;
++		iph->tot_len = htons((u16)total_len);
++		iph->frag_off = htons(IP_DF);
++		iph->ttl = 64;
++		iph->protocol = IPPROTO_UDP;
++		iph->saddr = fl4.saddr;
++		iph->daddr = slot->remote_ip.v4;
++		iph->check = ip_fast_csum((const unsigned char *)iph, iph->ihl);
++
++		uh->source = htons(slot->local_port);
++		uh->dest = htons(slot->remote_port);
++		uh->len = htons(udp_len);
++		uh->check = 0;
++		memcpy(p + sizeof(*iph) + sizeof(*uh), obfs_hdr,
++		       ZX_SEC_UDP_HDR_LEN);
++
++		skb = build_skb(page_va,
++				ctx->from_page_pool ? ZX279133_RX_PAGE_SIZE :
++						      PAGE_SIZE);
++		if (unlikely(!skb)) {
++			ip_rt_put(rt);
++			return false;
++		}
++		if (ctx->from_page_pool)
++			skb_mark_for_recycle(skb);
++		skb_reserve(skb, l3_off);
++		skb_put(skb, total_len);
++		skb->protocol = htons(ETH_P_IP);
++		skb->ip_summed = CHECKSUM_NONE;
++		skb_reset_mac_header(skb);
++		skb_reset_network_header(skb);
++		skb_set_transport_header(skb, sizeof(*iph));
++		skb_dst_set(skb, &rt->dst);
++		ip_local_out(&init_net, NULL, skb);
++		return true;
++	}
++
++#if IS_REACHABLE(CONFIG_IPV6)
++	{
++		struct ipv6hdr *ip6h = (struct ipv6hdr *)p;
++		struct udphdr *uh = (struct udphdr *)(p + sizeof(*ip6h));
++		struct flowi6 fl6 = {
++			.daddr = slot->remote_ip.v6,
++			.saddr = slot->has_local_ip ? slot->local_ip.v6 :
++						      in6addr_any,
++			.flowi6_proto = IPPROTO_UDP,
++			.fl6_sport = htons(slot->local_port),
++			.fl6_dport = htons(slot->remote_port),
++		};
++		struct dst_entry *dst;
++
++		dst = ip6_route_output(&init_net, NULL, &fl6);
++		if (IS_ERR(dst))
++			return false;
++		if (unlikely(dst->error ||
++			     (ctx->tun_dev && dst->dev == ctx->tun_dev))) {
++			dst_release(dst);
++			return false;
++		}
++		if (!slot->has_local_ip &&
++		    ipv6_dev_get_saddr(&init_net, dst->dev, &fl6.daddr, 0,
++				       &fl6.saddr)) {
++			dst_release(dst);
++			return false;
++		}
++
++		memset(ip6h, 0, sizeof(*ip6h));
++		ip6h->version = 6;
++		ip6h->payload_len = htons(udp_len);
++		ip6h->nexthdr = IPPROTO_UDP;
++		ip6h->hop_limit = 64;
++		ip6h->saddr = fl6.saddr;
++		ip6h->daddr = slot->remote_ip.v6;
++
++		uh->source = htons(slot->local_port);
++		uh->dest = htons(slot->remote_port);
++		uh->len = htons(udp_len);
++		uh->check = 0;
++		memcpy(p + sizeof(*ip6h) + sizeof(*uh), obfs_hdr,
++		       ZX_SEC_UDP_HDR_LEN);
++		uh->check = csum_ipv6_magic(&ip6h->saddr, &ip6h->daddr,
++					    udp_len, IPPROTO_UDP,
++					    csum_partial(uh, udp_len, 0));
++		if (!uh->check)
++			uh->check = CSUM_MANGLED_0;
++
++		skb = build_skb(page_va,
++				ctx->from_page_pool ? ZX279133_RX_PAGE_SIZE :
++						      PAGE_SIZE);
++		if (unlikely(!skb)) {
++			dst_release(dst);
++			return false;
++		}
++		if (ctx->from_page_pool)
++			skb_mark_for_recycle(skb);
++		skb_reserve(skb, l3_off);
++		skb_put(skb, total_len);
++		skb->protocol = htons(ETH_P_IPV6);
++		skb->ip_summed = CHECKSUM_NONE;
++		skb_reset_mac_header(skb);
++		skb_reset_network_header(skb);
++		skb_set_transport_header(skb, sizeof(*ip6h));
++		skb_dst_set(skb, dst);
++		ip6_local_out(&init_net, NULL, skb);
++		return true;
++	}
++#else
++	return false;
++#endif
++}
++
++static void zx_sec_udp_enc_done_cb(void *cb_ctx, int status)
++{
++	struct zx_sec_udp_op_ctx ctx = *(struct zx_sec_udp_op_ctx *)cb_ctx;
++	struct device *sec_dev;
++	u8 *page_va = page_address(ctx.page);
++	struct zx_sec_udp_hdr_fields hf;
++	u8 plain_hdr[ZX_SEC_UDP_HDR_LEN];
++	u8 mask[ZX_SEC_UDP_HDR_LEN];
++	u8 obfs_hdr[ZX_SEC_UDP_HDR_LEN];
++	u16 udp_len, l3_len, frame_len, outer_hdr_len;
++	u32 hdr_start;
++	u8 *p;
++
++	static_assert(sizeof(struct xdp_frame) <= ZX_SEC_UDP_HEADROOM_OFF);
++
++	if (!ctx.from_page_pool) {
++		sec_dev = zx_ipsec_direct_dma_dev();
++		if (sec_dev && ctx.sec_dma)
++			dma_unmap_page(sec_dev, ctx.sec_dma,
++				       ZX_SEC_UDP_TX_DMA_LEN,
++				       DMA_BIDIRECTIONAL);
++	}
++
++	if (unlikely(status != 0)) {
++		atomic64_inc(&zx_sec_udp_g.fallback);
++		if (ctx.tun_dev)
++			dev_core_stats_tx_dropped_inc(ctx.tun_dev);
++		zx_sec_udp_release_page(ctx.page, ctx.from_page_pool);
++		goto out_put;
++	}
++
++	/* Obfuscate 16B Ferro-SEC header using produced 16B GCM ICV */
++	hf.ver = ZX_SEC_UDP_VER;
++	hf.flags = ctx.flags | ZX_SEC_UDP_FLAG_OBFS;
++	hf.key_id = ctx.slot->key_id;
++	hf.pad_len = ctx.pad_len;
++	hf.inner_proto = ctx.inner_proto;
++	hf.spi = ctx.slot->spi;
++	hf.seq64 = ctx.seq64;
++	zx_sec_udp_hdr_encode(plain_hdr, &hf);
++	zx_sec_udp_hdr_mask16(ctx.slot->hdr_mask_key,
++			      page_va + ctx.pay_off + ctx.pay_len, mask);
++	zx_sec_udp_hdr_xor16(obfs_hdr, plain_hdr, mask);
++
++	/*
++	 * Direct Ethernet L2 XDP fastpath ONLY for single-port non-DSA owned
++	 * page_pool pages with pinned dmac/smac. ALL zx_sec_udp netdev TX and
++	 * multi-port/DSA boards route via zx_sec_udp_tx_routed_skb() for live
++	 * ARP/ND, DSA tags, VLAN, PPPoE, and PMTU (zero blackhole).
++	 */
++	if (ctx.from_page_pool && ctx.eth && !ctx.eth->multi_port_mode &&
++	    !netdev_uses_dsa(ctx.eth->ndev) && ctx.slot->has_outer_l2 &&
++	    ctx.slot->has_remote_ip && ctx.slot->has_local_ip &&
++	    netif_running(ctx.eth->ndev)) {
++		l3_len = ctx.slot->outer_v6 ? sizeof(struct ipv6hdr) :
++					      sizeof(struct iphdr);
++		outer_hdr_len = ETH_HLEN + l3_len + sizeof(struct udphdr) +
++				ZX_SEC_UDP_HDR_LEN;
++		if (unlikely(ctx.pay_off < ZX_SEC_UDP_HEADROOM_OFF + outer_hdr_len))
++			goto err_drop;
++
++		hdr_start = ctx.pay_off - outer_hdr_len;
++		p = page_va + hdr_start;
++		ether_addr_copy(p, ctx.slot->outer_dmac);
++		ether_addr_copy(p + ETH_ALEN, ctx.slot->outer_smac);
++		put_unaligned_be16(ctx.slot->outer_v6 ? ETH_P_IPV6 : ETH_P_IP,
++				   p + 2U * ETH_ALEN);
++		p += ETH_HLEN;
++
++		udp_len = sizeof(struct udphdr) + ZX_SEC_UDP_HDR_LEN +
++			  ctx.pay_len + ZX_SEC_UDP_ICV_LEN;
++		if (ctx.slot->outer_v6) {
++			struct ipv6hdr *ip6h = (struct ipv6hdr *)p;
++
++			memset(ip6h, 0, sizeof(*ip6h));
++			ip6h->version = 6;
++			ip6h->payload_len = htons(udp_len);
++			ip6h->nexthdr = IPPROTO_UDP;
++			ip6h->hop_limit = 64;
++			ip6h->saddr = ctx.slot->local_ip.v6;
++			ip6h->daddr = ctx.slot->remote_ip.v6;
++			p += sizeof(*ip6h);
++		} else {
++			struct iphdr *iph = (struct iphdr *)p;
++
++			memset(iph, 0, sizeof(*iph));
++			iph->version = 4;
++			iph->ihl = 5;
++			iph->tot_len = htons(sizeof(*iph) + udp_len);
++			iph->frag_off = htons(IP_DF);
++			iph->ttl = 64;
++			iph->protocol = IPPROTO_UDP;
++			iph->saddr = ctx.slot->local_ip.v4;
++			iph->daddr = ctx.slot->remote_ip.v4;
++			iph->check = ip_fast_csum((const unsigned char *)iph,
++						  iph->ihl);
++			p += sizeof(*iph);
++		}
++
++		{
++			struct udphdr *uh = (struct udphdr *)p;
++
++			uh->source = htons(ctx.slot->local_port);
++			uh->dest = htons(ctx.slot->remote_port);
++			uh->len = htons(udp_len);
++			uh->check = 0;
++			memcpy(p + sizeof(*uh), obfs_hdr, ZX_SEC_UDP_HDR_LEN);
++#if IS_REACHABLE(CONFIG_IPV6)
++			if (ctx.slot->outer_v6) {
++				uh->check = csum_ipv6_magic(&ctx.slot->local_ip.v6,
++							    &ctx.slot->remote_ip.v6,
++							    udp_len, IPPROTO_UDP,
++							    csum_partial(uh, udp_len, 0));
++				if (!uh->check)
++					uh->check = CSUM_MANGLED_0;
++			}
++#endif
++		}
++
++		frame_len = outer_hdr_len + ctx.pay_len + ZX_SEC_UDP_ICV_LEN;
++		{
++			struct xdp_buff xdp;
++			struct xdp_frame *xdpf;
++
++			xdp_init_buff(&xdp, ZX279133_RX_PAGE_SIZE,
++				      &ctx.eth->xdp_rxq[0]);
++			xdp_prepare_buff(&xdp, page_va, hdr_start, frame_len,
++					 false);
++			xdpf = xdp_convert_buff_to_frame(&xdp);
++			if (unlikely(!xdpf ||
++				     zx279133_xdp_enqueue(ctx.eth, xdpf))) {
++				if (xdpf)
++					xdp_return_frame(xdpf);
++				else
++					zx_sec_udp_recycle_page(ctx.page);
++				goto err_count;
++			}
++			zx279133_xdp_flush(ctx.eth);
++		}
++	} else {
++		if (unlikely(!zx_sec_udp_tx_routed_skb(&ctx, page_va, obfs_hdr)))
++			goto err_drop;
++	}
++
++	if (ctx.tun_dev)
++		dev_sw_netstats_tx_add(ctx.tun_dev, 1, ctx.pay_len);
++	atomic64_inc(&zx_sec_udp_g.tx_pkts);
++	goto out_put;
++
++err_drop:
++	zx_sec_udp_release_page(ctx.page, ctx.from_page_pool);
++err_count:
++	atomic64_inc(&zx_sec_udp_g.fallback);
++	if (ctx.tun_dev)
++		dev_core_stats_tx_dropped_inc(ctx.tun_dev);
++
++out_put:
++	if (ctx.tun_dev)
++		dev_put(ctx.tun_dev);
++	zx_sec_udp_slot_put(ctx.slot);
++	zx_sec_udp_inflight_dec();
++}
++
++/* ==================== IDM RX Intercept & Batch Flush ====================== */
++
++static void zx_sec_udp_flush_pcpu(struct zx_sec_udp_pcpu_batch *batch)
++{
++	struct zx_sec_udp_slot *slot = batch->slot;
++	unsigned int cnt = batch->count;
++	unsigned int submitted, i;
++	int ret;
++
++	if (!cnt || !slot) {
++		batch->count = 0;
++		batch->slot = NULL;
++		return;
++	}
++
++	atomic_add((int)cnt, &zx_sec_udp_g.inflight_ops);
++	ret = zx_ipsec_direct_submit_batch(slot->rx_sa, batch->ops, cnt,
++					   zx_sec_udp_dec_done_cb);
++	submitted = (ret > 0) ? (unsigned int)ret : 0U;
++	if (submitted) {
++		atomic64_inc(&zx_sec_udp_g.db_batch_submits);
++		atomic64_add(submitted, &zx_sec_udp_g.zc_inplace);
++	}
++	if (unlikely(submitted < cnt)) {
++		atomic64_add(cnt - submitted, &zx_sec_udp_g.fallback);
++		for (i = submitted; i < cnt; i++) {
++			struct zx_sec_udp_op_ctx *ctx = batch->ops[i].cb_ctx;
++
++			zx_sec_udp_recycle_page(ctx->page);
++			zx_sec_udp_slot_put(ctx->slot);
++			zx_sec_udp_inflight_dec();
++		}
++	}
++
++	batch->count = 0;
++	batch->slot = NULL;
++	batch->eth = NULL;
++}
++
++static bool zx_sec_udp_slot_matches_outer(const struct zx_sec_udp_slot *slot,
++					  bool is_v6, const void *src_ip,
++					  u16 sport, u16 dport)
++{
++	if (!slot || slot->outer_v6 != is_v6 || dport != slot->local_port)
++		return false;
++	if (slot->remote_port && sport != slot->remote_port)
++		return false;
++	if (slot->has_remote_ip) {
++		if (is_v6) {
++			if (memcmp(src_ip, &slot->remote_ip.v6, 16) != 0)
++				return false;
++		} else {
++			if (*(const __be32 *)src_ip != slot->remote_ip.v4)
++				return false;
++		}
++	}
++	return true;
++}
++
++static bool zx_sec_udp_try_deobfuscate(const struct zx_sec_udp_slot *slot,
++				       const u8 wire_hdr[16],
++				       const u8 icv[16],
++				       u8 plain_hdr[16],
++				       struct zx_sec_udp_hdr_fields *hf)
++{
++	u8 mask[ZX_SEC_UDP_HDR_LEN];
++
++	zx_sec_udp_hdr_mask16(slot->hdr_mask_key, icv, mask);
++	zx_sec_udp_hdr_xor16(plain_hdr, wire_hdr, mask);
++	zx_sec_udp_hdr_decode(plain_hdr, hf);
++
++	if (hf->ver != ZX_SEC_UDP_VER ||
++	    hf->key_id != slot->key_id ||
++	    hf->spi != slot->spi ||
++	    hf->pad_len > ZX_SEC_UDP_MAX_PAD)
++		return false;
++	if (!(hf->flags & ZX_SEC_UDP_FLAG_CTRL) &&
++	    hf->inner_proto != ZX_SEC_UDP_PROTO_IPV4 &&
++	    hf->inner_proto != ZX_SEC_UDP_PROTO_IPV6)
++		return false;
++	return true;
++}
++
++/*
++ * Intercept encrypted inbound Ferro-SEC UDP-GCM packets directly on raw IDM RX
++ * page_pool pages before napi_build_skb(). Guarded in zx279133-idm.c behind
++ * static_branch_unlikely(&zx279133_sec_udp_key) for zero runtime overhead when
++ * disabled.
++ */
++bool zx279133_sec_udp_rx_intercept(struct zx279133_eth *eth,
++				   struct napi_struct *napi,
++				   struct page *page, void *data, u16 len,
++				   u32 word1, bool lan_source)
++{
++	const u8 *frame = data;
++	struct zx_sec_udp_outer_info outer = {};
++	const u8 *wire_hdr, *icv;
++	struct zx_sec_udp_slot *matched = NULL;
++	struct zx_sec_udp_hdr_fields hf = {};
++	u8 plain_hdr[ZX_SEC_UDP_HDR_LEN];
++	u8 active_kid, cand_idx;
++	struct zx_sec_udp_op_ctx *op_ctx;
++	struct zx_sec_udp_pcpu_batch *batch;
++	struct zx_sec_direct_op *dop;
++	dma_addr_t page_dma;
++
++	(void)napi;
++	if (unlikely(lan_source || !page || !data || !zx_sec_udp_g.rx_batch))
++		return false;
++
++	if (!zx_sec_udp_parse_outer(frame, len, &outer))
++		return false;
++
++	wire_hdr = frame + outer.wire_hdr_off;
++	icv = wire_hdr + outer.udp_pay_len - ZX_SEC_UDP_ICV_LEN;
++
++	/* Match active slot first, then grace-period slot (key_id in {0, 1}) */
++	rcu_read_lock();
++	active_kid = READ_ONCE(zx_sec_udp_g.active_tx_kid) & 1U;
++	for (cand_idx = 0; cand_idx < ZX_SEC_UDP_SLOTS; cand_idx++) {
++		u8 kid = active_kid ^ cand_idx;
++		struct zx_sec_udp_slot *s =
++			rcu_dereference(zx_sec_udp_g.slots[kid]);
++
++		if (!zx_sec_udp_slot_matches_outer(s, outer.is_v6, outer.src_ip,
++						   outer.sport, outer.dport))
++			continue;
++		if (!zx_sec_udp_try_deobfuscate(s, wire_hdr, icv,
++						plain_hdr, &hf))
++			continue;
++		if (refcount_inc_not_zero(&s->refcnt)) {
++			matched = s;
++			break;
++		}
++	}
++	rcu_read_unlock();
++
++	if (!matched)
++		return false;
++
++	/* Pre-check RFC 6479 1024-bit anti-replay window BEFORE BTTL submission */
++	if (unlikely(!zx_sec_udp_replay_check(&matched->replay, hf.seq64))) {
++		atomic64_inc(&zx_sec_udp_g.replay_drop);
++		zx_sec_udp_slot_put(matched);
++		zx_sec_udp_recycle_page(page);
++		return true;
++	}
++
++	/* Enforce strict 64B-aligned page_pool DMA span & tail guard contract */
++	if (unlikely(!zx_sec_udp_dma_span_safe(outer.pay_off, outer.ct_icv_len,
++					       ZX279133_RX_PAGE_SIZE,
++					       NULL, NULL))) {
++		atomic64_inc(&zx_sec_udp_g.fallback);
++		zx_sec_udp_slot_put(matched);
++		return false;
++	}
++
++	page_dma = page_pool_get_dma_addr(page);
++	if (unlikely(!page_dma || !PAGE_ALIGNED(page_dma) ||
++		     upper_32_bits(page_dma + outer.pay_off + outer.ct_icv_len))) {
++		atomic64_inc(&zx_sec_udp_g.fallback);
++		zx_sec_udp_slot_put(matched);
++		return false;
++	}
++
++	static_assert(ZX279133_IDM_RX_PAYLOAD_OFFSET == ZX_SEC_UDP_PAYLOAD_OFF);
++	static_assert(sizeof(struct zx_sec_udp_op_ctx) <= ZX_SEC_UDP_META_LEN);
++
++	op_ctx = (struct zx_sec_udp_op_ctx *)((u8 *)page_address(page) +
++					      ZX_SEC_UDP_META_OFF);
++	op_ctx->eth = eth;
++	op_ctx->page = page;
++	op_ctx->slot = matched;
++	op_ctx->seq64 = hf.seq64;
++	op_ctx->sec_dma = 0;
++	op_ctx->tun_dev = NULL;
++	op_ctx->pay_off = (u16)outer.pay_off;
++	op_ctx->pay_len = outer.ct_icv_len;
++	op_ctx->dir = ZX_SEC_DIRECT_DIR_DEC;
++	op_ctx->inner_proto = hf.inner_proto;
++	op_ctx->pad_len = hf.pad_len;
++	op_ctx->flags = hf.flags;
++	op_ctx->from_page_pool = 1;
++	memset(op_ctx->rsv, 0, sizeof(op_ctx->rsv));
++	op_ctx->word1 = word1;
++
++	batch = this_cpu_ptr(zx_sec_udp_g.rx_batch);
++	if (batch->count &&
++	    (batch->slot != matched ||
++	     batch->count >= ZX_SEC_DIRECT_MAX_BATCH))
++		zx_sec_udp_flush_pcpu(batch);
++
++	batch->slot = matched;
++	batch->eth = eth;
++	dop = &batch->ops[batch->count++];
++	dop->page = page;
++	dop->dma_pay = page_dma + outer.pay_off;
++	dop->pay_len = outer.ct_icv_len;
++	dop->dir = ZX_SEC_DIRECT_DIR_DEC;
++	memcpy(dop->aad, plain_hdr, ZX_SEC_DIRECT_AAD_LEN);
++	zx_sec_udp_build_iv(dop->iv, matched->rx_salt, hf.seq64);
++	dop->cb_ctx = op_ctx;
++
++	if (batch->count >= ZX_SEC_DIRECT_MAX_BATCH)
++		zx_sec_udp_flush_pcpu(batch);
++
++	return true;
++}
++
++void zx279133_sec_udp_rx_flush(struct zx279133_eth *eth)
++{
++	struct zx_sec_udp_pcpu_batch *batch;
++
++	(void)eth;
++	if (unlikely(!zx_sec_udp_g.rx_batch))
++		return;
++	batch = this_cpu_ptr(zx_sec_udp_g.rx_batch);
++	if (batch->count)
++		zx_sec_udp_flush_pcpu(batch);
++}
++
++/*
++ * Direct zero-copy TX submission helper for owned 4 KiB page_pool pages whose
++ * inner IPv4/IPv6 packet starts at `pay_off >= 0x100`.
++ */
++int zx279133_sec_udp_tx_submit_page(struct zx279133_eth *eth,
++				    struct page *page, u16 pay_off,
++				    u16 inner_len, u8 inner_proto)
++{
++	struct zx_sec_udp_slot *slot;
++	struct zx_sec_udp_op_ctx *op_ctx;
++	struct zx_sec_udp_hdr_fields hf;
++	struct zx_sec_direct_op dop = {};
++	dma_addr_t page_dma;
++	u64 seq64;
++	u8 active_kid;
++	int ret;
++
++	if (unlikely(!eth || !page || !inner_len ||
++		     (inner_proto != ZX_SEC_UDP_PROTO_IPV4 &&
++		      inner_proto != ZX_SEC_UDP_PROTO_IPV6)))
++		return -EINVAL;
++	if (unlikely(!zx_sec_udp_dma_span_safe(pay_off,
++					       inner_len + ZX_SEC_UDP_ICV_LEN,
++					       ZX279133_RX_PAGE_SIZE,
++					       NULL, NULL)))
++		return -EINVAL;
++
++	page_dma = page_pool_get_dma_addr(page);
++	if (unlikely(!page_dma || !PAGE_ALIGNED(page_dma)))
++		return -EINVAL;
++
++	rcu_read_lock();
++	active_kid = READ_ONCE(zx_sec_udp_g.active_tx_kid) & 1U;
++	slot = rcu_dereference(zx_sec_udp_g.slots[active_kid]);
++	if (slot && !refcount_inc_not_zero(&slot->refcnt))
++		slot = NULL;
++	rcu_read_unlock();
++
++	if (unlikely(!slot))
++		return -ENOENT;
++
++	seq64 = (u64)atomic64_inc_return(&slot->tx_seq);
++	if (unlikely(seq64 >= ZX_SEC_UDP_REKEY_SEQ_LIMIT)) {
++		atomic64_inc(&zx_sec_udp_g.fallback);
++		zx_sec_udp_slot_put(slot);
++		return -EKEYEXPIRED;
++	}
++
++	op_ctx = (struct zx_sec_udp_op_ctx *)((u8 *)page_address(page) +
++					      ZX_SEC_UDP_META_OFF);
++	op_ctx->eth = eth;
++	op_ctx->page = page;
++	op_ctx->slot = slot;
++	op_ctx->seq64 = seq64;
++	op_ctx->sec_dma = 0;
++	op_ctx->tun_dev = NULL;
++	op_ctx->pay_off = pay_off;
++	op_ctx->pay_len = inner_len;
++	op_ctx->dir = ZX_SEC_DIRECT_DIR_ENC;
++	op_ctx->inner_proto = inner_proto;
++	op_ctx->pad_len = 0;
++	op_ctx->flags = ZX_SEC_UDP_FLAG_OBFS;
++	op_ctx->from_page_pool = 1;
++	memset(op_ctx->rsv, 0, sizeof(op_ctx->rsv));
++	op_ctx->word1 = 0;
++
++	hf.ver = ZX_SEC_UDP_VER;
++	hf.flags = ZX_SEC_UDP_FLAG_OBFS;
++	hf.key_id = slot->key_id;
++	hf.pad_len = 0;
++	hf.inner_proto = inner_proto;
++	hf.spi = slot->spi;
++	hf.seq64 = seq64;
++
++	dop.page = page;
++	dop.dma_pay = page_dma + pay_off;
++	dop.pay_len = inner_len;
++	dop.dir = ZX_SEC_DIRECT_DIR_ENC;
++	zx_sec_udp_hdr_encode(dop.aad, &hf);
++	zx_sec_udp_build_iv(dop.iv, slot->tx_salt, seq64);
++	dop.cb_ctx = op_ctx;
++
++	atomic_inc(&zx_sec_udp_g.inflight_ops);
++	ret = zx_ipsec_direct_submit_batch(slot->tx_sa, &dop, 1U,
++					   zx_sec_udp_enc_done_cb);
++	if (unlikely(ret != 1)) {
++		atomic64_inc(&zx_sec_udp_g.fallback);
++		zx_sec_udp_slot_put(slot);
++		zx_sec_udp_inflight_dec();
++		return (ret < 0) ? ret : -EBUSY;
++	}
++	atomic64_inc(&zx_sec_udp_g.db_batch_submits);
++	atomic64_inc(&zx_sec_udp_g.zc_inplace);
++	return 0;
++}
++
++/* ============= L3 Tunnel Netdev (`zx_sec_udp`) Encrypted TX =============== */
++
++static netdev_tx_t zx_sec_udp_ndo_start_xmit(struct sk_buff *skb,
++					     struct net_device *dev)
++{
++	struct zx_sec_udp_slot *slot;
++	struct device *sec_dev;
++	struct page *page;
++	dma_addr_t pay_dma;
++	struct zx_sec_udp_op_ctx *op_ctx;
++	struct zx_sec_udp_hdr_fields hf;
++	struct zx_sec_direct_op dop = {};
++	u8 inner_proto, active_kid;
++	u16 min_len, inner_len;
++	u64 seq64;
++	int ret;
++
++	if (skb->protocol == htons(ETH_P_IP)) {
++		inner_proto = ZX_SEC_UDP_PROTO_IPV4;
++		min_len = sizeof(struct iphdr);
++	} else if (skb->protocol == htons(ETH_P_IPV6)) {
++		inner_proto = ZX_SEC_UDP_PROTO_IPV6;
++		min_len = sizeof(struct ipv6hdr);
++	} else {
++		dev_core_stats_tx_dropped_inc(dev);
++		dev_kfree_skb_any(skb);
++		return NETDEV_TX_OK;
++	}
++
++	if (unlikely(skb->len < min_len ||
++		     skb->len > ZX_SEC_UDP_PAYLOAD_MAX - ZX_SEC_UDP_ICV_LEN)) {
++		dev_core_stats_tx_dropped_inc(dev);
++		dev_kfree_skb_any(skb);
++		return NETDEV_TX_OK;
++	}
++	inner_len = (u16)skb->len;
++
++	/* Fail-closed: drop if no active SA matches dev (NEVER send plaintext!) */
++	rcu_read_lock();
++	active_kid = READ_ONCE(zx_sec_udp_g.active_tx_kid) & 1U;
++	slot = rcu_dereference(zx_sec_udp_g.slots[active_kid]);
++	if (slot &&
++	    ((slot->dev_name[0] && strcmp(slot->dev_name, dev->name) != 0) ||
++	     !refcount_inc_not_zero(&slot->refcnt)))
++		slot = NULL;
++	rcu_read_unlock();
++
++	if (unlikely(!slot)) {
++		atomic64_inc(&zx_sec_udp_g.fallback);
++		dev_core_stats_tx_dropped_inc(dev);
++		dev_kfree_skb_any(skb);
++		return NETDEV_TX_OK;
++	}
++
++	sec_dev = zx_ipsec_direct_dma_dev();
++	if (unlikely(!sec_dev))
++		goto drop_slot_skb;
++
++	seq64 = (u64)atomic64_inc_return(&slot->tx_seq);
++	if (unlikely(seq64 >= ZX_SEC_UDP_REKEY_SEQ_LIMIT))
++		goto drop_slot_skb;
++
++	page = alloc_page(GFP_ATOMIC);
++	if (unlikely(!page))
++		goto drop_slot_skb;
++
++	if (unlikely(skb_copy_bits(skb, 0,
++				   (u8 *)page_address(page) + ZX_SEC_UDP_PAYLOAD_OFF,
++				   inner_len))) {
++		__free_page(page);
++		goto drop_slot_skb;
++	}
++
++	/*
++	 * Map ONLY the 64B-aligned payload + tail-guard span [0x100..0x73F]
++	 * so CPU-only op_ctx [0x000..0x03F] & headroom [0x040..0x0FF] stay
++	 * strictly outside DMA ownership (CONFIG_DMA_API_DEBUG clean).
++	 */
++	pay_dma = dma_map_page(sec_dev, page, ZX_SEC_UDP_PAYLOAD_OFF,
++			       ZX_SEC_UDP_TX_DMA_LEN, DMA_BIDIRECTIONAL);
++	if (unlikely(dma_mapping_error(sec_dev, pay_dma) ||
++		     upper_32_bits(pay_dma + ZX_SEC_UDP_TX_DMA_LEN - 1U))) {
++		if (!dma_mapping_error(sec_dev, pay_dma))
++			dma_unmap_page(sec_dev, pay_dma,
++				       ZX_SEC_UDP_TX_DMA_LEN,
++				       DMA_BIDIRECTIONAL);
++		__free_page(page);
++		goto drop_slot_skb;
++	}
++
++	dev_consume_skb_any(skb);
++	dev_hold(dev);
++
++	op_ctx = (struct zx_sec_udp_op_ctx *)((u8 *)page_address(page) +
++					      ZX_SEC_UDP_META_OFF);
++	op_ctx->eth = NULL;
++	op_ctx->page = page;
++	op_ctx->slot = slot;
++	op_ctx->seq64 = seq64;
++	op_ctx->sec_dma = pay_dma;
++	op_ctx->tun_dev = dev;
++	op_ctx->pay_off = ZX_SEC_UDP_PAYLOAD_OFF;
++	op_ctx->pay_len = inner_len;
++	op_ctx->dir = ZX_SEC_DIRECT_DIR_ENC;
++	op_ctx->inner_proto = inner_proto;
++	op_ctx->pad_len = 0;
++	op_ctx->flags = ZX_SEC_UDP_FLAG_OBFS;
++	op_ctx->from_page_pool = 0;
++	memset(op_ctx->rsv, 0, sizeof(op_ctx->rsv));
++	op_ctx->word1 = 0;
++
++	hf.ver = ZX_SEC_UDP_VER;
++	hf.flags = ZX_SEC_UDP_FLAG_OBFS;
++	hf.key_id = slot->key_id;
++	hf.pad_len = 0;
++	hf.inner_proto = inner_proto;
++	hf.spi = slot->spi;
++	hf.seq64 = seq64;
++
++	dop.page = page;
++	dop.dma_pay = pay_dma;
++	dop.pay_len = inner_len;
++	dop.dir = ZX_SEC_DIRECT_DIR_ENC;
++	zx_sec_udp_hdr_encode(dop.aad, &hf);
++	zx_sec_udp_build_iv(dop.iv, slot->tx_salt, seq64);
++	dop.cb_ctx = op_ctx;
++
++	atomic_inc(&zx_sec_udp_g.inflight_ops);
++	ret = zx_ipsec_direct_submit_batch(slot->tx_sa, &dop, 1U,
++					   zx_sec_udp_enc_done_cb);
++	if (unlikely(ret != 1)) {
++		dma_unmap_page(sec_dev, pay_dma, ZX_SEC_UDP_TX_DMA_LEN,
++			       DMA_BIDIRECTIONAL);
++		__free_page(page);
++		dev_put(dev);
++		zx_sec_udp_slot_put(slot);
++		zx_sec_udp_inflight_dec();
++		atomic64_inc(&zx_sec_udp_g.fallback);
++		dev_core_stats_tx_dropped_inc(dev);
++		return NETDEV_TX_OK;
++	}
++
++	atomic64_inc(&zx_sec_udp_g.db_batch_submits);
++	atomic64_inc(&zx_sec_udp_g.zc_inplace);
++	return NETDEV_TX_OK;
++
++drop_slot_skb:
++	atomic64_inc(&zx_sec_udp_g.fallback);
++	dev_core_stats_tx_dropped_inc(dev);
++	zx_sec_udp_slot_put(slot);
++	dev_kfree_skb_any(skb);
++	return NETDEV_TX_OK;
++}
++
++static int zx_sec_udp_ndo_open(struct net_device *dev)
++{
++	netif_carrier_on(dev);
++	return 0;
++}
++
++static int zx_sec_udp_ndo_stop(struct net_device *dev)
++{
++	netif_carrier_off(dev);
++	return 0;
++}
++
++static const struct net_device_ops zx_sec_udp_netdev_ops = {
++	.ndo_open	= zx_sec_udp_ndo_open,
++	.ndo_stop	= zx_sec_udp_ndo_stop,
++	.ndo_start_xmit	= zx_sec_udp_ndo_start_xmit,
++};
++
++static void zx_sec_udp_netdev_setup(struct net_device *dev)
++{
++	dev->netdev_ops = &zx_sec_udp_netdev_ops;
++	dev->type = ARPHRD_NONE;
++	dev->flags = IFF_POINTOPOINT | IFF_NOARP | IFF_MULTICAST;
++	dev->hard_header_len = 0;
++	dev->min_header_len = 0;
++	dev->addr_len = 0;
++	dev->mtu = 1432;
++	dev->min_mtu = IPV6_MIN_MTU;
++	dev->max_mtu = ZX_SEC_UDP_PAYLOAD_MAX - ZX_SEC_UDP_ICV_LEN;
++	dev->needed_headroom = ETH_HLEN + sizeof(struct ipv6hdr) +
++			       sizeof(struct udphdr) + ZX_SEC_UDP_HDR_LEN;
++	dev->needed_tailroom = ZX_SEC_UDP_ICV_LEN;
++	dev->pcpu_stat_type = NETDEV_PCPU_STAT_TSTATS;
++	dev->needs_free_netdev = true;
++}
++
++static struct rtnl_link_ops zx_sec_udp_link_ops __read_mostly = {
++	.kind	= ZX_SEC_UDP_LINK_KIND,
++	.setup	= zx_sec_udp_netdev_setup,
++};
++
++/* Runs on system_wq strictly OUTSIDE rtnl_lock and OUTSIDE ctl_lock */
++static void zx_sec_udp_link_reg_work_fn(struct work_struct *work)
++{
++	(void)work;
++	if (atomic_read(&zx_sec_udp_g.link_ops_state) != ZX_SEC_UDP_LINK_UNREG)
++		return;
++	if (!rtnl_link_register(&zx_sec_udp_link_ops)) {
++		if (atomic_cmpxchg(&zx_sec_udp_g.link_ops_state,
++				   ZX_SEC_UDP_LINK_UNREG,
++				   ZX_SEC_UDP_LINK_REG) != ZX_SEC_UDP_LINK_UNREG)
++			rtnl_link_unregister(&zx_sec_udp_link_ops);
++	}
++}
++
++/* Runs during devres unwind on driver remove strictly OUTSIDE rtnl_lock & ctl_lock */
++static void zx279133_sec_udp_devm_unregister(void *data)
++{
++	int prev;
++
++	(void)data;
++	prev = atomic_xchg(&zx_sec_udp_g.link_ops_state,
++			   ZX_SEC_UDP_LINK_UNLOADING);
++	cancel_work_sync(&zx_sec_udp_g.link_reg_work);
++	if (prev == ZX_SEC_UDP_LINK_REG)
++		rtnl_link_unregister(&zx_sec_udp_link_ops);
++	atomic_set(&zx_sec_udp_g.link_ops_state, ZX_SEC_UDP_LINK_UNREG);
++	atomic_set(&zx_sec_udp_g.devm_bound, 0);
++}
++
++/* ====================== Debugfs Control & Status ========================== */
++
++static void zx_sec_udp_clear_locked(void)
++{
++	struct zx_sec_udp_slot *old[ZX_SEC_UDP_SLOTS];
++	unsigned int i;
++
++	lockdep_assert_held(&zx_sec_udp_g.ctl_lock);
++	if (zx_sec_udp_g.key_enabled) {
++		static_branch_disable(&zx279133_sec_udp_key);
++		zx_sec_udp_g.key_enabled = false;
++	}
++	for (i = 0; i < ZX_SEC_UDP_SLOTS; i++) {
++		old[i] = rcu_dereference_protected(zx_sec_udp_g.slots[i],
++						   lockdep_is_held(&zx_sec_udp_g.ctl_lock));
++		RCU_INIT_POINTER(zx_sec_udp_g.slots[i], NULL);
++	}
++	synchronize_rcu();
++	for (i = 0; i < ZX_SEC_UDP_SLOTS; i++)
++		zx_sec_udp_slot_put(old[i]);
++	(void)wait_event_timeout(zx_sec_udp_g.drain_wq,
++				 atomic_read(&zx_sec_udp_g.inflight_ops) == 0,
++				 msecs_to_jiffies(1000));
++}
++
++#ifdef CONFIG_DEBUG_FS
++static int zx_sec_udp_parse_hex(const char *hex, u8 *out, size_t out_len)
++{
++	if (strlen(hex) != out_len * 2U)
++		return -EINVAL;
++	return hex2bin(out, hex, out_len);
++}
++
++static int zx_sec_udp_cmd_install_locked(char *args)
++{
++	u8 tx_key[16], rx_key[16], tx_salt[4], rx_salt[4], hdr_mask_key[16];
++	u8 dmac[ETH_ALEN] = {}, smac[ETH_ALEN] = {};
++	bool has_kid = false, has_spi = false, has_txk = false, has_rxk = false;
++	bool has_txs = false, has_rxs = false, has_hmk = false;
++	bool has_lport = false, has_rport = false;
++	bool has_outer = false, outer_v6 = false, activate = true;
++	bool has_rip = false, rip_v6 = false, has_lip = false, lip_v6 = false;
++	bool has_dmac = false, has_smac = false;
++	union zx_sec_udp_addr rip = {}, lip = {};
++	char dev_name[IFNAMSIZ] = "npu0";
++	u32 spi = 0, tmp_u32;
++	u16 lport = 0, rport = 0;
++	u8 kid = 0;
++	struct zx_sec_udp_slot *slot, *old;
++	char *tok;
++	int ret = -EINVAL;
++
++	lockdep_assert_held(&zx_sec_udp_g.ctl_lock);
++	if (!zx_ipsec_direct_available())
++		return -ENODEV;
++
++	while ((tok = strsep(&args, " \t\n\r")) != NULL) {
++		char *eq, *k, *v;
++
++		if (!*tok)
++			continue;
++		eq = strchr(tok, '=');
++		if (!eq)
++			goto out_wipe;
++		*eq = '\0';
++		k = tok;
++		v = eq + 1;
++		if (!*k || !*v)
++			goto out_wipe;
++
++		if (!strcmp(k, "key_id")) {
++			if (kstrtou32(v, 0, &tmp_u32) || tmp_u32 >= ZX_SEC_UDP_SLOTS)
++				goto out_wipe;
++			kid = (u8)tmp_u32;
++			has_kid = true;
++		} else if (!strcmp(k, "spi")) {
++			if (kstrtou32(v, 0, &spi) || !spi)
++				goto out_wipe;
++			has_spi = true;
++		} else if (!strcmp(k, "tx_key")) {
++			if (zx_sec_udp_parse_hex(v, tx_key, sizeof(tx_key)))
++				goto out_wipe;
++			has_txk = true;
++		} else if (!strcmp(k, "rx_key")) {
++			if (zx_sec_udp_parse_hex(v, rx_key, sizeof(rx_key)))
++				goto out_wipe;
++			has_rxk = true;
++		} else if (!strcmp(k, "tx_salt")) {
++			if (zx_sec_udp_parse_hex(v, tx_salt, sizeof(tx_salt)))
++				goto out_wipe;
++			has_txs = true;
++		} else if (!strcmp(k, "rx_salt")) {
++			if (zx_sec_udp_parse_hex(v, rx_salt, sizeof(rx_salt)))
++				goto out_wipe;
++			has_rxs = true;
++		} else if (!strcmp(k, "hdr_mask_key")) {
++			if (zx_sec_udp_parse_hex(v, hdr_mask_key,
++						 sizeof(hdr_mask_key)))
++				goto out_wipe;
++			has_hmk = true;
++		} else if (!strcmp(k, "local_port")) {
++			if (kstrtou16(v, 10, &lport) || !lport)
++				goto out_wipe;
++			has_lport = true;
++		} else if (!strcmp(k, "remote_port")) {
++			if (kstrtou16(v, 10, &rport) || !rport)
++				goto out_wipe;
++			has_rport = true;
++		} else if (!strcmp(k, "outer")) {
++			if (!strcmp(v, "v4"))
++				outer_v6 = false;
++			else if (!strcmp(v, "v6"))
++				outer_v6 = true;
++			else
++				goto out_wipe;
++			has_outer = true;
++		} else if (!strcmp(k, "remote_ip")) {
++			if (strchr(v, ':')) {
++				if (!in6_pton(v, -1, rip.v6.s6_addr, -1, NULL))
++					goto out_wipe;
++				rip_v6 = true;
++			} else {
++				if (!in4_pton(v, -1, (u8 *)&rip.v4, -1, NULL))
++					goto out_wipe;
++				rip_v6 = false;
++			}
++			has_rip = true;
++		} else if (!strcmp(k, "local_ip")) {
++			if (strchr(v, ':')) {
++				if (!in6_pton(v, -1, lip.v6.s6_addr, -1, NULL))
++					goto out_wipe;
++				lip_v6 = true;
++			} else {
++				if (!in4_pton(v, -1, (u8 *)&lip.v4, -1, NULL))
++					goto out_wipe;
++				lip_v6 = false;
++			}
++			has_lip = true;
++		} else if (!strcmp(k, "dmac")) {
++			if (!mac_pton(v, dmac))
++				goto out_wipe;
++			has_dmac = true;
++		} else if (!strcmp(k, "smac")) {
++			if (!mac_pton(v, smac))
++				goto out_wipe;
++			has_smac = true;
++		} else if (!strcmp(k, "dev")) {
++			if (strlen(v) >= IFNAMSIZ)
++				goto out_wipe;
++			strscpy(dev_name, v, sizeof(dev_name));
++		} else if (!strcmp(k, "activate")) {
++			if (kstrtou32(v, 10, &tmp_u32) || tmp_u32 > 1U)
++				goto out_wipe;
++			activate = (tmp_u32 != 0);
++		} else {
++			goto out_wipe;
++		}
++	}
++
++	if (!has_kid || !has_spi || !has_txk || !has_rxk ||
++	    !has_txs || !has_rxs || !has_hmk || !has_lport || !has_rport)
++		goto out_wipe;
++
++	if (!has_outer) {
++		if (has_rip)
++			outer_v6 = rip_v6;
++		else if (has_lip)
++			outer_v6 = lip_v6;
++	}
++	if ((has_rip && rip_v6 != outer_v6) || (has_lip && lip_v6 != outer_v6))
++		goto out_wipe;
++	if (has_rip) {
++		if (outer_v6) {
++			if (ipv6_addr_any(&rip.v6) ||
++			    ipv6_addr_loopback(&rip.v6) ||
++			    ipv6_addr_is_multicast(&rip.v6))
++				goto out_wipe;
++		} else {
++			if (ipv4_is_zeronet(rip.v4) ||
++			    ipv4_is_loopback(rip.v4) ||
++			    ipv4_is_multicast(rip.v4) ||
++			    ipv4_is_lbcast(rip.v4))
++				goto out_wipe;
++		}
++	}
++
++	slot = kzalloc(sizeof(*slot), GFP_KERNEL);
++	if (!slot) {
++		ret = -ENOMEM;
++		goto out_wipe;
++	}
++	slot->tx_sa = zx_ipsec_direct_sa_alloc(tx_key, tx_salt, hdr_mask_key,
++					       spi, kid, ZX_SEC_DIRECT_DIR_ENC);
++	slot->rx_sa = zx_ipsec_direct_sa_alloc(rx_key, rx_salt, hdr_mask_key,
++					       spi, kid, ZX_SEC_DIRECT_DIR_DEC);
++	if (!slot->tx_sa || !slot->rx_sa) {
++		zx_ipsec_direct_sa_free(slot->tx_sa);
++		zx_ipsec_direct_sa_free(slot->rx_sa);
++		kfree(slot);
++		ret = -ENOSPC;
++		goto out_wipe;
++	}
++
++	refcount_set(&slot->refcnt, 1);
++	memcpy(slot->tx_salt, tx_salt, sizeof(tx_salt));
++	memcpy(slot->rx_salt, rx_salt, sizeof(rx_salt));
++	memcpy(slot->hdr_mask_key, hdr_mask_key, sizeof(hdr_mask_key));
++	slot->spi = spi;
++	slot->key_id = kid;
++	slot->outer_v6 = outer_v6;
++	slot->local_port = lport;
++	slot->remote_port = rport;
++	slot->has_remote_ip = has_rip;
++	slot->has_local_ip = has_lip;
++	slot->remote_ip = rip;
++	slot->local_ip = lip;
++	if (has_dmac && has_smac) {
++		ether_addr_copy(slot->outer_dmac, dmac);
++		ether_addr_copy(slot->outer_smac, smac);
++		slot->has_outer_l2 = true;
++	}
++	strscpy(slot->dev_name, dev_name, sizeof(slot->dev_name));
++	atomic64_set(&slot->tx_seq, 0);
++	spin_lock_init(&slot->replay.lock);
++	slot->replay.seq_max = 0;
++	bitmap_zero(slot->replay.bitmap, ZX_SEC_UDP_REPLAY_WIN);
++
++	old = rcu_dereference_protected(zx_sec_udp_g.slots[kid],
++					lockdep_is_held(&zx_sec_udp_g.ctl_lock));
++	rcu_assign_pointer(zx_sec_udp_g.slots[kid], slot);
++	if (activate)
++		WRITE_ONCE(zx_sec_udp_g.active_tx_kid, kid);
++	if (!zx_sec_udp_g.key_enabled) {
++		static_branch_enable(&zx279133_sec_udp_key);
++		zx_sec_udp_g.key_enabled = true;
++	}
++	zx_sec_udp_slot_put(old);
++	ret = 0;
++
++out_wipe:
++	memzero_explicit(tx_key, sizeof(tx_key));
++	memzero_explicit(rx_key, sizeof(rx_key));
++	memzero_explicit(tx_salt, sizeof(tx_salt));
++	memzero_explicit(rx_salt, sizeof(rx_salt));
++	memzero_explicit(hdr_mask_key, sizeof(hdr_mask_key));
++	return ret;
++}
++
++static int zx_sec_udp_cmd_rotate_locked(char *args)
++{
++	struct zx_sec_udp_slot *target;
++	char *tok;
++	u32 kid = ZX_SEC_UDP_SLOTS;
++
++	lockdep_assert_held(&zx_sec_udp_g.ctl_lock);
++	while ((tok = strsep(&args, " \t\n\r")) != NULL) {
++		if (!*tok)
++			continue;
++		if (!strncmp(tok, "key_id=", 7)) {
++			if (kstrtou32(tok + 7, 10, &kid) ||
++			    kid >= ZX_SEC_UDP_SLOTS)
++				return -EINVAL;
++		} else {
++			return -EINVAL;
++		}
++	}
++	if (kid >= ZX_SEC_UDP_SLOTS)
++		return -EINVAL;
++	target = rcu_dereference_protected(zx_sec_udp_g.slots[kid],
++					   lockdep_is_held(&zx_sec_udp_g.ctl_lock));
++	if (!target)
++		return -ENOENT;
++	WRITE_ONCE(zx_sec_udp_g.active_tx_kid, (u8)kid);
++	return 0;
++}
++
++static int zx_sec_udp_cmd_retire_locked(char *args)
++{
++	struct zx_sec_udp_slot *old;
++	char *tok;
++	u32 kid = ZX_SEC_UDP_SLOTS;
++
++	lockdep_assert_held(&zx_sec_udp_g.ctl_lock);
++	while ((tok = strsep(&args, " \t\n\r")) != NULL) {
++		if (!*tok)
++			continue;
++		if (!strncmp(tok, "key_id=", 7)) {
++			if (kstrtou32(tok + 7, 10, &kid) ||
++			    kid >= ZX_SEC_UDP_SLOTS)
++				return -EINVAL;
++		} else {
++			return -EINVAL;
++		}
++	}
++	if (kid >= ZX_SEC_UDP_SLOTS)
++		return -EINVAL;
++	if (kid == (READ_ONCE(zx_sec_udp_g.active_tx_kid) & 1U))
++		return -EBUSY;
++	old = rcu_dereference_protected(zx_sec_udp_g.slots[kid],
++					lockdep_is_held(&zx_sec_udp_g.ctl_lock));
++	if (!old)
++		return -ENOENT;
++	RCU_INIT_POINTER(zx_sec_udp_g.slots[kid], NULL);
++	zx_sec_udp_slot_put(old);
++	return 0;
++}
++
++static void zx_sec_udp_reset_stats(void)
++{
++	atomic64_set(&zx_sec_udp_g.tx_pkts, 0);
++	atomic64_set(&zx_sec_udp_g.rx_pkts, 0);
++	atomic64_set(&zx_sec_udp_g.icv_err, 0);
++	atomic64_set(&zx_sec_udp_g.replay_drop, 0);
++	atomic64_set(&zx_sec_udp_g.zc_inplace, 0);
++	atomic64_set(&zx_sec_udp_g.db_batch_submits, 0);
++	atomic64_set(&zx_sec_udp_g.fallback, 0);
++}
++
++static int zx_sec_udp_status_show(struct seq_file *s, void *unused)
++{
++	u32 spi[ZX_SEC_UDP_SLOTS] = {};
++	u16 lport[ZX_SEC_UDP_SLOTS] = {};
++	u16 rport[ZX_SEC_UDP_SLOTS] = {};
++	bool link_ready;
++	bool direct_ok;
++	unsigned int i;
++
++	(void)unused;
++	rcu_read_lock();
++	for (i = 0; i < ZX_SEC_UDP_SLOTS; i++) {
++		const struct zx_sec_udp_slot *sl =
++			rcu_dereference(zx_sec_udp_g.slots[i]);
++
++		if (sl) {
++			spi[i] = sl->spi;
++			lport[i] = sl->local_port;
++			rport[i] = sl->remote_port;
++		}
++	}
++	rcu_read_unlock();
++
++	link_ready = atomic_read(&zx_sec_udp_g.link_ops_state) ==
++		     ZX_SEC_UDP_LINK_REG;
++	direct_ok = zx_ipsec_direct_available() && link_ready;
++
++	seq_printf(s, "enabled=%u active_kid=%u direct_avail=%u link_ops=%u db_batch_ok=%u\n",
++		   static_key_enabled(&zx279133_sec_udp_key) ? 1U : 0U,
++		   READ_ONCE(zx_sec_udp_g.active_tx_kid) & 1U,
++		   direct_ok ? 1U : 0U,
++		   link_ready ? 1U : 0U,
++		   zx_ipsec_direct_db_batch_ok() ? 1U : 0U);
++	seq_printf(s, "slot0 spi=0x%08x lport=%u rport=%u\n",
++		   spi[0], lport[0], rport[0]);
++	seq_printf(s, "slot1 spi=0x%08x lport=%u rport=%u\n",
++		   spi[1], lport[1], rport[1]);
++	seq_printf(s, "tx_pkts=%lld rx_pkts=%lld icv_err=%lld replay_drop=%lld zc_inplace=%lld db_batch_submits=%lld fallback=%lld\n",
++		   atomic64_read(&zx_sec_udp_g.tx_pkts),
++		   atomic64_read(&zx_sec_udp_g.rx_pkts),
++		   atomic64_read(&zx_sec_udp_g.icv_err),
++		   atomic64_read(&zx_sec_udp_g.replay_drop),
++		   atomic64_read(&zx_sec_udp_g.zc_inplace),
++		   atomic64_read(&zx_sec_udp_g.db_batch_submits),
++		   atomic64_read(&zx_sec_udp_g.fallback));
++	return 0;
++}
++DEFINE_SHOW_ATTRIBUTE(zx_sec_udp_status);
++
++static ssize_t zx_sec_udp_ctl_read(struct file *file, char __user *buf,
++				   size_t count, loff_t *ppos)
++{
++	char out[128];
++	int len;
++
++	(void)file;
++	len = scnprintf(out, sizeof(out),
++			"enabled=%u active_kid=%u inflight=%d\n",
++			static_key_enabled(&zx279133_sec_udp_key) ? 1U : 0U,
++			READ_ONCE(zx_sec_udp_g.active_tx_kid) & 1U,
++			atomic_read(&zx_sec_udp_g.inflight_ops));
++	return simple_read_from_buffer(buf, count, ppos, out, len);
++}
++
++static ssize_t zx_sec_udp_ctl_write(struct file *file, const char __user *buf,
++				    size_t count, loff_t *ppos)
++{
++	char kbuf[512];
++	char *p, *cmd;
++	size_t i;
++	int ret;
++
++	(void)file;
++	(void)ppos;
++	if (!capable(CAP_NET_ADMIN))
++		return -EPERM;
++	if (!count || count >= sizeof(kbuf))
++		return -EINVAL;
++	if (copy_from_user(kbuf, buf, count)) {
++		memzero_explicit(kbuf, sizeof(kbuf));
++		return -EFAULT;
++	}
++	kbuf[count] = '\0';
++
++	for (i = 0; i < count; i++) {
++		unsigned char c = (unsigned char)kbuf[i];
++
++		if (c < 0x20 && c != '\n' && c != '\r' && c != '\t') {
++			memzero_explicit(kbuf, sizeof(kbuf));
++			return -EINVAL;
++		}
++		if (c >= 0x7f) {
++			memzero_explicit(kbuf, sizeof(kbuf));
++			return -EINVAL;
++		}
++	}
++
++	p = strim(kbuf);
++	cmd = strsep(&p, " \t");
++	if (!cmd || !*cmd) {
++		memzero_explicit(kbuf, sizeof(kbuf));
++		return -EINVAL;
++	}
++
++	mutex_lock(&zx_sec_udp_g.ctl_lock);
++	if (!strcmp(cmd, "install")) {
++		ret = p ? zx_sec_udp_cmd_install_locked(p) : -EINVAL;
++	} else if (!strcmp(cmd, "rotate")) {
++		ret = p ? zx_sec_udp_cmd_rotate_locked(p) : -EINVAL;
++	} else if (!strcmp(cmd, "retire")) {
++		ret = p ? zx_sec_udp_cmd_retire_locked(p) : -EINVAL;
++	} else if (!strcmp(cmd, "clear")) {
++		zx_sec_udp_clear_locked();
++		ret = 0;
++	} else if (!strcmp(cmd, "reset_stats")) {
++		zx_sec_udp_reset_stats();
++		ret = 0;
++	} else {
++		ret = -EINVAL;
++	}
++	mutex_unlock(&zx_sec_udp_g.ctl_lock);
++
++	memzero_explicit(kbuf, sizeof(kbuf));
++	return ret ? ret : (ssize_t)count;
++}
++
++static const struct file_operations zx_sec_udp_ctl_fops = {
++	.owner = THIS_MODULE,
++	.open = simple_open,
++	.read = zx_sec_udp_ctl_read,
++	.write = zx_sec_udp_ctl_write,
++	.llseek = default_llseek,
++};
++#endif /* CONFIG_DEBUG_FS */
++
++void zx279133_sec_udp_init(struct zx279133_eth *eth)
++{
++	bool need_dbg = false;
++	bool need_link_reg = false;
++#ifdef CONFIG_DEBUG_FS
++	struct dentry *dir = NULL;
++#endif
++
++	mutex_lock(&zx_sec_udp_g.ctl_lock);
++	if (!zx_sec_udp_g.rx_batch)
++		zx_sec_udp_g.rx_batch =
++			alloc_percpu(struct zx_sec_udp_pcpu_batch);
++	WRITE_ONCE(zx_sec_udp_g.eth, eth);
++#ifdef CONFIG_DEBUG_FS
++	need_dbg = !zx_sec_udp_g.dbg_dir;
++#endif
++	mutex_unlock(&zx_sec_udp_g.ctl_lock);
++
++	/* Register devres cleanup OUTSIDE ctl_lock (never call _or_reset under lock) */
++	if (eth && eth->dev &&
++	    atomic_cmpxchg(&zx_sec_udp_g.devm_bound, 0, 1) == 0) {
++		if (!devm_add_action(eth->dev, zx279133_sec_udp_devm_unregister,
++				     eth))
++			need_link_reg = true;
++		else
++			atomic_set(&zx_sec_udp_g.devm_bound, 0);
++	}
++	if (need_link_reg)
++		schedule_work(&zx_sec_udp_g.link_reg_work);
++
++#ifdef CONFIG_DEBUG_FS
++	if (need_dbg) {
++		/* Create debugfs OUTSIDE ctl_lock for strict lock hierarchy */
++		dir = debugfs_create_dir(ZX_SEC_UDP_DBG_DIR, NULL);
++		if (!IS_ERR_OR_NULL(dir)) {
++			debugfs_create_file("status", 0600, dir, NULL,
++					    &zx_sec_udp_status_fops);
++			debugfs_create_file("ctl", 0600, dir, NULL,
++					    &zx_sec_udp_ctl_fops);
++			mutex_lock(&zx_sec_udp_g.ctl_lock);
++			if (!zx_sec_udp_g.dbg_dir && zx_sec_udp_g.eth == eth) {
++				zx_sec_udp_g.dbg_dir = dir;
++				dir = NULL;
++			}
++			mutex_unlock(&zx_sec_udp_g.ctl_lock);
++			debugfs_remove_recursive(dir);
++		}
++	}
++#endif
++}
++
++void zx279133_sec_udp_exit(struct zx279133_eth *eth)
++{
++	int cpu;
++#ifdef CONFIG_DEBUG_FS
++	struct dentry *dir = NULL;
++#endif
++
++	mutex_lock(&zx_sec_udp_g.ctl_lock);
++	if (zx_sec_udp_g.eth != eth) {
++		mutex_unlock(&zx_sec_udp_g.ctl_lock);
++		return;
++	}
++#ifdef CONFIG_DEBUG_FS
++	dir = zx_sec_udp_g.dbg_dir;
++	zx_sec_udp_g.dbg_dir = NULL;
++#endif
++	mutex_unlock(&zx_sec_udp_g.ctl_lock);
++
++#ifdef CONFIG_DEBUG_FS
++	/* Remove debugfs strictly OUTSIDE ctl_lock (prevents AB-BA deadlock) */
++	debugfs_remove_recursive(dir);
++#endif
++
++	mutex_lock(&zx_sec_udp_g.ctl_lock);
++	if (zx_sec_udp_g.eth == eth) {
++		zx_sec_udp_clear_locked();
++		if (zx_sec_udp_g.rx_batch) {
++			for_each_possible_cpu(cpu) {
++				struct zx_sec_udp_pcpu_batch *b =
++					per_cpu_ptr(zx_sec_udp_g.rx_batch, cpu);
++				unsigned int i;
++
++				for (i = 0; i < b->count; i++) {
++					struct zx_sec_udp_op_ctx *ctx =
++						b->ops[i].cb_ctx;
++
++					zx_sec_udp_recycle_page(ctx->page);
++					zx_sec_udp_slot_put(ctx->slot);
++				}
++				b->count = 0;
++				b->slot = NULL;
++				b->eth = NULL;
++			}
++			free_percpu(zx_sec_udp_g.rx_batch);
++			zx_sec_udp_g.rx_batch = NULL;
++		}
++		WRITE_ONCE(zx_sec_udp_g.eth, NULL);
++	}
++	mutex_unlock(&zx_sec_udp_g.ctl_lock);
++}

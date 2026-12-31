@@ -15,12 +15,16 @@ use zwrt_fw::metadata::{
 use crate::clash::{compile_clash_rules, parse_mihomo_dns_port, parse_mihomo_proxies_json, RuleTarget};
 use crate::config::{
     is_valid_npu_dev_name, load_config, save_config, tunnel_peer_v4, validate_config,
-    validate_for_bringup, CarrierMode, NpuProxyConfig,
+    validate_for_bringup, CarrierMode, NpuProxyConfig, DEFAULT_MSS_SEC_UDP_V4,
+    DEFAULT_MSS_SEC_UDP_V6, DEFAULT_MTU_SEC_UDP_V4, DEFAULT_MTU_SEC_UDP_V6,
 };
 use crate::daemon::{cmd_event, WanProbe, WatchMachine, WatchOps, WatchState};
 use crate::dataplane::{
-    apply_fw_zone, remove_fw_zone, render_nft_incremental_update, render_nft_ruleset,
-    setup_tunnel_dev, teardown_tunnel_dev, vps_dns_external_cidr, withdraw_policy_rule, WanInfo,
+    apply_fw_zone, clear_sec_udp_sa, derive_sec_udp_keys, hkdf_sha256_expand,
+    hkdf_sha256_extract, program_sec_udp_sa, remove_fw_zone, render_nft_incremental_update,
+    render_nft_ruleset, render_sec_udp_install_cmd, resolve_effective_carrier, rotate_sec_udp_sa,
+    sec_udp_kernel_available, setup_tunnel_dev, teardown_tunnel_dev, vps_dns_external_cidr,
+    withdraw_policy_rule, WanInfo, SEC_UDP_CTL_PATH,
 };
 use crate::dns::{apply_failopen_dns_state, render_split_brain_dnsmasq_conf, restore_dhcp_dns_state};
 use crate::heartbeat::{
@@ -799,5 +803,490 @@ fn cgnat_watch_heartbeat_clears_stale_port_cycles_fou_and_restores_on_failure() 
         "steady-state OP_PING must not touch FOU socket"
     );
 
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn sec_udp_carrier_config_mtu_mss_and_uri_roundtrip() {
+    assert_eq!(CarrierMode::parse("sec-udp"), Some(CarrierMode::SecUdp));
+    assert_eq!(CarrierMode::parse("secudp"), Some(CarrierMode::SecUdp));
+    assert_eq!(CarrierMode::parse("SEC_UDP"), Some(CarrierMode::SecUdp));
+    assert_eq!(CarrierMode::SecUdp.as_str(), "sec-udp");
+    assert_eq!(CarrierMode::SecUdp.wire_code(), 4);
+    assert_eq!(CarrierMode::from_wire_code(4), Some(CarrierMode::SecUdp));
+
+    // Existing carriers unchanged
+    assert_eq!(CarrierMode::Fou.wire_code(), 1);
+    assert_eq!(CarrierMode::Gue.wire_code(), 2);
+    assert_eq!(CarrierMode::Ip6Tnl.wire_code(), 3);
+
+    // Outer IPv4: MTU 1432 / MSS 1372; Outer IPv6: MTU 1412 / MSS 1352
+    assert_eq!(
+        CarrierMode::SecUdp.default_mtu_mss_for_outer(false),
+        (DEFAULT_MTU_SEC_UDP_V4, DEFAULT_MSS_SEC_UDP_V4)
+    );
+    assert_eq!(
+        CarrierMode::SecUdp.default_mtu_mss_for_outer(true),
+        (DEFAULT_MTU_SEC_UDP_V6, DEFAULT_MSS_SEC_UDP_V6)
+    );
+    assert_eq!((DEFAULT_MTU_SEC_UDP_V4, DEFAULT_MSS_SEC_UDP_V4), (1432, 1372));
+    assert_eq!((DEFAULT_MTU_SEC_UDP_V6, DEFAULT_MSS_SEC_UDP_V6), (1412, 1352));
+
+    let mut cfg = NpuProxyConfig::default();
+    cfg.carrier = CarrierMode::SecUdp;
+    assert!(validate_for_bringup(&cfg).is_err());
+
+    // IPv4 outer bringup validation requires non-empty PSK (fail-closed)
+    cfg.server_v4 = Some("203.0.113.55".to_string());
+    cfg.mtu = DEFAULT_MTU_SEC_UDP_V4;
+    cfg.mss = DEFAULT_MSS_SEC_UDP_V4;
+    assert!(
+        validate_for_bringup(&cfg).is_err(),
+        "SecUDP with empty PSK MUST fail bringup validation"
+    );
+    cfg.psk = "phase2-bringup-psk".to_string();
+    assert!(validate_for_bringup(&cfg).is_ok());
+
+    // UCI auto-selects IPv6 outer MTU/MSS (1412/1352) when server_v6-only without explicit mtu/mss
+    let root = make_temp_root("sec_udp_uci");
+    fs::write(
+        root.join("etc/config/npu_proxy"),
+        "config npu_proxy 'main'\n\
+\toption carrier 'sec-udp'\n\
+\toption server_v6 '2001:db8:42::1'\n\
+\toption udp_port '443'\n\
+\toption psk 'phase2-psk-0123456789'\n",
+    )
+    .unwrap();
+    let loaded_v6 = load_config(&root).unwrap();
+    assert_eq!(loaded_v6.carrier, CarrierMode::SecUdp);
+    assert_eq!(loaded_v6.mtu, 1412);
+    assert_eq!(loaded_v6.mss, 1352);
+    assert!(validate_for_bringup(&loaded_v6).is_ok());
+
+    // URI roundtrip preserves CarrierMode::SecUdp
+    let uri = encode_import_uri(&loaded_v6).unwrap();
+    let imported = apply_import_uri(&NpuProxyConfig::default(), &uri).unwrap();
+    assert_eq!(imported.carrier, CarrierMode::SecUdp);
+    assert_eq!(imported.udp_port, 443);
+
+    // Heartbeat wire codec carries wire_code 4 cleanly
+    let now = unix_now_sec();
+    let pkt = HeartbeatPacket {
+        op: OP_UPDATE,
+        carrier: CarrierMode::SecUdp,
+        flags: 0,
+        tunnel_id: 9,
+        data_port: 443,
+        timestamp_sec: now,
+        nonce: 0x1234_5678_9abc_def0,
+        client_ip: Some(IpAddr::V4(Ipv4Addr::new(100, 64, 9, 9))),
+    };
+    let wire = pkt.encode_signed(b"phase2-psk");
+    assert_eq!(wire[6], 4);
+    let dec = HeartbeatPacket::decode_verified(&wire, b"phase2-psk", now, ANTI_REPLAY_WINDOW_SEC)
+        .unwrap();
+    assert_eq!(dec.carrier, CarrierMode::SecUdp);
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn sec_udp_hkdf_rfc5869_kat_and_direction_key_separation() {
+    // RFC 5869 Test Case 1 (SHA-256)
+    let ikm = [0x0bu8; 22];
+    let salt: [u8; 13] = [
+        0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c,
+    ];
+    let info: [u8; 10] = [0xf0, 0xf1, 0xf2, 0xf3, 0xf4, 0xf5, 0xf6, 0xf7, 0xf8, 0xf9];
+    let prk = hkdf_sha256_extract(&salt, &ikm);
+    let prk_hex: String = prk.iter().map(|b| format!("{b:02x}")).collect();
+    assert_eq!(
+        prk_hex,
+        "077709362c2e32df0ddc3f0dc47bba6390b6c73bb50f9c3122ec844ad7c2b3e5"
+    );
+    let mut okm = [0u8; 42];
+    hkdf_sha256_expand(&prk, &info, &mut okm).unwrap();
+    let okm_hex: String = okm.iter().map(|b| format!("{b:02x}")).collect();
+    assert_eq!(
+        okm_hex,
+        "3cb25f25faacd57a90434f64d0362f2a2d2d0a90cf1a5a4c5db02d56ecc4c5bf34007208d5b887185865"
+    );
+
+    // Direction-separated SecUDP key derivation invariants
+    assert!(derive_sec_udp_keys(b"", 1, 0, 0).is_err());
+    assert!(derive_sec_udp_keys(b"secret", 1, 0, 2).is_err());
+
+    let k0 = derive_sec_udp_keys(b"super-secret-psk", 7, 1, 0).unwrap();
+    let k0_same = derive_sec_udp_keys(b"super-secret-psk", 7, 1, 0).unwrap();
+    let k1 = derive_sec_udp_keys(b"super-secret-psk", 7, 2, 1).unwrap();
+    let k_other_tun = derive_sec_udp_keys(b"super-secret-psk", 8, 1, 0).unwrap();
+
+    assert_eq!(k0, k0_same);
+    assert_ne!(k0.tx_key, k0.rx_key, "TX and RX GCM keys MUST be distinct");
+    assert_ne!(k0.tx_salt, k0.rx_salt, "TX and RX GCM salts MUST be distinct");
+    assert_ne!(k0.hdr_mask_key, k0.tx_key);
+    assert_ne!(k0.hdr_mask_key, k0.rx_key);
+    assert_ne!(k0.spi, 0);
+    assert_ne!(k0.tx_key, k1.tx_key, "epoch rotation MUST derive fresh keys");
+    assert_ne!(k0.hdr_mask_key, k1.hdr_mask_key);
+    assert_ne!(k0.tx_key, k_other_tun.tx_key);
+
+    // Redacted Debug must NEVER leak secret bytes
+    let dbg = format!("{k0:?}");
+    assert!(dbg.contains("[REDACTED]"));
+    let tx_hex: String = k0.tx_key.iter().map(|b| format!("{b:02x}")).collect();
+    assert!(!dbg.contains(&tx_hex));
+}
+
+#[test]
+fn sec_udp_kernel_ctl_programming_rotation_and_clean_fallback() {
+    let root = make_temp_root("sec_udp_ctl");
+    fs::write(
+        root.join("etc/config/firewall"),
+        "config zone 'wan'\n\toption name 'wan'\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("etc/config/dhcp"),
+        "config dnsmasq\n\toption noresolv '0'\n\tlist server '223.5.5.5'\n",
+    )
+    .unwrap();
+
+    let mut cfg = NpuProxyConfig::default();
+    cfg.carrier = CarrierMode::SecUdp;
+    cfg.server_v4 = Some("203.0.113.44".to_string());
+    cfg.udp_port = 443;
+    cfg.local_udp_port = 443;
+    cfg.mtu = DEFAULT_MTU_SEC_UDP_V4;
+    cfg.mss = DEFAULT_MSS_SEC_UDP_V4;
+    cfg.psk = "phase2-live-psk".to_string();
+    let wan_v4 = WanInfo {
+        v4_dev: Some("pppoe-wan".to_string()),
+        v6_dev: None,
+        local_v4: Some(Ipv4Addr::new(100, 64, 1, 2)),
+        local_v6: None,
+    };
+
+    // 1. Kernel debugfs interface ABSENT -> automatic clean fallback to Fou (v4) / Ip6Tnl (v6)
+    assert!(!sec_udp_kernel_available(&root));
+    assert_eq!(resolve_effective_carrier(&root, &cfg, &wan_v4), CarrierMode::Fou);
+    let k0 = derive_sec_udp_keys(cfg.psk.as_bytes(), cfg.tunnel_id, 0, 0).unwrap();
+    assert_eq!(program_sec_udp_sa(&root, &cfg, &k0, &wan_v4, true).unwrap(), false);
+    assert_eq!(clear_sec_udp_sa(&root).unwrap(), false);
+
+    let r_fb = OfflineSysrootRunner::new(&root);
+    setup_tunnel_dev(&root, &cfg, &wan_v4, &r_fb).unwrap();
+    assert!(
+        r_fb.commands()
+            .iter()
+            .any(|(b, a)| b == "ip" && a.contains(&"fou".to_string())),
+        "absent SecUDP kernel interface must cleanly fall back to FOU"
+    );
+
+    // IPv6-only SecUDP falls back to Ip6Tnl when kernel debugfs is absent or direct_avail=0
+    // AND both nft ruleset and fw4 zone emit IPv6 proto 4 (NOT UDP)!
+    let mut cfg6 = cfg.clone();
+    cfg6.server_v4 = None;
+    cfg6.server_v6 = Some("2001:db8::44".to_string());
+    let wan_v6 = WanInfo {
+        v4_dev: None,
+        v6_dev: Some("pppoe-wan".to_string()),
+        local_v4: None,
+        local_v6: Some("240e:3b0::44".parse().unwrap()),
+    };
+    assert_eq!(resolve_effective_carrier(&root, &cfg6, &wan_v6), CarrierMode::Ip6Tnl);
+    let plan6 = crate::clash::build_split_brain_plan(&root, &cfg6, false);
+    let nft6_fb = render_nft_ruleset(&root, &cfg6, &plan6);
+    assert!(
+        nft6_fb.contains("meta l4proto 4") && nft6_fb.contains("ferro-npu-ip6tnl-rx"),
+        "IPv6-only SecUDP fallback MUST emit IPv6 proto 4 nft input rule"
+    );
+    assert!(!nft6_fb.contains("ferro-npu-secudp-rx"));
+    apply_fw_zone(&root, &cfg6, &r_fb, false).unwrap();
+    let fw6_fb = fs::read_to_string(root.join("etc/config/firewall")).unwrap();
+    assert!(fw6_fb.contains("Allow-NPU-Proxy-IP6TNL-Input"));
+    assert!(fw6_fb.contains("option proto '4'"));
+    assert!(!fw6_fb.contains("Allow-NPU-Proxy-SecUDP-Input"));
+
+    // 2. Kernel debugfs ctl exists, but status missing OR direct_avail=0 -> STILL falls back!
+    let ctl_path = root.join(SEC_UDP_CTL_PATH.trim_start_matches('/'));
+    let status_path = root.join(crate::dataplane::SEC_UDP_STATUS_PATH.trim_start_matches('/'));
+    fs::create_dir_all(ctl_path.parent().unwrap()).unwrap();
+    fs::write(&ctl_path, "").unwrap();
+    assert!(
+        !sec_udp_kernel_available(&root),
+        "ctl without status direct_avail=1 must NOT report available"
+    );
+    fs::write(
+        &status_path,
+        "enabled=0 active_kid=0 direct_avail=0 link_ops=0 db_batch_ok=0\n",
+    )
+    .unwrap();
+    assert!(
+        !sec_udp_kernel_available(&root),
+        "direct_avail=0 must cleanly fall back"
+    );
+    assert_eq!(resolve_effective_carrier(&root, &cfg, &wan_v4), CarrierMode::Fou);
+    assert_eq!(resolve_effective_carrier(&root, &cfg6, &wan_v6), CarrierMode::Ip6Tnl);
+
+    // 3. Kernel debugfs ctl + status direct_avail=1 -> SecUDP active with zx_sec_udp netdev!
+    fs::write(
+        &status_path,
+        "enabled=0 active_kid=0 direct_avail=1 link_ops=1 db_batch_ok=1\n",
+    )
+    .unwrap();
+    assert!(sec_udp_kernel_available(&root));
+    assert_eq!(resolve_effective_carrier(&root, &cfg, &wan_v4), CarrierMode::SecUdp);
+
+    let cmd = render_sec_udp_install_cmd(&cfg, &k0, &wan_v4, true).unwrap();
+    assert!(cmd.starts_with("install key_id=0 spi=0x"));
+    assert!(cmd.contains("local_port=443 remote_port=443 outer=v4 remote_ip=203.0.113.44 dev=npu0 activate=1 local_ip=100.64.1.2"));
+
+    assert_eq!(program_sec_udp_sa(&root, &cfg, &k0, &wan_v4, true).unwrap(), true);
+    let written_install = fs::read_to_string(&ctl_path).unwrap();
+    assert_eq!(written_install, cmd);
+
+    let k1 = derive_sec_udp_keys(cfg.psk.as_bytes(), cfg.tunnel_id, 1, 1).unwrap();
+    assert_eq!(rotate_sec_udp_sa(&root, &cfg, &k1, &wan_v4, Some(0)).unwrap(), true);
+    let after_retire = fs::read_to_string(&ctl_path).unwrap();
+    assert_eq!(after_retire, "retire key_id=0\n");
+
+    // 4. Full bringup creates `ip link add npu0 type zx_sec_udp` (ZERO `ip fou add`!),
+    //    programs ctl, installs SecUDP firewall/nft rules, and clears ctl on teardown.
+    save_config(&root, &cfg).unwrap();
+    let r_live = OfflineSysrootRunner::new(&root);
+    let up_msg = cmd_up_locked_with(&root, &r_live, false).unwrap();
+    assert!(up_msg.contains("carrier=sec-udp"));
+    let live_cmds = r_live.commands();
+    assert!(
+        live_cmds.iter().any(|(b, a)| {
+            b == "ip"
+                && a == &[
+                    "link".to_string(),
+                    "add".to_string(),
+                    "npu0".to_string(),
+                    "type".to_string(),
+                    "zx_sec_udp".to_string(),
+                ]
+        }),
+        "active SecUDP MUST create `npu0 type zx_sec_udp`"
+    );
+    assert!(
+        !live_cmds
+            .iter()
+            .any(|(b, a)| b == "ip" && a.first().map(String::as_str) == Some("fou") && a.get(1).map(String::as_str) == Some("add")),
+        "active SecUDP MUST NOT register a kernel FOU port (avoids EADDRINUSE & plaintext encap)"
+    );
+    let ctl_after_up = fs::read_to_string(&ctl_path).unwrap();
+    assert!(ctl_after_up.starts_with("install key_id=0 spi=0x"));
+    assert!(ctl_after_up.contains("local_ip=100.64.10.2"));
+
+    let fw = fs::read_to_string(root.join("etc/config/firewall")).unwrap();
+    assert!(fw.contains("Allow-NPU-Proxy-SecUDP-Input"));
+    assert!(fw.contains("option dest_port '443'"));
+
+    let plan = crate::clash::build_split_brain_plan(&root, &cfg, false);
+    let nft = render_nft_ruleset(&root, &cfg, &plan);
+    assert!(nft.contains("ferro-npu-secudp-rx"));
+
+    // 5. In-place WAN IP change on `zx_sec_udp` re-programs ctl with new local_ip=
+    //    WITHOUT recreating npu0 (zero NETDEV_UNREGISTER)!
+    struct SecUdpMockRunner {
+        cmds: std::sync::Mutex<Vec<(String, Vec<String>)>>,
+    }
+    impl crate::sys::CmdRunner for SecUdpMockRunner {
+        fn run(
+            &self,
+            bin: &str,
+            args: &[&str],
+            _timeout_ms: u64,
+        ) -> Result<crate::sys::CmdOutput, String> {
+            self.cmds
+                .lock()
+                .unwrap()
+                .push((bin.to_string(), args.iter().map(|s| (*s).to_string()).collect()));
+            if bin == "ip" && args == ["-d", "link", "show", "dev", "npu0"] {
+                return Ok(crate::sys::CmdOutput {
+                    code: 0,
+                    stdout: "12: npu0: <POINTOPOINT,NOARP,UP,LOWER_UP> mtu 1432\n    link/none\n    zx_sec_udp\n"
+                        .to_string(),
+                    stderr: String::new(),
+                });
+            }
+            if bin == "ip" && args == ["-d", "link", "show", "dev", "eth0"] {
+                return Ok(crate::sys::CmdOutput {
+                    code: 0,
+                    stdout: "2: eth0: <BROADCAST,MULTICAST,UP> mtu 1500\n    link/ether aa:bb:cc:dd:ee:01 brd ff:ff:ff:ff:ff:ff\n"
+                        .to_string(),
+                    stderr: String::new(),
+                });
+            }
+            if bin == "ip" && args == ["-4", "route", "show", "default", "dev", "eth0"] {
+                return Ok(crate::sys::CmdOutput {
+                    code: 0,
+                    stdout: "default via 198.51.100.1 dev eth0 proto dhcp\n".to_string(),
+                    stderr: String::new(),
+                });
+            }
+            if bin == "ip" && args == ["-4", "neigh", "show", "198.51.100.1", "dev", "eth0"] {
+                return Ok(crate::sys::CmdOutput {
+                    code: 0,
+                    stdout: "198.51.100.1 lladdr 00:11:22:33:44:55 REACHABLE\n".to_string(),
+                    stderr: String::new(),
+                });
+            }
+            Ok(crate::sys::CmdOutput {
+                code: 0,
+                stdout: String::new(),
+                stderr: String::new(),
+            })
+        }
+    }
+    let mock_r = SecUdpMockRunner {
+        cmds: std::sync::Mutex::new(Vec::new()),
+    };
+    let wan_ipoe_new = WanInfo {
+        v4_dev: Some("eth0".to_string()),
+        v6_dev: None,
+        local_v4: Some(Ipv4Addr::new(198, 51, 100, 77)),
+        local_v6: None,
+    };
+    let recreated =
+        crate::dataplane::update_tunnel_local_inplace(&root, &cfg, &wan_ipoe_new, &mock_r).unwrap();
+    assert!(!recreated, "zx_sec_udp endpoint update must happen in-place");
+    let ctl_after_roam = fs::read_to_string(&ctl_path).unwrap();
+    assert!(ctl_after_roam.contains("local_ip=198.51.100.77"));
+    assert!(
+        !ctl_after_roam.contains("dmac=") && !ctl_after_roam.contains("smac="),
+        "netdev zx_sec_udp mode must NOT pin static dmac/smac (prevents multi-port/DSA blackhole)"
+    );
+    assert!(
+        !mock_r
+            .cmds
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(b, a)| b == "ip" && a.get(1).map(String::as_str) == Some("del")),
+        "in-place SecUDP roam must not delete npu0"
+    );
+
+    // 6. P1 #3 + P2-3: Dual-stack SecUDP fallback on IPv6-only WAN selects Ip6Tnl,
+    //    stamps wire_code=3 (Ip6Tnl) + local_v6 into FNPU heartbeat, and emits IPv6 proto 4 rules!
+    let fb_root = make_temp_root("sec_udp_dualstack_v6only_fb");
+    fs::write(
+        fb_root.join("etc/config/firewall"),
+        "config zone 'wan'\n\toption name 'wan'\n",
+    )
+    .unwrap();
+    let mut cfg_dual = cfg.clone();
+    cfg_dual.server_v4 = Some("203.0.113.44".to_string());
+    cfg_dual.server_v6 = Some("2001:db8::44".to_string());
+    let wan_v6_only = WanInfo {
+        v4_dev: None,
+        v6_dev: Some("pppoe-wan".to_string()),
+        local_v4: None,
+        local_v6: Some("240e:3b0::77".parse().unwrap()),
+    };
+    assert_eq!(
+        resolve_effective_carrier(&fb_root, &cfg_dual, &wan_v6_only),
+        CarrierMode::Ip6Tnl
+    );
+    let r_dual = OfflineSysrootRunner::new(&fb_root);
+    let mut observed_hb_carrier = None;
+    let mut observed_hb_lip = None;
+    let rtt = crate::execute_watch_heartbeat_with(
+        &fb_root,
+        &cfg_dual,
+        &wan_v6_only,
+        &r_dual,
+        true,
+        true,
+        true,
+        |hb_cfg, _op, lip, _cached, _to| {
+            observed_hb_carrier = Some(hb_cfg.carrier);
+            observed_hb_lip = lip;
+            Ok(crate::heartbeat::HeartbeatAck {
+                rtt_ms: 9,
+                observed_ip: lip,
+                observed_port: 0,
+                timestamp_sec: unix_now_sec(),
+            })
+        },
+    );
+    assert_eq!(rtt, Some(9));
+    assert_eq!(
+        observed_hb_carrier,
+        Some(CarrierMode::Ip6Tnl),
+        "fallback heartbeat MUST stamp effective carrier Ip6Tnl (wire_code=3), not SecUdp (4)"
+    );
+    assert_eq!(
+        observed_hb_lip,
+        Some(IpAddr::V6("240e:3b0::77".parse().unwrap())),
+        "dual-stack SecUdp->Ip6Tnl fallback MUST pass local_v6 to heartbeat"
+    );
+    let plan_dual = crate::clash::build_split_brain_plan(&fb_root, &cfg_dual, false);
+    let nft_dual =
+        crate::dataplane::render_nft_ruleset_with_wan(&fb_root, &cfg_dual, &wan_v6_only, &plan_dual);
+    assert!(nft_dual.contains("meta l4proto 4") && nft_dual.contains("ferro-npu-ip6tnl-rx"));
+    crate::dataplane::apply_fw_zone_with_wan(&fb_root, &cfg_dual, &wan_v6_only, &r_dual, false)
+        .unwrap();
+    let fw_dual = fs::read_to_string(fb_root.join("etc/config/firewall")).unwrap();
+    assert!(fw_dual.contains("Allow-NPU-Proxy-IP6TNL-Input"));
+    assert!(fw_dual.contains("option proto '4'"));
+
+    // Also verify IPv4 SecUDP -> Fou fallback stamps CarrierMode::Fou (wire_code=1) in heartbeat
+    let mut observed_v4_carrier = None;
+    let _ = crate::execute_watch_heartbeat_with(
+        &fb_root,
+        &cfg,
+        &wan_v4,
+        &r_dual,
+        true,
+        false,
+        true,
+        |hb_cfg, _op, _lip, _cached, _to| {
+            observed_v4_carrier = Some(hb_cfg.carrier);
+            Ok(crate::heartbeat::HeartbeatAck {
+                rtt_ms: 7,
+                observed_ip: Some(IpAddr::V4(Ipv4Addr::new(100, 64, 1, 2))),
+                observed_port: 443,
+                timestamp_sec: unix_now_sec(),
+            })
+        },
+    );
+    assert_eq!(observed_v4_carrier, Some(CarrierMode::Fou));
+    let _ = fs::remove_dir_all(&fb_root);
+
+    // 7. Fail-closed test: if ctl write fails (e.g. ctl is a directory), setup_tunnel_dev
+    //    deletes npu0 and returns Err (NEVER leaves an unencrypted device up!).
+    cmd_down_locked_with(&root, &r_live).unwrap();
+    assert_eq!(fs::read_to_string(&ctl_path).unwrap(), "clear\n");
+
+    let fail_root = make_temp_root("sec_udp_fail_closed");
+    let fail_ctl = fail_root.join(SEC_UDP_CTL_PATH.trim_start_matches('/'));
+    let fail_status = fail_root.join(crate::dataplane::SEC_UDP_STATUS_PATH.trim_start_matches('/'));
+    fs::create_dir_all(&fail_ctl).unwrap(); // directory -> exists() is true, fs::write() fails!
+    fs::write(
+        &fail_status,
+        "enabled=0 active_kid=0 direct_avail=1 link_ops=1 db_batch_ok=1\n",
+    )
+    .unwrap();
+    let r_fail = OfflineSysrootRunner::new(&fail_root);
+    assert!(
+        setup_tunnel_dev(&fail_root, &cfg, &wan_v4, &r_fail).is_err(),
+        "SecUDP SA install failure MUST fail closed"
+    );
+    assert!(
+        r_fail
+            .commands()
+            .iter()
+            .filter(|(b, a)| b == "ip" && a == &["link".to_string(), "del".to_string(), "npu0".to_string()])
+            .count()
+            >= 2,
+        "fail-closed teardown must delete npu0 after failed SA install"
+    );
+
+    let _ = fs::remove_dir_all(&fail_root);
     let _ = fs::remove_dir_all(&root);
 }

@@ -34,8 +34,8 @@ use ferro_common::sha256::Sha256;
 use zte_sys::libc_ffi::{SIGTERM, SIGUSR1};
 
 pub use config::{
-    load_config, render_uci_config, save_config, save_config_locked, validate_config,
-    validate_for_bringup, CarrierMode, NpuProxyConfig,
+    load_config, render_uci_config, save_config, save_config_locked, sec_udp_uses_ipv6_outer,
+    validate_config, validate_for_bringup, CarrierMode, NpuProxyConfig,
 };
 pub use status::{collect_alert_json, status_json_with, NpuHwTunnelStats, RuntimeHeartbeatState};
 pub use uri::{apply_import_uri, encode_import_uri, URI_PREFIX};
@@ -45,10 +45,11 @@ use daemon::{
     cmd_event, run_watch_loop, signal_watch_daemon, WanProbe, WatchMachine, WatchOps,
 };
 use dataplane::{
-    apply_fw_zone, apply_nft_rules, apply_nft_rules_preserving_dyn, bind_fou_port, clear_routes,
-    discover_wan_info, inspect_tunnel_dev, remove_fw_zone, remove_nft_rules, restore_policy_rule,
-    setup_routes, setup_tunnel_dev, teardown_tunnel_dev, unbind_fou_port,
-    update_tunnel_local_inplace, withdraw_policy_rule,
+    apply_fw_zone_with_wan, apply_nft_rules_preserving_dyn_with_wan, apply_nft_rules_with_wan,
+    bind_fou_port_for, clear_routes, discover_wan_info, inspect_tunnel_dev_for, remove_fw_zone,
+    remove_nft_rules, resolve_effective_carrier, restore_policy_rule, setup_routes,
+    setup_tunnel_dev, teardown_tunnel_dev, unbind_fou_port_for, update_tunnel_local_inplace,
+    withdraw_policy_rule, WanInfo,
 };
 use dns::{
     apply_dhcp_dns_state, apply_failopen_dns_state, restore_dhcp_dns_state,
@@ -62,6 +63,30 @@ use sys::{is_live_root, resolve_root, CmdRunner, OfflineSysrootRunner, RealCmdRu
 
 const IPSEC_GW_ENABLED_FLAG: &str = "/etc/ipsec-gw/enabled";
 const INIT_SCRIPT: &str = "/etc/init.d/ferro-npu-proxy";
+
+fn local_ip_for_carrier(
+    cfg: &NpuProxyConfig,
+    effective: CarrierMode,
+    wan: &WanInfo,
+) -> Option<IpAddr> {
+    match effective {
+        CarrierMode::Ip6Tnl => wan.local_v6.map(IpAddr::V6),
+        CarrierMode::Fou | CarrierMode::Gue => wan.local_v4.map(IpAddr::V4),
+        CarrierMode::SecUdp => {
+            if sec_udp_uses_ipv6_outer(cfg) {
+                wan.local_v6.map(IpAddr::V6)
+            } else {
+                wan.local_v4.map(IpAddr::V4)
+            }
+        }
+    }
+}
+
+fn effective_hb_config(cfg: &NpuProxyConfig, effective: CarrierMode) -> NpuProxyConfig {
+    let mut hb = cfg.clone();
+    hb.carrier = effective;
+    hb
+}
 
 /// Prevent `/etc/config/dhcp` snapshot (`dns.pre.json`) & routing collision with `ferro-ipsec-gw`.
 pub fn check_ipsec_gw_conflict(root: &Path) -> Result<(), String> {
@@ -153,15 +178,18 @@ pub fn cmd_up_locked_with(
         let _ = remove_fw_zone(root, &cfg.dev_name, runner);
     };
 
-    // For FOU/GUE under live net + PSK: before `ip fou add` binds `local_udp_port`,
-    // tear down any stale FOU socket and send an initial `OP_UPDATE` directly from
-    // `local_udp_port` so port-remapping CGNAT exposes the exact external UDP port!
+    // For FOU/GUE (or SecUdp fallback to FOU) under live net + PSK: before `ip fou add`
+    // binds `local_udp_port`, tear down any stale FOU socket and send an initial `OP_UPDATE`
+    // directly from `local_udp_port` so port-remapping CGNAT exposes the external UDP port!
+    // Active `SecUdp` uses `zx_sec_udp` without `ip fou add`, so zero `EADDRINUSE` conflict.
+    let effective = resolve_effective_carrier(root, &cfg, &wan);
+    let hb_cfg = effective_hb_config(&cfg, effective);
     let mut pre_ack: Option<HeartbeatAck> = None;
-    if live_net && !cfg.psk.is_empty() && matches!(cfg.carrier, CarrierMode::Fou | CarrierMode::Gue)
+    if live_net && !cfg.psk.is_empty() && matches!(effective, CarrierMode::Fou | CarrierMode::Gue)
     {
         teardown_tunnel_dev(root, &cfg, runner);
         if let Ok(ack) = send_heartbeat_udp_with_nat_port(
-            &cfg,
+            &hb_cfg,
             OP_UPDATE,
             wan.local_v4.map(IpAddr::V4),
             None,
@@ -180,11 +208,11 @@ pub fn cmd_up_locked_with(
         return Err(e);
     }
     // Always force fw4 reload when recreating `npu0` so flowtable `@ft` binds the fresh ifindex!
-    if let Err(e) = apply_fw_zone(root, &cfg, runner, true) {
+    if let Err(e) = apply_fw_zone_with_wan(root, &cfg, &wan, runner, true) {
         rollback();
         return Err(e);
     }
-    if let Err(e) = apply_nft_rules(root, &cfg, &plan, runner) {
+    if let Err(e) = apply_nft_rules_with_wan(root, &cfg, &wan, &plan, runner) {
         rollback();
         return Err(e);
     }
@@ -211,11 +239,8 @@ pub fn cmd_up_locked_with(
     let final_ack = if pre_ack.is_some() {
         pre_ack
     } else if live_net && !cfg.psk.is_empty() {
-        let local_ip = match cfg.carrier {
-            CarrierMode::Ip6Tnl => wan.local_v6.map(IpAddr::V6),
-            CarrierMode::Fou | CarrierMode::Gue => wan.local_v4.map(IpAddr::V4),
-        };
-        send_heartbeat_udp_with_nat_port(&cfg, OP_UPDATE, local_ip, None, 2_000).ok()
+        let local_ip = local_ip_for_carrier(&cfg, effective, &wan);
+        send_heartbeat_udp_with_nat_port(&hb_cfg, OP_UPDATE, local_ip, None, 2_000).ok()
     } else {
         None
     };
@@ -313,7 +338,8 @@ pub fn cmd_sync_clash_locked_with(
         write_split_brain_dns_files(root, &cfg, &plan)?;
     }
     if resolve_root(root, ENABLED_FLAG).exists() {
-        apply_nft_rules_preserving_dyn(root, &cfg, &plan, runner)?;
+        let wan = discover_wan_info(&cfg, runner);
+        apply_nft_rules_preserving_dyn_with_wan(root, &cfg, &wan, &plan, runner)?;
         if !rt.failover_active {
             let _ = runner.run("/etc/init.d/dnsmasq", &["reload"], 5_000);
         }
@@ -339,14 +365,13 @@ pub fn cmd_heartbeat_locked(root: &Path, update_peer: bool) -> Result<HeartbeatA
     validate_for_bringup(&cfg)?;
     let runner = RealCmdRunner;
     let wan = discover_wan_info(&cfg, &runner);
-    let local_ip = match cfg.carrier {
-        CarrierMode::Ip6Tnl => wan.local_v6.map(IpAddr::V6),
-        CarrierMode::Fou | CarrierMode::Gue => wan.local_v4.map(IpAddr::V4),
-    };
+    let effective = resolve_effective_carrier(root, &cfg, &wan);
+    let hb_cfg = effective_hb_config(&cfg, effective);
+    let local_ip = local_ip_for_carrier(&cfg, effective, &wan);
     let mut rt = RuntimeHeartbeatState::load(root);
     let cached_port = (rt.observed_port > 0).then_some(rt.observed_port);
     let op = if update_peer { OP_UPDATE } else { OP_PING };
-    let ack = send_heartbeat_udp_with_nat_port(&cfg, op, local_ip, cached_port, 2_500)?;
+    let ack = send_heartbeat_udp_with_nat_port(&hb_cfg, op, local_ip, cached_port, 2_500)?;
 
     rt.last_ok_ts = unix_now_sec();
     rt.last_rtt_ms = Some(ack.rtt_ms);
@@ -396,12 +421,11 @@ where
     if cfg.psk.is_empty() {
         return Some(0);
     }
-    let lip = match cfg.carrier {
-        CarrierMode::Ip6Tnl => wan.local_v6.map(IpAddr::V6),
-        CarrierMode::Fou | CarrierMode::Gue => wan.local_v4.map(IpAddr::V4),
-    };
     let mut rt = RuntimeHeartbeatState::load(root);
-    let is_fou_gue = matches!(cfg.carrier, CarrierMode::Fou | CarrierMode::Gue);
+    let eff = resolve_effective_carrier(root, cfg, wan);
+    let hb_cfg = effective_hb_config(cfg, eff);
+    let lip = local_ip_for_carrier(cfg, eff, wan);
+    let is_fou_gue = matches!(eff, CarrierMode::Fou | CarrierMode::Gue);
     let need_fou_cycle = is_fou_gue && refresh_cgnat_port;
 
     let cached_port = if need_fou_cycle {
@@ -410,18 +434,18 @@ where
             rt.observed_port = 0;
             let _ = rt.save(root);
         }
-        unbind_fou_port(cfg, runner);
+        unbind_fou_port_for(eff, cfg, runner);
         None
     } else {
         (rt.observed_port > 0).then_some(rt.observed_port)
     };
 
     let op = if force_update { OP_UPDATE } else { OP_PING };
-    let res = probe_fn(cfg, op, lip, cached_port, 2_000);
+    let res = probe_fn(&hb_cfg, op, lip, cached_port, 2_000);
 
     // Guarantee kernel FOU receive port is restored even on probe timeout/error!
     if need_fou_cycle && rebind_fou_after {
-        let _ = bind_fou_port(cfg, runner);
+        let _ = bind_fou_port_for(eff, cfg, runner);
     }
 
     match res {
@@ -488,11 +512,9 @@ impl<'a> WatchOps for LiveWatchOps<'a> {
             };
         };
         let wan = discover_wan_info(&cfg, &self.runner);
-        let wan_ready = match cfg.carrier {
-            CarrierMode::Ip6Tnl => wan.local_v6.is_some(),
-            CarrierMode::Fou | CarrierMode::Gue => wan.local_v4.is_some(),
-        };
-        let (tunnel_present, _, _) = inspect_tunnel_dev(&cfg, &self.runner);
+        let eff = resolve_effective_carrier(self.root, &cfg, &wan);
+        let wan_ready = local_ip_for_carrier(&cfg, eff, &wan).is_some();
+        let (tunnel_present, _, _) = inspect_tunnel_dev_for(&cfg.dev_name, eff, &self.runner);
         WanProbe {
             enabled: true,
             wan_ready,
@@ -518,8 +540,8 @@ impl<'a> WatchOps for LiveWatchOps<'a> {
             .is_some_and(|o| o.code == 0);
         if !nft_exists {
             let plan = build_split_brain_plan(self.root, &cfg, true);
-            let _ = apply_fw_zone(self.root, &cfg, &self.runner, true);
-            apply_nft_rules(self.root, &cfg, &plan, &self.runner)?;
+            let _ = apply_fw_zone_with_wan(self.root, &cfg, &wan, &self.runner, true);
+            apply_nft_rules_with_wan(self.root, &cfg, &wan, &plan, &self.runner)?;
             if !rt.failover_active {
                 apply_dhcp_dns_state(self.root, &cfg, &plan, &self.runner)?;
             }
@@ -530,9 +552,10 @@ impl<'a> WatchOps for LiveWatchOps<'a> {
     fn send_heartbeat(&mut self, force_update: bool, refresh_cgnat_port: bool) -> Option<u64> {
         let cfg = load_config(self.root).ok()?;
         let wan = discover_wan_info(&cfg, &self.runner);
-        let (tunnel_present, _, _) = inspect_tunnel_dev(&cfg, &self.runner);
+        let eff = resolve_effective_carrier(self.root, &cfg, &wan);
+        let (tunnel_present, _, _) = inspect_tunnel_dev_for(&cfg.dev_name, eff, &self.runner);
         // Serialize FOU port unbind/rebind against concurrent API/CLI operations when cycling FOU.
-        let _lock = if refresh_cgnat_port && matches!(cfg.carrier, CarrierMode::Fou | CarrierMode::Gue) {
+        let _lock = if refresh_cgnat_port && matches!(eff, CarrierMode::Fou | CarrierMode::Gue) {
             acquire_under(self.root, FERRO_NPU_PROXY_LOCK).ok()
         } else {
             None
@@ -809,7 +832,10 @@ pub fn run_cli(args: &[String]) -> i32 {
             let runner = RealCmdRunner;
             let (seed_v4, seed_v6, initial_active) = match load_config(&root) {
                 Ok(cfg) => {
-                    let (carrier_ok, lv4, lv6) = inspect_tunnel_dev(&cfg, &runner);
+                    let wan = discover_wan_info(&cfg, &runner);
+                    let eff = resolve_effective_carrier(&root, &cfg, &wan);
+                    let (carrier_ok, lv4, lv6) =
+                        inspect_tunnel_dev_for(&cfg.dev_name, eff, &runner);
                     (lv4, lv6, carrier_ok)
                 }
                 Err(_) => (None, None, false),

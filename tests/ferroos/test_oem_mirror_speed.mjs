@@ -422,10 +422,16 @@ test('missing tc / iperf3 binaries show honest guidance, and custom HTTP URL + a
       },
     });
 
-    // Clear history
+    // Clear history (requires confirmation modal)
     const clrBtn = dom.findAll(sec, (n) => n.tagName === 'BUTTON' && dom.collectText(n).includes('清空历史'))[0];
     assert.ok(clrBtn);
     await clrBtn.click();
+    assert.equal(posts.length, 1, 'clear_history must wait for confirmation modal');
+    const modal = store.getState().modal;
+    assert.ok(modal && modal.open, 'clear_history must open confirmation modal');
+    const cfmBtns = dom.findAll(modal.footer || modal.content, (n) => n.tagName === 'BUTTON' && dom.collectText(n).includes('清空'));
+    assert.ok(cfmBtns.length > 0, 'confirmation modal must expose confirm button');
+    await cfmBtns[0].click();
     assert.deepEqual(posts[1], { url: '/api/services/speedtest', body: { action: 'clear_history' } });
 
     // Switch to iperf3 tab -> honest unavailable notice + disabled button

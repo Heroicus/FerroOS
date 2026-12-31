@@ -77,6 +77,7 @@ async function fetchCtx(ctx) {
 }
 
 async function sendIkuai(ctx, body, okMsg, btn) {
+  const prevDis = Boolean(btn?.disabled);
   if (btn) btn.disabled = true;
   try {
     const res = await ctx.api.post('/api/traffic/ikuai', body, { timeoutMs: 25000 });
@@ -87,15 +88,47 @@ async function sendIkuai(ctx, body, okMsg, btn) {
     return true;
   } catch (err) {
     ctx.store.toast(`操作失败：${err?.message || err}`, 'danger');
-    if (btn) btn.disabled = false;
     return false;
+  } finally {
+    if (btn && btn.isConnected !== false) btn.disabled = prevDis;
   }
 }
 
-const mkToggle = (checked, readOnly, fn) => h('input', {
-  type: 'checkbox', class: 'apple-switch', checked, disabled: readOnly,
-  onChange: async (e) => { if (!(await fn(e.target.checked))) e.target.checked = !e.target.checked; },
-});
+function openConfirmModal(ctx, { title, warnTitle, message, confirmLabel = '确认删除', readOnly = false, trigBtn = null, onConfirm }) {
+  if (readOnly) return;
+  const go = renderButton(confirmLabel, 'btn-danger', async () => {
+    if (go.disabled) return;
+    const prevTrig = Boolean(trigBtn?.disabled);
+    go.disabled = true;
+    if (trigBtn) trigBtn.disabled = true;
+    try {
+      const ok = await onConfirm(go);
+      if (ok !== false) ctx.store.closeModal();
+    } finally {
+      if (go.isConnected !== false) go.disabled = readOnly;
+      if (trigBtn && trigBtn.isConnected !== false) trigBtn.disabled = prevTrig || readOnly;
+    }
+  }, { disabled: readOnly });
+  ctx.store.openModal(title, renderAlert('warn', warnTitle || title, message), renderModalActions(ctx, go));
+}
+
+const mkToggle = (checked, readOnly, fn) => {
+  const sw = h('input', {
+    type: 'checkbox', class: 'apple-switch', role: 'switch', checked, disabled: readOnly,
+    onChange: async () => {
+      if (sw.disabled || readOnly) return;
+      const next = sw.checked;
+      sw.disabled = true;
+      try {
+        if (!(await fn(next))) sw.checked = !next;
+      } finally {
+        if (sw.isConnected !== false) sw.disabled = readOnly;
+      }
+    },
+  });
+  sw.checked = Boolean(checked);
+  return sw;
+};
 
 function matchPrefill(app, list) {
   if (!app) return '';
@@ -120,8 +153,8 @@ export function setAppPolicyEnabled(ctx, policy, enabled, onDone) {
   return saveAppPolicy(ctx, { ...policy, enabled }, enabled ? '策略已启用' : '策略已暂停', onDone);
 }
 
-export async function deleteAppPolicy(ctx, id, onDone) {
-  const ok = await sendIkuai(ctx, { action: 'delete_app_policy', id }, '已删除策略');
+export async function deleteAppPolicy(ctx, id, onDone, btn = null) {
+  const ok = await sendIkuai(ctx, { action: 'delete_app_policy', id }, '已删除策略', btn);
   if (ok) await onDone();
   return ok;
 }
@@ -296,6 +329,34 @@ function openPolicyEditor(ctx, st, { ex = null, prefillApp = null, client, readO
   else ctx.store.openDrawer(ex ? '编辑应用管控策略' : '新建应用管控策略', body, { subtitle: '按应用限速、阻断或指定多线 WAN 出口', wide: true });
 }
 
+const splitTokens = (raw) => String(raw || '').split(/[\s,，]+/).map((s) => s.trim()).filter(Boolean);
+const isValidIpv4 = (ip) => {
+  const ps = String(ip || '').split('.');
+  return ps.length === 4 && ps.every((p) => /^\d{1,3}$/.test(p) && Number(p) <= 255);
+};
+const isValidCustomPort = (tok) => {
+  const m = /^(?:(?:tcp|udp):)?(\d{1,5})(?:-(\d{1,5}))?$/i.exec(tok);
+  if (!m) return false;
+  const a = Number(m[1]), b = m[2] ? Number(m[2]) : a;
+  return a >= 1 && a <= 65535 && b >= a && b <= 65535;
+};
+const isValidCustomDomain = (tok) => {
+  if (!tok || tok.length > 253) return false;
+  const s = tok.startsWith('*.') ? tok.slice(2) : tok;
+  const parts = s.split('.');
+  return parts.length >= 2 && parts.every((p) => /^[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?$/.test(p));
+};
+const isValidCustomCidr = (tok) => {
+  const idx = tok.indexOf('/');
+  const addr = idx >= 0 ? tok.slice(0, idx) : tok;
+  const pfx = idx >= 0 ? tok.slice(idx + 1) : '';
+  if (isValidIpv4(addr)) return idx < 0 || (/^\d{1,2}$/.test(pfx) && Number(pfx) <= 32);
+  if (addr.includes(':') && /^[0-9a-fA-F:]+$/.test(addr) && (addr.match(/::/g) || []).length <= 1) {
+    return idx < 0 || (/^\d{1,3}$/.test(pfx) && Number(pfx) <= 128);
+  }
+  return false;
+};
+
 function openCustomDrawer(ctx, { ex = null, readOnly, onDone }) {
   const nameIn = mkIn({ class: 'input', placeholder: '如：企业视频会议 / 游戏专线', disabled: readOnly }, ex?.name || '');
   const catSel = renderSelect(CATS, ex?.category || '自定义协议', { disabled: readOnly }, (v) => v);
@@ -305,9 +366,22 @@ function openCustomDrawer(ctx, { ex = null, readOnly, onDone }) {
   const enChk = h('input', { type: 'checkbox', class: 'apple-switch', role: 'switch', checked: ex ? ex.enabled !== false : true, disabled: readOnly });
 
   const btn = renderButton(ex ? '保存协议' : '创建协议', 'btn-primary', async () => {
+    if (btn.disabled || readOnly) return;
     const name = nameIn.value.trim(), ports = portsIn.value.trim(), domains = domIn.value.trim(), cidrs = cidrIn.value.trim();
     if (!name) return ctx.store.toast('请填写协议名称', 'warn');
     if (!ports && !domains && !cidrs) return ctx.store.toast('请至少填写端口、域名或网段中的一项', 'warn');
+    if (ports) {
+      const badPort = splitTokens(ports).find((t) => !isValidCustomPort(t));
+      if (badPort) return ctx.store.toast(`端口格式无效：「${badPort}」（示例：tcp:8080 或 udp:3478-3480）`, 'warn');
+    }
+    if (domains) {
+      const badDom = splitTokens(domains).find((t) => !isValidCustomDomain(t));
+      if (badDom) return ctx.store.toast(`域名格式无效：「${badDom}」（示例：example.com 或 *.example.net）`, 'warn');
+    }
+    if (cidrs) {
+      const badCidr = splitTokens(cidrs).find((t) => !isValidCustomCidr(t));
+      if (badCidr) return ctx.store.toast(`目标网段格式无效：「${badCidr}」（示例：10.10.0.0/16）`, 'warn');
+    }
     if (await sendIkuai(ctx, {
       action: 'save_custom_app', ...(ex?.id ? { id: ex.id } : {}),
       name, category: catSel.value, ports, domains, cidrs, enabled: enChk.checked,
@@ -318,7 +392,7 @@ function openCustomDrawer(ctx, { ex = null, readOnly, onDone }) {
     h('div', { class: 'grid-2' }, renderField('协议名称', nameIn), renderField('所属分类', catSel)),
     renderField('端口特征', portsIn, 'TCP / UDP 端口或端口段，多个用逗号分隔'),
     renderField('域名特征', domIn, '自动按域名匹配目标地址，多个用逗号分隔'),
-    renderField('目标网段 (CIDR)', cidrIn, 'IPv4 网段地址，多个用逗号分隔'),
+    renderField('目标网段 (CIDR)', cidrIn, 'IPv4 / IPv6 网段地址，多个用逗号分隔'),
     renderSwitchRow('启用该协议特征', '启用后可在应用管控策略中直接选用', enChk),
     drawerFoot(ctx, btn)
   ), { subtitle: '自定义端口、域名与网段流量特征', wide: true });
@@ -332,13 +406,13 @@ export async function renderIkuaiPoliciesTab(ctx, readOnly = false, opts = {}) {
     try { return await fn(); } finally { busyOps = Math.max(0, busyOps - 1); }
   };
   host._sseBusy = () => busyOps > 0;
+  host._cleanup = () => { ++reqSeq; };
 
   async function load() {
     const seq = ++reqSeq;
     let st;
     try { st = await fetchCtx(ctx); } catch (err) { if (seq === reqSeq) showErr(host, '加载应用管控策略失败', err, load); return; }
     if (seq !== reqSeq) return;
-    clearEl(host);
 
     const { data, policies, appName, cliName, allApps } = st;
     const enabledN = policies.filter((p) => p.enabled !== false).length;
@@ -421,10 +495,24 @@ export async function renderIkuaiPoliciesTab(ctx, readOnly = false, opts = {}) {
         },
         {
           key: 'ops', label: '操作', align: 'right',
-          render: (r) => h('div', { class: 'row sec-row-end' },
-            renderButton('编辑', 'btn-sm', () => openPolicyEditor(ctx, st, { ex: r, readOnly, onDone: load, onGoCustom: opts.onGoCustom }), { disabled: readOnly, style: ACT_BTN_STYLE }),
-            renderButton('删除', 'btn-sm btn-danger', () => runBusy(() => deleteAppPolicy(ctx, r.id, load)), { disabled: readOnly, style: ACT_BTN_STYLE })
-          ),
+          render: (r) => {
+            const title = r.app_name || appName.get(String(r.app_id)) || r.app_id;
+            const delBtn = renderButton('删除', 'btn-sm btn-danger', (ev) => {
+              const trig = ev?.currentTarget || delBtn.__ferroLive || delBtn;
+              openConfirmModal(ctx, {
+                title: '确认删除策略',
+                warnTitle: `删除「${title}」管控策略`,
+                message: '删除后该应用的限速、阻断或指定出口规则将立即撤销。',
+                readOnly,
+                trigBtn: trig,
+                onConfirm: (goBtn) => runBusy(() => deleteAppPolicy(ctx, r.id, load, goBtn)),
+              });
+            }, { disabled: readOnly, style: ACT_BTN_STYLE });
+            return h('div', { class: 'row sec-row-end' },
+              renderButton('编辑', 'btn-sm', () => openPolicyEditor(ctx, st, { ex: r, readOnly, onDone: load, onGoCustom: opts.onGoCustom }), { disabled: readOnly, style: ACT_BTN_STYLE }),
+              delBtn
+            );
+          },
         },
       ], rows, policies.length ? '当前筛选没有匹配策略' : '暂无应用流控或分流策略，点击右上角「+ 新建策略」支持多选应用批量下发', { rowKey: (r) => r.id || `${r.app_id}:${r.target_mac || 'all'}` })]);
     }
@@ -473,6 +561,7 @@ export async function renderIkuaiPoliciesTab(ctx, readOnly = false, opts = {}) {
 export async function renderIkuaiCustomTab(ctx, readOnly = false, opts = {}) {
   const host = h('div', { class: 'stack' });
   let reqSeq = 0, kw = '', page = 0;
+  host._cleanup = () => { ++reqSeq; };
 
   async function load() {
     const seq = ++reqSeq;
@@ -481,13 +570,21 @@ export async function renderIkuaiCustomTab(ctx, readOnly = false, opts = {}) {
     if (seq !== reqSeq) return;
 
     const { builtin, custom, policies } = st;
-    const delCustom = (r) => {
+    const delCustom = (r, trigBtn) => {
       const refs = policies.filter((p) => String(p.app_id) === String(r.id)).length;
-      if (!refs) return sendIkuai(ctx, { action: 'delete_custom_app', id: r.id }, `已删除「${r.name || r.id}」`).then((ok) => ok && load());
-      const go = renderButton('确认删除', 'btn-danger', async () => {
-        if (await sendIkuai(ctx, { action: 'delete_custom_app', id: r.id }, `已删除「${r.name || r.id}」`, go)) { ctx.store.closeModal(); await load(); }
-      }, { disabled: readOnly });
-      ctx.store.openModal('确认删除协议', renderAlert('warn', `${refs} 条管控策略正引用「${r.name || r.id}」`, '删除后引用该协议的策略将失效。'), renderModalActions(ctx, go));
+      const label = r.name || r.id;
+      openConfirmModal(ctx, {
+        title: '确认删除协议',
+        warnTitle: refs ? `${refs} 条管控策略正引用「${label}」` : `删除自定义协议「${label}」`,
+        message: refs ? '删除后引用该协议的策略将失效，确认继续删除吗？' : '删除后该协议的端口、域名与网段特征将被永久移除。',
+        readOnly,
+        trigBtn,
+        onConfirm: async (goBtn) => {
+          const ok = await sendIkuai(ctx, { action: 'delete_custom_app', id: r.id }, `已删除「${label}」`, goBtn);
+          if (ok) await load();
+          return ok;
+        },
+      });
     };
 
     const customCard = renderCard(
@@ -512,18 +609,23 @@ export async function renderIkuaiCustomTab(ctx, readOnly = false, opts = {}) {
         },
         {
           key: 'ops', label: '操作', align: 'right',
-          render: (r) => h('div', { class: 'row sec-row-end' },
-            renderButton('编辑', 'btn-sm', () => openCustomDrawer(ctx, { ex: r, readOnly, onDone: load }), { disabled: readOnly, style: ACT_BTN_STYLE }),
-            renderButton('删除', 'btn-sm btn-danger', () => delCustom(r), { disabled: readOnly, style: ACT_BTN_STYLE })
-          ),
+          render: (r) => {
+            const delBtn = renderButton('删除', 'btn-sm btn-danger', (ev) => delCustom(r, ev?.currentTarget || delBtn.__ferroLive || delBtn), { disabled: readOnly, style: ACT_BTN_STYLE });
+            return h('div', { class: 'row sec-row-end' },
+              renderButton('编辑', 'btn-sm', () => openCustomDrawer(ctx, { ex: r, readOnly, onDone: load }), { disabled: readOnly, style: ACT_BTN_STYLE }),
+              delBtn
+            );
+          },
         },
       ], custom, '暂无自定义协议，点击右上角「+ 新建协议」添加业务特征', { rowKey: (r) => r.id || r.name || '' })
     );
+    customCard.setAttribute('data-key', 'ikuai-custom-card');
 
     let liveListHost = null;
     const listHost = h('div', { ref: (el) => { liveListHost = el; } });
     const searchIn = h('input', {
       class: 'input filter-input',
+      type: 'search',
       placeholder: '搜索内置应用名称、分类或编号…', value: kw,
       onInput: (e) => { kw = e.target.value; page = 0; paintBuiltin(); },
     });
@@ -557,9 +659,12 @@ export async function renderIkuaiCustomTab(ctx, readOnly = false, opts = {}) {
     paintBuiltin();
 
     const builtinCard = renderCard(
-      headRow(`内置应用特征目录 (${builtin.length})`, renderBadge('info', '官方特征库'), searchIn),
-      listHost
+      headRow(`内置应用特征目录 (${builtin.length})`, renderBadge('info', '官方特征库'), null),
+      h('div', { class: 'stack' },
+        h('div', { class: 'traffic-filters' }, searchIn),
+        listHost)
     );
+    builtinCard.setAttribute('data-key', 'ikuai-builtin-card');
     patchChildren(host, [customCard, builtinCard]);
   }
   await load();

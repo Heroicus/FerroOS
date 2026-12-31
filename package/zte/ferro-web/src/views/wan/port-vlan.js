@@ -632,7 +632,7 @@ export function createPortVlanCard(ctx, onApplied = null) {
         { class: 'table-wrap table-scroll-x' },
         h(
           'table',
-          { class: 'data-table port-vlan-table' },
+          { class: 'data-table port-vlan-table is-scroll-table' },
           h('thead', null, h('tr', null,
             h('th', null, '物理网口'),
             h('th', null, '工作模式'),

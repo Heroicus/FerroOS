@@ -4312,8 +4312,9 @@ test('FerroOS 6.0 final audit fixes: P1-1 backhaul_policy, P1-2 sticky .wb-banne
     mViewDef._cleanup?.();
 
     // [P1-2] Sticky .tx-banner containing block: .wb-banners class + CSS display: contents & flex: none
-    const cssText = fs.readFileSync(path.join(WEB_ROOT, 'src/styles/app.css'), 'utf8');
-    assert.match(cssText, /\.wb-banners\s*\{\s*display:\s*contents;\s*\}/, 'P1-2: app.css must declare .wb-banners { display: contents; }');
+    const readAllStyles = (dir) => fs.readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name)).map((e) => e.isDirectory() ? readAllStyles(path.join(dir, e.name)) : (e.name.endsWith('.css') ? fs.readFileSync(path.join(dir, e.name), 'utf8') : '')).join('\n');
+    const cssText = readAllStyles(path.join(WEB_ROOT, 'src/styles'));
+    assert.match(cssText, /\.wb-banners\s*\{\s*display:\s*contents;\s*\}/, 'P1-2: src/styles/**/*.css must declare .wb-banners { display: contents; }');
     assert.match(cssText, /\.tx-banner,\s*\.replay-banner\s*\{[^}]*flex:\s*none;/, 'P1-2: .tx-banner, .replay-banner must declare flex: none;');
 
     const shellStore = createStore({

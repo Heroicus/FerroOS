@@ -484,7 +484,7 @@ class SchedutilAsymmetricAndUsteerIpcTest(unittest.TestCase):
         self.assertIn("+	tunables->down_rate_limit_us = tunables->rate_limit_us;", text)
 
         mk = ZTE_MK.read_text(encoding="utf-8")
-        self.assertRegex(mk, r"(?m)^LINUX_RELEASE:=42$")
+        self.assertRegex(mk, r"(?m)^LINUX_RELEASE:=43$")
 
         tarball = _find_local_tarball(("linux-7.3.10.tar.xz", "linux-7.3.10.tar.gz"))
         if tarball is not None:

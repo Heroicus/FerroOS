@@ -1,0 +1,348 @@
+// SPDX-License-Identifier: GPL-2.0-only
+// Captive Web Portal & PPPoE Local Dial-In Server (extracted from security/gateway.js)
+
+import {
+  h, copyText, renderButton as mkBtn, renderModalActions as mkFoot,
+  fmtTimestamp as fmtTs, fmtDuration, renderAlert, renderBadge, renderCard,
+  renderDataTable,
+} from '../../lib/ui-kit.js';
+import {
+  LONG_OPTS, SEC_API, isReplay, errMsg, muted, fmtRemain, stk, fgrid, spread,
+  warn, intRange, sBtn, subBtn, headB, telGrid, mIn, nIn, validIpv4,
+  validIpv4Cidr, validHttpUrl, mkField, mkHead, mkInput, mkSelect, mkSwitch,
+  inlineToggle, mkSecret, createRevMount, installBanner, postAct, cfmBtn,
+  rightOps, editDel, mkBusy,
+} from './common.js';
+
+const AUTH_OPTS = [
+  { value: 'click_accept', label: '免密欢迎页确认' },
+  { value: 'password', label: '统一密码认证' },
+  { value: 'voucher', label: '限时授权码认证' },
+];
+const AUTH_LBL = { click_accept: '免密欢迎页', password: '统一密码', voucher: '限时授权码' };
+const validMac = (m) => /^([0-9a-f]{2}:){5}[0-9a-f]{2}$/i.test(String(m || '').trim().replace(/-/g, ':'));
+const genCode = () => Array.from({ length: 8 }, () => 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'[Math.floor(Math.random() * 32)]).join('');
+
+function localTodayIso() {
+  const d = new Date();
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+}
+
+// ============================================================================
+// 1. Captive Web Portal
+// ============================================================================
+
+function openVoucherModal(ctx, reload, track) {
+  const cIn = mIn(genCode(), '3–32 位', false);
+  const nIn2 = mkInput({ class: 'input', placeholder: '备注' });
+  const tIn = nIn(120, 1, 43200, '120', false);
+  const mIn3 = nIn(1, 1, 10000, '1', false);
+  const enSw = mkSwitch('立即启用', '关闭暂不可认证', true);
+  const saveB = mkBtn('创建', 'btn-primary', async () => {
+    const code = cIn.value.trim() || genCode();
+    if (!/^[a-zA-Z0-9_-]{3,32}$/.test(code)) return warn(ctx, '授权码须 3–32 位字母数字/_/-', cIn);
+    if (!intRange(tIn.value, 1, 43200)) return warn(ctx, '时长须 1–43200 分钟', tIn);
+    if (!intRange(mIn3.value, 1, 10000)) return warn(ctx, '次数须 1–10000', mIn3);
+    await track(() => postAct(
+      ctx,
+      `${SEC_API}portal`,
+      { action: 'add_voucher', code, note: nIn2.value.trim(), ttl_min: +tIn.value, max_uses: +mIn3.value, enabled: enSw.chk.checked },
+      `授权码「${code}」已创建`,
+      async () => { ctx.store.closeModal(); await reload(); },
+      saveB
+    ));
+  });
+  ctx.store.openModal('新增授权码', stk(
+    mkField('授权码', h('div', { class: 'sec-input-row' }, cIn, mkBtn('随机', 'btn-sm', () => { cIn.value = genCode(); }))),
+    mkField('备注', nIn2),
+    fgrid(mkField('时长 (分钟)', tIn), mkField('最大次数', mIn3)),
+    enSw.row
+  ), mkFoot(ctx, saveB));
+}
+
+function openWhitelistModal(ctx, reload, track) {
+  const macIn = mIn('', 'AA:BB:CC:DD:EE:FF', false);
+  const saveB = mkBtn('添加', 'btn-primary', async () => {
+    const mac = macIn.value.trim().replace(/-/g, ':').toUpperCase();
+    if (!validMac(mac)) return warn(ctx, 'MAC 地址无效', macIn);
+    await track(() => postAct(
+      ctx,
+      `${SEC_API}portal`,
+      { action: 'whitelist_add', mac },
+      `已添加 ${mac}`,
+      async () => { ctx.store.closeModal(); await reload(); },
+      saveB
+    ));
+  });
+  ctx.store.openModal('添加免认证白名单', stk(mkField('MAC 地址', macIn, null, '永久免认证直接上网')), mkFoot(ctx, saveB));
+}
+
+export async function renderPortalTab(ctx, externalReload) {
+  const { busy, track } = mkBusy();
+  let dirty = false;
+  const { host, refresh } = createRevMount(async (selfReload) => {
+    const reload = typeof externalReload === 'function' ? async () => { await selfReload(); } : selfReload;
+    const rp = isReplay(ctx);
+    const d = await ctx.api.get(`${SEC_API}portal`);
+    dirty = false;
+    const en = Boolean(d.enabled);
+    const active = d.active !== undefined ? Boolean(d.active) : en;
+    const iface = String(d.interface || 'br-lan');
+    const subnet = String(d.subnet || '192.168.10.0/24');
+    const mode = String(d.auth_mode || 'click_accept');
+    const ttl = Number(d.session_ttl_min || 120);
+    const vouchers = Array.isArray(d.vouchers) ? d.vouchers : [];
+    const wl = (Array.isArray(d.whitelist_macs) ? d.whitelist_macs : []).map((m) => (typeof m === 'string' ? { mac: m } : m));
+    const sess = Array.isArray(d.active_sessions) ? d.active_sessions : (Array.isArray(d.sessions) ? d.sessions : []);
+    const vOk = d.valid_voucher_count != null ? Number(d.valid_voucher_count) : vouchers.filter((v) => v.enabled !== false && (!v.max_uses || +v.used_count < +v.max_uses)).length;
+    const stT = !en ? 'muted' : active ? 'ok' : 'warn';
+    const stL = !en ? '已关闭' : active ? '运行中' : '待激活规则';
+
+    const enSw = mkSwitch('启用访客网页认证 (Portal)', '仅拦截指定网段未认证终端并引导打开认证页', en, null, rp);
+    const ifIn = mIn(iface, 'br-lan', rp);
+    const subIn = mIn(subnet, '192.168.10.0/24', rp);
+    const mSel = mkSelect(AUTH_OPTS, mode, { disabled: rp });
+    const ttlIn = nIn(ttl, 1, 43200, '120', rp);
+    const titleIn = mkInput({ class: 'input', value: String(d.title || '欢迎接入访客网络'), disabled: rp });
+    const redirIn = mIn(d.redirect_url || '', '选填 http(s)', rp);
+    const msgIn = h('textarea', { class: 'textarea', rows: 2, placeholder: '欢迎语', disabled: rp });
+    msgIn.value = String(d.welcome_msg || '');
+    const pwBox = mkSecret({ label: '统一密码', placeholder: d.has_password ? '已保存（留空不变）' : '设置访客密码', hasSaved: Boolean(d.has_password), clearText: '清空密码', disabled: rp });
+    const syncPw = () => { pwBox.wrap.style.display = mSel.value === 'password' ? 'flex' : 'none'; };
+    mSel.addEventListener('change', syncPw);
+    syncPw();
+    const saveB = subBtn('保存并生效', rp);
+
+    const cfgCard = renderCard(
+      mkHead(headB('访客认证 Portal', stT, stL, active), mkBtn('预览认证页 ↗', 'btn-sm', () => globalThis.open?.('/portal', '_blank', 'noopener,noreferrer'))),
+      h('form', {
+        class: 'stack',
+        onInput: () => { dirty = true; },
+        onChange: () => { dirty = true; },
+        onSubmit: async (ev) => {
+          ev.preventDefault();
+          if (rp) return;
+          const sub = subIn.value.trim(); const redir = redirIn.value.trim();
+          if (!validIpv4Cidr(sub)) return warn(ctx, '访客网段须为有效 IPv4 CIDR', subIn);
+          if (!intRange(ttlIn.value, 1, 43200)) return warn(ctx, '时长须 1–43200 分钟', ttlIn);
+          if (!validHttpUrl(redir)) return warn(ctx, '跳转地址须以 http(s) 开头', redirIn);
+          if (mSel.value === 'password' && enSw.chk.checked && (pwBox.clearChk.checked || (!pwBox.input.value && !d.has_password))) return warn(ctx, '密码模式须先设置密码', pwBox.input);
+          const p = { action: 'save', enabled: enSw.chk.checked, interface: ifIn.value.trim() || 'br-lan', subnet: sub, auth_mode: mSel.value, title: titleIn.value.trim() || '欢迎接入访客网络', welcome_msg: msgIn.value.trim(), session_ttl_min: +ttlIn.value, redirect_url: redir };
+          if (pwBox.clearChk.checked) p.clear_password = true; else if (pwBox.input.value) p.password = pwBox.input.value;
+          await track(async () => {
+            const res = await postAct(ctx, `${SEC_API}portal`, p, '访客认证配置已保存', null, saveB);
+            if (res) { dirty = false; await reload(); }
+          });
+        },
+      },
+      renderAlert('info', '管理终端自动放行保护', '启用时自动将当前管理设备 MAC 加入白名单，仅拦截指定访客网段。'),
+      enSw.row,
+      fgrid(mkField('监听接口', ifIn), mkField('拦截网段 (CIDR)', subIn), mkField('认证模式', mSel), mkField('放行时长 (分钟)', ttlIn)),
+      fgrid(mkField('认证标题', titleIn), mkField('认证后跳转地址', redirIn)),
+      mkField('欢迎提示语', msgIn), pwBox.wrap,
+      spread(muted('访客密码单向加密保存不回显，关闭服务后自动撤除拦截规则。'), saveB))
+    );
+
+    const sessCard = renderCard(
+      mkHead(headB('已认证在线访客', sess.length ? 'ok' : 'muted', `${sess.length} 台`)),
+      renderDataTable([
+        { label: 'MAC 地址', mono: true, render: (r) => h('strong', { class: 'mono' }, String(r.mac || '--').toUpperCase()) },
+        { key: 'ip', label: 'IP 地址', mono: true },
+        { label: '认证方式', render: (r) => renderBadge('info', AUTH_LBL[r.auth_type] || r.auth_type || '--') },
+        { label: '放行时间', mono: true, render: (r) => fmtTs(r.granted_at) },
+        { label: '剩余有效', render: (r) => h('div', null, h('div', null, r.remaining_sec != null ? (+r.remaining_sec <= 0 ? '即将过期' : `剩余 ${fmtDuration(r.remaining_sec)}`) : fmtRemain(r.expires_at)), r.expires_at ? muted(fmtTs(r.expires_at), true) : null) },
+        { label: '操作', align: 'right', render: (r) => rightOps(cfmBtn(ctx, '踢出', '踢出访客', `确定踢出 ${r.mac} 吗？`, `${SEC_API}portal`, { action: 'kick_session', mac: r.mac }, `已踢出 ${r.mac}`, reload, rp || !r.mac, '确认踢出', track)) },
+      ], sess, '暂无在线访客')
+    );
+
+    const vTable = renderDataTable([
+      { label: '授权码', render: (r) => mkBtn(r.code || '--', 'btn-sm btn-ghost mono', () => copyText(ctx, r.code, '已复制')) },
+      { key: 'note', label: '备注' },
+      { label: '时长', mono: true, render: (r) => `${+r.ttl_min || 0} 分钟` },
+      { label: '使用次数', mono: true, render: (r) => `${+r.used_count || 0} / ${r.max_uses || '不限'}` },
+      { label: '状态', render: (r) => { const ex = r.max_uses && +r.used_count >= +r.max_uses; return renderBadge(r.enabled === false ? 'muted' : ex ? 'warn' : 'ok', r.enabled === false ? '停用' : ex ? '已用尽' : '有效'); } },
+      { label: '操作', align: 'right', render: (r) => rightOps(cfmBtn(ctx, '删除', '删除授权码', `确定删除「${r.code}」吗？`, `${SEC_API}portal`, { action: 'delete_voucher', code: r.code }, `已删除 ${r.code}`, reload, rp, '确认删除', track)) },
+    ], vouchers, '暂无限时授权码');
+    const addV = sBtn('+ 新增授权码', 'btn-sm btn-primary', () => openVoucherModal(ctx, reload, track), rp);
+    const vCard = renderCard(
+      mkHead(headB('限时授权码管理', mode === 'voucher' ? (vOk ? 'info' : 'muted') : 'muted', mode === 'voucher' ? `${vOk}/${vouchers.length} 有效` : `${vouchers.length} 个 · 授权码模式生效`), addV),
+      vTable
+    );
+
+    const wlCard = renderCard(
+      mkHead(headB('免认证 MAC 白名单', 'muted', `${wl.length} 台`), sBtn('+ 添加白名单', 'btn-sm btn-primary', () => openWhitelistModal(ctx, reload, track), rp)),
+      renderDataTable([
+        { label: 'MAC 地址', mono: true, render: (r) => h('strong', { class: 'mono' }, String(r.mac || '--').toUpperCase()) },
+        { label: '放行策略', render: () => renderBadge('ok', '永久免认证') },
+        { label: '操作', align: 'right', render: (r) => rightOps(cfmBtn(ctx, '移除', '移除白名单', `确定移除 ${r.mac} 吗？`, `${SEC_API}portal`, { action: 'whitelist_del', mac: r.mac }, `已移除 ${r.mac}`, reload, rp, '确认移除', track)) },
+      ], wl, '暂无白名单设备')
+    );
+
+    return stk(
+      telGrid([
+        ['认证服务状态', stL, en && !active ? '规则待激活，请重新保存' : `${iface} · ${subnet}`, stT === 'muted' ? 'neutral' : stT],
+        ['认证方式', AUTH_LBL[mode] || mode, `单次有效 ${ttl} 分钟`, 'info'],
+        ['在线访客', String(d.active_session_count ?? sess.length), '当前已放行终端', sess.length ? 'ok' : 'neutral'],
+        ['白名单 / 授权码', `${wl.length} / ${vOk}`, '免认证设备 / 有效授权码', vOk || wl.length ? 'info' : 'neutral'],
+      ]),
+      cfgCard, sessCard, vCard, wlCard
+    );
+  });
+  host._sseBusy = () => dirty || busy();
+  await refresh();
+  return host;
+}
+
+// ============================================================================
+// 2. PPPoE Local Dial-In Server
+// ============================================================================
+
+function openPppoeModal(ctx, ex, reload, track) {
+  const edit = Boolean(ex);
+  const hasPw = Boolean(ex?.has_password);
+  const uIn = mIn(ex?.user || '', 'user01', edit);
+  const pwBox = mkSecret({ label: '拨号密码', placeholder: edit && hasPw ? '已保存（留空不变）' : '输入密码', hasSaved: edit && hasPw });
+  const ipIn = mIn(ex?.static_ip || '', '留空动态分配', false);
+  const expIn = mIn(ex?.expire_date || '', '', false, { type: 'date' });
+  const enSw = mkSwitch('启用账号', '停用后立即断开活跃拨号会话', ex ? ex.enabled !== false : true);
+
+  const saveB = mkBtn(edit ? '保存账号' : '新增账号', 'btn-primary', async () => {
+    const user = uIn.value.trim(); const sip = ipIn.value.trim();
+    if (!/^[a-zA-Z0-9._@-]{1,64}$/.test(user) || user.startsWith('-')) return warn(ctx, '用户名格式无效', uIn);
+    if (!edit && !pwBox.input.value) return warn(ctx, '须设置拨号密码', pwBox.input);
+    if (pwBox.input.value && /["\\\x00-\x1f\x7f]/.test(pwBox.input.value)) return warn(ctx, '密码不可含引号/反斜杠/控制符', pwBox.input);
+    if (sip && !validIpv4(sip)) return warn(ctx, '固定 IP 无效', ipIn);
+    const p = { action: 'save_account', user, static_ip: sip, up_kbps: +ex?.up_kbps || 0, down_kbps: +ex?.down_kbps || 0, expire_date: expIn.value.trim(), enabled: enSw.chk.checked };
+    if (pwBox.input.value) p.password = pwBox.input.value;
+    await track(() => postAct(
+      ctx,
+      `${SEC_API}pppoe-server`,
+      p,
+      `账号「${user}」已${edit ? '更新' : '创建'}`,
+      async () => { ctx.store.closeModal(); await reload(); },
+      saveB
+    ));
+  });
+
+  ctx.store.openModal(edit ? `编辑账号 · ${ex.user}` : '新增 PPPoE 账号', stk(
+    mkField('用户名', uIn), pwBox.wrap,
+    fgrid(mkField('固定 IP（选填）', ipIn, null, '自动通过内网 NAT 转发上网'), mkField('到期日期（选填）', expIn)),
+    enSw.row
+  ), mkFoot(ctx, saveB));
+}
+
+export async function renderPppoeServerTab(ctx, externalReload) {
+  const { busy, track } = mkBusy();
+  let dirty = false;
+  const { host, refresh } = createRevMount(async (selfReload) => {
+    const reload = typeof externalReload === 'function' ? async () => { await selfReload(); } : selfReload;
+    const rp = isReplay(ctx);
+    const d = await ctx.api.get(`${SEC_API}pppoe-server`);
+    dirty = false;
+    const inst = Boolean(d.installed);
+    const en = Boolean(d.enabled);
+    const run = inst && Boolean(d.running);
+    const iface = String(d.interface || 'br-lan');
+    const lip = String(d.local_ip || '10.66.0.1');
+    const ps = String(d.pool_start || '10.66.0.10');
+    const pc = Number(d.pool_count || 50);
+    const dns1 = d.dns1 != null ? String(d.dns1) : '223.5.5.5';
+    const dns2 = d.dns2 != null ? String(d.dns2) : '119.29.29.29';
+    const mtu = Number(d.mtu || 1480);
+    const accs = Array.isArray(d.accounts) ? d.accounts : [];
+    const sess = Array.isArray(d.sessions) ? d.sessions : (Array.isArray(d.active_sessions) ? d.active_sessions : []);
+    const tone = !inst ? 'warn' : run ? 'ok' : en ? 'warn' : 'neutral';
+    const lbl = !inst ? '未安装' : run ? '运行中' : en ? '已启用未运行' : '已关闭';
+
+    const banner = !inst ? installBanner(ctx, '未安装 PPPoE 服务端组件', '按需安装内网 PPPoE 拨号接入服务，供下级路由或专线终端拨号认证。', 'rp-pppoe-server', '一键安装服务端组件', reload, rp, 'btn-sm btn-primary', track) : null;
+    const svcB = !inst ? null : !run
+      ? sBtn('启动服务', 'btn-sm btn-primary', (e) => track(() => postAct(ctx, `${SEC_API}pppoe-server`, { action: 'start' }, '已启动', reload, e?.currentTarget)), rp)
+      : cfmBtn(ctx, '停止服务', '停止 PPPoE 服务', '停止将拒绝新拨号并撤除转发规则，确认停止吗？', `${SEC_API}pppoe-server`, { action: 'stop' }, '已停止', reload, rp, '确认停止', track);
+
+    const dis = rp || !inst;
+    const enSw = mkSwitch('启用内网 PPPoE 拨号服务器', '独立管理内网拨号账号，不影响外网宽带 PPPoE 拨号凭据', en, null, dis);
+    const ifIn = mIn(iface, 'br-lan', dis);
+    const lIn = mIn(lip, '10.66.0.1', dis);
+    const psIn = mIn(ps, '10.66.0.10', dis);
+    const pcIn = nIn(pc, 1, 254, '50', dis);
+    const d1In = mIn(dns1, '留空不推送', dis);
+    const d2In = mIn(dns2, '留空不推送', dis);
+    const mtuIn = nIn(mtu, 576, 1492, '1480', dis);
+    const saveB = subBtn('保存配置', dis);
+
+    const cfgCard = renderCard(
+      mkHead(headB('PPPoE 拨号服务器', tone === 'neutral' ? 'muted' : tone, lbl, run), svcB),
+      h('form', {
+        class: 'stack',
+        onInput: () => { dirty = true; },
+        onChange: () => { dirty = true; },
+        onSubmit: async (ev) => {
+          ev.preventDefault();
+          if (dis) return;
+          const lv = lIn.value.trim(); const pv = psIn.value.trim(); const v1 = d1In.value.trim(); const v2 = d2In.value.trim();
+          if (!validIpv4(lv) || !validIpv4(pv)) return warn(ctx, '网关 IP 或起始 IP 无效');
+          if (!intRange(pcIn.value, 1, 254)) return warn(ctx, '地址池数量须 1–254', pcIn);
+          if ((v1 && !validIpv4(v1)) || (v2 && !validIpv4(v2))) return warn(ctx, 'DNS 无效');
+          if (!intRange(mtuIn.value, 576, 1492)) return warn(ctx, 'MTU 须 576–1492', mtuIn);
+          await track(async () => {
+            const res = await postAct(
+              ctx,
+              `${SEC_API}pppoe-server`,
+              { action: 'save', enabled: enSw.chk.checked, interface: ifIn.value.trim() || 'br-lan', local_ip: lv, pool_start: pv, pool_count: +pcIn.value, dns1: v1, dns2: v2, mtu: +mtuIn.value },
+              'PPPoE 配置已保存',
+              null,
+              saveB
+            );
+            if (res) { dirty = false; await reload(); }
+          });
+        },
+      }, enSw.row, fgrid(mkField('监听接口', ifIn), mkField('本端网关 IP', lIn), mkField('地址池起始 IP', psIn), mkField('地址池容量 (1–254)', pcIn), mkField('首选 DNS', d1In), mkField('备选 DNS', d2In), mkField('MTU', mtuIn)), spread(muted('动态分配地址池与静态固定 IP 均自动执行 NAT 出站转发。'), saveB))
+    );
+
+    const today = localTodayIso();
+    const accCard = renderCard(
+      mkHead(headB('PPPoE 拨号账号', 'muted', `${accs.length} 个`), sBtn('+ 新增账号', 'btn-sm btn-primary', () => openPppoeModal(ctx, null, reload, track), rp)),
+      renderDataTable([
+        { label: '用户名', mono: true, render: (r) => h('strong', { class: 'mono' }, r.user || '--') },
+        { label: '密码状态', render: (r) => renderBadge(r.has_password ? 'ok' : 'muted', r.has_password ? '已设置' : '未配置') },
+        { label: '分配 IP', mono: true, render: (r) => r.static_ip || '动态地址池' },
+        { label: '有效期', mono: true, render: (r) => !r.expire_date ? '永久有效' : r.expire_date < today ? renderBadge('warn', `${r.expire_date} 已到期`) : r.expire_date },
+        {
+          label: '启用',
+          render: (r) => inlineToggle(r.enabled !== false, rp, (next) => track(async () => {
+            try {
+              const res = await ctx.api.post(`${SEC_API}pppoe-server`, { action: 'save_account', user: r.user, static_ip: r.static_ip || '', up_kbps: +r.up_kbps || 0, down_kbps: +r.down_kbps || 0, expire_date: r.expire_date || '', enabled: next }, LONG_OPTS);
+              ctx.store.toast(res?.message || `${r.user} 已${next ? '启用' : '停用并踢下线'}`, 'ok'); await reload();
+            } catch (e) { ctx.store.toast(`切换失败：${errMsg(e)}`, 'danger'); throw e; }
+          }), `切换 ${r.user}`),
+        },
+        { label: '操作', align: 'right', render: (r) => editDel(() => openPppoeModal(ctx, r, reload, track), cfmBtn(ctx, '删除', '删除账号', `确定删除「${r.user}」并断开其会话吗？`, `${SEC_API}pppoe-server`, { action: 'delete_account', user: r.user }, `已删除 ${r.user}`, reload, rp, '确认删除', track), rp) },
+      ], accs, '暂无拨号账号')
+    );
+
+    const sessCard = renderCard(
+      mkHead(headB('在线拨号会话', sess.length ? 'ok' : 'muted', `${sess.length} 个`)),
+      renderDataTable([
+        { label: '隧道接口', mono: true, render: (r) => h('strong', { class: 'mono' }, r.iface || '--') },
+        { key: 'user', label: '拨号账号', mono: true },
+        { key: 'ip', label: '分配 IP', mono: true },
+        { label: '进程编号', mono: true, render: (r) => (r.pid ? String(r.pid) : '--') },
+        { label: '在线时长', mono: true, render: (r) => (r.uptime_sec != null ? fmtDuration(r.uptime_sec) : '--') },
+        { label: '操作', align: 'right', render: (r) => rightOps(cfmBtn(ctx, '断开', '断开会话', `确定断开「${r.user || r.iface}」吗？`, `${SEC_API}pppoe-server`, { action: 'kick_session', pid: +r.pid || 0 }, `已断开 ${r.iface || r.pid}`, reload, rp || !r.pid, '确认断开', track)) },
+      ], sess, '暂无在线拨号会话')
+    );
+
+    return stk(
+      telGrid([
+        ['服务状态', lbl, !inst ? '按需安装组件' : run ? (d.pid ? `PID ${d.pid}` : '服务在线') : '已停止', tone],
+        ['监听接口', iface, `本端网关 ${lip}`, 'info'],
+        ['客户端地址池', d.pool_end ? `${ps}–${d.pool_end}` : `${ps} (+${pc})`, `MTU ${mtu}${dns1 ? ` · DNS ${dns1}` : ''}`, 'neutral'],
+        ['活跃拨号会话', String(d.active_session_count ?? sess.length), `共 ${accs.length} 个授权账号`, sess.length ? 'ok' : 'neutral'],
+      ]),
+      banner, cfgCard, accCard, sessCard
+    );
+  });
+  host._sseBusy = () => dirty || busy();
+  await refresh();
+  return host;
+}

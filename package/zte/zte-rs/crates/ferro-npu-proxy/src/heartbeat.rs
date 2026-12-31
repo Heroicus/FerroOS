@@ -24,7 +24,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use ferro_common::sha256::Sha256;
 
-use crate::config::{CarrierMode, NpuProxyConfig};
+use crate::config::{sec_udp_uses_ipv6_outer, CarrierMode, NpuProxyConfig};
 
 pub const WIRE_MAGIC: [u8; 4] = *b"FNPU";
 pub const WIRE_VERSION: u8 = 1;
@@ -256,6 +256,31 @@ pub fn resolve_ctrl_target(cfg: &NpuProxyConfig) -> Result<SocketAddr, String> {
                 return Ok(SocketAddr::new(IpAddr::V6(ip), cfg.ctrl_port));
             }
         }
+        CarrierMode::SecUdp => {
+            if sec_udp_uses_ipv6_outer(cfg) {
+                if let Some(v6_s) = cfg.server_v6.as_deref().filter(|s| !s.trim().is_empty()) {
+                    let ip: Ipv6Addr = v6_s
+                        .trim()
+                        .parse()
+                        .map_err(|_| format!("invalid server_v6 '{v6_s}'"))?;
+                    return Ok(SocketAddr::new(IpAddr::V6(ip), cfg.ctrl_port));
+                }
+            }
+            if let Some(v4_s) = cfg.server_v4.as_deref().filter(|s| !s.trim().is_empty()) {
+                let ip: Ipv4Addr = v4_s
+                    .trim()
+                    .parse()
+                    .map_err(|_| format!("invalid server_v4 '{v4_s}'"))?;
+                return Ok(SocketAddr::new(IpAddr::V4(ip), cfg.ctrl_port));
+            }
+            if let Some(v6_s) = cfg.server_v6.as_deref().filter(|s| !s.trim().is_empty()) {
+                let ip: Ipv6Addr = v6_s
+                    .trim()
+                    .parse()
+                    .map_err(|_| format!("invalid server_v6 '{v6_s}'"))?;
+                return Ok(SocketAddr::new(IpAddr::V6(ip), cfg.ctrl_port));
+            }
+        }
     }
     Err("no VPS server address configured for control heartbeat".to_string())
 }
@@ -291,7 +316,7 @@ pub fn send_heartbeat_udp_with_nat_port(
     let target = resolve_ctrl_target(cfg)?;
     let mut bound_is_data_port = false;
     let sock = match (cfg.carrier, target) {
-        (CarrierMode::Fou | CarrierMode::Gue, SocketAddr::V4(_)) => {
+        (CarrierMode::Fou | CarrierMode::Gue | CarrierMode::SecUdp, SocketAddr::V4(_)) => {
             let bind_ip = match local_ip {
                 Some(IpAddr::V4(v4)) => v4,
                 _ => Ipv4Addr::UNSPECIFIED,
@@ -323,7 +348,7 @@ pub fn send_heartbeat_udp_with_nat_port(
     let now_sec = unix_now_sec();
     let nonce = random_nonce();
     let (data_port, extra_flags) = match cfg.carrier {
-        CarrierMode::Fou | CarrierMode::Gue => {
+        CarrierMode::Fou | CarrierMode::Gue | CarrierMode::SecUdp => {
             if bound_is_data_port {
                 (0u16, FLAG_USE_OBS_PORT)
             } else {

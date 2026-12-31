@@ -57,6 +57,353 @@ pub const MAX_MIN_CONNECT_SNR: u64 = 40;
 pub const MAX_LOAD_BALANCING_THRESHOLD: u64 = 50;
 pub const MAX_BAND_STEERING_THRESHOLD: u64 = 100;
 
+/// 0-CPU Air VIP 802.11 QoS Map Set (`hostapd` `qos_map_set`):
+/// - Exceptions: DSCP 1 (LE) -> UP 1 (AC_BK), DSCP 8 (CS1) -> UP 1 (AC_BK),
+///   DSCP 45 -> UP 0 (AC_BE), DSCP 48 (CS6, matched to PPU D-17b `zfp-wmm`
+///   `q0/q1 -> 0x30`) -> UP 6 (AC_VO)
+/// - UP 0 (AC_BE): 0..=23, UP 1/2 (AC_BK): unused (covered by exceptions),
+///   UP 3 (AC_BE): 47..=63 (prevents untrusted 47, CS7=56, and 49..=63 from
+///   hijacking AC_VO while preserving PPU D-17b CS6=48 parity!),
+///   UP 4 (AC_VI): 24..=39, UP 5 (AC_VI): 40..=43,
+///   UP 6 (AC_VO): 44..=46 (VA=44 & EF=46, plus exception CS6=48), UP 7 (AC_VO): disabled.
+pub const AIR_VIP_QOS_MAP_SET: &str =
+    "1,1,8,1,45,0,48,6,0,23,255,255,255,255,47,63,24,39,40,43,44,46,255,255";
+
+/// Default beacon countdown for validated `hostapd` ubus `switch_chan` CSA requests.
+pub const CSA_DEFAULT_BCN_COUNT: u32 = 5;
+
+/// CN regdomain non-DFS 5 GHz channels (UNII-1 + UNII-3 80 MHz blocks, 0s-CAC).
+pub const CN_NON_DFS_5G_CHANNELS: &[u32] = &[36, 40, 44, 48, 149, 153, 157, 161];
+
+/// CN regdomain DFS 5 GHz channels (UNII-2A).
+pub const CN_DFS_5G_CHANNELS: &[u32] = &[52, 56, 60, 64];
+
+/// Channel Switch Announcement execution mode planned by W5.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CsaMode {
+    /// Instant 0-second CAC switch on non-DFS channels (or within an already-cleared
+    /// 160 MHz center-50 block).
+    ZeroCacNonDfs,
+    /// Post-CSA CAC (`DFS_CAC_AFTER_CSA`) coordinated on Wi-Fi 7 MLO while the
+    /// 2.4 GHz link stays alive to keep MLO clients connected during CAC.
+    DfsCacAfterCsa,
+}
+
+impl CsaMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::ZeroCacNonDfs => "ZERO_CAC_NON_DFS",
+            Self::DfsCacAfterCsa => "DFS_CAC_AFTER_CSA",
+        }
+    }
+}
+
+/// Per-channel interference telemetry sample for W5 dynamic CSA planning.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ChannelInterference {
+    pub channel: u32,
+    pub busy_pct: u8,
+    pub noise_dbm: i16,
+    pub bss_count: u16,
+    pub radar_blocked: bool,
+}
+
+impl ChannelInterference {
+    /// Deterministic interference score (lower is cleaner).
+    pub fn score(self) -> u32 {
+        let busy = u32::from(self.busy_pct.min(100)) * 10;
+        let bss = u32::from(self.bss_count) * 15;
+        let noise = (self.noise_dbm.clamp(-100, -40) + 100) as u32;
+        busy + bss + noise
+    }
+}
+
+/// Input parameters for W5 0s-CAC Non-DFS / MLO Post-CSA DFS channel-switch planner.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ZeroCacCsaRequest {
+    pub country: String,
+    pub current_channel: u32,
+    /// Current operating channel width in MHz (`20 | 40 | 80 | 160`, or `0` if unknown).
+    /// Only `160` on ch `36..64` qualifies as already cleared for 160 MHz center-50 0s-CAC.
+    pub current_bandwidth: u32,
+    pub requested_bandwidth: u32,
+    pub mlo_2g_link_alive: bool,
+    /// Must remain `false` on MT7993 (no dedicated background radar chain).
+    pub background_radar: bool,
+    pub candidates: Vec<ChannelInterference>,
+}
+
+/// Validated W5 CSA switch target and ready-to-dispatch `hostapd` ubus `switch_chan` JSON.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ZeroCacCsaPlan {
+    pub channel: u32,
+    pub freq: u32,
+    pub bandwidth: u32,
+    pub center_freq1: u32,
+    pub sec_channel_offset: i32,
+    pub bcn_count: u32,
+    pub block_tx: bool,
+    pub dfs_required: bool,
+    pub background_radar: bool,
+    pub mode: CsaMode,
+    pub ubus_switch_chan_json: String,
+}
+
+/// Convert a strict CN regdomain 5 GHz channel number to its primary frequency in MHz.
+pub fn cn_5g_channel_to_freq(channel: u32) -> Option<u32> {
+    match channel {
+        36 | 40 | 44 | 48 | 52 | 56 | 60 | 64 | 149 | 153 | 157 | 161 | 165 => {
+            Some(5000 + channel * 5)
+        }
+        _ => None,
+    }
+}
+
+pub fn cn_5g_is_dfs_channel(channel: u32) -> bool {
+    matches!(channel, 52 | 56 | 60 | 64)
+}
+
+pub fn cn_5g_is_non_dfs_channel(channel: u32) -> bool {
+    matches!(channel, 36 | 40 | 44 | 48 | 149 | 153 | 157 | 161 | 165)
+}
+
+/// Validate `(channel, bandwidth)` under strict CN 5 GHz regdomain rules and return
+/// `(center_freq1, sec_channel_offset, spans_dfs)`.
+pub fn cn_5g_center_freq1(channel: u32, bandwidth: u32) -> Result<(u32, i32, bool), String> {
+    let freq = cn_5g_channel_to_freq(channel)
+        .ok_or_else(|| format!("信道 {channel} 不在 CN 5G 合法信道范围内"))?;
+    let sec_offset = match channel {
+        36 | 44 | 52 | 60 | 149 | 157 => 1,
+        40 | 48 | 56 | 64 | 153 | 161 => -1,
+        _ => 0,
+    };
+    match bandwidth {
+        20 => Ok((freq, 0, cn_5g_is_dfs_channel(channel))),
+        40 => match channel {
+            36 | 40 => Ok((5190, sec_offset, false)),
+            44 | 48 => Ok((5230, sec_offset, false)),
+            52 | 56 => Ok((5270, sec_offset, true)),
+            60 | 64 => Ok((5310, sec_offset, true)),
+            149 | 153 => Ok((5755, sec_offset, false)),
+            157 | 161 => Ok((5795, sec_offset, false)),
+            _ => Err(format!("CN 5G 信道 {channel} 不支持 40 MHz 频宽")),
+        },
+        80 => match channel {
+            36 | 40 | 44 | 48 => Ok((5210, sec_offset, false)),
+            52 | 56 | 60 | 64 => Ok((5290, sec_offset, true)),
+            149 | 153 | 157 | 161 => Ok((5775, sec_offset, false)),
+            _ => Err(format!("CN 5G 信道 {channel} 不支持 80 MHz 频宽")),
+        },
+        160 => match channel {
+            // CN 160 MHz center ch 50 (5250 MHz) spans ch 36..64 (upper 80 MHz is DFS 52..64).
+            36 | 40 | 44 | 48 | 52 | 56 | 60 | 64 => Ok((5250, sec_offset, true)),
+            _ => Err(format!(
+                "CN 5G 信道 {channel} 不支持 160 MHz 频宽（仅支持 ch 36..64 center 50 / 5250 MHz）"
+            )),
+        },
+        other => Err(format!(
+            "不支持的 5G CSA 频宽 {other} MHz（仅支持 20 / 40 / 80 / 160）"
+        )),
+    }
+}
+
+/// Build validated `hostapd` ubus `switch_chan` JSON payload (`freq`, `bandwidth`,
+/// `center_freq1`, `sec_channel_offset`, `bcn_count`, `block_tx`).
+/// Never emits `background_radar=1`.
+pub fn build_hostapd_switch_chan_json(
+    freq: u32,
+    bandwidth: u32,
+    center_freq1: u32,
+    sec_channel_offset: i32,
+    bcn_count: u32,
+    block_tx: bool,
+) -> String {
+    let mut w = JsonWriter::with_capacity(160);
+    w.begin_obj();
+    w.kv_u64("freq", u64::from(freq));
+    w.kv_u64("bandwidth", u64::from(bandwidth));
+    w.kv_u64("center_freq1", u64::from(center_freq1));
+    w.kv_i64("sec_channel_offset", i64::from(sec_channel_offset));
+    w.kv_u64("bcn_count", u64::from(bcn_count));
+    w.kv_bool("block_tx", block_tx);
+    w.end_obj();
+    w.into_string()
+}
+
+fn csa_tie_break_rank(channel: u32) -> u32 {
+    match channel {
+        36 => 0,
+        149 => 1,
+        44 => 2,
+        157 => 3,
+        40 => 4,
+        153 => 5,
+        48 => 6,
+        161 => 7,
+        52 => 8,
+        60 => 9,
+        56 => 10,
+        64 => 11,
+        _ => 99,
+    }
+}
+
+fn select_best_channel(
+    allowed: &[u32],
+    candidates: &[ChannelInterference],
+    current_channel: u32,
+) -> Option<u32> {
+    let mut scored: Vec<(u32, u32, u32)> = Vec::new();
+    for &ch in allowed {
+        if let Some(sample) = candidates.iter().find(|c| c.channel == ch) {
+            if sample.radar_blocked {
+                continue;
+            }
+            scored.push((sample.score(), csa_tie_break_rank(ch), ch));
+        } else if candidates.is_empty() {
+            scored.push((0, csa_tie_break_rank(ch), ch));
+        }
+    }
+    scored.sort_unstable();
+    // Prefer switching away from `current_channel` when an alternate clean target exists.
+    scored
+        .iter()
+        .find(|&&(_, _, ch)| ch != current_channel)
+        .or_else(|| scored.first())
+        .map(|&(_, _, ch)| ch)
+}
+
+fn finalize_csa_plan(
+    channel: u32,
+    bandwidth: u32,
+    dfs_required: bool,
+    mode: CsaMode,
+) -> Result<ZeroCacCsaPlan, String> {
+    let freq = cn_5g_channel_to_freq(channel)
+        .ok_or_else(|| format!("无效的 CN 5G 信道: {channel}"))?;
+    let (center_freq1, sec_channel_offset, _) = cn_5g_center_freq1(channel, bandwidth)?;
+    let bcn_count = CSA_DEFAULT_BCN_COUNT;
+    let block_tx = false;
+    let ubus_switch_chan_json = build_hostapd_switch_chan_json(
+        freq,
+        bandwidth,
+        center_freq1,
+        sec_channel_offset,
+        bcn_count,
+        block_tx,
+    );
+    Ok(ZeroCacCsaPlan {
+        channel,
+        freq,
+        bandwidth,
+        center_freq1,
+        sec_channel_offset,
+        bcn_count,
+        block_tx,
+        dfs_required,
+        background_radar: false,
+        mode,
+        ubus_switch_chan_json,
+    })
+}
+
+/// W5 0s-CAC Non-DFS Dynamic CSA + MLO Post-CSA DFS Planner.
+///
+/// - Enforces strict CN 5 GHz regdomain bounds and MT7993 `background_radar=0` safety
+///   (refuses `background_radar=true` so off-chain radar is never enabled).
+/// - Prefers lowest-interference non-DFS 5 GHz channels (`36/40/44/48/149/153/157/161`)
+///   for instant `ZERO_CAC_NON_DFS` switches (`80 MHz`: ch 36..48 center 5210 / ch 149..161
+///   center 5775; `160 MHz`: center 50 / 5250 -> primary ch 36..48).
+/// - Coordinates `DFS_CAC_AFTER_CSA` ONLY when Wi-Fi 7 MLO keeps the 2.4 GHz link alive
+///   to maintain uninterrupted client connectivity during post-CSA CAC; otherwise falls
+///   back to 80 MHz non-DFS `ZERO_CAC_NON_DFS`.
+pub fn plan_zero_cac_csa_target(req: &ZeroCacCsaRequest) -> Result<ZeroCacCsaPlan, String> {
+    if !req.country.trim().eq_ignore_ascii_case("CN") {
+        return Err(format!(
+            "W5 CSA 仅支持 CN 法规域（收到 country='{}'）",
+            req.country.trim()
+        ));
+    }
+    if req.background_radar {
+        return Err(
+            "MT7993 无独立后台雷达链，禁止启用 background_radar=1（必须保持 background_radar=0）"
+                .to_string(),
+        );
+    }
+    if !matches!(req.requested_bandwidth, 20 | 40 | 80 | 160) {
+        return Err(format!(
+            "不支持的 CSA 目标频宽: {} MHz（可选 20 / 40 / 80 / 160）",
+            req.requested_bandwidth
+        ));
+    }
+    if !matches!(req.current_bandwidth, 0 | 20 | 40 | 80 | 160) {
+        return Err(format!(
+            "不支持的当前工作频宽: {} MHz（可选 0 / 20 / 40 / 80 / 160）",
+            req.current_bandwidth
+        ));
+    }
+    for sample in &req.candidates {
+        if cn_5g_channel_to_freq(sample.channel).is_none() {
+            return Err(format!(
+                "候选信道 {} 超出 CN 5G 合法范围（36..64 / 149..165）",
+                sample.channel
+            ));
+        }
+    }
+
+    let dfs_upper_blocked = req
+        .candidates
+        .iter()
+        .any(|c| cn_5g_is_dfs_channel(c.channel) && c.radar_blocked);
+
+    if req.requested_bandwidth == 160 {
+        if !dfs_upper_blocked {
+            if let Some(ch) =
+                select_best_channel(&[36, 40, 44, 48], &req.candidates, req.current_channel)
+            {
+                let already_in_160_block = req.current_bandwidth == 160
+                    && matches!(
+                        req.current_channel,
+                        36 | 40 | 44 | 48 | 52 | 56 | 60 | 64
+                    );
+                if already_in_160_block {
+                    return finalize_csa_plan(ch, 160, false, CsaMode::ZeroCacNonDfs);
+                }
+                if req.mlo_2g_link_alive {
+                    return finalize_csa_plan(ch, 160, true, CsaMode::DfsCacAfterCsa);
+                }
+                // Without MLO 2.4G survivability, avoid 60s CAC outage by falling back to 80 MHz non-DFS.
+            }
+        }
+        if let Some(ch) =
+            select_best_channel(CN_NON_DFS_5G_CHANNELS, &req.candidates, req.current_channel)
+        {
+            return finalize_csa_plan(ch, 80, false, CsaMode::ZeroCacNonDfs);
+        }
+        return Err("160 MHz DFS 段受雷达占用且无可用 80 MHz 非 DFS 信道".to_string());
+    }
+
+    // 20 / 40 / 80 MHz: always prefer non-DFS 0s-CAC channels first.
+    if let Some(ch) =
+        select_best_channel(CN_NON_DFS_5G_CHANNELS, &req.candidates, req.current_channel)
+    {
+        return finalize_csa_plan(ch, req.requested_bandwidth, false, CsaMode::ZeroCacNonDfs);
+    }
+
+    // All non-DFS candidates unavailable: allow DFS fallback ONLY with MLO 2.4G link alive.
+    if req.mlo_2g_link_alive {
+        if let Some(ch) =
+            select_best_channel(CN_DFS_5G_CHANNELS, &req.candidates, req.current_channel)
+        {
+            return finalize_csa_plan(ch, req.requested_bandwidth, true, CsaMode::DfsCacAfterCsa);
+        }
+    }
+
+    Err(
+        "无可用非 DFS 5G 信道且 MLO 2.4G 兜底链路未就绪，拒绝触发 DFS 断流".to_string(),
+    )
+}
+
 /// Intuitive TX power preset aligned with OEM `net_11n_conf_t.gch` (200%/100%/80%/60%)
 /// plus explicit custom dBm mode.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -221,6 +568,7 @@ struct BoosterParamsSnapshot {
     he_bss_color_enabled: bool,
     tx_burst: String,
     uapsd: bool,
+    qos_map_set: String,
     he_su_beamformer: bool,
     he_mu_beamformer: bool,
     he_su_beamformee: bool,
@@ -428,7 +776,11 @@ fn detect_booster_state(pkg: &UciPackage) -> (BoosterLevel, BoosterParamsSnapsho
 
     for r in &radios {
         let color = is_truthy(r.get("he_bss_color_enabled"));
-        let burst_raw = r.get("tx_burst").map(str::trim).unwrap_or("");
+        let burst_raw = r
+            .get("tx_burst")
+            .or_else(|| r.get("tx_queue_data2_burst"))
+            .map(str::trim)
+            .unwrap_or("");
         let has_burst = burst_raw == "2.0" || burst_raw == "2";
         let he_su_bf = is_truthy(r.get("he_su_beamformer"));
         let he_mu_bf = is_truthy(r.get("he_mu_beamformer"));
@@ -467,6 +819,12 @@ fn detect_booster_state(pkg: &UciPackage) -> (BoosterLevel, BoosterParamsSnapsho
             is_truthy(s.get("uapsd"))
         }
     });
+    if let Some(qmap) = ap_ifaces
+        .iter()
+        .find_map(|s| s.get("qos_map_set").map(str::trim).filter(|v| !v.is_empty()))
+    {
+        params.qos_map_set = qmap.to_string();
+    }
 
     let level = if all_l2 || any_l2 {
         BoosterLevel::Level2
@@ -652,6 +1010,7 @@ fn write_snapshot_fields(w: &mut JsonWriter, snap: &SmartTuningSnapshot, board: 
     w.kv_bool("he_bss_color_enabled", snap.booster_params.he_bss_color_enabled);
     w.kv_str("tx_burst", &snap.booster_params.tx_burst);
     w.kv_bool("uapsd", snap.booster_params.uapsd);
+    w.kv_str("qos_map_set", &snap.booster_params.qos_map_set);
     w.kv_bool("he_su_beamformer", snap.booster_params.he_su_beamformer);
     w.kv_bool("he_mu_beamformer", snap.booster_params.he_mu_beamformer);
     w.kv_bool("he_su_beamformee", snap.booster_params.he_su_beamformee);
@@ -1150,6 +1509,8 @@ fn apply_wireless_mutations(
         const LONG: &str = "uapsd_advertisement_enabled";
         const SAVED_KEY: &str = "ferro_booster_uapsd_key";
         const SAVED_VALUE: &str = "ferro_booster_uapsd_value";
+        const QOS_MANAGED: &str = "ferro_booster_qos_map_managed";
+        const QOS_SAVED_VALUE: &str = "ferro_booster_qos_map_value";
         for idx in 0..pkg.sections_of_type("wifi-iface").len() {
             let ap = format!("@wifi-iface[{idx}]");
             let saved = match pkg.get(&ap, SAVED_KEY) {
@@ -1157,6 +1518,7 @@ fn apply_wireless_mutations(
                 Some("uapsd") => Some("uapsd"),
                 _ => None,
             };
+            let qos_managed = is_truthy(pkg.get(&ap, QOS_MANAGED));
             if level == BoosterLevel::Off {
                 if let Some(key) = saved {
                     match pkg.get(&ap, SAVED_VALUE).map(str::to_owned) {
@@ -1165,6 +1527,14 @@ fn apply_wireless_mutations(
                     };
                     pkg.delete_option(&ap, SAVED_VALUE);
                     changed |= pkg.delete_option(&ap, SAVED_KEY);
+                }
+                if qos_managed {
+                    match pkg.get(&ap, QOS_SAVED_VALUE).map(str::to_owned) {
+                        Some(value) => pkg.set(&ap, "qos_map_set", &value),
+                        None => pkg.delete_option(&ap, "qos_map_set"),
+                    };
+                    pkg.delete_option(&ap, QOS_SAVED_VALUE);
+                    changed |= pkg.delete_option(&ap, QOS_MANAGED);
                 }
             } else if pkg.get(&ap, "mode").unwrap_or("ap") == "ap" {
                 let key = saved.unwrap_or_else(|| if pkg.get(&ap, LONG).is_some() { LONG } else { "uapsd" });
@@ -1175,6 +1545,14 @@ fn apply_wireless_mutations(
                     changed |= pkg.set(&ap, SAVED_KEY, key);
                 }
                 changed |= pkg.set(&ap, key, "1");
+
+                if !qos_managed {
+                    if let Some(value) = pkg.get(&ap, "qos_map_set").map(str::to_owned) {
+                        pkg.set(&ap, QOS_SAVED_VALUE, &value);
+                    }
+                    changed |= pkg.set(&ap, QOS_MANAGED, "1");
+                }
+                changed |= pkg.set(&ap, "qos_map_set", AIR_VIP_QOS_MAP_SET);
             }
         }
     }
@@ -2494,5 +2872,257 @@ config wifi-iface 'default_radio1'
         handle.stop();
         let _ = fs::remove_dir_all(&sr);
         let _ = fs::remove_dir_all(&sock_dir);
+    }
+
+    #[test]
+    fn booster_sets_air_vip_qos_map_blocking_untrusted_ac_vo_and_restores_cleanly() {
+        // Verify AIR_VIP_QOS_MAP_SET obeys hostapd/nl80211 encoding and cfg80211_classify8021d()
+        // semantics for ALL 64 DSCP values (0..=63): VA(44), EF(46), and PPU D-17b CS6(48) reach
+        // AC_VO (UP 6); untrusted 45, 47, CS7(56), and 49..=63 are mapped into AC_BE (UP 0/3).
+        let bytes: Vec<u8> = AIR_VIP_QOS_MAP_SET
+            .split(',')
+            .map(|s| s.parse::<u8>().expect("valid u8"))
+            .collect();
+        assert!(bytes.len() >= 16 && bytes.len() <= 58 && bytes.len() % 2 == 0);
+        let exc_len = bytes.len() - 16;
+        let exceptions: Vec<(u8, u8)> = bytes[..exc_len]
+            .chunks_exact(2)
+            .map(|c| (c[0], c[1]))
+            .collect();
+        let up_ranges: Vec<(u8, u8)> = bytes[exc_len..]
+            .chunks_exact(2)
+            .map(|c| (c[0], c[1]))
+            .collect();
+        assert_eq!(up_ranges.len(), 8);
+        for &(_, up) in &exceptions {
+            assert!(up <= 7);
+        }
+
+        let classify = |dscp: u8| -> u8 {
+            for &(ex_dscp, ex_up) in &exceptions {
+                if dscp == ex_dscp {
+                    return ex_up;
+                }
+            }
+            for (up, &(lo, hi)) in up_ranges.iter().enumerate() {
+                if dscp >= lo && dscp <= hi {
+                    return up as u8;
+                }
+            }
+            panic!("DSCP {dscp} fell through qos_map_set without explicit mapping!");
+        };
+
+        for dscp in 0..=63u8 {
+            let up = classify(dscp);
+            if matches!(dscp, 44 | 46 | 48) {
+                assert_eq!(
+                    up, 6,
+                    "VA(44)/EF(46)/PPU D-17b CS6(48) must map to UP 6 (AC_VO), dscp={dscp}"
+                );
+            } else {
+                assert!(
+                    up < 6,
+                    "untrusted DSCP {dscp} must NOT hijack AC_VO (got UP {up})"
+                );
+            }
+        }
+        // Specific sanity checks: PPU D-17b CS6(48) -> UP 6 (AC_VO); untrusted 47 & CS7(56) -> UP 3 (AC_BE);
+        // 45 -> UP 0 (AC_BE); CS1(8)/LE(1) -> UP 1 (AC_BK).
+        assert_eq!(classify(48), 6);
+        assert_eq!(classify(47), 3);
+        assert_eq!(classify(56), 3);
+        assert_eq!(classify(45), 0);
+        assert_eq!(classify(1), 1);
+        assert_eq!(classify(8), 1);
+
+        // Verify Booster Level1 sets tx_burst=2.0 + AIR_VIP_QOS_MAP_SET on APs only,
+        // and Booster Off restores pre-existing custom qos_map_set without leaking metadata.
+        let mut pkg = UciPackage::parse(
+            "config wifi-device 'radio1'\n\toption band '5g'\n\
+             config wifi-iface 'ap_default'\n\toption mode 'ap'\n\
+             config wifi-iface 'ap_custom'\n\toption mode 'ap'\n\toption qos_map_set '0,0,2,63,255,255,255,255,255,255,255,255,255,255,255,255,255,255'\n\
+             config wifi-iface 'sta_if'\n\toption mode 'sta'\n",
+        );
+        let board = test_board(true, true);
+        let p_on = ParsedSmartPost {
+            booster_level: Some(BoosterLevel::Level1),
+            ..Default::default()
+        };
+        apply_wireless_mutations(&mut pkg, &p_on, &board).unwrap();
+        assert_eq!(pkg.get("radio1", "tx_burst"), Some("2.0"));
+        assert_eq!(pkg.get("ap_default", "qos_map_set"), Some(AIR_VIP_QOS_MAP_SET));
+        assert_eq!(pkg.get("ap_custom", "qos_map_set"), Some(AIR_VIP_QOS_MAP_SET));
+        assert_eq!(pkg.get("sta_if", "qos_map_set"), None);
+
+        let p_off = ParsedSmartPost {
+            booster_level: Some(BoosterLevel::Off),
+            ..Default::default()
+        };
+        apply_wireless_mutations(&mut pkg, &p_off, &board).unwrap();
+        assert_eq!(pkg.get("radio1", "tx_burst"), None);
+        assert_eq!(pkg.get("ap_default", "qos_map_set"), None);
+        assert_eq!(
+            pkg.get("ap_custom", "qos_map_set"),
+            Some("0,0,2,63,255,255,255,255,255,255,255,255,255,255,255,255,255,255")
+        );
+        assert!(!pkg.render().contains("ferro_booster_"));
+    }
+
+    #[test]
+    fn w5_zero_cac_csa_selects_cleanest_non_dfs_and_validates_cn_bounds() {
+        // 80 MHz: picks lowest-interference CN non-DFS channel (149 beats busy 36) with 0s-CAC.
+        let req_80 = ZeroCacCsaRequest {
+            country: "CN".into(),
+            current_channel: 36,
+            current_bandwidth: 80,
+            requested_bandwidth: 80,
+            mlo_2g_link_alive: true,
+            background_radar: false,
+            candidates: vec![
+                ChannelInterference { channel: 36, busy_pct: 62, noise_dbm: -86, bss_count: 6, radar_blocked: false },
+                ChannelInterference { channel: 44, busy_pct: 48, noise_dbm: -88, bss_count: 4, radar_blocked: false },
+                ChannelInterference { channel: 149, busy_pct: 9, noise_dbm: -94, bss_count: 1, radar_blocked: false },
+                ChannelInterference { channel: 157, busy_pct: 22, noise_dbm: -91, bss_count: 2, radar_blocked: false },
+            ],
+        };
+        let plan_80 = plan_zero_cac_csa_target(&req_80).expect("plan 80 MHz non-DFS");
+        assert_eq!(plan_80.channel, 149);
+        assert_eq!(plan_80.freq, 5745);
+        assert_eq!(plan_80.bandwidth, 80);
+        assert_eq!(plan_80.center_freq1, 5775);
+        assert_eq!(plan_80.sec_channel_offset, 1);
+        assert_eq!(plan_80.bcn_count, 5);
+        assert!(!plan_80.block_tx);
+        assert!(!plan_80.dfs_required);
+        assert!(!plan_80.background_radar);
+        assert_eq!(plan_80.mode, CsaMode::ZeroCacNonDfs);
+        assert_eq!(
+            plan_80.ubus_switch_chan_json,
+            r#"{"freq":5745,"bandwidth":80,"center_freq1":5775,"sec_channel_offset":1,"bcn_count":5,"block_tx":false}"#
+        );
+        assert!(!plan_80.ubus_switch_chan_json.contains("background_radar"));
+
+        // 160 MHz in-block (already on ch 36 @ 160 MHz -> switch primary to cleanest ch 44, center 50 = 5250): 0s-CAC.
+        let req_160_in = ZeroCacCsaRequest {
+            country: "CN".into(),
+            current_channel: 36,
+            current_bandwidth: 160,
+            requested_bandwidth: 160,
+            mlo_2g_link_alive: true,
+            background_radar: false,
+            candidates: vec![
+                ChannelInterference { channel: 36, busy_pct: 55, noise_dbm: -87, bss_count: 5, radar_blocked: false },
+                ChannelInterference { channel: 44, busy_pct: 12, noise_dbm: -93, bss_count: 1, radar_blocked: false },
+                ChannelInterference { channel: 149, busy_pct: 5, noise_dbm: -95, bss_count: 0, radar_blocked: false },
+            ],
+        };
+        let plan_160 = plan_zero_cac_csa_target(&req_160_in).expect("plan 160 MHz center 50");
+        assert_eq!(plan_160.channel, 44);
+        assert_eq!(plan_160.freq, 5220);
+        assert_eq!(plan_160.bandwidth, 160);
+        assert_eq!(plan_160.center_freq1, 5250);
+        assert_eq!(plan_160.mode, CsaMode::ZeroCacNonDfs);
+        assert!(!plan_160.dfs_required);
+
+        // P1-3: ch 36 @ 80 MHz -> 160 MHz is NOT yet CAC-cleared on upper 80 MHz (52..64)!
+        // With mlo_2g_link_alive=false, MUST downgrade cleanly to 80 MHz non-DFS (0s-CAC).
+        let req_80_to_160_no_mlo = ZeroCacCsaRequest {
+            country: "CN".into(),
+            current_channel: 36,
+            current_bandwidth: 80,
+            requested_bandwidth: 160,
+            mlo_2g_link_alive: false,
+            background_radar: false,
+            candidates: vec![
+                ChannelInterference { channel: 36, busy_pct: 55, noise_dbm: -87, bss_count: 5, radar_blocked: false },
+                ChannelInterference { channel: 44, busy_pct: 12, noise_dbm: -93, bss_count: 1, radar_blocked: false },
+                ChannelInterference { channel: 149, busy_pct: 5, noise_dbm: -95, bss_count: 0, radar_blocked: false },
+            ],
+        };
+        let plan_downgraded = plan_zero_cac_csa_target(&req_80_to_160_no_mlo)
+            .expect("downgrade 80->160 without MLO 2.4G survivability");
+        assert_eq!(plan_downgraded.channel, 149);
+        assert_eq!(plan_downgraded.bandwidth, 80);
+        assert_eq!(plan_downgraded.center_freq1, 5775);
+        assert_eq!(plan_downgraded.mode, CsaMode::ZeroCacNonDfs);
+        assert!(!plan_downgraded.dfs_required);
+
+        // P1-3: ch 36 @ 80 MHz -> 160 MHz WITH mlo_2g_link_alive=true uses DfsCacAfterCsa (dfs_required=true).
+        let mut req_80_to_160_mlo = req_80_to_160_no_mlo.clone();
+        req_80_to_160_mlo.mlo_2g_link_alive = true;
+        let plan_80_to_160 = plan_zero_cac_csa_target(&req_80_to_160_mlo)
+            .expect("80->160 with MLO 2.4G link alive uses DfsCacAfterCsa");
+        assert_eq!(plan_80_to_160.channel, 44);
+        assert_eq!(plan_80_to_160.bandwidth, 160);
+        assert_eq!(plan_80_to_160.center_freq1, 5250);
+        assert_eq!(plan_80_to_160.mode, CsaMode::DfsCacAfterCsa);
+        assert!(plan_80_to_160.dfs_required);
+        assert!(!plan_80_to_160.background_radar);
+
+        // 160 MHz when DFS upper-80 (52..64) has radar hit: safely downgrades to 80 MHz non-DFS ch 149!
+        let req_160_radar = ZeroCacCsaRequest {
+            country: "CN".into(),
+            current_channel: 36,
+            current_bandwidth: 160,
+            requested_bandwidth: 160,
+            mlo_2g_link_alive: true,
+            background_radar: false,
+            candidates: vec![
+                ChannelInterference { channel: 36, busy_pct: 30, noise_dbm: -90, bss_count: 3, radar_blocked: false },
+                ChannelInterference { channel: 52, busy_pct: 0, noise_dbm: -95, bss_count: 0, radar_blocked: true },
+                ChannelInterference { channel: 149, busy_pct: 10, noise_dbm: -94, bss_count: 1, radar_blocked: false },
+            ],
+        };
+        let plan_radar = plan_zero_cac_csa_target(&req_160_radar).expect("downgrade on radar");
+        assert_eq!(plan_radar.channel, 149);
+        assert_eq!(plan_radar.bandwidth, 80);
+        assert_eq!(plan_radar.center_freq1, 5775);
+        assert_eq!(plan_radar.mode, CsaMode::ZeroCacNonDfs);
+
+        // MLO post-CSA DFS fallback when all non-DFS candidates are unavailable and 2.4G link stays alive.
+        let req_dfs_mlo = ZeroCacCsaRequest {
+            country: "CN".into(),
+            current_channel: 36,
+            current_bandwidth: 80,
+            requested_bandwidth: 80,
+            mlo_2g_link_alive: true,
+            background_radar: false,
+            candidates: vec![
+                ChannelInterference { channel: 52, busy_pct: 18, noise_dbm: -92, bss_count: 1, radar_blocked: false },
+                ChannelInterference { channel: 60, busy_pct: 6, noise_dbm: -95, bss_count: 0, radar_blocked: false },
+            ],
+        };
+        let plan_dfs = plan_zero_cac_csa_target(&req_dfs_mlo).expect("DFS_CAC_AFTER_CSA on MLO");
+        assert_eq!(plan_dfs.channel, 60);
+        assert_eq!(plan_dfs.freq, 5300);
+        assert_eq!(plan_dfs.center_freq1, 5290);
+        assert_eq!(plan_dfs.mode, CsaMode::DfsCacAfterCsa);
+        assert_eq!(plan_dfs.mode.as_str(), "DFS_CAC_AFTER_CSA");
+        assert!(plan_dfs.dfs_required);
+        assert!(!plan_dfs.background_radar);
+
+        // Without MLO 2.4G survivability, DFS-only fallback is refused.
+        let mut req_dfs_no_mlo = req_dfs_mlo.clone();
+        req_dfs_no_mlo.mlo_2g_link_alive = false;
+        assert!(plan_zero_cac_csa_target(&req_dfs_no_mlo).is_err());
+
+        // Strict red-line rejections: background_radar=true, non-CN country, UNII-2C ch 100.
+        let mut req_bg = req_80.clone();
+        req_bg.background_radar = true;
+        assert!(plan_zero_cac_csa_target(&req_bg).is_err());
+
+        let mut req_us = req_80.clone();
+        req_us.country = "US".into();
+        assert!(plan_zero_cac_csa_target(&req_us).is_err());
+
+        let mut req_unii2c = req_80.clone();
+        req_unii2c.candidates.push(ChannelInterference {
+            channel: 100,
+            busy_pct: 1,
+            noise_dbm: -96,
+            bss_count: 0,
+            radar_blocked: false,
+        });
+        assert!(plan_zero_cac_csa_target(&req_unii2c).is_err());
     }
 }

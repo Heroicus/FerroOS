@@ -459,9 +459,24 @@ fn eval_system_health(f: &OffloadMloFact) -> DiagnosticCard {
 }
 
 /// Parse `iw dev <if> station dump` into `(tx_packets, tx_failed)` sums.
+/// Ignores indented per-link (`MLD link N:` / `link N:`) subsections when
+/// station-level totals are present so MLO per-link dumps are never double-counted.
 pub(crate) fn parse_iw_station_tx_stats(text: &str) -> (u64, u64) {
     let (mut pkts, mut failed) = (0u64, 0u64);
-    for line in text.lines().map(str::trim) {
+    let mut in_link_sub = false;
+    for raw in text.lines() {
+        let line = raw.trim();
+        if line.starts_with("Station ") {
+            in_link_sub = false;
+            continue;
+        }
+        if line.starts_with("MLD link ") || line.starts_with("link ") || line.starts_with("Link ") {
+            in_link_sub = true;
+            continue;
+        }
+        if in_link_sub {
+            continue;
+        }
         if let Some(v) = line.strip_prefix("tx packets:")
             .and_then(|r| r.split_ascii_whitespace().next())
             .and_then(|s| s.parse::<u64>().ok())
@@ -1147,6 +1162,20 @@ mod tests {
         assert!(report.cards.iter().find(|c| c.id == "offload_mlo").unwrap().detail.contains("zte_mlo_fl=Y"));
         assert_eq!(report.cards.iter().find(|c| c.id == "system_health").unwrap().status, CheckStatus::Warn);
         assert_eq!(parse_iw_station_tx_stats("Station aa:bb\n\ttx packets:\t12000\n\ttx failed:\t45\n"), (12000, 45));
+        assert_eq!(
+            parse_iw_station_tx_stats(
+                "Station 32:5a:17:4a:a1:6a (on zte-mld0)\n\
+                 \ttx packets:\t10000\n\
+                 \ttx failed:\t7\n\
+                 \tMLD link 0:\n\
+                 \t\ttx packets:\t1000\n\
+                 \t\ttx failed:\t5\n\
+                 \tMLD link 1:\n\
+                 \t\ttx packets:\t9000\n\
+                 \t\ttx failed:\t2\n"
+            ),
+            (10000, 7)
+        );
 
         // End-to-end UDS server integration verifying GET/POST /api/ops/doctor & POST /api/ops/doctor/fix
         let dir = tmp_dir("doctor_uds");

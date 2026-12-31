@@ -114,6 +114,7 @@ function renderChart(series, summaryText) {
   onEvent(plotWrap, 'mousemove', (e) => showAt(e.clientX));
   onEvent(plotWrap, 'touchstart', (e) => { if (e.touches?.[0]) showAt(e.touches[0].clientX); }, { passive: true });
   onEvent(plotWrap, 'touchmove', (e) => { if (e.touches?.[0]) showAt(e.touches[0].clientX); }, { passive: true });
+  onEvent(plotWrap, 'touchcancel', resetReadout);
   onEvent(plotWrap, 'mouseleave', resetReadout);
 
   return h('div', { class: 'hist-chart stack' },
@@ -304,6 +305,7 @@ function renderStackedBar24(series, summaryText) {
   onEvent(plotWrap, 'mousemove', (e) => showAt(e.clientX));
   onEvent(plotWrap, 'touchstart', (e) => { if (e.touches?.[0]) showAt(e.touches[0].clientX); }, { passive: true });
   onEvent(plotWrap, 'touchmove', (e) => { if (e.touches?.[0]) showAt(e.touches[0].clientX); }, { passive: true });
+  onEvent(plotWrap, 'touchcancel', reset);
   onEvent(plotWrap, 'mouseleave', reset);
 
   return h('div', { class: 'ferro-bar24-wrap' },
@@ -417,13 +419,14 @@ export async function renderHistoryTab(ctx, _reload, readOnly = false) {
 
     function drawRank() {
       clients.sort((a, b) => rankValue(b) - rankValue(a));
+      const rankOf = new Map(clients.map((c, idx) => [c, idx + 1]));
       patchChildren(liveRankHost || rankHost, [renderDataTable([
           {
             key: 'hostname', label: '排名与终端设备',
             render: (r) => {
-              const k = clients.indexOf(r) + 1;
+              const k = rankOf.get(r) || 1;
               const name = r.hostname || '未命名终端';
-              return h('div', { class: 'row app-tbl-cell', style: { gap: '8px', maxWidth: '240px', minWidth: '0', overflow: 'hidden' } },
+              return h('div', { class: 'row app-tbl-cell', style: { gap: '8px', minWidth: '0', overflow: 'hidden' } },
                 renderBadge(k <= 3 ? 'info' : 'muted', `#${k}`),
                 renderDeviceIconSvg(r.hostname || '', '', false, '', 28),
                 h('div', { style: { overflow: 'hidden', textOverflow: 'ellipsis', minWidth: '0', flex: '1 1 auto' } },
@@ -432,20 +435,19 @@ export async function renderHistoryTab(ctx, _reload, readOnly = false) {
           },
           {
             key: 'addr', label: 'IP / MAC 地址', mono: true,
-            render: (r) => h('div', { class: 'nowrap', style: { whiteSpace: 'nowrap' } },
+            render: (r) => h('div', { class: 'nowrap' },
               h('div', { class: 'mono t-caption nowrap' }, r.ip || '--'),
               h('div', { class: 'mono hint nowrap' }, r.mac ? String(r.mac).toUpperCase() : '--')),
           },
           {
             key: 'share', label: '收发总量占比',
             render: (r) => {
-              const k = clients.indexOf(r) + 1;
+              const k = rankOf.get(r) || 1;
               const sumB = Number(r.rx_bytes || 0) + Number(r.tx_bytes || 0);
               const sharePct = totCli > 0 ? Math.min(100, (sumB / totCli) * 100) : 0;
-              const barPct = sharePct;
-              return h('div', { class: 'share-bar-cell', style: { width: '100%' } },
-                h('div', { class: 'meter-track', style: { flex: '1 1 240px', minWidth: 'min(240px, 42vw)', height: '7px' } },
-                  h('i', { class: k === 1 ? 'is-info' : k <= 3 ? 'is-ok' : '', style: { width: `${barPct.toFixed(1)}%` } })),
+              return h('div', { class: 'share-bar-cell' },
+                h('div', { class: 'meter-track' },
+                  h('i', { class: k === 1 ? 'is-info' : k <= 3 ? 'is-ok' : '', style: { width: `${sharePct.toFixed(1)}%` } })),
                 h('span', { class: 'mono t-caption share-bar-pct' }, `${sharePct.toFixed(1)}%`));
             },
           },
@@ -456,7 +458,7 @@ export async function renderHistoryTab(ctx, _reload, readOnly = false) {
     }
     drawRank();
     const nodes = [
-      h('div', { class: 'spread', style: { gap: '12px' } },
+      h('div', { class: 'spread', style: { gap: '12px', flexWrap: 'wrap' } },
         symTabs(RANGES, reqRange, (id) => { if (id !== range) { range = id; load(); } }),
         h('div', { class: 'row', style: { gap: '8px' } },
           renderButton('导出 CSV', 'btn-sm btn-primary', () => exportFile('csv')),

@@ -1,0 +1,114 @@
+// SPDX-License-Identifier: GPL-2.0-only
+// Route-to-SSE topic mapping, delta cache map, and shared shell metadata helpers.
+
+import { resolveSidebarSubItem } from '../lib/router.js';
+
+export const ROUTE_TOPIC_MAP = {
+  overview: ['overview', 'clients'],
+  'overview/connections': ['connections'],
+  'overview/resources': ['overview'],
+  'clients/list': ['clients'],
+  'clients/policy': ['clients', 'clients_policy'],
+  'traffic/qos': ['qos'],
+  'traffic/apps': ['apps'],
+  'traffic/history': ['history'],
+  'wan/pon': ['pon'],
+  'wan/multiwan': ['multiwan'],
+  'wan/interfaces': ['interfaces'],
+  'wan/iptv': ['iptv'],
+  'wireless/radios': ['radios'],
+  'wireless/mesh': ['mesh', 'clients'],
+  'wireless/roaming': ['roaming'],
+  'wireless/fttr': ['fttr'],
+  'security/proxy': ['proxy', 'app_store'],
+  'security/vpn': ['wireguard', 'vpn'],
+  'security/firewall': ['firewall'],
+  'security/nat': ['nat'],
+  'security/access': ['access'],
+  'services/dhcp': ['dhcp', 'lan'],
+  'services/dns': ['dns'],
+  'services/access': ['portal'],
+  'services/ddns': ['ddns', 'upnp'],
+  'services/storage': ['storage'],
+  'services/tools': ['tools'],
+  'system/ota': ['sys_general'],
+  'system/extensions': ['app_store'],
+  'system/services': ['sys_services'],
+  'system/logs': ['logs'],
+  'system/backup': ['sys_backup'],
+  'lab/hwdiag': ['hwdiag', 'overview'],
+  'lab/blackbox': [],
+};
+
+export function topicsForRoute(route) {
+  const domain = String(route?.domain || 'overview').trim() || 'overview';
+  const sub = String(route?.subRoute || '').trim();
+  const rawKey = sub && sub !== domain ? `${domain}/${sub}` : domain;
+  if (rawKey === 'system/setup') return [];
+  if (rawKey === 'system/processes') return ['processes'];
+  if (rawKey === 'services/access-pppoe' || rawKey === 'services/pppoe') return ['pppoe'];
+  if (rawKey === 'services/portal') return ['portal'];
+  if (Object.hasOwn(ROUTE_TOPIC_MAP, rawKey)) return [...ROUTE_TOPIC_MAP[rawKey]];
+  const item = resolveSidebarSubItem(domain, sub);
+  if (item && Object.hasOwn(ROUTE_TOPIC_MAP, item.route)) return [...ROUTE_TOPIC_MAP[item.route]];
+  return ['overview'];
+}
+
+export const DELTA_PRIME_MAP = {
+  'iptv.delta': '/api/wan/iptv',
+  'radios.delta': '/api/wireless/radios',
+  'roaming.delta': '/api/wireless/roaming',
+  'proxy.delta': '/api/security/ipsec-gw',
+  'wireguard.delta': '/api/security/wireguard',
+  'vpn.delta': '/api/security/vpn',
+  'firewall.delta': '/api/security/firewall',
+  'nat.delta': '/api/security/nat',
+  'access.delta': '/api/security/sessions',
+  'dhcp.delta': '/api/services/dhcp',
+  'dns.delta': '/api/services/dns',
+  'lan.delta': '/api/services/lan',
+  'portal.delta': '/api/security/portal',
+  'pppoe.delta': '/api/security/pppoe-server',
+  'ddns.delta': '/api/services/ddns',
+  'upnp.delta': '/api/services/upnp',
+  'storage.delta': '/api/services/storage',
+  'tools.delta': '/api/services/tools',
+  'sys_general.delta': '/api/system/general',
+  'app_store.delta': '/api/system/app-config?app=all',
+  'sys_services.delta': '/api/system/services',
+  'sys_backup.delta': '/api/system/backup',
+};
+
+export const OTA_SNOOZE_KEY = 'ferro_ota_snooze';
+export const OTA_IGNORE_KEY = 'ferro_ota_ignore';
+export const OTA_SNOOZE_MS = 6 * 3600 * 1000;
+
+export const fmtVer = (v) => String(v || '').trim().replace(/^v/i, '').replace(/^(\d+\.\d+)\.0(?=$|-)/, '$1');
+
+export function fmtShortUptime(sec) {
+  if (sec == null || Number.isNaN(Number(sec))) return '';
+  const s = Math.max(0, Math.floor(Number(sec)));
+  const d = Math.floor(s / 86400);
+  if (d > 0) return `${d}天`;
+  const hr = Math.floor(s / 3600);
+  if (hr > 0) return `${hr}小时`;
+  const m = Math.floor(s / 60);
+  return m > 0 ? `${m}分` : `${s}秒`;
+}
+
+export function resolveGatewayHost(st) {
+  if (typeof location !== 'undefined' && location.hostname) return location.hostname;
+  const lanIp = st?.overview?.home?.lan?.ipaddr || st?.overview?.lan?.ipaddr;
+  return String(lanIp || '192.168.10.1').trim();
+}
+
+export function extractBoardIdentity(state) {
+  const ov = state.overview || {};
+  const cap = state.capabilities || {};
+  const hl = state.health || {};
+  const ok = (...xs) => xs.map((v) => String(v || '').trim()).find((s) => s && s !== 'unknown') || '';
+  const compatible = ok(ov.compatible, cap.compatible, hl.compatible);
+  const boardId = ok(ov.board_id, cap.board_id, hl.board_id, compatible.replace(/^zte,(?:zxen-)?/i, ''));
+  const model = ok(ov.home?.device?.model, cap.model, hl.model, boardId.toUpperCase()) || '设备型号待确认';
+  return { board_id: boardId || 'unknown', compatible, model, capabilities: cap };
+}

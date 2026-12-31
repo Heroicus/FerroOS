@@ -2,10 +2,10 @@
 // FerroOS 6.2.0 Permanent Frontend Static Ratchet (< 1s)
 // Guards the 6 iron quality gates established during the 9-domain UI overhaul:
 //  (a) dist/build-manifest.json synced with dist/index.html.gz (?v=<build_hash> + byte length)
-//  (b) src/styles/app.css has 0 font-size declarations below 12px (eye-care typography floor)
+//  (b) src/styles/**/*.css has 0 font-size declarations below 12px (eye-care typography floor)
 //  (c) non-lab src/views/**/*.js has 0 internal path/command/jargon/competitor leaks
 //  (d) all src/views/**/*.js has 0 raw <input type="checkbox"> without .apple-switch
-//  (e) src/views/lab/index.js has 0 D(..., { style / object-literal-as-child bugs
+//  (e) src/views/lab/*.js has 0 D(..., { style / object-literal-as-child bugs
 //  (f) src/views/wan/pon-oem-extras.js has 0 fmtTimestamp(... * 1000) double-multiplication bugs
 
 import test from 'node:test';
@@ -18,17 +18,26 @@ import { fileURLToPath } from 'node:url';
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, '../..');
 const WEB_ROOT = path.join(REPO_ROOT, 'package/zte/ferro-web');
+const STYLES_ROOT = path.join(WEB_ROOT, 'src/styles');
 const VIEWS_ROOT = path.join(WEB_ROOT, 'src/views');
 
-function walkJs(dir) {
+function walkByExt(dir, ext) {
   const out = [];
   for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
     const full = path.join(dir, entry.name);
-    if (entry.isDirectory()) out.push(...walkJs(full));
-    else if (entry.name.endsWith('.js')) out.push(full);
+    if (entry.isDirectory()) out.push(...walkByExt(full, ext));
+    else if (entry.name.endsWith(ext)) out.push(full);
   }
   out.sort();
   return out;
+}
+
+function walkJs(dir) {
+  return walkByExt(dir, '.js');
+}
+
+function walkCss(dir) {
+  return walkByExt(dir, '.css');
 }
 
 function relWeb(filePath) {
@@ -117,28 +126,33 @@ test('Gate (a): dist/build-manifest.json is synced with dist/index.html.gz', () 
   }
 });
 
-test('Gate (b): src/styles/app.css enforces >= 12px typography floor (0 declarations < 12px)', () => {
-  const cssPath = path.join(WEB_ROOT, 'src/styles/app.css');
-  const rawCss = fs.readFileSync(cssPath, 'utf8');
-  // Preserve line breaks while stripping CSS comments so violation line numbers stay exact.
-  const cssNoComments = rawCss.replace(/\/\*[\s\S]*?\*\//g, (m) => m.replace(/[^\n]/g, ' '));
+test('Gate (b): src/styles/**/*.css enforces >= 12px typography floor (0 declarations < 12px)', () => {
+  const cssFiles = walkCss(STYLES_ROOT);
+  assert.ok(cssFiles.length > 0, 'expected at least one stylesheet under src/styles/');
 
   const violations = [];
   const fontSizeRe = /\bfont-size\s*:\s*([^;{}]+)/gi;
-  for (const match of cssNoComments.matchAll(fontSizeRe)) {
-    const declVal = match[1];
-    const line = lineNumberAt(cssNoComments, match.index);
-    for (const unitMatch of declVal.matchAll(/([0-9]+(?:\.[0-9]+)?)\s*(px|rem|pt)\b/gi)) {
-      const value = Number.parseFloat(unitMatch[1]);
-      const unit = unitMatch[2].toLowerCase();
-      const px = unit === 'px' ? value : unit === 'rem' ? value * 16 : (value * 96) / 72;
-      if (px < 12) {
-        violations.push(`app.css:${line} -> font-size: ${declVal.trim()} (${unitMatch[0]} = ${px.toFixed(2)}px < 12px)`);
+  for (const cssPath of cssFiles) {
+    const rel = relWeb(cssPath);
+    const rawCss = fs.readFileSync(cssPath, 'utf8');
+    // Preserve line breaks while stripping CSS comments so violation line numbers stay exact.
+    const cssNoComments = rawCss.replace(/\/\*[\s\S]*?\*\//g, (m) => m.replace(/[^\n]/g, ' '));
+
+    for (const match of cssNoComments.matchAll(fontSizeRe)) {
+      const declVal = match[1];
+      const line = lineNumberAt(cssNoComments, match.index);
+      for (const unitMatch of declVal.matchAll(/([0-9]+(?:\.[0-9]+)?)\s*(px|rem|pt)\b/gi)) {
+        const value = Number.parseFloat(unitMatch[1]);
+        const unit = unitMatch[2].toLowerCase();
+        const px = unit === 'px' ? value : unit === 'rem' ? value * 16 : (value * 96) / 72;
+        if (px < 12) {
+          violations.push(`${rel}:${line} -> font-size: ${declVal.trim()} (${unitMatch[0]} = ${px.toFixed(2)}px < 12px)`);
+        }
       }
     }
   }
 
-  assert.deepEqual(violations, [], `Found < 12px font-size declarations in app.css:\n${violations.join('\n')}`);
+  assert.deepEqual(violations, [], `Found < 12px font-size declarations in src/styles/**/*.css:\n${violations.join('\n')}`);
 });
 
 test('Gate (c): non-lab views have 0 internal path, CLI command, protocol jargon, or vendor leaks', () => {
@@ -208,65 +222,69 @@ test('Gate (d): all src/views/**/*.js have 0 raw <input type="checkbox"> (must u
   assert.deepEqual(violations, [], `Found raw checkboxes in src/views:\n${violations.join('\n')}`);
 });
 
-test('Gate (e): src/views/lab/index.js has 0 D(..., { style / object-literal-as-child bugs', () => {
-  const labPath = path.join(VIEWS_ROOT, 'lab/index.js');
-  const src = fs.readFileSync(labPath, 'utf8');
+test('Gate (e): src/views/lab/*.js has 0 D(..., { style / object-literal-as-child bugs', () => {
+  const labFiles = walkJs(path.join(VIEWS_ROOT, 'lab'));
+  assert.ok(labFiles.length >= 1, 'Expected at least 1 JS file under src/views/lab');
   const violations = [];
 
   // D(cls, ...children) only accepts DOM nodes / strings; passing a plain `{ ... }` object
   // (such as `{ style: ... }`) as a direct argument renders literal "[object Object]".
-  for (const m of src.matchAll(/\bD\s*\(/g)) {
-    const openParen = m.index + m[0].length - 1;
-    let parenDepth = 1;
-    let braceDepth = 0;
-    let bracketDepth = 0;
-    let inStr = '';
-    let escaped = false;
-    let argIndex = 0;
-    let argStart = openParen + 1;
+  for (const labPath of labFiles) {
+    const rel = path.relative(WEB_ROOT, labPath).split(path.sep).join('/');
+    const src = fs.readFileSync(labPath, 'utf8');
+    for (const m of src.matchAll(/\bD\s*\(/g)) {
+      const openParen = m.index + m[0].length - 1;
+      let parenDepth = 1;
+      let braceDepth = 0;
+      let bracketDepth = 0;
+      let inStr = '';
+      let escaped = false;
+      let argIndex = 0;
+      let argStart = openParen + 1;
 
-    for (let i = openParen + 1; i < src.length && parenDepth > 0; i += 1) {
-      const ch = src[i];
-      if (inStr) {
-        if (escaped) escaped = false;
-        else if (ch === '\\') escaped = true;
-        else if (ch === inStr) inStr = '';
-        continue;
-      }
-      if (ch === '\'' || ch === '"' || ch === '`') {
-        inStr = ch;
-        continue;
-      }
-      if (ch === '(') {
-        parenDepth += 1;
-      } else if (ch === ')') {
-        parenDepth -= 1;
-        if (parenDepth === 0) {
-          const arg = src.slice(argStart, i).trim();
-          if (argIndex >= 1 && arg.startsWith('{')) {
-            violations.push(`src/views/lab/index.js:${lineNumberAt(src, argStart)} -> D(..., ${arg.slice(0, 60)})`);
+      for (let i = openParen + 1; i < src.length && parenDepth > 0; i += 1) {
+        const ch = src[i];
+        if (inStr) {
+          if (escaped) escaped = false;
+          else if (ch === '\\') escaped = true;
+          else if (ch === inStr) inStr = '';
+          continue;
+        }
+        if (ch === '\'' || ch === '"' || ch === '`') {
+          inStr = ch;
+          continue;
+        }
+        if (ch === '(') {
+          parenDepth += 1;
+        } else if (ch === ')') {
+          parenDepth -= 1;
+          if (parenDepth === 0) {
+            const arg = src.slice(argStart, i).trim();
+            if (argIndex >= 1 && arg.startsWith('{')) {
+              violations.push(`${rel}:${lineNumberAt(src, argStart)} -> D(..., ${arg.slice(0, 60)})`);
+            }
           }
+        } else if (ch === '{') {
+          if (parenDepth === 1 && braceDepth === 0 && bracketDepth === 0 && argIndex >= 1 && src.slice(argStart, i).trim() === '') {
+            violations.push(`${rel}:${lineNumberAt(src, i)} -> D(..., ${src.slice(i, i + 60).replace(/\s+/g, ' ')})`);
+            break;
+          }
+          braceDepth += 1;
+        } else if (ch === '}') {
+          braceDepth = Math.max(0, braceDepth - 1);
+        } else if (ch === '[') {
+          bracketDepth += 1;
+        } else if (ch === ']') {
+          bracketDepth = Math.max(0, bracketDepth - 1);
+        } else if (ch === ',' && parenDepth === 1 && braceDepth === 0 && bracketDepth === 0) {
+          argIndex += 1;
+          argStart = i + 1;
         }
-      } else if (ch === '{') {
-        if (parenDepth === 1 && braceDepth === 0 && bracketDepth === 0 && argIndex >= 1 && src.slice(argStart, i).trim() === '') {
-          violations.push(`src/views/lab/index.js:${lineNumberAt(src, i)} -> D(..., ${src.slice(i, i + 60).replace(/\s+/g, ' ')})`);
-          break;
-        }
-        braceDepth += 1;
-      } else if (ch === '}') {
-        braceDepth = Math.max(0, braceDepth - 1);
-      } else if (ch === '[') {
-        bracketDepth += 1;
-      } else if (ch === ']') {
-        bracketDepth = Math.max(0, bracketDepth - 1);
-      } else if (ch === ',' && parenDepth === 1 && braceDepth === 0 && bracketDepth === 0) {
-        argIndex += 1;
-        argStart = i + 1;
       }
     }
   }
 
-  assert.deepEqual(violations, [], `Found invalid D(..., { ... }) calls in lab/index.js:\n${violations.join('\n')}`);
+  assert.deepEqual(violations, [], `Found invalid D(..., { ... }) calls in src/views/lab/*.js:\n${violations.join('\n')}`);
 });
 
 test('Gate (f): src/views/wan/pon-oem-extras.js has 0 fmtTimestamp(... * 1000) double-multiplication bugs', () => {

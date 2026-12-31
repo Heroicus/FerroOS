@@ -35,7 +35,7 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 VM="${GCP_VM:-ferroos-builder}"
 ZONE="${GCP_ZONE:-us-central1-b}"
-VERSION="${FERRO_VERSION:-6.3.1}"
+VERSION="${FERRO_VERSION:-6.4.0}"
 SOURCE_REPO="${FERRO_SOURCE_REPO:-$(cd "${SCRIPT_DIR}/../.." && pwd)}"
 SOURCE_REF="HEAD"
 WEB_DIST_REF=""

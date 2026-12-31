@@ -386,7 +386,7 @@ export function preserveUiState(container, fn) {
   } catch (_) {}
   const scrollStates = [];
   try {
-    const scrollers = container.querySelectorAll('.code-block, .table-wrap, .subont-mib-table');
+    const scrollers = container.querySelectorAll('.code-block, .table-wrap, .subont-mib-table, .sys-log-scroll');
     scrollers.forEach((el, idx) => {
       scrollStates[idx] = { top: el.scrollTop || 0, left: el.scrollLeft || 0 };
     });
@@ -403,7 +403,7 @@ export function preserveUiState(container, fn) {
       });
     } catch (_) {}
     try {
-      const scrollers = container.querySelectorAll('.code-block, .table-wrap, .subont-mib-table');
+      const scrollers = container.querySelectorAll('.code-block, .table-wrap, .subont-mib-table, .sys-log-scroll');
       scrollers.forEach((el, idx) => {
         if (scrollStates[idx]) {
           el.scrollTop = scrollStates[idx].top;

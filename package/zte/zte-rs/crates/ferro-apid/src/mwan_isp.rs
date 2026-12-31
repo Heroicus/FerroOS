@@ -349,13 +349,35 @@ pub struct CustomMwanRoute {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MwanPolicyConfig {
     pub enabled: bool,
-    pub mode: String, // "failover" | "weighted_balance" | "isp_routing"
+    pub mode: String,        // "failover" | "weighted_balance" | "isp_routing"
+    pub hash_policy: String, // "src_ip" | "src_dst" | "tuple5"
     pub sticky_hash: bool,
     pub probe_interval_ms: u64,
     pub slot_map: BTreeMap<String, u8>,
     pub weights: BTreeMap<String, u32>,
     pub isp_routes: BTreeMap<String, String>, // keys: ct, cu, cm, cernet
     pub custom_routes: Vec<CustomMwanRoute>,
+}
+
+fn effective_hash_policy(cfg: &MwanPolicyConfig) -> &'static str {
+    match cfg.hash_policy.as_str() {
+        "tuple5" => "tuple5",
+        "src_dst" => "src_dst",
+        "src_ip" => {
+            if cfg.sticky_hash {
+                "src_ip"
+            } else {
+                "tuple5"
+            }
+        }
+        _ => {
+            if cfg.sticky_hash {
+                "src_ip"
+            } else {
+                "tuple5"
+            }
+        }
+    }
 }
 
 impl Default for MwanPolicyConfig {
@@ -368,6 +390,7 @@ impl Default for MwanPolicyConfig {
         Self {
             enabled: false,
             mode: "isp_routing".to_string(),
+            hash_policy: "src_ip".to_string(),
             sticky_hash: true,
             probe_interval_ms: MWAN_PROBE_INTERVAL_DEFAULT_MS,
             slot_map: BTreeMap::new(),
@@ -1380,8 +1403,21 @@ pub fn handle_mwan_policy_post(
                 }
                 cfg.mode = m;
             }
-            if let Some(sh) = extract_json_bool(&body, "sticky_hash") {
+            if let Some(hp) = extract_json_string(&body, "hash_policy") {
+                let hp = hp.trim().to_ascii_lowercase();
+                if !matches!(hp.as_str(), "src_ip" | "src_dst" | "tuple5") {
+                    return HttpResponse::error_json(
+                        400,
+                        "VALIDATION_ERROR",
+                        "hash_policy must be src_ip, src_dst, or tuple5",
+                        req_id,
+                    );
+                }
+                cfg.sticky_hash = hp == "src_ip";
+                cfg.hash_policy = hp;
+            } else if let Some(sh) = extract_json_bool(&body, "sticky_hash") {
                 cfg.sticky_hash = sh;
+                cfg.hash_policy = if sh { "src_ip" } else { "tuple5" }.to_string();
             }
             if let Some(ms) = extract_json_u64(&body, "probe_interval_ms") {
                 cfg.probe_interval_ms =
@@ -2461,17 +2497,33 @@ pub fn build_mwan_artifacts(cfg: &MwanPolicyConfig, slots: &[WanSlot]) -> (Strin
                     bucket += 1;
                 }
             }
-            let selector = if cfg.sticky_hash {
-                format!("jhash ip saddr mod {sum}")
-            } else {
-                // Per src+dst flow pair: balances connections across WANs while keeping
-                // every packet of an established TCP/UDP flow on the same WAN without `ct mark`.
-                format!("jhash ip saddr . ip daddr mod {sum}")
-            };
-            nft.push_str(&format!(
-                "        {selector} vmap {{ {} }}\n",
-                entries.join(", ")
-            ));
+            let vmap_body = entries.join(", ");
+            match effective_hash_policy(cfg) {
+                "src_ip" => {
+                    nft.push_str(&format!(
+                        "        jhash ip saddr mod {sum} vmap {{ {vmap_body} }}\n"
+                    ));
+                }
+                "src_dst" => {
+                    // Per src+dst host pair: keeps same destination on one WAN while balancing across sites.
+                    nft.push_str(&format!(
+                        "        jhash ip saddr . ip daddr mod {sum} vmap {{ {vmap_body} }}\n"
+                    ));
+                }
+                _ => {
+                    // Stateless L4 5-tuple per-connection balancing (Issue #66): enables single-host
+                    // multi-thread dual-WAN aggregation with ZERO `ct mark` writes and full NPU offload.
+                    // Non-fragmented TCP/UDP (`ip frag-off & 0x3fff == 0`, both MF=0 and offset=0) hash
+                    // by 5-tuple; fragments and non-TCP/UDP protocols fall back to src+dst IP so all
+                    // fragments stay pinned to the same WAN.
+                    nft.push_str(&format!(
+                        "        ip frag-off & 0x3fff == 0 meta l4proto {{ tcp, udp }} jhash ip saddr . ip daddr . meta l4proto . th sport . th dport mod {sum} vmap {{ {vmap_body} }}\n"
+                    ));
+                    nft.push_str(&format!(
+                        "        jhash ip saddr . ip daddr mod {sum} vmap {{ {vmap_body} }}\n"
+                    ));
+                }
+            }
         }
     } else if cfg.mode == "failover" {
         // Primary/backup failover: steer unmatched traffic to highest-priority online & L3-reachable WAN.
@@ -2604,7 +2656,9 @@ fn serialize_config_json(cfg: &MwanPolicyConfig) -> String {
     w.begin_obj();
     w.kv_bool("enabled", cfg.enabled);
     w.kv_str("mode", &cfg.mode);
-    w.kv_bool("sticky_hash", cfg.sticky_hash);
+    let hp = effective_hash_policy(cfg);
+    w.kv_str("hash_policy", hp);
+    w.kv_bool("sticky_hash", hp == "src_ip");
     w.kv_u64(
         "probe_interval_ms",
         cfg.probe_interval_ms
@@ -2652,8 +2706,15 @@ fn parse_config_json(raw: &str) -> MwanPolicyConfig {
             cfg.mode = m;
         }
     }
-    if let Some(sh) = extract_json_bool(raw, "sticky_hash") {
+    if let Some(hp) = extract_json_string(raw, "hash_policy") {
+        let hp = hp.trim().to_ascii_lowercase();
+        if matches!(hp.as_str(), "src_ip" | "src_dst" | "tuple5") {
+            cfg.sticky_hash = hp == "src_ip";
+            cfg.hash_policy = hp;
+        }
+    } else if let Some(sh) = extract_json_bool(raw, "sticky_hash") {
         cfg.sticky_hash = sh;
+        cfg.hash_policy = if sh { "src_ip" } else { "tuple5" }.to_string();
     }
     if let Some(ms) = extract_json_u64(raw, "probe_interval_ms") {
         cfg.probe_interval_ms = ms.clamp(MWAN_PROBE_INTERVAL_MIN_MS, MWAN_PROBE_INTERVAL_MAX_MS);
@@ -2716,7 +2777,9 @@ fn render_response_json_with_tx(
     w.kv_bool("ok", true);
     w.kv_bool("enabled", cfg.enabled);
     w.kv_str("mode", &cfg.mode);
-    w.kv_bool("sticky_hash", cfg.sticky_hash);
+    let hp = effective_hash_policy(cfg);
+    w.kv_str("hash_policy", hp);
+    w.kv_bool("sticky_hash", hp == "src_ip");
     w.kv_u64("probe_interval_ms", cfg.probe_interval_ms);
     w.kv_bool("nft_active", nft_active);
     if let Some(a) = applied {
@@ -3260,10 +3323,21 @@ mod tests {
         assert!(nft_isp.contains("chain wb_slot_0 {"));
         assert!(nft_isp.contains("chain wb_slot_1 {"));
         assert!(nft_isp.contains("jhash ip saddr mod 3 vmap { 0 : goto wb_slot_0, 1 : goto wb_slot_0, 2 : goto wb_slot_1 }"));
+        // Explicit src_dst hash policy emits 2-tuple src+dst jhash
+        cfg.hash_policy = "src_dst".to_string();
+        cfg.sticky_hash = false;
+        let (nft_isp_src_dst, _) = build_mwan_artifacts(&cfg, &slots);
+        assert!(nft_isp_src_dst.contains("jhash ip saddr . ip daddr mod 3 vmap { 0 : goto wb_slot_0, 1 : goto wb_slot_0, 2 : goto wb_slot_1 }"));
+        assert!(!nft_isp_src_dst.contains("th sport"));
+        // Legacy sticky_hash=false (or explicit tuple5) emits stateless L4 5-tuple + fragment-safe fallback (Issue #66)
+        cfg.hash_policy = "src_ip".to_string();
         cfg.sticky_hash = false;
         let (nft_isp_flow, _) = build_mwan_artifacts(&cfg, &slots);
+        assert!(nft_isp_flow.contains("ip frag-off & 0x3fff == 0 meta l4proto { tcp, udp } jhash ip saddr . ip daddr . meta l4proto . th sport . th dport mod 3 vmap { 0 : goto wb_slot_0, 1 : goto wb_slot_0, 2 : goto wb_slot_1 }"));
         assert!(nft_isp_flow.contains("jhash ip saddr . ip daddr mod 3 vmap { 0 : goto wb_slot_0, 1 : goto wb_slot_0, 2 : goto wb_slot_1 }"));
+        assert!(zwrt_fw::audit_ruleset_metadata_isolation(&nft_isp_flow).is_ok());
         cfg.sticky_hash = true;
+        cfg.hash_policy = "src_ip".to_string();
         // src_cidr + domain pinning AND src_cidr-only pinning with comment AFTER accept
         assert!(nft_isp.contains("ip saddr 192.168.10.50 ip daddr @custom_dom_corp1 meta mark set meta mark & 0xffffff00 | 0x00000012 counter accept comment \"mwan:custom:corp1\""));
         assert!(nft_isp.contains("ip saddr 192.168.10.200/32 meta mark set meta mark & 0xffffff00 | 0x00000012 counter accept comment \"mwan:custom:nas1\""));
@@ -3279,10 +3353,13 @@ mod tests {
         assert!(nft.contains("chain wb_slot_0 {"));
         assert!(nft.contains("jhash ip saddr mod 3 vmap { 0 : goto wb_slot_0, 1 : goto wb_slot_0, 2 : goto wb_slot_1 }"));
 
-        // Non-sticky switches to per-flow src+dst jhash (still zero ct mark!)
+        // Explicit tuple5 switches to per-connection L4 5-tuple jhash (zero ct mark!)
+        cfg.hash_policy = "tuple5".to_string();
         cfg.sticky_hash = false;
         let (nft_flow, _) = build_mwan_artifacts(&cfg, &slots);
+        assert!(nft_flow.contains("ip frag-off & 0x3fff == 0 meta l4proto { tcp, udp } jhash ip saddr . ip daddr . meta l4proto . th sport . th dport mod 3 vmap"));
         assert!(nft_flow.contains("jhash ip saddr . ip daddr mod 3 vmap"));
+        assert!(zwrt_fw::audit_ruleset_metadata_isolation(&nft_flow).is_ok());
         assert!(!nft_flow.contains("ct mark"));
         assert!(!nft_flow.contains("mwan:isp:"));
 
@@ -3714,6 +3791,58 @@ mod tests {
             0,
             "restore_on_boot must reset LAST_WAN_STATE_FP so ferro_mwan rebuilds unconditionally"
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn issue66_hash_policy_validation_persistence_and_legacy_compat() {
+        let dir = mk_sysroot("issue66_hp");
+        let board = BoardCapabilities::g100s_17n3();
+
+        // Reject invalid hash_policy
+        let bad = handle_mwan_policy_post(
+            &mk_req(r#"{"action":"save","enabled":false,"mode":"weighted_balance","hash_policy":"ecmp_invalid"}"#),
+            Some(&dir),
+            &board,
+            "hp-bad",
+        );
+        assert_eq!(bad.status, 400);
+
+        // Save explicit tuple5 (L4 5-tuple single-host multi-thread aggregation)
+        let ok5 = handle_mwan_policy_post(
+            &mk_req(r#"{"action":"save","enabled":false,"mode":"weighted_balance","hash_policy":"tuple5","weights":{"wan":50,"wan2":50}}"#),
+            Some(&dir),
+            &board,
+            "hp-t5",
+        );
+        assert_eq!(ok5.status, 200);
+        let b5 = String::from_utf8(ok5.body).unwrap();
+        assert!(b5.contains("\"hash_policy\":\"tuple5\""), "{b5}");
+        assert!(b5.contains("\"sticky_hash\":false"), "{b5}");
+        let loaded5 = load_config(Some(&dir));
+        assert_eq!(loaded5.hash_policy, "tuple5");
+        assert!(!loaded5.sticky_hash);
+
+        // Save explicit src_dst
+        let ok2 = handle_mwan_policy_post(
+            &mk_req(r#"{"action":"save","enabled":false,"mode":"weighted_balance","hash_policy":"src_dst"}"#),
+            Some(&dir),
+            &board,
+            "hp-sd",
+        );
+        assert_eq!(ok2.status, 200);
+        let b2 = String::from_utf8(ok2.body).unwrap();
+        assert!(b2.contains("\"hash_policy\":\"src_dst\""), "{b2}");
+        assert!(b2.contains("\"sticky_hash\":false"), "{b2}");
+
+        // Legacy config JSON with ONLY sticky_hash=false migrates cleanly to tuple5
+        let legacy_false = parse_config_json(r#"{"enabled":true,"mode":"weighted_balance","sticky_hash":false}"#);
+        assert_eq!(legacy_false.hash_policy, "tuple5");
+        assert!(!legacy_false.sticky_hash);
+        let legacy_true = parse_config_json(r#"{"enabled":true,"mode":"weighted_balance","sticky_hash":true}"#);
+        assert_eq!(legacy_true.hash_policy, "src_ip");
+        assert!(legacy_true.sticky_hash);
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

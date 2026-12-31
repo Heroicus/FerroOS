@@ -1,0 +1,134 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
+/* FerroOS 6.2.0 — Domain: Lab (Hardware Diagnostics, Experiments, Blackbox Time Machine) */
+.blackbox-hero-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  flex-wrap: wrap;
+  padding: 14px 16px;
+  border-radius: 16px;
+  background: var(--row-bg);
+  border: 0.5px solid var(--row-border);
+}
+.blackbox-hero-bar .btn-primary {
+  min-height: 38px;
+  padding: 0 20px;
+  font-size: 13.5px;
+  font-weight: 650;
+  border-radius: 11px;
+}
+.blackbox-capture-cta { padding: 0 22px; }
+.lab-sub-metrics { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; }
+.lab-band-val { font-size: 15px; font-weight: 650; line-height: 1.2; }
+.lab-band-right { text-align: right; flex: none; }
+.lab-pbar-lg { height: 7px; }
+.bb-transport { display: inline-flex; align-items: center; gap: 4px; flex-wrap: wrap; padding: 3px; border-radius: 9px; background: var(--track-bg); }
+.bb-track { position: relative; height: 12px; border-radius: 6px; background: var(--well-bg); box-shadow: var(--well-shadow); margin-bottom: 4px; }
+.bb-mark { position: absolute; top: 0; bottom: 0; transform: translateX(-50%); width: 3px; padding: 0; border: 0; cursor: pointer; }
+.bb-mark-frz { position: absolute; top: 0; bottom: 0; transform: translateX(-50%); width: 2px; background: var(--accent-amber); pointer-events: none; }
+.bb-cursor { position: absolute; top: 0; bottom: 0; transform: translateX(-50%); width: 2px; background: var(--accent-blue); pointer-events: none; }
+.bb-slider { width: 100%; height: 24px; accent-color: var(--accent-blue); cursor: pointer; }
+.bb-chart-well { padding: 6px 10px; background: var(--well-bg); box-shadow: var(--well-shadow); border-radius: 12px; }
+.bb-chart-well.is-scrub { cursor: crosshair; }
+.bb-chart-stage { position: relative; height: 112px; touch-action: pan-y; }
+.bb-chart-svg { width: 100%; height: 112px; display: block; }
+.bb-guide { position: absolute; top: 0; bottom: 0; transform: translateX(-50%); width: 1.5px; background: var(--accent-blue); opacity: 0.78; pointer-events: none; }
+.bb-freeze-line { position: absolute; top: 0; bottom: 0; border-left: 1.5px dashed var(--accent-amber); pointer-events: none; }
+.bb-dot { position: absolute; width: 8px; height: 8px; border-radius: 50%; border: 1.5px solid #FFFFFF; transform: translate(-50%, -50%); pointer-events: none; }
+.bb-empty-overlay { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; pointer-events: none; }
+.bb-legend-item { display: inline-flex; align-items: center; gap: 4px; }
+.bb-legend-swatch { display: inline-block; width: 9px; height: 3px; border-radius: 2px; }
+.bb-row-hit { cursor: pointer; }
+.bb-row-sel { background: var(--accent-soft); font-weight: 650; }
+@media (max-width: 640px) {
+  .lab-sub-metrics {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 8px;
+  }
+  .bb-col-opt { display: none; }
+}
+@media (max-width: 480px) {
+  .blackbox-capture-cta { padding: 0 12px; }
+  .lab-band-right { text-align: left; }
+}
+.lab-bench { font-variant-numeric:tabular-nums; min-width:0; }
+.lab-bench [tabindex="-1"] { scroll-margin-top:92px; }
+.lab-bench .bb-stat-grid .stat-tile { background:var(--surface); box-shadow:inset 0 1px 0 rgba(255,255,255,.09); }
+.lab-bench .bb-transport { flex-wrap:wrap; font-variant-numeric:tabular-nums; }
+.lab-bench .optical-well { background:repeating-linear-gradient(90deg,var(--line) 0 1px,transparent 1px 10%),var(--surface-2); }
+@media(max-width:620px) {
+  .lab-bench .bb-transport .btn{min-height:34px}
+}
+
+/* === DOMAIN: lab (Hardware Diag / Experiments / Blackbox Time Machine) === */
+.page .view-host:is([data-view="lab/hwdiag"],[data-view="lab/experiments"],[data-view="lab/probe"],[data-view="lab/verdicts"],[data-view="lab/ab"]) .rf-band-col {padding:14px;gap:10px;background:var(--glass-inset);border:0;box-shadow:inset 0 1px var(--glass-edge);border-radius:14px}
+.page .view-host:is([data-view="lab/hwdiag"],[data-view="lab/experiments"],[data-view="lab/probe"],[data-view="lab/verdicts"],[data-view="lab/ab"]) .rf-band-col .spread {flex-wrap:wrap;gap:6px}
+.page .view-host:is([data-view="lab/hwdiag"],[data-view="lab/experiments"],[data-view="lab/probe"],[data-view="lab/verdicts"],[data-view="lab/ab"]) .lab-stat-zero {font-size:24px;font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
+.page .view-host:is([data-view="lab/hwdiag"],[data-view="lab/experiments"],[data-view="lab/probe"],[data-view="lab/verdicts"],[data-view="lab/ab"]) .lab-sub-metrics {grid-template-columns:repeat(3,minmax(0,1fr));gap:0;border-top:1px solid var(--bench-line);padding-top:10px}
+.page .view-host:is([data-view="lab/hwdiag"],[data-view="lab/experiments"],[data-view="lab/probe"],[data-view="lab/verdicts"],[data-view="lab/ab"]) .lab-sub-metrics .res-pill {background:none;box-shadow:none;border:0;border-radius:0;min-width:0;padding:0 8px;gap:4px;overflow-wrap:anywhere}
+.page .view-host:is([data-view="lab/hwdiag"],[data-view="lab/experiments"],[data-view="lab/probe"],[data-view="lab/verdicts"],[data-view="lab/ab"]) .lab-sub-metrics .res-pill + .res-pill {border-inline-start:1px solid var(--bench-line)}
+.page .view-host:is([data-view="lab/hwdiag"],[data-view="lab/experiments"],[data-view="lab/probe"],[data-view="lab/verdicts"],[data-view="lab/ab"]) .lab-sub-metrics .res-pill span {font-size:12px;color:var(--ink-2)}
+.page .view-host:is([data-view="lab/hwdiag"],[data-view="lab/experiments"],[data-view="lab/probe"],[data-view="lab/verdicts"],[data-view="lab/ab"]) .lab-sub-metrics .res-pill strong {font-size:16px;font-variant-numeric:tabular-nums}
+.page .view-host:is([data-view="lab/hwdiag"],[data-view="lab/experiments"],[data-view="lab/probe"],[data-view="lab/verdicts"],[data-view="lab/ab"]) .flat-metrics-4 {grid-template-columns:repeat(auto-fit,minmax(min(100%,180px),1fr));gap:10px}
+.page .view-host:is([data-view="lab/hwdiag"],[data-view="lab/experiments"],[data-view="lab/probe"],[data-view="lab/verdicts"],[data-view="lab/ab"]) .metric-cell {min-width:0;overflow-wrap:anywhere}
+.page .view-host:is([data-view="lab/blackbox"],[data-view="overview/timemachine"]) .blackbox-hero-bar {flex-wrap:wrap;gap:14px;padding:0 0 14px;border:0;border-bottom:1px solid var(--bench-line);border-radius:0;background:none;box-shadow:none}
+.page .view-host:is([data-view="lab/blackbox"],[data-view="overview/timemachine"]) .blackbox-hero-bar > .stack {flex:1 1 420px;min-width:0;gap:6px}
+.page .view-host:is([data-view="lab/blackbox"],[data-view="overview/timemachine"]) .blackbox-hero-bar > .row {flex-wrap:wrap;gap:8px;max-width:100%}
+.page .view-host:is([data-view="lab/blackbox"],[data-view="overview/timemachine"]) .blackbox-hero-bar .section-title {font-size:16px}
+.page .view-host:is([data-view="lab/blackbox"],[data-view="overview/timemachine"]) .blackbox-hero-bar .section-sub {font-size:13px;line-height:1.6;color:var(--ink-2)}
+.page .view-host:is([data-view="lab/blackbox"],[data-view="overview/timemachine"]) .blackbox-hero-bar + .empty-box {padding:12px 4px;background:none;border:0;box-shadow:none}
+.page .view-host:is([data-view="lab/blackbox"],[data-view="overview/timemachine"]) .bb-stat-grid {grid-template-columns:repeat(auto-fit,minmax(min(100%,146px),1fr));gap:8px}
+.page .view-host:is([data-view="lab/blackbox"],[data-view="overview/timemachine"]) .bb-stat-grid .stat-tile {padding:10px;background:var(--glass-inset);box-shadow:none;border:0;overflow-wrap:anywhere}
+.page .view-host:is([data-view="lab/blackbox"],[data-view="overview/timemachine"]) .bb-stat-grid .stat-value {font-size:20px;font-variant-numeric:tabular-nums}
+.page .view-host:is([data-view="lab/blackbox"],[data-view="overview/timemachine"]) .bb-transport {gap:6px;background:var(--glass-inset);padding:4px}
+.page .view-host:is([data-view="lab/blackbox"],[data-view="overview/timemachine"]) .bb-track {height:16px;background:var(--well-bg)}
+.page .view-host:is([data-view="lab/blackbox"],[data-view="overview/timemachine"]) .bb-chart-well {padding:10px;background:var(--glass-inset);box-shadow:inset 0 1px var(--glass-edge)}
+.page .view-host:is([data-view="lab/blackbox"],[data-view="overview/timemachine"]) .bb-legend-item {font-size:12px;color:var(--ink-2)}
+.page .view-host:is([data-view="lab/blackbox"],[data-view="overview/timemachine"]) .bb-row-hit td {padding-block:10px;font-variant-numeric:tabular-nums}
+.page .view-host:is([data-view="lab/blackbox"],[data-view="overview/timemachine"]) .bb-row-sel td:first-child {box-shadow:inset 3px 0 var(--accent-blue)}
+@media(max-width:620px){
+.page .view-host:is([data-view="lab/hwdiag"],[data-view="lab/experiments"],[data-view="lab/probe"],[data-view="lab/verdicts"],[data-view="lab/ab"]) .rf-band-col {padding:10px}
+.page .view-host:is([data-view="lab/hwdiag"],[data-view="lab/experiments"],[data-view="lab/probe"],[data-view="lab/verdicts"],[data-view="lab/ab"]) .lab-sub-metrics .res-pill {padding:0 4px}
+.page .view-host:is([data-view="lab/blackbox"],[data-view="overview/timemachine"]) .blackbox-hero-bar > .row {width:100%}
+.page .view-host:is([data-view="lab/blackbox"],[data-view="overview/timemachine"]) .blackbox-hero-bar > .row > .btn {flex:1 1 auto;min-height:40px}
+.page .view-host:is([data-view="lab/blackbox"],[data-view="overview/timemachine"]) .blackbox-hero-bar .sym-subtabs {width:100%}
+.page .view-host:is([data-view="lab/blackbox"],[data-view="overview/timemachine"]) .bb-stat-grid {grid-template-columns:repeat(2,minmax(0,1fr))}
+.page .view-host:is([data-view="lab/blackbox"],[data-view="overview/timemachine"]) .bb-stat-grid > .stat-tile:nth-child(odd):last-child {grid-column:1 / -1}
+.page .view-host:is([data-view="lab/blackbox"],[data-view="overview/timemachine"]) .bb-transport {flex-wrap:wrap}
+.page .view-host:is([data-view="lab/blackbox"],[data-view="overview/timemachine"]) .bb-slider {height:36px}
+}
+@media(max-width:540px){
+.bb-mid-tick {display:none}
+}
+@media(max-width:480px){
+.page .view-host:is([data-view="lab/hwdiag"],[data-view="lab/experiments"],[data-view="lab/probe"],[data-view="lab/verdicts"],[data-view="lab/ab"]) .lab-sub-metrics {grid-template-columns:minmax(0,1fr);gap:6px}
+.page .view-host:is([data-view="lab/hwdiag"],[data-view="lab/experiments"],[data-view="lab/probe"],[data-view="lab/verdicts"],[data-view="lab/ab"]) .lab-sub-metrics .res-pill {display:flex;flex-direction:row;justify-content:space-between;align-items:center}
+.page .view-host:is([data-view="lab/hwdiag"],[data-view="lab/experiments"],[data-view="lab/probe"],[data-view="lab/verdicts"],[data-view="lab/ab"]) .lab-sub-metrics .res-pill + .res-pill {border:0}
+}
+@media (min-width: 1121px) {
+  .page .view-host .card-body .blackbox-hero-bar + .empty-box {
+    background-color: transparent;
+    background-image: radial-gradient(color-mix(in srgb,var(--ink-3) 11%,transparent) .8px,transparent .9px);
+    background-size: 18px 18px;
+  }
+}
+.lab-chip-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px 14px;
+  flex-wrap: wrap;
+}
+.lab-chip-pills {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  flex: 1 1 auto;
+  min-width: 0;
+}
+.lab-chip-pills > .res-pill {
+  flex: 1 1 160px;
+  min-width: 0;
+}

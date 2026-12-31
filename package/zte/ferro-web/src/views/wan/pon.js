@@ -284,7 +284,7 @@ function openToolDrawer(ctx, title, action, res, onRerun) {
         : (res?.output?.trim() || res?.raw?.trim() || JSON.stringify(res?.data ?? res?.frames ?? res?.events ?? res?.peers ?? res ?? {}, null, 2));
     content = h('div', { class: 'stack', style: { gap: '10px' } },
       res?.message ? renderAlert(res.ok === false ? 'warn' : 'info', res.message) : null,
-      h('pre', { class: 'code-block', style: { maxHeight: 'calc(100vh - 200px)' } }, txt || '暂无输出'));
+      h('pre', { class: 'code-block', style: { maxHeight: 'min(52dvh, 460px)' } }, txt || '暂无输出'));
   }
   const rerun = renderButton('重新采集', 'btn-sm btn-primary', async () => {
     rerun.disabled = true; rerun.textContent = '采集中…';

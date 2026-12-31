@@ -73,6 +73,7 @@ struct mt7996_sta_link {
     struct mt7996_v7_drop v7_drop[8];
     int v7_overflow, v7_overflow_no_try;
     int free_stat[3],free_no_try,free_v7_s3_r16_zero,host_free,woe_free,hw_cross_band;
+    unsigned tx_failed,tx_retries;
 };
 struct mt7996_sta {
     struct mt7996_sta_link deflink,*link[4];

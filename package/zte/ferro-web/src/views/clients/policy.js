@@ -1,0 +1,307 @@
+// SPDX-License-Identifier: GPL-2.0-only
+// Client Policy Subview: Groups & Schedules, Blacklist & Access Control, Web/App Control, Rate & Conn Limits
+
+import {
+  h,
+  clearEl,
+  patchChildren,
+  renderAlert as alrt,
+  renderBadge as bdg,
+  renderCard as crd,
+  renderDataTable as tbl,
+  renderTabs as tabs,
+} from '../../lib/ui-kit.js';
+import { instrument } from '../../lib/workbench.js';
+import { renderOverviewAppIcon } from '../overview/brands.js';
+import { setAppPolicyEnabled, deleteAppPolicy } from '../traffic/ikuai.js';
+import { mountBehaviorFilterPanel } from './behavior-filter.js';
+import {
+  arr,
+  nMac,
+  lMac,
+  okMac,
+  isRep,
+  el,
+  B,
+  rOps,
+  head,
+  two,
+  col,
+  setAlrt,
+  findGrp,
+  isBlkPol,
+  cliAct,
+  postGrp,
+  readPolicyTabParam,
+  badGrpSc,
+  fmtPair,
+  schedWin,
+  schedAct,
+  appPolAct,
+  confirmBtn,
+  isHwCleared,
+  clearLimit,
+  runAct,
+  postIkuai,
+  swCol,
+  editDel,
+} from './helpers.js';
+import {
+  openGroupModal,
+  openLimitModal,
+  saveConnLimit,
+  removeConnLimit,
+  openConnLimitModal,
+  openScheduleModal,
+  openScheduleMatrixModal,
+} from './modals.js';
+
+export function mountClientsPolicyView(ctx, s, subRoute, wrap, eHost, stHost, { reload, flushPendingPaint }) {
+  const repFn = () => isRep(ctx);
+  let polTab = readPolicyTabParam(ctx, subRoute);
+  let behAccessCtrl = null, behWebCtrl = null;
+  const behAccessHost = el('div', 'stack');
+  const behWebHost = el('div', 'stack');
+  const blCardHost = el('div');
+  const appCardHost = el('div');
+  const nHost = el('div'), pHost = el('div', 'stack');
+  let policyQuery = '';
+
+  const find = h('input', {
+    type: 'search',
+    class: 'input cli-policy-search',
+    'aria-label': '搜索当前管控列表',
+    placeholder: '搜索规则、分组、设备或地址',
+    onInput: ev => { policyQuery = ev.target.value; paint(); },
+  });
+  [eHost, stHost, el('div', 'cli-policy-tools', nHost, find), pHost].forEach((x) => wrap.appendChild(x));
+
+  const getBl = () => {
+    const m = new Map();
+    for (const c of s.clients) if (c.blocked) m.set(c.mac, { mac: c.mac, name: c.display_name, ip: c.ip || '--' });
+    for (const p of s.policies) {
+      if (!isBlkPol(p) || p.enabled === false) continue;
+      const mac = nMac(p.mac), c = s.lastByMac.get(mac);
+      if (mac && !m.has(mac)) m.set(mac, { mac, name: c?.display_name || p.name || '已拉黑设备', ip: c?.ip || '--' });
+    }
+    return [...m.values()];
+  };
+
+  const paint = () => {
+    const rep = repFn(), cMap = new Map(s.clients.map((c) => [c.mac, c])), bl = getBl();
+    const showSearch = polTab === 'groups' || polTab === 'limits';
+    find.hidden = !showSearch;
+    find.style.display = showSearch ? '' : 'none';
+    const q = showSearch ? policyQuery.trim().toLowerCase() : '';
+    const matches = (rows) => !q ? rows : rows.filter(r => {
+      const group = (r.group_id || r.group_name) && findGrp(s.groups, r.group_id, r.group_name);
+      const devices = [r.mac, r.target_mac, ...arr(r.target_macs), ...arr(r.members), ...arr(group?.members)];
+      const fields = [r.name, r.note, r.hostname, r.ip, r.group_name, group?.name, r.start, r.end];
+      for (const mac of devices) {
+        if (!mac) continue;
+        const c = cMap.get(nMac(mac));
+        fields.push(mac, c?.display_name, c?.ip);
+      }
+      return fields.join(' ').toLowerCase().includes(q);
+    });
+    const empty = title => q ? '没有匹配项，清空搜索查看全部' : title;
+    const act = s.schedules.filter((x) => x.enabled !== false && x.active_now).length;
+
+    setAlrt(eHost, 'warn', s.loadErr ? '加载失败' : '', s.loadErr);
+    const groupMembers = new Set(s.groups.flatMap(g => g.members)).size;
+    patchChildren(stHost, [instrument('activity', '管控状态', [
+      { label: s.nftActive ? '生效时段 / 总数' : '命中时段 / 总数', value: s.ikuaiReady ? `${act} / ${s.schedules.length}` : '--', tone: act && s.nftActive ? 'ok' : 'muted' },
+      { label: '分组 / 涉及终端', value: `${s.groups.length} / ${groupMembers}` },
+      { label: '连接限制', value: s.ikuaiReady ? `${s.connLimits.length} 条 · ${s.kmodReady ? '就绪' : '组件待装'}` : '--', tone: s.ikuaiReady && !s.kmodReady ? 'warn' : 'muted' },
+      { label: '限速槽位', value: s.hasLimits ? `${s.limitsUsed} / ${s.limitsMax}` : '--', tone: s.hasLimits && s.limitsUsed >= s.limitsMax ? 'warn' : 'muted' },
+      { label: '硬件生效', value: s.hasLimits ? String(s.limitsProg) : '--' },
+      { label: '拉黑终端', value: String(bl.length), tone: bl.length ? 'warn' : 'muted' },
+    ])]);
+
+    const tabBar = tabs([
+      { id: 'groups', label: `分组与时段 (${s.groups.length + s.schedules.length})` },
+      { id: 'access', label: `黑名单与接入 (${bl.length})` },
+      { id: 'web', label: `网址与应用管控 (${s.appPolicies.length})` },
+      { id: 'limits', label: `限速与连接数 (${s.limits.length + s.connLimits.length})` },
+    ], polTab, (id) => { if (id !== polTab) { polTab = id; paint(); } });
+    tabBar.className = 'subtabs sym-subtabs';
+    patchChildren(nHost, [tabBar]);
+
+    const pNodes = [];
+    if (polTab === 'groups') {
+      if (s.schedules.some(badGrpSc)) pNodes.push(alrt('danger', '旧版空分组全网规则', '请编辑或删除异常规则'));
+      pNodes.push(crd(
+        head('分时段管控计划表', bdg(s.nftActive ? 'ok' : 'muted', s.nftActive ? '已激活' : '待机'), B('+ 新增时段规则', 'btn-sm btn-primary', () => openScheduleModal(ctx, s.clients, s.groups, null, reload), rep)),
+        tbl([
+          col('name', '规则', (r) => el('strong', 0, r.name || '--')),
+          col('target', '目标', (r) => {
+            if (r.group_id || r.group_name) {
+              const grp = findGrp(s.groups, r.group_id, r.group_name), lbl = grp?.name || r.group_name || r.group_id;
+              return badGrpSc(r) ? bdg('danger', `分组异常：${lbl}`) : bdg('info', `分组：${lbl} (${arr(grp?.members).length || arr(r.target_macs).length} 台)`);
+            }
+            const ml = arr(r.target_macs).filter(okMac);
+            if (ml.length > 1) return bdg('info', `${ml.length} 台终端`);
+            if (r.target_mac === 'all') return bdg('warn', '全部终端');
+            const m = ml.length === 1 ? nMac(ml[0]) : okMac(r.target_mac) ? nMac(r.target_mac) : '';
+            return m ? two(cMap.get(m)?.display_name || '指定设备', m) : bdg('danger', '目标为空');
+          }),
+          col('win', '时段', schedWin),
+          col('act', '动作', schedAct),
+          col('en', '状态', (r) => {
+            const en = r.enabled !== false;
+            return swCol(en, rep, (chk) => {
+              const grp = (r.group_id || r.group_name) ? findGrp(s.groups, r.group_id, r.group_name) : null;
+              return postIkuai(ctx, {
+                action: 'save_schedule', id: r.id, name: r.name,
+                target_mac: (r.group_id || r.group_name) ? '' : (r.target_mac || ''),
+                target_macs: grp ? grp.members.map(lMac) : arr(r.target_macs),
+                group_id: grp?.id || r.group_id || '', group_name: grp?.name || r.group_name || '',
+                days: r.days || [1, 2, 3, 4, 5], start: r.start || '22:00', end: r.end || '07:00',
+                rule_action: r.action || 'block', up_mbps: +r.up_mbps || 0, down_mbps: +r.down_mbps || 0, enabled: chk,
+              }, chk ? '已启用' : '已停用', reload);
+            }, !en ? bdg('muted', '停用') : r.active_now ? bdg(s.nftActive ? 'ok' : 'warn', s.nftActive ? '生效中' : '待同步') : bdg('muted', '等待'));
+          }),
+          col('ops', '操作', (r) => {
+            const grp = (r.group_id || r.group_name) ? findGrp(s.groups, r.group_id, r.group_name) : null;
+            const ml = arr(r.target_macs).filter(okMac);
+            const tgtLbl = grp ? `分组：${grp.name}` : r.target_mac === 'all' ? '全部终端' : ml.length > 1 ? `${ml.length} 台终端` : (cMap.get(nMac(ml[0] || r.target_mac))?.display_name || r.group_name || '');
+            return rOps(
+              B('7×24 矩阵', 'btn-sm', () => openScheduleMatrixModal(ctx, r, tgtLbl)),
+              B('编辑', 'btn-sm', () => openScheduleModal(ctx, s.clients, s.groups, r, reload), rep),
+              confirmBtn('删除', '确认?', () => postIkuai(ctx, { action: 'delete_schedule', id: r.id }, '已删除', reload), repFn, 'btn btn-sm btn-danger', flushPendingPaint)
+            );
+          }, { align: 'right' }),
+        ], matches(s.schedules), empty('暂无时段规则'), { rowKey: (r) => r.id || r.name || '' })
+      ));
+      pNodes.push(crd(
+        head('终端分组管理', bdg('info', '自动保存'), B('+ 新建分组', 'btn-sm btn-primary', () => openGroupModal(ctx, s.clients, null, reload), rep)),
+        tbl([
+          col('name', '分组', (g) => two(g.name, g.note)),
+          col('members', '成员', (g) => !g.members.length ? bdg('muted', '暂无成员') : el('span', 'hint', `${g.members.slice(0, 3).map((m) => cMap.get(m)?.display_name || m).join('、')}${g.members.length > 3 ? ` 等 ${g.members.length} 台` : ` (${g.members.length} 台)`}`)),
+          col('ops', '操作', (g) => rOps(
+            B('批量限速', 'btn-sm', () => openLimitModal(ctx, s.clients, null, reload, { grp: g, cliMap: cMap }), rep || !g.members.length),
+            B('编辑', 'btn-sm', () => openGroupModal(ctx, s.clients, g, reload), rep),
+            confirmBtn('删除', '确认?', () => runAct(ctx, () => postGrp(ctx, { action: 'delete', id: g.id, name: g.name }), `已删除「${g.name}」`, reload), repFn, 'btn btn-sm btn-danger', flushPendingPaint)
+          ), { align: 'right' }),
+        ], matches(s.groups), empty('暂无分组'), { rowKey: (g) => g.id || g.name || '' })
+      ));
+    } else if (polTab === 'access') {
+      behAccessCtrl = mountBehaviorFilterPanel(behAccessHost, ctx, s.clients, { mode: 'access' });
+      const blCard = crd(
+        head('已拉黑终端', bdg(bl.length ? 'danger' : 'muted', `${bl.length} 台`), null),
+        tbl([
+          col('name', '终端', (r) => two(r.name, `${r.ip} · ${r.mac}`)),
+          col('st', '状态', () => bdg('danger', '已拉黑')),
+          col('ops', '操作', (r) => { const b = B('解除拉黑', 'btn-sm', (ev) => runAct(ctx, () => cliAct(ctx, r.mac, { action: 'unblock' }), '已解除拉黑', reload, ev?.currentTarget || b.__ferroLive || b), rep); return b; }, { align: 'right' }),
+        ], bl, '暂无拉黑终端', { rowKey: (r) => r.mac || r.name || '' })
+      );
+      blCard.setAttribute('data-key', 'policy-blocked-card');
+      behAccessHost.setAttribute('data-key', 'policy-beh-access');
+      patchChildren(blCardHost, [blCard]);
+      // Keep behAccessHost mounted in-place without detaching on parent refresh
+      if (pHost.children.length === 2 && pHost.children[0] === blCardHost && pHost.children[1] === behAccessHost) {
+        return;
+      }
+      clearEl(pHost);
+      pHost.appendChild(blCardHost);
+      pHost.appendChild(behAccessHost);
+      return;
+    } else if (polTab === 'web') {
+      behWebCtrl = mountBehaviorFilterPanel(behWebHost, ctx, s.clients, { mode: 'web' });
+      const appNameMap = new Map([...s.builtinApps, ...s.customApps].map((a) => [String(a.id), a.name]));
+      const appCard = crd(
+        head(
+          '单机应用管控',
+          bdg(s.appPolicies.length ? 'info' : 'muted', `${s.appPolicies.filter((x) => x.enabled !== false).length}/${s.appPolicies.length} 条启用`),
+          B('前往应用管控 →', 'btn-sm btn-ghost', () => ctx.store.navigate('traffic/apps'))
+        ),
+        tbl([
+          col('app', '目标应用', (r) => {
+            const nm = r.app_name || appNameMap.get(String(r.app_id)) || String(r.app_id || '--');
+            return el('div', 'row app-tbl-cell', renderOverviewAppIcon(nm, 0, 22), two(nm, String(r.app_id || '')));
+          }),
+          col('target', '作用终端', (r) => {
+            if (!r.target_mac || r.target_mac === 'all') return bdg('info', '所有设备');
+            const m = nMac(r.target_mac);
+            return two(cMap.get(m)?.display_name || '指定终端', m);
+          }),
+          col('act', '动作', appPolAct),
+          col('en', '启用', (r) => {
+            const nm = r.app_name || appNameMap.get(String(r.app_id)) || String(r.app_id || '');
+            return swCol(r.enabled !== false, rep, (chk) => setAppPolicyEnabled(ctx, { ...r, app_name: nm }, chk, reload), null);
+          }),
+          col('ops', '操作', (r) => B('删除', 'btn-sm btn-danger', () => deleteAppPolicy(ctx, r.id, reload), rep), { align: 'right' }),
+        ], s.appPolicies, '暂无应用管控策略，可点击右上角「前往应用管控」或在在线终端列表中按设备添加', { rowKey: (r) => r.id || `${r.app_id}:${r.target_mac || 'all'}` })
+      );
+      appCard.setAttribute('data-key', 'policy-apps-card');
+      behWebHost.setAttribute('data-key', 'policy-beh-web');
+      patchChildren(appCardHost, [appCard]);
+      if (pHost.children.length === 2 && pHost.children[0] === behWebHost && pHost.children[1] === appCardHost) {
+        return;
+      }
+      clearEl(pHost);
+      pHost.appendChild(behWebHost);
+      pHost.appendChild(appCardHost);
+      return;
+    } else {
+      pNodes.push(crd(
+        head('单机硬件限速总览', bdg(s.limitsUsed >= s.limitsMax ? 'danger' : 'info', `${s.limitsUsed}/${s.limitsMax} 槽位`), B('+ 添加限速', 'btn-sm btn-primary', () => openLimitModal(ctx, s.clients, null, reload), rep || s.limitsUsed >= s.limitsMax)),
+        tbl([
+          col('slot', '槽位', (r) => (r.slot != null ? `#${r.slot}` : '待分配'), { mono: true }),
+          col('mac', '终端', (r) => { const c = cMap.get(r.mac); return two(c?.display_name || '未命名', [c?.ip, r.mac].filter(Boolean).join(' · ')); }),
+          col('rate', '限速', (r) => fmtPair(r.upload_bit_s, r.download_bit_s), { mono: true }),
+          col('st', '状态', (r) => r.error ? bdg('danger', `异常 (${r.error})`) : r.programmed ? bdg('ok', '硬件生效') : r.online === false ? bdg('muted', '离线占槽') : bdg('info', '待同步')),
+          col('ops', '操作', (r) => editDel(() => openLimitModal(ctx, s.clients, r, reload), () => runAct(ctx, () => clearLimit(ctx, r.mac), null, async (res) => {
+            const hw = isHwCleared(res);
+            ctx.store.toast(hw ? '已释放槽位' : '记录已移除（硬件槽位待同步）', hw ? 'ok' : 'warn');
+            await reload();
+          }), rep, repFn, '释放', flushPendingPaint), { align: 'right' }),
+        ], matches(s.limits), empty('暂无硬件限速'), { rowKey: (r) => r.mac || String(r.slot ?? '') })
+      ));
+      if (s.ikuaiReady && !s.kmodReady) {
+        const ins = B('一键安装', 'btn-sm btn-primary', async (ev) => {
+          const btnNode = ev?.currentTarget || ins.__ferroLive || ins;
+          const pkg = 'kmod-nft-connlimit';
+          btnNode.textContent = '安装中…';
+          if (!(await runAct(ctx, async () => {
+            const r = await ctx.api.post('/api/system/packages', { action: 'install', package: pkg, name: pkg }, { timeoutMs: 60000 });
+            if (r?.ok === false || (r?.exit_code != null && +r.exit_code !== 0)) throw new Error(r?.message || r?.error || `退出码 ${r.exit_code}`);
+            await ctx.api.post('/api/traffic/ikuai', { action: 'apply' }).catch(() => {});
+          }, '组件已启用', reload, btnNode))) btnNode.textContent = '一键安装';
+        }, rep);
+        pNodes.push(el('div', 'alert alert-warn spread', el('div', 0, el('strong', 'alert-title', '连接数控制模块未安装'), el('div', 'alert-body', '安装后连接上限规则自动生效')), ins));
+      }
+      pNodes.push(crd(
+        head('单机最大连接数限制', bdg(s.ikuaiReady ? (s.kmodReady ? 'ok' : 'warn') : 'muted', s.ikuaiReady ? (s.kmodReady ? '就绪' : '待安装') : '待机'), B('+ 添加限制', 'btn-sm btn-primary', () => openConnLimitModal(ctx, s.clients, null, reload), rep)),
+        tbl([
+          col('host', '终端', (r) => { const m = nMac(r.mac); return two(cMap.get(m)?.display_name || r.hostname || '未命名', [r.ip, m].filter(Boolean).join(' · ') || '--'); }),
+          col('max', '上限', (r) => `${r.max_conns || 0} 条`, { mono: true }),
+          col('en', '状态', (r) => {
+            const en = r.enabled !== false;
+            return swCol(en, rep, chk => saveConnLimit(ctx, { ...r, enabled: chk }, reload, null, chk ? '已启用' : '已停用'), !en ? bdg('muted', '停用') : !s.kmodReady ? bdg('warn', '待安装') : s.nftActive ? bdg('ok', '生效') : bdg('info', '待同步'));
+          }),
+          col('ops', '操作', (r) => editDel(() => openConnLimitModal(ctx, s.clients, r, reload), () => removeConnLimit(ctx, r.id, reload), rep, repFn, '删除', flushPendingPaint), { align: 'right' }),
+        ], matches(s.connLimits), empty('暂无连接数限制'), { rowKey: (r) => r.id || r.mac || '' })
+      ));
+    }
+    patchChildren(pHost, pNodes);
+  };
+
+  return {
+    paint,
+    getPolTab: () => polTab,
+    setPolTab(nextTab) {
+      if (nextTab && nextTab !== polTab) {
+        polTab = nextTab;
+        paint();
+      }
+    },
+    isBehBusy: () => (polTab === 'access' && Boolean(behAccessCtrl?.isBusy?.()))
+      || (polTab === 'web' && Boolean(behWebCtrl?.isBusy?.())),
+    syncBehClients(clients) {
+      if (polTab === 'access' && behAccessCtrl) { behAccessCtrl.sync(clients); return true; }
+      if (polTab === 'web' && behWebCtrl) { behWebCtrl.sync(clients); return true; }
+      return false;
+    },
+  };
+}

@@ -20,8 +20,8 @@ import { openSubOntConsole, isOltRxUnsupported, fmtOltRxText } from './subont-dr
 import { normalizeOnuId, renderFttrBatchToolbar } from './fttr-batch.js';
 
 const mkBtn = (label, cls, dis, onClick) => h('button', { type: 'button', class: cls ? `btn ${cls}` : 'btn', disabled: Boolean(dis), onClick }, label);
-const kvList = (rows, cols = 'minmax(118px, 158px) minmax(0, 1fr)') =>
-  h('dl', { class: 'kv-list', style: { gridTemplateColumns: cols } }, ...rows.filter(Boolean).flatMap(([k, v, m]) => [h('dt', null, k), h('dd', m ? { class: 'mono' } : null, v)]));
+const kvList = (rows) =>
+  h('dl', { class: 'kv-list' }, ...rows.filter(Boolean).flatMap(([k, v, m]) => [h('dt', null, k), h('dd', m ? { class: 'mono' } : null, v)]));
 const cardHead = (left, right) => h('div', { class: 'spread', style: { width: '100%', flexWrap: 'wrap', gap: '10px' } }, left, right);
 
 function fmtNum(val, digits = 2, suffix = '') {
@@ -349,7 +349,7 @@ function openSafetyConfirmModal(ctx, { action, configuredEnabled, runState, lase
       ['服务运行状态', bdg(runState.tone, runState.label)],
       ['下行激光状态', bdg(laser.tone, laser.label)],
       ['当前光功率 (TX / RX)', `${fmtNum(txDbm, 2, ' dBm')} / ${fmtOltRxScalar(rxDbm)}`, 1],
-    ], 'minmax(108px, 145px) minmax(0, 1fr)'),
+    ]),
     cfg.requireEyeCheck
       ? swRow('安全护眼二次确认', '我已确认下行光纤跳线连接稳固且无裸露端面，允许发射不可见红外激光', eyeChk)
       : null
@@ -510,7 +510,7 @@ export async function renderFttrTab(ctx) {
               h('div', { class: 'row', style: { gap: '8px', flexWrap: 'wrap' } }, h('h3', null, '下行光口硬件只读状态'), bdg('muted', '只读'), bdg(m.laser.tone, `${m.runState.label} · ${m.laser.label}`)),
               ctx.store?.navigate ? mkBtn('前往 Mesh 组网 →', 'btn-sm', false, () => ctx.store.navigate('wireless/mesh')) : null
             ),
-            buildFlatHardwareTiles(olt, opt, ownership, m, onlineCnt)
+            buildFlatHardwareTiles(olt, opt, ownership, m, 0)
           )
         );
       }
@@ -799,7 +799,7 @@ export async function renderFttrTab(ctx) {
           },
           {
             key: '接收光功率dBm',
-            label: '收发光功率与光衰预算',
+            label: '光功率 / 光衰',
             mono: true,
             render: (r) => {
               const rx = r['接收光功率dBm'] ?? r.onu_rx_dbm;

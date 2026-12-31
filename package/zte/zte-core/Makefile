@@ -2,7 +2,7 @@
 include $(TOPDIR)/rules.mk
 
 PKG_NAME:=zte-core
-PKG_VERSION:=6.3.1
+PKG_VERSION:=6.4.0
 PKG_RELEASE:=1
 PKG_LICENSE:=GPL-2.0-only
 
@@ -59,13 +59,23 @@ else
   RUST_LINKER_VAR := CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER
 endif
 
+RUST_BASE_FLAGS := -C target-feature=-crt-static -C force-unwind-tables=no -C link-arg=-Wl,--gc-sections -C link-arg=-Wl,--as-needed -C link-arg=-Wl,--no-eh-frame-hdr
+ifneq ($(filter aarch64,$(ARCH))$(filter y,$(CONFIG_aarch64)),)
+  # ZX279133 Cortex-A53 has NO ARMv8 Crypto Extensions (aes/pmull/sha1/sha2);
+  # disable crypto, aes, and sha2 explicitly alongside cortex-a53 so LLVM
+  # never emits SIGILL CE instructions while keeping Cortex-A53 scheduling + CRC32.
+  RUST_TARGET_FLAGS := -C target-cpu=cortex-a53 -C target-feature=-crypto -C target-feature=-aes,-sha2 $(RUST_BASE_FLAGS)
+else
+  RUST_TARGET_FLAGS := $(RUST_BASE_FLAGS)
+endif
+
 define Build/Compile
 	env \
 		PATH="$(HOME)/.cargo/bin:$(PATH)" \
 		STAGING_DIR="$(STAGING_DIR)" \
 		CARGO_TARGET_DIR="$(PKG_BUILD_DIR)/target" \
 		$(RUST_LINKER_VAR)="$(TARGET_CC)" \
-		RUSTFLAGS="-C target-feature=-crt-static -C force-unwind-tables=no -C link-arg=-Wl,--gc-sections -C link-arg=-Wl,--as-needed -C link-arg=-Wl,--no-eh-frame-hdr" \
+		RUSTFLAGS="$(RUST_TARGET_FLAGS)" \
 		cargo build --release --offline --locked -p zte-core-bin --no-default-features --features production,ferro-api \
 			--manifest-path $(PKG_BUILD_DIR)/zte-rs/Cargo.toml \
 			--bin zte-core \

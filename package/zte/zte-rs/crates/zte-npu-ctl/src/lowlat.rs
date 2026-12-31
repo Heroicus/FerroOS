@@ -12,7 +12,7 @@
 //!   hysteresis driven by kernel `NETLINK_NETFILTER` conntrack events + `inotify`
 //!   config/lease watches (zero idle `/proc/net/nf_conntrack` polling).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::env;
 #[cfg(target_os = "linux")]
 use std::ffi::CString;
@@ -67,6 +67,17 @@ pub const POLL_TIMEOUT_FALLBACK_MS: i32 = 4_000;
 pub const SCHEDUTIL_UP_RATE_LIMIT_US: u32 = 2_000;
 pub const SCHEDUTIL_DOWN_RATE_LIMIT_US: u32 = 500_000;
 pub const SCHEDUTIL_RATE_LIMIT_US: u32 = 25_000;
+pub const VOW_AIRTIME_WEIGHT_MIN: u16 = 1;
+pub const VOW_AIRTIME_WEIGHT_MAX: u16 = 65_535;
+pub const VOW_AIRTIME_WEIGHT_DEFAULT: u16 = 256;
+pub const VOW_AIRTIME_WEIGHT_VIP: u16 = 1_024;
+pub const BE_TXOP_BURST_GAMING: &str = "2.0";
+pub const BE_TXOP_BURST_DEFAULT: &str = "6.0";
+pub const DENSE_OFDMA_ENTER_STAS: u32 = 4;
+pub const DENSE_OFDMA_EXIT_STAS: u32 = 2;
+pub const DENSE_OFDMA_ENTER_SAMPLES: u32 = 2;
+pub const CSA_DEFAULT_BCN_COUNT: u32 = 5;
+const OFDMA_SCAN_INTERVAL_SEC: u32 = 8;
 const CANDIDATE_VERIFY_INTERVAL_SEC: u32 = 2;
 const CANDIDATE_MAX_PROBES: u8 = 4;
 const CANDIDATE_COOLDOWN_SEC: u64 = 20;
@@ -449,6 +460,75 @@ impl AdaptiveAqlFsm {
     }
 }
 
+/// Deterministic hysteresis state machine for opt-in Dense-STA DL-OFDMA (W2B).
+///
+/// - Strictly disabled (`active == false`) when `auto_ofdma_dl == false` or `sta_count < 4`,
+///   guaranteeing zero single-user (1–3 STA) peak latency/throughput regression.
+/// - Enters DL-OFDMA (`1`) only after `>= 4` active 5 GHz HE/EHT STAs persist for `>= 2`
+///   consecutive samples; exits cleanly to SU (`0`) when active STAs drop to `<= 2`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DenseOfdmaState {
+    pub auto_ofdma_dl: bool,
+    pub active: bool,
+    pub enter_samples: u32,
+}
+
+impl DenseOfdmaState {
+    pub fn new(auto_ofdma_dl: bool) -> Self {
+        Self {
+            auto_ofdma_dl,
+            active: false,
+            enter_samples: 0,
+        }
+    }
+
+    /// Update the opt-in configuration toggle; returns `Some(false)` if disabling forces
+    /// an active DL-OFDMA state back to SU (`0`).
+    pub fn set_auto(&mut self, enabled: bool) -> Option<bool> {
+        self.auto_ofdma_dl = enabled;
+        if !enabled {
+            self.enter_samples = 0;
+            if self.active {
+                self.active = false;
+                return Some(false);
+            }
+        }
+        None
+    }
+
+    /// Advance one sample with `sta_count` active 5 GHz HE/EHT STAs.
+    /// Returns `Some(new_state)` ONLY when the target `ofdma_dl_enable` state changes.
+    pub fn step(&mut self, sta_count: u32) -> Option<bool> {
+        if !self.auto_ofdma_dl {
+            self.enter_samples = 0;
+            if self.active {
+                self.active = false;
+                return Some(false);
+            }
+            return None;
+        }
+        if !self.active {
+            if sta_count >= DENSE_OFDMA_ENTER_STAS {
+                self.enter_samples = self.enter_samples.saturating_add(1);
+                if self.enter_samples >= DENSE_OFDMA_ENTER_SAMPLES {
+                    self.active = true;
+                    self.enter_samples = 0;
+                    return Some(true);
+                }
+            } else {
+                self.enter_samples = 0;
+            }
+            None
+        } else if sta_count <= DENSE_OFDMA_EXIT_STAS {
+            self.active = false;
+            self.enter_samples = 0;
+            Some(false)
+        } else {
+            None
+        }
+    }
+}
+
 /// Snapshot persisted to `/var/run/zte-lowlat.json` and printed by `zte-lowlat status`.
 #[derive(Clone, Debug)]
 pub struct LowlatStatus {
@@ -462,6 +542,10 @@ pub struct LowlatStatus {
     pub irq_isolated: bool,
     pub mlo_heals: u32,
     pub updated_at: u64,
+    pub vow_weights: Vec<(String, u16)>,
+    pub epcs_stas: Vec<String>,
+    pub be_txop_burst: String,
+    pub ofdma_dl_active: bool,
 }
 
 impl Default for LowlatStatus {
@@ -477,12 +561,16 @@ impl Default for LowlatStatus {
             irq_isolated: false,
             mlo_heals: 0,
             updated_at: 0,
+            vow_weights: Vec::new(),
+            epcs_stas: Vec::new(),
+            be_txop_burst: BE_TXOP_BURST_DEFAULT.to_string(),
+            ofdma_dl_active: false,
         }
     }
 }
 
 pub fn render_status_json(st: &LowlatStatus) -> String {
-    let mut w = JsonWriter::with_capacity(384);
+    let mut w = JsonWriter::with_capacity(512);
     w.begin_obj();
     w.kv_bool("ok", st.ok);
     w.kv_str("error", &st.error);
@@ -496,6 +584,27 @@ pub fn render_status_json(st: &LowlatStatus) -> String {
     w.kv_bool("irq_isolated", st.irq_isolated);
     w.kv_u64("mlo_heals", st.mlo_heals as u64);
     w.kv_u64("updated_at", st.updated_at);
+    // Additive Wave-1 Air VIP / HW VOW / EPCS / BE TXOP telemetry fields
+    w.kv_u64("vow_vip_weight", VOW_AIRTIME_WEIGHT_VIP as u64);
+    w.kv_u64("vow_default_weight", VOW_AIRTIME_WEIGHT_DEFAULT as u64);
+    w.key_obj("vow_weights");
+    for (mac, weight) in &st.vow_weights {
+        w.kv_u64(mac, *weight as u64);
+    }
+    w.end_obj();
+    w.key_arr("epcs_stas");
+    for mac in &st.epcs_stas {
+        w.val_str(mac);
+    }
+    w.end_arr();
+    let burst = if st.be_txop_burst.is_empty() {
+        BE_TXOP_BURST_DEFAULT
+    } else {
+        st.be_txop_burst.as_str()
+    };
+    w.kv_str("be_txop_burst", burst);
+    // Additive Wave-4 W2B dense-STA DL-OFDMA active status
+    w.kv_bool("ofdma_dl_active", st.ofdma_dl_active);
     w.end_obj();
     w.into_string()
 }
@@ -601,6 +710,575 @@ pub fn parse_aql_mode_from_uci(text: &str) -> AqlMode {
         }
     }
     AqlMode::Auto
+}
+
+/// Parse `sqm-npu.wan.auto_ofdma_dl` directly from `/etc/config/sqm-npu` (default `false`).
+pub fn parse_auto_ofdma_dl_from_uci(text: &str) -> bool {
+    let mut in_wan = false;
+    for raw in text.lines() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("config ") {
+            let mut toks = rest.split_ascii_whitespace();
+            let stype = toks.next().map(unquote_uci).unwrap_or("");
+            let sname = toks.next().map(unquote_uci).unwrap_or("");
+            in_wan = stype == "wan" && (sname.is_empty() || sname == "wan");
+            continue;
+        }
+        if in_wan {
+            if let Some(rest) = line.strip_prefix("option ") {
+                let mut toks = rest.splitn(2, char::is_whitespace);
+                let key = toks.next().map(unquote_uci).unwrap_or("");
+                let val = toks.next().map(unquote_uci).unwrap_or("");
+                if key == "auto_ofdma_dl" {
+                    return matches!(
+                        val.trim().to_ascii_lowercase().as_str(),
+                        "1" | "true" | "yes" | "on"
+                    );
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Write `0` or `1` to `<aql_root>/phy*/mt76/ofdma_dl_enable` only when value changes.
+pub fn apply_ofdma_dl_debugfs(aql_root: &Path, enable: bool) -> u32 {
+    let Ok(rd) = fs::read_dir(aql_root) else {
+        return 0;
+    };
+    let target = if enable { "1" } else { "0" };
+    let mut dirs: Vec<PathBuf> = rd
+        .flatten()
+        .filter_map(|e| {
+            let name = e.file_name();
+            let s = name.to_string_lossy();
+            if s.starts_with("phy") && e.path().is_dir() {
+                Some(e.path())
+            } else {
+                None
+            }
+        })
+        .collect();
+    dirs.sort();
+    let mut applied = 0u32;
+    for phy in dirs {
+        let path = phy.join("mt76/ofdma_dl_enable");
+        if !path.exists() {
+            continue;
+        }
+        let cur = fs::read_to_string(&path).unwrap_or_default();
+        if cur.trim() == target {
+            continue;
+        }
+        if fs::write(&path, format!("{target}\n")).is_ok() {
+            applied += 1;
+        }
+    }
+    applied
+}
+
+/// Read current `ofdma_dl_enable` state from `<aql_root>/phy*/mt76/ofdma_dl_enable`.
+pub fn read_ofdma_dl_debugfs(aql_root: &Path) -> bool {
+    let Ok(rd) = fs::read_dir(aql_root) else {
+        return false;
+    };
+    for ent in rd.flatten() {
+        let name = ent.file_name();
+        if !name.to_string_lossy().starts_with("phy") {
+            continue;
+        }
+        let path = ent.path().join("mt76/ofdma_dl_enable");
+        if let Ok(raw) = fs::read_to_string(&path) {
+            if raw.trim() == "1" {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Classified 5 GHz capability of an AP netdev parsed from `iw dev <ifn> info`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Iw5gIfaceInfo {
+    Not5g,
+    SingleBand5g,
+    MldLinks5g(Vec<u8>),
+}
+
+fn parse_channel_freq_mhz(line: &str) -> Option<u32> {
+    let idx = line.find("channel ")?;
+    let rest = &line[idx..];
+    let lparen = rest.find('(')?;
+    let inside = &rest[lparen + 1..];
+    let mhz = inside.split_ascii_whitespace().next()?;
+    mhz.parse::<u32>().ok()
+}
+
+fn parse_iw_link_id_header(trimmed: &str) -> Option<u8> {
+    // Handles:
+    //   `iw 6.17` `iw dev <ifn> info`:  `- link ID  1 link addr ...` / `link ID 1 ...`
+    //   `iw 6.17` `station dump`:       `Link 1:` / `MLD link 1:` / `link 1:`
+    let rest = trimmed
+        .strip_prefix("- link ID")
+        .or_else(|| trimmed.strip_prefix("link ID"))
+        .or_else(|| trimmed.strip_prefix("MLD link "))
+        .or_else(|| trimmed.strip_prefix("Link "))
+        .or_else(|| trimmed.strip_prefix("link "))?;
+    let trimmed_rest = rest.trim_start();
+    let digits: &str = trimmed_rest
+        .split(|c: char| !c.is_ascii_digit())
+        .next()
+        .unwrap_or("");
+    if digits.is_empty() {
+        return None;
+    }
+    let id = digits.parse::<u8>().ok()?;
+    if id <= 15 { Some(id) } else { None }
+}
+
+/// Parse `iw dev <ifn> info` to determine whether an AP operates on 5 GHz
+/// (`freq >= 5000` MHz) and, for MLD APs, which link IDs run on 5 GHz.
+pub fn parse_iw_info_5g_links(info: &str) -> Iw5gIfaceInfo {
+    let mut is_mld = false;
+    let mut cur_link: Option<u8> = None;
+    let mut mld_5g_links: Vec<u8> = Vec::new();
+    let mut single_5g = false;
+
+    for raw in info.lines() {
+        let trimmed = raw.trim();
+        if trimmed.starts_with("MLD with links") {
+            is_mld = true;
+            cur_link = None;
+            continue;
+        }
+        if let Some(lid) = parse_iw_link_id_header(trimmed) {
+            is_mld = true;
+            cur_link = Some(lid);
+            continue;
+        }
+        if let Some(freq) = parse_channel_freq_mhz(trimmed) {
+            if freq >= 5000 {
+                if let Some(lid) = cur_link {
+                    if !mld_5g_links.contains(&lid) {
+                        mld_5g_links.push(lid);
+                    }
+                } else {
+                    single_5g = true;
+                }
+            }
+        }
+    }
+
+    if is_mld {
+        if mld_5g_links.is_empty() {
+            Iw5gIfaceInfo::Not5g
+        } else {
+            mld_5g_links.sort_unstable();
+            Iw5gIfaceInfo::MldLinks5g(mld_5g_links)
+        }
+    } else if single_5g {
+        Iw5gIfaceInfo::SingleBand5g
+    } else {
+        Iw5gIfaceInfo::Not5g
+    }
+}
+
+/// Count active 5 GHz HE/EHT STAs from `iw dev <iface> station dump` output.
+///
+/// Supports authentic `iw 6.17` per-link `Link N:` / `MLD link N:` subsections:
+/// - When `allowed_5g_links` is `Some(&[...])` (MLD AP), evaluates `HE-MCS`/`EHT-MCS`
+///   and `inactive time < 30_000` per allowed 5 GHz link (falling back to station-level
+///   `inactive time` only if the link subsection omits it). Idle `Link 0` (2.4 GHz)
+///   never poisons active `Link 1` (5 GHz), and 2.4G-only HE IoT STAs are excluded.
+/// - When `allowed_5g_links` is `None` (single-band 5 GHz AP verified via `iw info`),
+///   evaluates either per-link subsections or station-level HE/EHT + inactive time.
+pub fn count_active_5g_he_eht_stas_from_dump(
+    dump: &str,
+    allowed_5g_links: Option<&[u8]>,
+) -> u32 {
+    #[derive(Default)]
+    struct LinkSample {
+        id: u8,
+        is_he_eht: bool,
+        inactive_ms: Option<u64>,
+    }
+
+    let mut count = 0u32;
+    let mut in_sta = false;
+    let mut authorized = true;
+    let mut sta_is_he_eht = false;
+    let mut sta_inactive_ms: Option<u64> = None;
+    let mut links: Vec<LinkSample> = Vec::new();
+    let mut cur_link_idx: Option<usize> = None;
+
+    let parse_inactive = |line: &str| -> Option<u64> {
+        let rest = line.strip_prefix("inactive time:")?;
+        rest.split_ascii_whitespace().next()?.parse::<u64>().ok()
+    };
+
+    let flush = |in_sta: bool,
+                 authorized: bool,
+                 sta_is_he_eht: bool,
+                 sta_inactive_ms: Option<u64>,
+                 links: &[LinkSample],
+                 count: &mut u32| {
+        if !in_sta || !authorized {
+            return;
+        }
+        if !links.is_empty() {
+            let matched = links.iter().any(|l| {
+                let allowed = allowed_5g_links.map_or(true, |set| set.contains(&l.id));
+                let active = l
+                    .inactive_ms
+                    .or(sta_inactive_ms)
+                    .map_or(true, |ms| ms < 30_000);
+                allowed && l.is_he_eht && active
+            });
+            if matched {
+                *count = count.saturating_add(1);
+            }
+        } else if allowed_5g_links.is_none()
+            && sta_is_he_eht
+            && sta_inactive_ms.map_or(true, |ms| ms < 30_000)
+        {
+            *count = count.saturating_add(1);
+        }
+    };
+
+    for raw in dump.lines() {
+        let line = raw.trim();
+        if line.starts_with("Station ") {
+            flush(
+                in_sta,
+                authorized,
+                sta_is_he_eht,
+                sta_inactive_ms,
+                &links,
+                &mut count,
+            );
+            in_sta = true;
+            authorized = true;
+            sta_is_he_eht = false;
+            sta_inactive_ms = None;
+            links.clear();
+            cur_link_idx = None;
+            continue;
+        }
+        if !in_sta {
+            continue;
+        }
+        if let Some(lid) = parse_iw_link_id_header(line) {
+            if let Some(pos) = links.iter().position(|l| l.id == lid) {
+                cur_link_idx = Some(pos);
+            } else {
+                links.push(LinkSample {
+                    id: lid,
+                    ..Default::default()
+                });
+                cur_link_idx = Some(links.len() - 1);
+            }
+            continue;
+        }
+        if line.starts_with("authorized:") && line.ends_with("no") {
+            authorized = false;
+            continue;
+        }
+        if line.contains("EHT-MCS") || line.contains("HE-MCS") {
+            if let Some(idx) = cur_link_idx {
+                links[idx].is_he_eht = true;
+            } else {
+                sta_is_he_eht = true;
+            }
+        } else if let Some(ms) = parse_inactive(line) {
+            if let Some(idx) = cur_link_idx {
+                links[idx].inactive_ms = Some(ms);
+            } else {
+                sta_inactive_ms = Some(ms);
+            }
+        }
+    }
+    flush(
+        in_sta,
+        authorized,
+        sta_is_he_eht,
+        sta_inactive_ms,
+        &links,
+        &mut count,
+    );
+    count
+}
+
+fn probe_active_5g_he_eht_sta_count() -> u32 {
+    let Some(bin) = resolve_ext_bin("LOWLAT_IW_BIN", &["/usr/sbin/iw", "/sbin/iw", "/usr/bin/iw"]) else {
+        return 0;
+    };
+    let ifaces = discover_wifi_ap_ifaces(&lowlat_net_root());
+    let mut total = 0u32;
+    for ifn in ifaces {
+        let info_out = match Command::new(&bin)
+            .args(["dev", &ifn, "info"])
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+        {
+            Ok(out) if out.status.success() => String::from_utf8_lossy(&out.stdout).into_owned(),
+            _ => continue,
+        };
+        let allowed_links = match parse_iw_info_5g_links(&info_out) {
+            Iw5gIfaceInfo::Not5g => continue,
+            Iw5gIfaceInfo::SingleBand5g => None,
+            Iw5gIfaceInfo::MldLinks5g(links) => Some(links),
+        };
+        if let Ok(out) = Command::new(&bin)
+            .args(["dev", &ifn, "station", "dump"])
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+        {
+            if out.status.success() {
+                let text = String::from_utf8_lossy(&out.stdout);
+                total = total.saturating_add(count_active_5g_he_eht_stas_from_dump(
+                    &text,
+                    allowed_links.as_deref(),
+                ));
+            }
+        }
+    }
+    total
+}
+
+/// Validate a CSA target identifier: either a bare netdev `ifname` (`<= 15` chars)
+/// or an explicit hostapd MLD link target `<ifname>.link<0..15>` (`<= 23` chars).
+pub fn is_valid_hostapd_csa_target(name: &str) -> bool {
+    if name.len() > 23 {
+        return false;
+    }
+    if let Some((base, link_idx_str)) = name.rsplit_once(".link") {
+        if base.contains(".link") || !is_valid_ifname(base) || link_idx_str.is_empty() {
+            return false;
+        }
+        return match link_idx_str.parse::<u8>() {
+            Ok(n) if n <= 15 => n.to_string() == link_idx_str,
+            _ => false,
+        };
+    }
+    is_valid_ifname(name)
+}
+
+fn parse_ubus_status_freq(json_text: &str) -> Option<u32> {
+    let idx = json_text.find("\"freq\"")?;
+    let after_key = &json_text[idx + 6..];
+    let colon = after_key.find(':')?;
+    let val = after_key[colon + 1..].trim_start();
+    let digits: &str = val
+        .split(|c: char| !c.is_ascii_digit())
+        .next()
+        .unwrap_or("");
+    if digits.is_empty() {
+        return None;
+    }
+    digits.parse::<u32>().ok()
+}
+
+fn run_ubus_capture_cmd(args: &[String]) -> Option<String> {
+    let bin = resolve_ext_bin("LOWLAT_UBUS_BIN", &["/bin/ubus", "/usr/bin/ubus"])?;
+    let out = Command::new(bin)
+        .args(args)
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+/// Resolve the target `hostapd.*` ubus object for a 5 GHz CSA command:
+/// - Explicit `<iface>.link<0..15>` targets `hostapd.<iface>.link<N>` directly.
+/// - Bare `<iface>` probes `ubus list hostapd.<iface>*` and checks each `.linkN`
+///   object via `get_status` for `freq >= 5000` (so MLD APs target `hostapd.<iface>.link1`,
+///   never 2.4 GHz `link0`), falling back to `hostapd.<iface>.link1` for MLD netdevs
+///   when `ubus list` is unavailable, or `hostapd.<iface>` for single-band APs.
+pub fn resolve_csa_ubus_object_with<F>(
+    target: &str,
+    mut run_ubus_capture: F,
+) -> Result<String, String>
+where
+    F: FnMut(&[String]) -> Option<String>,
+{
+    let target = target.trim();
+    if !is_valid_hostapd_csa_target(target) {
+        return Err(format!("无效的无线接口/链接目标: {target}"));
+    }
+    if target.rsplit_once(".link").is_some_and(|(base, idx)| {
+        is_valid_ifname(base)
+            && idx
+                .parse::<u8>()
+                .is_ok_and(|n| n <= 15 && n.to_string() == idx)
+    }) {
+        return Ok(format!("hostapd.{target}"));
+    }
+
+    let exact_obj = format!("hostapd.{target}");
+    let link_prefix = format!("{exact_obj}.link");
+    let list_args = vec!["list".to_string(), format!("{exact_obj}*")];
+    if let Some(list_out) = run_ubus_capture(&list_args) {
+        let mut link_objs: Vec<String> = Vec::new();
+        let mut has_exact = false;
+        for raw in list_out.lines() {
+            let obj = raw.trim();
+            if obj == exact_obj {
+                has_exact = true;
+            } else if let Some(rest) = obj.strip_prefix(&link_prefix) {
+                if rest
+                    .parse::<u8>()
+                    .is_ok_and(|n| n <= 15 && n.to_string() == rest)
+                    && !link_objs.iter().any(|s| s == obj)
+                {
+                    link_objs.push(obj.to_string());
+                }
+            }
+        }
+        link_objs.sort();
+        if !link_objs.is_empty() {
+            for obj in &link_objs {
+                let st_args = vec!["call".to_string(), obj.clone(), "get_status".to_string()];
+                if let Some(st_out) = run_ubus_capture(&st_args) {
+                    if parse_ubus_status_freq(&st_out).is_some_and(|f| f >= 5000) {
+                        return Ok(obj.clone());
+                    }
+                }
+            }
+            // Prefer link1 over link0 when MLD link objects exist without freq telemetry.
+            let link1 = format!("{link_prefix}1");
+            if link_objs.iter().any(|o| o == &link1) {
+                return Ok(link1);
+            }
+            if let Some(non_zero) = link_objs.iter().find(|o| !o.ends_with(".link0")) {
+                return Ok(non_zero.clone());
+            }
+        }
+        if has_exact {
+            return Ok(exact_obj);
+        }
+    }
+
+    if target.starts_with("zte-mld") {
+        Ok(format!("{link_prefix}1"))
+    } else {
+        Ok(exact_obj)
+    }
+}
+
+/// Validate strict CN 5 GHz CSA `(freq, bandwidth)` and return `(center_freq1, sec_channel_offset, is_dfs)`.
+pub fn validate_csa_cn_5g_params(freq: u32, bandwidth: u32) -> Result<(u32, i32, bool), String> {
+    let ch = match freq {
+        5180 => 36,
+        5200 => 40,
+        5220 => 44,
+        5240 => 48,
+        5260 => 52,
+        5280 => 56,
+        5300 => 60,
+        5320 => 64,
+        5745 => 149,
+        5765 => 153,
+        5785 => 157,
+        5805 => 161,
+        5825 => 165,
+        _ => {
+            return Err(format!(
+                "频率 {freq} MHz 不在 CN 5G 合法信道表（5180..5320 / 5745..5825 MHz）"
+            ));
+        }
+    };
+    let sec = match ch {
+        36 | 44 | 52 | 60 | 149 | 157 => 1,
+        40 | 48 | 56 | 64 | 153 | 161 => -1,
+        _ => 0,
+    };
+    let is_dfs_ch = matches!(ch, 52 | 56 | 60 | 64);
+    match bandwidth {
+        20 => Ok((freq, 0, is_dfs_ch)),
+        40 => match ch {
+            36 | 40 => Ok((5190, sec, false)),
+            44 | 48 => Ok((5230, sec, false)),
+            52 | 56 => Ok((5270, sec, true)),
+            60 | 64 => Ok((5310, sec, true)),
+            149 | 153 => Ok((5755, sec, false)),
+            157 | 161 => Ok((5795, sec, false)),
+            _ => Err(format!("CN 5G 频率 {freq} MHz（ch {ch}）不支持 40 MHz 频宽")),
+        },
+        80 => match ch {
+            36 | 40 | 44 | 48 => Ok((5210, sec, false)),
+            52 | 56 | 60 | 64 => Ok((5290, sec, true)),
+            149 | 153 | 157 | 161 => Ok((5775, sec, false)),
+            _ => Err(format!("CN 5G 频率 {freq} MHz（ch {ch}）不支持 80 MHz 频宽")),
+        },
+        160 => match ch {
+            36 | 40 | 44 | 48 | 52 | 56 | 60 | 64 => Ok((5250, sec, true)),
+            _ => Err(format!(
+                "CN 5G 频率 {freq} MHz（ch {ch}）不支持 160 MHz 频宽（仅支持 5180..5320 MHz / center 5250）"
+            )),
+        },
+        other => Err(format!(
+            "不支持的 CSA 频宽 {other} MHz（可选 20 / 40 / 80 / 160）"
+        )),
+    }
+}
+
+/// Build validated argument list for `ubus call hostapd.<target> switch_chan <json>` (zero shell).
+pub fn build_csa_ubus_args(
+    target: &str,
+    freq: u32,
+    bandwidth: u32,
+    center_freq1: u32,
+    sec_channel_offset: i32,
+) -> Result<Vec<String>, String> {
+    if !is_valid_hostapd_csa_target(target) {
+        return Err(format!("无效的无线接口名: {target}"));
+    }
+    build_csa_ubus_args_for_object(
+        &format!("hostapd.{target}"),
+        freq,
+        bandwidth,
+        center_freq1,
+        sec_channel_offset,
+    )
+}
+
+pub fn build_csa_ubus_args_for_object(
+    ubus_object: &str,
+    freq: u32,
+    bandwidth: u32,
+    center_freq1: u32,
+    sec_channel_offset: i32,
+) -> Result<Vec<String>, String> {
+    let Some(suffix) = ubus_object.strip_prefix("hostapd.") else {
+        return Err(format!("无效的 hostapd ubus 对象名: {ubus_object}"));
+    };
+    if !is_valid_hostapd_csa_target(suffix) {
+        return Err(format!("无效的 hostapd ubus 目标: {ubus_object}"));
+    }
+    let mut w = JsonWriter::with_capacity(160);
+    w.begin_obj();
+    w.kv_u64("freq", u64::from(freq));
+    w.kv_u64("bandwidth", u64::from(bandwidth));
+    w.kv_u64("center_freq1", u64::from(center_freq1));
+    w.kv_i64("sec_channel_offset", i64::from(sec_channel_offset));
+    w.kv_u64("bcn_count", u64::from(CSA_DEFAULT_BCN_COUNT));
+    w.kv_bool("block_tx", false);
+    w.end_obj();
+    Ok(vec![
+        "call".to_string(),
+        ubus_object.to_string(),
+        "switch_chan".to_string(),
+        w.into_string(),
+    ])
 }
 
 /// Update `option aql_mode '...'` inside `config wan 'wan'` (used directly in offline tests
@@ -816,13 +1494,557 @@ impl VipIpCache {
     }
 }
 
-/// Resolve IPv4 addresses of enabled `sqm-npu` `mac_policy` VIP sections from
-/// DHCP leases + ARP table (supporting both `hostname` auto-VIP and static `mac`).
-pub fn resolve_vip_ips(sqm_uci: &str, dhcp_leases: &str, arp_text: &str) -> Vec<String> {
+/// Normalize and validate a unicast 6-octet MAC address (`aa:bb:cc:dd:ee:ff`).
+pub fn normalize_mac_addr(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    let parts: Vec<&str> = trimmed.split(':').collect();
+    if parts.len() != 6 {
+        return None;
+    }
+    let mut octets = [0u8; 6];
+    for (i, part) in parts.iter().enumerate() {
+        if part.len() != 2 || !part.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        octets[i] = u8::from_str_radix(part, 16).ok()?;
+    }
+    if octets == [0u8; 6] || octets == [0xFFu8; 6] {
+        return None;
+    }
+    Some(format!(
+        "{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
+        octets[0], octets[1], octets[2], octets[3], octets[4], octets[5]
+    ))
+}
+
+/// Clamp MT7993 HW VOW airtime weight safely into `1..=65535`.
+pub fn clamp_vow_airtime_weight(raw: u32) -> u16 {
+    raw.clamp(VOW_AIRTIME_WEIGHT_MIN as u32, VOW_AIRTIME_WEIGHT_MAX as u32) as u16
+}
+
+/// Parse user-supplied VOW airtime weight (`vip` -> 1024, `default`/`normal` -> 256,
+/// or unsigned integer safely clamped to `1..=65535`).
+pub fn parse_vow_airtime_weight(raw: &str) -> Result<u16, String> {
+    let t = raw.trim();
+    if t.is_empty() {
+        return Err("缺少 airtime_weight 参数（有效范围 1..=65535，VIP 默认 1024，普通默认 256）".to_string());
+    }
+    match t.to_ascii_lowercase().as_str() {
+        "vip" | "gaming" | "high" => return Ok(VOW_AIRTIME_WEIGHT_VIP),
+        "default" | "normal" | "reset" => return Ok(VOW_AIRTIME_WEIGHT_DEFAULT),
+        _ => {}
+    }
+    let val = t
+        .parse::<u32>()
+        .map_err(|_| format!("无效的 airtime_weight '{t}'（需为正整数 1..=65535 或 vip/normal）"))?;
+    Ok(clamp_vow_airtime_weight(val))
+}
+
+/// Format exact `iw` arguments for programming MT7993 HW VOW airtime weight on a STA.
+pub fn build_iw_vow_weight_args(iface: &str, mac: &str, weight: u16) -> Vec<String> {
+    let safe_w = clamp_vow_airtime_weight(weight as u32);
+    vec![
+        "dev".to_string(),
+        iface.to_string(),
+        "station".to_string(),
+        "set".to_string(),
+        mac.to_string(),
+        "airtime_weight".to_string(),
+        safe_w.to_string(),
+    ]
+}
+
+/// Wi-Fi 7 EPCS VIP STA boost action (`ubus call hostapd.<if> epcs_request|epcs_teardown`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EpcsAction {
+    Enable,
+    Disable,
+}
+
+impl EpcsAction {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "enable" | "on" | "start" | "request" | "1" => Some(Self::Enable),
+            "disable" | "off" | "stop" | "teardown" | "0" => Some(Self::Disable),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Enable => "enable",
+            Self::Disable => "disable",
+        }
+    }
+
+    pub fn ubus_method(self) -> &'static str {
+        match self {
+            Self::Enable => "epcs_request",
+            Self::Disable => "epcs_teardown",
+        }
+    }
+}
+
+/// Format exact `ubus` arguments for Wi-Fi 7 EPCS VIP STA boost/teardown.
+pub fn build_epcs_ubus_args(action: EpcsAction, iface: &str, mac: &str) -> Vec<String> {
+    vec![
+        "call".to_string(),
+        format!("hostapd.{iface}"),
+        action.ubus_method().to_string(),
+        format!(r#"{{"addr":"{mac}"}}"#),
+    ]
+}
+
+/// True if `name` is a local Wi-Fi AP netdev suitable for STA VOW/EPCS control.
+pub fn is_wifi_ap_iface_name(name: &str) -> bool {
+    if name.is_empty()
+        || name.contains('/')
+        || name.contains(".sta")
+        || name.contains("-sta")
+        || name.contains("wds")
+    {
+        return false;
+    }
+    name.starts_with("zte-mld")
+        || (name.starts_with("phy") && name.contains("-ap"))
+        || name.starts_with("wlan")
+        || (name.starts_with("wl") && !name.ends_with("-sta"))
+}
+
+/// Discover local Wi-Fi AP interfaces from `/sys/class/net`, prioritizing `zte-mld*`
+/// (Wi-Fi 7 AP MLD) first, followed by sorted single-band AP interfaces.
+pub fn discover_wifi_ap_ifaces(net_root: &Path) -> Vec<String> {
+    let mut mld = Vec::new();
+    let mut other = Vec::new();
+    let Ok(rd) = fs::read_dir(net_root) else {
+        return Vec::new();
+    };
+    for ent in rd.flatten() {
+        let name = ent.file_name().to_string_lossy().into_owned();
+        if !is_wifi_ap_iface_name(&name) {
+            continue;
+        }
+        if name.starts_with("zte-mld") {
+            mld.push(name);
+        } else {
+            other.push(name);
+        }
+    }
+    mld.sort();
+    other.sort();
+    mld.extend(other);
+    mld
+}
+
+/// Try programming HW VOW airtime weight across candidate AP interfaces,
+/// gracefully falling back if the STA is not currently associated on an interface.
+pub fn apply_sta_vow_weight_with<F>(
+    ifaces: &[String],
+    mac: &str,
+    weight: u16,
+    mut run_iw: F,
+) -> Option<String>
+where
+    F: FnMut(&[String]) -> bool,
+{
+    let norm = normalize_mac_addr(mac)?;
+    let safe_w = clamp_vow_airtime_weight(weight as u32);
+    for iface in ifaces {
+        let args = build_iw_vow_weight_args(iface, &norm, safe_w);
+        if run_iw(&args) {
+            return Some(iface.clone());
+        }
+    }
+    None
+}
+
+/// Try invoking hostapd EPCS ubus RPC across candidate AP interfaces (preferring AP MLD).
+pub fn apply_epcs_with<F>(
+    action: EpcsAction,
+    ifaces: &[String],
+    mac: &str,
+    mut run_ubus: F,
+) -> Option<String>
+where
+    F: FnMut(&[String]) -> bool,
+{
+    let norm = normalize_mac_addr(mac)?;
+    for iface in ifaces {
+        let args = build_epcs_ubus_args(action, iface, &norm);
+        if run_ubus(&args) {
+            return Some(iface.clone());
+        }
+    }
+    None
+}
+
+fn lowlat_net_root() -> PathBuf {
+    if let Ok(v) = env::var("LOWLAT_NET_ROOT") {
+        if !v.is_empty() {
+            return PathBuf::from(v);
+        }
+    }
+    sysfs::resolve_path("/sys/class/net")
+}
+
+fn resolve_ext_bin(env_var: &str, default_paths: &[&str]) -> Option<PathBuf> {
+    if let Ok(v) = env::var(env_var) {
+        if !v.is_empty() {
+            return Some(PathBuf::from(v));
+        }
+    }
+    if sysfs::sysroot().is_some() {
+        return None;
+    }
+    for cand in default_paths {
+        let p = Path::new(cand);
+        if p.exists() {
+            return Some(p.to_path_buf());
+        }
+    }
+    None
+}
+
+fn run_iw_cmd(args: &[String]) -> bool {
+    let Some(bin) = resolve_ext_bin("LOWLAT_IW_BIN", &["/usr/sbin/iw", "/sbin/iw", "/usr/bin/iw"]) else {
+        return false;
+    };
+    Command::new(bin)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
+fn run_ubus_cmd(args: &[String]) -> bool {
+    let Some(bin) = resolve_ext_bin("LOWLAT_UBUS_BIN", &["/bin/ubus", "/usr/bin/ubus"]) else {
+        return false;
+    };
+    Command::new(bin)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
+/// Persisted sidecar state for explicit VOW overrides and opt-in EPCS VIP STAs.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct AirVipState {
+    vow_overrides: BTreeMap<String, u16>,
+    epcs_stas: BTreeSet<String>,
+}
+
+fn air_vip_state_path(paths: &LowlatPaths) -> PathBuf {
+    paths.state_path.with_file_name("zte-lowlat-air.state")
+}
+
+fn load_air_vip_state(paths: &LowlatPaths) -> AirVipState {
+    let mut state = AirVipState::default();
+    let Ok(raw) = fs::read_to_string(air_vip_state_path(paths)) else {
+        return state;
+    };
+    for line in raw.lines() {
+        let parts: Vec<&str> = line.split_ascii_whitespace().collect();
+        match parts.as_slice() {
+            ["vow", mac, weight] => {
+                if let (Some(norm), Ok(w)) = (normalize_mac_addr(mac), weight.parse::<u32>()) {
+                    state.vow_overrides.insert(norm, clamp_vow_airtime_weight(w));
+                }
+            }
+            ["epcs", mac] => {
+                if let Some(norm) = normalize_mac_addr(mac) {
+                    state.epcs_stas.insert(norm);
+                }
+            }
+            _ => {}
+        }
+    }
+    state
+}
+
+fn save_air_vip_state(paths: &LowlatPaths, state: &AirVipState) {
+    let mut out = String::new();
+    for (mac, weight) in &state.vow_overrides {
+        out.push_str(&format!("vow {mac} {weight}\n"));
+    }
+    for mac in &state.epcs_stas {
+        out.push_str(&format!("epcs {mac}\n"));
+    }
+    let _ = write_atomic_0644(&air_vip_state_path(paths), &out);
+}
+
+/// Compute effective per-STA VOW airtime weights by merging configured `sqm-npu`
+/// VIP `mac_policy` entries (`1024`) with explicit `set-vow-weight` overrides.
+pub fn compute_effective_vow_weights(
+    sqm_uci: &str,
+    dhcp_leases: &str,
+    overrides: &BTreeMap<String, u16>,
+) -> BTreeMap<String, u16> {
+    let mut weights = BTreeMap::new();
+    for mac in resolve_vip_macs(sqm_uci, dhcp_leases) {
+        weights.insert(mac, VOW_AIRTIME_WEIGHT_VIP);
+    }
+    for (mac, &w) in overrides {
+        if let Some(norm) = normalize_mac_addr(mac) {
+            weights.insert(norm, clamp_vow_airtime_weight(w as u32));
+        }
+    }
+    weights
+}
+
+fn sync_vow_weights_with<F>(
+    ifaces: &[String],
+    desired: &BTreeMap<String, u16>,
+    prev_boosted: &mut BTreeSet<String>,
+    mut run_iw: F,
+) -> Vec<(String, u16)>
+where
+    F: FnMut(&[String]) -> bool,
+{
+    let mut removed = Vec::new();
+    for old_mac in prev_boosted.iter() {
+        if !desired.contains_key(old_mac) {
+            removed.push(old_mac.clone());
+        }
+    }
+    for mac in removed {
+        let _ = apply_sta_vow_weight_with(ifaces, &mac, VOW_AIRTIME_WEIGHT_DEFAULT, &mut run_iw);
+        prev_boosted.remove(&mac);
+    }
+    for (mac, &weight) in desired {
+        let _ = apply_sta_vow_weight_with(ifaces, mac, weight, &mut run_iw);
+        if weight != VOW_AIRTIME_WEIGHT_DEFAULT {
+            prev_boosted.insert(mac.clone());
+        } else {
+            prev_boosted.remove(mac);
+        }
+    }
+    desired.iter().map(|(m, &w)| (m.clone(), w)).collect()
+}
+
+fn sync_vip_vow_weights_live(
+    paths: &LowlatPaths,
+    sqm_uci: &str,
+    dhcp_leases: &str,
+    prev_boosted: &mut BTreeSet<String>,
+) -> (Vec<(String, u16)>, Vec<String>) {
+    let air = load_air_vip_state(paths);
+    let desired = compute_effective_vow_weights(sqm_uci, dhcp_leases, &air.vow_overrides);
+    let ifaces = discover_wifi_ap_ifaces(&lowlat_net_root());
+    let applied_map = if !ifaces.is_empty() && (!desired.is_empty() || !prev_boosted.is_empty()) {
+        sync_vow_weights_with(&ifaces, &desired, prev_boosted, run_iw_cmd)
+    } else {
+        desired.into_iter().collect()
+    };
+    let epcs_stas = air.epcs_stas.into_iter().collect();
+    (applied_map, epcs_stas)
+}
+
+fn restore_boosted_vow_weights(prev_boosted: &mut BTreeSet<String>) {
+    if prev_boosted.is_empty() {
+        return;
+    }
+    let ifaces = discover_wifi_ap_ifaces(&lowlat_net_root());
+    if !ifaces.is_empty() {
+        for mac in prev_boosted.iter() {
+            let _ = apply_sta_vow_weight_with(&ifaces, mac, VOW_AIRTIME_WEIGHT_DEFAULT, run_iw_cmd);
+        }
+    }
+    prev_boosted.clear();
+}
+
+/// Read effective BE TXOP burst cap (`tx_burst` / `tx_queue_data2_burst`) from `/etc/config/wireless`.
+pub fn read_be_txop_burst_from_wireless_uci(text: &str) -> String {
+    let mut in_dev = false;
+    for raw in text.lines() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("config ") {
+            let stype = rest.split_ascii_whitespace().next().map(unquote_uci).unwrap_or("");
+            in_dev = stype == "wifi-device";
+            continue;
+        }
+        if in_dev {
+            if let Some(rest) = line.strip_prefix("option ") {
+                let mut toks = rest.splitn(2, char::is_whitespace);
+                let key = toks.next().map(unquote_uci).unwrap_or("");
+                let val = toks.next().map(unquote_uci).unwrap_or("");
+                if (key == "tx_burst" || key == "tx_queue_data2_burst") && !val.is_empty() {
+                    return val.to_string();
+                }
+            }
+        }
+    }
+    BE_TXOP_BURST_DEFAULT.to_string()
+}
+
+/// Tighten BE TXOP burst (`tx_burst '2.0'`, OpenWrt alias for `tx_queue_data2_burst=2.0`)
+/// on `wifi-device` sections when user explicitly enables Gaming AQL mode, and restore
+/// cleanly on exit without clobbering `wifi_smart` booster (`he_bss_color_enabled '1'`)
+/// or explicit user custom values.
+pub fn rewrite_gaming_be_txop_in_wireless_uci(text: &str, gaming: bool) -> (String, bool) {
+    // Split into per-section blocks preserving comments and non-device sections verbatim.
+    let mut sections: Vec<(bool, Vec<String>)> = Vec::new();
+    let mut cur_is_dev = false;
+    let mut cur_lines: Vec<String> = Vec::new();
+
+    for raw in text.lines() {
+        let trimmed = raw.trim();
+        if let Some(rest) = trimmed.strip_prefix("config ") {
+            if !cur_lines.is_empty() {
+                sections.push((cur_is_dev, std::mem::take(&mut cur_lines)));
+            }
+            let stype = rest.split_ascii_whitespace().next().map(unquote_uci).unwrap_or("");
+            cur_is_dev = stype == "wifi-device";
+        }
+        cur_lines.push(raw.to_string());
+    }
+    if !cur_lines.is_empty() {
+        sections.push((cur_is_dev, cur_lines));
+    }
+
+    let mut changed = false;
+    let mut out = String::with_capacity(text.len() + 64);
+
+    for (is_dev, lines) in sections {
+        if !is_dev {
+            for ln in lines {
+                out.push_str(&ln);
+                out.push('\n');
+            }
+            continue;
+        }
+        let mut existing_burst: Option<String> = None;
+        let mut has_txq_burst = false;
+        let mut managed_by_lowlat = false;
+        let mut booster_active = false;
+        for ln in &lines {
+            let trimmed = ln.trim();
+            if let Some(rest) = trimmed.strip_prefix("option ") {
+                let mut toks = rest.splitn(2, char::is_whitespace);
+                let key = toks.next().map(unquote_uci).unwrap_or("");
+                let val = toks.next().map(unquote_uci).unwrap_or("");
+                match key {
+                    "tx_burst" => existing_burst = Some(val.to_string()),
+                    "tx_queue_data2_burst" => {
+                        has_txq_burst = true;
+                        if existing_burst.is_none() {
+                            existing_burst = Some(val.to_string());
+                        }
+                    }
+                    "ferro_lowlat_tx_burst" => managed_by_lowlat = val == "1",
+                    "he_bss_color_enabled" => booster_active = val == "1",
+                    _ => {}
+                }
+            }
+        }
+
+        if gaming {
+            let can_tighten = !has_txq_burst
+                && match existing_burst.as_deref() {
+                    None | Some("") | Some("6.0") | Some("6") => true,
+                    Some("2.0") | Some("2") => managed_by_lowlat,
+                    _ => false,
+                };
+            if can_tighten {
+                let mut wrote_burst = false;
+                let mut wrote_tag = false;
+                for ln in lines {
+                    let trimmed = ln.trim();
+                    if let Some(rest) = trimmed.strip_prefix("option ") {
+                        let key = rest.split_ascii_whitespace().next().map(unquote_uci).unwrap_or("");
+                        if key == "tx_burst" {
+                            if !wrote_burst {
+                                out.push_str(&format!("\toption tx_burst '{BE_TXOP_BURST_GAMING}'\n"));
+                                wrote_burst = true;
+                                if existing_burst.as_deref() != Some(BE_TXOP_BURST_GAMING) {
+                                    changed = true;
+                                }
+                            }
+                            continue;
+                        }
+                        if key == "ferro_lowlat_tx_burst" {
+                            if !wrote_tag {
+                                out.push_str("\toption ferro_lowlat_tx_burst '1'\n");
+                                wrote_tag = true;
+                            }
+                            continue;
+                        }
+                    }
+                    out.push_str(&ln);
+                    out.push('\n');
+                }
+                if !wrote_burst {
+                    out.push_str(&format!("\toption tx_burst '{BE_TXOP_BURST_GAMING}'\n"));
+                    changed = true;
+                }
+                if !wrote_tag {
+                    out.push_str("\toption ferro_lowlat_tx_burst '1'\n");
+                    changed = true;
+                }
+            } else {
+                for ln in lines {
+                    out.push_str(&ln);
+                    out.push('\n');
+                }
+            }
+        } else if managed_by_lowlat {
+            for ln in lines {
+                let trimmed = ln.trim();
+                if let Some(rest) = trimmed.strip_prefix("option ") {
+                    let key = rest.split_ascii_whitespace().next().map(unquote_uci).unwrap_or("");
+                    if key == "ferro_lowlat_tx_burst" {
+                        changed = true;
+                        continue;
+                    }
+                    if key == "tx_burst" && !booster_active {
+                        changed = true;
+                        continue;
+                    }
+                }
+                out.push_str(&ln);
+                out.push('\n');
+            }
+        } else {
+            for ln in lines {
+                out.push_str(&ln);
+                out.push('\n');
+            }
+        }
+    }
+
+    (out, changed)
+}
+
+fn sync_gaming_be_txop_burst(paths: &LowlatPaths, mode: AqlMode) -> String {
+    let Ok(existing) = fs::read_to_string(&paths.wireless_uci_path) else {
+        return match mode {
+            AqlMode::Gaming => BE_TXOP_BURST_GAMING.to_string(),
+            AqlMode::Auto | AqlMode::Throughput => BE_TXOP_BURST_DEFAULT.to_string(),
+        };
+    };
+    let gaming = mode == AqlMode::Gaming;
+    let (updated, changed) = rewrite_gaming_be_txop_in_wireless_uci(&existing, gaming);
+    if changed {
+        let _ = write_atomic_0644(&paths.wireless_uci_path, &updated);
+    }
+    read_be_txop_burst_from_wireless_uci(&updated)
+}
+
+/// Resolve deduplicated lowercase MAC addresses of enabled `sqm-npu` `mac_policy`
+/// VIP sections (supporting both `hostname` auto-VIP via DHCP leases and static `mac`).
+pub fn resolve_vip_macs(sqm_uci: &str, dhcp_leases: &str) -> Vec<String> {
     struct LeaseRec {
         expiry: u64,
         mac: String,
-        ip: String,
         host: String,
     }
     let mut leases: Vec<LeaseRec> = Vec::new();
@@ -830,27 +2052,18 @@ pub fn resolve_vip_ips(sqm_uci: &str, dhcp_leases: &str, arp_text: &str) -> Vec<
         let parts: Vec<&str> = line.split_ascii_whitespace().collect();
         if parts.len() >= 4 {
             let expiry = parts[0].parse::<u64>().unwrap_or(0);
-            leases.push(LeaseRec {
-                expiry,
-                mac: parts[1].to_ascii_lowercase(),
-                ip: parts[2].to_string(),
-                host: parts[3].to_string(),
-            });
-        }
-    }
-
-    let mut arp_mac_to_ip: Vec<(String, String)> = Vec::new();
-    for line in arp_text.lines().skip(1) {
-        let parts: Vec<&str> = line.split_ascii_whitespace().collect();
-        if parts.len() >= 4 {
-            let mac = parts[3].to_ascii_lowercase();
-            if mac != "00:00:00:00:00:00" {
-                arp_mac_to_ip.push((mac, parts[0].to_string()));
+            if let Some(mac) = normalize_mac_addr(parts[1]) {
+                leases.push(LeaseRec {
+                    expiry,
+                    mac,
+                    host: parts[3].to_string(),
+                });
             }
         }
     }
 
     let mut vip_macs: Vec<String> = Vec::new();
+    let mut seen: BTreeSet<String> = BTreeSet::new();
     let mut in_mp = false;
     let mut enabled = true;
     let mut is_vip = false;
@@ -863,6 +2076,7 @@ pub fn resolve_vip_ips(sqm_uci: &str, dhcp_leases: &str, arp_text: &str) -> Vec<
                      sec_mac: &str,
                      sec_host: &str,
                      leases: &[LeaseRec],
+                     seen: &mut BTreeSet<String>,
                      vip_macs: &mut Vec<String>| {
         if !in_mp || !enabled || !is_vip {
             return;
@@ -885,12 +2099,16 @@ pub fn resolve_vip_ips(sqm_uci: &str, dhcp_leases: &str, arp_text: &str) -> Vec<
                 }
             }
             if let Some(b) = best {
-                vip_macs.push(b.mac.clone());
+                if seen.insert(b.mac.clone()) {
+                    vip_macs.push(b.mac.clone());
+                }
                 return;
             }
         }
-        if !sec_mac.is_empty() {
-            vip_macs.push(sec_mac.to_ascii_lowercase());
+        if let Some(norm) = normalize_mac_addr(sec_mac) {
+            if seen.insert(norm.clone()) {
+                vip_macs.push(norm);
+            }
         }
     };
 
@@ -900,7 +2118,16 @@ pub fn resolve_vip_ips(sqm_uci: &str, dhcp_leases: &str, arp_text: &str) -> Vec<
             continue;
         }
         if let Some(rest) = line.strip_prefix("config ") {
-            flush_sec(in_mp, enabled, is_vip, &sec_mac, &sec_host, &leases, &mut vip_macs);
+            flush_sec(
+                in_mp,
+                enabled,
+                is_vip,
+                &sec_mac,
+                &sec_host,
+                &leases,
+                &mut seen,
+                &mut vip_macs,
+            );
             let stype = rest.split_ascii_whitespace().next().map(unquote_uci).unwrap_or("");
             in_mp = stype == "mac_policy";
             enabled = true;
@@ -927,14 +2154,52 @@ pub fn resolve_vip_ips(sqm_uci: &str, dhcp_leases: &str, arp_text: &str) -> Vec<
             }
         }
     }
-    flush_sec(in_mp, enabled, is_vip, &sec_mac, &sec_host, &leases, &mut vip_macs);
+    flush_sec(
+        in_mp,
+        enabled,
+        is_vip,
+        &sec_mac,
+        &sec_host,
+        &leases,
+        &mut seen,
+        &mut vip_macs,
+    );
+    vip_macs
+}
+
+/// Resolve IPv4 addresses of enabled `sqm-npu` `mac_policy` VIP sections from
+/// DHCP leases + ARP table (supporting both `hostname` auto-VIP and static `mac`).
+pub fn resolve_vip_ips(sqm_uci: &str, dhcp_leases: &str, arp_text: &str) -> Vec<String> {
+    let vip_macs = resolve_vip_macs(sqm_uci, dhcp_leases);
+    if vip_macs.is_empty() {
+        return Vec::new();
+    }
+
+    let mut lease_mac_to_ip: Vec<(String, String)> = Vec::new();
+    for line in dhcp_leases.lines() {
+        let parts: Vec<&str> = line.split_ascii_whitespace().collect();
+        if parts.len() >= 4 {
+            lease_mac_to_ip.push((parts[1].to_ascii_lowercase(), parts[2].to_string()));
+        }
+    }
+
+    let mut arp_mac_to_ip: Vec<(String, String)> = Vec::new();
+    for line in arp_text.lines().skip(1) {
+        let parts: Vec<&str> = line.split_ascii_whitespace().collect();
+        if parts.len() >= 4 {
+            let mac = parts[3].to_ascii_lowercase();
+            if mac != "00:00:00:00:00:00" {
+                arp_mac_to_ip.push((mac, parts[0].to_string()));
+            }
+        }
+    }
 
     let mut ips = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
     for mac in &vip_macs {
-        for l in &leases {
-            if l.mac == *mac && seen.insert(l.ip.clone()) {
-                ips.push(l.ip.clone());
+        for (lmac, lip) in &lease_mac_to_ip {
+            if lmac == mac && seen.insert(lip.clone()) {
+                ips.push(lip.clone());
             }
         }
         for (amac, aip) in &arp_mac_to_ip {
@@ -3116,10 +4381,23 @@ fn cmd_supervise(paths: &LowlatPaths) -> i32 {
     let mut post_fw4_repin_countdown = 0u32;
     let mut candidate_verify_tick = 0u32;
     let mut pin_tick = 0u32;
+    let mut ofdma_tick = 0u32;
+    let mut dense_ofdma = DenseOfdmaState::new(parse_auto_ofdma_dl_from_uci(&sqm_text));
+    if !dense_ofdma.auto_ofdma_dl {
+        let _ = apply_ofdma_dl_debugfs(&paths.aql_root, false);
+    }
     let mut fallback_aql_tick = AQL_SCAN_INTERVAL_SEC;
     let mut fallback_sqm_dirty = false;
     let mut wall_ms_accum = 0u64;
     let mut fsm_ms_accum = 0u64;
+
+    let mut prev_boosted_vow: BTreeSet<String> = BTreeSet::new();
+    let initial_leases = fs::read_to_string(&paths.dhcp_leases_path).unwrap_or_default();
+    let (mut vow_weights, mut epcs_stas) =
+        sync_vip_vow_weights_live(paths, &sqm_text, &initial_leases, &mut prev_boosted_vow);
+    let mut be_txop_burst = fs::read_to_string(&paths.wireless_uci_path)
+        .map(|s| read_be_txop_burst_from_wireless_uci(&s))
+        .unwrap_or_else(|_| BE_TXOP_BURST_DEFAULT.to_string());
 
     let mut status = LowlatStatus {
         ok: true,
@@ -3136,6 +4414,10 @@ fn cmd_supervise(paths: &LowlatPaths) -> i32 {
         irq_isolated: irq_ok,
         mlo_heals,
         updated_at: now_unix_sec(),
+        vow_weights: vow_weights.clone(),
+        epcs_stas: epcs_stas.clone(),
+        be_txop_burst: be_txop_burst.clone(),
+        ofdma_dl_active: dense_ofdma.active,
     };
     let inotify_watches_stopped = inotify.as_ref().is_some_and(|i| i.watches_stopped());
     // Close the startup TOCTOU window between `remove_file(stopped_path)` and
@@ -3166,6 +4448,9 @@ fn cmd_supervise(paths: &LowlatPaths) -> i32 {
         );
         if mode == AqlMode::Auto && ct_sock.is_some() && tracker.has_pending_candidates() {
             timeout_ms = timeout_ms.min(POLL_TIMEOUT_CANDIDATE_MS);
+        }
+        if dense_ofdma.auto_ofdma_dl {
+            timeout_ms = timeout_ms.min((OFDMA_SCAN_INTERVAL_SEC * 1000) as i32);
         }
 
         let mut pfds = [libc_ffi::pollfd::default(); 4];
@@ -3266,6 +4551,11 @@ fn cmd_supervise(paths: &LowlatPaths) -> i32 {
 
         if dt_sec > 0 {
             pin_tick = pin_tick.saturating_add(dt_sec);
+            if dense_ofdma.auto_ofdma_dl {
+                ofdma_tick = ofdma_tick.saturating_add(dt_sec);
+            } else {
+                ofdma_tick = 0;
+            }
             if tracker.has_pending_candidates() {
                 candidate_verify_tick = candidate_verify_tick.saturating_add(dt_sec);
             } else {
@@ -3348,6 +4638,10 @@ fn cmd_supervise(paths: &LowlatPaths) -> i32 {
                 }
 
                 let new_mode = parse_aql_mode_from_uci(&sqm_text);
+                if let Some(next_ofdma) = dense_ofdma.set_auto(parse_auto_ofdma_dl_from_uci(&sqm_text)) {
+                    let _ = apply_ofdma_dl_debugfs(&paths.aql_root, next_ofdma);
+                    state_dirty = true;
+                }
                 if new_mode != mode {
                     mode = new_mode;
                     fallback_aql_tick = AQL_SCAN_INTERVAL_SEC;
@@ -3376,7 +4670,7 @@ fn cmd_supervise(paths: &LowlatPaths) -> i32 {
             }
         }
 
-        // Step D: Recompute VIP IP set only when mac_policy exists AND leases/ARP/config changed.
+        // Step D: Recompute VIP IP set & per-STA HW VOW airtime weights when mac_policy/leases/config change.
         if has_mac_policy && vip_dirty {
             let ips = vip_cache.resolve(&sqm_text, &paths.dhcp_leases_path, &arp_path, 0, true);
             let next_vip_set = vip_ip_set(ips);
@@ -3386,8 +4680,26 @@ fn cmd_supervise(paths: &LowlatPaths) -> i32 {
                     ct_need_resync = true;
                 }
             }
+            let (next_vow, next_epcs) = sync_vip_vow_weights_live(
+                paths,
+                &sqm_text,
+                &vip_cache.leases.content,
+                &mut prev_boosted_vow,
+            );
+            if next_vow != vow_weights || next_epcs != epcs_stas {
+                vow_weights = next_vow;
+                epcs_stas = next_epcs;
+                state_dirty = true;
+            }
         } else if !has_mac_policy && !vip_set.is_empty() {
             vip_set.clear();
+            let (next_vow, next_epcs) =
+                sync_vip_vow_weights_live(paths, &sqm_text, "", &mut prev_boosted_vow);
+            if next_vow != vow_weights || next_epcs != epcs_stas {
+                vow_weights = next_vow;
+                epcs_stas = next_epcs;
+                state_dirty = true;
+            }
         }
 
         // Step E: Process Conntrack Netlink events (zero idle /proc/net/nf_conntrack reads!)
@@ -3474,7 +4786,15 @@ fn cmd_supervise(paths: &LowlatPaths) -> i32 {
             next_eff
         };
 
-        // Step F: Periodic CPU/IRQ isolation sweep + SIGHUP reapply.
+        // Step F: Periodic CPU/IRQ isolation sweep, dense-STA OFDMA hysteresis, & SIGHUP reapply.
+        if dense_ofdma.auto_ofdma_dl && ofdma_tick >= OFDMA_SCAN_INTERVAL_SEC {
+            ofdma_tick = 0;
+            let sta_cnt = probe_active_5g_he_eht_sta_count();
+            if let Some(next_ofdma) = dense_ofdma.step(sta_cnt) {
+                let _ = apply_ofdma_dl_debugfs(&paths.aql_root, next_ofdma);
+                state_dirty = true;
+            }
+        }
         if reloaded || pin_tick >= PIN_SWEEP_INTERVAL_SEC {
             if paths.stopped_path.exists() {
                 break;
@@ -3489,6 +4809,14 @@ fn cmd_supervise(paths: &LowlatPaths) -> i32 {
             if reloaded {
                 let (re_eff, _) = fsm.step(mode, status.active_game_flows, 0);
                 let _ = apply_aql_profile(&paths.aql_root, re_eff);
+                let leases_now = fs::read_to_string(&paths.dhcp_leases_path).unwrap_or_default();
+                let (next_vow, next_epcs) =
+                    sync_vip_vow_weights_live(paths, &sqm_text, &leases_now, &mut prev_boosted_vow);
+                vow_weights = next_vow;
+                epcs_stas = next_epcs;
+                be_txop_burst = fs::read_to_string(&paths.wireless_uci_path)
+                    .map(|s| read_be_txop_burst_from_wireless_uci(&s))
+                    .unwrap_or_else(|_| BE_TXOP_BURST_DEFAULT.to_string());
                 state_dirty = true;
             }
         }
@@ -3498,12 +4826,20 @@ fn cmd_supervise(paths: &LowlatPaths) -> i32 {
             || status.aql_effective != eff
             || status.cpu_isolated != cpu_ok
             || status.irq_isolated != irq_ok
+            || status.vow_weights != vow_weights
+            || status.epcs_stas != epcs_stas
+            || status.be_txop_burst != be_txop_burst
+            || status.ofdma_dl_active != dense_ofdma.active
         {
             status.aql_mode = mode;
             status.aql_effective = eff;
             status.cpu_isolated = cpu_ok;
             status.irq_isolated = irq_ok;
             status.mlo_heals = mlo_heals;
+            status.vow_weights = vow_weights.clone();
+            status.epcs_stas = epcs_stas.clone();
+            status.be_txop_burst = be_txop_burst.clone();
+            status.ofdma_dl_active = dense_ofdma.active;
             status.updated_at = now_unix_sec();
             let _ = write_atomic_0644(
                 &paths.state_path,
@@ -3514,53 +4850,39 @@ fn cmd_supervise(paths: &LowlatPaths) -> i32 {
 
     // Clean shutdown: restore defaults and mark stopped.
     let _ = fs::write(&paths.stopped_path, "");
+    if dense_ofdma.active {
+        let _ = apply_ofdma_dl_debugfs(&paths.aql_root, false);
+    }
+    restore_boosted_vow_weights(&mut prev_boosted_vow);
     restore_defaults(paths, &ops);
     let _ = fs::remove_file(&paths.pid_path);
     status.running = false;
     status.aql_effective = AqlProfile::Throughput;
     status.cpu_isolated = false;
     status.irq_isolated = false;
+    status.vow_weights.clear();
+    status.ofdma_dl_active = false;
     status.updated_at = now_unix_sec();
     let _ = write_atomic_0644(&paths.state_path, &format!("{}\n", render_status_json(&status)));
     0
 }
 
-/// Zero-fork, thread-safe status snapshot reader for arbitrary `LowlatPaths`
-/// (reads `/var/run/zte-lowlat.json` + verifies supervisor PID liveness via `kill(pid, 0)`).
-pub fn status_json_for(paths: &LowlatPaths) -> String {
-    if let Ok(raw) = fs::read_to_string(&paths.state_path) {
-        let trimmed = raw.trim();
-        if trimmed.starts_with('{') && trimmed.ends_with('}') {
-            // If supervisor PID died unexpectedly while JSON still claims running:true, fix it.
-            if trimmed.contains("\"running\":true") && !supervisor_is_alive(paths) {
-                let sqm_text = fs::read_to_string(&paths.sqm_uci_path).unwrap_or_default();
-                let mode = parse_aql_mode_from_uci(&sqm_text);
-                let st = LowlatStatus {
-                    ok: true,
-                    error: String::new(),
-                    running: false,
-                    aql_mode: mode,
-                    aql_effective: match mode {
-                        AqlMode::Gaming => AqlProfile::Gaming,
-                        AqlMode::Auto | AqlMode::Throughput => AqlProfile::Throughput,
-                    },
-                    active_game_flows: 0,
-                    cpu_isolated: false,
-                    irq_isolated: false,
-                    mlo_heals: 0,
-                    updated_at: now_unix_sec(),
-                };
-                return render_status_json(&st);
-            }
-            return trimmed.to_string();
-        }
-    }
+fn synthesize_status(paths: &LowlatPaths, running: bool) -> LowlatStatus {
     let sqm_text = fs::read_to_string(&paths.sqm_uci_path).unwrap_or_default();
     let mode = parse_aql_mode_from_uci(&sqm_text);
-    let st = LowlatStatus {
+    let leases_text = fs::read_to_string(&paths.dhcp_leases_path).unwrap_or_default();
+    let air = load_air_vip_state(paths);
+    let vow_weights = compute_effective_vow_weights(&sqm_text, &leases_text, &air.vow_overrides)
+        .into_iter()
+        .collect();
+    let epcs_stas = air.epcs_stas.into_iter().collect();
+    let be_txop_burst = fs::read_to_string(&paths.wireless_uci_path)
+        .map(|s| read_be_txop_burst_from_wireless_uci(&s))
+        .unwrap_or_else(|_| BE_TXOP_BURST_DEFAULT.to_string());
+    LowlatStatus {
         ok: true,
         error: String::new(),
-        running: supervisor_is_alive(paths),
+        running,
         aql_mode: mode,
         aql_effective: match mode {
             AqlMode::Gaming => AqlProfile::Gaming,
@@ -3571,8 +4893,27 @@ pub fn status_json_for(paths: &LowlatPaths) -> String {
         irq_isolated: false,
         mlo_heals: 0,
         updated_at: now_unix_sec(),
-    };
-    render_status_json(&st)
+        vow_weights,
+        epcs_stas,
+        be_txop_burst,
+        ofdma_dl_active: read_ofdma_dl_debugfs(&paths.aql_root),
+    }
+}
+
+/// Zero-fork, thread-safe status snapshot reader for arbitrary `LowlatPaths`
+/// (reads `/var/run/zte-lowlat.json` + verifies supervisor PID liveness via `kill(pid, 0)`).
+pub fn status_json_for(paths: &LowlatPaths) -> String {
+    if let Ok(raw) = fs::read_to_string(&paths.state_path) {
+        let trimmed = raw.trim();
+        if trimmed.starts_with('{') && trimmed.ends_with('}') {
+            // If supervisor PID died unexpectedly while JSON still claims running:true, fix it.
+            if trimmed.contains("\"running\":true") && !supervisor_is_alive(paths) {
+                return render_status_json(&synthesize_status(paths, false));
+            }
+            return trimmed.to_string();
+        }
+    }
+    render_status_json(&synthesize_status(paths, supervisor_is_alive(paths)))
 }
 
 /// Zero-fork in-process status JSON API exported for `ferro-apid` and internal callers.
@@ -3627,6 +4968,12 @@ fn cmd_set_aql(paths: &LowlatPaths, mode_str: &str) -> i32 {
         }
     };
     let _ = apply_aql_profile(&paths.aql_root, effective);
+    let be_txop_burst = sync_gaming_be_txop_burst(paths, mode);
+    let air = load_air_vip_state(paths);
+    let vow_weights = compute_effective_vow_weights(&sqm_text, &leases_text, &air.vow_overrides)
+        .into_iter()
+        .collect();
+    let epcs_stas = air.epcs_stas.into_iter().collect();
 
     let running = signal_supervisor(paths, SIGHUP);
     let st = LowlatStatus {
@@ -3640,11 +4987,291 @@ fn cmd_set_aql(paths: &LowlatPaths, mode_str: &str) -> i32 {
         irq_isolated: false,
         mlo_heals: 0,
         updated_at: now_unix_sec(),
+        vow_weights,
+        epcs_stas,
+        be_txop_burst,
+        ofdma_dl_active: read_ofdma_dl_debugfs(&paths.aql_root),
     };
     let rendered = render_status_json(&st);
     let _ = write_atomic_0644(&paths.state_path, &format!("{rendered}\n"));
     println!("{rendered}");
     0
+}
+
+fn is_valid_ifname(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 15
+        && !name.starts_with('-')
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
+fn cmd_set_vow_weight(
+    paths: &LowlatPaths,
+    mac_str: &str,
+    weight_str: &str,
+    iface_opt: Option<&str>,
+) -> i32 {
+    let Some(mac) = normalize_mac_addr(mac_str) else {
+        let mut w = JsonWriter::with_capacity(192);
+        w.begin_obj();
+        w.kv_bool("ok", false);
+        w.kv_str("error", &format!("无效的终端 MAC 地址: {mac_str}"));
+        w.end_obj();
+        println!("{}", w.into_string());
+        return 1;
+    };
+    let weight = match parse_vow_airtime_weight(weight_str) {
+        Ok(val) => val,
+        Err(err) => {
+            let mut w = JsonWriter::with_capacity(192);
+            w.begin_obj();
+            w.kv_bool("ok", false);
+            w.kv_str("error", &err);
+            w.end_obj();
+            println!("{}", w.into_string());
+            return 1;
+        }
+    };
+
+    let ifaces: Vec<String> = match iface_opt.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(ifn) => {
+            if !is_valid_ifname(ifn) {
+                let mut w = JsonWriter::with_capacity(192);
+                w.begin_obj();
+                w.kv_bool("ok", false);
+                w.kv_str("error", &format!("无效的无线接口名: {ifn}"));
+                w.end_obj();
+                println!("{}", w.into_string());
+                return 1;
+            }
+            vec![ifn.to_string()]
+        }
+        None => discover_wifi_ap_ifaces(&lowlat_net_root()),
+    };
+    let applied_iface = apply_sta_vow_weight_with(&ifaces, &mac, weight, run_iw_cmd);
+
+    let mut air = load_air_vip_state(paths);
+    if weight == VOW_AIRTIME_WEIGHT_DEFAULT {
+        air.vow_overrides.remove(&mac);
+    } else {
+        air.vow_overrides.insert(mac.clone(), weight);
+    }
+    save_air_vip_state(paths, &air);
+
+    let running = signal_supervisor(paths, SIGHUP);
+    if !running {
+        let st = synthesize_status(paths, false);
+        let _ = write_atomic_0644(&paths.state_path, &format!("{}\n", render_status_json(&st)));
+    }
+
+    let mut w = JsonWriter::with_capacity(256);
+    w.begin_obj();
+    w.kv_bool("ok", true);
+    w.kv_str("error", "");
+    w.kv_str("mac", &mac);
+    w.kv_u64("weight", weight as u64);
+    w.kv_bool("applied", applied_iface.is_some());
+    match applied_iface.as_deref() {
+        Some(ifn) => w.kv_str("iface", ifn),
+        None => w.kv_null("iface"),
+    }
+    w.kv_u64("vow_vip_weight", VOW_AIRTIME_WEIGHT_VIP as u64);
+    w.kv_u64("vow_default_weight", VOW_AIRTIME_WEIGHT_DEFAULT as u64);
+    w.end_obj();
+    println!("{}", w.into_string());
+    0
+}
+
+fn cmd_epcs(
+    paths: &LowlatPaths,
+    action_str: &str,
+    mac_str: &str,
+    iface_opt: Option<&str>,
+) -> i32 {
+    let Some(action) = EpcsAction::parse(action_str) else {
+        let mut w = JsonWriter::with_capacity(192);
+        w.begin_obj();
+        w.kv_bool("ok", false);
+        w.kv_str(
+            "error",
+            &format!("不支持的 EPCS 动作: {action_str}（可选 enable / disable）"),
+        );
+        w.end_obj();
+        println!("{}", w.into_string());
+        return 1;
+    };
+    let Some(mac) = normalize_mac_addr(mac_str) else {
+        let mut w = JsonWriter::with_capacity(192);
+        w.begin_obj();
+        w.kv_bool("ok", false);
+        w.kv_str("error", &format!("无效的终端 MAC 地址: {mac_str}"));
+        w.end_obj();
+        println!("{}", w.into_string());
+        return 1;
+    };
+
+    let ifaces: Vec<String> = match iface_opt.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(ifn) => {
+            if !is_valid_ifname(ifn) {
+                let mut w = JsonWriter::with_capacity(192);
+                w.begin_obj();
+                w.kv_bool("ok", false);
+                w.kv_str("error", &format!("无效的无线接口名: {ifn}"));
+                w.end_obj();
+                println!("{}", w.into_string());
+                return 1;
+            }
+            vec![ifn.to_string()]
+        }
+        None => discover_wifi_ap_ifaces(&lowlat_net_root()),
+    };
+    let applied_iface = apply_epcs_with(action, &ifaces, &mac, run_ubus_cmd);
+
+    let mut air = load_air_vip_state(paths);
+    match action {
+        EpcsAction::Enable => {
+            if applied_iface.is_some() {
+                air.epcs_stas.insert(mac.clone());
+            }
+        }
+        EpcsAction::Disable => {
+            air.epcs_stas.remove(&mac);
+        }
+    }
+    save_air_vip_state(paths, &air);
+
+    let running = signal_supervisor(paths, SIGHUP);
+    if !running {
+        let st = synthesize_status(paths, false);
+        let _ = write_atomic_0644(&paths.state_path, &format!("{}\n", render_status_json(&st)));
+    }
+
+    let mut w = JsonWriter::with_capacity(256);
+    w.begin_obj();
+    w.kv_bool("ok", true);
+    w.kv_str("error", "");
+    w.kv_str("action", action.as_str());
+    w.kv_str("method", action.ubus_method());
+    w.kv_str("mac", &mac);
+    w.kv_bool("applied", applied_iface.is_some());
+    match applied_iface.as_deref() {
+        Some(ifn) => w.kv_str("iface", ifn),
+        None => w.kv_null("iface"),
+    }
+    w.end_obj();
+    println!("{}", w.into_string());
+    0
+}
+
+fn cmd_csa(iface: &str, freq_str: &str, bw_opt: Option<&str>) -> i32 {
+    let iface = iface.trim();
+    if !is_valid_hostapd_csa_target(iface) {
+        let mut w = JsonWriter::with_capacity(192);
+        w.begin_obj();
+        w.kv_bool("ok", false);
+        w.kv_str("error", &format!("无效的无线接口名: {iface}"));
+        w.kv_bool("applied", false);
+        w.end_obj();
+        println!("{}", w.into_string());
+        return 1;
+    }
+    let freq = match freq_str.trim().parse::<u32>() {
+        Ok(f) => f,
+        Err(_) => {
+            let mut w = JsonWriter::with_capacity(192);
+            w.begin_obj();
+            w.kv_bool("ok", false);
+            w.kv_str("error", &format!("无效的 CSA 频率（MHz）: {freq_str}"));
+            w.kv_bool("applied", false);
+            w.end_obj();
+            println!("{}", w.into_string());
+            return 1;
+        }
+    };
+    let bandwidth = match bw_opt.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw) => match raw.parse::<u32>() {
+            Ok(bw) => bw,
+            Err(_) => {
+                let mut w = JsonWriter::with_capacity(192);
+                w.begin_obj();
+                w.kv_bool("ok", false);
+                w.kv_str("error", &format!("无效的 CSA 频宽（MHz）: {raw}"));
+                w.kv_bool("applied", false);
+                w.end_obj();
+                println!("{}", w.into_string());
+                return 1;
+            }
+        },
+        None => if freq == 5825 { 20 } else { 80 },
+    };
+
+    let (center_freq1, sec_channel_offset, dfs) = match validate_csa_cn_5g_params(freq, bandwidth) {
+        Ok(v) => v,
+        Err(err) => {
+            let mut w = JsonWriter::with_capacity(224);
+            w.begin_obj();
+            w.kv_bool("ok", false);
+            w.kv_str("error", &err);
+            w.kv_bool("applied", false);
+            w.end_obj();
+            println!("{}", w.into_string());
+            return 1;
+        }
+    };
+    let ubus_object = match resolve_csa_ubus_object_with(iface, run_ubus_capture_cmd) {
+        Ok(obj) => obj,
+        Err(err) => {
+            let mut w = JsonWriter::with_capacity(224);
+            w.begin_obj();
+            w.kv_bool("ok", false);
+            w.kv_str("error", &err);
+            w.kv_bool("applied", false);
+            w.end_obj();
+            println!("{}", w.into_string());
+            return 1;
+        }
+    };
+    let args = match build_csa_ubus_args_for_object(
+        &ubus_object,
+        freq,
+        bandwidth,
+        center_freq1,
+        sec_channel_offset,
+    ) {
+        Ok(a) => a,
+        Err(err) => {
+            let mut w = JsonWriter::with_capacity(224);
+            w.begin_obj();
+            w.kv_bool("ok", false);
+            w.kv_str("error", &err);
+            w.kv_bool("applied", false);
+            w.end_obj();
+            println!("{}", w.into_string());
+            return 1;
+        }
+    };
+    let applied = run_ubus_cmd(&args);
+
+    let mut w = JsonWriter::with_capacity(352);
+    w.begin_obj();
+    w.kv_bool("ok", applied);
+    w.kv_str("error", if applied { "" } else { "执行 ubus switch_chan 失败" });
+    w.kv_str("iface", iface);
+    w.kv_str("ubus_object", &ubus_object);
+    w.kv_u64("freq", u64::from(freq));
+    w.kv_u64("bandwidth", u64::from(bandwidth));
+    w.kv_u64("center_freq1", u64::from(center_freq1));
+    w.kv_i64("sec_channel_offset", i64::from(sec_channel_offset));
+    w.kv_u64("bcn_count", u64::from(CSA_DEFAULT_BCN_COUNT));
+    w.kv_bool("block_tx", false);
+    w.kv_bool("dfs", dfs);
+    w.kv_bool("background_radar", false);
+    w.kv_bool("applied", applied);
+    w.end_obj();
+    println!("{}", w.into_string());
+    if applied { 0 } else { 1 }
 }
 
 fn cmd_apply_once(paths: &LowlatPaths) -> i32 {
@@ -3653,6 +5280,7 @@ fn cmd_apply_once(paths: &LowlatPaths) -> i32 {
     }
     let ops = LinuxProcessControl;
     let sqm_text = fs::read_to_string(&paths.sqm_uci_path).unwrap_or_default();
+    let leases_text = fs::read_to_string(&paths.dhcp_leases_path).unwrap_or_default();
     let mode = parse_aql_mode_from_uci(&sqm_text);
     let (cpu_ok, irq_ok) = apply_isolation(paths, &ops);
     let eff = match mode {
@@ -3660,6 +5288,12 @@ fn cmd_apply_once(paths: &LowlatPaths) -> i32 {
         AqlMode::Auto | AqlMode::Throughput => AqlProfile::Throughput,
     };
     let _ = apply_aql_profile(&paths.aql_root, eff);
+    let mut dummy_prev = BTreeSet::new();
+    let (vow_weights, epcs_stas) =
+        sync_vip_vow_weights_live(paths, &sqm_text, &leases_text, &mut dummy_prev);
+    let be_txop_burst = fs::read_to_string(&paths.wireless_uci_path)
+        .map(|s| read_be_txop_burst_from_wireless_uci(&s))
+        .unwrap_or_else(|_| BE_TXOP_BURST_DEFAULT.to_string());
     let st = LowlatStatus {
         ok: true,
         error: String::new(),
@@ -3671,6 +5305,10 @@ fn cmd_apply_once(paths: &LowlatPaths) -> i32 {
         irq_isolated: irq_ok,
         mlo_heals: 0,
         updated_at: now_unix_sec(),
+        vow_weights,
+        epcs_stas,
+        be_txop_burst,
+        ofdma_dl_active: read_ofdma_dl_debugfs(&paths.aql_root),
     };
     let _ = write_atomic_0644(&paths.state_path, &format!("{}\n", render_status_json(&st)));
     0
@@ -3691,8 +5329,19 @@ fn cmd_restore(paths: &LowlatPaths) -> i32 {
     let _ = signal_supervisor(paths, SIGTERM);
     let ops = LinuxProcessControl;
     restore_defaults(paths, &ops);
+    let _ = apply_ofdma_dl_debugfs(&paths.aql_root, false);
     let sqm_text = fs::read_to_string(&paths.sqm_uci_path).unwrap_or_default();
+    let leases_text = fs::read_to_string(&paths.dhcp_leases_path).unwrap_or_default();
+    let air = load_air_vip_state(paths);
+    let mut to_restore: BTreeSet<String> =
+        compute_effective_vow_weights(&sqm_text, &leases_text, &air.vow_overrides)
+            .into_keys()
+            .collect();
+    restore_boosted_vow_weights(&mut to_restore);
     let mode = parse_aql_mode_from_uci(&sqm_text);
+    let be_txop_burst = fs::read_to_string(&paths.wireless_uci_path)
+        .map(|s| read_be_txop_burst_from_wireless_uci(&s))
+        .unwrap_or_else(|_| BE_TXOP_BURST_DEFAULT.to_string());
     let st = LowlatStatus {
         ok: true,
         error: String::new(),
@@ -3704,6 +5353,10 @@ fn cmd_restore(paths: &LowlatPaths) -> i32 {
         irq_isolated: false,
         mlo_heals: 0,
         updated_at: now_unix_sec(),
+        vow_weights: Vec::new(),
+        epcs_stas: air.epcs_stas.into_iter().collect(),
+        be_txop_burst,
+        ofdma_dl_active: false,
     };
     let _ = write_atomic_0644(&paths.state_path, &format!("{}\n", render_status_json(&st)));
     0
@@ -3967,8 +5620,26 @@ pub fn main_zte_lowlat(args: &[String]) -> i32 {
             let mode = args.get(2).map(|s| s.as_str()).unwrap_or("");
             cmd_set_aql(&paths, mode)
         }
+        "set-vow-weight" => {
+            let mac = args.get(2).map(|s| s.as_str()).unwrap_or("");
+            let weight = args.get(3).map(|s| s.as_str()).unwrap_or("");
+            let iface = args.get(4).map(|s| s.as_str());
+            cmd_set_vow_weight(&paths, mac, weight, iface)
+        }
+        "epcs" => {
+            let action = args.get(2).map(|s| s.as_str()).unwrap_or("");
+            let mac = args.get(3).map(|s| s.as_str()).unwrap_or("");
+            let iface = args.get(4).map(|s| s.as_str());
+            cmd_epcs(&paths, action, mac, iface)
+        }
+        "csa" => {
+            let iface = args.get(2).map(|s| s.as_str()).unwrap_or("");
+            let freq = args.get(3).map(|s| s.as_str()).unwrap_or("");
+            let bw = args.get(4).map(|s| s.as_str());
+            cmd_csa(iface, freq, bw)
+        }
         "-h" | "--help" => {
-            println!("Usage: zte-lowlat <daemon|status|apply-once|reload|notify-wifi-add|stop|set-aql <auto|gaming|throughput>>");
+            println!("Usage: zte-lowlat <daemon|status|apply-once|reload|notify-wifi-add|stop|set-aql <auto|gaming|throughput>|set-vow-weight <mac> <weight> [iface]|epcs <enable|disable> <mac> [iface]|csa <iface> <freq> [bandwidth]>");
             0
         }
         other => {
@@ -5591,4 +7262,497 @@ ipv4     2 udp      17 175 src=192.168.10.50 dst=101.32.10.20 sport=53010 dport=
         );
     }
 
+    #[test]
+    fn vow_airtime_weight_validation_clamping_and_iw_args() {
+        assert_eq!(VOW_AIRTIME_WEIGHT_VIP, 1024);
+        assert_eq!(VOW_AIRTIME_WEIGHT_DEFAULT, 256);
+        assert_eq!(clamp_vow_airtime_weight(0), 1);
+        assert_eq!(clamp_vow_airtime_weight(1), 1);
+        assert_eq!(clamp_vow_airtime_weight(1024), 1024);
+        assert_eq!(clamp_vow_airtime_weight(65_535), 65_535);
+        assert_eq!(clamp_vow_airtime_weight(99_999), 65_535);
+
+        assert_eq!(parse_vow_airtime_weight("vip").unwrap(), 1024);
+        assert_eq!(parse_vow_airtime_weight("normal").unwrap(), 256);
+        assert_eq!(parse_vow_airtime_weight("0").unwrap(), 1);
+        assert_eq!(parse_vow_airtime_weight("70000").unwrap(), 65_535);
+        assert_eq!(parse_vow_airtime_weight("512").unwrap(), 512);
+        assert!(parse_vow_airtime_weight("").is_err());
+        assert!(parse_vow_airtime_weight("-10").is_err());
+        assert!(parse_vow_airtime_weight("fast").is_err());
+
+        assert_eq!(
+            normalize_mac_addr("AA:BB:CC:DD:EE:01").as_deref(),
+            Some("aa:bb:cc:dd:ee:01")
+        );
+        assert_eq!(normalize_mac_addr("00:00:00:00:00:00"), None);
+        assert_eq!(normalize_mac_addr("ff:ff:ff:ff:ff:ff"), None);
+        assert_eq!(normalize_mac_addr("not-a-mac"), None);
+
+        assert_eq!(
+            build_iw_vow_weight_args("zte-mld0", "aa:bb:cc:dd:ee:01", 1024),
+            vec![
+                "dev",
+                "zte-mld0",
+                "station",
+                "set",
+                "aa:bb:cc:dd:ee:01",
+                "airtime_weight",
+                "1024"
+            ]
+        );
+        assert_eq!(
+            build_iw_vow_weight_args("phy0.1-ap0", "aa:bb:cc:dd:ee:01", 0),
+            vec![
+                "dev",
+                "phy0.1-ap0",
+                "station",
+                "set",
+                "aa:bb:cc:dd:ee:01",
+                "airtime_weight",
+                "1"
+            ]
+        );
+    }
+
+    #[test]
+    fn vow_multi_iface_fallback_and_vip_mac_auto_apply() {
+        let tmp = env::temp_dir().join(format!("zte_lowlat_vow_if_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        for d in ["br-lan", "eth0", "phy0.0-ap0", "phy0.1-ap0", "phy0.1-ap0.sta1", "zte-mld0"] {
+            fs::create_dir_all(tmp.join(d)).unwrap();
+        }
+        let ifaces = discover_wifi_ap_ifaces(&tmp);
+        assert_eq!(ifaces, vec!["zte-mld0", "phy0.0-ap0", "phy0.1-ap0"]);
+
+        // Graceful fallback when STA is associated only on phy0.1-ap0 (misses zte-mld0 & phy0.0-ap0).
+        let mut calls = Vec::new();
+        let applied = apply_sta_vow_weight_with(&ifaces, "AA:BB:CC:DD:EE:02", 1024, |args| {
+            calls.push(args.to_vec());
+            args[1] == "phy0.1-ap0"
+        });
+        assert_eq!(applied.as_deref(), Some("phy0.1-ap0"));
+        assert_eq!(calls.len(), 3);
+        assert_eq!(calls[2], vec!["dev", "phy0.1-ap0", "station", "set", "aa:bb:cc:dd:ee:02", "airtime_weight", "1024"]);
+
+        // Unassociated STA returns None gracefully without panicking.
+        assert_eq!(
+            apply_sta_vow_weight_with(&ifaces, "aa:bb:cc:dd:ee:99", 1024, |_| false),
+            None
+        );
+
+        // Auto-VIP resolution from sqm-npu + dhcp.leases + removal reset back to 256.
+        let sqm = "\
+config mac_policy 'gaming_pc'
+\toption enabled '1'
+\toption mode 'vip'
+\toption hostname 'GamingPC'
+
+config mac_policy 'ps5'
+\toption enabled '1'
+\toption mode 'priority'
+\toption mac '11:22:33:44:55:66'
+
+config mac_policy 'disabled_vip'
+\toption enabled '0'
+\toption mode 'vip'
+\toption mac 'aa:aa:aa:aa:aa:aa'
+";
+        let leases = "1799999999 02:11:22:33:44:55 192.168.100.50 GamingPC *\n";
+        let overrides = BTreeMap::from([("11:22:33:44:55:66".to_string(), 2048u16)]);
+        let desired = compute_effective_vow_weights(sqm, leases, &overrides);
+        assert_eq!(desired.get("02:11:22:33:44:55"), Some(&1024));
+        assert_eq!(desired.get("11:22:33:44:55:66"), Some(&2048));
+        assert_eq!(desired.get("aa:aa:aa:aa:aa:aa"), None);
+
+        let mut prev_boosted = BTreeSet::new();
+        let mut applied_log = Vec::new();
+        let synced = sync_vow_weights_with(&ifaces, &desired, &mut prev_boosted, |args| {
+            if args[1] == "zte-mld0" {
+                applied_log.push((args[4].clone(), args[6].clone()));
+                true
+            } else {
+                false
+            }
+        });
+        assert_eq!(synced.len(), 2);
+        assert!(prev_boosted.contains("02:11:22:33:44:55"));
+        assert!(prev_boosted.contains("11:22:33:44:55:66"));
+
+        // Removing 02:11:22:33:44:55 resets it cleanly to default weight 256.
+        let mut next_desired = desired.clone();
+        next_desired.remove("02:11:22:33:44:55");
+        applied_log.clear();
+        let _ = sync_vow_weights_with(&ifaces, &next_desired, &mut prev_boosted, |args| {
+            if args[1] == "zte-mld0" {
+                applied_log.push((args[4].clone(), args[6].clone()));
+                true
+            } else {
+                false
+            }
+        });
+        assert!(applied_log.contains(&("02:11:22:33:44:55".into(), "256".into())));
+        assert!(!prev_boosted.contains("02:11:22:33:44:55"));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn epcs_action_and_ubus_command_formatting() {
+        assert_eq!(EpcsAction::parse("enable"), Some(EpcsAction::Enable));
+        assert_eq!(EpcsAction::parse("on"), Some(EpcsAction::Enable));
+        assert_eq!(EpcsAction::parse("disable"), Some(EpcsAction::Disable));
+        assert_eq!(EpcsAction::parse("teardown"), Some(EpcsAction::Disable));
+        assert_eq!(EpcsAction::parse("invalid"), None);
+
+        assert_eq!(
+            build_epcs_ubus_args(EpcsAction::Enable, "zte-mld0", "32:5a:17:4a:a1:6a"),
+            vec![
+                "call",
+                "hostapd.zte-mld0",
+                "epcs_request",
+                r#"{"addr":"32:5a:17:4a:a1:6a"}"#
+            ]
+        );
+        assert_eq!(
+            build_epcs_ubus_args(EpcsAction::Disable, "zte-mld0", "32:5a:17:4a:a1:6a"),
+            vec![
+                "call",
+                "hostapd.zte-mld0",
+                "epcs_teardown",
+                r#"{"addr":"32:5a:17:4a:a1:6a"}"#
+            ]
+        );
+
+        let ifaces = vec!["zte-mld0".to_string(), "phy0.1-ap0".to_string()];
+        let mut seen = Vec::new();
+        let ok_if = apply_epcs_with(EpcsAction::Enable, &ifaces, "32:5A:17:4A:A1:6A", |args| {
+            seen.push(args.to_vec());
+            args[1] == "hostapd.zte-mld0"
+        });
+        assert_eq!(ok_if.as_deref(), Some("zte-mld0"));
+        assert_eq!(seen.len(), 1);
+    }
+
+    #[test]
+    fn gaming_be_txop_wireless_uci_tighten_and_restore_respects_booster() {
+        let base = "\
+config wifi-device 'radio0'
+\toption type 'mac80211'
+\toption band '2g'
+
+config wifi-device 'radio1'
+\toption type 'mac80211'
+\toption band '5g'
+\toption htmode 'EHT160'
+";
+        let (gaming_uci, ch1) = rewrite_gaming_be_txop_in_wireless_uci(base, true);
+        assert!(ch1);
+        assert_eq!(read_be_txop_burst_from_wireless_uci(&gaming_uci), "2.0");
+        assert!(gaming_uci.contains("\toption tx_burst '2.0'"));
+        assert!(gaming_uci.contains("\toption ferro_lowlat_tx_burst '1'"));
+
+        // Leaving gaming mode cleanly removes lowlat-managed tx_burst & tag -> restores 6.0 default.
+        let (restored, ch2) = rewrite_gaming_be_txop_in_wireless_uci(&gaming_uci, false);
+        assert!(ch2);
+        assert_eq!(read_be_txop_burst_from_wireless_uci(&restored), "6.0");
+        assert!(!restored.contains("tx_burst"));
+        assert!(!restored.contains("ferro_lowlat_tx_burst"));
+
+        // When wifi_smart booster (`he_bss_color_enabled '1'`) is active, leaving gaming preserves `tx_burst '2.0'`!
+        let booster_uci = "\
+config wifi-device 'radio1'
+\toption type 'mac80211'
+\toption he_bss_color_enabled '1'
+\toption tx_burst '2.0'
+\toption ferro_lowlat_tx_burst '1'
+";
+        let (kept, ch3) = rewrite_gaming_be_txop_in_wireless_uci(booster_uci, false);
+        assert!(ch3);
+        assert_eq!(read_be_txop_burst_from_wireless_uci(&kept), "2.0");
+        assert!(!kept.contains("ferro_lowlat_tx_burst"));
+
+        // Explicit user custom `tx_queue_data2_burst '3.5'` is never clobbered.
+        let custom_uci = "\
+config wifi-device 'radio1'
+\toption type 'mac80211'
+\toption tx_queue_data2_burst '3.5'
+";
+        let (untouched, ch4) = rewrite_gaming_be_txop_in_wireless_uci(custom_uci, true);
+        assert!(!ch4);
+        assert_eq!(read_be_txop_burst_from_wireless_uci(&untouched), "3.5");
+    }
+
+    #[test]
+    fn status_json_includes_vow_epcs_and_txop_backwards_compat() {
+        let st = LowlatStatus {
+            ok: true,
+            error: String::new(),
+            running: true,
+            aql_mode: AqlMode::Gaming,
+            aql_effective: AqlProfile::Gaming,
+            active_game_flows: 2,
+            cpu_isolated: true,
+            irq_isolated: true,
+            mlo_heals: 0,
+            updated_at: 1_700_000_000,
+            vow_weights: vec![("32:5a:17:4a:a1:6a".into(), 1024)],
+            epcs_stas: vec!["32:5a:17:4a:a1:6a".into()],
+            be_txop_burst: "2.0".into(),
+            ofdma_dl_active: false,
+        };
+        let rendered = render_status_json(&st);
+        // Backwards-compatible existing fields
+        for key in [
+            "\"ok\":true",
+            "\"error\":\"\"",
+            "\"running\":true",
+            "\"aql_mode\":\"gaming\"",
+            "\"aql_effective\":\"gaming\"",
+            "\"active_game_flows\":2",
+            "\"hysteresis_enter_sec\":2",
+            "\"hysteresis_exit_sec\":20",
+            "\"cpu_isolated\":true",
+            "\"irq_isolated\":true",
+            "\"mlo_heals\":0",
+            "\"updated_at\":1700000000",
+        ] {
+            assert!(rendered.contains(key), "missing legacy field {key} in {rendered}");
+        }
+        // Strictly additive Wave-1 Air VIP / VOW / EPCS / BE TXOP & Wave-4 W2B fields
+        for key in [
+            "\"vow_vip_weight\":1024",
+            "\"vow_default_weight\":256",
+            "\"vow_weights\":{\"32:5a:17:4a:a1:6a\":1024}",
+            "\"epcs_stas\":[\"32:5a:17:4a:a1:6a\"]",
+            "\"be_txop_burst\":\"2.0\"",
+            "\"ofdma_dl_active\":false",
+        ] {
+            assert!(rendered.contains(key), "missing additive field {key} in {rendered}");
+        }
+    }
+
+    #[test]
+    fn dense_ofdma_hysteresis_respects_opt_in_and_prevents_flapping() {
+        // Strictly disabled when auto_ofdma_dl == false (even at 10 STAs).
+        let mut off = DenseOfdmaState::new(false);
+        assert_eq!(off.step(8), None);
+        assert_eq!(off.step(8), None);
+        assert!(!off.active);
+
+        // Enabled opt-in: 1-3 STAs never activate; single spike of 4 resets on dip to 3;
+        // 2 consecutive samples >= 4 activates; 3 STAs stays active (deadband); <= 2 exits.
+        let mut st = DenseOfdmaState::new(true);
+        assert_eq!(st.step(1), None);
+        assert_eq!(st.step(3), None);
+        assert!(!st.active);
+        assert_eq!(st.step(4), None); // sample 1 of 2
+        assert!(!st.active);
+        assert_eq!(st.step(3), None); // dip resets counter
+        assert_eq!(st.enter_samples, 0);
+        assert_eq!(st.step(4), None); // sample 1 of 2
+        assert_eq!(st.step(5), Some(true)); // sample 2 -> ENTER!
+        assert!(st.active);
+        assert_eq!(st.step(5), None); // deduped while steady
+        assert_eq!(st.step(3), None); // deadband at 3 STAs keeps active
+        assert!(st.active);
+        assert_eq!(st.step(2), Some(false)); // <= 2 STAs -> EXIT!
+        assert!(!st.active);
+        assert_eq!(st.step(1), None);
+
+        // Turning auto_ofdma_dl off while active forces immediate reversion to 0.
+        assert_eq!(st.step(4), None);
+        assert_eq!(st.step(4), Some(true));
+        assert!(st.active);
+        assert_eq!(st.set_auto(false), Some(false));
+        assert!(!st.active);
+        assert_eq!(st.set_auto(false), None);
+    }
+
+    #[test]
+    fn dense_ofdma_debugfs_uci_and_station_dump_parsing() {
+        let dir = PathBuf::from(format!("/tmp/lowlat_ofdma_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let p = dir.join("phy0/mt76/ofdma_dl_enable");
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        fs::write(&p, "0\n").unwrap();
+
+        assert!(!read_ofdma_dl_debugfs(&dir));
+        assert_eq!(apply_ofdma_dl_debugfs(&dir, false), 0); // dedup unchanged 0
+        assert_eq!(apply_ofdma_dl_debugfs(&dir, true), 1);
+        assert!(read_ofdma_dl_debugfs(&dir));
+        assert_eq!(apply_ofdma_dl_debugfs(&dir, true), 0); // dedup unchanged 1
+        assert_eq!(apply_ofdma_dl_debugfs(&dir, false), 1);
+        assert!(!read_ofdma_dl_debugfs(&dir));
+        let _ = fs::remove_dir_all(&dir);
+
+        assert!(!parse_auto_ofdma_dl_from_uci("config wan 'wan'\n\toption aql_mode 'auto'\n"));
+        assert!(parse_auto_ofdma_dl_from_uci("config wan 'wan'\n\toption auto_ofdma_dl '1'\n"));
+        assert!(!parse_auto_ofdma_dl_from_uci("config wan 'wan'\n\toption auto_ofdma_dl '0'\n"));
+
+        // Single-band 5 GHz AP (`phy0-ap1`, `phy0.1-ap0`) info detection + dump parsing
+        let info_5g_single = "\
+Interface phy0-ap1
+\ttype AP
+\tchannel 36 (5180 MHz), width: 160 MHz, center1: 5250 MHz
+";
+        assert_eq!(parse_iw_info_5g_links(info_5g_single), Iw5gIfaceInfo::SingleBand5g);
+        let info_2g_single = "\
+Interface phy0-ap0
+\ttype AP
+\tchannel 6 (2437 MHz), width: 20 MHz, center1: 2437 MHz
+";
+        assert_eq!(parse_iw_info_5g_links(info_2g_single), Iw5gIfaceInfo::Not5g);
+        let info_mld = "\
+Interface zte-mld0
+\ttype AP
+\tMLD with links:
+\t - link ID  0 link addr 02:00:00:00:00:01
+\t   channel 1 (2412 MHz), width: 20 MHz, center1: 2412 MHz
+\t - link ID  1 link addr 02:00:00:00:00:02
+\t   channel 44 (5220 MHz), width: 160 MHz, center1: 5250 MHz
+";
+        assert_eq!(
+            parse_iw_info_5g_links(info_mld),
+            Iw5gIfaceInfo::MldLinks5g(vec![1])
+        );
+
+        let dump_single = "\
+Station 11:22:33:44:55:01 (on phy0-ap1)
+\tinactive time:\t120 ms
+\ttx bitrate:\t2401.9 MBit/s 160MHz EHT-MCS 11 EHT-NSS 2
+\tauthorized:\tyes
+Station 11:22:33:44:55:02 (on phy0-ap1)
+\tinactive time:\t400 ms
+\ttx bitrate:\t1201.0 MBit/s 80MHz HE-MCS 11 HE-NSS 2
+\tauthorized:\tyes
+Station 11:22:33:44:55:03 (on phy0-ap1)
+\tinactive time:\t45000 ms
+\ttx bitrate:\t1201.0 MBit/s 80MHz HE-MCS 11 HE-NSS 2
+\tauthorized:\tyes
+Station 11:22:33:44:55:04 (on phy0-ap1)
+\tinactive time:\t80 ms
+\ttx bitrate:\t866.7 MBit/s VHT-MCS 9 80MHz VHT-NSS 2
+\tauthorized:\tyes
+";
+        assert_eq!(count_active_5g_he_eht_stas_from_dump(dump_single, None), 2);
+
+        // Authentic `iw 6.17` multi-link dump on `zte-mld0` (Link 0 = 2.4 GHz, Link 1 = 5 GHz):
+        // - STA 1: idle Link 0 (45000 ms, 2.4G HE) + active Link 1 (110 ms, 5G EHT) -> COUNTED!
+        // - STA 2: active Link 0 ONLY (2.4G HE IoT client, no Link 1) -> NOT counted!
+        // - STA 3: active Link 1 (5G HE) omitting per-link inactive time (falls back to sta inactive 250 ms) -> COUNTED!
+        // - STA 4: inactive Link 1 (38000 ms) despite active Link 0 (50 ms) -> NOT counted!
+        let dump_mld = "\
+Station aa:bb:cc:dd:ee:01 (on zte-mld0)
+\tinactive time:\t110 ms
+\tauthorized:\tyes
+\tLink 0:
+\t\tinactive time:\t45000 ms
+\t\ttx bitrate:\t143.4 MBit/s HE-MCS 7
+\tLink 1:
+\t\tinactive time:\t110 ms
+\t\ttx bitrate:\t2401.9 MBit/s 160MHz EHT-MCS 11 EHT-NSS 2
+Station aa:bb:cc:dd:ee:02 (on zte-mld0)
+\tinactive time:\t80 ms
+\tauthorized:\tyes
+\tLink 0:
+\t\tinactive time:\t80 ms
+\t\ttx bitrate:\t286.8 MBit/s HE-MCS 11
+Station aa:bb:cc:dd:ee:03 (on zte-mld0)
+\tinactive time:\t250 ms
+\tauthorized:\tyes
+\tLink 1:
+\t\ttx bitrate:\t1201.0 MBit/s 80MHz HE-MCS 11 EHT-NSS 2
+Station aa:bb:cc:dd:ee:04 (on zte-mld0)
+\tinactive time:\t50 ms
+\tauthorized:\tyes
+\tLink 0:
+\t\tinactive time:\t50 ms
+\t\ttx bitrate:\t143.4 MBit/s HE-MCS 7
+\tLink 1:
+\t\tinactive time:\t38000 ms
+\t\ttx bitrate:\t2401.9 MBit/s 160MHz EHT-MCS 11 EHT-NSS 2
+";
+        assert_eq!(count_active_5g_he_eht_stas_from_dump(dump_mld, Some(&[1])), 2);
+    }
+
+    #[test]
+    fn csa_validation_and_ubus_args_enforce_cn_regdomain_and_ifname_safety() {
+        let (cf1, sec, dfs) = validate_csa_cn_5g_params(5745, 80).expect("ch 149 80MHz");
+        assert_eq!((cf1, sec, dfs), (5775, 1, false));
+        let (cf1_160, sec_160, dfs_160) = validate_csa_cn_5g_params(5180, 160).expect("ch 36 160MHz");
+        assert_eq!((cf1_160, sec_160, dfs_160), (5250, 1, true));
+        let (cf1_40, sec_40, dfs_40) = validate_csa_cn_5g_params(5200, 40).expect("ch 40 40MHz");
+        assert_eq!((cf1_40, sec_40, dfs_40), (5190, -1, false));
+
+        // Reject UNII-2C (5500), 2.4G (2412), 160 MHz on ch 149 (5745), 80 MHz on ch 165 (5825), bad bw.
+        assert!(validate_csa_cn_5g_params(5500, 80).is_err());
+        assert!(validate_csa_cn_5g_params(2412, 20).is_err());
+        assert!(validate_csa_cn_5g_params(5745, 160).is_err());
+        assert!(validate_csa_cn_5g_params(5825, 80).is_err());
+        assert!(validate_csa_cn_5g_params(5180, 320).is_err());
+
+        // Hostapd CSA target validation: bare netdev (<=15) OR <netdev>.link<0..15> (<=23)
+        assert!(is_valid_hostapd_csa_target("phy0.1-ap0"));
+        assert!(is_valid_hostapd_csa_target("zte-mld0"));
+        assert!(is_valid_hostapd_csa_target("zte-mld0.link1"));
+        assert!(is_valid_hostapd_csa_target("zte-mld0.link15"));
+        assert!(!is_valid_hostapd_csa_target("zte-mld0.link16"));
+        assert!(!is_valid_hostapd_csa_target("zte-mld0.link01"));
+        assert!(!is_valid_hostapd_csa_target("abcdefghijklmnop.link1")); // base > 15
+
+        // Bare MLD target resolves via ubus list + get_status to 5 GHz link1 (never link0 2.4G!)
+        let resolved_mld = resolve_csa_ubus_object_with("zte-mld0", |args| {
+            match args.first().map(String::as_str) {
+                Some("list") => Some("hostapd.zte-mld0.link0\nhostapd.zte-mld0.link1\n".into()),
+                Some("call") if args.get(1).map(String::as_str) == Some("hostapd.zte-mld0.link0") => {
+                    Some(r#"{"freq":2437,"channel":6}"#.into())
+                }
+                Some("call") if args.get(1).map(String::as_str) == Some("hostapd.zte-mld0.link1") => {
+                    Some(r#"{"freq":5180,"channel":36}"#.into())
+                }
+                _ => None,
+            }
+        })
+        .expect("resolve MLD 5G link");
+        assert_eq!(resolved_mld, "hostapd.zte-mld0.link1");
+
+        // Bare MLD fallback when ubus list is unavailable still picks .link1 (never link0!)
+        let resolved_mld_fb = resolve_csa_ubus_object_with("zte-mld0", |_| None).expect("fallback");
+        assert_eq!(resolved_mld_fb, "hostapd.zte-mld0.link1");
+
+        // Explicit .link1 bypasses list probing
+        let resolved_explicit = resolve_csa_ubus_object_with("zte-mld0.link1", |_| {
+            panic!("explicit link target should not probe ubus list");
+        })
+        .expect("explicit link");
+        assert_eq!(resolved_explicit, "hostapd.zte-mld0.link1");
+
+        let args = build_csa_ubus_args("phy0.1-ap0", 5745, 80, 5775, 1).expect("valid args");
+        assert_eq!(
+            args,
+            vec![
+                "call",
+                "hostapd.phy0.1-ap0",
+                "switch_chan",
+                r#"{"freq":5745,"bandwidth":80,"center_freq1":5775,"sec_channel_offset":1,"bcn_count":5,"block_tx":false}"#,
+            ]
+        );
+        // Reject shell injection / malformed interface names
+        for bad in [
+            "",
+            "-rf",
+            "phy0;id",
+            "phy0$(id)",
+            "phy0/ap0",
+            "phy0 ap0",
+            "abcdefghijklmnop",
+            "zte-mld0.link1;id",
+        ] {
+            assert!(
+                build_csa_ubus_args(bad, 5745, 80, 5775, 1).is_err(),
+                "must reject bad iface '{bad}'"
+            );
+        }
+    }
 }

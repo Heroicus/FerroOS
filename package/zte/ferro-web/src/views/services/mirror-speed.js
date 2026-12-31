@@ -3,10 +3,10 @@
 // Zero external dependencies; zero hardcoded external URLs; strict input & replay-mode guards.
 
 import {
-  fmtBytes, fmtTimestamp, h, clearEl,
+  fmtBytes, fmtTimestamp, h, patchChildren,
   renderField as fi, renderSelect as so, renderSwitchRow as sw,
-  renderAlert as al, renderBadge as bg, renderCard as cd,
-  renderDataTable as dt, renderStatTile as tile, renderTabs as tabs,
+  renderModalActions as mf, renderAlert as al, renderBadge as bg,
+  renderCard as cd, renderDataTable as dt, renderStatTile as tile, renderTabs as tabs,
 } from '../../lib/ui-kit.js';
 
 const API_MIRROR = '/api/services/port-mirror';
@@ -118,6 +118,7 @@ export async function createMirrorSpeedPanels(c, rel) {
   let mirrorData = mRes.status === 'fulfilled' && mRes.value ? mRes.value : null;
   let speedData = sRes.status === 'fulfilled' && sRes.value ? sRes.value : null;
 
+  let disposed = false;
   let mirrorBusy = false;
   let speedBusy = false;
   let hasResult = false;
@@ -147,29 +148,31 @@ export async function createMirrorSpeedPanels(c, rel) {
   async function refreshMirror() {
     try {
       const next = await c.api.get(API_MIRROR);
+      if (disposed) return;
       if (next) mirrorData = next;
     } catch (_) {}
-    paintMirror();
+    if (!disposed) paintMirror();
   }
 
   async function refreshSpeed() {
     try {
       const next = await c.api.get(API_SPEED);
+      if (disposed) return;
       if (next) speedData = next;
     } catch (_) {}
-    paintSpeed();
+    if (!disposed) paintSpeed();
   }
 
   // ==========================================================================
   // Card 1: 端口镜像抓包
   // ==========================================================================
   function paintMirror() {
-    clearEl(mirrorSlot);
+    if (disposed) return;
     if (!mirrorData) {
-      mirrorSlot.appendChild(cd(
+      patchChildren(mirrorSlot, [cd(
         head('端口镜像抓包', bg('muted', '不可用')),
         al('info', '暂未读取到端口镜像接口信息', '当前运行环境不支持或后端未响应端口镜像服务。')
-      ));
+      )]);
       return;
     }
 
@@ -253,7 +256,7 @@ export async function createMirrorSpeedPanels(c, rel) {
           toast(c, `开启镜像失败：${errText(e)}`, 'danger');
         } finally {
           mirrorBusy = false;
-          paintMirror();
+          if (!disposed) paintMirror();
         }
       },
     }, mirrorBusy ? '应用中…' : active ? '更新镜像规则' : '开启端口镜像');
@@ -278,7 +281,7 @@ export async function createMirrorSpeedPanels(c, rel) {
           toast(c, `停止镜像失败：${errText(e)}`, 'danger');
         } finally {
           mirrorBusy = false;
-          paintMirror();
+          if (!disposed) paintMirror();
         }
       },
     }, '停止镜像') : null;
@@ -289,7 +292,7 @@ export async function createMirrorSpeedPanels(c, rel) {
         ? bg('ok', `镜像中 · ${cur.source_dev} → ${cur.dest_dev}`)
         : bg('muted', '未启用');
 
-    mirrorSlot.appendChild(cd(
+    patchChildren(mirrorSlot, [cd(
       head('端口镜像抓包', statusBadge, rw(stopBtn, startBtn), !tcOk ? 'warn' : active ? 'ok' : ''),
       st(
         al('warn', '临时运行时抓包镜像（重启自动清除）', '镜像规则通过硬件/内核实时抓包镜像生效，不写入持久化配置、不影响现有流控队列；路由器重启后自动失效。抓包主机请接入目标 LAN 口并使用 Wireshark 监听。'),
@@ -304,7 +307,7 @@ export async function createMirrorSpeedPanels(c, rel) {
         ),
         fi('镜像方向', dirSel)
       )
-    ));
+    )]);
   }
 
   // ==========================================================================
@@ -324,12 +327,12 @@ export async function createMirrorSpeedPanels(c, rel) {
   };
 
   function paintSpeed() {
-    clearEl(speedSlot);
+    if (disposed) return;
     if (!speedData) {
-      speedSlot.appendChild(cd(
+      patchChildren(speedSlot, [cd(
         head('局域网与宽带测速 (iPerf3)', bg('muted', '不可用')),
         al('info', '暂未读取到内置测速服务状态', '后端未响应内置测速服务请求，请稍后重试。')
-      ));
+      )]);
       return;
     }
 
@@ -356,13 +359,16 @@ export async function createMirrorSpeedPanels(c, rel) {
         ['custom', '自定义 HTTP / HTTPS URL'],
       ];
       const presetSel = so(presetOpts, formState.preset, { disabled: rep || speedBusy, 'aria-label': '测速节点预设' });
+      const resolvePresetUrl = (id) => (id === 'custom' ? formState.customUrl : (presets.find((p) => p.id === id)?.url || ''));
       const urlIn = h('input', {
         class: 'input mono',
-        value: formState.preset === 'custom' ? formState.customUrl : (presets.find((p) => p.id === formState.preset)?.url || ''),
+        type: 'url',
+        value: resolvePresetUrl(formState.preset),
         placeholder: 'http:// 或 https:// 测速直链',
         disabled: rep || speedBusy || formState.preset !== 'custom',
         'aria-label': '自定义测速 URL',
       });
+      urlIn.value = resolvePresetUrl(formState.preset);
       const durIn = h('input', {
         class: 'input mono',
         type: 'number',
@@ -383,10 +389,13 @@ export async function createMirrorSpeedPanels(c, rel) {
       syncStreams();
       const lanChk = h('input', { type: 'checkbox', class: 'apple-switch', role: 'switch', checked: formState.allowLan, disabled: rep || speedBusy, 'aria-label': '允许局域网测速节点' });
 
+      // Update URL & stream inputs in-place on preset change (no full card DOM rebuild / focus loss)
       presetSel.addEventListener('change', () => {
         formState.preset = presetSel.value;
+        urlIn.value = resolvePresetUrl(formState.preset);
+        urlIn.disabled = rep || speedBusy || formState.preset !== 'custom';
         speedDirty = true;
-        paintSpeed();
+        syncStreams();
       });
       urlIn.addEventListener('input', () => { formState.customUrl = urlIn.value; speedDirty = true; syncStreams(); });
       durIn.addEventListener('input', () => { formState.httpDuration = durIn.value; speedDirty = true; });
@@ -423,7 +432,7 @@ export async function createMirrorSpeedPanels(c, rel) {
             toast(c, `测速失败：${errText(e)}`, 'danger');
           } finally {
             speedBusy = false;
-            paintSpeed();
+            if (!disposed) paintSpeed();
           }
         },
       }, speedBusy ? '测速中…' : '开始宽带测速');
@@ -514,7 +523,7 @@ export async function createMirrorSpeedPanels(c, rel) {
             toast(c, `iperf3 测速失败：${errText(e)}`, 'danger');
           } finally {
             speedBusy = false;
-            paintSpeed();
+            if (!disposed) paintSpeed();
           }
         },
       }, speedBusy ? '压测中…' : '开始 iperf3 测速');
@@ -552,22 +561,53 @@ export async function createMirrorSpeedPanels(c, rel) {
       );
     }
 
+    const doClearHistory = async () => {
+      if (!guardWrite() || speedBusy) return;
+      speedBusy = true;
+      paintSpeed();
+      try {
+        await c.api.post(API_SPEED, { action: 'clear_history' }, MIRROR_TO);
+        lastSpeedRes = null;
+        hasResult = false;
+        toast(c, '已清空测速历史记录', 'ok');
+        await refreshSpeed();
+      } catch (e) {
+        toast(c, errText(e), 'danger');
+      } finally {
+        speedBusy = false;
+        if (!disposed) paintSpeed();
+      }
+    };
+
     const clearBtn = history.length ? h('button', {
       type: 'button',
       class: 'btn btn-ghost btn-sm',
       disabled: rep || speedBusy,
       'data-mutates-hw': 'true',
-      onClick: async () => {
+      onClick: () => {
         if (!guardWrite() || speedBusy) return;
-        try {
-          await c.api.post(API_SPEED, { action: 'clear_history' }, MIRROR_TO);
-          lastSpeedRes = null;
-          hasResult = false;
-          toast(c, '已清空测速历史记录', 'ok');
-          await refreshSpeed();
-        } catch (e) {
-          toast(c, errText(e), 'danger');
+        if (typeof c.store?.openModal === 'function') {
+          const okB = h('button', {
+            type: 'button',
+            class: 'btn btn-danger',
+            onClick: async () => {
+              okB.disabled = true;
+              try {
+                c.store.closeModal?.();
+                await doClearHistory();
+              } finally {
+                if (okB.isConnected !== false) okB.disabled = false;
+              }
+            },
+          }, '确认清空');
+          c.store.openModal(
+            '清空测速历史',
+            al('warn', '操作确认', `确定清空全部 ${history.length} 条测速历史记录吗？此操作不可恢复。`),
+            mf(c, okB)
+          );
+          return;
         }
+        doClearHistory();
       },
     }, '清空历史') : null;
 
@@ -584,10 +624,10 @@ export async function createMirrorSpeedPanels(c, rel) {
       ? bg('info', '测速进行中…')
       : bg('ok', iperfAvail ? 'HTTP + iperf3 就绪' : 'HTTP 测速就绪');
 
-    speedSlot.appendChild(cd(
+    patchChildren(speedSlot, [cd(
       head('局域网与宽带测速 (iPerf3)', statusBadge, clearBtn, speedBusy ? 'info' : 'ok'),
-      st(modeTabs, formBody, kpiGrid, el('div', 'table-scroll-x', histTable))
-    ));
+      st(modeTabs, formBody, kpiGrid, histTable)
+    )]);
   }
 
   paintMirror();
@@ -602,13 +642,15 @@ export async function createMirrorSpeedPanels(c, rel) {
     || speedMode !== 'http'
     || formState.preset === 'custom'
   );
+  const _cleanup = () => { disposed = true; };
   void rel;
-  return { speedEl: speedSlot, mirrorEl: mirrorSlot, _sseBusy };
+  return { speedEl: speedSlot, mirrorEl: mirrorSlot, _sseBusy, _cleanup };
 }
 
 export async function createMirrorSpeedSection(c, rel) {
-  const { speedEl, mirrorEl, _sseBusy } = await createMirrorSpeedPanels(c, rel);
+  const { speedEl, mirrorEl, _sseBusy, _cleanup } = await createMirrorSpeedPanels(c, rel);
   const wrap = el('div', 'dual-panel-grid grid-2', speedEl, mirrorEl);
   wrap._sseBusy = _sseBusy;
+  wrap._cleanup = _cleanup;
   return wrap;
 }

@@ -3,7 +3,7 @@
 
 import {
   h,
-  clearEl,
+  patchChildren,
   renderBadge,
   renderButton,
   renderCard,
@@ -224,7 +224,7 @@ export async function renderIfaceLimitsPanel(ctx, readOnly = false) {
       });
       upIn.value = String(cur.up_mbps);
 
-      return h('div', { class: 'metric-cell stack', style: { gap: '8px', padding: '10px 12px' } },
+      return h('div', { class: 'metric-cell stack', 'data-key': it.ifname, style: { gap: '8px', padding: '10px 12px' } },
         h('div', { class: 'spread' },
           h('div', { class: 'row', style: { gap: '6px', flexWrap: 'wrap' } },
             h('strong', { class: 't-body' }, it.label),
@@ -237,7 +237,7 @@ export async function renderIfaceLimitsPanel(ctx, readOnly = false) {
           h('label', { class: 'row', style: { gap: '8px', flex: 'none' } },
             h('span', { class: 't-caption t-muted' }, '限速'),
             enChk)),
-        h('div', { class: 'grid-2' },
+        h('div', { class: 'kv-pair-2' },
           h('div', { class: 'field' }, h('label', null, '下行限速 (Mbps)'), dnIn),
           h('div', { class: 'field' }, h('label', null, '上行限速 (Mbps)'), upIn)));
     }));
@@ -246,21 +246,23 @@ export async function renderIfaceLimitsPanel(ctx, readOnly = false) {
   }
 
   function paint() {
-    clearEl(errBox);
-    if (loadErr) {
-      errBox.appendChild(renderAlert('warn', '读取接口限速状态失败', loadErr));
-    }
-    clearEl(grid);
-    grid.appendChild(renderSectionCard('按 SSID 限速', state.ssids, '当前未检测到可限速的无线热点接口'));
-    grid.appendChild(renderSectionCard('按物理网口限速', state.lanPorts, '当前未检测到可限速的物理 LAN 网口'));
-    clearEl(footBar);
-    footBar.appendChild(h('span', { class: 'hint' }, `范围 0–${state.maxMbps} Mbps（0 表示不限速），保存后同时应用于无线热点与物理网口并持久化`));
-    footBar.appendChild(renderButton(
-      busy ? '应用中…' : '保存限速规则',
-      'btn-primary',
-      saveAll,
-      { disabled: readOnly || busy || !state.items.length }
-    ));
+    patchChildren(errBox, loadErr ? [renderAlert('warn', '读取接口限速状态失败', loadErr)] : []);
+    const ssidCard = renderSectionCard('按 SSID 限速', state.ssids, '当前未检测到可限速的无线热点接口');
+    ssidCard.setAttribute('data-key', 'iface-ssids');
+    const lanCard = renderSectionCard('按物理网口限速', state.lanPorts, '当前未检测到可限速的物理 LAN 网口');
+    lanCard.setAttribute('data-key', 'iface-lan');
+    patchChildren(grid, [ssidCard, lanCard]);
+    footBar.style.flexWrap = 'wrap';
+    footBar.style.gap = '10px';
+    patchChildren(footBar, [
+      h('span', { class: 'hint' }, `范围 0–${state.maxMbps} Mbps（0 表示不限速），保存后同时应用于无线热点与物理网口并持久化`),
+      renderButton(
+        busy ? '应用中…' : '保存限速规则',
+        'btn-primary',
+        saveAll,
+        { disabled: readOnly || busy || !state.items.length }
+      ),
+    ]);
   }
 
   paint();

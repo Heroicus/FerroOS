@@ -8,7 +8,7 @@ import {
   SEC_API, isReplay, muted, stk, fgrid, rowBox, spread, warn, intRange,
   subBtn, headB, mkField, mkHead, mIn, nIn, mkSwitch, renderLoadError,
   createRevMount, postAct,
-} from './gateway.js';
+} from './common.js';
 
 export const LAN_GUARD_API = `${SEC_API}lan-guard`;
 export const MAX_RATE_PPS = 10000;
@@ -153,12 +153,12 @@ export function validateGuardForm(form) {
   };
 }
 
-export function renderLanGuardCards(ctx, rawData, opts = {}) {
+function buildLanGuardPair(ctx, rawData, opts = {}) {
   const rp = isReplay(ctx);
   const reload = opts.reload || null;
   const track = opts.track || ((fn) => fn());
-  const markDirty = opts.onDirty || (() => {});
-  const section = opts.section || 'both';
+  const markGuardDirty = opts.onGuardDirty || opts.onDirty || (() => {});
+  const markAlgDirty = opts.onAlgDirty || opts.onDirty || (() => {});
   const data = normalizeLanGuardData(rawData);
 
   // =========================================================================
@@ -168,7 +168,7 @@ export function renderLanGuardCards(ctx, rawData, opts = {}) {
     'DHCP 防私接路由',
     '拦截局域网非信任端口发出的非法 DHCP 响应，本机正常地址分发不受影响',
     data.dhcp_snooping_enabled,
-    () => markDirty(true),
+    () => markGuardDirty(true),
     rp
   );
   const portsIn = mIn(
@@ -180,7 +180,7 @@ export function renderLanGuardCards(ctx, rawData, opts = {}) {
     'ARP 洪泛防护',
     '限制局域网异常高频 ARP 报文冲击，保护路由与终端邻居表稳定',
     data.arp_guard_enabled,
-    () => markDirty(true),
+    () => markGuardDirty(true),
     rp
   );
   const arpRateIn = nIn(data.arp_rate_pps, 0, MAX_RATE_PPS, '0 (不限速)', rp);
@@ -193,7 +193,7 @@ export function renderLanGuardCards(ctx, rawData, opts = {}) {
     '静态 ARP 自动绑定',
     staticArpDesc,
     data.static_arp_from_dhcp,
-    () => markDirty(true),
+    () => markGuardDirty(true),
     rp
   );
 
@@ -220,7 +220,7 @@ export function renderLanGuardCards(ctx, rawData, opts = {}) {
           if (idx >= 0) list.splice(idx, 1);
           else list.push(port);
           portsIn.value = list.join(', ');
-          markDirty(true);
+          markGuardDirty(true);
           syncPills();
         },
       }, port);
@@ -247,8 +247,8 @@ export function renderLanGuardCards(ctx, rawData, opts = {}) {
   const guardForm = h('form', {
     class: 'stack',
     'data-ferro-form': 'lan-guard',
-    onInput: () => markDirty(true),
-    onChange: () => markDirty(true),
+    onInput: () => markGuardDirty(true),
+    onChange: () => markGuardDirty(true),
     onSubmit: async (ev) => {
       ev.preventDefault();
       if (rp) return;
@@ -268,7 +268,7 @@ export function renderLanGuardCards(ctx, rawData, opts = {}) {
       await track(async () => {
         const res = await postAct(ctx, LAN_GUARD_API, v.payload, '局域网安全防护配置已保存并生效', null, guardSaveB);
         if (res) {
-          markDirty(false);
+          markGuardDirty(false);
           if (reload) await reload();
         }
       });
@@ -322,7 +322,7 @@ export function renderLanGuardCards(ctx, rawData, opts = {}) {
     const descText = cap?.state && cap.state !== 'unknown' && !isUnsupported
       ? `${item.desc} · ${badge.text}`
       : item.desc;
-    const sw = mkSwitch(titleNode, descText, checked, () => markDirty(true), rp || isUnsupported);
+    const sw = mkSwitch(titleNode, descText, checked, () => markAlgDirty(true), rp || isUnsupported);
     sw.chk.setAttribute('aria-label', item.title);
     sw.chk.setAttribute('data-alg-key', item.key);
     sw.row.setAttribute('data-alg-row', item.key);
@@ -351,7 +351,7 @@ export function renderLanGuardCards(ctx, rawData, opts = {}) {
   const algForm = h('form', {
     class: 'stack',
     'data-ferro-form': 'nat-alg',
-    onChange: () => markDirty(true),
+    onChange: () => markAlgDirty(true),
     onSubmit: async (ev) => {
       ev.preventDefault();
       if (rp) return;
@@ -360,7 +360,7 @@ export function renderLanGuardCards(ctx, rawData, opts = {}) {
       await track(async () => {
         const res = await postAct(ctx, LAN_GUARD_API, { alg }, 'NAT ALG 协议透传配置已保存', null, algSaveB);
         if (res) {
-          markDirty(false);
+          markAlgDirty(false);
           if (reload) await reload();
         }
       });
@@ -375,51 +375,58 @@ export function renderLanGuardCards(ctx, rawData, opts = {}) {
     algForm
   );
 
+  return { card1, card2 };
+}
+
+export function renderLanGuardCards(ctx, rawData, opts = {}) {
+  const section = opts.section || 'both';
+  const { card1, card2 } = buildLanGuardPair(ctx, rawData, opts);
   if (section === 'guard') return card1;
   if (section === 'alg') return card2;
   return stk(card1, card2);
 }
 
 export function createLanGuardSection(ctx, track = (fn) => fn(), opts = {}) {
-  let dirty = false;
+  let guardDirty = false;
+  let algDirty = false;
   let section = opts?.section || 'both';
-  let cachedData = null;
-  let cachedErr = null;
-  let reloadFn = null;
+  let mountedPair = null;
 
-  const paintNode = () => {
-    if (cachedErr) return renderLoadError('局域网防护与协议透传加载失败', cachedErr, reloadFn);
-    if (!cachedData) return h('div', { class: 'empty-box' }, '正在读取局域网防护与协议透传状态…');
-    return renderLanGuardCards(ctx, cachedData, {
-      reload: reloadFn,
-      track,
-      section,
-      onDirty: (d) => { dirty = Boolean(d); },
-    });
+  const applySectionVisibility = () => {
+    if (!mountedPair) return;
+    const showGuard = section === 'both' || section === 'guard';
+    const showAlg = section === 'both' || section === 'alg';
+    mountedPair.card1.hidden = !showGuard;
+    mountedPair.card1.style.display = showGuard ? '' : 'none';
+    mountedPair.card2.hidden = !showAlg;
+    mountedPair.card2.style.display = showAlg ? '' : 'none';
   };
 
   const { host, refresh } = createRevMount(async (reload) => {
-    reloadFn = reload;
+    mountedPair = null;
     try {
-      cachedData = await ctx.api.get(LAN_GUARD_API);
-      cachedErr = null;
-      dirty = false;
-      return paintNode();
+      const data = await ctx.api.get(LAN_GUARD_API);
+      guardDirty = false;
+      algDirty = false;
+      mountedPair = buildLanGuardPair(ctx, data, {
+        reload,
+        track,
+        onGuardDirty: (d) => { guardDirty = Boolean(d); },
+        onAlgDirty: (d) => { algDirty = Boolean(d); },
+      });
+      applySectionVisibility();
+      return stk(mountedPair.card1, mountedPair.card2);
     } catch (e) {
-      cachedErr = e;
-      dirty = false;
-      return paintNode();
+      guardDirty = false;
+      algDirty = false;
+      return renderLoadError('局域网防护与协议透传加载失败', e, reload);
     }
   });
 
   const setSection = (nextSection) => {
     section = nextSection || 'both';
-    if (cachedData || cachedErr) {
-      const node = paintNode();
-      while (host.firstChild) host.removeChild(host.firstChild);
-      if (node) host.appendChild(node);
-    }
+    applySectionVisibility();
   };
 
-  return { el: host, refresh, setSection, isDirty: () => dirty };
+  return { el: host, refresh, setSection, isDirty: () => guardDirty || algDirty };
 }

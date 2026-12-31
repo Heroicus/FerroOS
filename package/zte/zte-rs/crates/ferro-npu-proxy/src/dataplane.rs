@@ -8,10 +8,11 @@
 //! - OpenWrt `fw4` `wan` zone wiring (`list device 'npu0'`) so `007-fw4-tunnel-netdevs`
 //!   admits `npu0` into `flowtable ft` (`flags offload`) for 0%-CPU NPU ZCAM forwarding.
 
+use std::fmt;
 use std::fs;
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{compiler_fence, AtomicU64, Ordering};
 
 use ferro_common::atomic_io;
 use ferro_common::json::JsonValue;
@@ -19,7 +20,11 @@ use ferro_common::uci::UciPackage;
 use zwrt_fw::metadata::{META_MASK_PROXY_BYPASS, META_PROXY_DIRECT};
 
 use crate::clash::{RuleTarget, SplitBrainPlan};
-use crate::config::{is_valid_netdev_name, parse_cidr_v4, parse_cidr_v6, CarrierMode, NpuProxyConfig};
+use crate::config::{
+    is_valid_netdev_name, parse_cidr_v4, parse_cidr_v6, sec_udp_uses_ipv6_outer, CarrierMode,
+    NpuProxyConfig,
+};
+use crate::heartbeat::hmac_sha256;
 use crate::sys::{resolve_root, CmdRunner};
 
 pub const STATE_DIR: &str = "/etc/npu-proxy";
@@ -27,6 +32,8 @@ pub const ROUTES_STATE_FILE: &str = "/etc/npu-proxy/routes.state.json";
 pub const TUNNEL_STATE_FILE: &str = "/etc/npu-proxy/tunnel.state.json";
 pub const GEOIP_V4_SRC: &str = "/etc/ipsec-gw/geoip_cn.nft";
 pub const GEOIP_V6_SRC: &str = "/etc/ipsec-gw/geoip6_cn.nft";
+pub const SEC_UDP_CTL_PATH: &str = "/sys/kernel/debug/zx279133-sec-udp/ctl";
+pub const SEC_UDP_STATUS_PATH: &str = "/sys/kernel/debug/zx279133-sec-udp/status";
 
 const CMD_TIMEOUT_MS: u64 = 5_000;
 const FW_RELOAD_TIMEOUT_MS: u64 = 15_000;
@@ -237,25 +244,369 @@ fn cleanup_fou_port(runner: &dyn CmdRunner, port: u16) {
     }
 }
 
+/// RFC 5869 HKDF-Extract using HMAC-SHA256.
+pub fn hkdf_sha256_extract(salt: &[u8], ikm: &[u8]) -> [u8; 32] {
+    let zero_salt = [0u8; 32];
+    let key = if salt.is_empty() { &zero_salt[..] } else { salt };
+    hmac_sha256(key, ikm)
+}
+
+/// RFC 5869 HKDF-Expand using HMAC-SHA256 (supports up to `255 * 32` output bytes).
+pub fn hkdf_sha256_expand(prk: &[u8; 32], info: &[u8], out: &mut [u8]) -> Result<(), String> {
+    if out.len() > 255 * 32 {
+        return Err("HKDF-SHA256 output length exceeds 255*32 bytes".to_string());
+    }
+    let mut prev: [u8; 32] = [0u8; 32];
+    let mut offset = 0usize;
+    let mut counter = 1u8;
+    while offset < out.len() {
+        let mut msg = Vec::with_capacity((if counter > 1 { 32 } else { 0 }) + info.len() + 1);
+        if counter > 1 {
+            msg.extend_from_slice(&prev);
+        }
+        msg.extend_from_slice(info);
+        msg.push(counter);
+        prev = hmac_sha256(prk, &msg);
+        zeroize_bytes(&mut msg);
+        let take = (out.len() - offset).min(32);
+        out[offset..offset + take].copy_from_slice(&prev[..take]);
+        offset += take;
+        counter = counter.wrapping_add(1);
+    }
+    zeroize_bytes(&mut prev);
+    Ok(())
+}
+
+/// Direction-separated Phase-2 SecUDP SA key material derived via HKDF-SHA256.
+/// Redacts all secret material in `Debug` and volatile-zeroizes buffers on `Drop`.
+#[derive(Clone, PartialEq, Eq)]
+pub struct SecUdpKeyMaterial {
+    pub spi: u32,
+    pub key_id: u8,
+    pub epoch: u64,
+    pub tx_key: [u8; 16],
+    pub rx_key: [u8; 16],
+    pub tx_salt: [u8; 4],
+    pub rx_salt: [u8; 4],
+    pub hdr_mask_key: [u8; 16],
+}
+
+impl fmt::Debug for SecUdpKeyMaterial {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SecUdpKeyMaterial")
+            .field("spi", &format_args!("0x{:08x}", self.spi))
+            .field("key_id", &self.key_id)
+            .field("epoch", &self.epoch)
+            .field("tx_key", &"[REDACTED]")
+            .field("rx_key", &"[REDACTED]")
+            .field("tx_salt", &"[REDACTED]")
+            .field("rx_salt", &"[REDACTED]")
+            .field("hdr_mask_key", &"[REDACTED]")
+            .finish()
+    }
+}
+
+fn zeroize_bytes(buf: &mut [u8]) {
+    for b in buf.iter_mut() {
+        // SAFETY: `b` is a valid mutable reference to an initialized byte.
+        unsafe { std::ptr::write_volatile(b, 0) };
+    }
+    compiler_fence(Ordering::SeqCst);
+}
+
+impl Drop for SecUdpKeyMaterial {
+    fn drop(&mut self) {
+        zeroize_bytes(&mut self.tx_key);
+        zeroize_bytes(&mut self.rx_key);
+        zeroize_bytes(&mut self.tx_salt);
+        zeroize_bytes(&mut self.rx_salt);
+        zeroize_bytes(&mut self.hdr_mask_key);
+    }
+}
+
+fn encode_hex_lower(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+/// Derive direction-separated `(tx_key, rx_key, tx_salt, rx_salt, hdr_mask_key, spi)`
+/// from `(psk, tunnel_id, epoch, key_id)` using RFC 5869 HKDF-SHA256.
+pub fn derive_sec_udp_keys(
+    psk: &[u8],
+    tunnel_id: u32,
+    epoch: u64,
+    key_id: u8,
+) -> Result<SecUdpKeyMaterial, String> {
+    if psk.is_empty() {
+        return Err("SecUDP key derivation requires non-empty PSK".to_string());
+    }
+    if key_id > 1 {
+        return Err(format!("invalid SecUDP key_id {key_id} (expected 0 or 1)"));
+    }
+
+    let mut prk = hkdf_sha256_extract(b"ferro-sec-udp-v1-salt", psk);
+    let mut prefix = Vec::with_capacity(32);
+    prefix.extend_from_slice(b"ferro-sec-udp-v1|");
+    prefix.extend_from_slice(&tunnel_id.to_be_bytes());
+    prefix.extend_from_slice(&epoch.to_be_bytes());
+    prefix.push(key_id);
+
+    let expand_labeled = |prk: &[u8; 32], label: &[u8], dst: &mut [u8]| -> Result<(), String> {
+        let mut info = Vec::with_capacity(prefix.len() + 1 + label.len());
+        info.extend_from_slice(&prefix);
+        info.push(b'|');
+        info.extend_from_slice(label);
+        hkdf_sha256_expand(prk, &info, dst)
+    };
+
+    let mut tx_key = [0u8; 16];
+    let mut rx_key = [0u8; 16];
+    let mut tx_salt = [0u8; 4];
+    let mut rx_salt = [0u8; 4];
+    let mut hdr_mask_key = [0u8; 16];
+    let mut spi_bytes = [0u8; 4];
+
+    expand_labeled(&prk, b"router->vps-key", &mut tx_key)?;
+    expand_labeled(&prk, b"vps->router-key", &mut rx_key)?;
+    expand_labeled(&prk, b"router->vps-salt", &mut tx_salt)?;
+    expand_labeled(&prk, b"vps->router-salt", &mut rx_salt)?;
+    expand_labeled(&prk, b"hdr-mask-key", &mut hdr_mask_key)?;
+    expand_labeled(&prk, b"spi", &mut spi_bytes)?;
+    zeroize_bytes(&mut prk);
+
+    let mut spi = u32::from_be_bytes(spi_bytes);
+    if spi == 0 {
+        spi = 1;
+    }
+
+    Ok(SecUdpKeyMaterial {
+        spi,
+        key_id,
+        epoch,
+        tx_key,
+        rx_key,
+        tx_salt,
+        rx_salt,
+        hdr_mask_key,
+    })
+}
+
+/// Check whether the Phase-2 kernel fastpath debugfs control interface is present
+/// AND reports `direct_avail=1` in `/sys/kernel/debug/zx279133-sec-udp/status`.
+pub fn sec_udp_kernel_available(root: &Path) -> bool {
+    if !resolve_root(root, SEC_UDP_CTL_PATH).exists() {
+        return false;
+    }
+    let Ok(status) = fs::read_to_string(resolve_root(root, SEC_UDP_STATUS_PATH)) else {
+        return false;
+    };
+    status
+        .split_ascii_whitespace()
+        .any(|tok| tok == "direct_avail=1")
+}
+
+/// Resolve the active dataplane carrier, falling back cleanly from `SecUdp` to
+/// `Fou` (IPv4 outer) or `Ip6Tnl` (IPv6 outer) when the kernel SecUDP debugfs
+/// interface is absent or reports `direct_avail=0`.
+pub fn resolve_effective_carrier(root: &Path, cfg: &NpuProxyConfig, wan: &WanInfo) -> CarrierMode {
+    if cfg.carrier != CarrierMode::SecUdp {
+        return cfg.carrier;
+    }
+    if sec_udp_kernel_available(root) {
+        return CarrierMode::SecUdp;
+    }
+    let has_v4 = cfg
+        .server_v4
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|s| !s.is_empty());
+    let has_v6 = cfg
+        .server_v6
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|s| !s.is_empty());
+    if has_v4 && (wan.local_v4.is_some() || wan.local_v6.is_none() || !has_v6) {
+        CarrierMode::Fou
+    } else if has_v6 {
+        CarrierMode::Ip6Tnl
+    } else {
+        CarrierMode::Fou
+    }
+}
+
+/// Render an `install` command for `/sys/kernel/debug/zx279133-sec-udp/ctl`.
+/// Always omits static L2 `dmac`/`smac` in netdev mode so multi-port (`G100S`/`G7615`/
+/// `F7015TV3`) and DSA (`G100P`) boards route via kernel L3 (`ip_local_out`/`ip6_local_out`)
+/// with live ARP/ND, DSA tags, VLAN, and PPPoE encapsulation.
+pub fn render_sec_udp_install_cmd(
+    cfg: &NpuProxyConfig,
+    keys: &SecUdpKeyMaterial,
+    wan: &WanInfo,
+    activate: bool,
+) -> Result<String, String> {
+    let ipv6_outer = sec_udp_uses_ipv6_outer(cfg);
+    let (outer_tag, remote_ip, local_ip) = if ipv6_outer {
+        let rip = cfg
+            .server_v6
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or("SecUDP IPv6 outer requires server_v6")?
+            .to_string();
+        let lip = wan.local_v6.map(|ip| ip.to_string());
+        ("v6", rip, lip)
+    } else {
+        let rip = cfg
+            .server_v4
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or("SecUDP IPv4 outer requires server_v4")?
+            .to_string();
+        let lip = wan.local_v4.map(|ip| ip.to_string());
+        ("v4", rip, lip)
+    };
+
+    let mut tx_key_hex = encode_hex_lower(&keys.tx_key);
+    let mut rx_key_hex = encode_hex_lower(&keys.rx_key);
+    let mut tx_salt_hex = encode_hex_lower(&keys.tx_salt);
+    let mut rx_salt_hex = encode_hex_lower(&keys.rx_salt);
+    let mut hmk_hex = encode_hex_lower(&keys.hdr_mask_key);
+
+    let mut cmd = format!(
+        "install key_id={} spi=0x{:08x} tx_key={} rx_key={} tx_salt={} rx_salt={} hdr_mask_key={} local_port={} remote_port={} outer={} remote_ip={} dev={} activate={}",
+        keys.key_id,
+        keys.spi,
+        tx_key_hex,
+        rx_key_hex,
+        tx_salt_hex,
+        rx_salt_hex,
+        hmk_hex,
+        cfg.local_udp_port,
+        cfg.udp_port,
+        outer_tag,
+        remote_ip,
+        cfg.dev_name,
+        if activate { 1 } else { 0 }
+    );
+    zeroize_string(&mut tx_key_hex);
+    zeroize_string(&mut rx_key_hex);
+    zeroize_string(&mut tx_salt_hex);
+    zeroize_string(&mut rx_salt_hex);
+    zeroize_string(&mut hmk_hex);
+    if let Some(lip) = local_ip {
+        cmd.push_str(&format!(" local_ip={lip}"));
+    }
+    cmd.push('\n');
+    Ok(cmd)
+}
+
+fn write_sec_udp_ctl(root: &Path, payload: &str) -> Result<bool, String> {
+    let ctl = resolve_root(root, SEC_UDP_CTL_PATH);
+    if !ctl.exists() {
+        return Ok(false);
+    }
+    fs::write(&ctl, payload.as_bytes())
+        .map_err(|e| format!("failed writing {}: {e}", ctl.display()))?;
+    Ok(true)
+}
+
+fn zeroize_string(s: &mut String) {
+    // SAFETY: writing 0x00 bytes preserves UTF-8 validity and wipes secret hex material before drop.
+    unsafe { zeroize_bytes(s.as_bytes_mut()) };
+}
+
+/// Program one SecUDP SA slot into `/sys/kernel/debug/zx279133-sec-udp/ctl`.
+/// Returns `Ok(false)` cleanly if the kernel debugfs interface is absent or unavailable.
+pub fn program_sec_udp_sa(
+    root: &Path,
+    cfg: &NpuProxyConfig,
+    keys: &SecUdpKeyMaterial,
+    wan: &WanInfo,
+    activate: bool,
+) -> Result<bool, String> {
+    if !sec_udp_kernel_available(root) {
+        return Ok(false);
+    }
+    let mut cmd = render_sec_udp_install_cmd(cfg, keys, wan, activate)?;
+    let res = write_sec_udp_ctl(root, &cmd);
+    zeroize_string(&mut cmd);
+    res
+}
+
+/// Perform zero-drop dual-slot key rotation (`activate=0` install -> atomic `rotate` ->
+/// optional `retire` of previous slot) against `/sys/kernel/debug/zx279133-sec-udp/ctl`.
+/// Returns `Ok(false)` cleanly if the kernel debugfs interface is absent or unavailable.
+pub fn rotate_sec_udp_sa(
+    root: &Path,
+    cfg: &NpuProxyConfig,
+    next_keys: &SecUdpKeyMaterial,
+    wan: &WanInfo,
+    retire_old_kid: Option<u8>,
+) -> Result<bool, String> {
+    if !sec_udp_kernel_available(root) {
+        return Ok(false);
+    }
+    let mut stage_cmd = render_sec_udp_install_cmd(cfg, next_keys, wan, false)?;
+    let stage_res = write_sec_udp_ctl(root, &stage_cmd);
+    zeroize_string(&mut stage_cmd);
+    stage_res?;
+    let rot_cmd = format!("rotate key_id={}\n", next_keys.key_id);
+    write_sec_udp_ctl(root, &rot_cmd)?;
+    if let Some(old_kid) = retire_old_kid {
+        if old_kid <= 1 && old_kid != next_keys.key_id {
+            let ret_cmd = format!("retire key_id={old_kid}\n");
+            write_sec_udp_ctl(root, &ret_cmd)?;
+        }
+    }
+    Ok(true)
+}
+
+/// Clear and zeroize all SecUDP kernel SAs and disable the IDM RX static branch.
+/// Returns `Ok(false)` cleanly if the kernel debugfs interface is absent.
+pub fn clear_sec_udp_sa(root: &Path) -> Result<bool, String> {
+    write_sec_udp_ctl(root, "clear\n")
+}
+
 /// Temporarily unbind the kernel FOU/GUE receive socket on `cfg.local_udp_port` so
 /// userspace heartbeat probing can bind `local_udp_port` directly for CGNAT port discovery.
 pub fn unbind_fou_port(cfg: &NpuProxyConfig, runner: &dyn CmdRunner) {
-    if matches!(cfg.carrier, CarrierMode::Fou | CarrierMode::Gue) {
+    unbind_fou_port_for(cfg.carrier, cfg, runner);
+}
+
+pub fn unbind_fou_port_for(
+    effective: CarrierMode,
+    cfg: &NpuProxyConfig,
+    runner: &dyn CmdRunner,
+) {
+    if matches!(effective, CarrierMode::Fou | CarrierMode::Gue) {
         cleanup_fou_port(runner, cfg.local_udp_port);
     }
 }
 
 /// Rebind the kernel FOU/GUE receive socket on `cfg.local_udp_port` (idempotent).
 pub fn bind_fou_port(cfg: &NpuProxyConfig, runner: &dyn CmdRunner) -> Result<(), String> {
-    if !matches!(cfg.carrier, CarrierMode::Fou | CarrierMode::Gue) {
+    bind_fou_port_for(cfg.carrier, cfg, runner)
+}
+
+pub fn bind_fou_port_for(
+    effective: CarrierMode,
+    cfg: &NpuProxyConfig,
+    runner: &dyn CmdRunner,
+) -> Result<(), String> {
+    if !matches!(effective, CarrierMode::Fou | CarrierMode::Gue) {
         return Ok(());
     }
     let lport_s = cfg.local_udp_port.to_string();
     cleanup_fou_port(runner, cfg.local_udp_port);
-    let fou_args: Vec<&str> = match cfg.carrier {
+    let fou_args: Vec<&str> = match effective {
         CarrierMode::Fou => vec!["fou", "add", "port", &lport_s, "ipproto", "4"],
         CarrierMode::Gue => vec!["fou", "add", "port", &lport_s, "gue"],
-        CarrierMode::Ip6Tnl => unreachable!(),
+        CarrierMode::Ip6Tnl | CarrierMode::SecUdp => unreachable!(),
     };
     let res = runner.run("ip", &fou_args, CMD_TIMEOUT_MS)?;
     if res.code != 0 {
@@ -267,23 +618,25 @@ pub fn bind_fou_port(cfg: &NpuProxyConfig, runner: &dyn CmdRunner) -> Result<(),
     Ok(())
 }
 
-/// Inspect existing `cfg.dev_name` link metadata (`ip -d link show dev <dev>`):
-/// returns `(carrier_matches, existing_local_v4, existing_local_v6)`.
-pub fn inspect_tunnel_dev(
-    cfg: &NpuProxyConfig,
+/// Inspect existing `dev_name` link metadata (`ip -d link show dev <dev>`) against a
+/// specific resolved carrier: returns `(carrier_matches, existing_local_v4, existing_local_v6)`.
+pub fn inspect_tunnel_dev_for(
+    dev_name: &str,
+    effective: CarrierMode,
     runner: &dyn CmdRunner,
 ) -> (bool, Option<Ipv4Addr>, Option<Ipv6Addr>) {
-    let Ok(out) = runner.run("ip", &["-d", "link", "show", "dev", &cfg.dev_name], 3_000) else {
+    let Ok(out) = runner.run("ip", &["-d", "link", "show", "dev", dev_name], 3_000) else {
         return (false, None, None);
     };
     if out.code != 0 {
         return (false, None, None);
     }
     let text = out.stdout;
-    let carrier_ok = match cfg.carrier {
+    let carrier_ok = match effective {
         CarrierMode::Ip6Tnl => text.contains("ip6tnl") || text.contains("ipip6"),
         CarrierMode::Fou => text.contains("ipip ") && text.contains("encap fou"),
         CarrierMode::Gue => text.contains("ipip ") && text.contains("encap gue"),
+        CarrierMode::SecUdp => text.contains("zx_sec_udp"),
     };
     let mut local_v4 = None;
     let mut local_v6 = None;
@@ -300,9 +653,20 @@ pub fn inspect_tunnel_dev(
     (carrier_ok, local_v4, local_v6)
 }
 
+/// Inspect existing `cfg.dev_name` link metadata (`ip -d link show dev <dev>`):
+/// returns `(carrier_matches, existing_local_v4, existing_local_v6)`.
+pub fn inspect_tunnel_dev(
+    cfg: &NpuProxyConfig,
+    runner: &dyn CmdRunner,
+) -> (bool, Option<Ipv4Addr>, Option<Ipv6Addr>) {
+    inspect_tunnel_dev_for(&cfg.dev_name, cfg.carrier, runner)
+}
+
 /// Create or recreate the hardware-offloadable kernel tunnel device (`npu0`).
 /// Always cleans any previously tracked FOU/GUE port before `ip fou add` so `fou <-> gue`
 /// switches never hit `EEXIST`.
+/// For `SecUdp`, creates an L3 `zx_sec_udp` device (NO FOU socket!) and programs the HW
+/// BTTL SEC SA fail-closed (deletes `npu0` and returns `Err` on failure — zero plaintext!).
 pub fn setup_tunnel_dev(
     root: &Path,
     cfg: &NpuProxyConfig,
@@ -312,7 +676,7 @@ pub fn setup_tunnel_dev(
     let dev = &cfg.dev_name;
     let mtu_s = cfg.mtu.to_string();
 
-    // Clean any stale interface and previously tracked FOU socket (handles fou <-> gue & -> ip6tnl).
+    // Clean any stale interface and previously tracked FOU socket (handles fou <-> gue & -> ip6tnl/sec-udp).
     let _ = runner.run("ip", &["link", "del", dev], CMD_TIMEOUT_MS);
     if let Some(prev) = TunnelState::load(root) {
         if let Some(old_port) = prev.fou_port {
@@ -321,7 +685,75 @@ pub fn setup_tunnel_dev(
     }
 
     let mut active_fou_port = None;
-    match cfg.carrier {
+    let effective = resolve_effective_carrier(root, cfg, wan);
+    match effective {
+        CarrierMode::SecUdp => {
+            if cfg.psk.trim().is_empty() {
+                return Err("SecUDP 加密隧道模式必须配置非空预共享密钥 (psk)".to_string());
+            }
+            if sec_udp_uses_ipv6_outer(cfg) {
+                if cfg
+                    .server_v6
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .is_none()
+                {
+                    return Err("SecUDP IPv6 outer requires server_v6".to_string());
+                }
+                if wan.local_v6.is_none() {
+                    return Err("no live global IPv6 address on WAN for SecUDP carrier".to_string());
+                }
+            } else {
+                if cfg
+                    .server_v4
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .is_none()
+                {
+                    return Err("SecUDP IPv4 outer requires server_v4".to_string());
+                }
+                if wan.local_v4.is_none() {
+                    return Err("no live IPv4 address on WAN for SecUDP carrier".to_string());
+                }
+            }
+
+            // Create dedicated ARPHRD_NONE `zx_sec_udp` L3 netdev (NO `ip fou add`!)
+            let add = runner.run(
+                "ip",
+                &["link", "add", dev, "type", "zx_sec_udp"],
+                CMD_TIMEOUT_MS,
+            )?;
+            if add.code != 0 {
+                return Err(format!(
+                    "failed creating zx_sec_udp tunnel {dev}: {}",
+                    add.stderr.trim()
+                ));
+            }
+
+            let keys = match derive_sec_udp_keys(cfg.psk.as_bytes(), cfg.tunnel_id, 0, 0) {
+                Ok(k) => k,
+                Err(e) => {
+                    let _ = runner.run("ip", &["link", "del", dev], CMD_TIMEOUT_MS);
+                    return Err(e);
+                }
+            };
+            match program_sec_udp_sa(root, cfg, &keys, wan, true) {
+                Ok(true) => {}
+                Ok(false) => {
+                    let _ = runner.run("ip", &["link", "del", dev], CMD_TIMEOUT_MS);
+                    return Err(
+                        "SecUDP kernel ctl interface became unavailable during SA install (fail-closed)"
+                            .to_string(),
+                    );
+                }
+                Err(e) => {
+                    let _ = runner.run("ip", &["link", "del", dev], CMD_TIMEOUT_MS);
+                    return Err(format!("SecUDP SA install failed (fail-closed): {e}"));
+                }
+            }
+        }
         CarrierMode::Ip6Tnl => {
             let remote_v6 = cfg
                 .server_v6
@@ -380,10 +812,10 @@ pub fn setup_tunnel_dev(
             // Always remove any existing FOU/GUE listener on `local_udp_port` first so
             // switching `fou <-> gue` never fails silently with EEXIST!
             cleanup_fou_port(runner, cfg.local_udp_port);
-            let fou_args: Vec<&str> = match cfg.carrier {
+            let fou_args: Vec<&str> = match effective {
                 CarrierMode::Fou => vec!["fou", "add", "port", &lport_s, "ipproto", "4"],
                 CarrierMode::Gue => vec!["fou", "add", "port", &lport_s, "gue"],
-                CarrierMode::Ip6Tnl => unreachable!(),
+                CarrierMode::Ip6Tnl | CarrierMode::SecUdp => unreachable!(),
             };
             let fou_res = runner.run("ip", &fou_args, CMD_TIMEOUT_MS)?;
             if fou_res.code != 0 {
@@ -394,7 +826,7 @@ pub fn setup_tunnel_dev(
             }
             active_fou_port = Some(cfg.local_udp_port);
 
-            let encap_kind = if cfg.carrier == CarrierMode::Gue {
+            let encap_kind = if effective == CarrierMode::Gue {
                 "gue"
             } else {
                 "fou"
@@ -436,6 +868,10 @@ pub fn setup_tunnel_dev(
 
     let up = runner.run("ip", &["link", "set", dev, "mtu", &mtu_s, "up"], CMD_TIMEOUT_MS)?;
     if up.code != 0 {
+        if effective == CarrierMode::SecUdp {
+            let _ = clear_sec_udp_sa(root);
+        }
+        let _ = runner.run("ip", &["link", "del", dev], CMD_TIMEOUT_MS);
         return Err(format!("failed bringing up {dev}: {}", up.stderr.trim()));
     }
 
@@ -450,6 +886,10 @@ pub fn setup_tunnel_dev(
         CMD_TIMEOUT_MS,
     )?;
     if addr.code != 0 {
+        if effective == CarrierMode::SecUdp {
+            let _ = clear_sec_udp_sa(root);
+        }
+        let _ = runner.run("ip", &["link", "del", dev], CMD_TIMEOUT_MS);
         return Err(format!(
             "failed assigning tunnel_v4 {} on {dev}: {}",
             cfg.tunnel_v4,
@@ -459,7 +899,7 @@ pub fn setup_tunnel_dev(
 
     let _ = TunnelState {
         dev_name: cfg.dev_name.clone(),
-        carrier: cfg.carrier.as_str().to_string(),
+        carrier: effective.as_str().to_string(),
         fou_port: active_fou_port,
     }
     .save(root);
@@ -476,10 +916,34 @@ pub fn update_tunnel_local_inplace(
     wan: &WanInfo,
     runner: &dyn CmdRunner,
 ) -> Result<bool, String> {
-    let (carrier_ok, existing_v4, existing_v6) = inspect_tunnel_dev(cfg, runner);
+    let effective = resolve_effective_carrier(root, cfg, wan);
+    let (carrier_ok, existing_v4, existing_v6) =
+        inspect_tunnel_dev_for(&cfg.dev_name, effective, runner);
     if carrier_ok {
         let dev = &cfg.dev_name;
-        match cfg.carrier {
+        match effective {
+            CarrierMode::SecUdp => {
+                if cfg.psk.trim().is_empty() {
+                    return Err("SecUDP 加密隧道模式必须配置非空预共享密钥 (psk)".to_string());
+                }
+                let has_local = if sec_udp_uses_ipv6_outer(cfg) {
+                    wan.local_v6.is_some()
+                } else {
+                    wan.local_v4.is_some()
+                };
+                if has_local {
+                    let keys = derive_sec_udp_keys(cfg.psk.as_bytes(), cfg.tunnel_id, 0, 0)?;
+                    let ok = program_sec_udp_sa(root, cfg, &keys, wan, true)?;
+                    if !ok {
+                        return Err(
+                            "SecUDP kernel ctl interface unavailable during endpoint update (fail-closed)"
+                                .to_string(),
+                        );
+                    }
+                    let _ = runner.run("ip", &["link", "set", dev, "up"], CMD_TIMEOUT_MS);
+                    return Ok(false);
+                }
+            }
             CarrierMode::Ip6Tnl => {
                 if let (Some(remote_v6), Some(local_v6)) = (
                     cfg.server_v6.as_deref().map(str::trim).filter(|s| !s.is_empty()),
@@ -526,7 +990,7 @@ pub fn update_tunnel_local_inplace(
                     let lv4_s = local_v4.to_string();
                     let lport_s = cfg.local_udp_port.to_string();
                     let rport_s = cfg.udp_port.to_string();
-                    let encap_kind = if cfg.carrier == CarrierMode::Gue {
+                    let encap_kind = if effective == CarrierMode::Gue {
                         "gue"
                     } else {
                         "fou"
@@ -567,12 +1031,13 @@ pub fn update_tunnel_local_inplace(
 
     // Netdev absent, carrier mismatched, or in-place change unsupported -> recreate & rebind @ft.
     setup_tunnel_dev(root, cfg, wan, runner)?;
-    let _ = apply_fw_zone(root, cfg, runner, true);
+    let _ = apply_fw_zone_with_wan(root, cfg, wan, runner, true);
     Ok(true)
 }
 
 /// Tear down the tunnel netdev and clean up any active or previously tracked FOU/GUE port.
 pub fn teardown_tunnel_dev(root: &Path, cfg: &NpuProxyConfig, runner: &dyn CmdRunner) {
+    let _ = clear_sec_udp_sa(root);
     let _ = runner.run("ip", &["link", "del", &cfg.dev_name], CMD_TIMEOUT_MS);
     if let Some(prev) = TunnelState::load(root) {
         if prev.dev_name != cfg.dev_name && !prev.dev_name.is_empty() {
@@ -950,7 +1415,12 @@ fn render_set_elements(elems: &[String]) -> String {
     )
 }
 
-fn render_chains_body(cfg: &NpuProxyConfig, plan: &SplitBrainPlan, out: &mut String) {
+fn render_chains_body(
+    cfg: &NpuProxyConfig,
+    eff_carrier: CarrierMode,
+    plan: &SplitBrainPlan,
+    out: &mut String,
+) {
     let is_global = cfg.route_mode == "global";
     let mark_vps = format!("0x{:08x}", cfg.fwmark);
     let mark_direct = format!("0x{:08x}", META_PROXY_DIRECT);
@@ -959,7 +1429,7 @@ fn render_chains_body(cfg: &NpuProxyConfig, plan: &SplitBrainPlan, out: &mut Str
     // Allow outer carrier packets on WAN input (paired with managed UCI fw4 input_wan rule).
     out.push_str("    chain input {\n");
     out.push_str("        type filter hook input priority filter; policy accept;\n");
-    match cfg.carrier {
+    match eff_carrier {
         CarrierMode::Fou | CarrierMode::Gue => {
             if let Some(ref r4) = cfg.server_v4.as_deref().filter(|s| !s.trim().is_empty()) {
                 out.push_str(&format!(
@@ -974,6 +1444,23 @@ fn render_chains_body(cfg: &NpuProxyConfig, plan: &SplitBrainPlan, out: &mut Str
                 out.push_str(&format!(
                     "        ip6 saddr {} meta l4proto 4 counter accept comment \"ferro-npu-ip6tnl-rx\"\n",
                     r6.trim()
+                ));
+            }
+        }
+        CarrierMode::SecUdp => {
+            if sec_udp_uses_ipv6_outer(cfg) {
+                if let Some(ref r6) = cfg.server_v6.as_deref().filter(|s| !s.trim().is_empty()) {
+                    out.push_str(&format!(
+                        "        ip6 saddr {} udp dport {} counter accept comment \"ferro-npu-secudp-rx\"\n",
+                        r6.trim(),
+                        cfg.local_udp_port
+                    ));
+                }
+            } else if let Some(ref r4) = cfg.server_v4.as_deref().filter(|s| !s.trim().is_empty()) {
+                out.push_str(&format!(
+                    "        ip saddr {} udp dport {} counter accept comment \"ferro-npu-secudp-rx\"\n",
+                    r4.trim(),
+                    cfg.local_udp_port
                 ));
             }
         }
@@ -1105,6 +1592,15 @@ pub fn render_nft_ruleset(
     cfg: &NpuProxyConfig,
     plan: &SplitBrainPlan,
 ) -> String {
+    render_nft_ruleset_with_wan(root, cfg, &WanInfo::default(), plan)
+}
+
+pub fn render_nft_ruleset_with_wan(
+    root: &Path,
+    cfg: &NpuProxyConfig,
+    wan: &WanInfo,
+    plan: &SplitBrainPlan,
+) -> String {
     let is_global = cfg.route_mode == "global";
     let (cn4, cn6) = load_cn_geoip(root, is_global);
 
@@ -1187,7 +1683,8 @@ pub fn render_nft_ruleset(
         render_set_elements(&cn6)
     ));
 
-    render_chains_body(cfg, plan, &mut out);
+    let eff_carrier = resolve_effective_carrier(root, cfg, wan);
+    render_chains_body(cfg, eff_carrier, plan, &mut out);
     out.push_str("}\n");
     out
 }
@@ -1197,6 +1694,15 @@ pub fn render_nft_ruleset(
 pub fn render_nft_incremental_update(
     root: &Path,
     cfg: &NpuProxyConfig,
+    plan: &SplitBrainPlan,
+) -> String {
+    render_nft_incremental_update_with_wan(root, cfg, &WanInfo::default(), plan)
+}
+
+pub fn render_nft_incremental_update_with_wan(
+    root: &Path,
+    cfg: &NpuProxyConfig,
+    wan: &WanInfo,
     plan: &SplitBrainPlan,
 ) -> String {
     let is_global = cfg.route_mode == "global";
@@ -1226,7 +1732,8 @@ pub fn render_nft_incremental_update(
         out.push_str(&format!("flush chain inet ferro_npu_proxy {chain_name}\n"));
     }
     out.push_str("\ntable inet ferro_npu_proxy {\n");
-    render_chains_body(cfg, plan, &mut out);
+    let eff_carrier = resolve_effective_carrier(root, cfg, wan);
+    render_chains_body(cfg, eff_carrier, plan, &mut out);
     out.push_str("}\n");
     out
 }
@@ -1238,7 +1745,17 @@ pub fn apply_nft_rules(
     plan: &SplitBrainPlan,
     runner: &dyn CmdRunner,
 ) -> Result<(), String> {
-    let rendered = render_nft_ruleset(root, cfg, plan);
+    apply_nft_rules_with_wan(root, cfg, &WanInfo::default(), plan, runner)
+}
+
+pub fn apply_nft_rules_with_wan(
+    root: &Path,
+    cfg: &NpuProxyConfig,
+    wan: &WanInfo,
+    plan: &SplitBrainPlan,
+    runner: &dyn CmdRunner,
+) -> Result<(), String> {
+    let rendered = render_nft_ruleset_with_wan(root, cfg, wan, plan);
     apply_nft_script(root, &rendered, "npu-proxy.nft", runner)
 }
 
@@ -1250,17 +1767,27 @@ pub fn apply_nft_rules_preserving_dyn(
     plan: &SplitBrainPlan,
     runner: &dyn CmdRunner,
 ) -> Result<(), String> {
+    apply_nft_rules_preserving_dyn_with_wan(root, cfg, &WanInfo::default(), plan, runner)
+}
+
+pub fn apply_nft_rules_preserving_dyn_with_wan(
+    root: &Path,
+    cfg: &NpuProxyConfig,
+    wan: &WanInfo,
+    plan: &SplitBrainPlan,
+    runner: &dyn CmdRunner,
+) -> Result<(), String> {
     let exists = runner
         .run("nft", &["list", "table", "inet", "ferro_npu_proxy"], 3_000)
         .ok()
         .is_some_and(|o| o.code == 0);
     if exists {
-        let inc = render_nft_incremental_update(root, cfg, plan);
+        let inc = render_nft_incremental_update_with_wan(root, cfg, wan, plan);
         if apply_nft_script(root, &inc, "npu-proxy-sync.nft", runner).is_ok() {
             return Ok(());
         }
     }
-    apply_nft_rules(root, cfg, plan, runner)
+    apply_nft_rules_with_wan(root, cfg, wan, plan, runner)
 }
 
 fn apply_nft_script(
@@ -1320,6 +1847,16 @@ pub fn apply_fw_zone(
     runner: &dyn CmdRunner,
     force_reload: bool,
 ) -> Result<bool, String> {
+    apply_fw_zone_with_wan(root, cfg, &WanInfo::default(), runner, force_reload)
+}
+
+pub fn apply_fw_zone_with_wan(
+    root: &Path,
+    cfg: &NpuProxyConfig,
+    wan: &WanInfo,
+    runner: &dyn CmdRunner,
+    force_reload: bool,
+) -> Result<bool, String> {
     let fw_path = resolve_root(root, "/etc/config/firewall");
     if !fw_path.exists() {
         return Ok(false);
@@ -1333,7 +1870,8 @@ pub fn apply_fw_zone(
     changed |= pkg.ensure_named_section("rule", FW_RULE_SECTION);
     changed |= pkg.set(FW_RULE_SECTION, "src", "wan");
     changed |= pkg.set(FW_RULE_SECTION, "target", "ACCEPT");
-    match cfg.carrier {
+    let eff_carrier = resolve_effective_carrier(root, cfg, wan);
+    match eff_carrier {
         CarrierMode::Fou | CarrierMode::Gue => {
             changed |= pkg.set(FW_RULE_SECTION, "name", "Allow-NPU-Proxy-UDP-Input");
             changed |= pkg.set(FW_RULE_SECTION, "family", "ipv4");
@@ -1356,6 +1894,31 @@ pub fn apply_fw_zone(
             changed |= pkg.delete_option(FW_RULE_SECTION, "dest_port");
             if let Some(srv6) = cfg.server_v6.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
                 changed |= pkg.set(FW_RULE_SECTION, "src_ip", srv6);
+            } else {
+                changed |= pkg.delete_option(FW_RULE_SECTION, "src_ip");
+            }
+        }
+        CarrierMode::SecUdp => {
+            let ipv6_outer = sec_udp_uses_ipv6_outer(cfg);
+            changed |= pkg.set(FW_RULE_SECTION, "name", "Allow-NPU-Proxy-SecUDP-Input");
+            changed |= pkg.set(
+                FW_RULE_SECTION,
+                "family",
+                if ipv6_outer { "ipv6" } else { "ipv4" },
+            );
+            changed |= pkg.set(FW_RULE_SECTION, "proto", "udp");
+            changed |= pkg.set(
+                FW_RULE_SECTION,
+                "dest_port",
+                &cfg.local_udp_port.to_string(),
+            );
+            let src_ip = if ipv6_outer {
+                cfg.server_v6.as_deref()
+            } else {
+                cfg.server_v4.as_deref()
+            };
+            if let Some(srv) = src_ip.map(str::trim).filter(|s| !s.is_empty()) {
+                changed |= pkg.set(FW_RULE_SECTION, "src_ip", srv);
             } else {
                 changed |= pkg.delete_option(FW_RULE_SECTION, "src_ip");
             }

@@ -393,11 +393,20 @@ export async function renderRoamingTab(ctx, opts = {}) {
             const res = await ctx.api.post('/api/wireless/roaming', body, { timeoutMs: 60000 });
             if (disposed) return;
             const pending = checkWirelessSave(res);
+            let smartErr = null;
             if (shouldPostMldSteer) {
-              const sRes = await ctx.api.post(SMART_TUNING_API, { mld_band_steering: curMldSteer }, { timeoutMs: 60000 });
-              if (sRes?.ok === false) throw new Error(sRes?.message || sRes?.error || 'MLO 5G 优先引导保存失败');
+              try {
+                const sRes = await ctx.api.post(SMART_TUNING_API, { mld_band_steering: curMldSteer }, { timeoutMs: 60000 });
+                if (sRes?.ok === false) smartErr = new Error(sRes?.message || sRes?.error || 'MLO 5G 优先引导保存失败');
+              } catch (se) {
+                smartErr = se;
+              }
             }
-            ctx.store.toast(pending ? '无缝漫游策略已提交，待确认' : '无缝漫游与 5G 优先引导已保存并生效', pending ? 'warn' : 'ok');
+            if (smartErr) {
+              ctx.store.toast(`基础漫游设置已保存，但 MLO 5G 优先引导保存失败：${smartErr?.message || smartErr}`, 'warn', 6000);
+            } else {
+              ctx.store.toast(pending ? '无缝漫游策略已提交，待确认' : '无缝漫游与 5G 优先引导已保存并生效', pending ? 'warn' : 'ok');
+            }
             if (revision === roamRev) {
               roamDirty = false;
               await loadAndRender();

@@ -1,0 +1,328 @@
+// SPDX-License-Identifier: GPL-2.0-only
+// FerroOS 6.2.0 Shared Security Domain Helpers & Primitives (leaf module — zero sibling imports)
+
+import {
+  h, renderButton as mkBtn, renderModalActions as mkFoot,
+  renderSwitchRow, renderSelect, renderPasswordToggle, fmtDuration,
+  renderAlert, renderBadge, renderCard, renderDataTable, renderStatTile, renderTabs,
+  clearEl,
+} from '../../lib/ui-kit.js';
+
+export const LONG_OPTS = { timeoutMs: 60000 };
+export const INSTALL_OPTS = { timeoutMs: 180000 };
+export const SEC_API = '/api/security/';
+export const ACT_BTN_STYLE = { minHeight: '30px', padding: '0 12px' };
+
+const P_HTTP = ['http', '://'].join('');
+const P_HTTPS = ['https', '://'].join('');
+const UNSAFE_RE = /[\x00-\x1f\x7f'"`$;|&]/;
+
+export const isReplay = (ctx) => Boolean(ctx.api?.isReplayMode?.() || ctx.store?.getState?.()?.viewMode === 'replay');
+export const errMsg = (e) => String(e?.message || e || '未知错误');
+export const muted = (t, mono) => h('div', { class: mono ? 'mono t-caption t-muted' : 't-caption t-muted' }, t);
+export const fmtNum = (n) => (Number.isFinite(Number(n || 0)) ? Number(n || 0).toLocaleString('en-US') : '0');
+export const statusDot = (t = 'muted') => h('span', { class: `status-dot${t && t !== 'muted' && t !== 'neutral' ? ` is-${t}` : ''}` });
+export const stk = (...c) => h('div', { class: 'stack' }, ...c);
+export const fgrid = (...c) => h('div', { class: 'form-grid' }, ...c);
+export const rowBox = (g, ...c) => h('div', { class: 'row', style: g ? { gap: `${g}px` } : null }, ...c);
+export const spread = (...c) => h('div', { class: 'spread' }, ...c);
+export const warn = (ctx, m, el) => { ctx.store.toast(m, 'warn'); el?.focus?.(); return false; };
+export const intRange = (v, lo, hi) => { const n = Number(v); return Number.isInteger(n) && n >= lo && n <= hi; };
+export const sBtn = (l, cls, fn, dis, extra = null) => mkBtn(l, cls, fn, { ...(dis ? { disabled: true } : null), ...extra });
+export const subBtn = (l, dis) => h('button', { type: 'submit', class: 'btn btn-primary', disabled: Boolean(dis) }, l);
+export const extA = (href, text, cls = 'btn btn-sm') => h('a', { href, target: '_blank', rel: 'noopener noreferrer', class: cls }, text);
+export const headB = (title, tone, text, dot = false) => h('span', { class: 'row', style: { gap: '8px' } },
+  h('h3', null, title),
+  text != null ? renderBadge(tone, text, Boolean(dot)) : null);
+export const detailsBox = (sum, body) => h('div', { class: 'soft-panel stack' }, typeof sum === 'string' ? h('strong', { class: 'sub-head' }, sum) : sum, body);
+export const symTabs = (items, activeId, onChange) => {
+  const bar = renderTabs(items, activeId, onChange);
+  bar.className = 'subtabs sym-subtabs';
+  return bar;
+};
+export const tiles = (a) => h('div', { class: 'stat-grid' }, ...a.map(([l, v, s, t]) => renderStatTile(l, v, s, t)));
+export const telGrid = (items, cols = 4) => h('div', { class: cols === 3 ? 'sec-tel-grid is-3' : 'sec-tel-grid' },
+  ...items.map(([label, val, sub, tone]) => h('div', { class: `sec-tel-cell${tone && tone !== 'neutral' ? ` is-${tone}` : ''}` },
+    h('div', { class: 'sec-tel-label' }, label),
+    h('div', { class: 'sec-tel-val' }, val),
+    sub ? h('div', { class: 'sec-tel-sub mono' }, sub) : null)));
+export const mIn = (v, ph, dis, ex = {}) => mkInput({ class: 'input mono', value: v ?? '', placeholder: ph, disabled: dis, ...ex });
+export const nIn = (v, min, max, ph, dis) => mIn(v != null && v !== '' ? String(v) : '', ph, dis, { type: 'number', min, max });
+
+export const mkHead = (t, ...a) => {
+  const act = a.filter(Boolean);
+  return h('div', { class: 'spread', style: { width: '100%' } }, typeof t === 'string' ? h('h3', null, t) : t, act.length === 1 ? act[0] : act.length > 1 ? rowBox(8, ...act) : null);
+};
+export const mkField = (l, c, b, hint) => h('div', { class: 'field' }, b ? spread(h('label', null, l), b) : h('label', null, l), c, hint ? h('small', { class: 'hint' }, hint) : null);
+
+export function mkInput(attrs = {}) {
+  const v = attrs.value != null ? String(attrs.value) : '';
+  const el = h('input', { ...attrs, value: v });
+  el.value = v;
+  return el;
+}
+
+export function mkSelect(opts, curVal, extra = {}) {
+  const cur = String(curVal ?? '');
+  const list = cur && !opts.some((o) => String(o.value) === cur) ? [{ value: cur, label: cur.toUpperCase() }, ...opts] : opts;
+  return renderSelect(list.map((o) => [o.value, o.label]), curVal != null ? cur : (list[0]?.value ?? ''), extra);
+}
+
+export function mkSwitch(title, desc, checked, onChange, disabled = false) {
+  const chk = h('input', { type: 'checkbox', class: 'apple-switch', role: 'switch', checked: Boolean(checked), disabled: Boolean(disabled), onChange: onChange ? () => onChange(chk.checked) : null });
+  chk.checked = Boolean(checked);
+  return { row: renderSwitchRow(title, desc, chk), chk };
+}
+
+export function inlineToggle(checked, disabled, onToggle, aria) {
+  const chk = h('input', {
+    type: 'checkbox', class: 'apple-switch', role: 'switch', checked: Boolean(checked), disabled: Boolean(disabled),
+    ...(aria ? { 'aria-label': aria } : {}),
+    onChange: async () => {
+      const next = chk.checked;
+      chk.disabled = true;
+      try { await onToggle(next); }
+      catch { chk.checked = !next; }
+      finally { if (chk.isConnected !== false) chk.disabled = Boolean(disabled); }
+    },
+  });
+  chk.checked = Boolean(checked);
+  return chk;
+}
+
+export function mkSecret({ label, placeholder, hasSaved, savedText = '已保存', clearText = '', disabled = false }) {
+  const input = mkInput({ class: 'input mono', type: 'password', autocomplete: 'new-password', placeholder, disabled: Boolean(disabled) });
+  const clearChk = h('input', { type: 'checkbox', class: 'apple-switch', role: 'switch', disabled: Boolean(disabled), onChange: () => { if (clearChk.checked) input.value = ''; input.disabled = Boolean(disabled) || clearChk.checked; } });
+  const wrap = h('div', { class: 'stack', style: { gap: '6px' } },
+    mkField(label, h('div', { class: 'sec-input-row' }, input, renderPasswordToggle(input)), renderBadge(hasSaved ? 'ok' : 'muted', hasSaved ? savedText : '未配置')),
+    hasSaved && clearText ? h('label', { class: 'row t-caption t-muted', style: { gap: '8px', cursor: disabled ? 'not-allowed' : 'pointer' } }, clearChk, h('span', null, clearText)) : null
+  );
+  return { wrap, input, clearChk };
+}
+
+export function confirmModal(ctx, { title, message, confirmLabel = '确认删除', tone = 'danger', onConfirm }) {
+  const ok = mkBtn(confirmLabel, tone === 'danger' ? 'btn-danger' : 'btn-primary', async () => {
+    ok.disabled = true;
+    try { await onConfirm(); ctx.store.closeModal(); }
+    catch (e) { ctx.store.toast(`操作失败：${errMsg(e)}`, 'danger'); if (ok.isConnected !== false) ok.disabled = false; }
+  });
+  ctx.store.openModal(title, renderAlert(tone === 'danger' ? 'warn' : 'info', title, message), mkFoot(ctx, ok));
+}
+
+// Inline two-step risk gate for form modals so risky confirmation never clobbers the active form modal or typed drafts.
+export function createInlineRiskGate(saveBtn, { normalLabel, confirmLabel = '确认继续', tone = 'danger' }) {
+  const host = h('div', null);
+  let armed = false;
+
+  const disarm = () => {
+    if (!armed && !host.firstChild) return;
+    armed = false;
+    clearEl(host);
+    saveBtn.textContent = normalLabel;
+    saveBtn.className = 'btn btn-primary';
+  };
+
+  const arm = (title, message) => {
+    armed = true;
+    clearEl(host);
+    host.appendChild(h('div', { class: 'stack', style: { gap: '8px' } },
+      renderAlert('warn', title, message),
+      h('div', { class: 'row sec-row-end' }, mkBtn('取消风险确认', 'btn-sm btn-ghost', disarm))));
+    saveBtn.textContent = confirmLabel;
+    saveBtn.className = tone === 'danger' ? 'btn btn-danger' : 'btn btn-primary';
+  };
+
+  const bindInputs = (...els) => {
+    for (const el of els) {
+      if (!el?.addEventListener) continue;
+      el.addEventListener('input', disarm);
+      el.addEventListener('change', disarm);
+    }
+  };
+
+  return { host, isArmed: () => armed, arm, disarm, bindInputs };
+}
+
+export const renderLoadError = (title, err, onRetry) => renderCard(mkHead(title, onRetry ? mkBtn('重试', 'btn-sm btn-primary', onRetry) : null), renderAlert('danger', '数据加载失败', `${errMsg(err)}（未展示缓存空列表）`));
+
+export const validIpv4 = (ip) => { const ps = String(ip || '').trim().split('.'); return ps.length === 4 && ps.every((p) => /^\d{1,3}$/.test(p) && Number(p) <= 255); };
+export const validIpv4Cidr = (s) => { const t = String(s || '').trim(); const i = t.indexOf('/'); return i > 0 && validIpv4(t.slice(0, i)) && /^\d{1,2}$/.test(t.slice(i + 1)) && Number(t.slice(i + 1)) <= 32; };
+export const validIpv4OrCidr = (s) => (String(s || '').includes('/') ? validIpv4Cidr(s) : validIpv4(s));
+export const validCidrItem = (s) => {
+  const t = String(s || '').trim();
+  if (validIpv4Cidr(t)) return true;
+  const i = t.indexOf('/');
+  return i > 1 && t.includes(':') && /^[0-9a-fA-F:]+$/.test(t.slice(0, i)) && /^\d{1,3}$/.test(t.slice(i + 1)) && Number(t.slice(i + 1)) <= 128;
+};
+export const validCidrList = (s) => { const ps = String(s || '').trim().split(/[\s,]+/).filter(Boolean); return ps.length > 0 && ps.every(validCidrItem); };
+export const validPortSpec = (s, multi = false) => {
+  const ps = String(s || '').trim().split(multi ? /[\s,]+/ : /\0/).filter(Boolean);
+  return ps.length > 0 && ps.every((pt) => { const m = /^(\d{1,5})(?:[:-](\d{1,5}))?$/.exec(pt); if (!m) return false; const a = +m[1]; const b = m[2] ? +m[2] : a; return a >= 1 && a <= 65535 && b >= a && b <= 65535; });
+};
+export const validSafeName = (s, max = 128) => { const v = String(s || '').trim(); return v.length > 0 && v.length <= max && !UNSAFE_RE.test(v); };
+export const validHttpUrl = (u) => { const s = String(u || '').trim(); if (!s) return true; const l = s.toLowerCase(); return s.length <= 512 && !/[\s"'<>]/.test(s) && (l.startsWith(P_HTTP) || l.startsWith(P_HTTPS)); };
+export const utf8ByteLen = (s) => (typeof TextEncoder !== 'undefined' ? new TextEncoder().encode(String(s ?? '')).length : unescape(encodeURIComponent(String(s ?? ''))).length);
+export const fmtRemain = (exp) => { const d = Number(exp || 0) - Math.floor(Date.now() / 1000); return !exp || !Number.isFinite(d) ? '--' : d <= 0 ? '即将过期' : `剩余 ${fmtDuration(d)}`; };
+
+export function createRevMount(paintFn) {
+  const host = stk();
+  let rev = 0;
+  const refresh = async () => {
+    const my = ++rev;
+    try {
+      const node = await paintFn(refresh);
+      if (my !== rev) return;
+      clearEl(host);
+      if (node) host.appendChild(node);
+    } catch (e) {
+      if (my !== rev) return;
+      clearEl(host);
+      host.appendChild(renderLoadError('加载失败', e, refresh));
+    }
+  };
+  host._cleanup = () => { ++rev; };
+  return { host, refresh };
+}
+
+export async function installPkg(ctx, pkg, btn, label, reload) {
+  if (isReplay(ctx)) return;
+  const orig = btn.textContent;
+  btn.disabled = true;
+  btn.textContent = '安装中…';
+  try {
+    const r = await ctx.api.post('/api/system/packages', { action: 'install', package: pkg, name: pkg }, INSTALL_OPTS);
+    if (r?.ok === false || (r?.exit_code != null && Number(r.exit_code) !== 0)) throw new Error(r?.message || r?.error || r?.output || `退出码 ${r?.exit_code}`);
+    ctx.store.toast(`${label} 已安装`, 'ok');
+    await reload();
+  } catch (e) { ctx.store.toast(`安装失败：${errMsg(e)}`, 'danger'); } finally { if (btn.isConnected !== false) { btn.disabled = isReplay(ctx); btn.textContent = orig; } }
+}
+
+export const mkBusy = () => {
+  let n = 0;
+  return {
+    busy: () => n > 0,
+    track: async (fn) => { n += 1; try { return await fn(); } finally { n = Math.max(0, n - 1); } },
+  };
+};
+
+export function installBanner(ctx, title, desc, pkg, btnText, reload, dis, cls = 'btn-sm btn-primary', track = null) {
+  const b = sBtn(btnText, cls, () => (track ? track(() => installPkg(ctx, pkg, b, pkg, reload)) : installPkg(ctx, pkg, b, pkg, reload)), dis);
+  return h('div', { class: 'ota-box ota-box-hi spread' }, h('div', { class: 'stack', style: { gap: '2px' } }, h('strong', { class: 't-sub t-accent' }, title), muted(desc)), b);
+}
+
+export async function postAct(ctx, url, body, okMsg, reload, btn, opts = LONG_OPTS) {
+  if (isReplay(ctx)) return null;
+  if (btn) btn.disabled = true;
+  try {
+    const r = await ctx.api.post(url, body, opts);
+    ctx.store.toast(r?.message || okMsg, 'ok');
+    if (reload) await reload();
+    return r;
+  } catch (e) { ctx.store.toast(`操作失败：${errMsg(e)}`, 'danger'); return null; } finally { if (btn && btn.isConnected !== false) btn.disabled = isReplay(ctx); }
+}
+
+export const cfmBtn = (ctx, lbl, title, message, url, body, okMsg, reload, dis, confirmLabel = '确认删除', track = null) =>
+  sBtn(lbl, 'btn-sm btn-danger', () => confirmModal(ctx, {
+    title, message, confirmLabel,
+    onConfirm: () => {
+      const op = async () => { const r = await ctx.api.post(url, body, LONG_OPTS); ctx.store.toast(r?.message || okMsg, 'ok'); await reload(); };
+      return track ? track(op) : op();
+    },
+  }), dis, { style: ACT_BTN_STYLE });
+
+export const rightOps = (...btns) => h('div', { class: 'row sec-row-end' }, ...btns.filter(Boolean));
+export const editDel = (onEdit, delBtn, dis) => rightOps(sBtn('编辑', 'btn-sm', onEdit, dis, { style: ACT_BTN_STYLE }), delBtn);
+
+// Shared table/rule utilities used by firewall, nat & wireguard views
+export const clean = (v) => String(v ?? '').replace(/[\t\r\n]+/g, ' ').trim();
+export const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+export const devLbl = (c, fb = '在线设备') => (c.hostname && c.hostname !== '*' ? c.hostname : fb);
+export const passTrack = (fn) => fn();
+
+export function readSecTabParam(ctx, subRoute, validTabs, fallback) {
+  const fromQs = (raw) => {
+    const s = String(raw || '');
+    const i = s.indexOf('?');
+    if (i < 0) return '';
+    try { return String(new URLSearchParams(s.slice(i + 1)).get('tab') || '').trim().toLowerCase(); } catch (_) { return ''; }
+  };
+  for (const src of [subRoute, ctx?.store?.getState?.()?.route?.hash, globalThis.location?.hash, globalThis.location?.search]) {
+    const v = fromQs(src);
+    if (v && validTabs.includes(v)) return v;
+  }
+  return fallback;
+}
+
+export function normProto(p) {
+  const s = String(p ?? '').toLowerCase().trim();
+  if (!s || s === 'all' || s === 'any') return 'all';
+  if (s === 'tcp+udp' || s === 'tcp_udp' || s === 'both' || s === 'tcp/udp' || (s.includes('tcp') && s.includes('udp'))) return 'tcp udp';
+  return s;
+}
+export const protoLbl = (p) => { const n = normProto(p); return n === 'tcp udp' ? 'TCP/UDP' : n === 'all' ? '全部' : n.toUpperCase(); };
+export const policyB = (p) => {
+  const u = String(p || 'REJECT').toUpperCase();
+  const tone = u === 'ACCEPT' ? 'ok' : u === 'DROP' ? 'danger' : u === 'REJECT' ? 'warn' : 'muted';
+  const el = renderBadge(tone, u, true);
+  el.className = `${el.className} sec-policy`;
+  return el;
+};
+export const zoneTag = (n, _dest) => {
+  const r = String(n ?? '').trim();
+  let tone = 'info';
+  let label = r.toUpperCase();
+  if (!r) { tone = 'muted'; label = '本机'; }
+  else if (r === '*' || r === 'any') { tone = 'muted'; label = '任意'; }
+  else {
+    const l = r.toLowerCase();
+    tone = l === 'lan' ? 'ok' : l === 'wan' ? 'danger' : 'info';
+  }
+  const el = renderBadge(tone, label);
+  el.className = `${el.className} sec-zone`;
+  return el;
+};
+
+export const trackedCfmBtn = (track, ctx, lbl, title, message, url, body, okMsg, reload, dis, confirmLabel = '确认删除') =>
+  sBtn(lbl, 'btn-sm btn-danger', () => confirmModal(ctx, {
+    title, message, confirmLabel,
+    onConfirm: () => track(async () => { const r = await ctx.api.post(url, body, LONG_OPTS); ctx.store.toast(r?.message || okMsg, 'ok'); await reload(); }),
+  }), dis, { style: ACT_BTN_STYLE });
+
+export const toggleCell = (ctx, url, bodyFn, nameFn, reload, rp, track = passTrack) => ({
+  label: '启用',
+  render: (r) => inlineToggle(r.enabled !== false, rp, (next) => track(async () => {
+    try {
+      await ctx.api.post(url, bodyFn(r, next), LONG_OPTS);
+      ctx.store.toast(`${nameFn(r)}已${next ? '启用' : '停用'}`, 'ok');
+      await reload();
+    } catch (e) { ctx.store.toast(`切换失败：${errMsg(e)}`, 'danger'); throw e; }
+  })),
+});
+
+// Filter the already-rendered cells only. Keep row actions, draft forms and drawer handles mounted.
+export function tableFinder(state, key, label, cols, rows, empty) {
+  const table = renderDataTable(cols, rows, empty);
+  if (!rows?.length) return table;
+  const matches = h('span', { class: 'mono t-caption t-muted', 'aria-live': 'polite' });
+  const field = h('input', { type: 'search', class: 'input', placeholder: label,
+    'aria-label': label, autocomplete: 'off', value: state[key] || '' });
+  const apply = () => {
+    const term = String(field.value || '').trim().toLowerCase();
+    state[key] = field.value || '';
+    let count = 0;
+    for (const tr of table.querySelectorAll?.('tbody tr') || []) {
+      const show = !term || [...tr.cells].slice(0, -1).some(cell => cell.textContent.toLowerCase().includes(term));
+      tr.hidden = !show;
+      if (show) count++;
+    }
+    matches.textContent = term ? (count ? count + ' / ' + rows.length : '无匹配项') : rows.length + ' 项';
+  };
+  field.addEventListener('input', apply);
+  apply();
+  return h('div', { class: 'stack sec-find' },
+    h('div', { class: 'sec-find-bar' }, field, matches), table);
+}
+
+export function securityDesk(...content) {
+  return h('div', { class: 'stack sec-desk' }, ...content);
+}

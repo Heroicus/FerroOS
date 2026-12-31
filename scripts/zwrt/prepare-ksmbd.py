@@ -11,7 +11,13 @@ import subprocess
 import sys
 
 FEED = Path("feeds/packages/net/ksmbd-tools/files/ksmbd.init")
+TEMPLATE = Path("feeds/packages/net/ksmbd-tools/files/ksmbd.conf.template")
 POLICY = Path("target/linux/zte/zx279133/base-files/lib/functions/zwrt-ksmbd.sh")
+TEMPLATE_TUNING = (
+    ("smb2 max credits", "512"),
+    ("smb2 max read", "1048576"),
+    ("smb2 max write", "1048576"),
+)
 LOAD = """
 # ZWRT: ksmbd on demand
 zwrt_ondemand=0
@@ -73,6 +79,30 @@ def integrate(text: str) -> str:
     return text
 
 
+def integrate_template(text: str) -> str:
+    """Ensure [global] carries SMB3 multi-credit & 1 MiB I/O tuning for BTTL SEC PD0."""
+    header = re.search(r"(?im)^[ \t]*\[global\][ \t]*$", text)
+    if header is None:
+        raise ValueError("ksmbd.conf.template is missing a [global] section")
+    next_sec = re.search(r"(?m)^[ \t]*\[[^\]\n]+\][ \t]*$", text[header.end():])
+    sec_end = header.end() + next_sec.start() if next_sec is not None else len(text)
+    global_body = text[header.end():sec_end]
+
+    missing = []
+    for key, val in TEMPLATE_TUNING:
+        pat = re.compile(rf"(?im)^[ \t]*{re.escape(key)}[ \t]*=")
+        if not pat.search(global_body):
+            missing.append(f"\t{key} = {val}\n")
+    if not missing:
+        return text
+
+    prefix = text[:sec_end]
+    suffix = text[sec_end:]
+    if prefix and not prefix.endswith("\n"):
+        prefix += "\n"
+    return prefix + "".join(missing) + suffix
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--root", default=".", type=Path)
@@ -91,6 +121,20 @@ def main() -> int:
         feed.write_text(after, encoding="utf-8")
         if feed.read_text(encoding="utf-8") != after:
             raise OSError("could not verify ksmbd feed write")
+
+    tpl = root / TEMPLATE
+    if tpl.is_file():
+        if not tpl.resolve().is_relative_to(root):
+            raise ValueError("ksmbd.conf.template resolves outside root")
+        before_tpl = tpl.read_text(encoding="utf-8")
+        after_tpl = integrate_template(before_tpl)
+        if after_tpl != before_tpl:
+            if args.check:
+                raise ValueError("ksmbd template SMB3 multi-credit tuning not applied")
+            tpl.write_text(after_tpl, encoding="utf-8")
+            if tpl.read_text(encoding="utf-8") != after_tpl:
+                raise OSError("could not verify ksmbd template write")
+
     print(f"Verified G100 on-demand service hooks: {feed}")
     return 0
 

@@ -1,0 +1,269 @@
+From: FerroOS <dev@ferroos.local>
+Subject: [PATCH] wifi: mt76: mt7996: per-link MLO telemetry and guaranteed SR scene-detection init
+
+1. True Per-Link MLO Telemetry (W3A):
+   - Add lock-free atomic_t tx_retries / tx_failed (plus _last/_base for
+     link-removal accounting) to struct mt7996_sta_link, zero-initialized on
+     link init in mt7996_mac_sta_init_link().
+   - In mt7996_mac_tx_free(), attribute non-zero tx_retries and tx_failed
+     counters to the exact per-link msta_link resolved from wcid alongside
+     station-level msta counters.
+   - In mt7996_link_sta_statistics(), export per-link ACK RSSI (ack_signal
+     and avg_ack_signal using the existing negated EWMA convention) when
+     valid, export per-link tx_retries and tx_failed on every link (not only
+     deflink_id), and export per-link rx_bytes / rx_packets / tx_packets
+     from wcid->stats whenever non-zero.
+2. Guaranteed SR Scene-Detection Init on AP Bringup (W2A):
+   - Expose mt7996_mcu_sr_scene_detect_enabled() from mt7996/mcu.c.
+   - In mt7996_link_info_changed(), invoke mt7996_mcu_add_obss_spr() once
+     per phy on AP beacon activation (BSS_CHANGED_BEACON_ENABLED with
+     info->enable_beacon) when sr_scene_detect is enabled and
+     BSS_CHANGED_HE_OBSS_PD did not fire, guarded by phy->sr_sd_inited
+     (cleared on phy stop and L1/full reset) to avoid MCU spam.
+
+---
+diff --git a/mt7996/mac.c b/mt7996/mac.c
+index 29a8d9a..b8c1d2b 100644
+--- a/mt7996/mac.c
++++ b/mt7996/mac.c
+@@ -1900,8 +1900,21 @@ next:
+ 			tx_retries = tx_count ? tx_count - 1 : 0;
+ 			tx_failed = tx_retries + !!stat;
+ 
+-			atomic_add(tx_retries, &msta->tx_retries);
+-			atomic_add(tx_failed, &msta->tx_failed);
++			if (tx_retries || tx_failed) {
++				struct mt7996_sta_link *msta_link;
++
++				msta_link = container_of(wcid,
++							 struct mt7996_sta_link,
++							 wcid);
++				if (tx_retries) {
++					atomic_add(tx_retries, &msta->tx_retries);
++					atomic_add(tx_retries, &msta_link->tx_retries);
++				}
++				if (tx_failed) {
++					atomic_add(tx_failed, &msta->tx_failed);
++					atomic_add(tx_failed, &msta_link->tx_failed);
++				}
++			}
+ 			continue;
+ 		}
+ 
+@@ -3443,6 +3456,7 @@ void mt7996_mac_reset_work(struct work_struct *work)
+ 	mt7996_for_each_phy(dev, phy) {
+ 		mt76_abort_roc(phy->mt76);
+ 		set_bit(MT76_RESET, &phy->mt76->state);
++		phy->sr_sd_inited = false;
+ 		cancel_delayed_work_sync(&phy->mt76->mac_work);
+ 	}
+ 
+diff --git a/mt7996/main.c b/mt7996/main.c
+index 665d7bc..4b418b5 100644
+--- a/mt7996/main.c
++++ b/mt7996/main.c
+@@ -107,6 +107,7 @@ static void mt7996_stop_phy(struct mt7996_phy *phy)
+ 	mt7996_mcu_rdd_resume_tx(phy);
+ 	mt7996_mcu_set_radio_en(phy, false);
+ 
++	phy->sr_sd_inited = false;
+ 	clear_bit(MT76_STATE_RUNNING, &phy->mt76->state);
+ 
+ 	mutex_unlock(&dev->mt76.mutex);
+@@ -1876,8 +1877,18 @@ mt7996_link_info_changed(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
+ 	if (changed & (BSS_CHANGED_QOS | BSS_CHANGED_BEACON_ENABLED))
+ 		mt7996_mcu_set_tx(dev, vif, info);
+ 
+-	if (changed & BSS_CHANGED_HE_OBSS_PD)
+-		mt7996_mcu_add_obss_spr(phy, link, &info->he_obss_pd);
++	if (changed & BSS_CHANGED_HE_OBSS_PD) {
++		if (!mt7996_mcu_add_obss_spr(phy, link, &info->he_obss_pd))
++			phy->sr_sd_inited = true;
++	} else if ((changed & BSS_CHANGED_BEACON_ENABLED) &&
++		   info->enable_beacon &&
++		   vif->type == NL80211_IFTYPE_AP &&
++		   !link->mt76.offchannel &&
++		   !phy->sr_sd_inited &&
++		   mt7996_mcu_sr_scene_detect_enabled()) {
++		if (!mt7996_mcu_add_obss_spr(phy, link, &info->he_obss_pd))
++			phy->sr_sd_inited = true;
++	}
+ 
+ 	if (changed & BSS_CHANGED_HE_BSS_COLOR) {
+ 		if ((vif->type == NL80211_IFTYPE_AP &&
+@@ -2312,8 +2323,15 @@ mt7996_mac_sta_init_link(struct mt7996_dev *dev,
+ 
+ 	mt7996_sta_link_hdr_trans_set(msta, msta_link);
+ 
++	msta_link->ack_signal = 0;
+ 	ewma_avg_signal_init(&msta_link->avg_ack_signal);
+ 	ewma_signal_init(&msta_link->wcid.rssi);
++	atomic_set(&msta_link->tx_retries, 0);
++	atomic_set(&msta_link->tx_failed, 0);
++	msta_link->tx_retries_last = 0;
++	msta_link->tx_failed_last = 0;
++	msta_link->tx_retries_base = 0;
++	msta_link->tx_failed_base = 0;
+ 	msta_link->airtime_tx = 0;
+ 	msta_link->airtime_rx = 0;
+ 
+@@ -3489,8 +3507,11 @@ mt7996_mac_sta_links_stats_reset(struct mt7996_dev *dev,
+ 		struct mt7996_sta_link *msta_link;
+ 
+ 		msta_link = mt7996_sta_link_protected(dev, msta, link_id);
+-		if (msta_link)
++		if (msta_link) {
+ 			msta_link->tx_bytes_base = msta_link->tx_bytes_last;
++			msta_link->tx_failed_base = msta_link->tx_failed_last;
++			msta_link->tx_retries_base = msta_link->tx_retries_last;
++		}
+ 	}
+ }
+ 
+@@ -4305,8 +4326,13 @@ static void mt7996_link_sta_statistics(struct ieee80211_hw *hw,
+ 				       struct ieee80211_link_sta *link_sta,
+ 				       struct link_station_info *link_sinfo)
+ {
++	struct mt7996_dev *dev = mt7996_hw_dev(hw);
+ 	struct mt7996_sta *msta = (struct mt7996_sta *)link_sta->sta->drv_priv;
+ 	struct mt7996_sta_link *msta_link;
++	struct mt76_wcid *wcid;
++	u64 rx_bytes;
++	u32 rx_packets, tx_packets;
++	int ack_signal;
+ 
+ 	rcu_read_lock();
+ 
+@@ -4314,43 +4340,59 @@ static void mt7996_link_sta_statistics(struct ieee80211_hw *hw,
+ 	if (!msta_link)
+ 		goto out;
+ 
+-	if (mt7996_wcid_txrate_get(&msta_link->wcid, &link_sinfo->txrate))
+-		link_sinfo->filled |= BIT_ULL(NL80211_STA_INFO_TX_BITRATE);
++	wcid = &msta_link->wcid;
+ 
+-	if (mt7996_zte_woe_rx_enabled(mt7996_hw_dev(hw))) {
+-		struct mt7996_dev *dev = mt7996_hw_dev(hw);
+-		struct mt76_wcid *wcid = &msta_link->wcid;
++	if (mt7996_wcid_txrate_get(wcid, &link_sinfo->txrate))
++		link_sinfo->filled |= BIT_ULL(NL80211_STA_INFO_TX_BITRATE);
+ 
++	if (mt7996_zte_woe_rx_enabled(dev)) {
+ 		spin_lock_bh(&dev->mt76.rx_lock);
+ 		link_sinfo->rxrate = wcid->rx_rate;
+ 		spin_unlock_bh(&dev->mt76.rx_lock);
+ 		if (link_sinfo->rxrate.legacy || link_sinfo->rxrate.flags)
+ 			link_sinfo->filled |= BIT_ULL(NL80211_STA_INFO_RX_BITRATE);
+-		if (wcid->stats.rx_packets > 0) {
+-			link_sinfo->rx_bytes = wcid->stats.rx_bytes;
+-			link_sinfo->rx_packets = wcid->stats.rx_packets;
+-			link_sinfo->filled |= BIT_ULL(NL80211_STA_INFO_RX_BYTES64) |
+-					      BIT_ULL(NL80211_STA_INFO_RX_PACKETS);
+-		}
+-		if (wcid->stats.tx_packets > 0) {
+-			link_sinfo->tx_packets = wcid->stats.tx_packets;
+-			link_sinfo->filled |= BIT_ULL(NL80211_STA_INFO_TX_PACKETS);
+-		}
+ 	}
+ 
+-	msta_link->tx_bytes_last = READ_ONCE(msta_link->wcid.stats.tx_bytes);
++	rx_bytes = READ_ONCE(wcid->stats.rx_bytes);
++	if (rx_bytes) {
++		link_sinfo->rx_bytes = rx_bytes;
++		link_sinfo->filled |= BIT_ULL(NL80211_STA_INFO_RX_BYTES64);
++	}
++	rx_packets = READ_ONCE(wcid->stats.rx_packets);
++	if (rx_packets) {
++		link_sinfo->rx_packets = rx_packets;
++		link_sinfo->filled |= BIT_ULL(NL80211_STA_INFO_RX_PACKETS);
++	}
++	tx_packets = READ_ONCE(wcid->stats.tx_packets);
++	if (tx_packets) {
++		link_sinfo->tx_packets = tx_packets;
++		link_sinfo->filled |= BIT_ULL(NL80211_STA_INFO_TX_PACKETS);
++	}
++
++	msta_link->tx_bytes_last = READ_ONCE(wcid->stats.tx_bytes);
+ 	link_sinfo->tx_bytes = msta_link->tx_bytes_last -
+ 			       msta_link->tx_bytes_base;
+ 	link_sinfo->filled |= BIT_ULL(NL80211_STA_INFO_TX_BYTES64);
+ 
+-	if (link_sta->link_id == msta->deflink_id) {
+-		msta->tx_failed_last = atomic_read(&msta->tx_failed);
+-		msta->tx_retries_last = atomic_read(&msta->tx_retries);
+-		link_sinfo->tx_failed = msta->tx_failed_last -
+-					msta->tx_failed_base;
+-		link_sinfo->tx_retries = msta->tx_retries_last -
+-					 msta->tx_retries_base;
++	ack_signal = READ_ONCE(msta_link->ack_signal);
++	if (ack_signal < 0 && ack_signal > -128) {
++		unsigned long avg_ack =
++			ewma_avg_signal_read(&msta_link->avg_ack_signal);
++
++		link_sinfo->ack_signal = (s8)ack_signal;
++		link_sinfo->filled |= BIT_ULL(NL80211_STA_INFO_ACK_SIGNAL);
++		if (avg_ack > 0 && avg_ack < 128) {
++			link_sinfo->avg_ack_signal = -(s8)avg_ack;
++			link_sinfo->filled |= BIT_ULL(NL80211_STA_INFO_ACK_SIGNAL_AVG);
++		}
+ 	}
++
++	msta_link->tx_failed_last = atomic_read(&msta_link->tx_failed);
++	msta_link->tx_retries_last = atomic_read(&msta_link->tx_retries);
++	link_sinfo->tx_failed = msta_link->tx_failed_last -
++				msta_link->tx_failed_base;
++	link_sinfo->tx_retries = msta_link->tx_retries_last -
++				 msta_link->tx_retries_base;
+ 	link_sinfo->filled |= BIT_ULL(NL80211_STA_INFO_TX_FAILED) |
+ 			      BIT_ULL(NL80211_STA_INFO_TX_RETRIES);
+ 
+diff --git a/mt7996/mcu.c b/mt7996/mcu.c
+index 89d0fe6..64c97d9 100644
+--- a/mt7996/mcu.c
++++ b/mt7996/mcu.c
+@@ -142,6 +142,11 @@ static bool sr_scene_detect = true;
+ module_param(sr_scene_detect, bool, 0644);
+ MODULE_PARM_DESC(sr_scene_detect, "Enable firmware scene detection algorithm");
+ 
++bool mt7996_mcu_sr_scene_detect_enabled(void)
++{
++	return sr_scene_detect;
++}
++
+ static u8
+ mt7996_mcu_get_sta_nss(u16 mcs_map)
+ {
+diff --git a/mt7996/mt7996.h b/mt7996/mt7996.h
+index b2237e1..ec66dc4 100644
+--- a/mt7996/mt7996.h
++++ b/mt7996/mt7996.h
+@@ -328,6 +328,13 @@ struct mt7996_sta_link {
+ 	u64 tx_bytes_last;
+ 	u64 tx_bytes_base;
+ 
++	atomic_t tx_retries;
++	atomic_t tx_failed;
++	u32 tx_retries_last;
++	u32 tx_failed_last;
++	u32 tx_retries_base;
++	u32 tx_failed_base;
++
+ 	unsigned long changed;
+ 
+ 	struct mt76_connac_sta_key_conf bip;
+@@ -716,6 +723,7 @@ struct mt7996_phy {
+ 	bool radar_required;
+ 	bool offchan_bcn_stopped;
+ 	bool fw_offchannel;
++	bool sr_sd_inited;
+ };
+ 
+ struct mt7996_dev {
+@@ -1184,6 +1192,7 @@ bool mt7996_mcu_mld_reconf_countable(const struct ieee80211_bss_conf *link_conf)
+ int mt7996_mcu_beacon_inband_discov(struct mt7996_dev *dev,
+ 				    struct ieee80211_bss_conf *link_conf,
+ 				    struct mt7996_vif_link *link);
++bool mt7996_mcu_sr_scene_detect_enabled(void);
+ int mt7996_mcu_add_obss_spr(struct mt7996_phy *phy,
+ 			    struct mt7996_vif_link *link,
+ 			    struct ieee80211_he_obss_pd *he_obss_pd);

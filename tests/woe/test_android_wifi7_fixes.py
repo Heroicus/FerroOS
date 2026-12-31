@@ -488,7 +488,7 @@ int main(void)
 
     def test_target_build_preserves_firmware_and_woe_hooks(self):
         mk = MT76_MAKEFILE.read_text()
-        self.assertIn("PKG_RELEASE:=$(if $(CONFIG_TARGET_zte_zx279133),53,4)", mk)
+        self.assertIn("PKG_RELEASE:=$(if $(CONFIG_TARGET_zte_zx279133),55,4)", mk)
         self.assertIn("PKG_SOURCE_DATE:=2026-12-17", mk)
         self.assertIn("PKG_SOURCE_VERSION:=8ff5a5a13ace9dc7156bd53644243b30d9ef7df9", mk)
         self.assertIn("PKG_MIRROR_HASH:=0d3830403a1e03c10671eedf0cce4ad17f71132f69377de5bc839f2c2fea5e21", mk)

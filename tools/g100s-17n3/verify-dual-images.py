@@ -22,9 +22,9 @@ LIMIT = 15 * 1024 * 1024
 KEY = "etc/apk/keys/public-key.pem"
 OTA_KEY = "usr/share/zte-ota/keys/release-current.pub"
 SOURCE_KEY = Path(__file__).resolve().parents[2] / "package/zte/zte-core/files" / OTA_KEY
-VERSION = "6.3.1"
+VERSION = "6.4.0"
 WIRE_VERSION = VERSION
-SEQUENCE = 631
+SEQUENCE = 640
 FEED_COMPAT_PACKAGES = frozenset({
     "libxtables12", "libip4tc2", "libip6tc2",
     "libiptext0", "libiptext6-0", "libiptext-nft0",
@@ -537,13 +537,13 @@ def manifest(path):
     # Kernel and in-tree Linux kmods share LINUX_RELEASE for this build;
     # out-of-tree kmod-mac80211 and kmod-mt7996e
     # carry their own package release counters.
-    for name, minimum in (("kernel", 42), ("kmod-zte-npu", 42), ("kmod-zte-npu-pon", 42),
-                          ("kmod-zte-zx279201", 42), ("kmod-nf-flow", 42),
-                          ("kmod-nft-offload", 42), ("kmod-npu-tun", 42),
-                          ("kmod-fs-ksmbd", 42),
-                          ("kmod-fs-cifs", 42), ("kmod-fs-netfs", 42),
-                          ("kmod-fs-ntfs3", 42),
-                          ("kmod-mt7996e", 53), ("kmod-cfg80211", 17), ("kmod-mac80211", 17),
+    for name, minimum in (("kernel", 43), ("kmod-zte-npu", 43), ("kmod-zte-npu-pon", 43),
+                          ("kmod-zte-zx279201", 43), ("kmod-nf-flow", 43),
+                          ("kmod-nft-offload", 43), ("kmod-npu-tun", 43),
+                          ("kmod-fs-ksmbd", 43),
+                          ("kmod-fs-cifs", 43), ("kmod-fs-netfs", 43),
+                          ("kmod-fs-ntfs3", 43),
+                          ("kmod-mt7996e", 55), ("kmod-cfg80211", 17), ("kmod-mac80211", 17),
                           ("wpad-openssl", 24),
                           ("hostapd-common", 24), ("wifi-scripts", 17),
                           ("usteer", 6), ("zte-core", 1), ("ferro-web", 1), ("zte-miniolt", 6),

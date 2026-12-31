@@ -25,6 +25,10 @@ pub const DEFAULT_MTU_FOU: u16 = 1400;
 pub const DEFAULT_MSS_FOU: u16 = 1360;
 pub const DEFAULT_MTU_IP6TNL: u16 = 1420;
 pub const DEFAULT_MSS_IP6TNL: u16 = 1380;
+pub const DEFAULT_MTU_SEC_UDP_V4: u16 = 1432;
+pub const DEFAULT_MSS_SEC_UDP_V4: u16 = 1372;
+pub const DEFAULT_MTU_SEC_UDP_V6: u16 = 1412;
+pub const DEFAULT_MSS_SEC_UDP_V6: u16 = 1352;
 pub const DEFAULT_CLASH_API_URL: &str = "http://127.0.0.1:9090";
 pub const DEFAULT_CLASH_CONFIG_PATH: &str = "/etc/mihomo/config.yaml";
 pub const DEFAULT_CLASH_VPS_GROUP: &str = "NPU-VPS";
@@ -39,6 +43,8 @@ pub enum CarrierMode {
     Gue,
     /// Fixed 40B outer IPv6 (`ip -6 tunnel mode ipip6 encaplimit none`), 100% HW offloaded TODAY via `319`+`340`+`380`.
     Ip6Tnl,
+    /// Phase-2 `IDM <-> BTTL SEC` encrypted + obfuscated arbitrary-port UDP-GCM fastpath.
+    SecUdp,
 }
 
 impl CarrierMode {
@@ -47,6 +53,7 @@ impl CarrierMode {
             Self::Fou => "fou",
             Self::Gue => "gue",
             Self::Ip6Tnl => "ip6tnl",
+            Self::SecUdp => "sec-udp",
         }
     }
 
@@ -55,6 +62,7 @@ impl CarrierMode {
             Self::Fou => 1,
             Self::Gue => 2,
             Self::Ip6Tnl => 3,
+            Self::SecUdp => 4,
         }
     }
 
@@ -63,6 +71,7 @@ impl CarrierMode {
             1 => Some(Self::Fou),
             2 => Some(Self::Gue),
             3 => Some(Self::Ip6Tnl),
+            4 => Some(Self::SecUdp),
             _ => None,
         }
     }
@@ -72,16 +81,39 @@ impl CarrierMode {
             "fou" | "udp" | "udp-fou" => Some(Self::Fou),
             "gue" | "udp-gue" => Some(Self::Gue),
             "ip6tnl" | "4in6" | "ipip6" => Some(Self::Ip6Tnl),
+            "sec-udp" | "secudp" | "sec_udp" => Some(Self::SecUdp),
             _ => None,
         }
     }
 
     pub fn default_mtu_mss(self) -> (u16, u16) {
+        self.default_mtu_mss_for_outer(false)
+    }
+
+    pub fn default_mtu_mss_for_outer(self, ipv6_outer: bool) -> (u16, u16) {
         match self {
             Self::Fou | Self::Gue => (DEFAULT_MTU_FOU, DEFAULT_MSS_FOU),
             Self::Ip6Tnl => (DEFAULT_MTU_IP6TNL, DEFAULT_MSS_IP6TNL),
+            Self::SecUdp if ipv6_outer => (DEFAULT_MTU_SEC_UDP_V6, DEFAULT_MSS_SEC_UDP_V6),
+            Self::SecUdp => (DEFAULT_MTU_SEC_UDP_V4, DEFAULT_MSS_SEC_UDP_V4),
         }
     }
+}
+
+/// Returns `true` when a `SecUdp` configuration targets an IPv6 outer endpoint
+/// (`server_v6` configured and `server_v4` absent).
+pub fn sec_udp_uses_ipv6_outer(cfg: &NpuProxyConfig) -> bool {
+    let has_v4 = cfg
+        .server_v4
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|s| !s.is_empty());
+    let has_v6 = cfg
+        .server_v6
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|s| !s.is_empty());
+    !has_v4 && has_v6
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -386,6 +418,29 @@ pub fn validate_for_bringup(cfg: &NpuProxyConfig) -> Result<(), String> {
                 return Err("IPv6 4in6 模式需要配置 VPS 公网 IPv6 地址 (server_v6)".to_string());
             }
         }
+        CarrierMode::SecUdp => {
+            let has_v4 = cfg
+                .server_v4
+                .as_deref()
+                .map(str::trim)
+                .is_some_and(|s| !s.is_empty());
+            let has_v6 = cfg
+                .server_v6
+                .as_deref()
+                .map(str::trim)
+                .is_some_and(|s| !s.is_empty());
+            if !has_v4 && !has_v6 {
+                return Err(
+                    "SecUDP 加密隧道模式需要配置 VPS 公网 IPv4 (server_v4) 或 IPv6 (server_v6)"
+                        .to_string(),
+                );
+            }
+            if cfg.psk.trim().is_empty() {
+                return Err(
+                    "SecUDP 加密隧道模式必须配置非空预共享密钥 (psk)".to_string(),
+                );
+            }
+        }
     }
     Ok(())
 }
@@ -461,7 +516,9 @@ pub fn load_config(root: &Path) -> Result<NpuProxyConfig, String> {
     {
         cfg.route_table = rt;
     }
-    let (def_mtu, def_mss) = cfg.carrier.default_mtu_mss();
+    let (def_mtu, def_mss) = cfg
+        .carrier
+        .default_mtu_mss_for_outer(sec_udp_uses_ipv6_outer(&cfg));
     cfg.mtu = pkg
         .get(&s, "mtu")
         .and_then(|v| v.parse::<u16>().ok())

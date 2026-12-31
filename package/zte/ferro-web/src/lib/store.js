@@ -23,7 +23,7 @@ const ROOT_ATTR_KEYS = ['theme', 'density', 'viewMode', 'modal', 'drawer', 'cmdk
 const THEME_COLORS = { dark: '#09090B', light: '#FAFAFA' };
 
 function isDesktopViewport() {
-  return typeof window !== 'undefined' && typeof window.innerWidth === 'number' && window.innerWidth > 820;
+  return typeof window !== 'undefined' && typeof window.innerWidth === 'number' && window.innerWidth > 1120;
 }
 
 function applyRootAttrs(state) {
@@ -35,7 +35,11 @@ function applyRootAttrs(state) {
   const themeMeta = document.querySelector?.('meta[name="theme-color"]');
   if (themeMeta) themeMeta.setAttribute('content', state.theme === 'dark' ? THEME_COLORS.dark : THEME_COLORS.light);
   const overlayOpen = Boolean(
-    state.modal?.open || state.drawer?.open || state.cmdkOpen || (state.mobileNavOpen && !isDesktopViewport())
+    state.modal?.open
+    || state.drawer?.open
+    || state.cmdkOpen
+    || root.hasAttribute?.('data-logout-open')
+    || (state.mobileNavOpen && !isDesktopViewport())
   );
   root.classList?.toggle?.('is-overlay-open', overlayOpen);
 }

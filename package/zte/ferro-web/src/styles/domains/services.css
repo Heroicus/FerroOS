@@ -1,0 +1,228 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
+/* FerroOS 6.2.0 — Domain: Services (LAN, DHCP, DNS, DDNS, Socat, UPnP, Storage, Tools) */
+
+/* Intranet Services & macOS App Store Cards (#18) */
+.svc-kpi-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; align-items: stretch; }
+.svc-kpi-val-compact { font-size: 14px; font-weight: 650; color: var(--ink-1); margin-top: 4px; overflow-wrap: anywhere; }
+.svc-matrix { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; align-items: stretch; }
+.svc-card { display: flex; flex-direction: column; gap: 10px; padding: 12px 15px; border-radius: 14px; background: var(--row-bg); border: 0.5px solid var(--row-border); min-width: 0; }
+.svc-card-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 8px; min-width: 0; }
+.svc-card-title { display: flex; align-items: center; gap: 8px; min-width: 0; flex: 1; }
+.svc-card-title > strong { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.svc-card-foot { margin-top: auto; padding-top: 8px; border-top: 1px solid var(--divider); display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+.svc-card-ops { margin-left: auto; display: inline-flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.ep-chip { display: inline-flex; align-items: center; gap: 6px; max-width: 100%; padding: 5px 9.5px; border-radius: 8px; background: var(--chip-bg); border: 0.5px solid var(--chip-border); font-family: var(--font-mono); font-size: 12px; color: var(--ink-1); overflow-wrap: anywhere; }
+button.ep-chip:hover { border-color: var(--accent-blue); color: var(--accent-blue); background: var(--accent-soft); }
+.stor-meter { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+.stor-bar { width: 100%; height: 6px; border-radius: var(--r-pill); background: var(--bar-track); overflow: hidden; }
+.stor-bar > i { display: block; height: 100%; border-radius: var(--r-pill); background: var(--accent-blue); }
+.stor-bar > i.is-ok { background: var(--accent-emerald); }
+.stor-bar > i.is-warn { background: var(--accent-amber); }
+.stor-bar > i.is-danger { background: var(--accent-red); }
+.svc-chip { display: inline-flex; align-items: center; gap: 6px; height: 26px; padding: 0 4px 0 9px; border-radius: 6.5px; background: var(--accent-soft); border: 0.5px solid var(--accent-line); color: var(--accent-blue); font-size: 12px; max-width: 100%; }
+.svc-chip-x { width: 20px; height: 20px; padding: 0; border: 0; border-radius: 5px; background: transparent; color: inherit; font-weight: 650; display: inline-grid; place-items: center; }
+.svc-inline-bar { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; min-width: 0; max-width: 100%; }
+.svc-inline-bar > .input { flex: 1 1 200px; min-width: 0; }
+.svc-banner-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
+.svc-banner-row > .alert { flex: 1 1 220px; min-width: 0; }
+.svc-pwd-row { display: flex; align-items: center; gap: 6px; flex-wrap: nowrap; min-width: 0; }
+.svc-pwd-row > .input { flex: 1; min-width: 0; }
+@media (max-width: 820px) {
+  .svc-matrix {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 10px;
+  }
+}
+@media (max-width: 640px) {
+  .svc-kpi-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 8px;
+  }
+  .svc-kpi-grid > :nth-child(3):last-child {
+    grid-column: 1 / -1;
+  }
+  .svc-banner-row { flex-direction: column; align-items: stretch; }
+}
+
+/* Service workspaces: local navigation, searchable records, clear live/draft boundary. */
+.svc-desk { font-variant-numeric:tabular-nums; min-width:0; }
+.svc-desk .svc-page-nav { padding:4px 0 8px; }
+.svc-desk .svc-page-nav .subtabs { max-width:100%; overflow-x:auto; }
+.svc-query { display:flex; align-items:center; flex-wrap:wrap; gap:8px; }
+.svc-desk .card-head { scroll-margin-block-start:90px; }
+.svc-desk .card-head:focus-visible { outline:2px solid var(--accent); outline-offset:-3px; }
+.svc-desk .svc-query { justify-content:space-between; color:var(--muted); font-size:12px; }
+.svc-desk .svc-query .input { min-width:0; width:min(100%,340px); }
+.svc-desk :is(tr,article)[hidden] { display:none!important; }
+.svc-desk :is(.svc-card,.svc-banner-row) {
+  border:0; border-radius:0; background:none; box-shadow:none; min-width:0;
+  backdrop-filter:none; -webkit-backdrop-filter:none;
+}
+.svc-desk .svc-card { border-top:1px solid var(--border); padding-inline:4px; }
+.svc-desk .svc-kpi-grid { background:var(--surface); border-radius:14px; border:1px solid var(--border); gap:0; }
+.svc-desk .svc-kpi-grid > .stat-tile { background:none; border:none; box-shadow:none; min-width:0; }
+
+/* === DOMAIN: services (LAN / DHCP / DNS / DDNS / Storage / Tools) === */
+
+/* Gateway, port inventory and allocation desk */
+.page .view-host:is([data-view="services/lan"],[data-view="services/dhcp"]) .card-body > .stack { gap:10px; min-width:0; }
+.page .view-host:is([data-view="services/lan"],[data-view="services/dhcp"]) .card-body > .stack > div { min-width:0; }
+.page .view-host:is([data-view="services/lan"],[data-view="services/dhcp"]) .card-head .spread { gap:8px 14px; flex-wrap:wrap; }
+.page .view-host:is([data-view="services/lan"],[data-view="services/dhcp"]) .card-head h3 { font-size:15px; line-height:1.4; }
+.page .view-host:is([data-view="services/lan"],[data-view="services/dhcp"]) .empty-box { background:var(--glass-inset); border:0; border-radius:10px; padding:14px; min-height:0; font-size:13px; }
+.page .view-host:is([data-view="services/lan"],[data-view="services/dhcp"]) .sym-subtabs { background:var(--glass-inset); box-shadow:none; border:1px solid var(--glass-edge); padding:4px; }
+.page .view-host:is([data-view="services/lan"],[data-view="services/dhcp"]) .sym-subtabs .subtab { font-size:13px; min-height:34px; font-variant-numeric:tabular-nums; }
+.page .view-host:is([data-view="services/lan"],[data-view="services/dhcp"]) .table-wrap { max-width:100%; border-radius:10px; border:0; }
+.page .view-host:is([data-view="services/lan"],[data-view="services/dhcp"]) .data-table th { background:var(--glass-inset); color:var(--ink-2); font-size:12px; }
+.page .view-host:is([data-view="services/lan"],[data-view="services/dhcp"]) .data-table td { font-size:13px; font-variant-numeric:tabular-nums; overflow-wrap:anywhere; }
+.page .view-host:is([data-view="services/lan"],[data-view="services/dhcp"]) .data-table td .mono { font-size:13px; }
+.page .view-host:is([data-view="services/lan"],[data-view="services/dhcp"]) .kv-list { display:grid; grid-template-columns:repeat(4,minmax(0,1fr)); grid-auto-flow:column; grid-template-rows:auto auto; gap:4px 16px; margin:0; }
+.page .view-host:is([data-view="services/lan"],[data-view="services/dhcp"]) .kv-list dt { font-size:12px; color:var(--ink-2); }
+.page .view-host:is([data-view="services/lan"],[data-view="services/dhcp"]) .kv-list dd { margin:0; font-size:clamp(15px,1.32vw,20px); font-variant-numeric:tabular-nums; overflow-wrap:anywhere; }
+.page .view-host:is([data-view="services/lan"],[data-view="services/dhcp"]) .svc-kpi-grid { grid-template-columns:minmax(0,1.65fr) repeat(2,minmax(0,1fr)); border-radius:18px; background:var(--glass-inset); border-color:var(--glass-edge); gap:0; }
+.page .view-host:is([data-view="services/lan"],[data-view="services/dhcp"]) .svc-kpi-grid .stat-tile { padding:14px 18px; border-radius:0; gap:5px; }
+.page .view-host:is([data-view="services/lan"],[data-view="services/dhcp"]) .svc-kpi-grid .stat-tile + .stat-tile { border-inline-start:1px solid var(--bench-line); }
+.page .view-host:is([data-view="services/lan"],[data-view="services/dhcp"]) .svc-kpi-grid .stat-value { font-size:24px; font-variant-numeric:tabular-nums; }
+.page .view-host:is([data-view="services/lan"],[data-view="services/dhcp"]) .svc-kpi-val-compact { font-size:clamp(16px,1.38vw,21px); line-height:1.45; white-space:normal; overflow-wrap:anywhere; font-variant-numeric:tabular-nums; }
+.page .view-host:is([data-view="services/lan"],[data-view="services/dhcp"]) .svc-kpi-grid .stat-label, .page .view-host:is([data-view="services/lan"],[data-view="services/dhcp"]) .svc-kpi-grid .stat-sub { font-size:12px; color:var(--ink-2); }
+.page .view-host:is([data-view="services/lan"],[data-view="services/dhcp"]) .card-body .spread:has(.filter-input) { display:grid; grid-template-columns:minmax(0,1fr) minmax(200px,30%); gap:10px; }
+.page .view-host:is([data-view="services/lan"],[data-view="services/dhcp"]) .card-body .spread:has(.filter-input) > div { min-width:0; }
+.page .view-host:is([data-view="services/lan"],[data-view="services/dhcp"]) .spread .filter-input { width:100%; max-width:none; min-width:0; min-height:38px; }
+.page .view-host:is([data-view="services/lan"],[data-view="services/dhcp"]) .scenario-pills { display:flex; flex-wrap:wrap; gap:6px; }
+.page .view-host:is([data-view="services/lan"],[data-view="services/dhcp"]) .scenario-pill { border-radius:9px; min-height:34px; font-size:12px; }
+@media (max-width:1000px) {
+  .page .view-host:is([data-view="services/lan"],[data-view="services/dhcp"]) .card-body .spread:has(.filter-input) { grid-template-columns:minmax(0,1fr); }
+  .page .view-host:is([data-view="services/lan"],[data-view="services/dhcp"]) .svc-kpi-grid { grid-template-columns:repeat(2,minmax(0,1fr)); }
+  .page .view-host:is([data-view="services/lan"],[data-view="services/dhcp"]) .svc-kpi-grid .stat-tile { grid-column:auto; padding:11px 13px; }
+  .page .view-host:is([data-view="services/lan"],[data-view="services/dhcp"]) .svc-kpi-grid .stat-tile:first-child { grid-column:1/-1; border-bottom:1px solid var(--bench-line); }
+  .page .view-host:is([data-view="services/lan"],[data-view="services/dhcp"]) .svc-kpi-grid .stat-tile:nth-child(2) { border-inline-start:0; }
+  .page .view-host:is([data-view="services/lan"],[data-view="services/dhcp"]) .kv-list { grid-auto-flow:row; grid-template-columns:minmax(100px,1fr) minmax(0,2fr); grid-template-rows:auto; align-items:baseline; gap:8px; }
+  .page .view-host:is([data-view="services/lan"],[data-view="services/dhcp"]) .kv-list dd { text-align:right; }
+}
+@media (max-width:720px) {
+  .page .view-host:is([data-view="services/lan"],[data-view="services/dhcp"]) .card-head .btn { min-height:36px; }
+  .page .view-host:is([data-view="services/lan"],[data-view="services/dhcp"]) .sym-subtabs { display:flex; width:100%; overflow-x:auto; scrollbar-width:none; gap:4px; }
+  .page .view-host:is([data-view="services/lan"],[data-view="services/dhcp"]) .sym-subtabs::-webkit-scrollbar { display:none; }
+  .page .view-host:is([data-view="services/lan"],[data-view="services/dhcp"]) .sym-subtabs .subtab { flex:0 0 auto; white-space:nowrap; padding:6px 12px; min-height:36px; height:auto; line-height:1.35; font-size:12.5px; }
+  .page .view-host:is([data-view="services/lan"],[data-view="services/dhcp"]) .scenario-pill { flex:1 1 80px; white-space:normal; padding-inline:6px; min-height:38px; }
+  .page .view-host:is([data-view="services/lan"],[data-view="services/dhcp"]) .data-table .sec-row-end { flex-wrap:wrap; }
+}
+
+/* Resolver policy, upstream presets and cache */
+.page .view-host[data-view="services/dns"] form.stack { gap:14px; min-width:0; font-variant-numeric:tabular-nums; }
+.page .view-host[data-view="services/dns"] form.stack > .grid-2 {
+  grid-template-columns:repeat(auto-fit,minmax(min(100%,310px),1fr)); gap:10px;
+}
+.page .view-host[data-view="services/dns"] form.stack > .row { min-width:0; flex-wrap:wrap; }
+.page .view-host[data-view="services/dns"] .svc-chip { height:auto; min-height:34px; overflow-wrap:anywhere; }
+.page .view-host[data-view="services/dns"] .svc-inline-bar {
+  display:grid; grid-template-columns:minmax(0,1fr) auto; gap:8px;
+}
+.page .view-host[data-view="services/dns"] .svc-inline-bar > .input { width:100%; }
+.page .view-host[data-view="services/dns"] .scenario-pills {
+  display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%,215px),1fr));
+  gap:8px; align-items:stretch;
+}
+.page .view-host[data-view="services/dns"] .scenario-pill {
+  white-space:normal; overflow-wrap:anywhere; height:auto; min-height:38px;
+  padding:8px 10px; text-align:left; justify-content:start; font-size:13px;
+  border-radius:10px; background:var(--glass-inset); border-color:var(--glass-edge);
+}
+.page .view-host[data-view="services/dns"] form.stack > .form-grid {
+  grid-template-columns:minmax(0,1fr); border-top:1px solid var(--bench-line); padding-top:14px;
+}
+.page .view-host[data-view="services/dns"] .form-grid input[type="number"] {
+  width:100%; max-width:22rem; height:42px; font-size:20px; font-weight:600;
+}
+.page .view-host[data-view="services/dns"] .empty-box { padding:16px; border:0; background:var(--glass-inset); font-size:13px; }
+
+/* Dynamic domain and port mapping workspace */
+.page .view-host:is([data-view="services/ddns"],[data-view="services/apps"],[data-view="services/upnp"],[data-view="services/socat"]) .svc-page-nav .spread > div:first-child { flex:1 1 280px; min-width:0; }
+.page .view-host:is([data-view="services/ddns"],[data-view="services/apps"],[data-view="services/upnp"],[data-view="services/socat"]) .svc-page-nav .t-sub { font-size:16px; line-height:1.5; }
+.page .view-host:is([data-view="services/ddns"],[data-view="services/apps"],[data-view="services/upnp"],[data-view="services/socat"]) .svc-page-nav .t-caption { font-size:13px; line-height:1.6; margin-top:3px; }
+.page .view-host:is([data-view="services/ddns"],[data-view="services/apps"],[data-view="services/upnp"],[data-view="services/socat"]) .svc-page-nav .sym-subtabs {
+  display:grid; grid-template-columns:auto minmax(0,1fr); padding:4px;
+  background:var(--glass-inset); border:1px solid var(--glass-edge); border-radius:13px;
+}
+.page .view-host:is([data-view="services/ddns"],[data-view="services/apps"],[data-view="services/upnp"],[data-view="services/socat"]) .svc-page-nav .sym-subtabs > button {
+  height:auto; min-height:36px; min-width:0; white-space:normal; line-height:1.4; font-size:13px;
+}
+.page .view-host:is([data-view="services/ddns"],[data-view="services/apps"],[data-view="services/upnp"],[data-view="services/socat"]) .empty-box {
+  padding:15px; text-align:start; background:var(--glass-inset); border:0;
+  border-inline-start:3px solid var(--bench-line); border-radius:8px; font-size:13px; line-height:1.6;
+}
+.page .view-host:is([data-view="services/ddns"],[data-view="services/apps"],[data-view="services/upnp"],[data-view="services/socat"]) .svc-card { padding:14px; gap:12px; background:var(--glass-inset); }
+.page .view-host:is([data-view="services/ddns"],[data-view="services/apps"],[data-view="services/upnp"],[data-view="services/socat"]) .svc-card > .ep-chip {
+  display:grid; grid-template-columns:minmax(0,1fr) auto minmax(0,1fr);
+  padding:12px 8px; font-size:13px; font-variant-numeric:tabular-nums; white-space:normal;
+}
+.page .view-host:is([data-view="services/ddns"],[data-view="services/apps"],[data-view="services/upnp"],[data-view="services/socat"]) .ep-arrow { color:var(--accent-blue); }
+.page .view-host:is([data-view="services/ddns"],[data-view="services/apps"],[data-view="services/upnp"],[data-view="services/socat"]) .svc-card-foot { padding-top:12px; border-color:var(--bench-line); }
+@media(max-width:640px){
+  .page .view-host:is([data-view="services/ddns"],[data-view="services/apps"],[data-view="services/upnp"],[data-view="services/socat"]) .svc-page-nav .sym-subtabs { width:100%; }
+  .page .view-host:is([data-view="services/ddns"],[data-view="services/apps"],[data-view="services/upnp"],[data-view="services/socat"]) .svc-card-ops button { min-height:38px; }
+  .page .view-host[data-view="services/dns"] .scenario-pill { min-height:42px; }
+}
+@media(max-width:380px){
+  .page .view-host[data-view="services/dns"] .svc-inline-bar { grid-template-columns:minmax(0,1fr); }
+  .page .view-host:is([data-view="services/ddns"],[data-view="services/apps"],[data-view="services/upnp"],[data-view="services/socat"]) .svc-page-nav .sym-subtabs { grid-template-columns:minmax(0,1fr); }
+}
+.page .view-host[data-view="services/storage"] .svc-kpi-grid {grid-template-columns:repeat(3,minmax(0,1fr));background:var(--glass-inset);border-color:var(--glass-edge);border-radius:18px}
+.page .view-host[data-view="services/storage"] .svc-kpi-grid>.stat-tile {grid-column:auto;padding:14px 16px;border-radius:0;overflow-wrap:anywhere}
+.page .view-host[data-view="services/storage"] .svc-kpi-grid>.stat-tile+.stat-tile {border-inline-start:1px solid var(--bench-line)}
+.page .view-host[data-view="services/storage"] .svc-kpi-grid .stat-value {font-size:22px;font-variant-numeric:tabular-nums;line-height:1.35}
+.page .view-host[data-view="services/storage"] .svc-kpi-grid .stat-label {font-size:13px;color:var(--ink-2)}
+.page .view-host[data-view="services/storage"] .svc-kpi-grid .stat-sub {font-size:12px;white-space:normal}
+.page .view-host[data-view="services/storage"] .svc-matrix {grid-template-columns:repeat(auto-fit,minmax(min(100%,340px),1fr));gap:12px 20px}
+.page .view-host[data-view="services/storage"] .svc-matrix .svc-card {min-width:0;padding:12px 4px;gap:10px;border-radius:0;background:transparent;border-top:1px solid var(--bench-line);overflow-wrap:anywhere}
+.page .view-host[data-view="services/storage"] .svc-card-foot {margin-top:auto;flex-wrap:wrap;gap:8px}
+.page .view-host[data-view="services/storage"] .svc-card-ops {flex-wrap:wrap;margin-inline-start:auto}
+.page .view-host[data-view="services/storage"] .svc-card .t-micro {font-size:12px}
+.page .view-host[data-view="services/storage"] .stor-meter .spread {flex-wrap:wrap;gap:6px;font-variant-numeric:tabular-nums}
+.page .view-host[data-view="services/storage"] .stor-meter .stor-bar {height:7px;background:var(--well-bg);margin-top:8px}
+.page .view-host[data-view="services/storage"] .card .empty-box {padding:8px 0;border:0;background:transparent;min-height:0;text-align:start;font-size:13px}
+.page .view-host[data-view="services/storage"] .drop-zone.stack {padding:18px;gap:6px;background:var(--glass-inset);border:1px dashed var(--glass-accent);border-radius:12px;overflow-wrap:anywhere}
+.page .view-host[data-view="services/storage"] .drop-zone.stack:hover {background:var(--row-hover)}
+.page .view-host[data-view="services/storage"] .code-block {max-width:100%;overflow:auto}
+.page .view-host:is([data-view="services/tools"],[data-view="services/terminal"]) form.stack { gap:12px; min-width:0; }
+.page .view-host:is([data-view="services/tools"],[data-view="services/terminal"]) .form-grid { grid-template-columns:repeat(auto-fit,minmax(min(100%,180px),1fr)); gap:12px; align-items:end; }
+.page .view-host:is([data-view="services/tools"],[data-view="services/terminal"]) .field { min-width:0; }
+.page .view-host:is([data-view="services/tools"],[data-view="services/terminal"]) .kv-list { gap:6px 14px; }
+.page .view-host:is([data-view="services/tools"],[data-view="services/terminal"]) .svc-target-pills {display:flex;flex-wrap:wrap;gap:8px;padding-top:12px;border-top:1px solid var(--bench-line)}
+.page .view-host:is([data-view="services/tools"],[data-view="services/terminal"]) .svc-target-pills .btn {flex:1 1 90px;min-height:36px;background:var(--glass-inset);font-size:13px}
+.page .view-host:is([data-view="services/tools"],[data-view="services/terminal"]) .svc-target-pills .btn:hover {background:var(--row-hover)}
+.page .view-host:is([data-view="services/tools"],[data-view="services/terminal"]) .svc-target-pills .scenario-pill { max-width:100%; height:auto; min-height:36px; white-space:normal; overflow-wrap:anywhere; }
+.page .view-host:is([data-view="services/tools"],[data-view="services/terminal"]) .svc-console-bar {flex-wrap:wrap;gap:8px}
+.page .view-host:is([data-view="services/tools"],[data-view="services/terminal"]) .svc-console-pre {overflow:auto;max-width:100%;line-height:1.6;font-size:13px}
+@media(max-width:612px){
+.page .view-host[data-view="services/storage"] .svc-kpi-grid {grid-template-columns:repeat(2,minmax(0,1fr))}
+.page .view-host[data-view="services/storage"] .svc-kpi-grid>.stat-tile {padding:10px 12px}
+.page .view-host[data-view="services/storage"] .svc-kpi-grid>.stat-tile:nth-child(3):last-child {grid-column:1/-1;display:grid;grid-template-columns:1fr auto;align-items:center;border-inline-start:0;border-top:1px solid var(--bench-line)}
+.page .view-host[data-view="services/storage"] .svc-kpi-grid>.stat-tile:last-child .stat-value {grid-column:2;grid-row:1/3}
+.page .view-host[data-view="services/storage"] .svc-kpi-grid>.stat-tile:last-child .stat-sub {grid-column:1}
+.page .view-host[data-view="services/storage"] .svc-card-ops .btn {min-height:36px}
+}
+.dns-cache-panel {
+  display:grid; grid-template-columns:minmax(0,1fr) minmax(140px,.32fr); gap:20px;
+  align-items:center; padding:14px 18px; border-radius:16px; background:var(--ring-panel);
+}
+.svc-desk .dns-cache-panel .switch-row { border:none; background:none; padding:0; }
+.svc-desk .dns-cache-panel .switch-title { font-size:17px; }
+.svc-desk .dns-cache-panel .hint { font-size:14px; color:var(--ink-2); }
+@media (max-width:620px) {
+  .dns-cache-panel { grid-template-columns:minmax(0,1fr); gap:10px; padding:14px; }
+}
+.dns-cache-panel {
+  background: var(--well-bg);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 14px 16px;
+}
+.svc-desk .dns-cache-panel .switch-title { font-size: 14px; font-weight: 600; }
+.svc-desk .dns-cache-panel .hint { font-size: 12.5px; color: var(--ink-3); }
+@media (max-width: 480px) {
+  .page .view-host:is([data-view="services/ddns"],[data-view="services/apps"],[data-view="services/upnp"],[data-view="services/socat"]) .svc-card > .ep-chip {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 4px;
+  }
+}

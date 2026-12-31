@@ -555,7 +555,7 @@ export async function renderIptvTab(ctx) {
             renderSwitchRow('组播转 HTTP 单播服务', '将运营商组播直播流转换为 HTTP 单播流，供手机、平板与电脑流畅观看', msdChk),
             renderSwitchRow('跨网段组播代理转发', '将上游专网组播节目代理转发至内网局域网终端', omcChk),
             dhcpAdvDetails))),
-      h('div', { class: 'spread' },
+      h('div', { class: 'spread iptv-save-row' },
         h('span', { class: 'hint' }, dis ? '当前处于只读回放模式，已锁定配置保存' : '核对 VLAN 与机顶盒网口后点击右侧按钮保存生效'),
         saveBtn)
     );

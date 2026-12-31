@@ -10,7 +10,7 @@ include $(TOPDIR)/rules.mk
 PKG_NAME:=openssl
 PKG_FLAGS:=hold
 PKG_VERSION:=3.5.9
-PKG_RELEASE:=2
+PKG_RELEASE:=3
 PKG_BUILD_FLAGS:=no-mips16 gc-sections no-lto
 
 PKG_BUILD_PARALLEL:=1
@@ -30,6 +30,7 @@ PKG_MAINTAINER:=Eneas U de Queiroz <cotequeiroz@gmail.com>
 PKG_CPE_ID:=cpe:/a:openssl:openssl
 PKG_BUILD_DEPENDS:=TARGET_zte_zx279133:zx-sec-ctl
 PKG_CONFIG_DEPENDS:= \
+	CONFIG_TARGET_zte_zx279133 \
 	CONFIG_OPENSSL_ENGINE \
 	CONFIG_OPENSSL_ENGINE_BUILTIN \
 	CONFIG_OPENSSL_ENGINE_BUILTIN_AFALG \
@@ -203,6 +204,29 @@ See https://www.openssl.org/docs/man3.0/man5/config.html#Engine-Configuration
 and https://openwrt.org/docs/techref/hardware/cryptographic.hardware.accelerators
 The engine_id is "devcrypto"
 endef
+
+ifdef CONFIG_TARGET_zte_zx279133
+define Package/libopenssl-devcrypto/postinst
+#!/bin/sh
+# Keep /dev/crypto engine disabled by default on ZX279133/ZX279132: auto-opening
+# /dev/crypto activates BTTL SEC PD0 1Q-Mux locking for idle daemons, whereas
+# kTLS (Options = KTLS) stays strictly on pure kernel split-PD0.
+OPENSSL_UCI="$${IPKG_INSTROOT}/etc/config/openssl"
+
+[ -z "$${IPKG_INSTROOT}" ] \
+	&& uci -q get openssl.devcrypto >/dev/null \
+	&& exit 0
+
+cat << EOF >> "$${OPENSSL_UCI}"
+
+config engine 'devcrypto'
+	option enabled '0'
+EOF
+
+[ -n "$${IPKG_INSTROOT}" ] || /etc/init.d/openssl reload
+exit 0
+endef
+endif
 
 $(eval $(call Package/openssl/add-engine,padlock))
 define Package/libopenssl-padlock
@@ -421,6 +445,8 @@ define Package/libopenssl-conf/install
 	touch $(1)/etc/config/openssl
 	$(if $(CONFIG_OPENSSL_ENGINE),,
 		$(SED) 's!engines = engines_sect!#&!' $(1)/etc/ssl/openssl.cnf)
+	$(if $(CONFIG_OPENSSL_WITH_KTLS),,
+		$(SED) 's!ssl_conf = ssl_sect!#&!' $(1)/etc/ssl/openssl.cnf)
 	$(if $(CONFIG_OPENSSL_ENGINE_BUILTIN_DEVCRYPTO),
 		$(CP) ./files/devcrypto.cnf $(1)/etc/ssl/modules.cnf.d/
 		echo -e "config engine 'devcrypto'\n\toption enabled '1'\n\toption builtin '1'" >> $(1)/etc/config/openssl)

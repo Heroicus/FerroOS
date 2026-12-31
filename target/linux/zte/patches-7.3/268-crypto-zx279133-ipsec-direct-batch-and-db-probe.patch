@@ -1,0 +1,932 @@
+From: FerroOS Kernel Team <dev@ferroos.local>
+Subject: [PATCH] crypto: zx279133-ipsec: direct batch AES-128-GCM API and batch doorbell probe
+
+Add an in-kernel zero-allocation direct batch AES-128-GCM submission API
+and a safe boot-time batch doorbell silicon probe on PD0 while strictly
+coexisting with split-PD0 (263), 1Q-Mux, Linux Crypto API, WOE, and SQM:
+
+1. Run a self-contained 2-descriptor AES-128-GCM batch doorbell probe at
+   boot (when !zx_pd0_mux_active(priv)), pushing 2 descriptors to
+   ZX_FIFO_PUSH_ENC(0) and writing 2U once to ZX_CTRL_DB_ENC(0) under a
+   bounded 10 ms timeout (5 ms initial + 5 ms post-tasklet kick). Latch
+   priv->db_batch_ok on exact CT/ICV match, otherwise abort/recover cleanly.
+2. Expose db_batch_ok=%u and batch_db=%lld in debugfs stats without
+   altering existing coal_pkts/ticks, pd0_hw_fifo, or gcm_dma_paths lines.
+3. Export zx_ipsec_direct_available() (verifying hw_unaligned_dma_ok),
+   zx_ipsec_direct_db_batch_ok(), zx_ipsec_direct_dma_dev(),
+   zx_ipsec_direct_sa_alloc(), zx_ipsec_direct_sa_free() (with
+   memzero_explicit()), and zx_ipsec_direct_submit_batch() (with
+   DMA_BIDIRECTIONAL max(sync_in, sync_out) ARM64 cacheline sync covering
+   trailing 16B ICV) under IS_REACHABLE(CONFIG_CRYPTO_DEV_ZX279133_IPSEC).
+
+Signed-off-by: FerroOS Kernel Team <dev@ferroos.local>
+---
+--- /dev/null
++++ b/include/linux/zx279133_sec_direct.h
+@@ -0,0 +1,102 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++/*
++ * In-kernel direct batch AES-128-GCM API for ZTE ZX279133/ZX279132 BTTL SEC.
++ *
++ * Shares PD0 split-direction slots (ENC 0..1023, DEC 1024..2047) with the
++ * Linux Crypto API and 1Q-Mux userspace queue without allocating aead_request,
++ * scatterlist, or sk_buff objects on the hot path.
++ */
++
++#ifndef _LINUX_ZX279133_SEC_DIRECT_H
++#define _LINUX_ZX279133_SEC_DIRECT_H
++
++#include <linux/errno.h>
++#include <linux/mm_types.h>
++#include <linux/types.h>
++
++struct device;
++
++#define ZX_SEC_DIRECT_DIR_ENC		0U
++#define ZX_SEC_DIRECT_DIR_DEC		1U
++#define ZX_SEC_DIRECT_KEY_LEN		16U
++#define ZX_SEC_DIRECT_SALT_LEN		4U
++#define ZX_SEC_DIRECT_HDR_MASK_KEY_LEN	16U
++#define ZX_SEC_DIRECT_AAD_LEN		16U
++#define ZX_SEC_DIRECT_IV_LEN		12U
++#define ZX_SEC_DIRECT_ICV_LEN		16U
++#define ZX_SEC_DIRECT_MAX_BATCH		64U
++
++typedef void (*zx_sec_direct_cb_t)(void *cb_ctx, int status);
++
++struct zx_sec_direct_sa {
++	u8  key[ZX_SEC_DIRECT_KEY_LEN];
++	u8  salt[ZX_SEC_DIRECT_SALT_LEN];
++	u8  hdr_mask_key[ZX_SEC_DIRECT_HDR_MASK_KEY_LEN];
++	u32 spi;
++	u8  key_id;
++	u8  dir;
++	u16 ctx_static_slot;
++	u32 refcnt;
++};
++
++struct zx_sec_direct_op {
++	struct page *page;
++	dma_addr_t   dma_pay;
++	u16          pay_len;
++	u8           dir;
++	u8           aad[ZX_SEC_DIRECT_AAD_LEN];
++	u8           iv[ZX_SEC_DIRECT_IV_LEN];
++	void        *cb_ctx;
++};
++
++#if IS_REACHABLE(CONFIG_CRYPTO_DEV_ZX279133_IPSEC)
++bool zx_ipsec_direct_available(void);
++bool zx_ipsec_direct_db_batch_ok(void);
++struct device *zx_ipsec_direct_dma_dev(void);
++struct zx_sec_direct_sa *zx_ipsec_direct_sa_alloc(const u8 key[16],
++						  const u8 salt[4],
++						  const u8 hdr_mask_key[16],
++						  u32 spi, u8 key_id, u8 dir);
++void zx_ipsec_direct_sa_free(struct zx_sec_direct_sa *sa);
++int zx_ipsec_direct_submit_batch(struct zx_sec_direct_sa *sa,
++				 const struct zx_sec_direct_op *ops,
++				 unsigned int nr_ops,
++				 zx_sec_direct_cb_t done_cb);
++#else
++static inline bool zx_ipsec_direct_available(void)
++{
++	return false;
++}
++
++static inline bool zx_ipsec_direct_db_batch_ok(void)
++{
++	return false;
++}
++
++static inline struct device *zx_ipsec_direct_dma_dev(void)
++{
++	return NULL;
++}
++
++static inline struct zx_sec_direct_sa *
++zx_ipsec_direct_sa_alloc(const u8 key[16], const u8 salt[4],
++			 const u8 hdr_mask_key[16],
++			 u32 spi, u8 key_id, u8 dir)
++{
++	return NULL;
++}
++
++static inline void zx_ipsec_direct_sa_free(struct zx_sec_direct_sa *sa)
++{
++}
++
++static inline int zx_ipsec_direct_submit_batch(struct zx_sec_direct_sa *sa,
++					       const struct zx_sec_direct_op *ops,
++					       unsigned int nr_ops,
++					       zx_sec_direct_cb_t done_cb)
++{
++	return -ENODEV;
++}
++#endif
++
++#endif /* _LINUX_ZX279133_SEC_DIRECT_H */
+--- a/drivers/crypto/zte/zx279133-ipsec.c
++++ b/drivers/crypto/zte/zx279133-ipsec.c
+@@ -74,6 +74,7 @@
+ #include <linux/wait.h>
+ #include <linux/workqueue.h>
+ #include <uapi/crypto/cryptodev.h>
++#include <linux/zx279133_sec_direct.h>
+ #include <uapi/linux/zx279133_sec.h>
+ 
+ #define ZX_DRV_NAME			"zx279133-ipsec"
+@@ -213,6 +214,9 @@
+ #define ZX_PD0_DEC_BASE			ZX_PD0_DIR_SLOTS
+ #define ZX_PD1_BASE			2048U
+ #define ZX_PD1_SLOTS			2048U
++/* Resident direct-SA key slots in unused PD1 ctxStatic key region (2560..2623) */
++#define ZX_DIRECT_SA_SLOT_BASE		(ZX_PD1_BASE + ZX_SEC_MAX_SESSIONS * 2U)
++#define ZX_DIRECT_SA_MAX_SLOTS		64U
+ #define ZX_PD_SIZE			64U
+ #define ZX_KHB_SIZE			64U
+ #define ZX_DESC_STRIDE			128U
+@@ -311,6 +315,7 @@
+ 	ZX_REQ_AEAD_GCM,
+ 	ZX_REQ_AHASH,
+ 	ZX_REQ_RAW_KAT,
++	ZX_REQ_DIRECT_GCM,
+ };
+ 
+ enum zx_stat_id {
+@@ -400,6 +405,9 @@
+ 	u8 next_iv[16];
+ 	struct completion *kat_done;
+ 	int *kat_err;
++	zx_sec_direct_cb_t direct_cb;
++	void *direct_cb_ctx;
++	struct zx_sec_direct_sa *direct_sa;
+ };
+ 
+ /* Queue 1 (/dev/zx279133-sec) structures */
+@@ -628,6 +636,7 @@
+ 	bool gcm_hw_supported;
+ 	bool gcm_ring_aad_ok;
+ 	bool gcm_dual_dma_ok;
++	bool db_batch_ok;
+ 	bool gcm_registered;
+ 	bool rfc4106_registered;
+ 	u8 gcm_iv_mode; /* 1: 16B J0, 2: 12B raw IV */
+@@ -662,10 +671,17 @@
+ 	atomic64_t gcm_half_src_zc;
+ 	atomic64_t gcm_pool_bounce;
+ 	atomic64_t gcm_kmalloc_bounce;
++	DECLARE_BITMAP(direct_sa_bitmap, ZX_DIRECT_SA_MAX_SLOTS);
++	atomic_t direct_sa_active;
++	atomic64_t batch_db;
++	atomic64_t direct_ops;
++	atomic64_t direct_errors;
+ 	struct zx_alg_stats stats[ZX_STAT_MAX];
+ };
+ 
+ static struct zx279133_ipsec_dev *zx_global_dev;
++static DEFINE_SPINLOCK(zx_direct_sa_lock);
++static void zx_direct_sa_put(struct zx_sec_direct_sa *sa);
+ 
+ static void zx_ipsec_write_coalesce_regs(struct zx279133_ipsec_dev *priv,
+ 					 unsigned int pkts, unsigned int ticks)
+@@ -2686,10 +2702,26 @@
+ 				     struct zx_pd0_batch_acct *acct)
+ {
+ 	int err = hw_err;
+-	bool sensitive = (err != 0 || st->dir == 1 ||
+-			  st->kind == ZX_REQ_AHASH ||
+-			  st->kind == ZX_REQ_RAW_KAT);
++	bool sensitive;
+ 
++	if (st->direct_cb) {
++		if (st->dma_dst_len)
++			dma_sync_single_for_cpu(priv->dev, st->dma_src,
++						st->dma_dst_len,
++						DMA_FROM_DEVICE);
++		if (err)
++			atomic64_inc(&priv->direct_errors);
++		else
++			atomic64_inc(&priv->direct_ops);
++		st->direct_cb(st->direct_cb_ctx, err);
++		zx_direct_sa_put(st->direct_sa);
++		return;
++	}
++
++	sensitive = (err != 0 || st->dir == 1 ||
++		     st->kind == ZX_REQ_AHASH ||
++		     st->kind == ZX_REQ_RAW_KAT);
++
+ 	zx_unmap_slot_dma(priv, st);
+ 
+ 	if (st->kind == ZX_REQ_RAW_KAT) {
+@@ -2979,9 +3011,10 @@
+ 	spinlock_t *rlock = zx_pd0_ring_lock(priv, dir);
+ 	u16 min_idx = dir ? ZX_PD0_DEC_BASE : ZX_PD0_ENC_BASE;
+ 	u16 max_idx = min_idx + ZX_PD0_DIR_SLOTS;
++	u16 direct_idx[ZX_DRAIN_BATCH];
+ 	int raw_err[ZX_DRAIN_BATCH];
+ 	unsigned long flags;
+-	u32 claimed = 0, i;
++	u32 claimed = 0, n_direct = 0, i;
+ 
+ 	if (!valid)
+ 		return;
+@@ -3006,7 +3039,12 @@
+ 			priv->drain_st[claimed] = priv->slots[idx];
+ 			priv->drain_err[claimed] = raw_err[i];
+ 			priv->slots[idx].kat_done = NULL;
+-			zx_slot_free_locked(priv, idx, dir);
++			if (unlikely(priv->slots[idx].direct_cb != NULL)) {
++				/* Hold slot until direct done_cb completes */
++				direct_idx[n_direct++] = idx;
++			} else {
++				zx_slot_free_locked(priv, idx, dir);
++			}
+ 			claimed++;
+ 		}
+ 	}
+@@ -3016,10 +3054,27 @@
+ 		struct zx_pd0_batch_acct acct = {};
+ 		u32 mask;
+ 
+-		atomic_sub((int)claimed, &priv->pd0_async_inflight);
++		if (likely(claimed > n_direct))
++			atomic_sub((int)(claimed - n_direct),
++				   &priv->pd0_async_inflight);
+ 		for (i = 0; i < claimed; i++)
+ 			zx_complete_one_slot_ext(priv, &priv->drain_st[i],
+ 						 priv->drain_err[i], &acct);
++		if (unlikely(n_direct)) {
++			spin_lock_irqsave(rlock, flags);
++			if (likely(priv->slots)) {
++				for (i = 0; i < n_direct; i++) {
++					u16 idx = direct_idx[i];
++
++					priv->slots[idx].direct_cb = NULL;
++					priv->slots[idx].direct_cb_ctx = NULL;
++					priv->slots[idx].direct_sa = NULL;
++					zx_slot_free_locked(priv, idx, dir);
++				}
++			}
++			spin_unlock_irqrestore(rlock, flags);
++			atomic_sub((int)n_direct, &priv->pd0_async_inflight);
++		}
+ 		if (acct.bpool_cnt)
+ 			zx_bpool_free_batch(priv, acct.bpool_ids,
+ 					    acct.bpool_cnt);
+@@ -9893,7 +9948,597 @@
+ 	memzero_explicit(dec_key, sizeof(dec_key));
+ 	kfree_sensitive(buf);
+ 	return ret;
++}
++
++/* ======== Batch Doorbell Silicon Probe & In-Kernel Direct Batch API ======= */
++
++static inline void zx_direct_sync_bounds(dma_addr_t dma_pay, u32 pay_in,
++					 u32 pay_out, unsigned int dcache_line,
++					 dma_addr_t *out_dma,
++					 u32 *out_in_len, u32 *out_out_len)
++{
++	dma_addr_t aligned = round_down(dma_pay, dcache_line);
++	u32 head_pad = (u32)(dma_pay - aligned);
++
++	*out_dma = aligned;
++	*out_in_len = ALIGN(head_pad + pay_in, dcache_line);
++	*out_out_len = ALIGN(head_pad + pay_out, dcache_line);
++}
++
++static void zx_ipsec_probe_batch_db(struct zx279133_ipsec_dev *priv)
++{
++	/* Cross-verified AES-128-GCM vectors (16B key, 12B IV, 16B AAD, 16B PT) */
++	static const u8 key16[16] = {
++		0xfe, 0xff, 0xe9, 0x92, 0x86, 0x65, 0x73, 0x1c,
++		0x6d, 0x6a, 0x8f, 0x94, 0x67, 0x30, 0x83, 0x08,
++	};
++	static const u8 iv[2][12] = {
++		{ 0xca, 0xfe, 0xba, 0xbe, 0xfa, 0xce, 0xdb, 0xad,
++		  0xde, 0xca, 0xf8, 0x88 },
++		{ 0xca, 0xfe, 0xba, 0xbe, 0xfa, 0xce, 0xdb, 0xad,
++		  0xde, 0xca, 0xf8, 0x89 },
++	};
++	static const u8 aad[2][16] = {
++		{ 0x11, 0x00, 0x00, 0x04, 0xaa, 0xbb, 0xcc, 0xdd,
++		  0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01 },
++		{ 0x11, 0x00, 0x00, 0x04, 0xaa, 0xbb, 0xcc, 0xdd,
++		  0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02 },
++	};
++	static const u8 pt[2][16] = {
++		{ 0xd9, 0x31, 0x32, 0x25, 0xf8, 0x84, 0x06, 0xe5,
++		  0xa5, 0x59, 0x09, 0xc5, 0xaf, 0xf5, 0x26, 0x9a },
++		{ 0x86, 0xa7, 0xa9, 0x53, 0x15, 0x34, 0xf7, 0xda,
++		  0x2e, 0x4c, 0x30, 0x3d, 0x8a, 0x31, 0x8a, 0x72 },
++	};
++	static const u8 exp_ct_tag[2][32] = {
++		{ 0x42, 0x83, 0x1e, 0xc2, 0x21, 0x77, 0x74, 0x24,
++		  0x4b, 0x72, 0x21, 0xb7, 0x84, 0xd0, 0xd4, 0x9c,
++		  0x3d, 0x61, 0x52, 0xd7, 0x15, 0xd1, 0xac, 0xe8,
++		  0xd4, 0x1a, 0x9d, 0x1a, 0xed, 0xc8, 0xa7, 0xb1 },
++		{ 0x03, 0xb7, 0x5d, 0xfc, 0x44, 0xc8, 0x8d, 0x4d,
++		  0x1f, 0xa7, 0xee, 0x5c, 0x5f, 0xaa, 0x22, 0xa5,
++		  0xea, 0x94, 0xb6, 0xfb, 0x0e, 0x5e, 0x54, 0x5a,
++		  0xb2, 0xc7, 0xe6, 0xea, 0xf2, 0xc4, 0x69, 0x1a },
++	};
++	struct completion done[2];
++	int err[2] = { -ETIMEDOUT, -ETIMEDOUT };
++	dma_addr_t dma[2] = { DMA_MAPPING_ERROR, DMA_MAPPING_ERROR };
++	u16 slot_idx[2] = {};
++	u32 pd_phys[2] = {};
++	u8 j0[2][16] = {};
++	struct zx_hw_desc_req hw[2] = {};
++	u8 *buf;
++	unsigned long flags, wait_j;
++	bool done0, done1;
++	int i;
++
++	priv->db_batch_ok = false;
++	if (!priv->gcm_hw_supported || !priv->gcm_ring_aad_ok ||
++	    zx_pd0_mux_active(priv))
++		return;
++
++	buf = kzalloc(256, GFP_KERNEL);
++	if (!buf)
++		return;
++
++	for (i = 0; i < 2; i++) {
++		init_completion(&done[i]);
++		memcpy(buf + i * 128, pt[i], 16);
++		dma[i] = dma_map_single(priv->dev, buf + i * 128, 64,
++					DMA_BIDIRECTIONAL);
++		if (dma_mapping_error(priv->dev, dma[i]) ||
++		    upper_32_bits(dma[i] + 63U)) {
++			if (i == 1 && !dma_mapping_error(priv->dev, dma[0]))
++				dma_unmap_single(priv->dev, dma[0], 64,
++						 DMA_BIDIRECTIONAL);
++			if (!dma_mapping_error(priv->dev, dma[i]))
++				dma_unmap_single(priv->dev, dma[i], 64,
++						 DMA_BIDIRECTIONAL);
++			kfree_sensitive(buf);
++			return;
++		}
++		memcpy(j0[i], iv[i], 12);
++		if (priv->gcm_iv_mode == 1)
++			put_unaligned_be32(1U, j0[i] + 12);
++
++		hw[i].khb_flags = ZX_KHB_CIPHER_ONLY_ENC;
++		hw[i].dir = 0;
++		hw[i].cipher_alg = ZX_CIPHER_AES_GCM;
++		hw[i].auth_alg = ZX_AUTH_NONE;
++		hw[i].cipher_key = key16;
++		hw[i].cipher_key_len = 16;
++		hw[i].iv = j0[i];
++		hw[i].iv_len = (priv->gcm_iv_mode == 1) ? 16 : 12;
++		hw[i].inline_aad = aad[i];
++		hw[i].inline_aad_len = 16;
++		hw[i].src_len = 16;
++		hw[i].src2_phys = (u32)dma[i];
++		hw[i].src2_len = 16;
++		hw[i].cipher_offset = 16;
++		hw[i].cipher_len = 16;
++		hw[i].auth_offset = 0;
++		hw[i].auth_len = 16;
++		hw[i].icv_offset = 16;
++		hw[i].icv_len = 16;
++		hw[i].dst_phys = (u32)dma[i];
++	}
++
++	percpu_down_read(&priv->hw_reset_sem);
++	spin_lock_irqsave(&priv->enc_ring_lock, flags);
++	if (priv->inflight_enc + 2U > zx_pd0_max_inflight(priv) ||
++	    priv->enc_free_count < 2U) {
++		spin_unlock_irqrestore(&priv->enc_ring_lock, flags);
++		percpu_up_read(&priv->hw_reset_sem);
++		for (i = 0; i < 2; i++)
++			dma_unmap_single(priv->dev, dma[i], 64,
++					 DMA_BIDIRECTIONAL);
++		kfree_sensitive(buf);
++		return;
++	}
++	for (i = 0; i < 2; i++) {
++		struct zx_slot_state *sl;
++
++		(void)zx_slot_alloc_locked(priv, 0, &slot_idx[i]);
++		sl = &priv->slots[slot_idx[i]];
++		memset(sl, 0, sizeof(*sl));
++		sl->in_use = true;
++		sl->kind = ZX_REQ_RAW_KAT;
++		sl->stat_id = ZX_STAT_MAX;
++		sl->dir = 0;
++		sl->kat_done = &done[i];
++		sl->kat_err = &err[i];
++		sl->dma_src = dma[i];
++		sl->dma_src_len = 64;
++		sl->dma_src_dir = DMA_BIDIRECTIONAL;
++	}
++	priv->inflight_enc += 2U;
++	atomic_add(2, &priv->pd0_async_inflight);
++	spin_unlock_irqrestore(&priv->enc_ring_lock, flags);
++
++	for (i = 0; i < 2; i++)
++		pd_phys[i] = zx_ipsec_stage_desc(priv, slot_idx[i], &hw[i]);
++
++	/* Push 2 descriptors to ZX_FIFO_PUSH_ENC(0) and ring ZX_CTRL_DB_ENC(0) ONCE with 2U */
++	spin_lock_irqsave(&priv->enc_fifo_lock, flags);
++	writel_relaxed(pd_phys[0], priv->fifo_base + ZX_FIFO_PUSH_ENC(0));
++	writel_relaxed(pd_phys[1], priv->fifo_base + ZX_FIFO_PUSH_ENC(0));
++	writel_relaxed(2U, priv->ctrl_base + ZX_CTRL_DB_ENC(0));
++	spin_unlock_irqrestore(&priv->enc_fifo_lock, flags);
++	zx_pd0_irq_kick_async(priv);
++	percpu_up_read(&priv->hw_reset_sem);
++
++	/* Bounded probe timeout (5 ms per descriptor, plus post-tasklet kick) */
++	wait_j = max_t(unsigned long, msecs_to_jiffies(5), 1UL);
++	done0 = wait_for_completion_timeout(&done[0], wait_j) > 0;
++	done1 = wait_for_completion_timeout(&done[1], wait_j) > 0;
++	if (!done0 || !done1) {
++		tasklet_schedule(&priv->done_tasklet);
++		if (!done0)
++			done0 = wait_for_completion_timeout(&done[0], wait_j) > 0;
++		if (!done1)
++			done1 = wait_for_completion_timeout(&done[1], wait_j) > 0;
++	}
++
++	if (done0 && done1 && err[0] == 0 && err[1] == 0 &&
++	    !memcmp(buf, exp_ct_tag[0], 32) &&
++	    !memcmp(buf + 128, exp_ct_tag[1], 32)) {
++		priv->db_batch_ok = true;
++		dev_info(priv->dev,
++			 "BTTL SEC batch doorbell probe PASSED (db_batch_ok=1)\n");
++	} else {
++		priv->db_batch_ok = false;
++		if (!done0 || !done1) {
++			/* Safely drain/recover hardware before freeing stack completions */
++			zx_ipsec_abort_inflight(priv);
++			if (!done0)
++				wait_for_completion(&done[0]);
++			if (!done1)
++				wait_for_completion(&done[1]);
++		}
++		dev_info(priv->dev,
++			 "BTTL SEC batch doorbell probe fallback to single-PD pulse (db_batch_ok=0, done=%u/%u err=%d/%d)\n",
++			 done0, done1, err[0], err[1]);
++	}
++
++	memzero_explicit(j0, sizeof(j0));
++	kfree_sensitive(buf);
++}
++
++static void zx_direct_sa_wipe_slot_locked(struct zx279133_ipsec_dev *priv,
++					  u16 ctx_slot)
++{
++	u32 rel;
++
++	if (!priv || ctx_slot < ZX_DIRECT_SA_SLOT_BASE)
++		return;
++	rel = ctx_slot - ZX_DIRECT_SA_SLOT_BASE;
++	if (rel >= ZX_DIRECT_SA_MAX_SLOTS)
++		return;
++	if (priv->ring_virt) {
++		void __iomem *cstat_io = priv->ring_virt + ZX_CTX_STATIC_OFFSET +
++					 (u32)ctx_slot * ZX_CTX_STATIC_SIZE;
++
++		memset_io(cstat_io, 0, ZX_CTX_KEY_MAX);
++	}
++	if (test_and_clear_bit(rel, priv->direct_sa_bitmap))
++		atomic_dec(&priv->direct_sa_active);
++}
++
++static void zx_direct_sa_put(struct zx_sec_direct_sa *sa)
++{
++	struct zx279133_ipsec_dev *priv;
++	unsigned long flags;
++	bool free_now = false;
++
++	if (!sa)
++		return;
++
++	spin_lock_irqsave(&zx_direct_sa_lock, flags);
++	if (sa->refcnt > 0 && --sa->refcnt == 0) {
++		priv = READ_ONCE(zx_global_dev);
++		zx_direct_sa_wipe_slot_locked(priv, sa->ctx_static_slot);
++		free_now = true;
++	}
++	spin_unlock_irqrestore(&zx_direct_sa_lock, flags);
++
++	if (free_now) {
++		memzero_explicit(sa, sizeof(*sa));
++		kfree(sa);
++	}
++}
++
++bool zx_ipsec_direct_available(void)
++{
++	struct zx279133_ipsec_dev *priv = READ_ONCE(zx_global_dev);
++
++	return priv && !READ_ONCE(priv->removing) && priv->ring_virt &&
++	       priv->kat_passed && priv->gcm_hw_supported &&
++	       priv->gcm_ring_aad_ok && priv->hw_unaligned_dma_ok;
++}
++EXPORT_SYMBOL_GPL(zx_ipsec_direct_available);
++
++bool zx_ipsec_direct_db_batch_ok(void)
++{
++	struct zx279133_ipsec_dev *priv = READ_ONCE(zx_global_dev);
++
++	return priv && !READ_ONCE(priv->removing) && priv->db_batch_ok;
++}
++EXPORT_SYMBOL_GPL(zx_ipsec_direct_db_batch_ok);
++
++struct device *zx_ipsec_direct_dma_dev(void)
++{
++	struct zx279133_ipsec_dev *priv = READ_ONCE(zx_global_dev);
++
++	return (priv && !READ_ONCE(priv->removing)) ? priv->dev : NULL;
++}
++EXPORT_SYMBOL_GPL(zx_ipsec_direct_dma_dev);
++
++struct zx_sec_direct_sa *zx_ipsec_direct_sa_alloc(const u8 key[16],
++						  const u8 salt[4],
++						  const u8 hdr_mask_key[16],
++						  u32 spi, u8 key_id, u8 dir)
++{
++	struct zx279133_ipsec_dev *priv;
++	struct zx_sec_direct_sa *sa;
++	void __iomem *cstat_io;
++	unsigned long flags;
++	unsigned long rel;
++	u16 ctx_slot;
++
++	static_assert(ZX_DIRECT_SA_SLOT_BASE + ZX_DIRECT_SA_MAX_SLOTS <=
++		      ZX_RING_SLOTS);
++
++	if (!key || !salt || !hdr_mask_key || dir > ZX_SEC_DIRECT_DIR_DEC ||
++	    key_id > 1U)
++		return NULL;
++
++	sa = kzalloc(sizeof(*sa), GFP_KERNEL);
++	if (!sa)
++		return NULL;
++
++	spin_lock_irqsave(&zx_direct_sa_lock, flags);
++	priv = READ_ONCE(zx_global_dev);
++	if (!priv || READ_ONCE(priv->removing) || !priv->ring_virt ||
++	    !priv->gcm_hw_supported || !priv->gcm_ring_aad_ok ||
++	    !priv->hw_unaligned_dma_ok) {
++		spin_unlock_irqrestore(&zx_direct_sa_lock, flags);
++		kfree(sa);
++		return NULL;
++	}
++
++	rel = find_first_zero_bit(priv->direct_sa_bitmap,
++				  ZX_DIRECT_SA_MAX_SLOTS);
++	if (rel >= ZX_DIRECT_SA_MAX_SLOTS) {
++		spin_unlock_irqrestore(&zx_direct_sa_lock, flags);
++		kfree(sa);
++		return NULL;
++	}
++	__set_bit(rel, priv->direct_sa_bitmap);
++	atomic_inc(&priv->direct_sa_active);
++	ctx_slot = (u16)(ZX_DIRECT_SA_SLOT_BASE + rel);
++
++	/* Write resident AES-128-GCM key ONCE to dedicated ctxStatic slot */
++	cstat_io = priv->ring_virt + ZX_CTX_STATIC_OFFSET +
++		   (u32)ctx_slot * ZX_CTX_STATIC_SIZE;
++	memset_io(cstat_io, 0, ZX_CTX_KEY_MAX);
++	memcpy_toio(cstat_io, key, ZX_SEC_DIRECT_KEY_LEN);
++	dma_wmb();
++
++	memcpy(sa->key, key, ZX_SEC_DIRECT_KEY_LEN);
++	memcpy(sa->salt, salt, ZX_SEC_DIRECT_SALT_LEN);
++	memcpy(sa->hdr_mask_key, hdr_mask_key, ZX_SEC_DIRECT_HDR_MASK_KEY_LEN);
++	sa->spi = spi;
++	sa->key_id = key_id;
++	sa->dir = dir;
++	sa->ctx_static_slot = ctx_slot;
++	sa->refcnt = 1U;
++	spin_unlock_irqrestore(&zx_direct_sa_lock, flags);
++
++	return sa;
++}
++EXPORT_SYMBOL_GPL(zx_ipsec_direct_sa_alloc);
++
++void zx_ipsec_direct_sa_free(struct zx_sec_direct_sa *sa)
++{
++	zx_direct_sa_put(sa);
++}
++EXPORT_SYMBOL_GPL(zx_ipsec_direct_sa_free);
++
++static u32 zx_ipsec_stage_direct_desc(struct zx279133_ipsec_dev *priv,
++				      const struct zx_sec_direct_sa *sa,
++				      u16 slot_idx,
++				      const struct zx_sec_direct_op *op)
++{
++	void __iomem *desc_io = priv->ring_virt + (u32)slot_idx * ZX_DESC_STRIDE;
++	void __iomem *aad_io = priv->ring_virt + ZX_CTX_STATIC_OFFSET +
++			       (u32)slot_idx * ZX_CTX_STATIC_SIZE +
++			       ZX_CTX_AAD_OFFSET;
++	void __iomem *cdyn_io = priv->ring_virt + ZX_CTX_DYNAMIC_OFFSET +
++				(u32)slot_idx * ZX_CTX_DYNAMIC_SIZE;
++	u32 pd_phys = (u32)priv->ring_phys + (u32)slot_idx * ZX_DESC_STRIDE;
++	u32 cstat_phys = (u32)priv->ring_phys + ZX_CTX_STATIC_OFFSET +
++			 (u32)sa->ctx_static_slot * ZX_CTX_STATIC_SIZE;
++	u32 aad_phys = (u32)priv->ring_phys + ZX_CTX_STATIC_OFFSET +
++		       (u32)slot_idx * ZX_CTX_STATIC_SIZE + ZX_CTX_AAD_OFFSET;
++	u32 cdyn_phys = (u32)priv->ring_phys + ZX_CTX_DYNAMIC_OFFSET +
++			(u32)slot_idx * ZX_CTX_DYNAMIC_SIZE;
++	u16 plain_len = (op->dir == ZX_SEC_DIRECT_DIR_DEC) ?
++			(op->pay_len - ZX_SEC_DIRECT_ICV_LEN) : op->pay_len;
++	struct zx_hw_desc_req hw = {};
++	u8 desc[ZX_DESC_STRIDE];
++	u8 j0[AES_BLOCK_SIZE];
++
++	/* Stage only 16B per-packet AAD + IV; key stays resident in sa->ctx_static_slot */
++	memcpy_toio(aad_io, op->aad, ZX_SEC_DIRECT_AAD_LEN);
++
++	memcpy(j0, op->iv, ZX_SEC_DIRECT_IV_LEN);
++	if (priv->gcm_iv_mode == 1)
++		put_unaligned_be32(1U, j0 + ZX_SEC_DIRECT_IV_LEN);
++	else
++		memset(j0 + ZX_SEC_DIRECT_IV_LEN, 0, 4);
++	memcpy_toio(cdyn_io, j0, sizeof(j0));
++	memzero_explicit(j0, sizeof(j0));
++
++	hw.khb_flags = (op->dir == ZX_SEC_DIRECT_DIR_DEC) ?
++		       ZX_KHB_CIPHER_ONLY_DEC : ZX_KHB_CIPHER_ONLY_ENC;
++	hw.dir = op->dir;
++	hw.cipher_alg = ZX_CIPHER_AES_GCM;
++	hw.auth_alg = ZX_AUTH_NONE;
++	hw.cipher_key_len = ZX_SEC_DIRECT_KEY_LEN;
++	hw.auth_key_len = 0;
++	hw.src_len = ZX_SEC_DIRECT_AAD_LEN;
++	hw.src2_phys = (u32)op->dma_pay;
++	hw.src2_len = op->pay_len;
++	hw.cipher_offset = ZX_SEC_DIRECT_AAD_LEN;
++	hw.cipher_len = plain_len;
++	hw.auth_offset = 0;
++	hw.auth_len = ZX_SEC_DIRECT_AAD_LEN;
++	hw.icv_offset = (op->dir == ZX_SEC_DIRECT_DIR_DEC) ?
++			(u16)(ZX_SEC_DIRECT_AAD_LEN + plain_len) : plain_len;
++	hw.icv_len = ZX_SEC_DIRECT_ICV_LEN;
++	hw.dst_phys = (u32)op->dma_pay;
++
++	zx_format_pd_khb(desc, pd_phys, cstat_phys, cdyn_phys, aad_phys, &hw);
++	memcpy_toio(desc_io, desc, sizeof(desc));
++	return pd_phys;
++}
++
++int zx_ipsec_direct_submit_batch(struct zx_sec_direct_sa *sa,
++				 const struct zx_sec_direct_op *ops,
++				 unsigned int nr_ops,
++				 zx_sec_direct_cb_t done_cb)
++{
++	struct zx279133_ipsec_dev *priv = READ_ONCE(zx_global_dev);
++	u16 slot_idx[ZX_SEC_DIRECT_MAX_BATCH];
++	u32 pd_phys[ZX_SEC_DIRECT_MAX_BATCH];
++	spinlock_t *rlock, *flock;
++	unsigned long flags;
++	u32 max_depth, hw_depth, free_cnt, avail, pushed, i;
++	u8 dir;
++
++	if (!nr_ops)
++		return 0;
++	if (unlikely(!sa || !ops || !done_cb ||
++		     nr_ops > ZX_SEC_DIRECT_MAX_BATCH ||
++		     sa->dir > ZX_SEC_DIRECT_DIR_DEC))
++		return -EINVAL;
++	if (unlikely(!priv || READ_ONCE(priv->removing) || !priv->ring_virt ||
++		     !priv->gcm_hw_supported || !priv->gcm_ring_aad_ok ||
++		     !priv->hw_unaligned_dma_ok))
++		return -ENODEV;
++
++	dir = sa->dir;
++	for (i = 0; i < nr_ops; i++) {
++		u32 pay_in = ops[i].pay_len;
++		u32 pay_out, sync_in_len, sync_out_len;
++		dma_addr_t sync_dma;
++
++		if (unlikely(ops[i].dir != dir || !ops[i].dma_pay ||
++			     upper_32_bits(ops[i].dma_pay)))
++			return -EINVAL;
++		if (unlikely(!IS_ALIGNED(ops[i].dma_pay, 16U) &&
++			     !priv->hw_unaligned_dma_ok))
++			return -EINVAL;
++		if (dir == ZX_SEC_DIRECT_DIR_ENC) {
++			if (unlikely(!pay_in ||
++				     pay_in > ZX_MAX_PKT_LEN - ZX_SEC_DIRECT_ICV_LEN))
++				return -EINVAL;
++			pay_out = pay_in + ZX_SEC_DIRECT_ICV_LEN;
++		} else {
++			if (unlikely(pay_in <= ZX_SEC_DIRECT_ICV_LEN ||
++				     pay_in > ZX_MAX_PKT_LEN))
++				return -EINVAL;
++			pay_out = pay_in - ZX_SEC_DIRECT_ICV_LEN;
++		}
++		zx_direct_sync_bounds(ops[i].dma_pay, pay_in, pay_out,
++				      priv->dcache_line,
++				      &sync_dma, &sync_in_len, &sync_out_len);
++		if (unlikely(upper_32_bits(sync_dma +
++					   max(sync_in_len, sync_out_len) - 1U)))
++			return -EINVAL;
++	}
++
++	if (unlikely(!percpu_down_read_trylock(&priv->hw_reset_sem)))
++		return -EBUSY;
++
++	rlock = zx_pd0_ring_lock(priv, dir);
++	spin_lock_irqsave(rlock, flags);
++	if (unlikely(!priv->slots || !list_empty(zx_pd0_backlog(priv, dir)))) {
++		spin_unlock_irqrestore(rlock, flags);
++		percpu_up_read(&priv->hw_reset_sem);
++		return -EBUSY;
++	}
++	max_depth = zx_pd0_max_inflight(priv);
++	hw_depth = dir ? priv->inflight_dec : priv->inflight_enc;
++	free_cnt = dir ? priv->dec_free_count : priv->enc_free_count;
++	avail = (hw_depth < max_depth) ? min(max_depth - hw_depth, free_cnt) : 0U;
++	pushed = min_t(u32, nr_ops, avail);
++	if (unlikely(!pushed)) {
++		u32 done_off = dir ? ZX_CTRL_DONE_DEC(0) : ZX_CTRL_DONE_ENC(0);
++
++		spin_unlock_irqrestore(rlock, flags);
++		atomic64_inc(&priv->ring_full_cnt);
++		if (readl_relaxed(priv->ctrl_base + done_off) ||
++		    zx_pd0_mux_pending(priv) > 0)
++			tasklet_schedule(&priv->done_tasklet);
++		percpu_up_read(&priv->hw_reset_sem);
++		return -EBUSY;
++	}
++
++	/* Pin SA refcount for all pushed slots before exposing to hardware */
++	spin_lock(&zx_direct_sa_lock);
++	if (unlikely(sa->refcnt == 0)) {
++		spin_unlock(&zx_direct_sa_lock);
++		spin_unlock_irqrestore(rlock, flags);
++		percpu_up_read(&priv->hw_reset_sem);
++		return -ENOENT;
++	}
++	sa->refcnt += pushed;
++	spin_unlock(&zx_direct_sa_lock);
++
++	for (i = 0; i < pushed; i++) {
++		u32 pay_in = ops[i].pay_len;
++		u32 pay_out = (dir == ZX_SEC_DIRECT_DIR_ENC) ?
++			      (pay_in + ZX_SEC_DIRECT_ICV_LEN) :
++			      (pay_in - ZX_SEC_DIRECT_ICV_LEN);
++		dma_addr_t sync_dma;
++		u32 sync_in_len, sync_out_len;
++		struct zx_slot_state *sl;
++
++		zx_direct_sync_bounds(ops[i].dma_pay, pay_in, pay_out,
++				      priv->dcache_line,
++				      &sync_dma, &sync_in_len, &sync_out_len);
++		(void)zx_slot_alloc_locked(priv, dir, &slot_idx[i]);
++		sl = &priv->slots[slot_idx[i]];
++		memset(sl, 0, sizeof(*sl));
++		sl->in_use = true;
++		sl->kind = ZX_REQ_DIRECT_GCM;
++		sl->stat_id = ZX_STAT_MAX;
++		sl->dir = dir;
++		sl->dma_src = sync_dma;
++		sl->dma_dst_len = max(sync_in_len, sync_out_len);
++		sl->direct_cb = done_cb;
++		sl->direct_cb_ctx = ops[i].cb_ctx;
++		sl->direct_sa = sa;
++	}
++	if (dir == ZX_SEC_DIRECT_DIR_ENC)
++		priv->inflight_enc += pushed;
++	else
++		priv->inflight_dec += pushed;
++	atomic_add((int)pushed, &priv->pd0_async_inflight);
++	spin_unlock_irqrestore(rlock, flags);
++
++	/*
++	 * Lock-free non-coherent ARM64 DMA sync & WC descriptor ring staging:
++	 * Sync the full max(sync_in_len, sync_out_len) span with
++	 * DMA_BIDIRECTIONAL (DC CIVAC) so trailing 16B GCM ICV cache lines
++	 * crossing a 64B boundary cannot be clobbered by later dirty evictions.
++	 */
++	for (i = 0; i < pushed; i++) {
++		u32 pay_in = ops[i].pay_len;
++		u32 pay_out = (dir == ZX_SEC_DIRECT_DIR_ENC) ?
++			      (pay_in + ZX_SEC_DIRECT_ICV_LEN) :
++			      (pay_in - ZX_SEC_DIRECT_ICV_LEN);
++		dma_addr_t sync_dma;
++		u32 sync_in_len, sync_out_len;
++
++		zx_direct_sync_bounds(ops[i].dma_pay, pay_in, pay_out,
++				      priv->dcache_line,
++				      &sync_dma, &sync_in_len, &sync_out_len);
++		dma_sync_single_for_device(priv->dev, sync_dma,
++					   max(sync_in_len, sync_out_len),
++					   DMA_BIDIRECTIONAL);
++		pd_phys[i] = zx_ipsec_stage_direct_desc(priv, sa, slot_idx[i],
++							&ops[i]);
++	}
++	/* Single barrier orders all WC descriptors & DMA cleans before FIFO push */
++	dma_wmb();
++
++	flock = zx_pd0_fifo_lock(priv, dir);
++	spin_lock_irqsave(flock, flags);
++	if (dir == ZX_SEC_DIRECT_DIR_ENC) {
++		if (likely(priv->db_batch_ok && pushed > 1U &&
++			   !zx_pd0_mux_active(priv))) {
++			for (i = 0; i < pushed; i++)
++				writel_relaxed(pd_phys[i],
++					       priv->fifo_base + ZX_FIFO_PUSH_ENC(0));
++			writel_relaxed(pushed,
++				       priv->ctrl_base + ZX_CTRL_DB_ENC(0));
++			atomic64_inc(&priv->batch_db);
++		} else {
++			for (i = 0; i < pushed; i++) {
++				writel_relaxed(pd_phys[i],
++					       priv->fifo_base + ZX_FIFO_PUSH_ENC(0));
++				writel_relaxed(1U,
++					       priv->ctrl_base + ZX_CTRL_DB_ENC(0));
++			}
++		}
++	} else {
++		if (likely(priv->db_batch_ok && pushed > 1U &&
++			   !zx_pd0_mux_active(priv))) {
++			for (i = 0; i < pushed; i++)
++				writel_relaxed(pd_phys[i],
++					       priv->fifo_base + ZX_FIFO_PUSH_DEC(0));
++			writel_relaxed(pushed,
++				       priv->ctrl_base + ZX_CTRL_DB_DEC(0));
++			atomic64_inc(&priv->batch_db);
++		} else {
++			for (i = 0; i < pushed; i++) {
++				writel_relaxed(pd_phys[i],
++					       priv->fifo_base + ZX_FIFO_PUSH_DEC(0));
++				writel_relaxed(1U,
++					       priv->ctrl_base + ZX_CTRL_DB_DEC(0));
++			}
++		}
++	}
++	spin_unlock_irqrestore(flock, flags);
++
++	zx_pd0_irq_kick_async(priv);
++	atomic64_add(pushed, &priv->gcm_zc_inplace);
++	percpu_up_read(&priv->hw_reset_sem);
++	return (int)pushed;
+ }
++EXPORT_SYMBOL_GPL(zx_ipsec_direct_submit_batch);
+ 
+ /* ================= Debugfs Stats & In-Kernel Benchmark ==================== */
+ 
+@@ -10376,6 +11021,12 @@
+ 			   atomic64_read(&priv->irq_cnt),
+ 			   atomic64_read(&priv->tasklet_runs),
+ 			   atomic64_read(&priv->ring_full_cnt));
++		seq_printf(s, "  direct_fastpath: db_batch_ok=%u batch_db=%lld ops=%lld err=%lld sa_active=%d\n",
++			   priv->db_batch_ok ? 1U : 0U,
++			   atomic64_read(&priv->batch_db),
++			   atomic64_read(&priv->direct_ops),
++			   atomic64_read(&priv->direct_errors),
++			   atomic_read(&priv->direct_sa_active));
+ 		seq_printf(s, "  pd1_dev_sec    : %s [PD%u] (open_fds=%d active_sess=%d/%u slots_free=%u/%u sw=%u/%u)\n",
+ 			   priv->sec_dev_registered ? ZX_SEC_DEV_PATH : "disabled",
+ 			   priv->sec_hw_q,
+@@ -11079,6 +11730,10 @@
+ 			ret);
+ 		return 0;
+ 	}
++
++	if (priv->gcm_hw_supported && priv->gcm_ring_aad_ok &&
++	    !zx_pd0_mux_active(priv))
++		zx_ipsec_probe_batch_db(priv);
+ 
+ 	priv->dbg_dir = debugfs_create_dir(ZX_DRV_NAME, NULL);
+ 	if (!IS_ERR_OR_NULL(priv->dbg_dir)) {
+@@ -11171,8 +11826,14 @@
+ 	spin_lock(&priv->cdev_life_lock);
+ 	WRITE_ONCE(priv->removing, true);
+ 	spin_unlock(&priv->cdev_life_lock);
+-	WRITE_ONCE(zx_global_dev, NULL);
++	{
++		unsigned long dflags;
+ 
++		spin_lock_irqsave(&zx_direct_sa_lock, dflags);
++		WRITE_ONCE(zx_global_dev, NULL);
++		spin_unlock_irqrestore(&zx_direct_sa_lock, dflags);
++	}
++
+ 	if (priv->cdev_registered) {
+ 		misc_deregister(&priv->cdev_miscdev);
+ 		priv->cdev_registered = false;
+@@ -11217,6 +11878,16 @@
+ 	spin_unlock(&priv->cdev_life_lock);
+ 	percpu_down_write(&priv->hw_reset_sem);
+ 	zx_ipsec_quiesce_sec(priv);
++	{
++		unsigned long dflags;
++		u16 rel;
++
++		spin_lock_irqsave(&zx_direct_sa_lock, dflags);
++		for (rel = 0; rel < ZX_DIRECT_SA_MAX_SLOTS; rel++)
++			zx_direct_sa_wipe_slot_locked(priv,
++						      ZX_DIRECT_SA_SLOT_BASE + rel);
++		spin_unlock_irqrestore(&zx_direct_sa_lock, dflags);
++	}
+ 	percpu_up_write(&priv->hw_reset_sem);
+ 	zx_bpool_shutdown(priv);
+ }
