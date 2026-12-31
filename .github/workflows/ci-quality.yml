@@ -183,7 +183,7 @@ jobs:
             package/zte/zte-core/files/etc/hotplug.d/*/* \
             package/zte/ferro-ipsec-gw/files/*; do
             if [ -f "$s" ]; then
-              head -n 1 "$s" | grep -q '^#!' || continue
+              head -n 1 "$s" | grep -qE '^#!.*(/(ba|a)?sh|env (ba)?sh)([[:space:]]|$)' || continue
               if head -n 1 "$s" | grep -q 'bash'; then
                 bash -n "$s"
               else
