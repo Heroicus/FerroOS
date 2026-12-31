@@ -2,6 +2,7 @@
 """Verify Patch 212 runtime G100S/G100P-17N3 panel alignment from live /chosen/bootargs vid=."""
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -545,6 +546,8 @@ class G100DynamicPanelVidTests(unittest.TestCase):
             self.assertIn("G100_DYNAMIC_PANEL_VID_C_TESTS_OK", run.stdout)
 
     def test_lima_aarch64_kbuild_compile_zero_warnings(self):
+        if not shutil.which("limactl"):
+            self.skipTest("limactl not installed")
         b = lima_build()
         c_src = extract_panel_c()
         script = f"""

@@ -278,6 +278,7 @@ struct zx279133_ipsec_dev {
     unsigned long bpool_idle_since, bpool_fail_jiffies, bpool_src_bytes;
     int bpool_state, bpool_in_use, bpool_total_slots, bpool_free_count;
     bool bpool_removing;
+    int gcm_active_tfms;
     int bpool_releases, bpool_lock, bpool_mutex;
 };
 #define READ_ONCE(a) (a)
@@ -502,6 +503,7 @@ struct zx279133_ipsec_dev {
     u32 bpool_free_head, bpool_free_tail, bpool_free_count;
     u32 bpool_in_use, bpool_total_slots;
     DECLARE_BITMAP(bpool_slot_in_use, ZX_BOUNCE_POOL_MAX_SLOTS);
+    int gcm_active_tfms;
     int bpool_lazy_inits, bpool_releases;
 };
 #define READ_ONCE(a) (__atomic_load_n(&(a), __ATOMIC_RELAXED))

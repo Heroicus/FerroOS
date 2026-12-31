@@ -537,13 +537,13 @@ def manifest(path):
     # Kernel and in-tree Linux kmods share LINUX_RELEASE for this build;
     # out-of-tree kmod-mac80211 and kmod-mt7996e
     # carry their own package release counters.
-    for name, minimum in (("kernel", 36), ("kmod-zte-npu", 36), ("kmod-zte-npu-pon", 36),
-                          ("kmod-zte-zx279201", 36), ("kmod-nf-flow", 36),
-                          ("kmod-nft-offload", 36), ("kmod-npu-tun", 36),
-                          ("kmod-fs-ksmbd", 36),
-                          ("kmod-fs-cifs", 36), ("kmod-fs-netfs", 36),
-                          ("kmod-fs-ntfs3", 36),
-                          ("kmod-mt7996e", 50), ("kmod-cfg80211", 17), ("kmod-mac80211", 17),
+    for name, minimum in (("kernel", 42), ("kmod-zte-npu", 42), ("kmod-zte-npu-pon", 42),
+                          ("kmod-zte-zx279201", 42), ("kmod-nf-flow", 42),
+                          ("kmod-nft-offload", 42), ("kmod-npu-tun", 42),
+                          ("kmod-fs-ksmbd", 42),
+                          ("kmod-fs-cifs", 42), ("kmod-fs-netfs", 42),
+                          ("kmod-fs-ntfs3", 42),
+                          ("kmod-mt7996e", 53), ("kmod-cfg80211", 17), ("kmod-mac80211", 17),
                           ("wpad-openssl", 24),
                           ("hostapd-common", 24), ("wifi-scripts", 17),
                           ("usteer", 6), ("zte-core", 1), ("ferro-web", 1), ("zte-miniolt", 6),

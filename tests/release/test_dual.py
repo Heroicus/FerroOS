@@ -543,21 +543,21 @@ class ReleaseTests(unittest.TestCase):
 
     def test_lan1_manifest(self):
         _, packages = self.companion_fixture()
-        packages["kernel"] = "7.3.10~" + "a" * 32 + "-r36"
-        packages["kmod-zte-zx279201"] = "7.3.10-r36"
+        packages["kernel"] = "7.3.10~" + "a" * 32 + "-r42"
+        packages["kmod-zte-zx279201"] = "7.3.10-r42"
         for name, ver in (
-            ("kmod-mt7996e", "7.3.10.2026.12.17~8ff5a5a1-r50"),
-            ("kmod-zte-npu", "7.3.10-r36"),
-            ("kmod-zte-npu-pon", "7.3.10-r36"),
-            ("kmod-nf-flow", "7.3.10-r36"),
-            ("kmod-nft-offload", "7.3.10-r36"),
+            ("kmod-mt7996e", "7.3.10.2026.12.17~8ff5a5a1-r53"),
+            ("kmod-zte-npu", "7.3.10-r42"),
+            ("kmod-zte-npu-pon", "7.3.10-r42"),
+            ("kmod-nf-flow", "7.3.10-r42"),
+            ("kmod-nft-offload", "7.3.10-r42"),
             ("kmod-cfg80211", "7.3.10.6.18.55-r17"),
             ("kmod-mac80211", "7.3.10.6.18.55-r17"),
-            ("kmod-fs-ksmbd", "7.3.10-r36"),
-            ("kmod-fs-cifs", "7.3.10-r36"),
-            ("kmod-fs-netfs", "7.3.10-r36"),
-            ("kmod-fs-ntfs3", "7.3.10-r36"),
-            ("kmod-npu-tun", "7.3.10-r36"),
+            ("kmod-fs-ksmbd", "7.3.10-r42"),
+            ("kmod-fs-cifs", "7.3.10-r42"),
+            ("kmod-fs-netfs", "7.3.10-r42"),
+            ("kmod-fs-ntfs3", "7.3.10-r42"),
+            ("kmod-npu-tun", "7.3.10-r42"),
             ("wpad-openssl", "2025.08.26-r24"),
             ("hostapd-common", "2025.08.26-r24"),
             ("wifi-scripts", "1.0-r17"),
