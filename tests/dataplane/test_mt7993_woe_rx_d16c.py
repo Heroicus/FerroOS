@@ -366,6 +366,7 @@ def _apply_file(work, rel_path):
         for block in re.split(rb"(?m)(?=^--- (?:a/|/dev/null))", path.read_bytes()):
             if f"+++ b/{rel_path}\n".encode() not in block:
                 continue
+            block = re.split(rb"(?m)^diff --git ", block, maxsplit=1)[0]
             res = subprocess.run(
                 ["patch", "-p1", "-f", "-F0"],
                 cwd=work,

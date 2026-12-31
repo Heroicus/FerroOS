@@ -48,7 +48,7 @@ def apply_fttr_series(root, verify_strict_from=744):
         for diff in re.split(rb'(?m)(?=^--- (?:a/|/dev/null))', patch.read_bytes()):
             m = re.match(rb'--- [^\n]+\n\+\+\+ b/([^\s\t\r\n]+)', diff)
             if m and m.group(1) in wanted:
-                chunks.append(diff)
+                chunks.append(re.split(rb'(?m)^diff --git ', diff, maxsplit=1)[0])
         if not chunks:
             continue
         payload = b''.join(chunks)

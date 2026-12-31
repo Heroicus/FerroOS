@@ -101,7 +101,7 @@ def _replay_zte_files(work: Path, targets: set[str]) -> None:
     for patch_path in sorted(ZTE_PATCHES.glob("*.patch")):
         blocks = re.split(rb"(?m)(?=^--- (?:a/|/dev/null))", patch_path.read_bytes())
         sel = [
-            blk
+            re.split(rb"(?m)^diff --git ", blk, maxsplit=1)[0]
             for blk in blocks
             if (m := re.search(rb"^\+\+\+ b/([^\t\n]+)", blk, re.M))
             and m.group(1).decode() in targets
