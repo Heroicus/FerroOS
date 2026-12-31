@@ -652,9 +652,18 @@ pub fn handle_services_dhcp_get(
     let lan_section = net_uci
         .iter()
         .find(|s| s.stype == "interface" && s.name == "lan");
-    let lan_raw_ip = lan_section.and_then(|s| s.opt("ipaddr")).unwrap_or("");
+    // OpenWrt writes LAN addressing as `list ipaddr` (it can hold several
+    // addresses), so `opt()` never sees it -- fall back to the first list entry.
+    let lan_raw_ip: String = lan_section
+        .and_then(|s| s.opt("ipaddr").map(str::to_string))
+        .or_else(|| {
+            lan_section
+                .and_then(|s| s.lists.get("ipaddr"))
+                .and_then(|v| v.first().cloned())
+        })
+        .unwrap_or_default();
     let lan_explicit_mask = lan_section.and_then(|s| s.opt("netmask"));
-    let (lan_ip, lan_netmask) = match parse_ipv4_and_mask(lan_raw_ip, lan_explicit_mask) {
+    let (lan_ip, lan_netmask) = match parse_ipv4_and_mask(&lan_raw_ip, lan_explicit_mask) {
         Some((ip, mask)) => (
             std::net::Ipv4Addr::from(ip).to_string(),
             std::net::Ipv4Addr::from(mask).to_string(),
@@ -1372,8 +1381,24 @@ pub fn handle_services_lan(sysroot: Option<&Path>, board: &BoardCapabilities) ->
     write_board_header(&mut w, board);
     w.kv_str("device", lan.and_then(|s| s.opt("device")).unwrap_or("br-lan"));
     // Do NOT fabricate `192.168.10.1/24` when LAN UCI cannot be read so UI edit-lock activates.
-    w.kv_str("ipaddr", lan.and_then(|s| s.opt("ipaddr")).unwrap_or(""));
-    w.kv_str("netmask", lan.and_then(|s| s.opt("netmask")).unwrap_or(""));
+    // OpenWrt stores LAN addressing as `list ipaddr`, so read the first list entry too.
+    let lan_ip_raw: String = lan
+        .and_then(|s| s.opt("ipaddr").map(str::to_string))
+        .or_else(|| {
+            lan.and_then(|s| s.lists.get("ipaddr"))
+                .and_then(|v| v.first().cloned())
+        })
+        .unwrap_or_default();
+    let (lan_ip_host, lan_mask_resolved) =
+        match parse_ipv4_and_mask(&lan_ip_raw, lan.and_then(|s| s.opt("netmask"))) {
+            Some((ip, mask)) => (
+                std::net::Ipv4Addr::from(ip).to_string(),
+                std::net::Ipv4Addr::from(mask).to_string(),
+            ),
+            None => (String::new(), String::new()),
+        };
+    w.kv_str("ipaddr", &lan_ip_host);
+    w.kv_str("netmask", &lan_mask_resolved);
     // Never overwrite an explicitly cleared/absent `ip6assign` with a fabricated default `"60"`.
     w.kv_str("ip6assign", lan.and_then(|s| s.opt("ip6assign")).unwrap_or(""));
     w.key_arr("routes6");
@@ -5433,7 +5458,8 @@ config interface 'lan'
         .unwrap();
         fs::write(
             root.join("etc/config/network"),
-            "config interface 'lan'\n\toption device 'br-lan'\n\toption proto 'static'\n\toption ipaddr '192.168.1.1/24'\n",
+            // OpenWrt writes LAN addressing as `list ipaddr`, not `option ipaddr`.
+            "config interface 'lan'\n\toption device 'br-lan'\n\toption proto 'static'\n\tlist ipaddr '192.168.1.1/24'\n",
         )
         .unwrap();
         let board = crate::snapshot::BoardCapabilities::pt1570_r10_4ge();
