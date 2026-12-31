@@ -959,9 +959,25 @@ pub fn handle_setup_optimize(
             };
         let target_cc = "bbr";
 
+        // The SQM stack is an optional package (`sqm-npu` + `/usr/sbin/sqm-npu-ctl`).
+        // Boards without it (e.g. Realtek Taurus PT1570-R10) have no `/etc/config/sqm-npu`
+        // at all, so `uci set sqm-npu.wan=wan` fails with "Entry not found" and the whole
+        // step is reported as failed even though there is nothing to configure.
+        let sqm_stack_present = live
+            && (Path::new("/etc/init.d/sqm-npu").exists()
+                || Path::new("/usr/sbin/sqm-npu-ctl").exists()
+                || Path::new("/etc/config/sqm-npu").exists());
+
         let mut ok = true;
         let mut err_msg = String::new();
-        if live {
+        if live && !sqm_stack_present {
+            steps.push(OptimizeStep {
+                id: "qos",
+                title: "智能流控 QoS 与拥塞控制",
+                status: "skipped",
+                detail: "本机未安装 sqm-npu 流控组件（无 /etc/init.d/sqm-npu 与 sqm-npu-ctl），已跳过 SQM 配置".to_string(),
+            });
+        } else if live {
             let res = (|| -> Result<(), String> {
                 uci_set_live("sqm-npu.wan", "wan", false)?;
                 uci_set_live("sqm-npu.wan.enabled", "1", false)?;
