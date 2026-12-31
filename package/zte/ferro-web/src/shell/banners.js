@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: GPL-2.0-only
-// Shell overlay hosts: network alert popups (.net-alert-stack), modal, drawer, and toast stack.
+// Shell overlay hosts: network alert popups (.net-alert-stack), modal, drawer / <=768px Bottom Sheet, and toast stack.
 
 import { h, clearEl as clear, patchChildren } from '../lib/ui-kit.js';
 import { renderUiIconSvg } from '../lib/icons.js';
 import { renderBespokeSvg } from '../lib/bespoke-svgs.js';
+
+const isBottomSheetViewport = () => typeof window !== 'undefined' && typeof window.innerWidth === 'number' && window.innerWidth <= 768;
 
 export function collectNetworkAlerts(st) {
   const primary = Array.isArray(st?.networkAlerts) ? st.networkAlerts : [];
@@ -33,6 +35,27 @@ export function createOverlaysController({
   const shownResolvedIds = new Set();
   const retryingAlertIds = new Set();
   let lastDismissedAlertCount = 0;
+  let vvCleanup = null;
+
+  function clearVisualViewportSync() {
+    if (vvCleanup) {
+      vvCleanup();
+      vvCleanup = null;
+    }
+  }
+
+  function bindSheetViewportHeight(sheetEl) {
+    clearVisualViewportSync();
+    if (typeof window === 'undefined' || !window.visualViewport || !sheetEl) return;
+    const vv = window.visualViewport;
+    const sync = () => {
+      const hPx = Math.max(260, Math.round(vv.height || window.innerHeight || 0));
+      sheetEl.style?.setProperty?.('--sheet-vvh', `${hPx}px`);
+    };
+    sync();
+    vv.addEventListener?.('resize', sync);
+    vvCleanup = () => vv.removeEventListener?.('resize', sync);
+  }
 
   function getDismissedAlertInfo(st = store.getState()) {
     const activeNetAlerts = collectNetworkAlerts(st).filter((a) => a.severity === 'error' || a.severity === 'warning');
@@ -47,6 +70,7 @@ export function createOverlaysController({
   }
 
   function resetOnLogout() {
+    clearVisualViewportSync();
     dismissedAlertIds.clear();
     shownResolvedIds.clear();
     retryingAlertIds.clear();
@@ -58,10 +82,13 @@ export function createOverlaysController({
   function renderDrawer() {
     const { drawerHost } = getHosts();
     if (!drawerHost) return;
+    clearVisualViewportSync();
     clear(drawerHost);
     const d = store.getState().drawer;
     if (!d.open) return;
-    if (d.variant === 'modal') {
+
+    const sheetMode = isBottomSheetViewport();
+    if (d.variant === 'modal' && !sheetMode) {
       drawerHost.appendChild(h('div', { class: 'overlay-backdrop console-backdrop', onClick: () => store.closeDrawer() }));
       drawerHost.appendChild(
         h(
@@ -73,12 +100,7 @@ export function createOverlaysController({
             h(
               'div',
               { class: 'modal-head console-modal-head' },
-              h(
-                'div',
-                { style: { minWidth: 0 } },
-                h('h3', null, d.title),
-                d.subtitle ? h('p', { class: 't-caption t-muted drawer-sub' }, d.subtitle) : null
-              ),
+              h('div', { style: { minWidth: 0 } }, h('h3', null, d.title), d.subtitle ? h('p', { class: 't-caption t-muted drawer-sub' }, d.subtitle) : null),
               h('button', { type: 'button', class: 'btn btn-sm', onClick: () => store.closeDrawer() }, '关闭')
             ),
             h('div', { class: 'modal-body console-modal-body' }, d.content)
@@ -87,20 +109,29 @@ export function createOverlaysController({
       );
       return;
     }
-    drawerHost.appendChild(h('div', { class: 'overlay-backdrop', onClick: () => store.closeDrawer() }));
-    drawerHost.appendChild(
+
+    const drawerCls = [
+      'drawer',
+      d.wide ? 'drawer-wide' : '',
+      sheetMode ? 'is-bottom-sheet' : '',
+    ].filter(Boolean).join(' ');
+
+    const drawerEl = h(
+      'aside',
+      { class: drawerCls, role: 'dialog', 'aria-modal': 'true', 'aria-label': d.title },
+      sheetMode ? h('div', { class: 'sheet-grabber', 'aria-hidden': 'true' }) : null,
       h(
-        'aside',
-        { class: d.wide ? 'drawer drawer-wide' : 'drawer', role: 'dialog', 'aria-modal': 'true', 'aria-label': d.title },
-        h(
-          'div',
-          { class: 'drawer-head' },
-          h('div', { style: { minWidth: 0, flex: '1 1 auto' } }, h('h3', null, d.title), d.subtitle ? h('p', { class: 't-caption t-muted drawer-sub' }, d.subtitle) : null),
-          h('button', { type: 'button', class: 'btn btn-sm', onClick: () => store.closeDrawer() }, '关闭')
-        ),
-        h('div', { class: 'drawer-body' }, d.content)
-      )
+        'div',
+        { class: 'drawer-head' },
+        h('div', { style: { minWidth: 0, flex: '1 1 auto' } }, h('h3', null, d.title), d.subtitle ? h('p', { class: 't-caption t-muted drawer-sub' }, d.subtitle) : null),
+        h('button', { type: 'button', class: 'btn btn-sm', onClick: () => store.closeDrawer() }, '关闭')
+      ),
+      h('div', { class: 'drawer-body' }, d.content)
     );
+
+    drawerHost.appendChild(h('div', { class: 'overlay-backdrop', onClick: () => store.closeDrawer() }));
+    drawerHost.appendChild(drawerEl);
+    if (sheetMode) bindSheetViewportHeight(drawerEl);
   }
 
   function renderModal() {
@@ -136,7 +167,6 @@ export function createOverlaysController({
     const st = store.getState();
     const list = collectNetworkAlerts(st);
 
-    // Emit one crisp auto-dismiss emerald recovery toast per resolved alert id
     for (const a of list) {
       if (a.severity === 'resolved' || a.state === 'recovered') {
         if (!shownResolvedIds.has(a.id)) {
@@ -160,11 +190,7 @@ export function createOverlaysController({
         : a.state === 'down'
           ? (isProxy ? '代理已停止' : '隧道已断开')
           : (isProxy ? '代理异常' : '隧道异常');
-      const encapTxt = a.tunnel_encap === 'udp'
-        ? 'UDP 4500'
-        : a.tunnel_encap === 'esp'
-          ? '原生 ESP (50)'
-          : '';
+      const encapTxt = a.tunnel_encap === 'udp' ? 'UDP 4500' : a.tunnel_encap === 'esp' ? '原生 ESP (50)' : '';
       const pktTxt = (a.in_packets != null || a.out_packets != null)
         ? `发 ${Number(a.out_packets || 0).toLocaleString('en-US')} / 收 ${Number(a.in_packets || 0).toLocaleString('en-US')} 包`
         : '';
@@ -172,35 +198,35 @@ export function createOverlaysController({
       const isReplay = Boolean(api?.isReplayMode?.() || st.viewMode === 'replay');
       const retryBtn = a.can_retry !== false
         ? h(
-            'button',
-            {
-              type: 'button',
-              class: 'btn btn-sm net-alert-retry',
-              disabled: isRetrying || isReplay,
-              onClick: async () => {
-                if (retryingAlertIds.has(a.id) || isReplay) return;
-                retryingAlertIds.add(a.id);
-                renderNetworkAlerts();
-                try {
-                  if (isProxy) {
-                    const appId = String(a.app || a.proxy_id || 'mihomo');
-                    await api.post('/api/system/app-config', { app: appId, action: 'restart' }, { timeoutMs: 30000 });
-                  } else {
-                    await api.post('/api/security/ipsec-gw', { action: 'restart' }, { timeoutMs: 30000 });
-                  }
-                  store.toast('已触发重连，正在检测链路状态…', 'info', 3500);
-                  await Promise.resolve(store.refreshOverview?.()).catch(() => {});
-                } catch (err) {
-                  store.toast(`重试失败：${err?.message || err}`, 'danger', 4500);
-                } finally {
-                  retryingAlertIds.delete(a.id);
-                  if (!isShellDestroyed()) renderNetworkAlerts();
+          'button',
+          {
+            type: 'button',
+            class: 'btn btn-sm net-alert-retry',
+            disabled: isRetrying || isReplay,
+            onClick: async () => {
+              if (retryingAlertIds.has(a.id) || isReplay) return;
+              retryingAlertIds.add(a.id);
+              renderNetworkAlerts();
+              try {
+                if (isProxy) {
+                  const appId = String(a.app || a.proxy_id || 'mihomo');
+                  await api.post('/api/system/app-config', { app: appId, action: 'restart' }, { timeoutMs: 30000 });
+                } else {
+                  await api.post('/api/security/ipsec-gw', { action: 'restart' }, { timeoutMs: 30000 });
                 }
-              },
+                store.toast('已触发重连，正在检测链路状态…', 'info', 3500);
+                await Promise.resolve(store.refreshOverview?.()).catch(() => {});
+              } catch (err) {
+                store.toast(`重试失败：${err?.message || err}`, 'danger', 4500);
+              } finally {
+                retryingAlertIds.delete(a.id);
+                if (!isShellDestroyed()) renderNetworkAlerts();
+              }
             },
-            renderUiIconSvg('refresh', 13),
-            isRetrying ? '正在重试…' : '立即重试'
-          )
+          },
+          renderUiIconSvg('refresh', 13),
+          isRetrying ? '正在重试…' : '立即重试'
+        )
         : null;
 
       const targetRoute = String(a.action_route || (isProxy ? 'security/proxy' : 'security/ipsec-gw')).replace(/^#?\/?/, '');
@@ -209,10 +235,7 @@ export function createOverlaysController({
         {
           type: 'button',
           class: 'btn btn-sm btn-primary net-alert-inspect',
-          onClick: () => {
-            store.setMobileNav(false);
-            store.navigate(targetRoute);
-          },
+          onClick: () => { store.setMobileNav(false); store.navigate(targetRoute); },
         },
         a.action_label || '前往排查'
       );
@@ -224,11 +247,7 @@ export function createOverlaysController({
           class: 'net-alert-close',
           title: '本次会话不再弹窗提示此故障',
           'aria-label': '关闭提醒',
-          onClick: () => {
-            dismissedAlertIds.add(a.id);
-            renderNetworkAlerts();
-            onRenderTopbar();
-          },
+          onClick: () => { dismissedAlertIds.add(a.id); renderNetworkAlerts(); onRenderTopbar(); },
         },
         renderUiIconSvg('x', 14)
       );
@@ -247,24 +266,17 @@ export function createOverlaysController({
             'div',
             { class: 'net-alert-head' },
             h('span', { class: `net-alert-icon ${isErr ? 'is-error' : 'is-warning'}` },
-              renderBespokeSvg('alert-blackhole', { width: 18, style: { '--fo-alert': isErr ? 'var(--danger)' : 'var(--warn)' } })
-            ),
-            h(
-              'div',
-              { class: 'net-alert-head-txt' },
+              renderBespokeSvg('alert-blackhole', { width: 18, style: { '--fo-alert': isErr ? 'var(--danger)' : 'var(--warn)' } })),
+            h('div', { class: 'net-alert-head-txt' },
               h('strong', { class: 'net-alert-title' }, a.title || (isProxy ? '代理服务连接异常' : 'IPsec 隧道连接异常')),
-              h('span', { class: `badge ${isErr ? 'badge-danger' : 'badge-warn'}` }, stateLabel)
-            ),
+              h('span', { class: `badge ${isErr ? 'badge-danger' : 'badge-warn'}` }, stateLabel)),
             dismissBtn
           ),
           a.message ? h('p', { class: 'net-alert-msg' }, a.message) : null,
           encapTxt || pktTxt
-            ? h(
-                'div',
-                { class: 'net-alert-meta mono' },
-                encapTxt ? h('span', { class: 'net-alert-chip' }, encapTxt) : null,
-                pktTxt ? h('span', { class: 'net-alert-chip' }, pktTxt) : null
-              )
+            ? h('div', { class: 'net-alert-meta mono' },
+              encapTxt ? h('span', { class: 'net-alert-chip' }, encapTxt) : null,
+              pktTxt ? h('span', { class: 'net-alert-chip' }, pktTxt) : null)
             : null,
           h('div', { class: 'net-alert-actions' }, retryBtn, inspectBtn)
         )
@@ -294,5 +306,6 @@ export function createOverlaysController({
     renderModal,
     renderNetworkAlerts,
     renderToasts,
+    destroy: clearVisualViewportSync,
   };
 }

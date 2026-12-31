@@ -1253,6 +1253,22 @@ pub fn handle_wan_interfaces_set_with_sysroot(
                         }
                     }
                 }
+                // Guard against OpenWrt dual-odhcp6c conflict (`wan6` + dynamic `wan_6`):
+                // when a PPPoE interface already has an active static `dhcpv6` companion bound
+                // to `@<iface>`, leaving `ipv6` unset or `'auto'` causes `/lib/netifd/proto/ppp.sh`
+                // to spawn a competing `<iface>_6` odhcp6c on the same `pppoe-<iface>` device,
+                // triggering `Failed to send RS (Address not available)` and strict-BRAS LCP kicks.
+                if doc.sections[target_idx].get_option("proto") == Some("pppoe")
+                    && has_active_static_dhcpv6_companion(&doc, &name)
+                {
+                    let cur_v6 = doc.sections[target_idx]
+                        .get_option("ipv6")
+                        .unwrap_or("")
+                        .trim();
+                    if cur_v6.is_empty() || cur_v6.eq_ignore_ascii_case("auto") {
+                        doc.sections[target_idx].set_option("ipv6", "1");
+                    }
+                }
                 if lan_mgmt_changed {
                     if let Err((status, code, msg)) = validate_mgmt_bridge_candidate(&doc, sysroot) {
                         return HttpResponse::error_json(status, code, &msg, request_id);
@@ -1376,6 +1392,36 @@ pub fn handle_wan_interfaces_set_with_sysroot(
             request_id,
         ),
     }
+}
+
+/// Returns true when `/etc/config/network` contains an enabled static `dhcpv6` companion
+/// interface bound to `@{iface_name}` (e.g. `config interface 'wan6'` with `device '@wan'`).
+fn has_active_static_dhcpv6_companion(
+    doc: &crate::wan_mode::UciDocument,
+    iface_name: &str,
+) -> bool {
+    let target = format!("@{iface_name}");
+    doc.sections.iter().any(|s| {
+        if s.stype != "interface" || s.name.as_deref() == Some(iface_name) {
+            return false;
+        }
+        if s.get_option("proto") != Some("dhcpv6") {
+            return false;
+        }
+        if matches!(
+            s.get_option("disabled").map(str::trim),
+            Some("1" | "true" | "yes" | "on")
+        ) || matches!(
+            s.get_option("auto").map(str::trim),
+            Some("0" | "false" | "no" | "off")
+        ) {
+            return false;
+        }
+        s.get_option("device")
+            .or_else(|| s.get_option("ifname"))
+            .map(str::trim)
+            == Some(target.as_str())
+    })
 }
 
 pub(super) fn clear_stale_static_opts(sec: &mut crate::wan_mode::UciSection, proto: &str) {

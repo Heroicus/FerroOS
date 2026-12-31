@@ -1,0 +1,145 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
+/* FerroOS 6.5.0 — Overview Topology Stage, Live WAN Strip & Full-Screen Mobile Node List */
+
+@keyframes ovBeamDn { from { background-position: 0 0; } to { background-position: 28px 0; } }
+@keyframes ovBeamUp { from { background-position: 28px 0; } to { background-position: 0 0; } }
+
+.ov-topo-head { width: 100%; }
+.ov-topo-head-ops { display: inline-flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.ov-topo-body { display: flex; flex-direction: column; gap: 11px; }
+.ov-hero-alert { width: 100%; }
+.ov-topo-card .health-inline-strip { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+
+.ov-doctor-badge {
+  display: inline-flex; align-items: center; gap: 6px; cursor: pointer;
+  min-height: 30px; padding: 3px 10px; border-radius: var(--r-pill);
+}
+.ov-doctor-cta {
+  padding-left: 6px; border-left: 1px solid currentColor; opacity: 0.85; font-size: var(--t-micro);
+}
+
+/* Primary Horizontal Optical/Network Stage */
+.ov-topo-stage-wrap {
+  display: grid;
+  grid-template-columns: minmax(128px, 1.05fr) 36px minmax(136px, 1.1fr) minmax(112px, 0.95fr) minmax(124px, 0.95fr) minmax(168px, 1.2fr);
+  align-items: center;
+  gap: 8px;
+  padding: 12px;
+  border-radius: var(--r-md);
+  background: var(--el-1-well);
+  border: 1px solid var(--el-1-border);
+}
+.ov-topo-stage-wrap[data-no-pon="1"] {
+  grid-template-columns: minmax(140px, 1.1fr) minmax(120px, 1fr) minmax(136px, 1fr) minmax(180px, 1.3fr);
+}
+
+.ov-topo-node {
+  appearance: none; min-width: 0; width: 100%;
+  display: flex; align-items: center; gap: 9px;
+  padding: 10px 11px; border-radius: var(--r-md);
+  border: 1px solid var(--el-1-border); background: var(--el-1-card); color: var(--ink-1);
+  text-align: left; cursor: pointer;
+  transition: border-color 0.14s ease, background-color 0.14s ease, transform 0.14s ease;
+}
+.ov-topo-node:hover { border-color: var(--accent-line); background: var(--el-1-row-hover); transform: translateY(-1px); }
+.ov-topo-node[data-tone="ok"] { border-color: var(--ok-line); }
+.ov-topo-node[data-tone="warn"] { border-color: var(--warn-line); }
+.ov-topo-node[data-tone="danger"] { border-color: var(--danger-line); }
+.ov-topo-node.is-core { flex-direction: column; justify-content: center; text-align: center; gap: 6px; padding: 11px 10px; }
+.ov-topo-badge-slot, .ov-topo-core-badge { flex: none; display: inline-flex; align-items: center; justify-content: center; }
+.ov-topo-node-meta { display: flex; flex-direction: column; gap: 2px; min-width: 0; flex: 1; }
+.ov-topo-node-title { font-size: var(--t-caption); font-weight: var(--fw-semi); color: var(--ink-1); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.ov-topo-step { font-size: var(--t-micro); color: var(--ink-3); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
+.ov-pon-opt-chip { display: inline-flex; align-items: center; gap: 5px; margin-top: 2px; font-size: var(--t-micro); color: var(--ink-2); }
+.ov-pon-opt-bar { width: 34px; height: 4px; border-radius: var(--r-pill); background: var(--bar-track); overflow: hidden; flex: none; }
+.ov-pon-opt-bar > i { display: block; height: 100%; background: var(--ok); }
+.ov-pon-opt-chip[data-tone="warn"] .ov-pon-opt-bar > i { background: var(--warn); }
+.ov-pon-opt-chip[data-tone="danger"] .ov-pon-opt-bar > i { background: var(--danger); }
+
+/* Optical/Rate Beams (Visible on BOTH Desktop and Mobile) */
+.ov-rate-link { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 4px; min-width: 0; }
+.ov-rate-link > span { font-size: var(--t-micro); font-weight: var(--fw-semi); white-space: nowrap; }
+.ov-rate-link > .is-dn { color: var(--chart-down); }
+.ov-rate-link > .is-up { color: var(--chart-up); }
+.ov-beams { display: flex; flex-direction: column; gap: 4px; width: 100%; min-width: 24px; }
+.ov-beams > i { display: block; height: 3px; border-radius: var(--r-pill); background: var(--el-1-border); opacity: 0.5; }
+.ov-beams[data-down="low"] > .is-dn, .ov-beams[data-down="med"] > .is-dn, .ov-beams[data-down="high"] > .is-dn {
+  opacity: 1; background: repeating-linear-gradient(90deg, var(--chart-down) 0 8px, transparent 8px 14px);
+  background-size: 28px 3px; animation: ovBeamDn 1.1s linear infinite;
+}
+.ov-beams[data-up="low"] > .is-up, .ov-beams[data-up="med"] > .is-up, .ov-beams[data-up="high"] > .is-up {
+  opacity: 1; background: repeating-linear-gradient(90deg, var(--chart-up) 0 8px, transparent 8px 14px);
+  background-size: 28px 3px; animation: ovBeamUp 1.3s linear infinite;
+}
+
+/* Branches */
+.ov-topo-branches { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+.ov-topo-branch {
+  appearance: none; width: 100%; min-width: 0; padding: 6px 9px;
+  border-radius: var(--r-sm); border: 1px solid var(--el-1-border); border-left: 3px solid var(--el-1-border-strong);
+  background: var(--el-1-card); color: var(--ink-1); display: flex; align-items: center; gap: 7px;
+  text-align: left; cursor: pointer; transition: border-color 0.14s ease, background-color 0.14s ease;
+}
+.ov-topo-branch:hover { background: var(--el-1-row-hover); }
+.ov-topo-branch.is-ok { border-left-color: var(--ok); }
+.ov-topo-branch.is-info { border-left-color: var(--accent); }
+.ov-topo-branch.is-warn { border-left-color: var(--warn); }
+.ov-topo-branch.is-danger { border-left-color: var(--danger); }
+.topo-br-lbl { flex: 1 1 0; min-width: 0; font-size: var(--t-micro); color: var(--ink-2); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+/* Broadband Live Strip */
+.ov-wan-live-bar {
+  display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 8px;
+  padding: 9px 11px; border-radius: var(--r-md); background: var(--el-1-row); border: 1px solid var(--el-1-border);
+}
+.ov-wan-item { display: flex; flex-direction: column; gap: 3px; min-width: 0; }
+.ov-wan-lbl { font-size: var(--t-micro); color: var(--ink-3); }
+.ov-wan-val-row { display: flex; align-items: center; gap: 5px; min-width: 0; }
+.ov-wan-val { font-size: var(--t-caption); font-weight: var(--fw-semi); color: var(--ink-1); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ov-copy-mini {
+  appearance: none; flex: none; padding: 1px 6px; border-radius: var(--r-xs);
+  border: 1px solid var(--el-1-border); background: var(--el-1-well); color: var(--accent);
+  font-size: var(--t-micro); cursor: pointer;
+}
+
+/* PON Activation Stepper & Health Score Ring */
+.pon-stage-stepper { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 6px; }
+.pon-stage-step {
+  display: flex; flex-direction: column; align-items: center; gap: 2px; padding: 7px 6px;
+  border-radius: var(--r-sm); background: var(--el-1-well); border: 1px solid var(--el-1-border);
+  font-size: var(--t-micro); color: var(--ink-3); text-align: center;
+}
+.pon-stage-step.is-done { background: var(--ok-soft); border-color: var(--ok-line); color: var(--ok-text); }
+.pon-stage-step.is-warn { background: var(--warn-soft); border-color: var(--warn-line); color: var(--warn-text); }
+.pon-stage-step.is-fault { background: var(--danger-soft); border-color: var(--danger-line); color: var(--danger-text); }
+.score-ring { width: 84px; height: 84px; flex: none; }
+.score-arc { animation: scoreSweep 0.6s var(--spring); }
+
+/* Mobile Topology View Switcher (#overview/topology) */
+.ov-topo-mob-toggle { display: none; }
+.ov-topo-mob-list { display: flex; flex-direction: column; gap: 8px; }
+.ov-topo-list-card {
+  appearance: none; width: 100%; display: flex; flex-direction: column; gap: 4px;
+  padding: 11px 13px; border-radius: var(--r-md); border: 1px solid var(--el-1-border);
+  background: var(--el-1-card); color: var(--ink-1); text-align: left; cursor: pointer;
+}
+.ov-topo-list-card.is-selected { border-color: var(--accent); background: var(--accent-soft); }
+
+@media (max-width: 960px) {
+  .ov-topo-stage-wrap,
+  .ov-topo-stage-wrap[data-no-pon="1"] { grid-template-columns: minmax(0, 1fr); gap: 8px; }
+  .ov-rate-link {
+    flex-direction: row; justify-content: space-between; gap: 10px;
+    padding: 7px 10px; border-radius: var(--r-sm); background: var(--el-1-card); border: 1px solid var(--el-1-hairline);
+  }
+  .ov-rate-link > .ov-beams { flex: 1 1 40px; max-width: 96px; }
+  .ov-topo-stage-wrap > .ov-beams { display: none; }
+  .ov-wan-live-bar { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .ov-topo-mob-toggle { display: inline-flex; }
+  .ov-topo-hide-canvas { display: none !important; }
+}
+@media (max-width: 640px) {
+  .ov-topo-card .health-inline-strip { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .pon-stage-stepper { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}

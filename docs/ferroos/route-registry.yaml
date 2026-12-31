@@ -45,6 +45,11 @@ domains:
         api_prefixes: ["/api/v2/overview/connections"]
         stage: ga
         collapsible_group: diagnostics
+      - route: overview/topology
+        title: "实时网络与网关拓扑画布"
+        api_prefixes: ["/api/v2/gate/topology", "/api/v2/gate/overview"]
+        stage: ga
+        collapsible_group: core
 
   - id: F3
     menu_id: M3
@@ -167,7 +172,7 @@ domains:
     routes:
       - route: security/firewall
         title: "防火墙区域、规则、SNAT 与 IPSet"
-        api_prefixes: ["/api/v2/security/firewall", "/api/v2/security/rules", "/api/v2/security/ipsets", "/api/v2/security/nftables"]
+        api_prefixes: ["/api/v2/security/firewall", "/api/v2/security/rules", "/api/v2/security/ipsets", "/api/v2/security/nftables", "/api/v2/gate/sec", "/api/v2/gate/sec/ban"]
         stage: alpha
         collapsible_group: core
       - route: security/nat
@@ -217,6 +222,11 @@ domains:
       - route: services/apps
         title: "DDNS、SMB 共享、发现服务与 WOL"
         api_prefixes: ["/api/v2/services/apps", "/api/v2/services/ddns", "/api/v2/services/upnp", "/api/v2/services/wol"]
+        stage: ga
+        collapsible_group: core
+      - route: services/gate
+        title: "FerroGate 反向代理、协议分流、自动 SSL 与 STUN 穿透"
+        api_prefixes: ["/api/v2/gate/overview", "/api/v2/gate/proxy", "/api/v2/gate/acme", "/api/v2/gate/acme/issue", "/api/v2/gate/stun", "/api/v2/gate/stun/probe"]
         stage: ga
         collapsible_group: core
       - route: services/storage

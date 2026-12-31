@@ -1,0 +1,315 @@
+// SPDX-License-Identifier: GPL-2.0-only
+// FerroOS 6.5.0 Sub-ONT OEM Control Panels — LED Indicator, PoE Port Control & One-Click IPTV Binding
+// Layer 1 (depends only on ui-kit & shared/ leaf modules).
+
+import { h, clearEl, renderAlert as alrt, renderBadge as bdg } from '../../lib/ui-kit.js';
+import { normalizeOemCapabilities } from './shared/device-identity.js';
+import { assertWirelessOk } from './shared/receipts.js';
+
+export const FTTR_ONU_API = '/api/wireless/fttr/onu';
+export const FTTR_OEM_API = '/api/wireless/fttr/oem';
+
+const mkBtn = (label, cls, dis, onClick) =>
+  h('button', { type: 'button', class: cls ? `btn ${cls}` : 'btn', disabled: Boolean(dis), onClick }, label);
+const row = (gap, ...ch) =>
+  h('div', { class: 'row', style: { gap: `${gap}px`, flexWrap: 'wrap', alignItems: 'center' } }, ...ch);
+const spread = (gap, ...ch) =>
+  h('div', { class: 'spread', style: { gap: `${gap}px`, flexWrap: 'wrap', alignItems: 'center' } }, ...ch);
+const fld = (label, el, hint) =>
+  h('div', { class: 'field' }, h('label', null, label), el, hint ? h('small', { class: 'hint' }, hint) : null);
+
+export function formatPoeWatts(mw) {
+  if (mw === null || mw === undefined || mw === '') return '--';
+  const n = Number(mw);
+  if (!Number.isFinite(n) || n < 0) return '--';
+  return `${(n / 1000).toFixed(1)} W`;
+}
+
+export function poeDetectionLabel(status) {
+  switch (String(status || '').toLowerCase()) {
+    case 'delivering_power':
+      return { tone: 'ok', label: '供电中' };
+    case 'searching':
+      return { tone: 'info', label: '侦测中' };
+    case 'disabled':
+      return { tone: 'muted', label: '已关闭' };
+    case 'fault':
+    case 'other_fault':
+      return { tone: 'danger', label: '供电故障' };
+    case 'test':
+      return { tone: 'warn', label: '测试模式' };
+    default:
+      return { tone: 'muted', label: '未上报' };
+  }
+}
+
+export function renderSubOntLedCard(ctx, {
+  onuId, alMac = '', oemData = null, onu = null, node = null, isReplay = false, writeLocked = false, onDone = null,
+}) {
+  const cap = normalizeOemCapabilities(oemData, onu, node);
+  const led = cap.led;
+  const locked = Boolean(isReplay || writeLocked || !led.supported || onuId == null);
+  const transportText = led.transport === 'easymesh_1905'
+    ? 'EasyMesh 1905.1'
+    : led.transport === 'omci_vendor'
+      ? '光纤管理通道'
+      : '当前从猫未支持';
+  const stateText = !led.supported
+    ? (led.status === 'unknown' ? '未采集' : '不支持')
+    : led.enabled === false
+      ? '已熄灭（睡眠）'
+      : led.enabled === true
+        ? '已点亮'
+        : '跟随设备';
+  const stateTone = !led.supported ? 'muted' : led.enabled === false ? 'info' : 'ok';
+
+  const statusSlot = h('div', { class: 'stack', style: { gap: '6px' } });
+  const paintNotice = (tone, title, body) => {
+    clearEl(statusSlot);
+    if (title) statusSlot.appendChild(alrt(tone, title, body || null));
+  };
+  if (!led.supported) {
+    paintNotice('info', '该从光猫未暴露指示灯远程开关能力', led.reason);
+  }
+
+  const sendLed = async (wantOn, btnEl) => {
+    if (onuId == null || locked) return;
+    const prevTxt = btnEl.textContent;
+    btnEl.disabled = true;
+    btnEl.textContent = wantOn ? '开启中…' : '关闭中…';
+    try {
+      const payload = { onu_id: onuId, action: 'led_control', enabled: wantOn };
+      if (alMac) payload.al_mac = alMac;
+      const res = assertWirelessOk(
+        await ctx.api.post(FTTR_ONU_API, payload, { timeoutMs: 30000 }),
+        'LED 指示灯控制失败'
+      );
+      if (res?.unsupported || res?.supported === false) {
+        const msg = res.reason || '该从光猫不支持远程指示灯控制';
+        paintNotice('warn', '从光猫不支持指示灯控制', msg);
+        ctx.store?.toast?.(msg, 'warn', 4500);
+        return;
+      }
+      ctx.store?.toast?.(wantOn ? '已开启从光猫指示灯' : '已关闭从光猫指示灯（卧室睡眠模式）', 'ok');
+      if (onDone) await onDone();
+    } catch (err) {
+      ctx.store?.toast?.(`指示灯控制失败：${err?.message || err}`, 'danger');
+    } finally {
+      btnEl.disabled = locked;
+      btnEl.textContent = prevTxt;
+    }
+  };
+
+  const offB = mkBtn('一键熄灯（睡眠）', led.enabled === false ? 'btn-sm btn-primary' : 'btn-sm', locked, () => sendLed(false, offB));
+  const onB = mkBtn('恢复亮灯', led.enabled === true ? 'btn-sm btn-primary' : 'btn-sm', locked, () => sendLed(true, onB));
+
+  return h('div', { class: 'rf-band-col', 'data-oem-panel': 'led' },
+    h('div', { class: 'rf-band-head' },
+      row(6, h('strong', { class: 'sub-head' }, 'LED 指示灯开关'), bdg(stateTone, stateText)),
+      bdg('muted', transportText)),
+    statusSlot,
+    spread(8,
+      h('span', { class: 'hint' }, '夜间一键关闭房间从光猫面板指示灯，不影响光网与 Wi-Fi 运行'),
+      row(6, offB, onB))
+  );
+}
+
+export function renderSubOntPoeCard(ctx, {
+  onuId, oemData = null, onu = null, node = null, isReplay = false, writeLocked = false, onDone = null,
+}) {
+  const cap = normalizeOemCapabilities(oemData, onu, node);
+  const poe = cap.poe;
+
+  if (!poe.supported) {
+    return h('div', { class: 'subont-poe-compact', 'data-oem-panel': 'poe' },
+      h('div', { class: 'stack', style: { gap: '3px', minWidth: 0 } },
+        row(6, h('strong', { class: 'sub-head' }, 'PoE 端口供电控制'), bdg('muted', '非 PoE 从猫')),
+        h('span', { class: 'hint' }, `当前从光猫不支持 PoE 供电控制：${poe.reason}`)),
+      bdg('muted', '标准网口')
+    );
+  }
+
+  const locked = Boolean(isReplay || writeLocked || onuId == null);
+  const rowsWrap = h('div', { class: 'stack', style: { gap: '8px' } });
+  for (const p of poe.ports) {
+    const portNum = Number(p.port ?? 1);
+    const det = poeDetectionLabel(p.detection_status);
+    let savedEnabled = Boolean(p.enabled);
+    const enChk = h('input', {
+      type: 'checkbox',
+      class: 'apple-switch',
+      checked: savedEnabled,
+      disabled: locked,
+    });
+    const stateTxtEl = h('span', { class: 't-caption t-muted' }, savedEnabled ? '供电开' : '供电关');
+    const maxWInit = p.max_power_mw != null && Number.isFinite(Number(p.max_power_mw))
+      ? Math.round(Number(p.max_power_mw) / 1000)
+      : 15;
+    const maxWIn = h('input', {
+      type: 'number',
+      class: 'input poe-maxw-input',
+      min: 1,
+      max: 90,
+      step: 1,
+      disabled: locked,
+      value: String(maxWInit),
+      'aria-label': `LAN${portNum} 最大功率 (W)`,
+    });
+
+    const applyPoe = async (btnEl) => {
+      if (locked) return;
+      const wantEnabled = Boolean(enChk.checked);
+      const watts = Math.max(1, Math.min(90, Math.round(Number(maxWIn.value) || maxWInit)));
+      const prevTxt = btnEl ? btnEl.textContent : '';
+      stateTxtEl.textContent = wantEnabled ? '供电开' : '供电关';
+      if (btnEl) { btnEl.disabled = true; btnEl.textContent = '应用中…'; }
+      enChk.disabled = true;
+      try {
+        const res = assertWirelessOk(
+          await ctx.api.post(FTTR_ONU_API, {
+            onu_id: onuId,
+            action: 'poe_control',
+            port: portNum,
+            enabled: wantEnabled,
+            max_power_mw: watts * 1000,
+          }, { timeoutMs: 30000 }),
+          `LAN${portNum} PoE 供电设置失败`
+        );
+        if (res?.unsupported || res?.supported === false) {
+          enChk.checked = savedEnabled;
+          stateTxtEl.textContent = savedEnabled ? '供电开' : '供电关';
+          ctx.store?.toast?.(res.reason || `LAN${portNum} 不支持 PoE 供电控制`, 'warn', 4500);
+          return;
+        }
+        savedEnabled = wantEnabled;
+        stateTxtEl.textContent = savedEnabled ? '供电开' : '供电关';
+        ctx.store?.toast?.(
+          savedEnabled ? `已开启 LAN${portNum} PoE 供电（上限 ${watts} W）` : `已关闭 LAN${portNum} PoE 供电`,
+          'ok'
+        );
+        if (onDone) await onDone();
+      } catch (err) {
+        enChk.checked = savedEnabled;
+        stateTxtEl.textContent = savedEnabled ? '供电开' : '供电关';
+        ctx.store?.toast?.(`LAN${portNum} PoE 控制失败：${err?.message || err}`, 'danger');
+      } finally {
+        enChk.disabled = locked;
+        if (btnEl) { btnEl.disabled = locked; btnEl.textContent = prevTxt; }
+      }
+    };
+
+    const applyB = mkBtn('应用供电', 'btn-sm btn-primary', locked, () => applyPoe(applyB));
+    enChk.addEventListener('change', () => applyPoe(applyB));
+
+    rowsWrap.appendChild(
+      h('div', { class: 'subont-port-card', 'data-poe-port': String(portNum) },
+        spread(8,
+          row(6, h('strong', { class: 'sub-head' }, `LAN${portNum}`), bdg(det.tone, det.label), p.power_class_label ? bdg('muted', p.power_class_label) : null),
+          row(8, h('span', { class: 'mono t-caption' }, `实时 ${formatPoeWatts(p.current_power_mw)}`), h('label', { class: 'row', style: { gap: '6px' } }, stateTxtEl, enChk))),
+        spread(8, row(6, h('span', { class: 'hint' }, '功率上限 (W):'), maxWIn), applyB))
+    );
+  }
+
+  return h('div', { class: 'subont-radio-card', 'data-oem-panel': 'poe' },
+    h('div', { class: 'subont-radio-head' },
+      row(6, h('strong', { class: 'sub-head' }, 'PoE 端口供电控制'), bdg('ok', `总功耗 ${formatPoeWatts(poe.total_power_mw)}`)),
+      bdg('info', 'PoE 供电')),
+    rowsWrap
+  );
+}
+
+export function renderSubOntIptvCard(ctx, {
+  onuId, ports = [], oemData = null, onu = null, node = null, isReplay = false, writeLocked = false, onDone = null,
+}) {
+  const cap = normalizeOemCapabilities(oemData, onu, node);
+  const bindings = cap.iptv.bindings;
+  const locked = Boolean(isReplay || writeLocked || onuId == null);
+  const maxPorts = Math.max(1, Math.min(8, Array.isArray(ports) && ports.length ? ports.length : 4));
+  const defaultPort = bindings[0]?.port || maxPorts;
+  const defaultVlan = bindings[0]?.vlan_id || 43;
+  const defaultMcast = bindings[0]?.multicast_vlan ?? '';
+
+  const portSel = h('select', { class: 'select', disabled: locked });
+  for (let p = 1; p <= maxPorts; p += 1) {
+    portSel.appendChild(h('option', { value: String(p), selected: p === Number(defaultPort) }, `LAN${p}`));
+  }
+  portSel.value = String(defaultPort);
+
+  const vlanIn = h('input', {
+    type: 'number', class: 'input', min: 1, max: 4094, placeholder: '1..4094（如 43）',
+    value: String(defaultVlan), disabled: locked,
+  });
+  const mcastIn = h('input', {
+    type: 'number', class: 'input', min: 1, max: 4094, placeholder: '可选组播 VLAN',
+    value: defaultMcast ? String(defaultMcast) : '', disabled: locked,
+  });
+
+  const runIptv = async ({ port, enabled, vlan_id, multicast_vlan }, btnEl, busyTxt) => {
+    if (locked) return;
+    const prevTxt = btnEl ? btnEl.textContent : '';
+    if (btnEl) { btnEl.disabled = true; btnEl.textContent = busyTxt; }
+    try {
+      const payload = { onu_id: onuId, action: 'iptv_bind', port, enabled };
+      if (enabled) {
+        payload.vlan_id = vlan_id;
+        if (multicast_vlan != null) payload.multicast_vlan = multicast_vlan;
+      }
+      const res = assertWirelessOk(
+        await ctx.api.post(FTTR_ONU_API, payload, { timeoutMs: 30000 }),
+        enabled ? `LAN${port} IPTV 绑定失败` : `LAN${port} 解除 IPTV 绑定失败`
+      );
+      ctx.store?.toast?.(
+        enabled
+          ? `已将 LAN${port} 一键绑定至 IPTV VLAN ${vlan_id}${multicast_vlan ? `（组播 ${multicast_vlan}）` : ''}`
+          : `已解除 LAN${port} IPTV 绑定并恢复普通桥接`,
+        'ok'
+      );
+      if (res?.multicast_vlan_note) ctx.store?.toast?.(res.multicast_vlan_note, 'info', 4500);
+      if (onDone) await onDone();
+    } catch (err) {
+      ctx.store?.toast?.(`IPTV 端口操作失败：${err?.message || err}`, 'danger');
+    } finally {
+      if (btnEl) { btnEl.disabled = locked; btnEl.textContent = prevTxt; }
+    }
+  };
+
+  const bindB = mkBtn('一键绑定 IPTV', 'btn-sm btn-primary', locked, () => {
+    const port = Number(portSel.value);
+    const vid = Number(vlanIn.value);
+    if (!Number.isInteger(vid) || vid < 1 || vid > 4094) {
+      ctx.store?.toast?.('请输入有效的 IPTV VLAN ID (1–4094)', 'warn');
+      return;
+    }
+    let mv = null;
+    if (String(mcastIn.value || '').trim() !== '') {
+      const parsed = Number(mcastIn.value);
+      if (!Number.isInteger(parsed) || parsed < 1 || parsed > 4094) {
+        ctx.store?.toast?.('组播 VLAN ID 必须为 1–4094 的整数', 'warn');
+        return;
+      }
+      mv = parsed;
+    }
+    runIptv({ port, enabled: true, vlan_id: vid, multicast_vlan: mv }, bindB, '绑定中…');
+  });
+
+  const activeStrip = bindings.length > 0
+    ? row(6, ...bindings.map((b) => {
+        const unbindB = mkBtn('解绑', 'btn-sm btn-ghost', locked, () => runIptv({ port: Number(b.port), enabled: false }, unbindB, '解绑中…'));
+        return h('span', { class: 'row', style: { gap: '4px', alignItems: 'center' } },
+          bdg('info', `LAN${b.port} · VLAN ${b.vlan_id}${b.multicast_vlan ? ` · 组播 ${b.multicast_vlan}` : ''}`),
+          unbindB);
+      }))
+    : h('div', { class: 'hint' }, '当前尚未绑定专用 IPTV 机顶盒网口，可任选一个 LAN 口一键绑定。');
+
+  return h('div', { class: 'subont-radio-card', 'data-oem-panel': 'iptv' },
+    h('div', { class: 'subont-radio-head' },
+      row(6, h('strong', { class: 'sub-head' }, '一键 IPTV 端口绑定'), bdg(bindings.length ? 'ok' : 'muted', bindings.length ? `已绑定 ${bindings.length} 口` : '未绑定')),
+      bdg('muted', '端口 VLAN 直通')),
+    activeStrip,
+    h('div', { class: 'subont-radio-grid' },
+      fld('目标 LAN 网口', portSel),
+      fld('IPTV VLAN ID (1–4094)', vlanIn),
+      fld('组播 VLAN (可选)', mcastIn)),
+    spread(8, h('span', { class: 'hint' }, '直接下发从光猫网口 VLAN 规则，机顶盒即插即看'), bindB)
+  );
+}

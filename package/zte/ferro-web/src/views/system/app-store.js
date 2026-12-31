@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
-// FerroOS 6.2.0 Open Ecosystem App Store — Tab Orchestrator
+// FerroOS 6.5.0 Open Ecosystem App Store — 2-Row Compact Header, Persistent .apk Strip & Degraded-Repo Guard
 
 import {
   h,
@@ -8,27 +8,16 @@ import {
   renderBadge as bdg,
   renderButton as btn,
   renderCard,
+  renderSelect as sel,
 } from '../../lib/ui-kit.js';
 import {
-  PKG_RE,
-  T60,
-  T180,
-  CATS,
-  isCorePkg,
-  errS,
-  buildPillBar,
-  buildSegTabs,
-  mergeStoreItems,
+  PKG_RE, T60, T180, CATS, isCorePkg, errS, buildPillBar, buildSegTabs, mergeStoreItems,
 } from './app-store-catalog.js';
 import { openAppConfigModal } from './app-store-modals.js';
 import { installMihomoApp, renderAppCard, renderRestoreDetails } from './app-store-proxy.js';
 import {
-  confirmRemovePkg,
-  normalizeRepoRows,
-  buildFallbackRepoList,
-  renderRepoSubview,
-  renderInstalledSubview,
-  createLocalApkCard,
+  confirmRemovePkg, openRepoModal, normalizeRepoRows, buildFallbackRepoList,
+  renderRepoSubview, renderInstalledSubview, createCompactApkStrip,
 } from './app-store-apk.js';
 
 export async function renderAppStoreTab(ctx, reload, stateRef = {}, helpers = {}) {
@@ -64,15 +53,16 @@ export async function renderAppStoreTab(ctx, reload, stateRef = {}, helpers = {}
   let scope = stateRef.pkgScope || 'all';
   let cat = stateRef.pkgCat || 'all';
   let sKw = stateRef.storeKeyword || '';
-  let pluginScope = stateRef.pluginScope || 'all';
+  let pluginScope = cfgErr && stateRef.pluginScope === 'running' ? 'all' : stateRef.pluginScope || 'all';
 
-  if (cfgErr && pluginScope === 'running') pluginScope = 'all';
   const mainHost = h('div', null);
   const cmdHost = h('div', null);
-  const catHost = h('div', { class: 'store-cats' });
+  const filterHost = h('div', { class: 'store-filter-bar' });
   let busyOps = 0;
   let repoCache = null;
   let repoLoading = false;
+  let repoDegraded = false;
+  let repoErrorMsg = '';
   let repoQueryLoaded = '';
   let searchId = 0;
   let disposed = false;
@@ -89,14 +79,8 @@ export async function renderAppStoreTab(ctx, reload, stateRef = {}, helpers = {}
     if (!txt) return;
     let open = true;
     const pre = h('pre', { class: 'code-block log-scroll' }, txt);
-    const tog = btn('收起日志', 'btn-sm btn-ghost', () => {
-      open = !open;
-      pre.hidden = !open;
-      tog.textContent = open ? '收起日志' : '展开日志';
-    });
-    cmdHost.appendChild(
-      h('div', { class: 'soft-panel stack', style: { gap: '8px' } }, hd(bdg(tone, title), row(6, tog, btn('关闭', 'btn-sm btn-ghost', () => clr(cmdHost)))), pre)
-    );
+    const tog = btn('收起日志', 'btn-sm btn-ghost', () => { open = !open; pre.hidden = !open; tog.textContent = open ? '收起日志' : '展开日志'; });
+    cmdHost.appendChild(h('div', { class: 'soft-panel stack', style: { gap: '8px' } }, hd(bdg(tone, title), row(6, tog, btn('关闭', 'btn-sm btn-ghost', () => clr(cmdHost)))), pre));
   }
 
   async function pkgOp(b, action, spec, okMsg) {
@@ -119,10 +103,7 @@ export async function renderAppStoreTab(ctx, reload, stateRef = {}, helpers = {}
         if (out) showCmd(okMsg, out, 'ok');
         store.toast(okMsg, 'ok');
         if (action === 'install' || action === 'remove') await reload();
-        else {
-          b.disabled = locked;
-          b.textContent = orig;
-        }
+        else { b.disabled = locked; b.textContent = orig; }
       } catch (e) {
         const m = errS(e);
         showCmd('操作失败', m, 'danger');
@@ -148,227 +129,131 @@ export async function renderAppStoreTab(ctx, reload, stateRef = {}, helpers = {}
     }
     const id = ++searchId;
     repoLoading = true;
+    repoDegraded = false;
+    repoErrorMsg = '';
     paintMain();
     await trackBusy(async () => {
       try {
         let rows = [];
-        if (!q) {
+        let remoteOk = false;
+        let lastErr = '';
+        const tryFetch = async (body) => {
           try {
-            const rList = await api.post('/api/system/packages', { action: 'list_available' }, T60);
-            rows = normalizeRepoRows(rList?.results || rList?.packages, instSet);
-          } catch (_) {
-            rows = [];
+            const r = await api.post('/api/system/packages', body, T60);
+            if (r?.ok === false) throw new Error(r?.message || r?.error || '软件源响应异常');
+            rows = normalizeRepoRows(r?.results || r?.packages, instSet);
+            remoteOk = true;
+          } catch (e) {
+            lastErr = lastErr || errS(e);
           }
+        };
+        if (!q) {
+          await tryFetch({ action: 'list_available' });
           if (id !== searchId) return;
-          if (!rows.length) {
-            try {
-              const rBroad = await api.post('/api/system/packages', { action: 'search', query: 'a', keyword: 'a', package: 'a' }, T60);
-              rows = normalizeRepoRows(rBroad?.results || rBroad?.packages, instSet);
-            } catch (_) {
-              rows = [];
-            }
-          }
+          if (!rows.length && !remoteOk) await tryFetch({ action: 'search', query: 'a', keyword: 'a', package: 'a' });
           if (id !== searchId) return;
           const byName = new Map(buildFallbackRepoList('', items, pkgs).map((x) => [x.name, x]));
           for (const r of rows) byName.set(r.name, r);
           repoCache = [...byName.values()];
         } else {
-          try {
-            const r = await api.post('/api/system/packages', { action: 'search', query: q, keyword: q, package: q }, T60);
-            rows = normalizeRepoRows(r?.results || r?.packages, instSet);
-          } catch (_) {
-            rows = [];
-          }
+          await tryFetch({ action: 'search', query: q, keyword: q, package: q });
           if (id !== searchId) return;
-          const localHits = buildFallbackRepoList(q, items, pkgs);
           const byName = new Map(rows.map((x) => [x.name, x]));
-          for (const lh of localHits) {
-            if (!byName.has(lh.name)) byName.set(lh.name, lh);
-          }
+          for (const lh of buildFallbackRepoList(q, items, pkgs)) if (!byName.has(lh.name)) byName.set(lh.name, lh);
           repoCache = [...byName.values()];
         }
+        repoDegraded = !remoteOk;
+        repoErrorMsg = lastErr;
         repoQueryLoaded = q;
       } finally {
-        if (id === searchId) {
-          repoLoading = false;
-          paintMain();
-        }
+        if (id === searchId) { repoLoading = false; paintMain(); }
       }
     });
   }
 
-  function renderCatBar() {
-    clr(catHost);
+  function renderFilterRow() {
+    clr(filterHost);
     if (viewTab === 'installed') {
-      catHost.appendChild(
-        hd(
-          buildPillBar(
-            [
-              ['all', `全部软件包 (${pkgs.length || instItemsN})`],
-              ['removable', `可卸载扩展 (${Math.max(0, pkgs.length - coreN)})`],
-              ['core', `系统基础 (${coreN})`],
-            ],
-            scope,
-            (id) => {
-              scope = id;
-              stateRef.pkgScope = id;
-              paintMain();
-            }
-          ),
-          h('span', { class: 'hint' }, '系统核心组件已启用防误删锁定保护')
-        )
+      filterHost.appendChild(
+        h('div', { class: 'store-cats' }, buildPillBar([['all', `全部软件包 (${pkgs.length || instItemsN})`], ['removable', `可卸载扩展 (${Math.max(0, pkgs.length - coreN)})`], ['core', `系统基础 (${coreN})`]], scope, (id) => { scope = id; stateRef.pkgScope = id; paintMain(); }))
       );
+      filterHost.appendChild(h('span', { class: 'hint' }, '核心组件已防误删锁定'));
       return;
-    }
-    if (viewTab === 'featured') {
-      catHost.appendChild(h('div', { class: 'sys-tools sys-plugin-scope' },
-        buildPillBar([['all', `全部插件 (${items.length})`], ['installed', `已装 (${instItemsN})`],
-          ['available', `未安装 (${items.length - instItemsN})`], ...(!cfgErr ? [['running', `运行中 (${runN})`]] : [])],
-        pluginScope, (id) => { pluginScope = id; stateRef.pluginScope = id; paintMain(); })));
     }
     const cnt = (k) => (k === 'all' ? items.length : items.filter((c) => c.category === k).length);
     const catKeys = ['proxy_sec', 'mesh_remote', 'ddns_nat', 'dns_ad', 'storage_dl', 'net_tools'];
     if (cnt('drivers_fs') > 0) catKeys.push('drivers_fs');
     if (cnt('user_ext') > 0) catKeys.push('user_ext');
-    if (cat !== 'all' && !catKeys.includes(cat)) {
-      cat = 'all';
-      stateRef.pkgCat = 'all';
-    }
-    catHost.appendChild(
-      buildPillBar(
-        [['all', `全部分类 (${cnt('all')})`], ...catKeys.map((k) => [k, `${CATS[k][0]} (${cnt(k)})`])],
-        cat,
-        (id) => {
-          cat = id;
-          stateRef.pkgCat = id;
-          paintMain();
-        }
-      )
+    if (cat !== 'all' && !catKeys.includes(cat)) { cat = 'all'; stateRef.pkgCat = 'all'; }
+    filterHost.appendChild(
+      h('div', { class: 'store-cats' }, buildPillBar([['all', `全部 (${cnt('all')})`], ...catKeys.map((k) => [k, `${CATS[k][0]} (${cnt(k)})`])], cat, (id) => { cat = id; stateRef.pkgCat = id; paintMain(); }))
     );
+    if (viewTab === 'featured') {
+      const scopeSel = sel(
+        [['all', `全部状态 (${items.length})`], ['installed', `已安装 (${instItemsN})`], ['available', `未安装 (${items.length - instItemsN})`], ...(!cfgErr ? [['running', `运行中 (${runN})`]] : [])],
+        pluginScope,
+        { class: 'select store-scope-sel', 'aria-label': '按安装状态筛选', onChange: () => { pluginScope = scopeSel.value; stateRef.pluginScope = pluginScope; paintMain(); } }
+      );
+      filterHost.appendChild(scopeSel);
+    }
   }
 
   function paintMain() {
     clr(mainHost);
     const q = sKw.trim();
     const ql = q.toLowerCase();
-
     if (viewTab === 'featured') {
       const list = items.filter(
-        (it) => (pluginScope === 'all' || (pluginScope === 'installed' ? it.installed : pluginScope === 'available' ? !it.installed : it.running))
-          && (cat === 'all' || it.category === cat) && (!ql || `${it.name} ${it.zh_name} ${it.zh_desc} ${it.summary}`.toLowerCase().includes(ql))
+        (it) =>
+          (pluginScope === 'all' || (pluginScope === 'installed' ? it.installed : pluginScope === 'available' ? !it.installed : it.running)) &&
+          (cat === 'all' || it.category === cat) &&
+          (!ql || `${it.name} ${it.zh_name} ${it.zh_desc} ${it.summary}`.toLowerCase().includes(ql))
       );
       if (list.length) {
         mainHost.appendChild(h('div', { class: 'store-grid store-grid-3x3' }, ...list.map(renderCardItem)));
       } else {
-        const directBtn =
-          q && PKG_RE.test(q) && !instSet.has(q)
-            ? dBtn(`搜索并安装「${q}」`, 'btn-sm btn-primary', () => {
-                viewTab = 'repo';
-                stateRef.storeViewTab = 'repo';
-                topTabs.setActive('repo');
-                renderCatBar();
-                queryRepoCatalog(q);
-              })
-            : btn('切至全量仓库检索', 'btn-sm btn-primary', () => {
-                viewTab = 'repo';
-                stateRef.storeViewTab = 'repo';
-                topTabs.setActive('repo');
-                renderCatBar();
-                queryRepoCatalog(q);
-              });
-        mainHost.appendChild(
-          h(
-            'div',
-            { class: 'soft-panel spread' },
-            h('span', { class: 'hint' }, q ? `精选目录未命中「${q}」，可在 OpenWrt aarch64 全量仓库中实时检索安装。` : '当前分类下暂无插件。'),
-            directBtn
-          )
-        );
+        const goRepo = () => { viewTab = 'repo'; stateRef.storeViewTab = 'repo'; topTabs.setActive('repo'); renderFilterRow(); queryRepoCatalog(q); };
+        const directBtn = q && PKG_RE.test(q) && !instSet.has(q) ? dBtn(`搜索并安装「${q}」`, 'btn-sm btn-primary', goRepo) : btn('切至全量仓库检索', 'btn-sm btn-primary', goRepo);
+        mainHost.appendChild(h('div', { class: 'soft-panel spread' }, h('span', { class: 'hint' }, q ? `应用市场未命中「${q}」，可在 OpenWrt aarch64 全量仓库中实时检索安装。` : '当前分类下暂无插件。'), directBtn));
       }
       return;
     }
-
     if (viewTab === 'repo') {
-      mainHost.appendChild(renderRepoSubview({ repoLoading, repoCache, repoQueryLoaded, q, ql, cat, items, pkgs, instSet, dBtn, row, stk, pkgOp, openModal }));
+      mainHost.appendChild(renderRepoSubview({ repoLoading, repoCache, repoDegraded, repoErrorMsg, repoQueryLoaded, onRetryRepo: () => queryRepoCatalog(sKw), q, ql, cat, items, pkgs, instSet, dBtn, row, stk, pkgOp, openModal }));
       return;
     }
-
     mainHost.appendChild(renderInstalledSubview({ items, pkgs, ql, fKw, sKw, scope, dBtn, row, stk, hd, renderCardItem, confirmRemove }));
   }
 
   const qIn = h('input', {
     class: 'input',
     type: 'search',
-    placeholder: '搜索全部 OpenWrt aarch64 插件包…',
+    placeholder: '搜索插件包或功能关键词…',
     onInput: (e) => {
-      ++searchId;
-      repoLoading = false;
-      repoQueryLoaded = '';
-      sKw = e.target.value;
-      fKw = sKw;
-      stateRef.storeKeyword = sKw;
-      stateRef.pkgKeyword = sKw;
+      ++searchId; repoLoading = false; repoQueryLoaded = '';
+      sKw = e.target.value; fKw = sKw; stateRef.storeKeyword = sKw; stateRef.pkgKeyword = sKw;
       clearTimeout(sTm);
-      sTm = setTimeout(() => {
-        if (viewTab === 'repo' && sKw.trim().length >= 2) queryRepoCatalog(sKw);
-        else paintMain();
-      }, 180);
+      sTm = setTimeout(() => (viewTab === 'repo' && sKw.trim().length >= 2 ? queryRepoCatalog(sKw) : paintMain()), 180);
     },
-    onKeydown: (e) => {
-      if (e.key === 'Enter') {
-        e.preventDefault();
-        sBtn.click();
-      }
-    },
+    onKeydown: (e) => { if (e.key === 'Enter') { e.preventDefault(); sBtn.click(); } },
   });
   qIn.value = sKw;
 
-  const sBtn = dBtn('搜索软件源', 'btn-primary', async () => {
+  const sBtn = dBtn('搜索', 'btn-sm btn-primary', async () => {
     clearTimeout(sTm);
     const q = qIn.value.trim();
-    if (viewTab !== 'repo') {
-      viewTab = 'repo';
-      stateRef.storeViewTab = 'repo';
-      topTabs.setActive('repo');
-      renderCatBar();
-    }
+    if (viewTab !== 'repo') { viewTab = 'repo'; stateRef.storeViewTab = 'repo'; topTabs.setActive('repo'); renderFilterRow(); }
     await queryRepoCatalog(q);
   });
-
-  const updBtn = dBtn('更新源索引', 'btn-sm', () => pkgOp(updBtn, 'update', '', '软件源索引已更新'));
-
-  const topTabs = buildSegTabs(
-    [
-      ['featured', `精选插件 (${items.length})`],
-      ['repo', '全量仓库'],
-      ['installed', `已安装 (${instItemsN})`],
-    ],
-    viewTab,
-    (nextTab) => {
-      viewTab = nextTab;
-      stateRef.storeViewTab = nextTab;
-      renderCatBar();
-      if (nextTab === 'repo' && !repoCache && !repoLoading) {
-        queryRepoCatalog(sKw);
-      } else {
-        paintMain();
-      }
-    }
-  );
-
-  const { card: localCard, apkStatusHost } = createLocalApkCard(ctx, {
-    data,
-    repos,
-    locked,
-    reload,
-    trackBusy,
-    isDisposed: () => disposed,
-    showCmd,
-    dBtn,
-    row,
-    stk,
-    hd,
+  const repoMgrBtn = dBtn('自定义软件源', 'btn-sm', () => openRepoModal(ctx, repos, { locked, reload, trackBusy, stk, dBtn }));
+  const updBtn = dBtn('更新索引', 'btn-sm', () => pkgOp(updBtn, 'update', '', '软件源索引已更新'));
+  const topTabs = buildSegTabs([['featured', `应用市场 (${items.length})`], ['repo', '全量仓库'], ['installed', `已安装 (${instItemsN})`]], viewTab, (nextTab) => {
+    viewTab = nextTab; stateRef.storeViewTab = nextTab; renderFilterRow();
+    if (nextTab === 'repo' && !repoCache && !repoLoading) queryRepoCatalog(sKw);
+    else paintMain();
   });
+
+  const { stripEl: apkStrip, apkStatusHost } = createCompactApkStrip(ctx, { data, repos, locked, reload, trackBusy, isDisposed: () => disposed, showCmd, dBtn, row, stk });
 
   const restoreBanner =
     pkgRestore && pkgRestore.has_warnings && !pkgRestore.dismissed
@@ -387,9 +272,7 @@ export async function renderAppStoreTab(ctx, reload, stateRef = {}, helpers = {}
                 await trackBusy(async () => {
                   try {
                     await api.post('/api/system/packages', { action: 'dismiss_restore' }, T60);
-                    if (disposed) return;
-                    store.toast('已忽略升级恢复提示', 'info');
-                    await reload();
+                    if (!disposed) { store.toast('已忽略升级恢复提示', 'info'); await reload(); }
                   } catch (err) {
                     if (!disposed) store.toast(`忽略提示失败：${errS(err)}`, 'danger');
                   } finally {
@@ -402,33 +285,26 @@ export async function renderAppStoreTab(ctx, reload, stateRef = {}, helpers = {}
         )
       : null;
 
-  renderCatBar();
+  renderFilterRow();
   paintMain();
 
   const root = stk(
-    16,
+    14,
     renderCard(
-      hd(
-        row(
-          8,
-          h('h3', null, '软件商店'),
-          bdg(runN > 0 ? 'ok' : 'info', cfgErr ? `已装 ${instItemsN} 款` : `已装 ${instItemsN} 款 · 运行中 ${runN} 款`)
-        ),
-        updBtn
-      ),
+      hd(row(8, h('h3', null, '软件商店'), bdg(runN > 0 ? 'ok' : 'info', cfgErr ? `已装 ${instItemsN} 款` : `已装 ${instItemsN} 款 · 运行中 ${runN} 款`)), row(6, repoMgrBtn, updBtn)),
       stk(
-        12,
+        10,
         locked ? alrt('info', '只读回放模式', '当前处于回放查看模式，已锁定安装、配置与卸载操作。') : null,
         restoreBanner,
         renderRestoreDetails(ctx, locked),
         cfgErr ? alrt('warn', '部分插件运行状态读取异常', stk(8, h('span', null, cfgErr), btn('重新检测', 'btn-sm', reload))) : null,
-        h('div', { class: 'spread', style: { width: '100%', gap: '10px', flexWrap: 'wrap' } }, topTabs.el, h('div', { class: 'store-search-row', style: { flex: '1 1 200px', maxWidth: '420px', minWidth: '0' } }, qIn, sBtn)),
+        h('div', { class: 'store-header-top' }, topTabs.el, h('div', { class: 'store-search-row' }, qIn, sBtn)),
+        filterHost,
+        apkStrip,
         cmdHost,
-        catHost,
         mainHost
       )
-    ),
-    localCard
+    )
   );
 
   root._cleanup = () => { disposed = true; ++searchId; clearTimeout(sTm); };

@@ -14,21 +14,32 @@ import { openMihomoUpload } from '../../lib/mihomo-upload.js';
 import {
   CATS,
   PROXIES,
+  T180,
   isCorePkg,
   dot,
+  errS,
   safeWeb,
   extA,
   appIcon,
 } from './app-store-catalog.js';
 
 export async function installMihomoApp(ctx, button, reload, { locked, trackBusy }) {
-  if (locked) return;
+  if (locked || !button) return;
+  const orig = button.textContent;
+  button.disabled = true;
+  button.textContent = '安装中…';
   return trackBusy(async () => {
     try {
-      const { installMihomo } = await import('../security/gateway.js');
-      await installMihomo(ctx, button, reload);
-    } catch {
-      ctx.store.toast('加载恢复组件失败', 'danger');
+      const r = await ctx.api.post('/api/system/app-config', { app: 'mihomo', action: 'install_mihomo' }, T180);
+      if (r?.ok === false) throw new Error(r?.message || r?.error || '安装失败');
+      ctx.store.toast(r?.message || `Mihomo${r?.version ? ` ${r.version}` : ''} 已安装`, 'ok');
+      await reload();
+    } catch (e) {
+      ctx.store.toast(`安装失败：${errS(e)}`, 'danger');
+      if (button.isConnected !== false) {
+        button.disabled = locked;
+        button.textContent = orig;
+      }
     }
   });
 }
@@ -47,24 +58,25 @@ export function renderRestoreDetails(ctx, locked) {
     not_found: '软件包不存在', abi_mismatch: '内核 ABI 不匹配', local_kmods_disabled: '本地内核模块已禁用',
     no_space: '空间不足', removed_by_user: '用户已移除', low_tmp_budget: '临时空间不足',
   };
-  const label = (map, key) => typeof key === 'string' && Object.hasOwn(map, key) ? map[key] : '';
-  const count = n => Number.isSafeInteger(n) && n >= 0;
-  const name = id => typeof id === 'string' && /^[a-zA-Z0-9][a-zA-Z0-9._+-]{0,95}$/.test(id) ? id : '未采集';
+  const label = (map, key) => (typeof key === 'string' && Object.hasOwn(map, key) ? map[key] : '');
+  const count = (n) => Number.isSafeInteger(n) && n >= 0;
+  const name = (id) => (typeof id === 'string' && /^[a-zA-Z0-9][a-zA-Z0-9._+-]{0,95}$/.test(id) ? id : '未采集');
   return readout(ctx, '升级恢复明细', async () => {
     if (locked) return h('p', { class: 'hint' }, '回放中不读取当前设备配置');
     const data = await ctx.api.get('/api/system/packages/restore', { timeoutMs: 15000 });
     if (data?.ok === false) throw new Error();
-    if (data?.present !== true) return h('p', { class: 'hint' },
-      data?.present === false ? '暂无升级恢复记录' : '未采集恢复明细');
+    if (data?.present !== true) return h('p', { class: 'hint' }, data?.present === false ? '暂无升级恢复记录' : '未采集恢复明细');
     const counts = data.counts;
-    const meta = [['total', '软件包'], ['installed', '已安装'], ['satisfied_in_rom', '固件内置'],
-      ['pending', '待恢复'], ['failed_transient', '暂时失败'], ['failed_terminal', '停止重试']]
-      .filter(([key]) => count(counts?.[key])).map(([key, title]) => `${title} ${counts[key]}`);
+    const meta = [
+      ['total', '软件包'], ['installed', '已安装'], ['satisfied_in_rom', '固件内置'],
+      ['pending', '待恢复'], ['failed_transient', '暂时失败'], ['failed_terminal', '停止重试'],
+    ]
+      .filter(([key]) => count(counts?.[key]))
+      .map(([key, title]) => `${title} ${counts[key]}`);
     meta.unshift(label(states, data.state) || '状态未采集');
     if (count(data.updated_at) && data.updated_at) meta.push(fmtTimestamp(data.updated_at));
     if (typeof data.npu_offload_rearmed === 'boolean') meta.push(data.npu_offload_rearmed ? 'NPU 卸载已重新配置' : 'NPU 卸载未重新配置');
     const rows = [];
-    // Free text, URLs, hashes and absolute paths in restore records are not display fields.
     for (const [key, kind] of [['items', '软件包'], ['raw_binaries', '独立程序'], ['geo_assets', '地理数据']]) {
       if (!Array.isArray(data[key])) continue;
       for (const item of data[key]) {
@@ -73,17 +85,28 @@ export function renderRestoreDetails(ctx, locked) {
         const id = key === 'geo_assets' ? (geo ? geo[0].slice(1) : '地理数据') : name(key === 'items' ? item.name : item.id);
         const reason = label(reasons, item.terminal_reason || item.skip_reason);
         const status = [label(statuses, item.status), reason].filter(Boolean).join(' · ') || '未采集';
-        const value = key === 'items' ? (count(item.attempts) ? `${item.attempts} 次` : null)
-          : (count(item.size) && item.size > 0 ? fmtBytes(item.size) : null);
+        const value =
+          key === 'items'
+            ? count(item.attempts) ? `${item.attempts} 次` : null
+            : count(item.size) && item.size > 0 ? fmtBytes(item.size) : null;
         rows.push({ kind, id, status, value: value || '未采集' });
       }
     }
-    return h('div', { class: 'stack' },
+    return h(
+      'div',
+      { class: 'stack' },
       h('div', { class: 't-caption t-muted' }, meta.join(' · ')),
-      tbl([
-        { label: '类型', key: 'kind' }, { label: '名称', render: r => h('span', { class: 'mono store-brk' }, r.id) },
-        { label: '恢复状态', key: 'status' }, { label: '尝试次数 / 大小', key: 'value', mono: true, align: 'right' },
-      ], rows, '暂无明细记录'));
+      tbl(
+        [
+          { label: '类型', key: 'kind' },
+          { label: '名称', render: (r) => h('span', { class: 'mono store-brk' }, r.id) },
+          { label: '恢复状态', key: 'status' },
+          { label: '尝试次数 / 大小', key: 'value', mono: true, align: 'right' },
+        ],
+        rows,
+        '暂无明细记录'
+      )
+    );
   });
 }
 
@@ -95,7 +118,7 @@ export function renderAppCard(ctx, it, { dBtn, row, reload, pkgOp, openModal, co
     it.installed && it.isLuciPkg
       ? '已安装扩展包，请通过对应核心服务配置'
       : it.installed && !it.hasModal && !it.hasGenericModal && !it.routeTarget && it.binPaths.length > 0
-        ? `终端命令: ${it.binPaths[0]}`
+        ? '已安装命令行扩展（可在工具箱终端使用）'
         : it.summary ||
           (it.installed && it.webuiPort > 0 ? `独立面板 :${it.webuiPort}` : '') ||
           (it.installed && it.initService ? `后台服务: ${it.initService}` : '') ||

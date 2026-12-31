@@ -84,12 +84,27 @@ apply_zx279132_tuning() {
 
 apply_mthp_tuning() {
 	local thp_root="${THP_SYSFS_ROOT:-/sys/kernel/mm/transparent_hugepage}"
+	local min_free_path="${VM_MIN_FREE_KBYTES_PATH:-/proc/sys/vm/min_free_kbytes}"
+	local zram_sysctl="${ZRAM_SYSCTL_CONF:-/etc/sysctl.d/90-g100s-zram.conf}"
+	local target_min_free
 
 	# Cortex-A53 64 KiB contpte mTHP (16x L2 TLB reach, 2 MiB disabled to prevent 512M fragmentation)
 	[ -w "$thp_root/enabled" ] && echo madvise > "$thp_root/enabled" 2>/dev/null || true
 	[ -w "$thp_root/defrag" ] && echo madvise > "$thp_root/defrag" 2>/dev/null || true
 	[ -w "$thp_root/hugepages-64kB/enabled" ] && echo always > "$thp_root/hugepages-64kB/enabled" 2>/dev/null || true
 	[ -w "$thp_root/hugepages-2048kB/enabled" ] && echo never > "$thp_root/hugepages-2048kB/enabled" 2>/dev/null || true
+
+	# Writing THP `enabled` triggers khugepaged's set_recommended_min_free_kbytes(),
+	# which assumes 2 MiB PMD hugepages and inflates vm.min_free_kbytes (12288 -> 18160).
+	# Since 2 MiB THP is explicitly disabled and only 64 KiB contpte mTHP is active,
+	# restore our configured vm.min_free_kbytes from 90-g100s-zram.conf.
+	if [ -w "$min_free_path" ] && [ -r "$zram_sysctl" ]; then
+		target_min_free="$(awk -F= '/^[[:space:]]*vm\.min_free_kbytes[[:space:]]*=/ { gsub(/[[:space:]]/, "", $2); print $2; exit }' "$zram_sysctl" 2>/dev/null)"
+		case "$target_min_free" in
+		''|*[!0-9]*) ;;
+		*) printf '%s\n' "$target_min_free" > "$min_free_path" 2>/dev/null || true ;;
+		esac
+	fi
 	return 0
 }
 

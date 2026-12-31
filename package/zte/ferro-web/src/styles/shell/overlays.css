@@ -1,0 +1,265 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
+/* FerroOS 6.5.0 — Shell: E3 Drawers, Modals, Confirm Dialogs, ⌘K Palette & Toasts */
+
+/* Scrim Backdrops */
+.overlay-backdrop,
+.modal-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 80;
+  background: var(--el-3-scrim);
+  backdrop-filter: blur(6px);
+  -webkit-backdrop-filter: blur(6px);
+  touch-action: none;
+}
+.overlay-backdrop.console-backdrop { z-index: 85; }
+.overlay-backdrop.modal-top-backdrop { z-index: 93; }
+.modal-backdrop {
+  display: none;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+  z-index: 98;
+}
+.modal-backdrop.is-open { display: flex; }
+
+/* E3 Right Drawer (Switches to iOS Bottom Sheet <= 768px in responsive.css) */
+.drawer {
+  position: fixed;
+  inset: 12px 12px 12px auto;
+  width: min(460px, calc(94vw - 24px));
+  z-index: 90;
+  display: flex;
+  flex-direction: column;
+  border-radius: var(--r-xl);
+  background: var(--el-3-surface);
+  border: 1px solid var(--el-1-border-strong);
+  box-shadow: var(--el-3-shadow);
+  overflow: hidden;
+  animation: drawerIn 0.24s var(--spring);
+}
+.drawer.drawer-wide { width: min(580px, calc(95vw - 24px)); }
+.drawer-head,
+.modal-head {
+  padding: 14px 18px;
+  border-bottom: 1px solid var(--el-1-hairline);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex: none;
+}
+.drawer-head > div,
+.modal-head > div,
+.modal-head > h3 { min-width: 0; flex: 1 1 auto; }
+.drawer-head h3,
+.modal-head h3 {
+  font-size: 15px;
+  font-weight: var(--fw-semi);
+  letter-spacing: -0.015em;
+  color: var(--ink-1);
+}
+.drawer-body,
+.modal-body {
+  flex: 1 1 auto;
+  overflow-y: auto;
+  padding: 15px 18px;
+  background: var(--el-3-surface);
+}
+
+/* E3 Modals & Secondary Confirmation Dialog */
+.modal-wrap {
+  position: fixed;
+  inset: 0;
+  z-index: 95;
+  display: grid;
+  place-items: center;
+  padding: 16px;
+}
+.modal-wrap.console-modal-wrap { z-index: 88; padding: 20px; }
+.modal-card {
+  width: min(640px, 95vw);
+  max-height: 88dvh;
+  border-radius: var(--r-xl);
+  background: var(--el-3-surface);
+  border: 1px solid var(--el-1-border-strong);
+  box-shadow: var(--el-3-shadow);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  animation: forgeModalIn 0.2s var(--spring);
+}
+.modal-card.modal-console {
+  width: min(980px, calc(100vw - 32px));
+  max-height: calc(100dvh - 36px);
+}
+.modal-foot {
+  padding: 12px 18px;
+  border-top: 1px solid var(--el-1-hairline);
+  background: var(--el-3-sticky);
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  flex: none;
+}
+.modal-foot > .row { max-width: 100%; flex-wrap: wrap; }
+.confirm-dialog {
+  width: 100%;
+  max-width: 352px;
+  padding: 22px 22px 18px;
+  border-radius: var(--r-xl);
+  background: var(--el-3-surface);
+  border: 1px solid var(--el-1-border-strong);
+  box-shadow: var(--el-3-shadow);
+  text-align: center;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  animation: forgeModalIn 0.2s var(--spring);
+}
+.confirm-title { font-size: 15.5px; font-weight: 700; color: var(--ink-1); }
+.confirm-desc { font-size: var(--t-caption); color: var(--ink-3); line-height: 1.5; }
+.confirm-actions { display: grid; grid-template-columns: 1fr 1fr; gap: 9px; margin-top: 2px; }
+.confirm-actions .btn { height: var(--h-ctrl); min-height: var(--h-ctrl); border-radius: var(--r-sm); }
+
+/* ⌘K Spotlight Command Palette */
+.cmdk-wrap { align-items: start; padding-top: 9dvh; }
+.cmdk-box {
+  width: min(560px, 94vw);
+  max-height: 82dvh;
+  display: flex;
+  flex-direction: column;
+  border-radius: var(--r-xl);
+  background: var(--el-3-surface);
+  border: 1px solid var(--el-1-border-strong);
+  box-shadow: var(--el-3-shadow);
+  overflow: hidden;
+  animation: forgeModalIn 0.2s var(--spring);
+}
+.cmdk-head {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  padding: 4px 14px;
+  background: var(--el-1-well);
+  border-bottom: 1px solid var(--el-1-hairline);
+}
+.cmdk-search-ic { width: 16px; height: 16px; color: var(--accent); flex: none; }
+.cmdk-input {
+  width: 100%;
+  min-width: 0;
+  height: 46px;
+  padding: 0 4px;
+  border: 0;
+  background: transparent;
+  font-size: 15px;
+  color: var(--ink-1);
+  outline: none;
+}
+.cmdk-count { font-size: var(--t-micro); color: var(--ink-3); flex: none; white-space: nowrap; font-variant-numeric: tabular-nums; }
+.cmdk-esc { cursor: pointer; flex: none; }
+.cmdk-list { flex: 1 1 auto; min-height: 0; max-height: 54dvh; overflow-y: auto; padding: 6px 8px 8px; }
+.cmdk-group {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 9px 10px 4px;
+  font-size: var(--t-micro);
+  font-weight: var(--fw-semi);
+  color: var(--ink-3);
+}
+.cmdk-item {
+  width: 100%;
+  min-height: 46px;
+  border: 0;
+  background: transparent;
+  border-radius: var(--r-md);
+  padding: 8px 10px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  text-align: left;
+  color: var(--ink-1);
+  transition: background-color 0.12s ease;
+}
+.cmdk-item:hover { background: var(--el-1-row-hover); }
+.cmdk-item.is-selected { background: var(--accent-soft); box-shadow: inset 3px 0 0 var(--accent); }
+.cmdk-item-ic {
+  width: 28px;
+  height: 28px;
+  border-radius: var(--r-sm);
+  background: var(--el-1-well);
+  border: 1px solid var(--el-1-border);
+  color: var(--ink-2);
+  display: inline-grid;
+  place-items: center;
+  flex: none;
+}
+.cmdk-item-ic.is-act { background: var(--accent-soft); border-color: var(--accent-line); color: var(--accent); }
+.cmdk-item-ic.is-cli { background: var(--ok-soft); border-color: var(--ok-line); }
+.cmdk-item-ic svg { width: 15px; height: 15px; }
+.cmdk-item-main { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 1px; }
+.cmdk-item-title { font-size: var(--t-body); font-weight: var(--fw-semi); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.cmdk-item-sub { font-size: var(--t-micro); color: var(--ink-3); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.cmdk-item-end { display: inline-flex; align-items: center; gap: 6px; flex: none; }
+.cmdk-tag {
+  flex: none;
+  font-size: var(--t-micro);
+  color: var(--ink-3);
+  padding: 2px 7px;
+  border-radius: var(--r-xs);
+  background: var(--el-1-well);
+  border: 1px solid var(--el-1-border);
+}
+.cmdk-tag.is-act { background: var(--accent-soft); border-color: var(--accent-line); color: var(--accent); font-weight: var(--fw-semi); }
+.cmdk-tag.is-cli { background: var(--ok-soft); border-color: var(--ok-line); color: var(--ok-text); font-weight: var(--fw-semi); }
+.cmdk-enter { opacity: 0; transition: opacity 0.12s ease; }
+.cmdk-item.is-selected .cmdk-enter { opacity: 1; }
+.cmdk-foot {
+  padding: 8px 14px;
+  border-top: 1px solid var(--el-1-hairline);
+  background: var(--el-1-well);
+  font-size: var(--t-micro);
+  color: var(--ink-3);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.cmdk-hints { display: inline-flex; align-items: center; gap: 5px; flex-wrap: wrap; }
+.cmdk-empty { margin: 8px; }
+
+/* Floating Toasts */
+.toast-stack {
+  position: fixed;
+  top: 16px;
+  right: 16px;
+  z-index: 120;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  pointer-events: none;
+}
+.toast {
+  pointer-events: auto;
+  min-width: 220px;
+  max-width: min(380px, 88vw);
+  overflow-wrap: anywhere;
+  padding: 10px 15px;
+  border-radius: var(--r-md);
+  background: var(--el-3-surface);
+  border: 1px solid var(--el-1-border-strong);
+  box-shadow: var(--shadow-popover);
+  font-size: var(--t-caption);
+  font-weight: var(--fw-semi);
+  color: var(--ink-1);
+  animation: forgeModalIn 0.2s var(--spring);
+}
+.toast-ok { border-left: 3.5px solid var(--ok); }
+.toast-warn { border-left: 3.5px solid var(--warn); }
+.toast-danger { border-left: 3.5px solid var(--danger); }
+.toast-info { border-left: 3.5px solid var(--accent); }

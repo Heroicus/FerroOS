@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
-// FerroOS 6.2.0 Unified WAN Mode Switcher, Broadband Dial, Multi-WAN Load Balancing & Policy Routing
+// FerroOS 6.5.0 Multi-WAN Studio — Unified Collapsible Uplink Command Bar + Full-Width 3-Tab Orchestrator
 
 import { createCircuitPanel } from '../../lib/workbench.js';
 import {
@@ -14,15 +14,17 @@ import {
   clearEl,
   isDialWanLine,
   openDialLogModal,
+  resolveRouteTab,
+  syncWanTabUrl,
 } from './common.js';
-import { renderUplinkWizardCard } from './pon-oem-extras.js';
+import { renderUplinkWizardCard } from './multiwan-uplink.js';
 import {
   checkConv,
   dialLines,
-  isOnline,
   lineIp,
-  lineStatus,
+  openWanModeModal,
   renderDialSection,
+  resolveLineState,
 } from './multiwan-dial.js';
 import {
   patchBalanceLive,
@@ -32,21 +34,65 @@ import {
 
 export { openDialLogModal };
 
+const MW_TABS = [
+  ['lines', '宽带线路与拨号'],
+  ['balance', '多线负载与运营商分流'],
+  ['routes', '自定义策略路由'],
+];
+
 export async function renderMultiwanTab(ctx, subRoute = '') {
   const dis = ctx.api.isReplayMode();
   const circuits = ['multiwan', 'routes', 'balance', 'uplink'].includes(subRoute) ? createCircuitPanel(ctx, 'multiwan') : null;
-  const section = (key, title) => h('section', { class: `stack mw-${key}`, 'aria-label': title });
-  const uplinkHost = section('uplink', '单/双上行模式一键向导');
-  const dial = section('dial', '上网模式与拨号');
-  const balance = section('balance', '多线负载与分流');
-  const routes = section('routes', '自定义策略路由');
-  const wrap = h('div', { class: 'stack mw-workbench' },
-    circuits?.el, dis ? renderBadge('info', '只读回放') : null,
+  const fallbackTab = subRoute === 'routes' ? 'routes' : subRoute === 'balance' ? 'balance' : 'lines';
+  let activeTab = resolveRouteTab(ctx, ['lines', 'balance', 'routes'], fallbackTab);
+
+  const uplinkHost = h('section', { class: 'stack mw-uplink', 'aria-label': '上行模式与拓扑指挥条' });
+  const dial = h('section', { class: 'stack mw-pane mw-dial', 'aria-label': '宽带线路与拨号' });
+  const balance = h('section', { class: 'stack mw-pane mw-balance', 'aria-label': '多线负载与运营商分流' });
+  const routes = h('section', { class: 'stack mw-pane mw-routes', 'aria-label': '自定义策略路由' });
+
+  const routesCountEl = h('span', { class: 'subtab-badge mono', hidden: true }, '');
+  const tabBtns = MW_TABS.map(([id, label]) => h('button', {
+    type: 'button',
+    role: 'tab',
+    'data-mw-tab': id,
+    class: `subtab${activeTab === id ? ' active' : ''}`,
+    'aria-selected': String(activeTab === id),
+    onClick: () => {
+      if (activeTab === id) return;
+      activeTab = id;
+      syncWanTabUrl(activeTab, 'wan/multiwan', ctx);
+      syncTabs();
+    },
+  }, label, id === 'routes' ? routesCountEl : null));
+
+  const syncTabs = () => {
+    MW_TABS.forEach(([id], i) => {
+      tabBtns[i].className = `subtab${activeTab === id ? ' active' : ''}`;
+      tabBtns[i].setAttribute('aria-selected', String(activeTab === id));
+    });
+    dial.hidden = activeTab !== 'lines';
+    balance.hidden = activeTab !== 'balance';
+    routes.hidden = activeTab !== 'routes';
+  };
+  syncTabs();
+
+  const tabBar = h('div', { class: 'mw-tab-bar' },
+    h('div', { class: 'sym-subtabs subtabs', role: 'tablist', 'aria-label': '宽带与多线分区' }, ...tabBtns),
+    dis ? renderBadge('info', '只读回放') : null);
+
+  const wrap = h('div', { class: 'stack mw-studio' },
+    circuits?.el,
     uplinkHost,
-    h('div', { class: 'mw-workspace' }, dial, balance, routes));
+    tabBar,
+    dial,
+    balance,
+    routes);
+
   let frame, disposed = false;
   let readSeq = 0, lineSeq = 0, policySeq = 0, revision = 0, saving = false;
   let lastPolicy = '', lastRoutes = '';
+  let uplinkCard = null;
   const draftBadge = h('span', { class: 'badge badge-warn mw-draft', hidden: true }, '未保存');
   const markDirty = () => { policyDirty = true; revision++; draftBadge.hidden = false; };
   balance.addEventListener('input', markDirty);
@@ -64,7 +110,7 @@ export async function renderMultiwanTab(ctx, subRoute = '') {
     return Array.from(byId, ([iface, w]) => {
       const line = live.get(iface);
       if (!line) return { ...w, iface };
-      const state = lineStatus(line, redialing.has(iface));
+      const state = resolveLineState(line, redialing.has(iface));
       return {
         iface, ip: lineIp(line), metric: line.metric ?? w.metric ?? 10, weight: w.weight ?? line.weight ?? 1,
         up: state.pending || state.unknown ? null : state.online,
@@ -99,7 +145,8 @@ export async function renderMultiwanTab(ctx, subRoute = '') {
     if (dis) return;
     const id = line?.logical_wan_id || 'wan';
     if (redialing.has(id) || switching.has(id)) return;
-    const prev = { online: isOnline(line), ip: lineIp(line), uptime: line?.uptime != null ? Number(line.uptime) : null };
+    const st0 = resolveLineState(line, false);
+    const prev = { online: st0.online, ip: lineIp(line), uptime: line?.uptime != null ? Number(line.uptime) : null };
     redialing.add(id);
     if (btn) { btn.disabled = true; btn.textContent = '重拨中…'; }
     try {
@@ -119,29 +166,37 @@ export async function renderMultiwanTab(ctx, subRoute = '') {
     } catch (e) { redialing.delete(id); ctx.store.toast(`重拨失败：${e?.message || e}`, 'danger'); draw(); }
   }
 
-  let uplinkLoaded = false;
   async function loadUplinkWizard() {
     try {
-      const card = await renderUplinkWizardCard(ctx);
+      if (uplinkCard?._reload) {
+        await uplinkCard._reload();
+        if (!disposed) uplinkCard._updateMode?.(wm, dialLines(multi));
+        return;
+      }
+      const card = await renderUplinkWizardCard(ctx, {
+        collapsible: true,
+        wm,
+        lines: dialLines(multi),
+        onModeSwitch: (target, modeObj) => openWanModeModal(ctx, target, modeObj, reloadWithWizard),
+        onReloadAll: loadAll,
+      });
       if (disposed || !card) return;
-      uplinkLoaded = true;
+      uplinkCard = card;
       clearEl(uplinkHost);
       uplinkHost.appendChild(card);
-    } catch (_) {
-      // Optional wizard fails gracefully if endpoint unsupported in mock/replay.
-    }
+    } catch (_) {}
   }
-  const reloadWithWizard = () => Promise.all([loadAll(), uplinkLoaded ? Promise.resolve() : loadUplinkWizard()]);
 
-  // Only the owning section may replace an editor. Independent refreshes retain
-  // its original DOM, event handlers, uncommitted number text and focus.
+  const reloadWithWizard = () => Promise.all([loadAll(), loadUplinkWizard()]);
+
   function draw(refreshLines = true) {
     if (disposed) return;
     if (multi) circuits?.update({ multiwan: multi });
+    uplinkCard?._updateMode?.(wm, dialLines(multi));
     if (refreshLines) {
       preserveUiState(dial, () => {
         renderDialSection({
-          ctx, host: dial, subRoute, dis, multi, multiErr, pol, wm,
+          ctx, host: dial, subRoute, dis, multi, multiErr, pol,
           redialing, switching,
           getLogLine: () => logLine,
           setLogLine: (v) => { logLine = v; },
@@ -149,6 +204,10 @@ export async function renderMultiwanTab(ctx, subRoute = '') {
         });
       });
     }
+    const routeCnt = Array.isArray(pol?.custom_routes) ? pol.custom_routes.length : 0;
+    routesCountEl.hidden = routeCnt === 0;
+    routesCountEl.textContent = routeCnt > 0 ? String(routeCnt) : '';
+
     const wans = wanListOf();
     const routesKey = JSON.stringify([polErr?.message, !!polErr, pol?.enabled, pol?.nft_active,
       pol?.custom_routes, wans.map((w) => [w.iface, w.up])]);
@@ -166,17 +225,11 @@ export async function renderMultiwanTab(ctx, subRoute = '') {
       clearEl(balance);
       renderBalanceSection({
         ctx, host: balance, dis, wanListOf, draftBadge, markDirty,
-        getPol: () => pol,
-        getPolErr: () => polErr,
-        getMultiErr: () => multiErr,
-        getRevision: () => revision,
-        isSaving: () => saving,
-        setSaving: (v) => { saving = v; },
-        isDisposed: () => disposed,
-        isPolicyDirty: () => policyDirty,
+        getPol: () => pol, getPolErr: () => polErr, getMultiErr: () => multiErr,
+        getRevision: () => revision, isSaving: () => saving, setSaving: (v) => { saving = v; },
+        isDisposed: () => disposed, isPolicyDirty: () => policyDirty,
         clearPolicyDirty: () => { policyDirty = false; draftBadge.hidden = true; lastPolicy = ''; },
-        getLastPolicy: () => lastPolicy,
-        loadAll, reloadWithWizard, draw,
+        getLastPolicy: () => lastPolicy, loadAll, reloadWithWizard, draw,
       });
       lastPolicy = balanceKey;
     } else if (policyDirty || saving) {
@@ -186,7 +239,11 @@ export async function renderMultiwanTab(ctx, subRoute = '') {
 
   async function loadAll() {
     const token = ++readSeq, line = ++lineSeq, policy = ++policySeq;
-    const [mR, pR, wR] = await Promise.allSettled([ctx.api.get('/api/wan/multiwan'), ctx.api.get('/api/wan/mwan-policy'), ctx.api.get('/api/wan/mode')]);
+    const [mR, pR, wR] = await Promise.allSettled([
+      ctx.api.get('/api/wan/multiwan'),
+      ctx.api.get('/api/wan/mwan-policy'),
+      ctx.api.get('/api/wan/mode'),
+    ]);
     if (disposed || token !== readSeq) return;
     if (line === lineSeq) {
       multi = mR.status === 'fulfilled' ? mR.value : null;
@@ -200,7 +257,6 @@ export async function renderMultiwanTab(ctx, subRoute = '') {
     draw();
   }
 
-  // The line SSE topic does not carry policy/route edits made in other sessions.
   async function readPolicy() {
     const token = ++policySeq, wasEnabled = pol?.enabled;
     try {
@@ -238,10 +294,9 @@ export async function renderMultiwanTab(ctx, subRoute = '') {
       window.removeEventListener('ferro:tx-reverted', onTxReverted);
     }
   };
+
   const lineRefresh = createAutoRefresh({
-    root: dial,
-    ctx,
-    event: 'multiwan.delta',
+    root: dial, ctx, event: 'multiwan.delta',
     onData: (d) => {
       if (disposed || !Array.isArray(d?.lines)) return;
       lineSeq++;
@@ -259,8 +314,8 @@ export async function renderMultiwanTab(ctx, subRoute = '') {
   }) : null;
 
   await reloadWithWizard();
-  if (circuits && typeof requestAnimationFrame === 'function') frame = requestAnimationFrame(() => {
-    if (wrap.isConnected) circuits.start();
-  });
+  if (circuits && typeof requestAnimationFrame === 'function') {
+    frame = requestAnimationFrame(() => { if (wrap.isConnected) circuits.start(); });
+  }
   return wrap;
 }

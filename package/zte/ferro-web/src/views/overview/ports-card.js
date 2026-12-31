@@ -4,14 +4,14 @@
 import {
   clearEl, patchChildren, ponInfo, fmtSpeedPair, renderBadge, renderCard,
 } from '../../lib/ui-kit.js';
+import { optical } from '../../lib/link-state.js';
 import { renderPortVisualSvg } from './ports.js';
-import { optical } from './link.js';
 import { portDetail } from './port-detail.js';
 import {
   el, btn, pos, txt, cls, vis, setBadge, ghostNav, cardHead,
 } from './helpers.js';
 
-const portTitle = (n, pon) => n === 'pon' ? ponInfo(pon).short + ' 光口'
+const portTitle = (n, pon) => n === 'pon' ? `${ponInfo(pon).short} 光口`
   : n === 'usb' ? 'USB 3.0' : n === 'fttr0' ? 'FTTR 下联' : n.toUpperCase();
 
 function portSpeed(p) {
@@ -98,7 +98,8 @@ function buildPorts(ctx, ov, fttr) {
       const muted = hasSfpCombo && nm === 'lan1' && sfpOn;
       const up = !muted && Boolean(r.up);
       const maxMbps = +(sp.max_speed_mbps || sp.max_mbps || 0);
-      const speed = up ? +(r.speed || maxMbps || 0) : 0;
+      // Keep measured negotiated speed separate from capability spec (never lie maxMbps when r.speed is missing).
+      const speed = up && +(r.speed || 0) > 0 ? +r.speed : 0;
       const rawLabel = String(sp.label || nm.toUpperCase()).replace(/\s*\([^)]*\)\s*$/, '');
       const label = /^LAN\d+-\d+(?:\.\d+)?G$/i.test(rawLabel) ? rawLabel.split('-')[0].toUpperCase() : rawLabel;
       const cap = (hasSfpCombo && nm === 'lan1')
@@ -114,8 +115,6 @@ function buildPorts(ctx, ov, fttr) {
     return out;
   }
 
-  // Fallback when /api/capabilities has not delivered caps.ports yet: prefer live home.ports,
-  // and only synthesize default G100 slots when both caps.ports and live ports are absent.
   const isG100 = !board || /^(?:zte,)?(?:zxen-)?g100[sp]-17n[36](?:-256m)?$/i.test(board);
   const hasSfp = caps.has_sfp_combo === true || (caps.has_sfp_combo !== false && npu.sfp_combo !== false && isG100);
   const sfpOn = hasSfp && Boolean(npu.sfp_active);
@@ -161,8 +160,7 @@ function buildPorts(ctx, ov, fttr) {
 }
 
 function openPortModal(ctx, p, ov) {
-  // Port configuration belongs to WAN / Devices. This panel is read-only.
-  ctx.store.openModal('端口 · ' + portTitle(p.name, ov?.home?.pon), portDetail(p, ov));
+  ctx.store.openModal(`端口 · ${portTitle(p.name, ov?.home?.pon)}`, portDetail(p, ov));
 }
 
 export function createPortsCtrl(ctx, getOv) {
@@ -182,7 +180,7 @@ export function createPortsCtrl(ctx, getOv) {
     usb.hidden = !latestByName.has('usb');
     usb.title = latestByName.get('usb')?.sub || '';
     const n = list.filter(p => p.up).length;
-    setBadge(bdg, n > 0 ? 'info' : 'muted', n + '/' + list.length + ' 已连接');
+    setBadge(bdg, n > 0 ? 'info' : 'muted', `${n}/${list.length} 已连接`);
 
     const nk = list.map((p) => p.name).join('|');
     if (nk !== key) {
@@ -220,7 +218,10 @@ export function createPortsCtrl(ctx, getOv) {
         vis(r.rt, false);
       }
       const sg = `${Boolean(p.up)}:${p.speed || 0}:${Boolean(p.running)}:${Boolean(p.present)}:${p.kind || ''}:${p.maxMbps || 0}:${p.cap || ''}`;
-      if (sg !== r.sig) { r.sig = sg; patchChildren(r.ic, [renderPortVisualSvg(p.name, Boolean(p.up), p.speed, { running: p.running, present: p.present, kind: p.kind, maxMbps: p.maxMbps, cap: p.cap })]); }
+      if (sg !== r.sig) {
+        r.sig = sg;
+        patchChildren(r.ic, [renderPortVisualSvg(p.name, Boolean(p.up), p.speed, { running: p.running, present: p.present, kind: p.kind, maxMbps: p.maxMbps, cap: p.cap })]);
+      }
     }
   }
 

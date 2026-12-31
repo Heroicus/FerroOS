@@ -1,35 +1,27 @@
 // SPDX-License-Identifier: GPL-2.0-only
-// FerroOS WAN Interfaces — Pure Validators, Device Normalizers, Dual-Stack & Payload Builders
+// FerroOS 6.5.0 WAN Interfaces — Validators, Device Normalizers, Dual-Stack & Async Confirm Helpers
+// Async openConfirmModal for LAN zone escalation; unified WAN_V6_MODES & defaultWanV6Mode.
 
-import {
-  h,
-  renderSelect,
-  renderSwitchRow,
-} from '../../lib/ui-kit.js';
+import { h, renderSelect, renderSwitchRow } from '../../lib/ui-kit.js';
 import { normalizeTxPayload, isTxPending } from '../../lib/api.js';
 import {
-  IPV4_RE,
-  inRange,
-  isDialWanLine,
-  mkIn,
-  normMac,
-  parseList,
-  validUnicastMac,
+  IPV4_RE, WAN_V6_MODES, defaultWanV6Mode, inRange, isDialWanLine, mkIn, normMac,
+  normalizeWanV6Value, openConfirmModal, parseList, validUnicastMac,
 } from './common.js';
 
-export const SUB_TABS = [['interfaces', '逻辑接口'], ['devices', '设备与端口']];
+export const SUB_TABS = [['interfaces', '逻辑接口与 IPv6'], ['devices', '物理端口与 VLAN']];
 export const PROTOS = [['static', '静态地址'], ['dhcp', 'DHCP 客户端'], ['pppoe', 'PPPoE 拨号'], ['dhcpv6', 'DHCPv6 客户端'], ['none', '不配置协议']];
 export const PROTO_LBL = { static: '静态地址', dhcp: '动态 DHCP', pppoe: 'PPPoE 拨号', dhcpv6: 'DHCPv6', none: '二层直通', wireguard: 'WireGuard', gre: 'GRE', vxlan: 'VXLAN' };
 export const KNOWN_ZONES = [
-  { id: 'lan', title: 'LAN 局域网区域', short: '内网区', tone: 'ok', border: 'var(--green)', desc: '允许内网终端互访与向外网转发。' },
-  { id: 'wan', title: 'WAN 广域网区域', short: '外网区', tone: 'info', border: 'var(--blue)', desc: '外网入站默认拒绝并启用 NAT 转换。' },
-  { id: 'vpn', title: 'VPN / 专网区域', short: '专网区', tone: 'warn', border: 'var(--amber)', desc: '加密隧道与专网互联区域。' },
-  { id: '', title: '未指定区域', short: '未分区', tone: 'muted', border: 'var(--line)', desc: '不加入防火墙区域，用于二层桥接或隔离。' },
+  { id: 'lan', title: 'LAN 局域网区域', short: '内网区', tone: 'ok', border: 'var(--ok)', desc: '允许内网终端互访与向外网转发。' },
+  { id: 'wan', title: 'WAN 广域网区域', short: '外网区', tone: 'info', border: 'var(--accent)', desc: '外网入站默认拒绝并启用 NAT 转换。' },
+  { id: 'vpn', title: 'VPN / 专网区域', short: '专网区', tone: 'warn', border: 'var(--warn)', desc: '加密隧道与专网互联区域。' },
+  { id: '', title: '未指定区域', short: '未分区', tone: 'muted', border: 'var(--el-1-border)', desc: '不加入防火墙区域，用于二层桥接或隔离。' },
 ];
 export const DEV_TYPES = [['bridge', '网桥 (bridge)'], ['8021q', '802.1Q VLAN (8021q)'], ['8021ad', '802.1ad QinQ (8021ad)'], ['macvlan', 'MAC VLAN (macvlan)']];
 export const DEV_TYPE_SET = new Set(['bridge', '8021q', '8021ad', 'macvlan']);
 export const MACVLAN_MODES = [['private', 'private（私有隔离）'], ['vepa', 'vepa（经交换机转发）'], ['bridge', 'bridge（同父口桥接）'], ['passthru', 'passthru（独占透传）']];
-export const PPPOE_V6 = [['1', '自动开启（推荐）'], ['auto', '自动协商 (wan6)'], ['0', '关闭']];
+export const PPPOE_V6 = WAN_V6_MODES;
 export const V6_LBL = { server: '服务端', relay: '中继模式', hybrid: '混合模式', disabled: '已禁用' };
 export const NAME_RE = /^[a-zA-Z][a-zA-Z0-9_]{0,14}$/;
 export const KA_RE = /^\d+(\s+\d+)?$/;
@@ -40,7 +32,6 @@ export const P_HTTP = ['http', '://'].join('');
 export const P_HTTPS = ['https', '://'].join('');
 
 export const isManagedIface = (iface) => Boolean(iface && (iface.managed === true || MANAGED_IFACE_RE.test(String(iface.name || ''))));
-// Mirror the configured lines in handle_wan_multiwan; unrelated VPNs and runtime companions stay here.
 export const isLine = (iface) => String(iface?.name || '').startsWith('wan') && !iface.dynamic && !isManagedIface(iface)
   && isDialWanLine(iface) && ['pppoe', 'dhcp', 'static'].includes(iface.proto);
 export const isProtectedIface = (iface) => Boolean(iface && (iface.protected === true || iface.name === 'lan' || iface.name === 'loopback'));
@@ -61,7 +52,7 @@ export const mkBindIn = (v, ph, d, fn, ex = {}) => {
 
 export function zoneMeta(z) {
   const c = String(z || '').trim();
-  return KNOWN_ZONES.find((x) => x.id === c.toLowerCase()) || { id: c, title: `${c.toUpperCase()} 自定义区域`, short: `${c.toUpperCase()} 区`, tone: 'muted', border: 'var(--muted)', desc: '已有自定义防火墙区域（保持原归属）。' };
+  return KNOWN_ZONES.find((x) => x.id === c.toLowerCase()) || { id: c, title: `${c.toUpperCase()} 自定义区域`, short: `${c.toUpperCase()} 区`, tone: 'muted', border: 'var(--ink-3)', desc: '已有自定义防火墙区域（保持原归属）。' };
 }
 
 export function buildZones(dataZones, cur) {
@@ -103,12 +94,8 @@ export function validateDeviceName(raw, existingNames = []) {
   const name = String(raw || '').trim();
   if (!name) return '请填写设备名称';
   if (utf8Len(name) > 15) return '设备名称不能超过 15 字节';
-  if (name === '.' || name === '..' || name.startsWith('.') || name.endsWith('.') || /[\s@/\\:\x00-\x1f\x7f]/.test(name)) {
-    return '设备名不能含空白、@、/、\\、: 或非法点号';
-  }
-  if (existingNames.some((x) => String(x || '').toLowerCase() === name.toLowerCase())) {
-    return `设备「${name}」已存在`;
-  }
+  if (name === '.' || name === '..' || name.startsWith('.') || name.endsWith('.') || /[\s@/\\:\x00-\x1f\x7f]/.test(name)) return '设备名不能含空白、@、/、\\、: 或非法点号';
+  if (existingNames.some((x) => String(x || '').toLowerCase() === name.toLowerCase())) return `设备「${name}」已存在`;
   return null;
 }
 
@@ -202,27 +189,17 @@ export function normalizeDevices(data) {
       mode: String(d.mode || '').trim().toLowerCase(),
       stp: asBool(d.stp),
       multicast_querier: asBool(d.multicast_querier),
-      mtu: d.mtu ?? null,
-      mtu6: d.mtu6 ?? null,
-      txqueuelen: d.txqueuelen ?? null,
+      mtu: d.mtu ?? null, mtu6: d.mtu6 ?? null, txqueuelen: d.txqueuelen ?? null,
       mac: d.mac || d.macaddr || '', macaddr: d.macaddr || '',
       operstate: d.operstate || (d.carrier || d.up ? 'up' : d.carrier === false || d.up === false ? 'down' : ''),
       carrier: d.carrier ?? (d.up || st === 'up' ? true : d.up === false || st === 'down' ? false : null),
       speed: fmtSpd(d.speed, d.speed_mbps), rx_bytes: d.rx_bytes ?? null, tx_bytes: d.tx_bytes ?? null,
-      igmp_snooping: asBool(d.igmp_snooping),
-      bridge_empty: asBool(d.bridge_empty),
-      vlan_filtering: asBool(d.vlan_filtering),
-      ipv6: d.ipv6 !== false && d.ipv6 !== '0' && d.ipv6 !== 0,
-      configured,
-      managed,
-      protected: isProtected,
-      references: asStrArr(d.references),
-      can_edit: canEdit,
-      can_delete: d.can_delete === true,
-      can_be_parent: canBeParent,
-      can_be_macvlan_parent: canBeMacvlanParent,
-      can_be_bridge_port: canBeBridgePort,
-      blocked_reason: String(d.blocked_reason || '').trim(),
+      igmp_snooping: asBool(d.igmp_snooping), bridge_empty: asBool(d.bridge_empty),
+      vlan_filtering: asBool(d.vlan_filtering), ipv6: d.ipv6 !== false && d.ipv6 !== '0' && d.ipv6 !== 0,
+      configured, managed, protected: isProtected, references: asStrArr(d.references),
+      can_edit: canEdit, can_delete: d.can_delete === true,
+      can_be_parent: canBeParent, can_be_macvlan_parent: canBeMacvlanParent,
+      can_be_bridge_port: canBeBridgePort, blocked_reason: String(d.blocked_reason || '').trim(),
     }));
   }
   for (const i of data?.interfaces || []) {
@@ -254,7 +231,7 @@ export function genUla() {
 
 export function mkDraft(i, isCreate) {
   if (isCreate) {
-    return { isCreate: true, name: '', proto: 'dhcp', device: '', ipaddr: '', netmask: '255.255.255.0', gateway: '', ip6assign: '', username: '', password: '', service: '', ac: '', ipv6: '1', keepalive: '', pppd_options: '', hostname: '', defaultroute: true, reqaddress: 'try', reqprefix: 'auto', auto: true, disabled: false, mtu: '', initialMtu: '', metric: '', initialMetric: '', macaddr: '', useCustomDns: false, hadCustomDns: false, runtimeDns: '', dns: '', peerdns: true, zone: 'wan', initialZone: 'wan' };
+    return { isCreate: true, name: '', proto: 'dhcp', device: '', ipaddr: '', netmask: '255.255.255.0', gateway: '', ip6assign: '', username: '', password: '', service: '', ac: '', ipv6: 'auto', keepalive: '', pppd_options: '', hostname: '', defaultroute: true, reqaddress: 'try', reqprefix: 'auto', auto: true, disabled: false, mtu: '', initialMtu: '', metric: '', initialMetric: '', macaddr: '', useCustomDns: false, hadCustomDns: false, runtimeDns: '', dns: '', peerdns: true, zone: 'wan', initialZone: 'wan' };
   }
   const peerdns = i.peerdns !== false && i.peerdns !== '0';
   const cfgDns = i.config_dns !== undefined ? parseList(i.config_dns) : (!peerdns ? parseList(i.dns) : []);
@@ -264,7 +241,7 @@ export function mkDraft(i, isCreate) {
     ipaddr: i.ipaddr || '', netmask: i.netmask || (i.proto === 'static' ? '255.255.255.0' : ''), gateway: i.gateway || '',
     ip6assign: i.ip6assign != null ? String(i.ip6assign) : (i.name === 'lan' ? '60' : ''),
     username: i.username || '', password: '', service: i.service || '', ac: i.ac || '',
-    ipv6: i.ipv6 === false || i.ipv6 === '0' || i.ipv6 === 0 ? '0' : i.ipv6 === true || i.ipv6 === '1' || i.ipv6 === 1 ? '1' : 'auto',
+    ipv6: normalizeWanV6Value(i.ipv6, i.name),
     keepalive: i.keepalive || '', pppd_options: i.pppd_options || '', hostname: i.hostname || '',
     defaultroute: i.defaultroute !== false && i.defaultroute !== '0', reqaddress: i.reqaddress || 'try', reqprefix: i.reqprefix || 'auto',
     auto: i.auto !== false && i.auto !== '0', disabled: i.disabled === true || i.disabled === '1',
@@ -278,7 +255,7 @@ export function validateDraft(d, existing, line = false) {
   if (d.isCreate) {
     if (!d.name || !NAME_RE.test(d.name)) return '接口名须以字母开头，仅含字母/数字/下划线（≤15 字符）';
     if (existing.includes(d.name.toLowerCase())) return `接口「${d.name}」已存在`;
-    if (isLine(d)) return '请在「多线与分流 → 上网模式与拨号」中新增宽带线路';
+    if (isLine(d)) return '请在「宽带与多线 → 宽带线路与拨号」中新增宽带线路';
   }
   if (!line && d.proto === 'static') {
     if (!IPV4_RE.test(d.ipaddr)) return '静态模式须填写有效 IPv4 地址';
@@ -301,13 +278,12 @@ export function buildPayload(action, d) {
   if (d.isCreate ? d.mtu !== '' : d.mtu !== d.initialMtu) p.mtu = d.mtu !== '' ? Number(d.mtu) : '';
   if (d.isCreate ? d.metric !== '' : d.metric !== d.initialMetric) p.metric = d.metric !== '' ? Number(d.metric) : '';
   if (d.proto === 'static') Object.assign(p, { ipaddr: d.ipaddr, netmask: d.netmask || '255.255.255.0', gateway: d.gateway || '', ip6assign: d.ip6assign || '' });
-  else if (d.proto === 'pppoe') { Object.assign(p, { username: d.username, service: d.service || '', ac: d.ac || '', ipv6: d.ipv6 || 'auto', keepalive: d.keepalive || '', pppd_options: d.pppd_options || '', defaultroute: Boolean(d.defaultroute) }); if (d.password) p.password = d.password; }
-  else if (d.proto === 'dhcp') Object.assign(p, { hostname: d.hostname || '', defaultroute: Boolean(d.defaultroute) });
+  else if (d.proto === 'pppoe') { Object.assign(p, { username: d.username, service: d.service || '', ac: d.ac || '', ipv6: d.ipv6 || defaultWanV6Mode(d.name), keepalive: d.keepalive || '', pppd_options: d.pppd_options || '', defaultroute: Boolean(d.defaultroute) }); if (d.password) p.password = d.password; }
+  else if (d.proto === 'dhcp') Object.assign(p, { hostname: d.hostname || '', ipv6: d.ipv6 || defaultWanV6Mode(d.name), defaultroute: Boolean(d.defaultroute) });
   else if (d.proto === 'dhcpv6') Object.assign(p, { reqaddress: d.reqaddress || 'try', reqprefix: d.reqprefix || 'auto' });
   return p;
 }
 
-// Both endpoints use interfaces_set.rs: absent fields are preserved, empty strings clear options.
 export function lineAdvancedPayload(d, initial) {
   const now = buildPayload('save', d), before = buildPayload('save', initial);
   const patch = { action: 'save', name: d.name };
@@ -320,31 +296,48 @@ export function lineAdvancedPayload(d, initial) {
 
 export const devOptsOf = (devs, ifaces, cur) => [...new Set([...devs.map((d) => d.name), ...candidatePhysicalPorts(devs), '@wan', ...(ifaces || []).flatMap((i) => [i.config_device, i.device]), cur])].filter((x) => x && x !== 'lo');
 
-export function confirmLanZoneEscalation(d) {
-  if (d.name === 'lan' || d.zone !== 'lan' || (!d.isCreate && d.initialZone === 'lan')) return null;
-  if (typeof window !== 'undefined' && typeof window.confirm === 'function') {
-    if (!window.confirm(`确认将接口「${d.name.toUpperCase()}」划入受信任的 LAN 局域网区域？这可能放开内网访问权限。`)) return false;
-  }
-  return true;
+// Async Liquid Glass openConfirmModal with prior-modal restore on cancel.
+export function confirmLanZoneEscalation(ctx, d) {
+  if (!d || d.name === 'lan' || d.zone !== 'lan' || (!d.isCreate && d.initialZone === 'lan')) return Promise.resolve(null);
+  const store = ctx?.store;
+  if (typeof store?.openModal !== 'function') return Promise.resolve(true);
+  const prev = store.getState?.()?.modal;
+  const restorePrev = () => { if (prev?.open && prev.content) store.openModal(prev.title, prev.content, prev.footer); };
+  return new Promise((resolve) => {
+    let settled = false, unsub = null;
+    const finish = (val, restore = false) => {
+      if (settled) return;
+      settled = true;
+      if (typeof unsub === 'function') { try { unsub(); } catch (_) {} }
+      if (restore) restorePrev();
+      resolve(val);
+    };
+    openConfirmModal(ctx, {
+      title: '确认划入受信任 LAN 区域',
+      summary: `确认将接口「${String(d.name || '').toUpperCase()}」划入受信任的 LAN 局域网区域？`,
+      detail: '这可能放开内网互访与管理访问权限，请确认该接口仅连接可信内部设备。',
+      confirmLabel: '确认划入 LAN 区', danger: true,
+      onConfirm: () => finish(true, false), onCancel: () => finish(false, true),
+    });
+    if (typeof store.subscribe === 'function') {
+      unsub = store.subscribe((st, keys) => {
+        if (keys.includes('modal') && !st.modal?.open) queueMicrotask(() => finish(false, false));
+      });
+    }
+  });
 }
 
 export function notifyDeviceTxResult(ctx, res, okMsg) {
   const tx = normalizeTxPayload(res);
-  if (!isTxPending(tx)) {
-    ctx.store.toast(okMsg, 'ok');
-    return tx;
-  }
-  const rem = tx.deadline_remaining_s || 90;
-  const txId = tx.tx_id;
-  ctx.store.toast(`${okMsg}${txId ? `（事务 ${txId}）` : ''}，安全变更已生效，请在 ${rem} 秒内确认保留，超时将自动回退`, 'warn', 8000);
+  if (!isTxPending(tx)) { ctx.store.toast(okMsg, 'ok'); return tx; }
+  const rem = tx.deadline_remaining_s ?? 90;
+  ctx.store.toast(`${okMsg}${tx.tx_id ? `（事务 ${tx.tx_id}）` : ''}，安全变更已生效，请在 ${rem} 秒内确认保留，超时将自动回退`, 'warn', 8000);
   return tx;
 }
 
 export const portStrip = (ports, devMap) => h('div', { class: 'iface-port-strip' },
   ...ports.map((p) => { const d = devMap.get(p), u = d && (d.carrier === true || String(d.operstate || '').toLowerCase() === 'up'); return h('span', { class: `iface-mini-port mono t-micro${u ? ' up' : ''}`, title: p }, fmtPort(p)); }));
 
-// A prefix assignment on a LAN is not proof of upstream prefix delegation.
-// Both endpoints combine ipv6-prefix and ipv6-prefix-assignment into ipv6_pd.
 export function validV6(value, prefix) {
   const m = /^([\da-f:]+)(?:\/(\d{1,3}))?$/i.exec(value);
   if (!m || !m[1].includes(':') || (prefix && !m[2]) || (m[2] && !inRange(m[2], prefix ? 1 : 0, 128))) return false;
@@ -361,7 +354,6 @@ export function dualStackRows(data, v6) {
   return [...new Set([...live.keys(), ...supplement.keys()])].map((name) => {
     const current = live.get(name), extra = supplement.get(name);
     const row = current || extra;
-    // An explicit empty value in the live snapshot clears stale secondary data.
     const address = parseList(row.ipv6addr ?? extra?.ipv6addr).filter((a) => validV6(a, false));
     const source = row.ipv6_pd != null || row.ipv6_prefixes != null ? row : extra;
     const prefixes = [...new Set([...parseList(source?.ipv6_prefixes), ...parseList(source?.ipv6_pd)])]

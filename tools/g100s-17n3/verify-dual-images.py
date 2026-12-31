@@ -22,9 +22,9 @@ LIMIT = 15 * 1024 * 1024
 KEY = "etc/apk/keys/public-key.pem"
 OTA_KEY = "usr/share/zte-ota/keys/release-current.pub"
 SOURCE_KEY = Path(__file__).resolve().parents[2] / "package/zte/zte-core/files" / OTA_KEY
-VERSION = "6.4.0"
+VERSION = "6.5.0"
 WIRE_VERSION = VERSION
-SEQUENCE = 640
+SEQUENCE = 650
 FEED_COMPAT_PACKAGES = frozenset({
     "libxtables12", "libip4tc2", "libip6tc2",
     "libiptext0", "libiptext6-0", "libiptext-nft0",

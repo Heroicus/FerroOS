@@ -1,0 +1,209 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
+/* FerroOS 6.5.0 — Primitives: Rear Hardware Backplane, Jack Detail, Band Pills, Health & Radar */
+
+/* 1x8 Rear Anodized Hardware Port Strip */
+.ports-strip-1x8 {
+  display: grid;
+  grid-template-columns: repeat(var(--ports, 8), minmax(0, 1fr));
+  gap: 6px;
+  width: 100%;
+  min-width: 0;
+}
+.ports-strip-1x8[data-count="9"] { --ports: 9; }
+.ports-strip-1x8[data-count="7"] { --ports: 7; }
+.ports-strip-1x8[data-count="6"] { --ports: 6; }
+.port-tile {
+  appearance: none;
+  min-width: 0;
+  padding: 8px 5px 7px;
+  border: 0;
+  border-radius: var(--r-md);
+  background: var(--port-bay-bg);
+  box-shadow: var(--port-bay-shadow);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px;
+  cursor: pointer;
+  transition: transform 0.14s ease, box-shadow 0.15s ease, background 0.15s ease;
+}
+.ports-strip-1x8 > .port-tile:hover { transform: translateY(-1px); }
+.ports-strip-1x8 > .port-tile.is-selected {
+  background: var(--port-bay-selected);
+  box-shadow: var(--port-bay-shadow), 0 0 0 1.5px var(--accent);
+}
+.port-tile b {
+  font-size: var(--t-micro);
+  font-weight: 700;
+  color: var(--ink-1);
+  letter-spacing: -0.02em;
+  white-space: nowrap;
+}
+.port-svg,
+.port-cad-svg { width: 52px; height: 33px; max-width: 100%; display: block; flex: none; }
+.port-rate,
+.port-tile small { font-size: var(--t-micro); font-weight: var(--fw-semi); color: var(--ink-3); white-space: nowrap; }
+.port-tile.is-up small { color: var(--ok-text); }
+.port-tile.is-up.is-pon small,
+.port-tile.is-running.is-fttr small { color: var(--accent); }
+.port-diag-strip {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 7px 10px;
+  border-radius: var(--r-sm);
+  background: var(--el-1-well);
+  border: 1px solid var(--el-1-border);
+  font-size: var(--t-micro);
+  color: var(--ink-2);
+  margin-top: 8px;
+}
+
+/* Port Jack Inspection Modal */
+.modal-card:has(.ov-jack-detail) { width: min(496px, calc(100vw - 24px)); max-width: 100%; }
+.modal-card:has(.ov-jack-detail) .modal-body { padding: 16px 20px 20px; }
+.ov-jack-detail {
+  container-type: inline-size;
+  min-width: 0;
+  color: var(--ink-1);
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+.ov-jack-head,
+.ov-jack-facts { display: flex; gap: clamp(8px, 3cqw, 16px); align-items: flex-start; }
+.ov-jack-head { padding-block: 3px; }
+.ov-jack-head > svg { align-self: center; width: clamp(42px, 13cqw, 62px); height: auto; aspect-ratio: 104 / 68; }
+.ov-jack-head .port-cad-svg { width: 40px; height: 31px; color: var(--ink-2); }
+.ov-jack-field { flex: 1 1 0; min-width: 0; }
+.ov-jack-head .ov-jack-field:last-child { flex-grow: 1.25; }
+.ov-jack-field dt,
+.ov-jack-meter th { color: var(--ink-3); font-size: var(--t-caption); line-height: 1.4; font-weight: 500; }
+.ov-jack-field dd { margin-top: 3px; font-size: clamp(13px, 3.4cqw, 16px); font-weight: var(--fw-semi); line-height: 1.4; text-wrap: balance; }
+.ov-jack-field dd[data-tone]::before {
+  content: "";
+  display: inline-block;
+  width: 7px;
+  height: 7px;
+  margin-right: 6px;
+  vertical-align: 0.12em;
+  border-radius: 50%;
+  background: var(--ink-4);
+}
+.ov-jack-field dd[data-tone="ok"]::before { background: var(--ok); }
+.ov-jack-field dd[data-tone="warn"]::before { background: var(--warn); }
+.ov-jack-field dd[data-tone="danger"]::before { background: var(--danger); }
+.ov-jack-meter {
+  margin-top: 14px;
+  width: 100%;
+  table-layout: fixed;
+  border-spacing: 0;
+  border-radius: var(--r-md);
+  background: var(--el-1-well);
+  box-shadow: inset 0 0 0 1px var(--el-1-border);
+}
+.ov-jack-meter td,
+.ov-jack-meter th { text-align: right; padding: 10px clamp(8px, 3cqw, 16px); vertical-align: middle; white-space: nowrap; }
+.ov-jack-meter th:first-child { width: 24%; text-align: left; }
+.ov-jack-meter thead th:nth-child(2) { color: var(--accent); font-weight: var(--fw-semi); }
+.ov-jack-meter thead th:nth-child(3) { color: var(--ok-text); font-weight: var(--fw-semi); }
+.ov-jack-meter tbody td,
+.ov-jack-meter tbody th { border-top: 1px solid var(--el-1-hairline); padding-block: 13px; }
+.ov-jack-meter td { font-family: var(--font-mono); font-size: clamp(12px, 3cqw, 14px); font-weight: var(--fw-med); line-height: 1.35; }
+.ov-jack-meter td b { font-size: clamp(16px, 4.6cqw, 22px); letter-spacing: -0.04em; }
+.ov-jack-meter td small { font-size: var(--t-micro); color: var(--ink-2); }
+.ov-jack-missing { color: var(--ink-3); }
+.ov-jack-facts { padding-top: 13px; }
+.ov-jack-facts dd { font-size: var(--t-body); font-weight: var(--fw-med); }
+.ov-jack-facts .ov-jack-field:last-child:nth-child(3) { flex-grow: 1.7; }
+@container (max-width: 380px) {
+  .ov-jack-field dt, .ov-jack-meter th { font-size: var(--t-micro); }
+  .ov-jack-meter td, .ov-jack-meter th { padding-inline: 6px; }
+  .ov-jack-meter td b { font-size: 15px; }
+  .ov-jack-facts:has(> :nth-child(4)) { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+@container (max-width: 300px) {
+  .ov-jack-head { display: grid; grid-template-columns: 44px minmax(0, 1fr) minmax(0, 1fr); }
+  .ov-jack-head .ov-jack-field:nth-child(4) { grid-column: 2 / -1; }
+  .ov-jack-meter th:first-child { width: 58px; }
+}
+
+/* Band Pills, Health Strip, Radar Grid & Topology Primitives */
+.band-pill,
+.band-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4.5px;
+  font-family: var(--font-mono);
+  font-size: var(--t-micro);
+  font-weight: var(--fw-semi);
+  padding: 2.5px 7.5px;
+  border-radius: var(--r-xs);
+  background: var(--el-1-well);
+  border: 1px solid var(--el-1-border);
+  color: var(--ink-2);
+  white-space: nowrap;
+  width: fit-content;
+  justify-self: start;
+  line-height: 1.35;
+}
+.band-pill.is-mlo, .band-badge.is-mlo { background: var(--accent-soft); color: var(--accent); border-color: var(--accent-line); }
+.band-pill.is-5g, .band-badge.is-5g { background: rgba(2, 132, 199, 0.12); color: var(--cyan); border-color: rgba(2, 132, 199, 0.28); }
+.band-pill.is-24g, .band-pill.is-2g, .band-badge.is-24g, .band-badge.is-2g { background: var(--warn-soft); color: var(--warn-text); border-color: var(--warn-line); }
+.band-pill.is-wired, .band-badge.is-wired { background: var(--ok-soft); color: var(--ok-text); border-color: var(--ok-line); }
+
+.health-inline-strip { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 7px; min-width: 0; }
+.health-pill {
+  display: flex; flex-direction: column; gap: 2px; padding: 6px 9px;
+  border-radius: var(--r-sm); background: var(--el-1-well); border: 1px solid var(--el-1-border);
+  min-width: 72px; text-align: left;
+}
+button.health-pill:hover,
+.health-inline-strip > button:hover { background: var(--el-1-row-hover); border-color: var(--accent-line); }
+.hp-top { display: flex; align-items: center; justify-content: space-between; gap: 5px; font-size: var(--t-micro); color: var(--ink-3); white-space: nowrap; }
+.hp-val { font-size: var(--t-caption); font-weight: 700; color: var(--ink-1); white-space: nowrap; }
+.health-audit-hero { display: flex; align-items: center; gap: 16px; padding-bottom: 12px; border-bottom: 1px solid var(--el-1-hairline); }
+.health-audit-list { display: flex; flex-direction: column; gap: 8px; }
+.health-audit-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 9px 12px; border-radius: var(--r-md); background: var(--el-1-row); border: 1px solid var(--el-1-border); }
+.ha-main { min-width: 0; display: flex; flex-direction: column; gap: 3px; }
+.ha-main b { font-size: 13px; color: var(--ink-1); }
+.ha-right { flex: none; display: inline-flex; align-items: center; gap: 8px; }
+.ha-pts { font-size: var(--t-micro); font-weight: var(--fw-semi); color: var(--ink-2); }
+
+.radar-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; flex: 1; align-content: center; }
+.radar-node { padding: 10px 12px; border-radius: var(--r-md); background: var(--el-1-row); border: 1px solid var(--el-1-border); display: flex; flex-direction: column; gap: 3px; min-width: 0; }
+.radar-node .rn-top { display: flex; align-items: center; justify-content: space-between; font-size: var(--t-micro); color: var(--ink-2); font-weight: var(--fw-med); }
+.radar-node .rn-ms { font-size: 19px; font-weight: 700; color: var(--ink-1); letter-spacing: -0.02em; font-variant-numeric: tabular-nums; }
+.radar-node .rn-host { font-size: var(--t-micro); color: var(--ink-3); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.rn-ms.text-ok { color: var(--ok-text); }
+.rn-ms.text-warn { color: var(--warn-text); }
+.rn-ms.text-danger { color: var(--danger-text); }
+
+.topo-card { grid-column: 1 / -1; }
+.topo-node { display: flex; align-items: center; gap: 8px; padding: 6px 9px; border-radius: var(--r-sm); background: var(--el-1-well); border: 1px solid var(--el-1-border); min-width: 0; }
+.topo-node-title { font-size: var(--t-micro); font-weight: var(--fw-semi); color: var(--ink-1); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.topo-branches { display: flex; flex-direction: column; gap: 5px; min-width: 0; }
+.topo-branch { min-width: 0; width: 100%; padding: 6px 10px; border-radius: var(--r-sm); border: 1px solid var(--el-1-border); border-left: 3px solid var(--accent); background: var(--el-1-row); display: flex; align-items: center; gap: 8px; text-align: left; }
+.topo-branch:nth-child(2) { border-left-color: var(--ok); }
+.topo-branch:nth-child(3) { border-left-color: var(--cyan); }
+.topo-br-ic { width: 26px; height: 26px; border-radius: var(--r-xs); background: var(--accent-soft); color: var(--accent); display: grid; place-items: center; flex: none; }
+.topo-branch:nth-child(2) .topo-br-ic { background: var(--ok-soft); color: var(--ok-text); }
+.topo-branch:nth-child(3) .topo-br-ic { background: rgba(2, 132, 199, 0.12); color: var(--cyan); }
+.topo-br-ic svg { width: 15px; height: 15px; }
+.topo-br-val { flex: none; font-size: var(--t-micro); color: var(--ink-3); white-space: nowrap; }
+.topo-br-val b { font-size: var(--t-body); font-weight: 700; color: var(--ink-1); }
+.topo-icon-badge { width: 34px; height: 34px; border-radius: var(--r-sm); border: 1px solid var(--el-1-border); background: var(--el-1-card); display: inline-grid; place-items: center; flex: none; color: var(--ink-2); }
+.bespoke-svg { flex: none; display: inline-block; vertical-align: middle; }
+.bespoke-title-row { display: inline-flex; align-items: center; gap: 7px; min-width: 0; }
+.ov-brand-image, .ov-brand-text { border-radius: 22%; display: inline-grid; flex: none; vertical-align: middle; }
+.ov-brand-text { width: 30px; height: 30px; place-items: center; font-size: var(--t-micro); font-weight: var(--fw-semi); background: var(--el-1-well); color: var(--ink-2); }
+.magic-anim-beams { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; z-index: 0; overflow: visible; }
+@media (max-width: 820px) {
+  .magic-anim-beams { display: none; }
+  .topo-branches { padding-top: 8px; border-top: 1px solid var(--el-1-hairline); }
+}
+@media (max-width: 640px) {
+  .health-audit-hero, .health-audit-row { flex-direction: column; align-items: stretch; gap: 8px; }
+  .ha-right { justify-content: space-between; }
+}

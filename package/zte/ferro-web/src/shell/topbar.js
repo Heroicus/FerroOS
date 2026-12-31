@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0-only
-// Topbar status pills, page title, alert/password/onboarding/OTA triggers, and logout button.
+// Global Liquid Glass Topbar: live WAN/PON badge, 375px notification bell folding long pills,
+// ⌘K search, and appearance toggle (zero language switcher, zero redundant desktop logout).
 
-import { overviewLink, optical } from '../views/overview/link.js';
-import { h, clearEl as clear, ponInfo, fmtBitRate } from '../lib/ui-kit.js';
+import { overviewLink, optical } from '../lib/link-state.js';
+import { h, clearEl as clear, ponInfo, fmtBitRate, renderBadge, renderButton } from '../lib/ui-kit.js';
 import { resolveRouteTitle } from '../lib/router.js';
 import { renderNavIconSvg, renderBrandLogoSvg, renderUiIconSvg } from '../lib/icons.js';
 import { fmtVer } from './route-topics.js';
@@ -38,11 +39,13 @@ export function createTopbarController({
     const home = st.overview?.home || null;
     const link = overviewLink(home || {}, st.circuitVerdict);
     const netUp = link.up;
-    const pon = home?.pon || {}, pi = ponInfo(pon), reg = optical(pon, pi);
-    const ponState = home ? pi.short + ' · ' + reg.title : '';
+    const pon = home?.pon || {};
+    const pi = ponInfo(pon);
+    const reg = optical(pon, pi);
+    const ponState = home ? `${pi.short} · ${reg.title}` : '';
     const rtt = home?.wan?.rtt_ms;
     const statusText = link.label;
-    const nextCls = 'tb-status live-sync-pill' + (link.tone === 'ok' ? '' : link.tone === 'danger' ? ' is-err' : ' is-warn');
+    const nextCls = `tb-status live-sync-pill${link.tone === 'ok' ? '' : link.tone === 'danger' ? ' is-err' : ' is-warn'}`;
     if (tbStatusEl.className !== nextCls) tbStatusEl.className = nextCls;
     if (tbStatusTextEl && tbStatusTextEl.textContent !== statusText) tbStatusTextEl.textContent = statusText;
     if (tbRttEl) {
@@ -68,8 +71,8 @@ export function createTopbarController({
       const wan = home?.wan || null;
       const hasRate = Boolean(wan && (wan.rx_bps != null || wan.tx_bps != null));
       if (hasRate) {
-        const dnTxt = '↓ ' + fmtBitRate(wan.rx_bps);
-        const upTxt = '↑ ' + fmtBitRate(wan.tx_bps);
+        const dnTxt = `↓ ${fmtBitRate(wan.rx_bps)}`;
+        const upTxt = `↑ ${fmtBitRate(wan.tx_bps)}`;
         if (tbRateDnEl.textContent !== dnTxt) tbRateDnEl.textContent = dnTxt;
         if (tbRateUpEl.textContent !== upTxt) tbRateUpEl.textContent = upTxt;
         if (tbRateSepEl.style.display === 'none') tbRateSepEl.style.display = '';
@@ -79,6 +82,102 @@ export function createTopbarController({
         if (tbRateEl.style.display !== 'none') tbRateEl.style.display = 'none';
       }
     }
+  }
+
+  function collectNoticeItems(st) {
+    const { activeNetAlerts, dismissedCount } = getDismissedAlertInfo(st);
+    const otaInfo = authPrompts.getOtaInfo();
+    const items = [];
+    if (dismissedCount > 0) {
+      items.push({
+        id: 'alerts',
+        tone: 'danger',
+        pillClass: 'btn btn-sm net-alert-reopen-pill',
+        pillLabel: `异常提醒 (${dismissedCount})`,
+        icon: 'warn',
+        title: `网络异常提醒 (${dismissedCount})`,
+        desc: '存在未恢复的隧道或代理异常预警，点击立即查看详情。',
+        actionLabel: '重新查看',
+        onClick: () => {
+          reopenAlerts(activeNetAlerts);
+          renderTopbar();
+        },
+      });
+    }
+    if (authPrompts.isPasswordEmpty()) {
+      items.push({
+        id: 'password',
+        tone: 'warn',
+        pillClass: 'btn btn-sm pw-empty-pill',
+        pillLabel: '未设密码',
+        ariaLabel: '设置管理员密码',
+        title: '尚未设置管理员密码',
+        desc: '建议立即设置管理员密码以保护后台配置安全。',
+        actionLabel: '立即设置',
+        onClick: () => {
+          store.setMobileNav(false);
+          authPrompts.openSetPasswordModal();
+        },
+      });
+    }
+    if (authPrompts.isShowSetupPill() && !authPrompts.isInSetupRoute()) {
+      items.push({
+        id: 'setup',
+        tone: 'info',
+        pillClass: 'btn btn-sm wizard-pill',
+        pillLabel: '新手引导',
+        title: '一键满速向导待完成',
+        desc: '完成宽带、无线与硬件加速初始化配置。',
+        actionLabel: '前往向导',
+        onClick: () => {
+          store.setMobileNav(false);
+          store.navigate('system/setup');
+        },
+      });
+    }
+    if (authPrompts.otaEligible(otaInfo)) {
+      const ver = fmtVer(otaInfo.latest_version);
+      items.push({
+        id: 'ota',
+        tone: 'info',
+        pillClass: 'btn btn-sm wizard-pill',
+        pillLabel: `新版 v${ver}`,
+        title: `发现系统新版本 v${ver}`,
+        desc: '已通过官方签名与机型兼容校验，支持保留配置在线升级。',
+        actionLabel: '查看更新',
+        onClick: () => {
+          store.setMobileNav(false);
+          authPrompts.openOtaUpdateModal(otaInfo);
+        },
+      });
+    }
+    return items;
+  }
+
+  function openNotificationsModal(items) {
+    const body = items.length
+      ? h(
+        'div',
+        { class: 'stack tb-notice-list' },
+        ...items.map((it) =>
+          h(
+            'div',
+            { class: `tb-notice-row is-${it.tone}` },
+            h(
+              'div',
+              { class: 'tb-notice-main' },
+              h('div', { class: 'row' }, h('strong', null, it.title), renderBadge(it.tone, it.pillLabel)),
+              h('div', { class: 'hint' }, it.desc)
+            ),
+            renderButton(it.actionLabel, 'btn-sm btn-primary', () => {
+              store.closeModal();
+              it.onClick();
+            })
+          )
+        )
+      )
+      : h('div', { class: 'empty-box' }, '当前暂无未处理告警或固件更新通知');
+    store.openModal('消息通知', body);
   }
 
   function renderTopbar() {
@@ -103,6 +202,7 @@ export function createTopbarController({
     );
     topbarHost.appendChild(h('span', { class: 'mobile-only-logo' }, renderBrandLogoSvg({ size: 28 })));
     topbarHost.appendChild(h('h1', { class: 'tb-title stage-page-title page-title' }, pageTitle));
+
     tbStatusTextEl = h('span', null, '');
     tbRttEl = h('span', { class: 'mono', style: { display: 'none' } }, '');
     tbStatusEl = h('span', { class: 'tb-status live-sync-pill is-warn' }, h('i', { class: 'tb-dot' }), tbStatusTextEl, tbRttEl);
@@ -124,7 +224,7 @@ export function createTopbarController({
       h('span', { class: 'tb-rate-dot' }, '·'),
       tbRateUpEl
     );
-    // The overview already shows live path and throughput, so don't repeat them.
+
     const inOverview = st.route.domain === 'overview' && st.route.subRoute === 'overview';
     if (!inOverview) {
       topbarHost.appendChild(tbStatusEl);
@@ -135,83 +235,48 @@ export function createTopbarController({
     }
     patchTopbarLive(st);
 
-    const { activeNetAlerts, dismissedCount } = getDismissedAlertInfo(st);
-    const otaInfo = authPrompts.getOtaInfo();
+    const noticeItems = collectNoticeItems(st);
+    const hasUrgent = noticeItems.some((it) => it.tone === 'danger' || it.tone === 'warn');
+
+    // Compact (<= 820px, including 375px): fold all long alert/OTA/password pills into one 44px bell so title keeps >= 136px.
+    const noticeControls = compactTopbar
+      ? (noticeItems.length
+        ? [
+          h(
+            'button',
+            {
+              type: 'button',
+              class: `icon-btn tb-bell-btn${hasUrgent ? ' is-urgent' : ''}`,
+              title: `消息通知 (${noticeItems.length})`,
+              'aria-label': `消息通知 (${noticeItems.length} 条)`,
+              onClick: () => openNotificationsModal(noticeItems),
+            },
+            renderUiIconSvg('bell', 17),
+            h('span', { class: 'tb-bell-badge mono', 'aria-hidden': 'true' }, String(noticeItems.length))
+          ),
+        ]
+        : [])
+      : [
+        ...noticeItems.map((it) =>
+          h(
+            'button',
+            {
+              type: 'button',
+              class: it.pillClass,
+              title: it.title,
+              'aria-label': it.ariaLabel || it.title,
+              onClick: it.onClick,
+            },
+            it.icon ? renderUiIconSvg(it.icon, 14) : null,
+            it.pillLabel
+          )
+        ),
+      ];
 
     const tools = h(
       'div',
       { class: 'tb-tools utility-cluster' },
-      ...(() => {
-        const pills = [];
-        if (dismissedCount > 0) {
-          pills.push(
-            h(
-              'button',
-              {
-                type: 'button',
-                class: 'btn btn-sm net-alert-reopen-pill',
-                title: '查看当前未恢复的隧道或代理异常提醒',
-                onClick: () => {
-                  reopenAlerts(activeNetAlerts);
-                  renderTopbar();
-                },
-              },
-              renderUiIconSvg('warn', 14),
-              `异常提醒 (${dismissedCount})`
-            )
-          );
-        }
-        if (authPrompts.isPasswordEmpty()) {
-          pills.push(
-            h(
-              'button',
-              {
-                type: 'button',
-                class: 'btn btn-sm pw-empty-pill',
-                title: '点击设置管理员密码',
-                'aria-label': '设置管理员密码',
-                onClick: () => {
-                  store.setMobileNav(false);
-                  authPrompts.openSetPasswordModal();
-                },
-              },
-              '未设密码'
-            )
-          );
-        }
-        if (authPrompts.isShowSetupPill() && !authPrompts.isInSetupRoute()) {
-          pills.push(
-            h(
-              'button',
-              {
-                type: 'button',
-                class: 'btn btn-sm wizard-pill',
-                title: '完成新机初始化与上网配置引导',
-                onClick: () => {
-                  store.setMobileNav(false);
-                  store.navigate('system/setup');
-                },
-              },
-              '新手引导'
-            )
-          );
-        }
-        if (authPrompts.otaEligible(otaInfo)) {
-          pills.push(
-            h(
-              'button',
-              {
-                type: 'button',
-                class: 'btn btn-sm wizard-pill',
-                title: `发现系统新版本 v${fmtVer(otaInfo.latest_version)}，点击前往升级`,
-                onClick: () => { store.setMobileNav(false); authPrompts.openOtaUpdateModal(otaInfo); },
-              },
-              `新版 v${fmtVer(otaInfo.latest_version)}`
-            )
-          );
-        }
-        return compactTopbar ? pills.slice(0, 1) : pills;
-      })(),
+      ...noticeControls,
       h(
         'button',
         {
@@ -242,21 +307,12 @@ export function createTopbarController({
         'button',
         {
           type: 'button',
-          class: 'icon-btn',
+          class: 'icon-btn tb-theme-btn',
           title: st.theme === 'dark' ? '切换浅色外观' : '切换深色外观',
+          'aria-label': st.theme === 'dark' ? '切换浅色外观' : '切换深色外观',
           onClick: () => store.setTheme(st.theme === 'dark' ? 'light' : 'dark'),
         },
         renderNavIconSvg(st.theme === 'dark' ? 'sun' : 'moon')
-      ),
-      h(
-        'button',
-        {
-          type: 'button',
-          class: 'icon-btn tb-logout-btn',
-          title: '退出登录',
-          onClick: () => authPrompts.openLogoutConfirmModal(),
-        },
-        renderNavIconSvg('logout')
       )
     );
     topbarHost.appendChild(tools);

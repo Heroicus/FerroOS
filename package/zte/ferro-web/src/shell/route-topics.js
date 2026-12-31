@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: GPL-2.0-only
-// Route-to-SSE topic mapping, delta cache map, and shared shell metadata helpers.
+// Route-to-SSE topic mapping (tab-aware), delta cache map, and shared shell metadata helpers.
 
 import { resolveSidebarSubItem } from '../lib/router.js';
 
 export const ROUTE_TOPIC_MAP = {
   overview: ['overview', 'clients'],
+  'overview/topology': ['overview', 'clients', 'gate'],
   'overview/connections': ['connections'],
   'overview/resources': ['overview'],
   'clients/list': ['clients'],
@@ -17,20 +18,22 @@ export const ROUTE_TOPIC_MAP = {
   'wan/interfaces': ['interfaces'],
   'wan/iptv': ['iptv'],
   'wireless/radios': ['radios'],
-  'wireless/mesh': ['mesh', 'clients'],
+  'wireless/mesh': ['mesh', 'clients', 'fttr'],
   'wireless/roaming': ['roaming'],
-  'wireless/fttr': ['fttr'],
+  'wireless/fttr': ['fttr', 'mesh', 'clients'],
   'security/proxy': ['proxy', 'app_store'],
   'security/vpn': ['wireguard', 'vpn'],
-  'security/firewall': ['firewall'],
+  'security/firewall': ['firewall', 'gate'],
   'security/nat': ['nat'],
   'security/access': ['access'],
   'services/dhcp': ['dhcp', 'lan'],
   'services/dns': ['dns'],
   'services/access': ['portal'],
   'services/ddns': ['ddns', 'upnp'],
+  'services/gate': ['gate'],
   'services/storage': ['storage'],
   'services/tools': ['tools'],
+  'system/general': ['sys_general'],
   'system/ota': ['sys_general'],
   'system/extensions': ['app_store'],
   'system/services': ['sys_services'],
@@ -43,11 +46,22 @@ export const ROUTE_TOPIC_MAP = {
 export function topicsForRoute(route) {
   const domain = String(route?.domain || 'overview').trim() || 'overview';
   const sub = String(route?.subRoute || '').trim();
+  const tab = String(route?.tab || route?.initialTab || '').trim().toLowerCase();
   const rawKey = sub && sub !== domain ? `${domain}/${sub}` : domain;
+
   if (rawKey === 'system/setup') return [];
   if (rawKey === 'system/processes') return ['processes'];
   if (rawKey === 'services/access-pppoe' || rawKey === 'services/pppoe') return ['pppoe'];
   if (rawKey === 'services/portal') return ['portal'];
+  if (rawKey === 'services/access' && tab === 'pppoe') return ['pppoe'];
+
+  // Tab-aware SSE isolation for #traffic/apps (?tab=live|policy|proto)
+  if (rawKey === 'traffic/apps') {
+    if (tab === 'proto' || tab === 'custom') return [];
+    if (tab === 'policy' || tab === 'policies') return ['clients_policy'];
+    return ['apps'];
+  }
+
   if (Object.hasOwn(ROUTE_TOPIC_MAP, rawKey)) return [...ROUTE_TOPIC_MAP[rawKey]];
   const item = resolveSidebarSubItem(domain, sub);
   if (item && Object.hasOwn(ROUTE_TOPIC_MAP, item.route)) return [...ROUTE_TOPIC_MAP[item.route]];
@@ -71,6 +85,7 @@ export const DELTA_PRIME_MAP = {
   'pppoe.delta': '/api/security/pppoe-server',
   'ddns.delta': '/api/services/ddns',
   'upnp.delta': '/api/services/upnp',
+  'gate.delta': '/api/gate/topology',
   'storage.delta': '/api/services/storage',
   'tools.delta': '/api/services/tools',
   'sys_general.delta': '/api/system/general',

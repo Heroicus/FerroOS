@@ -117,8 +117,8 @@ work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
 # Only rename the release copies. Check each short name against the original
 # OpenWrt profile, fwtool metadata and sysupgrade tar directory below.
-s=FerroOS-G100-17N3-6.4.0
-n=FerroOS-G100-17N6-6.4.0
+s=FerroOS-G100-17N3-6.5.0
+n=FerroOS-G100-17N6-6.5.0
 boards=()
 stage_image() {
     local board=$1 image=$2.bin

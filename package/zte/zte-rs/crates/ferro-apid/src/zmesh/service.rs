@@ -10,10 +10,12 @@ use std::time::Duration;
 
 use crate::domains_net::{
     extract_json_i64_flex, is_valid_uci_value, parse_uci_file, run_uci, run_uci_quiet,
-    run_uci_set_kv, spawn_detached,
+    run_uci_set_kv, spawn_detached, try_lock_wifi_write, WIFI7_LOCK_PATH,
 };
 use crate::http::{extract_json_bool, extract_json_string};
+use crate::infra::sys::{is_live_openwrt_sysroot, write_file_atomic};
 use crate::snapshot::resolve_in_sysroot;
+use ferro_common::uci::UciPackage;
 
 use super::creds::{
     cleanup_placeholder_ssid5_uci_with, decide_coherent_mesh_cred_update,
@@ -982,6 +984,176 @@ pub(super) fn sync_from_primary_router_to_zmesh_live() -> Result<PrimaryWifiCred
         }
     }
     Ok(creds)
+}
+
+/// Link ZMesh in controller hybrid mode when FTTR is started (`auto_mesh: true`).
+///
+/// Enforces all ZMesh invariants:
+/// - Never interferes with `arch_mode='prplmesh'` or `role='agent'` (returns `false`).
+/// - Serializes `/etc/config/zmesh` writes under `WIFI7_LOCK_PATH` via structured `UciPackage`
+///   (preserving trailing `config node`/`config client` sections) and enforces `0600` perms.
+/// - Seeds `(ssid, encryption, passphrase)` from `/etc/config/wireless` whenever `zmesh.global`
+///   has a placeholder (`ZMesh`/`ZWRT`) or missing passphrase — never pushes open `"ZMesh"` Wi-Fi
+///   and never clobbers existing valid user credentials.
+/// - Acquires `SkipLocalSyncGuard` around `/etc/init.d/zmeshd start|reload` so stale `zmesh`
+///   credentials can never overwrite `/etc/config/wireless`.
+pub(crate) fn ensure_zmesh_linked_for_fttr(sysroot: Option<&Path>) -> bool {
+    let live = is_live_openwrt_sysroot(sysroot);
+    if live && !Path::new("/etc/init.d/zmeshd").exists() {
+        return false;
+    }
+    if current_mesh_arch_mode(sysroot) == "prplmesh" {
+        return false;
+    }
+
+    let root = sysroot.unwrap_or_else(|| Path::new("/"));
+    let lock_path = resolve_in_sysroot(sysroot, WIFI7_LOCK_PATH);
+    if let Some(parent) = lock_path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+
+    let changed = {
+        let Ok(_wifi_lock) = try_lock_wifi_write(&lock_path, 500) else {
+            return false;
+        };
+        if current_mesh_arch_mode(sysroot) == "prplmesh" {
+            return false;
+        }
+        let Ok(mut zpkg) = UciPackage::load_or_empty(root, "zmesh") else {
+            return false;
+        };
+        let existing_role = zpkg
+            .get("global", "role")
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        if existing_role == "agent" {
+            return false;
+        }
+        let existing_arch = zpkg
+            .get("global", "arch_mode")
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        if existing_arch == "prplmesh" {
+            return false;
+        }
+
+        let existing_ssid = zpkg.get("global", "ssid").unwrap_or("").trim().to_string();
+        let existing_psk = zpkg
+            .get("global", "passphrase")
+            .filter(|k| k.len() >= 8)
+            .or_else(|| zpkg.get("global", "key").filter(|k| k.len() >= 8))
+            .map(str::to_string);
+        let need_seed = is_placeholder_mesh_ssid(&existing_ssid) || existing_psk.is_none();
+        let seeded_creds = if need_seed {
+            match read_primary_wifi_credentials(sysroot) {
+                Some(c) => {
+                    if let Some(ref s5) = c.ssid_5g {
+                        if !c.smart_connect && is_placeholder_mesh_ssid(s5) {
+                            return false;
+                        }
+                    }
+                    Some(c)
+                }
+                None => return false,
+            }
+        } else {
+            None
+        };
+
+        let before = zpkg.render();
+        zpkg.ensure_named_section("zmesh", "global");
+        zpkg.set("global", "enabled", "1");
+        zpkg.set("global", "oem_direct_pair", "1");
+        zpkg.set("global", "fttr_auto_enroll", "1");
+        zpkg.set("global", "user_disabled", "0");
+        if existing_role.is_empty() {
+            zpkg.set("global", "role", "controller");
+        }
+        if existing_arch.is_empty() {
+            zpkg.set("global", "arch_mode", "zmesh_hybrid");
+        }
+        if let Some(ref creds) = seeded_creds {
+            zpkg.set("global", "ssid", &creds.ssid);
+            zpkg.set("global", "encryption", &creds.encryption);
+            zpkg.set("global", "passphrase", &creds.key);
+            zpkg.delete_option("global", "key");
+            zpkg.set(
+                "global",
+                "smart_connect",
+                if creds.smart_connect { "1" } else { "0" },
+            );
+            if !creds.smart_connect {
+                if let Some(ref s5) = creds.ssid_5g {
+                    zpkg.set("global", "ssid_5g", s5);
+                } else {
+                    zpkg.delete_option("global", "ssid_5g");
+                }
+                if let Some(ref e5) = creds.encryption_5g {
+                    zpkg.set("global", "encryption_5g", e5);
+                } else {
+                    zpkg.delete_option("global", "encryption_5g");
+                }
+                if let Some(ref k5) = creds.key_5g {
+                    zpkg.set("global", "passphrase_5g", k5);
+                } else {
+                    zpkg.delete_option("global", "passphrase_5g");
+                }
+                zpkg.delete_option("global", "key_5g");
+            } else {
+                zpkg.delete_option("global", "ssid_5g");
+                zpkg.delete_option("global", "encryption_5g");
+                zpkg.delete_option("global", "passphrase_5g");
+                zpkg.delete_option("global", "key_5g");
+            }
+        }
+
+        let rendered = zpkg.render();
+        let did_change = rendered != before;
+        let zmesh_path = resolve_in_sysroot(sysroot, "/etc/config/zmesh");
+        if did_change || !zmesh_path.exists() {
+            if crate::infra::sys::write_atomic_0600(&zmesh_path, &rendered).is_err() {
+                return false;
+            }
+        } else {
+            chmod_0600_quiet(&zmesh_path);
+        }
+
+        let legacy_path = resolve_in_sysroot(sysroot, "/etc/config/zte_mesh");
+        if legacy_path.exists() {
+            if let Ok(mut tmpkg) = UciPackage::load(root, "zte_mesh") {
+                tmpkg.ensure_named_section("zte_mesh", "global");
+                if tmpkg.get("global", "user_disabled") != Some("0") {
+                    tmpkg.set("global", "user_disabled", "0");
+                    let _ = write_file_atomic(&legacy_path, &tmpkg.render());
+                }
+            }
+        }
+        did_change
+    };
+
+    if live {
+        let Ok(_skip_guard) = SkipLocalSyncGuard::acquire() else {
+            return false;
+        };
+        let _ = crate::live_hw::run_cmd_capture_timeout("/etc/init.d/zmeshd", &["enable"], 5000);
+        let sock_alive = Path::new(ZMESH_SOCK_PATH).exists();
+        let cmd = if !sock_alive {
+            "start"
+        } else if changed {
+            "reload"
+        } else {
+            "refresh_fttr"
+        };
+        let ok = crate::live_hw::run_cmd_capture_timeout("/etc/init.d/zmeshd", &[cmd], 8000)
+            .map(|(rc, _, _)| rc == 0)
+            .unwrap_or(false);
+        if !ok {
+            return false;
+        }
+    }
+    true
 }
 
 #[cfg(test)]

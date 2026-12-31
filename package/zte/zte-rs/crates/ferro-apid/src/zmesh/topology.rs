@@ -1722,7 +1722,7 @@ fn normalize_and_partition_nodes_with_ctx(
         } else {
             raw_role
         };
-        let backhaul_type = extract_json_string(obj, "backhaul_type")
+        let mut backhaul_type = extract_json_string(obj, "backhaul_type")
             .or_else(|| extract_json_string(obj, "backhaul"))
             .unwrap_or_else(|| "ethernet".to_string());
         let mut parent_mac = extract_json_string(obj, "parent_mac").unwrap_or_default();
@@ -1770,6 +1770,20 @@ fn normalize_and_partition_nodes_with_ctx(
         } else {
             None
         };
+
+        // zmeshd classifies bridge ports like fttr0 as generic "ethernet"; promote
+        // optical FTTR sub-ONTs to "fttr" unless explicitly cascaded over wireless.
+        let is_wireless_bh = {
+            let lo = backhaul_type.trim().to_ascii_lowercase();
+            lo.contains("wireless") || lo.contains("wifi") || lo.contains("4addr") || lo.contains("wds")
+        };
+        if !is_local_node
+            && !is_wireless_bh
+            && (matched_fttr_onu.is_some()
+                || backhaul_port.trim().to_ascii_lowercase().starts_with("fttr"))
+        {
+            backhaul_type = "fttr".to_string();
+        }
 
         if let Some(onu) = matched_fttr_onu {
             if fw_ver.trim().is_empty() {

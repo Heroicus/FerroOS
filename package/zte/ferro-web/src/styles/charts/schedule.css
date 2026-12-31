@@ -1,0 +1,156 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
+/* FerroOS 6.5.0 — Charts: 7x24 Schedule Heatmap (Sticky Weekday Col + Mobile 7-Row Zero-Scroll Strip) */
+
+.sched-matrix-box {
+  width: 100%;
+  max-width: 100%;
+  overflow-x: auto;
+  overscroll-behavior-x: contain;
+  -webkit-overflow-scrolling: touch;
+  padding: 10px 12px;
+  border-radius: var(--r-md);
+  background: var(--el-1-well);
+  border: 1px solid var(--el-1-border);
+}
+.sched-matrix-table {
+  width: 100%;
+  min-width: 580px;
+  border-collapse: separate;
+  border-spacing: 3px;
+  table-layout: fixed;
+}
+.sched-matrix-table th {
+  font-size: var(--t-micro);
+  font-weight: var(--fw-semi);
+  color: var(--ink-3);
+  text-align: center;
+  padding: 3px 0;
+  font-family: var(--font-mono);
+  white-space: nowrap;
+}
+.sched-matrix-table th:first-child,
+.sched-matrix-table td:first-child {
+  position: sticky;
+  left: 0;
+  z-index: 2;
+  width: 48px;
+  text-align: left;
+  padding-right: 6px;
+  background: var(--el-1-well);
+  font-size: var(--t-micro);
+  font-weight: var(--fw-semi);
+  color: var(--ink-2);
+  white-space: nowrap;
+  box-shadow: 1px 0 0 var(--el-1-hairline);
+}
+.sched-cell {
+  height: 22px;
+  border-radius: 5px;
+  background: var(--el-1-card);
+  border: 1px solid var(--el-1-hairline);
+  transition: background-color 0.14s ease, border-color 0.14s ease;
+}
+.sched-cell.is-active {
+  background: linear-gradient(135deg, rgba(0, 113, 227, 0.86), rgba(14, 165, 233, 0.84));
+  border-color: var(--accent-line);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.24);
+}
+.sched-cell.is-active.is-warn,
+.sched-cell.is-active.is-block {
+  background: linear-gradient(135deg, rgba(245, 158, 11, 0.88), rgba(217, 119, 6, 0.84));
+  border-color: var(--warn-line);
+}
+:root[data-theme="dark"] .sched-cell {
+  background: rgba(255, 255, 255, 0.04);
+  border-color: rgba(148, 179, 226, 0.12);
+}
+:root[data-theme="dark"] .sched-cell.is-active {
+  background: linear-gradient(135deg, rgba(96, 165, 250, 0.88), rgba(56, 189, 248, 0.86));
+  border-color: var(--accent-line);
+}
+:root[data-theme="dark"] .sched-cell.is-active.is-warn,
+:root[data-theme="dark"] .sched-cell.is-active.is-block {
+  background: linear-gradient(135deg, rgba(251, 191, 36, 0.88), rgba(245, 158, 11, 0.86));
+  border-color: var(--warn-line);
+}
+
+/* Dedicated Mobile Zero-Scroll 7-Row Schedule Strip Primitives */
+.sched-strip-7 {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  width: 100%;
+  min-width: 0;
+}
+.sched-strip-axis {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding-left: 40px;
+  font-family: var(--font-mono);
+  font-size: var(--t-micro);
+  color: var(--ink-3);
+}
+.sched-strip-row {
+  display: grid;
+  grid-template-columns: 34px minmax(0, 1fr);
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+.sched-strip-day {
+  font-size: var(--t-micro);
+  font-weight: var(--fw-semi);
+  color: var(--ink-2);
+  white-space: nowrap;
+}
+.sched-strip-track {
+  display: grid;
+  grid-template-columns: repeat(24, minmax(0, 1fr));
+  gap: 1.5px;
+  height: 18px;
+  padding: 2px;
+  border-radius: var(--r-xs);
+  background: var(--el-1-card);
+  border: 1px solid var(--el-1-border);
+  overflow: hidden;
+}
+.sched-strip-cell {
+  border-radius: 2px;
+  background: transparent;
+}
+.sched-strip-cell.is-active { background: var(--accent); }
+.sched-strip-cell.is-active.is-warn,
+.sched-strip-cell.is-active.is-block { background: var(--warn); }
+
+/* Mobile Automatic Zero-Scroll 7-Row Collapse for Legacy 7x24 Matrix Tables */
+@media (max-width: 768px) {
+  .sched-matrix-box {
+    overflow-x: visible;
+    padding: 8px 9px;
+  }
+  .sched-matrix-table {
+    min-width: 0;
+    width: 100%;
+    border-spacing: 1px 4px;
+  }
+  .sched-matrix-table thead th:not(:first-child) {
+    font-size: var(--t-micro);
+    padding: 0;
+    overflow: visible;
+  }
+  .sched-matrix-table thead th:not(:first-child):not(:nth-child(2)):not(:nth-child(8)):not(:nth-child(14)):not(:nth-child(20)):not(:nth-child(25)) {
+    color: transparent;
+  }
+  .sched-matrix-table th:first-child,
+  .sched-matrix-table td:first-child {
+    position: static;
+    width: 34px;
+    padding-right: 4px;
+    box-shadow: none;
+  }
+  .sched-cell {
+    height: 18px;
+    border-radius: 2px;
+  }
+}

@@ -2518,3 +2518,72 @@ paths:
         - {name: task_id, in: path, required: true, schema: {type: string}}
         - $ref: "#/components/parameters/CsrfToken"
       responses: {"200": {description: "Cancellation requested"}}
+  /api/v2/gate/overview:
+    get:
+      summary: "FerroGate global summary, TLS/nft capabilities, listener/site/ACME/STUN/IPS counts"
+      responses: {"200": {description: "OK"}}
+  /api/v2/gate/topology:
+    get:
+      summary: "Unified live hardware dataplane and Web gateway topology nodes, edges, and metrics"
+      responses: {"200": {description: "OK"}}
+  /api/v2/gate/proxy:
+    get:
+      summary: "Get FerroGate reverse proxy listeners, sites, WAF filters, and runtime metrics"
+      responses: {"200": {description: "OK"}}
+    post:
+      summary: "Save FerroGate global, listener, site, and WAF settings atomically"
+      parameters:
+        - $ref: "#/components/parameters/CsrfToken"
+        - $ref: "#/components/parameters/ViewMode"
+      responses: {"200": {description: "OK"}}
+  /api/v2/gate/acme:
+    get:
+      summary: "Get FerroGate ACME DNS-01 certificate profiles and reusable DDNS credentials"
+      responses: {"200": {description: "OK"}}
+    post:
+      summary: "Save FerroGate ACME certificate profiles atomically"
+      parameters:
+        - $ref: "#/components/parameters/CsrfToken"
+        - $ref: "#/components/parameters/ViewMode"
+      responses: {"200": {description: "OK"}}
+  /api/v2/gate/acme/issue:
+    post:
+      summary: "Trigger one-shot ACME DNS-01 certificate issuance, renewal, or DNS credential test"
+      parameters:
+        - $ref: "#/components/parameters/CsrfToken"
+        - $ref: "#/components/parameters/ViewMode"
+      responses: {"200": {description: "OK"}}
+  /api/v2/gate/stun:
+    get:
+      summary: "Get FerroGate STUN NAT1 hole-punch rules and live mapped endpoints"
+      responses: {"200": {description: "OK"}}
+    post:
+      summary: "Save FerroGate STUN NAT1 rules atomically"
+      parameters:
+        - $ref: "#/components/parameters/CsrfToken"
+        - $ref: "#/components/parameters/ViewMode"
+      responses: {"200": {description: "OK"}}
+  /api/v2/gate/stun/probe:
+    post:
+      summary: "Run one-shot RFC 5389 STUN Binding probe and optional fw4/DNS sync"
+      parameters:
+        - $ref: "#/components/parameters/CsrfToken"
+        - $ref: "#/components/parameters/ViewMode"
+      responses: {"200": {description: "OK"}}
+  /api/v2/gate/sec:
+    get:
+      summary: "Get native nftables IPS and multi-stage Port Knocking config plus live banned/knocked sets"
+      responses: {"200": {description: "OK"}}
+    post:
+      summary: "Save and pre-validate native nftables IPS and Port Knocking rules"
+      parameters:
+        - $ref: "#/components/parameters/CsrfToken"
+        - $ref: "#/components/parameters/ViewMode"
+      responses: {"200": {description: "OK"}}
+  /api/v2/gate/sec/ban:
+    post:
+      summary: "Manually ban or unban an IP address in native nftables IPS dynamic set"
+      parameters:
+        - $ref: "#/components/parameters/CsrfToken"
+        - $ref: "#/components/parameters/ViewMode"
+      responses: {"200": {description: "OK"}}

@@ -1,13 +1,14 @@
 // SPDX-License-Identifier: GPL-2.0-only
-// WireGuard VPN Interfaces/Peers & Site-to-Site IPsec VPN View
+// FerroOS 6.5.0 VPN Workbench: 4+8 WireGuard Interfaces <-> Peers & Site-to-Site IPsec
 
 import {
   h, copyText, clearEl, renderButton as mkBtn, renderModalActions as mkFoot,
-  fmtBytes, fmtDuration, renderBadge, renderCard, renderDataTable, renderSubHead,
+  fmtBytes, fmtDuration, renderBadge, renderCard, renderDataTable,
 } from '../../lib/ui-kit.js';
+import { parseSec } from '../../lib/sec-parser.js';
 import {
   LONG_OPTS, SEC_API, isReplay, errMsg, muted, statusDot,
-  stk, fgrid, rowBox, warn, intRange, sBtn, headB, mIn, nIn,
+  stk, fgrid, rowBox, spread, warn, intRange, sBtn, headB, symTabs, mIn, nIn,
   validCidrList, mkField, mkHead, mkInput, mkSelect, mkSwitch,
   mkSecret, createInlineRiskGate, renderLoadError, createRevMount,
   installBanner, postAct, editDel, mkBusy, clean, sleep, passTrack,
@@ -16,18 +17,6 @@ import {
 
 const WG_KEY_RE = /^[A-Za-z0-9+/]{42,43}=$/;
 const shortKey = (k) => { const s = String(k || ''); return !s ? '--' : s.length <= 16 ? s : `${s.slice(0, 10)}…${s.slice(-6)}`; };
-
-function parseSec(raw) {
-  let kat = ''; let aesGcm = false;
-  for (const rl of String(raw || '').split(/\r?\n/)) {
-    const i = rl.indexOf(':');
-    if (i < 0) continue;
-    const k = rl.slice(0, i).trim(); const v = rl.slice(i + 1).trim().toUpperCase();
-    if (k === 'kat_selftest') kat = v.split(/\s+/)[0] || '';
-    else if (k === 'aes_gcm_hw') aesGcm = v.startsWith('ENABLED');
-  }
-  return { kat, aesGcm };
-}
 
 function fmtHs(ts) {
   const n = Number(ts || 0);
@@ -89,11 +78,12 @@ function openWgIfaceModal(ctx, ex, list, reload, track = passTrack) {
   ), mkFoot(ctx, saveB));
 }
 
-function openWgPeerModal(ctx, ex, ifaces, reload, track = passTrack) {
+function openWgPeerModal(ctx, ex, ifaces, reload, track = passTrack, defaultIface = '') {
   const edit = Boolean(ex);
   const names = Array.from(new Set([...(ifaces || []).map((i) => i.name).filter(Boolean), ex?.interface].filter(Boolean)));
   if (!names.length) return warn(ctx, '请先创建 WireGuard 接口');
-  const ifSel = mkSelect(names.map((n) => ({ value: n, label: n })), ex?.interface || names[0], { disabled: edit });
+  const initIf = ex?.interface || (names.includes(defaultIface) ? defaultIface : names[0]);
+  const ifSel = mkSelect(names.map((n) => ({ value: n, label: n })), initIf, { disabled: edit });
   const descIn = mkInput({ class: 'input', placeholder: '对端节点备注', value: ex?.description || '' });
   const pubIn = mIn(ex?.public_key || '', '44 位 Base64 公钥', false);
   const aipsIn = mIn(Array.isArray(ex?.allowed_ips) ? ex.allowed_ips.join(', ') : (ex?.allowed_ips || ''), '如 10.8.0.2/32', false);
@@ -139,53 +129,112 @@ function openWgPeerModal(ctx, ex, ifaces, reload, track = passTrack) {
   ), mkFoot(ctx, saveB));
 }
 
-function renderWgSection(ctx, wg, reload, track = passTrack) {
+function renderWgWorkbench(ctx, wg, reload, track = passTrack) {
+  const vs = ctx?.viewState || {};
   const rp = isReplay(ctx);
   const inst = wg.installed !== false;
   const ifaces = wg.interfaces || [];
   const peers = wg.peers || [];
-  const banner = !inst ? installBanner(ctx, '未检测到 WireGuard 组件', '请先安装 wireguard-tools 后即可创建异地组网隧道。', 'wireguard-tools', '一键安装 WireGuard', reload, rp, 'btn-sm btn-primary', track) : null;
+  const banner = !inst
+    ? installBanner(ctx, '未检测到 WireGuard 组网组件', '请先安装 WireGuard 组网组件后即可创建异地组网隧道。', 'wireguard-tools', '一键安装 WireGuard', reload, rp, 'btn-sm btn-primary', track, 'WireGuard 组网组件')
+    : null;
 
-  const ifTable = renderDataTable([
-    { label: '接口', render: (r) => h('div', { class: 'nowrap' }, h('strong', { class: 'mono' }, r.name || '—'), (+r.rx_bytes || 0) + (+r.tx_bytes || 0) > 0 ? muted(`↓${fmtBytes(r.rx_bytes || 0)} ↑${fmtBytes(r.tx_bytes || 0)}`, true) : null) },
-    { label: '端口', mono: true, render: (r) => h('span', { class: 'mono nowrap' }, String(r.listen_port || '—')) },
-    { label: '隧道地址', mono: true, render: (r) => h('span', { class: 'mono nowrap' }, Array.isArray(r.addresses) ? (r.addresses.join(', ') || '--') : (r.addresses || r.ipaddr || '--')) },
-    { label: '公钥', render: (r) => rowBox(6, r.public_key ? mkBtn(shortKey(r.public_key), 'btn-sm btn-ghost mono nowrap', () => copyText(ctx, r.public_key, '已复制公钥')) : muted('拉起后生成'), !r.has_private_key ? renderBadge('warn', '缺少私钥') : null) },
-    { label: '状态', render: (r) => h('span', { class: 'nowrap' }, renderBadge(!r.disabled ? 'ok' : 'muted', !r.disabled ? '已启用' : '停用', false)) },
-    { label: '操作', align: 'right', render: (r) => editDel(() => openWgIfaceModal(ctx, r, ifaces, reload, track), trackedCfmBtn(track, ctx, '删除', '删除接口', `确定删除「${r.name}」吗？`, `${SEC_API}wireguard`, { action: 'delete_interface', name: r.name }, `已删除 ${r.name}`, reload, rp), rp || !inst) },
-  ], ifaces, '暂无 WireGuard 接口');
+  let selectedIf = vs.wgSelectedIf && (vs.wgSelectedIf === 'all' || ifaces.some((i) => i.name === vs.wgSelectedIf))
+    ? vs.wgSelectedIf
+    : (ifaces[0]?.name || 'all');
+  vs.wgSelectedIf = selectedIf;
 
-  const peerTable = tableFinder(ctx.viewState || {}, 'wgPeerFilter', '查找对端、网段或接口', [
-    { label: '对端节点 / 接口', render: (r) => h('div', null, h('strong', null, r.description || '未命名节点'), muted(r.interface || '—', true)) },
-    { label: '对端公钥', render: (r) => r.public_key ? mkBtn(shortKey(r.public_key), 'btn-sm btn-ghost mono', () => copyText(ctx, r.public_key, '已复制公钥')) : muted('--') },
-    { label: '允许网段', mono: true, render: (r) => Array.isArray(r.allowed_ips) ? (r.allowed_ips.join(', ') || '--') : (r.allowed_ips || '--') },
-    { label: '远端端点', mono: true, render: (r) => r.endpoint_host ? `${r.endpoint_host}${r.endpoint_port ? `:${r.endpoint_port}` : ''}` : '--' },
-    { label: '最近握手 / 流量', render: (r) => { const hs = fmtHs(r.latest_handshake); return h('div', { class: 'stack', style: { gap: '3px' } }, renderBadge(hs.fresh ? 'ok' : 'muted', hs.text, true), (r.rx_bytes != null || r.tx_bytes != null) ? muted(`↓${fmtBytes(r.rx_bytes || 0)} ↑${fmtBytes(r.tx_bytes || 0)}`, true) : null); } },
-    { label: '操作', align: 'right', render: (r) => editDel(() => openWgPeerModal(ctx, r, ifaces, reload, track), trackedCfmBtn(track, ctx, '删除', '删除对端', `确定删除「${r.description || shortKey(r.public_key)}」吗？`, `${SEC_API}wireguard`, { action: 'delete_peer', id: r.id || '', interface: r.interface || '', public_key: r.public_key || '' }, '已删除对端', reload, rp), rp || !inst) },
-  ], peers, ifaces.length ? '暂无对端节点' : '请先创建本地接口');
+  const benchHost = h('div');
+  const paint = () => {
+    clearEl(benchHost);
+    const activeIface = selectedIf !== 'all' ? ifaces.find((i) => i.name === selectedIf) : null;
+    const shownPeers = activeIface ? peers.filter((p) => p.interface === activeIface.name) : peers;
 
-  return renderCard(
-    mkHead(headB('WireGuard 异地组网', ifaces.length ? 'info' : 'muted', `${ifaces.length} 接口 · ${peers.length} 对端`), sBtn('+ 新建接口', 'btn-sm btn-primary', () => openWgIfaceModal(ctx, null, ifaces, reload, track), rp || !inst)),
-    stk(
-      banner,
-      h('div', { class: 'stack', style: { gap: '8px' } }, renderSubHead('本地隧道接口'), ifTable),
-      h('div', { class: 'stack', style: { gap: '8px' } }, renderSubHead('对端节点列表', sBtn('+ 添加对端', 'btn-sm', () => openWgPeerModal(ctx, null, ifaces, reload, track), rp || !inst || !ifaces.length)), peerTable)
-    )
-  );
+    // Desktop left 4-col interface list
+    const listItems = [
+      h('button', {
+        type: 'button',
+        class: `sec-wg-item${selectedIf === 'all' ? ' is-active' : ''}`,
+        onClick: () => { selectedIf = vs.wgSelectedIf = 'all'; paint(); },
+      }, spread(h('strong', null, '全部接口对端'), renderBadge('muted', `${peers.length} 对端`))),
+      ...ifaces.map((r) => {
+        const cnt = peers.filter((p) => p.interface === r.name).length;
+        const addr = Array.isArray(r.addresses) ? (r.addresses.join(', ') || '--') : (r.addresses || r.ipaddr || '--');
+        return h('button', {
+          type: 'button',
+          class: `sec-wg-item${selectedIf === r.name ? ' is-active' : ''}`,
+          onClick: () => { selectedIf = vs.wgSelectedIf = r.name; paint(); },
+        },
+        spread(rowBox(6, statusDot(!r.disabled ? 'ok' : 'muted'), h('strong', { class: 'mono' }, r.name)), renderBadge(!r.disabled ? 'ok' : 'muted', `${cnt} 对端`)),
+        muted(`:${r.listen_port || '—'} · ${addr}`, true));
+      }),
+    ];
+
+    // Mobile dropdown selector
+    const mobileSel = mkSelect([
+      { value: 'all', label: `全部接口 (${peers.length} 对端)` },
+      ...ifaces.map((r) => ({ value: r.name, label: `${r.name} (:${r.listen_port || '—'} · ${peers.filter((p) => p.interface === r.name).length} 对端)` })),
+    ], selectedIf, { 'aria-label': '选择 WireGuard 接口' });
+    mobileSel.addEventListener('change', () => { selectedIf = vs.wgSelectedIf = mobileSel.value; paint(); });
+
+    const leftCard = renderCard(
+      mkHead(headB('本地隧道接口', ifaces.length ? 'info' : 'muted', `${ifaces.length} 个`), sBtn('+ 新建接口', 'btn-sm btn-primary', () => openWgIfaceModal(ctx, null, ifaces, reload, track), rp || !inst)),
+      ifaces.length
+        ? stk(h('div', { class: 'sec-wg-mobile-sel' }, mobileSel), h('div', { class: 'sec-wg-list' }, ...listItems))
+        : h('div', { class: 'empty-box' }, '暂无 WireGuard 接口，点击「+ 新建接口」创建本地隧道')
+    );
+
+    const ifaceDetail = activeIface ? h('div', { class: 'sec-panel stack', style: { gap: '8px' } },
+      spread(
+        rowBox(8, statusDot(!activeIface.disabled ? 'ok' : 'muted'), h('strong', { class: 'mono sub-head' }, activeIface.name), renderBadge(!activeIface.disabled ? 'ok' : 'muted', !activeIface.disabled ? '已启用' : '停用'), !activeIface.has_private_key ? renderBadge('warn', '缺少私钥') : null),
+        editDel(
+          () => openWgIfaceModal(ctx, activeIface, ifaces, reload, track),
+          trackedCfmBtn(track, ctx, '删除', '删除接口', `确定删除「${activeIface.name}」吗？`, `${SEC_API}wireguard`, { action: 'delete_interface', name: activeIface.name }, `已删除 ${activeIface.name}`, reload, rp),
+          rp || !inst
+        )
+      ),
+      h('div', { class: 'sec-chips' },
+        h('span', { class: 'sec-chip' }, `监听 :${activeIface.listen_port || '—'}`),
+        h('span', { class: 'sec-chip' }, Array.isArray(activeIface.addresses) ? (activeIface.addresses.join(', ') || '--') : (activeIface.addresses || activeIface.ipaddr || '--')),
+        activeIface.public_key ? mkBtn(`公钥 ${shortKey(activeIface.public_key)}`, 'btn-sm btn-ghost mono', () => copyText(ctx, activeIface.public_key, '已复制公钥')) : muted('拉起后生成公钥'),
+        (+activeIface.rx_bytes || 0) + (+activeIface.tx_bytes || 0) > 0 ? h('span', { class: 'sec-chip is-ok' }, `↓${fmtBytes(activeIface.rx_bytes || 0)} ↑${fmtBytes(activeIface.tx_bytes || 0)}`) : null
+      )
+    ) : null;
+
+    const peerTable = tableFinder(vs, 'wgPeerFilter', '查找对端、网段或接口', [
+      { label: '对端节点 / 接口', render: (r) => h('div', null, h('strong', null, r.description || '未命名节点'), muted(r.interface || '—', true)) },
+      { label: '对端公钥', render: (r) => r.public_key ? mkBtn(shortKey(r.public_key), 'btn-sm btn-ghost mono', () => copyText(ctx, r.public_key, '已复制公钥')) : muted('--') },
+      { label: '允许网段', mono: true, render: (r) => Array.isArray(r.allowed_ips) ? (r.allowed_ips.join(', ') || '--') : (r.allowed_ips || '--') },
+      { label: '远端端点', mono: true, render: (r) => r.endpoint_host ? `${r.endpoint_host}${r.endpoint_port ? `:${r.endpoint_port}` : ''}` : '--' },
+      { label: '最近握手 / 流量', render: (r) => { const hs = fmtHs(r.latest_handshake); return h('div', { class: 'stack', style: { gap: '3px' } }, renderBadge(hs.fresh ? 'ok' : 'muted', hs.text, true), (r.rx_bytes != null || r.tx_bytes != null) ? muted(`↓${fmtBytes(r.rx_bytes || 0)} ↑${fmtBytes(r.tx_bytes || 0)}`, true) : null); } },
+      { label: '操作', align: 'right', render: (r) => editDel(() => openWgPeerModal(ctx, r, ifaces, reload, track), trackedCfmBtn(track, ctx, '删除', '删除对端', `确定删除「${r.description || shortKey(r.public_key)}」吗？`, `${SEC_API}wireguard`, { action: 'delete_peer', id: r.id || '', interface: r.interface || '', public_key: r.public_key || '' }, '已删除对端', reload, rp), rp || !inst) },
+    ], shownPeers, ifaces.length ? '当前接口暂无对端节点' : '请先创建本地接口');
+
+    const rightCard = renderCard(
+      mkHead(headB(activeIface ? `对端节点 · ${activeIface.name}` : '全部 WireGuard 对端节点', shownPeers.length ? 'info' : 'muted', `${shownPeers.length} 个`), sBtn('+ 添加对端', 'btn-sm btn-primary', () => openWgPeerModal(ctx, null, ifaces, reload, track, activeIface?.name || ''), rp || !inst || !ifaces.length)),
+      stk(ifaceDetail, peerTable)
+    );
+
+    benchHost.appendChild(stk(banner, h('div', { class: 'studio-split-48' }, leftCard, rightCard)));
+  };
+  paint();
+  return benchHost;
 }
 
 export async function renderVpnView(ctx) {
+  const vs = ctx?.viewState || {};
+  let vpnTab = ['wg', 'ipsec'].includes(vs.vpnTab) ? vs.vpnTab : 'wg';
   const { busy, track } = mkBusy();
   const { host, refresh } = createRevMount(async (reload) => {
     const [wgRes, vpnRes] = await Promise.allSettled([ctx.api.get(`${SEC_API}wireguard`), ctx.api.get(`${SEC_API}vpn`)]);
     if (wgRes.status === 'rejected' && vpnRes.status === 'rejected') return renderLoadError('VPN 组网加载失败', wgRes.reason, reload);
 
-    const parts = [];
+    let cryptoBar = null;
     if (vpnRes.status === 'fulfilled') {
       const vpn = vpnRes.value || {};
       const sec = parseSec(vpn.sec_stats_raw);
       const tone = sec.kat === 'FAILED' ? 'danger' : vpn.sec_debugfs_present ? 'ok' : 'muted';
-      parts.push(h('div', { class: 'spread sec-panel' },
+      cryptoBar = h('div', { class: 'spread sec-panel' },
         rowBox(8,
           statusDot(tone),
           h('strong', { class: 'sub-head' }, '硬件安全加解密引擎'),
@@ -193,21 +242,42 @@ export async function renderVpnView(ctx) {
           sec.kat && sec.kat !== 'FAILED' ? renderBadge('ok', '算法自检通过') : null
         ),
         mkBtn('硬件引擎详情 →', 'btn-sm btn-ghost', () => ctx.store.navigate?.('lab/hwdiag'))
-      ));
+      );
     }
-    parts.push(wgRes.status === 'fulfilled' ? renderWgSection(ctx, wgRes.value || {}, reload, track) : renderLoadError('WireGuard 加载失败', wgRes.reason, reload));
 
+    const wgPane = wgRes.status === 'fulfilled'
+      ? renderWgWorkbench(ctx, wgRes.value || {}, reload, track)
+      : renderLoadError('WireGuard 加载失败', wgRes.reason, reload);
+
+    let ipsecPane;
     if (vpnRes.status === 'fulfilled') {
       const vpn = vpnRes.value || {};
-      const tunnels = (vpn.tunnels || []).map((t) => ({ name: t.name || '--', endpoint: t.gateway || '--', cipher: t.cipher || '—', path: vpn.sec_debugfs_present ? '硬件加密 + XFRM' : '内核 XFRM', enabled: t.enabled !== false }));
-      parts.push(renderCard(
-        mkHead(headB('站点到站点 IPsec 隧道', tunnels.length ? 'info' : 'muted', `${tunnels.length} 条`)),
+      const tunnels = (vpn.tunnels || []).map((t) => ({ name: t.name || '--', endpoint: t.gateway || '--', cipher: t.cipher || '—', path: vpn.sec_debugfs_present ? '硬件加密转发' : '内核加密转发', enabled: t.enabled !== false }));
+      ipsecPane = renderCard(
+        mkHead(headB('站点到站点 IPsec 隧道（只读状态）', tunnels.length ? 'info' : 'muted', `${tunnels.length} 条`)),
         tunnels.length
           ? renderDataTable([{ key: 'name', label: '隧道名称' }, { key: 'endpoint', label: '对端网关', mono: true }, { key: 'cipher', label: '加密套件', mono: true }, { key: 'path', label: '转发路径', mono: true }, { label: '状态', align: 'right', render: (r) => renderBadge(r.enabled ? 'ok' : 'muted', r.enabled ? '已启用' : '已停用', r.enabled) }], tunnels)
-          : h('div', { class: 'spread sec-panel' }, muted('暂无传统站点间 IPsec 隧道；如需分流专线或订阅代理，请前往「全局代理」。'), mkBtn('前往全局代理 →', 'btn-sm btn-ghost', () => ctx.store.navigate?.('security/proxy')))
-      ));
-    } else parts.push(renderLoadError('IPsec 加载失败', vpnRes.reason, reload));
-    return securityDesk(...parts);
+          : h('div', { class: 'spread sec-panel' }, muted('暂无传统站点间 IPsec 隧道；如需分流专线或订阅代理，请前往「代理服务」。'), mkBtn('前往代理服务 →', 'btn-sm btn-ghost', () => ctx.store.navigate?.('security/proxy')))
+      );
+    } else {
+      ipsecPane = renderLoadError('IPsec 加载失败', vpnRes.reason, reload);
+    }
+
+    const tabHost = h('div');
+    const bodyHost = stk();
+    const paintVpn = () => {
+      clearEl(tabHost);
+      tabHost.appendChild(symTabs([
+        { id: 'wg', label: 'WireGuard 组网' },
+        { id: 'ipsec', label: '站点间 IPsec' },
+      ], vpnTab, (id) => {
+        if (vpnTab !== id) { vpnTab = vs.vpnTab = id; paintVpn(); }
+      }));
+      clearEl(bodyHost);
+      bodyHost.appendChild(vpnTab === 'ipsec' ? ipsecPane : wgPane);
+    };
+    paintVpn();
+    return securityDesk(cryptoBar, tabHost, bodyHost);
   });
   host._sseBusy = busy;
   await refresh();

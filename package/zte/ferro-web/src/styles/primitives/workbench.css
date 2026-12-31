@@ -1,0 +1,255 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
+/* FerroOS 6.5.0 — Primitives: Keyframes, Forge Wizard, Speed KPIs & Native Workbench Strips */
+
+/* Motion Keyframes */
+@keyframes forgeRise { from { opacity: 0; transform: translateY(6px); } }
+@keyframes forgeModalIn { from { opacity: 0; transform: translateY(6px) scale(0.98); } }
+@keyframes forgeShake { 0%, 100% { transform: translateX(0); } 20%, 60% { transform: translateX(-5px); } 40%, 80% { transform: translateX(5px); } }
+@keyframes forgeSpin { to { transform: rotate(360deg); } }
+@keyframes forgeFold { from { opacity: 0; transform: translateY(-4px); } }
+@keyframes scoreSweep { from { stroke-dashoffset: 100; } }
+@keyframes drawerIn { from { transform: translateX(100%); } }
+@keyframes drawRing { from { stroke-dashoffset: 44; } }
+@keyframes popTick { from { opacity: 0; transform: scale(0.4); } }
+@keyframes wbSheetUp { from { transform: translateY(100%); } }
+
+/* Forge Wizard & Validated Password Inputs */
+.forge-card.is-shake { animation: forgeShake 0.34s ease; }
+.forge-input-shell .nav-ic { width: 16px; height: 16px; color: var(--ink-3); }
+.forge-input-shell:focus-within .nav-ic { color: var(--accent); }
+.forge-input-shell input {
+  flex: 1;
+  min-width: 0;
+  height: 100%;
+  border: 0;
+  background: transparent;
+  outline: none;
+  font-size: var(--t-body);
+  color: var(--ink-1);
+}
+.forge-eye-btn {
+  width: 30px;
+  height: 30px;
+  border: 0;
+  border-radius: var(--r-xs);
+  background: transparent;
+  color: var(--ink-3);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+}
+.forge-eye-btn:hover { background: var(--btn-subtle-bg); color: var(--ink-1); }
+.forge-check { width: 18px; height: 18px; flex: none; }
+.forge-check > * { transform-origin: 10px 10px; }
+.fc-ring { fill: none; stroke: var(--ok); stroke-width: 1.8; stroke-dasharray: 44; transform: rotate(-90deg); }
+.fc-fill { fill: var(--ok); }
+.fc-tick { fill: none; stroke: #FFFFFF; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+.forge-check:not(.is-valid) > :is(.fc-ring, .fc-fill, .fc-tick) { opacity: 0; }
+.is-valid .fc-ring { animation: drawRing 0.28s var(--spring); }
+.is-valid .fc-fill { animation: popTick 0.18s var(--spring) 0.08s backwards; }
+.is-valid .fc-tick { animation: popTick 0.22s var(--spring) 0.14s backwards; }
+.forge-spin {
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  border: 2px solid rgba(255, 255, 255, 0.36);
+  border-top-color: currentColor;
+  animation: forgeSpin 0.7s linear infinite;
+}
+.forge-progress { height: 4px; flex: none; border-radius: var(--r-pill); background: var(--bar-track); overflow: hidden; }
+.forge-bar { height: 100%; border-radius: var(--r-pill); background: var(--accent); transition: width 0.3s var(--spring); }
+.forge-step-btn,
+.forge-opt {
+  display: flex;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: var(--r-md);
+  border: 1px solid var(--el-1-border);
+  background: var(--el-1-row);
+  text-align: left;
+  min-width: 0;
+  transition: border-color 0.14s ease, background-color 0.14s ease;
+}
+.forge-step-btn { align-items: center; }
+.forge-opt { flex-direction: column; gap: 4px; padding: 11px 13px; }
+.forge-step-btn.is-on,
+.forge-opt.is-on { border-color: var(--accent); background: var(--accent-soft); }
+.forge-opt.is-on strong,
+.forge-step-btn.is-on strong { color: var(--accent); }
+.forge-fold {
+  padding: 12px;
+  border-radius: var(--r-md);
+  background: var(--el-1-row);
+  border: 1px solid var(--el-1-border);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+}
+.forge-audit { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 250px), 1fr)); gap: 8px; }
+.forge-chk-card {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 11px 13px;
+  border-radius: var(--r-md);
+  background: var(--el-1-row);
+  border: 1px solid var(--el-1-border);
+  min-width: 0;
+}
+.forge-chk-card.is-warn { background: var(--warn-soft); border-color: var(--warn-line); }
+.forge-chk-card.is-crit { background: var(--danger-soft); border-color: var(--danger-line); }
+@media (min-width: 1050px) {
+  .system-bench .forge-card .forge-audit { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
+}
+
+/* Speed KPI Readout & Mini Spark Chart Box */
+.speed-kpi .sk-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: var(--t-micro);
+  color: var(--ink-2);
+  font-weight: var(--fw-med);
+  white-space: nowrap;
+  min-width: 0;
+}
+.sk-arrow {
+  width: 20px;
+  height: 20px;
+  flex: none;
+  border-radius: var(--r-xs);
+  display: grid;
+  place-items: center;
+  font-size: var(--t-micro);
+  font-weight: var(--fw-semi);
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+.speed-kpi.is-up .sk-arrow { background: var(--ok-soft); color: var(--ok-text); }
+.speed-kpi.is-ping .sk-arrow { background: var(--track-bg); color: var(--ink-2); }
+.sk-num {
+  font-size: var(--t-hero);
+  font-weight: 700;
+  letter-spacing: -0.03em;
+  color: var(--ink-1);
+  line-height: 1.08;
+  margin-top: 3px;
+  font-variant-numeric: tabular-nums;
+}
+.sk-unit { font-size: var(--t-micro); font-weight: var(--fw-med); color: var(--ink-3); margin-left: 4px; }
+.chart-box {
+  position: relative;
+  height: 128px;
+  width: 100%;
+  cursor: crosshair;
+  border-radius: var(--r-md);
+  background: var(--el-1-well);
+  border: 1px solid var(--el-1-border);
+  padding: 6px 8px;
+}
+.chart-box svg { width: 100%; height: 100%; }
+.chart-tip {
+  position: absolute;
+  top: 7px;
+  right: 9px;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  background: var(--el-2-glass);
+  border: 1px solid var(--el-1-border);
+  box-shadow: var(--shadow-popover);
+  backdrop-filter: var(--el-2-blur);
+  -webkit-backdrop-filter: var(--el-2-blur);
+  color: var(--ink-1);
+  font-size: var(--t-micro);
+  line-height: 1.4;
+  padding: 4.5px 10px;
+  border-radius: var(--r-sm);
+  pointer-events: none;
+}
+
+/* Native FerroOS Workbench Telemetry Strips & Circuit Sessions (Zero Bootstrap) */
+.bench-strip,
+.bench-circuits {
+  color: var(--ink-1);
+  background: var(--el-1-card);
+  min-width: 0;
+  border-radius: var(--r-md);
+  border: 1px solid var(--el-1-border);
+  padding: 10px 14px;
+  font-variant-numeric: tabular-nums;
+}
+.bench-strip { display: flex; align-items: center; gap: 14px; flex-wrap: wrap; }
+.bench-strip .bench-title { font-size: var(--t-micro); font-weight: var(--fw-semi); color: var(--ink-2); }
+.bench-strip .list-group {
+  display: flex;
+  flex-direction: row;
+  flex: 1 1 240px;
+  flex-wrap: wrap;
+  margin: 0;
+  padding: 0;
+  gap: 7px 0;
+  min-width: 0;
+}
+.bench-strip .list-group-item {
+  flex: 1 1 110px;
+  text-align: right;
+  min-width: 0;
+  padding: 2px 10px;
+  border-inline-start: 1px solid var(--el-1-hairline);
+  overflow-wrap: anywhere;
+}
+.bench-strip dt { font-size: var(--t-micro); color: var(--ink-3); }
+.bench-strip dd { font-family: var(--font-mono); font-size: 14px; font-weight: var(--fw-semi); line-height: 1.5; margin: 0; }
+.bench-strip [data-tone="ok"], .bench-line[data-state="online"] .bench-line-status { color: var(--ok-text); }
+.bench-strip [data-tone="warn"], .bench-line[data-state="pending"] .bench-line-status { color: var(--warn-text); }
+.bench-strip [data-tone="danger"], .bench-line[data-state="down"] .bench-line-status { color: var(--danger-text); }
+.bench-circuits { container-type: inline-size; }
+.bench-circuits[hidden],
+.bench-circuits .progress[hidden] { display: none; }
+.bench-lines-top { display: flex; align-items: center; gap: 12px; font-size: var(--t-micro); }
+.bench-lines-top button { margin-inline-start: auto; }
+.bench-lines-top .progress {
+  display: flex;
+  height: 5px;
+  flex: 0 1 78px;
+  border-radius: var(--r-pill);
+  background: var(--bar-track);
+  overflow: hidden;
+}
+.bench-lines-top .progress-bar {
+  height: 100%;
+  border-radius: var(--r-pill);
+  background: var(--ok);
+  transition: width 0.4s var(--spring);
+}
+.bench-lines { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 485px), 1fr)); gap: 0 24px; }
+.bench-line {
+  display: grid;
+  grid-template-columns: minmax(60px, 1fr) minmax(84px, 1.6fr) minmax(46px, 0.7fr) 14ch 14ch;
+  font-size: var(--t-micro);
+  gap: 6px;
+  align-items: baseline;
+  padding: 7px 0;
+  border-top: 1px solid var(--el-1-hairline);
+  overflow-wrap: anywhere;
+}
+.bench-parent, .bench-line-status { color: var(--ink-2); }
+.bench-dn, .bench-up { text-align: right; white-space: nowrap; }
+.bench-dn { color: var(--accent); }
+.bench-up { color: var(--ok-text); }
+.bench-readout > summary::after { content: "展开"; font-size: var(--t-micro); font-weight: 500; color: var(--ink-3); }
+.bench-readout[open] > summary::after { content: "收起"; }
+.bench-readout[open] > summary { border-bottom: 1px solid var(--el-1-hairline); }
+@container (max-width: 500px) {
+  .bench-line { grid-template-columns: minmax(0, 1fr) minmax(85px, 1.4fr) auto; }
+  .bench-dn, .bench-up { text-align: left; }
+  .bench-lines-top { gap: 7px; flex-wrap: wrap; }
+}
+@media (max-width: 720px) {
+  .bench-strip { gap: 7px; }
+  .bench-strip .list-group-item { text-align: left; padding: 0 6px; }
+  .bench-strip .list-group { flex-basis: 100%; }
+}

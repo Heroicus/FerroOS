@@ -1,39 +1,30 @@
 // SPDX-License-Identifier: GPL-2.0-only
-// FerroOS Mesh Networking — Interactive Multi-Level SVG Topology Renderer & Client Attribution
+// FerroOS 6.5.0 Mesh Networking — Whole-Home MAC-Deduplicated Topology & Responsive SVG/Vertical Tree Renderer
+// Enforces >=12px SVG typography, full 2.4G/5G radio readout without truncation, and zero roaming double-count.
 
-import { h, onEvent } from '../../lib/ui-kit.js';
+import { h, onEvent, renderBadge as bdg } from '../../lib/ui-kit.js';
 import { svgEl } from '../../lib/dom.js';
 import { UI_ICONS } from '../../lib/icons.js';
 import {
-  CLI_MAX,
-  bhOf,
-  cliNm,
-  cliOf,
-  cls,
-  fmtSpd,
-  isCtrl,
-  isLocalCtrl,
-  isOn,
-  macOf,
-  nMac,
-  nodeDrw,
-  pLbl,
-  row,
-  spr,
-  summarizeRadio,
+  CLI_MAX, bhOf, cliNm, cliOf, cls, fmtSpd, isCtrl, isLocalCtrl, isOn,
+  macOf, nMac, nodeDrw, pLbl, renderRadioPills, row, spr, summarizeRadio,
 } from './mesh-nodes.js';
 
-function formatNodeRadioLine(node) {
+function formatNodeRadioLines(node) {
   const list = (Array.isArray(node?.radios) ? node.radios : []).map(summarizeRadio).filter(Boolean);
-  return list.length ? list.map((it) => it.text).join(' / ') : '';
+  if (!list.length) return [];
+  const joined = list.map((it) => it.text).join(' · ');
+  if (joined.length <= 28) return [joined];
+  return list.slice(0, 2).map((it) => it.text);
 }
 
-function fitTxt(s, max, f) {
+function fitTxt(s, max, f = 12) {
+  const fs = Math.max(12, f);
   let w = 0, out = '';
   const str = String(s || '');
   for (const c of str) {
-    const cw = c.charCodeAt(0) > 127 ? f * 0.96 : f * 0.58;
-    if (w + cw + f * 0.85 <= max) out += c;
+    const cw = c.charCodeAt(0) > 127 ? fs * 0.96 : fs * 0.58;
+    if (w + cw + fs * 0.85 <= max) out += c;
     w += cw;
   }
   return w <= max ? [str, Math.ceil(w)] : [`${out || str[0] || ''}…`, Math.min(max, Math.ceil(w))];
@@ -58,7 +49,7 @@ export function cliLink(c) {
 
   if (explicitWired || !explicitWifi) {
     const p = /^lan\d/i.test(f) ? f.toUpperCase() : c?.port_label || 'LAN', s = fmtSpd(spd);
-    return { wifi: 0, rssi: -999, label: s ? `${p} · ${s}` : p, color: 'var(--green-dot)' };
+    return { wifi: 0, rssi: -999, label: s ? `${p} · ${s}` : p, color: 'var(--ok)' };
   }
 
   const isMloSta = c?.mld_sta === true || (c?.mld_sta !== false && (c?.access === 'MLO' || /\bmlo\b/.test(rawBand) || conn === 'wifi_mlo' || /\bmlo\b/.test(rawStd)));
@@ -68,7 +59,7 @@ export function cliLink(c) {
     : /\b5g\b|5\s*ghz|phy\d+\.1\b|phy1\b|radio1\b|wlan1\b|rax\d*|ra1\b|mesh[-_]5g|wifi_5g/.test(bf) ? '5G'
     : /(?:^|[\s_-])2\.?4(?:\s*g(?:hz)?)?\b|\b2g\b|phy\d+\.0\b|phy0\b|radio0\b|wlan0\b|ra0\b|mesh[-_]2(?:\.?4)?g?|wifi_2g/.test(bf) ? '2.4G'
     : 'Wi-Fi';
-  return { wifi: 1, rssi: okR ? +r : -999, label: okR ? `${band} · ${Math.round(+r)} dBm` : spd > 0 ? `${band} · ${Math.round(spd)}M` : band, color: 'var(--blue)' };
+  return { wifi: 1, rssi: okR ? +r : -999, label: okR ? `${band} · ${Math.round(+r)} dBm` : spd > 0 ? `${band} · ${Math.round(spd)}M` : band, color: 'var(--accent)' };
 }
 
 export function isLocalClientAssoc(g) {
@@ -104,6 +95,7 @@ function rootPortsOf(safeCtrl, d, ov) {
   return { ports: eth, port_count: eth.length, ports_up: eth.filter((p) => p.up).length };
 }
 
+// Whole-home topology builder with strict MAC deduplication across ALL nodes (zero roaming double-count)
 export function buildTopo(ctx, ctrlNode, managed, disc, d, clients) {
   const ov = ctx.store?.getState?.()?.overview || {};
   const rawMdl = String(ov?.home?.device?.model || ctx.board?.model || '').replace(/^ZTE\s+ZXEN\s+/i, '').trim();
@@ -129,11 +121,16 @@ export function buildTopo(ctx, ctrlNode, managed, disc, d, clients) {
     clients: Array.isArray(safeCtrl?.clients) ? safeCtrl.clients : [],
   };
 
-  const gMap = new Map(clients.map((c) => [nMac(c?.mac), c]).filter(([m]) => m));
+  const gMap = new Map((Array.isArray(clients) ? clients : []).map((c) => [nMac(c?.mac), c]).filter(([m]) => m));
   const mIds = new Set(), byRef = new Map();
   const mk = (node, isD, i) => {
     const e = { node, disc: isD, bh: bhOf(node, !i), key: !i ? '__root__' : nMac(macOf(node)) || String(node.node_id || node.ip || i), p: null, ch: [], clis: [], _s: new Set() };
-    for (const k of [nMac(node?.al_mac), nMac(node?.mac), nMac(node?.br_mac), String(node?.node_id || '').trim().toLowerCase()]) if (k) { if (!byRef.has(k)) byRef.set(k, e); if (k.includes(':')) mIds.add(k); }
+    for (const k of [nMac(node?.al_mac), nMac(node?.mac), nMac(node?.br_mac), String(node?.node_id || '').trim().toLowerCase()]) {
+      if (k) {
+        if (!byRef.has(k)) byRef.set(k, e);
+        if (k.includes(':')) mIds.add(k);
+      }
+    }
     for (const r of Array.isArray(node?.radios) ? node.radios : []) {
       const bm = nMac(r?.bssid);
       if (bm && !byRef.has(bm)) byRef.set(bm, e);
@@ -143,22 +140,15 @@ export function buildTopo(ctx, ctrlNode, managed, disc, d, clients) {
   };
   const root = mk(rn, false, 0);
   const kids = [...managed.map((n, i) => mk(n, false, i + 1)), ...disc.map((n, i) => mk(n, true, managed.length + i + 1))];
+
   const findNodeByRefs = (o) => {
     if (!o || o.via_mesh === false) return null;
     const refs = [
-      nMac(o.mesh_node),
-      String(o.mesh_node || '').trim().toLowerCase(),
-      nMac(o.parent_mac),
-      nMac(o.parent_al_mac),
-      nMac(o.uplink_mac),
-      nMac(o.node_mac),
-      String(o.parent_node_id || '').trim().toLowerCase(),
-      nMac(o.ap_mac),
-      nMac(o.bssid),
+      nMac(o.mesh_node), String(o.mesh_node || '').trim().toLowerCase(),
+      nMac(o.parent_mac), nMac(o.parent_al_mac), nMac(o.uplink_mac), nMac(o.node_mac),
+      String(o.parent_node_id || '').trim().toLowerCase(), nMac(o.ap_mac), nMac(o.bssid),
     ];
-    for (const k of refs) {
-      if (k && byRef.has(k)) return byRef.get(k);
-    }
+    for (const k of refs) if (k && byRef.has(k)) return byRef.get(k);
     return null;
   };
   for (const e of kids) {
@@ -166,50 +156,125 @@ export function buildTopo(ctx, ctrlNode, managed, disc, d, clients) {
     for (let x = pe; x; x = x.p) if (x === e) { pe = null; break; }
     (e.p = pe || root).ch.push(e);
   }
-  const sortR = (a) => { a.sort((x, y) => (x.disc - y.disc) || (isOn(y.node) - isOn(x.node)) || String(x.node.room || x.node.name || '').localeCompare(String(y.node.room || y.node.name || ''))); a.forEach((x) => sortR(x.ch)); };
+  const sortR = (a) => {
+    a.sort((x, y) => (x.disc - y.disc) || (isOn(y.node) - isOn(x.node)) || String(x.node.room || x.node.name || '').localeCompare(String(y.node.room || y.node.name || '')));
+    a.forEach((x) => sortR(x.ch));
+  };
   sortR(root.ch);
 
-  const claimed = new Set();
+  // Deduplicate roaming clients across all satellites & root by normalized MAC (prefer freshest age_ms / strongest signal)
+  const bestOwner = new Map();
+  const scoreAssoc = (e, rc) => {
+    const age = rc?.age_ms != null && Number.isFinite(+rc.age_ms) ? +rc.age_ms : 0;
+    const rssi = rc?.signal_dbm ?? rc?.rssi ?? rc?.signal;
+    const rssiNum = rssi != null && Number.isFinite(+rssi) && +rssi < 0 ? +rssi : -90;
+    return (e.disc ? -100000 : 0) - age + rssiNum * 10;
+  };
+
+  for (const e of [...kids, root]) {
+    if (e !== root && !isOn(e.node)) continue;
+    const isUnmanaged = e !== root && (e.disc === true || e.node?.managed === false);
+    for (const rc of Array.isArray(e.node.clients) ? e.node.clients : []) {
+      if (rc?.online === false) continue;
+      const m = nMac(rc?.mac);
+      if (e !== root && rc?.age_ms != null && +rc.age_ms > 120000) continue;
+      if (isUnmanaged && m && isLocalClientAssoc(gMap.get(m))) continue;
+      if (m) {
+        const sc = scoreAssoc(e, rc);
+        const prev = bestOwner.get(m);
+        if (!prev || sc > prev.score) bestOwner.set(m, { e, rc, score: sc });
+      }
+    }
+  }
+
+  const claimedMacs = new Set();
   const addC = (e, raw) => {
     const g = gMap.get(nMac(raw?.mac)), c = g ? { ...g } : {};
     for (const [k, v] of Object.entries(raw || {})) if (v !== '' && v != null && !(k === 'hostname' && v === '*')) c[k] = v;
     if (g && !c.nickname && g.note) c.nickname = g.note;
     if (c.online === false) return;
     const m = nMac(c.mac), ip = String(c.ip || '').trim(), dk = m || ip;
-    if ((m && mIds.has(m)) || (ip && mIds.has(ip)) || (dk && e._s.has(dk))) return;
+    if ((m && (mIds.has(m) || claimedMacs.has(m))) || (ip && mIds.has(ip)) || (dk && e._s.has(dk))) return;
+    if (m) claimedMacs.add(m);
     if (dk) e._s.add(dk);
     e.clis.push({ ...c, _l: cliLink(c) });
-    if (e !== root && m) claimed.add(m);
   };
+
+  for (const { e, rc } of bestOwner.values()) addC(e, rc);
   for (const e of [...kids, root]) {
     if (e !== root && !isOn(e.node)) continue;
-    const isUnmanaged = e !== root && (e.disc === true || e.node?.managed === false);
     for (const rc of Array.isArray(e.node.clients) ? e.node.clients : []) {
-      const m = nMac(rc?.mac);
-      if (e !== root && rc?.age_ms != null && +rc.age_ms > 120000) continue;
-      if (isUnmanaged && m && isLocalClientAssoc(gMap.get(m))) continue;
-      if (e !== root || !claimed.has(m)) addC(e, rc);
+      if (!nMac(rc?.mac)) addC(e, rc);
     }
   }
-  for (const gc of clients) {
-    if (gc?.online === false || claimed.has(nMac(gc?.mac))) continue;
+  for (const gc of Array.isArray(clients) ? clients : []) {
+    if (gc?.online === false) continue;
+    const m = nMac(gc?.mac);
+    if (m && claimedMacs.has(m)) continue;
     const dst = findNodeByRefs(gc);
     addC(dst && (dst === root || isOn(dst.node)) ? dst : root, gc);
   }
-  for (const e of [root, ...kids]) e.clis.sort((x, y) => (y._l.wifi - x._l.wifi) || (x._l.wifi ? y._l.rssi - x._l.rssi : 0) || cliNm(x).localeCompare(cliNm(y)));
-  return { root, kids };
+  for (const e of [root, ...kids]) {
+    e.clis.sort((x, y) => (y._l.wifi - x._l.wifi) || (x._l.wifi ? y._l.rssi - x._l.rssi : 0) || cliNm(x).localeCompare(cliNm(y)));
+  }
+  const uniqueClientCount = [root, ...kids].reduce((acc, e) => acc + e.clis.length, 0);
+  return { root, kids, uniqueClientCount };
+}
+
+export function verticalTopo(ctx, topo, expSet, onToggle, d, arch, aCfg, ro, reload, cliErr, onPair) {
+  const { root, kids } = topo;
+  const localIsAgent = String(d.role || '').toLowerCase() === 'agent';
+  const allNodes = [root.node, ...kids.filter((k) => !k.disc).map((k) => k.node)];
+
+  const renderNode = (e, depth = 0) => {
+    const n = e.node, isR = e === root, on = isR || isOn(n), warn = e.disc || n.need_re_pair;
+    const isNodeCtrl = isR ? !localIsAgent : (localIsAgent && isCtrl(n));
+    const rm = String(n.room || '').trim();
+    const bn = n.name || n.model || n.ip || macOf(n) || (isR ? (localIsAgent ? '本机节点' : '本机主路由') : '子节点');
+    const title = isNodeCtrl ? `[主路由] ${bn}` : isR ? `[本机节点] ${bn}` : `${rm ? `[${rm}] ` : ''}${bn}`;
+    const cN = Math.max(e.clis.length, cliOf(n) ?? 0);
+    const exp = expSet.has(e.key);
+    const visClis = !exp && e.clis.length > CLI_MAX ? e.clis.slice(0, CLI_MAX) : e.clis;
+
+    const card = h('div', { class: `mesh-vtree-node${isR ? ' is-root' : warn ? ' is-warn' : !on ? ' is-offline' : ''}` },
+      spr(8,
+        h('button', {
+          type: 'button',
+          class: 'fttr-onu-link',
+          onClick: () => nodeDrw(ctx, n, e.disc, e.clis, arch, aCfg, ro, reload, isR, localIsAgent, d.controller_ip || '', d, allNodes),
+        }, h('strong', { class: 'sub-head' }, title), h('div', { class: 'hint mono' }, [n.ip || macOf(n) || '--', n.model && n.model !== bn ? n.model : ''].filter(Boolean).join(' · '))),
+        row(6, bdg(e.disc ? 'warn' : on ? 'ok' : 'muted', e.disc ? '待纳管' : on ? '在线' : '离线'), bdg(e.bh.tone, e.bh.label))),
+      Array.isArray(n.radios) && n.radios.length ? renderRadioPills(n) : null,
+      spr(8,
+        h('span', { class: 't-micro t-muted mono' }, `关联终端 ${cN} 台${n.port_count > 0 ? ` · ${n.ports_up ?? 0}/${n.port_count} 口` : ''}`),
+        h('button', { type: 'button', class: 'btn btn-sm', onClick: () => nodeDrw(ctx, n, e.disc, e.clis, arch, aCfg, ro, reload, isR, localIsAgent, d.controller_ip || '', d, allNodes) }, e.disc ? '纳管' : isR ? '详情' : '全控台')),
+      visClis.length ? h('div', { class: 'mesh-vtree-clients' },
+        ...visClis.map((c) => bdg(c.blocked ? 'danger' : c._l.wifi ? 'info' : 'ok', `${cliNm(c)} · ${c._l.label}`)),
+        e.clis.length > CLI_MAX ? h('button', { type: 'button', class: 'btn btn-sm btn-ghost', onClick: () => onToggle(e.key) }, exp ? '收起' : `+${e.clis.length - CLI_MAX} 台`) : null
+      ) : null
+    );
+
+    if (!e.ch.length) return card;
+    return h('div', { class: 'stack', style: { gap: '8px' } }, card, h('div', { class: 'mesh-vtree-branch' }, ...e.ch.map((ch) => renderNode(ch, depth + 1))));
+  };
+
+  return cls('stack',
+    h('div', { class: 'mesh-vtree' }, renderNode(root)),
+    !kids.length && !ro && onPair ? h('button', { type: 'button', class: 'btn btn-sm', onClick: onPair }, '+ 添加全屋组网节点') : null,
+    cliErr ? h('span', { class: 'hint' }, `终端暂不可用（${cliErr}）`) : null
+  );
 }
 
 export function svgTopo(ctx, topo, expSet, onToggle, d, arch, aCfg, ro, reload, cliErr, onPair) {
-  const { root, kids } = topo, BG = 'var(--bg-card)', BD = 'var(--border-strong)';
+  const { root, kids } = topo, BG = 'var(--el-1-card)', BD = 'var(--el-1-border-strong)';
   const mkT = (e) => {
-    const rSum = formatNodeRadioLine(e.node);
-    const it = { k: 'r', e, rSum, w: 256, h: rSum ? 116 : 100, ch: e.ch.map(mkT) }, cs = e.clis;
+    const rLines = formatNodeRadioLines(e.node);
+    const it = { k: 'r', e, rLines, w: 300, h: 104 + rLines.length * 18, ch: e.ch.map(mkT) }, cs = e.clis;
     if (cs.length && (isOn(e.node) || e === root)) {
       const exp = expSet.has(e.key);
-      for (const c of !exp && cs.length > CLI_MAX ? cs.slice(0, CLI_MAX) : cs) it.ch.push({ k: 'c', c, pe: e, w: 212, h: 46, ch: [] });
-      if (cs.length > CLI_MAX) it.ch.push({ k: 'm', exp, more: cs.length - CLI_MAX, pe: e, w: 212, h: 34, ch: [] });
-    } else if (e === root && !kids.length && !cs.length) it.ch.push({ k: 'e', w: 212, h: 54, ch: [] });
+      for (const c of !exp && cs.length > CLI_MAX ? cs.slice(0, CLI_MAX) : cs) it.ch.push({ k: 'c', c, pe: e, w: 224, h: 48, ch: [] });
+      if (cs.length > CLI_MAX) it.ch.push({ k: 'm', exp, more: cs.length - CLI_MAX, pe: e, w: 224, h: 36, ch: [] });
+    } else if (e === root && !kids.length && !cs.length) it.ch.push({ k: 'e', w: 224, h: 56, ch: [] });
     return it;
   };
   const gy = (a, b) => (a.k === 'r' || b.k === 'r' ? 18 : 8);
@@ -224,11 +289,11 @@ export function svgTopo(ctx, topo, expSet, onToggle, d, arch, aCfg, ro, reload, 
     items.push(it);
     if (p) edges.push([p, it]);
     let cy = y0 + Math.round((it.sh - it.chH) / 2);
-    it.ch.forEach((c, i) => { if (i) cy += gy(it.ch[i - 1], c); place(c, x + it.w + (c.k === 'r' ? 184 : 168), cy, it); cy += c.sh; });
+    it.ch.forEach((c, i) => { if (i) cy += gy(it.ch[i - 1], c); place(c, x + it.w + (c.k === 'r' ? 204 : 182), cy, it); cy += c.sh; });
   };
   place(tree, 20, 18, null);
 
-  const W = Math.max(680, maxR + 20), H = Math.max(144, tree.sh + 36);
+  const W = Math.max(700, maxR + 20), H = Math.max(150, tree.sh + 36);
   const sr = (x, y, w, h, rx, fill, stroke, sw = 1.2, ex) => svgEl('rect', { x, y, width: w, height: h, rx, fill, stroke, 'stroke-width': sw, ...ex });
   const st = (x, y, s, fill, fs = 12, ex) => svgEl('text', { x, y, fill, 'font-size': Math.max(12, fs), ...ex }, s);
   const sp = (dp, stroke, sw, dash, op) => svgEl('path', { d: dp, fill: 'none', stroke, 'stroke-width': sw, 'stroke-dasharray': dash || null, 'stroke-opacity': op });
@@ -237,94 +302,43 @@ export function svgTopo(ctx, topo, expSet, onToggle, d, arch, aCfg, ro, reload, 
     sr(x, y, sz, sz, rx, bg, bd, 1),
     svgEl('g', { class: 'mi', stroke: fg, transform: `translate(${x + (sz - 24 * s2) / 2},${y + (sz - 24 * s2) / 2}) scale(${s2})` }, svgEl('path', { d: dp, fill: fo ? fg : 'none', 'fill-opacity': fo || null })),
   ];
-  const svg = svgEl('svg', { width: W, height: H, viewBox: `0 0 ${W} ${H}`, role: 'img', 'aria-label': 'Mesh 网络拓扑图', style: `min-width:${W}px;width:${W}px;height:${H}px;margin:0 auto;user-select:none` },
-    svgEl('style', {}, '.mt{cursor:pointer}.mt:hover .mb{stroke-width:2.2}.mc{text-anchor:middle;font-weight:600}.mm{font-family:var(--font-mono)}.mi{fill:none;stroke-width:1.75;stroke-linecap:round;stroke-linejoin:round}.b6{font-weight:600}.b7{font-weight:600}'));
+  const svg = svgEl('svg', { width: W, height: H, viewBox: `0 0 ${W} ${H}`, role: 'img', 'aria-label': '全屋组网拓扑图', style: `min-width:${W}px;width:${W}px;height:${H}px;margin:0 auto;user-select:none` },
+    svgEl('style', {}, '.mt{cursor:pointer}.mt:hover .mb{stroke-width:2.2}.mc{text-anchor:middle;font-weight:600}.mm{font-family:var(--font-mono)}.mi{fill:none;stroke-width:1.75;stroke-linecap:round;stroke-linejoin:round}.b6{font-weight:600}.b7{font-weight:650}'));
   const hit = (c, sty, fn, ...ch) => { const g = svgEl('g', { class: c, style: sty }, ...ch); if (fn) onEvent(g, 'click', fn); svg.appendChild(g); };
 
-  const bezPt = (t, x1, y1, cx1, cy1, cx2, cy2, x2, y2) => {
-    const u = 1 - t;
-    return [
-      Math.round(u * u * u * x1 + 3 * u * u * t * cx1 + 3 * u * t * t * cx2 + t * t * t * x2),
-      Math.round(u * u * u * y1 + 3 * u * u * t * cy1 + 3 * u * t * t * cy2 + t * t * t * y2),
-    ];
-  };
-  const pillWidth = (txt, nfs, mw) => {
+  const pillWidth = (txt, mw) => {
+    const nfs = 12;
     let w = 0;
     for (const ch of String(txt || '')) w += ch.charCodeAt(0) > 127 ? nfs * 0.98 : nfs * 0.64;
     const needed = Math.ceil(w) + 18;
-    if (needed <= mw) return [String(txt || ''), Math.max(48, needed)];
-    const [fit, tw] = fitTxt(txt, Math.max(28, mw - 18), nfs);
-    return [fit, Math.min(mw, Math.max(48, Math.ceil(tw * 1.08) + 18))];
+    if (needed <= mw) return [String(txt || ''), Math.max(52, needed)];
+    const [fit, tw] = fitTxt(txt, Math.max(32, mw - 18), nfs);
+    return [fit, Math.min(mw, Math.max(52, Math.ceil(tw * 1.08) + 18))];
   };
-
-  const T_SLOTS = [0.35, 0.5, 0.65];
-  const parentCounts = new Map();
-  for (const [p, c] of edges) {
-    if (c.k === 'r' || c.k === 'c') parentCounts.set(p, (parentCounts.get(p) || 0) + 1);
-  }
-  const parentIdx = new Map();
-  const pendingPills = [];
-
-  for (const [p, c] of edges) {
-    const x1 = p.x + p.w, y1 = p.cy, x2 = c.x, y2 = c.cy, mx = Math.round((x1 + x2) / 2);
-    const dp = `M ${x1} ${y1} C ${mx} ${y1}, ${mx} ${y2}, ${x2} ${y2}`;
-    if (c.k === 'r') {
-      const { node: n, bh, disc } = c.e, on = isOn(n), warn = disc || n.need_re_pair;
-      const col = !on ? 'var(--muted)' : warn ? 'var(--amber-dot)' : bh.color;
-      svg.appendChild(sp(dp, col, on && bh.k === 'fttr' ? 2.4 : 2, !on ? '4,4' : warn ? '5,3' : bh.dash, on ? 0.9 : 0.55));
-      const idx = parentIdx.get(p) || 0;
-      parentIdx.set(p, idx + 1);
-      const total = parentCounts.get(p) || 1;
-      const tPref = total === 1 ? 0.5 : T_SLOTS[idx % T_SLOTS.length];
-      pendingPills.push({
-        x1, y1, mx, x2, y2, tPref,
-        txt: !on ? '节点离线' : disc ? `待纳管 · ${bh.label}` : n.need_re_pair ? '需重同步' : bh.label,
-        stroke: col, fg: on ? 'var(--ink)' : 'var(--muted)', fs: 12, hp: 24, mw: Math.max(108, x2 - x1 - 12),
-      });
-    } else if (c.k === 'c') {
-      svg.appendChild(sp(dp, c.c._l.color, 1.5, '4,3', 0.62));
-      const idx = parentIdx.get(p) || 0;
-      parentIdx.set(p, idx + 1);
-      const total = parentCounts.get(p) || 1;
-      const tPref = total === 1 ? 0.5 : T_SLOTS[idx % T_SLOTS.length];
-      pendingPills.push({
-        x1, y1, mx, x2, y2, tPref,
-        txt: c.c._l.label,
-        stroke: BD, fg: 'var(--muted)', fs: 12, hp: 22, mw: Math.max(108, x2 - x1 - 12),
-      });
-    } else svg.appendChild(sp(dp, 'var(--muted)', 1.3, '3,3', 0.45));
-  }
 
   const placedPills = [];
   const collides = (l, t, r, b) => placedPills.some((o) => !(r + 4 <= o.l || l - 4 >= o.r || b + 3 <= o.t || t - 3 >= o.b));
-  for (const pl of pendingPills) {
-    const nfs = Math.max(12, pl.fs);
-    const [fit, pw] = pillWidth(pl.txt, nfs, pl.mw);
-    const minX = Math.round(pl.x1 + pw / 2 + 6);
-    const maxX = Math.round(pl.x2 - pw / 2 - 6);
-    const clampX = (x) => (minX <= maxX ? Math.max(minX, Math.min(maxX, x)) : Math.round((pl.x1 + pl.x2) / 2));
-    const tOrder = [pl.tPref, ...T_SLOTS.filter((t) => t !== pl.tPref), 0.25, 0.75];
-    let chosen = null;
-    for (const tv of tOrder) {
-      const [bx, by] = bezPt(tv, pl.x1, pl.y1, pl.mx, pl.y1, pl.mx, pl.y2, pl.x2, pl.y2);
-      const px = clampX(bx);
-      const l = px - pw / 2, r = px + pw / 2, t = by - pl.hp / 2, b = by + pl.hp / 2;
-      if (!collides(l, t, r, b)) { chosen = { px, py: by, l, r, t, b }; break; }
-    }
-    if (!chosen) {
-      const [bx, by] = bezPt(pl.tPref, pl.x1, pl.y1, pl.mx, pl.y1, pl.mx, pl.y2, pl.x2, pl.y2);
-      const px = clampX(bx);
-      let py = by;
-      for (let step = 1; step <= 6; step += 1) {
-        const cand = step % 2 ? by + Math.ceil(step / 2) * (pl.hp + 4) : by - Math.ceil(step / 2) * (pl.hp + 4);
-        const l = px - pw / 2, r = px + pw / 2, t = cand - pl.hp / 2, b = cand + pl.hp / 2;
-        if (t >= 4 && b <= H - 4 && !collides(l, t, r, b)) { py = cand; break; }
-      }
-      chosen = { px, py, l: px - pw / 2, r: px + pw / 2, t: py - pl.hp / 2, b: py + pl.hp / 2 };
-    }
-    placedPills.push(chosen);
-    svg.appendChild(sr(Math.round(chosen.l), Math.round(chosen.t), Math.round(pw), pl.hp, 6, BG, pl.stroke, 1, { 'stroke-opacity': 0.6 }));
-    svg.appendChild(st(chosen.px, chosen.py + nfs * 0.34, fit, pl.fg, nfs, { class: 'mc' }));
+  for (const [p, c] of edges) {
+    const x1 = p.x + p.w, y1 = p.cy, x2 = c.x, y2 = c.cy, gap = Math.max(40, x2 - x1);
+    const cx1 = Math.round(x1 + gap * 0.38), cx2 = Math.round(x1 + gap * 0.42);
+    const dp = `M ${x1} ${y1} C ${cx1} ${y1}, ${cx2} ${y2}, ${x2} ${y2}`;
+    if (c.k === 'r') {
+      const { node: n, bh, disc } = c.e, on = isOn(n), warn = disc || n.need_re_pair;
+      const col = !on ? 'var(--ink-4)' : warn ? 'var(--warn)' : bh.color;
+      svg.appendChild(sp(dp, col, on && bh.k === 'fttr' ? 2.4 : 2, !on ? '4,4' : warn ? '5,3' : bh.dash, on ? 0.9 : 0.55));
+      const [fit, pw] = pillWidth(!on ? '节点离线' : disc ? `待纳管 · ${bh.label}` : n.need_re_pair ? '需重同步' : bh.label, Math.max(120, gap - 18));
+      const px = Math.max(Math.round(x1 + pw / 2 + 8), Math.round(x2 - pw / 2 - 10));
+      const box = { l: px - pw / 2, r: px + pw / 2, t: y2 - 12, b: y2 + 12 };
+      if (!collides(box.l, box.t, box.r, box.b)) placedPills.push(box);
+      svg.appendChild(sr(Math.round(box.l), Math.round(box.t), Math.round(pw), 24, 6, BG, col, 1, { 'stroke-opacity': 0.7 }));
+      svg.appendChild(st(px, y2 + 4, fit, on ? 'var(--ink-1)' : 'var(--ink-3)', 12, { class: 'mc' }));
+    } else if (c.k === 'c') {
+      svg.appendChild(sp(dp, c.c._l.color, 1.5, '4,3', 0.65));
+      const [fit, pw] = pillWidth(c.c._l.label, Math.max(112, gap - 20));
+      const px = Math.max(Math.round(x1 + pw / 2 + 8), Math.round(x2 - pw / 2 - 10));
+      svg.appendChild(sr(Math.round(px - pw / 2), Math.round(y2 - 11), Math.round(pw), 22, 6, BG, BD, 1, { 'stroke-opacity': 0.7 }));
+      svg.appendChild(st(px, y2 + 4, fit, 'var(--ink-2)', 12, { class: 'mc' }));
+    } else svg.appendChild(sp(dp, 'var(--ink-4)', 1.3, '3,3', 0.45));
   }
 
   const localIsAgent = String(d.role || '').toLowerCase() === 'agent';
@@ -334,47 +348,47 @@ export function svgTopo(ctx, topo, expSet, onToggle, d, arch, aCfg, ro, reload, 
     if (it.k === 'r') {
       const { node: n, disc, clis, bh } = it.e, isR = it.e === root, on = isR || isOn(n), warn = disc || n.need_re_pair;
       const isNodeCtrl = isR ? !localIsAgent : (localIsAgent && isCtrl(n));
-      const acc = isNodeCtrl ? 'var(--blue)' : !on ? 'var(--muted)' : warn ? 'var(--amber-dot)' : bh.color;
-      const [tBg, tBd, tFg] = isNodeCtrl ? ['var(--blue-soft)', 'var(--blue-line)', 'var(--blue)'] : !on ? ['var(--soft)', 'var(--line)', 'var(--muted)'] : disc || bh.k === 'wireless' ? ['var(--amber-soft)', 'var(--amber-border)', 'var(--amber)'] : ['var(--mint)', 'var(--mint-border)', 'var(--green)'];
+      const acc = isNodeCtrl ? 'var(--accent)' : !on ? 'var(--ink-4)' : warn ? 'var(--warn)' : bh.color;
+      const [tBg, tBd, tFg] = isNodeCtrl ? ['var(--accent-soft)', 'var(--accent-line)', 'var(--accent)'] : !on ? ['var(--el-1-well)', 'var(--el-1-border)', 'var(--ink-3)'] : disc || bh.k === 'wireless' ? ['var(--warn-soft)', 'var(--warn-line)', 'var(--warn-text)'] : ['var(--ok-soft)', 'var(--ok-line)', 'var(--ok-text)'];
       const rm = String(n.room || '').trim(), bn = n.name || n.model || n.ip || macOf(n) || (isR ? (localIsAgent ? '本机节点' : '本机主路由') : '子节点');
       const ttl = isNodeCtrl ? `[主路由] ${bn}` : isR ? `[本机节点] ${bn}` : `${!on ? '[离线] ' : ''}${rm ? `[${rm}] ` : ''}${bn}`;
-      const [pTxt, pTw] = fitTxt(isR ? (localIsAgent ? 'Agent' : d.arch_mode === 'prplmesh' ? 'prplMesh' : 'ZMesh') : disc ? '待纳管' : pLbl(n), 82, 11), pw = Math.max(46, pTw + 12);
+      const [pTxt, pTw] = fitTxt(isR ? (localIsAgent ? 'Agent' : d.arch_mode === 'prplmesh' ? 'prplMesh' : 'ZMesh') : disc ? '待纳管' : pLbl(n), 92, 12), pw = Math.max(54, pTw + 14);
       const rootSsid = d.smart_connect === false && d.ssid && d.ssid_5g && d.ssid_5g !== d.ssid ? `${d.ssid} / ${d.ssid_5g}` : d.ssid;
-      const [mdl] = fitTxt(n.model && n.model !== bn ? n.model : n.vendor || (isR && rootSsid ? `SSID ${rootSsid}` : ''), 170 - pw, 11);
+      const [mdl] = fitTxt(n.model && n.model !== bn ? n.model : n.vendor || (isR && rootSsid ? `SSID ${rootSsid}` : ''), 224 - pw, 12);
       const wN = clis.filter((x) => x._l.wifi).length, cN = Math.max(clis.length, cliOf(n) ?? 0);
       const foot = isR ? [kids.length ? `节点 ${kids.length}` : '', clis.length ? `无线 ${wN} · 有线 ${clis.length - wN}` : kids.length ? `终端 ${cN} 台` : (localIsAgent ? '本机节点在线' : '主路由在线')].filter(Boolean).join(' · ')
-        : disc ? (localIsAgent ? '待纳管 · Agent 只读' : '待纳管 · 点击纳管') : n.need_re_pair ? '需重同步 Wi-Fi' : !on ? '节点离线' : `关联终端: ${cN} 台${n.port_count > 0 ? ` · ${n.ports_up ?? 0}/${n.port_count} 口` : ''}`;
-      const tx = it.x + 54, dc = !on ? 'var(--muted)' : warn ? 'var(--amber-dot)' : 'var(--green-dot)';
+        : disc ? (localIsAgent ? '待纳管 · 只读' : '待纳管 · 点击纳管') : n.need_re_pair ? '需重同步 Wi-Fi' : !on ? '节点离线' : `终端 ${cN} 台${n.port_count > 0 ? ` · ${n.ports_up ?? 0}/${n.port_count} 口` : ''}`;
+      const tx = it.x + 54, dc = !on ? 'var(--ink-4)' : warn ? 'var(--warn)' : 'var(--ok)';
       hit('mt', on ? '' : 'opacity:.72', () => nodeDrw(ctx, n, disc, clis, arch, aCfg, ro, reload, isR, localIsAgent, d.controller_ip || '', d, allNodes),
-        sr(it.x, it.y, it.w, it.h, 10, BG, acc, isR ? 2 : 1.5, { class: 'mb', 'stroke-dasharray': !on ? '5,4' : disc ? '5,3' : null }),
+        sr(it.x, it.y, it.w, it.h, 12, BG, acc, isR ? 2 : 1.5, { class: 'mb', 'stroke-dasharray': !on ? '5,4' : disc ? '5,3' : null }),
         ...ic(it.x + 10, it.cy - 17, 34, 8, tBg, tBd, tFg, UI_ICONS.router, 0.9, 0.14),
         on ? sc(it.x + it.w - 13, it.y + 15, 7, dc, 0.18) : null,
         sc(it.x + it.w - 13, it.y + 15, 4, dc, null, on ? '在线' : '离线'),
-        st(tx, it.y + 23, fitTxt(ttl, 174, 13)[0], on ? 'var(--ink)' : 'var(--muted)', 13, { class: 'b7' }),
-        sr(tx, it.y + 31, pw, 18, 4, tBg, tBd, 0.9),
-        st(tx + pw / 2, it.y + 44, pTxt, tFg, 11, { class: 'mc' }),
-        mdl ? st(tx + pw + 6, it.y + 44, mdl, 'var(--muted)', 11) : null,
-        st(tx, it.y + 65, fitTxt(n.ip || macOf(n) || '--', 184, 11)[0], 'var(--muted)', 11, { class: 'mm' }),
-        st(tx, it.y + 84, fitTxt(foot, 188, 11)[0], tFg, 11, { class: 'b6' }),
-        it.rSum ? st(tx, it.y + 103, fitTxt(it.rSum, 190, 11)[0], 'var(--muted)', 11, { class: 'mm' }) : null
+        st(tx, it.y + 23, fitTxt(ttl, 214, 13)[0], on ? 'var(--ink-1)' : 'var(--ink-3)', 13, { class: 'b7' }),
+        sr(tx, it.y + 31, pw, 20, 5, tBg, tBd, 0.9),
+        st(tx + pw / 2, it.y + 45, pTxt, tFg, 12, { class: 'mc' }),
+        mdl ? st(tx + pw + 7, it.y + 45, mdl, 'var(--ink-3)', 12) : null,
+        st(tx, it.y + 68, fitTxt(n.ip || macOf(n) || '--', 232, 12)[0], 'var(--ink-3)', 12, { class: 'mm' }),
+        st(tx, it.y + 88, fitTxt(foot, 232, 12)[0], tFg, 12, { class: 'b6' }),
+        ...it.rLines.map((line, li) => st(tx, it.y + 108 + li * 18, line, 'var(--ink-2)', 12, { class: 'mm' }))
       );
     } else if (it.k === 'c') {
       const c = it.c, lm = c._l, nm = cliNm(c), sub = c.blocked ? `已禁网 · ${c.ip || c.mac || ''}` : c.ip || c.mac || '--';
       hit('mt', null, () => (ctx.store?.navigate ? ctx.store.navigate('clients/list') : nodeDrw(ctx, it.pe.node, it.pe.disc, it.pe.clis, arch, aCfg, ro, reload, it.pe === root, localIsAgent, d.controller_ip || '', d, allNodes)),
         svgEl('title', {}, `${nm} (${c.ip || c.mac || '--'}) · ${lm.label}`),
-        sr(it.x, it.y, it.w, it.h, 8, BG, c.blocked ? 'var(--red-dot)' : BD, 1.1, { class: 'mb' }),
-        ...ic(it.x + 8, it.cy - 13, 26, 6, 'var(--soft)', 'var(--line)', lm.wifi ? 'var(--blue)' : 'var(--green)', lm.wifi ? UI_ICONS.wifi : UI_ICONS.devices, 0.72),
-        st(it.x + 41, it.y + 19, fitTxt(nm, 148, 12)[0], 'var(--ink)', 12, { class: 'b6' }),
-        st(it.x + 41, it.y + 35, fitTxt(sub, 152, 11)[0], c.blocked ? 'var(--red)' : 'var(--muted)', 11, { class: 'mm' }),
-        sc(it.x + it.w - 11, it.cy, 3.2, c.blocked ? 'var(--red-dot)' : 'var(--green-dot)')
+        sr(it.x, it.y, it.w, it.h, 9, BG, c.blocked ? 'var(--danger)' : BD, 1.1, { class: 'mb' }),
+        ...ic(it.x + 8, it.cy - 13, 26, 6, 'var(--el-1-well)', 'var(--el-1-border)', lm.wifi ? 'var(--accent)' : 'var(--ok-text)', lm.wifi ? UI_ICONS.wifi : UI_ICONS.devices, 0.72),
+        st(it.x + 41, it.y + 20, fitTxt(nm, 158, 12)[0], 'var(--ink-1)', 12, { class: 'b6' }),
+        st(it.x + 41, it.y + 37, fitTxt(sub, 162, 12)[0], c.blocked ? 'var(--danger-text)' : 'var(--ink-3)', 12, { class: 'mm' }),
+        sc(it.x + it.w - 11, it.cy, 3.2, c.blocked ? 'var(--danger)' : 'var(--ok)')
       );
     } else {
       const isM = it.k === 'm', exp = it.exp;
       hit(!isM && ro ? '' : 'mt', null, isM ? () => onToggle(it.pe.key) : !ro ? onPair : null,
-        sr(it.x, it.y, it.w, it.h, 8, isM && !exp ? 'var(--blue-soft)' : isM ? 'var(--soft)' : BG, isM && !exp ? 'var(--blue)' : BD, 1.1, { class: 'mb', 'stroke-opacity': isM && !exp ? 0.45 : 0.85, 'stroke-dasharray': isM && exp ? null : '4,3' }),
+        sr(it.x, it.y, it.w, it.h, 9, isM && !exp ? 'var(--accent-soft)' : isM ? 'var(--el-1-well)' : BG, isM && !exp ? 'var(--accent)' : BD, 1.1, { class: 'mb', 'stroke-opacity': isM && !exp ? 0.5 : 0.85, 'stroke-dasharray': isM && exp ? null : '4,3' }),
         ...(isM
-          ? [st(cx, it.cy + 4, fitTxt(exp ? `收起终端（仅显示前 ${CLI_MAX} 台）` : `+ 还有 ${it.more} 台终端（点击查看全部）`, it.w - 14, 11)[0], exp ? 'var(--muted)' : 'var(--blue)', 11, { class: 'mc' })]
-          : [st(cx, it.y + 23, '暂无子节点与在线终端', 'var(--ink-2)', 12, { class: 'mc' }), st(cx, it.y + 41, ro ? '回放模式只读' : '点击开启配对 / 扫描 →', 'var(--blue)', 11, { 'text-anchor': 'middle' })])
+          ? [st(cx, it.cy + 4, fitTxt(exp ? `收起终端（显示前 ${CLI_MAX} 台）` : `+ 还有 ${it.more} 台终端`, it.w - 14, 12)[0], exp ? 'var(--ink-3)' : 'var(--accent)', 12, { class: 'mc' })]
+          : [st(cx, it.y + 23, '暂无子节点与在线终端', 'var(--ink-2)', 12, { class: 'mc' }), st(cx, it.y + 42, ro ? '回放模式只读' : '+ 添加节点 →', 'var(--accent)', 12, { 'text-anchor': 'middle' })])
       );
     }
   }
@@ -382,7 +396,7 @@ export function svgTopo(ctx, topo, expSet, onToggle, d, arch, aCfg, ro, reload, 
   const leg = (col, l, ds) => h('span', { class: 'row hint', style: { gap: '5px' } }, h('i', { class: 'mesh-legend-line', style: { borderTopColor: col, borderTopStyle: ds ? 'dashed' : 'solid' } }), l);
   return cls('stack',
     h('div', { class: 'topo-scroll-pane mesh-topo-box' }, svg),
-    spr(8, row(12, leg('var(--blue)', '主路由/Wi-Fi'), leg('var(--green-dot)', '有线/FTTR'), leg('var(--amber-dot)', '无线/待纳管', 1)),
-      cliErr ? h('span', { class: 'hint' }, `终端暂不可用（${cliErr}）`) : !kids.length ? h('span', { class: 'hint' }, '暂无子路由，网线直连或点击配对即可扩展。') : null)
+    spr(8, row(12, leg('var(--accent)', 'FTTR 光纤 / 主路由'), leg('var(--ok)', '有线回程'), leg('var(--warn)', '无线 / 待纳管', 1)),
+      cliErr ? h('span', { class: 'hint' }, `终端暂不可用（${cliErr}）`) : !kids.length ? h('span', { class: 'hint' }, '暂无子路由，网线/光纤直连或点击「+ 添加节点」即可扩展。') : null)
   );
 }

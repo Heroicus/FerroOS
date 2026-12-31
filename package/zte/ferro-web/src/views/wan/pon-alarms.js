@@ -1,0 +1,248 @@
+// SPDX-License-Identifier: GPL-2.0-only
+// FerroOS 6.5.0 PON Rogue-ONT Self-Check & Historical Alarm Log Card (`GET/POST /api/wan/pon-alarms`)
+// Uses seconds directly in fmtTimestamp; strict optical null guard.
+
+import {
+  h,
+  fmtTimestamp,
+  patchChildren,
+  renderAlert,
+  renderBadge,
+  renderButton,
+  renderCard,
+  renderDataTable,
+  renderSwitchRow,
+} from '../../lib/ui-kit.js';
+import { parseOpticalDbm } from '../../lib/optical-scale.js';
+import { WAN_WRITE_TIMEOUT_MS, clearEl, mkHead, renderErrorBox } from './common.js';
+
+const ALARM_CODE_META = {
+  LOS: { label: 'LOS 断纤/无光', tone: 'danger' },
+  LOF: { label: 'LOF 帧失步', tone: 'danger' },
+  HIGH_TEMP: { label: '光模块高温', tone: 'warn' },
+  LOW_RX: { label: '收光过弱', tone: 'warn' },
+  ROGUE_TX: { label: '长发光异常', tone: 'danger' },
+};
+
+const ROGUE_STATUS_META = {
+  normal: { tone: 'ok', label: '自检正常' },
+  warning: { tone: 'warn', label: '存在告警' },
+  rogue_detected: { tone: 'danger', label: '检测到长发光异常' },
+  disabled: { tone: 'muted', label: '自检已关闭' },
+  no_pon_hardware: { tone: 'muted', label: '未检出光模块' },
+  unavailable: { tone: 'muted', label: '自检不可用' },
+  insufficient_data: { tone: 'warn', label: '自检数据不足' },
+};
+
+function isReplay(ctx) {
+  return Boolean(ctx?.api?.isReplayMode?.() || ctx?.store?.getState?.()?.viewMode === 'replay');
+}
+
+function fmtOpticalSummary(row) {
+  const parts = [];
+  const rx = parseOpticalDbm(row?.rx_dbm);
+  const tx = parseOpticalDbm(row?.tx_dbm);
+  if (rx !== null) parts.push(`RX ${rx.toFixed(2)} dBm`);
+  if (tx !== null) parts.push(`TX ${tx.toFixed(2)} dBm`);
+  if (row?.temp_c != null && row.temp_c !== '' && Number.isFinite(Number(row.temp_c))) parts.push(`${Number(row.temp_c).toFixed(1)} °C`);
+  if (row?.bias_ma != null && row.bias_ma !== '' && Number.isFinite(Number(row.bias_ma))) parts.push(`${Number(row.bias_ma).toFixed(1)} mA`);
+  return parts.length ? parts.join(' · ') : '--';
+}
+
+function fmtAlarmTime(tsSec) {
+  const n = Number(tsSec);
+  if (!Number.isFinite(n) || n <= 0) return '--';
+  return fmtTimestamp(n > 1e12 ? Math.floor(n / 1000) : n);
+}
+
+export async function renderPonAlarmsCard(ctx, signal) {
+  const host = h('div', { class: 'stack', 'data-oem-card': 'pon-alarms' });
+  const dis = isReplay(ctx);
+
+  let seq = 0;
+  let busy = false;
+  let update = null;
+  host._refresh = () => load(true);
+
+  async function load(background = false) {
+    if (signal?.aborted || (background === true && busy)) return;
+    const id = ++seq;
+    let data;
+    try {
+      data = await ctx.api.get('/api/wan/pon-alarms', { signal });
+      if (signal?.aborted || id !== seq) return;
+    } catch (e) {
+      if (signal?.aborted || id !== seq || (background === true && update)) return;
+      update = null;
+      clearEl(host);
+      host.appendChild(renderCard(
+        mkHead('长发光检测与 PON 历史告警', renderBadge('danger', '读取失败')),
+        renderErrorBox('无法读取 PON 告警与自检状态', e, load)
+      ));
+      return;
+    }
+
+    const d = data && typeof data === 'object' ? data : {};
+    if (background === true && update) return update(d);
+
+    let ponPresent = d.pon_hardware_present !== false;
+    const rogueEnabled = d.rogue_check_enabled !== false;
+    let history = [];
+    const status = h('span', null);
+    const readings = h('div', { class: 'stack' });
+    const errHost = h('div', null);
+
+    const rogueSw = h('input', {
+      type: 'checkbox',
+      class: 'apple-switch',
+      role: 'switch',
+      checked: rogueEnabled,
+      disabled: dis,
+      'aria-label': '长发光异常自检开关',
+    });
+    rogueSw.checked = rogueEnabled;
+
+    rogueSw.addEventListener('change', async () => {
+      if (dis || busy) return;
+      busy = true;
+      ++seq;
+      const next = Boolean(rogueSw.checked);
+      rogueSw.disabled = true;
+      clearEl(errHost);
+      try {
+        const res = await ctx.api.post('/api/wan/pon-alarms', {
+          action: 'set_rogue_check',
+          rogue_check_enabled: next,
+        }, { timeoutMs: WAN_WRITE_TIMEOUT_MS });
+        ctx.store?.toast?.(res?.message || (next ? '已开启长发光异常自检' : '已关闭长发光异常自检'), next ? 'ok' : 'warn');
+        await load();
+      } catch (e) {
+        rogueSw.checked = !next;
+        rogueSw.disabled = dis;
+        errHost.appendChild(renderErrorBox('更新长发光自检开关失败', e));
+      } finally {
+        busy = false;
+      }
+    });
+
+    const selfCheckBtn = renderButton('立即执行长发光自检', 'btn-sm', async () => {
+      if (dis || busy) return;
+      busy = true;
+      ++seq;
+      selfCheckBtn.disabled = true;
+      selfCheckBtn.textContent = '自检中…';
+      try {
+        const res = await ctx.api.post('/api/wan/pon-alarms', { action: 'self_check' }, { timeoutMs: WAN_WRITE_TIMEOUT_MS });
+        const meta = ROGUE_STATUS_META[res?.rogue_status] || ROGUE_STATUS_META.unavailable;
+        const missing = ['unavailable', 'insufficient_data', 'no_pon_hardware'].includes(res?.rogue_status);
+        const passed = res?.self_check_passed === true && meta.tone === 'ok';
+        const tone = passed ? 'ok' : missing || res?.self_check_passed == null ? 'warn' : 'danger';
+        ctx.store?.toast?.(missing ? meta.label : res?.message || (passed ? meta.label : '长发光自检未通过或数据不足'), tone);
+        await load();
+      } catch (e) {
+        errHost.appendChild(renderErrorBox('长发光自检失败', e));
+        selfCheckBtn.disabled = dis || !ponPresent;
+        selfCheckBtn.textContent = '立即执行长发光自检';
+      } finally {
+        busy = false;
+      }
+    }, { disabled: dis || !ponPresent });
+
+    const clearBtn = renderButton('清空告警历史', 'btn-sm', async () => {
+      if (dis || busy) return;
+      busy = true;
+      ++seq;
+      clearBtn.disabled = true;
+      try {
+        await ctx.api.post('/api/wan/pon-alarms', { action: 'clear' }, { timeoutMs: WAN_WRITE_TIMEOUT_MS });
+        ctx.store?.toast?.('PON 历史告警记录已清空', 'ok');
+        await load();
+      } catch (e) {
+        errHost.appendChild(renderErrorBox('清空告警历史失败', e));
+        clearBtn.disabled = dis || history.length === 0;
+      } finally {
+        busy = false;
+      }
+    });
+
+    update = (nextData) => {
+      ponPresent = nextData.pon_hardware_present !== false;
+      const optical = nextData.optical || {};
+      let key = nextData.rogue_status;
+      if (!ponPresent) key = 'no_pon_hardware';
+      else if (key === 'normal' && (nextData.self_check_passed === false ||
+        [optical.tx_dbm, optical.tx_laser, optical.bias_ma].some((v) => v == null))) key = 'insufficient_data';
+      const rogueMeta = ROGUE_STATUS_META[key] || ROGUE_STATUS_META.unavailable;
+      const incomplete = rogueMeta === ROGUE_STATUS_META.unavailable || rogueMeta === ROGUE_STATUS_META.insufficient_data;
+      const activeAlarms = Array.isArray(nextData.active_alarms) ? nextData.active_alarms : [];
+      const thresholds = nextData.thresholds || {};
+      history = Array.isArray(nextData.history) ? nextData.history : [];
+      selfCheckBtn.disabled = dis || !ponPresent;
+      clearBtn.disabled = dis || !history.length;
+      rogueSw.checked = nextData.rogue_check_enabled !== false;
+      patchChildren(status, [renderBadge(rogueMeta.tone, rogueMeta.label, true)]);
+
+      const activeSection = !ponPresent
+        ? renderAlert('info', '未检测到 PON 光模块', '当前板卡或运行环境无内置 PON 硬件节点，长发光监测待命。')
+        : activeAlarms.length
+          ? h('div', { class: 'stack', style: { gap: '8px' } },
+            ...activeAlarms.map((a) => renderAlert(
+              a.severity === 'critical' ? 'danger' : 'warn',
+              `${ALARM_CODE_META[a.code]?.label || a.code}（活跃告警）`,
+              a.message || ''
+            )))
+          : incomplete
+            ? renderAlert('warn', '尚无足够读数判断光模块状态', rogueMeta.label)
+            : renderAlert('ok', '当前无活跃 PON 物理告警', `监控阈值：高温 ≥ ${thresholds.high_temp_c ?? 75}°C · 弱光 ≤ ${thresholds.low_rx_dbm ?? -28} dBm · 过发 > ${thresholds.high_tx_dbm ?? 7} dBm · 偏流 > ${thresholds.high_bias_ma ?? 65} mA`);
+
+      const historyTable = renderDataTable(
+        [
+          { key: 'ts_sec', label: '记录时间', mono: true, render: (r) => fmtAlarmTime(r.ts_sec) },
+          {
+            key: 'code',
+            label: '告警类型',
+            render: (r) => {
+              const m = ALARM_CODE_META[r.code] || { label: r.code || '--', tone: 'muted' };
+              return renderBadge(r.active ? m.tone : 'ok', m.label);
+            },
+          },
+          { key: 'active', label: '状态', render: (r) => renderBadge(r.active ? 'danger' : 'ok', r.active ? '触发' : '已恢复') },
+          { key: 'message', label: '详情' },
+          { key: 'optical', label: '光模块快照', mono: true, render: (r) => fmtOpticalSummary(r) },
+        ],
+        history,
+        '暂无 PON 历史告警记录（循环保留最近 128 条）'
+      );
+
+      const historyDisclosure = h(
+        'details',
+        { class: 'adv-disclosure', open: activeAlarms.length > 0 ? true : undefined },
+        h('summary', null, `历史告警记录（${history.length} / ${nextData.history_cap || 128} 条）`),
+        h('div', { class: 'stack', style: { marginTop: '10px' } }, historyTable)
+      );
+
+      patchChildren(readings, [activeSection, historyDisclosure]);
+    };
+
+    update(d);
+    clearEl(host);
+    host.appendChild(renderCard(
+      mkHead(
+        '长发光自检与历史告警',
+        status,
+        h('div', { class: 'row', style: { gap: '8px', flexWrap: 'wrap' } }, selfCheckBtn, clearBtn)
+      ),
+      h('div', { class: 'stack' },
+        errHost,
+        renderSwitchRow(
+          '长发光异常自动监测',
+          '持续监测未获局端授权发光、发射功率超限与激光偏置电流异常，避免影响同分光器其他用户',
+          rogueSw
+        ),
+        readings)
+    ));
+  }
+
+  await load();
+  return host;
+}

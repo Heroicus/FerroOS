@@ -1,0 +1,240 @@
+// SPDX-License-Identifier: GPL-2.0-only
+// FerroOS 6.5.0 Physical Port VLAN Matrix — svgEl() Hardware RJ45 Backplane & Persistent CSS Grid .pvlan-row
+// 100% preserves 5-cell <tr> DOM identity and all aria-label / placeholder hooks for zero-blur edits & CI tests.
+
+import { svgEl } from '../../lib/dom.js';
+import { h, clearEl, renderBadge, renderSelect } from '../../lib/ui-kit.js';
+import {
+  MAX_VLAN_ID,
+  MIN_VLAN_ID,
+  PORT_VLAN_MODES,
+  parseTaggedVlansInput,
+  summarizePortEffect,
+} from './port-vlan-model.js';
+
+const isFocused = (node) => typeof document !== 'undefined' && document.activeElement === node;
+
+function renderRj45Svg(up, isSfp) {
+  const ledColor = up ? 'var(--ok)' : 'var(--led-off-bg)';
+  const accentStroke = isSfp ? 'var(--accent)' : up ? 'var(--ok)' : 'var(--sock-stroke)';
+  if (isSfp) {
+    return svgEl('svg', { class: 'pvlan-bp-svg', viewBox: '0 0 60 38', 'aria-hidden': 'true' },
+      svgEl('rect', { x: '3', y: '4', width: '54', height: '30', rx: '5', fill: 'var(--sock-bezel-top)', stroke: accentStroke, 'stroke-width': '1.6' }),
+      svgEl('rect', { x: '9', y: '10', width: '42', height: '18', rx: '3', fill: 'var(--sock-cavity-top)' }),
+      svgEl('rect', { x: '14', y: '15', width: '13', height: '8', rx: '1.5', fill: 'var(--ferrule-body)' }),
+      svgEl('rect', { x: '33', y: '15', width: '13', height: '8', rx: '1.5', fill: 'var(--ferrule-body)' }),
+      svgEl('circle', { cx: '10', cy: '7.5', r: '2.2', fill: ledColor }));
+  }
+  return svgEl('svg', { class: 'pvlan-bp-svg', viewBox: '0 0 60 38', 'aria-hidden': 'true' },
+    svgEl('rect', { x: '3', y: '4', width: '54', height: '30', rx: '5', fill: 'var(--sock-bezel-top)', stroke: accentStroke, 'stroke-width': '1.5' }),
+    svgEl('path', { d: 'M12 10 H48 V24 H39 V29 H21 V24 H12 Z', fill: 'var(--sock-cavity-top)' }),
+    svgEl('rect', { x: '17', y: '12', width: '2', height: '6', rx: '0.8', fill: up ? 'var(--fo-metal-live)' : 'var(--ferrule-core-idle)' }),
+    svgEl('rect', { x: '23', y: '12', width: '2', height: '6', rx: '0.8', fill: up ? 'var(--fo-metal-live)' : 'var(--ferrule-core-idle)' }),
+    svgEl('rect', { x: '29', y: '12', width: '2', height: '6', rx: '0.8', fill: up ? 'var(--fo-metal-live)' : 'var(--ferrule-core-idle)' }),
+    svgEl('rect', { x: '35', y: '12', width: '2', height: '6', rx: '0.8', fill: up ? 'var(--fo-metal-live)' : 'var(--ferrule-core-idle)' }),
+    svgEl('rect', { x: '41', y: '12', width: '2', height: '6', rx: '0.8', fill: up ? 'var(--fo-metal-live)' : 'var(--ferrule-core-idle)' }),
+    svgEl('circle', { cx: '9.5', cy: '8', r: '2.2', fill: ledColor }),
+    svgEl('circle', { cx: '50.5', cy: '8', r: '2.2', fill: up ? 'var(--accent)' : 'var(--led-off-bg)' }));
+}
+
+export function renderHardwareBackplane(host, ports, sfpCombo, vf, mgmtVlan) {
+  clearEl(host);
+  if (!Array.isArray(ports) || !ports.length) return;
+  const sfpActive = Boolean(sfpCombo?.supported && sfpCombo?.sfp_active);
+  host.appendChild(h('div', { class: 'pvlan-backplane', role: 'list', 'aria-label': '物理网口背板状态' },
+    ...ports.map((p) => {
+      const isLan1Sfp = sfpActive && p.port === 'lan1';
+      const up = isLan1Sfp
+        ? Boolean(sfpCombo?.link)
+        : (p.carrier === true || String(p.operstate || '').toLowerCase() === 'up');
+      const spd = isLan1Sfp
+        ? (Number(sfpCombo?.speed_mbps || 0) > 0 ? `${sfpCombo.speed_mbps}M` : 'SFP')
+        : (up && Number(p.speed_mbps || 0) > 0
+          ? (Number(p.speed_mbps) >= 2500 ? '2.5G' : Number(p.speed_mbps) === 1000 ? '1G' : `${p.speed_mbps}M`)
+          : (p.speed_label || (up ? '已连接' : '未连接')));
+      const modeLabel = !vf || p.mode === 'transparent' ? '透传' : p.mode.toUpperCase();
+      return h('div', { class: `pvlan-bp-slot${up ? ' is-up' : ''}${isLan1Sfp ? ' is-sfp' : ''}`, role: 'listitem' },
+        renderRj45Svg(up, isLan1Sfp),
+        h('span', { class: 'pvlan-bp-name mono' }, isLan1Sfp ? 'SFP / LAN1' : (p.label || p.port.toUpperCase())),
+        h('span', { class: 'pvlan-bp-meta mono' }, `${up ? spd : '未连接'} · ${modeLabel}`),
+        vf ? renderBadge(p.mode === 'hybrid' ? 'info' : p.mode === 'trunk' ? 'warn' : 'ok', `V${p.pvid || mgmtVlan}`) : null);
+    })));
+}
+
+export function syncPortRowChips(ref, p, draft, disabled, onRemoveTag) {
+  const allowsTagged = draft.vlan_filtering && (p.mode === 'trunk' || p.mode === 'hybrid');
+  const sig = allowsTagged ? `${p.tagged_vlans.join(',')}|${disabled}` : 'off';
+  if (sig === ref.chipsSig) return;
+  ref.chipsSig = sig;
+  clearEl(ref.chipsHost);
+  if (!allowsTagged || !p.tagged_vlans.length) return;
+  for (const vid of p.tagged_vlans) {
+    ref.chipsHost.appendChild(h(
+      'span',
+      { class: 'badge badge-info mono' },
+      `VLAN ${vid}`,
+      disabled
+        ? null
+        : h('button', {
+            type: 'button',
+            class: 'pvlan-chip-del',
+            title: `移除 VLAN ${vid}`,
+            'aria-label': `移除 VLAN ${vid}`,
+            onClick: () => onRemoveTag(p.port, vid),
+          }, '×')
+    ));
+  }
+}
+
+export function buildPortVlanRow(portName, { getDraft, onDirty, onSync }) {
+  const findPort = () => getDraft()?.ports?.find((x) => x.port === portName);
+
+  const labelEl = h('strong', { class: 'mono' }, portName.toUpperCase());
+  const speedBadge = h('span', { class: 'badge badge-info', hidden: true }, '');
+  const linkDot = h('span', { class: 'status-dot is-muted' });
+  const linkText = document.createTextNode('未连接');
+  const linkBadge = h('span', { class: 'badge badge-muted' }, linkDot, linkText);
+
+  const modeSel = renderSelect(PORT_VLAN_MODES, 'transparent', {
+    'aria-label': `${portName} VLAN 模式`,
+    onChange: (e) => {
+      const draft = getDraft();
+      const p = findPort();
+      if (!draft || !p) return;
+      const nextMode = e.target.value;
+      p.mode = nextMode;
+      if (nextMode !== 'transparent') draft.vlan_filtering = true;
+      if (nextMode === 'transparent' || nextMode === 'access') {
+        p.tagged_vlans = [];
+        p.taggedText = '';
+      }
+      if (nextMode === 'transparent' && draft.ports.every((x) => x.mode === 'transparent')) {
+        draft.vlan_filtering = false;
+      }
+      onDirty();
+      onSync();
+    },
+  });
+
+  const pvidIn = h('input', {
+    type: 'number',
+    class: 'input mono pvlan-pvid-input',
+    min: String(MIN_VLAN_ID),
+    max: String(MAX_VLAN_ID),
+    value: '1',
+    'aria-label': `${portName} PVID`,
+    onInput: () => {
+      const p = findPort();
+      if (!p) return;
+      p.pvid = Number(pvidIn.value);
+      onDirty();
+      onSync();
+    },
+    onChange: () => {
+      const p = findPort();
+      if (!p) return;
+      p.pvid = Number(pvidIn.value);
+      onDirty();
+      onSync();
+    },
+  });
+  const pvidHint = h('span', { class: 'hint mono', hidden: true }, '');
+
+  const chipsHost = h('div', { class: 'pvlan-chips' });
+  const taggedIn = h('input', {
+    type: 'text',
+    class: 'input mono pvlan-tagged-input',
+    value: '',
+    placeholder: '如 43, 85',
+    onInput: () => {
+      const p = findPort();
+      if (!p) return;
+      p.taggedText = taggedIn.value;
+      const parsed = parseTaggedVlansInput(taggedIn.value);
+      if (!parsed.invalid.length) p.tagged_vlans = parsed.vlans;
+      onDirty();
+      onSync();
+    },
+    onChange: () => {
+      const p = findPort();
+      if (!p) return;
+      p.taggedText = taggedIn.value;
+      const parsed = parseTaggedVlansInput(taggedIn.value);
+      if (!parsed.invalid.length) {
+        p.tagged_vlans = parsed.vlans;
+        p.taggedText = parsed.vlans.join(', ');
+        if (!isFocused(taggedIn)) taggedIn.value = p.taggedText;
+      }
+      onDirty();
+      onSync();
+    },
+  });
+  const taggedDash = h('span', { class: 'hint mono' }, '—');
+  const effectBadge = h('span', { class: 'badge badge-muted' }, '全帧透传');
+
+  const tr = h(
+    'tr',
+    { class: 'pvlan-row', 'data-port': portName },
+    h('td', { 'data-label': '物理网口', 'data-col': 'port' },
+      h('div', { class: 'row', style: { gap: '6px', flexWrap: 'wrap' } }, labelEl, speedBadge, linkBadge)),
+    h('td', { 'data-label': '工作模式', 'data-col': 'mode' },
+      h('span', { class: 'pvlan-cell-lbl' }, '工作模式'), modeSel),
+    h('td', { 'data-label': 'PVID', 'data-col': 'pvid' },
+      h('span', { class: 'pvlan-cell-lbl' }, 'PVID (Untagged)'),
+      h('div', { class: 'row', style: { gap: '6px' } }, pvidIn, pvidHint)),
+    h('td', { 'data-label': 'Tagged VLAN', 'data-col': 'tagged' },
+      h('span', { class: 'pvlan-cell-lbl' }, 'Tagged VLAN (最多 16 个)'),
+      chipsHost, taggedIn, taggedDash),
+    h('td', { 'data-label': '转发预览', 'data-col': 'effect' },
+      h('span', { class: 'pvlan-cell-lbl' }, '转发预览'), effectBadge)
+  );
+
+  return {
+    tr, labelEl, speedBadge, linkBadge, linkDot, linkText,
+    modeSel, pvidIn, pvidHint, chipsHost, chipsSig: '', taggedIn, taggedDash, effectBadge,
+  };
+}
+
+export function syncPortVlanRow(ref, p, draft, locked, forceValues, onRemoveTag) {
+  const up = p.carrier === true || String(p.operstate || '').toLowerCase() === 'up';
+  ref.labelEl.textContent = p.label || p.port.toUpperCase();
+  if (p.speed_label) {
+    ref.speedBadge.hidden = false;
+    ref.speedBadge.textContent = p.speed_label;
+  } else {
+    ref.speedBadge.hidden = true;
+    ref.speedBadge.textContent = '';
+  }
+  ref.linkBadge.className = `badge badge-${up ? 'ok' : 'muted'}`;
+  ref.linkDot.className = `status-dot is-${up ? 'ok' : 'muted'}`;
+  ref.linkText.textContent = up ? '已连接' : '未连接';
+
+  ref.modeSel.disabled = locked;
+  if (forceValues || !isFocused(ref.modeSel)) ref.modeSel.value = p.mode;
+
+  const pvidEditable = draft.vlan_filtering && (p.mode === 'access' || p.mode === 'hybrid');
+  ref.pvidIn.hidden = !pvidEditable;
+  ref.pvidIn.disabled = locked || !pvidEditable;
+  if (forceValues || !isFocused(ref.pvidIn)) ref.pvidIn.value = String(p.pvid);
+  ref.pvidHint.hidden = pvidEditable;
+  ref.pvidHint.textContent = pvidEditable ? '' : (p.mode === 'trunk' ? '仅 Tagged' : '透传');
+
+  const allowsTagged = draft.vlan_filtering && (p.mode === 'trunk' || p.mode === 'hybrid');
+  ref.taggedIn.hidden = !allowsTagged;
+  ref.taggedIn.disabled = locked || !allowsTagged;
+  if (forceValues || !isFocused(ref.taggedIn)) ref.taggedIn.value = p.taggedText;
+  ref.taggedDash.hidden = allowsTagged;
+  ref.taggedDash.textContent = allowsTagged ? '' : '—';
+  syncPortRowChips(ref, p, draft, locked, onRemoveTag);
+
+  const effectTxt = summarizePortEffect(p, draft.vlan_filtering, draft.mgmt_vlan);
+  const effectTone = !draft.vlan_filtering || p.mode === 'transparent'
+    ? 'muted'
+    : p.mode === 'hybrid'
+      ? 'info'
+      : p.mode === 'trunk'
+        ? 'warn'
+        : 'ok';
+  ref.effectBadge.className = `badge badge-${effectTone}`;
+  ref.effectBadge.textContent = effectTxt;
+}

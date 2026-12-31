@@ -21,6 +21,7 @@ pub mod ddnsto;
 pub mod device_id;
 pub mod domains_net;
 pub mod domains_ops;
+pub mod ferro_gate;
 pub mod ferro_vault;
 pub mod fttr_oem;
 pub mod gateway_opt;

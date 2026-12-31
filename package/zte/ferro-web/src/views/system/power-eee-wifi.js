@@ -1,0 +1,211 @@
+// SPDX-License-Identifier: GPL-2.0-only
+// System Power Management: Shared LAN EEE, 2.5G->1G Downspeed, Wi-Fi Sleep Schedule & Ports Table
+
+import {
+  h,
+  clearEl,
+  renderAlert,
+  renderBadge,
+  renderDataTable,
+  renderField,
+  renderSwitchRow,
+} from '../../lib/ui-kit.js';
+import { HHMM_RE, fmtGovLabel } from './power-cpu.js';
+
+export function buildPortsTable(lanPorts) {
+  if (!Array.isArray(lanPorts) || !lanPorts.length) return null;
+  return renderDataTable(
+    [
+      { key: 'port', label: '物理网口', mono: true },
+      { key: 'up', label: '链路', render: (r) => renderBadge(r.up ? 'ok' : 'muted', r.up ? `${r.speed_mbps || '--'} Mbps` : '未连接') },
+      {
+        key: 'eee',
+        label: 'EEE 节能',
+        render: (r) =>
+          renderBadge(
+            !r.eee_supported ? 'muted' : r.eee_enabled ? 'ok' : 'info',
+            !r.eee_supported ? r.note || '不支持' : r.eee_enabled == null ? '未核实' : r.eee_enabled ? '已启用' : '未启用'
+          ),
+      },
+      {
+        key: 'downspeed',
+        label: '速率节能',
+        render: (r) => renderBadge(r.downspeed_applied ? 'ok' : 'muted', r.downspeed_applied ? '已限 1G' : r.capable_2p5g ? '2.5G 全速' : '1G 端口'),
+      },
+    ],
+    lanPorts,
+    '未发现可管理物理网口'
+  );
+}
+
+export function createEeeWifiControls({ cfg = {}, caps = {}, locked = false, hasPower = true, includeLowPower = false, onDirty = null }) {
+  const eeeSupported = caps.lan_eee_supported === true;
+  const downspeedSupported = caps.lan_downspeed_supported === true;
+  const wifiSupported = caps.wifi_sleep_supported !== false;
+  let busy = false;
+
+  const lowPowerSw = includeLowPower
+    ? h('input', {
+        type: 'checkbox',
+        class: 'apple-switch',
+        role: 'switch',
+        checked: Boolean(cfg.low_power_mode),
+        disabled: locked || !hasPower,
+        'aria-label': '全局低功耗模式',
+      })
+    : null;
+  if (lowPowerSw) lowPowerSw.checked = Boolean(cfg.low_power_mode);
+
+  const eeeSw = h('input', {
+    type: 'checkbox',
+    class: 'apple-switch',
+    role: 'switch',
+    checked: Boolean(cfg.lan_eee_enabled),
+    disabled: locked || !hasPower || !eeeSupported,
+    'aria-label': '网口绿色以太网 EEE',
+  });
+  eeeSw.checked = Boolean(cfg.lan_eee_enabled);
+
+  const downspeedSw = h('input', {
+    type: 'checkbox',
+    class: 'apple-switch',
+    role: 'switch',
+    checked: Boolean(cfg.lan_downspeed_1g) && downspeedSupported,
+    disabled: locked || !hasPower || !downspeedSupported,
+    'aria-label': '2.5G 网口降速 1G 节能',
+  });
+  downspeedSw.checked = Boolean(cfg.lan_downspeed_1g) && downspeedSupported;
+
+  const wifiSleepSw = h('input', {
+    type: 'checkbox',
+    class: 'apple-switch',
+    role: 'switch',
+    checked: Boolean(cfg.wifi_sleep_enabled) && wifiSupported,
+    disabled: locked || !hasPower || !wifiSupported,
+    'aria-label': 'Wi-Fi 定时休眠开关',
+  });
+  wifiSleepSw.checked = Boolean(cfg.wifi_sleep_enabled) && wifiSupported;
+
+  const startIn = h('input', {
+    class: 'input mono',
+    type: 'time',
+    value: cfg.wifi_sleep_start || '23:00',
+    'aria-label': 'Wi-Fi 休眠开始时间',
+  });
+  startIn.value = cfg.wifi_sleep_start || '23:00';
+
+  const endIn = h('input', {
+    class: 'input mono',
+    type: 'time',
+    value: cfg.wifi_sleep_end || '07:00',
+    'aria-label': 'Wi-Fi 唤醒结束时间',
+  });
+  endIn.value = cfg.wifi_sleep_end || '07:00';
+
+  const syncUi = (nextBusy = busy) => {
+    busy = Boolean(nextBusy);
+    if (lowPowerSw) lowPowerSw.disabled = locked || busy || !hasPower;
+    eeeSw.disabled = locked || busy || !hasPower || !eeeSupported;
+    downspeedSw.disabled = locked || busy || !hasPower || !downspeedSupported;
+    wifiSleepSw.disabled = locked || busy || !hasPower || !wifiSupported;
+    const off = locked || busy || !hasPower || !wifiSupported || !wifiSleepSw.checked;
+    startIn.disabled = off;
+    endIn.disabled = off;
+  };
+  syncUi(false);
+
+  for (const el of [lowPowerSw, eeeSw, downspeedSw, wifiSleepSw].filter(Boolean)) {
+    el.addEventListener('change', () => {
+      onDirty?.();
+      syncUi(busy);
+    });
+  }
+  for (const el of [startIn, endIn]) {
+    el.addEventListener('input', () => onDirty?.());
+    el.addEventListener('change', () => onDirty?.());
+  }
+
+  const validate = () => {
+    if (!hasPower) return '';
+    const startVal = String(startIn.value || '').trim();
+    const endVal = String(endIn.value || '').trim();
+    if (!HHMM_RE.test(startVal) || !HHMM_RE.test(endVal)) {
+      return '请使用 24 小时制 HH:MM（例如 23:00 与 07:00）。';
+    }
+    if (wifiSleepSw.checked && startVal === endVal) {
+      return 'Wi-Fi 休眠开始时间与唤醒时间不能相同。';
+    }
+    return '';
+  };
+
+  const getPayload = (lowPowerOverride = null) => ({
+    low_power_mode: lowPowerOverride != null ? Boolean(lowPowerOverride) : Boolean(lowPowerSw?.checked),
+    ...(eeeSupported ? { lan_eee_enabled: Boolean(eeeSw.checked) } : {}),
+    lan_downspeed_1g: downspeedSupported ? Boolean(downspeedSw.checked) : false,
+    wifi_sleep_enabled: Boolean(wifiSleepSw.checked),
+    wifi_sleep_start: String(startIn.value || '').trim(),
+    wifi_sleep_end: String(endIn.value || '').trim(),
+  });
+
+  const capBadgesHost = h('div', { class: 'row', style: { gap: '6px', flexWrap: 'wrap' } });
+  const portsHost = h('div', { class: 'stack' });
+
+  const renderMeta = (powerData, { showCpuCap = false } = {}) => {
+    const live = powerData?.live && typeof powerData.live === 'object' ? powerData.live : {};
+    const c = powerData?.capabilities && typeof powerData.capabilities === 'object' ? powerData.capabilities : {};
+    const warns = Array.isArray(powerData?.warnings) ? powerData.warnings : [];
+    const lanPorts = Array.isArray(live.lan_ports) ? live.lan_ports : [];
+
+    clearEl(capBadgesHost);
+    if (showCpuCap) {
+      capBadgesHost.appendChild(renderBadge(c.cpufreq_supported ? 'ok' : 'muted', c.cpufreq_supported ? `CPU ${fmtGovLabel(live.cpu_governor)}` : 'CPU 调频不可用'));
+    }
+    capBadgesHost.appendChild(renderBadge(c.lan_eee_supported ? 'ok' : 'muted', c.lan_eee_supported ? '网口 EEE 可用' : '网口 EEE 驱动未支持'));
+    capBadgesHost.appendChild(renderBadge(c.lan_downspeed_supported ? 'info' : 'muted', c.lan_downspeed_supported ? '支持 2.5G 降速 1G' : '无 2.5G 可降速口'));
+    capBadgesHost.appendChild(
+      renderBadge(
+        c.wifi_sleep_supported !== false ? (live.wifi_sleep_cron_installed ? 'ok' : 'info') : 'muted',
+        c.wifi_sleep_supported !== false ? (live.wifi_sleep_cron_installed ? 'Wi-Fi 休眠定时已安装' : 'Wi-Fi 休眠待启用') : '无 Wi-Fi 模块'
+      )
+    );
+
+    clearEl(portsHost);
+    for (const w of warns) portsHost.appendChild(renderAlert('warn', '硬件能力提示', w));
+    const tbl = buildPortsTable(lanPorts);
+    if (tbl) portsHost.appendChild(tbl);
+  };
+
+  const switchesGrid = h(
+    'div',
+    { class: 'stack-sm' },
+    lowPowerSw
+      ? renderSwitchRow(
+          '全局低功耗模式',
+          eeeSupported ? '联动切换 CPU 动态节能调频与网口 EEE 节能' : '切换 CPU 动态节能调频，网口 EEE 状态不可核验',
+          lowPowerSw
+        )
+      : null,
+    renderSwitchRow(
+      '网口绿色以太网 (EEE)',
+      eeeSupported ? '空闲时降低物理电口收发功耗（不支持的端口将跳过）' : '当前驱动未报告支持 EEE 的网口，开关已停用',
+      eeeSw
+    ),
+    renderSwitchRow(
+      '2.5G 网口降速 1G 节能',
+      downspeedSupported ? '将 2.5G 电口协商上限限制为 1000M 以降低高负载温升与功耗' : '当前设备未检出支持降速的 2.5G 物理电口',
+      downspeedSw
+    ),
+    h(
+      'div',
+      { class: 'soft-panel stack', style: { gap: '10px' } },
+      renderSwitchRow(
+        'Wi-Fi 定时休眠',
+        wifiSupported ? '按设定时段自动关闭与恢复无线射频，不影响其他计划任务' : '当前设备未检出 Wi-Fi 无线模块',
+        wifiSleepSw
+      ),
+      h('div', { class: 'grid-2' }, renderField('Wi-Fi 每日休眠开始 (HH:MM)', startIn, '定时关闭无线射频'), renderField('Wi-Fi 每日唤醒恢复 (HH:MM)', endIn, '定时恢复无线射频'))
+    )
+  );
+
+  return { switchesGrid, capBadgesHost, portsHost, syncUi, validate, getPayload, renderMeta };
+}

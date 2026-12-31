@@ -1,0 +1,156 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
+/* FerroOS 6.5.0 — Shell: Boot Splash, Main Frame, View Host Container & Login Screen */
+
+/* Boot Splash */
+.app-boot {
+  min-height: 100dvh;
+  display: grid;
+  place-items: center;
+  background-color: var(--el-0-solid);
+  background-image: var(--el-0-gradient);
+}
+.boot-splash {
+  text-align: center;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: var(--sp-2);
+}
+.boot-logo {
+  display: block;
+  margin: 0 auto 8px;
+  filter: drop-shadow(0 8px 18px rgba(0, 113, 227, 0.24));
+}
+.boot-mark { font-size: var(--t-kpi); font-weight: 700; letter-spacing: -0.025em; color: var(--ink-1); }
+.boot-sub { font-size: var(--t-body); color: var(--ink-3); }
+
+/* Primary Workbench Frame */
+.wb-root {
+  position: relative;
+  width: 100%;
+  min-height: 100dvh;
+  display: flex;
+  flex-direction: row;
+  align-items: stretch;
+  padding: 16px;
+  gap: 16px;
+}
+.wb-main-col {
+  flex: 1 1 0;
+  min-width: 0;
+  width: 100%;
+  max-width: 100%;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+.view-host {
+  container: page / inline-size;
+  width: 100%;
+  max-width: 100%;
+  flex: 1 1 auto;
+  min-width: 0;
+  padding: 0 0 18px;
+  display: flex;
+  flex-direction: column;
+  overflow-x: clip;
+}
+.view-host[data-enter] > .stack > :nth-child(-n+6),
+.view-host[data-enter] *:is(.home-grid, .dual-panel-grid, .grid-2, .grid-3, .grid-4, .fg-kpi-strip, .stat-grid) > * {
+  animation: forgeRise 0.18s var(--spring) backwards;
+}
+@media (min-width: 1121px) {
+  .wb-root { padding-bottom: 14px; }
+  .view-host { padding-bottom: 4px; }
+  .view-host > .stack { justify-content: flex-start; }
+  .view-host .card-body > .stack > :is(.form-grid, .kv-list) { align-content: start; align-items: start; }
+}
+
+/* Lock-Screen Liquid Glass Login View */
+.login-page {
+  min-height: 100dvh;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 24px 16px;
+}
+.login-platter,
+.login-card {
+  width: 100%;
+  max-width: 404px;
+  padding: clamp(22px, 6vw, 32px);
+  border-radius: var(--r-xl);
+  background: var(--el-2-glass);
+  backdrop-filter: var(--el-2-blur);
+  -webkit-backdrop-filter: var(--el-2-blur);
+  box-shadow: var(--el-2-shadow), var(--el-3-shadow);
+  border: 1px solid var(--el-1-border);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  text-align: center;
+  gap: 18px;
+}
+.login-card.is-shake { animation: forgeShake 0.34s ease; }
+.bench-brand {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  width: 100%;
+  padding-bottom: 16px;
+  border-bottom: 1px solid var(--el-1-hairline);
+  text-align: left;
+}
+.login-emblem {
+  width: 52px;
+  height: 52px;
+  flex: none;
+  filter: drop-shadow(0 8px 18px rgba(0, 113, 227, 0.22));
+}
+.login-brand-head {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 3px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.login-title {
+  font-size: 22px;
+  font-weight: 700;
+  letter-spacing: -0.025em;
+  color: var(--ink-1);
+  line-height: 1.15;
+}
+.login-sub { font-size: var(--t-caption); color: var(--ink-2); }
+.bench-login-label { text-align: left; width: 100%; font-weight: var(--fw-semi); font-size: var(--t-caption); color: var(--ink-2); }
+.login-err-wrap { width: 100%; text-align: left; }
+.login-form-fields {
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  text-align: left;
+}
+.login-input {
+  width: 100%;
+  min-height: 46px;
+  padding: 0 14px;
+  border-radius: var(--r-md);
+  border: 1px solid var(--el-1-border-strong);
+  background: var(--input-bg);
+  color: var(--ink-1);
+  font-size: 16px;
+  outline: none;
+  transition: border-color 0.15s ease, box-shadow 0.15s ease;
+}
+.login-input:focus { border-color: var(--accent); box-shadow: var(--ring); }
+.login-empty-hint { font-size: var(--t-micro); color: var(--ok-text); font-weight: var(--fw-med); }
+.login-submit {
+  width: 100%;
+  min-height: 44px;
+  height: 44px;
+  border-radius: var(--r-md);
+  font-size: 14px;
+  font-weight: var(--fw-semi);
+}

@@ -2747,7 +2747,8 @@ pub fn handle_fttr_laser_req(
             None => "status".to_string(),
         }
     });
-    execute_fttr_laser_action(&action, sysroot, board, request_id)
+    let auto_mesh = extract_json_bool(body_str, "auto_mesh").unwrap_or(true);
+    execute_fttr_laser_action_with_opts(&action, auto_mesh, sysroot, board, request_id)
 }
 
 pub fn handle_fttr_laser(
@@ -2755,11 +2756,12 @@ pub fn handle_fttr_laser(
     board: &BoardCapabilities,
     request_id: &str,
 ) -> HttpResponse {
-    execute_fttr_laser_action("status", sysroot, board, request_id)
+    execute_fttr_laser_action_with_opts("status", false, sysroot, board, request_id)
 }
 
-fn execute_fttr_laser_action(
+fn execute_fttr_laser_action_with_opts(
     action: &str,
+    auto_mesh: bool,
     sysroot: Option<&Path>,
     board: &BoardCapabilities,
     request_id: &str,
@@ -3296,6 +3298,11 @@ fn execute_fttr_laser_action(
     let service_running = ownership.holder_alive;
     let start_not_alive = live && matches!(action, "start" | "laser_on") && !service_running;
     let action_ok = exit_code == 0 && !start_not_alive;
+    let mesh_linked = if action == "start" && action_ok && auto_mesh {
+        crate::zmesh::ensure_zmesh_linked_for_fttr(sysroot)
+    } else {
+        false
+    };
     if start_not_alive {
         detail = format!(
             "FTTR OLT action '{action}' command exited 0, but controller daemon is not running"
@@ -3414,6 +3421,9 @@ fn execute_fttr_laser_action(
     }
     w.kv_bool("configured_enabled", configured_enabled);
     w.kv_bool("service_running", service_running);
+    if action == "start" {
+        w.kv_bool("mesh_linked", mesh_linked);
+    }
     w.kv_bool("executed", executed);
     w.kv_i64("exit_code", exit_code as i64);
     w.kv_str("message", &detail);
@@ -4596,6 +4606,21 @@ mod tests {
         assert_eq!(r_unsup.status, 409);
         assert!(String::from_utf8_lossy(&r_unsup.body).contains("BOARD_CAPABILITY_UNSUPPORTED"));
 
+        // Seed realistic factory zmesh (placeholder SSID + trailing node section + user_disabled)
+        // and encrypted primary /etc/config/wireless so auto_mesh exercises full credential seeding,
+        // section preservation, and 0600 secret permissions.
+        fs::create_dir_all(dir.join("etc/config")).unwrap();
+        fs::write(
+            dir.join("etc/config/wireless"),
+            "config wifi-device 'radio1'\n\toption band '5g'\n\nconfig wifi-iface 'default_radio1'\n\toption device 'radio1'\n\toption network 'lan'\n\toption mode 'ap'\n\toption ssid 'FerroHome'\n\toption encryption 'sae-mixed'\n\toption key 'SuperSecret123'\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("etc/config/zmesh"),
+            "config zmesh 'global'\n\toption enabled '0'\n\toption user_disabled '1'\n\toption ssid 'ZMesh'\n\toption passphrase ''\n\nconfig node 'study'\n\toption mac '90:b9:42:a6:d8:8e'\n\toption room '书房'\n",
+        )
+        .unwrap();
+
         let s17 = BoardCapabilities::g100s_17n3();
         let n6 = BoardCapabilities::g100p_17n6();
         for board in [&n6, &s17] {
@@ -4611,8 +4636,49 @@ mod tests {
                 let body = String::from_utf8_lossy(&resp.body);
                 assert!(body.contains(&format!(r#""action":"{act}""#)));
                 assert!(body.contains(r#""executed":false"#)); // sysroot test mode never runs live cmds
+                if act == "start" {
+                    assert!(body.contains(r#""mesh_linked":true"#), "{body}");
+                }
             }
         }
+        let zmesh_path = dir.join("etc/config/zmesh");
+        let zmesh_uci = fs::read_to_string(&zmesh_path).unwrap_or_default();
+        assert!(zmesh_uci.contains("option enabled '1'"), "{zmesh_uci}");
+        assert!(zmesh_uci.contains("option user_disabled '0'"), "{zmesh_uci}");
+        assert!(zmesh_uci.contains("option fttr_auto_enroll '1'"), "{zmesh_uci}");
+        assert!(zmesh_uci.contains("option oem_direct_pair '1'"), "{zmesh_uci}");
+        assert!(zmesh_uci.contains("option ssid 'FerroHome'"), "placeholder SSID must be seeded from primary Wi-Fi: {zmesh_uci}");
+        assert!(zmesh_uci.contains("option passphrase 'SuperSecret123'"), "{zmesh_uci}");
+        assert!(zmesh_uci.contains("config node 'study'"), "trailing node section must stay intact: {zmesh_uci}");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&zmesh_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "zmesh UCI must enforce 0600 permissions");
+        }
+        // Respects explicit auto_mesh:false opt-out, plus arch_mode=prplmesh & role=agent refusal.
+        let req_opt_out = make_req(
+            "POST",
+            "/api/wireless/fttr/laser",
+            "",
+            r#"{"action":"start","confirm":true,"auto_mesh":false}"#,
+        );
+        let r_opt_out = handle_fttr_laser_req(&req_opt_out, Some(&dir), &s17, "req-fttr-optout");
+        assert_eq!(r_opt_out.status, 200);
+        assert!(String::from_utf8_lossy(&r_opt_out.body).contains(r#""mesh_linked":false"#));
+
+        fs::write(
+            &zmesh_path,
+            "config zmesh 'global'\n\toption enabled '1'\n\toption role 'agent'\n\toption ssid 'FerroHome'\n\toption passphrase 'SuperSecret123'\n",
+        )
+        .unwrap();
+        assert!(!crate::zmesh::ensure_zmesh_linked_for_fttr(Some(&dir)));
+        fs::write(
+            &zmesh_path,
+            "config zmesh 'global'\n\toption enabled '1'\n\toption arch_mode 'prplmesh'\n\toption ssid 'FerroHome'\n\toption passphrase 'SuperSecret123'\n",
+        )
+        .unwrap();
+        assert!(!crate::zmesh::ensure_zmesh_linked_for_fttr(Some(&dir)));
 
         let bad_req = make_req(
             "POST",

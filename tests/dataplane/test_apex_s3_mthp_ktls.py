@@ -181,11 +181,19 @@ class ApexS3MthpKtlsTests(unittest.TestCase):
             (thp / "defrag").write_text("always\n", encoding="utf-8")
             (thp / "hugepages-64kB/enabled").write_text("inherit\n", encoding="utf-8")
             (thp / "hugepages-2048kB/enabled").write_text("always\n", encoding="utf-8")
+            min_free = Path(tmp) / "min_free_kbytes"
+            min_free.write_text("18160\n", encoding="utf-8")
+            zram_conf = ROOT / "target/linux/zte/zx279133/base-files/etc/sysctl.d/90-g100s-zram.conf"
 
             harness = body + "\nis_zx279132_soc() { return 1; }\nboot\n"
             res = subprocess.run(
                 ["sh", "-c", harness],
-                env={"PATH": "/usr/bin:/bin", "THP_SYSFS_ROOT": str(thp)},
+                env={
+                    "PATH": "/usr/bin:/bin",
+                    "THP_SYSFS_ROOT": str(thp),
+                    "VM_MIN_FREE_KBYTES_PATH": str(min_free),
+                    "ZRAM_SYSCTL_CONF": str(zram_conf),
+                },
                 text=True,
                 capture_output=True,
                 check=False,
@@ -195,11 +203,17 @@ class ApexS3MthpKtlsTests(unittest.TestCase):
             self.assertEqual((thp / "defrag").read_text(encoding="utf-8").strip(), "madvise")
             self.assertEqual((thp / "hugepages-64kB/enabled").read_text(encoding="utf-8").strip(), "always")
             self.assertEqual((thp / "hugepages-2048kB/enabled").read_text(encoding="utf-8").strip(), "never")
+            self.assertEqual(min_free.read_text(encoding="utf-8").strip(), "12288")
 
-            # Missing THP sysfs must still succeed cleanly (idempotent & non-fatal)
+            # Missing THP sysfs & sysctl files must still succeed cleanly (idempotent & non-fatal)
             res_missing = subprocess.run(
                 ["sh", "-c", body + "\nis_zx279132_soc() { return 1; }\nstart\n"],
-                env={"PATH": "/usr/bin:/bin", "THP_SYSFS_ROOT": str(Path(tmp) / "nonexistent")},
+                env={
+                    "PATH": "/usr/bin:/bin",
+                    "THP_SYSFS_ROOT": str(Path(tmp) / "nonexistent"),
+                    "VM_MIN_FREE_KBYTES_PATH": str(Path(tmp) / "nonexistent_min_free"),
+                    "ZRAM_SYSCTL_CONF": str(Path(tmp) / "nonexistent_zram.conf"),
+                },
                 text=True,
                 capture_output=True,
                 check=False,

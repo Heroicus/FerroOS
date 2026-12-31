@@ -1,20 +1,12 @@
 // SPDX-License-Identifier: GPL-2.0-only
 // FerroOS OEM Parity Track 8 — Behavior Control Panel
-// URL/Domain Filter + MAC Access Control + IP 5-Tuple Filter + Max Client Limit
+// P0 Fix: per-section dirty tracking { url, mac, limit, tuple } so saving one section NEVER clobbers unsaved drafts in another.
 
 import {
-  h,
-  clearEl,
-  renderAlert,
-  renderButton,
-  renderTabs,
+  h, clearEl, renderAlert, renderButton, renderTabs,
 } from '../../lib/ui-kit.js';
-import {
-  renderUrlPanel,
-  renderMacPanel,
-  renderTuplePanel,
-  renderLimitPanel,
-} from './behavior-filter-panels.js';
+import { renderUrlPanel } from './bf-web-panels.js';
+import { renderMacPanel, renderTuplePanel, renderLimitPanel } from './bf-access-panels.js';
 
 const MAX_DOMAINS = 128;
 const MAX_MACS = 128;
@@ -42,9 +34,7 @@ export function sanitizeDomainInput(raw) {
   const schemeIdx = rest.indexOf('://');
   if (schemeIdx >= 0) {
     const scheme = rest.slice(0, schemeIdx).toLowerCase();
-    if (scheme !== 'http' && scheme !== 'https') {
-      return { error: `仅支持 http/https 或纯域名：${s}` };
-    }
+    if (scheme !== 'http' && scheme !== 'https') return { error: `仅支持 http/https 或纯域名：${s}` };
     rest = rest.slice(schemeIdx + 3);
   }
   const authority = rest.split(/[/?#]/)[0] || '';
@@ -53,9 +43,7 @@ export function sanitizeDomainInput(raw) {
   const colonIdx = authority.indexOf(':');
   if (colonIdx >= 0) {
     const portStr = authority.slice(colonIdx + 1);
-    if (!/^\d+$/.test(portStr) || +portStr < 1 || +portStr > 65535) {
-      return { error: `端口无效：${s}` };
-    }
+    if (!/^\d+$/.test(portStr) || +portStr < 1 || +portStr > 65535) return { error: `端口无效：${s}` };
     host = authority.slice(0, colonIdx);
   }
   host = host.replace(/^\*\./, '').replace(/\.$/, '').toLowerCase();
@@ -76,17 +64,10 @@ export function sanitizeDomainInput(raw) {
 
 export function normalizeMacInput(raw) {
   const s = String(raw ?? '').trim().toUpperCase();
-  if (!MAC_COLON_RE.test(s) && !MAC_DASH_RE.test(s)) {
-    return { error: `无效 MAC 地址：${raw}` };
-  }
+  if (!MAC_COLON_RE.test(s) && !MAC_DASH_RE.test(s)) return { error: `无效 MAC 地址：${raw}` };
   const norm = s.replace(/-/g, ':');
-  if (norm === '00:00:00:00:00:00' || norm === 'FF:FF:FF:FF:FF:FF') {
-    return { error: `不允许全零或广播 MAC：${norm}` };
-  }
-  const firstOctet = parseInt(norm.slice(0, 2), 16);
-  if ((firstOctet & 1) !== 0) {
-    return { error: `不允许组播 MAC：${norm}` };
-  }
+  if (norm === '00:00:00:00:00:00' || norm === 'FF:FF:FF:FF:FF:FF') return { error: `不允许全零或广播 MAC：${norm}` };
+  if ((parseInt(norm.slice(0, 2), 16) & 1) !== 0) return { error: `不允许组播 MAC：${norm}` };
   return { mac: norm };
 }
 
@@ -95,19 +76,14 @@ function validateIpOrCidr(raw, label) {
   if (!s) return { value: '', family: null };
   const parts = s.split('/');
   if (parts.length > 2) return { error: `${label} 格式无效` };
-  const ip = parts[0];
-  const pfx = parts.length === 2 ? parts[1] : null;
+  const ip = parts[0], pfx = parts.length === 2 ? parts[1] : null;
   const m4 = ip.match(IPV4_RE);
   if (m4 && m4.slice(1).every((x) => +x <= 255)) {
-    if (pfx !== null && (!/^\d+$/.test(pfx) || +pfx > 32)) {
-      return { error: `${label} IPv4 掩码须在 0-32` };
-    }
+    if (pfx !== null && (!/^\d+$/.test(pfx) || +pfx > 32)) return { error: `${label} IPv4 掩码须在 0-32` };
     return { value: s, family: 'v4' };
   }
   if (ip.includes(':') && /^[0-9a-fA-F:]+$/.test(ip) && !ip.includes(':::') && !/::.*::/.test(ip)) {
-    if (pfx !== null && (!/^\d+$/.test(pfx) || +pfx > 128)) {
-      return { error: `${label} IPv6 掩码须在 0-128` };
-    }
+    if (pfx !== null && (!/^\d+$/.test(pfx) || +pfx > 128)) return { error: `${label} IPv6 掩码须在 0-128` };
     return { value: s, family: 'v6' };
   }
   return { error: `${label} 地址无效` };
@@ -120,9 +96,7 @@ export function validateTupleRuleInput(rule) {
   if (src.error) return src;
   const dst = validateIpOrCidr(rule?.dst_ip, '目的 IP');
   if (dst.error) return dst;
-  if (src.family && dst.family && src.family !== dst.family) {
-    return { error: '源 IP 与目的 IP 不能混用 IPv4 和 IPv6' };
-  }
+  if (src.family && dst.family && src.family !== dst.family) return { error: '源 IP 与目的 IP 不能混用 IPv4 和 IPv6' };
   const proto = String(rule?.proto ?? 'any').trim().toLowerCase();
   if (!['any', 'tcp', 'udp', 'icmp'].includes(proto)) return { error: '无效协议类型' };
   const port = String(rule?.dst_port ?? '').trim();
@@ -130,32 +104,20 @@ export function validateTupleRuleInput(rule) {
     if (proto === 'icmp') return { error: 'ICMP 协议不支持指定目的端口' };
     if (port.includes('-')) {
       const [loS, hiS, extra] = port.split('-');
-      if (extra !== undefined || !/^\d+$/.test(loS) || !/^\d+$/.test(hiS)) {
-        return { error: '端口范围格式无效（示例：8000-8080）' };
-      }
+      if (extra !== undefined || !/^\d+$/.test(loS) || !/^\d+$/.test(hiS)) return { error: '端口范围格式无效（示例：8000-8080）' };
       const lo = +loS, hi = +hiS;
-      if (!(lo >= 1 && hi <= 65535 && lo < hi)) {
-        return { error: '端口范围须满足 1 <= 起始 < 结束 <= 65535' };
-      }
+      if (!(lo >= 1 && hi <= 65535 && lo < hi)) return { error: '端口范围须满足 1 <= 起始 < 结束 <= 65535' };
     } else if (!/^\d+$/.test(port) || +port < 1 || +port > 65535) {
       return { error: '端口须为 1-65535 整数或范围' };
     }
   }
   const action = String(rule?.action ?? 'drop').trim().toLowerCase();
   if (action !== 'drop' && action !== 'accept') return { error: '动作仅支持 drop 或 accept' };
-  if (!src.value && !dst.value && proto === 'any' && !port) {
-    return { error: '至少需指定源 IP、目的 IP、协议或目的端口之一' };
-  }
+  if (!src.value && !dst.value && proto === 'any' && !port) return { error: '至少需指定源 IP、目的 IP、协议或目的端口之一' };
   return {
     rule: {
       ...(rule?.id ? { id: String(rule.id) } : {}),
-      name,
-      enabled: rule?.enabled !== false,
-      src_ip: src.value,
-      dst_ip: dst.value,
-      proto,
-      dst_port: port,
-      action,
+      name, enabled: rule?.enabled !== false, src_ip: src.value, dst_ip: dst.value, proto, dst_port: port, action,
     },
   };
 }
@@ -166,20 +128,8 @@ function defaultState() {
     mac_filter: { enabled: false, mode: 'blacklist', macs: [], max_macs: MAX_MACS },
     tuple_rules: [],
     max_tuple_rules: MAX_TUPLE_RULES,
-    client_limit: {
-      enabled: false,
-      max_clients: 150,
-      effective_limit: 150,
-      dhcp_start: 100,
-      dhcp_limit: 150,
-      max_available: 154,
-      clamped: false,
-    },
-    runtime: {
-      nft_active: false,
-      dnsmasq_active: false,
-      anti_lockout_forward_only: true,
-    },
+    client_limit: { enabled: false, max_clients: 150, effective_limit: 150, dhcp_start: 100, dhcp_limit: 150, max_available: 154, clamped: false },
+    runtime: { nft_active: false, dnsmasq_active: false, anti_lockout_forward_only: true },
   };
 }
 
@@ -200,10 +150,7 @@ export function createBehaviorFilterPanel(ctx, initialClients = [], opts = {}) {
   root.appendChild(bodyHost);
 
   let activeTab = opts?.initialTab || (layoutMode === 'access' ? 'mac' : 'url');
-  let loaded = false;
-  let loading = false;
-  let loadErr = '';
-  let saving = false;
+  let loaded = false, loading = false, loadErr = '', saving = false;
   let lastClientsSig = clientsSignature(arr(initialClients));
   let lastReplay = isReplay(ctx);
   let macInPlaceRefresh = null;
@@ -212,6 +159,7 @@ export function createBehaviorFilterPanel(ctx, initialClients = [], opts = {}) {
   const st = {
     clients: arr(initialClients),
     data: defaultState(),
+    dirty: { url: false, mac: false, limit: false, tuple: false },
     urlDraft: { enabled: false, mode: 'blacklist', domains: [] },
     macDraft: { enabled: false, mode: 'blacklist', macs: [] },
     limitDraft: { enabled: false, max_clients: 150 },
@@ -221,7 +169,8 @@ export function createBehaviorFilterPanel(ctx, initialClients = [], opts = {}) {
     macInputVal: '',
   };
 
-  const applyServerSnapshot = (res) => {
+  // P0 Fix: Only sync drafts for sections that were just saved or are clean (never clobber dirty sibling sections!).
+  const applyServerSnapshot = (res, savedSections = null) => {
     if (!res || typeof res !== 'object') return;
     const def = defaultState();
     st.data = {
@@ -232,20 +181,20 @@ export function createBehaviorFilterPanel(ctx, initialClients = [], opts = {}) {
       client_limit: { ...def.client_limit, ...(res.client_limit || {}) },
       runtime: { ...def.runtime, ...(res.runtime || {}) },
     };
-    st.urlDraft = {
-      enabled: Boolean(st.data.url_filter.enabled),
-      mode: st.data.url_filter.mode || 'blacklist',
-      domains: [...st.data.url_filter.domains],
-    };
-    st.macDraft = {
-      enabled: Boolean(st.data.mac_filter.enabled),
-      mode: st.data.mac_filter.mode || 'blacklist',
-      macs: [...st.data.mac_filter.macs],
-    };
-    st.limitDraft = {
-      enabled: Boolean(st.data.client_limit.enabled),
-      max_clients: Number(st.data.client_limit.max_clients || 150),
-    };
+    const syncSection = (key) => (!savedSections && !st.dirty[key]) || Boolean(savedSections?.has(key));
+    if (syncSection('url')) {
+      st.dirty.url = false;
+      st.urlDraft = { enabled: Boolean(st.data.url_filter.enabled), mode: st.data.url_filter.mode || 'blacklist', domains: [...st.data.url_filter.domains] };
+    }
+    if (syncSection('mac')) {
+      st.dirty.mac = false;
+      st.macDraft = { enabled: Boolean(st.data.mac_filter.enabled), mode: st.data.mac_filter.mode || 'blacklist', macs: [...st.data.mac_filter.macs] };
+    }
+    if (syncSection('limit')) {
+      st.dirty.limit = false;
+      st.limitDraft = { enabled: Boolean(st.data.client_limit.enabled), max_clients: Number(st.data.client_limit.max_clients || 150) };
+    }
+    if (savedSections?.has('tuple')) st.dirty.tuple = false;
   };
 
   async function savePatch(patch, okText, errBox, btnEl = null) {
@@ -253,12 +202,15 @@ export function createBehaviorFilterPanel(ctx, initialClients = [], opts = {}) {
     saving = true;
     if (btnEl) btnEl.disabled = true;
     if (errBox) clearEl(errBox);
+    const savedSections = new Set();
+    if (patch?.url_filter) savedSections.add('url');
+    if (patch?.mac_filter) savedSections.add('mac');
+    if (patch?.client_limit) savedSections.add('limit');
+    if (patch?.tuple_rules) savedSections.add('tuple');
     try {
       const res = await ctx.api.post('/api/clients/behavior-filter', patch);
-      if (res?.ok === false || res?.error) {
-        throw new Error(res.message || res.error || '保存失败');
-      }
-      applyServerSnapshot(res);
+      if (res?.ok === false || res?.error) throw new Error(res.message || res.error || '保存失败');
+      applyServerSnapshot(res, savedSections);
       loaded = true;
       loadErr = '';
       ctx.store?.toast?.(okText || res?.message || '已保存并生效', 'ok');
@@ -281,7 +233,7 @@ export function createBehaviorFilterPanel(ctx, initialClients = [], opts = {}) {
     loadErr = '';
     try {
       const res = await ctx.api.get('/api/clients/behavior-filter');
-      applyServerSnapshot(res);
+      applyServerSnapshot(res, null);
       loaded = true;
     } catch (err) {
       loadErr = errMsg(err);
@@ -291,15 +243,7 @@ export function createBehaviorFilterPanel(ctx, initialClients = [], opts = {}) {
     }
   }
 
-  const bf = {
-    st,
-    defaultState,
-    sanitizeDomainInput,
-    normalizeMacInput,
-    validateTupleRuleInput,
-    savePatch,
-    paint: () => paint(),
-  };
+  const bf = { st, defaultState, sanitizeDomainInput, normalizeMacInput, validateTupleRuleInput, savePatch, paint: () => paint() };
 
   function paint() {
     const rep = isReplay(ctx);
@@ -309,8 +253,7 @@ export function createBehaviorFilterPanel(ctx, initialClients = [], opts = {}) {
     if (loadErr) {
       statusHost.appendChild(el('div', 'alert alert-warn spread',
         el('div', 0, el('strong', 'alert-title', '行为控制状态读取失败'), el('div', 'alert-body', loadErr)),
-        renderButton('重试', 'btn-sm', load)
-      ));
+        renderButton('重试', 'btn-sm', load)));
     }
 
     if (layoutMode === 'tabs') {
@@ -320,10 +263,7 @@ export function createBehaviorFilterPanel(ctx, initialClients = [], opts = {}) {
         { id: 'mac', label: `MAC 访问控制 (${st.data.mac_filter.macs.length})` },
         { id: 'tuple', label: `IP 五元组 (${st.data.tuple_rules.length})` },
         { id: 'limit', label: `最大接入数 (${st.data.client_limit.enabled ? st.data.client_limit.effective_limit : '不限'})` },
-      ], activeTab, (id) => {
-        activeTab = id;
-        paint();
-      });
+      ], activeTab, (id) => { activeTab = id; paint(); });
       bar.className = 'subtabs sym-subtabs';
       tabHost.appendChild(bar);
     }
@@ -334,10 +274,7 @@ export function createBehaviorFilterPanel(ctx, initialClients = [], opts = {}) {
       bodyHost.appendChild(el('div', 'empty-box', '正在读取接入与过滤策略…'));
       return;
     }
-    if (layoutMode === 'web') {
-      bodyHost.appendChild(renderUrlPanel(bf, rep));
-      return;
-    }
+    if (layoutMode === 'web') { bodyHost.appendChild(renderUrlPanel(bf, rep)); return; }
     if (layoutMode === 'access') {
       const mac = renderMacPanel(bf, rep);
       macInPlaceRefresh = mac.refreshDynamic;
@@ -366,27 +303,17 @@ export function createBehaviorFilterPanel(ctx, initialClients = [], opts = {}) {
   const ready = load();
 
   return {
-    root,
-    ready,
-    reload: load,
-    isBusy: () => saving,
+    root, ready, reload: load,
+    isBusy: () => saving || Object.values(st.dirty).some(Boolean),
     getState: () => st.data,
-    setTab(id) {
-      activeTab = id;
-      paint();
-    },
+    setTab(id) { activeTab = id; paint(); },
     sync(nextClients) {
       const sig = clientsSignature(nextClients);
       const repNow = isReplay(ctx);
       st.clients = arr(nextClients);
-      if (repNow !== lastReplay) {
-        lastClientsSig = sig;
-        paint();
-        return;
-      }
+      if (repNow !== lastReplay) { lastClientsSig = sig; paint(); return; }
       if (sig !== lastClientsSig) {
         lastClientsSig = sig;
-        // Update ONLY the online client pills & table in-place, never rebuilding macIn/modeSel!
         if ((layoutMode === 'access' || activeTab === 'mac') && macInPlaceRefresh) macInPlaceRefresh();
       }
     },

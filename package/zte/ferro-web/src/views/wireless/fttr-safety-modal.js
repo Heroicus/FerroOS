@@ -1,0 +1,172 @@
+// SPDX-License-Identifier: GPL-2.0-only
+// FerroOS 6.5.0 FTTR 1490nm Safety Confirmation Modal & 0/1/3/8s Readback Closure
+// Layer 1 (depends only on ui-kit, optical-scale & shared/ leaf modules).
+
+import { h, renderAlert as alrt, renderBadge as bdg, renderSwitchRow as swRow } from '../../lib/ui-kit.js';
+import { parseOpticalDbm } from '../../lib/optical-scale.js';
+import { FTTR_LASER_API, verifyLaserActionReadback } from './shared/laser-state.js';
+import { assertWirelessOk } from './shared/receipts.js';
+
+const mkBtn = (label, cls, dis, onClick) =>
+  h('button', { type: 'button', class: cls ? `btn ${cls}` : 'btn', disabled: Boolean(dis), onClick }, label);
+
+const kvList = (rows) =>
+  h('dl', { class: 'kv-list' }, ...rows.filter(Boolean).flatMap(([k, v, m]) => [h('dt', null, k), h('dd', m ? { class: 'mono' } : null, v)]));
+
+const autoLabel = (enabled) => (enabled == null ? '未上报' : enabled ? '已开启' : '已关闭');
+
+function fmtDbm(v) {
+  const n = parseOpticalDbm(v);
+  return n == null ? '未采样' : `${n.toFixed(2)} dBm`;
+}
+
+const ACTION_CONFIG = {
+  start: {
+    title: '启用 FTTR 服务并开启下行激光',
+    btnText: '确认启用并开启激光',
+    btnClass: 'btn btn-primary',
+    alertTone: 'warn',
+    alertTitle: '不可见红外激光安全确认（Class 1M / 1490nm）',
+    alertBody: '启用后将开启开机自启、启动 FTTR 主控服务并点亮下行光口激光。请确认下行光纤跳线已牢固插入且无裸露端面，严禁直视光口。',
+    requireEyeCheck: true,
+    okToast: '已受理启用 FTTR 光口，正在执行硬件读回核验…',
+  },
+  laser_on: {
+    title: '开启 FTTR 下行激光',
+    btnText: '确认开启下行激光',
+    btnClass: 'btn btn-primary',
+    alertTone: 'warn',
+    alertTitle: '不可见红外激光安全确认（1490nm）',
+    alertBody: '即将恢复下行光口激光发射，请确认光纤跳线连接稳固且无裸露端面，严禁直视光口。',
+    requireEyeCheck: true,
+    okToast: '已受理开启下行激光，正在执行硬件读回核验…',
+  },
+  laser_off: {
+    title: '仅关闭下行激光（保持服务在线）',
+    btnText: '仅关闭下行激光',
+    btnClass: 'btn btn-danger',
+    alertTone: 'warn',
+    alertTitle: '仅切断下行激光发射（不停止控制服务）',
+    alertBody: '关闭下行激光后从光猫将暂时离线，控制服务与开机自启配置保持不变。拔插尾纤前请先核对状态栏读回确认，仍切勿直视光口。',
+    requireEyeCheck: false,
+    okToast: '已受理关闭下行激光，正在执行硬件读回核验…',
+  },
+  stop: {
+    title: '停用 FTTR 服务（彻底关闭）',
+    btnText: '确认彻底停用 FTTR',
+    btnClass: 'btn btn-danger',
+    alertTone: 'danger',
+    alertTitle: '关闭激光、停止控制服务并取消开机自启',
+    alertBody: '将立即切断下行激光、停止 FTTR 控制服务并设为开机不自启，所有下挂从光猫将离线。临时维护可使用「仅关闭下行激光」。',
+    requireEyeCheck: false,
+    okToast: '已受理停用 FTTR 服务，正在执行硬件读回核验…',
+  },
+};
+
+export function openSafetyConfirmModal(ctx, {
+  action,
+  configuredEnabled = null,
+  runState = { label: '状态未上报', tone: 'muted' },
+  laser = { label: '激光状态待核验', tone: 'warn' },
+  txDbm = null,
+  rxDbm = null,
+  prevForcedOff = null,
+  supportsLaserOnlyOff = true,
+  onReadback = null,
+  onDone = null,
+  isCancelled = null,
+}) {
+  const baseCfg = ACTION_CONFIG[action];
+  if (!baseCfg) return;
+  const cfg = action === 'laser_off' && !supportsLaserOnlyOff
+    ? {
+        ...baseCfg,
+        title: '关闭下行激光并停止控制服务',
+        btnText: '确认关闭激光并停服',
+        alertTitle: '当前模式关闭激光将同步停止控制服务',
+        alertBody: '当前光口控制器不支持保持服务在线时单独关闭激光，确认后将关闭下行激光并停止服务。',
+        okToast: '已受理关闭激光并停服，正在执行硬件读回核验…',
+      }
+    : baseCfg;
+
+  const eyeChk = h('input', { type: 'checkbox', class: 'apple-switch' });
+  const autoMeshChk = action === 'start' ? h('input', { type: 'checkbox', class: 'apple-switch', checked: true }) : null;
+  const confirmBtn = h('button', {
+    type: 'button',
+    class: cfg.btnClass,
+    disabled: Boolean(cfg.requireEyeCheck),
+  }, cfg.btnText);
+
+  if (cfg.requireEyeCheck) {
+    eyeChk.addEventListener('change', () => {
+      confirmBtn.disabled = !eyeChk.checked;
+    });
+  }
+
+  confirmBtn.addEventListener('click', async () => {
+    confirmBtn.disabled = true;
+    confirmBtn.textContent = '执行中…';
+    try {
+      const payload = { action, confirm: true };
+      if (autoMeshChk) payload.auto_mesh = Boolean(autoMeshChk.checked);
+      const res = assertWirelessOk(
+        await ctx.api.post(FTTR_LASER_API, payload, { timeoutMs: 60000 }),
+        `执行 ${action} 失败`
+      );
+      void res;
+      ctx.store.closeModal();
+      const acceptMsg = action === 'start' && autoMeshChk?.checked
+        ? '已受理启用 FTTR 光口并联动无线协同，正在读回硬件激光状态…'
+        : cfg.okToast;
+      ctx.store.toast(acceptMsg, 'info', 3500);
+      onReadback?.({ status: 'pending', tone: 'info', label: '核验中', detail: '正在绕缓存读回下行激光硬件状态…' });
+
+      const rb = await verifyLaserActionReadback(ctx, action, {
+        prevForcedOff,
+        isCancelled,
+        onProgress: ({ eval: ev, snapshot }) => {
+          onReadback?.(ev, snapshot);
+        },
+      });
+      if (!rb.cancelled) {
+        onReadback?.(rb, rb.snapshot);
+        if (rb.status === 'fresh') ctx.store.toast(rb.detail, 'ok', 4500);
+        else if (rb.status === 'conflict') ctx.store.toast(rb.detail, 'danger', 6500);
+        else ctx.store.toast(rb.detail, 'warn', 5500);
+        if (onDone) await onDone(rb.snapshot, rb);
+      }
+    } catch (err) {
+      let msg = String(err?.message || err);
+      if (err?.code === 'OLT_OWNER_CONFLICT') {
+        msg = '下行光口被其他服务占用，请先在页面顶部点击「解决光口占用冲突」';
+      } else if (err?.code === 'BOARD_CAPABILITY_UNSUPPORTED') {
+        msg = '当前设备未配备 FTTR 下行光口硬件';
+      }
+      ctx.store.toast(`操作失败：${msg}`, 'danger');
+      confirmBtn.textContent = cfg.btnText;
+      confirmBtn.disabled = Boolean(cfg.requireEyeCheck && !eyeChk.checked);
+    }
+  });
+
+  const body = h('div', { class: 'stack', style: { gap: '12px' } },
+    alrt(cfg.alertTone, cfg.alertTitle, cfg.alertBody),
+    kvList([
+      ['开机自启状态', bdg(configuredEnabled ? 'ok' : 'muted', autoLabel(configuredEnabled))],
+      ['服务运行状态', bdg(runState.tone, runState.label)],
+      ['下行激光状态', bdg(laser.tone, laser.label)],
+      ['当前光功率 (TX / RX)', `${fmtDbm(txDbm)} / ${fmtDbm(rxDbm)}`, 1],
+    ]),
+    autoMeshChk
+      ? swRow('联动开启无线协同（推荐）', '同时启用 Mesh 引擎与 FTTR 自动纳管，从光猫插纤即自动同步主路由 Wi-Fi', autoMeshChk)
+      : null,
+    cfg.requireEyeCheck
+      ? swRow('安全护眼二次确认', '我已确认下行光纤跳线连接稳固且无裸露端面，允许发射不可见红外激光', eyeChk)
+      : null
+  );
+
+  ctx.store.openModal(
+    cfg.title,
+    body,
+    h('div', { class: 'row', style: { gap: '8px' } }, mkBtn('取消', '', false, () => ctx.store.closeModal()), confirmBtn)
+  );
+}

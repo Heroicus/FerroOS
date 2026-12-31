@@ -1,0 +1,177 @@
+// SPDX-License-Identifier: GPL-2.0-only
+// System Scheduled Reboot & Cron Panel (Desktop 45/55 Split + Collapsed Advanced Task Editor)
+
+import {
+  h,
+  clearEl as clr,
+  patchChildren,
+  renderButton as mkB,
+  renderAlert as A,
+  renderBadge as B,
+  renderCard as C,
+  renderDataTable as T,
+} from '../../lib/ui-kit.js';
+import { renderScheduledRebootCard } from './ops-quick.js';
+import { T15, isRo, fld, stk, row, hd, errRetry, errS } from './common.js';
+
+const RB_CMD = 'sleep 70 && touch /etc/banner && /sbin/reboot';
+const isRbCmd = (c) => c === RB_CMD || /^(?:\/sbin\/)?reboot(?: -f)?$/.test(c);
+
+export function parseCron(raw, rbMarks) {
+  const marks = rbMarks instanceof Set ? rbMarks : new Set();
+  const out = [];
+  let mg = false;
+  for (const ln of String(raw || '').split(/\r?\n/)) {
+    const t = ln.trim();
+    if (!t) { mg = false; continue; }
+    if (marks.has(t)) {
+      mg = true;
+      continue;
+    }
+    if (t.startsWith('#')) {
+      mg = false;
+      continue;
+    }
+    const hasInlineMark = /\s+#\s*ferro-(?:auto|scheduled)-reboot$/i.test(t);
+    const clean = hasInlineMark ? t.replace(/\s+#\s*ferro-(?:auto|scheduled)-reboot\b.*$/i, '').trim() : t;
+    const p = clean.split(/\s+/);
+    if (p.length < 6) {
+      mg = false;
+      continue;
+    }
+    const command = p.slice(5).join(' ');
+    const isReboot = (mg || hasInlineMark) && isRbCmd(command);
+    mg = false;
+    out.push({ raw: t, min: p[0], hour: p[1], dom: p[2], mon: p[3], dow: p[4], schedule: p.slice(0, 5).join(' '), command, isReboot });
+  }
+  return out;
+}
+
+export function checkCron(raw) {
+  const ls = String(raw || '').split(/\r?\n/);
+  for (let i = 0; i < ls.length; i += 1) {
+    const t = ls[i].trim();
+    if (t && !t.startsWith('#') && t.split(/\s+/).length < 6) return `第 ${i + 1} 行格式无效（需 5 个时间字段加执行命令）`;
+  }
+  return '';
+}
+
+export async function cronPanel(ctx, reload, rbMarks) {
+  const locked = isRo(ctx);
+  let raw = '';
+  try {
+    raw = String((await ctx.api.get('/api/system/cron', T15))?.content || '');
+  } catch (e) {
+    return C('计划任务与定时重启', errRetry('读取计划任务失败（已禁用保存防止覆盖原有规则）', errS(e), reload));
+  }
+
+  let rows = parseCron(raw, rbMarks);
+  const rb = rows.find((e) => e.isReboot) || null;
+  const fallbackReboot = {
+    enabled: Boolean(rb),
+    cycle: rb && !(rb.dom === '*' && rb.mon === '*' && rb.dow === '*') ? 'weekly' : 'daily',
+    weekday: rb && /^[0-7]$/.test(rb.dow) ? (rb.dow === '7' ? 0 : Number(rb.dow)) : 0,
+    hour: rb && /^\d+$/.test(rb.hour) ? Math.max(0, Math.min(23, +rb.hour)) : 4,
+    minute: rb && /^\d+$/.test(rb.min) ? Math.max(0, Math.min(59, +rb.min)) : 0,
+    other_jobs_count: rows.filter((r) => !r.isReboot).length,
+  };
+
+  const ta = h('textarea', {
+    class: 'textarea mono',
+    rows: 6,
+    disabled: locked,
+    placeholder: '# 分 时 日 月 周 执行指令\n30 4 * * * logger daily-check',
+  });
+  ta.value = raw;
+  let initialDraft = ta.value;
+  const rE = h('div', null);
+  let rawBusy = false;
+
+  const jobsBadge = B('info', `${rows.length} 条生效中`);
+  const jobsHost = h('div', null);
+  const paintJobs = () => {
+    jobsBadge.textContent = `${rows.length} 条生效中`;
+    patchChildren(jobsHost, [
+      T(
+        [
+          { key: 'schedule', label: '时间表达式', mono: true },
+          { key: 'command', label: '执行内容', mono: true },
+          { key: 'isReboot', label: '任务类型', align: 'right', render: (r) => B(r.isReboot ? 'info' : 'muted', r.isReboot ? '定时重启' : '自定义任务') },
+        ],
+        rows,
+        '当前暂无已启用的计划任务'
+      ),
+    ]);
+  };
+  paintJobs();
+
+  const rebootCard = await renderScheduledRebootCard(ctx, {
+    readOnly: locked,
+    fallbackData: fallbackReboot,
+    beforeSave: () => (ta.value !== initialDraft ? '请先保存下方的自定义定时任务草稿，再修改定时重启设置。' : ''),
+    onSaved: reload,
+  });
+
+  const svRaw = mkB(
+    '保存自定义任务',
+    'btn-sm btn-primary',
+    async () => {
+      if (locked || rawBusy) return;
+      clr(rE);
+      if (rebootCard?._busy?.()) {
+        rE.appendChild(A('warn', '定时重启设置尚未保存', '请先保存上方的定时重启快捷设置，再保存自定义定时任务，以免冲突覆盖。'));
+        return;
+      }
+      const ce = checkCron(ta.value);
+      if (ce) {
+        rE.appendChild(A('warn', '计划任务格式有误', ce));
+        return;
+      }
+      rawBusy = true;
+      svRaw.disabled = ta.disabled = true;
+      svRaw.textContent = '保存中…';
+      try {
+        const latest = await ctx.api.get('/api/system/cron', { ...T15, noCache: true });
+        if (latest?.content !== raw) throw new Error('计划任务已在其他位置更新，请复制草稿并重新打开本页核对后再保存。');
+        const nextContent = ta.value;
+        await ctx.api.post('/api/system/cron', { content: nextContent }, T15);
+        raw = nextContent;
+        initialDraft = nextContent;
+        rows = parseCron(raw, rbMarks);
+        paintJobs();
+        rebootCard?._setOtherJobsCount?.(rows.filter((r) => !r.isReboot).length);
+        ctx.store.toast('自定义定时任务已保存', 'ok');
+      } catch (e) {
+        rE.appendChild(A('danger', '保存失败', errS(e)));
+      } finally {
+        rawBusy = false;
+        if (svRaw.isConnected !== false) {
+          svRaw.disabled = ta.disabled = locked;
+          svRaw.textContent = '保存自定义任务';
+        }
+      }
+    },
+    { disabled: locked }
+  );
+
+  // Collapsed advanced schedule editor by default (zero .alert-ok on system/cron)
+  const advEditor = h(
+    'details',
+    { class: 'adv-disclosure' },
+    h('summary', null, hd(row(8, h('strong', null, '自定义定时任务'), B('muted', '高级语法')), h('span', { class: 'hint' }, `${rows.filter((r) => !r.isReboot).length} 条自定义`))),
+    stk(10, hd(h('span', { class: 'hint' }, '标准 5 字段时间表达式 + 执行指令（每行一条），定时重启项建议通过上方快捷设置修改'), svRaw), rE, fld('计划任务规则列表', ta))
+  );
+
+  const panel = stk(
+    14,
+    h(
+      'div',
+      { class: 'cron-split-grid' },
+      rebootCard,
+      C(hd(row(8, h('h3', null, '当前生效计划列表'), jobsBadge), null), jobsHost)
+    ),
+    advEditor
+  );
+  panel._sseBusy = () => rawBusy || ta.value !== initialDraft || Boolean(rebootCard?._busy?.());
+  return panel;
+}

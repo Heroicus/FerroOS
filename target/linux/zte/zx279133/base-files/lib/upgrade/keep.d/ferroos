@@ -1,4 +1,9 @@
 /etc/config/ferroos
+/etc/config/ferro_gate
+/etc/ferro-gate/
+/etc/nftables.d/96-ferro-gate-sec.nft
+/usr/share/nftables.d/chain-pre/input_wan/96-ferro-gate-sec.nft
+/usr/share/nftables.d/chain-pre/forward_wan/96-ferro-gate-sec.nft
 /etc/ferro/
 /etc/ferro-setup.done
 /etc/apk/repositories.d/customfeeds.list

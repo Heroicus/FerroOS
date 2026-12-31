@@ -1,19 +1,20 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
-/* FerroOS 6.2.0 · Apple Glacier Blue & Midnight Sapphire × Precision Hardware Design System */
-/* Modular CSS entry manifest — exact cascade order preserved for build-time inlining. */
+/* FerroOS 6.5.0 · Glacier Blue & Midnight Sapphire Design System */
+/* Authoritative CSS cascade manifest — recursively inlined at build time. */
 
 @import './tokens.css';
 @import './components.css';
 @import './primitives.css';
 @import './shell.css';
+@import './charts.css';
 @import './domains/overview.css';
-@import './domains/wan.css';
-@import './domains/wireless.css';
 @import './domains/clients.css';
 @import './domains/traffic.css';
+@import './domains/wan.css';
+@import './domains/wireless.css';
 @import './domains/security.css';
 @import './domains/services.css';
+@import './domains/gate.css';
 @import './domains/system.css';
 @import './domains/lab.css';
-@import './charts.css';
 @import './responsive.css';

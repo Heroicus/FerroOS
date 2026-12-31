@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
-// FerroOS WAN Multi-WAN — Weighted Balance, L4 5-Tuple Hash Policy, ISP Routing & Custom Policy Routes
+// FerroOS 6.5.0 WAN Multi-WAN — Full-Width Weighted Balance (--mw-seg-1..6), ISP Routing & Policy Routes
 
 import {
   h,
@@ -37,7 +37,9 @@ const MWAN_HASH_POLICIES = [
   ['src_ip', '源终端固定出口（网银/游戏）', '同一终端锁定单一出口防 IP 跳变掉线，仅多终端并发叠加'],
 ];
 const ISPS = [['ct', '中国电信', 'CT'], ['cu', '中国联通', 'CU'], ['cm', '中国移动', 'CM'], ['cernet', '中国教育网', 'CERNET']];
-const BAR_COLS = ['var(--blue)', 'var(--green)', 'var(--amber)', '#0284c7', '#0d9488', '#ea580c'];
+
+// P0 Contrast Fix: frozen WCAG AA (>= 4.7:1 white text) tokens for both Light Glacier & Dark Midnight Sapphire
+const BAR_COLS = ['var(--mw-seg-1)', 'var(--mw-seg-2)', 'var(--mw-seg-3)', 'var(--mw-seg-4)', 'var(--mw-seg-5)', 'var(--mw-seg-6)'];
 const DOM_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/i;
 
 export const wanState = (w) => (w?.up === true ? '在线' : w?.up === false ? '离线' : '待确认');
@@ -102,34 +104,20 @@ export function openRouteModal(ctx, wanOpts, route, onSaved) {
 
 export function renderBalanceSection(opts, draft = null) {
   const {
-    ctx,
-    host,
-    dis,
-    getPol,
-    getPolErr,
-    getMultiErr,
-    wanListOf,
-    draftBadge,
-    markDirty,
-    getRevision,
-    isSaving,
-    setSaving,
-    isDisposed,
-    isPolicyDirty,
-    clearPolicyDirty,
-    getLastPolicy,
-    loadAll,
-    reloadWithWizard,
-    draw,
+    ctx, host, dis, getPol, getPolErr, getMultiErr, wanListOf, draftBadge, markDirty,
+    getRevision, isSaving, setSaving, isDisposed, isPolicyDirty, clearPolicyDirty,
+    getLastPolicy, loadAll, reloadWithWizard, draw,
   } = opts;
   const pol = getPol ? getPol() : opts.pol;
   const polErr = getPolErr ? getPolErr() : opts.polErr;
   if (polErr) { host.appendChild(renderErrorBox('无法读取多线分流策略', polErr, loadAll)); return; }
-  const p = draft ? { ...pol, ...draft } : pol || {}, wans = wanListOf();
+  const p = draft ? { ...pol, ...draft } : pol || {};
+  const wans = wanListOf();
   const ispWanOpts = [['', '跟随默认权重出口'], ...wans.map((w) => [w.iface, `${w.iface.toUpperCase()}（${wanState(w)}）`])];
 
-  if (wans.length < 2) host.appendChild(renderAlert('info', `当前已接入 ${wans.length} 条宽带线路`,
-    '在上方新增线路后，可设置多线负载均衡、主备切换或运营商分流。'));
+  if (wans.length < 2) {
+    host.appendChild(renderAlert('info', `当前已接入 ${wans.length} 条宽带线路`, '在「宽带线路与拨号」中新增线路后，可启用多线负载均衡、主备切换或运营商分流。'));
+  }
 
   const enChk = h('input', { type: 'checkbox', class: 'apple-switch', checked: Boolean(p.enabled), disabled: dis });
   let curMode = MWAN_MODES.some(([id]) => id === p.mode) ? p.mode : 'failover';
@@ -153,26 +141,33 @@ export function renderBalanceSection(opts, draft = null) {
     syncHashBtns();
     return h('div', { class: 'field' }, h('label', null, labelText), grid);
   };
+
   const wVals = new Map(wans.map((w) => [w.iface, Math.max(1, Math.min(100, Math.round(Number(p.weights?.[w.iface] ?? w.weight ?? 1) || 1)))]));
   const ispById = new Map((p.isps || []).map((it) => [String(it.id), it]));
   const ispVals = new Map(ISPS.map(([id]) => { const sv = p.isp_routes?.[id] ?? ispById.get(id)?.wan_iface ?? ''; return [id, wans.some((w) => w.iface === sv) ? sv : '']; }));
-  const modeBody = h('div', { class: 'stack', style: { gap: '14px' } }), modeBtns = new Map();
+  const modeBody = h('div', { class: 'stack', style: { gap: '14px' } });
+  const modeBtns = new Map();
 
   const mkWeights = () => {
     if (!wans.length) return h('div', { class: 'empty-box' }, '暂无可用宽带线路');
-    const bar = h('div', { class: 'mwan-split-bar' });
+    const bar = h('div', { class: 'mwan-split-bar', role: 'img', 'aria-label': '配置权重占比分布' });
     const pcts = new Map();
     const sync = () => {
       clearEl(bar);
       const tot = wans.reduce((a, w) => a + (wVals.get(w.iface) || 1), 0);
       wans.forEach((w, i) => {
-        const v = wVals.get(w.iface) || 1, pc = tot ? Math.round((v / tot) * 100) : 0;
-        bar.appendChild(h('div', { class: 'mwan-split-seg mono t-micro', style: { flex: String(v), background: BAR_COLS[i % BAR_COLS.length] } }, pc >= 16 ? `${w.iface.toUpperCase()} ${pc}%` : ''));
+        const v = wVals.get(w.iface) || 1;
+        const pc = tot ? Math.round((v / tot) * 100) : 0;
+        bar.appendChild(h('div', {
+          class: 'mwan-split-seg mono t-micro',
+          style: { flex: String(v), background: BAR_COLS[i % BAR_COLS.length] },
+        }, pc >= 16 ? `${w.iface.toUpperCase()} ${pc}%` : ''));
         if (pcts.has(w.iface)) pcts.get(w.iface).textContent = `${pc}%`;
       });
     };
     const rows = wans.map((w, i) => {
-      const col = BAR_COLS[i % BAR_COLS.length], pc = h('span', { class: 'mono t-sub mwan-pct' }, '');
+      const col = BAR_COLS[i % BAR_COLS.length];
+      const pc = h('span', { class: 'mono t-sub mwan-pct' }, '');
       pcts.set(w.iface, pc);
       const rng = h('input', { type: 'range', class: 'mwan-range', min: 1, max: 100, value: String(wVals.get(w.iface)), disabled: dis, style: { accentColor: col } });
       const num = mkIn(wVals.get(w.iface), '1', dis, { type: 'number', min: 1, max: 100, class: 'input mono mwan-weight-num' });
@@ -181,26 +176,36 @@ export function renderBalanceSection(opts, draft = null) {
       num.addEventListener('input', () => {
         const n = Number(num.value);
         if (!Number.isInteger(n) || n < 1 || n > 100) return;
-        wVals.set(w.iface, n); rng.value = String(n); sync();
+        wVals.set(w.iface, n);
+        rng.value = String(n);
+        sync();
       });
       num.addEventListener('change', () => upd(num.value));
-      return h('div', { class: 'metric-cell mwan-weight-row' },
+      return h('div', { class: 'mwan-weight-row stack wan-tight-stack' },
         h('div', { class: 'spread' },
           h('div', { class: 'row' },
             h('span', { class: 'mwan-dot', style: { background: col } }),
-            h('strong', { class: 'mono t-body' }, w.iface.toUpperCase()), liveBadge(w),
-            liveIp(w)), pc),
+            h('strong', { class: 'mono t-body' }, w.iface.toUpperCase()), liveBadge(w), liveIp(w)),
+          pc),
         h('div', { class: 'mwan-slider-row' }, rng, num));
     });
     sync();
-    return h('div', { class: 'stack wan-tight-stack' }, bar, ...rows);
+    return h('div', { class: 'stack wan-tight-stack' },
+      h('div', { class: 'mwan-split-head' },
+        h('span', { class: 't-caption t-muted' }, '配置权重占比（新建连接调度比例，非实时流量统计）'),
+        renderBadge('muted', `${wans.length} 条线路`)),
+      bar,
+      ...rows);
   };
 
   const drawMode = () => {
     clearEl(modeBody);
-    for (const [id, b] of modeBtns) { b.className = `forge-opt iface-choice${id === curMode ? ' is-on' : ''}`; b.setAttribute('aria-pressed', String(id === curMode)); }
+    for (const [id, b] of modeBtns) {
+      b.className = `forge-opt iface-choice${id === curMode ? ' is-on' : ''}`;
+      b.setAttribute('aria-pressed', String(id === curMode));
+    }
     if (curMode === 'weighted_balance') {
-      modeBody.appendChild(h('div', { class: 'field' }, h('label', null, '各线路带宽流量分配权重'), mkWeights()));
+      modeBody.appendChild(h('div', { class: 'field' }, h('label', null, '配置权重占比与各线路权重'), mkWeights()));
       modeBody.appendChild(mkHashPolicyPicker('多线哈希分流粒度（影响单机叠加与会话保持）'));
     } else if (curMode === 'isp_routing') {
       const totIspPkts = ISPS.reduce((acc, [id]) => acc + Number(ispById.get(id)?.packets || 0), 0);
@@ -208,9 +213,11 @@ export function renderBalanceSection(opts, draft = null) {
         h('div', { class: 'stack' },
           h('strong', { class: 'sub-head' }, '四大运营商目标地址库定向出口'),
           h('div', { class: 'grid-2' }, ...ISPS.map(([id, t, c]) => {
-            const info = ispById.get(id) || {}, pk = Number(info.packets || 0), by = Number(info.bytes || 0);
+            const info = ispById.get(id) || {};
+            const pk = Number(info.packets || 0);
+            const by = Number(info.bytes || 0);
             const hitPct = totIspPkts > 0 ? Math.min(100, (pk / totIspPkts) * 100) : 0;
-            return h('div', { class: 'metric-cell mwan-isp-card' },
+            return h('div', { class: 'mwan-isp-card stack wan-tight-stack' },
               h('div', { class: 'spread' },
                 h('div', { class: 'row' }, h('strong', { class: 't-sub' }, t), h('span', { class: 'mono hint' }, c)),
                 h('div', { class: 'row' }, renderBadge('muted', `${Number(info.cidr_count || 0)} 段`), pk > 0 ? renderBadge('ok', `命中 ${pk}${by > 0 ? ` · ${fmtBytes(by)}` : ''}`) : null)),
@@ -218,7 +225,7 @@ export function renderBalanceSection(opts, draft = null) {
               renderSelect(ispWanOpts, ispVals.get(id) || '', { disabled: dis, onChange: (e) => ispVals.set(id, e.target.value) }, (v) => v.toUpperCase()));
           }))),
         h('div', { class: 'soft-panel stack' },
-          h('strong', { class: 'sub-head' }, '其他海外 / 未归属目标兜底分流权重'),
+          h('strong', { class: 'sub-head' }, '其他海外 / 未归属目标兜底权重'),
           mkWeights(),
           mkHashPolicyPicker('兜底分流哈希粒度'))));
     } else {
@@ -226,7 +233,7 @@ export function renderBalanceSection(opts, draft = null) {
       modeBody.appendChild(h('div', { class: 'stack wan-tight-stack' },
         h('label', { class: 't-caption t-muted' }, '主备切换顺序（按线路跃点数升序排列）'),
         ...(sorted.length
-          ? sorted.map((w, i) => h('div', { class: 'metric-cell mwan-failover-row' },
+          ? sorted.map((w, i) => h('div', { class: 'mwan-failover-row' },
               h('div', { class: 'spread' },
                 h('div', { class: 'row' }, renderBadge(i === 0 ? 'info' : 'muted', i === 0 ? '主宽带' : `备用线 ${i}`), h('strong', { class: 'mono' }, w.iface.toUpperCase()), liveIp(w)),
                 h('div', { class: 'row' }, h('span', { class: 'mono hint' }, `跃点 ${w.metric ?? 10}`), liveBadge(w)))))
@@ -264,8 +271,7 @@ export function renderBalanceSection(opts, draft = null) {
     const submitted = getRevision();
     setSaving(true);
     try {
-      const ok = await postPolicy(ctx, payload,
-        payload.enabled ? '多线负载均衡策略已保存生效' : '多线分流已关闭', null, saveB);
+      const ok = await postPolicy(ctx, payload, payload.enabled ? '多线负载均衡策略已保存生效' : '多线分流已关闭', null, saveB);
       if (!ok || isDisposed()) return;
       if (submitted === getRevision()) clearPolicyDirty();
       await reloadWithWizard();
@@ -288,16 +294,16 @@ export function renderBalanceSection(opts, draft = null) {
 
 export function patchBalanceLive(balance, wans) {
   const live = new Map(wans.map((w) => [w.iface, w]));
-  for (const badge of balance.querySelectorAll('[data-mw-state]')) {
+  for (const badge of balance.querySelectorAll?.('[data-mw-state]') || []) {
     const w = live.get(badge.dataset.mwState);
     const label = wanState(w);
-    if (badge.textContent !== label) badge.replaceChildren(lineBadge(w));
+    if (badge.textContent !== label) badge.replaceChildren?.(lineBadge(w));
   }
-  for (const ip of balance.querySelectorAll('[data-mw-ip]')) {
+  for (const ip of balance.querySelectorAll?.('[data-mw-ip]') || []) {
     const value = live.get(ip.dataset.mwIp)?.ip || '';
     if (ip.textContent !== value) ip.textContent = value;
   }
-  for (const opt of balance.querySelectorAll('select option')) {
+  for (const opt of balance.querySelectorAll?.('select option') || []) {
     if (!opt.value) continue;
     const w = live.get(opt.value);
     if (!w) continue;
@@ -313,18 +319,18 @@ export function renderRoutesSection({ ctx, host, dis, pol, polErr, wanListOf, lo
   const routes = Array.isArray(p.custom_routes) ? p.custom_routes : [];
   const routeNodes = [];
 
-  if (!p.enabled) routeNodes.push(renderAlert('warn', '多线分流未开启', '启用多线负载均衡后，以下自定义规则才会生效。'));
+  if (!p.enabled) routeNodes.push(renderAlert('warn', '多线分流未开启', '启用「多线负载与运营商分流」总开关后，以下自定义策略路由规则才会生效。'));
 
   routeNodes.push(renderCard(
     mkHead(`自定义策略路由规则 (${routes.length})`, renderBadge(p.nft_active ? 'ok' : p.enabled ? 'warn' : 'muted', p.nft_active ? '规则生效中' : p.enabled ? '待激活' : '总开关未开'),
       renderButton('+ 新增分流规则', 'btn-primary', () => openRouteModal(ctx, wanOpts, null, loadAll), { disabled: dis || !wanOpts.length })),
     renderDataTable([
-      { key: 'name', label: '规则名称', render: (r) => h('strong', null, r.name || '--') },
-      { key: 'src_cidr', label: '源终端 / 网段', mono: true, render: (r) => r.src_cidr || h('span', { class: 'hint' }, '全部内网终端') },
-      { key: 'value', label: '匹配目标', render: (r) => h('div', { class: 'row' }, renderBadge(r.match_type === 'domain' ? 'info' : 'muted', r.match_type === 'domain' ? '域名' : 'CIDR'), h('span', { class: 'mono t-caption wan-break' }, r.value || '--')) },
-      { key: 'wan_iface', label: '指定出口', render: (r) => renderBadge('ok', String(r.wan_iface || 'wan').toUpperCase()) },
+      { key: 'name', label: '规则名称', zone: 'identity', render: (r) => h('strong', null, r.name || '--') },
+      { key: 'src_cidr', label: '源终端 / 网段', zone: 'meta', mono: true, render: (r) => r.src_cidr || h('span', { class: 'hint' }, '全部内网终端') },
+      { key: 'value', label: '匹配目标', zone: 'meta', render: (r) => h('div', { class: 'row' }, renderBadge(r.match_type === 'domain' ? 'info' : 'muted', r.match_type === 'domain' ? '域名' : 'CIDR'), h('span', { class: 'mono t-caption wan-break' }, r.value || '--')) },
+      { key: 'wan_iface', label: '指定出口', zone: 'metric', render: (r) => renderBadge('ok', String(r.wan_iface || 'wan').toUpperCase()) },
       {
-        key: 'enabled', label: '启用',
+        key: 'enabled', label: '启用', zone: 'metric',
         render: (r) => h('input', {
           type: 'checkbox', class: 'apple-switch', checked: r.enabled !== false, disabled: dis,
           onChange: async (e) => {
@@ -335,7 +341,7 @@ export function renderRoutesSection({ ctx, host, dis, pol, polErr, wanListOf, lo
         }),
       },
       {
-        key: 'ops', label: '操作', align: 'right',
+        key: 'ops', label: '操作', align: 'right', zone: 'actions',
         render: (r) => h('div', { class: 'row', style: { justifyContent: 'flex-end', gap: '6px' } },
           renderButton('编辑', 'btn-sm', () => openRouteModal(ctx, wanOpts, r, loadAll), { disabled: dis }),
           renderButton('删除', 'btn-sm btn-danger', () => openConfirmModal(ctx, {

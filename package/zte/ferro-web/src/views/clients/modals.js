@@ -1,47 +1,16 @@
 // SPDX-License-Identifier: GPL-2.0-only
-// Client Manager Modals: Rate Limit, Group, Connection Limit, Schedule & 7x24 Schedule Matrix
+// Client Manager Modals: Rate Limit (dynamic limitsMax), Group, Connection Limit, Schedule & 7x24 Schedule Matrix
 
 import {
-  h,
-  clearEl,
-  renderAlert as alrt,
-  renderBadge as bdg,
-  renderField as fld,
-  renderModalActions as mActs,
-  renderSelect as selEl,
-  renderSwitchRow as swRow,
+  h, clearEl,
+  renderAlert as alrt, renderBadge as bdg, renderField as fld,
+  renderModalActions as mActs, renderSelect as selEl, renderSwitchRow as swRow,
 } from '../../lib/ui-kit.js';
 import {
-  RATE_PRESETS,
-  CONN_PRESETS,
-  DAYS,
-  arr,
-  rnd,
-  nMac,
-  lMac,
-  okMac,
-  okIp4,
-  errTxt,
-  slotFull,
-  isRep,
-  el,
-  B,
-  mkIn,
-  mkChk,
-  two,
-  setAlrt,
-  isLim,
-  findGrp,
-  postGrp,
-  cliIco,
-  cliDot,
-  buildScheduleMatrix,
-  cliOpts,
-  fmtDays,
-  submitLimit,
-  applyLimit,
-  runAct,
-  postIkuai,
+  RATE_PRESETS, CONN_PRESETS, DAYS,
+  arr, rnd, nMac, lMac, okMac, okIp4, errTxt, slotFull, isRep,
+  el, B, mkIn, mkChk, two, setAlrt, isLim, findGrp, postGrp, cliIco, cliDot,
+  buildScheduleMatrix, cliOpts, fmtDays, submitLimit, applyLimit, runAct, postIkuai,
 } from './helpers.js';
 
 export function openScheduleMatrixModal(ctx, rule, targetLabel = '') {
@@ -53,8 +22,7 @@ export function openScheduleMatrixModal(ctx, rule, targetLabel = '') {
 
   const headRow = h('tr', null,
     h('th', { scope: 'col', class: 'nowrap' }, '星期'),
-    ...Array.from({ length: 24 }, (_, hr) => h('th', { scope: 'col', class: 'mono' }, String(hr).padStart(2, '0')))
-  );
+    ...Array.from({ length: 24 }, (_, hr) => h('th', { scope: 'col', class: 'mono' }, String(hr).padStart(2, '0'))));
   const bodyRows = info.grid.map((hours, idx) => {
     const dayLabel = `周${DAYS[idx]}`;
     return h('tr', null,
@@ -64,11 +32,9 @@ export function openScheduleMatrixModal(ctx, rule, targetLabel = '') {
         const tip = `${dayLabel} ${hh}:00–${hh}:59 · ${on ? `${actionTxt}${en ? '生效' : '（规则已停用）'}` : '正常通行'}`;
         return h('td', {
           class: `sched-cell${on ? ` is-active ${isBlock ? 'is-block' : 'is-limit'}` : ''}`,
-          title: tip,
-          'aria-label': tip,
+          title: tip, 'aria-label': tip,
         });
-      })
-    );
+      }));
   });
 
   const body = el('div', 'stack',
@@ -77,40 +43,28 @@ export function openScheduleMatrixModal(ctx, rule, targetLabel = '') {
       targetLabel ? bdg('info', targetLabel) : null,
       bdg('muted', winTxt),
       bdg(en ? 'ok' : 'muted', en ? '已启用' : '已停用'),
-      bdg('muted', `每周 ${info.activeHours} / 168 小时`)
-    ),
+      bdg('muted', `每周 ${info.activeHours} / 168 小时`)),
     el('div', 'spread t-caption',
       el('div', 'row',
-        h('span', { class: 'row', style: { gap: '6px' } },
-          h('span', { class: `sched-cell is-active ${isBlock ? 'is-block' : 'is-limit'}`, style: { display: 'inline-block', width: '14px', height: '14px', borderRadius: '4px' } }),
-          isBlock ? '阻断时段' : '限速时段'
-        ),
-        h('span', { class: 'row', style: { gap: '6px' } },
-          h('span', { class: 'sched-cell', style: { display: 'inline-block', width: '14px', height: '14px', borderRadius: '4px' } }),
-          '正常通行'
-        )
-      ),
-      el('span', 'hint', info.overnight ? '跨午夜时段已自动延展至次日凌晨' : '悬停任意方格查看该小时策略')
-    ),
-    h('div', { class: 'sched-matrix-box table-scroll-x' },
+        h('span', { class: 'row' },
+          h('span', { class: `sched-cell sched-swatch is-active ${isBlock ? 'is-block' : 'is-limit'}` }),
+          isBlock ? '阻断时段' : '限速时段'),
+        h('span', { class: 'row' },
+          h('span', { class: 'sched-cell sched-swatch' }),
+          '正常通行')),
+      el('span', 'hint', info.overnight ? '跨午夜时段已自动延展至次日凌晨' : '悬停任意方格查看该小时策略')),
+    h('div', { class: 'sched-matrix-box' },
       h('table', { class: 'sched-matrix-table', 'aria-label': `${rule?.name || '时段策略'} 7×24 小时热力矩阵` },
-        h('thead', null, headRow),
-        h('tbody', null, ...bodyRows)
-      )
-    )
-  );
+        h('thead', null, headRow), h('tbody', null, ...bodyRows))));
 
-  ctx.store.openModal(
-    `7×24 时段热力矩阵 · ${rule?.name || '未命名规则'}`,
-    body,
-    h('div', { class: 'row', style: { justifyContent: 'flex-end' } }, B('关闭', 'btn-primary', () => ctx.store.closeModal()))
-  );
+  ctx.store.openModal(`7×24 时段热力矩阵 · ${rule?.name || '未命名规则'}`, body,
+    h('div', { class: 'row-end' }, B('关闭', 'btn-primary', () => ctx.store.closeModal())));
 }
 
 export function rateEditor(u0, d0, rep, draft) {
   const mx = Math.max(+u0 || 0, +d0 || 0);
   let u = mx > 0 && mx < 1000 ? 'kbps' : 'mbps';
-  const fV = (k, x) => { const v = +k || 0; if (v <= 0) return ''; if (x === 'kbps') return String(Math.round(v)); return String(Math.round(v) / 1000); };
+  const fV = (k, x) => { const v = +k || 0; if (v <= 0) return ''; return x === 'kbps' ? String(Math.round(v)) : String(Math.round(v) / 1000); };
   const rK = (raw, x = u) => { const s = String(raw ?? '').trim(); if (!s) return 0; const n = Number(s); return !Number.isFinite(n) || n < 0 ? NaN : Math.round(n * (x === 'kbps' ? 1 : 1000)); };
 
   const dIn = mkIn(fV(d0, u), rep, '0 不限', { type: 'number', min: 0, step: 'any' });
@@ -119,7 +73,10 @@ export function rateEditor(u0, d0, rep, draft) {
   const setL = () => { const s = u === 'kbps' ? 'Kbps' : 'Mbps'; dL.textContent = `下行 (${s})`; uL.textContent = `上行 (${s})`; };
   let act = null;
   const pBtns = RATE_PRESETS.map((m) => ({
-    m, el: h('button', { type: 'button', class: 'scenario-pill', disabled: rep, onClick: () => { if (u !== 'mbps') { u = 'mbps'; setL(); paintU(); } dIn.value = uIn.value = String(m); act = m; syncP(); } }, `${m}M`),
+    m, el: h('button', {
+      type: 'button', class: 'scenario-pill', disabled: rep,
+      onClick: () => { if (u !== 'mbps') { u = 'mbps'; setL(); paintU(); } dIn.value = uIn.value = String(m); act = m; syncP(); },
+    }, `${m}M`),
   }));
   const syncP = () => pBtns.forEach((x) => { x.el.className = `scenario-pill${act === x.m ? ' active' : ''}`; });
   const paintU = () => {
@@ -132,20 +89,18 @@ export function rateEditor(u0, d0, rep, draft) {
       }, rep));
     }
   };
-  if (draft?.rate) {
-    ({ u, act } = draft.rate);
-    dIn.value = draft.rate.down;
-    uIn.value = draft.rate.up;
-    syncP();
-  }
+  if (draft?.rate) { ({ u, act } = draft.rate); dIn.value = draft.rate.down; uIn.value = draft.rate.up; syncP(); }
   setL(); paintU();
   [dIn, uIn].forEach((e) => e.addEventListener('input', () => { act = null; syncP(); }));
 
-  const ui = el('div', 'stack', el('div', 'spread', el('span', 'hint', '快捷限速预设（支持 Kbps）'), uBox), el('div', 'row', ...pBtns.map((p) => p.el)), el('div', 'form-grid', el('div', 'field', dL, dIn), el('div', 'field', uL, uIn)));
+  const ui = el('div', 'stack',
+    el('div', 'spread', el('span', 'hint', '快捷限速预设（支持 Kbps）'), uBox),
+    el('div', 'row', ...pBtns.map((p) => p.el)),
+    el('div', 'form-grid', el('div', 'field', dL, dIn), el('div', 'field', uL, uIn)));
   if (draft) {
     const remember = () => { draft.rate = { u, act, up: uIn.value, down: dIn.value }; };
     ui.addEventListener('input', remember);
-    ui.addEventListener('click', ev => { if (ev.target?.tagName === 'BUTTON') remember(); });
+    ui.addEventListener('click', (ev) => { if (ev.target?.tagName === 'BUTTON') remember(); });
   }
   return {
     ui,
@@ -158,13 +113,15 @@ export function rateEditor(u0, d0, rep, draft) {
 
 export function openGroupModal(ctx, clients, g0, onDone) {
   const rep = isRep(ctx), sel = new Set(arr(g0?.members).map(nMac).filter(okMac)), errH = el('div');
-  const nmIn = mkIn(g0?.name || '', rep, '如：儿童设备', { class: 'input' }), ntIn = mkIn(g0?.note || '', rep, '可选', { class: 'input' }), mnIn = mkIn('', rep, '手动 MAC（逗号分隔）');
+  const nmIn = mkIn(g0?.name || '', rep, '如：儿童设备', { class: 'input' });
+  const ntIn = mkIn(g0?.note || '', rep, '可选', { class: 'input' });
+  const mnIn = mkIn('', rep, '手动 MAC（逗号分隔）');
   const list = [...arr(clients)].sort((a, b) => (b.online !== false) - (a.online !== false));
   const listEl = list.length
-    ? h('div', { class: 'stack soft-panel', style: { maxHeight: '220px', overflowY: 'auto' } }, ...list.map((c) => {
-        const m = nMac(c.mac), ck = mkChk(sel.has(m), rep, () => (ck.checked ? sel.add(m) : sel.delete(m)));
-        return el('label', 'switch-row', el('div', 'row', cliIco(c), two(el('div', 'row', cliDot(c), el('span', 0, c.display_name || '未命名设备')), `${c.ip || '--'} · ${m}`)), ck);
-      }))
+    ? h('div', { class: 'stack soft-panel cli-modal-scroll' }, ...list.map((c) => {
+      const m = nMac(c.mac), ck = mkChk(sel.has(m), rep, () => (ck.checked ? sel.add(m) : sel.delete(m)));
+      return el('label', 'switch-row', el('div', 'row', cliIco(c), two(el('div', 'row', cliDot(c), el('span', 0, c.display_name || '未命名设备')), `${c.ip || '--'} · ${m}`)), ck);
+    }))
     : el('div', 'empty-box', '暂无设备，可手动填写 MAC');
 
   const go = B(g0 ? '保存分组' : '创建分组', 'btn-primary', async () => {
@@ -174,23 +131,29 @@ export function openGroupModal(ctx, clients, g0, onDone) {
     const toks = mnIn.value.split(/[,;\s]+/).map((s) => s.trim()).filter(Boolean), bad = toks.filter((t) => !okMac(t));
     if (bad.length) return setAlrt(errH, 'warn', 'MAC 无效', bad.join('、'));
     const members = [...new Set([...sel, ...toks.map(nMac)])];
-    if (await runAct(ctx, () => postGrp(ctx, { action: 'save', ...(g0?.id ? { id: g0.id } : {}), name, note: ntIn.value.trim(), members }), `分组「${name}」已保存（${members.length} 台）`, onDone, go, (e) => setAlrt(errH, 'danger', '保存失败', errTxt(e)))) {
+    if (await runAct(ctx, () => postGrp(ctx, { action: 'save', ...(g0?.id ? { id: g0.id } : {}), name, note: ntIn.value.trim(), members }),
+      `分组「${name}」已保存（${members.length} 台）`, onDone, go, (e) => setAlrt(errH, 'danger', '保存失败', errTxt(e)))) {
       ctx.store.closeModal();
     }
   }, rep);
 
-  ctx.store.openModal(g0 ? '编辑终端分组' : '新建终端分组', el('div', 'stack', errH, el('div', 'form-grid', fld('分组名称', nmIn), fld('说明', ntIn)), fld('成员设备', listEl), fld('手动补充 MAC', mnIn)), mActs(ctx, go));
+  ctx.store.openModal(g0 ? '编辑终端分组' : '新建终端分组',
+    el('div', 'stack', errH, el('div', 'form-grid', fld('分组名称', nmIn), fld('说明', ntIn)), fld('成员设备', listEl), fld('手动补充 MAC', mnIn)),
+    mActs(ctx, go));
 }
 
-export function openLimitModal(ctx, clients, ex, onDone, { grp, cliMap, draft } = {}) {
+export function openLimitModal(ctx, clients, ex, onDone, { grp, cliMap, draft, maxSlots = 0 } = {}) {
   const rep = isRep(ctx), isBatch = Boolean(grp), isEd = Boolean(ex), errH = el('div');
-  const sorted = [...arr(clients)].sort((a, b) => (b.online !== false) - (a.online !== false)), mIn = !isBatch ? mkIn(ex?.mac || '', rep || isEd, 'AA:BB:CC:DD:EE:FF') : null;
+  const sorted = [...arr(clients)].sort((a, b) => (b.online !== false) - (a.online !== false));
+  const mIn = !isBatch ? mkIn(ex?.mac || '', rep || isEd, 'AA:BB:CC:DD:EE:FF') : null;
   let selOn = ex ? ex.online !== false : false;
   const pick = !isBatch && !isEd ? selEl(cliOpts(sorted, '从终端列表选择…', '', true), '', {
     disabled: rep,
     onChange: () => { const c = sorted.find((x) => nMac(x.mac) === pick.value); if (c) { mIn.value = nMac(c.mac); selOn = c.online !== false; } },
   }) : null;
   const ed = rateEditor(ex ? ex.up_kbps : 20000, ex ? ex.down_kbps : 50000, rep, draft);
+  const capNum = Number(maxSlots || 0);
+  const capNote = capNum > 0 ? `上限 ${capNum}` : '上限待确认';
 
   const go = B(isBatch ? '批量应用限速' : isEd ? '保存限速' : '确认添加', 'btn-primary', async () => {
     clearEl(errH);
@@ -202,7 +165,10 @@ export function openLimitModal(ctx, clients, ex, onDone, { grp, cliMap, draft } 
       for (const m of arr(grp.members)) {
         const c = cliMap.get(nMac(m));
         try { const hw = await submitLimit(ctx, m, p.upKbps, p.downKbps, c ? c.online !== false : false); ok += 1; if (!hw) pend += 1; }
-        catch (err) { fail = slotFull(err) ? '32 槽已满，其余未变更' : errTxt(err); if (slotFull(err)) break; }
+        catch (err) {
+          fail = slotFull(err) ? (capNum > 0 ? `${capNum} 槽已满，其余未变更` : '硬件槽位已满，其余未变更') : errTxt(err);
+          if (slotFull(err)) break;
+        }
       }
       ctx.store.closeModal();
       ctx.store.toast(fail ? `已完成 ${ok}/${grp.members.length} 台；${fail}` : pend ? `已保存 ${ok} 台（${pend} 台待同步硬件）` : `已限速 ${ok} 台`, fail || pend ? 'warn' : 'ok');
@@ -212,12 +178,12 @@ export function openLimitModal(ctx, clients, ex, onDone, { grp, cliMap, draft } 
     const mac = nMac(isEd ? ex.mac : mIn.value);
     if (!okMac(mac)) return setAlrt(errH, 'warn', 'MAC 无效');
     const hit = sorted.find((c) => nMac(c.mac) === mac);
-    await applyLimit(ctx, mac, ed, hit ? hit.online !== false : selOn, go, async () => { ctx.store.closeModal(); if (onDone) await onDone(); }, (t, a, b) => setAlrt(errH, t, a, b));
+    await applyLimit(ctx, mac, ed, hit ? hit.online !== false : selOn, go, async () => { ctx.store.closeModal(); if (onDone) await onDone(); }, (t, a, b) => setAlrt(errH, t, a, b), capNum);
   }, rep || (isBatch && !arr(grp.members).length));
 
   ctx.store.openModal(
     isBatch ? `批量限速 · ${grp.name}` : isEd && isLim(ex) ? '编辑单机硬件限速' : '添加单机硬件限速',
-    el('div', 'stack', errH, isBatch ? alrt('info', `作用于 ${grp.members.length} 台终端`, '每台占 1 槽位（上限 32）') : null, pick ? fld('选择终端', pick) : null, mIn ? fld('终端 MAC', mIn) : null, ed.ui),
+    el('div', 'stack', errH, isBatch ? alrt('info', `作用于 ${grp.members.length} 台终端`, `每台占 1 槽位（${capNote}）`) : null, pick ? fld('选择终端', pick) : null, mIn ? fld('终端 MAC', mIn) : null, ed.ui),
     mActs(ctx, go)
   );
 }
@@ -234,33 +200,21 @@ export const removeConnLimit = (ctx, id, onDone, button) =>
   postIkuai(ctx, { action: 'delete_conn_limit', id }, '已取消限制', onDone, button);
 
 export function openConnLimitModal(ctx, clients, ex, onDone, client, draft) {
-  const rep = isRep(ctx), errH = el('div');
-  const target = ex || client;
-  // A stored IP-only rule must stay IP-only. Do not overwrite its identity
-  // with the currently connected MAC or a newly assigned address.
-  const fixed = Boolean(client);
+  const rep = isRep(ctx), errH = el('div'), target = ex || client, fixed = Boolean(client);
   const saved = draft?.conn?.id === ex?.id ? draft?.conn : null;
   const mIn = mkIn(nMac(target?.mac), rep || fixed, 'AA:BB:CC:DD:EE:FF');
   const ipIn = mkIn(ex ? ex.ip : okIp4(client?.ip) ? client.ip : '', rep || fixed, '可选 IPv4');
   const hIn = mkIn(saved?.hostname ?? ex?.hostname ?? client?.display_name ?? '', rep, '可选', { class: 'input' });
   const maxIn = mkIn(saved?.max ?? ex?.max_conns ?? 200, rep, '', { type: 'number', min: 10, max: 65535 });
   const enC = mkChk(saved?.enabled ?? (ex?.enabled !== false), rep);
-  const remember = () => {
-    if (draft) draft.conn = { id: ex?.id, max: maxIn.value, enabled: enC.checked, hostname: hIn.value };
-  };
-  if (draft) {
-    maxIn.addEventListener('input', remember);
-    hIn.addEventListener('input', remember);
-    enC.addEventListener('change', remember);
-  }
+  const remember = () => { if (draft) draft.conn = { id: ex?.id, max: maxIn.value, enabled: enC.checked, hostname: hIn.value }; };
+  if (draft) { maxIn.addEventListener('input', remember); hIn.addEventListener('input', remember); enC.addEventListener('change', remember); }
   const pick = fixed ? null : selEl(cliOpts(clients, '从终端列表选择…'), nMac(ex?.mac), {
     disabled: rep,
     onChange: () => {
-      const c = arr(clients).find(x => nMac(x.mac) === pick.value);
+      const c = arr(clients).find((x) => nMac(x.mac) === pick.value);
       if (!c) return;
-      mIn.value = nMac(c.mac);
-      ipIn.value = okIp4(c.ip) ? c.ip : '';
-      hIn.value = c.display_name || '';
+      mIn.value = nMac(c.mac); ipIn.value = okIp4(c.ip) ? c.ip : ''; hIn.value = c.display_name || '';
     },
   });
 
@@ -271,18 +225,18 @@ export function openConnLimitModal(ctx, clients, ex, onDone, client, draft) {
     if (ip && !okIp4(ip)) return setAlrt(errH, 'warn', 'IPv4 无效');
     if (!rm && !ip) return setAlrt(errH, 'warn', '请填写 MAC 或 IP');
     if (!(max >= 10 && max <= 65535)) return setAlrt(errH, 'warn', '范围 10–65535');
-    const rule = { id: ex?.id, mac: rm, ip, hostname: hIn.value.trim(), max_conns: max, enabled: enC.checked };
-    if (await saveConnLimit(ctx, rule, onDone, go)) ctx.store.closeModal();
+    if (await saveConnLimit(ctx, { id: ex?.id, mac: rm, ip, hostname: hIn.value.trim(), max_conns: max, enabled: enC.checked }, onDone, go)) {
+      ctx.store.closeModal();
+    }
   }, rep);
 
   ctx.store.openModal(ex ? '编辑连接数限制' : '添加连接数限制',
     el('div', 'stack', errH, pick ? fld('选择终端', pick) : null,
       el('div', 'form-grid', fld('MAC', mIn), fld('IP', ipIn)),
       el('div', 'form-grid', fld('备注', hIn), fld('最大连接数', maxIn)),
-      el('div', 'row', ...CONN_PRESETS.map(n => B(String(n), 'btn-sm', () => { maxIn.value = String(n); remember(); }, rep))),
+      el('div', 'row', ...CONN_PRESETS.map((n) => B(String(n), 'btn-sm', () => { maxIn.value = String(n); remember(); }, rep))),
       swRow('启用', '防止单机突发连接占满转发流表', enC)),
-    mActs(ctx, go)
-  );
+    mActs(ctx, go));
 }
 
 export function openScheduleModal(ctx, clients, groups, ex, onDone, preset) {
@@ -290,7 +244,8 @@ export function openScheduleModal(ctx, clients, groups, ex, onDone, preset) {
   const nmIn = mkIn(ex?.name || '', rep, '如：儿童平板夜间断网', { class: 'input' });
   const opts = [...cliOpts(clients, '', 'mac:'), ...arr(groups).map((g) => [`group:${g.id}`, `分组 · ${g.name} (${g.members.length} 台)`]), ['manual', '手动输入 MAC…'], ['all', '全部终端 (谨慎)']];
   const pickK = (v) => (opts.some(([x]) => x === v) ? v : 'manual');
-  const fg = arr(groups).find((g) => g.members.length), ex1 = !ex?.group_id && !ex?.group_name && arr(ex?.target_macs).length === 1 ? nMac(ex.target_macs[0]) : '';
+  const fg = arr(groups).find((g) => g.members.length);
+  const ex1 = !ex?.group_id && !ex?.group_name && arr(ex?.target_macs).length === 1 ? nMac(ex.target_macs[0]) : '';
   let k0 = opts[0]?.[0]?.startsWith('mac:') ? opts[0][0] : fg ? `group:${fg.id}` : 'manual';
   if (preset?.mac) k0 = pickK(`mac:${nMac(preset.mac)}`);
   else if (ex?.group_id || ex?.group_name) {
@@ -300,18 +255,15 @@ export function openScheduleModal(ctx, clients, groups, ex, onDone, preset) {
   } else if (ex?.target_mac === 'all') k0 = 'all';
   else if (ex?.target_mac || ex1) k0 = pickK(`mac:${nMac(ex?.target_mac || ex1)}`);
 
-  const tSel = selEl(opts, k0, { disabled: rep }), mIn = mkIn(preset?.mac ? nMac(preset.mac) : ex?.target_mac && ex.target_mac !== 'all' ? nMac(ex.target_mac) : ex1, rep, 'AA:BB:CC:DD:EE:FF');
+  const tSel = selEl(opts, k0, { disabled: rep });
+  const mIn = mkIn(preset?.mac ? nMac(preset.mac) : ex?.target_mac && ex.target_mac !== 'all' ? nMac(ex.target_mac) : ex1, rep, 'AA:BB:CC:DD:EE:FF');
   const mFld = fld('手动 MAC', mIn), days = new Set(arr(ex?.days).length ? ex.days.map(Number) : [1, 2, 3, 4, 5]);
   const chks = [...DAYS].map((ch, i) => {
     const n = i + 1;
     const b = h('button', {
-      type: 'button',
-      class: `scenario-pill${days.has(n) ? ' active' : ''}`,
-      'aria-pressed': days.has(n) ? 'true' : 'false',
-      disabled: rep,
+      type: 'button', class: `scenario-pill${days.has(n) ? ' active' : ''}`, 'aria-pressed': days.has(n) ? 'true' : 'false', disabled: rep,
       onClick: () => {
-        if (days.has(n)) days.delete(n);
-        else days.add(n);
+        if (days.has(n)) days.delete(n); else days.add(n);
         const on = days.has(n);
         b.className = `scenario-pill${on ? ' active' : ''}`;
         b.setAttribute('aria-pressed', on ? 'true' : 'false');
@@ -320,18 +272,14 @@ export function openScheduleModal(ctx, clients, groups, ex, onDone, preset) {
     return { n, el: b };
   });
   const setD = (a) => {
-    days.clear();
-    a.forEach((d) => days.add(d));
-    chks.forEach((x) => {
-      const on = days.has(x.n);
-      x.el.className = `scenario-pill${on ? ' active' : ''}`;
-      x.el.setAttribute('aria-pressed', on ? 'true' : 'false');
-    });
+    days.clear(); a.forEach((d) => days.add(d));
+    chks.forEach((x) => { const on = days.has(x.n); x.el.className = `scenario-pill${on ? ' active' : ''}`; x.el.setAttribute('aria-pressed', on ? 'true' : 'false'); });
   };
 
   const sIn = mkIn(ex?.start || '22:00', rep, '', { type: 'time' }), eIn = mkIn(ex?.end || '07:00', rep, '', { type: 'time' });
   const aSel = selEl([['block', '阻断上网'], ['limit', '定时限速']], ex?.action || 'block', { disabled: rep });
-  const dIn = mkIn(ex ? (ex.down_mbps ?? 0) : 20, rep, '0 不限', { type: 'number', min: 0, max: 10000 }), uIn = mkIn(ex ? (ex.up_mbps ?? 0) : 10, rep, '0 不限', { type: 'number', min: 0, max: 10000 });
+  const dIn = mkIn(ex ? (ex.down_mbps ?? 0) : 20, rep, '0 不限', { type: 'number', min: 0, max: 10000 });
+  const uIn = mkIn(ex ? (ex.up_mbps ?? 0) : 10, rep, '0 不限', { type: 'number', min: 0, max: 10000 });
   const rBox = el('div', 'form-grid', fld('下行 (Mbps)', dIn), fld('上行 (Mbps)', uIn));
   const enC = mkChk(ex ? ex.enabled !== false : true, rep), allAck = mkChk(false, rep);
   const allRow = swRow('确认全网断网', '生效期全屋设备（含本机）断网', allAck);
@@ -375,11 +323,9 @@ export function openScheduleModal(ctx, clients, groups, ex, onDone, preset) {
   sync();
 
   ctx.store.openModal(ex ? '编辑时段规则' : '新增时段规则',
-    el('div', 'stack',
-      errH, fld('规则名称', nmIn), fld('管控目标', tSel), mFld, warnH,
-      fld('生效星期（支持跨午夜）', el('div', 'stack', el('div', 'row', ...chks.map((x) => x.el)), el('div', 'row', ...[['工作日', [1, 2, 3, 4, 5]], ['周末', [6, 7]], ['每天', [1, 2, 3, 4, 5, 6, 7]]].map(([l, a]) => B(l, 'btn-sm', () => setD(a), rep))))),
-      el('div', 'form-grid', fld('开始', sIn), fld('结束', eIn), fld('动作', aSel)), rBox, allRow, swRow('启用规则', '每分钟自动评估', enC)
-    ),
-    mActs(ctx, go)
-  );
+    el('div', 'stack', errH, fld('规则名称', nmIn), fld('管控目标', tSel), mFld, warnH,
+      fld('生效星期（支持跨午夜）', el('div', 'stack', el('div', 'row', ...chks.map((x) => x.el)),
+        el('div', 'row', ...[['工作日', [1, 2, 3, 4, 5]], ['周末', [6, 7]], ['每天', [1, 2, 3, 4, 5, 6, 7]]].map(([l, a]) => B(l, 'btn-sm', () => setD(a), rep))))),
+      el('div', 'form-grid', fld('开始', sIn), fld('结束', eIn), fld('动作', aSel)), rBox, allRow, swRow('启用规则', '每分钟自动评估', enC)),
+    mActs(ctx, go));
 }

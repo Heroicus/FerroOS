@@ -1,0 +1,176 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
+/* FerroOS 6.5.0 — Primitives: Multi-Select L7 App Picker, Scenario Pills & Signal Bars */
+
+.app-picker {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+  max-width: 100%;
+}
+.app-picker-search { width: 100%; min-width: 0; }
+.app-picker-cats {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  max-width: 100%;
+}
+.app-picker-cat { flex: none; }
+.app-picker-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.app-picker-count { font-weight: var(--fw-semi); color: var(--ink-2); }
+.app-picker-ops { gap: 4px; }
+.app-picker-chips {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  max-height: 76px;
+  overflow-y: auto;
+  padding: 2px 0;
+}
+.app-pick-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-height: 26px;
+  padding: 0 4px 0 9px;
+  border-radius: var(--r-xs);
+  background: var(--accent-soft);
+  border: 1px solid var(--accent-line);
+  color: var(--accent);
+  font-size: var(--t-micro);
+  font-weight: var(--fw-semi);
+  max-width: 100%;
+}
+.app-pick-chip-lbl {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 132px;
+}
+.app-pick-chip-x {
+  width: 22px;
+  height: 22px;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: inherit;
+  font-size: var(--t-caption);
+  display: inline-grid;
+  place-items: center;
+  padding: 0;
+}
+.app-pick-chip-x:hover { background: var(--accent-line); }
+.app-picker-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+  max-height: 300px;
+  overflow-y: auto;
+  padding: 8px;
+  border-radius: var(--r-md);
+  background: var(--el-1-well);
+  border: 1px solid var(--el-1-border);
+  overscroll-behavior: contain;
+}
+.app-picker-empty { grid-column: 1 / -1; }
+.app-pick-item {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  min-height: 48px;
+  padding: 7px 10px;
+  border-radius: var(--r-sm);
+  background: var(--el-1-row);
+  border: 1px solid var(--el-1-border);
+  cursor: pointer;
+  min-width: 0;
+  transition: background-color 0.14s ease, border-color 0.14s ease;
+}
+.app-pick-item:hover { background: var(--el-1-row-hover); border-color: var(--el-1-border-strong); }
+.app-pick-item.is-selected { border-color: var(--accent); background: var(--accent-soft); }
+.app-pick-chk,
+.app-pick-sw { flex: none; margin: 0; }
+.app-pick-meta { display: flex; flex-direction: column; min-width: 0; flex: 1 1 0; }
+.app-pick-name {
+  font-size: var(--t-caption);
+  font-weight: var(--fw-semi);
+  color: var(--ink-1);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.app-pick-sub { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+/* Scenario Bars & Inline Chips */
+.scenario-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 10px 14px;
+  border-radius: var(--r-lg);
+  background: var(--el-1-card);
+  border: 1px solid var(--el-1-border);
+  box-shadow: var(--el-1-shadow);
+}
+.scenario-pills { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.scenario-pill {
+  min-height: var(--h-ctrl-sm);
+  height: auto;
+  padding: 5px 12px;
+  line-height: 1.35;
+  text-align: center;
+  border-radius: var(--r-sm);
+  border: 1px solid var(--el-1-border);
+  background: var(--el-1-well);
+  color: var(--ink-2);
+  font-size: var(--t-micro);
+  font-weight: var(--fw-semi);
+  transition: background-color 0.14s ease, border-color 0.14s ease, color 0.14s ease;
+}
+.scenario-pill:hover:not(.active, :disabled) {
+  background: var(--el-1-row-hover);
+  border-color: var(--el-1-border-strong);
+  color: var(--ink-1);
+}
+.scenario-inline {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px;
+  border-radius: var(--r-sm);
+  background: var(--track-bg);
+}
+.scenario-chip {
+  min-height: 26px;
+  padding: 0 9px;
+  border: 0;
+  border-radius: var(--r-xs);
+  background: transparent;
+  color: var(--ink-3);
+  font-size: var(--t-micro);
+  font-weight: var(--fw-semi);
+  white-space: nowrap;
+}
+.scenario-chip.active {
+  background: var(--seg-active-bg);
+  color: var(--ink-1);
+  box-shadow: var(--seg-active-shadow);
+}
+
+/* Signal Strength Bars */
+.sig-wrap { display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; flex-wrap: nowrap; }
+.sig-bars { display: inline-flex; align-items: flex-end; gap: 2px; height: 12px; flex: none; }
+.sig-bars i { width: 2.5px; border-radius: 1.2px; background: var(--bar-track); display: block; }
+.sig-bars i.on { background: var(--ok); }
+.sig-bars.is-mid i.on { background: var(--warn); }
+.sig-bars.is-weak i.on { background: var(--danger); }

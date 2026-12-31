@@ -1,12 +1,13 @@
 // SPDX-License-Identifier: GPL-2.0-only
-// Active top-apps card with live app icon strip, list/donut dual view, and 1-click rate-limit modal.
+// Active top-apps card with list/donut dual view and 1-click rate-limit modal.
+// Removes redundant horizontal icon strip while preserving .ov-apps-activity-list & .ov-app-meter-bar.
 
 import {
   h, clearEl, fmtBytes, fmtBitRate, renderBadge, renderCard, renderSelect,
 } from '../../lib/ui-kit.js';
 import { svgEl as sEl } from '../../lib/dom.js';
 import { renderDeviceIconSvg } from '../../lib/icons.js';
-import { renderOverviewAppIcon } from './brands.js';
+import { renderOverviewAppIcon } from '../../lib/brand-icons.js';
 import {
   isReplayCtx,
   el, btn, txt, cls, vis, setBadge, ghostNav, cardHead, modalHero,
@@ -41,9 +42,7 @@ function openAppModal(ctx, a, owners, focusLimit = false) {
     applyBtn.disabled = true;
     try {
       await ctx.api.post('/api/traffic/apps/override', {
-        app_id: a.appId || 0,
-        app_name: a.name,
-        action: act,
+        app_id: a.appId || 0, app_name: a.name, action: act,
         queue: act === 'rate_limit' ? 'Q6' : 'Q7',
         upload_bit_s: act === 'rate_limit' ? Math.round(up * 1e6) : 0,
         download_bit_s: act === 'rate_limit' ? Math.round(dn * 1e6) : 0,
@@ -73,8 +72,9 @@ function openAppModal(ctx, a, owners, focusLimit = false) {
     quickCtrl,
     list.length
       ? el('div', 'app-dev-list ov-app-owners', ...list.map((d) => el('div', 'app-dev-row',
-          el('div', 'adr-main', renderDeviceIconSvg(d.resolvedName, 'wifi', false, '', 32), el('div', 'ov-min0', el('div', 'adr-name', d.resolvedName), d.ip || d.mac ? el('div', 'adr-sub mono', [d.ip, d.mac].filter(Boolean).join(' · ')) : null)),
-          el('span', 'adr-stat mono', d.liveBps > 0 ? fmtBitRate(d.liveBps) : d.deltaBytes > 0 ? fmtBytes(d.deltaBytes) : '活跃'))))
+        el('div', 'adr-main', renderDeviceIconSvg(d.resolvedName, 'wifi', false, '', 32),
+          el('div', 'ov-min0', el('div', 'adr-name', d.resolvedName), d.ip || d.mac ? el('div', 'adr-sub mono', [d.ip, d.mac].filter(Boolean).join(' · ')) : null)),
+        el('span', 'adr-stat mono', d.liveBps > 0 ? fmtBitRate(d.liveBps) : d.deltaBytes > 0 ? fmtBytes(d.deltaBytes) : '活跃'))))
       : el('div', 'empty-box', '暂未识别到使用该应用的设备')
   ), el('div', 'row', btn('btn', '应用管控 →', () => { ctx.store.closeModal(); ctx.store.navigate('traffic/apps'); }), applyBtn));
 }
@@ -82,22 +82,15 @@ function openAppModal(ctx, a, owners, focusLimit = false) {
 export function createAppsCtrl(ctx, getClients) {
   const bdg = renderBadge('muted', '待命');
   let viewMode = 'list';
-  let lastOv = null, lastClients = null, lastStripSig = '', lastDonutSig = '';
-
-  const stripRow = el('div', 'ov-live-apps-strip');
-  const stripBar = el('div', 'ov-live-apps-bar', el('span', 'ov-live-apps-label', '正在访问'), stripRow);
-  vis(stripBar, false);
+  let lastOv = null, lastClients = null, lastDonutSig = '';
 
   const listEl = el('div', 'ov-apps-activity-list');
   const donutWrap = el('div', 'ferro-donut-wrap');
   vis(donutWrap, false);
 
-  const host = el('div', 'ov-apps-host', stripBar, listEl, donutWrap);
-
   const viewBtns = new Map();
   const viewSeg = el('div', 'ov-view-seg', ...[
-    ['list', '列表'],
-    ['donut', '占比环图'],
+    ['list', '列表'], ['donut', '占比环图'],
   ].map(([id, label]) => {
     const b = btn(`ov-view-seg-btn${id === 'list' ? ' active' : ''}`, label, () => {
       if (viewMode === id) return;
@@ -110,11 +103,13 @@ export function createAppsCtrl(ctx, getClients) {
     return b;
   }));
 
+  const subHint = el('span', 't-micro t-muted', 'Top 6 活跃应用 · 点击可一键限速或阻断');
+  const subbar = el('div', 'ov-card-subbar', subHint, viewSeg);
+  const host = el('div', 'ov-apps-host stack-sm', subbar, listEl, donutWrap);
+
   const card = renderCard(
-    cardHead('活跃应用', bdg, el('div', 'row ov-apps-head-ops', viewSeg, ghostNav(ctx, 'traffic/apps', '应用管控 →'))),
-    host,
-    null,
-    'ov-apps-card'
+    cardHead('活跃应用', bdg, ghostNav(ctx, 'traffic/apps', '应用管控 →')),
+    host, null, 'ov-apps-card'
   );
   let refs = new Map();
 
@@ -140,35 +135,6 @@ export function createAppsCtrl(ctx, getClients) {
     return ref;
   }
 
-  function renderLiveStrip(allApps, idx, gatewayIps) {
-    const items = allApps.slice(0, 10);
-    if (!items.length) {
-      lastStripSig = '';
-      vis(stripBar, false);
-      return;
-    }
-    vis(stripBar, true);
-    const sig = items.map((a) => `${a.catId}:${a.appId}:${a.name}`).join('|');
-    if (sig === lastStripSig && stripRow.firstChild) return;
-    lastStripSig = sig;
-    const tiles = items.map((a) => {
-      const owners = appDevLabel(a, idx, gatewayIps);
-      const rate = a.liveBps > 0 ? fmtBitRate(a.liveBps) : a.deltaBytes > 0 ? fmtBytes(a.deltaBytes) : '活跃';
-      return h('button', {
-        type: 'button',
-        class: 'ov-live-app-tile',
-        title: `${a.name} · ${owners.name} · ${rate}（点击一键限速/分流）`,
-        onClick: () => openAppModal(ctx, a, owners, true),
-      },
-        el('span', 'ov-live-app-ic',
-          renderOverviewAppIcon(a.name, a.catId, 28),
-          el('i', 'ov-live-app-dot')),
-        el('span', 'ov-live-app-name', a.name));
-    });
-    clearEl(stripRow);
-    for (const t of tiles) stripRow.appendChild(t);
-  }
-
   function renderDonut(list, idx, gatewayIps, warm) {
     if (!list.length) {
       lastDonutSig = '';
@@ -183,44 +149,21 @@ export function createAppsCtrl(ctx, getClients) {
     if (sig === lastDonutSig && donutWrap.firstChild) return;
     lastDonutSig = sig;
 
-    const R = 62;
-    const C = 2 * Math.PI * R;
-    const gap = list.length > 1 ? 3 : 0;
+    const R = 62, C = 2 * Math.PI * R, gap = list.length > 1 ? 3 : 0;
     const defaultLbl = totalBps > 0 ? '实时总速率' : '活跃应用';
     const defaultVal = totalBps > 0 ? fmtBitRate(totalBps) : `${list.length} 项`;
-
     const svg = sEl('svg', {
-      class: 'ferro-donut-svg',
-      viewBox: '0 0 180 180',
-      width: '164',
-      height: '164',
-      role: 'img',
-      'aria-label': '实时活跃应用占比环图',
+      class: 'ferro-donut-svg', viewBox: '0 0 180 180', width: '164', height: '164', role: 'img', 'aria-label': '实时活跃应用占比环图',
     });
-    svg.appendChild(sEl('circle', {
-      cx: '90', cy: '90', r: String(R),
-      fill: 'none', stroke: 'var(--track-bg)', 'stroke-width': '18',
-    }));
-
-    const ctrLbl = sEl('text', {
-      x: '90', y: '83', 'text-anchor': 'middle',
-      'font-size': '12', fill: 'var(--ink-3)', class: 'ferro-donut-ctr-lbl',
-    });
+    svg.appendChild(sEl('circle', { cx: '90', cy: '90', r: String(R), fill: 'none', stroke: 'var(--track-bg)', 'stroke-width': '18' }));
+    const ctrLbl = sEl('text', { x: '90', y: '83', 'text-anchor': 'middle', 'font-size': '12', fill: 'var(--ink-3)', class: 'ferro-donut-ctr-lbl' });
     ctrLbl.textContent = defaultLbl;
-    const ctrVal = sEl('text', {
-      x: '90', y: '104', 'text-anchor': 'middle',
-      'font-size': '14', 'font-weight': '700', fill: 'var(--ink-1)', class: 'ferro-donut-ctr-val mono',
-    });
+    const ctrVal = sEl('text', { x: '90', y: '104', 'text-anchor': 'middle', 'font-size': '14', 'font-weight': '700', fill: 'var(--ink-1)', class: 'ferro-donut-ctr-val mono' });
     ctrVal.textContent = defaultVal;
 
-    const sliceEls = [];
-    const legendBtns = [];
+    const sliceEls = [], legendBtns = [];
     const setActive = (activeIdx) => {
-      sliceEls.forEach((cEl, i) => {
-        const isOn = activeIdx === i;
-        cEl.setAttribute('stroke-width', isOn ? '23' : '18');
-        cEl.style.opacity = activeIdx < 0 || isOn ? '1' : '0.38';
-      });
+      sliceEls.forEach((cEl, i) => { cEl.setAttribute('stroke-width', activeIdx === i ? '23' : '18'); cEl.style.opacity = activeIdx < 0 || activeIdx === i ? '1' : '0.38'; });
       legendBtns.forEach((bEl, i) => cls(bEl, `ferro-donut-item${activeIdx === i ? ' is-active' : ''}`));
       if (activeIdx >= 0 && list[activeIdx]) {
         const a = list[activeIdx];
@@ -229,8 +172,7 @@ export function createAppsCtrl(ctx, getClients) {
         ctrLbl.textContent = a.name.length > 8 ? `${a.name.slice(0, 7)}…` : a.name;
         ctrVal.textContent = `${rate} · ${pct}%`;
       } else {
-        ctrLbl.textContent = defaultLbl;
-        ctrVal.textContent = defaultVal;
+        ctrLbl.textContent = defaultLbl; ctrVal.textContent = defaultVal;
       }
     };
 
@@ -238,57 +180,38 @@ export function createAppsCtrl(ctx, getClients) {
     const legend = el('div', 'ferro-donut-legend');
     list.forEach((a, i) => {
       const color = DONUT_COLORS[i % DONUT_COLORS.length];
-      const frac = vals[i] / totalVal;
-      const segLen = Math.max(3, frac * C - gap);
+      const frac = vals[i] / totalVal, segLen = Math.max(3, frac * C - gap);
       const pct = Math.max(1, Math.round(frac * 100));
       const owners = appDevLabel(a, idx, gatewayIps);
       const rate = a.liveBps > 0 ? fmtBitRate(a.liveBps) : a.deltaBytes > 0 ? fmtBytes(a.deltaBytes) : '活跃';
-
       const arc = sEl('circle', {
-        class: 'ferro-donut-slice',
-        cx: '90', cy: '90', r: String(R),
-        fill: 'none',
-        stroke: color,
-        'stroke-width': '18',
-        'stroke-dasharray': `${segLen.toFixed(2)} ${(C - segLen).toFixed(2)}`,
-        'stroke-dashoffset': String((-offset).toFixed(2)),
+        class: 'ferro-donut-slice', cx: '90', cy: '90', r: String(R), fill: 'none', stroke: color, 'stroke-width': '18',
+        'stroke-dasharray': `${segLen.toFixed(2)} ${(C - segLen).toFixed(2)}`, 'stroke-dashoffset': String((-offset).toFixed(2)),
         transform: 'rotate(-90 90 90)',
       });
       arc.addEventListener('mouseenter', () => setActive(i));
       arc.addEventListener('mouseleave', () => setActive(-1));
       arc.addEventListener('click', () => openAppModal(ctx, a, owners, true));
-      svg.appendChild(arc);
-      sliceEls.push(arc);
-      offset += frac * C;
+      svg.appendChild(arc); sliceEls.push(arc); offset += frac * C;
 
       const legBtn = h('button', {
-        type: 'button',
-        class: 'ferro-donut-item',
-        title: `${a.name} · ${owners.name} · ${rate} (${pct}%)（点击限速）`,
+        type: 'button', class: 'ferro-donut-item', title: `${a.name} · ${owners.name} · ${rate} (${pct}%)（点击限速）`,
         onClick: () => openAppModal(ctx, a, owners, true),
-        onMouseenter: () => setActive(i),
-        onMouseleave: () => setActive(-1),
-        onFocus: () => setActive(i),
-        onBlur: () => setActive(-1),
+        onMouseenter: () => setActive(i), onMouseleave: () => setActive(-1),
+        onFocus: () => setActive(i), onBlur: () => setActive(-1),
       },
         h('i', { class: 'ferro-donut-swatch', style: { background: color } }),
         el('span', 'ferro-donut-name', a.name),
         el('span', 'ferro-donut-pct mono', `${pct}%`),
         el('span', 'ferro-donut-val mono', rate));
-      legend.appendChild(legBtn);
-      legendBtns.push(legBtn);
+      legend.appendChild(legBtn); legendBtns.push(legBtn);
     });
-
-    svg.appendChild(ctrLbl);
-    svg.appendChild(ctrVal);
-    clearEl(donutWrap);
-    donutWrap.appendChild(svg);
-    donutWrap.appendChild(legend);
+    svg.appendChild(ctrLbl); svg.appendChild(ctrVal);
+    clearEl(donutWrap); donutWrap.appendChild(svg); donutWrap.appendChild(legend);
   }
 
   function update(ov, clients = getClients?.()) {
-    lastOv = ov;
-    lastClients = clients;
+    lastOv = ov; lastClients = clients;
     const allApps = getLiveApps(ov);
     const list = allApps.slice(0, 6), warm = Boolean(ov?.live_apps_warming);
     setBadge(bdg, list.length ? 'ok' : warm ? 'info' : 'muted', list.length ? `实时 ${list.length}` : warm ? '采集中' : '待命');
@@ -298,15 +221,10 @@ export function createAppsCtrl(ctx, getClients) {
     const gatewayIps = new Set(['127.0.0.1', '::1', lan?.ip, lan?.ipv4, wan?.ip, wan?.ipv4]
       .map(appOwnerValue).filter(Boolean).map((ip) => ip.toLowerCase()));
 
-    renderLiveStrip(allApps, idx, gatewayIps);
-
     const isDonut = viewMode === 'donut';
     vis(listEl, !isDonut);
     vis(donutWrap, isDonut);
-    if (isDonut) {
-      renderDonut(list, idx, gatewayIps, warm);
-      return;
-    }
+    if (isDonut) { renderDonut(list, idx, gatewayIps, warm); return; }
 
     if (!list.length) {
       refs.clear();
@@ -324,9 +242,7 @@ export function createAppsCtrl(ctx, getClients) {
       const owners = appDevLabel(a, idx, gatewayIps);
       const rate = a.liveBps > 0 ? fmtBitRate(a.liveBps) : a.deltaBytes > 0 ? fmtBytes(a.deltaBytes) : '活跃';
       const pct = Math.max(8, Math.min(100, Math.round(((a.liveBps || a.deltaBytes || 0) / maxVal) * 100)));
-      r.app = a;
-      r.owners = owners;
-      r.limBtn.disabled = ro;
+      r.app = a; r.owners = owners; r.limBtn.disabled = ro;
       r.tile.setAttribute('title', [a.name, owners.name, owners.extra, rate].filter(Boolean).join(' · '));
       cls(r.dev, `ov-app-dev-tag${owners.gateway ? ' is-gw' : ''}`);
       if (r.owner.textContent !== owners.name) txt(r.owner, owners.name);

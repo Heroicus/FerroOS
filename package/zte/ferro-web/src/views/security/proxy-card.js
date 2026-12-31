@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
-// Subscription Proxy Engines Card (Mihomo / Sing-box / Xray), TPROXY Direct Bypass & Config Drawer
+// Subscription Proxy Engines Card (Mihomo / Sing-box / Xray), TPROXY Direct Bypass & Sticky-Foot Config Drawer
 
 import {
   h, copyText, clearEl, renderButton as mkBtn, fmtTimestamp as fmtTs,
@@ -19,12 +19,20 @@ const P_HTTPS = ['https', '://'].join('');
 
 export const APP_API = '/api/system/app-config';
 export const PROXY_CORES = [
-  { id: 'mihomo', t: 'Mihomo', sub: 'Clash Meta 规则引擎 · 支持 YAML 订阅与策略组', cfg: '/etc/mihomo/config.yaml', dw: 9090, dt: 7893, wu: 1, rec: 1 },
-  { id: 'sing-box', t: 'Sing-box', sub: '多协议透明分流核心 (JSON)', cfg: '/etc/sing-box/config.json', off: 1, dw: 9090, dt: 7895, json: 1, wu: 1 },
-  { id: 'xray-core', t: 'Xray-core', sub: 'VLESS / Reality 高速转发核心 (JSON)', cfg: '/etc/xray/config.json', off: 1, dw: 0, dt: 12345, json: 1 },
+  { id: 'mihomo', t: 'Mihomo', sub: 'Clash Meta 规则引擎 · 支持 YAML 订阅与策略组', dw: 9090, dt: 7893, wu: 1, rec: 1 },
+  { id: 'sing-box', t: 'Sing-box', sub: '多协议透明分流核心 (JSON)', off: 1, dw: 9090, dt: 7895, json: 1, wu: 1 },
+  { id: 'xray-core', t: 'Xray-core', sub: 'VLESS / Reality 高速转发核心 (JSON)', off: 1, dw: 0, dt: 12345, json: 1 },
 ];
-const PROXY_MODES = [{ value: 'tproxy', label: 'TPROXY 透明代理' }, { value: 'tun', label: 'TUN 虚拟网卡' }, { value: 'mixed', label: 'Mixed 本地端口' }];
-const validSubUrl = (u) => { const s = String(u || '').trim(); const l = s.toLowerCase(); return s.length > 0 && s.length <= 1024 && !/[\x00-\x20\x7f'"`$;|\\<>(){}]/.test(s) && (l.startsWith(P_HTTP) || l.startsWith(P_HTTPS)); };
+const PROXY_MODES = [
+  { value: 'tproxy', label: 'TPROXY 透明代理' },
+  { value: 'tun', label: 'TUN 虚拟网卡' },
+  { value: 'mixed', label: 'Mixed 本地端口' },
+];
+const validSubUrl = (u) => {
+  const s = String(u || '').trim();
+  const l = s.toLowerCase();
+  return s.length > 0 && s.length <= 1024 && !/[\x00-\x20\x7f'"`$;|\\<>(){}]/.test(s) && (l.startsWith(P_HTTP) || l.startsWith(P_HTTPS));
+};
 
 function uiUrl(port, p = '/ui') {
   const n = Number(port || 0);
@@ -43,11 +51,9 @@ export async function installMihomo(ctx, btn, reload) {
   } catch (e) { ctx.store.toast(`安装失败：${errMsg(e)}`, 'danger'); btn.disabled = isReplay(ctx); btn.textContent = o; }
 }
 
-// Match ferro-apid's explicit prefix and address-family contract. URL parses
-// bracketed IPv6 locally; the character check prevents host names or scopes.
 function directCidrs(input, version) {
-  const lines = input.value.split(/\r?\n/).map(s => s.trim()).filter(Boolean);
-  if (lines.length > 4096) throw new Error('IPv' + version + ' 最多 4096 条');
+  const lines = input.value.split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
+  if (lines.length > 4096) throw new Error(`IPv${version} 最多 4096 条`);
   for (const [index, line] of lines.entries()) {
     const match = /^([a-fA-F0-9.:]+)\/([1-9]\d{0,2})$/.exec(line);
     let valid = false;
@@ -55,10 +61,10 @@ function directCidrs(input, version) {
       const [, addr, prefix] = match;
       if (version === 4) valid = +prefix <= 32 && validIpv4(addr) && !/(^|\.)0\d/.test(addr);
       else if (+prefix <= 128 && addr.includes(':')) {
-        try { valid = new URL(P_HTTP + '[' + addr + ']/').hostname.startsWith('['); } catch {}
+        try { valid = new URL(`${P_HTTP}[${addr}]/`).hostname.startsWith('['); } catch {}
       }
     }
-    if (!valid) throw new Error('IPv' + version + ' 第 ' + (index + 1) + ' 条网段无效');
+    if (!valid) throw new Error(`IPv${version} 第 ${index + 1} 条网段无效`);
   }
   return [...new Set(lines)];
 }
@@ -70,11 +76,11 @@ function directPanel(ctx, cfg, rp) {
     cfg.direct_offload === true, null, locked);
   sw.chk.setAttribute('aria-label', 'TPROXY 直连硬件旁路');
   const field = (version, example) => {
-    const key = 'direct_cidrs_v' + version;
+    const key = `direct_cidrs_v${version}`;
     const input = h('textarea', { class: 'textarea mono direct-networks', rows: 2, spellcheck: 'false',
-      'aria-label': 'IPv' + version + ' 直连网段', placeholder: example, disabled: locked });
+      'aria-label': `IPv${version} 直连网段`, placeholder: example, disabled: locked });
     input.value = Array.isArray(cfg[key]) ? cfg[key].join('\n') : '';
-    return { key, input, version, el: mkField('IPv' + version + ' · CIDR', input) };
+    return { key, input, version, el: mkField(`IPv${version} · CIDR`, input) };
   };
   const fields = [field(4, '10.20.0.0/16'), field(6, 'fd00:10::/48')];
   const presets = h('div', { class: 'spread' },
@@ -85,7 +91,7 @@ function directPanel(ctx, cfg, rp) {
       ctx.store.toast('已选国内直连，自定义网段保留。保存后生效', 'info');
     }, locked));
   const el = h('section', { class: 'direct-bypass' }, sw.row, presets,
-    fgrid(...fields.map(f => f.el)),
+    fgrid(...fields.map((f) => f.el)),
     h('span', { class: 'direct-hint' }, '每行一个网段。私有地址默认直连，无需重复添加。'));
   function read(mode) {
     if (!supported) return {};
@@ -131,8 +137,6 @@ export async function openProxyDrawer(ctx, c, reload, ipsecOn = false, focusSub 
               ctx.store.toast(m, 'danger'); await reload(); await paint(m); return;
             }
             if (isTxPending(r)) {
-              // Hand the pending edit back to the shell's confirmation bar.
-              // Never close a different drawer opened during a slow request.
               if (ctx.store.getState().drawer?.content === body) ctx.store.closeDrawer();
               await reload();
               return;
@@ -163,8 +167,7 @@ export async function openProxyDrawer(ctx, c, reload, ipsecOn = false, focusSub 
         spread(rowBox(8, h('strong', { class: 'sub-head' }, c.rec ? 'Clash 订阅导入' : '订阅链接导入'), renderBadge(hasSub ? 'ok' : 'muted', hasSub ? '已绑定' : '未绑定')), d?.sub_updated_at ? muted(fmtTs(d.sub_updated_at), true) : null),
         hasSub && subPrev ? h('div', { class: 'sec-chip is-ok', title: subPrev }, subPrev) : null,
         h('div', { class: 'sec-input-row sec-sub-bar' }, subIn, subB),
-        muted(c.rec ? '支持 Clash YAML，最大 2 MiB' : '支持 JSON，最大 2 MiB')
-      );
+        muted(c.rec ? '支持 Clash YAML，最大 2 MiB（已保存订阅地址不在输入框明文回显）' : '支持 JSON，最大 2 MiB'));
 
       const enSw = mkSwitch('开机自动启动', '', cfg.enabled ?? d?.enabled ?? false, null, rp);
       const rawMode = String(cfg.mode || d?.mode || 'tproxy').toLowerCase();
@@ -197,7 +200,7 @@ export async function openProxyDrawer(ctx, c, reload, ipsecOn = false, focusSub 
       const initBytes = utf8ByteLen(area.value);
       const szB = renderBadge(initBytes > 524288 ? 'danger' : 'muted', `${fmtBytes(initBytes)} / 512 KB`);
       const szFill = h('i', { style: { width: `${Math.min(100, Math.round((initBytes / 524288) * 100))}%`, background: initBytes > 524288 ? 'var(--danger)' : initBytes > 409600 ? 'var(--warn)' : 'var(--accent)' } });
-      const szBar = h('div', { class: 'pbar' }, szFill);
+      const szBar = h('div', { class: 'meter-track' }, szFill);
       area.addEventListener('input', () => {
         dirty = true;
         const b = utf8ByteLen(area.value);
@@ -246,10 +249,10 @@ export async function openProxyDrawer(ctx, c, reload, ipsecOn = false, focusSub 
         return restart ? guardIpsec(go) : go();
       };
 
-      const cfgP = d?.config_path || c.cfg;
+      const cfgLabel = c.json ? '配置文件（JSON）' : '配置文件（YAML）';
       advanced.appendChild(stk(subBox,
         fgrid(tpField, c.wu ? mkField('控制面板端口', wuIn, null, '0 表示关闭') : null),
-        mkField('配置文件 · ' + cfgP, area, szB), szBar));
+        mkField(cfgLabel, area, szB), szBar));
       const webH = run && c.wu && Number(d?.webui_port || 0) > 0 ? uiUrl(d.webui_port, d.webui_path || '/ui') : '';
       const recoverReload = async () => { await reload(); await paint(); };
       const ctls = !inst
@@ -283,7 +286,7 @@ export async function openProxyDrawer(ctx, c, reload, ipsecOn = false, focusSub 
         advanced,
         h('details', { class: 'proxy-more' }, h('summary', null, '运行日志'),
           stk(mkBtn('复制日志', 'btn-sm btn-ghost', () => copyText(ctx, pre.textContent, '已复制日志')), pre)),
-        h('div', { class: 'row sec-row-end proxy-save' }, s1, s2)
+        h('div', { class: 'drawer-sticky-foot proxy-save' }, s1, s2)
       ));
       if (wantFocus) setTimeout(() => subIn.focus?.(), 30);
     } catch (e) { clearEl(body); body.appendChild(renderAlert('danger', '读取配置失败', errMsg(e))); }
@@ -305,7 +308,7 @@ export function buildEnginesCard(ctx, apps, reload, ipsecOn = false, track = nul
     : null;
   const wrap = (fn) => (track ? track(fn) : fn());
 
-  const priority = c => c === running ? 0 : c === savedUninst ? 1 : map.get(c.id)?.installed ? 2 : 3;
+  const priority = (c) => (c === running ? 0 : c === savedUninst ? 1 : map.get(c.id)?.installed ? 2 : 3);
   const cards = [...PROXY_CORES].sort((a, b) => priority(a) - priority(b)).map((c) => {
     const a = map.get(c.id) || {};
     const inst = Boolean(a.installed);

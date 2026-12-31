@@ -1,0 +1,191 @@
+// SPDX-License-Identifier: GPL-2.0-only
+// FerroOS 6.5.0 Seamless Roaming — Pure Presets, Numeric Draft State Machine & Single Precision Rail Slider
+// Layer 0 (zero view dependencies).
+
+import { h } from '../../lib/ui-kit.js';
+
+export const ROAM_TABS = Object.freeze([
+  Object.freeze({ id: 'roam', label: '无缝漫游与 5G 优先引导' }),
+  Object.freeze({ id: 'tuning', label: '智能调优与负载均衡' }),
+]);
+
+export const PRESETS = Object.freeze([
+  Object.freeze({
+    id: 'conservative',
+    label: '保守稳定',
+    shortLabel: '保守稳定',
+    rssi5g: -78,
+    rssi2g: -82,
+    k: true,
+    v: true,
+    r: false,
+    desc: '放宽漫游触发门限，仅在信号较弱时温和引导切换，兼顾远端边缘与老旧终端稳定。',
+  }),
+  Object.freeze({
+    id: 'balanced',
+    label: '标准均衡 · 推荐',
+    shortLabel: '标准均衡',
+    rssi5g: -72,
+    rssi2g: -78,
+    k: true,
+    v: true,
+    r: false,
+    desc: '默认推荐方案，平衡漫游灵敏度与连接稳定，全面兼容 Wi-Fi 7 MLO 双频终端。',
+  }),
+  Object.freeze({
+    id: 'aggressive',
+    label: '积极切频',
+    shortLabel: '积极切频',
+    rssi5g: -66,
+    rssi2g: -72,
+    k: true,
+    v: true,
+    r: false,
+    desc: '更早触发跨节点切换与高速 5G 频段引导，适合多节点大户型或全屋光纤组网。',
+  }),
+]);
+
+export function clampNum(v, lo, hi, fb) {
+  if (v === null || v === undefined || typeof v === 'boolean') return fb;
+  if (typeof v === 'string' && v.trim() === '') return fb;
+  const n = Number(v);
+  return Number.isFinite(n) ? Math.min(hi, Math.max(lo, Math.round(n))) : fb;
+}
+
+// Strict { rawText, committedValue, valid } numeric input state machine.
+// Clearing input or typing '-' NEVER coerces '' -> 0 or jumps slider to -40 dBm.
+export function parseNumericDraft(rawText, min, max, prevCommitted) {
+  const raw = String(rawText ?? '');
+  const trimmed = raw.trim();
+  if (trimmed === '' || trimmed === '-' || !/^-?\d+$/.test(trimmed)) {
+    return { rawText: raw, committedValue: prevCommitted, valid: false };
+  }
+  const n = Number(trimmed);
+  if (!Number.isFinite(n) || n < min || n > max) {
+    return { rawText: raw, committedValue: prevCommitted, valid: false };
+  }
+  return { rawText: raw, committedValue: n, valid: true };
+}
+
+export function checkAntiPingPong(rssi5g, rssi2g) {
+  const conflict = Number.isFinite(rssi5g) && Number.isFinite(rssi2g) && rssi2g > rssi5g;
+  const suggested2g = Math.max(-95, Math.min(-40, Math.round(rssi5g) - 6));
+  return { conflict, suggested2g, delta: rssi5g - rssi2g };
+}
+
+export function createPrecisionRailSlider({
+  label,
+  unit = 'dBm',
+  min = -95,
+  max = -40,
+  initialValue = -72,
+  disabled = false,
+  leftHint = '较晚切换 (-95)',
+  rightHint = '较早切换 (-40)',
+  ticks = [-95, -78, -68, -40],
+  dataField = null,
+  ariaLabel = '',
+  onChange = null,
+} = {}) {
+  const span = Math.max(1, max - min);
+  const initVal = clampNum(initialValue, min, max, min);
+  let state = { rawText: String(initVal), committedValue: initVal, valid: true };
+  const pctOf = (v) => Math.max(0, Math.min(100, ((v - min) / span) * 100));
+
+  const fillEl = h('i', { class: 'roam-rail-fill', style: { width: `${pctOf(initVal).toFixed(1)}%` } });
+  const errEl = h('div', { class: 'hint', style: { color: 'var(--danger-text)', display: 'none' } });
+
+  const numIn = h('input', {
+    class: 'input mono roam-rail-num',
+    type: 'number',
+    min,
+    max,
+    step: 1,
+    disabled,
+    value: String(initVal),
+    'data-field': dataField || null,
+    'aria-label': ariaLabel || label,
+  });
+
+  const rangeIn = h('input', {
+    class: 'roam-rail-range',
+    type: 'range',
+    min,
+    max,
+    step: 1,
+    disabled,
+    value: String(initVal),
+    'aria-label': `${ariaLabel || label} 滑块`,
+  });
+
+  const syncVisual = () => {
+    const pct = pctOf(state.committedValue);
+    fillEl.style.width = `${pct.toFixed(1)}%`;
+    rangeIn.value = String(state.committedValue);
+    numIn.className = `input mono roam-rail-num${state.valid ? '' : ' is-invalid'}`;
+    if (!state.valid) {
+      errEl.textContent = `请输入 ${min} 至 ${max} 之间的整数 ${unit}`;
+      errEl.style.display = 'block';
+    } else {
+      errEl.textContent = '';
+      errEl.style.display = 'none';
+    }
+  };
+
+  numIn.addEventListener('input', () => {
+    state = parseNumericDraft(numIn.value, min, max, state.committedValue);
+    syncVisual();
+    onChange?.(state);
+  });
+
+  numIn.addEventListener('blur', () => {
+    state = parseNumericDraft(numIn.value, min, max, state.committedValue);
+    syncVisual();
+  });
+
+  rangeIn.addEventListener('input', () => {
+    const n = clampNum(rangeIn.value, min, max, state.committedValue);
+    state = { rawText: String(n), committedValue: n, valid: true };
+    numIn.value = String(n);
+    syncVisual();
+    onChange?.(state);
+  });
+
+  const tickRow = Array.isArray(ticks) && ticks.length
+    ? h('div', { class: 'roam-rail-ticks mono', 'aria-hidden': 'true' }, ...ticks.map((t) => {
+        const p = pctOf(t);
+        const cls = `roam-rail-tick${p <= 0.1 ? ' is-start' : p >= 99.9 ? ' is-end' : ''}`;
+        return h('span', { class: cls, style: { left: `${p.toFixed(1)}%` } }, `${t}`);
+      }))
+    : null;
+
+  const el = h('div', { class: 'roam-rail-box' },
+    h('div', { class: 'roam-rail-head' },
+      h('label', { class: 't-caption t-muted' }, label),
+      h('div', { class: 'roam-rail-input-wrap' }, numIn, h('span', { class: 't-micro mono t-muted' }, unit))),
+    h('div', { class: 'roam-rail-track-wrap' },
+      h('div', { class: 'roam-rail-track' }, fillEl),
+      rangeIn),
+    tickRow,
+    h('div', { class: 'roam-rail-ends' }, h('span', null, leftHint), h('span', null, rightHint)),
+    errEl);
+
+  return {
+    el,
+    numIn,
+    rangeIn,
+    getState: () => ({ ...state }),
+    setCommitted(v) {
+      const n = clampNum(v, min, max, state.committedValue);
+      state = { rawText: String(n), committedValue: n, valid: true };
+      numIn.value = String(n);
+      syncVisual();
+    },
+    readStrict() {
+      const live = parseNumericDraft(numIn.value, min, max, state.committedValue);
+      state = live;
+      syncVisual();
+      return live;
+    },
+  };
+}

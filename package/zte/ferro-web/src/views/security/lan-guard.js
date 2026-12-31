@@ -1,9 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
-// FerroOS OEM Parity Track 4: LAN Security Guard (DHCP Snooping + Flood Guard + Static ARP) & NAT ALG Toggles
+// FerroOS 6.5.0 LAN Security Guard (DHCP Snooping + Flood Guard + Static ARP) & NAT ALG Toggles
 
-import {
-  h, renderAlert, renderBadge, renderCard,
-} from '../../lib/ui-kit.js';
+import { h, renderAlert, renderCard } from '../../lib/ui-kit.js';
 import {
   SEC_API, isReplay, muted, stk, fgrid, rowBox, spread, warn, intRange,
   subBtn, headB, mkField, mkHead, mIn, nIn, mkSwitch, renderLoadError,
@@ -31,9 +29,7 @@ export function isValidPortName(name) {
 }
 
 export function parseTrustedPortsInput(raw) {
-  const arr = Array.isArray(raw)
-    ? raw
-    : String(raw ?? '').split(/[\s,，]+/);
+  const arr = Array.isArray(raw) ? raw : String(raw ?? '').split(/[\s,，]+/);
   const seen = new Set();
   const out = [];
   for (const item of arr) {
@@ -50,6 +46,7 @@ export function normalizeLanGuardData(raw) {
   const algRaw = d.alg && typeof d.alg === 'object' ? d.alg : {};
   const algCapsRaw = d.alg_capabilities && typeof d.alg_capabilities === 'object' ? d.alg_capabilities : {};
   const capsRaw = d.capabilities && typeof d.capabilities === 'object' ? d.capabilities : {};
+  const clampRate = (v) => (Number.isFinite(Number(v)) ? Math.max(0, Math.min(MAX_RATE_PPS, Math.trunc(Number(v)))) : 0);
   const alg = {
     ftp: algRaw.ftp !== undefined ? Boolean(algRaw.ftp) : true,
     sip: Boolean(algRaw.sip),
@@ -63,23 +60,16 @@ export function normalizeLanGuardData(raw) {
   for (const item of ALG_ITEMS) {
     const c = algCapsRaw[item.key] && typeof algCapsRaw[item.key] === 'object' ? algCapsRaw[item.key] : null;
     alg_capabilities[item.key] = c
-      ? {
-        supported: Boolean(c.supported),
-        state: String(c.state || 'unknown'),
-        mode: String(c.mode || ''),
-        module: String(c.module || ''),
-        nat_loaded: Boolean(c.nat_loaded),
-        active: Boolean(c.active),
-      }
+      ? { supported: Boolean(c.supported), state: String(c.state || 'unknown'), mode: String(c.mode || ''), module: String(c.module || ''), nat_loaded: Boolean(c.nat_loaded), active: Boolean(c.active) }
       : { supported: false, state: 'unknown', mode: '', module: '', nat_loaded: false, active: false };
   }
   return {
     dhcp_snooping_enabled: Boolean(d.dhcp_snooping_enabled),
     trusted_ports: parseTrustedPortsInput(d.trusted_ports || []),
     arp_guard_enabled: Boolean(d.arp_guard_enabled),
-    arp_rate_pps: Number.isFinite(Number(d.arp_rate_pps)) ? Math.max(0, Math.min(MAX_RATE_PPS, Math.trunc(Number(d.arp_rate_pps)))) : 0,
-    dhcp_rate_pps: Number.isFinite(Number(d.dhcp_rate_pps)) ? Math.max(0, Math.min(MAX_RATE_PPS, Math.trunc(Number(d.dhcp_rate_pps)))) : 0,
-    igmp_rate_pps: Number.isFinite(Number(d.igmp_rate_pps)) ? Math.max(0, Math.min(MAX_RATE_PPS, Math.trunc(Number(d.igmp_rate_pps)))) : 0,
+    arp_rate_pps: clampRate(d.arp_rate_pps),
+    dhcp_rate_pps: clampRate(d.dhcp_rate_pps),
+    igmp_rate_pps: clampRate(d.igmp_rate_pps),
     static_arp_from_dhcp: Boolean(d.static_arp_from_dhcp),
     alg,
     alg_capabilities,
@@ -97,9 +87,7 @@ export function normalizeLanGuardData(raw) {
     static_arp_count: Number.isFinite(Number(d.static_arp_count))
       ? Number(d.static_arp_count)
       : (Array.isArray(d.static_arp_entries) ? d.static_arp_entries.length : 0),
-    static_arp_permanent_count: Number.isFinite(Number(d.static_arp_permanent_count))
-      ? Number(d.static_arp_permanent_count)
-      : null,
+    static_arp_permanent_count: Number.isFinite(Number(d.static_arp_permanent_count)) ? Number(d.static_arp_permanent_count) : null,
     warnings: Array.isArray(d.warnings) ? d.warnings.map((w) => String(w)) : [],
   };
 }
@@ -116,20 +104,14 @@ export function algCapabilityBadgeSpec(info) {
 
 export function validateGuardForm(form) {
   const ports = parseTrustedPortsInput(form?.trusted_ports ?? '');
-  if (ports.length > 32) {
-    return { ok: false, field: 'trusted_ports', error: '信任端口最多配置 32 个接口' };
-  }
+  if (ports.length > 32) return { ok: false, field: 'trusted_ports', error: '信任端口最多配置 32 个接口' };
   for (const p of ports) {
-    if (!isValidPortName(p)) {
-      return { ok: false, field: 'trusted_ports', error: `无效的网口名称「${p}」（仅支持字母数字及 _.-，最长 15 位）` };
-    }
+    if (!isValidPortName(p)) return { ok: false, field: 'trusted_ports', error: `无效的网口名称「${p}」（仅支持字母数字及 _.-，最长 15 位）` };
   }
   const parseRate = (val, label, field) => {
     const s = String(val ?? '0').trim();
     const n = s === '' ? 0 : Number(s);
-    if (!intRange(n, 0, MAX_RATE_PPS)) {
-      return { ok: false, field, error: `${label} 须为 0–${MAX_RATE_PPS} 的整数（0 表示不限速）` };
-    }
+    if (!intRange(n, 0, MAX_RATE_PPS)) return { ok: false, field, error: `${label} 须为 0–${MAX_RATE_PPS} 的整数（0 表示不限速）` };
     return { ok: true, value: n };
   };
   const arp = parseRate(form?.arp_rate_pps, 'ARP 限速阈值', 'arp_rate_pps');
@@ -138,7 +120,6 @@ export function validateGuardForm(form) {
   if (!dhcp.ok) return dhcp;
   const igmp = parseRate(form?.igmp_rate_pps, 'IGMP 限速阈值', 'igmp_rate_pps');
   if (!igmp.ok) return igmp;
-
   return {
     ok: true,
     payload: {
@@ -161,51 +142,23 @@ function buildLanGuardPair(ctx, rawData, opts = {}) {
   const markAlgDirty = opts.onAlgDirty || opts.onDirty || (() => {});
   const data = normalizeLanGuardData(rawData);
 
-  // =========================================================================
-  // Card 1: 局域网安全防护（DHCP 防私接 + 风暴防护 + 静态 ARP）
-  // =========================================================================
-  const snoopSw = mkSwitch(
-    'DHCP 防私接路由',
-    '拦截局域网非信任端口发出的非法 DHCP 响应，本机正常地址分发不受影响',
-    data.dhcp_snooping_enabled,
-    () => markGuardDirty(true),
-    rp
-  );
-  const portsIn = mIn(
-    data.trusted_ports.join(', '),
-    '留空拦截全部 LAN 口私接路由，或填信任口如 lan1, lan2',
-    rp
-  );
-  const arpSw = mkSwitch(
-    'ARP 洪泛防护',
-    '限制局域网异常高频 ARP 报文冲击，保护路由与终端邻居表稳定',
-    data.arp_guard_enabled,
-    () => markGuardDirty(true),
-    rp
-  );
+  const snoopSw = mkSwitch('DHCP 防私接路由', '拦截局域网非信任端口发出的非法 DHCP 响应，本机正常地址分发不受影响', data.dhcp_snooping_enabled, () => markGuardDirty(true), rp);
+  const portsIn = mIn(data.trusted_ports.join(', '), '留空拦截全部 LAN 口私接路由，或填信任口如 lan1, lan2', rp);
+  const arpSw = mkSwitch('ARP 洪泛防护', '限制局域网异常高频 ARP 报文冲击，保护路由与终端邻居表稳定', data.arp_guard_enabled, () => markGuardDirty(true), rp);
   const arpRateIn = nIn(data.arp_rate_pps, 0, MAX_RATE_PPS, '0 (不限速)', rp);
   const dhcpRateIn = nIn(data.dhcp_rate_pps, 0, MAX_RATE_PPS, '0 (不限速)', rp);
   const igmpRateIn = nIn(data.igmp_rate_pps, 0, MAX_RATE_PPS, '0 (不限速)', rp);
   const staticArpDesc = data.static_arp_from_dhcp && data.static_arp_permanent_count != null
     ? `自动同步静态 IP 绑定为永久 ARP 表项（已生效 ${data.static_arp_permanent_count} / ${data.static_arp_count} 条绑定）`
     : `自动同步静态 IP 绑定为永久 ARP 表项（当前检测到 ${data.static_arp_count} 条有效静态绑定）`;
-  const staticArpSw = mkSwitch(
-    '静态 ARP 自动绑定',
-    staticArpDesc,
-    data.static_arp_from_dhcp,
-    () => markGuardDirty(true),
-    rp
-  );
+  const staticArpSw = mkSwitch('静态 ARP 自动绑定', staticArpDesc, data.static_arp_from_dhcp, () => markGuardDirty(true), rp);
 
-  // Interactive bridge port pills when available_ports is reported
   const portPills = [];
   let pillsRow = null;
   if (data.available_ports.length) {
     const syncPills = () => {
       const cur = new Set(parseTrustedPortsInput(portsIn.value));
-      for (const p of portPills) {
-        p.btn.className = `scenario-pill ${cur.has(p.name) ? 'active' : ''}`.trim();
-      }
+      for (const p of portPills) p.btn.className = `scenario-pill ${cur.has(p.name) ? 'active' : ''}`.trim();
     };
     const pillHost = h('div', { class: 'scenario-pills' });
     for (const port of data.available_ports) {
@@ -229,15 +182,10 @@ function buildLanGuardPair(ctx, rawData, opts = {}) {
     }
     portsIn.addEventListener('input', syncPills);
     pillsRow = h('div', { class: 'stack sec-panel', style: { gap: '6px' } },
-      muted('点选局域网网口加入或移出 DHCP 信任端口（留空表示全部 LAN 口均禁止私接路由）'),
-      pillHost);
+      muted('点选局域网网口加入或移出 DHCP 信任端口（留空表示全部 LAN 口均禁止私接路由）'), pillHost);
   }
 
-  const guardActive = data.dhcp_snooping_enabled
-    || (data.arp_guard_enabled && data.arp_rate_pps > 0)
-    || data.dhcp_rate_pps > 0
-    || data.igmp_rate_pps > 0
-    || data.static_arp_from_dhcp;
+  const guardActive = data.dhcp_snooping_enabled || (data.arp_guard_enabled && data.arp_rate_pps > 0) || data.dhcp_rate_pps > 0 || data.igmp_rate_pps > 0 || data.static_arp_from_dhcp;
   const hasRates = data.arp_rate_pps > 0 || data.dhcp_rate_pps > 0 || data.igmp_rate_pps > 0;
   const rateSummaryTxt = hasRates
     ? `高级设置：风暴限速阈值（ARP ${data.arp_rate_pps || '不限'} / DHCP ${data.dhcp_rate_pps || '不限'} / IGMP ${data.igmp_rate_pps || '不限'} 包/秒）`
@@ -253,13 +201,8 @@ function buildLanGuardPair(ctx, rawData, opts = {}) {
       ev.preventDefault();
       if (rp) return;
       const v = validateGuardForm({
-        dhcp_snooping_enabled: snoopSw.chk.checked,
-        trusted_ports: portsIn.value,
-        arp_guard_enabled: arpSw.chk.checked,
-        arp_rate_pps: arpRateIn.value,
-        dhcp_rate_pps: dhcpRateIn.value,
-        igmp_rate_pps: igmpRateIn.value,
-        static_arp_from_dhcp: staticArpSw.chk.checked,
+        dhcp_snooping_enabled: snoopSw.chk.checked, trusted_ports: portsIn.value, arp_guard_enabled: arpSw.chk.checked,
+        arp_rate_pps: arpRateIn.value, dhcp_rate_pps: dhcpRateIn.value, igmp_rate_pps: igmpRateIn.value, static_arp_from_dhcp: staticArpSw.chk.checked,
       });
       if (!v.ok) {
         const focusMap = { trusted_ports: portsIn, arp_rate_pps: arpRateIn, dhcp_rate_pps: dhcpRateIn, igmp_rate_pps: igmpRateIn };
@@ -267,42 +210,26 @@ function buildLanGuardPair(ctx, rawData, opts = {}) {
       }
       await track(async () => {
         const res = await postAct(ctx, LAN_GUARD_API, v.payload, '局域网安全防护配置已保存并生效', null, guardSaveB);
-        if (res) {
-          markGuardDirty(false);
-          if (reload) await reload();
-        }
+        if (res) { markGuardDirty(false); if (reload) await reload(); }
       });
     },
   },
-  data.warnings.length
-    ? renderAlert('warn', '防护能力与规则提示', data.warnings.join('；'))
-    : null,
+  data.warnings.length ? renderAlert('warn', '防护能力与规则提示', data.warnings.join('；')) : null,
   h('div', { class: 'sec-switch-grid' }, snoopSw.row, arpSw.row),
+  staticArpSw.row,
   mkField('DHCP 信任端口列表（逗号或空格分隔）', portsIn, null, '默认留空 = 拦截所有来自 LAN 端口的伪造 DHCP 响应'),
   pillsRow,
-  staticArpSw.row,
   h('details', { class: 'adv-disclosure', open: hasRates },
     h('summary', null, rateSummaryTxt),
-    h('div', { class: 'stack', style: { paddingTop: '10px' } },
-      fgrid(
-        mkField('ARP 限速阈值（包/秒）', arpRateIn, null, `0 = 不限速，范围 1–${MAX_RATE_PPS}`),
-        mkField('DHCP 限速阈值（包/秒）', dhcpRateIn, null, `0 = 不限速，范围 1–${MAX_RATE_PPS}`),
-        mkField('IGMP 限速阈值（包/秒）', igmpRateIn, null, `0 = 不限速，范围 1–${MAX_RATE_PPS}`)
-      )
-    )
-  ),
+    h('div', { class: 'stack' }, fgrid(
+      mkField('ARP 限速阈值（包/秒）', arpRateIn, null, `0 = 不限速，范围 1–${MAX_RATE_PPS}`),
+      mkField('DHCP 限速阈值（包/秒）', dhcpRateIn, null, `0 = 不限速，范围 1–${MAX_RATE_PPS}`),
+      mkField('IGMP 限速阈值（包/秒）', igmpRateIn, null, `0 = 不限速，范围 1–${MAX_RATE_PPS}`)
+    ))),
   spread(muted('规则保存前自动校验完整性并持久化，重启与防火墙重载后自动恢复。'), guardSaveB));
 
-  const card1 = renderCard(
-    mkHead(
-      headB('局域网安全防护', guardActive ? 'ok' : 'muted', guardActive ? '防护已开启' : '未启用', guardActive)
-    ),
-    guardForm
-  );
+  const card1 = renderCard(mkHead(headB('局域网安全防护', guardActive ? 'ok' : 'muted', guardActive ? '防护已开启' : '未启用', guardActive)), guardForm);
 
-  // =========================================================================
-  // Card 2: NAT ALG 协议透传开关
-  // =========================================================================
   const algSwitches = {};
   const supportedRows = [];
   const unsupportedItems = [];
@@ -315,36 +242,24 @@ function buildLanGuardPair(ctx, rawData, opts = {}) {
     const isUnsupported = cap?.state === 'unsupported';
     if (checked && !isUnsupported) enabledAlgCount += 1;
     const badge = algCapabilityBadgeSpec(cap);
-    const titleNode = rowBox(6,
-      h('span', null, item.title),
-      h('span', { class: 'mono t-micro t-muted' }, item.ports)
-    );
-    const descText = cap?.state && cap.state !== 'unknown' && !isUnsupported
-      ? `${item.desc} · ${badge.text}`
-      : item.desc;
+    const titleNode = rowBox(6, h('span', null, item.title), h('span', { class: 'mono t-micro t-muted' }, item.ports));
+    const descText = cap?.state && cap.state !== 'unknown' && !isUnsupported ? `${item.desc} · ${badge.text}` : item.desc;
     const sw = mkSwitch(titleNode, descText, checked, () => markAlgDirty(true), rp || isUnsupported);
     sw.chk.setAttribute('aria-label', item.title);
     sw.chk.setAttribute('data-alg-key', item.key);
     sw.row.setAttribute('data-alg-row', item.key);
     algSwitches[item.key] = sw.chk;
-
-    if (isUnsupported) {
-      unsupportedItems.push(item);
-      unsupportedRows.push(sw.row);
-    } else {
-      supportedRows.push(sw.row);
-    }
+    if (isUnsupported) { unsupportedItems.push(item); unsupportedRows.push(sw.row); }
+    else supportedRows.push(sw.row);
   }
 
   const supportedTotal = supportedRows.length || ALG_ITEMS.length;
   const unsupportedNote = unsupportedItems.length
     ? h('details', { class: 'adv-disclosure' },
       h('summary', null, `当前固件未包含的协议模块（${unsupportedItems.map((x) => x.title).join('、')}）`),
-      h('div', { class: 'stack', style: { gap: '8px', paddingTop: '8px' } },
+      h('div', { class: 'stack' },
         muted('以下协议未编译对应内核模块，系统已自动跳过以免影响防火墙正常加载。'),
-        h('div', { class: 'sec-switch-grid' }, ...unsupportedRows)
-      )
-    )
+        h('div', { class: 'sec-switch-grid' }, ...unsupportedRows)))
     : null;
 
   const algSaveB = subBtn('保存协议透传设置', rp);
@@ -359,10 +274,7 @@ function buildLanGuardPair(ctx, rawData, opts = {}) {
       for (const item of ALG_ITEMS) alg[item.key] = Boolean(algSwitches[item.key].checked);
       await track(async () => {
         const res = await postAct(ctx, LAN_GUARD_API, { alg }, 'NAT ALG 协议透传配置已保存', null, algSaveB);
-        if (res) {
-          markAlgDirty(false);
-          if (reload) await reload();
-        }
+        if (res) { markAlgDirty(false); if (reload) await reload(); }
       });
     },
   },
@@ -370,11 +282,7 @@ function buildLanGuardPair(ctx, rawData, opts = {}) {
   unsupportedNote,
   spread(muted('协议能力状态由系统自动检测，未包含的协议模块会自动跳过以确保防火墙稳定运行。'), algSaveB));
 
-  const card2 = renderCard(
-    mkHead(headB('ALG 协议透传', enabledAlgCount ? 'info' : 'muted', `${enabledAlgCount} / ${supportedTotal} 启用`)),
-    algForm
-  );
-
+  const card2 = renderCard(mkHead(headB('ALG 协议透传', enabledAlgCount ? 'info' : 'muted', `${enabledAlgCount} / ${supportedTotal} 启用`)), algForm);
   return { card1, card2 };
 }
 
@@ -409,8 +317,7 @@ export function createLanGuardSection(ctx, track = (fn) => fn(), opts = {}) {
       guardDirty = false;
       algDirty = false;
       mountedPair = buildLanGuardPair(ctx, data, {
-        reload,
-        track,
+        reload, track,
         onGuardDirty: (d) => { guardDirty = Boolean(d); },
         onAlgDirty: (d) => { algDirty = Boolean(d); },
       });
@@ -423,10 +330,10 @@ export function createLanGuardSection(ctx, track = (fn) => fn(), opts = {}) {
     }
   });
 
-  const setSection = (nextSection) => {
-    section = nextSection || 'both';
-    applySectionVisibility();
+  return {
+    el: host,
+    refresh,
+    setSection: (nextSection) => { section = nextSection || 'both'; applySectionVisibility(); },
+    isDirty: () => guardDirty || algDirty,
   };
-
-  return { el: host, refresh, setSection, isDirty: () => guardDirty || algDirty };
 }

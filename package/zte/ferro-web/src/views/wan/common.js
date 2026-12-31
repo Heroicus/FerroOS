@@ -1,35 +1,50 @@
 // SPDX-License-Identifier: GPL-2.0-only
-// FerroOS 6.2.0 Shared WAN Helpers, Validators, SFP Catalog & Wide Dial-Log Drawer
+// FerroOS 6.5.0 Shared WAN Helpers, IPv6 Dual-Stack SSOT, Validators & Wide Dial-Log Drawer
 
 import {
   h, clearEl, copyText, renderAlert, renderBadge, renderButton, renderPasswordToggle,
 } from '../../lib/ui-kit.js';
+import { SFP_CORE_MODES, SFP_EXPERT_MODES, ALL_SFP_MODES, sfpModeLabel } from '../../lib/port-modes.js';
+import { syncUrlTab } from '../../lib/router.js';
 
-export { clearEl };
+export { clearEl, SFP_CORE_MODES, SFP_EXPERT_MODES, ALL_SFP_MODES, sfpModeLabel };
 
 export const WAN_WRITE_TIMEOUT_MS = 60000;
 export const IPV4_RE = /^(25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)(\.(25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)){3}$/;
 export const MAC_RE = /^([0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}$/;
 
-export const SFP_CORE_MODES = [
-  ['eth', 'RJ45 2.5G 电口（默认）'],
-  ['auto', '自动识别 SFP 光口（推荐）'],
-  ['sfp', '强制 SFP 2.5G · 2500BASE-X'],
+// Single Source of Truth for IPv6 option on PPPoE/DHCP WAN interfaces (prevents dual odhcp6c wan6 + wan_6 conflict).
+export const WAN_V6_MODES = [
+  ['1', '启用 IPv6（推荐，复用 wan6）'],
+  ['auto', '自动派生接口（仅无独立 wan6 时）'],
+  ['0', '关闭 IPv6'],
 ];
 
-export const SFP_EXPERT_MODES = [
-  ['hsgmii', 'SFP 2.5G · HSGMII'],
-  ['hsgmii_an', 'SFP 2.5G · HSGMII 自协商'],
-  ['2500x_an', 'SFP 2.5G · 2500BASE-X 自协商'],
-  ['sfp1g', 'SFP 1G · 1000BASE-X'],
-  ['1000x_an', 'SFP 1G · 1000BASE-X 自协商'],
-  ['sgmii1g', 'SFP 1G · SGMII 电口模块'],
-  ['sgmii1g_an', 'SFP 1G · SGMII 自协商'],
-  ['usxgmii', 'USXGMII 自协商'],
-  ['usxgmii_noan', 'USXGMII 无自协商'],
-];
+export const WAN_V6_CONFLICT_WARN =
+  '若系统中已存在 wan6 接口，改为自动派生将导致双 odhcp6c 冲突与前缀获取异常，建议保持推荐项「启用 IPv6（推荐，复用 wan6）」。';
 
-export const ALL_SFP_MODES = [...SFP_CORE_MODES, ...SFP_EXPERT_MODES];
+export function defaultWanV6Mode(name) {
+  return String(name || '').trim().toLowerCase() === 'wan' ? '1' : 'auto';
+}
+
+export function normalizeWanV6Value(raw, name = '') {
+  if (raw === false || raw === 0 || raw === '0') return '0';
+  if (raw === true || raw === 1 || raw === '1') return '1';
+  const s = String(raw || '').trim().toLowerCase();
+  if (s === 'auto') return 'auto';
+  return defaultWanV6Mode(name);
+}
+
+export function syncWanTabUrl(tabId, routePath, ctx) {
+  if (typeof ctx?.syncUrlTab === 'function') {
+    return ctx.syncUrlTab(tabId ? String(tabId) : '');
+  }
+  try {
+    return syncUrlTab(tabId, { route: routePath });
+  } catch (_) {
+    return '';
+  }
+}
 
 export const mkIn = (val, ph, dis, extra = {}) => {
   const el = h('input', { class: 'input mono', value: val ?? '', placeholder: ph, disabled: dis, ...extra });
@@ -40,16 +55,18 @@ export const mkIn = (val, ph, dis, extra = {}) => {
 export function resolveRouteTab(ctx, validTabs, fallback) {
   const stRoute = ctx?.store?.getState?.()?.route;
   const candidates = [];
-  if (stRoute?.initialTab) candidates.push(stRoute.initialTab);
-  if (stRoute?.tab) candidates.push(stRoute.tab);
-  const hashStr = String(stRoute?.hash || (typeof window !== 'undefined' ? window.location?.hash : '') || '');
-  const qIdx = hashStr.indexOf('?');
-  if (qIdx >= 0) {
-    try {
-      const t = new URLSearchParams(hashStr.slice(qIdx + 1)).get('tab');
-      if (t) candidates.push(t);
-    } catch (_) {}
+  for (const raw of [typeof window !== 'undefined' ? window.location?.hash : '', stRoute?.hash]) {
+    const hashStr = String(raw || '');
+    const qIdx = hashStr.indexOf('?');
+    if (qIdx >= 0) {
+      try {
+        const t = new URLSearchParams(hashStr.slice(qIdx + 1)).get('tab');
+        if (t) candidates.push(t);
+      } catch (_) {}
+    }
   }
+  if (stRoute?.tab) candidates.push(stRoute.tab);
+  if (stRoute?.initialTab) candidates.push(stRoute.initialTab);
   for (const c of candidates) {
     const norm = String(c || '').trim().toLowerCase();
     if (validTabs.includes(norm)) return norm;
@@ -202,15 +219,18 @@ export function parseErrors(raw) {
   return out;
 }
 
-export function openConfirmModal(ctx, { title, summary, detail = '', confirmLabel = '确认执行', danger = true, onConfirm, onCancel = null }) {
+export function openConfirmModal(ctx, { title, summary, detail = '', body = null, confirmLabel = '确认执行', danger = true, onConfirm, onCancel = null }) {
   const okBtn = renderButton(confirmLabel, danger ? 'btn-danger' : 'btn-primary', async () => {
     okBtn.disabled = true;
     ctx.store.closeModal();
     if (onConfirm) await onConfirm();
   });
+  const content = body
+    ? h('div', { class: 'stack', style: { gap: '12px' } }, renderAlert(danger ? 'danger' : 'warn', summary, detail), body)
+    : renderAlert(danger ? 'danger' : 'warn', summary, detail);
   ctx.store.openModal(
     title,
-    renderAlert(danger ? 'danger' : 'warn', summary, detail),
+    content,
     h('div', { class: 'row' }, renderButton('取消', '', () => { ctx.store.closeModal(); if (onCancel) onCancel(); }), okBtn)
   );
 }

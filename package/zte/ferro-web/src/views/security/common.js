@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
-// FerroOS 6.2.0 Shared Security Domain Helpers & Primitives (leaf module — zero sibling imports)
+// FerroOS 6.5.0 Shared Security Domain Helpers & Primitives (leaf module — zero sibling imports)
 
 import {
   h, renderButton as mkBtn, renderModalActions as mkFoot,
@@ -100,6 +100,13 @@ export function mkSecret({ label, placeholder, hasSaved, savedText = '已保存'
   return { wrap, input, clearChk };
 }
 
+export function maskVoucherCode(code) {
+  const s = String(code || '').trim();
+  if (!s) return '--';
+  if (s.length <= 4) return `${s.slice(0, 1)}${'•'.repeat(Math.max(3, s.length - 1))}`;
+  return `${s.slice(0, 4)}-••••`;
+}
+
 export function confirmModal(ctx, { title, message, confirmLabel = '确认删除', tone = 'danger', onConfirm }) {
   const ok = mkBtn(confirmLabel, tone === 'danger' ? 'btn-danger' : 'btn-primary', async () => {
     ok.disabled = true;
@@ -109,11 +116,9 @@ export function confirmModal(ctx, { title, message, confirmLabel = '确认删除
   ctx.store.openModal(title, renderAlert(tone === 'danger' ? 'warn' : 'info', title, message), mkFoot(ctx, ok));
 }
 
-// Inline two-step risk gate for form modals so risky confirmation never clobbers the active form modal or typed drafts.
 export function createInlineRiskGate(saveBtn, { normalLabel, confirmLabel = '确认继续', tone = 'danger' }) {
   const host = h('div', null);
   let armed = false;
-
   const disarm = () => {
     if (!armed && !host.firstChild) return;
     armed = false;
@@ -121,7 +126,6 @@ export function createInlineRiskGate(saveBtn, { normalLabel, confirmLabel = '确
     saveBtn.textContent = normalLabel;
     saveBtn.className = 'btn btn-primary';
   };
-
   const arm = (title, message) => {
     armed = true;
     clearEl(host);
@@ -131,7 +135,6 @@ export function createInlineRiskGate(saveBtn, { normalLabel, confirmLabel = '确
     saveBtn.textContent = confirmLabel;
     saveBtn.className = tone === 'danger' ? 'btn btn-danger' : 'btn btn-primary';
   };
-
   const bindInputs = (...els) => {
     for (const el of els) {
       if (!el?.addEventListener) continue;
@@ -139,7 +142,6 @@ export function createInlineRiskGate(saveBtn, { normalLabel, confirmLabel = '确
       el.addEventListener('change', disarm);
     }
   };
-
   return { host, isArmed: () => armed, arm, disarm, bindInputs };
 }
 
@@ -205,8 +207,9 @@ export const mkBusy = () => {
   };
 };
 
-export function installBanner(ctx, title, desc, pkg, btnText, reload, dis, cls = 'btn-sm btn-primary', track = null) {
-  const b = sBtn(btnText, cls, () => (track ? track(() => installPkg(ctx, pkg, b, pkg, reload)) : installPkg(ctx, pkg, b, pkg, reload)), dis);
+export function installBanner(ctx, title, desc, pkg, btnText, reload, dis, cls = 'btn-sm btn-primary', track = null, displayLabel = '') {
+  const lbl = displayLabel || title;
+  const b = sBtn(btnText, cls, () => (track ? track(() => installPkg(ctx, pkg, b, lbl, reload)) : installPkg(ctx, pkg, b, lbl, reload)), dis);
   return h('div', { class: 'ota-box ota-box-hi spread' }, h('div', { class: 'stack', style: { gap: '2px' } }, h('strong', { class: 't-sub t-accent' }, title), muted(desc)), b);
 }
 
@@ -233,7 +236,6 @@ export const cfmBtn = (ctx, lbl, title, message, url, body, okMsg, reload, dis, 
 export const rightOps = (...btns) => h('div', { class: 'row sec-row-end' }, ...btns.filter(Boolean));
 export const editDel = (onEdit, delBtn, dis) => rightOps(sBtn('编辑', 'btn-sm', onEdit, dis, { style: ACT_BTN_STYLE }), delBtn);
 
-// Shared table/rule utilities used by firewall, nat & wireguard views
 export const clean = (v) => String(v ?? '').replace(/[\t\r\n]+/g, ' ').trim();
 export const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 export const devLbl = (c, fb = '在线设备') => (c.hostname && c.hostname !== '*' ? c.hostname : fb);
@@ -246,11 +248,34 @@ export function readSecTabParam(ctx, subRoute, validTabs, fallback) {
     if (i < 0) return '';
     try { return String(new URLSearchParams(s.slice(i + 1)).get('tab') || '').trim().toLowerCase(); } catch (_) { return ''; }
   };
-  for (const src of [subRoute, ctx?.store?.getState?.()?.route?.hash, globalThis.location?.hash, globalThis.location?.search]) {
+  const route = ctx?.store?.getState?.()?.route;
+  for (const src of [subRoute, globalThis.location?.hash, route?.hash, globalThis.location?.search]) {
     const v = fromQs(src);
     if (v && validTabs.includes(v)) return v;
   }
+  const initT = String(route?.tab || route?.initialTab || '').trim().toLowerCase();
+  if (initT && validTabs.includes(initT)) return initT;
   return fallback;
+}
+
+export function syncSecTabUrl(tab, ctx) {
+  if (typeof ctx?.syncUrlTab === 'function') {
+    ctx.syncUrlTab(tab ? String(tab) : '');
+    return;
+  }
+  try {
+    const loc = globalThis.location;
+    const hist = globalThis.history;
+    if (!loc || !hist || typeof hist.replaceState !== 'function') return;
+    const rawHash = String(loc.hash || '');
+    if (!rawHash.startsWith('#')) return;
+    const [base, qs = ''] = rawHash.split('?');
+    const p = new URLSearchParams(qs);
+    if (tab) p.set('tab', tab);
+    else p.delete('tab');
+    const next = `${base}${p.toString() ? `?${p.toString()}` : ''}`;
+    if (next !== rawHash) hist.replaceState(null, '', `${loc.pathname || '/'}${loc.search || ''}${next}`);
+  } catch (_) {}
 }
 
 export function normProto(p) {
@@ -267,7 +292,7 @@ export const policyB = (p) => {
   el.className = `${el.className} sec-policy`;
   return el;
 };
-export const zoneTag = (n, _dest) => {
+export const zoneTag = (n) => {
   const r = String(n ?? '').trim();
   let tone = 'info';
   let label = r.toUpperCase();
@@ -299,7 +324,6 @@ export const toggleCell = (ctx, url, bodyFn, nameFn, reload, rp, track = passTra
   })),
 });
 
-// Filter the already-rendered cells only. Keep row actions, draft forms and drawer handles mounted.
 export function tableFinder(state, key, label, cols, rows, empty) {
   const table = renderDataTable(cols, rows, empty);
   if (!rows?.length) return table;
@@ -311,11 +335,11 @@ export function tableFinder(state, key, label, cols, rows, empty) {
     state[key] = field.value || '';
     let count = 0;
     for (const tr of table.querySelectorAll?.('tbody tr') || []) {
-      const show = !term || [...tr.cells].slice(0, -1).some(cell => cell.textContent.toLowerCase().includes(term));
+      const show = !term || [...(tr.cells || [])].slice(0, -1).some((cell) => cell.textContent.toLowerCase().includes(term));
       tr.hidden = !show;
       if (show) count++;
     }
-    matches.textContent = term ? (count ? count + ' / ' + rows.length : '无匹配项') : rows.length + ' 项';
+    matches.textContent = term ? (count ? `${count} / ${rows.length}` : '无匹配项') : `${rows.length} 项`;
   };
   field.addEventListener('input', apply);
   apply();
@@ -324,5 +348,5 @@ export function tableFinder(state, key, label, cols, rows, empty) {
 }
 
 export function securityDesk(...content) {
-  return h('div', { class: 'stack sec-desk' }, ...content);
+  return h('div', { class: 'stack sec-desk sec-studio' }, ...content);
 }

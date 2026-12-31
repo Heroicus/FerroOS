@@ -115,11 +115,7 @@ export function renderIpsecGwSection(ctx, gw, reload, activeProxy, track = null)
     },
   });
   sw.checked = en;
-  const masterSwitchRow = renderSwitchRow(
-    '启用 IPsec 分流网关',
-    '开启后按下方分流模式经硬件加密隧道转发目标流量；关闭恢复全网直连',
-    sw
-  );
+  const masterSwitchRow = renderSwitchRow('启用 IPsec 分流网关', '开启后按下方分流模式经硬件加密隧道转发目标流量；关闭恢复全网直连', sw);
 
   const isG = gw.route_mode === 'global';
   let busy = false;
@@ -137,29 +133,24 @@ export function renderIpsecGwSection(ctx, gw, reload, activeProxy, track = null)
 
   const localEp = gw.xfrm0_v4 || gw.local_v4 || gw.tunnel_v4 || '';
   const remoteEp = gw.remote_v4 || gw.server_v4 || gw.remote_host || gw.remote_id || '';
-  const mkEpPill = (prefix, val, emptyTxt) => (val
-    ? h('button', { type: 'button', class: 'sec-ep-pill', title: `点击复制 ${val}`, onClick: () => copyText(ctx, val, `已复制 ${val}`) }, `${prefix}${val}`)
-    : h('span', { class: 'sec-ep-pill t-muted' }, `${prefix}${emptyTxt}`));
-
   const encapBadge = encapMode === 'udp'
     ? renderBadge('ok', 'TUNNEL-in-UDP', true)
     : encapMode === 'esp'
       ? renderBadge(blackhole ? 'danger' : 'warn', 'TUNNEL (ESP)', true)
       : renderBadge('muted', encapOn ? 'UDP 4500 封装' : '原生 ESP');
-
   const saPktBadge = hasSaPkts
-    ? renderBadge(blackhole || (saOut > 0 && saIn === 0) ? 'danger' : saIn > 0 ? 'info' : 'muted', `SA 收 ${fmtNum(saIn)} / 发 ${fmtNum(saOut)} 包`)
+    ? renderBadge(blackhole || (saOut > 0 && saIn === 0) ? 'danger' : saIn > 0 ? 'info' : 'muted', `收 ${fmtNum(saIn)} / 发 ${fmtNum(saOut)} 包`)
     : null;
 
-  const epStrip = h('div', { class: 'sec-panel sec-endpoint-strip' },
-    h('div', { class: 'sec-ep-chain' },
-      mkEpPill('隧道接口 · ', localEp, '未分配'),
-      h('span', { class: 't-caption t-muted mono' }, '⇄'),
-      mkEpPill('', remoteEp, '未配置远端地址'),
-      encapBadge,
-      saPktBadge,
-      renderBadge(hwActive ? 'ok' : gw.hw_enabled ? 'info' : 'muted', gw.hw_enabled ? '硬件 AES-GCM 加速' : '内核加密转发', hwActive)
-    ),
+  const epStrip = h('div', { class: 'endpoint-bridge' },
+    h('button', { type: 'button', class: 'endpoint-bridge-node btn-link', onClick: () => localEp && copyText(ctx, localEp, `已复制 ${localEp}`) },
+      h('span', { class: 't-micro t-muted' }, '本地隧道接口'),
+      h('strong', null, localEp || '未分配')),
+    h('span', { class: 'endpoint-bridge-arrow' }, '⇄'),
+    h('button', { type: 'button', class: 'endpoint-bridge-node btn-link', onClick: () => remoteEp && copyText(ctx, remoteEp, `已复制 ${remoteEp}`) },
+      h('span', { class: 't-micro t-muted' }, '远端网关节点'),
+      h('strong', null, remoteEp || '未配置远端地址')),
+    h('div', { class: 'sec-ep-chain' }, encapBadge, saPktBadge, renderBadge(hwActive ? 'ok' : gw.hw_enabled ? 'info' : 'muted', gw.hw_enabled ? '硬件 AES-GCM 加速' : '内核加密转发', hwActive)),
     h('div', { class: 'subtabs sym-subtabs', role: 'group', 'aria-label': '出站分流模式' }, sBtnMode, gBtnMode)
   );
 
@@ -189,60 +180,42 @@ export function renderIpsecGwSection(ctx, gw, reload, activeProxy, track = null)
   encapSwitch.chk.setAttribute('aria-label', 'UDP 4500 封装 (encap)');
 
   const failoverCallout = (blackhole || failover)
-    ? h(
-        'div',
-        { class: 'ipsec-failover-callout', role: 'alert' },
-        h(
-          'div',
-          { class: 'ipsec-callout-main' },
-          h(
-            'strong',
-            { class: 'ipsec-callout-title bespoke-title-row' },
-            renderBespokeSvg('alert-blackhole', { width: 18, style: { '--fo-alert': 'var(--danger)' } }),
-            blackhole ? '检测到 IPsec 隧道数据面黑洞（已自动旁路直连）' : 'IPsec 隧道故障降级（已自动旁路直连）'
-          ),
-          h('p', { class: 'ipsec-callout-desc' }, failoverReason || '隧道有发出无回包或握手超时，路由器已自动撤回隧道劫持改走宽带直连，避免全网断网。'),
-          hasSaPkts ? h('div', { class: 'mono t-caption ipsec-callout-meta' }, `封装模式：${encapMode === 'udp' ? 'TUNNEL-in-UDP (4500)' : encapMode === 'esp' ? 'TUNNEL (原生 ESP 50)' : '未知'} · SA 收包 ${fmtNum(saIn)} / 发包 ${fmtNum(saOut)}`) : null
-        ),
-        h(
-          'div',
-          { class: 'row', style: { gap: '8px', flexShrink: 0 } },
-          !encapOn
-            ? sBtn('开启 UDP 4500 并重连', 'btn-sm btn-primary', (ev) => wrap(async () => {
-                const b = ev?.currentTarget;
-                if (b) b.disabled = true;
-                try {
-                  await ctx.api.post(`${SEC_API}ipsec-gw`, { action: 'save', encap: true }, LONG_OPTS);
-                  await ctx.api.post(`${SEC_API}ipsec-gw`, { action: 'restart' }, LONG_OPTS);
-                  ctx.store.toast('已启用 UDP 4500 封装并触发重连', 'ok');
-                  await reload();
-                } catch (e) {
-                  ctx.store.toast(`操作失败：${errMsg(e)}`, 'danger');
-                } finally {
-                  if (b && b.isConnected !== false) b.disabled = rp || !inst;
-                }
-              }), rp || !inst)
-            : null,
-          sBtn('立即重试', 'btn-sm', (ev) => runAct('restart', '重连', ev?.currentTarget), rp || !inst || !en)
-        )
-      )
+    ? h('div', { class: 'ipsec-failover-callout', role: 'alert' },
+      h('div', { class: 'ipsec-callout-main' },
+        h('strong', { class: 'ipsec-callout-title bespoke-title-row' },
+          renderBespokeSvg('alert-blackhole', { width: 18, style: { '--fo-alert': 'var(--danger)' } }),
+          blackhole ? '检测到 IPsec 隧道数据面黑洞（已自动旁路直连）' : 'IPsec 隧道故障降级（已自动旁路直连）'),
+        h('p', { class: 'ipsec-callout-desc' }, failoverReason || '隧道有发出无回包或握手超时，路由器已自动撤回隧道劫持改走宽带直连，避免全网断网。'),
+        hasSaPkts ? h('div', { class: 'mono t-caption ipsec-callout-meta' }, `封装模式：${encapMode === 'udp' ? 'TUNNEL-in-UDP (4500)' : encapMode === 'esp' ? 'TUNNEL (原生 ESP 50)' : '未知'} · 收 ${fmtNum(saIn)} / 发 ${fmtNum(saOut)} 包`) : null),
+      h('div', { class: 'row', style: { gap: '8px', flexShrink: 0 } },
+        !encapOn
+          ? sBtn('开启 UDP 4500 并重连', 'btn-sm btn-primary', (ev) => wrap(async () => {
+              const b = ev?.currentTarget;
+              if (b) b.disabled = true;
+              try {
+                await ctx.api.post(`${SEC_API}ipsec-gw`, { action: 'save', encap: true }, LONG_OPTS);
+                await ctx.api.post(`${SEC_API}ipsec-gw`, { action: 'restart' }, LONG_OPTS);
+                ctx.store.toast('已启用 UDP 4500 封装并触发重连', 'ok');
+                await reload();
+              } catch (e) { ctx.store.toast(`操作失败：${errMsg(e)}`, 'danger'); }
+              finally { if (b && b.isConnected !== false) b.disabled = rp || !inst; }
+            }), rp || !inst)
+          : null,
+        sBtn('立即重试', 'btn-sm', (ev) => runAct('restart', '重连', ev?.currentTarget), rp || !inst || !en)))
     : null;
 
   const rcB = sBtn('重连隧道', 'btn-sm', () => runAct('restart', '重连', rcB), rp || !inst || !en, { style: ACT_BTN_STYLE });
   const rlB = sBtn('更新分流规则库', 'btn-sm', () => runAct('update_rules', '更新规则', rlB), rp || !inst, { style: ACT_BTN_STYLE });
 
   return renderCard(
-    mkHead(
-      headB('硬件加密加速 IPsec 分流网关', tone, lbl, true),
-      sBtn('节点配置', 'btn-sm btn-primary', () => openIpsecGwModal(ctx, gw, reload), rp)
-    ),
+    mkHead(headB('硬件加密加速 IPsec 分流网关', tone, lbl, true), sBtn('节点配置', 'btn-sm btn-primary', () => openIpsecGwModal(ctx, gw, reload), rp)),
     stk(
-      !inst ? renderAlert('warn', '未检测到 IPsec 网关组件', '请先在软件商店安装 strongSwan 与 IPsec 分流网关组件。') : null,
       failoverCallout,
+      !inst ? renderAlert('warn', '未检测到 IPsec 网关组件', '请先在软件商店安装 IPsec 分流网关组件。') : null,
       masterSwitchRow,
       telGrid([
         ['隧道连接状态', !inst ? '未安装' : blackhole ? '数据面黑洞' : failover ? '已旁路直连' : up ? '已建立连接' : en ? '等待握手' : '已关闭', [gw.xfrm0_v4, gw.xfrm0_v6].filter(Boolean).join(' · ') || '虚拟隧道接口', tone === 'muted' ? 'neutral' : tone],
-        ['封装与 SA 报文', encapMode === 'udp' ? 'TUNNEL-in-UDP' : encapMode === 'esp' ? 'TUNNEL (ESP)' : (encapOn ? 'UDP 4500' : '原生 ESP'), hasSaPkts ? `收 ${fmtNum(saIn)} 包 · 发 ${fmtNum(saOut)} 包` : (hwActive ? `硬件 ${fmtNum(hwPkts)} 包 · ${fmtNum(hwErr)} 错` : '待建立 CHILD_SA'), (blackhole || (saOut > 0 && saIn === 0)) ? 'danger' : encapMode === 'udp' ? 'ok' : 'neutral'],
+        ['封装与 SA 报文', encapMode === 'udp' ? 'TUNNEL-in-UDP' : encapMode === 'esp' ? 'TUNNEL (ESP)' : (encapOn ? 'UDP 4500' : '原生 ESP'), hasSaPkts ? `收 ${fmtNum(saIn)} / 发 ${fmtNum(saOut)} 包` : (hwActive ? `硬件 ${fmtNum(hwPkts)} 包 · ${fmtNum(hwErr)} 错` : '待建立加密通道'), (blackhole || (saOut > 0 && saIn === 0)) ? 'danger' : encapMode === 'udp' ? 'ok' : 'neutral'],
         ['硬件加解密吞吐', hwActive ? (gw.hw_bytes != null ? fmtBytes(gw.hw_bytes) : '—') : gw.hw_enabled ? '硬件就绪' : '未启用', hwActive ? `${fmtNum(hwPkts)} 包 · ${fmtNum(hwErr)} 错误 · ${fmtNum(hwFbk)} 回退` : (en && gw.routed_bytes != null ? `分流 ${fmtBytes(gw.routed_bytes)} · ${fmtNum(rtPkts)} 包` : '产生隧道流量后实时统计'), hwActive ? (hwErr || hwFbk ? 'warn' : 'ok') : 'neutral'],
         ['国内分流规则库', `${ready} / 3 就绪`, ready === 3 ? `v4 · v6 · 域名${rSz ? ` (${fmtBytes(rSz)})` : ''}` : `IPv4 ${rf[0] ? '正常' : '缺失'} · IPv6 ${rf[1] ? '正常' : '缺失'} · 域名 ${rf[2] ? '正常' : '缺失'}`, ready === 3 ? 'ok' : ready ? 'warn' : 'neutral'],
       ]),
@@ -254,8 +227,7 @@ export function renderIpsecGwSection(ctx, gw, reload, activeProxy, track = null)
       ),
       gw.sa_summary ? h('div', { class: 'soft-panel stack' },
         spread(h('strong', { class: 'sub-head' }, '活跃加密协商摘要（已脱敏）'), mkBtn('复制摘要', 'btn-sm btn-ghost', () => copyText(ctx, gw.sa_summary, '已复制协商摘要'))),
-        h('pre', { class: 'code-block log-scroll' }, gw.sa_summary)
-      ) : null
+        h('pre', { class: 'code-block log-scroll' }, gw.sa_summary)) : null
     )
   );
 }

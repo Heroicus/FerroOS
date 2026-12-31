@@ -84,7 +84,7 @@ export async function renderView(ctx, subRoute) {
       s.hasLimits = true;
       s.limits = extractLimits(lim);
       s.limitsUsed = lim.used != null ? +lim.used : s.limits.length;
-      s.limitsMax = lim.max != null ? +lim.max : 32;
+      s.limitsMax = lim.max != null ? +lim.max : 0;
       s.limitsOff = lim.offline != null ? +lim.offline : s.limits.filter((e) => !e.online).length;
       s.limitsProg = lim.programmed != null ? +lim.programmed : s.limits.filter((e) => e.programmed).length;
     }

@@ -288,6 +288,7 @@ pub enum ReloadHook {
     UhttpdHttps,
     Portal,
     Zmesh,
+    FerroGate,
 }
 
 impl ReloadHook {
@@ -316,6 +317,7 @@ impl ReloadHook {
             "uhttpd_https" => Ok(Self::UhttpdHttps),
             "portal" => Ok(Self::Portal),
             "zmesh" => Ok(Self::Zmesh),
+            "ferro_gate" => Ok(Self::FerroGate),
             other => {
                 if let Some(app) = other.strip_prefix("proxy:") {
                     Self::proxy(app)
@@ -342,6 +344,7 @@ impl ReloadHook {
             Self::UhttpdHttps => "uhttpd_https".to_string(),
             Self::Portal => "portal".to_string(),
             Self::Zmesh => "zmesh".to_string(),
+            Self::FerroGate => "ferro_gate".to_string(),
         }
     }
 
@@ -357,6 +360,7 @@ impl ReloadHook {
             Self::Mwan => (60, ""),
             Self::IpsecGw => (70, ""),
             Self::Proxy(app) => (80, app.as_str()),
+            Self::FerroGate => (82, ""),
             Self::Portal => (85, ""),
             Self::Dropbear => (90, ""),
             // UhttpdHttps executes last because it may reload `ferro-apid` itself.
@@ -1229,6 +1233,10 @@ fn run_live_reload_hook(hook: &ReloadHook) -> Result<(), String> {
             } else {
                 run_if_exists("/etc/init.d/zte-meshd", &["reload"], 10_000)
             }
+        }
+        ReloadHook::FerroGate => {
+            let _ = run_if_exists("/usr/sbin/ferro-gate", &["sec", "apply"], 15_000);
+            run_if_exists("/etc/init.d/ferro-gate", &["reload"], 15_000)
         }
         ReloadHook::DhcpDns => {
             run_if_exists("/etc/init.d/dnsmasq", &["reload"], 10_000)?;

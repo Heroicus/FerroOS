@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
-// App Store Local .apk Drag-and-Drop Installer, Custom APK Repository Manager & Repo/Installed Subviews
+// App Store Compact Persistent .apk Strip, Custom APK Repository Manager & Repo/Installed Subviews
 
 import {
   h,
@@ -9,7 +9,6 @@ import {
   renderAlert as alrt,
   renderBadge as bdg,
   renderButton as btn,
-  renderCard,
   renderDataTable as tbl,
   renderField as fld,
   renderModalActions as mFoot,
@@ -191,7 +190,25 @@ export function renderPkgNameCell(r, showCore, { row, stk }) {
   );
 }
 
-export function renderRepoSubview({ repoLoading, repoCache, repoQueryLoaded, q, ql, cat, items, pkgs, instSet, dBtn, row, stk, pkgOp, openModal }) {
+export function renderRepoSubview({
+  repoLoading,
+  repoCache,
+  repoDegraded,
+  repoErrorMsg,
+  repoQueryLoaded,
+  onRetryRepo,
+  q,
+  ql,
+  cat,
+  items,
+  pkgs,
+  instSet,
+  dBtn,
+  row,
+  stk,
+  pkgOp,
+  openModal,
+}) {
   if (repoLoading && !repoCache) {
     return h('div', { class: 'empty-box' }, '正在检索 OpenWrt aarch64 软件源仓库…');
   }
@@ -200,13 +217,27 @@ export function renderRepoSubview({ repoLoading, repoCache, repoQueryLoaded, q, 
     (r) => (cat === 'all' || normCat(r.category) === cat) && (!ql || `${r.name} ${r.zh_name} ${r.zh_desc} ${r.description || ''}`.toLowerCase().includes(ql))
   );
   const parts = [];
+  if (repoDegraded) {
+    parts.push(
+      alrt(
+        'warn',
+        '远程软件源暂不可达，当前显示本地目录',
+        h(
+          'div',
+          { class: 'spread', style: { width: '100%' } },
+          h('span', null, repoErrorMsg ? `连接详情：${repoErrorMsg}` : '未能同步远程软件源索引，以下仅展示内置精选与已安装列表。'),
+          btn('点击重试', 'btn-sm', () => onRetryRepo?.())
+        )
+      )
+    );
+  }
   parts.push(
     h(
       'div',
       { class: 'soft-panel spread' },
       row(
         8,
-        bdg('info', repoLoading ? '检索中…' : `匹配 ${filtered.length} 款软件包`),
+        bdg(repoDegraded ? 'warn' : 'info', repoLoading ? '检索中…' : `匹配 ${filtered.length} 款软件包`),
         h('span', { class: 'hint' }, repoQueryLoaded ? `检索词：「${repoQueryLoaded}」` : '支持输入任意 OpenWrt 包名或中文功能词并回车深度搜索软件源')
       ),
       row(
@@ -225,11 +256,7 @@ export function renderRepoSubview({ repoLoading, repoCache, repoQueryLoaded, q, 
       [
         { key: 'name', label: '软件包 / 标识', render: (x) => renderPkgNameCell(x, false, { row, stk }) },
         { key: 'version', label: '版本', mono: true },
-        {
-          key: 'zh_desc',
-          label: '功能说明',
-          render: (x) => x.zh_desc || x.description || 'OpenWrt aarch64_cortex-a53 软件包',
-        },
+        { key: 'zh_desc', label: '功能说明', render: (x) => x.zh_desc || x.description || 'OpenWrt aarch64_cortex-a53 软件包' },
         {
           key: 'act',
           label: '操作',
@@ -237,9 +264,7 @@ export function renderRepoSubview({ repoLoading, repoCache, repoQueryLoaded, q, 
           render: (x) => {
             if (x.installed || instSet.has(x.name)) {
               const hitItem = items.find((it) => it.name === x.name || it.appId === x.name);
-              if (hitItem && (hitItem.hasModal || hitItem.hasGenericModal)) {
-                return btn('配置', 'btn-sm', () => openModal(hitItem));
-              }
+              if (hitItem && (hitItem.hasModal || hitItem.hasGenericModal)) return btn('配置', 'btn-sm', () => openModal(hitItem));
               return bdg('ok', '已安装');
             }
             const ib = dBtn('安装', 'btn-sm btn-primary', () =>
@@ -260,7 +285,7 @@ export function renderInstalledSubview({ items, pkgs, ql, fKw, sKw, scope, dBtn,
   const instCards = items
     .filter((it) => (it.installed || it.partial || it.hasSavedConfig) && (!ql || `${it.name} ${it.zh_name} ${it.zh_desc} ${it.summary}`.toLowerCase().includes(ql)))
     .sort((a, b) => +b.running - +a.running);
-  const activeKw = (ql || fKw.trim().toLowerCase());
+  const activeKw = ql || fKw.trim().toLowerCase();
   const pkgRows = pkgs.filter((p) => {
     const c = isCorePkg(p);
     if ((scope === 'core' && !c) || (scope === 'removable' && c)) return false;
@@ -268,9 +293,7 @@ export function renderInstalledSubview({ items, pkgs, ql, fKw, sKw, scope, dBtn,
   });
 
   const sections = [];
-  if (instCards.length) {
-    sections.push(h('div', { class: 'store-grid store-grid-3x3' }, ...instCards.map(renderCardItem)));
-  }
+  if (instCards.length) sections.push(h('div', { class: 'store-grid store-grid-3x3' }, ...instCards.map(renderCardItem)));
   if (pkgs.length) {
     sections.push(
       stk(
@@ -306,12 +329,12 @@ export function renderInstalledSubview({ items, pkgs, ql, fKw, sKw, scope, dBtn,
   return stk(14, ...sections);
 }
 
-export function createLocalApkCard(ctx, { data, repos, locked, reload, trackBusy, isDisposed, showCmd, dBtn, row, stk, hd }) {
+export function createCompactApkStrip(ctx, { data, repos, locked, reload, trackBusy, isDisposed, showCmd, dBtn, row, stk }) {
   const { store } = ctx;
   const apkStatusHost = h('div', null);
   const apkFileIn = h('input', { type: 'file', accept: '.apk', style: { display: 'none' } });
-
   let uploading = false;
+
   async function handleApkFile(file) {
     if (isDisposed() || uploading || locked || !file) return;
     clr(apkStatusHost);
@@ -327,12 +350,7 @@ export function createLocalApkCard(ctx, { data, repos, locked, reload, trackBusy
     }
 
     apkStatusHost.appendChild(
-      h(
-        'div',
-        { class: 'soft-panel spread' },
-        row(8, dot('info'), h('strong', { class: 'mono store-brk' }, name)),
-        h('span', { class: 'hint mono' }, `正在上传并校验安装 (${fmtBytes(sz)})…`)
-      )
+      h('div', { class: 'soft-panel spread' }, row(8, dot('info'), h('strong', { class: 'mono store-brk' }, name)), h('span', { class: 'hint mono' }, `正在上传并校验安装 (${fmtBytes(sz)})…`))
     );
     uploading = pickApkBtn.disabled = true;
     await trackBusy(async () => {
@@ -362,31 +380,22 @@ export function createLocalApkCard(ctx, { data, repos, locked, reload, trackBusy
     if (f) handleApkFile(f);
   });
 
-  const pickApkBtn = dBtn('选择 .apk 文件', 'btn-primary', () => {
-    if (!locked) apkFileIn.click();
-  });
-  const repoMgrBtn = dBtn('自定义软件源', '', () => openRepoModal(ctx, repos, { locked, reload, trackBusy, stk, dBtn }));
-
+  const pickApkBtn = dBtn('上传本地 .apk', 'btn-sm btn-primary', () => { if (!locked) apkFileIn.click(); });
   const dropzone = h(
     'div',
-    { class: 'apk-dropzone soft-panel spread' },
-    stk(
-      2,
-      h('strong', { class: 't-sub' }, locked ? '回放只读模式已锁定本地安装' : '拖拽本地 .apk 软件包至此，或点击上传直接安装'),
-      h('span', { class: 'hint' }, '支持第三方 OpenWrt 25.12 aarch64_cortex-a53 兼容插件包及自动依赖解析')
+    { class: 'apk-dropzone apk-dropzone-strip' },
+    row(
+      8,
+      bdg('muted', data.compatible || 'aarch64'),
+      h('span', { class: 't-caption' }, locked ? '回放只读模式已锁定本地安装' : '拖拽本地 .apk 扩展包至此直接安装'),
+      h('span', { class: 'hint mono' }, `${repos.length} 组软件源`)
     ),
-    row(8, repoMgrBtn, pickApkBtn)
+    row(6, pickApkBtn)
   );
 
   if (!locked) {
-    const setHl = (on) => {
-      dropzone.style.borderColor = on ? 'var(--accent)' : '';
-      dropzone.style.background = on ? 'var(--accent-soft)' : '';
-    };
-    dropzone.addEventListener('dragover', (e) => {
-      e.preventDefault();
-      setHl(true);
-    });
+    const setHl = (on) => { dropzone.className = `apk-dropzone apk-dropzone-strip${on ? ' is-dragover' : ''}`; };
+    dropzone.addEventListener('dragover', (e) => { e.preventDefault(); setHl(true); });
     dropzone.addEventListener('dragleave', () => setHl(false));
     dropzone.addEventListener('drop', (e) => {
       e.preventDefault();
@@ -396,31 +405,5 @@ export function createLocalApkCard(ctx, { data, repos, locked, reload, trackBusy
     });
   }
 
-  const repoHost = url => {
-    try {
-      const parsed = new URL(url);
-      if (['https:', 'http:'].includes(parsed.protocol)) return parsed.host;
-    } catch {}
-    return '地址已隐藏';
-  };
-  const repoDisplayList = repos.length
-    ? repos.slice(0, 4).map((url, idx) =>
-        h(
-          'div',
-          { class: 'metric-cell' },
-          hd(h('span', { class: 't-caption t-muted' }, idx === 0 ? '主软件源仓库' : `扩展软件源 #${idx + 1}`), dot('ok')),
-          h('span', { class: 't-micro mono t-muted store-brk' }, repoHost(url))
-        )
-      )
-    : [h('span', { class: 'hint' }, '暂无软件源记录')];
-
-  const card = renderCard(
-    hd(
-      row(8, h('h3', null, '本地手动安装与自定义软件源'), bdg('muted', data.compatible || '架构待确认')),
-      h('span', { class: 'hint mono' }, `检测到 ${repos.length} 组软件源`)
-    ),
-    stk(12, apkFileIn, apkStatusHost, dropzone, h('div', { class: 'grid-2' }, ...repoDisplayList))
-  );
-
-  return { card, apkStatusHost };
+  return { stripEl: stk(8, apkFileIn, dropzone, apkStatusHost), apkStatusHost };
 }

@@ -1,0 +1,140 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
+/* FerroOS 6.5.0 — Shell: Sticky Transaction/Replay Banners & High-Visibility Network Alerts */
+
+/* Exact CI Test Invariants (tests/ferroos/test_ferro_web.mjs:4320-4321) */
+.wb-banners { display: contents; }
+.tx-banner, .replay-banner {
+  flex: none;
+  margin: 0;
+  padding: 10px 14px;
+  border-radius: var(--r-md);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--sp-3);
+  font-size: var(--t-body);
+}
+
+/* Sticky Multi-Domain Transaction Confirmation Banner */
+.tx-banner {
+  position: sticky;
+  top: 78px;
+  z-index: 22;
+  overflow: hidden;
+  background: var(--el-2-glass);
+  backdrop-filter: var(--el-2-blur);
+  -webkit-backdrop-filter: var(--el-2-blur);
+  border: 1px solid var(--warn-line);
+  box-shadow: var(--el-2-shadow);
+  color: var(--warn-text);
+}
+.tx-banner[data-urgent="1"] {
+  border-color: var(--danger-line);
+  color: var(--danger-text);
+}
+.tx-banner-progress {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  height: 3px;
+  background: var(--el-1-hairline);
+  pointer-events: none;
+}
+.tx-banner-progress > i {
+  display: block;
+  height: 100%;
+  background: var(--warn);
+  transition: width 0.95s linear, background-color 0.2s ease;
+}
+.tx-banner[data-urgent="1"] .tx-banner-progress > i { background: var(--danger); }
+.tx-banner-alert { flex: none; margin: 0; }
+.tx-banner-main { display: flex; flex-direction: column; gap: 4px; min-width: 0; flex: 1 1 260px; }
+.tx-banner-meta { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; min-width: 0; }
+.tx-banner[data-urgent="1"] .tx-domain-chip { background: var(--danger-soft); border-color: var(--danger-line); color: var(--danger-text); }
+.tx-banner[data-urgent="1"] .tx-timer-pill { background: var(--danger); }
+.tx-banner-msg { font-size: var(--t-micro); color: var(--ink-2); line-height: 1.45; }
+.tx-banner-actions { flex: none; }
+
+/* Read-Only Replay Banner */
+.replay-banner {
+  background: var(--accent-soft);
+  border: 1px solid var(--accent-line);
+  color: var(--accent);
+  font-weight: var(--fw-med);
+}
+
+/* Global High-Visibility Network Alert Stack */
+.net-alert-stack {
+  position: fixed;
+  top: 78px;
+  right: 16px;
+  z-index: 70;
+  width: min(416px, calc(100vw - 24px));
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  pointer-events: none;
+}
+.net-alert-card {
+  pointer-events: auto;
+  background: var(--el-3-surface);
+  border: 1px solid var(--danger-line);
+  border-left: 4px solid var(--danger);
+  border-radius: var(--r-md);
+  padding: 14px 16px;
+  box-shadow: var(--el-3-shadow);
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+  animation: forgeModalIn 0.2s var(--spring);
+}
+.net-alert-card.is-warning {
+  border-color: var(--warn-line);
+  border-left-color: var(--warn);
+}
+.net-alert-head { display: flex; align-items: flex-start; gap: 10px; }
+.net-alert-icon {
+  width: 32px;
+  height: 32px;
+  border-radius: var(--r-sm);
+  display: inline-grid;
+  place-items: center;
+  flex: none;
+  background: var(--danger-soft);
+  color: var(--danger-text);
+  border: 1px solid var(--danger-line);
+}
+.net-alert-icon.is-warning {
+  background: var(--warn-soft);
+  color: var(--warn-text);
+  border-color: var(--warn-line);
+}
+.net-alert-head-txt { flex: 1; min-width: 0; display: flex; flex-direction: column; align-items: flex-start; gap: 4px; }
+.net-alert-title { font-size: var(--t-body); font-weight: var(--fw-semi); color: var(--ink-1); line-height: 1.35; }
+.net-alert-close {
+  appearance: none;
+  border: 0;
+  background: transparent;
+  width: 28px;
+  height: 28px;
+  border-radius: var(--r-xs);
+  color: var(--ink-3);
+  display: inline-grid;
+  place-items: center;
+  flex: none;
+  cursor: pointer;
+}
+.net-alert-close:hover { background: var(--track-bg); color: var(--ink-1); }
+.net-alert-msg { font-size: var(--t-caption); color: var(--ink-2); line-height: 1.5; margin: 0; }
+.net-alert-meta { display: flex; flex-wrap: wrap; gap: 6px; }
+.net-alert-chip {
+  font-size: var(--t-micro);
+  font-weight: var(--fw-med);
+  padding: 2px 7px;
+  border-radius: var(--r-xs);
+  background: var(--el-1-well);
+  border: 1px solid var(--el-1-border);
+  color: var(--ink-2);
+}
+.net-alert-actions { display: flex; align-items: center; justify-content: flex-end; gap: 8px; padding-top: 2px; }

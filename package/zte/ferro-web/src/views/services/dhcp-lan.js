@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
-// Services Domain: DHCP Leases, Static IP Bindings, LAN Gateway Pools & Static Routes
+// FerroOS 6.5.0 Services Domain: DHCP Leases, Static IP Bindings, LAN Gateway Pools & Static Routes
 
 import {
   h, patchChildren, renderField as fi, renderSelect as so, renderModalActions as mf,
@@ -8,14 +8,12 @@ import {
 import { normalizeTxPayload, isTxPending } from '../../lib/api.js';
 import {
   API, SM, PRI, arr, tr, lo, up, el, st, rw, re, gr, mn, mt, symTabs, inp, num,
-  chk, bt, on, loc, kv, card, modal, goRoute, onBg, tbl, pills, asB, msg, eTxt,
+  chk, bt, on, loc, card, modal, goRoute, onBg, tbl, pills, asB, msg, eTxt,
   gW, getAll, okMsg, actBtn, errC, mSave, delB, findRecords, subHeaderBar,
-  isV4, maskBits, isHostV4, isV6, isCidr, isMac, isHost, isLease, fmtRem, pfx,
-  poolRng, getMacs,
+  syncSvcTabUrl, isV4, maskBits, isHostV4, isV6, isCidr, isMac, isHost, isLease,
+  fmtRem, pfx, poolRng, getMacs,
 } from './common.js';
 
-// Use the DHCP record, never the client IP alone, to identify an edit.
-// A device may be the second MAC of a shared reservation.
 export function staticBindings(c, data, onDone) {
   const records = arr(data.static_leases), leases = arr(data.leases);
   const normalize = (mac) => up(mac).replace(/-/g, ':');
@@ -34,7 +32,7 @@ export function staticBindings(c, data, onDone) {
     const macs = getMacs(record);
     const body = { action: 'delete_static', id: record.id || '', mac: macs[0] || '', ip: record.ip, name: record.name };
     const target = [record.name, record.ip].filter(Boolean).join(' · ');
-    const scope = macs.length > 1 ? '此操作会解除同一记录下全部网卡的绑定：' + macs.join('、') : '';
+    const scope = macs.length > 1 ? `此操作会解除同一记录下全部网卡的绑定：${macs.join('、')}` : '';
     return delB(c, target, API.dhcp, body, onDone, {
       lb: label, t: '确认解除静态绑定', m: `确定解除「${target}」的静态绑定吗？${scope}`,
       okL: '确认解绑', ok: '静态绑定已解除',
@@ -54,9 +52,7 @@ export function staticBindings(c, data, onDone) {
     const ipIn = inp(saved?.ip ?? record?.ip ?? fallback, `${pfx(data.lan_ip)}.50`);
     const suffixIn = inp(saved?.hostid ?? record?.hostid ?? '', '选填十六进制后缀');
     if (draft) {
-      const remember = () => {
-        draft.lease = { baseline, name: nameIn.value, ip: ipIn.value, hostid: suffixIn.value };
-      };
+      const remember = () => { draft.lease = { baseline, name: nameIn.value, ip: ipIn.value, hostid: suffixIn.value }; };
       for (const field of [nameIn, ipIn, suffixIn]) on(field, 'input', remember);
     }
     const save = mSave(c, record ? '保存修改' : '添加绑定', () => {
@@ -162,9 +158,7 @@ export async function renderDhcp(c, rel, vs) {
         done: async (r) => {
           const tx = normalizeTxPayload(r);
           const rem = isTxPending(tx) ? (tx.deadline_remaining_s || 90) : 90;
-          if (isTxPending(tx)) {
-            msg(c, `LAN 配置已应用，请在 ${rem} 秒内确认保留，超时自动回滚`, 'warn');
-          }
+          if (isTxPending(tx)) msg(c, `LAN 配置已应用，请在 ${rem} 秒内确认保留，超时自动回滚`, 'warn');
           if (!chg) return rel();
           if (r?.applied_live === false) { okMsg(c, r, `LAN 已暂存为 ${nIp}`); return rel(); }
           const L = loc();
@@ -180,16 +174,22 @@ export async function renderDhcp(c, rel, vs) {
     if (!dOk) return errC('DHCP 地址租约与绑定', dV, rel);
     if (!['leases', 'static', 'neighbors'].includes(vs.dTab)) vs.dTab = 'leases';
     let famF = vs.nFam || 'all';
-    const qI = inp(vs.dQ || '', '搜索设备名称、IP 或 MAC…', { type: 'search' }, 'input filter-input'), tH = h('div'), nH = h('div'), tbH = h('div');
+    const qI = inp(vs.dQ || '', '搜索设备名称、IP 或 MAC…', { type: 'search' }, 'input filter-input');
+    const famSel = so([['all', '全部邻居协议'], ['ipv4', '仅 IPv4 (ARP)'], ['ipv6', '仅 IPv6 (NDP)']], famF, { 'aria-label': '邻居协议筛选' });
+    famSel.style.width = 'auto';
+    on(famSel, 'change', () => { famF = vs.nFam = famSel.value; paint(); });
+    const segH = h('div'), tbH = h('div');
 
     function paint() {
       const tab = vs.dTab, q = lo(qI.value); vs.dQ = qI.value;
-      patchChildren(tH, [pills([
-        [`活跃租约 (${leases.length})`, 'leases', tab === 'leases'],
-        [`静态 IP 绑定 (${statics.length})`, 'static', tab === 'static'],
-        [`局域网邻居 (${neighs.length})`, 'neighbors', tab === 'neighbors'],
-      ], (id) => { vs.dTab = id; paint(); })]);
-      patchChildren(nH, tab === 'neighbors' ? [pills([['全部协议', 'all', famF === 'all'], ['仅 IPv4 (ARP)', 'ipv4', famF === 'ipv4'], ['仅 IPv6 (NDP)', 'ipv6', famF === 'ipv6']], (k) => { famF = vs.nFam = k; paint(); })] : []);
+      famSel.hidden = tab !== 'neighbors';
+      famSel.style.display = tab === 'neighbors' ? '' : 'none';
+      patchChildren(segH, [h('div', { class: 'subtabs', role: 'group', 'aria-label': '租约列表分类' }, ...[
+        ['leases', `活跃租约 (${leases.length})`],
+        ['static', `静态 IP 绑定 (${statics.length})`],
+        ['neighbors', `局域网邻居 (${neighs.length})`],
+      ].map(([id, label]) => h('button', { type: 'button', class: `subtab${tab === id ? ' active' : ''}`, onClick: () => { vs.dTab = id; paint(); } }, label)))]);
+
       if (tab === 'leases') {
         patchChildren(tbH, [tbl([
           ['hostname', '终端设备', (r) => h('strong', null, r.hostname || '未命名终端')],
@@ -225,45 +225,56 @@ export async function renderDhcp(c, rel, vs) {
 
     return st(
       el('div', 'svc-kpi-grid', lanTile, tile('静态 IP 绑定', String(statics.length), '固定分配预留设备', 'ok'), tile('局域网发现邻居', String(neighs.length), 'IPv4 ARP 与 IPv6 NDP', 'neutral')),
-      card('地址租约、固定绑定与邻居表', null, actBtn(c, '+ 新增静态绑定', () => bindings.open(), { cls: PRI }), el('div', 'spread', tH, qI), nH, tbH)
+      card('地址租约、固定绑定与邻居表', null, actBtn(c, '+ 新增静态绑定', () => bindings.open(), { cls: PRI }),
+        h('div', { class: 'card-toolbar' }, segH, rw(famSel, qI)),
+        tbH)
     );
   }
 
   function buildLanPoolPane() {
-    const poolSummary = lanP
-      ? (lanP.ignore ? '未启用动态分配' : `${poolRng(lanIp, lanP.start, lanP.limit)}（最多 ${lanP.limit ?? 150} 台）`)
-      : '--';
+    const poolLimit = Number(lanP?.limit ?? 150);
+    const poolPct = !lanP?.ignore && poolLimit > 0 ? Math.min(100, Math.round((leases.length / poolLimit) * 100)) : 0;
+    const poolSummary = lanP ? (lanP.ignore ? '未启用动态分配' : `${poolRng(lanIp, lanP.start, lanP.limit)}（${leases.length} / ${poolLimit}）`) : '--';
+    const gwChips = lan ? el('div', 'svc-gw-grid',
+      ...[
+        ['管理网关 IPv4', lan.ipaddr],
+        ['子网掩码', lan.netmask || '255.255.255.0'],
+        ['IPv6 前缀分配', ip6 ? `/${ip6} 子网委派` : '未开启'],
+        ['DHCP 地址池容量', poolSummary],
+      ].map(([k, v], i) => el('div', 'svc-gw-cell',
+        h('span', { class: 't-micro t-muted' }, k),
+        h('strong', { class: 'mono t-body' }, v),
+        i === 3 && !lanP?.ignore ? h('div', { class: 'svc-pool-bar' }, h('i', { style: { width: `${poolPct}%` } })) : null))) : null;
+
     const lanCard = lan
-      ? card('局域网网关设置 (LAN)', bg('ok', `${lan.ipaddr}/${maskBits(lan.netmask || '255.255.255.0') || 24}`), actBtn(c, '修改网关 IP', openLan, { cls: PRI }),
-        kv(
-          ['管理网关 IPv4', lan.ipaddr, 1],
-          ['子网掩码', lan.netmask || '255.255.255.0', 1],
-          ['IPv6 前缀分配', ip6 ? `/${ip6} 子网委派` : '未开启', 1],
-          ['DHCP 地址池与容量', poolSummary, 1]
-        ))
+      ? card('局域网网关设置 (LAN)', bg('ok', `${lan.ipaddr}/${maskBits(lan.netmask || '255.255.255.0') || 24}`), actBtn(c, '修改网关 IP', openLan, { cls: PRI }), gwChips)
       : card('局域网网关设置 (LAN)', bg('danger', '读取失败'), rw(bt('重试读取', rel), bt('修改网关 IP', null, SM, { disabled: true })), al('danger', '无法读取 LAN 配置，已锁定编辑', lOk ? '缺少有效 IPv4' : eTxt(lanV)));
 
     const portShortcut = el('div', 'soft-panel spread',
-      st(
-        h('strong', { class: 'sub-head' }, '物理网口状态与 VLAN 划分'),
-        mt('物理电口速率、链路状态及单线复用 VLAN 已统一收敛至「接口与端口」，避免重复配置。')
-      ),
-      bt('管理物理网口与 VLAN →', goRoute(c, 'wan/interfaces?tab=devices'), PRI)
-    );
+      st(h('strong', { class: 'sub-head' }, '物理网口状态与 VLAN 划分'), mt('物理电口速率、链路状态及单线复用 VLAN 已统一收敛至「接口与端口」。')),
+      bt('管理物理网口与 VLAN →', goRoute(c, 'wan/interfaces?tab=devices'), PRI));
 
     const poolCard = dOk
       ? card('DHCP 地址池与终端容量', bg('muted', `${pools.length} 个接口`), null, tbl([
-          ['interface', '网络接口', (r) => mn(r.interface || r.name, 1)],
-          ['start', 'IPv4 地址段与最大终端数', 1, (r) => r.ignore ? '未启用分配' : `从 .${r.start ?? 100} 起 · 最多 ${r.limit ?? 150} 台`],
-          ['leasetime', '默认租期', 1, (r) => r.ignore ? '--' : (r.leasetime || '12h')],
-          ['dhcpv6', 'IPv6 分配模式', 1, (r) => {
-            const v = pV6(r); if (v.v6 === 'disabled' && v.ra === 'disabled' && v.ndp === 'disabled') return v.w ? '已关闭 (外网口)' : '已关闭';
-            const fl = pFl(r.ra_flags).map((f) => f === 'managed-config' ? 'M' : f === 'other-config' ? 'O' : f);
-            return `${v.v6}/${v.ra} (${[asB(r.ra_slaac, !v.w) ? 'SLAAC' : '无SLAAC', ...(fl.length ? [fl.join('+')] : [])].join(', ')})`;
-          }],
-          ['ignore', '状态', (r) => onBg(!r.ignore)],
-          ['_ops', '操作', 2, (r) => re(actBtn(c, '配置', () => openPool(r)))],
-        ], pools))
+        ['interface', '网络接口', (r) => mn(r.interface || r.name, 1)],
+        ['start', 'IPv4 地址段与容量', 1, (r) => {
+          if (r.ignore) return '未启用分配';
+          const lim = Number(r.limit ?? 150);
+          const pct = lo(r.interface || r.name) === 'lan' && lim > 0 ? Math.min(100, Math.round((leases.length / lim) * 100)) : null;
+          return st(
+            h('span', { class: 'mono' }, `从 .${r.start ?? 100} 起 · 最多 ${lim} 台`),
+            pct != null ? h('div', { class: 'svc-pool-bar' }, h('i', { style: { width: `${pct}%` } })) : null
+          );
+        }],
+        ['leasetime', '默认租期', 1, (r) => (r.ignore ? '--' : (r.leasetime || '12h'))],
+        ['dhcpv6', 'IPv6 分配模式', 1, (r) => {
+          const v = pV6(r); if (v.v6 === 'disabled' && v.ra === 'disabled' && v.ndp === 'disabled') return v.w ? '已关闭 (外网口)' : '已关闭';
+          const fl = pFl(r.ra_flags).map((f) => (f === 'managed-config' ? 'M' : f === 'other-config' ? 'O' : f));
+          return `${v.v6}/${v.ra} (${[asB(r.ra_slaac, !v.w) ? 'SLAAC' : '无SLAAC', ...(fl.length ? [fl.join('+')] : [])].join(', ')})`;
+        }],
+        ['ignore', '状态', (r) => onBg(!r.ignore)],
+        ['_ops', '操作', 2, (r) => re(actBtn(c, '配置', () => openPool(r)))],
+      ], pools))
       : errC('DHCP 地址池配置', dV, rel);
 
     return st(lanCard, poolCard, portShortcut);
@@ -278,7 +289,7 @@ export async function renderDhcp(c, rel, vs) {
     if (!['ipv4', 'ipv6', 'kernel4', 'kernel6'].includes(vs.rFam)) vs.rFam = 'ipv4';
     const rT = h('div'), rTb = h('div');
 
-    function openRt(fam = vs.rFam.startsWith('ipv6') || vs.rFam === 'kernel6' ? 'ipv6' : 'ipv4') {
+    function openRt(fam = vs.rFam === 'ipv6' || vs.rFam === 'kernel6' ? 'ipv6' : 'ipv4') {
       if (!gW(c)) return;
       const fS = so([['ipv4', 'IPv4 静态路由'], ['ipv6', 'IPv6 静态路由']], fam);
       const ifS = so(ifOps, fam === 'ipv6' && ifOps.some(([k]) => k === 'wan6') ? 'wan6' : ifOps.some(([k]) => k === 'lan') ? 'lan' : ifOps[0][0]);
@@ -296,17 +307,31 @@ export async function renderDhcp(c, rel, vs) {
     }
 
     function paintRt() {
-      patchChildren(rT, [pills([
+      const isKernel = vs.rFam === 'kernel4' || vs.rFam === 'kernel6';
+      const isV6Mode = vs.rFam === 'ipv6' || vs.rFam === 'kernel6';
+      const srcSel = so([['static', `静态路由 (${s4.length + s6.length})`], ['kernel', `活跃路由表 (${k4.length + k6.length})`]], isKernel ? 'kernel' : 'static', { 'aria-label': '路由来源' });
+      const famSel = so([['4', 'IPv4'], ['6', 'IPv6']], isV6Mode ? '6' : '4', { 'aria-label': '路由协议族' });
+      const syncMobile = () => {
+        vs.rFam = srcSel.value === 'kernel' ? (famSel.value === '6' ? 'kernel6' : 'kernel4') : (famSel.value === '6' ? 'ipv6' : 'ipv4');
+        paintRt();
+      };
+      on(srcSel, 'change', syncMobile);
+      on(famSel, 'change', syncMobile);
+
+      const deskPills = el('div', 'svc-route-desktop-pills', pills([
         [`静态 IPv4 (${s4.length})`, 'ipv4', vs.rFam === 'ipv4'],
         [`静态 IPv6 (${s6.length})`, 'ipv6', vs.rFam === 'ipv6'],
-        [`活跃 IPv4 路由表 (${k4.length})`, 'kernel4', vs.rFam === 'kernel4'],
-        [`活跃 IPv6 路由表 (${k6.length})`, 'kernel6', vs.rFam === 'kernel6'],
-      ], (id) => { vs.rFam = id; paintRt(); })]);
+        [`活跃 IPv4 (${k4.length})`, 'kernel4', vs.rFam === 'kernel4'],
+        [`活跃 IPv6 (${k6.length})`, 'kernel6', vs.rFam === 'kernel6'],
+      ], (id) => { vs.rFam = id; paintRt(); }));
+      const mobSels = el('div', 'svc-route-mobile-filters', srcSel, famSel);
+      patchChildren(rT, [deskPills, mobSels]);
+
       const routeList = (...args) => findRecords(tbl(...args), '搜索目标网段、下一跳或接口', vs, 'routeQ');
       if (vs.rFam === 'kernel4') {
         patchChildren(rTb, [routeList([
           ['target', 'IPv4 目标网段', 1, (r) => { const t = r.target || r.destination || '0.0.0.0'; return t === '0.0.0.0' ? '默认出站路由 (0.0.0.0)' : t; }],
-          ['gateway', '下一跳网关', 1, (r) => r.gateway && r.gateway !== '0.0.0.0' ? r.gateway : '本地直连'],
+          ['gateway', '下一跳网关', 1, (r) => (r.gateway && r.gateway !== '0.0.0.0' ? r.gateway : '本地直连')],
           ['netmask', '子网掩码', 1, (r) => r.netmask || r.mask || '--'],
           ['interface', '出站接口', 1],
           ['metric', '跃点', 2, (r) => mn(String(r.metric ?? 0))],
@@ -344,7 +369,7 @@ export async function renderDhcp(c, rel, vs) {
         { id: 'leases', label: '地址租约与绑定' },
         { id: 'lan', label: '局域网网关与地址池' },
         { id: 'routes', label: '静态路由' },
-      ], vs.dhcpTab, (id) => { vs.dhcpTab = id; paintTop(); })
+      ], vs.dhcpTab, (id) => { vs.dhcpTab = id; syncSvcTabUrl(id, c); paintTop(); })
     )]);
     patchChildren(bodyHost, [vs.dhcpTab === 'lan' ? buildLanPoolPane() : vs.dhcpTab === 'routes' ? buildRoutesPane() : buildLeasesPane()]);
   }

@@ -85,7 +85,8 @@ use crate::sse::{
     SseCloseReason, SseRecv, TopicMask, DEFAULT_CLIENT_QUEUE_CAP, DEFAULT_MAX_SSE_CLIENTS,
     DEFAULT_SSE_RETRY_MS, SSE_HEARTBEAT_WIRE, TOPIC_ACCESS, TOPIC_APPS, TOPIC_APP_STORE,
     TOPIC_CLIENTS, TOPIC_CLIENTS_POLICY, TOPIC_CONNECTIONS, TOPIC_DDNS, TOPIC_DEFAULT_LEGACY,
-    TOPIC_DHCP, TOPIC_DMESG, TOPIC_DNS, TOPIC_FIREWALL, TOPIC_FTTR, TOPIC_HISTORY, TOPIC_HWDIAG,
+    TOPIC_DHCP, TOPIC_DMESG, TOPIC_DNS, TOPIC_FIREWALL, TOPIC_FTTR, TOPIC_GATE, TOPIC_HISTORY,
+    TOPIC_HWDIAG,
     TOPIC_INTERFACES, TOPIC_IPTV, TOPIC_LAN, TOPIC_LOGS, TOPIC_MESH, TOPIC_MULTIWAN, TOPIC_NAT,
     TOPIC_OVERVIEW, TOPIC_PON, TOPIC_PORTAL, TOPIC_PPPOE, TOPIC_PROCESSES, TOPIC_PROXY, TOPIC_QOS,
     TOPIC_RADIOS, TOPIC_ROAMING, TOPIC_STORAGE, TOPIC_SYS_BACKUP, TOPIC_SYS_GENERAL,
@@ -1068,6 +1069,7 @@ const SSE_TOPIC_SPECS: &[SseTopicSpec] = &[
     SseTopicSpec { bit: TOPIC_SYS_BACKUP, event: "sys_backup.delta", interval_ms: 6_000 },
     SseTopicSpec { bit: TOPIC_HWDIAG, event: "hwdiag.delta", interval_ms: 3_000 },
     SseTopicSpec { bit: TOPIC_CLIENTS_POLICY, event: "clients_policy.delta", interval_ms: 5_000 },
+    SseTopicSpec { bit: TOPIC_GATE, event: "gate.delta", interval_ms: 2_000 },
 ];
 
 fn sample_topic_payload(
@@ -1175,6 +1177,7 @@ fn sample_topic_payload(
             board,
         )),
         TOPIC_CLIENTS_POLICY => response_ok_json(crate::ikuai_ctrl::handle_ikuai_get(sysroot, board)),
+        TOPIC_GATE => response_ok_json(crate::ferro_gate::handle_gate_topology_get(sysroot, board)),
         _ => None,
     }
 }
@@ -1187,8 +1190,8 @@ fn run_on_demand_sse_publisher(shared: Arc<SharedState>) {
     let board_caps = BoardCapabilities::detect(shared.cfg.sysroot.as_deref());
     let mut topic_gen: u64 = 0;
     let mut prev_mask: TopicMask = 0;
-    let mut last_ms = [0u64; 38];
-    let mut last_hash = [0u64; 38];
+    let mut last_ms = [0u64; SSE_TOPIC_SPECS.len()];
+    let mut last_hash = [0u64; SSE_TOPIC_SPECS.len()];
     let mut last_alerts_ms: u64 = 0;
     let mut last_alerts_hash: Option<u64> = None;
     let mut next_wait = Duration::from_millis(1000);
@@ -3255,6 +3258,46 @@ fn dispatch_rest(
         }
         ("POST", "/api/services/socat") => {
             crate::socat::handle_services_socat_post(req, sysroot, &board, req_id)
+        }
+        // --- FerroGate v6.5 Gateway Suite (default-OFF zero-bloat) ---
+        ("GET", "/api/gate/overview") => {
+            crate::ferro_gate::handle_gate_overview_get(sysroot, &board)
+        }
+        ("GET", "/api/gate/topology") => {
+            crate::ferro_gate::handle_gate_topology_get(sysroot, &board)
+        }
+        ("GET", "/api/gate/proxy") => {
+            crate::ferro_gate::handle_gate_proxy_get(sysroot, &board)
+        }
+        ("POST", "/api/gate/proxy") => {
+            crate::ferro_gate::handle_gate_proxy_post(req, sysroot, &board, req_id)
+        }
+        ("GET", "/api/gate/acme") => {
+            crate::ferro_gate::handle_gate_acme_get(sysroot, &board)
+        }
+        ("POST", "/api/gate/acme") => {
+            crate::ferro_gate::handle_gate_acme_post(req, sysroot, &board, req_id)
+        }
+        ("POST", "/api/gate/acme/issue") => {
+            crate::ferro_gate::handle_gate_acme_issue_post(req, sysroot, &board, req_id)
+        }
+        ("GET", "/api/gate/stun") => {
+            crate::ferro_gate::handle_gate_stun_get(sysroot, &board)
+        }
+        ("POST", "/api/gate/stun") => {
+            crate::ferro_gate::handle_gate_stun_post(req, sysroot, &board, req_id)
+        }
+        ("POST", "/api/gate/stun/probe") => {
+            crate::ferro_gate::handle_gate_stun_probe_post(req, sysroot, &board, req_id)
+        }
+        ("GET", "/api/gate/sec") => {
+            crate::ferro_gate::handle_gate_sec_get(sysroot, &board)
+        }
+        ("POST", "/api/gate/sec") => {
+            crate::ferro_gate::handle_gate_sec_post(req, sysroot, &board, req_id)
+        }
+        ("POST", "/api/gate/sec/ban") => {
+            crate::ferro_gate::handle_gate_sec_ban_post(req, sysroot, &board, req_id)
         }
         ("GET", "/api/services/filetransfer") => {
             crate::storage_ksmbd::handle_services_filetransfer_get(req, sysroot, &board, req_id)

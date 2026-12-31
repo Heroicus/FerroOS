@@ -1,0 +1,218 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
+/* FerroOS 6.5.0 — Domain: FerroGate Gateway, Interactive SVG Topology & Kernel IPS/Knock */
+
+@keyframes fgFlow { to { stroke-dashoffset: -24; } }
+
+/* ── Interactive Topology Workspace (#overview/topology) ────────────── */
+.fg-topo-page-head { gap: 10px 14px; }
+.fg-topo-shell { display: grid; grid-template-columns: minmax(0, 1fr) 300px; gap: 12px; align-items: start; min-width: 0; }
+.fg-topo-main { display: flex; flex-direction: column; min-width: 0; overflow: hidden; }
+.fg-topo-toolbar {
+  display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;
+  padding: 10px 14px; border-bottom: 1px solid var(--el-1-hairline); background: var(--el-1-card);
+}
+.fg-topo-search-box { position: relative; flex: 1 1 220px; max-width: 380px; min-width: 0; }
+.fg-topo-search-ic { position: absolute; left: 10px; top: 50%; transform: translateY(-50%); color: var(--ink-3); pointer-events: none; }
+.fg-topo-search-input { padding-left: 32px; font-size: var(--t-caption); }
+.fg-topo-viewport {
+  position: relative; width: 100%; min-height: 520px; overflow: hidden; cursor: grab; user-select: none;
+  background-color: var(--el-1-well);
+  background-image: radial-gradient(circle, var(--topo-grid-dot) 1px, transparent 1px);
+  background-size: 20px 20px;
+}
+.fg-topo-viewport.is-dragging { cursor: grabbing; }
+.fg-topo-svg { width: 100%; height: 520px; display: block; }
+.fg-topo-empty { position: absolute; inset: 0; display: grid; place-items: center; padding: 20px; }
+.fg-topo-empty-box {
+  max-width: 420px; padding: 20px 22px; border-radius: var(--r-lg); background: var(--el-1-card);
+  border: 1px solid var(--el-1-border); box-shadow: var(--el-1-shadow);
+  display: flex; flex-direction: column; align-items: center; text-align: center; gap: 10px;
+}
+
+/* SVG Edges, Nodes & Floating Zoom Controls */
+.fg-edge { stroke-width: 2; transition: opacity 0.16s ease, stroke-width 0.16s ease; }
+.fg-edge-idle { stroke: var(--el-1-border-strong); opacity: 0.72; }
+.fg-edge-flow { stroke: var(--accent); stroke-dasharray: 7 5; animation: fgFlow 1.4s linear infinite; }
+.fg-edge-warn { stroke: var(--warn); stroke-dasharray: 6 4; animation: fgFlow 2s linear infinite; }
+.fg-edge-danger { stroke: var(--danger); stroke-width: 2.2; }
+.fg-edge.is-hl { stroke-width: 2.8; opacity: 1; }
+.fg-edge.is-dim, .fg-edge-pill.is-dim { opacity: 0.16; }
+.fg-edge-pill-bg { fill: var(--el-1-card); stroke: var(--el-1-border); stroke-width: 1; }
+.fg-edge-pill-txt { fill: var(--ink-2); font-size: 12px; font-family: var(--font-mono); font-weight: 600; }
+.fg-node { cursor: pointer; transition: opacity 0.16s ease; }
+.fg-node.is-dim { opacity: 0.24; }
+.fg-node-bg { fill: var(--el-1-card); stroke: var(--el-1-border); stroke-width: 1.25; transition: stroke 0.14s ease, stroke-width 0.14s ease; }
+.fg-node:hover .fg-node-bg { stroke: var(--el-1-border-strong); stroke-width: 1.6; }
+.fg-node.is-selected .fg-node-bg, .fg-node.is-match .fg-node-bg { stroke: var(--accent); stroke-width: 2.1; }
+.fg-node.is-danger .fg-node-bg { stroke: var(--danger); }
+.fg-node.is-warn .fg-node-bg { stroke: var(--warn); }
+.fg-node-title { fill: var(--ink-1); font-size: 13px; font-weight: 650; }
+.fg-node-sub { fill: var(--ink-2); font-size: 12px; }
+.fg-node-meta { fill: var(--ink-3); font-size: 12px; }
+.fg-node-badge-bg { fill: var(--el-1-well); stroke: var(--el-1-border); stroke-width: 0.8; }
+.fg-node-badge.is-ok .fg-node-badge-bg { fill: var(--ok-soft); stroke: var(--ok-line); }
+.fg-node-badge.is-info .fg-node-badge-bg { fill: var(--accent-soft); stroke: var(--accent-line); }
+.fg-node-badge.is-warn .fg-node-badge-bg { fill: var(--warn-soft); stroke: var(--warn-line); }
+.fg-node-badge.is-danger .fg-node-badge-bg { fill: var(--danger-soft); stroke: var(--danger-line); }
+.fg-node-badge-txt { fill: var(--ink-2); font-size: 12px; font-weight: 600; }
+.fg-node-badge.is-ok .fg-node-badge-txt { fill: var(--ok-text); }
+.fg-node-badge.is-info .fg-node-badge-txt { fill: var(--accent); }
+.fg-node-badge.is-warn .fg-node-badge-txt { fill: var(--warn-text); }
+.fg-node-badge.is-danger .fg-node-badge-txt { fill: var(--danger-text); }
+.fg-node-toggle { cursor: pointer; }
+.fg-node-toggle-bg { fill: var(--el-1-card); stroke: var(--el-1-border-strong); stroke-width: 1; }
+.fg-node-toggle-txt { fill: var(--ink-2); font-size: 12px; font-weight: 700; }
+.fg-topo-controls {
+  position: absolute; right: 12px; bottom: 12px; z-index: 4; display: inline-flex; align-items: center; gap: 4px;
+  max-width: calc(100% - 24px); padding: 4px 6px; border-radius: var(--r-pill); overflow: hidden;
+  background: var(--el-2-glass); border: 1px solid var(--el-1-border); box-shadow: var(--el-2-shadow);
+  backdrop-filter: var(--el-2-blur); -webkit-backdrop-filter: var(--el-2-blur);
+}
+.fg-ctrl-btn {
+  min-width: 30px; height: 30px; padding: 0 8px; border: 0; border-radius: var(--r-pill);
+  background: transparent; color: var(--ink-1); font-size: 13px; font-weight: 650;
+  display: inline-flex; align-items: center; justify-content: center; flex: none;
+}
+.fg-ctrl-btn:hover { background: var(--el-1-row-hover); }
+.fg-ctrl-fit { font-size: 12px; font-weight: 600; white-space: nowrap; }
+.fg-zoom-pct { min-width: 44px; text-align: center; font-size: 12px; font-weight: 650; color: var(--ink-2); flex: none; }
+.fg-ctrl-hint { min-width: 0; flex: 0 1 auto; padding: 0 8px 0 6px; border-left: 1px solid var(--el-1-hairline); font-size: 12px; color: var(--ink-3); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+@media (max-width: 1280px) { .fg-ctrl-hint { display: none; } }
+
+/* Topology Right Inspector */
+.fg-topo-inspector {
+  min-width: 0; display: flex; flex-direction: column; gap: 10px; padding: 13px 14px;
+  border-radius: var(--r-lg); background: var(--el-1-card); border: 1px solid var(--el-1-border); box-shadow: var(--el-1-shadow);
+}
+.fg-insp-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-width: 0; }
+.fg-insp-title { font-size: var(--t-sub); font-weight: var(--fw-semi); color: var(--ink-1); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.fg-insp-kv {
+  display: grid; grid-template-columns: 82px minmax(0, 1fr); gap: 4px 8px; padding: 8px 10px;
+  border-radius: var(--r-sm); background: var(--el-1-well); border: 1px solid var(--el-1-border); font-size: 12px;
+}
+.fg-insp-kv dt { color: var(--ink-3); }
+.fg-insp-kv dd { color: var(--ink-1); overflow-wrap: anywhere; }
+.fg-insp-kpis { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 7px; }
+.fg-insp-kpi { min-width: 0; padding: 8px 10px; border-radius: var(--r-sm); background: var(--el-1-well); border: 1px solid var(--el-1-border); }
+.fg-insp-kpi.is-ok { border-left: 2.5px solid var(--ok); }
+.fg-insp-kpi.is-info { border-left: 2.5px solid var(--accent); }
+.fg-insp-kpi.is-warn { border-left: 2.5px solid var(--warn); }
+.fg-insp-kpi-lbl { font-size: 12px; color: var(--ink-3); }
+.fg-insp-kpi-val { font-size: 14px; font-weight: 700; color: var(--ink-1); margin-top: 2px; overflow-wrap: anywhere; }
+.fg-spark-card { padding: 9px 10px; border-radius: var(--r-sm); background: var(--el-1-well); border: 1px solid var(--el-1-border); display: flex; flex-direction: column; gap: 5px; }
+.fg-spark-head, .fg-spark-foot { display: flex; align-items: center; justify-content: space-between; gap: 6px; font-size: 12px; }
+.fg-spark-title { font-weight: 600; color: var(--ink-2); }
+.fg-spark-val { color: var(--ink-1); font-weight: 650; }
+.fg-spark-foot { color: var(--ink-3); }
+.fg-spark-svg { width: 100%; height: 64px; display: block; }
+.fg-visitor-box { display: flex; flex-direction: column; gap: 7px; min-width: 0; }
+.fg-visitor-list { display: flex; flex-direction: column; gap: 6px; max-height: 240px; overflow-y: auto; overscroll-behavior: contain; }
+.fg-visitor-row {
+  display: flex; align-items: center; justify-content: space-between; gap: 6px; padding: 7px 9px;
+  border-radius: var(--r-sm); background: var(--el-1-row); border: 1px solid var(--el-1-border); min-width: 0;
+}
+.fg-visitor-main { min-width: 0; flex: 1; display: flex; flex-direction: column; gap: 2px; }
+.fg-visitor-top { display: flex; align-items: center; gap: 6px; min-width: 0; flex-wrap: wrap; }
+.fg-visitor-ip { font-size: 12px; font-weight: 650; color: var(--ink-1); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.fg-visitor-sub { font-size: 12px; color: var(--ink-3); overflow-wrap: anywhere; }
+.fg-visitor-ops { display: inline-flex; align-items: center; gap: 4px; flex: none; }
+.fg-visitor-empty { padding: 14px 10px; font-size: 12px; }
+
+/* ── FerroGate Services Workbench (#services/gate) ──────────────────── */
+.fg-gate-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
+.fg-kpi-strip { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px; align-items: stretch; }
+.fg-engine-bar {
+  display: flex; flex-direction: column; gap: 10px; padding: 13px 15px;
+  border-radius: var(--r-lg); background: var(--el-1-card); border: 1px solid var(--el-1-border); box-shadow: var(--el-1-shadow);
+}
+.fg-engine-bar.is-dirty { border-color: var(--accent-line); }
+.fg-engine-controls {
+  display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)) minmax(150px, 210px) auto;
+  gap: 10px; align-items: end;
+}
+.fg-workbench {
+  display: grid; grid-template-columns: minmax(270px, 4fr) minmax(0, 8fr);
+  gap: 12px; align-items: start; min-width: 0;
+}
+.fg-lis-list { display: flex; flex-direction: column; gap: 8px; min-width: 0; }
+.fg-lis-mobile-bar { display: none; }
+.fg-lis-item {
+  display: flex; flex-direction: column; gap: 8px; padding: 11px 12px;
+  border-radius: var(--r-md); background: var(--el-1-row); border: 1px solid var(--el-1-border);
+  cursor: pointer; min-width: 0; transition: border-color 0.14s ease, background-color 0.14s ease;
+}
+.fg-lis-item:hover { background: var(--el-1-row-hover); border-color: var(--el-1-border-strong); }
+.fg-lis-item.is-selected { border-color: var(--accent); background: var(--accent-soft); box-shadow: inset 3px 0 0 var(--accent); }
+.fg-lis-all {
+  width: 100%; padding: 9px 12px; border-radius: var(--r-md); border: 1px solid var(--el-1-border);
+  background: var(--el-1-row); color: var(--ink-1); font-size: var(--t-caption); font-weight: var(--fw-semi);
+  display: flex; align-items: center; justify-content: space-between; gap: 8px;
+}
+.fg-lis-all.is-selected { border-color: var(--accent); background: var(--accent-soft); color: var(--accent); }
+
+/* Cards, Domain Chips, ACME 2x2 Ops & STUN 2-Line Bridge */
+.fg-card-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; align-items: stretch; }
+.fg-item-card {
+  display: flex; flex-direction: column; gap: 9px; padding: 13px 14px;
+  border-radius: var(--r-md); background: var(--el-1-row); border: 1px solid var(--el-1-border); min-width: 0;
+}
+.fg-meta-chips { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; min-width: 0; }
+.fg-code-pill {
+  display: inline-flex; align-items: center; max-width: 100%; min-height: 26px; padding: 2px 8px;
+  border-radius: var(--r-xs); border: 1px solid var(--el-1-border); background: var(--el-1-card);
+  color: var(--ink-1); font-size: 12px; font-weight: 600; overflow-wrap: anywhere;
+}
+button.fg-code-pill:hover { border-color: var(--accent); color: var(--accent); background: var(--accent-soft); }
+.fg-more-pill {
+  appearance: none; min-height: 26px; padding: 2px 8px; border-radius: var(--r-xs);
+  border: 1px dashed var(--el-1-border-strong); background: var(--el-1-well); color: var(--ink-2);
+  font-size: 12px; font-weight: var(--fw-semi);
+}
+.fg-more-pill:hover { border-color: var(--accent); color: var(--accent); background: var(--accent-soft); }
+.fg-stun-bridge {
+  display: flex; flex-direction: column; gap: 6px; width: 100%; padding: 10px 12px;
+  border-radius: var(--r-md); border: 1px solid var(--el-1-border); background: var(--el-1-well);
+  color: var(--ink-1); text-align: left; transition: border-color 0.14s ease, background-color 0.14s ease;
+}
+.fg-stun-bridge:hover { border-color: var(--accent); background: var(--accent-soft); }
+.fg-stun-bridge-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+.fg-stun-bridge-pub { display: inline-flex; align-items: center; gap: 7px; font-size: 14px; font-weight: 700; overflow-wrap: anywhere; }
+.fg-stun-bridge-loc { display: inline-flex; align-items: center; gap: 6px; font-size: var(--t-micro); color: var(--ink-3); overflow-wrap: anywhere; }
+.fg-stun-arrow { color: var(--accent); font-weight: 700; }
+.fg-card-foot {
+  margin-top: auto; padding-top: 9px; border-top: 1px solid var(--el-1-hairline);
+  display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap;
+}
+.fg-acme-ops { display: inline-flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.fg-ban-bar { display: grid; grid-template-columns: minmax(0, 1fr) 136px auto; gap: 8px; align-items: center; }
+.ov-topo-full-btn { min-height: 28px; height: 28px; padding: 0 10px; font-size: 12px; }
+
+/* ── Responsive Breakpoints (375px–1440px Zero Horizontal Overflow) ─── */
+@media (max-width: 1120px) {
+  .fg-engine-controls { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+@media (max-width: 960px) {
+  .fg-kpi-strip { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .fg-workbench { grid-template-columns: minmax(0, 1fr); }
+  .fg-lis-mobile-bar { display: flex; flex-direction: column; gap: 8px; }
+  .fg-topo-shell { grid-template-columns: minmax(0, 1fr); }
+  .fg-insp-kpis { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+}
+@media (max-width: 820px) {
+  .fg-topo-viewport, .fg-topo-svg { min-height: 380px; height: 380px; }
+  .fg-card-grid { grid-template-columns: minmax(0, 1fr); }
+}
+@media (max-width: 640px) {
+  .fg-engine-controls { grid-template-columns: minmax(0, 1fr); }
+  .fg-insp-kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .fg-ban-bar { grid-template-columns: minmax(0, 1fr); }
+  .fg-acme-ops { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); width: 100%; }
+  .fg-acme-ops > .btn { width: 100%; min-height: 40px; }
+}
+@media (max-width: 480px) {
+  .fg-topo-viewport, .fg-topo-svg { min-height: 340px; height: 340px; }
+  .fg-topo-toolbar { padding: 8px 10px; }
+}
+@media (max-width: 319px) {
+  .fg-kpi-strip { grid-template-columns: minmax(0, 1fr); }
+}

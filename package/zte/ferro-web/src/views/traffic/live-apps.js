@@ -1,142 +1,27 @@
 // SPDX-License-Identifier: GPL-2.0-only
-// FerroOS Traffic Domain — Live App Distribution, Priority Queue Overrides & App Drawer
+// FerroOS 6.5.0 Traffic Domain — Live App Distribution, Priority Queue Overrides & App Drawer
 
 import {
   h, patchChildren, createAutoRefresh, preserveUiState, fmtBytes, fmtBitRate,
   renderAlert, renderBadge, renderButton, renderCard, renderDataTable,
-  renderField, renderModalActions, renderSelect, renderStatTile,
+  renderField, renderMetricStrip, renderModalActions, renderSelect, renderStatTile,
 } from '../../lib/ui-kit.js';
-import { renderOverviewAppIcon } from '../overview/brands.js';
+import { renderOverviewAppIcon } from '../../lib/brand-icons.js';
+import {
+  FEATURED_BRAND_APPS, LIMIT_PRESETS, SEG_COLORS, clean, fmtCount,
+  aggregateLiveApps, parseReason, resolveOvQueue, fmtReason, matchesLiveAppQuery,
+} from './live-apps-model.js';
 
-const CAT_NAMES = [
-  '其他流量', '游戏对战', '实时通话', '直播互动', '影音流媒', '社交通讯',
-  '网页资讯', '办公协作', '云盘同步', '高速下载', '加密隧道', 'P2P 传输', '系统控制',
-];
-
-const FEATURED_BRAND_APPS = [
-  { shortName: '微信', category: '社交通讯', catId: 5, queue: 2, appId: 0, hint: '语音通话与消息优先' },
-  { shortName: '抖音', category: '影音流媒', catId: 4, queue: 5, appId: 0, hint: '短视频突发带宽整形' },
-  { shortName: '小红书', category: '社交通讯', catId: 5, queue: 2, appId: 0, hint: '图文与高清视频流' },
-  { shortName: '哔哩哔哩', category: '影音流媒', catId: 4, queue: 5, appId: 0, hint: '4K 弹幕视频平滑缓冲' },
-  { shortName: '拼多多', category: '网页资讯', catId: 6, queue: 4, appId: 0, hint: '电商浏览与后台限制' },
-  { shortName: '淘宝', category: '网页资讯', catId: 6, queue: 4, appId: 0, hint: '商品图片与直播流' },
-  { shortName: 'Apple TV+', category: '影音流媒', catId: 4, queue: 3, appId: 0, hint: '高码率杜比视界媒体流' },
-  { shortName: 'Steam', category: '游戏对战', catId: 1, queue: 1, appId: 0, hint: '联机对战与下载分级' },
-];
-
-const LIMIT_PRESETS = [0, 10, 50, 100, 200];
-const SEG_COLORS = ['var(--blue)', 'var(--chart-up)', '#0284c7', '#f59e0b', '#64748b'];
-const ACT_BTN_STYLE = { minHeight: '30px', padding: '0 12px' };
-
-const clean = (v) => String(v ?? '').replace(/[\t\r\n]+/g, ' ').trim();
 const cardHead = (title, badge, right) => h('div', { class: 'spread' },
   h('div', { class: 'row', style: { gap: '8px' } }, h('h3', null, title), badge),
-  right
-);
+  right);
+
 const showErr = (el, title, err, retry) => {
   patchChildren(el, [
     renderAlert('danger', title, String(err?.message || err)),
     h('div', { class: 'row' }, renderButton('重试', 'btn-sm btn-primary', retry)),
   ]);
 };
-
-function fmtCount(val) {
-  const n = Math.max(0, Math.round(Number(val || 0)));
-  if (n >= 1e8) return `${(n / 1e8).toFixed(2)} 亿`;
-  if (n >= 1e4) return `${(n / 1e4).toFixed(1)} 万`;
-  return n.toLocaleString('en-US');
-}
-
-function parseAppLabel(rawName, catId, explicitName) {
-  const txt = clean(rawName), exp = clean(explicitName);
-  const fb = CAT_NAMES[Number(catId || 0)] || '其他流量';
-  if (!txt) return { category: fb, shortName: exp || fb };
-  const sep = txt.includes(' · ') ? ' · ' : (txt.includes('·') ? '·' : '');
-  if (sep) {
-    const i = txt.indexOf(sep);
-    return { category: txt.slice(0, i).trim() || fb, shortName: exp || txt.slice(i + sep.length).trim() || txt };
-  }
-  return { category: fb, shortName: exp || txt };
-}
-
-function aggregateLiveApps(sqmLive, fallbackApps = []) {
-  const active = Array.isArray(sqmLive?.active_apps) ? sqmLive.active_apps : [];
-  const hitsArr = Array.isArray(sqmLive?.app_hits) ? sqmLive.app_hits : [];
-  const map = new Map();
-
-  const ingest = (it, rich) => {
-    const cid = Number(it?.cat_id || 0);
-    const { category, shortName } = parseAppLabel(it?.name, cid, it?.app_name);
-    if (!shortName) return;
-    const appId = Number(it?.app_id || 0) || 0;
-    const key = appId > 0 ? `id:${appId}` : `n:${shortName.toLowerCase()}`;
-    const q = Math.max(0, Math.min(7, Number(it?.queue ?? 4)));
-    const hits = Math.max(0, Number(it?.hits || 0));
-    const bytes = Math.max(0, Number(it?.bytes || 0));
-    const liveBps = Math.max(0, Number(it?.live_bps || 0));
-    const devs = Array.isArray(it?.devices)
-      ? it.devices.filter((d) => d && clean(d.name || d.hostname || d.ip || d.mac)).map((d) => ({
-        name: clean(d.name || d.hostname || d.ip || d.mac),
-        ip: clean(d.ip),
-        mac: clean(d.mac).toUpperCase(),
-        bytes: Math.max(0, Number(d.bytes || 0)),
-        hits: Math.max(0, Number(d.hits || 0)),
-        liveBps: Math.max(0, Number(d.live_bps || 0)),
-      }))
-      : [];
-
-    if (!map.has(key)) {
-      map.set(key, {
-        key, shortName, fullName: clean(it?.name) || shortName, category, catId: cid, appId,
-        hits: 0, bytes: 0, liveBps: 0, queue: q, qScore: new Array(8).fill(0),
-        devices: [], deviceCount: 0, primaryDevice: '',
-      });
-    }
-    const e = map.get(key);
-    e.hits += hits;
-    e.bytes += bytes;
-    e.liveBps += liveBps;
-    e.qScore[q] += Math.max(1, bytes || hits);
-    if (!e.catId && cid) e.catId = cid;
-    if (!e.appId && appId) e.appId = appId;
-    if (rich && devs.length > e.devices.length) {
-      e.devices = devs;
-      e.deviceCount = it?.device_count != null ? Math.max(0, Number(it.device_count)) : devs.length;
-      e.primaryDevice = clean(it?.primary_device || devs[0]?.name);
-    }
-  };
-
-  for (const it of active) ingest(it, true);
-  if (!map.size) for (const it of hitsArr) ingest(it, false);
-  if (!map.size && Array.isArray(fallbackApps)) {
-    for (const a of fallbackApps) {
-      const m = String(a?.queue || 'Q4').match(/[0-7]/);
-      ingest({ app_id: Number(a?.app_id || 0) || 0, name: a?.name || a?.app_id, category: a?.category, queue: m ? Number(m[0]) : 4, hits: a?.flows || a?.hits, bytes: a?.bytes }, false);
-    }
-  }
-  for (const e of map.values()) {
-    let bestQ = e.queue, best = -1;
-    for (let i = 0; i < 8; i++) if (e.qScore[i] > best) { best = e.qScore[i]; bestQ = i; }
-    e.queue = bestQ;
-  }
-  return Array.from(map.values()).sort((a, b) => (b.bytes - a.bytes) || (b.liveBps - a.liveBps) || (b.hits - a.hits) || a.shortName.localeCompare(b.shortName, 'zh-CN'));
-}
-
-function parseReason(reason) {
-  const t = clean(reason);
-  const m = t.match(/queue:(Q[0-7])(?:\s*\|\s*(.*))?$/i) || t.match(/队列:(Q[0-7])(?:\s*·\s*(.*))?$/);
-  if (m) return { queue: m[1].toUpperCase(), note: (m[2] || '').trim() };
-  return { queue: '', note: (t === 'operator_false_positive_override' || t === 'uci_app_limit') ? '' : t };
-}
-function resolveOvQueue(ov) {
-  const q = clean(ov?.queue).toUpperCase();
-  return /^Q[0-7]$/.test(q) ? q : parseReason(ov?.reason).queue;
-}
-function fmtReason(action, q, note) {
-  const n = clean(note);
-  if (action === 'rate_limit' && q) return n ? `队列:${q} · ${n}` : `队列:${q}`;
-  return n || (action === 'block' ? '手动阻断应用流量' : '手动纠偏放行');
-}
 
 function openOverrideModal(ctx, { app, existing, apps, queueMeta, onDone, readOnly }) {
   const act0 = existing?.action && ['rate_limit', 'block', 'ignore'].includes(existing.action) ? existing.action : 'rate_limit';
@@ -169,13 +54,11 @@ function openOverrideModal(ctx, { app, existing, apps, queueMeta, onDone, readOn
   const dnIn = h('input', { class: 'input mono', type: 'number', min: 0, max: 2500, step: 'any', value: existing?.download_bit_s ? String(Math.round((Number(existing.download_bit_s) / 1e6) * 10) / 10) : '0', disabled: readOnly });
   const noteIn = h('input', { class: 'input', placeholder: '可选备注', value: existing ? parseReason(existing.reason).note : '', disabled: readOnly });
 
-  const rateBox = h('div', { class: 'stack', style: { gap: '12px' } },
+  const rateBox = h('div', { class: 'stack stack-sm' },
     renderField('目标队列 (Q0~Q7)', qSel),
     renderField('快捷限速预设', h('div', { class: 'row', style: { gap: '6px' } }, ...LIMIT_PRESETS.map((m) =>
-      renderButton(m ? `${m}M` : '不限速', 'btn-sm', () => { upIn.value = dnIn.value = String(m); }, { disabled: readOnly })
-    ))),
-    h('div', { class: 'kv-pair-2' }, renderField('下行限速 (Mbps，0 不限)', dnIn), renderField('上行限速 (Mbps，0 不限)', upIn))
-  );
+      renderButton(m ? `${m}M` : '不限速', 'btn-sm', () => { upIn.value = dnIn.value = String(m); }, { disabled: readOnly })))),
+    h('div', { class: 'kv-pair-2' }, renderField('下行限速 (Mbps，0 不限)', dnIn), renderField('上行限速 (Mbps，0 不限)', upIn)));
   const syncVis = () => { rateBox.style.display = actSel.value === 'rate_limit' ? 'flex' : 'none'; };
   actSel.addEventListener('change', syncVis);
   syncVis();
@@ -224,17 +107,16 @@ function openOverrideModal(ctx, { app, existing, apps, queueMeta, onDone, readOn
 
   ctx.store.openModal(
     '应用队列与限速规则',
-    h('div', { class: 'stack', style: { gap: '12px' } },
+    h('div', { class: 'stack stack-sm' },
       app
         ? h('div', { class: 'switch-row' },
           h('div', { class: 'row' }, renderOverviewAppIcon(app.shortName, app.catId, 32),
             h('div', null, h('strong', { class: 't-sub' }, app.shortName), h('div', { class: 'hint' }, `${app.category}${app.appId > 0 ? ` · #${app.appId}` : ''}`))),
           renderBadge('info', `Q${app.queue}`))
-        : h('div', { class: 'stack', style: { gap: '10px' } }, pickSel ? renderField('已识别应用', pickSel) : null, renderField('应用名称或数字标识', nameIn)),
+        : h('div', { class: 'stack stack-sm' }, pickSel ? renderField('已识别应用', pickSel) : null, renderField('应用名称或数字标识', nameIn)),
       renderField('管控动作', actSel),
       rateBox,
-      renderField('备注（可选）', noteIn)
-    ),
+      renderField('备注（可选）', noteIn)),
     h('div', { class: 'row' }, rmBtn, renderButton('取消', '', () => ctx.store.closeModal()), submitBtn)
   );
 }
@@ -247,39 +129,36 @@ function openAppDrawer(ctx, { app, existing, apps, queueMeta, onDone, onJumpL7, 
         h('div', { class: 'app-dev-row' },
           h('div', { class: 'adr-main' },
             h('div', null, h('div', { class: 'adr-name' }, d.name), h('div', { class: 'adr-sub mono' }, [d.ip, d.mac].filter(Boolean).join(' · ') || '--'))),
-          h('div', { class: 'adr-stat mono' }, d.liveBps > 0 ? fmtBitRate(d.liveBps) : (d.bytes > 0 ? fmtBytes(d.bytes) : `${fmtCount(d.hits)} 次`))
-        )
-      )))
+          h('div', { class: 'adr-stat mono' }, d.liveBps > 0 ? fmtBitRate(d.liveBps) : (d.bytes > 0 ? fmtBytes(d.bytes) : `${fmtCount(d.hits)} 次`))))))
     : h('div', { class: 'empty-box' }, '当前仅统计网关聚合命中，暂无分终端明细');
 
   ctx.store.openDrawer(app.shortName, h('div', { class: 'stack' },
     h('div', { class: 'switch-row' },
       h('div', { class: 'row' }, renderOverviewAppIcon(app.shortName, app.catId, 34),
         h('div', null, h('strong', { class: 't-sub' }, app.shortName), h('div', { class: 'hint' }, `${app.category}${app.appId > 0 ? ` · #${app.appId}` : ''}`))),
-      renderBadge('info', effQ)
-    ),
+      renderBadge('info', effQ)),
     h('div', { class: 'grid-2' },
       renderStatTile('识别流量', app.bytes > 0 ? fmtBytes(app.bytes) : `${fmtCount(app.hits)} 次`, app.liveBps > 0 ? `实时 ${fmtBitRate(app.liveBps)}` : `调度队列 ${effQ}`, 'info'),
-      renderStatTile('活跃终端', String(app.deviceCount || app.devices.length), app.primaryDevice || '网关全局统计', 'neutral')
-    ),
-    h('div', { class: 'stack wan-tight-stack' },
+      renderStatTile('活跃终端', String(app.deviceCount || app.devices.length), app.primaryDevice || '网关全局统计', 'neutral')),
+    h('div', { class: 'stack stack-sm' },
       h('div', { class: 'spread' }, h('strong', { class: 'sub-head' }, `关联终端 (${app.devices.length})`),
         renderButton('终端管理 →', 'btn-sm btn-ghost', () => { ctx.store.closeDrawer(); ctx.store.navigate('clients/list'); })),
-      devs
-    ),
-    h('div', { class: 'row wan-drawer-foot' },
+      devs),
+    h('div', { class: 'drawer-foot-actions row' },
       renderButton('配置终端分流 / 阻断', 'btn-sm', () => { ctx.store.closeDrawer(); onJumpL7(app); }, { disabled: readOnly }),
       renderButton(existing ? '编辑队列 / 限速' : '设置队列 / 限速', 'btn-sm btn-primary', () => {
         ctx.store.closeDrawer();
         openOverrideModal(ctx, { app, existing, apps, queueMeta, onDone, readOnly });
-      }, { disabled: readOnly })
-    )
+      }, { disabled: readOnly }))
   ), { subtitle: `${app.category} · 应用流控详情`, wide: true });
 }
 
 export async function renderLiveAppsPane(ctx, readOnly, onJumpL7, queueMeta) {
   const pane = h('div', { class: 'stack' });
-  let selCat = '全部', kw = '', order = 'auto', reqSeq = 0;
+  let selCat = '全部';
+  let kw = '';
+  let order = 'auto';
+  let reqSeq = 0;
   pane._cleanup = () => { ++reqSeq; };
   createAutoRefresh({
     root: pane,
@@ -298,12 +177,16 @@ export async function renderLiveAppsPane(ctx, readOnly, onJumpL7, queueMeta) {
   async function load() {
     const seq = ++reqSeq;
     let data;
-    try { data = await ctx.api.get('/api/traffic/apps'); } catch (err) { if (seq === reqSeq) showErr(pane, '加载应用识别失败', err, load); return; }
+    try { data = await ctx.api.get('/api/traffic/apps'); } catch (err) {
+      if (seq === reqSeq) showErr(pane, '加载应用识别失败', err, load);
+      return;
+    }
     if (seq !== reqSeq) return;
 
     const apps = aggregateLiveApps(data?.sqm_live, data?.apps);
     const overrides = Array.isArray(data?.overrides) ? data.overrides : [];
-    const ovMap = new Map(), nameById = new Map();
+    const ovMap = new Map();
+    const nameById = new Map();
     for (const a of apps) { if (a.appId > 0) nameById.set(String(a.appId), a.shortName); nameById.set(a.shortName.toLowerCase(), a.shortName); }
     for (const ov of overrides) { const k = clean(ov.app_id).toLowerCase(); if (k) ovMap.set(k, ov); }
     const findOv = (a) => (a.appId > 0 ? ovMap.get(String(a.appId)) : null) || ovMap.get(a.shortName.toLowerCase()) || ovMap.get(a.fullName?.toLowerCase?.() || '') || null;
@@ -315,15 +198,16 @@ export async function renderLiveAppsPane(ctx, readOnly, onJumpL7, queueMeta) {
     const catOpts = [['全部', `全部分类 (${apps.length})`], ...Array.from(cats.entries()).sort((a, b) => b[1] - a[1]).map(([c, n]) => [c, `${c} (${n})`])];
     if (!catOpts.some(([k]) => k === selCat)) selCat = '全部';
 
-    let liveWall = null, liveCount = null;
+    let liveWall = null;
+    let liveCount = null;
     const wall = h('div', { ref: (el) => { liveWall = el; } });
     const count = h('span', { class: 'mono hint', 'aria-live': 'polite', ref: (el) => { liveCount = el; } });
     const sort = renderSelect([['auto', '综合排序'], ['liveBps', '实时速率'], ['bytes', '累计流量'], ['hits', '命中次数'], ['deviceCount', '终端数量']], order, {
       'aria-label': '应用排行指标', onChange: (ev) => { order = ev.target.value; paintWall(); },
     });
+
     const paintWall = () => {
-      const q = kw.trim().toLowerCase();
-      const list = apps.filter((a) => (selCat === '全部' || a.category === selCat) && (!q || `${a.shortName} ${a.category} q${a.queue} ${a.appId || ''} ${a.primaryDevice}`.toLowerCase().includes(q)));
+      const list = apps.filter((a) => (selCat === '全部' || a.category === selCat) && matchesLiveAppQuery(a, kw));
       (liveCount || count).textContent = `${list.length} / ${apps.length} 项`;
       const key = order === 'auto' ? (totBytes > 0 ? 'bytes' : apps.some((a) => a.liveBps > 0) ? 'liveBps' : 'hits') : order;
       const metricOf = (app) => Number(app[key]) || 0;
@@ -334,11 +218,11 @@ export async function renderLiveAppsPane(ctx, readOnly, onJumpL7, queueMeta) {
       }
       const peakVal = Math.max(1, ...list.map(metricOf));
       patchChildren(liveWall || wall, [h('div', { class: 'app-rank-grid' }, ...list.map((a) => {
-        const ov = findOv(a), effQ = (ov && resolveOvQueue(ov)) || `Q${a.queue}`;
+        const ov = findOv(a);
+        const effQ = (ov && resolveOvQueue(ov)) || `Q${a.queue}`;
         const devLabel = a.primaryDevice ? (a.deviceCount > 1 ? `${a.primaryDevice} 等${a.deviceCount}台` : a.primaryDevice) : a.category;
         const curMetric = metricOf(a);
-        const rateTxt = key === 'bytes' ? fmtBytes(curMetric) : key === 'liveBps' ? fmtBitRate(curMetric)
-          : `${fmtCount(curMetric)} ${key === 'hits' ? '次' : '台'}`;
+        const rateTxt = key === 'bytes' ? fmtBytes(curMetric) : key === 'liveBps' ? fmtBitRate(curMetric) : `${fmtCount(curMetric)} ${key === 'hits' ? '次' : '台'}`;
         const pct = (curMetric / peakVal) * 100;
         return h('button', {
           type: 'button', 'data-key': a.key || a.shortName, class: `app-row app-rank-btn${ov ? ' is-overridden' : ''}`,
@@ -348,48 +232,49 @@ export async function renderLiveAppsPane(ctx, readOnly, onJumpL7, queueMeta) {
         h('div', { class: 'app-rank-main' },
           h('div', { class: 'app-rank-head' },
             h('strong', { class: 't-body app-rank-name' }, a.shortName),
-            h('span', { class: 't-micro t-muted app-rank-dev' }, devLabel)),
+            h('span', { class: 't-caption t-muted app-rank-dev' }, devLabel)),
           h('div', { class: 'meter-track' }, h('i', { class: ov ? 'is-info' : '', style: { width: `${pct.toFixed(1)}%` } }))),
         h('div', { class: 'app-rank-right' },
           h('span', { class: 'mono t-caption app-rank-rate' }, rateTxt),
-          key !== 'liveBps' && a.liveBps > 0 ? h('span', { class: 'mono t-micro t-muted' }, fmtBitRate(a.liveBps)) : null,
+          key !== 'liveBps' && a.liveBps > 0 ? h('span', { class: 'mono t-caption t-muted' }, fmtBitRate(a.liveBps)) : null,
           h('div', { class: 'row app-rank-badges' },
             renderBadge(ov ? 'info' : 'muted', effQ),
             ov ? h('span', { class: `status-dot ${ov.action === 'block' ? 'is-danger' : 'is-info'}` }) : null)));
       }))]);
     };
+
     const catSel = renderSelect(catOpts, selCat, { class: 'select filter-cat-select', onChange: (ev) => { selCat = ev.target.value; paintWall(); } });
-    const searchIn = h('input', { class: 'input filter-input', type: 'search', placeholder: '搜索应用、终端或队列…', value: kw, onInput: (e) => { kw = e.target.value; paintWall(); } });
+    const searchIn = h('input', {
+      class: 'input filter-input', type: 'search', placeholder: '搜索应用、任意关联终端、IP 或队列…', value: kw,
+      onInput: (e) => { kw = e.target.value; paintWall(); },
+    });
     paintWall();
 
     const metric = totBytes > 0 ? totBytes : totHits;
     let shareBar = null;
     if (apps.length && metric > 0) {
-      const top = apps.slice(0, 5), topSum = top.reduce((s, a) => s + (totBytes > 0 ? a.bytes : a.hits), 0);
+      const top = apps.slice(0, 5);
+      const topSum = top.reduce((s, a) => s + (totBytes > 0 ? a.bytes : a.hits), 0);
       const segs = top.map((a, i) => ({ label: a.shortName, val: totBytes > 0 ? a.bytes : a.hits, color: SEG_COLORS[i % SEG_COLORS.length] }));
       if (metric > topSum) segs.push({ label: '其他', val: metric - topSum, color: 'var(--border-strong)' });
-      shareBar = h('div', { class: 'stack', style: { gap: '6px' } },
+      shareBar = h('div', { class: 'stack stack-sm' },
         h('div', { class: 'res-segbar' }, ...segs.map((s) => h('i', { style: { width: `${Math.max(1, (s.val / metric) * 100).toFixed(1)}%`, background: s.color } }))),
-        h('div', { class: 'res-legend' }, ...segs.map((s) => h('span', null, h('i', { class: 'res-dot', style: { background: s.color } }), `${s.label} ${((s.val / metric) * 100).toFixed(1)}%`)))
-      );
+        h('div', { class: 'res-legend' }, ...segs.map((s) => h('span', null, h('i', { class: 'res-dot', style: { background: s.color } }), `${s.label} ${((s.val / metric) * 100).toFixed(1)}%`))));
     }
 
-    const featuredGrid = h('div', { class: 'flat-metrics-4' }, ...FEATURED_BRAND_APPS.map((preset) => {
+    const featuredGrid = h('div', { class: 'brand-quick-grid' }, ...FEATURED_BRAND_APPS.map((preset) => {
       const liveHit = apps.find((a) => a.shortName.toLowerCase() === preset.shortName.toLowerCase());
       const targetApp = liveHit || { ...preset, fullName: preset.shortName, devices: [], deviceCount: 0, primaryDevice: '' };
       const ov = findOv(targetApp);
       const actText = ov ? (ov.action === 'block' ? '已阻断' : ov.action === 'ignore' ? '已放行' : (resolveOvQueue(ov) || '已限速')) : `默认 Q${targetApp.queue}`;
       return h('button', {
-        type: 'button',
-        'data-key': preset.shortName,
-        class: `app-row app-rank-btn${ov ? ' is-overridden' : ''}`,
-        disabled: readOnly,
+        type: 'button', 'data-key': preset.shortName, class: `app-row app-rank-btn${ov ? ' is-overridden' : ''}`, disabled: readOnly,
         onClick: () => openOverrideModal(ctx, { app: targetApp, existing: ov, apps, queueMeta, onDone: load, readOnly }),
       },
       renderOverviewAppIcon(preset.shortName, preset.catId, 30),
       h('div', { class: 'app-rank-main' },
         h('strong', { class: 't-body app-rank-name' }, preset.shortName),
-        h('span', { class: 't-micro t-muted app-rank-dev' }, liveHit ? (liveHit.liveBps > 0 ? fmtBitRate(liveHit.liveBps) : fmtBytes(liveHit.bytes)) : preset.hint)),
+        h('span', { class: 't-caption t-muted app-rank-dev' }, liveHit ? (liveHit.liveBps > 0 ? fmtBitRate(liveHit.liveBps) : fmtBytes(liveHit.bytes)) : preset.hint)),
       renderBadge(ov ? (ov.action === 'block' ? 'danger' : 'info') : 'muted', actText));
     }));
 
@@ -411,28 +296,22 @@ export async function renderLiveAppsPane(ctx, readOnly, onJumpL7, queueMeta) {
           if (trigBtn && trigBtn.isConnected !== false) trigBtn.disabled = readOnly;
         }
       }, { disabled: readOnly });
-      ctx.store.openModal(
-        '确认移除应用规则',
-        renderAlert('warn', `移除「${disp}」的优先级与限速规则`, '移除后该应用将恢复默认智能队列调度，确认继续吗？'),
-        renderModalActions(ctx, go)
-      );
+      ctx.store.openModal('确认移除应用规则', renderAlert('warn', `移除「${disp}」的优先级与限速规则`, '移除后该应用将恢复默认智能队列调度，确认继续吗？'), renderModalActions(ctx, go));
     };
 
     const runtimeOn = Boolean(data?.oaf_runtime_stats_present || apps.length);
     patchChildren(pane, [
-      h('div', { class: 'stat-grid traffic-strip' },
+      renderMetricStrip([
         renderStatTile('活跃应用', String(apps.length), totBytes > 0 ? `累计 ${fmtBytes(totBytes)}` : `命中 ${fmtCount(totHits)} 次`, apps.length ? 'info' : 'neutral'),
         renderStatTile('识别模式', data?.heavy_software_dpi_enabled == null ? '未上报' : data.heavy_software_dpi_enabled ? '深度应用识别' : '轻量特征识别', runtimeOn ? '已收到识别数据' : '等待活跃流量', runtimeOn ? 'ok' : 'neutral'),
-        renderStatTile('自定义优先级规则', String(overrides.length), cats.size ? `识别出 ${cats.size} 个应用分类` : '策略变更即时同步流表', overrides.length ? 'warn' : 'neutral')
+        renderStatTile('自定义优先级规则', String(overrides.length), cats.size ? `识别出 ${cats.size} 个应用分类` : '策略变更即时同步流表', overrides.length ? 'warn' : 'neutral'),
+      ], { cols: 3, className: 'traffic-strip' }),
+      renderCard(
+        cardHead('实时活跃应用分布', renderBadge(runtimeOn ? 'ok' : 'muted', `${apps.length} 项活跃`, runtimeOn), h('span', { class: 'mono t-caption t-muted' }, '实时自动同步')),
+        h('div', { class: 'stack' }, shareBar, h('div', { class: 'traffic-filters apps-filter-grid' }, searchIn, catSel, sort, count), wall)
       ),
       renderCard(
-        cardHead('实时活跃应用分布', renderBadge(runtimeOn ? 'ok' : 'muted', `${apps.length} 项活跃`, runtimeOn),
-          h('span', { class: 'mono t-caption t-muted' }, '实时自动同步')),
-        h('div', { class: 'stack' }, shareBar, h('div', { class: 'traffic-filters' }, searchIn, catSel, sort, count), wall)
-      ),
-      renderCard(
-        cardHead('主流应用快捷流控', renderBadge('muted', '点击即可调优优先级或限速'),
-          renderButton('多选终端应用策略 →', 'btn-sm btn-ghost', () => onJumpL7(null))),
+        cardHead('主流应用快捷流控', renderBadge('muted', '点击即可调优优先级或限速'), renderButton('多选终端应用策略 →', 'btn-sm btn-ghost', () => onJumpL7(null))),
         featuredGrid
       ),
       renderCard(
@@ -442,10 +321,9 @@ export async function renderLiveAppsPane(ctx, readOnly, onJumpL7, queueMeta) {
           {
             key: 'app_id', label: '目标应用',
             render: (r) => {
-              const id = clean(r.app_id), disp = clean(r.app_name) || nameById.get(id) || nameById.get(id.toLowerCase()) || id;
-              return h('div', { class: 'row app-tbl-cell' },
-                renderOverviewAppIcon(disp, 0, 28),
-                h('div', null, h('strong', null, disp), /^\d+$/.test(id) ? h('div', { class: 'mono hint' }, `#${id}`) : null));
+              const id = clean(r.app_id);
+              const disp = clean(r.app_name) || nameById.get(id) || nameById.get(id.toLowerCase()) || id;
+              return h('div', { class: 'row app-tbl-cell' }, renderOverviewAppIcon(disp, 0, 28), h('div', null, h('strong', null, disp), /^\d+$/.test(id) ? h('div', { class: 'mono hint' }, `#${id}`) : null));
             },
           },
           { key: 'action', label: '管控动作', render: (r) => renderBadge(r.action === 'block' ? 'danger' : r.action === 'ignore' ? 'muted' : 'info', r.action === 'block' ? '阻断' : r.action === 'ignore' ? '放行纠偏' : '队列 / 限速') },
@@ -458,12 +336,12 @@ export async function renderLiveAppsPane(ctx, readOnly, onJumpL7, queueMeta) {
           {
             key: 'ops', label: '操作', align: 'right',
             render: (r) => {
-              const id = clean(r.app_id), disp = clean(r.app_name) || nameById.get(id) || nameById.get(id.toLowerCase()) || id;
-              const rmBtn = renderButton('移除', 'btn-sm btn-danger', (ev) => confirmRemoveOverride(r, disp, ev?.currentTarget || rmBtn.__ferroLive || rmBtn), { disabled: readOnly, style: ACT_BTN_STYLE });
-              return h('div', { class: 'row sec-row-end' },
-                renderButton('编辑', 'btn-sm', () => openOverrideModal(ctx, { app: apps.find((a) => String(a.appId) === id || a.shortName.toLowerCase() === id.toLowerCase()) || null, existing: r, apps, queueMeta, onDone: load, readOnly }), { disabled: readOnly, style: ACT_BTN_STYLE }),
-                rmBtn
-              );
+              const id = clean(r.app_id);
+              const disp = clean(r.app_name) || nameById.get(id) || nameById.get(id.toLowerCase()) || id;
+              const rmBtn = renderButton('移除', 'btn-sm btn-danger', (ev) => confirmRemoveOverride(r, disp, ev?.currentTarget || rmBtn.__ferroLive || rmBtn), { disabled: readOnly });
+              return h('div', { class: 'row row-end' },
+                renderButton('编辑', 'btn-sm', () => openOverrideModal(ctx, { app: apps.find((a) => String(a.appId) === id || a.shortName.toLowerCase() === id.toLowerCase()) || null, existing: r, apps, queueMeta, onDone: load, readOnly }), { disabled: readOnly }),
+                rmBtn);
             },
           },
         ], overrides, '暂无自定义应用优先级或限速规则，点击上方应用卡片即可一键配置', { rowKey: (r) => String(r.app_id || r.app_name || '') })

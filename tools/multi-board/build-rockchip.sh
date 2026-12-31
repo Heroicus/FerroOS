@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-2.0-only
 # ==============================================================================
-# Build Pure FerroOS 6.4.0 for FriendlyElec Rockchip ARM64 Soft-Routers on top of
+# Build Pure FerroOS 6.5.0 for FriendlyElec Rockchip ARM64 Soft-Routers on top of
 # stock upstream OpenWrt v25.12.6 (`rockchip/armv8`, Linux 6.12) via a clean
 # additive local `ferroos` feed (zero edits to OpenWrt core, mt76, or hostapd).
 #
@@ -191,7 +191,7 @@ printf '\nsrc-link ferroos %s\n' "${FERRO_FEED}" >> "${OPENWRT_DIR}/feeds.conf"
 # 5. Stage minimal rootfs version stamps
 OVERLAY_FILES="${OPENWRT_DIR}/files"
 mkdir -p "${OVERLAY_FILES}/etc"
-printf '%s\n' "6.4.0" > "${OVERLAY_FILES}/etc/zwrt_version"
+printf '%s\n' "6.5.0" > "${OVERLAY_FILES}/etc/zwrt_version"
 printf '%s\n' "${ZWRT_BUILD_ID}" > "${OVERLAY_FILES}/etc/zwrt_build"
 
 cd "${OPENWRT_DIR}"

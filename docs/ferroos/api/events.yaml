@@ -112,6 +112,11 @@ events:
     cadence: "immediate_on_stream_termination"
     fields: ["reason"]
 
+  - event: "gate.delta"
+    topic: "gate"
+    cadence: "0.5 Hz (2s) strictly while topology or FerroGate workbench is focused"
+    fields: ["hardware", "web"]
+
 event_naming_contract:
   style: "dot_separated_lowercase"
   underscore_names_forbidden: true

@@ -1,0 +1,196 @@
+// SPDX-License-Identifier: GPL-2.0-only
+// FerroOS 6.5.0 PON Tab 3 — Embedded SerDes 4-Lock, OLT Hardware Service Flows, Tool Drawers & Maintenance
+
+import {
+  h,
+  fmtTimestamp,
+  renderAlert,
+  renderBadge,
+  renderButton,
+  renderCard,
+  renderDataTable,
+} from '../../lib/ui-kit.js';
+import { WAN_WRITE_TIMEOUT_MS, clearEl, mkHead, openConfirmModal } from './common.js';
+import {
+  MODE_LBL,
+  deriveVendor,
+  fmtCnt,
+  normMode,
+  parseOpticalDbm,
+  resolveAuth,
+  tri,
+} from './pon-helpers.js';
+
+function renderSerdesAndOltPanel(pon) {
+  const ddm = pon.optical_ddm || {};
+  const omci = pon.omci || {};
+  const dp = pon.datapath || {};
+  const sd = pon.serdes || {};
+  const l2br = pon.l2br || {};
+  const flows = Array.isArray(dp.candidates) ? dp.candidates : [];
+  const los = pon.los ?? sd.los ?? omci.rx_los ?? null;
+  const auth = resolveAuth(pon);
+  const laser = tri(pon.tx_laser, '激光开启', '激光关闭', 'ok', 'warn');
+  const srv = tri(dp.service_ready, '业务就绪', '未就绪', 'ok', 'warn');
+  const unmapped = Array.isArray(l2br.pon_omci_unmapped) ? l2br.pon_omci_unmapped : [];
+  const l2Flag = (v) => (v === true ? '开启' : v === false ? '关闭' : '--');
+  const olt = [omci.olt_vendor_id || pon.vendor_id || '--', [omci.olt_equipment_id, omci.olt_version].filter(Boolean).join(' / ')].filter(Boolean).join(' · ');
+  const rx = parseOpticalDbm(ddm.rx_dbm);
+  const tx = parseOpticalDbm(ddm.tx_dbm);
+  const modeKey = normMode(pon.mode);
+
+  const lock = (t, s, st) => h('div', { class: 'metric-cell' },
+    h('span', { class: 't-caption t-muted' }, t),
+    h('div', null, renderBadge(st.tone, st.label, true)),
+    h('span', { class: 't-micro t-muted' }, s));
+
+  return h('div', { class: 'stack', style: { gap: '14px' } },
+    h('div', { class: 'pon-lock-grid' },
+      lock('时钟锁相环 (PLL)', '高速载波时钟锁定', tri(pon.pll_lock ?? sd.pll_lock ?? omci.pll_locked, '已锁定', '未锁定')),
+      lock('时钟数据恢复 (CDR)', '下行光信号比特恢复', tri(pon.cdr_lock ?? sd.cdr_lock ?? omci.cdr_locked, '已锁定', '未锁定')),
+      lock('帧同步锁定 (SYNC)', 'PON 下行帧定界同步', tri(pon.sync_lock ?? sd.sync_lock ?? omci.sync_locked, '已锁定', '未锁定')),
+      lock('光信号告警 (LOS)', los === true ? '请检查光纤跳线与法兰头衰减' : '收光链路连续无丢失', tri(los, '无丢失', '信号丢失', 'ok', 'danger', true))),
+    h('div', { class: 'soft-panel stack' },
+      h('strong', { class: 'sub-head' }, '局端 OLT 会话与硬件转发信息'),
+      h('dl', { class: 'kv-list' },
+        h('dt', null, '局端 OLT 厂商'), h('dd', { class: 'mono' }, olt),
+        h('dt', null, '注册状态与制式'), h('dd', { class: 'mono' }, `${pon.o_state_label || pon.o_state || '--'} · ${MODE_LBL[modeKey] || modeKey.toUpperCase()}`),
+        h('dt', null, 'ONU 编号与测距'), h('dd', { class: 'mono' }, `${pon.onu_id ?? '--'} / ${pon.eqd ?? '--'}`),
+        h('dt', null, '局端认证状态'), h('dd', null, renderBadge(auth.tone, auth.label)),
+        h('dt', null, '管理报文计数'), h('dd', { class: 'mono' }, `收 ${fmtCnt(omci.rx_messages ?? pon.omci_rx_messages)} / 发 ${fmtCnt(omci.tx_messages ?? pon.omci_tx_messages)}`),
+        h('dt', null, '管理实体数量'), h('dd', { class: 'mono' }, (omci.mib_count ?? pon.mib_count) != null ? `${fmtCnt(omci.mib_count ?? pon.mib_count)} 项` : '--'),
+        h('dt', null, '光器件型号'), h('dd', null, `${pon.bosa_model || '内置对称光组件'} · `, renderBadge(laser.tone, laser.label)),
+        h('dt', null, '光口 MAC 与包数'), h('dd', { class: 'mono' }, `${pon.pon_mac || '--'} · 收 ${fmtCnt(pon.pon_rx_pkts)} / 发 ${fmtCnt(pon.pon_tx_pkts)}`),
+        h('dt', null, '业务数据通道'), h('dd', null, renderBadge(srv.tone, srv.label), h('span', { class: 'mono hint', style: { marginLeft: '8px' } }, `${flows.length} 条硬件流 · ${(omci.vlan_ids || []).length} 个下发 VLAN`)),
+        h('dt', null, '二层硬件桥接'), h('dd', { class: 'row', style: { gap: '6px', flexWrap: 'wrap' } },
+          renderBadge(l2br.ppu_armed ? 'ok' : 'muted', l2br.ppu_armed ? '硬件二层转发已就绪' : '软件桥接待命'),
+          renderBadge(l2br.d13u_armed ? 'ok' : 'muted', l2br.d13u_armed ? '上行硬件通道已激活' : '上行通道待命'),
+          h('span', { class: 'mono hint' }, `EPON 无标签透传 ${l2Flag(l2br.epon_untagged)} · GPON 无标签透传 ${l2Flag(l2br.gpon_untagged)}`)),
+        h('dt', null, '光模块读数'), h('dd', { class: 'mono' },
+          `RX ${rx !== null ? `${rx.toFixed(2)} dBm` : '未采样'} · TX ${tx !== null ? `${tx.toFixed(2)} dBm` : '未采样'} · ${ddm.temp_c != null && ddm.temp_c !== '' ? `${Number(ddm.temp_c).toFixed(1)} °C` : '--'} · ${ddm.voltage_v != null && ddm.voltage_v !== '' ? `${Number(ddm.voltage_v).toFixed(2)} V` : '--'} · ${ddm.bias_ma != null && ddm.bias_ma !== '' ? `${Number(ddm.bias_ma).toFixed(1)} mA` : '--'}`))),
+    unmapped.length ? renderAlert('warn', '二层桥接存在未映射接口', `以下接口当前通过处理器转发：${unmapped.join(', ')}`) : null,
+    flows.length
+      ? h('div', { class: 'stack' },
+          h('strong', { class: 'sub-head' }, `局端下发硬件业务流表 (${flows.length})`),
+          renderDataTable([
+            { key: 'alloc_id', label: 'Alloc', mono: true },
+            { key: 'gem_id', label: 'GEM', mono: true },
+            { key: 'uni_vid', label: '用户侧 VLAN', mono: true },
+            { key: 'ani_vid', label: '光路侧 VLAN', mono: true },
+            { key: 'vlan_act_str', label: '标签动作' },
+            { key: 'multicast', label: '流类型', render: (r) => renderBadge(r.multicast ? 'info' : 'muted', r.multicast ? '组播' : '单播') },
+            { key: 'aes_enable', label: '下行加密', render: (r) => renderBadge(r.aes_enable ? 'ok' : 'muted', r.aes_enable ? 'AES 加密' : '明文') },
+          ], flows))
+      : renderAlert('info', '暂无局端下发硬件业务流', '光口完成 O5 注册且局端下发宽带/语音/专网模板后将在此展示流映射。'));
+}
+
+export function openToolDrawer(ctx, title, action, res, onRerun) {
+  const peers = Array.isArray(res?.peers) ? res.peers : Array.isArray(res?.data?.peers) ? res.data.peers : null;
+  let content;
+  if (action === 'peers' && peers?.length && typeof peers[0] === 'object') {
+    content = h('div', { class: 'stack', style: { gap: '10px' } },
+      renderBadge('info', `发现 ${peers.length} 台同分光器光猫`),
+      renderDataTable([
+        { key: 'onu_id', label: 'ONU-ID', mono: true, render: (r) => (r.onu_id != null ? String(r.onu_id) : '--') },
+        { key: 'sn', label: '序列号', mono: true, render: (r) => r.sn || r.serial_number || '--' },
+        { key: 'vendor', label: '厂商', mono: true, render: (r) => r.vendor_id || deriveVendor(r.sn || r.serial_number) },
+        { key: 'regs', label: '注册次数', mono: true, render: (r) => (r.regs != null ? String(r.regs) : '--') },
+        { key: 'last', label: '最近活跃', mono: true, render: (r) => (r.last ? fmtTimestamp(r.last) : '--') },
+        { key: 'role', label: '状态', render: (r) => renderBadge(r.self ? 'ok' : r.replaced ? 'warn' : 'info', r.self ? '本机' : r.replaced ? '已替换' : '同口在线') },
+      ], peers, '未发现同分光器其他光猫'));
+  } else {
+    const txt = typeof res === 'string'
+      ? res
+      : Array.isArray(res?.lines)
+        ? res.lines.join('\n')
+        : Array.isArray(res?.events) && res.events.every((x) => typeof x === 'string')
+          ? res.events.join('\n')
+          : (res?.output?.trim() || res?.raw?.trim() || JSON.stringify(res?.data ?? res?.frames ?? res?.events ?? res?.peers ?? res ?? {}, null, 2));
+    content = h('div', { class: 'stack', style: { gap: '10px' } },
+      res?.message ? renderAlert(res.ok === false ? 'warn' : 'info', res.message) : null,
+      h('pre', { class: 'code-block', style: { maxHeight: 'min(52dvh, 460px)' } }, txt || '暂无输出'));
+  }
+  const rerun = renderButton('重新采集', 'btn-sm btn-primary', async () => {
+    rerun.disabled = true;
+    rerun.textContent = '采集中…';
+    try { openToolDrawer(ctx, title, action, await onRerun(), onRerun); }
+    catch (e) { ctx.store.toast(`采集失败：${e?.message || e}`, 'danger'); rerun.disabled = false; rerun.textContent = '重新采集'; }
+  });
+  ctx.store.openDrawer(title, h('div', { class: 'stack', style: { gap: '12px' } },
+    h('div', { class: 'spread' }, h('span', { class: 'hint' }, '实时采集输出'), rerun), content),
+  { subtitle: '只读在线诊断输出', wide: true });
+}
+
+export function renderPonDiagPane(ctx, diagHost, pon, { dis, onRefreshAll }) {
+  clearEl(diagHost);
+  const present = pon.pon_hardware_present !== false && String(pon.o_state || '').toUpperCase() !== 'NOT_PRESENT';
+  const diags = [
+    ['omci_capture', '管理报文实时抓包'],
+    ['events', '光口注册事件日志'],
+    ['peers', '同分光器在线光猫探测'],
+  ];
+  const ops = [
+    ['reregister', '重新注册局端', false, '重新向局端注册光口？', '将触发光口重新握手上线，约耗时 5–15 秒。'],
+    ['clear_mac', '恢复出厂光口 MAC', false, '恢复出厂光口物理 MAC？', '将清除自定义克隆 MAC 并重新加载光口绑定。'],
+    ['reinit', '重新初始化光模块', true, '重新初始化光口硬件？', '将重启光模块状态机，光纤连接短暂中断约 10–20 秒。'],
+  ];
+
+  const runTool = async (action, label, isDiag, btn) => {
+    if (btn) btn.disabled = true;
+    try {
+      const res = await ctx.api.post('/api/wan/pon', { action }, { timeoutMs: WAN_WRITE_TIMEOUT_MS });
+      if (res?.ok === false) { ctx.store.toast(`${label}失败：${res.message || res.error || '执行失败'}`, 'danger'); return; }
+      if (isDiag) openToolDrawer(ctx, label, action, res, () => ctx.api.post('/api/wan/pon', { action }, { timeoutMs: WAN_WRITE_TIMEOUT_MS }));
+      else { ctx.store.toast(res?.message || `${label}已执行`, 'ok'); if (onRefreshAll) await onRefreshAll(); }
+    } catch (e) {
+      ctx.store.toast(`${label}失败：${e?.message || e}`, 'danger');
+    } finally {
+      if (btn) btn.disabled = dis || (action !== 'clear_mac' && !present);
+    }
+  };
+
+  const refreshBtn = renderButton('重新采集光路快照', 'btn-sm btn-primary', async () => {
+    refreshBtn.disabled = true;
+    refreshBtn.textContent = '采集中…';
+    try {
+      if (onRefreshAll) await onRefreshAll();
+      ctx.store.toast('光路物理层与业务流表已刷新', 'ok');
+    } catch (e) {
+      ctx.store.toast(`刷新失败：${e?.message || e}`, 'danger');
+    } finally {
+      refreshBtn.disabled = false;
+      refreshBtn.textContent = '重新采集光路快照';
+    }
+  });
+
+  diagHost.appendChild(renderCard(
+    mkHead('SerDes 物理层锁定与 OLT 硬件流表', renderBadge('info', '实时内嵌诊断'), refreshBtn),
+    renderSerdesAndOltPanel(pon)
+  ));
+
+  diagHost.appendChild(renderCard(
+    mkHead('在线抓包探测与硬件维护', renderBadge('muted', dis ? '只读回放' : '在线维护')),
+    h('div', { class: 'dual-panel-grid' },
+      h('div', { class: 'soft-panel stack' },
+        h('strong', { class: 'sub-head' }, '在线报文抓包与光路探测'),
+        h('span', { class: 'hint' }, '实时采集局端管理交互报文、注册状态变迁与同分光器下挂设备信息。'),
+        h('div', { class: 'row', style: { gap: '8px', flexWrap: 'wrap' } },
+          ...diags.map(([a, l]) => {
+            const b = renderButton(l, '', () => runTool(a, l, true, b), { disabled: dis || !present });
+            return b;
+          }))),
+      h('div', { class: 'soft-panel stack' },
+        h('strong', { class: 'sub-head' }, '光口重注册与硬件复位'),
+        h('span', { class: 'hint' }, '光纤插拔或局端数据刷新后，可执行软重注册或硬件状态机复位。'),
+        h('div', { class: 'row', style: { gap: '8px', flexWrap: 'wrap' } },
+          ...ops.map(([a, l, danger, sum, det]) => {
+            const b = renderButton(l, danger ? 'btn-danger' : '',
+              () => openConfirmModal(ctx, {
+                title: `确认${l}`, summary: sum, detail: det, confirmLabel: `确认${l}`, danger,
+                onConfirm: () => runTool(a, l, false, b),
+              }),
+              { disabled: dis || (a !== 'clear_mac' && !present) });
+            return b;
+          }))))
+  ));
+}

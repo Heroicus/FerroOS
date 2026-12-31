@@ -1,0 +1,254 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
+/* FerroOS 6.5.0 — Components: Accessible Buttons, Select Pills, Inputs & Apple Switch */
+
+.btn,
+.btn-glass {
+  min-height: var(--h-ctrl);
+  height: var(--h-ctrl);
+  padding: 0 13px;
+  border-radius: var(--r-sm);
+  border: 1px solid var(--el-1-border-strong);
+  background: var(--el-1-card);
+  color: var(--ink-1);
+  font-size: var(--t-caption);
+  font-weight: var(--fw-semi);
+  white-space: nowrap;
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.04);
+  transition: background-color 0.14s ease, border-color 0.14s ease, color 0.14s ease, transform 0.12s ease;
+}
+.btn:hover:not(:disabled),
+.btn-glass:hover:not(:disabled) {
+  background: var(--el-1-row-hover);
+  border-color: var(--control-edge);
+  color: var(--ink-1);
+}
+.btn:disabled,
+.btn-glass:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+.btn-sm {
+  min-height: var(--h-ctrl-sm);
+  height: var(--h-ctrl-sm);
+  padding: 0 11px;
+  font-size: var(--t-micro);
+  font-weight: var(--fw-semi);
+  border-radius: var(--r-sm);
+}
+.btn-primary,
+.scenario-pill.active {
+  appearance: none;
+  background: var(--accent);
+  border: 1px solid var(--accent);
+  color: var(--accent-on);
+  box-shadow: 0 2px 8px rgba(0, 113, 227, 0.22);
+}
+.btn-primary:hover:not(:disabled) {
+  background: var(--accent-hi);
+  border-color: var(--accent-hi);
+  color: var(--accent-on);
+}
+.btn-primary:disabled {
+  opacity: 0.5;
+  background: var(--track-bg);
+  border-color: var(--el-1-border);
+  color: var(--ink-3);
+  box-shadow: none;
+}
+.btn-danger {
+  background: var(--danger-soft);
+  border-color: var(--danger-line);
+  color: var(--danger-text);
+  box-shadow: none;
+}
+.btn-danger:hover:not(:disabled) {
+  background: var(--danger);
+  border-color: var(--danger);
+  color: #FFFFFF;
+}
+.btn-danger-solid {
+  appearance: none;
+  min-height: var(--h-ctrl);
+  padding: 0 16px;
+  border-radius: var(--r-sm);
+  border: 1px solid var(--danger);
+  background: var(--danger);
+  color: #FFFFFF;
+  font-size: var(--t-caption);
+  font-weight: var(--fw-semi);
+  box-shadow: 0 4px 12px rgba(239, 68, 68, 0.24);
+}
+.btn-danger-solid:hover:not(:disabled) { filter: brightness(1.06); }
+.btn-ghost {
+  box-shadow: none;
+  border-color: transparent;
+  background: transparent;
+  color: var(--ink-3);
+}
+.btn-ghost:hover:not(:disabled) {
+  background: var(--btn-subtle-bg);
+  color: var(--ink-1);
+  border-color: transparent;
+}
+.card-head .btn-ghost,
+.card-header .btn-ghost {
+  font-size: var(--t-micro);
+  color: var(--accent);
+  height: 30px;
+  min-height: 30px;
+  padding: 0 8px;
+}
+.btn-link {
+  appearance: none;
+  border: 0;
+  background: transparent;
+  padding: 0;
+  color: var(--accent);
+  font-size: inherit;
+  font-weight: var(--fw-med);
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+.btn-link:hover { text-decoration: underline; }
+
+/* Select Pill (Accessible Multi-Select Toggle for Batch Tables) */
+.select-pill {
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  min-width: 32px;
+  min-height: 32px;
+  padding: 0 10px;
+  border-radius: var(--r-pill);
+  border: 1px solid var(--control-edge);
+  background: var(--el-1-card);
+  color: var(--ink-2);
+  font-size: var(--t-micro);
+  font-weight: var(--fw-semi);
+  white-space: nowrap;
+  transition: background-color 0.14s ease, border-color 0.14s ease, color 0.14s ease;
+}
+.select-pill:hover:not(:disabled) { border-color: var(--accent); color: var(--ink-1); }
+.select-pill:is([aria-checked="true"], .is-selected, .active) {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: var(--accent-on);
+}
+.select-pill:disabled { opacity: 0.45; cursor: not-allowed; }
+
+/* Form Fields & Inputs */
+.field { display: flex; flex-direction: column; gap: 5px; min-width: 0; max-width: 100%; }
+.field label { font-size: var(--t-micro); font-weight: var(--fw-semi); color: var(--ink-2); }
+.input,
+.select,
+.textarea {
+  width: 100%;
+  min-width: 0;
+  height: var(--h-ctrl);
+  padding: 0 11px;
+  border-radius: var(--r-sm);
+  border: 1px solid var(--el-1-border-strong);
+  background: var(--input-bg);
+  color: var(--ink-1);
+  font-size: var(--t-body);
+  font-weight: 500;
+  outline: none;
+  transition: border-color 0.14s ease, box-shadow 0.16s ease, background-color 0.14s ease;
+}
+.textarea { height: auto; min-height: 84px; padding: 8px 11px; resize: vertical; }
+.input.filter-input { width: min(260px, 100%); height: var(--h-ctrl); }
+.rate-unit-sel { width: 88px; }
+.forge-input-shell {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  height: var(--h-ctrl);
+  padding: 0 8px 0 11px;
+  border-radius: var(--r-sm);
+  border: 1px solid var(--el-1-border-strong);
+  background: var(--input-bg);
+  transition: border-color 0.14s ease, box-shadow 0.16s ease;
+}
+:is(.input, .select, .textarea):focus,
+.forge-input-shell:focus-within {
+  border-color: var(--accent);
+  box-shadow: var(--ring);
+}
+.select option { background: var(--el-3-surface); color: var(--ink-1); }
+
+/* Sole Binary Toggle: .apple-switch (42x24 visual, 48x44 hit target via ::before) */
+.switch-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 12px;
+  border-radius: var(--r-md);
+  background: var(--el-1-row);
+  border: 1px solid var(--el-1-border);
+}
+label.switch-row { cursor: pointer; }
+.switch-row:has(input:disabled) { cursor: not-allowed; opacity: 0.65; }
+:is(.switch-row input[type="checkbox"], input[type="checkbox"].apple-switch) {
+  appearance: none;
+  -webkit-appearance: none;
+  position: relative;
+  flex: none;
+  margin: 0;
+  width: 42px;
+  height: 24px;
+  border: 0;
+  border-radius: var(--r-pill);
+  background: var(--switch-off);
+  cursor: pointer;
+  transition: background-color 0.2s var(--spring);
+}
+:is(.switch-row input[type="checkbox"], input[type="checkbox"].apple-switch)::before {
+  content: "";
+  position: absolute;
+  inset: -10px -3px;
+}
+:is(.switch-row input[type="checkbox"], input[type="checkbox"].apple-switch)::after {
+  content: "";
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: 20px;
+  height: 20px;
+  border-radius: 50%;
+  background: #FFFFFF;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.24);
+  transition: transform 0.2s var(--spring);
+}
+:is(.switch-row input[type="checkbox"], input[type="checkbox"].apple-switch):checked {
+  background: var(--switch-on);
+}
+:is(.switch-row input[type="checkbox"], input[type="checkbox"].apple-switch):checked::after {
+  transform: translateX(18px);
+}
+:is(.switch-row input[type="checkbox"], input[type="checkbox"].apple-switch):focus-visible {
+  outline: none;
+  box-shadow: var(--ring);
+}
+:is(.switch-row input[type="checkbox"], input[type="checkbox"].apple-switch):disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+/* Tactile Press & Unified Focus Ring */
+:is(.btn, .btn-glass, .subtab, .seg-btn, .select-pill, .choice-card, .scenario-pill, .scenario-chip, .icon-btn, .sb-link, .sb-sub-link, .forge-opt, .forge-step-btn, .tb-search):active:not(:disabled) {
+  transform: scale(0.985);
+}
+:is(.btn, .btn-glass, .icon-btn, .sb-link, .sb-sub-link, .select-pill, .choice-card, .scenario-pill, .scenario-chip, .tb-search, .subtab, .seg-btn, .forge-opt, .forge-step-btn, .live-refresh-pill, details.adv-disclosure > summary):focus-visible {
+  outline: none;
+  box-shadow: var(--ring);
+}

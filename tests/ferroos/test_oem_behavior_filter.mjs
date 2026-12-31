@@ -283,7 +283,6 @@ test('IP 5-tuple panel adds rule and DHCP client limit panel submits clamped lim
     const panel = createBehaviorFilterPanel(ctx, []);
     await panel.ready;
 
-    // 1. 5-tuple add
     panel.setTab('tuple');
     const textInputs = dom.findAll(panel.root, (n) => n.tagName === 'INPUT' && n.attrs.type !== 'checkbox');
     assert.equal(textInputs.length, 4, 'name, src_ip, dst_ip, dst_port inputs');
@@ -304,7 +303,6 @@ test('IP 5-tuple panel adds rule and DHCP client limit panel submits clamped lim
     assert.equal(ctx.posts[0].body.tuple_rules[1].dst_ip, '8.8.8.8');
     assert.equal(ctx.posts[0].body.tuple_rules[1].dst_port, '443');
 
-    // 2. Client limit save
     panel.setTab('limit');
     const sw = dom.findAll(panel.root, (n) => n.tagName === 'INPUT' && n.attrs.type === 'checkbox')[0];
     sw.checked = true;
@@ -324,7 +322,39 @@ test('IP 5-tuple panel adds rule and DHCP client limit panel submits clamped lim
   }
 });
 
-test('clients/policy view mounts flattened 4 symmetric tabs cleanly and replay mode locks all controls', async () => {
+test('P0 draft isolation: saving MAC filter preserves unsaved clientLimit edit (37 -> save MAC -> 37)', async () => {
+  const dom = installMiniDom();
+  try {
+    const online = [{ mac: '02:11:22:33:44:55', ip: '192.168.10.50', display_name: 'iPhone-16', online: true }];
+    const ctx = makeMockCtx({ clients: online });
+    const panel = createBehaviorFilterPanel(ctx, online, { mode: 'access' });
+    await panel.ready;
+
+    // 1. Edit unsaved DHCP client limit to 37
+    const limitInBefore = dom.findAll(panel.root, (n) => n.tagName === 'INPUT' && n.attrs.type === 'number')[0];
+    assert.ok(limitInBefore, 'client limit number input must exist in access mode');
+    limitInBefore.value = '37';
+    await limitInBefore.dispatch('input');
+
+    // 2. Toggle MAC pill & save ONLY MAC filter
+    const pill = dom.findAll(panel.root, (n) => n.tagName === 'BUTTON' && n.attrs['data-mac'] === '02:11:22:33:44:55')[0];
+    assert.ok(pill);
+    await pill.click();
+    const saveBtns = dom.findAll(panel.root, (n) => n.tagName === 'BUTTON' && dom.collectText(n).includes('保存并应用'));
+    assert.ok(saveBtns.length >= 2, 'both MAC and client limit cards expose 保存并应用');
+    await saveBtns[0].click();
+
+    // 3. Verify MAC saved AND unsaved client limit draft stayed 37 (not overwritten back to 150!)
+    assert.equal(ctx.posts.length, 1);
+    assert.deepEqual(ctx.posts[0].body.mac_filter.macs, ['02:11:22:33:44:55']);
+    const limitInAfter = dom.findAll(panel.root, (n) => n.tagName === 'INPUT' && n.attrs.type === 'number')[0];
+    assert.equal(limitInAfter.value, '37', 'unsaved client_limit draft 37 MUST survive sibling MAC save');
+  } finally {
+    dom.restore();
+  }
+});
+
+test('clients/policy view mounts locked 3-Tab MENU-CONTRACT cleanly and replay mode locks all controls', async () => {
   const dom = installMiniDom();
   try {
     const ctx = makeMockCtx({ viewMode: 'replay' });
@@ -333,21 +363,19 @@ test('clients/policy view mounts flattened 4 symmetric tabs cleanly and replay m
       const tabs = dom.findAll(view, (n) => n.tagName === 'BUTTON' && n.attrs?.role === 'tab');
       assert.deepEqual(
         tabs.map((b) => dom.collectText(b).trim().replace(/\s*\(\d+\)$/, '')),
-        ['分组与时段', '黑名单与接入', '网址与应用管控', '限速与连接数'],
-        'clients/policy must render 4 flattened single-level symmetric tabs'
+        ['分组与时段', '接入控制与黑名单', '网址与应用管控'],
+        'clients/policy must render locked 3 symmetric tabs per MENU-CONTRACT.md'
       );
       const webTab = tabs.find((b) => dom.collectText(b).includes('网址与应用管控'));
       assert.ok(webTab, '网址与应用管控 tab must be mounted in clients/policy');
       await webTab.click();
 
-      // Flush microtasks for GET /api/clients/behavior-filter
       await new Promise((r) => setTimeout(r, 10));
       assert.ok(dom.collectText(view).includes('只读回放模式'));
       const saveBtns = dom.findAll(view, (n) => n.tagName === 'BUTTON' && dom.collectText(n).includes('保存并应用'));
       assert.ok(saveBtns.length >= 1);
       assert.equal(saveBtns[0].disabled, true, 'save button must be disabled in replay mode');
 
-      // Verify WeakMap persistence preserves mounted controller instance across host remounts
       const host = globalThis.document.createElement('div');
       const c1 = mountBehaviorFilterPanel(host, ctx, []);
       await c1.ready;
@@ -378,9 +406,9 @@ test('P1-4: MAC sync & clients store push update pills in-place without detachin
     view.isConnected = true;
     assert.equal(typeof view._sseBusy, 'function', 'clients/policy view must expose _sseBusy');
 
-    // Switch directly to flattened 黑名单与接入 tab (contains MAC filter without nested sub-tabs)
-    const accessTab = dom.findAll(view, (n) => n.tagName === 'BUTTON' && dom.collectText(n).includes('黑名单与接入'))[0];
-    assert.ok(accessTab, '黑名单与接入 tab must exist');
+    // Switch directly to 接入控制与黑名单 tab (contains MAC filter without nested sub-tabs)
+    const accessTab = dom.findAll(view, (n) => n.tagName === 'BUTTON' && dom.collectText(n).includes('接入控制与黑名单'))[0];
+    assert.ok(accessTab, '接入控制与黑名单 tab must exist');
     await accessTab.click();
     await new Promise((r) => setTimeout(r, 10));
 
@@ -399,7 +427,6 @@ test('P1-4: MAC sync & clients store push update pills in-place without detachin
     macInBefore.value = '02:AA:BB';
     await macInBefore.dispatch('input');
 
-    // Spy on parent pHost.removeChild to prove clearEl(pHost) is NEVER called on clients push or policy refresh
     const pHost = dom.findAll(view, (n) => n.children?.includes(behRootBefore))[0];
     assert.ok(pHost);
     let detachCount = 0;
@@ -409,7 +436,6 @@ test('P1-4: MAC sync & clients store push update pills in-place without detachin
       return origRemoveChild(child);
     };
 
-    // Trigger live store clients push with a newly joined online device
     const updatedClients = [
       ...initialClients,
       { mac: '02:AA:BB:CC:DD:EE', ip: '192.168.10.88', hostname: 'iPad-Pro', online: true },
@@ -417,7 +443,6 @@ test('P1-4: MAC sync & clients store push update pills in-place without detachin
     assert.ok(storeListener, 'store subscriber should be registered');
     storeListener({ clients: updatedClients, route: { domain: 'clients', subRoute: 'policy' } }, ['clients']);
 
-    // Also trigger parent policy paint() (simulating 8s reload / search input while on access tab)
     if (searchInput) {
       searchInput.value = 'test';
       await searchInput.dispatch('input');

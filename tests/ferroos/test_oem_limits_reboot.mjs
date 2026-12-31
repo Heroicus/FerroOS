@@ -151,10 +151,10 @@ test('iface-limits dual-section panel renders SSID & LAN port cards and submits 
     const qosTabs = dom.findAll(qosHost, (n) => n.tagName === 'BUTTON' && n.attrs?.role === 'tab');
     assert.deepEqual(
       qosTabs.map((b) => dom.collectText(b).trim()),
-      ['智能流控与 NPU 队列', '按 SSID / 网口限速'],
-      'traffic/qos must present 2 symmetric tabs'
+      ['智能 QoS', '低延迟加速', '接口限速'],
+      'traffic/qos must present 3 symmetric tabs'
     );
-    await qosTabs[1].click();
+    await qosTabs[2].click();
     await new Promise((r) => setTimeout(r, 10));
     const txt = dom.collectText(qosHost);
     assert.ok(txt.includes('按 SSID 限速'), `expected SSID limit card in QoS iface tab: ${txt}`);

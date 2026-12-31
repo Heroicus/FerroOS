@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
-// FerroOS 6.0.1 Reusable Multi-Select L7 App Picker Component (Zero Deps, Pure h() DOM)
+// FerroOS 6.5 Reusable Multi-Select L7 App Picker (zero raw checkbox; .apple-switch inside 48px label)
 
 import { h, clearEl, renderBadge, renderButton } from './ui-kit.js';
 import { renderAppIconSvg } from './icons.js';
@@ -67,6 +67,8 @@ export function createAppMultiPicker({
     for (const c of cats) {
       catsHost.appendChild(h('button', {
         type: 'button',
+        role: 'tab',
+        'aria-selected': activeCat === c ? 'true' : 'false',
         class: `scenario-pill app-picker-cat${activeCat === c ? ' active' : ''}`,
         disabled,
         onClick: () => { if (activeCat !== c) { activeCat = c; paintCats(); paintGrid(); paintBar(); } },
@@ -90,8 +92,7 @@ export function createAppMultiPicker({
           disabled,
           'aria-label': `移除 ${name}`,
           onClick: () => { selected.delete(id); paintBar(); paintChips(); paintGrid(); notify(); },
-        }, '×')
-      ));
+        }, '×')));
     }
     if (ids.length > MAX_CHIPS) {
       chipsHost.appendChild(renderBadge('info', `+${ids.length - MAX_CHIPS}`));
@@ -111,8 +112,7 @@ export function createAppMultiPicker({
       renderButton('清空已选', 'btn-sm btn-ghost', () => {
         selected.clear();
         paintBar(); paintChips(); paintGrid(); notify();
-      }, { disabled: disabled || !selected.size })
-    ));
+      }, { disabled: disabled || !selected.size })));
   };
 
   const paintGrid = () => {
@@ -127,10 +127,12 @@ export function createAppMultiPicker({
       const ex = exMap?.get?.(app.id) || null;
       const chk = h('input', {
         type: 'checkbox',
-        class: 'app-pick-chk',
+        class: 'apple-switch app-pick-sw',
+        role: 'switch',
         checked: picked,
         disabled,
         'data-app-id': app.id,
+        'aria-label': `选择应用 ${app.name}`,
         onChange: () => {
           if (chk.checked) selected.add(app.id);
           else selected.delete(app.id);
@@ -142,13 +144,11 @@ export function createAppMultiPicker({
       });
       const item = h('label', { class: `app-pick-item${picked ? ' is-selected' : ''}` },
         chk,
-        renderAppIconSvg(app.name, 0, 22),
+        renderAppIconSvg(app.name, 0, 24),
         h('span', { class: 'app-pick-meta' },
           h('strong', { class: 'app-pick-name' }, app.name),
-          h('span', { class: 't-micro t-muted app-pick-sub' }, app.category)
-        ),
-        formatRuleBadge(ex)
-      );
+          h('span', { class: 't-micro t-muted app-pick-sub' }, app.category)),
+        formatRuleBadge(ex));
       gridHost.appendChild(item);
     }
   };

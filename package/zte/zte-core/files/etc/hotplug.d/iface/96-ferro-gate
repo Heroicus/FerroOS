@@ -1,0 +1,12 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# Zero-cost no-op when FerroGate is disabled; refreshes STUN & WAN nftables on WAN ifup.
+
+[ "$ACTION" = "ifup" ] || exit 0
+case "$INTERFACE" in
+	wan|wan6|wan_*) ;;
+	*) exit 0 ;;
+esac
+[ -x /usr/sbin/ferro-gate ] || exit 0
+/usr/sbin/ferro-gate needs-daemon || exit 0
+procd_send_signal ferro-gate '*' HUP >/dev/null 2>&1 || /etc/init.d/ferro-gate reload >/dev/null 2>&1 || true

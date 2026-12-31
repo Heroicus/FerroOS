@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
-// Shared System Settings Helpers, Binary Upload & Boot-ID Verified Reboot Probe
+// Shared System Settings Helpers, Security Redaction Guards, Binary Upload & Boot-ID Verified Reboot Probe
 
 import {
   h,
@@ -39,6 +39,55 @@ export const getRouteTab = (ctx) => {
   }
   return route?.initialTab ? String(route.initialTab).trim().toLowerCase() : '';
 };
+
+export function syncTabQuery(tabId, ctx) {
+  if (typeof ctx?.syncUrlTab === 'function') {
+    ctx.syncUrlTab(tabId ? String(tabId) : '');
+    return;
+  }
+  if (typeof location === 'undefined' || typeof globalThis.history?.replaceState !== 'function') return;
+  try {
+    const raw = String(location.hash || '');
+    if (!raw.startsWith('#')) return;
+    const base = raw.split('?')[0];
+    const params = new URLSearchParams(raw.includes('?') ? raw.slice(raw.indexOf('?') + 1) : '');
+    if (tabId) params.set('tab', String(tabId));
+    else params.delete('tab');
+    const qs = params.toString();
+    const nextHash = qs ? `${base}?${qs}` : base;
+    if (nextHash !== raw) globalThis.history.replaceState(null, '', nextHash);
+  } catch (_) {}
+}
+
+// Strict P0 redaction guards shared by backup-summary and log export
+const UCI_SECRET_LINE_RE = /^\s*(?:option|list)\s+(?:password|passwd|key|psk|pre_shared_key|private_key|secret|token|auth_key|rpc_secret|api_secret|passphrase|webhook_url)\s+['"]?([^'"\s][^'"]*)['"]?\s*$/i;
+const REDACTED_VAL_RE = /^(?:\*{2,}|•{2,}|<redacted>|REDACTED|\[REDACTED\]|\[HIDDEN\]|hidden|masked|--|0|1|true|false|none|off|on)$/i;
+const PEM_KEY_RE = /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/;
+const RAW_TOKEN_RE = /\b(?:tskey-auth-[A-Za-z0-9_-]{8,}|Bearer\s+[A-Za-z0-9._~+/=-]{12,})\b/;
+
+export function isStrictRedacted(bk) {
+  return bk?.secrets_redacted === true;
+}
+
+export function hasUnredactedSecrets(text) {
+  const s = String(text || '');
+  if (!s) return false;
+  if (PEM_KEY_RE.test(s) || RAW_TOKEN_RE.test(s)) return true;
+  for (const line of s.split(/\r?\n/)) {
+    const m = UCI_SECRET_LINE_RE.exec(line);
+    if (!m) continue;
+    const val = String(m[1] || '').trim();
+    if (val && !REDACTED_VAL_RE.test(val)) return true;
+  }
+  return false;
+}
+
+export function sanitizeLogExport(text) {
+  return String(text || '')
+    .replace(/(\b(?:password|passwd|secret|token|psk|private_key|auth_key|api_key)\s*[=:]\s*)([^\s,;'"}\]]+)/gi, '$1[REDACTED]')
+    .replace(/(Authorization\s*:\s*Bearer\s+)([^\s]+)/gi, '$1[REDACTED]')
+    .replace(/\btskey-auth-[A-Za-z0-9_-]+/g, 'tskey-auth-[REDACTED]');
+}
 
 export const fld = (l, ...k) => h('div', { class: 'field' }, h('label', null, l), ...k);
 export const hint = (t) => h('span', { class: 'hint' }, t);

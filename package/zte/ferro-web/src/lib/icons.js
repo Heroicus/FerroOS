@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0-only
-// FerroOS 6.2.0 Apple Precision Hardware & Multi-Layer Vector Icon System (Pure DOM SVG, Zero Raster)
+// FerroOS 6.5 Precision Hardware & Multi-Layer Vector Icon System (Pure DOM SVG, Zero View Cycles)
 
 import { h, svgEl } from './dom.js';
 import { renderBespokeSvg } from './bespoke-svgs.js';
-import { renderOverviewAppIcon } from '../views/overview/brands.js';
+import { renderOverviewAppIcon } from './brand-icons.js';
 import { BRAND_ICON_SPECS, MONOGRAM_SPEC_MAP, matchAppIdentity } from './app-icons-map.js';
 
 export { renderBespokeSvg };
@@ -12,6 +12,7 @@ const on = (v) => /^(1|true|up|on)$/i.test(String(v ?? ''));
 const fiberRe = /pon|fiber|光|sc\/apc/i;
 const fttrRe = /fttr|olt/i;
 const sfpRe = /sfp/i;
+const GLASS_SHEEN_D = 'M0 6C0 2.7 2.7 0 6 0h12c3.3 0 6 2.7 6 6v4.5C16 12.2 8 12.2 0 10.5V6Z';
 
 function lineSvg(d, size = 20, cls = '', strokeWidth = 1.75, fillOpacity = 0) {
   return svgEl('svg', {
@@ -35,7 +36,7 @@ function lineSvg(d, size = 20, cls = '', strokeWidth = 1.75, fillOpacity = 0) {
 
 let _uidSeq = 0;
 
-// 1. Bespoke FerroOS Precision Brand Mark (unique gradient ID per inline instance)
+// 1. Bespoke FerroOS Precision Brand Mark (zero dark hexes; delegates to bespoke SVG pack)
 export function renderBrandLogoSvg({ size = 28, variant = 'brand', state = 'ok' } = {}) {
   const cls = [
     'sb-logo',
@@ -69,7 +70,6 @@ export function renderTopoNodeSvg(kind, size = 20) {
   return lineSvg(d, size, `topo-glyph is-${kind || 'wired'}`, 1.7, 0.12);
 }
 
-// 2b. Refined Shadcn Lucide Icon Badge for Row 1 Optical Topology (34x34 compact rounded-lg badge + 18px Lucide stroke icon)
 export function renderTopoBadgeSvg(kind, { size = 34, state = 'ok' } = {}) {
   const isDanger = state === 'danger';
   const isWarn = state === 'warn';
@@ -77,33 +77,9 @@ export function renderTopoBadgeSvg(kind, { size = 34, state = 'ok' } = {}) {
   const isFiber = kind === 'fiber';
   const isWired = kind === 'wired';
 
-  const bg = isDanger
-    ? 'var(--danger-soft)'
-    : isWarn
-      ? 'var(--warn-soft)'
-      : isMuted
-        ? 'var(--surface-2)'
-        : isFiber
-          ? 'var(--ok-soft)'
-          : 'var(--accent-soft)';
-  const fg = isDanger
-    ? 'var(--danger)'
-    : isWarn
-      ? 'var(--warn)'
-      : isMuted
-        ? 'var(--ink-3)'
-        : isFiber
-          ? 'var(--ok)'
-          : 'var(--accent)';
-  const bd = isDanger
-    ? 'var(--danger-line)'
-    : isWarn
-      ? 'var(--warn-line)'
-      : isMuted
-        ? 'var(--border)'
-        : isFiber
-          ? 'var(--ok-line)'
-          : 'var(--accent-line)';
+  const bg = isDanger ? 'var(--danger-soft)' : isWarn ? 'var(--warn-soft)' : isMuted ? 'var(--surface-2)' : isFiber ? 'var(--ok-soft)' : 'var(--accent-soft)';
+  const fg = isDanger ? 'var(--danger)' : isWarn ? 'var(--warn)' : isMuted ? 'var(--ink-3)' : isFiber ? 'var(--ok)' : 'var(--accent)';
+  const bd = isDanger ? 'var(--danger-line)' : isWarn ? 'var(--warn-line)' : isMuted ? 'var(--border)' : isFiber ? 'var(--ok-line)' : 'var(--accent-line)';
 
   const iconSize = Math.max(16, Math.min(20, Math.round(size * 0.56)));
   const icon = isFiber
@@ -127,22 +103,14 @@ export function renderTopoBadgeSvg(kind, { size = 34, state = 'ok' } = {}) {
 
 export const renderGatewayHeroSvg = () => renderTopoNodeSvg('router', 28);
 
-// 3. Mac Studio Anodized Silver Aluminum / Space-Titanium Physical Port Sockets (viewBox="0 0 64 40")
-// Never renders dead-black cavities in Light Mode: uses theme --sock-* anodized metal tokens.
+// 3. Anodized Aluminum / Space-Titanium Physical Port Sockets (viewBox="0 0 64 40")
 export function renderPortVisualSvg(rawName, up, speedMbps, extra = {}) {
   const name = String(rawName || '');
   const spd = Number(speedMbps || 0);
   const live = on(up);
   const fast = spd >= 2500 || /lan\s*1\b|2[.p]5g|2500/i.test(name);
   const id = `ps-${++_uidSeq}`;
-  const svg = svgEl('svg', {
-    width: 52,
-    height: 33,
-    viewBox: '0 0 64 40',
-    class: 'port-cad-svg port-svg',
-    'aria-hidden': 'true',
-    fill: 'none',
-  });
+  const svg = svgEl('svg', { width: 52, height: 33, viewBox: '0 0 64 40', class: 'port-cad-svg port-svg', 'aria-hidden': 'true', fill: 'none' });
   const add = (tag, attrs, ...ch) => svg.appendChild(svgEl(tag, attrs, ...ch));
 
   if (sfpRe.test(name)) {
@@ -152,9 +120,7 @@ export function renderPortVisualSvg(rawName, up, speedMbps, extra = {}) {
         svgEl('radialGradient', { id: `${id}-ls`, cx: '40%', cy: '38%', r: '62%' },
           svgEl('stop', { offset: '0%', 'stop-color': '#D1FAE5' }),
           svgEl('stop', { offset: '48%', 'stop-color': '#10B981' }),
-          svgEl('stop', { offset: '100%', 'stop-color': '#065F46' }),
-        ),
-      );
+          svgEl('stop', { offset: '100%', 'stop-color': '#065F46' })));
     }
     add('rect', { x: 3, y: 3.5, width: 58, height: 33, rx: 6.5, fill: 'var(--sock-bezel-top)', stroke: 'var(--sock-stroke)', 'stroke-width': 1 });
     add('rect', { x: 6.5, y: 7, width: 51, height: 26, rx: 3.8, fill: 'var(--sock-shell-top)', stroke: '#FFFFFF', 'stroke-opacity': 0.24, 'stroke-width': 0.7 });
@@ -174,19 +140,11 @@ export function renderPortVisualSvg(rawName, up, speedMbps, extra = {}) {
         svgEl('radialGradient', { id: `${id}-lo`, cx: '40%', cy: '38%', r: '62%' },
           svgEl('stop', { offset: '0%', 'stop-color': fttr ? '#E0F2FE' : '#D1FAE5' }),
           svgEl('stop', { offset: '48%', 'stop-color': fttr ? '#0EA5E9' : '#10B981' }),
-          svgEl('stop', { offset: '100%', 'stop-color': fttr ? '#0369A1' : '#065F46' }),
-        ),
-      );
+          svgEl('stop', { offset: '100%', 'stop-color': fttr ? '#0369A1' : '#065F46' })));
     }
     add('rect', { x: 3, y: 3.5, width: 58, height: 33, rx: 6.5, fill: 'var(--sock-bezel-top)', stroke: 'var(--sock-stroke)', 'stroke-width': 1 });
     add('rect', { x: 6.5, y: 7, width: 51, height: 26, rx: 4, fill: 'var(--sock-shell-bot)' });
-    add('path', {
-      d: 'M10.5 10.5h16.5v-1.8h10v1.8h16.5v19H10.5v-19Z',
-      fill: 'var(--sock-cavity-top)',
-      stroke: '#FFFFFF',
-      'stroke-opacity': 0.14,
-      'stroke-width': 0.75,
-    });
+    add('path', { d: 'M10.5 10.5h16.5v-1.8h10v1.8h16.5v19H10.5v-19Z', fill: 'var(--sock-cavity-top)', stroke: '#FFFFFF', 'stroke-opacity': 0.14, 'stroke-width': 0.75 });
     add('rect', { x: 12.5, y: 15, width: 4.5, height: 10, rx: 1.1, fill: 'var(--sock-shell-top)', opacity: 0.65 });
     add('rect', { x: 47, y: 15, width: 4.5, height: 10, rx: 1.1, fill: 'var(--sock-shell-top)', opacity: 0.65 });
     add('circle', { cx: 32, cy: 20, r: 7, fill: 'var(--ferrule-body)', stroke: '#0F172A', 'stroke-opacity': 0.22, 'stroke-width': 0.8 });
@@ -202,50 +160,16 @@ export function renderPortVisualSvg(rawName, up, speedMbps, extra = {}) {
       svgEl('linearGradient', { id: `${id}-gp`, x1: 0, y1: 0, x2: 0, y2: 1 },
         svgEl('stop', { offset: '0%', 'stop-color': '#FEF08A' }),
         svgEl('stop', { offset: '50%', 'stop-color': '#EAB308' }),
-        svgEl('stop', { offset: '100%', 'stop-color': '#A16207' }),
-      ),
-    );
+        svgEl('stop', { offset: '100%', 'stop-color': '#A16207' })));
     add('rect', { x: 3, y: 3.5, width: 58, height: 33, rx: 6.5, fill: 'var(--sock-bezel-top)', stroke: 'var(--sock-stroke)', 'stroke-width': 1 });
     add('rect', { x: 6.5, y: 7, width: 51, height: 26, rx: 4, fill: 'var(--sock-shell-top)', stroke: '#FFFFFF', 'stroke-opacity': 0.22, 'stroke-width': 0.7 });
-    add('path', {
-      d: 'M12.5 10h39v15.5h-8.5v4h-5.5v1.8h-11v-1.8h-5.5v-4h-8.5V10Z',
-      fill: 'var(--sock-cavity-top)',
-      stroke: '#FFFFFF',
-      'stroke-opacity': 0.12,
-      'stroke-width': 0.7,
-    });
-    for (let i = 0; i < 8; i++) {
-      add('rect', {
-        x: (18.2 + i * 3.8).toFixed(2),
-        y: 11,
-        width: 1.95,
-        height: 8.6,
-        rx: 0.75,
-        fill: `url(#${id}-gp)`,
-        opacity: live ? 1 : 0.78,
-      });
+    add('path', { d: 'M12.5 10h39v15.5h-8.5v4h-5.5v1.8h-11v-1.8h-5.5v-4h-8.5V10Z', fill: 'var(--sock-cavity-top)', stroke: '#FFFFFF', 'stroke-opacity': 0.12, 'stroke-width': 0.7 });
+    for (let i = 0; i < 8; i += 1) {
+      add('rect', { x: (18.2 + i * 3.8).toFixed(2), y: 11, width: 1.95, height: 8.6, rx: 0.75, fill: `url(#${id}-gp)`, opacity: live ? 1 : 0.78 });
     }
-    if (live) {
-      add('rect', {
-        x: 21,
-        y: 27,
-        width: 22,
-        height: 2.2,
-        rx: 1.1,
-        fill: fast ? 'var(--accent-blue)' : 'var(--accent-emerald)',
-        opacity: 0.92,
-      });
-    } else {
-      add('rect', {
-        x: 24,
-        y: 27.2,
-        width: 16,
-        height: 1.7,
-        rx: 0.85,
-        fill: 'var(--sock-shell-top)',
-        opacity: 0.45,
-      });
-    }
+    add('rect', live
+      ? { x: 21, y: 27, width: 22, height: 2.2, rx: 1.1, fill: fast ? 'var(--accent-blue)' : 'var(--accent-emerald)', opacity: 0.92 }
+      : { x: 24, y: 27.2, width: 16, height: 1.7, rx: 0.85, fill: 'var(--sock-shell-top)', opacity: 0.45 });
   }
   return svg;
 }
@@ -292,9 +216,7 @@ export function renderDeviceIconSvg(hostname, accessType, mldSta, category = '',
   if (size !== 32) attrs.style = { width: `${size}px`, height: `${size}px` };
   let pip = null;
   if (acc || on(mldSta)) {
-    const pipCls = on(mldSta) || /mlo/i.test(acc)
-      ? 'is-mlo'
-      : /fi|wlan|wireless|无线/i.test(acc) ? 'is-wifi' : 'is-wired';
+    const pipCls = on(mldSta) || /mlo/i.test(acc) ? 'is-mlo' : /fi|wlan|wireless|无线/i.test(acc) ? 'is-wifi' : 'is-wired';
     pip = h('i', { class: `ic-pip ${pipCls}` });
   }
   return h('span', attrs, lineSvg(DEV_PATHS[key], glyphSize, '', 1.65, 0.10), pip);
@@ -315,6 +237,7 @@ export const UI_ICONS = {
   flask: 'M12 3.5a8.5 8.5 0 1 0 0 17 8.5 8.5 0 0 0 0-17ZM12 9a3 3 0 1 0 0 6 3 3 0 0 0 0-6ZM12 6.5v2M12 15.5v2M6.5 12h2M15.5 12h2',
   store: 'M6 7.5h12l1 12a1.5 1.5 0 0 1-1.5 1.5h-11A1.5 1.5 0 0 1 5 19.5l1-12ZM9 7.5V6a3 3 0 0 1 6 0v1.5',
   blackbox: 'M12 3.5a8.5 8.5 0 1 0 0 17 8.5 8.5 0 0 0 0-17ZM12 9a3 3 0 1 0 0 6 3 3 0 0 0 0-6ZM12 6.5v2M12 15.5v2M6.5 12h2M15.5 12h2',
+  bell: 'M18 8a6 6 0 1 0-12 0c0 7-3 9-3 9h18s-3-2-3-9M13.73 21a2 2 0 0 1-3.46 0',
   more: 'M6 12a1.5 1.5 0 1 0 0 .01M12 12a1.5 1.5 0 1 0 0 .01M18 12a1.5 1.5 0 1 0 0 .01',
   latency: 'M2 12h5l3-8 4 16 3-8h5',
   stopwatch: 'M10 2h4M12 14l3-3M12 6a7.5 7.5 0 1 0 0 15 7.5 7.5 0 0 0 0-15Z',
@@ -352,15 +275,7 @@ export const UI_ICONS = {
   eye: dial + 'M2 12q10-14 20 0-10 14-20 0Z',
   eyeOff: 'M3 3l18 18M6 7q-2 1-4 5 6 9 14 6M10 5q7-1 12 7l-2 3M9 10q-1 5 5 5',
 };
-const aliases = {
-  clients: 'devices',
-  ping: 'latency',
-  pulse: 'latency',
-  rtt: 'latency',
-  download: 'down',
-  timer: 'stopwatch',
-  overview: 'grid',
-};
+const aliases = { clients: 'devices', ping: 'latency', pulse: 'latency', rtt: 'latency', download: 'down', timer: 'stopwatch', overview: 'grid' };
 
 export function renderUiIconSvg(name, size = 14, cls = '') {
   const key = aliases[name] || name;
@@ -370,65 +285,21 @@ export function renderUiIconSvg(name, size = 14, cls = '') {
 
 export const renderNavIconSvg = (name, cls = 'nav-ic') => renderUiIconSvg(name, 17, cls);
 
-// 6. Apple iOS 27 Multi-Layer Vector Brand & App-Store Squircle Icons (Zero Text-Block Placeholders!)
-const CAT_SPECS = [
-  [/加速|游戏|电竞|主机联机|game/i, '#0284C7', DEV_PATHS.game],
-  [/通话|实时音视频|语音|rtc|voip/i, '#14B8A6', 'M5 10v4M8.5 7v10M12 5v14M15.5 8v8M19 10v4'],
-  [/直播|推拉流|live|rtmp/i, '#F43F5E', 'M12 12a1.5 1.5 0 1 0 0 .01M8.5 8.5a5 5 0 0 0 0 7M15.5 8.5a5 5 0 0 1 0 7M5.5 5.5a9.2 9.2 0 0 0 0 13M18.5 5.5a9.2 9.2 0 0 1 0 13'],
-  [/影音|视频|流媒|音乐|media/i, '#0284C7', 'M4 7.5q0-2 2-2h12q2 0 2 2v9q0 2-2 2H6q-2 0-2-2ZM10 9.5l5 2.5-5 2.5Z'],
-  [/社交|通讯|chat|im/i, '#10B981', 'M6 17l-1.5 3 3.5-1A8 6.5 0 1 0 6 17Z'],
-  [/网页|浏览|搜索|https|http|quic/i, '#0071E3', UI_ICONS.globe],
-  [/文档|办公|协作|ssh|远程桌面/i, '#2563EB', 'M6 4h8l4 4v12H6ZM14 4v4h4M9 12h6M9 16h4'],
-  [/云盘|云同步|nas|同步|cloud|storage|存储/i, '#06B6D4', 'M7 18h10.5a3.5 3.5 0 0 0 .5-7A5.5 5.5 0 0 0 7.5 9.5 4 4 0 0 0 7 18Z'],
-  [/高速下载|下载|更新|ftp|cdn|download/i, '#2563EB', 'M12 5v10m-4-4 4 4 4-4M6 19h12'],
-  [/vpn|加密组网|异地组网|代理|隧道|tunnel|proxy|mesh/i, '#0F766E', UI_ICONS.shield],
-  [/bt|p2p|pcdn|电驴|种子|bittorrent|ed2k/i, '#DC2626', 'M7 7a2 2 0 1 0 0 4 2 2 0 0 0 0-4Zm10 0a2 2 0 1 0 0 4 2 2 0 0 0 0-4Zm-5 9a2 2 0 1 0 0 4 2 2 0 0 0 0-4ZM9 9h6M8 10.7l3 5.6M16 10.7l-3 5.6'],
-  [/ntp|dns|tcp|dhcp|系统控制|driver|kmod/i, '#475569', UI_ICONS.cpu],
-];
-
-const GLASS_SHEEN_D = 'M0 6C0 2.7 2.7 0 6 0h12c3.3 0 6 2.7 6 6v4.5C16 12.2 8 12.2 0 10.5V6Z';
-
+// 6. Multi-Layer Vector Brand & App-Store Squircle Icons
 function renderVectorSpecBadge(spec, size = 28) {
   const sheenOpacity = spec.sheen ?? 0.18;
-  const children = [
-    svgEl('rect', { width: 24, height: 24, rx: 6, fill: spec.bg }),
-  ];
-  if (sheenOpacity > 0) {
-    children.push(svgEl('path', { d: GLASS_SHEEN_D, fill: '#FFFFFF', 'fill-opacity': sheenOpacity }));
-  }
-  for (const [tag, attrs] of spec.shapes) {
-    children.push(svgEl(tag, attrs));
-  }
-  return svgEl('svg', {
-    width: size,
-    height: size,
-    viewBox: '0 0 24 24',
-    fill: 'none',
-    class: 'ferro-app-ic app-mini-svg',
-    'aria-hidden': 'true',
-  }, ...children);
+  const children = [svgEl('rect', { width: 24, height: 24, rx: 6, fill: spec.bg })];
+  if (sheenOpacity > 0) children.push(svgEl('path', { d: GLASS_SHEEN_D, fill: '#FFFFFF', 'fill-opacity': sheenOpacity }));
+  for (const [tag, attrs] of spec.shapes) children.push(svgEl(tag, attrs));
+  return svgEl('svg', { width: size, height: size, viewBox: '0 0 24 24', fill: 'none', class: 'ferro-app-ic app-mini-svg', 'aria-hidden': 'true' }, ...children);
 }
 
 function renderSolidCategoryBadge(accent, pathD, size = 28) {
-  return svgEl('svg', {
-    width: size,
-    height: size,
-    viewBox: '0 0 24 24',
-    fill: 'none',
-    class: 'ferro-app-ic app-mini-svg',
-    'aria-hidden': 'true',
-  },
+  return svgEl('svg', { width: size, height: size, viewBox: '0 0 24 24', fill: 'none', class: 'ferro-app-ic app-mini-svg', 'aria-hidden': 'true' },
     svgEl('rect', { width: 24, height: 24, rx: 6, fill: accent }),
     svgEl('path', { d: GLASS_SHEEN_D, fill: '#FFFFFF', 'fill-opacity': 0.18 }),
-    svgEl('g', {
-      transform: 'translate(3.6 3.6) scale(0.7)',
-      fill: 'none',
-      stroke: '#FFFFFF',
-      'stroke-width': 2.05,
-      'stroke-linecap': 'round',
-      'stroke-linejoin': 'round',
-    }, svgEl('path', { d: pathD })),
-  );
+    svgEl('g', { transform: 'translate(3.6 3.6) scale(0.7)', fill: 'none', stroke: '#FFFFFF', 'stroke-width': 2.05, 'stroke-linecap': 'round', 'stroke-linejoin': 'round' },
+      svgEl('path', { d: pathD })));
 }
 
 export function renderMonogramBadgeSvg(abbr, accent = '#0071E3', size = 40) {
@@ -441,7 +312,6 @@ export function renderMonogramBadgeSvg(abbr, accent = '#0071E3', size = 40) {
   if (byName && byName.glyph && Object.hasOwn(BRAND_ICON_SPECS, byName.glyph)) {
     return renderVectorSpecBadge(BRAND_ICON_SPECS[byName.glyph], size);
   }
-  // Clean vector module cube badge instead of ugly raw letter blocks
   return renderSolidCategoryBadge(accent || '#0071E3', UI_ICONS.layers, size);
 }
 

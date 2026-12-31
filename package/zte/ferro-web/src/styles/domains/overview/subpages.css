@@ -1,0 +1,56 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
+/* FerroOS 6.5.0 — Overview Subpages: System Resources & Active Connections */
+
+.resource-page { container: studio / inline-size; }
+.resource-pair { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; align-items: stretch; }
+.temperature-line { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
+.temperature-reading {
+  display: flex; flex-direction: column; gap: 6px; padding: 10px 12px;
+  border-radius: var(--r-md); background: var(--el-1-well); border: 1px solid var(--el-1-border);
+}
+.temperature-reading strong { font-size: 16px; font-weight: 700; color: var(--ink-1); }
+.temp-lbl { font-size: var(--t-caption); font-weight: var(--fw-med); color: var(--ink-2); }
+.temp-unit { font-size: var(--t-micro); color: var(--ink-3); }
+
+.storage-line { display: flex; flex-direction: column; gap: 12px; justify-content: center; height: 100%; }
+.space-meter {
+  display: flex; flex-direction: column; gap: 6px; padding: 10px 12px;
+  border-radius: var(--r-md); background: var(--el-1-well); border: 1px solid var(--el-1-border);
+  font-size: var(--t-caption); color: var(--ink-2);
+}
+.space-meter b { color: var(--ink-1); }
+
+.resource-identity { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px; }
+.resource-fact {
+  display: flex; flex-direction: column; gap: 4px; padding: 10px 12px;
+  border-radius: var(--r-md); background: var(--el-1-well); border: 1px solid var(--el-1-border); min-width: 0;
+}
+.resource-fact span { font-size: var(--t-micro); color: var(--ink-3); }
+.resource-fact strong { font-size: var(--t-body); font-weight: var(--fw-semi); color: var(--ink-1); overflow-wrap: anywhere; }
+
+/* Active Connections (#overview/connections) */
+.ov-conn-kpis.grid-6 { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 10px; }
+.ov-conn-client-sel { max-width: 220px; }
+.ov-tuple-ep { display: inline-block; max-width: 100%; overflow-wrap: anywhere; }
+
+/* App Modal Device List */
+.app-dev-list { display: flex; flex-direction: column; gap: 7px; }
+.app-dev-row {
+  display: flex; align-items: center; justify-content: space-between; gap: 10px;
+  padding: 8px 10px; border-radius: var(--r-sm); background: var(--el-1-row); border: 1px solid var(--el-1-border);
+}
+.adr-main { display: flex; align-items: center; gap: 9px; min-width: 0; flex: 1; }
+.adr-name { font-size: var(--t-caption); font-weight: var(--fw-semi); color: var(--ink-1); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.adr-sub { font-size: var(--t-micro); color: var(--ink-3); overflow-wrap: anywhere; }
+.adr-stat { flex: none; font-size: var(--t-micro); font-weight: var(--fw-semi); color: var(--ink-2); }
+
+@media (max-width: 960px) {
+  .ov-conn-kpis.grid-6 { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  .resource-identity { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+@media (max-width: 768px) {
+  .resource-pair { grid-template-columns: minmax(0, 1fr); }
+  .temperature-line { grid-template-columns: minmax(0, 1fr); }
+  .ov-conn-kpis.grid-6 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .ov-conn-client-sel { max-width: 100%; width: 100%; }
+}

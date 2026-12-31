@@ -6,7 +6,7 @@ import {
 } from '../../lib/ui-kit.js';
 import { svgEl as sEl } from '../../lib/dom.js';
 import { renderUiIconSvg } from '../../lib/icons.js';
-import { overviewLink, wanRates } from './link.js';
+import { overviewLink, wanRates } from '../../lib/link-state.js';
 import {
   overviewCache, OV_SQM_MODES, isReplayCtx,
   el, btn, pos, txt, cls, vis, setBadge, fmtClock, ghostNav, cardHead,
@@ -29,13 +29,20 @@ export function createTrafficCardCtrl(ctx, getVerdict) {
 
   const mkKpi = (c, ic, l) => {
     const v = el('span', 'mono', '0'), ue = el('span', 'sk-unit', 'bps');
-    return { v, u: ue, el: el('div', `speed-kpi${c ? ` ${c}` : ''}`, el('div', 'sk-head', el('span', 'sk-arrow', renderUiIconSvg(ic, 15)), l), el('div', 'sk-num', v, ue)) };
+    return {
+      v, u: ue,
+      el: el('div', `speed-kpi${c ? ` ${c}` : ''}`,
+        el('div', 'sk-head', el('span', 'sk-arrow', renderUiIconSvg(ic, 15)), l),
+        el('div', 'sk-num', v, ue)),
+    };
   };
   const kDl = mkKpi('', 'down', '实时下行'), kUl = mkKpi('is-up', 'up', '实时上行');
 
   const W = 600, H = 148, pT = 14, baseY = H - 8, midY = (pT + baseY) / 2, id = ++overviewCache.svgUid;
   const gD = `fDl${id}`, gU = `fUl${id}`;
-  const grad = (gid, c, op) => sEl('linearGradient', { id: gid, x1: 0, y1: 0, x2: 0, y2: 1 }, sEl('stop', { offset: '0%', 'stop-color': c, 'stop-opacity': op }), sEl('stop', { offset: '100%', 'stop-color': c, 'stop-opacity': '0.01' }));
+  const grad = (gid, c, op) => sEl('linearGradient', { id: gid, x1: 0, y1: 0, x2: 0, y2: 1 },
+    sEl('stop', { offset: '0%', 'stop-color': c, 'stop-opacity': op }),
+    sEl('stop', { offset: '100%', 'stop-color': c, 'stop-opacity': '0.01' }));
   const mkP = (a) => sEl('path', { d: '', ...a });
   const dlA = mkP({ fill: `url(#${gD})` }), ulA = mkP({ fill: `url(#${gU})` });
   const dlL = mkP({ fill: 'none', stroke: 'var(--chart-down)', 'stroke-width': 2.1, 'vector-effect': 'non-scaling-stroke' });
@@ -43,7 +50,7 @@ export function createTrafficCardCtrl(ctx, getVerdict) {
   const gl = (y, st, da) => sEl('line', { x1: 0, y1: y, x2: W, y2: y, stroke: st, ...(da ? { 'stroke-dasharray': da } : {}) });
   const svg = sEl('svg', { viewBox: `0 0 ${W} ${H}`, preserveAspectRatio: 'none' },
     sEl('defs', {}, grad(gD, 'var(--chart-down)', '0.22'), grad(gU, 'var(--chart-up)', '0.16')),
-    gl(pT, 'var(--line)', '4,4'), gl(midY, 'var(--line)', '4,4'), gl(baseY, 'var(--border)'), dlA, ulA, dlL, ulL);
+    gl(pT, 'var(--el-1-hairline)', '4,4'), gl(midY, 'var(--el-1-hairline)', '4,4'), gl(baseY, 'var(--el-1-border)'), dlA, ulA, dlL, ulL);
 
   const sTop = el('span', 'ov-scale-top', '250 Kbps');
   const sMid = el('span', 'ov-scale-mid', '125 Kbps');
@@ -58,9 +65,7 @@ export function createTrafficCardCtrl(ctx, getVerdict) {
   const tip = el('div', 'chart-tip', tipTs, tipDn, tipUl);
   [gV, gH, dDl, dUl, tip].forEach((n) => vis(n, false));
   const waveBox = h('div', {
-    class: 'chart-box optical-well',
-    tabindex: '0',
-    'aria-label': '实时吞吐波形',
+    class: 'chart-box optical-well', tabindex: '0', 'aria-label': '实时吞吐波形',
   }, svg, scale, gV, gH, dDl, dUl, tip);
 
   let pts = [], cDl = [], cUl = [], idx = -1;
@@ -80,7 +85,10 @@ export function createTrafficCardCtrl(ctx, getVerdict) {
     tip.style.left = xp > 56 ? '8px' : 'auto'; tip.style.right = xp > 56 ? 'auto' : '8px';
     [gV, gH, dDl, dUl, tip].forEach((e) => vis(e, true));
   };
-  const pick = (e) => { const r = waveBox.getBoundingClientRect?.(); if (r?.width && pts.length >= 2) show(Math.round(Math.max(0, Math.min(1, (e.clientX - r.left) / r.width)) * (pts.length - 1))); };
+  const pick = (e) => {
+    const r = waveBox.getBoundingClientRect?.();
+    if (r?.width && pts.length >= 2) show(Math.round(Math.max(0, Math.min(1, (e.clientX - r.left) / r.width)) * (pts.length - 1)));
+  };
   waveBox.addEventListener('pointermove', pick); waveBox.addEventListener('pointerdown', pick);
   waveBox.addEventListener('pointerleave', hide); waveBox.addEventListener('blur', hide);
   waveBox.addEventListener('keydown', (e) => {
@@ -95,8 +103,7 @@ export function createTrafficCardCtrl(ctx, getVerdict) {
   const statsStrip = el('div', 'ov-traffic-stats',
     el('span', 'ov-traffic-stat-item', '累计', statTotalVal),
     el('span', 'ov-traffic-stat-item', '峰值', statPeakVal),
-    btn('btn-link ov-traffic-stat-item', ['活跃连接 ', statConnVal], () => ctx.store.navigate('overview/connections'))
-  );
+    btn('btn-link ov-traffic-stat-item', ['活跃连接 ', statConnVal], () => ctx.store.navigate('overview/connections')));
 
   let qosCfg = overviewCache.qosCfg;
   let activeSqm = 'smart';
@@ -125,15 +132,12 @@ export function createTrafficCardCtrl(ctx, getVerdict) {
     try {
       const base = qosCfg || await ctx.api.get('/api/traffic/qos').catch(() => ({})) || {};
       const payload = {
-        enabled: mode.enabled,
-        profile: mode.id,
+        enabled: mode.enabled, profile: mode.id,
         upload_bit_s: Math.max(0, Number(base.upload_bit_s || 0)),
         download_bit_s: Math.max(0, Number(base.download_bit_s || 0)),
         autorate: mode.enabled ? mode.autorate : false,
         tcp_cc: String(base.tcp_cc || 'bbr'),
-        aql_mode: mode.aql_mode,
-        strict_q0: mode.strict_q0,
-        ecn: mode.ecn,
+        aql_mode: mode.aql_mode, strict_q0: mode.strict_q0, ecn: mode.ecn,
       };
       const res = await ctx.api.post('/api/traffic/qos', payload, { timeoutMs: 25000 });
       qosCfg = overviewCache.qosCfg = { ...base, ...payload };
@@ -150,27 +154,18 @@ export function createTrafficCardCtrl(ctx, getVerdict) {
   for (const mode of OV_SQM_MODES) {
     sqmBtns.set(mode.id, btn('ov-sqm-pill', mode.label, () => applySqmQuick(mode), { title: `一键切换 SQM 场景：${mode.label}` }));
   }
-  const sqmBar = el('div', 'ov-sqm-bar',
-    el('span', 'ov-sqm-label', 'SQM 场景'),
-    el('div', 'ov-sqm-pills', ...sqmBtns.values()));
+  const sqmBar = el('div', 'ov-sqm-bar', el('span', 'ov-sqm-label', 'SQM 场景'), el('div', 'ov-sqm-pills', ...sqmBtns.values()));
   syncSqmButtons();
 
-  const speedPairRow = el('div', 'flat-metrics-2 ov-speed-pair', kDl.el, kUl.el);
-  const body = el('div', 'traffic-body', speedPairRow, waveBox, statsStrip, sqmBar);
-  const card = renderCard(
-    cardHead('实时流量驾驶舱', bdg, ghostNav(ctx, 'traffic/history', '流量统计 →')),
-    body,
-    null,
-    'ov-span-12 ov-traffic-card'
-  );
+  const body = el('div', 'traffic-body', el('div', 'flat-metrics-2 ov-speed-pair', kDl.el, kUl.el), waveBox, statsStrip, sqmBar);
+  const card = renderCard(cardHead('实时流量驾驶舱', bdg, ghostNav(ctx, 'traffic/history', '流量统计 →')), body, null, 'ov-span-12 ov-traffic-card');
   const setP = (l, a, c) => { const d = bezierPath(c, pT, baseY); l.setAttribute('d', d); a.setAttribute('d', `${d} L ${W},${baseY} L 0,${baseY} Z`); };
 
   function updateBadge(ov) {
     const home = ov?.home || {}, wan = home.wan || {};
     const wanState = overviewLink(home, getVerdict());
-    const netUp = wanState.up;
     const wIf = String(wan.ifname || '').trim();
-    setBadge(bdg, wanState.tone === 'ok' ? 'info' : wanState.tone, netUp && wanState.tone === 'ok' ? (wIf ? `WAN · ${wIf}` : '实时采样') : wanState.label);
+    setBadge(bdg, wanState.tone === 'ok' ? 'info' : wanState.tone, wanState.up && wanState.tone === 'ok' ? (wIf ? `WAN · ${wIf}` : '实时采样') : wanState.label);
   }
 
   function updateQos(cfg) {
@@ -186,23 +181,24 @@ export function createTrafficCardCtrl(ctx, getVerdict) {
     const m = extractSys(ov), wan = ov?.home?.wan || {};
     const s = syncTraffic(ov), last = s[s.length - 1] || { rx: 0, tx: 0 };
     const rates = wanRates(ov);
-    const shown = n => n == null ? { val: '--', unit: '' } : fmtSpeedPair(n);
+    const shown = (n) => (n == null ? { val: '--', unit: '' } : fmtSpeedPair(n));
     const dn = shown(rates.down), up = shown(rates.up);
-    txt(kDl.v, dn.val); txt(kDl.u, dn.unit); kDl.el.title = '累计 ' + fmtBytes(wan.rx_bytes);
-    txt(kUl.v, up.val); txt(kUl.u, up.unit); kUl.el.title = '累计 ' + fmtBytes(wan.tx_bytes);
+    txt(kDl.v, dn.val); txt(kDl.u, dn.unit); kDl.el.title = `累计 ${fmtBytes(wan.rx_bytes)}`;
+    txt(kUl.v, up.val); txt(kUl.u, up.unit); kUl.el.title = `累计 ${fmtBytes(wan.tx_bytes)}`;
 
     pts = s.length >= 2 ? s : [{ rx: last.rx, tx: last.tx, ts: '' }, { rx: last.rx, tx: last.tx, ts: '' }];
     let pRx = 0, pTx = 0;
     pts.forEach((p) => { if (p.rx > pRx) pRx = p.rx; if (p.tx > pTx) pTx = p.tx; });
     const t = Math.max(250_000, Math.max(pRx, pTx) * 1.15), pw = 10 ** Math.floor(Math.log10(t)), f = t / pw;
     const maxV = (f <= 1 ? 1 : f <= 2 ? 2 : f <= 5 ? 5 : 10) * pw;
-    const xAt = (i) => (pts.length <= 1 ? 0 : (i / (pts.length - 1)) * W), yAt = (v) => pT + (1 - Math.min(1, v / maxV)) * (baseY - pT);
+    const xAt = (i) => (pts.length <= 1 ? 0 : (i / (pts.length - 1)) * W);
+    const yAt = (v) => pT + (1 - Math.min(1, v / maxV)) * (baseY - pT);
     cDl = pts.map((p, i) => [xAt(i), yAt(p.rx)]); cUl = pts.map((p, i) => [xAt(i), yAt(p.tx)]);
     setP(dlL, dlA, cDl); setP(ulL, ulA, cUl);
     const t1 = fmtSpeedPair(maxV), t2 = fmtSpeedPair(maxV / 2);
     txt(sTop, `${t1.val} ${t1.unit}`); txt(sMid, `${t2.val} ${t2.unit}`);
     const pkD = fmtSpeedPair(pRx), pkU = fmtSpeedPair(pTx);
-    waveBox.title = '窗口峰值 ↓ ' + pkD.val + ' ' + pkD.unit + ' / ↑ ' + pkU.val + ' ' + pkU.unit;
+    waveBox.title = `窗口峰值 ↓ ${pkD.val} ${pkD.unit} / ↑ ${pkU.val} ${pkU.unit}`;
     txt(statTotalVal, `↓ ${fmtBytes(wan.rx_bytes)} / ↑ ${fmtBytes(wan.tx_bytes)}`);
     txt(statPeakVal, `↓ ${pkD.val}${pkD.unit} / ↑ ${pkU.val}${pkU.unit}`);
     txt(statConnVal, `${m.ctTot} 条`);

@@ -1,0 +1,301 @@
+// SPDX-License-Identifier: GPL-2.0-only
+// FerroOS 6.5.0 FTTR Multi-Sub-ONT Batch Operations Bar & Strict Payload/Result Validators
+// Layer 1 (fixes buildBatchPayload null/'' -> 0 bug and summarizeBatchResult({}) false ok bug).
+
+import { h, clearEl, renderAlert as alrt, renderBadge as bdg } from '../../lib/ui-kit.js';
+import { normalizeOnuId, parseStrictOnuId } from './shared/device-identity.js';
+import { assertWirelessOk } from './shared/receipts.js';
+
+export const FTTR_BATCH_API = '/api/wireless/fttr/batch';
+
+const mkBtn = (label, cls, dis, onClick) =>
+  h('button', { type: 'button', class: cls ? `btn ${cls}` : 'btn', disabled: Boolean(dis), onClick }, label);
+const row = (gap, ...ch) =>
+  h('div', { class: 'row', style: { gap: `${gap}px`, flexWrap: 'wrap', alignItems: 'center' } }, ...ch);
+const spread = (gap, ...ch) =>
+  h('div', { class: 'spread', style: { gap: `${gap}px`, flexWrap: 'wrap', alignItems: 'center' } }, ...ch);
+const fld = (label, el, hint) =>
+  h('div', { class: 'field' }, h('label', null, label), el, hint ? h('small', { class: 'hint' }, hint) : null);
+
+export function buildBatchPayload(op, onuIds, params = {}) {
+  const validOps = new Set(['led_on', 'led_off', 'reboot', 'wireless_sync', 'iptv_bind']);
+  if (!validOps.has(op)) {
+    throw new Error(`不支持的批量操作类型：${op}`);
+  }
+  const cleanIds = [];
+  for (const raw of Array.isArray(onuIds) ? onuIds : []) {
+    const n = parseStrictOnuId(raw);
+    if (n !== null && !cleanIds.includes(n)) {
+      cleanIds.push(n);
+    }
+  }
+  if (!cleanIds.length) {
+    throw new Error('请至少选择一台从光猫');
+  }
+  const payload = {
+    action: 'batch_action',
+    onu_ids: cleanIds,
+    op,
+  };
+  if (op === 'reboot') {
+    payload.confirm = Boolean(params.confirm);
+  } else if (op === 'iptv_bind') {
+    const port = Number(params.port);
+    if (!Number.isInteger(port) || port < 1 || port > 8) {
+      throw new Error('LAN 端口号必须在 1 至 8 之间');
+    }
+    const enabled = Boolean(params.enabled);
+    const p = { port, enabled };
+    if (enabled) {
+      const vid = Number(params.vlan_id);
+      if (!Number.isInteger(vid) || vid < 1 || vid > 4094) {
+        throw new Error('IPTV VLAN ID 必须在 1 至 4094 之间');
+      }
+      p.vlan_id = vid;
+      if (params.multicast_vlan !== undefined && params.multicast_vlan !== null && String(params.multicast_vlan).trim() !== '') {
+        const mv = Number(params.multicast_vlan);
+        if (!Number.isInteger(mv) || mv < 1 || mv > 4094) {
+          throw new Error('组播 VLAN ID 必须在 1 至 4094 之间');
+        }
+        p.multicast_vlan = mv;
+      }
+    }
+    payload.params = p;
+  }
+  return payload;
+}
+
+export function summarizeBatchResult(res) {
+  const results = Array.isArray(res?.results) ? res.results : [];
+  const hasExplicitTotal = res?.total !== null && res?.total !== undefined && res?.total !== '' && Number.isFinite(Number(res.total));
+  const total = hasExplicitTotal ? Number(res.total) : results.length;
+  const succeeded = res?.succeeded != null && Number.isFinite(Number(res.succeeded))
+    ? Number(res.succeeded)
+    : results.filter((r) => r?.ok).length;
+  const unsupported = res?.unsupported != null && Number.isFinite(Number(res.unsupported))
+    ? Number(res.unsupported)
+    : results.filter((r) => !r?.ok && r?.supported === false).length;
+  const failed = res?.failed != null && Number.isFinite(Number(res.failed))
+    ? Number(res.failed)
+    : results.filter((r) => !r?.ok && r?.supported !== false).length;
+
+  if (!hasExplicitTotal && results.length === 0) {
+    return {
+      tone: 'warn',
+      total: 0,
+      succeeded: 0,
+      unsupported: 0,
+      failed: 0,
+      empty: true,
+      summary: '批量执行回执为空，请刷新核对各从光猫状态',
+      items: [],
+    };
+  }
+
+  const tone = failed > 0
+    ? (succeeded > 0 ? 'warn' : 'danger')
+    : unsupported > 0 || total === 0
+      ? 'warn'
+      : 'ok';
+  const parts = [`成功 ${succeeded}/${total} 台`];
+  if (unsupported > 0) parts.push(`不支持 ${unsupported} 台`);
+  if (failed > 0) parts.push(`失败 ${failed} 台`);
+  return {
+    tone,
+    total,
+    succeeded,
+    unsupported,
+    failed,
+    empty: false,
+    summary: `批量操作完成：${parts.join('，')}`,
+    items: results.map((r) => ({
+      onu_id: parseStrictOnuId(r?.onu_id) ?? 0,
+      status: String(r?.status || (r?.ok ? 'ok' : r?.supported === false ? 'unsupported' : 'failed')),
+      transport: String(r?.transport || ''),
+      reason: String(r?.reason || ''),
+    })),
+  };
+}
+
+export function renderFttrBatchToolbar(ctx, {
+  onus = [],
+  isReplay = false,
+  selectedIds = new Set(),
+  initialResult = null,
+  onBatchResult = null,
+  onSelectionChange = null,
+  onDone = null,
+}) {
+  const allIds = onus.map(normalizeOnuId).filter((id) => id !== null);
+  const onlineIds = onus
+    .filter((o) => Boolean(o?.online) && !o?.blocked)
+    .map(normalizeOnuId)
+    .filter((id) => id !== null);
+
+  const countBdg = bdg(selectedIds.size > 0 ? 'info' : 'muted', `已选 ${selectedIds.size} / ${allIds.length} 台`);
+  const onlineCapBdg = bdg('muted', `在线可选 ${onlineIds.length} 台`);
+  const resultSlot = h('div', { class: 'stack', style: { gap: '6px' } });
+
+  const actionBtns = [];
+  const syncSelectionUi = () => {
+    countBdg.className = `badge badge-${selectedIds.size > 0 ? 'info' : 'muted'}`;
+    countBdg.textContent = `已选 ${selectedIds.size} / ${allIds.length} 台`;
+    for (const b of actionBtns) {
+      b.disabled = Boolean(isReplay || selectedIds.size === 0);
+    }
+  };
+
+  const paintBatchBreakdown = (res) => {
+    clearEl(resultSlot);
+    if (!res) return;
+    const sum = summarizeBatchResult(res);
+    const chips = sum.items.map((it) => {
+      const tone = it.status === 'ok' ? 'ok' : it.status === 'unsupported' ? 'warn' : 'danger';
+      const label = it.status === 'ok'
+        ? `ONU #${it.onu_id} 成功`
+        : it.status === 'unsupported'
+          ? `ONU #${it.onu_id} 不支持${it.reason ? `（${it.reason}）` : ''}`
+          : `ONU #${it.onu_id} 失败${it.reason ? `（${it.reason}）` : ''}`;
+      return bdg(tone, label);
+    });
+    const dismissB = mkBtn('关闭明细', 'btn-sm btn-ghost', false, () => {
+      if (onBatchResult) onBatchResult(null);
+      clearEl(resultSlot);
+    });
+    resultSlot.appendChild(
+      alrt(
+        sum.tone,
+        spread(8, h('span', null, sum.summary), dismissB),
+        chips.length ? row(6, ...chips) : null
+      )
+    );
+  };
+
+  const execBatch = async (op, params, btnEl, busyTxt) => {
+    let payload;
+    try {
+      payload = buildBatchPayload(op, [...selectedIds], params);
+    } catch (err) {
+      ctx.store?.toast?.(String(err?.message || err), 'warn');
+      return;
+    }
+    const prevTxt = btnEl ? btnEl.textContent : '';
+    if (btnEl) { btnEl.disabled = true; btnEl.textContent = busyTxt; }
+    try {
+      const res = assertWirelessOk(
+        await ctx.api.post(FTTR_BATCH_API, payload, { timeoutMs: 60000 }),
+        `批量操作 ${op} 失败`
+      );
+      const sum = summarizeBatchResult(res);
+      if (onBatchResult) onBatchResult(res);
+      paintBatchBreakdown(res);
+      ctx.store?.toast?.(sum.summary, sum.tone, 4500);
+      if (onDone) await onDone();
+    } catch (err) {
+      ctx.store?.toast?.(`批量操作失败：${err?.message || err}`, 'danger');
+    } finally {
+      if (btnEl) {
+        btnEl.textContent = prevTxt;
+        btnEl.disabled = Boolean(isReplay || selectedIds.size === 0);
+      }
+    }
+  };
+
+  const openBatchIptvModal = (triggerBtn) => {
+    if (selectedIds.size === 0) return;
+    const selectedOnus = onus.filter((o) => selectedIds.has(normalizeOnuId(o)));
+    const detectedMax = selectedOnus.reduce((mx, o) => Math.max(mx, Array.isArray(o?.unis) ? o.unis.length : 0), 0);
+    const maxPorts = Math.max(4, Math.min(8, detectedMax || 8));
+    const portSel = h('select', { class: 'select' },
+      ...Array.from({ length: maxPorts }, (_, i) => i + 1).map((p) => h('option', { value: String(p), selected: p === 4 }, `LAN${p}`))
+    );
+    portSel.value = '4';
+    const modeSel = h('select', { class: 'select' },
+      h('option', { value: 'bind', selected: true }, '绑定 IPTV VLAN'),
+      h('option', { value: 'unbind' }, '解除 IPTV 绑定')
+    );
+    modeSel.value = 'bind';
+    const vlanIn = h('input', { type: 'number', class: 'input', min: 1, max: 4094, value: '43' });
+    const mcastIn = h('input', { type: 'number', class: 'input', min: 1, max: 4094, placeholder: '可选组播 VLAN' });
+    const syncIptvInputs = () => {
+      const unbind = modeSel.value === 'unbind';
+      vlanIn.disabled = unbind;
+      mcastIn.disabled = unbind;
+    };
+    modeSel.addEventListener('change', syncIptvInputs);
+    syncIptvInputs();
+
+    const okB = mkBtn(`对 ${selectedIds.size} 台从猫执行`, 'btn-primary', isReplay, async () => {
+      const enabled = modeSel.value === 'bind';
+      const params = { port: Number(portSel.value), enabled };
+      if (enabled) {
+        params.vlan_id = Number(vlanIn.value);
+        if (String(mcastIn.value || '').trim() !== '') params.multicast_vlan = Number(mcastIn.value);
+      }
+      ctx.store?.closeModal?.();
+      await execBatch('iptv_bind', params, triggerBtn, '批量绑定中…');
+    });
+
+    ctx.store?.openModal?.(
+      '批量 IPTV 端口绑定',
+      h('div', { class: 'stack', style: { gap: '10px' } },
+        alrt('info', `目标从光猫：${[...selectedIds].map((id) => `#${id}`).join('、')}`, '将逐台下发从光猫网口 VLAN 规则并返回每台设备的执行明细。'),
+        h('div', { class: 'grid-2' },
+          fld('目标 LAN 口', portSel),
+          fld('操作模式', modeSel),
+          fld('IPTV VLAN ID (1–4094)', vlanIn),
+          fld('组播 VLAN (可选)', mcastIn))),
+      row(8, mkBtn('取消', '', false, () => ctx.store?.closeModal?.()), okB)
+    );
+  };
+
+  const openBatchRebootModal = (triggerBtn) => {
+    if (selectedIds.size === 0) return;
+    const idsText = [...selectedIds].map((id) => `#${id}`).join('、');
+    const okB = mkBtn(`确认重启 ${selectedIds.size} 台从猫`, 'btn-danger', isReplay, async () => {
+      ctx.store?.closeModal?.();
+      await execBatch('reboot', { confirm: true }, triggerBtn, '批量重启中…');
+    });
+    ctx.store?.openModal?.(
+      '批量软重启从光猫',
+      alrt('warn', `确认对 ${selectedIds.size} 台从光猫 (${idsText}) 下发远程软重启？`, '从光猫将在 20–60 秒内重启并自动重连，期间关联终端将短暂断连或漫游。'),
+      row(8, mkBtn('取消', '', false, () => ctx.store?.closeModal?.()), okB)
+    );
+  };
+
+  const selAllB = mkBtn('全选', 'btn-sm btn-ghost', allIds.length === 0, () => {
+    selectedIds.clear();
+    for (const id of allIds) selectedIds.add(id);
+    onSelectionChange?.();
+    syncSelectionUi();
+  });
+  const selOnlineB = mkBtn('仅选在线', 'btn-sm btn-ghost', onlineIds.length === 0, () => {
+    selectedIds.clear();
+    for (const id of onlineIds) selectedIds.add(id);
+    onSelectionChange?.();
+    syncSelectionUi();
+  });
+  const selNoneB = mkBtn('清空', 'btn-sm btn-ghost', false, () => {
+    selectedIds.clear();
+    onSelectionChange?.();
+    syncSelectionUi();
+  });
+
+  const ledOffB = mkBtn('批量关灯', 'btn-sm', isReplay || selectedIds.size === 0, () => execBatch('led_off', {}, ledOffB, '关灯中…'));
+  const ledOnB = mkBtn('批量开灯', 'btn-sm', isReplay || selectedIds.size === 0, () => execBatch('led_on', {}, ledOnB, '开灯中…'));
+  const syncB = mkBtn('批量同步 Wi-Fi', 'btn-sm btn-primary', isReplay || selectedIds.size === 0, () => execBatch('wireless_sync', {}, syncB, '同步中…'));
+  const iptvB = mkBtn('批量 IPTV 绑定', 'btn-sm', isReplay || selectedIds.size === 0, () => openBatchIptvModal(iptvB));
+  const rebootB = mkBtn('批量重启', 'btn-sm btn-danger', isReplay || selectedIds.size === 0, () => openBatchRebootModal(rebootB));
+  actionBtns.push(ledOffB, ledOnB, syncB, iptvB, rebootB);
+
+  if (initialResult) paintBatchBreakdown(initialResult);
+
+  const el = h('div', { class: 'fttr-batch-bar', 'data-fttr-batch': '1' },
+    spread(8,
+      row(6, h('strong', { class: 'sub-head' }, '多从光猫批量操作'), countBdg, onlineCapBdg, selAllB, selOnlineB, selNoneB),
+      row(6, ledOffB, ledOnB, syncB, iptvB, rebootB)),
+    resultSlot
+  );
+  el._syncSelectionUi = syncSelectionUi;
+  return el;
+}

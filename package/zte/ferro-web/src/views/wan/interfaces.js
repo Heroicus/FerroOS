@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
-// FerroOS 6.2.0 Dual-Stack Network Interfaces & Device Ports — Tab Orchestrator
+// FerroOS 6.5.0 Dual-Stack Network Interfaces & Physical Ports Studio (2-Tab Orchestrator)
 
 import { readout } from '../../lib/readout.js';
 import { createCircuitPanel } from '../../lib/workbench.js';
@@ -28,6 +28,7 @@ import {
   parseList,
   renderErrorBox,
   resolveRouteTab,
+  syncWanTabUrl,
 } from './common.js';
 import { createPortVlanCard } from './port-vlan.js';
 import {
@@ -46,14 +47,12 @@ import {
   validateDeviceName,
   zoneMeta,
 } from './interfaces-helpers.js';
-import {
-  openCreateModal,
-  openEditModal,
-} from './interfaces-editor.js';
+import { openCreateModal, openEditModal } from './interfaces-editor.js';
 import {
   renderDevicesTab,
   renderIpv6Access,
   renderNetworkGlobals,
+  renderSfpCard,
 } from './interfaces-devices.js';
 
 export {
@@ -131,16 +130,16 @@ function renderIfaceRow(ctx, iface, data, devs, devMap, onReload, legacyV6) {
     : legacyV6 ? (managedIface ? renderBadge('muted', '受托管') : line ? h('span', { class: 'hint' }, '由宽带线路管理')
       : renderButton('编辑', 'btn-sm btn-primary', () => openEditModal(ctx, iface, data, devs, onReload), { disabled: dis }))
     : h('div', { class: 'row iface-actions' },
-    iface.name === 'lan' ? renderButton('局域网设置 →', 'btn-sm', () => ctx.store.navigate('services/lan')) : null,
-    !isCritical && !line ? pBtn : null,
-    managedIface ? renderBadge('muted', '受托管') : !line && !(protectedIface && tAct === 'stop') ? tBtn : null,
-    isPpp && !line ? renderButton('拨号日志', 'btn-sm', () => openDialLogModal(ctx, iface.name)) : null,
-    !managedIface ? renderButton('编辑', 'btn-sm btn-primary', () => openEditModal(ctx, iface, data, devs, onReload),
-      { disabled: dis, title: line ? '高级配置：MTU、DNS、协议扩展与防火墙' : null }) : null,
-    !line && !managedIface && !core && !protectedIface ? renderButton('删除', 'btn-sm btn-danger', () => openConfirmModal(ctx, {
-      title: `删除接口 · ${iface.name.toUpperCase()}`, summary: `确认删除「${iface.name.toUpperCase()}」？`, detail: '删除后将重载网络服务。', confirmLabel: '确认删除', danger: true,
-      onConfirm: async () => { try { await ctx.api.post('/api/wan/interfaces', { action: 'delete', name: iface.name }, { timeoutMs: WAN_WRITE_TIMEOUT_MS }); ctx.store.toast(`已删除 ${iface.name.toUpperCase()}`, 'ok'); await onReload(); } catch (e) { ctx.store.toast(`删除失败：${e?.message || e}`, 'danger'); } },
-    }), { disabled: dis }) : null);
+      iface.name === 'lan' ? renderButton('局域网设置 →', 'btn-sm', () => ctx.store.navigate('services/lan')) : null,
+      !isCritical && !line ? pBtn : null,
+      managedIface ? renderBadge('muted', '受托管') : !line && !(protectedIface && tAct === 'stop') ? tBtn : null,
+      isPpp && !line ? renderButton('拨号日志', 'btn-sm', () => openDialLogModal(ctx, iface.name)) : null,
+      !managedIface ? renderButton('编辑', 'btn-sm btn-primary', () => openEditModal(ctx, iface, data, devs, onReload),
+        { disabled: dis, title: line ? '高级配置：MTU、DNS、协议扩展与防火墙' : null }) : null,
+      !line && !managedIface && !core && !protectedIface ? renderButton('删除', 'btn-sm btn-danger', () => openConfirmModal(ctx, {
+        title: `删除接口 · ${iface.name.toUpperCase()}`, summary: `确认删除「${iface.name.toUpperCase()}」？`, detail: '删除后将重载网络服务。', confirmLabel: '确认删除', danger: true,
+        onConfirm: async () => { try { await ctx.api.post('/api/wan/interfaces', { action: 'delete', name: iface.name }, { timeoutMs: WAN_WRITE_TIMEOUT_MS }); ctx.store.toast(`已删除 ${iface.name.toUpperCase()}`, 'ok'); await onReload(); } catch (e) { ctx.store.toast(`删除失败：${e?.message || e}`, 'danger'); } },
+      }), { disabled: dis }) : null);
 
   rowEl = h('tr', { class: 'iface-card' },
     h('td', { 'data-label': '逻辑接口' },
@@ -170,13 +169,14 @@ function renderLogicalInterfacesSection(ctx, ifaces, data, devs, devMap, onReloa
   const upCnt = ifaces.filter(isUp).length;
   const lanIf = ifaces.find((i) => i.name === 'lan');
   const wanIf = ifaces.find((i) => i.name === 'wan') || ifaces.find((i) => String(i.zone || '').toLowerCase() === 'wan' && isUp(i));
-  const brCnt = devs.filter((d) => d.type === 'bridge').length;
+  const pdIf = ifaces.find((i) => i.v6Status.pd);
+  const pdPrefix = pdIf?.v6Status?.prefixes?.[0] || '';
 
-  const summary = h('div', { class: 'flat-metrics-4 stat-grid' },
+  const summary = h('div', { class: 'iface-kpi-grid' },
     renderStatTile('逻辑接口在线', `${upCnt} / ${ifaces.length}`, '含内外网接口与系统专网通道', upCnt > 0 ? 'ok' : 'neutral'),
     renderStatTile('局域网网关 (LAN)', lanIf?.ipaddr || '--', lanIf?.device ? `绑定网桥 ${lanIf.device}` : '内网管理与终端接入', lanIf?.ipaddr && isUp(lanIf) ? 'ok' : 'neutral'),
     renderStatTile('主广域网出口 (WAN)', wanIf?.ipaddr || (wanIf ? (PROTO_LBL[wanIf.proto] || wanIf.proto) : '--'), wanIf?.device ? `上联设备 ${wanIf.device}` : '支持双栈与多拨', wanIf && isUp(wanIf) ? 'info' : 'neutral'),
-    renderStatTile('底层设备与网桥', `${devs.length} 个`, `${brCnt} 个二层网桥已配置`, 'info'));
+    renderStatTile('IPv6 前缀委派 (PD)', pdPrefix || (pdIf ? '已下发' : '未确认'), pdIf ? `来自 ${pdIf.name.toUpperCase()}` : `${devs.length} 个底层设备`, pdIf ? 'ok' : 'neutral'));
 
   const tableBody = ifaces.length
     ? h('div', { class: 'table-wrap' },
@@ -200,7 +200,7 @@ function renderLogicalInterfacesSection(ctx, ifaces, data, devs, devMap, onReloa
 }
 
 export async function renderInterfacesTab(ctx, subRoute = '') {
-  const wrap = h('div', { class: 'stack' }), dis = ctx.api.isReplayMode();
+  const wrap = h('div', { class: 'stack iface-studio' }), dis = ctx.api.isReplayMode();
   const circuits = subRoute === 'interfaces' || subRoute === 'ipv6' ? createCircuitPanel(ctx, 'interfaces') : null;
   let frame;
   const content = circuits ? h('div', { class: 'stack' }) : wrap;
@@ -218,31 +218,35 @@ export async function renderInterfacesTab(ctx, subRoute = '') {
     ], res.tunnels, '未配置隧道接口');
   });
 
-  // Keep form and disclosure nodes mounted while status snapshots change.
-  const logical = h('div', { class: 'stack' }), devices = h('div', { class: 'stack' });
+  // Tab 2 locked hierarchy: 1. 2.5G SFP/LAN1 combo card -> 2. RJ45 Backplane + Port-VLAN matrix -> 3. Devices table
+  const logical = h('div', { class: 'stack' });
+  const sfpHost = h('div', { class: 'stack' });
+  const devicesHost = h('div', { class: 'stack' });
   const portVlan = createPortVlanCard(ctx, () => load());
-  const devicesPane = h('div', { class: 'stack' }, devices, portVlan.el);
+  const devicesPane = h('div', { class: 'stack' }, sfpHost, portVlan.el, devicesHost);
   const globalsHost = h('div'), access = h('div'), warning = h('div'), count = renderBadge('muted', '—');
   const main = h('div', { class: 'stack' }, logical, access, tunnels, globalsHost);
   let globals = null, globalKey = '', generation = 0, liveRevision = 0, sfpDraft = '';
   let devs = [], ifaces = [], devMap = new Map();
+
   const btns = SUB_TABS.map(([id, label]) => h('button', {
     type: 'button', role: 'tab', onClick: () => {
       if (tab === id) return;
       if (tab === 'interfaces') tunnels.open = false;
       tab = id;
+      syncWanTabUrl(tab, 'wan/interfaces', ctx);
       draw();
     },
   }, label));
-  const tabs = h('div', { class: 'spread', style: { gap: '10px', flexWrap: 'wrap' } },
-    h('div', { class: 'sym-subtabs subtabs', role: 'tablist' }, ...btns),
+  const tabs = h('div', { class: 'iface-tab-bar' },
+    h('div', { class: 'sym-subtabs subtabs', role: 'tablist', 'aria-label': '接口与端口分区' }, ...btns),
     h('div', { class: 'row', style: { gap: '8px' } }, dis ? renderBadge('info', '只读回放') : null, count));
   const pane = h('div');
   const place = (host, node) => { patchChildren(host, node ? [node] : []); };
   content.appendChild(warning);
   content.appendChild(tabs);
   content.appendChild(pane);
-  devices.addEventListener('change', (e) => {
+  sfpHost.addEventListener('change', (e) => {
     if (e.target.matches?.('.sfp-select')) sfpDraft = e.target.value;
   });
 
@@ -255,9 +259,13 @@ export async function renderInterfacesTab(ctx, subRoute = '') {
     const current = tab === 'interfaces' ? main : devicesPane;
     if (pane.firstChild !== current) { clearEl(pane); pane.appendChild(current); }
     if (tab === 'devices') {
-      place(devices, renderDevicesTab(ctx, data, devs, wm, () => { load(); portVlan.refresh(); }));
+      const reloadBoth = () => { load(); portVlan.refresh(); };
+      const sfpCard = renderSfpCard(ctx, data?.sfp_combo, wm, reloadBoth);
+      place(sfpHost, sfpCard);
+      portVlan.setSfpCombo(data?.sfp_combo);
       portVlan.ensureLoaded();
-      const select = devices.querySelector?.('.sfp-select');
+      place(devicesHost, renderDevicesTab(ctx, data, devs, wm, reloadBoth, { includeSfp: false }));
+      const select = sfpHost.querySelector?.('.sfp-select');
       if (select && sfpDraft && Array.from(select.options).some((o) => o.value === sfpDraft)) {
         if (select.value === sfpDraft) sfpDraft = '';
         else select.value = sfpDraft;
@@ -278,7 +286,6 @@ export async function renderInterfacesTab(ctx, subRoute = '') {
   async function load(prefetched = null, background = false) {
     if (Array.isArray(prefetched?.interfaces)) {
       liveRevision++;
-      // interfaces.delta is a full live snapshot; remove stale IPv6-only shadows of deleted names.
       if (Array.isArray(v6?.interfaces)) {
         const oldNames = new Set((data?.interfaces || []).map((i) => i?.name));
         const names = new Set(prefetched.interfaces.map((i) => i?.name));

@@ -1,93 +1,17 @@
 // SPDX-License-Identifier: GPL-2.0-only
-// FerroOS 6.0.0 Native WHATWG EventSource On-Demand SSE Client (/api/stream)
+// FerroOS 6.5 Native WHATWG EventSource On-Demand SSE Client (/api/stream)
 // Cookie-only auth (zero URL query tokens), dynamic per-route topic switching via
 // POST /api/stream/topics so unopened pages consume strictly 0% router CPU,
 // automatic visibility throttling, pause/resume sync, and immediate auth.revoked disconnect.
 
-import { normalizeTxPayload, isTxPending } from './api.js';
-
-const CANONICAL_EVENTS = [
-  'snapshot.delta',
-  'hud.delta',
-  'overview.delta',
-  'clients.delta',
-  'connections.delta',
-  'pon.delta',
-  'interfaces.delta',
-  'multiwan.delta',
-  'iptv.delta',
-  'radios.delta',
-  'roaming.delta',
-  'mesh.delta',
-  'fttr.delta',
-  'qos.delta',
-  'apps.delta',
-  'history.delta',
-  'proxy.delta',
-  'wireguard.delta',
-  'vpn.delta',
-  'firewall.delta',
-  'nat.delta',
-  'access.delta',
-  'dhcp.delta',
-  'dns.delta',
-  'lan.delta',
-  'portal.delta',
-  'pppoe.delta',
-  'ddns.delta',
-  'upnp.delta',
-  'storage.delta',
-  'tools.delta',
-  'sys_general.delta',
-  'app_store.delta',
-  'sys_services.delta',
-  'logs.delta',
-  'dmesg.delta',
-  'processes.delta',
-  'sys_backup.delta',
-  'hwdiag.delta',
-  'clients_policy.delta',
-  'client.woe',
-  'tx.state',
-  'task.progress',
-  'blackbox.event',
-  'network.alert',
-  'lab.progress',
-  'auth.revoked',
-  'stream.hello',
-  'stream.resync',
-  'stream.closed',
-];
-
-function parseJsonSafe(raw) {
-  if (!raw || typeof raw !== 'string') return null;
-  try {
-    return JSON.parse(raw);
-  } catch (_) {
-    return null;
-  }
-}
-
-function normalizeTopics(input) {
-  const arr = Array.isArray(input)
-    ? input
-    : typeof input === 'string'
-      ? input.split(',')
-      : [];
-  const out = [];
-  const seen = new Set();
-  for (const item of arr) {
-    const t = String(item || '').trim().toLowerCase();
-    if (!t || seen.has(t)) continue;
-    seen.add(t);
-    out.push(t);
-  }
-  return out;
-}
-
-function topicsKey(list) {
-  return [...list].sort().join(',');
-}
+import { isTxPending } from './api-tx.js';
+import {
+  CANONICAL_EVENTS,
+  parseJsonSafe,
+  normalizeTopics,
+  topicsKey,
+  applySseEventToStore,
+} from './sse-reducer.js';
 
 export function createSseClient({
   store,
@@ -159,7 +83,6 @@ export function createSseClient({
     lastSentKey = key;
     const id = streamId;
     const source = es;
-    // Serialize per stream: a late route POST must not re-enable paused telemetry.
     async function send() {
       if (es !== source && id === streamId) return false;
       if (eff.length && (id !== streamId || key !== lastSentKey)) return false;
@@ -196,13 +119,10 @@ export function createSseClient({
   }
 
   function dispatchNamedEvent(eventName, ev) {
-    // Keep transaction/session events live, never apply buffered page data while idle.
     if (idle() && (eventName.endsWith('.delta') || eventName === 'client.woe')) return;
     const payload = parseJsonSafe(ev?.data);
     const seq = Number(ev?.lastEventId || payload?.seq || 0);
-    if (seq > 0) {
-      store?.setState({ sseLastSeq: seq });
-    }
+    if (seq > 0) store?.setState({ sseLastSeq: seq });
 
     if (eventName === 'stream.hello' && payload) {
       const id = Number(payload.stream_id || 0);
@@ -211,7 +131,6 @@ export function createSseClient({
         const serverKey = topicsKey(normalizeTopics(payload.topics));
         lastSentKey = serverKey;
         const wanted = effectiveTopics();
-        // Only overview and clients get a server bootstrap frame on a fresh stream.
         const refresh = waking && wanted.some((t) => t !== 'overview' && t !== 'clients');
         waking = false;
         if (refresh || topicsKey(wanted) !== serverKey) {
@@ -245,88 +164,9 @@ export function createSseClient({
       return;
     }
 
-    if (eventName === 'tx.state' && payload) {
-      const normalized = normalizeTxPayload(payload);
-      store?.setState({ txStatus: normalized ?? payload });
-    } else if (eventName === 'blackbox.event' && payload) {
-      store?.setState((cur) => ({
-        recentEvents: [payload, ...cur.recentEvents].slice(0, 50),
-      }));
-      if (payload.severity === 'critical' || payload.severity === 'warn') {
-        store?.toast?.(`黑匣子事件 [${payload.kind || 'event'}]: ${payload.summary || ''}`, payload.severity === 'critical' ? 'danger' : 'warn');
-      }
-    } else if ((eventName === 'snapshot.delta' || eventName === 'overview.delta' || eventName === 'hud.delta') && payload) {
-      store?.setState((cur) => {
-        const prevOv = cur.overview || {};
-        const nextOv = { ...prevOv };
-        const directKeys = [
-          'board_id',
-          'compatible',
-          'config_gen',
-          'sample_seq',
-          'offload_receipt',
-          'freshness',
-          'evidence_state',
-          'receipt',
-          'home',
-          'npu_live',
-          'wifi7_live',
-          'lowlat_live',
-          'sqm_live',
-          'traffic_history',
-          'live_apps',
-          'live_apps_warming',
-          'network_alerts',
-          'memory',
-          'npu',
-          'wan',
-        ];
-        for (const k of directKeys) {
-          if (payload[k] !== undefined) nextOv[k] = payload[k];
-        }
-        if (payload.mem_available_kib !== undefined) {
-          nextOv.memory = { ...(nextOv.memory || prevOv.memory || {}), available_kb: payload.mem_available_kib };
-        }
-        if (payload.zcam_used !== undefined) {
-          nextOv.npu = { ...(nextOv.npu || prevOv.npu || {}), zcam_used: payload.zcam_used };
-        }
-        if (payload.hw_offload_conn_pct_or_unknown !== undefined) {
-          const val = payload.hw_offload_conn_pct_or_unknown;
-          nextOv.npu = {
-            ...(nextOv.npu || prevOv.npu || {}),
-            hw_offload_pct: typeof val === 'number' ? val : null,
-          };
-        }
-        return { overview: nextOv };
-      });
-    } else if (eventName === 'network.alert' && payload) {
-      if (Array.isArray(payload.network_alerts)) {
-        store?.setNetworkAlerts?.(payload.network_alerts);
-      } else if (Array.isArray(payload)) {
-        store?.setNetworkAlerts?.(payload);
-      } else if (payload.id) {
-        const cur = Array.isArray(store?.getState?.()?.networkAlerts) ? store.getState().networkAlerts : [];
-        const merged = [...cur.filter((a) => a.id !== payload.id && a.source !== payload.source), payload];
-        store?.setNetworkAlerts?.(merged);
-      }
-    } else if (eventName === 'proxy.delta' && payload && Array.isArray(payload.network_alerts)) {
-      store?.setNetworkAlerts?.(payload.network_alerts);
-    } else if (eventName === 'clients.delta' && payload) {
-      const list = Array.isArray(payload)
-        ? payload
-        : Array.isArray(payload.clients)
-          ? payload.clients
-          : null;
-      if (list) {
-        store?.setState({ clients: list });
-      }
-    }
-
+    applySseEventToStore(eventName, payload, store);
     emitTopic(eventName, payload, seq);
-
-    if (typeof onEvent === 'function') {
-      onEvent(eventName, payload, seq);
-    }
+    if (typeof onEvent === 'function') onEvent(eventName, payload, seq);
   }
 
   function closeRaw() {
@@ -343,7 +183,6 @@ export function createSseClient({
     if (hidden()) {
       waking = true;
       clearReconnect();
-      // Drop the server mask now, without waiting for the next socket heartbeat.
       syncTopicsToServer();
       closeRaw();
       store?.setState({ sseStatus: 'closed' });
@@ -358,9 +197,7 @@ export function createSseClient({
   function connect(nextTopics = undefined) {
     const ES = getES();
     if (!ES) return false;
-    if (nextTopics !== undefined) {
-      desiredTopics = normalizeTopics(nextTopics);
-    }
+    if (nextTopics !== undefined) desiredTopics = normalizeTopics(nextTopics);
     manualClosed = false;
     if (!visBound && typeof document !== 'undefined' && document.addEventListener) {
       visBound = true;
@@ -375,7 +212,6 @@ export function createSseClient({
 
     store?.setState({ sseStatus: 'connecting' });
     const eff = effectiveTopics();
-    // The server parses raw CSV, without decoding %2C separators.
     const url = `/api/stream?topics=${eff.map(encodeURIComponent).join(',')}`;
     const source = new ES(url, { withCredentials: true });
     es = source;

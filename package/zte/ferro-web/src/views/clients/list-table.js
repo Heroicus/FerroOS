@@ -1,56 +1,19 @@
 // SPDX-License-Identifier: GPL-2.0-only
-// Client Manager List Subview: Toolbar Filters, Summary Tiles, Data Table & Quick Actions
+// Client Manager List Subview: Toolbar Filters, Dynamic Slot Threshold Tiles, Data Table & Mobile Card Grid
 
 import {
-  h,
-  patchChildren,
-  createAutoRefresh,
-  fmtBitRate,
-  renderBadge as bdg,
-  renderCard as crd,
-  renderDataTable as tbl,
-  renderSelect as selEl,
-  renderSignalBars,
-  renderStatTile as tile,
-  renderTabs as tabs,
+  h, patchChildren, createAutoRefresh, fmtBitRate,
+  renderBadge as bdg, renderCard as crd, renderDataTable as tbl,
+  renderSelect as selEl, renderSignalBars, renderStatTile as tile, renderTabs as tabs,
 } from '../../lib/ui-kit.js';
 import {
-  hasSignal,
-  isBand2g,
-  isBand5g,
-  isMlo,
-  isWifi,
-  isWired,
-  resolveBandMeta,
+  hasSignal, isBand2g, isBand5g, isMlo, isWifi, isWired, resolveBandMeta,
 } from '../../lib/client-access.js';
 import {
-  isRep,
-  el,
-  B,
-  rOps,
-  two,
-  col,
-  isMeshNode,
-  isLim,
-  accLbl,
-  nodeMeta,
-  cliAct,
-  postGrp,
-  cliIco,
-  idMeta,
-  cliDot,
-  isMg,
-  isVipGrp,
-  isVip,
-  renderLiveRate,
-  renderBandPill,
-  mkAppIcon,
-  resolveClientLiveAppsMap,
-  readClientQuery,
-  ipNum,
-  limBdg,
-  confirmBtn,
-  runAct,
+  isRep, el, B, rOps, two, col, isMeshNode, isLim, accLbl, nodeMeta,
+  cliAct, postGrp, cliIco, idMeta, cliDot, isMg, isVipGrp, isVip,
+  renderLiveRate, renderBandPill, mkAppIcon, resolveClientLiveAppsMap,
+  readClientQuery, ipNum, limBdg, limitSlotTone, confirmBtn, runAct,
 } from './helpers.js';
 
 export function mountClientsListView(ctx, s, subRoute, wrap, eHost, stHost, { reload, isArmed, flushPendingPaint, onOpenDrawer }) {
@@ -61,26 +24,29 @@ export function mountClientsListView(ctx, s, subRoute, wrap, eHost, stHost, { re
   const scope = selEl([['all', '全部'], ['online', '在线'], ['offline', '离线'], ['blocked', '已拉黑']], 'all',
     { class: 'select cli-scope-select', 'aria-label': '筛选终端状态', onChange: () => paintTbl() });
   const summary = el('div', 'cli-selection mono');
-  const reset = B('清空筛选', 'btn-sm btn-ghost', () => {
-    scope.value = flt = 'all'; sIn.value = kw = ''; paint();
+  const reset = B('清空筛选', 'btn-sm btn-ghost', () => { scope.value = flt = 'all'; sIn.value = kw = ''; paint(); });
+  const sIn = h('input', {
+    class: 'input filter-input cli-search', type: 'search', 'aria-label': '搜索终端',
+    placeholder: '搜索终端名称、分组、IP 或 MAC…', value: kw,
+    onInput: (ev) => { kw = ev.target.value; paintTbl(); },
   });
-  const sIn = h('input', { class: 'input filter-input cli-search', type: 'search', 'aria-label': '搜索终端', placeholder: '搜索终端', title: '按名称、分组、IP 或 MAC 搜索', value: kw, onInput: (ev) => { kw = ev.target.value; paintTbl(); } });
   sIn.value = kw;
-  const sortSel = selEl([['smart', '按速率'], ['conns', '连接数'], ['name', '名称'], ['ip', 'IP'], ['signal', '信号']], sort, { class: 'select cli-sort-sel', 'aria-label': '终端排序', onChange: (ev) => { sort = ev.target.value; paintTbl(); } });
+  const sortSel = selEl([['smart', '按速率'], ['conns', '连接数'], ['name', '名称'], ['ip', 'IP'], ['signal', '信号']], sort,
+    { class: 'select cli-sort-sel', 'aria-label': '终端排序', onChange: (ev) => { sort = ev.target.value; paintTbl(); } });
   createAutoRefresh({ root: wrap, ctx, event: 'clients.delta', onData: () => {}, intervalMs: 5000, onTick: reload, shouldPause: isArmed });
 
-  [eHost, stHost, crd(el('div', 'cli-toolbar', fHost, el('div', 'cli-toolbar-tools', sIn, scope, sortSel)), el('div', 'stack', el('div', 'spread cli-selection-bar', summary, reset), tHost))].forEach((x) => wrap.appendChild(x));
+  [eHost, stHost, crd(
+    el('div', 'cli-toolbar', fHost, el('div', 'cli-toolbar-tools', sIn, scope, sortSel)),
+    el('div', 'stack', el('div', 'spread cli-selection-bar', summary, reset), tHost)
+  )].forEach((x) => wrap.appendChild(x));
 
   const toggleVip = (r, vipBtn) => {
     const vg = s.groups.find(isVipGrp);
     const has = Boolean(vg && vg.members.includes(r.mac));
     const members = has ? vg.members.filter((m) => m !== r.mac) : [...new Set([...(vg?.members || []), r.mac])];
     return runAct(ctx, () => postGrp(ctx, {
-      action: 'save',
-      id: vg?.id || 'ferro_vip',
-      name: vg?.name || 'VIP',
-      note: vg?.note || 'VIP 优先设备分组',
-      members,
+      action: 'save', id: vg?.id || 'ferro_vip', name: vg?.name || 'VIP',
+      note: vg?.note || 'VIP 优先设备分组', members,
     }), has ? `已取消「${r.display_name}」VIP` : `已将「${r.display_name}」设为 VIP`, reload, vipBtn);
   };
 
@@ -89,9 +55,7 @@ export function mountClientsListView(ctx, s, subRoute, wrap, eHost, stHost, { re
     if (!q) return;
     if (flt !== 'all' || scope.value !== 'all') { scope.value = flt = 'all'; kw = q; sIn.value = kw; paint(); return; }
     if (q === kw) return;
-    kw = q;
-    sIn.value = kw;
-    paintTbl();
+    kw = q; sIn.value = kw; paintTbl();
   };
 
   if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
@@ -119,7 +83,9 @@ export function mountClientsListView(ctx, s, subRoute, wrap, eHost, stHost, { re
       ip: (a, b) => ipNum(a.ip) - ipNum(b.ip),
       signal: (a, b) => (Number(b.signal_dbm) < 0 ? +b.signal_dbm : -999) - (Number(a.signal_dbm) < 0 ? +a.signal_dbm : -999),
       conns: (a, b) => (+b.active_conns || 0) - (+a.active_conns || 0),
-    }[sort] || ((a, b) => (b.online !== false) - (a.online !== false) || ((+b.rx_bit_s || 0) + (+b.tx_bit_s || 0)) - ((+a.rx_bit_s || 0) + (+a.tx_bit_s || 0)) || (+b.active_conns || 0) - (+a.active_conns || 0));
+    }[sort] || ((a, b) => (b.online !== false) - (a.online !== false)
+      || ((+b.rx_bit_s || 0) + (+b.tx_bit_s || 0)) - ((+a.rx_bit_s || 0) + (+a.tx_bit_s || 0))
+      || (+b.active_conns || 0) - (+a.active_conns || 0));
 
     const list = s.clients.filter((c) => {
       if (scope.value === 'online' && c.online === false) return false;
@@ -136,17 +102,16 @@ export function mountClientsListView(ctx, s, subRoute, wrap, eHost, stHost, { re
       return !q || `${c.display_name} ${c.raw_hostname} ${c.vendor || ''} ${c.device_model || ''} ${c.os_hint || ''} ${c.ip || ''} ${c.mac} ${c.wifi_standard || ''} ${c.access || ''} ${bm.pillText} ${accLbl(c)} ${c.port_label || ''} ${c.interface || ''} ${c.model || ''} ${c.member_groups.map((g) => g.name).join(' ')}`.toLowerCase().includes(q);
     }).sort(cmp);
 
-    const live = list.filter(c => c.online !== false);
-    const rate = key => live.length && live.every(c => c[key] != null && Number.isFinite(+c[key]) && +c[key] >= 0)
-      ? fmtBitRate(live.reduce((sum, c) => sum + Number(c[key]), 0)) : '--';
+    const live = list.filter((c) => c.online !== false);
+    const rate = (key) => (live.length && live.every((c) => c[key] != null && Number.isFinite(+c[key]) && +c[key] >= 0)
+      ? fmtBitRate(live.reduce((sum, c) => sum + Number(c[key]), 0)) : '--');
     const summaryNodes = [];
-    if (list.length !== s.clients.length) summaryNodes.push(el('span', '', '匹配 ' + list.length + ' 台'));
-    summaryNodes.push(el('span', 'cli-rate-dn', '↓ ' + rate('rx_bit_s')));
-    summaryNodes.push(el('span', 'cli-rate-up', '↑ ' + rate('tx_bit_s')));
+    if (list.length !== s.clients.length) summaryNodes.push(el('span', '', `匹配 ${list.length} 台`));
+    summaryNodes.push(el('span', 'cli-rate-dn', `↓ ${rate('rx_bit_s')}`));
+    summaryNodes.push(el('span', 'cli-rate-up', `↑ ${rate('tx_bit_s')}`));
     patchChildren(summary, summaryNodes);
     reset.disabled = !q && flt === 'all' && scope.value === 'all';
 
-    // Device identity and per-connection details remain in the inspector.
     patchChildren(tHost, [tbl([
       col('name', '终端设备', (r) => {
         const im = isMeshNode(r) ? nodeMeta(r) : idMeta(r);
@@ -155,25 +120,23 @@ export function mountClientsListView(ctx, s, subRoute, wrap, eHost, stHost, { re
         return h('div', { class: 'row cli-host-cell', title: im || r.raw_hostname || r.display_name, onClick: () => onOpenDrawer(r, 'info') },
           cliIco(r),
           two(
-            el('div', 'row',
+            el('div', 'row cli-name-row',
               cliDot(r),
-              el('span', 0, r.display_name),
+              el('span', 'cli-host-name', r.display_name),
               vip ? bdg('warn', 'VIP') : null,
               r.static_bound ? bdg('info', '静态') : null,
               otherGrp ? bdg('muted', otherGrp.name) : null),
             null
-          )
-        );
-      }),
-      col('ip', 'IP 地址', (r) => h('div', { class: 'cli-click-cell mono nowrap', style: { whiteSpace: 'nowrap' }, onClick: () => onOpenDrawer(r, 'info') },
-        el('div', 't-body nowrap', r.ip || '—')
-      ), { mono: true }),
+          ));
+      }, { col: 'name' }),
+      col('ip', 'IP 地址', (r) => h('div', { class: 'cli-click-cell mono nowrap', onClick: () => onOpenDrawer(r, 'info') },
+        el('div', 't-body nowrap', r.ip || '—')), { mono: true, col: 'ip' }),
       col('access', '接入与信号', (r) => {
         const meta = resolveBandMeta(r, ov);
         return el('div', 'cli-cell-stack cli-link-cell',
           el('div', 'row', renderBandPill(meta), hasSignal(r) ? renderSignalBars(r.signal_dbm) : null),
           meta.variant === 'offline' ? el('div', 'hint', meta.detailText) : null);
-      }),
+      }, { col: 'access' }),
       col('app', '当前应用', (r) => {
         const liveApps = r.online !== false ? liveAppLookup.findAll(r) : [];
         const shownApps = liveApps.slice(0, 4);
@@ -185,58 +148,46 @@ export function mountClientsListView(ctx, s, subRoute, wrap, eHost, stHost, { re
         if (r.app_policy_count > 0) ps.push(bdg('info', `应用 ${r.app_policy_count}`));
         if (r.schedule_count > 0) ps.push(bdg('muted', `定时 ${r.schedule_count}`));
 
-        const nextTab = r.blocked || r.schedule_count > 0 || r.app_policy_count > 0
-          ? 'control'
-          : isLim(r) || r.conn_limit_rule
-            ? 'limit'
-            : 'control';
+        const nextTab = r.blocked || r.schedule_count > 0 || r.app_policy_count > 0 ? 'control'
+          : isLim(r) || r.conn_limit_rule ? 'limit' : 'control';
         const clusterNode = shownApps.length
           ? h('div', { class: 'cli-app-cluster' },
-              ...shownApps.map((app) => h('span', {
-                class: 'cli-app-mini',
-                title: app.liveBps > 0 ? `${app.name} · ${fmtBitRate(app.liveBps)}` : app.name,
-              }, mkAppIcon(app.name, app.catId, 22))),
-              shownApps.length === 1 ? el('span', 't-caption nowrap', shownApps[0].name) : null,
-              extraApps > 0 ? h('span', {
-                class: 'badge badge-muted mono',
-                title: liveApps.slice(4).map((a) => a.name).join('、'),
-              }, `+${extraApps}`) : null
-            )
+            ...shownApps.map((app) => h('span', {
+              class: 'cli-app-mini', title: app.liveBps > 0 ? `${app.name} · ${fmtBitRate(app.liveBps)}` : app.name,
+            }, mkAppIcon(app.name, app.catId, 22))),
+            shownApps.length === 1 ? el('span', 't-caption nowrap', shownApps[0].name) : null,
+            extraApps > 0 ? h('span', { class: 'badge badge-muted mono', title: liveApps.slice(4).map((a) => a.name).join('、') }, `+${extraApps}`) : null)
           : null;
         return h('div', { class: 'cli-click-cell cli-cell-stack', title: '点击管理应用与时段策略', onClick: () => onOpenDrawer(r, nextTab) },
-          clusterNode
-            || (!ps.length ? el('span', 'hint', r.online === false ? '--' : (+r.active_conns > 0 ? '常规数据' : '空闲')) : null),
+          clusterNode || (!ps.length ? el('span', 'hint', r.online === false ? '--' : (+r.active_conns > 0 ? '常规数据' : '空闲')) : null),
           ps.length ? el('div', 'row', ...ps) : null);
-      }),
-      col('rate', '实时速率', (r) => h('div', { class: 'cli-click-cell nowrap', style: { whiteSpace: 'nowrap' }, onClick: () => onOpenDrawer(r, 'conns') },
-        renderLiveRate(r)
-      ), { align: 'right' }),
+      }, { col: 'app' }),
+      col('rate', '实时速率', (r) => h('div', { class: 'cli-click-cell nowrap', onClick: () => onOpenDrawer(r, 'conns') },
+        renderLiveRate(r)), { align: 'right', col: 'rate' }),
       col('ops', '操作', (r) => {
         const vip = isVip(r), lim = isLim(r), blk = Boolean(r.blocked);
         const vipBtn = h('button', {
-          type: 'button',
-          class: `btn btn-sm cli-op-btn${vip ? ' is-vip' : ''}`,
-          disabled: rep,
+          type: 'button', class: `btn btn-sm cli-op-btn${vip ? ' is-vip' : ''}`, disabled: rep,
           title: vip ? '取消 VIP 优先队列' : '设为 VIP 优先队列',
           onClick: (ev) => { ev.stopPropagation(); toggleVip(r, ev.currentTarget || vipBtn.__ferroLive || vipBtn); },
         }, 'VIP');
         const limBtn = h('button', {
-          type: 'button',
-          class: `btn btn-sm cli-op-btn${lim ? ' is-lim' : ''}`,
+          type: 'button', class: `btn btn-sm cli-op-btn${lim ? ' is-lim' : ''}`,
           title: lim ? '调整或解除硬件限速' : '设置单机硬件限速',
           onClick: (ev) => { ev.stopPropagation(); onOpenDrawer(r, 'limit'); },
         }, '限速');
         const blkBtn = confirmBtn(
-          blk ? '解封' : '拉黑',
-          blk ? '确认解封?' : '确认拉黑?',
+          blk ? '解封' : '拉黑', blk ? '确认解封?' : '确认拉黑?',
           () => runAct(ctx, () => cliAct(ctx, r.mac, { action: blk ? 'unblock' : 'block' }), blk ? '已解除拉黑' : '已加入黑名单', reload),
-          repFn,
-          `btn btn-sm cli-op-btn ${blk ? 'btn-primary' : 'is-blk'}`,
-          flushPendingPaint
+          repFn, `btn btn-sm cli-op-btn ${blk ? 'btn-primary' : 'is-blk'}`, flushPendingPaint
         );
-        return rOps(vipBtn, limBtn, blkBtn, B('管理', 'btn-sm cli-op-btn', () => onOpenDrawer(r, 'info')));
-      }, { align: 'right' }),
-    ], list, q ? '未找到匹配终端' : '暂无终端', { rowKey: (r) => r.mac || r.ip || r.display_name || '' })]);
+        return rOps(vipBtn, limBtn, blkBtn, B('管理', 'btn-sm cli-op-btn is-mgr', () => onOpenDrawer(r, 'info')));
+      }, { align: 'right', col: 'ops' }),
+    ], list, q ? '未找到匹配终端' : '暂无终端', {
+      rowKey: (r) => r.mac || r.ip || r.display_name || '',
+      tableClass: 'cli-list-table',
+      rowClass: () => 'cli-mob-card',
+    })]);
   };
 
   const paint = () => {
@@ -244,24 +195,27 @@ export function mountClientsListView(ctx, s, subRoute, wrap, eHost, stHost, { re
     const onlineList = all.filter((c) => c.online !== false);
     const wfAll = all.filter(isWifi).length, wdAll = all.filter(isWired).length;
     const on = s.counts?.online != null ? +s.counts.online : onlineList.length;
-    const wfOn = onlineList.filter(isWifi).length;
-    const wdOn = onlineList.filter(isWired).length;
+    const wfOn = onlineList.filter(isWifi).length, wdOn = onlineList.filter(isWired).length;
     const off = s.counts?.offline != null ? +s.counts.offline : Math.max(0, all.length - on);
     const mlo = onlineList.filter(isMlo).length;
     const blk = all.filter((c) => c.blocked).length, mg = all.filter(isMg).length;
 
     patchChildren(eHost, s.loadErr ? [el('div', 'alert alert-warn spread', el('div', 0, el('strong', 'alert-title', '加载失败'), el('div', 'alert-body', s.loadErr)), B('重试', 'btn-sm', reload))] : []);
     const onSub = [off ? `离线 ${off} 台` : '', blk ? `拉黑 ${blk}` : ''].filter(Boolean).join(' · ');
+    const knownMax = Number(s.limitsMax || 0) > 0;
+    const slotVal = !s.hasLimits ? '--' : knownMax ? `${s.limitsUsed}/${s.limitsMax}` : `${s.limitsUsed}/--`;
+    const slotSub = !s.hasLimits ? '未采集' : !knownMax ? '上限待确认'
+      : s.limitsUsed >= s.limitsMax ? `${s.limitsMax} 槽已满 · 生效 ${s.limitsProg}`
+      : s.limitsUsed ? `硬件生效 ${s.limitsProg} · 离线 ${s.limitsOff}` : '暂无限速';
+    const slotTone = s.hasLimits ? limitSlotTone(s.limitsUsed, s.limitsMax) : 'neutral';
+
     putTiles([
       ['在线终端', String(on), onSub, 'ok'],
       ['无线接入', String(wfOn), mlo ? `MLO ${mlo} 台` : wfAll > wfOn ? `含离线共 ${wfAll} 台` : '', 'neutral'],
       ['有线接入', String(wdOn), wdAll > wdOn ? `含离线共 ${wdAll} 台` : '', 'neutral'],
-      ['硬件限速槽位', s.hasLimits ? `${s.limitsUsed}/${s.limitsMax}` : '--', !s.hasLimits ? '未采集' : s.limitsUsed ? `硬件生效 ${s.limitsProg} · 离线 ${s.limitsOff}` : '暂无限速', s.limitsUsed >= 28 ? 'warn' : 'neutral'],
+      ['硬件限速槽位', slotVal, slotSub, slotTone],
     ]);
-    const mloAll = all.filter(isMlo).length;
-    const b5All = all.filter(isBand5g).length;
-    const b2All = all.filter(isBand2g).length;
-    const vipAll = all.filter(isVip).length;
+    const mloAll = all.filter(isMlo).length, b5All = all.filter(isBand5g).length, b2All = all.filter(isBand2g).length, vipAll = all.filter(isVip).length;
     const tabItems = [
       { id: 'all', label: `全部 (${all.length})` },
       { id: 'wifi', label: `Wi-Fi (${wfAll})` },

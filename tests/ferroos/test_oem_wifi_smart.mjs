@@ -230,7 +230,7 @@ test('pure power preset, dBm validation, route tab resolver, and display formatt
   assert.equal(validateDbmValue('abc').ok, false);
 
   assert.equal(formatDbmLabel('auto', null), '最大合规功率 (200%)');
-  assert.equal(formatDbmLabel('auto', 23), '最大合规功率 (实测 23 dBm)');
+  assert.equal(formatDbmLabel('auto', 23), '自动满功 (实测 23 dBm)');
   assert.equal(formatDbmLabel('17', 17), '17 dBm');
   assert.equal(formatDbmLabel('20', 18), '20 dBm (实测 18 dBm)');
 
@@ -441,6 +441,203 @@ test('roaming.js replay mode disables all controls and wired-only board hides tu
     assert.equal(dom.findAll(wiredView, (n) => n.tagName === 'FORM').length, 0);
     assert.ok(dom.collectText(wiredView).includes('未检出无线射频模块'));
     wiredView._cleanup?.();
+  } finally {
+    dom.restore();
+  }
+});
+
+test('Wave 2C P0/P1 regressions: MLO links/readonly/choice-card, FTTR laser/batch/identity, topo dedup & roaming state machine', async () => {
+  const { resolveMlo, evaluateMloPoll, canEditSsid, canDeleteSsid } = await import('../../package/zte/ferro-web/src/views/wireless/radios-helpers.js');
+  const { buildFlatSpectrumCard } = await import('../../package/zte/ferro-web/src/views/wireless/radios-spectrum.js');
+  const { resolveLaserState, readFttrSummary, evaluateLaserReadback } = await import('../../package/zte/ferro-web/src/views/wireless/shared/laser-state.js');
+  const { normalizeOnuId, normalizeOemCapabilities, matchOnuWithConfidence } = await import('../../package/zte/ferro-web/src/views/wireless/shared/device-identity.js');
+  const { buildBatchPayload, summarizeBatchResult } = await import('../../package/zte/ferro-web/src/views/wireless/fttr-batch-bar.js');
+  const { buildTopo } = await import('../../package/zte/ferro-web/src/views/wireless/mesh-topo.js');
+  const { parseNumericDraft, checkAntiPingPong } = await import('../../package/zte/ferro-web/src/views/wireless/roaming-helpers.js');
+  const { openSubOntConsole } = await import('../../package/zte/ferro-web/src/views/wireless/subont-drawer.js');
+  const { createStore } = await import('../../package/zte/ferro-web/src/lib/store.js');
+
+  // 1. resolveMlo missing links must NOT fabricate links=2
+  const mloPendingLinks = resolveMlo({ managed: true, configured: true, active: true, pending: false }, []);
+  assert.equal(mloPendingLinks.links, null);
+  assert.equal(mloPendingLinks.linksKnown, false);
+  assert.equal(mloPendingLinks.tone, 'warn');
+  assert.equal(mloPendingLinks.badgeText, '链路待确认');
+  assert.equal(evaluateMloPoll({ expectMlo: true, res: { wifi7_live: { mlo: { managed: true, configured: true, active: true, pending: false } } } }).ok, false);
+
+  // 2. readonly SSID blocks both edit AND delete
+  const roSsid = { section: 'guest_ro', ssid: 'GuestRO', device: 'radio0', readonly: true, disabled: false };
+  assert.equal(canEditSsid(roSsid, {}), false);
+  assert.equal(canDeleteSsid(roSsid, {}), false);
+
+  // 3. FTTR 3-state laser: null/missing is NEVER inferred as OFF; readback detects fresh/conflict
+  const unkLaser = resolveLaserState({}, {}, {});
+  assert.equal(unkLaser.state, 'unknown');
+  assert.equal(unkLaser.known, false);
+  assert.equal(unkLaser.isOff, false);
+  assert.equal(readFttrSummary({ capabilities: { supported: true }, service_running: true, olt_live: { running: true } }).laserKnown, false);
+  const rbFresh = evaluateLaserReadback('laser_off', { capabilities: { supported: true }, service_running: true, olt_live: { running: true, laser_on: false } });
+  assert.equal(rbFresh.status, 'fresh');
+  const rbConflict = evaluateLaserReadback('laser_on', { capabilities: { supported: true }, service_running: true, olt_live: { running: true, laser_on: false, laser_forced_off: 2 } }, 1);
+  assert.equal(rbConflict.status, 'conflict');
+
+  // 4. Strict onu_id filtering (null/'' rejected; 0 allowed), empty batch summary, tri-state OEM capabilities
+  assert.equal(normalizeOnuId(null), null);
+  assert.equal(normalizeOnuId(''), null);
+  assert.equal(normalizeOnuId(0), 0);
+  assert.deepEqual(buildBatchPayload('led_off', [null, '', undefined, 0, '2']).onu_ids, [0, 2]);
+  assert.throws(() => buildBatchPayload('led_off', [null, '']), /至少选择一台/);
+  const emptySum = summarizeBatchResult({});
+  assert.equal(emptySum.empty, true);
+  assert.equal(emptySum.tone, 'warn');
+  const unkCaps = normalizeOemCapabilities(null, null, null);
+  assert.equal(unkCaps.poe.supported, false);
+  assert.equal(unkCaps.poe.status, 'unknown');
+  assert.equal(unkCaps.led.status, 'unknown');
+
+  // 5. Identity confidence: heuristic match -> candidate, exact SN -> verified
+  const heurMatch = matchOnuWithConfidence(
+    { al_mac: 'aa:bb:cc:dd:ee:01', backhaul_type: 'fttr', model: 'G2760', online: true },
+    [{ onu_id: 3, sn: 'ZTEG99990001', model: 'G2760', online: true }]
+  );
+  assert.equal(heurMatch.confidence, 'candidate');
+  const exactMatch = matchOnuWithConfidence(
+    { al_mac: 'aa:bb:cc:dd:ee:01', gpon_sn: 'ZTEG99990001', backhaul_type: 'fttr', online: true },
+    [{ onu_id: 3, sn: 'ZTEG99990001', model: 'G2760', online: true }]
+  );
+  assert.equal(exactMatch.confidence, 'verified');
+
+  // 6. Topology MAC deduplication across roaming satellites
+  const dupMac = '11:22:33:44:55:66';
+  const topo = buildTopo(
+    { store: createStore(), board: { model: 'G100S' } },
+    null,
+    [
+      { al_mac: '02:00:00:00:00:01', name: 'RoomA', online: true, backhaul_type: 'fttr', clients: [{ mac: dupMac, ip: '192.168.10.50', rssi: -55, age_ms: 500 }] },
+      { al_mac: '02:00:00:00:00:02', name: 'RoomB', online: true, backhaul_type: 'fttr', clients: [{ mac: dupMac, ip: '192.168.10.50', rssi: -78, age_ms: 15000 }] },
+    ],
+    [],
+    { al_mac: '02:00:00:00:00:ff', role: 'controller' },
+    [{ mac: dupMac, ip: '192.168.10.50', online: true }]
+  );
+  assert.equal(topo.uniqueClientCount, 1);
+
+  // 7. Roaming numeric draft state machine & anti-ping-pong check
+  const emptyDraft = parseNumericDraft('', -95, -40, -72);
+  assert.equal(emptyDraft.valid, false);
+  assert.equal(emptyDraft.committedValue, -72, 'empty input must NEVER jump to -40 dBm');
+  const minusDraft = parseNumericDraft('-', -95, -40, -72);
+  assert.equal(minusDraft.valid, false);
+  assert.equal(minusDraft.committedValue, -72);
+  const pp = checkAntiPingPong(-72, -66);
+  assert.equal(pp.conflict, true);
+  assert.equal(pp.suggested2g, -78);
+
+  // 8. DOM checks: unsampled spectrum hides adopt btn; Sub-ONT drawer uses variant='drawer' + 3 tabs + late OEM fetch; roaming partial-failure retry
+  const dom = installMiniDom();
+  try {
+    const spec = buildFlatSpectrumCard(
+      { api: { get: async () => ({ channels: [] }) }, store: { toast: () => {} } },
+      { radio5g: { channel: '36', htmode: 'EHT80' }, radio2g: { channel: '6', htmode: 'EHT40' }, openByDefault: false, isReplay: false, onApply: () => {}, channels: { '5g': () => [['36', '36']], '2g': () => [['6', '6']] }, vs: {} }
+    );
+    assert.equal(dom.findAll(spec.card, (n) => n.tagName === 'BUTTON' && dom.collectText(n).includes('采用信道')).length, 0);
+
+    const store = createStore();
+    const fetchedUrls = [];
+    openSubOntConsole(
+      {
+        store,
+        api: {
+          isReplayMode: () => false,
+          get: async (url) => {
+            fetchedUrls.push(url);
+            if (url === '/api/wireless/fttr') return { onus: [{ onu_id: 5, sn: 'ZTEG55550005', online: true }] };
+            if (url.startsWith('/api/wireless/fttr/oem?onu_id=5')) return { ok: true, led: { supported: true, enabled: true, transport: 'easymesh_1905' }, poe: { supported: false, ports: [] }, iptv: { supported: true, bindings: [] } };
+            return { nodes: [], clients: [] };
+          },
+          post: async () => ({ ok: true }),
+        },
+      },
+      { node: { al_mac: 'aa:bb:cc:dd:ee:05', gpon_sn: 'ZTEG55550005', backhaul_type: 'fttr', online: true }, initialTab: 'overview' }
+    );
+    assert.equal(store.getState().drawer.variant, 'drawer');
+    assert.equal(store.getState().drawer.wide, true);
+    const drwTabs = dom.findAll(store.getState().drawer.content, (n) => n.attrs?.role === 'tab').map((t) => dom.collectText(t).trim());
+    assert.deepEqual(drwTabs, ['概览与光路', '无线与网口', '终端与诊断']);
+    await new Promise((r) => setTimeout(r, 20));
+    assert.ok(fetchedUrls.includes('/api/wireless/fttr/oem?onu_id=5'), 'must auto-fetch /api/wireless/fttr/oem once onu_id resolves');
+    store.closeDrawer();
+
+    // Roaming partial-failure preserves switch & exposes single-retry button
+    let failSmart = true;
+    const partialPosts = [];
+    const roamPartialView = await renderRoamingTab({
+      api: {
+        isReplayMode: () => false,
+        get: async (url) => (url === '/api/wireless/roaming' ? sampleRoamingPayload() : url === '/api/wireless/radios' ? { radios: [], mlo_enabled: true } : sampleSmartPayload()),
+        post: async (url, body) => {
+          partialPosts.push({ url, body });
+          if (url === SMART_TUNING_API && failSmart) throw new Error('smart timeout');
+          return { ok: true, saved: true };
+        },
+      },
+      store: { getState: () => ({ viewMode: 'live', route: { hash: '#wireless/roaming' } }), toast: () => {} },
+    });
+    const mldSw = dom.findAll(roamPartialView, (n) => n.attrs?.['data-field'] === 'mld_band_steering')[0];
+    mldSw.checked = true;
+    await mldSw.dispatch('change');
+    await dom.findAll(roamPartialView, (n) => n.tagName === 'FORM')[0].dispatch('submit');
+    const retryBtn = dom.findAll(roamPartialView, (n) => n.tagName === 'BUTTON' && dom.collectText(n).includes('仅重试保存 5G 优先引导'))[0];
+    assert.ok(retryBtn, 'partial failure must render single-retry button');
+    assert.equal(mldSw.checked, true, 'partial failure must preserve user switch draft');
+    failSmart = false;
+    await retryBtn.click();
+    assert.deepEqual(partialPosts.at(-1), { url: SMART_TUNING_API, body: { mld_band_steering: true } });
+    roamPartialView._cleanup?.();
+
+    // Extra DOM checks: readonly SSID disables BOTH edit & delete; MLO modal uses .choice-card (0 native radio); candidate Sub-ONT locks cross-protocol writes
+    const { buildExtraSsidsCard } = await import('../../package/zte/ferro-web/src/views/wireless/radios-ssids.js');
+    const { openMloModal } = await import('../../package/zte/ferro-web/src/views/wireless/radios-mlo-modal.js');
+    const extraCard = buildExtraSsidsCard(
+      { store: createStore(), api: { post: async () => ({ ok: true }) } },
+      { ssids: [roSsid], extraSsids: [roSsid], ssidsKnown: true, mloState: { managed: false }, radioMap: { r2g: 'radio0', r5g: 'radio1' }, isReplay: false, ssidFailed: false, onReload: () => {} }
+    );
+    const roBtns = dom.findAll(extraCard, (n) => n.tagName === 'BUTTON' && (dom.collectText(n).trim() === '编辑' || dom.collectText(n).trim() === '删除'));
+    assert.equal(roBtns.length, 2);
+    assert.ok(roBtns.every((b) => b.disabled === true), 'readonly SSID must disable both edit and delete buttons');
+
+    const mloStore = createStore();
+    openMloModal(
+      { store: mloStore, api: { post: async () => ({ ok: true }) } },
+      { nextVal: true, has11r: false, mlo: {}, mloState: { requiredConfirmations: [] }, primary2g: { ssid: 'A-2G', has_key: true }, primary5g: { ssid: 'A-5G', has_key: true } }
+    );
+    const mloContent = mloStore.getState().modal.content;
+    assert.equal(dom.findAll(mloContent, (n) => n.tagName === 'INPUT' && n.attrs?.type === 'radio').length, 0, 'MLO modal must have 0 native <input type="radio">');
+    assert.equal(dom.findAll(mloContent, (n) => n.tagName === 'BUTTON' && String(n.className).includes('choice-card') && n.attrs?.['aria-pressed'] != null).length, 2, 'MLO modal must render 2 .choice-card[aria-pressed] options');
+    mloStore.closeModal();
+
+    const candStore = createStore();
+    openSubOntConsole(
+      {
+        store: candStore,
+        api: {
+          isReplayMode: () => false,
+          get: async (url) => {
+            if (url === '/api/wireless/fttr') return { onus: [{ onu_id: 7, sn: 'ZTEG77770007', model: 'G2760', online: true }] };
+            return { nodes: [], clients: [] };
+          },
+          post: async () => ({ ok: true }),
+        },
+      },
+      { node: { al_mac: 'aa:bb:cc:dd:ee:07', model: 'G2760', backhaul_type: 'fttr', online: true }, initialTab: 'overview' }
+    );
+    await new Promise((r) => setTimeout(r, 20));
+    const candRoot = candStore.getState().drawer.content;
+    assert.ok(dom.collectText(candRoot).includes('候选关联'), 'heuristic match must display candidate confidence badge');
+    const candRebootBtn = dom.findAll(candRoot, (n) => n.tagName === 'BUTTON' && dom.collectText(n).trim() === '远程软重启')[0];
+    const candIsoBtn = dom.findAll(candRoot, (n) => n.tagName === 'BUTTON' && dom.collectText(n).trim() === '禁用从猫')[0];
+    assert.ok(candRebootBtn?.disabled && candIsoBtn?.disabled, 'candidate identity must lock cross-protocol destructive ONU actions');
+    candStore.closeDrawer();
   } finally {
     dom.restore();
   }

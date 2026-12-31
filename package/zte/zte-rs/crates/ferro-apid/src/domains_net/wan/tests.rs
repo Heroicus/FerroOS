@@ -1521,3 +1521,74 @@ config zone
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn pppoe_save_normalizes_ipv6_auto_to_1_when_static_wan6_companion_exists() {
+    let dir = std::env::temp_dir().join(format!(
+        "ferro_wan6_guard_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let sys = dir.join("sys");
+    let tx = dir.join("tx");
+    fs::create_dir_all(sys.join("etc/config")).unwrap();
+    fs::create_dir_all(&tx).unwrap();
+    let net_path = sys.join("etc/config/network");
+    fs::write(
+        &net_path,
+        "config device\n\toption name 'br-lan'\n\toption type 'bridge'\n\tlist ports 'lan1'\n\n\
+         config interface 'lan'\n\toption device 'br-lan'\n\toption proto 'static'\n\toption ipaddr '192.168.10.1'\n\toption netmask '255.255.255.0'\n\n\
+         config interface 'wan'\n\toption device 'pon.41'\n\toption proto 'pppoe'\n\toption username 'sh_ct'\n\n\
+         config interface 'wan6'\n\toption device '@wan'\n\toption proto 'dhcpv6'\n\toption reqaddress 'try'\n\toption reqprefix 'auto'\n\n\
+         config interface 'wan2'\n\toption device 'pon.42'\n\toption proto 'pppoe'\n\toption username 'sh_ct2'\n",
+    )
+    .unwrap();
+    fs::write(
+        sys.join("etc/config/firewall"),
+        "config zone\n\toption name 'wan'\n\tlist network 'wan'\n\tlist network 'wan6'\n\tlist network 'wan2'\n",
+    )
+    .unwrap();
+
+    let board = BoardCapabilities::g100s_17n3();
+
+    // 1. Saving `wan` with ipv6="auto" while active static `wan6(@wan)` exists -> normalized to '1'
+    let r1 = handle_wan_interfaces_set_with_sysroot(
+        &make_req(r#"{"action":"save","name":"wan","proto":"pppoe","device":"pon.41","ipv6":"auto"}"#),
+        Some(&sys),
+        &tx,
+        &board,
+        "v6-g1",
+    );
+    assert_eq!(r1.status, 200, "{}", resp_body(&r1));
+    let pkg1 = ferro_common::uci::UciPackage::load(&sys, "network").unwrap();
+    assert_eq!(pkg1.get("wan", "ipv6"), Some("1"));
+
+    // 2. Explicit opt-out ipv6="0" is always respected
+    let r2 = handle_wan_interfaces_set_with_sysroot(
+        &make_req(r#"{"action":"save","name":"wan","proto":"pppoe","device":"pon.41","ipv6":"0"}"#),
+        Some(&sys),
+        &tx,
+        &board,
+        "v6-g2",
+    );
+    assert_eq!(r2.status, 200, "{}", resp_body(&r2));
+    let pkg2 = ferro_common::uci::UciPackage::load(&sys, "network").unwrap();
+    assert_eq!(pkg2.get("wan", "ipv6"), Some("0"));
+
+    // 3. Secondary `wan2` without a static `@wan2` dhcpv6 companion keeps ipv6="auto" intact
+    let r3 = handle_wan_interfaces_set_with_sysroot(
+        &make_req(r#"{"action":"save","name":"wan2","proto":"pppoe","device":"pon.42","ipv6":"auto"}"#),
+        Some(&sys),
+        &tx,
+        &board,
+        "v6-g3",
+    );
+    assert_eq!(r3.status, 200, "{}", resp_body(&r3));
+    let pkg3 = ferro_common::uci::UciPackage::load(&sys, "network").unwrap();
+    assert_eq!(pkg3.get("wan2", "ipv6"), Some("auto"));
+
+    let _ = fs::remove_dir_all(&dir);
+}

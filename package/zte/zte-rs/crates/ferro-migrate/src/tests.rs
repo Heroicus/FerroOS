@@ -3353,3 +3353,25 @@ fn uhttpd_s11_and_r7_ensure_ubus_uds_proxy_prefix_idempotently() {
     // Pass 2 is strictly idempotent (zero writes)
     assert!(!crate::reconcile::reconcile_r7_uhttpd_http_mode(&env2).unwrap());
 }
+
+#[test]
+fn reconcile_r2_prevents_dual_odhcp6c_wan6_and_wan_6_idempotently() {
+    let r = TestRoot::new("r2-dual-odhcp6c-guard");
+    r.setup_board("zte,g100s-17n3", MTD_UNIFIED_20, 524_288, 102_400, "6.5.0");
+    r.write(
+        "/etc/config/network",
+        "config interface 'wan'\n\toption proto 'pppoe'\n\toption device 'pon.41'\n\toption ipv6 'auto'\n\n\
+         config interface 'wan6'\n\toption proto 'dhcpv6'\n\toption device '@wan'\n\n\
+         config interface 'wan2'\n\toption proto 'pppoe'\n\toption device 'pon.42'\n\toption ipv6 'auto'\n\n\
+         config interface 'wan3'\n\toption proto 'pppoe'\n\toption device 'pon.43'\n\toption ipv6 '0'\n\n\
+         config interface 'wan3_v6'\n\toption proto 'dhcpv6'\n\toption device '@wan3'\n",
+    );
+    let env = crate::env::Env::new(r.path());
+    assert!(crate::reconcile::reconcile_r2_pon_wan_proto_repair(&env).unwrap());
+    let net = r.uci("network");
+    assert_eq!(net.get("wan", "ipv6"), Some("1"));
+    assert_eq!(net.get("wan2", "ipv6"), Some("auto"));
+    assert_eq!(net.get("wan3", "ipv6"), Some("0"));
+    // Pass 2 must be strictly idempotent
+    assert!(!crate::reconcile::reconcile_r2_pon_wan_proto_repair(&env).unwrap());
+}

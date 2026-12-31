@@ -1,6 +1,6 @@
-# FerroOS 6.4.0 · 铁核旗舰版
+# FerroOS 6.5.0 · 铁核旗舰版
 
-[![稳定版 6.4.0](https://img.shields.io/badge/FerroOS-6.4.0-0759c7)][release] ![稳定通道序号 640](https://img.shields.io/badge/OTA-640-087d72) [![Linux 7.3.10](https://img.shields.io/badge/Linux-7.3.10-273b52)][kmods] [![OpenWrt 25.12](https://img.shields.io/badge/OpenWrt-25.12-007da5)](https://openwrt.org/) [![GPL-2.0-only](https://img.shields.io/badge/license-GPL--2.0--only-536175)](COPYING)
+[![稳定版 6.5.0](https://img.shields.io/badge/FerroOS-6.5.0-0759c7)][release] ![稳定通道序号 650](https://img.shields.io/badge/OTA-650-087d72) [![Linux 7.3.10](https://img.shields.io/badge/Linux-7.3.10-273b52)][kmods] [![OpenWrt 25.12](https://img.shields.io/badge/OpenWrt-25.12-007da5)](https://openwrt.org/) [![GPL-2.0-only](https://img.shields.io/badge/license-GPL--2.0--only-536175)](COPYING)
 
 面向中兴 ZTE ZXEN **G100S-17N3、G100P-17N3、G100P-17N6** 的开源全栈 **C + Rust** 10G 光猫路由系统，把光纤接入、Wi-Fi 7、FTTR 和硬件转发放进同一个 Web 工作台。
 
@@ -8,15 +8,14 @@
 
 > **已有 FerroOS？** 优先在「系统设置 → 常规与固件」检查更新。**仍在出厂系统？** 先看下方机型表和迁移指南，不要把日常升级包写进出厂分区。
 
-## 6.4.0「Apex Silicon」核心更新
+## 6.5.0「FerroGate」核心更新
 
 | 功能 | 本版变化 | 在哪里查看 |
 | :-- | :-- | :-- |
-| **Cortex-A53 底层架构压榨与 kTLS / `ksmbd` 升级（`r43`）** | 启用 **64 KiB `contpte` 连续大页 mTHP**（减少 Cortex-A53 小 TLB 缺失并规避 2 MiB 碎片开销），裁剪 A53 无硬件实现的 ARM64 Crypto 死指令分支；全线 Rust 核心服务按纯 `cortex-a53` 流水线与热代码体积优化编译；OpenSSL 启用内核 **kTLS**（安全绕开会干扰硬件队列的 `/dev/crypto`）；`ksmbd` 启用 SMB3 多信用并发。 | 网络总览、系统设置 |
-| **NPU 抗洪防抖与 PPU Zone-G 四大隧道单遍 0% CPU 硬卸载** | 流表准入收紧至 `admit_pkts=6` 并引入无锁 `12000/6000 CPS` 迟滞软防洪机制，高并发建链/测速/BT 不再抖动或拖垮 CPU；扩展 PPU Zone-G 单遍微码与 8 槽对端表，新增 **IPIP (`4in4`)、6in4 / 6rd (`SIT`)、无状态 GREv4（内层 v4/v6）与 IPv6 内层 FOU/GUE** 四类隧道硬件直通转发，与现有 `4in6`/PPPoE/SQM/WOE 零冲突共存。 | 流控与加速、网络总览 |
-| **BTTL SEC 硬件直通批量引擎与 `SecUdp` 零拷贝加密隧道** | 新增 BTTL SEC 批量门铃探测与内核直通批量接口（64B 对齐非一致 DMA 双向同步），注册专属 `zx_sec_udp` L3 隧道网卡打通 **IDM ↔ BTTL SEC 硬件 AES-128-GCM 加密直通**（16B ChaCha-QR 头部混淆、1024-bit 防重放与双槽无感轮换），并与 `ferro-npu-proxy` 全自动联动（不支持硬件直通时无缝回退 FOU/IP6TNL）。 | 流控与加速、应用中心 |
-| **MT7993 Wi-Fi 7 深度空口调度、真 MLO 分链路遥测与 0s-CAC CSA** | 打通空口 **AIR VIP QoS**（含 `48` 控制流）、硬件 **VOW 空口权重**、Wi-Fi 7 **EPCS** 与游戏 `BE TXOP 2.0ms` 限帧；补齐真 MLO 分链路 ACK RSSI / 重传 / 丢包与波束赋形统计（`txbf_stat`）；支持 **0s-CAC 非 DFS 动态 CSA** 及 MLO 2.4G 保活防断流切 160 MHz DFS；新增默认关闭、多机（≥4 台 5G 活跃 HE/EHT 终端）按需启用的 **DL-OFDMA 迟滞调度**，以及 WOE 安全的 **T2LM/ATTLM** 链路挂起与恢复保护。 | 无线与 Wi-Fi 7、网络总览 |
-| **G100P-17N6 下联 FTTR、长稳治理与 Silicon-Zero 基线（延续 6.4.0）** | 完整继承 6.4.0 的 G100P-17N6 下联 FTTR 修复（#7）、`ucode`/PON/OMCI 长稳治理、BTTL SEC 原地零拷贝 DMA、MT7996 Direct-NAPI、SPI-NAND 轮询零中断、SQM `PLCR 4095` 精准校准、开箱 3 步新手引导与 ABI 常青软件源（`abi-7.3.10-...-r43`），**严守 6.3.0/6.4.0 满速与 Wi-Fi 7 稳定性零回退**。 | 光猫与 FTTR、系统设置 |
+| **原生零膨胀网关套件「FerroGate」（默认全关、0 进程 / 0 B 内存占用）** | 全栈纯 Rust（零外部依赖）新增五大网络网关能力：内核原生 `nftables` **入侵防护（IPS）与多阶端口敲门**；单口 **TLS SNI / SSH / HTTP 协议分流 + 反向代理 + 延迟 `dlopen` TLS 1.2/1.3 + 轻量 WAF**；零外部依赖 **ACME v2 DNS-01 自动 SSL 证书**（自动复用 DDNS 阿里云 / Cloudflare / DNSPod 凭据并一键托管后台 HTTPS）；**RFC 5389 STUN NAT1 公网穿透**（tmpfs 零闪存损耗状态同步与 `fw4` 规则生命周期自动清理）。 | 内网服务 → FerroGate 网关、防火墙 → 入侵防护与敲门 |
+| **实时双模式网络拓扑画布（硬件数据面 ↔ Web 网关流量）** | 全新零依赖交互式 SVG 拓扑画布，支持缩放、平移、节点折叠、搜索高亮与右侧实时检视抽屉（近 60 秒 QPS/流量趋势、活跃访客一键封禁），一键切换**全屋硬件链路（PON / NPU / LAN / Wi-Fi 7 / FTTR 从光猫收光）**与 **Web 反向代理实时流向**。 | 运行总览 → 实时拓扑画布 |
+| **全屋组网一体化重构（Mesh + FTTR 统一入口与开光自动协同）** | 将原本割裂的 Mesh 组网与 FTTR 从光猫合并为统一 **「全屋组网」** 三段式工作台（`组网拓扑` / `FTTR 光口与光衰` / `同步与高级设置`）；开启 FTTR 光口时默认联动拉起 ZMesh 无线协同与自动纳管，插纤即自动同步主路由 Wi-Fi；修正 FTTR 光纤回程识别与拓扑连线胶囊零重叠精准对齐。 | 无线与组网 → 全屋组网 |
+| **完整继承 6.4.0「Apex Silicon」底层硬件与 Wi-Fi 7 满速基线（`r43`）** | 完整保留 Cortex-A53 64 KiB `contpte` mTHP、kTLS、NPU 抗洪防抖、PPU Zone-G 四大隧道单遍 0% CPU 硬卸载、BTTL SEC 批量直通与 `SecUdp`、MT7993 AIR VIP/VOW/EPCS/0s-CAC CSA、SPI-NAND 轮询零中断与 SQM `PLCR 4095` 精准校准，**严守 6.4.0 满速与 Wi-Fi 7 稳定性零回退**。 | 网络总览、无线与组网、流控与加速 |
 
 在 **512 MiB** 机型上，约 **107 MiB** 由 NPU 与 48 MiB WOE 硬件引擎独占，Linux 可见约 **373 MiB**，其余为内核等系统开销。可用内存是可见内存的一部分，随负载变化。各机型按实际检测值显示。
 
@@ -53,7 +52,7 @@
 
 1. 先导出配置，单独备份自装应用数据，确认供电稳定。
 2. 在「系统设置 → 常规与固件」检查更新，核对目标版本、板型及保留配置选项，再下载升级。重启后检查版本、网络、无线和应用状态。
-3. 本版稳定通道为 **`6.4.0` / `seq=640`**。客户端检查[更新清单][ota]、[清单签名][ota-sig]、镜像签名与防降级序号。离线升级只上传对应板型的 `.bin`。
+3. 本版稳定通道为 **`6.5.0` / `seq=650`**。客户端检查[更新清单][ota]、[清单签名][ota-sig]、镜像签名与防降级序号。离线升级只上传对应板型的 `.bin`。
 4. 安装内核模块时使用[本版签名软件源][kmods]。内核版本相同也要核对构建 ABI，勿混装其他版本的模块或强行忽略依赖。
 
 ### 常用命令
@@ -94,15 +93,15 @@ npu-qos flow --help
 
 项目基于 [OpenWrt](https://openwrt.org/)、[iStoreOS](https://github.com/istoreos/istoreos) 和 [ZWRT](https://github.com/fxfall/ZWRT)。感谢 [Allen-1002](https://github.com/Allen-1002)、[mayipashu](https://github.com/mayipashu)、[568379030](https://github.com/568379030) 等社区贡献者对平台、FTTR、物理 WAN 与 Wi-Fi 转发的贡献。项目按 [GPL-2.0-only](COPYING) 发布，各组件遵循各自许可。
 
-[release]: https://github.com/Heroicus/FerroOS/releases/tag/v6.4.0
-[sums]: https://github.com/Heroicus/FerroOS/releases/download/v6.4.0/SHA256SUMS.txt
-[bridge]: https://github.com/Heroicus/FerroOS/releases/download/v6.4.0/FerroOS-G100-17N3-6.4.0-256M-ota-bridge.bin
-[n3-bin]: https://github.com/Heroicus/FerroOS/releases/download/v6.4.0/FerroOS-G100-17N3-6.4.0.bin
-[n3-ram]: https://github.com/Heroicus/FerroOS/releases/download/v6.4.0/FerroOS-G100-17N3-6.4.0-transit.itb
-[n3-pkgs]: https://github.com/Heroicus/FerroOS/releases/download/v6.4.0/FerroOS-G100-17N3-6.4.0.manifest
-[n6-ram]: https://github.com/Heroicus/FerroOS/releases/download/v6.4.0/FerroOS-G100-17N6-6.4.0-transit.itb
-[n6-bin]: https://github.com/Heroicus/FerroOS/releases/download/v6.4.0/FerroOS-G100-17N6-6.4.0.bin
-[n6-pkgs]: https://github.com/Heroicus/FerroOS/releases/download/v6.4.0/FerroOS-G100-17N6-6.4.0.manifest
+[release]: https://github.com/Heroicus/FerroOS/releases/tag/v6.5.0
+[sums]: https://github.com/Heroicus/FerroOS/releases/download/v6.5.0/SHA256SUMS.txt
+[bridge]: https://github.com/Heroicus/FerroOS/releases/download/v6.5.0/FerroOS-G100-17N3-6.5.0-256M-ota-bridge.bin
+[n3-bin]: https://github.com/Heroicus/FerroOS/releases/download/v6.5.0/FerroOS-G100-17N3-6.5.0.bin
+[n3-ram]: https://github.com/Heroicus/FerroOS/releases/download/v6.5.0/FerroOS-G100-17N3-6.5.0-transit.itb
+[n3-pkgs]: https://github.com/Heroicus/FerroOS/releases/download/v6.5.0/FerroOS-G100-17N3-6.5.0.manifest
+[n6-ram]: https://github.com/Heroicus/FerroOS/releases/download/v6.5.0/FerroOS-G100-17N6-6.5.0-transit.itb
+[n6-bin]: https://github.com/Heroicus/FerroOS/releases/download/v6.5.0/FerroOS-G100-17N6-6.5.0.bin
+[n6-pkgs]: https://github.com/Heroicus/FerroOS/releases/download/v6.5.0/FerroOS-G100-17N6-6.5.0.manifest
 [kmods]: https://github.com/Heroicus/ZWRT-G100S-17N3/tree/gh-pages/kmods
 [ota]: https://heroicus.github.io/ZWRT-G100S-17N3/ota/latest.json
 [ota-sig]: https://heroicus.github.io/ZWRT-G100S-17N3/ota/latest.json.sig

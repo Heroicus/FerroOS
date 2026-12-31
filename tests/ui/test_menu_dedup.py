@@ -76,7 +76,7 @@ class MenuDedup(unittest.TestCase):
         nodes = menu_nodes()
         self.assertFalse([r for r in nodes if r == "admin/services/ttyd" or r.startswith("admin/services/ttyd/")])
         web = ZTE / "ferro-web/src"
-        router = (web / "lib/router.js").read_text()
+        router = (web / "lib/router.js").read_text() + "\n" + (web / "lib/route-registry.js").read_text()
         services = (web / "views/services/index.js").read_text()
         self.assertEqual(router.count("{ id: 'tools', route: 'services/tools'"), 1)
         self.assertIn("'services/terminal': 'services/tools'", router)

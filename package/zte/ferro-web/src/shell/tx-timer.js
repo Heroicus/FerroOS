@@ -1,0 +1,261 @@
+// SPDX-License-Identifier: GPL-2.0-only
+// Wall-clock transaction countdown, single non-overlapping expiry retry chain & revert notifier.
+
+import { normalizeTxPayload, isTxPending } from '../lib/api.js';
+
+export function createTxTimerMachine({
+  store,
+  api,
+  isShellMounted,
+  isShellDestroyed,
+  canRefreshActiveViewOnRevert,
+  renderActiveView,
+}) {
+  let txTickTimer = null;
+  let txExpireRetryTimer = null;
+  let txExpireRetries = 0;
+  let txExpireExhausted = false;
+  let txRemainingLocal = 0;
+  let txTotalLocal = 90;
+  let txDeadlineAtMs = 0;
+  let txBannerKey = '';
+  let lastSyncedTxRef = null;
+  let txExpireRefreshSent = false;
+  let txPendingWaitUsed = false;
+  let txWasPending = false;
+  let txConfirmSucceeded = false;
+  let txActionInFlight = false;
+  let onTickRender = null;
+  let onExpireRender = null;
+
+  const clearRetryTimer = (resetCount = true) => {
+    if (txExpireRetryTimer) {
+      clearTimeout(txExpireRetryTimer);
+      txExpireRetryTimer = null;
+    }
+    if (resetCount) {
+      txExpireRetries = 0;
+      txExpireExhausted = false;
+    }
+  };
+
+  const clearTimer = (resetRetry = true) => {
+    if (txTickTimer) {
+      clearInterval(txTickTimer);
+      txTickTimer = null;
+    }
+    if (resetRetry) clearRetryTimer();
+  };
+
+  const scheduleExpireRetry = (fn, onExhausted = null) => {
+    clearRetryTimer(false);
+    if (isShellDestroyed() || txTickTimer) return;
+    if (txExpireRetries >= 5) {
+      txExpireExhausted = true;
+      onExhausted?.();
+      return;
+    }
+    txExpireRetries += 1;
+    txExpireRetryTimer = setTimeout(fn, 3000);
+  };
+
+  const notifyReverted = () => {
+    if (!txWasPending || txConfirmSucceeded) {
+      txWasPending = false;
+      txConfirmSucceeded = false;
+      return;
+    }
+    txWasPending = false;
+    txConfirmSucceeded = false;
+    api?.clearCache?.();
+    const canRefresh = canRefreshActiveViewOnRevert();
+    if (canRefresh) {
+      Promise.resolve(renderActiveView(true, { animate: false })).catch(() => {});
+    }
+    if (
+      (!isShellMounted() || canRefresh)
+      && typeof window !== 'undefined'
+      && typeof window.dispatchEvent === 'function'
+      && typeof CustomEvent === 'function'
+    ) {
+      window.dispatchEvent(new CustomEvent('ferro:tx-reverted'));
+    }
+  };
+
+  function resetAll() {
+    clearTimer();
+    txBannerKey = '';
+    lastSyncedTxRef = null;
+    txDeadlineAtMs = 0;
+    txRemainingLocal = 0;
+    txTotalLocal = 90;
+    txExpireRefreshSent = false;
+    txPendingWaitUsed = false;
+    txWasPending = false;
+    txConfirmSucceeded = false;
+    txActionInFlight = false;
+    onTickRender = null;
+    onExpireRender = null;
+  }
+
+  function clearIdleState({ revert = false } = {}) {
+    txBannerKey = '';
+    lastSyncedTxRef = null;
+    txDeadlineAtMs = 0;
+    txRemainingLocal = 0;
+    txTotalLocal = 90;
+    txExpireRefreshSent = false;
+    txPendingWaitUsed = false;
+    txActionInFlight = false;
+    onTickRender = null;
+    onExpireRender = null;
+    clearTimer();
+    if (revert) notifyReverted();
+    else {
+      txWasPending = false;
+      txConfirmSucceeded = false;
+    }
+  }
+
+  function syncPendingTx(rawTx, tx) {
+    txWasPending = true;
+    if (!txActionInFlight) txConfirmSucceeded = false;
+    const cleanTxId = String(tx.tx_id || '').trim();
+    const cleanTxKind = String(tx.tx_kind || '').trim();
+    const key = `${cleanTxKind}:${cleanTxId}:${tx.generation ?? ''}`;
+    const serverRem = Number.isFinite(Number(tx.deadline_remaining_s))
+      ? Math.max(0, Math.round(Number(tx.deadline_remaining_s)))
+      : 90;
+
+    if (key !== txBannerKey) {
+      txBannerKey = key;
+      lastSyncedTxRef = rawTx;
+      txDeadlineAtMs = Date.now() + serverRem * 1000;
+      txRemainingLocal = serverRem;
+      txTotalLocal = Math.max(1, Number(tx.deadline_total_s || tx.timeout_s || serverRem || 90), serverRem);
+      txExpireRefreshSent = false;
+      txPendingWaitUsed = false;
+      txActionInFlight = false;
+      clearRetryTimer();
+    } else if (rawTx !== lastSyncedTxRef) {
+      lastSyncedTxRef = rawTx;
+      if (!txExpireRefreshSent) {
+        txDeadlineAtMs = Date.now() + serverRem * 1000;
+        txRemainingLocal = serverRem;
+        if (serverRem > txTotalLocal) txTotalLocal = serverRem;
+      }
+    } else {
+      txRemainingLocal = txDeadlineAtMs > 0
+        ? Math.max(0, Math.ceil((txDeadlineAtMs - Date.now()) / 1000))
+        : 0;
+    }
+    return { key, cleanTxId, cleanTxKind };
+  }
+
+  function runExpireCheck(checkKey, { onExhausted, onRelive }) {
+    txExpireRetryTimer = null;
+    if (isShellDestroyed() || txBannerKey !== checkKey || txTickTimer) return;
+    const prevTx = store.getState().txStatus;
+    let p;
+    try { p = Promise.resolve(store.refreshTxStatus?.()); } catch (err) { p = Promise.reject(err); }
+    p.then((res) => {
+      if (isShellDestroyed() || txBannerKey !== checkKey) return;
+      if (res === false) throw new Error('tx refresh failed');
+      const curRaw = store.getState().txStatus;
+      const cur = normalizeTxPayload(curRaw);
+      const stillPending = Boolean(cur && isTxPending(cur));
+      if (!stillPending || cur?.phase === 'rolled_back' || cur?.phase === 'reverted' || cur?.phase === 'expired') {
+        clearRetryTimer();
+        notifyReverted();
+        return;
+      }
+      const srcRaw = (res && typeof res === 'object') ? res : (res !== null && curRaw !== prevTx ? curRaw : null);
+      const src = normalizeTxPayload(srcRaw);
+      const nextRem = src ? Number(src.deadline_remaining_s) : NaN;
+      if (Number.isFinite(nextRem) && nextRem > 0 && !txPendingWaitUsed) {
+        txPendingWaitUsed = true;
+        const waitSec = Math.max(1, Math.round(nextRem));
+        txDeadlineAtMs = Date.now() + waitSec * 1000;
+        txRemainingLocal = waitSec;
+        txExpireRefreshSent = false;
+        txExpireExhausted = false;
+        clearRetryTimer(false);
+        onRelive();
+      } else {
+        scheduleExpireRetry(() => runExpireCheck(checkKey, { onExhausted, onRelive }), onExhausted);
+      }
+    }).catch(() => {
+      if (isShellDestroyed() || txBannerKey !== checkKey) return;
+      scheduleExpireRetry(() => runExpireCheck(checkKey, { onExhausted, onRelive }), onExhausted);
+    });
+  }
+
+  function armCountdown({ checkKey, onTick, onExpire, onExhausted, onRelive }) {
+    onTickRender = onTick;
+    onExpireRender = () => {
+      onExpire(txExpireExhausted);
+      clearTimer(false);
+      if (txExpireExhausted) {
+        onExhausted();
+        return;
+      }
+      if (!txExpireRefreshSent) {
+        txExpireRefreshSent = true;
+        runExpireCheck(checkKey, { onExhausted, onRelive });
+      }
+    };
+    clearTimer(false);
+    if (txRemainingLocal <= 0) {
+      onExpireRender();
+      return;
+    }
+    txTickTimer = setInterval(() => {
+      txRemainingLocal = txDeadlineAtMs > 0
+        ? Math.max(0, Math.ceil((txDeadlineAtMs - Date.now()) / 1000))
+        : 0;
+      if (txRemainingLocal <= 0) onExpireRender();
+      else onTickRender?.(txRemainingLocal, false);
+    }, 1000);
+  }
+
+  function manualRetry(checkKey, hooks) {
+    if (isShellDestroyed() || txBannerKey !== checkKey) return;
+    txExpireRetries = 0;
+    txExpireExhausted = false;
+    txPendingWaitUsed = false;
+    runExpireCheck(checkKey, hooks);
+  }
+
+  function onDocVisibility(onRender) {
+    if (isShellDestroyed() || !isShellMounted()) return;
+    if (typeof document !== 'undefined' && document.visibilityState === 'visible' && txDeadlineAtMs > 0 && txTickTimer) {
+      const rem = Math.max(0, Math.ceil((txDeadlineAtMs - Date.now()) / 1000));
+      txRemainingLocal = rem;
+      if (rem <= 0) onRender();
+      else onTickRender?.(rem, false);
+    }
+  }
+
+  const isStillAlive = () => (txDeadlineAtMs > 0
+    ? Math.max(0, Math.ceil((txDeadlineAtMs - Date.now()) / 1000)) > 0
+    : txRemainingLocal > 0);
+
+  return {
+    syncPendingTx,
+    armCountdown,
+    manualRetry,
+    notifyReverted,
+    clearIdleState,
+    onDocVisibility,
+    resetAll,
+    destroy: () => clearTimer(),
+    isStillAlive,
+    getRemaining: () => txRemainingLocal,
+    getTotal: () => txTotalLocal,
+    getKey: () => txBannerKey,
+    isExhausted: () => txExpireExhausted,
+    isActionInFlight: () => txActionInFlight,
+    setActionInFlight: (v) => { txActionInFlight = Boolean(v); },
+    setConfirmSucceeded: (v) => { txConfirmSucceeded = Boolean(v); },
+  };
+}

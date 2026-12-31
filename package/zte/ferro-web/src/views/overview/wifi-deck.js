@@ -7,14 +7,14 @@ import {
 } from '../../lib/ui-kit.js';
 import { isBand2g, isBand5g, isMlo } from '../../lib/client-access.js';
 import { renderNavIconSvg } from '../../lib/icons.js';
-import { overviewLink } from './link.js';
+import { overviewLink } from '../../lib/link-state.js';
 import { formatWifiQrPayload, renderQrSvg } from './qr.js';
 import {
   overviewCache, ENC_LABELS, fmtVerShort,
   el, btn, txt, cls, vis, setBadge, ghostNav, cardHead,
   bandLabel, deriveWifiStatus,
 } from './helpers.js';
-import { openHealthAuditModal } from './topology.js';
+import { openHealthAuditModal } from './health-audit.js';
 
 function openWifiQrModal(ctx, wifiSnap) {
   const candidates = Array.isArray(wifiSnap?.qrOptions) && wifiSnap.qrOptions.length
@@ -29,11 +29,10 @@ function openWifiQrModal(ctx, wifiSnap) {
     type: 'password',
     autocomplete: 'off',
     placeholder: '输入 Wi-Fi 密码即可实时生成二维码',
-    style: { flex: '1 1 0', minWidth: '0' },
   });
   const pwdField = el('div', 'field',
     el('label', null, 'Wi-Fi 密码（仅在本地浏览器生成二维码，不上传保存）'),
-    el('div', 'row', pwdIn, renderPasswordToggle(pwdIn)));
+    el('div', 'input-action-row', pwdIn, renderPasswordToggle(pwdIn)));
   const qrHost = el('div', 'ov-qr-modal-box');
 
   const paintQr = () => {
@@ -100,8 +99,7 @@ export function createWifiOverviewCtrl(ctx) {
       dot, stBdg, meta, cnt,
       el: el('div', 'ov-wifi-band-row',
         el('div', 'ov-wifi-band-top', el('span', 'ov-wifi-band-name', dot, label), stBdg),
-        meta,
-        cnt),
+        meta, cnt),
     };
   };
   const b5Row = mkBandRow('5 GHz 高速频段');
@@ -112,9 +110,7 @@ export function createWifiOverviewCtrl(ctx) {
   const body = el('div', 'stack', wifiHero, el('div', 'ov-wifi-bands', b5Row.el, b24Row.el));
   const card = renderCard(
     cardHead('Wi-Fi 7 & MLO 无线概览', bdg, ghostNav(ctx, 'wireless/radios', '无线设置 →')),
-    body,
-    null,
-    'ov-wifi-card'
+    body, null, 'ov-wifi-card'
   );
 
   function update(ov, clients, radiosData = overviewCache.radios, smartData = overviewCache.smartWifi) {
@@ -136,8 +132,7 @@ export function createWifiOverviewCtrl(ctx) {
     const r5 = radios.find((r) => /5/.test(String(r?.band || '')) || r?.name === 'radio1') || null;
     const r24 = radios.find((r) => /2/.test(String(r?.band || '')) || r?.name === 'radio0') || null;
     const pickSsid = (pred) => ssids.find((s) => !s?.disabled && s?.is_primary && pred(s))
-      || ssids.find((s) => !s?.disabled && pred(s))
-      || ssids.find(pred) || null;
+      || ssids.find((s) => !s?.disabled && pred(s)) || ssids.find(pred) || null;
     const pMlo = mloIfs.find((s) => !s?.disabled) || mloIfs[0] || null;
     const p5 = pickSsid((s) => /5/.test(String(s?.band || '')) || (r5 && s?.device === r5.name));
     const p24 = pickSsid((s) => /2/.test(String(s?.band || '')) || (r24 && s?.device === r24.name));
@@ -147,8 +142,7 @@ export function createWifiOverviewCtrl(ctx) {
 
     const qrOpts = [];
     const addQr = (label, item) => {
-      if (!item?.ssid) return;
-      if (qrOpts.some((x) => x.ssid === item.ssid)) return;
+      if (!item?.ssid || qrOpts.some((x) => x.ssid === item.ssid)) return;
       qrOpts.push({ label, ssid: item.ssid, encryption: item.encryption || 'sae-mixed', hasKey: item.has_key !== false, key: item.key || '', hidden: Boolean(item.hidden) });
     };
     if (pMlo) addQr('MLO 双频合一', pMlo);
@@ -224,8 +218,7 @@ export function createCommandDeckCtrl(ctx, getOv, getClients, getVerdict) {
   const card = renderCard(
     cardHead('快捷指挥台', null, null),
     el('div', 'ov-cmd-grid', tDoctor.el, tSetup.el, tBlackbox.el, tOta.el),
-    null,
-    'ov-cmd-card'
+    null, 'ov-cmd-card'
   );
 
   function update(ov, ota = overviewCache.ota) {

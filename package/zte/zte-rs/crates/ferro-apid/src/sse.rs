@@ -73,6 +73,7 @@ pub const TOPIC_PROCESSES: TopicMask = 1 << 34;
 pub const TOPIC_SYS_BACKUP: TopicMask = 1 << 35;
 pub const TOPIC_HWDIAG: TopicMask = 1 << 36;
 pub const TOPIC_CLIENTS_POLICY: TopicMask = 1 << 37;
+pub const TOPIC_GATE: TopicMask = 1 << 38;
 
 /// Backward-compatible default mask when `GET /api/stream` omits `?topics=`.
 pub const TOPIC_DEFAULT_LEGACY: TopicMask = TOPIC_OVERVIEW | TOPIC_CLIENTS;
@@ -117,6 +118,7 @@ pub const ALL_TOPICS: &[(TopicMask, &str)] = &[
     (TOPIC_SYS_BACKUP, "sys_backup"),
     (TOPIC_HWDIAG, "hwdiag"),
     (TOPIC_CLIENTS_POLICY, "clients_policy"),
+    (TOPIC_GATE, "gate"),
 ];
 
 pub fn topic_name_to_bit(name: &str) -> TopicMask {
@@ -159,6 +161,7 @@ pub fn topic_name_to_bit(name: &str) -> TopicMask {
         "sys_backup" | "backup" => TOPIC_SYS_BACKUP,
         "hwdiag" => TOPIC_HWDIAG,
         "clients_policy" | "ikuai" => TOPIC_CLIENTS_POLICY,
+        "gate" | "topology" | "ferro_gate" => TOPIC_GATE,
         _ => TOPIC_CORE,
     }
 }

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 import { h, fmtBytes, fmtSpeedPair, ponInfo } from '../../lib/ui-kit.js';
-import { ALL_SFP_MODES } from '../wan/common.js';
-import { optical } from './link.js';
+import { ALL_SFP_MODES } from '../../lib/port-modes.js';
+import { optical } from '../../lib/link-state.js';
 import { renderPortVisualSvg } from './ports.js';
 
 const numeric = v => (typeof v === 'number' || (typeof v === 'string' && v.trim())) && Number.isFinite(+v);
@@ -75,8 +75,7 @@ export function portDetail(p, ov) {
       meter(p, [pon.rx_dbm, pon.tx_dbm]));
   }
 
-  // buildPorts zeroes inactive tiles and defaults SFP duplex. Only use reported
-  // counters for the active medium; never show the other half of a combo jack.
+  // Only use reported counters for the active medium; never show the other half of a combo jack.
   const sfp = p.name === 'sfp';
   const ports = home.ports?.length ? home.ports : ov?.npu_live?.ports;
   const raw = ports?.find?.(r => String(r?.name).toLowerCase() === (sfp ? 'lan1' : p.name));
@@ -89,7 +88,7 @@ export function portDetail(p, ov) {
   const spec = [String(p.cap || '').replace(/\s*光电复用$/, ''), duplex].filter(Boolean).join(' · ');
   const mode = npu.sfp_mode;
   return body([field('链路状态', status, up ? 'ok' : 'muted'),
-    field('协商速率', speed >= 1000 ? speed / 1000 + ' Gbps' : speed && speed + ' Mbps'),
+    field('协商速率', speed >= 1000 ? `${speed / 1000} Gbps` : speed && `${speed} Mbps`),
     field(duplex ? '规格 · 双工' : '端口规格', spec)],
     meter(source),
     sfp && facts(field('模块在位', flag(npu.sfp_present, '已插入', '未插入')),

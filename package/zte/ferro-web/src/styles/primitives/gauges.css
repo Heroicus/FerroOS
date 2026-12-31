@@ -1,0 +1,276 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
+/* FerroOS 6.5.0 — Primitives: Radial Donut Gauges, CPU Core Rail, Engine Chips & Thermals */
+
+.gauge-panel {
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  gap: 10px;
+  width: 100%;
+  height: 100%;
+  container-type: inline-size;
+}
+.ring-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
+  align-items: start;
+  padding: 2px 0;
+}
+.gauge-button {
+  --dial: 92px;
+  appearance: none;
+  display: grid;
+  width: 100%;
+  grid-template-columns: minmax(0, 1fr);
+  justify-items: center;
+  align-content: start;
+  gap: 7px;
+  min-width: 0;
+  padding: 8px 6px;
+  border: 1px solid transparent;
+  border-radius: var(--r-md);
+  background: transparent;
+  color: var(--ink-1);
+  font: inherit;
+  cursor: pointer;
+  overflow: hidden;
+  transition: background-color 0.14s ease, border-color 0.14s ease;
+}
+.gauge-button:hover {
+  background-color: var(--el-1-well);
+  border-color: var(--el-1-border);
+}
+.ring-gauge {
+  position: relative;
+  display: inline-grid;
+  width: var(--dial, 92px);
+  max-width: 100%;
+  aspect-ratio: 1;
+  place-items: center;
+  color: var(--ring-blue);
+  border-radius: 50%;
+  font-variant-numeric: tabular-nums;
+  container-type: inline-size;
+}
+.ring-gauge svg { display: block; position: absolute; inset: 0; width: 100%; height: 100%; overflow: visible; }
+.ring-track { stroke: var(--ring-rail); }
+.ring-arc { transition: stroke-dasharray 0.52s var(--spring), stroke-dashoffset 0.52s var(--spring), opacity 0.25s ease; }
+.ring-number {
+  position: relative;
+  font-family: var(--font-sans);
+  font-size: 19px;
+  font-weight: 700;
+  line-height: 1;
+  letter-spacing: -0.03em;
+  color: var(--ink-1);
+  font-variant-numeric: tabular-nums;
+}
+.gauge-memory .ring-gauge { color: var(--ring-mint); }
+.ring-gauge[data-known="false"],
+.ring-gauge[data-known="false"] .ring-number { color: var(--ink-3); }
+.gauge-button[data-warning="true"] .ring-number,
+.gauge-button[data-warning="true"] .gauge-note { color: var(--warn-text); }
+.gauge-title { font-size: var(--t-caption); font-weight: var(--fw-semi); color: var(--ink-3); line-height: 1.25; }
+.gauge-note {
+  font-size: var(--t-micro);
+  font-weight: var(--fw-med);
+  color: var(--ink-2);
+  line-height: 1.35;
+  text-align: center;
+  font-variant-numeric: tabular-nums;
+}
+.gauge-note:empty { display: none; }
+.gauge-note[data-allocation]:not([data-allocation=""]) {
+  display: inline-flex;
+  justify-content: center;
+  align-items: center;
+  column-gap: 10px;
+  row-gap: 3px;
+  flex-wrap: wrap;
+  font-size: var(--t-micro);
+  white-space: nowrap;
+}
+.gauge-note [class^="allocation-"]::before {
+  content: "";
+  display: inline-block;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  margin-right: 5px;
+}
+.allocation-used::before { background: #2563EB; }
+.allocation-available::before { background: #10B981; }
+.allocation-reserved::before { background: #8B5CF6; }
+
+/* Expanded Resources View: Compact 100px Dials */
+.is-expanded .gauge-button { --dial: 100px; }
+.is-expanded .gauge-title { font-size: 13px; color: var(--ink-3); }
+.is-expanded .gauge-note { font-size: var(--t-caption); }
+
+/* Per-Core Frequency & Load Telemetry Inside BUTTON.gauge-cpu */
+.cpu-cores {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 3px;
+  width: min(100%, 152px);
+  margin-top: -2px;
+  font-variant-numeric: tabular-nums;
+}
+.cpu-cores[hidden] { display: none; }
+.cpu-cores[data-layout="quad"] {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 3px 4px;
+  width: 100%;
+  max-width: 248px;
+}
+.cpu-cores[data-layout="octa"] {
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 3px 4px;
+  width: 100%;
+  max-width: 344px;
+}
+.cpu-cores[data-layout="summary"] { width: min(100%, 160px); }
+.is-expanded .cpu-cores[data-layout="dual"] {
+  grid-template-columns: repeat(2, minmax(0, auto));
+  gap: 5px;
+  width: auto;
+  max-width: 100%;
+}
+.is-expanded .cpu-cores[data-layout="quad"] { max-width: 268px; gap: 4px 5px; }
+.cpu-core-item {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  column-gap: 5px;
+  padding: 2px 7px;
+  border-radius: var(--r-xs);
+  background: var(--el-1-well);
+  border: 1px solid var(--el-1-hairline);
+  font-size: var(--t-micro);
+  line-height: 1.3;
+  white-space: nowrap;
+  flex: none;
+  transition: background-color 0.14s ease, border-color 0.14s ease;
+}
+.gauge-button:hover .cpu-core-item { background: var(--el-1-card); border-color: var(--el-1-border); }
+.cpu-core-id { font-family: var(--font-mono); font-size: var(--t-micro); font-weight: var(--fw-semi); color: var(--ink-3); min-width: 2ch; }
+.cpu-core-freq { flex: 1 1 auto; font-weight: var(--fw-semi); color: var(--ink-1); text-align: center; }
+.cpu-core-pct { min-width: 3ch; font-size: var(--t-micro); font-weight: var(--fw-med); color: var(--ink-3); text-align: right; }
+.cpu-core-item[data-has-pct="0"] .cpu-core-freq { text-align: right; }
+.cpu-core-item[data-has-freq="0"] .cpu-core-pct { flex: 1 1 auto; }
+.cpu-core-item[data-tone="warn"] .cpu-core-pct { color: var(--warn-text); font-weight: var(--fw-semi); }
+.cpu-core-item[data-tone="danger"] .cpu-core-pct { color: var(--danger-text); font-weight: 700; }
+.cpu-core-freq:empty,
+.cpu-core-pct:empty { display: none; }
+
+/* Mobile & Narrow Container: CPU Full-Width Row + Internal Horizontal Cores Rail */
+@container (max-width: 500px) {
+  .gauge-panel > .ring-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 8px;
+  }
+  .gauge-panel > .ring-grid > .gauge-cpu { grid-column: 1 / -1; }
+  .gauge-panel > .ring-grid .gauge-button { --dial: 82px; gap: 5px; padding: 6px 4px; }
+  .gauge-panel .ring-number { font-size: 16px; }
+  .gauge-panel .gauge-cpu .cpu-cores {
+    display: flex;
+    flex-wrap: nowrap;
+    align-items: center;
+    justify-content: safe center;
+    gap: 5px;
+    width: 100%;
+    max-width: 100%;
+    overflow-x: auto;
+    scrollbar-width: none;
+    overscroll-behavior-x: contain;
+    -webkit-overflow-scrolling: touch;
+    margin-top: 2px;
+    padding: 1px 2px;
+  }
+  .gauge-panel .gauge-cpu .cpu-cores::-webkit-scrollbar { display: none; }
+  .gauge-panel .gauge-cpu .cpu-core-item { flex: 0 0 auto; padding: 3px 8px; column-gap: 6px; }
+  .gauge-panel .gauge-memory .gauge-note[data-allocation]:not([data-allocation=""]) { white-space: normal; }
+}
+
+/* Single Authoritative Engine Chips Row */
+.engine-row {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+  margin-top: auto;
+  padding-top: 10px;
+  border-top: 1px solid var(--el-1-hairline);
+}
+.engine-row.is-4 { grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 6px; }
+.engine-chip {
+  appearance: none;
+  min-width: 0;
+  width: 100%;
+  padding: 8px 10px;
+  border-radius: var(--r-sm);
+  border: 1px solid var(--el-1-border);
+  background: var(--el-1-well);
+  color: var(--ink-1);
+  font-size: var(--t-caption);
+  font-weight: var(--fw-med);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  text-align: center;
+  cursor: pointer;
+  overflow: hidden;
+  transition: background-color 0.14s ease, border-color 0.14s ease;
+}
+.engine-chip:hover { background: var(--el-1-row-hover); border-color: var(--accent-line); }
+.engine-chip b { font-weight: var(--fw-semi); color: var(--ink-1); }
+.engine-chip span { color: var(--ink-3); font-size: var(--t-micro); }
+.engine-chip[data-tone="warn"] span { color: var(--warn-text); }
+.engine-chip[data-tone="danger"] span { color: var(--danger-text); }
+.engine-chip-ic { color: var(--ink-2); }
+.engine-row.is-4 .engine-chip {
+  flex-direction: column;
+  flex-wrap: nowrap;
+  align-items: flex-start;
+  text-align: left;
+  gap: 2px;
+  padding: 7px 9px;
+}
+.engine-row.is-4 .engine-chip-head { display: flex; align-items: center; gap: 5px; width: 100%; min-width: 0; }
+.engine-row.is-4 .engine-chip b,
+.engine-row.is-4 .engine-chip span {
+  display: block;
+  width: 100%;
+  font-size: var(--t-micro);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.engine-row.is-4 .engine-chip span { color: var(--ink-2); }
+
+/* Thermals & Resource Segments */
+.thermal-strip {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 10px;
+  padding: 8px 10px;
+  border-radius: var(--r-md);
+  background: var(--el-1-well);
+  border: 1px solid var(--el-1-border);
+}
+.therm-top { display: flex; align-items: baseline; justify-content: space-between; gap: 4px; font-size: var(--t-micro); }
+.therm-bar,
+.pbar { width: 100%; height: 5px; border-radius: var(--r-pill); background: var(--bar-track); overflow: hidden; }
+.therm-bar { height: 4px; }
+.pbar > * { display: block; height: 100%; border-radius: var(--r-pill); transition: width 0.3s var(--spring); }
+.res-link { border: 0; background: none; color: var(--accent); font-size: var(--t-micro); font-weight: var(--fw-semi); padding: 0; white-space: nowrap; }
+.res-pill { padding: 8px 11px; border-radius: var(--r-md); background: var(--el-1-row); border: 1px solid var(--el-1-border); min-width: 0; }
+.res-pill span { display: block; font-size: var(--t-micro); color: var(--ink-3); }
+.res-pill strong { display: block; font-size: 15px; font-weight: 700; color: var(--ink-1); margin-top: 2px; }
+.res-segbar { height: 9px; border-radius: var(--r-pill); background: var(--bar-track); overflow: hidden; display: flex; gap: 2px; }
+.res-segbar > i { display: block; height: 100%; transition: width 0.25s ease; }
+.res-legend { display: flex; flex-wrap: wrap; gap: 7px 12px; font-size: var(--t-micro); color: var(--ink-2); }
+.res-legend span { display: inline-flex; align-items: center; gap: 5px; }
+.res-dot { width: 8px; height: 8px; border-radius: 50%; flex: none; }

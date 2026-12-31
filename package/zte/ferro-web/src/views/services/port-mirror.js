@@ -1,0 +1,167 @@
+// SPDX-License-Identifier: GPL-2.0-only
+// FerroOS 6.5.0 Runtime Port Mirroring Capture Panel (Lazy-Mountable, Draft-Safe)
+
+import {
+  fmtTimestamp, h, patchChildren, renderField as fi, renderSelect as so,
+  renderAlert as al, renderBadge as bg, renderCard as cd,
+} from '../../lib/ui-kit.js';
+import {
+  API_MIRROR, MIRROR_TO, DIRECTION_LABELS, arr, el, st, rw, dot, head,
+  isRep, toast, errText, guardWrite, formatIfaceOption, validateMirrorSelection,
+} from './mirror-speed-model.js';
+
+export async function createPortMirrorPanel(c, _rel, preloadedData = undefined) {
+  let mirrorData = preloadedData;
+  if (mirrorData === undefined) {
+    try { mirrorData = (await c.api.get(API_MIRROR)) || null; }
+    catch (_) { mirrorData = null; }
+  }
+
+  let disposed = false;
+  let mirrorBusy = false;
+  let mirrorDirty = false;
+  const mirrorSlot = h('div');
+  const formState = { initialized: false, source_dev: '', dest_dev: '', direction: 'both' };
+
+  async function refreshMirror() {
+    try {
+      const next = await c.api.get(API_MIRROR);
+      if (disposed) return;
+      if (next) mirrorData = next;
+    } catch (_) {}
+    if (!disposed) paintMirror();
+  }
+
+  function paintMirror() {
+    if (disposed) return;
+    if (!mirrorData) {
+      patchChildren(mirrorSlot, [cd(
+        head('端口镜像抓包', bg('muted', '不可用')),
+        al('info', '暂未读取到端口镜像接口信息', '当前运行环境不支持或后端未响应端口镜像服务。')
+      )]);
+      return;
+    }
+
+    const rep = isRep(c);
+    const tcOk = mirrorData.tc_available !== false;
+    const active = Boolean(mirrorData.active || mirrorData.mirror?.active);
+    const cur = mirrorData.mirror || {};
+    const ifaces = arr(mirrorData.interfaces);
+    const srcOpts = ifaces.map((it) => [it.name, formatIfaceOption(it)]);
+    const dstSorted = [...ifaces].sort((a, b) => Number(Boolean(b.dest_recommended)) - Number(Boolean(a.dest_recommended)));
+    const dstOpts = dstSorted.map((it) => [it.name, formatIfaceOption(it)]);
+
+    const defSrc = cur.source_dev && ifaces.some((i) => i.name === cur.source_dev) ? cur.source_dev : (ifaces[0]?.name || '');
+    const defDst = cur.dest_dev && ifaces.some((i) => i.name === cur.dest_dev)
+      ? cur.dest_dev
+      : (dstSorted.find((i) => i.name !== defSrc)?.name || dstSorted[0]?.name || '');
+    const defDir = ['both', 'ingress', 'egress'].includes(cur.direction) ? cur.direction : 'both';
+
+    if (!formState.initialized || !mirrorDirty) {
+      formState.source_dev = defSrc;
+      formState.dest_dev = defDst;
+      formState.direction = defDir;
+      formState.initialized = true;
+    } else {
+      if (!ifaces.some((i) => i.name === formState.source_dev)) formState.source_dev = defSrc;
+      if (!ifaces.some((i) => i.name === formState.dest_dev)) formState.dest_dev = defDst;
+      if (!['both', 'ingress', 'egress'].includes(formState.direction)) formState.direction = defDir;
+    }
+
+    const srcSel = so(srcOpts.length ? srcOpts : [['', '无可用接口']], formState.source_dev, { disabled: rep || mirrorBusy || !srcOpts.length, 'aria-label': '镜像源端口' });
+    const dirSel = so([['both', DIRECTION_LABELS.both], ['ingress', DIRECTION_LABELS.ingress], ['egress', DIRECTION_LABELS.egress]], formState.direction, { disabled: rep || mirrorBusy, 'aria-label': '镜像方向' });
+    const dstSel = so(dstOpts.length ? dstOpts : [['', '无可用目标端口']], formState.dest_dev, { disabled: rep || mirrorBusy || !dstOpts.length, 'aria-label': '镜像目标端口' });
+
+    srcSel.addEventListener('change', () => { formState.source_dev = srcSel.value; mirrorDirty = true; });
+    dirSel.addEventListener('change', () => { formState.direction = dirSel.value; mirrorDirty = true; });
+    dstSel.addEventListener('change', () => { formState.dest_dev = dstSel.value; mirrorDirty = true; });
+
+    const startBtn = h('button', {
+      type: 'button',
+      class: 'btn btn-primary btn-sm',
+      disabled: rep || mirrorBusy || !tcOk || ifaces.length < 2,
+      'data-mutates-hw': 'true',
+      onClick: async () => {
+        if (!guardWrite(c) || mirrorBusy) return;
+        formState.source_dev = srcSel.value;
+        formState.dest_dev = dstSel.value;
+        formState.direction = dirSel.value;
+        const err = validateMirrorSelection(formState.source_dev, formState.dest_dev, formState.direction);
+        if (err) { toast(c, err, 'warn'); return; }
+        mirrorBusy = true;
+        paintMirror();
+        try {
+          const res = await c.api.post(API_MIRROR, {
+            action: 'enable',
+            source_dev: formState.source_dev,
+            dest_dev: formState.dest_dev,
+            direction: formState.direction,
+          }, MIRROR_TO);
+          if (res?.ok === false) throw new Error(res.message || res.error || '启用端口镜像失败');
+          mirrorDirty = false;
+          formState.initialized = false;
+          toast(c, res?.message || `已开启镜像：${formState.source_dev} → ${formState.dest_dev}`, 'ok');
+          await refreshMirror();
+        } catch (e) {
+          mirrorDirty = true;
+          toast(c, `开启镜像失败：${errText(e)}`, 'danger');
+        } finally {
+          mirrorBusy = false;
+          if (!disposed) paintMirror();
+        }
+      },
+    }, mirrorBusy ? '应用中…' : active ? '更新镜像规则' : '开启端口镜像');
+
+    const stopBtn = active ? h('button', {
+      type: 'button',
+      class: 'btn btn-danger btn-sm',
+      disabled: rep || mirrorBusy,
+      'data-mutates-hw': 'true',
+      onClick: async () => {
+        if (!guardWrite(c) || mirrorBusy) return;
+        mirrorBusy = true;
+        paintMirror();
+        try {
+          const res = await c.api.post(API_MIRROR, { action: 'disable' }, MIRROR_TO);
+          if (res?.ok === false) throw new Error(res.message || res.error || '停止端口镜像失败');
+          mirrorDirty = false;
+          formState.initialized = false;
+          toast(c, res?.message || '已停止端口镜像抓包', 'ok');
+          await refreshMirror();
+        } catch (e) {
+          toast(c, `停止镜像失败：${errText(e)}`, 'danger');
+        } finally {
+          mirrorBusy = false;
+          if (!disposed) paintMirror();
+        }
+      },
+    }, '停止镜像') : null;
+
+    const statusBadge = !tcOk
+      ? bg('warn', '缺少抓包组件')
+      : active
+        ? bg('ok', `镜像中 · ${cur.source_dev} → ${cur.dest_dev}`)
+        : bg('muted', '未启用');
+
+    patchChildren(mirrorSlot, [cd(
+      head('端口镜像抓包', statusBadge, rw(stopBtn, startBtn), !tcOk ? 'warn' : active ? 'ok' : ''),
+      st(
+        al('warn', '临时运行时抓包镜像（重启自动清除）', '镜像规则仅在当前运行时生效，不写入持久化配置、不影响现有流控队列；路由器重启后自动失效。抓包主机请接入目标 LAN 口并使用 Wireshark 监听。'),
+        !tcOk ? al('danger', '未检测到抓包镜像组件', '当前系统未检测到实时抓包镜像支持组件，请安装相关网络组件后重试。') : null,
+        active ? el('div', 'svc-mirror-chain',
+          rw(dot('ok'), h('strong', { class: 'mono' }, `${cur.source_dev} ⇄ ${cur.dest_dev}`), bg('ok', DIRECTION_LABELS[cur.direction] || cur.direction)),
+          h('span', { class: 'mono t-caption t-muted' }, cur.started_at_sec ? `开启于 ${fmtTimestamp(cur.started_at_sec)}` : '运行时生效中')
+        ) : null,
+        el('div', 'grid-2', fi('源端口（被抓包接口）', srcSel), fi('目标端口（接抓包电脑）', dstSel)),
+        fi('镜像方向', dirSel)
+      )
+    )]);
+  }
+
+  paintMirror();
+  return {
+    el: mirrorSlot,
+    _sseBusy: () => Boolean(mirrorBusy || mirrorDirty),
+    _cleanup: () => { disposed = true; },
+  };
+}

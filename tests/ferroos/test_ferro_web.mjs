@@ -180,18 +180,18 @@ test('zero-dependency build emits valid minified and gzip assets with roundtrip 
   }
 });
 
-test('router registers all 9 domains in GPT frequency-prioritized order and matches all 45 canonical routes', () => {
+test('router registers all 10 domains in locked 6.5 menu order and matches all 47 canonical routes', () => {
   assert.deepEqual(
     NAV_DOMAINS.map((d) => d.menuId),
-    ['M1', 'M3', 'M4', 'M2', 'M5', 'M6', 'M7', 'M9', 'M8']
+    ['M1', 'M3', 'M4', 'M2', 'M5', 'M6', 'M7', 'M10', 'M8', 'M9']
   );
 
   const yamlText = fs.readFileSync(path.join(REPO_ROOT, 'docs/ferroos/route-registry.yaml'), 'utf8');
   const yamlRoutes = [...yamlText.matchAll(/^\s+-\s+route:\s+([a-z0-9/_-]+)\s*$/gm)].map((m) => m[1]);
-  assert.equal(yamlRoutes.length, 45, `expected 45 canonical routes in route-registry.yaml, got ${yamlRoutes.length}`);
+  assert.equal(yamlRoutes.length, 47, `expected 47 canonical routes in route-registry.yaml, got ${yamlRoutes.length}`);
 
   const routerRoutes = getAllCanonicalRoutes().map((r) => r.route);
-  assert.equal(routerRoutes.length, 45);
+  assert.equal(routerRoutes.length, 47);
   assert.deepEqual(routerRoutes, yamlRoutes, 'router.js routes must match route-registry.yaml 1:1');
 
   assert.deepEqual(parseHash('#clients/policy'), { domain: 'clients', subRoute: 'policy', hash: '#clients/policy' });
@@ -1788,37 +1788,49 @@ test('app-shell tx expiry uses single non-overlapping retry chain on pending+1s,
   }
 });
 
-test('topicsForRoute covers all 9 domains / 34 sidebar routes (top-level overview + 33 submenus) and deep-link aliases with valid canonical topics', () => {
+test('topicsForRoute covers all 10 domains / 35 sidebar routes (top-level overview & store + 33 submenus) and deep-link aliases with valid canonical topics', () => {
   const domainKeys = Object.keys(SIDEBAR_SUBMENUS);
-  assert.equal(domainKeys.length, 9);
+  assert.equal(domainKeys.length, 10);
   assert.deepEqual(domainKeys, NAV_DOMAINS.map((d) => d.key));
 
-  // Overview is a direct top-level 1-click entry; connections moved to traffic, resources moved to system
+  // Overview & Store are direct top-level 1-click entries; connections under traffic, resources under lab (诊断中心)
   assert.deepEqual(SIDEBAR_SUBMENUS.overview, [], 'overview must be top-level direct item with no redundant submenus');
+  assert.deepEqual(SIDEBAR_SUBMENUS.store, [], 'store must be top-level direct item with no redundant submenus');
   assert.ok(SIDEBAR_SUBMENUS.traffic.some((it) => it.route === 'overview/connections' && it.title === '活跃连接'));
-  assert.ok(SIDEBAR_SUBMENUS.system.some((it) => it.route === 'overview/resources' && it.title === '系统资源'));
+  assert.ok(SIDEBAR_SUBMENUS.lab.some((it) => it.route === 'overview/resources' && it.title === '系统资源'));
   assert.equal(resolveSidebarDomain('overview', 'overview'), 'overview');
   assert.equal(resolveRouteTitle('overview', 'overview'), '运行总览');
+  assert.equal(resolveSidebarDomain('system', 'extensions'), 'store');
+  assert.equal(resolveRouteTitle('system', 'extensions'), '软件商店');
   assert.equal(resolveSidebarDomain('overview', 'connections'), 'traffic');
   assert.equal(resolveSidebarSubItem('overview', 'connections')?.route, 'overview/connections');
   assert.equal(resolveRouteTitle('overview', 'connections'), '活跃连接');
-  assert.equal(resolveSidebarDomain('overview', 'resources'), 'system');
+  assert.equal(resolveSidebarDomain('overview', 'resources'), 'lab');
   assert.equal(resolveSidebarSubItem('overview', 'resources')?.route, 'overview/resources');
   assert.equal(resolveRouteTitle('overview', 'resources'), '系统资源');
   assert.deepEqual(parseHash('#traffic/connections'), { domain: 'overview', subRoute: 'connections', hash: '#overview/connections' });
   assert.deepEqual(parseHash('#system/resources'), { domain: 'overview', subRoute: 'resources', hash: '#overview/resources' });
+  assert.deepEqual(parseHash('#services/socat'), { domain: 'security', subRoute: 'nat', hash: '#security/nat?tab=ipv6', tab: 'ipv6', initialTab: 'ipv6' });
+  assert.deepEqual(parseHash('#services/upnp'), { domain: 'security', subRoute: 'nat', hash: '#security/nat?tab=upnp', tab: 'upnp', initialTab: 'upnp' });
+  assert.deepEqual(parseHash('#system/ota?tab=power'), { domain: 'system', subRoute: 'general', hash: '#system/general?tab=power', tab: 'power', initialTab: 'power' });
+  assert.deepEqual(topicsForRoute(parseHash('#traffic/apps?tab=proto')), []);
+  assert.deepEqual(topicsForRoute(parseHash('#traffic/apps?tab=policy')), ['clients_policy']);
+  assert.deepEqual(topicsForRoute(parseHash('#traffic/apps?tab=live')), ['apps']);
 
   const sidebarSubRoutes = domainKeys.flatMap((d) => SIDEBAR_SUBMENUS[d].map((item) => item.route));
   assert.equal(sidebarSubRoutes.length, 33, `expected 33 SIDEBAR_SUBMENUS routes, got ${sidebarSubRoutes.length}`);
-  const sidebarRoutes = ['overview', ...sidebarSubRoutes];
-  assert.equal(sidebarRoutes.length, 34);
-  assert.equal(Object.keys(ROUTE_TOPIC_MAP).length, 34);
+  const sidebarRoutes = ['overview', 'system/extensions', ...sidebarSubRoutes];
+  assert.equal(sidebarRoutes.length, 35);
+  assert.equal(Object.keys(ROUTE_TOPIC_MAP).length, 37);
+  // wireless/fttr deep link cleanly highlights the unified 全屋组网 (wireless/mesh) sidebar item
+  assert.equal(resolveSidebarSubItem('wireless', 'fttr')?.route, 'wireless/mesh');
+  assert.equal(resolveRouteTitle('wireless', 'fttr'), '全屋组网');
 
   const sseRust = fs.readFileSync(path.join(REPO_ROOT, 'package/zte/zte-rs/crates/ferro-apid/src/sse.rs'), 'utf8');
   const allTopicsBlock = sseRust.match(/pub const ALL_TOPICS:[\s\S]*?=\s*&\[([\s\S]*?)\];/);
   assert.ok(allTopicsBlock, 'ALL_TOPICS table must exist in ferro-apid/src/sse.rs');
   const backendTopics = [...allTopicsBlock[1].matchAll(/\(TOPIC_[A-Z0-9_]+,\s*"([a-z0-9_]+)"\)/g)].map((m) => m[1]);
-  assert.equal(backendTopics.length, 38, `expected 38 canonical backend SSE topics, got ${backendTopics.length}`);
+  assert.equal(backendTopics.length, 39, `expected 39 canonical backend SSE topics, got ${backendTopics.length}`);
   const canonicalTopicSet = new Set(backendTopics);
 
   const sse = createSseClient({ store: createStore() });
@@ -3809,18 +3821,18 @@ test('FerroOS 6.0 Flow C: Force HTTPS rollback immediately unchecks checkbox and
   }
 });
 
-test('FerroOS 6.0 #system/ledger 2-tab view, ⌘K EXTRA_SEARCH_ENTRIES (system/ledger, services/socat), and 45/34 route invariants', async () => {
-  assert.equal(getAllCanonicalRoutes().length, 45, 'canonical route count must remain 45');
+test('FerroOS 6.5 #system/ledger 2-tab view, ⌘K EXTRA_SEARCH_ENTRIES (system/ledger, services/socat), and 47/34 unified wireless hub route invariants', async () => {
+  assert.equal(getAllCanonicalRoutes().length, 47, 'canonical route count must remain 47');
   const sidebarRoutes = Object.values(SIDEBAR_SUBMENUS).flat();
-  assert.equal(sidebarRoutes.length, 33, 'sidebar submenu route count must remain 33 (plus direct top-level overview = 34)');
-  assert.equal(Object.keys(ROUTE_TOPIC_MAP).length, 34, 'ROUTE_TOPIC_MAP count must remain 34');
+  assert.equal(sidebarRoutes.length, 33, 'sidebar submenu route count must remain 33 (plus direct top-level overview & store = 35)');
+  assert.equal(Object.keys(ROUTE_TOPIC_MAP).length, 37, 'ROUTE_TOPIC_MAP count must be 37');
 
   const searchable = getSearchableRoutes();
   assert.ok(searchable.some((r) => r.route === 'overview' && r.title === '运行总览'), '⌘K search must include top-level overview');
   assert.ok(searchable.some((r) => r.route === 'overview/connections' && r.domain === 'traffic' && r.domainTitle === '流控与加速'), '⌘K search must group overview/connections under 流控与加速');
-  assert.ok(searchable.some((r) => r.route === 'overview/resources' && r.domain === 'system' && r.domainTitle === '系统设置'), '⌘K search must group overview/resources under 系统设置');
+  assert.ok(searchable.some((r) => r.route === 'overview/resources' && r.domain === 'lab' && r.domainTitle === '诊断中心'), '⌘K search must group overview/resources under 诊断中心');
   assert.ok(searchable.some((r) => r.route === 'system/ledger' && r.title.includes('事务账本')), '⌘K search must include system/ledger');
-  assert.ok(searchable.some((r) => r.route === 'services/socat' && r.title.includes('socat')), '⌘K search must include services/socat');
+  assert.ok(searchable.some((r) => r.route === 'security/nat?tab=ipv6' && r.title.includes('socat')), '⌘K search must route socat to security/nat?tab=ipv6');
 
   const dom = installMiniDom();
   try {
@@ -5216,7 +5228,7 @@ test('FerroOS Multi-Board UI Gating: hides unavailable PON/FTTR/Wi-Fi tabs, rend
     assert.equal(filterDomainsForCaps(g100Caps).length, NAV_DOMAINS.length);
     assert.equal(filterSubmenusForCaps('wan', g100Caps).length, SIDEBAR_SUBMENUS.wan.length);
     assert.equal(filterSubmenusForCaps('wireless', g100Caps).length, SIDEBAR_SUBMENUS.wireless.length);
-    assert.equal(defaultRouteForDomain(NAV_DOMAINS.find((d) => d.key === 'wan'), g100Caps), 'wan/pon');
+    assert.equal(defaultRouteForDomain(NAV_DOMAINS.find((d) => d.key === 'wan'), g100Caps), 'wan/multiwan');
 
     // 2. BPI-R4 (MT7988A: no PON, no FTTR, has Wi-Fi 7): hides wan/pon & wireless/fttr, keeps wireless domain!
     const bpiCaps = {

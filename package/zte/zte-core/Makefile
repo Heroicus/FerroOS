@@ -2,7 +2,7 @@
 include $(TOPDIR)/rules.mk
 
 PKG_NAME:=zte-core
-PKG_VERSION:=6.4.0
+PKG_VERSION:=6.5.0
 PKG_RELEASE:=1
 PKG_LICENSE:=GPL-2.0-only
 
@@ -30,6 +30,8 @@ endef
 define Package/zte-core/conffiles
 /etc/config/zte_ota
 /etc/config/ferroos
+/etc/config/ferro_gate
+/etc/ferro-gate/
 /etc/config/socat
 /etc/config/npu_proxy
 /etc/npu-proxy/
@@ -103,13 +105,16 @@ define Package/zte-core/install
 	$(INSTALL_BIN) ./files/etc/init.d/ferro-led $(1)/etc/init.d/ferro-led
 	$(INSTALL_BIN) ./files/etc/init.d/ferro-wifi-gate $(1)/etc/init.d/ferro-wifi-gate
 	$(INSTALL_BIN) ./files/etc/init.d/ferro-npu-proxy $(1)/etc/init.d/ferro-npu-proxy
+	$(INSTALL_BIN) ./files/etc/init.d/ferro-gate $(1)/etc/init.d/ferro-gate
 	$(INSTALL_BIN) ./files/etc/init.d/socat-fwd $(1)/etc/init.d/socat-fwd
 	if [ -f ./files/usr/share/zte-ota/keys/release-current.pub ]; then \
 		$(INSTALL_DATA) ./files/usr/share/zte-ota/keys/release-current.pub $(1)/usr/share/zte-ota/keys/; \
 	fi
 	$(INSTALL_CONF) ./files/etc/config/zte_ota $(1)/etc/config/zte_ota
 	$(INSTALL_CONF) ./files/etc/config/ferroos $(1)/etc/config/ferroos
+	$(INSTALL_CONF) ./files/etc/config/ferro_gate $(1)/etc/config/ferro_gate
 	$(INSTALL_CONF) ./files/etc/config/socat $(1)/etc/config/socat
+	$(INSTALL_DATA) ./files/etc/hotplug.d/iface/96-ferro-gate $(1)/etc/hotplug.d/iface/96-ferro-gate
 	$(INSTALL_DATA) ./files/etc/hotplug.d/iface/97-ferro-wifi-gate $(1)/etc/hotplug.d/iface/97-ferro-wifi-gate
 	$(INSTALL_DATA) ./files/etc/hotplug.d/iface/98-ferro-pkg-restore $(1)/etc/hotplug.d/iface/98-ferro-pkg-restore
 	$(INSTALL_DATA) ./files/etc/hotplug.d/iface/98-npu-proxy $(1)/etc/hotplug.d/iface/98-npu-proxy

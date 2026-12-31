@@ -7,6 +7,7 @@ name = "ferro-apid"
 version = "3.3.1"
 dependencies = [
  "ferro-common",
+ "ferro-gate",
  "ferro-ipsec",
  "ferro-npu-proxy",
  "ferro-pkg-restore",
@@ -28,6 +29,14 @@ dependencies = [
 [[package]]
 name = "ferro-common"
 version = "3.3.1"
+
+[[package]]
+name = "ferro-gate"
+version = "3.3.1"
+dependencies = [
+ "ferro-common",
+ "zte-sys",
+]
 
 [[package]]
 name = "ferro-ipsec"
@@ -84,6 +93,7 @@ name = "zte-core-bin"
 version = "3.3.1"
 dependencies = [
  "ferro-apid",
+ "ferro-gate",
  "ferro-ipsec",
  "ferro-migrate",
  "ferro-npu-proxy",

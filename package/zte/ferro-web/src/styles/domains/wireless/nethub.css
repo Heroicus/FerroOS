@@ -1,0 +1,244 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
+/* FerroOS 6.5.0 — Wireless Domain: Unified Whole-Home Hub (Mesh Topology + FTTR + Settings) */
+
+.nethub-studio {
+  container: studio / inline-size;
+  min-width: 0;
+  gap: 14px;
+  font-variant-numeric: tabular-nums;
+}
+.nethub-studio > * { min-width: 0; }
+
+/* Single Top Command Bar + Unified 4-KPI Strip */
+.nethub-cmd-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px 14px;
+  flex-wrap: wrap;
+  padding: 12px 15px;
+  border-radius: var(--r-lg);
+  background: var(--el-1-card);
+  border: 1px solid var(--el-1-border);
+  box-shadow: var(--el-1-shadow);
+}
+.nethub-cmd-left,
+.nethub-cmd-right {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+.nethub-kpi-strip {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 1px;
+  background: var(--el-1-border);
+  border: 1px solid var(--el-1-border);
+  border-radius: var(--r-lg);
+  overflow: hidden;
+}
+.nethub-kpi-strip > .stat-tile {
+  border: 0;
+  border-radius: 0;
+  box-shadow: none;
+  background: var(--el-1-card);
+  padding: 13px 15px;
+}
+.nethub-tabs-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.nethub-panel { min-width: 0; gap: 14px; }
+
+/* Band Switches, FTTR Pill & Radio Badges */
+.mesh-band-bar { display: inline-flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.mesh-band-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 4px 10px;
+  border-radius: var(--r-pill);
+  background: var(--el-1-well);
+  border: 1px solid var(--el-1-border);
+  font-size: var(--t-micro);
+  font-weight: var(--fw-semi);
+  color: var(--ink-1);
+  cursor: pointer;
+}
+.mesh-fttr-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 11px;
+  border-radius: var(--r-pill);
+  background: var(--ok-soft);
+  border: 1px solid var(--ok-line);
+  color: var(--ink-1);
+  font-size: var(--t-micro);
+  font-weight: var(--fw-semi);
+  font-family: var(--font-mono);
+  cursor: pointer;
+  transition: filter 0.14s ease;
+}
+.mesh-fttr-pill.is-warn { background: var(--warn-soft); border-color: var(--warn-line); }
+.mesh-fttr-pill:hover { filter: brightness(0.96); }
+.mesh-radio-pills { display: flex; align-items: center; gap: 4px; flex-wrap: wrap; }
+
+/* Adaptive Topology Canvas (Desktop SVG/DOM + Mobile Vertical Tree) */
+.mesh-topo-head { flex-wrap: wrap; row-gap: 8px; min-width: 0; max-width: 100%; }
+.mesh-topo-head > .row { flex-wrap: wrap; min-width: 0; max-width: 100%; }
+.topo-scroll-pane,
+.mesh-topo-box {
+  width: 100%;
+  max-width: 100%;
+  overflow-x: auto;
+  overscroll-behavior-x: contain;
+  -webkit-overflow-scrolling: touch;
+  border-radius: var(--r-md);
+  background-color: var(--el-1-well);
+  background-image: radial-gradient(var(--topo-grid-dot) 1px, transparent 1px);
+  background-size: 18px 18px;
+  border: 1px solid var(--el-1-border);
+  padding: 10px 6px;
+}
+.mesh-legend-line { width: 14px; border-top-width: 2px; display: inline-block; }
+.mesh-vtree { display: flex; flex-direction: column; gap: 10px; padding: 4px; }
+.mesh-vtree-branch {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding-inline-start: 14px;
+  margin-inline-start: 10px;
+  border-inline-start: 2px solid var(--el-1-border-strong);
+}
+.mesh-vtree-node {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 11px 13px;
+  border-radius: var(--r-md);
+  background: var(--el-1-card);
+  border: 1px solid var(--el-1-border);
+  text-align: left;
+  width: 100%;
+  min-width: 0;
+  color: var(--ink-1);
+}
+.mesh-vtree-node.is-root { border-color: var(--accent-line); }
+.mesh-vtree-node.is-warn { border-color: var(--warn-line); }
+.mesh-vtree-node.is-offline { opacity: 0.72; }
+.mesh-vtree-clients { display: flex; flex-wrap: wrap; gap: 5px; }
+
+/* FTTR Optical Path, Optical Scale & Batch Bar */
+.nethub-panel[data-panel="fttr"] .fttr-pipe,
+.fttr-pipe {
+  display: flex;
+  align-items: stretch;
+  gap: 6px;
+  padding: 8px;
+  border-radius: var(--r-md);
+  background: var(--el-1-well);
+  border: 1px solid var(--el-1-border);
+}
+.fttr-pipe-node {
+  flex: 1 1 0;
+  min-width: 0;
+  padding: 9px 11px;
+  border-radius: var(--r-sm);
+  background: var(--el-1-card);
+  border: 1px solid var(--el-1-hairline);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  overflow-wrap: anywhere;
+}
+.fttr-pipe-arrow {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--accent);
+  font-size: 15px;
+  font-weight: 700;
+  flex: none;
+}
+.fttr-hero-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1.35fr) minmax(0, 1fr);
+  gap: 14px;
+  align-items: stretch;
+}
+.fttr-gauge-col { gap: 10px; justify-content: space-between; min-width: 0; }
+.fttr-power-pair { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
+.fttr-power-item { display: flex; flex-direction: column; gap: 2px; min-width: 0; overflow-wrap: anywhere; }
+.fttr-hero-meta {
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  gap: 0;
+  padding: 12px 14px;
+  border-radius: var(--r-md);
+  background: var(--el-1-well);
+  border: 1px solid var(--el-1-border);
+}
+.fttr-hero-meta > .spread { padding-block: 8px; gap: 8px; flex-wrap: wrap; overflow-wrap: anywhere; }
+.fttr-hero-meta > .spread + .spread { border-top: 1px solid var(--el-1-hairline); }
+.fttr-onu-link { border: 0; background: transparent; padding: 0; text-align: left; cursor: pointer; color: inherit; min-width: 0; }
+.fttr-opt-cell { gap: 3px; min-width: 0; font-variant-numeric: tabular-nums; }
+.fttr-batch-bar {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px 14px;
+  border-radius: var(--r-md);
+  background: var(--el-1-well);
+  border: 1px solid var(--el-1-border);
+}
+.fttr-select-pill { min-width: 34px; min-height: 34px; padding: 0 9px; flex: none; }
+
+/* Unified Optical Scale Visual Track (Used by FTTR & Sub-ONT Drawer) */
+.opt-scale { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+.opt-scale-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+.opt-scale-label { font-size: var(--t-micro); font-weight: var(--fw-semi); color: var(--ink-2); }
+.opt-scale-readout { display: inline-flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.opt-scale-val { font-size: var(--t-sub); font-weight: 700; }
+.opt-scale-track {
+  position: relative;
+  height: 10px;
+  border-radius: var(--r-pill);
+  background: var(--opt-meter-track);
+  box-shadow: inset 0 1px 2px rgba(15, 23, 42, 0.16);
+}
+.opt-scale-pin {
+  position: absolute;
+  top: 50%;
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  background: var(--opt-pin-bg);
+  border: 2.5px solid var(--opt-pin-ring);
+  transform: translate(-50%, -50%);
+  box-shadow: 0 1px 4px rgba(15, 23, 42, 0.28);
+}
+.opt-scale-ticks { position: relative; height: 18px; font-size: var(--t-micro); color: var(--ink-3); }
+.opt-scale-tick { position: absolute; top: 0; transform: translateX(-50%); white-space: nowrap; }
+.opt-scale-tick.is-start { transform: translateX(0); }
+.opt-scale-tick.is-end { transform: translateX(-100%); }
+
+/* Responsive Hub Breakpoints */
+@container studio (max-width: 860px) {
+  .nethub-kpi-strip { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .fttr-hero-grid { grid-template-columns: minmax(0, 1fr); }
+}
+@media (max-width: 768px) {
+  .nethub-kpi-strip { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .fttr-hero-grid { grid-template-columns: minmax(0, 1fr); gap: 10px; }
+  .fttr-pipe { flex-direction: column; gap: 4px; }
+  .fttr-pipe-arrow { transform: rotate(90deg); height: 16px; }
+  .opt-scale-tick.is-hide-narrow { display: none; }
+  .fttr-select-pill { min-width: 38px; min-height: 38px; }
+}

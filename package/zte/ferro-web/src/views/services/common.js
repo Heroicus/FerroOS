@@ -38,7 +38,7 @@ export const GHO = 'btn btn-ghost btn-sm';
 export const REND = { justifyContent: 'flex-end', gap: '6px' };
 export const ACT_STYLE = { minHeight: '30px', padding: '0 12px' };
 
-export const arr = (v) => Array.isArray(v) ? v : [];
+export const arr = (v) => (Array.isArray(v) ? v : []);
 export const tr = (v) => String(v ?? '').trim();
 export const lo = (v) => tr(v).toLowerCase();
 export const up = (v) => tr(v).toUpperCase();
@@ -74,7 +74,7 @@ export const num = (v, min, max) => inp(String(v), String(v), { type: 'number', 
 export const chk = (c, ex) => h('input', { type: 'checkbox', class: 'apple-switch', role: 'switch', checked: Boolean(c), ...ex });
 export const bt = (t, fn, cls = SM, ex) => h('button', { type: 'button', class: cls, onClick: fn, ...ex }, t);
 export const on = (x, e, fn) => x.addEventListener(e, fn);
-export const loc = () => typeof location !== 'undefined' ? location : {};
+export const loc = () => (typeof location !== 'undefined' ? location : {});
 export const kv = (...ps) => el('dl', 'kv-list', ...ps.flatMap(([k, v, m]) => [h('dt', null, k), h('dd', m ? { class: 'mono' } : null, v)]));
 export const pwdR = (x) => h('div', { class: 'svc-pwd-row' }, x, pwdEye(x, 'icon-btn'));
 export const head = (t, b, r, dtTone) => h('div', { class: 'spread', style: { width: '100%' } }, rw(h('h3', null, dtTone ? dot(dtTone) : null, t), b || null), r || null);
@@ -88,6 +88,26 @@ export const goRoute = (c, target) => () => {
 };
 export const onBg = (v, y = '已启用', n = '已停用') => bg(v ? 'ok' : 'muted', v ? y : n);
 
+export function syncSvcTabUrl(tab, ctx) {
+  if (typeof ctx?.syncUrlTab === 'function') {
+    ctx.syncUrlTab(tab ? String(tab) : '');
+    return;
+  }
+  try {
+    const l = globalThis.location;
+    const hist = globalThis.history;
+    if (!l || !hist || typeof hist.replaceState !== 'function') return;
+    const rawHash = String(l.hash || '');
+    if (!rawHash.startsWith('#')) return;
+    const [base, qs = ''] = rawHash.split('?');
+    const p = new URLSearchParams(qs);
+    if (tab) p.set('tab', tab);
+    else p.delete('tab');
+    const next = `${base}${p.toString() ? `?${p.toString()}` : ''}`;
+    if (next !== rawHash) hist.replaceState(null, '', `${l.pathname || '/'}${l.search || ''}${next}`);
+  } catch (_) {}
+}
+
 export const tbl = (cols, rows, empty) => dt(cols.map(([key, label, opt, fn]) => ({
   key,
   label,
@@ -95,9 +115,9 @@ export const tbl = (cols, rows, empty) => dt(cols.map(([key, label, opt, fn]) =>
   ...(typeof opt === 'function' ? { render: opt } : fn ? { render: fn } : {}),
 })), rows, empty);
 
-export const pills = (its, fn, ex) => its.length
+export const pills = (its, fn, ex) => (its.length
   ? el('div', 'scenario-pills', ...its.map(([l, v, a]) => bt(l, () => fn(v), `scenario-pill${a ? ' active' : ''}`, ex)))
-  : null;
+  : null);
 
 export const asB = (v, fb = false) => (
   typeof v === 'boolean' ? v
@@ -110,9 +130,9 @@ export const asB = (v, fb = false) => (
 export const isRep = (c) => Boolean(c?.api?.isReplayMode?.() || c?.store?.getState?.()?.viewMode === 'replay');
 export const msg = (c, m, t = 'info') => { if (typeof c?.store?.toast === 'function') c.store.toast(m, t); };
 export const eTxt = (e) => String(e?.message || e || '未知错误');
-export const gW = (c) => isRep(c) ? (msg(c, '回放模式只读', 'warn'), false) : true;
+export const gW = (c) => (isRep(c) ? (msg(c, '回放模式只读', 'warn'), false) : true);
 export const getAll = (c, ...us) => Promise.allSettled(us.map((u) => c.api.get(u)))
-  .then((rs) => rs.map((r) => r.status === 'fulfilled' && r.value ? [1, r.value] : [0, r.reason]));
+  .then((rs) => rs.map((r) => (r.status === 'fulfilled' && r.value ? [1, r.value] : [0, r.reason])));
 
 export function chkOp(r, fb = '操作失败') {
   if (r && typeof r === 'object' && (r.ok === false || r.accepted === false || r.status === 'failed' || (r.exit_code != null && Number(r.exit_code) !== 0))) {
@@ -194,8 +214,8 @@ export const busy = (c, fn, dis) => async (ev) => {
   }
 };
 
-// Local inspection only: filter rendered rows without reconstructing controls.
-export function findRecords(view, label, state, key) {
+// Local inspection only: prioritizes data-search-index (e.g. full domain list beyond 3 visible pills) + textContent.
+export function findRecords(view, label, state, key, onChange) {
   const rows = [...(view.querySelectorAll?.('tbody > tr, article.svc-card') || [])];
   if (!rows.length) return view;
   const query = inp(state[key] || '', label, { type: 'search', 'aria-label': label }, 'input filter-input');
@@ -203,9 +223,12 @@ export function findRecords(view, label, state, key) {
   const filter = () => {
     const q = lo(query.value);
     state[key] = query.value;
+    onChange?.(query.value);
     let hits = 0;
     for (const row of rows) {
-      row.hidden = Boolean(q && !lo(row.textContent).includes(q));
+      const idx = row.dataset?.searchIndex || row.getAttribute?.('data-search-index') || '';
+      const hay = lo(idx ? `${idx} ${row.textContent || ''}` : (row.textContent || ''));
+      row.hidden = Boolean(q && !hay.includes(q));
       if (!row.hidden) hits++;
     }
     count.textContent = hits ? `${hits} / ${rows.length}` : '没有匹配记录';
@@ -221,8 +244,6 @@ export const subHeaderBar = (title, subtitle, tabBar) => h('div', { class: 'svc-
       h('strong', { class: 't-sub' }, title),
       subtitle ? h('div', { class: 't-caption t-muted' }, subtitle) : null),
     tabBar));
-
-// --- Validators & Utilities ---
 
 export const isV4 = (s) => /^((25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.){3}(25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)$/.test(tr(s));
 export const v4U = (s) => tr(s).split('.').reduce((a, b) => ((a << 8) | Number(b)) >>> 0, 0);

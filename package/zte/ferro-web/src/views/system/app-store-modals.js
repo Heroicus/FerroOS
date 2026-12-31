@@ -349,7 +349,7 @@ export function openAppConfigModal(ctx, it, { locked, reload, confirmRemove, tra
             if (!ok) { enSw.checked = !next; enSw.disabled = locked; }
           });
         });
-        sec.push(swRow('开机自动启动', `/etc/init.d/${svc}`, enSw), svcRow(false));
+        sec.push(swRow('开机自动启动', '随系统启动自动运行', enSw), svcRow(false));
       }
       const fBs = [logBtn, unBtn];
       if (cfgFiles.length) {
@@ -381,9 +381,10 @@ export function openAppConfigModal(ctx, it, { locked, reload, confirmRemove, tra
         sec.push(stk(6, hd(h('strong', { class: 't-sub' }, '配置文件'), roNote), fPick, area));
         fBs.push(svCfgB, svRstB);
       } else if (bins.length && !svc) {
+        const cmdNames = bins.map((bp) => String(bp || '').split('/').pop()).filter(Boolean);
         sec.push(h('div', { class: 'soft-panel stack', style: { gap: '6px' } },
-          h('strong', { class: 't-sub' }, '已就绪命令行工具'),
-          ...bins.map((bp) => h('span', { class: 'mono t-caption store-brk' }, bp))));
+          h('strong', { class: 't-sub' }, '已安装命令行扩展（可在工具箱终端使用）'),
+          cmdNames.length ? h('span', { class: 'mono t-caption store-brk' }, cmdNames.join(' · ')) : null));
         fBs.push(btn('前往终端工具箱', 'btn-primary', () => { store.closeModal(); store.navigate('services/tools'); }));
       }
       sec.push(lB);

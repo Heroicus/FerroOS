@@ -1,22 +1,30 @@
 // SPDX-License-Identifier: GPL-2.0-only
-// FerroOS Sub-ONT Console — Shared Constants, DOM Micro-Helpers & ONU/Node Matchers
+// FerroOS 6.5.0 Sub-ONT Console — Shared Helpers & Clean Protocol Labels (Layer 1)
 
+import { h, renderAlert as alrt } from '../../lib/ui-kit.js';
+import { parseOpticalDbm } from '../../lib/optical-scale.js';
+import { extractFttrOnus as extractOnusNullable } from './shared/laser-state.js';
+import { assertWirelessOk } from './shared/receipts.js';
 import {
-  h,
-  renderAlert as alrt,
-} from '../../lib/ui-kit.js';
+  MAC_RE, nMac, nSn, macOf, onuIdOf,
+  matchOnuWithConfidence, matchNodeWithConfidence, matchOnuForNode, matchNodeForOnu,
+} from './shared/device-identity.js';
+
+export {
+  MAC_RE, nMac, nSn, macOf, onuIdOf,
+  matchOnuWithConfidence, matchNodeWithConfidence, matchOnuForNode, matchNodeForOnu,
+};
+export const assertApiOk = assertWirelessOk;
 
 export const MESH_API = '/api/wireless/mesh';
 export const FTTR_API = '/api/wireless/fttr';
 export const FTTR_ONU_API = '/api/wireless/fttr/onu';
 export const FTTR_MIB_API = '/api/wireless/fttr/mib';
 
-export const MAC_RE = /^([0-9a-f]{2}:){5}[0-9a-f]{2}$/i;
-
 export const PROTO_LABELS = {
-  zte_oem: 'ZTE FTTR',
+  zte_oem: 'FTTR 光纤组网',
   easymesh: 'EasyMesh',
-  owrt_ubus: 'QWRT / OpenWrt',
+  owrt_ubus: 'OpenWrt 兼容协议',
   aimesh: 'ASUS AiMesh',
   tplink_tpds: 'TP-Link TPDS',
   zml2: 'ZMesh L2',
@@ -24,60 +32,60 @@ export const PROTO_LABELS = {
 };
 
 export const OMCI_ME_NAMES = {
-  2: 'ONU Data',
-  5: 'Cardholder',
-  6: 'Circuit Pack',
-  7: 'Software Image',
-  11: 'PPTP Ethernet UNI',
-  24: 'Ethernet PMHD',
-  45: 'MAC Bridge Service Profile',
-  47: 'MAC Bridge Port Config',
-  48: 'MAC Bridge Port Designation',
-  78: 'VLAN Tagging Operation',
-  79: 'MAC Bridge Port Filter Table',
-  84: 'VLAN Tagging Filter',
-  89: 'Ethernet PMHD 2',
-  91: 'PPTP 802.11 UNI',
-  92: '802.11 站点管理 1',
-  93: '802.11 站点管理 2',
-  94: '802.11 通用配置',
-  95: '802.11 MAC/PHY 运维',
-  131: 'OLT-G',
+  2: '设备数据对象',
+  5: '槽位控制',
+  6: '板卡单元',
+  7: '固件镜像',
+  11: '以太网物理端口',
+  24: '以太网性能统计',
+  45: '网桥业务模板',
+  47: '网桥端口配置',
+  48: '网桥端口指派',
+  78: 'VLAN 标签操作',
+  79: '网桥过滤表',
+  84: 'VLAN 过滤表',
+  89: '以太网性能统计 2',
+  91: '802.11 无线接口',
+  92: '无线站点管理 1',
+  93: '无线站点管理 2',
+  94: '无线通用配置',
+  95: '无线射频运维',
+  131: '主光口网关',
   134: 'IPv4 主机配置',
-  171: 'Extended VLAN Tagging',
-  247: 'ZTE 设备能力',
-  253: 'UNI 扩展 / 环路检测',
-  256: 'ONU-G',
-  257: 'ONU2-G',
-  262: 'T-CONT',
-  263: 'ANI-G (光功率/测距)',
-  264: 'UNI-G',
-  266: 'GEM Interworking TP',
-  268: 'GEM Port Network CTP',
-  272: 'GAL Ethernet Profile',
-  277: 'Priority Queue',
-  278: '流量调度器 (Traffic Scheduler)',
-  280: 'Traffic Descriptor (限速)',
-  281: 'Multicast GEM Interworking TP',
-  296: 'Ethernet Frame Extended PM',
-  309: 'Multicast Ops Profile',
-  310: 'Multicast Subscriber Config',
-  312: 'FEC PMHD',
-  318: 'File Transfer Controller',
-  329: 'VEIP (虚拟以太网接口)',
-  332: '增强安全控制 (OMCI Sec)',
-  334: 'Ethernet Frame Extended PM',
-  340: 'BBF TR-069 管理服务器',
-  341: 'GEM Port Network CTP PM',
+  171: '扩展 VLAN 规则',
+  247: '设备扩展能力',
+  253: '端口环路检测',
+  256: '从光猫主对象',
+  257: '从光猫扩展对象',
+  262: '上行传输容器',
+  263: '光路收发与测距',
+  264: '网口通用控制',
+  266: '业务通道映射',
+  268: '光路业务通道',
+  272: '以太网适配模板',
+  277: '优先级队列',
+  278: '流量调度器',
+  280: '上下行限速模板',
+  281: '组播业务通道',
+  296: '以太网扩展统计',
+  309: '组播控制模板',
+  310: '组播用户配置',
+  312: 'FEC 纠错统计',
+  318: '文件传输控制',
+  329: '虚拟以太网接口',
+  332: '通道安全控制',
+  334: '以太网帧统计',
+  340: '远程管理配置',
+  341: '通道性能统计',
   347: 'IPv6 主机配置',
-  349: 'Power over Ethernet Control (PoE)',
-  65307: 'ZTE 射频私有 ME',
-  65314: 'ZTE Wi-Fi VAP 私有配置',
-  65315: 'ZTE Wi-Fi VAP 私有策略',
-  65320: 'ZTE PON/ANI 扩展 ME',
-  65322: 'ZTE 指示灯私有控制 ME',
-  65529: 'CTC 扩展能力 ME',
-  65530: 'CTC LOID 认证 ME',
+  349: 'PoE 端口供电控制',
+  65307: '扩展射频管理对象',
+  65314: '扩展无线热点配置',
+  65315: '扩展无线策略对象',
+  65320: '扩展光路参数对象',
+  65322: '扩展指示灯控制对象',
+  65529: '扩展设备能力对象',
+  65530: '扩展认证配置对象',
 };
 
 export const cls = (c, ...ch) => h('div', { class: c }, ...ch);
@@ -113,23 +121,15 @@ export const metricTile = (label, value, sub, tone = '') =>
     sub ? h('div', { class: 'subont-metric-sub' }, sub) : null
   );
 
-export const nMac = (m) => String(m || '').trim().replace(/-/g, ':').toLowerCase();
-export const nSn = (s) => String(s || '').trim().toUpperCase();
-export const macOf = (n) => String(n?.al_mac || n?.mac || n?.br_mac || '').trim();
-export const onuIdOf = (o, n) => {
-  const raw = o?.onu_id ?? o?.['编号'] ?? n?.onu_id;
-  if (raw === null || raw === undefined || raw === '') return null;
-  const num = Number(raw);
-  return Number.isFinite(num) && num >= 0 ? num : null;
-};
+export function extractFttrOnus(data) {
+  return extractOnusNullable(data) || [];
+}
 
 export function isOltRxUnsupported(obj) {
   if (!obj || typeof obj !== 'object') return true;
   if (obj.olt_rx_supported === false) return true;
   const raw = obj.olt_rx_dbm ?? obj['主光口回光dBm'];
-  if (raw === null || raw === undefined || raw === '') return true;
-  const n = Number(raw);
-  return !Number.isFinite(n) || n <= -39.9;
+  return parseOpticalDbm(raw) === null;
 }
 
 export function fmtOltRxText(obj, fallback = '未采样') {
@@ -166,11 +166,14 @@ export function bandLabel(raw) {
 
 export function backhaulBadge(node, onu) {
   const raw = String(node?.backhaul_type || node?.backhaul || '').toLowerCase();
+  const bpLo = String(node?.backhaul_port || '').trim().toLowerCase();
   const spd = fmtRateMbps(node?.link_tx_mbps || node?.tx_mbps || node?.link_rx_mbps || node?.rx_mbps);
-  if (raw === 'fttr' || raw.includes('光') || (!raw && onu)) {
-    return { tone: 'ok', label: `FTTR 光纤${spd ? ` · ${spd}` : ''}` };
+  const isWireless = /wireless|wifi|wlan|4addr|wds|11s|无线/.test(raw);
+  if (!isWireless && (raw === 'fttr' || raw.includes('光') || bpLo.startsWith('fttr') || node?.fttr_matched === true || Boolean(onu))) {
+    const rx = parseOpticalDbm(onu?.onu_rx_dbm ?? node?.onu_rx_dbm);
+    return { tone: 'ok', label: `FTTR 光纤${spd ? ` · ${spd}` : ''}${rx != null ? ` · ${rx.toFixed(1)}dBm` : ''}` };
   }
-  if (/wireless|wifi|wlan|4addr|wds|11s|无线/.test(raw)) {
+  if (isWireless) {
     const r = node?.link_rssi_dbm ?? node?.rssi;
     const okR = r != null && Number.isFinite(+r) && +r !== 0;
     return { tone: okR && +r < -75 ? 'warn' : 'info', label: `无线回程${okR ? ` · ${Math.round(+r)} dBm` : ''}` };
@@ -187,7 +190,7 @@ export function protoBadge(node, onu) {
   if (node?.protocol_label) return node.protocol_label;
   if (id && PROTO_LABELS[id]) return PROTO_LABELS[id];
   if (id) return id;
-  if (onu) return 'ZTE FTTR';
+  if (onu) return 'FTTR 光纤组网';
   return 'EasyMesh';
 }
 
@@ -196,104 +199,12 @@ export function omciStateMeta(onu, node) {
   if (blocked) return { tone: 'danger', label: '已隔离' };
   const raw = String(onu?.omci_state || onu?.state || onu?.['状态'] || node?.fttr_state || '').trim();
   if (!raw) return null;
-  if (/omci_synced|omci|已桥接/i.test(raw)) return { tone: 'ok', label: 'OMCI_SYNCED' };
-  if (/o5|online|active|在线/i.test(raw)) return { tone: 'ok', label: raw || 'O5_ONLINE' };
-  if (/o4|o3|o2|rang|discov|测距|认证/i.test(raw)) return { tone: 'info', label: raw };
+  if (/omci_synced|omci|已桥接/i.test(raw)) return { tone: 'ok', label: '光路已同步' };
+  if (/o5|online|active|在线/i.test(raw)) return { tone: 'ok', label: '光路在线' };
+  if (/o4|o3|o2|rang|discov|测距|认证/i.test(raw)) return { tone: 'info', label: '注册测距中' };
   if (/rogue|isolat|block|阻断|隔离/i.test(raw)) return { tone: 'danger', label: '已隔离' };
   if (onu?.online === false || /offline|离线/i.test(raw)) return { tone: 'muted', label: '离线' };
   return { tone: 'info', label: raw };
-}
-
-export function extractFttrOnus(data) {
-  const olt = data?.olt_live || null;
-  for (const c of [olt?.['从光猫列表'], olt?.onus?.['从光猫列表'], data?.onus_live?.['从光猫列表'], data?.onus?.['从光猫列表'], olt?.onus, data?.onus]) {
-    if (Array.isArray(c)) return c;
-  }
-  return [];
-}
-
-function normModelKey(s) {
-  return String(s || '').toLowerCase().replace(/[^a-z0-9]/g, '');
-}
-
-export function matchOnuForNode(node, onus) {
-  if (!node || !Array.isArray(onus) || !onus.length) return null;
-  const nOnuId = onuIdOf(null, node);
-  if (nOnuId != null) {
-    const byId = onus.find((o) => onuIdOf(o, null) === nOnuId);
-    if (byId) return byId;
-  }
-  const nodeSns = [nSn(node.gpon_sn), nSn(node.serial_number), nSn(node.sn)].filter(Boolean);
-  if (nodeSns.length) {
-    const bySn = onus.find((o) => {
-      const osn = nSn(o.sn || o['序列号'] || o.serial);
-      return osn && nodeSns.some((s) => s === osn || s.endsWith(osn) || osn.endsWith(s));
-    });
-    if (bySn) return bySn;
-  }
-  const al = nMac(macOf(node));
-  if (al) {
-    const byMac = onus.find((o) => nMac(o.al_mac || o.mac) === al);
-    if (byMac) return byMac;
-  }
-  const isFttr = String(node.backhaul_type || node.backhaul || '').toLowerCase() === 'fttr'
-    || String(node.proto_id || node.protocol || '').toLowerCase() === 'zte_oem'
-    || String(node.backhaul_port || '').toLowerCase().startsWith('fttr');
-  if (!isFttr) return null;
-  const mk = normModelKey(node.model);
-  if (mk) {
-    const sameMdl = onus.filter((o) => normModelKey(o.model) === mk);
-    if (sameMdl.length === 1) return sameMdl[0];
-  }
-  const onlineOnus = onus.filter((o) => o.online && !o.blocked);
-  if (onlineOnus.length === 1 && node.online !== false) return onlineOnus[0];
-  if (onus.length === 1) return onus[0];
-  return null;
-}
-
-export function matchNodeForOnu(onu, nodes) {
-  if (!onu || !Array.isArray(nodes) || !nodes.length) return null;
-  const oid = onuIdOf(onu, null);
-  const osn = nSn(onu.sn || onu['序列号'] || onu.serial);
-  const omac = nMac(onu.al_mac || onu.mac);
-  const subs = nodes.filter((n) => !/^(controller|master)$/i.test(String(n?.role || '')) && String(n?.backhaul_type || n?.backhaul || '').toLowerCase() !== 'root');
-  if (oid != null) {
-    const byId = subs.find((n) => onuIdOf(null, n) === oid);
-    if (byId) return byId;
-  }
-  if (osn) {
-    const bySn = subs.find((n) => {
-      const sns = [nSn(n.gpon_sn), nSn(n.serial_number), nSn(n.sn)].filter(Boolean);
-      return sns.some((s) => s === osn || s.endsWith(osn) || osn.endsWith(s));
-    });
-    if (bySn) return bySn;
-  }
-  if (omac) {
-    const byMac = subs.find((n) => nMac(macOf(n)) === omac);
-    if (byMac) return byMac;
-  }
-  const fttrSubs = subs.filter((n) =>
-    String(n.backhaul_type || n.backhaul || '').toLowerCase() === 'fttr'
-    || String(n.proto_id || n.protocol || '').toLowerCase() === 'zte_oem'
-    || String(n.backhaul_port || '').toLowerCase().startsWith('fttr')
-  );
-  const mk = normModelKey(onu.model);
-  if (mk) {
-    const byMdl = fttrSubs.filter((n) => normModelKey(n.model) === mk);
-    if (byMdl.length === 1) return byMdl[0];
-  }
-  if (fttrSubs.length === 1) return fttrSubs[0];
-  return null;
-}
-
-export function assertApiOk(res, fallback) {
-  if (!res || typeof res !== 'object') return res;
-  if (res.ok === false) throw new Error(res.message || res.error || fallback);
-  if (res.rpc_result?.ok === false) throw new Error(res.rpc_result.error || res.rpc_result.message || fallback);
-  if (res.exit_code != null && Number(res.exit_code) !== 0) {
-    throw new Error(res.message || res.error || `${fallback}（退出码 ${res.exit_code}）`);
-  }
-  return res;
 }
 
 export async function confirmAction(ctx, { title, warnTitle, message, confirmLabel = '确认执行', tone = 'warn', danger = true }) {
@@ -311,27 +222,17 @@ export async function confirmAction(ctx, { title, warnTitle, message, confirmLab
     };
     const cancelB = btn('取消', '', false, () => done(false));
     const okB = btn(confirmLabel, danger ? 'btn-danger' : 'btn-primary', false, () => done(true));
-    ctx.store.openModal(
-      title,
-      cls('stack', alrt(tone, warnTitle || title, message)),
-      row(8, cancelB, okB)
-    );
+    ctx.store.openModal(title, cls('stack', alrt(tone, warnTitle || title, message)), row(8, cancelB, okB));
   });
 }
 
 export async function runBusy(b, busyText, ro, fn) {
   const idle = b ? b.textContent : '';
-  if (b) {
-    b.disabled = true;
-    b.textContent = busyText;
-  }
+  if (b) { b.disabled = true; b.textContent = busyText; }
   try {
     return await fn();
   } finally {
-    if (b) {
-      b.disabled = Boolean(ro);
-      b.textContent = idle;
-    }
+    if (b) { b.disabled = Boolean(ro); b.textContent = idle; }
   }
 }
 

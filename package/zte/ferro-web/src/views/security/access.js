@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
-// Security Access Domain: Admin Password & Sessions, SSH/HTTPS/Web-Port & DDNSTO Remote Access
+// FerroOS 6.5.0 Security Access Domain: Admin Password & Sessions, SSH/HTTPS/Web-Port & DDNSTO
 
 import {
   h, copyText, renderButton as mkBtn, renderModalActions as mkFoot,
@@ -12,7 +12,8 @@ import {
   stk, fgrid, rowBox, spread, warn, intRange, sBtn, subBtn, extA, headB,
   symTabs, mIn, nIn, utf8ByteLen, mkField, mkHead, mkInput, mkSelect,
   mkSwitch, mkSecret, confirmModal, renderLoadError, createRevMount,
-  installBanner, postAct, cfmBtn, rightOps, mkBusy,
+  installBanner, postAct, cfmBtn, rightOps, mkBusy, sleep, passTrack,
+  readSecTabParam, syncSecTabUrl,
 } from './common.js';
 import { buildWebPortCard, validateWebPortPair } from '../system/web-port.js';
 
@@ -23,23 +24,7 @@ const UBUS_RPC_OPTS = [
 ];
 const P_HTTP = ['http', '://'].join('');
 const P_HTTPS = ['https', '://'].join('');
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-const passTrack = (fn) => fn();
-const mkPwField = (l, i) => mkField(l, h('div', { class: 'sec-input-row' }, i, renderPasswordToggle(i)));
-
-function readSecTabParam(ctx, subRoute, validTabs, fallback) {
-  const fromQs = (raw) => {
-    const s = String(raw || '');
-    const i = s.indexOf('?');
-    if (i < 0) return '';
-    try { return String(new URLSearchParams(s.slice(i + 1)).get('tab') || '').trim().toLowerCase(); } catch (_) { return ''; }
-  };
-  for (const src of [subRoute, ctx?.store?.getState?.()?.route?.hash, globalThis.location?.hash, globalThis.location?.search]) {
-    const v = fromQs(src);
-    if (v && validTabs.includes(v)) return v;
-  }
-  return fallback;
-}
+const mkPwField = (l, i, extra = null) => mkField(l, h('div', { class: 'sec-input-row' }, i, renderPasswordToggle(i)), extra);
 
 function safeHref(addr) {
   const s = String(addr || '').trim();
@@ -47,6 +32,20 @@ function safeHref(addr) {
   const lo = s.toLowerCase();
   if (lo.startsWith(P_HTTPS) || lo.startsWith(P_HTTP)) return s;
   return /^[a-z0-9.-]+(?::\d{1,5})?(?:\/[^\s<>"']*)?$/i.test(s) ? P_HTTPS + s : '';
+}
+
+function evalPasswordStrength(pw) {
+  const s = String(pw || '');
+  if (!s) return { score: 0, tone: 'muted', label: '待输入' };
+  let score = 0;
+  if (s.length >= 6) score += 1;
+  if (s.length >= 10) score += 1;
+  if (/[a-z]/.test(s) && /[A-Z]/.test(s)) score += 1;
+  if (/\d/.test(s) && /[^A-Za-z0-9]/.test(s)) score += 1;
+  if (score <= 1) return { score: 1, tone: 'danger', label: '弱' };
+  if (score === 2) return { score: 2, tone: 'warn', label: '较弱' };
+  if (score === 3) return { score: 3, tone: 'info', label: '良好' };
+  return { score: 4, tone: 'ok', label: '强' };
 }
 
 function openSshKeyModal(ctx, reload, track = passTrack) {
@@ -63,11 +62,7 @@ function openSshKeyModal(ctx, reload, track = passTrack) {
 async function openDdnstoLogs(ctx) {
   const pre = h('pre', { class: 'code-block log-scroll' }, '读取中…');
   let raw = '';
-  ctx.store.openModal(
-    'DDNSTO 运行日志',
-    pre,
-    rowBox(8, mkBtn('复制日志', '', () => copyText(ctx, raw || pre.textContent, '已复制')), mkBtn('关闭', 'btn-primary', () => ctx.store.closeModal()))
-  );
+  ctx.store.openModal('DDNSTO 运行日志', pre, rowBox(8, mkBtn('复制日志', '', () => copyText(ctx, raw || pre.textContent, '已复制')), mkBtn('关闭', 'btn-primary', () => ctx.store.closeModal())));
   try {
     const r = await ctx.api.get(`${SEC_API}ddnsto/logs`);
     if (ctx.store.getState?.()?.modal?.content !== pre) return;
@@ -89,6 +84,16 @@ async function renderAccountTab(ctx, reload, track = passTrack, setDraftCheck = 
   const cfmIn = pwIn('new-password', '再次输入新密码');
   const pwB = subBtn('更新管理员密码', rp);
 
+  const strBadge = renderBadge('muted', '待输入');
+  const segs = Array.from({ length: 4 }, () => h('i', { class: 'sec-pw-seg' }));
+  const syncStrength = () => {
+    const st = evalPasswordStrength(newIn.value);
+    strBadge.textContent = st.label;
+    strBadge.className = `badge badge-${st.tone}`;
+    segs.forEach((el, i) => { el.className = `sec-pw-seg${i < st.score ? ` is-${st.tone}` : ''}`; });
+  };
+  newIn.addEventListener('input', syncStrength);
+
   const pwCard = renderCard('修改管理员密码', h('form', {
     class: 'stack',
     onSubmit: async (ev) => {
@@ -105,12 +110,19 @@ async function renderAccountTab(ctx, reload, track = passTrack, setDraftCheck = 
           if (typeof ctx.api.setPassword === 'function') await ctx.api.setPassword(np, cur);
           else await ctx.api.post('/api/auth/password', { new_password: np, current_password: cur }, LONG_OPTS);
           curIn.value = newIn.value = cfmIn.value = '';
+          syncStrength();
           ctx.store.setState?.((s) => ({ auth: { ...s.auth, passwordEmpty: false } }));
           ctx.store.toast('管理员密码已更新', 'ok');
         } catch (e) { ctx.store.toast(e?.code === 'INVALID_CURRENT_PASSWORD' ? '当前密码不正确' : `修改失败：${errMsg(e)}`, 'danger'); } finally { if (pwB.isConnected !== false) pwB.disabled = rp; }
       });
     },
-  }, fgrid(mkPwField('当前密码', curIn), mkPwField('新管理员密码', newIn), mkPwField('确认新密码', cfmIn)), spread(muted('同时更新管理后台与 SSH root 登录密码。'), pwB)));
+  },
+  fgrid(
+    mkPwField('当前密码', curIn),
+    stk(mkPwField('新管理员密码', newIn, strBadge), h('div', { class: 'sec-pw-meter', 'aria-label': '密码强度' }, ...segs)),
+    mkPwField('确认新密码', cfmIn)
+  ),
+  spread(muted('同时更新管理后台与 SSH root 登录密码。'), pwB)));
 
   let sessCard;
   try {
@@ -123,10 +135,7 @@ async function renderAccountTab(ctx, reload, track = passTrack, setDraftCheck = 
           label: '管理员账号',
           render: (r) => {
             const curBadge = r.current ? renderBadge('info', '当前窗口') : null;
-            if (curBadge) {
-              curBadge.className = `${curBadge.className} nowrap`;
-              curBadge.style.flex = 'none';
-            }
+            if (curBadge) { curBadge.className = `${curBadge.className} nowrap`; curBadge.style.flex = 'none'; }
             return rowBox(8, h('strong', null, r.username || 'root'), curBadge);
           },
         },
@@ -186,18 +195,12 @@ async function renderSshTab(ctx, reload, track = passTrack, setDraftCheck = null
     { value: 'wan', label: '外网 WAN' },
     { value: '', label: '全部接口（不限定）' },
   ], db.iface, { disabled: rp });
+  // STRICT CHECKBOX ORDER: [0] password_auth, [1] root_password_auth, [2] redirect_https
   const pwSw = mkSwitch('允许 SSH 密码认证', '关闭前须至少添加一把 SSH 公钥', db.pw, null, rp);
   const rootSw = mkSwitch('允许 root 密码登录', '控制 root 账号是否允许密码方式登录 SSH', db.rootPw, null, rp);
   const httpsSw = mkSwitch('强制 HTTPS 访问管理后台', '切换后自动启动 90 秒保护倒计时，若新协议无法访问将自动回退恢复', uhHttps, null, rp);
-  const ubusSel = mkSelect(UBUS_RPC_OPTS, ubusMode, {
-    disabled: rp,
-    'aria-label': '本地 OpenWrt App 兼容接口 (/ubus)',
-  });
-  const ubusWarn = renderAlert(
-    'warn',
-    '完整读写权限提醒',
-    '开启后局域网内已认证客户端可通过兼容接口修改常规配置，仅建议在完全信任的内网环境启用。'
-  );
+  const ubusSel = mkSelect(UBUS_RPC_OPTS, ubusMode, { disabled: rp, 'aria-label': 'OpenWrt 兼容客户端接口' });
+  const ubusWarn = renderAlert('warn', '完整读写权限提醒', '开启后局域网内已认证客户端可通过兼容接口修改常规配置，仅建议在完全信任的内网环境启用。');
   const syncUbusWarn = () => {
     const show = ubusSel.value === 'full';
     ubusWarn.hidden = !show;
@@ -206,14 +209,11 @@ async function renderSshTab(ctx, reload, track = passTrack, setDraftCheck = null
   ubusSel.addEventListener('change', syncUbusWarn);
   syncUbusWarn();
 
-  // Standalone full-width row below .sec-switch-grid so desktop row heights stay uniform and mobile gets full-width select
   const ubusRow = h('div', { class: 'switch-row', style: { flexWrap: 'wrap', gap: '8px 12px' } },
     h('div', null,
-      h('div', { class: 'switch-title' }, '本地 OpenWrt App 兼容接口 (/ubus)'),
-      h('div', { class: 'hint' }, '供 Home Assistant 与 OpenWrt 手机客户端接入')
-    ),
-    ubusSel
-  );
+      h('div', { class: 'switch-title' }, 'OpenWrt 兼容客户端接口'),
+      h('div', { class: 'hint' }, '供 Home Assistant 与第三方兼容手机客户端接入')),
+    ubusSel);
   const saveB = subBtn('保存访问策略', rp);
 
   const cfgCard = renderCard(
@@ -231,14 +231,8 @@ async function renderSshTab(ctx, reload, track = passTrack, setDraftCheck = null
         }
         await track(async () => {
           const r = await postAct(ctx, `${SEC_API}access`, {
-            action: 'save_settings',
-            port: String(+portIn.value),
-            ssh_port: String(+portIn.value),
-            interface: ifSel.value,
-            password_auth: pwSw.chk.checked,
-            root_password_auth: rootSw.chk.checked,
-            redirect_https: httpsSw.chk.checked,
-            ubus_rpc_mode: ubusSel.value,
+            action: 'save_settings', port: String(+portIn.value), ssh_port: String(+portIn.value), interface: ifSel.value,
+            password_auth: pwSw.chk.checked, root_password_auth: rootSw.chk.checked, redirect_https: httpsSw.chk.checked, ubus_rpc_mode: ubusSel.value,
           }, '访问策略已保存', null, saveB);
           if (!r) return;
           dirty = false;
@@ -258,28 +252,14 @@ async function renderSshTab(ctx, reload, track = passTrack, setDraftCheck = null
               ctx.store.openModal(
                 `管理协议已切换至 ${protoName}`,
                 stk(
-                  renderAlert(
-                    'warn',
-                    `${rem} 秒自动回滚保护已启动`,
-                    `请点击下方按钮前往新地址，并在顶部横幅确认保留。若 ${protoName} 无法访问或证书异常，请勿断电，系统将在 ${rem} 秒倒计时结束后自动回滚至原协议。`
-                  ),
+                  renderAlert('warn', `${rem} 秒自动回滚保护已启动`, `请点击下方按钮前往新地址，并在顶部横幅确认保留。若 ${protoName} 无法访问或证书异常，请勿断电，系统将在 ${rem} 秒倒计时结束后自动回滚至原协议。`),
                   h('div', { class: 'mono sec-break t-sub' }, targetUrl)
                 ),
-                rowBox(
-                  8,
-                  mkBtn('关闭', '', () => ctx.store.closeModal()),
-                  h('a', { class: 'btn btn-primary', href: targetUrl }, '前往新管理地址 ↗')
-                )
+                rowBox(8, mkBtn('关闭', '', () => ctx.store.closeModal()), h('a', { class: 'btn btn-primary', href: targetUrl }, '前往新管理地址 ↗'))
               );
               return;
             }
-            ctx.store.toast(
-              pending
-                ? `Web 管理服务正在重载，请在 ${rem} 秒内点击顶部横幅确认保留；若失联将自动回滚`
-                : `Web 管理协议正在切换至 ${protoName}，约 2 秒后自动刷新…`,
-              pending ? 'warn' : 'info',
-              6000
-            );
+            ctx.store.toast(pending ? `Web 管理服务正在重载，请在 ${rem} 秒内点击顶部横幅确认保留；若失联将自动回滚` : `Web 管理协议正在切换至 ${protoName}，约 2 秒后自动刷新…`, pending ? 'warn' : 'info', 6000);
             await sleep(2000);
           } else if (pending) {
             ctx.store.toast(`管理访问策略已应用，请在 ${rem} 秒内点击顶部横幅确认保留，超时将自动回滚`, 'warn', 8000);
@@ -313,7 +293,8 @@ async function renderSshTab(ctx, reload, track = passTrack, setDraftCheck = null
       { label: '操作', align: 'right', render: (r) => rightOps(cfmBtn(ctx, '删除', '删除 SSH 公钥', (!db.pw || !db.rootPw) && keys.length <= 1 ? '警告：已禁用密码认证，删除最后一把公钥将无法通过 SSH 登录！确认继续吗？' : `确定移除「${r.comment || r.type}」吗？`, `${SEC_API}access`, { action: 'delete_ssh_key', fingerprint: r.fingerprint || '', index: r.index ?? 0 }, '公钥已删除', reload, rp, '确认删除', track)) },
     ], keys, '尚未添加 SSH 信任公钥')
   );
-  return h('div', { class: 'stack sec-desk' }, cfgCard, webPortCard, keysCard);
+  // Desktop 50/50 top split (cfgCard first so checkboxes [0,1,2] stay exact!), keys full-width below
+  return h('div', { class: 'stack sec-desk' }, h('div', { class: 'dual-panel-grid grid-2' }, cfgCard, webPortCard), keysCard);
 }
 
 async function renderDdnstoTab(ctx, reload, track = passTrack, setDraftCheck = null) {
@@ -325,20 +306,14 @@ async function renderDdnstoTab(ctx, reload, track = passTrack, setDraftCheck = n
   if (!d.installed) {
     return renderCard(
       mkHead(headB('DDNSTO 远程访问与内网穿透', 'warn', '未安装')),
-      installBanner(ctx, '按需安装 DDNSTO 远程控制组件（约 4.3 MB）', '无需公网 IP 即可安全远程访问管理后台、WebDAV 网盘与远程桌面。', 'ddnsto', '一键安装 DDNSTO', reload, rp, 'btn-primary', track)
+      installBanner(ctx, '按需安装 DDNSTO 远程控制组件（约 4.3 MB）', '无需公网 IP 即可安全远程访问管理后台、WebDAV 网盘与远程桌面。', 'ddnsto', '一键安装 DDNSTO', reload, rp, 'btn-primary', track, 'DDNSTO 远程控制组件')
     );
   }
 
-  const run = Boolean(d.running);
-  const pid = Number(d.pid || 0);
-  const ver = String(d.version || '').trim();
-  const devId = String(d.device_id || d.router_id || '').trim();
-  const addr = String(d.address || '').trim();
-  const href = safeHref(addr);
-  const hasTok = Boolean(d.has_token);
-  const idxV = d.index != null && d.index !== '' ? String(d.index) : '0';
-  const featOn = Boolean(d.feat_enabled);
-  const featP = d.feat_port != null && d.feat_port !== '' ? String(d.feat_port) : '3033';
+  const run = Boolean(d.running), pid = Number(d.pid || 0), ver = String(d.version || '').trim();
+  const devId = String(d.device_id || d.router_id || '').trim(), addr = String(d.address || '').trim(), href = safeHref(addr);
+  const hasTok = Boolean(d.has_token), idxV = d.index != null && d.index !== '' ? String(d.index) : '0';
+  const featOn = Boolean(d.feat_enabled), featP = d.feat_port != null && d.feat_port !== '' ? String(d.feat_port) : '3033';
 
   const actB = sBtn(run ? '停止服务' : '启动服务', run ? 'btn-sm btn-danger' : 'btn-sm btn-primary', () => track(async () => {
     const action = run ? 'stop' : 'start';
@@ -355,18 +330,15 @@ async function renderDdnstoTab(ctx, reload, track = passTrack, setDraftCheck = n
     mkHead(headB('DDNSTO 远程穿透状态', run ? 'ok' : 'muted', run ? (pid ? `运行中 · PID ${pid}` : '运行中') : '已停止', run), mkBtn('查看日志', 'btn-sm btn-ghost', () => openDdnstoLogs(ctx)), actB),
     h('div', { class: 'grid-2' },
       h('div', { class: 'spread sec-panel' }, h('div', { class: 'sec-break' }, muted(`设备标识 · 编号 #${idxV}${ver ? ` · v${ver}` : ''}`, true), h('div', { class: 'mono t-sub' }, devId || '启动服务后生成')), sBtn('复制', 'btn-sm', () => copyText(ctx, devId, '已复制'), !devId)),
-      h('div', { class: 'spread sec-panel' }, h('div', { class: 'sec-break' }, muted('远程访问域名'), href ? extA(href, addr, 'mono t-body') : h('div', { class: `mono t-body${addr ? '' : ' t-muted'}` }, addr || '由云端控制台分配')), href ? extA(href, '打开 ↗') : null)
-    )
+      h('div', { class: 'spread sec-panel' }, h('div', { class: 'sec-break' }, muted('远程访问域名'), href ? extA(href, addr, 'mono t-body') : h('div', { class: `mono t-body${addr ? '' : ' t-muted'}` }, addr || '由云端控制台分配')), href ? extA(href, '打开 ↗') : null))
   );
 
   const enSw = mkSwitch('启用 DDNSTO 远程穿透', '启动后按授权令牌自动保持加密穿透连接', Boolean(d.enabled), null, rp);
   const tokBox = mkSecret({ label: 'DDNSTO 授权令牌 (Token)', placeholder: hasTok ? '已保存（留空不变）' : '粘贴控制台获取的 Token', hasSaved: hasTok, savedText: '已配置', clearText: '清空 Token', disabled: rp });
-  const idxIn = nIn(idxV, 0, 99, '0', rp);
-  const addrIn = mIn(addr, 'myrouter.kooldns.cn:443', rp);
+  const idxIn = nIn(idxV, 0, 99, '0', rp), addrIn = mIn(addr, 'myrouter.kooldns.cn:443', rp);
   const logSw = mkSwitch('记录详细连接日志', '用于排查穿透握手与网络重连问题', Boolean(d.logger), null, rp);
   const featSw = mkSwitch('启用 WebDAV 文件共享与远程桌面扩展', '通过穿透隧道安全访问本地挂载目录与内网桌面', featOn, null, rp);
-  const fpIn = nIn(featP, 1, 65535, '3033', rp);
-  const userIn = mkInput({ class: 'input', placeholder: 'admin', value: String(d.feat_username || ''), disabled: rp });
+  const fpIn = nIn(featP, 1, 65535, '3033', rp), userIn = mkInput({ class: 'input', placeholder: 'admin', value: String(d.feat_username || ''), disabled: rp });
   const diskIn = mIn(d.feat_disk_path_selected || '', '/mnt/sda1', rp);
   const pwBox = mkSecret({ label: '扩展共享访问密码', placeholder: d.has_feat_password ? '已设置（留空不变）' : '设置访问密码', hasSaved: Boolean(d.has_feat_password), savedText: '已设置', clearText: '清空密码', disabled: rp });
   const saveB = subBtn('保存并应用', rp);
@@ -397,19 +369,17 @@ async function renderDdnstoTab(ctx, reload, track = passTrack, setDraftCheck = n
     },
   },
   enSw.row, tokBox.wrap, fgrid(mkField('设备编号 (0–99)', idxIn), mkField('自定义绑定域名', addrIn)), logSw.row,
-  h('div', { class: 'soft-panel stack' },
-    rowBox(8, h('strong', { class: 'sub-head' }, 'WebDAV 文件共享与远程桌面扩展'), renderBadge(featOn ? 'info' : 'muted', featOn ? `监听端口 ${featP}` : '未开启')),
-    featSw.row,
-    fgrid(mkField('本地扩展端口', fpIn), mkField('共享挂载目录', diskIn), mkField('访问用户名', userIn)),
-    pwBox.wrap
-  ),
+  h('details', { class: 'adv-disclosure', ...(featOn ? { open: true } : {}) },
+    h('summary', null, featOn ? `WebDAV 文件共享与远程桌面扩展（已开启 · :${featP}）` : 'WebDAV 文件共享与远程桌面扩展（选配）'),
+    stk(featSw.row, fgrid(mkField('本地扩展端口', fpIn), mkField('共享挂载目录', diskIn), mkField('访问用户名', userIn)), pwBox.wrap)),
   spread(muted('授权令牌与共享密码均单向写入保护，不在前端回显。'), saveB))));
 }
 
 export async function renderAccessView(ctx, init = 'account', subRoute = '') {
   const vs = ctx?.viewState || {};
-  const urlTab = readSecTabParam(ctx, subRoute, ['account', 'ssh', 'ddnsto'], '');
-  let tab = urlTab || (['account', 'ssh', 'ddnsto'].includes(vs.accTab) ? vs.accTab : (['account', 'ssh', 'ddnsto'].includes(init) ? init : 'account'));
+  const rawTab = readSecTabParam(ctx, subRoute, ['auth', 'account', 'ssh', 'ddnsto'], '');
+  const norm = (t) => (t === 'auth' ? 'account' : t);
+  let tab = norm(rawTab) || (['account', 'ssh', 'ddnsto'].includes(vs.accTab) ? vs.accTab : (['account', 'ssh', 'ddnsto'].includes(norm(init)) ? norm(init) : 'account'));
   vs.accTab = tab;
   const { busy, track } = mkBusy();
   let accDraft = () => false;
@@ -421,8 +391,14 @@ export async function renderAccessView(ctx, init = 'account', subRoute = '') {
       { id: 'account', label: '密码与会话' },
       { id: 'ssh', label: 'SSH 与 HTTPS' },
       { id: 'ddnsto', label: 'DDNSTO 远程' },
-    ], tab, (id) => { if (id !== tab) { tab = vs.accTab = id; reload(); } });
-    return h('div', { class: 'stack sec-access-bench' },
+    ], tab, (id) => {
+      if (id !== tab) {
+        tab = vs.accTab = id;
+        syncSecTabUrl(id === 'account' ? 'auth' : id, ctx);
+        reload();
+      }
+    });
+    return h('div', { class: 'stack sec-access-bench sec-studio' },
       tabsBar,
       tab === 'ssh'
         ? await renderSshTab(ctx, reload, track, setDraft)

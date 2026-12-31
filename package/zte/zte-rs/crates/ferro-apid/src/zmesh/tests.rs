@@ -3330,3 +3330,51 @@ fn set_node_radio_local_fallback_replace_true_resets_omitted_fields_and_respects
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn fttr_backhaul_port_promotes_ethernet_to_fttr() {
+    let dir = std::env::temp_dir().join(format!("ferro_zmesh_fttr_bh_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    let sys = dir.join("sysroot");
+    fs::create_dir_all(sys.join("tmp")).unwrap();
+    fs::create_dir_all(sys.join("etc/config")).unwrap();
+    fs::write(
+        sys.join("etc/config/zmesh"),
+        "config zmesh 'global'\n\toption enabled '1'\n\toption role 'controller'\n",
+    )
+    .unwrap();
+    fs::write(
+        sys.join("tmp/zmesh_status.json"),
+        r#"{"version":"1.0.0","role":"controller","al_mac":"00:6b:6f:a5:72:4c","nodes_total":2,"nodes_online":2}"#,
+    )
+    .unwrap();
+    fs::write(
+        sys.join("tmp/zmesh_nodes.json"),
+        r#"{"count":2,"nodes":[
+            {"node_id":"90:b9:42:a6:d8:8e","al_mac":"90:b9:42:a6:d8:8e","model":"ZXEN G2760","proto_id":"zte_oem","role":"agent","backhaul_type":"ethernet","backhaul_port":"fttr0","enrolled":true,"online":true,"ports":[]},
+            {"node_id":"aa:bb:cc:dd:ee:02","al_mac":"aa:bb:cc:dd:ee:02","model":"ZXEN G2760","proto_id":"zte_oem","role":"agent","backhaul_type":"wireless","backhaul_port":"fttr0","enrolled":true,"online":true,"ports":[]}
+        ]}"#,
+    )
+    .unwrap();
+
+    let board = BoardCapabilities::g100p_17n6();
+    let resp = handle_wireless_mesh_get(Some(&sys), &board);
+    assert_eq!(resp.status, 200);
+    let body = String::from_utf8_lossy(&resp.body);
+    let nodes_body = find_json_array_body(&body, "nodes").expect("nodes array");
+    let nodes = crate::domains_net::split_json_array_objects(nodes_body);
+    let fttr = nodes
+        .iter()
+        .find(|n| n.contains(r#""node_id":"90:b9:42:a6:d8:8e""#))
+        .expect("fttr node");
+    assert!(fttr.contains(r#""backhaul_type":"fttr""#), "{fttr}");
+    assert!(fttr.contains(r#""backhaul":"fttr""#), "{fttr}");
+
+    let wl = nodes
+        .iter()
+        .find(|n| n.contains(r#""node_id":"aa:bb:cc:dd:ee:02""#))
+        .expect("wireless cascade node");
+    assert!(wl.contains(r#""backhaul_type":"wireless""#), "{wl}");
+
+    let _ = fs::remove_dir_all(&dir);
+}

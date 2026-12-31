@@ -1,0 +1,183 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
+/* FerroOS 6.5.0 — Charts: Segmented View Switch, Live App Strip, SVG Donut & App Icon Clusters */
+
+/* Compact Dual-View Segmented Switch (Overview Clients & Active Apps) */
+.ov-cli-head-ops,
+.ov-apps-head-ops { gap: 8px; flex-wrap: wrap; }
+.ov-view-seg {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px;
+  border-radius: var(--r-pill);
+  background: var(--el-1-well);
+  border: 1px solid var(--el-1-border);
+  gap: 2px;
+  flex: none;
+}
+.ov-view-seg-btn {
+  appearance: none;
+  min-height: 26px;
+  padding: 0 10px;
+  border: 0;
+  border-radius: var(--r-pill);
+  background: transparent;
+  color: var(--ink-3);
+  font-size: var(--t-micro);
+  font-weight: var(--fw-semi);
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background-color 0.14s ease, color 0.14s ease, box-shadow 0.14s ease;
+}
+.ov-view-seg-btn:hover { color: var(--ink-1); }
+.ov-view-seg-btn.active {
+  background: var(--seg-active-bg);
+  color: var(--accent);
+  box-shadow: var(--seg-active-shadow);
+}
+
+/* Overview Live App Ribbon (Transitional Pre-Wave-2 Support) */
+.ov-live-apps-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding-bottom: 10px;
+  margin-bottom: 8px;
+  border-bottom: 1px solid var(--el-1-hairline);
+  min-width: 0;
+}
+.ov-live-apps-label { font-size: var(--t-micro); font-weight: var(--fw-semi); color: var(--ink-3); white-space: nowrap; flex: none; }
+.ov-live-apps-strip {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow-x: auto;
+  scrollbar-width: none;
+  -webkit-overflow-scrolling: touch;
+  padding: 2px 1px;
+}
+.ov-live-apps-strip::-webkit-scrollbar { display: none; }
+.ov-live-app-tile {
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 4px 10px 4px 5px;
+  border-radius: var(--r-md);
+  border: 1px solid var(--el-1-border);
+  background: var(--el-1-well);
+  color: var(--ink-1);
+  flex: none;
+  cursor: pointer;
+  transition: transform 0.14s ease, border-color 0.14s ease, background-color 0.14s ease;
+}
+.ov-live-app-tile:hover { transform: translateY(-1px); border-color: var(--accent-line); background: var(--accent-soft); }
+.ov-live-app-ic {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  border-radius: var(--r-xs);
+  flex: none;
+}
+.ov-live-app-ic > img,
+.ov-live-app-ic > svg { width: 28px; height: 28px; border-radius: var(--r-xs); display: block; object-fit: cover; }
+.ov-live-app-ic .ov-brand-text { font-size: var(--t-micro); line-height: 1; }
+.ov-live-app-dot {
+  position: absolute;
+  right: -2px;
+  bottom: -2px;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--ok);
+  box-shadow: 0 0 0 2px var(--el-1-card);
+}
+.ov-live-app-name {
+  font-size: var(--t-micro);
+  font-weight: var(--fw-semi);
+  color: var(--ink-1);
+  max-width: 88px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* Shared Pure SVG Donut Visualization */
+.ferro-donut-wrap {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 18px;
+  padding: 10px 4px;
+  min-width: 0;
+  width: 100%;
+}
+.ferro-donut-svg { flex: none; width: 164px; height: 164px; overflow: visible; }
+.ferro-donut-slice { cursor: pointer; transition: stroke-width 0.16s ease, opacity 0.16s ease; }
+.ferro-donut-legend { flex: 1 1 200px; min-width: 0; display: flex; flex-direction: column; gap: 4px; }
+.ferro-donut-item {
+  appearance: none;
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 8px;
+  border-radius: var(--r-sm);
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--ink-1);
+  font-size: var(--t-caption);
+  text-align: left;
+  cursor: pointer;
+  transition: background-color 0.14s ease, border-color 0.14s ease;
+}
+.ferro-donut-item:hover,
+.ferro-donut-item.is-active { background: var(--el-1-well); border-color: var(--el-1-border); }
+.ferro-donut-swatch { width: 10px; height: 10px; border-radius: 3px; flex: none; }
+.ferro-donut-name {
+  flex: 1 1 auto;
+  min-width: 0;
+  font-size: var(--t-caption);
+  font-weight: var(--fw-semi);
+  color: var(--ink-1);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.ferro-donut-pct { font-size: var(--t-micro); color: var(--ink-3); font-variant-numeric: tabular-nums; white-space: nowrap; flex: none; }
+.ferro-donut-val { font-size: var(--t-caption); font-weight: var(--fw-semi); color: var(--ink-1); font-variant-numeric: tabular-nums; white-space: nowrap; flex: none; }
+
+/* Inline Active App Icon Cluster (Clients List Table — Zero Column Hiding Hacks) */
+.cli-app-cluster {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: wrap;
+  max-width: 100%;
+}
+.cli-app-mini {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  border-radius: var(--r-xs);
+  overflow: hidden;
+  background: var(--el-1-well);
+  border: 1px solid var(--el-1-hairline);
+  flex: none;
+  transition: transform 0.14s ease, border-color 0.14s ease;
+}
+.cli-app-mini:hover { transform: translateY(-1px) scale(1.06); border-color: var(--accent-line); }
+.cli-app-mini > img,
+.cli-app-mini > svg { width: 24px; height: 24px; border-radius: 5px; object-fit: cover; display: block; }
+.cli-app-mini .ov-brand-text { width: 24px; height: 24px; font-size: var(--t-micro); line-height: 24px; }
+
+@media (max-width: 768px) {
+  .ferro-donut-wrap { flex-direction: column; gap: 12px; }
+  .ferro-donut-legend { width: 100%; flex: none; }
+}

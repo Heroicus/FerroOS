@@ -519,6 +519,19 @@ pub fn handle_setup_optimize(
                     uci_set_live("network.wan.proto", "pppoe", false)?;
                     uci_delete_quiet_live("network.wan.disabled");
                     uci_delete_quiet_live("network.wan.auto");
+                    if let Ok(net_pkg) = ferro_common::uci::UciPackage::load(Path::new("/"), "network") {
+                        let has_wan6 = net_pkg.sections_of_type("interface").into_iter().any(|s| {
+                            s.name() != Some("wan")
+                                && s.get("proto") == Some("dhcpv6")
+                                && !matches!(s.get("disabled"), Some("1" | "true" | "yes" | "on"))
+                                && !matches!(s.get("auto"), Some("0" | "false" | "no" | "off"))
+                                && s.get("device").or_else(|| s.get("ifname")) == Some("@wan")
+                        });
+                        let cur_v6 = net_pkg.get("wan", "ipv6").unwrap_or("").trim();
+                        if has_wan6 && (cur_v6.is_empty() || cur_v6.eq_ignore_ascii_case("auto")) {
+                            uci_set_live("network.wan.ipv6", "1", false)?;
+                        }
+                    }
                     if !pppoe_user.is_empty() {
                         uci_set_live("network.wan.username", &pppoe_user, false)?;
                     }

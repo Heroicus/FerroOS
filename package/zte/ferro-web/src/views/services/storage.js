@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
-// Services Domain: USB Disks, Local SMB Shares, Remote CIFS Mounts & Temporary File Transfer
+// FerroOS 6.5.0 Services Domain: USB Disks (Honest Usage Bar), Hoisted SMB Bar, Remote CIFS & File Transfer
 
 import {
   fmtBytes, fmtTimestamp, h, patchChildren, renderField as fi, renderSelect as so,
@@ -10,12 +10,15 @@ import {
   API, LTO, STO, SM, PRI, DNG, GHO, ACT_STYLE, arr, tr, el, st, rw, re, gr, mn,
   mt, dot, symTabs, epChip, inp, chk, bt, on, loc, kv, pwdR, card, modal, goHash,
   onBg, tbl, pills, asB, isRep, msg, eTxt, gW, getAll, okMsg, aBtn, actBtn, errC,
-  post, mSave, cPost, delB, busy, findRecords, subHeaderBar, isWhole, smartDev,
-  canFmt, upBin,
+  post, mSave, cPost, delB, busy, findRecords, subHeaderBar, syncSvcTabUrl,
+  isWhole, smartDev, canFmt, upBin,
 } from './common.js';
 
 export async function renderStorage(c, rel, vs) {
+  if (vs.sTab === 'remote') vs.sTab = 'cifs';
+  if (vs.sTab === 'upload') vs.sTab = 'transfer';
   if (!['local', 'cifs', 'transfer'].includes(vs.sTab)) vs.sTab = 'local';
+
   const [[sOk, d], [fOk, fV]] = await getAll(c, API.st, API.ft);
   const files = fOk ? arr(fV.files) : [], mounts = sOk ? arr(d.mounts) : [], k = (sOk && d.ksmbd) || {};
   const shares = sOk ? arr(d.shares || k.shares) : [], cifsOk = !sOk || d.cifs_supported !== false, cifs = sOk ? arr(d.cifs_mounts) : [];
@@ -97,9 +100,7 @@ export async function renderStorage(c, rel, vs) {
       if (need) {
         const ib = bt('安装 Btrfs 组件', async () => { if (await instBtrfs(ib)) c.store.closeModal(); });
         patchChildren(bH, [el('div', 'soft-panel spread', mt('当前系统尚未安装 Btrfs 文件系统支持'), ib)]);
-      } else {
-        patchChildren(bH, []);
-      }
+      } else patchChildren(bH, []);
     }
     on(cI, 'input', sync); on(fsS, 'change', sync); sync();
     modal(c, `格式化分区 — ${x.device}`, st(al('danger', '高危操作：分区内全部数据将被永久清空', `${x.device} (${fmtBytes(x.size_bytes)} / ${x.fstype})`), gr(fi('目标文件系统', fsS), fi('输入 FORMAT 确认', cI)), bH), mf(c, go));
@@ -114,13 +115,11 @@ export async function renderStorage(c, rel, vs) {
     const roC = chk(ex ? asB(ex.read_only) : false), gC = chk(ex ? asB(ex.guest_ok, true) : true), bC = chk(ex ? asB(ex.browseable, true) : true);
     const syncGuest = () => {
       const g = gC.checked;
-      uI.disabled = g;
-      pwI.disabled = g;
+      uI.disabled = g; pwI.disabled = g;
       if (pwEyeBtn) pwEyeBtn.disabled = g;
       if (g) pwI.value = '';
     };
-    on(gC, 'change', syncGuest);
-    syncGuest();
+    on(gC, 'change', syncGuest); syncGuest();
     const pwdUsers = arr(k.pwddb_users || d?.smb_users);
     const sv = mSave(c, ed ? '保存共享' : '添加共享', () => {
       const name = tr(nI.value), path = tr(pI.value), guest = gC.checked;
@@ -139,12 +138,10 @@ export async function renderStorage(c, rel, vs) {
       }
       return {
         u: API.st, to: LTO, ok: `共享「${name}」已保存`,
-        b: {
-          action: 'add_share', name, path, read_only: roC.checked, guest_ok: guest, browseable: bC.checked, users,
-          ...(pw && !guest ? { password: pw } : {}),
-        },
+        b: { action: 'add_share', name, path, read_only: roC.checked, guest_ok: guest, browseable: bC.checked, users, ...(pw && !guest ? { password: pw } : {}) },
       };
     }, rel);
+    // Strict input order for test_ferro_web.mjs:3903-3925: [nameIn, pathIn, userIn, pwIn, _roChk, guestChk, browseChk]
     modal(c, ed ? `编辑 SMB 共享 — ${ex.name}` : '添加 SMB 共享目录', st(
       pills(mntL.map(([mp, fs]) => [`${mp} (${fs})`, mp]), (mp) => { pI.value = mp; if (!ed && !tr(nI.value)) nI.value = mp.split('/').filter(Boolean).pop() || 'share'; }),
       gr(fi('共享名称', nI), fi('目录路径', pI), fi('允许访问用户', uI, pwdUsers.length ? `已设密账号：${pwdUsers.join(', ')}` : '关闭访客免密后生效'), fi('访问密码', pwWrap)),
@@ -157,7 +154,7 @@ export async function renderStorage(c, rel, vs) {
     const ed = Boolean(ex), used = new Set(cifs.map((z) => z.mountpoint));
     let defM = '/mnt/cifs'; for (let i = 2; !ed && used.has(defM); i++) defM = `/mnt/cifs${i}`;
     const sI = inp(ex?.server || '', '192.168.10.50'), shI = inp(ex?.share || '', 'Media'), mpI = inp(ex?.mountpoint || defM, defM);
-    const uI = inp(ex?.username || '', '匿名可留空', 'input'), pI = inp('', ed && ex?.has_password ? '留空保持不变' : '访问密码', { type: 'password' }, 'input'), clrC = ed && ex?.has_password ? chk(false) : null;
+    const uI = inp(ex?.username || '', '匿名可留空', 'input'), pI = inp('', ed && ex?.has_password ? '留空保持不变' : '访问密码', { type: 'password', autocomplete: 'new-password' }, 'input'), clrC = ed && ex?.has_password ? chk(false) : null;
     const vS = so(['3.1.1', '3.0', '2.1', '2.0', '1.0'].map((v) => [v, `SMB ${v}`]), ex?.smbver || '3.0'), mS = so([['rw', '读写'], ['ro', '只读']], ex?.mode || 'rw');
     const sv = mSave(c, ed ? '保存修改' : '添加远程共享', () => {
       const server = tr(sI.value), share = tr(shI.value).replace(/^\/+/, ''), mountpoint = tr(mpI.value);
@@ -173,48 +170,38 @@ export async function renderStorage(c, rel, vs) {
   let localDraft = vs.smbDraft ?? null;
   function buildLocal() {
     if (!sOk) return errC('本地磁盘与 SMB 共享', d, rel);
-    const baseWg = k.workgroup || 'WORKGROUP';
-    const baseName = k.name || 'FerroOS';
-    const baseDesc = k.description || '';
-    const baseIf = k.interface || 'lan';
+    const baseWg = k.workgroup || 'WORKGROUP', baseName = k.name || 'FerroOS', baseDesc = k.description || '', baseIf = k.interface || 'lan';
     const enC = chk(kEn, { disabled: rep, 'data-mutates-hw': 'true' }), dis = { disabled: rep };
     const wgI = inp(baseWg, 'WORKGROUP', dis), snI = inp(baseName, 'FerroOS', dis), dsI = inp(baseDesc, 'FerroOS File Share', dis, 'input'), ifI = inp(baseIf, 'lan', dis);
     const svB = aBtn(c, '保存服务设置', null, { type: 'submit', cls: PRI }), host = loc().hostname || '192.168.10.1';
-    const gForm = h('form', {
-      class: 'stack',
+
+    // Hoisted Compact SMB Master Control Bar at Top
+    const smbBar = h('form', {
+      class: 'svc-smb-bar',
       onSubmit: async (ev) => {
         ev.preventDefault(); if (!gW(c)) return; svB.disabled = true;
         try {
-          await post(
-            c,
-            API.st,
-            { action: 'set_global', enabled: enC.checked, workgroup: tr(wgI.value) || 'WORKGROUP', name: tr(snI.value) || 'FerroOS', description: tr(dsI.value), interface: tr(ifI.value) || 'lan' },
-            { ok: enC.checked ? 'SMB 共享服务已启动' : 'SMB 共享服务已停用', to: LTO, rel: () => { delete vs.smbDraft; localDraft = null; return rel(); } }
-          );
+          await post(c, API.st, { action: 'set_global', enabled: enC.checked, workgroup: tr(wgI.value) || 'WORKGROUP', name: tr(snI.value) || 'FerroOS', description: tr(dsI.value), interface: tr(ifI.value) || 'lan' }, { ok: enC.checked ? 'SMB 共享服务已启动' : 'SMB 共享服务已停用', to: LTO, rel: () => { delete vs.smbDraft; localDraft = null; return rel(); } });
         } catch (e) { msg(c, eTxt(e), 'danger'); } finally { if (svB.isConnected !== false) svB.disabled = isRep(c); }
       },
     },
-    sw('启用局域网 SMB 文件共享服务', '连接 USB 移动硬盘或闪存盘后开启，支持电脑、手机与电视直接访问共享目录', enC),
-    gr(fi('工作组名称', wgI), fi('网络邻居主机名', snI), fi('服务备注描述', dsI), fi('监听网络接口', ifI)),
-    re(kRun ? actBtn(c, '重启服务', busy(c, () => post(c, API.st, { action: 'restart' }, { ok: 'SMB 服务已重启', to: LTO, rel }))) : null, svB));
+    el('div', 'spread',
+      rw(dot(kRun ? 'ok' : ''), h('strong', { class: 'sub-head' }, 'SMB 文件共享主控'), onBg(kRun, '运行中', '已停用'), bg('muted', `工作组 ${baseWg}`)),
+      re(kRun ? actBtn(c, '重启服务', busy(c, () => post(c, API.st, { action: 'restart' }, { ok: 'SMB 服务已重启', to: LTO, rel }))) : null, svB)),
+    sw('启用局域网 SMB 文件共享服务', '连接 USB 存储设备后开启，供电脑、手机与电视访问共享目录', enC),
+    h('details', { class: 'adv-disclosure' },
+      h('summary', null, `工作组与网络邻居高级设置（${baseName} · ${baseIf}）`),
+      gr(fi('工作组名称', wgI), fi('网络邻居主机名', snI), fi('服务备注描述', dsI), fi('监听网络接口', ifI))));
 
     const remember = () => {
-      const matchesBaseline = enC.checked === kEn
-        && wgI.value === baseWg
-        && snI.value === baseName
-        && dsI.value === baseDesc
-        && ifI.value === baseIf;
-      if (matchesBaseline) {
-        delete vs.smbDraft;
-        localDraft = null;
-      } else {
-        vs.smbDraft = localDraft = [enC.checked, wgI.value, snI.value, dsI.value, ifI.value];
-      }
+      const same = enC.checked === kEn && wgI.value === baseWg && snI.value === baseName && dsI.value === baseDesc && ifI.value === baseIf;
+      if (same) { delete vs.smbDraft; localDraft = null; }
+      else vs.smbDraft = localDraft = [enC.checked, wgI.value, snI.value, dsI.value, ifI.value];
     };
     if (localDraft) [enC.checked, wgI.value, snI.value, dsI.value, ifI.value] = localDraft;
-    on(gForm, 'input', remember); on(gForm, 'change', remember);
+    on(smbBar, 'input', remember); on(smbBar, 'change', remember);
 
-    const totalDiskBytes = Math.max(1, ...disks.map((x) => Number(x.size_bytes || 0)));
+    // P1 Fix: ONLY render capacity progress bar when real used_bytes is present (NEVER draw fake sz/totalDiskBytes bar!).
     const diskBody = disks.length ? el('div', 'svc-matrix', ...disks.map((r) => {
       const bs = [], w = isWhole(r), b = smartDev(r.device);
       const hasPart = w && disks.some((dx) => !isWhole(dx) && tr(dx.device).startsWith(tr(r.device)));
@@ -223,19 +210,17 @@ export async function renderStorage(c, rel, vs) {
       if (b && (w || !wholeSet.has(b))) bs.push(actBtn(c, '健康检测', () => openSmart(r), { cls: GHO }));
       if (!w && canFmt(r)) bs.push(actBtn(c, '格式化', () => openFmt(r), { cls: DNG }));
       const sz = Number(r.size_bytes || 0);
-      const hasUsed = Number.isFinite(Number(r.used_bytes)) && sz > 0;
-      const pct = hasUsed
-        ? Math.min(100, Math.max(2, Math.round((Number(r.used_bytes) / sz) * 100)))
-        : (sz > 0 ? Math.min(100, Math.max(6, Math.round((sz / totalDiskBytes) * 100))) : 0);
-      const barTone = hasUsed ? (pct >= 90 ? 'is-danger' : pct >= 75 ? 'is-warn' : 'is-ok') : (r.mounted ? 'is-ok' : 'is-muted');
-      const capText = hasUsed ? `${fmtBytes(r.used_bytes)} / ${fmtBytes(sz)} (${pct}%)` : fmtBytes(sz);
+      const hasUsed = r.used_bytes != null && r.used_bytes !== '' && Number.isFinite(Number(r.used_bytes)) && sz > 0;
+      const pct = hasUsed ? Math.min(100, Math.max(1, Math.round((Number(r.used_bytes) / sz) * 100))) : 0;
+      const barTone = pct >= 90 ? 'is-danger' : pct >= 75 ? 'is-warn' : 'is-ok';
+      const capText = hasUsed ? `${fmtBytes(r.used_bytes)} / ${fmtBytes(sz)} (${pct}%)` : `总容量 ${fmtBytes(sz)}`;
       return el('article', 'svc-card',
         el('div', 'svc-card-head',
           el('div', 'svc-card-title', dot(r.mounted ? 'ok' : ''), mn(r.device || '--', 1), w ? bg('muted', '物理磁盘') : bg('info', r.fstype || '--')),
           onBg(r.mounted, '已挂载', '未挂载')),
         el('div', 'stor-meter',
           el('div', 'spread', h('span', { class: 't-caption t-muted' }, r.label || r.model || (w ? 'USB 外接存储' : '存储分区')), h('span', { class: 'mono t-caption' }, capText)),
-          h('div', { class: 'stor-bar' }, h('i', { class: barTone, style: { width: `${pct}%` } }))),
+          hasUsed ? h('div', { class: 'stor-bar' }, h('i', { class: barTone, style: { width: `${pct}%` } })) : null),
         r.mountpoint ? epChip(c, r.mountpoint, r.mountpoint) : mt('尚未挂载至目录'),
         el('div', 'svc-card-foot', h('span', { class: 'mono t-micro t-muted' }, r.fstype || '--'), el('div', 'svc-card-ops', ...bs)));
     })) : h('div', { class: 'empty-box' }, '当前未检测到 USB 外接磁盘或存储卡');
@@ -243,11 +228,7 @@ export async function renderStorage(c, rel, vs) {
     const shareBody = shares.length ? el('div', 'svc-matrix', ...shares.map((r) => {
       const rwLbl = asB(r.read_only) ? '只读' : '读写';
       const guest = asB(r.guest_ok, true);
-      const authBdg = guest
-        ? bg('muted', '免密')
-        : r.has_password
-          ? bg('ok', '认证 · 已设密')
-          : bg('warn', '认证 · 未设密');
+      const authBdg = guest ? bg('muted', '免密') : r.has_password ? bg('ok', '认证 · 已设密') : bg('warn', '认证 · 未设密');
       const unc = `\\\\${host}\\${r.name || ''}`;
       return el('article', 'svc-card',
         el('div', 'svc-card-head',
@@ -261,27 +242,28 @@ export async function renderStorage(c, rel, vs) {
     })) : h('div', { class: 'empty-box' }, '暂无 SMB 共享目录，点击右上角「+ 添加共享目录」即可开放局域网访问');
 
     return st(
-      !kInst ? el('div', 'soft-panel svc-banner-row', al('info', '未安装 SMB 文件共享服务组件', '请前往软件商店一键安装 ksmbd-server。'), bt('前往软件商店 ↗', goHash('#system/extensions'), PRI)) : null,
+      !kInst ? el('div', 'soft-panel svc-banner-row', al('info', '未安装 SMB 文件共享组件', '请前往软件商店一键安装 SMB 文件共享组件。'), bt('前往软件商店 ↗', goHash('#system/extensions'), PRI)) : null,
       el('div', 'svc-kpi-grid',
         tile('USB 存储设备', String(disks.length), `已挂载目录 ${mntL.length} 个`, disks.length ? 'ok' : 'neutral'),
         tile('SMB 共享服务', kRun ? '运行中' : '已停用', `工作组 ${baseWg}`, kRun ? 'ok' : 'neutral'),
         tile('已开放共享目录', String(shares.length), btrfsOk ? '支持 Btrfs / exFAT / ext4' : '支持 exFAT / ext4 / NTFS3', 'info')),
+      smbBar,
       card('USB 磁盘与存储分区', bg('muted', `${disks.length} 项`), null, diskBody),
-      card('SMB 局域网共享目录', bg('muted', `${shares.length} 个`), actBtn(c, '+ 添加共享目录', () => openShare(null), { cls: PRI }), shareBody),
-      card('SMB 文件共享全局设置', onBg(kRun, '运行中', '已停用'), null, gForm)
+      card('SMB 局域网共享目录', bg('muted', `${shares.length} 个`), actBtn(c, '+ 添加共享目录', () => openShare(null), { cls: PRI }), shareBody)
     );
   }
 
   function buildCifs() {
     if (!sOk) return errC('远程 CIFS 挂载', d, rel);
     const cifsBody = cifs.length ? el('div', 'svc-matrix', ...cifs.map((r) => {
-      const m = asB(r.mounted);
-      const remote = `//${r.server || '--'}/${r.share || ''}`;
+      const m = asB(r.mounted), remote = `//${r.server || '--'}/${r.share || ''}`;
+      const bridge = h('button', { type: 'button', class: 'endpoint-bridge', onClick: () => copyText(c, r.mountpoint || remote, `已复制 ${r.mountpoint || remote}`) },
+        h('div', { class: 'endpoint-bridge-node' }, h('span', { class: 't-micro t-muted' }, '远程共享'), h('strong', null, remote)),
+        h('span', { class: 'endpoint-bridge-arrow' }, '→'),
+        h('div', { class: 'endpoint-bridge-node' }, h('span', { class: 't-micro t-muted' }, '本地挂载'), h('strong', null, r.mountpoint || '--')));
       return el('article', 'svc-card',
-        el('div', 'svc-card-head',
-          el('div', 'svc-card-title', dot(m ? 'ok' : ''), mn(remote, 1)),
-          onBg(m, '已挂载', '未挂载')),
-        epChip(c, [h('span', null, remote), h('span', { class: 'ep-arrow' }, '→'), h('span', null, r.mountpoint || '--')], r.mountpoint || remote),
+        el('div', 'svc-card-head', el('div', 'svc-card-title', dot(m ? 'ok' : ''), mn(remote, 1)), onBg(m, '已挂载', '未挂载')),
+        bridge,
         rw(bg('info', `SMB ${r.smbver || '3.0'}`), bg(r.mode === 'ro' ? 'muted' : 'ok', r.mode === 'ro' ? '只读' : '读写'), bg(r.has_password ? 'ok' : 'muted', `${r.username || '访客'}${r.has_password ? ' · 已设密' : ''}`)),
         el('div', 'svc-card-foot',
           h('span', { class: 'mono t-micro t-muted' }, r.iocharset || 'utf8'),
@@ -291,9 +273,8 @@ export async function renderStorage(c, rel, vs) {
             delB(c, remote, API.st, { action: 'cifs_del', id: r.id, mountpoint: r.mountpoint }, rel, { to: LTO }))));
     })) : h('div', { class: 'empty-box' }, '暂无远程 NAS / SMB 挂载记录');
     return card('远程 NAS / CIFS 目录挂载', bg('muted', `${cifs.length} 项`), actBtn(c, '+ 添加远程共享', () => openCifs(null), { cls: PRI }),
-      !cifsOk ? al('warn', '缺少 CIFS 文件系统内核模块', '请先在软件商店安装 kmod-fs-cifs。') : null,
-      findRecords(cifsBody, '搜索远程主机、目录或挂载状态', vs, 'cifsQ')
-    );
+      !cifsOk ? al('warn', '缺少远程共享文件系统组件', '请先在软件商店安装远程共享文件系统组件后启用挂载。') : null,
+      findRecords(cifsBody, '搜索远程主机、目录或挂载状态', vs, 'cifsQ'));
   }
 
   let upBusy = false, tOut = null;
@@ -305,19 +286,13 @@ export async function renderStorage(c, rel, vs) {
       const n = tr(f.name), sz = Number(f.size || 0);
       if (!n || n.startsWith('.') || /[\/\\]|\.\./.test(n) || sz <= 0 || sz > 16 * 1024 * 1024) return msg(c, '文件名无效或体积超过 16 MiB', 'warn');
       upBusy = true; upB.disabled = true; upB.textContent = '上传中…';
-      try {
-        okMsg(c, await upBin(c, `${API.ft}?filename=${encodeURIComponent(n)}`, f, 60000), `已上传 ${n}`);
-        await rel();
-      } catch (e) {
-        msg(c, eTxt(e), 'danger');
-      } finally {
-        upBusy = false;
-        if (upB.isConnected !== false) { upB.disabled = isRep(c); upB.textContent = '选择文件上传'; }
-      }
+      try { okMsg(c, await upBin(c, `${API.ft}?filename=${encodeURIComponent(n)}`, f, 60000), `已上传 ${n}`); await rel(); }
+      catch (e) { msg(c, eTxt(e), 'danger'); }
+      finally { upBusy = false; if (upB.isConnected !== false) { upB.disabled = isRep(c); upB.textContent = '选择文件上传'; } }
     }
     on(fI, 'change', () => { const f = fI.files?.[0]; fI.value = ''; doUp(f); });
-    return card('局域网临时文件中转 (/tmp/upload)', bg('muted', `${files.length} 个文件`), rw(fI, upB),
-      h('div', { class: 'soft-panel drop-zone stack', style: { cursor: rep ? 'not-allowed' : 'pointer' }, onClick: () => { if (!rep) fI.click(); }, onDragover: (e) => e.preventDefault(), onDrop: (e) => { e.preventDefault(); if (!rep && e.dataTransfer?.files?.[0]) doUp(e.dataTransfer.files[0]); } }, h('strong', null, '拖拽文件至此，或点击选择本地文件上传'), mt('单文件最大 16 MiB，上传至内存 /tmp/upload，支持一键安装 .apk 插件包')),
+    return card('局域网临时文件中转站', bg('muted', `${files.length} 个文件`), rw(fI, upB),
+      h('div', { class: 'soft-panel drop-zone stack', style: { cursor: rep ? 'not-allowed' : 'pointer' }, onClick: () => { if (!rep) fI.click(); }, onDragover: (e) => e.preventDefault(), onDrop: (e) => { e.preventDefault(); if (!rep && e.dataTransfer?.files?.[0]) doUp(e.dataTransfer.files[0]); } }, h('strong', null, '拖拽文件至此，或点击选择本地文件上传'), mt('单文件最大 16 MiB，存储于局域网临时文件中转站，支持一键安装 .apk 扩展包')),
       out,
       findRecords(tbl([
         ['name', '文件名', 1, (r) => rw(mn(r.name || '--', 1), (r.is_apk || /\.apk$/i.test(r.name || '')) ? bg('info', 'APK 软件包') : null)],
@@ -330,8 +305,7 @@ export async function renderStorage(c, rel, vs) {
             apk ? actBtn(c, '安装 APK', () => cPost(c, '安装本地软件包', `确定安装「${r.name}」吗？`, API.ft, { action: 'install_apk', name: r.name }, `${r.name} 已安装`, null, { okL: '确认安装', to: LTO, done: (res) => { out.textContent = String(res?.output || res?.stdout || res?.message || `已安装 ${r.name}`); out.style.display = 'block'; } })) : null,
             delB(c, r.name, API.ft, { action: 'delete', name: r.name }, rel));
         }],
-      ], files, '当前中转目录暂无文件'), '搜索文件名或 APK', vs, 'fileQ')
-    );
+      ], files, '当前中转目录暂无文件'), '搜索文件名或 APK', vs, 'fileQ'));
   }
 
   const tH = h('div'), pH = st();
@@ -343,7 +317,11 @@ export async function renderStorage(c, rel, vs) {
         { id: 'local', label: `本地磁盘与 SMB (${disks.length})` },
         { id: 'cifs', label: `远程 CIFS 挂载 (${cifs.length})` },
         { id: 'transfer', label: `文件中转 (${files.length})` },
-      ], vs.sTab, (id) => { vs.sTab = id; paint(); })
+      ], vs.sTab, (id) => {
+        vs.sTab = id;
+        syncSvcTabUrl(id === 'cifs' ? 'remote' : id === 'transfer' ? 'upload' : 'local', c);
+        paint();
+      })
     )]);
     patchChildren(pH, [vs.sTab === 'cifs' ? buildCifs() : vs.sTab === 'transfer' ? buildTrans() : buildLocal()]);
   }

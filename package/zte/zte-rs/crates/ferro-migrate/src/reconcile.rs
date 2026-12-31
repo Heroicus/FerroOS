@@ -123,9 +123,14 @@ pub fn reconcile_r1_zx201_conduit_guard(env: &Env) -> Result<bool, String> {
         .map_err(|e| format!("R1 commit network failed: {e}"))
 }
 
-/// R2 — `pon_wan_proto_repair`:
-/// Repair `network.wan.proto='pppoe'` ONLY when `network.wan` is an `interface` with
-/// non-empty `username` and empty/missing `proto`.
+/// R2 — `pon_wan_proto_repair` & PPPoE dual-`odhcp6c` (`wan6` + `wan_6`) guard:
+/// 1. Repair `network.wan.proto='pppoe'` ONLY when `network.wan` is an `interface` with
+///    non-empty `username` and empty/missing `proto`.
+/// 2. For any PPPoE interface that already has an active static `dhcpv6` companion bound to
+///    `@<iface>` (e.g. `wan6` on `@wan`), normalize missing/`'auto'` `ipv6` to `'1'` so
+///    `/lib/netifd/proto/ppp.sh` does not spawn a competing dynamic `<iface>_6` `odhcp6c`.
+///    Explicit `ipv6='0'` opt-outs and PPPoE interfaces without a static `@<iface>` companion
+///    are left untouched.
 pub fn reconcile_r2_pon_wan_proto_repair(env: &Env) -> Result<bool, String> {
     if !env.exists("/etc/config/network") {
         return Ok(false);
@@ -133,19 +138,59 @@ pub fn reconcile_r2_pon_wan_proto_repair(env: &Env) -> Result<bool, String> {
     let mut net = env
         .load_uci("network")
         .map_err(|e| format!("R2 load network failed: {e}"))?;
-    let Some(wan) = net.section_by_name("wan") else {
-        return Ok(false);
-    };
-    if wan.stype() != "interface" {
-        return Ok(false);
+
+    if let Some(wan) = net.section_by_name("wan") {
+        if wan.stype() == "interface"
+            && !wan.get("proto").is_some_and(|p| !p.is_empty())
+            && !wan.get("username").map(str::is_empty).unwrap_or(true)
+        {
+            net.set("wan", "proto", "pppoe");
+        }
     }
-    if wan.get("proto").is_some_and(|p| !p.is_empty()) {
-        return Ok(false);
+
+    let static_v6_targets: Vec<String> = net
+        .sections_of_type("interface")
+        .into_iter()
+        .filter(|s| {
+            s.get("proto") == Some("dhcpv6")
+                && !matches!(s.get("disabled"), Some("1" | "true" | "yes" | "on"))
+                && !matches!(s.get("auto"), Some("0" | "false" | "no" | "off"))
+        })
+        .filter_map(|s| {
+            let dev = s.get("device").or_else(|| s.get("ifname"))?.trim();
+            let parent = dev.strip_prefix('@')?;
+            if s.name() == Some(parent) || parent.is_empty() {
+                None
+            } else {
+                Some(parent.to_string())
+            }
+        })
+        .collect();
+
+    let pppoe_to_fix: Vec<String> = net
+        .sections_of_type("interface")
+        .into_iter()
+        .filter_map(|s| {
+            let name = s.name()?;
+            if s.get("proto") != Some("pppoe") {
+                return None;
+            }
+            if !static_v6_targets.iter().any(|t| t == name) {
+                return None;
+            }
+            let cur_v6 = s.get("ipv6").unwrap_or("").trim();
+            if cur_v6.is_empty() || cur_v6.eq_ignore_ascii_case("auto") {
+                Some(name.to_string())
+            } else {
+                None
+            }
+        })
+        .collect();
+
+    for iface in pppoe_to_fix {
+        net.set(&iface, "ipv6", "1");
     }
-    if wan.get("username").map(str::is_empty).unwrap_or(true) {
-        return Ok(false);
-    }
-    net.set("wan", "proto", "pppoe");
+
     net.save_if_dirty()
         .map_err(|e| format!("R2 commit network failed: {e}"))
 }

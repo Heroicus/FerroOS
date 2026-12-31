@@ -3,24 +3,24 @@
 
 import { clearEl, renderAlert } from '../../lib/ui-kit.js';
 import {
-  overviewCache,
-  el,
-  pickPrimaryWanSnapshot,
-  computeEffectiveCpuPct,
+  overviewCache, el, pickPrimaryWanSnapshot, computeEffectiveCpuPct,
 } from './helpers.js';
-import { createTopologyCtrl, openHealthAuditModal } from './topology.js';
+import { openHealthAuditModal } from './health-audit.js';
+import { createTopologyCtrl } from './topology.js';
 import { createSiliconCtrl } from './hardware.js';
 import { createTrafficCardCtrl } from './traffic-card.js';
 import { createWifiOverviewCtrl, createCommandDeckCtrl } from './wifi-deck.js';
 import { createPortsCtrl } from './ports-card.js';
 import { createOnlineClientsCtrl } from './clients-card.js';
 import { createAppsCtrl } from './apps-card.js';
-import { renderConnectionsSub, createResources } from './subpages.js';
+import { renderConnectionsSub } from './connections-view.js';
+import { createResources } from './resources-view.js';
 
 export { pickPrimaryWanSnapshot, computeEffectiveCpuPct };
 
 function isLeft(st, sub) {
-  return Boolean((st?.auth?.checked && st.auth.authenticated === false) || (st?.route && (st.route.domain !== 'overview' || (st.route.subRoute && st.route.subRoute !== sub))));
+  return Boolean((st?.auth?.checked && st.auth.authenticated === false)
+    || (st?.route && (st.route.domain !== 'overview' || (st.route.subRoute && st.route.subRoute !== sub))));
 }
 
 function subscribeLive(ctx, wrap, sub, onChange) {
@@ -43,6 +43,10 @@ export async function renderView(ctx, subRoute) {
   if (subRoute === 'timemachine') {
     ctx.store.navigate('lab/blackbox');
     return el('div', 'empty-box', '正在前往 17 分钟黑盒子…');
+  }
+  if (subRoute === 'topology') {
+    const { renderTopoView } = await import('./topo-view.js');
+    return renderTopoView(ctx);
   }
 
   const tab = subRoute === 'connections' ? 'connections' : subRoute === 'resources' ? 'resources' : 'overview';
@@ -75,7 +79,9 @@ export async function renderView(ctx, subRoute) {
     resources.update(ov);
     wrap.appendChild(resources.el);
     wrap._cleanup = subscribeLive(ctx, wrap, 'resources', (st, ch) => {
-      if (ch.includes('overview') && st.overview && st.overview !== curOv) { curOv = st.overview; errH.hidden = true; clearEl(errH); resources.update(curOv); }
+      if (ch.includes('overview') && st.overview && st.overview !== curOv) {
+        curOv = st.overview; errH.hidden = true; clearEl(errH); resources.update(curOv);
+      }
     });
     return wrap;
   }
@@ -90,7 +96,9 @@ export async function renderView(ctx, subRoute) {
   let cl = Array.isArray(initCl) ? initCl : Array.isArray(ov?.home?.clients?.list) ? ov.home.clients.list : null;
   const rSt = { loading: !overviewCache.radar, targets: overviewCache.radar || [], error: '', updatedAt: overviewCache.radarAt };
 
-  const alive = () => !isLeft(ctx.store?.getState?.(), 'overview') && !(typeof window !== 'undefined' && wrap && 'isConnected' in wrap && wrap.isConnected === false);
+  const alive = () => !isLeft(ctx.store?.getState?.(), 'overview')
+    && !(typeof window !== 'undefined' && wrap && 'isConnected' in wrap && wrap.isConnected === false);
+
   const refreshClients = async () => {
     try {
       const [cRes, gRes] = await Promise.all([
@@ -162,7 +170,6 @@ export async function renderView(ctx, subRoute) {
   if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     const onOpenAudit = () => { if (alive()) openHealthAuditModal(ctx, curOv, cl, topo.getVerdict()); };
     window.addEventListener?.('ferro:open-health-audit', onOpenAudit);
-    // Stagger secondary non-blocking telemetry probes
     const staggerTimers = [
       setTimeout(() => {
         if (!alive()) return;
@@ -186,7 +193,11 @@ export async function renderView(ctx, subRoute) {
           ctx.api.get('/api/clients/list').then((r) => {
             if (!alive() || !Array.isArray(r?.clients)) return;
             cl = r.clients; ctx.store.setState({ clients: r.clients });
-            if (lastCl !== cl) { lastCl = cl; clientsCard.update(cl, curOv); apps.update(curOv, cl); wifiCard.update(curOv, cl, radiosData, smartWifi); topo.update(curOv, cl, rSt, wanIfaces); }
+            if (lastCl !== cl) {
+              lastCl = cl;
+              clientsCard.update(cl, curOv); apps.update(curOv, cl);
+              wifiCard.update(curOv, cl, radiosData, smartWifi); topo.update(curOv, cl, rSt, wanIfaces);
+            }
           }).catch(() => {});
         }
         ctx.api.get('/api/clients/groups').then((r) => {
@@ -220,16 +231,17 @@ export async function renderView(ctx, subRoute) {
     }
     const unsubLive = subscribeLive(ctx, wrap, 'overview', (st, ch) => {
       if (ch.includes('overview') && st.overview && st.overview !== curOv) { errH.hidden = true; clearEl(errH); patch(st.overview); }
-      if (ch.includes('clients') && Array.isArray(st.clients) && st.clients !== lastCl) { cl = lastCl = st.clients; clientsCard.update(cl, curOv); apps.update(curOv, cl); wifiCard.update(curOv, cl, radiosData, smartWifi); topo.update(curOv, cl, rSt, wanIfaces); }
+      if (ch.includes('clients') && Array.isArray(st.clients) && st.clients !== lastCl) {
+        cl = lastCl = st.clients;
+        clientsCard.update(cl, curOv); apps.update(curOv, cl);
+        wifiCard.update(curOv, cl, radiosData, smartWifi); topo.update(curOv, cl, rSt, wanIfaces);
+      }
     });
     const prevCleanup = wrap._cleanup;
     wrap._cleanup = () => {
       window.removeEventListener?.('ferro:open-health-audit', onOpenAudit);
       for (const tid of staggerTimers) clearTimeout(tid);
-      topo.stop();
-      apps.stop();
-      unsubLive?.();
-      prevCleanup?.();
+      topo.stop(); apps.stop(); unsubLive?.(); prevCleanup?.();
     };
   }
   return wrap;

@@ -1,0 +1,199 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
+/* FerroOS 6.5.0 — WAN Domain: Interfaces, IPv6, Hardware Backplane & Persistent Grid VLAN Matrix */
+/* Responsive CSS Grid .pvlan-row (5-col desktop <-> zero-scroll card mobile). */
+
+.iface-studio { container: studio / inline-size; min-width: 0; }
+.iface-studio .iface-tab-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+/* 4-KPI Rail & IPv6 3-Col Strip */
+.iface-studio .iface-kpi-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 10px;
+}
+.iface-studio .iface-v6-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
+}
+.iface-card > .card-head { padding: 11px 0; }
+.iface-actions { display: inline-flex; align-items: center; justify-content: flex-end; gap: 6px; flex-wrap: wrap; }
+.iface-card .wan-addr-line {
+  display: grid;
+  grid-template-columns: 4.5em minmax(0, 1fr);
+  align-items: baseline;
+  gap: 6px;
+  line-height: 1.45;
+}
+.iface-card .wan-addr-line > .mono { font-size: var(--t-micro); overflow-wrap: anywhere; }
+.iface-card .wan-addr-line.wan-pd > .mono { color: var(--ok-text); font-weight: var(--fw-semi); }
+.iface-port-strip { display: flex; align-items: center; gap: 5px; flex-wrap: wrap; }
+.iface-mini-port {
+  font-size: var(--t-micro);
+  font-weight: var(--fw-semi);
+  padding: 2px 7px;
+  border-radius: var(--r-xs);
+  background: var(--el-1-well);
+  border: 1px solid var(--el-1-border);
+  color: var(--ink-2);
+}
+.iface-mini-port.up { background: var(--accent-soft); border-color: var(--accent-line); color: var(--accent); }
+.sfp-combo-row { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 12px; }
+.sfp-select { flex: 1 1 220px; max-width: 100%; width: auto; }
+.wan-port-check-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 132px), 1fr)); gap: 8px; }
+.wan-bridge-owners { overflow-wrap: anywhere; line-height: 1.55; }
+.wan-v6-access .card-head .row { flex-wrap: wrap; }
+
+/* Hardware RJ45 Physical Port Backplane Strip (svgEl) */
+.pvlan-backplane {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 118px), 1fr));
+  gap: 8px;
+  padding: 10px;
+  border-radius: var(--r-md);
+  background: var(--port-bay-bg);
+  box-shadow: var(--port-bay-shadow);
+}
+.pvlan-bp-slot {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 4px;
+  padding: 8px 6px;
+  border-radius: var(--r-sm);
+  background: var(--el-1-card);
+  border: 1px solid var(--el-1-border);
+  min-width: 0;
+  text-align: center;
+}
+.pvlan-bp-slot.is-up { border-color: var(--ok-line); }
+.pvlan-bp-slot.is-sfp { border-color: var(--accent-line); }
+.pvlan-bp-svg { width: 46px; height: 30px; flex: none; }
+.pvlan-bp-name { font-size: var(--t-micro); font-weight: 700; color: var(--ink-1); }
+.pvlan-bp-meta { font-size: var(--t-micro); color: var(--ink-3); }
+
+/* Persistent CSS Grid Port-VLAN Matrix (5-Col Desktop <-> Zero-Scroll Cards <860px) */
+.pvlan-matrix-wrap { width: 100%; max-width: 100%; min-width: 0; overflow: visible; }
+.pvlan-matrix {
+  display: block;
+  width: 100%;
+  border-collapse: separate;
+  border-spacing: 0;
+}
+.pvlan-matrix thead,
+.pvlan-matrix tbody { display: block; width: 100%; }
+.pvlan-matrix thead tr {
+  display: grid;
+  grid-template-columns: minmax(150px, 1.3fr) minmax(112px, 0.9fr) minmax(94px, 0.7fr) minmax(170px, 1.5fr) minmax(128px, 1fr);
+  gap: 10px;
+  align-items: center;
+  padding: 9px 12px;
+  border-radius: var(--r-sm) var(--r-sm) 0 0;
+  background: var(--el-1-well);
+  border: 1px solid var(--el-1-border);
+}
+.pvlan-matrix thead th {
+  display: block;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  font-size: var(--t-micro);
+  font-weight: var(--fw-semi);
+  color: var(--ink-3);
+}
+.pvlan-matrix tbody {
+  display: flex;
+  flex-direction: column;
+  gap: 0;
+  border: 1px solid var(--el-1-border);
+  border-top: 0;
+  border-radius: 0 0 var(--r-sm) var(--r-sm);
+  overflow: hidden;
+}
+.pvlan-matrix tbody tr.pvlan-row {
+  display: grid;
+  grid-template-columns: minmax(150px, 1.3fr) minmax(112px, 0.9fr) minmax(94px, 0.7fr) minmax(170px, 1.5fr) minmax(128px, 1fr);
+  gap: 10px;
+  align-items: center;
+  padding: 10px 12px;
+  background: var(--el-1-row);
+  border-bottom: 1px solid var(--el-1-hairline);
+}
+.pvlan-matrix tbody tr.pvlan-row:last-child { border-bottom: 0; }
+.pvlan-matrix tbody tr.pvlan-row:hover { background: var(--el-1-row-hover); }
+.pvlan-matrix tbody tr.pvlan-row td {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  min-width: 0;
+}
+.pvlan-matrix .pvlan-cell-lbl { display: none; font-size: var(--t-micro); font-weight: var(--fw-med); color: var(--ink-3); }
+.pvlan-matrix .pvlan-pvid-input { width: 100%; max-width: 96px; }
+.pvlan-matrix .pvlan-tagged-input { width: 100%; min-width: 0; }
+.pvlan-matrix .pvlan-chips { display: flex; flex-wrap: wrap; gap: 4px; }
+.pvlan-matrix .pvlan-chip-del {
+  appearance: none;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font-weight: 700;
+  padding: 0 2px;
+  margin-left: 2px;
+  line-height: 1;
+}
+
+/* Responsive Breakpoints: <860px Zero-Scroll Liquid Glass Per-Port Cards */
+@media (max-width: 1080px) {
+  .iface-studio .iface-kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+@media (max-width: 860px) {
+  .pvlan-matrix thead { display: none; }
+  .pvlan-matrix tbody {
+    border: 0;
+    border-radius: 0;
+    gap: 10px;
+    overflow: visible;
+  }
+  .pvlan-matrix tbody tr.pvlan-row {
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+    gap: 10px 12px;
+    padding: 12px 13px;
+    border-radius: var(--r-md);
+    background: var(--el-1-card);
+    border: 1px solid var(--el-1-border);
+    box-shadow: var(--el-1-shadow);
+  }
+  .pvlan-matrix tbody tr.pvlan-row:last-child { border-bottom: 1px solid var(--el-1-border); }
+  .pvlan-matrix tbody tr.pvlan-row td[data-col="port"],
+  .pvlan-matrix tbody tr.pvlan-row td[data-col="tagged"],
+  .pvlan-matrix tbody tr.pvlan-row td[data-col="effect"] { grid-column: 1 / -1; }
+  .pvlan-matrix tbody tr.pvlan-row td[data-col="port"] {
+    padding-bottom: 8px;
+    border-bottom: 1px solid var(--el-1-hairline);
+  }
+  .pvlan-matrix tbody tr.pvlan-row td[data-col="effect"] {
+    flex-direction: row;
+    align-items: center;
+    justify-content: space-between;
+    padding-top: 8px;
+    border-top: 1px solid var(--el-1-hairline);
+  }
+  .pvlan-matrix .pvlan-cell-lbl { display: block; }
+  .pvlan-matrix .pvlan-pvid-input { max-width: 100%; }
+  .pvlan-matrix :is(input.input, select.select) { min-height: 40px; font-size: 16px; }
+}
+@media (max-width: 680px) {
+  .iface-studio .iface-v6-grid { grid-template-columns: minmax(0, 1fr); }
+  .iface-card .wan-addr-line { grid-template-columns: 4.2em minmax(0, 1fr); }
+  .iface-studio .data-table td .mono { overflow-wrap: anywhere; white-space: normal; }
+  .pvlan-backplane { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}

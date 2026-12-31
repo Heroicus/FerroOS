@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
-// FerroOS WAN Interfaces — Logical Interface Add/Edit Modals & Device Port Picker
+// FerroOS 6.5.0 WAN Interfaces — Logical Interface Add/Edit Modals (Shared WAN_V6_MODES + Async Confirm)
 
 import {
   h,
@@ -11,13 +11,15 @@ import {
 } from '../../lib/ui-kit.js';
 import { isTxPending } from '../../lib/api.js';
 import {
+  WAN_V6_CONFLICT_WARN,
+  WAN_V6_MODES,
   WAN_WRITE_TIMEOUT_MS,
   clearEl,
+  defaultWanV6Mode,
   mkActionFoot,
   mkChoice,
 } from './common.js';
 import {
-  PPPOE_V6,
   PROTOS,
   P_HTTP,
   P_HTTPS,
@@ -46,6 +48,19 @@ export function mkDevPicker(opts, val, onChg, dis) {
   return h('div', { class: 'stack', style: { gap: '8px' } }, sel, cIn);
 }
 
+function renderV6ModeField(d, dis) {
+  const warnEl = h('div', { class: 't-caption t-warn', hidden: true }, WAN_V6_CONFLICT_WARN);
+  const syncWarn = () => {
+    warnEl.hidden = !(String(d.name || '').trim().toLowerCase() === 'wan' && d.ipv6 === 'auto');
+  };
+  const sel = mkSel(WAN_V6_MODES, d.ipv6 || defaultWanV6Mode(d.name), dis, (v) => {
+    d.ipv6 = v;
+    syncWarn();
+  });
+  syncWarn();
+  return h('div', { class: 'stack wan-tight-stack' }, renderField('IPv6 双栈获取', sel), warnEl);
+}
+
 function renderProtoFields(d, dis, line = false) {
   const box = h('div', { class: 'stack', style: { gap: '12px' } });
   if (d.proto === 'static') {
@@ -61,12 +76,14 @@ function renderProtoFields(d, dis, line = false) {
       line ? null : renderField('宽带密码', h('div', { class: 'input-action-row' }, pw, renderPasswordToggle(pw, 'btn btn-sm'))),
       renderField('服务名 (Service)', mkBindIn(d.service, '可选', dis, (v) => { d.service = v.trim(); })),
       renderField('集中器名 (AC)', mkBindIn(d.ac, '可选', dis, (v) => { d.ac = v.trim(); })),
-      line ? null : renderField('IPv6 双栈获取', mkSel(PPPOE_V6, d.ipv6 || 'auto', dis, (v) => { d.ipv6 = v; })),
+      line ? null : renderV6ModeField(d, dis),
       line ? null : renderField('链路保活', mkBindIn(d.keepalive, '6 30', dis, (v) => { d.keepalive = v.trim(); })),
       renderField('拨号扩展参数', mkBindIn(d.pppd_options, '如 mru 1492', dis, (v) => { d.pppd_options = v.trim(); }))));
     box.appendChild(mkSw('设为默认外网网关', '自动加入系统主默认路由表', d.defaultroute, (v) => { d.defaultroute = v; }, dis));
   } else if (d.proto === 'dhcp') {
-    box.appendChild(renderField('请求主机名', mkBindIn(d.hostname, '留空默认', dis, (v) => { d.hostname = v.trim(); })));
+    box.appendChild(h('div', { class: 'form-grid' },
+      renderField('请求主机名', mkBindIn(d.hostname, '留空默认', dis, (v) => { d.hostname = v.trim(); })),
+      line ? null : renderV6ModeField(d, dis)));
     box.appendChild(mkSw('设为默认外网网关', '自动加入系统主默认路由表', d.defaultroute, (v) => { d.defaultroute = v; }, dis));
   } else if (d.proto === 'dhcpv6') {
     box.appendChild(h('div', { class: 'form-grid' },
@@ -135,7 +152,7 @@ export function openEditModal(ctx, iface, data, devices, onReload) {
       run: async () => {
         const ve = validateDraft(d, [], line);
         if (ve) { errHost.appendChild(renderAlert('warn', '校验未通过', ve)); return false; }
-        const zoneConfirm = confirmLanZoneEscalation(d);
+        const zoneConfirm = await confirmLanZoneEscalation(ctx, d);
         if (zoneConfirm === false) return false;
         const payload = line ? lineAdvancedPayload(d, initial) : buildPayload('save', d);
         if (line && Object.keys(payload).length === 2) {
@@ -154,23 +171,17 @@ export function openEditModal(ctx, iface, data, devices, onReload) {
           const proto = loc?.protocol === 'https:' ? P_HTTPS : P_HTTP;
           const port = loc?.port ? `:${loc.port}` : '';
           const nextUrl = tx?.redirect_url || `${proto}${d.ipaddr}${port}/#wan/interfaces`;
-          const rem = isTxPending(tx) ? (tx.deadline_remaining_s || 90) : 90;
+          const rem = isTxPending(tx) ? (tx.deadline_remaining_s ?? 90) : 90;
           ctx.store.openModal(
             '管理地址已变更',
-            h(
-              'div',
-              { class: 'stack', style: { gap: '12px' } },
+            h('div', { class: 'stack', style: { gap: '12px' } },
               renderAlert('info', `管理地址已变更为 ${d.ipaddr}`, `网络重载后请访问新地址，并在顶部横幅确认保留（${rem} 秒超时自动回滚）。`),
-              h('div', { class: 'mono', style: { fontWeight: '600', wordBreak: 'break-all' } }, nextUrl)
-            ),
-            h(
-              'div',
-              { class: 'row' },
+              h('div', { class: 'mono', style: { fontWeight: '600', wordBreak: 'break-all' } }, nextUrl)),
+            h('div', { class: 'row' },
               renderButton('关闭', '', () => ctx.store.closeModal()),
-              h('a', { class: 'btn btn-primary', href: nextUrl }, '前往新管理地址 ↗')
-            )
+              h('a', { class: 'btn btn-primary', href: nextUrl }, '前往新管理地址 ↗'))
           );
-          if (lanIpChanged) return;
+          return;
         }
         await onReload();
       },
@@ -184,7 +195,7 @@ export function openCreateModal(ctx, data, devices, onReload) {
   const drawP = () => {
     clearEl(pb);
     pb.appendChild(isLine(d)
-      ? renderAlert('info', '宽带线路', '请在「多线与分流 → 上网模式与拨号」中新增宽带线路。')
+      ? renderAlert('info', '宽带线路', '请在「宽带与多线 → 宽带线路与拨号」中新增宽带线路。')
       : renderProtoFields(d, dis));
   };
   drawP();
@@ -194,7 +205,8 @@ export function openCreateModal(ctx, data, devices, onReload) {
       renderField('接口名称', mkBindIn('', 'iptv / guest', dis, (v) => {
         const wasLine = isLine(d);
         d.name = v.trim();
-        if (wasLine !== isLine(d)) drawP();
+        d.ipv6 = defaultWanV6Mode(d.name);
+        if (wasLine !== isLine(d) || d.proto === 'pppoe' || d.proto === 'dhcp') drawP();
       })),
       renderField('连接协议', mkSel(PROTOS, d.proto, dis, (v) => { d.proto = v; drawP(); })),
       renderField('绑定设备', mkDevPicker(devOptsOf(devices, data.interfaces, ''), d.device, (v) => { d.device = v; }, dis)),
@@ -205,7 +217,7 @@ export function openCreateModal(ctx, data, devices, onReload) {
       run: async () => {
         const ve = validateDraft(d, existing);
         if (ve) { errHost.appendChild(renderAlert('warn', '无法创建', ve)); return false; }
-        const zoneConfirm = confirmLanZoneEscalation(d);
+        const zoneConfirm = await confirmLanZoneEscalation(ctx, d);
         if (zoneConfirm === false) return false;
         const payload = buildPayload('create', d);
         if (zoneConfirm === true) payload.confirm_zone_change = true;

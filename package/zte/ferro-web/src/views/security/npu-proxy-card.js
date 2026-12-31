@@ -89,44 +89,20 @@ export function openNpuProxyModal(ctx, npu, reload) {
     if (!intRange(ctrlIn.value, 1, 65535)) return warn(ctx, '心跳端口须为 1–65535', ctrlIn);
     if (tunIn.value.trim() && !validIpv4Cidr(tunIn.value.trim())) return warn(ctx, '隧道网段须为有效 IPv4 CIDR', tunIn);
     const pl = {
-      action: 'save',
-      name: nameIn.value.trim(),
-      carrier: car,
-      server_v4: s4,
-      server_v6: s6,
-      udp_port: isV6 ? (+npu.udp_port || 51820) : +udpIn.value,
-      ctrl_port: +ctrlIn.value,
-      tunnel_v4: tunIn.value.trim() || '10.251.0.2/30',
-      route_mode: modeS.value,
-      clash_split_brain: splitSw.chk.checked,
-      clash_vps_group: grpIn.value.trim() || 'NPU-VPS',
-      cn_dns: cnDns.value.trim() || '223.5.5.5',
-      vps_dns: vpsDns.value.trim() || '10.251.0.1',
+      action: 'save', name: nameIn.value.trim(), carrier: car, server_v4: s4, server_v6: s6,
+      udp_port: isV6 ? (+npu.udp_port || 51820) : +udpIn.value, ctrl_port: +ctrlIn.value,
+      tunnel_v4: tunIn.value.trim() || '10.251.0.2/30', route_mode: modeS.value,
+      clash_split_brain: splitSw.chk.checked, clash_vps_group: grpIn.value.trim() || 'NPU-VPS',
+      cn_dns: cnDns.value.trim() || '223.5.5.5', vps_dns: vpsDns.value.trim() || '10.251.0.1',
     };
     const pv = psk.input.value.trim();
     if (psk.clearChk.checked) pl.clear_psk = true;
     else if (pv) pl.psk = pv;
-    await postAct(
-      ctx,
-      `${SEC_API}npu-proxy`,
-      pl,
-      'NPU 硬件隧道配置已保存',
-      async () => { ctx.store.closeModal(); await reload(); },
-      saveB
-    );
+    await postAct(ctx, `${SEC_API}npu-proxy`, pl, 'NPU 硬件隧道配置已保存', async () => { ctx.store.closeModal(); await reload(); }, saveB);
   }, rp);
 
   ctx.store.openModal('NPU 硬件隧道 · 节点与载体配置', stk(
-    fgrid(
-      mkField('节点名称', nameIn),
-      mkField('隧道硬件载体', carS),
-      v4Field,
-      v6Field,
-      udpField,
-      mkField('控制心跳 UDP 端口', ctrlIn),
-      mkField('隧道内网 IPv4 (CIDR)', tunIn),
-      grpField
-    ),
+    fgrid(mkField('节点名称', nameIn), mkField('隧道硬件载体', carS), v4Field, v6Field, udpField, mkField('控制心跳 UDP 端口', ctrlIn), mkField('隧道内网 IPv4 (CIDR)', tunIn), grpField),
     mkField('出站分流模式', modeS, null, 'NPU 硬件流表直通转发，零 CPU 额外开销'),
     splitSw.row,
     psk.wrap,
@@ -173,12 +149,7 @@ export function renderNpuProxySection(ctx, npu, reload, activeProxy, track = nul
   };
 
   const sw = h('input', {
-    type: 'checkbox',
-    class: 'apple-switch',
-    role: 'switch',
-    checked: en,
-    disabled: rp,
-    'aria-label': 'NPU 硬件隧道开关',
+    type: 'checkbox', class: 'apple-switch', role: 'switch', checked: en, disabled: rp, 'aria-label': 'NPU 硬件隧道开关',
     onChange: async () => {
       if (sw.checked) {
         await runAct({ action: 'up' }, '开启', sw, () => { sw.checked = false; });
@@ -198,18 +169,9 @@ export function renderNpuProxySection(ctx, npu, reload, activeProxy, track = nul
     },
   });
   sw.checked = en;
-  const masterSwitchRow = renderSwitchRow(
-    '启用 NPU 硬件隧道',
-    '开启后由硬件直通引擎零 CPU 转发目标流量；关闭自动撤回分流恢复宽带直连',
-    sw
-  );
+  const masterSwitchRow = renderSwitchRow('启用 NPU 硬件隧道', '开启后由硬件直通引擎零 CPU 转发目标流量；关闭自动撤回分流恢复宽带直连', sw);
 
-  const uriIn = mkInput({
-    class: 'input mono',
-    disabled: rp,
-    'aria-label': 'ferro-npu 导入链接',
-    placeholder: '粘贴 VPS 脚本输出的 ferro-npu://... 一键导入配置',
-  });
+  const uriIn = mkInput({ class: 'input mono', disabled: rp, 'aria-label': 'ferro-npu 导入链接', placeholder: '粘贴 VPS 脚本输出的 ferro-npu://... 一键导入配置' });
   const impB = sBtn('一键导入', 'btn-sm btn-primary', async () => {
     const raw = uriIn.value.trim();
     if (!raw.startsWith('ferro-npu://')) return warn(ctx, '链接须以 ferro-npu:// 开头', uriIn);
@@ -225,9 +187,7 @@ export function renderNpuProxySection(ctx, npu, reload, activeProxy, track = nul
     disabled: rp,
     'aria-label': '切换隧道载体',
     onChange: async () => {
-      await runAct({ action: 'save', carrier: carSel.value }, '切换载体', carSel, () => {
-        carSel.value = carrier;
-      });
+      await runAct({ action: 'save', carrier: carSel.value }, '切换载体', carSel, () => { carSel.value = carrier; });
     },
   });
 
@@ -246,9 +206,7 @@ export function renderNpuProxySection(ctx, npu, reload, activeProxy, track = nul
       : '自动将 Clash VPS 策略组域名导向硬件加速隧道，降低 CPU 负载',
     splitOn,
     async (next) => {
-      await runAct({ action: 'save', clash_split_brain: next }, next ? '开启 Clash 大脑分流' : '关闭 Clash 大脑分流', splitSwitch.chk, () => {
-        splitSwitch.chk.checked = !next;
-      });
+      await runAct({ action: 'save', clash_split_brain: next }, next ? '开启 Clash 大脑分流' : '关闭 Clash 大脑分流', splitSwitch.chk, () => { splitSwitch.chk.checked = !next; });
     },
     rp
   );
@@ -263,10 +221,7 @@ export function renderNpuProxySection(ctx, npu, reload, activeProxy, track = nul
   const rcB = sBtn('重连隧道', 'btn-sm', () => runAct({ action: 'restart' }, '重连隧道', rcB), rp || !en, { style: ACT_BTN_STYLE });
 
   return renderCard(
-    mkHead(
-      headB('NPU 硬件隧道 · 零 CPU', tone, lbl, true),
-      sBtn('节点配置', 'btn-sm btn-primary', () => openNpuProxyModal(ctx, npu, reload), rp)
-    ),
+    mkHead(headB('NPU 硬件隧道 · 零 CPU', tone, lbl, true), sBtn('节点配置', 'btn-sm btn-primary', () => openNpuProxyModal(ctx, npu, reload), rp)),
     stk(
       failover ? renderAlert('danger', 'NPU 隧道心跳超时（已自动旁路直连）', npu.failover_reason || 'VPS 连续心跳失败，已撤回隧道劫持防断网，恢复后自动接管。') : null,
       masterSwitchRow,
@@ -279,21 +234,15 @@ export function renderNpuProxySection(ctx, npu, reload, activeProxy, track = nul
       h('div', { class: 'sec-panel stack', style: { gap: '8px' } },
         spread(h('strong', { class: 'sub-head' }, 'VPS 一键导入 (ferro-npu://)'), expB),
         h('div', { class: 'sec-input-row' }, uriIn, impB),
-        muted('在服务端运行一键部署脚本或按向导完成服务端部署后，复制输出的导入链接粘贴即可')
-      ),
+        muted('在服务端运行一键部署脚本或按向导完成服务端部署后，复制输出的导入链接粘贴即可')),
       h('div', { class: 'sec-panel sec-endpoint-strip' },
         h('div', { class: 'sec-ep-chain' },
           h('span', { class: 't-caption t-muted' }, '硬件载体'),
           carSel,
-          renderBadge(coexist ? 'ok' : 'info', coexist ? '与 Mihomo 零冲突共存' : '零 CPU 硬件直通')
-        ),
-        h('div', { class: 'subtabs sym-subtabs', role: 'group', 'aria-label': 'NPU 分流模式' }, sBtnMode, gBtnMode)
-      ),
+          renderBadge(coexist ? 'ok' : 'info', coexist ? '与 Mihomo 零冲突共存' : '零 CPU 硬件直通')),
+        h('div', { class: 'subtabs sym-subtabs', role: 'group', 'aria-label': 'NPU 分流模式' }, sBtnMode, gBtnMode)),
       splitSwitch.row,
-      spread(
-        muted(npu.name ? `节点 ${npu.name} · ${epTxt}` : `远端 ${epTxt}`, true),
-        rowBox(8, syncB, hbB, rcB)
-      )
+      spread(muted(npu.name ? `节点 ${npu.name} · ${epTxt}` : `远端 ${epTxt}`, true), rowBox(8, syncB, hbB, rcB))
     )
   );
 }

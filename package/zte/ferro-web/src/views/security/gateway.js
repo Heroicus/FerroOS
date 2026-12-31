@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0-only
-// FerroOS 6.2.0 Global Proxy Workbench Orchestrator (NPU Tunnel / IPsec / Subscription Proxy)
+// FerroOS 6.5.0 Global Proxy Workbench Orchestrator (NPU Tunnel / IPsec / Subscription Proxy)
 
 import { h, clearEl, renderBadge } from '../../lib/ui-kit.js';
 import {
-  SEC_API, muted, fmtNum, spread, renderLoadError, createRevMount, mkBusy,
+  SEC_API, muted, fmtNum, spread, rowBox, statusDot, renderLoadError, createRevMount, mkBusy,
 } from './common.js';
 import { renderIpsecGwSection } from './ipsec-card.js';
 import { renderNpuProxySection } from './npu-proxy-card.js';
@@ -12,8 +12,11 @@ import { APP_API, PROXY_CORES, openProxyDrawer, buildEnginesCard } from './proxy
 export async function renderGlobalProxyView(ctx, forceTab = null) {
   const vs = ctx?.viewState || {};
   const requested = new URLSearchParams((ctx.store.getState?.().route?.hash || '').split('?')[1] || '').get('core');
-  const selected = PROXY_CORES.find(c => c.id === requested);
-  let tab = forceTab === 'npu' ? 'npu' : forceTab === 'ipsec' ? 'ipsec' : selected && !vs.proxyOpened ? 'proxy' : ['npu', 'ipsec', 'proxy'].includes(vs.proxyTab) ? vs.proxyTab : null;
+  const selected = PROXY_CORES.find((c) => c.id === requested);
+  let tab = forceTab === 'npu' ? 'npu'
+    : forceTab === 'ipsec' ? 'ipsec'
+      : selected && !vs.proxyOpened ? 'proxy'
+        : ['npu', 'ipsec', 'proxy'].includes(vs.proxyTab) ? vs.proxyTab : null;
   const { busy, track } = mkBusy();
   const { host, refresh } = createRevMount(async (reload) => {
     const [npuRes, gwRes, appRes] = await Promise.allSettled([
@@ -26,11 +29,9 @@ export async function renderGlobalProxyView(ctx, forceTab = null) {
     const npuOk = npuRes.status === 'fulfilled';
     const gw = gwRes.status === 'fulfilled' ? (gwRes.value || {}) : {};
     const gwOk = gwRes.status === 'fulfilled';
-    if (gwOk && Array.isArray(gw.network_alerts)) {
-      ctx.store.setNetworkAlerts?.(gw.network_alerts);
-    } else if (npuOk && Array.isArray(npu.network_alerts)) {
-      ctx.store.setNetworkAlerts?.(npu.network_alerts);
-    }
+    if (gwOk && Array.isArray(gw.network_alerts)) ctx.store.setNetworkAlerts?.(gw.network_alerts);
+    else if (npuOk && Array.isArray(npu.network_alerts)) ctx.store.setNetworkAlerts?.(npu.network_alerts);
+
     const npuEn = npuOk && Boolean(npu.enabled);
     const npuUp = npuEn && Boolean(npu.tunnel_up);
     const npuHwFlows = Number(npu.hw_flows || 0);
@@ -56,35 +57,41 @@ export async function renderGlobalProxyView(ctx, forceTab = null) {
     const btns = [];
     const sync = () => {
       for (const b of btns) {
-        b.el.className = `sec-plan-btn${b.id === tab ? ' is-active' : ''}`;
+        b.el.className = `sec-plan-btn${b.running ? ' is-running' : ''}${b.id === tab ? ' is-active' : ''}`;
         b.el.setAttribute('aria-pressed', String(b.id === tab));
       }
       clearEl(panel);
       panel.appendChild(tab === 'npu' ? npuNode : tab === 'proxy' ? engNode : gwNode);
     };
-    const mkScen = (id, title, [t, l], spec) => {
-      const el = h('button', { type: 'button', class: 'sec-plan-btn', onClick: () => { if (tab !== id) { tab = vs.proxyTab = id; sync(); } } },
-        spread(h('strong', { class: 'sub-head' }, title), renderBadge(t, l, t === 'ok')),
-        muted(spec, true)
-      );
-      btns.push({ id, el }); return el;
+    const mkScen = (id, title, [t, l], spec, isRunning) => {
+      const el = h('button', {
+        type: 'button',
+        class: 'sec-plan-btn',
+        onClick: () => { if (tab !== id) { tab = vs.proxyTab = id; sync(); } },
+      },
+      spread(rowBox(7, statusDot(isRunning ? 'ok' : t === 'danger' ? 'danger' : 'muted'), h('strong', { class: 'sub-head' }, title)), renderBadge(t, l, t === 'ok')),
+      muted(spec, true));
+      btns.push({ id, el, running: isRunning });
+      return el;
     };
     const sw = h('div', { class: 'sec-plan-grid is-3' },
-      mkScen('npu', 'NPU 硬件隧道 · 零 CPU', npuB, 'UDP FOU/GUE · IPv6 4in6 · Clash 大脑'),
-      mkScen('ipsec', 'IPsec 专线', ipB, '硬件加密与智能分流'),
-      mkScen('proxy', '订阅代理', pxB, 'Mihomo · Sing-box · Xray')
+      mkScen('npu', 'NPU 硬件隧道 · 零 CPU', npuB, 'UDP FOU/GUE · IPv6 4in6 · Clash 大脑', npuUp && !npu.failover_active),
+      mkScen('ipsec', 'IPsec 专线', ipB, '硬件加密与智能分流', ipsecUp && !gw.dataplane_blackhole && !gw.failover_active),
+      mkScen('proxy', '订阅分流代理', pxB, 'Mihomo · Sing-box · Xray', Boolean(anyRun))
     );
     sync();
+
     if (selected && !vs.proxyOpened && gwOk && appRes.status === 'fulfilled'
         && ctx.store.getState().route?.domain === 'security' && !ctx.store.getState().drawer?.open) {
       vs.proxyOpened = true;
       vs.proxyTab = 'proxy';
       openProxyDrawer(ctx, selected, reload, ipsecEn, false, track);
     }
-    return h('div', { class: 'stack sec-desk sec-proxy-bench' },
+    return h('div', { class: 'stack sec-desk sec-studio sec-proxy-bench' },
       h('div', { class: 'sec-chooser' },
-        h('div', { class: 'spread' }, h('strong', { class: 'sub-head' }, '分流方案'), muted('切换查看，不会启动或停止服务')),
-        sw), panel);
+        h('div', { class: 'spread' }, h('strong', { class: 'sub-head' }, '分流方案'), muted('绿灯表示运行中，蓝框为当前查看，切换不会启停服务')),
+        sw),
+      panel);
   });
   host._sseBusy = busy;
   await refresh();
