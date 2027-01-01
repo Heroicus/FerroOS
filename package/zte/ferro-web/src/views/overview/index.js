@@ -3,7 +3,7 @@
 
 import { clearEl, renderAlert } from '../../lib/ui-kit.js';
 import {
-  overviewCache, el, pickPrimaryWanSnapshot, computeEffectiveCpuPct,
+  overviewCache, el, pickPrimaryWanSnapshot, pickAllWanSnapshots, computeEffectiveCpuPct,
 } from './helpers.js';
 import { openHealthAuditModal } from './health-audit.js';
 import { createTopologyCtrl } from './topology.js';
@@ -16,7 +16,7 @@ import { createAppsCtrl } from './apps-card.js';
 import { renderConnectionsSub } from './connections-view.js';
 import { createResources } from './resources-view.js';
 
-export { pickPrimaryWanSnapshot, computeEffectiveCpuPct };
+export { pickPrimaryWanSnapshot, pickAllWanSnapshots, computeEffectiveCpuPct };
 
 function isLeft(st, sub) {
   return Boolean((st?.auth?.checked && st.auth.authenticated === false)

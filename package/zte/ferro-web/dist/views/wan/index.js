@@ -1,4 +1,4 @@
-const SUB_ALIAS={ipv6:'interfaces','port-vlan':'interfaces',usb:'multiwan',uplink:'multiwan','pon-alarms':'pon'};export async function renderView(ctx,subRoute){const active=SUB_ALIAS[subRoute]||subRoute;if(active==='multiwan'){const{renderMultiwanTab}=await import('./multiwan.js?v=c04ae6d4');const tab=ctx.store?.getState?.()?.route?.initialTab;return renderMultiwanTab(ctx,tab==='routes'?'routes':subRoute);}
-if(active==='interfaces'){const{renderInterfacesTab}=await import('./interfaces.js?v=c04ae6d4');return renderInterfacesTab(ctx,subRoute==='port-vlan'?'devices':subRoute);}
-if(active==='iptv'){const{renderIptvTab}=await import('./iptv.js?v=c04ae6d4');return renderIptvTab(ctx);}
-const{renderPonTab}=await import('./pon.js?v=c04ae6d4');return renderPonTab(ctx,subRoute);}
+const SUB_ALIAS={ipv6:'interfaces','port-vlan':'interfaces',usb:'multiwan',uplink:'multiwan','pon-alarms':'pon'};export async function renderView(ctx,subRoute){const active=SUB_ALIAS[subRoute]||subRoute;if(active==='multiwan'){const{renderMultiwanTab}=await import('./multiwan.js?v=cf9d0256');const tab=ctx.store?.getState?.()?.route?.initialTab;return renderMultiwanTab(ctx,tab==='routes'?'routes':subRoute);}
+if(active==='interfaces'){const{renderInterfacesTab}=await import('./interfaces.js?v=cf9d0256');return renderInterfacesTab(ctx,subRoute==='port-vlan'?'devices':subRoute);}
+if(active==='iptv'){const{renderIptvTab}=await import('./iptv.js?v=cf9d0256');return renderIptvTab(ctx);}
+const{renderPonTab}=await import('./pon.js?v=cf9d0256');return renderPonTab(ctx,subRoute);}

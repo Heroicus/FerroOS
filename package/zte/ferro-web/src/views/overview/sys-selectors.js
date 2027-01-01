@@ -85,6 +85,61 @@ export function pickPrimaryWanSnapshot(wanIfaces, ov) {
   return { ipv4, ipv6, ipv6Prefix, ipv6Addr, ipv6IsPrefix: Boolean(ipv6Prefix), uptime };
 }
 
+export function pickAllWanSnapshots(wanIfaces, ov) {
+  const list = Array.isArray(wanIfaces?.interfaces) ? wanIfaces.interfaces : [];
+  const isWanRow = (i) => {
+    if (!i || typeof i !== 'object') return false;
+    const nm = String(i.name || '').toLowerCase();
+    const z = String(i.zone || '').toLowerCase();
+    if (!nm || /^(lan\d*|loopback|wan_bridge)$/.test(nm) || z === 'lan') return false;
+    return z === 'wan' || /^wan/i.test(nm) || ['pppoe', 'dhcp', 'dhcpv6', 'static'].includes(String(i.proto || '').toLowerCase());
+  };
+  const wanRows = list.filter(isWanRow);
+  const v4Rows = wanRows
+    .filter((i) => !/(_6|6)$/.test(String(i.name || '').toLowerCase()))
+    .sort((a, b) => {
+      const an = String(a.name || '').toLowerCase(), bn = String(b.name || '').toLowerCase();
+      if (an === 'wan' && bn !== 'wan') return -1;
+      if (bn === 'wan' && an !== 'wan') return 1;
+      return an.localeCompare(bn, undefined, { numeric: true });
+    });
+  if (v4Rows.length <= 1) {
+    const primary = pickPrimaryWanSnapshot(wanIfaces, ov);
+    const r0 = v4Rows[0] || null;
+    return [{ ...primary, name: r0?.name || 'wan', device: r0?.device || ov?.home?.wan?.ifname || '', up: r0 ? Boolean(r0.up) : true }];
+  }
+  const isGlobalV6 = (a) => a.includes(':') && !/^(fe[89ab]|fc|fd|::1\b|::\/)/i.test(a);
+  const isNonLinkLocalV6 = (a) => a.includes(':') && !/^(fe[89ab]|::1\b|::\/)/i.test(a);
+  return v4Rows.map((row) => {
+    const nm = String(row.name || '');
+    const v6Companion = wanRows.filter((i) => {
+      const cn = String(i.name || '').toLowerCase();
+      const base = nm.toLowerCase();
+      return cn === `${base}_6` || cn === `${base}6`;
+    });
+    const pair = [row, ...v6Companion];
+    const rawPrefixes = [...new Set(pair.flatMap((i) => [...parseIpList(i.ipv6_prefixes), ...parseIpList(i.ipv6_pd)]))];
+    const rawAddrs = [...new Set(pair.flatMap((i) => parseIpList(i.ipv6addr)))];
+    const gPre = rawPrefixes.filter(isGlobalV6);
+    const gAddr = rawAddrs.filter(isGlobalV6);
+    const ipv6Prefix = (gPre.length ? gPre : rawPrefixes.filter(isNonLinkLocalV6))[0] || '';
+    const ipv6Addr = (gAddr.length ? gAddr : rawAddrs.filter(isNonLinkLocalV6))[0] || '';
+    const ipv6 = ipv6Prefix || ipv6Addr || '';
+    const uptime = Number(row.uptime || 0) > 0 ? Number(row.uptime) : null;
+    return {
+      name: nm,
+      device: String(row.device || row.l3_device || ''),
+      up: Boolean(row.up),
+      ipv4: String(row.ipaddr || '').trim(),
+      ipv6,
+      ipv6Prefix,
+      ipv6Addr,
+      ipv6IsPrefix: Boolean(ipv6Prefix),
+      uptime,
+    };
+  });
+}
+
 export function deriveWifiStatus(ov) {
   const w = ov?.wifi7_live?.mlo || {};
   const hw = ov?.home?.wifi || {};

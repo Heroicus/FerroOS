@@ -43,7 +43,7 @@ import {
   resolveSidebarSubItem,
 } from '../../package/zte/ferro-web/src/lib/router.js';
 import { createNpuPanel } from '../../package/zte/ferro-web/src/views/traffic/npu.js';
-import { renderView as renderOverviewView, pickPrimaryWanSnapshot } from '../../package/zte/ferro-web/src/views/overview/index.js';
+import { renderView as renderOverviewView, pickPrimaryWanSnapshot, pickAllWanSnapshots } from '../../package/zte/ferro-web/src/views/overview/index.js';
 import { renderView as renderClientsView } from '../../package/zte/ferro-web/src/views/clients/index.js';
 import { renderView as renderTrafficView } from '../../package/zte/ferro-web/src/views/traffic/index.js';
 import { renderIkuaiPoliciesTab } from '../../package/zte/ferro-web/src/views/traffic/ikuai.js';
@@ -6413,4 +6413,32 @@ test('UI/UX fixes: unstuck .wb-topbar, centered TX confirm/rollback modal with c
     ft.restore();
     dom.restore();
   }
+});
+
+test('multi-WAN overview snapshots pair per-line IPv6 prefixes and records.css restores desktop table rows', () => {
+  const wanIfaces = {
+    interfaces: [
+      { name: 'wan2', zone: 'wan', proto: 'pppoe', device: 'pppoe-wan2', up: true, ipaddr: '203.0.113.20', uptime: 3600 },
+      { name: 'wan2_6', zone: 'wan', proto: 'dhcpv6', device: 'pppoe-wan2', up: true, ipv6_prefixes: ['2001:db8:200::/60'] },
+      { name: 'wan', zone: 'wan', proto: 'pppoe', device: 'pppoe-wan', up: true, ipaddr: '198.51.100.10', uptime: 7200 },
+      { name: 'wan_6', zone: 'wan', proto: 'dhcpv6', device: 'pppoe-wan', up: true, ipv6_prefixes: ['2001:db8:100::/60'] },
+      { name: 'lan', zone: 'lan', proto: 'static', device: 'br-lan', up: true, ipaddr: '192.168.1.1' },
+    ],
+  };
+  const snaps = pickAllWanSnapshots(wanIfaces, {});
+  assert.equal(snaps.length, 2, 'should return both WAN lines');
+  assert.equal(snaps[0].name, 'wan', 'primary wan must sort first');
+  assert.equal(snaps[0].ipv4, '198.51.100.10');
+  assert.equal(snaps[0].ipv6Prefix, '2001:db8:100::/60', 'wan must pair strictly with wan_6');
+  assert.equal(snaps[1].name, 'wan2');
+  assert.equal(snaps[1].ipv4, '203.0.113.20');
+  assert.equal(snaps[1].ipv6Prefix, '2001:db8:200::/60', 'wan2 must pair strictly with wan2_6');
+
+  const recordsCss = fs.readFileSync(path.join(WEB_ROOT, 'src/styles/components/records.css'), 'utf8');
+  assert.ok(
+    recordsCss.includes('table.data-table.has-row-cards tbody tr.fo-row-card')
+      && recordsCss.includes('display: table-row')
+      && recordsCss.includes('display: table-cell'),
+    'records.css must restore table-row/table-cell display on desktop for .fo-row-card inside data tables',
+  );
 });
