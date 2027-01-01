@@ -1378,17 +1378,27 @@ pub fn handle_pdu(ctx: &mut PondCtx, rx: &[u8], tx: &mut [u8]) -> Result<usize, 
                 ));
             }
             let seq = get_be16(&payload[0..2]) as usize;
-            let mut body = [0u8; 32];
+            // An extended record prefixes its attribute data
+            // length (excluding the class, instance and mask). The outer
+            // OMCI content length is written separately by format_omci_resp.
+            let extended = dev_id == 0x0b;
+            let mut body = [0u8; 34]; // 2 + 6 + up to 26 attribute octets
             if let Some(r) = ctx.upload_recs.get(seq).copied() {
                 if seq + 1 >= ctx.upload_recs.len() {
                     ctx.upload_recs.clear();
                     ctx.upload_recs.shrink_to_fit();
                 }
                 let vlen = r.val_len as usize;
-                put_be16(&mut body[0..2], r.class_id);
-                put_be16(&mut body[2..4], r.entity_id);
-                put_be16(&mut body[4..6], r.mask);
-                body[6..6 + vlen].copy_from_slice(&r.vals[..vlen]);
+                let record = if extended {
+                    put_be16(&mut body[..2], vlen as u16);
+                    &mut body[2..]
+                } else {
+                    &mut body[..32]
+                };
+                put_be16(&mut record[0..2], r.class_id);
+                put_be16(&mut record[2..4], r.entity_id);
+                put_be16(&mut record[4..6], r.mask);
+                record[6..6 + vlen].copy_from_slice(&r.vals[..vlen]);
                 ctx.last_tx = PondLastTx {
                     valid: true,
                     tci,
@@ -1397,7 +1407,7 @@ pub fn handle_pdu(ctx: &mut PondCtx, rx: &[u8], tx: &mut [u8]) -> Result<usize, 
                     action,
                     result: OMCI_RES_SUCCESS,
                 };
-                let blen = if dev_id == 0x0b { 6 + vlen } else { 32 };
+                let blen = if extended { 8 + vlen } else { 32 };
                 Ok(format_omci_resp(
                     tci,
                     action,
@@ -1412,7 +1422,7 @@ pub fn handle_pdu(ctx: &mut PondCtx, rx: &[u8], tx: &mut [u8]) -> Result<usize, 
                     ctx.upload_recs.clear();
                     ctx.upload_recs.shrink_to_fit();
                 }
-                let blen = if dev_id == 0x0b { 6 } else { 32 };
+                let blen = if extended { 0 } else { 32 };
                 Ok(format_omci_resp(
                     tci,
                     action,
@@ -1938,6 +1948,9 @@ pub fn handle_pdu(ctx: &mut PondCtx, rx: &[u8], tx: &mut [u8]) -> Result<usize, 
                 let _ = anig_read_and_encode_ddm(ctx, Some(me_idx), None);
             }
 
+            // In extended responses both additional
+            // masks precede the values, even when the result is success.
+            let value_start = if dev_id == 0x0b { 7 } else { 3 };
             let max_vals = if dev_id == 0x0b {
                 ZTE_PON_OMCI_MAX_PDU - 20
             } else {
@@ -1979,7 +1992,8 @@ pub fn handle_pdu(ctx: &mut PondCtx, rx: &[u8], tx: &mut [u8]) -> Result<usize, 
                     ctx.snap_entity_id = entity_id;
                     ctx.snap_mask = bit;
                     ctx.snap_bytes = snap;
-                    put_be32(&mut body[3 + vlen..3 + vlen + 4], snap_len as u32);
+                    let pos = value_start + vlen;
+                    put_be32(&mut body[pos..pos + 4], snap_len as u32);
                     vlen += 4;
                     ret_mask |= bit;
                 } else {
@@ -1988,7 +2002,8 @@ pub fn handle_pdu(ctx: &mut PondCtx, rx: &[u8], tx: &mut [u8]) -> Result<usize, 
                         unexec_mask |= bit;
                         continue;
                     }
-                    body[3 + vlen..3 + vlen + alen].copy_from_slice(&a.val[..alen]);
+                    let pos = value_start + vlen;
+                    body[pos..pos + alen].copy_from_slice(&a.val[..alen]);
                     vlen += alen;
                     ret_mask |= bit;
                 }
@@ -2011,8 +2026,8 @@ pub fn handle_pdu(ctx: &mut PondCtx, rx: &[u8], tx: &mut [u8]) -> Result<usize, 
             };
 
             if dev_id == 0x0b {
-                put_be16(&mut body[3 + vlen..5 + vlen], opt_mask);
-                put_be16(&mut body[5 + vlen..7 + vlen], unexec_mask);
+                put_be16(&mut body[3..5], opt_mask);
+                put_be16(&mut body[5..7], unexec_mask);
                 Ok(format_omci_resp(
                     tci,
                     action,
@@ -2354,6 +2369,116 @@ mod dedup_tests {
         tx
     }
 
+    #[test]
+    fn extended_get_includes_both_masks_before_values() {
+        let mut ctx = PondCtx::new_boxed();
+        ctx.log_to_stderr = false;
+        mib_reset(&mut ctx);
+        let idx = mib_find_idx(&ctx, 2, 0).unwrap();
+        set_u8(&mut ctx.mibs[idx], 1, 0x5b);
+        let r = send_extended(&mut ctx, 1, OMCI_ACT_GET, 2, 0, &[0x80, 0]);
+        assert_eq!(&r[8..], &[0, 8, 0, 0x80, 0, 0, 0, 0, 0, 0x5b]);
+    }
+
+    #[test]
+    fn extended_partial_get_places_unsupported_mask_before_value() {
+        let mut ctx = PondCtx::new_boxed();
+        ctx.log_to_stderr = false;
+        mib_reset(&mut ctx);
+        let idx = mib_find_idx(&ctx, 2, 0).unwrap();
+        set_u8(&mut ctx.mibs[idx], 1, 0x37);
+        let r = send_extended(&mut ctx, 2, OMCI_ACT_GET, 2, 0, &[0x80, 1]);
+        assert_eq!(
+            &r[8..],
+            &[0, 8, OMCI_RES_ATTR_FAILED, 0x80, 0, 0, 1, 0, 0, 0x37]
+        );
+    }
+
+    #[test]
+    fn baseline_get_keeps_values_and_tail_masks() {
+        let mut ctx = PondCtx::new_boxed();
+        ctx.log_to_stderr = false;
+        mib_reset(&mut ctx);
+        let idx = mib_find_idx(&ctx, 2, 0).unwrap();
+        set_u8(&mut ctx.mibs[idx], 1, 0x37);
+        let r = send_baseline(&mut ctx, 3, OMCI_ACT_GET, 2, 0, &[0x80, 1]);
+        assert_eq!(r.len(), 44);
+        assert_eq!(&r[8..12], &[OMCI_RES_ATTR_FAILED, 0x80, 0, 0x37]);
+        assert_eq!(&r[36..40], &[0, 1, 0, 0]);
+    }
+
+    #[test]
+    fn extended_upload_next_encodes_short_and_maximum_records() {
+        let mut ctx = PondCtx::new_boxed();
+        ctx.log_to_stderr = false;
+        ctx.upload_recs.push(OmciUploadRec {
+            class_id: 2,
+            entity_id: 0,
+            mask: 0x8000,
+            vals: [0x37; 26],
+            val_len: 1,
+        });
+        ctx.upload_recs.push(OmciUploadRec {
+            class_id: 0x0123,
+            entity_id: 0x4567,
+            mask: 0xc000,
+            vals: [0x5b; 26],
+            val_len: 26,
+        });
+        let short = send_extended(&mut ctx, 3, OMCI_ACT_MIB_UPLOAD_NEXT, 2, 0, &[0, 0]);
+        assert_eq!(&short[8..], &[0, 9, 0, 1, 0, 2, 0, 0, 0x80, 0, 0x37]);
+        let r = send_extended(&mut ctx, 4, OMCI_ACT_MIB_UPLOAD_NEXT, 2, 0, &[0, 1]);
+        assert_eq!(&r[8..18], &[0, 34, 0, 26, 1, 0x23, 0x45, 0x67, 0xc0, 0]);
+        assert_eq!(&r[18..], &[0x5b; 26]);
+        assert!(ctx.upload_recs.is_empty());
+        let end = send_extended(&mut ctx, 5, OMCI_ACT_MIB_UPLOAD_NEXT, 2, 0, &[0, 2]);
+        assert_eq!(&end[8..], &[0, 0]);
+    }
+
+    #[test]
+    fn extended_upload_next_out_of_range_has_empty_content() {
+        let mut ctx = PondCtx::new_boxed();
+        ctx.log_to_stderr = false;
+        mib_reset(&mut ctx);
+        send_extended(&mut ctx, 5, OMCI_ACT_MIB_UPLOAD, 2, 0, &[]);
+        assert!(!ctx.upload_recs.is_empty());
+        let end = send_extended(&mut ctx, 6, OMCI_ACT_MIB_UPLOAD_NEXT, 2, 0, &[0xff, 0xff]);
+        assert_eq!(&end[8..], &[0, 0]);
+    }
+
+    #[test]
+    fn baseline_upload_next_has_no_length_prefix() {
+        let mut ctx = PondCtx::new_boxed();
+        ctx.log_to_stderr = false;
+        ctx.upload_recs.push(OmciUploadRec {
+            class_id: 0x0123,
+            entity_id: 0x4567,
+            mask: 0xc000,
+            vals: [0x5b; 26],
+            val_len: 26,
+        });
+        let r = send_baseline(&mut ctx, 7, OMCI_ACT_MIB_UPLOAD_NEXT, 2, 0, &[0, 0]);
+        assert_eq!(r.len(), 44);
+        assert_eq!(&r[8..14], &[1, 0x23, 0x45, 0x67, 0xc0, 0]);
+        assert_eq!(&r[14..40], &[0x5b; 26]);
+        let end = send_baseline(&mut ctx, 8, OMCI_ACT_MIB_UPLOAD_NEXT, 2, 0, &[0, 1]);
+        assert_eq!(&end[8..40], &[0; 32]);
+    }
+
+    #[test]
+    fn extended_table_size_matches_baseline() {
+        let mut ctx = PondCtx::new_boxed();
+        ctx.log_to_stderr = false;
+        mib_reset(&mut ctx);
+        let mask = attr_bit(1).to_be_bytes();
+        let b = send_baseline(&mut ctx, 9, OMCI_ACT_GET, 287, 0, &mask);
+        assert_eq!(b[8], OMCI_RES_SUCCESS);
+        assert_ne!(&b[11..15], &[0; 4]);
+        let e = send_extended(&mut ctx, 10, OMCI_ACT_GET, 287, 0, &mask);
+        assert_eq!(&e[8..17], &[0, 11, 0, 0x80, 0, 0, 0, 0, 0]);
+        assert_eq!(&e[17..], &b[11..15]);
+    }
+
     fn count_events_containing(ctx: &PondCtx, needle: &str) -> usize {
         ctx.rt
             .events
@@ -2514,7 +2639,7 @@ mod dedup_tests {
         );
         assert_eq!(r_g426[10], OMCI_RES_SUCCESS);
         assert_eq!(u16::from_be_bytes([r_g426[8], r_g426[9]]) as usize, 7 + 32);
-        assert_eq!(&r_g426[13..45], &thresh_32);
+        assert_eq!(&r_g426[17..49], &thresh_32);
 
         // ME 292: Dot1X PM history data (G.988 §9.3.29)
         let r_c292 = send_baseline(&mut ctx, 0x0106, OMCI_ACT_CREATE, 292, 0x0101, &[0x00, 0x07]);
@@ -2541,6 +2666,8 @@ mod dedup_tests {
         );
         assert_eq!(r_g292_all[10], OMCI_RES_SUCCESS);
         assert_eq!(u16::from_be_bytes([r_g292_all[11], r_g292_all[12]]), 0xffff);
+        assert_eq!(&r_g292_all[13..17], &[0; 4]);
+        assert_eq!(&r_g292_all[17..20], &r_g292[11..14]);
         assert_eq!(
             u16::from_be_bytes([r_g292_all[8], r_g292_all[9]]) as usize,
             7 + 1 + 2 + 14 * 4
@@ -2726,7 +2853,7 @@ mod dedup_tests {
         assert_eq!(r_g373_ext[10], OMCI_RES_SUCCESS);
         assert_eq!(u16::from_be_bytes([r_g373_ext[8], r_g373_ext[9]]) as usize, 7 + 2);
         assert_eq!(u16::from_be_bytes([r_g373_ext[11], r_g373_ext[12]]), mask_attr14);
-        assert_eq!(&r_g373_ext[13..15], &[0u8; 2]);
+        assert_eq!(&r_g373_ext[17..19], &[0u8; 2]);
 
         // Extended GET all 16 attrs of ME 373: 14*2B + 2*4B = 36 bytes
         let r_g373_all = send_extended(
