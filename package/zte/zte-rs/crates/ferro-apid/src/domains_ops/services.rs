@@ -668,6 +668,14 @@ pub fn handle_services_dhcp_get(
             std::net::Ipv4Addr::from(ip).to_string(),
             std::net::Ipv4Addr::from(mask).to_string(),
         ),
+        // A bare host address with no `netmask` is valid OpenWrt config -- netifd
+        // applies the classful default at runtime. Keep the address and only fall
+        // back for the mask; discarding a valid address would hand the UI the
+        // built-in 192.168.10.1 pool for a LAN that is really somewhere else.
+        None if lan_raw_ip.trim().parse::<std::net::Ipv4Addr>().is_ok() => (
+            lan_raw_ip.trim().to_string(),
+            "255.255.255.0".to_string(),
+        ),
         None => ("192.168.10.1".to_string(), "255.255.255.0".to_string()),
     };
     let neighbors = crate::live_hw::fetch_ip_neighbors(sysroot);
@@ -5487,6 +5495,40 @@ config interface 'lan'
         let body2 = resp_body(&handle_services_dhcp_get(Some(&root), &state, &board));
         assert!(body2.contains(r#""lan_ip":"10.20.30.1""#), "{body2}");
         assert!(body2.contains(r#""lan_netmask":"255.255.0.0""#), "{body2}");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// A bare `ipaddr` with no `netmask` is valid OpenWrt config -- netifd applies the
+    /// classful default at runtime. `parse_ipv4_and_mask` rejects it, which used to make
+    /// the API fall back to the built-in `192.168.10.1` and show a wrong address pool.
+    #[test]
+    fn dhcp_get_keeps_bare_lan_ip_when_netmask_is_absent() {
+        let root = tmp_dir("dhcp_lan_no_mask");
+        let state = root.join("run/zwrt/tx");
+        fs::create_dir_all(root.join("etc/config")).unwrap();
+        fs::create_dir_all(&state).unwrap();
+        fs::write(
+            root.join("etc/config/dhcp"),
+            "config dnsmasq\n\toption domainneeded '1'\n\nconfig dhcp 'lan'\n\toption interface 'lan'\n\toption start '100'\n\toption limit '150'\n\toption leasetime '12h'\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("etc/config/network"),
+            "config interface 'lan'\n\toption device 'br-lan'\n\toption proto 'static'\n\toption ipaddr '10.20.30.1'\n",
+        )
+        .unwrap();
+        let board = crate::snapshot::BoardCapabilities::pt1570_r10_4ge();
+
+        let body = resp_body(&handle_services_dhcp_get(Some(&root), &state, &board));
+        assert!(
+            body.contains(r#""lan_ip":"10.20.30.1""#),
+            "a bare address must be kept instead of falling back to the default, got: {body}"
+        );
+        assert!(
+            !body.contains("192.168.10.1"),
+            "must not report the built-in default pool for a real LAN, got: {body}"
+        );
 
         let _ = fs::remove_dir_all(&root);
     }

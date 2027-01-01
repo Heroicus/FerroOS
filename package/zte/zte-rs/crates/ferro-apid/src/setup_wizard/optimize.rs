@@ -970,7 +970,11 @@ pub fn handle_setup_optimize(
 
         let mut ok = true;
         let mut err_msg = String::new();
+        // The `skipped` branch below already records the step; the shared success
+        // block must not then report the same step as `applied` on top of it.
+        let mut qos_skipped = false;
         if live && !sqm_stack_present {
+            qos_skipped = true;
             steps.push(OptimizeStep {
                 id: "qos",
                 title: "智能流控 QoS 与拥塞控制",
@@ -1030,7 +1034,9 @@ pub fn handle_setup_optimize(
             }
         }
 
-        if ok {
+        if qos_skipped {
+            // Recorded as `skipped` above -- nothing to project or apply.
+        } else if ok {
             projected.has_sqm_uci = true;
             projected.sqm_enabled = true;
             projected.down_mbps = (target_down_kbps / 1000).max(1);

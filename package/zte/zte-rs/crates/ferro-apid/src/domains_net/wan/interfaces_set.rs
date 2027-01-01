@@ -864,6 +864,38 @@ pub fn handle_wan_interfaces_set_with_sysroot(
             let weight_clear = json_key_is_explicit_clear(body, "weight");
             let weight_opt = extract_json_u64_flex(body, "weight");
             let vlan_id_opt = extract_json_u64_flex(body, "vlan_id");
+            // Fold the 802.1q tag into the device name so netifd actually creates the
+            // VLAN subinterface. The UI already composes <base>.<vid>, but vlan_id is
+            // also part of the public API, so a caller sending device=pon0, vlan_id=820
+            // must not silently lose the tag. Validate the *composed* name here, before
+            // any state is written: the base-name check above cannot see the tag, and an
+            // over-long or alias form would otherwise save fine and leave the WAN with
+            // no usable device (IFNAMSIZ-1 == 15; `@iface` denotes a logical interface).
+            let device_with_vlan: Option<String> = match (&device_opt, vlan_id_opt) {
+                (Some(dev), Some(vid))
+                    if vid > 0 && vid <= 4094 && !dev.is_empty() && !dev.contains('.') =>
+                {
+                    if dev.contains('@') {
+                        return HttpResponse::error_json(
+                            400,
+                            "VALIDATION_ERROR",
+                            "vlan_id cannot be combined with an @interface alias",
+                            request_id,
+                        );
+                    }
+                    let composed = format!("{dev}.{vid}");
+                    if composed.len() > 15 {
+                        return HttpResponse::error_json(
+                            400,
+                            "VALIDATION_ERROR",
+                            "device name with vlan_id exceeds 15 bytes",
+                            request_id,
+                        );
+                    }
+                    Some(composed)
+                }
+                _ => device_opt.clone(),
+            };
             let auto_opt = extract_json_bool(body, "auto");
             let disabled_opt = extract_json_bool(body, "disabled");
             let peerdns_opt = extract_json_bool(body, "peerdns");
@@ -1187,16 +1219,6 @@ pub fn handle_wan_interfaces_set_with_sysroot(
                                 sec.set_option(opt_name, t);
                             }
                         }
-                    };
-                    // Persist the 802.1q tag into the device name so netifd actually
-                    // creates the VLAN subinterface. The UI already composes <base>.<vid>,
-                    // but vlan_id is also part of the public API, so an API caller that
-                    // sends device=pon0, vlan_id=820 must not silently lose the tag.
-                    let device_with_vlan = match (&device_opt, vlan_id_opt) {
-                        (Some(dev), Some(vid)) if vid > 0 && vid <= 4094 && !dev.contains('.') => {
-                            Some(format!("{dev}.{vid}"))
-                        }
-                        _ => device_opt.clone(),
                     };
                     set_or_del("device", &device_with_vlan);
                     set_or_del("ipaddr", &ipaddr_opt);

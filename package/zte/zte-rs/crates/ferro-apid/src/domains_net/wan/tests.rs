@@ -1661,3 +1661,65 @@ fn wan_save_persists_vlan_id_into_device_name() {
     let pkg3 = ferro_common::uci::UciPackage::load(&sys, "network").unwrap();
     assert_eq!(pkg3.get("wan", "device"), Some("pon0"));
 }
+
+/// `device=""` still means "clear the binding" even when a `vlan_id` is supplied, and
+/// the composed `<device>.<vid>` name is validated before any state is written -- an
+/// over-long name or an `@alias` would save fine and leave the WAN without a device.
+#[test]
+fn wan_save_validates_composed_vlan_device_and_keeps_explicit_clear() {
+    let dir = temp_dir("wan_vlan_validation");
+    let sys = dir.join("sys");
+    let tx = dir.join("tx");
+    fs::create_dir_all(sys.join("etc/config")).unwrap();
+    fs::create_dir_all(&tx).unwrap();
+    fs::write(
+        sys.join("etc/config/network"),
+        "config device\n\toption name 'br-lan'\n\toption type 'bridge'\n\tlist ports 'lan1'\n\n"
+            .to_string()
+            + "config interface 'lan'\n\toption device 'br-lan'\n\toption proto 'static'\n"
+            + "\toption ipaddr '192.168.1.1'\n\toption netmask '255.255.255.0'\n"
+            + "config interface 'wan'\n\toption device 'pon0.820'\n\toption proto 'pppoe'\n",
+    )
+    .unwrap();
+    let board = BoardCapabilities::pt1570_r10_4ge();
+
+    // Empty device = clear. The tag must not resurrect a binding the caller cleared.
+    let r_clear = handle_wan_interfaces_set_with_sysroot(
+        &make_req(r#"{"action":"save","name":"wan","proto":"pppoe","device":"","vlan_id":820}"#),
+        Some(&sys),
+        &dir,
+        &board,
+        "vlan-clear",
+    );
+    assert_eq!(r_clear.status, 200, "{}", resp_body(&r_clear));
+    let pkg = ferro_common::uci::UciPackage::load(&sys, "network").unwrap();
+    assert_eq!(
+        pkg.get("wan", "device"),
+        None,
+        "empty device must clear the binding instead of writing `.820`"
+    );
+
+    // A 12-byte base name grows past IFNAMSIZ-1 (15) once the tag is appended.
+    let r_long = handle_wan_interfaces_set_with_sysroot(
+        &make_req(
+            r#"{"action":"save","name":"wan","proto":"pppoe","device":"abcdefghijkl","vlan_id":820}"#,
+        ),
+        Some(&sys),
+        &dir,
+        &board,
+        "vlan-long",
+    );
+    assert_eq!(r_long.status, 400, "{}", resp_body(&r_long));
+    assert!(resp_body(&r_long).contains("exceeds 15 bytes"), "{}", resp_body(&r_long));
+
+    // `@wan` denotes a logical interface, so `@wan.820` would not be a VLAN on `wan`.
+    let r_alias = handle_wan_interfaces_set_with_sysroot(
+        &make_req(r#"{"action":"save","name":"wan","proto":"pppoe","device":"@wan","vlan_id":820}"#),
+        Some(&sys),
+        &dir,
+        &board,
+        "vlan-alias",
+    );
+    assert_eq!(r_alias.status, 400, "{}", resp_body(&r_alias));
+    assert!(resp_body(&r_alias).contains("@interface alias"), "{}", resp_body(&r_alias));
+}

@@ -118,7 +118,7 @@ export async function renderDhcp(c, rel, vs) {
   const lanSrc = lOk ? lanV : null;
   const lanHost = lanSrc ? tr(lanSrc.ipaddr).split('/')[0] : '';
   const lan = lanSrc && isV4(lanHost)
-    ? { ...lanSrc, ipaddr: lanHost, netmask: tr(lanSrc.netmask || '') || (tr(lanSrc.ipaddr).includes('/') ? cidrToMask(tr(lanSrc.ipaddr)) : '') || '255.255.255.0' }
+    ? { ...lanSrc, ipaddr: lanHost, netmask: (tr(lanSrc.ipaddr).includes('/') ? cidrToMask(tr(lanSrc.ipaddr)) : '') || tr(lanSrc.netmask || '') || '255.255.255.0' }
     : null;
   const rt = rOk ? rtV : {};
   const ifs = iOk ? arr(ifV.interfaces).filter((i) => i?.name && i.name !== 'loopback') : [];

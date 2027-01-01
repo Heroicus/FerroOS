@@ -75,7 +75,10 @@ pub(super) fn collect_audit_current(sysroot: Option<&Path>) -> AuditCurrent {
         .or_else(|| pon_uci.first())
     {
         if let Some(m) = pon_sec.opt("mode").filter(|m| !m.trim().is_empty()) {
-            cur.pon_mode = m.trim().to_string();
+            // Taurus boards persist the native `rtl9617c-pon` token (`epon-d10g`), which
+            // the setup UI would otherwise label as generic `EPON`. The canonicaliser is
+            // idempotent for already-canonical tokens, so non-Taurus boards are unaffected.
+            cur.pon_mode = crate::live_hw::taurus::taurus_pon_mode_to_canonical(m);
         }
         if opt_bool_strict(pon_sec, "enabled") == Some(false) {
             cur.pon_disabled = true;
