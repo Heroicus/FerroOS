@@ -5,7 +5,7 @@ use std::path::Path;
 
 use crate::domains_net::{parse_uci_file, UciSection};
 use crate::http::{extract_json_bool, extract_json_string, extract_json_u64};
-use crate::snapshot::resolve_in_sysroot;
+use crate::snapshot::{resolve_in_sysroot, BoardCapabilities};
 
 use super::model::{
     apply_wifi7_status_into_current, canonical_uci_ref, detect_radios, extract_bool_flex,
@@ -55,7 +55,7 @@ pub(super) fn has_active_proxy_core(sysroot: Option<&Path>) -> bool {
     false
 }
 
-pub(super) fn collect_audit_current(sysroot: Option<&Path>) -> AuditCurrent {
+pub(super) fn collect_audit_current(sysroot: Option<&Path>, board: &BoardCapabilities) -> AuditCurrent {
     let mut cur = AuditCurrent::default();
 
     // 1. Parse all relevant UCI files under sysroot (or live `/etc/config`)
@@ -75,7 +75,15 @@ pub(super) fn collect_audit_current(sysroot: Option<&Path>) -> AuditCurrent {
         .or_else(|| pon_uci.first())
     {
         if let Some(m) = pon_sec.opt("mode").filter(|m| !m.trim().is_empty()) {
-            cur.pon_mode = m.trim().to_string();
+            // Taurus boards persist the native `rtl9617c-pon` token (`epon-d10g`), which
+            // the setup UI would otherwise label as generic `EPON`. Only convert there:
+            // on other boards `10g-epon` already means symmetric 10G-EPON, and the
+            // canonicaliser would relabel it as asymmetric.
+            cur.pon_mode = if board.is_realtek_taurus() {
+                crate::live_hw::taurus::taurus_pon_mode_to_canonical(m)
+            } else {
+                m.trim().to_string()
+            };
         }
         if opt_bool_strict(pon_sec, "enabled") == Some(false) {
             cur.pon_disabled = true;

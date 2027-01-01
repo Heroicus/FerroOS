@@ -226,7 +226,14 @@ pub fn collect_taurus_pon_detail(sysroot: Option<&Path>) -> Option<LivePonDetail
     )
     .unwrap_or_default();
 
+    let mpcp_txt =
+        read_trimmed(sysroot, "/sys/bus/platform/devices/4f5500000.pon/mpcp").unwrap_or_default();
+    let traffic_txt =
+        read_trimmed(sysroot, "/sys/bus/platform/devices/4f5500000.pon/traffic").unwrap_or_default();
+
     let state_kv = parse_kv_map(&state_txt);
+    let mpcp_kv = parse_kv_map(&mpcp_txt);
+    let traffic_kv = parse_kv_map(&traffic_txt);
     let optical_kv = parse_kv_map(&optical_txt);
     let bosa_kv = parse_kv_map(&bosa_txt);
     let xcvr_kv = parse_kv_map(&xcvr_txt);
@@ -247,12 +254,23 @@ pub fn collect_taurus_pon_detail(sysroot: Option<&Path>) -> Option<LivePonDetail
     };
 
     if is_epon {
-        let reg_hex = kv_get(&state_kv, "mpcp_registered").unwrap_or("0");
+        // The upstream driver exposes these in dedicated sysfs nodes, not in `state`:
+        //   mpcp    -> registered=00000001
+        //   traffic -> enabled=1 carrier=1
+        // `state` only carries `registered_llids`. Older unit-test fixtures put all of
+        // them under `state`, so accept either layout -- otherwise every Taurus EPON
+        // board is reported as O1 even while MPCP is registered and PPPoE is up.
+        let reg_hex = kv_get(&state_kv, "mpcp_registered")
+            .or_else(|| kv_get(&state_kv, "registered_llids"))
+            .or_else(|| kv_get(&mpcp_kv, "registered"))
+            .unwrap_or("0");
         let reg_val = u32::from_str_radix(reg_hex.trim_start_matches("0x"), 16)
             .or_else(|_| reg_hex.parse::<u32>())
             .unwrap_or(0);
-        let carrier = kv_get(&state_kv, "carrier") == Some("1");
-        let traffic = kv_get(&state_kv, "traffic_enabled") == Some("1");
+        let carrier = kv_get(&state_kv, "carrier") == Some("1")
+            || kv_get(&traffic_kv, "carrier") == Some("1");
+        let traffic = kv_get(&state_kv, "traffic_enabled") == Some("1")
+            || kv_get(&traffic_kv, "enabled") == Some("1");
         if reg_val != 0 || (carrier && traffic) {
             out.o_state = "EPON_LINK_UP".to_string();
             out.o_state_label = "EPON_LINK_UP (MPCP Registered)".to_string();
@@ -985,6 +1003,61 @@ mod tests {
         }
 
         root
+    }
+
+    /// Regression: the real RTL9617C driver reports MPCP registration in the dedicated
+    /// `mpcp` sysfs node (`registered=00000001`) and traffic state in `traffic`
+    /// (`enabled=1 carrier=1`); only `registered_llids` lives in `state`. The collector
+    /// used to read `mpcp_registered` / `carrier` / `traffic_enabled` from `state`, so
+    /// every Taurus EPON board was reported as O1 even while PPPoE was up.
+    #[test]
+    fn taurus_epon_uses_real_mpcp_and_traffic_sysfs_layout() {
+        let root = mk_taurus_sysroot("epon-layout", "youhua,pt1570-r10-4ge", false, false);
+        let pon = root.join("sys/bus/platform/devices/4f5500000.pon");
+        fs::create_dir_all(&pon).unwrap();
+
+        // Exactly what the live kernel exposes (captured from hardware).
+        fs::write(
+            pon.join("state"),
+            "family=epon control=0000030f serdes_reset_n=1 register_reset_n=1 \
+epon_status=00000022 signal_loss=0 pcs10g_sync=1 pcs1g_sync=0 registered_llids=00000001\n",
+        )
+        .unwrap();
+        fs::write(
+            pon.join("mpcp"),
+            "configured=1 enabled=1 llids=1 registered=00000001 waiting=00000000\n",
+        )
+        .unwrap();
+        fs::write(
+            pon.join("traffic"),
+            "enabled=1 oam_device=pon-oam0 carrier=1 last_llid=0\n",
+        )
+        .unwrap();
+        fs::write(pon.join("optical"), "rx_los=0 tx_disabled=0 tx_signal_detect=1\n").unwrap();
+        fs::write(pon.join("serdes"), "mode=epon-d10g\n").unwrap();
+        fs::write(pon.join("onu_mac"), "c4:70:0b:96:17:01\n").unwrap();
+
+        let d = collect_taurus_pon_detail(Some(&root)).expect("taurus detail");
+        assert_eq!(d.o_state, "EPON_LINK_UP", "o_state={}", d.o_state);
+        assert!(d.o_state_label.contains("MPCP Registered"), "{}", d.o_state_label);
+
+        // Legacy layout (everything under `state`) must still work.
+        fs::write(
+            pon.join("state"),
+            "mode=epon-d10g mpcp_registered=0x1 carrier=1 traffic_enabled=1\n",
+        )
+        .unwrap();
+        let d2 = collect_taurus_pon_detail(Some(&root)).expect("taurus detail 2");
+        assert_eq!(d2.o_state, "EPON_LINK_UP", "legacy o_state={}", d2.o_state);
+
+        // Genuinely unregistered -> still O1.
+        fs::write(pon.join("state"), "family=epon registered_llids=00000000\n").unwrap();
+        fs::write(pon.join("mpcp"), "configured=1 enabled=0 registered=00000000\n").unwrap();
+        fs::write(pon.join("traffic"), "enabled=0 carrier=0\n").unwrap();
+        let d3 = collect_taurus_pon_detail(Some(&root)).expect("taurus detail 3");
+        assert_eq!(d3.o_state, "O1", "unregistered o_state={}", d3.o_state);
+
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

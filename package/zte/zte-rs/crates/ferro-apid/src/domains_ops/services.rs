@@ -644,18 +644,48 @@ pub fn handle_services_dhcp_get(
     );
 
     let net_uci = parse_uci_file(&resolve_in_sysroot(sysroot, "/etc/config/network"));
-    let lan_ip = net_uci
+    // `network.lan.ipaddr` may be written as plain `192.168.1.1` or as CIDR
+    // `192.168.1.1/24` (OpenWrt accepts both). The UI matches the value with a
+    // strict IPv4 regex, so hand out the bare host address and expose the
+    // resolved netmask separately -- otherwise the DHCP page falls back to the
+    // built-in 192.168.10.1 default and shows a wrong address pool.
+    let lan_section = net_uci
         .iter()
-        .find(|s| s.stype == "interface" && s.name == "lan")
-        .and_then(|s| s.opt("ipaddr"))
-        .unwrap_or("192.168.10.1");
+        .find(|s| s.stype == "interface" && s.name == "lan");
+    // OpenWrt writes LAN addressing as `list ipaddr` (it can hold several
+    // addresses), so `opt()` never sees it -- fall back to the first list entry.
+    let lan_raw_ip: String = lan_section
+        .and_then(|s| s.opt("ipaddr").map(str::to_string))
+        .or_else(|| {
+            lan_section
+                .and_then(|s| s.lists.get("ipaddr"))
+                .and_then(|v| v.first().cloned())
+        })
+        .unwrap_or_default();
+    let lan_explicit_mask = lan_section.and_then(|s| s.opt("netmask"));
+    let (lan_ip, lan_netmask) = match parse_ipv4_and_mask(&lan_raw_ip, lan_explicit_mask) {
+        Some((ip, mask)) => (
+            std::net::Ipv4Addr::from(ip).to_string(),
+            std::net::Ipv4Addr::from(mask).to_string(),
+        ),
+        // A bare host address with no `netmask` is valid OpenWrt config -- netifd
+        // applies the classful default at runtime. Keep the address and only fall
+        // back for the mask; discarding a valid address would hand the UI the
+        // built-in 192.168.10.1 pool for a LAN that is really somewhere else.
+        None if lan_raw_ip.trim().parse::<std::net::Ipv4Addr>().is_ok() => (
+            lan_raw_ip.trim().to_string(),
+            "255.255.255.0".to_string(),
+        ),
+        None => ("192.168.10.1".to_string(), "255.255.255.0".to_string()),
+    };
     let neighbors = crate::live_hw::fetch_ip_neighbors(sysroot);
 
     let staged_pools = load_tsv_map(&tx_state_dir.join("dhcp_pools.tsv"));
     let mut w = JsonWriter::with_capacity(3072);
     w.begin_obj();
     write_board_header(&mut w, board);
-    w.kv_str("lan_ip", lan_ip);
+    w.kv_str("lan_ip", &lan_ip);
+    w.kv_str("lan_netmask", &lan_netmask);
     w.key_arr("pools");
     for p in &pools {
         let pname = p.name.as_str();
@@ -1359,8 +1389,31 @@ pub fn handle_services_lan(sysroot: Option<&Path>, board: &BoardCapabilities) ->
     write_board_header(&mut w, board);
     w.kv_str("device", lan.and_then(|s| s.opt("device")).unwrap_or("br-lan"));
     // Do NOT fabricate `192.168.10.1/24` when LAN UCI cannot be read so UI edit-lock activates.
-    w.kv_str("ipaddr", lan.and_then(|s| s.opt("ipaddr")).unwrap_or(""));
-    w.kv_str("netmask", lan.and_then(|s| s.opt("netmask")).unwrap_or(""));
+    // OpenWrt stores LAN addressing as `list ipaddr`, so read the first list entry too.
+    let lan_ip_raw: String = lan
+        .and_then(|s| s.opt("ipaddr").map(str::to_string))
+        .or_else(|| {
+            lan.and_then(|s| s.lists.get("ipaddr"))
+                .and_then(|v| v.first().cloned())
+        })
+        .unwrap_or_default();
+    let (lan_ip_host, lan_mask_resolved) =
+        match parse_ipv4_and_mask(&lan_ip_raw, lan.and_then(|s| s.opt("netmask"))) {
+            Some((ip, mask)) => (
+                std::net::Ipv4Addr::from(ip).to_string(),
+                std::net::Ipv4Addr::from(mask).to_string(),
+            ),
+            // A bare host address with no `netmask` is valid OpenWrt config -- netifd
+            // applies the classful default at runtime. Keep the address so the editor
+            // stays usable; only the mask is unknown. Absent or invalid input still
+            // yields empty fields, which is what makes the UI lock itself.
+            None if lan_ip_raw.trim().parse::<std::net::Ipv4Addr>().is_ok() => {
+                (lan_ip_raw.trim().to_string(), String::new())
+            }
+            None => (String::new(), String::new()),
+        };
+    w.kv_str("ipaddr", &lan_ip_host);
+    w.kv_str("netmask", &lan_mask_resolved);
     // Never overwrite an explicitly cleared/absent `ip6assign` with a fabricated default `"60"`.
     w.kv_str("ip6assign", lan.and_then(|s| s.opt("ip6assign")).unwrap_or(""));
     w.key_arr("routes6");
@@ -5402,5 +5455,118 @@ config interface 'lan'
             .contains("home.example.com"));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+    /// Regression: `network.lan.ipaddr` is frequently written as CIDR
+    /// (`192.168.1.1/24`), which OpenWrt accepts. The DHCP page feeds the value
+    /// through a strict IPv4 regex, so a CIDR payload made `lan_ip` fall back to
+    /// the built-in `192.168.10.1` and the UI displayed a bogus address pool.
+    #[test]
+    fn dhcp_get_strips_cidr_suffix_from_lan_ip_and_exposes_netmask() {
+        let root = tmp_dir("dhcp_lan_cidr");
+        let state = root.join("run/zwrt/tx");
+        fs::create_dir_all(root.join("etc/config")).unwrap();
+        fs::create_dir_all(&state).unwrap();
+        fs::write(
+            root.join("etc/config/dhcp"),
+            "config dnsmasq\n\toption domainneeded '1'\n\nconfig dhcp 'lan'\n\toption interface 'lan'\n\toption start '100'\n\toption limit '150'\n\toption leasetime '12h'\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("etc/config/network"),
+            // OpenWrt writes LAN addressing as `list ipaddr`, not `option ipaddr`.
+            "config interface 'lan'\n\toption device 'br-lan'\n\toption proto 'static'\n\tlist ipaddr '192.168.1.1/24'\n",
+        )
+        .unwrap();
+        let board = crate::snapshot::BoardCapabilities::pt1570_r10_4ge();
+
+        let body = resp_body(&handle_services_dhcp_get(Some(&root), &state, &board));
+        assert!(
+            body.contains(r#""lan_ip":"192.168.1.1""#),
+            "CIDR suffix must be stripped, got: {body}"
+        );
+        assert!(
+            body.contains(r#""lan_netmask":"255.255.255.0""#),
+            "netmask must be resolved from the CIDR prefix, got: {body}"
+        );
+        assert!(
+            !body.contains("192.168.10.1"),
+            "must not fall back to the built-in default, got: {body}"
+        );
+
+        // Plain `ipaddr` + explicit `netmask` must keep working.
+        fs::write(
+            root.join("etc/config/network"),
+            "config interface 'lan'\n\toption device 'br-lan'\n\toption proto 'static'\n\toption ipaddr '10.20.30.1'\n\toption netmask '255.255.0.0'\n",
+        )
+        .unwrap();
+        let body2 = resp_body(&handle_services_dhcp_get(Some(&root), &state, &board));
+        assert!(body2.contains(r#""lan_ip":"10.20.30.1""#), "{body2}");
+        assert!(body2.contains(r#""lan_netmask":"255.255.0.0""#), "{body2}");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// A bare `ipaddr` with no `netmask` is valid OpenWrt config -- netifd applies the
+    /// classful default at runtime. `parse_ipv4_and_mask` rejects it, which used to make
+    /// the API fall back to the built-in `192.168.10.1` and show a wrong address pool.
+    #[test]
+    fn dhcp_get_keeps_bare_lan_ip_when_netmask_is_absent() {
+        let root = tmp_dir("dhcp_lan_no_mask");
+        let state = root.join("run/zwrt/tx");
+        fs::create_dir_all(root.join("etc/config")).unwrap();
+        fs::create_dir_all(&state).unwrap();
+        fs::write(
+            root.join("etc/config/dhcp"),
+            "config dnsmasq\n\toption domainneeded '1'\n\nconfig dhcp 'lan'\n\toption interface 'lan'\n\toption start '100'\n\toption limit '150'\n\toption leasetime '12h'\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("etc/config/network"),
+            "config interface 'lan'\n\toption device 'br-lan'\n\toption proto 'static'\n\toption ipaddr '10.20.30.1'\n",
+        )
+        .unwrap();
+        let board = crate::snapshot::BoardCapabilities::pt1570_r10_4ge();
+
+        let body = resp_body(&handle_services_dhcp_get(Some(&root), &state, &board));
+        assert!(
+            body.contains(r#""lan_ip":"10.20.30.1""#),
+            "a bare address must be kept instead of falling back to the default, got: {body}"
+        );
+        assert!(
+            !body.contains("192.168.10.1"),
+            "must not report the built-in default pool for a real LAN, got: {body}"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// `/api/services/lan` must keep a bare host address too: empty `ipaddr` makes the
+    /// frontend render the LAN card as "读取失败" and lock the only editor that can fix it.
+    #[test]
+    fn lan_get_keeps_bare_ipaddr_when_netmask_is_absent() {
+        let root = tmp_dir("lan_no_mask");
+        fs::create_dir_all(root.join("etc/config")).unwrap();
+        fs::write(
+            root.join("etc/config/network"),
+            "config interface 'lan'\n\toption device 'br-lan'\n\toption proto 'static'\n\toption ipaddr '10.20.30.1'\n",
+        )
+        .unwrap();
+        let board = crate::snapshot::BoardCapabilities::pt1570_r10_4ge();
+
+        let body = resp_body(&handle_services_lan(Some(&root), &board));
+        assert!(
+            body.contains(r#""ipaddr":"10.20.30.1""#),
+            "a bare address must be kept so the editor stays usable, got: {body}"
+        );
+        assert!(
+            body.contains(r#""netmask":"""#),
+            "an unknown mask stays empty instead of being fabricated, got: {body}"
+        );
+        assert!(
+            !body.contains("读取失败") && !body.contains("192.168.10.1"),
+            "must not fall back to the built-in default, got: {body}"
+        );
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

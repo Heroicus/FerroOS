@@ -896,6 +896,10 @@ pub fn validate_pon_uci(files: &[TxFileChange]) -> Result<(), TxError> {
             "xgspon",
             "10gepon_asym",
             "10gepon_sym",
+            // Native rtl9617c-pon tokens: /etc/init.d/pon writes this value straight
+            // into the kernel sysfs serdes attribute, which only accepts these.
+            "epon-d10g",
+            "epon-bi10g",
         ];
         if !VALID_MODES.contains(&mode) {
             return Err(TxError::validation(format!("不支持的 PON 模式 '{mode}'")));

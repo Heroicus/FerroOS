@@ -101,11 +101,29 @@ export async function openClientBinding(c, device, { draft, onDone, active }) {
   staticBindings(c, data, onDone).forDevice(device, draft);
 }
 
+// `192.168.1.1/24` -> `255.255.255.0`. Kept here so callers do not need to
+// reach into the shared helpers for a plain dotted-quad conversion.
+const cidrToMask = (cidr) => {
+  const bits = Number(tr(cidr).split('/')[1]);
+  if (!Number.isInteger(bits) || bits < 0 || bits > 32) return '';
+  const m = bits === 0 ? 0 : (~0 << (32 - bits)) >>> 0;
+  return [24, 16, 8, 0].map((s) => (m >>> s) & 255).join('.');
+};
+
 export async function renderDhcp(c, rel, vs) {
   if (!['leases', 'lan', 'routes'].includes(vs.dhcpTab)) vs.dhcpTab = 'leases';
   const [[dOk, dV], [lOk, lanV], [rOk, rtV], [iOk, ifV]] = await getAll(c, API.dhcp, API.lan, API.rt, API.ifs);
   const d = dOk ? dV : {}, pools = arr(d.pools), leases = arr(d.leases), statics = arr(d.static_leases), neighs = arr(d.neighbors);
-  const lan = lOk && isV4(lanV.ipaddr) ? lanV : null, rt = rOk ? rtV : {};
+  // `network.lan.ipaddr` may be CIDR (`192.168.1.1/24`) which the strict IPv4
+  // regex rejects -- that silently turned the whole LAN card into "读取失败"
+  // and hid the only UI that can change the LAN subnet. Normalise to a bare
+  // host address and carry the resolved netmask alongside.
+  const lanSrc = lOk ? lanV : null;
+  const lanHost = lanSrc ? tr(lanSrc.ipaddr).split('/')[0] : '';
+  const lan = lanSrc && isV4(lanHost)
+    ? { ...lanSrc, ipaddr: lanHost, netmask: (tr(lanSrc.ipaddr).includes('/') ? cidrToMask(tr(lanSrc.ipaddr)) : '') || tr(lanSrc.netmask || '') || '255.255.255.0' }
+    : null;
+  const rt = rOk ? rtV : {};
   const ifs = iOk ? arr(ifV.interfaces).filter((i) => i?.name && i.name !== 'loopback') : [];
   const lanIp = isV4(lan?.ipaddr) ? lan.ipaddr : isV4(d.lan_ip) ? d.lan_ip : '192.168.10.1', pf = pfx(lanIp);
   const raw6 = lan && Object.prototype.hasOwnProperty.call(lan, 'ip6assign') ? tr(lan.ip6assign) : tr(ifs.find((i) => i.name === 'lan')?.ip6assign);

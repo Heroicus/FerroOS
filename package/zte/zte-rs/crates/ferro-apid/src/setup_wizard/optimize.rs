@@ -452,7 +452,7 @@ pub fn handle_setup_optimize(
     let dns_override = extract_bool_flex(body, "dns_override").unwrap_or(false);
 
     // 2. Capture pre-optimization audit state
-    let before_cur = collect_audit_current(sysroot);
+    let before_cur = collect_audit_current(sysroot, board);
     let before_report = evaluate_audit_for_board(&before_cur, board);
 
     if wan_action == WanAction::Pppoe
@@ -959,9 +959,29 @@ pub fn handle_setup_optimize(
             };
         let target_cc = "bbr";
 
+        // The SQM stack is an optional package (`sqm-npu` + `/usr/sbin/sqm-npu-ctl`).
+        // Boards without it (e.g. Realtek Taurus PT1570-R10) have no `/etc/config/sqm-npu`
+        // at all, so `uci set sqm-npu.wan=wan` fails with "Entry not found" and the whole
+        // step is reported as failed even though there is nothing to configure.
+        let sqm_stack_present = live
+            && (Path::new("/etc/init.d/sqm-npu").exists()
+                || Path::new("/usr/sbin/sqm-npu-ctl").exists()
+                || Path::new("/etc/config/sqm-npu").exists());
+
         let mut ok = true;
         let mut err_msg = String::new();
-        if live {
+        // The `skipped` branch below already records the step; the shared success
+        // block must not then report the same step as `applied` on top of it.
+        let mut qos_skipped = false;
+        if live && !sqm_stack_present {
+            qos_skipped = true;
+            steps.push(OptimizeStep {
+                id: "qos",
+                title: "智能流控 QoS 与拥塞控制",
+                status: "skipped",
+                detail: "本机未安装 sqm-npu 流控组件（无 /etc/init.d/sqm-npu 与 sqm-npu-ctl），已跳过 SQM 配置".to_string(),
+            });
+        } else if live {
             let res = (|| -> Result<(), String> {
                 uci_set_live("sqm-npu.wan", "wan", false)?;
                 uci_set_live("sqm-npu.wan.enabled", "1", false)?;
@@ -1014,7 +1034,9 @@ pub fn handle_setup_optimize(
             }
         }
 
-        if ok {
+        if qos_skipped {
+            // Recorded as `skipped` above -- nothing to project or apply.
+        } else if ok {
             projected.has_sqm_uci = true;
             projected.sqm_enabled = true;
             projected.down_mbps = (target_down_kbps / 1000).max(1);
@@ -1506,7 +1528,7 @@ pub fn handle_setup_optimize(
     }
 
     let after_report = if live {
-        let refreshed = collect_audit_current(None);
+        let refreshed = collect_audit_current(None, board);
         evaluate_audit_for_board(&refreshed, board)
     } else {
         evaluate_audit_for_board(&projected, board)
