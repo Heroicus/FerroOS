@@ -452,7 +452,7 @@ pub fn handle_setup_optimize(
     let dns_override = extract_bool_flex(body, "dns_override").unwrap_or(false);
 
     // 2. Capture pre-optimization audit state
-    let before_cur = collect_audit_current(sysroot);
+    let before_cur = collect_audit_current(sysroot, board);
     let before_report = evaluate_audit_for_board(&before_cur, board);
 
     if wan_action == WanAction::Pppoe
@@ -1528,7 +1528,7 @@ pub fn handle_setup_optimize(
     }
 
     let after_report = if live {
-        let refreshed = collect_audit_current(None);
+        let refreshed = collect_audit_current(None, board);
         evaluate_audit_for_board(&refreshed, board)
     } else {
         evaluate_audit_for_board(&projected, board)

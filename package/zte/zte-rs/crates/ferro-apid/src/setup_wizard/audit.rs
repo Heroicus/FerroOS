@@ -856,7 +856,7 @@ pub(super) fn write_audit_mlo_fields(w: &mut JsonWriter, cur: &AuditCurrent) {
 /// and live ZX279133 hardware telemetry (`pon home`, `npu-status`, `wifi7`, `sqm`, `ponctl`)
 /// to diagnose throughput bottlenecks and compute an honest 0..100 score.
 pub fn handle_setup_audit(sysroot: Option<&Path>, board: &BoardCapabilities) -> HttpResponse {
-    let cur = collect_audit_current(sysroot);
+    let cur = collect_audit_current(sysroot, board);
     let report = evaluate_audit_for_board(&cur, board);
     let setup_completed = is_setup_completed(sysroot);
 

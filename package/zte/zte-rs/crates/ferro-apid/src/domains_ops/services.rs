@@ -1403,6 +1403,13 @@ pub fn handle_services_lan(sysroot: Option<&Path>, board: &BoardCapabilities) ->
                 std::net::Ipv4Addr::from(ip).to_string(),
                 std::net::Ipv4Addr::from(mask).to_string(),
             ),
+            // A bare host address with no `netmask` is valid OpenWrt config -- netifd
+            // applies the classful default at runtime. Keep the address so the editor
+            // stays usable; only the mask is unknown. Absent or invalid input still
+            // yields empty fields, which is what makes the UI lock itself.
+            None if lan_ip_raw.trim().parse::<std::net::Ipv4Addr>().is_ok() => {
+                (lan_ip_raw.trim().to_string(), String::new())
+            }
             None => (String::new(), String::new()),
         };
     w.kv_str("ipaddr", &lan_ip_host);
@@ -5528,6 +5535,36 @@ config interface 'lan'
         assert!(
             !body.contains("192.168.10.1"),
             "must not report the built-in default pool for a real LAN, got: {body}"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// `/api/services/lan` must keep a bare host address too: empty `ipaddr` makes the
+    /// frontend render the LAN card as "读取失败" and lock the only editor that can fix it.
+    #[test]
+    fn lan_get_keeps_bare_ipaddr_when_netmask_is_absent() {
+        let root = tmp_dir("lan_no_mask");
+        fs::create_dir_all(root.join("etc/config")).unwrap();
+        fs::write(
+            root.join("etc/config/network"),
+            "config interface 'lan'\n\toption device 'br-lan'\n\toption proto 'static'\n\toption ipaddr '10.20.30.1'\n",
+        )
+        .unwrap();
+        let board = crate::snapshot::BoardCapabilities::pt1570_r10_4ge();
+
+        let body = resp_body(&handle_services_lan(Some(&root), &board));
+        assert!(
+            body.contains(r#""ipaddr":"10.20.30.1""#),
+            "a bare address must be kept so the editor stays usable, got: {body}"
+        );
+        assert!(
+            body.contains(r#""netmask":"""#),
+            "an unknown mask stays empty instead of being fabricated, got: {body}"
+        );
+        assert!(
+            !body.contains("读取失败") && !body.contains("192.168.10.1"),
+            "must not fall back to the built-in default, got: {body}"
         );
 
         let _ = fs::remove_dir_all(&root);
