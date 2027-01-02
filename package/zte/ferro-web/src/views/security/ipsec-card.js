@@ -21,7 +21,7 @@ export function openIpsecGwModal(ctx, gw, reload) {
   const rid = mIn(gw.remote_id || '', '如 gateway.remote', rp);
   const lv4 = mIn(gw.local_v4 || gw.tunnel_v4 || '', '如 10.250.0.2/30', rp);
   const lv6 = mIn(gw.local_v6 || gw.tunnel_v6 || '', '选填', rp);
-  const cnDns = mIn(gw.cn_dns || '', '223.5.5.5', rp);
+  const cnDns = mIn(Array.isArray(gw.cn_dns) ? gw.cn_dns.join(', ') : (gw.cn_dns || ''), '223.5.5.5', rp);
   const osDns = mIn(gw.overseas_dns || '', '8.8.8.8', rp);
   const modeS = mkSelect([{ value: 'split', label: '国内直连 / 海外分流' }, { value: 'global', label: '全局隧道转发' }], gw.route_mode === 'global' ? 'global' : 'split', { disabled: rp });
   const encapSw = mkSwitch(
@@ -56,7 +56,11 @@ export function openIpsecGwModal(ctx, gw, reload) {
     if (l4 && !validIpv4Cidr(l4)) return warn(ctx, '隧道 IPv4 须为有效 CIDR', lv4);
     if (l6 && !validCidrItem(l6)) return warn(ctx, '隧道 IPv6 须为有效 CIDR', lv6);
     if ([a4, a6, li, ri, pv].some((v) => /["\\\r\n]/.test(v))) return warn(ctx, '地址、ID 与 PSK 不可含引号/反斜杠/换行');
-    if (cnDns.value.trim() && !validIpv4(cnDns.value.trim())) return warn(ctx, '国内 DNS 须为有效 IPv4', cnDns);
+    const cnRaw = cnDns.value.trim();
+    const cnList = cnRaw ? cnRaw.split(/[\s,]+/).filter(Boolean) : [];
+    if (cnRaw && (!cnList.length || cnList.some((ip) => !validIpv4(ip) && !validIpv6(ip)))) {
+      return warn(ctx, '国内直连 DNS 须为有效的 IPv4/IPv6 地址列表（空格或逗号分隔）', cnDns);
+    }
     const osRaw = osDns.value.trim();
     const osList = osRaw ? osRaw.split(/[\s,]+/).filter(Boolean) : [];
     if (osRaw && (!osList.length || osList.some((ip) => !validIpv4(ip) && !validIpv6(ip)))) {
@@ -75,7 +79,7 @@ export function openIpsecGwModal(ctx, gw, reload) {
       encap: encapSw.chk.checked,
       force_overseas_ipv4: forceV4Sw.chk.checked,
       block_dot: blockDotSw.chk.checked,
-      cn_dns: cnDns.value.trim(),
+      cn_dns: cnRaw,
       overseas_dns: osRaw,
     };
     if (psk.clearChk.checked) p.clear_psk = true; else if (pv) p.psk = pv;
@@ -90,7 +94,7 @@ export function openIpsecGwModal(ctx, gw, reload) {
     forceV4Sw.row,
     blockDotSw.row,
     psk.wrap,
-    fgrid(mkField('国内直连 DNS', cnDns, null, '默认 223.5.5.5'), mkField('隧道解析 DNS', osDns, null, '支持多个 IP，空格或逗号分隔，默认 8.8.8.8'))
+    fgrid(mkField('国内直连 DNS', cnDns, null, '支持多个 IP，空格或逗号分隔，默认 223.5.5.5'), mkField('隧道解析 DNS', osDns, null, '支持多个 IP，空格或逗号分隔，默认 8.8.8.8'))
   ), mkFoot(ctx, saveB));
 }
 

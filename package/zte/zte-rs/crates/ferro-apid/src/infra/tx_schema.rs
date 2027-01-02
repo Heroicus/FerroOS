@@ -1129,9 +1129,17 @@ pub fn validate_ipsec_uci(
             }
         }
         if let Some(val) = sec.get("cn_dns").filter(|s| !s.trim().is_empty()) {
-            if val.trim().parse::<IpAddr>().is_err() {
+            let ips: Vec<&str> = val
+                .trim()
+                .split(|c: char| matches!(c, ' ' | '\t' | ','))
+                .filter(|s| !s.is_empty())
+                .collect();
+            if ips.is_empty()
+                || ips.len() > 8
+                || ips.iter().any(|ip| ip.parse::<IpAddr>().is_err())
+            {
                 return Err(TxError::validation(format!(
-                    "ipsec_gw cn_dns DNS 地址无效: '{val}'"
+                    "ipsec_gw cn_dns 须为 1..=8 个有效 IP（空格/逗号分隔）: '{val}'"
                 )));
             }
         }

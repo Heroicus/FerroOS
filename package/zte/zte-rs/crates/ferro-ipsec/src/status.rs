@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-only
+﻿// SPDX-License-Identifier: GPL-2.0-only
 //! Bounded-timeout (`3s`) status telemetry using `nft -t` (terse, zero 11k CIDR dump),
 //! direct debugfs read for ZX279133 BTTL SEC stats, and quote-stripping public IP redaction.
 
@@ -962,7 +962,7 @@ pub fn status_json_with(root: &Path, runner: &dyn CmdRunner) -> Result<JsonValue
         ),
         ("mtu".to_string(), JsonValue::Uint(cfg.mtu as u64)),
         ("mss".to_string(), JsonValue::Uint(cfg.mss as u64)),
-        ("cn_dns".to_string(), JsonValue::Str(cfg.cn_dns)),
+        ("cn_dns".to_string(), JsonValue::Str(cfg.cn_dns.join(" "))),
         ("dns_mode".to_string(), JsonValue::Str(cfg.dns_mode)),
         (
             "overseas_dns".to_string(),
