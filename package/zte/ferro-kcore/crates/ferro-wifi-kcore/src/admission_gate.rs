@@ -12,17 +12,18 @@ use super::core_types::{
     FWK_ADMIT_MLO_DISABLED, FWK_ADMIT_MLO_DISTINCT_BSS_FAIL, FWK_ADMIT_MLO_IDENTITY_MISMATCH,
     FWK_ADMIT_MLO_LINK_GEN_MISMATCH, FWK_ADMIT_MLO_SEC_LINK_INVALID, FWK_ADMIT_NONZERO_KEY_IDX,
     FWK_ADMIT_NOT_TARGET, FWK_ADMIT_NO_ENCAP_OFFLOAD, FWK_ADMIT_NO_PTK, FWK_ADMIT_SW_CRYPTO,
-    FWK_ADMIT_T2LM_DORMANT, FWK_ADMIT_TOPOLOGY_INVALID, FWK_CFG_ALLOW_2G_SETUP,
-    FWK_CFG_MLD_DIRECT, FWK_CFG_MLO_ENABLED, FWK_EAGAIN, FWK_EOPNOTSUPP, FWK_LINK_F_4ADDR,
-    FWK_LINK_F_BEACON_OK, FWK_LINK_F_BSSID_VALID, FWK_LINK_F_CHAN_MATCH, FWK_LINK_F_CSA_ACTIVE,
-    FWK_LINK_F_DISABLED, FWK_LINK_F_EHT_CAP, FWK_LINK_F_HE_CAP, FWK_LINK_F_HW_KEY_NONZERO,
-    FWK_LINK_F_MLD_SECURE, FWK_LINK_F_OFFCHANNEL, FWK_LINK_F_PEER_ADDR_VALID,
-    FWK_LINK_F_PTK_READY, FWK_LINK_F_STA, FWK_LINK_F_SW_CRYPTO, FWK_LINK_F_VALID,
-    FWK_MAX_MLD_LINKS, FWK_STA_F_4ADDR, FWK_STA_F_AUTHORIZED, FWK_STA_F_DEFLINK_MATCH,
-    FWK_STA_F_DISTINCT_LINK_ADDRS, FWK_STA_F_ENCAP_OFFLOAD, FWK_STA_F_HW_READY,
-    FWK_STA_F_IS_MT7990, FWK_STA_F_MLO, FWK_STA_F_MLO_PENDING, FWK_STA_F_NON_MLO_ADDR_MATCH,
-    FWK_STA_F_SETUP_BSSID_MATCH, FWK_STA_F_SW_CRYPTO, FWK_STA_F_TARGET_ELIGIBLE,
-    FWK_STA_F_VIF_IS_AP, FWK_STA_F_VIF_IS_MLD, FWK_STA_F_WME, FWK_WTBL_MAX,
+    FWK_ADMIT_T2LM_DORMANT, FWK_ADMIT_TOPOLOGY_INVALID, FWK_BAND_2G, FWK_BAND_5G,
+    FWK_CFG_ALLOW_2G_SETUP, FWK_CFG_MLD_DIRECT, FWK_CFG_MLO_ENABLED, FWK_EAGAIN, FWK_EOPNOTSUPP,
+    FWK_LINK_F_4ADDR, FWK_LINK_F_BEACON_OK, FWK_LINK_F_BSSID_VALID, FWK_LINK_F_CHAN_MATCH,
+    FWK_LINK_F_CSA_ACTIVE, FWK_LINK_F_DISABLED, FWK_LINK_F_EHT_CAP, FWK_LINK_F_HE_CAP,
+    FWK_LINK_F_HW_KEY_NONZERO, FWK_LINK_F_MLD_SECURE, FWK_LINK_F_OFFCHANNEL,
+    FWK_LINK_F_PEER_ADDR_VALID, FWK_LINK_F_PTK_READY, FWK_LINK_F_STA, FWK_LINK_F_SW_CRYPTO,
+    FWK_LINK_F_VALID, FWK_MAX_MLD_LINKS, FWK_STA_F_4ADDR, FWK_STA_F_AUTHORIZED,
+    FWK_STA_F_DEFLINK_MATCH, FWK_STA_F_DISTINCT_LINK_ADDRS, FWK_STA_F_ENCAP_OFFLOAD,
+    FWK_STA_F_HW_READY, FWK_STA_F_IS_MT7990, FWK_STA_F_MLO, FWK_STA_F_MLO_PENDING,
+    FWK_STA_F_NON_MLO_ADDR_MATCH, FWK_STA_F_SEC_BSSID_MATCH, FWK_STA_F_SETUP_BSSID_MATCH,
+    FWK_STA_F_SW_CRYPTO, FWK_STA_F_TARGET_ELIGIBLE, FWK_STA_F_VIF_IS_AP, FWK_STA_F_VIF_IS_MLD,
+    FWK_STA_F_WME, FWK_WTBL_MAX,
 };
 use super::mlo_fsm::t2lm_effective_disabled_mask;
 
@@ -116,6 +117,10 @@ pub fn evaluate_admission(cfg: &FwkConfig, sta: &FwkStaSnap) -> FwkAdmissionResu
         && sta.sta_link_gen == sta.vif_link_gen;
 
     // 6. MLO-specific member, security, fw_mld_idx & link_gen invariants.
+    //    When `def` is 2.4 GHz and a verified 5 GHz `sec` partner is ready, prefer
+    //    5 GHz hardware WOE1 direct binding while keeping control-plane `PEER_MLD_INFO`
+    //    on `deflink`.
+    let mut use_sec_5g = false;
     if is_mlo {
         if !vif_is_mld {
             return FwkAdmissionResult::reject(FWK_EOPNOTSUPP, FWK_ADMIT_TOPOLOGY_INVALID);
@@ -125,6 +130,18 @@ pub fn evaluate_admission(cfg: &FwkConfig, sta: &FwkStaSnap) -> FwkAdmissionResu
         }
 
         let def_bit = link_bit(id);
+        let other = sta.seclink_id;
+        let is_single = (other >= FWK_MAX_MLD_LINKS || other == id)
+            && sta.has_sec == 0
+            && sta.sta_valid_links == def_bit;
+        let peer_links_ok = if is_single {
+            // Single-link MLO: either associated single-link (`peer_mld_links == def_bit`)
+            // or dynamic partner-link removal keeping `deflink` setup anchor intact.
+            (sta.peer_mld_links & def_bit) == def_bit
+                && (sta.peer_mld_links != def_bit || sta.fw_sec_link_id == id)
+        } else {
+            sta.peer_mld_links == sta.sta_valid_links
+        };
         let active_subset = (sta.sta_valid_links & sta.vif_active_links) == sta.sta_valid_links
             && (sta.sta_valid_links & sta.vif_valid_links) == sta.sta_valid_links;
         let setup_identity_ok = sta.has_flag(FWK_STA_F_AUTHORIZED)
@@ -135,7 +152,7 @@ pub fn evaluate_admission(cfg: &FwkConfig, sta: &FwkStaSnap) -> FwkAdmissionResu
             && sta.woe_setup_wcid == sta.def.wcid
             && sta.fw_mld_idx == sta.woe_setup_wcid
             && sta.fw_mld_link_id == id
-            && sta.peer_mld_links == sta.sta_valid_links
+            && peer_links_ok
             && sta.def.has_flag(FWK_LINK_F_MLD_SECURE)
             && sta.def.has_flag(FWK_LINK_F_EHT_CAP)
             && sta.def.has_flag(FWK_LINK_F_HE_CAP)
@@ -150,19 +167,7 @@ pub fn evaluate_admission(cfg: &FwkConfig, sta: &FwkStaSnap) -> FwkAdmissionResu
             return FwkAdmissionResult::reject(rc, FWK_ADMIT_MLO_IDENTITY_MISMATCH);
         }
 
-        let other = sta.seclink_id;
-        let is_single =
-            (other >= FWK_MAX_MLD_LINKS || other == id) && sta.sta_valid_links == def_bit;
-        if is_single {
-            if sta.fw_sec_link_id != id {
-                let rc = if mlo_may_retry {
-                    FWK_EAGAIN
-                } else {
-                    FWK_EOPNOTSUPP
-                };
-                return FwkAdmissionResult::reject(rc, FWK_ADMIT_MLO_IDENTITY_MISMATCH);
-            }
-        } else {
+        if !is_single {
             // Dual-link MLO invariants.
             if other >= FWK_MAX_MLD_LINKS
                 || other == id
@@ -180,7 +185,8 @@ pub fn evaluate_admission(cfg: &FwkConfig, sta: &FwkStaSnap) -> FwkAdmissionResu
 
             let other_band = band ^ 1;
             let sec = &sta.sec;
-            let sec_ok = sec.wcid != sta.woe_setup_wcid
+            // Hard topology/identity/security checks on `sec` (must always hold).
+            let sec_base_ok = sec.wcid != sta.woe_setup_wcid
                 && sec.wcid < FWK_WTBL_MAX
                 && sec.woe_vport == 0
                 && sec.band_idx == other_band
@@ -188,18 +194,12 @@ pub fn evaluate_admission(cfg: &FwkConfig, sta: &FwkStaSnap) -> FwkAdmissionResu
                 && sec.has_flag(FWK_LINK_F_VALID)
                 && sec.has_flag(FWK_LINK_F_STA)
                 && !sec.has_flag(FWK_LINK_F_DISABLED)
-                && !sec.has_flag(FWK_LINK_F_OFFCHANNEL)
-                && sec.has_flag(FWK_LINK_F_MLD_SECURE)
-                && sec.has_flag(FWK_LINK_F_PTK_READY)
                 && !sec.has_flag(FWK_LINK_F_HW_KEY_NONZERO)
                 && sec.has_flag(FWK_LINK_F_EHT_CAP)
                 && sec.has_flag(FWK_LINK_F_PEER_ADDR_VALID)
-                && sec.has_flag(FWK_LINK_F_BSSID_VALID)
-                && sec.has_flag(FWK_LINK_F_BEACON_OK)
-                && !sec.has_flag(FWK_LINK_F_CSA_ACTIVE)
-                && sec.has_flag(FWK_LINK_F_CHAN_MATCH);
+                && sec.has_flag(FWK_LINK_F_BSSID_VALID);
 
-            if !sec_ok {
+            if !sec_base_ok {
                 let rc = if mlo_may_retry {
                     FWK_EAGAIN
                 } else {
@@ -214,6 +214,48 @@ pub fn evaluate_admission(cfg: &FwkConfig, sta: &FwkStaSnap) -> FwkAdmissionResu
                     FWK_EOPNOTSUPP,
                     FWK_ADMIT_MLO_DISTINCT_BSS_FAIL,
                 );
+            }
+
+            let sec_rf_unavail = sec.has_flag(FWK_LINK_F_OFFCHANNEL)
+                || sec.has_flag(FWK_LINK_F_CSA_ACTIVE)
+                || !sec.has_flag(FWK_LINK_F_BEACON_OK);
+            let sec_ready = sec.has_flag(FWK_LINK_F_MLD_SECURE)
+                && sec.has_flag(FWK_LINK_F_PTK_READY)
+                && sec.has_flag(FWK_LINK_F_CHAN_MATCH);
+
+            if band == FWK_BAND_2G && other_band == FWK_BAND_5G {
+                if !sec_ready || sec_rf_unavail {
+                    // Pitfall #6 + Round-1 P1-1:
+                    // When a 5 GHz partner link exists yet transiently lacks
+                    // PTK0 / MLD_SECURE / CHAN_MATCH (AUTHORIZE race) OR is
+                    // temporarily unavailable due to CSA / offchannel / !BEACON_OK,
+                    // return -EAGAIN (mlo_may_retry) instead of pinning onto 2.4 GHz
+                    // WOE0 (which would both be Blocked by mlo_fsm during CSA/offchannel
+                    // and strand the STA on 2.4 GHz after 5 GHz recovers!).
+                    // Only true single-link 2.4 GHz STAs (no 5 GHz partner) admit on 2.4 GHz.
+                    let rc = if mlo_may_retry {
+                        FWK_EAGAIN
+                    } else {
+                        FWK_EOPNOTSUPP
+                    };
+                    return FwkAdmissionResult::reject(rc, FWK_ADMIT_MLO_SEC_LINK_INVALID);
+                }
+                // Pitfall #4: verify 5 GHz VIF setup BSSID sync before binding WOE1!
+                if !sta.has_flag(FWK_STA_F_SEC_BSSID_MATCH) {
+                    return FwkAdmissionResult::reject(
+                        FWK_EOPNOTSUPP,
+                        FWK_ADMIT_BSSID_MISMATCH,
+                    );
+                }
+                use_sec_5g = true;
+            } else if !sec_ready || sec_rf_unavail {
+                // `def` is 5 GHz (`sec` is 2.4 GHz): preserve strict dual-link gate.
+                let rc = if mlo_may_retry {
+                    FWK_EAGAIN
+                } else {
+                    FWK_EOPNOTSUPP
+                };
+                return FwkAdmissionResult::reject(rc, FWK_ADMIT_MLO_SEC_LINK_INVALID);
             }
         }
     } else if vif_is_mld {
@@ -266,12 +308,16 @@ pub fn evaluate_admission(cfg: &FwkConfig, sta: &FwkStaSnap) -> FwkAdmissionResu
         };
         return FwkAdmissionResult::reject(rc, FWK_ADMIT_CHAN_MISMATCH);
     }
-    if !sta.has_flag(FWK_STA_F_SETUP_BSSID_MATCH) {
+    if !use_sec_5g && !sta.has_flag(FWK_STA_F_SETUP_BSSID_MATCH) {
         return FwkAdmissionResult::reject(FWK_EOPNOTSUPP, FWK_ADMIT_BSSID_MISMATCH);
     }
 
     if !cfg.has_flag(FWK_CFG_MLD_DIRECT) {
         return FwkAdmissionResult::reject(FWK_EAGAIN, FWK_ADMIT_ELIGIBLE_ONLY);
+    }
+
+    if use_sec_5g {
+        return FwkAdmissionResult::admit(sta.sec.wcid, FWK_BAND_5G, sta.sec.bss_idx);
     }
 
     let setup_wcid = if is_mlo { sta.fw_mld_idx } else { def.wcid };

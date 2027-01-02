@@ -35,6 +35,7 @@ typedef uint64_t u64;
 #define MT7996_ZTE_WOE_WTBL_MAX FWK_WTBL_MAX
 #define READ_ONCE(x) (x)
 #define WRITE_ONCE(x, v) ((x) = (v))
+#define smp_wmb() ((void)0)
 #define spin_lock_irqsave(l, f) do { assert(!*(l)); *(l) = 1; (f) = 1; } while (0)
 #define spin_unlock_irqrestore(l, f) do { assert(*(l) && (f)); *(l) = 0; } while (0)
 
@@ -276,6 +277,9 @@ static inline void clear_bit(int nr, unsigned long *addr) { *addr &= ~(1UL << nr
 
 #define READ_ONCE(x) (x)
 #define WRITE_ONCE(x, y) ((x) = (y))
+#define smp_wmb() ((void)0)
+#define smp_load_acquire(p) (*(p))
+#define smp_store_release(p, v) do { *(p) = (v); } while (0)
 #define container_of(ptr, type, member) ((type *)((char *)(ptr) - offsetof(type, member)))
 #define hweight16(x) __builtin_popcount((u16)(x))
 #define ether_addr_equal(a, b) (memcmp((a), (b), ETH_ALEN) == 0)
@@ -325,8 +329,8 @@ struct mt7996_vif {
 struct mt7996_sta {
     struct mt7996_sta_link deflink, *link[IEEE80211_MLD_MAX_NUM_LINKS];
     struct mt7996_vif *vif;
-    u8 deflink_id, seclink_id, woe_setup_id;
-    u16 woe_setup_wcid, fw_mld_idx, peer_mld_links, tx_released_links, woe_t2lm_disabled_links;
+    u8 deflink_id, seclink_id, woe_setup_id, woe_direct_id, woe_direct_band;
+    u16 woe_setup_wcid, woe_direct_wcid, fw_mld_idx, peer_mld_links, tx_released_links, woe_t2lm_disabled_links;
     u8 fw_mld_link_id, fw_sec_link_id;
     u32 woe_link_gen;
     unsigned long wcid_flags;
@@ -679,6 +683,7 @@ enum {
 #define BIT(i) (1UL << (i))
 #define READ_ONCE(x) (x)
 #define WRITE_ONCE(x, v) ((x) = (v))
+#define smp_wmb() ((void)0)
 static inline void set_bit(int nr, unsigned long *addr) { *addr |= 1UL << nr; }
 static inline void clear_bit(int nr, unsigned long *addr) { *addr &= ~(1UL << nr); }
 static inline bool test_bit(int nr, const unsigned long *addr) { return (*addr & (1UL << nr)) != 0; }

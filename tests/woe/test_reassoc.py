@@ -66,8 +66,9 @@ struct mt7996_sta_link { struct { int sta, sta_disabled, tx_info; u8 hw_key_idx,
     bool woe_ptk_ready,woe_mld_secure,woe_retry,sta_rec_active,connected; u8 woe_vport; struct { int flow[2]; } twt; };
 struct mt7996_sta { struct mt7996_sta_link deflink; bool woe_rekey_allowed; struct {bool valid;} neg_ttlm;
     bool woe_recheck,woe_authorized,woe_mlo_pending,woe_rearm_tried,woe_t2lm_suspended;
-    u8 woe_mlo_rearms,woe_setup_id,deflink_id,fw_mld_link_id,woe_auth_bss,woe_auth_bssid[6];
-    u16 woe_setup_wcid,peer_mld_links,fw_mld_idx,woe_t2lm_disabled_links;
+    u8 woe_mlo_rearms,woe_setup_id,deflink_id,seclink_id,fw_mld_link_id,woe_auth_bss,woe_auth_bssid[6];
+    u8 woe_direct_id,woe_direct_band;
+    u16 woe_setup_wcid,woe_direct_wcid,peer_mld_links,fw_mld_idx,woe_t2lm_disabled_links;
     int woe_reassess,woe_route_status,conn_state;unsigned long flags,woe_recheck_after,wcid_flags;
     unsigned woe_link_gen; struct mt7996_vif *vif; };
 struct mt7996_vif_link { struct { int cipher; } mt76; struct mt7996_sta_link msta_link; };

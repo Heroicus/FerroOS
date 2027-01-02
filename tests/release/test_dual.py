@@ -556,7 +556,7 @@ class ReleaseTests(unittest.TestCase):
         packages["kernel"] = "7.3.10~" + "a" * 32 + "-r47"
         packages["kmod-zte-zx279201"] = "7.3.10-r47"
         for name, ver in (
-            ("kmod-mt7996e", "7.3.10.2026.12.17~8ff5a5a1-r66"),
+            ("kmod-mt7996e", "7.3.10.2026.12.17~8ff5a5a1-r67"),
             ("kmod-zte-npu", "7.3.10-r47"),
             ("kmod-zte-npu-pon", "7.3.10-r47"),
             ("kmod-nf-flow", "7.3.10-r47"),
@@ -568,8 +568,8 @@ class ReleaseTests(unittest.TestCase):
             ("kmod-fs-netfs", "7.3.10-r47"),
             ("kmod-fs-ntfs3", "7.3.10-r47"),
             ("kmod-npu-tun", "7.3.10-r47"),
-            ("wpad-openssl", "2025.08.26-r26"),
-            ("hostapd-common", "2025.08.26-r26"),
+            ("wpad-openssl", "2025.08.26-r27"),
+            ("hostapd-common", "2025.08.26-r27"),
             ("wifi-scripts", "1.0-r17"),
             ("usteer", "2025.10.04-r6"),
             ("ferro-core", f"{VERIFY['VERSION']}-r1"),

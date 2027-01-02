@@ -290,12 +290,9 @@ fn collect_all_apps_summary(sysroot: Option<&Path>, board: &BoardCapabilities) -
 
     // 8. lucky
     {
-        let installed = any_path_exists(sysroot, &["/usr/bin/lucky", "/usr/sbin/lucky"]);
+        let installed = super::downloads::find_lucky_binary(sysroot).is_some();
         let running = scan_proc_for_names(&proc_root, &["lucky"]).is_some();
-        let has_saved = any_path_exists(
-            sysroot,
-            &["/etc/lucky/lucky.conf", "/etc/ferro/app-lucky.json"],
-        );
+        let has_saved = any_path_exists(sysroot, super::downloads::LUCKY_SAVED_CONFIG_PATHS);
         let summary = if !installed {
             if has_saved {
                 "未安装 · 已保留配置".to_string()
@@ -786,13 +783,10 @@ fn render_app_detail_json_ex(
             write_logs_array(&mut w, &logs);
         }
         "lucky" => {
-            let installed = any_path_exists(sysroot, &["/usr/bin/lucky", "/usr/sbin/lucky"]);
+            let installed = super::downloads::find_lucky_binary(sysroot).is_some();
             let pid = scan_proc_for_names(&proc_root, &["lucky"]);
             let lucky_en = load_lucky_enabled(sysroot);
-            let has_saved = any_path_exists(
-                sysroot,
-                &["/etc/lucky/lucky.conf", "/etc/ferro/app-lucky.json"],
-            );
+            let has_saved = any_path_exists(sysroot, super::downloads::LUCKY_SAVED_CONFIG_PATHS);
             let logs = collect_app_logs(sysroot, "lucky", &["lucky"], &[]);
             let summary = if !installed {
                 if has_saved {
@@ -2019,6 +2013,46 @@ mod tests {
         assert!(body.contains("AES-NI 指令加密加速"), "{body}");
         assert!(!body.contains("BTTL SEC"), "{body}");
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn lucky_nonstandard_binary_and_daji_config_paths_recognized() {
+        let board = BoardCapabilities::g100s_17n3();
+        for (tag, rel) in [
+            ("usr_local_bin", "usr/local/bin/lucky"),
+            ("etc_lucky", "etc/lucky/lucky"),
+            ("opt_lucky", "opt/lucky/lucky"),
+        ] {
+            let dir = make_sysroot(&format!("lucky_path_{tag}"));
+            let p = dir.join(rel);
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(&p, b"\x7fELF").unwrap();
+            fs::create_dir_all(dir.join("etc/config/lucky.daji")).unwrap();
+            fs::write(dir.join("etc/config/lucky.daji/lucky.conf"), "{}\n").unwrap();
+
+            let resp = handle_app_config_get(&make_get("app=lucky"), Some(&dir), &board);
+            assert_eq!(resp.status, 200);
+            let body = String::from_utf8_lossy(&resp.body);
+            assert!(body.contains(r#""installed":true"#), "{tag}: {body}");
+            assert!(body.contains(r#""has_saved_config":true"#), "{tag}: {body}");
+            let _ = fs::remove_dir_all(&dir);
+        }
+
+        // Custom binary path parsed from /etc/init.d/lucky
+        let dir = make_sysroot("lucky_custom_init");
+        fs::create_dir_all(dir.join("opt/daji")).unwrap();
+        fs::create_dir_all(dir.join("etc/init.d")).unwrap();
+        fs::write(dir.join("opt/daji/lucky"), b"\x7fELF").unwrap();
+        fs::write(
+            dir.join("etc/init.d/lucky"),
+            "#!/bin/sh /etc/rc.common\nSTART=99\nPROG=/opt/daji/lucky\n",
+        )
+        .unwrap();
+        let resp = handle_app_config_get(&make_get("app=lucky"), Some(&dir), &board);
+        assert_eq!(resp.status, 200);
+        let body = String::from_utf8_lossy(&resp.body);
+        assert!(body.contains(r#""installed":true"#), "custom init path: {body}");
         let _ = fs::remove_dir_all(&dir);
     }
 }

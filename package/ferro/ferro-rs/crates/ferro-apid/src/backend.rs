@@ -26,7 +26,7 @@ use ferro_common::rate_slots::{
 use ferro_ota::board::{
     detect_device, is_disallowed_ota_image_for_topology, validate_compat_invariant, FlashTopology,
 };
-use ferro_ota::state::{CheckCache, OtaState};
+use ferro_ota::state::{CheckCache, OtaState, Phase, FIRMWARE_READY_PATH};
 use ferro_ota::transaction::{BOOT_CONFIRM_FAILURE_MARKER, HANDOFF, RECEIPT as OTA_RECEIPT};
 use ferro_sys::json::JsonWriter;
 use ferro_sys::libc_ffi::{monotonic_ms, signal, SIGINT, SIGTERM};
@@ -4444,7 +4444,13 @@ fn ota_status_response(
     // Status is strictly read-only: reconcile in memory without lockless `state.save()`
     // so read polls never overwrite live `zte-ota` writer state transitions.
     let _ = state.reconcile_liveness(sysroot, now_epoch);
-    let check_cache = CheckCache::load(sysroot);
+    let mut check_cache = CheckCache::load(sysroot);
+    let staged = state.phase == Phase::Ready
+        && state.ready_to_flash
+        && resolve_in_sysroot(sysroot, FIRMWARE_READY_PATH).is_file();
+    if let Some(ref mut cc) = check_cache {
+        cc.refresh_live_ram_guard(&dev, staged);
+    }
     let now_ms = monotonic_ms();
 
     let pending_receipt = resolve_in_sysroot(sysroot, OTA_RECEIPT).exists();
@@ -4520,6 +4526,9 @@ fn ota_status_response(
         w.kv_bool("min_version_ok", cc.min_version_ok);
         w.kv_bool("enough_ram", cc.enough_ram);
         w.kv_str("ram_message", &cc.ram_message);
+        w.kv_u64("ram_required_bytes", cc.ram_required_bytes);
+        w.kv_bool("enough_tmp", cc.enough_tmp);
+        w.kv_u64("tmp_required_bytes", cc.tmp_required_bytes);
     } else {
         w.kv_bool("update_available", false);
         w.kv_null("latest_version");
@@ -4533,6 +4542,9 @@ fn ota_status_response(
         w.kv_bool("min_version_ok", true);
         w.kv_bool("enough_ram", true);
         w.kv_str("ram_message", "");
+        w.kv_u64("ram_required_bytes", 0);
+        w.kv_bool("enough_tmp", true);
+        w.kv_u64("tmp_required_bytes", 0);
     }
     w.kv_opt_str("state_version", state.version.as_deref());
     w.kv_u64("bytes_done", state.bytes_done);
@@ -4561,6 +4573,10 @@ fn ota_status_response(
     w.kv_u64("fit_hard_limit_bytes", fit_limit_bytes);
     w.kv_u64("mem_total_bytes", dev.mem_total_bytes);
     w.kv_u64("mem_available_bytes", dev.mem_available_bytes);
+    match dev.tmp_available_bytes {
+        Some(v) => w.kv_u64("tmp_available_bytes", v),
+        None => w.kv_null("tmp_available_bytes"),
+    }
     w.kv_bool("heyang_read_only_guard", board.nand_read_only_guard);
     w.key("receipt");
     receipt.write_json(&mut w);

@@ -63,6 +63,8 @@ typedef int spinlock_t;
 #define WRITE_ONCE(x, v) ((x) = (v))
 #define smp_mb() ((void)0)
 #define smp_wmb() ((void)0)
+#define smp_load_acquire(p) (*(p))
+#define smp_store_release(p, v) do { *(p) = (v); } while (0)
 #define container_of(p, t, f) ((t *)((char *)(p) - offsetof(t, f)))
 #define ether_addr_copy(a, b) memcpy((a), (b), 6)
 #define ether_addr_equal(a, b) (!memcmp((a), (b), 6))
@@ -189,6 +191,8 @@ struct mt7996_sta {
 	struct mt7996_sta_link *link[IEEE80211_MLD_MAX_NUM_LINKS];
 	struct mt7996_vif *vif;
 	u8 deflink_id, seclink_id, woe_setup_id, woe_mlo_rearms;
+	u8 woe_direct_id, woe_direct_band;
+	u16 woe_direct_wcid;
 	u8 woe_auth_bss, woe_auth_bssid[6];
 	u16 woe_setup_wcid, fw_mld_idx, peer_mld_links, tx_released_links, woe_t2lm_disabled_links;
 	u8 fw_mld_link_id, fw_sec_link_id;
@@ -2166,6 +2170,192 @@ int main(void)
 	assert(!ferro_wifi_ps_earliest_due_us(g_ctx.kcore, sim_now_us, &d));
 
 	mt7996_woe_ps_stop(&g_ctx.ps, 5);
+	free(g_kcore_buf);
+	return 0;
+}
+""")
+
+    def test_v710_p0a_mlo_2g_setup_5g_direct_binding_and_anti_flood(self):
+        """End-to-end live C+Rust glue test for P0-A 5 GHz direct binding (def=2.4G, sec=5G):
+        - Pitfall #1: single vport host on msta->deflink.woe_vport while pg->wcid == sec.wcid (5G)
+        - Pitfall #2: sleeping 2.4G deflink never fences awake 5G direct WOE1
+        - Pitfall #3: sleeping 5G direct immediately engages SetIdmFence with ZERO host TX throttle
+          (tx_inflight_limit == 0) so CPU Host TX serves awake 2.4G without blasting sleeping 5G
+        - Status & reconcile report direct_id=1, direct_wcid=sec_wcid cleanly and tear down properly.
+        """
+        run_live_ps_glue(r"""
+int main(void)
+{
+	struct mt7996_vif mvif = { .woe_link_gen = 1 };
+	struct ieee80211_sta *sta = &stas[9];
+	struct mt7996_sta *msta = sta->drv_priv;
+	struct mt7996_sta_link *def = &msta->deflink;
+	struct mt7996_sta_link sec = {0};
+	struct fwk_peer_debug_snap psnap;
+	u8 st_id = 0xff;
+	u16 st_wc = 0xffff;
+
+	init_live_ctx(true);
+	zte_mlo_tcf_doze = false;
+	zte_mlo_ps_bypass = false;
+	sync_live_cfg();
+
+	/* Apple MLD associated on 2.4 GHz (def wcid=9, link_id=0, band=0),
+	 * with 5 GHz partner (sec wcid=19, link_id=1, band=1) bound to WOE1 direct! */
+	memcpy(sta->addr, M1, 6);
+	sta->wme = true;
+	sta->mlo = true;
+	sta->valid_links = BIT(0) | BIT(1);
+	msta->vif = &mvif;
+	msta->woe_link_gen = 1;
+	msta->woe_authorized = true;
+	msta->deflink_id = 0;
+	msta->seclink_id = 1;
+	msta->woe_setup_id = 0;
+	msta->woe_setup_wcid = 9;
+	msta->fw_mld_idx = 9;
+	msta->fw_mld_link_id = 0;
+	msta->fw_sec_link_id = 1;
+	msta->peer_mld_links = BIT(0) | BIT(1);
+	msta->woe_direct_id = 1;
+	msta->woe_direct_band = 1;
+	msta->woe_direct_wcid = 19;
+
+	def->sta = msta;
+	def->wcid = (struct mt76_wcid){
+		.idx = 9, .sta = true, .link_valid = true, .phy_idx = 0, .link_id = 0,
+	};
+	def->woe_vport = 17; /* Pitfall #1: single vport host stays on deflink! */
+	def->woe_ptk_ready = true;
+	def->woe_mld_secure = true;
+	def->woe_ps_span = 64;
+
+	sec.sta = msta;
+	sec.wcid = (struct mt76_wcid){
+		.idx = 19, .sta = true, .link_valid = true, .phy_idx = 1, .link_id = 1,
+	};
+	sec.woe_vport = 0; /* NEVER store vport on heap-allocated sec! */
+	sec.woe_ptk_ready = true;
+	sec.woe_mld_secure = true;
+	sec.woe_ps_span = 64;
+
+	msta->link[0] = def;
+	msta->link[1] = &sec;
+	g_dev.mt76.wcid[9] = &def->wcid;
+	g_dev.mt76.wcid[19] = &sec.wcid;
+	/* Note: wcid_to_sta() maps wcid->idx -> &stas[idx] in this test harness,
+	 * so mirror sta identity in stas[19] pointing to the same sta/msta semantics
+	 * by checking via wcid->idx=9 or using sec wcid=9? Instead check mt7996_ps_station
+	 * works with real wcid_to_sta(&sec.wcid) by binding sta=&stas[19] for sec! */
+	stas[19] = *sta;
+	stas[19].drv_priv[0] = *msta;
+	/* Use a single STA object (&stas[9]) with sec.wcid.idx=9? No, def=9, sec=19 must be distinct.
+	 * In real kernel, wcid_to_sta(wcid) returns wcid->sta_ptr for both links (same struct ieee80211_sta *).
+	 * Here wcid_to_sta(w) returns &stas[w->idx], so place def at idx=9 and verify on same sta via
+	 * dedicated alias? Wait: mt7996_ps_station checks link->sta->deflink.woe_vport == port, and
+	 * mt7996_zte_woe_status checks mt7996_ps_station(...) == sta! Let's bind pg->wcid=19 on stas[19]
+	 * with def.idx=9 and sec.idx=19 so wcid_to_sta(&sec.wcid) == &stas[19] == sta! */
+	sta = &stas[19];
+	msta = sta->drv_priv;
+	def = &msta->deflink;
+	def->sta = msta;
+	sec.sta = msta;
+	msta->link[0] = def;
+	msta->link[1] = &sec;
+	g_dev.mt76.wcid[9] = &def->wcid;
+	g_dev.mt76.wcid[19] = &sec.wcid;
+	/* Also keep stas[9] synced for wcid_to_sta(&def->wcid) inside mt7996_woe_ps_owner! */
+	stas[9].mlo = true;
+	stas[9].wme = true;
+	stas[9].valid_links = BIT(0) | BIT(1);
+	memcpy(stas[9].addr, M1, 6);
+
+	target_idm[17] = true;
+	mt7996_woe_ps_owner(&g_ctx, def, M1, 17, true);
+	assert(g_ctx.ps.peers[17 - MT7996_PS_BASE].wcid == 19);
+	assert(g_ctx.ps.peers[17 - MT7996_PS_BASE].phy_idx == 1);
+	advance_us(10000);
+	assert(!target_idm[17]);
+	assert(strcmp(mt7996_zte_woe_status(&g_dev, sta, &st_id, &st_wc), "eligible") == 0);
+	assert(st_id == 1 && st_wc == 19);
+
+	/* Pitfall #2: 2.4 GHz def sleeps while 5 GHz direct stays awake -> MUST stay Direct! */
+	def->wcid.flags |= BIT(MT_WCID_FLAG_PS);
+	assert(mt7996_zte_woe_ps_sync_event(&g_dev, def, true, sim_now_us));
+	advance_us(20000);
+	assert(!target_idm[17]);
+	assert(ferro_wifi_ps_peer_snapshot(g_ctx.kcore, 17, &psnap) &&
+	       psnap.mode_applied == FWK_HW_MODE_DIRECT && !psnap.wanted_asleep);
+
+	/* Pitfall #3 (Anti-flood): 2.4 GHz wakes, 5 GHz direct sleeps -> MUST IMMEDIATELY
+	 * SetIdmFence on WOE1 (wcid=19) with ZERO host TX throttle (tx_inflight_limit == 0)! */
+	def->wcid.flags &= ~BIT(MT_WCID_FLAG_PS);
+	sec.wcid.flags |= BIT(MT_WCID_FLAG_PS);
+	assert(mt7996_zte_woe_ps_sync_event(&g_dev, def, false, sim_now_us));
+	assert(mt7996_zte_woe_ps_sync_event(&g_dev, &sec, true, sim_now_us));
+	advance_us(1000);
+	assert(target_idm[17]);
+	assert(def->wcid.tx_inflight_limit == 0);
+	assert(!(def->wcid.flags & BIT(MT_WCID_FLAG_PS_HOLD)));
+	assert(strcmp(mt7996_zte_woe_status(&g_dev, sta, &st_id, &st_wc), "ps") == 0);
+
+	/* 5 GHz direct wakes -> immediately restores Direct WOE1 (wcid=19)! */
+	sec.wcid.flags &= ~BIT(MT_WCID_FLAG_PS);
+	assert(mt7996_zte_woe_ps_sync_event(&g_dev, &sec, false, sim_now_us));
+	advance_us(5000);
+	assert(!target_idm[17]);
+	assert(strcmp(mt7996_zte_woe_status(&g_dev, sta, &st_id, &st_wc), "eligible") == 0);
+	assert(st_id == 1 && st_wc == 19);
+
+	/* Clean unbind uses direct_wcid=19 and clears peer slot. */
+	mt7996_woe_ps_owner(&g_ctx, def, M1, 17, false);
+	assert(ferro_wifi_ps_peer_snapshot(g_ctx.kcore, 17, &psnap) && !psnap.bound);
+
+	/* Round-1 P1-3: Unbound (woe_vport == 0, woe_recheck == true) pre-admit route check:
+	 * - 2.4G def sleeping + 5G sec awake (even with ps_span=0 / pair=false) ->
+	 *   5G wake / sync event MUST queue woe_rekey_work!
+	 * - 5G sec sleeping + 2.4G def awake -> MUST NOT spuriously queue woe_rekey_work! */
+	def->woe_vport = 0;
+	msta->woe_direct_id = FWK_LINK_UNSPECIFIED;
+	msta->woe_direct_band = 0;
+	msta->woe_direct_wcid = 0;
+	msta->woe_recheck = true;
+	msta->woe_mlo_pending = false;
+	def->woe_ps_span = 0;
+	sec.woe_ps_span = 0;
+	/* Keep stas[9] aligned since mt7996_woe_mlo_recheck_prepare uses wcid_to_sta(&def->wcid). */
+	stas[9].drv_priv[0] = *msta;
+	stas[9].drv_priv[0].deflink.sta = &stas[9].drv_priv[0];
+	stas[9].drv_priv[0].link[0] = &stas[9].drv_priv[0].deflink;
+	stas[9].drv_priv[0].link[1] = &sec;
+	sec.sta = &stas[9].drv_priv[0];
+	g_dev.mt76.wcid[9] = &stas[9].drv_priv[0].deflink.wcid;
+	def = &stas[9].drv_priv[0].deflink;
+	msta = &stas[9].drv_priv[0];
+
+	/* Subcase 1: 5G sec asleep, 2.4G def awake -> MUST NOT queue woe_rekey_work,
+	 * and arms woe_recheck_after cooldown! */
+	msta->woe_recheck_after = jiffies;
+	def->wcid.flags &= ~BIT(MT_WCID_FLAG_PS);
+	sec.wcid.flags |= BIT(MT_WCID_FLAG_PS);
+	g_dev.woe_rekey_work.queued = false;
+	mt7996_zte_woe_ps_sync_event(&g_dev, &sec, true, sim_now_us + 1000ULL);
+	assert(!g_dev.woe_rekey_work.queued);
+	assert(time_after(msta->woe_recheck_after, jiffies));
+	msta->woe_recheck_after = jiffies;
+	mt7996_zte_woe_ps_event(&g_dev, &sec, true);
+	assert(!g_dev.woe_rekey_work.queued);
+
+	/* Subcase 2: 2.4G def asleep, 5G sec wakes (past recheck cooldown) ->
+	 * MUST immediately queue woe_rekey_work even with ps_span=0 / pair=false! */
+	advance_us(1100000ULL);
+	def->wcid.flags |= BIT(MT_WCID_FLAG_PS);
+	sec.wcid.flags &= ~BIT(MT_WCID_FLAG_PS);
+	g_dev.woe_rekey_work.queued = false;
+	mt7996_zte_woe_ps_sync_event(&g_dev, &sec, false, sim_now_us + 2000ULL);
+	assert(g_dev.woe_rekey_work.queued);
+
+	mt7996_woe_ps_stop(&g_ctx.ps, 6);
 	free(g_kcore_buf);
 	return 0;
 }

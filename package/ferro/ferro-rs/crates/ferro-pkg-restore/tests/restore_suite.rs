@@ -2010,3 +2010,131 @@ fn group2_ntp_wakeup_coalesces_lock_race_and_rereads_state_and_clock() {
     assert_eq!(timeout_res.exit_code, 0);
     drop(stuck_lock);
 }
+
+#[test]
+fn lucky_offline_binary_repairs_init_reconciles_apk_notfound_and_supports_nonstandard_paths() {
+    let env = TempSysroot::new("lucky-offline-reconcile");
+    let lucky_bytes = fake_elf64_aarch64(
+        ferro_pkg_restore::raw_bin::native_elf_machine(),
+        b"lucky-nonstandard-opt-binary",
+    );
+    let lucky_sha = sha256_hex(&lucky_bytes);
+    env.write_bytes("opt/lucky/lucky", &lucky_bytes);
+    env.write("etc/lucky/lucky.conf", "{}\n");
+    // Deliberately omit `/etc/init.d/lucky` to verify `repair_lucky_init_script` synthesizes it!
+
+    let mut manifest = make_manifest(&["lucky"]);
+    manifest.raw_binaries = vec![RawBinaryEntry {
+        id: "lucky".to_string(),
+        path: "/opt/lucky/lucky".to_string(),
+        sha256: Some(lucky_sha),
+        size: lucky_bytes.len() as u64,
+        status: "preserved".to_string(),
+        skip_reason: None,
+        init_script: None,
+        enabled: true,
+    }];
+    env.write_manifest(&manifest);
+
+    let root_clone = env.path().to_path_buf();
+    let ops = MockOps::ready().with_handler(move |prog, args| {
+        if prog.ends_with("apk") && args.first().map(String::as_str) == Some("update") {
+            return Ok(CmdOutput::ok("OK: 1234 distinct packages available\n"));
+        }
+        if prog.ends_with("apk") && args.first().map(String::as_str) == Some("add") {
+            // Simulate sideloaded `.apk` lucky absent from official OpenWrt feeds -> NotFound
+            return Ok(CmdOutput::err(
+                1,
+                "ERROR: unable to select packages:\n  lucky (no such package):\n    required by: world[lucky]\n",
+            ));
+        }
+        if prog.ends_with("/etc/init.d/lucky") && args == ["enable"] {
+            let rc_dir = root_clone.join("etc/rc.d");
+            fs::create_dir_all(&rc_dir).unwrap();
+            fs::write(rc_dir.join("S99lucky"), "").unwrap();
+            fs::write(rc_dir.join("K10lucky"), "").unwrap();
+        }
+        Ok(CmdOutput::ok(""))
+    });
+
+    let res = run_restore(
+        &RunOptions {
+            reason: RunReason::Boot,
+            sysroot: env.path().to_path_buf(),
+        },
+        &ops,
+    );
+    assert_eq!(res.exit_code, 0, "logs={:?}", res.logs);
+
+    // 1. `/etc/init.d/lucky` was synthesized pointing to `/opt/lucky/lucky` and enabled
+    let init_text = fs::read_to_string(env.path().join("etc/init.d/lucky")).unwrap();
+    assert!(init_text.contains("/opt/lucky/lucky"), "{init_text}");
+    assert!(env.path().join("etc/rc.d/S99lucky").exists());
+
+    // 2. `apk_world` `lucky` item is reconciled to `Installed` (NOT FailedTerminal(NotFound)),
+    //    and overall restore state is clean `Completed` (zero false warnings!)
+    let st = read_restore_status(env.path()).unwrap();
+    assert_eq!(st.state, RestoreOverallState::Completed, "state={st:?}");
+    assert_eq!(st.raw_binaries[0].status, "verified");
+    assert_eq!(st.raw_binaries[0].path, "/opt/lucky/lucky");
+    assert_eq!(st.items[0].name, "lucky");
+    assert_eq!(st.items[0].status, PkgItemStatus::Installed);
+    assert!(
+        st.items[0]
+            .detail
+            .as_deref()
+            .unwrap_or("")
+            .contains("restored offline"),
+        "{:?}",
+        st.items[0].detail
+    );
+
+    // 3. Also verify existing `/etc/init.d/lucky` pointing at old `/usr/bin/lucky` gets repaired
+    let env2 = TempSysroot::new("lucky-init-repair-path");
+    env2.write_bytes("usr/local/bin/lucky", &lucky_bytes);
+    env2.write(
+        "etc/init.d/lucky",
+        "#!/bin/sh /etc/rc.common\nSTART=99\nprocd_set_param command /usr/bin/lucky -cd /etc/lucky\n",
+    );
+    let repaired = ferro_pkg_restore::raw_bin::repair_lucky_init_script(env2.path(), "/usr/local/bin/lucky").unwrap();
+    assert!(repaired);
+    let repaired_txt = fs::read_to_string(env2.path().join("etc/init.d/lucky")).unwrap();
+    assert!(repaired_txt.contains("/usr/local/bin/lucky") && !repaired_txt.contains("/usr/bin/lucky"));
+
+    // 4. `mkdir -p /etc/lucky` before actual custom binary MUST NOT hijack `extract_lucky_bin_from_init`,
+    //    and `render_lucky_init_script` / `repair_lucky_init_script` MUST reject shell metachars
+    //    and single-quote valid paths.
+    let env3 = TempSysroot::new("lucky-init-injection-guard");
+    fs::create_dir_all(env3.path().join("etc/lucky")).unwrap();
+    env3.write_bytes("opt/custom/lucky", &lucky_bytes);
+    env3.write(
+        "etc/init.d/lucky",
+        "#!/bin/sh /etc/rc.common\nSTART=99\nstart_service() {\n\tmkdir -p /etc/lucky\n\t[ -d /etc/lucky ] || return 1\n\tprocd_set_param command /opt/custom/lucky -cd /etc/lucky\n}\n",
+    );
+    assert_eq!(
+        ferro_pkg_restore::raw_bin::extract_lucky_bin_from_init(env3.path()).as_deref(),
+        Some("/opt/custom/lucky")
+    );
+    let rendered = ferro_pkg_restore::raw_bin::render_lucky_init_script("/opt/custom/lucky").unwrap();
+    assert!(rendered.contains("[ -x '/opt/custom/lucky' ]"), "{rendered}");
+    assert!(rendered.contains("procd_set_param command '/opt/custom/lucky'"), "{rendered}");
+
+    for evil in [
+        "/opt/lucky;id",
+        "/opt/a|sh/lucky",
+        "/opt/a'b/lucky",
+        "/opt/a&b/lucky",
+        "/opt/$(id)/lucky",
+        "/opt/a>x/lucky",
+        "/etc/lucky",
+    ] {
+        assert!(
+            ferro_pkg_restore::raw_bin::render_lucky_init_script(evil).is_err(),
+            "render_lucky_init_script must reject {evil}"
+        );
+        assert!(
+            ferro_pkg_restore::raw_bin::repair_lucky_init_script(env3.path(), evil).is_err(),
+            "repair_lucky_init_script must reject {evil}"
+        );
+    }
+}

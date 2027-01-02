@@ -9,7 +9,7 @@ pub const WEB_CONFIG_MAX_COMPRESSED_BYTES: u64 = 8 * 1024 * 1024;
 pub const WEB_CONFIG_MAX_UNCOMPRESSED_BYTES: u64 = 32 * 1024 * 1024;
 pub const UPGRADE_MAX_UNCOMPRESSED_BYTES: u64 = 160 * 1024 * 1024;
 pub const UPGRADE_PER_FILE_MAX_BYTES: u64 = 80 * 1024 * 1024;
-pub const UPGRADE_TMPFS_RESERVE_BYTES: u64 = 64 * 1024 * 1024;
+pub const UPGRADE_TMPFS_RESERVE_BYTES: u64 = 24 * 1024 * 1024;
 pub const UBIFS_RESERVED_LEBS: u64 = 24;
 
 pub const NPU_MCODE_REL_PATH: &str = "etc/firmware/zte/zx279133/mcode_intel.bin";
@@ -19,6 +19,10 @@ pub const RAW_BINARY_SPECS: &[(&str, &str, &str)] = &[
     ("mihomo", "usr/sbin/mihomo", "/etc/init.d/mihomo"),
     ("lucky", "usr/bin/lucky", "/etc/init.d/lucky"),
     ("lucky", "usr/sbin/lucky", "/etc/init.d/lucky"),
+    ("lucky", "usr/local/bin/lucky", "/etc/init.d/lucky"),
+    ("lucky", "usr/local/lucky/lucky", "/etc/init.d/lucky"),
+    ("lucky", "opt/lucky/lucky", "/etc/init.d/lucky"),
+    ("lucky", "etc/lucky/lucky", "/etc/init.d/lucky"),
 ];
 
 pub const GEO_ASSET_REL_PATHS: &[&str] = &[
@@ -292,6 +296,142 @@ pub fn is_raw_binary_path(rel: &str) -> bool {
     RAW_BINARY_SPECS.iter().any(|(_, p, _)| *p == rel)
 }
 
+fn strip_matching_quotes(raw: &str) -> &str {
+    let t = raw.trim();
+    if t.len() >= 2
+        && ((t.starts_with('\'') && t.ends_with('\''))
+            || (t.starts_with('"') && t.ends_with('"')))
+    {
+        &t[1..t.len() - 1]
+    } else {
+        t
+    }
+}
+
+/// Strict allowlist check for a `lucky` executable path token extracted from an init script.
+/// Returns a normalized relative path (e.g. `opt/my/lucky`) if valid, rejecting shell
+/// metacharacters (`;`, `|`, `&`, `'`, `"`, `$`, `` ` ``, `\`, `>`, `<`, `(`, `)`, `*`, `?`),
+/// traversal, forbidden system directories, and the `/etc/lucky` config directory itself.
+pub fn validate_lucky_bin_token(raw: &str) -> Option<String> {
+    let tok = strip_matching_quotes(raw);
+    if !tok.starts_with('/') || tok.ends_with('/') || tok.len() > 256 {
+        return None;
+    }
+    if !tok
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'.' | b'_' | b'-' | b'+'))
+    {
+        return None;
+    }
+    if tok[1..].split('/').any(|seg| seg.is_empty() || seg == "." || seg == "..") {
+        return None;
+    }
+    let norm = normalize_rel_path(tok)?;
+    if is_upgrade_forbidden_path(&norm) {
+        return None;
+    }
+    let base = norm.rsplit('/').next()?;
+    if base != "lucky" {
+        return None;
+    }
+    // Exclude init/rc/config paths and the `/etc/lucky` config directory itself
+    // (note: `/etc/lucky/lucky` -> `etc/lucky/lucky` is allowed as a binary path).
+    if norm == "etc/lucky"
+        || norm.starts_with("etc/init.d/")
+        || norm.starts_with("etc/rc.d/")
+        || norm.starts_with("etc/config/")
+        || norm.starts_with("var/run/")
+    {
+        return None;
+    }
+    Some(norm)
+}
+
+/// Collect candidate custom executable paths (normalized relative paths, e.g. `opt/my/lucky`)
+/// from `/etc/init.d/lucky` in two passes:
+/// 1. Explicit execution assignments (`PROG=`, `BIN=`, `LUCKY_BIN=`, `LUCKY_PATH=`, `DAEMON=`,
+///    and `procd_set_param command <path>`) across the entire file first.
+/// 2. Standalone whitespace tokens across the file only as fallback.
+pub fn extract_lucky_bin_candidates_from_init_script(script: &str) -> Vec<String> {
+    let mut pass1: Vec<String> = Vec::new();
+    let mut pass2: Vec<String> = Vec::new();
+    let push_unique = |vec: &mut Vec<String>, val: String| {
+        if !vec.iter().any(|x| x == &val) {
+            vec.push(val);
+        }
+    };
+
+    for raw_line in script.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let code = line.split('#').next().unwrap_or("").trim();
+        if code.is_empty() {
+            continue;
+        }
+        let assign_line = code
+            .strip_prefix("export ")
+            .or_else(|| code.strip_prefix("local "))
+            .map(str::trim_start)
+            .unwrap_or(code);
+        for prefix in ["PROG=", "BIN=", "LUCKY_BIN=", "LUCKY_PATH=", "DAEMON="] {
+            if let Some(rest) = assign_line.strip_prefix(prefix) {
+                let first = rest.split_whitespace().next().unwrap_or("");
+                if let Some(norm) = validate_lucky_bin_token(first) {
+                    push_unique(&mut pass1, norm);
+                }
+            }
+        }
+        if let Some(idx) = code.find("procd_set_param") {
+            let tail = &code[idx..];
+            let tokens: Vec<&str> = tail.split_whitespace().collect();
+            if tokens.len() >= 3 && tokens[1] == "command" {
+                if let Some(norm) = validate_lucky_bin_token(tokens[2]) {
+                    push_unique(&mut pass1, norm);
+                }
+            }
+        }
+        for tok in code.split_whitespace() {
+            if let Some(norm) = validate_lucky_bin_token(tok) {
+                push_unique(&mut pass2, norm);
+            }
+        }
+    }
+
+    for cand in pass2 {
+        push_unique(&mut pass1, cand);
+    }
+    pass1
+}
+
+/// Extract a custom executable binary path (normalized relative path, e.g. `opt/my/lucky`)
+/// referenced by `/etc/init.d/lucky` using two-pass scanning and strict path allowlisting.
+#[cfg(test)]
+pub fn extract_lucky_bin_from_init_script(script: &str) -> Option<String> {
+    extract_lucky_bin_candidates_from_init_script(script)
+        .into_iter()
+        .next()
+}
+
+/// Sysroot-aware variant of [`extract_lucky_bin_from_init_script`] that prefers an actual
+/// regular file on disk over non-existent paths and skips directories completely.
+pub fn extract_lucky_bin_from_init_in_sysroot(
+    sysroot: &std::path::Path,
+    script: &str,
+) -> Option<String> {
+    let candidates = extract_lucky_bin_candidates_from_init_script(script);
+    for rel in &candidates {
+        let disk = sysroot.join(rel);
+        if disk.is_file() {
+            return Some(rel.clone());
+        }
+    }
+    candidates
+        .into_iter()
+        .find(|rel| !sysroot.join(rel).is_dir())
+}
+
 pub fn is_geo_asset_path(rel: &str) -> bool {
     if GEO_ASSET_REL_PATHS.contains(&rel) {
         return true;
@@ -429,4 +569,87 @@ pub fn is_real_config_entry(rel: &str, kind: TarEntryKind) -> bool {
         return false;
     }
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+
+    #[test]
+    fn lucky_init_script_extraction_two_pass_and_strict_allowlist() {
+        // 1. `mkdir -p /etc/lucky` and `[ -d /etc/lucky ]` before actual binary MUST NOT hijack!
+        let script = "#!/bin/sh /etc/rc.common\n\
+            START=99\n\
+            start_service() {\n\
+            \tmkdir -p /etc/lucky\n\
+            \t[ -d /etc/lucky ] || exit 1\n\
+            \tlocal PROG=\"/opt/my-app/lucky\"\n\
+            \tprocd_set_param command /opt/my-app/lucky -cd /etc/lucky\n\
+            }\n";
+        assert_eq!(
+            extract_lucky_bin_from_init_script(script).as_deref(),
+            Some("opt/my-app/lucky")
+        );
+
+        // 2. Two-pass: standalone token earlier in file loses to explicit `PROG=` later in file
+        let two_pass = "#!/bin/sh /etc/rc.common\n\
+            echo /var/tmp/lucky\n\
+            PROG='/opt/real/lucky'\n";
+        assert_eq!(
+            extract_lucky_bin_from_init_script(two_pass).as_deref(),
+            Some("opt/real/lucky")
+        );
+
+        // 3. `/etc/lucky/lucky` binary is valid, while `/etc/lucky` config directory is rejected
+        assert_eq!(validate_lucky_bin_token("/etc/lucky"), None);
+        assert_eq!(
+            validate_lucky_bin_token("/etc/lucky/lucky").as_deref(),
+            Some("etc/lucky/lucky")
+        );
+
+        // 4. Strict allowlist rejects all shell metacharacters and traversal
+        for bad in [
+            "/opt/lucky;id",
+            "/opt/a|b/lucky",
+            "/opt/a&b/lucky",
+            "/opt/a'b/lucky",
+            "/opt/a\"b/lucky",
+            "/opt/$(id)/lucky",
+            "/opt/`id`/lucky",
+            "/opt/a>b/lucky",
+            "/opt/a<b/lucky",
+            "/opt/a(b)/lucky",
+            "/opt/a\\b/lucky",
+            "/opt/a*b/lucky",
+            "/opt/a?b/lucky",
+            "/opt/../etc/lucky",
+            "/etc/init.d/lucky",
+            "/etc/config/lucky",
+        ] {
+            assert_eq!(validate_lucky_bin_token(bad), None, "must reject {bad}");
+        }
+
+        // 5. Sysroot-aware helper skips existing directories and picks the real regular file
+        let id = SEQ.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!(
+            "ferro-upgrade-lucky-init-{}-{id}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("etc/lucky")).unwrap();
+        fs::create_dir_all(root.join("var/lucky")).unwrap();
+        fs::create_dir_all(root.join("opt/real")).unwrap();
+        fs::write(root.join("opt/real/lucky"), b"bin").unwrap();
+
+        let script_with_dir = "#!/bin/sh\nmkdir -p /etc/lucky /var/lucky\n/opt/real/lucky -cd /etc/lucky\n";
+        assert_eq!(
+            extract_lucky_bin_from_init_in_sysroot(&root, script_with_dir).as_deref(),
+            Some("opt/real/lucky")
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
 }

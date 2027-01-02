@@ -22,9 +22,9 @@ LIMIT = 15 * 1024 * 1024
 KEY = "etc/apk/keys/public-key.pem"
 OTA_KEY = "usr/share/zte-ota/keys/release-current.pub"
 SOURCE_KEY = Path(__file__).resolve().parents[2] / "package/ferro/ferro-core/files" / OTA_KEY
-VERSION = "7.1.0"
+VERSION = "7.1.1"
 WIRE_VERSION = VERSION
-SEQUENCE = 710
+SEQUENCE = 711
 FEED_COMPAT_PACKAGES = frozenset({
     "libxtables12", "libip4tc2", "libip6tc2",
     "libiptext0", "libiptext6-0", "libiptext-nft0",
@@ -570,9 +570,9 @@ def manifest(path):
                           ("kmod-fs-ksmbd", 47),
                           ("kmod-fs-cifs", 47), ("kmod-fs-netfs", 47),
                           ("kmod-fs-ntfs3", 47),
-                          ("kmod-mt7996e", 66), ("kmod-cfg80211", 27), ("kmod-mac80211", 27),
-                          ("wpad-openssl", 26),
-                          ("hostapd-common", 26), ("wifi-scripts", 17),
+                          ("kmod-mt7996e", 67), ("kmod-cfg80211", 27), ("kmod-mac80211", 27),
+                          ("wpad-openssl", 27),
+                          ("hostapd-common", 27), ("wifi-scripts", 17),
                           ("usteer", 6), ("ferro-core", 1), ("ferro-web", 1),
                           ("netifd", 3), ("firewall4", 7), ("zte-pon-core", 19),
                           ("zte-pon-runtime", 16), ("zte-sqm-runtime", 22),
@@ -1128,7 +1128,8 @@ def check_board(directory, board, public=None, expected_build=None, signed=False
                            b"zte,g100p-17n6",
                            b"mld5_ptk_ready=%u woe_vport=%u", b"zte_mld5_mlo:",
                            b"zte_mld5_direct:", b"zte_mld5_all:", b"zte_mld2:",
-                           b"eml_cap=0x%04x", b"setup_id=%u fw_mld_idx=%u",
+                           b"eml_cap=0x%04x", b"setup_id=%u setup_wcid=%u fw_mld_idx=%u",
+                           b"direct_id=%u direct_wcid=%u direct_band=%u",
                            b"zte_hwrro:", b"zte_woe_rx:",
                            b"ps_gate: mcu=", b"v7_s3_r16=%d", b"tags=%llu/%llu/%llu",
                            b"ps_drain: capped=", b"ps_timing: queue_max_us=",

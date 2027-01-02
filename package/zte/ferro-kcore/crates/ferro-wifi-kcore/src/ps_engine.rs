@@ -941,6 +941,10 @@ impl PsEngineState {
     /// Restores `mt7996_ps_wake_ready()` semantics: verifies live STA WCID, on-channel
     /// state, and (for MLO) setup/partner topology, key, and link-generation invariants
     /// before reopening direct NPU TX (`SetDirect`).
+    ///
+    /// Distinguishes control-plane `deflink` invariants (`woe_setup_id`, `woe_setup_wcid`,
+    /// `fw_mld_idx`) from the data-plane direct target (`direct`, which may be the 5 GHz
+    /// `sec` link when `sta.direct_is_sec()`).
     fn wake_ready(
         cfg: &FwkConfig,
         peer: &PeerPsState,
@@ -948,10 +952,12 @@ impl PsEngineState {
         route_state: MloWoeRouteState,
     ) -> (bool, bool) {
         let def = &sta.def;
-        let base_live = def.wcid == peer.wcid
-            && def.has_flag(FWK_LINK_F_STA)
-            && !def.has_flag(FWK_LINK_F_DISABLED)
-            && !def.has_flag(FWK_LINK_F_OFFCHANNEL);
+        let direct_is_sec = peer.mlo && sta.direct_is_sec();
+        let direct = if direct_is_sec { &sta.sec } else { def };
+        let base_live = direct.wcid == peer.wcid
+            && direct.has_flag(FWK_LINK_F_STA)
+            && !direct.has_flag(FWK_LINK_F_DISABLED)
+            && !direct.has_flag(FWK_LINK_F_OFFCHANNEL);
         if !peer.mlo {
             let eff_mcu_ps = if peer.def_mcu_ps_ts_us != 0 {
                 peer.def_mcu_ps
@@ -966,37 +972,54 @@ impl PsEngineState {
 
         let setup_id = def.link_id;
         let sec_id = sta.seclink_id;
+        let def_bit = link_bit(setup_id);
         let single = (sec_id >= FWK_MAX_MLD_LINKS || sec_id == setup_id || sta.has_sec == 0)
-            && sta.sta_valid_links == link_bit(setup_id);
+            && sta.sta_valid_links == def_bit;
         let links_match = if single {
-            sta.sta_valid_links == link_bit(setup_id)
+            sta.sta_valid_links == def_bit && (sta.peer_mld_links & def_bit) == def_bit
         } else {
             sec_id < FWK_MAX_MLD_LINKS
-                && sta.sta_valid_links == (link_bit(setup_id) | link_bit(sec_id))
+                && sta.sta_valid_links == (def_bit | link_bit(sec_id))
+                && sta.peer_mld_links == sta.sta_valid_links
+        };
+        let def_ctrl_ok = def.has_flag(FWK_LINK_F_STA)
+            && def.has_flag(FWK_LINK_F_VALID)
+            && !def.has_flag(FWK_LINK_F_DISABLED)
+            && !def.has_flag(FWK_LINK_F_OFFCHANNEL)
+            && !def.has_flag(FWK_LINK_F_HW_KEY_NONZERO)
+            && def.has_flag(FWK_LINK_F_PTK_READY)
+            && def.has_flag(FWK_LINK_F_MLD_SECURE);
+        let direct_sec_ok = if direct_is_sec {
+            !single
+                && direct.has_flag(FWK_LINK_F_VALID)
+                && direct.link_id == sec_id
+                && !direct.has_flag(FWK_LINK_F_HW_KEY_NONZERO)
+                && direct.has_flag(FWK_LINK_F_PTK_READY)
+                && direct.has_flag(FWK_LINK_F_MLD_SECURE)
+                && route_state == MloWoeRouteState::DirectAwake
+        } else {
+            route_state == MloWoeRouteState::DirectAwake
+                || route_state == MloWoeRouteState::Controlled2gFallback
         };
         let mlo_ok = base_live
+            && def_ctrl_ok
+            && direct_sec_ok
             && sta.has_flag(FWK_STA_F_MLO)
             && sta.has_flag(FWK_STA_F_AUTHORIZED)
             && sta.has_flag(FWK_STA_F_DEFLINK_MATCH)
-            && def.has_flag(FWK_LINK_F_VALID)
             && setup_id < FWK_MAX_MLD_LINKS
             && setup_id == sta.deflink_id
-            && !def.has_flag(FWK_LINK_F_HW_KEY_NONZERO)
             && sta.woe_setup_id == sta.deflink_id
-            && sta.woe_setup_wcid == peer.wcid
-            && sta.fw_mld_idx == peer.wcid
+            && sta.woe_setup_wcid == def.wcid
+            && sta.fw_mld_idx == def.wcid
             && sta.fw_mld_link_id == setup_id
-            && sta.peer_mld_links == sta.sta_valid_links
             && links_match
-            && sta.sta_link_gen == sta.vif_link_gen
-            && def.has_flag(FWK_LINK_F_PTK_READY)
-            && def.has_flag(FWK_LINK_F_MLD_SECURE)
-            && (route_state == MloWoeRouteState::DirectAwake
-                || route_state == MloWoeRouteState::Controlled2gFallback);
+            && sta.sta_link_gen == sta.vif_link_gen;
         let arm_recheck = !mlo_ok
             && sta.has_flag(FWK_STA_F_MLO)
             && sta.has_flag(FWK_STA_F_AUTHORIZED)
-            && sta.woe_setup_wcid == peer.wcid;
+            && sta.woe_setup_wcid == def.wcid
+            && direct.wcid == peer.wcid;
         (mlo_ok, arm_recheck)
     }
 
@@ -1414,7 +1437,15 @@ impl PsEngineState {
         }
         let (asleep, route_state, _pace_ok, _hold_deadline) =
             Self::evaluate_effective_sleep(&cfg, peer, sta, setup_sleep_hint, now_us);
-        let blocked_fence = peer.mlo && route_state == MloWoeRouteState::Blocked;
+        // Pitfall #3 anti-flood invariant: when WOE1 direct targets 5 GHz `sec` and
+        // 5 GHz is asleep past hold while 2.4 GHz is awake (`Controlled2gFallback`),
+        // keep WOE1 IDM-fenced (`fence_only = true`) so NPU never blasts sleeping
+        // 5 GHz WCID, while leaving `asleep = false` so CPU Host TX drives awake 2.4 GHz
+        // without host PS throttling!
+        let blocked_fence = peer.mlo
+            && (route_state == MloWoeRouteState::Blocked
+                || (sta.direct_is_sec()
+                    && route_state == MloWoeRouteState::Controlled2gFallback));
         let want_fence = asleep || blocked_fence;
 
         // Bug 1B fix: If a wake arrives during the undispatched MLO grace window,
@@ -1757,8 +1788,11 @@ impl PsEngineState {
         }
         let (still_asleep, route_state, _pace_ok, _hold_dl) =
             Self::evaluate_effective_sleep(&cfg, peer, sta, false, now_us);
-        let still_want_fence =
-            still_asleep || (peer.mlo && route_state == MloWoeRouteState::Blocked);
+        let still_want_fence = still_asleep
+            || (peer.mlo
+                && (route_state == MloWoeRouteState::Blocked
+                    || (sta.direct_is_sec()
+                        && route_state == MloWoeRouteState::Controlled2gFallback)));
 
         // Blocker #2 fix: if RX PM=2 TTL expired on this tick and no other link is asleep,
         // execute the exact same wake transition as `tick_worker()` so the peer is never
@@ -1875,7 +1909,10 @@ impl PsEngineState {
         }
         let (live_asleep, route_state, pace_ok, hold_5g_deadline_us) =
             Self::evaluate_effective_sleep(&cfg, peer, sta, false, now_us);
-        let blocked_fence = peer.mlo && route_state == MloWoeRouteState::Blocked;
+        let blocked_fence = peer.mlo
+            && (route_state == MloWoeRouteState::Blocked
+                || (sta.direct_is_sec()
+                    && route_state == MloWoeRouteState::Controlled2gFallback));
         let live_want_fence = live_asleep || blocked_fence;
 
         if ttl_expired && !live_want_fence && peer.wanted_asleep {
@@ -2015,9 +2052,21 @@ impl PsEngineState {
         }
 
         // Check if a 5 GHz hold expired into controlled 2.4 GHz fallback.
+        // When `direct_is_sec`, WOE1 targets sleeping 5 GHz `sec` WCID, so we MUST
+        // escalate to `SetIdmFence` (never `SetDirect`) and let CPU Host TX serve 2.4 GHz!
         if peer.mode_applied == PeerHwMode::TcfPace5gHold
             && route_state == MloWoeRouteState::Controlled2gFallback
         {
+            if sta.direct_is_sec() {
+                peer.wanted_asleep = true;
+                peer.pending = false;
+                Self::clear_host_ps_fence(peer, out);
+                out.op = FwkPsOp::SetIdmFence;
+                out.eram_write_needed = 1;
+                out.action_flags |= FWK_ACT_SET_RECHECK;
+                out.reason_code = FWK_REASON_CONTROLLED_2G_FALLBACK;
+                return;
+            }
             peer.wanted_asleep = false;
             peer.woke_from_tcf = true;
             peer.pending = false;

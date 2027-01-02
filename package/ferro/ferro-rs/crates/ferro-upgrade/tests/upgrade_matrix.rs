@@ -772,8 +772,8 @@ fn manifest_contracts_web_vs_upgrade_split_and_unified_budgets() {
     // C) Tight tmpfs/RAM budget: skips binaries in-memory WITHOUT writing /etc/backup/upgrade-preserved-skipped.txt to live sysroot!
     write_file(
         &root.join("proc/meminfo"),
-        b"MemTotal:        131072 kB\nMemAvailable:     66000 kB\n",
-    ); // 64.45 MiB avail - 64 MiB reserve = ~0.45 MiB -> fits lucky/geo? Wait: add 10 MiB staged_fw_bytes -> 0 budget!
+        b"MemTotal:        131072 kB\nMemAvailable:     24000 kB\n",
+    ); // 23.4 MiB avail < 24 MiB reserve -> 0 budget!
     let tight_opts = PackOptions {
         sysroot: root.clone(),
         profile: BackupProfile::Upgrade,
@@ -1731,7 +1731,7 @@ fn upgrade_retains_explicit_keepd_custom_geo_mmdb_within_budget_and_records_skip
     //    recorded cleanly in `skipped` and `geo_assets` with `status = "skipped"`.
     write_file(
         &root.join("proc/meminfo"),
-        b"MemTotal:        131072 kB\nMemAvailable:     66000 kB\n",
+        b"MemTotal:        131072 kB\nMemAvailable:     24000 kB\n",
     );
     let tight_opts = PackOptions {
         sysroot: root.clone(),
@@ -1930,4 +1930,168 @@ fn issue26_ota_preserves_iptv_playlists_and_mihomo_on_512m_ram_budget() {
 
     let _ = fs::remove_dir_all(&root);
     let _ = fs::remove_dir_all(&dst);
+}
+
+#[test]
+fn lucky_preserve_budget_decoupling_s_only_init_nonstandard_paths_and_no_double_pack() {
+    use std::os::unix::fs::{symlink, PermissionsExt};
+    let set_exec = |p: &Path| {
+        fs::set_permissions(p, fs::Permissions::from_mode(0o755)).unwrap();
+    };
+    let mib: u64 = 1024 * 1024;
+    let make_elf = |size: usize, fill: u8| {
+        let mut buf = vec![fill; size];
+        buf[0..4].copy_from_slice(b"\x7fELF");
+        buf[4] = 2;
+        buf[5] = 1;
+        buf
+    };
+
+    // 1. 512M board running mihomo (MemAvailable=80 MiB, /tmp=150 MiB, staged_fw=34 MiB):
+    //    BOTH mihomo (35 MiB) AND lucky (25 MiB) MUST be preserved simultaneously without
+    //    dropping lucky to `low_tmp_budget`, and S99lucky without K*lucky MUST NOT be added
+    //    to `disabled_services` / `10_disable_services`!
+    let root = temp_dir("lucky_512m_s_only");
+    write_file(
+        &root.join("lib/upgrade/keep.d/ferro-core"),
+        b"/etc/config/lucky\n/etc/lucky/\n/etc/config/lucky.daji/\n/etc/mihomo/config.yaml\n",
+    );
+    write_file(&root.join("etc/mihomo/config.yaml"), b"mode: rule\n");
+    write_file(&root.join("etc/lucky/lucky.conf"), b"{\"BaseConfigure\":{\"AdminWebListenPort\":16601}}\n");
+    write_file(&root.join("etc/config/lucky.daji/extra.conf"), b"daji=1\n");
+    write_file(
+        &root.join("proc/meminfo"),
+        format!("MemTotal:        381320 kB\nMemAvailable:    {} kB\n", 80 * 1024).as_bytes(),
+    );
+    write_file(
+        &root.join("tmp/.ferro_tmp_avail_bytes"),
+        (150 * mib).to_string().as_bytes(),
+    );
+    // 256M+ UBIFS with 120 MiB free data budget
+    write_file(&root.join("sys/class/ubi/ubi0/eraseblock_size"), b"131072\n");
+    write_file(&root.join("sys/class/ubi/ubi0/avail_eraseblocks"), b"100\n");
+    write_file(&root.join("sys/class/ubi/ubi0_0/name"), b"rootfs\n");
+    write_file(&root.join("sys/class/ubi/ubi0_0/reserved_ebs"), b"240\n");
+    write_file(&root.join("sys/class/ubi/ubi0_1/name"), b"rootfs_data\n");
+    write_file(&root.join("sys/class/ubi/ubi0_1/reserved_ebs"), b"1024\n");
+
+    write_file(&root.join("usr/bin/mihomo"), &make_elf((35 * mib) as usize, b'M'));
+    write_file(&root.join("usr/bin/lucky"), &make_elf((25 * mib) as usize, b'L'));
+    write_file(
+        &root.join("etc/init.d/mihomo"),
+        b"#!/bin/sh /etc/rc.common\nSTART=99\nSTOP=10\n",
+    );
+    write_file(
+        &root.join("etc/init.d/lucky"),
+        b"#!/bin/sh /etc/rc.common\nSTART=99\nSTOP=10\n",
+    );
+    set_exec(&root.join("etc/init.d/mihomo"));
+    set_exec(&root.join("etc/init.d/lucky"));
+    fs::create_dir_all(root.join("etc/rc.d")).unwrap();
+    // Both S99mihomo+K10mihomo, but ONLY S99lucky (missing K10lucky!) — third-party lucky script case!
+    symlink("../init.d/mihomo", root.join("etc/rc.d/S99mihomo")).unwrap();
+    symlink("../init.d/mihomo", root.join("etc/rc.d/K10mihomo")).unwrap();
+    symlink("../init.d/lucky", root.join("etc/rc.d/S99lucky")).unwrap();
+
+    let sum = pack_to_file(
+        &root.join("lucky-512m.tgz"),
+        &PackOptions {
+            sysroot: root.clone(),
+            profile: BackupProfile::Upgrade,
+            staged_fw_bytes: 34 * mib,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    let mh = sum.pkg_manifest.raw_binaries.iter().find(|r| r.id == "mihomo").unwrap();
+    let lk = sum.pkg_manifest.raw_binaries.iter().find(|r| r.id == "lucky").unwrap();
+    assert_eq!(mh.status, "preserved", "mihomo skipped: {:?}", sum.manifest.skipped);
+    assert_eq!(lk.status, "preserved", "lucky skipped: {:?}", sum.manifest.skipped);
+    assert!(lk.enabled, "S99lucky without K10lucky must mark lucky enabled=true");
+    assert!(
+        !sum.pkg_manifest.disabled_services.iter().any(|s| s == "lucky"),
+        "S99lucky without K10lucky must NEVER be added to disabled_services: {:?}",
+        sum.pkg_manifest.disabled_services
+    );
+    assert!(sum.manifest.entries.iter().any(|e| e.path == "etc/config/lucky.daji/extra.conf"));
+    let _ = fs::remove_dir_all(&root);
+
+    // 2. Non-standard `/etc/lucky/lucky` + symlink `/usr/bin/lucky -> /etc/lucky/lucky`:
+    //    MUST NOT double-pack in keep.d + raw_binaries, and WebConfig MUST exclude the binary!
+    let root2 = temp_dir("lucky_etc_nodupe");
+    write_file(&root2.join("lib/upgrade/keep.d/ferro-core"), b"/etc/lucky/\n");
+    write_file(&root2.join("etc/lucky/lucky.conf"), b"{}\n");
+    write_file(&root2.join("etc/lucky/lucky"), &make_elf(64 * 1024, b'E'));
+    fs::create_dir_all(root2.join("usr/bin")).unwrap();
+    symlink("../../etc/lucky/lucky", root2.join("usr/bin/lucky")).unwrap();
+    write_file(&root2.join("etc/config/lucky"), b"config lucky 'main'\n\toption enabled '1'\n");
+    write_file(
+        &root2.join("proc/meminfo"),
+        b"MemTotal:        381320 kB\nMemAvailable:    200000 kB\n",
+    );
+
+    let sum2 = pack_to_file(
+        &root2.join("etc-lucky-up.tgz"),
+        &PackOptions {
+            sysroot: root2.clone(),
+            profile: BackupProfile::Upgrade,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let lucky_rbs: Vec<_> = sum2.pkg_manifest.raw_binaries.iter().filter(|r| r.id == "lucky").collect();
+    assert_eq!(lucky_rbs.len(), 1, "symlinked /usr/bin/lucky -> /etc/lucky/lucky must deduplicate to 1 raw_binary entry: {lucky_rbs:?}");
+    assert!(lucky_rbs[0].enabled, "UCI option enabled '1' must mark lucky enabled=true");
+    let lucky_tar_count = sum2.manifest.entries.iter().filter(|e| e.path.ends_with("/lucky")).count();
+    assert_eq!(lucky_tar_count, 1, "binary must appear exactly once in archive (no keep.d double-pack)");
+    assert!(sum2.manifest.entries.iter().any(|e| e.path == "etc/lucky/lucky.conf"));
+
+    // WebConfig must exclude /etc/lucky/lucky binary while keeping /etc/lucky/lucky.conf
+    let web2 = pack_to_file(
+        &root2.join("etc-lucky-web.tgz"),
+        &PackOptions {
+            sysroot: root2.clone(),
+            profile: BackupProfile::WebConfig,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(!web2.manifest.entries.iter().any(|e| e.path == "etc/lucky/lucky"));
+    assert!(web2.manifest.entries.iter().any(|e| e.path == "etc/lucky/lucky.conf"));
+    assert!(web2.pkg_manifest.raw_binaries.iter().any(|r| r.id == "lucky" && r.status == "excluded_web_backup"));
+    let _ = fs::remove_dir_all(&root2);
+
+    // 3. Custom binary path referenced in `/etc/init.d/lucky` (e.g. `PROG=/opt/daji/lucky`),
+    //    preceded by `mkdir -p /etc/lucky` and `[ -d /etc/lucky ]` — MUST NOT be hijacked by `/etc/lucky`!
+    let root3 = temp_dir("lucky_custom_init_path");
+    fs::create_dir_all(root3.join("etc/lucky")).unwrap();
+    write_file(&root3.join("opt/daji/lucky"), &make_elf(32 * 1024, b'D'));
+    write_file(
+        &root3.join("etc/init.d/lucky"),
+        b"#!/bin/sh /etc/rc.common\nSTART=99\nmkdir -p /etc/lucky\n[ -d /etc/lucky ] || exit 1\nPROG=/opt/daji/lucky\n",
+    );
+    set_exec(&root3.join("etc/init.d/lucky"));
+    write_file(&root3.join("etc/ferro/app-lucky.json"), b"{\"enabled\":true}\n");
+    write_file(
+        &root3.join("proc/meminfo"),
+        b"MemTotal:        381320 kB\nMemAvailable:    200000 kB\n",
+    );
+
+    let sum3 = pack_to_file(
+        &root3.join("custom-lucky.tgz"),
+        &PackOptions {
+            sysroot: root3.clone(),
+            profile: BackupProfile::Upgrade,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let custom_lk = sum3.pkg_manifest.raw_binaries.iter().find(|r| r.id == "lucky").expect("custom lucky binary discovered");
+    assert_eq!(custom_lk.path, "/opt/daji/lucky");
+    assert_eq!(custom_lk.status, "preserved");
+    assert!(custom_lk.enabled, "app-lucky.json enabled:true must keep lucky enabled");
+    assert!(!sum3.pkg_manifest.disabled_services.iter().any(|s| s == "lucky"));
+    assert!(sum3.manifest.entries.iter().any(|e| e.path == "opt/daji/lucky"));
+    let _ = fs::remove_dir_all(&root3);
 }

@@ -273,11 +273,67 @@ pub(super) fn handle_aria2_post(
     })
 }
 
+pub(super) const LUCKY_BIN_CANDIDATES: &[&str] = &[
+    "/usr/bin/lucky",
+    "/usr/sbin/lucky",
+    "/usr/local/bin/lucky",
+    "/usr/local/lucky/lucky",
+    "/opt/lucky/lucky",
+    "/etc/lucky/lucky",
+];
+
+pub(super) const LUCKY_SAVED_CONFIG_PATHS: &[&str] = &[
+    "/etc/lucky/lucky.conf",
+    "/etc/config/lucky",
+    "/etc/config/lucky.daji/lucky.conf",
+    "/etc/ferro/app-lucky.json",
+];
+
+/// Locate the installed Lucky binary across standard, one-click script, and `/etc/init.d/lucky` custom paths.
+pub(super) fn find_lucky_binary(sysroot: Option<&Path>) -> Option<String> {
+    if let Some(p) = first_existing_path(sysroot, LUCKY_BIN_CANDIDATES) {
+        return Some(p);
+    }
+    let root = sysroot.unwrap_or_else(|| Path::new("/"));
+    let custom = ferro_pkg_restore::raw_bin::extract_lucky_bin_from_init(root)?;
+    if resolve_path(sysroot, &custom).is_file() {
+        Some(custom)
+    } else {
+        None
+    }
+}
+
+fn has_lucky_rc_start_link(sysroot: Option<&Path>) -> bool {
+    let rc_dir = resolve_path(sysroot, "/etc/rc.d");
+    let Ok(rd) = fs::read_dir(&rc_dir) else {
+        return false;
+    };
+    rd.flatten().any(|ent| {
+        let name = ent.file_name();
+        let s = name.to_string_lossy();
+        s.starts_with('S')
+            && s.ends_with("lucky")
+            && s.len() > 6
+            && s[1..s.len() - 5].bytes().all(|b| b.is_ascii_digit())
+    })
+}
+
+fn lucky_config_dir(sysroot: Option<&Path>) -> &'static str {
+    if !resolve_path(sysroot, "/etc/lucky/lucky.conf").is_file()
+        && resolve_path(sysroot, "/etc/config/lucky.daji").is_dir()
+    {
+        "/etc/config/lucky.daji"
+    } else {
+        "/etc/lucky"
+    }
+}
+
 pub(super) fn load_lucky_enabled(sysroot: Option<&Path>) -> bool {
     let raw = fs::read_to_string(resolve_path(sysroot, "/etc/ferro/app-lucky.json")).unwrap_or_default();
-    JsonParser::parse(&raw)
-        .and_then(|r| r.get("enabled").and_then(|v| v.as_bool_flex()))
-        .unwrap_or(false)
+    if let Some(v) = JsonParser::parse(&raw).and_then(|r| r.get("enabled").and_then(|v| v.as_bool_flex())) {
+        return v;
+    }
+    has_lucky_rc_start_link(sysroot)
 }
 
 fn save_lucky_meta(sysroot: Option<&Path>, enabled: bool) -> Result<(), String> {
@@ -296,7 +352,7 @@ pub(super) fn restore_lucky_on_boot(sysroot: Option<&Path>) {
     if sysroot.is_some() || !load_lucky_enabled(None) {
         return;
     }
-    let Some(bin) = first_existing_path(None, &["/usr/bin/lucky", "/usr/sbin/lucky"]) else {
+    let Some(bin) = find_lucky_binary(None) else {
         return;
     };
     if scan_proc_for_names(Path::new("/proc"), &["lucky"]).is_some() {
@@ -309,10 +365,11 @@ pub(super) fn restore_lucky_on_boot(sysroot: Option<&Path>) {
             return;
         }
     }
-    let _ = fs::create_dir_all("/etc/lucky");
+    let cfg_dir = lucky_config_dir(None);
+    let _ = fs::create_dir_all(cfg_dir);
     let _ = spawn_detached_logged(
         &bin,
-        &["-cd", "/etc/lucky"],
+        &["-cd", cfg_dir],
         "/tmp/ferro-proxy-lucky.log",
         "/var/run/ferro-lucky.pid",
     );
@@ -334,7 +391,7 @@ pub(super) fn handle_lucky_post(
     let want_enabled = action != "stop";
     let applied_live = if sysroot.is_none() {
         let init_exists = Path::new("/etc/init.d/lucky").exists();
-        let bin_opt = first_existing_path(None, &["/usr/bin/lucky", "/usr/sbin/lucky"]);
+        let bin_opt = find_lucky_binary(None);
         if action == "stop" {
             {
                 let _guard = lock_store();
@@ -365,10 +422,11 @@ pub(super) fn handle_lucky_post(
                 }
             } else {
                 stop_by_pidfile_or_proc("/var/run/ferro-lucky.pid", &["lucky"]);
-                let _ = fs::create_dir_all("/etc/lucky");
+                let cfg_dir = lucky_config_dir(None);
+                let _ = fs::create_dir_all(cfg_dir);
                 if let Err(e) = spawn_detached_logged(
                     &bin,
-                    &["-cd", "/etc/lucky"],
+                    &["-cd", cfg_dir],
                     "/tmp/ferro-proxy-lucky.log",
                     "/var/run/ferro-lucky.pid",
                 ) {

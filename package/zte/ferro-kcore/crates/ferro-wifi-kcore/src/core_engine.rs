@@ -1196,4 +1196,262 @@ mod proof_tests {
         assert!(ps.unbind_peer(TEST_VPORT, DEF_5G_WCID, TEST_MAC));
         assert!(ps.earliest_due_us(1_000).is_none());
     }
+
+    // -----------------------------------------------------------------------
+    // PROOF 7: P0-A MLO 5 GHz Preferred Direct Binding (def=2.4G, sec=5G)
+    //          covering Pitfalls #2, #3, #4, #5, #6 + Xiaomi def=5G zero regression
+    // -----------------------------------------------------------------------
+    fn make_2g_def_5g_sec_mlo_sta() -> FwkStaSnap {
+        let link_flags = FWK_LINK_F_VALID
+            | FWK_LINK_F_STA
+            | FWK_LINK_F_PTK_READY
+            | FWK_LINK_F_MLD_SECURE
+            | FWK_LINK_F_BEACON_OK
+            | FWK_LINK_F_HE_CAP
+            | FWK_LINK_F_EHT_CAP
+            | FWK_LINK_F_CHAN_MATCH
+            | FWK_LINK_F_BSSID_VALID
+            | FWK_LINK_F_PEER_ADDR_VALID;
+
+        let mut def = FwkLinkSnap::empty();
+        def.wcid = 2; // 2.4 GHz setup/deflink WCID (e.g. Apple MLD associated on 2.4G)
+        def.ps_span = 520;
+        def.rssi_dbm = -48;
+        def.link_id = 0;
+        def.band_idx = FWK_BAND_2G;
+        def.bss_idx = 0;
+        def.flags = link_flags;
+
+        let mut sec = FwkLinkSnap::empty();
+        sec.wcid = 131; // 5 GHz partner WCID
+        sec.ps_span = 520;
+        sec.rssi_dbm = -52;
+        sec.link_id = 1;
+        sec.band_idx = FWK_BAND_5G;
+        sec.bss_idx = 1;
+        sec.flags = link_flags;
+
+        let mut sta = FwkStaSnap::empty();
+        sta.def = def;
+        sta.sec = sec;
+        sta.flags = FWK_STA_F_MLO
+            | FWK_STA_F_VIF_IS_MLD
+            | FWK_STA_F_VIF_IS_AP
+            | FWK_STA_F_ENCAP_OFFLOAD
+            | FWK_STA_F_WME
+            | FWK_STA_F_AUTHORIZED
+            | FWK_STA_F_MLO_PENDING
+            | FWK_STA_F_HW_READY
+            | FWK_STA_F_IS_MT7990
+            | FWK_STA_F_TARGET_ELIGIBLE
+            | FWK_STA_F_DISTINCT_LINK_ADDRS
+            | FWK_STA_F_SETUP_BSSID_MATCH
+            | FWK_STA_F_SEC_BSSID_MATCH
+            | FWK_STA_F_DEFLINK_MATCH;
+        sta.sta_link_gen = 1;
+        sta.vif_link_gen = 1;
+        sta.vif_beacon_gen = 1;
+        sta.ser_epoch = 1;
+        sta.sta_valid_links = 0b11;
+        sta.vif_valid_links = 0b11;
+        sta.vif_active_links = 0b11;
+        sta.peer_mld_links = 0b11;
+        sta.woe_setup_wcid = 2;
+        sta.fw_mld_idx = 2;
+        sta.deflink_id = 0;
+        sta.seclink_id = 1;
+        sta.woe_setup_id = 0;
+        sta.fw_mld_link_id = 0;
+        sta.fw_sec_link_id = 1;
+        sta.has_sec = 1;
+        sta
+    }
+
+    #[test]
+    fn p0a_mlo_2g_setup_prefers_5g_direct_and_avoids_all_6_pitfalls() {
+        let cfg = FwkConfig::default_ferro();
+        let base = make_2g_def_5g_sec_mlo_sta();
+
+        // 1. Happy path: def=2.4G (wcid=2), sec=5G (wcid=131) -> admits 5G WOE1 direct!
+        let adm = evaluate_admission(&cfg, &base);
+        assert_eq!(adm.admitted, 1);
+        assert_eq!(adm.errno, FWK_OK);
+        assert_eq!(adm.setup_wcid, 131);
+        assert_eq!(adm.band_idx, FWK_BAND_5G);
+        assert_eq!(adm.bss_idx, 1);
+
+        // 2. Pitfall #4: 5G sec BSSID mismatch -> rejected (never publishes stale 2.4G BSSID).
+        let mut bad_sec_bssid = base;
+        bad_sec_bssid.flags &= !FWK_STA_F_SEC_BSSID_MATCH;
+        let adm_bad_bssid = evaluate_admission(&cfg, &bad_sec_bssid);
+        assert_eq!(adm_bad_bssid.admitted, 0);
+        assert_eq!(adm_bad_bssid.reason, FWK_ADMIT_BSSID_MISMATCH);
+
+        // 3. Pitfall #6: 5G sec transiently missing PTK_READY or MLD_SECURE (AUTHORIZE race)
+        //    -> returns -EAGAIN to trigger woe_retry instead of pinning to 2.4G!
+        for missing in [FWK_LINK_F_PTK_READY, FWK_LINK_F_MLD_SECURE, FWK_LINK_F_CHAN_MATCH] {
+            let mut race = base;
+            race.sec.flags &= !missing;
+            let res = evaluate_admission(&cfg, &race);
+            assert_eq!(res.admitted, 0);
+            assert_eq!(res.errno, FWK_EAGAIN);
+            assert_eq!(res.reason, FWK_ADMIT_MLO_SEC_LINK_INVALID);
+        }
+
+        // 4. Round-1 P1-1: 5G transiently unavailable (CSA / offchannel / !BEACON_OK)
+        //    MUST return -EAGAIN instead of pinning onto 2.4G WOE0, so once 5G recovers
+        //    the STA immediately admits straight onto 5G WOE1!
+        {
+            let mut csa = base;
+            csa.sec.flags |= FWK_LINK_F_CSA_ACTIVE;
+            let res = evaluate_admission(&cfg, &csa);
+            assert_eq!(res.admitted, 0);
+            assert_eq!(res.errno, FWK_EAGAIN);
+            assert_eq!(res.reason, FWK_ADMIT_MLO_SEC_LINK_INVALID);
+
+            // Once CSA clears -> immediately admits onto 5G WOE1 (wcid=131, band=1)!
+            csa.sec.flags &= !FWK_LINK_F_CSA_ACTIVE;
+            let res_rec = evaluate_admission(&cfg, &csa);
+            assert_eq!(res_rec.admitted, 1);
+            assert_eq!(res_rec.setup_wcid, 131);
+            assert_eq!(res_rec.band_idx, FWK_BAND_5G);
+
+            let mut offch = base;
+            offch.sec.flags |= FWK_LINK_F_OFFCHANNEL;
+            let res2 = evaluate_admission(&cfg, &offch);
+            assert_eq!(res2.admitted, 0);
+            assert_eq!(res2.errno, FWK_EAGAIN);
+            assert_eq!(res2.reason, FWK_ADMIT_MLO_SEC_LINK_INVALID);
+
+            let mut nobcn = base;
+            nobcn.sec.flags &= !FWK_LINK_F_BEACON_OK;
+            let res3 = evaluate_admission(&cfg, &nobcn);
+            assert_eq!(res3.admitted, 0);
+            assert_eq!(res3.errno, FWK_EAGAIN);
+            assert_eq!(res3.reason, FWK_ADMIT_MLO_SEC_LINK_INVALID);
+        }
+
+        // 4b. Round-1 P1-3: Unbound (woe_vport == 0, woe_direct_id == UNSPECIFIED) pre-admit
+        //     route evaluation for dual-link 2.4G-setup + 5G-partner:
+        //     - 2.4G asleep + 5G awake (even with pair == false) -> DirectAwake (never blocks 5G retry/upgrade!)
+        //     - 5G asleep + 2.4G awake -> Controlled2gFallback (never spins woe_rekey_work!)
+        {
+            let mut pre = base;
+            pre.def.woe_vport = 0;
+            pre.woe_direct_id = FWK_LINK_UNSPECIFIED;
+            pre.def.flags |= FWK_LINK_F_MCU_PS;
+            pre.sec.flags &= !FWK_LINK_F_MCU_PS;
+            pre.def.ps_span = 0;
+            pre.sec.ps_span = 0;
+            let mut pre_hyst = MloLinkHysteresis::empty();
+            let ev_pre_5g_awake = mlo_evaluate_woe_route(&mut pre_hyst, &cfg, &pre, true, 5_000);
+            assert_eq!(ev_pre_5g_awake.state, MloWoeRouteState::DirectAwake);
+
+            pre.def.flags &= !FWK_LINK_F_MCU_PS;
+            pre.sec.flags |= FWK_LINK_F_MCU_PS;
+            let ev_pre_5g_sleep = mlo_evaluate_woe_route(&mut pre_hyst, &cfg, &pre, false, 6_000);
+            assert_eq!(ev_pre_5g_sleep.state, MloWoeRouteState::Controlled2gFallback);
+        }
+
+        // 5. Pitfall #5 (5G partner link removed while keeping deflink anchor in peer_mld_links):
+        //    single-link 2.4G MLO safely falls back to 2.4G WOE0!
+        {
+            let mut single_after_rem = base;
+            single_after_rem.has_sec = 0;
+            single_after_rem.seclink_id = 0;
+            single_after_rem.sta_valid_links = 0b01;
+            single_after_rem.peer_mld_links = 0b11; // PEER_MLD_INFO stays anchored from assoc
+            let res = evaluate_admission(&cfg, &single_after_rem);
+            assert_eq!(res.admitted, 1);
+            assert_eq!(res.setup_wcid, 2);
+            assert_eq!(res.band_idx, FWK_BAND_2G);
+            assert_eq!(res.bss_idx, 0);
+        }
+
+        // 6. Pitfall #2 & #3: PS engine bound to 5G direct (wcid=131, band=1) while
+        //    control plane stays on 2.4G def (wcid=2, setup_id=0).
+        let mut sta = base;
+        sta.woe_direct_id = 1;
+        sta.woe_direct_band = FWK_BAND_5G;
+        assert!(sta.direct_is_sec());
+        assert_eq!(sta.direct_link().wcid, 131);
+
+        let mut ps = PsEngineState::new_const(cfg);
+        assert!(ps.bind_peer(TEST_VPORT, 131, FWK_BAND_5G, TEST_MAC, true, 1, true, 1_000));
+        let mut act = FwkPsAction::noop(TEST_VPORT);
+
+        // Initial bind starts fenced; wake_ready MUST validate control-plane def (wcid=2)
+        // AND data-plane direct sec (wcid=131) and transition to SetDirect!
+        ps.on_ps_event(TEST_VPORT, false, 2_000, &sta, &mut act);
+        let wake_act = drive_op(&mut ps, 2_000, &sta, &clean_hw_snap(0, 0));
+        assert_eq!(wake_act.op, FwkPsOp::SetDirect);
+        assert_eq!(ps.peer(TEST_VPORT).unwrap().mode_applied, PeerHwMode::Direct);
+
+        // Pitfall #2: 2.4G def sleeps while 5G direct (sec) stays awake, EVEN with pair=false
+        // (ps_span=0) -> MUST stay DirectAwake (never fence awake 5G WOE1)!
+        sta.def.flags |= FWK_LINK_F_MCU_PS;
+        sta.def.ps_span = 0;
+        sta.sec.ps_span = 0;
+        ps.on_mcu_ps_sync(TEST_VPORT, false, true, 10_000, 10_000, &sta, &mut act);
+        assert!(!ps.peer(TEST_VPORT).unwrap().wanted_asleep);
+        assert_eq!(ps.peer(TEST_VPORT).unwrap().mode_applied, PeerHwMode::Direct);
+        let mut hyst = MloLinkHysteresis::empty();
+        let ev_2g_sleep = mlo_evaluate_woe_route(&mut hyst, &cfg, &sta, true, 10_000);
+        assert_eq!(ev_2g_sleep.state, MloWoeRouteState::DirectAwake);
+
+        // Pitfall #3 (ANTI-FLOOD): 5G direct (sec) sleeps while 2.4G def is awake!
+        // With default primary_5g_hold_us=0, WOE1 MUST IMMEDIATELY SetIdmFence
+        // (NEVER SetDirect into sleeping 5G wcid=131!) and MUST NOT throttle Host TX
+        // (`tx_inflight_limit == 0`, so CPU Host TX drives awake 2.4G at full speed)!
+        sta.def.flags &= !FWK_LINK_F_MCU_PS;
+        sta.sec.flags |= FWK_LINK_F_MCU_PS;
+        sta.def.ps_span = 520;
+        sta.sec.ps_span = 520;
+        ps.on_mcu_ps_sync(TEST_VPORT, false, false, 20_000, 20_000, &sta, &mut act);
+        ps.on_mcu_ps_sync(TEST_VPORT, true, true, 20_000, 20_000, &sta, &mut act);
+        assert!(ps.peer(TEST_VPORT).unwrap().wanted_asleep);
+        assert_eq!(ps.peer(TEST_VPORT).unwrap().tx_inflight_limit, 0);
+        assert!(!ps.peer(TEST_VPORT).unwrap().grace_active);
+        let fence_act = drive_op(&mut ps, 20_000, &sta, &clean_hw_snap(0, 0));
+        assert_eq!(fence_act.op, FwkPsOp::SetIdmFence);
+        assert_eq!(ps.peer(TEST_VPORT).unwrap().mode_applied, PeerHwMode::IdmFence);
+
+        // Even after >= 50 ms of 5G sleep (2.4G still awake), WOE1 stays fenced!
+        ps.tick_worker(TEST_VPORT, 70_000, &sta, &clean_hw_snap(0, 0), &mut act);
+        assert_eq!(act.op, FwkPsOp::Noop);
+        assert_eq!(ps.peer(TEST_VPORT).unwrap().mode_applied, PeerHwMode::IdmFence);
+
+        // 5G direct wakes up -> immediately releases IDM fence back to 5G WOE1 Direct!
+        sta.sec.flags &= !FWK_LINK_F_MCU_PS;
+        ps.on_mcu_ps_sync(TEST_VPORT, true, false, 80_000, 80_000, &sta, &mut act);
+        assert!(!ps.peer(TEST_VPORT).unwrap().wanted_asleep);
+        let unwake_act = drive_op(&mut ps, 80_000, &sta, &clean_hw_snap(0, 0));
+        assert_eq!(unwake_act.op, FwkPsOp::SetDirect);
+        assert_eq!(ps.peer(TEST_VPORT).unwrap().mode_applied, PeerHwMode::Direct);
+
+        // 7. Pitfall #3 with optional primary_5g_hold_us=32ms + TCF pacing enabled:
+        //    <32ms enters TcfPace5gHold; at >=32ms escalates to SetIdmFence (NEVER SetDirect)!
+        let mut hold_cfg = cfg;
+        hold_cfg.primary_5g_hold_us = 32_000;
+        hold_cfg.flags |= FWK_CFG_MLO_TCF_DOZE;
+        let mut ps_hold = PsEngineState::new_const(hold_cfg);
+        assert!(ps_hold.bind_peer(TEST_VPORT, 131, FWK_BAND_5G, TEST_MAC, true, 1, false, 1_000));
+        sta.sec.flags |= FWK_LINK_F_MCU_PS;
+        ps_hold.on_mcu_ps_sync(TEST_VPORT, true, true, 100_000, 100_000, &sta, &mut act);
+        let pace = drive_op(&mut ps_hold, 105_000, &sta, &clean_hw_snap(0, 0));
+        assert_eq!(pace.op, FwkPsOp::SetTcfPace);
+        assert_eq!(ps_hold.peer(TEST_VPORT).unwrap().mode_applied, PeerHwMode::TcfPace5gHold);
+        let esc = drive_op(&mut ps_hold, 132_000, &sta, &clean_hw_snap(0, 0));
+        assert_eq!(esc.op, FwkPsOp::SetIdmFence);
+        assert_eq!(ps_hold.peer(TEST_VPORT).unwrap().mode_applied, PeerHwMode::IdmFence);
+        assert_eq!(ps_hold.peer(TEST_VPORT).unwrap().tx_inflight_limit, 0);
+
+        // 8. Xiaomi zero-regression: def=5G (wcid=128), sec=2.4G (wcid=2) still binds def=128!
+        let xiaomi = make_valid_dual_mlo_sta();
+        let x_adm = evaluate_admission(&cfg, &xiaomi);
+        assert_eq!(x_adm.admitted, 1);
+        assert_eq!(x_adm.setup_wcid, DEF_5G_WCID);
+        assert_eq!(x_adm.band_idx, FWK_BAND_5G);
+        assert_eq!(x_adm.bss_idx, 1);
+    }
 }

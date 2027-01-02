@@ -15,6 +15,9 @@ use std::time::Duration;
 
 use ferro_common::atomic_io::ensure_dir;
 use ferro_common::flock::FileLock;
+use ferro_ota::board::{
+    required_ota_mem_bytes, required_ota_tmp_bytes, RAM_GUARD_HEADROOM_BYTES,
+};
 use ferro_ota::sha256::{is_valid_sha256_hex, sha256_file, sha256_hex_eq};
 use ferro_sys::json::JsonWriter;
 use ferro_sys::libc_ffi::monotonic_ms;
@@ -28,7 +31,7 @@ use crate::receipt::{
 use crate::snapshot::BoardCapabilities;
 
 pub(super) const OTA_UPLOAD_MAX_TOTAL_BYTES: u64 = 64 * 1024 * 1024;
-const OTA_HEADROOM_BYTES: u64 = 48 * 1024 * 1024;
+const OTA_HEADROOM_BYTES: u64 = RAM_GUARD_HEADROOM_BYTES;
 const OTA_FLASH_ERR_LOG_PATH: &str = "/tmp/ferro-flash-err.log";
 pub(super) const OTA_UPLOAD_PART_NAME: &str = "ferro-upload.bin.part";
 pub(super) const OTA_UPLOAD_FINAL_NAME: &str = "ferro-firmware.bin";
@@ -39,12 +42,22 @@ const OTA_HANDOFF_REL: &str = "zte-ota/handoff.json";
 
 static OTA_UPLOAD_LOCK: Mutex<()> = Mutex::new(());
 
-/// Unified RAM / tmpfs headroom matching `zte-ota/src/board.rs::evaluate_ram_guard`:
-/// `2 * image_size + 48 MiB` (staged archive + extracted parts + stage2 ramroot).
+/// Required `/tmp` tmpfs headroom before upload (`staged = false`: `2 * image_size + 24 MiB`)
+/// or before flash (`staged = true`: `1 * image_size + 24 MiB`), matching `ferro-ota`.
+pub(super) fn required_ota_tmp_headroom_bytes(image_size: u64, staged: bool) -> u64 {
+    required_ota_tmp_bytes(image_size, staged)
+}
+
+/// Required `MemAvailable` headroom before upload (`staged = false`: `1 * image_size + 24 MiB`)
+/// or before flash (`staged = true`: `24 MiB`), matching `ferro-ota`.
+pub(super) fn required_ota_mem_headroom_bytes(image_size: u64, staged: bool) -> u64 {
+    required_ota_mem_bytes(image_size, staged)
+}
+
+/// Backward-compatible alias for pre-upload `/tmp` headroom (`2 * image_size + 24 MiB`).
+#[cfg(test)]
 pub(super) fn required_ota_headroom_bytes(image_size: u64) -> u64 {
-    image_size
-        .saturating_mul(2)
-        .saturating_add(OTA_HEADROOM_BYTES)
+    required_ota_tmp_headroom_bytes(image_size, false)
 }
 
 pub(super) fn ota_tx_lock_path(work_dir: &Path) -> PathBuf {
@@ -255,6 +268,26 @@ pub(super) fn ota_upload_impl(
     avail_bytes_override: Option<u64>,
     sysupgrade_tester: fn(&Path) -> (bool, String),
 ) -> HttpResponse {
+    ota_upload_impl_with_guards(
+        req,
+        board,
+        request_id,
+        work_dir,
+        avail_bytes_override,
+        None,
+        sysupgrade_tester,
+    )
+}
+
+pub(super) fn ota_upload_impl_with_guards(
+    req: &HttpRequest,
+    board: &BoardCapabilities,
+    request_id: &str,
+    work_dir: &Path,
+    tmp_avail_override: Option<u64>,
+    mem_avail_override: Option<u64>,
+    sysupgrade_tester: fn(&Path) -> (bool, String),
+) -> HttpResponse {
     if board.nand_read_only_guard {
         return HttpResponse::error_json(
             403,
@@ -392,36 +425,43 @@ pub(super) fn ota_upload_impl(
         // measuring tmpfs/RAM headroom so abandoned downloads never cause false 503s.
         clean_stale_ota_staging_files(work_dir);
 
-        let needed = required_ota_headroom_bytes(total);
-        let avail_opt = avail_bytes_override.or_else(|| crate::live_hw::fs_avail_bytes(work_dir));
-        if let Some(avail) = avail_opt {
-            if avail < needed {
-                let need_mib = (needed + (1024 * 1024 - 1)) / (1024 * 1024);
+        let headroom_mib = OTA_HEADROOM_BYTES / (1024 * 1024);
+        let tmp_needed = required_ota_tmp_headroom_bytes(total, false);
+        let tmp_avail_opt = tmp_avail_override.or_else(|| crate::live_hw::fs_avail_bytes(work_dir));
+        if let Some(avail) = tmp_avail_opt {
+            if avail < tmp_needed {
+                let need_mib = (tmp_needed + (1024 * 1024 - 1)) / (1024 * 1024);
                 let avail_mib = avail / (1024 * 1024);
                 return HttpResponse::error_json(
                     503,
                     "INSUFFICIENT_SPACE",
                     &format!(
-                        "/tmp 可用空间不足（当前 {avail_mib} MiB，需至少 {need_mib} MiB 含 2×固件大小 + 48 MiB 安全余量）"
+                        "/tmp 临时空间不足（当前 {avail_mib} MiB，需至少 {need_mib} MiB，含 2×固件大小 + {headroom_mib} MiB 安全余量）"
                     ),
                     request_id,
                 );
             }
         }
-        if avail_bytes_override.is_none() {
-            if let Some(mem_avail) = read_mem_available_bytes() {
-                if mem_avail < needed {
-                    let need_mib = (needed + (1024 * 1024 - 1)) / (1024 * 1024);
-                    let avail_mib = mem_avail / (1024 * 1024);
-                    return HttpResponse::error_json(
-                        503,
-                        "INSUFFICIENT_MEMORY",
-                        &format!(
-                            "可用内存不足（当前 {avail_mib} MiB，需至少 {need_mib} MiB 含 2×固件大小 + 48 MiB 安全余量）"
-                        ),
-                        request_id,
-                    );
-                }
+        let mem_needed = required_ota_mem_headroom_bytes(total, false);
+        let mem_avail_opt = mem_avail_override.or_else(|| {
+            if tmp_avail_override.is_none() {
+                read_mem_available_bytes()
+            } else {
+                None
+            }
+        });
+        if let Some(mem_avail) = mem_avail_opt {
+            if mem_avail < mem_needed {
+                let need_mib = (mem_needed + (1024 * 1024 - 1)) / (1024 * 1024);
+                let avail_mib = mem_avail / (1024 * 1024);
+                return HttpResponse::error_json(
+                    503,
+                    "INSUFFICIENT_MEMORY",
+                    &format!(
+                        "可用内存不足（当前 {avail_mib} MiB，需至少 {need_mib} MiB，含 1×固件大小 + {headroom_mib} MiB 安全余量）"
+                    ),
+                    request_id,
+                );
             }
         }
 
@@ -630,13 +670,15 @@ pub(super) fn ota_upload_clear_impl(request_id: &str, work_dir: &Path) -> HttpRe
     HttpResponse::json(200, w.into_string())
 }
 
-fn ota_flash_impl_with_mode_dyn(
+fn ota_flash_impl_with_guards(
     req: &HttpRequest,
     board: &BoardCapabilities,
     request_id: &str,
     work_dir: &Path,
     sysupgrade_tester: &dyn Fn(&Path, bool) -> (bool, String),
     allow_live_flash: bool,
+    tmp_avail_override: Option<u64>,
+    mem_avail_override: Option<u64>,
 ) -> HttpResponse {
     if board.nand_read_only_guard {
         return HttpResponse::error_json(
@@ -725,9 +767,44 @@ fn ota_flash_impl_with_mode_dyn(
         );
     }
 
-    if allow_live_flash {
-        let mem_needed = required_ota_headroom_bytes(size_bytes);
-        if let Some(mem_avail) = read_mem_available_bytes() {
+    // Pre-flash resource guard (staged = true: firmware is ALREADY resident in /tmp, and
+    // stage2 immediately kills user-space services before extracting members into /tmp).
+    // Enforce decoupled thresholds without double-counting the staged firmware:
+    //   - /tmp free space >= 1 * image_size + 24 MiB
+    //   - MemAvailable    >= 24 MiB
+    if allow_live_flash || tmp_avail_override.is_some() || mem_avail_override.is_some() {
+        let headroom_mib = OTA_HEADROOM_BYTES / (1024 * 1024);
+        let tmp_needed = required_ota_tmp_headroom_bytes(size_bytes, true);
+        let tmp_avail_opt = tmp_avail_override.or_else(|| {
+            if allow_live_flash {
+                crate::live_hw::fs_avail_bytes(work_dir)
+            } else {
+                None
+            }
+        });
+        if let Some(tmp_avail) = tmp_avail_opt {
+            if tmp_avail < tmp_needed {
+                let need_mib = (tmp_needed + (1024 * 1024 - 1)) / (1024 * 1024);
+                let avail_mib = tmp_avail / (1024 * 1024);
+                return HttpResponse::error_json(
+                    503,
+                    "INSUFFICIENT_SPACE",
+                    &format!(
+                        "刷写前 /tmp 临时空间不足（当前 {avail_mib} MiB，需至少 {need_mib} MiB，含 1×固件解包 + {headroom_mib} MiB 安全余量）"
+                    ),
+                    request_id,
+                );
+            }
+        }
+        let mem_needed = required_ota_mem_headroom_bytes(size_bytes, true);
+        let mem_avail_opt = mem_avail_override.or_else(|| {
+            if allow_live_flash {
+                read_mem_available_bytes()
+            } else {
+                None
+            }
+        });
+        if let Some(mem_avail) = mem_avail_opt {
             if mem_avail < mem_needed {
                 let need_mib = (mem_needed + (1024 * 1024 - 1)) / (1024 * 1024);
                 let avail_mib = mem_avail / (1024 * 1024);
@@ -735,12 +812,15 @@ fn ota_flash_impl_with_mode_dyn(
                     503,
                     "INSUFFICIENT_MEMORY",
                     &format!(
-                        "刷写前可用内存不足（当前 {avail_mib} MiB，需至少 {need_mib} MiB 含 2×固件大小 + 48 MiB 安全余量）"
+                        "刷写前可用内存不足（当前 {avail_mib} MiB，需至少 {need_mib} MiB 安全余量）"
                     ),
                     request_id,
                 );
             }
         }
+    }
+
+    if allow_live_flash {
         if let Err(e) = spawn_detached_sysupgrade(&final_path, tx_lock, keep_config) {
             return HttpResponse::error_json(500, "INTERNAL_ERROR", &e, request_id);
         }
@@ -777,6 +857,48 @@ fn ota_flash_impl_with_mode_dyn(
     receipt.write_json(&mut w);
     w.end_obj();
     HttpResponse::json(200, w.into_string())
+}
+
+fn ota_flash_impl_with_mode_dyn(
+    req: &HttpRequest,
+    board: &BoardCapabilities,
+    request_id: &str,
+    work_dir: &Path,
+    sysupgrade_tester: &dyn Fn(&Path, bool) -> (bool, String),
+    allow_live_flash: bool,
+) -> HttpResponse {
+    ota_flash_impl_with_guards(
+        req,
+        board,
+        request_id,
+        work_dir,
+        sysupgrade_tester,
+        allow_live_flash,
+        None,
+        None,
+    )
+}
+
+#[cfg(test)]
+pub(super) fn ota_flash_impl_test_guards(
+    req: &HttpRequest,
+    board: &BoardCapabilities,
+    request_id: &str,
+    work_dir: &Path,
+    sysupgrade_tester: fn(&Path) -> (bool, String),
+    tmp_avail_override: Option<u64>,
+    mem_avail_override: Option<u64>,
+) -> HttpResponse {
+    ota_flash_impl_with_guards(
+        req,
+        board,
+        request_id,
+        work_dir,
+        &|p, _keep| sysupgrade_tester(p),
+        false,
+        tmp_avail_override,
+        mem_avail_override,
+    )
 }
 
 #[cfg(test)]

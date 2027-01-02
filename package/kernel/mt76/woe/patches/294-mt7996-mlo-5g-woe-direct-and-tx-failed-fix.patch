@@ -1,0 +1,163 @@
+From: FerroOS <dev@ferroos.local>
+Subject: [PATCH] mt7996: prefer 5 GHz WOE1 direct binding for 2.4G-setup MLO and fix tx_failed
+
+1. Add STA-level WOE direct target metadata (woe_direct_id/band/wcid) while
+   keeping msta->deflink.woe_vport as the single vport host and leaving
+   PEER_MLD_INFO / deflink control plane untouched.
+2. Support seamless 2.4G->5G upgrade and 5G-removal->2.4G fallback in
+   mt7996_mac_sta_change_links() and pin sta_rec_reserved on failed direct
+   WCID WLTBL withdrawal.
+3. Expose setup_wcid and direct_band in woe_tx debugfs.
+4. Fix mt7996_mac_tx_free() telemetry: tx_failed = !!stat (do not double-count
+   tx_retries as failed packets).
+
+diff --git a/mt7996/debugfs.c b/mt7996/debugfs.c
+--- a/mt7996/debugfs.c
++++ b/mt7996/debugfs.c
+@@ -1438,7 +1438,8 @@ static int mt7996_woe_tx_show(struct seq_file *s, void *data)
+ 			   "stat1=%u stat2=%u stat3=%u no_try=%u v7_s3_r16=%d "
+ 			   "peer_mlo=%u valid_links=%u eml_cap=0x%04x "
+ 			   "link_valid=%u link_id=%u mld5_ptk_ready=%u woe_vport=%u "
+-			   "setup_id=%u fw_mld_idx=%u direct_id=%u direct_wcid=%u "
++			   "setup_id=%u setup_wcid=%u fw_mld_idx=%u "
++			   "direct_id=%u direct_wcid=%u direct_band=%u "
+ 			   "direct_reason=%s reassess=%u hw_cross_band=%u "
+ 			   "link_ps=%u ps_span=%u rx_pm=%u tx_air_us=%llu rx_air_us=%llu\n",
+ 			   sta->addr, wcid->idx, wcid->phy_idx,
+@@ -1453,7 +1454,10 @@ static int mt7996_woe_tx_show(struct seq_file *s, void *data)
+ 			   wcid->link_valid, wcid->link_id,
+ 			   READ_ONCE(link->woe_ptk_ready), READ_ONCE(link->woe_vport),
+ 			   READ_ONCE(link->sta->woe_setup_id),
+-			   READ_ONCE(link->sta->fw_mld_idx), id, idx, reason,
++			   READ_ONCE(link->sta->woe_setup_wcid),
++			   READ_ONCE(link->sta->fw_mld_idx), id, idx,
++			   idx == U16_MAX ? 0xffU :
++			   READ_ONCE(link->sta->woe_direct_band), reason,
+ 			   READ_ONCE(link->sta->woe_reassess),
+ 			   atomic_read(&link->hw_cross_band),
+ 			   !!test_bit(MT_WCID_FLAG_PS, &wcid->flags),
+diff --git a/mt7996/mac.c b/mt7996/mac.c
+--- a/mt7996/mac.c
++++ b/mt7996/mac.c
+@@ -1925,7 +1925,7 @@ next:
+ 					atomic_inc(&link->free_v7_s3_r16_zero);
+ 			}
+ 			tx_retries = tx_count ? tx_count - 1 : 0;
+-			tx_failed = tx_retries + !!stat;
++			tx_failed = !!stat;
+ 
+ 			if (tx_retries || tx_failed) {
+ 				struct mt7996_sta_link *msta_link;
+diff --git a/mt7996/main.c b/mt7996/main.c
+--- a/mt7996/main.c
++++ b/mt7996/main.c
+@@ -2615,7 +2615,10 @@ void mt7996_mac_sta_remove_link(struct mt7996_dev *dev,
+ 			phy->mt76->num_sta--;
+ 
+ 		/* A failed WLTBL withdrawal pins this WCID until reset. */
+-		if (msta_link->woe_vport && mt76_zte_woe_active(&dev->mt76))
++		if ((msta_link->woe_vport ||
++		     (msta->deflink.woe_vport &&
++		      msta->woe_direct_wcid == msta_link->wcid.idx)) &&
++		    mt76_zte_woe_active(&dev->mt76))
+ 			msta_link->sta_rec_reserved = true;
+ 		if (msta_link->sta_rec_active || msta_link->sta_rec_reserved)
+ 			dev_warn(dev->mt76.dev,
+@@ -2755,6 +2758,9 @@ mt7996_mac_sta_add(struct mt7996_dev *dev, struct ieee80211_vif *vif,
+ 
+ 	msta->deflink_id = IEEE80211_LINK_UNSPECIFIED;
+ 	msta->seclink_id = IEEE80211_LINK_UNSPECIFIED;
++	msta->woe_direct_id = IEEE80211_LINK_UNSPECIFIED;
++	msta->woe_direct_band = 0;
++	msta->woe_direct_wcid = 0;
+ 	msta->conn_state = CONN_STATE_DISCONNECT;
+ 	msta->peer_mld_links = 0;
+ 	msta->tx_released_links = 0;
+@@ -3594,17 +3600,25 @@ mt7996_mac_sta_change_links(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
+ 	struct mt7996_dev *dev = mt7996_hw_dev(hw);
+ 	unsigned long add = new_links & ~old_links;
+ 	unsigned long rem = old_links & ~new_links;
++	bool setup_rem = rem && (msta->woe_setup_id >= IEEE80211_MLD_MAX_NUM_LINKS ||
++				 (rem & BIT(msta->woe_setup_id)));
++	bool partner_rem_recheck = false;
+ 	int ret;
+ 
+ 	msta->woe_rekey_allowed = false;
+ 	mt7996_cancel_mlo_retry(msta);
+ 	if (rem) {
+ 		WRITE_ONCE(msta->woe_recheck, false);
+-		WRITE_ONCE(msta->woe_authorized, false);
+-		msta->woe_setup_id = IEEE80211_LINK_UNSPECIFIED;
++		if (setup_rem || !sta->mlo) {
++			WRITE_ONCE(msta->woe_authorized, false);
++			msta->woe_setup_id = IEEE80211_LINK_UNSPECIFIED;
++		} else {
++			partner_rem_recheck = READ_ONCE(msta->woe_authorized);
++		}
+ 	}
+ 	if (msta->deflink.woe_vport && (rem || !sta->mlo)) {
+-		msta->deflink.woe_ptk_ready = false;
++		if (setup_rem || !sta->mlo)
++			msta->deflink.woe_ptk_ready = false;
+ 		mt7996_zte_woe_sta_update(dev, vif, sta, false);
+ 		if (msta->deflink.woe_vport && add)
+ 			return -EBUSY;
+@@ -3634,9 +3648,32 @@ out:
+ 	mt7996_sta_epcs_sync(dev, (struct mt7996_sta *)sta->drv_priv);
+ 	mutex_unlock(&dev->mt76.mutex);
+ 
+-	if (!ret && !rem && add && sta->mlo &&
+-	    READ_ONCE(msta->deflink.woe_vport))
+-		mt7996_zte_woe_sta_ta_sync(dev, sta);
++	if (!ret && sta->mlo) {
++		if (!rem && add && READ_ONCE(msta->deflink.woe_vport)) {
++			mt7996_zte_woe_sta_ta_sync(dev, sta);
++			if (READ_ONCE(msta->woe_direct_band) == 0 &&
++			    READ_ONCE(msta->woe_authorized) &&
++			    msta->woe_setup_id == msta->deflink_id &&
++			    msta->seclink_id != msta->deflink_id &&
++			    msta->seclink_id < IEEE80211_MLD_MAX_NUM_LINKS &&
++			    (msta->peer_mld_links & BIT(msta->seclink_id))) {
++				mt7996_zte_woe_sta_update(dev, vif, sta, false);
++				if (!msta->deflink.woe_vport) {
++					WRITE_ONCE(msta->woe_recheck_after, jiffies);
++					WRITE_ONCE(msta->woe_recheck, true);
++					wiphy_work_queue(hw->wiphy,
++							 &dev->woe_rekey_work);
++				}
++			}
++		} else if (partner_rem_recheck &&
++			   !msta->deflink.woe_vport &&
++			   READ_ONCE(msta->woe_authorized) &&
++			   msta->woe_setup_id == msta->deflink_id) {
++			WRITE_ONCE(msta->woe_recheck_after, jiffies);
++			WRITE_ONCE(msta->woe_recheck, true);
++			wiphy_work_queue(hw->wiphy, &dev->woe_rekey_work);
++		}
++	}
+ 
+ 	return ret;
+ }
+@@ -3770,6 +3807,9 @@ mt7996_sta_state(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
+ 	err = mt7996_mac_sta_event(dev, vif, sta, ev);
+ 	if (ev == MT76_STA_EVENT_ASSOC) {
+ 		msta->woe_setup_id = IEEE80211_LINK_UNSPECIFIED;
++		msta->woe_direct_id = IEEE80211_LINK_UNSPECIFIED;
++		msta->woe_direct_band = 0;
++		msta->woe_direct_wcid = 0;
+ 		msta->woe_mlo_rearms = 0;
+ 		msta->woe_reassess = 0;
+ 		msta->woe_route_status = 0;
+diff --git a/mt7996/mt7996.h b/mt7996/mt7996.h
+--- a/mt7996/mt7996.h
++++ b/mt7996/mt7996.h
+@@ -447,6 +447,9 @@ struct mt7996_sta {
+ 	u8 woe_mlo_rearms;
+ 	u8 woe_setup_id;
+ 	u16 woe_setup_wcid;
++	u8 woe_direct_id;
++	u8 woe_direct_band;
++	u16 woe_direct_wcid;
+ 	u32 woe_link_gen;
+ 	u16 woe_t2lm_disabled_links;
+ 	bool woe_t2lm_suspended;

@@ -322,16 +322,32 @@ fn collect_legacy_raw_and_geo(sysroot: &Path) -> (Vec<RawBinaryEntry>, Vec<GeoAs
         if seen_raw_ids.contains(id) {
             continue;
         }
-        let bin_candidates = [format!("/usr/bin/{id}"), format!("/usr/sbin/{id}")];
+        let mut bin_candidates: Vec<String> = if id == "lucky" {
+            let mut v: Vec<String> = crate::raw_bin::LUCKY_BIN_CANDIDATES
+                .iter()
+                .map(|s| (*s).to_string())
+                .collect();
+            if let Some(custom) = crate::raw_bin::extract_lucky_bin_from_init(sysroot) {
+                if !v.contains(&custom) {
+                    v.push(custom);
+                }
+            }
+            v
+        } else {
+            vec![format!("/usr/bin/{id}"), format!("/usr/sbin/{id}")]
+        };
         let found_bin = bin_candidates
-            .iter()
-            .find(|p| resolve_sysroot(sysroot, p).is_file())
-            .cloned();
+            .drain(..)
+            .find(|p| resolve_sysroot(sysroot, p).is_file());
         let json_path = resolve_sysroot(sysroot, &format!("/etc/ferro/{json_name}"));
         let init_path = resolve_sysroot(sysroot, &format!("/etc/init.d/{id}"));
+        let has_cfg = id == "lucky"
+            && (resolve_sysroot(sysroot, "/etc/lucky/lucky.conf").is_file()
+                || resolve_sysroot(sysroot, "/etc/config/lucky").is_file()
+                || resolve_sysroot(sysroot, "/etc/config/lucky.daji/lucky.conf").is_file());
 
         if let Some(bin_abs) = found_bin {
-            if json_path.is_file() || init_path.is_file() || has_rc_start_link(sysroot, id) {
+            if json_path.is_file() || init_path.is_file() || has_rc_start_link(sysroot, id) || has_cfg {
                 let size = fs::metadata(resolve_sysroot(sysroot, &bin_abs))
                     .map(|m| m.len())
                     .unwrap_or(0);
@@ -369,7 +385,13 @@ fn collect_legacy_raw_and_geo(sysroot: &Path) -> (Vec<RawBinaryEntry>, Vec<GeoAs
 fn raw_binary_id_for_path(path: &str) -> Option<(&'static str, &'static str)> {
     match path {
         "/usr/bin/mihomo" | "/usr/sbin/mihomo" => Some(("mihomo", "proxy-mihomo.json")),
-        "/usr/bin/lucky" | "/usr/sbin/lucky" => Some(("lucky", "app-lucky.json")),
+        "/usr/bin/lucky"
+        | "/usr/sbin/lucky"
+        | "/usr/local/bin/lucky"
+        | "/usr/local/lucky/lucky"
+        | "/opt/lucky/lucky"
+        | "/etc/lucky/lucky" => Some(("lucky", "app-lucky.json")),
+        _ if path.ends_with("/lucky") => Some(("lucky", "app-lucky.json")),
         _ => None,
     }
 }
@@ -379,7 +401,21 @@ fn ferro_raw_bin_enabled(sysroot: &Path, id: &str, json_name: &str) -> bool {
     if let Some(enabled) = read_ferro_json_enabled(&json_path) {
         return enabled;
     }
-    has_rc_start_link(sysroot, id)
+    if has_rc_start_link(sysroot, id) {
+        return true;
+    }
+    if id == "lucky" {
+        if let Ok(raw) = fs::read_to_string(resolve_sysroot(sysroot, "/etc/config/lucky")) {
+            return raw.lines().any(|line| {
+                let parts: Vec<&str> = line.trim().split_whitespace().collect();
+                parts.len() >= 3
+                    && parts[0] == "option"
+                    && parts[1] == "enabled"
+                    && matches!(parts[2].trim_matches(|c| c == '\'' || c == '"'), "1" | "true" | "yes" | "on")
+            });
+        }
+    }
+    false
 }
 
 fn has_rc_start_link(sysroot: &Path, id: &str) -> bool {

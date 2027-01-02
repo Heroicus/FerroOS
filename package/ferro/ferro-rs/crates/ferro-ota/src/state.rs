@@ -11,7 +11,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use ferro_sys::json::JsonWriter;
 use ferro_sys::libc_ffi::{kill, pid_t};
 
-use crate::board::{resolve_sysroot, RAM_GUARD_HEADROOM_BYTES};
+use crate::board::{
+    evaluate_ota_storage_guard, resolve_sysroot, DeviceInfo, RamGuard, RAM_GUARD_HEADROOM_BYTES,
+};
 use crate::json::{parse_json, JsonValue};
 
 pub const RUNTIME_DIR: &str = "/var/run/zte-ota";
@@ -181,6 +183,9 @@ pub struct CheckCache {
     pub enough_ram: bool,
     pub ram_required_bytes: u64,
     pub ram_available_bytes: u64,
+    pub enough_tmp: bool,
+    pub tmp_available_bytes: Option<u64>,
+    pub tmp_required_bytes: u64,
     pub ram_message: String,
     pub error: Option<String>,
     pub error_count: u32,
@@ -188,6 +193,33 @@ pub struct CheckCache {
 }
 
 impl CheckCache {
+    /// Populate `ram_guard` fields from a computed `RamGuard`.
+    pub fn apply_ram_guard(&mut self, guard: &RamGuard) {
+        self.enough_ram = guard.enough_ram;
+        self.ram_required_bytes = guard.required_bytes;
+        self.ram_available_bytes = guard.mem_available_bytes;
+        self.enough_tmp = guard.enough_tmp;
+        self.tmp_available_bytes = guard.tmp_available_bytes;
+        self.tmp_required_bytes = guard.tmp_required_bytes;
+        self.ram_message = guard.message.clone();
+    }
+
+    /// Re-evaluate `ram_guard` in memory against live `/proc/meminfo` + `/tmp` `statvfs`
+    /// so read-only status polls never serve a stale `enough_ram: false` from `check.json`.
+    pub fn refresh_live_ram_guard(&mut self, device: &DeviceInfo, staged: bool) {
+        if self.size == 0 || !self.board_supported {
+            return;
+        }
+        let guard = evaluate_ota_storage_guard(
+            device.mem_total_bytes,
+            device.mem_available_bytes,
+            device.tmp_available_bytes,
+            self.size,
+            staged,
+        );
+        self.apply_ram_guard(&guard);
+    }
+
     pub fn write_json(&self, jw: &mut JsonWriter) {
         jw.begin_obj();
         jw.kv_u64("checked_at", self.checked_at);
@@ -221,6 +253,12 @@ impl CheckCache {
         jw.kv_u64("required_bytes", self.ram_required_bytes);
         jw.kv_u64("headroom_bytes", RAM_GUARD_HEADROOM_BYTES);
         jw.kv_u64("image_size_bytes", self.size);
+        jw.kv_bool("enough_tmp", self.enough_tmp);
+        match self.tmp_available_bytes {
+            Some(v) => jw.kv_u64("tmp_available_bytes", v),
+            None => jw.kv_null("tmp_available_bytes"),
+        }
+        jw.kv_u64("tmp_required_bytes", self.tmp_required_bytes);
         jw.kv_str("message", &self.ram_message);
         jw.end_obj();
 
@@ -287,6 +325,17 @@ impl CheckCache {
                 .unwrap_or(0),
             ram_available_bytes: ram
                 .and_then(|r| r.get("mem_available_bytes"))
+                .and_then(JsonValue::as_u64)
+                .unwrap_or(0),
+            enough_tmp: ram
+                .and_then(|r| r.get("enough_tmp"))
+                .and_then(JsonValue::as_bool)
+                .unwrap_or(true),
+            tmp_available_bytes: ram
+                .and_then(|r| r.get("tmp_available_bytes"))
+                .and_then(JsonValue::as_u64),
+            tmp_required_bytes: ram
+                .and_then(|r| r.get("tmp_required_bytes"))
                 .and_then(JsonValue::as_u64)
                 .unwrap_or(0),
             ram_message: ram
@@ -582,6 +631,9 @@ mod tests {
             enough_ram: true,
             ram_required_bytes: 85_000_000,
             ram_available_bytes: 250_000_000,
+            enough_tmp: true,
+            tmp_available_bytes: Some(180 * 1024 * 1024),
+            tmp_required_bytes: 95_000_000,
             ram_message: "OK".to_string(),
             error: None,
             error_count: 0,

@@ -43,7 +43,7 @@ platform_invariants:
   slic_chip_safe_reset: "Si32192 (SLIC_RST low)"
   pca9535_0x22_disabled_protect: true
   pca9535_0x21_pin15_input_only: true
-  ota_ram_guard_formula: "2 * image_size + 48 MiB"
+  ota_ram_guard_formula: "mem >= image_size + 24 MiB (apply: 24 MiB); tmp >= 2 * image_size + 24 MiB (apply: image_size + 24 MiB)"
   v330_measured_sysupgrade_mib: 28.946
   v330_measured_rootfs_bytes: 22828032
   v330_measured_manifest_packages: 485

@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -19,17 +19,18 @@ use ferro_common::sha256::{sha256_file, sha256_hex, Sha256};
 use ferro_common::tar::{TarEntryKind, TarWriter};
 
 use crate::policy::{
-    is_always_excluded, is_bare_binary_init_or_rc, is_geo_asset_path, is_raw_binary_path,
-    is_real_config_entry, is_web_config_excluded, normalize_rel_path, validate_archive_entry,
-    GEO_ASSET_REL_PATHS, NPU_MCODE_REL_PATH, RAW_BINARY_INIT_REL_PATHS, RAW_BINARY_SPECS,
-    UBIFS_RESERVED_LEBS, UPGRADE_PER_FILE_MAX_BYTES, UPGRADE_TMPFS_RESERVE_BYTES,
-    WEB_CONFIG_MAX_COMPRESSED_BYTES, WEB_CONFIG_MAX_UNCOMPRESSED_BYTES,
+    extract_lucky_bin_from_init_in_sysroot, is_always_excluded, is_bare_binary_init_or_rc,
+    is_geo_asset_path, is_raw_binary_path, is_real_config_entry, is_web_config_excluded,
+    normalize_rel_path, validate_archive_entry, GEO_ASSET_REL_PATHS, NPU_MCODE_REL_PATH,
+    RAW_BINARY_INIT_REL_PATHS, RAW_BINARY_SPECS, UBIFS_RESERVED_LEBS, UPGRADE_PER_FILE_MAX_BYTES,
+    UPGRADE_TMPFS_RESERVE_BYTES, WEB_CONFIG_MAX_COMPRESSED_BYTES,
+    WEB_CONFIG_MAX_UNCOMPRESSED_BYTES,
 };
 use crate::sysinfo::{
     detect_board, detect_compat_version_for_manifest, detect_ferro_version, detect_kernel_release,
-    detect_kernel_vermagic, detect_staged_firmware_bytes, files_identical, fs_avail_bytes,
-    is_init_service_enabled, now_unix_sec, parse_apk_db_names_and_provides,
-    read_mem_available_bytes, read_ubi_data_budget_bytes, resolve_sysroot,
+    detect_kernel_vermagic, detect_staged_firmware_bytes, files_identical, is_init_service_enabled,
+    is_raw_binary_enabled, now_unix_sec, parse_apk_db_names_and_provides, read_mem_available_bytes,
+    read_ubi_data_budget_bytes, resolve_sysroot, tmp_avail_bytes,
 };
 use crate::{PackOptions, PackSummary, VerifyMode};
 
@@ -261,6 +262,22 @@ fn build_pack_plan(opts: &PackOptions, emit_warnings: bool) -> Result<PackPlan, 
         collect_standard_config_files(sysroot, opts.skip_unchanged)
     };
 
+    // Discover any custom lucky binary path referenced by /etc/init.d/lucky so it is
+    // evaluated exclusively under raw-binary budget/ELF verification and never double-packed
+    // via generic keep.d directories (e.g. /etc/lucky/lucky).
+    let custom_lucky_rel: Option<String> = fs::read_to_string(resolve_sysroot(sysroot, "/etc/init.d/lucky"))
+        .ok()
+        .and_then(|s| extract_lucky_bin_from_init_in_sysroot(sysroot, &s))
+        .filter(|rel| !is_raw_binary_path(rel));
+
+    let mut raw_binary_specs: Vec<(&'static str, String, &'static str)> = RAW_BINARY_SPECS
+        .iter()
+        .map(|&(id, rel, init)| (id, rel.to_string(), init))
+        .collect();
+    if let Some(ref custom_rel) = custom_lucky_rel {
+        raw_binary_specs.push(("lucky", custom_rel.clone(), "/etc/init.d/lucky"));
+    }
+
     // Strip always-excluded paths, ROM-identical NPU microcode, and raw-binary/geo items
     // (the latter are evaluated cleanly under the profile & unified budget below).
     // Retain explicit keep.d / static-keep matched custom Geo assets (e.g. custom `.mmdb`
@@ -270,6 +287,7 @@ fn build_pack_plan(opts: &PackOptions, emit_warnings: bool) -> Result<PackPlan, 
     base_rels.retain(|rel| {
         if is_always_excluded(rel)
             || is_raw_binary_path(rel)
+            || custom_lucky_rel.as_deref() == Some(rel.as_str())
             || is_bare_binary_init_or_rc(rel)
         {
             return false;
@@ -309,7 +327,8 @@ fn build_pack_plan(opts: &PackOptions, emit_warnings: bool) -> Result<PackPlan, 
     match opts.profile {
         BackupProfile::WebConfig => {
             // Record existing raw binaries & geo assets as excluded_web_backup in pkg-restore-manifest
-            for &(id, rel, init_script) in RAW_BINARY_SPECS {
+            let mut seen_inodes: BTreeSet<(u64, u64)> = BTreeSet::new();
+            for (id, rel, init_script) in &raw_binary_specs {
                 let full = resolve_sysroot(sysroot, rel);
                 let Ok(meta) = fs::metadata(&full) else {
                     continue;
@@ -317,23 +336,26 @@ fn build_pack_plan(opts: &PackOptions, emit_warnings: bool) -> Result<PackPlan, 
                 if !meta.is_file() || meta.len() == 0 {
                     continue;
                 }
+                if !seen_inodes.insert((meta.dev(), meta.ino())) {
+                    continue;
+                }
                 let rom = resolve_sysroot(sysroot, &format!("/rom/{rel}"));
                 if rom.exists() && files_identical(&full, &rom) {
                     continue;
                 }
                 raw_binaries.push(RawBinaryEntry {
-                    id: id.to_string(),
+                    id: (*id).to_string(),
                     path: format!("/{rel}"),
                     sha256: None,
                     size: meta.len(),
                     status: "excluded_web_backup".to_string(),
                     skip_reason: Some("web_config_profile".to_string()),
                     init_script: if resolve_sysroot(sysroot, init_script).exists() {
-                        Some(init_script.to_string())
+                        Some((*init_script).to_string())
                     } else {
                         None
                     },
-                    enabled: is_init_service_enabled(sysroot, id),
+                    enabled: is_raw_binary_enabled(sysroot, id),
                 });
             }
             let all_geo_rels: Vec<String> = GEO_ASSET_REL_PATHS
@@ -406,23 +428,31 @@ fn build_pack_plan(opts: &PackOptions, emit_warnings: bool) -> Result<PackPlan, 
                 })
                 .sum();
 
-            let tmp_avail = fs_avail_bytes(&resolve_sysroot(sysroot, "/tmp"));
+            let tmp_avail = tmp_avail_bytes(sysroot);
             let mem_avail = read_mem_available_bytes(sysroot);
             let staged_fw = if opts.staged_fw_bytes > 0 {
                 opts.staged_fw_bytes
             } else {
                 detect_staged_firmware_bytes(sysroot)
             };
-            let min_ram_tmp = match (tmp_avail, mem_avail) {
+            // Decouple `/tmp` tmpfs budget from pre-stage2 `MemAvailable` budget (matching
+            // `ferro-ota` 24 MiB headroom):
+            // - `/tmp` already holds the staged firmware and must still fit stage2's extracted
+            //   firmware copy (`staged_fw`) + `24 MiB` ramroot reserve + compressed backup.
+            // - `MemAvailable` has ALREADY accounted for the staged firmware in `/tmp` and
+            //   stage2 kills user services before extraction, so do NOT double-deduct `staged_fw`
+            //   from `MemAvailable`; only reserve `24 MiB` safety headroom.
+            let tmp_budget = tmp_avail.map(|a| {
+                a.saturating_sub(staged_fw)
+                    .saturating_sub(UPGRADE_TMPFS_RESERVE_BYTES)
+            });
+            let mem_budget = mem_avail.map(|m| m.saturating_sub(UPGRADE_TMPFS_RESERVE_BYTES));
+            let avail_tmp_budget = match (tmp_budget, mem_budget) {
                 (Some(a), Some(b)) => Some(a.min(b)),
                 (Some(a), None) => Some(a),
                 (None, Some(b)) => Some(b),
                 (None, None) => None,
             };
-            let avail_tmp_budget = min_ram_tmp.map(|m| {
-                m.saturating_sub(staged_fw)
-                    .saturating_sub(UPGRADE_TMPFS_RESERVE_BYTES)
-            });
             let avail_ubi_budget = read_ubi_data_budget_bytes(sysroot, UBIFS_RESERVED_LEBS);
 
             let mut selected_bytes: u64 = 0;
@@ -441,8 +471,8 @@ fn build_pack_plan(opts: &PackOptions, emit_warnings: bool) -> Result<PackPlan, 
                 // Streaming `tar | gzip` only stores the compressed archive in `/tmp` tmpfs
                 // (never an uncompressed tar). Go/ELF binaries (`mihomo`, `lucky`) and Geo DBs
                 // typically compress to ~38–50%; use a conservative 60% factor so 512 MiB boards
-                // (e.g. G100S-17N3) do not falsely drop `mihomo` under `low_tmp_budget` while
-                // still failing closed when tmpfs/RAM headroom is genuinely tight.
+                // (e.g. G100S-17N3) do not falsely drop `mihomo` or `lucky` under `low_tmp_budget`
+                // while still failing closed when tmpfs/RAM headroom is genuinely tight.
                 let est_compressed = total_uncompressed
                     .saturating_mul(6)
                     .div_ceil(10)
@@ -463,7 +493,8 @@ fn build_pack_plan(opts: &PackOptions, emit_warnings: bool) -> Result<PackPlan, 
                 None
             };
 
-            for &(id, rel, init_script) in RAW_BINARY_SPECS {
+            let mut seen_inodes: BTreeSet<(u64, u64)> = BTreeSet::new();
+            for (id, rel, init_script) in &raw_binary_specs {
                 let full = resolve_sysroot(sysroot, rel);
                 // Dereference safe regular symlinks via metadata()
                 let Ok(meta) = fs::metadata(&full) else {
@@ -472,14 +503,18 @@ fn build_pack_plan(opts: &PackOptions, emit_warnings: bool) -> Result<PackPlan, 
                 if !meta.is_file() || meta.len() == 0 {
                     continue;
                 }
+                // Deduplicate identical underlying binary (e.g. symlink /usr/bin/lucky -> /etc/lucky/lucky)
+                if !seen_inodes.insert((meta.dev(), meta.ino())) {
+                    continue;
+                }
                 let rom = resolve_sysroot(sysroot, &format!("/rom/{rel}"));
                 if rom.exists() && files_identical(&full, &rom) {
                     continue;
                 }
                 let size = meta.len();
-                let enabled = is_init_service_enabled(sysroot, id);
+                let enabled = is_raw_binary_enabled(sysroot, id);
                 let init_opt = if resolve_sysroot(sysroot, init_script).exists() {
-                    Some(init_script.to_string())
+                    Some((*init_script).to_string())
                 } else {
                     None
                 };
@@ -493,7 +528,7 @@ fn build_pack_plan(opts: &PackOptions, emit_warnings: bool) -> Result<PackPlan, 
                         reason: reason.clone(),
                     });
                     raw_binaries.push(RawBinaryEntry {
-                        id: id.to_string(),
+                        id: (*id).to_string(),
                         path: format!("/{rel}"),
                         sha256: None,
                         size,
@@ -506,10 +541,10 @@ fn build_pack_plan(opts: &PackOptions, emit_warnings: bool) -> Result<PackPlan, 
                 }
 
                 selected_bytes = selected_bytes.saturating_add(size);
-                planned.insert(rel.to_string(), true);
+                planned.insert(rel.clone(), true);
                 preserved_binary_paths.push(format!("/{rel}"));
                 raw_binaries.push(RawBinaryEntry {
-                    id: id.to_string(),
+                    id: (*id).to_string(),
                     path: format!("/{rel}"),
                     sha256: None, // filled during streaming tar pass
                     size,

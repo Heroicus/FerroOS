@@ -196,6 +196,21 @@ fi
         for ln in lines:
             self.assertNotIn("*", ln, f"keep.d/ferroos must not use globs (breaks zte-overlay-rescue): {ln}")
 
+        core_keep = (ZTE_CORE_FILES / "lib/upgrade/keep.d/ferro-core").read_text(encoding="utf-8")
+        core_lines = [ln.strip() for ln in core_keep.splitlines() if ln.strip() and not ln.strip().startswith("#")]
+        for required in (
+            "/etc/config/lucky",
+            "/etc/lucky/",
+            "/etc/config/lucky.daji/",
+            "/www/iptv.m3u",
+            "/www/iptv.m3u8",
+            "/www/iptv.txt",
+            "/www/iptv.xml",
+        ):
+            self.assertIn(required, core_lines)
+        for ln in core_lines:
+            self.assertNotIn("*", ln, f"keep.d/ferro-core must not use globs (breaks zte-overlay-rescue): {ln}")
+
     def test_ferro_upgrade_web_backup_vs_flash_profile_excludes_bins_and_geo(self):
         with tempfile.TemporaryDirectory(prefix="ferro-pack-") as tmp:
             root = Path(tmp)

@@ -210,7 +210,7 @@ export function createOnlineOtaStage(ctx, { ota, nandRo, flashLock, onLockChange
       items.push(A('warn', `更新状态提醒${lastAt ? `（${lastAt}）` : ''}`, String(s.state_error || s.check_error || s.error || '在线升级检测异常')));
     }
     if (s.update_available && nv) {
-      const guardErr = nandRo ? '闪存只读保护已开启，禁止刷写' : lLock ? '本地固件上传或刷写进行中，已暂停在线升级' : s.board_supported === false ? '当前硬件型号不在支持列表中' : s.compat_matched === false ? '分区结构不兼容，需使用指定过渡包' : s.enough_ram === false ? s.ram_message || '当前可用内存不足，请重启释放内存后再试' : '';
+      const guardErr = nandRo ? '闪存只读保护已开启，禁止刷写' : lLock ? '本地固件上传或刷写进行中，已暂停在线升级' : s.board_supported === false ? '当前硬件型号不在支持列表中' : s.compat_matched === false ? '分区结构不兼容，需使用指定过渡包' : s.enough_ram === false ? s.ram_message || '当前可用内存或 /tmp 临时空间不足，请释放资源后再试' : '';
       items.push(
         h('div', { class: 'stack-sm' },
           h('div', { class: 'spread' }, h('strong', { class: 't-accent fw-bold' }, `发现新版本 ${fVer(nv)}${+s.download_size > 0 ? ` · ${fmtBytes(s.download_size)}` : ''}${lastAt ? `（${lastAt}）` : ''}`), B('info', `${vL} → ${fVer(nv)}`)),

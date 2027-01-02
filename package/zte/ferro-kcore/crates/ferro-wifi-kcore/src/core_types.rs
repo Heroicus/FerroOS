@@ -153,6 +153,7 @@ pub const FWK_STA_F_DISTINCT_LINK_ADDRS: u32 = 1 << 13;
 pub const FWK_STA_F_SETUP_BSSID_MATCH: u32 = 1 << 14;
 pub const FWK_STA_F_NON_MLO_ADDR_MATCH: u32 = 1 << 15;
 pub const FWK_STA_F_DEFLINK_MATCH: u32 = 1 << 16;
+pub const FWK_STA_F_SEC_BSSID_MATCH: u32 = 1 << 17;
 
 // ---------------------------------------------------------------------------
 // `FwkPsAction::action_flags` bit definitions
@@ -549,7 +550,13 @@ pub struct FwkStaSnap {
     pub fw_mld_link_id: u8,
     pub fw_sec_link_id: u8,
     pub has_sec: u8,
-    pub _pad: [u8; 2],
+    /// Data-plane WOE direct target link ID (`FWK_LINK_UNSPECIFIED` when unbound).
+    /// When equal to `seclink_id` (and `sec.band_idx == FWK_BAND_5G`), WOE1 hardware
+    /// direct TX targets the 5 GHz secondary link while control-plane `PEER_MLD_INFO`
+    /// remains anchored on `deflink`.
+    pub woe_direct_id: u8,
+    /// Data-plane WOE direct target radio band (`0 = 2.4 GHz`, `1 = 5 GHz`).
+    pub woe_direct_band: u8,
 }
 
 impl FwkStaSnap {
@@ -578,13 +585,36 @@ impl FwkStaSnap {
             fw_mld_link_id: FWK_LINK_UNSPECIFIED,
             fw_sec_link_id: FWK_LINK_UNSPECIFIED,
             has_sec: 0,
-            _pad: [0; 2],
+            woe_direct_id: FWK_LINK_UNSPECIFIED,
+            woe_direct_band: 0,
         }
     }
 
     #[inline]
     pub const fn has_flag(&self, bit: u32) -> bool {
         (self.flags & bit) != 0
+    }
+
+    /// True when the active WOE hardware direct vport targets the verified 5 GHz
+    /// secondary link (`seclink_id`) while control-plane `PEER_MLD_INFO` remains on
+    /// the 2.4 GHz `deflink`.
+    #[inline]
+    pub const fn direct_is_sec(&self) -> bool {
+        self.has_sec != 0
+            && self.woe_direct_id < FWK_MAX_MLD_LINKS
+            && self.woe_direct_id == self.seclink_id
+            && self.seclink_id != self.deflink_id
+            && self.sec.band_idx == FWK_BAND_5G
+    }
+
+    /// Returns the link snapshot corresponding to the hardware WOE direct target.
+    #[inline]
+    pub const fn direct_link(&self) -> &FwkLinkSnap {
+        if self.direct_is_sec() {
+            &self.sec
+        } else {
+            &self.def
+        }
     }
 }
 

@@ -1,4 +1,4 @@
-# FerroOS v7.1.0 — 全栈 Rust 通用光猫、硬路由与软路由操作系统
+# FerroOS v7.1.1 — 全栈 Rust 通用光猫、硬路由与软路由操作系统
 
 <p align="center">
   <strong>Zero-LuCI · 纯通用 <code>ferro-core</code> + 可选芯片插件 · 5 大 <code>#![no_std]</code> Rust 内核引擎 · 5 大 SoC 家族 / 19 款设备</strong><br/>
@@ -14,14 +14,14 @@
 | 能力 | 技术实现 | 核心价值 |
 | --- | --- | --- |
 | **空气玻璃桌面 4 层 + 原生手机端 UI** | 零第三方框架 ES2022 + 统一能力层 `lib/caps.js`，冷蓝空气玻璃底色、100+ 流量应用矢量 SVG 图标 100% 覆盖与全站 22 文件字段级无闪烁就地刷新 | 彻底移除 LuCI，光猫、Wi-Fi 7 硬路由与多核纯有线 x86_64 软路由共用同一份前端产物，0 行前端改动自适应 |
-| **v7.1.0 核心稳定性与社区修复** | 根治 `mt7996e` HW RRO 3.1 `TID=5` (AC_VI) 上行卡死与 `mt7996-woe-ps` 内核 PS 零延迟自旋（真机 `kworker` CPU 耗降 **98.9%**、恢复 500 MHz 空闲降频）、补齐 `zmesh-agent` WSC 2.0 M1/M2 与控制器 5G 凭据分频、合入 Extended OMCI (`0x0b`) 与 Realtek Taurus 原生 PON/WAN/DHCP 适配、修正 PPPoE IPv6 `auto`/`wan_6` 与多线 IPv6/PD 聚合展示、修复匿名静态 IP 绑定（`@host[2+]`）/匿名路由假索引撞车及终端抽屉定时规则「编辑/删除」按钮与拉黑同行排版、消除每 4s MT7993 查温尖峰与黑匣子 5s 断档、加固 Tailscale/TProxy 路由隔离与托管代理 DNS Fail-Open/恢复、加固 FTTR 1490nm 激光租约与 WAN/macvlan/DFS/日志检索导出 | 兼顾高负载 Wi-Fi 7 吞吐、跨平台光猫兼容、低功耗低延迟与零断网运维体验（致谢 `@dy0422` `@teeom` `@meetfut` `@jianihyd` `@tongzhengpingbiz` `@xm-s` `@1362426480` `@lanyaojin` `@hasibilige`） |
+| **v7.1.1 核心升级与社区修复** | 新增 Wi-Fi 7 MLO 双链终端 5G 优先 WOE 硬件直通绑定（防 2.4G 关联钉死与休眠倒灌、掉链回退与自动升舱）+ `hostapd` 5G 温和引导 + `mt7996e` `tx_failed` 假丢包修复；OTA 升级为 24 MiB 内存与 `/tmp` 双维度解耦守卫并修复本地刷写双重扣减；全面闭环 `lucky` 保留配置升级（多路径/自定义脚本发现、无 `K*` 防误禁用、离线校验修复与状态和解）；延续 v7.1.0 对 `mt7996e` HW RRO 3.1 `TID=5` 上行卡死与 `mt7996-woe-ps` 自旋根治、`zmesh-agent` WSC 2.0、Extended OMCI、Realtek Taurus、多线 IPv6/PD、Tailscale/TProxy/DNS Fail-Open 及 FTTR 的全量加固 | 兼顾满速 5G MLO 硬件直通、低内存可靠 OTA、零丢插件升级与跨平台光猫低功耗稳定运行（致谢 `@dy0422` `@teeom` `@meetfut` `@jianihyd` `@tongzhengpingbiz` `@xm-s` `@1362426480` `@lanyaojin` `@hasibilige`） |
 | **Ferro MCP（AI 运维协议）** | [`tools/ferro-mcp/`](tools/ferro-mcp/README.md) — 零依赖 Node.js 22 Stdio MCP Server（10 工具 + 6 资源），直连 Claude Desktop / Cursor / Windsurf / OpenClaw | 默认严格只读 + 全链路凭证脱敏（SN/LOID/PSK/Token 零回显）；仅显式 `FERRO_ALLOW_WRITE=1` 才放行受控写操作 |
 | **Ferro Doctor（一键全链路体检）** | `GET /api/ops/doctor` + `GET /api/ops/doctor/bundle`（[`doctor.rs`](package/ferro/ferro-rs/crates/ferro-apid/src/domains_ops/doctor.rs)） | 12 项硬件/光路/NPU/无线/内存/安全评分（0–100）+ 一键导出已脱敏故障诊断包 |
 | **Ferro Vault（跨硬件加密迁移）** | `POST /api/system/vault/{export,preview,import}`（[`ferro_vault.rs`](package/ferro/ferro-rs/crates/ferro-apid/src/ferro_vault.rs)） | 纯 Rust AES-256-GCM + PBKDF2-HMAC-SHA256 加密配置包，支持 `G100S → F7015TV3 / G7715V5 / BPI-R4 / NanoPi / x86_64` 跨平台无痛迁徙，自动剥离硬件 MAC/PCIe 路径并接入 90s 原子事务回滚 |
 | **ARM64 GICv3 双核硬中断隔离 + Post-DFS 802.11v BTM** | `zte-lowlat` 实测分离 CPU0/CPU1 中断亲和（`mt76-tx*` 绑定 CPU1）+ 5G DFS 恢复后自动发送 IEEE 802.11v BTM 引导滞留 2.4G MLO 终端回归 5G/MLO | 高负载压测零抢核抖动，DFS 切换后无线终端自动满速回切 |
 | **48 MiB WOE + MT7993 HW RRO 3.1 + 启动 Wi-Fi 联网门禁** | `woe_ddr` 48 MiB（7168/16384 Token）、原生 HW RRO 3.1 + L1 SER 恢复、`ferro-ops wifi-boot-gate` 联网后放行 Wi-Fi、网络总览双核主频直显与 FTTR 32 从猫扩容 | 高并发 Wi-Fi 7 MLO 零抖动、满速低 CPU，冷启动不暴露无网 Wi-Fi |
 | **硬件加速 & IPsec UDP-4500 故障自愈** | ZX279133 NPU/ZCAM/BTTL SEC · MTK Filogic PPE/WED/ARMv8-CE · RTL9617C PE/WFO · x86_64 AES-NI + `nf_flowtable` | IPsec Gateway 默认开启 UDP-4500 NAT-T (`encap=1`)，支持黑洞检测 fail-open 自动切回直连，永不断网 |
-| **多层防砖体系（Anti-Brick）** | `ferro-ota` 严格绑定 `board_id` + `compat_version` + `FlashTopology` + 48 MiB RAM 余量守卫 + 90s 网络失联自动回滚 | 严禁跨板刷写、严禁在常规 OTA 刷入 `transit/recovery/factory/initramfs`，保护原厂 Bootloader/Factory 分区 |
+| **多层防砖体系（Anti-Brick）** | `ferro-ota` 严格绑定 `board_id` + `compat_version` + `FlashTopology` + 24 MiB 内存与 `/tmp` 双维度守卫 + 90s 网络失联自动回滚 | 严禁跨板刷写、严禁在常规 OTA 刷入 `transit/recovery/factory/initramfs`，保护原厂 Bootloader/Factory 分区 |
 
 ---
 

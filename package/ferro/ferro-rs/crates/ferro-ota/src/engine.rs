@@ -13,8 +13,8 @@ use ferro_common::locks::{self, FERRO_OTA_CHECK_LOCK};
 use ferro_sys::json::JsonWriter;
 
 use crate::board::{
-    detect_device, evaluate_ram_guard, resolve_sysroot, validate_compat_invariant, DeviceInfo,
-    RAM_GUARD_HEADROOM_BYTES,
+    detect_device, evaluate_ota_storage_guard, resolve_sysroot, validate_compat_invariant,
+    DeviceInfo,
 };
 use crate::config::{validate_channel, validate_mirror_mode, validate_url, OtaConfig};
 use crate::json::{JsonValue, OtaManifest};
@@ -327,7 +327,17 @@ fn write_device_json(jw: &mut JsonWriter, dev: &DeviceInfo) {
     jw.kv_str("current_version", &dev.current_version);
     jw.kv_u64("mem_total_bytes", dev.mem_total_bytes);
     jw.kv_u64("mem_available_bytes", dev.mem_available_bytes);
+    match dev.tmp_available_bytes {
+        Some(v) => jw.kv_u64("tmp_available_bytes", v),
+        None => jw.kv_null("tmp_available_bytes"),
+    }
     jw.end_obj();
+}
+
+fn is_firmware_staged(sysroot: Option<&Path>, state: &OtaState) -> bool {
+    state.phase == Phase::Ready
+        && state.ready_to_flash
+        && resolve_sysroot(sysroot, FIRMWARE_READY_PATH).is_file()
 }
 
 /// Read-only status, without network I/O or a resident daemon.
@@ -335,11 +345,18 @@ pub fn status(sysroot: Option<&Path>, ops: &dyn OtaOps) -> Result<String, String
     let now = ops.now_sec();
     let device = detect_device(sysroot);
     let config = OtaConfig::load(sysroot);
-    let check = CheckCache::load(sysroot);
+    let mut check = CheckCache::load(sysroot);
     let mut state = OtaState::load(sysroot);
 
     // Status is a reader; never let a stale poll overwrite a live writer.
     state.reconcile_liveness(sysroot, now);
+
+    // Recompute ram_guard live against current /proc/meminfo and /tmp statvfs so
+    // stopping heavy plugins clears a cached `enough_ram: false` immediately.
+    let staged = is_firmware_staged(sysroot, &state);
+    if let Some(ref mut c) = check {
+        c.refresh_live_ram_guard(&device, staged);
+    }
 
     let latest_version = check.as_ref().and_then(|c| c.latest_version.as_deref());
     let update_available = check.as_ref().map(|c| c.update_available).unwrap_or(false);
@@ -463,6 +480,9 @@ pub fn check(sysroot: Option<&Path>, ops: &dyn OtaOps, req: CheckRequest) -> Res
     };
     let device = detect_device(sysroot);
     let now = ops.now_sec();
+    let mut state = OtaState::load(sysroot);
+    state.reconcile_liveness(sysroot, now);
+    let staged = is_firmware_staged(sysroot, &state);
 
     let fallback_cache = || {
         let mut cache = CheckCache::load(sysroot).unwrap_or_else(|| CheckCache {
@@ -478,6 +498,7 @@ pub fn check(sysroot: Option<&Path>, ops: &dyn OtaOps, req: CheckRequest) -> Res
         {
             cache.update_available = false;
         }
+        cache.refresh_live_ram_guard(&device, staged);
         cache
     };
 
@@ -494,7 +515,8 @@ pub fn check(sysroot: Option<&Path>, ops: &dyn OtaOps, req: CheckRequest) -> Res
                 "pre_ntp",
             ));
         }
-        if let Some(existing) = CheckCache::load(sysroot) {
+        if let Some(mut existing) = CheckCache::load(sysroot) {
+            existing.refresh_live_ram_guard(&device, staged);
             if existing.error.is_some()
                 && existing.channel == eff_channel
                 && existing.board == device.board
@@ -594,7 +616,13 @@ pub fn check(sysroot: Option<&Path>, ops: &dyn OtaOps, req: CheckRequest) -> Res
         write_debounce_ts(sysroot, now);
     }
 
-    let cache = run_check_sync(sysroot, ops, &config, &device, &eff_channel)?;
+    let mut cache = run_check_sync(sysroot, ops, &config, &device, &eff_channel)?;
+    if staged
+        && state.actual_sha256.as_deref().is_some()
+        && state.actual_sha256.as_deref() == cache.sha256.as_deref()
+    {
+        cache.refresh_live_ram_guard(&device, true);
+    }
     drop(check_lock);
     Ok(format_check_response(&device, &cache, false))
 }
@@ -723,11 +751,14 @@ fn run_check_sync(
     cache.artifact_compat_version = Some(artifact.compat_version.clone());
     cache.download_url = Some(artifact.url.clone());
 
-    let ram = evaluate_ram_guard(device.mem_total_bytes, device.mem_available_bytes, artifact.size);
-    cache.enough_ram = ram.enough_ram;
-    cache.ram_required_bytes = ram.required_bytes;
-    cache.ram_available_bytes = ram.mem_available_bytes;
-    cache.ram_message = ram.message;
+    let ram = evaluate_ota_storage_guard(
+        device.mem_total_bytes,
+        device.mem_available_bytes,
+        device.tmp_available_bytes,
+        artifact.size,
+        false,
+    );
+    cache.apply_ram_guard(&ram);
 
     // Layer 2: Exact MTD layout compat_version check
     match device.compat_version.as_deref() {
@@ -1047,8 +1078,14 @@ fn validate_cache_for_download(
         validate_compat_invariant(device, &cache.board, art_compat, &filename)?;
     }
 
-    // Live Layer 3 RAM headroom check
-    let ram = evaluate_ram_guard(device.mem_total_bytes, device.mem_available_bytes, cache.size);
+    // Live Layer 3 decoupled RAM + /tmp headroom check (pre-download: staged = false)
+    let ram = evaluate_ota_storage_guard(
+        device.mem_total_bytes,
+        device.mem_available_bytes,
+        device.tmp_available_bytes,
+        cache.size,
+        false,
+    );
     if !ram.enough_ram {
         return Err(ram.message);
     }
@@ -1463,15 +1500,18 @@ pub fn apply(sysroot: Option<&Path>, ops: &dyn OtaOps, req: ApplyRequest) -> Res
         return Err("Pre-flash firmware SHA-256 mismatch; upgrade aborted.".to_string());
     }
 
-    // Confirm stage2 ramroot headroom (firmware is already stored in /tmp tmpfs)
+    // Confirm pre-flash RAM + /tmp headroom (firmware is already staged in /tmp tmpfs;
+    // stage2 kills user services before extracting members into /tmp).
     let device = detect_device(sysroot);
-    // The archive is resident, but the RAM writer still extracts both members.
-    let required = actual_size.saturating_add(RAM_GUARD_HEADROOM_BYTES);
-    if device.mem_total_bytes == 0 || device.mem_available_bytes < required {
-        let avail_mib = device.mem_available_bytes / (1024 * 1024);
-        return Err(format!(
-            "可用内存仅 {avail_mib} MiB，无法同时容纳固件解包和 48 MiB 系统预留。"
-        ));
+    let ram = evaluate_ota_storage_guard(
+        device.mem_total_bytes,
+        device.mem_available_bytes,
+        device.tmp_available_bytes,
+        actual_size,
+        true,
+    );
+    if device.mem_total_bytes == 0 || !ram.enough_ram {
+        return Err(ram.message);
     }
 
     ops.run_sysupgrade_test(&ready_path, req.keep_config)?;
@@ -2057,7 +2097,7 @@ mod tests {
 
     #[test]
     fn low_ram_blocks_download_before_touching_tmp() {
-        // 50 MiB available, 35 MiB image -> needs 83 MiB -> blocked!
+        // 50 MiB available, 35 MiB image -> needs 35 + 24 = 59 MiB -> blocked!
         let fx = TestFixture::new(
             "lowram",
             "zte,g100p-17n3-256m",
@@ -2080,7 +2120,7 @@ mod tests {
         );
 
         let err = download(Some(&fx.root), &ops, DownloadRequest::default()).unwrap_err();
-        assert!(err.contains("48 MiB"));
+        assert!(err.contains("可用内存不足") && err.contains("24 MiB"), "{err}");
     }
 
     #[test]
@@ -3046,6 +3086,143 @@ mod tests {
 
             now += expected_backoff + 1;
         }
+    }
+
+    #[test]
+    fn decoupled_ota_ram_tmp_guards_and_live_status_refresh() {
+        let mib: u64 = 1024 * 1024;
+        let img_size: u64 = 34 * mib;
+        let fw_url = "https://github.com/Heroicus/ZWRT-G100S-17N3/releases/download/v7.1.1/fw.bin";
+        let set_mem = |root: &Path, avail_mib: u64| {
+            fs::write(
+                root.join("proc/meminfo"),
+                format!("MemTotal:        381320 kB\nMemAvailable:    {} kB\n", avail_mib * 1024),
+            )
+            .unwrap();
+        };
+        let set_tmp = |root: &Path, avail_mib: u64| {
+            fs::create_dir_all(root.join("tmp")).unwrap();
+            fs::write(root.join("tmp/.ferro_tmp_avail_bytes"), (avail_mib * mib).to_string()).unwrap();
+        };
+
+        // 1. Stale check.json cached `enough_ram: false` when MemAvailable was 40 MiB ->
+        //    after stopping heavy plugins (MemAvailable=80 MiB, /tmp=180 MiB), `status()` MUST
+        //    recompute live and report `enough_ram: true` WITHOUT re-running `check`!
+        let fx = TestFixture::new("decoupled-guard", "zte,g100s-17n3", MTD_G100S_464M, 40 * 1024, "7.1.0");
+        set_tmp(&fx.root, 180);
+        let ops = MockOtaOps::new(1_760_000_100);
+        ops.manifests.borrow_mut().insert(
+            crate::config::DEFAULT_MANIFEST_URL.to_string(),
+            Ok(sample_manifest("7.1.1", "zte,g100s-17n3", "2.0", img_size, &"a".repeat(64), fw_url)),
+        );
+        let chk_low = parse_json(&check(Some(&fx.root), &ops, CheckRequest { force: true, ..Default::default() }).unwrap()).unwrap();
+        let rg_low = chk_low.get("check").unwrap().get("ram_guard").unwrap();
+        assert_eq!(rg_low.get_bool("enough_ram"), Some(false));
+        assert_eq!(rg_low.get_bool("enough_tmp"), Some(true));
+        assert!(rg_low.get_str("message").unwrap().contains("可用内存不足"));
+
+        // Release RAM to 80 MiB (512M board with heavy plugins still running) -> status() flips true live!
+        set_mem(&fx.root, 80);
+        let st_live = parse_json(&status(Some(&fx.root), &ops).unwrap()).unwrap();
+        let rg_live = st_live.get("check").unwrap().get("ram_guard").unwrap();
+        assert_eq!(rg_live.get_bool("enough_ram"), Some(true), "stale check.json must be refreshed live by status()");
+        assert_eq!(rg_live.get_bool("enough_tmp"), Some(true));
+        assert_eq!(rg_live.get_u64("mem_available_bytes"), Some(80 * mib));
+        assert_eq!(rg_live.get_u64("required_bytes"), Some(58 * mib));
+        assert_eq!(rg_live.get_u64("tmp_available_bytes"), Some(180 * mib));
+        assert_eq!(rg_live.get_u64("tmp_required_bytes"), Some(92 * mib));
+
+        // 2. Pre-download /tmp too low (MemAvailable=120 MiB, /tmp=80 MiB < 92 MiB) -> status & download block!
+        set_mem(&fx.root, 120);
+        set_tmp(&fx.root, 80);
+        let st_low_tmp = parse_json(&status(Some(&fx.root), &ops).unwrap()).unwrap();
+        let rg_low_tmp = st_low_tmp.get("check").unwrap().get("ram_guard").unwrap();
+        assert_eq!(rg_low_tmp.get_bool("enough_ram"), Some(false));
+        assert_eq!(rg_low_tmp.get_bool("enough_tmp"), Some(false));
+        assert!(rg_low_tmp.get_str("message").unwrap().contains("/tmp 临时空间不足"));
+        let dl_err = download(Some(&fx.root), &ops, DownloadRequest::default()).unwrap_err();
+        assert!(dl_err.contains("/tmp 临时空间不足"), "{dl_err}");
+
+        // 3. Pre-flash `apply()` with real 34 MiB staged file:
+        //    - MemAvailable=20 MiB (<24 MiB), /tmp=65 MiB -> FAIL (RAM)
+        //    - MemAvailable=28 MiB (>=24 MiB), /tmp=50 MiB (<58 MiB) -> FAIL (/tmp)
+        //    - MemAvailable=28 MiB (>=24 MiB), /tmp=65 MiB (>=58 MiB) -> PASS!
+        let fx_apply = TestFixture::new("decoupled-apply", "zte,g100s-17n3", MTD_G100S_464M, 80 * 1024, "7.1.0");
+        set_tmp(&fx_apply.root, 180);
+        let fw_bytes = vec![0x5Au8; img_size as usize];
+        let fw_sha = crate::sha256::sha256_hex(&fw_bytes);
+        let ops2 = MockOtaOps::new(1_760_000_200);
+        ops2.manifests.borrow_mut().insert(
+            crate::config::DEFAULT_MANIFEST_URL.to_string(),
+            Ok(sample_manifest("7.1.1", "zte,g100s-17n3", "2.0", img_size, &fw_sha, fw_url)),
+        );
+        ops2.downloads.borrow_mut().insert(fw_url.to_string(), Ok(fw_bytes));
+
+        // 512M heavy-plugin scenario (80 MiB RAM, 180 MiB /tmp) passes check + download end-to-end!
+        download(Some(&fx_apply.root), &ops2, DownloadRequest::default()).unwrap();
+
+        // 4. Phase::Ready cache-hit and fallback_cache (`!config.enabled`, `pre_ntp`) MUST use
+        //    `staged = true` and refresh `ram_guard` live so post-download RAM=40 MiB / /tmp=75 MiB
+        //    does NOT falsely report `enough_ram: false` (which conflicts with `status()`).
+        set_mem(&fx_apply.root, 40);
+        set_tmp(&fx_apply.root, 75);
+        let st_ready = parse_json(&status(Some(&fx_apply.root), &ops2).unwrap()).unwrap();
+        let st_rg = st_ready.get("check").unwrap().get("ram_guard").unwrap();
+        assert_eq!(st_rg.get_bool("enough_ram"), Some(true));
+        assert_eq!(st_rg.get_bool("enough_tmp"), Some(true));
+        assert_eq!(st_rg.get_u64("required_bytes"), Some(24 * mib));
+        assert_eq!(st_rg.get_u64("tmp_required_bytes"), Some(58 * mib));
+
+        let chk_cached = parse_json(&check(Some(&fx_apply.root), &ops2, CheckRequest::default()).unwrap()).unwrap();
+        assert_eq!(chk_cached.get_bool("cached"), Some(true));
+        let chk_rg = chk_cached.get("check").unwrap().get("ram_guard").unwrap();
+        assert_eq!(chk_rg.get_bool("enough_ram"), Some(true), "Phase::Ready cache hit must use staged=true");
+        assert_eq!(chk_rg.get_bool("enough_tmp"), Some(true));
+        assert_eq!(chk_rg.get_u64("required_bytes"), Some(24 * mib));
+        assert_eq!(chk_rg.get_u64("tmp_required_bytes"), Some(58 * mib));
+
+        // Fallback path: `pre_ntp` must also refresh live ram_guard with staged=true
+        let pre_ntp_ops = MockOtaOps::new(100);
+        let chk_ntp = parse_json(
+            &check(
+                Some(&fx_apply.root),
+                &pre_ntp_ops,
+                CheckRequest { hotplug: true, ..Default::default() },
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(chk_ntp.get_str("skipped"), Some("pre_ntp"));
+        let ntp_rg = chk_ntp.get("check").unwrap().get("ram_guard").unwrap();
+        assert_eq!(ntp_rg.get_bool("enough_ram"), Some(true));
+        assert_eq!(ntp_rg.get_u64("required_bytes"), Some(24 * mib));
+
+        // Fallback path: `!config.enabled` must also refresh live ram_guard with staged=true
+        let mut disabled_cfg = OtaConfig::load(Some(&fx_apply.root));
+        disabled_cfg.enabled = false;
+        disabled_cfg.save(Some(&fx_apply.root)).unwrap();
+        let chk_dis = parse_json(&check(Some(&fx_apply.root), &ops2, CheckRequest::default()).unwrap()).unwrap();
+        let dis_rg = chk_dis.get("check").unwrap().get("ram_guard").unwrap();
+        assert_eq!(dis_rg.get_bool("enough_ram"), Some(true));
+        assert_eq!(dis_rg.get_u64("required_bytes"), Some(24 * mib));
+        disabled_cfg.enabled = true;
+        disabled_cfg.save(Some(&fx_apply.root)).unwrap();
+
+        set_mem(&fx_apply.root, 20);
+        set_tmp(&fx_apply.root, 65);
+        let err_mem = apply(Some(&fx_apply.root), &ops2, ApplyRequest::default()).unwrap_err();
+        assert!(err_mem.contains("刷写前可用内存不足"), "{err_mem}");
+
+        set_mem(&fx_apply.root, 28);
+        set_tmp(&fx_apply.root, 50);
+        let err_tmp = apply(Some(&fx_apply.root), &ops2, ApplyRequest::default()).unwrap_err();
+        assert!(err_tmp.contains("刷写前 /tmp 临时空间不足"), "{err_tmp}");
+
+        set_mem(&fx_apply.root, 28);
+        set_tmp(&fx_apply.root, 65);
+        let ok_apply = parse_json(&apply(Some(&fx_apply.root), &ops2, ApplyRequest::default()).unwrap()).unwrap();
+        assert_eq!(ok_apply.get_bool("ok"), Some(true));
+        assert_eq!(ops2.flash_calls.borrow().len(), 1);
     }
 
 }

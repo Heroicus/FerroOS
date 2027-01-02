@@ -130,12 +130,22 @@ static void discovery(int match) {
     elems.eht_capabilities_len=sizeof(eht);
     BYPASS(elems.eht_capabilities_len,IEEE80211_EHT_CAPAB_MIN_LEN-1);
     BYPASS(connected,true); BYPASS(res,CO_LOCATED_SSID_MATCH);
-    memcpy(frame.da,ap.own_addr,6);
-    assert(!defer(-45));
-    memset(frame.da,0xff,6);
-    memcpy(frame.bssid,ap.own_addr,6);
-    assert(!defer(-45));
-    memset(frame.bssid,0xff,6);
+    /* Directed probe to another BSSID is never deferred; weak (<-70 dBm)
+     * directed probes to own BSSID also respond immediately. */
+    {
+        const u8 other_bssid[6] = {2, 0, 0, 0, 0, 9};
+        memcpy(frame.da, other_bssid, 6);
+        assert(!defer(-45));
+        memset(frame.da, 0xff, 6);
+        memcpy(frame.bssid, other_bssid, 6);
+        assert(!defer(-45));
+        memcpy(frame.da, ap.own_addr, 6);
+        memcpy(frame.bssid, ap.own_addr, 6);
+        assert(!defer(-71)); /* weak directed probe below -70 dBm bypasses */
+        assert(!defer(-75));
+        memset(frame.da, 0xff, 6);
+        memset(frame.bssid, 0xff, 6);
+    }
     elems.probe_req_mle=ml;
     assert(!defer(-45)); /* invalid ML parse despite EHT */
     ml_probe=true;
@@ -236,6 +246,31 @@ int main(void) {
     now_add_usec(400000);
     assert(!defer(-45));
     elems.vht_capabilities=NULL;
+
+    /* P1: Strong (>= -70 dBm) own-BSSID directed normal probe (no missing-link
+     * ML profile request) defers for 350 ms and then admits for 120 s. */
+    now.sec+=120;
+    elems.eht_capabilities=eht;
+    elems.eht_capabilities_len=sizeof(eht);
+    memcpy(frame.da, ap.own_addr, 6);
+    memcpy(frame.bssid, ap.own_addr, 6);
+    assert(!defer(-71)); /* weaker than -70 dBm never defers */
+    assert(defer(-70));  /* exact -70 dBm threshold defers first directed probe */
+    now_add_usec(350000);
+    assert(defer(-45));  /* still within 350 ms grace window */
+    now_add_usec(1);
+    assert(!defer(-45)); /* fallback admit after 350 ms */
+    /* Targeted missing-link ML probe directed to own BSSID MUST still bypass! */
+    now.sec+=120;
+    elems.probe_req_mle=ml;
+    ml_probe=true;
+    mld_id=0; links=2;
+    assert(!defer(-45));
+    elems.probe_req_mle=NULL; ml_probe=false; mld_id=-1; links=0xffff;
+    /* Already-connected STA directed probe MUST still bypass! */
+    connected=true;
+    assert(!defer(-45));
+    connected=false;
     return 0;
 }
 '''

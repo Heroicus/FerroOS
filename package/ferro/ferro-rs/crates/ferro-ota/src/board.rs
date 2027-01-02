@@ -6,8 +6,8 @@ use std::path::{Path, PathBuf};
 
 use crate::semver::detect_current_version;
 
-/// Required free RAM headroom above firmware image size (48 MiB for `/tmp` tmpfs + sysupgrade stage2 ramroot).
-pub const RAM_GUARD_HEADROOM_BYTES: u64 = 48 * 1024 * 1024;
+/// Required free RAM / `/tmp` headroom above firmware staging needs (24 MiB safety reserve).
+pub const RAM_GUARD_HEADROOM_BYTES: u64 = 24 * 1024 * 1024;
 /// Fixed kernel MTD partition size across supported ZX279133 boards (16 MiB).
 pub const KERNEL_PARTITION_BYTES: u64 = 16 * 1024 * 1024;
 /// Hard FIT kernel image ceiling enforced by U-Boot / `zte-g100-image.sh` (15 MiB).
@@ -308,7 +308,7 @@ pub struct MtdPartition {
     pub name: String,
 }
 
-/// RAM safety evaluation result (Anti-Brick Layer 3).
+/// RAM and `/tmp` tmpfs safety evaluation result (Anti-Brick Layer 3).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RamGuard {
     pub mem_total_bytes: u64,
@@ -316,7 +316,11 @@ pub struct RamGuard {
     pub image_size_bytes: u64,
     pub headroom_bytes: u64,
     pub required_bytes: u64,
+    /// Combined overall readiness gate (`mem_ok && enough_tmp`) kept under `enough_ram` for wire compatibility.
     pub enough_ram: bool,
+    pub tmp_available_bytes: Option<u64>,
+    pub tmp_required_bytes: u64,
+    pub enough_tmp: bool,
     pub message: String,
 }
 
@@ -332,6 +336,7 @@ pub struct DeviceInfo {
     pub current_version: String,
     pub mem_total_bytes: u64,
     pub mem_available_bytes: u64,
+    pub tmp_available_bytes: Option<u64>,
 }
 
 /// Resolve an absolute Linux path against an optional test `sysroot`.
@@ -1397,24 +1402,165 @@ pub fn parse_proc_meminfo(text: &str) -> (u64, u64) {
     (total_bytes, avail_bytes)
 }
 
-/// Evaluate RAM guard: reserve the staged archive, extracted parts and the recovery ramroot.
-pub fn evaluate_ram_guard(
+/// Query available bytes on the filesystem containing `path` via Linux `statvfs` (zero fork).
+#[cfg(target_os = "linux")]
+pub fn fs_avail_bytes(path: &Path) -> Option<u64> {
+    use std::ffi::CString;
+    use std::os::raw::{c_char, c_int, c_ulong};
+    use std::os::unix::ffi::OsStrExt;
+
+    #[allow(dead_code)]
+    #[repr(C)]
+    struct LinuxStatvfs {
+        f_bsize: c_ulong,
+        f_frsize: c_ulong,
+        f_blocks: u64,
+        f_bfree: u64,
+        f_bavail: u64,
+        f_files: u64,
+        f_ffree: u64,
+        f_favail: u64,
+        f_fsid: c_ulong,
+        f_flag: c_ulong,
+        f_namemax: c_ulong,
+        __reserved: [c_int; 10],
+    }
+    extern "C" {
+        fn statvfs(path: *const c_char, buf: *mut LinuxStatvfs) -> c_int;
+    }
+
+    let cpath = CString::new(path.as_os_str().as_bytes()).ok()?;
+    let mut sv: LinuxStatvfs = unsafe { std::mem::zeroed() };
+    if unsafe { statvfs(cpath.as_ptr(), &mut sv) } != 0 || sv.f_blocks == 0 {
+        return None;
+    }
+    let bsize = if sv.f_frsize != 0 {
+        sv.f_frsize as u64
+    } else {
+        sv.f_bsize as u64
+    };
+    Some(sv.f_bavail.saturating_mul(bsize))
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn fs_avail_bytes(_path: &Path) -> Option<u64> {
+    None
+}
+
+/// Query available `/tmp` tmpfs bytes for `sysroot` (`None` = live `/tmp` via `statvfs`).
+/// Under an isolated test `sysroot` (`Some(root)` with `root != "/"`), an optional
+/// `<sysroot>/tmp/.ferro_tmp_avail_bytes` fixture file overrides `statvfs` deterministically.
+pub fn tmp_available_bytes(sysroot: Option<&Path>) -> Option<u64> {
+    if let Some(root) = sysroot {
+        if root != Path::new("/") {
+            let mock = root.join("tmp/.ferro_tmp_avail_bytes");
+            if let Ok(raw) = fs::read_to_string(&mock) {
+                if let Ok(bytes) = raw.trim().parse::<u64>() {
+                    return Some(bytes);
+                }
+            }
+        }
+    }
+    let tmp = resolve_sysroot(sysroot, "/tmp");
+    if tmp.exists() {
+        fs_avail_bytes(&tmp)
+    } else {
+        fs_avail_bytes(sysroot.unwrap_or_else(|| Path::new("/")))
+    }
+}
+
+/// Required `MemAvailable` threshold for OTA:
+/// - Pre-download / pre-upload (`staged = false`): `1 * image_size + 24 MiB`
+/// - Pre-flash (`staged = true`, image already in `/tmp` and `stage2` will kill services): `24 MiB`
+pub const fn required_ota_mem_bytes(image_size_bytes: u64, staged: bool) -> u64 {
+    if staged {
+        RAM_GUARD_HEADROOM_BYTES
+    } else {
+        image_size_bytes.saturating_add(RAM_GUARD_HEADROOM_BYTES)
+    }
+}
+
+/// Required `/tmp` tmpfs free-space threshold for OTA:
+/// - Pre-download / pre-upload (`staged = false`): `2 * image_size + 24 MiB`
+///   (staged archive + stage2 extracted members + ramroot/backup reserve)
+/// - Pre-flash (`staged = true`, archive already resident in `/tmp`): `1 * image_size + 24 MiB`
+pub const fn required_ota_tmp_bytes(image_size_bytes: u64, staged: bool) -> u64 {
+    if staged {
+        image_size_bytes.saturating_add(RAM_GUARD_HEADROOM_BYTES)
+    } else {
+        image_size_bytes
+            .saturating_mul(2)
+            .saturating_add(RAM_GUARD_HEADROOM_BYTES)
+    }
+}
+
+/// Evaluate decoupled RAM + `/tmp` OTA guard for pre-download (`staged = false`) or
+/// pre-flash (`staged = true`).
+///
+/// `enough_ram` reflects the combined pass/fail gate (`mem_ok && enough_tmp`) so existing
+/// callers/UI gating on `enough_ram` enforce both checks while `message` explicitly states
+/// whether `MemAvailable` or `/tmp` free space is insufficient.
+pub fn evaluate_ota_storage_guard(
     mem_total_bytes: u64,
     mem_available_bytes: u64,
+    tmp_available_bytes: Option<u64>,
     image_size_bytes: u64,
+    staged: bool,
 ) -> RamGuard {
-    let required_bytes = image_size_bytes.saturating_mul(2).saturating_add(RAM_GUARD_HEADROOM_BYTES);
-    let enough_ram = mem_available_bytes >= required_bytes;
-    let avail_mib = mem_available_bytes / (1024 * 1024);
-    let mib = 1024 * 1024;
+    let mib: u64 = 1024 * 1024;
+    let required_bytes = required_ota_mem_bytes(image_size_bytes, staged);
+    let tmp_required_bytes = required_ota_tmp_bytes(image_size_bytes, staged);
+    let mem_ok = mem_available_bytes >= required_bytes;
+    let enough_tmp = tmp_available_bytes.map_or(true, |avail| avail >= tmp_required_bytes);
+    let enough_ram = mem_ok && enough_tmp;
+
+    let avail_mib = mem_available_bytes / mib;
     let req_mib = required_bytes.saturating_add(mib - 1) / mib;
-    let message = if enough_ram {
-        format!("可用内存 {avail_mib} MiB，需要 {req_mib} MiB。")
-    } else {
-        format!(
-            "可用 {avail_mib} MiB，升级需要 {req_mib} MiB（含 48 MiB 系统预留）。请释放内存后重试。"
-        )
+    let tmp_req_mib = tmp_required_bytes.saturating_add(mib - 1) / mib;
+    let headroom_mib = RAM_GUARD_HEADROOM_BYTES / mib;
+
+    let message = match (mem_ok, enough_tmp, tmp_available_bytes) {
+        (true, true, Some(tmp_avail)) => {
+            let tmp_avail_mib = tmp_avail / mib;
+            format!(
+                "可用内存 {avail_mib} MiB（需 {req_mib} MiB），/tmp 可用 {tmp_avail_mib} MiB（需 {tmp_req_mib} MiB）。"
+            )
+        }
+        (true, true, None) => {
+            format!("可用内存 {avail_mib} MiB，需要 {req_mib} MiB。")
+        }
+        (false, false, Some(tmp_avail)) => {
+            let tmp_avail_mib = tmp_avail / mib;
+            format!(
+                "可用内存不足（当前 {avail_mib} MiB，需要 {req_mib} MiB）且 /tmp 临时空间不足（当前 {tmp_avail_mib} MiB，需要 {tmp_req_mib} MiB，含 {headroom_mib} MiB 安全余量）。请释放内存并清理 /tmp 后重试。"
+            )
+        }
+        (false, _, _) => {
+            if staged {
+                format!(
+                    "刷写前可用内存不足（当前 {avail_mib} MiB，需至少 {req_mib} MiB 安全余量）。请释放内存后重试。"
+                )
+            } else {
+                format!(
+                    "可用内存不足（当前 {avail_mib} MiB，下载升级需要 {req_mib} MiB，含 1×固件大小 + {headroom_mib} MiB 安全余量）。请释放内存后重试。"
+                )
+            }
+        }
+        (true, false, Some(tmp_avail)) => {
+            let tmp_avail_mib = tmp_avail / mib;
+            if staged {
+                format!(
+                    "刷写前 /tmp 临时空间不足（当前 {tmp_avail_mib} MiB，需要 {tmp_req_mib} MiB，含 1×固件解包 + {headroom_mib} MiB 安全余量）。请清理 /tmp 后重试。"
+                )
+            } else {
+                format!(
+                    "/tmp 临时空间不足（当前 {tmp_avail_mib} MiB，需要 {tmp_req_mib} MiB，含 2×固件大小 + {headroom_mib} MiB 安全余量）。请清理 /tmp 后重试。"
+                )
+            }
+        }
+        (true, false, None) => unreachable!(),
     };
+
     RamGuard {
         mem_total_bytes,
         mem_available_bytes,
@@ -1422,8 +1568,26 @@ pub fn evaluate_ram_guard(
         headroom_bytes: RAM_GUARD_HEADROOM_BYTES,
         required_bytes,
         enough_ram,
+        tmp_available_bytes,
+        tmp_required_bytes,
+        enough_tmp,
         message,
     }
+}
+
+/// Evaluate pre-download RAM guard without `/tmp` telemetry override (compat wrapper).
+pub fn evaluate_ram_guard(
+    mem_total_bytes: u64,
+    mem_available_bytes: u64,
+    image_size_bytes: u64,
+) -> RamGuard {
+    evaluate_ota_storage_guard(
+        mem_total_bytes,
+        mem_available_bytes,
+        None,
+        image_size_bytes,
+        false,
+    )
 }
 
 fn classify_flash_topology(board: &str, compat: Option<&str>) -> FlashTopology {
@@ -1575,6 +1739,7 @@ pub fn detect_device(sysroot: Option<&Path>) -> DeviceInfo {
         Ok(text) => parse_proc_meminfo(&text),
         Err(_) => (0, 0),
     };
+    let tmp_available_bytes = tmp_available_bytes(sysroot);
 
     let current_version = detect_current_version(sysroot);
 
@@ -1588,6 +1753,7 @@ pub fn detect_device(sysroot: Option<&Path>) -> DeviceInfo {
         current_version,
         mem_total_bytes,
         mem_available_bytes,
+        tmp_available_bytes,
     }
 }
 
@@ -1786,17 +1952,53 @@ mod tests {
 
     #[test]
     fn ram_guard_reserves_archive_and_extraction_plus_headroom() {
-        let image_size = 35 * 1024 * 1024; // 35 MiB
-        let required = 2 * image_size + RAM_GUARD_HEADROOM_BYTES; // 118 MiB
+        let mib = 1024 * 1024;
+        let image_size = 34 * mib; // 34 MiB
+        assert_eq!(RAM_GUARD_HEADROOM_BYTES, 24 * mib);
 
-        let pass = evaluate_ram_guard(256 * 1024 * 1024, required, image_size);
-        assert!(pass.enough_ram);
-        assert_eq!(pass.required_bytes, required);
+        // Pre-download (staged = false): Mem >= 1*img + 24 MiB (58 MiB), /tmp >= 2*img + 24 MiB (92 MiB)
+        assert_eq!(required_ota_mem_bytes(image_size, false), 58 * mib);
+        assert_eq!(required_ota_tmp_bytes(image_size, false), 92 * mib);
 
-        let fail = evaluate_ram_guard(256 * 1024 * 1024, required - 1, image_size);
-        assert!(!fail.enough_ram);
-        assert!(fail.message.contains("48 MiB"));
+        // Pre-flash (staged = true): Mem >= 24 MiB, /tmp >= 1*img + 24 MiB (58 MiB)
+        assert_eq!(required_ota_mem_bytes(image_size, true), 24 * mib);
+        assert_eq!(required_ota_tmp_bytes(image_size, true), 58 * mib);
 
+        // 1. 512M board running heavy plugins (MemAvailable=80 MiB, /tmp=180 MiB, img=34 MiB) -> PASS
+        let heavy = evaluate_ota_storage_guard(372 * mib, 80 * mib, Some(180 * mib), image_size, false);
+        assert!(heavy.enough_ram && heavy.enough_tmp, "{}", heavy.message);
+        assert_eq!(heavy.required_bytes, 58 * mib);
+        assert_eq!(heavy.tmp_required_bytes, 92 * mib);
+
+        // 2. Pre-download low RAM (MemAvailable=50 MiB < 58 MiB, /tmp=180 MiB) -> FAIL naming RAM
+        let low_mem = evaluate_ota_storage_guard(372 * mib, 50 * mib, Some(180 * mib), image_size, false);
+        assert!(!low_mem.enough_ram);
+        assert!(low_mem.enough_tmp);
+        assert!(low_mem.message.contains("可用内存不足") && low_mem.message.contains("24 MiB"), "{}", low_mem.message);
+
+        // 3. Pre-download low /tmp (MemAvailable=120 MiB, /tmp=80 MiB < 92 MiB) -> FAIL naming /tmp
+        let low_tmp = evaluate_ota_storage_guard(372 * mib, 120 * mib, Some(80 * mib), image_size, false);
+        assert!(!low_tmp.enough_ram);
+        assert!(!low_tmp.enough_tmp);
+        assert!(low_tmp.message.contains("/tmp 临时空间不足") && low_tmp.message.contains("24 MiB"), "{}", low_tmp.message);
+
+        // 4. Pre-flash boundary PASS (MemAvailable=28 MiB >= 24 MiB, /tmp=65 MiB >= 58 MiB)
+        let flash_ok = evaluate_ota_storage_guard(372 * mib, 28 * mib, Some(65 * mib), image_size, true);
+        assert!(flash_ok.enough_ram && flash_ok.enough_tmp, "{}", flash_ok.message);
+
+        // 5. Pre-flash low RAM (MemAvailable=20 MiB < 24 MiB, /tmp=65 MiB) -> FAIL
+        let flash_low_mem = evaluate_ota_storage_guard(372 * mib, 20 * mib, Some(65 * mib), image_size, true);
+        assert!(!flash_low_mem.enough_ram);
+        assert!(flash_low_mem.enough_tmp);
+        assert!(flash_low_mem.message.contains("刷写前可用内存不足"), "{}", flash_low_mem.message);
+
+        // 6. Pre-flash low /tmp (MemAvailable=28 MiB, /tmp=50 MiB < 58 MiB) -> FAIL
+        let flash_low_tmp = evaluate_ota_storage_guard(372 * mib, 28 * mib, Some(50 * mib), image_size, true);
+        assert!(!flash_low_tmp.enough_ram);
+        assert!(!flash_low_tmp.enough_tmp);
+        assert!(flash_low_tmp.message.contains("刷写前 /tmp 临时空间不足"), "{}", flash_low_tmp.message);
+
+        // Compat wrapper evaluate_ram_guard still works across 1G/2G/4G boards
         for total_gib in [1u64, 2, 4] {
             let total = total_gib * 1024 * 1024 * 1024;
             let avail = total / 2;

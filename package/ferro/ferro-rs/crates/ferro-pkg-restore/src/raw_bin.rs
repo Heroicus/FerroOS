@@ -16,6 +16,140 @@ use crate::state::resolve_sysroot;
 const EM_X86_64: u16 = 62;
 const EM_AARCH64: u16 = 183;
 
+pub const LUCKY_BIN_CANDIDATES: &[&str] = &[
+    "/usr/bin/lucky",
+    "/usr/sbin/lucky",
+    "/usr/local/bin/lucky",
+    "/usr/local/lucky/lucky",
+    "/opt/lucky/lucky",
+    "/etc/lucky/lucky",
+];
+
+fn strip_matching_quotes(raw: &str) -> &str {
+    let t = raw.trim();
+    if t.len() >= 2
+        && ((t.starts_with('\'') && t.ends_with('\''))
+            || (t.starts_with('"') && t.ends_with('"')))
+    {
+        &t[1..t.len() - 1]
+    } else {
+        t
+    }
+}
+
+/// Strict allowlist validation for an absolute `lucky` binary path.
+/// Rejects shell metacharacters (`;`, `|`, `&`, `'`, `"`, `$`, `` ` ``, `\`, `>`, `<`, `(`, `)`, `*`, `?`),
+/// path traversal, forbidden pseudo/config directories, and the `/etc/lucky` config directory itself.
+pub fn is_valid_lucky_bin_abs_path(path: &str) -> bool {
+    if !path.starts_with('/') || path.ends_with('/') || path.len() > 256 {
+        return false;
+    }
+    if !path
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'.' | b'_' | b'-' | b'+'))
+    {
+        return false;
+    }
+    if path[1..]
+        .split('/')
+        .any(|seg| seg.is_empty() || seg == "." || seg == "..")
+    {
+        return false;
+    }
+    if path.rsplit('/').next() != Some("lucky") {
+        return false;
+    }
+    if path == "/etc/lucky"
+        || path.starts_with("/etc/init.d/")
+        || path.starts_with("/etc/rc.d/")
+        || path.starts_with("/etc/config/")
+        || path.starts_with("/dev/")
+        || path.starts_with("/proc/")
+        || path.starts_with("/sys/")
+        || path.starts_with("/tmp/")
+        || path.starts_with("/run/")
+        || path.starts_with("/var/run/")
+    {
+        return false;
+    }
+    true
+}
+
+fn validate_lucky_token(token: &str) -> Option<String> {
+    let t = strip_matching_quotes(token);
+    if is_valid_lucky_bin_abs_path(t) {
+        Some(t.to_string())
+    } else {
+        None
+    }
+}
+
+/// Two-pass extraction of candidate absolute `.../lucky` executable paths from an init script:
+/// 1. Explicit execution definitions (`PROG=`, `BIN=`, `LUCKY_BIN=`, `LUCKY_PATH=`, `DAEMON=`,
+///    and `procd_set_param command <path>`) across the entire file first.
+/// 2. Standalone tokens across the file as fallback.
+pub fn extract_lucky_bin_candidates_from_init_script(raw: &str) -> Vec<String> {
+    let mut pass1: Vec<String> = Vec::new();
+    let mut pass2: Vec<String> = Vec::new();
+    let push_unique = |vec: &mut Vec<String>, val: String| {
+        if !vec.iter().any(|x| x == &val) {
+            vec.push(val);
+        }
+    };
+
+    for line in raw.lines() {
+        let code = line.split('#').next().unwrap_or("").trim();
+        if code.is_empty() {
+            continue;
+        }
+        let assign_line = code
+            .strip_prefix("export ")
+            .or_else(|| code.strip_prefix("local "))
+            .map(str::trim_start)
+            .unwrap_or(code);
+        for prefix in ["PROG=", "BIN=", "LUCKY_BIN=", "LUCKY_PATH=", "DAEMON="] {
+            if let Some(rest) = assign_line.strip_prefix(prefix) {
+                if let Some(p) = rest.split_whitespace().next().and_then(validate_lucky_token) {
+                    push_unique(&mut pass1, p);
+                }
+            }
+        }
+        if let Some(idx) = code.find("procd_set_param") {
+            let toks: Vec<&str> = code[idx..].split_whitespace().collect();
+            if toks.len() >= 3 && toks[1] == "command" {
+                if let Some(p) = validate_lucky_token(toks[2]) {
+                    push_unique(&mut pass1, p);
+                }
+            }
+        }
+        for tok in code.split_whitespace() {
+            if let Some(p) = validate_lucky_token(tok) {
+                push_unique(&mut pass2, p);
+            }
+        }
+    }
+
+    for cand in pass2 {
+        push_unique(&mut pass1, cand);
+    }
+    pass1
+}
+
+/// Extract a custom absolute `.../lucky` executable path from `/etc/init.d/lucky`, if any.
+/// Prefers candidates that exist as regular files under `sysroot` and skips directories.
+pub fn extract_lucky_bin_from_init(sysroot: &Path) -> Option<String> {
+    let raw = fs::read_to_string(resolve_sysroot(sysroot, "/etc/init.d/lucky")).ok()?;
+    let candidates = extract_lucky_bin_candidates_from_init_script(&raw);
+    for cand in &candidates {
+        if resolve_sysroot(sysroot, cand).is_file() {
+            return Some(cand.clone());
+        }
+    }
+    candidates
+        .into_iter()
+        .find(|cand| !resolve_sysroot(sysroot, cand).is_dir())
+}
+
 /// Expected ELF `e_machine` for the running target architecture (`EM_X86_64` on x86_64, `EM_AARCH64` on ARM64).
 pub const fn native_elf_machine() -> u16 {
     if cfg!(target_arch = "x86_64") {
@@ -131,9 +265,78 @@ pub fn repair_mihomo_init_script(sysroot: &Path, actual_bin_abs: &str) -> Result
     Ok(false)
 }
 
+/// Render a clean procd init script for `lucky` pointing to `bin_path`.
+/// Rejects any `bin_path` outside the strict path allowlist and wraps it in single quotes.
+pub fn render_lucky_init_script(bin_path: &str) -> Result<String, String> {
+    if !is_valid_lucky_bin_abs_path(bin_path) {
+        return Err(format!("invalid lucky binary path rejected: {bin_path:?}"));
+    }
+    Ok(format!(
+        "#!/bin/sh /etc/rc.common\n\
+# Managed by FerroOS ferro-pkg-restore\n\
+START=99\n\
+STOP=10\n\
+USE_PROCD=1\n\
+\n\
+start_service() {{\n\
+\t[ -x '{bin_path}' ] || return 0\n\
+\tlocal cfg_dir=\"/etc/lucky\"\n\
+\tif [ ! -f /etc/lucky/lucky.conf ] && [ -d /etc/config/lucky.daji ]; then\n\
+\t\tcfg_dir=\"/etc/config/lucky.daji\"\n\
+\telse\n\
+\t\tmkdir -p /etc/lucky\n\
+\tfi\n\
+\tprocd_open_instance\n\
+\tprocd_set_param command '{bin_path}' -cd \"$cfg_dir\"\n\
+\tprocd_set_param respawn 3600 5 5\n\
+\tprocd_set_param stdout 0\n\
+\tprocd_set_param stderr 1\n\
+\tprocd_close_instance\n\
+}}\n"
+    ))
+}
+
+/// Repair or create `/etc/init.d/lucky` so it references the actual verified binary path.
+/// Returns `Ok(true)` if modified or created.
+pub fn repair_lucky_init_script(sysroot: &Path, actual_bin_abs: &str) -> Result<bool, String> {
+    if !is_valid_lucky_bin_abs_path(actual_bin_abs) {
+        return Err(format!(
+            "invalid lucky binary path rejected: {actual_bin_abs:?}"
+        ));
+    }
+    let init_path = resolve_sysroot(sysroot, "/etc/init.d/lucky");
+    if !init_path.is_file() {
+        let rendered = render_lucky_init_script(actual_bin_abs)?;
+        atomic_io::write_atomic_str(&init_path, &rendered, 0o755)
+            .map_err(|e| format!("write {}: {e}", init_path.display()))?;
+        return Ok(true);
+    }
+
+    let raw = fs::read_to_string(&init_path)
+        .map_err(|e| format!("read {}: {e}", init_path.display()))?;
+    if raw.contains(actual_bin_abs) {
+        return Ok(false);
+    }
+    let mut repaired = raw.clone();
+    let mut changed = false;
+    for &cand in LUCKY_BIN_CANDIDATES {
+        if cand != actual_bin_abs && repaired.contains(cand) {
+            repaired = repaired.replace(cand, actual_bin_abs);
+            changed = true;
+        }
+    }
+    if changed {
+        atomic_io::write_atomic_str(&init_path, &repaired, 0o755)
+            .map_err(|e| format!("repair {}: {e}", init_path.display()))?;
+        return Ok(true);
+    }
+    Ok(false)
+}
+
 #[derive(Debug, Default, Clone)]
 pub struct RawBinOutcome {
     pub verified_enabled_ids: Vec<String>,
+    pub verified_ids: Vec<(String, String)>,
     pub needs_mihomo_recovery: bool,
     pub logs: Vec<String>,
 }
@@ -243,6 +446,7 @@ pub fn verify_and_repair_raw_assets(
 
         entry.status = "verified".to_string();
         entry.skip_reason = None;
+        outcome.verified_ids.push((entry.id.clone(), actual_abs.clone()));
 
         if entry.id == "mihomo" {
             match repair_mihomo_init_script(sysroot, &actual_abs) {
@@ -253,6 +457,16 @@ pub fn verify_and_repair_raw_assets(
                 Err(e) => outcome
                     .logs
                     .push(format!("failed repairing /etc/init.d/mihomo: {e}")),
+            }
+        } else if entry.id == "lucky" {
+            match repair_lucky_init_script(sysroot, &actual_abs) {
+                Ok(true) => outcome.logs.push(format!(
+                    "repaired /etc/init.d/lucky binary path -> {actual_abs}"
+                )),
+                Ok(false) => {}
+                Err(e) => outcome
+                    .logs
+                    .push(format!("failed repairing /etc/init.d/lucky: {e}")),
             }
         }
 
@@ -353,6 +567,22 @@ pub fn verify_and_repair_raw_assets(
 }
 
 fn find_actual_binary_path(sysroot: &Path, id: &str, preferred: &str) -> Option<String> {
+    if id == "lucky" {
+        if is_valid_lucky_bin_abs_path(preferred) && resolve_sysroot(sysroot, preferred).is_file() {
+            return Some(preferred.to_string());
+        }
+        for &cand in LUCKY_BIN_CANDIDATES {
+            if cand != preferred && resolve_sysroot(sysroot, cand).is_file() {
+                return Some(cand.to_string());
+            }
+        }
+        if let Some(custom) = extract_lucky_bin_from_init(sysroot) {
+            if custom != preferred && resolve_sysroot(sysroot, &custom).is_file() {
+                return Some(custom);
+            }
+        }
+        return None;
+    }
     if resolve_sysroot(sysroot, preferred).is_file() {
         return Some(preferred.to_string());
     }

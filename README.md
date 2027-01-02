@@ -1,4 +1,4 @@
-<!-- FerroOS 7.1.0 -->
+<!-- FerroOS 7.1.1 -->
 <div align="center">
 
 <picture>
@@ -16,8 +16,8 @@
 </p>
 
 <p>
-  <a href="https://github.com/Heroicus/FerroOS/releases/tag/v7.1.0"><img src="https://img.shields.io/badge/Release-v7.1.0-0c66e4?style=flat-square&logo=github" alt="FerroOS 7.1.0" /></a>
-  <img src="https://img.shields.io/badge/OTA-seq%20710-087d72?style=flat-square" alt="OTA 710" />
+  <a href="https://github.com/Heroicus/FerroOS/releases/tag/v7.1.1"><img src="https://img.shields.io/badge/Release-v7.1.1-0c66e4?style=flat-square&logo=github" alt="FerroOS 7.1.1" /></a>
+  <img src="https://img.shields.io/badge/OTA-seq%20711-087d72?style=flat-square" alt="OTA 711" />
   <img src="https://img.shields.io/badge/Full--Stack-Rust%20%2B%20C-e34c26?style=flat-square&logo=rust&logoColor=white" alt="Rust + C" />
   <a href="https://openwrt.org/"><img src="https://img.shields.io/badge/Base-OpenWrt%2025.12-007da5?style=flat-square&logo=openwrt&logoColor=white" alt="OpenWrt 25.12" /></a>
   <img src="https://img.shields.io/badge/UI-Zero--LuCI%20ES2022-2563eb?style=flat-square" alt="Zero-LuCI" />
@@ -25,7 +25,7 @@
 </p>
 
 <p>
-  <a href="https://github.com/Heroicus/FerroOS/releases/tag/v7.1.0"><strong>⬇️ 下载固件</strong></a>
+  <a href="https://github.com/Heroicus/FerroOS/releases/tag/v7.1.1"><strong>⬇️ 下载固件</strong></a>
   &nbsp;·&nbsp;
   <a href="https://heroicus.github.io/FerroOS/">🌐 官网门户</a>
   &nbsp;·&nbsp;
@@ -43,7 +43,7 @@
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/assets/hero-showcase-dark.webp" />
   <source media="(prefers-color-scheme: light)" srcset="docs/assets/hero-showcase-light.webp" />
-  <img alt="FerroOS 7.1.0 空气玻璃桌面与原生 App 级手机端控制台" src="docs/assets/hero-showcase-light.webp" width="100%" />
+  <img alt="FerroOS 7.1.1 空气玻璃桌面与原生 App 级手机端控制台" src="docs/assets/hero-showcase-light.webp" width="100%" />
 </picture>
 
 <sub>空气玻璃 4 层桌面驾驶舱 + 独立重构的原生 App 级手机控制台 · 完整支持亮色 / 暗色自适应</sub>
@@ -183,10 +183,10 @@ graph TB
 
 ## 📦 获取镜像与快速上手
 
-> **已有 FerroOS？** 直接在「系统设置 → 固件更新」一键在线 OTA 升级至 **`7.1.0`（`seq=710`）**。
+> **已有 FerroOS？** 直接在「系统设置 → 固件更新」一键在线 OTA 升级至 **`7.1.1`（`seq=711`）**。
 > **仍在出厂系统？** 请先核对板型与闪存型号，按迁移指南完成首次过渡，**不要把日常 `.bin` 升级包直接写进出厂分区**。
 
-### 中兴 G100 正式签名通道（`v7.1.0` · [SHA-256 校验清单][sums]）
+### 中兴 G100 正式签名通道（`v7.1.1` · [SHA-256 校验清单][sums]）
 
 **`17N3` 与 `17N6` 不可互刷**，即使闪存容量与兼容版本相同。下表容量指闪存而非运行内存。
 
@@ -225,12 +225,13 @@ bash tools/multi-board/build-rockchip.sh nanopi-r6s
 ## 📚 详细说明与完整文档索引
 
 <details>
-<summary><strong>📋 展开查看 v7.1.0 完整更新日志 & 512 MiB 内存分配说明</strong></summary>
+<summary><strong>📋 展开查看 v7.1.1 / v7.1.0 完整更新日志 & 512 MiB 内存分配说明</strong></summary>
 
 <br />
 
 | 模块 | 核心升级 | 入口 / 文档 |
 | :--- | :--- | :--- |
+| **v7.1.1 MLO 5G 硬件直通、OTA 门禁与 Lucky 升级保留** | 彻底解决 Wi-Fi 7 MLO 双链终端（如 iPhone）从 2.4G 关联时被钉死在 2.4G 的问题：WOE 硬件直通自动锚定 5G 链路（含防休眠倒灌 IDM Fence、5G 掉链回退 2.4G 与恢复自动升舱），配合 `hostapd` 5G 温和引导及 `mt7996e` `tx_failed` 假丢包记账修复；OTA 改为 `24 MiB` 内存与 `/tmp` 双维度解耦守卫，修复本地刷写双重扣减并实时刷新缓存内存状态；全面修复 `lucky` 保留配置升级（支持标准与自定义二进制路径、防止无 `K*` 软链误禁用、离线校验自动修复 `/etc/init.d/lucky` 并和解软件包状态）。 | 无线设置、固件更新、应用中心 |
 | **Wi-Fi 7 上行与无线体验根治** | 根治 `mt7996e` HW RRO 3.1 / ZTE WOE RX 在 `TID=5` (AC_VI) 场景的上行卡死（修正 `amsdu` / 跨 TID `rx_key_pn[0]` / sub-64 BA 门控）与 `mt7996-woe-ps` 内核 PS 零延迟自旋（真机 `kworker` CPU 耗降 **98.9%**、恢复 500 MHz 空闲降频）；5G UNII-3 默认均衡功率调优至 `24 dBm`（保留老用户与穿墙 `28 dBm` 配置）；漫游门限热重载免触发 60s DFS CAC，DFS 事务窗口延至 180s 并提供 15–60s 温和提示；对齐 `prplmesh` 互斥与 `phy0.<idx>-ap0` 接口映射。 | 无线与组网 → 无线设置 / 智能漫游 |
 | **ZMesh / EasyMesh 与 FTTR 光路加固** | Rust `zmesh-agent` 补齐完整 WSC 2.0 M1/M2（MODP-1536 DH + AES 解密 + `ExtCaps`）与控制器 5G 凭据分频；修复 ZMesh 节点型号防跳变、回程/频段识别及 `/api/clients/list` 拓扑回填；FTTR 补齐 `28816→7688` 跨窗口归一化、1490nm 激光租约安全门控与 `zx201_laser_forced_off` 恢复加固，以及未过 OMCI 误报「在线已桥接」根治；合入 `zte-pon-omci` Extended OMCI (`0x0b`) 协议布局修复。 | 无线与组网 → 全屋组网、光路与 FTTR |
 | **跨平台光猫（Realtek Taurus）与多 WAN / 代理稳健性** | Realtek Taurus (`RTL9617C`) 补齐原生 PON Token、WAN `vlan_id` 校验与合成、DHCP CIDR 掩码解析、光温回退与无 SQM 场景跳过；`cn_dns` 支持多 IP 与嵌入式 IPv4-in-IPv6 校验；修正 PPPoE IPv6 `auto`/`wan_6` PD 派生与 Multi-WAN IPv6/PD 聚合展示；Tailscale 内核模式与 `ferro_tproxy` 策略路由隔离及停服清理；`direct_offload` 空 `geoip_cn.nft` 自动后台拉取；OTA 保留 mihomo/IPTV 并在托管代理异常时自动 DNS Fail-Open 与恢复还原；修复匿名静态 IP 绑定（`@host[2+]`）/匿名路由假索引撞车，补齐 WAN 停用/保护设备 409 引导、确定性 `macvlan` MAC、`pppd_options` 白名单、`edit_lan` 重复 IP 清理与日志按行数/关键字过滤导出。 | 宽带与上联、代理与加速、系统设置 → 日志 |
@@ -258,7 +259,7 @@ bash tools/multi-board/build-rockchip.sh nanopi-r6s
 
 1. 先导出配置，单独备份自装应用数据，确认供电稳定。
 2. 在「系统设置 → 固件更新」检查更新，核对目标版本、板型及保留配置选项，再下载升级。重启后检查版本、网络、无线和应用状态。
-3. 本版稳定通道为 **`7.1.0` / `seq=710`**。客户端检查[更新清单][ota]、[清单签名][ota-sig]、镜像签名与防降级序号。离线升级只上传对应板型的固件包。
+3. 本版稳定通道为 **`7.1.1` / `seq=711`**。客户端检查[更新清单][ota]、[清单签名][ota-sig]、镜像签名与防降级序号。离线升级只上传对应板型的固件包。
 4. 安装内核模块时使用[本版签名软件源][kmods]。内核版本相同也要核对构建 ABI，勿混装其他版本的模块或强行忽略依赖。
 
 ### 常用命令
@@ -320,15 +321,15 @@ npu-qos flow --help
 
 </div>
 
-[release]: https://github.com/Heroicus/FerroOS/releases/tag/v7.1.0
-[sums]: https://github.com/Heroicus/FerroOS/releases/download/v7.1.0/SHA256SUMS.txt
-[bridge]: https://github.com/Heroicus/FerroOS/releases/download/v7.1.0/FerroOS-G100-17N3-7.1.0-256M-ota-bridge.bin
-[n3-bin]: https://github.com/Heroicus/FerroOS/releases/download/v7.1.0/FerroOS-G100-17N3-7.1.0.bin
-[n3-ram]: https://github.com/Heroicus/FerroOS/releases/download/v7.1.0/FerroOS-G100-17N3-7.1.0-transit.itb
-[n3-pkgs]: https://github.com/Heroicus/FerroOS/releases/download/v7.1.0/FerroOS-G100-17N3-7.1.0.manifest
-[n6-ram]: https://github.com/Heroicus/FerroOS/releases/download/v7.1.0/FerroOS-G100-17N6-7.1.0-transit.itb
-[n6-bin]: https://github.com/Heroicus/FerroOS/releases/download/v7.1.0/FerroOS-G100-17N6-7.1.0.bin
-[n6-pkgs]: https://github.com/Heroicus/FerroOS/releases/download/v7.1.0/FerroOS-G100-17N6-7.1.0.manifest
+[release]: https://github.com/Heroicus/FerroOS/releases/tag/v7.1.1
+[sums]: https://github.com/Heroicus/FerroOS/releases/download/v7.1.1/SHA256SUMS.txt
+[bridge]: https://github.com/Heroicus/FerroOS/releases/download/v7.1.1/FerroOS-G100-17N3-7.1.1-256M-ota-bridge.bin
+[n3-bin]: https://github.com/Heroicus/FerroOS/releases/download/v7.1.1/FerroOS-G100-17N3-7.1.1.bin
+[n3-ram]: https://github.com/Heroicus/FerroOS/releases/download/v7.1.1/FerroOS-G100-17N3-7.1.1-transit.itb
+[n3-pkgs]: https://github.com/Heroicus/FerroOS/releases/download/v7.1.1/FerroOS-G100-17N3-7.1.1.manifest
+[n6-ram]: https://github.com/Heroicus/FerroOS/releases/download/v7.1.1/FerroOS-G100-17N6-7.1.1-transit.itb
+[n6-bin]: https://github.com/Heroicus/FerroOS/releases/download/v7.1.1/FerroOS-G100-17N6-7.1.1.bin
+[n6-pkgs]: https://github.com/Heroicus/FerroOS/releases/download/v7.1.1/FerroOS-G100-17N6-7.1.1.manifest
 [kmods]: https://github.com/Heroicus/ZWRT-G100S-17N3/tree/gh-pages/kmods
 [ota]: https://heroicus.github.io/ZWRT-G100S-17N3/ota/latest.json
 [ota-sig]: https://heroicus.github.io/ZWRT-G100S-17N3/ota/latest.json.sig

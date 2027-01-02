@@ -16,9 +16,10 @@ use super::backup::{
 };
 use super::general::{power_action_shell_cmd, redact_log_line};
 use super::ota::{
-    ota_flash_impl, ota_tx_lock_path, ota_upload_clear_impl, ota_upload_impl,
-    reap_sysupgrade_and_hold_lock, required_ota_headroom_bytes, OTA_UPLOAD_FINAL_NAME,
-    OTA_UPLOAD_MAX_TOTAL_BYTES, OTA_UPLOAD_META_NAME, OTA_UPLOAD_PART_NAME, OTA_ZTE_SUBDIR,
+    ota_flash_impl, ota_flash_impl_test_guards, ota_tx_lock_path, ota_upload_clear_impl,
+    ota_upload_impl, ota_upload_impl_with_guards, reap_sysupgrade_and_hold_lock,
+    required_ota_headroom_bytes, OTA_UPLOAD_FINAL_NAME, OTA_UPLOAD_MAX_TOTAL_BYTES,
+    OTA_UPLOAD_META_NAME, OTA_UPLOAD_PART_NAME, OTA_ZTE_SUBDIR,
 };
 use super::services::optional_plugin_prereq_service;
 use super::super::shared::{make_post, resp_body, tmp_dir};
@@ -371,8 +372,8 @@ fn manual_ota_upload_validates_chunks_itb_space_sha256_compat_and_clear() {
     );
     assert_eq!(big_resp.status, 413);
 
-    // 3. Reject insufficient /tmp free space (< 2 * total + 48 MiB)
-    assert_eq!(required_ota_headroom_bytes(30 * 1024 * 1024), 108 * 1024 * 1024);
+    // 3. Reject insufficient /tmp free space (< 2 * total + 24 MiB)
+    assert_eq!(required_ota_headroom_bytes(30 * 1024 * 1024), 84 * 1024 * 1024);
     let low_space = ota_upload_impl(
         &make_chunk("offset=0&total=1048576&filename=fw.bin&final=0", vec![1u8; 1024]),
         &board,
@@ -382,13 +383,13 @@ fn manual_ota_upload_validates_chunks_itb_space_sha256_compat_and_clear() {
         pass_tester,
     );
     assert_eq!(low_space.status, 503);
-    // Exact 2*total + 48 MiB boundary check: 30 MiB image requires 108 MiB, 100 MiB must fail 503.
+    // Exact 2*total + 24 MiB boundary check: 30 MiB image requires 84 MiB, 80 MiB must fail 503.
     let mid_space = ota_upload_impl(
         &make_chunk("offset=0&total=31457280&filename=fw.bin&final=0", vec![1u8; 1024]),
         &board,
         "ota-space-mid",
         &dir,
-        Some(100 * 1024 * 1024),
+        Some(80 * 1024 * 1024),
         pass_tester,
     );
     assert_eq!(mid_space.status, 503);
@@ -1778,4 +1779,173 @@ fn issue69_p2d_system_logs_supports_lines_limit_grep_full_and_download() {
     assert!(!dl_txt.contains("SuperSecretValue42"));
 
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn ota_local_upload_flash_decoupled_guards_no_double_deduct_and_live_status_refresh() {
+    let dir = tmp_dir("ota_decoupled_guards");
+    let board = BoardCapabilities::g100s_17n3();
+    let mib: u64 = 1024 * 1024;
+    let img_34m: u64 = 34 * mib;
+
+    let pass_tester = |_p: &Path| (true, "sysupgrade --test ok".to_string());
+    let make_chunk = |query: &str, body: Vec<u8>| HttpRequest {
+        method: "POST".to_string(),
+        target: format!("/api/system/ota/upload?{query}"),
+        path: "/api/system/ota/upload".to_string(),
+        query: query.to_string(),
+        headers: BTreeMap::new(),
+        body,
+    };
+
+    // 1. Pre-upload (34 MiB): Mem >= 58 MiB, /tmp >= 92 MiB
+    //    (a) 512M heavy-plugin scenario (Mem=80 MiB, /tmp=180 MiB) -> 200 PASS
+    let ok_heavy = ota_upload_impl_with_guards(
+        &make_chunk(&format!("offset=0&total={img_34m}&filename=fw.bin&final=0"), vec![1u8; 1024]),
+        &board,
+        "up-heavy-ok",
+        &dir,
+        Some(180 * mib),
+        Some(80 * mib),
+        pass_tester,
+    );
+    assert_eq!(ok_heavy.status, 200, "{}", resp_body(&ok_heavy));
+
+    //    (b) Low MemAvailable (50 MiB < 58 MiB, /tmp=180 MiB) -> 503 INSUFFICIENT_MEMORY
+    let low_mem = ota_upload_impl_with_guards(
+        &make_chunk(&format!("offset=0&total={img_34m}&filename=fw.bin&final=0"), vec![1u8; 1024]),
+        &board,
+        "up-low-mem",
+        &dir,
+        Some(180 * mib),
+        Some(50 * mib),
+        pass_tester,
+    );
+    assert_eq!(low_mem.status, 503);
+    assert!(resp_body(&low_mem).contains("INSUFFICIENT_MEMORY"), "{}", resp_body(&low_mem));
+
+    //    (c) Low /tmp (Mem=120 MiB, /tmp=80 MiB < 92 MiB) -> 503 INSUFFICIENT_SPACE
+    let low_tmp = ota_upload_impl_with_guards(
+        &make_chunk(&format!("offset=0&total={img_34m}&filename=fw.bin&final=0"), vec![1u8; 1024]),
+        &board,
+        "up-low-tmp",
+        &dir,
+        Some(80 * mib),
+        Some(120 * mib),
+        pass_tester,
+    );
+    assert_eq!(low_tmp.status, 503);
+    assert!(resp_body(&low_tmp).contains("INSUFFICIENT_SPACE"), "{}", resp_body(&low_tmp));
+
+    // 2. Local flash after uploading 34 MiB firmware MUST NOT double-count staged firmware:
+    //    Write a real 34 MiB staged file and compute its exact SHA-256.
+    let staged_bytes = vec![0x33u8; img_34m as usize];
+    let staged_sha = bytes_to_hex(&sha256(&staged_bytes));
+    fs::write(dir.join(OTA_UPLOAD_FINAL_NAME), &staged_bytes).unwrap();
+    let flash_req = make_post(
+        "/api/system/ota/flash",
+        &format!(r#"{{"expected_sha256":"{staged_sha}","keep_config":true}}"#),
+    );
+
+    //    (a) Pre-flash MemAvailable=20 MiB (<24 MiB), /tmp=65 MiB -> 503 INSUFFICIENT_MEMORY
+    let fl_low_mem = ota_flash_impl_test_guards(
+        &flash_req,
+        &board,
+        "fl-low-mem",
+        &dir,
+        pass_tester,
+        Some(65 * mib),
+        Some(20 * mib),
+    );
+    assert_eq!(fl_low_mem.status, 503);
+    assert!(resp_body(&fl_low_mem).contains("INSUFFICIENT_MEMORY"), "{}", resp_body(&fl_low_mem));
+
+    //    (b) Pre-flash MemAvailable=28 MiB (>=24 MiB), /tmp=50 MiB (<58 MiB) -> 503 INSUFFICIENT_SPACE
+    let fl_low_tmp = ota_flash_impl_test_guards(
+        &flash_req,
+        &board,
+        "fl-low-tmp",
+        &dir,
+        pass_tester,
+        Some(50 * mib),
+        Some(28 * mib),
+    );
+    assert_eq!(fl_low_tmp.status, 503);
+    assert!(resp_body(&fl_low_tmp).contains("INSUFFICIENT_SPACE"), "{}", resp_body(&fl_low_tmp));
+
+    //    (c) Pre-flash boundary PASS (MemAvailable=28 MiB >= 24 MiB, /tmp=65 MiB >= 58 MiB):
+    //        Old buggy logic demanded 2*34+48=116 MiB and falsely failed 503!
+    let fl_ok = ota_flash_impl_test_guards(
+        &flash_req,
+        &board,
+        "fl-ok",
+        &dir,
+        pass_tester,
+        Some(65 * mib),
+        Some(28 * mib),
+    );
+    assert_eq!(fl_ok.status, 200, "{}", resp_body(&fl_ok));
+    assert!(resp_body(&fl_ok).contains(r#""flashing":true"#));
+
+    // 3. `/api/system/ota` (`handle_ota_status`) refreshes stale `enough_ram: false` from check.json live
+    let sysroot = tmp_dir("ota_status_live_refresh");
+    fs::create_dir_all(sysroot.join("proc/device-tree")).unwrap();
+    fs::create_dir_all(sysroot.join("var/run/zte-ota")).unwrap();
+    fs::create_dir_all(sysroot.join("tmp")).unwrap();
+    fs::write(sysroot.join("proc/device-tree/compatible"), b"zte,g100s-17n3\0zte,zx279133\0").unwrap();
+    fs::write(
+        sysroot.join("proc/mtd"),
+        "dev:    size   erasesize  name\nmtd4: 01000000 00020000 \"kernel\"\nmtd5: 1d000000 00020000 \"ubi\"\n",
+    )
+    .unwrap();
+    // Stale check.json persisted when memory was low (enough_ram: false)
+    let stale_cache = ferro_ota::state::CheckCache {
+        checked_at: 1_760_000_000,
+        channel: "stable".to_string(),
+        board: "zte,g100s-17n3".to_string(),
+        compat_version: Some("2.0".to_string()),
+        current_version: "7.1.0".to_string(),
+        update_available: true,
+        latest_version: Some("7.1.1".to_string()),
+        size: img_34m,
+        board_supported: true,
+        compat_matched: true,
+        min_version_ok: true,
+        enough_ram: false,
+        ram_required_bytes: 116 * mib,
+        ram_available_bytes: 40 * mib,
+        enough_tmp: true,
+        tmp_available_bytes: Some(180 * mib),
+        tmp_required_bytes: 92 * mib,
+        ram_message: "stale low ram".to_string(),
+        ..Default::default()
+    };
+    stale_cache.save(Some(&sysroot)).unwrap();
+
+    // Live system now has MemAvailable=80 MiB, /tmp=180 MiB -> handle_ota_status must flip enough_ram=true!
+    fs::write(
+        sysroot.join("proc/meminfo"),
+        format!("MemTotal:        381320 kB\nMemAvailable:    {} kB\n", 80 * 1024),
+    )
+    .unwrap();
+    fs::write(sysroot.join("tmp/.ferro_tmp_avail_bytes"), (180 * mib).to_string()).unwrap();
+
+    let st = crate::backend::handle_ota_status(Some(&sysroot), &board);
+    assert_eq!(st.status, 200);
+    let st_body = resp_body(&st);
+    assert!(st_body.contains(r#""enough_ram":true"#), "{st_body}");
+    assert!(st_body.contains(r#""enough_tmp":true"#), "{st_body}");
+    assert!(!st_body.contains("stale low ram"), "{st_body}");
+
+    // Flip /tmp down to 80 MiB (< 92 MiB) -> handle_ota_status immediately reports enough_ram=false, enough_tmp=false
+    fs::write(sysroot.join("tmp/.ferro_tmp_avail_bytes"), (80 * mib).to_string()).unwrap();
+    let st_low = crate::backend::handle_ota_status(Some(&sysroot), &board);
+    assert_eq!(st_low.status, 200);
+    let st_low_body = resp_body(&st_low);
+    assert!(st_low_body.contains(r#""enough_ram":false"#), "{st_low_body}");
+    assert!(st_low_body.contains(r#""enough_tmp":false"#), "{st_low_body}");
+    assert!(st_low_body.contains("/tmp 临时空间不足"), "{st_low_body}");
+
+    let _ = fs::remove_dir_all(&dir);
+    let _ = fs::remove_dir_all(&sysroot);
 }

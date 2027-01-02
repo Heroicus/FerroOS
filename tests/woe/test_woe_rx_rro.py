@@ -401,6 +401,8 @@ typedef uint64_t u64;
 #define CONN_STATE_PORT_SECURE 1
 #define READ_ONCE(x) (x)
 #define WRITE_ONCE(x, v) ((x) = (v))
+#define smp_load_acquire(p) (*(p))
+#define smp_store_release(p, v) do { *(p) = (v); } while (0)
 #define time_after(a, b) ((long)((b) - (a)) < 0)
 #define for_each_set_bit(b, addr, sz) \
     for ((b) = 0; (b) < (sz); (b)++) \
@@ -682,6 +684,8 @@ static inline bool test_bit(int nr, const unsigned long *addr) {
 }
 #define READ_ONCE(x) (x)
 #define WRITE_ONCE(x, v) ((x) = (v))
+#define smp_load_acquire(p) (*(p))
+#define smp_store_release(p, v) do { *(p) = (v); } while (0)
 #define container_of(ptr, type, member) ((type *)((char *)(ptr) - offsetof(type, member)))
 #define hweight16(x) __builtin_popcount((u16)(x))
 #define ether_addr_equal(a, b) (memcmp((a), (b), ETH_ALEN) == 0)
@@ -728,8 +732,8 @@ struct mt7996_vif {
 struct mt7996_sta {
     struct mt7996_sta_link deflink, *link[IEEE80211_MLD_MAX_NUM_LINKS];
     struct mt7996_vif *vif;
-    u8 deflink_id, seclink_id, woe_setup_id;
-    u16 woe_setup_wcid, fw_mld_idx, peer_mld_links, tx_released_links, woe_t2lm_disabled_links;
+    u8 deflink_id, seclink_id, woe_setup_id, woe_direct_id, woe_direct_band;
+    u16 woe_setup_wcid, woe_direct_wcid, fw_mld_idx, peer_mld_links, tx_released_links, woe_t2lm_disabled_links;
     u8 fw_mld_link_id, fw_sec_link_id;
     u32 woe_link_gen;
     unsigned long wcid_flags;
@@ -891,18 +895,18 @@ int main(void) {
 
     /* 1. deflink (5G Link 1) csa_active=true -> retryable -EAGAIN (not -EOPNOTSUPP!) */
     conf1.csa_active = true;
-    assert(mt7996_mld5_vport(&dev, &vif, &sta, &ndev) == -EAGAIN);
+    assert(mt7996_mld5_vport(&dev, &vif, &sta, &ndev, NULL, NULL, NULL) == -EAGAIN);
     assert(g_add_ps_calls == 0 && !dev.mt76.mutex);
     conf1.csa_active = false;
 
     /* 2. deflink (5G Link 1) !enable_beacon -> retryable -EAGAIN */
     conf1.enable_beacon = false;
-    assert(mt7996_mld5_vport(&dev, &vif, &sta, &ndev) == -EAGAIN);
+    assert(mt7996_mld5_vport(&dev, &vif, &sta, &ndev, NULL, NULL, NULL) == -EAGAIN);
     conf1.enable_beacon = true;
 
     /* 3. deflink oper.chan != ctx->def.chan -> retryable -EAGAIN */
     conf1.chanreq.oper.chan = &ch5_old;
-    assert(mt7996_mld5_vport(&dev, &vif, &sta, &ndev) == -EAGAIN);
+    assert(mt7996_mld5_vport(&dev, &vif, &sta, &ndev, NULL, NULL, NULL) == -EAGAIN);
     conf1.chanreq.oper.chan = &ch5;
 
     /* 4. Non-MLO STA under deflink CSA still gets -EOPNOTSUPP */
@@ -910,13 +914,13 @@ int main(void) {
     sta.valid_links = BIT(1);
     ether_addr_copy(sta.deflink.addr, sta.addr);
     conf1.csa_active = true;
-    assert(mt7996_mld5_vport(&dev, &vif, &sta, &ndev) == -EOPNOTSUPP);
+    assert(mt7996_mld5_vport(&dev, &vif, &sta, &ndev, NULL, NULL, NULL) == -EOPNOTSUPP);
     conf1.csa_active = false;
     sta.mlo = true;
     sta.valid_links = BIT(0) | BIT(1);
 
     /* 5. Once deflink CSA/beacon/chan are ready -> admits cleanly (vport 19) */
-    assert(mt7996_mld5_vport(&dev, &vif, &sta, &ndev) == 19);
+    assert(mt7996_mld5_vport(&dev, &vif, &sta, &ndev, NULL, NULL, NULL) == 19);
     assert(g_add_ps_calls == 1 && !dev.mt76.mutex);
     free(kcore_buf);
     return 0;
@@ -995,6 +999,8 @@ typedef long long atomic64_t;
 #define likely(x) (x)
 #define READ_ONCE(x) (x)
 #define WRITE_ONCE(x, v) ((x) = (v))
+#define smp_load_acquire(p) (*(p))
+#define smp_store_release(p, v) do { *(p) = (v); } while (0)
 #define dma_rmb() do {} while (0)
 #define dma_wmb() do {} while (0)
 #define smp_rmb() do {} while (0)

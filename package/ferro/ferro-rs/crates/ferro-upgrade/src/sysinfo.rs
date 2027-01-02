@@ -25,6 +25,20 @@ pub fn now_unix_sec() -> u64 {
         .unwrap_or(0)
 }
 
+/// Query available bytes for `<sysroot>/tmp` (honoring `<sysroot>/tmp/.ferro_tmp_avail_bytes`
+/// strictly in isolated non-root test sysroots; live `/` always queries real `statvfs("/tmp")`).
+pub fn tmp_avail_bytes(sysroot: &Path) -> Option<u64> {
+    if sysroot != Path::new("/") {
+        let mock = sysroot.join("tmp/.ferro_tmp_avail_bytes");
+        if let Ok(raw) = fs::read_to_string(&mock) {
+            if let Ok(v) = raw.trim().parse::<u64>() {
+                return Some(v);
+            }
+        }
+    }
+    fs_avail_bytes(&resolve_sysroot(sysroot, "/tmp"))
+}
+
 /// Query available bytes on the filesystem containing `path` via Linux `statvfs` (zero fork).
 #[cfg(target_os = "linux")]
 pub fn fs_avail_bytes(path: &Path) -> Option<u64> {
@@ -666,37 +680,112 @@ pub fn parse_apk_db_names_and_provides(path: &Path) -> (BTreeSet<String>, BTreeS
     (names, provides)
 }
 
-/// Determine if an OpenWrt `/etc/init.d/<name>` script is enabled without spawning `/bin/sh`.
-/// Matches `/etc/rc.common:enabled()` semantics:
-/// - If `START=` is defined, `/etc/rc.d/S<START><name>` must exist.
-/// - If `STOP=` is defined, `/etc/rc.d/K<STOP><name>` must exist.
-/// - If neither `START` nor `STOP` is defined, returns `false` (matching `rc.common`).
+fn has_any_rc_start_link(sysroot: &Path, clean_name: &str) -> bool {
+    let rc_dir = resolve_sysroot(sysroot, "/etc/rc.d");
+    let Ok(entries) = fs::read_dir(&rc_dir) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let s = name.to_string_lossy();
+        if s.starts_with('S') && s.ends_with(clean_name) {
+            let digits = &s[1..s.len() - clean_name.len()];
+            if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn read_ferro_app_json_enabled(sysroot: &Path, clean_name: &str) -> Option<bool> {
+    let candidates: [&str; 2] = if clean_name == "mihomo" {
+        ["/etc/ferro/proxy-mihomo.json", "/etc/ferro/app-mihomo.json"]
+    } else {
+        return read_single_ferro_json_enabled(sysroot, &format!("/etc/ferro/app-{clean_name}.json"));
+    };
+    for rel in candidates {
+        if let Some(v) = read_single_ferro_json_enabled(sysroot, rel) {
+            return Some(v);
+        }
+    }
+    None
+}
+
+fn read_single_ferro_json_enabled(sysroot: &Path, abs_rel: &str) -> Option<bool> {
+    let raw = fs::read_to_string(resolve_sysroot(sysroot, abs_rel)).ok()?;
+    let doc = ferro_common::json::parse(&raw).ok()?;
+    match doc.get("enabled")? {
+        ferro_common::json::JsonValue::Bool(b) => Some(*b),
+        ferro_common::json::JsonValue::Int(n) => Some(*n != 0),
+        ferro_common::json::JsonValue::Uint(n) => Some(*n != 0),
+        ferro_common::json::JsonValue::Str(s) => match s.trim().to_ascii_lowercase().as_str() {
+            "true" | "1" | "yes" | "on" => Some(true),
+            "false" | "0" | "no" | "off" => Some(false),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn read_uci_lucky_enabled(sysroot: &Path) -> bool {
+    let Ok(pkg) = ferro_common::uci::UciPackage::load(sysroot, "lucky") else {
+        return false;
+    };
+    let main_sec = pkg
+        .section_by_name("main")
+        .or_else(|| pkg.section_by_name("lucky"))
+        .or_else(|| pkg.section_by_index("lucky", 0));
+    let Some(sec) = main_sec else {
+        return false;
+    };
+    let Some(val) = sec.get("enabled") else {
+        return false;
+    };
+    matches!(
+        val.trim().to_ascii_lowercase().as_str(),
+        "1" | "true" | "yes" | "on"
+    )
+}
+
+/// Determine if an OpenWrt `/etc/init.d/<name>` service is enabled without spawning `/bin/sh`.
+/// - Presence of any `/etc/rc.d/S[0-9]*<name>` symlink counts as enabled (even if a third-party
+///   init script like `lucky` omits `K*` stop symlinks or `START=` metadata, preventing false
+///   entries in `/etc/uci-defaults/10_disable_services`).
+/// - Also honors explicit `"enabled": true` in `/etc/ferro/app-<name>.json` (or `proxy-mihomo.json`).
+/// - For stop-only init scripts (`START=` absent, `STOP=` present), checks `/etc/rc.d/K<STOP><name>`.
 pub fn is_init_service_enabled(sysroot: &Path, service_name: &str) -> bool {
+    let clean_name = strip_sk_prefix(service_name);
+    if has_any_rc_start_link(sysroot, clean_name) {
+        return true;
+    }
+    if read_ferro_app_json_enabled(sysroot, clean_name) == Some(true) {
+        return true;
+    }
     let init_path = resolve_sysroot(sysroot, &format!("/etc/init.d/{service_name}"));
     let Ok(text) = fs::read_to_string(&init_path) else {
         return false;
     };
     let (start_val, stop_val) = parse_init_start_stop(&text);
-    let clean_name = strip_sk_prefix(service_name);
-
-    if start_val.is_none() && stop_val.is_none() {
-        return false;
-    }
-
-    let rc_dir = resolve_sysroot(sysroot, "/etc/rc.d");
-    if let Some(ref s) = start_val {
-        let link = rc_dir.join(format!("S{s}{clean_name}"));
-        if fs::symlink_metadata(&link).is_err() {
-            return false;
+    if start_val.is_none() {
+        if let Some(ref k) = stop_val {
+            let link = resolve_sysroot(sysroot, "/etc/rc.d").join(format!("K{k}{clean_name}"));
+            return fs::symlink_metadata(&link).is_ok();
         }
     }
-    if let Some(ref k) = stop_val {
-        let link = rc_dir.join(format!("K{k}{clean_name}"));
-        if fs::symlink_metadata(&link).is_err() {
-            return false;
-        }
+    false
+}
+
+/// Combined enablement check for preserved raw binaries (`mihomo`, `lucky`):
+/// checks `/etc/rc.d/S*<id>`, `/etc/ferro/{app,proxy}-<id>.json`, and (for `lucky`) UCI `/etc/config/lucky`.
+pub fn is_raw_binary_enabled(sysroot: &Path, id: &str) -> bool {
+    if is_init_service_enabled(sysroot, id) {
+        return true;
     }
-    true
+    if id == "lucky" && read_uci_lucky_enabled(sysroot) {
+        return true;
+    }
+    false
 }
 
 fn strip_sk_prefix(name: &str) -> &str {
@@ -825,6 +914,77 @@ mod tests {
         assert_ne!(normalize_board("zte,g7615-cmcc"), "zte,g7615");
         assert_eq!(normalize_board("zte,g7615-cu"), "zte,g7615");
         assert_eq!(normalize_board("zte,g7615a"), "zte,g7615a");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn ferro_json_and_uci_lucky_enabled_use_structured_parsers() {
+        let id = SEQ.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!(
+            "ferro-upgrade-structured-{}-{id}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("etc/ferro")).unwrap();
+        fs::create_dir_all(root.join("etc/config")).unwrap();
+
+        // 1. Nested sub-object `"enabled": true` MUST NOT trick top-level check when top-level is false
+        fs::write(
+            root.join("etc/ferro/app-lucky.json"),
+            r#"{"nested":{"enabled":true},"enabled":false}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            read_single_ferro_json_enabled(&root, "/etc/ferro/app-lucky.json"),
+            Some(false)
+        );
+
+        // Nested only without top-level `"enabled"` -> None (not true)
+        fs::write(
+            root.join("etc/ferro/app-lucky.json"),
+            r#"{"nested":{"enabled":true}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            read_single_ferro_json_enabled(&root, "/etc/ferro/app-lucky.json"),
+            None
+        );
+
+        // Top-level `"enabled": true` -> Some(true)
+        fs::write(
+            root.join("etc/ferro/app-lucky.json"),
+            r#"{"nested":{"enabled":false},"enabled":true}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            read_single_ferro_json_enabled(&root, "/etc/ferro/app-lucky.json"),
+            Some(true)
+        );
+
+        // 2. UCI lucky: non-main rule section `option enabled '1'` MUST NOT override disabled `main` section
+        fs::write(
+            root.join("etc/config/lucky"),
+            "config lucky 'main'\n\toption enabled '0'\n\nconfig rule 'r1'\n\toption enabled '1'\n",
+        )
+        .unwrap();
+        assert!(!read_uci_lucky_enabled(&root));
+
+        // Main section enabled '1' -> true
+        fs::write(
+            root.join("etc/config/lucky"),
+            "config lucky 'main'\n\toption enabled '1'\n\nconfig rule 'r1'\n\toption enabled '0'\n",
+        )
+        .unwrap();
+        assert!(read_uci_lucky_enabled(&root));
+
+        // Unnamed first `config lucky` section -> true
+        fs::write(
+            root.join("etc/config/lucky"),
+            "config lucky\n\toption enabled '1'\n",
+        )
+        .unwrap();
+        assert!(read_uci_lucky_enabled(&root));
 
         let _ = fs::remove_dir_all(&root);
     }

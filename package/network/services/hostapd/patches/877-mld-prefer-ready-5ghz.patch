@@ -15,13 +15,14 @@ Subject: [PATCH] AP: prefer a ready 5 GHz MLD partner on first discovery only
  
 --- a/hostapd/hostapd.conf
 +++ b/hostapd/hostapd.conf
-@@ -1170,6 +1170,11 @@
+@@ -1170,6 +1170,12 @@
  # 1 = yes (MLO)
  #mld_ap=0
  
 +# Bias discovery towards an active 5 GHz partner. On a 2.4 GHz MLD BSS,
-+# skip one strong broadcast probe (wildcard or matching SSID) per EHT/HE/VHT
-+# source, then admit retries until 120 seconds of inactivity.
++# defer first-discovery strong broadcast (rssi >= -75) or normal own-BSSID
++# directed (rssi >= -70) probes per EHT/HE/VHT source for 350 ms, then admit
++# retries until 120 seconds of inactivity. Never withholds Auth/Assoc.
 +#mlo_prefer_5ghz=1
 +
  # AP MLD link ID
@@ -77,7 +78,7 @@ Subject: [PATCH] AP: prefer a ready 5 GHz MLD partner on first discovery only
  	struct mld_link_info partner_links[MAX_NUM_MLD_LINKS];
 --- a/src/ap/beacon.c
 +++ b/src/ap/beacon.c
-@@ -1428,6 +1428,83 @@
+@@ -1428,6 +1428,95 @@
  
  
  #ifdef CONFIG_IEEE80211BE
@@ -110,13 +111,25 @@ Subject: [PATCH] AP: prefer a ready 5 GHz MLD partner on first discovery only
 +	const u8 *addr = mgmt->sa;
 +	struct os_reltime now, age;
 +	size_t i, slot = ARRAY_SIZE(state->grace);
++	bool broadcast, directed;
++	int min_rssi;
 +
-+	/* Never withhold a directed or missing-link profile response. */
++	/* Defer only strong broadcast (>= -75 dBm) or normal own-BSSID
++	 * directed (>= -70 dBm) discovery probes; never withhold missing-link
++	 * ML profile responses or Auth/Assoc frames. */
++	broadcast = is_broadcast_ether_addr(mgmt->da) &&
++		is_broadcast_ether_addr(mgmt->bssid);
++	directed = !broadcast &&
++		(is_broadcast_ether_addr(mgmt->da) ||
++		 ether_addr_equal(mgmt->da, hapd->own_addr)) &&
++		(is_broadcast_ether_addr(mgmt->bssid) ||
++		 ether_addr_equal(mgmt->bssid, hapd->own_addr));
++	min_rssi = directed ? -70 : -75;
++
 +	if (!hapd->conf->mld_ap || !hapd->conf->mlo_prefer_5ghz || !hapd->mld ||
 +	    !is_24ghz_freq(hapd->iface->freq) || hapd->disabled ||
-+	    rssi < -75 || rssi >= 0 ||
-+	    !is_broadcast_ether_addr(mgmt->da) ||
-+	    !is_broadcast_ether_addr(mgmt->bssid) ||
++	    rssi < min_rssi || rssi >= 0 ||
++	    (!broadcast && !directed) ||
 +	    is_multicast_ether_addr(addr) || is_zero_ether_addr(addr) ||
 +	    (elems->probe_req_mle && !ml_discovery))
 +		return false;
@@ -161,7 +174,7 @@ Subject: [PATCH] AP: prefer a ready 5 GHz MLD partner on first discovery only
  static bool parse_ml_probe_req(const struct ieee80211_eht_ml *ml, size_t ml_len,
  			       int *mld_id, u16 *links)
  {
-@@ -1533,6 +1610,7 @@
+@@ -1533,6 +1622,7 @@
  #ifdef CONFIG_IEEE80211BE
  	int mld_id;
  	u16 links;
@@ -169,7 +182,7 @@ Subject: [PATCH] AP: prefer a ready 5 GHz MLD partner on first discovery only
  #endif /* CONFIG_IEEE80211BE */
  	struct hostapd_ubus_request req = {
  		.type = HOSTAPD_UBUS_PROBE_REQ,
-@@ -1816,9 +1894,15 @@
+@@ -1816,9 +1906,15 @@
  	os_memset(&params, 0, sizeof(params));
  
  #ifdef CONFIG_IEEE80211BE

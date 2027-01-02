@@ -187,6 +187,15 @@ int main(void)
         words[4]|=FIELD_PREP(MT_TXFREE_INFO_COUNT,1);
         mt7996_mac_tx_free(&chip,words,sizeof(words));
         assert(sec.free_v7_s3_r16_zero==1);
+        /* P2: retried-then-succeeded PPDU (tx_count=3, stat=0) must add tx_retries=2
+         * WITHOUT falsely incrementing tx_failed! */
+        {
+            unsigned prev_failed = m.tx_failed, prev_retries = m.tx_retries;
+            words[0]=FIELD_PREP(MT_TXFREE0_MSDU_CNT,2);
+            words[4]=MT_TXFREE_INFO_HEADER|FIELD_PREP(MT_TXFREE_INFO_COUNT,3);
+            mt7996_mac_tx_free(&chip,words,sizeof(words));
+            assert(m.tx_retries == prev_retries + 2 && m.tx_failed == prev_failed);
+        }
         /* Verify v7_drop histogram attributed mixed source (hw=1, host=1). */
         assert(sec.v7_drop[0].key == ((3U << 7) | (1U << 5)) &&
                sec.v7_drop[0].headers == 2 && sec.v7_drop[0].no_try == 2);

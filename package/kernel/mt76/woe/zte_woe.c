@@ -421,6 +421,8 @@ static void mt7996_woe_fill_sta_snap_rcu(struct mt7996_dev *dev,
 	snap->woe_setup_id = FWK_LINK_UNSPECIFIED;
 	snap->fw_mld_link_id = FWK_LINK_UNSPECIFIED;
 	snap->fw_sec_link_id = FWK_LINK_UNSPECIFIED;
+	snap->woe_direct_id = FWK_LINK_UNSPECIFIED;
+	snap->woe_direct_band = 0;
 
 	if (!sta || !msta)
 		return;
@@ -523,6 +525,24 @@ static void mt7996_woe_fill_sta_snap_rcu(struct mt7996_dev *dev,
 	snap->woe_setup_id = READ_ONCE(msta->woe_setup_id);
 	snap->fw_mld_link_id = READ_ONCE(msta->fw_mld_link_id);
 	snap->fw_sec_link_id = READ_ONCE(msta->fw_sec_link_id);
+	if (smp_load_acquire(&def->woe_vport)) {
+		snap->woe_direct_id = READ_ONCE(msta->woe_direct_id);
+		snap->woe_direct_band = READ_ONCE(msta->woe_direct_band);
+	}
+}
+
+static inline void
+mt7996_woe_apply_pre_admit_target(struct fwk_sta_snap *snap)
+{
+	if (snap->has_sec &&
+	    snap->woe_direct_id == FWK_LINK_UNSPECIFIED &&
+	    snap->def.band_idx == FWK_BAND_2G &&
+	    snap->sec.band_idx == FWK_BAND_5G &&
+	    snap->seclink_id < FWK_MAX_MLD_LINKS &&
+	    snap->seclink_id != snap->deflink_id) {
+		snap->woe_direct_id = snap->seclink_id;
+		snap->woe_direct_band = FWK_BAND_5G;
+	}
 }
 
 /* -------------------------------------------------------------------------
@@ -535,13 +555,20 @@ mt7996_ps_station(struct mt7996_woe_ps *ps,
 	struct mt76_wcid *wcid = mt76_wcid_ptr(ps->dev, pg->wcid);
 	struct ieee80211_sta *sta = wcid_to_sta(wcid);
 	struct mt7996_sta_link *link;
+	struct mt7996_sta *msta;
+	u16 direct_wcid;
 
 	if (!sta || (READ_ONCE(sta->valid_links) && !wcid->link_valid) ||
 	    wcid->sta_disabled || wcid->idx != pg->wcid ||
 	    !ether_addr_equal(sta->addr, pg->mac))
 		return NULL;
 	link = container_of(wcid, struct mt7996_sta_link, wcid);
-	if (READ_ONCE(link->woe_vport) != port)
+	msta = link->sta;
+	if (!msta || smp_load_acquire(&msta->deflink.woe_vport) != port)
+		return NULL;
+	direct_wcid = READ_ONCE(msta->woe_direct_wcid);
+	if (direct_wcid ? direct_wcid != pg->wcid :
+	    msta->deflink.wcid.idx != pg->wcid)
 		return NULL;
 	return sta;
 }
@@ -1426,11 +1453,16 @@ static void mt7996_ps_retired(struct mt7996_woe_ps *ps, u8 port, int error,
 
 		sta = mt7996_ps_station(ps, pg, port);
 		msta = sta ? (void *)sta->drv_priv : NULL;
-		if (sta && sta->mlo && msta->woe_setup_wcid == pg->wcid &&
-		    msta->deflink.wcid.idx == pg->wcid &&
-		    msta->woe_mlo_rearms == pg->rearms) {
-			mt7996_mlo_retry_later(ps, msta);
-			return;
+		if (sta && sta->mlo) {
+			u16 direct_wcid = READ_ONCE(msta->woe_direct_wcid) ?:
+					  msta->deflink.wcid.idx;
+
+			if (direct_wcid == pg->wcid &&
+			    msta->woe_setup_wcid == msta->deflink.wcid.idx &&
+			    msta->woe_mlo_rearms == pg->rearms) {
+				mt7996_mlo_retry_later(ps, msta);
+				return;
+			}
 		}
 		pg->rearm = false;
 	}
@@ -1487,9 +1519,16 @@ static void mt7996_woe_ps_owner(struct mt7996_zte_woe_ctx *ctx,
 
 	if (bind && !ps->stopped && READ_ONCE(ctx->active)) {
 		struct ieee80211_sta *sta = wcid_to_sta(&link->wcid);
+		struct mt7996_sta *msta = link->sta;
 		struct fwk_peer_debug_snap old_snap = {};
 		u32 gen = 0;
 		u16 old_wcid = pg->wcid;
+		u16 direct_wcid = (msta && READ_ONCE(msta->woe_direct_wcid)) ?
+				  READ_ONCE(msta->woe_direct_wcid) :
+				  link->wcid.idx;
+		u8 direct_band = (msta && READ_ONCE(msta->woe_direct_wcid)) ?
+				 READ_ONCE(msta->woe_direct_band) :
+				 link->wcid.phy_idx;
 		u8 old_mac[ETH_ALEN];
 		bool had_old;
 		bool old_bound = false;
@@ -1500,15 +1539,15 @@ static void mt7996_woe_ps_owner(struct mt7996_zte_woe_ctx *ctx,
 		had_old = ferro_wifi_ps_peer_snapshot(ctx->kcore, port, &old_snap);
 		old_bound = had_old && old_snap.bound;
 		if (had_old && (old_snap.bound || old_snap.revoked) &&
-		    (pg->wcid != link->wcid.idx || !ether_addr_equal(pg->mac, mac))) {
+		    (pg->wcid != direct_wcid || !ether_addr_equal(pg->mac, mac))) {
 			mt7996_woe_ps_release_host_fence_locked(ps, port, NULL,
 								NULL, &post);
 			wiphy_work_queue(mt76_hw(ps->dev)->wiphy,
 					 &ps->dev->woe_rekey_work);
 		}
 
-		pg->wcid = link->wcid.idx;
-		pg->phy_idx = link->wcid.phy_idx;
+		pg->wcid = direct_wcid;
+		pg->phy_idx = direct_band;
 		ether_addr_copy(pg->mac, mac);
 		pg->mlo = sta && sta->mlo;
 		pg->drained = false;
@@ -1571,7 +1610,10 @@ static void mt7996_woe_ps_owner(struct mt7996_zte_woe_ctx *ctx,
 						 &ps->dev->woe_rekey_work);
 			}
 		}
-	} else if (!bind && pg->wcid == link->wcid.idx &&
+	} else if (!bind &&
+		   pg->wcid == ((link->sta && READ_ONCE(link->sta->woe_direct_wcid)) ?
+				READ_ONCE(link->sta->woe_direct_wcid) :
+				link->wcid.idx) &&
 		   ether_addr_equal(pg->mac, mac)) {
 		WRITE_ONCE(pg->latched_start_fenced, 0U);
 		mt7996_woe_ps_release_host_fence_locked(ps, port, link->sta,
@@ -1840,6 +1882,7 @@ static bool mt7996_woe_mlo_recheck_prepare(struct mt7996_dev *dev,
 	sta = wcid_to_sta(&def->wcid);
 	mt7996_woe_fill_sta_snap_rcu(dev, NULL, sta, def->sta,
 				     ferro_wifi_ser_epoch(ctx->kcore), snap);
+	mt7996_woe_apply_pre_admit_target(snap);
 	return true;
 }
 
@@ -1897,6 +1940,12 @@ bool mt7996_zte_woe_ps_sync_event(struct mt7996_dev *dev,
 		if (mt7996_woe_mlo_recheck_prepare(dev, ctx, def, &snap)) {
 			struct fwk_mlo_woe_route_eval ev;
 
+			if (is_sec && snap.has_sec) {
+				if (asleep)
+					snap.sec.flags |= FWK_LINK_F_MCU_PS;
+				else
+					snap.sec.flags &= ~FWK_LINK_F_MCU_PS;
+			}
 			ferro_wifi_mlo_eval_woe_route(ctx->kcore,
 						      READ_ONCE(def->woe_vport),
 						      &snap, !is_sec && asleep,
@@ -1985,6 +2034,8 @@ void mt7996_zte_woe_ps_event(struct mt7996_dev *dev,
 		if (mt7996_woe_mlo_recheck_prepare(dev, ctx, def, &snap)) {
 			struct fwk_mlo_woe_route_eval ev;
 
+			if (is_sec && snap.has_sec && asleep)
+				snap.sec.flags |= FWK_LINK_F_MCU_PS;
 			ferro_wifi_mlo_eval_woe_route(ctx->kcore,
 						      READ_ONCE(def->woe_vport),
 						      &snap, !is_sec && asleep,
@@ -2161,6 +2212,7 @@ static void mt7996_mlo_admit(struct mt7996_woe_ps *ps, struct ieee80211_vif *vif
 			mt7996_woe_fill_sta_snap_rcu(ps->dev, vif, sta, msta,
 						     ferro_wifi_ser_epoch(ctx->kcore),
 						     &snap);
+			mt7996_woe_apply_pre_admit_target(&snap);
 			ferro_wifi_mlo_eval_woe_route(ctx->kcore, 0, &snap,
 						      false, mt7996_woe_now_us(),
 						      &ev);
@@ -2206,14 +2258,15 @@ void mt7996_zte_woe_reconcile(struct mt7996_dev *dev,
 	struct fwk_peer_debug_snap psnap;
 	unsigned long flags;
 	u8 port = READ_ONCE(link->woe_vport);
-	u16 idx = link->wcid.idx;
+	u16 def_idx = link->wcid.idx;
+	u16 idx = READ_ONCE(msta->woe_direct_wcid) ?: def_idx;
 	bool stale, same, drained = false, rearm = false;
 	u32 generation;
 	int ret;
 
 	if (!ctx || !ctx->kcore || !READ_ONCE(ctx->active) ||
-	    READ_ONCE(ctx->ser_in_progress) || idx >= MT7996_ZTE_WOE_WTBL_MAX ||
-	    rcu_access_pointer(dev->mt76.wcid[idx]) != &link->wcid)
+	    READ_ONCE(ctx->ser_in_progress) || def_idx >= MT7996_ZTE_WOE_WTBL_MAX ||
+	    rcu_access_pointer(dev->mt76.wcid[def_idx]) != &link->wcid)
 		return;
 
 	ps = &ctx->ps;
@@ -2244,9 +2297,20 @@ void mt7996_zte_woe_reconcile(struct mt7996_dev *dev,
 			    (generation && generation != pg->generation))
 				stale = false;
 			else if (pg->drained && generation && ret) {
+				struct mt7996_sta_link *dlink = link;
+				u8 did = READ_ONCE(msta->woe_direct_id);
+
+				if (did < IEEE80211_MLD_MAX_NUM_LINKS &&
+				    did != READ_ONCE(msta->deflink_id)) {
+					struct mt7996_sta_link *cand =
+						mt7996_sta_link(msta, did);
+
+					if (cand && cand->sta == msta)
+						dlink = cand;
+				}
 				drained = true;
 				rearm = pg->rearm && pg->rearms == msta->woe_mlo_rearms &&
-					!test_bit(MT_WCID_FLAG_PS, &link->wcid.flags);
+					!test_bit(MT_WCID_FLAG_PS, &dlink->wcid.flags);
 			}
 		}
 		if (stale && sta->mlo && READ_ONCE(link->woe_retry)) {
@@ -2279,6 +2343,10 @@ void mt7996_zte_woe_reconcile(struct mt7996_dev *dev,
 			pg->drained = false;
 		}
 		WRITE_ONCE(link->woe_vport, 0);
+		smp_wmb();
+		WRITE_ONCE(msta->woe_direct_id, FWK_LINK_UNSPECIFIED);
+		WRITE_ONCE(msta->woe_direct_band, 0);
+		WRITE_ONCE(msta->woe_direct_wcid, 0);
 		ps->reaped++;
 		spin_unlock_irqrestore(&ps->lock, flags);
 		mt7996_woe_ps_post_unlocked(dev, &post);
@@ -2292,7 +2360,7 @@ void mt7996_zte_woe_reconcile(struct mt7996_dev *dev,
 	if (sta->mlo && READ_ONCE(link->woe_retry)) {
 		msta->woe_mlo_pending = msta->vif == (void *)vif->drv_priv &&
 			msta->woe_link_gen == msta->vif->woe_link_gen &&
-			msta->woe_setup_wcid == idx && msta->woe_setup_id == msta->deflink_id &&
+			msta->woe_setup_wcid == def_idx && msta->woe_setup_id == msta->deflink_id &&
 			READ_ONCE(msta->woe_authorized) && link->woe_ptk_ready &&
 			link->woe_mld_secure && !link->wcid.hw_key_idx;
 		if (msta->woe_mlo_pending)
@@ -2355,7 +2423,7 @@ const char *mt7996_zte_woe_status(struct mt7996_dev *dev, struct ieee80211_sta *
 		return "wait_key";
 
 	spin_lock_irqsave(&ctx->ps.lock, flags);
-	port = READ_ONCE(link->woe_vport);
+	port = smp_load_acquire(&link->woe_vport);
 	if (!port) {
 		if (READ_ONCE(msta->woe_route_status) == -ENOSPC)
 			why = "wait_slot";
@@ -2367,21 +2435,27 @@ const char *mt7996_zte_woe_status(struct mt7996_dev *dev, struct ieee80211_sta *
 	}
 	if (port < MT7996_PS_BASE || port >= MT7996_PS_END)
 		goto out;
-	if (!ferro_wifi_ps_peer_snapshot(ctx->kcore, port, &psnap) ||
-	    !psnap.bound || ctx->ps.stopped || !psnap.mlo ||
-	    psnap.wcid != link->wcid.idx ||
-	    mt7996_ps_station(&ctx->ps, &ctx->ps.peers[port - MT7996_PS_BASE], port) != sta)
-		goto out;
+	{
+		u16 expected_wcid = READ_ONCE(msta->woe_direct_wcid) ?: link->wcid.idx;
+		u8 direct_id = READ_ONCE(msta->woe_direct_wcid) ?
+			       READ_ONCE(msta->woe_direct_id) : link->wcid.link_id;
 
-	if (!READ_ONCE(zte_mlo_ps_bypass) && psnap.wanted_asleep) {
-		why = (psnap.mode_applied == FWK_HW_MODE_TCF_MICRO_DOZE ||
-		       psnap.mode_applied == FWK_HW_MODE_TCF_PACE_5G_HOLD) ?
-		      "tcf_doze" : "ps";
-		goto out;
+		if (!ferro_wifi_ps_peer_snapshot(ctx->kcore, port, &psnap) ||
+		    !psnap.bound || ctx->ps.stopped || !psnap.mlo ||
+		    psnap.wcid != expected_wcid ||
+		    mt7996_ps_station(&ctx->ps, &ctx->ps.peers[port - MT7996_PS_BASE], port) != sta)
+			goto out;
+
+		if (!READ_ONCE(zte_mlo_ps_bypass) && psnap.wanted_asleep) {
+			why = (psnap.mode_applied == FWK_HW_MODE_TCF_MICRO_DOZE ||
+			       psnap.mode_applied == FWK_HW_MODE_TCF_PACE_5G_HOLD) ?
+			      "tcf_doze" : "ps";
+			goto out;
+		}
+		*id = direct_id;
+		*wcid = psnap.wcid;
+		why = (psnap.mode_applied == FWK_HW_MODE_IDM_FENCE) ? "drain" : "eligible";
 	}
-	*id = link->wcid.link_id;
-	*wcid = psnap.wcid;
-	why = (psnap.mode_applied == FWK_HW_MODE_IDM_FENCE) ? "drain" : "eligible";
 out:
 	spin_unlock_irqrestore(&ctx->ps.lock, flags);
 	return why;
@@ -4447,7 +4521,9 @@ static struct net_device *mt7996_woe_vif_ndev(struct ieee80211_vif *vif)
 }
 
 static int mt7996_mld5_vport(struct mt7996_dev *dev, struct ieee80211_vif *vif,
-			     struct ieee80211_sta *sta, struct net_device *ndev)
+			     struct ieee80211_sta *sta, struct net_device *ndev,
+			     u8 *direct_id_out, u8 *direct_band_out,
+			     u16 *direct_wcid_out)
 {
 	struct mt7996_sta *msta = (void *)sta->drv_priv;
 	struct mt7996_vif *mvif = (void *)vif->drv_priv;
@@ -4459,7 +4535,7 @@ static int mt7996_mld5_vport(struct mt7996_dev *dev, struct ieee80211_vif *vif,
 	struct ieee80211_bss_conf *conf;
 	struct ieee80211_link_sta *peer;
 	struct mt76_phy *phy;
-	u8 bssid[ETH_ALEN] = {}, id, band;
+	u8 bssid[ETH_ALEN] = {}, sec_bssid[ETH_ALEN] = {}, id, band;
 	int ret;
 
 	if (!ctx || !ctx->kcore)
@@ -4564,8 +4640,16 @@ static int mt7996_mld5_vport(struct mt7996_dev *dev, struct ieee80211_vif *vif,
 					if (is_valid_ether_addr(apeer->addr))
 						snap.sec.flags |= FWK_LINK_F_PEER_ADDR_VALID;
 					if (alt->bssid && is_valid_ether_addr(alt->addr) &&
-					    ether_addr_equal(alt->addr, alt->bssid))
+					    ether_addr_equal(alt->addr, alt->bssid)) {
 						snap.sec.flags |= FWK_LINK_F_BSSID_VALID;
+						ether_addr_copy(sec_bssid, alt->addr);
+					}
+					if (other_band <= 1 &&
+					    (!is_valid_ether_addr(mvif->woe_setup_bssid[other_band]) ||
+					     (mvif->woe_setup_bss[other_band] == avl->mt76.idx &&
+					      ether_addr_equal(mvif->woe_setup_bssid[other_band],
+							       sec_bssid))))
+						snap.flags |= FWK_STA_F_SEC_BSSID_MATCH;
 					if (!ether_addr_equal(apeer->addr, peer->addr) &&
 					    !ether_addr_equal(conf->addr, alt->addr))
 						snap.flags |= FWK_STA_F_DISTINCT_LINK_ADDRS;
@@ -4603,19 +4687,24 @@ static int mt7996_mld5_vport(struct mt7996_dev *dev, struct ieee80211_vif *vif,
 		return -EAGAIN;
 
 	{
+		bool direct_is_sec = sta->mlo && snap.has_sec &&
+				     adm.band_idx == snap.sec.band_idx &&
+				     adm.setup_wcid == snap.sec.wcid;
+		const u8 *direct_bssid = direct_is_sec ? sec_bssid : bssid;
+		u8 direct_id = direct_is_sec ? snap.seclink_id : id;
 		bool start_fenced = sta->mlo && !READ_ONCE(zte_mlo_ps_bypass);
 
 		if (sta->mlo)
-			ret = zte_wifi_mld_add_ps(ndev, bssid, adm.bss_idx,
-						  adm.setup_wcid, sta->addr,
-						  zte_mld5_direct, adm.band_idx,
-						  start_fenced);
+			ret = zte_wifi_mld_add_ps(ndev, direct_bssid,
+						  adm.bss_idx, adm.setup_wcid,
+						  sta->addr, zte_mld5_direct,
+						  adm.band_idx, start_fenced);
 		else if (adm.band_idx)
-			ret = zte_wifi_mld5_add(ndev, bssid, adm.bss_idx,
+			ret = zte_wifi_mld5_add(ndev, direct_bssid, adm.bss_idx,
 						adm.setup_wcid, sta->addr,
 						zte_mld5_direct);
 		else
-			ret = zte_wifi_mld_add(ndev, bssid, adm.bss_idx,
+			ret = zte_wifi_mld_add(ndev, direct_bssid, adm.bss_idx,
 					       adm.setup_wcid, sta->addr,
 					       zte_mld5_direct, adm.band_idx);
 		if (ret < 0)
@@ -4629,15 +4718,23 @@ static int mt7996_mld5_vport(struct mt7996_dev *dev, struct ieee80211_vif *vif,
 				   start_fenced ? 2U : 1U);
 			spin_unlock_irqrestore(&ctx->ps.lock, ps_flags);
 		}
+		if (zte_mld5_direct) {
+			mvif->woe_setup_bss[adm.band_idx] = adm.bss_idx;
+			ether_addr_copy(mvif->woe_setup_bssid[adm.band_idx],
+					direct_bssid);
+			if (direct_id_out)
+				*direct_id_out = direct_id;
+			if (direct_band_out)
+				*direct_band_out = adm.band_idx;
+			if (direct_wcid_out)
+				*direct_wcid_out = adm.setup_wcid;
+		}
+		dev_info_ratelimited(dev->mt76.dev,
+				     "MLD band %u: link %u BSS %u vport %d WCID %u %s\n",
+				     adm.band_idx, direct_id, adm.bss_idx, ret,
+				     adm.setup_wcid,
+				     zte_mld5_direct ? "queued" : "eligible only");
 	}
-	if (zte_mld5_direct) {
-		mvif->woe_setup_bss[adm.band_idx] = adm.bss_idx;
-		ether_addr_copy(mvif->woe_setup_bssid[adm.band_idx], bssid);
-	}
-	dev_info_ratelimited(dev->mt76.dev,
-			     "MLD band %u: link %u BSS %u vport %d WCID %u %s\n",
-			     adm.band_idx, id, adm.bss_idx, ret, adm.setup_wcid,
-			     zte_mld5_direct ? "queued" : "eligible only");
 	return zte_mld5_direct ? ret : -EAGAIN;
 }
 
@@ -4695,7 +4792,10 @@ int mt7996_zte_woe_sta_update(struct mt7996_dev *dev,
 	struct mt7996_zte_woe_ctx *ctx = READ_ONCE(dev->mt76.woe);
 	struct net_device *ndev = mt7996_woe_vif_ndev(vif);
 	int parent_vport = ndev ? zte_wifi_get_vport(ndev) : -ENODEV;
-	u16 wcid = link->wcid.idx;
+	u16 wcid = valid ? link->wcid.idx :
+		   (READ_ONCE(msta->woe_direct_wcid) ?: link->wcid.idx);
+	u8 direct_id = READ_ONCE(msta->deflink_id);
+	u8 direct_band = link->wcid.phy_idx;
 	bool child_vport = false;
 	int ret, vport = READ_ONCE(link->woe_vport);
 
@@ -4715,14 +4815,18 @@ int mt7996_zte_woe_sta_update(struct mt7996_dev *dev,
 			    true, 0))
 			return -EOPNOTSUPP;
 
-		vport = mt7996_mld5_vport(dev, vif, sta, ndev);
+		vport = mt7996_mld5_vport(dev, vif, sta, ndev, &direct_id,
+					  &direct_band, &wcid);
 		if (vport >= 16 && vport <= 47) {
 			child_vport = (vport != parent_vport);
 			if (!ctx || ctx != READ_ONCE(dev->mt76.woe) ||
 			    !READ_ONCE(ctx->active) || READ_ONCE(ctx->ser_in_progress) ||
 			    dev->recovery.restart || dev->recovery.hw_full_reset ||
 			    !dev->recovery.hw_init_done) {
-				WRITE_ONCE(link->woe_vport, vport);
+				WRITE_ONCE(msta->woe_direct_id, direct_id);
+				WRITE_ONCE(msta->woe_direct_band, direct_band);
+				WRITE_ONCE(msta->woe_direct_wcid, wcid);
+				smp_store_release(&link->woe_vport, vport);
 				valid = false;
 				goto withdraw;
 			}
@@ -4749,7 +4853,9 @@ withdraw:
 			unsigned long flags;
 
 			spin_lock_irqsave(&ctx->mlo_tx_lock, flags);
-			ferro_wifi_mlo_clear_hyst(ctx->kcore, wcid);
+			ferro_wifi_mlo_clear_hyst(ctx->kcore, link->wcid.idx);
+			if (wcid != link->wcid.idx)
+				ferro_wifi_mlo_clear_hyst(ctx->kcore, wcid);
 			spin_unlock_irqrestore(&ctx->mlo_tx_lock, flags);
 		}
 	}
@@ -4758,6 +4864,10 @@ withdraw:
 	ret = zte_wltbl_sta_update(wcid, vport, sta->addr, valid);
 	if (!valid && ret == -ESTALE) {
 		WRITE_ONCE(link->woe_vport, 0);
+		smp_wmb();
+		WRITE_ONCE(msta->woe_direct_id, FWK_LINK_UNSPECIFIED);
+		WRITE_ONCE(msta->woe_direct_band, 0);
+		WRITE_ONCE(msta->woe_direct_wcid, 0);
 		return 0;
 	}
 	if (ret) {
@@ -4774,7 +4884,18 @@ withdraw:
 	}
 
 accepted:
-	WRITE_ONCE(link->woe_vport, valid ? vport : 0);
+	if (valid) {
+		WRITE_ONCE(msta->woe_direct_id, direct_id);
+		WRITE_ONCE(msta->woe_direct_band, direct_band);
+		WRITE_ONCE(msta->woe_direct_wcid, wcid);
+		smp_store_release(&link->woe_vport, vport);
+	} else {
+		WRITE_ONCE(link->woe_vport, 0);
+		smp_wmb();
+		WRITE_ONCE(msta->woe_direct_id, FWK_LINK_UNSPECIFIED);
+		WRITE_ONCE(msta->woe_direct_band, 0);
+		WRITE_ONCE(msta->woe_direct_wcid, 0);
+	}
 	if (valid && child_vport)
 		mt7996_woe_ps_owner(ctx, link, sta->addr, vport, true);
 	if (valid)
@@ -4784,10 +4905,16 @@ accepted:
 
 		spin_lock_irqsave(&ctx->ba_lock, flags);
 		ferro_wifi_ba_clear_wcid(ctx->kcore, wcid);
+		if (link->wcid.idx != wcid &&
+		    link->wcid.idx < MT7996_ZTE_WOE_WTBL_MAX)
+			ferro_wifi_ba_clear_wcid(ctx->kcore, link->wcid.idx);
 		spin_unlock_irqrestore(&ctx->ba_lock, flags);
 
 		spin_lock_irqsave(&ctx->wtbl_poll_lock, flags);
 		ferro_wifi_wtbl_poll_clear(ctx->kcore, wcid);
+		if (link->wcid.idx != wcid &&
+		    link->wcid.idx < MT7996_ZTE_WOE_WTBL_MAX)
+			ferro_wifi_wtbl_poll_clear(ctx->kcore, link->wcid.idx);
 		spin_unlock_irqrestore(&ctx->wtbl_poll_lock, flags);
 	}
 	return 0;

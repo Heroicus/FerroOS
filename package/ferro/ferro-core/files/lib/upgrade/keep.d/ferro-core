@@ -11,6 +11,9 @@
 /etc/mihomo/ruleset/
 /etc/mihomo/rules/
 /etc/mihomo/certs/
+/etc/config/lucky
+/etc/lucky/
+/etc/config/lucky.daji/
 /etc/config/zte_iptv
 /etc/config/zte_msd
 /etc/config/zte_omcproxy
@@ -22,6 +25,7 @@
 /etc/udpxy/
 /usr/share/iptv/
 /www/iptv/
-/www/*.m3u
-/www/*.m3u8
-/www/iptv.*
+/www/iptv.m3u
+/www/iptv.m3u8
+/www/iptv.txt
+/www/iptv.xml

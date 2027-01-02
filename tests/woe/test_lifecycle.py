@@ -130,8 +130,9 @@ class WoeLifecycleTests(unittest.TestCase):
     def test_station_retirement(self):
         check_order(self, DRIVER, "int mt7996_zte_woe_sta_update(", "vport = READ_ONCE(link->woe_vport)",
                     "zte_wltbl_sta_update(wcid, vport, sta->addr, valid)", "ret == -ESTALE",
-                    "WRITE_ONCE(link->woe_vport, 0)", "if (ret)", "return ret;",
-                    "WRITE_ONCE(link->woe_vport, valid ? vport : 0)",
+                    "WRITE_ONCE(link->woe_vport, 0)", "smp_wmb();",
+                    "WRITE_ONCE(msta->woe_direct_wcid, 0)", "if (ret)", "return ret;",
+                    "smp_store_release(&link->woe_vport, vport)",
                     "mt7996_woe_ps_owner(")
         lifecycle = next((WOE / "patches").glob("212-*")).read_text()
         check_order(self, lifecycle, "msta_link->woe_vport && mt76_zte_woe_active",
@@ -187,6 +188,8 @@ class WoeLifecycleTests(unittest.TestCase):
 #include <stdbool.h>
 #define dev_warn_ratelimited(...) ((void)0)
 #define WRITE_ONCE(x,y) ((x)=(y))
+#define smp_wmb() ((void)0)
+#define FWK_LINK_UNSPECIFIED 15U
 #define mt76_zte_woe_active(m) ((m)->active)
 #define ieee80211_vif_is_mld(v) ((v)->mld)
 #define IEEE80211_KEY_FLAG_PAIRWISE 1
@@ -198,13 +201,14 @@ enum { NL80211_IFTYPE_AP=1, NL80211_IFTYPE_STATION };
 struct iface { bool mld; int type, parent_vport; };
 struct keyconf { int flags; };
 struct sta_link { int woe_vport; bool woe_ptk_ready; };
-struct mt7996_sta { struct sta_link deflink; };
+struct mt7996_sta { struct sta_link deflink; unsigned char woe_direct_id, woe_direct_band; unsigned short woe_direct_wcid; };
 struct peer { bool mlo; struct mt7996_sta *drv_priv; };
 static int ret, queued;
 static void queue_work(int wq, int *work) { (void)wq; (void)work; queued++; }
 static int mt7996_zte_woe_sta_update(struct device *dev, struct iface *vif,
                                       struct peer *sta, bool valid) {
-    struct sta_link *link = &sta->drv_priv->deflink;
+    struct mt7996_sta *msta = sta->drv_priv;
+    struct sta_link *link = &msta->deflink;
     bool child_vport = link->woe_vport != vif->parent_vport;
     assert(!valid);
     @ON_ERROR@
@@ -220,7 +224,7 @@ int main(void) {
     struct device dev = {.mt76.active=true, .recovery.hw_init_done=true};
     struct iface vif = {.mld=true,.type=NL80211_IFTYPE_AP,.parent_vport=17};
     struct keyconf key = {IEEE80211_KEY_FLAG_PAIRWISE};
-    struct mt7996_sta entry = {{16, true}};
+    struct mt7996_sta entry = {.deflink={16, true}, .woe_direct_id=1, .woe_direct_band=1, .woe_direct_wcid=131};
     struct peer sta = {false, &entry};
     ret = -EIO;
     assert(key_change(&dev,&vif,&sta,&key,DISABLE_KEY)==0);
@@ -232,6 +236,7 @@ int main(void) {
     ret = -ESTALE;
     assert(key_change(&dev,&vif,&sta,&key,SET_KEY)==0);
     assert(!entry.deflink.woe_vport && queued==1);
+    assert(entry.woe_direct_id==FWK_LINK_UNSPECIFIED && !entry.woe_direct_band && !entry.woe_direct_wcid);
     entry.deflink = (struct sta_link){16,true};
     ret = -EIO;
     sta.mlo=true;

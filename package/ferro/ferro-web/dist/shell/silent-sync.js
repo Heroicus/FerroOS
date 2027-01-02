@@ -1,4 +1,4 @@
-import{h,clearEl as clear,morphNode,isSubtreeEqual,hasInteractiveControl,patchDisplaySubtrees,isUserBusyIn,preserveUiState,renderAlert,renderButton}from'../lib/ui-kit.js?v=d98b8be4';import{renderDomainRoute}from'../lib/router.js?v=d98b8be4';function sameElemShell(a,b){return Boolean(a&&b
+import{h,clearEl as clear,morphNode,isSubtreeEqual,hasInteractiveControl,patchDisplaySubtrees,isUserBusyIn,preserveUiState,renderAlert,renderButton}from'../lib/ui-kit.js?v=53f85f1e';import{renderDomainRoute}from'../lib/router.js?v=53f85f1e';function sameElemShell(a,b){return Boolean(a&&b
 &&a.nodeType===1&&b.nodeType===1
 &&a.tagName===b.tagName
 &&(a.namespaceURI||'')===(b.namespaceURI||''));}

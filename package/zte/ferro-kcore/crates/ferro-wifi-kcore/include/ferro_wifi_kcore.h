@@ -102,6 +102,7 @@ struct ferro_wifi_ctx;
 #define FWK_STA_F_SETUP_BSSID_MATCH	(1U << 14)
 #define FWK_STA_F_NON_MLO_ADDR_MATCH	(1U << 15)
 #define FWK_STA_F_DEFLINK_MATCH		(1U << 16)
+#define FWK_STA_F_SEC_BSSID_MATCH	(1U << 17)
 
 /* struct fwk_ps_action::op */
 #define FWK_PS_OP_NOOP			0U
@@ -300,7 +301,8 @@ struct fwk_sta_snap {
 	uint8_t fw_mld_link_id;
 	uint8_t fw_sec_link_id;
 	uint8_t has_sec;
-	uint8_t _pad[2];
+	uint8_t woe_direct_id;
+	uint8_t woe_direct_band;
 };
 
 struct fwk_hw_epoch_snap {

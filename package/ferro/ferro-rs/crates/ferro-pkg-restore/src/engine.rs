@@ -374,6 +374,31 @@ fn finalize_and_activate(
     let raw_outcome = verify_and_repair_raw_assets(sysroot, manifest, state, ops);
     logs.extend(raw_outcome.logs);
 
+    // If an APK-world item (e.g. sideloaded `.apk` `lucky` / `mihomo` absent from official
+    // OpenWrt feeds) failed with NotFound or is still pending, but its preserved offline binary
+    // passed ELF64 + SHA-256 verification, reconcile it as restored offline instead of surfacing
+    // a false FailedTerminal(NotFound) warning.
+    for (bin_id, bin_path) in &raw_outcome.verified_ids {
+        for item in &mut state.items {
+            if item.name == *bin_id
+                && matches!(
+                    item.status,
+                    PkgItemStatus::Pending
+                        | PkgItemStatus::FailedTransient
+                        | PkgItemStatus::FailedTerminal(TerminalReason::NotFound)
+                )
+            {
+                item.status = PkgItemStatus::Installed;
+                item.detail = Some(format!(
+                    "restored offline from preserved binary ({bin_path})"
+                ));
+                logs.push(format!(
+                    "package '{bin_id}' satisfied offline via verified preserved binary {bin_path}"
+                ));
+            }
+        }
+    }
+
     let gen = activate_services_staged(
         sysroot,
         manifest,

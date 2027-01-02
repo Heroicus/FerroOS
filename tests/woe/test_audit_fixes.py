@@ -17,6 +17,7 @@ else:
 WOE_C_PATH = ROOT / "package/kernel/mt76/woe/zte_woe.c"
 PATCH_288 = ROOT / "package/kernel/mt76/woe/patches/288-mt7996-ferro-wifi-kcore.patch"
 PATCH_290 = ROOT / "package/kernel/mt76/woe/patches/290-mt7996-woe-ps-irqsafe-txq-schedule.patch"
+PATCH_294 = ROOT / "package/kernel/mt76/woe/patches/294-mt7996-mlo-5g-woe-direct-and-tx-failed-fix.patch"
 PATCH_387 = ROOT / "package/kernel/mac80211/patches/subsys/387-mac80211-bypass-codel-during-driver-ps.patch"
 PATCH_877 = ROOT / "package/network/services/hostapd/patches/877-mld-prefer-ready-5ghz.patch"
 HOSTAPD_UC = ROOT / "package/network/config/wifi-scripts/files-ucode/usr/share/ucode/wifi/hostapd.uc"
@@ -61,7 +62,7 @@ def compile_and_run_c(code: str, link_kcore: bool = False):
 
 class AuditRegressionTests(unittest.TestCase):
     def test_patch_hunk_counts_and_cumulative_offsets_exact(self):
-        for p in (PATCH_288, PATCH_290, PATCH_387, PATCH_877):
+        for p in (PATCH_288, PATCH_290, PATCH_294, PATCH_387, PATCH_877):
             lines = p.read_text().splitlines()
             cur_file = None
             cum_delta = 0
@@ -628,7 +629,7 @@ struct os_reltime { long sec; long usec; };
 """ + state_def + r"""
 struct hostapd_conf { bool mld_ap, mlo_prefer_5ghz; };
 struct hostapd_iface { int freq; };
-struct hostapd_data { struct hostapd_conf *conf; struct hostapd_iface *iface; int mld; bool disabled; struct mlo_probe_state mlo_probe; };
+struct hostapd_data { struct hostapd_conf *conf; struct hostapd_iface *iface; int mld; bool disabled; u8 own_addr[6]; struct mlo_probe_state mlo_probe; };
 struct ieee80211_mgmt { u8 da[6], sa[6], bssid[6]; };
 struct ieee802_11_elems { const u8 *probe_req_mle; const u8 *eht_capabilities; int eht_capabilities_len; const u8 *he_capabilities; int he_capabilities_len; const u8 *vht_capabilities; };
 #define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))

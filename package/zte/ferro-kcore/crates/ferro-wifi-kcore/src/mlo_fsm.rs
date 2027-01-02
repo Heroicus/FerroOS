@@ -9,8 +9,9 @@ use super::core_types::{
     FWK_CFG_MLO_PARTNER_PS_GATE, FWK_CFG_MLO_PS_BYPASS, FWK_CFG_MLO_PS_PAIR,
     FWK_CFG_RX_PM_SLEEP_FENCE, FWK_ENOSPC, FWK_LINK_F_CSA_ACTIVE, FWK_LINK_F_DISABLED, FWK_LINK_F_HW_KEY_NONZERO, FWK_LINK_F_MCU_PS, FWK_LINK_F_MLD_SECURE,
     FWK_LINK_F_OFFCHANNEL, FWK_LINK_F_PS_SLEEP_HINT, FWK_LINK_F_PTK_READY, FWK_LINK_F_STA,
-    FWK_LINK_F_VALID, FWK_MAX_MLD_LINKS, FWK_OK, FWK_RX_PM_SLEEP, FWK_STA_F_AUTHORIZED,
-    FWK_STA_F_DEFLINK_MATCH, FWK_STA_F_MLO, FWK_STA_F_NEG_TTLM_VALID, FWK_WTBL_MAX,
+    FWK_LINK_F_VALID, FWK_LINK_UNSPECIFIED, FWK_MAX_MLD_LINKS, FWK_OK, FWK_RX_PM_SLEEP,
+    FWK_STA_F_AUTHORIZED, FWK_STA_F_DEFLINK_MATCH, FWK_STA_F_MLO, FWK_STA_F_NEG_TTLM_VALID,
+    FWK_WTBL_MAX,
 };
 
 // ---------------------------------------------------------------------------
@@ -599,6 +600,14 @@ pub fn mlo_evaluate_woe_route(
 
     let def = &sta.def;
     let def_bit = link_bit(setup_id);
+    // Single-link MLO STA (including post-partner-removal fallback to 2.4 GHz deflink).
+    let single_link = (sec_id >= FWK_MAX_MLD_LINKS || sec_id == setup_id || sta.has_sec == 0)
+        && sta.sta_valid_links == def_bit;
+    let peer_links_ok = if single_link {
+        (sta.peer_mld_links & def_bit) == def_bit
+    } else {
+        sta.peer_mld_links == sta.sta_valid_links
+    };
     let def_valid = def.has_flag(FWK_LINK_F_STA)
         && def.has_flag(FWK_LINK_F_VALID)
         && def.link_id == setup_id
@@ -619,11 +628,8 @@ pub fn mlo_evaluate_woe_route(
         && sta.woe_setup_wcid == def.wcid
         && sta.fw_mld_idx == def.wcid
         && sta.fw_mld_link_id == setup_id
-        && sta.peer_mld_links == sta.sta_valid_links;
+        && peer_links_ok;
 
-    // Single-link MLO STA.
-    let single_link = (sec_id >= FWK_MAX_MLD_LINKS || sec_id == setup_id || sta.has_sec == 0)
-        && sta.sta_valid_links == def_bit;
     if single_link {
         out.state = if def_valid && !def_sleep {
             MloWoeRouteState::DirectAwake
@@ -703,6 +709,71 @@ pub fn mlo_evaluate_woe_route(
 
     out.pair_valid = u8::from(pair);
 
+    // P0-A Pitfall #2 & #3 + Round-1 P1-3:
+    // Use the 5 GHz `sec` link as the primary PS predicate BOTH when WOE1 is already
+    // bound to `sec` (`sta.direct_is_sec()`) AND during unbound pre-admission retry /
+    // recheck (`def.woe_vport == 0 && woe_direct_id == UNSPECIFIED && def=2.4G && sec=5G`).
+    // - 5 GHz direct awake -> DirectAwake even if 2.4 GHz `def` is asleep (and even
+    //   when `pair == false`), so 2.4G sleep never blocks 5G WOE1 admission/upgrade!
+    // - 5 GHz direct asleep & 2.4 GHz awake -> Hold5gSingleSleepPace (< hold_us) or
+    //   Controlled2gFallback (`pace_allowed = 0`), which keeps bound WOE1 IDM-fenced
+    //   and prevents unbound pre-admit recheck from spinning `woe_rekey_work`!
+    let pre_admit_5g_sec = sta.def.woe_vport == 0
+        && sta.woe_direct_id == FWK_LINK_UNSPECIFIED
+        && sta.has_sec != 0
+        && sta.seclink_id < FWK_MAX_MLD_LINKS
+        && sta.seclink_id != sta.deflink_id
+        && sta.def.band_idx == FWK_BAND_2G
+        && sta.sec.band_idx == FWK_BAND_5G;
+    if sta.direct_is_sec() || pre_admit_5g_sec {
+        if !sec_sleep {
+            hyst.primary_5g_asleep = 0;
+            hyst.primary_5g_sleep_since_us = 0;
+            hyst.fallback_2g_active = 0;
+            out.state = MloWoeRouteState::DirectAwake;
+            return out;
+        }
+        if def_sleep {
+            // Both 5 GHz direct and 2.4 GHz partner asleep.
+            if !pair {
+                return out;
+            }
+            if def.ps_span > def.wcid && sec.ps_span > sec.wcid {
+                out.pace_allowed = 1;
+            }
+            hyst.primary_5g_asleep = 0;
+            hyst.primary_5g_sleep_since_us = 0;
+            hyst.fallback_2g_active = 0;
+            out.state = MloWoeRouteState::DualSleep;
+            return out;
+        }
+        // 5 GHz direct (`sec`) asleep while 2.4 GHz partner (`def`) is awake.
+        if hyst.primary_5g_asleep == 0 {
+            hyst.primary_5g_asleep = 1;
+            hyst.primary_5g_sleep_since_us = now_us;
+        }
+        let absent_us = elapsed_u64(now_us, hyst.primary_5g_sleep_since_us);
+        if pair
+            && !cfg.has_flag(FWK_CFG_LEGACY_NO_5G_HYSTERESIS)
+            && cfg.primary_5g_hold_us > 0
+            && absent_us < cfg.primary_5g_hold_us as u64
+        {
+            hyst.cross_band_spill_prevented = hyst.cross_band_spill_prevented.saturating_add(1);
+            out.state = MloWoeRouteState::Hold5gSingleSleepPace;
+            out.hold_5g_deadline_us = hyst
+                .primary_5g_sleep_since_us
+                .wrapping_add(cfg.primary_5g_hold_us as u64);
+            return out;
+        }
+        if hyst.fallback_2g_active == 0 {
+            hyst.fallback_2g_active = 1;
+            hyst.fallback_2g_entries = hyst.fallback_2g_entries.saturating_add(1);
+        }
+        out.state = MloWoeRouteState::Controlled2gFallback;
+        return out;
+    }
+
+    // Legacy / Xiaomi (`def` is the direct link): preserve exact existing behavior.
     // If primary 5 GHz is awake (both awake, or only 2.4 GHz sleeping): direct WOE awake.
     if !def_sleep {
         // Also check if 5 GHz is the secondary link and asleep.

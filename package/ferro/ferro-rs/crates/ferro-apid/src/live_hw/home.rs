@@ -505,11 +505,34 @@ fn build_pon_home_json_in_process() -> Option<String> {
                 "compat_matched",
                 "min_version_ok",
                 "error",
-                "ram_guard",
             ] {
                 if let Some(v) = extract_json_value_raw(ck, k) {
                     w.kv_raw(k, v);
                 }
+            }
+            if let Ok(mut parsed) = ferro_ota::state::CheckCache::from_json(ck) {
+                let dev = ferro_ota::board::detect_device(None);
+                let ready = ota_state.as_deref().is_some_and(|st| {
+                    extract_json_value_raw(st, "phase") == Some("\"ready\"")
+                        && extract_json_value_raw(st, "ready_to_flash") == Some("true")
+                }) && Path::new(ferro_ota::state::FIRMWARE_READY_PATH).is_file();
+                parsed.refresh_live_ram_guard(&dev, ready);
+                w.key_obj("ram_guard");
+                w.kv_bool("enough_ram", parsed.enough_ram);
+                w.kv_u64("mem_available_bytes", parsed.ram_available_bytes);
+                w.kv_u64("required_bytes", parsed.ram_required_bytes);
+                w.kv_u64("headroom_bytes", ferro_ota::board::RAM_GUARD_HEADROOM_BYTES);
+                w.kv_u64("image_size_bytes", parsed.size);
+                w.kv_bool("enough_tmp", parsed.enough_tmp);
+                match parsed.tmp_available_bytes {
+                    Some(v) => w.kv_u64("tmp_available_bytes", v),
+                    None => w.kv_null("tmp_available_bytes"),
+                }
+                w.kv_u64("tmp_required_bytes", parsed.tmp_required_bytes);
+                w.kv_str("message", &parsed.ram_message);
+                w.end_obj();
+            } else if let Some(v) = extract_json_value_raw(ck, "ram_guard") {
+                w.kv_raw("ram_guard", v);
             }
         }
         w.end_obj();

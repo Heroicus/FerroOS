@@ -45,6 +45,7 @@
 /etc/aria2/
 /etc/config/lucky
 /etc/lucky/
+/etc/config/lucky.daji/
 /etc/config/ddnsto
 /etc/smartdns/
 /etc/adguardhome.yaml
