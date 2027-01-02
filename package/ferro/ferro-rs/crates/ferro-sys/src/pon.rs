@@ -106,8 +106,8 @@ pub fn optical_i2c_bus(devices: &Path) -> Option<i32> {
             .to_ascii_lowercase();
         let node = fs::read_link(path.join("of_node")).unwrap_or_default();
         let node = node.to_string_lossy();
-        if name.contains("14f04000")
-            || node.ends_with("i2c@14f04000")
+        let dt_optical = path.join("of_node/zte,optical-i2c").exists();
+        if (!dt_optical && (name.contains("14f04000") || node.ends_with("i2c@14f04000")))
             || name.contains("pca9535")
             || node.contains("pca9535")
             || ["0021", "0022"]
@@ -117,7 +117,7 @@ pub fn optical_i2c_bus(devices: &Path) -> Option<i32> {
         {
             continue;
         }
-        let rank = if name.contains("14f03000") || node.ends_with("i2c@14f03000") {
+        let rank = if dt_optical || name.contains("14f03000") || node.ends_with("i2c@14f03000") {
             0
         } else if idx == 0 {
             1

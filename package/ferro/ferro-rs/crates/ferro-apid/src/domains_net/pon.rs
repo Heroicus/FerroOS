@@ -136,7 +136,7 @@ fn detect_pon_capabilities(
                 if let Some((k, v)) = line.split_once('=') {
                     if k.trim() == "calib_chip" {
                         let chip = v.trim();
-                        if chip == "GN28L96"
+                        if chip == "GN28L96" || chip == "GN28L97"
                             || chip.starts_with("GN28L98")
                             || chip.starts_with("HN28L99")
                             || chip.starts_with("UX3362")

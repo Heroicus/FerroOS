@@ -172,7 +172,7 @@ pub fn detect_taurus_pon_capabilities(sysroot: Option<&Path>) -> (bool, bool, Ve
     if is_gpon_only_board {
         return (false, false, vec!["gpon", "epon"]);
     }
-    if bosa_model == "GN28L96" {
+    if matches!(bosa_model, "GN28L96" | "GN28L97") {
         return (
             false,
             true,

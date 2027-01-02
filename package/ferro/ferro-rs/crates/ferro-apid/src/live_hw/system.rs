@@ -47,6 +47,8 @@ pub(super) fn read_device_compat_and_model_in(sysroot: Option<&Path>) -> (String
         "G7715V5".to_string()
     } else if lc.contains("f7015tv3") {
         "F7015TV3".to_string()
+    } else if lc.contains("f7015tv5") {
+        "F7015TV5".to_string()
     } else if lc.contains("f7715tv3") {
         "F7715TV3".to_string()
     } else if lc.contains("g7615v2") {

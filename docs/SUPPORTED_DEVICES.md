@@ -1,4 +1,4 @@
-# FerroOS 支持设备与防砖刷机矩阵（5 大 SoC 家族 · 19 款设备）
+# FerroOS 支持设备与防砖刷机矩阵（5 大 SoC 家族 · 20 款设备）
 
 本文档与 `ferro-apid` 的 `BoardCapabilities`、`ferro-ota` 的 `FlashTopology` 防砖状态机以及 `configs/` 下的构建配置严格 1:1 对齐。
 
@@ -8,7 +8,7 @@
 
 ---
 
-## 一、中兴 `ZX279133` 旗舰光猫（5 款）
+## 一、中兴 `ZX279133 / ZX279133L` 旗舰光猫（6 款）
 
 | 型号 | `board_id` / Compatible | 状态 | Flash 拓扑 & `compat_version` | 日常 OTA 文件格式 | 防砖红线与说明 |
 | --- | --- | --- | --- | --- | --- |
@@ -17,6 +17,7 @@
 | **G100P-17N3 (256M)** | `g100p-17n3-256m` / `zte,g100p-17n3-256m` | **🟢 正式版** | `single_ubi_no_rescue` (`1.0`) | `*-squashfs-sysupgrade.bin` | 检测到合扬 `HYF2GQ4U` SPI-NAND 时自动触发 `nand_read_only_guard` 防止掉块变砖 |
 | **ZXHN G7715V5** | `g7715v5` / `zte,g7715v5` | **🧪 尝鲜版** | `single_ubi_no_rescue` (`1.0`) | `*-squashfs-sysupgrade.bin` | 高通 QCN9224 Wi-Fi 7 (`ath12k` + MLO，无 ZTE `zte_mru`)；256M NAND (`217 MiB` UBI) |
 | **ZXHN F7015TV3** | `f7015tv3` / `zte,f7015tv3` | **🧪 尝鲜版** | `single_ubi_no_rescue` (`1.0`) | `*-squashfs-sysupgrade.bin` | 纯有线 2.5G 光猫（`has_wifi=false`、`has_fttr=false`、`has_usb=false`）；前端自动隐藏无线与 FTTR 菜单 |
+| **ZXHN F7015TV5** | `f7015tv5` / `zte,f7015tv5` | **🟢 社区实测** | `single_ubi_no_rescue` (`1.0`) | `*-squashfs-sysupgrade.bin` | `ZX279133L` 双核 1.0 GHz 纯有线 2.5G 光猫（`ZX279051` 2.5G PHY + 3×1G + `GN28L97` BOSA，无 Wi-Fi/FTTR/USB） |
 
 ---
 

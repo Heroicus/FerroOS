@@ -794,13 +794,13 @@ fn detect_gn28l96_chip_name(i2c: &mut dyn BosaI2c) -> io::Result<String> {
     let read = i2c.read(BOSA_I2C_ADDR_A2, 0x80, &mut raw);
     select_page_51(i2c, 0x00, 5000)?;
     read?;
-    if &raw != b"GN28L96" {
+    if &raw != b"GN28L96" && &raw != b"GN28L97" {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            "GN28L96 chip ID mismatch",
+            "GN28L96/97 chip ID mismatch",
         ));
     }
-    Ok("GN28L96".to_string())
+    Ok(String::from_utf8_lossy(&raw).into_owned())
 }
 
 pub fn program_gn28l96_bin(

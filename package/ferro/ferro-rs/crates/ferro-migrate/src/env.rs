@@ -37,7 +37,7 @@ pub const G7715V5_BOARDS: &[&str] = &[
     "zte,zx279133-g7715v5",
 ];
 
-pub const F7015TV3_BOARDS: &[&str] = &["zte,f7015tv3", "zte,zxhn-f7015tv3"];
+pub const F7015TV3_BOARDS: &[&str] = &["zte,f7015tv3", "zte,zxhn-f7015tv3", "zte,f7015tv5", "zte,zxhn-f7015tv5"];
 
 pub const SR1010_BOARDS: &[&str] = &["zte,zx279133-sr1010", "zte,zx279133-sr1010-max"];
 

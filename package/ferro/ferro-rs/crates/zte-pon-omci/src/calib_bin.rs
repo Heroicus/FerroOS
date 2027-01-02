@@ -177,11 +177,11 @@ fn detect_chip_name(fd: c_int) -> Result<String, i32> {
     let read = i2c_reg_read(fd, 0x51, 0x80, &mut raw);
     select_page(fd, 0x00, 5000)?;
     read?;
-    if &raw != b"GN28L96" {
-        eprintln!("zte-ponctl: GN28L96 chip ID mismatch");
+    if &raw != b"GN28L96" && &raw != b"GN28L97" {
+        eprintln!("zte-ponctl: GN28L96/97 chip ID mismatch");
         return Err(1);
     }
-    Ok("GN28L96".to_string())
+    Ok(String::from_utf8_lossy(&raw).into_owned())
 }
 
 fn print_calib_out(

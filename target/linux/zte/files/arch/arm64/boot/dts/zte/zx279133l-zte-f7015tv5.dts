@@ -1,0 +1,225 @@
+// SPDX-License-Identifier: GPL-2.0-only OR BSD-2-Clause
+/*
+ * ZTE ZXHN F7015TV5 (vid=1), ZX279133L, 512 MiB DDR, 256 MiB SkyHigh SPI-NAND.
+ *  - Preserves stock u-boot (3 MiB), others (2 MiB), and parameter tags (4 MiB)
+ *    strictly read-only; writable 16 MiB kernel + 230 MiB shared UBI layout.
+ *  - NPPT 133L + 3x1G internal GE PHYs (SMAC0..2: lan4=0xa, lan3=0xb, lan2=0xc)
+ *    + external ZTE ZX279051 2.5G PHY on mdio1@1 (reset gpio1 15) for lan1
+ *    + Semtech GN28L97 XG-PON/10G-EPON BOSA on i2c1.
+ */
+/dts-v1/;
+
+#include <dt-bindings/gpio/gpio.h>
+#include "zx279133l.dtsi"
+
+/ {
+	model = "ZTE ZXHN F7015TV5";
+	compatible = "zte,f7015tv5", "zte,zxhn-f7015tv5", "zte,zx279133l";
+
+	aliases {
+		serial0 = &uart0;
+		watchdog0 = &watchdog0;
+		i2c0 = &i2c1;
+	};
+
+	chosen {
+		stdout-path = "serial0:115200n8";
+	};
+
+	memory@80000000 {
+		device_type = "memory";
+		reg = <0x0 0x80000000 0x0 0x20000000>;
+	};
+
+	reserved-memory {
+		#address-cells = <2>;
+		#size-cells = <2>;
+		ranges;
+
+		bmu_reserved: bmu-reserved-memory {
+			size = <0x0 0x01300000>;
+			alignment = <0x0 0x1000>;
+			no-map;
+		};
+
+		se_hash_reserved: se-hash-reserved-memory {
+			size = <0x0 0x01000000>;
+			alignment = <0x0 0x1000>;
+			no-map;
+		};
+
+		idm_reserved: idm-reserved-memory {
+			size = <0x0 0x00300000>;
+			alignment = <0x0 0x1000>;
+			no-map;
+		};
+
+		/* OEM EL3 Secure Monitor / PSCI, patch=9ff70000. */
+		secmon_reserved: buffer@9ff70000 {
+			compatible = "zte,zx279133-secmon";
+			reg = <0x0 0x9ff70000 0x0 0x00090000>;
+			no-map;
+		};
+	};
+};
+
+&uart0 {
+	status = "okay";
+};
+
+&watchdog0 {
+	timeout-sec = <60>;
+	status = "okay";
+};
+
+&mdio0 {
+	status = "okay";
+
+	phy10: ethernet-phy@a {
+		compatible = "ethernet-phy-ieee802.3-c22";
+		reg = <0xa>;
+	};
+
+	phy11: ethernet-phy@b {
+		compatible = "ethernet-phy-ieee802.3-c22";
+		reg = <0xb>;
+	};
+
+	phy12: ethernet-phy@c {
+		compatible = "ethernet-phy-ieee802.3-c22";
+		reg = <0xc>;
+	};
+};
+
+&mdio1 {
+	pinctrl-names = "default";
+	pinctrl-0 = <&mdio1_pins>;
+	status = "okay";
+
+	zx279051: ethernet-phy@1 {
+		compatible = "ethernet-phy-id0000.84b9";
+		reg = <1>;
+		max-speed = <2500>;
+		reset-gpios = <&gpio1 15 GPIO_ACTIVE_LOW>;
+		reset-assert-us = <100000>;
+		reset-deassert-us = <150000>;
+	};
+};
+
+&i2c0 {
+	status = "disabled";
+};
+
+&i2c1 {
+	zte,optical-i2c;
+	status = "okay";
+};
+
+&uni_serdes {
+	status = "okay";
+};
+
+&nppt {
+	label = "lan1";
+	zte,direct-multi-port;
+	zte,primary-xmac = <0>;
+	zte,primary-hw-port = <5>;
+	memory-region = <&bmu_reserved>, <&se_hash_reserved>, <&idm_reserved>;
+	memory-region-names = "bmu", "se-hash", "idm";
+	phy-mode = "2500base-x";
+	phy-handle = <&zx279051>;
+	status = "okay";
+
+	pon_port: pon {
+		compatible = "zte,zx279133l-pon", "zte,zx279133-pon",
+			     "zte,zx279133-sg351-pon";
+		interrupts = <GIC_SPI 6 IRQ_TYPE_LEVEL_HIGH>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&pon_ben_pins>;
+		zte,pri-i2c = <&i2c1>;
+		status = "okay";
+	};
+
+	direct_ge_ports: ge-ports {
+		compatible = "zte,zx279133-direct-ge-ports", "zte,zx279133-sg351-ge-ports";
+		#address-cells = <1>;
+		#size-cells = <0>;
+		status = "okay";
+
+		port@0 {
+			reg = <0>;
+			label = "lan4";
+			phy-handle = <&phy10>;
+			phy-mode = "gmii";
+		};
+
+		port@1 {
+			reg = <1>;
+			label = "lan3";
+			phy-handle = <&phy11>;
+			phy-mode = "gmii";
+		};
+
+		port@2 {
+			reg = <2>;
+			label = "lan2";
+			phy-handle = <&phy12>;
+			phy-mode = "gmii";
+		};
+	};
+};
+
+&spifc {
+	spi-max-frequency = <104000000>;
+	status = "okay";
+
+	flash@0 {
+		compatible = "spi-nand";
+		reg = <0>;
+		partitions-only;
+		spi-max-frequency = <104000000>;
+		spi-tx-bus-width = <1>;
+		spi-rx-bus-width = <1>;
+
+		/*
+		 * FerroOS 256 MiB SPI-NAND single-UBI layout (matches F7015TV3):
+		 * u-boot (3 MiB) + others (2 MiB) + parameter tags (4 MiB) stay
+		 * strictly read-only; kernel (16 MiB @ 0x00900000) + ubi (230 MiB
+		 * @ 0x01900000) hold FerroOS kernel FIT, SquashFS rootfs, and overlay.
+		 */
+		partitions {
+			compatible = "fixed-partitions";
+			#address-cells = <1>;
+			#size-cells = <1>;
+
+			partition@0 {
+				label = "u-boot";
+				reg = <0x00000000 0x00300000>;
+				read-only;
+			};
+
+			partition@300000 {
+				label = "others";
+				reg = <0x00300000 0x00200000>;
+				read-only;
+			};
+
+			partition@500000 {
+				label = "parameter tags";
+				reg = <0x00500000 0x00400000>;
+				read-only;
+			};
+
+			partition@900000 {
+				label = "kernel";
+				reg = <0x00900000 0x01000000>;
+			};
+
+			partition@1900000 {
+				compatible = "linux,ubi";
+				label = "ubi";
+				reg = <0x01900000 0x0e600000>;
+			};
+		};
+	};
+};
