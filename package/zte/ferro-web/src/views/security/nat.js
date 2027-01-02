@@ -3,7 +3,7 @@
 
 import {
   h, clearEl, renderButton as mkBtn, renderModalActions as mkFoot,
-  renderAlert, renderBadge, renderCard,
+  renderAlert, renderBadge, renderCard, renderEmptyState,
 } from '../../lib/ui-kit.js';
 import {
   LONG_OPTS, SEC_API, isReplay, errMsg, muted,
@@ -86,7 +86,7 @@ function openNatModal(ctx, ex, clients, cliErr, reload, track = passTrack, prese
     preset ? renderAlert('info', preset.label.replace(/^\+\s*/, ''), preset.desc) : null,
     fgrid(mkField('规则名称', nameIn), mkField('转发协议', proS), mkField('外网端口', srcIn), mkField('内网端口', dpIn)),
     mkField('内网目标主机 IPv4', ipIn),
-    h('div', { class: 'stack sec-panel', style: { gap: '8px' } },
+    h('div', { class: 'stack-sm sec-panel' },
       h('strong', { class: 't-caption' }, `点选在线终端 (${on.length})`),
       cliErr ? muted('终端列表暂不可用，请手动输入 IPv4') : (on.length ? pillHost : muted('当前无在线终端')),
       extraS),
@@ -138,13 +138,12 @@ export async function renderNatView(ctx, subRoute = '') {
           { value: 'tcp', label: '仅 TCP' },
           { value: 'udp', label: '仅 UDP' },
           { value: 'tcp udp', label: 'TCP/UDP' },
-        ], protoFilter, { 'aria-label': '按协议筛选转发规则' });
-        protoSel.style.width = 'auto';
+        ], protoFilter, { class: 'select w-auto', 'aria-label': '按协议筛选转发规则' });
         protoSel.addEventListener('change', () => { protoFilter = vs.natProto = protoSel.value; paintTable(); });
 
         tableWrap.appendChild(stk(
           h('div', { class: 'preset-pills-bar' },
-            h('span', { class: 't-caption t-muted', style: { fontWeight: '600' } }, '常用模板：'),
+            h('span', { class: 't-caption t-muted fw-semi' }, '常用模板：'),
             ...NAT_PRESETS.map((pr) => h('button', {
               type: 'button',
               class: 'scenario-pill',
@@ -228,7 +227,12 @@ export async function renderNatView(ctx, subRoute = '') {
     const loadLazyPanel = async (kind) => {
       const seq = ++subSeq;
       clearEl(bodyHost);
-      bodyHost.appendChild(h('div', { class: 'empty-box' }, kind === 'ipv6' ? '正在读取 IPv6 端口转发规则…' : '正在读取 UPnP 映射列表…'));
+      bodyHost.appendChild(renderEmptyState(
+        kind === 'ipv6' ? '正在读取 IPv6 端口转发规则…' : '正在读取 UPnP 映射列表…',
+        '正在同步端口映射与转换规则',
+        null,
+        { icon: 'layers' }
+      ));
       const url = kind === 'ipv6' ? '/api/services/socat' : '/api/services/upnp';
       try {
         const data = await ctx.api.get(url);

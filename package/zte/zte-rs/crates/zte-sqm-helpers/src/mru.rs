@@ -2,10 +2,16 @@
 //! MT7993 5 GHz Preamble Puncturing / MRU policy helper (`zte-mru`).
 //! Pure policy/config parsers are cleanly decoupled from debugfs/filesystem I/O.
 
+use std::ffi::CString;
 use std::fs;
 use std::io::Write;
+use std::os::raw::c_int;
+use std::os::unix::ffi::OsStrExt;
 use std::path::PathBuf;
 use zte_sys::json::JsonWriter;
+use zte_sys::libc_ffi::{
+    close, flock, open, LOCK_EX, LOCK_NB, LOCK_UN, O_CLOEXEC, O_CREAT, O_WRONLY,
+};
 
 use crate::common::{create_temp_file, list_dir_prefixed, resolve_path, set_mode};
 
@@ -253,17 +259,20 @@ fn print_status(node: Option<&PathBuf>) {
     println!("{}", render_mru_status_json(&st));
 }
 
-struct DirLockGuard {
-    lock_dir: PathBuf,
+struct FlockGuard {
+    lock_fd: c_int,
     tmp_file: Option<PathBuf>,
 }
 
-impl Drop for DirLockGuard {
+impl Drop for FlockGuard {
     fn drop(&mut self) {
         if let Some(ref tmp) = self.tmp_file {
             let _ = fs::remove_file(tmp);
         }
-        let _ = fs::remove_dir(&self.lock_dir);
+        unsafe {
+            let _ = flock(self.lock_fd, LOCK_UN);
+            close(self.lock_fd);
+        }
     }
 }
 
@@ -291,15 +300,25 @@ pub fn run(cli_args: &[String]) -> i32 {
         return fail("只允许 0 或 1。");
     }
 
-    let lock_dir = resolve_path(LOCK_PATH);
-    if let Some(parent) = lock_dir.parent() {
+    let lock_path = resolve_path(LOCK_PATH);
+    if let Some(parent) = lock_path.parent() {
         let _ = fs::create_dir_all(parent);
     }
-    if fs::create_dir(&lock_dir).is_err() {
+    let Ok(c_lock) = CString::new(lock_path.as_os_str().as_bytes()) else {
+        return fail("无法打开互斥锁文件。");
+    };
+    let lock_fd = unsafe { open(c_lock.as_ptr(), O_WRONLY | O_CREAT | O_CLOEXEC, 0o600) };
+    if lock_fd < 0 {
+        return fail("无法打开互斥锁文件。");
+    }
+    if unsafe { flock(lock_fd, LOCK_EX | LOCK_NB) } != 0 {
+        unsafe {
+            close(lock_fd);
+        }
         return fail("无线策略正在更新，请稍后重试。");
     }
-    let mut guard = DirLockGuard {
-        lock_dir,
+    let mut guard = FlockGuard {
+        lock_fd,
         tmp_file: None,
     };
 

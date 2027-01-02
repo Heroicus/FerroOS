@@ -19,7 +19,7 @@ use crate::hardware::{
     cmd_register, cmd_status_json, cmd_sync_factory, dump_mtd_partition, emit_capabilities_json,
     find_pon_netdev, stop_pon, PrepareStartOutcome,
 };
-use crate::sys::{MgrLock, SysCtx, APPLY_STATE_FILE, PONDCTL_BIN, POND_SOCK};
+use crate::sys::{SysCtx, APPLY_STATE_FILE, PONDCTL_BIN, POND_SOCK};
 use crate::topology::cmd_bind_context;
 use crate::uci_store::UciStore;
 use std::io::{self, Write};
@@ -126,16 +126,13 @@ pub(crate) fn dispatch(ctx: &SysCtx, args: &[String], capture: bool) -> (i32, St
             Ok(()) => (0, "{\"ok\":true}\n".to_string(), String::new()),
             Err(e) => format_fail(&e),
         },
-        "stop" => match MgrLock::acquire(ctx) {
-            Ok(_lock) => {
-                let pon_dev = find_pon_netdev(ctx, &uci);
-                match stop_pon(ctx, pon_dev.as_deref()) {
-                    Ok(()) => (0, "{\"ok\":true}\n".to_string(), String::new()),
-                    Err(e) => format_fail(&e),
-                }
+        "stop" => {
+            let pon_dev = find_pon_netdev(ctx, &uci);
+            match stop_pon(ctx, pon_dev.as_deref()) {
+                Ok(()) => (0, "{\"ok\":true}\n".to_string(), String::new()),
+                Err(e) => format_fail(&e),
             }
-            Err(e) => format_fail(&e),
-        },
+        }
         "register" => match cmd_register(ctx, &uci, capture) {
             Ok(out) => (0, out, String::new()),
             Err(e) => format_fail(&e),

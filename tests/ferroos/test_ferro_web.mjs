@@ -43,12 +43,12 @@ import {
   resolveSidebarSubItem,
 } from '../../package/zte/ferro-web/src/lib/router.js';
 import { createNpuPanel } from '../../package/zte/ferro-web/src/views/traffic/npu.js';
-import { renderView as renderOverviewView, pickPrimaryWanSnapshot } from '../../package/zte/ferro-web/src/views/overview/index.js';
+import { renderView as renderOverviewView, pickPrimaryWanSnapshot, pickAllWanSnapshots, aggregateMultiWanTraffic } from '../../package/zte/ferro-web/src/views/overview/index.js';
 import { renderView as renderClientsView } from '../../package/zte/ferro-web/src/views/clients/index.js';
 import { renderView as renderTrafficView } from '../../package/zte/ferro-web/src/views/traffic/index.js';
-import { renderIkuaiPoliciesTab } from '../../package/zte/ferro-web/src/views/traffic/ikuai.js';
+import { renderIkuaiPoliciesTab } from '../../package/zte/ferro-web/src/views/traffic/ikuai-tabs.js';
 import { createAppMultiPicker } from '../../package/zte/ferro-web/src/lib/app-picker.js';
-import { matchAppIdentity } from '../../package/zte/ferro-web/src/lib/app-icons-map.js';
+import { renderOverviewAppIcon } from '../../package/zte/ferro-web/src/lib/brand-icons.js';
 import {
   devNorm,
   devMeta,
@@ -67,6 +67,7 @@ import {
   renderRadiosTab,
 } from '../../package/zte/ferro-web/src/views/wireless/radios.js';
 import { mountAppShell, ROUTE_TOPIC_MAP, topicsForRoute } from '../../package/zte/ferro-web/src/shell/app-shell.js';
+import { createMobileNavController } from '../../package/zte/ferro-web/src/shell/mobile-dock.js';
 import { renderMultiwanTab } from '../../package/zte/ferro-web/src/views/wan/multiwan.js';
 import { renderSetupWizardView, resolveSetupMlo } from '../../package/zte/ferro-web/src/views/system/setup.js';
 import { renderMeshTab, summarizeRadio } from '../../package/zte/ferro-web/src/views/wireless/mesh.js';
@@ -496,8 +497,8 @@ test('clients and overview count known links only, with offline history separate
     assert.doesNotMatch(dom.collectText(view), /DeskPC|BridgeOnly/);
     const overview = dom.collectText(await renderOverviewView(ctx, 'overview'));
     assert.match(overview, /在线 3 台/);
-    assert.match(overview, /无线待检 0\s+台/);
-    assert.match(overview, /有线 LAN 2\s+台/);
+    assert.match(overview, /无线待检\s+0\s+台/);
+    assert.match(overview, /有线 LAN\s+2\s+台/);
     assert.doesNotMatch(overview, /Tablet|DeskPC/);
   } finally {
     dom.restore();
@@ -1822,10 +1823,10 @@ test('topicsForRoute covers all 10 domains / 35 sidebar routes (top-level overvi
   assert.deepEqual(topicsForRoute(parseHash('#traffic/apps?tab=live')), ['apps']);
 
   const sidebarSubRoutes = domainKeys.flatMap((d) => SIDEBAR_SUBMENUS[d].map((item) => item.route));
-  assert.equal(sidebarSubRoutes.length, 33, `expected 33 SIDEBAR_SUBMENUS routes, got ${sidebarSubRoutes.length}`);
+  assert.equal(sidebarSubRoutes.length, 34, `expected 34 SIDEBAR_SUBMENUS routes, got ${sidebarSubRoutes.length}`);
   const sidebarRoutes = ['overview', 'system/extensions', ...sidebarSubRoutes];
-  assert.equal(sidebarRoutes.length, 35);
-  assert.equal(Object.keys(ROUTE_TOPIC_MAP).length, 37);
+  assert.equal(sidebarRoutes.length, 36);
+  assert.equal(Object.keys(ROUTE_TOPIC_MAP).length, 38);
   // wireless/fttr deep link cleanly highlights the unified 全屋组网 (wireless/mesh) sidebar item
   assert.equal(resolveSidebarSubItem('wireless', 'fttr')?.route, 'wireless/mesh');
   assert.equal(resolveRouteTitle('wireless', 'fttr'), '全屋组网');
@@ -1849,7 +1850,7 @@ test('topicsForRoute covers all 10 domains / 35 sidebar routes (top-level overvi
     const topics = topicsForRoute(parseHash(`#${route}`));
     assert.deepEqual(topics, ROUTE_TOPIC_MAP[route], `topicsForRoute mismatch for ${route}`);
     assert.notEqual(topics, ROUTE_TOPIC_MAP[route], `topicsForRoute must return a copy for ${route}`);
-    if (route === 'lab/blackbox') {
+    if (route === 'lab/blackbox' || route === 'services/gate' || route === 'system/setup') {
       assert.deepEqual(topics, []);
     } else {
       assert.ok(topics.length > 0, `expected non-empty topics for ${route}`);
@@ -1867,6 +1868,7 @@ test('topicsForRoute covers all 10 domains / 35 sidebar routes (top-level overvi
   assert.deepEqual(topicsForRoute({ domain: 'services', subRoute: 'portal' }), ['portal']);
   assert.deepEqual(topicsForRoute(parseHash('#system/setup')), []);
   assert.deepEqual(topicsForRoute(parseHash('#lab/blackbox')), []);
+  assert.deepEqual(topicsForRoute(parseHash('#services/gate')), []);
   assert.deepEqual(topicsForRoute(parseHash('#overview/timemachine')), []);
   assert.deepEqual(topicsForRoute(parseHash('#security/pppoe')), ['pppoe']);
   assert.deepEqual(topicsForRoute(parseHash('#security/portal')), ['portal']);
@@ -3850,8 +3852,8 @@ test('FerroOS 6.0 Flow C: Force HTTPS rollback immediately unchecks checkbox and
 test('FerroOS 6.5 #system/ledger 2-tab view, ⌘K EXTRA_SEARCH_ENTRIES (system/ledger, services/socat), and 47/34 unified wireless hub route invariants', async () => {
   assert.equal(getAllCanonicalRoutes().length, 47, 'canonical route count must remain 47');
   const sidebarRoutes = Object.values(SIDEBAR_SUBMENUS).flat();
-  assert.equal(sidebarRoutes.length, 33, 'sidebar submenu route count must remain 33 (plus direct top-level overview & store = 35)');
-  assert.equal(Object.keys(ROUTE_TOPIC_MAP).length, 37, 'ROUTE_TOPIC_MAP count must be 37');
+  assert.equal(sidebarRoutes.length, 34, 'sidebar submenu route count must remain 34 (plus direct top-level overview & store = 36)');
+  assert.equal(Object.keys(ROUTE_TOPIC_MAP).length, 38, 'ROUTE_TOPIC_MAP count must be 38');
 
   const searchable = getSearchableRoutes();
   assert.ok(searchable.some((r) => r.route === 'overview' && r.title === '运行总览'), '⌘K search must include top-level overview');
@@ -4387,7 +4389,9 @@ test('FerroOS 6.0 final audit fixes: P1-1 backhaul_policy, P1-2 sticky .wb-banne
       await ft.flushMicrotasks(24);
       const bannersHost = dom.findAll(shellRoot, (n) => n.className === 'wb-banners')[0];
       assert.ok(bannersHost, 'P1-2: bannerHost must have class wb-banners');
-      assert.ok(dom.findAll(bannersHost, (n) => n.className === 'tx-banner').length === 1, 'P1-2: .tx-banner must render inside .wb-banners');
+      const txModalHost = dom.findAll(shellRoot, (n) => n.className === 'wb-tx-modal')[0];
+      assert.ok(txModalHost, 'P1-2: txModalHost must render outside pageShellEl with class wb-tx-modal');
+      assert.ok(dom.findAll(txModalHost, (n) => n.className === 'tx-banner').length === 1, 'P1-2: .tx-banner must render inside top-level .wb-tx-modal outside pageShellEl');
 
       // [P2-2] cmdkOpen must reset on logout/401 so re-login does not pop stale ⌘K palette
       shellStore.setCmdkOpen(true);
@@ -4544,21 +4548,23 @@ test('FerroOS 6.0 final audit fixes: P1-1 backhaul_policy, P1-2 sticky .wb-banne
   }
 });
 
-test('FerroOS 6.0.1 Pillar 4C: app-icons-map, createAppMultiPicker, per-device multi-app control, ikuai multi-create & peak EQ bars', async () => {
-  // 1. app-icons-map newly added apps + specific-before-general ordering
-  assert.equal(matchAppIdentity('汽水音乐')?.code, '汽');
-  assert.equal(matchAppIdentity('Kimi')?.code, 'KM');
-  assert.equal(matchAppIdentity('腾讯元宝')?.code, '元');
-  assert.equal(matchAppIdentity('通义千问')?.code, '问');
-  assert.equal(matchAppIdentity('得物')?.code, '物');
-  assert.equal(matchAppIdentity('BOSS直聘')?.code, '聘');
-  assert.equal(matchAppIdentity('酷安')?.code, '酷');
-  assert.equal(matchAppIdentity('懂车帝')?.code, '车');
-  assert.equal(matchAppIdentity('百度贴吧')?.code, '吧', '百度贴吧 must match before generic 百度');
-  assert.equal(matchAppIdentity('百度搜索')?.code, '度');
-
+test('FerroOS 6.0.1 Pillar 4C: brand-icons, createAppMultiPicker, per-device multi-app control, ikuai multi-create & peak EQ bars', async () => {
   const dom = installMiniDom();
   try {
+    // 1. brand-icons real artwork registry + >=12px monogram fallback
+    const wx = renderOverviewAppIcon('微信', '', 28);
+    assert.equal(wx.tagName, 'IMG');
+    assert.match(wx.src, /wechat\.[0-9a-f]+\.jpg$/);
+    const ds = renderOverviewAppIcon('DeepSeek AI', '', 28);
+    assert.equal(ds.tagName, 'IMG');
+    assert.match(ds.src, /deepseek\.[0-9a-f]+\.jpg$/);
+    const qk = renderOverviewAppIcon('夸克网盘', '', 28);
+    assert.equal(qk.tagName, 'IMG');
+    assert.match(qk.src, /quarkdrive\.[0-9a-f]+\.jpg$/);
+    const fb = renderOverviewAppIcon('Kimi', '', 20);
+    assert.equal(fb.tagName, 'SPAN');
+    assert.equal(fb.textContent, 'K');
+    assert.equal(fb.style.fontSize, '12px', 'monogram fallback must respect >=12px floor');
     // 2. createAppMultiPicker: search, category filter, multi-select, select-all/clear, existingMap badges
     const sampleApps = [
       { id: 'oaf:5201', name: '抖音', category: '影音流媒' },
@@ -4786,12 +4792,14 @@ test('FerroOS 6.0.2 Apple 27 Liquid Glass Mandates: 1x8 ports strip, open App St
     assert.equal(dom.findAll(ovView, (n) => String(n.className || '').includes('ov-apps-activity-list')).length, 1, 'expected compact activity apps list');
     assert.equal(dom.findAll(ovView, (n) => String(n.className || '').includes('ov-app-meter-bar')).length, 1, 'expected slim progress bar on active app row');
     const bento = dom.findAll(ovView, (n) => String(n.className || '').includes('ov-bento'))[0];
-    assert.equal(bento.children.length, 8, 'expected 8 overview cards in 5-row flagship bento');
+    const bentoCards = bento.children.filter((c) => /\bcard\b/.test(String(c.className || '')));
+    assert.equal(bentoCards.length, 6, 'expected 6 overview cards in golden 4-row bento');
     assert.deepEqual(
-      bento.children.map((c) => dom.collectText(dom.findAll(c, (n) => n.tagName === 'H3')[0])),
-      ['光路拓扑', '系统与铁核引擎', '实时流量驾驶舱', 'Wi-Fi 7 & MLO 无线概览', '快捷指挥台', '物理端口', '在线终端', '活跃应用'],
-      'overview cards must follow the 5-row flagship bento order'
+      bentoCards.map((c) => dom.collectText(dom.findAll(c, (n) => n.tagName === 'H3')[0])),
+      ['光路拓扑', '系统与铁核引擎', '实时流量驾驶舱', '物理端口', '在线终端', '活跃应用'],
+      'overview cards must follow the golden 4-row bento order'
     );
+    assert.equal(dom.findAll(ovView, (n) => String(n.className || '').includes('ov-mob-hero')).length, 1, 'expected native mobile hero cockpit');
     assert.equal(dom.findAll(ovView, (n) => String(n.className || '').includes('ov-clients-table')).length, 1, 'expected restored compact online clients table');
     const summary = dom.findAll(ovView, (n) => String(n.className || '').includes('ov-client-summary'));
     assert.equal(summary.length, 1);
@@ -4920,11 +4928,11 @@ test('NPU: live counters, transaction edges, replay, dependencies, rollback and 
       assert.equal(control.checked, mode === 'disable');
       const view = dom.collectText(node);
       if (mode === 'idle') {
-        assert.match(view, /FLOW_OP 待确认/);
+        assert.match(view, /规则状态待确认|流表规则同步中/);
         assert.match(view, /等待转发样本/);
         assert.doesNotMatch(view, /100%/);
       } else if (!unavailable) {
-        assert.match(view, /FLOW_OP 可用.*100%.*24 \/ 5120.*1,234 包.*2 错/);
+        assert.match(view, /硬件流表规则可用.*100%.*24 \/ 5120.*1,234 包.*2 错/);
       }
       const wanted = mode !== 'disable';
       control.checked = wanted;
@@ -6413,4 +6421,218 @@ test('UI/UX fixes: unstuck .wb-topbar, centered TX confirm/rollback modal with c
     ft.restore();
     dom.restore();
   }
+});
+
+test('mobile "更多" bottom sheet navigates directly on any domain tile click without 2-stage inline submenu', async () => {
+  const dom = installMiniDom();
+  const prevWin = globalThis.window;
+  const winEt = new EventTarget();
+  globalThis.window = {
+    innerWidth: 390,
+    addEventListener: winEt.addEventListener.bind(winEt),
+    removeEventListener: winEt.removeEventListener.bind(winEt),
+    dispatchEvent: winEt.dispatchEvent.bind(winEt),
+  };
+  try {
+    const navCss = fs.readFileSync(path.join(WEB_ROOT, 'src/styles/shell/navigation.css'), 'utf8');
+    assert.doesNotMatch(navCss, /\.wb-more-subs\b|\.wb-more-sub-list\b|\.wb-more-sub-btn\b/, 'dead .wb-more-subs* CSS must be removed');
+
+    const navCalls = [];
+    let logoutOpened = 0;
+    const store = createStore({
+      auth: { checked: true, authenticated: true, username: 'root', csrfToken: 'tok', error: '' },
+      route: { domain: 'overview', subRoute: 'overview', hash: '#overview' },
+      capabilities: { has_wifi: true, has_fttr: true, has_pon: true },
+      overview: { home: { device: { model: 'G100S', uptime_sec: 3600 }, clients: { total: 7 } } },
+    });
+    store.bindHooks({
+      navigate: (target) => {
+        navCalls.push(target);
+        const parsed = parseHash(`#${target}`);
+        store.setState({ route: parsed });
+      },
+    });
+
+    const subnavHost = document.createElement('nav');
+    const dockHost = document.createElement('nav');
+    const moreSheetHost = document.createElement('div');
+    const ctrl = createMobileNavController({
+      store,
+      getHosts: () => ({ subnavHost, dockHost, moreSheetHost }),
+      openLogoutConfirmModal: () => { logoutOpened += 1; },
+    });
+    const rerender = () => {
+      const st = store.getState();
+      ctrl.renderMobileSubnav(st);
+      ctrl.renderBottomDock(st);
+      ctrl.renderMoreSheet(st);
+    };
+    const unsub = store.subscribe(() => rerender());
+    rerender();
+
+    try {
+      // 1. 5-tab bottom dock stays intact and clicking "更多" opens the sheet
+      const dockBtns = dom.findAll(dockHost, (n) => n.tagName === 'BUTTON' && String(n.className).includes('wb-dock-btn'));
+      assert.equal(dockBtns.length, 5, 'bottom dock must keep 5 tabs');
+      const moreBtn = dockBtns[4];
+      assert.ok(dom.collectText(moreBtn).includes('更多'), '5th dock tab must be 更多');
+      await moreBtn.click();
+      assert.equal(store.getState().mobileNavOpen, true, 'clicking 更多 must open mobileNavOpen');
+
+      // 2. Sheet renders all 10 domains with ZERO 2-stage .wb-more-subs submenu or aria-expanded
+      const assertSheetClean = (expectedActiveTitle) => {
+        assert.equal(dom.findAll(moreSheetHost, (n) => String(n.className).includes('wb-more-subs')).length, 0, 'must render zero .wb-more-subs');
+        assert.equal(dom.findAll(moreSheetHost, (n) => String(n.className).includes('wb-more-sub-btn')).length, 0, 'must render zero .wb-more-sub-btn');
+        assert.equal(dom.collectText(moreSheetHost).includes('选择子页面'), false, 'must NOT render 选择子页面 inline header');
+
+        const tiles = dom.findAll(moreSheetHost, (n) => n.tagName === 'BUTTON' && String(n.className).includes('wb-more-tile'));
+        assert.equal(tiles.length, NAV_DOMAINS.length, 'expected all 10 domain tiles');
+        for (const tile of tiles) {
+          assert.equal(tile.getAttribute('aria-expanded'), undefined, 'domain tiles must not set aria-expanded');
+          const title = dom.collectText(tile).trim();
+          const cls = String(tile.className).split(/\s+/);
+          if (title === expectedActiveTitle) {
+            assert.ok(cls.includes('active') && cls.includes('is-current'), `active tile "${title}" must have active is-current`);
+            assert.equal(tile.getAttribute('aria-current'), 'page', `active tile "${title}" must have aria-current="page"`);
+          } else {
+            assert.equal(cls.includes('active'), false, `inactive tile "${title}" must not have active`);
+            assert.equal(cls.includes('is-current'), false, `inactive tile "${title}" must not have is-current`);
+            assert.equal(tile.getAttribute('aria-current'), undefined, `inactive tile "${title}" must not set aria-current`);
+          }
+        }
+        return tiles;
+      };
+
+      assertSheetClean('运行总览');
+
+      // 3. Sheet header (搜索 / 关闭) & footer (实时拓扑 / 故障回放 / 深色 / 退出) remain intact
+      const sheetButtons = dom.findAll(moreSheetHost, (n) => n.tagName === 'BUTTON').map((b) => dom.collectText(b).trim());
+      for (const lbl of ['搜索', '关闭', '实时拓扑', '故障回放', '深色', '退出']) {
+        assert.ok(sheetButtons.some((t) => t.includes(lbl)), `missing sheet chrome button: ${lbl}`);
+      }
+
+      // 4. Clicking ANY domain tile (including multi-submenu domains) closes sheet immediately & navigates directly
+      const caps = store.getState().capabilities;
+      for (const domMeta of NAV_DOMAINS) {
+        if (!store.getState().mobileNavOpen) store.setMobileNav(true);
+        const curActiveDom = NAV_DOMAINS.find((d) => d.key === resolveSidebarDomain(store.getState().route.domain, store.getState().route.subRoute));
+        const tiles = assertSheetClean(curActiveDom.title);
+        const tile = tiles.find((t) => dom.collectText(t).trim() === domMeta.title);
+        assert.ok(tile, `missing tile for domain ${domMeta.key}`);
+
+        const beforeCount = navCalls.length;
+        await tile.click();
+
+        assert.equal(store.getState().mobileNavOpen, false, `clicking "${domMeta.key}" must close sheet immediately`);
+        assert.equal(moreSheetHost.children.length, 0, `sheet DOM must clear immediately after clicking "${domMeta.key}"`);
+        assert.equal(dom.findAll(moreSheetHost, (n) => String(n.className).includes('wb-more-subs')).length, 0);
+        assert.equal(navCalls.length, beforeCount + 1, `clicking "${domMeta.key}" must invoke navigate() once immediately`);
+        const expectedRoute = defaultRouteForDomain(domMeta, caps);
+        assert.equal(navCalls[navCalls.length - 1], expectedRoute, `domain "${domMeta.key}" must navigate to ${expectedRoute}`);
+
+        // Horizontal renderMobileSubnav() renders subpage pills for multi-submenu domains
+        const expectedSubs = filterSubmenusForCaps(domMeta.key, caps);
+        const pills = dom.findAll(subnavHost, (n) => n.tagName === 'BUTTON' && String(n.className).includes('wb-subnav-pill'));
+        if (expectedSubs.length > 1) {
+          assert.equal(subnavHost.hidden, false, `domain "${domMeta.key}" must expose horizontal subnav pills`);
+          assert.equal(pills.length, expectedSubs.length, `domain "${domMeta.key}" must render ${expectedSubs.length} subnav pills`);
+        } else {
+          assert.equal(subnavHost.hidden, true, `standalone domain "${domMeta.key}" must keep subnav hidden`);
+        }
+      }
+
+      // 5. Capability-gated fallback: has_wifi=false, has_fttr=true -> clicking "无线与组网" jumps directly to wireless/mesh
+      store.setState({ capabilities: { has_wifi: false, has_fttr: true, has_pon: false } });
+      store.setMobileNav(true);
+      const fttrTiles = dom.findAll(moreSheetHost, (n) => n.tagName === 'BUTTON' && String(n.className).includes('wb-more-tile'));
+      const wirelessTile = fttrTiles.find((t) => dom.collectText(t).trim() === '无线与组网');
+      assert.ok(wirelessTile, 'wireless tile must stay visible when has_fttr=true');
+      await wirelessTile.click();
+      assert.equal(store.getState().mobileNavOpen, false);
+      assert.equal(navCalls[navCalls.length - 1], 'wireless/mesh', 'FTTR-only board must navigate wireless tile directly to wireless/mesh');
+
+      // 6. Footer logout button stays wired
+      store.setMobileNav(true);
+      const logoutBtn = dom.findAll(moreSheetHost, (n) => n.tagName === 'BUTTON' && dom.collectText(n).trim() === '退出')[0];
+      assert.ok(logoutBtn, 'sheet footer must retain 退出 button');
+      await logoutBtn.click();
+      assert.equal(logoutOpened, 1, 'sheet footer 退出 button must invoke openLogoutConfirmModal');
+    } finally {
+      unsub();
+    }
+  } finally {
+    if (prevWin === undefined) delete globalThis.window;
+    else globalThis.window = prevWin;
+    dom.restore();
+  }
+});
+
+test('multi-WAN overview snapshots pair per-line IPv6 prefixes, reject non-WAN zones, guard 0-bps ports & records.css restores desktop table rows', () => {
+  const wanIfaces = {
+    interfaces: [
+      { name: 'wan2', zone: 'wan', proto: 'pppoe', device: 'pppoe-wan2', up: true, ipaddr: '203.0.113.20', uptime: 3600 },
+      { name: 'wan2_6', zone: 'wan', proto: 'dhcpv6', device: 'pppoe-wan2', up: true, ipv6_prefixes: ['2001:db8:200::/60'] },
+      { name: 'wan', zone: 'wan', proto: 'pppoe', device: 'pppoe-wan', up: true, ipaddr: '198.51.100.10', uptime: 7200 },
+      { name: 'wan_6', zone: 'wan', proto: 'dhcpv6', device: 'pppoe-wan', up: true, ipv6_prefixes: ['2001:db8:100::/60'] },
+      { name: 'wan16', zone: 'wan', proto: 'pppoe', device: 'pppoe-wan16', up: true, ipaddr: '198.51.100.16', uptime: 1800 },
+      { name: 'guest', zone: 'guest', proto: 'static', device: 'br-guest', up: true, ipaddr: '10.10.0.1' },
+      { name: 'iptv', zone: 'iptv', proto: 'dhcp', device: 'pon.43', up: true, ipaddr: '10.20.0.2' },
+      { name: 'lan', zone: 'lan', proto: 'static', device: 'br-lan', up: true, ipaddr: '192.168.1.1' },
+    ],
+  };
+  const snaps = pickAllWanSnapshots(wanIfaces, {});
+  assert.equal(snaps.length, 3, 'should return wan, wan2, wan16 and reject guest/iptv/lan');
+  assert.equal(snaps[0].name, 'wan', 'primary wan must sort first');
+  assert.equal(snaps[0].ipv4, '198.51.100.10');
+  assert.equal(snaps[0].ipv6Prefix, '2001:db8:100::/60', 'wan must pair strictly with wan_6');
+  assert.equal(snaps[1].name, 'wan2');
+  assert.equal(snaps[1].ipv4, '203.0.113.20');
+  assert.equal(snaps[1].ipv6Prefix, '2001:db8:200::/60', 'wan2 must pair strictly with wan2_6');
+  assert.equal(snaps[2].name, 'wan16', 'wan16 must NOT be misclassified as IPv6 companion');
+
+  const recordsCss = fs.readFileSync(path.join(WEB_ROOT, 'src/styles/components/records.css'), 'utf8');
+  assert.ok(
+    recordsCss.includes('table.data-table.has-row-cards tbody tr.fo-row-card')
+      && recordsCss.includes('display: table-row')
+      && recordsCss.includes('display: table-cell'),
+    'records.css must restore table-row/table-cell display on desktop for .fo-row-card inside data tables',
+  );
+
+  // Generic N-WAN traffic aggregation (3 lines across pon + lan2 + lan3, deduplicating same physical port)
+  const triWanIfaces = {
+    interfaces: [
+      { name: 'wan', zone: 'wan', proto: 'pppoe', device: 'pppoe-wan', config_device: 'pon.10', up: true },
+      { name: 'wan2', zone: 'wan', proto: 'pppoe', device: 'pppoe-wan2', config_device: 'lan2', up: true },
+      { name: 'wan3', zone: 'wan', proto: 'pppoe', device: 'pppoe-wan3', config_device: 'lan3.20', up: true },
+      { name: 'wan4', zone: 'wan', proto: 'pppoe', device: 'pppoe-wan4', config_device: 'pon.30', up: true },
+    ],
+  };
+  const ovMulti = {
+    home: {
+      ports: [
+        { name: 'pon', up: true, rx_bps: 700_000_000, tx_bps: 100_000_000, rx_bytes: 1000, tx_bytes: 200 },
+        { name: 'lan2', up: true, rx_bps: 900_000_000, tx_bps: 150_000_000, rx_bytes: 2000, tx_bytes: 300 },
+        { name: 'lan3', up: true, rx_bps: 500_000_000, tx_bps: 50_000_000, rx_bytes: 500, tx_bytes: 100 },
+      ],
+    },
+  };
+  const agg = aggregateMultiWanTraffic(ovMulti, triWanIfaces);
+  assert.ok(agg, 'must aggregate across all distinct active WAN physical ports');
+  assert.deepEqual(agg.ports, ['pon', 'lan2', 'lan3'], 'must deduplicate pon.10 and pon.30');
+  assert.equal(agg.rx_bps, 2_100_000_000);
+  assert.equal(agg.tx_bps, 300_000_000);
+  assert.equal(agg.rx_bytes, 3500);
+  assert.equal(agg.tx_bytes, 600);
+
+  // Zero-bps sysfs fallback platforms must NOT clobber backend WAN throughput
+  const ovZeroPorts = {
+    home: {
+      wan: { rx_bps: 300_000_000, tx_bps: 50_000_000 },
+      ports: [
+        { name: 'pon', up: true, rx_bps: 0, tx_bps: 0 },
+        { name: 'lan2', up: true, rx_bps: 0, tx_bps: 0 },
+      ],
+    },
+  };
+  assert.equal(aggregateMultiWanTraffic(ovZeroPorts, triWanIfaces), null, 'must return null when physical ports report 0 bps');
 });

@@ -167,7 +167,7 @@ export async function createSpeedtestPanel(c, _rel, preloadedData = undefined) {
       formBody.appendChild(el('div', 'grid-3', fi('测速节点', presetSel), fi('测试时长（3–15 秒）', durIn), fi(streamLabel, streamSel)));
       formBody.appendChild(fi('测速地址 (HTTP / HTTPS)', urlIn));
       formBody.appendChild(sw('允许局域网测速目标', '默认拦截内网私有地址以保障安全；仅在测试局域网主机或本地测速服务时开启', lanChk));
-      formBody.appendChild(h('div', { class: 'row sec-row-end', style: { justifyContent: 'flex-end' } }, runHttpBtn));
+      formBody.appendChild(h('div', { class: 'row-end sec-row-end' }, runHttpBtn));
     } else {
       if (!iperfAvail) {
         formBody.appendChild(el('div', 'soft-panel svc-banner-row',
@@ -217,7 +217,7 @@ export async function createSpeedtestPanel(c, _rel, preloadedData = undefined) {
 
       formBody.appendChild(el('div', 'grid-2', fi('iPerf3 服务器主机 / IP', hostIn), fi('服务端口', portIn)));
       formBody.appendChild(el('div', 'grid-3', fi('测试方向', dirSel), fi('测试时长（3–15 秒）', durIn), fi('并发流数', parSel)));
-      formBody.appendChild(h('div', { class: 'row sec-row-end', style: { justifyContent: 'flex-end' } }, runIperfBtn));
+      formBody.appendChild(h('div', { class: 'row-end sec-row-end' }, runIperfBtn));
     }
 
     const doClearHistory = async () => {

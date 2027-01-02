@@ -40,7 +40,20 @@ pub const FWK_PS_TX_LIMIT: u16 = 8;
 /// Observed RX Power-Management bit state (`link->woe_rx_pm`).
 pub const FWK_RX_PM_UNKNOWN: u8 = 0;
 pub const FWK_RX_PM_AWAKE: u8 = 1;
+/// QoS-Data `PM=1` (subject to HW RRO 3.1 BA reorder; observe-only unless `FWK_CFG_RX_PM_SLEEP_FENCE`).
 pub const FWK_RX_PM_SLEEP: u8 = 2;
+/// 802.11 Null / QoS-Null `PM=1` (never enters HW RRO 3.1 BA reorder; real-time fence with 120 ms TTL + 1.5 ms clean-TX-ACK self-heal) or silicon-verified non-MLO `hw_free r16` sleep proof.
+pub const FWK_RX_PM_NULL_SLEEP: u8 = 3;
+
+/// Returns true for any RX-PM sleep state (`FWK_RX_PM_SLEEP` or `FWK_RX_PM_NULL_SLEEP`).
+#[inline]
+pub const fn is_rx_pm_sleep(pm: u8) -> bool {
+    pm == FWK_RX_PM_SLEEP || pm == FWK_RX_PM_NULL_SLEEP
+}
+
+/// Default MLO PS micro-sleep bounce grace window (`5_000 us` = 5 ms) so
+/// brief MLO sleeps stay in `Direct` NPU TX with zero `r16` hits.
+pub const FWK_MLO_PS_GRACE_US: u32 = 5_000;
 
 /// Number of exponential backoff steps for the recoverable `r16` breaker.
 pub const FWK_R16_BACKOFF_LEVELS: usize = 4;
@@ -66,6 +79,10 @@ pub const FWK_CFG_TCF_ENABLED: u32 = 1 << 0;
 pub const FWK_CFG_MLO_PS_PAIR: u32 = 1 << 1;
 pub const FWK_CFG_MLO_PARTNER_PS_GATE: u32 = 1 << 2;
 pub const FWK_CFG_MLO_TCF_DOZE: u32 = 1 << 3;
+/// MLO + Non-MLO PS bypass: keeps all verified WOE peers in Direct NPU TX
+/// (`ERAM r36[29] = 0`, zero `tx_inflight_limit`, zero `rx_ttl`, zero `PS_HOLD`)
+/// across PS edges, while STILL fencing MLO `Blocked` topology to `SetIdmFence`.
+/// Default OFF in v7.0.1 (opt-in via `zte_mlo_ps_bypass=1`).
 pub const FWK_CFG_MLO_PS_BYPASS: u32 = 1 << 4;
 pub const FWK_CFG_ALLOW_2G_SETUP: u32 = 1 << 5;
 pub const FWK_CFG_MLD_DIRECT: u32 = 1 << 6;
@@ -83,13 +100,13 @@ pub const FWK_CFG_LEGACY_UNORDERED_RX_PM: u32 = 1 << 12;
 /// Deprecated: proactive `PS_HOLD` on normal sleep is disabled to prevent 802.11
 /// Beacon TIM starvation (`PS_HOLD` is armed reactively on HW+host `r16` loss only).
 pub const FWK_CFG_PROACTIVE_PS_HOLD: u32 = 1 << 13;
-/// Opt-in A/B diagnostic flag: allow unconfirmed RX `PM=1` (`rx_pm == 2`) to
+/// Opt-in A/B diagnostic flag: allow unconfirmed QoS-Data RX `PM=1` (`rx_pm == 2`) to
 /// trigger WOE sleep fence / `tx_inflight_limit` / 120 ms TTL under WOE RRO 3.1.
-/// Default OFF (OEM-aligned: authoritative MCU `PS_SYNC` drives sleep/wake).
+/// Default OFF (Null/QoS-Null `PM=1` `rx_pm == 3` bypasses RRO reorder and always fences).
 pub const FWK_CFG_RX_PM_SLEEP_FENCE: u32 = 1 << 14;
-/// Opt-in A/B diagnostic flag: allow `v7 stat=3 reason=16` loss to arm adaptive
-/// `40/80/160 ms` `PS_HOLD`, 1-frame TIM probe, and `IdmFence` escalation.
-/// Default OFF (OEM-aligned: `r16` records telemetry only).
+/// Reactive `v7 stat=3 reason=16` guard: arm adaptive `40/80/160 ms` `PS_HOLD`,
+/// 1-frame TIM probe, and silicon-verified non-MLO early `IdmFence` on `r16` loss.
+/// Default OFF (matches ZTE OEM; runtime opt-in via `zte_woe_r16_ps_hold=1`).
 pub const FWK_CFG_R16_PS_HOLD: u32 = 1 << 15;
 
 // ---------------------------------------------------------------------------
@@ -339,14 +356,14 @@ pub struct FwkConfig {
     pub degrade_retry_permille: u32,
     /// Confirmation hysteresis window for 5 GHz link degradation fallback (us).
     pub degrade_window_us: u32,
-    /// Host TX inflight packet limit during active PS (`MT_PS_TX_LIMIT = 8`).
+    /// Host TX inflight packet limit during active PS (`2` in Ferro low-latency mode, `MT_PS_TX_LIMIT = 8` in legacy).
     pub ps_tx_inflight_limit: u16,
     /// Maximum concurrent peers allowed in TCF micro-doze (default `8`).
     pub max_concurrent_doze: u16,
 }
 
 impl FwkConfig {
-    /// Production FerroOS Wi-Fi 7 MLO / PS / WOE configuration (strict G100S OEM alignment).
+    /// Production FerroOS Wi-Fi 7 MLO / PS / WOE configuration (OEM-balanced PS defaults).
     pub const fn default_ferro() -> Self {
         Self {
             flags: FWK_CFG_TCF_ENABLED
@@ -354,8 +371,8 @@ impl FwkConfig {
                 | FWK_CFG_ALLOW_2G_SETUP
                 | FWK_CFG_MLD_DIRECT
                 | FWK_CFG_MLO_ENABLED,
-            primary_5g_hold_us: 32_000,
-            ps_grace_us: 1_000,
+            primary_5g_hold_us: 0,
+            ps_grace_us: FWK_MLO_PS_GRACE_US,
             tcf_doze_max_us: 36_000,
             tcf_doze_pending_max: 1536,
             tcf_doze_r16_max: 8,
@@ -367,14 +384,14 @@ impl FwkConfig {
             single_5g_pace_cap: 4096,
             wake_hold_tcf_us: 0,
             wake_hold_idm_us: 0,
-            drain_max_us: 6_000,
+            drain_max_us: super::ps_engine::FWK_PS_WAKE_DRAIN_CAP_US,
             drain_low_backlog: 16,
             rx_pm_ttl_us: 120_000,
             ps_hold_backoff_us: [40_000, 80_000, 160_000],
             degrade_rssi_dbm: -82,
             degrade_retry_permille: 450,
             degrade_window_us: 32_000,
-            ps_tx_inflight_limit: FWK_PS_TX_LIMIT,
+            ps_tx_inflight_limit: 2,
             max_concurrent_doze: 8,
         }
     }

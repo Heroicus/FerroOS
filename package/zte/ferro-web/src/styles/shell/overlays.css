@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
-/* FerroOS 6.5.0 — Shell: E3 Drawers, Modals, Confirm Dialogs, ⌘K Palette & Toasts */
+/* FerroOS 7.0.3 — Shell: E3 Drawers, Modals, Confirm Dialogs, ⌘K Palette & Top-Center Toasts */
 
 /* Scrim Backdrops */
 .overlay-backdrop,
@@ -59,6 +59,21 @@
   letter-spacing: -0.015em;
   color: var(--ink-1);
 }
+.modal-close-btn {
+  width: 32px;
+  height: 32px;
+  border-radius: var(--r-sm);
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--ink-3);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  transition: background-color 0.14s ease, color 0.14s ease, border-color 0.14s ease;
+}
+.modal-close-btn:hover { background: var(--btn-subtle-bg); color: var(--ink-1); border-color: var(--el-1-border); }
+.modal-close-btn:focus-visible { outline: none; box-shadow: var(--ring); }
 .drawer-body,
 .modal-body {
   flex: 1 1 auto;
@@ -233,32 +248,47 @@
 .cmdk-hints { display: inline-flex; align-items: center; gap: 5px; flex-wrap: wrap; }
 .cmdk-empty { margin: 8px; }
 
-/* Floating Toasts */
+/* Floating Toasts (Top-Centered on Desktop so Drawer/Modal Top-Right Close Buttons Stay Unobstructed) */
 .toast-stack {
   position: fixed;
-  top: 16px;
-  right: 16px;
+  top: 14px;
+  left: 50%;
+  right: auto;
+  transform: translateX(-50%);
   z-index: 120;
   display: flex;
   flex-direction: column;
+  align-items: center;
   gap: 8px;
   pointer-events: none;
+  max-width: calc(100vw - 32px);
 }
 .toast {
   pointer-events: auto;
   cursor: pointer;
-  min-width: 220px;
-  max-width: min(380px, 88vw);
+  min-width: 200px;
+  max-width: min(420px, 88vw);
   overflow-wrap: anywhere;
-  padding: 10px 15px;
-  border-radius: var(--r-md);
+  padding: 9px 15px;
+  border-radius: var(--r-pill);
   background: var(--el-3-surface);
   border: 1px solid var(--el-1-border-strong);
   box-shadow: var(--shadow-popover);
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
   font-size: var(--t-caption);
   font-weight: var(--fw-semi);
   color: var(--ink-1);
   animation: forgeModalIn 0.2s var(--spring);
+}
+.toast::before {
+  content: "";
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  flex: none;
+  background: var(--accent);
 }
 @keyframes toastFadeOut {
   from { opacity: 1; transform: translateY(0) scale(1); }
@@ -268,7 +298,11 @@
   pointer-events: none;
   animation: toastFadeOut 0.24s ease forwards;
 }
-.toast-ok { border-left: 3.5px solid var(--ok); }
-.toast-warn { border-left: 3.5px solid var(--warn); }
-.toast-danger { border-left: 3.5px solid var(--danger); }
-.toast-info { border-left: 3.5px solid var(--accent); }
+.toast-ok { border-color: var(--ok-line); }
+.toast-ok::before { background: var(--ok); box-shadow: 0 0 0 2.5px var(--ok-soft); }
+.toast-warn { border-color: var(--warn-line); }
+.toast-warn::before { background: var(--warn); box-shadow: 0 0 0 2.5px var(--warn-soft); }
+.toast-danger { border-color: var(--danger-line); }
+.toast-danger::before { background: var(--danger); box-shadow: 0 0 0 2.5px var(--danger-soft); }
+.toast-info { border-color: var(--accent-line); }
+.toast-info::before { background: var(--accent); box-shadow: 0 0 0 2.5px var(--accent-soft); }

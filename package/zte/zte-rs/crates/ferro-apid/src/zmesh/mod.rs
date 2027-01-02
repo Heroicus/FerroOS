@@ -28,8 +28,11 @@ pub use self::topology::{
 };
 
 // Crate-internal exports (actually referenced outside `zmesh`)
+pub(crate) use self::creds::{append_primary_creds_to_json, PrimaryWifiCreds};
 pub(crate) use self::rpc::extract_json_object_raw;
-pub(crate) use self::service::{ensure_zmesh_linked_for_fttr, is_zmeshd_active_engine};
+pub(crate) use self::service::{
+    ensure_zmesh_linked_for_fttr, is_zmeshd_active_engine, prepare_creds_for_wireless_sync,
+};
 pub(crate) use self::topology::{
     fetch_mesh_remote_clients, normalize_mesh_band, resolve_unified_roam_rssi, MeshRemoteClient,
 };

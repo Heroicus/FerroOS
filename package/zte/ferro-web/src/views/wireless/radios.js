@@ -2,9 +2,8 @@
 // FerroOS 6.5.0 Wi-Fi 7 Radios Studio — Thin 3-Tab Orchestrator (?tab=radios|ssids|spectrum)
 
 import {
-  h, patchChildren, isUserBusyIn, renderSwitchRow, renderAlert, renderBadge, renderSegmentedTabs,
+  h, patchChildren, isUserBusyIn, renderSwitchRow, renderAlert, renderBadge, renderMetricStrip, renderSegmentedTabs,
 } from '../../lib/ui-kit.js';
-import { instrument } from '../../lib/workbench.js';
 import { resolveWirelessRouteTab } from './wifi-smart.js';
 import {
   COUNTRY_OPTIONS, bandOf, buildSel, checkWirelessSave, evaluateMloPoll, isDefaultRadio,
@@ -29,6 +28,7 @@ const MLO_RECOVERY_POLL_MS = 3000;
 const MLO_RECOVERY_MAX_RETRIES = 35;
 const TRANSIENT_RETRY_MS = 2500;
 const TRANSIENT_MAX_RETRIES = 6;
+const TRANSIENT_WARN_MAX_RETRIES = 24;
 
 function syncTabUrl(tabId) {
   if (typeof window === 'undefined' || typeof window.history?.replaceState !== 'function') return;
@@ -44,15 +44,17 @@ export async function renderRadiosTab(ctx, opts = {}) {
   const vs = ctx?.viewState ? (ctx.viewState.radios ||= {}) : {};
 
   let refreshTimer = null, refreshTimerKind = '', pendingRetryCount = 0, recoveryRetryCount = 0;
-  let pollStoppedOnTimeout = false, transientErr = '', timedOutBanner = '', transientErrTimer = null;
+  let pollStoppedOnTimeout = false, transientErr = '', timedOutBanner = '', transientErrTimer = null, showingTransientWarn = false;
   let submitting = 0, loading = false, spectrumLoading = false, disposed = false;
   let repaintSpectrum, triggerSpectrumScan, hasRendered = false, silentRetryCount = 0;
   let unsubSse = null, unsubStore = null, pendingSsePayload = null, reloadAfterLoad = false;
   let activeTab = resolveWirelessRouteTab(ctx, ['radios', 'ssids', 'spectrum'], 'radios', opts.initialTab || (opts.openSpectrum ? 'spectrum' : ''));
   let mobileBand = '5g';
 
-  const dirty = new Set(), edits = { '2g': 0, '5g': 0, mlo: 0 }, chHooks = {}, channels = {}, countryHooks = {};
+  const dirty = new Set(), countrySyncDirty = new Set(), edits = { '2g': 0, '5g': 0, mlo: 0 }, chHooks = {}, channels = {}, countryHooks = {};
   const changed = (band) => { dirty.add(band); ++edits[band]; };
+  const markCountrySync = (band) => { countrySyncDirty.add(band); };
+  const clearCountrySync = () => { countrySyncDirty.clear(); };
 
   const bannerHost = h('div', { 'data-key': 'rf-banner' });
   const tabBarHost = h('div', { class: 'rf-tabs-row', 'data-key': 'rf-tabs-row' });
@@ -146,10 +148,12 @@ export async function renderRadiosTab(ctx, opts = {}) {
   };
 
   const onTxConfirmed = () => {
+    countrySyncDirty.clear();
     if (disposed || !wrap.isConnected || submitting > 0 || dirty.size > 0) return;
     pollStoppedOnTimeout = false;
     timedOutBanner = '';
     transientErr = '';
+    showingTransientWarn = false;
     pendingRetryCount = 0;
     recoveryRetryCount = 0;
     silentRetryCount = 0;
@@ -161,8 +165,21 @@ export async function renderRadiosTab(ctx, opts = {}) {
     loadAndRender({ silent: true });
   };
 
+  const onWindowOnline = () => {
+    if (disposed || !wrap.isConnected || submitting > 0) return;
+    silentRetryCount = 0;
+    if (loading) {
+      reloadAfterLoad = true;
+      return;
+    }
+    loadAndRender({ silent: true });
+  };
+
   const hasWinEvents = typeof window !== 'undefined' && typeof window.addEventListener === 'function';
-  if (hasWinEvents) window.addEventListener('ferro:tx-confirmed', onTxConfirmed);
+  if (hasWinEvents) {
+    window.addEventListener('ferro:tx-confirmed', onTxConfirmed);
+    window.addEventListener('online', onWindowOnline);
+  }
   wrap.addEventListener?.('focusout', deferFlushPendingSse);
   if (typeof ctx?.store?.subscribe === 'function') {
     unsubStore = ctx.store.subscribe((_st, changedKeys) => {
@@ -183,6 +200,7 @@ export async function renderRadiosTab(ctx, opts = {}) {
     wrap.removeEventListener?.('focusout', deferFlushPendingSse);
     if (hasWinEvents && typeof window.removeEventListener === 'function') {
       window.removeEventListener('ferro:tx-confirmed', onTxConfirmed);
+      window.removeEventListener('online', onWindowOnline);
     }
     if (typeof unsubSse === 'function') { try { unsubSse(); } catch (_) {} unsubSse = null; }
     if (typeof unsubStore === 'function') { try { unsubStore(); } catch (_) {} unsubStore = null; }
@@ -227,24 +245,31 @@ export async function renderRadiosTab(ctx, opts = {}) {
         ctx.api.get('/api/wireless/ssids'),
         ctx.api.get('/api/wireless/roaming'),
       ]);
-      if (disposed || submitting > 0 || dirty.has('mlo')) return;
+      if (disposed || submitting > 0) return;
       if (radioRes.status === 'rejected') {
         const err = radioRes.reason;
         if ((silent || dirty.size) && hasRendered) {
+          showingTransientWarn = true;
           setBanner(renderAlert('warn', '无线配置正在重启同步中', h('div', { class: 'spread', style: { gap: '10px', flexWrap: 'wrap' } },
             h('span', null, `暂时无法读取无线状态（${String(err?.message || err)}），页面已保留当前配置。`),
             h('button', { type: 'button', class: 'btn btn-sm', onClick: () => { silentRetryCount = 0; loadAndRender({ silent: true }); } }, '立即重试'))));
-          if (silentRetryCount < TRANSIENT_MAX_RETRIES) {
+          const maxRetries = showingTransientWarn ? TRANSIENT_WARN_MAX_RETRIES : TRANSIENT_MAX_RETRIES;
+          if (silentRetryCount < maxRetries) {
             silentRetryCount += 1;
             scheduleSimpleRefresh(TRANSIENT_RETRY_MS, true, 'retry');
           }
           return;
         }
+        showingTransientWarn = false;
         patchChildren(host, [renderAlert('danger', '无法读取无线射频状态', h('div', { class: 'spread' }, h('span', null, String(err?.message || err)), h('button', { type: 'button', class: 'btn btn-sm', onClick: () => loadAndRender() }, '重试')))]);
         return;
       }
 
       silentRetryCount = 0;
+      if (showingTransientWarn) {
+        showingTransientWarn = false;
+        setBanner(null);
+      }
       const data = radioRes.value || {};
       const ssidFailed = ssidRes.status === 'rejected';
       const ssidsData = ssidRes.status === 'fulfilled' ? ssidRes.value || { ssids: [] } : { ssids: [] };
@@ -265,10 +290,12 @@ export async function renderRadiosTab(ctx, opts = {}) {
         delete countryHooks['2g'];
         dirty.delete('5g');
         dirty.delete('2g');
-        if (dirty.size) return;
-      } else {
+        countrySyncDirty.delete('5g');
+        countrySyncDirty.delete('2g');
+      } else if (!dirty.has('mlo')) {
         delete countryHooks.mlo;
         dirty.delete('mlo');
+        countrySyncDirty.delete('mlo');
       }
 
       if (!mloState.pending || mloState.active === true) {
@@ -290,6 +317,95 @@ export async function renderRadiosTab(ctx, opts = {}) {
         mloState.thirdParty ? renderAlert('warn', '检测到非本系统管理的 MLD', '当前存在第三方或手工创建的 MLD 接口；为防误覆盖，系统不会自动修改或删除它。') : null,
         !mloState.lastError && mloState.pending ? renderAlert('info', '正在切换中…', mloState.reason || '无线链路切换中，完成后自动更新。') : null,
       ].filter(Boolean);
+
+      const scheduleRecoveryPolling = () => {
+        const isActiveMloOp = (mloState.opPhase === 'running' || mloState.opPhase === 'pending')
+          && (mloState.opTarget === 'enable' || mloState.opTarget === 'disable') && Boolean(mloState.operationId);
+        const isMloRecovering = !mloState.active && (mloState.dfs_cac || (mloState.managed && mloState.configured));
+        if (mloState.pending && isActiveMloOp && !pollStoppedOnTimeout) {
+          pendingRetryCount = 0;
+          recoveryRetryCount = 0;
+          startMloPoll(mloState.opTarget, mloState.operationId, mlo.op_deadline_sec);
+        } else if (mloState.pending && !isActiveMloOp && !pollStoppedOnTimeout) {
+          recoveryRetryCount = 0;
+          const maxPending = mloState.dfs_cac ? MLO_RECOVERY_MAX_RETRIES : MLO_PENDING_MAX_RETRIES;
+          if (pendingRetryCount < maxPending) {
+            pendingRetryCount += 1;
+            scheduleSimpleRefresh(mloState.dfs_cac ? MLO_RECOVERY_POLL_MS : MLO_PENDING_POLL_MS, true, 'recovery');
+          }
+        } else if (isMloRecovering && !pollStoppedOnTimeout) {
+          pendingRetryCount = 0;
+          if (recoveryRetryCount < MLO_RECOVERY_MAX_RETRIES) {
+            recoveryRetryCount += 1;
+            scheduleSimpleRefresh(MLO_RECOVERY_POLL_MS, true, 'recovery');
+          }
+        } else {
+          pendingRetryCount = 0;
+          recoveryRetryCount = 0;
+        }
+      };
+
+      const channelTxt = (r) => (Number(r?.active_channel) > 0 ? `CH ${r.active_channel}` : '—');
+      const bandSubTxt = (r) => (!r ? '未检出射频' : r.disabled ? '已停用' : `${r.active_width_mhz ? `${r.active_width_mhz} MHz` : r.htmode || '--'} · ${r.ap_enabled ? '广播中' : '待就绪'}`);
+      const buildSummaryStrip = (extraCountKnown, extraLen) => {
+        const strip = renderMetricStrip([
+          {
+            key: 'stat-5g',
+            label: '5 GHz 主射频',
+            value: channelTxt(radio5g),
+            sub: bandSubTxt(radio5g),
+            tone: radio5g?.ap_enabled ? 'info' : 'neutral',
+          },
+          {
+            key: 'stat-2g',
+            label: '2.4 GHz 主射频',
+            value: channelTxt(radio2g),
+            sub: bandSubTxt(radio2g),
+            tone: radio2g?.ap_enabled ? 'ok' : 'neutral',
+          },
+          {
+            key: 'stat-mlo',
+            label: 'Wi-Fi 7 双频模式',
+            value: mloState.managed ? 'MLO 双频合一' : '独立双频',
+            sub: mloState.managed ? mloState.badgeText : (mloState.canEnable ? '支持开启 MLO' : '常规双频运行'),
+            tone: mloState.tone === 'ok' ? 'ok' : mloState.tone === 'danger' ? 'danger' : 'neutral',
+          },
+          {
+            key: 'stat-ssids',
+            label: '访客 / 独立 SSID',
+            value: extraCountKnown ? `${extraLen} 个` : '—',
+            sub: '点击管理独立热点',
+            tone: 'neutral',
+            onClick: () => {
+              activeTab = 'ssids';
+              syncTabUrl(activeTab);
+              syncPanelVis(vs._extraCount);
+            },
+          },
+        ], { cols: 4 });
+        strip.setAttribute('data-key', 'readings');
+        return strip;
+      };
+      const ssidsKnown = !ssidFailed && Array.isArray(ssidRes.value?.ssids);
+
+      const curMloCard = dirty.has('mlo')
+        ? [...(panelRadios.children || [])].find((n) => n?.getAttribute?.('data-key') === 'mlo-unified-card' || typeof n?._syncMloLive === 'function')
+        : null;
+      if (dirty.has('mlo') && (mloState.managed || curMloCard)) {
+        const draftAlerts = [
+          ...renderMloAlerts(),
+          !mloState.managed ? renderAlert('warn', '检测到 MLO 状态变动', '后台暂报 MLO 未启用，页面已保留您的未保存配置草稿；请保存或刷新放弃草稿。') : null,
+        ].filter(Boolean);
+        curMloCard?._syncMloLive?.(mloState, draftAlerts);
+        const readingsEl = [...(panelRadios.children || [])].find((n) => n?.getAttribute?.('data-key') === 'readings');
+        if (readingsEl && readingsEl.parentNode?.replaceChild) {
+          const primaryMloCur = pickPrimaryMlo(ssids, mloIfaces, mlo);
+          const extraCur = ssids.filter((s) => !(primaryMloCur && (s === primaryMloCur || (s.mld && primaryMloCur.mld && s.mld === primaryMloCur.mld))) && !(s.disabled && isDefaultRadio(s) && primaryMloCur && !primaryMloCur.disabled));
+          readingsEl.parentNode.replaceChild(buildSummaryStrip(ssidsKnown, extraCur.length), readingsEl);
+        }
+        scheduleRecoveryPolling();
+        return;
+      }
 
       const buildMruRow = () => {
         const mr = {};
@@ -333,7 +449,7 @@ export async function renderRadiosTab(ctx, opts = {}) {
       });
 
       const sharedHooks = {
-        dirty, edits, changed, channels, chHooks, countryHooks, onCountryChange: syncCountryFrom,
+        dirty, countrySyncDirty, edits, changed, markCountrySync, clearCountrySync, channels, chHooks, countryHooks, onCountryChange: syncCountryFrom,
         getRepaintSpectrum: () => repaintSpectrum,
         onSubmitStart: () => { submitting += 1; pendingSsePayload = null; },
         onSubmitEnd: () => { submitting = Math.max(0, submitting - 1); if (submitting === 0 && pendingSsePayload) deferFlushPendingSse(); },
@@ -341,8 +457,6 @@ export async function renderRadiosTab(ctx, opts = {}) {
         clearTransientErr: () => { transientErr = ''; }, scheduleSimpleRefresh,
       };
 
-      const channelTxt = (r) => (Number(r?.active_channel) > 0 ? `CH ${r.active_channel}` : '—');
-      const ssidsKnown = !ssidFailed && Array.isArray(ssidRes.value?.ssids);
       let extraSsids = [];
       const radiosNodes = [];
       if (ssidFailed) {
@@ -354,9 +468,7 @@ export async function renderRadiosTab(ctx, opts = {}) {
       if (mloState.managed) {
         const primaryMlo = pickPrimaryMlo(ssids, mloIfaces, mlo);
         extraSsids = ssids.filter((s) => !(primaryMlo && (s === primaryMlo || (s.mld && primaryMlo.mld && s.mld === primaryMlo.mld))) && !(s.disabled && isDefaultRadio(s) && primaryMlo && !primaryMlo.disabled));
-        const inst = instrument('radios', '无线状态', [{ label: '主网络 · 5 GHz', value: channelTxt(radio5g) }, { label: '主网络 · 2.4 GHz', value: channelTxt(radio2g) }, { label: '独立网络', value: ssidsKnown ? `${extraSsids.length} 个` : '—' }]);
-        inst.setAttribute('data-key', 'readings');
-        radiosNodes.push(inst, buildMloUnifiedCard(ctx, {
+        radiosNodes.push(buildSummaryStrip(ssidsKnown, extraSsids.length), buildMloUnifiedCard(ctx, {
           ...sharedHooks, primaryMlo, mlo, mloState, radio2g, radio5g, radioMap, roamEnabled, isReplay, ssidFailed,
           renderMloAlerts, buildMruRow, loadAndRender,
           onOpenDisableMlo: (disableSwitch) => {
@@ -378,8 +490,7 @@ export async function renderRadiosTab(ctx, opts = {}) {
           const b = bandOf(s, radioMap);
           return !(s.disabled && isDefaultRadio(s) && ((b === '2g' && primary2g && !primary2g.disabled) || (b === '5g' && primary5g && !primary5g.disabled)));
         });
-        const inst = instrument('radios', '无线状态', [{ label: '主网络 · 5 GHz', value: channelTxt(radio5g) }, { label: '主网络 · 2.4 GHz', value: channelTxt(radio2g) }, { label: '独立网络', value: ssidsKnown ? `${extraSsids.length} 个` : '—' }]);
-        inst.setAttribute('data-key', 'readings');
+        const inst = buildSummaryStrip(ssidsKnown, extraSsids.length);
         radiosNodes.push(inst);
 
         const canOpenEnableModal = mloState.canEnable || mloState.requiredConfirmations.length > 0;
@@ -440,7 +551,11 @@ export async function renderRadiosTab(ctx, opts = {}) {
       vs._extraCount = ssidsKnown ? extraSsids.length : null;
       syncPanelVis(vs._extraCount);
       patchChildren(panelRadios, radiosNodes);
-      patchChildren(panelSsids, [buildExtraSsidsCard(ctx, { ssids, extraSsids, ssidsKnown, mloState, radioMap, isReplay, ssidFailed, onReload: () => loadAndRender({ silent: true }) })]);
+      patchChildren(panelSsids, [buildExtraSsidsCard(ctx, {
+        ssids, extraSsids, ssidsKnown, mloState, radioMap, isReplay, ssidFailed,
+        onReload: () => loadAndRender({ silent: true }),
+        onJumpRadios: () => { activeTab = 'radios'; syncTabUrl(activeTab); syncPanelVis(vs._extraCount); },
+      })]);
 
       const spectrum = buildFlatSpectrumCard(ctx, {
         radio5g, radio2g, isReplay, channels, vs, openByDefault: opts.openSpectrum || activeTab === 'spectrum',
@@ -455,30 +570,7 @@ export async function renderRadiosTab(ctx, opts = {}) {
       patchChildren(host, [panelRadios, panelSsids, panelSpectrum]);
       hasRendered = true;
 
-      const isActiveMloOp = (mloState.opPhase === 'running' || mloState.opPhase === 'pending')
-        && (mloState.opTarget === 'enable' || mloState.opTarget === 'disable') && Boolean(mloState.operationId);
-      const isMloRecovering = !mloState.active && (mloState.dfs_cac || (mloState.managed && mloState.configured));
-      if (mloState.pending && isActiveMloOp && !pollStoppedOnTimeout) {
-        pendingRetryCount = 0;
-        recoveryRetryCount = 0;
-        startMloPoll(mloState.opTarget, mloState.operationId, mlo.op_deadline_sec);
-      } else if (mloState.pending && !isActiveMloOp && !pollStoppedOnTimeout) {
-        recoveryRetryCount = 0;
-        const maxPending = mloState.dfs_cac ? MLO_RECOVERY_MAX_RETRIES : MLO_PENDING_MAX_RETRIES;
-        if (pendingRetryCount < maxPending) {
-          pendingRetryCount += 1;
-          scheduleSimpleRefresh(mloState.dfs_cac ? MLO_RECOVERY_POLL_MS : MLO_PENDING_POLL_MS, true, 'recovery');
-        }
-      } else if (isMloRecovering && !pollStoppedOnTimeout) {
-        pendingRetryCount = 0;
-        if (recoveryRetryCount < MLO_RECOVERY_MAX_RETRIES) {
-          recoveryRetryCount += 1;
-          scheduleSimpleRefresh(MLO_RECOVERY_POLL_MS, true, 'recovery');
-        }
-      } else {
-        pendingRetryCount = 0;
-        recoveryRetryCount = 0;
-      }
+      scheduleRecoveryPolling();
     } finally {
       loading = false;
       if (!disposed) {

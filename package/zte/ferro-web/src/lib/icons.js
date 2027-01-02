@@ -3,16 +3,14 @@
 
 import { h, svgEl } from './dom.js';
 import { renderBespokeSvg } from './bespoke-svgs.js';
-import { renderOverviewAppIcon } from './brand-icons.js';
-import { BRAND_ICON_SPECS, MONOGRAM_SPEC_MAP, matchAppIdentity } from './app-icons-map.js';
+import { renderOverviewAppIcon, renderStoreCategoryIcon } from './brand-icons.js';
 
-export { renderBespokeSvg };
+export { renderBespokeSvg, renderStoreCategoryIcon };
 
 const on = (v) => /^(1|true|up|on)$/i.test(String(v ?? ''));
 const fiberRe = /pon|fiber|光|sc\/apc/i;
 const fttrRe = /fttr|olt/i;
 const sfpRe = /sfp/i;
-const GLASS_SHEEN_D = 'M0 6C0 2.7 2.7 0 6 0h12c3.3 0 6 2.7 6 6v4.5C16 12.2 8 12.2 0 10.5V6Z';
 
 function lineSvg(d, size = 20, cls = '', strokeWidth = 1.75, fillOpacity = 0) {
   return svgEl('svg', {
@@ -69,39 +67,6 @@ export function renderTopoNodeSvg(kind, size = 20) {
   const d = Object.hasOwn(TOPO_PATHS, kind) ? TOPO_PATHS[kind] : TOPO_PATHS.wired;
   return lineSvg(d, size, `topo-glyph is-${kind || 'wired'}`, 1.7, 0.12);
 }
-
-export function renderTopoBadgeSvg(kind, { size = 34, state = 'ok' } = {}) {
-  const isDanger = state === 'danger';
-  const isWarn = state === 'warn';
-  const isMuted = state === 'muted';
-  const isFiber = kind === 'fiber';
-  const isWired = kind === 'wired';
-
-  const bg = isDanger ? 'var(--danger-soft)' : isWarn ? 'var(--warn-soft)' : isMuted ? 'var(--surface-2)' : isFiber ? 'var(--ok-soft)' : 'var(--accent-soft)';
-  const fg = isDanger ? 'var(--danger)' : isWarn ? 'var(--warn)' : isMuted ? 'var(--ink-3)' : isFiber ? 'var(--ok)' : 'var(--accent)';
-  const bd = isDanger ? 'var(--danger-line)' : isWarn ? 'var(--warn-line)' : isMuted ? 'var(--border)' : isFiber ? 'var(--ok-line)' : 'var(--accent-line)';
-
-  const iconSize = Math.max(16, Math.min(20, Math.round(size * 0.56)));
-  const icon = isFiber
-    ? renderBespokeSvg('topo-fiber-o5', { width: iconSize, style: { '--fo-link': fg } })
-    : isWired
-      ? lineSvg(TOPO_PATHS.wired, iconSize, '', 1.65, 0)
-      : renderBespokeSvg('topo-wan-globe', { width: iconSize, style: { '--fo-accent': fg } });
-
-  return h('span', {
-    class: `topo-icon-badge is-${kind || 'globe'} is-${state || 'ok'}`,
-    'aria-hidden': 'true',
-    style: {
-      width: `${size}px`,
-      height: `${size}px`,
-      background: bg,
-      color: isDanger || isWarn ? fg : 'var(--ink-2)',
-      borderColor: bd,
-    },
-  }, icon);
-}
-
-export const renderGatewayHeroSvg = () => renderTopoNodeSvg('router', 28);
 
 // 3. Anodized Aluminum / Space-Titanium Physical Port Sockets (viewBox="0 0 64 40")
 export function renderPortVisualSvg(rawName, up, speedMbps, extra = {}) {
@@ -249,6 +214,7 @@ export const UI_ICONS = {
   edit: 'M15.5 5.5l3 3L8 19H5v-3L15.5 5.5Z',
   plus: 'M12 5v14M5 12h14',
   copy: 'M9 9h10v11H9ZM5 15H4V4h11v1',
+  qr: 'M4 4h6v6H4ZM14 4h6v6h-6ZM4 14h6v6H4ZM7 7h.01M17 7h.01M7 17h.01M14 14h2v2h-2ZM18 14h2v2h-2ZM16 16h2v2h-2ZM14 18h2v2h-2ZM18 18h2v2h-2Z',
   key: 'M14.5 9.5a4 4 0 1 0-3.2 3.9L6 18.7V20h2.5v-2h2v-2l1.8-1.8',
   terminal: 'M5 8l4.5 4L5 16m6.5 0H19',
   clock: disc + 'M12 7v5l4 2',
@@ -284,36 +250,6 @@ export function renderUiIconSvg(name, size = 14, cls = '') {
 }
 
 export const renderNavIconSvg = (name, cls = 'nav-ic') => renderUiIconSvg(name, 17, cls);
-
-// 6. Multi-Layer Vector Brand & App-Store Squircle Icons
-function renderVectorSpecBadge(spec, size = 28) {
-  const sheenOpacity = spec.sheen ?? 0.18;
-  const children = [svgEl('rect', { width: 24, height: 24, rx: 6, fill: spec.bg })];
-  if (sheenOpacity > 0) children.push(svgEl('path', { d: GLASS_SHEEN_D, fill: '#FFFFFF', 'fill-opacity': sheenOpacity }));
-  for (const [tag, attrs] of spec.shapes) children.push(svgEl(tag, attrs));
-  return svgEl('svg', { width: size, height: size, viewBox: '0 0 24 24', fill: 'none', class: 'ferro-app-ic app-mini-svg', 'aria-hidden': 'true' }, ...children);
-}
-
-function renderSolidCategoryBadge(accent, pathD, size = 28) {
-  return svgEl('svg', { width: size, height: size, viewBox: '0 0 24 24', fill: 'none', class: 'ferro-app-ic app-mini-svg', 'aria-hidden': 'true' },
-    svgEl('rect', { width: 24, height: 24, rx: 6, fill: accent }),
-    svgEl('path', { d: GLASS_SHEEN_D, fill: '#FFFFFF', 'fill-opacity': 0.18 }),
-    svgEl('g', { transform: 'translate(3.6 3.6) scale(0.7)', fill: 'none', stroke: '#FFFFFF', 'stroke-width': 2.05, 'stroke-linecap': 'round', 'stroke-linejoin': 'round' },
-      svgEl('path', { d: pathD })));
-}
-
-export function renderMonogramBadgeSvg(abbr, accent = '#0071E3', size = 40) {
-  const raw = String(abbr || '').trim();
-  const mappedKey = MONOGRAM_SPEC_MAP[raw] || MONOGRAM_SPEC_MAP[raw.toUpperCase()];
-  if (mappedKey && Object.hasOwn(BRAND_ICON_SPECS, mappedKey)) {
-    return renderVectorSpecBadge(BRAND_ICON_SPECS[mappedKey], size);
-  }
-  const byName = matchAppIdentity(raw);
-  if (byName && byName.glyph && Object.hasOwn(BRAND_ICON_SPECS, byName.glyph)) {
-    return renderVectorSpecBadge(BRAND_ICON_SPECS[byName.glyph], size);
-  }
-  return renderSolidCategoryBadge(accent || '#0071E3', UI_ICONS.layers, size);
-}
 
 export function renderAppIconSvg(appName, catId, size = 28) {
   return renderOverviewAppIcon(appName, catId, size);

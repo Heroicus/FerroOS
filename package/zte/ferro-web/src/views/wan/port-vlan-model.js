@@ -14,7 +14,7 @@ export const PORT_VLAN_MODES = [
   ['hybrid', 'Hybrid'],
 ];
 
-export const MODE_SET = new Set(['transparent', 'access', 'trunk', 'hybrid']);
+const MODE_SET = new Set(['transparent', 'access', 'trunk', 'hybrid']);
 
 export const isValidVid = (n) => Number.isInteger(n) && n >= MIN_VLAN_ID && n <= MAX_VLAN_ID;
 

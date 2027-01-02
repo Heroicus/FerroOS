@@ -85,6 +85,9 @@ pub trait WatchOps {
     fn enter_degraded_bypass(&mut self, reason: &str) -> Result<(), String>;
     fn exit_degraded_bypass(&mut self) -> Result<(), String>;
     fn sync_clash_if_changed(&mut self);
+    fn wan_session_tag(&mut self) -> Option<String> {
+        None
+    }
 }
 
 /// Deterministic supervisor state machine (unit-tested with mock `WatchOps`).
@@ -96,6 +99,8 @@ pub struct WatchMachine {
     backoff_step: usize,
     last_wan_v4: Option<Ipv4Addr>,
     last_wan_v6: Option<Ipv6Addr>,
+    last_session_tag: Option<String>,
+    pending_session_refresh: bool,
 }
 
 impl Default for WatchMachine {
@@ -116,6 +121,30 @@ impl WatchMachine {
         last_wan_v6: Option<Ipv6Addr>,
         initial_active: bool,
     ) -> Self {
+        Self::new_seeded_with_failover(last_wan_v4, last_wan_v6, initial_active, false)
+    }
+
+    /// Seed initial state including persisted `failover_active` so a restarted watcher resumes
+    /// directly in `DegradedBypass` instead of skipping route + DNS restoration!
+    pub fn new_seeded_with_failover(
+        last_wan_v4: Option<Ipv4Addr>,
+        last_wan_v6: Option<Ipv6Addr>,
+        initial_active: bool,
+        failover_active: bool,
+    ) -> Self {
+        if failover_active {
+            return Self {
+                state: WatchState::DegradedBypass,
+                debounce_until_ms: Some(0),
+                next_hb_ms: 0,
+                consecutive_misses: FAILOVER_MISS_THRESHOLD,
+                backoff_step: 0,
+                last_wan_v4,
+                last_wan_v6,
+                last_session_tag: None,
+                pending_session_refresh: true,
+            };
+        }
         Self {
             state: if initial_active {
                 WatchState::Active
@@ -128,6 +157,8 @@ impl WatchMachine {
             backoff_step: 0,
             last_wan_v4,
             last_wan_v6,
+            last_session_tag: None,
+            pending_session_refresh: !initial_active,
         }
     }
 
@@ -152,6 +183,7 @@ impl WatchMachine {
             return;
         }
         self.backoff_step = 0;
+        self.pending_session_refresh = true;
         self.debounce_until_ms = Some(now_ms.saturating_add(DEBOUNCE_MS));
     }
 
@@ -189,6 +221,7 @@ impl WatchMachine {
             return;
         }
         if !w.wan_ready {
+            self.pending_session_refresh = true;
             if self.state == WatchState::Active {
                 let _ = ops.enter_degraded_bypass("WAN 链路中断，已自动旁路直连");
                 self.state = WatchState::DegradedBypass;
@@ -199,13 +232,25 @@ impl WatchMachine {
             return;
         }
 
+        let cur_session_tag = ops.wan_session_tag();
+        let session_changed = self.last_session_tag.is_some()
+            && cur_session_tag.is_some()
+            && cur_session_tag != self.last_session_tag;
+        if session_changed {
+            self.pending_session_refresh = true;
+        }
+
         let ip_changed = (w.wan_v4.is_some() && w.wan_v4 != self.last_wan_v4)
             || (w.wan_v6.is_some() && w.wan_v6 != self.last_wan_v6);
         let need_tunnel_update =
             ip_changed || !w.tunnel_present || self.state == WatchState::WaitingWan;
-        let force_update =
-            net_event || ip_changed || need_tunnel_update || self.state != WatchState::Active;
-        let refresh_cgnat_port = ip_changed || !w.tunnel_present;
+        let force_update = net_event
+            || ip_changed
+            || need_tunnel_update
+            || self.pending_session_refresh
+            || self.state != WatchState::Active;
+        let refresh_cgnat_port =
+            net_event || self.pending_session_refresh || ip_changed || !w.tunnel_present || self.state != WatchState::Active;
 
         // Cold boot (`!w.tunnel_present`): probe `OP_UPDATE` from `local_udp_port` BEFORE
         // `update_tunnel_endpoint()` binds kernel FOU so CGNAT port discovery succeeds without
@@ -232,18 +277,25 @@ impl WatchMachine {
         };
 
         if tunnel_ok && hb_ok {
-            // ONLY latch `last_wan_v4/v6` AFTER the VPS confirmed `OP_UPDATE`!
-            self.last_wan_v4 = w.wan_v4;
-            self.last_wan_v6 = w.wan_v6;
-            self.consecutive_misses = 0;
-            self.backoff_step = 0;
             if self.state == WatchState::DegradedBypass {
-                if ops.exit_degraded_bypass().is_ok() {
-                    self.state = WatchState::Active;
+                if ops.exit_degraded_bypass().is_err() {
+                    self.schedule_backoff(now_ms);
+                    return;
                 }
+                self.state = WatchState::Active;
             } else {
                 self.state = WatchState::Active;
             }
+            // ONLY latch `last_wan_v4/v6` & clear pending refresh AFTER the VPS confirmed
+            // `OP_UPDATE` and (when recovering) routes + DNS restoration succeeded!
+            self.last_wan_v4 = w.wan_v4;
+            self.last_wan_v6 = w.wan_v6;
+            if cur_session_tag.is_some() {
+                self.last_session_tag = cur_session_tag;
+            }
+            self.pending_session_refresh = false;
+            self.consecutive_misses = 0;
+            self.backoff_step = 0;
             ops.sync_clash_if_changed();
             self.next_hb_ms = now_ms.saturating_add(HEARTBEAT_INTERVAL_MS);
         } else {

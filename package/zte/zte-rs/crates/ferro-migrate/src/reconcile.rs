@@ -4,12 +4,17 @@
 
 use std::collections::HashSet;
 use std::fs;
+use std::io;
 use std::os::unix::fs::PermissionsExt;
+use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use ferro_common::atomic_io;
 use ferro_common::json::JsonValue;
 
 use crate::env::{format_mac_colon, run_quiet, Env};
+
+static SYMLINK_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// R1 — `zx201_conduit_guard`:
 /// Add `network.zx201_conduit` (`eth0`, `proto=none`) ONLY when DT + `board.json` agree
@@ -553,26 +558,31 @@ pub fn reconcile_r5_unshadow_rc_local_and_keep(env: &Env) -> Result<bool, String
     let mut prune_lines: HashSet<&str> = HashSet::new();
 
     // 1. ipsec-gw-update & ipsec-gw-ctl ROM unshadow
-    if unshadow_from_rom(
+    let upd_res = unshadow_from_rom(
         env,
         "/rom/usr/sbin/ipsec-gw-update",
         "/usr/sbin/ipsec-gw-update",
         "/etc/ipsec-gw/ipsec-gw-update.legacy.bak",
         &["exec /usr/sbin/ferro-ipsec", "cn-domains-compact.list"],
         true,
-    )? {
+    )?;
+    if upd_res.present_in_rom {
         prune_lines.insert("/usr/sbin/ipsec-gw-update");
     }
-    if unshadow_from_rom(
+    changed |= upd_res.updated_dst;
+
+    let ctl_res = unshadow_from_rom(
         env,
         "/rom/usr/sbin/ipsec-gw-ctl",
         "/usr/sbin/ipsec-gw-ctl",
         "/etc/ipsec-gw/ipsec-gw-ctl.legacy.bak",
         &["exec /usr/sbin/ferro-ipsec", "CFG_DNS_MODE="],
         false,
-    )? {
+    )?;
+    if ctl_res.present_in_rom {
         prune_lines.insert("/usr/sbin/ipsec-gw-ctl");
     }
+    changed |= ctl_res.updated_dst;
 
     // 1b. Remove obsolete legacy overlay helpers `ipsec-gw-{dns-check,bootstrap}` absent from `/rom`
     for obsolete_name in ["ipsec-gw-dns-check", "ipsec-gw-bootstrap"] {
@@ -603,12 +613,8 @@ pub fn reconcile_r5_unshadow_rc_local_and_keep(env: &Env) -> Result<bool, String
         prune_lines.insert(MCODE_PATH);
     }
 
-    // 3. Ensure /etc/ferro dir & keep entry on FerroOS boards; update /etc/sysupgrade.conf atomically
-    let ensure_ferro_keep = env.is_ferro_onu_board()
-        || env.is_mtk_filogic_board()
-        || env.is_rockchip_board()
-        || env.is_x86_64_board()
-        || env.is_taurus_board();
+    // 3. Ensure /etc/ferro dir & keep entry on all FerroOS boards; update /etc/sysupgrade.conf atomically
+    let ensure_ferro_keep = true;
     if ensure_ferro_keep {
         let _ = atomic_io::ensure_dir(&env.path("/etc/ferro"), 0o755);
     }
@@ -717,6 +723,43 @@ pub fn reconcile_r5_unshadow_rc_local_and_keep(env: &Env) -> Result<bool, String
     Ok(changed)
 }
 
+struct UnshadowOutcome {
+    present_in_rom: bool,
+    updated_dst: bool,
+}
+
+fn atomic_replace_symlink(dst: &Path, target: &Path) -> io::Result<()> {
+    if let Some(parent) = dst.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)?;
+        }
+    }
+    let fname = dst.file_name().and_then(|s| s.to_str()).unwrap_or("ferro");
+    let pid = std::process::id();
+    for _ in 0..16 {
+        let seq = SYMLINK_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp = dst.with_file_name(format!(".{fname}.{pid}.{seq}.sym.tmp"));
+        match std::os::unix::fs::symlink(target, &tmp) {
+            Ok(()) => {
+                if let Err(e) = fs::rename(&tmp, dst) {
+                    let _ = fs::remove_file(&tmp);
+                    return Err(e);
+                }
+                if let Some(parent) = dst.parent() {
+                    let _ = atomic_io::sync_dir(parent);
+                }
+                return Ok(());
+            }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "failed allocating temp symlink",
+    ))
+}
+
 fn unshadow_from_rom(
     env: &Env,
     rom_abs: &str,
@@ -724,39 +767,99 @@ fn unshadow_from_rom(
     bak_abs: &str,
     markers: &[&str],
     require_cmp_equal: bool,
-) -> Result<bool, String> {
-    if !env.is_regular_file(rom_abs) {
-        return Ok(false);
+) -> Result<UnshadowOutcome, String> {
+    if !env.is_file_or_symlink(rom_abs) {
+        return Ok(UnshadowOutcome {
+            present_in_rom: false,
+            updated_dst: false,
+        });
     }
-    let Ok(rom_bytes) = fs::read(env.path(rom_abs)) else {
-        return Ok(false);
+    let rom_path = env.path(rom_abs);
+    let Ok(rom_meta) = fs::symlink_metadata(&rom_path) else {
+        return Ok(UnshadowOutcome {
+            present_in_rom: false,
+            updated_dst: false,
+        });
+    };
+    let dst_path = env.path(dst_abs);
+
+    if rom_meta.file_type().is_symlink() {
+        let Ok(rom_target) = fs::read_link(&rom_path) else {
+            return Ok(UnshadowOutcome {
+                present_in_rom: false,
+                updated_dst: false,
+            });
+        };
+        let already_matches = fs::symlink_metadata(&dst_path)
+            .is_ok_and(|m| m.file_type().is_symlink())
+            && fs::read_link(&dst_path).ok().as_ref() == Some(&rom_target);
+        if already_matches {
+            return Ok(UnshadowOutcome {
+                present_in_rom: true,
+                updated_dst: false,
+            });
+        }
+        if fs::symlink_metadata(&dst_path).is_ok_and(|m| m.file_type().is_file()) {
+            if let Ok(old_bytes) = fs::read(&dst_path) {
+                let bak_path = env.path(bak_abs);
+                let is_modern_wrapper = String::from_utf8_lossy(&old_bytes)
+                    .contains("exec /usr/sbin/ferro-ipsec");
+                if !bak_path.exists() && !is_modern_wrapper {
+                    let _ = atomic_io::write_atomic(&bak_path, &old_bytes, 0o644);
+                }
+            }
+        }
+        atomic_replace_symlink(&dst_path, &rom_target).map_err(|e| {
+            format!("R5 restore symlink {dst_abs} from {rom_abs} failed: {e}")
+        })?;
+        return Ok(UnshadowOutcome {
+            present_in_rom: true,
+            updated_dst: true,
+        });
+    }
+
+    let Ok(rom_bytes) = fs::read(&rom_path) else {
+        return Ok(UnshadowOutcome {
+            present_in_rom: false,
+            updated_dst: false,
+        });
     };
     let rom_text = String::from_utf8_lossy(&rom_bytes);
     let Some(&active_marker) = markers.iter().find(|m| rom_text.contains(**m)) else {
-        return Ok(false);
+        return Ok(UnshadowOutcome {
+            present_in_rom: false,
+            updated_dst: false,
+        });
     };
 
-    let dst_path = env.path(dst_abs);
     let dst_bytes = fs::read(&dst_path).ok();
     let dst_has_marker = dst_bytes
         .as_ref()
         .is_some_and(|b| String::from_utf8_lossy(b).contains(active_marker));
     let cmp_equal = require_cmp_equal || active_marker == "exec /usr/sbin/ferro-ipsec";
-    let needs_copy = !env.is_executable(dst_abs)
+    let dst_is_symlink = fs::symlink_metadata(&dst_path)
+        .is_ok_and(|m| m.file_type().is_symlink());
+    let needs_copy = dst_is_symlink
+        || !env.is_executable(dst_abs)
         || !dst_has_marker
         || (cmp_equal && dst_bytes.as_deref() != Some(rom_bytes.as_slice()));
 
     if needs_copy {
-        if let Some(old_bytes) = dst_bytes {
-            let bak_path = env.path(bak_abs);
-            if !bak_path.exists() && !dst_has_marker {
-                let _ = atomic_io::write_atomic(&bak_path, &old_bytes, 0o644);
+        if !dst_is_symlink {
+            if let Some(old_bytes) = dst_bytes {
+                let bak_path = env.path(bak_abs);
+                if !bak_path.exists() && !dst_has_marker {
+                    let _ = atomic_io::write_atomic(&bak_path, &old_bytes, 0o644);
+                }
             }
         }
         atomic_io::write_atomic(&dst_path, &rom_bytes, 0o755)
             .map_err(|e| format!("R5 restore {dst_abs} from {rom_abs} failed: {e}"))?;
     }
-    Ok(true)
+    Ok(UnshadowOutcome {
+        present_in_rom: true,
+        updated_dst: needs_copy,
+    })
 }
 
 fn cron_minute_from_seed(seed: &str) -> u32 {
@@ -856,10 +959,78 @@ pub fn reconcile_r6_ota_crontab_ensure(env: &Env) -> Result<bool, String> {
     Ok(true)
 }
 
+pub(crate) const UHTTPD_API_PROXY: &str = "/api=unix:/run/ferro/apid.sock";
+pub(crate) const UHTTPD_UBUS_PROXY: &str = "/ubus=unix:/run/ferro/apid.sock";
+pub(crate) const UHTTPD_LUCI_PROXY: &str = "/cgi-bin/luci=unix:/run/ferro/apid.sock";
+pub(crate) const UHTTPD_LUCI_ADMIN_UBUS_PROXY: &str =
+    "/cgi-bin/luci/admin/ubus=unix:/run/ferro/apid.sock";
+pub(crate) const UHTTPD_LUCI_RPC_AUTH_PROXY: &str =
+    "/cgi-bin/luci/rpc/auth=unix:/run/ferro/apid.sock";
+
+fn upsert_proxy_prefix_entry(prefixes: &mut Vec<String>, desired: &str) -> bool {
+    let Some((url_prefix, _)) = desired.split_once('=') else {
+        return false;
+    };
+    let match_prefix = format!("{url_prefix}=");
+    let mut dirty = false;
+    let mut seen = false;
+    let mut i = 0;
+    while i < prefixes.len() {
+        if prefixes[i].starts_with(&match_prefix) {
+            if !seen {
+                if prefixes[i] != desired {
+                    prefixes[i] = desired.to_string();
+                    dirty = true;
+                }
+                seen = true;
+                i += 1;
+            } else {
+                prefixes.remove(i);
+                dirty = true;
+            }
+        } else {
+            i += 1;
+        }
+    }
+    if !seen {
+        prefixes.push(desired.to_string());
+        dirty = true;
+    }
+    dirty
+}
+
+fn remove_proxy_prefix(prefixes: &mut Vec<String>, url_prefix: &str) -> bool {
+    let match_prefix = format!("{url_prefix}=");
+    let before = prefixes.len();
+    prefixes.retain(|p| !p.starts_with(&match_prefix));
+    prefixes.len() != before
+}
+
+pub(crate) fn reconcile_uhttpd_proxy_prefixes(
+    prefixes: &mut Vec<String>,
+    has_stock_luci: bool,
+) -> bool {
+    let mut dirty = false;
+    dirty |= upsert_proxy_prefix_entry(prefixes, UHTTPD_API_PROXY);
+    dirty |= upsert_proxy_prefix_entry(prefixes, UHTTPD_UBUS_PROXY);
+    if has_stock_luci {
+        dirty |= remove_proxy_prefix(prefixes, "/cgi-bin/luci");
+        dirty |= upsert_proxy_prefix_entry(prefixes, UHTTPD_LUCI_ADMIN_UBUS_PROXY);
+        dirty |= upsert_proxy_prefix_entry(prefixes, UHTTPD_LUCI_RPC_AUTH_PROXY);
+    } else {
+        dirty |= remove_proxy_prefix(prefixes, "/cgi-bin/luci/admin/ubus");
+        dirty |= remove_proxy_prefix(prefixes, "/cgi-bin/luci/rpc/auth");
+        dirty |= upsert_proxy_prefix_entry(prefixes, UHTTPD_LUCI_PROXY);
+    }
+    dirty
+}
+
 /// R7 — `uhttpd_http_mode_reconcile`:
-/// 1. Ensure `uhttpd.main.proxy_prefix` includes `/ubus=unix:/run/ferro/apid.sock` alongside
-///    `/api=unix:/run/ferro/apid.sock` so HTTPS :443 mode proxies native `/ubus` cleanly on
-///    upgraded routers where S11 already ran.
+/// 1. Ensure `uhttpd.main.proxy_prefix` includes `/ubus=unix:/run/ferro/apid.sock` and
+///    LuCI endpoints alongside `/api=unix:/run/ferro/apid.sock`, matching entries by URL
+///    prefix (`<path>=`) so stale mappings are replaced rather than appended as duplicates.
+///    When stock LuCI CGI (`/www/cgi-bin/luci`) is installed, removes any broad `/cgi-bin/luci=`
+///    entry and proxies only `/cgi-bin/luci/admin/ubus` and `/cgi-bin/luci/rpc/auth`.
 /// 2. When `uhttpd.main.redirect_https != '1'`, ensure `uhttpd` is disabled during `S10boot`
 ///    BEFORE `S50uhttpd` runs (eliminates `:80` bind race with `S45ferro-apid`).
 pub fn reconcile_r7_uhttpd_http_mode(env: &Env) -> Result<bool, String> {
@@ -872,8 +1043,7 @@ pub fn reconcile_r7_uhttpd_http_mode(env: &Env) -> Result<bool, String> {
     let mut changed = false;
 
     if uh.resolve_section("main").is_some() {
-        const API_PROXY: &str = "/api=unix:/run/ferro/apid.sock";
-        const UBUS_PROXY: &str = "/ubus=unix:/run/ferro/apid.sock";
+        let has_stock_luci = env.is_executable_file("/www/cgi-bin/luci");
         let mut prefixes: Vec<String> = uh
             .get_list("main", "proxy_prefix")
             .into_iter()
@@ -886,10 +1056,20 @@ pub fn reconcile_r7_uhttpd_http_mode(env: &Env) -> Result<bool, String> {
                 }
             }
         }
-        if prefixes.iter().any(|p| p == API_PROXY) && !prefixes.iter().any(|p| p == UBUS_PROXY) {
-            prefixes.push(UBUS_PROXY.to_string());
-            let refs: Vec<&str> = prefixes.iter().map(String::as_str).collect();
-            uh.set_list("main", "proxy_prefix", &refs);
+        let has_api_proxy = prefixes.iter().any(|p| p.starts_with("/api="));
+        let mut dirty = false;
+        if has_api_proxy {
+            dirty |= reconcile_uhttpd_proxy_prefixes(&mut prefixes, has_stock_luci);
+        } else if has_stock_luci {
+            dirty |= remove_proxy_prefix(&mut prefixes, "/cgi-bin/luci");
+        }
+        if dirty {
+            if prefixes.is_empty() {
+                uh.delete_option("main", "proxy_prefix");
+            } else {
+                let refs: Vec<&str> = prefixes.iter().map(String::as_str).collect();
+                uh.set_list("main", "proxy_prefix", &refs);
+            }
             changed |= uh
                 .save_if_dirty()
                 .map_err(|e| format!("R7 save uhttpd proxy_prefix failed: {e}"))?;
@@ -1289,12 +1469,8 @@ pub fn reconcile_r11_v602_daemon_and_sysctl_hygiene(env: &Env) -> Result<bool, S
             .map_err(|e| format!("R11 commit dhcp failed: {e}"))?;
     }
 
-    // 3. Managed 96-g100-conntrack.conf -> nf_conntrack_max=16384 (skip on Filogic / Rockchip / x86_64)
-    if !env.is_mtk_filogic_board()
-        && !env.is_rockchip_board()
-        && !env.is_x86_64_board()
-        && env.path("/etc/sysctl.d").is_dir()
-    {
+    // 3. Managed 96-g100-conntrack.conf -> nf_conntrack_max=16384 (ONLY on ZTE ONU / ZX279133)
+    if env.is_zte_board() && env.path("/etc/sysctl.d").is_dir() {
         let ct_path = env.path("/etc/sysctl.d/96-g100-conntrack.conf");
         let is_symlink = fs::symlink_metadata(&ct_path)
             .map(|m| m.file_type().is_symlink())
@@ -1370,7 +1546,109 @@ pub fn reconcile_r11_v602_daemon_and_sysctl_hygiene(env: &Env) -> Result<bool, S
         }
     }
 
+    // 6. Auto-heal duplicate section name `'main'` in `/etc/config/ferro_gate`
+    //    (`config global 'main'` + `config sec 'main'` -> `config sec 'sec'`), which
+    //    triggers a libuci parse error on OpenWrt. Strictly lossless and idempotent.
+    if repair_ferro_gate_duplicate_sec_section(env)? {
+        changed = true;
+    }
+
     Ok(changed)
+}
+
+fn is_ferro_gate_sec_header(trimmed: &str, expected_name: &str) -> bool {
+    let code = trimmed.split('#').next().unwrap_or("").trim();
+    let mut parts = code.split_ascii_whitespace();
+    let (Some(kw), Some(stype), Some(name_tok), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return false;
+    };
+    if kw != "config" || stype != "sec" {
+        return false;
+    }
+    let unquoted = name_tok
+        .strip_prefix('\'')
+        .and_then(|s| s.strip_suffix('\''))
+        .or_else(|| name_tok.strip_prefix('"').and_then(|s| s.strip_suffix('"')))
+        .unwrap_or(name_tok);
+    unquoted == expected_name
+}
+
+fn is_uci_section_or_package_header(trimmed: &str) -> bool {
+    let code = trimmed.split('#').next().unwrap_or("").trim();
+    let mut parts = code.split_ascii_whitespace();
+    matches!(parts.next(), Some("config" | "package"))
+}
+
+fn repair_ferro_gate_duplicate_sec_section(env: &Env) -> Result<bool, String> {
+    if !env.exists("/etc/config/ferro_gate") {
+        return Ok(false);
+    }
+    let path = env.path("/etc/config/ferro_gate");
+    let raw = fs::read_to_string(&path)
+        .map_err(|e| format!("R11 read /etc/config/ferro_gate failed: {e}"))?;
+    let has_sec_main = raw
+        .lines()
+        .any(|l| is_ferro_gate_sec_header(l.trim(), "main"));
+    if !has_sec_main {
+        return Ok(false);
+    }
+    let has_sec_sec = raw
+        .lines()
+        .any(|l| is_ferro_gate_sec_header(l.trim(), "sec"));
+
+    let mut dirty = false;
+    let mut out_lines = Vec::new();
+    let mut renamed_one = has_sec_sec;
+    let mut skipping_duplicate_sec_main = false;
+
+    for line in raw.lines() {
+        let clean = line.strip_suffix('\r').unwrap_or(line);
+        let trimmed = clean.trim();
+        if skipping_duplicate_sec_main {
+            if is_uci_section_or_package_header(trimmed) {
+                skipping_duplicate_sec_main = false;
+            } else {
+                dirty = true;
+                continue;
+            }
+        }
+        if is_ferro_gate_sec_header(trimmed, "main") {
+            dirty = true;
+            if !renamed_one {
+                let comment = clean
+                    .find('#')
+                    .map(|i| format!(" {}", &clean[i..]))
+                    .unwrap_or_default();
+                out_lines.push(format!("config sec 'sec'{comment}"));
+                renamed_one = true;
+            } else {
+                // Canonical `config sec 'sec'` already exists (or already renamed); drop conflicting
+                // legacy `config sec 'main'` section and its options/lists.
+                skipping_duplicate_sec_main = true;
+            }
+        } else {
+            out_lines.push(clean.to_string());
+        }
+    }
+    if skipping_duplicate_sec_main {
+        while out_lines.last().is_some_and(|l| l.is_empty()) {
+            out_lines.pop();
+        }
+    }
+    if !dirty {
+        return Ok(false);
+    }
+
+    let mut next = out_lines.join("\n");
+    if raw.ends_with('\n') || !next.is_empty() {
+        next.push('\n');
+    }
+    let mode = atomic_io::file_mode(&path).unwrap_or(0o600) & 0o777;
+    atomic_io::write_atomic_str(&path, &next, if mode == 0 { 0o600 } else { mode })
+        .map_err(|e| format!("R11 write /etc/config/ferro_gate failed: {e}"))?;
+    Ok(true)
 }
 
 #[cfg(test)]
@@ -1458,6 +1736,12 @@ mod r5_ipsec_unshadow_tests {
         fs::create_dir_all(root.join("etc/config")).unwrap();
         fs::create_dir_all(root.join("etc/crontabs")).unwrap();
         fs::create_dir_all(root.join("etc/sysctl.d")).unwrap();
+        fs::create_dir_all(root.join("proc/device-tree")).unwrap();
+        fs::write(
+            root.join("proc/device-tree/compatible"),
+            b"zte,g100s-17n3\0zte,zx279133\0",
+        )
+        .unwrap();
 
         write_exec(&root, "/overlay/upper/usr/sbin/ipsec-gw-dns-check", "#!/bin/sh\n");
         write_exec(&root, "/usr/sbin/ipsec-gw-bootstrap", "#!/bin/sh\n");

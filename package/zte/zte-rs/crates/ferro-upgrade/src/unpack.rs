@@ -4,6 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -15,7 +16,10 @@ use ferro_common::tar::{TarEntryKind, TarReader};
 use ferro_common::uci::UciPackage;
 
 use crate::policy::validate_archive_entry;
-use crate::sysinfo::{detect_boot_id, detect_hw_compat_version, resolve_sysroot, set_file_mtime};
+use crate::sysinfo::{
+    detect_boot_id, detect_hw_compat_version, resolve_sysroot, set_fd_owner, set_file_mtime,
+    set_path_owner,
+};
 use crate::verify::verify_archive_inner;
 use crate::{UnpackMode, UnpackOptions, UnpackSummary, VerifyMode, VerifyOptions, VerifyReport};
 
@@ -199,6 +203,7 @@ where
                 }
                 fs::create_dir_all(&dest)
                     .map_err(|e| format!("failed creating dir '{}': {e}", dest.display()))?;
+                let _ = set_path_owner(&dest, hdr.uid, hdr.gid, false);
                 let safe_mode = sanitize_dir_mode(hdr.mode);
                 let _ = fs::set_permissions(&dest, fs::Permissions::from_mode(safe_mode));
             }
@@ -214,16 +219,8 @@ where
                             dest.display()
                         ));
                     }
-                    fs::remove_file(&dest)
-                        .map_err(|e| format!("failed removing old path '{}': {e}", dest.display()))?;
                 }
-                std::os::unix::fs::symlink(link_target, &dest).map_err(|e| {
-                    format!(
-                        "failed creating symlink '{}' -> '{}': {e}",
-                        dest.display(),
-                        link_target
-                    )
-                })?;
+                write_symlink_atomic(&dest, link_target, hdr.uid, hdr.gid)?;
                 extracted_files += 1;
                 extracted_paths.insert(norm_path);
             }
@@ -239,6 +236,8 @@ where
                     &dest,
                     &mut entry,
                     safe_mode,
+                    hdr.uid,
+                    hdr.gid,
                     hdr.mtime,
                     opts.mode != UnpackMode::Preinit,
                 )?;
@@ -337,31 +336,110 @@ fn sanitize_dir_mode(raw: u32) -> u32 {
     }
 }
 
+fn next_short_temp_path(parent: &Path, seq: u64) -> PathBuf {
+    let pid = std::process::id();
+    parent.join(format!(".ferro-up.{pid}.{seq}"))
+}
+
+fn create_temp_symlink_with_seq<F>(
+    parent: &Path,
+    link_target: &str,
+    mut next_seq: F,
+) -> Result<PathBuf, String>
+where
+    F: FnMut() -> u64,
+{
+    for _ in 0..128 {
+        let tmp = next_short_temp_path(parent, next_seq());
+        match std::os::unix::fs::symlink(link_target, &tmp) {
+            Ok(()) => return Ok(tmp),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => {
+                return Err(format!(
+                    "failed creating temp symlink '{}' -> '{}': {e}",
+                    tmp.display(),
+                    link_target
+                ));
+            }
+        }
+    }
+    Err(format!(
+        "failed creating unique temp symlink under '{}' after 128 attempts",
+        parent.display()
+    ))
+}
+
+fn create_temp_file_with_seq<F>(
+    parent: &Path,
+    mode: u32,
+    mut next_seq: F,
+) -> Result<(PathBuf, File), String>
+where
+    F: FnMut() -> u64,
+{
+    for _ in 0..128 {
+        let tmp = next_short_temp_path(parent, next_seq());
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(mode)
+            .open(&tmp)
+        {
+            Ok(file) => return Ok((tmp, file)),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => {
+                return Err(format!("failed creating temp file '{}': {e}", tmp.display()));
+            }
+        }
+    }
+    Err(format!(
+        "failed creating unique temp file under '{}' after 128 attempts",
+        parent.display()
+    ))
+}
+
+fn write_symlink_atomic(dest: &Path, link_target: &str, uid: u64, gid: u64) -> Result<(), String> {
+    let parent = dest
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let tmp = create_temp_symlink_with_seq(parent, link_target, || {
+        EXTRACT_TMP_SEQ.fetch_add(1, Ordering::Relaxed)
+    })?;
+
+    if let Err(e) = set_path_owner(&tmp, uid, gid, false) {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("failed setting symlink owner '{}': {e}", dest.display()));
+    }
+
+    if let Err(e) = fs::rename(&tmp, dest) {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!(
+            "failed atomically placing symlink '{}': {e}",
+            dest.display()
+        ));
+    }
+    Ok(())
+}
+
 fn write_entry_atomic<R: Read>(
     dest: &Path,
     reader: &mut R,
     mode: u32,
+    uid: u64,
+    gid: u64,
     mtime: u64,
     sync_each_file: bool,
 ) -> Result<(), String> {
-    let parent = dest.parent().unwrap_or_else(|| Path::new("."));
-    let fname = dest
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("ferro");
-    let pid = std::process::id();
-    let seq = EXTRACT_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp = dest.with_file_name(format!(".{fname}.{pid}.{seq}.unpack.tmp"));
-
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(mode)
-        .open(&tmp)
-        .map_err(|e| format!("failed creating temp file '{}': {e}", tmp.display()))?;
+    let parent = dest
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let (tmp, mut file) = create_temp_file_with_seq(parent, mode, || {
+        EXTRACT_TMP_SEQ.fetch_add(1, Ordering::Relaxed)
+    })?;
 
     let copy_res = (|| -> io::Result<()> {
-        file.set_permissions(fs::Permissions::from_mode(mode))?;
         let mut buf = vec![0u8; 32 * 1024];
         loop {
             let n = reader.read(&mut buf)?;
@@ -370,6 +448,8 @@ fn write_entry_atomic<R: Read>(
             }
             file.write_all(&buf[..n])?;
         }
+        set_fd_owner(file.as_raw_fd(), uid, gid)?;
+        file.set_permissions(fs::Permissions::from_mode(mode))?;
         if sync_each_file {
             file.sync_all()?;
         }
@@ -558,3 +638,46 @@ fn write_restore_markers(opts: &UnpackOptions, status: &str, archive_sha256: &st
 /// Resolve a potentially relative path for CLI helpers without leaking unused imports.
 #[allow(dead_code)]
 fn _keep_pathbuf(_: PathBuf) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    #[test]
+    fn write_symlink_and_file_atomic_support_255_byte_names_and_retry_collisions() {
+        let dir = std::env::temp_dir().join(format!(
+            "ferro-unpack-longname-{}-{}",
+            std::process::id(),
+            EXTRACT_TMP_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let long_sym_name = "s".repeat(255);
+        let sym_dest = dir.join(&long_sym_name);
+        write_symlink_atomic(&sym_dest, "target_rel", 0, 0).unwrap();
+        assert_eq!(fs::read_link(&sym_dest).unwrap(), PathBuf::from("target_rel"));
+
+        let long_file_name = "f".repeat(255);
+        let file_dest = dir.join(&long_file_name);
+        let mut cursor = Cursor::new(b"hello-255");
+        write_entry_atomic(&file_dest, &mut cursor, 0o644, 0, 0, 0, false).unwrap();
+        assert_eq!(fs::read(&file_dest).unwrap(), b"hello-255");
+
+        // Verify AlreadyExists collision retry with deterministic seq
+        let collision_path = next_short_temp_path(&dir, 9001);
+        fs::write(&collision_path, b"occupied").unwrap();
+        let mut seq = 9001u64;
+        let created = create_temp_symlink_with_seq(&dir, "ok_target", || {
+            let cur = seq;
+            seq += 1;
+            cur
+        })
+        .unwrap();
+        assert_ne!(created, collision_path);
+        assert_eq!(fs::read_link(&created).unwrap(), PathBuf::from("ok_target"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

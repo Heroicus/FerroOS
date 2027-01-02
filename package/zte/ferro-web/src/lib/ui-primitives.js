@@ -175,14 +175,16 @@ export function renderAlert(tone, title, body, opts = null) {
     const fadeLead = autoMs > 400 ? 240 : 0;
     const finish = () => {
       cancel();
-      if (el.parentNode?.removeChild) el.parentNode.removeChild(el);
-      else el.remove?.();
+      const cur = el.__ferroLive || el;
+      if (cur?.parentNode?.removeChild) cur.parentNode.removeChild(cur);
+      else cur?.remove?.();
       opts?.onDismiss?.();
     };
     if (fadeLead > 0) {
       fadeTimer = setTimeout(() => {
         fadeTimer = null;
-        el.className = `${el.className || ''} is-leaving`.trim();
+        const cur = el.__ferroLive || el;
+        if (cur) cur.className = `${cur.className || ''} is-leaving`.trim();
         rmTimer = setTimeout(finish, fadeLead);
       }, autoMs - fadeLead);
     } else {
@@ -213,8 +215,7 @@ export function renderDataTable(columns, rows, emptyText = '暂无记录', opts 
       'table',
       { class: tableCls },
       h('thead', null, h('tr', null, ...columns.map((c) => h('th', {
-        class: [c.align ? `ta-${c.align}` : '', c.zone ? `col-zone-${c.zone}` : ''].filter(Boolean).join(' ') || null,
-        'data-zone': c.zone || null,
+        class: c.align ? `ta-${c.align}` : null,
         'data-col': c.col || c.key || null,
       }, c.label)))),
       h(

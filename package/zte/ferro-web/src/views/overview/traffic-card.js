@@ -10,12 +10,31 @@ import { overviewLink, wanRates } from '../../lib/link-state.js';
 import {
   overviewCache, OV_SQM_MODES, isReplayCtx,
   el, btn, pos, txt, cls, vis, setBadge, fmtClock, ghostNav, cardHead,
-  extractSys, bezierPath,
+  extractSys, bezierPath, aggregateMultiWanTraffic,
 } from './helpers.js';
 
-function syncTraffic(ov) {
+function syncTraffic(ov, agg) {
   const hist = ov?.traffic_history;
-  if (Array.isArray(hist) && hist.length >= 2) {
+  const hasHist = Array.isArray(hist) && hist.length >= 2;
+  if (agg) {
+    if (overviewCache.trafficMode !== 'multiwan') {
+      overviewCache.trafficMode = 'multiwan';
+      if (hasHist && overviewCache.trafficSamples.length < hist.length) {
+        overviewCache.trafficSamples = hist.slice(-90).map((p) => ({ rx: pos(p.rx_bps), tx: pos(p.tx_bps), ts: fmtClock(p.ts) }));
+      }
+    } else if (hasHist && overviewCache.trafficSamples.length < 2) {
+      overviewCache.trafficSamples = hist.slice(-90).map((p) => ({ rx: pos(p.rx_bps), tx: pos(p.tx_bps), ts: fmtClock(p.ts) }));
+    }
+    const ts = new Date().toTimeString().slice(0, 8);
+    const prev = overviewCache.trafficSamples[overviewCache.trafficSamples.length - 1];
+    if (!prev || prev.ts !== ts || prev.rx !== agg.rx_bps || prev.tx !== agg.tx_bps) {
+      overviewCache.trafficSamples.push({ rx: agg.rx_bps, tx: agg.tx_bps, ts });
+      if (overviewCache.trafficSamples.length > 90) overviewCache.trafficSamples.shift();
+    }
+    return overviewCache.trafficSamples;
+  }
+  overviewCache.trafficMode = 'single';
+  if (hasHist) {
     return (overviewCache.trafficSamples = hist.slice(-90).map((p) => ({ rx: pos(p.rx_bps), tx: pos(p.tx_bps), ts: fmtClock(p.ts) })));
   }
   const w = ov?.home?.wan || {};
@@ -24,7 +43,7 @@ function syncTraffic(ov) {
   return overviewCache.trafficSamples;
 }
 
-export function createTrafficCardCtrl(ctx, getVerdict) {
+export function createTrafficCardCtrl(ctx, getVerdict, getWanIfaces) {
   const bdg = renderBadge('info', '实时采样');
 
   const mkKpi = (c, ic, l) => {
@@ -161,11 +180,13 @@ export function createTrafficCardCtrl(ctx, getVerdict) {
   const card = renderCard(cardHead('实时流量驾驶舱', bdg, ghostNav(ctx, 'traffic/history', '流量统计 →')), body, null, 'ov-span-12 ov-traffic-card');
   const setP = (l, a, c) => { const d = bezierPath(c, pT, baseY); l.setAttribute('d', d); a.setAttribute('d', `${d} L ${W},${baseY} L 0,${baseY} Z`); };
 
-  function updateBadge(ov) {
+  function updateBadge(ov, aggOpt) {
+    const agg = aggOpt === undefined ? aggregateMultiWanTraffic(ov, typeof getWanIfaces === 'function' ? getWanIfaces() : null) : aggOpt;
     const home = ov?.home || {}, wan = home.wan || {};
     const wanState = overviewLink(home, getVerdict());
     const wIf = String(wan.ifname || '').trim();
-    setBadge(bdg, wanState.tone === 'ok' ? 'info' : wanState.tone, wanState.up && wanState.tone === 'ok' ? (wIf ? `WAN · ${wIf}` : '实时采样') : wanState.label);
+    const liveLbl = agg ? `多线汇总 · ${agg.ports.join(' + ')}` : (wIf ? `WAN · ${wIf}` : '实时采样');
+    setBadge(bdg, wanState.tone === 'ok' ? 'info' : wanState.tone, wanState.up && wanState.tone === 'ok' ? liveLbl : wanState.label);
   }
 
   function updateQos(cfg) {
@@ -177,14 +198,17 @@ export function createTrafficCardCtrl(ctx, getVerdict) {
   }
 
   function update(ov) {
-    updateBadge(ov);
+    const agg = aggregateMultiWanTraffic(ov, typeof getWanIfaces === 'function' ? getWanIfaces() : null);
+    updateBadge(ov, agg);
     const m = extractSys(ov), wan = ov?.home?.wan || {};
-    const s = syncTraffic(ov), last = s[s.length - 1] || { rx: 0, tx: 0 };
-    const rates = wanRates(ov);
+    const s = syncTraffic(ov, agg), last = s[s.length - 1] || { rx: 0, tx: 0 };
+    const rates = agg ? { down: agg.rx_bps, up: agg.tx_bps } : wanRates(ov);
+    const rxTotal = agg && agg.rx_bytes > 0 ? agg.rx_bytes : wan.rx_bytes;
+    const txTotal = agg && agg.tx_bytes > 0 ? agg.tx_bytes : wan.tx_bytes;
     const shown = (n) => (n == null ? { val: '--', unit: '' } : fmtSpeedPair(n));
     const dn = shown(rates.down), up = shown(rates.up);
-    txt(kDl.v, dn.val); txt(kDl.u, dn.unit); kDl.el.title = `累计 ${fmtBytes(wan.rx_bytes)}`;
-    txt(kUl.v, up.val); txt(kUl.u, up.unit); kUl.el.title = `累计 ${fmtBytes(wan.tx_bytes)}`;
+    txt(kDl.v, dn.val); txt(kDl.u, dn.unit); kDl.el.title = `累计 ${fmtBytes(rxTotal)}`;
+    txt(kUl.v, up.val); txt(kUl.u, up.unit); kUl.el.title = `累计 ${fmtBytes(txTotal)}`;
 
     pts = s.length >= 2 ? s : [{ rx: last.rx, tx: last.tx, ts: '' }, { rx: last.rx, tx: last.tx, ts: '' }];
     let pRx = 0, pTx = 0;
@@ -195,12 +219,16 @@ export function createTrafficCardCtrl(ctx, getVerdict) {
     const yAt = (v) => pT + (1 - Math.min(1, v / maxV)) * (baseY - pT);
     cDl = pts.map((p, i) => [xAt(i), yAt(p.rx)]); cUl = pts.map((p, i) => [xAt(i), yAt(p.tx)]);
     setP(dlL, dlA, cDl); setP(ulL, ulA, cUl);
-    const t1 = fmtSpeedPair(maxV), t2 = fmtSpeedPair(maxV / 2);
-    txt(sTop, `${t1.val} ${t1.unit}`); txt(sMid, `${t2.val} ${t2.unit}`);
+    const fmtAxisTick = (bps) => {
+      const p = fmtSpeedPair(bps);
+      const v = String(p.val || '').replace(/(\.\d*?)0+$/, '$1').replace(/\.$/, '');
+      return `${v} ${p.unit}`;
+    };
+    txt(sTop, fmtAxisTick(maxV)); txt(sMid, fmtAxisTick(maxV / 2));
     const pkD = fmtSpeedPair(pRx), pkU = fmtSpeedPair(pTx);
     waveBox.title = `窗口峰值 ↓ ${pkD.val} ${pkD.unit} / ↑ ${pkU.val} ${pkU.unit}`;
-    txt(statTotalVal, `↓ ${fmtBytes(wan.rx_bytes)} / ↑ ${fmtBytes(wan.tx_bytes)}`);
-    txt(statPeakVal, `↓ ${pkD.val}${pkD.unit} / ↑ ${pkU.val}${pkU.unit}`);
+    txt(statTotalVal, `↓ ${fmtBytes(rxTotal)} / ↑ ${fmtBytes(txTotal)}`);
+    txt(statPeakVal, `↓ ${pkD.val} ${pkD.unit} / ↑ ${pkU.val} ${pkU.unit}`);
     txt(statConnVal, `${m.ctTot} 条`);
     if (ov?.sqm_live?.config && !qosCfg) updateQos(ov.sqm_live.config);
     if (idx >= 0) show(Math.min(idx, pts.length - 1));

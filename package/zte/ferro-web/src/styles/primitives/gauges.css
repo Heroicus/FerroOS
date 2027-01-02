@@ -1,84 +1,147 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
-/* FerroOS 6.5.0 — Primitives: Radial Donut Gauges, CPU Core Rail, Engine Chips & Thermals */
+/* FerroOS 7.0.3 — Primitives: Virgin Compact Micro-Rings, Multi-Core Spectrum & Engine Chips */
 
 .gauge-panel {
   display: flex;
   flex-direction: column;
   justify-content: space-between;
-  gap: 10px;
+  gap: 11px;
   width: 100%;
   height: 100%;
   container-type: inline-size;
 }
+
+/* Overview Compact Virgin Layout: Full-Width CPU + Multi-Core Spectrum Row, 2-Col Memory & NPU Below */
 .ring-grid {
   display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
+  grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 10px;
-  align-items: start;
-  padding: 2px 0;
+  align-items: stretch;
 }
+.gauge-panel.is-expanded .ring-grid {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  align-items: start;
+}
+
 .gauge-button {
-  --dial: 92px;
+  --dial: 48px;
   appearance: none;
   display: grid;
   width: 100%;
-  grid-template-columns: minmax(0, 1fr);
-  justify-items: center;
-  align-content: start;
-  gap: 7px;
   min-width: 0;
-  padding: 8px 6px;
+  padding: 11px 13px;
   border: 1px solid transparent;
   border-radius: var(--r-md);
-  background: transparent;
+  background: var(--el-1-well);
   color: var(--ink-1);
   font: inherit;
+  text-align: left;
   cursor: pointer;
   overflow: hidden;
-  transition: background-color 0.14s ease, border-color 0.14s ease;
+  transition: background-color 0.16s ease, border-color 0.16s ease, box-shadow 0.2s ease, transform 0.18s var(--spring);
 }
 .gauge-button:hover {
-  background-color: var(--el-1-well);
+  background: var(--el-1-card);
   border-color: var(--el-1-border);
+  box-shadow: 0 10px 26px -8px rgba(20, 82, 245, 0.11), 0 2px 6px rgba(15, 35, 95, 0.03);
+  transform: translateY(-1px);
 }
+:root[data-theme="dark"] .gauge-button:hover {
+  background: #162236;
+  border-color: var(--el-1-border-strong);
+  box-shadow: 0 12px 28px -8px rgba(0, 0, 0, 0.45);
+}
+
+/* Compact Overview Tiles (Memory & NPU): Crisp Micro-Ring + Large Bold Value + Restrained Subline */
+.gauge-panel:not(.is-expanded) .gauge-button {
+  grid-template-columns: minmax(0, 1fr);
+  justify-items: start;
+  align-content: center;
+  gap: 5px;
+}
+.gauge-panel:not(.is-expanded) .gauge-cpu {
+  grid-column: 1 / -1;
+  grid-template-columns: auto auto minmax(0, 1fr);
+  grid-template-rows: auto auto;
+  grid-template-areas:
+    "title note cores"
+    "ring  ring cores";
+  align-items: center;
+  column-gap: 10px;
+  row-gap: 6px;
+}
+.gauge-panel:not(.is-expanded) .gauge-cpu > .gauge-title { grid-area: title; }
+.gauge-panel:not(.is-expanded) .gauge-cpu > .gauge-note {
+  grid-area: note;
+  text-align: left;
+  padding-right: 8px;
+}
+.gauge-panel:not(.is-expanded) .gauge-cpu > .ring-gauge { grid-area: ring; }
+.gauge-panel:not(.is-expanded) .gauge-cpu > .cpu-cores {
+  grid-area: cores;
+  justify-self: stretch;
+  align-self: center;
+  margin-left: 8px;
+  padding-left: 14px;
+  border-left: 1px solid var(--el-1-hairline);
+}
+
+/* Compact Micro-Ring + Virgin High-Contrast KPI Number Side-by-Side */
 .ring-gauge {
   position: relative;
-  display: inline-grid;
-  width: var(--dial, 92px);
+  display: inline-flex;
+  align-items: center;
+  gap: 11px;
+  width: auto;
   max-width: 100%;
-  aspect-ratio: 1;
-  place-items: center;
   color: var(--ring-blue);
-  border-radius: 50%;
   font-variant-numeric: tabular-nums;
-  container-type: inline-size;
 }
-.ring-gauge svg { display: block; position: absolute; inset: 0; width: 100%; height: 100%; overflow: visible; }
+.ring-gauge svg {
+  display: block;
+  position: static;
+  width: var(--dial, 48px);
+  height: var(--dial, 48px);
+  flex: none;
+  overflow: visible;
+}
 .ring-track { stroke: var(--ring-rail); }
 .ring-arc { transition: stroke-dasharray 0.52s var(--spring), stroke-dashoffset 0.52s var(--spring), opacity 0.25s ease; }
 .ring-number {
   position: relative;
   font-family: var(--font-sans);
-  font-size: 19px;
-  font-weight: 700;
+  font-size: 25px;
+  font-weight: 750;
   line-height: 1;
-  letter-spacing: -0.03em;
+  letter-spacing: -0.04em;
   color: var(--ink-1);
   font-variant-numeric: tabular-nums;
 }
+.gauge-cpu .ring-number { font-size: 27px; }
 .gauge-memory .ring-gauge { color: var(--ring-mint); }
 .ring-gauge[data-known="false"],
 .ring-gauge[data-known="false"] .ring-number { color: var(--ink-3); }
 .gauge-button[data-warning="true"] .ring-number,
 .gauge-button[data-warning="true"] .gauge-note { color: var(--warn-text); }
-.gauge-title { font-size: var(--t-caption); font-weight: var(--fw-semi); color: var(--ink-3); line-height: 1.25; }
+
+.gauge-title {
+  font-size: var(--t-micro);
+  font-weight: var(--fw-semi);
+  color: var(--ink-3);
+  line-height: 1.3;
+  letter-spacing: 0.01em;
+}
 .gauge-note {
   font-size: var(--t-micro);
   font-weight: var(--fw-med);
-  color: var(--ink-2);
+  color: var(--ink-3);
   line-height: 1.35;
-  text-align: center;
+  text-align: left;
   font-variant-numeric: tabular-nums;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 .gauge-note:empty { display: none; }
 .gauge-note[data-allocation]:not([data-allocation=""]) {
@@ -99,117 +162,234 @@
   border-radius: 50%;
   margin-right: 5px;
 }
-.allocation-used::before { background: #2563EB; }
-.allocation-available::before { background: #10B981; }
-.allocation-reserved::before { background: #8B5CF6; }
+.allocation-used::before { background: var(--accent); }
+.allocation-available::before { background: var(--ok); }
+.allocation-reserved::before { background: var(--violet); }
 
-/* Expanded Resources View: Compact 100px Dials */
-.is-expanded .gauge-button { --dial: 100px; }
+/* Expanded Resources View Aligns with Virgin Micro-Ring + Large KPI; Traffic NPU Keeps Centered Donut */
+.is-expanded .gauge-button {
+  --dial: 52px;
+  justify-items: start;
+  text-align: left;
+  gap: 8px;
+  padding: 13px 14px;
+  background: var(--el-1-well);
+}
+.is-expanded .ring-gauge {
+  display: inline-flex;
+  align-items: center;
+  gap: 12px;
+}
+.is-expanded .ring-gauge svg {
+  position: static;
+  width: var(--dial, 52px);
+  height: var(--dial, 52px);
+  flex: none;
+}
+.is-expanded .ring-number { font-size: 26px; }
 .is-expanded .gauge-title { font-size: 13px; color: var(--ink-3); }
-.is-expanded .gauge-note { font-size: var(--t-caption); }
+.is-expanded .gauge-note { font-size: var(--t-micro); text-align: left; white-space: normal; }
+.is-expanded .gauge-note[data-allocation]:not([data-allocation=""]) { justify-content: flex-start; }
 
-/* Per-Core Frequency & Load Telemetry Inside BUTTON.gauge-cpu */
+.npu-instruments .ring-gauge {
+  --dial: 82px;
+  display: inline-grid;
+  width: var(--dial, 82px);
+  aspect-ratio: 1;
+  place-items: center;
+  gap: 0;
+  border-radius: 50%;
+}
+.npu-instruments .ring-gauge svg {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+}
+.npu-instruments .ring-number { font-size: 18px; }
+
+/* Multi-Core Telemetry Strip (2-4 Cores Horizontal Micro-Meters | >4 Cores Live Spectrum Array) */
 .cpu-cores {
   display: grid;
-  grid-template-columns: minmax(0, 1fr);
-  gap: 3px;
-  width: min(100%, 152px);
-  margin-top: -2px;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px;
+  width: 100%;
+  min-width: 0;
   font-variant-numeric: tabular-nums;
 }
 .cpu-cores[hidden] { display: none; }
 .cpu-cores[data-layout="quad"] {
   grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 3px 4px;
-  width: 100%;
+  gap: 5px;
+}
+.is-expanded .cpu-cores[data-layout="dual"] {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
   max-width: 248px;
 }
-.cpu-cores[data-layout="octa"] {
-  grid-template-columns: repeat(4, minmax(0, 1fr));
-  gap: 3px 4px;
-  width: 100%;
-  max-width: 344px;
+.is-expanded .cpu-cores[data-layout="quad"] {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  max-width: 268px;
 }
-.cpu-cores[data-layout="summary"] { width: min(100%, 160px); }
-.is-expanded .cpu-cores[data-layout="dual"] {
-  grid-template-columns: repeat(2, minmax(0, auto));
-  gap: 5px;
-  width: auto;
-  max-width: 100%;
-}
-.is-expanded .cpu-cores[data-layout="quad"] { max-width: 268px; gap: 4px 5px; }
+
 .cpu-core-item {
+  position: relative;
+  overflow: hidden;
   display: flex;
   align-items: baseline;
   justify-content: space-between;
-  column-gap: 5px;
-  padding: 2px 7px;
-  border-radius: var(--r-xs);
-  background: var(--el-1-well);
+  column-gap: 6px;
+  padding: 6px 9px 9px;
+  border-radius: var(--r-sm);
+  background: var(--el-1-card);
   border: 1px solid var(--el-1-hairline);
   font-size: var(--t-micro);
   line-height: 1.3;
   white-space: nowrap;
-  flex: none;
+  min-width: 0;
   transition: background-color 0.14s ease, border-color 0.14s ease;
 }
-.gauge-button:hover .cpu-core-item { background: var(--el-1-card); border-color: var(--el-1-border); }
-.cpu-core-id { font-family: var(--font-mono); font-size: var(--t-micro); font-weight: var(--fw-semi); color: var(--ink-3); min-width: 2ch; }
-.cpu-core-freq { flex: 1 1 auto; font-weight: var(--fw-semi); color: var(--ink-1); text-align: center; }
-.cpu-core-pct { min-width: 3ch; font-size: var(--t-micro); font-weight: var(--fw-med); color: var(--ink-3); text-align: right; }
+:root[data-theme="dark"] .cpu-core-item {
+  background: rgba(15, 23, 42, 0.56);
+}
+.gauge-button:hover .cpu-core-item {
+  border-color: var(--el-1-border);
+}
+.cpu-core-id { font-family: var(--font-mono); font-size: var(--t-micro); font-weight: var(--fw-semi); color: var(--ink-3); flex: none; }
+.cpu-core-freq { flex: 1 1 auto; font-weight: var(--fw-semi); color: var(--ink-1); text-align: center; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.cpu-core-pct { font-family: var(--font-mono); font-size: var(--t-micro); font-weight: 700; color: var(--accent); text-align: right; flex: none; }
 .cpu-core-item[data-has-pct="0"] .cpu-core-freq { text-align: right; }
 .cpu-core-item[data-has-freq="0"] .cpu-core-pct { flex: 1 1 auto; }
-.cpu-core-item[data-tone="warn"] .cpu-core-pct { color: var(--warn-text); font-weight: var(--fw-semi); }
-.cpu-core-item[data-tone="danger"] .cpu-core-pct { color: var(--danger-text); font-weight: 700; }
+.cpu-core-item[data-tone="warn"] .cpu-core-pct { color: var(--warn-text); }
+.cpu-core-item[data-tone="danger"] .cpu-core-pct { color: var(--danger-text); }
 .cpu-core-freq:empty,
 .cpu-core-pct:empty { display: none; }
 
-/* Mobile & Narrow Container: CPU Full-Width Row + Internal Horizontal Cores Rail */
-@container (max-width: 500px) {
-  .gauge-panel > .ring-grid {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-    gap: 8px;
+/* Bottom 3px Micro-Load Bar Inside Each 2-4 Core Capsule */
+.cpu-core-meter {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  height: 3px;
+  background: var(--bar-track);
+  overflow: hidden;
+  pointer-events: none;
+}
+.cpu-core-meter > i {
+  display: block;
+  height: 100%;
+  width: 0%;
+  border-radius: 0 var(--r-pill) var(--r-pill) 0;
+  background: var(--accent);
+  transition: width 0.32s var(--spring), background-color 0.2s ease;
+}
+.cpu-core-item[data-tone="warn"] .cpu-core-meter > i { background: var(--warn); }
+.cpu-core-item[data-tone="danger"] .cpu-core-meter > i { background: var(--danger); }
+
+/* >4 Cores (8/12/16/24-Core Soft-Router) Live Vertical Spectrum Bar Array */
+.cpu-cores[data-layout="spectrum"] {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  width: 100%;
+  min-width: 0;
+}
+.is-expanded .cpu-cores[data-layout="spectrum"] { max-width: 280px; }
+.cpu-spectrum-bars {
+  display: flex;
+  align-items: flex-end;
+  gap: 3px;
+  height: 30px;
+  width: 100%;
+  padding: 3px 4px;
+  border-radius: var(--r-sm);
+  background: var(--el-1-card);
+  border: 1px solid var(--el-1-hairline);
+}
+:root[data-theme="dark"] .cpu-spectrum-bars { background: rgba(15, 23, 42, 0.56); }
+.cpu-spectrum-bar {
+  flex: 1 1 0;
+  min-width: 3px;
+  max-width: 12px;
+  height: 100%;
+  display: flex;
+  align-items: flex-end;
+  border-radius: 3px;
+  background: var(--bar-track);
+  overflow: hidden;
+  transition: transform 0.14s ease;
+}
+.cpu-spectrum-bar:hover { transform: scaleY(1.06); }
+.cpu-spectrum-bar > i {
+  display: block;
+  width: 100%;
+  height: 14%;
+  border-radius: 3px;
+  background: linear-gradient(180deg, var(--accent) 0%, color-mix(in srgb, var(--accent) 72%, var(--cyan)) 100%);
+  transition: height 0.28s var(--spring), background 0.2s ease;
+}
+.cpu-spectrum-bar[data-tone="warn"] > i { background: var(--warn); }
+.cpu-spectrum-bar[data-tone="danger"] > i { background: var(--danger); }
+
+.cpu-spectrum-meta {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: var(--t-micro);
+  line-height: 1.3;
+  color: var(--ink-3);
+  padding: 0 2px;
+}
+.cpu-spectrum-meta .cpu-core-id { color: var(--ink-1); font-weight: 700; }
+.cpu-spectrum-meta .cpu-core-freq { color: var(--ink-3); font-weight: var(--fw-med); text-align: left; }
+.cpu-spectrum-meta .cpu-core-pct { color: var(--accent); font-weight: var(--fw-semi); }
+
+/* Narrow Container & Mobile Responsive Adaptation (Never Squeezes Multi-Core Rail) */
+@container (max-width: 460px) {
+  .gauge-panel:not(.is-expanded) .gauge-cpu {
+    grid-template-columns: auto minmax(0, 1fr);
+    grid-template-rows: auto auto auto;
+    grid-template-areas:
+      "title note"
+      "ring  ring"
+      "cores cores";
+    row-gap: 6px;
   }
-  .gauge-panel > .ring-grid > .gauge-cpu { grid-column: 1 / -1; }
-  .gauge-panel > .ring-grid .gauge-button { --dial: 82px; gap: 5px; padding: 6px 4px; }
-  .gauge-panel .ring-number { font-size: 16px; }
-  .gauge-panel .gauge-cpu .cpu-cores {
-    display: flex;
-    flex-wrap: nowrap;
-    align-items: center;
-    justify-content: safe center;
-    gap: 5px;
-    width: 100%;
-    max-width: 100%;
-    overflow-x: auto;
-    scrollbar-width: none;
-    overscroll-behavior-x: contain;
-    -webkit-overflow-scrolling: touch;
-    margin-top: 2px;
-    padding: 1px 2px;
+  .gauge-panel:not(.is-expanded) .gauge-cpu > .cpu-cores {
+    margin-left: 0;
+    padding-left: 0;
+    padding-top: 8px;
+    border-left: 0;
+    border-top: 1px solid var(--el-1-hairline);
   }
-  .gauge-panel .gauge-cpu .cpu-cores::-webkit-scrollbar { display: none; }
-  .gauge-panel .gauge-cpu .cpu-core-item { flex: 0 0 auto; padding: 3px 8px; column-gap: 6px; }
+  .gauge-panel:not(.is-expanded) .gauge-button { --dial: 42px; padding: 10px 11px; }
+  .gauge-panel:not(.is-expanded) .ring-number { font-size: 21px; }
+  .gauge-panel:not(.is-expanded) .gauge-cpu .ring-number { font-size: 23px; }
+  .gauge-panel:not(.is-expanded) .ring-gauge { gap: 8px; }
+  .gauge-panel.is-expanded > .ring-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .gauge-panel.is-expanded > .ring-grid > .gauge-cpu { grid-column: 1 / -1; }
   .gauge-panel .gauge-memory .gauge-note[data-allocation]:not([data-allocation=""]) { white-space: normal; }
 }
 
-/* Single Authoritative Engine Chips Row */
+/* Single Authoritative Engine Chips Row (Capability-driven: adapts cleanly to 1..N engines) */
 .engine-row {
   display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 132px), 1fr));
   gap: 8px;
   margin-top: auto;
   padding-top: 10px;
   border-top: 1px solid var(--el-1-hairline);
 }
-.engine-row.is-4 { grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 6px; }
+.engine-row:empty { display: none; }
+.engine-row.is-4 { grid-template-columns: repeat(auto-fit, minmax(min(100%, 112px), 1fr)); gap: 6px; }
 .engine-chip {
   appearance: none;
   min-width: 0;
   width: 100%;
   padding: 8px 10px;
   border-radius: var(--r-sm);
-  border: 1px solid var(--el-1-border);
+  border: 1px solid transparent;
   background: var(--el-1-well);
   color: var(--ink-1);
   font-size: var(--t-caption);
@@ -222,9 +402,15 @@
   text-align: center;
   cursor: pointer;
   overflow: hidden;
-  transition: background-color 0.14s ease, border-color 0.14s ease;
+  transition: background-color 0.16s ease, border-color 0.16s ease, box-shadow 0.18s ease, transform 0.16s var(--spring);
 }
-.engine-chip:hover { background: var(--el-1-row-hover); border-color: var(--accent-line); }
+.engine-chip:hover {
+  background: var(--el-1-card);
+  border-color: var(--el-1-border);
+  box-shadow: 0 6px 16px -6px rgba(15, 35, 95, 0.08);
+  transform: translateY(-1px);
+}
+:root[data-theme="dark"] .engine-chip:hover { background: #162236; border-color: var(--el-1-border-strong); }
 .engine-chip b { font-weight: var(--fw-semi); color: var(--ink-1); }
 .engine-chip span { color: var(--ink-3); font-size: var(--t-micro); }
 .engine-chip[data-tone="warn"] span { color: var(--warn-text); }
@@ -235,10 +421,10 @@
   flex-wrap: nowrap;
   align-items: flex-start;
   text-align: left;
-  gap: 2px;
-  padding: 7px 9px;
+  gap: 3px;
+  padding: 8px 8px;
 }
-.engine-row.is-4 .engine-chip-head { display: flex; align-items: center; gap: 5px; width: 100%; min-width: 0; }
+.engine-row.is-4 .engine-chip-head { display: flex; align-items: center; gap: 4px; width: 100%; min-width: 0; }
 .engine-row.is-4 .engine-chip b,
 .engine-row.is-4 .engine-chip span {
   display: block;
@@ -248,27 +434,15 @@
   overflow: hidden;
   text-overflow: ellipsis;
 }
-.engine-row.is-4 .engine-chip span { color: var(--ink-2); }
+.engine-row.is-4 .engine-chip span { color: var(--ink-3); }
 
-/* Thermals & Resource Segments */
-.thermal-strip {
-  display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
-  gap: 10px;
-  padding: 8px 10px;
-  border-radius: var(--r-md);
-  background: var(--el-1-well);
-  border: 1px solid var(--el-1-border);
-}
-.therm-top { display: flex; align-items: baseline; justify-content: space-between; gap: 4px; font-size: var(--t-micro); }
-.therm-bar,
+/* Resource Segments */
 .pbar { width: 100%; height: 5px; border-radius: var(--r-pill); background: var(--bar-track); overflow: hidden; }
-.therm-bar { height: 4px; }
 .pbar > * { display: block; height: 100%; border-radius: var(--r-pill); transition: width 0.3s var(--spring); }
 .res-link { border: 0; background: none; color: var(--accent); font-size: var(--t-micro); font-weight: var(--fw-semi); padding: 0; white-space: nowrap; }
-.res-pill { padding: 8px 11px; border-radius: var(--r-md); background: var(--el-1-row); border: 1px solid var(--el-1-border); min-width: 0; }
+.res-pill { padding: 8px 11px; border-radius: var(--r-md); background: var(--el-1-row); border: 1px solid var(--el-1-hairline); min-width: 0; }
 .res-pill span { display: block; font-size: var(--t-micro); color: var(--ink-3); }
-.res-pill strong { display: block; font-size: 15px; font-weight: 700; color: var(--ink-1); margin-top: 2px; }
+.res-pill strong { display: block; font-size: 16px; font-weight: 700; color: var(--ink-1); margin-top: 2px; }
 .res-segbar { height: 9px; border-radius: var(--r-pill); background: var(--bar-track); overflow: hidden; display: flex; gap: 2px; }
 .res-segbar > i { display: block; height: 100%; transition: width 0.25s ease; }
 .res-legend { display: flex; flex-wrap: wrap; gap: 7px 12px; font-size: var(--t-micro); color: var(--ink-2); }

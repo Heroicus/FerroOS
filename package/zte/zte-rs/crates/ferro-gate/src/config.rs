@@ -446,9 +446,15 @@ impl GateConfig {
         let pkg = UciPackage::parse(raw);
         let mut cfg = Self::default();
 
+        let mut seen_global = false;
+        let mut seen_canonical_sec = false;
         for sec in pkg.sections() {
             match sec.stype() {
                 "global" => {
+                    if seen_global {
+                        return Err("duplicate 'global' section in /etc/config/ferro_gate".to_string());
+                    }
+                    seen_global = true;
                     cfg.global.enabled = opt_bool(sec, "enabled", false);
                     cfg.global.max_conns = opt_u32(sec, "max_conns", 256).clamp(16, MAX_CONNS_CEILING);
                     if let Some(s) = opt_str(sec, "metrics_sock") {
@@ -565,6 +571,13 @@ impl GateConfig {
                     cfg.stuns.push(st);
                 }
                 "sec" => {
+                    let is_canonical = sec.name.as_deref() == Some("sec");
+                    if seen_canonical_sec && !is_canonical {
+                        continue;
+                    }
+                    if is_canonical {
+                        seen_canonical_sec = true;
+                    }
                     cfg.sec.ips_enabled = opt_bool(sec, "ips_enabled", false);
                     cfg.sec.ban_ttl_sec = opt_u32(sec, "ban_ttl_sec", 3600).clamp(60, 86_400 * 7);
                     cfg.sec.ssh_bruteforce_limit = opt_u32(sec, "ssh_bruteforce_limit", 6).min(1000);
@@ -611,7 +624,7 @@ impl GateConfig {
         );
         out.push('\n');
 
-        out.push_str("config sec 'main'\n");
+        out.push_str("config sec 'sec'\n");
         push_opt(&mut out, "ips_enabled", if self.sec.ips_enabled { "1" } else { "0" });
         push_opt(&mut out, "ban_ttl_sec", &self.sec.ban_ttl_sec.to_string());
         push_opt(
@@ -840,13 +853,18 @@ impl GateConfig {
             return Err(format!("too many stun rules (max {MAX_STUN_RULES})"));
         }
 
+        let mut all_section_ids = BTreeSet::from(["main".to_string(), "sec".to_string()]);
         let mut lid_set = BTreeSet::new();
         let mut used_ports = BTreeSet::new();
         for l in &self.listeners {
             validate_uci_id(&l.id, "listener.id")?;
-            if !lid_set.insert(l.id.clone()) {
-                return Err(format!("duplicate listener id '{}'", l.id));
+            if !all_section_ids.insert(l.id.clone()) {
+                return Err(format!(
+                    "listener id '{}' conflicts with reserved ('main'/'sec') or existing section id",
+                    l.id
+                ));
             }
+            lid_set.insert(l.id.clone());
             if l.port == 0 {
                 return Err(format!("listener '{}' port must be 1..=65535", l.id));
             }
@@ -876,13 +894,18 @@ impl GateConfig {
             }
         }
 
-        let mut sid_set = BTreeSet::new();
         for s in &self.sites {
             validate_uci_id(&s.id, "site.id")?;
-            if !sid_set.insert(s.id.clone()) {
-                return Err(format!("duplicate site id '{}'", s.id));
+            if !all_section_ids.insert(s.id.clone()) {
+                return Err(format!(
+                    "site id '{}' conflicts with reserved ('main'/'sec') or existing section id",
+                    s.id
+                ));
             }
-            if !s.listener_id.is_empty() && !lid_set.contains(&s.listener_id) {
+            if s.listener_id.trim().is_empty() {
+                return Err(format!("site '{}' requires non-empty listener_id", s.id));
+            }
+            if !lid_set.contains(&s.listener_id) {
                 return Err(format!(
                     "site '{}' references unknown listener '{}'",
                     s.id, s.listener_id
@@ -965,11 +988,13 @@ impl GateConfig {
             }
         }
 
-        let mut aid_set = BTreeSet::new();
         for a in &self.acme {
             validate_uci_id(&a.id, "acme.id")?;
-            if !aid_set.insert(a.id.clone()) {
-                return Err(format!("duplicate acme id '{}'", a.id));
+            if !all_section_ids.insert(a.id.clone()) {
+                return Err(format!(
+                    "acme id '{}' conflicts with reserved ('main'/'sec') or existing section id",
+                    a.id
+                ));
             }
             if a.enabled && a.domains.is_empty() {
                 return Err(format!("acme '{}' requires at least one domain", a.id));
@@ -990,11 +1015,13 @@ impl GateConfig {
             }
         }
 
-        let mut stid_set = BTreeSet::new();
         for st in &self.stuns {
             validate_uci_id(&st.id, "stun.id")?;
-            if !stid_set.insert(st.id.clone()) {
-                return Err(format!("duplicate stun id '{}'", st.id));
+            if !all_section_ids.insert(st.id.clone()) {
+                return Err(format!(
+                    "stun id '{}' conflicts with reserved ('main'/'sec') or existing section id",
+                    st.id
+                ));
             }
             if st.listen_port == 0 || st.target_port == 0 {
                 return Err(format!("stun '{}' ports must be 1..=65535", st.id));
@@ -1047,6 +1074,55 @@ impl GateConfig {
         }
 
         Ok(())
+    }
+
+    /// Generate a package-wide unique valid UCI section ID reserving `"main"` and `"sec"` and
+    /// avoiding collisions with all existing `listener`, `site`, `acme`, and `stun` IDs.
+    pub fn generate_unique_section_id(&self, prefix: &str) -> String {
+        let mut used: BTreeSet<String> = BTreeSet::from(["main".to_string(), "sec".to_string()]);
+        for l in &self.listeners {
+            used.insert(l.id.clone());
+        }
+        for s in &self.sites {
+            used.insert(s.id.clone());
+        }
+        for a in &self.acme {
+            used.insert(a.id.clone());
+        }
+        for st in &self.stuns {
+            used.insert(st.id.clone());
+        }
+
+        let clean: String = prefix
+            .trim()
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        let base = if clean.is_empty() {
+            "item".to_string()
+        } else {
+            clean.chars().take(40).collect()
+        };
+        if !used.contains(&base) {
+            return base;
+        }
+        let mut n = 1usize;
+        loop {
+            let suffix = format!("_{n}");
+            let max_prefix = 48usize.saturating_sub(suffix.len());
+            let stem: String = base.chars().take(max_prefix).collect();
+            let cand = format!("{stem}{suffix}");
+            if !used.contains(&cand) {
+                return cand;
+            }
+            n += 1;
+        }
     }
 
     /// Write sanitized JSON representation (secrets redacted to booleans).
@@ -1402,6 +1478,40 @@ mod tests {
         let rendered = cfg.render_uci();
         let parsed = GateConfig::parse_uci(&rendered).unwrap();
         assert_eq!(parsed, cfg);
+        assert!(rendered.contains("config global 'main'\n"));
+        assert!(rendered.contains("config sec 'sec'\n"));
+        assert!(!rendered.contains("config sec 'main'\n"));
+    }
+
+    #[test]
+    fn uci_parser_loads_both_legacy_sec_main_and_canonical_sec_sec() {
+        let legacy = "\
+config global 'main'
+\toption enabled '1'
+\toption max_conns '128'
+
+config sec 'main'
+\toption ips_enabled '1'
+\toption ban_ttl_sec '1800'
+\tlist protected_port '22'
+\tlist protected_port '443'
+";
+        let canonical = legacy.replace("config sec 'main'", "config sec 'sec'");
+        let parsed_legacy = GateConfig::parse_uci(legacy).expect("legacy sec 'main' must parse");
+        let parsed_canonical =
+            GateConfig::parse_uci(&canonical).expect("canonical sec 'sec' must parse");
+        assert_eq!(parsed_legacy, parsed_canonical);
+        assert!(parsed_legacy.global.enabled);
+        assert_eq!(parsed_legacy.global.max_conns, 128);
+        assert!(parsed_legacy.sec.ips_enabled);
+        assert_eq!(parsed_legacy.sec.ban_ttl_sec, 1800);
+        assert_eq!(parsed_legacy.sec.protected_ports, vec![22, 443]);
+
+        // Re-rendering always emits unique canonical section names
+        let rendered = parsed_legacy.render_uci();
+        assert!(rendered.contains("config global 'main'\n"));
+        assert!(rendered.contains("config sec 'sec'\n"));
+        assert!(!rendered.contains("config sec 'main'\n"));
     }
 
     #[test]
@@ -1423,5 +1533,75 @@ mod tests {
             ..ListenerConfig::default()
         });
         assert!(cfg2.validate().is_err());
+    }
+
+    #[test]
+    fn validate_enforces_package_uniqueness_reserves_main_sec_empty_listener_and_dup_global() {
+        // 1. Reserve "main" and "sec" across listener/site/acme/stun
+        for reserved in ["main", "sec"] {
+            let mut c = GateConfig::default();
+            c.listeners.push(ListenerConfig {
+                id: reserved.to_string(),
+                port: 8443,
+                ..ListenerConfig::default()
+            });
+            assert!(c.validate().is_err(), "listener id '{reserved}' must fail");
+        }
+
+        let mut c_base = GateConfig::default();
+        c_base.listeners.push(ListenerConfig {
+            id: "l_web".to_string(),
+            port: 8443,
+            ..ListenerConfig::default()
+        });
+
+        // 2. Empty listener_id on site rejected
+        let mut c_empty_lid = c_base.clone();
+        c_empty_lid.sites.push(SiteConfig {
+            id: "s1".to_string(),
+            listener_id: String::new(),
+            mode: SiteMode::Fixed,
+            ..SiteConfig::default()
+        });
+        assert!(c_empty_lid.validate().is_err());
+
+        // 3. Cross-type UCI section id collision rejected (listener vs site, site vs acme, etc.)
+        let mut c_cross = c_base.clone();
+        c_cross.sites.push(SiteConfig {
+            id: "l_web".to_string(),
+            listener_id: "l_web".to_string(),
+            mode: SiteMode::Fixed,
+            ..SiteConfig::default()
+        });
+        assert!(c_cross.validate().is_err());
+
+        let mut c_acme_cross = c_base.clone();
+        c_acme_cross.sites.push(SiteConfig {
+            id: "shared_name".to_string(),
+            listener_id: "l_web".to_string(),
+            mode: SiteMode::Fixed,
+            ..SiteConfig::default()
+        });
+        c_acme_cross.acme.push(AcmeConfig {
+            id: "shared_name".to_string(),
+            enabled: false,
+            ..AcmeConfig::default()
+        });
+        assert!(c_acme_cross.validate().is_err());
+
+        // 4. Unique section ID generator skips reserved and existing package IDs
+        assert_eq!(c_base.generate_unique_section_id("main"), "main_1");
+        assert_eq!(c_base.generate_unique_section_id("sec"), "sec_1");
+        assert_eq!(c_base.generate_unique_section_id("l_web"), "l_web_1");
+
+        // 5. Duplicate global section rejected in parse_uci
+        let dup_global = "\
+config global 'main'
+\toption enabled '1'
+
+config global 'other'
+\toption enabled '0'
+";
+        assert!(GateConfig::parse_uci(dup_global).is_err());
     }
 }

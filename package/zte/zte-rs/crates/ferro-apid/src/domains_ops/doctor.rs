@@ -169,7 +169,15 @@ pub(crate) trait DoctorOps {
 }
 
 /// Run all 6 deterministic checks, compute `0..=100` score, and prioritize fail -> warn -> ok.
+#[cfg(test)]
 pub(crate) fn run_doctor(ops: &dyn DoctorOps) -> DoctorReport {
+    run_doctor_with_board(ops, None)
+}
+
+pub(crate) fn run_doctor_with_board(
+    ops: &dyn DoctorOps,
+    board: Option<&BoardCapabilities>,
+) -> DoctorReport {
     let t0 = monotonic_ms();
     let optical = ops.probe_optical_wan();
     let ipsec = ops.probe_ipsec();
@@ -181,7 +189,7 @@ pub(crate) fn run_doctor(ops: &dyn DoctorOps) -> DoctorReport {
         eval_ipsec_encap(&ipsec),
         eval_pmtu_mss(&ipsec),
         eval_dns_cache(&dns, &ipsec),
-        eval_offload_mlo(&hw),
+        eval_offload_mlo(&hw, board),
         eval_system_health(&hw),
     ];
     let score: u8 = cards.iter().map(|c| c.points).sum::<u8>().min(100);
@@ -386,49 +394,99 @@ fn eval_dns_cache(dns: &DnsFact, ipsec: &IpsecFact) -> DiagnosticCard {
     )
 }
 
-fn eval_offload_mlo(f: &OffloadMloFact) -> DiagnosticCard {
+fn eval_offload_mlo(f: &OffloadMloFact, board: Option<&BoardCapabilities>) -> DiagnosticCard {
+    let has_npu = board.map_or(true, BoardCapabilities::has_npu);
+    let has_wifi = board.map_or(true, |b| b.has_wifi);
+    let is_zte = board.map_or(true, BoardCapabilities::is_zte);
+    let has_mlo = board.map_or(true, |b| b.has_wifi && b.wifi_mlo_supported);
+
+    if !has_npu && !has_wifi {
+        let label = if board.is_some_and(BoardCapabilities::has_flow_offload) {
+            "Linux Flowtable 软件流表已启用"
+        } else {
+            "纯有线软件路由转发"
+        };
+        let ft = if f.flowtable_present {
+            format!("nf_flowtable={} 条（无硬件 NPU，无无线射频）", f.flowtable_total)
+        } else {
+            "当前主板无硬件 NPU 与无线模块，转发状态正常".to_string()
+        };
+        return DiagnosticCard::new(
+            "offload_mlo",
+            "流表卸载与转发",
+            CheckStatus::Ok,
+            10,
+            label,
+            ft,
+        );
+    }
+
     let mut notes = Vec::new();
     let mut fail = false;
-    if f.fw_hw_offload_cfg == Some(false) {
-        notes.push("防火墙硬件流表卸载未启用".to_string());
-    } else if f.flowtable_present && f.flowtable_total >= 10 && f.flowtable_hw == 0 {
-        notes.push(format!("nf_flowtable_hw=0（总流表 {} 条未命中硬件卸载）", f.flowtable_total));
+    if has_npu {
+        if f.fw_hw_offload_cfg == Some(false) {
+            notes.push("防火墙硬件流表卸载未启用".to_string());
+        } else if f.flowtable_present && f.flowtable_total >= 10 && f.flowtable_hw == 0 {
+            notes.push(format!("nf_flowtable_hw=0（总流表 {} 条未命中硬件卸载）", f.flowtable_total));
+        }
     }
-    if f.zte_mlo_fl == Some(true) {
+    if is_zte && f.zte_mlo_fl == Some(true) {
         notes.push("mt7996e zte_mlo_fl=Y（强制主机 TXWI，建议保持 N 原生固件 MLO）".to_string());
     }
-    let pct = if f.wifi_tx_packets >= 100 {
+    let pct = if has_wifi && f.wifi_tx_packets >= 100 {
         f.wifi_tx_failed.saturating_mul(100) / f.wifi_tx_packets
     } else {
         0
     };
-    if pct >= 15 {
-        fail = true;
-        notes.push(format!("Wi-Fi TX 失败率高达 {pct}%（{}/{}）", f.wifi_tx_failed, f.wifi_tx_packets));
-    } else if pct >= 5 {
-        notes.push(format!("Wi-Fi TX 失败率偏高 {pct}%（{}/{}）", f.wifi_tx_failed, f.wifi_tx_packets));
+    if has_wifi {
+        if pct >= 15 {
+            fail = true;
+            notes.push(format!("Wi-Fi TX 失败率高达 {pct}%（{}/{}）", f.wifi_tx_failed, f.wifi_tx_packets));
+        } else if pct >= 5 {
+            notes.push(format!("Wi-Fi TX 失败率偏高 {pct}%（{}/{}）", f.wifi_tx_failed, f.wifi_tx_packets));
+        }
     }
+    let cat = if has_mlo {
+        "硬件卸载与 Wi-Fi 7 MLO"
+    } else if has_wifi {
+        "流表卸载与无线状态"
+    } else {
+        "硬件流表卸载"
+    };
     if fail {
         return DiagnosticCard::new(
-            "offload_mlo", "硬件卸载与 Wi-Fi 7 MLO", CheckStatus::Fail, 0,
-            "Wi-Fi 7 MLO 无线发送异常或高丢包", notes.join("；"),
+            "offload_mlo", cat, CheckStatus::Fail, 0,
+            "无线发送异常或高丢包", notes.join("；"),
         );
     }
     if !notes.is_empty() {
         return DiagnosticCard::new(
-            "offload_mlo", "硬件卸载与 Wi-Fi 7 MLO", CheckStatus::Warn, 5,
-            "硬件卸载或 Wi-Fi 7 MLO 存在优化项", notes.join("；"),
+            "offload_mlo", cat, CheckStatus::Warn, 5,
+            "流表卸载或无线参数存在优化项", notes.join("；"),
         );
     }
-    let mlo = if f.zte_mlo_fl == Some(false) { "zte_mlo_fl=N（原生固件 MLO）" } else { "无线驱动参数正常" };
-    let ft = if f.flowtable_present {
+    let ft = if !has_npu {
+        format!("nf_flowtable 软件加速 {} 条", f.flowtable_total)
+    } else if f.flowtable_present {
         format!("nf_flowtable_hw={}/{}", f.flowtable_hw, f.flowtable_total)
     } else {
         "硬件流表配置正常".to_string()
     };
+    if !has_wifi {
+        return DiagnosticCard::new(
+            "offload_mlo", cat, CheckStatus::Ok, 10,
+            "硬件流表卸载健康（无无线模块）",
+            ft,
+        );
+    }
+    let mlo = if is_zte && f.zte_mlo_fl == Some(false) {
+        "zte_mlo_fl=N（原生固件 MLO）"
+    } else {
+        "无线驱动参数正常"
+    };
     DiagnosticCard::new(
-        "offload_mlo", "硬件卸载与 Wi-Fi 7 MLO", CheckStatus::Ok, 10,
-        "硬件流表卸载与 Wi-Fi 7 MLO 健康",
+        "offload_mlo", cat, CheckStatus::Ok, 10,
+        if has_mlo { "硬件流表卸载与 Wi-Fi 7 MLO 健康" } else { "流表卸载与无线状态健康" },
         format!("{ft}，{mlo}，Wi-Fi TX 失败率 {pct}%"),
     )
 }
@@ -550,7 +608,7 @@ fn discover_primary_wan(sysroot: Option<&Path>) -> (Option<String>, bool) {
         let dev = wan.opt("device").or_else(|| wan.opt("ifname")).unwrap_or("wan");
         return (Some(dev.to_string()), netdev_link_up(sysroot, "pppoe-wan") || netdev_link_up(sysroot, dev));
     }
-    for cand in ["pppoe-wan", "wan", "eth1", "lan1"] {
+    for cand in ["pppoe-wan", "wan", "eth1", "eth0", "enp1s0", "lan1"] {
         if resolve_in_sysroot(sysroot, &format!("/sys/class/net/{cand}")).exists() {
             return (Some(cand.to_string()), netdev_link_up(sysroot, cand));
         }
@@ -580,6 +638,7 @@ fn read_mem_and_zombies(sysroot: Option<&Path>) -> (Option<u64>, u32) {
 struct LiveDoctorOps<'a> {
     sysroot: Option<&'a Path>,
     tx_state_dir: &'a Path,
+    board: &'a BoardCapabilities,
 }
 
 impl LiveDoctorOps<'_> {
@@ -590,7 +649,7 @@ impl LiveDoctorOps<'_> {
 
 impl DoctorOps for LiveDoctorOps<'_> {
     fn probe_optical_wan(&self) -> OpticalWanFact {
-        let has_pon = has_pon_hardware_node(self.sysroot);
+        let has_pon = self.board.has_pon && has_pon_hardware_node(self.sysroot);
         let (wan_iface, wan_up) = discover_primary_wan(self.sysroot);
         let mut fact = OpticalWanFact { has_pon, wan_iface, wan_up, ..Default::default() };
         if has_pon {
@@ -833,7 +892,7 @@ pub fn handle_ops_doctor_get(
     tx_state_dir: &Path,
     board: &BoardCapabilities,
 ) -> HttpResponse {
-    let report = run_doctor(&LiveDoctorOps { sysroot, tx_state_dir });
+    let report = run_doctor_with_board(&LiveDoctorOps { sysroot, tx_state_dir, board }, Some(board));
     HttpResponse::json(200, serialize_doctor_report(&report, board))
 }
 

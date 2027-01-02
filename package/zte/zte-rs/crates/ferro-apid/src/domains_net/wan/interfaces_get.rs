@@ -97,6 +97,15 @@ fn write_iface_entry(
         .and_then(|v| v.parse::<u64>().ok());
 
     let live_addr = live_addrs.get(&live_dev);
+    let live_ipv4 = live_addr
+        .map(|a| a.ipv4.split('/').next().unwrap_or(&a.ipv4).trim().to_string())
+        .filter(|s| !s.is_empty());
+    let live_ipv6 = live_addr
+        .map(|a| a.ipv6.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let live_gw = live_addr
+        .map(|a| a.gateway.trim().to_string())
+        .filter(|s| !s.is_empty());
     let is_static = proto == "static";
     let cfg_ip = sec
         .and_then(|s| s.opt("ipaddr"))
@@ -104,15 +113,13 @@ fn write_iface_entry(
         .map(|s| s.to_string());
     let ubus_ip = ubus_st
         .and_then(|u| u.ipv4_addresses.first())
-        .map(|a| a.split('/').next().unwrap_or(a).to_string());
+        .map(|a| a.split('/').next().unwrap_or(a).to_string())
+        .filter(|s| !s.is_empty());
     let ipaddr = if is_static {
-        cfg_ip.or(ubus_ip)
+        cfg_ip.or(ubus_ip).or(live_ipv4)
     } else {
-        ubus_ip
-            .or_else(|| live_addr.map(|a| a.ipv4.clone()))
-            .or(cfg_ip)
+        ubus_ip.or(live_ipv4).or(cfg_ip)
     }
-    .or_else(|| live_addr.map(|a| a.ipv4.clone()))
     .unwrap_or_default();
     let ipv6addr = ubus_st
         .and_then(|u| u.ipv6_addresses.first().cloned())
@@ -121,7 +128,7 @@ fn write_iface_entry(
                 .filter(|s| !s.is_empty())
                 .map(|s| s.to_string())
         })
-        .or_else(|| live_addr.map(|a| a.ipv6.clone()))
+        .or(live_ipv6)
         .unwrap_or_default();
     let ipv6_prefixes: Vec<String> = ubus_st.map(|u| u.ipv6_pd.clone()).unwrap_or_default();
     let ipv6_pd = ipv6_prefixes.join(", ");
@@ -133,13 +140,10 @@ fn write_iface_entry(
         .filter(|u| !u.gateway.is_empty())
         .map(|u| u.gateway.clone());
     let gateway = if is_static {
-        cfg_gw.or(ubus_gw)
+        cfg_gw.or(ubus_gw).or(live_gw)
     } else {
-        ubus_gw
-            .or_else(|| live_addr.map(|a| a.gateway.clone()))
-            .or(cfg_gw)
+        ubus_gw.or(live_gw).or(cfg_gw)
     }
-    .or_else(|| live_addr.map(|a| a.gateway.clone()))
     .unwrap_or_default();
 
     let is_up = ubus_st.map(|u| u.up).unwrap_or_else(|| {
@@ -332,6 +336,16 @@ pub(super) fn render_wan_interfaces_get(
     board: &BoardCapabilities,
     ubus_map: &BTreeMap<String, super::ubus::UbusIfaceStatus>,
 ) -> HttpResponse {
+    let live_addrs = crate::live_hw::fetch_live_iface_addrs(sysroot);
+    render_wan_interfaces_get_with_addrs(sysroot, board, ubus_map, &live_addrs)
+}
+
+pub(super) fn render_wan_interfaces_get_with_addrs(
+    sysroot: Option<&Path>,
+    board: &BoardCapabilities,
+    ubus_map: &BTreeMap<String, super::ubus::UbusIfaceStatus>,
+    live_addrs: &BTreeMap<String, crate::live_hw::LiveIfaceAddr>,
+) -> HttpResponse {
     let net_raw = fs::read_to_string(resolve_in_sysroot(sysroot, "/etc/config/network"))
         .unwrap_or_default();
     let uci = parse_uci_str(&net_raw);
@@ -344,7 +358,6 @@ pub(super) fn render_wan_interfaces_get(
         .collect();
     let globals_sec = uci.iter().find(|s| s.stype == "globals");
 
-    let live_addrs = crate::live_hw::fetch_live_iface_addrs(sysroot);
     let (iface_to_zone, all_zones) = parse_firewall_zone_map(sysroot);
 
     let mut device_ports_map: BTreeMap<String, Vec<String>> = BTreeMap::new();

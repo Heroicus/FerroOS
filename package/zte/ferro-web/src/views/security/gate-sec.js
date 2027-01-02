@@ -164,6 +164,7 @@ export function createGateSecSection(ctx, track = (fn) => fn()) {
   };
   const resetCells = () => { liveTtlCells = []; };
 
+  const live = (n) => n?.__ferroLive || n;
   const startTicker = () => {
     stopTimer();
     if (!liveTtlCells.length || typeof setInterval !== 'function') return;
@@ -176,7 +177,8 @@ export function createGateSecSection(ctx, track = (fn) => fn()) {
       let activeLeft = 0;
       for (const item of liveTtlCells) {
         const rem = Math.max(0, item.expireAt - nowSec);
-        item.el.textContent = formatTtlCountdown(rem);
+        const cur = live(item.el);
+        if (cur) cur.textContent = formatTtlCountdown(rem);
         if (rem > 0) activeLeft += 1;
       }
       if (activeLeft === 0) stopTimer();
@@ -279,7 +281,7 @@ export function createGateSecSection(ctx, track = (fn) => fn()) {
         },
       ], rows, listTab === 'knocked' ? '当前暂无已通过端口敲门放行的来源 IP' : '当前无动态封禁 IP，网络入站状态良好');
 
-      patchChildren(tableHost, [stk(pills, tbl)]);
+      patchChildren(live(tableHost), [stk(pills, tbl)]);
       startTicker();
     };
     paintList();

@@ -55,7 +55,7 @@ export function normalizeGeneral(gr = {}, ota = {}) {
     loadavg: gr.loadavg || '',
     mem_total_kib: gr.mem_total_kib,
     mem_available_kib: gr.mem_available_kib,
-    cpu_opp_max_mhz: gr.cpu_opp_max_mhz || 1200,
+    cpu_opp_max_mhz: gr.cpu_opp_max_mhz || null,
     cpu_cur_mhz: gr.cpu_cur_mhz,
     soc_temp_millic: gr.soc_temp_millic,
     cpufreq: gr.cpufreq || null,
@@ -103,7 +103,7 @@ export function genCard(ctx, g, genErr, ota, reload, ledRow, onSaved) {
   const dis = isRo(ctx) || Boolean(genErr);
   let dirty = false;
   let saving = false;
-  const hIn = h('input', { class: 'input mono', type: 'text', value: g.hostname, disabled: dis, placeholder: '如 FerroOS-G100S' });
+  const hIn = h('input', { class: 'input mono', type: 'text', value: g.hostname, disabled: dis, placeholder: '如 FerroOS-Gateway' });
   hIn.value = g.hostname;
   const opts = TZS.some((o) => o.z === g.zonename) ? TZS : [{ z: g.zonename, t: g.timezone, l: `${g.zonename} (${g.timezone})` }, ...TZS];
   const zSel = sel(opts.map((o) => [o.z, o.l]), g.zonename, 'select', { disabled: dis });
@@ -195,8 +195,41 @@ export function genCard(ctx, g, genErr, ota, reload, ledRow, onSaved) {
   return card;
 }
 
+function formatBoardTitle(ota = {}, board = {}) {
+  const cleanStr = (v) => {
+    const s = String(v || '').trim();
+    return s && s.toLowerCase() !== 'unknown' ? s : '';
+  };
+  const isBareDtId = (s) => /^[a-z0-9_-]+,[a-z0-9._-]+$/i.test(s) || (s === s.toLowerCase() && /^[a-z0-9-]+$/.test(s));
+  const formatDt = (raw) => {
+    if (!raw) return '';
+    if (/^[a-z0-9_-]+,[a-z0-9._-]+$/i.test(raw)) {
+      const [vendor, dev] = raw.split(',', 2);
+      return `${vendor.toUpperCase()} ${dev.toUpperCase()}`;
+    }
+    if (raw === raw.toLowerCase() && /^[a-z0-9-]+$/.test(raw)) {
+      const compat = cleanStr(ota.compatible || board.compatible);
+      if (compat.includes(',')) {
+        const vendor = compat.split(',', 1)[0].trim();
+        if (vendor) return `${vendor.toUpperCase()} ${raw.toUpperCase()}`;
+      }
+      return raw.toUpperCase();
+    }
+    return raw;
+  };
+
+  const label = cleanStr(ota.board_label || ota.board_name || board.board_name);
+  const model = cleanStr(board.model || ota.model);
+  if (label && !isBareDtId(label)) return label;
+  if (model && !isBareDtId(model)) return model;
+  const fallback = label || model || cleanStr(ota.board_id) || cleanStr(board.board_id) || cleanStr(ota.compatible) || cleanStr(board.compatible);
+  return formatDt(fallback) || '智能网关';
+}
+
 export function createNameplateHero(ctx, { ota, gr, g, oErr, reload, actions = [] }) {
   const ver = fVer(ota.current_version);
+  const heroTitle = formatBoardTitle(ota, ctx.board);
+  const rawBoardId = String(ota.board_id || ctx.board?.board_id || ota.compatible || '').trim();
   let liveHost = gr.hostname;
   let liveZone = gr.zonename;
   let liveUp = g.uptime_sec;
@@ -206,13 +239,15 @@ export function createNameplateHero(ctx, { ota, gr, g, oErr, reload, actions = [
   const fmtMeta = () =>
     [
       liveHost,
+      rawBoardId && rawBoardId.toUpperCase() !== heroTitle.toUpperCase() ? rawBoardId : '',
       liveZone,
       liveUp != null ? `已运行 ${fmtDuration(liveUp)}` : '',
       liveMemA > 0 && liveMemT > 0 ? `可用内存 ${fmtBytes(liveMemA)} / ${fmtBytes(liveMemT)}` : '',
     ]
       .filter(Boolean)
       .join(' · ');
-  const metaEl = h('div', { class: 't-caption t-muted mono' }, fmtMeta());
+  const metaEl = h('div', { class: 't-caption t-muted mono' });
+  metaEl.textContent = fmtMeta();
 
   const el = C(
     null,
@@ -231,7 +266,7 @@ export function createNameplateHero(ctx, { ota, gr, g, oErr, reload, actions = [
             { class: 'ota-hero-copy' },
             row(
               8,
-              h('h2', { class: 'section-title' }, ota.board_label || ota.board_id || ctx.board?.model || 'FerroOS 智能网关'),
+              h('h2', { class: 'section-title', title: rawBoardId || undefined, 'data-board-id': rawBoardId || undefined }, heroTitle),
               B('info', `FerroOS ${ver}`),
               h(
                 'span',
@@ -243,7 +278,7 @@ export function createNameplateHero(ctx, { ota, gr, g, oErr, reload, actions = [
             metaEl
           )
         ),
-        actions.length ? h('div', { class: 'row', style: { gap: '8px', flexWrap: 'wrap' } }, ...actions) : null
+        actions.length ? h('div', { class: 'row' }, ...actions) : null
       )
     )
   );

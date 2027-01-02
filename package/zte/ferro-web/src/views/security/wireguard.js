@@ -3,7 +3,7 @@
 
 import {
   h, copyText, clearEl, renderButton as mkBtn, renderModalActions as mkFoot,
-  fmtBytes, fmtDuration, renderBadge, renderCard, renderDataTable,
+  fmtBytes, fmtDuration, renderBadge, renderCard, renderDataTable, renderEmptyState,
 } from '../../lib/ui-kit.js';
 import { parseSec } from '../../lib/sec-parser.js';
 import {
@@ -38,10 +38,10 @@ function openWgIfaceModal(ctx, ex, list, reload, track = passTrack) {
   const privBox = mkSecret({ label: '接口私钥', placeholder: ex?.has_private_key ? '已保存（留空不变）' : '输入或生成密钥对', hasSaved: Boolean(ex?.has_private_key), savedText: '已配置' });
 
   let genPub = String(ex?.public_key || '');
-  const pubHost = h('div', { class: 'spread sec-panel', style: { display: genPub ? 'flex' : 'none' } });
+  const pubHost = h('div', { class: 'spread sec-panel', hidden: !genPub });
   const paintPub = () => {
     clearEl(pubHost);
-    pubHost.style.display = genPub ? 'flex' : 'none';
+    pubHost.hidden = !genPub;
     if (!genPub) return;
     pubHost.appendChild(h('div', { class: 'sec-break' }, muted('接口公钥'), h('div', { class: 'mono t-caption' }, genPub)));
     pubHost.appendChild(mkBtn('复制公钥', 'btn-sm', () => copyText(ctx, genPub, '已复制公钥')));
@@ -181,10 +181,10 @@ function renderWgWorkbench(ctx, wg, reload, track = passTrack) {
       mkHead(headB('本地隧道接口', ifaces.length ? 'info' : 'muted', `${ifaces.length} 个`), sBtn('+ 新建接口', 'btn-sm btn-primary', () => openWgIfaceModal(ctx, null, ifaces, reload, track), rp || !inst)),
       ifaces.length
         ? stk(h('div', { class: 'sec-wg-mobile-sel' }, mobileSel), h('div', { class: 'sec-wg-list' }, ...listItems))
-        : h('div', { class: 'empty-box' }, '暂无 WireGuard 接口，点击「+ 新建接口」创建本地隧道')
+        : renderEmptyState('暂无 WireGuard 接口', '点击「+ 新建接口」创建本地加密隧道', null, { icon: 'shield' })
     );
 
-    const ifaceDetail = activeIface ? h('div', { class: 'sec-panel stack', style: { gap: '8px' } },
+    const ifaceDetail = activeIface ? h('div', { class: 'sec-panel stack-sm' },
       spread(
         rowBox(8, statusDot(!activeIface.disabled ? 'ok' : 'muted'), h('strong', { class: 'mono sub-head' }, activeIface.name), renderBadge(!activeIface.disabled ? 'ok' : 'muted', !activeIface.disabled ? '已启用' : '停用'), !activeIface.has_private_key ? renderBadge('warn', '缺少私钥') : null),
         editDel(
@@ -206,7 +206,7 @@ function renderWgWorkbench(ctx, wg, reload, track = passTrack) {
       { label: '对端公钥', render: (r) => r.public_key ? mkBtn(shortKey(r.public_key), 'btn-sm btn-ghost mono', () => copyText(ctx, r.public_key, '已复制公钥')) : muted('--') },
       { label: '允许网段', mono: true, render: (r) => Array.isArray(r.allowed_ips) ? (r.allowed_ips.join(', ') || '--') : (r.allowed_ips || '--') },
       { label: '远端端点', mono: true, render: (r) => r.endpoint_host ? `${r.endpoint_host}${r.endpoint_port ? `:${r.endpoint_port}` : ''}` : '--' },
-      { label: '最近握手 / 流量', render: (r) => { const hs = fmtHs(r.latest_handshake); return h('div', { class: 'stack', style: { gap: '3px' } }, renderBadge(hs.fresh ? 'ok' : 'muted', hs.text, true), (r.rx_bytes != null || r.tx_bytes != null) ? muted(`↓${fmtBytes(r.rx_bytes || 0)} ↑${fmtBytes(r.tx_bytes || 0)}`, true) : null); } },
+      { label: '最近握手 / 流量', render: (r) => { const hs = fmtHs(r.latest_handshake); return h('div', { class: 'stack-xs' }, renderBadge(hs.fresh ? 'ok' : 'muted', hs.text, true), (r.rx_bytes != null || r.tx_bytes != null) ? muted(`↓${fmtBytes(r.rx_bytes || 0)} ↑${fmtBytes(r.tx_bytes || 0)}`, true) : null); } },
       { label: '操作', align: 'right', render: (r) => editDel(() => openWgPeerModal(ctx, r, ifaces, reload, track), trackedCfmBtn(track, ctx, '删除', '删除对端', `确定删除「${r.description || shortKey(r.public_key)}」吗？`, `${SEC_API}wireguard`, { action: 'delete_peer', id: r.id || '', interface: r.interface || '', public_key: r.public_key || '' }, '已删除对端', reload, rp), rp || !inst) },
     ], shownPeers, ifaces.length ? '当前接口暂无对端节点' : '请先创建本地接口');
 

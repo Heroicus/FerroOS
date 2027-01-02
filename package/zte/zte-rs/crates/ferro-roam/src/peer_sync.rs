@@ -8,12 +8,23 @@ use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
 use std::os::unix::io::{AsRawFd, RawFd};
 use std::sync::atomic::{AtomicU32, Ordering};
+#[cfg(target_os = "linux")]
+use std::{ffi::CString, os::raw::c_void};
 
 use ferro_common::json::JsonValue;
 use ferro_wifi_ctl::ubus_wire::{
     blob_pad4, decode_blobmsg_to_json, encode_blobmsg_from_json, BlobAttrIter, BlobBuf,
     BLOB_ATTR_LEN_MASK,
 };
+use zte_sys::libc_ffi::ifname_to_index;
+#[cfg(target_os = "linux")]
+use zte_sys::libc_ffi::{
+    setsockopt, socklen_t, AF_INET, IPPROTO_IPV6, IPV6_MULTICAST_IF, IP_MULTICAST_IF, SOL_SOCKET,
+    SO_BINDTODEVICE,
+};
+use zwrt_netd::netlink::{AddrInfo, IpAddrKind, LinkInfo};
+#[cfg(target_os = "linux")]
+use zwrt_netd::netlink::RtNetlinkSocket;
 
 use crate::core::{
     LocalNode, NodeCommon, RemoteNode, RoamEngine, RrmNeighborReport, StaConnState,
@@ -350,11 +361,38 @@ fn decode_apmsg_sta(data: &[u8]) -> Option<ApMsgSta> {
     })
 }
 
-/// Build an outbound [`ApMsg`] snapshot from all enabled local nodes in [`RoamEngine`].
+/// Build an outbound [`ApMsg`] snapshot from all enabled and usable local nodes in [`RoamEngine`].
 pub fn build_local_apmsg(engine: &RoamEngine, host_id: u32, seq: u32, now_ms: u64) -> ApMsg {
+    build_local_apmsg_with(engine, host_id, seq, now_ms, &|iface| {
+        engine
+            .local_nodes
+            .values()
+            .find(|n| n.iface == iface && n.ifindex > 0)
+            .map(|n| n.ifindex as u32)
+            .unwrap_or(0)
+    })
+}
+
+/// Build an outbound [`ApMsg`] snapshot verifying [`LocalNode::link_usable`] against `live_ifindex_fn`.
+pub fn build_local_apmsg_with<F>(
+    engine: &RoamEngine,
+    host_id: u32,
+    seq: u32,
+    now_ms: u64,
+    live_ifindex_fn: &F,
+) -> ApMsg
+where
+    F: Fn(&str) -> u32,
+{
     let mut nodes = Vec::new();
     for (name, ln) in &engine.local_nodes {
-        if ln.node.disabled {
+        if ln.node.disabled
+            || !ln.link_usable(
+                now_ms,
+                engine.config.local_sta_update,
+                live_ifindex_fn(&ln.iface),
+            )
+        {
             continue;
         }
         let mut stas = Vec::new();
@@ -524,18 +562,97 @@ pub fn prune_expired_remote_nodes(engine: &mut RoamEngine, now_ms: u64) -> usize
     before - engine.remote_nodes.len()
 }
 
+/// Compute directed IPv4 broadcast address for an interface address and prefix length.
+pub fn compute_directed_broadcast_v4(addr: Ipv4Addr, prefix_len: u8) -> Option<Ipv4Addr> {
+    if prefix_len >= 31 {
+        return None;
+    }
+    let mask = if prefix_len == 0 {
+        0u32
+    } else {
+        !0u32 << (32 - prefix_len)
+    };
+    Some(Ipv4Addr::from(u32::from(addr) | !mask))
+}
+
+/// Resolve `(local_ipv4, directed_broadcast_ipv4)` for `ifname` from netlink link & addr dumps.
+pub fn resolve_iface_ipv4_subnet(
+    ifname: &str,
+    links: &[LinkInfo],
+    addrs: &[AddrInfo],
+) -> Option<(Ipv4Addr, Ipv4Addr)> {
+    let ifidx = links.iter().find(|l| l.name == ifname)?.ifindex as u32;
+    for a in addrs {
+        if a.ifindex != ifidx || a.family != 2 {
+            continue;
+        }
+        if let IpAddrKind::V4(v4) = a.addr {
+            if v4.is_loopback() || v4.is_link_local() {
+                continue;
+            }
+            if let Some(bcast) = compute_directed_broadcast_v4(v4, a.prefix_len) {
+                return Some((v4, bcast));
+            }
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "linux")]
+fn probe_iface_ipv4_subnet(ifname: &str) -> Option<(Ipv4Addr, Ipv4Addr)> {
+    let mut nl = RtNetlinkSocket::open().ok()?;
+    let links = nl.dump_links().ok()?;
+    let addrs = nl.dump_addrs(AF_INET as u8).ok()?;
+    resolve_iface_ipv4_subnet(ifname, &links, &addrs)
+}
+
+#[cfg(target_os = "linux")]
+fn bind_socket_to_iface(fd: RawFd, dev: &str) -> io::Result<()> {
+    if dev.is_empty() || dev.len() >= 16 || dev.contains('\0') {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("invalid peer_sync interface '{dev}'"),
+        ));
+    }
+    let c = CString::new(dev).map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, dev))?;
+    let rc = unsafe {
+        setsockopt(
+            fd,
+            SOL_SOCKET,
+            SO_BINDTODEVICE,
+            c.as_ptr() as *const c_void,
+            (dev.len() + 1) as socklen_t,
+        )
+    };
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Refresh interval for cached LAN bridge IPv4 directed broadcast address.
+const V4_SUBNET_REFRESH_MS: u64 = 15_000;
+
 /// Non-blocking UDP port `16720` LAN peer sync socket.
 pub struct PeerSyncSocket {
     sock: UdpSocket,
     host_id: u32,
     seq: u32,
     ipv6: bool,
+    iface: Option<String>,
+    local_v4: Option<Ipv4Addr>,
+    bcast_v4: Option<Ipv4Addr>,
+    last_v4_probe_ms: Option<u64>,
 }
 
 static PEER_HOST_NONCE: AtomicU32 = AtomicU32::new(1);
 
 impl PeerSyncSocket {
     pub fn bind(ipv6: bool, port: u16) -> io::Result<Self> {
+        Self::bind_on_iface(ipv6, port, None)
+    }
+
+    pub fn bind_on_iface(ipv6: bool, port: u16, iface: Option<&str>) -> io::Result<Self> {
         let bind_addr = if ipv6 {
             SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), port)
         } else {
@@ -543,10 +660,57 @@ impl PeerSyncSocket {
         };
         let sock = UdpSocket::bind(bind_addr)?;
         sock.set_nonblocking(true)?;
-        if !ipv6 {
+
+        #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
+        let mut local_v4 = None;
+        #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
+        let mut bcast_v4 = None;
+        let bound_iface = iface.filter(|s| !s.is_empty()).map(str::to_string);
+
+        #[cfg(target_os = "linux")]
+        if let Some(ref dev) = bound_iface {
+            bind_socket_to_iface(sock.as_raw_fd(), dev)?;
+            if ipv6 {
+                let idx = ifname_to_index(dev);
+                if idx > 0 {
+                    let idx_val = idx as std::os::raw::c_int;
+                    unsafe {
+                        let _ = setsockopt(
+                            sock.as_raw_fd(),
+                            IPPROTO_IPV6,
+                            IPV6_MULTICAST_IF,
+                            &idx_val as *const _ as *const c_void,
+                            std::mem::size_of::<std::os::raw::c_int>() as socklen_t,
+                        );
+                    }
+                }
+            } else {
+                let _ = sock.set_broadcast(true);
+                if let Some((local_ip, bcast)) = probe_iface_ipv4_subnet(dev) {
+                    local_v4 = Some(local_ip);
+                    bcast_v4 = Some(bcast);
+                    let _ = sock.join_multicast_v4(&USTEER_MCAST_V4, &local_ip);
+                    let octets = local_ip.octets();
+                    unsafe {
+                        let _ = setsockopt(
+                            sock.as_raw_fd(),
+                            0, // IPPROTO_IP
+                            IP_MULTICAST_IF,
+                            octets.as_ptr() as *const c_void,
+                            octets.len() as socklen_t,
+                        );
+                    }
+                }
+            }
+        }
+
+        if bound_iface.is_none() && !ipv6 {
             let _ = sock.set_broadcast(true);
             let _ = sock.join_multicast_v4(&USTEER_MCAST_V4, &Ipv4Addr::UNSPECIFIED);
+        } else if !ipv6 && !cfg!(target_os = "linux") {
+            let _ = sock.set_broadcast(true);
         }
+
         let pid = std::process::id();
         let nonce = PEER_HOST_NONCE.fetch_add(1, Ordering::Relaxed);
         let host_id = (pid ^ (zte_sys::libc_ffi::monotonic_ms() as u32) ^ nonce.wrapping_mul(0x9e37_79b9)).max(1);
@@ -555,6 +719,10 @@ impl PeerSyncSocket {
             host_id,
             seq: 1,
             ipv6,
+            iface: bound_iface,
+            local_v4,
+            bcast_v4,
+            last_v4_probe_ms: None,
         })
     }
 
@@ -566,17 +734,101 @@ impl PeerSyncSocket {
         self.sock.local_addr()
     }
 
+    pub fn broadcast_target_v4(&self) -> Ipv4Addr {
+        self.bcast_v4.unwrap_or(USTEER_BCAST_V4)
+    }
+
+    pub fn bound_iface(&self) -> Option<&str> {
+        self.iface.as_deref()
+    }
+
+    pub fn refresh_v4_subnet_with<F>(&mut self, now_ms: u64, force: bool, probe_fn: F) -> bool
+    where
+        F: FnOnce(&str) -> Option<(Ipv4Addr, Ipv4Addr)>,
+    {
+        if self.ipv6 {
+            return false;
+        }
+        let Some(ref dev) = self.iface else {
+            return false;
+        };
+        let due = force
+            || self.bcast_v4.is_none()
+            || self.last_v4_probe_ms.map_or(true, |t| {
+                now_ms.saturating_sub(t) >= V4_SUBNET_REFRESH_MS
+            });
+        if !due {
+            return false;
+        }
+        self.last_v4_probe_ms = Some(now_ms);
+        let probed = probe_fn(dev);
+        match probed {
+            Some((local_ip, bcast)) => {
+                let changed = self.local_v4 != Some(local_ip) || self.bcast_v4 != Some(bcast);
+                if changed {
+                    #[cfg(target_os = "linux")]
+                    {
+                        if let Some(old_ip) = self.local_v4 {
+                            if old_ip != local_ip {
+                                let _ = self.sock.leave_multicast_v4(&USTEER_MCAST_V4, &old_ip);
+                            }
+                        }
+                        let _ = self.sock.join_multicast_v4(&USTEER_MCAST_V4, &local_ip);
+                        let octets = local_ip.octets();
+                        unsafe {
+                            let _ = setsockopt(
+                                self.sock.as_raw_fd(),
+                                0,
+                                IP_MULTICAST_IF,
+                                octets.as_ptr() as *const c_void,
+                                octets.len() as socklen_t,
+                            );
+                        }
+                    }
+                    self.local_v4 = Some(local_ip);
+                    self.bcast_v4 = Some(bcast);
+                }
+                changed
+            }
+            None => {
+                let changed = self.local_v4.is_some() || self.bcast_v4.is_some();
+                if changed {
+                    #[cfg(target_os = "linux")]
+                    if let Some(old_ip) = self.local_v4 {
+                        let _ = self.sock.leave_multicast_v4(&USTEER_MCAST_V4, &old_ip);
+                    }
+                    self.local_v4 = None;
+                    self.bcast_v4 = None;
+                }
+                changed
+            }
+        }
+    }
+
     pub fn broadcast_local(&mut self, engine: &RoamEngine, now_ms: u64) -> io::Result<usize> {
         let seq = self.seq;
         self.seq = self.seq.wrapping_add(1).max(1);
-        let msg = build_local_apmsg(engine, self.host_id, seq, now_ms);
+        let msg = build_local_apmsg_with(engine, self.host_id, seq, now_ms, &ifname_to_index);
         let wire = encode_apmsg(&msg);
+        #[cfg(target_os = "linux")]
+        {
+            self.refresh_v4_subnet_with(now_ms, false, probe_iface_ipv4_subnet);
+        }
         let dst = if self.ipv6 {
             SocketAddr::new(IpAddr::V6(USTEER_MCAST_V6), USTEER_PEER_PORT)
         } else {
-            SocketAddr::new(IpAddr::V4(USTEER_BCAST_V4), USTEER_PEER_PORT)
+            SocketAddr::new(IpAddr::V4(self.broadcast_target_v4()), USTEER_PEER_PORT)
         };
-        self.sock.send_to(&wire, dst)
+        let res = self.sock.send_to(&wire, dst);
+        #[cfg(target_os = "linux")]
+        if res.is_err() && !self.ipv6 && self.iface.is_some() {
+            if self.refresh_v4_subnet_with(now_ms, true, probe_iface_ipv4_subnet) {
+                let retry_dst =
+                    SocketAddr::new(IpAddr::V4(self.broadcast_target_v4()), USTEER_PEER_PORT);
+                return self.sock.send_to(&wire, retry_dst);
+            }
+        }
+        res
     }
 
     pub fn send_to(&mut self, engine: &RoamEngine, dst: SocketAddr, now_ms: u64) -> io::Result<usize> {
@@ -622,4 +874,51 @@ pub fn local_node_ifindexes(engine: &RoamEngine) -> Vec<i32> {
         .values()
         .filter_map(|ln: &LocalNode| (ln.ifindex > 0).then_some(ln.ifindex))
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn peer_sync_socket_refreshes_directed_broadcast_on_ip_or_prefix_change() {
+        let mut ps = PeerSyncSocket::bind(false, 0).unwrap();
+        ps.iface = Some("br-lan".to_string());
+        assert_eq!(ps.broadcast_target_v4(), USTEER_BCAST_V4);
+
+        // 1. Initial probe binds 192.168.1.1/24 -> 192.168.1.255
+        let changed1 = ps.refresh_v4_subnet_with(1_000, false, |dev| {
+            assert_eq!(dev, "br-lan");
+            Some((Ipv4Addr::new(192, 168, 1, 1), Ipv4Addr::new(192, 168, 1, 255)))
+        });
+        assert!(changed1);
+        assert_eq!(ps.broadcast_target_v4(), Ipv4Addr::new(192, 168, 1, 255));
+
+        // 2. Before refresh interval elapses (without force), probe is throttled
+        let changed_early = ps.refresh_v4_subnet_with(10_000, false, |_| {
+            panic!("should not re-probe before V4_SUBNET_REFRESH_MS");
+        });
+        assert!(!changed_early);
+        assert_eq!(ps.broadcast_target_v4(), Ipv4Addr::new(192, 168, 1, 255));
+
+        // 3. After refresh interval elapses and bridge IP/prefix changes (10.0.0.1/16 -> 10.0.255.255),
+        //    bcast_v4 MUST update instead of staying frozen forever!
+        let changed2 = ps.refresh_v4_subnet_with(20_000, false, |_| {
+            Some((Ipv4Addr::new(10, 0, 0, 1), Ipv4Addr::new(10, 0, 255, 255)))
+        });
+        assert!(changed2);
+        assert_eq!(ps.broadcast_target_v4(), Ipv4Addr::new(10, 0, 255, 255));
+
+        // 4. Prefix-only change on same IP (10.0.0.1/24 -> 10.0.0.255) also updates on periodic refresh
+        let changed3 = ps.refresh_v4_subnet_with(40_000, false, |_| {
+            Some((Ipv4Addr::new(10, 0, 0, 1), Ipv4Addr::new(10, 0, 0, 255)))
+        });
+        assert!(changed3);
+        assert_eq!(ps.broadcast_target_v4(), Ipv4Addr::new(10, 0, 0, 255));
+
+        // 5. Force refresh when IP is temporarily removed falls back to 255.255.255.255
+        let changed4 = ps.refresh_v4_subnet_with(41_000, true, |_| None);
+        assert!(changed4);
+        assert_eq!(ps.broadcast_target_v4(), USTEER_BCAST_V4);
+    }
 }

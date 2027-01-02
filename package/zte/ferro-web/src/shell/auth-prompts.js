@@ -2,17 +2,19 @@
 // Logout confirmation dialog, first-run password/setup/OTA probes & prompt modals (<= 350 lines).
 
 import { h, clearEl as clear, renderAlert, renderForgeField } from '../lib/ui-kit.js';
+import { isTxPending } from '../lib/api.js';
 import { OTA_SNOOZE_KEY, OTA_IGNORE_KEY, OTA_SNOOZE_MS, fmtVer } from './route-topics.js';
 import { createLoginScreenController } from './login-screen.js';
 
 export function createAuthPromptsController({
   rootEl, store, api, onLoginSuccess, onLogout, getLogoutModalHost,
-  isShellMounted, isShellDestroyed, onBeforeLoginScreen, onRenderTopbar,
+  isShellMounted, isShellDestroyed, onBeforeLoginScreen, onRenderTopbar, onLogoutModalChange = null,
 }) {
   let logoutConfirmOpen = false, logoutBusy = false;
-  let passwordStatusProbed = false, passwordPromptShown = false;
+  let passwordStatusProbed = false, passwordPromptShown = false, deferredPasswordPrompt = false;
   let setupStatusProbed = false, setupProbePending = false, showSetupPill = false, setupAutoNavigated = false;
-  let otaInfo = null, otaProbed = false, otaPromptShown = false, otaProbeTimer = null;
+  let otaInfo = null, otaProbed = false, otaPromptShown = false, deferredOtaPrompt = false, otaProbeTimer = null;
+  let prevTxPending = isTxPending(store.getState().txStatus);
 
   const isPasswordEmpty = () => Boolean(store.getState().auth?.passwordEmpty);
   const setPasswordEmpty = (val) => {
@@ -43,7 +45,7 @@ export function createAuthPromptsController({
     else root.removeAttribute('data-logout-open');
     const st = store.getState();
     const isDesk = typeof window !== 'undefined' && typeof window.innerWidth === 'number' && window.innerWidth > 1120;
-    const overlayOpen = Boolean(open || st.modal?.open || st.drawer?.open || st.cmdkOpen || (st.mobileNavOpen && !isDesk));
+    const overlayOpen = Boolean(open || st.modal?.open || st.drawer?.open || st.cmdkOpen || (st.mobileNavOpen && !isDesk) || isTxPending(st.txStatus));
     root.classList?.toggle?.('is-overlay-open', overlayOpen);
   }
 
@@ -52,7 +54,10 @@ export function createAuthPromptsController({
     const wasOpen = logoutConfirmOpen || Boolean(host?.firstChild);
     logoutConfirmOpen = false; logoutBusy = false;
     if (host) clear(host);
-    if (wasOpen) syncLogoutScrollLock(false);
+    if (wasOpen) {
+      syncLogoutScrollLock(false);
+      onLogoutModalChange?.();
+    }
   }
 
   function openLogoutConfirmModal() {
@@ -61,6 +66,7 @@ export function createAuthPromptsController({
     if (store.getState().mobileNavOpen) store.setMobileNav(false);
     logoutConfirmOpen = true; logoutBusy = false;
     syncLogoutScrollLock(true);
+    onLogoutModalChange?.();
     clear(host);
 
     const cancelBtn = h('button', { type: 'button', class: 'btn btn-glass', onClick: () => closeLogoutConfirmModal() }, '取消');
@@ -138,9 +144,20 @@ export function createAuthPromptsController({
   }
 
   function maybePromptSetPassword() {
+    if (isTxPending(store.getState().txStatus)) {
+      passwordStatusProbed = false;
+      deferredPasswordPrompt = true;
+      return;
+    }
     if (!isPasswordEmpty() || passwordPromptShown || !isShellMounted() || setupProbePending || showSetupPill || isInSetupRoute()) return;
     passwordPromptShown = true;
     Promise.resolve().then(() => {
+      if (isTxPending(store.getState().txStatus)) {
+        passwordPromptShown = false;
+        passwordStatusProbed = false;
+        deferredPasswordPrompt = true;
+        return;
+      }
       if (!isPasswordEmpty() || !isShellMounted() || !store.getState().auth.authenticated) return;
       if (showSetupPill || isInSetupRoute() || store.getState().modal?.open) { passwordPromptShown = false; return; }
       openSetPasswordModal();
@@ -207,11 +224,22 @@ export function createAuthPromptsController({
   }
 
   function maybePromptOtaUpdate() {
+    if (isTxPending(store.getState().txStatus)) {
+      otaProbed = false;
+      deferredOtaPrompt = true;
+      return;
+    }
     if (!isShellMounted() || !store.getState().auth.authenticated || otaPromptShown || isPasswordEmpty() || !otaEligible(otaInfo)) return;
     const st = store.getState();
     if (st.modal?.open || (st.route?.domain === 'system' && st.route?.subRoute === 'ota') || otaSuppressed(fmtVer(otaInfo.latest_version))) return;
     otaPromptShown = true;
     Promise.resolve().then(() => {
+      if (isTxPending(store.getState().txStatus)) {
+        otaPromptShown = false;
+        otaProbed = false;
+        deferredOtaPrompt = true;
+        return;
+      }
       if (!isShellMounted() || !store.getState().auth.authenticated || store.getState().modal?.open) { otaPromptShown = false; return; }
       openOtaUpdateModal(otaInfo);
     });
@@ -231,8 +259,43 @@ export function createAuthPromptsController({
       }
       if (!isShellMounted() || !store.getState().auth.authenticated) return;
       otaInfo = res || null; onRenderTopbar(); maybePromptOtaUpdate();
-    } catch (_) {}
+    } catch (_) {
+      if (isTxPending(store.getState().txStatus)) { otaProbed = false; deferredOtaPrompt = true; }
+    }
   }
+
+  function flushDeferredPromptsAfterTx() {
+    if (isShellDestroyed() || !isShellMounted() || !store.getState().auth.authenticated) return;
+    if (deferredPasswordPrompt) {
+      deferredPasswordPrompt = false;
+      if (isPasswordEmpty()) {
+        passwordStatusProbed = true;
+        maybePromptSetPassword();
+      } else if (!passwordStatusProbed) {
+        probePasswordStatus();
+      }
+    }
+    if (deferredOtaPrompt) {
+      deferredOtaPrompt = false;
+      if (otaInfo) {
+        otaProbed = true;
+        maybePromptOtaUpdate();
+      } else if (!otaProbed) {
+        probeOtaStatus();
+      }
+    }
+  }
+
+  const unsubTx = typeof store?.subscribe === 'function'
+    ? store.subscribe((st) => {
+      const nextTxPending = isTxPending(st?.txStatus);
+      if (nextTxPending !== prevTxPending) {
+        const wasPending = prevTxPending;
+        prevTxPending = nextTxPending;
+        if (wasPending && !nextTxPending) flushDeferredPromptsAfterTx();
+      }
+    })
+    : null;
 
   function scheduleOtaProbe() {
     if (otaProbed || otaProbeTimer || isShellDestroyed()) return;
@@ -252,8 +315,9 @@ export function createAuthPromptsController({
   function resetOnLogout() {
     closeLogoutConfirmModal();
     if (otaProbeTimer) { clearTimeout(otaProbeTimer); otaProbeTimer = null; }
-    passwordStatusProbed = passwordPromptShown = setupStatusProbed = setupProbePending = showSetupPill = setupAutoNavigated = false;
-    otaInfo = null; otaProbed = otaPromptShown = false;
+    passwordStatusProbed = passwordPromptShown = deferredPasswordPrompt = setupStatusProbed = setupProbePending = showSetupPill = setupAutoNavigated = false;
+    otaInfo = null; otaProbed = otaPromptShown = deferredOtaPrompt = false;
+    prevTxPending = isTxPending(store.getState().txStatus);
   }
 
   return {
@@ -277,6 +341,10 @@ export function createAuthPromptsController({
     onOtaUpdated: (ev) => { if (ev?.detail) { otaInfo = ev.detail; if (isShellMounted()) onRenderTopbar(); } },
     onSetupDone: () => { showSetupPill = false; setupAutoNavigated = true; if (isShellMounted()) onRenderTopbar(); },
     resetOnLogout,
-    destroy: () => { closeLogoutConfirmModal(); if (otaProbeTimer) { clearTimeout(otaProbeTimer); otaProbeTimer = null; } },
+    destroy: () => {
+      closeLogoutConfirmModal();
+      if (otaProbeTimer) { clearTimeout(otaProbeTimer); otaProbeTimer = null; }
+      if (typeof unsubTx === 'function') { try { unsubTx(); } catch (_) {} }
+    },
   };
 }

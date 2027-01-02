@@ -97,7 +97,7 @@ function classifyRadioBand(b, idx) {
   return idx === 0 ? '2.4G' : '5G';
 }
 
-export function resolveRadioBands(ov) {
+function resolveRadioBands(ov) {
   const list = Array.isArray(ov?.npu_live?.wifi?.bands)
     ? ov.npu_live.wifi.bands
     : Array.isArray(ov?.home?.wifi?.bands)
@@ -113,7 +113,7 @@ export function resolveRadioBands(ov) {
   return { b24, b5, b6, mlo: ov?.wifi7_live?.mlo || {} };
 }
 
-export function resolvePortMap(ov) {
+function resolvePortMap(ov) {
   const raw = Array.isArray(ov?.home?.ports) && ov.home.ports.length
     ? ov.home.ports
     : Array.isArray(ov?.npu_live?.ports)

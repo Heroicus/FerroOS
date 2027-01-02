@@ -1616,7 +1616,13 @@ fn wave3_wireless_radios_mlo_ssids_roaming_mru_tx_and_schema_rejection() {
     let tx_dir = sr.join("tx_state");
     fs::create_dir_all(sr.join("etc/config")).unwrap();
     fs::create_dir_all(sr.join("etc/modules.d")).unwrap();
+    fs::create_dir_all(sr.join("proc/device-tree")).unwrap();
     fs::create_dir_all(&tx_dir).unwrap();
+    fs::write(
+        sr.join("proc/device-tree/compatible"),
+        b"zte,g100s-17n3\0zte,zx279133\0",
+    )
+    .unwrap();
     let board = BoardCapabilities::detect(Some(&sr));
 
     let base_wireless = concat!(
@@ -2601,5 +2607,62 @@ fn save_mlo_unified_clears_stale_radio_disabled_when_enabling_mlo() {
     assert_eq!(r1.opt("disabled"), None, "stale radio1.disabled='1' must be cleared");
     assert_eq!(mld.opt("disabled"), Some("0"));
 
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn country_txpower_save_leaves_unchanged_mlo_section_byte_identical() {
+    let dir = temp_dir("mlo_unchanged_bytes");
+    let sr = dir.join("sysroot");
+    let tx_dir = dir.join("tx");
+    fs::create_dir_all(sr.join("etc/config")).unwrap();
+    fs::create_dir_all(&tx_dir).unwrap();
+    let initial = "config wifi-device 'radio0'\n\
+        \toption type 'mac80211'\n\
+        \toption band '2g'\n\
+        \toption country 'CN'\n\
+        \toption channel '6'\n\
+        \toption htmode 'EHT40'\n\n\
+        config wifi-device 'radio1'\n\
+        \toption type 'mac80211'\n\
+        \toption band '5g'\n\
+        \toption country 'CN'\n\
+        \toption channel '36'\n\
+        \toption htmode 'EHT160'\n\n\
+        config wifi-iface 'zte_wifi7_mlo'\n\
+        \toption zte_owner 'zte-wifi7-v2'\n\
+        \toption ifname 'zte-mld0'\n\
+        \tlist device 'radio0'\n\
+        \tlist device 'radio1'\n\
+        \toption mode 'ap'\n\
+        \toption network 'lan'\n\
+        \toption mlo '1'\n\
+        \toption ssid 'Home7'\n\
+        \toption encryption 'sae-mixed'\n\
+        \toption key 'MySecretPass123'\n";
+    fs::write(sr.join("etc/config/wireless"), initial).unwrap();
+    let mlo_orig_block = initial.split("config wifi-iface 'zte_wifi7_mlo'").nth(1).unwrap();
+
+    let board = BoardCapabilities::g100s_17n3();
+    let r = handle_wireless_state_post_with_sysroot(
+        "radios",
+        &make_req(
+            r#"{"action":"save_mlo_unified","ssid":"Home7","encryption":"sae-mixed","hidden":false,"disabled":false,"country":"PA","radios":[{"name":"radio0","band":"2g","channel":"6","htmode":"EHT40","txpower":"auto","country":"PA"},{"name":"radio1","band":"5g","channel":"36","htmode":"EHT160","txpower":"auto","country":"PA"}]}"#,
+        ),
+        Some(&sr),
+        &tx_dir,
+        &board,
+        "mlo-noop-sec",
+    );
+    assert_eq!(r.status, 200, "{}", resp_body(&r));
+    let after = fs::read_to_string(sr.join("etc/config/wireless")).unwrap();
+    assert!(after.contains("option country 'PA'"));
+    let mlo_after_block = after.split("config wifi-iface 'zte_wifi7_mlo'").nth(1).unwrap();
+    assert_eq!(
+        mlo_after_block, mlo_orig_block,
+        "pure country/txpower save must keep zte_wifi7_mlo section verbatim (preserving .zte-wifi7-original/owner digest)"
+    );
+
+    let _ = crate::infra::tx::confirm_tx(Some(&sr), None, None);
     let _ = fs::remove_dir_all(&dir);
 }

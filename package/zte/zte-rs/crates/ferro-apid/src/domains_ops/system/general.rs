@@ -605,6 +605,8 @@ fn handle_system_set_cpufreq(
         sec.set_option("zwrt_maxfreq_migrated", "1");
         if governor == "userspace" {
             sec.set_option("speed", &max_khz.to_string());
+        } else {
+            sec.delete_option("speed");
         }
         let reloads: &[(&str, &[&str])] = &[
             ("/etc/init.d/cpufreq", &["enable"]),
@@ -634,6 +636,11 @@ fn handle_system_set_cpufreq(
         map.insert("governor".to_string(), governor.clone());
         map.insert("minfreq".to_string(), min_khz.to_string());
         map.insert("maxfreq".to_string(), max_khz.to_string());
+        if governor == "userspace" {
+            map.insert("speed".to_string(), max_khz.to_string());
+        } else {
+            map.remove("speed");
+        }
         map.insert("zwrt_gov_migrated".to_string(), "1".to_string());
         map.insert("ferro40_gov_migrated".to_string(), "1".to_string());
         map.insert("zwrt_maxfreq_migrated".to_string(), "1".to_string());
@@ -1774,7 +1781,9 @@ pub fn handle_system_power_action(
 
 #[cfg(test)]
 mod klog_tests {
-    use super::strip_klog_level_prefixes;
+    use std::fs;
+    use super::{handle_system_general_post, strip_klog_level_prefixes};
+    use crate::{BoardCapabilities, HttpRequest};
 
     #[test]
     fn strip_klog_level_prefixes_matches_dmesg_format() {
@@ -1790,5 +1799,55 @@ mod klog_tests {
              <not_level>[   13.000000] keep bracket\n\
              plain kernel continuation"
         );
+    }
+
+    #[test]
+    fn set_cpufreq_deletes_stale_speed_when_leaving_userspace() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+
+        let id = SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("ferro-gen-cpufreq-{}-{id}", std::process::id()));
+        let sr = dir.join("sysroot");
+        let tx = sr.join("run/zwrt/tx");
+        fs::create_dir_all(sr.join("etc/config")).unwrap();
+        fs::create_dir_all(&tx).unwrap();
+        fs::write(
+            sr.join("etc/config/cpufreq"),
+            "config cpufreq\n\toption governor 'performance'\n",
+        )
+        .unwrap();
+
+        let board = BoardCapabilities::g100s_17n3();
+        let mk_req = |body: &str| HttpRequest {
+            method: "POST".to_string(),
+            target: "/api/system/general".to_string(),
+            path: "/api/system/general".to_string(),
+            query: String::new(),
+            headers: std::collections::BTreeMap::new(),
+            body: body.as_bytes().to_vec(),
+        };
+
+        let r1 = handle_system_general_post(
+            &mk_req(r#"{"action":"set_cpufreq","governor":"userspace","min_freq_khz":900000,"max_freq_khz":900000}"#),
+            &tx,
+            &board,
+            "cf-1",
+        );
+        assert_eq!(r1.status, 200);
+        let u1 = fs::read_to_string(sr.join("etc/config/cpufreq")).unwrap();
+        assert!(u1.contains("option speed '900000'"), "{u1}");
+
+        let r2 = handle_system_general_post(
+            &mk_req(r#"{"action":"set_cpufreq","governor":"schedutil","min_freq_khz":500000,"max_freq_khz":1200000}"#),
+            &tx,
+            &board,
+            "cf-2",
+        );
+        assert_eq!(r2.status, 200);
+        let u2 = fs::read_to_string(sr.join("etc/config/cpufreq")).unwrap();
+        assert!(!u2.contains("option speed"), "stale speed must be deleted: {u2}");
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

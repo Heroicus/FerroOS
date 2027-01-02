@@ -9,4 +9,9 @@ case "$INTERFACE" in
 esac
 [ -x /usr/sbin/ferro-gate ] || exit 0
 /usr/sbin/ferro-gate needs-daemon || exit 0
-procd_send_signal ferro-gate '*' HUP >/dev/null 2>&1 || /etc/init.d/ferro-gate reload >/dev/null 2>&1 || true
+[ -r /lib/functions/procd.sh ] && . /lib/functions/procd.sh
+if command -v procd_send_signal >/dev/null 2>&1; then
+	procd_send_signal ferro-gate '*' HUP >/dev/null 2>&1 || /etc/init.d/ferro-gate reload >/dev/null 2>&1 || true
+else
+	/etc/init.d/ferro-gate reload >/dev/null 2>&1 || true
+fi

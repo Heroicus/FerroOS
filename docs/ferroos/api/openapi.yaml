@@ -113,12 +113,10 @@ components:
       properties:
         board_id:
           type: string
-          enum: ["g100s-17n3", "g100p-17n3-256m", "g100p-17n6", "unknown"]
-          description: "Canonical FerroOS short board slug"
+          description: "Canonical FerroOS short board slug (e.g. g100s-17n3, bpi-r4, x86-64-generic, or discovered generic slug)"
         compatible:
           type: string
-          enum: ["zte,g100s-17n3", "zte,g100p-17n3-256m", "zte,g100p-17n6", "unknown"]
-          description: "Device Tree /proc/device-tree/compatible string"
+          description: "Device Tree /proc/device-tree/compatible, /tmp/sysinfo/board_name, or platform identifier (e.g. zte,g100s-17n3, bananapi,bpi-r4, x86,generic)"
 
     ApiError:
       type: object
@@ -267,12 +265,109 @@ components:
         board_id: {type: string}
         compatible: {type: string}
         model: {type: string}
+        board_name: {type: string}
+        arch: {type: string, enum: ["aarch64", "x86_64", "arm", "armv7l", "riscv64"]}
+        soc_family: {type: string}
+        soc_model: {type: string}
+        target: {type: string}
         compat_version: {type: string}
+        flash_topology:
+          type: string
+          enum:
+            - single_ubi_no_rescue
+            - single_ubi_with_rescue
+            - syzygy_dual_ubi_104m
+            - emmc_gpt
+            - fit_sysupgrade
+            - block_image_efi
+            - block_image_sd_emmc
+            - fitblk_single_ubi
+            - unsupported
+        cpu_cores: {type: integer, minimum: 1}
+        cpu_opp_max_mhz: {type: integer, minimum: 0}
+        ram_mib: {type: integer, minimum: 0}
+        npu_backend: {type: string}
+        crypto_backend: {type: string}
+        aes_ni: {type: boolean}
         usb_wan_d22: {type: string, enum: ["Supported", "Experimental", "Unsupported"]}
         fttr_uni56: {type: string, enum: ["Supported", "Experimental", "Unsupported"]}
-        hw_rate_slots_max: {type: integer, const: 32}
+        hw_rate_slots_max: {type: integer, minimum: 0}
         nand_read_only_guard: {type: boolean}
+        has_pon: {type: boolean}
+        has_fttr: {type: boolean}
+        has_wifi: {type: boolean}
+        has_wifi7_mlo: {type: boolean}
+        has_npu: {type: boolean}
+        has_hw_offload: {type: boolean}
+        has_flow_offload: {type: boolean}
+        has_bttl_sec: {type: boolean}
+        has_hw_crypto: {type: boolean}
+        has_hw_rate_limit: {type: boolean}
+        has_sqm_cake: {type: boolean}
+        has_sfp_combo: {type: boolean}
+        has_usb: {type: boolean}
+        panel_led_supported: {type: boolean}
+        ports:
+          type: array
+          items:
+            type: object
+            properties:
+              id: {type: string}
+              ifname: {type: string}
+              label: {type: string}
+              kind: {type: string}
+              role: {type: string}
+              max_mbps: {type: integer, minimum: 0}
+              max_speed_mbps: {type: integer, minimum: 0}
+              speed_label: {type: string}
+              phy: {type: string}
+              hw_port_id: {type: integer, minimum: 0}
+              companion_tagged: {type: boolean}
+        nics:
+          type: array
+          items:
+            type: object
+            properties:
+              name: {type: string}
+              up: {type: boolean}
+              speed_mbps: {type: integer, minimum: 0}
+              cap: {type: string}
+              duplex: {type: string}
+              mac: {type: string}
+              driver: {type: string}
         receipt: {$ref: "#/components/schemas/Receipt5D"}
+
+    EngineChipItem:
+      type: object
+      required: [id, kind, label, badge, value, status, tone, active, metric_label, metric_value, sub_label, sub_value, route]
+      properties:
+        id: {type: string}
+        kind: {type: string}
+        label: {type: string}
+        badge: {type: string}
+        value: {type: string}
+        status: {type: string, enum: ["active", "ready", "standby"]}
+        tone: {type: string, enum: ["ok", "info", "warn", "danger", "muted"]}
+        active: {type: boolean}
+        metric_label: {type: string}
+        metric_value: {type: string}
+        sub_label: {type: string}
+        sub_value: {type: string}
+        load_pct: {type: [integer, "null"], minimum: 0, maximum: 100}
+        route: {type: string}
+
+    ThermalSensorReading:
+      type: object
+      required: [id, kind, label, temp_c, precision, warn_c, crit_c, source]
+      properties:
+        id: {type: string}
+        kind: {type: string, enum: ["soc", "wifi", "optical", "nvme"]}
+        label: {type: string}
+        temp_c: {type: number}
+        precision: {type: integer, minimum: 0, maximum: 2}
+        warn_c: {type: number}
+        crit_c: {type: number}
+        source: {type: string}
 
     OverviewResponse:
       type: object
@@ -283,6 +378,15 @@ components:
         board_id: {type: string}
         compatible: {type: string}
         config_gen: {type: integer, minimum: 0}
+        home:
+          type: object
+          properties:
+            engines_list:
+              type: array
+              items: {$ref: "#/components/schemas/EngineChipItem"}
+            thermal_sensors:
+              type: array
+              items: {$ref: "#/components/schemas/ThermalSensorReading"}
         receipt: {$ref: "#/components/schemas/Receipt5D"}
 
     BlackboxJsonExport:

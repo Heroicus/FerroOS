@@ -15,6 +15,7 @@ const NL80211_EXT_FEATURE_ENABLE_FTM_RESPONDER = 32;
 const NL80211_EXT_FEATURE_BEACON_PROTECTION = 41;
 const NL80211_EXT_FEATURE_RADAR_BACKGROUND = 60;
 const HOSTAPD_TWT_RESPONDER_OPT = /^he_twt_responder[ \t]*=[ \t]*([01])$/;
+const HOSTAPD_STRIP_STRUCTURED_OPT = /^(he_mu_beamformer|eht_mu_beamformer|eht_oper_chwidth)[ \t]*=/;
 
 let phy_features = {};
 let phy_capabilities = {};
@@ -68,15 +69,26 @@ function device_log_append(config) {
 }
 
 /* setup country code */
-function device_country_code(config) {
+function resolve_country_code(config) {
+	config.country_code ??= config.country;
+	if (config.country_code)
+		return;
+
 	let status = global.ubus.call('network.wireless', 'status');
 	for (let name, radio in status) {
-		if (!radio.config.country)
+		let country = (radio && radio.config) ?
+			(radio.config.country || radio.config.country_code) : null;
+		if (!country)
 			continue;
-		config.country_code = radio.config.country;
+		config.country_code = country;
+		return;
 	}
+}
 
-	if (!exists(config, 'country_code'))
+function device_country_code(config) {
+	resolve_country_code(config);
+
+	if (!exists(config, 'country_code') || !config.country_code)
 		return;
 
 	if (config.hw_mode != 'a')
@@ -568,15 +580,20 @@ function generate(config) {
 		append(require_mode[config.require_mode], 1);
 	}
 	/* Normalize raw hostapd_options overrides for structured keys so hostapd.conf
-	 * never emits duplicate he_twt_responder lines. */
+	 * never emits duplicate structured keys. */
 	let raw_options = [];
 	if (config.hostapd_options != null) {
 		let opts = (type(config.hostapd_options) == 'array') ? config.hostapd_options : [ config.hostapd_options ];
 		for (let raw in opts) {
-			let kv = (type(raw) == 'string') ? match(trim(raw), HOSTAPD_TWT_RESPONDER_OPT) : null;
-			if (kv) {
-				config.he_twt_responder = (kv[1] == '1');
-				continue;
+			if (type(raw) == 'string') {
+				let trimmed = trim(raw);
+				let kv = match(trimmed, HOSTAPD_TWT_RESPONDER_OPT);
+				if (kv) {
+					config.he_twt_responder = (kv[1] == '1');
+					continue;
+				}
+				if (match(trimmed, HOSTAPD_STRIP_STRUCTURED_OPT))
+					continue;
 			}
 			push(raw_options, raw);
 		}

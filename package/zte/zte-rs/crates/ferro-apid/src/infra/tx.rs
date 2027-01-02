@@ -14,8 +14,6 @@
 //!   Monotonic-clock expiry & `min_confirm` enforcement (100% immune to RTC-less NTP steps),
 //!   shared `ferro_common::tx` fail-closed restore, and transitional legacy `wan_mode` compat.
 
-#![allow(dead_code)]
-
 use std::collections::BTreeSet;
 use std::fmt;
 use std::fs;
@@ -253,6 +251,7 @@ pub struct TxCommitResult {
     pub tx_id: String,
     pub tx_kind: String,
     pub domains: Vec<String>,
+    pub files: Vec<String>,
     pub deadline_mono_ms: u64,
     pub deadline_sec: u64,
     pub deadline_remaining_s: u64,
@@ -283,6 +282,11 @@ impl TxCommitResult {
             w.val_str(d);
         }
         w.end_arr();
+        w.key_arr("files");
+        for f in &self.files {
+            w.val_str(f);
+        }
+        w.end_arr();
         match &self.redirect_url {
             Some(u) => w.kv_str("redirect_url", u),
             None => w.kv_null("redirect_url"),
@@ -306,6 +310,11 @@ impl TxCommitResult {
         w.key_arr("domains");
         for d in &self.domains {
             w.val_str(d);
+        }
+        w.end_arr();
+        w.key_arr("files");
+        for f in &self.files {
+            w.val_str(f);
         }
         w.end_arr();
         w.kv_str("phase", "pending_confirm");
@@ -334,11 +343,6 @@ impl TxCommitResult {
         self.write_flat_json_fields(w);
         self.write_nested_tx_json(w);
     }
-
-    /// Convenience alias for [`Self::write_nested_tx_json`].
-    pub fn to_nested_tx_json(&self, w: &mut JsonWriter) {
-        self.write_nested_tx_json(w);
-    }
 }
 
 /// Snapshot returned by [`tx_status`] combining active v2 manifest, recent outcome, and legacy compat.
@@ -355,6 +359,7 @@ pub struct TxStatusView {
     pub deadline_remaining_s: u64,
     pub rollback_timeout_s: u64,
     pub domains: Vec<String>,
+    pub files: Vec<String>,
     pub redirect_url: Option<String>,
     pub detail: Option<String>,
     pub txguard_state: Option<String>,
@@ -625,11 +630,6 @@ fn spawn_tx_watchdog(
     {
         Err("failed to locate /usr/sbin/ferro-ops or /usr/sbin/zte-core for tx-watchdog".to_string())
     }
-}
-
-/// Returns true iff a v2 `manifest.json` exists under `<sysroot>/tmp/ferro-net-tx`.
-pub(crate) fn has_v2_manifest(sysroot: Option<&Path>) -> bool {
-    tx_dir_path(sysroot).join(TX_MANIFEST_FILE).exists()
 }
 
 /// Returns true iff a legacy `active.tx` exists under `<sysroot>/tmp/ferro-net-tx` without v2 manifest.
@@ -957,6 +957,7 @@ where
         }
     };
 
+    let result_files: Vec<String> = merged_files.iter().map(|f| f.target_path.clone()).collect();
     let manifest = TxManifest {
         version: TX_MANIFEST_VERSION,
         tx_id: tx_id.clone(),
@@ -1013,6 +1014,7 @@ where
         tx_id,
         tx_kind: "net_tx".to_string(),
         domains: merged_domains,
+        files: result_files,
         deadline_mono_ms,
         deadline_sec,
         deadline_remaining_s: rem_s,
@@ -1233,6 +1235,7 @@ pub(crate) fn tx_status_at(
             let detail = read_recent_outcome(&tx_dir, now_mono_ms, LAST_OUTCOME_TTL_MS)
                 .filter(|o| o.tx_id == m.tx_id && o.phase == TxOutcomePhase::ReloadFailed)
                 .map(|o| o.detail);
+            let files = m.files.iter().map(|f| f.target_path.clone()).collect();
             return TxStatusView {
                 tx_kind: m.tx_kind,
                 tx_id: m.tx_id,
@@ -1245,6 +1248,7 @@ pub(crate) fn tx_status_at(
                 deadline_remaining_s: rem_s,
                 rollback_timeout_s: m.timeout_secs,
                 domains: m.domains,
+                files,
                 redirect_url: m.redirect_url,
                 detail,
                 txguard_state: Some("observing".to_string()),
@@ -1268,6 +1272,7 @@ pub(crate) fn tx_status_at(
                 deadline_remaining_s: 0,
                 rollback_timeout_s: DEFAULT_TX_TIMEOUT_SECS,
                 domains: outcome.domains,
+                files: Vec::new(),
                 redirect_url: None,
                 detail: (!outcome.detail.is_empty()).then_some(outcome.detail),
                 txguard_state: None,
@@ -1289,6 +1294,7 @@ pub(crate) fn tx_status_at(
             deadline_remaining_s: legacy.remaining_sec,
             rollback_timeout_s: crate::wan_mode::NET_TX_TIMEOUT_SECS,
             domains: vec!["network_core".to_string()],
+            files: Vec::new(),
             redirect_url: None,
             detail: legacy.detail,
             txguard_state: Some("observing".to_string()),
@@ -1308,6 +1314,7 @@ pub(crate) fn tx_status_at(
         deadline_remaining_s: 0,
         rollback_timeout_s: DEFAULT_TX_TIMEOUT_SECS,
         domains: Vec::new(),
+        files: Vec::new(),
         redirect_url: None,
         detail: None,
         txguard_state: None,
@@ -1353,6 +1360,11 @@ pub(crate) fn write_tx_status_json(w: &mut JsonWriter, st: &TxStatusView) {
         w.val_str(d);
     }
     w.end_arr();
+    w.key_arr("files");
+    for f in &st.files {
+        w.val_str(f);
+    }
+    w.end_arr();
     match &st.redirect_url {
         Some(u) => w.kv_str("redirect_url", u),
         None => w.kv_null("redirect_url"),
@@ -1376,6 +1388,11 @@ pub(crate) fn write_tx_status_json(w: &mut JsonWriter, st: &TxStatusView) {
     w.key_arr("domains");
     for d in &st.domains {
         w.val_str(d);
+    }
+    w.end_arr();
+    w.key_arr("files");
+    for f in &st.files {
+        w.val_str(f);
     }
     w.end_arr();
     w.kv_str("phase", &st.phase);
@@ -2355,6 +2372,60 @@ config uhttpd 'main'
             "confirm_tx on wireless TX must invalidate wifi7 cache (before={gen_before}, after={gen_after})"
         );
 
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn tx_commit_and_status_json_include_manifest_files_list() {
+        let root = temp_sysroot("tx-files-json");
+        let net_p = root.join("etc/config/network");
+        atomic_io::write_atomic_str(&net_p, VALID_NETWORK, 0o600).unwrap();
+
+        let bundle = TxBundle::new("network_core")
+            .with_file(TxFileChange::uci(
+                "network",
+                "/etc/config/network",
+                VALID_NETWORK.replace("192.168.10.1", "192.168.88.1"),
+                0o600,
+            ))
+            .with_hook(ReloadHook::Network)
+            .with_min_confirm_ms(0)
+            .with_timeout_secs(Some(30));
+
+        let c = commit_timed_tx(
+            Some(&root),
+            &bundle,
+            |f| validate_network_uci(f, Some(&root)),
+            || Ok(()),
+        )
+        .unwrap();
+        assert_eq!(c.files, vec!["/etc/config/network".to_string()]);
+
+        let mut cw = JsonWriter::with_capacity(512);
+        cw.begin_obj();
+        c.to_json_fields(&mut cw);
+        cw.end_obj();
+        let cj = ferro_common::json::JsonValue::parse(&cw.into_string()).unwrap();
+        assert_eq!(cj.get_array("files").unwrap()[0].as_str(), Some("/etc/config/network"));
+        assert_eq!(
+            cj.get("tx").unwrap().get_array("files").unwrap()[0].as_str(),
+            Some("/etc/config/network")
+        );
+
+        let st = tx_status(Some(&root));
+        assert_eq!(st.files, vec!["/etc/config/network".to_string()]);
+        let mut sw = JsonWriter::with_capacity(512);
+        sw.begin_obj();
+        write_tx_status_json(&mut sw, &st);
+        sw.end_obj();
+        let sj = ferro_common::json::JsonValue::parse(&sw.into_string()).unwrap();
+        assert_eq!(sj.get_array("files").unwrap()[0].as_str(), Some("/etc/config/network"));
+        assert_eq!(
+            sj.get("tx").unwrap().get_array("files").unwrap()[0].as_str(),
+            Some("/etc/config/network")
+        );
+
+        let _ = confirm_tx(Some(&root), Some(&c.tx_id), Some("net_tx"));
         let _ = fs::remove_dir_all(&root);
     }
 }

@@ -378,20 +378,6 @@ pub fn run_cmd_capture_timeout(
     Ok((code, stdout, stderr))
 }
 
-#[allow(dead_code)]
-pub(super) fn run_cmd_stdout(program: &str, args: &[&str]) -> Option<String> {
-    let (code, stdout, _) = run_cmd_capture_timeout(program, args, 3000).ok()?;
-    if code != 0 {
-        return None;
-    }
-    let s = stdout.trim().to_string();
-    if s.is_empty() {
-        None
-    } else {
-        Some(s)
-    }
-}
-
 /// True ONLY when running on a real OpenWrt router (`sysroot.is_none()` and not a temp test dir).
 pub fn is_live_openwrt(tx_state_dir: &Path) -> bool {
     crate::infra::sys::is_live_openwrt(tx_state_dir)

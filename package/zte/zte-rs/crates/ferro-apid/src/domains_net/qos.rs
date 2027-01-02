@@ -133,6 +133,7 @@ pub fn handle_traffic_qos_get(
     let raw_ecn = persisted
         .get("ecn")
         .cloned()
+        .or_else(|| global.and_then(|g| g.opt("ecn").map(|s| s.to_string())))
         .or_else(|| global.and_then(|g| g.opt("ecn_ce_mark").map(|s| s.to_string())))
         .unwrap_or_else(|| if DEFAULT_ECN_CE_MARK { "1" } else { "0" }.to_string());
     let ecn = match raw_ecn.trim().to_ascii_lowercase().as_str() {
@@ -764,6 +765,7 @@ pub fn handle_traffic_qos_set(
             sets.push(("sqm-npu.wan.aql_mode", aql.clone()));
         }
         if let Some(ecn) = ecn_opt {
+            sets.push(("sqm-npu.wan.ecn", ecn.to_string()));
             sets.push((
                 "sqm-npu.wan.ecn_ce_mark",
                 if ecn == "off" { "0" } else { "1" }.to_string(),
@@ -2275,6 +2277,45 @@ mod tests {
             assert_eq!(r_bad.status, 400, "{bad}: {}", resp_body(&r_bad));
         }
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn qos_ecn_auto_survives_save_and_prefers_option_ecn_over_ce_mark() {
+        let dir = std::env::temp_dir().join(format!("ferro-qos-ecn-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let sys = dir.join("sys");
+        let tx = dir.join("tx");
+        fs::create_dir_all(sys.join("etc/config")).unwrap();
+        fs::create_dir_all(&tx).unwrap();
+        fs::write(
+            sys.join("etc/config/sqm-npu"),
+            "config wan 'wan'\n\toption enabled '1'\n\toption ecn 'auto'\n\toption ecn_ce_mark '1'\n",
+        )
+        .unwrap();
+        let board = BoardCapabilities::g100s_17n3();
+
+        let g0 = handle_traffic_qos_get(Some(&sys), &tx, &board);
+        assert_eq!(g0.status, 200);
+        let b0 = String::from_utf8_lossy(&g0.body);
+        assert!(b0.contains(r#""ecn":"auto""#), "must prefer option ecn='auto': {b0}");
+        assert!(b0.contains(r#""ecn_ce_mark":true"#), "{b0}");
+
+        // Save ecn="auto" to tx state, overwrite UCI with conflicting ecn_ce_mark='1' and verify ecn='auto' wins
+        let req = HttpRequest {
+            method: "POST".to_string(),
+            target: "/api/traffic/qos".to_string(),
+            path: "/api/traffic/qos".to_string(),
+            query: String::new(),
+            headers: std::collections::BTreeMap::new(),
+            body: br#"{"ecn":"auto","upload_bit_s":100000000,"download_bit_s":500000000}"#.to_vec(),
+        };
+        let p = handle_traffic_qos_set(&req, &tx, &board, "qos-ecn-1");
+        assert_eq!(p.status, 200);
+        assert!(String::from_utf8_lossy(&p.body).contains(r#""ecn":"auto""#));
+
+        let g1 = handle_traffic_qos_get(Some(&sys), &tx, &board);
+        assert!(String::from_utf8_lossy(&g1.body).contains(r#""ecn":"auto""#));
         let _ = fs::remove_dir_all(&dir);
     }
 }

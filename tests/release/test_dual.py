@@ -553,23 +553,23 @@ class ReleaseTests(unittest.TestCase):
 
     def test_lan1_manifest(self):
         _, packages = self.companion_fixture()
-        packages["kernel"] = "7.3.10~" + "a" * 32 + "-r45"
-        packages["kmod-zte-zx279201"] = "7.3.10-r45"
+        packages["kernel"] = "7.3.10~" + "a" * 32 + "-r47"
+        packages["kmod-zte-zx279201"] = "7.3.10-r47"
         for name, ver in (
-            ("kmod-mt7996e", "7.3.10.2026.12.17~8ff5a5a1-r58"),
-            ("kmod-zte-npu", "7.3.10-r45"),
-            ("kmod-zte-npu-pon", "7.3.10-r45"),
-            ("kmod-nf-flow", "7.3.10-r45"),
-            ("kmod-nft-offload", "7.3.10-r45"),
-            ("kmod-cfg80211", "7.3.10.6.18.55-r17"),
-            ("kmod-mac80211", "7.3.10.6.18.55-r17"),
-            ("kmod-fs-ksmbd", "7.3.10-r45"),
-            ("kmod-fs-cifs", "7.3.10-r45"),
-            ("kmod-fs-netfs", "7.3.10-r45"),
-            ("kmod-fs-ntfs3", "7.3.10-r45"),
-            ("kmod-npu-tun", "7.3.10-r45"),
-            ("wpad-openssl", "2025.08.26-r24"),
-            ("hostapd-common", "2025.08.26-r24"),
+            ("kmod-mt7996e", "7.3.10.2026.12.17~8ff5a5a1-r64"),
+            ("kmod-zte-npu", "7.3.10-r47"),
+            ("kmod-zte-npu-pon", "7.3.10-r47"),
+            ("kmod-nf-flow", "7.3.10-r47"),
+            ("kmod-nft-offload", "7.3.10-r47"),
+            ("kmod-cfg80211", "7.3.10.6.18.55-r27"),
+            ("kmod-mac80211", "7.3.10.6.18.55-r27"),
+            ("kmod-fs-ksmbd", "7.3.10-r47"),
+            ("kmod-fs-cifs", "7.3.10-r47"),
+            ("kmod-fs-netfs", "7.3.10-r47"),
+            ("kmod-fs-ntfs3", "7.3.10-r47"),
+            ("kmod-npu-tun", "7.3.10-r47"),
+            ("wpad-openssl", "2025.08.26-r26"),
+            ("hostapd-common", "2025.08.26-r26"),
             ("wifi-scripts", "1.0-r17"),
             ("usteer", "2025.10.04-r6"),
             ("zte-core", f"{VERIFY['VERSION']}-r1"),

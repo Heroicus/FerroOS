@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 // FerroOS 6.5.0 Optical PON Telemetry, Registration & Diagnostics Console (Thin 3-Tab Orchestrator)
 
-import { createCircuitPanel } from '../../lib/workbench.js';
 import {
   h,
   createAutoRefresh,
@@ -83,24 +82,16 @@ export async function renderPonTab(ctx, subRoute = '') {
     h('div', { class: 'sym-subtabs subtabs', role: 'tablist', 'aria-label': '光模块与 PON 分区' }, ...tabBtns),
     dis ? renderBadge('info', '只读回放') : null);
 
-  const route = ctx.store.getState?.()?.route;
-  const circuits = route?.domain === 'wan' && (route.subRoute === 'pon' || route.subRoute === 'pon-alarms')
-    ? createCircuitPanel(ctx, 'pon')
-    : null;
-  const wrap = h('div', { class: 'stack pon-studio' }, circuits?.el, tabBar, paneHost);
-  let frame;
+  const wrap = h('div', { class: 'stack pon-studio' }, tabBar, paneHost);
   const ctrl = new AbortController();
   const { signal } = ctrl;
 
   wrap._sseBusy = () => Boolean(activeTab === 'auth' && authController?.hasDraft?.());
   wrap._cleanup = () => {
     ctrl.abort();
-    if (frame != null) cancelAnimationFrame(frame);
-    circuits?.stop();
   };
 
   function paintLive(pon) {
-    circuits?.update({ pon });
     const st = renderPonTelemetry(ctx, heroHost, pon, {
       dis,
       onEnabledChanged: (v) => { curEn = v; },
@@ -116,8 +107,10 @@ export async function renderPonTab(ctx, subRoute = '') {
   async function refreshPonOnly() {
     const p = await ctx.api.get('/api/wan/pon', { signal });
     if (signal.aborted) return;
+    const changed = curPon && (p?.o_state !== curPon.o_state || p?.los !== curPon.los);
     curPon = p;
     paintLive(p);
+    if (changed) refreshAlarmsOnly();
   }
 
   async function refreshAlarmsOnly() {
@@ -130,8 +123,7 @@ export async function renderPonTab(ctx, subRoute = '') {
     }
   }
 
-  // Only refresh PON telemetry + alarms; ZERO 6s /api/wireless/fttr polling!
-  createAutoRefresh({ root: wrap, ctx, intervalMs: 10000, onTick: refreshAlarmsOnly });
+  // Single SSE-backed PON telemetry stream (alarms refresh on state transitions, zero duplicate timers).
   createAutoRefresh({
     root: wrap,
     ctx,
@@ -178,8 +170,5 @@ export async function renderPonTab(ctx, subRoute = '') {
   }
 
   await loadAll();
-  if (circuits && typeof requestAnimationFrame === 'function') {
-    frame = requestAnimationFrame(() => { if (wrap.isConnected) circuits.start(); });
-  }
   return wrap;
 }

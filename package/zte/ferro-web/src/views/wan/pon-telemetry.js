@@ -84,24 +84,27 @@ function renderDdmTiles(pon, st, auth) {
     barPct != null ? h('div', { class: 'meter-track' }, h('i', { class: barTone || '', style: { width: `${barPct.toFixed(0)}%` } })) : null,
     h('span', { class: 'ddm-sub' }, sub));
 
-  return h('div', { class: 'pon-ddm-grid' },
-    mkTile('接收光功率 (RX)', rxQ.valid ? rxQ.tone : '', rxQ.valid ? `${rxQ.dbm.toFixed(2)} dBm` : '未采样',
-      rxQ.detail, rxTone, rxQ.pct, rxQ.valid ? `is-${rxQ.tone}` : '', true),
-    mkTile('发射光功率 (TX)', txN === null ? '' : txTone === 't-warn' ? 'warn' : 'ok',
-      txN !== null ? `${txN > 0 ? '+' : ''}${txN.toFixed(2)} dBm` : '未采样', laser.label, txTone,
-      txN !== null ? pct(txN, -2, 8) : null, txTone === 't-warn' ? 'is-warn' : 'is-ok', true),
-    mkTile('光模块温度', tempN === null ? '' : tempTone === 't-danger' ? 'danger' : tempTone === 't-warn' ? 'warn' : 'ok',
-      tempN !== null ? `${tempN.toFixed(1)} °C` : '未采样',
-      tempN !== null ? (tempN >= 75 ? '模块温度偏高' : tempN >= 65 ? '温升需注意通风' : '散热余量充足') : '未采样',
-      tempTone, tempN !== null ? pct(tempN, 15, 90) : null, tempTone === 't-danger' ? 'is-danger' : tempTone === 't-warn' ? 'is-warn' : 'is-ok'),
-    mkTile('供电电压', voltN === null ? '' : voltTone ? 'warn' : 'ok',
-      voltN !== null ? `${voltN.toFixed(2)} V` : '未采样', '标准供电 3.30 V', voltTone,
-      voltN !== null ? pct(voltN, 2.9, 3.6) : null, voltTone === 't-warn' ? 'is-warn' : 'is-ok'),
-    mkTile('激光偏置电流', biasN !== null ? 'info' : '',
-      biasN !== null ? `${biasN.toFixed(1)} mA` : '未采样', '激光驱动电流', '',
-      biasN !== null ? pct(biasN, 0, 60) : null, 'is-info'),
-    mkTile('局端注册与业务', losLost ? 'danger' : st.online ? 'ok' : 'warn',
-      regVal, regSub, losLost ? 't-danger' : st.online ? 't-ok' : 't-warn', null, ''));
+  return {
+    primary: h('div', { class: 'pon-ddm-grid' },
+      mkTile('接收光功率 (RX)', rxQ.valid ? rxQ.tone : '', rxQ.valid ? `${rxQ.dbm.toFixed(2)} dBm` : '未采样',
+        rxQ.detail, rxTone, rxQ.pct, rxQ.valid ? `is-${rxQ.tone}` : '', true),
+      mkTile('发射光功率 (TX)', txN === null ? '' : txTone === 't-warn' ? 'warn' : 'ok',
+        txN !== null ? `${txN > 0 ? '+' : ''}${txN.toFixed(2)} dBm` : '未采样', laser.label, txTone,
+        txN !== null ? pct(txN, -2, 8) : null, txTone === 't-warn' ? 'is-warn' : 'is-ok', true),
+      mkTile('光模块温度', tempN === null ? '' : tempTone === 't-danger' ? 'danger' : tempTone === 't-warn' ? 'warn' : 'ok',
+        tempN !== null ? `${tempN.toFixed(1)} °C` : '未采样',
+        tempN !== null ? (tempN >= 75 ? '模块温度偏高' : tempN >= 65 ? '温升需注意通风' : '散热余量充足') : '未采样',
+        tempTone, tempN !== null ? pct(tempN, 15, 90) : null, tempTone === 't-danger' ? 'is-danger' : tempTone === 't-warn' ? 'is-warn' : 'is-ok'),
+      mkTile('局端注册与业务', losLost ? 'danger' : st.online ? 'ok' : 'warn',
+        regVal, regSub, losLost ? 't-danger' : st.online ? 't-ok' : 't-warn', null, '')),
+    electrical: h('div', { class: 'pon-ddm-grid' },
+      mkTile('供电电压', voltN === null ? '' : voltTone ? 'warn' : 'ok',
+        voltN !== null ? `${voltN.toFixed(2)} V` : '未采样', '标准供电 3.30 V', voltTone,
+        voltN !== null ? pct(voltN, 2.9, 3.6) : null, voltTone === 't-warn' ? 'is-warn' : 'is-ok'),
+      mkTile('激光偏置电流', biasN !== null ? 'info' : '',
+        biasN !== null ? `${biasN.toFixed(1)} mA` : '未采样', '激光驱动电流', '',
+        biasN !== null ? pct(biasN, 0, 60) : null, 'is-info')),
+  };
 }
 
 function renderIdentityStrip(pon) {
@@ -215,13 +218,18 @@ export function renderPonTelemetry(ctx, heroHost, pon, { dis, onEnabledChanged, 
     h('span', { class: 'mono t-caption t-muted' }, modeKey !== 'auto' ? (MODE_LBL[modeKey] || modeInfo.label) : '制式自动协商'),
     renderButton('光路深度诊断 →', 'btn-sm', () => onJumpDiag?.()));
 
+  const ddmViews = renderDdmTiles(pon, st, auth);
+  const rxStatusQ = rxQualOf(ddm.rx_dbm);
+  const rxSummary = rxStatusQ.valid ? `接收光功率 (RX) · ${rxStatusQ.label} (-8 ~ -24 dBm 推荐)` : '接收光功率标尺 (RX)';
   const heroCard = renderCard(
     mkHead(`${modeInfo.short} 光模块与链路遥测`, renderBadge(st.tone, st.label, true), headRight),
     h('div', { class: 'stack' },
       renderStageStepper(pon, st, auth),
-      renderOpticalScale(ddm.rx_dbm, { label: '接收光功率标尺 (RX)' }),
-      renderDdmTiles(pon, st, auth),
-      renderIdentityStrip(pon)),
+      renderOpticalScale(ddm.rx_dbm, { label: rxSummary }),
+      ddmViews.primary,
+      h('details', { class: 'adv-disclosure' },
+        h('summary', null, '光模块底层电学与帧参数 (ONU-ID / T-CONT / GEM / 偏流)'),
+        h('div', { class: 'stack', style: { marginTop: '10px' } }, ddmViews.electrical, renderIdentityStrip(pon)))),
     h('div', { class: 'spread', style: { gap: '10px', flexWrap: 'wrap' } },
       h('div', { class: 'row' },
         ponSw,

@@ -70,12 +70,12 @@ MODULE_PARM_DESC(zte_mlo_tcf_doze,
 static bool zte_woe_rx_pm_fence = false;
 module_param(zte_woe_rx_pm_fence, bool, 0644);
 MODULE_PARM_DESC(zte_woe_rx_pm_fence,
-		 "Allow unconfirmed RX PM=1 to trigger WOE sleep fence/TTL (default=0, diagnostic A/B only)");
+		 "Allow unconfirmed QoS-Data RX PM=1 to trigger WOE sleep fence/TTL (default=0; Null/QoS-Null PM=1 always fences)");
 
 static bool zte_woe_r16_ps_hold = false;
 module_param(zte_woe_r16_ps_hold, bool, 0644);
 MODULE_PARM_DESC(zte_woe_r16_ps_hold,
-		 "Arm adaptive 40/80/160 ms PS_HOLD and r16 escalation on v7_s3_r16 loss (default=0, diagnostic A/B only)");
+		 "Arm adaptive 40/80/160 ms PS_HOLD and early non-MLO fence on v7_s3_r16 loss (default=0)");
 
 static unsigned int zte_mlo_tcf_doze_max_ms = 36U;
 module_param(zte_mlo_tcf_doze_max_ms, uint, 0644);
@@ -102,25 +102,23 @@ module_param(zte_mlo_tcf_doze_cap, uint, 0644);
 MODULE_PARM_DESC(zte_mlo_tcf_doze_cap,
 		 "WOESCH TCF micro-doze token bucket cap bytes (default=3072, clamped 2048..4096)");
 
-static bool zte_mlo_ps_bypass;
-module_param(zte_mlo_ps_bypass, bool, 0644);
-MODULE_PARM_DESC(zte_mlo_ps_bypass,
-		 "Skip IDM CPU punt on MLO PS transitions (default=0)");
+/* Sysfs callback (`module_param_cb`) registered below `zte_woe_ref_lock`. */
+static bool zte_mlo_ps_bypass = false;
 
 static unsigned int zte_mlo_ps_wake_hold_ms = 0U;
 module_param(zte_mlo_ps_wake_hold_ms, uint, 0644);
 MODULE_PARM_DESC(zte_mlo_ps_wake_hold_ms,
 		 "IDM PS wake hold in ms before reopening direct TX (default=0, max=100)");
 
-static unsigned int zte_mlo_ps_grace_ms = 1U;
+static unsigned int zte_mlo_ps_grace_ms = 5U;
 module_param(zte_mlo_ps_grace_ms, uint, 0644);
 MODULE_PARM_DESC(zte_mlo_ps_grace_ms,
-		 "Undispatched MLO PS bounce grace window in ms (default=1, max=100)");
+		 "Undispatched MLO PS bounce grace window in ms (default=5, max=100)");
 
-static unsigned int zte_mlo_5g_hold_ms = 32U;
+static unsigned int zte_mlo_5g_hold_ms = 0U;
 module_param(zte_mlo_5g_hold_ms, uint, 0644);
 MODULE_PARM_DESC(zte_mlo_5g_hold_ms,
-		 "Primary 5 GHz anti-flap hold window in ms before 2.4 GHz spillover (default=32)");
+		 "Primary 5 GHz anti-flap hold window in ms before 2.4 GHz spillover (default=0)");
 
 static char zte_mld5_peer[18];
 module_param_string(zte_mld5_peer, zte_mld5_peer, sizeof(zte_mld5_peer), 0400);
@@ -188,10 +186,15 @@ struct mt7996_woe_ps_peer_glue {
 	bool drained;
 	bool rearm;
 	bool timing;
+	bool work_pending;
+	bool need_txq_sched;
 	u8 rearms;
+	u8 latched_start_fenced;
 	u32 generation;
 	u64 rx_pm_ts_us[2];
 	u64 mcu_ps_ts_us[2];
+	u64 work_due_us;
+	u64 hold_due_us;
 	ktime_t queued_at;
 };
 
@@ -371,7 +374,8 @@ static void mt7996_woe_fill_link_snap(struct mt7996_dev *dev,
 		flags |= FWK_LINK_F_VALID;
 	if (w->sta)
 		flags |= FWK_LINK_F_STA;
-	if (w->sta_disabled)
+	if (w->sta_disabled || w->idx >= MT7996_ZTE_WOE_WTBL_MAX ||
+	    mt76_wcid_ptr(dev, w->idx) != w)
 		flags |= FWK_LINK_F_DISABLED;
 	if (w->offchannel)
 		flags |= FWK_LINK_F_OFFCHANNEL;
@@ -428,10 +432,24 @@ static void mt7996_woe_fill_sta_snap_rcu(struct mt7996_dev *dev,
 	sec_id = READ_ONCE(msta->seclink_id);
 
 	mt7996_woe_fill_link_snap(dev, def, &snap->def);
+	if (vif && def_id < IEEE80211_MLD_MAX_NUM_LINKS) {
+		const struct ieee80211_bss_conf *conf =
+			rcu_dereference(vif->link_conf[def_id]);
+
+		if (conf && conf->csa_active)
+			snap->def.flags |= FWK_LINK_F_CSA_ACTIVE;
+	}
 	if (sec_id < IEEE80211_MLD_MAX_NUM_LINKS && sec_id != def_id) {
 		sec = mt7996_sta_link(msta, sec_id);
 		if (sec && sec != def && sec->sta == msta) {
 			mt7996_woe_fill_link_snap(dev, sec, &snap->sec);
+			if (vif) {
+				const struct ieee80211_bss_conf *sconf =
+					rcu_dereference(vif->link_conf[sec_id]);
+
+				if (sconf && sconf->csa_active)
+					snap->sec.flags |= FWK_LINK_F_CSA_ACTIVE;
+			}
 			snap->has_sec = 1;
 		}
 	}
@@ -560,7 +578,7 @@ static void mt7996_woe_ps_schedule_locked(struct mt7996_woe_ps *ps,
 	rem_us = min_t(u64, due_us - now_us, 5000000ULL);
 	ps->timer_due_us = now_us + rem_us;
 	hrtimer_start(&ps->timer, ns_to_ktime(rem_us * 1000ULL),
-		      HRTIMER_MODE_REL);
+		      HRTIMER_MODE_REL_SOFT);
 }
 
 static void mt7996_ps_elapsed(ktime_t start, u32 *peak)
@@ -571,12 +589,203 @@ static void mt7996_ps_elapsed(ktime_t start, u32 *peak)
 		*peak = min_t(s64, us, U32_MAX);
 }
 
-/* Applies Dekker-ordered `FwkPsAction` directives emitted by `ferro-wifi-kcore`. */
+struct mt7996_woe_ps_post {
+	struct mt76_wcid *sched_wcid;
+	bool kick_tx_worker;
+};
+
+/* Run deferred TXQ/worker wakeups AFTER dropping ps->lock (IRQs enabled) while
+ * still holding rcu_read_lock(), because mt76_wcid_txq_schedule() acquires
+ * spin_lock_bh(&local->active_txq_lock[ac]).
+ */
+static void mt7996_woe_ps_post_unlocked(struct mt7996_dev *dev,
+					const struct mt7996_woe_ps_post *post)
+{
+	if (post->sched_wcid)
+		mt76_wcid_txq_schedule(&dev->mt76, post->sched_wcid);
+	else if (post->kick_tx_worker)
+		mt76_worker_schedule(&dev->mt76.tx_worker);
+}
+
+static void mt7996_woe_sync_cfg_locked(struct mt7996_zte_woe_ctx *ctx,
+					const struct fwk_config *live_cfg)
+{
+	unsigned long cflags;
+	u32 changed;
+
+	if (!ctx || !ctx->kcore || !live_cfg ||
+	    memcmp(live_cfg, &ctx->last_cfg, sizeof(*live_cfg)) == 0)
+		return;
+	changed = live_cfg->flags ^ ctx->last_cfg.flags;
+	spin_lock_irqsave(&ctx->mlo_tx_lock, cflags);
+	ferro_wifi_ctx_update_config(ctx->kcore, live_cfg);
+	ctx->last_cfg = *live_cfg;
+	spin_unlock_irqrestore(&ctx->mlo_tx_lock, cflags);
+
+	if ((changed & FWK_CFG_MLO_PS_BYPASS) && !ctx->ps.stopped) {
+		bool bypass_now = !!(live_cfg->flags & FWK_CFG_MLO_PS_BYPASS);
+		bool resched = false;
+		u64 now_us = mt7996_woe_now_us();
+		unsigned int i;
+
+		for (i = 0; i < FWK_MAX_PEERS; i++) {
+			struct mt7996_woe_ps_peer_glue *pg = &ctx->ps.peers[i];
+			struct fwk_peer_debug_snap psnap;
+
+			if (pg->drained)
+				continue;
+			if (ferro_wifi_ps_peer_snapshot(ctx->kcore,
+							MT7996_PS_BASE + i,
+							&psnap) &&
+			    psnap.bound &&
+			    (!bypass_now || psnap.wanted_asleep ||
+			     psnap.mode_applied != FWK_HW_MODE_DIRECT ||
+			     psnap.grace_active || psnap.ps_hold_active ||
+			     pg->work_pending)) {
+				pg->work_pending = true;
+				pg->work_due_us = 0;
+				pg->queued_at = ktime_get();
+				pg->timing = true;
+				resched = true;
+			}
+		}
+		if (resched)
+			mt7996_woe_ps_schedule_locked(&ctx->ps, now_us, 0);
+	}
+}
+
+static inline void
+mt7996_woe_sync_bypass_if_stale_locked(struct mt7996_zte_woe_ctx *ctx)
+{
+	bool cur, cached;
+
+	if (!ctx || !ctx->kcore)
+		return;
+	cur = READ_ONCE(zte_mlo_ps_bypass);
+	cached = !!(ctx->last_cfg.flags & FWK_CFG_MLO_PS_BYPASS);
+	if (unlikely(cur != cached)) {
+		struct fwk_config live_cfg;
+
+		mt7996_woe_build_cfg(ctx, &live_cfg);
+		mt7996_woe_sync_cfg_locked(ctx, &live_cfg);
+	}
+}
+
+static void mt7996_woe_record_ps_due_locked(struct mt7996_woe_ps_peer_glue *pg,
+					    const struct fwk_ps_action *act,
+					    bool clear_when_unscheduled)
+{
+	u32 f = act->action_flags;
+
+	if (!pg)
+		return;
+	if (f & FWK_ACT_ARM_PS_HOLD)
+		pg->hold_due_us = act->ps_hold_until_us;
+	else if (f & FWK_ACT_CLEAR_PS_HOLD)
+		pg->hold_due_us = 0;
+
+	if (f & FWK_ACT_SCHEDULE_WORK) {
+		pg->work_pending = true;
+		pg->work_due_us = act->next_due_us;
+	} else if (act->reason_code == FWK_REASON_GRACE_CANCELED ||
+		   (clear_when_unscheduled && !act->eram_write_needed)) {
+		pg->work_pending = false;
+		pg->work_due_us = 0;
+		if (act->reason_code == FWK_REASON_GRACE_CANCELED)
+			pg->timing = false;
+	}
+}
+
+/* Caller holds ps->lock (IRQs disabled) and rcu_read_lock().
+ * Clears every host PS fence bit (link->woe_rx_pm, MT_WCID_FLAG_PS_HOLD,
+ * primary->tx_inflight_limit, primary->ps_start, CoDel pause) across
+ * unbind/reconcile/revoke/fatal-commit paths without taking spin_lock_bh(),
+ * deferring mt76_wcid_txq_schedule() via `post` until after ps->lock drops.
+ */
+static void mt7996_woe_ps_release_host_fence_locked(
+	struct mt7996_woe_ps *ps, u8 port, struct mt7996_sta *msta,
+	struct mt76_wcid *wcid, struct mt7996_woe_ps_post *post)
+{
+	struct mt7996_dev *dev = ps->dev;
+	struct ieee80211_sta *sta = NULL;
+	struct mt7996_woe_ps_peer_glue *pg =
+		(port >= MT7996_PS_BASE && port < MT7996_PS_END) ?
+		&ps->peers[port - MT7996_PS_BASE] : NULL;
+	struct mt76_wcid *primary;
+	bool need_sched = false;
+
+	if (pg) {
+		pg->work_pending = false;
+		pg->work_due_us = 0;
+		pg->hold_due_us = 0;
+		pg->timing = false;
+		WRITE_ONCE(pg->rx_pm_ts_us[0], 0);
+		WRITE_ONCE(pg->rx_pm_ts_us[1], 0);
+	}
+
+	if (!msta && wcid)
+		sta = wcid_to_sta(mt76_wcid_primary(wcid));
+	if (!sta && pg && port >= MT7996_PS_BASE && port < MT7996_PS_END)
+		sta = mt7996_ps_station(ps, pg, port);
+	if (!msta && sta)
+		msta = (void *)sta->drv_priv;
+	if (!wcid && msta)
+		wcid = &msta->deflink.wcid;
+	if (!wcid && pg && pg->wcid < MT7996_ZTE_WOE_WTBL_MAX) {
+		struct mt76_wcid *cand = mt76_wcid_ptr(dev, pg->wcid);
+
+		if (cand && cand->idx == pg->wcid)
+			wcid = cand;
+	}
+	if (!wcid)
+		return;
+
+	primary = mt76_wcid_primary(wcid);
+	if (!sta)
+		sta = wcid_to_sta(primary);
+	if (!msta && sta)
+		msta = (void *)sta->drv_priv;
+
+	if (msta) {
+		u8 sec_id = READ_ONCE(msta->seclink_id);
+		struct mt7996_sta_link *sec = NULL;
+
+		WRITE_ONCE(msta->deflink.woe_rx_pm, 0);
+		if (sec_id < IEEE80211_MLD_MAX_NUM_LINKS &&
+		    sec_id != READ_ONCE(msta->deflink_id))
+			sec = mt7996_sta_link(msta, sec_id);
+		if (sec && sec != &msta->deflink && sec->sta == msta)
+			WRITE_ONCE(sec->woe_rx_pm, 0);
+		WRITE_ONCE(msta->woe_recheck, false);
+	}
+
+	WRITE_ONCE(primary->ps_start, 0);
+	if (sta)
+		ieee80211_sta_ps_codel_pause(sta, false);
+	need_sched |= mt76_wcid_tx_limit_set_nosched(&dev->mt76, wcid, 0);
+	smp_mb();
+	need_sched |= mt76_wcid_ps_hold_clear_nosched(&dev->mt76, wcid);
+
+	if (need_sched) {
+		if (post)
+			post->sched_wcid = primary;
+		else if (pg)
+			pg->need_txq_sched = true;
+	} else if (post && !post->sched_wcid && !pg) {
+		post->kick_tx_worker = true;
+	}
+}
+
+/* Applies Dekker-ordered `FwkPsAction` directives emitted by `ferro-wifi-kcore`.
+ * Caller holds ps->lock (IRQs disabled); never invoke spin_lock_bh() or
+ * ieee80211_schedule_txq() here — defer via `post` to mt7996_woe_ps_post_unlocked().
+ */
 static void mt7996_woe_apply_ps_action_locked(struct mt7996_woe_ps *ps,
 					      struct mt7996_sta *msta,
 					      struct mt76_wcid *wcid,
 					      u64 now_us,
-					      const struct fwk_ps_action *act)
+					      const struct fwk_ps_action *act,
+					      struct mt7996_woe_ps_post *post)
 {
 	struct mt7996_dev *dev = ps->dev;
 	u32 f = act->action_flags;
@@ -611,6 +820,8 @@ static void mt7996_woe_apply_ps_action_locked(struct mt7996_woe_ps *ps,
 
 	if (wcid) {
 		struct mt76_wcid *primary = mt76_wcid_primary(wcid);
+		struct ieee80211_sta *sta = wcid_to_sta(primary);
+		bool need_sched = false;
 
 		/* Dekker wake ordering: clear ps_start + tx_inflight_limit + smp_mb()
 		 * BEFORE clearing PS_HOLD.
@@ -618,20 +829,37 @@ static void mt7996_woe_apply_ps_action_locked(struct mt7996_woe_ps *ps,
 		 * tx_inflight_limit + smp_mb() BEFORE clearing or arming PS_HOLD.
 		 */
 		if (f & FWK_ACT_CLEAR_INFLIGHT_LIMIT) {
-			WRITE_ONCE(primary->ps_start, 0);
-			mt76_wcid_tx_limit_set(&dev->mt76, wcid, 0);
-			smp_mb();
+			bool had_ps = READ_ONCE(primary->ps_start) ||
+				      READ_ONCE(primary->tx_inflight_limit);
+
+			if (had_ps) {
+				WRITE_ONCE(primary->ps_start, 0);
+				if (sta)
+					ieee80211_sta_ps_codel_pause(sta, false);
+				need_sched |= mt76_wcid_tx_limit_set_nosched(
+					&dev->mt76, wcid, 0);
+				smp_mb();
+			}
 		} else if (f & FWK_ACT_SET_INFLIGHT_LIMIT) {
-			if (!READ_ONCE(primary->ps_start))
+			bool was_ps = READ_ONCE(primary->ps_start) != 0;
+
+			if (!was_ps)
 				WRITE_ONCE(primary->ps_start, jiffies | 1UL);
-			mt76_wcid_tx_limit_set(&dev->mt76, wcid,
-					       act->tx_inflight_limit ?: MT_PS_TX_LIMIT);
+			if (sta && !was_ps)
+				ieee80211_sta_ps_codel_pause(sta, true);
+			need_sched |= mt76_wcid_tx_limit_set_nosched(
+				&dev->mt76, wcid,
+				act->tx_inflight_limit ?: MT_PS_TX_LIMIT);
 			smp_mb();
 		}
 		if (f & FWK_ACT_CLEAR_PS_HOLD)
-			mt76_wcid_ps_hold_clear(&dev->mt76, wcid);
-		else if (f & FWK_ACT_TXQ_SCHEDULE)
-			mt76_worker_schedule(&dev->mt76.tx_worker);
+			need_sched |= mt76_wcid_ps_hold_clear_nosched(&dev->mt76,
+								      wcid);
+		if (f & FWK_ACT_TXQ_SCHEDULE) {
+			need_sched = true;
+			if (post)
+				post->kick_tx_worker = true;
+		}
 
 		if (f & FWK_ACT_ARM_PS_HOLD) {
 			u64 dur_us = (act->ps_hold_until_us > now_us) ?
@@ -643,11 +871,21 @@ static void mt7996_woe_apply_ps_action_locked(struct mt7996_woe_ps *ps,
 
 				WRITE_ONCE(primary->ps_hold_until, until_j);
 				smp_wmb();
-				timer_reduce(&dev->mt76.ps_hold_timer, until_j);
+				smp_mb();
+				if (!READ_ONCE(primary->tx_inflight_limit))
+					need_sched |=
+						mt76_wcid_ps_hold_clear_nosched(
+							&dev->mt76, wcid);
+				else
+					timer_reduce(&dev->mt76.ps_hold_timer,
+						     until_j);
 			} else {
-				mt76_wcid_ps_hold_set(&dev->mt76, wcid, tj);
+				need_sched |= mt76_wcid_ps_hold_set_nosched(
+					&dev->mt76, wcid, tj);
 			}
 		}
+		if (need_sched && post)
+			post->sched_wcid = primary;
 	}
 
 	if (msta) {
@@ -749,7 +987,7 @@ static void mt7996_ps_reschedule(struct mt7996_woe_ps *ps)
 				ps->timer_due_us = target_due;
 				hrtimer_start(&ps->timer,
 					      ns_to_ktime(rem_us * 1000ULL),
-					      HRTIMER_MODE_REL);
+					      HRTIMER_MODE_REL_SOFT);
 			}
 		}
 	} else if (!hrtimer_active(&ps->timer)) {
@@ -772,13 +1010,8 @@ static void mt7996_woe_ps_work(struct work_struct *work)
 	/* Sync live runtime sysfs tunables into Rust engine config when changed. */
 	mt7996_woe_build_cfg(ctx, &live_cfg);
 	if (memcmp(&live_cfg, &ctx->last_cfg, sizeof(live_cfg)) != 0) {
-		unsigned long cflags;
-
 		spin_lock_irq(&ps->lock);
-		spin_lock_irqsave(&ctx->mlo_tx_lock, cflags);
-		ferro_wifi_ctx_update_config(ctx->kcore, &live_cfg);
-		ctx->last_cfg = live_cfg;
-		spin_unlock_irqrestore(&ctx->mlo_tx_lock, cflags);
+		mt7996_woe_sync_cfg_locked(ctx, &live_cfg);
 		spin_unlock_irq(&ps->lock);
 	}
 
@@ -791,11 +1024,13 @@ static void mt7996_woe_ps_work(struct work_struct *work)
 		struct ieee80211_sta *sta;
 		struct mt7996_sta *msta;
 		struct mt76_wcid *wcid;
+		struct mt7996_woe_ps_post post = {};
 		unsigned long flags;
 		u8 port = MT7996_PS_BASE + i;
-		u64 now_us;
-		u32 doze_pend = 0;
+		u64 now_us, rx0, rx1;
+		u32 doze_pend = 0, ttl_us;
 		bool need_hw = false, need_tcf_pend = false;
+		bool due_work, due_hold, due_ttl;
 		u16 pwcid = 0;
 		u32 pgen = 0;
 		u8 pmac[ETH_ALEN];
@@ -805,19 +1040,80 @@ static void mt7996_woe_ps_work(struct work_struct *work)
 		spin_lock_irqsave(&ps->lock, flags);
 		if (ps->stopped ||
 		    !ferro_wifi_ps_peer_snapshot(ctx->kcore, port, &psnap) ||
-		    (!psnap.bound && !pg->drained)) {
+		    (!psnap.bound && !pg->drained && !pg->need_txq_sched)) {
 			spin_unlock_irqrestore(&ps->lock, flags);
 			continue;
 		}
-		if (pg->drained) {
+		if (pg->drained || pg->need_txq_sched) {
+			bool was_drained = pg->drained;
+
+			rcu_read_lock();
+			if (pg->need_txq_sched) {
+				pg->need_txq_sched = false;
+				mt7996_woe_ps_release_host_fence_locked(
+					ps, port, NULL, NULL, &post);
+				if (!post.sched_wcid &&
+				    pg->wcid < MT7996_ZTE_WOE_WTBL_MAX) {
+					struct mt76_wcid *pw =
+						mt76_wcid_ptr(ps->dev, pg->wcid);
+
+					if (pw && pw->sta &&
+					    !pw->sta_disabled &&
+					    pw->idx == pg->wcid)
+						post.sched_wcid =
+							mt76_wcid_primary(pw);
+					else
+						post.kick_tx_worker = true;
+				}
+			}
 			spin_unlock_irqrestore(&ps->lock, flags);
-			if (!READ_ONCE(ps->stopped))
+			mt7996_woe_ps_post_unlocked(ps->dev, &post);
+			rcu_read_unlock();
+			if (was_drained && !READ_ONCE(ps->stopped))
 				wiphy_work_queue(mt76_hw(ps->dev)->wiphy,
 						 &ps->dev->woe_rekey_work);
+			if (was_drained)
+				continue;
+			spin_lock_irqsave(&ps->lock, flags);
+			if (ps->stopped ||
+			    !ferro_wifi_ps_peer_snapshot(ctx->kcore, port, &psnap) ||
+			    !psnap.bound) {
+				spin_unlock_irqrestore(&ps->lock, flags);
+				continue;
+			}
+		}
+
+		now_us = mt7996_woe_now_us();
+		due_work = pg->work_pending &&
+			   (!pg->work_due_us ||
+			    (s64)(now_us - pg->work_due_us) >= 0);
+		due_hold = psnap.ps_hold_active &&
+			   (!pg->hold_due_us ||
+			    (s64)(now_us - pg->hold_due_us) >= 0);
+		ttl_us = (ctx->last_cfg.flags & FWK_CFG_MLO_PS_BYPASS) ?
+			 0U : ctx->last_cfg.rx_pm_ttl_us;
+		rx0 = READ_ONCE(pg->rx_pm_ts_us[0]);
+		rx1 = READ_ONCE(pg->rx_pm_ts_us[1]);
+		due_ttl = ttl_us > 0 &&
+			  ((rx0 && (s64)(now_us - (rx0 + ttl_us)) >= 0) ||
+			   (rx1 && (s64)(now_us - (rx1 + ttl_us)) >= 0));
+		if (!due_work && !due_hold && !due_ttl) {
+			spin_unlock_irqrestore(&ps->lock, flags);
 			continue;
 		}
+		if (due_work && pg->timing) {
+			u64 ready_us = max_t(u64, ktime_to_us(pg->queued_at),
+					     pg->work_due_us);
+			if (now_us > ready_us)
+				ps->queue_us = max_t(u32, ps->queue_us,
+						     min_t(u64, now_us - ready_us,
+							   U32_MAX));
+			pg->timing = false;
+		}
+
 		need_hw = psnap.mode_applied == FWK_HW_MODE_IDM_FENCE &&
-			  !psnap.wanted_asleep;
+			  (!psnap.wanted_asleep ||
+			   (ctx->last_cfg.flags & FWK_CFG_MLO_PS_BYPASS));
 		need_tcf_pend = ps->tcf &&
 				psnap.mode_applied == FWK_HW_MODE_TCF_MICRO_DOZE &&
 				psnap.wanted_asleep;
@@ -834,20 +1130,25 @@ static void mt7996_woe_ps_work(struct work_struct *work)
 		if (need_tcf_pend) {
 			int pend_rc = zte_wifi_mld_tcf_pending_gen(pwcid, port, pmac,
 								   pgen, &doze_pend);
-			hw_snap.tcf_pending_valid = 1;
-			if (pend_rc == -ESTALE)
+			if (pend_rc == -ESTALE) {
+				hw_snap.tcf_pending_valid = 1;
 				hw_snap.tcf_stale = 1;
-			else if (!pend_rc)
+			} else if (!pend_rc) {
+				hw_snap.tcf_pending_valid = 1;
 				hw_snap.tcf_pending = doze_pend;
+			} else {
+				hw_snap.tcf_pending_valid = 2;
+			}
 		}
 
+		memset(&post, 0, sizeof(post));
 		spin_lock_irqsave(&ps->lock, flags);
 		if (ps->stopped || pg->drained ||
 		    pg->wcid != pwcid || pg->generation != pgen ||
 		    !ferro_wifi_ps_peer_snapshot(ctx->kcore, port, &psnap) ||
 		    !psnap.bound)
 			goto unlock_next;
-		if (hw_snap.tcf_pending_valid && !hw_snap.tcf_stale &&
+		if (hw_snap.tcf_pending_valid == 1 && !hw_snap.tcf_stale &&
 		    hw_snap.tcf_pending > ps->doze_pending_peak)
 			ps->doze_pending_peak = hw_snap.tcf_pending;
 
@@ -871,17 +1172,17 @@ static void mt7996_woe_ps_work(struct work_struct *work)
 		if (psnap.ps_hold_active) {
 			ferro_wifi_ps_on_hold_timeout(ctx->kcore, port, now_us,
 						      &sta_snap, &act);
+			mt7996_woe_record_ps_due_locked(pg, &act, false);
 			mt7996_woe_apply_ps_action_locked(ps, msta, wcid,
-							  now_us, &act);
+							  now_us, &act, &post);
 		}
 
 		ferro_wifi_ps_tick_worker(ctx->kcore, port, now_us, &sta_snap,
 					  &hw_snap, &act);
+		mt7996_woe_record_ps_due_locked(pg, &act, true);
 
-		if (pg->timing && act.op != FWK_PS_OP_NOOP) {
+		if (!pg->work_pending)
 			pg->timing = false;
-			mt7996_ps_elapsed(pg->queued_at, &ps->queue_us);
-		}
 		if (act.reason_code == FWK_REASON_WAKE_DRAIN_WAIT)
 			ps->deferred++;
 		else if (act.reason_code == FWK_REASON_WAKE_DRAIN_COMPLETE)
@@ -895,12 +1196,22 @@ static void mt7996_woe_ps_work(struct work_struct *work)
 		else if (act.reason_code == FWK_REASON_REVOKED_ESTALE)
 			ps->stale++;
 
-		mt7996_woe_apply_ps_action_locked(ps, msta, wcid, now_us, &act);
+		mt7996_woe_apply_ps_action_locked(ps, msta, wcid, now_us, &act,
+						  &post);
+		if (act.op == FWK_PS_OP_REVOKE) {
+			mt7996_woe_ps_release_host_fence_locked(ps, port, msta,
+								wcid, &post);
+			pg->generation = 0;
+			pg->drained = false;
+		}
+		spin_unlock_irqrestore(&ps->lock, flags);
+		mt7996_woe_ps_post_unlocked(ps->dev, &post);
 		rcu_read_unlock();
 
-		if (!act.eram_write_needed)
-			goto unlock_next;
-		spin_unlock_irqrestore(&ps->lock, flags);
+		if (!act.eram_write_needed) {
+			mutex_unlock(&ps->io);
+			continue;
+		}
 
 		/* Execute NPU hardware ERAM / WOESCH write under ps->io outside ps->lock. */
 		begin = ktime_get();
@@ -922,31 +1233,71 @@ static void mt7996_woe_ps_work(struct work_struct *work)
 			ret = 0;
 		}
 
-		spin_lock_irqsave(&ps->lock, flags);
-		mt7996_ps_elapsed(begin, &ps->apply_us);
-		if (ps->stopped || pg->drained)
-			goto unlock_next;
+		{
+			struct fwk_peer_debug_snap after_snap = {};
+			struct mt7996_woe_ps_post cpost = {};
 
-		now_us = mt7996_woe_now_us();
-		ferro_wifi_ps_commit_op(ctx->kcore, port, act.op,
-					!!(act.action_flags & FWK_ACT_SINGLE_5G_HOLD_PACING),
-					ret, now_us, &commit_act);
-		if (!ret) {
-			ps->updates++;
-			if (act.op == FWK_PS_OP_SET_TCF_PACE)
-				ps->doze_enter++;
-			else if (act.op == FWK_PS_OP_SET_DIRECT &&
-				 psnap.mode_applied == FWK_HW_MODE_TCF_MICRO_DOZE)
-				ps->doze_wake++;
-		} else if (ret == -ESTALE) {
-			ps->stale++;
-		} else if (ret == -ENODEV) {
-			ps->nodev++;
-		} else if (ret != -EAGAIN) {
-			ps->errors++;
+			spin_lock_irqsave(&ps->lock, flags);
+			mt7996_ps_elapsed(begin, &ps->apply_us);
+			if (ps->stopped || pg->drained ||
+			    pg->wcid != pwcid || pg->generation != pgen)
+				goto unlock_next;
+
+			now_us = mt7996_woe_now_us();
+			rcu_read_lock();
+			sta = mt7996_ps_station(ps, pg, port);
+			msta = sta ? (void *)sta->drv_priv : NULL;
+			wcid = msta ? &msta->deflink.wcid
+				    : mt76_wcid_ptr(ps->dev, pwcid);
+			ferro_wifi_ps_commit_op(
+				ctx->kcore, port, act.op,
+				!!(act.action_flags & FWK_ACT_SINGLE_5G_HOLD_PACING),
+				ret, now_us, &commit_act);
+			mt7996_woe_record_ps_due_locked(pg, &commit_act, true);
+			if (!ret &&
+			    (commit_act.action_flags & FWK_ACT_SCHEDULE_WORK) &&
+			    (!commit_act.next_due_us ||
+			     (s64)(commit_act.next_due_us - now_us) <= 0)) {
+				pg->queued_at = ktime_get();
+				pg->timing = true;
+			}
+			if (!ret) {
+				ps->updates++;
+				if (act.op == FWK_PS_OP_SET_TCF_PACE)
+					ps->doze_enter++;
+				else if (act.op == FWK_PS_OP_SET_DIRECT &&
+					 psnap.mode_applied ==
+						 FWK_HW_MODE_TCF_MICRO_DOZE)
+					ps->doze_wake++;
+			} else if (ret == -ESTALE) {
+				ps->stale++;
+			} else if (ret == -ENODEV) {
+				ps->nodev++;
+			} else if (ret != -EAGAIN ||
+				   !(commit_act.action_flags &
+				     FWK_ACT_SCHEDULE_WORK) ||
+				   (commit_act.next_due_us > now_us &&
+				    (commit_act.next_due_us - now_us) >=
+					    250000ULL)) {
+				ps->errors++;
+			}
+			mt7996_woe_apply_ps_action_locked(ps, msta, wcid,
+							  now_us, &commit_act,
+							  &cpost);
+			if (!ferro_wifi_ps_peer_snapshot(ctx->kcore, port,
+							 &after_snap) ||
+			    !after_snap.bound) {
+				mt7996_woe_ps_release_host_fence_locked(
+					ps, port, msta, wcid, &cpost);
+				pg->generation = 0;
+				pg->drained = false;
+			}
+			spin_unlock_irqrestore(&ps->lock, flags);
+			mt7996_woe_ps_post_unlocked(ps->dev, &cpost);
+			rcu_read_unlock();
+			mutex_unlock(&ps->io);
+			continue;
 		}
-		mt7996_woe_apply_ps_action_locked(ps, NULL, NULL, now_us,
-						  &commit_act);
 unlock_next:
 		spin_unlock_irqrestore(&ps->lock, flags);
 		mutex_unlock(&ps->io);
@@ -961,7 +1312,7 @@ static void mt7996_woe_ps_init(struct mt7996_woe_ps *ps, struct mt7996_dev *dev)
 	mutex_init(&ps->io);
 	INIT_WORK(&ps->work, mt7996_woe_ps_work);
 	hrtimer_setup(&ps->timer, mt7996_woe_ps_timer_cb, CLOCK_MONOTONIC,
-		      HRTIMER_MODE_REL);
+		      HRTIMER_MODE_REL_SOFT);
 }
 
 static void mt7996_woe_ps_stop(struct mt7996_woe_ps *ps, u32 new_ser_epoch)
@@ -969,10 +1320,16 @@ static void mt7996_woe_ps_stop(struct mt7996_woe_ps *ps, u32 new_ser_epoch)
 	struct mt7996_zte_woe_ctx *ctx =
 		container_of(ps, struct mt7996_zte_woe_ctx, ps);
 	unsigned long flags;
+	unsigned int i;
 
 	spin_lock_irqsave(&ps->lock, flags);
 	ps->stopped = true;
 	ps->timer_due_us = 0;
+	for (i = 0; i < FWK_MAX_PEERS; i++) {
+		ps->peers[i].work_pending = false;
+		ps->peers[i].work_due_us = 0;
+		ps->peers[i].hold_due_us = 0;
+	}
 	if (ctx->kcore)
 		ferro_wifi_ps_stop_for_ser(ctx->kcore, new_ser_epoch);
 	spin_unlock_irqrestore(&ps->lock, flags);
@@ -985,22 +1342,58 @@ static void mt7996_woe_ps_resume(struct mt7996_woe_ps *ps, u32 new_ser_epoch)
 	struct mt7996_zte_woe_ctx *ctx =
 		container_of(ps, struct mt7996_zte_woe_ctx, ps);
 	unsigned long flags;
+	unsigned int i;
+	u64 now_us;
 
 	spin_lock_irqsave(&ps->lock, flags);
 	ps->stopped = false;
-	if (ctx->kcore)
+	now_us = mt7996_woe_now_us();
+	for (i = 0; i < FWK_MAX_PEERS; i++) {
+		struct mt7996_woe_ps_peer_glue *pg = &ps->peers[i];
+
+		pg->work_pending = false;
+		pg->work_due_us = 0;
+		pg->hold_due_us = 0;
+		pg->timing = false;
+		WRITE_ONCE(pg->rx_pm_ts_us[0], 0);
+		WRITE_ONCE(pg->rx_pm_ts_us[1], 0);
+		WRITE_ONCE(pg->mcu_ps_ts_us[0], 0);
+		WRITE_ONCE(pg->mcu_ps_ts_us[1], 0);
+	}
+	if (ctx->kcore) {
+		mt7996_woe_sync_bypass_if_stale_locked(ctx);
 		ferro_wifi_ps_resume_after_ser(ctx->kcore, new_ser_epoch,
-					       mt7996_woe_now_us());
+					       now_us);
+		for (i = 0; i < FWK_MAX_PEERS; i++) {
+			struct mt7996_woe_ps_peer_glue *pg = &ps->peers[i];
+			struct fwk_peer_debug_snap psnap = {};
+
+			if (pg->drained)
+				continue;
+			if (ferro_wifi_ps_peer_snapshot(ctx->kcore,
+							MT7996_PS_BASE + i,
+							&psnap) &&
+			    psnap.bound &&
+			    psnap.mode_applied != FWK_HW_MODE_DIRECT) {
+				pg->work_pending = true;
+				pg->work_due_us = now_us;
+				pg->queued_at = ktime_get();
+				pg->timing = true;
+			}
+		}
+	}
 	spin_unlock_irqrestore(&ps->lock, flags);
 	mt7996_ps_reschedule(ps);
 }
 
-static void mt7996_ps_retired(struct mt7996_woe_ps *ps, u8 port, int error)
+static void mt7996_ps_retired(struct mt7996_woe_ps *ps, u8 port, int error,
+			      struct mt7996_woe_ps_post *post)
 {
 	struct mt7996_zte_woe_ctx *ctx =
 		container_of(ps, struct mt7996_zte_woe_ctx, ps);
 	struct mt7996_woe_ps_peer_glue *pg = &ps->peers[port - MT7996_PS_BASE];
 
+	mt7996_woe_ps_release_host_fence_locked(ps, port, NULL, NULL, post);
 	if (ctx->kcore)
 		ferro_wifi_ps_mark_revoked(ctx->kcore, port);
 	pg->drained = true;
@@ -1009,17 +1402,14 @@ static void mt7996_ps_retired(struct mt7996_woe_ps *ps, u8 port, int error)
 		struct ieee80211_sta *sta;
 		struct mt7996_sta *msta;
 
-		rcu_read_lock();
 		sta = mt7996_ps_station(ps, pg, port);
 		msta = sta ? (void *)sta->drv_priv : NULL;
 		if (sta && sta->mlo && msta->woe_setup_wcid == pg->wcid &&
 		    msta->deflink.wcid.idx == pg->wcid &&
 		    msta->woe_mlo_rearms == pg->rearms) {
 			mt7996_mlo_retry_later(ps, msta);
-			rcu_read_unlock();
 			return;
 		}
-		rcu_read_unlock();
 		pg->rearm = false;
 	}
 	mt7996_woe_ps_schedule_locked(ps, mt7996_woe_now_us(), 0);
@@ -1036,11 +1426,13 @@ static void mt7996_woe_mld_retired(void *priv, u16 wcid, u8 port,
 	if (port < MT7996_PS_BASE || port >= MT7996_PS_END)
 		return;
 	pg = &ps->peers[port - MT7996_PS_BASE];
+	rcu_read_lock();
 	spin_lock_irqsave(&ps->lock, flags);
 	if (!ps->stopped && !pg->drained && generation &&
 	    pg->generation == generation && pg->wcid == wcid)
-		mt7996_ps_retired(ps, port, error);
+		mt7996_ps_retired(ps, port, error, NULL);
 	spin_unlock_irqrestore(&ps->lock, flags);
+	rcu_read_unlock();
 }
 
 static void mt7996_woe_ps_owner(struct mt7996_zte_woe_ctx *ctx,
@@ -1049,6 +1441,8 @@ static void mt7996_woe_ps_owner(struct mt7996_zte_woe_ctx *ctx,
 {
 	struct mt7996_woe_ps *ps;
 	struct mt7996_woe_ps_peer_glue *pg;
+	struct mt7996_woe_ps_post post = {};
+	struct fwk_config live_cfg;
 	unsigned long flags;
 	u64 now_us;
 
@@ -1057,7 +1451,10 @@ static void mt7996_woe_ps_owner(struct mt7996_zte_woe_ctx *ctx,
 
 	ps = &ctx->ps;
 	pg = &ps->peers[port - MT7996_PS_BASE];
+	if (bind)
+		mt7996_woe_build_cfg(ctx, &live_cfg);
 	mutex_lock(&ps->io);
+	rcu_read_lock();
 	spin_lock_irqsave(&ps->lock, flags);
 	now_us = mt7996_woe_now_us();
 
@@ -1068,15 +1465,25 @@ static void mt7996_woe_ps_owner(struct mt7996_zte_woe_ctx *ctx,
 
 	if (bind && !ps->stopped && READ_ONCE(ctx->active)) {
 		struct ieee80211_sta *sta = wcid_to_sta(&link->wcid);
-		struct fwk_peer_debug_snap old_snap;
+		struct fwk_peer_debug_snap old_snap = {};
 		u32 gen = 0;
+		u16 old_wcid = pg->wcid;
+		u8 old_mac[ETH_ALEN];
+		bool had_old;
+		bool old_bound = false;
 		int status;
 
-		if (ferro_wifi_ps_peer_snapshot(ctx->kcore, port, &old_snap) &&
-		    (old_snap.bound || old_snap.revoked) &&
-		    (pg->wcid != link->wcid.idx || !ether_addr_equal(pg->mac, mac)))
+		mt7996_woe_sync_cfg_locked(ctx, &live_cfg);
+		ether_addr_copy(old_mac, pg->mac);
+		had_old = ferro_wifi_ps_peer_snapshot(ctx->kcore, port, &old_snap);
+		old_bound = had_old && old_snap.bound;
+		if (had_old && (old_snap.bound || old_snap.revoked) &&
+		    (pg->wcid != link->wcid.idx || !ether_addr_equal(pg->mac, mac))) {
+			mt7996_woe_ps_release_host_fence_locked(ps, port, NULL,
+								NULL, &post);
 			wiphy_work_queue(mt76_hw(ps->dev)->wiphy,
 					 &ps->dev->woe_rekey_work);
+		}
 
 		pg->wcid = link->wcid.idx;
 		pg->phy_idx = link->wcid.phy_idx;
@@ -1085,6 +1492,10 @@ static void mt7996_woe_ps_owner(struct mt7996_zte_woe_ctx *ctx,
 		pg->drained = false;
 		pg->rearm = false;
 		pg->timing = false;
+		pg->work_pending = false;
+		pg->need_txq_sched = false;
+		pg->work_due_us = 0;
+		pg->hold_due_us = 0;
 		pg->rearms = pg->mlo ? link->sta->woe_mlo_rearms : 0;
 		WRITE_ONCE(pg->rx_pm_ts_us[0], 0);
 		WRITE_ONCE(pg->rx_pm_ts_us[1], 0);
@@ -1094,14 +1505,17 @@ static void mt7996_woe_ps_owner(struct mt7996_zte_woe_ctx *ctx,
 		status = zte_wifi_mld_generation(pg->wcid, port, mac, &gen);
 		pg->generation = gen;
 		if (!status) {
-			bool start_fenced = pg->mlo && !READ_ONCE(zte_mlo_ps_bypass);
+			u8 latched = READ_ONCE(pg->latched_start_fenced);
+			bool start_fenced = latched ? (latched == 2U)
+						    : (pg->mlo &&
+						       !READ_ONCE(zte_mlo_ps_bypass));
 			struct fwk_sta_snap snap;
 			struct fwk_ps_action act;
 
+			WRITE_ONCE(pg->latched_start_fenced, 0U);
 			ferro_wifi_ps_bind_peer(ctx->kcore, port, pg->wcid,
 						pg->phy_idx, mac, pg->mlo, gen,
 						start_fenced, now_us);
-			rcu_read_lock();
 			mt7996_woe_fill_sta_snap_rcu(ps->dev, NULL, sta,
 						     link->sta,
 						     ferro_wifi_ser_epoch(ctx->kcore),
@@ -1109,24 +1523,49 @@ static void mt7996_woe_ps_owner(struct mt7996_zte_woe_ctx *ctx,
 			ferro_wifi_ps_on_event(ctx->kcore, port,
 					       test_bit(MT_WCID_FLAG_PS, &link->wcid.flags),
 					       now_us, &snap, &act);
+			mt7996_woe_record_ps_due_locked(pg, &act, false);
 			mt7996_woe_apply_ps_action_locked(ps, link->sta,
-							  &link->wcid, now_us, &act);
-			rcu_read_unlock();
-		} else if (gen && status != -EINPROGRESS) {
-			mt7996_ps_retired(ps, port, status);
-		} else if (status != -EINPROGRESS) {
-			ferro_wifi_ps_mark_revoked(ctx->kcore, port);
-			wiphy_work_queue(mt76_hw(ps->dev)->wiphy,
-					 &ps->dev->woe_rekey_work);
+							  &link->wcid, now_us,
+							  &act, &post);
+		} else {
+			WRITE_ONCE(pg->latched_start_fenced, 0U);
+			if (old_bound)
+				ferro_wifi_ps_unbind_peer(ctx->kcore, port,
+							  old_wcid, old_mac);
+			if (status == -EINPROGRESS) {
+				mt7996_woe_ps_release_host_fence_locked(
+					ps, port, link->sta, &link->wcid,
+					&post);
+				pg->generation = 0;
+				pg->drained = false;
+			} else if (gen) {
+				mt7996_ps_retired(ps, port, status, &post);
+			} else {
+				mt7996_woe_ps_release_host_fence_locked(
+					ps, port, link->sta, &link->wcid,
+					&post);
+				ferro_wifi_ps_mark_revoked(ctx->kcore, port);
+				wiphy_work_queue(mt76_hw(ps->dev)->wiphy,
+						 &ps->dev->woe_rekey_work);
+			}
 		}
 	} else if (!bind && pg->wcid == link->wcid.idx &&
 		   ether_addr_equal(pg->mac, mac)) {
+		WRITE_ONCE(pg->latched_start_fenced, 0U);
+		mt7996_woe_ps_release_host_fence_locked(ps, port, link->sta,
+							&link->wcid, &post);
 		ferro_wifi_ps_unbind_peer(ctx->kcore, port, pg->wcid, mac);
 		pg->generation = 0;
 		pg->drained = false;
+	} else if (!bind) {
+		WRITE_ONCE(pg->latched_start_fenced, 0U);
+		mt7996_woe_ps_release_host_fence_locked(ps, 0, link->sta,
+							&link->wcid, &post);
 	}
 
 	spin_unlock_irqrestore(&ps->lock, flags);
+	mt7996_woe_ps_post_unlocked(ps->dev, &post);
+	rcu_read_unlock();
 	mutex_unlock(&ps->io);
 }
 
@@ -1201,18 +1640,35 @@ void mt7996_zte_woe_ps_loss_pair(struct mt7996_dev *dev,
 		goto out;
 	}
 
-	ps = &ctx->ps;
-	spin_lock_irqsave(&ps->lock, flags);
-	if (!ps->stopped) {
-		now_us = mt7996_woe_now_us();
-		ferro_wifi_ps_on_r16_loss(ctx->kcore, port, now_us, hw_free,
-					  host_free, r16_headers, &act);
-		if (act.reason_code == FWK_REASON_IDM_ESCALATE_R16)
-			ps->doze_fuse_r16++;
-		mt7996_woe_apply_ps_action_locked(ps, msta, &msta->deflink.wcid,
-						  now_us, &act);
+	{
+		struct mt7996_woe_ps_post post = {};
+
+		ps = &ctx->ps;
+		spin_lock_irqsave(&ps->lock, flags);
+		if (!ps->stopped) {
+			mt7996_woe_sync_bypass_if_stale_locked(ctx);
+			now_us = mt7996_woe_now_us();
+			ferro_wifi_ps_on_r16_loss(ctx->kcore, port, now_us, hw_free,
+						  host_free, r16_headers, &act);
+			mt7996_woe_record_ps_due_locked(
+				&ps->peers[port - MT7996_PS_BASE], &act, false);
+			if (act.reason_code == FWK_REASON_IDM_ESCALATE_R16)
+				ps->doze_fuse_r16++;
+			else if (act.reason_code == FWK_REASON_IDM_FENCE_SLEEP) {
+				WRITE_ONCE(msta->deflink.woe_rx_pm, FWK_RX_PM_NULL_SLEEP);
+				WRITE_ONCE(ps->peers[port - MT7996_PS_BASE].rx_pm_ts_us[0],
+					   now_us ?: 1ULL);
+				ps->mcu++;
+				ps->peers[port - MT7996_PS_BASE].queued_at = ktime_get();
+				ps->peers[port - MT7996_PS_BASE].timing = true;
+			}
+			mt7996_woe_apply_ps_action_locked(ps, msta,
+							  &msta->deflink.wcid,
+							  now_us, &act, &post);
+		}
+		spin_unlock_irqrestore(&ps->lock, flags);
+		mt7996_woe_ps_post_unlocked(dev, &post);
 	}
-	spin_unlock_irqrestore(&ps->lock, flags);
 out:
 	rcu_read_unlock();
 }
@@ -1250,16 +1706,20 @@ bool mt7996_zte_woe_rx_pm_event(struct mt7996_dev *dev,
 	}
 
 	ctx = READ_ONCE(dev->mt76.woe);
-	if (!ctx || !ctx->kcore || !READ_ONCE(ctx->active) ||
-	    READ_ONCE(ctx->ser_in_progress))
+	if (!ctx || !ctx->kcore || !READ_ONCE(ctx->active))
 		goto out;
 
-	/* Under active WOE RRO 3.1, unconfirmed pm == 2 must never write
-	 * link->woe_rx_pm = 2 (even on non-bound WOE active links) unless
-	 * zte_woe_rx_pm_fence is explicitly opted in for A/B diagnostics.
+	/* Under active WOE RRO 3.1, unbound or SER-transitional links have no
+	 * Rust 120ms TTL or clean-TX-ACK self-heal; never let mac.c latch
+	 * link->woe_rx_pm >= 2 (pm == 2 or Null pm == 3) via caller_handle,
+	 * because uplink QoS-Data PM=0 bypasses mac_fill_rx under HW RRO 3.1.
+	 * Bound Rust peers still fence pm == 3 under ps->lock below.
 	 */
-	if (pm == FWK_RX_PM_SLEEP && !rx_pm_fence)
+	if (pm >= FWK_RX_PM_SLEEP &&
+	    (!rx_pm_fence || READ_ONCE(zte_mlo_ps_bypass)))
 		caller_handle = false;
+	if (READ_ONCE(ctx->ser_in_progress))
+		goto out;
 
 	def = mt7996_woe_resolve_setup_link(dev, link, &is_sec);
 	if (!def)
@@ -1268,56 +1728,108 @@ bool mt7996_zte_woe_rx_pm_event(struct mt7996_dev *dev,
 	if (port < MT7996_PS_BASE || port >= MT7996_PS_END)
 		goto out;
 
-	ps = &ctx->ps;
-	spin_lock_irqsave(&ps->lock, flags);
-	if (!ps->stopped && READ_ONCE(def->woe_vport) == port &&
-	    ferro_wifi_ps_peer_snapshot(ctx->kcore, port, &psnap) &&
-	    psnap.bound) {
-		u64 now_us = mt7996_woe_now_us();
-		struct ieee80211_sta *sta = wcid_to_sta(&def->wcid);
-		u32 clr_bit = is_sec ? FWK_ACT_CLEAR_SEC_RX_PM
-				     : FWK_ACT_CLEAR_DEF_RX_PM;
-		bool twt_sleep = (pm == FWK_RX_PM_SLEEP) &&
-				 (READ_ONCE(link->twt.flowid_mask) ||
-				  READ_ONCE(link->twt.btwt_mask));
-		bool fence_active = rx_pm_fence &&
-				    (ctx->last_cfg.flags & FWK_CFG_RX_PM_SLEEP_FENCE);
+	{
+		struct mt7996_woe_ps_post post = {};
 
-		/* Bound WOE peer is owned exclusively by Rust under ps->lock;
-		 * return false so mac.c performs no unlocked woe_rx_pm write
-		 * or mt7996_mac_sta_ps_update() clobber.
-		 */
-		caller_handle = false;
-		mt7996_woe_fill_sta_snap_rcu(dev, NULL, sta, def->sta,
-					     ferro_wifi_ser_epoch(ctx->kcore),
-					     &snap);
-		ferro_wifi_ps_on_rx_pm(ctx->kcore, port, is_sec, pm, obs_ts_us,
-				       now_us, &snap, &act);
-		if (act.reason_code != FWK_REASON_STALE_RX_PM_IGNORED) {
-			if (!twt_sleep &&
-			    !(pm == FWK_RX_PM_SLEEP &&
-			      (!fence_active || (act.action_flags & clr_bit)))) {
-				WRITE_ONCE(link->woe_rx_pm, pm);
-				WRITE_ONCE(ps->peers[port - MT7996_PS_BASE].rx_pm_ts_us[is_sec],
-					   obs_ts_us);
-			}
-			if (act.action_flags & FWK_ACT_SCHEDULE_WORK) {
-				ps->mcu++;
-				if (!act.next_due_us ||
-				    (s64)(act.next_due_us - now_us) <= 0) {
-					ps->peers[port - MT7996_PS_BASE].queued_at = ktime_get();
-					ps->peers[port - MT7996_PS_BASE].timing = true;
+		ps = &ctx->ps;
+		spin_lock_irqsave(&ps->lock, flags);
+		mt7996_woe_sync_bypass_if_stale_locked(ctx);
+		if (!ps->stopped && READ_ONCE(def->woe_vport) == port &&
+		    ferro_wifi_ps_peer_snapshot(ctx->kcore, port, &psnap) &&
+		    psnap.bound) {
+			u64 now_us = mt7996_woe_now_us();
+			struct ieee80211_sta *sta = wcid_to_sta(&def->wcid);
+			u32 clr_bit = is_sec ? FWK_ACT_CLEAR_SEC_RX_PM
+					     : FWK_ACT_CLEAR_DEF_RX_PM;
+			bool bypass = READ_ONCE(zte_mlo_ps_bypass) ||
+				      (ctx->last_cfg.flags & FWK_CFG_MLO_PS_BYPASS);
+			bool twt_sleep = (pm >= FWK_RX_PM_SLEEP) &&
+					 (READ_ONCE(link->twt.flowid_mask) ||
+					  READ_ONCE(link->twt.btwt_mask));
+			bool fence_active = !bypass && rx_pm_fence &&
+					    (ctx->last_cfg.flags & FWK_CFG_RX_PM_SLEEP_FENCE);
+
+			/* Bound WOE peer is owned exclusively by Rust under ps->lock;
+			 * return false so mac.c performs no unlocked woe_rx_pm write
+			 * or mt7996_mac_sta_ps_update() clobber.
+			 */
+			caller_handle = false;
+			mt7996_woe_fill_sta_snap_rcu(dev, NULL, sta, def->sta,
+						     ferro_wifi_ser_epoch(ctx->kcore),
+						     &snap);
+			ferro_wifi_ps_on_rx_pm(ctx->kcore, port, is_sec, pm, obs_ts_us,
+					       now_us, &snap, &act);
+			mt7996_woe_record_ps_due_locked(
+				&ps->peers[port - MT7996_PS_BASE], &act, false);
+			if (act.reason_code != FWK_REASON_STALE_RX_PM_IGNORED) {
+				if (pm == 1 &&
+				    test_bit(MT_WCID_FLAG_PS_HOLD,
+					     &mt76_wcid_primary(&def->wcid)->flags))
+					act.action_flags |=
+						FWK_ACT_CLEAR_PS_HOLD |
+						FWK_ACT_TXQ_SCHEDULE;
+				if (!twt_sleep &&
+				    !(pm >= FWK_RX_PM_SLEEP && bypass) &&
+				    !(pm == FWK_RX_PM_SLEEP && !fence_active) &&
+				    !(act.action_flags & clr_bit)) {
+					WRITE_ONCE(link->woe_rx_pm, pm);
+					WRITE_ONCE(ps->peers[port - MT7996_PS_BASE].rx_pm_ts_us[is_sec],
+						   bypass ? 0ULL : (obs_ts_us ?: 1ULL));
 				}
+				if (act.action_flags & FWK_ACT_SCHEDULE_WORK) {
+					ps->mcu++;
+					if (!act.next_due_us ||
+					    (s64)(act.next_due_us - now_us) <= 0) {
+						ps->peers[port - MT7996_PS_BASE].queued_at = ktime_get();
+						ps->peers[port - MT7996_PS_BASE].timing = true;
+					}
+				}
+				mt7996_woe_apply_ps_action_locked(ps, def->sta,
+								  &def->wcid,
+								  now_us, &act,
+								  &post);
 			}
-			mt7996_woe_apply_ps_action_locked(ps, def->sta,
-							  &def->wcid, now_us,
-							  &act);
 		}
+		spin_unlock_irqrestore(&ps->lock, flags);
+		mt7996_woe_ps_post_unlocked(dev, &post);
 	}
-	spin_unlock_irqrestore(&ps->lock, flags);
 out:
 	rcu_read_unlock();
 	return caller_handle;
+}
+
+static bool mt7996_woe_mlo_recheck_prepare(struct mt7996_dev *dev,
+					   struct mt7996_zte_woe_ctx *ctx,
+					   struct mt7996_sta_link *def,
+					   struct fwk_sta_snap *snap)
+{
+	struct mt7996_woe_ps *ps = &ctx->ps;
+	u8 port = READ_ONCE(def->woe_vport);
+	struct ieee80211_sta *sta;
+
+	if (ps->stopped || !def->sta || !READ_ONCE(def->sta->woe_authorized))
+		return false;
+	if (!((READ_ONCE(def->woe_retry) &&
+	       !time_after(def->woe_retry_due, jiffies)) ||
+	      (!port && READ_ONCE(def->sta->woe_recheck) &&
+	       !time_after(READ_ONCE(def->sta->woe_recheck_after), jiffies))))
+		return false;
+
+	sta = wcid_to_sta(&def->wcid);
+	mt7996_woe_fill_sta_snap_rcu(dev, NULL, sta, def->sta,
+				     ferro_wifi_ser_epoch(ctx->kcore), snap);
+	return true;
+}
+
+static void mt7996_woe_mlo_recheck_commit(struct mt7996_dev *dev,
+					  struct mt7996_sta_link *def,
+					  const struct fwk_mlo_woe_route_eval *ev)
+{
+	if (ev->state == FWK_MLO_ROUTE_DIRECT_AWAKE)
+		wiphy_work_queue(mt76_hw(dev)->wiphy, &dev->woe_rekey_work);
+	else
+		WRITE_ONCE(def->sta->woe_recheck_after,
+			   jiffies + msecs_to_jiffies(MT7996_MLO_RECHECK_MS));
 }
 
 bool mt7996_zte_woe_ps_sync_event(struct mt7996_dev *dev,
@@ -1353,57 +1865,55 @@ bool mt7996_zte_woe_ps_sync_event(struct mt7996_dev *dev,
 	if (!def)
 		goto out;
 
-	ps = &ctx->ps;
-	spin_lock_irqsave(&ps->lock, flags);
-	port = READ_ONCE(def->woe_vport);
-	if (!ps->stopped && def->sta && READ_ONCE(def->sta->woe_authorized) &&
-	    ((READ_ONCE(def->woe_retry) && !time_after(def->woe_retry_due, jiffies)) ||
-	     (!port && READ_ONCE(def->sta->woe_recheck) &&
-	      !time_after(READ_ONCE(def->sta->woe_recheck_after), jiffies)))) {
-		struct fwk_mlo_woe_route_eval ev;
-		struct ieee80211_sta *sta = wcid_to_sta(&def->wcid);
-
-		mt7996_woe_fill_sta_snap_rcu(dev, NULL, sta, def->sta,
-					     ferro_wifi_ser_epoch(ctx->kcore),
-					     &snap);
-		ferro_wifi_mlo_eval_woe_route(ctx->kcore, port, &snap,
-					      !is_sec && asleep,
-					      mt7996_woe_now_us(), &ev);
-		if (ev.state == FWK_MLO_ROUTE_DIRECT_AWAKE)
-			wiphy_work_queue(mt76_hw(dev)->wiphy, &dev->woe_rekey_work);
-		else
-			WRITE_ONCE(def->sta->woe_recheck_after,
-				   jiffies + msecs_to_jiffies(MT7996_MLO_RECHECK_MS));
-	}
-
-	if (port >= MT7996_PS_BASE && port < MT7996_PS_END && !ps->stopped &&
-	    ferro_wifi_ps_peer_snapshot(ctx->kcore, port, &psnap) &&
-	    psnap.bound) {
+	{
+		struct mt7996_woe_ps_post post = {};
 		u64 now_us = mt7996_woe_now_us();
-		struct ieee80211_sta *sta = wcid_to_sta(&def->wcid);
 
-		woe_owned = true;
-		WRITE_ONCE(link->woe_rx_pm, 0);
-		WRITE_ONCE(ps->peers[port - MT7996_PS_BASE].mcu_ps_ts_us[is_sec],
-			   sync_ts_us);
-		WRITE_ONCE(ps->peers[port - MT7996_PS_BASE].rx_pm_ts_us[is_sec], 0);
-		mt7996_woe_fill_sta_snap_rcu(dev, NULL, sta, def->sta,
-					     ferro_wifi_ser_epoch(ctx->kcore),
-					     &snap);
-		ferro_wifi_ps_on_mcu_sync(ctx->kcore, port, is_sec, asleep,
-					  sync_ts_us, now_us, &snap, &act);
-		if (act.action_flags & FWK_ACT_SCHEDULE_WORK) {
-			ps->mcu++;
-			if (!act.next_due_us ||
-			    (s64)(act.next_due_us - now_us) <= 0) {
-				ps->peers[port - MT7996_PS_BASE].queued_at = ktime_get();
-				ps->peers[port - MT7996_PS_BASE].timing = true;
-			}
+		ps = &ctx->ps;
+		spin_lock_irqsave(&ps->lock, flags);
+		mt7996_woe_sync_bypass_if_stale_locked(ctx);
+		if (mt7996_woe_mlo_recheck_prepare(dev, ctx, def, &snap)) {
+			struct fwk_mlo_woe_route_eval ev;
+
+			ferro_wifi_mlo_eval_woe_route(ctx->kcore,
+						      READ_ONCE(def->woe_vport),
+						      &snap, !is_sec && asleep,
+						      now_us, &ev);
+			mt7996_woe_mlo_recheck_commit(dev, def, &ev);
 		}
-		mt7996_woe_apply_ps_action_locked(ps, def->sta, &def->wcid,
-						  now_us, &act);
+		port = READ_ONCE(def->woe_vport);
+		if (port >= MT7996_PS_BASE && port < MT7996_PS_END && !ps->stopped &&
+		    ferro_wifi_ps_peer_snapshot(ctx->kcore, port, &psnap) &&
+		    psnap.bound) {
+			struct ieee80211_sta *sta = wcid_to_sta(&def->wcid);
+			struct mt7996_woe_ps_peer_glue *pg =
+				&ps->peers[port - MT7996_PS_BASE];
+
+			woe_owned = true;
+			WRITE_ONCE(link->woe_rx_pm, 0);
+			WRITE_ONCE(pg->mcu_ps_ts_us[is_sec], sync_ts_us ?: 1ULL);
+			WRITE_ONCE(pg->rx_pm_ts_us[is_sec], 0);
+			mt7996_woe_fill_sta_snap_rcu(dev, NULL, sta, def->sta,
+						     ferro_wifi_ser_epoch(ctx->kcore),
+						     &snap);
+			ferro_wifi_ps_on_mcu_sync(ctx->kcore, port, is_sec, asleep,
+						  sync_ts_us, now_us, &snap, &act);
+			mt7996_woe_record_ps_due_locked(pg, &act, false);
+			if (act.action_flags & FWK_ACT_SCHEDULE_WORK) {
+				ps->mcu++;
+				if (!act.next_due_us ||
+				    (s64)(act.next_due_us - now_us) <= 0) {
+					pg->queued_at = ktime_get();
+					pg->timing = true;
+				}
+			}
+			mt7996_woe_apply_ps_action_locked(ps, def->sta,
+							  &def->wcid, now_us,
+							  &act, &post);
+		}
+		spin_unlock_irqrestore(&ps->lock, flags);
+		mt7996_woe_ps_post_unlocked(dev, &post);
 	}
-	spin_unlock_irqrestore(&ps->lock, flags);
 out:
 	rcu_read_unlock();
 	return woe_owned;
@@ -1412,7 +1922,83 @@ out:
 void mt7996_zte_woe_ps_event(struct mt7996_dev *dev,
 			     struct mt7996_sta_link *link, bool asleep)
 {
-	mt7996_zte_woe_ps_sync_event(dev, link, asleep, mt7996_woe_now_us());
+	struct mt7996_zte_woe_ctx *ctx;
+	struct mt7996_sta_link *def;
+	struct mt7996_woe_ps *ps;
+	struct fwk_peer_debug_snap psnap;
+	struct fwk_sta_snap snap;
+	struct fwk_ps_action act;
+	unsigned long flags;
+	bool is_sec = false;
+	u8 port;
+
+	if (!dev || !link)
+		return;
+
+	rcu_read_lock();
+	if (link->wcid.idx >= MT7996_ZTE_WOE_WTBL_MAX || !link->wcid.sta ||
+	    link->wcid.sta_disabled ||
+	    rcu_access_pointer(dev->mt76.wcid[link->wcid.idx]) != &link->wcid ||
+	    !link->sta)
+		goto out;
+
+	ctx = READ_ONCE(dev->mt76.woe);
+	if (!ctx || !ctx->kcore || !READ_ONCE(ctx->active) ||
+	    READ_ONCE(ctx->ser_in_progress))
+		goto out;
+
+	def = mt7996_woe_resolve_setup_link(dev, link, &is_sec);
+	if (!def)
+		goto out;
+
+	{
+		struct mt7996_woe_ps_post post = {};
+		u64 now_us = mt7996_woe_now_us();
+
+		ps = &ctx->ps;
+		spin_lock_irqsave(&ps->lock, flags);
+		mt7996_woe_sync_bypass_if_stale_locked(ctx);
+		if (mt7996_woe_mlo_recheck_prepare(dev, ctx, def, &snap)) {
+			struct fwk_mlo_woe_route_eval ev;
+
+			ferro_wifi_mlo_eval_woe_route(ctx->kcore,
+						      READ_ONCE(def->woe_vport),
+						      &snap, !is_sec && asleep,
+						      now_us, &ev);
+			mt7996_woe_mlo_recheck_commit(dev, def, &ev);
+		}
+		port = READ_ONCE(def->woe_vport);
+		if (port >= MT7996_PS_BASE && port < MT7996_PS_END && !ps->stopped &&
+		    ferro_wifi_ps_peer_snapshot(ctx->kcore, port, &psnap) &&
+		    psnap.bound) {
+			struct ieee80211_sta *sta = wcid_to_sta(&def->wcid);
+			struct mt7996_woe_ps_peer_glue *pg =
+				&ps->peers[port - MT7996_PS_BASE];
+
+			mt7996_woe_fill_sta_snap_rcu(dev, NULL, sta, def->sta,
+						     ferro_wifi_ser_epoch(ctx->kcore),
+						     &snap);
+			ferro_wifi_ps_on_event(ctx->kcore, port,
+					       !is_sec && asleep, now_us, &snap,
+					       &act);
+			mt7996_woe_record_ps_due_locked(pg, &act, false);
+			if (act.action_flags & FWK_ACT_SCHEDULE_WORK) {
+				ps->mcu++;
+				if (!act.next_due_us ||
+				    (s64)(act.next_due_us - now_us) <= 0) {
+					pg->queued_at = ktime_get();
+					pg->timing = true;
+				}
+			}
+			mt7996_woe_apply_ps_action_locked(ps, def->sta,
+							  &def->wcid, now_us,
+							  &act, &post);
+		}
+		spin_unlock_irqrestore(&ps->lock, flags);
+		mt7996_woe_ps_post_unlocked(dev, &post);
+	}
+out:
+	rcu_read_unlock();
 }
 
 void mt7996_zte_woe_ps_clean_tx_ack(struct mt7996_dev *dev,
@@ -1443,7 +2029,7 @@ void mt7996_zte_woe_ps_clean_tx_ack(struct mt7996_dev *dev,
 	if (!ctx || !ctx->kcore || !READ_ONCE(ctx->active) ||
 	    READ_ONCE(ctx->ser_in_progress))
 		goto out;
-	if (READ_ONCE(link->woe_rx_pm) != FWK_RX_PM_SLEEP)
+	if (READ_ONCE(link->woe_rx_pm) < FWK_RX_PM_SLEEP)
 		goto out;
 
 	def = mt7996_woe_resolve_setup_link(dev, link, &is_sec);
@@ -1453,30 +2039,39 @@ void mt7996_zte_woe_ps_clean_tx_ack(struct mt7996_dev *dev,
 	if (port < MT7996_PS_BASE || port >= MT7996_PS_END)
 		goto out;
 
-	ps = &ctx->ps;
-	spin_lock_irqsave(&ps->lock, flags);
-	if (!ps->stopped && READ_ONCE(def->woe_vport) == port &&
-	    ferro_wifi_ps_peer_snapshot(ctx->kcore, port, &psnap) &&
-	    psnap.bound) {
-		struct ieee80211_sta *sta = wcid_to_sta(&def->wcid);
+	{
+		struct mt7996_woe_ps_post post = {};
 
-		mt7996_woe_fill_sta_snap_rcu(dev, NULL, sta, def->sta,
-					     ferro_wifi_ser_epoch(ctx->kcore),
-					     &snap);
-		ferro_wifi_ps_on_clean_tx_ack(ctx->kcore, port, is_sec, now_us,
-					      &snap, &act);
-		if (act.action_flags & FWK_ACT_SCHEDULE_WORK) {
-			ps->mcu++;
-			if (!act.next_due_us ||
-			    (s64)(act.next_due_us - now_us) <= 0) {
-				ps->peers[port - MT7996_PS_BASE].queued_at = ktime_get();
-				ps->peers[port - MT7996_PS_BASE].timing = true;
+		ps = &ctx->ps;
+		spin_lock_irqsave(&ps->lock, flags);
+		mt7996_woe_sync_bypass_if_stale_locked(ctx);
+		if (!ps->stopped && READ_ONCE(def->woe_vport) == port &&
+		    ferro_wifi_ps_peer_snapshot(ctx->kcore, port, &psnap) &&
+		    psnap.bound) {
+			struct ieee80211_sta *sta = wcid_to_sta(&def->wcid);
+
+			mt7996_woe_fill_sta_snap_rcu(dev, NULL, sta, def->sta,
+						     ferro_wifi_ser_epoch(ctx->kcore),
+						     &snap);
+			ferro_wifi_ps_on_clean_tx_ack(ctx->kcore, port, is_sec,
+						      now_us, &snap, &act);
+			mt7996_woe_record_ps_due_locked(
+				&ps->peers[port - MT7996_PS_BASE], &act, false);
+			if (act.action_flags & FWK_ACT_SCHEDULE_WORK) {
+				ps->mcu++;
+				if (!act.next_due_us ||
+				    (s64)(act.next_due_us - now_us) <= 0) {
+					ps->peers[port - MT7996_PS_BASE].queued_at = ktime_get();
+					ps->peers[port - MT7996_PS_BASE].timing = true;
+				}
 			}
+			mt7996_woe_apply_ps_action_locked(ps, def->sta,
+							  &def->wcid, now_us,
+							  &act, &post);
 		}
-		mt7996_woe_apply_ps_action_locked(ps, def->sta, &def->wcid,
-						  now_us, &act);
+		spin_unlock_irqrestore(&ps->lock, flags);
+		mt7996_woe_ps_post_unlocked(dev, &post);
 	}
-	spin_unlock_irqrestore(&ps->lock, flags);
 out:
 	rcu_read_unlock();
 }
@@ -1607,32 +2202,39 @@ void mt7996_zte_woe_reconcile(struct mt7996_dev *dev,
 
 	pg = &ps->peers[port - MT7996_PS_BASE];
 	mutex_lock(&ps->io);
-	spin_lock_irqsave(&ps->lock, flags);
-	ferro_wifi_ps_peer_snapshot(ctx->kcore, port, &psnap);
-	same = pg->wcid == idx && ether_addr_equal(pg->mac, sta->addr);
-	stale = !ps->stopped && (psnap.revoked || (psnap.bound && !same) ||
-				 (sta->mlo && READ_ONCE(link->woe_retry)));
-	if (stale && same) {
-		ret = zte_wifi_mld_generation(idx, port, sta->addr, &generation);
-		if (!pg->drained && generation && generation == pg->generation &&
-		    ret && ret != -EINPROGRESS)
-			mt7996_ps_retired(ps, port, ret);
-		if (ret == -EINPROGRESS ||
-		    (generation && generation != pg->generation))
-			stale = false;
-		else if (pg->drained && generation && ret) {
-			drained = true;
-			rearm = pg->rearm && pg->rearms == msta->woe_mlo_rearms &&
-				!test_bit(MT_WCID_FLAG_PS, &link->wcid.flags);
+	{
+		struct mt7996_woe_ps_post post = {};
+
+		rcu_read_lock();
+		spin_lock_irqsave(&ps->lock, flags);
+		ferro_wifi_ps_peer_snapshot(ctx->kcore, port, &psnap);
+		same = pg->wcid == idx && ether_addr_equal(pg->mac, sta->addr);
+		stale = !ps->stopped && (psnap.revoked || (psnap.bound && !same) ||
+					 (sta->mlo && READ_ONCE(link->woe_retry)));
+		if (stale && same) {
+			ret = zte_wifi_mld_generation(idx, port, sta->addr, &generation);
+			if (!pg->drained && generation && generation == pg->generation &&
+			    ret && ret != -EINPROGRESS)
+				mt7996_ps_retired(ps, port, ret, &post);
+			if (ret == -EINPROGRESS ||
+			    (generation && generation != pg->generation))
+				stale = false;
+			else if (pg->drained && generation && ret) {
+				drained = true;
+				rearm = pg->rearm && pg->rearms == msta->woe_mlo_rearms &&
+					!test_bit(MT_WCID_FLAG_PS, &link->wcid.flags);
+			}
 		}
+		if (stale && sta->mlo && READ_ONCE(link->woe_retry)) {
+			drained = true;
+			rearm = true;
+			if (time_after(link->woe_retry_due, jiffies))
+				stale = false;
+		}
+		spin_unlock_irqrestore(&ps->lock, flags);
+		mt7996_woe_ps_post_unlocked(dev, &post);
+		rcu_read_unlock();
 	}
-	if (stale && sta->mlo && READ_ONCE(link->woe_retry)) {
-		drained = true;
-		rearm = true;
-		if (time_after(link->woe_retry_due, jiffies))
-			stale = false;
-	}
-	spin_unlock_irqrestore(&ps->lock, flags);
 
 	if (!stale) {
 		mutex_unlock(&ps->io);
@@ -1640,7 +2242,13 @@ void mt7996_zte_woe_reconcile(struct mt7996_dev *dev,
 	}
 	ret = drained ? 0 : zte_wltbl_sta_update(idx, port, sta->addr, false);
 	if (!ret || ret == -ESTALE) {
+		struct mt7996_woe_ps_post post = {};
+
+		rcu_read_lock();
 		spin_lock_irqsave(&ps->lock, flags);
+		mt7996_woe_ps_release_host_fence_locked(ps, same ? port : 0,
+							msta, &link->wcid,
+							&post);
 		if (same) {
 			ferro_wifi_ps_unbind_peer(ctx->kcore, port, idx, sta->addr);
 			pg->generation = 0;
@@ -1649,6 +2257,8 @@ void mt7996_zte_woe_reconcile(struct mt7996_dev *dev,
 		WRITE_ONCE(link->woe_vport, 0);
 		ps->reaped++;
 		spin_unlock_irqrestore(&ps->lock, flags);
+		mt7996_woe_ps_post_unlocked(dev, &post);
+		rcu_read_unlock();
 	}
 	mutex_unlock(&ps->io);
 	if (READ_ONCE(link->woe_vport))
@@ -1854,7 +2464,7 @@ static void mt7996_ps_hw_snapshot(struct mt7996_dev *dev, u8 port, u8 band_idx,
 	if (!ctx || !READ_ONCE(ctx->active) || READ_ONCE(ctx->ser_in_progress))
 		return;
 	if (!zte_wifi_vport_punt_epoch(port, &enq, &cmp)) {
-		hw->idm_started = enq;
+		hw->idm_started = cmp;
 		hw->idm_done = cmp;
 		hw->idm_pending = (enq > cmp) ?
 			(u32)min_t(u64, enq - cmp, U32_MAX) : 0U;
@@ -2069,7 +2679,7 @@ static void mt7996_woe_op_rx_poll_complete(struct mt76_dev *mdev,
 			mt7996_woe_drain_free(b, batch, act.defer_sync != 0);
 		else if (act.kind == FWK_RX_POLL_SYNC_TX_DONE)
 			zte_woe_sync_tx_done(i);
-		if (act.flush_cpu_dmad)
+		if (b->configured && READ_ONCE(b->cpu_dmad_pending))
 			mt7996_woe_flush_pending_cpu_dmad(b);
 	}
 	local_bh_enable();
@@ -2206,6 +2816,50 @@ static int zte_qidx_show(char *buf, const struct kernel_param *kp)
 	return len;
 }
 module_param_call(zte_qidx, NULL, zte_qidx_show, NULL, 0444);
+
+static int zte_mlo_ps_bypass_set(const char *val, const struct kernel_param *kp)
+{
+	struct mt7996_dev *dev;
+	struct mt7996_zte_woe_ctx *ctx;
+	struct fwk_config live_cfg;
+	unsigned long flags;
+	bool prev, now;
+	int ret;
+
+	mutex_lock(&zte_woe_ref_lock);
+	prev = READ_ONCE(zte_mlo_ps_bypass);
+	ret = param_set_bool(val, kp);
+	if (ret) {
+		mutex_unlock(&zte_woe_ref_lock);
+		return ret;
+	}
+	now = READ_ONCE(zte_mlo_ps_bypass);
+	if (now == prev) {
+		mutex_unlock(&zte_woe_ref_lock);
+		return 0;
+	}
+	dev = READ_ONCE(zte_woe_dev_ref);
+	ctx = dev ? READ_ONCE(dev->mt76.woe) : NULL;
+	if (ctx && ctx->kcore && READ_ONCE(ctx->active) &&
+	    !READ_ONCE(ctx->ser_in_progress)) {
+		mt7996_woe_build_cfg(ctx, &live_cfg);
+		spin_lock_irqsave(&ctx->ps.lock, flags);
+		mt7996_woe_sync_cfg_locked(ctx, &live_cfg);
+		spin_unlock_irqrestore(&ctx->ps.lock, flags);
+		mt7996_ps_reschedule(&ctx->ps);
+	}
+	mutex_unlock(&zte_woe_ref_lock);
+	return 0;
+}
+
+static const struct kernel_param_ops zte_mlo_ps_bypass_ops = {
+	.set = zte_mlo_ps_bypass_set,
+	.get = param_get_bool,
+};
+module_param_cb(zte_mlo_ps_bypass, &zte_mlo_ps_bypass_ops,
+		&zte_mlo_ps_bypass, 0644);
+MODULE_PARM_DESC(zte_mlo_ps_bypass,
+		 "Bypass WOE dynamic PS IDM fencing across Non-MLO/MLO peers while keeping MLO Blocked safety (default=0)");
 
 void mt7996_zte_woe_get_red_tokens(struct mt7996_dev *dev,
 				   u16 hw_tkn[4], u16 *sw_tkn)
@@ -2623,7 +3277,8 @@ static void mt7996_zte_woe_rx_recycle_pa(void *priv, u32 woe_id, u32 sdp0_pa)
 	if (unlikely(!ctx))
 		return;
 
-	if (unlikely(!pfn_valid(PFN_DOWN((phys_addr_t)sdp0_pa - L1_CACHE_BYTES)))) {
+	if (unlikely(!IS_ALIGNED(sdp0_pa, L1_CACHE_BYTES) ||
+		     !pfn_valid(PFN_DOWN((phys_addr_t)sdp0_pa - L1_CACHE_BYTES)))) {
 		atomic64_inc(&ctx->rx.rls_bad_magic);
 		return;
 	}
@@ -3096,6 +3751,16 @@ bool mt7996_zte_woe_rx_start(struct mt7996_dev *dev)
 				  mt7996_zte_woe_rx_rd_cb, dev);
 	if (ret) {
 		WRITE_ONCE(ctx->rx.enabled, false);
+#ifdef ZTE_WOE_RX_RAW_TRAP_API
+		zte_wifi_unregister_rx_trap_raw_cb(mt7996_zte_woe_rx_trap_raw_cb);
+#endif
+		zte_wifi_unregister_rx_trap_cb();
+		zte_wifi_unregister_rx_recycle_cb(0);
+		mt7996_zte_woe_rx_drop_trap_head(ctx);
+		mt7996_zte_woe_rx_flush_amsdu(dev);
+		mt7996_zte_woe_rx_purge_rx_skb(dev);
+		smp_wmb();
+		WRITE_ONCE(ctx->rx.bound, false);
 		dev_warn(mdev->dev,
 			 "WOE RX rro_bind failed (%d), falling back to host RRO RX\n",
 			 ret);
@@ -3777,8 +4442,10 @@ static int mt7996_mld5_vport(struct mt7996_dev *dev, struct ieee80211_vif *vif,
 		return -EOPNOTSUPP;
 
 	mutex_lock(&dev->mt76.mutex);
+	rcu_read_lock();
 	mt7996_woe_fill_sta_snap_rcu(dev, vif, sta, msta,
 				     ferro_wifi_ser_epoch(ctx->kcore), &snap);
+	rcu_read_unlock();
 	if (mt7996_mld5_target(sta))
 		snap.flags |= FWK_STA_F_TARGET_ELIGIBLE;
 	if (READ_ONCE(ctx->active) && !READ_ONCE(ctx->ser_in_progress) &&
@@ -3911,19 +4578,34 @@ static int mt7996_mld5_vport(struct mt7996_dev *dev, struct ieee80211_vif *vif,
 	    !READ_ONCE(ctx->active))
 		return -EAGAIN;
 
-	if (sta->mlo)
-		ret = zte_wifi_mld_add_ps(ndev, bssid, adm.bss_idx, adm.setup_wcid,
-					  sta->addr, zte_mld5_direct,
-					  adm.band_idx,
-					  !READ_ONCE(zte_mlo_ps_bypass));
-	else if (adm.band_idx)
-		ret = zte_wifi_mld5_add(ndev, bssid, adm.bss_idx, adm.setup_wcid,
-					sta->addr, zte_mld5_direct);
-	else
-		ret = zte_wifi_mld_add(ndev, bssid, adm.bss_idx, adm.setup_wcid,
-				       sta->addr, zte_mld5_direct, adm.band_idx);
-	if (ret < 0)
-		return ret;
+	{
+		bool start_fenced = sta->mlo && !READ_ONCE(zte_mlo_ps_bypass);
+
+		if (sta->mlo)
+			ret = zte_wifi_mld_add_ps(ndev, bssid, adm.bss_idx,
+						  adm.setup_wcid, sta->addr,
+						  zte_mld5_direct, adm.band_idx,
+						  start_fenced);
+		else if (adm.band_idx)
+			ret = zte_wifi_mld5_add(ndev, bssid, adm.bss_idx,
+						adm.setup_wcid, sta->addr,
+						zte_mld5_direct);
+		else
+			ret = zte_wifi_mld_add(ndev, bssid, adm.bss_idx,
+					       adm.setup_wcid, sta->addr,
+					       zte_mld5_direct, adm.band_idx);
+		if (ret < 0)
+			return ret;
+		if (zte_mld5_direct && (u32)ret >= MT7996_PS_BASE &&
+		    (u32)ret < MT7996_PS_END) {
+			unsigned long ps_flags;
+
+			spin_lock_irqsave(&ctx->ps.lock, ps_flags);
+			WRITE_ONCE(ctx->ps.peers[ret - MT7996_PS_BASE].latched_start_fenced,
+				   start_fenced ? 2U : 1U);
+			spin_unlock_irqrestore(&ctx->ps.lock, ps_flags);
+		}
+	}
 	if (zte_mld5_direct) {
 		mvif->woe_setup_bss[adm.band_idx] = adm.bss_idx;
 		ether_addr_copy(mvif->woe_setup_bssid[adm.band_idx], bssid);

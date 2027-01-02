@@ -11,6 +11,7 @@ import {
   renderField,
   renderSelect,
 } from '../../lib/ui-kit.js';
+import { hasPon } from '../../lib/caps.js';
 import { WAN_WRITE_TIMEOUT_MS, clearEl, mkHead, openConfirmModal, renderErrorBox } from './common.js';
 
 const UPLINK_MODES = [
@@ -72,10 +73,13 @@ export async function renderUplinkWizardCard(ctx, opts = {}) {
     }
 
     const d = lastData && typeof lastData === 'object' ? lastData : {};
+    const caps = ctx?.board?.capabilities || ctx?.store?.getState?.()?.overview?.capabilities || {};
+    const ponCap = hasPon(caps);
+    const availModes = ponCap ? UPLINK_MODES : UPLINK_MODES.filter((m) => m.id === 'single_lan');
     const supportedMap = new Map(
       (Array.isArray(d.supported_modes) ? d.supported_modes : []).map((m) => [m.id, Boolean(m.supported)])
     );
-    const curMode = UPLINK_MODES.some((m) => m.id === d.mode) ? d.mode : 'single_pon';
+    const curMode = availModes.some((m) => m.id === d.mode) ? d.mode : (ponCap ? 'single_pon' : 'single_lan');
     let selMode = curMode;
 
     // P1 Fix: never invent fake LAN ports when backend omits candidate_lan_ports.
@@ -131,7 +135,7 @@ export async function renderUplinkWizardCard(ctx, opts = {}) {
     };
 
     const modeStrip = h('div', { class: 'mw-uplink-modes', role: 'group', 'aria-label': '上行拓扑模式' },
-      ...UPLINK_MODES.map((m) => {
+      ...availModes.map((m) => {
         const supported = supportedMap.size ? supportedMap.get(m.id) !== false : true;
         const missingLan = m.usesLan && !hasLanCands;
         const disabled = dis || !supported || missingLan;
@@ -140,7 +144,7 @@ export async function renderUplinkWizardCard(ctx, opts = {}) {
           class: `mw-uplink-mode-btn${selMode === m.id ? ' active' : ''}`,
           disabled,
           'data-uplink-mode': m.id,
-          title: !supported ? '当前板卡无内置 PON 光口' : missingLan ? '未上报可用候选电口' : m.desc,
+          title: !supported ? '当前设备不支持该上行模式' : missingLan ? '未上报可用候选电口' : m.desc,
           onClick: () => {
             if (disabled) return;
             selMode = m.id;
@@ -208,15 +212,15 @@ export async function renderUplinkWizardCard(ctx, opts = {}) {
       }
     }, { disabled: dis });
 
-    const curMeta = UPLINK_MODES.find((m) => m.id === curMode) || UPLINK_MODES[0];
+    const curMeta = availModes.find((m) => m.id === curMode) || availModes[0] || UPLINK_MODES[0];
     const brPorts = Array.isArray(d.br_lan_ports) && d.br_lan_ports.length ? d.br_lan_ports.join(', ') : '--';
     const summaryStrip = h('div', { class: 'grid-3' },
       h('div', { class: 'metric-cell' },
         h('span', { class: 't-micro t-muted' }, '当前上行主口 (WAN)'),
         h('strong', { class: 'mono t-body' }, `${d.wan_device || '--'} (${(d.wan_proto || '--').toUpperCase()})`),
         h('span', { class: 't-micro t-muted' }, d.saved_pon_device
-          ? `已记忆光口配置 (${String(d.saved_pon_proto || 'pppoe').toUpperCase()})`
-          : '默认使用内置光口上联')),
+          ? `${ponCap ? '已记忆光口配置' : '已记忆原上联配置'} (${String(d.saved_pon_proto || 'pppoe').toUpperCase()})`
+          : ponCap ? '默认使用内置光口上联' : '当前使用物理网口上联')),
       h('div', { class: 'metric-cell' },
         h('span', { class: 't-micro t-muted' }, '第二上行口 (WAN2 / 多线)'),
         h('strong', { class: 'mono t-body' }, d.wan2_enabled ? `${d.wan2_device || '--'} · ${d.mwan_mode === 'weighted_balance' ? '负载均衡' : '主备容灾'}` : '未启用'),
@@ -231,7 +235,7 @@ export async function renderUplinkWizardCard(ctx, opts = {}) {
       errHost,
       loadErr ? renderErrorBox('无法读取上行拓扑状态', loadErr, load) : null,
       d.wan_operating_mode === 'bridge' || curWm?.mode === 'bridge'
-        ? renderAlert('warn', '当前处于光猫桥接模式', '光口当前已被桥接模式占用；如需切换光口路由或双上行，请先切回路由模式。')
+        ? renderAlert('warn', ponCap ? '当前处于光猫桥接模式' : '当前处于网桥透传模式', ponCap ? '光口当前已被桥接模式占用；如需切换光口路由或双上行，请先切回路由模式。' : '当前上行已配置为透明桥接；如需切回网关拨号，请先切回路由模式。')
         : null,
       summaryStrip,
       h('div', { class: 'stack', style: { gap: '8px' } },
@@ -287,7 +291,7 @@ export async function renderUplinkWizardCard(ctx, opts = {}) {
         h('div', { class: 'mw-uplink-compact' },
           h('div', { class: 'mw-uplink-meta' },
             h('strong', { class: 't-sub' }, '上行模式与拓扑'),
-            renderBadge(knownWm ? (isBr ? 'warn' : 'info') : 'muted', isBr ? '光猫桥接' : knownWm ? '路由模式' : '模式待确认'),
+            renderBadge(knownWm ? (isBr ? 'warn' : 'info') : 'muted', isBr ? (ponCap ? '光猫桥接' : '桥接透传') : knownWm ? '路由模式' : '模式待确认'),
             renderBadge('info', curMeta.label),
             h('span', { class: 't-micro t-muted', hidden: true }, '单/双上行模式一键向导'),
             h('div', { class: 'mw-uplink-summary mono' }, modeFacts.filter(Boolean).join(' · ') || '待同步上行拓扑')),

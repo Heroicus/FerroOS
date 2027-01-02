@@ -13,6 +13,7 @@
 //!   and strips `LD_PRELOAD` before spawning live OpenWrt tools.
 
 use std::fs;
+#[cfg(test)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -46,7 +47,7 @@ pub const DEFAULT_LAN_IP: &str = "192.168.10.1";
 const BRIDGE_DEV_SECTION: &str = "wan_bridge_dev";
 const BRIDGE_DEV_NAME: &str = "br-wan-bridge";
 const BRIDGE_IFACE_SECTION: &str = "wan_bridge";
-#[allow(dead_code)]
+#[cfg(test)]
 pub(crate) const NET_TX_DIR: &str = ferro_common::tx::TX_DIR_REL;
 pub(crate) const NET_TX_TIMEOUT_SECS: u64 = ferro_common::tx::DEFAULT_TX_TIMEOUT_SECS;
 
@@ -496,8 +497,27 @@ fn is_truthy(val: Option<&str>) -> bool {
     matches!(val, Some("1" | "true" | "yes" | "on"))
 }
 
-fn is_allowed_bridge_port(port: &str) -> bool {
-    ALLOWED_BRIDGE_PORTS.contains(&port)
+fn board_bridge_ports(board: &BoardCapabilities) -> Vec<String> {
+    let mut ports: Vec<String> = board
+        .ports
+        .iter()
+        .filter(|p| !matches!(p.kind, "pon" | "fttr") && p.id != "pon" && p.id != "pon0")
+        .map(|p| p.id.clone())
+        .collect();
+    for &p in board.lan_ifnames {
+        if !ports.iter().any(|x| x == p) {
+            ports.push(p.to_string());
+        }
+    }
+    if ports.is_empty() {
+        ALLOWED_BRIDGE_PORTS.iter().map(|s| s.to_string()).collect()
+    } else {
+        ports
+    }
+}
+
+fn is_allowed_bridge_port_for_board(board: &BoardCapabilities, port: &str) -> bool {
+    board_bridge_ports(board).iter().any(|p| p == port)
 }
 
 fn split_device_vlan(dev: &str) -> (String, String) {
@@ -513,13 +533,13 @@ fn split_device_vlan(dev: &str) -> (String, String) {
     (trimmed.to_string(), String::new())
 }
 
-fn insert_port_ordered(ports: &mut Vec<String>, port: &str) {
+fn insert_port_ordered(ports: &mut Vec<String>, port: &str, allowed: &[String]) {
     if ports.iter().any(|p| p == port) {
         return;
     }
-    if let Some(target_rank) = ALLOWED_BRIDGE_PORTS.iter().position(|&p| p == port) {
+    if let Some(target_rank) = allowed.iter().position(|p| p == port) {
         for (idx, existing) in ports.iter().enumerate() {
-            if let Some(existing_rank) = ALLOWED_BRIDGE_PORTS.iter().position(|&p| p == existing) {
+            if let Some(existing_rank) = allowed.iter().position(|p| p == existing) {
                 if existing_rank > target_rank {
                     ports.insert(idx, port.to_string());
                     return;
@@ -552,15 +572,36 @@ pub struct WanModeState {
     pub available_ports: Vec<String>,
 }
 
-fn inspect_wan_mode(doc: &UciDocument, sysroot: Option<&Path>) -> WanModeState {
+fn inspect_wan_mode_for_board(
+    doc: &UciDocument,
+    sysroot: Option<&Path>,
+    board: Option<&BoardCapabilities>,
+) -> WanModeState {
+    let allowed_ports: Vec<String> = board
+        .map(board_bridge_ports)
+        .unwrap_or_else(|| ALLOWED_BRIDGE_PORTS.iter().map(|s| s.to_string()).collect());
+    let is_port = |p: &str| allowed_ports.iter().any(|a| a == p);
+    let default_port = allowed_ports
+        .first()
+        .cloned()
+        .unwrap_or_else(|| DEFAULT_BRIDGE_PORT.to_string());
     let wan = doc.find_named("interface", "wan");
     let wan_proto = wan
         .and_then(|s| s.get_option("proto"))
         .unwrap_or("")
         .to_string();
+    let fallback_wan_dev = board
+        .and_then(|b| {
+            if !b.pon_ifname.is_empty() {
+                Some(b.pon_ifname)
+            } else {
+                b.ports.first().map(|p| p.id.as_str())
+            }
+        })
+        .unwrap_or("wan");
     let wan_device = wan
         .and_then(|s| s.get_option("device").or_else(|| s.get_option("ifname")))
-        .unwrap_or("pon")
+        .unwrap_or(fallback_wan_dev)
         .to_string();
     let (wan_base_device, wan_vlan) = split_device_vlan(&wan_device);
     let wan_username = wan
@@ -596,12 +637,12 @@ fn inspect_wan_mode(doc: &UciDocument, sysroot: Option<&Path>) -> WanModeState {
         .into_iter()
         .filter(|p| !other_bridge_ports.contains_key(p.split(':').next().unwrap_or(p).trim()))
         .collect();
-    let available_ports = ALLOWED_BRIDGE_PORTS
+    let available_ports = allowed_ports
         .iter()
-        .filter(|&&p| {
+        .filter(|p| {
             crate::domains_net::is_port_available_for_wan_bridge(doc, sysroot, p).is_ok()
         })
-        .map(|&p| p.to_string())
+        .cloned()
         .collect();
 
     let wan_bridge_if = doc.find_named("interface", BRIDGE_IFACE_SECTION);
@@ -617,13 +658,13 @@ fn inspect_wan_mode(doc: &UciDocument, sysroot: Option<&Path>) -> WanModeState {
 
     let detected_port = wan_bridge_if
         .and_then(|s| s.get_option("ferro_bridge_port"))
-        .filter(|p| is_allowed_bridge_port(p))
+        .filter(|p| is_port(p))
         .map(|s| s.to_string())
         .or_else(|| {
             wan_bridge_dev.and_then(|d| {
                 d.get_list("ports")
                     .into_iter()
-                    .find(|p| is_allowed_bridge_port(p))
+                    .find(|p| is_port(p))
             })
         });
 
@@ -636,7 +677,7 @@ fn inspect_wan_mode(doc: &UciDocument, sysroot: Option<&Path>) -> WanModeState {
                 let has_tagged = d
                     .get_list("ports")
                     .iter()
-                    .any(|p| !is_allowed_bridge_port(p) && p.contains('.'));
+                    .any(|p| !is_port(p) && p.contains('.'));
                 if has_tagged {
                     "untag".to_string()
                 } else {
@@ -645,7 +686,7 @@ fn inspect_wan_mode(doc: &UciDocument, sysroot: Option<&Path>) -> WanModeState {
             })
         });
 
-    let bridge_port = detected_port.unwrap_or_else(|| DEFAULT_BRIDGE_PORT.to_string());
+    let bridge_port = detected_port.unwrap_or(default_port);
     let bridge_vlan_mode =
         detected_vlan_mode.unwrap_or_else(|| DEFAULT_BRIDGE_VLAN_MODE.to_string());
 
@@ -654,7 +695,7 @@ fn inspect_wan_mode(doc: &UciDocument, sysroot: Option<&Path>) -> WanModeState {
             .and_then(|d| {
                 d.get_list("ports")
                     .into_iter()
-                    .find(|p| !is_allowed_bridge_port(p))
+                    .find(|p| !is_port(p))
             })
             .unwrap_or_else(|| {
                 if bridge_vlan_mode == "passthrough" || wan_vlan.is_empty() {
@@ -809,14 +850,16 @@ fn reset_l2br_untagged_params(sysroot: Option<&Path>) -> (bool, bool) {
 fn apply_switch_to_bridge(
     doc: &mut UciDocument,
     sysroot: Option<&Path>,
+    board: &BoardCapabilities,
     bridge_port: &str,
     bridge_vlan_mode: &str,
 ) -> Result<Vec<String>, (u16, &'static str, String)> {
-    if !is_allowed_bridge_port(bridge_port) {
+    let allowed = board_bridge_ports(board);
+    if !is_allowed_bridge_port_for_board(board, bridge_port) {
         return Err((
             400,
             "VALIDATION_ERROR",
-            "bridge_port must be one of lan1..lan5".to_string(),
+            format!("bridge_port must be one of {}", allowed.join(", ")),
         ));
     }
     if !matches!(bridge_vlan_mode, "untag" | "passthrough") {
@@ -828,7 +871,7 @@ fn apply_switch_to_bridge(
     }
     crate::domains_net::is_port_available_for_wan_bridge(doc, sysroot, bridge_port)?;
 
-    let prev_state = inspect_wan_mode(doc, sysroot);
+    let prev_state = inspect_wan_mode_for_board(doc, sysroot, Some(board));
     let prev_bridged_port = if prev_state.mode == "bridge" && prev_state.bridge_port != bridge_port
     {
         Some(prev_state.bridge_port.clone())
@@ -856,7 +899,7 @@ fn apply_switch_to_bridge(
     let mut ports = br_lan.get_list("ports");
     if let Some(ref old_p) = prev_bridged_port {
         if !other_bridge_ports.contains_key(old_p.as_str()) {
-            insert_port_ordered(&mut ports, old_p);
+            insert_port_ordered(&mut ports, old_p, &allowed);
         }
     }
     ports.retain(|p| p != bridge_port);
@@ -939,12 +982,14 @@ fn apply_switch_to_bridge(
 fn apply_switch_to_router(
     doc: &mut UciDocument,
     sysroot: Option<&Path>,
+    board: &BoardCapabilities,
 ) -> Result<(), (u16, &'static str, String)> {
-    let prev = inspect_wan_mode(doc, sysroot);
+    let allowed = board_bridge_ports(board);
+    let prev = inspect_wan_mode_for_board(doc, sysroot, Some(board));
     let port_to_restore = doc
         .find_named("interface", BRIDGE_IFACE_SECTION)
         .and_then(|s| s.get_option("ferro_bridge_port"))
-        .filter(|p| is_allowed_bridge_port(p))
+        .filter(|p| is_allowed_bridge_port_for_board(board, p))
         .map(|s| s.to_string())
         .or_else(|| {
             doc.find_named("device", BRIDGE_DEV_SECTION)
@@ -952,7 +997,7 @@ fn apply_switch_to_router(
                 .and_then(|d| {
                     d.get_list("ports")
                         .into_iter()
-                        .find(|p| is_allowed_bridge_port(p))
+                        .find(|p| is_allowed_bridge_port_for_board(board, p))
                 })
         })
         .or_else(|| {
@@ -987,7 +1032,7 @@ fn apply_switch_to_router(
         if !other_bridge_ports.contains_key(port.as_str()) {
             if let Some(br_lan) = doc.find_device_by_name_mut("br-lan") {
                 let mut ports = br_lan.get_list("ports");
-                insert_port_ordered(&mut ports, &port);
+                insert_port_ordered(&mut ports, &port, &allowed);
                 br_lan.set_list("ports", &ports);
             }
         }
@@ -1035,7 +1080,7 @@ pub(crate) fn read_network_uci_strict(net_path: &Path) -> Result<(String, UciDoc
     Ok((raw, doc))
 }
 
-#[allow(dead_code)]
+#[cfg(test)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct NetTxHandle {
     pub tx_id: String,
@@ -1053,7 +1098,7 @@ pub(crate) struct NetTxStatus {
 }
 
 /// Thin compatibility delegation onto `crate::infra::tx::commit_timed_tx`.
-#[allow(dead_code)]
+#[cfg(test)]
 pub(crate) fn begin_net_tx(
     sysroot: Option<&Path>,
     net_path: &Path,
@@ -1073,17 +1118,6 @@ pub(crate) fn begin_net_tx(
         deadline_sec: res.deadline_sec,
         remaining_sec: res.deadline_remaining_s,
     })
-}
-
-/// Thin compatibility delegation: detached Rust `ferro-ops tx-watchdog` is spawned directly by
-/// `crate::infra::tx::commit_timed_tx`.
-#[allow(dead_code)]
-pub(crate) fn spawn_net_tx_watchdog(
-    _sysroot: Option<&Path>,
-    _tx: &NetTxHandle,
-    _live: bool,
-) -> Result<(), String> {
-    Ok(())
 }
 
 /// Disarm and clear the active v2 transaction manifest if its `tx_id` matches.
@@ -1140,66 +1174,12 @@ pub(crate) fn rollback_net_tx(
         .map_err(Into::into)
 }
 
-#[allow(dead_code)]
-pub(crate) fn run_uci_revert_network() -> Result<(), String> {
-    run_uci_network_cmd("revert")
-}
-
-#[allow(dead_code)]
-pub(crate) fn restore_network_with_errors(
-    net_path: &Path,
-    orig_raw: &str,
-    live: bool,
-) -> Result<(), String> {
-    write_atomic_preserve_mode(net_path, orig_raw)?;
-    if !live {
-        return Ok(());
-    }
-    let _ = run_uci_revert_network();
-    let res = crate::live_hw::run_cmd_capture_timeout("/etc/init.d/network", &["reload"], 10_000);
-    crate::live_hw::invalidate_live_caches_for_pkg("network");
-    match res {
-        Ok((0, _, _)) => Ok(()),
-        Ok((code, _, stderr)) => Err(format!("rollback reload exited {code}: {}", stderr.trim())),
-        Err(e) => Err(format!("rollback reload failed: {e}")),
-    }
-}
-
-#[allow(dead_code)]
+#[cfg(test)]
 pub(crate) fn write_atomic_preserve_mode(path: &Path, content: &str) -> Result<(), String> {
     let mode = fs::metadata(path)
         .map(|m| m.permissions().mode() & 0o777)
         .unwrap_or(0o600);
     crate::infra::sys::write_atomic_mode(path, content.as_bytes(), mode)
-}
-
-/// Preserves existing file mode (defaults to `0o600` when creating anew) so network configs
-/// carrying PPPoE credentials are never widened to world-readable permissions.
-#[allow(dead_code)]
-pub(crate) fn write_atomic_0644(path: &Path, content: &str) -> Result<(), String> {
-    write_atomic_preserve_mode(path, content)
-}
-
-#[allow(dead_code)]
-fn run_uci_network_cmd(sub: &str) -> Result<(), String> {
-    let out = Command::new("uci")
-        .args([sub, "network"])
-        .env_remove("LD_PRELOAD")
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .output()
-        .map_err(|e| format!("uci {sub} network: {e}"))?;
-    if out.status.success() {
-        Ok(())
-    } else {
-        Err(format!("uci {sub} network failed: {}", String::from_utf8_lossy(&out.stderr).trim()))
-    }
-}
-
-#[allow(dead_code)]
-pub(crate) fn run_uci_commit_network() -> Result<(), String> {
-    run_uci_network_cmd("commit")
 }
 
 fn flush_wan_npu_flows_live(board: &BoardCapabilities, extra_wans: &[String]) -> String {
@@ -1338,7 +1318,7 @@ pub fn handle_wan_mode_get(sysroot: Option<&Path>, board: &BoardCapabilities) ->
     let net_path = network_uci_path(sysroot);
     let raw = fs::read_to_string(&net_path).unwrap_or_default();
     let doc = UciDocument::parse(&raw);
-    let st = inspect_wan_mode(&doc, sysroot);
+    let st = inspect_wan_mode_for_board(&doc, sysroot, Some(board));
     let pending = net_tx_status(sysroot);
     HttpResponse::json(
         200,
@@ -1454,12 +1434,12 @@ pub fn handle_wan_mode_post(
     };
 
     let paused_secondary = if target_mode == "bridge" {
-        match apply_switch_to_bridge(&mut doc, sysroot, &bridge_port, &bridge_vlan_mode) {
+        match apply_switch_to_bridge(&mut doc, sysroot, board, &bridge_port, &bridge_vlan_mode) {
             Ok(list) => list,
             Err((status, code, msg)) => return HttpResponse::error_json(status, code, &msg, request_id),
         }
     } else {
-        if let Err((status, code, msg)) = apply_switch_to_router(&mut doc, sysroot) {
+        if let Err((status, code, msg)) = apply_switch_to_router(&mut doc, sysroot, board) {
             return HttpResponse::error_json(status, code, &msg, request_id);
         }
         Vec::new()
@@ -1475,10 +1455,11 @@ pub fn handle_wan_mode_post(
         return HttpResponse::error_json(500, "UCI_VALIDATION_ERROR", &e, request_id);
     }
 
-    let new_state = inspect_wan_mode(&doc, sysroot);
+    let new_state = inspect_wan_mode_for_board(&doc, sysroot, Some(board));
     let live = is_live_openwrt_sysroot(sysroot);
-    let touches_l2br = (new_state.mode == "bridge" && new_state.bridge_upstream == "pon")
-        || new_state.mode == "router";
+    let touches_l2br = board.is_zte()
+        && ((new_state.mode == "bridge" && new_state.bridge_upstream == "pon")
+            || new_state.mode == "router");
 
     let mut bundle = TxBundle::new("network_core")
         .with_file(TxFileChange::uci("network", "/etc/config/network", rendered, 0))

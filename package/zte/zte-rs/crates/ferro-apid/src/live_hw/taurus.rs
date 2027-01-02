@@ -19,7 +19,6 @@ use super::cache::is_valid_json_obj;
 use super::pon::LivePonDetail;
 
 pub const TAURUS_PON_SYSFS_DIR: &str = "/sys/bus/platform/devices/4f5500000.pon";
-pub const TAURUS_ETH_DEBUGFS_DIR: &str = "/sys/kernel/debug/4f4300000.ethernet";
 pub const TAURUS_PE_SYSFS_DIR: &str = "/sys/kernel/rtl9617c_pe";
 pub const TAURUS_PE_RADIO0_STATS: &str = "/sys/devices/platform/rtl9617c-pe-radio.0/stats";
 pub const TAURUS_PE_RADIO1_STATS: &str = "/sys/devices/platform/rtl9617c-pe-radio.1/stats";
@@ -27,7 +26,6 @@ pub const TAURUS_NI_MCAST_HW_PARAM: &str = "/sys/module/rtl9617c_ni/parameters/m
 pub const TAURUS_PON_OMCI_JSON: &str = "/var/run/pon-omci.json";
 pub const TAURUS_PON_IDENTITY_JSON: &str = "/var/run/pon-identity.json";
 pub const TAURUS_PON_OAM_DIR: &str = "/var/run/pon-oam";
-pub const TAURUS_PON_NETDEV: &str = "pon0";
 pub const TAURUS_SOC_MACHINE_PATH: &str = "/sys/devices/soc0/machine";
 
 /// Normalize upstream `rtl9617c-pon` mode tokens (`epon-d10g`, `epon-bi10g`, ...) to FerroOS
@@ -41,19 +39,6 @@ pub fn taurus_pon_mode_to_canonical(raw: &str) -> String {
         "gpon" => "gpon".to_string(),
         "epon" | "epon-1g" => "epon".to_string(),
         other => other.to_string(),
-    }
-}
-
-/// Convert FerroOS canonical PON mode back to `rtl9617c-pon-control` `/etc/config/pon` token.
-pub fn canonical_pon_mode_to_taurus(raw: &str) -> &'static str {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "10gepon_asym" | "epon-d10g" => "epon-d10g",
-        "10gepon_sym" | "epon-bi10g" => "epon-bi10g",
-        "xgpon" => "xgpon",
-        "xgspon" => "xgspon",
-        "gpon" => "gpon",
-        "epon" => "epon",
-        _ => "epon-d10g",
     }
 }
 

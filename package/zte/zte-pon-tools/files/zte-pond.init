@@ -8,6 +8,9 @@ USE_PROCD=1
 PROG=/usr/sbin/zte-pond
 
 start_service() {
+	# Canonical lock order: procd_zte-pond.lock (held by rc.common) -> MgrLock.
+	# prepare-start acquires MgrLock inside without calling back into zte-pond.init;
+	# zte-pon-mgr always releases MgrLock before invoking /etc/init.d/zte-pond.
 	if [ "${ZTE_PON_ALREADY_APPLIED:-0}" != "1" ] && [ -x /usr/sbin/zte-pon-mgr ]; then
 		local rc=0
 		/usr/sbin/zte-pon-mgr prepare-start >/dev/null 2>&1 || rc=$?

@@ -322,7 +322,10 @@ pub const fn validate_rx_tag_recycle(
     actual_buf_addr: usize,
     expected_dma_addr: u64,
 ) -> Result<u16, RxTagError> {
-    if sdp0_pa < (L1_CACHE_BYTES as u64) || (sdp0_pa >> 32) != 0 {
+    if sdp0_pa < (L1_CACHE_BYTES as u64)
+        || (sdp0_pa & ((L1_CACHE_BYTES as u64) - 1)) != 0
+        || (sdp0_pa >> 32) != 0
+    {
         return Err(RxTagError::InvalidPa);
     }
     if !tag.has_valid_magic() {

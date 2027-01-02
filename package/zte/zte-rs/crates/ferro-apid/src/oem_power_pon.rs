@@ -59,6 +59,7 @@ pub const POWER_SAVE_UCI_PATH: &str = "/etc/config/ferro_power_save";
 pub const CRONTAB_ROOT_PATH: &str = "/etc/crontabs/root";
 pub const WIFI_SLEEP_OFF_TAG: &str = "# ferro-wifi-sleep-off";
 pub const WIFI_SLEEP_ON_TAG: &str = "# ferro-wifi-sleep-on";
+pub const WIFI_SLEEP_RADIOS_STATE_PATH: &str = "/var/run/ferro-wifi-sleep.radios";
 
 pub const PON_GUARD_UCI_PKG: &str = "ferro_pon_guard";
 pub const PON_GUARD_UCI_PATH: &str = "/etc/config/ferro_pon_guard";
@@ -264,10 +265,106 @@ pub fn update_wifi_sleep_cron_content(
         }
         let (sh, sm) = start;
         let (eh, em) = end;
-        out.push_str(&format!("{sm} {sh} * * * /sbin/wifi down {WIFI_SLEEP_OFF_TAG}\n"));
-        out.push_str(&format!("{em} {eh} * * * /sbin/wifi up {WIFI_SLEEP_ON_TAG}\n"));
+        out.push_str(&format!(
+            "{sm} {sh} * * * mkdir -p /var/run; (cat {WIFI_SLEEP_RADIOS_STATE_PATH} 2>/dev/null; /sbin/wifi status 2>/dev/null | awk -F'\"' '/^[[:space:]]*\"[A-Za-z0-9_]+\": \\{{/{{r=$2}} /\"up\":[[:space:]]*true/{{if(r){{print r; r=\"\"}}}}') | sort -u > {WIFI_SLEEP_RADIOS_STATE_PATH}.tmp && mv {WIFI_SLEEP_RADIOS_STATE_PATH}.tmp {WIFI_SLEEP_RADIOS_STATE_PATH}; if [ -s {WIFI_SLEEP_RADIOS_STATE_PATH} ]; then while IFS= read -r r; do [ -n \"$r\" ] && /sbin/wifi down \"$r\"; done < {WIFI_SLEEP_RADIOS_STATE_PATH}; fi {WIFI_SLEEP_OFF_TAG}\n"
+        ));
+        out.push_str(&format!(
+            "{em} {eh} * * * if [ -s {WIFI_SLEEP_RADIOS_STATE_PATH} ]; then : > {WIFI_SLEEP_RADIOS_STATE_PATH}.rem; while IFS= read -r r; do [ -n \"$r\" ] && {{ /sbin/wifi up \"$r\" || echo \"$r\" >> {WIFI_SLEEP_RADIOS_STATE_PATH}.rem; }}; done < {WIFI_SLEEP_RADIOS_STATE_PATH}; if [ -s {WIFI_SLEEP_RADIOS_STATE_PATH}.rem ]; then mv {WIFI_SLEEP_RADIOS_STATE_PATH}.rem {WIFI_SLEEP_RADIOS_STATE_PATH}; else rm -f {WIFI_SLEEP_RADIOS_STATE_PATH} {WIFI_SLEEP_RADIOS_STATE_PATH}.rem; fi; fi {WIFI_SLEEP_ON_TAG}\n"
+        ));
     }
     out
+}
+
+fn is_valid_wifi_sleep_radio_name(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 32
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+fn restore_wifi_sleep_radios_with<F>(
+    sysroot: Option<&Path>,
+    warnings: &mut Vec<String>,
+    mut wake_radio: F,
+) -> (bool, bool)
+where
+    F: FnMut(&str) -> Result<(), String>,
+{
+    let state_path = resolve_in_sysroot(sysroot, WIFI_SLEEP_RADIOS_STATE_PATH);
+    let Ok(raw) = fs::read_to_string(&state_path) else {
+        return (false, true);
+    };
+    let mut radios: Vec<String> = Vec::new();
+    for line in raw.lines() {
+        let r = line.trim();
+        if is_valid_wifi_sleep_radio_name(r) && !radios.iter().any(|x| x == r) {
+            radios.push(r.to_string());
+        }
+    }
+    if radios.is_empty() {
+        let _ = fs::remove_file(&state_path);
+        return (false, true);
+    }
+
+    let mut remaining = Vec::new();
+    let mut any_woken = false;
+    for r in &radios {
+        match wake_radio(r) {
+            Ok(()) => any_woken = true,
+            Err(e) => {
+                remaining.push(r.clone());
+                warnings.push(format!(
+                    "关闭 Wi-Fi 定时休眠后唤醒射频 {r} 失败（已保留待重试）: {e}"
+                ));
+            }
+        }
+    }
+    if remaining.is_empty() {
+        let _ = fs::remove_file(&state_path);
+        (any_woken, true)
+    } else {
+        let mut payload = remaining.join("\n");
+        payload.push('\n');
+        let _ = write_atomic_mode(&state_path, payload.as_bytes(), 0o644);
+        (any_woken, false)
+    }
+}
+
+fn restore_wifi_sleep_radios(sysroot: Option<&Path>, warnings: &mut Vec<String>) -> (bool, bool) {
+    restore_wifi_sleep_radios_with(sysroot, warnings, |radio| {
+        if let Some(root) = sysroot {
+            let fail_list = fs::read_to_string(root.join("tmp/wifi_wake_fail")).unwrap_or_default();
+            if fail_list.lines().any(|l| l.trim() == radio) {
+                return Err("simulated radio wake failure".to_string());
+            }
+            let log_path = root.join("tmp/wifi_wake_ok.log");
+            if let Some(p) = log_path.parent() {
+                let _ = fs::create_dir_all(p);
+            }
+            let mut prev = fs::read_to_string(&log_path).unwrap_or_default();
+            prev.push_str(radio);
+            prev.push('\n');
+            let _ = fs::write(&log_path, prev);
+            Ok(())
+        } else {
+            match run_cmd_capture_timeout("/sbin/wifi", &["up", radio], 10_000) {
+                Ok((0, _, _)) => Ok(()),
+                Ok((code, out, err)) => {
+                    let detail = if !err.trim().is_empty() {
+                        err.trim()
+                    } else {
+                        out.trim()
+                    };
+                    Err(if detail.is_empty() {
+                        format!("wifi up {radio} exited {code}")
+                    } else {
+                        format!("wifi up {radio} exited {code}: {detail}")
+                    })
+                }
+                Err(e) => Err(e),
+            }
+        }
+    })
 }
 
 fn has_wifi_sleep_cron_entries(sysroot: Option<&Path>) -> bool {
@@ -602,16 +699,24 @@ fn advertised_max_mbps(output: &str) -> Option<u64> {
         .max()
 }
 
-fn restore_lan_speed(bin: &str, port: &str) -> Result<(), String> {
+fn restore_lan_speed_with<F>(port: &str, mut run_ethtool: F) -> Result<(), String>
+where
+    F: FnMut(&[&str]) -> Result<(i32, String, String), String>,
+{
     let args = ["-s", port, "autoneg", "on", "advertise", "0x80000000002f"];
-    if matches!(run_cmd_capture_timeout(bin, &args, 2000), Ok((0, _, _))) {
+    if matches!(run_ethtool(&args), Ok((0, _, _))) {
         return Ok(());
     }
-    match run_cmd_capture_timeout(bin, &args[..4], 2000) {
+    match run_ethtool(&args[..4]) {
         Ok((0, _, _)) => Ok(()),
         Ok((code, _, err)) => Err(format!("exit={code}: {}", err.trim())),
         Err(e) => Err(e),
     }
+}
+
+#[cfg(test)]
+fn restore_lan_speed(bin: &str, port: &str) -> Result<(), String> {
+    restore_lan_speed_with(port, |args| run_cmd_capture_timeout(bin, args, 2000))
 }
 
 fn probe_lan_ports_power(
@@ -728,26 +833,57 @@ fn probe_lan_ports_power(
     (out, ethtool_available)
 }
 
-fn apply_lan_power_settings(
+fn apply_lan_power_settings_with<F>(
     sysroot: Option<&Path>,
     board: &BoardCapabilities,
     cfg: &PowerSaveConfig,
     prev: &PowerSaveConfig,
     warnings: &mut Vec<String>,
-) -> (Vec<LanPortPowerStatus>, bool, bool) {
+    ethtool_exec: Option<&mut F>,
+) -> (Vec<LanPortPowerStatus>, bool, bool, bool)
+where
+    F: FnMut(&[&str]) -> Result<(i32, String, String), String>,
+{
     let live = is_live_openwrt_sysroot(sysroot);
-    let ethtool = if live { find_ethtool_bin() } else { None };
+    let ethtool_bin = if live && ethtool_exec.is_none() {
+        find_ethtool_bin()
+    } else {
+        None
+    };
     let effective_eee = cfg.low_power_mode || cfg.lan_eee_enabled;
+    let expected_cap_mbps = if cfg.lan_downspeed_1g { 1000u64 } else { 2500u64 };
     let ports = discover_lan_ports_for_power(sysroot, board);
+    let (before_statuses, _) = probe_lan_ports_power(sysroot, board, cfg);
+    let before_by_port: BTreeMap<&str, &LanPortPowerStatus> = before_statuses
+        .iter()
+        .map(|s| (s.port.as_str(), s))
+        .collect();
+
     let mut any_hw_applied = false;
     let eee_changed = effective_eee != (prev.low_power_mode || prev.lan_eee_enabled);
     let cap_changed = cfg.lan_downspeed_1g != prev.lan_downspeed_1g;
 
-    if let Some(bin) = ethtool {
+    let mut live_runner = |args: &[&str]| -> Result<(i32, String, String), String> {
+        let bin = ethtool_bin.expect("checked Some");
+        run_cmd_capture_timeout(bin, args, 2000)
+    };
+    let runner: Option<&mut dyn FnMut(&[&str]) -> Result<(i32, String, String), String>> =
+        if let Some(f) = ethtool_exec {
+            Some(f)
+        } else if ethtool_bin.is_some() {
+            Some(&mut live_runner)
+        } else {
+            None
+        };
+
+    if let Some(run_ethtool) = runner {
         let eee_arg = if effective_eee { "on" } else { "off" };
         for (port, capable_2p5g) in &ports {
-            if eee_changed {
-                match run_cmd_capture_timeout(bin, &["--set-eee", port, "eee", eee_arg], 2000) {
+            let hw_st = before_by_port.get(port.as_str()).copied();
+            let port_needs_eee = eee_changed
+                || hw_st.is_some_and(|st| st.eee_supported && st.eee_enabled != Some(effective_eee));
+            if port_needs_eee {
+                match run_ethtool(&["--set-eee", port, "eee", eee_arg]) {
                     Ok((0, _, _)) => {
                         any_hw_applied = true;
                     }
@@ -757,19 +893,23 @@ fn apply_lan_power_settings(
                             warnings.push(format!("网口 {port} 驱动不支持 EEE，已跳过"));
                         } else if !msg.is_empty() {
                             warnings.push(format!("网口 {port} 设置 EEE 跳过: {msg}"));
+                        } else {
+                            warnings.push(format!("网口 {port} 设置 EEE 失败"));
                         }
                     }
                     Err(e) => warnings.push(format!("网口 {port} 执行 ethtool 失败: {e}")),
                 }
             }
 
-            if *capable_2p5g && cap_changed {
+            let port_needs_cap = *capable_2p5g
+                && (cap_changed
+                    || hw_st.is_some_and(|st| {
+                        st.advertised_max_mbps
+                            .is_some_and(|m| m != expected_cap_mbps)
+                    }));
+            if port_needs_cap {
                 if cfg.lan_downspeed_1g {
-                    match run_cmd_capture_timeout(
-                        bin,
-                        &["-s", port, "autoneg", "on", "advertise", "0x02f"],
-                        2000,
-                    ) {
+                    match run_ethtool(&["-s", port, "autoneg", "on", "advertise", "0x02f"]) {
                         Ok((0, _, _)) => any_hw_applied = true,
                         Ok((_, _, stderr)) => warnings.push(format!(
                             "网口 {port} 降速 1G 节能失败（已忽略）: {}",
@@ -779,7 +919,7 @@ fn apply_lan_power_settings(
                     }
                 } else {
                     // Restore full 2.5G + 1G + 100M + 10M negotiation when disabling 1G cap
-                    match restore_lan_speed(bin, port) {
+                    match restore_lan_speed_with(port, &mut *run_ethtool) {
                         Ok(()) => any_hw_applied = true,
                         Err(e) => warnings.push(format!("网口 {port} 恢复自动协商失败: {e}")),
                     }
@@ -787,16 +927,25 @@ fn apply_lan_power_settings(
             }
         }
     } else if sysroot.is_some() {
-        // Deterministic sysroot test simulation: update eee_enabled / advertised_mode ONLY when fixture supports it.
+        // Deterministic sysroot test simulation: reconcile eee_enabled / advertised_mode against fixture.
         for (port, capable_2p5g) in &ports {
             let net_dir = resolve_in_sysroot(sysroot, &format!("/sys/class/net/{port}"));
-            if eee_changed && is_truthy_str(read_sys_str(&net_dir.join("eee_supported")).as_deref()) {
+            let hw_st = before_by_port.get(port.as_str()).copied();
+            let port_needs_eee = eee_changed
+                || hw_st.is_some_and(|st| st.eee_supported && st.eee_enabled != Some(effective_eee));
+            if port_needs_eee && is_truthy_str(read_sys_str(&net_dir.join("eee_supported")).as_deref()) {
                 any_hw_applied |= fs::write(
                     net_dir.join("eee_enabled"),
                     if effective_eee { "1\n" } else { "0\n" },
                 ).is_ok();
             }
-            if *capable_2p5g && cap_changed && net_dir.join("advertised_mode").exists() {
+            let port_needs_cap = *capable_2p5g
+                && (cap_changed
+                    || hw_st.is_some_and(|st| {
+                        st.advertised_max_mbps
+                            .is_some_and(|m| m != expected_cap_mbps)
+                    }));
+            if port_needs_cap && net_dir.join("advertised_mode").exists() {
                 any_hw_applied |= fs::write(
                     net_dir.join("advertised_mode"),
                     if cfg.lan_downspeed_1g { "1000baseT/Full\n" } else { "2500baseT/Full\n" },
@@ -808,7 +957,44 @@ fn apply_lan_power_settings(
     }
 
     let (statuses, ethtool_avail) = probe_lan_ports_power(sysroot, board, cfg);
-    (statuses, ethtool_avail, any_hw_applied)
+    let mut reconciled = true;
+    for st in &statuses {
+        if st.eee_supported && st.eee_enabled != Some(effective_eee) {
+            reconciled = false;
+            let already_warned = warnings.iter().any(|w| w.contains(&st.port) && w.contains("EEE"));
+            if !already_warned {
+                warnings.push(format!(
+                    "网口 {} EEE 硬件状态未生效（期望 {}），可重试保存或检查驱动",
+                    st.port,
+                    if effective_eee { "开启" } else { "关闭" }
+                ));
+            }
+        }
+        if st.capable_2p5g && st.advertised_max_mbps.is_some_and(|m| m != expected_cap_mbps) {
+            reconciled = false;
+            let already_warned = warnings
+                .iter()
+                .any(|w| w.contains(&st.port) && (w.contains("降速") || w.contains("协商")));
+            if !already_warned {
+                warnings.push(format!(
+                    "网口 {} 协商速率上限与目标 {}M 不一致，可重试保存",
+                    st.port, expected_cap_mbps
+                ));
+            }
+        }
+    }
+    (statuses, ethtool_avail, any_hw_applied, reconciled)
+}
+
+fn apply_lan_power_settings(
+    sysroot: Option<&Path>,
+    board: &BoardCapabilities,
+    cfg: &PowerSaveConfig,
+    prev: &PowerSaveConfig,
+    warnings: &mut Vec<String>,
+) -> (Vec<LanPortPowerStatus>, bool, bool, bool) {
+    type NoopEthtool = fn(&[&str]) -> Result<(i32, String, String), String>;
+    apply_lan_power_settings_with::<NoopEthtool>(sysroot, board, cfg, prev, warnings, None)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1087,15 +1273,20 @@ pub fn handle_system_power_save_post(
     } else if toggled && !skip_cpu_governor && !preserve_userspace {
         warnings.push("缺少可用的调频策略或原始记录，已保留当前 CPU 策略".to_string());
     }
-    let (lan_ports, ethtool_avail, lan_hw_applied) = apply_lan_power_settings(
+    let (wifi_woken, wifi_wake_ok) = if !cfg.wifi_sleep_enabled {
+        restore_wifi_sleep_radios(sysroot, &mut warnings)
+    } else {
+        (false, true)
+    };
+    let (lan_ports, ethtool_avail, lan_hw_applied, lan_reconciled) = apply_lan_power_settings(
         sysroot,
         board,
         &cfg,
         &prev_cfg,
         &mut warnings,
     );
-    let live = is_live_openwrt_sysroot(sysroot) && warnings.is_empty();
-    let hw_prog = if cpu_applied || lan_hw_applied {
+    let live = is_live_openwrt_sysroot(sysroot) && warnings.is_empty() && wifi_wake_ok && lan_reconciled;
+    let hw_prog = if cpu_applied || lan_hw_applied || wifi_woken {
         HwProgrammed::True
     } else {
         HwProgrammed::NotApplicable
@@ -3731,8 +3922,12 @@ config zone
         let cron_after = fs::read_to_string(root.join("etc/crontabs/root")).unwrap();
         assert!(cron_after.contains("15 3 * * * /usr/bin/custom-backup.sh"));
         assert!(cron_after.contains("# ferro-auto-reboot"));
-        assert!(cron_after.contains("30 23 * * * /sbin/wifi down # ferro-wifi-sleep-off"));
-        assert!(cron_after.contains("45 6 * * * /sbin/wifi up # ferro-wifi-sleep-on"));
+        assert!(cron_after.contains("30 23 * * * "));
+        assert!(cron_after.contains("/sbin/wifi down"));
+        assert!(cron_after.contains(WIFI_SLEEP_OFF_TAG));
+        assert!(cron_after.contains("45 6 * * * "));
+        assert!(cron_after.contains("/sbin/wifi up"));
+        assert!(cron_after.contains(WIFI_SLEEP_ON_TAG));
 
         // Verify GET reflects persisted config + live status
         let get_ps = handle_system_power_save_get(Some(&root), &board);
@@ -4463,6 +4658,117 @@ config interface 'wan'
         assert!(net2.contains("option password 'pw#123'"));
         assert!(net2.contains("list ports 'lan1'"));
         assert!(net2.contains("list ports 'lan1:u*'"), "lan1:u* must return to mgmt bridge-vlan: {net2}");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn power_save_wake_on_disable_and_lan_retry_reconciliation() {
+        let root = make_sysroot("ps_wake_reconcile");
+        let board = BoardCapabilities::g100s_17n3();
+
+        // 1. Tracked sleeping radios are woken when disabling wifi_sleep_enabled;
+        //    failed wake-up retains only the failed radio for subsequent retry.
+        let state_file = root.join(WIFI_SLEEP_RADIOS_STATE_PATH.trim_start_matches('/'));
+        fs::create_dir_all(state_file.parent().unwrap()).unwrap();
+        fs::write(&state_file, "radio0\nradio1\n").unwrap();
+        fs::create_dir_all(root.join("tmp")).unwrap();
+        fs::write(root.join("tmp/wifi_wake_fail"), "radio1\n").unwrap();
+        fs::write(
+            root.join("etc/config/ferro_power_save"),
+            "config power_save 'main'\n\toption wifi_sleep_enabled '1'\n",
+        )
+        .unwrap();
+
+        let resp_partial = handle_system_power_save_post(
+            &make_req("POST", "/api/system/power-save", r#"{"wifi_sleep_enabled":false}"#),
+            Some(&root),
+            &board,
+            "wake-1",
+        );
+        let b_partial = resp_str(&resp_partial);
+        assert_eq!(resp_partial.status, 200, "{b_partial}");
+        assert!(b_partial.contains("radio1"), "must warn about failed wake-up of radio1: {b_partial}");
+        assert_eq!(
+            fs::read_to_string(&state_file).unwrap().trim(),
+            "radio1",
+            "radio0 succeeded and cleared; radio1 must remain pending"
+        );
+
+        // Retry after transient radio1 issue clears: wakes radio1 and removes state file
+        let _ = fs::remove_file(root.join("tmp/wifi_wake_fail"));
+        let resp_retry = handle_system_power_save_post(
+            &make_req("POST", "/api/system/power-save", r#"{"wifi_sleep_enabled":false}"#),
+            Some(&root),
+            &board,
+            "wake-2",
+        );
+        let b_retry = resp_str(&resp_retry);
+        assert_eq!(resp_retry.status, 200, "{b_retry}");
+        assert!(!state_file.exists(), "pending wake file must be cleared once all radios wake");
+        let woken_log = fs::read_to_string(root.join("tmp/wifi_wake_ok.log")).unwrap();
+        assert!(woken_log.contains("radio0") && woken_log.contains("radio1"), "{woken_log}");
+
+        // 2. LAN EEE / 1G cap retry reconciliation when UCI already matches requested state yet HW disagrees
+        let lan1 = root.join("sys/class/net/lan1");
+        fs::create_dir_all(&lan1).unwrap();
+        fs::write(lan1.join("carrier"), "1\n").unwrap();
+        fs::write(lan1.join("max_speed"), "2500\n").unwrap();
+        fs::write(lan1.join("eee_supported"), "1\n").unwrap();
+        fs::write(lan1.join("eee_enabled"), "0\n").unwrap();
+        fs::write(lan1.join("advertised_mode"), "2500baseT/Full\n").unwrap();
+
+        let prev_cfg = PowerSaveConfig {
+            lan_eee_enabled: true,
+            lan_downspeed_1g: true,
+            ..Default::default()
+        };
+        let next_cfg = prev_cfg.clone();
+
+        // First attempt: simulated ethtool transient failure leaving HW mismatched -> reconciled=false & warning!
+        let mut fail_cmds = Vec::new();
+        let mut fail_ethtool = |args: &[&str]| -> Result<(i32, String, String), String> {
+            fail_cmds.push(args.join(" "));
+            Ok((1, String::new(), "Operation not permitted".to_string()))
+        };
+        let mut w1 = Vec::new();
+        let (_, _, _, rec1) = apply_lan_power_settings_with(
+            Some(&root),
+            &board,
+            &next_cfg,
+            &prev_cfg,
+            &mut w1,
+            Some(&mut fail_ethtool),
+        );
+        assert!(!rec1, "mismatched hardware readback must set reconciled=false");
+        assert!(!w1.is_empty(), "transient failure + mismatch must emit warnings");
+        assert!(fail_cmds.iter().any(|c| c.contains("--set-eee lan1 eee on")), "{fail_cmds:?}");
+        assert!(fail_cmds.iter().any(|c| c.contains("-s lan1 autoneg on advertise")), "{fail_cmds:?}");
+
+        // Retry with same UCI cfg (no config diff): MUST still run ethtool because HW readback disagrees!
+        let mut ok_cmds = Vec::new();
+        let mut ok_ethtool = |args: &[&str]| -> Result<(i32, String, String), String> {
+            ok_cmds.push(args.join(" "));
+            if args.first() == Some(&"--set-eee") {
+                fs::write(lan1.join("eee_enabled"), "1\n").unwrap();
+            } else if args.contains(&"0x02f") {
+                fs::write(lan1.join("advertised_mode"), "1000baseT/Full\n").unwrap();
+            }
+            Ok((0, String::new(), String::new()))
+        };
+        let mut w2 = Vec::new();
+        let (_, _, applied2, rec2) = apply_lan_power_settings_with(
+            Some(&root),
+            &board,
+            &next_cfg,
+            &prev_cfg,
+            &mut w2,
+            Some(&mut ok_ethtool),
+        );
+        assert!(applied2);
+        assert!(rec2, "retry must converge hardware readback cleanly: {w2:?}");
+        assert!(w2.is_empty(), "{w2:?}");
+        assert_eq!(ok_cmds.len(), 2, "must re-apply both EEE and 1G cap on retry: {ok_cmds:?}");
 
         let _ = fs::remove_dir_all(&root);
     }

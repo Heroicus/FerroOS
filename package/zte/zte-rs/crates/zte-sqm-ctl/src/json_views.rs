@@ -997,6 +997,30 @@ fn build_status_json_inner(io: &dyn CtlIo, include_nft_rules: bool) -> String {
         2028
     };
 
+    // Report what the hardware actually acknowledged, not merely what UCI asks
+    // for. A policy with enabled=1 but zero/unsupported shapers only provides
+    // queue priority and must not look like active bufferbloat shaping.
+    let active_scnt = (qst.shaper_count as usize).min(ZTE_NPU_QOS_MAX_SHAPERS);
+    let shaper_ack = |sh: &zte_sys::uapi_npu::zte_npu_qos_shaper_entry| {
+        sh.applied != 0 && sh.uncertain == 0 && sh.rate_kbps != 0
+    };
+    let upload_shaper_active = qst.shapers[..active_scnt].iter().any(|sh| {
+        let ifn = cstr_from_buf(&sh.ifname);
+        shaper_ack(sh)
+            && sh.queue != ZTE_NPU_QOS_QUEUE_WAN_DL_PIPE
+            && sh.queue >= 8
+            && !ifn.is_empty()
+            && !ifn.starts_with("lan")
+    });
+    let download_shaper_active = qst.shapers[..active_scnt].iter().any(|sh| {
+        let ifn = cstr_from_buf(&sh.ifname);
+        shaper_ack(sh)
+            && (sh.queue == ZTE_NPU_QOS_QUEUE_WAN_DL_PIPE
+                || (sh.queue >= 8 && ifn.starts_with("lan")))
+    });
+    let shaper_active = upload_shaper_active || download_shaper_active;
+    let enabled_unshaped = snap.enabled != 0 && !shaper_active;
+
     let mut jw = JsonWriter::with_capacity(8192);
     jw.begin_obj();
     jw.kv_bool("available", avail);
@@ -1015,6 +1039,10 @@ fn build_status_json_inner(io: &dyn CtlIo, include_nft_rules: bool) -> String {
         "queue_split",
         qos_ok && (qst.flags & ZTE_NPU_QOS_F_QUEUE_SPLIT) != 0,
     );
+    jw.kv_bool("shaper_active", shaper_active);
+    jw.kv_bool("upload_shaper_active", upload_shaper_active);
+    jw.kv_bool("download_shaper_active", download_shaper_active);
+    jw.kv_bool("enabled_unshaped", enabled_unshaped);
 
     jw.key_obj("config");
     // Autorate changes live shapers; expose the verified base rates separately.

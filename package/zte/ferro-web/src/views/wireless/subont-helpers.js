@@ -21,7 +21,7 @@ export const FTTR_API = '/api/wireless/fttr';
 export const FTTR_ONU_API = '/api/wireless/fttr/onu';
 export const FTTR_MIB_API = '/api/wireless/fttr/mib';
 
-export const PROTO_LABELS = {
+const PROTO_LABELS = {
   zte_oem: 'FTTR 光纤组网',
   easymesh: 'EasyMesh',
   owrt_ubus: 'OpenWrt 兼容协议',
@@ -138,7 +138,7 @@ export function fmtOltRxText(obj, fallback = '未采样') {
   return `${Number(raw).toFixed(2)} dBm`;
 }
 
-export function fmtRateMbps(v) {
+function fmtRateMbps(v) {
   const n = Number(v || 0);
   if (!Number.isFinite(n) || n <= 0) return '';
   if (n >= 9500) return '10G';

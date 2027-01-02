@@ -10,6 +10,7 @@ import {
   renderBadge as bdg,
   renderButton as btn,
   renderDataTable as tbl,
+  renderEmptyState,
   renderField as fld,
   renderModalActions as mFoot,
   renderSelect as sel,
@@ -26,8 +27,8 @@ export function openAppConfigModal(ctx, it, { locked, reload, confirmRemove, tra
     store.navigate('security/proxy?core=' + encodeURIComponent(id));
     return;
   }
-  const body = stk(12, h('div', { class: 'empty-box' }, `正在读取 ${it.zh_name} 配置…`));
-  const foot = h('div', { class: 'row', style: { gap: '8px', flexWrap: 'wrap' } }, btn('关闭', '', () => store.closeModal()));
+  const body = stk(12, renderEmptyState(`正在读取 ${it.zh_name} 配置…`, '正在获取当前服务状态与配置文件', null, { icon: 'store' }));
+  const foot = h('div', { class: 'row' }, btn('关闭', '', () => store.closeModal()));
   let logsOn = false;
   let selIdx = 0;
   const drafts = new Map();
@@ -134,7 +135,7 @@ export function openAppConfigModal(ctx, it, { locked, reload, confirmRemove, tra
       ], ['off', 'nodivert', 'on'].includes(nfRaw) ? nfRaw : 'off', { disabled: locked });
 
       body.appendChild(stk(12,
-        h('div', { class: 'soft-panel stack', style: { gap: '8px' } },
+        h('div', { class: 'soft-panel stack-sm' },
           hd(row(8, dot(online ? 'ok' : run ? 'warn' : ''),
             bdg(online ? 'ok' : run ? 'warn' : 'muted', online ? '已连接组网' : run ? d.backend_state || '等待网页授权' : '未运行'),
             h('span', { class: 'mono t-sub' }, ip || '暂未分配组网 IP')),
@@ -211,7 +212,7 @@ export function openAppConfigModal(ctx, it, { locked, reload, confirmRemove, tra
       const paintRules = () => {
         clr(pHost);
         if (!rules.length) {
-          pHost.appendChild(h('div', { class: 'empty-box', style: { padding: '14px' } }, '暂无穿透规则，点击右上角「+ 添加穿透隧道」'));
+          pHost.appendChild(renderEmptyState('暂无穿透规则', '点击右上角「+ 添加穿透隧道」创建 TCP/UDP 或域名映射', null, { icon: 'layers' }));
           return;
         }
         rules.forEach((p, i) => {
@@ -308,7 +309,7 @@ export function openAppConfigModal(ctx, it, { locked, reload, confirmRemove, tra
         fg(fld('RPC 监听端口', pIn), fld('最大同时下载数', cIn)),
         secF.node,
         h('div', { class: 'soft-panel spread' },
-          h('div', { style: { minWidth: '0' } }, h('div', { class: 'hint' }, '远程控制 JSON-RPC 地址'), rpc),
+          h('div', { class: 'cell-stack' }, h('div', { class: 'hint' }, '远程控制 JSON-RPC 地址'), rpc),
           btn('复制地址', 'btn-sm', () => copyText(ctx, rpc.textContent, '已复制 RPC 地址'))),
         lB));
       const svB = dBtn('保存并应用', 'btn-primary', () => {
@@ -382,10 +383,10 @@ export function openAppConfigModal(ctx, it, { locked, reload, confirmRemove, tra
         fBs.push(svCfgB, svRstB);
       } else if (bins.length && !svc) {
         const cmdNames = bins.map((bp) => String(bp || '').split('/').pop()).filter(Boolean);
-        sec.push(h('div', { class: 'soft-panel stack', style: { gap: '6px' } },
+        sec.push(h('div', { class: 'soft-panel stack-sm' },
           h('strong', { class: 't-sub' }, '已安装命令行扩展（可在工具箱终端使用）'),
           cmdNames.length ? h('span', { class: 'mono t-caption store-brk' }, cmdNames.join(' · ')) : null));
-        fBs.push(btn('前往终端工具箱', 'btn-primary', () => { store.closeModal(); store.navigate('services/tools'); }));
+        fBs.push(btn('前往终端工具箱', 'btn-primary', () => { store.closeModal(); store.navigate('services/tools?tab=terminal'); }));
       }
       sec.push(lB);
       body.appendChild(stk(10, ...sec));

@@ -18,7 +18,10 @@
 
 use std::collections::BTreeSet;
 use std::fs;
+use std::io::{self, Read};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::os::raw::c_int;
+use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -29,6 +32,9 @@ use ferro_common::atomic_io::write_atomic;
 use ferro_common::json::JsonValue;
 use ferro_common::tx::resolve_sysroot_path;
 use zte_sys::json::JsonWriter;
+use zte_sys::libc_ffi::{
+    fcntl, poll, pollfd, EINTR, F_GETFL, F_SETFL, O_NONBLOCK, POLLERR, POLLHUP, POLLIN,
+};
 
 use crate::config::{GateConfig, SecConfig};
 
@@ -443,6 +449,28 @@ fn find_bin(candidates: &[&'static str]) -> Option<&'static str> {
     candidates.iter().copied().find(|p| Path::new(p).exists())
 }
 
+fn set_fd_nonblock(fd: c_int) {
+    unsafe {
+        let flags = fcntl(fd, F_GETFL);
+        if flags >= 0 {
+            let _ = fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+        }
+    }
+}
+
+fn drain_pipe_nonblocking<R: Read>(pipe: &mut R, dst: &mut Vec<u8>) -> bool {
+    let mut chunk = [0u8; 4096];
+    loop {
+        match pipe.read(&mut chunk) {
+            Ok(0) => return true,
+            Ok(n) => dst.extend_from_slice(&chunk[..n]),
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => return false,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => return true,
+        }
+    }
+}
+
 fn run_cmd_capture(bin: &str, args: &[&str], timeout_ms: u64) -> Result<(i32, String, String), String> {
     let mut child = Command::new(bin)
         .args(args)
@@ -453,26 +481,78 @@ fn run_cmd_capture(bin: &str, args: &[&str], timeout_ms: u64) -> Result<(i32, St
         .spawn()
         .map_err(|e| format!("failed spawning {bin}: {e}"))?;
 
+    let mut out_pipe = child.stdout.take();
+    let mut err_pipe = child.stderr.take();
+    if let Some(ref p) = out_pipe {
+        set_fd_nonblock(p.as_raw_fd());
+    }
+    if let Some(ref p) = err_pipe {
+        set_fd_nonblock(p.as_raw_fd());
+    }
+
+    let mut out_buf = Vec::new();
+    let mut err_buf = Vec::new();
     let deadline = Instant::now() + Duration::from_millis(timeout_ms.max(100));
+
     loop {
+        let mut pfds = [
+            pollfd {
+                fd: out_pipe.as_ref().map(|p| p.as_raw_fd()).unwrap_or(-1),
+                events: POLLIN,
+                revents: 0,
+            },
+            pollfd {
+                fd: err_pipe.as_ref().map(|p| p.as_raw_fd()).unwrap_or(-1),
+                events: POLLIN,
+                revents: 0,
+            },
+        ];
+
+        let now = Instant::now();
+        if now >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(format!("{bin} timed out after {timeout_ms}ms"));
+        }
+        let rem_ms = (deadline - now).as_millis().min(50) as c_int;
+
+        if pfds[0].fd >= 0 || pfds[1].fd >= 0 {
+            let rc = unsafe { poll(pfds.as_mut_ptr(), 2, rem_ms) };
+            if rc < 0 && io::Error::last_os_error().raw_os_error() == Some(EINTR) {
+                continue;
+            }
+            if let Some(ref mut p) = out_pipe {
+                if (pfds[0].revents & (POLLIN | POLLHUP | POLLERR)) != 0
+                    && drain_pipe_nonblocking(p, &mut out_buf)
+                {
+                    out_pipe = None;
+                }
+            }
+            if let Some(ref mut p) = err_pipe {
+                if (pfds[1].revents & (POLLIN | POLLHUP | POLLERR)) != 0
+                    && drain_pipe_nonblocking(p, &mut err_buf)
+                {
+                    err_pipe = None;
+                }
+            }
+        } else {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
         match child.try_wait() {
-            Ok(Some(_)) => {
-                let output = child
-                    .wait_with_output()
-                    .map_err(|e| format!("failed collecting {bin} output: {e}"))?;
-                let code = output.status.code().unwrap_or(-1);
-                let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
-                let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+            Ok(Some(status)) => {
+                if let Some(ref mut p) = out_pipe {
+                    let _ = drain_pipe_nonblocking(p, &mut out_buf);
+                }
+                if let Some(ref mut p) = err_pipe {
+                    let _ = drain_pipe_nonblocking(p, &mut err_buf);
+                }
+                let code = status.code().unwrap_or(-1);
+                let stdout = String::from_utf8_lossy(&out_buf).into_owned();
+                let stderr = String::from_utf8_lossy(&err_buf).into_owned();
                 return Ok((code, stdout, stderr));
             }
-            Ok(None) => {
-                if Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return Err(format!("{bin} timed out after {timeout_ms}ms"));
-                }
-                std::thread::sleep(Duration::from_millis(15));
-            }
+            Ok(None) => {}
             Err(e) => {
                 let _ = child.kill();
                 let _ = child.wait();
@@ -1394,5 +1474,16 @@ mod tests {
         assert!(chk.contains("chain forward_wan {"));
         assert!(chk.contains("set ferro_ips_ban_v4"));
         assert!(chk.contains("set ferro_knock_allow_v6"));
+    }
+
+    #[test]
+    fn run_cmd_capture_drains_large_stdout_and_stderr_without_deadlock() {
+        // Generate ~160 KB stdout + stderr concurrently (exceeds 64 KB pipe buffer)
+        let script = "i=0; while [ $i -lt 5000 ]; do printf '0123456789abcdef0123456789abcdef\\n'; i=$((i+1)); done; printf 'err_line\\n' >&2";
+        let (code, stdout, stderr) =
+            run_cmd_capture("/bin/sh", &["-c", script], 5_000).unwrap();
+        assert_eq!(code, 0);
+        assert_eq!(stdout.len(), 5000 * 33);
+        assert_eq!(stderr, "err_line\n");
     }
 }

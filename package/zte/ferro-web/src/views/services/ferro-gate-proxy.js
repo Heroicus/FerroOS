@@ -3,7 +3,7 @@
 
 import {
   h, clearEl, copyText, renderField as fi, renderSelect as so,
-  renderModalActions as mf, renderSwitchRow as sw, renderBadge as bg,
+  renderModalActions as mf, renderSwitchRow as sw, renderBadge as bg, renderEmptyState,
 } from '../../lib/ui-kit.js';
 import {
   PRI, GHO, arr, tr, lo, up, el, st, rw, re, gr, mn, mt, dot,
@@ -63,6 +63,7 @@ export function validateListenerForm(f) {
 
 export function validateSiteForm(f) {
   if (!isGateId(f.id)) return '站点标识仅支持字母、数字、下划线或连字符（1–48 字符）';
+  if (Object.hasOwn(f, 'listener_id') && !tr(f.listener_id)) return '请先创建至少一个监听器';
   const doms = splitList(f.domains);
   if (!doms.length || doms.some((d) => !isDomainPat(d))) return '请填写合法域名或通配域名（如 nas.example.com 或 *.example.com）';
   const pfx = tr(f.path_prefix) || '/';
@@ -288,9 +289,9 @@ export function renderGateProxyTab(ctx, data, reload, vs, acmeList = [], ws = nu
           on(item, 'click', () => { state.selectedListenerId = l.id; paintWorkbench(); });
           return item;
         }))
-      : h('div', { class: 'empty-box' }, '暂无监听器。点击「+ 新增监听器」创建智能协议分流或 HTTPS 入口。');
+      : renderEmptyState('暂无监听器', '点击「+ 新增监听器」创建智能协议分流或 HTTPS 入口', null, { icon: 'globe' });
 
-    const lisCard = card('监听器与协议分流', bg('muted', `${listeners.length} 个`), actBtn(ctx, '+ 新增监听器', () => openListenerModal(null), { cls: PRI }), listeners.length ? el('div', 'fg-lis-mobile-bar', mobileSel) : null, lisList);
+    const lisCard = card('监听器与协议分流', bg('muted', `${listeners.length} 个`), actBtn(ctx, '+ 新增监听器', () => openListenerModal(null), { cls: 'btn btn-sm btn-soft' }), listeners.length ? el('div', 'fg-lis-mobile-bar', mobileSel) : null, lisList);
 
     const siteGrid = filteredSites.length
       ? el('div', 'fg-card-grid', ...filteredSites.map((s) => {
@@ -315,13 +316,13 @@ export function renderGateProxyTab(ctx, data, reload, vs, acmeList = [], ws = nu
         art.setAttribute('data-search-index', searchIndex);
         return art;
       }))
-      : h('div', { class: 'empty-box' }, selLis ? `监听器「${selLis.name || selLis.id}」下暂无站点路由。` : '暂无站点路由。点击「+ 新增站点」将公网域名反向代理或 TLS 透传至内网服务。');
+      : renderEmptyState('暂无站点路由', selLis ? `监听器「${selLis.name || selLis.id}」下暂无站点路由` : '点击「+ 新增站点」将公网域名反向代理或 TLS 透传至内网服务', null, { icon: 'layers' });
 
     vs.gateSiteQ = state.siteQuery || '';
     const siteCard = card(
       selLis ? `站点路由 · ${selLis.name || selLis.id}` : '站点路由与后端服务',
       bg('muted', `${filteredSites.length} 个`),
-      actBtn(ctx, '+ 新增站点', () => openSiteModal(null, state.selectedListenerId), { cls: PRI }),
+      actBtn(ctx, '+ 新增站点', () => openSiteModal(null, state.selectedListenerId), { cls: 'btn btn-sm btn-soft' }),
       findRecords(siteGrid, '搜索站点名称、全部域名、分组或后端地址', vs, 'gateSiteQ', (val) => { state.siteQuery = val; })
     );
 

@@ -3,9 +3,13 @@
 //! for HTTP-over-UDS.
 //!
 //! Hardened against HTTP request smuggling:
-//! - Rejects `Transfer-Encoding` headers with `501 Not Implemented`.
+//! - Accepts single-layer `Transfer-Encoding: chunked` ONLY when `Content-Length` is absent;
+//!   rejects `Content-Length` + `Transfer-Encoding` combinations and duplicate `Transfer-Encoding`
+//!   headers with `400 Bad Request`, and rejects non-`chunked` / multi-layer `Transfer-Encoding`
+//!   with `501 Not Implemented`.
 //! - Rejects duplicate or malformed `Content-Length` headers with `400 Bad Request`.
-//! - Enforces strict `MAX_HEADER_BYTES` (16 KiB) and `MAX_BODY_BYTES` (1 MiB) limits.
+//! - Enforces strict `MAX_HEADER_BYTES` (16 KiB) and per-route `max_body_bytes` (default 1 MiB)
+//!   limits before allocating memory for fixed-length or chunked bodies.
 
 use std::collections::BTreeMap;
 use std::io::{self, Read, Write};
@@ -141,6 +145,63 @@ pub fn percent_decode(s: &str) -> String {
         i += 1;
     }
     String::from_utf8(out).unwrap_or_else(|_| s.to_string())
+}
+
+/// Decode an `application/x-www-form-urlencoded` field (`+` -> space, `%XX` -> UTF-8 bytes)
+/// in a single pass so `%2B` stays `+` while bare `+` becomes space. Rejects NUL (`%00`)
+/// and invalid UTF-8 sequences.
+pub fn form_url_decode(s: &str) -> Option<String> {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'+' => {
+                out.push(b' ');
+                i += 1;
+            }
+            b'%' if i + 2 < bytes.len() => {
+                let Some(hi) = hex_val(bytes[i + 1]) else {
+                    out.push(b'%');
+                    i += 1;
+                    continue;
+                };
+                let Some(lo) = hex_val(bytes[i + 2]) else {
+                    out.push(b'%');
+                    i += 1;
+                    continue;
+                };
+                let decoded = (hi << 4) | lo;
+                if decoded == 0 {
+                    return None;
+                }
+                out.push(decoded);
+                i += 3;
+            }
+            0 => return None,
+            b => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+/// Parse an `application/x-www-form-urlencoded` request body into decoded key/value pairs.
+pub fn parse_form_urlencoded(body: &[u8]) -> Option<BTreeMap<String, String>> {
+    let raw = std::str::from_utf8(body).ok()?;
+    let mut map = BTreeMap::new();
+    for pair in raw.split('&') {
+        if pair.is_empty() {
+            continue;
+        }
+        let (k_raw, v_raw) = pair.split_once('=').unwrap_or((pair, ""));
+        let k = form_url_decode(k_raw)?;
+        let v = form_url_decode(v_raw)?;
+        map.insert(k, v);
+    }
+    Some(map)
 }
 
 /// Decode percent-encoded URL path characters safely without unescaping path-traversal
@@ -303,14 +364,25 @@ impl HttpResponse {
             .extra_headers
             .iter()
             .any(|(k, _)| k.eq_ignore_ascii_case("cache-control"));
-        write!(
-            out,
-            "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\n",
-            self.status,
-            self.reason,
-            self.content_type,
-            self.body.len()
-        )?;
+        let suppress_body_and_cl = matches!(self.status, 100..=199 | 204 | 304);
+        if suppress_body_and_cl {
+            write!(
+                out,
+                "HTTP/1.1 {} {}\r\nContent-Type: {}\r\n",
+                self.status,
+                self.reason,
+                self.content_type
+            )?;
+        } else {
+            write!(
+                out,
+                "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\n",
+                self.status,
+                self.reason,
+                self.content_type,
+                self.body.len()
+            )?;
+        }
         if !has_cache_ctrl {
             out.write_all(b"Cache-Control: no-store\r\n")?;
         }
@@ -319,7 +391,7 @@ impl HttpResponse {
             write!(out, "{k}: {v}\r\n")?;
         }
         out.write_all(b"\r\n")?;
-        if include_body && !self.body.is_empty() {
+        if include_body && !suppress_body_and_cl && !self.body.is_empty() {
             out.write_all(&self.body)?;
         }
         out.flush()
@@ -361,6 +433,44 @@ pub enum ReadHttpError {
 
 /// Read one complete HTTP/1.1 request from `stream` with strict header, body, and smuggling guards.
 pub fn read_http_request<R: Read>(stream: &mut R) -> Result<HttpRequest, ReadHttpError> {
+    read_http_request_with_continue(stream, &mut || Ok(()))
+}
+
+/// Read one complete HTTP/1.1 request from a bidirectional stream, emitting `100 Continue`
+/// for `HTTP/1.1` `Expect: 100-continue` uploads once headers and body limits pass validation.
+pub fn read_http_request_rw<S: Read + Write>(stream: &mut S) -> Result<HttpRequest, ReadHttpError> {
+    let mut raw = Vec::with_capacity(1024);
+    let mut chunk = [0u8; 1024];
+
+    let header_end = loop {
+        if let Some(pos) = find_crlf_crlf(&raw) {
+            break pos;
+        }
+        if raw.len() > MAX_HEADER_BYTES {
+            return Err(ReadHttpError::Http(
+                431,
+                "VALIDATION_ERROR",
+                "request headers exceed 16 KiB",
+            ));
+        }
+        let n = stream.read(&mut chunk).map_err(ReadHttpError::Io)?;
+        if n == 0 {
+            return Err(ReadHttpError::Http(
+                400,
+                "VALIDATION_ERROR",
+                "unexpected EOF before headers",
+            ));
+        }
+        raw.extend_from_slice(&chunk[..n]);
+    };
+
+    read_http_request_from_head(stream, raw, header_end, true)
+}
+
+fn read_http_request_with_continue<R: Read>(
+    stream: &mut R,
+    _noop: &mut dyn FnMut() -> io::Result<()>,
+) -> Result<HttpRequest, ReadHttpError> {
     let mut raw = Vec::with_capacity(1024);
     let mut chunk = [0u8; 1024];
 
@@ -394,7 +504,79 @@ pub fn read_http_request<R: Read>(stream: &mut R) -> Result<HttpRequest, ReadHtt
         ));
     }
 
-    let head_str = std::str::from_utf8(&raw[..header_end - 4]).map_err(|_| {
+    let (method, target, path, query, headers, is_chunked, content_length, _send_100) =
+        parse_http_head(&raw[..header_end - 4], &raw[header_end..])?;
+
+    let extra = &raw[header_end..];
+    read_http_body(
+        stream,
+        extra,
+        method,
+        target,
+        path,
+        query,
+        headers,
+        is_chunked,
+        content_length,
+    )
+}
+
+fn read_http_request_from_head<S: Read + Write>(
+    stream: &mut S,
+    raw: Vec<u8>,
+    header_end: usize,
+    allow_100_continue: bool,
+) -> Result<HttpRequest, ReadHttpError> {
+    if header_end > MAX_HEADER_BYTES {
+        return Err(ReadHttpError::Http(
+            431,
+            "VALIDATION_ERROR",
+            "request headers exceed 16 KiB",
+        ));
+    }
+
+    let (method, target, path, query, headers, is_chunked, content_length, send_100) =
+        parse_http_head(&raw[..header_end - 4], &raw[header_end..])?;
+
+    if allow_100_continue && send_100 {
+        stream
+            .write_all(b"HTTP/1.1 100 Continue\r\n\r\n")
+            .map_err(ReadHttpError::Io)?;
+        stream.flush().map_err(ReadHttpError::Io)?;
+    }
+
+    let extra = &raw[header_end..];
+    read_http_body(
+        stream,
+        extra,
+        method,
+        target,
+        path,
+        query,
+        headers,
+        is_chunked,
+        content_length,
+    )
+}
+
+#[allow(clippy::type_complexity)]
+fn parse_http_head(
+    head_bytes: &[u8],
+    extra: &[u8],
+) -> Result<
+    (
+        String,
+        String,
+        String,
+        String,
+        BTreeMap<String, String>,
+        bool,
+        usize,
+        bool,
+    ),
+    ReadHttpError,
+> {
+    let head_str = std::str::from_utf8(head_bytes).map_err(|_| {
         ReadHttpError::Http(400, "VALIDATION_ERROR", "invalid UTF-8 in headers")
     })?;
     let mut lines = head_str.split("\r\n");
@@ -441,6 +623,9 @@ pub fn read_http_request<R: Read>(stream: &mut R) -> Result<HttpRequest, ReadHtt
     let mut headers = BTreeMap::new();
     let mut content_length: usize = 0;
     let mut seen_content_length = false;
+    let mut seen_transfer_encoding = false;
+    let mut is_chunked = false;
+    let mut expect_100_continue = false;
     let norm_path = normalize_api_path(&path);
     let is_ota_upload = method == "POST" && norm_path == "/api/system/ota/upload";
     let is_backup_restore = method == "POST" && norm_path == "/api/system/backup/restore";
@@ -451,18 +636,18 @@ pub fn read_http_request<R: Read>(stream: &mut R) -> Result<HttpRequest, ReadHtt
         );
     let is_filetransfer = method == "POST" && norm_path == "/api/services/filetransfer";
     let is_pkg_upload = method == "POST" && norm_path == "/api/system/packages/upload";
-    let max_body_bytes = if is_pkg_upload {
-        MAX_PKG_UPLOAD_BYTES
+    let (max_body_bytes, too_large_msg) = if is_pkg_upload {
+        (MAX_PKG_UPLOAD_BYTES, "package archive exceeds 64 MiB")
     } else if is_filetransfer {
-        MAX_FILETRANSFER_BYTES
+        (MAX_FILETRANSFER_BYTES, "file upload exceeds 16 MiB")
     } else if is_backup_restore {
-        MAX_BACKUP_RESTORE_BYTES
+        (MAX_BACKUP_RESTORE_BYTES, "backup archive exceeds 8 MiB")
     } else if is_vault_upload {
-        MAX_VAULT_UPLOAD_BYTES
+        (MAX_VAULT_UPLOAD_BYTES, "encrypted vault payload exceeds 4 MiB")
     } else if is_ota_upload {
-        MAX_OTA_UPLOAD_CHUNK_BYTES
+        (MAX_OTA_UPLOAD_CHUNK_BYTES, "firmware upload chunk exceeds 2 MiB")
     } else {
-        MAX_BODY_BYTES
+        (MAX_BODY_BYTES, "request body exceeds 1 MiB")
     };
 
     for line in lines {
@@ -476,17 +661,47 @@ pub fn read_http_request<R: Read>(stream: &mut R) -> Result<HttpRequest, ReadHtt
                 "malformed HTTP header",
             ));
         };
-        let key = k.trim().to_ascii_lowercase();
+        // RFC 9112 §5.1 smuggling defense: reject empty or whitespace-containing header names
+        // (e.g. `Transfer-Encoding : chunked` or `Content-Length : 5`).
+        if k.is_empty() || k.bytes().any(|b| b.is_ascii_whitespace()) {
+            return Err(ReadHttpError::Http(
+                400,
+                "VALIDATION_ERROR",
+                "malformed HTTP header name",
+            ));
+        }
+        let key = k.to_ascii_lowercase();
         let val = v.trim().to_string();
 
-        // Smuggling defense (RFC 9112 §6.3):
-        // 1. Transfer-Encoding (chunked or otherwise) is explicitly unsupported on the UDS control plane.
+        // Smuggling defense (RFC 9112 §6.1 / §6.3):
+        // 1. Accept ONLY single-layer `Transfer-Encoding: chunked` on HTTP/1.1 (and only when
+        //    `Content-Length` is absent). Reject HTTP/1.0 TE and duplicate TE headers with 400,
+        //    and any non-`chunked` / multi-layer TE value with 501.
         if key == "transfer-encoding" {
-            return Err(ReadHttpError::Http(
-                501,
-                "VALIDATION_ERROR",
-                "Transfer-Encoding is not supported; send explicit Content-Length",
-            ));
+            if version != "HTTP/1.1" {
+                return Err(ReadHttpError::Http(
+                    400,
+                    "VALIDATION_ERROR",
+                    "Transfer-Encoding requires HTTP/1.1",
+                ));
+            }
+            if seen_transfer_encoding {
+                return Err(ReadHttpError::Http(
+                    400,
+                    "VALIDATION_ERROR",
+                    "duplicate Transfer-Encoding header rejected",
+                ));
+            }
+            seen_transfer_encoding = true;
+            if val.eq_ignore_ascii_case("chunked") {
+                is_chunked = true;
+            } else {
+                return Err(ReadHttpError::Http(
+                    501,
+                    "VALIDATION_ERROR",
+                    "only single-layer Transfer-Encoding: chunked is supported",
+                ));
+            }
         }
 
         // 2. Reject duplicate, comma-separated, or non-numeric Content-Length headers.
@@ -512,22 +727,14 @@ pub fn read_http_request<R: Read>(stream: &mut R) -> Result<HttpRequest, ReadHtt
                 return Err(ReadHttpError::Http(
                     413,
                     "VALIDATION_ERROR",
-                    if is_pkg_upload {
-                        "package archive exceeds 64 MiB"
-                    } else if is_filetransfer {
-                        "file upload exceeds 16 MiB"
-                    } else if is_backup_restore {
-                        "backup archive exceeds 8 MiB"
-                    } else if is_vault_upload {
-                        "encrypted vault payload exceeds 4 MiB"
-                    } else if is_ota_upload {
-                        "firmware upload chunk exceeds 2 MiB"
-                    } else {
-                        "request body exceeds 1 MiB"
-                    },
+                    too_large_msg,
                 ));
             }
             seen_content_length = true;
+        }
+
+        if key == "expect" && val.eq_ignore_ascii_case("100-continue") {
+            expect_100_continue = true;
         }
 
         if key == "cookie" {
@@ -543,25 +750,87 @@ pub fn read_http_request<R: Read>(stream: &mut R) -> Result<HttpRequest, ReadHtt
         }
     }
 
-    let mut body = Vec::with_capacity(content_length.min(1024 * 1024));
-    let extra = &raw[header_end..];
-    if !extra.is_empty() {
-        let take = extra.len().min(content_length);
-        body.extend_from_slice(&extra[..take]);
+    // Smuggling defense (RFC 9112 §6.3): NEVER accept both Content-Length and Transfer-Encoding.
+    if seen_transfer_encoding && seen_content_length {
+        return Err(ReadHttpError::Http(
+            400,
+            "VALIDATION_ERROR",
+            "conflicting Content-Length and Transfer-Encoding headers rejected",
+        ));
     }
-    let mut body_buf = [0u8; 16 * 1024];
-    while body.len() < content_length {
-        let want = (content_length - body.len()).min(body_buf.len());
-        let n = stream.read(&mut body_buf[..want]).map_err(ReadHttpError::Io)?;
-        if n == 0 {
-            return Err(ReadHttpError::Http(
-                400,
-                "VALIDATION_ERROR",
-                "unexpected EOF in request body",
-            ));
+
+    let send_100 =
+        version == "HTTP/1.1" && expect_100_continue && (is_chunked || content_length > 0) && extra.is_empty();
+    Ok((
+        method,
+        target,
+        path,
+        query,
+        headers,
+        is_chunked,
+        content_length,
+        send_100,
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn read_http_body<R: Read>(
+    stream: &mut R,
+    extra: &[u8],
+    method: String,
+    target: String,
+    path: String,
+    query: String,
+    headers: BTreeMap<String, String>,
+    is_chunked: bool,
+    content_length: usize,
+) -> Result<HttpRequest, ReadHttpError> {
+    let norm_path = normalize_api_path(&path);
+    let is_ota_upload = method == "POST" && norm_path == "/api/system/ota/upload";
+    let is_backup_restore = method == "POST" && norm_path == "/api/system/backup/restore";
+    let is_vault_upload = method == "POST"
+        && matches!(
+            norm_path.as_str(),
+            "/api/system/vault/preview" | "/api/system/vault/import"
+        );
+    let is_filetransfer = method == "POST" && norm_path == "/api/services/filetransfer";
+    let is_pkg_upload = method == "POST" && norm_path == "/api/system/packages/upload";
+    let (max_body_bytes, too_large_msg) = if is_pkg_upload {
+        (MAX_PKG_UPLOAD_BYTES, "package archive exceeds 64 MiB")
+    } else if is_filetransfer {
+        (MAX_FILETRANSFER_BYTES, "file upload exceeds 16 MiB")
+    } else if is_backup_restore {
+        (MAX_BACKUP_RESTORE_BYTES, "backup archive exceeds 8 MiB")
+    } else if is_vault_upload {
+        (MAX_VAULT_UPLOAD_BYTES, "encrypted vault payload exceeds 4 MiB")
+    } else if is_ota_upload {
+        (MAX_OTA_UPLOAD_CHUNK_BYTES, "firmware upload chunk exceeds 2 MiB")
+    } else {
+        (MAX_BODY_BYTES, "request body exceeds 1 MiB")
+    };
+    let body = if is_chunked {
+        read_chunked_body(extra, stream, max_body_bytes, too_large_msg)?
+    } else {
+        let mut body = Vec::with_capacity(content_length.min(1024 * 1024));
+        if !extra.is_empty() {
+            let take = extra.len().min(content_length);
+            body.extend_from_slice(&extra[..take]);
         }
-        body.extend_from_slice(&body_buf[..n]);
-    }
+        let mut body_buf = [0u8; 16 * 1024];
+        while body.len() < content_length {
+            let want = (content_length - body.len()).min(body_buf.len());
+            let n = stream.read(&mut body_buf[..want]).map_err(ReadHttpError::Io)?;
+            if n == 0 {
+                return Err(ReadHttpError::Http(
+                    400,
+                    "VALIDATION_ERROR",
+                    "unexpected EOF in request body",
+                ));
+            }
+            body.extend_from_slice(&body_buf[..n]);
+        }
+        body
+    };
 
     Ok(HttpRequest {
         method,
@@ -571,6 +840,228 @@ pub fn read_http_request<R: Read>(stream: &mut R) -> Result<HttpRequest, ReadHtt
         headers,
         body,
     })
+}
+
+const MAX_CHUNK_LINE_BYTES: usize = 4096;
+
+struct ChunkReader<'a, R: Read> {
+    buf: Vec<u8>,
+    pos: usize,
+    stream: &'a mut R,
+}
+
+impl<'a, R: Read> ChunkReader<'a, R> {
+    fn new(initial: &[u8], stream: &'a mut R) -> Self {
+        Self {
+            buf: initial.to_vec(),
+            pos: 0,
+            stream,
+        }
+    }
+
+    fn compact_if_needed(&mut self) {
+        if self.pos > 0 && (self.pos == self.buf.len() || self.pos >= 4096) {
+            self.buf.drain(..self.pos);
+            self.pos = 0;
+        }
+    }
+
+    fn fill(&mut self) -> Result<usize, ReadHttpError> {
+        self.compact_if_needed();
+        let mut tmp = [0u8; 4096];
+        loop {
+            match self.stream.read(&mut tmp) {
+                Ok(n) => {
+                    if n > 0 {
+                        self.buf.extend_from_slice(&tmp[..n]);
+                    }
+                    return Ok(n);
+                }
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(ReadHttpError::Io(e)),
+            }
+        }
+    }
+
+    fn read_crlf_line(
+        &mut self,
+        max_len: usize,
+        too_long_status: u16,
+        too_long_msg: &'static str,
+    ) -> Result<Vec<u8>, ReadHttpError> {
+        let mut scan_offset = 0usize;
+        loop {
+            let avail = &self.buf[self.pos..];
+            let limit = avail.len().min(max_len.saturating_add(2));
+            while scan_offset < limit {
+                if avail[scan_offset] == b'\n' {
+                    if scan_offset == 0 || avail[scan_offset - 1] != b'\r' {
+                        return Err(ReadHttpError::Http(
+                            400,
+                            "VALIDATION_ERROR",
+                            "malformed chunked line terminator",
+                        ));
+                    }
+                    let line_len = scan_offset - 1;
+                    if line_len > max_len {
+                        return Err(ReadHttpError::Http(
+                            too_long_status,
+                            "VALIDATION_ERROR",
+                            too_long_msg,
+                        ));
+                    }
+                    let line = avail[..line_len].to_vec();
+                    if line.contains(&b'\r') {
+                        return Err(ReadHttpError::Http(
+                            400,
+                            "VALIDATION_ERROR",
+                            "bare CR in chunked framing rejected",
+                        ));
+                    }
+                    self.pos += scan_offset + 1;
+                    return Ok(line);
+                }
+                scan_offset += 1;
+            }
+            if avail.len() > max_len.saturating_add(1) {
+                return Err(ReadHttpError::Http(
+                    too_long_status,
+                    "VALIDATION_ERROR",
+                    too_long_msg,
+                ));
+            }
+            let n = self.fill()?;
+            if n == 0 {
+                return Err(ReadHttpError::Http(
+                    400,
+                    "VALIDATION_ERROR",
+                    "unexpected EOF in chunked body",
+                ));
+            }
+        }
+    }
+
+    fn read_exact_into(&mut self, dst: &mut Vec<u8>, mut count: usize) -> Result<(), ReadHttpError> {
+        while count > 0 {
+            let avail = self.buf.len() - self.pos;
+            if avail > 0 {
+                let take = avail.min(count);
+                dst.extend_from_slice(&self.buf[self.pos..self.pos + take]);
+                self.pos += take;
+                count -= take;
+                continue;
+            }
+            self.buf.clear();
+            self.pos = 0;
+            let mut tmp = [0u8; 16 * 1024];
+            let want = count.min(tmp.len());
+            let n = loop {
+                match self.stream.read(&mut tmp[..want]) {
+                    Ok(n) => break n,
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(e) => return Err(ReadHttpError::Io(e)),
+                }
+            };
+            if n == 0 {
+                return Err(ReadHttpError::Http(
+                    400,
+                    "VALIDATION_ERROR",
+                    "unexpected EOF in chunked body",
+                ));
+            }
+            dst.extend_from_slice(&tmp[..n]);
+            count -= n;
+        }
+        Ok(())
+    }
+
+    fn consume_crlf(&mut self) -> Result<(), ReadHttpError> {
+        let mut crlf = Vec::with_capacity(2);
+        self.read_exact_into(&mut crlf, 2)?;
+        if crlf != b"\r\n" {
+            return Err(ReadHttpError::Http(
+                400,
+                "VALIDATION_ERROR",
+                "malformed chunk terminator",
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Decode a strict RFC 9112 §7.1 single-layer `Transfer-Encoding: chunked` body
+/// while enforcing `max_body_bytes` BEFORE allocating or reading each chunk.
+fn read_chunked_body<R: Read>(
+    extra: &[u8],
+    stream: &mut R,
+    max_body_bytes: usize,
+    too_large_msg: &'static str,
+) -> Result<Vec<u8>, ReadHttpError> {
+    let mut reader = ChunkReader::new(extra, stream);
+    let mut body = Vec::new();
+
+    loop {
+        let raw_line = reader.read_crlf_line(
+            MAX_CHUNK_LINE_BYTES,
+            400,
+            "chunk size line exceeds limit",
+        )?;
+        let line = std::str::from_utf8(&raw_line).map_err(|_| {
+            ReadHttpError::Http(400, "VALIDATION_ERROR", "invalid UTF-8 in chunk size")
+        })?;
+        let size_hex = match line.split_once(';') {
+            Some((sz, _ext)) => sz.trim_end_matches([' ', '\t']),
+            None => line,
+        };
+        if size_hex.is_empty()
+            || size_hex.len() > 16
+            || !size_hex.bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            return Err(ReadHttpError::Http(
+                400,
+                "VALIDATION_ERROR",
+                "invalid chunk size",
+            ));
+        }
+        let chunk_size = usize::from_str_radix(size_hex, 16).map_err(|_| {
+            ReadHttpError::Http(400, "VALIDATION_ERROR", "invalid chunk size")
+        })?;
+
+        if chunk_size == 0 {
+            // Consume optional trailer section terminated by an empty CRLF line.
+            let mut trailer_bytes = 0usize;
+            loop {
+                let remaining = MAX_HEADER_BYTES.saturating_sub(trailer_bytes);
+                let trailer = reader.read_crlf_line(
+                    remaining,
+                    431,
+                    "chunked trailers exceed 16 KiB",
+                )?;
+                if trailer.is_empty() {
+                    break;
+                }
+                trailer_bytes = trailer_bytes.saturating_add(trailer.len() + 2);
+                if trailer_bytes > MAX_HEADER_BYTES {
+                    return Err(ReadHttpError::Http(
+                        431,
+                        "VALIDATION_ERROR",
+                        "chunked trailers exceed 16 KiB",
+                    ));
+                }
+            }
+            return Ok(body);
+        }
+
+        let Some(next_total) = body.len().checked_add(chunk_size) else {
+            return Err(ReadHttpError::Http(413, "VALIDATION_ERROR", too_large_msg));
+        };
+        if next_total > max_body_bytes {
+            return Err(ReadHttpError::Http(413, "VALIDATION_ERROR", too_large_msg));
+        }
+
+        reader.read_exact_into(&mut body, chunk_size)?;
+        reader.consume_crlf()?;
+    }
 }
 
 fn find_crlf_crlf(buf: &[u8]) -> Option<usize> {
@@ -772,5 +1263,173 @@ mod tests {
             Err(ReadHttpError::Http(413, _, msg)) => assert_eq!(msg, "file upload exceeds 16 MiB"),
             other => panic!("expected 413 for >16MiB filetransfer, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn chunked_transfer_encoding_parses_valid_json_and_blocks_smuggling_and_oversize() {
+        // 1. Valid multi-chunk JSON body (with chunk-ext and trailer) decoded cleanly
+        let raw = concat!(
+            "POST /cgi-bin/luci/admin/ubus HTTP/1.1\r\n",
+            "Host: 192.168.10.1\r\n",
+            "Content-Type: application/json\r\n",
+            "Transfer-Encoding: Chunked\r\n",
+            "\r\n",
+            "a;ext=1\r\n",
+            "{\"jsonrpc\"\r\n",
+            "11\r\n",
+            ":\"2.0\",\"id\":1,\"m\"\r\n",
+            "6\r\n",
+            ":true}\r\n",
+            "0\r\n",
+            "X-Trailer: ok\r\n",
+            "\r\n"
+        );
+        let parsed = read_http_request(&mut raw.as_bytes()).expect("valid chunked JSON must parse");
+        assert_eq!(parsed.path, "/cgi-bin/luci/admin/ubus");
+        assert_eq!(
+            std::str::from_utf8(&parsed.body).unwrap(),
+            r#"{"jsonrpc":"2.0","id":1,"m":true}"#
+        );
+
+        // 2. Fragmented 1-byte-at-a-time streaming chunked input also parses cleanly
+        struct OneByteReader<'a>(&'a [u8]);
+        impl Read for OneByteReader<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                if self.0.is_empty() || buf.is_empty() {
+                    return Ok(0);
+                }
+                buf[0] = self.0[0];
+                self.0 = &self.0[1..];
+                Ok(1)
+            }
+        }
+        let mut slow = OneByteReader(raw.as_bytes());
+        let parsed_slow = read_http_request(&mut slow).expect("1-byte chunked stream must parse");
+        assert_eq!(parsed_slow.body, parsed.body);
+
+        // 3. CL + TE smuggling (both header orders), duplicate TE, obs-whitespace before colon,
+        //    and HTTP/1.0 Transfer-Encoding -> strictly 400
+        for smuggling in [
+            "POST /ubus HTTP/1.1\r\nHost: 192.168.10.1\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
+            "POST /ubus HTTP/1.1\r\nHost: 192.168.10.1\r\nTransfer-Encoding: chunked\r\nContent-Length: 5\r\n\r\n0\r\n\r\n",
+            "POST /ubus HTTP/1.1\r\nHost: 192.168.10.1\r\nTransfer-Encoding: chunked\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
+            "POST /ubus HTTP/1.1\r\nHost: 192.168.10.1\r\nTransfer-Encoding : chunked\r\n\r\n0\r\n\r\n",
+            "POST /ubus HTTP/1.0\r\nHost: 192.168.10.1\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
+        ] {
+            match read_http_request(&mut smuggling.as_bytes()) {
+                Err(ReadHttpError::Http(400, "VALIDATION_ERROR", _)) => {}
+                other => panic!("expected 400 smuggling rejection, got {other:?}"),
+            }
+        }
+
+        // 4. Non-chunked / multi-layer Transfer-Encoding -> strictly 501
+        for bad_te in [
+            "POST /ubus HTTP/1.1\r\nHost: 192.168.10.1\r\nTransfer-Encoding: gzip\r\n\r\n",
+            "POST /ubus HTTP/1.1\r\nHost: 192.168.10.1\r\nTransfer-Encoding: gzip, chunked\r\n\r\n0\r\n\r\n",
+            "POST /ubus HTTP/1.1\r\nHost: 192.168.10.1\r\nTransfer-Encoding: chunked, chunked\r\n\r\n0\r\n\r\n",
+        ] {
+            match read_http_request(&mut bad_te.as_bytes()) {
+                Err(ReadHttpError::Http(501, "VALIDATION_ERROR", _)) => {}
+                other => panic!("expected 501 for unsupported TE, got {other:?}"),
+            }
+        }
+
+        // 5. Oversized chunked body rejected with 413 BEFORE allocating (zero OOM on huge hex)
+        let huge_hex = "POST /ubus HTTP/1.1\r\nHost: 192.168.10.1\r\nTransfer-Encoding: chunked\r\n\r\n7fffffff\r\n";
+        match read_http_request(&mut huge_hex.as_bytes()) {
+            Err(ReadHttpError::Http(413, "VALIDATION_ERROR", _)) => {}
+            other => panic!("expected 413 for huge chunk size, got {other:?}"),
+        }
+
+        let mut cum_over = b"POST /ubus HTTP/1.1\r\nHost: 192.168.10.1\r\nTransfer-Encoding: chunked\r\n\r\n".to_vec();
+        let half = MAX_BODY_BYTES / 2 + 16;
+        cum_over.extend_from_slice(format!("{half:x}\r\n").as_bytes());
+        cum_over.extend(std::iter::repeat_n(b'a', half));
+        cum_over.extend_from_slice(b"\r\n");
+        cum_over.extend_from_slice(format!("{half:x}\r\n").as_bytes());
+        match read_http_request(&mut cum_over.as_slice()) {
+            Err(ReadHttpError::Http(413, "VALIDATION_ERROR", _)) => {}
+            other => panic!("expected 413 for cumulative >1MiB chunked body, got {other:?}"),
+        }
+
+        // 6. Malformed chunk framing / truncated chunk -> 400
+        for malformed in [
+            "POST /ubus HTTP/1.1\r\nHost: 192.168.10.1\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\n",
+            "POST /ubus HTTP/1.1\r\nHost: 192.168.10.1\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nabcdXX0\r\n\r\n",
+            "POST /ubus HTTP/1.1\r\nHost: 192.168.10.1\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nab",
+        ] {
+            match read_http_request(&mut malformed.as_bytes()) {
+                Err(ReadHttpError::Http(400, "VALIDATION_ERROR", _)) => {}
+                other => panic!("expected 400 for malformed chunked body, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn form_urlencoded_decodes_plus_percent_special_chars_and_utf8_safely() {
+        let form = parse_form_urlencoded(
+            b"luci_username=root&luci_password=a%2Bb+c%231%252%263%3D4%E5%AF%86",
+        )
+        .expect("valid form body");
+        assert_eq!(form.get("luci_username").map(String::as_str), Some("root"));
+        assert_eq!(
+            form.get("luci_password").map(String::as_str),
+            Some("a+b c#1%2&3=4密")
+        );
+        // NUL byte injection rejected
+        assert!(parse_form_urlencoded(b"luci_password=abc%00def").is_none());
+    }
+
+    #[test]
+    fn expect_100_continue_emits_interim_response_and_204_304_omit_content_length() {
+        use std::io::Write;
+        use std::net::{TcpListener, TcpStream};
+
+        let mut buf204 = Vec::new();
+        HttpResponse::binary_with_type(204, "text/plain; charset=utf-8", Vec::new())
+            .write_to(&mut buf204)
+            .unwrap();
+        let s204 = std::str::from_utf8(&buf204).unwrap();
+        assert!(s204.starts_with("HTTP/1.1 204 No Content\r\n"), "{s204}");
+        assert!(!s204.to_ascii_lowercase().contains("content-length:"), "{s204}");
+
+        let mut buf304 = Vec::new();
+        HttpResponse::binary_with_type(304, "application/javascript", Vec::new())
+            .write_to(&mut buf304)
+            .unwrap();
+        let s304 = std::str::from_utf8(&buf304).unwrap();
+        assert!(s304.starts_with("HTTP/1.1 304 Not Modified\r\n"), "{s304}");
+        assert!(!s304.to_ascii_lowercase().contains("content-length:"), "{s304}");
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = std::thread::spawn(move || {
+            let (mut conn, _) = listener.accept().unwrap();
+            let req = read_http_request_rw(&mut conn).expect("Expect: 100-continue upload");
+            assert_eq!(req.body, b"hello-upload");
+            HttpResponse::json(200, r#"{"ok":true}"#.to_string())
+                .write_to(&mut conn)
+                .unwrap();
+        });
+
+        let mut cli = TcpStream::connect(addr).unwrap();
+        cli.set_read_timeout(Some(std::time::Duration::from_secs(2))).unwrap();
+        cli.write_all(
+            b"POST /api/services/filetransfer?path=/tmp/x HTTP/1.1\r\nHost: 127.0.0.1\r\nExpect: 100-continue\r\nContent-Length: 12\r\n\r\n",
+        )
+        .unwrap();
+        cli.flush().unwrap();
+
+        let mut interim = [0u8; 64];
+        let n = cli.read(&mut interim).unwrap();
+        let interim_s = std::str::from_utf8(&interim[..n]).unwrap();
+        assert!(interim_s.starts_with("HTTP/1.1 100 Continue\r\n\r\n"), "{interim_s}");
+
+        cli.write_all(b"hello-upload").unwrap();
+        cli.flush().unwrap();
+        let mut final_resp = String::new();
+        cli.read_to_string(&mut final_resp).unwrap();
+        assert!(final_resp.contains(r#"{"ok":true}"#), "{final_resp}");
+        srv.join().unwrap();
     }
 }

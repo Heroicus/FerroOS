@@ -253,6 +253,7 @@ export function createAppsCtrl(ctx, getClients) {
       r.tile.setAttribute('title', [a.name, owners.name, owners.extra, rate].filter(Boolean).join(' · '));
       cls(r.dev, `ov-app-dev-tag${owners.gateway ? ' is-gw' : ''}`);
       if (r.owner.textContent !== owners.name) txt(r.owner, owners.name);
+      r.owner.title = owners.name;
       if (r.extra.textContent !== owners.extra) txt(r.extra, owners.extra);
       if (r.speed.textContent !== rate) txt(r.speed, rate);
       r.barFill.style.width = `${pct}%`;

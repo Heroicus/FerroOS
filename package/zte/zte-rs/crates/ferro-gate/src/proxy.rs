@@ -3,10 +3,10 @@
 
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
-use std::net::{Shutdown, TcpStream, ToSocketAddrs};
+use std::net::{Shutdown, SocketAddr, TcpStream, ToSocketAddrs};
 use std::path::Path;
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{mpsc, Arc};
+use std::time::{Duration, Instant};
 
 use zte_sys::libc_ffi::monotonic_ms;
 
@@ -344,8 +344,53 @@ pub fn parse_upstream_url(url: &str) -> Option<ParsedUpstream> {
     })
 }
 
+fn resolve_socket_addrs_with_deadline(
+    target: &str,
+    deadline: Instant,
+) -> io::Result<Vec<SocketAddr>> {
+    if let Ok(sa) = target.parse::<SocketAddr>() {
+        return Ok(vec![sa]);
+    }
+    let rem = deadline.saturating_duration_since(Instant::now());
+    if rem.is_zero() {
+        return Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            format!("timed out resolving {target}"),
+        ));
+    }
+    let target_owned = target.to_string();
+    let (tx, rx) = mpsc::sync_channel(1);
+    std::thread::Builder::new()
+        .name("fg-dns".to_string())
+        .stack_size(64 * 1024)
+        .spawn(move || {
+            let res = target_owned
+                .to_socket_addrs()
+                .map(|it| it.collect::<Vec<_>>());
+            let _ = tx.send(res);
+        })
+        .map_err(|e| {
+            io::Error::new(
+                io::ErrorKind::Other,
+                format!("failed spawning DNS resolver for {target}: {e}"),
+            )
+        })?;
+    match rx.recv_timeout(rem) {
+        Ok(res) => res,
+        Err(mpsc::RecvTimeoutError::Timeout) => Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            format!("DNS resolution timed out for {target}"),
+        )),
+        Err(mpsc::RecvTimeoutError::Disconnected) => Err(io::Error::new(
+            io::ErrorKind::AddrNotAvailable,
+            format!("DNS resolver aborted for {target}"),
+        )),
+    }
+}
+
 pub fn connect_tcp_timeout(target: &str, timeout: Duration) -> io::Result<TcpStream> {
-    let addrs: Vec<_> = target.to_socket_addrs()?.collect();
+    let deadline = Instant::now() + timeout.max(Duration::from_millis(1));
+    let addrs = resolve_socket_addrs_with_deadline(target, deadline)?;
     if addrs.is_empty() {
         return Err(io::Error::new(
             io::ErrorKind::AddrNotAvailable,
@@ -354,7 +399,14 @@ pub fn connect_tcp_timeout(target: &str, timeout: Duration) -> io::Result<TcpStr
     }
     let mut last_err = io::Error::new(io::ErrorKind::ConnectionRefused, "connect failed");
     for addr in addrs {
-        match TcpStream::connect_timeout(&addr, timeout) {
+        let rem = deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!("connect timed out for {target}"),
+            ));
+        }
+        match TcpStream::connect_timeout(&addr, rem) {
             Ok(s) => {
                 let _ = s.set_nodelay(true);
                 return Ok(s);
@@ -2561,5 +2613,24 @@ mod tests {
             "slowloris header read must abort near total deadline, took {elapsed}ms"
         );
         cli_th.join().unwrap();
+    }
+
+    #[test]
+    fn connect_tcp_timeout_enforces_shared_deadline() {
+        // Test expired deadline returns TimedOut immediately without blocking
+        let err = resolve_socket_addrs_with_deadline(
+            "nonexistent.invalid:80",
+            Instant::now(),
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+
+        // Multi-address localhost attempt connects cleanly to listening address within shared timeout
+        let srv = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = srv.local_addr().unwrap().port();
+        let accept_th = thread::spawn(move || srv.accept().is_ok());
+        let s = connect_tcp_timeout(&format!("127.0.0.1:{port}"), Duration::from_secs(1)).unwrap();
+        drop(s);
+        assert!(accept_th.join().unwrap());
     }
 }

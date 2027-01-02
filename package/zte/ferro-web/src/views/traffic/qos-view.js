@@ -12,6 +12,7 @@ import {
   resolveQosInitialTab, renderWeightCells, renderRttMeterStrip, createLowlatReadout,
 } from './qos-spectrum.js';
 import { syncUrlTab } from '../../lib/router.js';
+import { hasWifi, hasNpu } from '../../lib/caps.js';
 import {
   h, clearEl, patchChildren, createAutoRefresh, fmtBytes,
   renderAlert, renderBadge, renderButton, renderCard, renderDirtyBar,
@@ -19,7 +20,7 @@ import {
 } from '../../lib/ui-kit.js';
 
 const cardHead = (title, badge, right) => h('div', { class: 'spread' },
-  h('div', { class: 'row', style: { gap: '8px' } }, h('h3', null, title), badge),
+  h('div', { class: 'row' }, h('h3', null, title), badge),
   right);
 
 const showErr = (el, title, err, retry) => {
@@ -30,6 +31,9 @@ const showErr = (el, title, err, retry) => {
 };
 
 function createQosController(ctx, data, npu, reload, readOnly) {
+  const caps = ctx?.board?.capabilities || ctx?.store?.getState?.()?.capabilities || data?.capabilities || {};
+  const wifiOn = hasWifi(caps);
+  const npuOn = hasNpu(caps);
   const sqmLive = data?.sqm_live || {};
   const ar = sqmLive.autorate || {};
   const liveCfg = sqmLive.config || {};
@@ -71,7 +75,8 @@ function createQosController(ctx, data, npu, reload, readOnly) {
   upIn.value = String(draft.upMbps);
   const ccSel = renderSelect(availCc.map((c) => [c, c.toUpperCase()]), draft.tcp_cc, { disabled: readOnly });
   const ecnSel = renderSelect(ECN_OPTS, draft.ecn, { disabled: readOnly });
-  const dlShaperSel = renderSelect(DL_SHAPER_OPTS, draft.dl_shaper_mode, { disabled: readOnly, 'aria-label': '下行整形模式' });
+  const shaperOpts = npuOn ? DL_SHAPER_OPTS : DL_SHAPER_OPTS.map(([k, l]) => [k, k === 'hybrid_ecn' ? '混合 ECN 智能整形（推荐 · 不限内网）' : l]);
+  const dlShaperSel = renderSelect(shaperOpts, draft.dl_shaper_mode, { disabled: readOnly, 'aria-label': '下行整形模式' });
   const dlShaperHint = h('small', { class: 'hint' });
 
   const aqlBtns = new Map();
@@ -122,9 +127,9 @@ function createQosController(ctx, data, npu, reload, readOnly) {
       measured && delta != null ? (Number(delta) > 25 ? 'warn' : 'ok') : 'neutral'
     )]);
     patchChildren(queueTile, [renderStatTile(
-      '拥塞与空口调度',
-      `${draft.tcp_cc.toUpperCase()} · ${aqlText(draft.aql_mode)}`,
-      `${draft.strict_q0 ? 'Q0 优先' : 'Q0 均衡'} · ${stats.qosAvail ? '硬件队列运行中' : '等待队列采样'}`,
+      wifiOn ? '拥塞与空口调度' : '拥塞控制与队列',
+      wifiOn ? `${draft.tcp_cc.toUpperCase()} · ${aqlText(draft.aql_mode)}` : `${draft.tcp_cc.toUpperCase()} · ${(draft.ecn || 'off').toUpperCase()}`,
+      `${draft.strict_q0 ? 'Q0 优先' : 'Q0 均衡'} · ${stats.qosAvail ? (npuOn ? '硬件队列运行中' : '智能队列运行中') : '等待队列采样'}`,
       stats.qosAvail ? 'info' : 'neutral'
     )]);
   };
@@ -141,14 +146,19 @@ function createQosController(ctx, data, npu, reload, readOnly) {
       b.className = `subtab${k === draft.aql_mode ? ' active' : ''}`;
       b.setAttribute('aria-pressed', k === draft.aql_mode ? 'true' : 'false');
     }
-    const metaTxt = `${draft.tcp_cc.toUpperCase()} · 空口 ${aqlText(draft.aql_mode)} · ${draft.strict_q0 ? 'Q0 优先' : 'Q0 均衡'} · ${dlShaperShortText(draft.dl_shaper_mode)}`;
+    const metaTxt = [
+      draft.tcp_cc.toUpperCase(),
+      wifiOn ? `空口 ${aqlText(draft.aql_mode)}` : null,
+      draft.strict_q0 ? 'Q0 优先' : 'Q0 均衡',
+      dlShaperShortText(draft.dl_shaper_mode),
+    ].filter(Boolean).join(' · ');
     qosAdvSummary.textContent = metaTxt;
     lowlatAdvMeta.textContent = metaTxt;
     dlShaperHint.textContent = dlShaperDesc(draft.dl_shaper_mode, { ecnCirPct, elephantMb });
     paintReadings(lastLive.stats, lastLive.ar);
     const dirty = isDirty();
-    dirtyBadge.style.display = dirty ? 'inline-flex' : 'none';
-    resetBtn.style.display = dirty && !readOnly ? 'inline-flex' : 'none';
+    dirtyBadge.hidden = !dirty;
+    resetBtn.hidden = !(dirty && !readOnly);
     dirtyBar.setVisible(dirty && !readOnly);
   }
 
@@ -231,7 +241,7 @@ function createQosController(ctx, data, npu, reload, readOnly) {
 
   const selection = { idx: null };
   const qBody = h('div', { class: 'stack' }, renderQueueSpectrum(qStats.queues, qStats.totalFlows, qStats.totalBytes, selection));
-  const qBadge = renderBadge(qStats.qosAvail ? 'ok' : 'muted', qStats.qosAvail ? '实时硬件计数' : '等待流量采样', qStats.qosAvail);
+  const qBadge = renderBadge(qStats.qosAvail ? 'ok' : 'muted', qStats.qosAvail ? (npuOn ? '实时硬件计数' : '实时队列计数') : '等待流量采样', qStats.qosAvail);
   const qMetaRight = h('span', { class: 'mono t-caption t-muted' }, `活跃流 ${fmtCount(qStats.totalFlows)} · 累计 ${fmtBytes(qStats.totalBytes)}`);
   const qFoot = h('div', null);
   const rttMeterHost = h('div', null);
@@ -264,7 +274,7 @@ function createQosController(ctx, data, npu, reload, readOnly) {
     lastLive = { stats: st, ar: curAr, tel };
     patchChildren(qBody, [renderQueueSpectrum(st.queues, st.totalFlows, st.totalBytes, selection)]);
     qBadge.className = `badge badge-${st.qosAvail ? 'ok' : 'muted'}`;
-    patchChildren(qBadge, [st.qosAvail ? h('span', { class: 'status-dot is-ok' }) : null, st.qosAvail ? '实时硬件计数' : '等待流量采样']);
+    patchChildren(qBadge, [st.qosAvail ? h('span', { class: 'status-dot is-ok' }) : null, st.qosAvail ? (npuOn ? '实时硬件计数' : '实时队列计数') : '等待流量采样']);
     qMetaRight.textContent = `活跃流 ${fmtCount(st.totalFlows)} · 累计 ${fmtBytes(st.totalBytes)}`;
     patchChildren(weightSummaryHost, renderWeightCells(st.queues));
     paintReadings(st, curAr);
@@ -286,42 +296,51 @@ function createQosController(ctx, data, npu, reload, readOnly) {
   const bwSub = effU || effD ? `实效 ↓${effD || '不限'}M / ↑${effU || '不限'}M` : curSc.label;
   const statusPill = h('span', { class: `badge badge-${init.enabled ? (qStats.qosAvail ? 'ok' : 'info') : 'muted'}` },
     h('span', { class: `status-dot ${init.enabled ? (qStats.qosAvail ? 'is-ok' : 'is-info') : ''}`.trim() }),
-    init.enabled ? (qStats.qosAvail ? '硬件协同生效' : '已启用') : '已关闭');
+    init.enabled ? (qStats.qosAvail ? (npuOn ? '硬件协同生效' : '智能流控生效') : '已启用') : '已关闭');
+
+  const shaperAdv = h(
+    'details',
+    { class: 'adv-disclosure' },
+    h('summary', null, `高级整形参数（${dlShaperShortText(draft.dl_shaper_mode)}）`),
+    h('div', { class: 'field' }, h('label', null, '下行整形模式'), dlShaperSel, dlShaperHint)
+  );
 
   const qosPane = h('div', { class: 'stack' },
-    npu,
-    renderMetricStrip([
-      renderStatTile('上下行带宽', bwVal, bwSub, init.enabled ? 'ok' : 'neutral'),
-      rttTile, queueTile,
-    ], { cols: 3, className: 'traffic-strip' }),
-    renderCard(cardHead('硬件队列', qBadge, qMetaRight), qBody, qFoot),
     h('div', { class: 'scenario-bar' },
       h('div', null, h('div', { class: 'row' }, h('strong', { class: 't-sub' }, '流控运行场景'), dirtyBadge), scDesc),
       h('div', { class: 'scenario-pills' }, ...scBtns.values())),
     h('form', { class: 'stack', onSubmit: (e) => { e.preventDefault(); submit(); } },
       renderCard(
-        cardHead('带宽与 SQM 引擎', statusPill, h('div', { class: 'row', style: { gap: '6px' } }, resetBtn, saveBtn)),
+        cardHead('宽带带宽与智能流控', statusPill, h('div', { class: 'row-sm' }, resetBtn, saveBtn)),
         h('div', { class: 'stack' },
           legacyBalanced ? renderAlert('warn', '检测到旧版均衡配置', '旧版模式不启用应用分级；点击「保存并应用」将升级为智能均衡调度。') : null,
           h('div', { class: 'kv-pair-2' },
             renderField('下行带宽 · Mbps', dnIn, '0 表示不限速'),
             renderField('上行带宽 · Mbps', upIn, '0 表示不限速')),
-          h('div', { class: 'field' }, h('label', null, '下行整形模式'), dlShaperSel, dlShaperHint),
-          renderSwitchRow('硬件智能流控', '按应用分配队列，减少排队延迟', enChk),
+          renderSwitchRow(npuOn ? '硬件智能流控' : '智能流控 (SQM / CAKE)', '按应用分配队列，减少排队延迟与卡顿', enChk),
           renderSwitchRow('动态调速', allowOverBase ? '实时跟踪链路延迟，拥塞时自动微调带宽上限（允许超基线探测）' : '实时跟踪链路延迟，拥塞时自动微调带宽上限', arChk),
+          shaperAdv,
           rttMeterHost,
-          dlTelHost))));
+          dlTelHost))),
+    renderMetricStrip([
+      renderStatTile('上下行带宽', bwVal, bwSub, init.enabled ? 'ok' : 'neutral'),
+      rttTile, queueTile,
+    ], { cols: 3, className: 'traffic-strip' }),
+    renderCard(cardHead(npuOn ? '智能流控队列 (Q0–Q7)' : '智能队列分布 (Q0–Q7)', qBadge, qMetaRight), qBody, qFoot),
+    npu);
 
   const lowlatPane = h('form', { class: 'stack', onSubmit: (e) => { e.preventDefault(); submit(); } },
     renderCard(
       cardHead('低延迟调优与队列权重', null, lowlatAdvMeta),
       h('div', { class: 'stack' },
-        h('div', { class: 'field' }, h('label', null, '无线调度 · AQL'), aqlSeg),
+        wifiOn ? renderField('无线空口低延迟调度 (AQL)', aqlSeg, '降低多人连 Wi-Fi 时的游戏排队延迟') : null,
         h('div', { class: 'grid-2' },
-          renderField('TCP 拥塞控制算法', ccSel),
-          renderField('ECN 显式拥塞通知', ecnSel, `默认软标记阈值 ${ecnCirPct}% · 大象流 ${elephantMb} MB`)),
-        renderSwitchRow('Q0 严格优先调度', '始终优先转发 DNS 解析、语音通话与实时握手小包', sq0Chk),
-        h('div', { class: 'stack stack-sm' }, h('strong', { class: 'sub-head' }, '8 队列权重矩阵'), weightSummaryHost),
+          renderField('网络传输加速算法 (TCP BBR)', ccSel, 'BBR 适合高并发宽带，降丢包稳延迟'),
+          renderField('网络拥塞无损降速通知 (ECN)', ecnSel, `优先平滑降速替代丢包（阈值 ${ecnCirPct}% · 大象流 ${elephantMb} MB）`)),
+        renderSwitchRow('核心游戏与通话小包最高优先 (Q0)', '始终优先转发 DNS 解析、语音通话与实时握手小包', sq0Chk),
+        h('details', { class: 'adv-disclosure' },
+          h('summary', null, '高级极客参数：8 队列权重矩阵'),
+          weightSummaryHost),
         createLowlatReadout(ctx, readOnly))));
 
   return { qosPane, lowlatPane, dirtyBar, isBusy: () => busy || isDirty(), applyQueues, refreshQueues };

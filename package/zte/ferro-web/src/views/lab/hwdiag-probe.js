@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 // Lab Hardware Diagnostics: On-Demand Multi-Target Latency Probe Card
 
-import { renderAlert, renderBadge as rb, renderCard, renderRadarGrid } from '../../lib/ui-kit.js';
+import { renderAlert, renderBadge as rb, renderCard, renderEmptyState, renderRadarGrid } from '../../lib/ui-kit.js';
 import { arr, fclk, D, S, B, navB, cHead } from './common.js';
 
 export function buildProbeCard(ctx, pr, onRun) {
@@ -18,9 +18,14 @@ export function buildProbeCard(ctx, pr, onRun) {
   const body = pr.error
     ? D('stack', renderAlert('danger', '链路探测失败', pr.error), ls.length ? renderRadarGrid(ls) : null)
     : pr.loading && !ls.length
-      ? D('empty-box', '正在向公网基准节点发起延迟探测…')
+      ? renderEmptyState('正在向公网基准节点发起延迟探测…', '正在并发测算国内门户、公共 DNS 与国际节点往返延迟', null, { icon: 'latency' })
       : !ls.length
-        ? D('soft-panel spread', S('hint', '并发测试多路国内门户、公共 DNS 与国际节点往返延迟，评估当前出口网络质量。'), navB(ctx, 'services/tools', '网络工具箱'))
+        ? renderEmptyState(
+            '多目标链路延迟探针就绪',
+            '并发测试多路国内门户、公共 DNS 与国际节点往返延迟，评估当前出口网络质量。',
+            navB(ctx, 'services/tools', '网络工具箱'),
+            { icon: 'latency' }
+          )
         : D('stack', renderRadarGrid(ls), D('spread', S('hint mono', pr.upd ? `最近探测 ${fclk(pr.upd)}` : ''), navB(ctx, 'services/tools', '网络工具箱')));
 
   return renderCard(cHead('多目标链路延迟探针', bd, B(pr.loading ? '探测中…' : '执行链路探针', onRun, 'btn-primary', { disabled: pr.loading })), body);

@@ -3,7 +3,7 @@
 
 import {
   h, copyText, clearEl, renderButton as mkBtn, fmtTimestamp as fmtTs,
-  fmtBytes, renderAlert, renderBadge, renderCard,
+  fmtBytes, renderAlert, renderBadge, renderCard, renderEmptyState,
 } from '../../lib/ui-kit.js';
 import { isTxPending } from '../../lib/api.js';
 import { openMihomoUpload } from '../../lib/mihomo-upload.js';
@@ -108,7 +108,7 @@ function directPanel(ctx, cfg, rp) {
 
 export async function openProxyDrawer(ctx, c, reload, ipsecOn = false, focusSub = false, track = null) {
   const rp = isReplay(ctx);
-  const body = stk(h('div', { class: 'empty-box' }, `正在加载 ${c.t}…`));
+  const body = stk(renderEmptyState(`正在加载 ${c.t}…`, '正在读取代理核心状态与订阅信息', null, { icon: 'globe' }));
   ctx.store.openDrawer(`${c.t} · 配置与启停`, body, { wide: true });
 
   const paint = async (errBanner = null, wantFocus = false) => {
@@ -163,7 +163,7 @@ export async function openProxyDrawer(ctx, c, reload, ipsecOn = false, focusSub 
         await applyCore({ action: 'fetch_sub', ...(u ? { sub_url: u } : {}) }, '拉取订阅', false, subB);
         subB.textContent = o;
       }, rp);
-      const subBox = h('div', { class: `stack sec-panel${c.rec || wantFocus ? ' sec-panel-hi' : ''}`, style: { gap: '8px' } },
+      const subBox = h('div', { class: `stack-sm sec-panel${c.rec || wantFocus ? ' sec-panel-hi' : ''}` },
         spread(rowBox(8, h('strong', { class: 'sub-head' }, c.rec ? 'Clash 订阅导入' : '订阅链接导入'), renderBadge(hasSub ? 'ok' : 'muted', hasSub ? '已绑定' : '未绑定')), d?.sub_updated_at ? muted(fmtTs(d.sub_updated_at), true) : null),
         hasSub && subPrev ? h('div', { class: 'sec-chip is-ok', title: subPrev }, subPrev) : null,
         h('div', { class: 'sec-input-row sec-sub-bar' }, subIn, subB),
@@ -304,7 +304,7 @@ export function buildEnginesCard(ctx, apps, reload, ipsecOn = false, track = nul
     return !a?.installed && Boolean(a?.has_saved_config || a?.has_sub_url || Number(a?.config_bytes || 0) > 0);
   });
   const guide = !running && !anyInstalled && !savedUninst
-    ? h('div', { class: 'row sec-panel', style: { gap: '8px' } }, renderBadge('info', '1. 一键安装内核'), muted('→'), renderBadge('info', '2. 导入订阅链接或配置'), muted('→'), renderBadge('ok', '3. 选择转发模式并启动'))
+    ? h('div', { class: 'row sec-panel' }, renderBadge('info', '1. 一键安装内核'), muted('→'), renderBadge('info', '2. 导入订阅链接或配置'), muted('→'), renderBadge('ok', '3. 选择转发模式并启动'))
     : null;
   const wrap = (fn) => (track ? track(fn) : fn());
 
@@ -346,7 +346,7 @@ export function buildEnginesCard(ctx, apps, reload, ipsecOn = false, track = nul
     const bText = !inst ? (hasSaved ? '待恢复内核' : '未安装') : run ? '运行中' : '已安装';
     const cardCls = `sec-engine-card${run ? ' is-running' : (!inst && hasSaved) ? ' is-saved' : c.rec ? ' is-rec' : ''}`;
     return h('div', { class: cardCls },
-      h('div', { class: 'stack', style: { gap: '8px' } },
+      h('div', { class: 'stack-sm' },
         spread(
           rowBox(6, h('strong', { class: 'sub-head' }, c.t), c.rec ? renderBadge('info', '推荐') : null, !inst && hasSaved ? renderBadge('ok', '已保留配置') : null),
           renderBadge(bTone, bText, run)

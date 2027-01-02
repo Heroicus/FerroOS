@@ -37,7 +37,9 @@ static bool zte_mru_ready(struct mt7996_dev *dev)
 static void zte_mru_load_state(const struct mt7996_dev *dev,
 			       struct fwk_mru_state *st)
 {
-	ferro_wifi_mru_init(st, (int8_t)clamp_t(int, mru_boot, -1, 1));
+	int8_t boot = (mru_boot == 0 || mru_boot == 1) ? (int8_t)mru_boot : -1;
+
+	ferro_wifi_mru_init(st, boot);
 	st->bss_mask = dev->zte_mru_bss;
 	st->request = dev->zte_mru_request;
 	st->ack = dev->zte_mru_ack;

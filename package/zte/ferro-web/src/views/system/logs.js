@@ -4,10 +4,10 @@
 import {
   h, copyText, createAutoRefresh, preserveUiState, clearEl as clr, patchChildren,
   renderButton as mkB, exportStamp as nowStamp, fmtBytes, renderBadge as B,
-  renderCard as C, renderDataTable as T, renderStatTile as S,
+  renderCard as C, renderDataTable as T, renderEmptyState, renderStatTile as S,
 } from '../../lib/ui-kit.js';
 import {
-  T15, ST_WRAP, syncTabQuery, hint, stk, row, hd, errRetry, mkTabs, errS,
+  T15, syncTabQuery, hint, stk, row, hd, errRetry, mkTabs, errS,
   clock, fProc, logLvl, saveTxt, sanitizeLogExport,
 } from './common.js';
 import { syslogConfigDisclosure } from './logs-config.js';
@@ -99,7 +99,7 @@ export async function logsTab(ctx, initMode = 'syslog') {
   function paintInspector(hits) {
     const picked = hits.find((x) => x.idx === selectedIdx) || hits[hits.length - 1] || null;
     if (!picked) {
-      patchChildren(inspHost, [h('div', { class: 'empty-box' }, '点击左侧任意日志行查看完整上下文')]);
+      patchChildren(inspHost, [renderEmptyState('未选中日志行', '点击左侧任意日志行查看完整上下文', null, { icon: 'terminal' })]);
       return;
     }
     selectedIdx = picked.idx;
@@ -109,7 +109,7 @@ export async function logsTab(ctx, initMode = 'syslog') {
         'div',
         { class: 'soft-panel stack' },
         hd(row(6, B(tone, badgeTxt), h('span', { class: 'mono t-micro t-muted' }, `第 #${picked.idx} 行`)), mkB('复制该行', 'btn-sm btn-ghost', () => copyText(ctx, sanitizeLogExport(picked.text), '已复制脱敏日志行'))),
-        h('pre', { class: 'code-block', style: { maxHeight: '340px' } }, sanitizeLogExport(picked.text)),
+        h('pre', { class: 'code-block log-scroll' }, sanitizeLogExport(picked.text)),
         hint(mode === 'dmesg' ? '来源：内核环形缓冲（已脱敏展示）' : '来源：系统运行日志（已脱敏展示）')
       ),
     ]);
@@ -190,7 +190,7 @@ export async function logsTab(ctx, initMode = 'syslog') {
     cBdg.textContent = hits.length === totalValid ? `${totalValid} 条` : `${hits.length} / ${totalValid} 条`;
     metaEl.textContent = `复制与导出均经统一脱敏处理${ts}`;
     if (!hits.length) {
-      patchChildren(bHost, [h('div', { class: 'empty-box' }, totalValid ? '当前分级或搜索条件下无匹配日志' : '当前暂无系统日志记录')]);
+      patchChildren(bHost, [renderEmptyState(totalValid ? '无匹配日志' : '暂无系统日志', totalValid ? '当前分级或搜索条件下无匹配日志' : '当前暂无系统日志记录', null, { icon: 'terminal' })]);
       syncNewPill();
       return;
     }
@@ -255,7 +255,7 @@ export async function logsTab(ctx, initMode = 'syslog') {
     ctx.sse?.setTopics?.([mode === 'syslog' ? 'logs' : mode]);
     if (force || cache[mode] === null) {
       const seq = ++versions[t];
-      if (!silent) { clr(bHost); bHost.appendChild(h('div', { class: 'empty-box' }, '正在读取日志数据…')); }
+      if (!silent) { clr(bHost); bHost.appendChild(renderEmptyState('正在读取日志数据…', '正在加载日志环形缓冲区与进程列表', null, { icon: 'terminal' })); }
       try {
         const path = t === 'syslog' ? 'logs' : t;
         const r = await ctx.api.get('/api/system/' + path, T15);
@@ -286,7 +286,7 @@ export async function logsTab(ctx, initMode = 'syslog') {
     onTick: () => load(mode, true, true),
   });
 
-  root.appendChild(h('div', { class: 'spread', style: ST_WRAP }, tabs.el, row(8,
+  root.appendChild(h('div', { class: 'spread' }, tabs.el, row(8,
     mkB('复制当前视图', 'btn-sm', () => copyText(ctx, expTxt(), '已复制脱敏日志内容')),
     mkB('导出日志', 'btn-sm btn-primary', () => {
       const t = expTxt();
@@ -297,7 +297,7 @@ export async function logsTab(ctx, initMode = 'syslog') {
     }))));
   root.appendChild(syslogHost);
   root.appendChild(summaryHost);
-  root.appendChild(C(hd(row(8, titleEl, cBdg), sIn), stk(12, h('div', { class: 'spread', style: ST_WRAP }, fHost, metaEl), bHost)));
+  root.appendChild(C(hd(row(8, titleEl, cBdg), sIn), stk(12, h('div', { class: 'spread' }, fHost, metaEl), bHost)));
 
   const [genRes] = await Promise.allSettled([ctx.api.get('/api/system/general', T15), load(mode, true)]);
   const genData = genRes.status === 'fulfilled' && genRes.value && typeof genRes.value === 'object' ? genRes.value : {};

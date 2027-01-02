@@ -3,7 +3,7 @@
 
 import {
   h, patchChildren, createAutoRefresh, preserveUiState, fmtBytes, fmtBitRate,
-  renderAlert, renderBadge, renderButton, renderCard, renderDataTable,
+  renderAlert, renderBadge, renderButton, renderCard, renderDataTable, renderEmptyState,
   renderField, renderMetricStrip, renderModalActions, renderSelect, renderStatTile,
 } from '../../lib/ui-kit.js';
 import { renderOverviewAppIcon } from '../../lib/brand-icons.js';
@@ -13,7 +13,7 @@ import {
 } from './live-apps-model.js';
 
 const cardHead = (title, badge, right) => h('div', { class: 'spread' },
-  h('div', { class: 'row', style: { gap: '8px' } }, h('h3', null, title), badge),
+  h('div', { class: 'row' }, h('h3', null, title), badge),
   right);
 
 const showErr = (el, title, err, retry) => {
@@ -56,10 +56,10 @@ function openOverrideModal(ctx, { app, existing, apps, queueMeta, onDone, readOn
 
   const rateBox = h('div', { class: 'stack stack-sm' },
     renderField('目标队列 (Q0~Q7)', qSel),
-    renderField('快捷限速预设', h('div', { class: 'row', style: { gap: '6px' } }, ...LIMIT_PRESETS.map((m) =>
+    renderField('快捷限速预设', h('div', { class: 'row-sm' }, ...LIMIT_PRESETS.map((m) =>
       renderButton(m ? `${m}M` : '不限速', 'btn-sm', () => { upIn.value = dnIn.value = String(m); }, { disabled: readOnly })))),
     h('div', { class: 'kv-pair-2' }, renderField('下行限速 (Mbps，0 不限)', dnIn), renderField('上行限速 (Mbps，0 不限)', upIn)));
-  const syncVis = () => { rateBox.style.display = actSel.value === 'rate_limit' ? 'flex' : 'none'; };
+  const syncVis = () => { rateBox.hidden = actSel.value !== 'rate_limit'; };
   actSel.addEventListener('change', syncVis);
   syncVis();
 
@@ -130,7 +130,7 @@ function openAppDrawer(ctx, { app, existing, apps, queueMeta, onDone, onJumpL7, 
           h('div', { class: 'adr-main' },
             h('div', null, h('div', { class: 'adr-name' }, d.name), h('div', { class: 'adr-sub mono' }, [d.ip, d.mac].filter(Boolean).join(' · ') || '--'))),
           h('div', { class: 'adr-stat mono' }, d.liveBps > 0 ? fmtBitRate(d.liveBps) : (d.bytes > 0 ? fmtBytes(d.bytes) : `${fmtCount(d.hits)} 次`))))))
-    : h('div', { class: 'empty-box' }, '当前仅统计网关聚合命中，暂无分终端明细');
+    : renderEmptyState('暂无分终端明细', '当前仅统计网关聚合命中，终端产生流量后自动列出明细', null, { icon: 'devices' });
 
   ctx.store.openDrawer(app.shortName, h('div', { class: 'stack' },
     h('div', { class: 'switch-row' },
@@ -213,7 +213,14 @@ export async function renderLiveAppsPane(ctx, readOnly, onJumpL7, queueMeta) {
       const metricOf = (app) => Number(app[key]) || 0;
       if (order !== 'auto') list.sort((a, b) => metricOf(b) - metricOf(a));
       if (!list.length) {
-        patchChildren(liveWall || wall, [h('div', { class: 'empty-box' }, apps.length ? '没有符合筛选条件的活跃应用' : '当前暂无活跃应用流量，可直接点选下方主流应用配置优先级与限速')]);
+        patchChildren(liveWall || wall, [
+          renderEmptyState(
+            apps.length ? '无符合条件的活跃应用' : '暂无活跃应用流量',
+            apps.length ? '尝试清空关键词或切换分类查看全部应用' : '当前暂无活跃应用流量，可直接点选下方主流应用配置优先级与限速',
+            null,
+            { icon: 'latency' }
+          ),
+        ]);
         return;
       }
       const peakVal = Math.max(1, ...list.map(metricOf));

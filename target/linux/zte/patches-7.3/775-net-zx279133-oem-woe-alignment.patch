@@ -71,17 +71,4 @@ index 419b6fc..6f66452 100644
 -		writel(v | BIT(22), w->base + ZX133_WOE_TIMEOUT_EN);
  		w->tkpla_initialized = true;
  	}
- 
-@@ -2598,9 +2596,9 @@ void *woe_init_all(u32 woe_id, u32 chip_id, u32 bus_type)
- 			writel(v, w->base + ZX133_WOE_CPU_DMAD_MAP);
- 		}
- 
--		/* Program HW TX doorbell trigger threshold/timeout & enable TX/RX timeouts */
--		writel(16U, w->base + ZX133_WOE_TX_TRIG_THD(ring));
--		writel(0x32U, w->base + ZX133_WOE_TX_TRIG_TO(ring));
-+		/* Program OEM TX trigger threshold (0x40) / timeout (0x1f4) & enable TX/RX timeouts */
-+		writel(0x40U, w->base + ZX133_WOE_TX_TRIG_THD(ring));
-+		writel(0x1f4U, w->base + ZX133_WOE_TX_TRIG_TO(ring));
- 		v = readl(w->base + ZX133_WOE_TIMEOUT_EN);
- 		writel(v | BIT(1U + ring) | BIT(7U + band) | BIT(10U + ring),
- 		       w->base + ZX133_WOE_TIMEOUT_EN);
+

@@ -22,7 +22,7 @@ use std::io::{Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, TcpStream, UdpSocket};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
 use zte_sqm_ctl::parse::{format_mac_str, parse_mac_str};
@@ -1425,37 +1425,6 @@ pub fn run_device_discovery_cycle(stop: &AtomicBool) {
 
 pub const DEVICE_DISCOVERY_INITIAL_DELAY_SECS: u64 = INITIAL_DISCOVERY_DELAY_SECS;
 pub const DEVICE_DISCOVERY_INTERVAL_SECS: u64 = DISCOVERY_INTERVAL_SECS;
-
-/// Condvar-paced low-priority background discovery loop (live OpenWrt only; zero busy-waiting).
-pub fn run_device_discovery_loop(
-    stop: Arc<AtomicBool>,
-    stop_signal: Arc<(Mutex<bool>, Condvar)>,
-) {
-    let wait_or_stop = |secs: u64| -> bool {
-        let (mtx, cv) = &*stop_signal;
-        let g = mtx.lock().unwrap_or_else(|e| e.into_inner());
-        if *g || stop.load(Ordering::Relaxed) {
-            return true;
-        }
-        let (g2, _) = cv
-            .wait_timeout(g, Duration::from_secs(secs))
-            .unwrap_or_else(|e| e.into_inner());
-        *g2 || stop.load(Ordering::Relaxed)
-    };
-
-    if wait_or_stop(INITIAL_DISCOVERY_DELAY_SECS) {
-        return;
-    }
-    loop {
-        if stop.load(Ordering::Relaxed) {
-            break;
-        }
-        run_device_discovery_cycle(&stop);
-        if wait_or_stop(DISCOVERY_INTERVAL_SECS) {
-            break;
-        }
-    }
-}
 
 #[cfg(test)]
 mod tests {

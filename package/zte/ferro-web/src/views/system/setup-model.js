@@ -4,6 +4,7 @@
 import { h, ponInfo, renderBadge as B } from '../../lib/ui-kit.js';
 import { svgEl } from '../../lib/dom.js';
 import { renderUiIconSvg } from '../../lib/icons.js';
+import { hasPon, hasWifi, hasNpu } from '../../lib/caps.js';
 
 export const BAD = /[\x00-\x1f\x7f"'`;$|]/;
 export const NA = '待检测';
@@ -39,7 +40,16 @@ export const WANS = [
   ['keep', '保持当前联网方式', '老用户调优或已配好上网，不断网不改动现有接入'],
   ['dhcp', '动态获取 IP (DHCP)', '沿用当前外网接口自动获取 IP 地址'],
 ];
-export const STM = {
+export function wanChoices(ponOn = true) {
+  if (ponOn) return WANS;
+  return [
+    ['eth_router', '当作二级路由使用（上级已拨号）', '网线接入 WAN 口即自动上网，适合接在现有路由器后'],
+    ['pppoe', '宽带账号拨号上网 (PPPoE)', '桥接或独立宽带线路直连，由本机直接拨号上网'],
+    WANS[2],
+    WANS[3],
+  ];
+}
+const STM = {
   optimal: ['ok', '正常'],
   warn: ['warn', '可优化'],
   critical: ['danger', '待处理'],
@@ -52,6 +62,8 @@ export const DEF = {
   wan_action: 'keep',
   eth_wan_port: 'lan1',
   disable_pon: true,
+  pon_loid: '',
+  pon_loid_password: '',
   pppoe_user: '',
   pppoe_pass: '',
   down_mbps: 1000,
@@ -96,7 +108,7 @@ export const optical = (c) => {
 export const isEth = (c) =>
   c.pon_disabled === true ||
   (c.pon_disabled == null && (c.pon_enabled === false || c.wan_mode === 'eth_wan' || c.pure_router === true || c.pon_o_state === 'DISABLED'));
-export const wanL = (c) => `以太网 WAN (${c.wan_device || 'lan1'})`;
+export const wanL = (c, ponOn = true) => `以太网 WAN (${c.wan_device || (ponOn ? 'lan1' : 'eth0')})`;
 
 const enc = new TextEncoder();
 const bLen = (v) => enc.encode(v).length;
@@ -194,75 +206,90 @@ export const isResPending = (r = {}) =>
       (Array.isArray(r.steps) && r.steps.some((s) => s?.pending === true || s?.status === 'pending'))
   );
 
-export function heroBdgs(c = {}) {
+export function heroBdgs(c = {}, caps = {}) {
+  const ponOn = hasPon(caps);
+  const wifiOn = hasWifi(caps);
+  const npuOn = hasNpu(caps);
   const rx = numF(c.pon_rx_dbm);
-  const pon = optical(c);
-  const mlo = resolveSetupMlo(c);
+  const pon = ponOn ? optical(c) : { l: '', on: false };
+  const mlo = wifiOn ? resolveSetupMlo(c) : null;
   const st = (k, v, y, n, t = 'warn') => (v == null ? B('muted', `${k} · ${NA}`) : v ? B('ok', y) : B(t, n));
   const cpu = [c.cpu_governor, c.cpu_cur_mhz ? `${c.cpu_cur_mhz} MHz` : ''].filter(Boolean).join(' · ');
-  const mloBadge = mlo.pending
-    ? B('info', 'MLO 切换中…')
-    : mlo.lastError
-      ? B('danger', 'MLO 状态异常')
-      : mlo.thirdParty
-        ? B('warn', '独立自定义 MLO')
-        : mlo.active === true && (!mlo.hasNew || mlo.managed)
-          ? B('ok', 'MLO 双频已激活')
-          : mlo.configured === true
-            ? B('info', mlo.active === false ? 'MLO 待激活' : 'MLO 已启用')
-            : !mlo.managed && mlo.requiredConfirmations.length > 0
-              ? B('warn', 'MLO 待确认')
-              : c.wifi_mlo_supported === false || (mlo.hasNew && !mlo.canEnable)
-                ? B('muted', 'MLO 暂不可用')
-                : mlo.configured === false
-                  ? B('warn', 'MLO 未开启')
-                  : B('muted', `MLO · ${NA}`);
+  const mloBadge = !wifiOn
+    ? null
+    : mlo.pending
+      ? B('info', 'MLO 切换中…')
+      : mlo.lastError
+        ? B('danger', 'MLO 状态异常')
+        : mlo.thirdParty
+          ? B('warn', '独立自定义 MLO')
+          : mlo.active === true && (!mlo.hasNew || mlo.managed)
+            ? B('ok', 'MLO 双频已激活')
+            : mlo.configured === true
+              ? B('info', mlo.active === false ? 'MLO 待激活' : 'MLO 已启用')
+              : !mlo.managed && mlo.requiredConfirmations.length > 0
+                ? B('warn', 'MLO 待确认')
+                : c.wifi_mlo_supported === false || (mlo.hasNew && !mlo.canEnable)
+                  ? B('muted', 'MLO 暂不可用')
+                  : mlo.configured === false
+                    ? B('warn', 'MLO 未开启')
+                    : B('muted', `MLO · ${NA}`);
   return [
-    isEth(c)
-      ? B(c.wan_ipv4 ? 'ok' : 'muted', wanL(c))
+    !ponOn || isEth(c)
+      ? B(c.wan_ipv4 ? 'ok' : 'muted', wanL(c, ponOn))
       : c.pon_o_state
         ? B(pon.on ? 'ok' : 'warn', `${pon.l || '光口'} ${c.pon_o_state}${rx ? ` · ${rx} dBm` : ''}`)
         : B('muted', `光口 · ${NA}`),
-    st('硬件转发', c.npu_ready, '硬件转发就绪', '硬件转发待启用', 'danger'),
-    st('无线加速', c.woe_active, '无线直通已激活', '无线直通未开启'),
+    npuOn ? st('硬件转发', c.npu_ready, '硬件转发就绪', '硬件转发待启用', 'danger') : st('流表快转', c.npu_ready ?? true, '流表快转就绪', '流表快转待启用', 'info'),
+    wifiOn ? st('无线加速', c.woe_active, '无线直通已激活', '无线直通未开启') : null,
     mloBadge,
     h('span', { class: 'badge badge-info' }, renderUiIconSvg('cpu'), cpu || `处理器 · ${NA}`),
     c.ipsec_gw_dns_active === true ? B('ok', '加密分流 DNS 保护中') : null,
-  ];
+  ].filter(Boolean);
 }
 
-export function checkForm(f, adminPwEmpty) {
+export function checkForm(f, adminPwEmpty, caps = {}) {
+  const wifiOn = hasWifi(caps);
+  const ponOn = hasPon(caps);
   if (f.wan_action === 'pppoe') {
     const u = String(f.pppoe_user || '').trim();
     if (!u) return [1, '请填写宽带拨号账号'];
     if (BAD.test(u) || BAD.test(String(f.pppoe_pass || ''))) return [1, '宽带账号或密码包含不支持的特殊字符'];
+    if (ponOn && (BAD.test(String(f.pon_loid || '')) || BAD.test(String(f.pon_loid_password || '')))) return [1, 'LOID 或认证密码包含不支持的特殊字符'];
   }
   const dn = +f.down_mbps;
   const up = +f.up_mbps;
   if (!Number.isFinite(dn) || dn < 10 || dn > 10000) return [1, '下行带宽须在 10 ~ 10000 Mbps 之间'];
   if (!Number.isFinite(up) || up < 5 || up > 10000) return [1, '上行带宽须在 5 ~ 10000 Mbps 之间'];
-  if (f.wifi_optimize) {
+  if (wifiOn && f.wifi_optimize) {
     if (!okSsid(String(f.wifi_ssid || ''))) return [2, '无线名称不得超过 32 字节且不含特殊控制字符'];
     if (!okKey(String(f.wifi_password || ''))) return [2, '无线密码长度须为 8 ~ 63 字节'];
   }
-  if (adminPwEmpty && !f.admin_same_as_wifi && f.admin_password && !okAdminPw(String(f.admin_password))) {
-    return [2, '后台管理密码长度须为 4 ~ 128 位且不含换行或空字符'];
+  if (adminPwEmpty && (wifiOn ? !f.admin_same_as_wifi : true) && f.admin_password && !okAdminPw(String(f.admin_password))) {
+    return [wifiOn ? 2 : 1, '后台管理密码长度须为 4 ~ 128 位且不含换行或空字符'];
   }
   return null;
 }
 
-export function buildApplySummary(f, nextAdminPw) {
+export function buildApplySummary(f, nextAdminPw, caps = {}) {
+  const ponOn = hasPon(caps);
+  const wifiOn = hasWifi(caps);
+  const npuOn = hasNpu(caps);
   return [
     f.wan_action === 'eth_router'
-      ? `电口纯路由模式（${String(f.eth_wan_port || 'lan1').toUpperCase()} 设为 DHCP 外网口${f.disable_pon ? '并关闭光口省电' : ''}）`
+      ? `${ponOn ? '电口纯路由模式' : '二级路由上联模式'}（${String(f.eth_wan_port || (ponOn ? 'lan1' : 'eth0')).toUpperCase()} 设为 DHCP 外网口${ponOn && f.disable_pon ? '并关闭光口省电' : ''}）`
       : f.wan_action === 'pppoe'
-        ? `PPPoE 宽带拨号（账号 ${String(f.pppoe_user || '').trim() || '沿用现有'}）`
+        ? `PPPoE 宽带拨号（账号 ${String(f.pppoe_user || '').trim() || '沿用现有'}${ponOn && String(f.pon_loid || '').trim() ? ` · LOID ${String(f.pon_loid).trim()}` : ''}）`
         : `${pName(f.profile)} (${f.down_mbps}M / ${f.up_mbps}M)`,
-    f.wifi_optimize
-      ? `Wi-Fi 7 满血信道${f.wifi_mlo ? ' + MLO 双频合一' : ''}${f.wifi_ssid ? ` · 名称「${f.wifi_ssid.trim()}」` : ''}${f.wifi_password ? ' · 更新密码' : ''}`
-      : '无线参数保持不变',
+    wifiOn
+      ? (f.wifi_optimize
+        ? `Wi-Fi 7 满血信道${f.wifi_mlo ? ' + MLO 双频合一' : ''}${f.wifi_ssid ? ` · 名称「${f.wifi_ssid.trim()}」` : ''}${f.wifi_password ? ' · 更新密码' : ''}`
+        : '无线参数保持不变')
+      : null,
     nextAdminPw ? '同步设置路由器后台管理员密码' : null,
-    f.hw_offload_optimize ? '开启有线与无线全链路硬件转发加速' : '硬件转发保持不变',
+    f.hw_offload_optimize
+      ? (npuOn ? (wifiOn ? '开启有线与无线全链路硬件转发加速' : '开启全链路有线硬件转发加速') : '开启多核流表快转加速')
+      : '转发策略保持不变',
     f.dns_optimize ? `DNS：${DNS.find((d) => d[0] === f.dns_preset)?.[1] || f.dns_preset}` : 'DNS 保持不变',
   ]
     .filter(Boolean)

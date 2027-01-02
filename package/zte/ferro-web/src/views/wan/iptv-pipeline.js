@@ -20,6 +20,7 @@ export function renderIptvPipeline(pipeHost, state) {
     msd,
     omc,
     links,
+    hasPon = true,
   } = state;
 
   const needDial = mode !== 'ipoe_bridge' || bridgeRouterIpoe;
@@ -45,8 +46,8 @@ export function renderIptvPipeline(pipeHost, state) {
 
   patchChildren(pipeHost, [
     node(
-      '1. 光口上联通道',
-      '光纤专网 VLAN',
+      hasPon ? '1. 光口上联通道' : '1. 专网上联通道',
+      hasPon ? '光纤专网 VLAN' : '上联专网 VLAN',
       `业务 VLAN ${vlanId || '--'}${mcastVlan && mcastVlan !== '0' ? ` · 组播 ${mcastVlan}` : ''}`,
       prioSub,
       'info'

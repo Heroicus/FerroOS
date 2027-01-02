@@ -10,10 +10,11 @@ import {
   renderBadge as bdg,
   renderButton as btn,
   renderDataTable as tbl,
+  renderEmptyState,
   renderField as fld,
   renderModalActions as mFoot,
 } from '../../lib/ui-kit.js';
-import { renderAppIconSvg } from '../../lib/icons.js';
+import { renderStoreCategoryIcon } from '../../lib/icons.js';
 import {
   PKG_RE,
   HTTP,
@@ -29,7 +30,7 @@ import {
   errS,
 } from './app-store-catalog.js';
 
-export async function uploadApkFile(ctx, file) {
+async function uploadApkFile(ctx, file) {
   const url = `/api/system/packages/upload?filename=${encodeURIComponent(file.name)}&size=${file.size}`;
   const res = await ctx.api.post(url, file, T180);
   if (res?.ok !== true || res.exit_code !== 0 || (res.size_bytes != null && res.size_bytes !== file.size)) {
@@ -109,7 +110,7 @@ export function openRepoModal(ctx, repos, { locked, reload, trackBusy, stk, dBtn
     '管理自定义软件源 (APK Feeds)',
     stk(
       12,
-      alrt('info', '架构兼容性说明', '请添加兼容 OpenWrt 25.12 aarch64_cortex-a53 架构的 APK 软件源索引地址，每行一条。'),
+      alrt('info', '架构兼容性说明', `请添加兼容 OpenWrt 25.12 (${ctx?.board?.capabilities?.arch || '当前设备架构'}) 的 APK 软件源索引地址，每行一条。`),
       eBox,
       fld('软件源地址列表', area, '支持 https:// 或 http:// 软件源地址，以 # 开头的注释行将被忽略'),
       repos.length ? btn('复制当前源', 'btn-sm btn-ghost', () => copyText(ctx, area.value, '已复制软件源列表')) : null
@@ -169,13 +170,13 @@ export function buildFallbackRepoList(q, items, pkgs) {
   return all.filter((r) => `${r.name} ${r.zh_name} ${r.zh_desc} ${r.version}`.toLowerCase().includes(kw));
 }
 
-export function renderPkgNameCell(r, showCore, { row, stk }) {
+function renderPkgNameCell(r, showCore, { row, stk }) {
   return row(
     10,
     h(
       'div',
       { class: 'store-icon is-svg', style: { width: '32px', height: '32px' }, 'aria-hidden': 'true' },
-      renderAppIconSvg(`${r.name} ${r.zh_name || ''}`, CATS[normCat(r.category)]?.[2] || 6, 32)
+      renderStoreCategoryIcon(`${r.name} ${r.zh_name || ''}`, normCat(r.category), 32)
     ),
     stk(
       2,
@@ -210,7 +211,7 @@ export function renderRepoSubview({
   openModal,
 }) {
   if (repoLoading && !repoCache) {
-    return h('div', { class: 'empty-box' }, '正在检索 OpenWrt aarch64 软件源仓库…');
+    return renderEmptyState('正在检索 OpenWrt 软件源仓库…', '正在拉取软件包索引与依赖清单', null, { icon: 'store' });
   }
   const baseList = repoCache || buildFallbackRepoList(q, items, pkgs);
   const filtered = baseList.filter(
@@ -224,7 +225,7 @@ export function renderRepoSubview({
         '远程软件源暂不可达，当前显示本地目录',
         h(
           'div',
-          { class: 'spread', style: { width: '100%' } },
+          { class: 'spread w-full' },
           h('span', null, repoErrorMsg ? `连接详情：${repoErrorMsg}` : '未能同步远程软件源索引，以下仅展示内置精选与已安装列表。'),
           btn('点击重试', 'btn-sm', () => onRetryRepo?.())
         )
@@ -256,7 +257,7 @@ export function renderRepoSubview({
       [
         { key: 'name', label: '软件包 / 标识', render: (x) => renderPkgNameCell(x, false, { row, stk }) },
         { key: 'version', label: '版本', mono: true },
-        { key: 'zh_desc', label: '功能说明', render: (x) => x.zh_desc || x.description || 'OpenWrt aarch64_cortex-a53 软件包' },
+        { key: 'zh_desc', label: '功能说明', render: (x) => x.zh_desc || x.description || 'OpenWrt 扩展软件包' },
         {
           key: 'act',
           label: '操作',
@@ -324,7 +325,7 @@ export function renderInstalledSubview({ items, pkgs, ql, fKw, sKw, scope, dBtn,
       )
     );
   } else if (!instCards.length) {
-    sections.push(h('div', { class: 'empty-box' }, '当前暂无已安装的扩展插件'));
+    sections.push(renderEmptyState('暂无已安装的扩展插件', '可在「精选应用」或「全部软件包」中一键安装常用工具', null, { icon: 'store' }));
   }
   return stk(14, ...sections);
 }
@@ -332,7 +333,7 @@ export function renderInstalledSubview({ items, pkgs, ql, fKw, sKw, scope, dBtn,
 export function createCompactApkStrip(ctx, { data, repos, locked, reload, trackBusy, isDisposed, showCmd, dBtn, row, stk }) {
   const { store } = ctx;
   const apkStatusHost = h('div', null);
-  const apkFileIn = h('input', { type: 'file', accept: '.apk', style: { display: 'none' } });
+  const apkFileIn = h('input', { type: 'file', accept: '.apk', hidden: true });
   let uploading = false;
 
   async function handleApkFile(file) {
@@ -340,7 +341,7 @@ export function createCompactApkStrip(ctx, { data, repos, locked, reload, trackB
     clr(apkStatusHost);
     const name = String(file.name || '').trim();
     if (!name.toLowerCase().endsWith('.apk')) {
-      apkStatusHost.appendChild(alrt('warn', '文件格式不支持', '请选择 .apk 格式的 OpenWrt aarch64_cortex-a53 软件包文件。'));
+      apkStatusHost.appendChild(alrt('warn', '文件格式不支持', '请选择 .apk 格式的 OpenWrt 软件包文件。'));
       return;
     }
     const sz = Number(file.size || 0);
@@ -380,13 +381,13 @@ export function createCompactApkStrip(ctx, { data, repos, locked, reload, trackB
     if (f) handleApkFile(f);
   });
 
-  const pickApkBtn = dBtn('上传本地 .apk', 'btn-sm btn-primary', () => { if (!locked) apkFileIn.click(); });
+  const pickApkBtn = dBtn('上传本地 .apk', 'btn-sm', () => { if (!locked) apkFileIn.click(); });
   const dropzone = h(
     'div',
     { class: 'apk-dropzone apk-dropzone-strip' },
     row(
       8,
-      bdg('muted', data.compatible || 'aarch64'),
+      bdg('muted', data.compatible || ctx?.board?.capabilities?.arch || '通用架构'),
       h('span', { class: 't-caption' }, locked ? '回放只读模式已锁定本地安装' : '拖拽本地 .apk 扩展包至此直接安装'),
       h('span', { class: 'hint mono' }, `${repos.length} 组软件源`)
     ),

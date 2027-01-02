@@ -8,6 +8,7 @@ use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
+use ferro_common::json::JsonValue;
 use zte_npu_ctl::fttr::{
     inspect_olt_ownership_with_root, probe_fttr_capabilities_with, FttrBoardId,
     FttrCapabilityMatrix, FttrSupportTier, OltOwnershipSnapshot,
@@ -294,6 +295,203 @@ fn read_netdev_driver(net_dir: &Path) -> Option<String> {
     None
 }
 
+fn infer_driver_max_mbps(driver: &str) -> u32 {
+    match driver.trim().to_ascii_lowercase().as_str() {
+        "ixgbe" | "ixgbevf" | "i40e" | "ice" | "mlx5_core" | "atlantic" | "aqc111" | "bnxt_en" => {
+            10_000
+        }
+        "r8126" | "atlantic2" => 5_000,
+        "igc" | "r8125" | "r8125b" | "r8156" | "r8156b" => 2_500,
+        _ => 1_000,
+    }
+}
+
+fn build_ports_from_nics(nics: &[DiscoveredNic]) -> (Vec<BoardPortInfo>, u8, u8) {
+    let mut ports = Vec::with_capacity(nics.len());
+    let mut eth_2p5g = 0u8;
+    let mut eth_1g = 0u8;
+    for nic in nics {
+        let max_mbps = if nic.speed_mbps > 0 {
+            nic.speed_mbps as u32
+        } else {
+            infer_driver_max_mbps(&nic.driver)
+        };
+        if max_mbps >= 2_500 {
+            eth_2p5g = eth_2p5g.saturating_add(1);
+        } else if max_mbps >= 1_000 {
+            eth_1g = eth_1g.saturating_add(1);
+        }
+        let kind = if nic.name.starts_with("sfp")
+            || matches!(
+                nic.driver.trim().to_ascii_lowercase().as_str(),
+                "ixgbe" | "i40e" | "ice" | "mlx5_core"
+            ) {
+            "sfp"
+        } else {
+            "rj45"
+        };
+        let mut p = BoardPortInfo::simple(nic.name.clone(), nic.name.to_uppercase(), kind, max_mbps);
+        p.speed_label = if max_mbps >= 10_000 {
+            "10G"
+        } else if max_mbps >= 5_000 {
+            "5G"
+        } else if max_mbps >= 2_500 {
+            "2.5G"
+        } else {
+            "1G"
+        };
+        ports.push(p);
+    }
+    (ports, eth_2p5g, eth_1g)
+}
+
+fn read_board_json_model(sysroot: Option<&Path>) -> (Option<String>, Option<String>) {
+    let path = resolve_in_sysroot(sysroot, "/etc/board.json");
+    let Ok(raw) = fs::read_to_string(&path) else {
+        return (None, None);
+    };
+    let Ok(root) = JsonValue::parse(&raw) else {
+        return (None, None);
+    };
+    let Some(model) = root.get("model") else {
+        return (None, None);
+    };
+    let id = model
+        .get_str("id")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let name = model
+        .get_str("name")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    (id, name)
+}
+
+fn probe_generic_model_name(sysroot: Option<&Path>) -> String {
+    for rel in ["/tmp/sysinfo/model", "/proc/device-tree/model"] {
+        let p = resolve_in_sysroot(sysroot, rel);
+        if let Ok(bytes) = fs::read(&p) {
+            let s = String::from_utf8_lossy(&bytes)
+                .trim_matches(|c: char| c == '\0' || c.is_whitespace())
+                .to_string();
+            if !s.is_empty() && !s.eq_ignore_ascii_case("unknown") {
+                return s;
+            }
+        }
+    }
+    if let (_, Some(name)) = read_board_json_model(sysroot) {
+        return name;
+    }
+    if let Some(dmi) = read_dmi_model_string(sysroot) {
+        return dmi;
+    }
+    if let Ok(cpuinfo) = fs::read_to_string(resolve_in_sysroot(sysroot, "/proc/cpuinfo")) {
+        for key in ["Model", "Hardware", "model name"] {
+            for line in cpuinfo.lines() {
+                if let Some((k, v)) = line.split_once(':') {
+                    if k.trim().eq_ignore_ascii_case(key) {
+                        let val = v.trim();
+                        if !val.is_empty() {
+                            return val.to_string();
+                        }
+                    }
+                }
+            }
+        }
+    }
+    "Generic Linux Device".to_string()
+}
+
+fn probe_sysroot_arch(sysroot: Option<&Path>) -> &'static str {
+    if let Ok(rel) = fs::read_to_string(resolve_in_sysroot(sysroot, "/etc/openwrt_release")) {
+        for line in rel.lines() {
+            if let Some(rest) = line.strip_prefix("DISTRIB_ARCH=") {
+                let lc = rest.trim_matches(&['\'', '"', ' ', '\t'][..]).to_ascii_lowercase();
+                if lc.contains("x86_64") {
+                    return "x86_64";
+                }
+                if lc.contains("aarch64") || lc.contains("arm64") {
+                    return "aarch64";
+                }
+                if lc.contains("riscv64") {
+                    return "riscv64";
+                }
+                if lc.contains("arm_") {
+                    return "armv7l";
+                }
+            }
+        }
+    }
+    if let Ok(cpuinfo) = fs::read_to_string(resolve_in_sysroot(sysroot, "/proc/cpuinfo")) {
+        let lc = cpuinfo.to_ascii_lowercase();
+        if lc.contains("genuineintel") || lc.contains("authenticamd") || lc.contains("x86_64") {
+            return "x86_64";
+        }
+        if lc.contains("aarch64") || lc.contains("cpu architecture: 8") {
+            return "aarch64";
+        }
+        if lc.contains("riscv") {
+            return "riscv64";
+        }
+    }
+    match std::env::consts::ARCH {
+        "x86_64" => "x86_64",
+        "aarch64" => "aarch64",
+        "riscv64" => "riscv64",
+        "arm" => "armv7l",
+        _ => "aarch64",
+    }
+}
+
+fn probe_wifi_driver(sysroot: Option<&Path>) -> &'static str {
+    let dir = resolve_in_sysroot(sysroot, "/sys/class/ieee80211");
+    let Ok(rd) = fs::read_dir(&dir) else {
+        return "none";
+    };
+    for ent in rd.flatten() {
+        let p = ent.path();
+        if !ent
+            .file_name()
+            .to_str()
+            .is_some_and(|n| n.starts_with("phy"))
+        {
+            continue;
+        }
+        if let Some(drv) = read_netdev_driver(&p) {
+            return match drv.trim().to_ascii_lowercase().as_str() {
+                "mt7996e" => "mt7996e",
+                "mt7915e" => "mt7915e",
+                "mt7921e" | "mt7921u" => "mt7921",
+                "rtw89_8852ce" | "rtw89_pci" | "rtw89" => "rtw89",
+                "ath12k_pci" | "ath12k" => "ath12k",
+                "ath11k_pci" | "ath11k_ahb" | "ath11k" => "ath11k",
+                "iwlwifi" => "iwlwifi",
+                _ => "mac80211",
+            };
+        }
+    }
+    if has_ieee80211_phy(sysroot) {
+        "mac80211"
+    } else {
+        "none"
+    }
+}
+
+fn detect_generic_crypto_backend(sysroot: Option<&Path>, aes_ni: bool) -> &'static str {
+    let path = resolve_in_sysroot(sysroot, "/proc/crypto");
+    if let Ok(text) = fs::read_to_string(&path) {
+        let detected = ferro_ipsec::status::detect_proc_crypto_backend(&text);
+        if detected != "software" {
+            return detected;
+        }
+    }
+    if aes_ni {
+        "aes_ni"
+    } else {
+        "software"
+    }
+}
+
 /// Detect AES-NI hardware acceleration from `/proc/cpuinfo` (`flags` contains `aes`) or `/proc/crypto`.
 pub fn detect_aes_ni(sysroot: Option<&Path>) -> bool {
     let root = sysroot.unwrap_or_else(|| Path::new("/"));
@@ -331,19 +529,46 @@ fn count_cpu_cores(sysroot: Option<&Path>) -> Option<u32> {
 }
 
 fn read_cpu_max_mhz(sysroot: Option<&Path>) -> Option<u32> {
-    for rel in [
-        "/sys/devices/system/cpu/cpu0/cpufreq/cpuinfo_max_freq",
-        "/sys/devices/system/cpu/cpufreq/policy0/cpuinfo_max_freq",
-        "/sys/devices/system/cpu/cpu0/cpufreq/scaling_max_freq",
-        "/sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq",
-    ] {
-        if let Ok(raw) = fs::read_to_string(resolve_in_sysroot(sysroot, rel)) {
-            if let Ok(khz) = raw.trim().parse::<u64>() {
-                if khz >= 100_000 {
-                    return Some((khz / 1000) as u32);
+    let mut best_khz = 0u64;
+    let cpufreq_dir = resolve_in_sysroot(sysroot, "/sys/devices/system/cpu/cpufreq");
+    if let Ok(rd) = fs::read_dir(&cpufreq_dir) {
+        for ent in rd.flatten() {
+            let p = ent.path();
+            for leaf in ["cpuinfo_max_freq", "scaling_max_freq"] {
+                if let Ok(raw) = fs::read_to_string(p.join(leaf)) {
+                    if let Ok(khz) = raw.trim().parse::<u64>() {
+                        if khz > best_khz {
+                            best_khz = khz;
+                        }
+                    }
                 }
             }
         }
+    }
+    let cpu_root = resolve_in_sysroot(sysroot, "/sys/devices/system/cpu");
+    if let Ok(rd) = fs::read_dir(&cpu_root) {
+        for ent in rd.flatten() {
+            let name = ent.file_name();
+            if name
+                .to_str()
+                .and_then(|s| s.strip_prefix("cpu"))
+                .is_some_and(|r| !r.is_empty() && r.bytes().all(|b| b.is_ascii_digit()))
+            {
+                let cpuf = ent.path().join("cpufreq");
+                for leaf in ["cpuinfo_max_freq", "scaling_max_freq"] {
+                    if let Ok(raw) = fs::read_to_string(cpuf.join(leaf)) {
+                        if let Ok(khz) = raw.trim().parse::<u64>() {
+                            if khz > best_khz {
+                                best_khz = khz;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if best_khz >= 100_000 {
+        return Some((best_khz / 1000) as u32);
     }
     if let Ok(cpuinfo) = fs::read_to_string(resolve_in_sysroot(sysroot, "/proc/cpuinfo")) {
         let mut max_mhz = 0u32;
@@ -536,6 +761,11 @@ impl BoardCapabilities {
         let mut compat_entries = dt_compat_entries.clone();
         if compat_entries.is_empty() && !sysinfo_board.is_empty() {
             compat_entries.push(sysinfo_board.clone());
+        }
+        if compat_entries.is_empty() {
+            if let (Some(bj_id), _) = read_board_json_model(sysroot) {
+                compat_entries.push(bj_id);
+            }
         }
 
         let mut base = Self::unknown_board();
@@ -809,28 +1039,23 @@ impl BoardCapabilities {
                 x86.cpu_opp_max_mhz = max_mhz;
             }
             x86.has_wifi = has_ieee80211_phy(sysroot);
+            if x86.has_wifi {
+                x86.wifi_driver = probe_wifi_driver(sysroot);
+                x86.wifi_chipset = x86.wifi_driver;
+                x86.wifi_standard = "Wi-Fi";
+            } else {
+                x86.wifi_driver = "none";
+                x86.wifi_chipset = "none";
+                x86.wifi_standard = "none";
+                x86.wifi_mlo_supported = false;
+            }
             x86.aes_ni = detect_aes_ni(sysroot);
             x86.crypto_backend = if x86.aes_ni { "aes_ni" } else { "software" };
             x86.discovered_nics = discover_physical_nics(sysroot);
-            x86.ports = x86
-                .discovered_nics
-                .iter()
-                .map(|nic| {
-                    let max_mbps = if nic.speed_mbps > 0 {
-                        nic.speed_mbps as u32
-                    } else {
-                        1000
-                    };
-                    let mut p = BoardPortInfo::simple(
-                        nic.name.clone(),
-                        nic.name.to_uppercase(),
-                        "rj45",
-                        max_mbps,
-                    );
-                    p.speed_label = nic.speed_cap_label();
-                    p
-                })
-                .collect();
+            let (ports, eth_2p5g, eth_1g) = build_ports_from_nics(&x86.discovered_nics);
+            x86.ports = ports;
+            x86.eth_2p5g_ports = eth_2p5g;
+            x86.eth_1g_ports = eth_1g;
             let ota_dev = detect_device(sysroot);
             if let Some(cv) = ota_dev.compat_version {
                 x86.compat_version = cv;
@@ -839,6 +1064,16 @@ impl BoardCapabilities {
                     ota_dev.flash_topology.supports_automatic_slot_rollback();
             }
             return x86;
+        }
+
+        if !matched_board {
+            if compat_entries
+                .iter()
+                .any(|c| c.trim().to_ascii_lowercase().starts_with("zte,"))
+            {
+                return Self::unknown_board();
+            }
+            return Self::generic_linux(sysroot, &compat_entries, &sysinfo_board);
         }
 
         // Cross-check live `zte-ota` flash topology / compat_version
@@ -936,7 +1171,7 @@ impl BoardCapabilities {
         }
 
         // Non-ZTE platforms MUST NEVER run ZTE-only SMAC0/FTTR/Heyang probes
-        if !base.is_zte() && base.board_id != "unknown" {
+        if !base.is_zte() {
             return base;
         }
 
@@ -1950,16 +2185,6 @@ impl BoardCapabilities {
         }
     }
 
-    pub fn realtek_taurus_generic() -> Self {
-        Self::realtek_taurus_profile(
-            "realtek-taurus",
-            "realtek,rtl9617c",
-            "Realtek Taurus (RTL9617C)",
-            true,
-            false,
-        )
-    }
-
     /// Tianyi TYFZA1 2.5G (Pango Cane FPGA FTTR OLT, Realtek RTL9617C Taurus).
     /// Physical laser: 10G-EPON (asym) / XG-PON ONLY — no GPON.
     pub fn tyfza1_2p5g() -> Self {
@@ -2143,16 +2368,138 @@ impl BoardCapabilities {
         base
     }
 
+    /// Dynamic generic Linux / OpenWrt / SBC fallback (never fakes ZTE PON/FTTR/NPU hardware).
+    pub fn generic_linux(
+        sysroot: Option<&Path>,
+        compat_entries: &[String],
+        sysinfo_board: &str,
+    ) -> Self {
+        let (bj_id, _) = read_board_json_model(sysroot);
+        let raw_compat = compat_entries
+            .first()
+            .map(String::as_str)
+            .or((!sysinfo_board.is_empty()).then_some(sysinfo_board))
+            .or(bj_id.as_deref())
+            .unwrap_or("linux,generic");
+        let slug = raw_compat
+            .split(',')
+            .next_back()
+            .unwrap_or(raw_compat)
+            .trim()
+            .replace(['_', ' '], "-")
+            .to_ascii_lowercase();
+        let board_id = if slug.is_empty() || slug == "unknown" {
+            "generic-linux".to_string()
+        } else {
+            slug
+        };
+        let arch = probe_sysroot_arch(sysroot);
+        let model = probe_generic_model_name(sysroot);
+        let cpu_cores = count_cpu_cores(sysroot).unwrap_or(1);
+        let cpu_opp_max_mhz = read_cpu_max_mhz(sysroot).unwrap_or(0);
+        let non_cma_ram_mib = read_non_cma_ram_mib(sysroot).unwrap_or(512.0);
+        let ram_mib = non_cma_ram_mib.round() as u32;
+        let aes_ni = detect_aes_ni(sysroot);
+        let crypto_backend = detect_generic_crypto_backend(sysroot, aes_ni);
+        let has_wifi = has_ieee80211_phy(sysroot);
+        let wifi_driver = if has_wifi {
+            probe_wifi_driver(sysroot)
+        } else {
+            "none"
+        };
+        let discovered_nics = discover_physical_nics(sysroot);
+        let (ports, eth_2p5g_ports, eth_1g_ports) = build_ports_from_nics(&discovered_nics);
+        let ota_dev = detect_device(sysroot);
+        let mut compat_version = "1.0".to_string();
+        let mut flash_topology = FlashTopology::BlockImageSdEmmc;
+        let mut supports_automatic_slot_rollback = false;
+        if let Some(cv) = ota_dev.compat_version {
+            compat_version = cv;
+            flash_topology = ota_dev.flash_topology;
+            supports_automatic_slot_rollback = ota_dev.flash_topology.supports_automatic_slot_rollback();
+        }
+        Self {
+            board_id,
+            compatible: raw_compat.to_string(),
+            model,
+            board_vid: None,
+            soc_family: "generic_linux",
+            soc_model: "Generic Linux",
+            target: if arch == "x86_64" {
+                "x86/64"
+            } else {
+                "generic/generic"
+            },
+            cpu_cores,
+            compat_version,
+            flash_topology,
+            supports_automatic_slot_rollback,
+            kernel_partition_bytes: KERNEL_PARTITION_BYTES,
+            fit_hard_limit_bytes: FIT_HARD_LIMIT_BYTES,
+            board_maturity: SupportLevel::Experimental,
+            ram_mib,
+            flash_mib: 0,
+            ubi_mib: 0,
+            non_cma_ram_mib,
+            tcf_pool_mib: 0,
+            cpu_opp_max_mhz,
+            hw_rate_slots_max: 0,
+            slot_33_policy: "software_tc_cake",
+            npu_backend: "software_flowtable",
+            pe_free_for_wired_offload: 0,
+            crypto_backend,
+            usb_wan_d22: SupportLevel::Unsupported,
+            usb_wan_d22_status: "not_applicable".to_string(),
+            usb_wan_d22_reason: "generic_linux_platform".to_string(),
+            fttr_uni56: SupportLevel::Unsupported,
+            fttr_vlan_aware_tx: false,
+            fttr_live_onu_verified: false,
+            fttr_matrix: FttrCapabilityMatrix::for_board(FttrBoardId::Unknown(
+                raw_compat.to_string(),
+            )),
+            olt_ownership: None,
+            nand_read_only_guard: false,
+            arch,
+            aes_ni,
+            has_pon: false,
+            pon_modes: PON_MODES_NONE,
+            pon_supports_gpon: false,
+            has_fttr: false,
+            fttr_backend: "none",
+            has_wifi,
+            pon_netdev: "",
+            pon_ifname: "",
+            has_sfp_combo: false,
+            has_usb: true,
+            has_fxs: false,
+            panel_led_supported: false,
+            wifi_driver,
+            wifi_offload: "none",
+            wifi_chipset: if has_wifi { wifi_driver } else { "none" },
+            wifi_standard: if has_wifi { "Wi-Fi" } else { "none" },
+            wifi_wfo_supported: false,
+            wifi_mlo_supported: false,
+            wifi_woe_supported: false,
+            wifi_woe_ext_desc_32b: false,
+            wifi_mru_supported: false,
+            eth_2p5g_ports,
+            eth_1g_ports,
+            lan_ifnames: LAN_PORTS_NONE,
+            ports,
+            discovered_nics,
+        }
+    }
+
     pub fn unknown_board() -> Self {
         Self {
             board_id: "unknown".to_string(),
-            compatible: "unknown".to_string(),
-            model: "Unknown ZX279133 Board".to_string(),
+            compatible: "linux,generic".to_string(),
+            model: "Unknown Generic Device".to_string(),
             board_vid: None,
-            soc_family: "zx279133",
+            soc_family: "generic_linux",
             soc_model: "unknown",
-            target: "unknown",
-            cpu_cores: 2,
+            target: "generic/unknown",
+            cpu_cores: 1,
             compat_version: "unknown".to_string(),
             flash_topology: FlashTopology::Unsupported,
             supports_automatic_slot_rollback: false,
@@ -2160,13 +2507,13 @@ impl BoardCapabilities {
             fit_hard_limit_bytes: FIT_HARD_LIMIT_BYTES,
             board_maturity: SupportLevel::Experimental,
             ram_mib: 512,
-            flash_mib: 256,
+            flash_mib: 0,
             ubi_mib: 0,
-            non_cma_ram_mib: 389.44,
+            non_cma_ram_mib: 512.0,
             tcf_pool_mib: 0,
-            cpu_opp_max_mhz: 1200,
-            hw_rate_slots_max: MAX_HW_RATE_SLOTS,
-            slot_33_policy: "reject_default",
+            cpu_opp_max_mhz: 0,
+            hw_rate_slots_max: 0,
+            slot_33_policy: "software_tc_cake",
             npu_backend: "none",
             pe_free_for_wired_offload: 0,
             crypto_backend: "software",
@@ -2181,16 +2528,20 @@ impl BoardCapabilities {
             )),
             olt_ownership: None,
             nand_read_only_guard: false,
-            arch: "aarch64",
+            arch: match std::env::consts::ARCH {
+                "x86_64" => "x86_64",
+                "riscv64" => "riscv64",
+                _ => "aarch64",
+            },
             aes_ni: false,
             has_pon: false,
-            pon_modes: PON_MODES_10G_ASYM,
+            pon_modes: PON_MODES_NONE,
             pon_supports_gpon: false,
             has_fttr: false,
             fttr_backend: "none",
             has_wifi: true,
-            pon_netdev: "pon",
-            pon_ifname: "pon",
+            pon_netdev: "",
+            pon_ifname: "",
             has_sfp_combo: false,
             has_usb: true,
             has_fxs: false,
@@ -2206,7 +2557,7 @@ impl BoardCapabilities {
             wifi_mru_supported: false,
             eth_2p5g_ports: 0,
             eth_1g_ports: 0,
-            lan_ifnames: LAN_PORTS_QUAD,
+            lan_ifnames: LAN_PORTS_NONE,
             ports: Vec::new(),
             discovered_nics: Vec::new(),
         }
@@ -2226,6 +2577,34 @@ impl BoardCapabilities {
 
     pub fn is_rockchip(&self) -> bool {
         matches!(self.soc_family, "rk3588s" | "rk3568")
+    }
+
+    pub fn has_hw_offload(&self) -> bool {
+        !matches!(self.npu_backend, "none" | "software_flowtable" | "unknown" | "")
+    }
+
+    pub fn has_npu(&self) -> bool {
+        self.has_hw_offload()
+    }
+
+    pub fn has_flow_offload(&self) -> bool {
+        !matches!(self.npu_backend, "none" | "unknown" | "")
+    }
+
+    pub fn has_bttl_sec(&self) -> bool {
+        self.crypto_backend == "bttl_sec"
+    }
+
+    pub fn has_hw_crypto(&self) -> bool {
+        !matches!(self.crypto_backend, "software" | "none" | "unknown" | "")
+    }
+
+    pub fn has_hw_rate_limit(&self) -> bool {
+        self.hw_rate_slots_max > 0
+    }
+
+    pub fn has_sqm_cake(&self) -> bool {
+        !self.is_zte() && self.board_id != "unknown"
     }
 
     /// Compact deterministic capability revision fingerprint for SSE envelopes & blackbox frames.
@@ -2297,6 +2676,7 @@ impl BoardCapabilities {
         w.kv_str("board_id", &self.board_id);
         w.kv_str("compatible", &self.compatible);
         w.kv_str("model", &self.model);
+        w.kv_str("board_name", &self.model);
         w.kv_str("arch", self.arch);
         w.kv_str("soc_family", self.soc_family);
         w.kv_str("soc_model", self.soc_model);
@@ -2374,6 +2754,13 @@ impl BoardCapabilities {
         w.kv_bool("has_fttr", self.has_fttr);
         w.kv_bool("has_wifi", self.has_wifi);
         w.kv_bool("has_wifi7_mlo", self.wifi_mlo_supported);
+        w.kv_bool("has_npu", self.has_npu());
+        w.kv_bool("has_hw_offload", self.has_hw_offload());
+        w.kv_bool("has_flow_offload", self.has_flow_offload());
+        w.kv_bool("has_bttl_sec", self.has_bttl_sec());
+        w.kv_bool("has_hw_crypto", self.has_hw_crypto());
+        w.kv_bool("has_hw_rate_limit", self.has_hw_rate_limit());
+        w.kv_bool("has_sqm_cake", self.has_sqm_cake());
         w.kv_bool("has_sfp_combo", self.has_sfp_combo);
         w.kv_bool("has_usb", self.has_usb);
         w.kv_bool("panel_led_supported", self.panel_led_supported);
@@ -2553,7 +2940,7 @@ impl TruthSnapshot {
 
         let (mem_total_kb, mem_avail_kb) = read_meminfo(sysroot);
         let zram_used_kb = read_zram_used_kb(sysroot);
-        let is_sw_flowtable = board.npu_backend == "software_flowtable";
+        let is_sw_offload = !board.has_npu();
         let (zcam_ready, zcam_used, zcam_capacity, mtk_wed, l2br) = if board.is_mtk_wed() {
             (
                 None,
@@ -2562,14 +2949,15 @@ impl TruthSnapshot {
                 read_mtk_wed_stats(sysroot),
                 crate::live_hw::L2brDebugfsState::default(),
             )
-        } else if is_sw_flowtable {
-            (
-                None,
-                None,
-                0,
-                MtkWedStats::default(),
-                crate::live_hw::L2brDebugfsState::default(),
-            )
+        } else if is_sw_offload {
+            let l2br_opt = if sysroot.is_some()
+                && resolve_in_sysroot(sysroot, "/sys/kernel/debug/zx279133-l2br").exists()
+            {
+                crate::live_hw::read_l2br_debugfs_state(sysroot)
+            } else {
+                crate::live_hw::L2brDebugfsState::default()
+            };
+            (None, None, 0, MtkWedStats::default(), l2br_opt)
         } else if board.is_realtek_taurus() {
             let (zr, zu, zc) = crate::live_hw::taurus::read_taurus_offload_summary(sysroot);
             (
@@ -2669,9 +3057,14 @@ impl TruthSnapshot {
                     ),
                 },
             )
-        } else if is_sw_flowtable {
-            // Generic x86_64 / software_flowtable platforms have no hardware NPU; Linux
-            // nf_flowtable `[OFFLOAD]` is the intended fast path and `hw_offload == 0` is Healthy.
+        } else if is_sw_offload {
+            // Generic x86_64 / ARM / software_flowtable platforms have no hardware NPU; Linux
+            // nf_flowtable `[OFFLOAD]` or software forwarding is the intended path and `hw_offload == 0` is Healthy.
+            let mode_label = if board.has_flow_offload() {
+                "nf_flowtable software offload"
+            } else {
+                "software forwarding"
+            };
             if !conntrack.complete {
                 (
                     EvidenceLevel::Unknown,
@@ -2689,8 +3082,8 @@ impl TruthSnapshot {
                         sampled_mono_ms: sampled_at_ms,
                         ttl_ms,
                         summary: format!(
-                            "x86_64 software_flowtable mode (crypto={}); conntrack scan unavailable",
-                            board.crypto_backend
+                            "{} {} mode (crypto={}); conntrack scan unavailable",
+                            board.arch, board.npu_backend, board.crypto_backend
                         ),
                     },
                 )
@@ -2711,8 +3104,8 @@ impl TruthSnapshot {
                         sampled_mono_ms: sampled_at_ms,
                         ttl_ms,
                         summary: format!(
-                            "x86_64 software_flowtable idle (0 flows, crypto={})",
-                            board.crypto_backend
+                            "{} {} idle (0 flows, crypto={})",
+                            board.arch, board.npu_backend, board.crypto_backend
                         ),
                     },
                 )
@@ -2733,7 +3126,7 @@ impl TruthSnapshot {
                         sampled_mono_ms: sampled_at_ms,
                         ttl_ms,
                         summary: format!(
-                            "Linux nf_flowtable software offload {}/{} flows (crypto={})",
+                            "Linux {mode_label} {}/{} flows (crypto={})",
                             conntrack.sw_offload, conntrack.total, board.crypto_backend
                         ),
                     },
@@ -3873,6 +4266,12 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("fa4_snap_ttl_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(dir.join("proc/net")).unwrap();
+        fs::create_dir_all(dir.join("proc/device-tree")).unwrap();
+        fs::write(
+            dir.join("proc/device-tree/compatible"),
+            b"zte,g100s-17n3\0zte,zx279133\0",
+        )
+        .unwrap();
         fs::write(
             dir.join("proc/net/nf_conntrack"),
             "ipv4 2 tcp 6 59 ESTABLISHED src=192.168.100.2 dst=1.1.1.1 sport=12345 dport=443 packets=10 bytes=1024\n",
@@ -6471,5 +6870,107 @@ mtd4: 0f5c0000 00020000 \"ubi_device\"\n";
 
         let _ = fs::remove_dir_all(&dir);
         let _ = fs::remove_dir_all(&dir_r5s);
+    }
+
+    #[test]
+    fn generic_linux_board_fallback_probes_model_nics_crypto_and_keeps_healthy_receipt() {
+        let dir = std::env::temp_dir().join(format!("fa4_snap_gen_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("etc")).unwrap();
+        fs::create_dir_all(dir.join("proc/net")).unwrap();
+        fs::create_dir_all(dir.join("sys/devices/virtual/net")).unwrap();
+        fs::create_dir_all(dir.join("sys/devices/system/cpu/cpufreq/policy0")).unwrap();
+        fs::create_dir_all(dir.join("sys/devices/system/cpu/cpufreq/policy1")).unwrap();
+        for c in 0..4u32 {
+            fs::create_dir_all(dir.join(format!("sys/devices/system/cpu/cpu{c}"))).unwrap();
+        }
+        fs::write(
+            dir.join("sys/devices/system/cpu/cpufreq/policy0/cpuinfo_max_freq"),
+            "1800000\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("sys/devices/system/cpu/cpufreq/policy1/cpuinfo_max_freq"),
+            "2400000\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("etc/board.json"),
+            r#"{"model":{"id":"radxa,rock-5b","name":"Radxa ROCK 5B"}}"#,
+        )
+        .unwrap();
+        fs::write(
+            dir.join("proc/meminfo"),
+            "MemTotal:       16384000 kB\nMemAvailable:   15000000 kB\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("proc/cpuinfo"),
+            "processor\t: 0\nCPU architecture: 8\ncpu MHz\t\t: 2400.000\n",
+        )
+        .unwrap();
+        // Offline igc (2.5G) & ixgbe (10G) NICs MUST infer hardware speeds accurately!
+        for (name, drv) in [("enp1s0", "igc"), ("enp2s0", "ixgbe")] {
+            let nd = dir.join(format!("sys/class/net/{name}"));
+            fs::create_dir_all(nd.join("device")).unwrap();
+            fs::write(nd.join("type"), "1\n").unwrap();
+            fs::write(nd.join("carrier"), "0\n").unwrap();
+            fs::write(nd.join("operstate"), "down\n").unwrap();
+            fs::write(nd.join("device/uevent"), format!("DRIVER={drv}\n")).unwrap();
+        }
+        fs::write(
+            dir.join("proc/net/nf_conntrack"),
+            "ipv4 2 tcp 6 59 ESTABLISHED src=192.168.1.2 dst=1.1.1.1 sport=1000 dport=443 packets=10 bytes=1024\n",
+        )
+        .unwrap();
+
+        let caps = BoardCapabilities::detect(Some(&dir));
+        assert_eq!(caps.board_id, "rock-5b");
+        assert_eq!(caps.model, "Radxa ROCK 5B");
+        assert_eq!(caps.soc_family, "generic_linux");
+        assert!(!caps.has_pon);
+        assert!(!caps.has_fttr);
+        assert!(!caps.has_wifi);
+        assert_eq!(caps.hw_rate_slots_max, 0);
+        assert_eq!(caps.npu_backend, "software_flowtable");
+        assert_eq!(caps.cpu_cores, 4);
+        assert_eq!(caps.cpu_opp_max_mhz, 2400);
+        assert!(!caps.has_npu());
+        assert!(!caps.has_hw_offload());
+        assert!(caps.has_flow_offload());
+        assert!(!caps.has_bttl_sec());
+        assert!(caps.has_sqm_cake());
+        assert_eq!(caps.eth_2p5g_ports, 2);
+        assert_eq!(caps.ports[0].max_mbps, 2500);
+        assert_eq!(caps.ports[1].max_mbps, 10000);
+
+        let mut cw = JsonWriter::with_capacity(2048);
+        caps.write_json(&mut cw);
+        let cap_json = cw.into_string();
+        assert!(cap_json.contains(r#""board_name":"Radxa ROCK 5B""#), "{cap_json}");
+        assert!(cap_json.contains(r#""has_npu":false"#), "{cap_json}");
+        assert!(cap_json.contains(r#""has_hw_offload":false"#), "{cap_json}");
+        assert!(cap_json.contains(r#""has_flow_offload":true"#), "{cap_json}");
+        assert!(cap_json.contains(r#""has_bttl_sec":false"#), "{cap_json}");
+        assert!(cap_json.contains(r#""has_hw_rate_limit":false"#), "{cap_json}");
+        assert!(cap_json.contains(r#""has_sqm_cake":true"#), "{cap_json}");
+
+        let snap = TruthSnapshot::collect(Some(&dir), 1, 5000, 1024);
+        assert_eq!(snap.offload_receipt.health, HealthStatus::Healthy);
+        assert_eq!(snap.offload_receipt.hw_programmed, HwProgrammed::NotApplicable);
+
+        // Capability boolean contrast on ZTE vs MTK Filogic vs x86_64 vs unknown
+        assert!(BoardCapabilities::g100s_17n3().has_bttl_sec());
+        assert!(BoardCapabilities::g100s_17n3().has_hw_rate_limit());
+        assert!(!BoardCapabilities::g100s_17n3().has_sqm_cake());
+        assert!(BoardCapabilities::bpi_r4().has_hw_offload());
+        assert!(!BoardCapabilities::bpi_r4().has_bttl_sec());
+        assert!(BoardCapabilities::bpi_r4().has_sqm_cake());
+        assert!(!BoardCapabilities::x86_64_generic().has_hw_offload());
+        assert!(BoardCapabilities::x86_64_generic().has_flow_offload());
+        assert!(!BoardCapabilities::unknown_board().is_zte());
+        assert_eq!(BoardCapabilities::unknown_board().hw_rate_slots_max, 0);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

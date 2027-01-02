@@ -17,7 +17,7 @@ use self::eeprom::{
     apply_paramtag_wifi_macs, apply_paramtag_wifi_macs_from, compute_raw_eeprom_len,
     eeprom_has_factory_macs, is_mtk_eeprom_magic, maybe_patch_placeholder_mac, mt76_eeprom_len,
 };
-use self::jffs2::extract_jffs2_file;
+use self::jffs2::{extract_jffs2_file, extract_jffs2_file_exact};
 use self::sys::{
     detect_mt791x_pci_devices_at, is_safe_rel_path, read_board_compatible_at,
     read_board_factory_mac, read_board_factory_mac_at, read_external_paramtag,
@@ -553,11 +553,22 @@ fn handle_hotplug_qcn9274(
         let Some((pbuf, _)) = slurp_mtd_by_name_at(root, part) else {
             continue;
         };
+        // Exact root-first / explicit-path pass so root `caldata` beats nested `wlan/caldata.bin`.
         for cand in &candidates {
-            if let Some(bytes) = extract_jffs2_file(&pbuf, cand) {
+            if let Some(bytes) = extract_jffs2_file_exact(&pbuf, cand) {
                 if !bytes.is_empty() {
                     extracted = Some(bytes);
                     break;
+                }
+            }
+        }
+        if extracted.is_none() {
+            for cand in &candidates {
+                if let Some(bytes) = extract_jffs2_file(&pbuf, cand) {
+                    if !bytes.is_empty() {
+                        extracted = Some(bytes);
+                        break;
+                    }
                 }
             }
         }

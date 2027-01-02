@@ -22,9 +22,9 @@ LIMIT = 15 * 1024 * 1024
 KEY = "etc/apk/keys/public-key.pem"
 OTA_KEY = "usr/share/zte-ota/keys/release-current.pub"
 SOURCE_KEY = Path(__file__).resolve().parents[2] / "package/zte/zte-core/files" / OTA_KEY
-VERSION = "6.6.0"
+VERSION = "7.0.3"
 WIRE_VERSION = VERSION
-SEQUENCE = 660
+SEQUENCE = 703
 FEED_COMPAT_PACKAGES = frozenset({
     "libxtables12", "libip4tc2", "libip6tc2",
     "libiptext0", "libiptext6-0", "libiptext-nft0",
@@ -112,6 +112,8 @@ def ota_signing():
 RELEASE_STEMS = {board.replace(",", "_"): stem
                  for board, stem in ota_signing()["ASSET_STEMS"].items()
                  if board.replace(",", "_") in BOARDS}
+BRIDGE_BOARD = "zte_g100p-17n3-256m"
+BRIDGE_COMPAT = "1.0"
 
 
 def source_public_key(path=SOURCE_KEY):
@@ -401,7 +403,30 @@ def check_lan_panel(nodes, board):
                 f"{board}: wrong SMAC{index} mapping, expected {name} / PHY {10 + index}")
 
 
+def check_ramoops(nodes):
+    ramoops = nodes.get("/reserved-memory/ramoops@91fc0000")
+    require(ramoops is not None
+            and b"ramoops" in ramoops.get("compatible", b"").split(b"\0")
+            and ramoops.get("reg") == struct.pack(">QQ", 0x91fc0000, 0x40000),
+            "Missing or invalid /reserved-memory/ramoops@91fc0000")
+    spans = []
+    for path, prop in nodes.items():
+        if not path.startswith("/reserved-memory/") or "reg" not in prop:
+            continue
+        reg = prop["reg"]
+        require(len(reg) > 0 and len(reg) % 16 == 0,
+                f"Malformed /reserved-memory reg property on {path}")
+        for start, length in struct.iter_unpack(">QQ", reg):
+            require(length > 0, f"Zero-length /reserved-memory span on {path}")
+            spans.append((start, start + length, path))
+    spans.sort()
+    for (s0, e0, p0), (s1, _e1, p1) in zip(spans, spans[1:]):
+        require(e0 <= s1,
+                f"/reserved-memory overlap between {p0} ({hex(s0)}..{hex(e0)}) and {p1} ({hex(s1)})")
+
+
 def check_dtb(nodes, board, transit):
+    check_ramoops(nodes)
     check_layout(nodes, board, transit)
     check_lan_panel(nodes, board)
     check_datapath(nodes)
@@ -538,15 +563,15 @@ def manifest(path):
     # Kernel and in-tree Linux kmods share LINUX_RELEASE for this build;
     # out-of-tree kmod-mac80211 and kmod-mt7996e
     # carry their own package release counters.
-    for name, minimum in (("kernel", 45), ("kmod-zte-npu", 45), ("kmod-zte-npu-pon", 45),
-                          ("kmod-zte-zx279201", 45), ("kmod-nf-flow", 45),
-                          ("kmod-nft-offload", 45), ("kmod-npu-tun", 45),
-                          ("kmod-fs-ksmbd", 45),
-                          ("kmod-fs-cifs", 45), ("kmod-fs-netfs", 45),
-                          ("kmod-fs-ntfs3", 45),
-                          ("kmod-mt7996e", 58), ("kmod-cfg80211", 17), ("kmod-mac80211", 17),
-                          ("wpad-openssl", 24),
-                          ("hostapd-common", 24), ("wifi-scripts", 17),
+    for name, minimum in (("kernel", 47), ("kmod-zte-npu", 47), ("kmod-zte-npu-pon", 47),
+                          ("kmod-zte-zx279201", 47), ("kmod-nf-flow", 47),
+                          ("kmod-nft-offload", 47), ("kmod-npu-tun", 47),
+                          ("kmod-fs-ksmbd", 47),
+                          ("kmod-fs-cifs", 47), ("kmod-fs-netfs", 47),
+                          ("kmod-fs-ntfs3", 47),
+                          ("kmod-mt7996e", 64), ("kmod-cfg80211", 27), ("kmod-mac80211", 27),
+                          ("wpad-openssl", 26),
+                          ("hostapd-common", 26), ("wifi-scripts", 17),
                           ("usteer", 6), ("zte-core", 1), ("ferro-web", 1),
                           ("netifd", 3), ("firewall4", 7), ("zte-pon-core", 19),
                           ("zte-pon-runtime", 16), ("zte-sqm-runtime", 22),
@@ -1218,14 +1243,16 @@ def check_feed(directory, apk, key, packages, rom_fs_digests=None):
 
 
 def check_bridge_256m(directory, unified_desc, public):
-    name = RELEASE_STEMS[BRIDGE_BOARD] + ".bin"
+    signing = ota_signing()
+    bridge_id = BRIDGE_BOARD.replace("_", ",")
+    name = signing["asset_filename"](bridge_id, unified_desc["version"])
     bridge = directory / name
     require(bridge.is_file() and not bridge.is_symlink(), f"Missing 256M OTA bridge: {bridge}")
-    bdesc = ota_signing()["verify_image"](bridge, public)
+    bdesc = signing["verify_image"](bridge, public)
     require(
         (bdesc["board"], bdesc["compat_version"], bdesc["version"],
          bdesc["build_id"], bdesc["release_sequence"]) ==
-        (BRIDGE_BOARD.replace("_", ","), BRIDGE_COMPAT, unified_desc["version"],
+        (bridge_id, BRIDGE_COMPAT, unified_desc["version"],
          unified_desc["build_id"], unified_desc["release_sequence"]),
         "256M OTA bridge metadata does not match unified 17N3 release",
     )

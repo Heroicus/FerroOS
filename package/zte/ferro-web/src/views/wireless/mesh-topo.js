@@ -4,6 +4,7 @@
 
 import { h, onEvent, renderBadge as bdg } from '../../lib/ui-kit.js';
 import { svgEl } from '../../lib/dom.js';
+import { hasFttr } from '../../lib/caps.js';
 import { UI_ICONS } from '../../lib/icons.js';
 import {
   CLI_MAX, bhOf, cliNm, cliOf, cls, fmtSpd, isCtrl, isLocalCtrl, isOn,
@@ -44,11 +45,11 @@ export function cliLink(c) {
   const explicitWifi = /^(wifi|wireless|wlan|mlo)/.test(t)
     || /^(wifi|mesh_(?:2g|5g|6g|wifi))/.test(conn)
     || /^mesh-(?:2(?:\.?4)?g?|5g|6g|wifi)$/.test(ifaceLo)
-    || /^(phy|wl|ra|ap|zte-mld)/i.test(f)
+    || /^(phy|wl|ra|ap|mld|zte-mld)/i.test(f)
     || c?.access === 'MLO' || c?.mld_sta === true || Boolean(rawStd) || Boolean(rawBand) || okR;
 
   if (explicitWired || !explicitWifi) {
-    const p = /^lan\d/i.test(f) ? f.toUpperCase() : c?.port_label || 'LAN', s = fmtSpd(spd);
+    const p = /^((?:lan|eth|sfp)\d+|en[opxs][0-9a-z]+)/i.test(f) ? f.toUpperCase() : c?.port_label || 'LAN', s = fmtSpd(spd);
     return { wifi: 0, rssi: -999, label: s ? `${p} · ${s}` : p, color: 'var(--ok)' };
   }
 
@@ -85,11 +86,17 @@ function rootPortsOf(safeCtrl, d, ov) {
   const raw = Array.isArray(ov?.home?.ports) && ov.home.ports.length ? ov.home.ports
     : Array.isArray(ov?.npu_live?.ports) && ov.npu_live.ports.length ? ov.npu_live.ports : [];
   const eth = raw
-    .filter((p) => /^lan\d+$/i.test(String(p?.name || '').trim()))
-    .map((p) => {
+    .filter((p) => {
+      const nm = String(p?.name || '').trim().toLowerCase();
+      const role = String(p?.role || '').trim().toLowerCase();
+      const kind = String(p?.kind || '').trim().toLowerCase();
+      return nm && !/^(?:wan|pon|mini_olt|conduit)$/i.test(role) && !/^(?:pon|fttr|usb)$/i.test(kind) && !/^(?:pon|fttr|usb|lo)/i.test(nm);
+    })
+    .map((p, idx) => {
       const nm = String(p.name).trim().toUpperCase();
       const up = Boolean(p.up);
-      return { name: nm, port: +nm.slice(3) || 0, up, speed_mbps: up ? +(p.speed_mbps ?? p.speed ?? 0) : 0 };
+      const mNum = nm.match(/(\d+)$/);
+      return { name: nm, port: mNum ? +mNum[1] : idx + 1, up, speed_mbps: up ? +(p.speed_mbps ?? p.speed ?? 0) : 0 };
     })
     .sort((a, b) => a.port - b.port);
   return { ports: eth, port_count: eth.length, ports_up: eth.filter((p) => p.up).length };
@@ -393,10 +400,12 @@ export function svgTopo(ctx, topo, expSet, onToggle, d, arch, aCfg, ro, reload, 
     }
   }
 
+  const caps = ctx?.board?.capabilities || ctx?.store?.getState?.()?.overview?.capabilities || {};
+  const fttrCap = hasFttr(caps);
   const leg = (col, l, ds) => h('span', { class: 'row hint', style: { gap: '5px' } }, h('i', { class: 'mesh-legend-line', style: { borderTopColor: col, borderTopStyle: ds ? 'dashed' : 'solid' } }), l);
   return cls('stack',
     h('div', { class: 'topo-scroll-pane mesh-topo-box' }, svg),
-    spr(8, row(12, leg('var(--accent)', 'FTTR 光纤 / 主路由'), leg('var(--ok)', '有线回程'), leg('var(--warn)', '无线 / 待纳管', 1)),
-      cliErr ? h('span', { class: 'hint' }, `终端暂不可用（${cliErr}）`) : !kids.length ? h('span', { class: 'hint' }, '暂无子路由，网线/光纤直连或点击「+ 添加节点」即可扩展。') : null)
+    spr(8, row(12, leg('var(--accent)', fttrCap ? 'FTTR 光纤 / 主路由' : '主路由'), leg('var(--ok)', '有线回程'), leg('var(--warn)', '无线 / 待纳管', 1)),
+      cliErr ? h('span', { class: 'hint' }, `终端暂不可用（${cliErr}）`) : !kids.length ? h('span', { class: 'hint' }, fttrCap ? '暂无子路由，网线/光纤直连或点击「+ 添加节点」即可扩展。' : '暂无子节点，网线直连或点击「+ 添加节点」即可扩展。') : null)
   );
 }

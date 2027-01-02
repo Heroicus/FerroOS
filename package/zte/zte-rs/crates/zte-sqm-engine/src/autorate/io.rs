@@ -293,26 +293,27 @@ impl SeddrMmap {
     }
 }
 
-/// Detect the active non-tunnel L3 WAN interface (e.g. `pppoe-wan`, `pon.41`, `lan2`)
-/// from `/proc/net/route` / `/proc/net/ipv6_route` so `IcmpProber` binds directly to WAN
-/// via `SO_BINDTODEVICE` and bypasses `xfrm0` / TPROXY policy routing.
-pub fn detect_active_l3_wan_if(root_override: Option<&Path>) -> Option<String> {
-    let is_excluded = |dev: &str| {
-        dev.is_empty()
-            || dev.len() >= 16
-            || dev == "lo"
-            || dev == "br-lan"
-            || dev.starts_with("lan_")
-            || dev.starts_with("xfrm")
-            || dev.starts_with("tun")
-            || dev.starts_with("utun")
-            || dev.starts_with("mihomo")
-            || dev.starts_with("tailscale")
-            || dev.starts_with("zt")
-            || dev.starts_with("zx201")
-            || dev.starts_with("fttr")
-    };
+fn is_excluded_wan_if(dev: &str) -> bool {
+    dev.is_empty()
+        || dev.len() >= 16
+        || dev == "lo"
+        || dev == "br-lan"
+        || dev.starts_with("lan_")
+        || dev.starts_with("xfrm")
+        || dev.starts_with("tun")
+        || dev.starts_with("utun")
+        || dev.starts_with("mihomo")
+        || dev.starts_with("tailscale")
+        || dev.starts_with("zt")
+        || dev.starts_with("zx201")
+        || dev.starts_with("fttr")
+}
 
+/// Detect active non-tunnel L3 WAN interfaces independently per address family (`(v4_if, v6_if)`)
+/// from `/proc/net/route` and `/proc/net/ipv6_route` so split-stack IPv4/IPv6 WANs bind
+/// `IcmpProber` sockets to their true egress device without breaking cross-family probing.
+pub fn detect_active_l3_wan_ifs(root_override: Option<&Path>) -> (Option<String>, Option<String>) {
+    let mut v4_if = None;
     let v4_path = resolve_sys_path(root_override, "/proc/net/route");
     if let Ok(text) = fs::read_to_string(&v4_path) {
         for line in text.lines().skip(1) {
@@ -321,15 +322,17 @@ pub fn detect_active_l3_wan_if(root_override: Option<&Path>) -> Option<String> {
             let Some(dest) = cols.next() else { continue };
             let _gw = cols.next();
             let Some(flags_hex) = cols.next() else { continue };
-            if dest == "00000000" && !is_excluded(iface) {
+            if dest == "00000000" && !is_excluded_wan_if(iface) {
                 let flags = u32::from_str_radix(flags_hex, 16).unwrap_or(0);
                 if (flags & 0x1) != 0 {
-                    return Some(iface.to_string());
+                    v4_if = Some(iface.to_string());
+                    break;
                 }
             }
         }
     }
 
+    let mut v6_if = None;
     let v6_path = resolve_sys_path(root_override, "/proc/net/ipv6_route");
     if let Ok(text) = fs::read_to_string(&v6_path) {
         for line in text.lines() {
@@ -337,17 +340,26 @@ pub fn detect_active_l3_wan_if(root_override: Option<&Path>) -> Option<String> {
             if cols.len() >= 10
                 && cols[0] == "00000000000000000000000000000000"
                 && cols[1] == "00"
-                && !is_excluded(cols[9])
+                && !is_excluded_wan_if(cols[9])
             {
                 let flags = u32::from_str_radix(cols[8], 16).unwrap_or(0);
                 // RTF_UP = 0x0001, exclude RTF_REJECT (0x0200)
                 if (flags & 0x1) != 0 && (flags & 0x0200) == 0 {
-                    return Some(cols[9].to_string());
+                    v6_if = Some(cols[9].to_string());
+                    break;
                 }
             }
         }
     }
-    None
+    (v4_if, v6_if)
+}
+
+/// Detect the active non-tunnel L3 WAN interface (e.g. `pppoe-wan`, `pon.41`, `lan2`)
+/// from `/proc/net/route` / `/proc/net/ipv6_route` so `IcmpProber` binds directly to WAN
+/// via `SO_BINDTODEVICE` and bypasses `xfrm0` / TPROXY policy routing.
+pub fn detect_active_l3_wan_if(root_override: Option<&Path>) -> Option<String> {
+    let (v4, v6) = detect_active_l3_wan_ifs(root_override);
+    v4.or(v6)
 }
 
 /// Per-reflector ICMP Timestamp (Type 13/14) capability state.
@@ -367,7 +379,7 @@ fn utc_midnight_ms() -> u32 {
 }
 
 /// Dual-stack IPv4/IPv6 concurrent ICMP Echo + ICMP Timestamp (Type 13/14 OWD) prober
-/// with graceful `SO_BINDTODEVICE` binding to the active WAN interface.
+/// with per-family `SO_BINDTODEVICE` binding to active IPv4/IPv6 WAN interfaces.
 pub struct IcmpProber {
     fd4: c_int,
     raw4: bool,
@@ -376,27 +388,47 @@ pub struct IcmpProber {
     raw6: bool,
     ts_cap: [TsCap; MAX_REFLECTORS],
     ts_misses: [u8; MAX_REFLECTORS],
-    wan_if: [u8; 16],
-    wan_if_len: usize,
+    wan_if4: [u8; 16],
+    wan_if4_len: usize,
+    wan_if6: [u8; 16],
+    wan_if6_len: usize,
+    last_sent_count: usize,
+}
+
+fn encode_if_buf(wan_if: Option<&str>) -> ([u8; 16], usize) {
+    let mut dev_buf = [0u8; 16];
+    let dev_len = match wan_if.map(str::trim).filter(|s| !s.is_empty() && s.len() < 16) {
+        Some(s) => {
+            dev_buf[..s.len()].copy_from_slice(s.as_bytes());
+            s.len()
+        }
+        None => 0,
+    };
+    (dev_buf, dev_len)
 }
 
 impl IcmpProber {
     pub fn open(need_v4: bool, need_v6: bool) -> Self {
-        Self::open_with_wan(need_v4, need_v6, None)
+        Self::open_with_wan_families(need_v4, need_v6, None, None)
     }
 
     pub fn open_with_wan(need_v4: bool, need_v6: bool, wan_if: Option<&str>) -> Self {
-        let mut dev_buf = [0u8; 16];
-        let dev_len = match wan_if.map(str::trim).filter(|s| !s.is_empty() && s.len() < 16) {
-            Some(s) => {
-                dev_buf[..s.len()].copy_from_slice(s.as_bytes());
-                s.len()
-            }
-            None => 0,
-        };
-        let bind_opt = (dev_len > 0).then(|| &dev_buf[..=dev_len]);
+        Self::open_with_wan_families(need_v4, need_v6, wan_if, wan_if)
+    }
+
+    pub fn open_with_wan_families(
+        need_v4: bool,
+        need_v6: bool,
+        wan_if4: Option<&str>,
+        wan_if6: Option<&str>,
+    ) -> Self {
+        let (buf4, len4) = encode_if_buf(wan_if4);
+        let (buf6, len6) = encode_if_buf(wan_if6);
+        let bind4 = (len4 > 0).then(|| &buf4[..=len4]);
+        let bind6 = (len6 > 0).then(|| &buf6[..=len6]);
+
         let (fd4, raw4) = if need_v4 {
-            open_icmp_socket(false, bind_opt)
+            open_icmp_socket(false, bind4)
         } else {
             (-1, false)
         };
@@ -405,13 +437,13 @@ impl IcmpProber {
                 // Already raw IPv4 ICMP socket: handles both Type 8/0 and Type 13/14 directly.
                 -1
             } else {
-                open_icmp_raw_v4_socket(bind_opt)
+                open_icmp_raw_v4_socket(bind4)
             }
         } else {
             -1
         };
         let (fd6, raw6) = if need_v6 {
-            open_icmp_socket(true, bind_opt)
+            open_icmp_socket(true, bind6)
         } else {
             (-1, false)
         };
@@ -423,45 +455,83 @@ impl IcmpProber {
             raw6,
             ts_cap: [TsCap::Unknown; MAX_REFLECTORS],
             ts_misses: [0; MAX_REFLECTORS],
-            wan_if: dev_buf,
-            wan_if_len: dev_len,
+            wan_if4: buf4,
+            wan_if4_len: len4,
+            wan_if6: buf6,
+            wan_if6_len: len6,
+            last_sent_count: 0,
         }
     }
 
-    pub fn bound_wan_if(&self) -> Option<&str> {
-        if self.wan_if_len == 0 {
+    pub fn bound_wan_ifs(&self) -> (Option<&str>, Option<&str>) {
+        let v4 = if self.wan_if4_len == 0 {
             None
         } else {
-            std::str::from_utf8(&self.wan_if[..self.wan_if_len]).ok()
+            std::str::from_utf8(&self.wan_if4[..self.wan_if4_len]).ok()
+        };
+        let v6 = if self.wan_if6_len == 0 {
+            None
+        } else {
+            std::str::from_utf8(&self.wan_if6[..self.wan_if6_len]).ok()
+        };
+        (v4, v6)
+    }
+
+    pub fn bound_wan_if(&self) -> Option<&str> {
+        let (v4, v6) = self.bound_wan_ifs();
+        v4.or(v6)
+    }
+
+    pub fn last_sent_count(&self) -> usize {
+        self.last_sent_count
+    }
+
+    /// Update `SO_BINDTODEVICE` on IPv4/IPv6 sockets independently if WAN interfaces changed.
+    pub fn sync_wan_ifs(&mut self, wan_if4: Option<&str>, wan_if6: Option<&str>) {
+        let norm4 = wan_if4
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && s.len() < 16);
+        let norm6 = wan_if6
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && s.len() < 16);
+        let (changed4, changed6) = {
+            let (cur4, cur6) = self.bound_wan_ifs();
+            (norm4 != cur4, norm6 != cur6)
+        };
+        if changed4 {
+            let (buf4, len4) = encode_if_buf(norm4);
+            self.wan_if4 = buf4;
+            self.wan_if4_len = len4;
+            let bind_opt = if len4 > 0 {
+                Some(&self.wan_if4[..=len4])
+            } else {
+                Some(&b"\0"[..])
+            };
+            if self.fd4 >= 0 {
+                bind_socket_to_device_best_effort(self.fd4, bind_opt);
+            }
+            if self.fd4_ts >= 0 {
+                bind_socket_to_device_best_effort(self.fd4_ts, bind_opt);
+            }
+        }
+        if changed6 {
+            let (buf6, len6) = encode_if_buf(norm6);
+            self.wan_if6 = buf6;
+            self.wan_if6_len = len6;
+            let bind_opt = if len6 > 0 {
+                Some(&self.wan_if6[..=len6])
+            } else {
+                Some(&b"\0"[..])
+            };
+            if self.fd6 >= 0 {
+                bind_socket_to_device_best_effort(self.fd6, bind_opt);
+            }
         }
     }
 
     /// Update `SO_BINDTODEVICE` on existing/newly-opened sockets if the active WAN interface changed.
     pub fn sync_wan_if(&mut self, wan_if: Option<&str>) {
-        let norm = wan_if.map(str::trim).filter(|s| !s.is_empty() && s.len() < 16);
-        if norm == self.bound_wan_if() {
-            return;
-        }
-        self.wan_if = [0u8; 16];
-        self.wan_if_len = 0;
-        if let Some(s) = norm {
-            self.wan_if[..s.len()].copy_from_slice(s.as_bytes());
-            self.wan_if_len = s.len();
-        }
-        let bind_opt = if self.wan_if_len > 0 {
-            Some(&self.wan_if[..=self.wan_if_len])
-        } else {
-            Some(&b"\0"[..])
-        };
-        if self.fd4 >= 0 {
-            bind_socket_to_device_best_effort(self.fd4, bind_opt);
-        }
-        if self.fd4_ts >= 0 {
-            bind_socket_to_device_best_effort(self.fd4_ts, bind_opt);
-        }
-        if self.fd6 >= 0 {
-            bind_socket_to_device_best_effort(self.fd6, bind_opt);
-        }
+        self.sync_wan_ifs(wan_if, wan_if);
     }
 
     pub fn has_any(&self) -> bool {
@@ -473,17 +543,18 @@ impl IcmpProber {
     }
 
     pub fn retry(&mut self, need_v4: bool, need_v6: bool) {
-        let bind_opt = (self.wan_if_len > 0).then(|| &self.wan_if[..=self.wan_if_len]);
+        let bind4 = (self.wan_if4_len > 0).then(|| &self.wan_if4[..=self.wan_if4_len]);
+        let bind6 = (self.wan_if6_len > 0).then(|| &self.wan_if6[..=self.wan_if6_len]);
         if need_v4 && self.fd4 < 0 {
-            let (fd, raw) = open_icmp_socket(false, bind_opt);
+            let (fd, raw) = open_icmp_socket(false, bind4);
             self.fd4 = fd;
             self.raw4 = raw;
             if !raw && self.fd4_ts < 0 {
-                self.fd4_ts = open_icmp_raw_v4_socket(bind_opt);
+                self.fd4_ts = open_icmp_raw_v4_socket(bind4);
             }
         }
         if need_v6 && self.fd6 < 0 {
-            let (fd, raw) = open_icmp_socket(true, bind_opt);
+            let (fd, raw) = open_icmp_socket(true, bind6);
             self.fd6 = fd;
             self.raw6 = raw;
         }
@@ -500,8 +571,8 @@ impl IcmpProber {
     }
 
     /// Probe all configured reflectors concurrently (single burst + shared `poll` window),
-    /// using ICMP Timestamp Type 13/14 OWD when supported and falling back to ICMP Echo RTT.
-    pub fn probe_concurrent(
+    /// returning `(samples, sample_count, probes_sent_count)`.
+    pub fn probe_concurrent_with_sent(
         &mut self,
         reflectors: &[Option<ReflectorAddr>; MAX_REFLECTORS],
         refl_cnt: usize,
@@ -509,11 +580,12 @@ impl IcmpProber {
         base_seq: u16,
         timeout_ms: u32,
         stop: &AtomicBool,
-    ) -> ([ReflectorSample; MAX_REFLECTORS], usize) {
+    ) -> ([ReflectorSample; MAX_REFLECTORS], usize, usize) {
         let cnt = refl_cnt.min(MAX_REFLECTORS);
         let mut out = [ReflectorSample::default(); MAX_REFLECTORS];
         if cnt == 0 || !self.has_any() {
-            return (out, 0);
+            self.last_sent_count = 0;
+            return (out, 0, 0);
         }
 
         let ts_fd = self.ts_raw_fd();
@@ -613,8 +685,9 @@ impl IcmpProber {
             }
         }
 
+        self.last_sent_count = active_targets;
         if active_targets == 0 {
-            return (out, cnt);
+            return (out, cnt, 0);
         }
 
         let deadline = batch_start.saturating_add((timeout_ms.clamp(50, 750) as u64) * 1_000_000);
@@ -781,6 +854,23 @@ impl IcmpProber {
             }
         }
 
+        (out, cnt, active_targets)
+    }
+
+    /// Probe all configured reflectors concurrently (single burst + shared `poll` window),
+    /// using ICMP Timestamp Type 13/14 OWD when supported and falling back to ICMP Echo RTT.
+    pub fn probe_concurrent(
+        &mut self,
+        reflectors: &[Option<ReflectorAddr>; MAX_REFLECTORS],
+        refl_cnt: usize,
+        ident: u16,
+        base_seq: u16,
+        timeout_ms: u32,
+        stop: &AtomicBool,
+    ) -> ([ReflectorSample; MAX_REFLECTORS], usize) {
+        let (out, cnt, _) = self.probe_concurrent_with_sent(
+            reflectors, refl_cnt, ident, base_seq, timeout_ms, stop,
+        );
         (out, cnt)
     }
 

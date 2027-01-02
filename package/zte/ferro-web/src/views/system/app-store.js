@@ -22,9 +22,9 @@ import {
 
 export async function renderAppStoreTab(ctx, reload, stateRef = {}, helpers = {}) {
   const { api, store } = ctx;
-  const stk = helpers.stk || ((g, ...k) => h('div', { class: 'stack', style: { gap: `${g}px` } }, ...k));
-  const row = helpers.row || ((g, ...k) => h('div', { class: 'row', style: { gap: `${g}px` } }, ...k));
-  const hd = helpers.headRow || ((l, r) => h('div', { class: 'spread', style: { width: '100%' } }, l, r));
+  const stk = helpers.stk || ((g, ...k) => h('div', { class: g <= 4 ? 'stack-xs' : g <= 8 ? 'stack-sm' : g >= 16 ? 'stack-lg' : 'stack' }, ...k));
+  const row = helpers.row || ((g, ...k) => h('div', { class: g <= 4 ? 'row-xs' : g <= 6 ? 'row-sm' : 'row' }, ...k));
+  const hd = helpers.headRow || ((l, r) => h('div', { class: 'spread w-full' }, l, r));
 
   const [pS, cS] = await Promise.allSettled([api.get('/api/system/packages', T60), api.get('/api/system/app-config?app=all', T60)]);
   if (pS.status === 'rejected') {
@@ -45,7 +45,8 @@ export async function renderAppStoreTab(ctx, reload, stateRef = {}, helpers = {}
   const instSet = new Set(pkgMap.keys());
   const rtMap = new Map(rtApps.map((a) => [String(a.id || ''), a]));
 
-  const items = mergeStoreItems({ pkgs, rawCat, rtApps, pkgMap, instSet, rtMap });
+  const caps = ctx?.board?.capabilities || ctx?.store?.getState?.()?.capabilities || {};
+  const items = mergeStoreItems({ pkgs, rawCat, rtApps, pkgMap, instSet, rtMap, caps });
   const instItemsN = items.filter((x) => x.installed).length;
   const runN = items.filter((x) => x.running).length;
   let viewTab = ['featured', 'repo', 'installed'].includes(stateRef.storeViewTab) ? stateRef.storeViewTab : 'featured';
@@ -80,7 +81,7 @@ export async function renderAppStoreTab(ctx, reload, stateRef = {}, helpers = {}
     let open = true;
     const pre = h('pre', { class: 'code-block log-scroll' }, txt);
     const tog = btn('收起日志', 'btn-sm btn-ghost', () => { open = !open; pre.hidden = !open; tog.textContent = open ? '收起日志' : '展开日志'; });
-    cmdHost.appendChild(h('div', { class: 'soft-panel stack', style: { gap: '8px' } }, hd(bdg(tone, title), row(6, tog, btn('关闭', 'btn-sm btn-ghost', () => clr(cmdHost)))), pre));
+    cmdHost.appendChild(h('div', { class: 'soft-panel stack-sm' }, hd(bdg(tone, title), row(6, tog, btn('关闭', 'btn-sm btn-ghost', () => clr(cmdHost)))), pre));
   }
 
   async function pkgOp(b, action, spec, okMsg) {
@@ -214,7 +215,7 @@ export async function renderAppStoreTab(ctx, reload, stateRef = {}, helpers = {}
       } else {
         const goRepo = () => { viewTab = 'repo'; stateRef.storeViewTab = 'repo'; topTabs.setActive('repo'); renderFilterRow(); queryRepoCatalog(q); };
         const directBtn = q && PKG_RE.test(q) && !instSet.has(q) ? dBtn(`搜索并安装「${q}」`, 'btn-sm btn-primary', goRepo) : btn('切至全量仓库检索', 'btn-sm btn-primary', goRepo);
-        mainHost.appendChild(h('div', { class: 'soft-panel spread' }, h('span', { class: 'hint' }, q ? `应用市场未命中「${q}」，可在 OpenWrt aarch64 全量仓库中实时检索安装。` : '当前分类下暂无插件。'), directBtn));
+        mainHost.appendChild(h('div', { class: 'soft-panel spread' }, h('span', { class: 'hint' }, q ? `应用市场未命中「${q}」，可在 OpenWrt 全量仓库中实时检索安装。` : '当前分类下暂无插件。'), directBtn));
       }
       return;
     }
@@ -239,7 +240,7 @@ export async function renderAppStoreTab(ctx, reload, stateRef = {}, helpers = {}
   });
   qIn.value = sKw;
 
-  const sBtn = dBtn('搜索', 'btn-sm btn-primary', async () => {
+  const sBtn = dBtn('搜索', 'btn-sm btn-soft', async () => {
     clearTimeout(sTm);
     const q = qIn.value.trim();
     if (viewTab !== 'repo') { viewTab = 'repo'; stateRef.storeViewTab = 'repo'; topTabs.setActive('repo'); renderFilterRow(); }
@@ -291,7 +292,7 @@ export async function renderAppStoreTab(ctx, reload, stateRef = {}, helpers = {}
   const root = stk(
     14,
     renderCard(
-      hd(row(8, h('h3', null, '软件商店'), bdg(runN > 0 ? 'ok' : 'info', cfgErr ? `已装 ${instItemsN} 款` : `已装 ${instItemsN} 款 · 运行中 ${runN} 款`)), row(6, repoMgrBtn, updBtn)),
+      hd(bdg(runN > 0 ? 'ok' : 'info', cfgErr ? `已装 ${instItemsN} 款` : `已装 ${instItemsN} 款 · 运行中 ${runN} 款`), row(6, repoMgrBtn, updBtn)),
       stk(
         10,
         locked ? alrt('info', '只读回放模式', '当前处于回放查看模式，已锁定安装、配置与卸载操作。') : null,

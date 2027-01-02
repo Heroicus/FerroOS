@@ -162,35 +162,102 @@ fn resolve_sys_device(root: &Path, devpath: &str) -> PathBuf {
     fs::canonicalize(&raw).unwrap_or(raw)
 }
 
-fn detect_board_5g_caps(root: &Path) -> (bool, bool) {
-    // Returns (supports_160mhz, supports_eht)
-    let board_path = root.join("etc/board.json");
-    let Ok(raw) = fs::read_to_string(board_path) else {
-        return (true, true);
-    };
-    let Ok(doc) = JsonValue::parse(&raw) else {
-        return (true, true);
-    };
+fn parse_5g_band_caps(entry: &JsonValue) -> (bool, bool) {
     let mut supports_160 = false;
     let mut supports_eht = false;
-    if let Some(wlans) = doc.get_obj("wlan") {
-        for (_phy, entry) in wlans {
-            if let Some(b5) = entry
-                .get("info")
-                .and_then(|i| i.get("bands"))
-                .and_then(|b| b.get("5G"))
-            {
-                if b5.get_u64("max_width").unwrap_or(0) >= 160 {
-                    supports_160 = true;
+    if let Some(b5) = entry
+        .get("info")
+        .and_then(|i| i.get("bands"))
+        .and_then(|b| b.get("5G"))
+    {
+        if b5.get_u64("max_width").unwrap_or(0) >= 160 {
+            supports_160 = true;
+        }
+        if let Some(modes) = b5.get_array("modes") {
+            for m in modes {
+                if let Some(ms) = m.as_str() {
+                    if ms.ends_with("160") {
+                        supports_160 = true;
+                    }
+                    if ms.starts_with("EHT") {
+                        supports_eht = true;
+                    }
                 }
-                if let Some(modes) = b5.get_array("modes") {
-                    for m in modes {
-                        if let Some(ms) = m.as_str() {
-                            if ms.ends_with("160") {
-                                supports_160 = true;
-                            }
-                            if ms.starts_with("EHT") {
-                                supports_eht = true;
+            }
+        }
+    }
+    (supports_160, supports_eht)
+}
+
+fn infer_target_phy<'a>(opts: &'a HotplugMacOptions) -> Option<&'a str> {
+    if !opts.devicename.is_empty() {
+        return Some(opts.devicename.as_str());
+    }
+    if let Some(last) = opts.devpath.trim_end_matches('/').rsplit('/').next() {
+        if last.starts_with("phy") && last.len() > 3 && last[3..].bytes().all(|b| b.is_ascii_digit())
+        {
+            return Some(last);
+        }
+    }
+    None
+}
+
+fn probe_iw_phy_5g_caps(root: &Path, phy: &str) -> (bool, bool) {
+    if phy.is_empty() {
+        return (false, false);
+    }
+    let iw_bin = if root == Path::new("/") {
+        Some(PathBuf::from("iw"))
+    } else {
+        ["usr/sbin/iw", "usr/bin/iw", "sbin/iw"]
+            .iter()
+            .map(|rel| root.join(rel))
+            .find(|p| p.is_file())
+    };
+    let Some(bin) = iw_bin else {
+        return (false, false);
+    };
+    let Ok(out) = Command::new(bin).args(["phy", phy, "info"]).output() else {
+        return (false, false);
+    };
+    if !out.status.success() {
+        return (false, false);
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let s160 = text.contains("160 MHz") || text.contains("Supported Channel Width: 160");
+    let eht = text.contains("EHT IEs") || text.contains("EHT capabilities");
+    (s160, eht)
+}
+
+fn detect_phy_5g_caps(
+    root: &Path,
+    target_phy: Option<&str>,
+    bdf: &str,
+    allow_plus_suffix: bool,
+) -> (bool, bool) {
+    // Returns (supports_160mhz, supports_eht); fail closed to (false, false) when
+    // board.json is absent/invalid and never pool capabilities across unrelated PHYs.
+    let mut supports_160 = false;
+    let mut supports_eht = false;
+    let mut matched_board = false;
+
+    let board_path = root.join("etc/board.json");
+    if let Ok(raw) = fs::read_to_string(board_path) {
+        if let Ok(doc) = JsonValue::parse(&raw) {
+            if let Some(wlans) = doc.get_obj("wlan") {
+                if let Some(phy) = target_phy {
+                    if let Some((_, entry)) = wlans.iter().find(|(k, _)| k == phy) {
+                        (supports_160, supports_eht) = parse_5g_band_caps(entry);
+                        matched_board = true;
+                    }
+                }
+                if !matched_board && !bdf.is_empty() {
+                    for (_phy, entry) in wlans {
+                        if let Some(p) = entry.get_str("path") {
+                            if path_matches_bdf(p, bdf, allow_plus_suffix) {
+                                let (c160, ceht) = parse_5g_band_caps(entry);
+                                supports_160 |= c160;
+                                supports_eht |= ceht;
                             }
                         }
                     }
@@ -198,6 +265,15 @@ fn detect_board_5g_caps(root: &Path) -> (bool, bool) {
             }
         }
     }
+
+    if !supports_160 {
+        if let Some(phy) = target_phy {
+            let (iw_160, iw_eht) = probe_iw_phy_5g_caps(root, phy);
+            supports_160 |= iw_160;
+            supports_eht |= iw_eht;
+        }
+    }
+
     (supports_160, supports_eht)
 }
 
@@ -408,13 +484,22 @@ pub fn execute(opts: &HotplugMacOptions) -> Result<HotplugMacReport, String> {
     }
 
     let factory_mac = resolve_factory_mac(opts);
-    let (supports_160, supports_eht) = detect_board_5g_caps(&opts.root);
-    let is_wifi7_device = supports_eht
-        || effective_driver == HotplugDriver::Ath12k
-        || matches!(
-            device.as_deref().map(|s| s.to_ascii_lowercase()).as_deref(),
-            Some("0x7990" | "0x7991" | "0x7992" | "0x7993")
-        );
+    let target_phy = infer_target_phy(opts);
+    let (supports_160, supports_eht) = detect_phy_5g_caps(
+        &opts.root,
+        target_phy,
+        &bdf,
+        effective_driver == HotplugDriver::Mt76,
+    );
+    let dev_lower = device.as_deref().map(|s| s.to_ascii_lowercase());
+    let is_wifi7_device = if effective_driver == HotplugDriver::Ath12k {
+        true
+    } else if matches!(dev_lower.as_deref(), Some("0x7906" | "0x7915")) {
+        // MT7916 / MT7915 are strictly Wi-Fi 6; never promote to EHT even if another PHY is Wi-Fi 7.
+        false
+    } else {
+        supports_eht || matches!(dev_lower.as_deref(), Some("0x7990" | "0x7991" | "0x7992" | "0x7993"))
+    };
 
     let mut pkg = UciPackage::load(&opts.root, "wireless")
         .map_err(|e| format!("load wireless failed: {e}"))?;
@@ -480,9 +565,12 @@ pub fn execute(opts: &HotplugMacOptions) -> Result<HotplugMacReport, String> {
                 }
             } else if band == "5g" {
                 if supports_160 {
-                    let target_160 = if is_wifi7_device { "EHT160" } else { "HE160" };
-                    if cur_ht.is_empty() || cur_ht == "HE80" || cur_ht == "EHT80" {
-                        changed |= pkg.set(&sec, "htmode", target_160);
+                    if is_wifi7_device {
+                        if cur_ht.is_empty() || cur_ht == "HE80" || cur_ht == "EHT80" {
+                            changed |= pkg.set(&sec, "htmode", "EHT160");
+                        }
+                    } else if cur_ht.is_empty() || cur_ht == "HE80" {
+                        changed |= pkg.set(&sec, "htmode", "HE160");
                     }
                 }
                 if cur_ch.is_empty() || cur_ch.eq_ignore_ascii_case("auto") {
@@ -702,9 +790,93 @@ config wifi-device 'radio1'
         assert!(rep.changed);
         let pkg = UciPackage::load(&root, "wireless").unwrap();
         assert_eq!(pkg.get("radio1", "macaddr_base"), Some("02:11:22:33:44:20"));
-        assert_eq!(pkg.get("radio1", "htmode"), Some("EHT160"));
+        // Missing board.json defaults to (false, false) so EHT80 is NOT blindly promoted.
+        assert_eq!(pkg.get("radio1", "htmode"), Some("EHT80"));
         assert_eq!(pkg.get("radio1", "background_radar"), Some("0"));
         assert_eq!(pkg.get("radio1", "zte_defaults_seeded"), Some("1"));
+
+        // With board.json advertising EHT160 for phy0, fresh seeding promotes EHT80 -> EHT160.
+        fs::create_dir_all(root.join("etc")).unwrap();
+        fs::write(
+            root.join("etc/board.json"),
+            r#"{"wlan":{"phy0":{"path":"pci0000:00/0000:01:00.0","info":{"bands":{"5G":{"max_width":160,"modes":["EHT80","EHT160"]}}}}}}"#,
+        )
+        .unwrap();
+        fs::write(
+            root.join("etc/config/wireless"),
+            r#"config wifi-device 'radio1'
+	option type 'mac80211'
+	option path 'pci0000:00/0000:01:00.0'
+	option band '5g'
+	option htmode 'EHT80'
+"#,
+        )
+        .unwrap();
+        let rep2 = execute(&opts).unwrap();
+        assert!(rep2.changed);
+        let pkg2 = UciPackage::load(&root, "wireless").unwrap();
+        assert_eq!(pkg2.get("radio1", "htmode"), Some("EHT160"));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn mt7916_keeps_he80_when_board_json_has_other_wifi7_phy() {
+        let root = temp_root("mt7916_scoped");
+        let pcie_7916 = root.join("sys/devices/platform/soc/pci0000:00/0000:02:00.0");
+        fs::create_dir_all(&pcie_7916).unwrap();
+        fs::write(pcie_7916.join("vendor"), "0x14c3\n").unwrap();
+        fs::write(pcie_7916.join("device"), "0x7906\n").unwrap();
+        let ieee1 = root.join("sys/class/ieee80211/phy1");
+        fs::create_dir_all(&ieee1).unwrap();
+        std::os::unix::fs::symlink(&pcie_7916, ieee1.join("device")).unwrap();
+
+        fs::create_dir_all(root.join("etc/config")).unwrap();
+        // board.json has Wi-Fi 7 EHT160 on phy0, but phy1 (MT7916) only supports HE80.
+        fs::write(
+            root.join("etc/board.json"),
+            r#"{"wlan":{"phy0":{"path":"pci0000:00/0000:01:00.0","info":{"bands":{"5G":{"max_width":160,"modes":["EHT160"]}}}},"phy1":{"path":"pci0000:00/0000:02:00.0","info":{"bands":{"5G":{"max_width":80,"modes":["HE80"]}}}}}}"#,
+        )
+        .unwrap();
+        fs::write(
+            root.join("etc/config/wireless"),
+            r#"config wifi-device 'radio1'
+	option type 'mac80211'
+	option path 'pci0000:00/0000:02:00.0'
+	option band '5g'
+	option htmode 'HE80'
+"#,
+        )
+        .unwrap();
+
+        let opts = HotplugMacOptions {
+            driver: HotplugDriver::Mt76,
+            action: "add".into(),
+            devpath: "/class/ieee80211/phy1".into(),
+            devicename: "phy1".into(),
+            root: root.clone(),
+            factory_mac_override: Some("00:11:22:33:44:00".into()),
+            skip_wifi_config: true,
+        };
+        let rep = execute(&opts).unwrap();
+        assert!(rep.changed);
+        let pkg = UciPackage::load(&root, "wireless").unwrap();
+        assert_eq!(pkg.get("radio1", "htmode"), Some("HE80"));
+
+        // Even if board.json mistakenly omits modes or reports missing, MT7916 (0x7906) NEVER gets EHT160.
+        fs::write(root.join("etc/board.json"), "{invalid json").unwrap();
+        fs::write(
+            root.join("etc/config/wireless"),
+            r#"config wifi-device 'radio1'
+	option type 'mac80211'
+	option path 'pci0000:00/0000:02:00.0'
+	option band '5g'
+	option htmode 'HE80'
+"#,
+        )
+        .unwrap();
+        assert!(execute(&opts).unwrap().changed);
+        let pkg2 = UciPackage::load(&root, "wireless").unwrap();
+        assert_eq!(pkg2.get("radio1", "htmode"), Some("HE80"));
         let _ = fs::remove_dir_all(&root);
     }
 }

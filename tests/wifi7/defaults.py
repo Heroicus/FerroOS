@@ -68,8 +68,10 @@ config wifi-iface 'default_radio{i}'
             return text
 
         expected_lowlat = {
-            "wireless.radio0.hostapd_options": "he_twt_responder=0",
-            "wireless.radio1.hostapd_options": "he_twt_responder=0",
+            # OEM-aligned default: TWT responder enabled, broadcast TWT stays disabled
+            # by wifi-scripts when no btwt schedule is configured.
+            "wireless.radio0.he_twt_responder": "1",
+            "wireless.radio1.he_twt_responder": "1",
         }
         forbidden_lowlat = (
             "wireless.radio0.he_mu_edca_ac_vo_aifsn",
@@ -86,7 +88,8 @@ config wifi-iface 'default_radio{i}'
         for board in ("g100s-17n3", "g100p-17n3-256m", "g100p-17n6"):
             initial(board)
             run()
-            assert get("wireless.radio1.htmode") == "EHT160"
+            assert get("wireless.radio1.htmode") == "EHT80"
+            assert get("wireless.radio1.channel") == "149"
             assert get("wireless.radio0.htmode") == "EHT20"
             assert "background_radar" not in (cfg / "wireless").read_text()
             for idx in (0, 1):

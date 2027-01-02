@@ -1290,3 +1290,486 @@ fn sec_udp_kernel_ctl_programming_rotation_and_clean_fallback() {
     let _ = fs::remove_dir_all(&fail_root);
     let _ = fs::remove_dir_all(&root);
 }
+
+struct MockRunnerWithRules {
+    commands: std::sync::Mutex<Vec<(String, Vec<String>)>>,
+    outputs: std::sync::Mutex<Vec<(String, crate::sys::CmdOutput)>>,
+    fail_on: std::sync::Mutex<Vec<(String, i32, String)>>,
+}
+
+impl MockRunnerWithRules {
+    fn new() -> Self {
+        Self {
+            commands: std::sync::Mutex::new(Vec::new()),
+            outputs: std::sync::Mutex::new(Vec::new()),
+            fail_on: std::sync::Mutex::new(Vec::new()),
+        }
+    }
+
+    fn set_output(&self, substr: &str, code: i32, stdout: &str, stderr: &str) {
+        let mut guard = self.outputs.lock().unwrap();
+        guard.retain(|(k, _)| k != substr);
+        guard.push((
+            substr.to_string(),
+            crate::sys::CmdOutput {
+                code,
+                stdout: stdout.to_string(),
+                stderr: stderr.to_string(),
+            },
+        ));
+    }
+
+    fn set_fail(&self, substr: &str, code: i32, stderr: &str) {
+        self.fail_on
+            .lock()
+            .unwrap()
+            .push((substr.to_string(), code, stderr.to_string()));
+    }
+
+    fn clear_fail(&self, substr: &str) {
+        self.fail_on.lock().unwrap().retain(|(k, _, _)| k != substr);
+    }
+
+    fn commands(&self) -> Vec<(String, Vec<String>)> {
+        self.commands.lock().unwrap().clone()
+    }
+}
+
+impl crate::sys::CmdRunner for MockRunnerWithRules {
+    fn run(&self, bin: &str, args: &[&str], _timeout_ms: u64) -> Result<crate::sys::CmdOutput, String> {
+        let full = format!("{bin} {}", args.join(" "));
+        self.commands
+            .lock()
+            .unwrap()
+            .push((bin.to_string(), args.iter().map(|s| (*s).to_string()).collect()));
+        for (needle, code, err) in self.fail_on.lock().unwrap().iter() {
+            if full.contains(needle) {
+                return Ok(crate::sys::CmdOutput {
+                    code: *code,
+                    stdout: String::new(),
+                    stderr: err.clone(),
+                });
+            }
+        }
+        for (needle, out) in self.outputs.lock().unwrap().iter() {
+            if full.contains(needle) {
+                return Ok(out.clone());
+            }
+        }
+        Ok(crate::sys::CmdOutput {
+            code: 0,
+            stdout: String::new(),
+            stderr: String::new(),
+        })
+    }
+}
+
+#[test]
+fn p1_reload_reconciles_remote_endpoint_and_udp_ports() {
+    let root = make_temp_root("reload_endpoint_ports");
+    fs::create_dir_all(root.join("etc/npu-proxy")).unwrap();
+    fs::write(root.join("etc/npu-proxy/enabled"), "").unwrap();
+    fs::write(
+        root.join("etc/config/firewall"),
+        "config zone 'wan'\n\toption name 'wan'\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("etc/config/dhcp"),
+        "config dnsmasq\n\toption noresolv '0'\n\tlist server '223.5.5.5'\n",
+    )
+    .unwrap();
+
+    let mut cfg = NpuProxyConfig::default();
+    cfg.carrier = CarrierMode::Fou;
+    cfg.server_v4 = Some("203.0.113.99".to_string());
+    cfg.local_udp_port = 51900;
+    cfg.udp_port = 52000;
+    cfg.psk = "reload-psk".to_string();
+    save_config(&root, &cfg).unwrap();
+
+    crate::dataplane::TunnelState {
+        dev_name: "npu0".to_string(),
+        carrier: "fou".to_string(),
+        fou_port: Some(51820),
+        remote_ip: Some("203.0.113.10".to_string()),
+        local_port: Some(51820),
+        remote_port: Some(51820),
+    }
+    .save(&root)
+    .unwrap();
+
+    // Live kernel npu0 still points at OLD remote 203.0.113.10 & OLD ports 51820/51820
+    // with the SAME local WAN IP 100.64.1.2!
+    let r = MockRunnerWithRules::new();
+    r.set_output("ip -4 route show default", 0, "default dev pppoe-wan\n", "");
+    r.set_output(
+        "ip -4 -o addr show dev pppoe-wan",
+        0,
+        "7: pppoe-wan    inet 100.64.1.2 peer 100.64.0.1/32 scope global pppoe-wan\n",
+        "",
+    );
+    r.set_output(
+        "ip -d link show dev npu0",
+        0,
+        "9: npu0@NONE: <POINTOPOINT,NOARP,UP> mtu 1400\n    ipip remote 203.0.113.10 local 100.64.1.2 ttl 64 encap fou encap-sport 51820 encap-dport 51820 no-encap-csum\n",
+        "",
+    );
+
+    crate::cmd_reload_locked_with(&root, &r, false).unwrap();
+    let cmds = r.commands();
+    assert!(cmds.iter().any(|(b, a)| b == "ip"
+        && a.contains(&"set".to_string())
+        && a.contains(&"203.0.113.99".to_string())
+        && a.contains(&"51900".to_string())
+        && a.contains(&"52000".to_string())));
+    assert!(cmds
+        .iter()
+        .any(|(b, a)| b == "ip" && a == &["fou", "add", "port", "51900", "ipproto", "4"]));
+    assert!(cmds
+        .iter()
+        .any(|(b, a)| b == "ip" && a == &["fou", "del", "port", "51820"]));
+
+    let fw = fs::read_to_string(root.join("etc/config/firewall")).unwrap();
+    assert!(fw.contains("option src_ip '203.0.113.99'"), "{fw}");
+    assert!(fw.contains("option dest_port '51900'"), "{fw}");
+
+    // Also verify ip6tnl remote_v6 drift updates in-place with same local_v6
+    let mut cfg6 = NpuProxyConfig::default();
+    cfg6.carrier = CarrierMode::Ip6Tnl;
+    cfg6.server_v6 = Some("2001:db8::99".to_string());
+    let wan6 = WanInfo {
+        v4_dev: None,
+        v6_dev: Some("wan6".to_string()),
+        local_v4: None,
+        local_v6: Some("240e:3b0::1".parse().unwrap()),
+    };
+    let r6 = MockRunnerWithRules::new();
+    r6.set_output(
+        "ip -d link show dev npu0",
+        0,
+        "9: npu0@NONE: <POINTOPOINT,NOARP,UP> mtu 1420\n    ipip6 remote 2001:db8::1 local 240e:3b0::1 encaplimit none hoplimit 64\n",
+        "",
+    );
+    let rec = crate::dataplane::update_tunnel_local_inplace(&root, &cfg6, &wan6, &r6).unwrap();
+    assert!(!rec);
+    assert!(r6.commands().iter().any(|(b, a)| b == "ip"
+        && a.contains(&"change".to_string())
+        && a.contains(&"2001:db8::99".to_string())));
+
+    // Shipped init script calls `/usr/sbin/ferro-npu-proxy reload`
+    let init_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../../zte-core/files/etc/init.d/ferro-npu-proxy");
+    let init_sh = fs::read_to_string(init_path).unwrap();
+    assert!(init_sh.contains("/usr/sbin/ferro-npu-proxy reload"));
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn p1_seeded_failover_resumes_degraded_bypass_and_clears_only_after_dns_restore() {
+    let root = make_temp_root("seeded_failover");
+    fs::create_dir_all(root.join("etc/npu-proxy")).unwrap();
+    fs::write(root.join("etc/npu-proxy/enabled"), "").unwrap();
+    fs::write(
+        root.join("etc/config/dhcp"),
+        "config dnsmasq\n\toption noresolv '0'\n\tlist server '223.5.5.5'\n",
+    )
+    .unwrap();
+    let mut cfg = NpuProxyConfig::default();
+    cfg.server_v4 = Some("203.0.113.10".to_string());
+    cfg.psk = "psk".to_string();
+    save_config(&root, &cfg).unwrap();
+
+    let mut rt = RuntimeHeartbeatState::default();
+    rt.failover_active = true;
+    rt.failover_reason = "3 misses".to_string();
+    rt.save(&root).unwrap();
+
+    let r = MockRunnerWithRules::new();
+    r.set_output("ip -4 route show default", 0, "default dev pppoe-wan\n", "");
+    r.set_output(
+        "ip -4 -o addr show dev pppoe-wan",
+        0,
+        "7: pppoe-wan inet 100.64.1.2/32 scope global\n",
+        "",
+    );
+    r.set_output(
+        "ip -d link show dev npu0",
+        0,
+        "9: npu0: <POINTOPOINT,UP> mtu 1400\n    ipip remote 203.0.113.10 local 100.64.1.2 encap fou encap-sport 51820 encap-dport 51820\n",
+        "",
+    );
+
+    // Watcher restart while failover_active=true MUST resume in DegradedBypass!
+    let wm = crate::build_seeded_watch_machine(&root, &r);
+    assert_eq!(wm.state(), WatchState::DegradedBypass);
+
+    // When exit_degraded_bypass fails (e.g. dnsmasq restart error), WatchMachine MUST remain in
+    // DegradedBypass and schedule retry backoff!
+    struct FailExitOps;
+    impl WatchOps for FailExitOps {
+        fn check_wan(&mut self) -> WanProbe {
+            WanProbe {
+                enabled: true,
+                wan_ready: true,
+                wan_v4: Some(Ipv4Addr::new(100, 64, 1, 2)),
+                wan_v6: None,
+                tunnel_present: true,
+            }
+        }
+        fn update_tunnel_endpoint(&mut self) -> Result<(), String> {
+            Ok(())
+        }
+        fn send_heartbeat(&mut self, _: bool, _: bool) -> Option<u64> {
+            Some(10)
+        }
+        fn enter_degraded_bypass(&mut self, _: &str) -> Result<(), String> {
+            Ok(())
+        }
+        fn exit_degraded_bypass(&mut self) -> Result<(), String> {
+            Err("dnsmasq restart failed".to_string())
+        }
+        fn sync_clash_if_changed(&mut self) {}
+    }
+    let mut wm_stay = WatchMachine::new_seeded_with_failover(
+        Some(Ipv4Addr::new(100, 64, 1, 2)),
+        None,
+        true,
+        true,
+    );
+    wm_stay.tick(0, &mut FailExitOps);
+    assert_eq!(wm_stay.state(), WatchState::DegradedBypass);
+    assert!(wm_stay.next_wait_ms(0) <= 2_000);
+
+    // Verify dnsmasq restart failure in apply_dhcp_dns_state leaves DNS pending and propagates Err
+    let r_dns_fail = MockRunnerWithRules::new();
+    r_dns_fail.set_fail("/etc/init.d/dnsmasq restart", 1, "bad config");
+    let plan = crate::clash::build_split_brain_plan(&root, &cfg, false);
+    assert!(crate::dns::apply_dhcp_dns_state(&root, &cfg, &plan, &r_dns_fail).is_err());
+    assert!(crate::dns::is_dns_restart_pending(&root));
+    assert!(RuntimeHeartbeatState::load(&root).failover_active);
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn p1_fou_rebind_failure_is_dataplane_failure_and_same_ip_redial_refreshes_port() {
+    let root = make_temp_root("fou_rebind_and_same_ip");
+    let mut cfg = NpuProxyConfig::default();
+    cfg.carrier = CarrierMode::Fou;
+    cfg.server_v4 = Some("203.0.113.77".to_string());
+    cfg.local_udp_port = 51820;
+    cfg.psk = "fou-rebind-secret".to_string();
+    let wan = WanInfo {
+        v4_dev: Some("pppoe-wan".to_string()),
+        v6_dev: None,
+        local_v4: Some(Ipv4Addr::new(100, 64, 5, 6)),
+        local_v6: None,
+    };
+
+    // 1. FOU rebind fails during CGNAT heartbeat cycle -> probe ACK must NOT mark healthy!
+    let r_fail = MockRunnerWithRules::new();
+    r_fail.set_fail("ip fou add", 1, "EADDRINUSE");
+    let rtt = execute_watch_heartbeat_with(
+        &root,
+        &cfg,
+        &wan,
+        &r_fail,
+        true,
+        true,
+        true,
+        |_c, _op, _lip, _cached, _to| {
+            Ok(HeartbeatAck {
+                rtt_ms: 11,
+                observed_ip: Some(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 22))),
+                observed_port: 49999,
+                timestamp_sec: unix_now_sec(),
+            })
+        },
+    );
+    assert_eq!(rtt, None, "FOU rebind failure must NOT mark heartbeat healthy");
+    assert_eq!(RuntimeHeartbeatState::load(&root).last_ok_ts, 0);
+    assert_eq!(
+        r_fail
+            .commands()
+            .iter()
+            .filter(|(b, a)| b == "ip" && a.first().map(String::as_str) == Some("fou") && a.get(1).map(String::as_str) == Some("add"))
+            .count(),
+        2,
+        "rebind failure must attempt retry"
+    );
+
+    // Next tick retries rebind via pending flag even when refresh_cgnat_port=false; once fixed it recovers!
+    r_fail.clear_fail("ip fou add");
+    let rtt_ok = execute_watch_heartbeat_with(
+        &root,
+        &cfg,
+        &wan,
+        &r_fail,
+        true,
+        false,
+        true,
+        |_c, _op, _lip, _cached, _to| {
+            Ok(HeartbeatAck {
+                rtt_ms: 12,
+                observed_ip: Some(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 22))),
+                observed_port: 50001,
+                timestamp_sec: unix_now_sec(),
+            })
+        },
+    );
+    assert_eq!(rtt_ok, Some(12));
+    assert_eq!(RuntimeHeartbeatState::load(&root).observed_port, 50001);
+
+    // 2. Same-IP PPPoE redial: on_net_event AND wan_session_tag change both refresh CGNAT port!
+    struct SameIpOps {
+        wan_v4: Ipv4Addr,
+        session_tag: String,
+        hb_ok: bool,
+        hb_calls: Vec<(bool, bool)>,
+    }
+    impl WatchOps for SameIpOps {
+        fn check_wan(&mut self) -> WanProbe {
+            WanProbe {
+                enabled: true,
+                wan_ready: true,
+                wan_v4: Some(self.wan_v4),
+                wan_v6: None,
+                tunnel_present: true,
+            }
+        }
+        fn update_tunnel_endpoint(&mut self) -> Result<(), String> {
+            Ok(())
+        }
+        fn send_heartbeat(&mut self, force: bool, refresh: bool) -> Option<u64> {
+            self.hb_calls.push((force, refresh));
+            self.hb_ok.then_some(10)
+        }
+        fn enter_degraded_bypass(&mut self, _: &str) -> Result<(), String> {
+            Ok(())
+        }
+        fn exit_degraded_bypass(&mut self) -> Result<(), String> {
+            Ok(())
+        }
+        fn sync_clash_if_changed(&mut self) {}
+        fn wan_session_tag(&mut self) -> Option<String> {
+            Some(self.session_tag.clone())
+        }
+    }
+
+    let same_ip = Ipv4Addr::new(100, 64, 5, 6);
+    let mut ops = SameIpOps {
+        wan_v4: same_ip,
+        session_tag: "pppoe-wan#14|-".to_string(),
+        hb_ok: true,
+        hb_calls: Vec::new(),
+    };
+    let mut wm = WatchMachine::new_seeded(Some(same_ip), None, true);
+    wm.tick(0, &mut ops);
+    assert_eq!(ops.hb_calls, vec![(false, false)]);
+
+    // Hotplug redial with SAME IP -> refresh=true, persists across timer retry when first attempt fails!
+    ops.hb_ok = false;
+    wm.on_net_event(10_000);
+    wm.tick(10_800, &mut ops);
+    assert_eq!(ops.hb_calls.last(), Some(&(true, true)));
+    ops.hb_ok = true;
+    wm.tick(13_000, &mut ops);
+    assert_eq!(ops.hb_calls.last(), Some(&(true, true)));
+
+    // Quiet same-IP PPPoE redial without hotplug (ifindex 14 -> 15) -> ALSO refreshes CGNAT port!
+    ops.session_tag = "pppoe-wan#15|-".to_string();
+    wm.tick(40_000, &mut ops);
+    assert_eq!(ops.hb_calls.last(), Some(&(true, true)));
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn p1_p2_clash_sync_dnsmasq_restart_ipv6_vps_dns_cdn_overlap_and_direct_nftset() {
+    // 1. Reject IPv6 vps_dns
+    let mut cfg = NpuProxyConfig::default();
+    cfg.vps_dns = "2001:4860:4860::8888".to_string();
+    let v6_err = validate_config(&cfg).unwrap_err();
+    assert!(v6_err.contains("IPv6"), "{v6_err}");
+    cfg.vps_dns = "10.251.0.1".to_string();
+    assert!(validate_config(&cfg).is_ok());
+
+    let root = make_temp_root("clash_direct_and_cdn");
+    fs::create_dir_all(root.join("etc/npu-proxy")).unwrap();
+    fs::create_dir_all(root.join("etc/ipsec-gw/dnsmasq.d")).unwrap();
+    fs::write(root.join("etc/npu-proxy/enabled"), "").unwrap();
+    fs::write(
+        root.join("etc/config/dhcp"),
+        "config dnsmasq\n\toption noresolv '0'\n\tlist server '223.5.5.5'\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("etc/ipsec-gw/dnsmasq.d/10-cn-domains.conf"),
+        "server=/baidu.com/223.5.5.5\n\
+         server=/openai.com/223.5.5.5\n\
+         server=/api.openai.com/223.5.5.5\n\
+         server=/fastly.net/223.5.5.5\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("etc/mihomo/config.yaml"),
+        "rules:\n\
+         \x20 - DOMAIN-SUFFIX,openai.com,NPU-VPS\n\
+         \x20 - DOMAIN-SUFFIX,fastly.net,Airport-JP\n\
+         \x20 - DOMAIN-SUFFIX,steamserver.net,DIRECT\n\
+         \x20 - MATCH,NPU-VPS\n",
+    )
+    .unwrap();
+    save_config(&root, &cfg).unwrap();
+
+    // Conflict check catches /etc/ipsec-gw/dns.pre.json
+    fs::write(root.join("etc/ipsec-gw/dns.pre.json"), "{}").unwrap();
+    assert!(crate::check_ipsec_gw_conflict(&root).unwrap_err().starts_with("CONFLICT:"));
+    fs::remove_file(root.join("etc/ipsec-gw/dns.pre.json")).unwrap();
+
+    // 2. Clash hot-sync: restarts dnsmasq (NEVER reload), checks exit code, and skips restart when unchanged!
+    let r_fail = MockRunnerWithRules::new();
+    r_fail.set_fail("/etc/init.d/dnsmasq restart", 1, "syntax error");
+    assert!(cmd_sync_clash_locked_with(&root, &r_fail, false).is_err());
+    assert!(crate::dns::is_dns_restart_pending(&root));
+    assert!(!r_fail.commands().iter().any(|(_, a)| a.contains(&"reload".to_string())));
+
+    // Retry with succeeding dnsmasq restart recovers pending restart cleanly
+    let r_ok = MockRunnerWithRules::new();
+    cmd_sync_clash_locked_with(&root, &r_ok, false).unwrap();
+    assert!(!crate::dns::is_dns_restart_pending(&root));
+    assert!(r_ok
+        .commands()
+        .iter()
+        .any(|(b, a)| b == "/etc/init.d/dnsmasq" && a == &["restart"]));
+
+    // Unchanged Clash config on next sync does ZERO dnsmasq restarts!
+    let r_noop = MockRunnerWithRules::new();
+    cmd_sync_clash_locked_with(&root, &r_noop, false).unwrap();
+    assert!(!r_noop.commands().iter().any(|(b, _)| b.contains("dnsmasq")));
+
+    // 3. P2: Domestic CDN overlap filtered from 10-cn-domains.conf AND DIRECT domain populates @direct_dyn_v4
+    let cn_out = fs::read_to_string(root.join("etc/npu-proxy/dnsmasq.d/10-cn-domains.conf")).unwrap();
+    assert!(cn_out.contains("server=/baidu.com/223.5.5.5"));
+    assert!(!cn_out.contains("server=/openai.com/"));
+    assert!(!cn_out.contains("server=/api.openai.com/"));
+    assert!(!cn_out.contains("server=/fastly.net/"));
+
+    let split_out = fs::read_to_string(root.join("etc/npu-proxy/dnsmasq.d/20-npu-split-brain.conf")).unwrap();
+    assert!(split_out.contains("server=/steamserver.net/223.5.5.5\n"));
+    assert!(split_out.contains("nftset=/steamserver.net/4#inet#ferro_npu_proxy#direct_dyn_v4\n"));
+
+    let plan = crate::clash::build_split_brain_plan(&root, &cfg, false);
+    let nft = render_nft_ruleset(&root, &cfg, &plan);
+    assert!(nft.contains("set direct_dyn_v4 {"));
+    let dyn_direct_pos = nft.find("ip daddr @direct_dyn_v4").unwrap();
+    let default_pos = nft.find("ferro-npu:vps-default").unwrap();
+    assert!(dyn_direct_pos < default_pos);
+
+    let nft_inc = render_nft_incremental_update(&root, &cfg, &plan);
+    assert!(!nft_inc.contains("flush set inet ferro_npu_proxy direct_dyn_v4"));
+
+    let _ = fs::remove_dir_all(&root);
+}

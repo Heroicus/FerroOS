@@ -52,6 +52,9 @@ grep -qx 'CONFIG_INITRAMFS_SOURCE=""' "$ldir/.config"
 grep -Fxq 'CONFIG_NR_CPUS=4' "$ldir/.config" || die "Expected CONFIG_NR_CPUS=4"
 for opt in \
     SMP DEBUG_INFO_BTF KALLSYMS \
+    PSTORE PSTORE_RAM \
+    SOFTLOCKUP_DETECTOR HARDLOCKUP_DETECTOR HARDLOCKUP_DETECTOR_BUDDY \
+    BOOTPARAM_HARDLOCKUP_PANIC DETECT_HUNG_TASK WQ_WATCHDOG \
     BPF_SYSCALL BPF_JIT BPF_EVENTS \
     KPROBES KPROBE_EVENTS XDP_SOCKETS \
     CGROUPS MEMCG CPUSETS CGROUP_BPF \
@@ -64,6 +67,7 @@ for opt in \
     ZRAM_BACKEND_ZSTD ZRAM_DEF_COMP_LZ4; do
     grep -Fxq "CONFIG_${opt}=y" "$ldir/.config" || die "Missing kernel gate: CONFIG_${opt}=y"
 done
+grep -Fxq 'CONFIG_BOOTPARAM_SOFTLOCKUP_PANIC=1' "$ldir/.config" || die "Expected CONFIG_BOOTPARAM_SOFTLOCKUP_PANIC=1"
 for opt in \
     DEBUG_INFO_BTF_MODULES NUMA \
     NUMA_BALANCING NUMA_BALANCING_DEFAULT_ENABLED \
@@ -117,8 +121,8 @@ work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
 # Only rename the release copies. Check each short name against the original
 # OpenWrt profile, fwtool metadata and sysupgrade tar directory below.
-s=FerroOS-G100-17N3-6.6.0
-n=FerroOS-G100-17N6-6.6.0
+s=FerroOS-G100-17N3-7.0.3
+n=FerroOS-G100-17N6-7.0.3
 boards=()
 stage_image() {
     local board=$1 image=$2.bin

@@ -17,20 +17,21 @@
 //! - `file.*` strictly read-only on an exact 8-file allowlist (bounded `.take(128 KiB)` read,
 //!   never `file.exec` / write / traversal).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs;
 use std::io::Read;
-use std::net::{IpAddr, Ipv4Addr};
-use std::os::unix::fs::MetadataExt;
-use std::path::Path;
-use std::sync::{Mutex, OnceLock};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::sync::{Condvar, Mutex, OnceLock};
 
+use ferro_common::atomic_io::write_atomic;
 use ferro_common::uci::UciPackage;
 use zte_sys::libc_ffi::{monotonic_ms, realtime_sec};
 
 use crate::auth::{validate_same_origin_with_proxy, AuthEngine};
 use crate::crypto::random_hex_token;
-use crate::http::{HttpRequest, HttpResponse};
+use crate::http::{parse_form_urlencoded, HttpRequest, HttpResponse};
 use crate::infra::json::{parse_json_value_bounded, JsonValue, MAX_RPC_JSON_DEPTH};
 use crate::infra::sys::is_live_openwrt_sysroot;
 use crate::infra::uci::parse_uci_str;
@@ -269,9 +270,74 @@ fn is_allowed_lan_v4(v4: Ipv4Addr) -> bool {
         || (o[0] == 169 && o[1] == 254)
 }
 
-/// Check if an optional peer IP string belongs to a trusted inbound LAN / loopback / link-local / ULA network.
-/// Direct local UDS peers without a forwarded IP (`None`) are permitted.
-pub fn is_allowed_ubus_peer_ip(peer_ip: Option<&str>) -> bool {
+/// Extract global unicast IPv6 `/64` prefixes (top 64 bits) assigned to local LAN bridge
+/// interfaces (`br-lan`, `lan`) from `<sysroot>/proc/net/if_inet6`.
+///
+/// WAN interfaces (e.g. `pppoe-wan`, `wan`, `eth0`) and non-global / DAD-failed / host `/128`
+/// entries are strictly ignored so WAN IPv6 peers are never admitted.
+fn lan_ipv6_gua_prefixes(sysroot: Option<&Path>) -> Vec<u64> {
+    let mut prefixes = Vec::new();
+    let path = resolve_in_sysroot(sysroot, "/proc/net/if_inet6");
+    let Ok(raw) = fs::read_to_string(&path) else {
+        return prefixes;
+    };
+    for line in raw.lines() {
+        let mut parts = line.split_ascii_whitespace();
+        let (Some(hex32), Some(_ifidx), Some(pfx_hex), Some(scope_hex), Some(flags_hex), Some(ifname)) = (
+            parts.next(),
+            parts.next(),
+            parts.next(),
+            parts.next(),
+            parts.next(),
+            parts.next(),
+        ) else {
+            continue;
+        };
+        if !matches!(ifname, "br-lan" | "lan") || hex32.len() != 32 {
+            continue;
+        }
+        // Scope 0x00 = IPV6_ADDR_GLOBAL; ignore link-local (0x20), loopback (0x10), site-local (0x40).
+        if u8::from_str_radix(scope_hex, 16) != Ok(0) {
+            continue;
+        }
+        // Only LAN subnet prefixes (1..=64); ignore /0 and host-only /128.
+        let Ok(pfx_len) = u8::from_str_radix(pfx_hex, 16) else {
+            continue;
+        };
+        if pfx_len == 0 || pfx_len > 64 {
+            continue;
+        }
+        // Ignore DAD-failed (IFA_F_DADFAILED = 0x08) addresses.
+        let Ok(flags) = u8::from_str_radix(flags_hex, 16) else {
+            continue;
+        };
+        if (flags & 0x08) != 0 {
+            continue;
+        }
+        let Ok(bits) = u128::from_str_radix(hex32, 16) else {
+            continue;
+        };
+        let v6 = Ipv6Addr::from(bits);
+        // Strictly require Global Unicast Address (2000::/3).
+        if (v6.segments()[0] & 0xe000) != 0x2000 {
+            continue;
+        }
+        let top64 = (bits >> 64) as u64;
+        if !prefixes.contains(&top64) {
+            prefixes.push(top64);
+        }
+    }
+    prefixes
+}
+
+/// Check if an optional peer IP string belongs to a trusted inbound LAN / loopback /
+/// link-local / ULA network, or matches the router's own `br-lan`/`lan` IPv6 GUA `/64` prefix
+/// in `<sysroot>/proc/net/if_inet6`. Direct local UDS peers without a forwarded IP (`None`)
+/// are permitted.
+pub fn is_allowed_ubus_peer_ip_with_sysroot(
+    peer_ip: Option<&str>,
+    sysroot: Option<&Path>,
+) -> bool {
     let Some(raw) = peer_ip else {
         return true;
     };
@@ -305,9 +371,23 @@ pub fn is_allowed_ubus_peer_ip(peer_ip: Option<&str>) -> bool {
             }
             let seg0 = v6.segments()[0];
             // ULA fc00::/7 or link-local fe80::/10
-            (seg0 & 0xfe00) == 0xfc00 || (seg0 & 0xffc0) == 0xfe80
+            if (seg0 & 0xfe00) == 0xfc00 || (seg0 & 0xffc0) == 0xfe80 {
+                return true;
+            }
+            // Global Unicast Address (2000::/3) ONLY if top 64 bits match a local `br-lan`/`lan` /64 prefix
+            if (seg0 & 0xe000) == 0x2000 {
+                let peer_top64 = (u128::from(v6) >> 64) as u64;
+                return lan_ipv6_gua_prefixes(sysroot).contains(&peer_top64);
+            }
+            false
         }
     }
+}
+
+/// Check if an optional peer IP string belongs to a trusted inbound LAN / loopback / link-local / ULA network
+/// (or live `br-lan`/`lan` IPv6 GUA `/64` prefix). Direct local UDS peers (`None`) are permitted.
+pub fn is_allowed_ubus_peer_ip(peer_ip: Option<&str>) -> bool {
+    is_allowed_ubus_peer_ip_with_sysroot(peer_ip, None)
 }
 
 // ---------------------------------------------------------------------------
@@ -349,8 +429,41 @@ fn json_http_200(val: &JsonValue) -> HttpResponse {
         .with_header("Cache-Control", "no-store, no-cache")
 }
 
+/// Shared anti-CSRF origin gate for `/ubus`, `/cgi-bin/luci`, and `/cgi-bin/luci/rpc/auth`.
+/// Native mobile apps & Home Assistant omit `Origin`/`Referer`/`Sec-Fetch-Site` and pass;
+/// browser requests with `Sec-Fetch-Site: cross-site` or mismatched `Origin`/`Referer` are rejected.
+fn is_ubus_origin_allowed(
+    req: &HttpRequest,
+    trusted_forwarded_host: Option<&str>,
+    trusted_proxy_peer: bool,
+) -> bool {
+    let origin = req.header("origin");
+    let referer = req.header("referer");
+    let sec_fetch_site = req.header("sec-fetch-site");
+    let is_cross_site_fetch = sec_fetch_site
+        .map(|v| v.trim().eq_ignore_ascii_case("cross-site"))
+        .unwrap_or(false);
+    if is_cross_site_fetch {
+        false
+    } else if origin.is_some() || referer.is_some() {
+        validate_same_origin_with_proxy(
+            req.effective_host(),
+            trusted_forwarded_host,
+            req.is_forwarded_https(),
+            origin,
+            referer,
+            sec_fetch_site,
+            trusted_proxy_peer,
+            false,
+        )
+        .is_ok()
+    } else {
+        true
+    }
+}
+
 // ---------------------------------------------------------------------------
-// Main HTTP entrypoint for `POST /ubus` (and `OPTIONS /ubus`)
+// Main HTTP entrypoint for `POST /ubus` & `POST /cgi-bin/luci/admin/ubus`
 // ---------------------------------------------------------------------------
 
 #[allow(clippy::too_many_arguments)]
@@ -369,7 +482,7 @@ pub fn handle_ubus_http_request(
     }
 
     // Strict LAN-only peer gate BEFORE `OPTIONS` preflight, method check, or body parsing.
-    if !is_allowed_ubus_peer_ip(client_peer_ip) {
+    if !is_allowed_ubus_peer_ip_with_sysroot(client_peer_ip, sysroot) {
         if req.method == "POST" {
             return json_http_200(&rpc_error_value(
                 JsonValue::Null,
@@ -380,32 +493,7 @@ pub fn handle_ubus_http_request(
         return HttpResponse::json(403, r#"{"error":"access denied"}"#.to_string());
     }
 
-    // Anti-CSRF check: reject `Sec-Fetch-Site: cross-site` even if Origin/Referer are absent,
-    // and validate Origin/Referer whenever either header is present. Native mobile apps &
-    // Home Assistant omit all three headers and pass cleanly.
-    let origin = req.header("origin");
-    let referer = req.header("referer");
-    let sec_fetch_site = req.header("sec-fetch-site");
-    let is_cross_site_fetch = sec_fetch_site
-        .map(|v| v.trim().eq_ignore_ascii_case("cross-site"))
-        .unwrap_or(false);
-    let origin_ok = if is_cross_site_fetch {
-        false
-    } else if origin.is_some() || referer.is_some() {
-        validate_same_origin_with_proxy(
-            req.effective_host(),
-            trusted_forwarded_host,
-            req.is_forwarded_https(),
-            origin,
-            referer,
-            sec_fetch_site,
-            trusted_proxy_peer,
-            false,
-        )
-        .is_ok()
-    } else {
-        true
-    };
+    let origin_ok = is_ubus_origin_allowed(req, trusted_forwarded_host, trusted_proxy_peer);
 
     if req.method == "OPTIONS" {
         if !origin_ok {
@@ -453,11 +541,19 @@ pub fn handle_ubus_http_request(
 
     let now_sec = realtime_sec();
     let peer_label = client_peer_ip.unwrap_or("local");
+    let cookie_sid = extract_luci_admin_sysauth_sid(req, sessions, now_sec);
 
     match parsed {
         JsonValue::Object(_) => {
             let resp = dispatch_single_rpc(
-                &parsed, mode, sysroot, auth, sessions, peer_label, now_sec,
+                &parsed,
+                mode,
+                sysroot,
+                auth,
+                sessions,
+                peer_label,
+                now_sec,
+                cookie_sid.as_deref(),
             );
             json_http_200(&resp)
         }
@@ -472,7 +568,16 @@ pub fn handle_ubus_http_request(
             let responses: Vec<JsonValue> = items
                 .iter()
                 .map(|item| {
-                    dispatch_single_rpc(item, mode, sysroot, auth, sessions, peer_label, now_sec)
+                    dispatch_single_rpc(
+                        item,
+                        mode,
+                        sysroot,
+                        auth,
+                        sessions,
+                        peer_label,
+                        now_sec,
+                        cookie_sid.as_deref(),
+                    )
                 })
                 .collect();
             json_http_200(&JsonValue::Array(responses))
@@ -485,6 +590,298 @@ pub fn handle_ubus_http_request(
     }
 }
 
+// ---------------------------------------------------------------------------
+// LuCI Mobile login compatibility: `GET/POST /cgi-bin/luci[/]`
+// ---------------------------------------------------------------------------
+
+const MAX_LUCI_LOGIN_BODY_BYTES: usize = 16 * 1024;
+const LUCI_COMPAT_HTML: &[u8] = b"<!DOCTYPE html><html><head><meta charset=\"utf-8\"><title>FerroOS - LuCI</title></head><body><form method=\"post\" action=\"/cgi-bin/luci/\"><input name=\"luci_username\" type=\"text\" value=\"root\"/><input name=\"luci_password\" type=\"password\"/></form></body></html>";
+
+#[allow(clippy::too_many_arguments)]
+pub fn handle_luci_login_http_request(
+    req: &HttpRequest,
+    sysroot: Option<&Path>,
+    auth: &AuthEngine,
+    sessions: &UbusSessionStore,
+    client_peer_ip: Option<&str>,
+    trusted_forwarded_host: Option<&str>,
+    trusted_proxy_peer: bool,
+) -> HttpResponse {
+    if read_ubus_rpc_mode(sysroot) == UbusRpcMode::Off {
+        return HttpResponse::json(404, r#"{"error":"ubus rpc disabled"}"#.to_string());
+    }
+
+    if !is_allowed_ubus_peer_ip_with_sysroot(client_peer_ip, sysroot) {
+        return HttpResponse::json(403, r#"{"error":"access denied"}"#.to_string());
+    }
+
+    let origin_ok = is_ubus_origin_allowed(req, trusted_forwarded_host, trusted_proxy_peer);
+
+    if req.method == "OPTIONS" {
+        if !origin_ok {
+            return HttpResponse::json(403, r#"{"error":"cross-origin forbidden"}"#.to_string());
+        }
+        return HttpResponse::binary_with_type(204, "text/plain; charset=utf-8", Vec::new())
+            .with_header("Allow", "GET, HEAD, POST, OPTIONS");
+    }
+
+    if req.method == "GET" || req.method == "HEAD" {
+        return HttpResponse::binary_with_type(
+            200,
+            "text/html; charset=utf-8",
+            LUCI_COMPAT_HTML.to_vec(),
+        )
+        .with_header("Cache-Control", "no-store, no-cache");
+    }
+
+    if req.method != "POST" {
+        return HttpResponse::json(405, r#"{"error":"method not allowed"}"#.to_string())
+            .with_header("Allow", "GET, HEAD, POST, OPTIONS");
+    }
+
+    if !origin_ok {
+        return HttpResponse::json(403, r#"{"error":"access denied"}"#.to_string());
+    }
+
+    if req.body.len() > MAX_LUCI_LOGIN_BODY_BYTES {
+        return HttpResponse::json(413, r#"{"error":"payload too large"}"#.to_string());
+    }
+
+    let Some(form) = parse_form_urlencoded(&req.body) else {
+        return HttpResponse::json(403, r#"{"error":"invalid credentials"}"#.to_string());
+    };
+    let username = form.get("luci_username").map(String::as_str).unwrap_or("");
+    let password = form.get("luci_password").map(String::as_str).unwrap_or("");
+
+    let now_sec = realtime_sec();
+    let peer_label = client_peer_ip.unwrap_or("local");
+
+    if auth.check_login_rate_limit(peer_label, now_sec).is_err() {
+        return HttpResponse::json(403, r#"{"error":"access denied"}"#.to_string());
+    }
+
+    // Hard security gate: NEVER permit empty root password login over LuCI compat endpoint.
+    if username.is_empty() || auth.is_password_empty() || password.is_empty() {
+        auth.record_login_failure(peer_label, now_sec);
+        return HttpResponse::json(403, r#"{"error":"access denied"}"#.to_string());
+    }
+
+    if !auth.verify_credentials(username, password) {
+        auth.record_login_failure(peer_label, now_sec);
+        return HttpResponse::json(403, r#"{"error":"invalid credentials"}"#.to_string());
+    }
+
+    auth.clear_login_failures(peer_label);
+    let rec = sessions.issue(username, None, now_sec);
+    let cookie = if req.is_forwarded_https() {
+        format!(
+            "sysauth_https={}; path=/; HttpOnly; Secure; SameSite=Lax",
+            rec.sid
+        )
+    } else {
+        format!("sysauth_http={}; path=/; HttpOnly; SameSite=Lax", rec.sid)
+    };
+    HttpResponse::redirect(302, "/cgi-bin/luci/")
+        .with_header("Set-Cookie", cookie)
+        .with_header("Cache-Control", "no-store, no-cache")
+}
+
+// ---------------------------------------------------------------------------
+// Legacy LuCI JSON-RPC auth compatibility: `POST /cgi-bin/luci/rpc/auth[/]`
+// ---------------------------------------------------------------------------
+
+fn legacy_rpc_resp(status: u16, id: JsonValue, result: JsonValue, error: JsonValue) -> HttpResponse {
+    let payload = JsonValue::Object(vec![
+        ("id".into(), id),
+        ("result".into(), result),
+        ("error".into(), error),
+    ]);
+    HttpResponse::json(status, payload.to_json_string())
+        .with_header("Cache-Control", "no-store, no-cache")
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn handle_luci_rpc_auth_request(
+    req: &HttpRequest,
+    sysroot: Option<&Path>,
+    auth: &AuthEngine,
+    sessions: &UbusSessionStore,
+    client_peer_ip: Option<&str>,
+    trusted_forwarded_host: Option<&str>,
+    trusted_proxy_peer: bool,
+) -> HttpResponse {
+    if read_ubus_rpc_mode(sysroot) == UbusRpcMode::Off {
+        return HttpResponse::json(404, r#"{"error":"ubus rpc disabled"}"#.to_string());
+    }
+
+    if !is_allowed_ubus_peer_ip_with_sysroot(client_peer_ip, sysroot) {
+        return legacy_rpc_resp(
+            403,
+            JsonValue::Null,
+            JsonValue::Null,
+            JsonValue::Str("Access denied".into()),
+        );
+    }
+
+    let origin_ok = is_ubus_origin_allowed(req, trusted_forwarded_host, trusted_proxy_peer);
+
+    if req.method == "OPTIONS" {
+        if !origin_ok {
+            return HttpResponse::json(403, r#"{"error":"cross-origin forbidden"}"#.to_string());
+        }
+        return HttpResponse::binary_with_type(204, "text/plain; charset=utf-8", Vec::new())
+            .with_header("Allow", "POST, OPTIONS");
+    }
+
+    if req.method != "POST" {
+        return HttpResponse::json(405, r#"{"error":"method not allowed"}"#.to_string())
+            .with_header("Allow", "POST, OPTIONS");
+    }
+
+    if req.body.len() > MAX_UBUS_BODY_BYTES {
+        return HttpResponse::json(413, r#"{"error":"payload too large"}"#.to_string());
+    }
+
+    if !origin_ok {
+        return legacy_rpc_resp(
+            403,
+            JsonValue::Null,
+            JsonValue::Null,
+            JsonValue::Str("Access denied".into()),
+        );
+    }
+
+    let Ok(body_str) = std::str::from_utf8(&req.body) else {
+        return legacy_rpc_resp(
+            400,
+            JsonValue::Null,
+            JsonValue::Null,
+            JsonValue::Str("Parse error".into()),
+        );
+    };
+
+    let Ok(parsed) = parse_json_value_bounded(body_str, MAX_RPC_JSON_DEPTH) else {
+        return legacy_rpc_resp(
+            400,
+            JsonValue::Null,
+            JsonValue::Null,
+            JsonValue::Str("Parse error".into()),
+        );
+    };
+
+    let id = parsed.get("id").cloned().unwrap_or(JsonValue::Null);
+    if !matches!(
+        id,
+        JsonValue::Null | JsonValue::Int(_) | JsonValue::Uint(_) | JsonValue::Str(_)
+    ) {
+        return legacy_rpc_resp(
+            400,
+            JsonValue::Null,
+            JsonValue::Null,
+            JsonValue::Str("Invalid request".into()),
+        );
+    }
+
+    if parsed.get_str("method") != Some("login") {
+        return legacy_rpc_resp(
+            400,
+            id,
+            JsonValue::Null,
+            JsonValue::Str("Method not found".into()),
+        );
+    }
+
+    let Some(params) = parsed.get_array("params") else {
+        return legacy_rpc_resp(
+            400,
+            id,
+            JsonValue::Null,
+            JsonValue::Str("Invalid parameters".into()),
+        );
+    };
+    if params.len() != 2 {
+        return legacy_rpc_resp(
+            400,
+            id,
+            JsonValue::Null,
+            JsonValue::Str("Invalid parameters".into()),
+        );
+    }
+    let (Some(username), Some(password)) = (params[0].as_str(), params[1].as_str()) else {
+        return legacy_rpc_resp(
+            400,
+            id,
+            JsonValue::Null,
+            JsonValue::Str("Invalid parameters".into()),
+        );
+    };
+
+    let now_sec = realtime_sec();
+    let peer_label = client_peer_ip.unwrap_or("local");
+
+    if auth.check_login_rate_limit(peer_label, now_sec).is_err() {
+        return legacy_rpc_resp(
+            403,
+            id,
+            JsonValue::Null,
+            JsonValue::Str("Access denied".into()),
+        );
+    }
+
+    if username.is_empty() || auth.is_password_empty() || password.is_empty() {
+        auth.record_login_failure(peer_label, now_sec);
+        return legacy_rpc_resp(
+            403,
+            id,
+            JsonValue::Null,
+            JsonValue::Str("Access denied".into()),
+        );
+    }
+
+    if !auth.verify_credentials(username, password) {
+        auth.record_login_failure(peer_label, now_sec);
+        return legacy_rpc_resp(
+            403,
+            id,
+            JsonValue::Null,
+            JsonValue::Str("Access denied".into()),
+        );
+    }
+
+    auth.clear_login_failures(peer_label);
+    let rec = sessions.issue(username, None, now_sec);
+    legacy_rpc_resp(200, id, JsonValue::Str(rec.sid), JsonValue::Null)
+}
+
+fn extract_luci_admin_sysauth_sid(
+    req: &HttpRequest,
+    sessions: &UbusSessionStore,
+    now_sec: u64,
+) -> Option<String> {
+    if !matches!(
+        req.path.as_str(),
+        "/cgi-bin/luci/admin/ubus" | "/cgi-bin/luci/admin/ubus/"
+    ) {
+        return None;
+    }
+    let cookie_hdr = req.header("cookie")?;
+    let order = if req.is_forwarded_https() {
+        ["sysauth_https", "sysauth_http"]
+    } else {
+        ["sysauth_http", "sysauth_https"]
+    };
+    for name in order {
+        if let Some(val) = crate::auth::extract_cookie(cookie_hdr, name) {
+            let tok = val.trim();
+            if is_32_hex(tok) && sessions.validate_and_touch(tok, now_sec).is_some() {
+                return Some(tok.to_string());
+            }
+        }
+    }
+    None
+}
+
+#[allow(clippy::too_many_arguments)]
 fn dispatch_single_rpc(
     req: &JsonValue,
     mode: UbusRpcMode,
@@ -493,6 +890,7 @@ fn dispatch_single_rpc(
     sessions: &UbusSessionStore,
     peer_ip: &str,
     now_sec: u64,
+    cookie_sid: Option<&str>,
 ) -> JsonValue {
     let id = req.get("id").cloned().unwrap_or(JsonValue::Null);
     if !matches!(
@@ -515,7 +913,9 @@ fn dispatch_single_rpc(
             let Some(params) = req.get_array("params") else {
                 return rpc_error_value(id, RPC_ERR_INVALID_PARAMS, "Invalid parameters");
             };
-            handle_rpc_call(id, params, mode, sysroot, auth, sessions, peer_ip, now_sec)
+            handle_rpc_call(
+                id, params, mode, sysroot, auth, sessions, peer_ip, now_sec, cookie_sid,
+            )
         }
         "list" => {
             let params_opt = match req.get("params") {
@@ -525,7 +925,7 @@ fn dispatch_single_rpc(
                     return rpc_error_value(id, RPC_ERR_INVALID_PARAMS, "Invalid parameters");
                 }
             };
-            handle_rpc_list(id, params_opt, mode, sysroot, sessions, now_sec)
+            handle_rpc_list(id, params_opt, mode, sysroot, sessions, now_sec, cookie_sid)
         }
         _ => rpc_error_value(id, RPC_ERR_METHOD_NOT_FOUND, "Method not found"),
     }
@@ -587,7 +987,26 @@ fn build_available_objects(
             "getNetworkDevices",
             "getBoardJSON",
             "getWirelessDevices",
+            "getDUIDHints",
         ]),
+    );
+    map.insert(
+        "luci".to_string(),
+        empty_sig(&[
+            "getVersion",
+            "getInitList",
+            "getConntrackList",
+            "getRealtimeStats",
+            "getLocaltime",
+            "getUnixtime",
+            "getMountPoints",
+            "getLEDs",
+            "getFeatures",
+        ]),
+    );
+    map.insert(
+        "luci.wireguard".to_string(),
+        empty_sig(&["getWgInstances"]),
     );
     map.insert(
         "iwinfo".to_string(),
@@ -595,6 +1014,7 @@ fn build_available_objects(
             "devices",
             "info",
             "assoclist",
+            "scan",
             "freqlist",
             "txpowerlist",
             "countrylist",
@@ -602,8 +1022,20 @@ fn build_available_objects(
         ]),
     );
     let uci_methods: &[&str] = match mode {
-        UbusRpcMode::Full => &["configs", "get", "set", "add", "delete", "commit", "revert"],
-        _ => &["configs", "get"],
+        UbusRpcMode::Full => &[
+            "configs",
+            "get",
+            "changes",
+            "set",
+            "add",
+            "delete",
+            "commit",
+            "revert",
+            "apply",
+            "confirm",
+            "rollback",
+        ],
+        _ => &["configs", "get", "changes"],
     };
     map.insert("uci".to_string(), empty_sig(uci_methods));
     map.insert("file".to_string(), empty_sig(&["stat", "read"]));
@@ -664,6 +1096,7 @@ fn handle_rpc_list(
     sysroot: Option<&Path>,
     sessions: &UbusSessionStore,
     now_sec: u64,
+    cookie_sid: Option<&str>,
 ) -> JsonValue {
     let all = build_available_objects(mode, sysroot);
 
@@ -689,7 +1122,12 @@ fn handle_rpc_list(
     // Shape (c): standard `uhttpd-mod-ubus` glob string array (`[]`, `["hostapd.*"]`, `["*"]`).
     let globs: &[&str] = if let Some(&first) = strs.first() {
         if is_32_hex(first) {
-            if sessions.validate_and_touch(first, now_sec).is_none() {
+            let eff = if first == ZERO_UBUS_SID {
+                cookie_sid.unwrap_or(first)
+            } else {
+                first
+            };
+            if eff == ZERO_UBUS_SID || sessions.validate_and_touch(eff, now_sec).is_none() {
                 return rpc_error_value(id, RPC_ERR_ACCESS_DENIED, "Access denied");
             }
             &strs[1..]
@@ -727,6 +1165,7 @@ fn handle_rpc_call(
     sessions: &UbusSessionStore,
     peer_ip: &str,
     now_sec: u64,
+    cookie_sid: Option<&str>,
 ) -> JsonValue {
     if params.len() < 3 || params.len() > 4 {
         return rpc_error_value(id, RPC_ERR_INVALID_PARAMS, "Invalid parameters");
@@ -747,28 +1186,31 @@ fn handle_rpc_call(
         Some(_) => return rpc_error_value(id, RPC_ERR_INVALID_PARAMS, "Invalid parameters"),
     };
 
-    // Zero SID may ONLY invoke `session.login`.
-    if sid == ZERO_UBUS_SID {
-        if object == "session" && method == "login" {
-            return handle_session_login(id, args, mode, auth, sessions, peer_ip, now_sec);
-        }
-        return rpc_error_value(id, RPC_ERR_ACCESS_DENIED, "Access denied");
-    }
-
-    // Authenticated session required for everything else (including non-zero session.login).
+    // Zero SID may invoke `session.login` OR (on `/cgi-bin/luci/admin/ubus` only) authenticate via sysauth_* cookie.
     if object == "session" && method == "login" {
         return handle_session_login(id, args, mode, auth, sessions, peer_ip, now_sec);
     }
 
-    let Some(session) = sessions.validate_and_touch(sid, now_sec) else {
+    let effective_sid = if sid == ZERO_UBUS_SID {
+        let Some(csid) = cookie_sid else {
+            return rpc_error_value(id, RPC_ERR_ACCESS_DENIED, "Access denied");
+        };
+        csid
+    } else {
+        sid
+    };
+
+    let Some(session) = sessions.validate_and_touch(effective_sid, now_sec) else {
         return rpc_error_value(id, RPC_ERR_ACCESS_DENIED, "Access denied");
     };
 
     match object {
         "session" => handle_session_call(id, method, args, &session, mode, sessions, now_sec),
         "luci-rpc" => rpc_result_value(id, handle_luci_rpc_call(method, args, sysroot)),
+        "luci" => handle_luci_call(id, method, args, sysroot),
+        "luci.wireguard" => handle_luci_wireguard_call(id, method, args, sysroot),
         "iwinfo" => rpc_result_value(id, handle_iwinfo_call(method, args, sysroot)),
-        "uci" => handle_uci_call(id, method, args, mode, sysroot),
+        "uci" => handle_uci_call(id, method, args, mode, sysroot, Some(&session.sid)),
         "file" => handle_file_call(id, method, args, sysroot),
         _ => handle_ubusd_bridge_call(id, object, method, args, mode, sysroot),
     }
@@ -787,13 +1229,40 @@ fn build_session_acls(mode: UbusRpcMode) -> JsonValue {
     let ubus_acl = vec![
         ("session".into(), str_array(&["*"])),
         ("luci-rpc".into(), str_array(&["*"])),
+        (
+            "luci".into(),
+            str_array(&[
+                "getVersion",
+                "getInitList",
+                "getConntrackList",
+                "getRealtimeStats",
+                "getLocaltime",
+                "getUnixtime",
+                "getMountPoints",
+                "getLEDs",
+                "getFeatures",
+            ]),
+        ),
+        ("luci.wireguard".into(), str_array(&["getWgInstances"])),
         ("iwinfo".into(), str_array(&["*"])),
         (
             "uci".into(),
             str_array(if full {
-                &["configs", "get", "set", "add", "delete", "commit", "revert"]
+                &[
+                    "configs",
+                    "get",
+                    "changes",
+                    "set",
+                    "add",
+                    "delete",
+                    "commit",
+                    "revert",
+                    "apply",
+                    "confirm",
+                    "rollback",
+                ]
             } else {
-                &["configs", "get"]
+                &["configs", "get", "changes"]
             }),
         ),
         ("file".into(), str_array(&["stat", "read"])),
@@ -983,15 +1452,586 @@ fn handle_session_call(
 // Virtual object: `luci-rpc`
 // ---------------------------------------------------------------------------
 
-fn handle_luci_rpc_call(method: &str, _args: &JsonValue, sysroot: Option<&Path>) -> JsonValue {
+fn handle_luci_rpc_call(method: &str, args: &JsonValue, sysroot: Option<&Path>) -> JsonValue {
     match method {
         "getHostHints" => ubus_ok(build_host_hints(sysroot)),
-        "getDHCPLeases" => ubus_ok(build_dhcp_leases(sysroot)),
+        "getDHCPLeases" => ubus_ok(build_dhcp_leases(args, sysroot)),
         "getNetworkDevices" => ubus_ok(build_network_devices(sysroot)),
         "getBoardJSON" => ubus_ok(build_board_json(sysroot)),
         "getWirelessDevices" => ubus_ok(build_wireless_devices(sysroot)),
+        "getDUIDHints" => ubus_ok(JsonValue::Object(Vec::new())),
         _ => ubus_status_only(UBUS_STATUS_METHOD_NOT_FOUND),
     }
+}
+
+// ---------------------------------------------------------------------------
+// Virtual objects: `luci` & `luci.wireguard` (strictly read-only, secret-free)
+// ---------------------------------------------------------------------------
+
+const MAX_CONNTRACK_RPC_BYTES: usize = 64 * 1024;
+const MAX_CONNTRACK_RPC_ENTRIES: usize = 256;
+const MAX_INIT_LIST_ENTRIES: usize = 256;
+
+fn handle_luci_call(
+    id: JsonValue,
+    method: &str,
+    args: &JsonValue,
+    sysroot: Option<&Path>,
+) -> JsonValue {
+    match method {
+        "getVersion" => rpc_result_value(id, ubus_ok(build_luci_version(sysroot))),
+        "getInitList" => rpc_result_value(id, ubus_ok(build_luci_init_list(args, sysroot))),
+        "getConntrackList" => rpc_result_value(id, ubus_ok(build_luci_conntrack_list(sysroot))),
+        "getRealtimeStats" => rpc_result_value(id, ubus_ok(build_luci_realtime_stats(args, sysroot))),
+        "getLocaltime" | "getUnixtime" => rpc_result_value(
+            id,
+            ubus_ok(JsonValue::Object(vec![(
+                "result".into(),
+                JsonValue::Uint(realtime_sec()),
+            )])),
+        ),
+        "getMountPoints" => rpc_result_value(
+            id,
+            ubus_ok(JsonValue::Object(vec![(
+                "result".into(),
+                JsonValue::Array(build_luci_mount_points(sysroot)),
+            )])),
+        ),
+        "getLEDs" | "getFeatures" => {
+            rpc_result_value(id, ubus_ok(JsonValue::Object(Vec::new())))
+        }
+        "setPassword" | "setInitAction" | "setLocaltime" | "setBlockDetect" => {
+            rpc_error_value(id, RPC_ERR_ACCESS_DENIED, "Access denied")
+        }
+        _ => rpc_result_value(id, ubus_status_only(UBUS_STATUS_METHOD_NOT_FOUND)),
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn query_statvfs_bytes(path: &Path) -> Option<(u64, u64, u64)> {
+    use std::ffi::CString;
+    use std::os::raw::{c_char, c_int, c_ulong};
+    use std::os::unix::ffi::OsStrExt;
+
+    #[allow(dead_code)]
+    #[repr(C)]
+    struct LinuxStatvfs {
+        f_bsize: c_ulong,
+        f_frsize: c_ulong,
+        f_blocks: u64,
+        f_bfree: u64,
+        f_bavail: u64,
+        f_files: u64,
+        f_ffree: u64,
+        f_favail: u64,
+        f_fsid: c_ulong,
+        f_flag: c_ulong,
+        f_namemax: c_ulong,
+        __reserved: [c_int; 10],
+    }
+    extern "C" {
+        fn statvfs(path: *const c_char, buf: *mut LinuxStatvfs) -> c_int;
+    }
+    let cpath = CString::new(path.as_os_str().as_bytes()).ok()?;
+    let mut sv: LinuxStatvfs = unsafe { std::mem::zeroed() };
+    if unsafe { statvfs(cpath.as_ptr(), &mut sv) } != 0 || sv.f_blocks == 0 {
+        return None;
+    }
+    let bsize = if sv.f_frsize != 0 {
+        sv.f_frsize as u64
+    } else {
+        sv.f_bsize as u64
+    };
+    Some((
+        sv.f_blocks.saturating_mul(bsize),
+        sv.f_bavail.saturating_mul(bsize),
+        sv.f_bfree.saturating_mul(bsize),
+    ))
+}
+
+#[cfg(target_os = "macos")]
+fn query_statvfs_bytes(path: &Path) -> Option<(u64, u64, u64)> {
+    use std::ffi::CString;
+    use std::os::raw::{c_char, c_int, c_ulong};
+    use std::os::unix::ffi::OsStrExt;
+
+    #[allow(dead_code)]
+    #[repr(C)]
+    struct DarwinStatvfs {
+        f_bsize: c_ulong,
+        f_frsize: c_ulong,
+        f_blocks: u32,
+        f_bfree: u32,
+        f_bavail: u32,
+        f_files: u32,
+        f_ffree: u32,
+        f_favail: u32,
+        f_fsid: c_ulong,
+        f_flag: c_ulong,
+        f_namemax: c_ulong,
+    }
+    extern "C" {
+        fn statvfs(path: *const c_char, buf: *mut DarwinStatvfs) -> c_int;
+    }
+    let cpath = CString::new(path.as_os_str().as_bytes()).ok()?;
+    let mut sv: DarwinStatvfs = unsafe { std::mem::zeroed() };
+    if unsafe { statvfs(cpath.as_ptr(), &mut sv) } != 0 || sv.f_blocks == 0 {
+        return None;
+    }
+    let bsize = if sv.f_frsize != 0 {
+        sv.f_frsize as u64
+    } else {
+        sv.f_bsize as u64
+    };
+    Some((
+        u64::from(sv.f_blocks).saturating_mul(bsize),
+        u64::from(sv.f_bavail).saturating_mul(bsize),
+        u64::from(sv.f_bfree).saturating_mul(bsize),
+    ))
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn query_statvfs_bytes(_path: &Path) -> Option<(u64, u64, u64)> {
+    None
+}
+
+fn decode_mount_escape(raw: &str) -> String {
+    raw.replace("\\040", " ")
+        .replace("\\011", "\t")
+        .replace("\\012", "\n")
+        .replace("\\134", "\\")
+}
+
+fn build_luci_mount_points(sysroot: Option<&Path>) -> Vec<JsonValue> {
+    let mounts_path = resolve_in_sysroot(sysroot, "/proc/mounts");
+    let Ok(raw) = fs::read_to_string(&mounts_path) else {
+        return Vec::new();
+    };
+    let mut seen_mounts = BTreeSet::new();
+    let mut out = Vec::new();
+    for line in raw.lines() {
+        let cols: Vec<&str> = line.split_ascii_whitespace().collect();
+        if cols.len() < 3 {
+            continue;
+        }
+        let dev = decode_mount_escape(cols[0]);
+        let mount = decode_mount_escape(cols[1]);
+        let fstype = cols[2].to_ascii_lowercase();
+        if matches!(
+            fstype.as_str(),
+            "proc"
+                | "sysfs"
+                | "devtmpfs"
+                | "devpts"
+                | "cgroup"
+                | "cgroup2"
+                | "pstore"
+                | "debugfs"
+                | "tracefs"
+                | "securityfs"
+                | "configfs"
+                | "fusectl"
+                | "bpf"
+                | "hugetlbfs"
+                | "mqueue"
+                | "autofs"
+                | "ramfs"
+                | "devfs"
+                | "efivarfs"
+                | "selinuxfs"
+        ) {
+            continue;
+        }
+        if !seen_mounts.insert(mount.clone()) {
+            continue;
+        }
+        let probe_path = if mount == "/" {
+            sysroot.map(Path::to_path_buf).unwrap_or_else(|| PathBuf::from("/"))
+        } else {
+            resolve_in_sysroot(sysroot, &mount)
+        };
+        let Some((size, avail, free)) = query_statvfs_bytes(&probe_path) else {
+            continue;
+        };
+        out.push(JsonValue::Object(vec![
+            ("device".into(), JsonValue::Str(dev)),
+            ("mount".into(), JsonValue::Str(mount)),
+            ("size".into(), JsonValue::Uint(size)),
+            ("avail".into(), JsonValue::Uint(avail)),
+            ("free".into(), JsonValue::Uint(free)),
+        ]));
+    }
+    out
+}
+
+fn build_luci_version(sysroot: Option<&Path>) -> JsonValue {
+    let rev = fs::read_to_string(resolve_in_sysroot(sysroot, "/etc/zwrt_version"))
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "FerroOS".to_string());
+    JsonValue::Object(vec![
+        ("revision".into(), JsonValue::Str(rev)),
+        ("branch".into(), JsonValue::Str("FerroOS".into())),
+    ])
+}
+
+fn build_luci_init_list(args: &JsonValue, sysroot: Option<&Path>) -> JsonValue {
+    let filter_name = args.get_str("name");
+    if let Some(name) = filter_name {
+        if !is_valid_uci_ident(name) {
+            return JsonValue::Object(Vec::new());
+        }
+    }
+
+    // Scan `/etc/rc.d/S<nn><name>` once to determine enabled status & start priority.
+    let mut rc_starts: BTreeMap<String, u64> = BTreeMap::new();
+    let rc_dir = resolve_in_sysroot(sysroot, "/etc/rc.d");
+    if let Ok(rd) = fs::read_dir(&rc_dir) {
+        for ent in rd.flatten() {
+            let Ok(fname) = ent.file_name().into_string() else {
+                continue;
+            };
+            let bytes = fname.as_bytes();
+            if bytes.len() >= 4
+                && bytes[0] == b'S'
+                && bytes[1].is_ascii_digit()
+                && bytes[2].is_ascii_digit()
+            {
+                if let Ok(idx) = fname[1..3].parse::<u64>() {
+                    let svc = &fname[3..];
+                    if is_valid_uci_ident(svc) {
+                        rc_starts.entry(svc.to_string()).or_insert(idx);
+                    }
+                }
+            }
+        }
+    }
+
+    let init_dir = resolve_in_sysroot(sysroot, "/etc/init.d");
+    let mut names: Vec<String> = fs::read_dir(&init_dir)
+        .ok()
+        .map(|rd| {
+            rd.flatten()
+                .filter_map(|e| {
+                    let name = e.file_name().into_string().ok()?;
+                    if !is_valid_uci_ident(&name) {
+                        return None;
+                    }
+                    if let Some(want) = filter_name {
+                        if name != want {
+                            return None;
+                        }
+                    }
+                    Some(name)
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    names.sort();
+    names.truncate(MAX_INIT_LIST_ENTRIES);
+
+    let pairs = names
+        .into_iter()
+        .map(|name| {
+            let idx = rc_starts.get(&name).copied();
+            let entry = JsonValue::Object(vec![
+                ("index".into(), JsonValue::Uint(idx.unwrap_or(0))),
+                ("enabled".into(), JsonValue::Bool(idx.is_some())),
+            ]);
+            (name, entry)
+        })
+        .collect();
+    JsonValue::Object(pairs)
+}
+
+fn build_luci_conntrack_list(sysroot: Option<&Path>) -> JsonValue {
+    let ct_path = resolve_in_sysroot(sysroot, "/proc/net/nf_conntrack");
+    let Ok(file) = fs::File::open(&ct_path) else {
+        return JsonValue::Object(vec![("result".into(), JsonValue::Array(Vec::new()))]);
+    };
+    let mut buf = Vec::new();
+    if file
+        .take(MAX_CONNTRACK_RPC_BYTES as u64)
+        .read_to_end(&mut buf)
+        .is_err()
+    {
+        return JsonValue::Object(vec![("result".into(), JsonValue::Array(Vec::new()))]);
+    }
+    let text = String::from_utf8_lossy(&buf);
+    let mut items = Vec::new();
+    for line in text.lines() {
+        if items.len() >= MAX_CONNTRACK_RPC_ENTRIES {
+            break;
+        }
+        let parts: Vec<&str> = line.split_ascii_whitespace().collect();
+        if parts.len() < 6 {
+            continue;
+        }
+        let layer3 = parts[0];
+        let layer4 = parts[2];
+        let timeout = parts[4].parse::<u64>().unwrap_or(0);
+        let mut src: Option<&str> = None;
+        let mut dst: Option<&str> = None;
+        let mut sport: Option<u64> = None;
+        let mut dport: Option<u64> = None;
+        let mut bytes_sum: u64 = 0;
+        let mut packets_sum: u64 = 0;
+        for tok in &parts[5..] {
+            if let Some(v) = tok.strip_prefix("src=") {
+                if src.is_none() {
+                    src = Some(v);
+                }
+            } else if let Some(v) = tok.strip_prefix("dst=") {
+                if dst.is_none() {
+                    dst = Some(v);
+                }
+            } else if let Some(v) = tok.strip_prefix("sport=") {
+                if sport.is_none() {
+                    sport = v.parse::<u64>().ok();
+                }
+            } else if let Some(v) = tok.strip_prefix("dport=") {
+                if dport.is_none() {
+                    dport = v.parse::<u64>().ok();
+                }
+            } else if let Some(v) = tok.strip_prefix("bytes=") {
+                if let Ok(n) = v.parse::<u64>() {
+                    bytes_sum = bytes_sum.saturating_add(n);
+                }
+            } else if let Some(v) = tok.strip_prefix("packets=") {
+                if let Ok(n) = v.parse::<u64>() {
+                    packets_sum = packets_sum.saturating_add(n);
+                }
+            }
+        }
+        let (Some(src_ip), Some(dst_ip)) = (src, dst) else {
+            continue;
+        };
+        let mut obj = vec![
+            ("bytes".into(), JsonValue::Uint(bytes_sum)),
+            ("packets".into(), JsonValue::Uint(packets_sum)),
+            ("src".into(), JsonValue::Str(src_ip.into())),
+            ("dst".into(), JsonValue::Str(dst_ip.into())),
+            ("layer3".into(), JsonValue::Str(layer3.into())),
+            ("layer4".into(), JsonValue::Str(layer4.into())),
+            ("timeout".into(), JsonValue::Uint(timeout)),
+        ];
+        if let Some(sp) = sport {
+            obj.push(("sport".into(), JsonValue::Uint(sp)));
+        }
+        if let Some(dp) = dport {
+            obj.push(("dport".into(), JsonValue::Uint(dp)));
+        }
+        items.push(JsonValue::Object(obj));
+    }
+    JsonValue::Object(vec![("result".into(), JsonValue::Array(items))])
+}
+
+const MAX_RT_STATS_DEVS: usize = 64;
+const MAX_RT_STATS_SAMPLES: usize = 60;
+
+fn rt_stats_ring() -> &'static Mutex<BTreeMap<(String, String), VecDeque<[u64; 5]>>> {
+    static RING: OnceLock<Mutex<BTreeMap<(String, String), VecDeque<[u64; 5]>>>> = OnceLock::new();
+    RING.get_or_init(|| Mutex::new(BTreeMap::new()))
+}
+
+fn build_luci_realtime_stats(args: &JsonValue, sysroot: Option<&Path>) -> JsonValue {
+    build_luci_realtime_stats_at(args, sysroot, realtime_sec())
+}
+
+fn build_luci_realtime_stats_at(
+    args: &JsonValue,
+    sysroot: Option<&Path>,
+    now_sec: u64,
+) -> JsonValue {
+    let mode = args.get_str("mode").unwrap_or("");
+    let rows = match mode {
+        "interface" => {
+            if let Some(dev) = args.get_str("device").filter(|d| is_valid_netdev_name(d)) {
+                let stats_dir =
+                    resolve_in_sysroot(sysroot, &format!("/sys/class/net/{dev}/statistics"));
+                if stats_dir.is_dir() {
+                    let sample = [
+                        now_sec,
+                        read_sys_u64(&stats_dir.join("rx_bytes")),
+                        read_sys_u64(&stats_dir.join("rx_packets")),
+                        read_sys_u64(&stats_dir.join("tx_bytes")),
+                        read_sys_u64(&stats_dir.join("tx_packets")),
+                    ];
+                    let scope = sysroot
+                        .map(|p| p.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| "/".to_string());
+                    let key = (scope, dev.to_string());
+                    let mut guard = rt_stats_ring().lock().unwrap_or_else(|e| e.into_inner());
+                    if !guard.contains_key(&key) && guard.len() >= MAX_RT_STATS_DEVS {
+                        if let Some(first_k) = guard.keys().next().cloned() {
+                            guard.remove(&first_k);
+                        }
+                    }
+                    let buf = guard.entry(key).or_default();
+                    if let Some(last) = buf.back_mut() {
+                        if last[0] == now_sec {
+                            *last = sample;
+                        } else {
+                            if buf.len() >= MAX_RT_STATS_SAMPLES {
+                                buf.pop_front();
+                            }
+                            buf.push_back(sample);
+                        }
+                    } else {
+                        buf.push_back(sample);
+                    }
+                    buf.iter()
+                        .map(|row| {
+                            JsonValue::Array(row.iter().copied().map(JsonValue::Uint).collect())
+                        })
+                        .collect()
+                } else {
+                    Vec::new()
+                }
+            } else {
+                Vec::new()
+            }
+        }
+        "load" => {
+            let load_path = resolve_in_sysroot(sysroot, "/proc/loadavg");
+            if let Ok(raw) = fs::read_to_string(&load_path) {
+                let vals: Vec<u64> = raw
+                    .split_ascii_whitespace()
+                    .take(3)
+                    .filter_map(|t| t.parse::<f64>().ok())
+                    .map(|f| (f.max(0.0) * 100.0).round() as u64)
+                    .collect();
+                if vals.len() == 3 {
+                    vec![JsonValue::Array(vec![
+                        JsonValue::Uint(now_sec),
+                        JsonValue::Uint(vals[0]),
+                        JsonValue::Uint(vals[1]),
+                        JsonValue::Uint(vals[2]),
+                    ])]
+                } else {
+                    Vec::new()
+                }
+            } else {
+                Vec::new()
+            }
+        }
+        "conntrack" => {
+            let cnt_path =
+                resolve_in_sysroot(sysroot, "/proc/sys/net/netfilter/nf_conntrack_count");
+            if let Ok(raw) = fs::read_to_string(&cnt_path) {
+                if let Ok(cnt) = raw.trim().parse::<u64>() {
+                    vec![JsonValue::Array(vec![
+                        JsonValue::Uint(now_sec),
+                        JsonValue::Uint(0),
+                        JsonValue::Uint(cnt),
+                        JsonValue::Uint(0),
+                    ])]
+                } else {
+                    Vec::new()
+                }
+            } else {
+                Vec::new()
+            }
+        }
+        _ => Vec::new(),
+    };
+    JsonValue::Object(vec![("result".into(), JsonValue::Array(rows))])
+}
+
+fn handle_luci_wireguard_call(
+    id: JsonValue,
+    method: &str,
+    _args: &JsonValue,
+    sysroot: Option<&Path>,
+) -> JsonValue {
+    match method {
+        "getWgInstances" => rpc_result_value(id, ubus_ok(build_wireguard_instances(sysroot))),
+        _ => rpc_result_value(id, ubus_status_only(UBUS_STATUS_METHOD_NOT_FOUND)),
+    }
+}
+
+/// Build non-secret WireGuard instance status map (`luci.wireguard.getWgInstances`).
+/// STRICTLY excludes `private_key` and `preshared_key` in ALL modes.
+fn build_wireguard_instances(sysroot: Option<&Path>) -> JsonValue {
+    let root = sysroot.unwrap_or_else(|| Path::new("/"));
+    let Ok(pkg) = UciPackage::load_or_empty(root, "network") else {
+        return JsonValue::Object(Vec::new());
+    };
+    let live_map = crate::wireguard::read_live_wg_dump_map(sysroot);
+
+    let mut instances = Vec::new();
+    for iface in pkg.sections_of_type("interface") {
+        if iface.get("proto") != Some("wireguard") {
+            continue;
+        }
+        let Some(ifname) = iface.name() else {
+            continue;
+        };
+        let live_iface = live_map.get(ifname);
+        let peer_stype = format!("wireguard_{ifname}");
+        let mut peers = Vec::new();
+        for peer in pkg.sections_of_type(&peer_stype) {
+            let peer_name = peer
+                .get("description")
+                .or_else(|| peer.name())
+                .unwrap_or("")
+                .to_string();
+            let pubkey = peer.get("public_key").unwrap_or("").to_string();
+            let endpoint = match (peer.get("endpoint_host"), peer.get("endpoint_port")) {
+                (Some(h), Some(p)) if !h.is_empty() && !p.is_empty() => format!("{h}:{p}"),
+                (Some(h), _) if !h.is_empty() => h.to_string(),
+                _ => "(none)".to_string(),
+            };
+            let allowed_ips: Vec<JsonValue> = peer
+                .get_list("allowed_ips")
+                .into_iter()
+                .map(|s| JsonValue::Str(s.to_string()))
+                .collect();
+            let keepalive = peer
+                .get("persistent_keepalive")
+                .unwrap_or("off")
+                .to_string();
+            let live_peer = live_iface.and_then(|li| li.peers.get(&pubkey));
+            let latest_hs = live_peer.map(|lp| lp.latest_handshake).unwrap_or(0);
+            let rx_bytes = live_peer.map(|lp| lp.rx_bytes).unwrap_or(0);
+            let tx_bytes = live_peer.map(|lp| lp.tx_bytes).unwrap_or(0);
+            peers.push(JsonValue::Object(vec![
+                ("name".into(), JsonValue::Str(peer_name)),
+                ("public_key".into(), JsonValue::Str(pubkey)),
+                ("endpoint".into(), JsonValue::Str(endpoint)),
+                ("allowed_ips".into(), JsonValue::Array(allowed_ips)),
+                ("latest_handshake".into(), JsonValue::Str(latest_hs.to_string())),
+                ("transfer_rx".into(), JsonValue::Str(rx_bytes.to_string())),
+                ("transfer_tx".into(), JsonValue::Str(tx_bytes.to_string())),
+                ("persistent_keepalive".into(), JsonValue::Str(keepalive)),
+            ]));
+        }
+
+        let listen_port = iface.get("listen_port").unwrap_or("").to_string();
+        let pubkey = iface
+            .get("public_key")
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| {
+                live_iface
+                    .map(|li| li.public_key.clone())
+                    .filter(|s| !s.is_empty())
+            })
+            .unwrap_or_default();
+        let fwmark = iface.get("fwmark").unwrap_or("off").to_string();
+        instances.push((
+            ifname.to_string(),
+            JsonValue::Object(vec![
+                ("name".into(), JsonValue::Str(ifname.to_string())),
+                ("public_key".into(), JsonValue::Str(pubkey)),
+                ("listen_port".into(), JsonValue::Str(listen_port)),
+                ("fwmark".into(), JsonValue::Str(fwmark)),
+                ("peers".into(), JsonValue::Array(peers)),
+            ]),
+        ));
+    }
+    JsonValue::Object(instances)
 }
 
 #[derive(Default)]
@@ -1068,39 +2108,97 @@ fn build_host_hints(sysroot: Option<&Path>) -> JsonValue {
     JsonValue::Object(pairs)
 }
 
-fn build_dhcp_leases(sysroot: Option<&Path>) -> JsonValue {
+fn build_dhcp_leases(args: &JsonValue, sysroot: Option<&Path>) -> JsonValue {
     let now_sec = realtime_sec();
+    let family = args.get("family").and_then(|v| {
+        v.as_u64()
+            .or_else(|| v.as_i64().filter(|&n| n > 0).map(|n| n as u64))
+            .or_else(|| v.as_str().and_then(|s| s.trim().parse::<u64>().ok()))
+    });
+    let include_v4 = family != Some(6);
+    let include_v6 = family != Some(4);
+
     let mut leases4 = Vec::new();
-    if let Ok(raw) = fs::read_to_string(resolve_in_sysroot(sysroot, "/tmp/dhcp.leases")) {
-        for line in raw.lines() {
-            let parts: Vec<&str> = line.split_ascii_whitespace().collect();
-            if parts.len() < 4 {
-                continue;
+    if include_v4 {
+        if let Ok(raw) = fs::read_to_string(resolve_in_sysroot(sysroot, "/tmp/dhcp.leases")) {
+            for line in raw.lines() {
+                let parts: Vec<&str> = line.split_ascii_whitespace().collect();
+                if parts.len() < 4 {
+                    continue;
+                }
+                let exp_ts = parts[0].parse::<u64>().unwrap_or(0);
+                let expires = if exp_ts == 0 {
+                    0i64
+                } else {
+                    exp_ts.saturating_sub(now_sec) as i64
+                };
+                let mac = parts[1].to_ascii_uppercase();
+                let ip = parts[2];
+                let hostname = if parts[3] == "*" { "" } else { parts[3] };
+                let mut obj = vec![
+                    ("expires".into(), JsonValue::Int(expires)),
+                    ("macaddr".into(), JsonValue::Str(mac)),
+                    ("ipaddr".into(), JsonValue::Str(ip.into())),
+                ];
+                if !hostname.is_empty() {
+                    obj.push(("hostname".into(), JsonValue::Str(hostname.into())));
+                }
+                leases4.push(JsonValue::Object(obj));
             }
-            let exp_ts = parts[0].parse::<u64>().unwrap_or(0);
-            let expires = if exp_ts == 0 {
-                0i64
-            } else {
-                exp_ts.saturating_sub(now_sec) as i64
-            };
-            let mac = parts[1].to_ascii_uppercase();
-            let ip = parts[2];
-            let hostname = if parts[3] == "*" { "" } else { parts[3] };
-            let mut obj = vec![
-                ("expires".into(), JsonValue::Int(expires)),
-                ("macaddr".into(), JsonValue::Str(mac)),
-                ("ipaddr".into(), JsonValue::Str(ip.into())),
-            ];
-            if !hostname.is_empty() {
-                obj.push(("hostname".into(), JsonValue::Str(hostname.into())));
-            }
-            leases4.push(JsonValue::Object(obj));
         }
     }
-    JsonValue::Object(vec![
-        ("dhcp_leases".into(), JsonValue::Array(leases4)),
-        ("dhcp6_leases".into(), JsonValue::Array(Vec::new())),
-    ])
+
+    let mut leases6 = Vec::new();
+    if include_v6 {
+        let mut grouped: Vec<(String, u64, String, Vec<String>)> = Vec::new();
+        let mut key_to_idx: BTreeMap<(String, u64, String), usize> = BTreeMap::new();
+        let odhcpd_raw =
+            fs::read_to_string(resolve_in_sysroot(sysroot, "/tmp/odhcpd.leases")).unwrap_or_default();
+        for (_iface, duid, expiry, hostname, ip6) in
+            crate::domains_ops::parse_odhcpd_leases(&odhcpd_raw)
+        {
+            let k = (duid.clone(), expiry, hostname.clone());
+            if let Some(&idx) = key_to_idx.get(&k) {
+                if !grouped[idx].3.iter().any(|x| x == &ip6) {
+                    grouped[idx].3.push(ip6);
+                }
+            } else {
+                let idx = grouped.len();
+                key_to_idx.insert(k, idx);
+                grouped.push((duid, expiry, hostname, vec![ip6]));
+            }
+        }
+        for (duid, expiry, hostname, addrs) in grouped {
+            let expires = if expiry == 0 {
+                0i64
+            } else {
+                expiry.saturating_sub(now_sec) as i64
+            };
+            let primary_ip = addrs.first().cloned().unwrap_or_default();
+            let mut obj = vec![
+                ("expires".into(), JsonValue::Int(expires)),
+                ("duid".into(), JsonValue::Str(duid)),
+                ("ip6addr".into(), JsonValue::Str(primary_ip)),
+                (
+                    "ip6addrs".into(),
+                    JsonValue::Array(addrs.into_iter().map(JsonValue::Str).collect()),
+                ),
+            ];
+            if !hostname.is_empty() {
+                obj.push(("hostname".into(), JsonValue::Str(hostname)));
+            }
+            leases6.push(JsonValue::Object(obj));
+        }
+    }
+
+    let mut pairs = Vec::new();
+    if include_v4 {
+        pairs.push(("dhcp_leases".into(), JsonValue::Array(leases4)));
+    }
+    if include_v6 {
+        pairs.push(("dhcp6_leases".into(), JsonValue::Array(leases6)));
+    }
+    JsonValue::Object(pairs)
 }
 
 fn read_sys_u64(path: &Path) -> u64 {
@@ -1216,11 +2314,40 @@ fn build_board_json(sysroot: Option<&Path>) -> JsonValue {
     )])
 }
 
+fn is_netdev_runtime_up(sysroot: Option<&Path>, ifname: &str) -> bool {
+    let net_dir = resolve_in_sysroot(sysroot, &format!("/sys/class/net/{ifname}"));
+    if !net_dir.exists() {
+        return false;
+    }
+    let operstate = fs::read_to_string(net_dir.join("operstate"))
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+    let carrier = read_sys_u64(&net_dir.join("carrier"));
+    operstate == "up" || carrier == 1
+}
+
+fn fetch_live_wireless_status_json(sysroot: Option<&Path>) -> Option<JsonValue> {
+    if let Some(root) = sysroot {
+        let raw = fs::read_to_string(root.join("tmp/ubus_wireless_status.json")).ok()?;
+        return JsonValue::parse(raw.trim()).ok();
+    }
+    if is_live_openwrt_sysroot(sysroot) {
+        if let Ok((0, out, _)) =
+            run_cmd_capture_timeout("ubus", &["call", "network.wireless", "status"], 1500)
+        {
+            return JsonValue::parse(out.trim()).ok();
+        }
+    }
+    None
+}
+
 fn build_wireless_devices(sysroot: Option<&Path>) -> JsonValue {
     let root = sysroot.unwrap_or_else(|| Path::new("/"));
     let Ok(pkg) = UciPackage::load_or_empty(root, "wireless") else {
         return JsonValue::Object(Vec::new());
     };
+    let live_ubus = fetch_live_wireless_status_json(sysroot);
 
     let mut out = Vec::new();
     for (idx, radio) in pkg.sections_of_type("wifi-device").iter().enumerate() {
@@ -1229,6 +2356,7 @@ fn build_wireless_devices(sysroot: Option<&Path>) -> JsonValue {
             .map(str::to_string)
             .unwrap_or_else(|| format!("radio{idx}"));
         let disabled = matches!(radio.get("disabled"), Some("1" | "true"));
+        let ubus_radio = live_ubus.as_ref().and_then(|v| v.get(&rname));
         let mut cfg_pairs = Vec::new();
         for key in ["band", "channel", "htmode", "country", "txpower"] {
             if let Some(v) = radio.get(key) {
@@ -1236,6 +2364,7 @@ fn build_wireless_devices(sysroot: Option<&Path>) -> JsonValue {
             }
         }
         let mut ifaces = Vec::new();
+        let mut any_iface_up = false;
         for iface in pkg.sections_of_type("wifi-iface") {
             let matches_radio = iface.get("device") == Some(rname.as_str())
                 || iface.get_list("device").iter().any(|d| d == &rname);
@@ -1243,26 +2372,61 @@ fn build_wireless_devices(sysroot: Option<&Path>) -> JsonValue {
                 continue;
             }
             let sec_name = iface.name().unwrap_or("iface").to_string();
+            let iface_disabled = matches!(iface.get("disabled"), Some("1" | "true"));
             let mut icfg = Vec::new();
             for key in ["mode", "ssid", "encryption", "network", "mlo"] {
                 if let Some(v) = iface.get(key) {
                     icfg.push((key.to_string(), JsonValue::Str(v.to_string())));
                 }
             }
-            let ifname = iface
-                .get("ifname")
+            let ubus_iface = ubus_radio
+                .and_then(|r| r.get_array("interfaces"))
+                .and_then(|arr| {
+                    arr.iter()
+                        .find(|item| item.get_str("section") == Some(sec_name.as_str()))
+                });
+            let cand_ifname = ubus_iface
+                .and_then(|ui| ui.get_str("ifname"))
+                .filter(|s| !s.is_empty())
                 .map(str::to_string)
-                .unwrap_or_else(|| sec_name.clone());
-            ifaces.push(JsonValue::Object(vec![
-                ("section".into(), JsonValue::Str(sec_name)),
-                ("ifname".into(), JsonValue::Str(ifname)),
-                ("config".into(), JsonValue::Object(icfg)),
-            ]));
+                .or_else(|| {
+                    iface
+                        .get("ifname")
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                });
+            let iface_up = !disabled
+                && !iface_disabled
+                && if let Some(ur) = ubus_radio {
+                    ur.get_bool("up").unwrap_or(false) && cand_ifname.is_some()
+                } else {
+                    cand_ifname
+                        .as_deref()
+                        .is_some_and(|dev| is_netdev_runtime_up(sysroot, dev))
+                };
+            if iface_up {
+                any_iface_up = true;
+            }
+            let mut iface_pairs = vec![("section".into(), JsonValue::Str(sec_name))];
+            if iface_up {
+                if let Some(real_ifname) = cand_ifname {
+                    iface_pairs.push(("ifname".into(), JsonValue::Str(real_ifname)));
+                }
+            }
+            iface_pairs.push(("config".into(), JsonValue::Object(icfg)));
+            ifaces.push(JsonValue::Object(iface_pairs));
         }
+        let radio_up = if disabled {
+            false
+        } else if let Some(ubus_up) = ubus_radio.and_then(|r| r.get_bool("up")) {
+            ubus_up
+        } else {
+            any_iface_up
+        };
         out.push((
             rname,
             JsonValue::Object(vec![
-                ("up".into(), JsonValue::Bool(!disabled)),
+                ("up".into(), JsonValue::Bool(radio_up)),
                 ("disabled".into(), JsonValue::Bool(disabled)),
                 ("config".into(), JsonValue::Object(cfg_pairs)),
                 ("interfaces".into(), JsonValue::Array(ifaces)),
@@ -1403,13 +2567,15 @@ fn handle_iwinfo_call(method: &str, args: &JsonValue, sysroot: Option<&Path>) ->
             if !is_valid_uci_ident(sec) {
                 return ubus_status_only(UBUS_STATUS_INVALID_ARGUMENT);
             }
-            let phy = if sec == "radio1" { "phy0" } else { "phy0" };
-            ubus_ok(JsonValue::Object(vec![(
-                "phyname".into(),
-                JsonValue::Str(phy.into()),
-            )]))
+            match resolve_iwinfo_phyname(sec, sysroot) {
+                Some(phy) => ubus_ok(JsonValue::Object(vec![(
+                    "phyname".into(),
+                    JsonValue::Str(phy),
+                )])),
+                None => ubus_status_only(UBUS_STATUS_NOT_FOUND),
+            }
         }
-        "freqlist" | "txpowerlist" | "countrylist" => {
+        "scan" | "freqlist" | "txpowerlist" | "countrylist" => {
             let Some(dev) = args.get_str("device") else {
                 return ubus_status_only(UBUS_STATUS_INVALID_ARGUMENT);
             };
@@ -1515,6 +2681,135 @@ fn build_iwinfo_fallback_info(dev: &str, sysroot: Option<&Path>) -> JsonValue {
         ("signal".into(), JsonValue::Int(0)),
         ("noise".into(), JsonValue::Int(-95)),
     ])
+}
+
+fn read_phy_from_netdev(sysroot: Option<&Path>, dev: &str) -> Option<String> {
+    if !is_valid_netdev_name(dev) {
+        return None;
+    }
+    let phy80211 = resolve_in_sysroot(sysroot, &format!("/sys/class/net/{dev}/phy80211"));
+    if let Ok(target) = fs::read_link(&phy80211) {
+        if let Some(name) = target.file_name().and_then(|n| n.to_str()) {
+            if name.starts_with("phy") && is_valid_uci_ident(name) {
+                return Some(name.to_string());
+            }
+        }
+    }
+    if let Ok(name_raw) = fs::read_to_string(phy80211.join("name")) {
+        let name = name_raw.trim();
+        if name.starts_with("phy") && is_valid_uci_ident(name) {
+            return Some(name.to_string());
+        }
+    }
+    None
+}
+
+fn find_phy_under_sys_device_path(sysroot: Option<&Path>, dev_path: &str) -> Option<String> {
+    let rel = dev_path.trim().trim_start_matches('/');
+    if rel.is_empty() || rel.contains("..") {
+        return None;
+    }
+    for base in ["/sys/devices", "/sys/devices/platform"] {
+        let cand = resolve_in_sysroot(sysroot, &format!("{base}/{rel}/ieee80211"));
+        if let Ok(rd) = fs::read_dir(&cand) {
+            let mut phys: Vec<String> = rd
+                .flatten()
+                .filter_map(|e| e.file_name().into_string().ok())
+                .filter(|n| n.starts_with("phy") && is_valid_uci_ident(n))
+                .collect();
+            phys.sort();
+            if let Some(p) = phys.into_iter().next() {
+                return Some(p);
+            }
+        }
+    }
+    None
+}
+
+fn resolve_iwinfo_phyname(section: &str, sysroot: Option<&Path>) -> Option<String> {
+    if section.starts_with("phy")
+        && resolve_in_sysroot(sysroot, &format!("/sys/class/ieee80211/{section}")).exists()
+    {
+        return Some(section.to_string());
+    }
+    if let Some(phy) = read_phy_from_netdev(sysroot, section) {
+        return Some(phy);
+    }
+
+    let root = sysroot.unwrap_or_else(|| Path::new("/"));
+    let pkg = UciPackage::load_or_empty(root, "wireless").ok()?;
+
+    if let Some(radio) = pkg.section_by_name(section).filter(|s| s.stype() == "wifi-device") {
+        if let Some(explicit_phy) = radio.get("phy").filter(|p| is_valid_uci_ident(p)) {
+            return Some(explicit_phy.to_string());
+        }
+        if let Some(p) = radio.get("path").and_then(|p| find_phy_under_sys_device_path(sysroot, p)) {
+            return Some(p);
+        }
+        for iface in pkg.sections_of_type("wifi-iface") {
+            let matches_radio = iface.get("device") == Some(section)
+                || iface.get_list("device").iter().any(|d| d == &section);
+            if matches_radio {
+                if let Some(dev) = iface.get("ifname") {
+                    if let Some(phy) = read_phy_from_netdev(sysroot, dev) {
+                        return Some(phy);
+                    }
+                }
+            }
+        }
+        if let Some(suffix) = section.strip_prefix("radio") {
+            if !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit()) {
+                let candidate = format!("phy{suffix}");
+                if resolve_in_sysroot(sysroot, &format!("/sys/class/ieee80211/{candidate}")).exists()
+                {
+                    return Some(candidate);
+                }
+            }
+        }
+        let ieee_dir = resolve_in_sysroot(sysroot, "/sys/class/ieee80211");
+        if let Ok(rd) = fs::read_dir(&ieee_dir) {
+            let mut phys: Vec<String> = rd
+                .flatten()
+                .filter_map(|e| e.file_name().into_string().ok())
+                .filter(|n| n.starts_with("phy") && is_valid_uci_ident(n))
+                .collect();
+            phys.sort();
+            if let Some(first) = phys.into_iter().next() {
+                return Some(first);
+            }
+        }
+        return Some("phy0".to_string());
+    }
+
+    if let Some(iface) = pkg.section_by_name(section).filter(|s| s.stype() == "wifi-iface") {
+        if let Some(dev) = iface.get("ifname") {
+            if let Some(phy) = read_phy_from_netdev(sysroot, dev) {
+                return Some(phy);
+            }
+        }
+        if let Some(rname) = iface
+            .get("device")
+            .map(str::to_string)
+            .or_else(|| iface.get_list("device").into_iter().next().map(str::to_string))
+        {
+            if rname != section {
+                return resolve_iwinfo_phyname(&rname, sysroot);
+            }
+        }
+    }
+
+    if let Ok(rd) = fs::read_dir(resolve_in_sysroot(sysroot, "/sys/class/ieee80211")) {
+        let mut phys: Vec<String> = rd
+            .flatten()
+            .filter_map(|e| e.file_name().into_string().ok())
+            .filter(|n| n.starts_with("phy") && is_valid_uci_ident(n))
+            .collect();
+        phys.sort();
+        if let Some(first) = phys.into_iter().next() {
+            return Some(first);
+        }
+    }
+    None
 }
 
 // ---------------------------------------------------------------------------
@@ -1661,14 +2956,362 @@ fn uci_parsed_section_to_json(
     (sec_key, JsonValue::Object(pairs))
 }
 
+const UBUS_UCI_STAGE_DIR: &str = "/tmp/ferro-ubus-uci";
+
+fn ubus_rollback_sync() -> &'static (Mutex<u64>, Condvar) {
+    static SYNC: OnceLock<(Mutex<u64>, Condvar)> = OnceLock::new();
+    SYNC.get_or_init(|| (Mutex::new(0), Condvar::new()))
+}
+
+fn next_ubus_rollback_gen() -> u64 {
+    let (mtx, cv) = ubus_rollback_sync();
+    let mut g = mtx.lock().unwrap_or_else(|e| e.into_inner());
+    *g = g.wrapping_add(1).max(1);
+    let val = *g;
+    cv.notify_all();
+    val
+}
+
+fn resolve_uci_stage_dir(sysroot: Option<&Path>, session_sid: Option<&str>) -> PathBuf {
+    let scope = session_sid
+        .filter(|s| *s != ZERO_UBUS_SID && is_valid_uci_ident(s))
+        .unwrap_or("global");
+    resolve_in_sysroot(sysroot, UBUS_UCI_STAGE_DIR).join(scope)
+}
+
+fn effective_uci_session<'a>(args: &'a JsonValue, call_sid: Option<&'a str>) -> Option<&'a str> {
+    args.get_str("ubus_rpc_session")
+        .filter(|s| *s != ZERO_UBUS_SID && is_valid_uci_ident(s))
+        .or_else(|| call_sid.filter(|s| *s != ZERO_UBUS_SID && is_valid_uci_ident(s)))
+}
+
+fn load_uci_package_with_stage(
+    root: &Path,
+    sysroot: Option<&Path>,
+    stage_dir: &Path,
+    config: &str,
+) -> Result<(UciPackage, bool), ()> {
+    let staged_cfg = stage_dir.join(config);
+    if staged_cfg.is_file() {
+        let raw = fs::read_to_string(&staged_cfg).map_err(|_| ())?;
+        let pkg = UciPackage::parse(&raw);
+        return Ok((pkg, true));
+    }
+    let real_path = resolve_in_sysroot(sysroot, &format!("/etc/config/{config}"));
+    if real_path.is_file() {
+        let pkg = UciPackage::load(root, config).map_err(|_| ())?;
+        return Ok((pkg, false));
+    }
+    let pkg = UciPackage::load_or_empty(root, config).map_err(|_| ())?;
+    Ok((pkg, false))
+}
+
+fn save_staged_uci_pkg_and_changes(
+    stage_dir: &Path,
+    config: &str,
+    pkg: &UciPackage,
+    changes: &[JsonValue],
+) -> Result<(), ()> {
+    fs::create_dir_all(stage_dir).map_err(|_| ())?;
+    let _ = fs::set_permissions(stage_dir, fs::Permissions::from_mode(0o700));
+    let staged_cfg = stage_dir.join(config);
+    write_atomic(&staged_cfg, pkg.render().as_bytes(), 0o600).map_err(|_| ())?;
+    let ch_path = stage_dir.join(format!("{config}.changes"));
+    let ch_json = JsonValue::Array(changes.to_vec()).to_json_string();
+    write_atomic(&ch_path, ch_json.as_bytes(), 0o600).map_err(|_| ())?;
+    Ok(())
+}
+
+fn load_staged_changes_vec(stage_dir: &Path, config: &str) -> Vec<JsonValue> {
+    let ch_path = stage_dir.join(format!("{config}.changes"));
+    let Ok(raw) = fs::read_to_string(ch_path) else {
+        return Vec::new();
+    };
+    JsonValue::parse(&raw)
+        .ok()
+        .and_then(|v| v.as_array().map(|a| a.to_vec()))
+        .unwrap_or_default()
+}
+
+fn list_staged_packages(stage_dir: &Path) -> Vec<String> {
+    let mut pkgs = Vec::new();
+    let Ok(rd) = fs::read_dir(stage_dir) else {
+        return pkgs;
+    };
+    for ent in rd.flatten() {
+        let Ok(name) = ent.file_name().into_string() else {
+            continue;
+        };
+        if name.starts_with('.') || name.contains('.') || !is_valid_uci_ident(&name) {
+            continue;
+        }
+        if ent.path().is_file() {
+            pkgs.push(name);
+        }
+    }
+    pkgs.sort();
+    pkgs
+}
+
+fn redact_change_entry_if_needed(entry: &JsonValue, redact: bool) -> JsonValue {
+    if !redact {
+        return entry.clone();
+    }
+    let Some(items) = entry.as_array() else {
+        return entry.clone();
+    };
+    let op = items.first().and_then(|v| v.as_str()).unwrap_or("");
+    let opt = items.get(2).and_then(|v| v.as_str()).unwrap_or("");
+    if op == "set" && items.len() >= 4 && is_secret_uci_option(opt) {
+        let mut out = items[..3].to_vec();
+        out.push(JsonValue::Str("***".into()));
+        return JsonValue::Array(out);
+    }
+    entry.clone()
+}
+
+fn apply_uci_values_to_section(
+    pkg: &mut UciPackage,
+    canonical_sec: &str,
+    log_sec: &str,
+    values: &[(String, JsonValue)],
+    changes: &mut Vec<JsonValue>,
+) -> Result<(), u64> {
+    let safe_str =
+        |s: &str| s.len() <= 512 && !s.bytes().any(|b| matches!(b, 0 | b'\r' | b'\n'));
+    for (k, v) in values {
+        if !is_valid_uci_ident(k) {
+            return Err(UBUS_STATUS_INVALID_ARGUMENT);
+        }
+        match v {
+            JsonValue::Str(s) => {
+                if !safe_str(s) {
+                    return Err(UBUS_STATUS_INVALID_ARGUMENT);
+                }
+                pkg.set(canonical_sec, k, s);
+                changes.push(JsonValue::Array(vec![
+                    JsonValue::Str("set".into()),
+                    JsonValue::Str(log_sec.to_string()),
+                    JsonValue::Str(k.clone()),
+                    JsonValue::Str(s.clone()),
+                ]));
+            }
+            JsonValue::Int(n) => {
+                let s = n.to_string();
+                pkg.set(canonical_sec, k, &s);
+                changes.push(JsonValue::Array(vec![
+                    JsonValue::Str("set".into()),
+                    JsonValue::Str(log_sec.to_string()),
+                    JsonValue::Str(k.clone()),
+                    JsonValue::Str(s),
+                ]));
+            }
+            JsonValue::Uint(n) => {
+                let s = n.to_string();
+                pkg.set(canonical_sec, k, &s);
+                changes.push(JsonValue::Array(vec![
+                    JsonValue::Str("set".into()),
+                    JsonValue::Str(log_sec.to_string()),
+                    JsonValue::Str(k.clone()),
+                    JsonValue::Str(s),
+                ]));
+            }
+            JsonValue::Bool(b) => {
+                let s = if *b { "1" } else { "0" };
+                pkg.set(canonical_sec, k, s);
+                changes.push(JsonValue::Array(vec![
+                    JsonValue::Str("set".into()),
+                    JsonValue::Str(log_sec.to_string()),
+                    JsonValue::Str(k.clone()),
+                    JsonValue::Str(s.to_string()),
+                ]));
+            }
+            JsonValue::Array(arr) => {
+                let mut strs = Vec::with_capacity(arr.len());
+                for item in arr {
+                    match item {
+                        JsonValue::Str(s) => {
+                            if !safe_str(s) {
+                                return Err(UBUS_STATUS_INVALID_ARGUMENT);
+                            }
+                            strs.push(s.clone());
+                        }
+                        JsonValue::Int(n) => strs.push(n.to_string()),
+                        JsonValue::Uint(n) => strs.push(n.to_string()),
+                        _ => {}
+                    }
+                }
+                let refs: Vec<&str> = strs.iter().map(String::as_str).collect();
+                pkg.set_list(canonical_sec, k, &refs);
+                changes.push(JsonValue::Array(vec![
+                    JsonValue::Str("set".into()),
+                    JsonValue::Str(log_sec.to_string()),
+                    JsonValue::Str(k.clone()),
+                    JsonValue::Array(strs.into_iter().map(JsonValue::Str).collect()),
+                ]));
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+fn reload_uci_package_live(pkg: &str) {
+    crate::live_hw::invalidate_live_caches_for_pkg(pkg);
+    if pkg == "wireless" {
+        if crate::domains_net::reject_11r_if_mlo_active(None, true).is_err() {
+            crate::domains_net::spawn_full_wifi_restart();
+            return;
+        }
+    }
+    if Path::new("/sbin/luci-reload").exists() {
+        let _ = run_cmd_capture_timeout("/sbin/luci-reload", &[pkg], 5_000);
+        return;
+    }
+    let event_json = format!(
+        r#"{{"type":"config.change","data":{{"package":"{}"}}}}"#,
+        pkg
+    );
+    let _ = run_cmd_capture_timeout("ubus", &["call", "service", "event", &event_json], 3_000);
+}
+
+fn commit_staged_uci_packages(
+    sysroot: Option<&Path>,
+    stage_dir: &Path,
+    target_config: Option<&str>,
+) -> Result<Vec<(String, bool, u32, Vec<u8>)>, ()> {
+    let pkgs = if let Some(cfg) = target_config {
+        if stage_dir.join(cfg).is_file() {
+            vec![cfg.to_string()]
+        } else {
+            Vec::new()
+        }
+    } else {
+        list_staged_packages(stage_dir)
+    };
+    let needs_wifi_lock = pkgs.iter().any(|p| p == "wireless" || p == "zmesh");
+    let mut backups = Vec::new();
+    {
+        let _wifi_lock = if needs_wifi_lock {
+            Some(
+                crate::domains_net::try_lock_wifi_write(
+                    &resolve_in_sysroot(sysroot, crate::domains_net::WIFI7_LOCK_PATH),
+                    5000,
+                )
+                .map_err(|_| ())?,
+            )
+        } else {
+            None
+        };
+        for pkg_name in pkgs {
+            if is_blocked_uci_write_package(&pkg_name) {
+                continue;
+            }
+            let staged_path = stage_dir.join(&pkg_name);
+            let Ok(staged_bytes) = fs::read(&staged_path) else {
+                continue;
+            };
+            let dest = resolve_in_sysroot(sysroot, &format!("/etc/config/{pkg_name}"));
+            let (existed, prev_mode, prev_bytes) = match fs::read(&dest) {
+                Ok(b) => {
+                    let m = fs::metadata(&dest)
+                        .map(|md| md.permissions().mode() & 0o777)
+                        .unwrap_or(0o644);
+                    (true, m, b)
+                }
+                Err(_) => (false, 0o644, Vec::new()),
+            };
+            write_atomic(&dest, &staged_bytes, prev_mode).map_err(|_| ())?;
+            backups.push((pkg_name.clone(), existed, prev_mode, prev_bytes));
+            let _ = fs::remove_file(&staged_path);
+            let _ = fs::remove_file(stage_dir.join(format!("{pkg_name}.changes")));
+        }
+    }
+    for (pkg_name, _, _, _) in &backups {
+        if sysroot.is_none() {
+            reload_uci_package_live(pkg_name);
+        } else {
+            crate::live_hw::invalidate_live_caches_for_pkg(pkg_name);
+        }
+    }
+    Ok(backups)
+}
+
+fn perform_ubus_rollback(sysroot: Option<&Path>, stage_dir: &Path) -> Result<bool, ()> {
+    let rb_dir = stage_dir.join(".rollback");
+    let meta_path = rb_dir.join("meta.json");
+    let Ok(raw) = fs::read_to_string(&meta_path) else {
+        return Ok(false);
+    };
+    let Ok(meta) = JsonValue::parse(&raw) else {
+        let _ = fs::remove_dir_all(&rb_dir);
+        return Ok(false);
+    };
+    let Some(files) = meta.get_array("files") else {
+        let _ = fs::remove_dir_all(&rb_dir);
+        return Ok(false);
+    };
+    let needs_wifi_lock = files.iter().any(|entry| {
+        entry
+            .get_str("pkg")
+            .is_some_and(|p| p == "wireless" || p == "zmesh")
+    });
+    let mut touched_pkgs = Vec::new();
+    {
+        let _wifi_lock = if needs_wifi_lock {
+            Some(
+                crate::domains_net::try_lock_wifi_write(
+                    &resolve_in_sysroot(sysroot, crate::domains_net::WIFI7_LOCK_PATH),
+                    5000,
+                )
+                .map_err(|_| ())?,
+            )
+        } else {
+            None
+        };
+        for entry in files {
+            let Some(pkg) = entry.get_str("pkg") else {
+                continue;
+            };
+            if !is_valid_uci_ident(pkg) || is_blocked_uci_write_package(pkg) {
+                continue;
+            }
+            let existed = entry.get_bool("existed").unwrap_or(true);
+            let mode = entry.get_u64("mode").unwrap_or(0o644) as u32 & 0o777;
+            let dest = resolve_in_sysroot(sysroot, &format!("/etc/config/{pkg}"));
+            if existed {
+                let bak = rb_dir.join("bak").join(pkg);
+                if let Ok(bytes) = fs::read(&bak) {
+                    write_atomic(&dest, &bytes, mode).map_err(|_| ())?;
+                }
+            } else if dest.exists() {
+                let _ = fs::remove_file(&dest);
+            }
+            touched_pkgs.push(pkg.to_string());
+        }
+    }
+    let _ = fs::remove_dir_all(&rb_dir);
+    next_ubus_rollback_gen();
+    for pkg in &touched_pkgs {
+        if sysroot.is_none() {
+            reload_uci_package_live(pkg);
+        } else {
+            crate::live_hw::invalidate_live_caches_for_pkg(pkg);
+        }
+    }
+    Ok(true)
+}
+
 fn handle_uci_call(
     id: JsonValue,
     method: &str,
     args: &JsonValue,
     mode: UbusRpcMode,
     sysroot: Option<&Path>,
+    call_sid: Option<&str>,
 ) -> JsonValue {
     let root = sysroot.unwrap_or_else(|| Path::new("/"));
+    let stage_dir = resolve_uci_stage_dir(sysroot, effective_uci_session(args, call_sid));
     match method {
         "configs" => {
             let cfg_dir = resolve_in_sysroot(sysroot, "/etc/config");
@@ -1685,6 +3328,13 @@ fn handle_uci_call(
                         continue;
                     }
                     names.push(name);
+                }
+            }
+            for staged_pkg in list_staged_packages(&stage_dir) {
+                if !is_blocked_uci_read_package(&staged_pkg)
+                    && !names.iter().any(|x| x == &staged_pkg)
+                {
+                    names.push(staged_pkg);
                 }
             }
             names.sort();
@@ -1706,11 +3356,12 @@ fn handle_uci_call(
             if is_blocked_uci_read_package(config) {
                 return rpc_error_value(id, RPC_ERR_ACCESS_DENIED, "Access denied");
             }
+            let staged_cfg = stage_dir.join(config);
             let cfg_path = resolve_in_sysroot(sysroot, &format!("/etc/config/{config}"));
-            if !cfg_path.is_file() {
+            if !staged_cfg.is_file() && !cfg_path.is_file() {
                 return rpc_result_value(id, ubus_status_only(UBUS_STATUS_NOT_FOUND));
             }
-            let Ok(pkg) = UciPackage::load(root, config) else {
+            let Ok((pkg, _)) = load_uci_package_with_stage(root, sysroot, &stage_dir, config) else {
                 return rpc_result_value(id, ubus_status_only(UBUS_STATUS_UNKNOWN_ERROR));
             };
             let redact = mode != UbusRpcMode::Full;
@@ -1786,11 +3437,50 @@ fn handle_uci_call(
                 )])),
             )
         }
-        "set" | "add" | "delete" | "commit" | "revert" => {
+        "changes" => {
+            let redact = mode != UbusRpcMode::Full;
+            let mut changes_map = Vec::new();
+            if let Some(config) = args.get_str("config") {
+                if !is_valid_uci_ident(config) {
+                    return rpc_result_value(id, ubus_status_only(UBUS_STATUS_INVALID_ARGUMENT));
+                }
+                if is_blocked_uci_read_package(config) {
+                    return rpc_error_value(id, RPC_ERR_ACCESS_DENIED, "Access denied");
+                }
+                let items: Vec<JsonValue> = load_staged_changes_vec(&stage_dir, config)
+                    .into_iter()
+                    .map(|e| redact_change_entry_if_needed(&e, redact))
+                    .collect();
+                if !items.is_empty() {
+                    changes_map.push((config.to_string(), JsonValue::Array(items)));
+                }
+            } else {
+                for pkg_name in list_staged_packages(&stage_dir) {
+                    if is_blocked_uci_read_package(&pkg_name) {
+                        continue;
+                    }
+                    let items: Vec<JsonValue> = load_staged_changes_vec(&stage_dir, &pkg_name)
+                        .into_iter()
+                        .map(|e| redact_change_entry_if_needed(&e, redact))
+                        .collect();
+                    if !items.is_empty() {
+                        changes_map.push((pkg_name, JsonValue::Array(items)));
+                    }
+                }
+            }
+            rpc_result_value(
+                id,
+                ubus_ok(JsonValue::Object(vec![(
+                    "changes".into(),
+                    JsonValue::Object(changes_map),
+                )])),
+            )
+        }
+        "set" | "add" | "delete" | "commit" | "revert" | "apply" | "confirm" | "rollback" => {
             if mode != UbusRpcMode::Full {
                 return rpc_error_value(id, RPC_ERR_ACCESS_DENIED, "Access denied");
             }
-            handle_uci_write(id, method, args, sysroot)
+            handle_uci_write(id, method, args, sysroot, &stage_dir)
         }
         _ => rpc_result_value(id, ubus_status_only(UBUS_STATUS_METHOD_NOT_FOUND)),
     }
@@ -1801,21 +3491,147 @@ fn handle_uci_write(
     method: &str,
     args: &JsonValue,
     sysroot: Option<&Path>,
+    stage_dir: &Path,
 ) -> JsonValue {
     let root = sysroot.unwrap_or_else(|| Path::new("/"));
-    let Some(config) = args.get_str("config") else {
+    let config_opt = args.get_str("config");
+    if let Some(config) = config_opt {
+        if !is_valid_uci_ident(config) {
+            return rpc_result_value(id, ubus_status_only(UBUS_STATUS_INVALID_ARGUMENT));
+        }
+        if is_blocked_uci_write_package(config) {
+            return rpc_error_value(id, RPC_ERR_ACCESS_DENIED, "Access denied");
+        }
+    } else if matches!(method, "set" | "add" | "delete") {
         return rpc_result_value(id, ubus_status_only(UBUS_STATUS_INVALID_ARGUMENT));
-    };
-    if !is_valid_uci_ident(config) {
-        return rpc_result_value(id, ubus_status_only(UBUS_STATUS_INVALID_ARGUMENT));
-    }
-    if is_blocked_uci_write_package(config) {
-        return rpc_error_value(id, RPC_ERR_ACCESS_DENIED, "Access denied");
     }
 
     match method {
-        "commit" | "revert" => rpc_result_value(id, ubus_ok(JsonValue::Object(Vec::new()))),
+        "revert" => {
+            if let Some(config) = config_opt {
+                let _ = fs::remove_file(stage_dir.join(config));
+                let _ = fs::remove_file(stage_dir.join(format!("{config}.changes")));
+            } else {
+                for pkg_name in list_staged_packages(stage_dir) {
+                    let _ = fs::remove_file(stage_dir.join(&pkg_name));
+                    let _ = fs::remove_file(stage_dir.join(format!("{pkg_name}.changes")));
+                }
+            }
+            rpc_result_value(id, ubus_ok(JsonValue::Object(Vec::new())))
+        }
+        "commit" => {
+            if commit_staged_uci_packages(sysroot, stage_dir, config_opt).is_err() {
+                return rpc_result_value(id, ubus_status_only(UBUS_STATUS_UNKNOWN_ERROR));
+            }
+            rpc_result_value(id, ubus_ok(JsonValue::Object(Vec::new())))
+        }
+        "apply" => {
+            let rollback = args.get_bool("rollback").unwrap_or(false);
+            let timeout_secs = args.get_u64("timeout").unwrap_or(90).clamp(1, 300);
+            let rb_dir = stage_dir.join(".rollback");
+            if rb_dir.join("meta.json").is_file() {
+                return rpc_result_value(id, ubus_status_only(UBUS_STATUS_PERMISSION_DENIED));
+            }
+            let staged_pkgs = list_staged_packages(stage_dir);
+            if config_opt.is_some_and(|c| !stage_dir.join(c).is_file()) || staged_pkgs.is_empty() {
+                return rpc_result_value(id, ubus_status_only(UBUS_STATUS_NO_DATA));
+            }
+            if rollback {
+                let bak_dir = rb_dir.join("bak");
+                let _ = fs::remove_dir_all(&rb_dir);
+                if fs::create_dir_all(&bak_dir).is_err() {
+                    return rpc_result_value(id, ubus_status_only(UBUS_STATUS_UNKNOWN_ERROR));
+                }
+                let _ = fs::set_permissions(&rb_dir, fs::Permissions::from_mode(0o700));
+                let Ok(backups) = commit_staged_uci_packages(sysroot, stage_dir, config_opt) else {
+                    let _ = fs::remove_dir_all(&rb_dir);
+                    return rpc_result_value(id, ubus_status_only(UBUS_STATUS_UNKNOWN_ERROR));
+                };
+                if !backups.is_empty() {
+                    let mut meta_files = Vec::with_capacity(backups.len());
+                    for (pkg, existed, mode, prev_bytes) in backups {
+                        if existed {
+                            if write_atomic(&bak_dir.join(&pkg), &prev_bytes, 0o600).is_err() {
+                                return rpc_result_value(
+                                    id,
+                                    ubus_status_only(UBUS_STATUS_UNKNOWN_ERROR),
+                                );
+                            }
+                        }
+                        meta_files.push(JsonValue::Object(vec![
+                            ("pkg".into(), JsonValue::Str(pkg)),
+                            ("existed".into(), JsonValue::Bool(existed)),
+                            ("mode".into(), JsonValue::Uint(mode as u64)),
+                        ]));
+                    }
+                    let rb_gen = next_ubus_rollback_gen();
+                    let meta = JsonValue::Object(vec![
+                        ("generation".into(), JsonValue::Uint(rb_gen)),
+                        ("files".into(), JsonValue::Array(meta_files)),
+                    ]);
+                    if write_atomic(&rb_dir.join("meta.json"), meta.to_json_string().as_bytes(), 0o600)
+                        .is_err()
+                    {
+                        return rpc_result_value(id, ubus_status_only(UBUS_STATUS_UNKNOWN_ERROR));
+                    }
+                    let stage_clone = stage_dir.to_path_buf();
+                    let sysroot_clone = sysroot.map(Path::to_path_buf);
+                    let _ = std::thread::Builder::new()
+                        .name("ubus-uci-rb".to_string())
+                        .spawn(move || {
+                            let deadline =
+                                std::time::Instant::now() + std::time::Duration::from_secs(timeout_secs);
+                            let (mtx, cv) = ubus_rollback_sync();
+                            loop {
+                                let now = std::time::Instant::now();
+                                if now >= deadline {
+                                    break;
+                                }
+                                let rem = deadline.saturating_duration_since(now);
+                                let guard = mtx.lock().unwrap_or_else(|e| e.into_inner());
+                                let still_active = fs::read_to_string(stage_clone.join(".rollback/meta.json"))
+                                    .ok()
+                                    .and_then(|s| JsonValue::parse(&s).ok())
+                                    .and_then(|v| v.get_u64("generation"))
+                                    == Some(rb_gen);
+                                if !still_active {
+                                    return;
+                                }
+                                let _ = cv.wait_timeout(guard, rem.min(std::time::Duration::from_millis(500)));
+                            }
+                            let still_active = fs::read_to_string(stage_clone.join(".rollback/meta.json"))
+                                .ok()
+                                .and_then(|s| JsonValue::parse(&s).ok())
+                                .and_then(|v| v.get_u64("generation"))
+                                == Some(rb_gen);
+                            if still_active {
+                                let _ = perform_ubus_rollback(sysroot_clone.as_deref(), &stage_clone);
+                            }
+                        });
+                } else {
+                    let _ = fs::remove_dir_all(&rb_dir);
+                }
+            } else if commit_staged_uci_packages(sysroot, stage_dir, config_opt).is_err() {
+                return rpc_result_value(id, ubus_status_only(UBUS_STATUS_UNKNOWN_ERROR));
+            }
+            rpc_result_value(id, ubus_ok(JsonValue::Object(Vec::new())))
+        }
+        "confirm" => {
+            let rb_dir = stage_dir.join(".rollback");
+            if !rb_dir.join("meta.json").is_file() {
+                return rpc_result_value(id, ubus_status_only(UBUS_STATUS_NO_DATA));
+            }
+            let _ = fs::remove_dir_all(&rb_dir);
+            next_ubus_rollback_gen();
+            rpc_result_value(id, ubus_ok(JsonValue::Object(Vec::new())))
+        }
+        "rollback" => match perform_ubus_rollback(sysroot, stage_dir) {
+            Ok(true) => rpc_result_value(id, ubus_ok(JsonValue::Object(Vec::new()))),
+            Ok(false) => rpc_result_value(id, ubus_status_only(UBUS_STATUS_NO_DATA)),
+            Err(()) => rpc_result_value(id, ubus_status_only(UBUS_STATUS_UNKNOWN_ERROR)),
+        },
         "set" => {
+            let config = config_opt.expect("validated above");
             let Some(section) = args.get_str("section") else {
                 return rpc_result_value(id, ubus_status_only(UBUS_STATUS_INVALID_ARGUMENT));
             };
@@ -1825,88 +3641,76 @@ fn handle_uci_write(
             let Some(values) = args.get_obj("values") else {
                 return rpc_result_value(id, ubus_status_only(UBUS_STATUS_INVALID_ARGUMENT));
             };
-            let Ok(mut pkg) = UciPackage::load_or_empty(root, config) else {
+            let Ok((mut pkg, _)) = load_uci_package_with_stage(root, sysroot, stage_dir, config) else {
                 return rpc_result_value(id, ubus_status_only(UBUS_STATUS_UNKNOWN_ERROR));
             };
             let Some((_, canonical_sec)) = resolve_uci_section_ref(&pkg, section) else {
                 return rpc_result_value(id, ubus_status_only(UBUS_STATUS_NOT_FOUND));
             };
-            for (k, v) in values {
-                if !is_valid_uci_ident(k) {
-                    return rpc_result_value(id, ubus_status_only(UBUS_STATUS_INVALID_ARGUMENT));
-                }
-                let safe_str = |s: &str| {
-                    s.len() <= 512 && !s.bytes().any(|b| matches!(b, 0 | b'\r' | b'\n'))
-                };
-                match v {
-                    JsonValue::Str(s) => {
-                        if !safe_str(s) {
-                            return rpc_result_value(
-                                id,
-                                ubus_status_only(UBUS_STATUS_INVALID_ARGUMENT),
-                            );
-                        }
-                        pkg.set(&canonical_sec, k, s);
-                    }
-                    JsonValue::Int(n) => {
-                        pkg.set(&canonical_sec, k, &n.to_string());
-                    }
-                    JsonValue::Uint(n) => {
-                        pkg.set(&canonical_sec, k, &n.to_string());
-                    }
-                    JsonValue::Bool(b) => {
-                        pkg.set(&canonical_sec, k, if *b { "1" } else { "0" });
-                    }
-                    JsonValue::Array(arr) => {
-                        let mut strs = Vec::with_capacity(arr.len());
-                        for item in arr {
-                            match item {
-                                JsonValue::Str(s) => {
-                                    if !safe_str(s) {
-                                        return rpc_result_value(
-                                            id,
-                                            ubus_status_only(UBUS_STATUS_INVALID_ARGUMENT),
-                                        );
-                                    }
-                                    strs.push(s.clone());
-                                }
-                                JsonValue::Int(n) => strs.push(n.to_string()),
-                                JsonValue::Uint(n) => strs.push(n.to_string()),
-                                _ => {}
-                            }
-                        }
-                        let refs: Vec<&str> = strs.iter().map(String::as_str).collect();
-                        pkg.set_list(&canonical_sec, k, &refs);
-                    }
-                    _ => {}
-                }
+            let mut changes = load_staged_changes_vec(stage_dir, config);
+            if let Err(code) =
+                apply_uci_values_to_section(&mut pkg, &canonical_sec, section, values, &mut changes)
+            {
+                return rpc_result_value(id, ubus_status_only(code));
             }
-            if pkg.save_if_dirty().is_err() {
+            if save_staged_uci_pkg_and_changes(stage_dir, config, &pkg, &changes).is_err() {
                 return rpc_result_value(id, ubus_status_only(UBUS_STATUS_UNKNOWN_ERROR));
             }
             rpc_result_value(id, ubus_ok(JsonValue::Object(Vec::new())))
         }
         "add" => {
+            let config = config_opt.expect("validated above");
             let Some(stype) = args.get_str("type") else {
                 return rpc_result_value(id, ubus_status_only(UBUS_STATUS_INVALID_ARGUMENT));
             };
             if !is_valid_uci_ident(stype) {
                 return rpc_result_value(id, ubus_status_only(UBUS_STATUS_INVALID_ARGUMENT));
             }
-            let Ok(mut pkg) = UciPackage::load_or_empty(root, config) else {
+            let values_opt = match args.get("values") {
+                None => None,
+                Some(JsonValue::Object(obj)) => Some(obj.as_slice()),
+                Some(_) => return rpc_result_value(id, ubus_status_only(UBUS_STATUS_INVALID_ARGUMENT)),
+            };
+            let Ok((mut pkg, _)) = load_uci_package_with_stage(root, sysroot, stage_dir, config) else {
                 return rpc_result_value(id, ubus_status_only(UBUS_STATUS_UNKNOWN_ERROR));
             };
+            let mut changes = load_staged_changes_vec(stage_dir, config);
             let sec_name = if let Some(name) = args.get_str("name") {
                 if !is_valid_uci_ident(name) {
                     return rpc_result_value(id, ubus_status_only(UBUS_STATUS_INVALID_ARGUMENT));
                 }
                 pkg.ensure_named_section(stype, name);
+                changes.push(JsonValue::Array(vec![
+                    JsonValue::Str("add".into()),
+                    JsonValue::Str(name.to_string()),
+                    JsonValue::Str(stype.to_string()),
+                ]));
                 name.to_string()
             } else {
                 let _type_idx = pkg.add_unnamed_section(stype);
-                format!("cfg{:06x}", pkg.sections().len())
+                let name = format!("cfg{:06x}", pkg.sections().len());
+                changes.push(JsonValue::Array(vec![
+                    JsonValue::Str("add".into()),
+                    JsonValue::Str(name.clone()),
+                    JsonValue::Str(stype.to_string()),
+                ]));
+                name
             };
-            if pkg.save_if_dirty().is_err() {
+            if let Some(values) = values_opt {
+                let canonical_sec = resolve_uci_section_ref(&pkg, &sec_name)
+                    .map(|(_, r)| r)
+                    .unwrap_or_else(|| sec_name.clone());
+                if let Err(code) = apply_uci_values_to_section(
+                    &mut pkg,
+                    &canonical_sec,
+                    &sec_name,
+                    values,
+                    &mut changes,
+                ) {
+                    return rpc_result_value(id, ubus_status_only(code));
+                }
+            }
+            if save_staged_uci_pkg_and_changes(stage_dir, config, &pkg, &changes).is_err() {
                 return rpc_result_value(id, ubus_status_only(UBUS_STATUS_UNKNOWN_ERROR));
             }
             rpc_result_value(
@@ -1918,27 +3722,68 @@ fn handle_uci_write(
             )
         }
         "delete" => {
+            let config = config_opt.expect("validated above");
             let Some(section) = args.get_str("section") else {
                 return rpc_result_value(id, ubus_status_only(UBUS_STATUS_INVALID_ARGUMENT));
             };
             if !is_valid_uci_section_ref(section) {
                 return rpc_result_value(id, ubus_status_only(UBUS_STATUS_INVALID_ARGUMENT));
             }
-            let Ok(mut pkg) = UciPackage::load(root, config) else {
+            let staged_cfg = stage_dir.join(config);
+            let cfg_path = resolve_in_sysroot(sysroot, &format!("/etc/config/{config}"));
+            if !staged_cfg.is_file() && !cfg_path.is_file() {
+                return rpc_result_value(id, ubus_status_only(UBUS_STATUS_NOT_FOUND));
+            }
+            let Ok((mut pkg, _)) = load_uci_package_with_stage(root, sysroot, stage_dir, config) else {
                 return rpc_result_value(id, ubus_status_only(UBUS_STATUS_NOT_FOUND));
             };
             let Some((_, canonical_sec)) = resolve_uci_section_ref(&pkg, section) else {
                 return rpc_result_value(id, ubus_status_only(UBUS_STATUS_NOT_FOUND));
             };
-            if let Some(opt) = args.get_str("option") {
+            let mut changes = load_staged_changes_vec(stage_dir, config);
+            if let Some(opt_val) = args.get("option") {
+                let Some(opt) = opt_val.as_str() else {
+                    return rpc_result_value(id, ubus_status_only(UBUS_STATUS_INVALID_ARGUMENT));
+                };
                 if !is_valid_uci_ident(opt) {
                     return rpc_result_value(id, ubus_status_only(UBUS_STATUS_INVALID_ARGUMENT));
                 }
-                pkg.delete_option(&canonical_sec, opt);
-            } else {
-                pkg.delete_section(&canonical_sec);
+                if pkg.delete_option(&canonical_sec, opt) {
+                    changes.push(JsonValue::Array(vec![
+                        JsonValue::Str("remove".into()),
+                        JsonValue::Str(section.to_string()),
+                        JsonValue::Str(opt.to_string()),
+                    ]));
+                }
+            } else if let Some(opts_val) = args.get("options") {
+                let Some(opts_arr) = opts_val.as_array() else {
+                    return rpc_result_value(id, ubus_status_only(UBUS_STATUS_INVALID_ARGUMENT));
+                };
+                for item in opts_arr {
+                    let Some(opt) = item.as_str() else {
+                        return rpc_result_value(id, ubus_status_only(UBUS_STATUS_INVALID_ARGUMENT));
+                    };
+                    if !is_valid_uci_ident(opt) {
+                        return rpc_result_value(id, ubus_status_only(UBUS_STATUS_INVALID_ARGUMENT));
+                    }
+                }
+                for item in opts_arr {
+                    let opt = item.as_str().unwrap();
+                    if pkg.delete_option(&canonical_sec, opt) {
+                        changes.push(JsonValue::Array(vec![
+                            JsonValue::Str("remove".into()),
+                            JsonValue::Str(section.to_string()),
+                            JsonValue::Str(opt.to_string()),
+                        ]));
+                    }
+                }
+            } else if pkg.delete_section(&canonical_sec) {
+                changes.push(JsonValue::Array(vec![
+                    JsonValue::Str("remove".into()),
+                    JsonValue::Str(section.to_string()),
+                ]));
             }
-            if pkg.save_if_dirty().is_err() {
+            if save_staged_uci_pkg_and_changes(stage_dir, config, &pkg, &changes).is_err() {
                 return rpc_result_value(id, ubus_status_only(UBUS_STATUS_UNKNOWN_ERROR));
             }
             rpc_result_value(id, ubus_ok(JsonValue::Object(Vec::new())))
@@ -2111,21 +3956,46 @@ fn is_object_method_allowed(object: &str, method: &str, mode: UbusRpcMode) -> bo
                 | "getNetworkDevices"
                 | "getBoardJSON"
                 | "getWirelessDevices"
+                | "getDUIDHints"
         ),
+        "luci" => matches!(
+            method,
+            "getVersion"
+                | "getInitList"
+                | "getConntrackList"
+                | "getRealtimeStats"
+                | "getLocaltime"
+                | "getUnixtime"
+                | "getMountPoints"
+                | "getLEDs"
+                | "getFeatures"
+        ),
+        "luci.wireguard" => method == "getWgInstances",
         "iwinfo" => matches!(
             method,
             "devices"
                 | "info"
                 | "assoclist"
+                | "scan"
                 | "freqlist"
                 | "txpowerlist"
                 | "countrylist"
                 | "phyname"
         ),
         "uci" => {
-            matches!(method, "configs" | "get")
+            matches!(method, "configs" | "get" | "changes")
                 || (mode == UbusRpcMode::Full
-                    && matches!(method, "set" | "add" | "delete" | "commit" | "revert"))
+                    && matches!(
+                        method,
+                        "set"
+                            | "add"
+                            | "delete"
+                            | "commit"
+                            | "revert"
+                            | "apply"
+                            | "confirm"
+                            | "rollback"
+                    ))
         }
         "file" => matches!(method, "stat" | "read"),
         _ => {
@@ -2293,11 +4163,20 @@ fn handle_ubusd_bridge_call(
         }
     }
 
-    // Sysroot / non-OpenWrt host fallback for `system.board` & `system.info`
+    // Sysroot / non-OpenWrt host fallback for `system.board`, `system.info`, & `network.wireless.status`
     if !is_live_openwrt_sysroot(sysroot) {
         return match (object, method) {
             ("system", "board") => rpc_result_value(id, ubus_ok(build_system_board_fallback(sysroot))),
             ("system", "info") => rpc_result_value(id, ubus_ok(build_system_info_fallback(sysroot))),
+            ("network.wireless", "status") => rpc_result_value(
+                id,
+                ubus_ok(sanitize_ubusd_response(
+                    object,
+                    method,
+                    mode,
+                    build_wireless_devices(sysroot),
+                )),
+            ),
             _ => rpc_result_value(id, ubus_status_only(UBUS_STATUS_NO_DATA)),
         };
     }
@@ -2720,6 +4599,37 @@ mod tests {
             .unwrap()
             .to_vec();
         assert_eq!(farr[0].get_array("result").unwrap()[0].as_u64(), Some(0));
+        // Staged semantics: /etc/config/system on flash is untouched until uci.commit, while uci.get & uci.changes reflect staged edit
+        assert_ne!(
+            UciPackage::load(&sr, "system")
+                .unwrap()
+                .get("@system[0]", "hostname"),
+            Some("FerroFull")
+        );
+        let stage_check = format!(
+            r#"[
+                {{"jsonrpc":"2.0","id":23,"method":"call","params":["{sid}","uci","get",{{"config":"system","section":"@system[0]","option":"hostname"}}]}},
+                {{"jsonrpc":"2.0","id":24,"method":"call","params":["{sid}","uci","changes",{{"config":"system"}}]}},
+                {{"jsonrpc":"2.0","id":25,"method":"call","params":["{sid}","uci","commit",{{"config":"system"}}]}}
+            ]"#
+        );
+        let sresp = handle_ubus_http_request(
+            &make_ubus_post(&stage_check),
+            Some(&sr),
+            &auth,
+            &sessions,
+            Some("192.168.10.50"),
+            None,
+            false,
+        );
+        let sarr = JsonValue::parse(std::str::from_utf8(&sresp.body).unwrap())
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .to_vec();
+        assert_eq!(sarr[0].get_array("result").unwrap()[1].get_str("value"), Some("FerroFull"));
+        assert!(!sarr[1].get_array("result").unwrap()[1].get("changes").unwrap().get_array("system").unwrap().is_empty());
+        assert_eq!(sarr[2].get_array("result").unwrap()[0].as_u64(), Some(0));
         assert_eq!(
             UciPackage::load(&sr, "system")
                 .unwrap()
@@ -3379,15 +5289,19 @@ mod tests {
             Some("FerroG100S")
         );
 
-        // 3. uci.set on cfg000001 updates value AND preserves 0o600 file mode
+        // 3. uci.set on cfg000001 updates staged overlay AND uci.commit preserves 0o600 file mode
         let set_res = rpc(&format!(
             r#"{{"jsonrpc":"2.0","id":3,"method":"call","params":["{sid}","uci","set",{{"config":"system","section":"cfg000001","values":{{"hostname":"AnonUpdated"}}}}]}}"#
         ));
         assert_eq!(set_res.get_array("result").unwrap()[0].as_u64(), Some(0));
+        let commit_set = rpc(&format!(
+            r#"{{"jsonrpc":"2.0","id":30,"method":"call","params":["{sid}","uci","commit",{{"config":"system"}}]}}"#
+        ));
+        assert_eq!(commit_set.get_array("result").unwrap()[0].as_u64(), Some(0));
         assert_eq!(
             fs::metadata(&sys_cfg).unwrap().permissions().mode() & 0o777,
             0o600,
-            "uci.set MUST preserve 0o600 permissions"
+            "uci.commit after set MUST preserve 0o600 permissions"
         );
         let opt_get2 = rpc(&format!(
             r#"{{"jsonrpc":"2.0","id":4,"method":"call","params":["{sid}","uci","get",{{"config":"system","section":"cfg000001","option":"hostname"}}]}}"#
@@ -3397,7 +5311,7 @@ mod tests {
             Some("AnonUpdated")
         );
 
-        // 4. uci.add anonymous -> returns cfg000002 -> uci.set -> uci.get -> uci.delete, still 0o600
+        // 4. uci.add anonymous -> returns cfg000002 -> uci.set -> uci.commit -> uci.get -> uci.delete -> commit, still 0o600
         let add_res = rpc(&format!(
             r#"{{"jsonrpc":"2.0","id":5,"method":"call","params":["{sid}","uci","add",{{"config":"system","type":"led"}}]}}"#
         ));
@@ -3406,15 +5320,19 @@ mod tests {
             .unwrap()
             .to_string();
         assert_eq!(new_sec, "cfg000002");
-        assert_eq!(
-            fs::metadata(&sys_cfg).unwrap().permissions().mode() & 0o777,
-            0o600
-        );
 
         let set_led = rpc(&format!(
             r#"{{"jsonrpc":"2.0","id":6,"method":"call","params":["{sid}","uci","set",{{"config":"system","section":"{new_sec}","values":{{"name":"lan5"}}}}]}}"#
         ));
         assert_eq!(set_led.get_array("result").unwrap()[0].as_u64(), Some(0));
+        let commit_add = rpc(&format!(
+            r#"{{"jsonrpc":"2.0","id":60,"method":"call","params":["{sid}","uci","commit",{{"config":"system"}}]}}"#
+        ));
+        assert_eq!(commit_add.get_array("result").unwrap()[0].as_u64(), Some(0));
+        assert_eq!(
+            fs::metadata(&sys_cfg).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
         let get_led = rpc(&format!(
             r#"{{"jsonrpc":"2.0","id":7,"method":"call","params":["{sid}","uci","get",{{"config":"system","section":"{new_sec}","option":"name"}}]}}"#
         ));
@@ -3427,10 +5345,14 @@ mod tests {
             r#"{{"jsonrpc":"2.0","id":8,"method":"call","params":["{sid}","uci","delete",{{"config":"system","section":"{new_sec}"}}]}}"#
         ));
         assert_eq!(del_led.get_array("result").unwrap()[0].as_u64(), Some(0));
+        let commit_del = rpc(&format!(
+            r#"{{"jsonrpc":"2.0","id":80,"method":"call","params":["{sid}","uci","commit",{{"config":"system"}}]}}"#
+        ));
+        assert_eq!(commit_del.get_array("result").unwrap()[0].as_u64(), Some(0));
         assert_eq!(
             fs::metadata(&sys_cfg).unwrap().permissions().mode() & 0o777,
             0o600,
-            "uci.delete MUST preserve 0o600 permissions"
+            "uci.commit after delete MUST preserve 0o600 permissions"
         );
         let after_del = rpc(&format!(
             r#"{{"jsonrpc":"2.0","id":9,"method":"call","params":["{sid}","uci","get",{{"config":"system","section":"{new_sec}"}}]}}"#
@@ -3560,6 +5482,870 @@ mod tests {
         let gvals = gsj.get_array("result").unwrap()[1].get("values").unwrap();
         assert_eq!(gvals.get_str("theme"), Some("dark"));
         assert!(gvals.get("blob").is_none());
+
+        let _ = fs::remove_dir_all(&sr);
+    }
+
+    #[test]
+    fn luci_mobile_full_login_chunked_admin_ubus_and_legacy_rpc_auth_e2e() {
+        use std::io::{Read, Write};
+        use std::os::unix::net::UnixStream;
+        use std::time::Duration;
+        use crate::http::extract_json_string;
+        use crate::server::{ApidConfig, ApidServer};
+
+        let sr = temp_sysroot("luci_mobile_e2e");
+        // Write br-lan IPv6 GUA /64 prefix and a separate pppoe-wan prefix
+        fs::write(
+            sr.join("proc/net/if_inet6"),
+            "240e03044ba5ad000000000000000001 0a 40 00 80 br-lan\n\
+             240e0304111122220000000000000001 05 40 00 80 pppoe-wan\n",
+        )
+        .unwrap();
+
+        let sock_dir = PathBuf::from(format!("/tmp/fluci_e2e_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&sock_dir);
+        fs::create_dir_all(&sock_dir).unwrap();
+        let sock = sock_dir.join("a.sock");
+
+        let pw = "Admin#2026 +ok";
+        let cfg = ApidConfig {
+            socket_path: sock.clone(),
+            sysroot: Some(sr.clone()),
+            tx_state_dir: Some(sr.join("tx_state")),
+            auth: AuthConfig::for_test_only("root", pw),
+            blackbox_interval_ms: 5000,
+            ..ApidConfig::default()
+        };
+        let handle = ApidServer::start(cfg).expect("start apid");
+
+        let send = |raw: &str| -> String {
+            let mut s = UnixStream::connect(&sock).expect("connect");
+            s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            s.write_all(raw.as_bytes()).unwrap();
+            s.flush().unwrap();
+            let mut out = String::new();
+            s.read_to_string(&mut out).unwrap();
+            out
+        };
+
+        // 1. GET /cgi-bin/luci/ returns 200 OK minimal HTML for reachability probe
+        let probe = send(
+            "GET /cgi-bin/luci/ HTTP/1.1\r\nHost: 192.168.10.1\r\nX-Forwarded-For: 192.168.10.50\r\n\r\n",
+        );
+        assert!(probe.starts_with("HTTP/1.1 200 OK"), "{probe}");
+        assert!(probe.contains("luci_username"), "{probe}");
+
+        // 2. POST /cgi-bin/luci/ with URL-encoded special chars (%23, +, %2B) -> 302 + sysauth_http=<32-hex>
+        let form = "luci_username=root&luci_password=Admin%232026+%2Bok";
+        let login_http = send(&format!(
+            "POST /cgi-bin/luci/ HTTP/1.1\r\nHost: 192.168.10.1\r\nX-Forwarded-For: 240e:304:4ba5:ad00::99\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\n\r\n{}",
+            form.len(),
+            form
+        ));
+        assert!(login_http.starts_with("HTTP/1.1 302 Found"), "{login_http}");
+        assert!(login_http.contains("Location: /cgi-bin/luci/\r\n"), "{login_http}");
+        let set_cookie = login_http
+            .lines()
+            .find(|l| l.to_ascii_lowercase().starts_with("set-cookie:"))
+            .expect("Set-Cookie header");
+        assert!(set_cookie.contains("sysauth_http="), "{set_cookie}");
+        assert!(set_cookie.contains("HttpOnly"), "{set_cookie}");
+        assert!(!set_cookie.contains("Secure"), "{set_cookie}");
+        let sid = set_cookie
+            .split("sysauth_http=")
+            .nth(1)
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap()
+            .to_string();
+        assert_eq!(sid.len(), 32);
+        assert!(sid.bytes().all(|b| b.is_ascii_hexdigit()));
+
+        // 2b. Over HTTPS proxy (X-Forwarded-Proto: https) emits sysauth_https + Secure
+        let login_https = send(&format!(
+            "POST /cgi-bin/luci HTTP/1.1\r\nHost: 192.168.10.1\r\nX-Forwarded-Proto: https\r\nX-Forwarded-For: 192.168.10.50\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\n\r\n{}",
+            form.len(),
+            form
+        ));
+        assert!(login_https.starts_with("HTTP/1.1 302 Found"), "{login_https}");
+        let set_cookie_https = login_https
+            .lines()
+            .find(|l| l.to_ascii_lowercase().starts_with("set-cookie:"))
+            .expect("HTTPS Set-Cookie header");
+        assert!(set_cookie_https.contains("sysauth_https="), "{set_cookie_https}");
+        assert!(set_cookie_https.contains("Secure"), "{set_cookie_https}");
+
+        // 3. POST /cgi-bin/luci/admin/ubus with Transfer-Encoding: chunked + sysauth SID -> 200 [0, ...]
+        let rpc_body = format!(
+            r#"{{"jsonrpc":"2.0","id":1,"method":"call","params":["{sid}","luci-rpc","getNetworkDevices",{{}}]}}"#
+        );
+        let chunked_req = format!(
+            "POST /cgi-bin/luci/admin/ubus HTTP/1.1\r\nHost: [240e:304:4ba5:ad00::1]\r\nX-Forwarded-For: 240e:304:4ba5:ad00::99\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n{}\r\n0\r\n\r\n",
+            rpc_body.len(),
+            rpc_body
+        );
+        let rpc_resp = send(&chunked_req);
+        assert!(rpc_resp.starts_with("HTTP/1.1 200 OK"), "{rpc_resp}");
+        let rpc_json = JsonValue::parse(rpc_resp.split_once("\r\n\r\n").unwrap().1).unwrap();
+        let rpc_arr = rpc_json.get_array("result").unwrap();
+        assert_eq!(rpc_arr[0].as_u64(), Some(0));
+        assert_eq!(
+            rpc_arr[1].get("lan1").unwrap().get_bool("up"),
+            Some(true)
+        );
+
+        // 4. Legacy POST /cgi-bin/luci/rpc/auth JSON login -> returns result: <sid> valid on /ubus
+        let legacy_body = format!(
+            r#"{{"id":7,"method":"login","params":["root","{pw}"]}}"#
+        );
+        let legacy_resp = send(&format!(
+            "POST /cgi-bin/luci/rpc/auth HTTP/1.1\r\nHost: 192.168.10.1\r\nX-Forwarded-For: 192.168.10.50\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+            legacy_body.len(),
+            legacy_body
+        ));
+        assert!(legacy_resp.starts_with("HTTP/1.1 200 OK"), "{legacy_resp}");
+        let lj = JsonValue::parse(legacy_resp.split_once("\r\n\r\n").unwrap().1).unwrap();
+        assert_eq!(lj.get_u64("id"), Some(7));
+        assert!(matches!(lj.get("error"), Some(JsonValue::Null)));
+        let legacy_sid = lj.get_str("result").expect("legacy sid").to_string();
+        assert_eq!(legacy_sid.len(), 32);
+
+        let check_ubus = format!(
+            r#"{{"jsonrpc":"2.0","id":8,"method":"call","params":["{legacy_sid}","luci","getVersion",{{}}]}}"#
+        );
+        let ubus_resp = send(&format!(
+            "POST /ubus HTTP/1.1\r\nHost: 192.168.10.1\r\nX-Forwarded-For: 192.168.10.50\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+            check_ubus.len(),
+            check_ubus
+        ));
+        assert!(ubus_resp.starts_with("HTTP/1.1 200 OK"), "{ubus_resp}");
+        assert!(ubus_resp.contains("\"branch\":\"FerroOS\""), "{ubus_resp}");
+
+        // 5. Wrong password, empty password, WAN peer, and foreign WAN IPv6 ALL return 403 (no cookie!)
+        let bad_form = "luci_username=root&luci_password=WrongPassword";
+        let r_wrong = send(&format!(
+            "POST /cgi-bin/luci/ HTTP/1.1\r\nHost: 192.168.10.1\r\nX-Forwarded-For: 192.168.10.50\r\nContent-Length: {}\r\n\r\n{}",
+            bad_form.len(),
+            bad_form
+        ));
+        assert!(r_wrong.starts_with("HTTP/1.1 403"), "{r_wrong}");
+        assert!(!r_wrong.to_ascii_lowercase().contains("set-cookie:"), "{r_wrong}");
+
+        let empty_form = "luci_username=root&luci_password=";
+        let r_empty = send(&format!(
+            "POST /cgi-bin/luci/ HTTP/1.1\r\nHost: 192.168.10.1\r\nX-Forwarded-For: 192.168.10.50\r\nContent-Length: {}\r\n\r\n{}",
+            empty_form.len(),
+            empty_form
+        ));
+        assert!(r_empty.starts_with("HTTP/1.1 403"), "{r_empty}");
+        assert!(!r_empty.to_ascii_lowercase().contains("set-cookie:"), "{r_empty}");
+
+        for wan_ip in ["203.0.113.5", "240e:304:1111:2222::5", "240e:304:4ba5:ad01::1"] {
+            let r_wan = send(&format!(
+                "POST /cgi-bin/luci/ HTTP/1.1\r\nHost: 192.168.10.1\r\nX-Forwarded-For: {wan_ip}\r\nContent-Length: {}\r\n\r\n{}",
+                form.len(),
+                form
+            ));
+            assert!(r_wan.starts_with("HTTP/1.1 403"), "WAN {wan_ip} must be 403: {r_wan}");
+            assert!(!r_wan.to_ascii_lowercase().contains("set-cookie:"), "{r_wan}");
+
+            let r_wan_rpc = send(&format!(
+                "POST /cgi-bin/luci/rpc/auth HTTP/1.1\r\nHost: 192.168.10.1\r\nX-Forwarded-For: {wan_ip}\r\nContent-Length: {}\r\n\r\n{}",
+                legacy_body.len(),
+                legacy_body
+            ));
+            assert!(r_wan_rpc.starts_with("HTTP/1.1 403"), "WAN {wan_ip} rpc/auth must be 403: {r_wan_rpc}");
+        }
+
+        // 6. Password change invalidates LuCI Mobile sysauth SID on /cgi-bin/luci/admin/ubus
+        let api_login = format!(r#"{{"username":"root","password":"{pw}"}}"#);
+        let lr = send(&format!(
+            "POST /api/auth/login HTTP/1.1\r\nHost: 192.168.10.1\r\nOrigin: https://192.168.10.1\r\nX-Forwarded-Proto: https\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+            api_login.len(),
+            api_login
+        ));
+        let cookie = lr
+            .lines()
+            .find(|l| l.to_ascii_lowercase().starts_with("set-cookie:"))
+            .unwrap()
+            .split_once(':')
+            .unwrap()
+            .1
+            .trim()
+            .split(';')
+            .next()
+            .unwrap()
+            .to_string();
+        let csrf = extract_json_string(lr.split_once("\r\n\r\n").unwrap().1, "csrf_token").unwrap();
+        let pw_body = format!(r#"{{"current_password":"{pw}","new_password":"NewPass#99"}}"#);
+        let pwr = send(&format!(
+            "POST /api/auth/password HTTP/1.1\r\nHost: 192.168.10.1\r\nOrigin: https://192.168.10.1\r\nX-Forwarded-Proto: https\r\nCookie: {cookie}\r\nX-Ferro-CSRF: {csrf}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+            pw_body.len(),
+            pw_body
+        ));
+        assert!(pwr.starts_with("HTTP/1.1 200 OK"), "{pwr}");
+
+        let post_revoke = send(&chunked_req);
+        assert!(post_revoke.contains("-32002"), "old LuCI Mobile SID must be revoked: {post_revoke}");
+
+        // 7. mode=off returns 404 on /cgi-bin/luci, /cgi-bin/luci/admin/ubus, and /cgi-bin/luci/rpc/auth
+        fs::write(
+            sr.join("etc/config/ferro"),
+            "config access 'access'\n\toption ubus_rpc_mode 'off'\n",
+        )
+        .unwrap();
+        for path in ["/cgi-bin/luci/", "/cgi-bin/luci/admin/ubus", "/cgi-bin/luci/rpc/auth"] {
+            let r_off = send(&format!(
+                "POST {path} HTTP/1.1\r\nHost: 192.168.10.1\r\nX-Forwarded-For: 192.168.10.50\r\nContent-Length: 2\r\n\r\n{{}}"
+            ));
+            assert!(r_off.starts_with("HTTP/1.1 404"), "{path} in mode=off must return 404: {r_off}");
+        }
+
+        handle.stop();
+        let _ = fs::remove_dir_all(&sr);
+        let _ = fs::remove_dir_all(&sock_dir);
+    }
+
+    #[test]
+    fn lan_ipv6_gua_prefix_gate_allows_br_lan_64_and_rejects_wan_ipv6() {
+        let sr = temp_sysroot("ipv6_gua_gate");
+        fs::write(
+            sr.join("proc/net/if_inet6"),
+            "240e03044ba5ad000000000000000001 0a 40 00 80 br-lan\n\
+             fe80000000000000c6700bfffeb12233 0a 40 20 80 br-lan\n\
+             fd123456789000000000000000000001 0a 40 00 80 br-lan\n\
+             240e0304999988880000000000000001 0a 80 00 80 br-lan\n\
+             240e0304777766660000000000000001 0a 40 00 08 br-lan\n\
+             240e0304111122220000000000000001 05 40 00 80 pppoe-wan\n\
+             00000000000000000000000000000001 01 80 10 80 lo\n",
+        )
+        .unwrap();
+
+        // br-lan /64 global prefix matches -> ALLOWED
+        for ok in [
+            "240e:304:4ba5:ad00::1",
+            "240e:304:4ba5:ad00:1234:5678:9abc:def0",
+            "[240e:304:4ba5:ad00::42]:54321",
+            "fd12:3456:7890::5",
+            "fe80::1%br-lan",
+            "::1",
+            "::ffff:192.168.10.50",
+        ] {
+            assert!(
+                is_allowed_ubus_peer_ip_with_sysroot(Some(ok), Some(&sr)),
+                "expected LAN IPv6 {ok} to be allowed"
+            );
+        }
+
+        // Foreign WAN IPv6, pppoe-wan prefix, /128 host-only, DAD-failed, CGNAT, 192.0.0.0/24 -> REJECTED
+        for deny in [
+            "240e:304:4ba5:ad01::1",
+            "240e:304:1111:2222::5",
+            "240e:304:9999:8888::5",
+            "240e:304:7777:6666::5",
+            "2606:4700:4700::1111",
+            "100.64.1.5",
+            "192.0.0.1",
+            "::ffff:100.64.1.5",
+            "::ffff:192.0.0.1",
+        ] {
+            assert!(
+                !is_allowed_ubus_peer_ip_with_sysroot(Some(deny), Some(&sr)),
+                "expected non-LAN IP {deny} to be rejected"
+            );
+        }
+
+        let _ = fs::remove_dir_all(&sr);
+    }
+
+    #[test]
+    fn luci_mobile_virtual_rpc_methods_and_secret_hygiene() {
+        let sr = temp_sysroot("luci_virtual_rpcs");
+        fs::write(sr.join("etc/zwrt_version"), "6.6.0\n").unwrap();
+        fs::create_dir_all(sr.join("etc/init.d")).unwrap();
+        fs::create_dir_all(sr.join("etc/rc.d")).unwrap();
+        fs::create_dir_all(sr.join("proc/sys/net/netfilter")).unwrap();
+        fs::write(sr.join("etc/init.d/ferro-apid"), "#!/bin/sh\n").unwrap();
+        fs::write(sr.join("etc/init.d/uhttpd"), "#!/bin/sh\n").unwrap();
+        fs::write(sr.join("etc/rc.d/S45ferro-apid"), "").unwrap();
+        fs::write(sr.join("proc/loadavg"), "0.25 0.50 0.75 1/120 4321\n").unwrap();
+        fs::write(sr.join("proc/sys/net/netfilter/nf_conntrack_count"), "42\n").unwrap();
+        fs::write(
+            sr.join("proc/net/nf_conntrack"),
+            "ipv4     2 tcp      6 431999 ESTABLISHED src=192.168.10.50 dst=1.1.1.1 sport=51234 dport=443 packets=12 bytes=1500 src=1.1.1.1 dst=100.64.1.2 sport=443 dport=51234 packets=10 bytes=4200 [ASSURED]\n",
+        )
+        .unwrap();
+        fs::write(
+            sr.join("etc/config/network"),
+            "config interface 'wg0'\n\
+             \toption proto 'wireguard'\n\
+             \toption listen_port '51820'\n\
+             \toption private_key 'SUPER_SECRET_WG_PRIVKEY='\n\
+             \toption public_key 'PublicKeyBase64='\n\n\
+             config wireguard_wg0 'peer1'\n\
+             \toption description 'Phone'\n\
+             \toption public_key 'PeerPubKeyBase64='\n\
+             \toption preshared_key 'SUPER_SECRET_WG_PSK='\n\
+             \toption endpoint_host 'vpn.example.com'\n\
+             \toption endpoint_port '51820'\n\
+             \tlist allowed_ips '10.66.0.2/32'\n\
+             \toption persistent_keepalive '25'\n",
+        )
+        .unwrap();
+
+        let auth = AuthEngine::new(AuthConfig::for_test_only("root", "Admin#2026"));
+        let sessions = UbusSessionStore::new();
+        let sid = login_sid(&sr, &auth, &sessions, "Admin#2026");
+
+        let batch = format!(
+            r#"[
+                {{"jsonrpc":"2.0","id":1,"method":"call","params":["{sid}","uci","changes",{{}}]}},
+                {{"jsonrpc":"2.0","id":2,"method":"call","params":["{sid}","luci.wireguard","getWgInstances",{{}}]}},
+                {{"jsonrpc":"2.0","id":3,"method":"call","params":["{sid}","luci","getVersion",{{}}]}},
+                {{"jsonrpc":"2.0","id":4,"method":"call","params":["{sid}","luci","getInitList",{{}}]}},
+                {{"jsonrpc":"2.0","id":5,"method":"call","params":["{sid}","luci","getConntrackList",{{}}]}},
+                {{"jsonrpc":"2.0","id":6,"method":"call","params":["{sid}","luci","getRealtimeStats",{{"mode":"interface","device":"lan1"}}]}},
+                {{"jsonrpc":"2.0","id":7,"method":"call","params":["{sid}","luci","getRealtimeStats",{{"mode":"load"}}]}},
+                {{"jsonrpc":"2.0","id":8,"method":"call","params":["{sid}","luci","getRealtimeStats",{{"mode":"conntrack"}}]}},
+                {{"jsonrpc":"2.0","id":9,"method":"call","params":["{sid}","iwinfo","scan",{{"device":"zte-mld0"}}]}},
+                {{"jsonrpc":"2.0","id":10,"method":"call","params":["{sid}","luci","setPassword",{{"username":"root","password":"pwn"}}]}},
+                {{"jsonrpc":"2.0","id":11,"method":"call","params":["{sid}","file","exec",{{"command":"/bin/sh"}}]}}
+            ]"#
+        );
+        let resp = handle_ubus_http_request(
+            &make_ubus_post(&batch),
+            Some(&sr),
+            &auth,
+            &sessions,
+            Some("192.168.10.50"),
+            None,
+            false,
+        );
+        assert_eq!(resp.status, 200);
+        let body_str = std::str::from_utf8(&resp.body).unwrap();
+        // Secret hygiene: NEVER leak WireGuard private_key or preshared_key!
+        assert!(!body_str.contains("SUPER_SECRET_WG_PRIVKEY"), "{body_str}");
+        assert!(!body_str.contains("SUPER_SECRET_WG_PSK"), "{body_str}");
+
+        let arr = JsonValue::parse(body_str)
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .to_vec();
+        assert_eq!(arr.len(), 11);
+
+        // 1: uci.changes -> {"changes":{}}
+        assert_eq!(arr[0].get_array("result").unwrap()[0].as_u64(), Some(0));
+        assert!(arr[0].get_array("result").unwrap()[1].get("changes").is_some());
+
+        // 2: luci.wireguard.getWgInstances -> non-secret status
+        let wg = arr[1].get_array("result").unwrap()[1].get("wg0").unwrap();
+        assert_eq!(wg.get_str("listen_port"), Some("51820"));
+        assert!(wg.get("private_key").is_none());
+        let peer0 = &wg.get_array("peers").unwrap()[0];
+        assert_eq!(peer0.get_str("name"), Some("Phone"));
+        assert_eq!(peer0.get_str("endpoint"), Some("vpn.example.com:51820"));
+        assert!(peer0.get("preshared_key").is_none());
+
+        // 3: luci.getVersion
+        let ver = &arr[2].get_array("result").unwrap()[1];
+        assert_eq!(ver.get_str("revision"), Some("6.6.0"));
+        assert_eq!(ver.get_str("branch"), Some("FerroOS"));
+
+        // 4: luci.getInitList
+        let inits = &arr[3].get_array("result").unwrap()[1];
+        assert_eq!(inits.get("ferro-apid").unwrap().get_bool("enabled"), Some(true));
+        assert_eq!(inits.get("ferro-apid").unwrap().get_u64("index"), Some(45));
+        assert_eq!(inits.get("uhttpd").unwrap().get_bool("enabled"), Some(false));
+
+        // 5: luci.getConntrackList
+        let ct_list = arr[4].get_array("result").unwrap()[1].get_array("result").unwrap();
+        assert_eq!(ct_list.len(), 1);
+        assert_eq!(ct_list[0].get_str("src"), Some("192.168.10.50"));
+        assert_eq!(ct_list[0].get_u64("bytes"), Some(5700));
+        assert_eq!(ct_list[0].get_u64("packets"), Some(22));
+
+        // 6-8: luci.getRealtimeStats
+        let rt_if = arr[5].get_array("result").unwrap()[1].get_array("result").unwrap();
+        assert_eq!(rt_if.len(), 1);
+        assert_eq!(rt_if[0].as_array().unwrap()[1].as_u64(), Some(4096));
+        assert_eq!(rt_if[0].as_array().unwrap()[3].as_u64(), Some(8192));
+        let rt_load = arr[6].get_array("result").unwrap()[1].get_array("result").unwrap();
+        assert_eq!(rt_load[0].as_array().unwrap()[1].as_u64(), Some(25));
+        let rt_ct = arr[7].get_array("result").unwrap()[1].get_array("result").unwrap();
+        assert_eq!(rt_ct[0].as_array().unwrap()[2].as_u64(), Some(42));
+
+        // 9: iwinfo.scan -> empty results safely
+        let scan = arr[8].get_array("result").unwrap()[1].get_array("results").unwrap();
+        assert!(scan.is_empty());
+
+        // 10 & 11: luci.setPassword & file.exec strictly blocked (-32002)
+        assert_eq!(arr[9].get("error").unwrap().get_i64("code"), Some(RPC_ERR_ACCESS_DENIED));
+        assert_eq!(arr[10].get("error").unwrap().get_i64("code"), Some(RPC_ERR_ACCESS_DENIED));
+
+        let _ = fs::remove_dir_all(&sr);
+    }
+
+    #[test]
+    fn luci_login_rejects_empty_shadow_password_and_enforces_rate_limit() {
+        let sr = temp_sysroot("luci_empty_and_ratelimit");
+        let shadow = sr.join("etc/shadow");
+        fs::write(&shadow, "root::19000:0:99999:7:::\n").unwrap();
+        let empty_auth = AuthEngine::new(AuthConfig {
+            require_auth: true,
+            username: "root".into(),
+            credential_source: CredentialSource::SystemShadow {
+                shadow_path: shadow,
+            },
+            session_ttl_secs: 3600,
+            secure_cookie: false,
+        });
+        let sessions = UbusSessionStore::new();
+        let mut req = HttpRequest {
+            method: "POST".into(),
+            target: "/cgi-bin/luci/".into(),
+            path: "/cgi-bin/luci/".into(),
+            query: String::new(),
+            headers: BTreeMap::new(),
+            body: b"luci_username=root&luci_password=".to_vec(),
+        };
+        req.headers.insert("host".into(), "192.168.10.1".into());
+        let resp = handle_luci_login_http_request(
+            &req,
+            Some(&sr),
+            &empty_auth,
+            &sessions,
+            Some("192.168.10.50"),
+            None,
+            false,
+        );
+        assert_eq!(resp.status, 403);
+        assert!(resp
+            .extra_headers
+            .iter()
+            .all(|(k, _)| !k.eq_ignore_ascii_case("set-cookie")));
+
+        // Rate-limit brute force on /cgi-bin/luci/
+        let auth = AuthEngine::new(AuthConfig::for_test_only("root", "RealPass#1"));
+        let mut bad_req = req.clone();
+        bad_req.body = b"luci_username=root&luci_password=wrong".to_vec();
+        for _ in 0..5 {
+            let r = handle_luci_login_http_request(
+                &bad_req,
+                Some(&sr),
+                &auth,
+                &sessions,
+                Some("192.168.10.88"),
+                None,
+                false,
+            );
+            assert_eq!(r.status, 403);
+        }
+        // 6th attempt with correct password still blocked during cooldown
+        let mut ok_req = req;
+        ok_req.body = b"luci_username=root&luci_password=RealPass%231".to_vec();
+        let r_blocked = handle_luci_login_http_request(
+            &ok_req,
+            Some(&sr),
+            &auth,
+            &sessions,
+            Some("192.168.10.88"),
+            None,
+            false,
+        );
+        assert_eq!(r_blocked.status, 403);
+
+        let _ = fs::remove_dir_all(&sr);
+    }
+
+    #[test]
+    fn staged_uci_option_delete_sysauth_cookie_and_compat_rpcs() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+
+        let sr = temp_sysroot("ubus_p1_regressions");
+        fs::write(
+            sr.join("etc/config/ferro"),
+            "config access 'access'\n\toption ubus_rpc_mode 'full'\n",
+        )
+        .unwrap();
+        let wireless_cfg = sr.join("etc/config/wireless");
+        fs::set_permissions(&wireless_cfg, fs::Permissions::from_mode(0o600)).unwrap();
+
+        // Mount points, DHCPv6 leases, WG dump, sysfs phy80211, radio1 down + zte-mld0 up
+        fs::create_dir_all(sr.join("mnt/usb")).unwrap();
+        fs::write(
+            sr.join("proc/mounts"),
+            "proc /proc proc rw 0 0\n/dev/sda1 /mnt/usb ext4 rw 0 0\n",
+        )
+        .unwrap();
+        fs::write(
+            sr.join("tmp/odhcpd.leases"),
+            "# br-lan 00010001aabbccdd 1 ipad 1999999999 0 64 fd00::123/64 240e::5/64\n",
+        )
+        .unwrap();
+        fs::write(
+            sr.join("etc/config/network"),
+            "config interface 'wg0'\n\toption proto 'wireguard'\n\toption public_key 'PubIface='\n\n\
+             config wireguard_wg0 'p1'\n\toption description 'Peer1'\n\toption public_key 'PeerPubKey='\n",
+        )
+        .unwrap();
+        fs::write(
+            sr.join("tmp/wg-dump.txt"),
+            "wg0\tPRIV_IGNORED\tPubIface=\t51820\toff\n\
+             wg0\tPeerPubKey=\tPSK_IGNORED\t1.2.3.4:51820\t10.0.0.2/32\t1700000100\t12345\t67890\t25\n",
+        )
+        .unwrap();
+        fs::create_dir_all(sr.join("sys/class/ieee80211/phy1")).unwrap();
+        fs::create_dir_all(sr.join("sys/class/net/wlan1")).unwrap();
+        fs::create_dir_all(sr.join("sys/class/net/zte-mld0/statistics")).unwrap();
+        symlink("../../ieee80211/phy1", sr.join("sys/class/net/wlan1/phy80211")).unwrap();
+        fs::write(sr.join("sys/class/net/zte-mld0/operstate"), "up\n").unwrap();
+        fs::write(sr.join("sys/class/net/zte-mld0/carrier"), "1\n").unwrap();
+        fs::write(sr.join("sys/class/net/zte-mld0/statistics/rx_bytes"), "100\n").unwrap();
+        fs::write(sr.join("sys/class/net/zte-mld0/statistics/rx_packets"), "2\n").unwrap();
+        fs::write(sr.join("sys/class/net/zte-mld0/statistics/tx_bytes"), "200\n").unwrap();
+        fs::write(sr.join("sys/class/net/zte-mld0/statistics/tx_packets"), "3\n").unwrap();
+        fs::write(
+            &wireless_cfg,
+            "config wifi-device 'radio0'\n\toption band '5g'\n\n\
+             config wifi-device 'radio1'\n\toption band '2g'\n\toption disabled '1'\n\n\
+             config wifi-iface 'zte_wifi7_mlo'\n\toption device 'radio0'\n\toption mode 'ap'\n\toption network 'lan'\n\toption ssid 'MloUp'\n\toption ifname 'zte-mld0'\n\n\
+             config wifi-iface 'down_ap'\n\toption device 'radio1'\n\toption mode 'ap'\n\toption ssid 'DownAp'\n",
+        )
+        .unwrap();
+        fs::set_permissions(&wireless_cfg, fs::Permissions::from_mode(0o600)).unwrap();
+
+        let auth = AuthEngine::new(AuthConfig::for_test_only("root", "Admin#2026"));
+        let sessions = UbusSessionStore::new();
+        let now_sec = realtime_sec();
+        let rec = sessions.issue("root", None, now_sec);
+        let sid = rec.sid.clone();
+
+        // 1. sysauth_http cookie authenticates ANON_SID on /cgi-bin/luci/admin/ubus, NOT on /ubus
+        let mut luci_req = HttpRequest {
+            method: "POST".into(),
+            target: "/cgi-bin/luci/admin/ubus".into(),
+            path: "/cgi-bin/luci/admin/ubus".into(),
+            query: String::new(),
+            headers: BTreeMap::new(),
+            body: format!(
+                r#"{{"jsonrpc":"2.0","id":1,"method":"call","params":["{ZERO_UBUS_SID}","luci","getUnixtime",{{}}]}}"#
+            )
+            .into_bytes(),
+        };
+        luci_req.headers.insert("cookie".into(), format!("sysauth_http={sid}"));
+        let luci_resp = handle_ubus_http_request(
+            &luci_req,
+            Some(&sr),
+            &auth,
+            &sessions,
+            Some("192.168.10.50"),
+            None,
+            false,
+        );
+        let luci_j = JsonValue::parse(std::str::from_utf8(&luci_resp.body).unwrap()).unwrap();
+        assert!(
+            luci_j.get_array("result").unwrap()[1].get_u64("result").unwrap_or(0) > 1_000_000_000,
+            "{luci_j:?}"
+        );
+
+        let mut raw_ubus_req = luci_req.clone();
+        raw_ubus_req.path = "/ubus".into();
+        let raw_ubus_resp = handle_ubus_http_request(
+            &raw_ubus_req,
+            Some(&sr),
+            &auth,
+            &sessions,
+            Some("192.168.10.50"),
+            None,
+            false,
+        );
+        let raw_j = JsonValue::parse(std::str::from_utf8(&raw_ubus_resp.body).unwrap()).unwrap();
+        assert_eq!(raw_j.get("error").unwrap().get_i64("code"), Some(RPC_ERR_ACCESS_DENIED));
+
+        let rpc = |body: &str| -> JsonValue {
+            let resp = handle_ubus_http_request(
+                &make_ubus_post(body),
+                Some(&sr),
+                &auth,
+                &sessions,
+                Some("192.168.10.50"),
+                None,
+                false,
+            );
+            assert_eq!(resp.status, 200);
+            JsonValue::parse(std::str::from_utf8(&resp.body).unwrap()).unwrap()
+        };
+
+        // 2. Missing / placeholder RPCs
+        let mnt_j = rpc(&format!(
+            r#"{{"jsonrpc":"2.0","id":2,"method":"call","params":["{sid}","luci","getMountPoints",{{}}]}}"#
+        ));
+        let mnts = mnt_j.get_array("result").unwrap()[1].get_array("result").unwrap();
+        assert!(mnts.iter().any(|m| m.get_str("mount") == Some("/mnt/usb") && m.get_u64("size").unwrap_or(0) > 0), "{mnts:?}");
+
+        let phy_j = rpc(&format!(
+            r#"{{"jsonrpc":"2.0","id":3,"method":"call","params":["{sid}","iwinfo","phyname",{{"section":"wlan1"}}]}}"#
+        ));
+        assert_eq!(phy_j.get_array("result").unwrap()[1].get_str("phyname"), Some("phy1"));
+
+        let dhcp6_j = rpc(&format!(
+            r#"{{"jsonrpc":"2.0","id":4,"method":"call","params":["{sid}","luci-rpc","getDHCPLeases",{{"family":6}}]}}"#
+        ));
+        let d6_data = &dhcp6_j.get_array("result").unwrap()[1];
+        assert!(d6_data.get("dhcp_leases").is_none());
+        let l6 = d6_data.get_array("dhcp6_leases").unwrap();
+        assert_eq!(l6.len(), 1);
+        assert_eq!(l6[0].get_str("ip6addr"), Some("fd00::123"));
+        assert_eq!(l6[0].get_str("hostname"), Some("ipad"));
+
+        let wg_j = rpc(&format!(
+            r#"{{"jsonrpc":"2.0","id":5,"method":"call","params":["{sid}","luci.wireguard","getWgInstances",{{}}]}}"#
+        ));
+        let p1 = &wg_j.get_array("result").unwrap()[1].get("wg0").unwrap().get_array("peers").unwrap()[0];
+        assert_eq!(p1.get_str("latest_handshake"), Some("1700000100"));
+        assert_eq!(p1.get_str("transfer_rx"), Some("12345"));
+        assert_eq!(p1.get_str("transfer_tx"), Some("67890"));
+
+        let w_j = rpc(&format!(
+            r#"{{"jsonrpc":"2.0","id":6,"method":"call","params":["{sid}","network.wireless","status",{{}}]}}"#
+        ));
+        let wdata = &w_j.get_array("result").unwrap()[1];
+        assert_eq!(wdata.get("radio0").unwrap().get_bool("up"), Some(true));
+        assert_eq!(
+            wdata.get("radio0").unwrap().get_array("interfaces").unwrap()[0].get_str("ifname"),
+            Some("zte-mld0")
+        );
+        assert_eq!(wdata.get("radio1").unwrap().get_bool("up"), Some(false));
+        assert!(
+            wdata.get("radio1").unwrap().get_array("interfaces").unwrap()[0].get("ifname").is_none(),
+            "down radio must omit ifname instead of faking UCI section name"
+        );
+
+        let rt_args = JsonValue::parse(r#"{"mode":"interface","device":"zte-mld0"}"#).unwrap();
+        let rt1 = build_luci_realtime_stats_at(&rt_args, Some(&sr), 1000);
+        let rt2 = build_luci_realtime_stats_at(&rt_args, Some(&sr), 1005);
+        assert_eq!(rt1.get_array("result").unwrap().len(), 1);
+        let rows2 = rt2.get_array("result").unwrap();
+        assert_eq!(rows2.len(), 2);
+        assert_eq!(rows2[0].as_array().unwrap()[0].as_u64(), Some(1000));
+        assert_eq!(rows2[1].as_array().unwrap()[0].as_u64(), Some(1005));
+
+        // 3. Staged UCI + uci.add initial values + option-only uci.delete(options:[...]) + revert/commit/apply/confirm/rollback
+        let add_vals = rpc(&format!(
+            r#"{{"jsonrpc":"2.0","id":10,"method":"call","params":["{sid}","uci","add",{{"config":"system","type":"rule","name":"myrule","values":{{"enabled":"1","target":"ACCEPT"}}}}]}}"#
+        ));
+        assert_eq!(add_vals.get_array("result").unwrap()[1].get_str("section"), Some("myrule"));
+        let staged_get = rpc(&format!(
+            r#"{{"jsonrpc":"2.0","id":11,"method":"call","params":["{sid}","uci","get",{{"config":"system","section":"myrule","option":"target"}}]}}"#
+        ));
+        assert_eq!(staged_get.get_array("result").unwrap()[1].get_str("value"), Some("ACCEPT"));
+        assert!(UciPackage::load(&sr, "system").unwrap().section_by_name("myrule").is_none());
+
+        // uci.revert discards staged edits cleanly
+        let _ = rpc(&format!(
+            r#"{{"jsonrpc":"2.0","id":12,"method":"call","params":["{sid}","uci","revert",{{"config":"system"}}]}}"#
+        ));
+        let ch_empty = rpc(&format!(
+            r#"{{"jsonrpc":"2.0","id":13,"method":"call","params":["{sid}","uci","changes",{{}}]}}"#
+        ));
+        assert!(ch_empty.get_array("result").unwrap()[1].get("changes").unwrap().as_obj().unwrap().is_empty());
+
+        // uci.delete with options:["network"] ONLY deletes that option, NEVER the whole section!
+        let _ = rpc(&format!(
+            r#"{{"jsonrpc":"2.0","id":14,"method":"call","params":["{sid}","uci","delete",{{"config":"wireless","section":"zte_wifi7_mlo","options":["network"]}}]}}"#
+        ));
+        let after_opt_del = rpc(&format!(
+            r#"{{"jsonrpc":"2.0","id":15,"method":"call","params":["{sid}","uci","get",{{"config":"wireless","section":"zte_wifi7_mlo"}}]}}"#
+        ));
+        let mlo_vals = after_opt_del.get_array("result").unwrap()[1].get("values").unwrap();
+        assert_eq!(mlo_vals.get_str("ssid"), Some("MloUp"), "section MUST NOT be deleted by options array");
+        assert!(mlo_vals.get("network").is_none(), "option network must be deleted");
+
+        // uci.apply with rollback -> uci.rollback restores pre-commit config & 0o600 mode
+        let _ = rpc(&format!(
+            r#"{{"jsonrpc":"2.0","id":16,"method":"call","params":["{sid}","uci","apply",{{"rollback":true,"timeout":30}}]}}"#
+        ));
+        assert!(!fs::read_to_string(&wireless_cfg).unwrap().contains("option network 'lan'"));
+        let rb = rpc(&format!(
+            r#"{{"jsonrpc":"2.0","id":17,"method":"call","params":["{sid}","uci","rollback",{{}}]}}"#
+        ));
+        assert_eq!(rb.get_array("result").unwrap()[0].as_u64(), Some(0));
+        assert!(fs::read_to_string(&wireless_cfg).unwrap().contains("option network 'lan'"));
+        assert_eq!(fs::metadata(&wireless_cfg).unwrap().permissions().mode() & 0o777, 0o600);
+
+        // uci.set -> uci.apply(rollback:true) -> uci.confirm persists permanently
+        let _ = rpc(&format!(
+            r#"{{"jsonrpc":"2.0","id":18,"method":"call","params":["{sid}","uci","set",{{"config":"system","section":"@system[0]","values":{{"hostname":"AppliedSys"}}}}]}}"#
+        ));
+        let _ = rpc(&format!(
+            r#"{{"jsonrpc":"2.0","id":19,"method":"call","params":["{sid}","uci","apply",{{"rollback":true,"timeout":30}}]}}"#
+        ));
+        let conf = rpc(&format!(
+            r#"{{"jsonrpc":"2.0","id":20,"method":"call","params":["{sid}","uci","confirm",{{}}]}}"#
+        ));
+        assert_eq!(conf.get_array("result").unwrap()[0].as_u64(), Some(0));
+        assert_eq!(
+            UciPackage::load(&sr, "system").unwrap().get("@system[0]", "hostname"),
+            Some("AppliedSys")
+        );
+
+        let _ = fs::remove_dir_all(&sr);
+    }
+
+    #[test]
+    fn uci_apply_rejects_overlap_and_empty_apply_preserves_rollback_and_locks_wifi_writes() {
+        let sr = temp_sysroot("ubus_uci_apply_overlap");
+        fs::write(
+            sr.join("etc/config/ferro"),
+            "config access 'access'\n\toption ubus_rpc_mode 'full'\n",
+        )
+        .unwrap();
+        fs::write(
+            sr.join("etc/config/wireless"),
+            "config wifi-device 'radio0'\n\toption band '5g'\n\toption channel '44'\n",
+        )
+        .unwrap();
+        fs::write(
+            sr.join("etc/config/zmesh"),
+            "config zmesh 'global'\n\toption enabled '1'\n",
+        )
+        .unwrap();
+
+        let auth = AuthEngine::new(AuthConfig::for_test_only("root", "Admin#2026"));
+        let sessions = UbusSessionStore::new();
+        let sid = login_sid(&sr, &auth, &sessions, "Admin#2026");
+
+        let rpc = |body: &str| -> JsonValue {
+            let resp = handle_ubus_http_request(
+                &make_ubus_post(body),
+                Some(&sr),
+                &auth,
+                &sessions,
+                Some("192.168.10.50"),
+                None,
+                false,
+            );
+            assert_eq!(resp.status, 200);
+            JsonValue::parse(std::str::from_utf8(&resp.body).unwrap()).unwrap()
+        };
+
+        // 1. Empty stage apply (no active rollback) returns UBUS_STATUS_NO_DATA
+        for args in ["{}", r#"{"rollback":true}"#, r#"{"config":"wireless"}"#] {
+            let r = rpc(&format!(
+                r#"{{"jsonrpc":"2.0","id":1,"method":"call","params":["{sid}","uci","apply",{args}]}}"#
+            ));
+            assert_eq!(
+                r.get_array("result").unwrap()[0].as_u64(),
+                Some(UBUS_STATUS_NO_DATA),
+                "expected NO_DATA for empty apply {args}: {r:?}"
+            );
+        }
+
+        // 2. Staging only `system` and calling `apply({"config":"wireless"})` returns NO_DATA without committing `system`
+        let _ = rpc(&format!(
+            r#"{{"jsonrpc":"2.0","id":2,"method":"call","params":["{sid}","uci","set",{{"config":"system","section":"@system[0]","values":{{"hostname":"StagedOnly"}}}}]}}"#
+        ));
+        let miss = rpc(&format!(
+            r#"{{"jsonrpc":"2.0","id":3,"method":"call","params":["{sid}","uci","apply",{{"config":"wireless"}}]}}"#
+        ));
+        assert_eq!(miss.get_array("result").unwrap()[0].as_u64(), Some(UBUS_STATUS_NO_DATA));
+        assert_ne!(
+            UciPackage::load(&sr, "system").unwrap().get("@system[0]", "hostname"),
+            Some("StagedOnly")
+        );
+        let _ = rpc(&format!(
+            r#"{{"jsonrpc":"2.0","id":4,"method":"call","params":["{sid}","uci","revert",{{"config":"system"}}]}}"#
+        ));
+        // Non-wifi/zmesh `system` commit must NOT touch WIFI7_LOCK_PATH
+        let lock_path = resolve_in_sysroot(Some(&sr), crate::domains_net::WIFI7_LOCK_PATH);
+        assert!(!lock_path.exists());
+
+        // 3. Stage `wireless` and apply with rollback -> succeeds & acquires WIFI7_LOCK_PATH
+        let _ = rpc(&format!(
+            r#"{{"jsonrpc":"2.0","id":5,"method":"call","params":["{sid}","uci","set",{{"config":"wireless","section":"radio0","values":{{"channel":"36"}}}}]}}"#
+        ));
+        let ap1 = rpc(&format!(
+            r#"{{"jsonrpc":"2.0","id":6,"method":"call","params":["{sid}","uci","apply",{{"rollback":true,"timeout":30}}]}}"#
+        ));
+        assert_eq!(ap1.get_array("result").unwrap()[0].as_u64(), Some(UBUS_STATUS_OK));
+        assert!(lock_path.exists(), "wireless commit must acquire WIFI7_LOCK_PATH");
+        assert_eq!(
+            UciPackage::load(&sr, "wireless").unwrap().get("radio0", "channel"),
+            Some("36")
+        );
+
+        let stage_dir = resolve_uci_stage_dir(Some(&sr), Some(&sid));
+        let rb_meta = stage_dir.join(".rollback/meta.json");
+        assert!(rb_meta.is_file());
+        let saved_meta = fs::read_to_string(&rb_meta).unwrap();
+
+        // 4. Empty-config / non-matching / overlapping uci.apply while rollback is active:
+        //    MUST reject with UBUS_STATUS_PERMISSION_DENIED and preserve `.rollback`!
+        let _ = rpc(&format!(
+            r#"{{"jsonrpc":"2.0","id":7,"method":"call","params":["{sid}","uci","set",{{"config":"system","section":"@system[0]","values":{{"hostname":"OverlapBlocked"}}}}]}}"#
+        ));
+        for args in [
+            "{}",
+            r#"{"rollback":true,"timeout":30}"#,
+            r#"{"rollback":false}"#,
+            r#"{"config":"zmesh"}"#,
+            r#"{"config":"system","rollback":true}"#,
+        ] {
+            let ov = rpc(&format!(
+                r#"{{"jsonrpc":"2.0","id":8,"method":"call","params":["{sid}","uci","apply",{args}]}}"#
+            ));
+            assert_eq!(
+                ov.get_array("result").unwrap()[0].as_u64(),
+                Some(UBUS_STATUS_PERMISSION_DENIED),
+                "expected PERMISSION_DENIED for overlapping apply {args}: {ov:?}"
+            );
+        }
+        assert!(rb_meta.is_file());
+        assert_eq!(fs::read_to_string(&rb_meta).unwrap(), saved_meta);
+        assert_ne!(
+            UciPackage::load(&sr, "system").unwrap().get("@system[0]", "hostname"),
+            Some("OverlapBlocked")
+        );
+
+        // 5. Rollback still restores original `wireless` channel 44 cleanly
+        let _ = fs::remove_file(&lock_path);
+        let rb = rpc(&format!(
+            r#"{{"jsonrpc":"2.0","id":9,"method":"call","params":["{sid}","uci","rollback",{{}}]}}"#
+        ));
+        assert_eq!(rb.get_array("result").unwrap()[0].as_u64(), Some(UBUS_STATUS_OK));
+        assert!(lock_path.exists(), "wireless rollback must acquire WIFI7_LOCK_PATH");
+        assert_eq!(
+            UciPackage::load(&sr, "wireless").unwrap().get("radio0", "channel"),
+            Some("44")
+        );
+        assert!(!rb_meta.exists());
+
+        // 6. `zmesh` commit + rollback also acquires WIFI7_LOCK_PATH
+        let _ = rpc(&format!(
+            r#"{{"jsonrpc":"2.0","id":10,"method":"call","params":["{sid}","uci","revert",{{"config":"system"}}]}}"#
+        ));
+        let _ = fs::remove_file(&lock_path);
+        let _ = rpc(&format!(
+            r#"{{"jsonrpc":"2.0","id":11,"method":"call","params":["{sid}","uci","set",{{"config":"zmesh","section":"global","values":{{"enabled":"0"}}}}]}}"#
+        ));
+        let z_ap = rpc(&format!(
+            r#"{{"jsonrpc":"2.0","id":12,"method":"call","params":["{sid}","uci","apply",{{"config":"zmesh","rollback":true,"timeout":30}}]}}"#
+        ));
+        assert_eq!(z_ap.get_array("result").unwrap()[0].as_u64(), Some(UBUS_STATUS_OK));
+        assert!(lock_path.exists(), "zmesh commit must acquire WIFI7_LOCK_PATH");
+        let _ = fs::remove_file(&lock_path);
+        let z_rb = rpc(&format!(
+            r#"{{"jsonrpc":"2.0","id":13,"method":"call","params":["{sid}","uci","rollback",{{}}]}}"#
+        ));
+        assert_eq!(z_rb.get_array("result").unwrap()[0].as_u64(), Some(UBUS_STATUS_OK));
+        assert!(lock_path.exists(), "zmesh rollback must acquire WIFI7_LOCK_PATH");
+        assert_eq!(
+            UciPackage::load(&sr, "zmesh").unwrap().get("global", "enabled"),
+            Some("1")
+        );
 
         let _ = fs::remove_dir_all(&sr);
     }

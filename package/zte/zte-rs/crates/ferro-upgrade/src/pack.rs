@@ -263,12 +263,21 @@ fn build_pack_plan(opts: &PackOptions, emit_warnings: bool) -> Result<PackPlan, 
 
     // Strip always-excluded paths, ROM-identical NPU microcode, and raw-binary/geo items
     // (the latter are evaluated cleanly under the profile & unified budget below).
+    // Retain explicit keep.d / static-keep matched custom Geo assets (e.g. custom `.mmdb`
+    // files) so `Upgrade` profile evaluates them under the same size budget rather than
+    // silently dropping them.
+    let mut custom_geo_rels: BTreeSet<String> = BTreeSet::new();
     base_rels.retain(|rel| {
         if is_always_excluded(rel)
             || is_raw_binary_path(rel)
-            || is_geo_asset_path(rel)
             || is_bare_binary_init_or_rc(rel)
         {
+            return false;
+        }
+        if is_geo_asset_path(rel) {
+            if !GEO_ASSET_REL_PATHS.contains(&rel.as_str()) {
+                custom_geo_rels.insert(rel.clone());
+            }
             return false;
         }
         if rel == NPU_MCODE_REL_PATH {
@@ -327,7 +336,12 @@ fn build_pack_plan(opts: &PackOptions, emit_warnings: bool) -> Result<PackPlan, 
                     enabled: is_init_service_enabled(sysroot, id),
                 });
             }
-            for &rel in GEO_ASSET_REL_PATHS {
+            let all_geo_rels: Vec<String> = GEO_ASSET_REL_PATHS
+                .iter()
+                .map(|&s| s.to_string())
+                .chain(custom_geo_rels.iter().cloned())
+                .collect();
+            for rel in &all_geo_rels {
                 let full = resolve_sysroot(sysroot, rel);
                 let Ok(meta) = fs::metadata(&full) else {
                     continue;
@@ -500,7 +514,12 @@ fn build_pack_plan(opts: &PackOptions, emit_warnings: bool) -> Result<PackPlan, 
                 });
             }
 
-            for &rel in GEO_ASSET_REL_PATHS {
+            let all_geo_rels: Vec<String> = GEO_ASSET_REL_PATHS
+                .iter()
+                .map(|&s| s.to_string())
+                .chain(custom_geo_rels.iter().cloned())
+                .collect();
+            for rel in &all_geo_rels {
                 let full = resolve_sysroot(sysroot, rel);
                 let Ok(meta) = fs::metadata(&full) else {
                     continue;
@@ -531,7 +550,7 @@ fn build_pack_plan(opts: &PackOptions, emit_warnings: bool) -> Result<PackPlan, 
                     continue;
                 }
                 selected_bytes = selected_bytes.saturating_add(size);
-                planned.insert(rel.to_string(), true);
+                planned.insert(rel.clone(), true);
                 geo_assets.push(GeoAssetEntry {
                     path: format!("/{rel}"),
                     sha256: None, // filled during streaming tar pass
@@ -685,7 +704,8 @@ fn write_tar_stream<W: Write>(
                 continue;
             }
             let mtime = meta_mtime(&lmeta).unwrap_or(now);
-            tar.append_symlink(&item.rel, &target, mtime)
+            let (uid, gid) = meta_uid_gid(&lmeta);
+            tar.append_symlink_with_owner(&item.rel, &target, mtime, uid, gid)
                 .map_err(|e| format!("failed writing symlink '{}': {e}", item.rel))?;
             entries.push(ManifestEntry {
                 path: item.rel.clone(),
@@ -736,6 +756,7 @@ fn write_tar_stream<W: Write>(
         let mode = (meta.permissions().mode() & 0o0777) as u32;
         let mode = if mode == 0 { 0o644 } else { mode };
         let mtime = meta_mtime(&meta).unwrap_or(now);
+        let (uid, gid) = meta_uid_gid(&meta);
 
         let (size, digest) = if meta.len() <= SMALL_FILE_INMEM_LIMIT {
             // Read small config files in one shot so concurrent atomic updates never truncate
@@ -745,7 +766,7 @@ fn write_tar_stream<W: Write>(
             let sz = data.len() as u64;
             check_uncompressed(total_uncompressed_bytes.saturating_add(sz))?;
             let digest = sha256_hex(&data);
-            tar.append_bytes(&item.rel, mode, mtime, &data)
+            tar.append_bytes_with_owner(&item.rel, mode, mtime, uid, gid, &data)
                 .map_err(|e| format!("failed archiving '{}': {e}", item.rel))?;
             (sz, digest)
         } else {
@@ -753,7 +774,7 @@ fn write_tar_stream<W: Write>(
             let sz = meta.len();
             check_uncompressed(total_uncompressed_bytes.saturating_add(sz))?;
             let mut hashing = HashingReader::new(file);
-            tar.append_reader(&item.rel, mode, mtime, sz, &mut hashing)
+            tar.append_reader_with_owner(&item.rel, mode, mtime, uid, gid, sz, &mut hashing)
                 .map_err(|e| format!("failed streaming '{}': {e}", item.rel))?;
             (sz, hashing.finalize_hex())
         };
@@ -956,6 +977,19 @@ fn meta_mtime(meta: &fs::Metadata) -> Option<u64> {
         .map(|d| d.as_secs())
 }
 
+fn meta_uid_gid(meta: &fs::Metadata) -> (u64, u64) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        (meta.uid() as u64, meta.gid() as u64)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = meta;
+        (0, 0)
+    }
+}
+
 fn collect_from_conffiles_list(list_path: &Path) -> Result<BTreeSet<String>, String> {
     let raw = fs::read_to_string(list_path)
         .map_err(|e| format!("failed reading conffiles list '{}': {e}", list_path.display()))?;
@@ -1028,21 +1062,243 @@ fn collect_static_keep_files(sysroot: &Path) -> BTreeSet<String> {
             if trimmed.is_empty() || trimmed.starts_with('#') {
                 continue;
             }
+            let must_be_dir = trimmed.ends_with('/');
             let Some(rel) = normalize_rel_path(trimmed) else {
                 continue;
             };
             let full = resolve_sysroot(sysroot, &rel);
-            let Ok(meta) = fs::symlink_metadata(&full) else {
-                continue;
-            };
-            if meta.file_type().is_dir() {
-                walk_files_and_symlinks(sysroot, &full, &rel, &mut out);
-            } else if meta.file_type().is_file() || meta.file_type().is_symlink() {
-                out.insert(rel);
+            if let Ok(meta) = fs::symlink_metadata(&full) {
+                if meta.file_type().is_dir() {
+                    walk_files_and_symlinks(sysroot, &full, &rel, &mut out);
+                    continue;
+                } else if !must_be_dir
+                    && (meta.file_type().is_file() || meta.file_type().is_symlink())
+                {
+                    out.insert(rel);
+                    continue;
+                }
+            }
+            if contains_glob_meta(&rel) {
+                expand_sysroot_glob(sysroot, &rel, must_be_dir, &mut out);
             }
         }
     }
     out
+}
+
+fn contains_glob_meta(s: &str) -> bool {
+    s.contains(['*', '?', '['])
+}
+
+#[derive(Debug, Clone)]
+enum GlobTok {
+    Literal(char),
+    AnyOne,
+    AnySeq,
+    Class {
+        negated: bool,
+        ranges: Vec<(char, char)>,
+    },
+}
+
+fn parse_glob_tokens(pat: &str) -> Vec<GlobTok> {
+    let chars: Vec<char> = pat.chars().collect();
+    let mut toks = Vec::with_capacity(chars.len());
+    let mut i = 0;
+    while i < chars.len() {
+        match chars[i] {
+            '*' => {
+                if !matches!(toks.last(), Some(GlobTok::AnySeq)) {
+                    toks.push(GlobTok::AnySeq);
+                }
+                i += 1;
+            }
+            '?' => {
+                toks.push(GlobTok::AnyOne);
+                i += 1;
+            }
+            '[' => {
+                let mut j = i + 1;
+                let negated = j < chars.len() && matches!(chars[j], '!' | '^');
+                if negated {
+                    j += 1;
+                }
+                // POSIX rule: a ']' immediately after '[' or '[!' is literal
+                let mut ranges = Vec::new();
+                let mut first = true;
+                let mut closed = false;
+                while j < chars.len() {
+                    if chars[j] == ']' && !first {
+                        closed = true;
+                        j += 1;
+                        break;
+                    }
+                    first = false;
+                    let start = chars[j];
+                    if j + 2 < chars.len() && chars[j + 1] == '-' && chars[j + 2] != ']' {
+                        let end = chars[j + 2];
+                        ranges.push((start, end));
+                        j += 3;
+                    } else {
+                        ranges.push((start, start));
+                        j += 1;
+                    }
+                }
+                if closed && !ranges.is_empty() {
+                    toks.push(GlobTok::Class { negated, ranges });
+                    i = j;
+                } else {
+                    toks.push(GlobTok::Literal('['));
+                    i += 1;
+                }
+            }
+            c => {
+                toks.push(GlobTok::Literal(c));
+                i += 1;
+            }
+        }
+    }
+    toks
+}
+
+fn glob_match_segment(pat: &str, text: &str) -> bool {
+    // POSIX shell glob rule: leading '.' in filename is only matched when pattern starts with '.'
+    if text.starts_with('.') && !pat.starts_with('.') {
+        return false;
+    }
+    let toks = parse_glob_tokens(pat);
+    let tchars: Vec<char> = text.chars().collect();
+    let mut pi = 0usize;
+    let mut ti = 0usize;
+    let mut star_pi: Option<usize> = None;
+    let mut star_ti: usize = 0;
+
+    while ti < tchars.len() {
+        let ch = tchars[ti];
+        if pi < toks.len() {
+            match &toks[pi] {
+                GlobTok::Literal(c) if *c == ch => {
+                    pi += 1;
+                    ti += 1;
+                    continue;
+                }
+                GlobTok::AnyOne => {
+                    pi += 1;
+                    ti += 1;
+                    continue;
+                }
+                GlobTok::Class { negated, ranges } => {
+                    let in_set = ranges.iter().any(|&(lo, hi)| lo <= ch && ch <= hi);
+                    if in_set != *negated {
+                        pi += 1;
+                        ti += 1;
+                        continue;
+                    }
+                }
+                GlobTok::AnySeq => {
+                    star_pi = Some(pi);
+                    star_ti = ti;
+                    pi += 1;
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        if let Some(sp) = star_pi {
+            star_ti += 1;
+            ti = star_ti;
+            pi = sp + 1;
+        } else {
+            return false;
+        }
+    }
+
+    while pi < toks.len() && matches!(toks[pi], GlobTok::AnySeq) {
+        pi += 1;
+    }
+    pi == toks.len()
+}
+
+fn expand_sysroot_glob(
+    sysroot: &Path,
+    rel_pattern: &str,
+    must_be_dir: bool,
+    out: &mut BTreeSet<String>,
+) {
+    let segs: Vec<&str> = rel_pattern.split('/').filter(|s| !s.is_empty()).collect();
+    if segs.is_empty() {
+        return;
+    }
+    expand_sysroot_glob_rec(sysroot, sysroot, "", &segs, must_be_dir, out);
+}
+
+fn expand_sysroot_glob_rec(
+    sysroot: &Path,
+    cur_dir: &Path,
+    cur_rel: &str,
+    segs: &[&str],
+    must_be_dir: bool,
+    out: &mut BTreeSet<String>,
+) {
+    let Some((&pat, rest)) = segs.split_first() else {
+        return;
+    };
+    let is_last = rest.is_empty();
+
+    if !contains_glob_meta(pat) {
+        let next_path = cur_dir.join(pat);
+        let next_rel = if cur_rel.is_empty() {
+            pat.to_string()
+        } else {
+            format!("{cur_rel}/{pat}")
+        };
+        let Ok(meta) = fs::symlink_metadata(&next_path) else {
+            return;
+        };
+        if is_last {
+            if meta.file_type().is_dir() {
+                walk_files_and_symlinks(sysroot, &next_path, &next_rel, out);
+            } else if !must_be_dir && (meta.file_type().is_file() || meta.file_type().is_symlink()) {
+                out.insert(next_rel);
+            }
+        } else if meta.file_type().is_dir() {
+            expand_sysroot_glob_rec(sysroot, &next_path, &next_rel, rest, must_be_dir, out);
+        }
+        return;
+    }
+
+    let Ok(rd) = fs::read_dir(cur_dir) else {
+        return;
+    };
+    let mut entries: Vec<_> = rd.flatten().collect();
+    entries.sort_by_key(|e| e.file_name());
+
+    for entry in entries {
+        let Ok(name) = entry.file_name().into_string() else {
+            continue;
+        };
+        if !glob_match_segment(pat, &name) {
+            continue;
+        }
+        let next_path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&next_path) else {
+            continue;
+        };
+        let next_rel = if cur_rel.is_empty() {
+            name
+        } else {
+            format!("{cur_rel}/{name}")
+        };
+        if is_last {
+            if meta.file_type().is_dir() {
+                walk_files_and_symlinks(sysroot, &next_path, &next_rel, out);
+            } else if !must_be_dir && (meta.file_type().is_file() || meta.file_type().is_symlink()) {
+                out.insert(next_rel);
+            }
+        } else if meta.file_type().is_dir() {
+            expand_sysroot_glob_rec(sysroot, &next_path, &next_rel, rest, must_be_dir, out);
+        }
+    }
 }
 
 fn walk_files_and_symlinks(
@@ -1474,4 +1730,40 @@ fn collect_user_world_packages(sysroot: &Path) -> Vec<String> {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static PACK_TEST_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    #[test]
+    fn collect_static_keep_prefers_exact_literal_path_over_glob_meta() {
+        let id = PACK_TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!(
+            "ferro-pack-literal-{}-{id}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("etc/my-app/dir[2]")).unwrap();
+        fs::write(root.join("etc/my-app/state[1].conf"), b"literal=1\n").unwrap();
+        fs::write(root.join("etc/my-app/dir[2]/nested.conf"), b"nested=1\n").unwrap();
+        fs::write(root.join("etc/my-app/itema.conf"), b"a=1\n").unwrap();
+        fs::write(root.join("etc/my-app/itemb.conf"), b"b=1\n").unwrap();
+        fs::write(
+            root.join("etc/sysupgrade.conf"),
+            "/etc/my-app/state[1].conf\n/etc/my-app/dir[2]/\n/etc/my-app/item[ab].conf\n",
+        )
+        .unwrap();
+
+        let kept = collect_static_keep_files(&root);
+        assert!(kept.contains("etc/my-app/state[1].conf"), "kept={kept:?}");
+        assert!(kept.contains("etc/my-app/dir[2]/nested.conf"), "kept={kept:?}");
+        assert!(kept.contains("etc/my-app/itema.conf"), "kept={kept:?}");
+        assert!(kept.contains("etc/my-app/itemb.conf"), "kept={kept:?}");
+
+        let _ = fs::remove_dir_all(&root);
+    }
 }

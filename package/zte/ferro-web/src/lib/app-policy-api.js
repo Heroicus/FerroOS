@@ -6,8 +6,8 @@ import {
 } from './ui-kit.js';
 import { createAppMultiPicker } from './app-picker.js';
 
-export const APP_POLICY_ACTIONS = [['limit', '限速'], ['block', '阻断'], ['route_wan', '指定 WAN 出口']];
-export const APP_RATE_UNITS = [['mbps', 'Mbps'], ['kbps', 'Kbps']];
+const APP_POLICY_ACTIONS = [['limit', '限速'], ['block', '阻断'], ['route_wan', '指定 WAN 出口']];
+const APP_RATE_UNITS = [['mbps', 'Mbps'], ['kbps', 'Kbps']];
 export const QUICK_BRAND_APPS = [
   ['微信', '社交通讯'], ['抖音', '影音流媒'], ['小红书', '社交通讯'], ['哔哩哔哩', '影音流媒'],
   ['拼多多', '购物浏览'], ['淘宝', '购物浏览'], ['Apple TV+', '高清流媒'], ['Steam', '联机游戏'],
@@ -15,7 +15,7 @@ export const QUICK_BRAND_APPS = [
 
 const MAC_RE = /^([0-9a-f]{2}:){5}[0-9a-f]{2}$/i;
 export const normMac = (v) => String(v || '').trim().replace(/-/g, ':').toLowerCase();
-export const isValidMac = (v) => MAC_RE.test(normMac(v));
+const isValidMac = (v) => MAC_RE.test(normMac(v));
 const mkIn = (attrs, val = '') => { const el = h('input', { ...attrs, value: String(val) }); el.value = String(val); return el; };
 
 export function extractWanLines(mw) {
@@ -44,7 +44,7 @@ export function normalizePolicyApps(builtin = [], custom = []) {
   ];
 }
 
-export function matchPrefillApp(app, list) {
+function matchPrefillApp(app, list) {
   if (!app || !Array.isArray(list)) return '';
   if (app.id && list.some((a) => a.id === String(app.id))) return String(app.id);
   if (app.appId > 0) {
@@ -74,7 +74,7 @@ export async function sendIkuaiAction(ctx, body, okMsg, btn = null) {
   }
 }
 
-export async function saveAppPolicy(ctx, policy, message, onDone = null, button = null) {
+async function saveAppPolicy(ctx, policy, message, onDone = null, button = null) {
   const ok = await sendIkuaiAction(ctx, {
     action: 'save_app_policy', id: policy.id, app_id: policy.app_id, app_name: policy.app_name || '',
     target_mac: policy.target_mac || 'all', policy_action: policy.action || 'limit',

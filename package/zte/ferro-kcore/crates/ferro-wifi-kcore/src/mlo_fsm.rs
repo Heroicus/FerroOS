@@ -3,12 +3,11 @@
 //! Unified T2LM + ATTLM Safe Mask, and MT7993 Band-Split WCID Allocator.
 
 use super::core_types::{
-    elapsed_u64, link_bit, time_before_u64, FwkConfig, FwkLinkSnap, FwkStaSnap,
+    elapsed_u64, is_rx_pm_sleep, link_bit, time_before_u64, FwkConfig, FwkLinkSnap, FwkStaSnap,
     FWK_BAND0_WCID_MAX, FWK_BAND0_WCID_MIN, FWK_BAND1_WCID_MAX, FWK_BAND1_WCID_MIN,
     FWK_BAND_2G, FWK_BAND_5G, FWK_CFG_LEGACY_NO_5G_HYSTERESIS, FWK_CFG_LEGACY_UNORDERED_RX_PM,
     FWK_CFG_MLO_PARTNER_PS_GATE, FWK_CFG_MLO_PS_BYPASS, FWK_CFG_MLO_PS_PAIR,
-    FWK_CFG_RX_PM_SLEEP_FENCE, FWK_ENOSPC,
-    FWK_LINK_F_DISABLED, FWK_LINK_F_HW_KEY_NONZERO, FWK_LINK_F_MCU_PS, FWK_LINK_F_MLD_SECURE,
+    FWK_CFG_RX_PM_SLEEP_FENCE, FWK_ENOSPC, FWK_LINK_F_CSA_ACTIVE, FWK_LINK_F_DISABLED, FWK_LINK_F_HW_KEY_NONZERO, FWK_LINK_F_MCU_PS, FWK_LINK_F_MLD_SECURE,
     FWK_LINK_F_OFFCHANNEL, FWK_LINK_F_PS_SLEEP_HINT, FWK_LINK_F_PTK_READY, FWK_LINK_F_STA,
     FWK_LINK_F_VALID, FWK_MAX_MLD_LINKS, FWK_OK, FWK_RX_PM_SLEEP, FWK_STA_F_AUTHORIZED,
     FWK_STA_F_DEFLINK_MATCH, FWK_STA_F_MLO, FWK_STA_F_NEG_TTLM_VALID, FWK_WTBL_MAX,
@@ -269,13 +268,17 @@ pub const fn link_effective_asleep(
     if link.has_flag(FWK_LINK_F_MCU_PS) || link.has_flag(FWK_LINK_F_PS_SLEEP_HINT) {
         return true;
     }
-    if link.rx_pm != FWK_RX_PM_SLEEP {
+    if !is_rx_pm_sleep(link.rx_pm) {
         return false;
     }
     if cfg.has_flag(FWK_CFG_LEGACY_UNORDERED_RX_PM) {
         return true;
     }
-    if !cfg.has_flag(FWK_CFG_RX_PM_SLEEP_FENCE) {
+    // QoS-Data `PM=1` (`FWK_RX_PM_SLEEP`) can arrive out-of-order after HW RRO 3.1
+    // BA reorder, so it requires explicit `FWK_CFG_RX_PM_SLEEP_FENCE`.
+    // 802.11 Null / QoS-Null `PM=1` (`FWK_RX_PM_NULL_SLEEP`) never enters RRO 3.1
+    // reorder and is always honored (still bounded by mcu_ps_ts_us + 120 ms TTL).
+    if link.rx_pm == FWK_RX_PM_SLEEP && !cfg.has_flag(FWK_CFG_RX_PM_SLEEP_FENCE) {
         return false;
     }
     // Reject CPU0 RX-PM traps older than the latest CPU1 MCU PS_SYNC.
@@ -594,11 +597,35 @@ pub fn mlo_evaluate_woe_route(
     };
     out.def_asleep = u8::from(def_sleep);
 
+    let def = &sta.def;
+    let def_bit = link_bit(setup_id);
+    let def_valid = def.has_flag(FWK_LINK_F_STA)
+        && def.has_flag(FWK_LINK_F_VALID)
+        && def.link_id == setup_id
+        && def.wcid < FWK_WTBL_MAX
+        && !def.has_flag(FWK_LINK_F_HW_KEY_NONZERO)
+        && !def.has_flag(FWK_LINK_F_DISABLED)
+        && !def.has_flag(FWK_LINK_F_OFFCHANNEL)
+        && !def.has_flag(FWK_LINK_F_CSA_ACTIVE)
+        && def.has_flag(FWK_LINK_F_MLD_SECURE)
+        && def.has_flag(FWK_LINK_F_PTK_READY)
+        && sta.has_flag(FWK_STA_F_AUTHORIZED)
+        && sta.has_flag(FWK_STA_F_DEFLINK_MATCH)
+        && sta.sta_link_gen == sta.vif_link_gen
+        && sta.quiet_links == 0
+        && !sta.has_flag(FWK_STA_F_NEG_TTLM_VALID)
+        && (sta.tx_released_links & def_bit) == 0
+        && sta.woe_setup_id == setup_id
+        && sta.woe_setup_wcid == def.wcid
+        && sta.fw_mld_idx == def.wcid
+        && sta.fw_mld_link_id == setup_id
+        && sta.peer_mld_links == sta.sta_valid_links;
+
     // Single-link MLO STA.
     let single_link = (sec_id >= FWK_MAX_MLD_LINKS || sec_id == setup_id || sta.has_sec == 0)
-        && sta.sta_valid_links == link_bit(setup_id);
+        && sta.sta_valid_links == def_bit;
     if single_link {
-        out.state = if !def_sleep {
+        out.state = if def_valid && !def_sleep {
             MloWoeRouteState::DirectAwake
         } else {
             MloWoeRouteState::Blocked
@@ -606,28 +633,37 @@ pub fn mlo_evaluate_woe_route(
         return out;
     }
 
-    if sec_id >= FWK_MAX_MLD_LINKS || sec_id == setup_id || sta.has_sec == 0 {
+    if !def_valid || sec_id >= FWK_MAX_MLD_LINKS || sec_id == setup_id || sta.has_sec == 0 {
         return out;
     }
 
     // Validate partner link invariants (`zte_woe.c:mt7996_mlo_route_ready`).
     let sec = &sta.sec;
-    let def = &sta.def;
+    let pair_mask = def_bit | link_bit(sec_id);
     let sec_valid = sec.has_flag(FWK_LINK_F_STA)
         && sec.has_flag(FWK_LINK_F_VALID)
         && sec.link_id == sec_id
         && sec.wcid < FWK_WTBL_MAX
+        && sec.woe_vport == 0
+        && sta.fw_sec_link_id == sec_id
         && sec.band_idx == (def.band_idx ^ 1)
         && !sec.has_flag(FWK_LINK_F_HW_KEY_NONZERO)
         && !sec.has_flag(FWK_LINK_F_DISABLED)
         && !sec.has_flag(FWK_LINK_F_OFFCHANNEL)
+        && !sec.has_flag(FWK_LINK_F_CSA_ACTIVE)
         && sec.has_flag(FWK_LINK_F_MLD_SECURE)
-        && sec.has_flag(FWK_LINK_F_PTK_READY);
+        && sec.has_flag(FWK_LINK_F_PTK_READY)
+        && sta.sta_valid_links == pair_mask
+        && (sta.tx_released_links & pair_mask) == 0;
     if !sec_valid {
         return out;
     }
 
-    let sec_sleep = link_effective_asleep(sec, now_us, cfg);
+    let sec_sleep = if bypass {
+        false
+    } else {
+        link_effective_asleep(sec, now_us, cfg)
+    };
     out.sec_asleep = u8::from(sec_sleep);
 
     if cfg.has_flag(FWK_CFG_MLO_PARTNER_PS_GATE) {

@@ -4,10 +4,10 @@
 import {
   copyText, fmtBytes, fmtTimestamp, h, patchChildren, renderField as fi, renderSelect as so,
   renderModalActions as mf, renderSwitchRow as sw, renderAlert as al,
-  renderBadge as bg, renderStatTile as tile,
+  renderBadge as bg, renderEmptyState, renderStatTile as tile,
 } from '../../lib/ui-kit.js';
 import {
-  API, LTO, STO, SM, PRI, DNG, GHO, ACT_STYLE, arr, tr, el, st, rw, re, gr, mn,
+  API, LTO, STO, SM, PRI, DNG, GHO, arr, tr, el, st, rw, re, gr, mn,
   mt, dot, symTabs, epChip, inp, chk, bt, on, loc, kv, pwdR, card, modal, goHash,
   onBg, tbl, pills, asB, isRep, msg, eTxt, gW, getAll, okMsg, aBtn, actBtn, errC,
   post, mSave, cPost, delB, busy, findRecords, subHeaderBar, syncSvcTabUrl,
@@ -124,7 +124,8 @@ export async function renderStorage(c, rel, vs) {
     const sv = mSave(c, ed ? '保存共享' : '添加共享', () => {
       const name = tr(nI.value), path = tr(pI.value), guest = gC.checked;
       const users = guest ? '' : tr(uI.value), pw = guest ? '' : pwI.value;
-      if (!name || /[\/\\\s]/.test(name) || (!ed && shares.some((s) => s.name === name)) || !path.startsWith('/') || path.includes('..')) { msg(c, '共享名称或目录路径无效', 'warn'); return null; }
+      if (!name || /[\/\\\s]/.test(name) || (!ed && shares.some((s) => s.name === name))) { msg(c, '共享名称无效或已存在', 'warn'); return null; }
+      if (!/^\/(?:mnt|media|tmp\/mounts)(?:\/|$)/.test(path) || path.includes('..')) { msg(c, '共享目录路径须位于 /mnt、/media 或 /tmp/mounts 下', 'warn'); return null; }
       if (!guest && users) {
         const uList = users.split(',').map((s) => s.trim()).filter(Boolean);
         if (uList.length > 16 || uList.some((u) => !/^[A-Za-z0-9_.-]{1,32}$/.test(u) || u.startsWith('-') || u === '.' || u === '..')) {
@@ -223,7 +224,7 @@ export async function renderStorage(c, rel, vs) {
           hasUsed ? h('div', { class: 'stor-bar' }, h('i', { class: barTone, style: { width: `${pct}%` } })) : null),
         r.mountpoint ? epChip(c, r.mountpoint, r.mountpoint) : mt('尚未挂载至目录'),
         el('div', 'svc-card-foot', h('span', { class: 'mono t-micro t-muted' }, r.fstype || '--'), el('div', 'svc-card-ops', ...bs)));
-    })) : h('div', { class: 'empty-box' }, '当前未检测到 USB 外接磁盘或存储卡');
+    })) : renderEmptyState('未检测到外接存储设备', '当前未检测到 USB 外接磁盘或存储卡，插入后将自动识别', null, { icon: 'folder' });
 
     const shareBody = shares.length ? el('div', 'svc-matrix', ...shares.map((r) => {
       const rwLbl = asB(r.read_only) ? '只读' : '读写';
@@ -239,7 +240,7 @@ export async function renderStorage(c, rel, vs) {
         el('div', 'svc-card-foot',
           h('span', { class: 't-micro t-muted' }, guest ? '局域网访客直连' : '账号密码认证保护'),
           el('div', 'svc-card-ops', actBtn(c, '编辑', () => openShare(r)), delB(c, r.name, API.st, { action: 'del_share', name: r.name, path: r.path }, rel, { to: LTO }))));
-    })) : h('div', { class: 'empty-box' }, '暂无 SMB 共享目录，点击右上角「+ 添加共享目录」即可开放局域网访问');
+    })) : renderEmptyState('暂无 SMB 共享目录', '点击右上角「+ 添加共享目录」即可开放局域网访问', null, { icon: 'folder' });
 
     return st(
       !kInst ? el('div', 'soft-panel svc-banner-row', al('info', '未安装 SMB 文件共享组件', '请前往软件商店一键安装 SMB 文件共享组件。'), bt('前往软件商店 ↗', goHash('#system/extensions'), PRI)) : null,
@@ -271,7 +272,7 @@ export async function renderStorage(c, rel, vs) {
             actBtn(c, m ? '卸载' : '挂载', busy(c, () => post(c, API.st, { action: m ? 'cifs_umount' : 'cifs_mount', id: r.id, mountpoint: r.mountpoint }, { ok: `${m ? '已卸载' : '已挂载'} ${r.mountpoint}`, to: LTO, rel }), () => !m && !cifsOk), { dis: !m && !cifsOk }),
             actBtn(c, '编辑', () => openCifs(r)),
             delB(c, remote, API.st, { action: 'cifs_del', id: r.id, mountpoint: r.mountpoint }, rel, { to: LTO }))));
-    })) : h('div', { class: 'empty-box' }, '暂无远程 NAS / SMB 挂载记录');
+    })) : renderEmptyState('暂无远程 NAS / SMB 挂载记录', '点击右上角「+ 添加远程共享」挂载局域网 NAS 或网盘目录', null, { icon: 'folder' });
     return card('远程 NAS / CIFS 目录挂载', bg('muted', `${cifs.length} 项`), actBtn(c, '+ 添加远程共享', () => openCifs(null), { cls: PRI }),
       !cifsOk ? al('warn', '缺少远程共享文件系统组件', '请先在软件商店安装远程共享文件系统组件后启用挂载。') : null,
       findRecords(cifsBody, '搜索远程主机、目录或挂载状态', vs, 'cifsQ'));
@@ -280,7 +281,7 @@ export async function renderStorage(c, rel, vs) {
   let upBusy = false, tOut = null;
   function buildTrans() {
     if (!fOk) return errC('临时文件传输', fV, rel);
-    const out = tOut = h('pre', { class: 'code-block', style: { display: 'none' } }), fI = h('input', { type: 'file', style: { display: 'none' }, disabled: rep }), upB = actBtn(c, '选择文件上传', () => fI.click(), { cls: PRI });
+    const out = tOut = h('pre', { class: 'code-block', hidden: true }), fI = h('input', { type: 'file', hidden: true, disabled: rep }), upB = actBtn(c, '选择文件上传', () => fI.click(), { cls: PRI });
     async function doUp(f) {
       if (!f || !gW(c)) return;
       const n = tr(f.name), sz = Number(f.size || 0);
@@ -301,8 +302,8 @@ export async function renderStorage(c, rel, vs) {
         ['_ops', '操作', 2, (r) => {
           const apk = Boolean(r.is_apk) || /\.apk$/i.test(tr(r.name));
           return re(
-            h('a', { class: SM, style: ACT_STYLE, href: `${API.ft}?download=${encodeURIComponent(r.name || '')}`, download: r.name || '' }, '下载'),
-            apk ? actBtn(c, '安装 APK', () => cPost(c, '安装本地软件包', `确定安装「${r.name}」吗？`, API.ft, { action: 'install_apk', name: r.name }, `${r.name} 已安装`, null, { okL: '确认安装', to: LTO, done: (res) => { out.textContent = String(res?.output || res?.stdout || res?.message || `已安装 ${r.name}`); out.style.display = 'block'; } })) : null,
+            h('a', { class: SM, href: `${API.ft}?download=${encodeURIComponent(r.name || '')}`, download: r.name || '' }, '下载'),
+            apk ? actBtn(c, '安装 APK', () => cPost(c, '安装本地软件包', `确定安装「${r.name}」吗？`, API.ft, { action: 'install_apk', name: r.name }, `${r.name} 已安装`, null, { okL: '确认安装', to: LTO, done: (res) => { out.textContent = String(res?.output || res?.stdout || res?.message || `已安装 ${r.name}`); out.hidden = false; } })) : null,
             delB(c, r.name, API.ft, { action: 'delete', name: r.name }, rel));
         }],
       ], files, '当前中转目录暂无文件'), '搜索文件名或 APK', vs, 'fileQ'));

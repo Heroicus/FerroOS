@@ -164,10 +164,6 @@ pub fn cn_5g_is_dfs_channel(channel: u32) -> bool {
     matches!(channel, 52 | 56 | 60 | 64)
 }
 
-pub fn cn_5g_is_non_dfs_channel(channel: u32) -> bool {
-    matches!(channel, 36 | 40 | 44 | 48 | 149 | 153 | 157 | 161 | 165)
-}
-
 /// Validate `(channel, bandwidth)` under strict CN 5 GHz regdomain rules and return
 /// `(center_freq1, sec_channel_offset, spans_dfs)`.
 pub fn cn_5g_center_freq1(channel: u32, bandwidth: u32) -> Result<(u32, i32, bool), String> {
@@ -405,7 +401,81 @@ pub fn plan_zero_cac_csa_target(req: &ZeroCacCsaRequest) -> Result<ZeroCacCsaPla
     )
 }
 
+fn resolve_hostapd_csa_object(
+    cli: &mut ferro_wifi_ctl::ubus_wire::UbusClient,
+    ifname: &str,
+) -> String {
+    let prefix = format!("hostapd.{ifname}.link");
+    if let Ok(entries) = cli.lookup(Some(&format!("{prefix}*"))) {
+        let mut links: Vec<_> = entries
+            .into_iter()
+            .filter(|e| e.path.starts_with(&prefix))
+            .collect();
+        links.sort_by(|a, b| a.path.cmp(&b.path));
+        if !links.is_empty() {
+            let empty_args = JsonValue::Object(Vec::new());
+            for entry in &links {
+                if let Ok(st) = cli.call(&entry.path, "get_status", &empty_args) {
+                    if st.get_u64("freq").unwrap_or(0) >= 5000 {
+                        return entry.path.clone();
+                    }
+                }
+            }
+            if let Some(link1) = links
+                .iter()
+                .find(|e| e.path == format!("hostapd.{ifname}.link1"))
+            {
+                return link1.path.clone();
+            }
+        }
+    }
+    if ifname.starts_with("zte-mld") {
+        let link1 = format!("hostapd.{ifname}.link1");
+        let empty_args = JsonValue::Object(Vec::new());
+        if cli.call(&link1, "get_status", &empty_args).is_ok() {
+            return link1;
+        }
+    }
+    format!("hostapd.{ifname}")
+}
+
+fn resolve_hostapd_csa_object_cli(ifname: &str) -> String {
+    let prefix = format!("hostapd.{ifname}.link");
+    if let Ok((0, out, _)) =
+        crate::live_hw::run_cmd_capture_timeout("ubus", &["list", &format!("{prefix}*")], 1500)
+    {
+        let mut links: Vec<String> = out
+            .lines()
+            .map(str::trim)
+            .filter(|l| l.starts_with(&prefix))
+            .map(str::to_string)
+            .collect();
+        links.sort();
+        for obj in &links {
+            if let Ok((0, st_raw, _)) =
+                crate::live_hw::run_cmd_capture_timeout("ubus", &["call", obj, "get_status"], 1500)
+            {
+                if let Ok(st) = JsonValue::parse(&st_raw) {
+                    if st.get_u64("freq").unwrap_or(0) >= 5000 {
+                        return obj.clone();
+                    }
+                }
+            }
+        }
+        let default_link1 = format!("hostapd.{ifname}.link1");
+        if links.iter().any(|l| l == &default_link1) {
+            return default_link1;
+        }
+    }
+    if ifname.starts_with("zte-mld") {
+        format!("hostapd.{ifname}.link1")
+    } else {
+        format!("hostapd.{ifname}")
+    }
+}
+
 /// Dispatch a validated W5 CSA `ZeroCacCsaPlan` to `hostapd.<ifname> switch_chan`
+/// (or the 5 GHz MLD link `hostapd.<ifname>.link1` on MLO)
 /// in-process via `ferro_wifi_ctl::ubus_wire`, guarding CN `EHT160` (`background_radar=0`)
 /// and falling back cleanly to `ubus call` only when the UDS socket is unavailable.
 pub fn dispatch_hostapd_switch_chan_with<F>(
@@ -423,42 +493,19 @@ where
     ferro_wifi_ctl::guard::validate_radio_params("5g", "CN", Some(&ch_s), &htmode, None, Some(bg_s))
         .map_err(|(_, msg)| msg)?;
 
-    let obj = format!("hostapd.{ifname}");
+    let mut resolved_obj: Option<String> = None;
     if let Ok(mut cli) = ferro_wifi_ctl::ubus_wire::UbusClient::connect(ubus_sock) {
         let _ = cli.set_timeout(Some(std::time::Duration::from_millis(2000)));
+        let obj = resolve_hostapd_csa_object(&mut cli, ifname);
         let args = JsonValue::parse(&plan.ubus_switch_chan_json)
             .map_err(|e| format!("invalid switch_chan JSON: {e}"))?;
         if cli.call(&obj, "switch_chan", &args).is_ok() {
             return Ok(());
         }
+        resolved_obj = Some(obj);
     }
+    let obj = resolved_obj.unwrap_or_else(|| resolve_hostapd_csa_object_cli(ifname));
     cli_fallback(&obj, &plan.ubus_switch_chan_json)
-}
-
-/// Live in-process W5 CSA `switch_chan` dispatcher (zero fork when `ubus.sock` is available).
-pub fn dispatch_hostapd_switch_chan(ifname: &str, plan: &ZeroCacCsaPlan) -> Result<(), String> {
-    dispatch_hostapd_switch_chan_with(
-        Path::new(ferro_wifi_ctl::ubus_wire::DEFAULT_UBUS_SOCK),
-        ifname,
-        plan,
-        |obj, payload| {
-            let (code, stdout, stderr) = crate::live_hw::run_cmd_capture_timeout(
-                "ubus",
-                &["call", obj, "switch_chan", payload],
-                2000,
-            )?;
-            if code == 0 {
-                Ok(())
-            } else {
-                let msg = if stderr.trim().is_empty() {
-                    stdout.trim()
-                } else {
-                    stderr.trim()
-                };
-                Err(format!("ubus call {obj} switch_chan failed (exit={code}): {msg}"))
-            }
-        },
-    )
 }
 
 /// Intuitive TX power preset aligned with OEM `net_11n_conf_t.gch` (200%/100%/80%/60%)
@@ -3337,5 +3384,112 @@ config wifi-iface 'default_radio1'
         fs::write(sr_core.join("usr/sbin/zte-core"), b"elf").unwrap();
         assert!(read_load_balance_state(Some(&sr_core)).usteer_present);
         let _ = fs::remove_dir_all(&sr_core);
+    }
+
+    #[test]
+    fn hostapd_switch_chan_targets_5ghz_mld_link_for_zte_mld0() {
+        let plan = plan_zero_cac_csa_target(&ZeroCacCsaRequest {
+            country: "CN".into(),
+            current_channel: 48,
+            current_bandwidth: 80,
+            requested_bandwidth: 80,
+            mlo_2g_link_alive: true,
+            background_radar: false,
+            candidates: vec![
+                ChannelInterference { channel: 48, busy_pct: 55, noise_dbm: -88, bss_count: 4, radar_blocked: false },
+                ChannelInterference { channel: 149, busy_pct: 8, noise_dbm: -95, bss_count: 1, radar_blocked: false },
+            ],
+        })
+        .unwrap();
+
+        // 1. Over ubus_wire, lookup hostapd.zte-mld0.link* selects 5 GHz link1 (freq >= 5000)
+        let sock = std::env::temp_dir().join(format!("ferro-csa-mld-{}.sock", std::process::id()));
+        let _ = fs::remove_file(&sock);
+        let listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+        let srv = std::thread::spawn(move || {
+            use ferro_wifi_ctl::ubus_wire::*;
+            let (mut conn, _) = listener.accept().unwrap();
+            UbusFrame::new(UBUS_MSG_HELLO, 0, 0x0010_0004, Vec::new())
+                .write_to(&mut conn)
+                .unwrap();
+            let mut invoked_on_link1 = false;
+            while let Ok(frame) = UbusFrame::read_from(&mut conn) {
+                match frame.hdr.msg_type {
+                    UBUS_MSG_LOOKUP => {
+                        let path_pat = frame.find_attr(UBUS_ATTR_OBJPATH).and_then(|a| a.as_str()).unwrap_or("");
+                        if path_pat.contains(".link") {
+                            for (p, id) in [
+                                ("hostapd.zte-mld0.link0", 0x6001u32),
+                                ("hostapd.zte-mld0.link1", 0x6002u32),
+                            ] {
+                                let mut d = BlobBuf::new();
+                                d.put_str(UBUS_ATTR_OBJPATH, p);
+                                d.put_u32(UBUS_ATTR_OBJID, id);
+                                d.put_u32(UBUS_ATTR_OBJTYPE, id);
+                                UbusFrame::new(UBUS_MSG_DATA, frame.hdr.seq, 0, d.into_bytes())
+                                    .write_to(&mut conn)
+                                    .unwrap();
+                            }
+                        } else if path_pat == "hostapd.zte-mld0.link0" {
+                            let mut d = BlobBuf::new();
+                            d.put_str(UBUS_ATTR_OBJPATH, "hostapd.zte-mld0.link0");
+                            d.put_u32(UBUS_ATTR_OBJID, 0x6001);
+                            d.put_u32(UBUS_ATTR_OBJTYPE, 0x6001);
+                            UbusFrame::new(UBUS_MSG_DATA, frame.hdr.seq, 0, d.into_bytes()).write_to(&mut conn).unwrap();
+                        } else if path_pat == "hostapd.zte-mld0.link1" {
+                            let mut d = BlobBuf::new();
+                            d.put_str(UBUS_ATTR_OBJPATH, "hostapd.zte-mld0.link1");
+                            d.put_u32(UBUS_ATTR_OBJID, 0x6002);
+                            d.put_u32(UBUS_ATTR_OBJTYPE, 0x6002);
+                            UbusFrame::new(UBUS_MSG_DATA, frame.hdr.seq, 0, d.into_bytes()).write_to(&mut conn).unwrap();
+                        }
+                        let mut s = BlobBuf::new();
+                        s.put_u32(UBUS_ATTR_STATUS, UBUS_STATUS_OK);
+                        UbusFrame::new(UBUS_MSG_STATUS, frame.hdr.seq, 0, s.into_bytes()).write_to(&mut conn).unwrap();
+                    }
+                    UBUS_MSG_INVOKE => {
+                        let method = frame.find_attr(UBUS_ATTR_METHOD).and_then(|a| a.as_str()).unwrap_or("");
+                        let objid = frame.find_attr(UBUS_ATTR_OBJID).and_then(|a| a.as_u32()).unwrap_or(0);
+                        if method == "get_status" {
+                            let mut d = BlobBuf::new();
+                            d.put_blobmsg_i32("freq", if objid == 0x6001 { 2437 } else { 5180 });
+                            UbusFrame::new(UBUS_MSG_DATA, frame.hdr.seq, 0, d.into_bytes()).write_to(&mut conn).unwrap();
+                            let mut s = BlobBuf::new();
+                            s.put_u32(UBUS_ATTR_STATUS, UBUS_STATUS_OK);
+                            UbusFrame::new(UBUS_MSG_STATUS, frame.hdr.seq, 0, s.into_bytes()).write_to(&mut conn).unwrap();
+                        } else if method == "switch_chan" {
+                            assert_eq!(objid, 0x6002, "switch_chan must target 5 GHz MLD link1");
+                            invoked_on_link1 = true;
+                            let mut s = BlobBuf::new();
+                            s.put_u32(UBUS_ATTR_STATUS, UBUS_STATUS_OK);
+                            UbusFrame::new(UBUS_MSG_STATUS, frame.hdr.seq, 0, s.into_bytes()).write_to(&mut conn).unwrap();
+                            break;
+                        }
+                    }
+                    _ => break,
+                }
+            }
+            assert!(invoked_on_link1);
+        });
+        dispatch_hostapd_switch_chan_with(&sock, "zte-mld0", &plan, |obj, _| {
+            panic!("unexpected cli fallback for {obj}")
+        })
+        .unwrap();
+        srv.join().unwrap();
+        let _ = fs::remove_file(&sock);
+
+        // 2. Fallback path when UDS is absent still targets hostapd.zte-mld0.link1
+        let mut seen_obj = String::new();
+        dispatch_hostapd_switch_chan_with(
+            Path::new("/nonexistent/mld-ubus.sock"),
+            "zte-mld0",
+            &plan,
+            |obj, _| {
+                seen_obj = obj.to_string();
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(seen_obj, "hostapd.zte-mld0.link1");
     }
 }

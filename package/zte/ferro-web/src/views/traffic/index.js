@@ -78,7 +78,7 @@ async function renderAppsView(ctx, readOnly = false, subRoute = '') {
           paintTab();
         }, QUEUE_META);
       } else if (cur === 'policy') {
-        const { renderIkuaiPoliciesTab } = await import('./ikuai.js');
+        const { renderIkuaiPoliciesTab } = await import('./ikuai-tabs.js');
         el = await renderIkuaiPoliciesTab(ctx, readOnly, {
           prefillApp: prefill,
           onGoCustom: () => {
@@ -90,7 +90,7 @@ async function renderAppsView(ctx, readOnly = false, subRoute = '') {
         });
         prefill = null;
       } else {
-        const { renderIkuaiCustomTab } = await import('./ikuai.js');
+        const { renderIkuaiCustomTab } = await import('./ikuai-tabs.js');
         el = await renderIkuaiCustomTab(ctx, readOnly, {
           onCreatePolicyFor: (app) => {
             prefill = app;

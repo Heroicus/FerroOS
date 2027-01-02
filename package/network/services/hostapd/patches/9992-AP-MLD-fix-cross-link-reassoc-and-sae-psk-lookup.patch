@@ -1,0 +1,629 @@
+From: FerroOS <dev@ferroos.local>
+Subject: [PATCH] AP MLD: fix cross-link / rotated-MAC reassoc and SAE PSK lookup
+
+1. Clear sta->auth_peer_addr_valid unconditionally on transaction 1
+   (!PASN) in handle_auth(), only latch candidate auth_peer_addr on
+   frame_no_sta == true, validate SAE confirmation in sae_accept_sta()
+   (clearing on SAE failure or handle_auth() failure), and in
+   handle_assoc() only consume auth_peer_addr when
+   no_sta && ether_addr_equal(sta->auth_peer_addr, mgmt->sa).
+2. Guard handle_assoc_mld_addr() when Basic MLE is absent.
+3. Replace handle_mlo_translate() in handle_assoc() so cross-link or
+   rotated-link-MAC (Re)Association Requests stay on the receiving link
+   hapd instead of hijacking hapd = assoc_hapd:
+   - Case A (active PMF on assoc_sta, SA Query not timed out): run
+     check_sa_query() against assoc_sta on assoc_hapd and send
+     Status 30 comeback on receiving link hapd with the active
+     assoc_sta comeback time IE, preserving active MLD state.
+   - Case B (SA Query timed out or no active PMF): process on the
+     receiving link hapd, propagate sa_query_timed_out, migrate cleanly
+     if no STA yet existed on hapd, update peer_addr after saving
+     prev_mld_info, and borrow/transfer SAE state (sta->sae) cleanly
+     before ap_sta_reset_prev_assoc() frees the old assoc link STA
+     (detaching safely at fail: on rollback). Also transfer sta->sae in
+     hostapd_ml_move_assoc_sta().
+4. In ap_sta_reset_prev_assoc(), sync partner link mld_assoc_link_id to
+   the new association link before ap_sta_remove_link_sta() so the old
+   primary link is torn down cleanly as a link STA without double driver
+   sta_remove, and arm ap_handle_timer on promotion.
+5. In hostapd_wpa_auth_get_psk(), guard sta->psk_idx = 0 and restrict
+   the MLD SAE fallback to sta && ap_sta_is_mld(hapd, sta) &&
+   sta->auth_alg == WLAN_AUTH_SAE && !sta->sae, checking
+   hostapd_ml_get_assoc_sta() first and requiring
+   ap_sta_is_mld(link, s) && s->auth_alg == WLAN_AUTH_SAE && s->sae &&
+   s->sae->state == SAE_ACCEPTED across partner links.
+
+---
+--- a/src/ap/ieee802_11.c
++++ b/src/ap/ieee802_11.c
+@@ -2047,6 +2047,12 @@
+ 	mlme_authenticate_indication(hapd, sta);
+ 	wpa_auth_sm_event(sta->wpa_sm, WPA_AUTH);
+ 	sae_set_state(sta, SAE_ACCEPTED, "Accept Confirm");
++#ifdef CONFIG_IEEE80211BE
++	if (ap_sta_is_mld(hapd, sta) && !sta->non_mld_peer && sta->no_sta &&
++	    !is_zero_ether_addr(sta->auth_peer_addr) &&
++	    ether_addr_equal(sta->auth_reply_addr, sta->auth_peer_addr))
++		sta->auth_peer_addr_valid = true;
++#endif /* CONFIG_IEEE80211BE */
+ 	crypto_bignum_deinit(sta->sae->peer_commit_scalar_accepted, 0);
+ 	sta->sae->peer_commit_scalar_accepted = sta->sae->peer_commit_scalar;
+ 	sta->sae->peer_commit_scalar = NULL;
+@@ -2594,6 +2600,10 @@
+ 		if (sae_proto_instance_disabled(sta)) {
+ 			wpa_printf(MSG_DEBUG,
+ 				   "SAE: Protocol instance temporarily disabled - discard received SAE commit");
++#ifdef CONFIG_IEEE80211BE
++			sta->auth_peer_addr_valid = false;
++			os_memset(sta->auth_peer_addr, 0, ETH_ALEN);
++#endif /* CONFIG_IEEE80211BE */
+ 			return;
+ 		}
+ 
+@@ -2826,6 +2836,12 @@
+ 		hostapd_drv_sta_remove(hapd, sta->addr);
+ 		sta->added_unassoc = 0;
+ 	}
++#ifdef CONFIG_IEEE80211BE
++	if (!sta_removed && auth_transaction == WLAN_AUTH_TR_SEQ_SAE_COMMIT && (resp != WLAN_STATUS_SUCCESS || !success_status)) {
++		sta->auth_peer_addr_valid = false;
++		os_memset(sta->auth_peer_addr, 0, ETH_ALEN);
++	}
++#endif /* CONFIG_IEEE80211BE */
+ 	wpabuf_free(data);
+ }
+ 
+@@ -5969,6 +5985,7 @@
+ 	u8 link_addr[ETH_ALEN];
+ 	int other_link = 0;
+ 	bool non_mld_other_link = false;
++	bool latch_auth_peer_addr = false;
+ #endif /* CONFIG_IEEE80211BE */
+ 
+ 	if (len < IEEE80211_HDRLEN + sizeof(mgmt->u.auth)) {
+@@ -6350,6 +6367,11 @@
+ 		sta->non_mld_peer = false;
+ 	}
+ 
++	if (auth_transaction == 1 && auth_alg != WLAN_AUTH_PASN) {
++		sta->auth_peer_addr_valid = false;
++		os_memset(sta->auth_peer_addr, 0, ETH_ALEN);
++	}
++
+ 	/* A first Auth must not erase an authorized PMF association. */
+ 	if (!((sta->flags & WLAN_STA_ASSOC) && (sta->flags & WLAN_STA_MFP) &&
+ 	      ap_sta_is_authorized(sta)) &&
+@@ -6378,6 +6400,11 @@
+ 
+ 		if (!(sta->flags & WLAN_STA_MFP) || !ap_sta_is_authorized(sta))
+ 			ap_sta_free_wpa_sm(hapd, sta);
++	} else if (frame_no_sta && mld_sta && auth_transaction == 1 &&
++		   !sta->non_mld_peer &&
++		   (auth_alg == WLAN_AUTH_OPEN ||
++		    auth_alg == WLAN_AUTH_SAE)) {
++		latch_auth_peer_addr = true;
+ 	}
+ 
+ 	if (auth_transaction == 1 && auth_alg != WLAN_AUTH_PASN)
+@@ -6545,6 +6572,10 @@
+ 			}
+ 		}
+ #endif /* CONFIG_MESH */
++#ifdef CONFIG_IEEE80211BE
++		if (latch_auth_peer_addr)
++			os_memcpy(sta->auth_peer_addr, link_addr, ETH_ALEN);
++#endif /* CONFIG_IEEE80211BE */
+ 		handle_auth_sae(hapd, sta, mgmt, len, auth_transaction,
+ 				status_code);
+ 		return;
+@@ -6590,7 +6621,20 @@
+ 			goto fail;
+ 	}
+ 
++#ifdef CONFIG_IEEE80211BE
++	if (latch_auth_peer_addr && resp == WLAN_STATUS_SUCCESS) {
++		os_memcpy(sta->auth_peer_addr, link_addr, ETH_ALEN);
++		sta->auth_peer_addr_valid = true;
++	}
++#endif /* CONFIG_IEEE80211BE */
++
+  fail:
++#ifdef CONFIG_IEEE80211BE
++	if (sta && auth_transaction == 1 && resp != WLAN_STATUS_SUCCESS) {
++		sta->auth_peer_addr_valid = false;
++		os_memset(sta->auth_peer_addr, 0, ETH_ALEN);
++	}
++#endif /* CONFIG_IEEE80211BE */
+ 	dst = frame_no_sta ? mgmt->sa : sa;
+ 
+ 	connect_refused_notify(hapd, sa, resp,
+@@ -8884,7 +8928,9 @@
+ static u16 send_assoc_resp(struct hostapd_data *hapd, struct sta_info *sta,
+ 			   const u8 *addr, bool no_sta, u16 status_code,
+ 			   int reassoc, const u8 *ies, size_t ies_len, int rssi,
+-			   int omit_rsnxe)
++			   int omit_rsnxe,
++			   struct hostapd_data *sa_query_hapd,
++			   struct sta_info *sa_query_sta)
+ {
+ 	int send_len;
+ 	u8 *buf, *end;
+@@ -9026,8 +9072,14 @@
+ 		p = wpa_auth_write_assoc_resp_owe(sta->wpa_sm, p, end - p);
+ #endif /* CONFIG_OWE */
+ 
+-	if (sta && status_code == WLAN_STATUS_ASSOC_REJECTED_TEMPORARILY)
+-		p = hostapd_eid_assoc_comeback_time(hapd, sta, p, end);
++	if (!sa_query_sta) {
++		sa_query_hapd = hapd;
++		sa_query_sta = sta;
++	}
++	if (sa_query_sta &&
++	    status_code == WLAN_STATUS_ASSOC_REJECTED_TEMPORARILY)
++		p = hostapd_eid_assoc_comeback_time(sa_query_hapd,
++						    sa_query_sta, p, end);
+ 
+ 	p = hostapd_eid_ht_capabilities(hapd, p);
+ 	p = hostapd_eid_ht_operation(hapd, p);
+@@ -9468,7 +9520,8 @@
+ 				    WLAN_STATUS_SUCCESS,
+ 				    sta->fils_pending_assoc_is_reassoc,
+ 				    sta->fils_pending_assoc_req,
+-				    sta->fils_pending_assoc_req_len, 0, 0);
++				    sta->fils_pending_assoc_req_len, 0, 0,
++				    NULL, NULL);
+ 	assoc_resp_pending_set(sta, WLAN_STATUS_SUCCESS, reply_res);
+ 	os_free(sta->fils_pending_assoc_req);
+ 	sta->fils_pending_assoc_req = NULL;
+@@ -9526,34 +9579,15 @@
+ 	if (ieee802_11_parse_elems(pos, len, &elems, 1) == ParseFailed)
+ 		return -1;
+ 
++	if (!elems.basic_mle || !elems.basic_mle_len)
++		return -1;
++
+ 	return hostapd_process_ml_assoc_req_addr(hapd, elems.basic_mle,
+ 						 elems.basic_mle_len,
+ 						 mld_addr);
+ }
+ 
+ 
+-static struct sta_info * handle_mlo_translate(struct hostapd_data *hapd,
+-					      const struct ieee80211_mgmt *mgmt,
+-					      size_t len, bool reassoc,
+-					      struct hostapd_data **assoc_hapd)
+-{
+-	struct sta_info *sta;
+-	u8 mld_addr[ETH_ALEN];
+-
+-	if (handle_assoc_mld_addr(hapd, mgmt, len, reassoc, mld_addr))
+-		return NULL;
+-
+-	sta = ap_get_sta(hapd, mld_addr);
+-	if (!sta)
+-		return NULL;
+-
+-	wpa_printf(MSG_DEBUG, "MLD: assoc: mld=" MACSTR ", link=" MACSTR,
+-		   MAC2STR(mld_addr), MAC2STR(mgmt->sa));
+-
+-	return hostapd_ml_get_assoc_sta(hapd, sta, assoc_hapd);
+-}
+-
+-
+ #ifdef CONFIG_IEEE80211R_AP
+ /* A non-AP MLD reassociates after FT over the DS on any link of the AP MLD
+  * (IEEE Std 802.11be-2024, 13.5.3), which becomes its association link. A STA
+@@ -9632,16 +9666,27 @@
+ #endif /* CONFIG_FILS */
+ 	int omit_rsnxe = 0;
+ 	bool set_beacon = false;
+-	bool mld_addrs_not_translated = false;
+ 	bool epp_sta = false;
+ 	bool no_sta = drv_no_sta;
+ 	const u8 *dst = mgmt->sa;
++	struct hostapd_data *sa_query_hapd = hapd;
++	struct sta_info *sa_query_sta = NULL;
++	bool sa_query_checked = false;
+ #ifdef CONFIG_IEEE80211BE
+ 	bool reset_prev_assoc = false;
+ 	struct wpa_state_machine *prev_wpa_sm = NULL;
+ 	struct mld_info prev_mld_info;
+ 	u8 prev_assoc_link_id = 0;
+ 	struct hostapd_ft_ds_sta *ft_ds = NULL;
++	bool update_peer_addr = false;
++	u8 new_peer_addr[ETH_ALEN];
++	bool new_link_sta = false;
++	bool prev_assoc_reset_done = false;
++#ifdef CONFIG_SAE
++	struct hostapd_data *prev_assoc_hapd = hapd;
++	struct sta_info *prev_assoc_sta = NULL;
++	bool borrowed_sae = false;
++#endif /* CONFIG_SAE */
+ #ifdef CONFIG_IEEE80211R_AP
+ 	bool ft_ds_new_sta;
+ 	bool ft_ds_prev_kept = false;
+@@ -9727,31 +9772,120 @@
+ 	/*
+ 	 * It is possible that the association frame is from an associated
+ 	 * non-AP MLD station, that tries to re-associate using different link
+-	 * addresses. In such a case, try to find the station based on the AP
+-	 * MLD MAC address.
++	 * addresses or on another link. Resolve the STA by its MLD MAC address
++	 * while staying on the receiving link hapd.
+ 	 */
+-	if (!sta) {
+-		struct hostapd_data *assoc_hapd;
++	if (!sta && hapd->conf->mld_ap) {
++		u8 mld_addr[ETH_ALEN];
+ 
+-		sta = handle_mlo_translate(hapd, mgmt, len, reassoc,
+-					   &assoc_hapd);
+-		if (sta) {
+-			if (hapd != assoc_hapd) {
++		if (handle_assoc_mld_addr(hapd, mgmt, len, reassoc,
++					  mld_addr) == 0) {
++			struct hostapd_data *assoc_hapd = hapd;
++			struct sta_info *req_sta;
++			struct sta_info *assoc_sta = NULL;
++
++			req_sta = ap_get_sta(hapd, mld_addr);
++			if (req_sta && ap_sta_is_mld(hapd, req_sta)) {
++				assoc_sta = hostapd_ml_get_assoc_sta(
++					hapd, req_sta, &assoc_hapd);
++			} else if (!req_sta) {
++				struct sta_info *tmp_sta;
++
++				tmp_sta = ap_get_sta_mld_links(&assoc_hapd,
++							       mld_addr, NULL);
++				if (tmp_sta &&
++				    ap_sta_is_mld(assoc_hapd, tmp_sta))
++					assoc_sta = hostapd_ml_get_assoc_sta(
++						assoc_hapd, tmp_sta,
++						&assoc_hapd);
++			}
++
++			if (req_sta || assoc_sta) {
+ 				wpa_printf(MSG_DEBUG,
+-					   "MLD: Switching to assoc hapd/station");
+-				hapd = assoc_hapd;
+-				mld_addrs_not_translated = true;
++					   "MLD: assoc on link %u: mld=" MACSTR
++					   ", link=" MACSTR,
++					   hapd->mld_link_id,
++					   MAC2STR(mld_addr),
++					   MAC2STR(mgmt->sa));
++				no_sta = true;
+ 			}
+ 
+-			/* Allow link address to be changed if an SA query
+-			 * procedure has expired. */
+-			if (sta->sa_query_timed_out) {
+-				u8 _link = hapd->mld_link_id;
++			if (assoc_sta) {
++				if (hapd->conf->wpa &&
++				    check_sa_query(assoc_hapd, assoc_sta,
++						   reassoc, pos, left,
++						   fc & WLAN_FC_PROTECTED)) {
++					send_assoc_resp(
++						hapd, NULL, mgmt->sa, true,
++						WLAN_STATUS_ASSOC_REJECTED_TEMPORARILY,
++						reassoc, pos, left, rssi,
++						omit_rsnxe, assoc_hapd,
++						assoc_sta);
++					return;
++				}
++				sa_query_checked = true;
++			}
+ 
+-				os_memcpy(sta->mld_info.links[_link].peer_addr,
+-					  mgmt->sa, ETH_ALEN);
++			if (req_sta) {
++				sta = req_sta;
++				if (assoc_sta && assoc_sta != sta) {
++#ifdef CONFIG_SAE
++					prev_assoc_hapd = assoc_hapd;
++					prev_assoc_sta = assoc_sta;
++#endif /* CONFIG_SAE */
++					if (assoc_sta->sa_query_timed_out)
++						sta->sa_query_timed_out = 1;
++				}
++				update_peer_addr = true;
++				os_memcpy(new_peer_addr, mgmt->sa, ETH_ALEN);
++			} else if (assoc_sta &&
++				   FULL_AP_CLIENT_STATE_SUPP(
++					   hapd->iface->drv_flags) &&
++				   ((assoc_sta->flags & WLAN_STA_ASSOC) ||
++				    ((assoc_sta->flags & WLAN_STA_MFP) &&
++				     assoc_sta->sa_query_timed_out)) &&
++				   (assoc_sta->auth_alg == WLAN_AUTH_OPEN ||
++				    assoc_sta->auth_alg == WLAN_AUTH_SAE)) {
++				sta = ap_sta_add(hapd, mld_addr);
++				if (!sta) {
++					resp = WLAN_STATUS_AP_UNABLE_TO_HANDLE_NEW_STA;
++					goto fail;
++				}
++				new_link_sta = true;
++#ifdef CONFIG_SAE
++				prev_assoc_hapd = assoc_hapd;
++				prev_assoc_sta = assoc_sta;
++#endif /* CONFIG_SAE */
++				ap_sta_set_mld(sta, true);
++				sta->mld_assoc_link_id =
++					assoc_sta->mld_assoc_link_id;
++				ap_sta_mld_info_copy(&sta->mld_info,
++						     &assoc_sta->mld_info);
++				sta->flags |= assoc_sta->flags &
++					(WLAN_STA_AUTH | WLAN_STA_ASSOC |
++					 WLAN_STA_MFP);
++				sta->auth_alg = assoc_sta->auth_alg;
++				sta->wpa_sm = assoc_sta->wpa_sm;
++				sta->sa_query_timed_out =
++					assoc_sta->sa_query_timed_out;
++				update_peer_addr = true;
++				os_memcpy(new_peer_addr, mgmt->sa, ETH_ALEN);
+ 			}
++		}
++	} else if (sta && hostapd_sta_is_link_sta(hapd, sta)) {
++		struct hostapd_data *assoc_hapd = hapd;
++		struct sta_info *assoc_sta;
+ 
++		assoc_sta = hostapd_ml_get_assoc_sta(hapd, sta, &assoc_hapd);
++		if (assoc_sta && assoc_sta != sta) {
++			sa_query_hapd = assoc_hapd;
++			sa_query_sta = assoc_sta;
++#ifdef CONFIG_SAE
++			prev_assoc_hapd = assoc_hapd;
++			prev_assoc_sta = assoc_sta;
++#endif /* CONFIG_SAE */
++			if (assoc_sta->sa_query_timed_out)
++				sta->sa_query_timed_out = 1;
+ 		}
+ 	}
+ #endif /* CONFIG_IEEE80211BE */
+@@ -9906,9 +10040,16 @@
+ 	}
+ #endif /* CONFIG_MBO */
+ 
+-	if (hapd->conf->wpa &&
+-	    check_sa_query(hapd, sta, reassoc, pos, left,
+-			   fc & WLAN_FC_PROTECTED)) {
++	if (!sa_query_checked && hapd->conf->wpa &&
++	    check_sa_query(sa_query_hapd, sa_query_sta ? sa_query_sta : sta,
++			   reassoc, pos, left, fc & WLAN_FC_PROTECTED)) {
++		if (sa_query_sta && sa_query_sta != sta) {
++			send_assoc_resp(hapd, NULL, dst, no_sta,
++					WLAN_STATUS_ASSOC_REJECTED_TEMPORARILY,
++					reassoc, pos, left, rssi, omit_rsnxe,
++					sa_query_hapd, sa_query_sta);
++			return;
++		}
+ 		resp = WLAN_STATUS_ASSOC_REJECTED_TEMPORARILY;
+ 		goto fail;
+ 	}
+@@ -9977,6 +10118,36 @@
+ 		resp = WLAN_STATUS_ASSOC_REJECTED_TEMPORARILY;
+ 		goto fail;
+ 	}
++
++	if (ap_sta_is_mld(hapd, sta) && !sta->non_mld_peer) {
++		if (!update_peer_addr && no_sta && sta->auth_peer_addr_valid &&
++		    ether_addr_equal(sta->auth_peer_addr, mgmt->sa)) {
++			os_memcpy(new_peer_addr, sta->auth_peer_addr,
++				  ETH_ALEN);
++			update_peer_addr = true;
++		}
++		sta->auth_peer_addr_valid = false;
++		if (update_peer_addr) {
++			u8 _link = hapd->mld_link_id;
++
++			sta->mld_info.links[_link].valid = 1;
++			os_memcpy(sta->mld_info.links[_link].local_addr,
++				  hapd->own_addr, ETH_ALEN);
++			os_memcpy(sta->mld_info.links[_link].peer_addr,
++				  new_peer_addr, ETH_ALEN);
++		}
++	}
++
++#ifdef CONFIG_SAE
++	if (reset_prev_assoc && prev_assoc_sta && prev_assoc_sta != sta &&
++	    sta->auth_alg == WLAN_AUTH_SAE && !sta->sae &&
++	    prev_assoc_sta->auth_alg == WLAN_AUTH_SAE &&
++	    prev_assoc_sta->sae &&
++	    prev_assoc_sta->sae->state == SAE_ACCEPTED) {
++		sta->sae = prev_assoc_sta->sae;
++		borrowed_sae = true;
++	}
++#endif /* CONFIG_SAE */
+ #endif /* CONFIG_IEEE80211BE */
+ 
+ 	/*
+@@ -10044,6 +10215,15 @@
+ 		ft_ds_prev_kept = false;
+ #endif /* CONFIG_IEEE80211R_AP */
+ 		sta->non_mld_peer = false;
++		prev_assoc_reset_done = true;
++#ifdef CONFIG_SAE
++		if (borrowed_sae) {
++			sae_clear_retransmit_timer(prev_assoc_hapd,
++						   prev_assoc_sta);
++			prev_assoc_sta->sae = NULL;
++			borrowed_sae = false;
++		}
++#endif /* CONFIG_SAE */
+ 		if (ap_sta_reset_prev_assoc(hapd, sta, prev_wpa_sm) < 0) {
+ 			resp = WLAN_STATUS_AP_UNABLE_TO_HANDLE_NEW_STA;
+ 			goto fail;
+@@ -10182,6 +10362,12 @@
+ 	}
+  fail:
+ #ifdef CONFIG_IEEE80211BE
++#ifdef CONFIG_SAE
++	if (borrowed_sae && sta) {
++		sta->sae = NULL;
++		borrowed_sae = false;
++	}
++#endif /* CONFIG_SAE */
+ 	if (reset_prev_assoc) {
+ 		ap_sta_restore_wpa_sm(hapd, sta, prev_wpa_sm);
+ 		sta->mld_assoc_link_id = prev_assoc_link_id;
+@@ -10275,11 +10461,10 @@
+ 				       HOSTAPD_UBUS_RSN_ERROR_ASSOC,
+ 				       (const u8 *) &mgmt->u, len - IEEE80211_HDRLEN);
+ 	if (resp >= 0)
+-		reply_res = send_assoc_resp(hapd,
+-					    mld_addrs_not_translated ?
+-					    NULL : sta,
+-					    dst, no_sta, resp, reassoc,
+-					    pos, left, rssi, omit_rsnxe);
++		reply_res = send_assoc_resp(hapd, sta, dst, no_sta, resp,
++					    reassoc, pos, left, rssi,
++					    omit_rsnxe, sa_query_hapd,
++					    sa_query_sta);
+ 	if (sta)
+ 		assoc_resp_pending_set(sta, resp, reply_res);
+ 
+@@ -10288,6 +10473,15 @@
+ 	if (reset_prev_assoc) {
+ 		ap_sta_free_sta_profile(&sta->mld_info);
+ 		ap_sta_mld_info_copy(&sta->mld_info, &prev_mld_info);
++	}
++
++	if (new_link_sta && !prev_assoc_reset_done) {
++		sta->wpa_sm = NULL;
++		sta->flags &= ~(WLAN_STA_AUTH | WLAN_STA_ASSOC |
++				WLAN_STA_AUTHORIZED);
++		sta->other_link_assoc = true;
++		ap_free_sta(hapd, sta);
++		sta = NULL;
+ 	}
+ 
+ 	/* Its state machine would remove the pairwise key of the address at a
+--- a/src/ap/ieee802_11_eht.c
++++ b/src/ap/ieee802_11_eht.c
+@@ -1823,6 +1823,13 @@
+ 	ap_sta_move_session_timeouts(hapd, sta, *assoc_hapd, assoc_sta);
+ 	accounting_sta_move(hapd, sta, *assoc_hapd, assoc_sta);
+ 	ieee802_1x_move_station(*assoc_hapd, sta, assoc_sta);
++#ifdef CONFIG_SAE
++	if (!assoc_sta->sae && sta->sae) {
++		sae_clear_retransmit_timer(hapd, sta);
++		assoc_sta->sae = sta->sae;
++		sta->sae = NULL;
++	}
++#endif /* CONFIG_SAE */
+ #ifdef CONFIG_ROBUST_AV
+ 	free_dscp_policies(assoc_sta);
+ 	assoc_sta->policies = sta->policies;
+--- a/src/ap/sta_info.c
++++ b/src/ap/sta_info.c
+@@ -389,11 +389,29 @@
+ int ap_sta_reset_prev_assoc(struct hostapd_data *hapd, struct sta_info *sta,
+ 			    struct wpa_state_machine *prev_sm)
+ {
++	struct hostapd_data *tmp_hapd;
+ 	struct wpa_state_machine *sm = sta->wpa_sm;
+ 	int res;
+ 
+ 	sta->wpa_sm = prev_sm;
+ 	ap_sta_free_wpa_sm(hapd, sta);
++	for_each_mld_link(tmp_hapd, hapd) {
++		struct sta_info *tmp_sta;
++
++		if (hapd == tmp_hapd)
++			continue;
++
++		for (tmp_sta = tmp_hapd->sta_list; tmp_sta;
++		     tmp_sta = tmp_sta->next) {
++			if (tmp_sta == sta ||
++			    !ether_addr_equal(tmp_sta->addr, sta->addr))
++				continue;
++
++			if (ap_sta_is_mld(tmp_hapd, tmp_sta))
++				tmp_sta->mld_assoc_link_id =
++					sta->mld_assoc_link_id;
++		}
++	}
+ 	/* ap_free_sta() of the earlier association link station clears the
+ 	 * state machine of all its partner link stations, this one included.
+ 	 * ap_sta_re_add() of a non-MLO association does not free them. */
+@@ -403,6 +421,7 @@
+ 	if (res < 0)
+ 		return -1;
+ 	sta->flags |= WLAN_STA_AUTH;
++	ap_sta_arm_inactivity_timer(hapd, sta);
+ 	return 0;
+ }
+ 
+--- a/src/ap/sta_info.h
++++ b/src/ap/sta_info.h
+@@ -376,6 +376,8 @@
+ #ifdef CONFIG_IEEE80211BE
+ 	struct mld_info mld_info;
+ 	u8 mld_assoc_link_id;
++	u8 auth_peer_addr[ETH_ALEN];
++	bool auth_peer_addr_valid;
+ 	struct link_reconf_req_list *reconf_req;
+ 	bool link_removal_tx;
+ 	/* A non-MLO STA uses the MLD MAC address of this associated non-AP MLD,
+--- a/src/ap/wpa_auth_glue.c
++++ b/src/ap/wpa_auth_glue.c
+@@ -498,7 +498,8 @@
+ 	struct sta_info *sta = ap_get_sta(hapd, addr);
+ 	const u8 *psk;
+ 
+-	sta->psk_idx = 0;
++	if (sta)
++		sta->psk_idx = 0;
+ 	if (vlan_id)
+ 		*vlan_id = 0;
+ 	if (psk_len)
+@@ -506,11 +507,46 @@
+ 
+ #ifdef CONFIG_SAE
+ 	if (sta && sta->auth_alg == WLAN_AUTH_SAE) {
+-		if (!sta->sae || prev_psk)
++		struct sae_data *sae = sta->sae;
++
++#ifdef CONFIG_IEEE80211BE
++		if (!sae && ap_sta_is_mld(hapd, sta)) {
++			struct hostapd_data *assoc_hapd;
++			struct sta_info *assoc_sta;
++
++			assoc_sta = hostapd_ml_get_assoc_sta(hapd, sta,
++							     &assoc_hapd);
++			if (assoc_sta &&
++			    assoc_sta->auth_alg == WLAN_AUTH_SAE &&
++			    assoc_sta->sae &&
++			    assoc_sta->sae->state == SAE_ACCEPTED) {
++				sae = assoc_sta->sae;
++			} else {
++				struct hostapd_data *link;
++
++				for_each_mld_link(link, hapd) {
++					struct sta_info *s;
++
++					if (link == hapd)
++						continue;
++
++					s = ap_get_sta(link, addr);
++					if (s && ap_sta_is_mld(link, s) &&
++					    s->auth_alg == WLAN_AUTH_SAE &&
++					    s->sae &&
++					    s->sae->state == SAE_ACCEPTED) {
++						sae = s->sae;
++						break;
++					}
++				}
++			}
++		}
++#endif /* CONFIG_IEEE80211BE */
++		if (!sae || prev_psk)
+ 			return NULL;
+ 		if (psk_len)
+-			*psk_len = sta->sae->pmk_len;
+-		return sta->sae->pmk;
++			*psk_len = sae->pmk_len;
++		return sae->pmk;
+ 	}
+ 	if (sta && wpa_auth_uses_sae(sta->wpa_sm)) {
+ 		wpa_printf(MSG_DEBUG,

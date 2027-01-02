@@ -385,12 +385,13 @@ class ApexS3MthpKtlsTests(unittest.TestCase):
             self.assertNotIn(bad, mk, f"Forbidden ARMv8 CE flag in zte-core/Makefile: {bad}")
 
         if shutil.which("make"):
-            # Extract the RUST_* flag block and evaluate for both aarch64 and x86_64
+            # Extract the RUST_* flag block and evaluate for zx279133, generic aarch64, and x86_64
             snippet = mk[mk.index("RUST_BASE_FLAGS :=") : mk.index("define Build/Compile")]
             for env_vars, expect_a53 in (
-                ("ARCH=aarch64\nCONFIG_aarch64=y\n", True),
-                ("ARCH=aarch64\n", True),
-                ("CONFIG_aarch64=y\n", True),
+                ("ARCH=aarch64\nCONFIG_aarch64=y\nCONFIG_TARGET_zte_zx279133=y\n", True),
+                ("ARCH=aarch64\nCONFIG_TARGET_zte_zx279133=y\n", True),
+                ("ARCH=aarch64\nCONFIG_aarch64=y\n", False),
+                ("ARCH=aarch64\n", False),
                 ("ARCH=x86_64\nCONFIG_TARGET_x86_64=y\n", False),
             ):
                 script = env_vars + snippet + "\nall:\n\t@echo $(RUST_TARGET_FLAGS)\n"

@@ -22,7 +22,7 @@
   grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 10px;
 }
-.iface-card > .card-head { padding: 11px 0; }
+.iface-card > .card-head { padding: 11px var(--sp-4); }
 .iface-actions { display: inline-flex; align-items: center; justify-content: flex-end; gap: 6px; flex-wrap: wrap; }
 .iface-card .wan-addr-line {
   display: grid;

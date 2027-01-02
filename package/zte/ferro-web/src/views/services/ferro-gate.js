@@ -159,11 +159,6 @@ export async function renderFerroGate(ctx, rel, vs) {
 
   function paint() {
     const topoBtn = renderButton('实时拓扑画布 ↗', 'btn-sm', goRoute(ctx, 'overview/topology?mode=web'));
-    const titleRow = h('div', { class: 'fg-gate-head' },
-      h('div', null,
-        h('strong', { class: 't-sub' }, 'FerroGate 网关服务'),
-        h('div', { class: 't-caption t-muted' }, '反向代理、同端口协议分流、免 80 端口自动 SSL 证书与 STUN NAT1 穿透')),
-      topoBtn);
     const tabsRow = symTabs([
       { id: 'proxy', label: '反向代理与协议分流' },
       { id: 'acme', label: '自动 SSL 证书' },
@@ -176,7 +171,7 @@ export async function renderFerroGate(ctx, rel, vs) {
       }
     });
 
-    patchChildren(navHost, [st(titleRow, tabsRow)]);
+    patchChildren(navHost, [h('div', { class: 'svc-page-nav' }, h('div', { class: 'spread' }, tabsRow, topoBtn))]);
     activePane?._cleanup?.();
     clearEl(bodyHost);
     if (vs.gateTab === 'acme') {

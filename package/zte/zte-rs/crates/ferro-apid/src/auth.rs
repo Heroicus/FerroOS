@@ -1033,32 +1033,6 @@ impl AuthEngine {
         revoked
     }
 
-    /// Validate CSRF token, exact-scheme same-origin, and replay-mode read-only guard.
-    #[allow(clippy::too_many_arguments)]
-    pub fn validate_write_guard(
-        &self,
-        session: &SessionRecord,
-        effective_host: Option<&str>,
-        expected_https: bool,
-        origin: Option<&str>,
-        referer: Option<&str>,
-        csrf_header: Option<&str>,
-        view_mode: Option<&str>,
-    ) -> Result<(), AuthError> {
-        self.validate_write_guard_with_proxy(
-            session,
-            effective_host,
-            None,
-            expected_https,
-            origin,
-            referer,
-            None,
-            false,
-            csrf_header,
-            view_mode,
-        )
-    }
-
     /// Validate CSRF token, reverse-proxy-aware same-origin, and replay-mode read-only guard.
     #[allow(clippy::too_many_arguments)]
     pub fn validate_write_guard_with_proxy(

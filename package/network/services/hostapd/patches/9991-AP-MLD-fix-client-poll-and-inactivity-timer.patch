@@ -1,0 +1,155 @@
+From: FerroOS <dev@ferroos.local>
+Subject: [PATCH] AP MLD: fix client poll routing and partner link inactivity timer
+
+1. In handle_driver_client_poll_ok (EVENT_DRIVER_CLIENT_POLL_OK), when
+   hapd->conf->mld_ap is set, look up the STA (falling back to
+   hostapd_find_by_sta() if absent or not associated on hapd) and
+   always resolve assoc_hapd via hostapd_ml_get_assoc_sta() so the poll
+   ACK clears WLAN_STA_PENDING_POLL on the true association link STA
+   instead of the partner link STA.
+2. Cancel ap_handle_timer when ieee80211_ml_process_link() creates a
+   partner link STA, guard ap_handle_timer() and ap_handle_session_timer()
+   so partner link STAs return early without independent inactivity
+   kicks, move/re-arm ap_handle_timer in ap_sta_move_session_timeouts(),
+   and use ap_free_sta_all_links() when inactivity or session timers
+   expire so all MLD links are torn down atomically.
+
+---
+--- a/src/ap/drv_callbacks.c
++++ b/src/ap/drv_callbacks.c
+@@ -2900,14 +2900,22 @@
+ 		break;
+ 	case EVENT_DRIVER_CLIENT_POLL_OK:
+ #ifdef CONFIG_IEEE80211BE
+-		if (hapd->conf->mld_ap &&
+-		    !ap_get_sta(hapd, data->client_poll.addr)) {
++		if (hapd->conf->mld_ap) {
+ 			struct hostapd_data *p_hapd;
++			struct hostapd_data *assoc_hapd;
++			struct sta_info *sta;
+ 
+-			p_hapd = hostapd_find_by_sta(hapd->iface,
+-						     data->client_poll.addr,
+-						     false, NULL);
+-			if (p_hapd)
++			sta = ap_get_sta(hapd, data->client_poll.addr);
++			if (sta && (sta->flags & WLAN_STA_ASSOC))
++				p_hapd = hapd;
++			else
++				p_hapd = hostapd_find_by_sta(
++					hapd->iface, data->client_poll.addr,
++					false, &sta);
++			if (p_hapd && sta &&
++			    hostapd_ml_get_assoc_sta(p_hapd, sta, &assoc_hapd))
++				hapd = assoc_hapd;
++			else if (p_hapd)
+ 				hapd = p_hapd;
+ 		}
+ #endif /* CONFIG_IEEE80211BE */
+--- a/src/ap/ieee802_11.c
++++ b/src/ap/ieee802_11.c
+@@ -8539,6 +8539,7 @@
+ 	sta->multi_ap_profile = origin_sta->multi_ap_profile;
+ 	sta->mld_assoc_link_id = origin_sta->mld_assoc_link_id;
+ 	ap_sta_set_mld(sta, true);
++	eloop_cancel_timeout(ap_handle_timer, hapd, sta);
+ 	sta->auth_alg = origin_sta->auth_alg;
+ #ifdef CONFIG_ENC_ASSOC
+ 	sta->epp_sta = origin_sta->epp_sta;
+--- a/src/ap/sta_info.c
++++ b/src/ap/sta_info.c
+@@ -367,6 +367,25 @@
+ }
+ 
+ 
++static void ap_sta_arm_inactivity_timer(struct hostapd_data *hapd,
++					struct sta_info *sta)
++{
++	int max_inactivity = hapd->conf->ap_max_inactivity;
++
++	if ((hapd->iface->drv_flags & WPA_DRIVER_FLAGS_INACTIVITY_TIMER) ||
++	    eloop_is_timeout_registered(ap_handle_timer, hapd, sta))
++		return;
++
++	if (sta->max_idle_period)
++		max_inactivity = (sta->max_idle_period * 1024 + 999) / 1000;
++
++	wpa_printf(MSG_DEBUG, "%s: register ap_handle_timer timeout "
++		   "for " MACSTR " (%d seconds - ap_max_inactivity)",
++		   __func__, MAC2STR(sta->addr), max_inactivity);
++	eloop_register_timeout(max_inactivity, 0, ap_handle_timer, hapd, sta);
++}
++
++
+ int ap_sta_reset_prev_assoc(struct hostapd_data *hapd, struct sta_info *sta,
+ 			    struct wpa_state_machine *prev_sm)
+ {
+@@ -931,6 +950,15 @@
+ 		return;
+ 	}
+ 
++#ifdef CONFIG_IEEE80211BE
++	if (hostapd_sta_is_link_sta(hapd, sta)) {
++		wpa_printf(MSG_DEBUG,
++			   "%s: %s: ignore timer on partner link STA " MACSTR,
++			   hapd->conf->iface, __func__, MAC2STR(sta->addr));
++		return;
++	}
++#endif /* CONFIG_IEEE80211BE */
++
+ 	wpa_printf(MSG_DEBUG, "%s: %s: " MACSTR " flags=0x%llx timeout_next=%d",
+ 		   hapd->conf->iface, __func__, MAC2STR(sta->addr), sta->flags,
+ 		   sta->timeout_next);
+@@ -939,7 +967,7 @@
+ 			       HOSTAPD_LEVEL_INFO, "deauthenticated due to "
+ 			       "local deauth request");
+ 		hostapd_ubus_notify_sta(hapd, "local-deauth", sta);
+-		ap_free_sta(hapd, sta);
++		ap_free_sta_all_links(hapd, sta);
+ 		return;
+ 	}
+ 
+@@ -1108,7 +1136,7 @@
+ 			hapd, sta,
+ 			WLAN_REASON_PREV_AUTH_NOT_VALID);
+ 		hostapd_ubus_notify_sta(hapd, "inactive-deauth", sta);
+-		ap_free_sta(hapd, sta);
++		ap_free_sta_all_links(hapd, sta);
+ 		break;
+ 	}
+ }
+@@ -1124,6 +1152,11 @@
+ 		return;
+ 	}
+ 
++#ifdef CONFIG_IEEE80211BE
++	if (hostapd_sta_is_link_sta(hapd, sta))
++		return;
++#endif /* CONFIG_IEEE80211BE */
++
+ 	wpa_printf(MSG_DEBUG, "%s: Session timer for STA " MACSTR,
+ 		   hapd->conf->iface, MAC2STR(sta->addr));
+ 	if (!(sta->flags & (WLAN_STA_AUTH | WLAN_STA_ASSOC |
+@@ -1139,7 +1172,7 @@
+ 		       "session timeout");
+ 	sta->acct_terminate_cause =
+ 		RADIUS_ACCT_TERMINATE_CAUSE_SESSION_TIMEOUT;
+-	ap_free_sta(hapd, sta);
++	ap_free_sta_all_links(hapd, sta);
+ }
+ 
+ 
+@@ -1224,6 +1257,13 @@
+ 			    new_sta);
+ 	ap_sta_move_timeout(ap_handle_session_warning_timer, hapd, sta,
+ 			    new_hapd, new_sta);
++	if (!(new_hapd->iface->drv_flags & WPA_DRIVER_FLAGS_INACTIVITY_TIMER) &&
++	    !eloop_is_timeout_registered(ap_handle_timer, new_hapd, new_sta)) {
++		ap_sta_move_timeout(ap_handle_timer, hapd, sta, new_hapd,
++				    new_sta);
++		new_sta->timeout_next = STA_NULLFUNC;
++		ap_sta_arm_inactivity_timer(new_hapd, new_sta);
++	}
+ 	new_sta->session_timeout = sta->session_timeout;
+ 	new_sta->session_timeout_set = sta->session_timeout_set;
+ 	os_free(new_sta->hs20_session_info_url);

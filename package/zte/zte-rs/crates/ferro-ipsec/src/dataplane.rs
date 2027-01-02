@@ -74,6 +74,23 @@ impl WanDevs {
     }
 }
 
+pub const NPU_PROXY_ENABLED_FLAG: &str = "/etc/npu-proxy/enabled";
+pub const NPU_PROXY_DNS_PRE_FILE: &str = "/etc/npu-proxy/dns.pre.json";
+
+/// Symmetric NPU-proxy / DNS ownership conflict check: reject IPsec-GW startup with
+/// `"CONFLICT: ..."` when `ferro-npu-proxy` is active or owns `/etc/config/dhcp`.
+pub fn check_npu_proxy_conflict(root: &Path) -> Result<(), String> {
+    if resolve_root(root, NPU_PROXY_ENABLED_FLAG).exists()
+        || resolve_root(root, NPU_PROXY_DNS_PRE_FILE).exists()
+    {
+        return Err(
+            "CONFLICT: ferro-npu-proxy is active and owns DNS; stop ferro-npu-proxy before enabling IPsec gateway"
+                .to_string(),
+        );
+    }
+    Ok(())
+}
+
 /// Symmetric TPROXY conflict check: reject IPsec-GW startup with `"CONFLICT: ..."` when
 /// `ferro_tproxy` is active (via `/var/run/ferro-tproxy-owner` or live `table inet ferro_tproxy`).
 pub fn check_tproxy_conflict(root: &Path, runner: &dyn CmdRunner) -> Result<(), String> {
@@ -245,7 +262,8 @@ pub fn discover_all_live_global_v6(runner: &dyn CmdRunner) -> Vec<Ipv6Addr> {
         .unwrap_or_default()
 }
 
-/// Parse existing `xfrm0` parent link and `if_id` from `ip -d link show dev xfrm0`.
+/// Parse existing `xfrm0` parent link (ignoring `"NONE"`, which Linux 7.3 + iproute2 prints
+/// for canonical unbound `IFLA_LINK == 0`) and `if_id` from `ip -d link show dev xfrm0`.
 pub fn parse_xfrm0_detail(text: &str) -> (Option<String>, Option<u32>) {
     let mut parent = None;
     let mut if_id = None;
@@ -290,12 +308,14 @@ pub fn setup_xfrm_dev(
 }
 
 /// Same as [`setup_xfrm_dev`], returning `Ok(true)` iff `xfrm0` was newly created or recreated.
+/// Creates `xfrm0` as an unbound routing-mode XFRM interface (`ip link add xfrm0 type xfrm if_id <id>`,
+/// omitting `dev <parent>` so `xi->p.link == 0`), and recreates `xfrm0` if an existing interface has
+/// `cur_parent.is_some()` (any bound/orphaned parent like `@lo`, `@pppoe-wan`, or `@if<N>`) or `if_id` drift.
 pub(crate) fn setup_xfrm_dev_tracked(
     cfg: &IpsecGwConfig,
-    wan_devs: &WanDevs,
+    _wan_devs: &WanDevs,
     runner: &dyn CmdRunner,
 ) -> Result<bool, String> {
-    let want_parent = wan_devs.xfrm_parent();
     let if_id_str = cfg.if_id.to_string();
     let mtu_str = cfg.mtu.to_string();
 
@@ -306,11 +326,7 @@ pub(crate) fn setup_xfrm_dev_tracked(
     if exists {
         let (cur_parent, cur_if_id) = parse_xfrm0_detail(&inspect.stdout);
         let if_id_drift = cur_if_id.is_some_and(|id| id != cfg.if_id);
-        let parent_drift = want_parent != "lo"
-            && cur_parent
-                .as_deref()
-                .is_some_and(|p| p != want_parent && p != "NONE");
-        if if_id_drift || parent_drift {
+        if if_id_drift || cur_parent.is_some() {
             let _ = runner.run("ip", &["link", "del", "xfrm0"], CMD_TIMEOUT_MS);
             need_create = true;
         }
@@ -319,34 +335,15 @@ pub(crate) fn setup_xfrm_dev_tracked(
     if need_create {
         let add = runner.run(
             "ip",
-            &[
-                "link",
-                "add",
-                "xfrm0",
-                "type",
-                "xfrm",
-                "dev",
-                want_parent,
-                "if_id",
-                &if_id_str,
-            ],
+            &["link", "add", "xfrm0", "type", "xfrm", "if_id", &if_id_str],
             CMD_TIMEOUT_MS,
         )?;
         if add.code != 0 {
-            let fb = runner.run(
-                "ip",
-                &[
-                    "link", "add", "xfrm0", "type", "xfrm", "dev", "lo", "if_id", &if_id_str,
-                ],
-                CMD_TIMEOUT_MS,
-            )?;
-            if fb.code != 0 {
-                return Err(format!(
-                    "failed to create xfrm0 device (if_id={}): {}",
-                    cfg.if_id,
-                    fb.stderr.trim()
-                ));
-            }
+            return Err(format!(
+                "failed to create xfrm0 device (if_id={}): {}",
+                cfg.if_id,
+                add.stderr.trim()
+            ));
         }
     }
 
@@ -794,11 +791,12 @@ fn render_raw_notrack_lines(
     remotes_v4: &[Ipv4Addr],
     remotes_v6: &[Ipv6Addr],
     addr_field: &str,
+    natt_match: &str,
 ) -> Vec<String> {
     let mut lines = Vec::new();
     for r4 in remotes_v4 {
         lines.push(format!(
-            "        ip {addr_field} {r4} udp sport 4500 udp dport 4500 counter notrack accept comment \"ipsec-gw-natt-notrack\""
+            "        ip {addr_field} {r4} {natt_match} counter notrack accept comment \"ipsec-gw-natt-notrack\""
         ));
         lines.push(format!(
             "        ip {addr_field} {r4} ip protocol esp counter notrack accept comment \"ipsec-gw-esp-notrack\""
@@ -806,7 +804,7 @@ fn render_raw_notrack_lines(
     }
     for r6 in remotes_v6 {
         lines.push(format!(
-            "        ip6 {addr_field} {r6} udp sport 4500 udp dport 4500 counter notrack accept comment \"ipsec-gw-natt-notrack\""
+            "        ip6 {addr_field} {r6} {natt_match} counter notrack accept comment \"ipsec-gw-natt-notrack\""
         ));
         lines.push(format!(
             "        ip6 {addr_field} {r6} ip6 nexthdr esp counter notrack accept comment \"ipsec-gw-esp-notrack\""
@@ -866,8 +864,8 @@ pub fn render_managed_nft_ruleset(
     out.push_str("    }\n\n");
 
     let remote_lines = render_remote_bypass_lines(remotes_v4, remotes_v6);
-    let raw_pre_lines = render_raw_notrack_lines(remotes_v4, remotes_v6, "saddr");
-    let raw_out_lines = render_raw_notrack_lines(remotes_v4, remotes_v6, "daddr");
+    let raw_pre_lines = render_raw_notrack_lines(remotes_v4, remotes_v6, "saddr", "udp dport 4500");
+    let raw_out_lines = render_raw_notrack_lines(remotes_v4, remotes_v6, "daddr", "udp sport 4500");
 
     // Scoped outer ESP (proto 50) & UDP-4500 NAT-T conntrack bypass (`raw` priority -300).
     // Only emitted when concrete remote peer IP(s) are known so LAN IPsec VPN clients stay tracked.
@@ -897,14 +895,14 @@ pub fn render_managed_nft_ruleset(
     out.push_str("        type filter hook input priority filter; policy accept;\n");
     if remotes_v4.is_empty() && remotes_v6.is_empty() {
         out.push_str("        meta l4proto esp counter accept comment \"ipsec-gw-esp\"\n");
-        out.push_str("        udp sport 4500 udp dport 4500 counter accept comment \"ipsec-gw-natt\"\n");
+        out.push_str("        udp dport 4500 counter accept comment \"ipsec-gw-natt\"\n");
     } else {
         for r4 in remotes_v4 {
             out.push_str(&format!(
                 "        ip saddr {r4} ip protocol esp counter accept comment \"ipsec-gw-esp\"\n"
             ));
             out.push_str(&format!(
-                "        ip saddr {r4} udp sport 4500 udp dport 4500 counter accept comment \"ipsec-gw-natt\"\n"
+                "        ip saddr {r4} udp dport 4500 counter accept comment \"ipsec-gw-natt\"\n"
             ));
         }
         for r6 in remotes_v6 {
@@ -912,7 +910,7 @@ pub fn render_managed_nft_ruleset(
                 "        ip6 saddr {r6} ip6 nexthdr esp counter accept comment \"ipsec-gw-esp\"\n"
             ));
             out.push_str(&format!(
-                "        ip6 saddr {r6} udp sport 4500 udp dport 4500 counter accept comment \"ipsec-gw-natt\"\n"
+                "        ip6 saddr {r6} udp dport 4500 counter accept comment \"ipsec-gw-natt\"\n"
             ));
         }
     }
@@ -1021,8 +1019,8 @@ pub fn render_custom_nft_ruleset(
 ) -> String {
     let is_global = cfg.route_mode == "global";
     let remote_lines = render_remote_bypass_lines(remotes_v4, remotes_v6);
-    let raw_pre_lines = render_raw_notrack_lines(remotes_v4, remotes_v6, "saddr");
-    let raw_out_lines = render_raw_notrack_lines(remotes_v4, remotes_v6, "daddr");
+    let raw_pre_lines = render_raw_notrack_lines(remotes_v4, remotes_v6, "saddr", "udp dport 4500");
+    let raw_out_lines = render_raw_notrack_lines(remotes_v4, remotes_v6, "daddr", "udp sport 4500");
     let cn_dns_line = if is_global {
         render_cn_dns_bypass_line(cfg)
     } else {
@@ -1212,7 +1210,7 @@ pub fn apply_fw_zone(root: &Path, runner: &dyn CmdRunner) -> Result<bool, String
     changed |= pkg.set("ipsec_gw_natt", "name", "Allow-IPsec-NAT-T-Input");
     changed |= pkg.set("ipsec_gw_natt", "src", "wan");
     changed |= pkg.set("ipsec_gw_natt", "proto", "udp");
-    changed |= pkg.set("ipsec_gw_natt", "src_port", "4500");
+    changed |= pkg.delete_option("ipsec_gw_natt", "src_port");
     changed |= pkg.set("ipsec_gw_natt", "dest_port", "4500");
     changed |= pkg.set("ipsec_gw_natt", "target", "ACCEPT");
     if changed {

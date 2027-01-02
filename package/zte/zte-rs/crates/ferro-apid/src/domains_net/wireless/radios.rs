@@ -1398,7 +1398,7 @@ pub(super) fn validate_mlo_unified_constraints(
     Ok(())
 }
 
-#[allow(dead_code)]
+#[cfg(test)]
 pub(super) fn apply_wireless_radios_tx(
     body: &str,
     sysroot: Option<&Path>,
@@ -1652,20 +1652,31 @@ pub(super) fn apply_wireless_radios_tx_with_mru(
 
     if has_unified_cred {
         for (uref, _, _) in &target_ifaces {
-            // ALWAYS delete gcmp256 & sae_ext_key (never force '1' on MLD or sae-compat!).
-            pkg.delete_option(uref, "gcmp256");
-            pkg.delete_option(uref, "sae_ext_key");
+            // Only remove legacy cipher flags when actually present, avoiding redundant writes.
+            if pkg.get(uref, "gcmp256").is_some() {
+                pkg.delete_option(uref, "gcmp256");
+            }
+            if pkg.get(uref, "sae_ext_key").is_some() {
+                pkg.delete_option(uref, "sae_ext_key");
+            }
             if let Some(ref enc) = unified_enc {
                 if matches!(enc.as_str(), "sae" | "sae-mixed" | "sae-compat" | "owe") {
-                    pkg.set(uref, "encryption", enc);
+                    let enc_changed = pkg.get(uref, "encryption") != Some(enc.as_str());
+                    if enc_changed {
+                        pkg.set(uref, "encryption", enc);
+                    }
                     let pmf = match enc.as_str() {
                         "sae" | "owe" => "2",
                         "sae-mixed" => "1",
                         "sae-compat" => "0",
                         _ => "1",
                     };
-                    pkg.set(uref, "ieee80211w", pmf);
-                    if enc == "owe" {
+                    if enc_changed || pkg.get(uref, "ieee80211w").is_some_and(|cur| cur != pmf) {
+                        if pkg.get(uref, "ieee80211w") != Some(pmf) {
+                            pkg.set(uref, "ieee80211w", pmf);
+                        }
+                    }
+                    if enc == "owe" && pkg.get(uref, "key").is_some() {
                         pkg.delete_option(uref, "key");
                     }
                 }
@@ -1674,24 +1685,33 @@ pub(super) fn apply_wireless_radios_tx_with_mru(
                 .as_deref()
                 .or_else(|| pkg.get(uref, "encryption"))
                 == Some("owe");
-            if is_eff_owe {
+            if is_eff_owe && pkg.get(uref, "key").is_some() {
                 pkg.delete_option(uref, "key");
             }
             if let Some(ref s) = unified_ssid {
-                pkg.set(uref, "ssid", s.trim());
+                let next_ssid = s.trim();
+                if pkg.get(uref, "ssid") != Some(next_ssid) {
+                    pkg.set(uref, "ssid", next_ssid);
+                }
             }
             if !is_eff_owe {
                 if let Some(ref k) = unified_key {
-                    if !k.is_empty() {
+                    if !k.is_empty() && pkg.get(uref, "key") != Some(k.as_str()) {
                         pkg.set(uref, "key", k);
                     }
                 }
             }
             if let Some(hid) = unified_hidden {
-                pkg.set(uref, "hidden", if hid { "1" } else { "0" });
+                let cur_hid = matches!(pkg.get(uref, "hidden"), Some("1" | "true"));
+                if cur_hid != hid {
+                    pkg.set(uref, "hidden", if hid { "1" } else { "0" });
+                }
             }
             if let Some(dis) = unified_disabled {
-                pkg.set(uref, "disabled", if dis { "1" } else { "0" });
+                let cur_dis = matches!(pkg.get(uref, "disabled"), Some("1" | "true"));
+                if cur_dis != dis {
+                    pkg.set(uref, "disabled", if dis { "1" } else { "0" });
+                }
             }
             // Self-heal stale radio-level `disabled='1'` (e.g. from legacy rfkill/UCI edits)
             // whenever the managed MLD AP is saved enabled so Web UI can always restore Wi-Fi.

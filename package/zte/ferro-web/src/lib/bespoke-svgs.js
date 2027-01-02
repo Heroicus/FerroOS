@@ -26,6 +26,106 @@ function mkSvg(w, h, vb, cls, width, extraStyle, children) {
   return svgEl('svg', attrs, ...children);
 }
 
+// A finish belongs to one drawing, not to the document. This also lets the
+// overview and a diagnostic panel mount the same piece side by side.
+function finish(name, stops, radial = false, axis = {}) {
+  const id = `fo-${name}-${++gradSeq}`;
+  const coords = radial ? {} : { x1: '0%', y1: '0%', x2: '0%', y2: '100%' };
+  return {
+    paint: `url(#${id})`,
+    node: svgEl(radial ? 'radialGradient' : 'linearGradient', { id, ...coords, ...axis },
+      ...stops.map(([offset, color, opacity]) => svgEl('stop', {
+        offset, 'stop-color': color, 'stop-opacity': opacity,
+      }))),
+  };
+}
+
+const plate = () => finish('alloy', [
+  [0, 'var(--ov-metal-light,#f8fafc)'], [.45, 'var(--ov-metal-mid,#d5dfe9)'],
+  [1, 'var(--ov-metal-edge,#98a8ba)'],
+], false, { x2: '42%' });
+const contactShadow = () => finish('contact', [[0, '#121d29', .31], [.6, '#121d29', .13], [1, '#121d29', 0]], true);
+
+function gatewayDrawing() {
+  const deck = plate(), shadow = contactShadow();
+  const aerial = finish('aerial', [[0, '#536274'], [.27, '#dbe4ed'], [.54, '#95a5b7'], [1, '#475566']],
+    false, { x2: '100%', y2: '0%' });
+  const glass = finish('fascia', [[0, '#566574'], [.26, '#334251'], [.7, '#172431'], [1, '#30404f']]);
+  const antenna = ([x, tilt, height]) => svgEl('g', { transform: `translate(${x} 65) rotate(${tilt})` },
+    svgEl('rect', { x: -1.2, y: -10, width: 2.4, height: 12, rx: 1, fill: '#465464' }),
+    svgEl('path', { d: `M-2 -8 L-2.65 ${3-height} Q-2.7 ${-height} 0 ${-height} Q2.7 ${-height} 2.65 ${3-height} L2 -8 Q0 -6 -2 -8Z`,
+      fill: aerial.paint, stroke: '#526173', 'stroke-width': .8 }),
+    svgEl('path', { d: 'M-1.8 -12h3.6m-3.6 2h3.6', stroke: '#394957', 'stroke-width': .8 }));
+  const vents = [0, 1].map((bank) => Array.from({ length: 12 }, (_, i) =>
+    `M${35 + bank * 57 + i * 2.55} 66.5l-2.5 5.5`).join(' ')).join(' ');
+  const led = (x, color, cls) => svgEl('g', { class: cls, fill: color },
+    svgEl('rect', { x: x - 2, y: 83.6, width: 7.2, height: 4.8, rx: 2.4, opacity: .16 }),
+    svgEl('rect', { x, y: 85, width: 3.2, height: 1.8, rx: .9 }));
+  return [
+    svgEl('defs', {}, deck.node, glass.node, aerial.node, shadow.node),
+    svgEl('g', { stroke: 'none' },
+      svgEl('ellipse', { cx: 80, cy: 96.5, rx: 73, ry: 7.5, fill: shadow.paint }),
+      ...[[31,-13,46],[55,-6,52],[80,0,56],[105,6,52],[129,13,46]].map(antenna),
+      svgEl('path', { d: 'M27 89h17v5H27zm89 0h17v5h-17z', fill: '#374553' }),
+      svgEl('path', { d: 'M14 78.5Q14 76.5 17 75l12-12q1.6-1.8 5-1.8h92q3.5 0 5 1.8l12 12q3 1.5 3 3.5v8.8q0 4.8-5 4.8H19q-5 0-5-4.8Z',
+        fill: deck.paint, stroke: 'var(--ov-case-seam,#8190a2)', 'stroke-width': 1 }),
+      svgEl('path', { d: 'M16 77.5q2 1.6 6 1.6h116q4 0 6-1.6v8.8q0 3.1-3.8 3.1H19.8q-3.8 0-3.8-3.1Z', fill: glass.paint }),
+      svgEl('path', { d: 'M20 78h120M33 63h94', stroke: '#fff', 'stroke-width': 1, opacity: .75 }),
+      svgEl('path', { d: vents, stroke: '#6c7c8c', 'stroke-width': 1.18 }),
+      svgEl('path', { d: 'm74 68 3.5-3h9l-3 2.6h-5L76 70zm2.5 2.7 3-2.5h4.4l-2.8 2.5h-2l-2.6 2.1z', fill: '#66778a' }),
+      svgEl('path', { d: 'M24 85h13m3 0h3', stroke: '#93a4b3', 'stroke-width': 1 }),
+      led(110, '#e1edf4', 'ov-led-power'), led(119, 'var(--ov-pon-led,var(--fo-link,#58dbac))', 'ov-led-pon'),
+      led(128, 'var(--ov-radio-led,#68baff)', 'ov-led-radio')),
+  ];
+}
+
+function globeDrawing() {
+  const signal = 'var(--ov-signal,var(--fo-accent,#1674bd))';
+  const orbit = { transform: 'rotate(-25 36 33)', stroke: signal };
+  const sphere = finish('sphere', [[0, 'var(--ov-metal-light,#fff)'], [.58, 'var(--ov-metal-mid,#dbe5ee)'],
+    [1, 'var(--ov-metal-edge,#95a9bf)']], true, { cx: '.33', cy: '.25', r: '.83' });
+  return [
+    svgEl('defs', {}, sphere.node),
+    svgEl('circle', { class: 'ov-orbit-ring', cx: 36, cy: 33, r: 29, stroke: signal, 'stroke-width': .8, opacity: .27 }),
+    svgEl('path', { ...orbit, d: 'M3.5 33a32.5 10.5 0 0 1 65 0', opacity: .34 }),
+    svgEl('g', { transform: 'rotate(13 36 33)', stroke: 'var(--ov-engrave,#54697f)', 'stroke-width': 1 },
+      svgEl('circle', { cx: 36, cy: 33, r: 20.5, fill: sphere.paint, 'stroke-width': 1.25 }),
+      svgEl('ellipse', { cx: 36, cy: 33, rx: 10.2, ry: 20.5 }),
+      svgEl('path', { d: 'M36 12.5v41M15.5 33q20.5 6.4 41 0M18.5 22.5q17.5 6.1 35 0M18.5 43.5q17.5 5.7 35 0' })),
+    svgEl('g', orbit,
+      svgEl('path', { d: 'M3.5 33a32.5 10.5 0 0 0 65 0', 'stroke-width': 1.7 }),
+      svgEl('circle', { cx: 63.3, cy: 38.7, r: 2.8, fill: signal, stroke: 'var(--el-1-card,#fff)', 'stroke-width': 1.1 })),
+  ];
+}
+
+function opticalDrawing() {
+  const shell = plate(), shadow = contactShadow();
+  const signal = 'var(--ov-signal,var(--fo-link,#22b684))';
+  return [
+    svgEl('defs', {}, shell.node, shadow.node),
+    svgEl('ellipse', { cx: 37, cy: 51, rx: 29, ry: 4.8, fill: shadow.paint, stroke: 'none' }),
+    svgEl('g', { stroke: 'var(--ov-case-seam,#728396)', 'stroke-width': 1.05 },
+      // Stamped cage, contacts, side seam and release window.
+      svgEl('path', { d: 'm55 14 5.5-2.6 8 4.3-5.2 2.8Z', fill: '#cda871' }),
+      svgEl('path', { d: 'm58.2 14.1 4 2.1m-1.7-3.2 4 2.1', stroke: '#88714d', 'stroke-width': .75 }),
+      svgEl('path', { d: 'm28 25.2 26.4-12.6q1.1-.5 2.2.1l10.1 5.6v12.1L39.4 43.6 28 37Z', fill: shell.paint }),
+      svgEl('path', { d: 'm28.5 25.4 11.1 6.1 26.8-12.9M39.6 31.5v11.7' }),
+      svgEl('path', { d: 'm33 25.1 18.5-8.9 6.3 3.4-18.5 9Z', fill: 'var(--ov-metal-light,#f8fafc)', 'stroke-width': .65 }),
+      svgEl('path', { d: 'm43.3 34.4 7.2-3.4m5.6-2.6 5-2.4', stroke: 'var(--ov-engrave,#53667b)', 'stroke-width': 1.7 }),
+      svgEl('path', { d: 'm29.8 28.3 7.9 4.4v8l-7.9-4.6Z', fill: '#283b46' })),
+    // Keyed SC/APC plug: three different faces, thumb ribs and strain relief.
+    svgEl('g', { 'stroke-width': .9, stroke: '#267667' },
+      svgEl('path', { d: 'm15.2 31.7 16.3-7.8 10.2 5.7-16.4 8Z', fill: '#9edcca' }),
+      svgEl('path', { d: 'm25.3 37.6 16.4-8v9l-16.4 8Z', fill: '#3e9e86' }),
+      svgEl('path', { d: 'm15.2 31.7 10.1 5.9v9l-10.1-5.9Z', fill: '#69bb9f' }),
+      svgEl('path', { d: 'm19.2 31.6 6.2 3.6m-2.7-5.4 6.2 3.6m-2.6-5.4 6.2 3.6M29 37v4m3-5.4v4m3-5.5v4' })),
+    svgEl('path', { d: 'M19.6 38.8 10 43.6q-3 1.4-7 2.3', stroke: '#526c72', 'stroke-width': 4.4 }),
+    svgEl('path', { d: 'M19 38.3 10 42.6q-3 1.5-7 2.3', stroke: '#adc7c5', 'stroke-width': 1.2 }),
+    svgEl('ellipse', { cx: 60.9, cy: 25.2, rx: 3, ry: 2.7, fill: signal, opacity: .20, stroke: 'none' }),
+    svgEl('circle', { class: 'ov-laser', cx: 60.9, cy: 25.2, r: 1.65, fill: signal, stroke: 'var(--el-1-card,#fff)', 'stroke-width': .55 }),
+  ];
+}
+
 const SPECS = {
   'ferroos-mark': {
     w: 32, h: 32, vb: '0 0 32 32',
@@ -50,18 +150,7 @@ const SPECS = {
     },
   },
   'g100s-router': {
-    w: 40, h: 28, vb: '0 0 40 28',
-    build: () => [
-      svgEl('path', { d: 'M6 14.5v-2L4 4M13 14.25V12l-1-9M20 14.25v-12M27 14.25V12l1-9M34 14.5v-2L36 4' }),
-      svgEl('path', { fill: 'currentColor', 'fill-opacity': '.055', d: 'm2.5 19.75 2.75-4.5c.44-.72 1.1-1 2-1h25.5c.9 0 1.56.28 2 1l2.75 4.5' }),
-      svgEl('rect', { x: 2, y: 19, width: 36, height: 6, rx: 2 }),
-      svgEl('path', { d: 'M6 22h5', opacity: '.55' }),
-      svgEl('g', { fill: 'var(--fo-link,currentColor)', stroke: 'none' },
-        svgEl('circle', { cx: 33.5, cy: 22, r: 2, opacity: '.16' }),
-        svgEl('circle', { cx: 33.5, cy: 22, r: 1 }),
-      ),
-      svgEl('path', { d: 'M26.5 22h.01M30 22h.01', opacity: '.55' }),
-    ],
+    w: 40, h: 28, vb: '0 0 160 112', build: gatewayDrawing,
   },
   'npu-zx279133': {
     w: 24, h: 24, vb: '0 0 24 24',
@@ -131,20 +220,10 @@ const SPECS = {
     ],
   },
   'topo-wan-globe': {
-    w: 24, h: 24, vb: '0 0 24 24',
-    build: () => [
-      svgEl('path', { d: 'M20.5 8A9.5 9.5 0 1 0 20.5 16M2.4 12H19' }),
-      svgEl('ellipse', { cx: 11.9, cy: 12, rx: 4, ry: 9.5 }),
-      svgEl('circle', { cx: 20.75, cy: 12, r: 1.75, fill: 'var(--fo-accent,currentColor)', stroke: 'var(--fo-accent,currentColor)' }),
-    ],
+    w: 24, h: 24, vb: '0 0 72 66', build: globeDrawing,
   },
   'topo-fiber-o5': {
-    w: 24, h: 24, vb: '0 0 24 24',
-    build: () => [
-      svgEl('path', { d: 'M2 8.5h3.5M2 13h3.5M11 8.5h3.5V13H11' }),
-      svgEl('rect', { x: 5.5, y: 5.75, width: 5.5, height: 10, rx: 1.25 }),
-      svgEl('path', { d: 'm17.5 7 2.75-2.75m-2 6.5H22M13.25 18l2.5 2.5L22 14.25', stroke: 'var(--fo-link,currentColor)' }),
-    ],
+    w: 24, h: 24, vb: '0 0 72 66', build: opticalDrawing,
   },
   'wifi7-mlo': {
     w: 24, h: 24, vb: '0 0 24 24',

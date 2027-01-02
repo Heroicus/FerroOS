@@ -6,6 +6,7 @@ import {
   renderAlert as alrt, renderBadge as bdg, renderField as fld,
   renderModalActions as mActs, renderSelect as selEl, renderSwitchRow as swRow,
 } from '../../lib/ui-kit.js';
+import { hasHwRateSlots } from '../../lib/caps.js';
 import {
   RATE_PRESETS, CONN_PRESETS, DAYS,
   arr, rnd, nMac, lMac, okMac, okIp4, errTxt, slotFull, isRep,
@@ -61,7 +62,7 @@ export function openScheduleMatrixModal(ctx, rule, targetLabel = '') {
     h('div', { class: 'row-end' }, B('关闭', 'btn-primary', () => ctx.store.closeModal())));
 }
 
-export function rateEditor(u0, d0, rep, draft) {
+function rateEditor(u0, d0, rep, draft) {
   const mx = Math.max(+u0 || 0, +d0 || 0);
   let u = mx > 0 && mx < 1000 ? 'kbps' : 'mbps';
   const fV = (k, x) => { const v = +k || 0; if (v <= 0) return ''; return x === 'kbps' ? String(Math.round(v)) : String(Math.round(v) / 1000); };
@@ -152,8 +153,10 @@ export function openLimitModal(ctx, clients, ex, onDone, { grp, cliMap, draft, m
     onChange: () => { const c = sorted.find((x) => nMac(x.mac) === pick.value); if (c) { mIn.value = nMac(c.mac); selOn = c.online !== false; } },
   }) : null;
   const ed = rateEditor(ex ? ex.up_kbps : 20000, ex ? ex.down_kbps : 50000, rep, draft);
+  const caps = ctx?.board?.capabilities || ctx?.store?.getState?.()?.overview?.capabilities || {};
+  const hwRate = hasHwRateSlots(caps);
   const capNum = Number(maxSlots || 0);
-  const capNote = capNum > 0 ? `上限 ${capNum}` : '上限待确认';
+  const capNote = hwRate ? (capNum > 0 ? `上限 ${capNum}` : '不限槽') : '软件队列不限槽';
 
   const go = B(isBatch ? '批量应用限速' : isEd ? '保存限速' : '确认添加', 'btn-primary', async () => {
     clearEl(errH);
@@ -182,8 +185,8 @@ export function openLimitModal(ctx, clients, ex, onDone, { grp, cliMap, draft, m
   }, rep || (isBatch && !arr(grp.members).length));
 
   ctx.store.openModal(
-    isBatch ? `批量限速 · ${grp.name}` : isEd && isLim(ex) ? '编辑单机硬件限速' : '添加单机硬件限速',
-    el('div', 'stack', errH, isBatch ? alrt('info', `作用于 ${grp.members.length} 台终端`, `每台占 1 槽位（${capNote}）`) : null, pick ? fld('选择终端', pick) : null, mIn ? fld('终端 MAC', mIn) : null, ed.ui),
+    isBatch ? `批量限速 · ${grp.name}` : isEd && isLim(ex) ? (hwRate ? '编辑单机硬件限速' : '编辑单机带宽限速') : (hwRate ? '添加单机硬件限速' : '添加单机带宽限速'),
+    el('div', 'stack', errH, isBatch ? alrt('info', `作用于 ${grp.members.length} 台终端`, `每台占 1 规则（${capNote}）`) : null, pick ? fld('选择终端', pick) : null, mIn ? fld('终端 MAC', mIn) : null, ed.ui),
     mActs(ctx, go)
   );
 }

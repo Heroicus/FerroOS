@@ -6,6 +6,7 @@ use std::fs;
 use std::path::Path;
 use std::sync::{Mutex, OnceLock};
 
+use ferro_common::json::JsonValue;
 use zte_sys::libc_ffi::cstr_from_buf;
 use zte_sys::uapi_shm::zte_pon_shm;
 
@@ -105,9 +106,495 @@ pub(super) fn read_device_compat_and_model_in(sysroot: Option<&Path>) -> (String
         zte_ota::board::read_dmi_model_string(sysroot)
             .unwrap_or_else(|| "Generic x86_64".to_string())
     } else {
-        compat.clone()
+        read_generic_model_label_in(sysroot).unwrap_or_else(|| {
+            if compat.is_empty() {
+                compat = "linux,generic".to_string();
+                "Generic Linux".to_string()
+            } else {
+                compat.clone()
+            }
+        })
     };
     (compat, model)
+}
+
+fn read_generic_model_label_in(sysroot: Option<&Path>) -> Option<String> {
+    for rel in ["/tmp/sysinfo/model", "/proc/device-tree/model"] {
+        let p = crate::snapshot::resolve_in_sysroot(sysroot, rel);
+        if let Ok(bytes) = fs::read(&p) {
+            let s = String::from_utf8_lossy(&bytes)
+                .trim_matches(|c: char| c == '\0' || c.is_whitespace())
+                .to_string();
+            if !s.is_empty() && !s.eq_ignore_ascii_case("unknown") {
+                return Some(s);
+            }
+        }
+    }
+    let bj = crate::snapshot::resolve_in_sysroot(sysroot, "/etc/board.json");
+    if let Ok(raw) = fs::read_to_string(&bj) {
+        if let Ok(root) = JsonValue::parse(&raw) {
+            if let Some(name) = root
+                .get("model")
+                .and_then(|v| v.get_str("name"))
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                return Some(name.to_string());
+            }
+        }
+    }
+    if let Some(dmi) = zte_ota::board::read_dmi_model_string(sysroot) {
+        return Some(dmi);
+    }
+    if let Ok(cpuinfo) = fs::read_to_string(crate::snapshot::resolve_in_sysroot(sysroot, "/proc/cpuinfo")) {
+        for key in ["Model", "Hardware", "model name"] {
+            for line in cpuinfo.lines() {
+                if let Some((k, v)) = line.split_once(':') {
+                    if k.trim().eq_ignore_ascii_case(key) {
+                        let val = v.trim();
+                        if !val.is_empty() {
+                            return Some(val.to_string());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+pub(super) fn read_cpu_model_name_in(sysroot: Option<&Path>) -> Option<String> {
+    let raw = fs::read_to_string(crate::snapshot::resolve_in_sysroot(sysroot, "/proc/cpuinfo")).ok()?;
+    for key in ["model name", "Model", "Processor", "Hardware", "cpu model"] {
+        for line in raw.lines() {
+            if let Some((k, v)) = line.split_once(':') {
+                if k.trim().eq_ignore_ascii_case(key) {
+                    let s = v.trim();
+                    if !s.is_empty() {
+                        return Some(s.to_string());
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn read_u64_trimmed_in(sysroot: Option<&Path>, rel: &str) -> u64 {
+    fs::read_to_string(crate::snapshot::resolve_in_sysroot(sysroot, rel))
+        .ok()
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .unwrap_or(0)
+}
+
+fn read_proc_cpuinfo_mhz_in(sysroot: Option<&Path>) -> Vec<u64> {
+    let Ok(raw) = fs::read_to_string(crate::snapshot::resolve_in_sysroot(sysroot, "/proc/cpuinfo")) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for line in raw.lines() {
+        if let Some((k, v)) = line.split_once(':') {
+            if k.trim().eq_ignore_ascii_case("cpu MHz") {
+                if let Ok(mhz) = v.trim().parse::<f64>() {
+                    if mhz.is_finite() && mhz > 0.0 {
+                        out.push((mhz * 1000.0).round() as u64);
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+pub(super) struct CpuFreqTelemetry {
+    pub cur_khz: u64,
+    pub min_khz: u64,
+    pub max_khz: u64,
+    pub per_core_khz: Vec<u64>,
+    pub governor: String,
+    pub model_name: String,
+}
+
+pub(super) fn read_cpu_freq_telemetry_in(
+    sysroot: Option<&Path>,
+    core_count: usize,
+    shm_cur_khz: u64,
+    shm_max_khz: u64,
+    shm_gov: &str,
+) -> CpuFreqTelemetry {
+    let proc_khz = read_proc_cpuinfo_mhz_in(sysroot);
+    let read_core_cur = |idx: usize| -> u64 {
+        for leaf in ["scaling_cur_freq", "cpuinfo_cur_freq"] {
+            let v = read_u64_trimmed_in(
+                sysroot,
+                &format!("/sys/devices/system/cpu/cpu{idx}/cpufreq/{leaf}"),
+            );
+            if v > 0 {
+                return v;
+            }
+        }
+        proc_khz.get(idx).copied().unwrap_or(0)
+    };
+
+    let mut cur0 = read_core_cur(0);
+    if cur0 == 0 {
+        for rel in [
+            "/sys/devices/system/cpu/cpufreq/policy0/scaling_cur_freq",
+            "/sys/devices/system/cpu/cpufreq/policy0/cpuinfo_cur_freq",
+        ] {
+            let v = read_u64_trimmed_in(sysroot, rel);
+            if v > 0 {
+                cur0 = v;
+                break;
+            }
+        }
+    }
+    if cur0 == 0 {
+        cur0 = proc_khz.first().copied().unwrap_or(shm_cur_khz);
+    }
+
+    let mut min_khz = 0u64;
+    for rel in [
+        "/sys/devices/system/cpu/cpu0/cpufreq/scaling_min_freq",
+        "/sys/devices/system/cpu/cpu0/cpufreq/cpuinfo_min_freq",
+        "/sys/devices/system/cpu/cpufreq/policy0/scaling_min_freq",
+        "/sys/devices/system/cpu/cpufreq/policy0/cpuinfo_min_freq",
+    ] {
+        let v = read_u64_trimmed_in(sysroot, rel);
+        if v > 0 {
+            min_khz = v;
+            break;
+        }
+    }
+
+    let mut max_khz = 0u64;
+    let policy_root = crate::snapshot::resolve_in_sysroot(sysroot, "/sys/devices/system/cpu/cpufreq");
+    if let Ok(rd) = fs::read_dir(&policy_root) {
+        for ent in rd.flatten() {
+            for leaf in ["cpuinfo_max_freq", "scaling_max_freq"] {
+                if let Ok(raw) = fs::read_to_string(ent.path().join(leaf)) {
+                    if let Ok(khz) = raw.trim().parse::<u64>() {
+                        max_khz = max_khz.max(khz);
+                    }
+                }
+            }
+        }
+    }
+    if max_khz == 0 {
+        for idx in 0..core_count.max(1) {
+            for leaf in ["cpuinfo_max_freq", "scaling_max_freq"] {
+                let khz = read_u64_trimmed_in(
+                    sysroot,
+                    &format!("/sys/devices/system/cpu/cpu{idx}/cpufreq/{leaf}"),
+                );
+                max_khz = max_khz.max(khz);
+            }
+        }
+    }
+    if max_khz == 0 {
+        max_khz = proc_khz.iter().copied().max().unwrap_or(0).max(shm_max_khz);
+    }
+
+    let mut per_core_khz = Vec::with_capacity(core_count);
+    for idx in 0..core_count {
+        let c = read_core_cur(idx);
+        per_core_khz.push(if c > 0 { c } else { cur0 });
+    }
+
+    let governor = [
+        "/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor",
+        "/sys/devices/system/cpu/cpufreq/policy0/scaling_governor",
+    ]
+    .into_iter()
+    .find_map(|rel| {
+        fs::read_to_string(crate::snapshot::resolve_in_sysroot(sysroot, rel))
+            .ok()
+            .and_then(|s| s.lines().next().map(|l| l.trim().to_string()))
+            .filter(|s| !s.is_empty())
+    })
+    .unwrap_or_else(|| shm_gov.to_string());
+
+    let model_name = read_cpu_model_name_in(sysroot).unwrap_or_default();
+    CpuFreqTelemetry {
+        cur_khz: cur0,
+        min_khz,
+        max_khz,
+        per_core_khz,
+        governor,
+        model_name,
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct ThermalSensorReading {
+    pub id: String,
+    pub kind: String,
+    pub label: String,
+    pub temp_c: f64,
+    pub precision: u8,
+    pub warn_c: f64,
+    pub crit_c: f64,
+    pub source: String,
+}
+
+fn round_temp_c(mdeg: i64, precision: u8) -> f64 {
+    if precision >= 2 {
+        let hundredths = if mdeg >= 0 { (mdeg + 5) / 10 } else { (mdeg - 5) / 10 };
+        hundredths as f64 / 100.0
+    } else {
+        let tenths = if mdeg >= 0 { (mdeg + 50) / 100 } else { (mdeg - 50) / 100 };
+        tenths as f64 / 10.0
+    }
+}
+
+pub(crate) fn collect_thermal_sensors_in(
+    sysroot: Option<&Path>,
+    shm_soc_c: Option<f64>,
+    shm_wifi5_c: Option<f64>,
+    shm_wifi24_c: Option<f64>,
+    shm_optical_c: Option<f64>,
+) -> Vec<ThermalSensorReading> {
+    let mut out: Vec<ThermalSensorReading> = Vec::new();
+    let mut has_cpu = false;
+    let mut wifi_count = 0u32;
+
+    if let Some(t) = shm_soc_c {
+        has_cpu = true;
+        out.push(ThermalSensorReading {
+            id: "soc".to_string(),
+            kind: "soc".to_string(),
+            label: "SoC".to_string(),
+            temp_c: t,
+            precision: 1,
+            warn_c: 75.0,
+            crit_c: 90.0,
+            source: "shm".to_string(),
+        });
+    }
+    if let Some(t) = shm_wifi5_c {
+        wifi_count += 1;
+        out.push(ThermalSensorReading {
+            id: "wifi5".to_string(),
+            kind: "wifi".to_string(),
+            label: "5G".to_string(),
+            temp_c: t,
+            precision: 1,
+            warn_c: 80.0,
+            crit_c: 95.0,
+            source: "shm".to_string(),
+        });
+    }
+    if let Some(t) = shm_wifi24_c {
+        wifi_count += 1;
+        out.push(ThermalSensorReading {
+            id: "wifi24".to_string(),
+            kind: "wifi".to_string(),
+            label: "2.4G".to_string(),
+            temp_c: t,
+            precision: 1,
+            warn_c: 80.0,
+            crit_c: 95.0,
+            source: "shm".to_string(),
+        });
+    }
+    if let Some(t) = shm_optical_c {
+        out.push(ThermalSensorReading {
+            id: "optical".to_string(),
+            kind: "optical".to_string(),
+            label: "光模块".to_string(),
+            temp_c: t,
+            precision: 2,
+            warn_c: 65.0,
+            crit_c: 75.0,
+            source: "ddm".to_string(),
+        });
+    }
+
+    let hwmon_dir = crate::snapshot::resolve_in_sysroot(sysroot, "/sys/class/hwmon");
+    if let Ok(rd) = fs::read_dir(&hwmon_dir) {
+        let mut entries: Vec<_> = rd.flatten().collect();
+        entries.sort_by_key(|e| e.file_name());
+        for ent in entries {
+            let p = ent.path();
+            let dir_name = ent.file_name().to_string_lossy().to_string();
+            let drv_name = fs::read_to_string(p.join("name"))
+                .ok()
+                .map(|s| s.trim().to_ascii_lowercase())
+                .unwrap_or_default();
+            if drv_name.is_empty() {
+                continue;
+            }
+            let Ok(temp_raw) = fs::read_to_string(p.join("temp1_input")) else {
+                continue;
+            };
+            let Ok(mdeg) = temp_raw.trim().parse::<i64>() else {
+                continue;
+            };
+            if mdeg <= -100_000 || mdeg >= 200_000 {
+                continue;
+            }
+            let crit_c = fs::read_to_string(p.join("temp1_crit"))
+                .ok()
+                .and_then(|s| s.trim().parse::<i64>().ok())
+                .filter(|&v| v > 20_000 && v < 150_000)
+                .map(|v| round_temp_c(v, 1));
+            let label_hint = fs::read_to_string(p.join("temp1_label"))
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+
+            if matches!(
+                drv_name.as_str(),
+                "k10temp" | "coretemp" | "zenpower" | "x86_pkg_temp" | "acpitz"
+            ) {
+                if !has_cpu {
+                    has_cpu = true;
+                    out.push(ThermalSensorReading {
+                        id: format!("hwmon_{drv_name}"),
+                        kind: "soc".to_string(),
+                        label: label_hint.unwrap_or_else(|| "CPU".to_string()),
+                        temp_c: round_temp_c(mdeg, 1),
+                        precision: 1,
+                        warn_c: 75.0,
+                        crit_c: crit_c.unwrap_or(95.0),
+                        source: format!("hwmon:{dir_name}/{drv_name}"),
+                    });
+                }
+            } else if drv_name == "nvme" {
+                let idx = out.iter().filter(|s| s.kind == "nvme").count();
+                out.push(ThermalSensorReading {
+                    id: if idx == 0 {
+                        "nvme".to_string()
+                    } else {
+                        format!("nvme{idx}")
+                    },
+                    kind: "nvme".to_string(),
+                    label: label_hint.unwrap_or_else(|| "NVMe".to_string()),
+                    temp_c: round_temp_c(mdeg, 1),
+                    precision: 1,
+                    warn_c: 70.0,
+                    crit_c: crit_c.unwrap_or(82.0),
+                    source: format!("hwmon:{dir_name}/{drv_name}"),
+                });
+            } else if drv_name.starts_with("mt7996")
+                || drv_name.starts_with("mt7915")
+                || drv_name.starts_with("ath12k")
+                || drv_name.starts_with("ath11k")
+                || drv_name.starts_with("iwlwifi")
+            {
+                let (id, lbl) = if drv_name == "mt7996_phy0.0" {
+                    ("wifi24".to_string(), "2.4G".to_string())
+                } else if drv_name == "mt7996_phy0.1" {
+                    ("wifi5".to_string(), "5G".to_string())
+                } else if wifi_count == 0 {
+                    ("wifi0".to_string(), label_hint.unwrap_or_else(|| "Wi-Fi".to_string()))
+                } else {
+                    (
+                        format!("wifi{wifi_count}"),
+                        label_hint.unwrap_or_else(|| format!("Wi-Fi{}", wifi_count + 1)),
+                    )
+                };
+                if !out.iter().any(|s| s.id == id) {
+                    wifi_count += 1;
+                    out.push(ThermalSensorReading {
+                        id,
+                        kind: "wifi".to_string(),
+                        label: lbl,
+                        temp_c: round_temp_c(mdeg, 1),
+                        precision: 1,
+                        warn_c: 80.0,
+                        crit_c: crit_c.unwrap_or(95.0),
+                        source: format!("hwmon:{dir_name}/{drv_name}"),
+                    });
+                }
+            } else if drv_name.starts_with("sfp") && !out.iter().any(|s| s.kind == "optical") {
+                out.push(ThermalSensorReading {
+                    id: "optical".to_string(),
+                    kind: "optical".to_string(),
+                    label: "光模块".to_string(),
+                    temp_c: round_temp_c(mdeg, 2),
+                    precision: 2,
+                    warn_c: 65.0,
+                    crit_c: crit_c.unwrap_or(75.0),
+                    source: format!("hwmon:{dir_name}/{drv_name}"),
+                });
+            }
+        }
+    }
+
+    let thermal_dir = crate::snapshot::resolve_in_sysroot(sysroot, "/sys/class/thermal");
+    if let Ok(rd) = fs::read_dir(&thermal_dir) {
+        let mut entries: Vec<_> = rd.flatten().collect();
+        entries.sort_by_key(|e| e.file_name());
+        for ent in entries {
+            let ns = ent.file_name().to_string_lossy().to_string();
+            if !ns.starts_with("thermal_zone") {
+                continue;
+            }
+            let Ok(mdeg) = fs::read_to_string(ent.path().join("temp"))
+                .ok()
+                .and_then(|s| s.trim().parse::<i64>().ok())
+                .ok_or(())
+            else {
+                continue;
+            };
+            if mdeg <= -100_000 || mdeg >= 200_000 {
+                continue;
+            }
+            let ztype = fs::read_to_string(ent.path().join("type"))
+                .ok()
+                .map(|s| s.trim().to_string())
+                .unwrap_or_else(|| ns.clone());
+            let lc = ztype.to_ascii_lowercase();
+            let is_cpu_zone = lc.contains("soc")
+                || lc.contains("cpu")
+                || lc.contains("pkg")
+                || lc.contains("bigcore")
+                || lc == ns;
+            if is_cpu_zone && !has_cpu {
+                has_cpu = true;
+                out.push(ThermalSensorReading {
+                    id: "soc".to_string(),
+                    kind: "soc".to_string(),
+                    label: "CPU".to_string(),
+                    temp_c: round_temp_c(mdeg, 1),
+                    precision: 1,
+                    warn_c: 75.0,
+                    crit_c: 95.0,
+                    source: format!("thermal:{ns}/{ztype}"),
+                });
+            } else if lc.contains("nvme") && !out.iter().any(|s| s.kind == "nvme") {
+                out.push(ThermalSensorReading {
+                    id: "nvme".to_string(),
+                    kind: "nvme".to_string(),
+                    label: "NVMe".to_string(),
+                    temp_c: round_temp_c(mdeg, 1),
+                    precision: 1,
+                    warn_c: 70.0,
+                    crit_c: 82.0,
+                    source: format!("thermal:{ns}/{ztype}"),
+                });
+            }
+            if out.len() >= 8 {
+                break;
+            }
+        }
+    }
+    if out.is_empty() {
+        if let Some(t) = read_soc_temp_c_in(sysroot) {
+            out.push(ThermalSensorReading {
+                id: "soc".to_string(),
+                kind: "soc".to_string(),
+                label: "SoC".to_string(),
+                temp_c: t,
+                precision: 1,
+                warn_c: 75.0,
+                crit_c: 95.0,
+                source: "sysfs".to_string(),
+            });
+        }
+    }
+    out
 }
 
 pub(super) fn read_device_compat_and_model() -> (String, String) {

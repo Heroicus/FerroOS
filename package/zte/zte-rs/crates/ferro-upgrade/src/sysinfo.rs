@@ -116,6 +116,89 @@ pub fn set_file_mtime(path: &Path, mtime_sec: u64) {
 #[cfg(not(unix))]
 pub fn set_file_mtime(_path: &Path, _mtime_sec: u64) {}
 
+#[cfg(unix)]
+fn is_ignorable_chown_err(err: &std::io::Error) -> bool {
+    // EPERM == 1 on both Linux and macOS (unprivileged host tests or userns)
+    err.raw_os_error() == Some(1)
+}
+
+/// Set ownership (`fchown`) on an open file descriptor, best-effort ignoring `EPERM`.
+#[cfg(unix)]
+pub fn set_fd_owner(fd: std::os::unix::io::RawFd, uid: u64, gid: u64) -> std::io::Result<()> {
+    use std::os::raw::{c_int, c_uint};
+    extern "C" {
+        fn fchown(fd: c_int, owner: c_uint, group: c_uint) -> c_int;
+    }
+    let (Ok(u), Ok(g)) = (u32::try_from(uid), u32::try_from(gid)) else {
+        return Ok(());
+    };
+    if unsafe { fchown(fd, u as c_uint, g as c_uint) } == 0 {
+        Ok(())
+    } else {
+        let err = std::io::Error::last_os_error();
+        if is_ignorable_chown_err(&err) {
+            Ok(())
+        } else {
+            Err(err)
+        }
+    }
+}
+
+#[cfg(not(unix))]
+pub fn set_fd_owner(_fd: i32, _uid: u64, _gid: u64) -> std::io::Result<()> {
+    Ok(())
+}
+
+/// Set ownership (`chown` or `lchown`) on a filesystem path, best-effort ignoring `EPERM`.
+#[cfg(unix)]
+pub fn set_path_owner(
+    path: &Path,
+    uid: u64,
+    gid: u64,
+    follow_symlinks: bool,
+) -> std::io::Result<()> {
+    use std::ffi::CString;
+    use std::os::raw::{c_char, c_int, c_uint};
+    use std::os::unix::ffi::OsStrExt;
+    extern "C" {
+        fn chown(path: *const c_char, owner: c_uint, group: c_uint) -> c_int;
+        fn lchown(path: *const c_char, owner: c_uint, group: c_uint) -> c_int;
+    }
+    let (Ok(u), Ok(g)) = (u32::try_from(uid), u32::try_from(gid)) else {
+        return Ok(());
+    };
+    let Ok(cpath) = CString::new(path.as_os_str().as_bytes()) else {
+        return Ok(());
+    };
+    let rc = unsafe {
+        if follow_symlinks {
+            chown(cpath.as_ptr(), u as c_uint, g as c_uint)
+        } else {
+            lchown(cpath.as_ptr(), u as c_uint, g as c_uint)
+        }
+    };
+    if rc == 0 {
+        Ok(())
+    } else {
+        let err = std::io::Error::last_os_error();
+        if is_ignorable_chown_err(&err) {
+            Ok(())
+        } else {
+            Err(err)
+        }
+    }
+}
+
+#[cfg(not(unix))]
+pub fn set_path_owner(
+    _path: &Path,
+    _uid: u64,
+    _gid: u64,
+    _follow_symlinks: bool,
+) -> std::io::Result<()> {
+    Ok(())
+}
+
 /// Read `MemAvailable` (falling back to `MemFree + Buffers + Cached`) from `<sysroot>/proc/meminfo`.
 pub fn read_mem_available_bytes(sysroot: &Path) -> Option<u64> {
     let text = fs::read_to_string(resolve_sysroot(sysroot, "/proc/meminfo")).ok()?;

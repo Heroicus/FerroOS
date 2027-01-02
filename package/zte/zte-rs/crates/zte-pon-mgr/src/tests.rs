@@ -1519,3 +1519,256 @@ fn bind_wan_serializes_under_mgr_lock_then_ferro_net_tx_lock() {
         Some("pon.41")
     );
 }
+
+#[test]
+fn mgr_lock_is_always_released_before_invoking_zte_pond_init() {
+    // Enforce canonical lock order `procd_zte-pond.lock -> MgrLock`:
+    // `zte-pon-mgr` MUST NEVER hold `MGR_LOCK_DIR` while calling lock-taking
+    // `/etc/init.d/zte-pond`, while STILL holding `MGR_LOCK_DIR` during driver `zte-ponctl`
+    // and calibration operations.
+    let assert_lock_order = |mode_case: &str| {
+        let td = TempDir::new(&format!("lock-order-{mode_case}"));
+        td.write("/dev/zte-pon", b"");
+        td.mkdir("/sys/class/net/pon");
+        td.write("/sys/class/net/pon/address", b"02:01:02:03:04:08\n");
+        td.write("/tmp/zte-pon-factory", b"factory_sn=ZTEG12345678\n");
+        td.write(
+            "/var/run/zte-pon-calib.state",
+            b"calib_format=bin\ncalib_requested_mode=xgpon\n",
+        );
+        let lock_dir = td.ctx().resolve(MGR_LOCK_DIR);
+        let trace = td.path.join("lock_trace");
+        fs::write(&trace, "").unwrap();
+
+        let (pon_cfg, cmd, driver_mode, running_flag) = match mode_case {
+            "stop" => (
+                "config pon 'main'\n\toption enabled '1'\n\toption mode 'xgpon'\n",
+                "stop",
+                "xgpon",
+                true,
+            ),
+            "apply_disabled" => (
+                "config pon 'main'\n\toption enabled '0'\n\toption mode 'xgpon'\n",
+                "apply",
+                "xgpon",
+                true,
+            ),
+            "apply_mode_switch" => (
+                "config pon 'main'\n\toption enabled '1'\n\toption mode 'xgpon'\n",
+                "apply",
+                "10gepon_asym",
+                true,
+            ),
+            "apply_cold_start" => (
+                "config pon 'main'\n\toption enabled '1'\n\toption mode 'xgpon'\n",
+                "apply",
+                "xgpon",
+                false,
+            ),
+            _ => unreachable!(),
+        };
+        td.write("/etc/config/pon", pon_cfg.as_bytes());
+        let running_file = td.path.join("pond_running");
+        if running_flag {
+            fs::write(&running_file, b"").unwrap();
+        }
+
+        // Mock `/etc/init.d/zte-pond` FAILS (rc=99) if `MGR_LOCK_DIR` is held on entry!
+        td.write_exec(
+            "/etc/init.d/zte-pond",
+            &format!(
+                "#!/bin/sh\n\
+                 if [ -d '{lock}' ]; then echo \"DEADLOCK: MgrLock held during zte-pond $*\" >> '{tr}'; exit 99; fi\n\
+                 echo \"init:$*\" >> '{tr}'\n\
+                 case \"$1\" in\n\
+                   running) test -f '{run}' ;;\n\
+                   stop) rm -f '{run}' ;;\n\
+                   start) touch '{run}' ;;\n\
+                 esac\n",
+                lock = lock_dir.display(),
+                tr = trace.display(),
+                run = running_file.display(),
+            ),
+        );
+        // Mock `/usr/sbin/zte-ponctl` ASSERTS `MGR_LOCK_DIR` IS held on `apply` and `stop`!
+        td.write_exec(
+            "/usr/sbin/zte-ponctl",
+            &format!(
+                "#!/bin/sh\n\
+                 case \"$1\" in\n\
+                   status) echo '{{\"driver\":{{\"mode\":\"{drv}\"}}}}' ;;\n\
+                   apply|stop)\n\
+                     if [ ! -d '{lock}' ]; then echo \"NOLOCK: ponctl $1\" >> '{tr}'; exit 98; fi\n\
+                     echo \"ponctl:$1\" >> '{tr}'\n\
+                     ;;\n\
+                 esac\n",
+                drv = driver_mode,
+                lock = lock_dir.display(),
+                tr = trace.display(),
+            ),
+        );
+
+        let ctx = td.ctx();
+        let (rc, stdout, stderr) = dispatch(&ctx, &args(&["zte-pon-mgr", cmd]), true);
+        let tr = fs::read_to_string(&trace).unwrap();
+        assert_eq!(rc, 0, "case={mode_case} failed: stderr={stderr}, trace={tr}");
+        assert!(stdout.contains("\"ok\":true"), "case={mode_case} out={stdout}");
+        assert!(!tr.contains("DEADLOCK"), "case={mode_case} trace={tr}");
+        assert!(!tr.contains("NOLOCK"), "case={mode_case} trace={tr}");
+        assert!(!lock_dir.exists(), "case={mode_case} leaked MgrLock");
+        tr
+    };
+
+    let tr_stop = assert_lock_order("stop");
+    assert!(tr_stop.contains("init:stop instance1") && tr_stop.contains("ponctl:stop"));
+
+    let tr_dis = assert_lock_order("apply_disabled");
+    assert!(tr_dis.contains("init:stop instance1") && tr_dis.contains("ponctl:stop"));
+
+    let tr_sw = assert_lock_order("apply_mode_switch");
+    assert!(
+        tr_sw.contains("init:stop instance1")
+            && tr_sw.contains("ponctl:apply")
+            && tr_sw.contains("init:start"),
+        "trace={tr_sw}"
+    );
+
+    let tr_start = assert_lock_order("apply_cold_start");
+    assert!(tr_start.contains("ponctl:apply") && tr_start.contains("init:start"));
+
+    // Concurrent AB-BA stress test:
+    // - Thread 1 (`procd` / `zte-pond start`) holds `procd_zte-pond.dirlock`, sleeps slightly,
+    //   and invokes `prepare-start` (which acquires `MgrLock`).
+    // - Thread 2 (`apply`) acquires `MgrLock`, stalls inside `zte-ponctl` so Thread 1 blocks on
+    //   `MgrLock`, and MUST release `MgrLock` BEFORE calling `/etc/init.d/zte-pond` (which
+    //   acquires `procd_zte-pond.dirlock`). Without releasing `MgrLock` first, this deadlocks!
+    let td = TempDir::new("lock-order-race");
+    td.write("/dev/zte-pon", b"");
+    td.mkdir("/sys/class/net/pon");
+    td.write("/sys/class/net/pon/address", b"02:01:02:03:04:08\n");
+    td.write("/tmp/zte-pon-factory", b"factory_sn=ZTEG12345678\n");
+    td.write(
+        "/var/run/zte-pon-calib.state",
+        b"calib_format=bin\ncalib_requested_mode=xgpon\n",
+    );
+    td.write(
+        "/etc/config/pon",
+        b"config pon 'main'\n\toption enabled '1'\n\toption mode 'xgpon'\n",
+    );
+    let lock_dir = td.ctx().resolve(MGR_LOCK_DIR);
+    let procd_dirlock = td.path.join("var/lock/procd_zte-pond.dirlock");
+    fs::create_dir_all(procd_dirlock.parent().unwrap()).unwrap();
+    let ponctl_entered = td.path.join("ponctl_entered");
+    td.write_exec(
+        "/etc/init.d/zte-pond",
+        &format!(
+            "#!/bin/sh\n\
+             case \"$1\" in\n\
+               running) exit 1 ;;\n\
+             esac\n\
+             n=0\n\
+             while ! mkdir '{pl}' 2>/dev/null; do\n\
+               n=$((n + 1))\n\
+               if [ \"$n\" -ge 200 ]; then exit 97; fi\n\
+               sleep 0.01\n\
+             done\n\
+             rmdir '{pl}' 2>/dev/null || true\n\
+             exit 0\n",
+            pl = procd_dirlock.display(),
+        ),
+    );
+    td.write_exec(
+        "/usr/sbin/zte-ponctl",
+        &format!(
+            "#!/bin/sh\n\
+             case \"$1\" in\n\
+               status) echo '{{\"driver\":{{\"mode\":\"10gepon_asym\"}}}}' ;;\n\
+               apply) touch '{pe}'; sleep 0.08 ;;\n\
+             esac\n\
+             exit 0\n",
+            pe = ponctl_entered.display(),
+        ),
+    );
+
+    // Hold simulated procd lock BEFORE prepare-start so `procd_lock -> MgrLock` overlaps `apply`.
+    fs::create_dir(&procd_dirlock).unwrap();
+    let root_a = td.path.clone();
+    let procd_a = procd_dirlock.clone();
+    let pe_a = ponctl_entered.clone();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let t_prepare = std::thread::spawn(move || {
+        // Wait until `apply` holds `MgrLock` inside `zte-ponctl`, then call `prepare-start`
+        // while STILL holding `procd_dirlock`.
+        for _ in 0..100 {
+            if pe_a.exists() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let mut ctx = SysCtx::with_sysroot(root_a);
+        ctx.lock_retries = 80;
+        ctx.lock_sleep_ms = 10;
+        let res = dispatch(&ctx, &args(&["zte-pon-mgr", "prepare-start"]), true);
+        let _ = fs::remove_dir(&procd_a);
+        tx.send(res).unwrap();
+    });
+
+    let mut ctx_apply = td.ctx();
+    ctx_apply.lock_retries = 80;
+    ctx_apply.lock_sleep_ms = 10;
+    let apply_res = dispatch(&ctx_apply, &args(&["zte-pon-mgr", "apply"]), true);
+    let prep_res = rx.recv_timeout(std::time::Duration::from_secs(4)).unwrap();
+    t_prepare.join().unwrap();
+
+    assert_eq!(apply_res.0, 0, "apply stderr={}", apply_res.2);
+    assert_eq!(prep_res.0, 0, "prepare-start stderr={}", prep_res.2);
+    assert!(!lock_dir.exists());
+    assert!(!procd_dirlock.exists());
+}
+
+#[test]
+fn stop_pon_does_not_kill_zte_pond_when_mgr_lock_is_busy() {
+    let td = TempDir::new("stop-busy-lock");
+    td.write("/dev/zte-pon", b"");
+    td.mkdir("/sys/class/net/pon");
+    td.write("/etc/config/pon", b"config pon 'main'\n\toption enabled '1'\n");
+    let running_file = td.path.join("pond_running");
+    let init_trace = td.path.join("init_trace");
+    let ponctl_trace = td.path.join("ponctl_trace");
+    fs::write(&running_file, b"").unwrap();
+    fs::write(&init_trace, b"").unwrap();
+    fs::write(&ponctl_trace, b"").unwrap();
+
+    td.write_exec(
+        "/etc/init.d/zte-pond",
+        &format!(
+            "#!/bin/sh\necho \"init:$*\" >> '{}'\ncase \"$1\" in running) test -f '{}' ;; stop) rm -f '{}' ;; esac\n",
+            init_trace.display(),
+            running_file.display(),
+            running_file.display()
+        ),
+    );
+    td.write_exec(
+        "/usr/sbin/zte-ponctl",
+        &format!(
+            "#!/bin/sh\necho \"ponctl:$*\" >> '{}'\nexit 0\n",
+            ponctl_trace.display()
+        ),
+    );
+
+    let ctx = td.ctx();
+    let held = MgrLock::acquire(&ctx).unwrap();
+    let (rc, _stdout, stderr) = dispatch(&ctx, &args(&["zte-pon-mgr", "stop"]), true);
+    assert_ne!(rc, 0);
+    assert!(
+        stderr.contains("another zte-pon-mgr operation is currently running"),
+        "stderr={stderr}"
+    );
+    assert!(
+        running_file.exists(),
+        "zte-pond must NOT be killed when MgrLock is held by another operation"
+    );
+    assert!(fs::read_to_string(&init_trace).unwrap().is_empty());
+    assert!(fs::read_to_string(&ponctl_trace).unwrap().is_empty());
+    drop(held);
+}

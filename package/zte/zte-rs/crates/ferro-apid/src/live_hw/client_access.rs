@@ -44,6 +44,9 @@ pub(crate) fn is_lan_neighbor_dev(dev: &str) -> bool {
     matches!(dev, "" | "br-lan" | "mesh-eth")
         || dev.starts_with("lan")
         || dev.starts_with("eth")
+        || dev.starts_with("enp")
+        || dev.starts_with("ens")
+        || dev.starts_with("eno")
         || dev.starts_with("sfp")
         || is_local_wifi_dev(dev)
 }
@@ -51,6 +54,10 @@ pub(crate) fn is_lan_neighbor_dev(dev: &str) -> bool {
 impl ClientAccess {
     pub fn from_interface(iface: &str) -> Self {
         let name = iface.trim().to_ascii_lowercase();
+        let is_numbered_prefix = |prefix: &str| {
+            name.strip_prefix(prefix)
+                .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()))
+        };
         if is_local_wifi_dev(&name) {
             Self {
                 kind: AccessKind::Wifi,
@@ -58,21 +65,12 @@ impl ClientAccess {
             }
         } else if matches!(
             name.as_str(),
-            "lan1"
-                | "lan2"
-                | "lan3"
-                | "lan4"
-                | "lan5"
-                | "fttr0"
-                | "mesh-eth"
-                | "sfp"
-                | "sfp-lan"
-                | "sfp-wan"
-                | "sfp0"
-                | "sfp1"
-        ) || name
-            .strip_prefix("eth")
-            .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()))
+            "fttr0" | "mesh-eth" | "sfp" | "sfp-lan" | "sfp-wan" | "sfp0" | "sfp1"
+        ) || is_numbered_prefix("lan")
+            || is_numbered_prefix("eth")
+            || name.starts_with("enp")
+            || name.starts_with("ens")
+            || name.starts_with("eno")
         {
             Self {
                 kind: AccessKind::Wired,
@@ -344,5 +342,15 @@ mod tests {
         assert_eq!(history.entries.len(), MAX_ACCESS_HISTORY);
         assert_eq!(history.entries[&key(0)].1.kind, AccessKind::Wifi);
         assert!(!history.entries.contains_key(&key(1)));
+    }
+
+    #[test]
+    fn enp_ens_eno_and_high_lan_interfaces_resolve_as_wired() {
+        for dev in ["enp1s0", "ens3", "eno1", "lan8"] {
+            assert!(is_lan_neighbor_dev(dev), "{dev} should be admitted");
+            let acc = ClientAccess::from_interface(dev);
+            assert_eq!(acc.kind, AccessKind::Wired, "{dev}");
+            assert_eq!(acc.port_label, dev.to_ascii_uppercase());
+        }
     }
 }

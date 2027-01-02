@@ -2,6 +2,7 @@
 // FerroOS 6.5.0 Router, URL ?tab= Synchronizer & Dynamic Domain View Loader
 
 import { h, renderAlert, renderCard, renderSectionHeader } from './ui-kit.js';
+import { hasFttr, hasNpu, hasPon, isZxNpu, resolveDomainTitle } from './caps.js';
 import {
   NAV_GROUPS,
   NAV_DOMAINS,
@@ -27,6 +28,7 @@ export function isSubVisibleForCaps(route, caps) {
   if (route === 'wireless/fttr' && caps.has_fttr === false) return false;
   if (route === 'wireless/mesh' && caps.has_wifi === false && caps.has_fttr === false) return false;
   if (route.startsWith('wireless/') && route !== 'wireless/fttr' && route !== 'wireless/mesh' && caps.has_wifi === false) return false;
+  if (route === 'security/npu-proxy' && !isZxNpu(caps)) return false;
   return true;
 }
 
@@ -38,10 +40,15 @@ export function filterSubmenusForCaps(domainKey, caps) {
 
 export function filterDomainsForCaps(caps) {
   if (!caps || typeof caps !== 'object') return NAV_DOMAINS;
-  return NAV_DOMAINS.filter((dom) => {
-    if (dom.key === 'wireless' && caps.has_wifi === false && caps.has_fttr === false) return false;
-    return true;
-  });
+  return NAV_DOMAINS
+    .filter((dom) => {
+      if (dom.key === 'wireless' && caps.has_wifi === false && caps.has_fttr === false) return false;
+      return true;
+    })
+    .map((dom) => {
+      const title = resolveDomainTitle(dom, caps);
+      return title === dom.title ? dom : { ...dom, title };
+    });
 }
 
 export function defaultRouteForDomain(dom, caps) {
@@ -89,10 +96,28 @@ export function resolveRouteTitle(domainKey, subRoute) {
 export function getSearchableRoutes(caps = null) {
   const seen = new Set();
   const out = [];
+  const noPon = caps && !hasPon(caps);
+  const noFttr = caps && !hasFttr(caps);
+  const noZxNpu = caps && !isZxNpu(caps);
+  const noNpu = caps && !hasNpu(caps);
   for (const item of EXTRA_SEARCH_ENTRIES) {
-    if (!isSubVisibleForCaps(item.route.split('?')[0], caps)) continue;
+    const baseRoute = item.route.split('?')[0];
+    if (!isSubVisibleForCaps(baseRoute, caps)) continue;
     seen.add(item.route);
-    out.push(item);
+    let entry = item;
+    if (item.domain === 'wan' && noPon) {
+      entry = { ...entry, domainTitle: '宽带与上联' };
+    }
+    if (baseRoute === 'overview' && noPon) {
+      entry = { ...entry, keywords: '首页 总览 仪表盘 网络 拓扑 流量 端口 概览' };
+    } else if (baseRoute === 'wireless/mesh' && noFttr) {
+      entry = { ...entry, title: '全屋组网（Mesh 拓扑与漫游节点）', keywords: 'mesh 组网 全屋 子路由 回程 配对 纳管 prplmesh easymesh' };
+    } else if (baseRoute === 'security/proxy' && noZxNpu) {
+      entry = { ...entry, title: '代理服务 (IPsec / 订阅代理)' };
+    } else if (baseRoute === 'lab/hwdiag' && noNpu) {
+      entry = { ...entry, title: '转发引擎与硬件诊断', keywords: '转发 引擎 加密 诊断 链路 flowtable offload' };
+    }
+    out.push(entry);
   }
   for (const d of filterDomainsForCaps(caps)) {
     for (const sub of filterSubmenusForCaps(d.key, caps)) {

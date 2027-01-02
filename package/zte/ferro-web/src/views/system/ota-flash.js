@@ -77,9 +77,7 @@ export async function generalTab(ctx, reload, stateRef) {
     tabs.sync(activeTab);
     syncTabQuery(activeTab, ctx);
     generalPane.hidden = activeTab !== 'general';
-    generalPane.style.display = activeTab === 'general' ? '' : 'none';
     powerPane.hidden = activeTab !== 'power';
-    powerPane.style.display = activeTab === 'power' ? '' : 'none';
   };
   const tabs = mkTabs(
     [

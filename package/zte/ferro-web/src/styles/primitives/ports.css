@@ -1,37 +1,78 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 /* FerroOS 6.5.0 — Primitives: Rear Hardware Backplane, Jack Detail, Band Pills, Health & Radar */
 
-/* 1x8 Rear Anodized Hardware Port Strip */
+/* Dynamic Rear Hardware Port Strip (adapts cleanly from 2-port x86 soft-router to 10-port ONT) */
 .ports-strip-1x8 {
   display: grid;
   grid-template-columns: repeat(var(--ports, 8), minmax(0, 1fr));
-  gap: 6px;
+  gap: 8px;
   width: 100%;
   min-width: 0;
 }
-.ports-strip-1x8[data-count="9"] { --ports: 9; }
-.ports-strip-1x8[data-count="7"] { --ports: 7; }
+.ports-strip-1x8[data-count="1"] { --ports: 1; }
+.ports-strip-1x8[data-count="2"] { --ports: 2; }
+.ports-strip-1x8[data-count="3"] { --ports: 3; }
+.ports-strip-1x8[data-count="4"] { --ports: 4; }
+.ports-strip-1x8[data-count="5"] { --ports: 5; }
 .ports-strip-1x8[data-count="6"] { --ports: 6; }
+.ports-strip-1x8[data-count="7"] { --ports: 7; }
+.ports-strip-1x8[data-count="8"] { --ports: 8; }
+.ports-strip-1x8[data-count="9"] { --ports: 9; }
+.ports-strip-1x8[data-count="10"] { --ports: 10; }
+.ports-strip-1x8:is([data-count="1"], [data-count="2"], [data-count="3"], [data-count="4"]) .port-tile {
+  padding: 11px 12px 10px;
+}
 .port-tile {
   appearance: none;
   min-width: 0;
-  padding: 8px 5px 7px;
-  border: 0;
+  padding: 9px 6px 8px;
+  border: 1px solid transparent;
   border-radius: var(--r-md);
-  background: var(--port-bay-bg);
-  box-shadow: var(--port-bay-shadow);
+  background: var(--el-1-well);
+  box-shadow: none;
   display: flex;
   flex-direction: column;
   align-items: center;
   justify-content: space-between;
-  gap: 4px;
+  gap: 5px;
   cursor: pointer;
-  transition: transform 0.14s ease, box-shadow 0.15s ease, background 0.15s ease;
+  transition: transform 0.16s var(--spring), box-shadow 0.18s ease, background-color 0.16s ease, border-color 0.16s ease, opacity 0.16s ease;
 }
-.ports-strip-1x8 > .port-tile:hover { transform: translateY(-1px); }
+/* Idle / unplugged bays softly recede so active traffic ports command immediate focus */
+.port-tile:not(.is-up):not(.is-running) {
+  opacity: 0.56;
+  background: color-mix(in srgb, var(--el-1-well) 70%, transparent);
+}
+.port-tile:not(.is-up):not(.is-running):hover {
+  opacity: 0.94;
+  background: var(--el-1-card);
+  border-color: var(--el-1-border);
+  box-shadow: 0 6px 16px -6px rgba(15, 35, 95, 0.08);
+}
+/* Active / running ports pop with crisp elevated Virgin white surface */
+.port-tile.is-up,
+.port-tile.is-running {
+  background: var(--el-1-card);
+  border-color: var(--el-1-border);
+  box-shadow: 0 6px 18px -6px rgba(15, 35, 95, 0.09), 0 1px 2px rgba(15, 35, 95, 0.03);
+}
+:root[data-theme="dark"] .port-tile.is-up,
+:root[data-theme="dark"] .port-tile.is-running {
+  background: #162236;
+  border-color: rgba(96, 165, 250, 0.16);
+  box-shadow: 0 8px 20px -8px rgba(0, 0, 0, 0.45);
+}
+.ports-strip-1x8 > .port-tile:hover { transform: translateY(-1.5px); }
+.ports-strip-1x8 > .port-tile.is-up:hover,
+.ports-strip-1x8 > .port-tile.is-running:hover {
+  border-color: var(--accent-line);
+  box-shadow: 0 10px 24px -8px rgba(20, 82, 245, 0.16);
+}
 .ports-strip-1x8 > .port-tile.is-selected {
   background: var(--port-bay-selected);
-  box-shadow: var(--port-bay-shadow), 0 0 0 1.5px var(--accent);
+  border-color: var(--accent);
+  box-shadow: 0 0 0 1.5px var(--accent);
+  opacity: 1;
 }
 .port-tile b {
   font-size: var(--t-micro);
@@ -40,9 +81,11 @@
   letter-spacing: -0.02em;
   white-space: nowrap;
 }
+.port-tile:not(.is-up):not(.is-running) b { color: var(--ink-3); font-weight: var(--fw-semi); }
 .port-svg,
 .port-cad-svg { width: 52px; height: 33px; max-width: 100%; display: block; flex: none; }
-.port-rate,
+.port-tile:not(.is-up):not(.is-running) .port-svg,
+.port-tile:not(.is-up):not(.is-running) .port-cad-svg { filter: saturate(0.45); }
 .port-tile small { font-size: var(--t-micro); font-weight: var(--fw-semi); color: var(--ink-3); white-space: nowrap; }
 .port-tile.is-up small { color: var(--ok-text); }
 .port-tile.is-up.is-pon small,
@@ -180,29 +223,26 @@ button.health-pill:hover,
 .rn-ms.text-warn { color: var(--warn-text); }
 .rn-ms.text-danger { color: var(--danger-text); }
 
-.topo-card { grid-column: 1 / -1; }
-.topo-node { display: flex; align-items: center; gap: 8px; padding: 6px 9px; border-radius: var(--r-sm); background: var(--el-1-well); border: 1px solid var(--el-1-border); min-width: 0; }
-.topo-node-title { font-size: var(--t-micro); font-weight: var(--fw-semi); color: var(--ink-1); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.topo-branches { display: flex; flex-direction: column; gap: 5px; min-width: 0; }
-.topo-branch { min-width: 0; width: 100%; padding: 6px 10px; border-radius: var(--r-sm); border: 1px solid var(--el-1-border); border-left: 3px solid var(--accent); background: var(--el-1-row); display: flex; align-items: center; gap: 8px; text-align: left; }
-.topo-branch:nth-child(2) { border-left-color: var(--ok); }
-.topo-branch:nth-child(3) { border-left-color: var(--cyan); }
-.topo-br-ic { width: 26px; height: 26px; border-radius: var(--r-xs); background: var(--accent-soft); color: var(--accent); display: grid; place-items: center; flex: none; }
-.topo-branch:nth-child(2) .topo-br-ic { background: var(--ok-soft); color: var(--ok-text); }
-.topo-branch:nth-child(3) .topo-br-ic { background: rgba(2, 132, 199, 0.12); color: var(--cyan); }
-.topo-br-ic svg { width: 15px; height: 15px; }
-.topo-br-val { flex: none; font-size: var(--t-micro); color: var(--ink-3); white-space: nowrap; }
-.topo-br-val b { font-size: var(--t-body); font-weight: 700; color: var(--ink-1); }
-.topo-icon-badge { width: 34px; height: 34px; border-radius: var(--r-sm); border: 1px solid var(--el-1-border); background: var(--el-1-card); display: inline-grid; place-items: center; flex: none; color: var(--ink-2); }
 .bespoke-svg { flex: none; display: inline-block; vertical-align: middle; }
 .bespoke-title-row { display: inline-flex; align-items: center; gap: 7px; min-width: 0; }
 .ov-brand-image, .ov-brand-text { border-radius: 22%; display: inline-grid; flex: none; vertical-align: middle; }
 .ov-brand-text { width: 30px; height: 30px; place-items: center; font-size: var(--t-micro); font-weight: var(--fw-semi); background: var(--el-1-well); color: var(--ink-2); }
-.magic-anim-beams { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; z-index: 0; overflow: visible; }
-@media (max-width: 820px) {
-  .magic-anim-beams { display: none; }
-  .topo-branches { padding-top: 8px; border-top: 1px solid var(--el-1-hairline); }
+/* Virgin Pastel Circular Vector Badge for Router Packages & Extensions */
+.ov-brand-glyph {
+  display: inline-grid;
+  place-items: center;
+  flex: none;
+  vertical-align: middle;
+  border-radius: 50%;
+  background: var(--accent-soft);
+  color: var(--accent);
 }
+.ov-brand-glyph.is-accent { background: var(--accent-soft); color: var(--accent); }
+.ov-brand-glyph.is-ok { background: var(--ok-soft); color: var(--ok-text); }
+.ov-brand-glyph.is-cyan { background: rgba(2, 132, 199, 0.12); color: var(--cyan); }
+.ov-brand-glyph.is-warn { background: var(--warn-soft); color: var(--warn-text); }
+.ov-brand-glyph.is-slate { background: var(--el-1-well); color: var(--ink-2); }
+:root[data-theme="dark"] .ov-brand-glyph.is-cyan { background: rgba(56, 189, 248, 0.16); }
 @media (max-width: 640px) {
   .health-audit-hero, .health-audit-row { flex-direction: column; align-items: stretch; gap: 8px; }
   .ha-right { justify-content: space-between; }

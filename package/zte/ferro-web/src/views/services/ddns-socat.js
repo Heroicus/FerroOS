@@ -4,7 +4,7 @@
 import {
   h, copyText, renderField as fi, renderSelect as so,
   renderModalActions as mf, renderSwitchRow as sw, renderAlert as al,
-  renderBadge as bg, renderCard as cd,
+  renderBadge as bg, renderCard as cd, renderEmptyState,
 } from '../../lib/ui-kit.js';
 import {
   API, SM, PRI, GHO, arr, tr, lo, up, el, st, rw, re, gr, mn, mt, dot,
@@ -187,7 +187,7 @@ export function renderSocatPanel(c, sOk, sc, rel, vs = {}) {
         el('div', 'svc-card-ops',
           actBtn(c, '编辑', () => openSocatModal(c, r, rel)),
           delB(c, r.name || r.id, API.sc, { action: 'delete', id: r.id }, rel))));
-  })) : h('div', { class: 'empty-box' }, '暂无双栈端口转发规则，支持将公网 IPv6 端口转发至内网仅支持 IPv4 的服务');
+  })) : renderEmptyState('暂无双栈端口转发规则', '支持将公网 IPv6 端口转发至内网仅支持 IPv4 的服务', null, { icon: 'layers' });
 
   return cd(
     head('IPv4/IPv6 双栈端口转发 (socat)', stBdg, rw(
@@ -318,7 +318,7 @@ export async function renderDdns(c, rel, vs) {
             delB(c, r.name, API.ddns, { action: 'delete', name: r.name }, rel))));
       cardEl.dataset.searchIndex = [r.name, r.domain, r.service_name, v6 ? 'ipv6' : 'ipv4'].filter(Boolean).join(' ');
       return cardEl;
-    })) : h('div', { class: 'empty-box' }, '暂无动态域名配置，支持阿里云、腾讯云 DNSPod、Cloudflare 等主流服务商');
+    })) : renderEmptyState('暂无动态域名配置', '支持阿里云、腾讯云 DNSPod、Cloudflare 等主流服务商', null, { icon: 'globe' });
 
     const natLinks = rw(
       bt('IPv6 端口转发 ↗', goRoute(c, 'security/nat?tab=ipv6'), GHO),

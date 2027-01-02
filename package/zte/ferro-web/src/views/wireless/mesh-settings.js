@@ -5,6 +5,7 @@ import {
   h, patchChildren, onEvent, createAutoRefresh, preserveUiState, isUserBusyIn,
   renderAlert as alrt, renderBadge as bdg, renderCard as crd, renderSwitchRow as swRow,
 } from '../../lib/ui-kit.js';
+import { hasFttr } from '../../lib/caps.js';
 import {
   API, ARCH, BH, ENC, MAC_RE, P_MAP, ROLE,
   btn, chk, cls, fld, inp, liveEl, mPost, nMac, pwIn, row, sel, spr, utf8Len,
@@ -12,6 +13,8 @@ import {
 
 export function buildMeshSettingsSections(ctx, d, { arch, isPrpl, eng, protos, ro, localIsAgent, load, section, asCards = false }) {
   const out = [];
+  const caps = ctx?.board?.capabilities || ctx?.store?.getState?.()?.overview?.capabilities || {};
+  const fttrCap = hasFttr(caps);
   const noPrpl = d.prplmesh_installed === false;
   const enC = chk(d.enabled, ro);
   const scC = chk(d.smart_connect !== false, ro);
@@ -64,21 +67,21 @@ export function buildMeshSettingsSections(ctx, d, { arch, isPrpl, eng, protos, r
     : null;
 
   const zOnly = cls('stack',
-    cls('grid-3',
+    cls(fttrCap ? 'grid-3' : 'grid-2',
       swRow('盲插 WAN 纳管', '直连自动转有线 AP', blC),
-      swRow('光纤节点直连配对', 'FTTR 与兼容子节点免密直连', oemC),
+      fttrCap ? swRow('光纤节点直连配对', 'FTTR 与兼容子节点免密直连', oemC) : null,
       swRow('配对窗安全门控', '仅开放配对窗期间放行新节点入网', wpsC)),
-    cls('grid-2',
+    fttrCap ? cls('grid-2',
       swRow('FTTR 自动纳管', '从光猫通光上线后自动入网并同步 Wi-Fi', ftAutoC),
-      swRow('FTTR 级联扩展', '允许房间从光猫下挂二级子节点', ftCascC)),
+      swRow('FTTR 级联扩展', '允许房间从光猫下挂二级子节点', ftCascC)) : null,
     h('details', { class: 'adv-disclosure' },
       h('summary', null, '兼容节点纳管凭据与已加载协议'),
       cls('stack',
         cls('grid-2',
           fld('兼容节点管理账号', uUsrI),
           fld('兼容节点管理密码', cls('stack', uPasI, d.has_ubus_pass ? h('label', { class: 'row hint' }, clrU, '清空已存纳管密码') : null))),
-        protos.length
-          ? row(6, h('span', { class: 'hint' }, '已加载协议：'), ...protos.map((p) => bdg(p.loaded !== false && p.enabled !== false ? 'info' : 'muted', `${p.label || p.name || P_MAP[p.id] || p.id}${p.rx_matched > 0 ? ` · ${p.rx_matched}` : ''}`)))
+        protos.filter((p) => fttrCap || p.id !== 'zte_oem').length
+          ? row(6, h('span', { class: 'hint' }, '已加载协议：'), ...protos.filter((p) => fttrCap || p.id !== 'zte_oem').map((p) => bdg(p.loaded !== false && p.enabled !== false ? 'info' : 'muted', `${p.label || p.name || P_MAP[p.id] || p.id}${p.rx_matched > 0 ? ` · ${p.rx_matched}` : ''}`)))
           : cls('hint', '协议模块在组网引擎运行后按需加载。')))
   );
   const syncArch = () => { liveEl(zOnly).style.display = liveEl(archS).value === 'prplmesh' ? 'none' : ''; };
@@ -137,9 +140,14 @@ export function buildMeshSettingsSections(ctx, d, { arch, isPrpl, eng, protos, r
       }
       if (archVal !== 'prplmesh') {
         Object.assign(body, {
-          blind_plug_wan: liveEl(blC).checked, oem_direct_pair: liveEl(oemC).checked,
-          wps_gate_1905: liveEl(wpsC).checked, fttr_auto_enroll: liveEl(ftAutoC).checked,
-          fttr_cascade: liveEl(ftCascC).checked, ubus_user: liveEl(uUsrI).value.trim() || 'root',
+          blind_plug_wan: liveEl(blC).checked,
+          wps_gate_1905: liveEl(wpsC).checked,
+          ubus_user: liveEl(uUsrI).value.trim() || 'root',
+          ...(fttrCap ? {
+            oem_direct_pair: liveEl(oemC).checked,
+            fttr_auto_enroll: liveEl(ftAutoC).checked,
+            fttr_cascade: liveEl(ftCascC).checked,
+          } : {}),
         });
         if (liveEl(uPasI).value) body.ubus_pass = liveEl(uPasI).value;
         else if (liveEl(clrU).checked) body.clear_ubus_pass = true;
@@ -193,7 +201,7 @@ export function buildMeshSettingsSections(ctx, d, { arch, isPrpl, eng, protos, r
 
     const guestFields = cls('grid-2', fld('访客 Wi-Fi 名称 (SSID)', guestSsidI), fld('访客 Wi-Fi 密码', guestKeyI, '留空保持原密码不变'));
     const iotFields = cls('grid-2', fld('IoT Wi-Fi 名称 (SSID)', iotSsidI), fld('IoT Wi-Fi 密码', iotKeyI, '留空保持原密码不变'));
-    const aclListBox = fld('MAC 访问控制列表', aclMacsTa, '从光猫单频段最多应用前 32 条（双频合计 64 条）');
+    const aclListBox = fld('MAC 访问控制列表', aclMacsTa, fttrCap ? '从光猫单频段最多应用前 32 条（双频合计 64 条）' : '子节点单频段最多应用前 32 条（双频合计 64 条）');
     const syncAcdVis = () => {
       liveEl(guestFields).style.display = liveEl(guestEnC).checked ? '' : 'none';
       liveEl(iotFields).style.display = liveEl(iotEnC).checked ? '' : 'none';
@@ -255,7 +263,7 @@ export function buildMeshSettingsSections(ctx, d, { arch, isPrpl, eng, protos, r
     });
 
     const acdBody = cls('stack',
-      swRow('开启全屋多网络高级同步', '开启后向从光猫及子节点同步访客/IoT 网络、隐藏名称、MAC 访问控制、Beacon 间隔与功率百分比', acdC),
+      swRow('开启全屋多网络高级同步', fttrCap ? '开启后向从光猫及子节点同步访客/IoT 网络、隐藏名称、MAC 访问控制、Beacon 间隔与功率百分比' : '开启后向全屋子节点同步访客/IoT 网络、隐藏名称、MAC 访问控制、Beacon 间隔与功率百分比', acdC),
       h('div', { class: 'rf-band-col' }, swRow('访客 Wi-Fi (2.4G + 5G)', '为来访设备提供独立访客网络同步下发至子节点', guestEnC), guestFields),
       h('div', { class: 'rf-band-col' }, swRow('IoT 物联网专网 (2.4G)', '为智能家居设备下发独立 2.4G IoT SSID', iotEnC), iotFields),
       swRow('隐藏主 Wi-Fi 广播', '主网络不广播 SSID，仅已知设备连接', hiddenC),
@@ -265,9 +273,9 @@ export function buildMeshSettingsSections(ctx, d, { arch, isPrpl, eng, protos, r
         cls('grid-2',
           fld('Beacon 广播间隔 (ms)', beaconI, '范围 20–1000 ms，默认 100 ms'),
           fld('全屋最大级联跳数', maxHopI, '范围 1–8 跳，默认 4'),
-          fld('2.4G 发射功率百分比 (%)', txp2gI, '0 = 跟随从猫默认，1–100%'),
-          fld('5G 发射功率百分比 (%)', txp5gI, '0 = 跟随从猫默认，1–100%'))),
-      spr(8, h('span', { class: 'hint' }, localIsAgent ? '当前本机为 Agent 模式，仅主路由可修改高级同步策略。' : '保存后将自动推送至在线从光猫与子节点。'), acdSaveB)
+          fld('2.4G 发射功率百分比 (%)', txp2gI, '0 = 跟随节点默认，1–100%'),
+          fld('5G 发射功率百分比 (%)', txp5gI, '0 = 跟随节点默认，1–100%'))),
+      spr(8, h('span', { class: 'hint' }, localIsAgent ? '当前本机为 Agent 模式，仅主路由可修改高级同步策略。' : fttrCap ? '保存后将自动推送至在线从光猫与子节点。' : '保存后将自动推送至在线组网子节点。'), acdSaveB)
     );
 
     if (asCards) {

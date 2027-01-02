@@ -4,7 +4,7 @@
 
 import { h } from './dom.js';
 
-export const RX_OPTICAL_SPEC = Object.freeze({
+const RX_OPTICAL_SPEC = Object.freeze({
   minDbm: -32,
   maxDbm: -5,
   spanDb: 27,
@@ -22,7 +22,7 @@ export const RX_OPTICAL_SPEC = Object.freeze({
   ]),
 });
 
-export const DOWNSTREAM_LOSS_SPEC = Object.freeze({
+const DOWNSTREAM_LOSS_SPEC = Object.freeze({
   okMaxDb: 25,
   warnMaxDb: 28,
 });

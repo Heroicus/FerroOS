@@ -473,35 +473,6 @@ pub(crate) fn publish_tx_state_event_full(
     });
 }
 
-#[allow(dead_code, clippy::too_many_arguments)]
-pub(crate) fn publish_tx_state_event(
-    sse: &Arc<SseBus>,
-    tx_kind: &str,
-    tx_id: &str,
-    phase: &str,
-    head_gen: u64,
-    pending_gen: Option<u64>,
-    deadline_remaining_s: u64,
-    drift_detected: bool,
-    cap_rev: &str,
-) {
-    publish_tx_state_event_full(
-        sse,
-        tx_kind,
-        tx_id,
-        phase,
-        head_gen,
-        pending_gen,
-        deadline_remaining_s,
-        crate::infra::tx::DEFAULT_TX_TIMEOUT_SECS,
-        drift_detected,
-        &[],
-        None,
-        None,
-        cap_rev,
-    );
-}
-
 // ---------------------------------------------------------------------------
 // Unified Multi-Domain Transaction Endpoints (`/api/tx/*`, `/api/network/tx/*`)
 // backed by `crate::infra::tx` (with transitional legacy `wan_mode` compat)
@@ -1626,43 +1597,6 @@ pub fn handle_wan_flush(
         policy_generation: 1,
         observed_wanid_mask: 0,
     };
-
-    // Invoke real Patch 749 `/dev/zx279133-ctl` ioctl ONLY on ZX279133 hardware;
-    // on non-ZTE platforms (e.g. Banana Pi BPI-R4 `mtk_wed`) skip cleanly with zero errors.
-    if !board.is_zx279133() {
-        let now_ms = monotonic_ms();
-        let receipt = Receipt5D {
-            config_saved: true,
-            runtime_applied: true,
-            hw_programmed: HwProgrammed::NotApplicable,
-            evidence_verified: EvidenceLevel::Direct,
-            rollback_ready: true,
-            stage: ExecutionStage::Observed,
-            health: HealthStatus::Healthy,
-            evidence: EvidenceLevel::Direct,
-            freshness: Freshness::Fresh,
-            support: board.board_maturity,
-            sampled_mono_ms: now_ms,
-            ttl_ms: 2000,
-            summary: format!(
-                "ZX279133 Patch 749 NPU flush not applicable on {} ({})",
-                board.board_id, board.npu_backend
-            ),
-        };
-        let mut w = JsonWriter::with_capacity(512);
-        w.begin_obj();
-        w.kv_bool("ok", true);
-        w.kv_str("board_id", &board.board_id);
-        w.kv_str("compatible", &board.compatible);
-        w.kv_str("logical_wan", &logical_wan);
-        w.kv_str("convergence", "not_applicable");
-        w.kv_u64("matched", 0);
-        w.kv_u64("flushed", 0);
-        w.key("receipt");
-        receipt.write_json(&mut w);
-        w.end_obj();
-        return HttpResponse::json(200, w.into_string());
-    }
 
     let ctl = LinuxNpuCtl::new();
     let now_ms = monotonic_ms();
@@ -2942,7 +2876,7 @@ pub fn handle_fttr_status(sysroot: Option<&Path>, board: &BoardCapabilities) -> 
 }
 
 /// Execute FTTR Mini-OLT / laser safety control action (`start` | `stop` | `laser_on` | `laser_off` | `{enabled: bool}`).
-/// Wired by `server.rs` via `handle_fttr_laser_req`; legacy `handle_fttr_laser` preserved for compatibility.
+/// Wired by `server.rs` via `handle_fttr_laser_req`.
 pub fn handle_fttr_laser_req(
     req: &HttpRequest,
     sysroot: Option<&Path>,
@@ -2959,14 +2893,6 @@ pub fn handle_fttr_laser_req(
     });
     let auto_mesh = extract_json_bool(body_str, "auto_mesh").unwrap_or(true);
     execute_fttr_laser_action_with_opts(&action, auto_mesh, sysroot, board, request_id)
-}
-
-pub fn handle_fttr_laser(
-    sysroot: Option<&Path>,
-    board: &BoardCapabilities,
-    request_id: &str,
-) -> HttpResponse {
-    execute_fttr_laser_action_with_opts("status", false, sysroot, board, request_id)
 }
 
 fn execute_fttr_laser_action_with_opts(

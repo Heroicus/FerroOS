@@ -1,86 +1,69 @@
 // SPDX-License-Identifier: GPL-2.0-only
-import { h, patchChildren, renderBadge, renderCard, createAutoRefresh } from '../../lib/ui-kit.js';
+import { h, patchChildren, renderCard, createAutoRefresh } from '../../lib/ui-kit.js';
 import { isTxPending } from '../../lib/api.js';
 import { createRing, offloadPercent } from '../../lib/ring.js';
 import { renderBespokeSvg } from '../../lib/bespoke-svgs.js';
+import { renderUiIconSvg } from '../../lib/icons.js';
+import { hasNpu, isZxNpu, offloadKind, cryptoKind, hasHwCrypto } from '../../lib/caps.js';
 
 const endpoint = '/api/traffic/npu';
 const count = n => Number.isSafeInteger(n) && n >= 0 ? n.toLocaleString('en-US') : '—';
 const nonNegInt = n => (Number.isSafeInteger(n) && n >= 0 ? n : null);
 
-function buildSecUdpNodes(su) {
-  const enabled = su.enabled === true;
-  const direct = su.direct_avail === true;
-  const dbBatch = su.db_batch_ok === true;
-  const linkOps = su.link_ops === true;
-  const tx = nonNegInt(su.tx_pkts);
-  const rx = nonNegInt(su.rx_pkts);
-  const zc = nonNegInt(su.zc_inplace);
-  const icv = nonNegInt(su.icv_err);
-  const rep = nonNegInt(su.replay_drop);
-  const submits = nonNegInt(su.db_batch_submits);
-  const fallback = nonNegInt(su.fallback);
-  const kid = nonNegInt(su.active_kid);
-  const tone = !enabled ? 'muted' : (icv > 0 ? 'danger' : direct ? 'ok' : 'warn');
-  const badgeTxt = !enabled ? '待机' : direct ? '直通运行中' : '软件回退';
-  const metaTxt = [
-    kid != null ? `密钥槽 #${kid}` : '',
-    dbBatch ? '批量门铃' : '',
-    fallback > 0 ? `回退 ${count(fallback)} 包` : '',
-  ].filter(Boolean).join(' · ') || '硬件直通通道';
-  const directSub = [
-    dbBatch ? '批量门铃已启' : '',
-    linkOps ? '直连链路就绪' : '',
-  ].filter(Boolean).join(' · ') || (enabled ? '通道在线' : '按需待机');
-  const mkTile = (label, val, sub, danger = false) => h('div', { class: 'metric-cell', 'data-key': label },
-    h('span', { class: 't-caption t-muted' }, label),
-    h('strong', { class: `mono t-body${danger ? ' t-danger' : ''}` }, val),
-    h('span', { class: 't-caption t-muted' }, sub));
-  return [
-    h('div', { class: 'spread', style: { gap: '8px', flexWrap: 'wrap' } },
-      h('div', { class: 'row', style: { gap: '8px' } },
-        h('strong', { class: 't-caption' }, 'BTTL 硬件零拷贝隧道'),
-        renderBadge(tone, badgeTxt, enabled && direct)),
-      h('span', { class: 'mono t-caption t-muted' }, metaTxt)),
-    h('div', { class: 'grid-4' },
-      mkTile('直通状态', enabled ? (direct ? '硬件直通' : '软件回退') : '待机中', directSub),
-      mkTile('收发包', `↑${count(tx)} / ↓${count(rx)}`, tx != null && rx != null ? `合计 ${count(tx + rx)} 包` : '等待流量样本'),
-      mkTile('原地零拷贝', zc == null ? '—' : `${count(zc)} 包`, submits != null ? `批量提交 ${count(submits)} 次` : '免拷贝原地加解密'),
-      mkTile('校验/重放拦截', `${count(icv)} / ${count(rep)}`, icv > 0 ? '存在校验失败' : rep > 0 ? '已拦截重放包' : '零异常拦截', Boolean(icv > 0))),
-  ];
-}
-
 export function createNpuPanel(ctx, initial, readOnly) {
-  const ring = createRing('硬件转发率', ['mint']);
+  const initCaps = {
+    ...(ctx?.board?.capabilities || ctx?.store?.getState?.()?.capabilities || {}),
+    ...(initial?.npu_backend ? { npu_backend: initial.npu_backend } : {}),
+    ...(initial?.crypto_backend ? { crypto_backend: initial.crypto_backend } : {}),
+  };
+  const ring = createRing(hasNpu(initCaps) ? '硬件转发率' : '流表快转率', ['mint']);
   const flows = h('span'), bttl = h('strong'), errors = h('span'), capacity = h('strong');
-  const flowLbl = h('b', null, 'ZCAM 硬件流表'), secLbl = h('b', null, 'BTTL SEC');
-  const capability = h('span', { class: 'badge', title: '0x0f FLOW_OP' });
+  const flowLbl = h('b'), secLbl = h('b');
+  const titleIconSlot = h('span', { class: 'row-xs' });
+  const titleText = h('span');
+  const capability = h('span', { class: 'badge', title: '流表规则控制状态' });
   const status = h('span', { class: 'npu-mode', 'aria-live': 'polite' });
+  const switchTitle = h('b');
+  const switchSub = h('span');
   const toggle = h('input', { class: 'apple-switch', type: 'checkbox', role: 'switch',
-    'aria-label': 'NPU 隧道加速', 'data-mutates-hw': 'true', disabled: true });
+    'aria-label': isZxNpu(initCaps) ? 'NPU 隧道加速' : '隧道流表加速', 'data-mutates-hw': 'true', disabled: true });
   const item = (lblNode, value, extra) => h('div', { class: 'npu-counter' }, lblNode, value, extra);
   const body = h('div', { class: 'npu-instruments' },
     ring.el, item(flowLbl, capacity, flows), item(secLbl, bttl, errors),
     h('label', { class: 'npu-switch' },
-      h('span', null, h('b', null, 'NPU 隧道加速'), h('span', null, 'IPsec · XFRM 软件流表'), status), toggle));
-  const secUdpHost = h('div', { class: 'npu-sec-udp stack stack-sm', hidden: true });
+      h('span', null, switchTitle, switchSub, status), toggle));
   const panel = renderCard(
     h('div', { class: 'spread' },
-      h('h3', { class: 'row', style: { gap: '7px' } },
-        renderBespokeSvg('npu-zx279133', { width: 18, style: { '--fo-accent': 'var(--accent)' } }),
-        '转发与隧道'),
+      h('h3', { class: 'row-sm' }, titleIconSlot, titleText),
       capability),
-    h('div', null, body, secUdpHost), null, 'npu-panel');
-  let data = initial, saving = false, revision = 0;
+    body, null, 'npu-panel');
+  let data = initial, saving = false, revision = 0, lastRefreshAt = 0;
   const replay = () => readOnly || ctx.api.isReplayMode?.() || ctx.store.getState().viewMode === 'replay';
   function paint() {
     const d = data || {};
-    const caps = ctx?.board?.capabilities || {};
-    const npuBackend = String(d.npu_backend || caps.npu_backend || 'zx279133');
-    const cryptoBackend = String(d.crypto_backend || caps.crypto_backend || 'bttl_sec');
+    const baseCaps = ctx?.board?.capabilities || ctx?.store?.getState?.()?.capabilities || {};
+    const effCaps = {
+      ...baseCaps,
+      ...(d.npu_backend ? { npu_backend: d.npu_backend } : {}),
+      ...(d.crypto_backend ? { crypto_backend: d.crypto_backend } : {}),
+    };
+    const npuBackend = offloadKind(effCaps);
+    const cryptoBackend = cryptoKind(effCaps);
+    const zxNpu = isZxNpu(effCaps);
+    const npuOn = hasNpu(effCaps);
+    patchChildren(titleIconSlot, [
+      zxNpu
+        ? renderBespokeSvg('npu-zx279133', { width: 18, style: { '--fo-accent': 'var(--accent)' } })
+        : renderUiIconSvg('bolt', 18),
+    ]);
+    titleText.textContent = npuOn ? '硬件转发与隧道加速' : '流表快转与加解密状态';
+    switchTitle.textContent = zxNpu ? 'NPU 隧道加速' : npuOn ? '硬件隧道加速' : '隧道流表加速';
+    switchSub.textContent = npuOn ? 'IPsec · XFRM 隧道流表' : 'IPsec · XFRM 快速转发';
+    toggle.setAttribute('aria-label', zxNpu ? 'NPU 隧道加速' : '隧道流表加速');
     flowLbl.textContent = npuBackend === 'mtk_wed' ? 'MTK PPE / WED'
       : npuBackend === 'rtl9617c_pe' ? 'RTL9617C PE 流表'
       : npuBackend === 'software_flowtable' ? 'Linux 流表卸载'
+      : npuBackend === 'none' ? '内核路由转发'
       : 'ZCAM 硬件流表';
     secLbl.textContent = cryptoBackend === 'aes_ni' ? 'AES-NI 硬解'
       : cryptoBackend === 'armv8_ce' ? 'ARMv8-CE 硬解'
@@ -97,32 +80,79 @@ export function createNpuPanel(ctx, initial, readOnly) {
       : pending ? '等待确认' : on ? '已开启' : !d.flow_offloading ? '请先开启软件流量卸载'
       : blocked ? '隧道流表已停用' : '已关闭';
     const ready = d.flowtable_present !== false && !d.flowtable_warming && d.flowtable_total > 0;
-    const pct = ready ? offloadPercent(npuBackend === 'software_flowtable' ? (d.flowtable_sw ?? d.flowtable_hw) : d.flowtable_hw, d.flowtable_total) : null;
+    const pct = ready ? offloadPercent(npuBackend === 'software_flowtable' || npuBackend === 'none' ? (d.flowtable_sw ?? d.flowtable_hw) : d.flowtable_hw, d.flowtable_total) : null;
     ring.update(pct);
-    if (npuBackend === 'mtk_wed' && d.mtk_wed) {
-      capacity.textContent = `${count(d.mtk_wed.ppe_bind_entries)} 条`;
-      flows.textContent = d.mtk_wed.wed_enabled ? 'WED 无线卸载已启用' : 'PPE 硬件流表在线';
-    } else if (npuBackend === 'software_flowtable') {
-      capacity.textContent = d.flowtable_total ? `${count(d.flowtable_sw ?? 0)} / ${count(d.flowtable_total)}` : '—';
-      flows.textContent = 'nf_flowtable 软件卸载';
+    if (npuBackend === 'mtk_wed') {
+      if (d.mtk_wed) {
+        capacity.textContent = `${count(d.mtk_wed.ppe_bind_entries)} 条`;
+        flows.textContent = d.mtk_wed.wed_enabled ? 'WED 无线卸载已启用' : 'PPE 硬件流表在线';
+      } else {
+        capacity.textContent = d.flowtable_total ? `${count(d.flowtable_hw ?? 0)} / ${count(d.flowtable_total)}` : '—';
+        flows.textContent = pct == null ? 'PPE 硬件流表就绪' : `硬件转发 ${d.flowtable_hw} / ${d.flowtable_total}`;
+      }
+    } else if (npuBackend === 'software_flowtable' || npuBackend === 'none') {
+      capacity.textContent = d.flowtable_total ? `${count(d.flowtable_sw ?? d.flowtable_hw ?? 0)} / ${count(d.flowtable_total)}` : '—';
+      flows.textContent = npuBackend === 'none' ? '标准内核转发' : pct != null ? 'nf_flowtable 快速转发生效' : 'nf_flowtable 软件卸载';
     } else {
       capacity.textContent = d.zcam_used == null || !d.zcam_capacity ? '—' : d.zcam_used + ' / ' + d.zcam_capacity;
       flows.textContent = d.zcam_ready === false ? '硬件未就绪' : pct == null ? '等待转发样本'
         : '硬件转发 ' + d.flowtable_hw + ' / ' + d.flowtable_total;
     }
-    bttl.textContent = d.bttl_hw_packets == null ? '—' : count(d.bttl_hw_packets) + ' 包';
-    errors.textContent = [d.bttl_active ? '硬解在线' : d.bttl_present ? '待命' : d.bttl_present === false ? '未启用' : '未采集',
-      d.bttl_hw_errors == null ? '' : count(d.bttl_hw_errors) + ' 错'].filter(Boolean).join(' · ');
-    errors.className = d.bttl_hw_errors > 0 ? 't-danger' : '';
-    const available = d.flow_op_available;
-    capability.className = 'badge badge-' + (available === true ? 'ok' : 'muted');
-    capability.textContent = 'FLOW_OP ' + (available === true ? '可用' : available === false ? '不支持' : '待确认');
     const secUdp = d.sec_udp && typeof d.sec_udp === 'object' ? d.sec_udp : null;
-    secUdpHost.hidden = !secUdp;
-    patchChildren(secUdpHost, secUdp ? buildSecUdpNodes(secUdp) : []);
+    const directPkts = nonNegInt(d.crypto_hw_packets ?? d.bttl_hw_packets);
+    const directErrs = nonNegInt(d.crypto_hw_errors ?? d.bttl_hw_errors);
+    const secActive = d.crypto_active ?? d.bttl_active;
+    const secPresent = d.crypto_hw_present ?? d.crypto_present ?? d.bttl_present;
+    const secUdpTx = secUdp ? nonNegInt(secUdp.tx_pkts) : null;
+    const secUdpRx = secUdp ? nonNegInt(secUdp.rx_pkts) : null;
+    const secUdpPkts = secUdpTx != null || secUdpRx != null ? (secUdpTx ?? 0) + (secUdpRx ?? 0) : null;
+    const secUdpIcv = secUdp ? nonNegInt(secUdp.icv_err) : null;
+    const useSecUdpCounters =
+      cryptoBackend === 'bttl_sec' &&
+      !secActive &&
+      (directPkts == null || directPkts === 0) &&
+      Boolean(secUdp && (secUdp.enabled === true || secUdpPkts != null));
+
+    const secPkts = useSecUdpCounters ? secUdpPkts : directPkts;
+    const secErrs = directErrs != null ? directErrs : (useSecUdpCounters ? secUdpIcv : null);
+    const hwCapReady = cryptoBackend !== 'bttl_sec' && (secPresent === true || (secPresent !== false && hasHwCrypto(effCaps)));
+    const secStateText = useSecUdpCounters
+      ? (secUdp.enabled ? (secUdp.direct_avail ? '直通在线' : '软件回退') : '按需待机')
+      : cryptoBackend !== 'bttl_sec'
+        ? (secActive ? '硬解在线'
+          : secPresent === false ? '未启用'
+          : hwCapReady ? '硬件就绪' : '软件加密')
+        : (secActive ? '硬解在线' : secPresent ? '待命' : secPresent === false ? '未启用' : '待采集');
+
+    bttl.textContent = secPkts == null ? (hwCapReady ? '指令集就绪' : '—') : `${count(secPkts)} 包`;
+    errors.textContent = [
+      secStateText,
+      secErrs != null ? `${count(secErrs)} 错` : (hwCapReady && secPkts == null ? '内核加解密可用' : ''),
+    ].filter(Boolean).join(' · ');
+    errors.className = (secErrs ?? 0) > 0 ? 't-danger' : '';
+
+    const available = d.flow_op_available;
+    const showCap = zxNpu || available != null || d.flowtable_warming === true;
+    capability.hidden = !showCap;
+    if (showCap) {
+      if (npuBackend === 'software_flowtable' || npuBackend === 'none') {
+        capability.className = 'badge badge-' + (available === true ? 'ok' : 'info');
+        capability.textContent = available === true ? '流表快转已激活' : d.flowtable_warming ? '流表同步中' : '软件流表就绪';
+        capability.title = 'Linux nf_flowtable 软件快速转发';
+      } else {
+        capability.className = 'badge badge-' + (available === true ? 'ok' : 'muted');
+        capability.textContent = available === true
+          ? '硬件流表规则可用'
+          : available === false
+            ? '流表规则暂不支持'
+            : d.flowtable_warming ? '流表规则同步中' : '规则状态待确认';
+        capability.title = '0x0f 硬件流表控制接口 (FLOW_OP)';
+      }
+    }
   }
   async function refresh() {
     if (replay() || saving) return;
+    lastRefreshAt = Date.now();
     const id = ++revision;
     const fresh = await ctx.api.get(endpoint).catch(() => null);
     if (id === revision && !saving) { data = fresh; paint(); }
@@ -152,8 +182,20 @@ export function createNpuPanel(ctx, initial, readOnly) {
     else refresh();
   });
   panel._cleanup = () => { ++revision; unsubscribe?.(); };
-  // qos.delta does not carry ZCAM or BTTL counters. Refresh only while this
-  // page is visible, without rebuilding the user's unsaved SQM controls.
-  if (!readOnly) createAutoRefresh({ root: panel, ctx, onTick: refresh, intervalMs: 6000 });
+  // qos.delta does not carry ZCAM/BTTL counters, so Piggyback throttled sync on qos.delta
+  // while SSE is active and fall back to a low-frequency 15s poll only when SSE is disconnected.
+  if (!readOnly) {
+    createAutoRefresh({
+      root: panel,
+      ctx,
+      event: 'qos.delta',
+      onData: () => {
+        if (!panel.isConnected || Date.now() - lastRefreshAt < 12000) return;
+        refresh();
+      },
+      onTick: refresh,
+      intervalMs: 15000,
+    });
+  }
   return panel;
 }

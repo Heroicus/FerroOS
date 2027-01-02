@@ -1216,6 +1216,43 @@ fn reload_runtime_cfg(ctx: &mut PondCtx, shm: &mut Option<ShmEngine>, pon_cfg_pa
     shm_refresh(ctx, shm, monotonic_ms(), true);
 }
 
+/// Cap `poll()` sleep while EPON OAM is active so 1s IEEE 802.3ah keepalives,
+/// 5s `lost_link_timer` checks, and discovery/auth fallbacks are never delayed
+/// by idle 10s LED/SHM timers.
+fn epon_poll_timeout_cap_ms(rt: &zte_pon_core::types::PonRuntimeState, now_ms: u64) -> Option<i32> {
+    if !rt.cfg.enabled || !mode_is_epon(rt.cfg.pon_mode) {
+        return None;
+    }
+    let mut cap_ms: u64 = 1_000;
+    if rt.next_oam_keepalive_ms != 0 {
+        cap_ms = cap_ms.min(rt.next_oam_keepalive_ms.saturating_sub(now_ms).max(1));
+    }
+    if rt.oam_remote_seen && rt.oam_last_rx_ms != 0 {
+        let lost_due = rt.oam_last_rx_ms.saturating_add(5_000);
+        cap_ms = cap_ms.min(lost_due.saturating_sub(now_ms).max(1));
+    }
+    if rt.oam_remote_stable
+        && !rt.oam_discovery_complete
+        && !rt.oam_ctc_supported
+        && rt.oam_remote_stable_ms != 0
+    {
+        let ieee_due = rt.oam_remote_stable_ms.saturating_add(3_000);
+        cap_ms = cap_ms.min(ieee_due.saturating_sub(now_ms).max(1));
+    }
+    if rt.last_onu_state >= 5
+        && !rt.oam_remote_seen
+        && !rt.service_ready
+        && rt.epon_o5_since_ms != 0
+    {
+        let zombie_due = rt
+            .epon_o5_since_ms
+            .saturating_add(15_000)
+            .max(rt.next_epon_rereg_ms);
+        cap_ms = cap_ms.min(zombie_due.saturating_sub(now_ms).max(1));
+    }
+    Some(cap_ms.clamp(1, 1_000) as i32)
+}
+
 /// Entrypoint for `zte-pond` daemon (and `zte-pondctl` / `--ctl` client; C-style `argv`).
 pub fn main_zte_pond(args: &[String]) -> i32 {
     STOP_FLAG.store(false, Ordering::Relaxed);
@@ -1459,6 +1496,9 @@ pub fn main_zte_pond(args: &[String]) -> i32 {
                     timeout_ms = diff.max(1) as i32;
                 }
             }
+        }
+        if let Some(epon_cap_ms) = epon_poll_timeout_cap_ms(&ctx.rt, now_ms) {
+            timeout_ms = timeout_ms.min(epon_cap_ms).max(1);
         }
 
         if sig_fds[0] >= 0 {
@@ -2339,7 +2379,7 @@ mod tests {
         assert_eq!(rereg_calls, 3);
 
         // 2. Shared rate limit guard blocks 4th request across EPON -> GPON OMCI.
-        ctx.cfg.pon_mode = ZTE_PON_MODE_EPON;
+        ctx.cfg.pon_mode = zte_sys::uapi_pon::ZTE_PON_MODE_EPON;
         ctx.last_onu_state = 5;
         ctx.channel_available = true;
         let mut tr = DummyOamTx(now);
@@ -2382,7 +2422,7 @@ mod tests {
 
         // 3. After rate-limit window expires, EPON ResetONU is allowed again.
         now += ZTE_OLT_REBOOT_WINDOW_MS;
-        ctx.cfg.pon_mode = ZTE_PON_MODE_EPON;
+        ctx.cfg.pon_mode = zte_sys::uapi_pon::ZTE_PON_MODE_EPON;
         ctx.last_onu_state = 5;
         let mut tr = DummyOamTx(now);
         oam_process_frame_with(&mut ctx.rt, &mut tr, &make_ctc_set(0xc9, 0x0001, 0x80));
@@ -2492,7 +2532,7 @@ mod tests {
 
         // 8. Live GET_EPON_INFO (registered != 0 and matching llid_idx) is required BEFORE consuming allow().
         ctx.pon_fd = 42;
-        ctx.cfg.pon_mode = ZTE_PON_MODE_EPON;
+        ctx.cfg.pon_mode = zte_sys::uapi_pon::ZTE_PON_MODE_EPON;
         ctx.kernel_info_valid = true;
         ctx.last_onu_state = 5;
         ctx.last_state_seq = 9;
@@ -2537,5 +2577,46 @@ mod tests {
         sync_epon_reset_request(&mut ctx, now + 20_200);
         assert_eq!(ctx.olt_reboot_due_ms, now + 20_700);
         assert_eq!(ctx.olt_reboot_snapshot.unwrap().state_seq, 10);
+    }
+
+    #[test]
+    fn epon_active_caps_poll_timeout_to_at_most_1s_and_imminent_deadlines() {
+        let mut ctx = PondCtx::new_boxed();
+        ctx.cfg.enabled = true;
+
+        // Non-EPON modes (e.g., GPON) are uncapped by EPON OAM guard.
+        ctx.cfg.pon_mode = ZTE_PON_MODE_GPON;
+        assert_eq!(epon_poll_timeout_cap_ms(&ctx.rt, 10_000), None);
+
+        // Active EPON with `service_ready=true` and open `oam_fd` MUST still cap <= 1000ms
+        // so 1s keepalives and 5s lost_link timers are never skipped during 10s LED idle sleeps.
+        ctx.cfg.pon_mode = zte_sys::uapi_pon::ZTE_PON_MODE_EPON;
+        ctx.service_ready = true;
+        ctx.oam_fd = 17;
+        ctx.oam_remote_seen = true;
+        ctx.oam_last_rx_ms = 9_500;
+        ctx.next_oam_keepalive_ms = 12_000;
+        assert_eq!(epon_poll_timeout_cap_ms(&ctx.rt, 10_000), Some(1_000));
+
+        // Imminent 1s keepalive due in 350ms tightens cap to 350ms.
+        ctx.next_oam_keepalive_ms = 10_350;
+        assert_eq!(epon_poll_timeout_cap_ms(&ctx.rt, 10_000), Some(350));
+
+        // Imminent 5s lost_link_timer expiry due in 200ms tightens cap to 200ms.
+        ctx.next_oam_keepalive_ms = 15_000;
+        assert_eq!(epon_poll_timeout_cap_ms(&ctx.rt, 14_300), Some(200));
+
+        // Zombie-O5 guard approaching at +15_000ms tightens cap cleanly when < 1s away.
+        ctx.service_ready = false;
+        ctx.oam_remote_seen = false;
+        ctx.next_oam_keepalive_ms = 0;
+        ctx.last_onu_state = 5;
+        ctx.epon_o5_since_ms = 10_000;
+        ctx.next_epon_rereg_ms = 0;
+        assert_eq!(epon_poll_timeout_cap_ms(&ctx.rt, 24_600), Some(400));
+
+        // Disabled PON returns None.
+        ctx.cfg.enabled = false;
+        assert_eq!(epon_poll_timeout_cap_ms(&ctx.rt, 10_000), None);
     }
 }

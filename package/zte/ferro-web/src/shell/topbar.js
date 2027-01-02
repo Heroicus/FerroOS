@@ -3,6 +3,7 @@
 // ⌘K search, and appearance toggle (zero language switcher, zero redundant desktop logout).
 
 import { overviewLink, optical } from '../lib/link-state.js';
+import { hasPon } from '../lib/caps.js';
 import { h, clearEl as clear, ponInfo, fmtBitRate, renderBadge, renderButton } from '../lib/ui-kit.js';
 import { resolveRouteTitle } from '../lib/router.js';
 import { renderNavIconSvg, renderBrandLogoSvg, renderUiIconSvg } from '../lib/icons.js';
@@ -37,12 +38,21 @@ export function createTopbarController({
   function patchTopbarLive(st) {
     if (!isShellMounted() || !tbStatusEl) return;
     const home = st.overview?.home || null;
+    const caps = st.capabilities || st.overview?.capabilities || null;
     const link = overviewLink(home || {}, st.circuitVerdict);
     const netUp = link.up;
-    const pon = home?.pon || {};
-    const pi = ponInfo(pon);
-    const reg = optical(pon, pi);
-    const ponState = home ? `${pi.short} · ${reg.title}` : '';
+    let secondaryState = '';
+    if (home) {
+      if (hasPon(caps)) {
+        const pon = home.pon || {};
+        const pi = ponInfo(pon);
+        const reg = optical(pon, pi);
+        secondaryState = `${pi.short} · ${reg.title}`;
+      } else {
+        const ifaceLabel = String(link.iface || home.wan?.l2_ifname || '').trim().toUpperCase();
+        secondaryState = ifaceLabel ? `${link.type} · ${ifaceLabel}` : (link.type || '');
+      }
+    }
     const rtt = home?.wan?.rtt_ms;
     const statusText = link.label;
     const nextCls = `tb-status live-sync-pill${link.tone === 'ok' ? '' : link.tone === 'danger' ? ' is-err' : ' is-warn'}`;
@@ -58,8 +68,8 @@ export function createTopbarController({
       }
     }
     if (tbSepEl && tbUptimeEl) {
-      if (ponState) {
-        if (tbUptimeEl.textContent !== ponState) tbUptimeEl.textContent = ponState;
+      if (secondaryState) {
+        if (tbUptimeEl.textContent !== secondaryState) tbUptimeEl.textContent = secondaryState;
         if (tbSepEl.style.display === 'none') tbSepEl.style.display = '';
         if (tbUptimeEl.style.display === 'none') tbUptimeEl.style.display = '';
       } else {

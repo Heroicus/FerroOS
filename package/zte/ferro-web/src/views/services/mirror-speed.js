@@ -14,7 +14,7 @@ export {
 export { createPortMirrorPanel } from './port-mirror.js';
 export { createSpeedtestPanel } from './speedtest.js';
 
-export async function createMirrorSpeedPanels(c, rel) {
+async function createMirrorSpeedPanels(c, rel) {
   const [mRes, sRes] = await Promise.allSettled([
     c.api.get(API_MIRROR),
     c.api.get(API_SPEED),

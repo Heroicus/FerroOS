@@ -256,6 +256,21 @@ fn cleanup_stale_managed_swanctl_only(sysroot: Option<&Path>, cfg: &IpsecGwConfi
     }
 }
 
+/// Converge DNS state and split/global dnsmasq drop-ins inside an offline sysroot.
+/// Updates `/etc/config/dhcp` + `05-google-play-overseas.conf` + restarts when `dhcp` UCI exists,
+/// or updates split/global drop-ins directly in minimal sysroots lacking `/etc/config/dhcp`.
+fn converge_ipsec_dns_offline(root: &Path, cfg: &IpsecGwConfig) -> Result<(), String> {
+    let runner = ferro_ipsec::sys::OfflineSysrootRunner::new(root);
+    let _ = ferro_ipsec::dns::ensure_dhcp_dns_converged(root, cfg, &runner)?;
+    if cfg.route_mode == "global" {
+        let _ = ferro_ipsec::dns::remove_cn_domains_for_global_mode(root);
+    } else {
+        let desired = ferro_ipsec::dns::effective_overseas_dns_servers(cfg);
+        ferro_ipsec::dns::sync_google_play_overseas_dropin(root, &desired)?;
+    }
+    Ok(())
+}
+
 /// Collect unified tunnel & transparent-proxy alerts (100% zero-fork filesystem/proc read)
 /// shared verbatim by `GET /api/overview`, `GET /api/security/ipsec-gw`, and SSE.
 pub(crate) fn collect_network_alerts(sysroot: Option<&Path>) -> Vec<JsonValue> {
@@ -639,49 +654,75 @@ pub fn handle_security_ipsec_gw_post(
                 Ok(c) => c,
                 Err(e) => return HttpResponse::error_json(500, "UCI_READ_ERROR", &e, request_id),
             };
+            let prev_route_mode = cfg.route_mode.clone();
             cfg.route_mode = mode.clone();
+            let route_mode_changed = cfg.route_mode != prev_route_mode;
             let rendered = match render_ipsec_uci_for_cfg(root, &cfg) {
                 Ok(r) => r,
                 Err(e) => return HttpResponse::error_json(400, "VALIDATION_ERROR", &e, request_id),
             };
             let enabled_live = resolve_in_sysroot(sysroot, "/etc/ipsec-gw/enabled").exists();
-            let mut bundle = TxBundle::new("ipsec_gw")
-                .with_file(TxFileChange::uci(
+            let tx_commit: Option<TxCommitResult> = if enabled_live {
+                let bundle = TxBundle::new("ipsec_gw")
+                    .with_file(TxFileChange::uci(
+                        "ipsec_gw",
+                        "/etc/config/ipsec_gw",
+                        rendered,
+                        0o600,
+                    ))
+                    .with_file(TxFileChange::file(
+                        "/etc/ipsec-gw/enabled",
+                        Vec::new(),
+                        0o644,
+                    ))
+                    .with_hook(ReloadHook::IpsecGw);
+                let tx = match commit_timed_tx(
+                    sysroot,
+                    &bundle,
+                    |f| validate_ipsec_uci(f, sysroot),
+                    || {
+                        if is_live {
+                            ferro_ipsec::cmd_reload_nft_locked(root).map(|_| ())?;
+                            if route_mode_changed {
+                                let runner = ferro_ipsec::sys::RealCmdRunner;
+                                let _ = ferro_ipsec::dns::ensure_dhcp_dns_converged(
+                                    root, &cfg, &runner,
+                                )?;
+                            }
+                        } else if route_mode_changed {
+                            converge_ipsec_dns_offline(root, &cfg)?;
+                        }
+                        Ok(())
+                    },
+                ) {
+                    Ok(t) => t,
+                    Err(e) => return e.to_http_response(request_id),
+                };
+                if let Some(ref reload_err) = tx.reload_error {
+                    let failed_tx_id = tx.tx_id.clone();
+                    let err_msg = reload_err.clone();
+                    drop(ipsec_guard);
+                    let _ = rollback_tx(sysroot, Some(&failed_tx_id), None);
+                    return HttpResponse::error_json(500, "NFT_RELOAD_ERROR", &err_msg, request_id);
+                }
+                Some(tx)
+            } else {
+                let bundle = TxBundle::new("ipsec_gw").with_file(TxFileChange::uci(
                     "ipsec_gw",
                     "/etc/config/ipsec_gw",
                     rendered,
                     0o600,
-                ))
-                .with_hook(ReloadHook::IpsecGw);
-            if enabled_live {
-                bundle = bundle.with_file(TxFileChange::file(
-                    "/etc/ipsec-gw/enabled",
-                    Vec::new(),
-                    0o644,
                 ));
-            }
-            let tx = match commit_timed_tx(
-                sysroot,
-                &bundle,
-                |f| validate_ipsec_uci(f, sysroot),
-                || {
-                    if is_live && enabled_live {
-                        ferro_ipsec::cmd_reload_nft_locked(root).map(|_| ())
-                    } else {
-                        Ok(())
-                    }
-                },
-            ) {
-                Ok(t) => t,
-                Err(e) => return e.to_http_response(request_id),
+                if let Err(e) = apply_sync_bundle(
+                    sysroot,
+                    &bundle,
+                    |f| validate_ipsec_uci(f, sysroot),
+                    || Ok(()),
+                ) {
+                    return e.to_http_response(request_id);
+                }
+                None
             };
-            if let Some(ref reload_err) = tx.reload_error {
-                let failed_tx_id = tx.tx_id.clone();
-                let err_msg = reload_err.clone();
-                drop(ipsec_guard);
-                let _ = rollback_tx(sysroot, Some(&failed_tx_id), None);
-                return HttpResponse::error_json(500, "NFT_RELOAD_ERROR", &err_msg, request_id);
-            }
             let msg = match (mode.as_str(), enabled_live) {
                 ("global", true) => "已切换为全局代理模式并热重载 nftables 路由规则",
                 ("global", false) => "已保存全局代理模式（开启隧道后生效）",
@@ -696,7 +737,7 @@ pub fn handle_security_ipsec_gw_post(
                     Some("set_mode"),
                     Some(is_live),
                     Some(msg),
-                    Some(&tx),
+                    tx_commit.as_ref(),
                 ),
             );
         } else if action != "save" {
@@ -718,6 +759,7 @@ pub fn handle_security_ipsec_gw_post(
     let prev_route_mode = cfg.route_mode.clone();
     let prev_cn_dns = cfg.cn_dns.clone();
     let prev_dns_mode = cfg.dns_mode.clone();
+    let prev_overseas_dns = cfg.overseas_dns.clone();
     let prev_block_dot = cfg.block_dot;
     let prev_force_v4 = cfg.force_overseas_ipv4;
 
@@ -962,6 +1004,9 @@ pub fn handle_security_ipsec_gw_post(
     let nft_changed = cfg.route_mode != prev_route_mode
         || cfg.block_dot != prev_block_dot
         || cfg.force_overseas_ipv4 != prev_force_v4;
+    let dns_converge_needed = cfg.overseas_dns != prev_overseas_dns
+        || cfg.force_overseas_ipv4 != prev_force_v4
+        || cfg.route_mode != prev_route_mode;
     let enabled_live = resolve_in_sysroot(sysroot, "/etc/ipsec-gw/enabled").exists();
 
     let mut tx_commit: Option<TxCommitResult> = None;
@@ -992,6 +1037,12 @@ pub fn handle_security_ipsec_gw_post(
                     if nft_changed {
                         ferro_ipsec::cmd_reload_nft_locked(root)?;
                     }
+                    if dns_converge_needed {
+                        let runner = ferro_ipsec::sys::RealCmdRunner;
+                        let _ = ferro_ipsec::dns::ensure_dhcp_dns_converged(root, &cfg, &runner)?;
+                    }
+                } else if dns_converge_needed {
+                    converge_ipsec_dns_offline(root, &cfg)?;
                 }
                 Ok(())
             },
@@ -1652,6 +1703,58 @@ table inet ipsec_gw {
         assert_eq!(su.get_u64("zc_inplace"), Some(87_500));
         assert_eq!(su.get_u64("fallback"), Some(5));
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ipsec_gw_offline_set_mode_uses_sync_bundle_and_live_save_converges_dns() {
+        let dir = setup_sysroot("dns_set_mode");
+        let board = BoardCapabilities::g100s_17n3();
+
+        // 1. When !enabled_live, set_mode uses apply_sync_bundle (NO pending timed tx!)
+        let _ = fs::remove_file(dir.join("etc/ipsec-gw/enabled"));
+        let r_off = handle_security_ipsec_gw_post(
+            &make_req(r#"{"action":"set_mode","route_mode":"global"}"#),
+            Some(&dir),
+            &board,
+            "sm-off",
+        );
+        assert_eq!(r_off.status, 200, "{}", String::from_utf8_lossy(&r_off.body));
+        let j_off = JsonValue::parse(&String::from_utf8_lossy(&r_off.body)).unwrap();
+        assert_eq!(j_off.get_str("route_mode"), Some("global"));
+        assert_ne!(j_off.get_bool("pending"), Some(true));
+        assert!(j_off.get("tx").is_none(), "offline set_mode must not pop 90s rollback tx");
+        assert!(!crate::infra::tx::tx_status(Some(&dir)).pending);
+
+        // 2. When enabled_live, changing overseas_dns / force_overseas_ipv4 / route_mode converges DNS
+        fs::write(dir.join("etc/ipsec-gw/enabled"), "").unwrap();
+        let mut cfg_init = ferro_ipsec::IpsecGwConfig::default();
+        cfg_init.enabled = true;
+        cfg_init.route_mode = "global".to_string();
+        cfg_init.overseas_dns = vec!["1.1.1.1".to_string()];
+        ferro_ipsec::save_config_locked(&dir, &cfg_init).unwrap();
+        fs::write(
+            dir.join("etc/config/dhcp"),
+            "config dnsmasq\n\toption domainneeded '1'\n",
+        )
+        .unwrap();
+
+        let r_live = handle_security_ipsec_gw_post(
+            &make_req(
+                r#"{"action":"save","route_mode":"split","force_overseas_ipv4":true,"overseas_dns":"8.8.4.4 2606:4700:4700::1111"}"#,
+            ),
+            Some(&dir),
+            &board,
+            "dns-conv-1",
+        );
+        assert_eq!(r_live.status, 200, "{}", String::from_utf8_lossy(&r_live.body));
+        let gp_conf = fs::read_to_string(dir.join("etc/ipsec-gw/dnsmasq.d/05-google-play-overseas.conf")).unwrap();
+        assert!(gp_conf.contains("8.8.4.4"), "must rebuild 05-google-play-overseas.conf: {gp_conf}");
+        assert!(!gp_conf.contains("2606:4700"), "force_overseas_ipv4 must strip IPv6: {gp_conf}");
+        let dhcp_uci = fs::read_to_string(dir.join("etc/config/dhcp")).unwrap();
+        assert!(dhcp_uci.contains("8.8.4.4"), "dhcp dnsmasq must converge to 8.8.4.4: {dhcp_uci}");
+
+        let _ = crate::infra::tx::rollback_tx(Some(&dir), None, None);
         let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -38,7 +38,7 @@ table inet ipsec_gw {
     chain input {
         type filter hook input priority filter; policy accept;
         meta l4proto esp counter accept comment "ipsec-gw-esp"
-        udp sport 4500 udp dport 4500 counter accept comment "ipsec-gw-natt"
+        udp dport 4500 counter accept comment "ipsec-gw-natt"
     }
 
     chain prerouting {

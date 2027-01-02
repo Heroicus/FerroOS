@@ -155,18 +155,30 @@ fn base64_encode(input: &[u8]) -> String {
 }
 
 #[derive(Clone, Debug, Default)]
-struct LiveWgPeer {
-    latest_handshake: u64,
-    rx_bytes: u64,
-    tx_bytes: u64,
+pub(crate) struct LiveWgPeer {
+    pub(crate) latest_handshake: u64,
+    pub(crate) rx_bytes: u64,
+    pub(crate) tx_bytes: u64,
 }
 
 #[derive(Clone, Debug, Default)]
-struct LiveWgIface {
-    public_key: String,
-    rx_bytes: u64,
-    tx_bytes: u64,
-    peers: HashMap<String, LiveWgPeer>,
+pub(crate) struct LiveWgIface {
+    pub(crate) public_key: String,
+    pub(crate) rx_bytes: u64,
+    pub(crate) tx_bytes: u64,
+    pub(crate) peers: HashMap<String, LiveWgPeer>,
+}
+
+/// Read live or sysroot-mocked `wg show all dump` telemetry into an interface -> live state map.
+pub(crate) fn read_live_wg_dump_map(sysroot: Option<&Path>) -> HashMap<String, LiveWgIface> {
+    let dump_text = if let Some(root) = sysroot {
+        fs::read_to_string(root.join("tmp/wg-dump.txt")).unwrap_or_default()
+    } else if Path::new("/usr/bin/wg").exists() {
+        run_capture_clean("/usr/bin/wg", &["show", "all", "dump"]).unwrap_or_default()
+    } else {
+        String::new()
+    };
+    parse_wg_dump(&dump_text)
 }
 
 /// Parse `wg show all dump` output (strictly ignores private-key & preshared-key columns).
@@ -435,15 +447,7 @@ fn render_wireguard_json(
     let raw = fs::read_to_string(&net_path).unwrap_or_default();
     let doc = UciDoc::parse(&raw);
     let installed = resolve_in_sysroot(sysroot, "/usr/bin/wg").exists();
-
-    let dump_text = if let Some(root) = sysroot {
-        fs::read_to_string(root.join("tmp/wg-dump.txt")).unwrap_or_default()
-    } else if installed {
-        run_capture_clean("/usr/bin/wg", &["show", "all", "dump"]).unwrap_or_default()
-    } else {
-        String::new()
-    };
-    let live_map = parse_wg_dump(&dump_text);
+    let live_map = read_live_wg_dump_map(sysroot);
 
     let wg_ifaces: Vec<&UciSection> = doc
         .sections

@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: GPL-2.0-only
 // Pure Left-to-Right Layered DAG Topology Layout Engine (zero DOM dependencies).
 
-export const NODE_W = 216;
-export const NODE_H = 74;
-export const COL_GAP = 92;
-export const ROW_GAP = 22;
-export const PAD_X = 44;
-export const PAD_Y = 38;
+const NODE_W = 216;
+const NODE_H = 74;
+const COL_GAP = 92;
+const ROW_GAP = 22;
+const PAD_X = 44;
+const PAD_Y = 38;
 
 export const TONE_HEX = {
   ok: 'var(--ok)',

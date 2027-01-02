@@ -2,6 +2,11 @@
 // FerroOS 6.5 Pure Topology Graph Builders (Hardware Dataplane + Web Gateway/Tunnel).
 
 import { fmtBitRate, fmtBytes, ponInfo } from '../../lib/ui-kit.js';
+import {
+  hasPon as capHasPon, hasWifi as capHasWifi, hasFttr as capHasFttr,
+  hasMlo as capHasMlo, hasNpu, isZxNpu, offloadKind,
+} from '../../lib/caps.js';
+import { resolveOverviewDeviceName } from './helpers.js';
 
 const arr = (v) => (Array.isArray(v) ? v : []);
 const fmtNum = (n) => {
@@ -29,9 +34,12 @@ export function buildHardwareGraph(hwData, overview, clients, sparkBuf, caps = {
   const pon = hw.pon || home.pon || {};
   const npu = hw.npu || overview?.npu || {};
   const mem = overview?.memory || home.memory || {};
-  const hasPon = caps.has_pon !== false;
-  const hasWifi = caps.has_wifi !== false;
-  const hasFttr = caps.has_fttr !== false;
+  const hasPon = capHasPon(caps);
+  const hasWifi = capHasWifi(caps);
+  const hasFttr = capHasFttr(caps);
+  const _hasNpu = hasNpu(caps);
+  const _isZx = isZxNpu(caps);
+  const _kind = offloadKind(caps);
 
   const pi = ponInfo(pon);
   const wans = arr(hw.wans).length ? arr(hw.wans) : [home.wan || { name: 'wan', up: false }];
@@ -93,16 +101,26 @@ export function buildHardwareGraph(hwData, overview, clients, sparkBuf, caps = {
 
   const coreCol = hasPon ? 2 : 1;
   const hwPct = npu.hw_offload_pct != null ? Number(npu.hw_offload_pct) : null;
-  const model = String(home.device?.model || overview?.board_id || 'FerroOS 主网关').replace(/^(?:ZTE\s+)?ZXEN\s+/i, '');
+  const model = resolveOverviewDeviceName(overview, caps);
   const availMb = mem.available_kb != null ? Math.round(Number(mem.available_kb) / 1024) : null;
+  const fwdLabel = _isZx ? 'NPU 硬解率' : _kind === 'mtk_wed' ? 'PPE 卸载率' : _kind === 'software_flowtable' ? '软件流表' : '内核转发';
+  const coreBadge = !_hasNpu
+    ? (_kind === 'software_flowtable' ? '软件流表' : '内核路由')
+    : hwPct != null ? `${_isZx ? 'NPU' : _kind === 'mtk_wed' ? 'PPE' : '卸载'} ${hwPct}%` : '核心引擎';
+  const coreTone = !_hasNpu ? 'ok' : hwPct == null ? 'info' : hwPct >= 60 ? 'ok' : 'warn';
   nodes.push({
     id: 'hw-core', col: coreCol, title: model,
-    badge: hwPct != null ? `NPU ${hwPct}%` : '核心引擎',
-    tone: hwPct == null ? 'info' : hwPct >= 60 ? 'ok' : 'warn',
+    badge: coreBadge,
+    tone: coreTone,
     subtitle: `↓ ${fmtBitRate(rxBps)} · ↑ ${fmtBitRate(txBps)}`,
-    meta: availMb != null ? `可用内存 ${availMb} MB` : '硬件转发数据面',
+    meta: availMb != null ? `可用内存 ${availMb} MB` : (_hasNpu ? '硬件转发数据面' : '高速路由数据面'),
     route: 'overview/resources',
-    details: [['设备型号', model], ['NPU 硬解率', hwPct != null ? `${hwPct}%` : '待采集'], ['硬件流表', String(npu.ct_hw_offload ?? npu.zcam_used ?? '--')], ['可用内存', availMb != null ? `${availMb} MB` : '--']],
+    details: [
+      ['设备型号', model],
+      [fwdLabel, hwPct != null ? `${hwPct}%` : (_hasNpu ? '待采集' : '已就绪')],
+      ...(_hasNpu ? [['硬件流表', String(npu.ct_hw_offload ?? (_isZx ? npu.zcam_used : undefined) ?? '--')]] : []),
+      ['可用内存', availMb != null ? `${availMb} MB` : '--'],
+    ],
   });
 
   const accessCol = coreCol + 1;
@@ -121,23 +139,24 @@ export function buildHardwareGraph(hwData, overview, clients, sparkBuf, caps = {
 
   if (hasWifi) {
     const wifiUp = hw.wifi?.enabled !== false;
+    const mloOk = capHasMlo(caps);
     nodes.push({
       id: 'hw-wifi', col: accessCol,
-      title: hw.wifi?.mlo ? 'Wi-Fi 7 MLO' : '无线射频接入',
+      title: mloOk && hw.wifi?.mlo ? 'Wi-Fi 7 MLO' : '无线射频接入',
       badge: `${wifiCount} 台`, tone: wifiUp ? (wifiCount > 0 ? 'ok' : 'info') : 'muted',
       subtitle: hw.wifi?.ssid || '2.4G / 5G 双频并发', meta: wifiUp ? '射频运行中' : '已关闭',
       route: 'wireless/radios',
-      details: [['无线终端', `${wifiCount} 台`], ['MLO 状态', hw.wifi?.mlo ? '已启用' : '双频独立'], ['主 SSID', hw.wifi?.ssid || '--']],
+      details: [['无线终端', `${wifiCount} 台`], ...(mloOk ? [['MLO 状态', hw.wifi?.mlo ? '已启用' : '双频独立']] : []), ['主 SSID', hw.wifi?.ssid || '--']],
     });
     edges.push({ from: 'hw-core', to: 'hw-wifi', active: wifiUp && wifiCount > 0, tone: wifiUp ? 'ok' : 'muted' });
   }
 
   nodes.push({
     id: 'hw-lan', col: accessCol, title: '有线 LAN 交换背板',
-    badge: `${lanUp}/${lanPorts.length || 4} 口`, tone: lanUp > 0 ? 'ok' : 'muted',
+    badge: `${lanUp}/${lanPorts.length} 口`, tone: lanUp > 0 ? 'ok' : 'muted',
     subtitle: lanPorts.filter((p) => p?.up).map((p) => String(p.name || '').toUpperCase()).slice(0, 4).join(' · ') || '暂无有线接入',
     meta: '全双工硬件桥接', route: 'wan/interfaces',
-    details: [['已连接网口', `${lanUp} / ${lanPorts.length || 4}`], ['活跃端口', lanPorts.filter((p) => p?.up).map((p) => `${p.name}(${p.speed_mbps || '?'}M)`).join(', ') || '无']],
+    details: [['已连接网口', `${lanUp} / ${lanPorts.length}`], ['活跃端口', lanPorts.filter((p) => p?.up).map((p) => `${p.name}(${p.speed_mbps || '?'}M)`).join(', ') || '无']],
   });
   edges.push({ from: 'hw-core', to: 'hw-lan', active: lanUp > 0, tone: lanUp > 0 ? 'ok' : 'muted' });
 
@@ -246,7 +265,9 @@ export function buildHardwareGraph(hwData, overview, clients, sparkBuf, caps = {
     kpis: [
       { label: '下行速率', value: fmtBitRate(rxBps), tone: 'info' },
       { label: '上行速率', value: fmtBitRate(txBps), tone: 'ok' },
-      { label: 'NPU 卸载', value: hwPct != null ? `${hwPct}%` : '--', tone: hwPct >= 60 ? 'ok' : 'warn' },
+      _hasNpu
+        ? { label: _isZx ? 'NPU 卸载' : '硬件卸载', value: hwPct != null ? `${hwPct}%` : '--', tone: hwPct >= 60 ? 'ok' : 'warn' }
+        : { label: _kind === 'software_flowtable' ? '流表快转' : '转发状态', value: hwPct != null ? `${hwPct}%` : '正常', tone: 'ok' },
       { label: '在线终端', value: `${onlineTotal} 台`, tone: 'info' },
       { label: '可用内存', value: availMb != null ? `${availMb} MB` : '--' },
       hasPon ? { label: '光功率', value: rxDbmStr, tone: pi.online ? 'ok' : 'warn' } : { label: '芯片温度', value: socTemp, tone: 'info' },

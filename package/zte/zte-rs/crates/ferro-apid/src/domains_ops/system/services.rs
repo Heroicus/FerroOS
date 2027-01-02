@@ -32,6 +32,15 @@ const PROTECTED_CORE_SERVICES: [&str; 5] = [
     "firewall",
 ];
 
+const ONESHOT_SERVICES: [&str; 6] = [
+    "ferro-led",
+    "zte-iptv",
+    "zte-pon-mac",
+    "zx279132-cpufreq",
+    "zte-ota-confirm",
+    "cpufreq",
+];
+
 /// Common optional (non-core) plugins exposed with live `/proc` running state,
 /// real `VmRSS` memory footprint, and atomic `on`/`off` UCI+init.d switch semantics.
 /// Multiple entries sharing one service name (e.g. `prplmesh`) sum their child daemon RSS.
@@ -363,6 +372,17 @@ fn sync_optional_plugin_uci_live(name: &str, turn_on: bool) {
                 let _ = run_uci_cmd(&["commit", "ksmbd"]);
             }
         }
+        "usteer" => {
+            if Path::new("/etc/config/usteer").exists() {
+                let sec = find_live_uci_section_ref("usteer", "usteer", |_| true)
+                    .unwrap_or_else(|| "usteer.@usteer[0]".to_string());
+                let _ = uci_set(&format!("{sec}.enabled"), val);
+                let _ = run_uci_cmd(&["commit", "usteer"]);
+            }
+        }
+        "ddns" => {
+            sync_ddns_uci_enabled_in(None, turn_on);
+        }
         "zmeshd" => {
             if turn_on {
                 if Path::new("/etc/config/prplmesh").exists() {
@@ -432,6 +452,52 @@ fn sync_optional_plugin_uci_live(name: &str, turn_on: bool) {
         }
         _ => {}
     }
+}
+
+fn sync_ddns_uci_enabled_in(sysroot: Option<&Path>, turn_on: bool) {
+    let cfg_path = resolve_in_sysroot(sysroot, "/etc/config/ddns");
+    if !cfg_path.is_file() {
+        return;
+    }
+    let root = sysroot.unwrap_or_else(|| Path::new("/"));
+    let Ok(mut pkg) = ferro_common::uci::UciPackage::load(root, "ddns") else {
+        return;
+    };
+    let svc_refs: Vec<String> = pkg
+        .sections()
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| s.stype() == "service")
+        .map(|(i, s)| {
+            if let Some(n) = s.name() {
+                n.to_string()
+            } else {
+                let type_idx = pkg.sections()[..i]
+                    .iter()
+                    .filter(|x| x.stype() == "service")
+                    .count();
+                format!("@service[{type_idx}]")
+            }
+        })
+        .collect();
+    if svc_refs.is_empty() {
+        return;
+    }
+    if turn_on {
+        let any_enabled = svc_refs
+            .iter()
+            .any(|r| matches!(pkg.get(r, "enabled"), Some("1" | "true")));
+        if !any_enabled {
+            for r in &svc_refs {
+                pkg.set(r, "enabled", "1");
+            }
+        }
+    } else {
+        for r in &svc_refs {
+            pkg.set(r, "enabled", "0");
+        }
+    }
+    let _ = pkg.save_if_dirty();
 }
 
 fn notify_fttr_config_change_live() {
@@ -644,55 +710,9 @@ fn apply_optional_plugin_action_live(
         }
 
         let cmd_timeout = if name == "swanctl" { 40_000 } else { 8000 };
-        let res = if matches!(action, "on" | "off") {
-            if turn_on {
-                let _ = crate::live_hw::run_cmd_capture_timeout(script_str, &["enable"], 8000);
-                let start_verb = if matches!(
-                    name,
-                    "ddnsto" | "ksmbd" | "miniupnpd" | "zmeshd" | "prplmesh"
-                ) {
-                    "restart"
-                } else {
-                    "start"
-                };
-                match crate::live_hw::run_cmd_capture_timeout(script_str, &[start_verb], cmd_timeout)
-                {
-                    Ok((code, out, err)) => (
-                        code,
-                        if code == 0 { "ok" } else { "failed" },
-                        merge_cmd_output(out, err),
-                    ),
-                    Err(e) => (-1, "failed", e),
-                }
-            } else {
-                let stop_res =
-                    match crate::live_hw::run_cmd_capture_timeout(script_str, &["stop"], cmd_timeout)
-                    {
-                        Ok((code, out, err)) => (
-                            code,
-                            if code == 0 { "ok" } else { "failed" },
-                            merge_cmd_output(out, err),
-                        ),
-                        Err(e) => (-1, "failed", e),
-                    };
-                let _ = crate::live_hw::run_cmd_capture_timeout(script_str, &["disable"], 8000);
-                stop_res
-            }
-        } else {
-            let verb = if action == "restart" && name == "zte-fttrd" {
-                "restart"
-            } else {
-                action
-            };
-            match crate::live_hw::run_cmd_capture_timeout(script_str, &[verb], cmd_timeout) {
-                Ok((code, out, err)) => (
-                    code,
-                    if code == 0 { "ok" } else { "failed" },
-                    merge_cmd_output(out, err),
-                ),
-                Err(e) => (-1, "failed", e),
-            }
-        };
+        let res = run_toggle_or_verb_with(name, action, script_str, cmd_timeout, |args, to| {
+            crate::live_hw::run_cmd_capture_timeout(script_str, args, to)
+        });
         if name == "zte-fttrd" {
             notify_fttr_config_change_live();
         }
@@ -706,6 +726,142 @@ fn apply_optional_plugin_action_live(
     } else {
         exec_inner()
     }
+}
+
+fn run_toggle_or_verb_with<F>(
+    name: &str,
+    action: &str,
+    _script_str: &str,
+    cmd_timeout: u64,
+    mut run_cmd: F,
+) -> (i32, &'static str, String)
+where
+    F: FnMut(&[&str], u64) -> Result<(i32, String, String), String>,
+{
+    let turn_on = matches!(action, "on" | "start" | "restart");
+    if matches!(action, "on" | "off") {
+        if turn_on {
+            match run_cmd(&["enable"], 8000) {
+                Ok((0, _, _)) => {}
+                Ok((code, out, err)) => {
+                    let detail = merge_cmd_output(out, err);
+                    let msg = if detail.trim().is_empty() {
+                        format!("{name} enable failed (exit={code})")
+                    } else {
+                        format!("{name} enable failed (exit={code}): {}", detail.trim())
+                    };
+                    return (code, "failed", msg);
+                }
+                Err(e) => return (-1, "failed", format!("{name} enable failed: {e}")),
+            }
+            let start_verb = if matches!(
+                name,
+                "ddnsto" | "ksmbd" | "miniupnpd" | "zmeshd" | "prplmesh"
+            ) {
+                "restart"
+            } else {
+                "start"
+            };
+            match run_cmd(&[start_verb], cmd_timeout) {
+                Ok((code, out, err)) => (
+                    code,
+                    if code == 0 { "ok" } else { "failed" },
+                    merge_cmd_output(out, err),
+                ),
+                Err(e) => (-1, "failed", e),
+            }
+        } else {
+            let (stop_code, stop_status, stop_msg) = match run_cmd(&["stop"], cmd_timeout) {
+                Ok((code, out, err)) => (
+                    code,
+                    if code == 0 { "ok" } else { "failed" },
+                    merge_cmd_output(out, err),
+                ),
+                Err(e) => (-1, "failed", e),
+            };
+            match run_cmd(&["disable"], 8000) {
+                Ok((0, _, _)) => (stop_code, stop_status, stop_msg),
+                Ok((d_code, d_out, d_err)) => {
+                    let d_detail = merge_cmd_output(d_out, d_err);
+                    let msg = if stop_code != 0 && !stop_msg.trim().is_empty() {
+                        if d_detail.trim().is_empty() {
+                            format!("{}; disable failed (exit={d_code})", stop_msg.trim())
+                        } else {
+                            format!(
+                                "{}; disable failed (exit={d_code}): {}",
+                                stop_msg.trim(),
+                                d_detail.trim()
+                            )
+                        }
+                    } else if d_detail.trim().is_empty() {
+                        format!("{name} disable failed (exit={d_code})")
+                    } else {
+                        format!("{name} disable failed (exit={d_code}): {}", d_detail.trim())
+                    };
+                    (if stop_code != 0 { stop_code } else { d_code }, "failed", msg)
+                }
+                Err(e) => {
+                    let msg = if stop_code != 0 && !stop_msg.trim().is_empty() {
+                        format!("{}; disable failed: {e}", stop_msg.trim())
+                    } else {
+                        format!("{name} disable failed: {e}")
+                    };
+                    (if stop_code != 0 { stop_code } else { -1 }, "failed", msg)
+                }
+            }
+        }
+    } else {
+        let verb = if action == "restart" && name == "zte-fttrd" {
+            "restart"
+        } else {
+            action
+        };
+        match run_cmd(&[verb], cmd_timeout) {
+            Ok((code, out, err)) => (
+                code,
+                if code == 0 { "ok" } else { "failed" },
+                merge_cmd_output(out, err),
+            ),
+            Err(e) => (-1, "failed", e),
+        }
+    }
+}
+
+fn probe_sqm_npu_qos_active(sysroot: Option<&Path>) -> Option<bool> {
+    if let Some(root) = sysroot {
+        let eff_path = root.join("var/run/sqm-npu-effective.uci");
+        if eff_path.is_file() {
+            let eff = parse_uci_file(&eff_path);
+            if let Some(wan) = eff.iter().find(|s| s.stype == "wan" || s.name == "wan") {
+                return Some(wan.opt_bool("enabled", true));
+            }
+            return Some(true);
+        }
+        if let Ok(raw) = fs::read_to_string(root.join("tmp/sqm_npu_status.json")) {
+            if let Ok(v) = crate::infra::json::JsonValue::parse(&raw) {
+                if let Some(exp) = v.get_str("experimental_sqm") {
+                    return Some(exp == "Y");
+                }
+            }
+        }
+        return None;
+    }
+    if let Some(sqm_json) = crate::live_hw::fetch_sqm_status_json(None) {
+        if let Ok(v) = crate::infra::json::JsonValue::parse(&sqm_json) {
+            if let Some(exp) = v.get_str("experimental_sqm") {
+                return Some(exp == "Y");
+            }
+        }
+    }
+    let eff_path = Path::new("/var/run/sqm-npu-effective.uci");
+    if eff_path.is_file() {
+        let eff = parse_uci_file(eff_path);
+        if let Some(wan) = eff.iter().find(|s| s.stype == "wan" || s.name == "wan") {
+            return Some(wan.opt_bool("enabled", true));
+        }
+        return Some(true);
+    }
+    None
 }
 
 fn build_system_services_json(
@@ -724,7 +880,13 @@ fn build_system_services_json(
     names.sort();
     let ubus_running = fetch_ubus_service_running(sysroot);
     let (plugin_procs, proc_running, proc_present) = scan_service_procs(sysroot, &names);
-    let has_runtime_probe = sysroot.is_none() || proc_present || ubus_running.is_some();
+    let sqm_qos_active = names
+        .iter()
+        .any(|n| n == "sqm-npu")
+        .then(|| probe_sqm_npu_qos_active(sysroot))
+        .flatten();
+    let has_runtime_probe =
+        sysroot.is_none() || proc_present || ubus_running.is_some() || sqm_qos_active.is_some();
     let receipt = build_read_receipt(
         board,
         init_dir.exists(),
@@ -780,18 +942,36 @@ fn build_system_services_json(
                     && read_uci_opt_bool(sysroot, "/etc/config/prplmesh", "prplmesh", "enabled")
                         .unwrap_or(false)
             }
+            "usteer" => {
+                rc_enabled
+                    && read_uci_opt_bool(sysroot, "/etc/config/usteer", "usteer", "enabled")
+                        .unwrap_or(true)
+            }
+            "ddns" => {
+                let uci = parse_uci_file(&resolve_in_sysroot(sysroot, "/etc/config/ddns"));
+                let any_svc_on = uci
+                    .iter()
+                    .filter(|s| s.stype == "service")
+                    .any(|s| s.opt_bool("enabled", false));
+                rc_enabled && any_svc_on
+            }
             _ => rc_enabled,
         };
         w.begin_obj();
         w.kv_str("name", name);
         w.kv_bool("protected_core", protected);
         w.kv_bool("enabled", enabled);
-        if let Some(&(running_proc, rss_kb)) = plugin_procs.get(name.as_str()) {
-            let running = running_proc
+        if ONESHOT_SERVICES.contains(&name.as_str()) {
+            w.kv_bool("oneshot", true);
+        } else if let Some(&(running_proc, rss_kb)) = plugin_procs.get(name.as_str()) {
+            let mut running = running_proc
                 || ubus_running
                     .as_ref()
                     .and_then(|m| m.get(name.as_str()).copied())
                     .unwrap_or(false);
+            if name == "sqm-npu" {
+                running = running || sqm_qos_active.unwrap_or(false);
+            }
             w.kv_bool("running", running);
             w.kv_u64("rss_kb", rss_kb);
         } else if has_runtime_probe {
@@ -880,6 +1060,48 @@ pub fn handle_system_service_action(
         );
     }
 
+    if name == "ferro-gate" && matches!(action, "on" | "start" | "restart") {
+        let gate_cfg = ferro_gate::config::GateConfig::load(sysroot).unwrap_or_default();
+        if !gate_cfg.needs_daemon() {
+            let msg = if gate_cfg.needs_nft_sec() {
+                "当前仅启用了纯内核防火墙/端口敲门（无需常驻守护进程）；如需启动 FerroGate 常驻网关服务，请先在「服务 → FerroGate 网关」页面开启总开关并启用至少一个监听器或 STUN 穿透"
+            } else {
+                "请先在「服务 → FerroGate 网关」页面开启总开关并启用至少一个监听器或 STUN 穿透后再启动服务"
+            };
+            return HttpResponse::error_json_reason(
+                400,
+                "VALIDATION_ERROR",
+                msg,
+                request_id,
+                "ferro_gate_disabled",
+            );
+        }
+    }
+    if name == "ferro-npu-proxy"
+        && matches!(action, "on" | "start" | "restart")
+        && !resolve_in_sysroot(sysroot, "/etc/npu-proxy/enabled").exists()
+    {
+        return HttpResponse::error_json_reason(
+            400,
+            "VALIDATION_ERROR",
+            "请先在「安全与 VPN → NPU 代理加速」页面启用 NPU 代理加速后再开启服务",
+            request_id,
+            "npu_proxy_disabled",
+        );
+    }
+    if name == "ferro-ipsec"
+        && matches!(action, "on" | "start" | "restart")
+        && !resolve_in_sysroot(sysroot, "/etc/ipsec-gw/enabled").exists()
+    {
+        return HttpResponse::error_json_reason(
+            400,
+            "VALIDATION_ERROR",
+            "请先在「安全与 VPN → IPsec 网关」页面开启 IPsec 隧道后再开启服务",
+            request_id,
+            "ipsec_gw_disabled",
+        );
+    }
+
     let is_managed_plugin = matches!(
         name,
         "swanctl"
@@ -890,6 +1112,8 @@ pub fn handle_system_service_action(
             | "prplmesh"
             | "ksmbd"
             | "miniupnpd"
+            | "usteer"
+            | "ddns"
     );
     let live = is_live_openwrt_sysroot(sysroot);
     let (exit_code, status_str, output) = if live {
@@ -1177,6 +1401,107 @@ mod running_state_tests {
         assert_eq!(third, "{\"services\":[{\"name\":\"b\"}]}");
         assert_eq!(calls.load(Ordering::SeqCst), 2);
         invalidate_system_services_cache();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn services_oneshot_sqm_active_ddns_sync_gated_and_enable_disable_errors() {
+        let dir = tmp_dir("sys_svc_p1");
+        let sysroot = dir.join("sys");
+        fs::create_dir_all(sysroot.join("etc/init.d")).unwrap();
+        fs::create_dir_all(sysroot.join("etc/rc.d")).unwrap();
+        fs::create_dir_all(sysroot.join("etc/config")).unwrap();
+        fs::create_dir_all(sysroot.join("var/run")).unwrap();
+        fs::create_dir_all(sysroot.join("proc")).unwrap();
+
+        for svc in [
+            "ferro-led",
+            "zte-ota-confirm",
+            "sqm-npu",
+            "ddns",
+            "usteer",
+            "ferro-gate",
+            "ferro-npu-proxy",
+            "ferro-ipsec",
+        ] {
+            fs::write(sysroot.join(format!("etc/init.d/{svc}")), "#!/bin/sh\n").unwrap();
+        }
+        fs::write(sysroot.join("etc/rc.d/S99ferro-led"), "").unwrap();
+        fs::write(sysroot.join("etc/rc.d/S55sqm-npu"), "").unwrap();
+        fs::write(sysroot.join("etc/rc.d/S60ddns"), "").unwrap();
+        fs::write(sysroot.join("etc/rc.d/S50usteer"), "").unwrap();
+        fs::write(
+            sysroot.join("etc/config/ddns"),
+            "config service 'myddns'\n\toption enabled '1'\n",
+        )
+        .unwrap();
+        fs::write(
+            sysroot.join("etc/config/usteer"),
+            "config usteer\n\toption enabled '0'\n",
+        )
+        .unwrap();
+        fs::write(
+            sysroot.join("var/run/sqm-npu-effective.uci"),
+            "config wan 'wan'\n\toption enabled '1'\n",
+        )
+        .unwrap();
+
+        let board = BoardCapabilities::g100s_17n3();
+        let body = resp_body(&handle_system_services_get(Some(&sysroot), &board));
+        // 1. Oneshot exposes oneshot:true without running:false
+        assert!(
+            body.contains(r#"{"name":"ferro-led","protected_core":false,"enabled":true,"oneshot":true}"#),
+            "{body}"
+        );
+        // 2. sqm-npu running reads QoS active state even with 0 autorate processes
+        assert!(
+            body.contains(r#"{"name":"sqm-npu","protected_core":false,"enabled":true,"running":true,"rss_kb":0}"#),
+            "{body}"
+        );
+        // 3. ddns & usteer enabled reflect UCI flags
+        assert!(body.contains(r#"{"name":"ddns","protected_core":false,"enabled":true"#), "{body}");
+        assert!(body.contains(r#"{"name":"usteer","protected_core":false,"enabled":false"#), "{body}");
+
+        // 4. sync_ddns_uci_enabled_in toggles all ddns service sections
+        sync_ddns_uci_enabled_in(Some(&sysroot), false);
+        assert!(fs::read_to_string(sysroot.join("etc/config/ddns")).unwrap().contains("option enabled '0'"));
+        sync_ddns_uci_enabled_in(Some(&sysroot), true);
+        assert!(fs::read_to_string(sysroot.join("etc/config/ddns")).unwrap().contains("option enabled '1'"));
+
+        // 5. Config-gated services reject start/on with clear Chinese guidance when disabled
+        for (svc, reason) in [
+            ("ferro-gate", "ferro_gate_disabled"),
+            ("ferro-npu-proxy", "npu_proxy_disabled"),
+            ("ferro-ipsec", "ipsec_gw_disabled"),
+        ] {
+            let r = handle_system_service_action(svc, "start", Some(&sysroot), &board, "gate-chk");
+            assert_eq!(r.status, 400, "{svc}: {}", resp_body(&r));
+            assert!(resp_body(&r).contains(reason), "{svc}: {}", resp_body(&r));
+        }
+
+        // 6. run_toggle_or_verb_with surfaces enable/disable failures instead of ignoring them
+        let r_en_fail = run_toggle_or_verb_with("usteer", "on", "/etc/init.d/usteer", 8000, |args, _| {
+            if args == ["enable"] {
+                Ok((1, String::new(), "enable permission denied".to_string()))
+            } else {
+                Ok((0, String::new(), String::new()))
+            }
+        });
+        assert_eq!(r_en_fail.0, 1);
+        assert_eq!(r_en_fail.1, "failed");
+        assert!(r_en_fail.2.contains("enable"), "{}", r_en_fail.2);
+
+        let r_dis_fail = run_toggle_or_verb_with("ddns", "off", "/etc/init.d/ddns", 8000, |args, _| {
+            if args == ["disable"] {
+                Ok((2, String::new(), "ro rootfs".to_string()))
+            } else {
+                Ok((0, String::new(), String::new()))
+            }
+        });
+        assert_eq!(r_dis_fail.0, 2);
+        assert_eq!(r_dis_fail.1, "failed");
+        assert!(r_dis_fail.2.contains("disable"), "{}", r_dis_fail.2);
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

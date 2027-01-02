@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 // System Backup & Transaction Ledger Thin Coordinator (Exact 2-Tab Contract & Scoped SSE)
 
-import { h, clearEl as clr } from '../../lib/ui-kit.js';
+import { h, clearEl as clr, renderEmptyState } from '../../lib/ui-kit.js';
 import { stk, mkTabs, syncTabQuery } from './common.js';
 import { backupPanel } from './backup-panel.js';
 import { ledgerPanel } from './ledger-panel.js';
@@ -41,7 +41,7 @@ export async function backupTab(ctx, stateRef, initTab = 'backup') {
     try {
       for (const ch of body.children || []) ch?._cleanup?.();
       clr(body);
-      body.appendChild(h('div', { class: 'empty-box' }, '正在读取数据…'));
+      body.appendChild(renderEmptyState('正在读取数据…', '正在同步备份信息与配置账本', null, { icon: 'clock' }));
       const node = tab === 'ledger' ? await ledgerPanel(ctx, () => paint('ledger')) : await backupPanel(ctx, () => paint('backup'));
       if (cur === gen) {
         clr(body);

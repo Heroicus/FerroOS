@@ -71,7 +71,7 @@ use crate::domains_ops::{
 };
 use crate::http::{
     extract_json_bool, extract_json_string, extract_json_u64, next_request_id, normalize_api_path,
-    read_http_request, HttpRequest, HttpResponse, ReadHttpError,
+    read_http_request_rw, HttpRequest, HttpResponse, ReadHttpError,
 };
 use crate::infra::sys::write_file_atomic;
 use crate::receipt::EvidenceLevel;
@@ -124,34 +124,34 @@ fn build_overview_payload_json(
                 extras.push_str(",\"home\":");
                 extras.push_str(&home_json);
             }
-            if !snap.board.is_realtek_taurus() {
+            if snap.board.is_zte() {
                 if let Some(npu_json) = crate::live_hw::fetch_npu_status_json(sysroot) {
                     extras.push_str(",\"npu_live\":");
                     extras.push_str(&npu_json);
                 }
-            }
-            if snap.board.has_wifi
-                && snap.board.wifi_mlo_supported
-                && snap.board.supports_mt7996_wifi7()
-            {
-                if let Some(wifi7_json) = crate::live_hw::fetch_wifi7_status_json(sysroot) {
-                    extras.push_str(",\"wifi7_live\":");
-                    extras.push_str(&wifi7_json);
+                if snap.board.has_wifi
+                    && snap.board.wifi_mlo_supported
+                    && snap.board.supports_mt7996_wifi7()
+                {
+                    if let Some(wifi7_json) = crate::live_hw::fetch_wifi7_status_json(sysroot) {
+                        extras.push_str(",\"wifi7_live\":");
+                        extras.push_str(&wifi7_json);
+                    }
                 }
-            }
-            if let Some(lowlat_json) = crate::live_hw::fetch_lowlat_status_json(sysroot) {
-                extras.push_str(",\"lowlat_live\":");
-                extras.push_str(&lowlat_json);
-            }
-            if let Some(sqm_json) = crate::live_hw::fetch_sqm_status_json(sysroot) {
-                extras.push_str(",\"sqm_live\":");
-                extras.push_str(&sqm_json);
-                let (live_apps_json, live_apps_warming) =
-                    crate::live_hw::export_live_apps_json(sysroot, now_ms);
-                extras.push_str(",\"live_apps\":");
-                extras.push_str(&live_apps_json);
-                extras.push_str(",\"live_apps_warming\":");
-                extras.push_str(if live_apps_warming { "true" } else { "false" });
+                if let Some(lowlat_json) = crate::live_hw::fetch_lowlat_status_json(sysroot) {
+                    extras.push_str(",\"lowlat_live\":");
+                    extras.push_str(&lowlat_json);
+                }
+                if let Some(sqm_json) = crate::live_hw::fetch_sqm_status_json(sysroot) {
+                    extras.push_str(",\"sqm_live\":");
+                    extras.push_str(&sqm_json);
+                    let (live_apps_json, live_apps_warming) =
+                        crate::live_hw::export_live_apps_json(sysroot, now_ms);
+                    extras.push_str(",\"live_apps\":");
+                    extras.push_str(&live_apps_json);
+                    extras.push_str(",\"live_apps_warming\":");
+                    extras.push_str(if live_apps_warming { "true" } else { "false" });
+                }
             }
             if let Some(hist_json) = crate::live_hw::export_wan_history_json(sysroot) {
                 extras.push_str(",\"traffic_history\":");
@@ -2069,6 +2069,16 @@ impl<'a> Read for UploadTimeoutReader<'a> {
     }
 }
 
+impl<'a> Write for UploadTimeoutReader<'a> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.stream.write(buf)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.stream.flush()
+    }
+}
+
 fn handle_connection(mut stream: ConnStream, shared: &Arc<SharedState>) {
     let _ = stream.set_nonblocking(false);
     let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
@@ -2076,7 +2086,7 @@ fn handle_connection(mut stream: ConnStream, shared: &Arc<SharedState>) {
 
     let req_res = {
         let mut reader = UploadTimeoutReader::new(&mut stream);
-        read_http_request(&mut reader)
+        read_http_request_rw(&mut reader)
     };
     let mut req = match req_res {
         Ok(r) => r,
@@ -2190,9 +2200,46 @@ fn handle_connection(mut stream: ConnStream, shared: &Arc<SharedState>) {
         let _ = stream.set_write_timeout(Some(Duration::from_secs(60)));
     }
 
-    // Native OpenWrt `/ubus` JSON-RPC 2.0 compatibility endpoint (LAN-only, AuthEngine-backed)
-    if req.path == "/ubus" || req.path == "/ubus/" {
+    // Native OpenWrt `/ubus` & LuCI Mobile compatibility endpoints (LAN-only, AuthEngine-backed)
+    if matches!(
+        req.path.as_str(),
+        "/ubus" | "/ubus/" | "/cgi-bin/luci/admin/ubus" | "/cgi-bin/luci/admin/ubus/"
+    ) {
         let resp = crate::ubus_rpc::handle_ubus_http_request(
+            &req,
+            shared.snapshots.sysroot(),
+            &shared.auth,
+            &shared.ubus_sessions,
+            client_peer_ip.as_deref(),
+            trusted_forwarded_host.as_deref(),
+            trusted_proxy_peer,
+        );
+        let _ = if req.method == "HEAD" {
+            resp.write_head_to(&mut stream)
+        } else {
+            resp.write_to(&mut stream)
+        };
+        return;
+    }
+    if req.path == "/cgi-bin/luci" || req.path == "/cgi-bin/luci/" {
+        let resp = crate::ubus_rpc::handle_luci_login_http_request(
+            &req,
+            shared.snapshots.sysroot(),
+            &shared.auth,
+            &shared.ubus_sessions,
+            client_peer_ip.as_deref(),
+            trusted_forwarded_host.as_deref(),
+            trusted_proxy_peer,
+        );
+        let _ = if req.method == "HEAD" {
+            resp.write_head_to(&mut stream)
+        } else {
+            resp.write_to(&mut stream)
+        };
+        return;
+    }
+    if req.path == "/cgi-bin/luci/rpc/auth" || req.path == "/cgi-bin/luci/rpc/auth/" {
+        let resp = crate::ubus_rpc::handle_luci_rpc_auth_request(
             &req,
             shared.snapshots.sysroot(),
             &shared.auth,
@@ -4768,5 +4815,70 @@ mod tests {
                 spec.event
             );
         }
+    }
+
+    #[test]
+    fn expect_100_continue_emits_interim_response_via_upload_timeout_reader_and_server() {
+        // 1. Direct UploadTimeoutReader + read_http_request_rw test
+        let (srv_sock, mut cli_sock) = UnixStream::pair().unwrap();
+        cli_sock.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let reader_thread = thread::spawn(move || {
+            let mut conn = ConnStream::Uds(srv_sock);
+            let mut reader = UploadTimeoutReader::new(&mut conn);
+            read_http_request_rw(&mut reader)
+        });
+        cli_sock
+            .write_all(
+                b"POST /api/services/filetransfer?path=/tmp/x HTTP/1.1\r\nHost: 127.0.0.1\r\nExpect: 100-continue\r\nContent-Length: 11\r\n\r\n",
+            )
+            .unwrap();
+        let mut interim = [0u8; 25];
+        cli_sock.read_exact(&mut interim).unwrap();
+        assert_eq!(&interim, b"HTTP/1.1 100 Continue\r\n\r\n");
+        cli_sock.write_all(b"hello world").unwrap();
+        let req = reader_thread.join().unwrap().expect("UploadTimeoutReader 100-continue");
+        assert_eq!(req.body, b"hello world");
+
+        // 2. Live ApidServer connection over TCP
+        let dir = PathBuf::from(format!(
+            "/tmp/ferro-apid-100-continue-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let mut auth = AuthConfig::for_test_only("root", "Pass100!");
+        auth.secure_cookie = false;
+        let cfg = ApidConfig {
+            socket_path: dir.join("apid.sock"),
+            listen_http: Some("127.0.0.1:0".to_string()),
+            sysroot: Some(dir.clone()),
+            auth,
+            blackbox_interval_ms: 200,
+            ..ApidConfig::default()
+        };
+        let handle = ApidServer::start(cfg).expect("start server");
+        let tcp_addr = handle.tcp_local_addr().expect("tcp addr");
+
+        let mut tcp = TcpStream::connect(tcp_addr).unwrap();
+        tcp.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        tcp.write_all(
+            b"POST /api/system/ota/upload HTTP/1.1\r\nHost: 127.0.0.1\r\nExpect: 100-continue\r\nContent-Length: 4\r\n\r\n",
+        )
+        .unwrap();
+        let mut tcp_interim = [0u8; 25];
+        tcp.read_exact(&mut tcp_interim).unwrap();
+        assert_eq!(&tcp_interim, b"HTTP/1.1 100 Continue\r\n\r\n");
+
+        tcp.write_all(b"test").unwrap();
+        let mut final_resp = Vec::new();
+        let _ = tcp.read_to_end(&mut final_resp);
+        let final_s = String::from_utf8_lossy(&final_resp);
+        assert!(
+            final_s.starts_with("HTTP/1.1 401 ") || final_s.starts_with("HTTP/1.1 403 "),
+            "unexpected final response after 100-continue: {final_s}"
+        );
+
+        handle.stop();
+        let _ = fs::remove_dir_all(&dir);
     }
 }

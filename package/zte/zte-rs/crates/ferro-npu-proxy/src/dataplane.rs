@@ -198,15 +198,18 @@ pub fn discover_wan_info(cfg: &NpuProxyConfig, runner: &dyn CmdRunner) -> WanInf
     }
 }
 
-#[derive(Debug, Clone, Default)]
-struct TunnelState {
-    dev_name: String,
-    carrier: String,
-    fou_port: Option<u16>,
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TunnelState {
+    pub dev_name: String,
+    pub carrier: String,
+    pub fou_port: Option<u16>,
+    pub remote_ip: Option<String>,
+    pub local_port: Option<u16>,
+    pub remote_port: Option<u16>,
 }
 
 impl TunnelState {
-    fn load(root: &Path) -> Option<Self> {
+    pub fn load(root: &Path) -> Option<Self> {
         let raw = fs::read_to_string(resolve_root(root, TUNNEL_STATE_FILE)).ok()?;
         let val = JsonValue::parse(&raw).ok()?;
         Some(Self {
@@ -216,16 +219,38 @@ impl TunnelState {
                 .get_u64("fou_port")
                 .and_then(|p| u16::try_from(p).ok())
                 .filter(|&p| p > 0),
+            remote_ip: val
+                .get_str("remote_ip")
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string),
+            local_port: val
+                .get_u64("local_port")
+                .and_then(|p| u16::try_from(p).ok())
+                .filter(|&p| p > 0),
+            remote_port: val
+                .get_u64("remote_port")
+                .and_then(|p| u16::try_from(p).ok())
+                .filter(|&p| p > 0),
         })
     }
 
-    fn save(&self, root: &Path) -> Result<(), String> {
+    pub fn save(&self, root: &Path) -> Result<(), String> {
         let mut pairs = vec![
             ("dev_name".to_string(), JsonValue::Str(self.dev_name.clone())),
             ("carrier".to_string(), JsonValue::Str(self.carrier.clone())),
         ];
         if let Some(port) = self.fou_port {
             pairs.push(("fou_port".to_string(), JsonValue::Uint(port as u64)));
+        }
+        if let Some(ref rip) = self.remote_ip {
+            pairs.push(("remote_ip".to_string(), JsonValue::Str(rip.clone())));
+        }
+        if let Some(lp) = self.local_port {
+            pairs.push(("local_port".to_string(), JsonValue::Uint(lp as u64)));
+        }
+        if let Some(rp) = self.remote_port {
+            pairs.push(("remote_port".to_string(), JsonValue::Uint(rp as u64)));
         }
         let path = resolve_root(root, TUNNEL_STATE_FILE);
         atomic_io::write_atomic_str(
@@ -234,6 +259,33 @@ impl TunnelState {
             0o600,
         )
         .map_err(|e| format!("failed saving {}: {e}", path.display()))
+    }
+}
+
+fn configured_remote_for(cfg: &NpuProxyConfig, effective: CarrierMode) -> Option<String> {
+    match effective {
+        CarrierMode::Ip6Tnl => cfg
+            .server_v6
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string),
+        CarrierMode::Fou | CarrierMode::Gue => cfg
+            .server_v4
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string),
+        CarrierMode::SecUdp => {
+            if sec_udp_uses_ipv6_outer(cfg) {
+                cfg.server_v6.as_deref()
+            } else {
+                cfg.server_v4.as_deref()
+            }
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+        }
     }
 }
 
@@ -618,6 +670,133 @@ pub fn bind_fou_port_for(
     Ok(())
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TunnelDevDetails {
+    pub carrier_matches: bool,
+    pub local_v4: Option<Ipv4Addr>,
+    pub local_v6: Option<Ipv6Addr>,
+    pub remote_v4: Option<Ipv4Addr>,
+    pub remote_v6: Option<Ipv6Addr>,
+    pub encap_sport: Option<u16>,
+    pub encap_dport: Option<u16>,
+}
+
+/// Inspect existing `dev_name` link metadata (`ip -d link show dev <dev>`) against a
+/// specific resolved carrier: returns full local/remote/UDP port details.
+pub fn inspect_tunnel_details_for(
+    dev_name: &str,
+    effective: CarrierMode,
+    runner: &dyn CmdRunner,
+) -> TunnelDevDetails {
+    let Ok(out) = runner.run("ip", &["-d", "link", "show", "dev", dev_name], 3_000) else {
+        return TunnelDevDetails::default();
+    };
+    if out.code != 0 {
+        return TunnelDevDetails::default();
+    }
+    let text = out.stdout;
+    let carrier_matches = match effective {
+        CarrierMode::Ip6Tnl => text.contains("ip6tnl") || text.contains("ipip6"),
+        CarrierMode::Fou => text.contains("ipip ") && text.contains("encap fou"),
+        CarrierMode::Gue => text.contains("ipip ") && text.contains("encap gue"),
+        CarrierMode::SecUdp => text.contains("zx_sec_udp"),
+    };
+    let mut details = TunnelDevDetails {
+        carrier_matches,
+        ..TunnelDevDetails::default()
+    };
+    let toks: Vec<&str> = text.split_ascii_whitespace().collect();
+    for w in toks.windows(2) {
+        match w[0] {
+            "local" => {
+                if let Ok(ip4) = w[1].parse::<Ipv4Addr>() {
+                    details.local_v4 = Some(ip4);
+                } else if let Ok(ip6) = w[1].parse::<Ipv6Addr>() {
+                    details.local_v6 = Some(ip6);
+                }
+            }
+            "remote" => {
+                if let Ok(ip4) = w[1].parse::<Ipv4Addr>() {
+                    details.remote_v4 = Some(ip4);
+                } else if let Ok(ip6) = w[1].parse::<Ipv6Addr>() {
+                    details.remote_v6 = Some(ip6);
+                }
+            }
+            "encap-sport" | "sport" => {
+                if let Ok(p) = w[1].parse::<u16>() {
+                    details.encap_sport = Some(p);
+                }
+            }
+            "encap-dport" | "dport" => {
+                if let Ok(p) = w[1].parse::<u16>() {
+                    details.encap_dport = Some(p);
+                }
+            }
+            _ => {}
+        }
+    }
+    details
+}
+
+/// Returns `true` when the live tunnel netdev (and saved `TunnelState` for SecUDP/FOU) matches
+/// the currently configured carrier, local WAN IP, remote endpoint, and UDP ports.
+pub fn tunnel_endpoints_match(
+    root: &Path,
+    cfg: &NpuProxyConfig,
+    wan: &WanInfo,
+    effective: CarrierMode,
+    details: &TunnelDevDetails,
+) -> bool {
+    if !details.carrier_matches {
+        return false;
+    }
+    let st = TunnelState::load(root);
+    match effective {
+        CarrierMode::Ip6Tnl => {
+            let expected_remote = cfg
+                .server_v6
+                .as_deref()
+                .and_then(|s| s.trim().parse::<Ipv6Addr>().ok());
+            wan.local_v6.is_some()
+                && details.local_v6 == wan.local_v6
+                && expected_remote.is_some()
+                && details.remote_v6 == expected_remote
+        }
+        CarrierMode::Fou | CarrierMode::Gue => {
+            let expected_remote = cfg
+                .server_v4
+                .as_deref()
+                .and_then(|s| s.trim().parse::<Ipv4Addr>().ok());
+            let fou_port_ok = st
+                .as_ref()
+                .and_then(|s| s.fou_port)
+                .is_none_or(|p| p == cfg.local_udp_port);
+            wan.local_v4.is_some()
+                && details.local_v4 == wan.local_v4
+                && expected_remote.is_some()
+                && details.remote_v4 == expected_remote
+                && details.encap_sport == Some(cfg.local_udp_port)
+                && details.encap_dport == Some(cfg.udp_port)
+                && fou_port_ok
+        }
+        CarrierMode::SecUdp => {
+            let expected_remote = configured_remote_for(cfg, effective);
+            match st {
+                Some(ref s)
+                    if s.remote_ip.is_some()
+                        || s.local_port.is_some()
+                        || s.remote_port.is_some() =>
+                {
+                    s.remote_ip == expected_remote
+                        && s.local_port == Some(cfg.local_udp_port)
+                        && s.remote_port == Some(cfg.udp_port)
+                }
+                _ => true,
+            }
+        }
+    }
+}
+
 /// Inspect existing `dev_name` link metadata (`ip -d link show dev <dev>`) against a
 /// specific resolved carrier: returns `(carrier_matches, existing_local_v4, existing_local_v6)`.
 pub fn inspect_tunnel_dev_for(
@@ -625,32 +804,8 @@ pub fn inspect_tunnel_dev_for(
     effective: CarrierMode,
     runner: &dyn CmdRunner,
 ) -> (bool, Option<Ipv4Addr>, Option<Ipv6Addr>) {
-    let Ok(out) = runner.run("ip", &["-d", "link", "show", "dev", dev_name], 3_000) else {
-        return (false, None, None);
-    };
-    if out.code != 0 {
-        return (false, None, None);
-    }
-    let text = out.stdout;
-    let carrier_ok = match effective {
-        CarrierMode::Ip6Tnl => text.contains("ip6tnl") || text.contains("ipip6"),
-        CarrierMode::Fou => text.contains("ipip ") && text.contains("encap fou"),
-        CarrierMode::Gue => text.contains("ipip ") && text.contains("encap gue"),
-        CarrierMode::SecUdp => text.contains("zx_sec_udp"),
-    };
-    let mut local_v4 = None;
-    let mut local_v6 = None;
-    let toks: Vec<&str> = text.split_ascii_whitespace().collect();
-    for w in toks.windows(2) {
-        if w[0] == "local" {
-            if let Ok(ip4) = w[1].parse::<Ipv4Addr>() {
-                local_v4 = Some(ip4);
-            } else if let Ok(ip6) = w[1].parse::<Ipv6Addr>() {
-                local_v6 = Some(ip6);
-            }
-        }
-    }
-    (carrier_ok, local_v4, local_v6)
+    let d = inspect_tunnel_details_for(dev_name, effective, runner);
+    (d.carrier_matches, d.local_v4, d.local_v6)
 }
 
 /// Inspect existing `cfg.dev_name` link metadata (`ip -d link show dev <dev>`):
@@ -901,13 +1056,16 @@ pub fn setup_tunnel_dev(
         dev_name: cfg.dev_name.clone(),
         carrier: effective.as_str().to_string(),
         fou_port: active_fou_port,
+        remote_ip: configured_remote_for(cfg, effective),
+        local_port: Some(cfg.local_udp_port),
+        remote_port: Some(cfg.udp_port),
     }
     .save(root);
     Ok(())
 }
 
-/// Update `npu0` local endpoint IN-PLACE when carrier matches so `NETDEV_UNREGISTER` never
-/// fires and `fw4` `flowtable ft` NEVER drops hardware offload membership!
+/// Update `npu0` local/remote endpoint and UDP ports IN-PLACE when carrier matches so
+/// `NETDEV_UNREGISTER` never fires and `fw4` `flowtable ft` NEVER drops hardware offload membership!
 /// Returns `Ok(true)` if the netdev had to be recreated (in which case `fw4` is reloaded),
 /// or `Ok(false)` when updated in-place.
 pub fn update_tunnel_local_inplace(
@@ -917,9 +1075,9 @@ pub fn update_tunnel_local_inplace(
     runner: &dyn CmdRunner,
 ) -> Result<bool, String> {
     let effective = resolve_effective_carrier(root, cfg, wan);
-    let (carrier_ok, existing_v4, existing_v6) =
-        inspect_tunnel_dev_for(&cfg.dev_name, effective, runner);
-    if carrier_ok {
+    let details = inspect_tunnel_details_for(&cfg.dev_name, effective, runner);
+    let prev_state = TunnelState::load(root);
+    if details.carrier_matches {
         let dev = &cfg.dev_name;
         match effective {
             CarrierMode::SecUdp => {
@@ -941,6 +1099,15 @@ pub fn update_tunnel_local_inplace(
                         );
                     }
                     let _ = runner.run("ip", &["link", "set", dev, "up"], CMD_TIMEOUT_MS);
+                    let _ = TunnelState {
+                        dev_name: cfg.dev_name.clone(),
+                        carrier: effective.as_str().to_string(),
+                        fou_port: None,
+                        remote_ip: configured_remote_for(cfg, effective),
+                        local_port: Some(cfg.local_udp_port),
+                        remote_port: Some(cfg.udp_port),
+                    }
+                    .save(root);
                     return Ok(false);
                 }
             }
@@ -949,7 +1116,11 @@ pub fn update_tunnel_local_inplace(
                     cfg.server_v6.as_deref().map(str::trim).filter(|s| !s.is_empty()),
                     wan.local_v6,
                 ) {
-                    if existing_v6 == Some(local_v6) {
+                    let expected_remote = remote_v6.parse::<Ipv6Addr>().ok();
+                    if details.local_v6 == Some(local_v6)
+                        && expected_remote.is_some()
+                        && details.remote_v6 == expected_remote
+                    {
                         return Ok(false);
                     }
                     let lv6_s = local_v6.to_string();
@@ -975,6 +1146,15 @@ pub fn update_tunnel_local_inplace(
                     )?;
                     if chg.code == 0 {
                         let _ = runner.run("ip", &["link", "set", dev, "up"], CMD_TIMEOUT_MS);
+                        let _ = TunnelState {
+                            dev_name: cfg.dev_name.clone(),
+                            carrier: effective.as_str().to_string(),
+                            fou_port: None,
+                            remote_ip: Some(remote_v6.to_string()),
+                            local_port: Some(cfg.local_udp_port),
+                            remote_port: Some(cfg.udp_port),
+                        }
+                        .save(root);
                         return Ok(false);
                     }
                 }
@@ -984,7 +1164,16 @@ pub fn update_tunnel_local_inplace(
                     cfg.server_v4.as_deref().map(str::trim).filter(|s| !s.is_empty()),
                     wan.local_v4,
                 ) {
-                    if existing_v4 == Some(local_v4) {
+                    let expected_remote = remote_v4.parse::<Ipv4Addr>().ok();
+                    let prev_fou_port = prev_state.as_ref().and_then(|s| s.fou_port);
+                    let fou_port_matches = prev_fou_port.is_none_or(|p| p == cfg.local_udp_port);
+                    if details.local_v4 == Some(local_v4)
+                        && expected_remote.is_some()
+                        && details.remote_v4 == expected_remote
+                        && details.encap_sport == Some(cfg.local_udp_port)
+                        && details.encap_dport == Some(cfg.udp_port)
+                        && fou_port_matches
+                    {
                         return Ok(false);
                     }
                     let lv4_s = local_v4.to_string();
@@ -995,6 +1184,11 @@ pub fn update_tunnel_local_inplace(
                     } else {
                         "fou"
                     };
+                    let fou_changed = prev_fou_port.is_some_and(|p| p != cfg.local_udp_port)
+                        || details.encap_sport.is_some_and(|p| p != cfg.local_udp_port);
+                    if fou_changed {
+                        let _ = bind_fou_port_for(effective, cfg, runner);
+                    }
                     let chg = runner.run(
                         "ip",
                         &[
@@ -1021,8 +1215,26 @@ pub fn update_tunnel_local_inplace(
                         CMD_TIMEOUT_MS,
                     )?;
                     if chg.code == 0 {
-                        let _ = runner.run("ip", &["link", "set", dev, "up"], CMD_TIMEOUT_MS);
-                        return Ok(false);
+                        if let Some(old_port) = prev_fou_port {
+                            if old_port != cfg.local_udp_port {
+                                cleanup_fou_port(runner, old_port);
+                            }
+                        }
+                        if fou_changed && bind_fou_port_for(effective, cfg, runner).is_err() {
+                            // Fall through to full setup_tunnel_dev if FOU socket bind failed.
+                        } else {
+                            let _ = runner.run("ip", &["link", "set", dev, "up"], CMD_TIMEOUT_MS);
+                            let _ = TunnelState {
+                                dev_name: cfg.dev_name.clone(),
+                                carrier: effective.as_str().to_string(),
+                                fou_port: Some(cfg.local_udp_port),
+                                remote_ip: Some(remote_v4.to_string()),
+                                local_port: Some(cfg.local_udp_port),
+                                remote_port: Some(cfg.udp_port),
+                            }
+                            .save(root);
+                            return Ok(false);
+                        }
                     }
                 }
             }
@@ -1493,7 +1705,11 @@ fn render_chains_body(
     out.push_str(&format!(
         "        ip daddr @vps_static_v4 meta mark set meta mark & {clear_mask} | {mark_vps} counter accept comment \"ferro-npu:vps-static\"\n"
     ));
-    // 2. Clash DIRECT CIDRs & CN GeoIP -> Direct WAN NPU HW offload (0x0200)
+    // 2. Clash DIRECT dynamic & static CIDRs + CN GeoIP -> Direct WAN NPU HW offload (0x0200),
+    //    consulted BEFORE default routing!
+    out.push_str(&format!(
+        "        ip daddr @direct_dyn_v4 meta mark set meta mark & {clear_mask} | {mark_direct} counter accept comment \"ferro-npu:direct-dyn\"\n"
+    ));
     out.push_str(&format!(
         "        ip daddr @direct_v4 meta mark set meta mark & {clear_mask} | {mark_direct} counter accept comment \"ferro-npu:direct-cidr\"\n"
     ));
@@ -1629,9 +1845,18 @@ pub fn render_nft_ruleset_with_wan(
         elements = { ::/128, ::1/128, fc00::/7, fe80::/10, ff00::/8 }\n\
     }\n",
     );
-    // Dynamic set populated live by dnsmasq-full `nftset=/<domain>/4#inet#ferro_npu_proxy#vps_dyn_v4`
+    // Dynamic sets populated live by dnsmasq-full:
+    // - @vps_dyn_v4 -> NPU HW Tunnel (0x0300)
+    // - @direct_dyn_v4 -> Direct WAN NPU HW offload (0x0200)
     out.push_str(
         "    set vps_dyn_v4 {\n\
+        type ipv4_addr\n\
+        flags timeout\n\
+        timeout 10m\n\
+    }\n",
+    );
+    out.push_str(
+        "    set direct_dyn_v4 {\n\
         type ipv4_addr\n\
         flags timeout\n\
         timeout 10m\n\
@@ -1710,7 +1935,7 @@ pub fn render_nft_incremental_update_with_wan(
 
     let mut out = String::with_capacity(4096);
     out.push_str("#!/usr/sbin/nft -f\n");
-    out.push_str("# Incremental hot-sync by FerroOS ferro-npu-proxy (preserves @vps_dyn_v4!)\n");
+    out.push_str("# Incremental hot-sync by FerroOS ferro-npu-proxy (preserves @vps_dyn_v4 & @direct_dyn_v4!)\n");
     for set_name in ["vps_static_v4", "airport_v4", "direct_v4", "china_ip", "china_ip6"] {
         out.push_str(&format!("flush set inet ferro_npu_proxy {set_name}\n"));
     }

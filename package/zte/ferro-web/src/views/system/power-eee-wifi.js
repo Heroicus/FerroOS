@@ -10,9 +10,10 @@ import {
   renderField,
   renderSwitchRow,
 } from '../../lib/ui-kit.js';
+import { hasWifi } from '../../lib/caps.js';
 import { HHMM_RE, fmtGovLabel } from './power-cpu.js';
 
-export function buildPortsTable(lanPorts) {
+function buildPortsTable(lanPorts) {
   if (!Array.isArray(lanPorts) || !lanPorts.length) return null;
   return renderDataTable(
     [
@@ -38,10 +39,11 @@ export function buildPortsTable(lanPorts) {
   );
 }
 
-export function createEeeWifiControls({ cfg = {}, caps = {}, locked = false, hasPower = true, includeLowPower = false, onDirty = null }) {
+export function createEeeWifiControls({ cfg = {}, caps = {}, boardCaps = {}, locked = false, hasPower = true, includeLowPower = false, onDirty = null }) {
   const eeeSupported = caps.lan_eee_supported === true;
   const downspeedSupported = caps.lan_downspeed_supported === true;
-  const wifiSupported = caps.wifi_sleep_supported !== false;
+  const wifiCap = hasWifi(boardCaps);
+  const wifiSupported = wifiCap && caps.wifi_sleep_supported !== false;
   let busy = false;
 
   const lowPowerSw = includeLowPower
@@ -126,7 +128,7 @@ export function createEeeWifiControls({ cfg = {}, caps = {}, locked = false, has
   }
 
   const validate = () => {
-    if (!hasPower) return '';
+    if (!hasPower || !wifiSupported) return '';
     const startVal = String(startIn.value || '').trim();
     const endVal = String(endIn.value || '').trim();
     if (!HHMM_RE.test(startVal) || !HHMM_RE.test(endVal)) {
@@ -142,12 +144,16 @@ export function createEeeWifiControls({ cfg = {}, caps = {}, locked = false, has
     low_power_mode: lowPowerOverride != null ? Boolean(lowPowerOverride) : Boolean(lowPowerSw?.checked),
     ...(eeeSupported ? { lan_eee_enabled: Boolean(eeeSw.checked) } : {}),
     lan_downspeed_1g: downspeedSupported ? Boolean(downspeedSw.checked) : false,
-    wifi_sleep_enabled: Boolean(wifiSleepSw.checked),
-    wifi_sleep_start: String(startIn.value || '').trim(),
-    wifi_sleep_end: String(endIn.value || '').trim(),
+    ...(wifiCap
+      ? {
+          wifi_sleep_enabled: Boolean(wifiSleepSw.checked),
+          wifi_sleep_start: String(startIn.value || '').trim(),
+          wifi_sleep_end: String(endIn.value || '').trim(),
+        }
+      : { wifi_sleep_enabled: false }),
   });
 
-  const capBadgesHost = h('div', { class: 'row', style: { gap: '6px', flexWrap: 'wrap' } });
+  const capBadgesHost = h('div', { class: 'row-sm' });
   const portsHost = h('div', { class: 'stack' });
 
   const renderMeta = (powerData, { showCpuCap = false } = {}) => {
@@ -162,12 +168,14 @@ export function createEeeWifiControls({ cfg = {}, caps = {}, locked = false, has
     }
     capBadgesHost.appendChild(renderBadge(c.lan_eee_supported ? 'ok' : 'muted', c.lan_eee_supported ? '网口 EEE 可用' : '网口 EEE 驱动未支持'));
     capBadgesHost.appendChild(renderBadge(c.lan_downspeed_supported ? 'info' : 'muted', c.lan_downspeed_supported ? '支持 2.5G 降速 1G' : '无 2.5G 可降速口'));
-    capBadgesHost.appendChild(
-      renderBadge(
-        c.wifi_sleep_supported !== false ? (live.wifi_sleep_cron_installed ? 'ok' : 'info') : 'muted',
-        c.wifi_sleep_supported !== false ? (live.wifi_sleep_cron_installed ? 'Wi-Fi 休眠定时已安装' : 'Wi-Fi 休眠待启用') : '无 Wi-Fi 模块'
-      )
-    );
+    if (wifiCap) {
+      capBadgesHost.appendChild(
+        renderBadge(
+          c.wifi_sleep_supported !== false ? (live.wifi_sleep_cron_installed ? 'ok' : 'info') : 'muted',
+          c.wifi_sleep_supported !== false ? (live.wifi_sleep_cron_installed ? 'Wi-Fi 休眠定时已安装' : 'Wi-Fi 休眠待启用') : '无 Wi-Fi 模块'
+        )
+      );
+    }
 
     clearEl(portsHost);
     for (const w of warns) portsHost.appendChild(renderAlert('warn', '硬件能力提示', w));
@@ -186,7 +194,7 @@ export function createEeeWifiControls({ cfg = {}, caps = {}, locked = false, has
         )
       : null,
     renderSwitchRow(
-      '网口绿色以太网 (EEE)',
+      '网口空闲自动省电 (EEE)',
       eeeSupported ? '空闲时降低物理电口收发功耗（不支持的端口将跳过）' : '当前驱动未报告支持 EEE 的网口，开关已停用',
       eeeSw
     ),
@@ -195,16 +203,18 @@ export function createEeeWifiControls({ cfg = {}, caps = {}, locked = false, has
       downspeedSupported ? '将 2.5G 电口协商上限限制为 1000M 以降低高负载温升与功耗' : '当前设备未检出支持降速的 2.5G 物理电口',
       downspeedSw
     ),
-    h(
-      'div',
-      { class: 'soft-panel stack', style: { gap: '10px' } },
-      renderSwitchRow(
-        'Wi-Fi 定时休眠',
-        wifiSupported ? '按设定时段自动关闭与恢复无线射频，不影响其他计划任务' : '当前设备未检出 Wi-Fi 无线模块',
-        wifiSleepSw
-      ),
-      h('div', { class: 'grid-2' }, renderField('Wi-Fi 每日休眠开始 (HH:MM)', startIn, '定时关闭无线射频'), renderField('Wi-Fi 每日唤醒恢复 (HH:MM)', endIn, '定时恢复无线射频'))
-    )
+    wifiCap
+      ? h(
+          'div',
+          { class: 'soft-panel stack' },
+          renderSwitchRow(
+            'Wi-Fi 定时休眠',
+            wifiSupported ? '按设定时段自动关闭与恢复无线射频，不影响其他计划任务' : '当前设备未检出 Wi-Fi 无线模块',
+            wifiSleepSw
+          ),
+          h('div', { class: 'grid-2' }, renderField('Wi-Fi 每日休眠开始 (HH:MM)', startIn, '定时关闭无线射频'), renderField('Wi-Fi 每日唤醒恢复 (HH:MM)', endIn, '定时恢复无线射频'))
+        )
+      : null
   );
 
   return { switchesGrid, capBadgesHost, portsHost, syncUi, validate, getPayload, renderMeta };

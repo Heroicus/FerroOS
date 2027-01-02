@@ -37,7 +37,7 @@ import {
   validateDraft,
 } from './interfaces-helpers.js';
 
-export function mkDevPicker(opts, val, onChg, dis) {
+function mkDevPicker(opts, val, onChg, dis) {
   let custom = Boolean(val) && !opts.includes(val);
   const cIn = mkBindIn(val, 'br-lan / pon.41 / @wan', dis, (v) => onChg(v.trim()));
   cIn.hidden = !custom;

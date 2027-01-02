@@ -284,6 +284,9 @@ static inline void clear_bit(int nr, unsigned long *addr) { *addr &= ~(1UL << nr
 #define dev_info_ratelimited(...) ((void)0)
 #define dev_warn_ratelimited(...) ((void)0)
 #define rcu_access_pointer(p) (p)
+#define rcu_read_lock() ((void)0)
+#define rcu_read_unlock() ((void)0)
+#define rcu_dereference(p) (p)
 #define mutex_lock(m) do { assert(!*(m)); *(m) = 1; } while (0)
 #define mutex_unlock(m) do { assert(*(m) == 1); *(m) = 0; } while (0)
 #define spin_lock_irqsave(l, f) do { assert(!*(l)); *(l) = 1; (f) = 1; } while (0)
@@ -343,6 +346,7 @@ struct ieee80211_vif {
     bool mld;
     int type;
     struct ieee80211_bss_conf *cfg[IEEE80211_MLD_MAX_NUM_LINKS];
+    struct ieee80211_bss_conf *link_conf[IEEE80211_MLD_MAX_NUM_LINKS];
     struct mt7996_vif_link *links[IEEE80211_MLD_MAX_NUM_LINKS];
 };
 struct ieee80211_link_sta {
@@ -359,7 +363,7 @@ struct ieee80211_sta {
     bool mlo, wme;
     struct ieee80211_link_sta deflink, *link[IEEE80211_MLD_MAX_NUM_LINKS];
 };
-struct mt7996_woe_ps_peer_glue { u64 rx_pm_ts_us[2], mcu_ps_ts_us[2]; };
+struct mt7996_woe_ps_peer_glue { u64 rx_pm_ts_us[2], mcu_ps_ts_us[2]; u8 latched_start_fenced; };
 struct mt7996_zte_woe_ctx {
     struct ferro_wifi_ctx *kcore;
     bool active, ser_in_progress;
@@ -493,6 +497,7 @@ static void init_fixture(bool mlo_mode) {
     vif.active_links = mlo_mode ? (BIT(0) | BIT(1)) : 0;
     vif.valid_links = mlo_mode ? (BIT(0) | BIT(1)) : 0;
     vif.cfg[0] = &conf0; vif.cfg[1] = &conf1;
+    vif.link_conf[0] = &conf0; vif.link_conf[1] = &conf1;
     vif.links[0] = mlo_mode ? &vl0 : &mvif.deflink;
     vif.links[1] = &vl1;
 
@@ -860,12 +865,13 @@ int main(void) {
         self.assertNotIn("if (fixed_link)\n\t\ttxwi[6] |= cpu_to_le32(MT_TXD6_DIS_MAT);", txwi_fn)
 
         # Strict OEM PS alignment defaults and P7N20-refuted BA-forbid absent.
-        self.assertIn("static bool zte_mlo_ps_bypass;", WOE_C)
+        self.assertIn("static bool zte_mlo_ps_bypass = false;", WOE_C)
         self.assertIn("static bool zte_mlo_tcf_doze = false;", WOE_C)
         self.assertIn("static bool zte_woe_rx_pm_fence = false;", WOE_C)
         self.assertIn("static bool zte_woe_r16_ps_hold = false;", WOE_C)
         self.assertIn("static unsigned int zte_mlo_ps_wake_hold_ms = 0U;", WOE_C)
-        self.assertIn("static unsigned int zte_mlo_ps_grace_ms = 1U;", WOE_C)
+        self.assertIn("static unsigned int zte_mlo_ps_grace_ms = 5U;", WOE_C)
+        self.assertIn("static unsigned int zte_mlo_5g_hold_ms = 0U;", WOE_C)
         all_woe = WOE_C + WOE_H + "".join(p.read_text() for p in PATCHES.glob("*.patch"))
         self.assertNotIn("mt7996_woe_ba_awake", all_woe)
 

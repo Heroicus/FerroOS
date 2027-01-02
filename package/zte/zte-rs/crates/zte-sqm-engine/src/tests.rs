@@ -2765,3 +2765,141 @@ fn test_single_reflector_spike_and_baseline_drift_immunity() {
     assert_eq!(ctrl.cur_up, 36_800);
     assert_eq!(ctrl.cur_down, 360_000);
 }
+
+#[test]
+fn test_p1_split_stack_wan_family_selection_and_send_failure_immunity() {
+    use crate::autorate::{detect_active_l3_wan_ifs, IcmpProber};
+    use std::sync::atomic::AtomicBool;
+
+    // 1. Split-stack WAN: IPv4 on pppoe-wan, IPv6 on wan6 (excluding xfrm0/br-lan)
+    let tmp = std::env::temp_dir().join(format!(
+        "zte-sqm-engine-split-stack-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(tmp.join("proc/net")).unwrap();
+    std::fs::write(
+        tmp.join("proc/net/route"),
+        "Iface\tDestination\tGateway\tFlags\tRefCnt\tUse\tMetric\tMask\tMTU\tWindow\tIRTT\n\
+         xfrm0\t00000000\t00000000\t0001\t0\t0\t0\t00800000\t0\t0\t0\n\
+         pppoe-wan\t00000000\t0100000A\t0003\t0\t0\t0\t00000000\t0\t0\t0\n",
+    )
+    .unwrap();
+    std::fs::write(
+        tmp.join("proc/net/ipv6_route"),
+        "00000000000000000000000000000000 00 00000000000000000000000000000000 00 fe800000000000000000000000000001 00000100 00000000 00000000 00000003 wan6\n\
+         00000000000000000000000000000000 00 00000000000000000000000000000000 00 00000000000000000000000000000000 00000100 00000000 00000000 00000203 xfrm0\n",
+    )
+    .unwrap();
+
+    let (v4_if, v6_if) = detect_active_l3_wan_ifs(Some(&tmp));
+    assert_eq!(v4_if.as_deref(), Some("pppoe-wan"));
+    assert_eq!(v6_if.as_deref(), Some("wan6"));
+
+    // Verify IcmpProber tracks distinct IPv4 and IPv6 outbound WAN devices
+    let mut prober = IcmpProber::open_with_wan_families(true, true, v4_if.as_deref(), v6_if.as_deref());
+    assert_eq!(prober.bound_wan_ifs(), (Some("pppoe-wan"), Some("wan6")));
+    prober.sync_wan_ifs(Some("eth0.10"), Some("wan6_ppp"));
+    assert_eq!(prober.bound_wan_ifs(), (Some("eth0.10"), Some("wan6_ppp")));
+
+    // 2. When no probes were actually sent (e.g., IPv6-only reflector with IPv4-only socket ->
+    //    sent_cnt == 0), probe_concurrent_with_sent reports 0 and step_loaded_batch MUST NOT
+    //    accumulate timeout strikes or throttle WAN rates!
+    let v6_only_cfg = AutorateConfig::build(
+        "pon",
+        "lan1",
+        50_000,
+        200_000,
+        "2400:3200::1,240c::6666",
+        4,
+        10,
+        35,
+        100,
+        3,
+        65,
+        85,
+        25,
+    );
+    let mut v4_only_prober = IcmpProber::open_with_wan_families(true, false, Some("eth0"), None);
+    let stop = AtomicBool::new(false);
+    let (samples, scnt, sent_cnt) = v4_only_prober.probe_concurrent_with_sent(
+        &v6_only_cfg.reflectors,
+        v6_only_cfg.refl_cnt,
+        0x1234,
+        1,
+        100,
+        &stop,
+    );
+    assert_eq!(sent_cnt, 0);
+    assert_eq!(v4_only_prober.last_sent_count(), 0);
+
+    let mut act = MockQosActuator {
+        ready: true,
+        ..MockQosActuator::default()
+    };
+    let mut ctrl = AutorateController::new(&v6_only_cfg, None, 0, 0, 0);
+    ctrl.alarm_score = 1;
+    ctrl.consec_timeouts = 1;
+    for tick in 1..=5u64 {
+        let (zone, _, _, _) = ctrl.step_loaded_batch(
+            &v6_only_cfg,
+            &mut act,
+            &["pon"],
+            &["lan1"],
+            tick * 500_000_000,
+            95,
+            95,
+            95,
+            10,
+            10,
+            &samples[..scnt],
+            sent_cnt > 0,
+        );
+        assert_eq!(zone, "hold");
+        assert_eq!(ctrl.consec_timeouts, 0);
+        assert_eq!(ctrl.alarm_score, 0);
+    }
+    assert_eq!(ctrl.cur_up, 50_000);
+    assert_eq!(ctrl.cur_down, 200_000);
+
+    // 3. Contrast: when probes WERE sent (probes_sent = true) and timed out twice under high load,
+    //    genuine packet loss alarm triggers cleanly!
+    let empty_timeout = [ReflectorSample {
+        refl_idx: 0,
+        rtt_us: 0,
+        ul_owd_us: None,
+        dl_owd_us: None,
+    }];
+    let _ = ctrl.step_loaded_batch(
+        &v6_only_cfg,
+        &mut act,
+        &["pon"],
+        &["lan1"],
+        6 * 500_000_000,
+        95,
+        5,
+        95,
+        0,
+        10,
+        &empty_timeout,
+        true,
+    );
+    let (z_loss, _, _, _) = ctrl.step_loaded_batch(
+        &v6_only_cfg,
+        &mut act,
+        &["pon"],
+        &["lan1"],
+        7 * 500_000_000,
+        95,
+        5,
+        95,
+        0,
+        10,
+        &empty_timeout,
+        true,
+    );
+    assert_eq!(z_loss, "alarm_loss");
+    assert!(ctrl.cur_down < 200_000);
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

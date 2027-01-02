@@ -46,14 +46,15 @@ use daemon::{
 };
 use dataplane::{
     apply_fw_zone_with_wan, apply_nft_rules_preserving_dyn_with_wan, apply_nft_rules_with_wan,
-    bind_fou_port_for, clear_routes, discover_wan_info, inspect_tunnel_dev_for, remove_fw_zone,
-    remove_nft_rules, resolve_effective_carrier, restore_policy_rule, setup_routes,
-    setup_tunnel_dev, teardown_tunnel_dev, unbind_fou_port_for, update_tunnel_local_inplace,
-    withdraw_policy_rule, WanInfo,
+    bind_fou_port_for, clear_routes, discover_wan_info, inspect_tunnel_details_for,
+    remove_fw_zone, remove_nft_rules, resolve_effective_carrier, restore_policy_rule,
+    setup_routes, setup_tunnel_dev, teardown_tunnel_dev, tunnel_endpoints_match,
+    unbind_fou_port_for, update_tunnel_local_inplace, withdraw_policy_rule, WanInfo,
 };
 use dns::{
-    apply_dhcp_dns_state, apply_failopen_dns_state, restore_dhcp_dns_state,
-    write_split_brain_dns_files,
+    acquire_dns_owner_lock, apply_dhcp_dns_state, apply_failopen_dns_state,
+    is_dns_restart_pending, restart_dnsmasq_checked, restore_dhcp_dns_state,
+    write_split_brain_dns_files_tracked,
 };
 use heartbeat::{
     send_heartbeat_udp_with_nat_port, unix_now_sec, HeartbeatAck, OP_PING, OP_UPDATE,
@@ -62,6 +63,9 @@ use status::{format_status_text, ENABLED_FLAG};
 use sys::{is_live_root, resolve_root, CmdRunner, OfflineSysrootRunner, RealCmdRunner};
 
 const IPSEC_GW_ENABLED_FLAG: &str = "/etc/ipsec-gw/enabled";
+const IPSEC_GW_DNS_PRE_JSON: &str = "/etc/ipsec-gw/dns.pre.json";
+const IPSEC_GW_DNS_PRE_LEGACY: &str = "/etc/ipsec-gw/dns.pre.state";
+const FOU_REBIND_PENDING_FLAG: &str = "/var/run/ferro/npu_fou_rebind.pending";
 const INIT_SCRIPT: &str = "/etc/init.d/ferro-npu-proxy";
 
 fn local_ip_for_carrier(
@@ -90,9 +94,12 @@ fn effective_hb_config(cfg: &NpuProxyConfig, effective: CarrierMode) -> NpuProxy
 
 /// Prevent `/etc/config/dhcp` snapshot (`dns.pre.json`) & routing collision with `ferro-ipsec-gw`.
 pub fn check_ipsec_gw_conflict(root: &Path) -> Result<(), String> {
-    if resolve_root(root, IPSEC_GW_ENABLED_FLAG).exists() {
+    if resolve_root(root, IPSEC_GW_ENABLED_FLAG).exists()
+        || resolve_root(root, IPSEC_GW_DNS_PRE_JSON).exists()
+        || resolve_root(root, IPSEC_GW_DNS_PRE_LEGACY).exists()
+    {
         return Err(
-            "CONFLICT: 硬件加速 IPsec 分流网关正在运行，请先关闭 IPsec 分流网关再开启 NPU 硬件隧道（避免 /etc/config/dhcp 规则冲突）"
+            "CONFLICT: 硬件加速 IPsec 分流网关正在运行或持有 DNS 状态，请先关闭 IPsec 分流网关再开启 NPU 硬件隧道（避免 /etc/config/dhcp 规则冲突）"
                 .to_string(),
         );
     }
@@ -250,6 +257,7 @@ pub fn cmd_up_locked_with(
         rt.observed_ip = ack.observed_ip.map(|ip| ip.to_string()).unwrap_or_default();
         rt.observed_port = ack.observed_port;
     }
+    let _ = fs::remove_file(resolve_root(root, FOU_REBIND_PENDING_FLAG));
     let _ = rt.save(root);
 
     // Enable & start procd `ferro-npu-proxy watch` supervisor on real OpenWrt targets.
@@ -298,8 +306,52 @@ pub fn cmd_down_locked_with(root: &Path, runner: &dyn CmdRunner) -> Result<Strin
     teardown_tunnel_dev(root, &cfg, runner);
     let _ = remove_fw_zone(root, &cfg.dev_name, runner);
     let _ = restore_dhcp_dns_state(root, &cfg, runner);
+    let _ = fs::remove_file(resolve_root(root, FOU_REBIND_PENDING_FLAG));
     let _ = fs::remove_file(resolve_root(root, status::RUNTIME_STATE_JSON));
     Ok("npu-proxy down".to_string())
+}
+
+/// Reconcile live `npu0` endpoints/ports, kernel FOU socket, routes, `fw4`, `nft`, and DNS
+/// in-place on `reload` without dropping active hardware flows unless recreation is required.
+pub fn cmd_reload_locked(root: &Path) -> Result<String, String> {
+    if is_live_root(root) {
+        cmd_reload_locked_with(root, &RealCmdRunner, true)
+    } else {
+        cmd_reload_locked_with(root, &OfflineSysrootRunner::new(root), false)
+    }
+}
+
+pub fn cmd_reload_locked_with(
+    root: &Path,
+    runner: &dyn CmdRunner,
+    live_net: bool,
+) -> Result<String, String> {
+    if !resolve_root(root, ENABLED_FLAG).exists() {
+        return Ok("npu-proxy disabled; skipped reload".to_string());
+    }
+    check_ipsec_gw_conflict(root)?;
+    let cfg = load_config(root)?;
+    validate_for_bringup(&cfg)?;
+
+    let wan = discover_wan_info(&cfg, runner);
+    let plan = build_split_brain_plan(root, &cfg, live_net);
+    let rt = RuntimeHeartbeatState::load(root);
+
+    let recreated = update_tunnel_local_inplace(root, &cfg, &wan, runner)?;
+    let _ = fs::remove_file(resolve_root(root, FOU_REBIND_PENDING_FLAG));
+    setup_routes(root, &cfg, runner, !rt.failover_active)?;
+    let _ = apply_fw_zone_with_wan(root, &cfg, &wan, runner, recreated)?;
+    apply_nft_rules_preserving_dyn_with_wan(root, &cfg, &wan, &plan, runner)?;
+    if !rt.failover_active {
+        apply_dhcp_dns_state(root, &cfg, &plan, runner)?;
+    }
+    let _ = signal_watch_daemon(root, SIGUSR1);
+
+    Ok(format!(
+        "npu-proxy reloaded (carrier={}, dev={}, recreated={recreated})",
+        cfg.carrier.as_str(),
+        cfg.dev_name
+    ))
 }
 
 pub fn cmd_restart_locked(root: &Path) -> Result<String, String> {
@@ -332,16 +384,24 @@ pub fn cmd_sync_clash_locked_with(
     validate_config(&cfg)?;
     let plan = build_split_brain_plan(root, &cfg, live_net);
     let mut rt = RuntimeHeartbeatState::load(root);
+    let is_enabled = resolve_root(root, ENABLED_FLAG).exists();
 
     // Do NOT rewrite or reload split-brain DNS while in fail-open DegradedBypass!
-    if !rt.failover_active {
-        write_split_brain_dns_files(root, &cfg, &plan)?;
-    }
-    if resolve_root(root, ENABLED_FLAG).exists() {
+    let dns_changed = if !rt.failover_active {
+        let _dns_lock = acquire_dns_owner_lock(root)?;
+        if is_enabled {
+            check_ipsec_gw_conflict(root)?;
+        }
+        write_split_brain_dns_files_tracked(root, &cfg, &plan)?
+    } else {
+        false
+    };
+    if is_enabled {
         let wan = discover_wan_info(&cfg, runner);
         apply_nft_rules_preserving_dyn_with_wan(root, &cfg, &wan, &plan, runner)?;
-        if !rt.failover_active {
-            let _ = runner.run("/etc/init.d/dnsmasq", &["reload"], 5_000);
+        if !rt.failover_active && (dns_changed || is_dns_restart_pending(root)) {
+            let _dns_lock = acquire_dns_owner_lock(root)?;
+            restart_dnsmasq_checked(root, runner)?;
         }
     }
     rt.clash_vps_domains = plan.vps_domains.len() as u64;
@@ -426,7 +486,18 @@ where
     let hb_cfg = effective_hb_config(cfg, eff);
     let lip = local_ip_for_carrier(cfg, eff, wan);
     let is_fou_gue = matches!(eff, CarrierMode::Fou | CarrierMode::Gue);
+    let rebind_flag = resolve_root(root, FOU_REBIND_PENDING_FLAG);
     let need_fou_cycle = is_fou_gue && refresh_cgnat_port;
+
+    if is_fou_gue && rebind_fou_after && !need_fou_cycle && rebind_flag.exists() {
+        if bind_fou_port_for(eff, cfg, runner).is_err()
+            && bind_fou_port_for(eff, cfg, runner).is_err()
+        {
+            let _ = atomic_io::write_atomic_str(&rebind_flag, "1\n", 0o600);
+            return None;
+        }
+        let _ = fs::remove_file(&rebind_flag);
+    }
 
     let cached_port = if need_fou_cycle {
         // Erase stale pre-redial CGNAT port before probing so it can never be reused!
@@ -443,9 +514,21 @@ where
     let op = if force_update { OP_UPDATE } else { OP_PING };
     let res = probe_fn(&hb_cfg, op, lip, cached_port, 2_000);
 
-    // Guarantee kernel FOU receive port is restored even on probe timeout/error!
+    // Guarantee kernel FOU receive port is restored and treat rebind failure as dataplane failure!
+    let mut fou_rebind_ok = true;
     if need_fou_cycle && rebind_fou_after {
-        let _ = bind_fou_port_for(eff, cfg, runner);
+        if bind_fou_port_for(eff, cfg, runner).is_err()
+            && bind_fou_port_for(eff, cfg, runner).is_err()
+        {
+            let _ = atomic_io::write_atomic_str(&rebind_flag, "1\n", 0o600);
+            fou_rebind_ok = false;
+        } else {
+            let _ = fs::remove_file(&rebind_flag);
+        }
+    }
+
+    if !fou_rebind_ok {
+        return None;
     }
 
     match res {
@@ -514,7 +597,8 @@ impl<'a> WatchOps for LiveWatchOps<'a> {
         let wan = discover_wan_info(&cfg, &self.runner);
         let eff = resolve_effective_carrier(self.root, &cfg, &wan);
         let wan_ready = local_ip_for_carrier(&cfg, eff, &wan).is_some();
-        let (tunnel_present, _, _) = inspect_tunnel_dev_for(&cfg.dev_name, eff, &self.runner);
+        let details = inspect_tunnel_details_for(&cfg.dev_name, eff, &self.runner);
+        let tunnel_present = tunnel_endpoints_match(self.root, &cfg, &wan, eff, &details);
         WanProbe {
             enabled: true,
             wan_ready,
@@ -529,22 +613,29 @@ impl<'a> WatchOps for LiveWatchOps<'a> {
             .map_err(|e| format!("lock error: {e}"))?;
         let cfg = load_config(self.root)?;
         let wan = discover_wan_info(&cfg, &self.runner);
-        let _recreated = update_tunnel_local_inplace(self.root, &cfg, &wan, &self.runner)?;
+        let eff = resolve_effective_carrier(self.root, &cfg, &wan);
+        let recreated = update_tunnel_local_inplace(self.root, &cfg, &wan, &self.runner)?;
+        if matches!(eff, CarrierMode::Fou | CarrierMode::Gue) {
+            let _ = fs::remove_file(resolve_root(self.root, FOU_REBIND_PENDING_FLAG));
+        }
         let rt = RuntimeHeartbeatState::load(self.root);
         setup_routes(self.root, &cfg, &self.runner, !rt.failover_active)?;
-        // Cold-boot reconciliation: if nft table is missing after reboot, bring up full rules + DNS.
+        let plan = build_split_brain_plan(self.root, &cfg, true);
+        let _ = apply_fw_zone_with_wan(self.root, &cfg, &wan, &self.runner, recreated)?;
+        // Cold-boot or endpoint-reload reconciliation: apply full rules + DNS when nft missing,
+        // or incrementally update preserving @vps_dyn_v4 & @direct_dyn_v4.
         let nft_exists = self
             .runner
             .run("nft", &["list", "table", "inet", "ferro_npu_proxy"], 3_000)
             .ok()
             .is_some_and(|o| o.code == 0);
         if !nft_exists {
-            let plan = build_split_brain_plan(self.root, &cfg, true);
-            let _ = apply_fw_zone_with_wan(self.root, &cfg, &wan, &self.runner, true);
             apply_nft_rules_with_wan(self.root, &cfg, &wan, &plan, &self.runner)?;
             if !rt.failover_active {
                 apply_dhcp_dns_state(self.root, &cfg, &plan, &self.runner)?;
             }
+        } else {
+            apply_nft_rules_preserving_dyn_with_wan(self.root, &cfg, &wan, &plan, &self.runner)?;
         }
         Ok(())
     }
@@ -553,9 +644,12 @@ impl<'a> WatchOps for LiveWatchOps<'a> {
         let cfg = load_config(self.root).ok()?;
         let wan = discover_wan_info(&cfg, &self.runner);
         let eff = resolve_effective_carrier(self.root, &cfg, &wan);
-        let (tunnel_present, _, _) = inspect_tunnel_dev_for(&cfg.dev_name, eff, &self.runner);
+        let details = inspect_tunnel_details_for(&cfg.dev_name, eff, &self.runner);
+        let rebind_flag = resolve_root(self.root, FOU_REBIND_PENDING_FLAG);
         // Serialize FOU port unbind/rebind against concurrent API/CLI operations when cycling FOU.
-        let _lock = if refresh_cgnat_port && matches!(eff, CarrierMode::Fou | CarrierMode::Gue) {
+        let _lock = if matches!(eff, CarrierMode::Fou | CarrierMode::Gue)
+            && (refresh_cgnat_port || rebind_flag.exists())
+        {
             acquire_under(self.root, FERRO_NPU_PROXY_LOCK).ok()
         } else {
             None
@@ -567,9 +661,31 @@ impl<'a> WatchOps for LiveWatchOps<'a> {
             &self.runner,
             force_update,
             refresh_cgnat_port,
-            tunnel_present,
+            details.carrier_matches,
             send_heartbeat_udp_with_nat_port,
         )
+    }
+
+    fn wan_session_tag(&mut self) -> Option<String> {
+        let cfg = load_config(self.root).ok()?;
+        let wan = discover_wan_info(&cfg, &self.runner);
+        let read_ifindex = |dev: Option<&str>| -> String {
+            let Some(d) = dev else {
+                return "-".to_string();
+            };
+            let path = resolve_root(self.root, &format!("/sys/class/net/{d}/ifindex"));
+            let idx = fs::read_to_string(path)
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "?".to_string());
+            format!("{d}#{idx}")
+        };
+        Some(format!(
+            "{}|{}",
+            read_ifindex(wan.v4_dev.as_deref()),
+            read_ifindex(wan.v6_dev.as_deref())
+        ))
     }
 
     fn enter_degraded_bypass(&mut self, reason: &str) -> Result<(), String> {
@@ -591,11 +707,11 @@ impl<'a> WatchOps for LiveWatchOps<'a> {
         let cfg = load_config(self.root)?;
         let plan = build_split_brain_plan(self.root, &cfg, true);
         restore_policy_rule(&cfg, &self.runner)?;
-        let _ = apply_dhcp_dns_state(self.root, &cfg, &plan, &self.runner);
+        apply_dhcp_dns_state(self.root, &cfg, &plan, &self.runner)?;
         let mut rt = RuntimeHeartbeatState::load(self.root);
         rt.failover_active = false;
         rt.failover_reason.clear();
-        let _ = rt.save(self.root);
+        rt.save(self.root)?;
         Ok(())
     }
 
@@ -617,6 +733,23 @@ impl<'a> WatchOps for LiveWatchOps<'a> {
     }
 }
 
+/// Seed `WatchMachine` on watcher startup from live tunnel inspection AND saved
+/// `RuntimeHeartbeatState::failover_active` so restarts during fail-open resume `DegradedBypass`.
+pub fn build_seeded_watch_machine(root: &Path, runner: &dyn CmdRunner) -> WatchMachine {
+    let rt = RuntimeHeartbeatState::load(root);
+    let (seed_v4, seed_v6, initial_active) = match load_config(root) {
+        Ok(cfg) => {
+            let wan = discover_wan_info(&cfg, runner);
+            let eff = resolve_effective_carrier(root, &cfg, &wan);
+            let details = inspect_tunnel_details_for(&cfg.dev_name, eff, runner);
+            let active = tunnel_endpoints_match(root, &cfg, &wan, eff, &details);
+            (details.local_v4, details.local_v6, active)
+        }
+        Err(_) => (None, None, false),
+    };
+    WatchMachine::new_seeded_with_failover(seed_v4, seed_v6, initial_active, rt.failover_active)
+}
+
 /// CLI entrypoint registered in `zte-core-bin` as `ferro-npu-proxy`.
 pub fn run_cli(args: &[String]) -> i32 {
     let mut root = PathBuf::from("/");
@@ -634,6 +767,7 @@ pub fn run_cli(args: &[String]) -> i32 {
             args[0].as_str(),
             "up" | "down"
                 | "restart"
+                | "reload"
                 | "status"
                 | "sync-clash"
                 | "heartbeat"
@@ -673,7 +807,7 @@ pub fn run_cli(args: &[String]) -> i32 {
 
     let Some(&cmd) = pos.first() else {
         eprintln!(
-            "Usage: ferro-npu-proxy [--root DIR] <up|down|restart|status [--json]|sync-clash|heartbeat|import <uri>|export-uri|event|watch>"
+            "Usage: ferro-npu-proxy [--root DIR] <up|down|restart|reload|status [--json]|sync-clash|heartbeat|import <uri>|export-uri|event|watch>"
         );
         return 2;
     };
@@ -682,7 +816,7 @@ pub fn run_cli(args: &[String]) -> i32 {
         "-h" | "--help" => {
             println!(
                 "ferro-npu-proxy — FerroOS Zero-CPU NPU Hardware VPS Tunnel + Clash Split-Brain\n\
-                 Subcommands: up | down | restart | status [--json] | sync-clash | heartbeat | import <uri> | export-uri | event | watch"
+                 Subcommands: up | down | restart | reload | status [--json] | sync-clash | heartbeat | import <uri> | export-uri | event | watch"
             );
             0
         }
@@ -715,6 +849,25 @@ pub fn run_cli(args: &[String]) -> i32 {
                 }
             };
             match cmd_restart_locked(&root) {
+                Ok(msg) => {
+                    println!("{msg}");
+                    0
+                }
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    1
+                }
+            }
+        }
+        "reload" => {
+            let _lock = match acquire_under(&root, FERRO_NPU_PROXY_LOCK) {
+                Ok(g) => g,
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    return 1;
+                }
+            };
+            match cmd_reload_locked(&root) {
                 Ok(msg) => {
                     println!("{msg}");
                     0
@@ -830,17 +983,7 @@ pub fn run_cli(args: &[String]) -> i32 {
                 return 0;
             }
             let runner = RealCmdRunner;
-            let (seed_v4, seed_v6, initial_active) = match load_config(&root) {
-                Ok(cfg) => {
-                    let wan = discover_wan_info(&cfg, &runner);
-                    let eff = resolve_effective_carrier(&root, &cfg, &wan);
-                    let (carrier_ok, lv4, lv6) =
-                        inspect_tunnel_dev_for(&cfg.dev_name, eff, &runner);
-                    (lv4, lv6, carrier_ok)
-                }
-                Err(_) => (None, None, false),
-            };
-            let mut wm = WatchMachine::new_seeded(seed_v4, seed_v6, initial_active);
+            let mut wm = build_seeded_watch_machine(&root, &runner);
             let mut ops = LiveWatchOps::new(&root);
             match run_watch_loop(&root, &mut wm, &mut ops) {
                 Ok(()) => 0,

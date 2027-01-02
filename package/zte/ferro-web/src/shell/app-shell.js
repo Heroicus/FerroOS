@@ -31,6 +31,7 @@ export function mountAppShell({ rootEl, store, api, sse = null, onLoginSuccess, 
   let drawerSheetMode = isDrawerSheetViewport();
 
   let pageShellEl = null;
+  let mainColEl = null;
   let sidebarHost = null;
   let topbarHost = null;
   let bannerHost = null;
@@ -42,13 +43,14 @@ export function mountAppShell({ rootEl, store, api, sse = null, onLoginSuccess, 
   let modalHost = null;
   let logoutModalHost = null;
   let cmdkHost = null;
+  let txModalHost = null;
   let netAlertHost = null;
   let toastHost = null;
   let veilHost = null;
 
   const getHosts = () => ({
     sidebarHost, topbarHost, bannerHost, subnavHost, viewHost, dockHost,
-    moreSheetHost, drawerHost, modalHost, logoutModalHost, cmdkHost, netAlertHost, toastHost, veilHost,
+    moreSheetHost, drawerHost, modalHost, logoutModalHost, cmdkHost, txModalHost, netAlertHost, toastHost, veilHost,
   });
 
   const isShellMounted = () => shellMounted;
@@ -70,9 +72,10 @@ export function mountAppShell({ rootEl, store, api, sse = null, onLoginSuccess, 
       shellMounted = false;
       sidebar?.resetRefs();
       topbar?.resetRefs();
-      pageShellEl = subnavHost = dockHost = moreSheetHost = logoutModalHost = null;
+      pageShellEl = mainColEl = subnavHost = dockHost = moreSheetHost = logoutModalHost = txModalHost = null;
     },
     onRenderTopbar: () => topbar?.renderTopbar(),
+    onLogoutModalChange: () => syncOverlayInert(),
   });
 
   sidebar = createSidebarController({
@@ -80,6 +83,7 @@ export function mountAppShell({ rootEl, store, api, sse = null, onLoginSuccess, 
     getHosts,
     isShellMounted,
     openLogoutConfirmModal: () => authPrompts.openLogoutConfirmModal(),
+    guardDirtyLeave: (fn, opts) => silentSync.guardDirtyLeave(fn, opts),
   });
 
   const overlays = createOverlaysController({
@@ -117,11 +121,35 @@ export function mountAppShell({ rootEl, store, api, sse = null, onLoginSuccess, 
 
   function syncOverlayInert(st = store.getState()) {
     if (!shellMounted) return;
-    const isDesk = typeof window !== 'undefined' && typeof window.innerWidth === 'number' && window.innerWidth > 1120;
-    const hasOverlay = Boolean(
-      st.modal?.open || st.drawer?.open || st.cmdkOpen || authPrompts.isLogoutOpen() || (st.mobileNavOpen && !isDesk)
+    const allOverlayTargets = [
+      pageShellEl, mainColEl, dockHost, moreSheetHost, drawerHost, modalHost, logoutModalHost, cmdkHost,
+    ];
+    if (isTxPending(st.txStatus)) {
+      silentSync.syncBackgroundInert(
+        [pageShellEl, dockHost, moreSheetHost, drawerHost, modalHost, logoutModalHost, cmdkHost],
+        true,
+        allOverlayTargets
+      );
+      return;
+    }
+    const blockingOverlay = Boolean(
+      st.modal?.open || st.drawer?.open || st.cmdkOpen || authPrompts.isLogoutOpen()
     );
-    silentSync.syncBackgroundInert([pageShellEl, dockHost], hasOverlay);
+    if (blockingOverlay) {
+      silentSync.syncBackgroundInert([pageShellEl, dockHost], true, allOverlayTargets);
+      return;
+    }
+    const isDesk = typeof window !== 'undefined' && typeof window.innerWidth === 'number' && window.innerWidth > 1120;
+    if (st.mobileNavOpen && !isDesk) {
+      const isTablet = typeof window !== 'undefined' && typeof window.innerWidth === 'number' && window.innerWidth > 820;
+      silentSync.syncBackgroundInert(
+        isTablet ? [mainColEl, dockHost] : [pageShellEl, dockHost],
+        true,
+        allOverlayTargets
+      );
+      return;
+    }
+    silentSync.syncBackgroundInert([], false, allOverlayTargets);
   }
 
   function handleSyncUrlTab(tabId) {
@@ -202,6 +230,7 @@ export function mountAppShell({ rootEl, store, api, sse = null, onLoginSuccess, 
     store,
     api,
     getBannerHost: () => bannerHost,
+    getTxModalHost: () => txModalHost,
     isShellMounted,
     isShellDestroyed,
     canRefreshActiveViewOnRevert: silentSync.canRefreshActiveViewOnRevert,
@@ -231,8 +260,8 @@ export function mountAppShell({ rootEl, store, api, sse = null, onLoginSuccess, 
     viewHost.addEventListener?.('input', markViewDirty);
     viewHost.addEventListener?.('change', markViewDirty);
     viewHost.addEventListener?.('submit', () => { viewDirty = false; });
-    const mainCol = h('div', { class: 'wb-main-col stage-col page-wrapper' }, topbarHost, bannerHost, subnavHost, viewHost);
-    pageShellEl = h('div', { class: 'wb-root page' }, sidebarHost, mainCol);
+    mainColEl = h('div', { class: 'wb-main-col stage-col page-wrapper' }, topbarHost, bannerHost, subnavHost, viewHost);
+    pageShellEl = h('div', { class: 'wb-root page' }, sidebarHost, mainColEl);
     dockHost = h('nav', { class: 'wb-bottom-dock mobile-tabbar', 'aria-label': '底部导航' });
     veilHost = h('div', null);
     moreSheetHost = h('div', null);
@@ -240,6 +269,7 @@ export function mountAppShell({ rootEl, store, api, sse = null, onLoginSuccess, 
     modalHost = h('div', null);
     logoutModalHost = h('div', null);
     cmdkHost = h('div', null);
+    txModalHost = h('div', { class: 'wb-tx-modal' });
     netAlertHost = h('div', { class: 'net-alert-stack', role: 'region', 'aria-label': '网络故障预警', 'aria-live': 'assertive' });
     toastHost = h('div', { class: 'toast-stack', 'aria-live': 'polite' });
 
@@ -251,6 +281,7 @@ export function mountAppShell({ rootEl, store, api, sse = null, onLoginSuccess, 
     rootEl.appendChild(modalHost);
     rootEl.appendChild(logoutModalHost);
     rootEl.appendChild(cmdkHost);
+    rootEl.appendChild(txModalHost);
     rootEl.appendChild(netAlertHost);
     rootEl.appendChild(toastHost);
     shellMounted = true;
@@ -353,7 +384,7 @@ export function mountAppShell({ rootEl, store, api, sse = null, onLoginSuccess, 
     if (wasUnmounted || changed.includes('cmdkOpen')) cmdk.renderCmdk();
     if (wasUnmounted || changed.some((k) => ['networkAlerts', 'overview', 'viewMode'].includes(k))) overlays.renderNetworkAlerts();
     if (wasUnmounted || changed.includes('toasts')) overlays.renderToasts();
-    if (wasUnmounted || changed.some((k) => ['modal', 'drawer', 'cmdkOpen', 'mobileNavOpen'].includes(k))) syncOverlayInert(st);
+    if (wasUnmounted || changed.some((k) => ['modal', 'drawer', 'cmdkOpen', 'mobileNavOpen', 'txStatus'].includes(k))) syncOverlayInert(st);
     if (wasUnmounted || changed.includes('route')) renderActiveView(true);
     if (wasUnmounted || changed.includes('auth')) {
       authPrompts.probeSetupStatus();
@@ -368,6 +399,7 @@ export function mountAppShell({ rootEl, store, api, sse = null, onLoginSuccess, 
     topbar.renderTopbar();
     txBanner.renderBanners();
     overlays.renderNetworkAlerts();
+    syncOverlayInert();
     renderActiveView(true);
     authPrompts.probeSetupStatus();
     authPrompts.probePasswordStatus();

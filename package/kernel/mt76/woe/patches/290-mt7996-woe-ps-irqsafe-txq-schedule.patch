@@ -1,0 +1,161 @@
+Subject: [PATCH] mt76: add IRQ-safe *_nosched PS helpers to prevent ps->lock/active_txq_lock deadlock
+
+mt76_wcid_tx_limit_set(), mt76_wcid_ps_hold_clear(), and
+mt76_wcid_ps_hold_set() call mt76_sta_txq_schedule() ->
+ieee80211_schedule_txq() -> spin_lock_bh(&local->active_txq_lock[ac]) +
+spin_unlock_bh().
+
+Calling them while holding spin_lock_irqsave(&ps->lock) in zte_woe.c
+violates Linux locking rules in two fatal ways:
+1. Same-CPU recursive self-deadlock: in process/workqueue context with
+   softirq_count == 0 and IRQs disabled, spin_unlock_bh() can invoke
+   pending NET_RX_SOFTIRQ while ps->lock is still held, re-entering
+   mt7996_zte_woe_ps_* -> spin_lock_irqsave(&ps->lock).
+2. Dual-CPU AB-BA hard-IRQ deadlock: CPU0 holds ps->lock (IRQs off)
+   spinning on active_txq_lock[ac] while CPU1 holds active_txq_lock[ac]
+   (IRQs on) and takes a hard-IRQ timer callback spinning on ps->lock.
+
+Export *_nosched variants that perform only lock-free atomic/Dekker state
+updates and timer arming (safe under spin_lock_irqsave), plus
+mt76_wcid_txq_schedule() to run ieee80211_schedule_txq() after unlocking
+ps->lock with IRQs enabled under rcu_read_lock().
+
+--- a/mt76.h
++++ b/mt76.h
+@@ -1723,6 +1723,14 @@
+ void mt76_wcid_ps_hold_set(struct mt76_dev *dev, struct mt76_wcid *wcid,
+ 			   unsigned long timeout_jiffies);
+ void mt76_wcid_ps_hold_clear(struct mt76_dev *dev, struct mt76_wcid *wcid);
++bool mt76_wcid_tx_limit_set_nosched(struct mt76_dev *dev,
++				    struct mt76_wcid *wcid, u16 limit);
++bool mt76_wcid_ps_hold_set_nosched(struct mt76_dev *dev,
++				   struct mt76_wcid *wcid,
++				   unsigned long timeout_jiffies);
++bool mt76_wcid_ps_hold_clear_nosched(struct mt76_dev *dev,
++				     struct mt76_wcid *wcid);
++void mt76_wcid_txq_schedule(struct mt76_dev *dev, struct mt76_wcid *wcid);
+ void mt76_ps_hold_timer_fn(struct timer_list *t);
+ bool mt76_has_tx_pending(struct mt76_phy *phy);
+ int mt76_update_channel(struct mt76_phy *phy);
+--- a/tx.c
++++ b/tx.c
+@@ -1123,66 +1123,102 @@ void mt76_sta_ps_transition(struct mt76_dev *dev, struct mt76_wcid *wcid,
+ }
+ EXPORT_SYMBOL_GPL(mt76_sta_ps_transition);
+ 
+-void mt76_wcid_ps_hold_set(struct mt76_dev *dev, struct mt76_wcid *wcid,
+-			   unsigned long timeout_jiffies)
++void mt76_wcid_txq_schedule(struct mt76_dev *dev, struct mt76_wcid *wcid)
++{
++	if (!dev || !wcid)
++		return;
++
++	mt76_sta_txq_schedule(dev, mt76_wcid_primary(wcid));
++}
++EXPORT_SYMBOL_GPL(mt76_wcid_txq_schedule);
++
++bool mt76_wcid_ps_hold_set_nosched(struct mt76_dev *dev,
++				   struct mt76_wcid *wcid,
++				   unsigned long timeout_jiffies)
+ {
+ 	unsigned long until;
+ 
+ 	if (!dev || !wcid)
+-		return;
++		return false;
+ 
+ 	wcid = mt76_wcid_primary(wcid);
+ 	if (test_bit(MT_WCID_FLAG_PS_HOLD, &wcid->flags))
+-		return;
++		return false;
+ 
+ 	until = (jiffies + max(timeout_jiffies, 1UL)) ?: 1UL;
+ 	WRITE_ONCE(wcid->ps_hold_until, until);
+ 	/* Publish ps_hold_until before setting MT_WCID_FLAG_PS_HOLD. */
+ 	smp_wmb();
+ 	if (test_and_set_bit(MT_WCID_FLAG_PS_HOLD, &wcid->flags))
+-		return;
++		return false;
+ 
+ 	/* Pair with smp_mb() after tx_inflight_limit = 0 on wake so a
+ 	 * concurrent wake can never leave an awake STA held.
+ 	 */
+ 	smp_mb__after_atomic();
+-	if (!READ_ONCE(wcid->tx_inflight_limit)) {
+-		if (test_and_clear_bit(MT_WCID_FLAG_PS_HOLD, &wcid->flags))
+-			mt76_sta_txq_schedule(dev, wcid);
+-		return;
+-	}
++	if (!READ_ONCE(wcid->tx_inflight_limit))
++		return test_and_clear_bit(MT_WCID_FLAG_PS_HOLD, &wcid->flags);
+ 
+ 	atomic_inc(&dev->ps_hold_on);
+ 	timer_reduce(&dev->ps_hold_timer, until);
++	return false;
++}
++EXPORT_SYMBOL_GPL(mt76_wcid_ps_hold_set_nosched);
++
++void mt76_wcid_ps_hold_set(struct mt76_dev *dev, struct mt76_wcid *wcid,
++			   unsigned long timeout_jiffies)
++{
++	if (mt76_wcid_ps_hold_set_nosched(dev, wcid, timeout_jiffies))
++		mt76_sta_txq_schedule(dev, mt76_wcid_primary(wcid));
+ }
+ EXPORT_SYMBOL_GPL(mt76_wcid_ps_hold_set);
+ 
+-void mt76_wcid_ps_hold_clear(struct mt76_dev *dev, struct mt76_wcid *wcid)
++bool mt76_wcid_ps_hold_clear_nosched(struct mt76_dev *dev,
++				     struct mt76_wcid *wcid)
+ {
+ 	if (!dev || !wcid)
+-		return;
++		return false;
+ 
+ 	wcid = mt76_wcid_primary(wcid);
+ 	if (test_and_clear_bit(MT_WCID_FLAG_PS_HOLD, &wcid->flags)) {
+ 		atomic_inc(&dev->ps_hold_wake);
+-		mt76_sta_txq_schedule(dev, wcid);
++		return true;
+ 	}
++
++	return false;
++}
++EXPORT_SYMBOL_GPL(mt76_wcid_ps_hold_clear_nosched);
++
++void mt76_wcid_ps_hold_clear(struct mt76_dev *dev, struct mt76_wcid *wcid)
++{
++	if (mt76_wcid_ps_hold_clear_nosched(dev, wcid))
++		mt76_sta_txq_schedule(dev, mt76_wcid_primary(wcid));
+ }
+ EXPORT_SYMBOL_GPL(mt76_wcid_ps_hold_clear);
+ 
+-void mt76_wcid_tx_limit_set(struct mt76_dev *dev, struct mt76_wcid *wcid,
+-			    u16 limit)
++bool mt76_wcid_tx_limit_set_nosched(struct mt76_dev *dev,
++				    struct mt76_wcid *wcid, u16 limit)
+ {
+ 	u16 prev;
+ 
++	(void)dev;
++	if (!wcid)
++		return false;
+ 	wcid = mt76_wcid_primary(wcid);
+ 	prev = READ_ONCE(wcid->tx_inflight_limit);
+ 	WRITE_ONCE(wcid->tx_inflight_limit, limit);
+ 
+-	if (prev && (!limit || limit > prev))
+-		mt76_sta_txq_schedule(dev, wcid);
++	return prev && (!limit || limit > prev);
++}
++EXPORT_SYMBOL_GPL(mt76_wcid_tx_limit_set_nosched);
++
++void mt76_wcid_tx_limit_set(struct mt76_dev *dev, struct mt76_wcid *wcid,
++			    u16 limit)
++{
++	if (mt76_wcid_tx_limit_set_nosched(dev, wcid, limit))
++		mt76_sta_txq_schedule(dev, mt76_wcid_primary(wcid));
+ }
+ EXPORT_SYMBOL_GPL(mt76_wcid_tx_limit_set);
+ 
+ void mt76_wcid_tx_hold_set(struct mt76_dev *dev, struct mt76_wcid *wcid,
+ 			   bool hold)

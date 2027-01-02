@@ -347,13 +347,14 @@ fn lookup_or_alloc_hyst(
         i += 1;
     }
 
+    const _: () = assert!(MLO_HYST_SLOTS.is_power_of_two());
     if let Some(idx) = found_idx {
-        let slot = &mut slots[idx];
+        let slot = &mut slots[idx & (MLO_HYST_SLOTS - 1)];
         slot.last_use_us = now_us;
         return &mut slot.hyst;
     }
 
-    let target = free_idx.unwrap_or(oldest_idx);
+    let target = free_idx.unwrap_or(oldest_idx) & (MLO_HYST_SLOTS - 1);
     let slot = &mut slots[target];
     slot.wcid = wcid;
     slot.used = 1;
@@ -445,7 +446,7 @@ pub extern "C" fn ferro_wifi_ctx_update_config(
     }
     unsafe {
         let new_cfg = *cfg;
-        ptr::addr_of_mut!((*ctx).ps.cfg).write(new_cfg);
+        (&mut *ptr::addr_of_mut!((*ctx).ps)).update_config(new_cfg);
         ptr::addr_of_mut!((*ctx).mlo_cfg).write(new_cfg);
     }
     FWK_OK
@@ -1450,15 +1451,17 @@ pub extern "C" fn ferro_wifi_rro_validate_tag(
     if tag.is_null() {
         return rro_rx::RxTagError::BadMagic as u8;
     }
-    match unsafe {
-        validate_rx_tag_recycle(
-            &*tag,
-            sdp0_pa,
-            expected_buf_addr,
-            actual_buf_addr,
-            expected_dma_addr,
-        )
-    } {
+    if ((tag as usize) & (align_of::<WoeRxTag>() - 1)) != 0 {
+        return rro_rx::RxTagError::BadMagic as u8;
+    }
+    let tag_val = unsafe { ptr::read_unaligned(tag) };
+    match validate_rx_tag_recycle(
+        &tag_val,
+        sdp0_pa,
+        expected_buf_addr,
+        actual_buf_addr,
+        expected_dma_addr,
+    ) {
         Ok(tok) => {
             if !out_token.is_null() {
                 unsafe {
@@ -2219,13 +2222,14 @@ mod tests {
     use super::*;
     use crate::core_engine::{
         FwkLinkSnap, FwkSerPhase, FWK_ACT_SINGLE_5G_HOLD_PACING, FWK_BAND_2G, FWK_BAND_5G,
-        FWK_LINK_F_BEACON_OK, FWK_LINK_F_BSSID_VALID, FWK_LINK_F_CHAN_MATCH, FWK_LINK_F_EHT_CAP,
-        FWK_LINK_F_HE_CAP, FWK_LINK_F_MCU_PS, FWK_LINK_F_MLD_SECURE, FWK_LINK_F_PEER_ADDR_VALID,
-        FWK_LINK_F_PTK_READY, FWK_LINK_F_STA, FWK_LINK_F_VALID, FWK_REASON_STALE_RX_PM_IGNORED,
-        FWK_RX_PM_SLEEP, FWK_SER_STEP_QUIESCE_RX, FWK_STA_F_AUTHORIZED, FWK_STA_F_DEFLINK_MATCH,
-        FWK_STA_F_DISTINCT_LINK_ADDRS, FWK_STA_F_ENCAP_OFFLOAD, FWK_STA_F_HW_READY,
-        FWK_STA_F_IS_MT7990, FWK_STA_F_MLO, FWK_STA_F_MLO_PENDING, FWK_STA_F_SETUP_BSSID_MATCH,
-        FWK_STA_F_TARGET_ELIGIBLE, FWK_STA_F_VIF_IS_AP, FWK_STA_F_VIF_IS_MLD, FWK_STA_F_WME,
+        FWK_CFG_MLO_PS_BYPASS, FWK_LINK_F_BEACON_OK, FWK_LINK_F_BSSID_VALID,
+        FWK_LINK_F_CHAN_MATCH, FWK_LINK_F_EHT_CAP, FWK_LINK_F_HE_CAP, FWK_LINK_F_MCU_PS,
+        FWK_LINK_F_MLD_SECURE, FWK_LINK_F_PEER_ADDR_VALID, FWK_LINK_F_PTK_READY, FWK_LINK_F_STA,
+        FWK_LINK_F_VALID, FWK_REASON_STALE_RX_PM_IGNORED, FWK_RX_PM_SLEEP, FWK_SER_STEP_QUIESCE_RX,
+        FWK_STA_F_AUTHORIZED, FWK_STA_F_DEFLINK_MATCH, FWK_STA_F_DISTINCT_LINK_ADDRS,
+        FWK_STA_F_ENCAP_OFFLOAD, FWK_STA_F_HW_READY, FWK_STA_F_IS_MT7990, FWK_STA_F_MLO,
+        FWK_STA_F_MLO_PENDING, FWK_STA_F_SETUP_BSSID_MATCH, FWK_STA_F_TARGET_ELIGIBLE,
+        FWK_STA_F_VIF_IS_AP, FWK_STA_F_VIF_IS_MLD, FWK_STA_F_WME,
     };
 
     /// Heap-backed aligned buffer emulating Linux `kzalloc(ferro_wifi_ctx_size(), GFP_KERNEL)`.
@@ -2237,7 +2241,7 @@ mod tests {
         let mut buf = std::vec![0u64; words].into_boxed_slice();
         let mut cfg = FwkConfig::legacy_v65_for_test();
         ferro_wifi_config_default(&mut cfg);
-        assert_eq!(cfg.primary_5g_hold_us, 32_000);
+        assert_eq!(cfg.primary_5g_hold_us, 0);
         let rc = ferro_wifi_ctx_init(buf.as_mut_ptr() as *mut u8, sz, &cfg);
         assert_eq!(rc, FWK_OK);
         buf
@@ -2360,7 +2364,12 @@ mod tests {
         );
         assert_eq!(act.reason_code, FWK_REASON_STALE_RX_PM_IGNORED);
 
-        // 5 GHz AWDL asymmetric sleep: MLO link selection holds 5 GHz for <32 ms
+        // 5 GHz AWDL asymmetric sleep with opt-in 32 ms hold + MLO TCF doze (bypass OFF)
+        let mut hold_cfg = FwkConfig::default_ferro();
+        hold_cfg.primary_5g_hold_us = 32_000;
+        hold_cfg.flags = (hold_cfg.flags & !FWK_CFG_MLO_PS_BYPASS)
+            | crate::core_engine::FWK_CFG_MLO_TCF_DOZE;
+        assert_eq!(ferro_wifi_ctx_update_config(ctx, &hold_cfg), FWK_OK);
         sta.def.flags |= FWK_LINK_F_MCU_PS;
         let mut link_dec = MloTxLinkDecision {
             selected_link_id: 0,
@@ -2377,14 +2386,14 @@ mod tests {
         assert_eq!(link_dec.selected_band, FWK_BAND_5G);
         assert_eq!(link_dec.hold_5g_active, 1);
 
-        // PS worker enters single-link 5G hold pacing after 4 ms grace
+        // PS worker enters single-link 5G hold pacing after 5 ms grace
         assert_eq!(
             ferro_wifi_ps_on_mcu_sync(ctx, 16, false, true, 100_000, 100_000, &sta, &mut act),
             FWK_OK
         );
         let hw = FwkHwEpochSnap::empty();
         assert_eq!(
-            ferro_wifi_ps_tick_worker(ctx, 16, 104_000, &sta, &hw, &mut act),
+            ferro_wifi_ps_tick_worker(ctx, 16, 105_000, &sta, &hw, &mut act),
             FWK_OK
         );
         assert_eq!(act.op, FwkPsOp::SetTcfPace);
@@ -2394,7 +2403,7 @@ mod tests {
 
         let mut commit_act = FwkPsAction::noop(16);
         assert_eq!(
-            ferro_wifi_ps_commit_op(ctx, 16, act.op as u32, true, FWK_OK, 104_000, &mut commit_act),
+            ferro_wifi_ps_commit_op(ctx, 16, act.op as u32, true, FWK_OK, 105_000, &mut commit_act),
             FWK_OK
         );
 
@@ -2462,16 +2471,20 @@ mod tests {
         sta_nm.flags &= !FWK_STA_F_MLO;
         sta_nm.has_sec = 0;
         sta_nm.def.wcid = 129;
+        // Restore default config before non-MLO rx_pm=2 observe-only check.
+        let def_cfg = FwkConfig::default_ferro();
+        assert_eq!(ferro_wifi_ctx_update_config(ctx, &def_cfg), FWK_OK);
         // Default OEM config: unconfirmed rx_pm=2 is observe-only (no IdmFence / TcfMicroDoze).
         assert_eq!(
             ferro_wifi_ps_on_rx_pm(ctx, 17, false, FWK_RX_PM_SLEEP, 199_000, 199_000, &sta_nm, &mut act),
             FWK_OK
         );
         assert_eq!(act.action_flags, 0);
-        // Opt in FWK_CFG_RX_PM_SLEEP_FENCE via live config update: non-MLO 5G enters SetIdmFence
-        // (never SetTcfPace), and clean TX ACK at >= 3 ms clears phantom sleep cleanly.
+        // Opt in FWK_CFG_RX_PM_SLEEP_FENCE via live config update (bypass OFF): non-MLO 5G enters SetIdmFence
+        // (never SetTcfPace), and clean TX ACK at >= 1.5 ms clears phantom sleep cleanly.
         let mut opt_cfg = FwkConfig::default_ferro();
-        opt_cfg.flags |= crate::core_engine::FWK_CFG_RX_PM_SLEEP_FENCE;
+        opt_cfg.flags = (opt_cfg.flags & !FWK_CFG_MLO_PS_BYPASS)
+            | crate::core_engine::FWK_CFG_RX_PM_SLEEP_FENCE;
         assert_eq!(ferro_wifi_ctx_update_config(ctx, &opt_cfg), FWK_OK);
         assert_eq!(
             ferro_wifi_ps_on_rx_pm(ctx, 17, false, FWK_RX_PM_SLEEP, 200_000, 200_000, &sta_nm, &mut act),
@@ -2736,5 +2749,26 @@ mod tests {
             0x10,
         );
         assert_eq!(hist.find_key(key).unwrap().headers, 1);
+
+        // Unaligned WoeRxTag pointer and unaligned sdp0_pa must fail cleanly without UB.
+        #[repr(C, align(4))]
+        struct AlignedScratch([u8; 32]);
+        let raw = AlignedScratch([0u8; 32]);
+        let unaligned_ptr = unsafe { raw.0.as_ptr().add(1) as *const WoeRxTag };
+        let mut out_tok = 0u16;
+        assert_eq!(
+            ferro_wifi_rro_validate_tag(unaligned_ptr, 0x1000, 0x2000, 0x2000, 0x1000, &mut out_tok),
+            rro_rx::RxTagError::BadMagic as u8
+        );
+        let valid_tag = rro_rx::WoeRxTag::new(77, 0);
+        assert_eq!(
+            ferro_wifi_rro_validate_tag(&valid_tag, 0x1004, 0x2000, 0x2000, 0x1004, &mut out_tok),
+            rro_rx::RxTagError::InvalidPa as u8
+        );
+        assert_eq!(
+            ferro_wifi_rro_validate_tag(&valid_tag, 0x1000, 0x2000, 0x2000, 0x1000, &mut out_tok),
+            0
+        );
+        assert_eq!(out_tok, 77);
     }
 }

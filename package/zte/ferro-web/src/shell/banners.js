@@ -7,7 +7,7 @@ import { renderBespokeSvg } from '../lib/bespoke-svgs.js';
 
 const isBottomSheetViewport = () => typeof window !== 'undefined' && typeof window.innerWidth === 'number' && window.innerWidth <= 768;
 
-export function collectNetworkAlerts(st) {
+function collectNetworkAlerts(st) {
   const primary = Array.isArray(st?.networkAlerts) ? st.networkAlerts : [];
   const fromOv = Array.isArray(st?.overview?.network_alerts) ? st.overview.network_alerts : [];
   const src = primary.length ? primary : fromOv;
@@ -101,7 +101,7 @@ export function createOverlaysController({
               'div',
               { class: 'modal-head console-modal-head' },
               h('div', { style: { minWidth: 0 } }, h('h3', null, d.title), d.subtitle ? h('p', { class: 't-caption t-muted drawer-sub' }, d.subtitle) : null),
-              h('button', { type: 'button', class: 'btn btn-sm', onClick: () => store.closeDrawer() }, '关闭')
+              h('button', { type: 'button', class: 'modal-close-btn', title: '关闭', 'aria-label': '关闭', onClick: () => store.closeDrawer() }, renderUiIconSvg('x', 16))
             ),
             h('div', { class: 'modal-body console-modal-body' }, d.content)
           )
@@ -124,7 +124,7 @@ export function createOverlaysController({
         'div',
         { class: 'drawer-head' },
         h('div', { style: { minWidth: 0, flex: '1 1 auto' } }, h('h3', null, d.title), d.subtitle ? h('p', { class: 't-caption t-muted drawer-sub' }, d.subtitle) : null),
-        h('button', { type: 'button', class: 'btn btn-sm', onClick: () => store.closeDrawer() }, '关闭')
+        h('button', { type: 'button', class: 'modal-close-btn', title: '关闭', 'aria-label': '关闭', onClick: () => store.closeDrawer() }, renderUiIconSvg('x', 16))
       ),
       h('div', { class: 'drawer-body' }, d.content)
     );
@@ -152,7 +152,7 @@ export function createOverlaysController({
             'div',
             { class: 'modal-head' },
             h('h3', null, m.title),
-            h('button', { type: 'button', class: 'btn btn-sm', onClick: () => store.closeModal() }, '关闭')
+            h('button', { type: 'button', class: 'modal-close-btn', title: '关闭', 'aria-label': '关闭', onClick: () => store.closeModal() }, renderUiIconSvg('x', 16))
           ),
           h('div', { class: 'modal-body' }, m.content),
           m.footer ? h('div', { class: 'modal-foot' }, m.footer) : null

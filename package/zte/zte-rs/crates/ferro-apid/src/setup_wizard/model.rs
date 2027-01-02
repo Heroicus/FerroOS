@@ -432,12 +432,29 @@ pub(super) fn is_auto_or_zero_channel(ch: &str) -> bool {
     t.eq_ignore_ascii_case("auto") || t == "0"
 }
 
+/// Preferred 5 GHz operating mode for the one-click wizard.
+///
+/// An existing 160 MHz selection stays on the 160 MHz ladder (36/44 are handled separately).
+/// Fresh, auto, or 80 MHz-class radios in UNII-3 countries (CN/HK/US/TW/AU/SG) recommend
+/// EHT80 with primary channel 149, aligned with Apple AWDL's social channel. Other
+/// regulatory domains retain the conservative EHT160 / channel-36 recommendation.
+pub(super) fn preferred_5g_optimize_htmode(country: &str, before_htmode: &str) -> &'static str {
+    let is_160 = before_htmode.trim().to_ascii_uppercase().ends_with("160");
+    if is_high_power_country(country) && !is_160 {
+        "EHT80"
+    } else {
+        "EHT160"
+    }
+}
+
 /// Resolve unsafe/auto/empty channels to safe non-DFS fixed channels for MT7993 single-wiphy
 /// (prevents concurrent ACS `-EBUSY` dropping the 5 GHz radio):
 /// - 2.4 GHz: `"auto"` / `"0"` / `""` -> `"6"`
 /// - 5 GHz `EHT160` / `HE160`: `"auto"` / `"0"` / `""` or `>= 149` -> `"36"` (UNII-1 160 MHz)
-/// - 5 GHz `EHT80` / `HE80` / `VHT80`: `"auto"` / `"0"` / `""` -> `"149"` (UNII-3 non-DFS 80 MHz)
-pub(super) fn resolve_safe_fixed_channel(
+/// - 5 GHz 80 MHz in CN/HK/US/TW/AU/SG: prefer `"149"` (UNII-3 non-DFS, AWDL-aligned)
+/// - 5 GHz `EHT40/20` in those countries: keep a safe `"149"` default; elsewhere `"36"`
+pub(super) fn resolve_safe_fixed_channel_for_country(
+    country: &str,
     band: &str,
     htmode: &str,
     current_channel: &str,
@@ -453,8 +470,17 @@ pub(super) fn resolve_safe_fixed_channel(
             _ => Some("6"),
         };
     }
-    let is_160 = htmode.trim().to_ascii_uppercase().ends_with("160");
-    let safe_5g = if is_160 { "36" } else { "149" };
+    let ht = htmode.trim().to_ascii_uppercase();
+    let is_160 = ht.ends_with("160");
+    let is_80 = !is_160 && ht.ends_with("80");
+    let prefer_unii3 = is_high_power_country(country);
+    // 80 MHz is the product recommendation: if the radio is not already on an
+    // existing 160 MHz selection, move it to the single preferred UNII-3 primary.
+    // Explicit 160 MHz configurations stay untouched at 36/40/44/48 below.
+    if is_80 && prefer_unii3 {
+        return if ch == "149" { None } else { Some("149") };
+    }
+    let safe_5g = if is_160 || !prefer_unii3 { "36" } else { "149" };
     if is_auto {
         return Some(safe_5g);
     }
@@ -464,6 +490,16 @@ pub(super) fn resolve_safe_fixed_channel(
         Ok(_) => None,
         Err(_) => Some(safe_5g),
     }
+}
+
+/// Compatibility wrapper used by 2.4 GHz callers and existing call units. The CN
+/// default is the product baseline and selects 149 for its 80 MHz UNII-3 block.
+pub(super) fn resolve_safe_fixed_channel(
+    band: &str,
+    htmode: &str,
+    current_channel: &str,
+) -> Option<&'static str> {
+    resolve_safe_fixed_channel_for_country("CN", band, htmode, current_channel)
 }
 
 /// Select ONLY the primary AP / MLO `wifi-iface` target(s) for main Wi-Fi edits.

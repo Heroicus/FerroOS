@@ -11,6 +11,7 @@ use std::io::{self, Read, Write};
 
 const BLOCK_SIZE: usize = 512;
 const ZERO_BLOCK: [u8; BLOCK_SIZE] = [0u8; BLOCK_SIZE];
+const OCTAL_MAX_7: u64 = 0o10_000_000; // 2_097_152 (7 octal digits in USTAR uid/gid)
 const OCTAL_MAX_11: u64 = 0o100_000_000_000; // 8 GiB (8_589_934_592)
 const MAX_META_BYTES: u64 = 1024 * 1024; // 1 MiB cap for PAX/GNU metadata payloads
 const IO_CHUNK_SIZE: usize = 32 * 1024;
@@ -88,7 +89,7 @@ impl<W: Write> TarWriter<W> {
         }
     }
 
-    /// Append a regular file from an in-memory byte slice.
+    /// Append a regular file from an in-memory byte slice (default owner `0:0`).
     pub fn append_bytes(
         &mut self,
         path: &str,
@@ -96,12 +97,34 @@ impl<W: Write> TarWriter<W> {
         mtime: u64,
         bytes: &[u8],
     ) -> io::Result<()> {
-        self.write_entry_header(path, TarEntryKind::File, mode, mtime, bytes.len() as u64, None)?;
+        self.append_bytes_with_owner(path, mode, mtime, 0, 0, bytes)
+    }
+
+    /// Append a regular file from an in-memory byte slice with explicit `uid` and `gid`.
+    pub fn append_bytes_with_owner(
+        &mut self,
+        path: &str,
+        mode: u32,
+        mtime: u64,
+        uid: u64,
+        gid: u64,
+        bytes: &[u8],
+    ) -> io::Result<()> {
+        self.write_entry_header(
+            path,
+            TarEntryKind::File,
+            mode,
+            mtime,
+            uid,
+            gid,
+            bytes.len() as u64,
+            None,
+        )?;
         self.writer.write_all(bytes)?;
         self.write_padding(bytes.len() as u64)
     }
 
-    /// Stream a regular file of known `size` bytes from `reader`.
+    /// Stream a regular file of known `size` bytes from `reader` (default owner `0:0`).
     /// Returns `UnexpectedEof` if `reader` yields fewer than `size` bytes.
     pub fn append_reader<R: Read>(
         &mut self,
@@ -111,7 +134,22 @@ impl<W: Write> TarWriter<W> {
         size: u64,
         reader: &mut R,
     ) -> io::Result<()> {
-        self.write_entry_header(path, TarEntryKind::File, mode, mtime, size, None)?;
+        self.append_reader_with_owner(path, mode, mtime, 0, 0, size, reader)
+    }
+
+    /// Stream a regular file of known `size` bytes from `reader` with explicit `uid` and `gid`.
+    /// Returns `UnexpectedEof` if `reader` yields fewer than `size` bytes.
+    pub fn append_reader_with_owner<R: Read>(
+        &mut self,
+        path: &str,
+        mode: u32,
+        mtime: u64,
+        uid: u64,
+        gid: u64,
+        size: u64,
+        reader: &mut R,
+    ) -> io::Result<()> {
+        self.write_entry_header(path, TarEntryKind::File, mode, mtime, uid, gid, size, None)?;
         let mut buf = vec![0u8; IO_CHUNK_SIZE];
         let mut remaining = size;
         while remaining > 0 {
@@ -129,19 +167,52 @@ impl<W: Write> TarWriter<W> {
         self.write_padding(size)
     }
 
-    /// Append a symbolic link entry.
+    /// Append a symbolic link entry (default owner `0:0`).
     pub fn append_symlink(&mut self, path: &str, target: &str, mtime: u64) -> io::Result<()> {
-        self.write_entry_header(path, TarEntryKind::Symlink, 0o777, mtime, 0, Some(target))
+        self.append_symlink_with_owner(path, target, mtime, 0, 0)
     }
 
-    /// Append a directory entry (normalizes to a trailing `/` if not already present).
+    /// Append a symbolic link entry with explicit `uid` and `gid`.
+    pub fn append_symlink_with_owner(
+        &mut self,
+        path: &str,
+        target: &str,
+        mtime: u64,
+        uid: u64,
+        gid: u64,
+    ) -> io::Result<()> {
+        self.write_entry_header(
+            path,
+            TarEntryKind::Symlink,
+            0o777,
+            mtime,
+            uid,
+            gid,
+            0,
+            Some(target),
+        )
+    }
+
+    /// Append a directory entry (normalizes to a trailing `/` if not already present, owner `0:0`).
     pub fn append_dir(&mut self, path: &str, mode: u32, mtime: u64) -> io::Result<()> {
+        self.append_dir_with_owner(path, mode, mtime, 0, 0)
+    }
+
+    /// Append a directory entry with explicit `uid` and `gid`.
+    pub fn append_dir_with_owner(
+        &mut self,
+        path: &str,
+        mode: u32,
+        mtime: u64,
+        uid: u64,
+        gid: u64,
+    ) -> io::Result<()> {
         let dir_path = if path.is_empty() || path.ends_with('/') {
             path.to_string()
         } else {
             format!("{path}/")
         };
-        self.write_entry_header(&dir_path, TarEntryKind::Dir, mode, mtime, 0, None)
+        self.write_entry_header(&dir_path, TarEntryKind::Dir, mode, mtime, uid, gid, 0, None)
     }
 
     /// Write the 1024-byte zero EOF trailer, flush, and return the inner writer.
@@ -163,12 +234,15 @@ impl<W: Write> TarWriter<W> {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn write_entry_header(
         &mut self,
         path: &str,
         kind: TarEntryKind,
         mode: u32,
         mtime: u64,
+        uid: u64,
+        gid: u64,
         size: u64,
         link_target: Option<&str>,
     ) -> io::Result<()> {
@@ -191,8 +265,16 @@ impl<W: Write> TarWriter<W> {
         let need_pax_link = link_target.is_some_and(|t| t.len() > 100 || !t.is_ascii());
         let need_pax_size = size >= OCTAL_MAX_11;
         let need_pax_mtime = mtime >= OCTAL_MAX_11;
+        let need_pax_uid = uid >= OCTAL_MAX_7;
+        let need_pax_gid = gid >= OCTAL_MAX_7;
 
-        if need_pax_path || need_pax_link || need_pax_size || need_pax_mtime {
+        if need_pax_path
+            || need_pax_link
+            || need_pax_size
+            || need_pax_mtime
+            || need_pax_uid
+            || need_pax_gid
+        {
             let mut pax = Vec::new();
             if need_pax_path {
                 pax.extend_from_slice(&format_pax_record("path", path));
@@ -208,6 +290,12 @@ impl<W: Write> TarWriter<W> {
             if need_pax_mtime {
                 pax.extend_from_slice(&format_pax_record("mtime", &mtime.to_string()));
             }
+            if need_pax_uid {
+                pax.extend_from_slice(&format_pax_record("uid", &uid.to_string()));
+            }
+            if need_pax_gid {
+                pax.extend_from_slice(&format_pax_record("gid", &gid.to_string()));
+            }
 
             let pax_name = make_pax_header_name(path);
             let pax_hdr = build_ustar_header(
@@ -215,6 +303,8 @@ impl<W: Write> TarWriter<W> {
                 "",
                 b'x',
                 0o644,
+                0,
+                0,
                 pax.len() as u64,
                 mtime.min(OCTAL_MAX_11 - 1),
                 "",
@@ -228,12 +318,16 @@ impl<W: Write> TarWriter<W> {
         let ustar_link = link_target.map(encode_ascii_truncated_100).unwrap_or_default();
         let ustar_size = if size < OCTAL_MAX_11 { size } else { 0 };
         let ustar_mtime = mtime.min(OCTAL_MAX_11 - 1);
+        let ustar_uid = uid.min(OCTAL_MAX_7 - 1);
+        let ustar_gid = gid.min(OCTAL_MAX_7 - 1);
 
         let hdr = build_ustar_header(
             &ustar_name,
             &ustar_prefix,
             kind.to_typeflag(),
             mode & 0o7777,
+            ustar_uid,
+            ustar_gid,
             ustar_size,
             ustar_mtime,
             &ustar_link,
@@ -316,11 +410,14 @@ fn encode_ustar_name_fallback(path: &str) -> (String, String) {
     (String::new(), encode_ascii_truncated_100(path))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_ustar_header(
     name: &str,
     prefix: &str,
     typeflag: u8,
     mode: u32,
+    uid: u64,
+    gid: u64,
     size: u64,
     mtime: u64,
     linkname: &str,
@@ -328,8 +425,8 @@ fn build_ustar_header(
     let mut hdr = [0u8; BLOCK_SIZE];
     write_str_field(&mut hdr[0..100], name);
     write_octal_field(&mut hdr[100..108], mode as u64);
-    write_octal_field(&mut hdr[108..116], 0); // uid
-    write_octal_field(&mut hdr[116..124], 0); // gid
+    write_octal_field(&mut hdr[108..116], uid);
+    write_octal_field(&mut hdr[116..124], gid);
     write_octal_field(&mut hdr[124..136], size);
     write_octal_field(&mut hdr[136..148], mtime);
     hdr[148..156].fill(b' ');
@@ -337,8 +434,8 @@ fn build_ustar_header(
     write_str_field(&mut hdr[157..257], linkname);
     hdr[257..263].copy_from_slice(b"ustar\0");
     hdr[263..265].copy_from_slice(b"00");
-    write_str_field(&mut hdr[265..297], "root");
-    write_str_field(&mut hdr[297..329], "root");
+    write_str_field(&mut hdr[265..297], if uid == 0 { "root" } else { "" });
+    write_str_field(&mut hdr[297..329], if gid == 0 { "root" } else { "" });
     write_octal_field(&mut hdr[329..337], 0); // devmajor
     write_octal_field(&mut hdr[337..345], 0); // devminor
     write_str_field(&mut hdr[345..500], prefix);
@@ -1158,14 +1255,14 @@ mod tests {
         // GNU 'L' header
         let mut payload = long_name.as_bytes().to_vec();
         payload.push(0);
-        let l_hdr = build_ustar_header("././@LongLink", "", b'L', 0, payload.len() as u64, 0, "");
+        let l_hdr = build_ustar_header("././@LongLink", "", b'L', 0, 0, 0, payload.len() as u64, 0, "");
         archive.extend_from_slice(&l_hdr);
         archive.extend_from_slice(&payload);
         let pad = (BLOCK_SIZE - (payload.len() % BLOCK_SIZE)) % BLOCK_SIZE;
         archive.extend_from_slice(&ZERO_BLOCK[..pad]);
         // Target file header + payload
         let body = b"gnu-payload";
-        let f_hdr = build_ustar_header("truncated", "", b'0', 0o644, body.len() as u64, 42, "");
+        let f_hdr = build_ustar_header("truncated", "", b'0', 0o644, 0, 0, body.len() as u64, 42, "");
         archive.extend_from_slice(&f_hdr);
         archive.extend_from_slice(body);
         archive.extend_from_slice(&ZERO_BLOCK[..BLOCK_SIZE - body.len()]);
@@ -1188,7 +1285,7 @@ mod tests {
     #[test]
     fn signed_checksum_fallback_and_truncated_tar_rejection() {
         // Construct a USTAR header with a high-bit byte in unused padding [500] and a signed checksum
-        let mut hdr = build_ustar_header("etc/signed.txt", "", b'0', 0o644, 3, 123, "");
+        let mut hdr = build_ustar_header("etc/signed.txt", "", b'0', 0o644, 0, 0, 3, 123, "");
         hdr[500] = 0x80; // negative as i8 (-128), positive as u8 (+128)
         hdr[148..156].fill(b' ');
         let signed_sum: i64 = hdr.iter().map(|&b| (b as i8) as i64).sum();
@@ -1245,6 +1342,8 @@ mod tests {
                 "",
                 b'x',
                 0o644,
+                0,
+                0,
                 pax.len() as u64,
                 0,
                 "",
@@ -1254,10 +1353,10 @@ mod tests {
             let pad = (BLOCK_SIZE - (pax.len() % BLOCK_SIZE)) % BLOCK_SIZE;
             archive.extend_from_slice(&ZERO_BLOCK[..pad]);
             // Forged Dir header carrying PAX size override
-            let dir_hdr = build_ustar_header("etc/evil/", "", b'5', 0o755, 0, 0, "");
+            let dir_hdr = build_ustar_header("etc/evil/", "", b'5', 0o755, 0, 0, 0, 0, "");
             archive.extend_from_slice(&dir_hdr);
             // Trailing normal entry + valid EOF trailer
-            let ok_hdr = build_ustar_header("etc/after.txt", "", b'0', 0o644, 0, 0, "");
+            let ok_hdr = build_ustar_header("etc/after.txt", "", b'0', 0o644, 0, 0, 0, 0, "");
             archive.extend_from_slice(&ok_hdr);
             archive.extend_from_slice(&ZERO_BLOCK);
             archive.extend_from_slice(&ZERO_BLOCK);
@@ -1363,6 +1462,8 @@ mod tests {
             "",
             b'L',
             0,
+            0,
+            0,
             l_payload.len() as u64,
             0,
             "",
@@ -1372,7 +1473,7 @@ mod tests {
 
         // File header carrying raw byte-sliced invalid UTF-8 in hdr[0..100] and hdr[345..500]
         let body = b"mixed-port: 7890\n";
-        let mut f_hdr = build_ustar_header("", "", b'0', 0o644, body.len() as u64, 1_700_000_100, "");
+        let mut f_hdr = build_ustar_header("", "", b'0', 0o644, 0, 0, body.len() as u64, 1_700_000_100, "");
         f_hdr[0..100].copy_from_slice(raw_fallback);
         f_hdr[345..349].copy_from_slice(&[b'x', b'/', 0xe6, 0x99]);
         recompute_ustar_checksum(&mut f_hdr);
@@ -1419,6 +1520,8 @@ mod tests {
             "",
             b'x',
             0o644,
+            0,
+            0,
             pax.len() as u64,
             0,
             "",
@@ -1426,7 +1529,7 @@ mod tests {
         archive.extend_from_slice(&pax_hdr);
         append_padded_block(&mut archive, &pax);
 
-        let mut pax_link_hdr = build_ustar_header("", "", b'2', 0o777, 0, 1_700_000_200, "");
+        let mut pax_link_hdr = build_ustar_header("", "", b'2', 0o777, 0, 0, 0, 1_700_000_200, "");
         pax_link_hdr[0..100].copy_from_slice(raw_path_fallback);
         pax_link_hdr[157..257].copy_from_slice(raw_link_fallback);
         pax_link_hdr[345..347].copy_from_slice(&[0xe6, 0x99]);
@@ -1441,6 +1544,8 @@ mod tests {
             "",
             b'K',
             0,
+            0,
+            0,
             k_payload.len() as u64,
             0,
             "",
@@ -1449,7 +1554,7 @@ mod tests {
         append_padded_block(&mut archive, &k_payload);
 
         let mut gnu_link_hdr =
-            build_ustar_header("etc/mihomo/current.yaml", "", b'2', 0o777, 0, 1_700_000_201, "");
+            build_ustar_header("etc/mihomo/current.yaml", "", b'2', 0o777, 0, 0, 0, 1_700_000_201, "");
         gnu_link_hdr[157..257].copy_from_slice(raw_link_fallback);
         recompute_ustar_checksum(&mut gnu_link_hdr);
         archive.extend_from_slice(&gnu_link_hdr);
@@ -1484,7 +1589,7 @@ mod tests {
         let mut archive = Vec::new();
 
         // Entry 1: truncated CJK in uname + Latin-1 in gname, no PAX override
-        let mut hdr1 = build_ustar_header("etc/config/lossy", "", b'0', 0o644, 2, 1_700_000_300, "");
+        let mut hdr1 = build_ustar_header("etc/config/lossy", "", b'0', 0o644, 0, 0, 2, 1_700_000_300, "");
         hdr1[265..297].fill(0);
         // "管理员" truncated mid-3-byte UTF-8 sequence (last char sliced to 2 bytes)
         hdr1[265..273].copy_from_slice(&[0xe7, 0xae, 0xa1, 0xe7, 0x90, 0x86, 0xe5, 0x91]);
@@ -1504,6 +1609,8 @@ mod tests {
             "",
             b'x',
             0o644,
+            0,
+            0,
             pax.len() as u64,
             0,
             "",
@@ -1511,7 +1618,7 @@ mod tests {
         archive.extend_from_slice(&pax_hdr);
         append_padded_block(&mut archive, &pax);
 
-        let mut hdr2 = build_ustar_header("etc/config/pax_owner", "", b'0', 0o644, 0, 1_700_000_301, "");
+        let mut hdr2 = build_ustar_header("etc/config/pax_owner", "", b'0', 0o644, 0, 0, 0, 1_700_000_301, "");
         hdr2[265..297].fill(0);
         hdr2[265..267].copy_from_slice(&[0xe6, 0x99]);
         hdr2[297..329].fill(0);
@@ -1550,7 +1657,7 @@ mod tests {
         };
 
         // 1. Invalid UTF-8 in USTAR name (hdr[0..100]) without path override -> rejected
-        let mut bad_name = build_ustar_header("", "", b'0', 0o644, 0, 1_700_000_400, "");
+        let mut bad_name = build_ustar_header("", "", b'0', 0o644, 0, 0, 0, 1_700_000_400, "");
         bad_name[0..8].copy_from_slice(&[b'e', b't', b'c', b'/', 0xe6, 0x99, 0x00, 0x00]);
         recompute_ustar_checksum(&mut bad_name);
         let mut r1 = TarReader::new(Cursor::new(make_single_entry_archive(bad_name)));
@@ -1561,7 +1668,7 @@ mod tests {
         assert_eq!(err1.kind(), io::ErrorKind::InvalidData);
 
         // 2. Invalid UTF-8 in USTAR prefix (hdr[345..500]) without path override -> rejected
-        let mut bad_prefix = build_ustar_header("ok.conf", "", b'0', 0o644, 0, 1_700_000_401, "");
+        let mut bad_prefix = build_ustar_header("ok.conf", "", b'0', 0o644, 0, 0, 0, 1_700_000_401, "");
         bad_prefix[345..351].copy_from_slice(&[b'e', b't', b'c', b'/', 0xe6, 0x99]);
         recompute_ustar_checksum(&mut bad_prefix);
         let mut r2 = TarReader::new(Cursor::new(make_single_entry_archive(bad_prefix)));
@@ -1572,7 +1679,7 @@ mod tests {
         assert_eq!(err2.kind(), io::ErrorKind::InvalidData);
 
         // 3. Invalid UTF-8 in USTAR linkname (hdr[157..257]) without linkpath override -> rejected
-        let mut bad_link = build_ustar_header("etc/badlink", "", b'2', 0o777, 0, 1_700_000_402, "");
+        let mut bad_link = build_ustar_header("etc/badlink", "", b'2', 0o777, 0, 0, 0, 1_700_000_402, "");
         bad_link[157..163].copy_from_slice(&[b'/', b't', b'm', b'p', 0xe6, 0x99]);
         recompute_ustar_checksum(&mut bad_link);
         let mut r3 = TarReader::new(Cursor::new(make_single_entry_archive(bad_link)));
@@ -1581,5 +1688,58 @@ mod tests {
             .err()
             .expect("plain USTAR invalid UTF-8 linkname must be rejected");
         assert_eq!(err3.kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn ustar_and_pax_uid_gid_preserved_for_files_symlinks_and_dirs() {
+        let mut buf = Vec::new();
+        {
+            let mut w = TarWriter::new(&mut buf);
+            w.append_dir_with_owner("etc/app", 0o755, 1_700_000_000, 1000, 2000)
+                .unwrap();
+            w.append_bytes_with_owner("etc/app/cfg", 0o640, 1_700_000_001, 65534, 65533, b"x=1\n")
+                .unwrap();
+            w.append_symlink_with_owner("etc/app/link", "cfg", 1_700_000_002, 123, 456)
+                .unwrap();
+            let mut cur = Cursor::new(b"big-uid-payload".as_slice());
+            w.append_reader_with_owner(
+                "etc/app/large_uid",
+                0o600,
+                1_700_000_003,
+                5_000_000,
+                6_000_000,
+                15,
+                &mut cur,
+            )
+            .unwrap();
+            w.finish().unwrap();
+        }
+
+        let mut r = TarReader::new(Cursor::new(&buf));
+        let e0 = r.next_entry().unwrap().unwrap();
+        assert_eq!(e0.header().uid, 1000);
+        assert_eq!(e0.header().gid, 2000);
+        assert_eq!(e0.header().uname, "");
+        assert_eq!(e0.header().gname, "");
+        drop(e0);
+
+        let mut e1 = r.next_entry().unwrap().unwrap();
+        assert_eq!(e1.header().uid, 65534);
+        assert_eq!(e1.header().gid, 65533);
+        assert_eq!(e1.read_to_vec(64).unwrap(), b"x=1\n");
+        drop(e1);
+
+        let e2 = r.next_entry().unwrap().unwrap();
+        assert_eq!(e2.header().uid, 123);
+        assert_eq!(e2.header().gid, 456);
+        drop(e2);
+
+        let mut e3 = r.next_entry().unwrap().unwrap();
+        assert_eq!(e3.header().uid, 5_000_000);
+        assert_eq!(e3.header().gid, 6_000_000);
+        assert_eq!(e3.read_to_vec(64).unwrap(), b"big-uid-payload");
+        drop(e3);
+
+        assert!(r.next_entry().unwrap().is_none());
     }
 }

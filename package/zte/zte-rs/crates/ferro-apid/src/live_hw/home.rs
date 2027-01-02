@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{BufRead, BufReader};
 use std::path::Path;
+use std::sync::{Mutex, OnceLock};
 
 use zte_sqm_ctl::parse::{format_mac_str, parse_mac_str};
 use zte_sys::json::JsonWriter;
@@ -18,7 +19,7 @@ use crate::snapshot::resolve_in_sysroot;
 
 use super::cache::{
     cached_probe, extract_json_value_raw, is_valid_json_obj, parse_after_token_u64,
-    read_i32_file, read_line_trimmed, read_u64_file, CACHE_PON_HOME, TTL_PON_HOME_MS,
+    read_i32_file, read_line_trimmed, CACHE_PON_HOME, TTL_PON_HOME_MS,
 };
 use super::client_access::{
     count_access, is_lan_neighbor_dev, is_local_wifi_dev, AccessKind, ClientAccess,
@@ -29,10 +30,96 @@ use super::network::{
 };
 use super::pon::{read_pon_shm_and_touch, read_pon_shm_readonly};
 use super::system::{
-    parse_zram_mm_stat, read_device_compat_and_model, read_memory_info, read_os_desc,
-    read_overlay_kb, read_soc_temp_c_in, read_usb_mount, sample_cpu_pct,
+    collect_thermal_sensors_in, parse_zram_mm_stat, read_cpu_freq_telemetry_in,
+    read_device_compat_and_model, read_memory_info, read_os_desc, read_overlay_kb,
+    read_soc_temp_c_in, read_usb_mount, sample_cpu_pct, CpuPct, ThermalSensorReading,
 };
 use super::wireless::{fetch_wifi_clients_map, netdev_is_wireless, wifi_ifname_bands, WifiClientInfo};
+
+fn write_home_cpu_json_with_model(
+    w: &mut JsonWriter,
+    cpu_cores: usize,
+    cpu0_khz: u64,
+    cpu1_khz: u64,
+    per_core_khz: &[u64],
+    min_khz: u64,
+    max_khz: u64,
+    gov: &str,
+    model_name: &str,
+    pct: &CpuPct,
+    load1: &str,
+    load5: &str,
+    load15: &str,
+) {
+    w.key_obj("cpu");
+    w.kv_u64("core_count", cpu_cores as u64);
+    if !model_name.is_empty() {
+        w.kv_str("model_name", model_name);
+    }
+    w.kv_u64("cpu0_khz", cpu0_khz);
+    w.kv_u64("cpu1_khz", cpu1_khz);
+    w.key_arr("per_core_khz");
+    for &khz in per_core_khz {
+        w.val_u64(khz);
+    }
+    w.end_arr();
+    w.kv_u64("min_khz", min_khz);
+    w.kv_u64("max_khz", max_khz);
+    w.kv_str("governor", gov);
+    w.kv_u64("cpu0_pct", pct.cpu0_pct as u64);
+    w.kv_u64("cpu1_pct", pct.cpu1_pct as u64);
+    w.key_arr("per_core_pct");
+    for &p in &pct.per_core_pct {
+        w.val_u64(p as u64);
+    }
+    w.end_arr();
+    w.key_arr("cores_pct");
+    for &p in &pct.per_core_pct {
+        w.val_u64(p as u64);
+    }
+    w.end_arr();
+    w.kv_u64("total_pct", pct.total_pct as u64);
+    w.kv_u64("sirq_pct", pct.sirq_pct as u64);
+    w.kv_u64("irq_pct", pct.irq_pct as u64);
+    w.kv_u64("usr_pct", pct.usr_pct as u64);
+    w.kv_u64("sys_pct", pct.sys_pct as u64);
+    w.kv_str("load1", load1);
+    w.kv_str("load5", load5);
+    w.kv_str("load15", load15);
+    w.end_obj();
+}
+
+#[cfg(test)]
+fn write_home_cpu_json(
+    w: &mut JsonWriter,
+    cpu_cores: usize,
+    cpu0_khz: u64,
+    cpu1_khz: u64,
+    per_core_khz: &[u64],
+    min_khz: u64,
+    max_khz: u64,
+    gov: &str,
+    pct: &CpuPct,
+    load1: &str,
+    load5: &str,
+    load15: &str,
+) {
+    write_home_cpu_json_with_model(
+        w,
+        cpu_cores,
+        cpu0_khz,
+        cpu1_khz,
+        per_core_khz,
+        min_khz,
+        max_khz,
+        gov,
+        "",
+        pct,
+        load1,
+        load5,
+        load15,
+    );
+}
 
 fn build_pon_home_json_in_process() -> Option<String> {
     let t0_ns = monotonic_ns();
@@ -66,53 +153,14 @@ fn build_pon_home_json_in_process() -> Option<String> {
     w.end_obj();
 
     // 2. CPU
-    let cpu0_khz = read_u64_file("/sys/devices/system/cpu/cpu0/cpufreq/scaling_cur_freq", 0);
-    let cpu0_khz = if cpu0_khz != 0 {
-        cpu0_khz
-    } else {
-        let p0 = read_u64_file("/sys/devices/system/cpu/cpufreq/policy0/scaling_cur_freq", 0);
-        if p0 != 0 {
-            p0
-        } else {
-            snap.map_or(0, |s| s.sys_cpu_cur_khz as u64)
-        }
-    };
-    let min_khz = {
-        let m0 = read_u64_file("/sys/devices/system/cpu/cpu0/cpufreq/scaling_min_freq", 0);
-        if m0 != 0 {
-            m0
-        } else {
-            read_u64_file("/sys/devices/system/cpu/cpufreq/policy0/scaling_min_freq", 0)
-        }
-    };
-    let max_khz = {
-        let m0 = read_u64_file("/sys/devices/system/cpu/cpu0/cpufreq/scaling_max_freq", 0);
-        if m0 != 0 {
-            m0
-        } else {
-            let p0 = read_u64_file("/sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq", 0);
-            if p0 != 0 {
-                p0
-            } else {
-                snap.map_or(0, |s| s.sys_cpu_max_khz as u64)
-            }
-        }
-    };
-    let gov = read_line_trimmed("/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor")
-        .or_else(|| read_line_trimmed("/sys/devices/system/cpu/cpufreq/policy0/scaling_governor"))
-        .unwrap_or_else(|| snap.map_or_else(String::new, |s| cstr_from_buf(&s.sys_cpu_gov).to_string()));
     let pct = sample_cpu_pct(now_ms);
-    let cpu_cores = (pct.core_count as usize).max(board.cpu_cores as usize).max(2);
-    let mut per_core_khz: Vec<u64> = Vec::with_capacity(cpu_cores);
-    for idx in 0..cpu_cores {
-        let khz = read_u64_file(
-            &format!("/sys/devices/system/cpu/cpu{idx}/cpufreq/scaling_cur_freq"),
-            0,
-        );
-        let khz = if khz != 0 { khz } else { cpu0_khz };
-        per_core_khz.push(khz);
-    }
-    let cpu1_khz = per_core_khz.get(1).copied().unwrap_or(cpu0_khz);
+    let cpu_cores = (pct.core_count as usize).max(board.cpu_cores as usize).max(1);
+    let shm_cur_khz = snap.map_or(0, |s| s.sys_cpu_cur_khz as u64);
+    let shm_max_khz = snap.map_or(0, |s| s.sys_cpu_max_khz as u64);
+    let shm_gov = snap.map_or_else(String::new, |s| cstr_from_buf(&s.sys_cpu_gov).to_string());
+    let cpu_freq = read_cpu_freq_telemetry_in(None, cpu_cores, shm_cur_khz, shm_max_khz, &shm_gov);
+    let cpu0_khz = cpu_freq.cur_khz;
+    let cpu1_khz = cpu_freq.per_core_khz.get(1).copied().unwrap_or(cpu0_khz);
     let (load1, load5, load15) = read_line_trimmed("/proc/loadavg")
         .and_then(|l| {
             let mut it = l.split_ascii_whitespace();
@@ -130,40 +178,21 @@ fn build_pon_home_json_in_process() -> Option<String> {
             (l1, "0.00".to_string(), "0.00".to_string())
         });
 
-    w.key_obj("cpu");
-    w.kv_u64("core_count", cpu_cores as u64);
-    w.kv_u64("cpu0_khz", cpu0_khz);
-    w.kv_u64("cpu1_khz", cpu1_khz);
-    w.key_arr("per_core_khz");
-    for &khz in &per_core_khz {
-        w.val_u64(khz);
-    }
-    w.end_arr();
-    w.kv_u64("min_khz", min_khz);
-    w.kv_u64("max_khz", max_khz);
-    w.kv_str("governor", &gov);
-    w.kv_u64("cpu0_pct", pct.cpu0_pct as u64);
-    w.kv_u64("cpu1_pct", pct.cpu1_pct as u64);
-    w.kv_u64("core_count", pct.per_core_pct.len().max(2) as u64);
-    w.key_arr("per_core_pct");
-    for &p in &pct.per_core_pct {
-        w.val_u64(p as u64);
-    }
-    w.end_arr();
-    w.key_arr("cores_pct");
-    for &p in &pct.per_core_pct {
-        w.val_u64(p as u64);
-    }
-    w.end_arr();
-    w.kv_u64("total_pct", pct.total_pct as u64);
-    w.kv_u64("sirq_pct", pct.sirq_pct as u64);
-    w.kv_u64("irq_pct", pct.irq_pct as u64);
-    w.kv_u64("usr_pct", pct.usr_pct as u64);
-    w.kv_u64("sys_pct", pct.sys_pct as u64);
-    w.kv_str("load1", &load1);
-    w.kv_str("load5", &load5);
-    w.kv_str("load15", &load15);
-    w.end_obj();
+    write_home_cpu_json_with_model(
+        &mut w,
+        cpu_cores,
+        cpu0_khz,
+        cpu1_khz,
+        &cpu_freq.per_core_khz,
+        cpu_freq.min_khz,
+        cpu_freq.max_khz,
+        &cpu_freq.governor,
+        &cpu_freq.model_name,
+        &pct,
+        &load1,
+        &load5,
+        &load15,
+    );
 
     // 3. Memory & zRAM
     let (mtot, mavail, mused, mfree, mbuf, mcache, mslab, mpct, ztot, zused, active) =
@@ -207,34 +236,63 @@ fn build_pon_home_json_in_process() -> Option<String> {
     } else {
         (None, None)
     };
+    let soc_c = snap
+        .as_ref()
+        .filter(|s| s.sys_temp_cpu_x10 > -1000)
+        .map(|s| s.sys_temp_cpu_x10 as f64 / 10.0)
+        .or_else(|| read_soc_temp_c_in(None));
+    let wifi5_c = snap
+        .as_ref()
+        .filter(|s| s.sys_temp_wifi5_x10 > -1000)
+        .map(|s| s.sys_temp_wifi5_x10 as f64 / 10.0)
+        .or(fallback_wifi_temps.1);
+    let wifi24_c = snap
+        .as_ref()
+        .filter(|s| s.sys_temp_wifi24_x10 > -1000)
+        .map(|s| s.sys_temp_wifi24_x10 as f64 / 10.0)
+        .or(fallback_wifi_temps.0);
+    let opt_c = snap
+        .as_ref()
+        .filter(|s| s.opt_valid_ddm != 0)
+        .map(|s| s.opt_temp_x100 as f64 / 100.0);
+
     w.key_obj("thermal");
-    if let Some(s) = snap.as_ref().filter(|s| s.sys_temp_cpu_x10 > -1000) {
-        w.kv_f64("soc_c", s.sys_temp_cpu_x10 as f64 / 10.0, 1);
-    } else if let Some(c) = read_soc_temp_c_in(None) {
+    if let Some(c) = soc_c {
         w.kv_f64("soc_c", c, 1);
     } else {
         w.kv_null("soc_c");
     }
-    if let Some(s) = snap.as_ref().filter(|s| s.sys_temp_wifi5_x10 > -1000) {
-        w.kv_f64("wifi5_c", s.sys_temp_wifi5_x10 as f64 / 10.0, 1);
-    } else if let Some(t5) = fallback_wifi_temps.1 {
+    if let Some(t5) = wifi5_c {
         w.kv_f64("wifi5_c", t5, 1);
     } else {
         w.kv_null("wifi5_c");
     }
-    if let Some(s) = snap.as_ref().filter(|s| s.sys_temp_wifi24_x10 > -1000) {
-        w.kv_f64("wifi24_c", s.sys_temp_wifi24_x10 as f64 / 10.0, 1);
-    } else if let Some(t24) = fallback_wifi_temps.0 {
+    if let Some(t24) = wifi24_c {
         w.kv_f64("wifi24_c", t24, 1);
     } else {
         w.kv_null("wifi24_c");
     }
-    if let Some(s) = snap.as_ref().filter(|s| s.opt_valid_ddm != 0) {
-        w.kv_f64("optical_c", s.opt_temp_x100 as f64 / 100.0, 2);
+    if let Some(oc) = opt_c {
+        w.kv_f64("optical_c", oc, 2);
     } else {
         w.kv_null("optical_c");
     }
     w.end_obj();
+
+    let shm_soc = snap
+        .as_ref()
+        .filter(|s| s.sys_temp_cpu_x10 > -1000)
+        .map(|s| s.sys_temp_cpu_x10 as f64 / 10.0);
+    let shm_wifi5 = snap
+        .as_ref()
+        .filter(|s| s.sys_temp_wifi5_x10 > -1000)
+        .map(|s| s.sys_temp_wifi5_x10 as f64 / 10.0);
+    let shm_wifi24 = snap
+        .as_ref()
+        .filter(|s| s.sys_temp_wifi24_x10 > -1000)
+        .map(|s| s.sys_temp_wifi24_x10 as f64 / 10.0);
+    let sensors = collect_thermal_sensors_in(None, shm_soc, shm_wifi5, shm_wifi24, opt_c);
+    write_thermal_sensors_json(&mut w, &sensors);
 
     // 5. PON
     let taurus_pon = if snap.is_none() && super::taurus::has_taurus_pon_node(None) {
@@ -619,6 +677,8 @@ fn build_pon_home_json_in_process() -> Option<String> {
         );
         let ferro6 = collect_ferro6_guard(None);
         write_engines_json(&mut w, &engines);
+        let engines_list = build_engines_list_for_board(None, &board, &engines);
+        write_engines_list_json(&mut w, &engines_list);
         write_ferro6_json(&mut w, &ferro6);
     }
 
@@ -713,29 +773,50 @@ fn build_pon_home_json_in_process() -> Option<String> {
     } else {
         let ports = collect_sysfs_ports(None, &board);
         if !ports.is_empty() {
-            for pt in ports {
+            let live_meta = enrich_sysfs_ports_rates_and_roles(None, now_ms, &board, &ports);
+            for (pt, meta) in ports.into_iter().zip(live_meta.into_iter()) {
                 w.begin_obj();
                 w.kv_str("name", &pt.name);
                 w.kv_str("cap", &pt.cap);
+                if !meta.role.is_empty() {
+                    w.kv_str("role", &meta.role);
+                }
                 w.kv_bool("up", pt.up);
                 w.kv_u64("speed", pt.speed);
                 w.kv_str("duplex", &pt.duplex);
-                w.kv_u64("rx_bps", 0);
-                w.kv_u64("tx_bps", 0);
+                w.kv_u64("rx_bps", meta.rx_bps);
+                w.kv_u64("tx_bps", meta.tx_bps);
                 w.kv_u64("rx_bytes", pt.rx_bytes);
                 w.kv_u64("tx_bytes", pt.tx_bytes);
                 w.end_obj();
             }
         } else {
-            for pt in discover_home_ports_in(None) {
+            let discovered = discover_home_ports_in(None);
+            let as_sysfs: Vec<SysfsPortEntry> = discovered
+                .iter()
+                .map(|pt| SysfsPortEntry {
+                    name: pt.name.clone(),
+                    cap: pt.cap.clone(),
+                    up: pt.up,
+                    speed: pt.speed,
+                    duplex: pt.duplex.clone(),
+                    rx_bytes: pt.rx_bytes,
+                    tx_bytes: pt.tx_bytes,
+                })
+                .collect();
+            let live_meta = enrich_sysfs_ports_rates_and_roles(None, now_ms, &board, &as_sysfs);
+            for (pt, meta) in discovered.into_iter().zip(live_meta.into_iter()) {
                 w.begin_obj();
                 w.kv_str("name", &pt.name);
                 w.kv_str("cap", &pt.cap);
+                if !meta.role.is_empty() {
+                    w.kv_str("role", &meta.role);
+                }
                 w.kv_bool("up", pt.up);
                 w.kv_u64("speed", pt.speed);
                 w.kv_str("duplex", &pt.duplex);
-                w.kv_u64("rx_bps", 0);
-                w.kv_u64("tx_bps", 0);
+                w.kv_u64("rx_bps", meta.rx_bps);
+                w.kv_u64("tx_bps", meta.tx_bps);
                 w.kv_u64("rx_bytes", pt.rx_bytes);
                 w.kv_u64("tx_bytes", pt.tx_bytes);
                 w.end_obj();
@@ -1264,7 +1345,7 @@ struct WifiWoeInfo {
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-struct NpuEngineInfo {
+pub(crate) struct NpuEngineInfo {
     active: bool,
     hw_flows: u64,
     flowtable_hw: u64,
@@ -1276,7 +1357,7 @@ struct NpuEngineInfo {
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-struct WoeEngineInfo {
+pub(crate) struct WoeEngineInfo {
     active: bool,
     stas: u32,
     errors: u64,
@@ -1372,7 +1453,7 @@ fn discover_home_ports_in(sysroot: Option<&Path>) -> Vec<HomePortEntry> {
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-struct SecEngineInfo {
+pub(crate) struct SecEngineInfo {
     present: bool,
     has_counters: bool,
     active: bool,
@@ -1382,7 +1463,7 @@ struct SecEngineInfo {
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-struct HardwareEnginesInfo {
+pub(crate) struct HardwareEnginesInfo {
     npu: NpuEngineInfo,
     woe: WoeEngineInfo,
     sec: SecEngineInfo,
@@ -2025,6 +2106,490 @@ fn write_engines_json(w: &mut JsonWriter, engines: &HardwareEnginesInfo) {
     w.end_obj();
 
     w.end_obj();
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct EngineChipItem {
+    pub id: String,
+    pub kind: String,
+    pub label: String,
+    pub badge: String,
+    pub value: String,
+    pub status: String,
+    pub tone: String,
+    pub active: bool,
+    pub metric_label: String,
+    pub metric_value: String,
+    pub sub_label: String,
+    pub sub_value: String,
+    pub load_pct: Option<u8>,
+    pub route: String,
+}
+
+fn is_sqm_active_in(sysroot: Option<&Path>, board: &crate::snapshot::BoardCapabilities) -> bool {
+    let sqm_secs = crate::infra::uci::parse_uci_file(&resolve_in_sysroot(sysroot, "/etc/config/sqm"));
+    if sqm_secs
+        .iter()
+        .any(|s| s.stype == "queue" && s.opt("enabled") == Some("1"))
+    {
+        return true;
+    }
+    if board.is_zte() {
+        let npu_secs = crate::infra::uci::parse_uci_file(&resolve_in_sysroot(
+            sysroot,
+            "/etc/config/sqm-npu",
+        ));
+        if npu_secs
+            .iter()
+            .any(|s| s.opt("enabled") == Some("1"))
+        {
+            return true;
+        }
+    }
+    let net_dir = resolve_in_sysroot(sysroot, "/sys/class/net");
+    if let Ok(rd) = fs::read_dir(&net_dir) {
+        if rd
+            .flatten()
+            .any(|e| e.file_name().to_string_lossy().starts_with("ifb"))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+pub(crate) fn build_engines_list_for_board(
+    sysroot: Option<&Path>,
+    board: &crate::snapshot::BoardCapabilities,
+    engines: &HardwareEnginesInfo,
+) -> Vec<EngineChipItem> {
+    let mut out = Vec::new();
+    let sqm_active = is_sqm_active_in(sysroot, board);
+    let crypto_chip = |id: &str, label: &str, badge: &str, active_txt: &str, idle_txt: &str| EngineChipItem {
+        id: id.to_string(),
+        kind: "sec".to_string(),
+        label: label.to_string(),
+        badge: badge.to_string(),
+        value: if engines.sec.active {
+            active_txt.to_string()
+        } else {
+            idle_txt.to_string()
+        },
+        status: if engines.sec.active {
+            "active".to_string()
+        } else if engines.sec.present {
+            "ready".to_string()
+        } else {
+            "standby".to_string()
+        },
+        tone: if engines.sec.active {
+            "ok".to_string()
+        } else if engines.sec.present || board.has_hw_crypto() {
+            "info".to_string()
+        } else {
+            "muted".to_string()
+        },
+        active: engines.sec.active,
+        metric_label: "硬件加解密包".to_string(),
+        metric_value: if engines.sec.has_counters {
+            engines.sec.hw_packets.to_string()
+        } else {
+            board.crypto_backend.to_string()
+        },
+        sub_label: "异常".to_string(),
+        sub_value: if engines.sec.has_counters {
+            engines.sec.hw_errors.to_string()
+        } else {
+            "0".to_string()
+        },
+        load_pct: None,
+        route: "security/proxy".to_string(),
+    };
+
+    if board.is_zte() {
+        out.push(EngineChipItem {
+            id: "npu".to_string(),
+            kind: "npu".to_string(),
+            label: "NPU 硬件转发".to_string(),
+            badge: board.soc_model.to_string(),
+            value: if engines.npu.active {
+                format!("{} 流", engines.npu.hw_flows)
+            } else {
+                "待命".to_string()
+            },
+            status: if engines.npu.active { "active" } else { "standby" }.to_string(),
+            tone: if engines.npu.active { "ok" } else { "muted" }.to_string(),
+            active: engines.npu.active,
+            metric_label: "硬件流表".to_string(),
+            metric_value: format!("{}/{}", engines.npu.flowtable_hw, engines.npu.flowtable_total),
+            sub_label: "ZCAM".to_string(),
+            sub_value: format!("{}/{}", engines.npu.zcam_used, engines.npu.zcam_max),
+            load_pct: Some(engines.npu.flowtable_hw_pct),
+            route: "traffic/qos".to_string(),
+        });
+        if board.has_wifi && board.wifi_woe_supported {
+            out.push(EngineChipItem {
+                id: "woe".to_string(),
+                kind: "woe".to_string(),
+                label: "Wi-Fi WOE".to_string(),
+                badge: "WOE".to_string(),
+                value: if engines.woe.active {
+                    format!("直通 {} 终端", engines.woe.stas)
+                } else {
+                    "待命".to_string()
+                },
+                status: if engines.woe.active { "active" } else { "standby" }.to_string(),
+                tone: if engines.woe.active { "ok" } else { "muted" }.to_string(),
+                active: engines.woe.active,
+                metric_label: "挂载终端".to_string(),
+                metric_value: engines.woe.stas.to_string(),
+                sub_label: "异常".to_string(),
+                sub_value: engines.woe.errors.to_string(),
+                load_pct: None,
+                route: "lab/hwdiag".to_string(),
+            });
+        }
+        out.push(crypto_chip("bttl_sec", "BTTL 加解密", "BTTL SEC", "硬件加速中", "待命"));
+    } else if board.is_mtk_wed() {
+        out.push(EngineChipItem {
+            id: "mtk_ppe".to_string(),
+            kind: "npu".to_string(),
+            label: "MTK PPE 转发".to_string(),
+            badge: "PPE".to_string(),
+            value: if engines.npu.active {
+                format!("{} 绑定", engines.npu.hw_flows)
+            } else {
+                "待命".to_string()
+            },
+            status: if engines.npu.active { "active" } else { "standby" }.to_string(),
+            tone: if engines.npu.active { "ok" } else { "muted" }.to_string(),
+            active: engines.npu.active,
+            metric_label: "PPE 流表".to_string(),
+            metric_value: format!("{}/{}", engines.npu.flowtable_hw, engines.npu.flowtable_total),
+            sub_label: "硬件率".to_string(),
+            sub_value: format!("{}%", engines.npu.flowtable_hw_pct),
+            load_pct: Some(engines.npu.flowtable_hw_pct),
+            route: "traffic/qos".to_string(),
+        });
+        if board.has_wifi && board.wifi_woe_supported {
+            out.push(EngineChipItem {
+                id: "mtk_wed".to_string(),
+                kind: "woe".to_string(),
+                label: "MTK WED 无线卸载".to_string(),
+                badge: "WED".to_string(),
+                value: if engines.woe.active { "已启用" } else { "未启用" }.to_string(),
+                status: if engines.woe.active { "active" } else { "standby" }.to_string(),
+                tone: if engines.woe.active { "ok" } else { "muted" }.to_string(),
+                active: engines.woe.active,
+                metric_label: "直通终端".to_string(),
+                metric_value: engines.woe.stas.to_string(),
+                sub_label: "错误".to_string(),
+                sub_value: engines.woe.errors.to_string(),
+                load_pct: None,
+                route: "wireless/radios".to_string(),
+            });
+        }
+        let crypto_lbl = if board.crypto_backend == "mtk_eip197" {
+            ("EIP-197 IPsec", "EIP-197")
+        } else {
+            ("ARMv8-CE 加密", "CE")
+        };
+        out.push(crypto_chip("crypto_ce", crypto_lbl.0, crypto_lbl.1, "硬件加速中", "指令就绪"));
+    } else if board.is_realtek_taurus() {
+        out.push(EngineChipItem {
+            id: "taurus_pe".to_string(),
+            kind: "npu".to_string(),
+            label: "Taurus PE 流转发".to_string(),
+            badge: "L3FE+PE".to_string(),
+            value: if engines.npu.active {
+                format!("{} 流", engines.npu.hw_flows)
+            } else {
+                "待命".to_string()
+            },
+            status: if engines.npu.active { "active" } else { "standby" }.to_string(),
+            tone: if engines.npu.active { "ok" } else { "muted" }.to_string(),
+            active: engines.npu.active,
+            metric_label: "L3FE 哈希".to_string(),
+            metric_value: format!("{}/{}", engines.npu.zcam_used, engines.npu.zcam_max),
+            sub_label: "空闲 PE".to_string(),
+            sub_value: board.pe_free_for_wired_offload.to_string(),
+            load_pct: Some(engines.npu.flowtable_hw_pct),
+            route: "traffic/qos".to_string(),
+        });
+        if board.has_wifi && board.wifi_wfo_supported {
+            out.push(EngineChipItem {
+                id: "taurus_wfo".to_string(),
+                kind: "woe".to_string(),
+                label: "RTL8852 WFO".to_string(),
+                badge: "WFO".to_string(),
+                value: if engines.woe.active { "无线直通" } else { "待命" }.to_string(),
+                status: if engines.woe.active { "active" } else { "standby" }.to_string(),
+                tone: if engines.woe.active { "ok" } else { "muted" }.to_string(),
+                active: engines.woe.active,
+                metric_label: "节点数".to_string(),
+                metric_value: engines.woe.stas.to_string(),
+                sub_label: "错误".to_string(),
+                sub_value: engines.woe.errors.to_string(),
+                load_pct: None,
+                route: "wireless/radios".to_string(),
+            });
+        }
+        out.push(crypto_chip("crypto_ce", "PE/ARMv8-CE 加密", "CRYPTO", "加速中", "指令就绪"));
+    } else {
+        let ft_active = engines.npu.flowtable_total > 0 || board.has_flow_offload();
+        let ft_pct = if engines.npu.flowtable_total > 0 {
+            Some(compute_flowtable_hw_pct(
+                engines.npu.flowtable_total.saturating_sub(0),
+                engines.npu.flowtable_total,
+            ))
+        } else {
+            None
+        };
+        out.push(EngineChipItem {
+            id: "flowtable".to_string(),
+            kind: "flowtable".to_string(),
+            label: "Linux Flowtable".to_string(),
+            badge: "NFT".to_string(),
+            value: if engines.npu.flowtable_total > 0 {
+                format!("加速 {} 流", engines.npu.flowtable_total)
+            } else if board.has_flow_offload() {
+                "就绪".to_string()
+            } else {
+                "标准内核转发".to_string()
+            },
+            status: if ft_active { "active" } else { "standby" }.to_string(),
+            tone: if engines.npu.flowtable_total > 0 {
+                "ok".to_string()
+            } else if ft_active {
+                "info".to_string()
+            } else {
+                "muted".to_string()
+            },
+            active: ft_active,
+            metric_label: "流表条目".to_string(),
+            metric_value: engines.npu.flowtable_total.to_string(),
+            sub_label: "指令集".to_string(),
+            sub_value: board.arch.to_string(),
+            load_pct: ft_pct,
+            route: "traffic/qos".to_string(),
+        });
+
+        let (crypto_label, crypto_badge, crypto_idle) = if board.aes_ni || board.crypto_backend == "aes_ni" {
+            ("AES-NI 指令加密", "AES-NI", "指令就绪")
+        } else if board.has_hw_crypto() {
+            ("硬件密码指令", "CE", "指令就绪")
+        } else {
+            ("软件加密引擎", "SW", "软件模式")
+        };
+        out.push(crypto_chip("crypto_isa", crypto_label, crypto_badge, "隧道加速中", crypto_idle));
+
+        if board.has_sqm_cake() {
+            out.push(EngineChipItem {
+                id: "sqm_cake".to_string(),
+                kind: "sqm".to_string(),
+                label: "SQM CAKE 流控".to_string(),
+                badge: "CAKE".to_string(),
+                value: if sqm_active { "运行中" } else { "待命" }.to_string(),
+                status: if sqm_active { "active" } else { "standby" }.to_string(),
+                tone: if sqm_active { "ok" } else { "muted" }.to_string(),
+                active: sqm_active,
+                metric_label: "队列调度".to_string(),
+                metric_value: "CAKE+FQ".to_string(),
+                sub_label: "模式".to_string(),
+                sub_value: "软件整形".to_string(),
+                load_pct: None,
+                route: "traffic/qos".to_string(),
+            });
+        }
+    }
+    out
+}
+
+fn write_engines_list_json(w: &mut JsonWriter, items: &[EngineChipItem]) {
+    w.key_arr("engines_list");
+    for it in items {
+        w.begin_obj();
+        w.kv_str("id", &it.id);
+        w.kv_str("kind", &it.kind);
+        w.kv_str("label", &it.label);
+        w.kv_str("badge", &it.badge);
+        w.kv_str("value", &it.value);
+        w.kv_str("status", &it.status);
+        w.kv_str("tone", &it.tone);
+        w.kv_bool("active", it.active);
+        w.kv_str("metric_label", &it.metric_label);
+        w.kv_str("metric_value", &it.metric_value);
+        w.kv_str("sub_label", &it.sub_label);
+        w.kv_str("sub_value", &it.sub_value);
+        match it.load_pct {
+            Some(p) => w.kv_u64("load_pct", p as u64),
+            None => w.kv_null("load_pct"),
+        }
+        w.kv_str("route", &it.route);
+        w.end_obj();
+    }
+    w.end_arr();
+}
+
+fn write_thermal_sensors_json(w: &mut JsonWriter, sensors: &[ThermalSensorReading]) {
+    w.key_arr("thermal_sensors");
+    for s in sensors {
+        w.begin_obj();
+        w.kv_str("id", &s.id);
+        w.kv_str("kind", &s.kind);
+        w.kv_str("label", &s.label);
+        w.kv_f64("temp_c", s.temp_c, s.precision as usize);
+        w.kv_u64("precision", s.precision as u64);
+        w.kv_f64("warn_c", s.warn_c, 1);
+        w.kv_f64("crit_c", s.crit_c, 1);
+        w.kv_str("source", &s.source);
+        w.end_obj();
+    }
+    w.end_arr();
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct PortRateAndRole {
+    pub rx_bps: u64,
+    pub tx_bps: u64,
+    pub role: String,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct PortRateSample {
+    pub prev_ms: u64,
+    pub prev_rx: u64,
+    pub prev_tx: u64,
+    pub last_rx_bps: u64,
+    pub last_tx_bps: u64,
+}
+
+fn port_rate_cache() -> &'static Mutex<BTreeMap<String, PortRateSample>> {
+    static CACHE: OnceLock<Mutex<BTreeMap<String, PortRateSample>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(BTreeMap::new()))
+}
+
+fn infer_uci_port_roles(sysroot: Option<&Path>, board: &crate::snapshot::BoardCapabilities) -> BTreeMap<String, String> {
+    let mut roles = BTreeMap::new();
+    for bp in &board.ports {
+        if !bp.role.is_empty() {
+            roles.insert(bp.id.clone(), bp.role.to_string());
+        }
+    }
+    let secs = crate::infra::uci::parse_uci_file(&resolve_in_sysroot(sysroot, "/etc/config/network"));
+    for s in &secs {
+        if s.stype == "device" && s.opt("name") == Some("br-lan") {
+            if let Some(ports) = s.lists.get("ports") {
+                for p in ports {
+                    let base = p.split('.').next().unwrap_or(p).trim();
+                    if !base.is_empty() {
+                        roles.insert(base.to_string(), "lan".to_string());
+                    }
+                }
+            }
+        }
+    }
+    for s in &secs {
+        if s.stype == "interface" {
+            let name = s.name.to_ascii_lowercase();
+            if name == "loopback" || name == "lan" || name.starts_with("lan_") {
+                continue;
+            }
+            if name.starts_with("wan") || matches!(s.opt("proto"), Some("pppoe" | "dhcp" | "dhcpv6")) {
+                if let Some(dev) = s.opt("device").or_else(|| s.opt("ifname")) {
+                    for tok in dev.split_ascii_whitespace() {
+                        let base = tok.split('.').next().unwrap_or(tok).trim();
+                        if !base.is_empty() && base != "br-lan" && !base.starts_with('@') {
+                            roles.insert(base.to_string(), "wan".to_string());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    roles
+}
+
+const MAX_PORT_RATE_CACHE_ENTRIES: usize = 128;
+
+pub(crate) fn compute_sysfs_port_rates_and_roles_with(
+    cache: &mut BTreeMap<String, PortRateSample>,
+    sysroot: Option<&Path>,
+    now_ms: u64,
+    board: &crate::snapshot::BoardCapabilities,
+    ports: &[SysfsPortEntry],
+) -> Vec<PortRateAndRole> {
+    let roles = infer_uci_port_roles(sysroot, board);
+    let mut out = Vec::with_capacity(ports.len());
+    for pt in ports {
+        let mut rx_bps = 0u64;
+        let mut tx_bps = 0u64;
+        let mut update_sample = true;
+        if let Some(&prev) = cache.get(&pt.name) {
+            let dt_ms = now_ms.saturating_sub(prev.prev_ms);
+            let no_wrap = pt.rx_bytes >= prev.prev_rx && pt.tx_bytes >= prev.prev_tx;
+            if dt_ms < 200 && no_wrap {
+                // High-frequency poll within debounce window: preserve baseline & last bps.
+                rx_bps = prev.last_rx_bps;
+                tx_bps = prev.last_tx_bps;
+                update_sample = false;
+            } else if (200..=30_000).contains(&dt_ms) && no_wrap {
+                rx_bps = pt.rx_bytes.saturating_sub(prev.prev_rx).saturating_mul(8_000) / dt_ms;
+                tx_bps = pt.tx_bytes.saturating_sub(prev.prev_tx).saturating_mul(8_000) / dt_ms;
+            }
+        }
+        if update_sample {
+            cache.insert(
+                pt.name.clone(),
+                PortRateSample {
+                    prev_ms: now_ms,
+                    prev_rx: pt.rx_bytes,
+                    prev_tx: pt.tx_bytes,
+                    last_rx_bps: rx_bps,
+                    last_tx_bps: tx_bps,
+                },
+            );
+        }
+        let role = roles.get(&pt.name).cloned().unwrap_or_else(|| {
+            if pt.name == "pon" || pt.name == "pon0" || pt.name.starts_with("wan") {
+                "wan".to_string()
+            } else if pt.name.starts_with("lan") {
+                "lan".to_string()
+            } else {
+                String::new()
+            }
+        });
+        out.push(PortRateAndRole {
+            rx_bps,
+            tx_bps,
+            role,
+        });
+    }
+    if cache.len() > MAX_PORT_RATE_CACHE_ENTRIES {
+        cache.retain(|_, s| now_ms.saturating_sub(s.prev_ms) <= 60_000);
+        while cache.len() > MAX_PORT_RATE_CACHE_ENTRIES {
+            let oldest_key = cache
+                .iter()
+                .min_by_key(|(_, s)| s.prev_ms)
+                .map(|(k, _)| k.clone());
+            if let Some(k) = oldest_key {
+                cache.remove(&k);
+            } else {
+                break;
+            }
+        }
+    }
+    out
+}
+
+fn enrich_sysfs_ports_rates_and_roles(
+    sysroot: Option<&Path>,
+    now_ms: u64,
+    board: &crate::snapshot::BoardCapabilities,
+    ports: &[SysfsPortEntry],
+) -> Vec<PortRateAndRole> {
+    let mut g = port_rate_cache().lock().unwrap_or_else(|e| e.into_inner());
+    compute_sysfs_port_rates_and_roles_with(&mut g, sysroot, now_ms, board, ports)
 }
 
 fn write_ferro6_json(w: &mut JsonWriter, ferro6: &Ferro6GuardInfo) {
@@ -2758,6 +3323,193 @@ mod tests {
             compute_internet_verdict_with_pon(true, true, false, false, false, false),
             (true, "ok")
         );
+
+        let mut cw = JsonWriter::with_capacity(256);
+        cw.begin_obj();
+        write_home_cpu_json(
+            &mut cw,
+            2,
+            1_200_000,
+            1_200_000,
+            &[1_200_000, 1_200_000],
+            500_000,
+            1_200_000,
+            "ondemand",
+            &CpuPct {
+                cpu0_pct: 5,
+                cpu1_pct: 7,
+                core_count: 2,
+                per_core_pct: vec![5, 7],
+                total_pct: 6,
+                ..Default::default()
+            },
+            "0.12",
+            "0.08",
+            "0.04",
+        );
+        cw.end_obj();
+        let cpu_json = cw.into_string();
+        assert_eq!(
+            cpu_json.matches("\"core_count\":").count(),
+            1,
+            "core_count must only be serialized once: {cpu_json}"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn engines_list_thermal_sensors_and_sysfs_port_rate_delta_and_role_cross_platform() {
+        let dir = std::env::temp_dir().join(format!("ferro_home_xplat_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("etc/config")).unwrap();
+        fs::create_dir_all(dir.join("proc")).unwrap();
+        fs::create_dir_all(dir.join("sys/class/hwmon/hwmon0")).unwrap();
+        fs::create_dir_all(dir.join("sys/class/hwmon/hwmon1")).unwrap();
+        fs::create_dir_all(dir.join("sys/devices/system/cpu/cpufreq/policy0")).unwrap();
+        fs::create_dir_all(dir.join("sys/devices/system/cpu/cpu0/cpufreq")).unwrap();
+
+        fs::write(dir.join("sys/class/hwmon/hwmon0/name"), "k10temp\n").unwrap();
+        fs::write(dir.join("sys/class/hwmon/hwmon0/temp1_input"), "54200\n").unwrap();
+        fs::write(dir.join("sys/class/hwmon/hwmon1/name"), "nvme\n").unwrap();
+        fs::write(dir.join("sys/class/hwmon/hwmon1/temp1_input"), "41500\n").unwrap();
+
+        fs::write(
+            dir.join("proc/cpuinfo"),
+            "processor\t: 0\nmodel name\t: AMD Ryzen 7 5800H\ncpu MHz\t\t: 3200.500\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("sys/devices/system/cpu/cpu0/cpufreq/cpuinfo_cur_freq"),
+            "3200000\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("sys/devices/system/cpu/cpufreq/policy0/cpuinfo_max_freq"),
+            "4400000\n",
+        )
+        .unwrap();
+
+        let sensors = collect_thermal_sensors_in(Some(&dir), None, None, None, None);
+        assert!(sensors.iter().any(|s| s.kind == "soc" && (s.temp_c - 54.2).abs() < 0.05));
+        assert!(sensors.iter().any(|s| s.kind == "nvme" && (s.temp_c - 41.5).abs() < 0.05));
+
+        let cpu_f = read_cpu_freq_telemetry_in(Some(&dir), 1, 0, 0, "");
+        assert_eq!(cpu_f.cur_khz, 3_200_000);
+        assert_eq!(cpu_f.max_khz, 4_400_000);
+        assert!(cpu_f.model_name.contains("AMD Ryzen 7"));
+
+        let mut x86 = crate::snapshot::BoardCapabilities::x86_64_generic();
+        x86.aes_ni = true;
+        x86.crypto_backend = "aes_ni";
+        let eng = HardwareEnginesInfo {
+            npu: NpuEngineInfo {
+                flowtable_total: 42,
+                ..Default::default()
+            },
+            sec: SecEngineInfo {
+                present: true,
+                aes_ni: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let list = build_engines_list_for_board(Some(&dir), &x86, &eng);
+        assert_eq!(
+            list.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(),
+            vec!["flowtable", "crypto_isa", "sqm_cake"]
+        );
+        assert_eq!(list[1].kind, "sec");
+        assert_eq!(list[1].tone, "info");
+        assert_eq!(list[1].route, "security/proxy");
+
+        let bpi = crate::snapshot::BoardCapabilities::bpi_r4();
+        let mtk_list = build_engines_list_for_board(Some(&dir), &bpi, &eng);
+        assert!(mtk_list.iter().any(|e| e.id == "mtk_ppe"));
+        assert!(!mtk_list.iter().any(|e| e.id == "bttl_sec"));
+        assert_eq!(
+            mtk_list.iter().find(|e| e.id == "mtk_wed").unwrap().route,
+            "wireless/radios"
+        );
+        let zte = crate::snapshot::BoardCapabilities::g100s_17n3();
+        let zte_list = build_engines_list_for_board(Some(&dir), &zte, &eng);
+        assert_eq!(
+            zte_list.iter().find(|e| e.id == "woe").unwrap().route,
+            "lab/hwdiag"
+        );
+        assert_eq!(
+            zte_list.iter().find(|e| e.id == "bttl_sec").unwrap().kind,
+            "sec"
+        );
+
+        // Port delta bps + <200ms jitter preservation + 128 cap + UCI WAN/LAN role tagging
+        fs::write(
+            dir.join("etc/config/network"),
+            "config device 'lan_dev'\n\toption name 'br-lan'\n\tlist ports 'enp2s0'\n\n\
+             config interface 'wan'\n\toption device 'enp1s0'\n\toption proto 'pppoe'\n",
+        )
+        .unwrap();
+        let mut cache = BTreeMap::new();
+        let p0 = vec![SysfsPortEntry {
+            name: "enp1s0".into(),
+            cap: "2.5G".into(),
+            up: true,
+            speed: 2500,
+            duplex: "full".into(),
+            rx_bytes: 1_000_000,
+            tx_bytes: 500_000,
+        }];
+        let _ = compute_sysfs_port_rates_and_roles_with(&mut cache, Some(&dir), 1_000, &x86, &p0);
+        let p1 = vec![SysfsPortEntry {
+            name: "enp1s0".into(),
+            cap: "2.5G".into(),
+            up: true,
+            speed: 2500,
+            duplex: "full".into(),
+            rx_bytes: 2_250_000,
+            tx_bytes: 750_000,
+        }];
+        let meta = compute_sysfs_port_rates_and_roles_with(&mut cache, Some(&dir), 2_000, &x86, &p1);
+        assert_eq!(meta[0].role, "wan");
+        assert_eq!(meta[0].rx_bps, 10_000_000);
+        assert_eq!(meta[0].tx_bps, 2_000_000);
+
+        // Sub-200ms rapid poll retains last_rx_bps/last_tx_bps and does not clobber prev_ms
+        let p_fast = vec![SysfsPortEntry {
+            name: "enp1s0".into(),
+            cap: "2.5G".into(),
+            up: true,
+            speed: 2500,
+            duplex: "full".into(),
+            rx_bytes: 2_300_000,
+            tx_bytes: 760_000,
+        }];
+        let fast_meta =
+            compute_sysfs_port_rates_and_roles_with(&mut cache, Some(&dir), 2_050, &x86, &p_fast);
+        assert_eq!(fast_meta[0].rx_bps, 10_000_000);
+        assert_eq!(fast_meta[0].tx_bps, 2_000_000);
+        assert_eq!(cache.get("enp1s0").unwrap().prev_ms, 2_000);
+
+        // Cache eviction bounds entries <= MAX_PORT_RATE_CACHE_ENTRIES
+        for idx in 0..140u64 {
+            let p_extra = vec![SysfsPortEntry {
+                name: format!("dummy{idx}"),
+                cap: "1G".into(),
+                up: true,
+                speed: 1000,
+                duplex: "full".into(),
+                rx_bytes: 100,
+                tx_bytes: 100,
+            }];
+            let _ = compute_sysfs_port_rates_and_roles_with(
+                &mut cache,
+                Some(&dir),
+                3_000 + idx,
+                &x86,
+                &p_extra,
+            );
+        }
+        assert!(cache.len() <= MAX_PORT_RATE_CACHE_ENTRIES);
 
         let _ = fs::remove_dir_all(&dir);
     }

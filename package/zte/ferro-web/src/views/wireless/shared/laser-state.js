@@ -5,7 +5,7 @@
 
 export const FTTR_API = '/api/wireless/fttr';
 export const FTTR_LASER_API = '/api/wireless/fttr/laser';
-export const READBACK_DELAYS_MS = Object.freeze([0, 1000, 3000, 8000]);
+const READBACK_DELAYS_MS = Object.freeze([0, 1000, 3000, 8000]);
 
 export function formatFttrOwnerLabel(raw) {
   const s = String(raw || '').trim();

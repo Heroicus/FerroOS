@@ -43,11 +43,11 @@ const BAR_COLS = ['var(--mw-seg-1)', 'var(--mw-seg-2)', 'var(--mw-seg-3)', 'var(
 const DOM_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/i;
 
 export const wanState = (w) => (w?.up === true ? '在线' : w?.up === false ? '离线' : '待确认');
-export const lineBadge = (w) => renderBadge(w?.up ? 'ok' : 'muted', wanState(w), !!w?.up);
+const lineBadge = (w) => renderBadge(w?.up ? 'ok' : 'muted', wanState(w), !!w?.up);
 const liveBadge = (w) => h('span', { 'data-mw-state': w.iface }, lineBadge(w));
 const liveIp = (w) => h('span', { class: 'mono hint', 'data-mw-ip': w.iface }, w.ip || '');
 
-export async function postPolicy(ctx, body, okMsg, onDone, btn) {
+async function postPolicy(ctx, body, okMsg, onDone, btn) {
   if (btn) btn.disabled = true;
   try {
     const res = await ctx.api.post('/api/wan/mwan-policy', body, { timeoutMs: WAN_WRITE_TIMEOUT_MS });
@@ -62,7 +62,7 @@ export async function postPolicy(ctx, body, okMsg, onDone, btn) {
   }
 }
 
-export function openRouteModal(ctx, wanOpts, route, onSaved) {
+function openRouteModal(ctx, wanOpts, route, onSaved) {
   const isEdit = Boolean(route), dis = ctx.api.isReplayMode(), errHost = h('div', null);
   const nameIn = mkIn(route?.name || '', '如：书房电脑走电信主线', dis, { class: 'input' });
   const srcIn = mkIn(route?.src_cidr || '', '可选，如 192.168.10.50 或 192.168.10.0/24', dis);

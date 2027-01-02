@@ -14,7 +14,7 @@ function fmtSparkVal(v, kind) {
   return n >= 10 || Number.isInteger(n) ? String(Math.round(n)) : n.toFixed(1);
 }
 
-export function buildSparklineSvg(seriesList, kind, uid = `fgsp-${++_sparkUid}`) {
+function buildSparklineSvg(seriesList, kind, uid = `fgsp-${++_sparkUid}`) {
   const W = 256;
   const H = 68;
   const padX = 2;

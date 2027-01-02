@@ -240,7 +240,7 @@ pub const CURATED_CATALOG: &[CuratedPkg] = &[
     CuratedPkg {
         name: "ddnsto",
         zh_name: "DDNSTO 远程控制",
-        zh_desc: "无需公网 IP，出门用浏览器直连光猫后台与内网设备（官方签名源）",
+        zh_desc: "无需公网 IP，出门用浏览器直连路由器后台与内网设备（官方签名源）",
         category: "mesh_remote",
         install_pkgs: &["ddnsto"],
         tags: "远程 穿透 内网穿透 手机访问 后台",
@@ -426,7 +426,7 @@ pub const CURATED_CATALOG: &[CuratedPkg] = &[
     CuratedPkg {
         name: "usbutils",
         zh_name: "USB 设备检测 (lsusb)",
-        zh_desc: "查看光猫 USB 口识别到的外接网卡、U 盘与硬件型号",
+        zh_desc: "查看设备 USB 口识别到的外接网卡、U 盘与硬件型号",
         category: "net_tools",
         install_pkgs: &["usbutils"],
         tags: "usb 检测 硬件 外设",
@@ -435,7 +435,7 @@ pub const CURATED_CATALOG: &[CuratedPkg] = &[
     CuratedPkg {
         name: "kmod-usb-net-rndis",
         zh_name: "USB 手机共享网络驱动 (RNDIS)",
-        zh_desc: "安卓手机或随身 Wi-Fi 插光猫 USB 口直接当备用宽带（官方签名源）",
+        zh_desc: "安卓手机或随身 Wi-Fi 插路由器 USB 口直接当备用宽带（官方签名源）",
         category: "drivers_fs",
         install_pkgs: &["kmod-usb-net-rndis"],
         tags: "usb 网卡 手机 共享网络 备用宽带 驱动",
@@ -467,7 +467,7 @@ pub const CURATED_CATALOG: &[CuratedPkg] = &[
     CuratedPkg {
         name: "kmod-fs-xfs",
         zh_name: "XFS 文件系统驱动",
-        zh_desc: "让光猫 USB 口支持读写 XFS 格式外接硬盘（官方签名源）",
+        zh_desc: "让设备 USB 口支持读写 XFS 格式外接硬盘（官方签名源）",
         category: "drivers_fs",
         install_pkgs: &["kmod-fs-xfs"],
         tags: "xfs 硬盘 磁盘 驱动 文件系统",
@@ -484,7 +484,7 @@ pub const CURATED_CATALOG: &[CuratedPkg] = &[
     CuratedPkg {
         name: "ferro-ipsec-gw",
         zh_name: "硬件加速 IPsec 全局/分流网关",
-        zh_desc: "调用 ZX279133 BTTL SEC AES-GCM 硬件加密引擎，支持智能大陆分流与全局代理一键切换",
+        zh_desc: "自动调用平台 AES-GCM 硬件加速或密码引擎，支持智能大陆分流与全局代理一键切换",
         category: "proxy_sec",
         install_pkgs: &["ferro-ipsec-gw"],
         tags: "全局 代理 梯子 ipsec 分流 硬件加速",
@@ -594,8 +594,8 @@ pub fn pkg_zh_meta(name: &str, raw_desc: &str) -> (String, String, &'static str)
     let exact: Option<(&str, &str, &str)> = match name {
         "zte-core" => Some(("FerroOS 核心引擎", "纯 Rust 控制面、OTA、PON、Wi-Fi 7 与流控多合一核心", "system_core")),
         "ferro-web" => Some(("FerroOS 网页控制台", "零 LuCI 纯静态现代化路由管理界面", "system_core")),
-        "ferro-base-defaults" => Some(("FerroOS 系统默认配置", "G100 系列硬件默认参数与初始化规则", "system_core")),
-        "ferro-ipsec-gw" => Some(("硬件加速 IPsec 网关", "调用 BTTL SEC 密码引擎加速的 IPsec 隧道管理组件", "proxy_sec")),
+        "ferro-base-defaults" => Some(("FerroOS 系统默认配置", "FerroOS 多平台默认网络、安全与初始化规则", "system_core")),
+        "ferro-ipsec-gw" => Some(("硬件加速 IPsec 网关", "自动调用平台密码加速引擎的 IPsec 隧道管理组件", "proxy_sec")),
         "zmeshd" => Some(("ZMesh 多协议组网主控", "轻量级多厂商统一 Mesh 控制器", "mesh_remote")),
         "zmeshd-ir" => Some(("ZMesh 协议翻译库", "多品牌 Mesh 协议转换运行库", "mesh_remote")),
         "zmesh-ctl" => Some(("ZMesh 命令行工具", "ZMesh 组网状态查询与配对控制工具", "mesh_remote")),
@@ -622,7 +622,7 @@ pub fn pkg_zh_meta(name: &str, raw_desc: &str) -> (String, String, &'static str)
         "netifd" => Some(("网络接口管理守护", "管理 LAN / WAN / PPPoE / VLAN 与网桥接口", "system_core")),
         "busybox" => Some(("基础命令工具箱", "Linux 常用核心命令行工具集合", "system_core")),
         "base-files" => Some(("系统基础配置包", "系统启动脚本、升级保护与基础目录结构", "system_core")),
-        "kernel" => Some(("Linux 7.3.8 系统内核", "中兴 ZX279133 定制 Linux 7.3.8 内核", "system_core")),
+        "kernel" => Some(("Linux 系统内核", "FerroOS 多架构平台定制 Linux 内核", "system_core")),
         "jq" => Some(("JSON 命令行解析器", "脚本与接口调试常用的 JSON 处理工具", "net_tools")),
         "curl" => Some(("cURL 网络请求工具", "命令行 HTTP/HTTPS 下载与接口测试工具", "net_tools")),
         "bash" => Some(("Bash 增强终端壳", "功能完整的命令行 Shell 环境", "net_tools")),
@@ -2885,5 +2885,17 @@ P:miniupnpd-nftables\nV:2.3.7-r1\np:miniupnpd=2.3.7-r1 cmd:miniupnpd\nF:etc/init
         assert!(apk_cache.join("keep-other.dat").exists());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pkg_zh_meta_contains_zero_zte_or_optical_branding_for_generic_packages() {
+        for pkg in ["ddnsto", "usbutils", "kmod-usb-net-rndis", "kmod-fs-xfs", "kernel", "ferro-base-defaults", "ferro-ipsec-gw"] {
+            let (name, desc, _) = pkg_zh_meta(pkg, "");
+            assert!(!name.contains("7.3.8"), "{pkg}: {name}");
+            assert!(!desc.contains("光猫"), "{pkg}: {desc}");
+            assert!(!desc.contains("ZX279133"), "{pkg}: {desc}");
+            assert!(!desc.contains("G100"), "{pkg}: {desc}");
+            assert!(!desc.contains("BTTL"), "{pkg}: {desc}");
+        }
     }
 }

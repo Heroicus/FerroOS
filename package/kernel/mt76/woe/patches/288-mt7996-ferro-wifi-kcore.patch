@@ -14,7 +14,7 @@ Subject: [PATCH] mt7996: link ferro-wifi-kcore, wire MLO/PS/r16 FFI, flip zte_oe
 ---
 --- /dev/null
 +++ b/mt7996/ferro_wifi_kcore.h
-@@ -0,0 +1,941 @@
+@@ -0,0 +1,942 @@
 +/* SPDX-License-Identifier: GPL-2.0-only */
 +/*
 + * ferro_wifi_kcore.h — C11 / Linux kernel FFI contract for `ferro-wifi-kcore`.
@@ -56,6 +56,7 @@ Subject: [PATCH] mt7996: link ferro-wifi-kcore, wire MLO/PS/r16 FFI, flip zte_oe
 +#define FWK_RX_PM_UNKNOWN		0U
 +#define FWK_RX_PM_AWAKE			1U
 +#define FWK_RX_PM_SLEEP			2U
++#define FWK_RX_PM_NULL_SLEEP		3U
 +
 +#define FWK_R16_BACKOFF_LEVELS		4U
 +#define FWK_PS_HOLD_LEVELS		3U
@@ -981,10 +982,23 @@ Subject: [PATCH] mt7996: link ferro-wifi-kcore, wire MLO/PS/r16 FFI, flip zte_oe
  
 --- a/mt7996/mac.c
 +++ b/mt7996/mac.c
-@@ -691,13 +691,10 @@
- 		    !(pm == 2 && (READ_ONCE(link->twt.flowid_mask) ||
+@@ -682,27 +682,31 @@
+ 	    ieee80211_is_data(fc)) {
+ 		struct mt7996_sta_link *link;
+ 		struct ieee80211_sta *sta = wcid_to_sta(status->wcid);
+-		u8 pm = ieee80211_has_pm(fc) ? 2 : 1;
++		bool is_null = ieee80211_is_nullfunc(fc) ||
++			       ieee80211_is_qos_nullfunc(fc);
++		u8 pm = ieee80211_has_pm(fc) ? (is_null ? 3 : 2) : 1;
+ 
+ 		link = container_of(status->wcid, struct mt7996_sta_link, wcid);
+ 		if (sta && link->sta &&
+ 		    (!(sta->mlo || READ_ONCE(sta->valid_links)) ||
+ 		     status->wcid->link_valid) &&
+-		    !(pm == 2 && (READ_ONCE(link->twt.flowid_mask) ||
++		    !(pm >= 2 && (READ_ONCE(link->twt.flowid_mask) ||
  				  READ_ONCE(link->twt.btwt_mask)))) {
- 			if (READ_ONCE(link->woe_rx_pm) != pm) {
+-			if (READ_ONCE(link->woe_rx_pm) != pm) {
 -				WRITE_ONCE(link->woe_rx_pm, pm);
 -				mt7996_mac_sta_ps_update(dev, link->sta);
 -				if (READ_ONCE(link->sta->deflink.woe_vport)) {
@@ -992,14 +1006,29 @@ Subject: [PATCH] mt7996: link ferro-wifi-kcore, wire MLO/PS/r16 FFI, flip zte_oe
 -						mt7996_zte_woe_ps_event(dev, link, true);
 -					else if (!test_bit(MT_WCID_FLAG_PS, &status->wcid->flags))
 -						mt7996_zte_woe_ps_event(dev, link, false);
++			bool ps_hold = pm == 1 &&
++				       test_bit(MT_WCID_FLAG_PS_HOLD,
++						&mt76_wcid_primary(status->wcid)->flags);
++
++			if (READ_ONCE(link->woe_rx_pm) != pm || pm == 3 ||
++			    ps_hold) {
 +				if (mt7996_zte_woe_rx_pm_event(dev, link, pm,
 +							       ktime_get_ns() / 1000)) {
-+					WRITE_ONCE(link->woe_rx_pm, pm);
-+					mt7996_mac_sta_ps_update(dev, link->sta);
++					if (READ_ONCE(link->woe_rx_pm) != pm) {
++						WRITE_ONCE(link->woe_rx_pm, pm);
++						mt7996_mac_sta_ps_update(dev, link->sta);
++					}
++					if (ps_hold)
++						mt76_wcid_ps_hold_clear(&dev->mt76, status->wcid);
  				}
  			}
- 			if (pm == 1 &&
-@@ -1276,6 +1273,10 @@
+-			if (pm == 1 &&
+-			    test_bit(MT_WCID_FLAG_PS_HOLD,
+-				     &mt76_wcid_primary(status->wcid)->flags))
+-				mt76_wcid_ps_hold_clear(&dev->mt76, status->wcid);
+ 		}
+ 	}
+@@ -1276,6 +1280,10 @@
  	    sec_id == def_id)
  		return def_id;
  
@@ -1010,7 +1039,7 @@ Subject: [PATCH] mt7996: link ferro-wifi-kcore, wire MLO/PS/r16 FFI, flip zte_oe
  	def = mt7996_sta_link(msta, def_id);
  	sec = mt7996_sta_link(msta, sec_id);
  	if (msta->vif)
-@@ -1782,9 +1783,9 @@
+@@ -1782,9 +1790,9 @@
  	LIST_HEAD(free_list);
  	struct sk_buff *skb, *tmp;
  	void *end = data + len;
@@ -1022,7 +1051,7 @@ Subject: [PATCH] mt7996: link ferro-wifi-kcore, wire MLO/PS/r16 FFI, flip zte_oe
  	const __le32 *first_drop = NULL;
  	u8 ver;
  
-@@ -1825,12 +1826,31 @@
+@@ -1825,12 +1833,31 @@
  				mt7996_v7_drop_pair(wcid, first_drop, cur_info,
  						    count - pair_start,
  						    hw_free, host_free);
@@ -1046,7 +1075,7 @@ Subject: [PATCH] mt7996: link ferro-wifi-kcore, wire MLO/PS/r16 FFI, flip zte_oe
 +					  mt76_wcid_ptr(dev, wcid->idx) == wcid &&
 +					  READ_ONCE(container_of(wcid,
 +								 struct mt7996_sta_link,
-+								 wcid)->woe_rx_pm) == 2))
++								 wcid)->woe_rx_pm) >= 2))
 +				mt7996_zte_woe_ps_clean_tx_ack(dev,
 +							       container_of(wcid,
 +									    struct mt7996_sta_link,
@@ -1059,7 +1088,7 @@ Subject: [PATCH] mt7996: link ferro-wifi-kcore, wire MLO/PS/r16 FFI, flip zte_oe
  			pair_start = count;
  			mt7996_count_tx_free(dev, wcid, hw_free, host_free);
  			hw_free = host_free = 0;
-@@ -1881,7 +1901,9 @@
+@@ -1881,7 +1908,9 @@
  			tx_count = FIELD_GET(MT_TXFREE_INFO_COUNT, info);
 +			if (stat || !tx_count)
 +				pair_drop = true;
@@ -1070,7 +1099,7 @@ Subject: [PATCH] mt7996: link ferro-wifi-kcore, wire MLO/PS/r16 FFI, flip zte_oe
  			if (mt76_zte_woe_active(mdev) && stat) {
  				struct mt7996_sta_link *link;
  
-@@ -1892,10 +1914,8 @@
+@@ -1892,10 +1921,8 @@
  				if (ver == 7 && !first_drop)
  					first_drop = cur_info;
  				if (ver == 7 && stat == 3 && !tx_count &&
@@ -1082,7 +1111,7 @@ Subject: [PATCH] mt7996: link ferro-wifi-kcore, wire MLO/PS/r16 FFI, flip zte_oe
  			}
  			tx_retries = tx_count ? tx_count - 1 : 0;
  			tx_failed = tx_retries + !!stat;
-@@ -1935,10 +1955,6 @@
+@@ -1935,10 +1962,6 @@
  
  			host_free++;
  			total_host_free++;
@@ -1093,7 +1122,7 @@ Subject: [PATCH] mt7996: link ferro-wifi-kcore, wire MLO/PS/r16 FFI, flip zte_oe
  			mt7996_txwi_free(dev, txwi, link_sta, wcid,
  					 &free_list);
  		}
-@@ -1947,10 +1963,28 @@
+@@ -1947,10 +1970,28 @@
  	if (unlikely(first_drop))
  		mt7996_v7_drop_pair(wcid, first_drop, cur_info,
  				    count - pair_start, hw_free, host_free);
@@ -1117,7 +1146,7 @@ Subject: [PATCH] mt7996: link ferro-wifi-kcore, wire MLO/PS/r16 FFI, flip zte_oe
 +			  mt76_wcid_ptr(dev, wcid->idx) == wcid &&
 +			  READ_ONCE(container_of(wcid,
 +						 struct mt7996_sta_link,
-+						 wcid)->woe_rx_pm) == 2))
++						 wcid)->woe_rx_pm) >= 2))
 +		mt7996_zte_woe_ps_clean_tx_ack(dev,
 +					       container_of(wcid,
 +							    struct mt7996_sta_link,
@@ -1126,7 +1155,33 @@ Subject: [PATCH] mt7996: link ferro-wifi-kcore, wire MLO/PS/r16 FFI, flip zte_oe
  	mt7996_count_tx_free(dev, wcid, hw_free, host_free);
  	if (wake)
  		mt76_set_tx_blocked(&dev->mt76, false);
-@@ -3144,11 +3178,15 @@
+@@ -3106,6 +3147,7 @@
+ void mt7996_mac_sta_ps_update(struct mt7996_dev *dev, struct mt7996_sta *msta)
+ {
+ 	struct mt76_wcid *wcid = &msta->deflink.wcid;
++	struct ieee80211_sta *sta = wcid_to_sta(wcid);
+ 	unsigned long ps_start = 0;
+ 	bool dozing = false;
+ 	unsigned int link_id;
+@@ -3119,7 +3161,7 @@
+ 			continue;
+ 
+ 		dozing = test_bit(MT_WCID_FLAG_PS, &msta_link->wcid.flags) ||
+-			 READ_ONCE(msta_link->woe_rx_pm) == 2 ||
++			 READ_ONCE(msta_link->woe_rx_pm) >= 2 ||
+ 			 READ_ONCE(msta_link->woe_ps_sleep);
+ 		if (!dozing)
+ 			break;
+@@ -3130,6 +3172,8 @@
+ 		ps_start = READ_ONCE(wcid->ps_start) ?: jiffies | 1;
+ 	WRITE_ONCE(wcid->ps_start, ps_start);
+ 
++	if (sta)
++		ieee80211_sta_ps_codel_pause(sta, dozing);
+ 	mt76_wcid_tx_limit_set(&dev->mt76, wcid, dozing ? MT_PS_TX_LIMIT : 0);
+ 	if (!dozing) {
+ 		/* Pair with smp_mb__after_atomic() in mt76_wcid_ps_hold_set(). */
+@@ -3144,11 +3188,15 @@
  	struct mt7996_sta_link *msta_link;
 +	bool woe_owned = false;
  

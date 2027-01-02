@@ -15,7 +15,7 @@ import { renderDdns, renderSocatPanel, renderUpnpPanel } from '../src/views/serv
 import { renderView as renderServicesView } from '../src/views/services/index.js';
 import { renderView as renderOverviewView } from '../src/views/overview/index.js';
 import { overviewCache } from '../src/views/overview/helpers.js';
-import { createWifiOverviewCtrl, mergeWirelessRadiosAndSsids } from '../src/views/overview/wifi-deck.js';
+import { mergeWirelessRadiosAndSsids, resolveWifiQrSnapshot, openWifiQrModal } from '../src/views/overview/wifi-deck.js';
 import { createAppsCtrl } from '../src/views/overview/apps-card.js';
 import { renderPonAuthForm } from '../src/views/wan/pon-auth-form.js';
 import { computePonAuthDiff } from '../src/views/wan/pon-helpers.js';
@@ -273,12 +273,11 @@ test('1. [P0] storage.js imports and invokes copyText cleanly on CIFS endpoint b
   }
 });
 
-test('2a. [P0/P1] overview wifi-deck renders real MLO & dual-band standalone SSIDs, encryption, hidden flag, and multi-SSID QR options', async () => {
+test('2a. [P0/P1] overview wifi-deck resolves real MLO & dual-band standalone SSIDs, encryption, hidden flag, and multi-SSID QR options', async () => {
   const dom = installMiniDom();
   try {
     const store = createStore();
     const ctx = { store, board: { capabilities: { has_wifi: true } } };
-    const wifiCtrl = createWifiOverviewCtrl(ctx);
 
     // Scenario A: Wi-Fi 7 MLO active + hidden primary + enabled guest SSID + disabled default band SSIDs
     const mloMerged = mergeWirelessRadiosAndSsids(
@@ -299,26 +298,19 @@ test('2a. [P0/P1] overview wifi-deck renders real MLO & dual-band standalone SSI
     );
     assert.equal(mloMerged.mlo_ifaces.length, 1, 'mergeWirelessRadiosAndSsids must derive mlo_ifaces from /api/wireless/ssids');
 
-    wifiCtrl.update(
+    const mloResolved = resolveWifiQrSnapshot(
       {
         capabilities: { has_wifi: true },
         wifi7_live: { mlo: { configured: true, active: true, links: 2, ssid: 'FerroMLO-7' } },
         home: { wifi: { ap24_up: true, ap5_up: true } },
       },
-      [],
-      mloMerged,
-      { load_balance: { mld_band_steering: true } }
+      mloMerged
     );
+    assert.equal(mloResolved.mainSsid, 'FerroMLO-7', 'MLO primary SSID must resolve');
+    assert.equal(mloResolved.enc, 'sae', 'MLO real encryption must resolve');
+    assert.equal(mloResolved.isHidden, true, 'Hidden flag must resolve when primary SSID is hidden');
 
-    const cardTxtMlo = dom.collectText(wifiCtrl.el);
-    assert.ok(cardTxtMlo.includes('FerroMLO-7'), 'MLO primary SSID must render');
-    assert.ok(cardTxtMlo.includes('WPA3-SAE'), 'MLO real encryption label must render');
-    assert.ok(cardTxtMlo.includes('隐藏网络'), 'Hidden badge must be visible when primary SSID is hidden');
-
-    const qrBtn = dom.findAll(wifiCtrl.el, (n) => n.tagName === 'BUTTON' && dom.collectText(n).includes('Wi-Fi 扫码连网'))[0];
-    assert.ok(qrBtn, 'Wi-Fi QR button must exist');
-    await qrBtn.click();
-
+    openWifiQrModal(ctx, mloResolved.snap);
     let modalContent = store.getState().modal.content;
     let qrSel = dom.findAll(modalContent, (n) => n.tagName === 'SELECT')[0];
     assert.ok(qrSel, 'Multi-SSID QR dropdown must appear when MLO + Guest SSIDs are active');
@@ -357,23 +349,19 @@ test('2a. [P0/P1] overview wifi-deck renders real MLO & dual-band standalone SSI
     );
     assert.equal(standaloneMerged.mlo_ifaces.length, 0);
 
-    wifiCtrl.update(
+    const standaloneResolved = resolveWifiQrSnapshot(
       {
         capabilities: { has_wifi: true },
         wifi7_live: { mlo: { configured: false, active: false } },
         home: { wifi: { ap24_up: true, ap5_up: true } },
       },
-      [],
-      standaloneMerged,
-      { load_balance: { mld_band_steering: false } }
+      standaloneMerged
     );
-    const cardTxtStandalone = dom.collectText(wifiCtrl.el);
-    assert.ok(cardTxtStandalone.includes('Home-5G'), 'Standalone mode must render 5G primary SSID');
-    assert.ok(cardTxtStandalone.includes('WPA2/WPA3 混合'), 'Standalone mode must render real encryption');
-    const hiddenBadge = dom.findAll(wifiCtrl.el, (n) => dom.collectText(n).trim() === '隐藏网络')[0];
-    assert.equal(hiddenBadge.style.display, 'none', 'Hidden badge must be hidden when primary SSID is visible');
+    assert.equal(standaloneResolved.mainSsid, 'Home-5G', 'Standalone mode must resolve 5G primary SSID');
+    assert.equal(standaloneResolved.enc, 'sae-mixed', 'Standalone mode must resolve real encryption');
+    assert.equal(standaloneResolved.isHidden, false, 'Hidden flag must be false when primary SSID is visible');
 
-    await qrBtn.click();
+    openWifiQrModal(ctx, standaloneResolved.snap);
     modalContent = store.getState().modal.content;
     qrSel = dom.findAll(modalContent, (n) => n.tagName === 'SELECT')[0];
     assert.ok(qrSel, 'Dual-band standalone with distinct SSIDs must offer multi-SSID QR select');
@@ -437,13 +425,17 @@ test('2b. [P0/P1] overview/index.js fetches /api/wireless/ssids in parallel with
     try {
       assert.ok(fetched.includes('/api/wireless/radios'), 'overview must fetch /api/wireless/radios');
       assert.ok(fetched.includes('/api/wireless/ssids'), 'overview must fetch /api/wireless/ssids in parallel');
-      assert.ok(dom.collectText(wrap).includes('LiveMerged-5G'), 'overview Wi-Fi card must render merged SSID');
       assert.equal(overviewCache.radios?.ssids?.[0]?.ssid, 'LiveMerged-5G');
+      const qrTrigger = dom.findAll(wrap, (n) => String(n.className || '').includes('ov-br-qr-btn'))[0];
+      assert.ok(qrTrigger, 'overview topology Wi-Fi branch must expose lightweight QR modal trigger');
+      await qrTrigger.click();
+      assert.ok(dom.collectText(store.getState().modal.content).includes('LiveMerged-5G'), 'QR modal must reflect merged live SSID');
+      store.closeModal();
     } finally {
       wrap._cleanup?.();
     }
 
-    // Graceful degradation when /api/wireless/ssids fails: radios channel/width still update cleanly
+    // Graceful degradation when /api/wireless/ssids fails: radios telemetry still caches cleanly without throwing
     overviewCache.radios = null;
     const degCtx = {
       ...ctx,
@@ -467,8 +459,9 @@ test('2b. [P0/P1] overview/index.js fetches /api/wireless/ssids in parallel with
     const degWrap = await renderOverviewView(degCtx, 'overview');
     await new Promise((r) => setTimeout(r, 950));
     try {
-      const degTxt = dom.collectText(degWrap);
-      assert.ok(degTxt.includes('信道 149 · 80 MHz'), 'radios telemetry must still render when /api/wireless/ssids fails');
+      const r5 = overviewCache.radios?.radios?.find((r) => r.name === 'radio1');
+      assert.equal(r5?.active_channel, 149, 'radios channel telemetry must still cache when /api/wireless/ssids fails');
+      assert.equal(r5?.active_width_mhz, 80, 'radios width telemetry must still cache when /api/wireless/ssids fails');
     } finally {
       degWrap._cleanup?.();
     }

@@ -20,7 +20,7 @@ export const el = (t, c, ...k) => h(t, c ? { class: c } : null, ...k);
 export const st = (...k) => el('div', 'stack', ...k);
 export const rw = (...k) => el('div', 'row', ...k);
 export const dot = (t) => h('span', { class: `status-dot${t ? ` is-${t}` : ''}`, 'aria-hidden': 'true' });
-export const head = (t, b, r, dtTone) => h('div', { class: 'spread', style: { width: '100%' } }, rw(h('h3', null, dtTone ? dot(dtTone) : null, t), b || null), r || null);
+export const head = (t, b, r, dtTone) => h('div', { class: 'spread w-full' }, rw(h('h3', null, dtTone ? dot(dtTone) : null, t), b || null), r || null);
 export const isRep = (c) => Boolean(c?.api?.isReplayMode?.() || c?.store?.getState?.()?.viewMode === 'replay');
 export const toast = (c, m, tone = 'info') => { if (typeof c?.store?.toast === 'function') c.store.toast(m, tone); };
 export const errText = (e) => String(e?.message || e || '未知错误');

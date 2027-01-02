@@ -9,6 +9,7 @@ export function createTxBannerController({
   store,
   api,
   getBannerHost,
+  getTxModalHost = null,
   isShellMounted,
   isShellDestroyed,
   canRefreshActiveViewOnRevert,
@@ -132,12 +133,14 @@ export function createTxBannerController({
 
   function renderBanners() {
     const bannerHost = getBannerHost();
-    if (!bannerHost || isShellDestroyed()) return;
-    clear(bannerHost);
+    const txModalHost = typeof getTxModalHost === 'function' ? getTxModalHost() : null;
+    if ((!bannerHost && !txModalHost) || isShellDestroyed()) return;
+    if (bannerHost) clear(bannerHost);
+    if (txModalHost && txModalHost !== bannerHost) clear(txModalHost);
     clearDomRefs();
     const st = store.getState();
 
-    if (st.viewMode === 'replay') renderReplayBanner(bannerHost, st);
+    if (bannerHost && st.viewMode === 'replay') renderReplayBanner(bannerHost, st);
 
     const rawTx = st.txStatus;
     const tx = normalizeTxPayload(rawTx);
@@ -145,7 +148,7 @@ export function createTxBannerController({
     const isPending = Boolean(!isFailed && tx && isTxPending(tx));
 
     if (isFailed) {
-      renderFailedBanner(bannerHost, tx);
+      if (bannerHost) renderFailedBanner(bannerHost, tx);
       return;
     }
     if (!isPending) {
@@ -333,7 +336,7 @@ export function createTxBannerController({
     );
     syncUrgency(remNow);
     const modalBackdrop = h('div', { class: 'tx-modal-backdrop' }, txBannerEl);
-    bannerHost.appendChild(modalBackdrop);
+    (txModalHost || bannerHost).appendChild(modalBackdrop);
   }
 
   return {

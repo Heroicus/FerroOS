@@ -4,7 +4,7 @@
 import {
   h, copyText, clearEl, patchChildren,
   renderField as fi, renderSelect as so,
-  renderAlert as al, renderBadge as bg, renderCard as cd,
+  renderAlert as al, renderBadge as bg, renderCard as cd, renderEmptyState,
 } from '../../lib/ui-kit.js';
 import { renderPortalTab, renderPppoeServerTab } from '../security/portal-pppoe.js';
 import { createPortMirrorPanel, createSpeedtestPanel } from './mirror-speed.js';
@@ -198,8 +198,8 @@ async function renderTools(c, rel, vs) {
   ));
 
   const diagPane = st(diagCard, recH);
-  const speedPane = st(h('div', { class: 'empty-box' }, '正在加载测速服务…'));
-  const mirrorSlot = h('div', null, h('div', { class: 'empty-box' }, '正在加载端口镜像服务…'));
+  const speedPane = st(renderEmptyState('正在加载测速服务…', '正在初始化宽带与 iPerf3 测速模块', null, { icon: 'latency' }));
+  const mirrorSlot = h('div', null, renderEmptyState('正在加载端口镜像服务…', '正在读取交换芯片镜像配置', null, { icon: 'terminal' }));
   const termPane = el('div', 'dual-panel-grid grid-2', ttydCard, mirrorSlot);
   const panes = { diag: diagPane, speed: speedPane, terminal: termPane };
 
@@ -276,7 +276,7 @@ async function renderTools(c, rel, vs) {
 export async function renderView(c, sub) {
   if (sub === 'socat' || sub === 'upnp') {
     c?.store?.navigate?.(sub === 'socat' ? 'security/nat?tab=ipv6' : 'security/nat?tab=upnp');
-    return el('div', 'empty-box', sub === 'socat' ? '正在前往 IPv6 端口转发…' : '正在前往 UPnP 自动映射…');
+    return renderEmptyState(sub === 'socat' ? '正在前往 IPv6 端口转发…' : '正在前往 UPnP 自动映射…', '正在跳转至端口转发与 NAT 工作台', null, { icon: 'layers' });
   }
   let act = sub, acc = 'portal';
   if (sub === 'access-pppoe' || sub === 'pppoe') { act = 'access'; acc = 'pppoe'; }

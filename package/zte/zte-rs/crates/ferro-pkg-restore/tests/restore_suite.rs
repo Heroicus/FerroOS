@@ -20,7 +20,7 @@ use ferro_common::manifest::{
 use ferro_common::sha256::sha256_hex;
 use ferro_pkg_restore::apk::{self, InstalledApkDb};
 use ferro_pkg_restore::engine::{
-    build_plan_json, run_cli, run_restore, RunOptions, RunReason,
+    build_plan_json, run_cli, run_restore, run_restore_with_ntp_lock_wait, RunOptions, RunReason,
 };
 use ferro_pkg_restore::manifest::{load_or_synthesize_manifest, ManifestDiscovery};
 use ferro_pkg_restore::raw_bin::{verify_and_repair_raw_assets, verify_elf64_aarch64_header};
@@ -1357,7 +1357,7 @@ fn group3_apk_update_all_repos_fail_local_distinct_count_never_marks_not_found()
         },
         &ops_outage,
     );
-    assert_eq!(res.exit_code, 0);
+    assert_eq!(res.exit_code, 2, "exhausted pending retries must return exit code 2");
     assert_eq!(ops_outage.recorded_sleeps().len(), 3);
     let st = read_restore_status(env.path()).unwrap();
     assert_eq!(
@@ -1431,7 +1431,7 @@ fn group3_apk_update_partial_transient_outage_defers_not_found_to_transient() {
         },
         &ops,
     );
-    assert_eq!(res.exit_code, 0);
+    assert_eq!(res.exit_code, 2, "exhausted pending retries must return exit code 2");
     let st = read_restore_status(env.path()).unwrap();
     assert_eq!(st.state, RestoreOverallState::Pending);
     let by_name: HashMap<&str, PkgItemStatus> =
@@ -1697,7 +1697,7 @@ fn group3_partial_apk_transaction_still_missing_deps_stays_pending_until_repaire
         },
         &ops_fail,
     );
-    assert_eq!(res1.exit_code, 0);
+    assert_eq!(res1.exit_code, 2, "pending partial tx must return exit code 2");
     assert!(
         ops_fail
             .recorded_commands()
@@ -1769,4 +1769,244 @@ fn group3_partial_apk_transaction_still_missing_deps_stays_pending_until_repaire
     assert_eq!(st2.state, RestoreOverallState::Completed);
     assert_eq!(st2.items[0].status, PkgItemStatus::Installed);
     assert_eq!(st2.items[0].detail, None);
+}
+
+#[test]
+fn group3_active_kmods_feed_retained_for_transitive_kmod_deps_and_unqueried_abi_never_marks_not_found() {
+    // 1. Recover legacy `.g100s-kmods.list.parked` and keep `g100s-kmods.list` active
+    //    even when top-level package names (`iptables-mod-extra`) do NOT start with `kmod-`.
+    let env = TempSysroot::new("g3-abi-active");
+    env.write(
+        "etc/apk/repositories.d/distfeeds.list",
+        "https://downloads.openwrt.org/releases/25.12/packages/aarch64_generic/base/packages.adb\n",
+    );
+    env.write(
+        "etc/apk/repositories.d/.g100s-kmods.list.parked",
+        "https://heroicus.github.io/ZWRT-G100S-17N3/kmods/v6.0.0/packages.adb\n",
+    );
+    env.write("var/state/ntp_last_sync", "");
+    env.write_manifest(&make_manifest(&["iptables-mod-extra"]));
+
+    let root_check = env.path().to_path_buf();
+    let ops = MockOps::ready().with_handler(move |_, args| {
+        assert!(
+            root_check
+                .join("etc/apk/repositories.d/g100s-kmods.list")
+                .is_file(),
+            "g100s-kmods.list must remain active during `{args:?}` for transitive kmod deps"
+        );
+        assert!(
+            !root_check
+                .join("etc/apk/repositories.d/.g100s-kmods.list.parked")
+                .exists(),
+            "kmods feed must NEVER be parked"
+        );
+        Ok(CmdOutput::ok("OK: 12500 distinct packages available\n"))
+    });
+
+    let res = run_restore(
+        &RunOptions {
+            reason: RunReason::Boot,
+            sysroot: env.path().to_path_buf(),
+        },
+        &ops,
+    );
+    assert_eq!(res.exit_code, 0);
+    let st = read_restore_status(env.path()).unwrap();
+    assert_eq!(st.state, RestoreOverallState::Completed);
+    assert_eq!(st.items[0].status, PkgItemStatus::Installed);
+
+    // 2. Partial `apk update` failure (e.g. HTTP 404 on kmods index while distfeeds succeeds)
+    //    means the ABI feed was NOT cleanly queried -> `no such package` for transitive
+    //    `kmod-ipt-extra` must stay retryable `FailedTransient` (exit code 2), NEVER `NotFound`!
+    let env_404 = TempSysroot::new("g3-abi-404");
+    env_404.setup_default_repos();
+    env_404.write_manifest(&make_manifest(&["iptables-mod-extra"]));
+    env_404.write("lib/apk/db/installed", "P:base-files\nV:1\n\n");
+
+    let ops_404 = MockOps::ready().with_handler(|_, args| {
+        if args.first().map(String::as_str) == Some("update") {
+            return Ok(CmdOutput {
+                exit_code: 1,
+                stdout: "1 errors; 12400 distinct packages available\n".to_string(),
+                stderr: "ERROR: https://heroicus.github.io/kmods/packages.adb: No such file or directory\n"
+                    .to_string(),
+            });
+        }
+        if args.first().map(String::as_str) == Some("add") {
+            return Ok(CmdOutput::err(
+                1,
+                "ERROR: unable to select packages:\n  kmod-ipt-extra (no such package):\n    required by: iptables-mod-extra-1.8.10",
+            ));
+        }
+        Ok(CmdOutput::ok(""))
+    });
+
+    let res_404 = run_restore(
+        &RunOptions {
+            reason: RunReason::Boot,
+            sysroot: env_404.path().to_path_buf(),
+        },
+        &ops_404,
+    );
+    assert_eq!(res_404.exit_code, 2);
+    let st_404 = read_restore_status(env_404.path()).unwrap();
+    assert_eq!(st_404.state, RestoreOverallState::Pending);
+    assert_eq!(st_404.items[0].status, PkgItemStatus::FailedTransient);
+
+    // 3. Even if `g100s-kmods.list` is absent (not local build), missing package must NOT
+    //    be finalized as `NotFound` without querying the ABI feed.
+    let env_no_abi = TempSysroot::new("g3-abi-absent");
+    env_no_abi.write(
+        "etc/apk/repositories.d/distfeeds.list",
+        "https://downloads.openwrt.org/releases/25.12/packages.adb\n",
+    );
+    env_no_abi.write("var/state/ntp_last_sync", "");
+    env_no_abi.write_manifest(&make_manifest(&["iptables-mod-extra"]));
+
+    let ops_no_abi = MockOps::ready().with_handler(|_, args| {
+        if args.first().map(String::as_str) == Some("update") {
+            return Ok(CmdOutput::ok("OK: 12400 distinct packages available\n"));
+        }
+        if args.first().map(String::as_str) == Some("add") {
+            return Ok(CmdOutput::err(
+                1,
+                "ERROR: unable to select packages:\n  kmod-ipt-extra (no such package):",
+            ));
+        }
+        Ok(CmdOutput::ok(""))
+    });
+
+    let res_no_abi = run_restore(
+        &RunOptions {
+            reason: RunReason::Boot,
+            sysroot: env_no_abi.path().to_path_buf(),
+        },
+        &ops_no_abi,
+    );
+    assert_eq!(res_no_abi.exit_code, 2);
+    let st_no_abi = read_restore_status(env_no_abi.path()).unwrap();
+    assert_eq!(st_no_abi.state, RestoreOverallState::Pending);
+    assert_eq!(st_no_abi.items[0].status, PkgItemStatus::FailedTransient);
+}
+
+#[test]
+fn group2_ntp_wakeup_coalesces_lock_race_and_rereads_state_and_clock() {
+    struct SharedClockOps {
+        now_secs: Arc<AtomicU64>,
+        commands: Mutex<Vec<(String, Vec<String>)>>,
+    }
+
+    impl SystemOps for SharedClockOps {
+        fn has_default_route(&self, _sysroot: &Path) -> bool {
+            true
+        }
+        fn resolve_host(&self, _host: &str) -> bool {
+            true
+        }
+        fn now_unix_secs(&self) -> u64 {
+            self.now_secs.load(Ordering::SeqCst)
+        }
+        fn overlay_avail_bytes(&self, _sysroot: &Path) -> Option<u64> {
+            Some(64 * 1024 * 1024)
+        }
+        fn sleep(&self, _duration: Duration) {}
+        fn run_cmd(&self, program: &str, args: &[&str]) -> Result<CmdOutput, String> {
+            self.commands.lock().unwrap().push((
+                program.to_string(),
+                args.iter().map(|s| (*s).to_string()).collect(),
+            ));
+            Ok(CmdOutput::ok("OK: 12000 distinct packages available\n"))
+        }
+    }
+
+    // 1. Concurrent `boot` instance holds instance lock while NTP arrives -> NTP waits via
+    //    bounded lock wait, re-reads newly written WaitingNtp state + updated system clock,
+    //    and finishes restore instead of dropping wakeup with `skipped_busy`.
+    let env = TempSysroot::new("g2-ntp-race");
+    env.write(
+        "etc/apk/repositories.d/distfeeds.list",
+        "https://downloads.openwrt.org/releases/25.12/packages.adb\n",
+    );
+    env.write(
+        "etc/apk/repositories.d/g100s-kmods.list",
+        "https://heroicus.github.io/ZWRT-G100S-17N3/kmods/v6.0.0/packages.adb\n",
+    );
+    env.write("rom/etc/openwrt_release", "DISTRIB_RELEASE='25.12'\n");
+    env.write_manifest(&make_manifest(&["tailscale"]));
+
+    let inst_lock_path = env
+        .path()
+        .join(FERRO_PKG_RESTORE_LOCK_PATH.trim_start_matches('/'));
+    let boot_lock = FileLock::lock(&inst_lock_path).unwrap();
+
+    // Boot initially sees old clock (1_000_000 < release mtime) -> persists WaitingNtp on disk
+    // while still holding instance lock.
+    let mut pre_st = ferro_common::manifest::PkgRestoreState {
+        schema: 1,
+        state: RestoreOverallState::WaitingNtp,
+        reason: Some("clock_behind_build_epoch".to_string()),
+        updated_at: 1_000_000,
+        dismissed: false,
+        npu_offload_rearmed: false,
+        items: vec![ferro_common::manifest::PkgItemState {
+            name: "tailscale".to_string(),
+            status: PkgItemStatus::Pending,
+            detail: None,
+            attempts: 0,
+        }],
+        raw_binaries: Vec::new(),
+        geo_assets: Vec::new(),
+    };
+    pre_st.state = RestoreOverallState::WaitingNtp;
+    env.write(PKG_RESTORE_STATE_REL_PATH, &pre_st.to_json_pretty());
+
+    let clock = Arc::new(AtomicU64::new(1_000_000));
+    let ntp_ops = Arc::new(SharedClockOps {
+        now_secs: Arc::clone(&clock),
+        commands: Mutex::new(Vec::new()),
+    });
+    let sysroot_ntp = env.path().to_path_buf();
+    let ntp_ops_thread = Arc::clone(&ntp_ops);
+    let ntp_handle = thread::spawn(move || {
+        run_restore(
+            &RunOptions {
+                reason: RunReason::Ntp,
+                sysroot: sysroot_ntp,
+            },
+            ntp_ops_thread.as_ref(),
+        )
+    });
+
+    // Give NTP thread a moment to block in bounded lock wait, then advance wall clock past
+    // release mtime (avoiding `ntp_last_sync` so test proves `now_unix_secs` is re-read)
+    // and release boot lock.
+    thread::sleep(Duration::from_millis(70));
+    clock.store(4_000_000_000, Ordering::SeqCst);
+    drop(boot_lock);
+
+    let ntp_res = ntp_handle.join().unwrap();
+    assert!(!ntp_res.skipped_busy, "NTP wakeup must wait and coalesce, not drop as skipped_busy");
+    assert_eq!(ntp_res.exit_code, 0);
+    let final_st = read_restore_status(env.path()).unwrap();
+    assert_eq!(final_st.state, RestoreOverallState::Completed);
+    assert_eq!(final_st.items[0].status, PkgItemStatus::Installed);
+    assert!(
+        !ntp_ops.commands.lock().unwrap().is_empty(),
+        "NTP wakeup must re-read new clock and execute apk add after acquiring lock"
+    );
+
+    // 2. Bounded lock wait expires cleanly if another instance stays stuck past budget.
+    let stuck_lock = FileLock::lock(&inst_lock_path).unwrap();
+    let timeout_res = run_restore_with_ntp_lock_wait(
+        &RunOptions {
+            reason: RunReason::Ntp,
+            sysroot: env.path().to_path_buf(),
+        },
+        ntp_ops.as_ref(),
+        Duration::from_millis(60),
+    );
+    assert!(timeout_res.skipped_busy);
+    assert_eq!(timeout_res.exit_code, 0);
+    drop(stuck_lock);
 }

@@ -1821,6 +1821,105 @@ pub fn build_autocfg_resp(mid: u16, band: u8, opt_ext: Option<&ExtCapsMsg>) -> V
     w.finish()
 }
 
+fn find_zmesh_ext_vendor_tlv(body_with_hdr: &[u8], start: usize) -> usize {
+    let mut pos = start;
+    while pos + 3 <= body_with_hdr.len() {
+        let tt = body_with_hdr[pos];
+        let tl = u16::from_be_bytes([body_with_hdr[pos + 1], body_with_hdr[pos + 2]]) as usize;
+        if tt == TLV_EOM {
+            break;
+        }
+        if tl > body_with_hdr.len() - pos - 3 {
+            break;
+        }
+        if tt == TLV_VENDOR_SPECIFIC && tl >= 3 && &body_with_hdr[pos + 3..pos + 6] == &ZMESH_EXT_OUI
+        {
+            return pos;
+        }
+        pos += 3 + tl;
+    }
+    body_with_hdr.len()
+}
+
+/// Inserts ZTE OEM `DevIdenExt` vendor TLV (`00:19:C6`, ver `0x02`, band `0x00`, type `0x09`)
+/// ahead of any `ZMesh-Ext (02:5A:4D)` vendor TLV and before the trailing EOM (`00 00 00`).
+pub fn append_zte_dev_iden_ext(
+    cmdu: &mut Vec<u8>,
+    al_mac: &[u8; 6],
+    model: &str,
+    market_sign: Option<&str>,
+) -> Result<(), MeshError> {
+    if cmdu.len() < CMDU_HDR_LEN + 3 {
+        return Err(MeshError::Inval);
+    }
+    let base_len = cmdu.len() - 3;
+    if cmdu[base_len] != TLV_EOM || cmdu[base_len + 1] != 0 || cmdu[base_len + 2] != 0 {
+        return Err(MeshError::Parse);
+    }
+
+    let mdl = model.trim();
+    let mdl = if mdl.is_empty() { "ZXSLC SR1010" } else { mdl };
+    let mlen = mdl.len().min(48);
+    let msign = market_sign.filter(|s| !s.is_empty()).unwrap_or("8000");
+    let slen = msign.len().min(15);
+
+    let mut vbuf = Vec::with_capacity(200);
+    // 6B ZTE Vendor Header (OUI 00:19:C6, ver=0x02, band=0x00, type=0x09)
+    vbuf.extend_from_slice(&ZTE_OUI);
+    vbuf.push(0x02);
+    vbuf.push(0x00);
+    vbuf.push(0x09);
+
+    // Sub-TLV 0x40 (VendorDevIdenExt): BE3600 Pro layout (165B minimum padded payload)
+    let sub40_hdr = vbuf.len();
+    vbuf.push(0x40);
+    vbuf.extend_from_slice(&[0x00, 0x00]);
+    let sub40_start = vbuf.len();
+
+    let serial = format!(
+        "ZWRT{:02X}{:02X}{:02X}{:02X}{:02X}{:02X}",
+        al_mac[0], al_mac[1], al_mac[2], al_mac[3], al_mac[4], al_mac[5]
+    );
+    let mut serial_blk = [0u8; 128];
+    let sb = serial.as_bytes();
+    let copy_n = sb.len().min(serial_blk.len());
+    serial_blk[..copy_n].copy_from_slice(&sb[..copy_n]);
+    vbuf.extend_from_slice(&serial_blk);
+
+    vbuf.push(0x00); // str[0]: ""
+    vbuf.push(mlen as u8);
+    vbuf.extend_from_slice(&mdl.as_bytes()[..mlen]);
+    vbuf.push(3); // str[2]: "ZTE"
+    vbuf.extend_from_slice(b"ZTE");
+    vbuf.push(slen as u8);
+    vbuf.extend_from_slice(&msign.as_bytes()[..slen]);
+    vbuf.push(0x00); // str[4]: ""
+    vbuf.extend_from_slice(&[0x00, 0x00, 0x00, 0x80]); // BE32 0x00000080
+    vbuf.extend_from_slice(&[0u8; 9]); // reserved tail
+    while vbuf.len() - sub40_start < 165 {
+        vbuf.push(0x00);
+    }
+    let sub40_len = (vbuf.len() - sub40_start) as u16;
+    vbuf[sub40_hdr + 1..sub40_hdr + 3].copy_from_slice(&sub40_len.to_be_bytes());
+
+    // Sub-TLV 0x41 (DeviceVersion): 03 02 01
+    vbuf.push(0x41);
+    vbuf.extend_from_slice(&3u16.to_be_bytes());
+    vbuf.extend_from_slice(&[0x03, 0x02, 0x01]);
+
+    if cmdu.len() + 3 + vbuf.len() > MAX_CMDU_LEN {
+        return Err(MeshError::NoSpc);
+    }
+
+    let insert_at = find_zmesh_ext_vendor_tlv(&cmdu[..base_len], CMDU_HDR_LEN);
+    let mut tlv = Vec::with_capacity(3 + vbuf.len());
+    tlv.push(TLV_VENDOR_SPECIFIC);
+    tlv.extend_from_slice(&(vbuf.len() as u16).to_be_bytes());
+    tlv.extend_from_slice(&vbuf);
+    cmdu.splice(insert_at..insert_at, tlv);
+    Ok(())
+}
+
 pub fn build_autocfg_renew(mid: u16, al_mac: &[u8; 6], band: u8) -> Vec<u8> {
     let mut w = CmduWriter::new(CMDU_AP_AUTOCFG_RENEW, mid, FLAG_LAST_FRAG | FLAG_RELAY);
     let _ = w.put_tlv(TLV_AL_MAC, al_mac);
@@ -3539,5 +3638,37 @@ mod tests {
             let mut s = WscSession::default();
             let _ = wsc_parse_m1_tlv(&buf, &mut s);
         }
+    }
+
+    #[test]
+    fn zte_dev_iden_ext_tlv_is_180b_and_precedes_zmesh_ext() {
+        let al = [0x02, 0x5a, 0x4d, 0x11, 0x22, 0x33];
+        let ext = ExtCapsMsg {
+            caps_bitmap: EXT_CAP_EASYMESH_R2 | EXT_CAP_CONTROLLER_READY,
+            role: 0,
+            proto_mode: 1,
+            backend_id: "ferro-mesh".to_string(),
+        };
+        let mut rsp = build_autocfg_resp(9, BAND_5G, Some(&ext));
+        append_zte_dev_iden_ext(&mut rsp, &al, "", None).unwrap();
+
+        let (hdr, tlvs) = cmdu_parse(&rsp).unwrap();
+        assert_eq!(hdr.msg_type, CMDU_AP_AUTOCFG_RESP);
+        assert_eq!(&rsp[rsp.len() - 3..], &[TLV_EOM, 0x00, 0x00]);
+
+        let vendors: Vec<_> = tlvs
+            .items
+            .iter()
+            .filter(|t| t.ty == TLV_VENDOR_SPECIFIC)
+            .collect();
+        assert_eq!(vendors.len(), 2);
+        assert_eq!(&vendors[0].val[..6], &[0x00, 0x19, 0xc6, 0x02, 0x00, 0x09]);
+        assert_eq!(vendors[0].val.len(), 180);
+        assert_eq!(&vendors[1].val[..3], &ZMESH_EXT_OUI);
+        // Sub-TLV 0x40 (len=165) starts with ZWRT<AL_MAC> and ends with Sub-TLV 0x41 (03 02 01)
+        assert_eq!(vendors[0].val[6], 0x40);
+        assert_eq!(u16::from_be_bytes([vendors[0].val[7], vendors[0].val[8]]), 165);
+        assert!(vendors[0].val[9..25].starts_with(b"ZWRT025A4D112233"));
+        assert_eq!(&vendors[0].val[174..180], &[0x41, 0x00, 0x03, 0x03, 0x02, 0x01]);
     }
 }

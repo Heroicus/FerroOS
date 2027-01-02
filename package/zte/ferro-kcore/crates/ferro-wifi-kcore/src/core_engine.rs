@@ -182,7 +182,7 @@ mod proof_tests {
                 }
 
                 // Count packets arriving during the 18 ms sleep interval.
-                let sleep_end = now_us + 18_000;
+                let sleep_end = now_us + 8_000;
                 total_pkts += 1000;
                 if engine.peer(TEST_VPORT).unwrap().mode_applied == PeerHwMode::IdmFence {
                     // During IDM fence, downlink traffic punts through CPU Q11 (180 pkts/18ms).
@@ -232,9 +232,11 @@ mod proof_tests {
         );
         assert_eq!(leg_recov, 0, "legacy v6.5.0 never recovers from shape_blocked");
 
-        // GREEN: Opt-in Ferro TCF micro-doze + recoverable r16 backoff crushes both metrics.
+        // GREEN: Opt-in TCF micro-doze + recoverable r16 backoff (bypass OFF) crushes both metrics.
         let mut opt_doze_cfg = FwkConfig::default_ferro();
-        opt_doze_cfg.flags |= FWK_CFG_MLO_TCF_DOZE | FWK_CFG_R16_PS_HOLD;
+        opt_doze_cfg.flags = (opt_doze_cfg.flags & !FWK_CFG_MLO_PS_BYPASS)
+            | FWK_CFG_MLO_TCF_DOZE
+            | FWK_CFG_R16_PS_HOLD;
         let (ferro_ps_changes, ferro_punt, ferro_total, ferro_recov) =
             run_iphone_session(opt_doze_cfg);
         let ferro_punt_permille = (ferro_punt * 1000) / ferro_total;
@@ -333,20 +335,24 @@ mod proof_tests {
         );
         assert_eq!(leg_cancels, 0);
 
-        // GREEN: Ferro Rust 1000 us MLO grace cancels sub-ms bounce with ZERO ERAM writes!
-        let (ferro_writes, ferro_changes, ferro_cancels) = run_bounce(FwkConfig::default_ferro());
+        // GREEN: Ferro Rust (with bypass OFF) 1000 us MLO grace cancels sub-ms bounce with ZERO ERAM writes!
+        let mut bounce_cfg = FwkConfig::default_ferro();
+        bounce_cfg.flags &= !FWK_CFG_MLO_PS_BYPASS;
+        let (ferro_writes, ferro_changes, ferro_cancels) = run_bounce(bounce_cfg);
         assert_eq!(ferro_writes, 0, "Ferro must perform 0 ERAM writes on 400 us bounce");
         assert_eq!(ferro_changes, 0, "Ferro must perform 0 ps_changes on 400 us bounce");
         assert_eq!(ferro_cancels, 1, "Ferro must record 1 grace cancel");
 
-        // Band-0 (2.4 GHz) non-MLO non-TCF STA MUST still fence immediately (0 us grace)!
+        // Band-0 (2.4 GHz) non-MLO non-TCF STA MUST still fence immediately (0 us grace) when bypass OFF!
         {
             let mut non_mlo_2g_sta = make_valid_dual_mlo_sta();
             non_mlo_2g_sta.flags &= !FWK_STA_F_MLO;
             non_mlo_2g_sta.has_sec = 0;
             non_mlo_2g_sta.def.wcid = SEC_2G_WCID;
             non_mlo_2g_sta.def.band_idx = FWK_BAND_2G;
-            let mut non_mlo_2g = PsEngineState::new_const(FwkConfig::default_ferro());
+            let mut non_mlo_2g_cfg = FwkConfig::default_ferro();
+            non_mlo_2g_cfg.flags &= !FWK_CFG_MLO_PS_BYPASS;
+            let mut non_mlo_2g = PsEngineState::new_const(non_mlo_2g_cfg);
             assert!(non_mlo_2g.bind_peer(
                 TEST_VPORT,
                 SEC_2G_WCID,
@@ -385,7 +391,7 @@ mod proof_tests {
             non_mlo_5g_sta.flags &= !FWK_STA_F_MLO;
             non_mlo_5g_sta.has_sec = 0;
             let mut cfg_with_doze = FwkConfig::default_ferro();
-            cfg_with_doze.flags |= FWK_CFG_MLO_TCF_DOZE;
+            cfg_with_doze.flags = (cfg_with_doze.flags & !FWK_CFG_MLO_PS_BYPASS) | FWK_CFG_MLO_TCF_DOZE;
             let mut non_mlo_5g = PsEngineState::new_const(cfg_with_doze);
             assert!(non_mlo_5g.bind_peer(
                 TEST_VPORT,
@@ -465,19 +471,23 @@ mod proof_tests {
             leg_drain_us
         );
 
+        let mut drain_cfg = FwkConfig::default_ferro();
+        drain_cfg.flags &= !FWK_CFG_MLO_PS_BYPASS;
+
         // GREEN 1: Ferro Rust clears backlog=12 (<= 16) immediately with 0 us IDM wake hold!
-        let ferro_drain_12_us = run_drain(FwkConfig::default_ferro(), 12);
+        let ferro_drain_12_us = run_drain(drain_cfg, 12);
         assert_eq!(
             ferro_drain_12_us, 0,
             "Ferro must drain backlog=12 immediately with 0 us wake hold, got {} us",
             ferro_drain_12_us
         );
 
-        // GREEN 2: Even with saturated backlog=32 (> 16), Ferro strictly caps drain at <= 6_000 us!
-        let ferro_drain_32_us = run_drain(FwkConfig::default_ferro(), 32);
+        // GREEN 2: Even with moderate sustained backlog=32 (> 16, <= 64), Ferro strictly caps
+        // drain at 2_000 us (FWK_PS_WAKE_DRAIN_CAP_US, 125x tighter than 250 ms legacy)!
+        let ferro_drain_32_us = run_drain(drain_cfg, 32);
         assert_eq!(
-            ferro_drain_32_us, 6_000,
-            "Ferro must strictly bound monotonic drain to 6_000 us, got {} us",
+            ferro_drain_32_us, 2_000,
+            "Ferro must strictly bound monotonic drain to 2_000 us, got {} us",
             ferro_drain_32_us
         );
     }
@@ -493,7 +503,9 @@ mod proof_tests {
         // Scenario 1: CPU1 MCU PS_SYNC awake @ t=10_000 vs stale CPU0 RX-PM=2 @ obs_ts=9_800.
         let mut legacy = PsEngineState::new_const(FwkConfig::legacy_v65_for_test());
         let mut opt_cfg = FwkConfig::default_ferro();
-        opt_cfg.flags |= FWK_CFG_RX_PM_SLEEP_FENCE | FWK_CFG_MLO_TCF_DOZE;
+        opt_cfg.flags = (opt_cfg.flags & !FWK_CFG_MLO_PS_BYPASS)
+            | FWK_CFG_RX_PM_SLEEP_FENCE
+            | FWK_CFG_MLO_TCF_DOZE;
         let mut ferro = PsEngineState::new_const(opt_cfg);
         assert_eq!(FwkConfig::default_ferro().rx_pm_ttl_us, 120_000);
         legacy.bind_peer(TEST_VPORT, DEF_5G_WCID, FWK_BAND_5G, TEST_MAC, true, 1, false, 1_000);
@@ -539,7 +551,7 @@ mod proof_tests {
 
         ferro.on_rx_pm_observe(TEST_VPORT, false, FWK_RX_PM_SLEEP, 20_000, 20_000, &sta, &mut act);
         ferro.on_rx_pm_observe(TEST_VPORT, true, FWK_RX_PM_SLEEP, 20_000, 20_000, &sta, &mut act);
-        let _ = drive_op(&mut ferro, 21_000, &sta, &clean_hw_snap(0, 0)); // enters TCF micro-doze after 1ms grace
+        let _ = drive_op(&mut ferro, 25_000, &sta, &clean_hw_snap(0, 0)); // enters TCF micro-doze after 5ms grace
         assert_eq!(ferro.peer(TEST_VPORT).unwrap().mode_applied, PeerHwMode::TcfMicroDoze);
 
         // At t = 35_000 us (15 ms) & t = 70_000 us (50 ms), real client sleep MUST NOT
@@ -612,7 +624,11 @@ mod proof_tests {
         sta.def.flags |= FWK_LINK_F_MCU_PS;
 
         let legacy_cfg = FwkConfig::legacy_v65_for_test();
-        let ferro_cfg = FwkConfig::default_ferro();
+        // Opt-in 32 ms 5G hold + MLO TCF doze config (default production config uses
+        // primary_5g_hold_us = 0 to avoid locking host TX onto a sleeping 5G link).
+        let mut ferro_cfg = FwkConfig::default_ferro();
+        ferro_cfg.primary_5g_hold_us = 32_000;
+        ferro_cfg.flags = (ferro_cfg.flags & !FWK_CFG_MLO_PS_BYPASS) | FWK_CFG_MLO_TCF_DOZE;
 
         // RED: Legacy v6.5.0 spills every frame immediately onto 2.4 GHz and leaves WOE DirectAwake.
         let mut leg_hyst = MloLinkHysteresis::empty();
@@ -658,13 +674,13 @@ mod proof_tests {
         assert_eq!(ferro_spill, 0, "GREEN: zero cross-band host TX spill during 25 ms AWDL");
         assert_eq!(ferro_woe_unbounded, 0, "GREEN: zero unbounded WOE spillover during 25 ms AWDL");
 
-        // Verify PS engine engages single-link 5G hold TCF pacing (fill=8, cap=4096) after 1 ms grace.
+        // Verify PS engine engages single-link 5G hold TCF pacing (fill=8, cap=4096) after 5 ms grace.
         let mut ps = PsEngineState::new_const(ferro_cfg);
         ps.bind_peer(TEST_VPORT, DEF_5G_WCID, FWK_BAND_5G, TEST_MAC, true, 1, false, 1_000);
         let mut act = FwkPsAction::noop(TEST_VPORT);
         ps.on_mcu_ps_sync(TEST_VPORT, false, true, 100_000, 100_000, &sta, &mut act);
         assert_eq!(act.reason_code, FWK_REASON_GRACE_ARMED);
-        let pace_act = drive_op(&mut ps, 101_000, &sta, &clean_hw_snap(0, 0));
+        let pace_act = drive_op(&mut ps, 105_000, &sta, &clean_hw_snap(0, 0));
         assert_eq!(pace_act.op, FwkPsOp::SetTcfPace);
         assert_eq!(pace_act.tcf_fill, 8);
         assert_eq!(pace_act.tcf_cap, 4096);
@@ -749,48 +765,53 @@ mod proof_tests {
             leg_r16_drops
         );
 
-        // GREEN (OEM default): r16 records telemetry ONLY and NEVER arms PS_HOLD or 1-frame TIM probe.
+        // GREEN (Opt-out diagnostic): with FWK_CFG_R16_PS_HOLD explicitly cleared, r16
+        // records telemetry ONLY and NEVER arms PS_HOLD or 1-frame TIM probe.
         {
-            let mut oem = PsEngineState::new_const(FwkConfig::default_ferro());
+            let mut no_r16_cfg = FwkConfig::default_ferro();
+            no_r16_cfg.flags &= !(FWK_CFG_R16_PS_HOLD | FWK_CFG_MLO_PS_BYPASS);
+            let mut oem = PsEngineState::new_const(no_r16_cfg);
             oem.bind_peer(TEST_VPORT, DEF_5G_WCID, FWK_BAND_5G, TEST_MAC, true, 1, false, 1_000);
             oem.on_mcu_ps_sync(TEST_VPORT, false, true, 100_000, 100_000, &sta, &mut act);
             oem.on_mcu_ps_sync(TEST_VPORT, true, true, 100_000, 100_000, &sta, &mut act);
-            let s = drive_op(&mut oem, 101_000, &sta, &clean_hw_snap(0, 0));
+            let s = drive_op(&mut oem, 105_000, &sta, &clean_hw_snap(0, 0));
             assert_eq!(s.op, FwkPsOp::SetIdmFence);
-            oem.on_r16_loss(TEST_VPORT, 102_000, 4, 8, 12, &mut act);
+            oem.on_r16_loss(TEST_VPORT, 106_000, 4, 8, 12, &mut act);
             assert_eq!(act.action_flags, 0);
             assert!(!oem.peer(TEST_VPORT).unwrap().ps_hold_active);
             assert_eq!(oem.peer(TEST_VPORT).unwrap().r16_loss_events, 12);
-            assert_eq!(oem.peer(TEST_VPORT).unwrap().tx_inflight_limit, FWK_PS_TX_LIMIT);
+            assert_eq!(oem.peer(TEST_VPORT).unwrap().tx_inflight_limit, 2);
         }
 
         // GREEN (Opt-in diagnostic A/B): when FWK_CFG_MLO_TCF_DOZE | FWK_CFG_R16_PS_HOLD
         // are opted in, normal r16==0 sleep still avoids TIM starvation while reactive r16
         // uses 1-frame TIM probe along the 40ms -> 80ms -> 160ms adaptive ladder.
         let mut opt_cfg = FwkConfig::default_ferro();
-        opt_cfg.flags |= FWK_CFG_MLO_TCF_DOZE | FWK_CFG_R16_PS_HOLD;
+        opt_cfg.flags = (opt_cfg.flags & !FWK_CFG_MLO_PS_BYPASS)
+            | FWK_CFG_MLO_TCF_DOZE
+            | FWK_CFG_R16_PS_HOLD;
         let mut ferro = PsEngineState::new_const(opt_cfg);
         ferro.bind_peer(TEST_VPORT, DEF_5G_WCID, FWK_BAND_5G, TEST_MAC, true, 1, false, 1_000);
 
         // Test 1: Normal r16==0 dual-sleep MUST NOT arm PS_HOLD (keeps Beacon TIM alive!).
         ferro.on_mcu_ps_sync(TEST_VPORT, false, true, 100_000, 100_000, &sta, &mut act);
         ferro.on_mcu_ps_sync(TEST_VPORT, true, true, 100_000, 100_000, &sta, &mut act);
-        let sleep_act = drive_op(&mut ferro, 101_000, &sta, &clean_hw_snap(0, 0));
+        let sleep_act = drive_op(&mut ferro, 105_000, &sta, &clean_hw_snap(0, 0));
         assert_eq!(sleep_act.op, FwkPsOp::SetTcfPace);
         assert!(
             !ferro.peer(TEST_VPORT).unwrap().ps_hold_active && !sleep_act.has_flag(FWK_ACT_ARM_PS_HOLD),
             "GREEN: normal r16==0 sleep must NOT arm PS_HOLD (no TIM starvation)"
         );
         assert_eq!(ferro.peer(TEST_VPORT).unwrap().ps_hold_arm_count, 0);
-        assert_eq!(ferro.peer(TEST_VPORT).unwrap().tx_inflight_limit, 8);
+        assert_eq!(ferro.peer(TEST_VPORT).unwrap().tx_inflight_limit, 2);
 
         // Test 2: Real hw_free-only r16 burst immediately arms reactive 40ms PS_HOLD!
-        ferro.on_r16_loss(TEST_VPORT, 102_000, 4, 0, 4, &mut act);
+        ferro.on_r16_loss(TEST_VPORT, 106_000, 4, 0, 4, &mut act);
         assert!(
             ferro.peer(TEST_VPORT).unwrap().ps_hold_active,
             "GREEN: Ferro arms PS_HOLD reactively on hw_free r16 burst"
         );
-        assert_eq!(ferro.peer(TEST_VPORT).unwrap().ps_hold_until_us, 102_000 + 40_000);
+        assert_eq!(ferro.peer(TEST_VPORT).unwrap().ps_hold_until_us, 106_000 + 40_000);
 
         // Test 3: Simulate deep sleep across adaptive 40ms -> 80ms -> 160ms ladder.
         // At each timeout, Ferro sends at most 1 TIM probe frame (tx_inflight_limit == 1)
@@ -798,7 +819,7 @@ mod proof_tests {
         // immediately re-arms PS_HOLD at the next backoff tier!
         let mut observed_durations = [0u64; 3];
         let mut ferro_r16_drops: u32 = 4; // initial burst
-        let mut ft = 102_000u64;
+        let mut ft = 106_000u64;
         for step in 0..3 {
             let until = ferro.peer(TEST_VPORT).unwrap().ps_hold_until_us;
             observed_durations[step] = until - ft;

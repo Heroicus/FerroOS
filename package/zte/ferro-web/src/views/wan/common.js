@@ -76,8 +76,8 @@ export function resolveRouteTab(ctx, validTabs, fallback) {
 
 export const mkHead = (title, badge, right) => h(
   'div',
-  { class: 'spread', style: { width: '100%' } },
-  badge ? h('div', { class: 'row', style: { gap: '8px' } }, h('h3', null, title), badge) : h('h3', null, title),
+  { class: 'spread w-full' },
+  badge ? h('div', { class: 'row' }, h('h3', null, title), badge) : h('h3', null, title),
   right || null
 );
 
@@ -133,7 +133,7 @@ export function renderErrorBox(title, err, onRetry = null) {
   const msg = String(err?.message || err || '请求失败');
   if (typeof onRetry !== 'function') return renderAlert('danger', title, msg);
   return h('div', { class: 'alert alert-danger' },
-    h('div', { class: 'spread', style: { gap: '10px' } },
+    h('div', { class: 'spread' },
       h('div', null, h('strong', { class: 'alert-title' }, title), h('div', { class: 'alert-body' }, msg)),
       renderButton('重试', 'btn-sm btn-danger', onRetry)));
 }
@@ -167,8 +167,6 @@ export const parseList = (v) => (
     : typeof v === 'string' ? v.split(/[\s,]+/).map((s) => s.trim()).filter(Boolean) : []
 );
 
-export const fmtList = (v) => (Array.isArray(v) ? parseList(v).join(', ') : String(v || '').trim());
-
 export const inRange = (v, lo, hi) => v !== '' && v != null && Number.isInteger(Number(v)) && Number(v) >= lo && Number(v) <= hi;
 
 export function fmtIpv4(ip, mask) {
@@ -193,16 +191,30 @@ export function isDialWanLine(item) {
 }
 
 const DIAL_ERR = {
+  AUTH_TOPEER_FAILED: '宽带账号密码认证失败',
+  AUTH_PEER_FAILED: '对端接入鉴权失败',
+  AUTH_FAILED: '宽带账号或密码错误',
+  PEER_NO_RESPONSE: '运营商宽带服务器无响应',
   PEER_NOT_RESPONDING: '运营商宽带服务器无响应',
   LOST_CARRIER: '物理链路中断',
+  NO_CARRIER: '物理链路中断',
+  LINK_DOWN: '物理网口未连接',
   DEVICE_CLAIM_FAILED: '物理口被其他接口占用',
   NOT_FOUND: '接口尚未注册',
-  AUTH_FAILED: '宽带账号或密码错误',
+  INTERFACE_NOT_FOUND: '接口尚未注册',
   USER_REQUEST: '链路已手动断开',
   NO_DEVICE: '底层物理口未就绪',
   CONNECT_FAILED: '拨号建链失败',
+  NEGOTIATION_FAILED: '拨号协议协商失败',
   PEER_DEAD: '保活超时断线',
   TIMEOUT: '拨号协商超时',
+  SESSION_TIMEOUT: '拨号会话超时断开',
+  PADO_TIMEOUT: '宽带接入服务器发现超时',
+  PADT_RECEIVED: '收到运营商断开指令',
+  DISCONNECTED: '宽带连接已断开',
+  ADMIN_DOWN: '接口已被停用',
+  CONFLICTING_OPTIONS: '接口配置项冲突',
+  INVALID_PARAMETERS: '拨号参数配置无效',
   PROTOCOL_NOT_SUPPORTED: '未启用该拨号协议',
 };
 
@@ -210,11 +222,15 @@ export function parseErrors(raw) {
   const out = [];
   for (const item of Array.isArray(raw) ? raw : [raw]) {
     if (!item) continue;
-    const code = String(typeof item === 'string' ? item : item?.code || item?.error || item?.message || '').trim();
+    const isObj = typeof item === 'object';
+    const code = String(isObj ? (item.code || item.error || item.message || '') : item).trim();
     if (!code) continue;
-    const label = Object.hasOwn(DIAL_ERR, code) ? DIAL_ERR[code] : (item.message || code);
-    const detail = item.subsystem ? `${code} [${item.subsystem}]` : code;
-    out.push({ code, text: label === code ? detail : `${label} (${detail})`, label });
+    const normCode = code.toUpperCase();
+    const mapped = Object.hasOwn(DIAL_ERR, normCode) ? DIAL_ERR[normCode] : '';
+    const fallbackMsg = isObj ? String(item.label || item.message || '').trim() : '';
+    const label = mapped || (fallbackMsg && fallbackMsg !== code ? fallbackMsg : code);
+    const detail = isObj && item.subsystem ? `${code} [${item.subsystem}]` : code;
+    out.push({ code, text: label === code ? detail : `${label} (${detail})`, label, detail });
   }
   return out;
 }
@@ -226,7 +242,7 @@ export function openConfirmModal(ctx, { title, summary, detail = '', body = null
     if (onConfirm) await onConfirm();
   });
   const content = body
-    ? h('div', { class: 'stack', style: { gap: '12px' } }, renderAlert(danger ? 'danger' : 'warn', summary, detail), body)
+    ? h('div', { class: 'stack' }, renderAlert(danger ? 'danger' : 'warn', summary, detail), body)
     : renderAlert(danger ? 'danger' : 'warn', summary, detail);
   ctx.store.openModal(
     title,
@@ -297,10 +313,10 @@ export function openDialLogModal(ctx, ifaceName = '') {
     finally { loading = false; draw(); }
   }
 
-  const root = h('div', { class: 'stack', style: { gap: '12px' } },
-    h('div', { class: 'spread', style: { gap: '8px' } },
+  const root = h('div', { class: 'stack' },
+    h('div', { class: 'spread' },
       h('div', { class: 'subtabs' }, allB, errB),
-      h('div', { class: 'row', style: { gap: '6px' } }, badge, renderButton('复制', 'btn-sm', () => copyText(ctx, filtered().join('\n'), '日志已复制')))),
+      h('div', { class: 'row row-sm' }, badge, renderButton('复制', 'btn-sm', () => copyText(ctx, filtered().join('\n'), '日志已复制')))),
     search, host);
 
   ctx.store.openDrawer(clean ? `拨号日志 · ${clean.toUpperCase()}` : '宽带拨号日志', root, { subtitle: '宽带连接事件记录（已脱敏）', wide: true });

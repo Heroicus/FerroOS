@@ -4,6 +4,7 @@
 import {
   h, clearEl, renderAlert as alrt, renderBadge as bdg, renderDataTable as tbl,
 } from '../../lib/ui-kit.js';
+import { hasFttr as capHasFttr } from '../../lib/caps.js';
 import { FTTR_LASER_API } from './shared/laser-state.js';
 import { MAC_RE, macOf, nMac } from './shared/device-identity.js';
 import { assertWirelessOk } from './shared/receipts.js';
@@ -178,14 +179,17 @@ export function addNodeDlg(ctx, {
   ro = false,
   reload = null,
 } = {}) {
+  const fttrCap = capHasFttr(ctx?.board?.capabilities || ctx?.store?.getState?.()?.overview?.capabilities || {});
+  const allowFttr = fttrCap && Boolean(hasFttr);
   let mode = item ? 'adopt' : initialMode === 'adopt' ? 'adopt' : 'pair';
   let pairGuide = 'wired';
   const bodySlot = cls('stack');
   const footSlot = h('div', { class: 'row', style: { gap: '8px', flexWrap: 'wrap' } });
   const feedbackBox = cls('stack');
 
+  const protoOpts = [['owrt_ubus', 'OpenWrt 兼容协议'], ...PROTOS.filter(([v]) => v !== 'owrt_ubus' && (fttrCap || v !== 'zte_oem'))];
   const hostIn = inp({ class: 'input mono', placeholder: '192.168.10.2', value: item?.ip || '' });
-  const pSel = sel([['owrt_ubus', 'OpenWrt 兼容协议'], ...PROTOS.filter(([v]) => v !== 'owrt_ubus')], item?.proto_id || item?.protocol || 'owrt_ubus');
+  const pSel = sel(protoOpts, item?.proto_id || item?.protocol || 'owrt_ubus');
   const macIn = inp({ class: 'input mono', placeholder: '可选 AL MAC (xx:xx:xx:xx:xx:xx)', value: MAC_RE.test(macOf(item)) ? macOf(item) : '' });
   const roomIn = inp({ placeholder: '如 客厅 / 主卧（可选）', maxlength: 64, value: item?.room || '' });
   const portIn = inp({ class: 'input mono', type: 'number', min: 1, max: 65535, value: '80' });
@@ -199,7 +203,7 @@ export function addNodeDlg(ctx, {
     onClick: () => { if (mode !== id) { mode = id; paint(); } },
   }, h('strong', { class: 'sub-head' }, title), h('span', { class: 'hint' }, sub));
 
-  const choicePair = mkChoice('pair', '自动配对 / 发现扫描', '开启 120 秒发现窗或重扫 FTTR 光口，自动纳管新节点');
+  const choicePair = mkChoice('pair', '自动配对 / 发现扫描', allowFttr ? '开启 120 秒发现窗或重扫 FTTR 光口，自动纳管新节点' : '开启 120 秒发现窗，自动发现并同步周边新节点');
   const choiceAdopt = mkChoice('adopt', '手动纳管节点', '按 IP / MAC 纳管异品牌或兼容协议子路由');
 
   const paint = () => {
@@ -215,11 +219,15 @@ export function addNodeDlg(ctx, {
       const paintSteps = () => {
         clearEl(steps);
         for (const [n, t, d] of pairGuide === 'wired'
-          ? [['1', '网线或光纤直连', '子节点直连主路由 LAN 口或接入室内分光器。'], ['2', '开启 120s 发现窗', '按需启动组网服务并扫描周边子节点。'], ['3', '自动上拓扑同步', '发现后自动同步主路由 Wi-Fi 名称与密码。']]
+          ? [[
+              '1',
+              allowFttr ? '网线或光纤直连' : '网线直连回程',
+              allowFttr ? '子节点直连主路由 LAN 口或接入室内分光器。' : '子节点 WAN/上联口通过网线直连主路由局域网口。',
+            ], ['2', '开启 120s 发现窗', '按需启动组网服务并扫描周边子节点。'], ['3', '自动上拓扑同步', '发现后自动同步主路由 Wi-Fi 名称与密码。']]
           : [['1', '近距通电', '子节点置于主路由 2 米内通电启动。'], ['2', '开启配对窗口', '开放 120s 配对窗并按下子节点配对键。'], ['3', '移位回连', '同步无线凭据后移至目标房间回连。']]
         ) steps.appendChild(cls('switch-row', cls('row', bdg('info', n), h('div', null, h('strong', null, t), cls('hint', d)))));
       };
-      const wB = btn('有线 / 光纤连接', `scenario-pill${pairGuide === 'wired' ? ' active' : ''}`, false, () => { pairGuide = 'wired'; wB.className = 'scenario-pill active'; aB.className = 'scenario-pill'; paintSteps(); });
+      const wB = btn(allowFttr ? '有线 / 光纤连接' : '有线直连', `scenario-pill${pairGuide === 'wired' ? ' active' : ''}`, false, () => { pairGuide = 'wired'; wB.className = 'scenario-pill active'; aB.className = 'scenario-pill'; paintSteps(); });
       const aB = btn('无线配网', `scenario-pill${pairGuide === 'wireless' ? ' active' : ''}`, false, () => { pairGuide = 'wireless'; aB.className = 'scenario-pill active'; wB.className = 'scenario-pill'; paintSteps(); });
       paintSteps();
       if (!running && !feedbackBox.childElementCount) {
@@ -245,7 +253,7 @@ export function addNodeDlg(ctx, {
       const pairB = btn('开启 120s 配对窗', 'btn-primary', ro, () => goPair('open_pair_window', pairB, '开启中…'));
       const stopB = btn('关闭窗口', 'btn-danger', ro, () => goPair('stop_pair', stopB, '关闭中…'));
       stopB.style.display = arch !== 'prplmesh' && pairRem > 0 ? '' : 'none';
-      const fttrScanB = hasFttr && fttrLaserOn ? btn('FTTR 光口重扫', '', ro, async () => {
+      const fttrScanB = allowFttr && fttrLaserOn ? btn('FTTR 光口重扫', '', ro, async () => {
         fttrScanB.disabled = true;
         fttrScanB.textContent = '扫描中…';
         try {
@@ -291,10 +299,7 @@ export function addNodeDlg(ctx, {
   );
 }
 
-export const pairDlg = (ctx, st, ro, reload) =>
-  addNodeDlg(ctx, { initialMode: 'pair', running: st?.running, pairRem: st?.pairRem || 0, arch: st?.arch || 'zmesh_hybrid', hasFttr: st?.hasFttr, fttrLaserOn: st?.fttrLaserOn, ro, reload });
-
-export const adoptDlg = (ctx, item, cfg, ro, reload) =>
+const adoptDlg = (ctx, item, cfg, ro, reload) =>
   addNodeDlg(ctx, { initialMode: 'adopt', item, cfg, ro, reload });
 
 export function nodeDrw(ctx, node, disc, clis, arch, aCfg, ro, reload, isRoot = false, localIsAgent = false, ctrlIp = '', meshData = null, allNodes = null) {

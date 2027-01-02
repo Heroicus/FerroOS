@@ -14,13 +14,30 @@ use ferro_common::json::JsonValue;
 use ferro_common::uci::UciPackage;
 
 use crate::config::{parse_cidr_v4, parse_cidr_v6, IpsecGwConfig};
+use crate::dataplane::check_npu_proxy_conflict;
+use crate::lock::acquire_dns_owner_lock;
 use crate::sys::{resolve_root, CmdRunner};
 
 pub const DNS_PRE_JSON: &str = "/etc/ipsec-gw/dns.pre.json";
 pub const DNS_PRE_LEGACY: &str = "/etc/ipsec-gw/dns.pre.state";
 pub const DHCP_PRE_BAK: &str = "/etc/ipsec-gw/dhcp.pre.bak";
+pub const DNS_PENDING_RESTART_FLAG: &str = "/etc/ipsec-gw/dns.restart_pending";
 pub const DNSMASQ_CONFDIR: &str = "/etc/ipsec-gw/dnsmasq.d";
+pub const GOOGLE_PLAY_OVERSEAS_CONF: &str = "/etc/ipsec-gw/dnsmasq.d/05-google-play-overseas.conf";
 pub const CN_DOMAINS_CONF: &str = "/etc/ipsec-gw/dnsmasq.d/10-cn-domains.conf";
+
+const GOOGLE_PLAY_OVERSEAS_DOMAINS: &[&str] = &[
+    "googleapis.cn",
+    "google.cn",
+    "gstatic.cn",
+    "gvt1.com",
+    "gvt2.com",
+    "gvt3.com",
+    "xn--ngstr-lra8j.com",
+    "googleusercontent.com",
+    "ggpht.com",
+    "android.com",
+];
 
 const DNSMASQ_RESTART_TIMEOUT_MS: u64 = 10_000;
 
@@ -290,15 +307,88 @@ fn snapshot_current_dnsmasq(pkg: &UciPackage, spec: &str) -> DnsPreState {
     }
 }
 
-/// Remove managed `10-cn-domains.conf` in `global` mode so domestic CN DNS never loops into `xfrm0`.
-/// Returns `true` if the file existed and was removed.
+/// Remove managed `10-cn-domains.conf` and `05-google-play-overseas.conf` in `global` mode
+/// so domestic CN DNS never loops into `xfrm0`. Returns `true` if either file existed and was removed.
 pub fn remove_cn_domains_for_global_mode(root: &Path) -> bool {
+    let gp = resolve_root(root, GOOGLE_PLAY_OVERSEAS_CONF);
+    let gp_removed = gp.exists() && fs::remove_file(&gp).is_ok();
     let path = resolve_root(root, CN_DOMAINS_CONF);
-    if path.exists() {
-        fs::remove_file(&path).is_ok()
-    } else {
-        false
+    let cn_removed = path.exists() && fs::remove_file(&path).is_ok();
+    gp_removed || cn_removed
+}
+
+pub(crate) fn is_dns_restart_pending(root: &Path) -> bool {
+    resolve_root(root, DNS_PENDING_RESTART_FLAG).exists()
+}
+
+pub(crate) fn mark_dns_restart_pending(root: &Path) {
+    let _ = atomic_io::write_atomic_str(&resolve_root(root, DNS_PENDING_RESTART_FLAG), "1\n", 0o600);
+}
+
+pub(crate) fn clear_dns_restart_pending(root: &Path) {
+    let _ = fs::remove_file(resolve_root(root, DNS_PENDING_RESTART_FLAG));
+}
+
+pub(crate) fn restart_dnsmasq_checked(root: &Path, runner: &dyn CmdRunner) -> Result<(), String> {
+    mark_dns_restart_pending(root);
+    let out = runner.run(
+        "/etc/init.d/dnsmasq",
+        &["restart"],
+        DNSMASQ_RESTART_TIMEOUT_MS,
+    )?;
+    if out.code != 0 {
+        return Err(format!(
+            "dnsmasq restart failed (code {}): {}",
+            out.code,
+            out.stderr.trim()
+        ));
     }
+    clear_dns_restart_pending(root);
+    Ok(())
+}
+
+pub(crate) fn is_ipsec_dns_currently_applied(root: &Path) -> bool {
+    let dhcp_path = resolve_root(root, "/etc/config/dhcp");
+    if !dhcp_path.exists() {
+        return false;
+    }
+    let Ok(pkg) = UciPackage::load(root, "dhcp") else {
+        return false;
+    };
+    let spec = "@dnsmasq[0]";
+    pkg.get(spec, "confdir") == Some(DNSMASQ_CONFDIR)
+        || pkg.get_list(spec, "confdir").contains(&DNSMASQ_CONFDIR)
+}
+
+/// Idempotently write `05-google-play-overseas.conf` in split mode so `.cn` Google/Play
+/// endpoints (`services.googleapis.cn` etc.) override `server=/cn/<cn_dns>` and never
+/// resolve to China-only GGC nodes that blackhole APK downloads.
+pub fn sync_google_play_overseas_dropin(
+    root: &Path,
+    upstreams: &[String],
+) -> Result<bool, String> {
+    let path = resolve_root(root, GOOGLE_PLAY_OVERSEAS_CONF);
+    if upstreams.is_empty() {
+        return Ok(false);
+    }
+    let mut out = String::with_capacity(1024);
+    out.push_str("# Managed by FerroOS ferro-ipsec: prevent .cn DNS split from hijacking Google Play downloads\n");
+    for dom in GOOGLE_PLAY_OVERSEAS_DOMAINS {
+        for ns in upstreams {
+            out.push_str(&format!("server=/{dom}/{ns}\n"));
+        }
+    }
+    if let Ok(existing) = fs::read_to_string(&path) {
+        if existing == out {
+            return Ok(false);
+        }
+    }
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    atomic_io::write_atomic(&path, out.as_bytes(), 0o644)
+        .map_err(|e| format!("failed writing {GOOGLE_PLAY_OVERSEAS_CONF}: {e}"))?;
+    Ok(true)
 }
 
 /// Compute the effective dnsmasq upstream `server` list for `cfg`
@@ -437,17 +527,23 @@ pub fn repair_single_upstream_dropins(
     Ok(any_changed)
 }
 
-/// Idempotently verify `/etc/config/dhcp` and legacy `00-*.conf` drop-ins match `cfg` on
+/// Idempotently verify `/etc/config/dhcp`, split/global DNS drop-ins (`10-cn-domains.conf` +
+/// `05-google-play-overseas.conf`), and legacy `00-*.conf` drop-ins match `cfg` on
 /// `ferro-ipsec` boot/watch startup:
 /// - Cleans stale IPv6 upstreams (e.g. `2606:4700:4700::1111`) left by pre-v6.0.2 configs.
 /// - Ensures `nonegcache='0'`, `allservers='1'` (when >=2 effective upstreams), and multi-upstream
 ///   `00-*.conf` drop-ins so negative replies cache locally and DNS races concurrently.
+/// - Reconciles both `10-cn-domains.conf` and `05-google-play-overseas.conf` by `route_mode`.
+/// - Retries `dnsmasq` restart if a previous restart failed (`dns.restart_pending`).
 /// - Performs **zero disk writes and zero `dnsmasq` restarts** when already converged!
 pub fn ensure_dhcp_dns_converged(
     root: &Path,
     cfg: &IpsecGwConfig,
     runner: &dyn CmdRunner,
 ) -> Result<bool, String> {
+    let _dns_lock = acquire_dns_owner_lock(root)?;
+    check_npu_proxy_conflict(root)?;
+
     let dhcp_path = resolve_root(root, "/etc/config/dhcp");
     if !dhcp_path.exists() {
         return Ok(false);
@@ -456,38 +552,52 @@ pub fn ensure_dhcp_dns_converged(
         .map_err(|e| format!("failed loading /etc/config/dhcp: {e}"))?;
     let spec = "@dnsmasq[0]";
     let desired = effective_overseas_dns_servers(cfg);
-    let global_cn_clean =
-        cfg.route_mode != "global" || !resolve_root(root, CN_DOMAINS_CONF).exists();
     let nonegcache_ok = pkg.get(spec, "nonegcache") == Some("0");
     let allservers_ok = desired.len() < 2 || pkg.get(spec, "allservers") == Some("1");
+    let restart_pending = is_dns_restart_pending(root);
 
+    let mode_dropins_changed = if cfg.route_mode == "global" {
+        remove_cn_domains_for_global_mode(root)
+    } else {
+        let cn_changed =
+            crate::lists::ensure_cn_domains_up_to_date_locked(root, cfg, runner).unwrap_or(false);
+        let gp_changed = sync_google_play_overseas_dropin(root, &desired)?;
+        cn_changed || gp_changed
+    };
     let dropins_repaired = repair_single_upstream_dropins(root, &desired)?;
 
-    if !dropins_repaired
-        && pkg.resolve_section(spec).is_some()
+    let dhcp_converged = pkg.resolve_section(spec).is_some()
         && pkg.get(spec, "noresolv") == Some("1")
         && pkg.get(spec, "confdir") == Some(DNSMASQ_CONFDIR)
         && pkg.get(spec, "dns_redirect") == Some("1")
         && nonegcache_ok
         && allservers_ok
-        && read_dnsmasq_servers(&pkg, spec) == desired
-        && global_cn_clean
-    {
-        return Ok(false);
+        && read_dnsmasq_servers(&pkg, spec) == desired;
+
+    if !dhcp_converged {
+        apply_dhcp_dns_state(root, cfg, runner)?;
+        return Ok(true);
     }
 
-    apply_dhcp_dns_state(root, cfg, runner)?;
-    Ok(true)
+    if mode_dropins_changed || dropins_repaired || restart_pending {
+        restart_dnsmasq_checked(root, runner)?;
+        return Ok(true);
+    }
+
+    Ok(false)
 }
 
 /// Commit-last DNS mutation: snapshots all 9 keys + `applied_overseas_dns` into `0600` `dns.pre.json`,
 /// updates `<root>/etc/config/dhcp` atomically via `UciPackage`, repairs single-upstream `00-*.conf`
-/// drop-ins, and restarts `dnsmasq`.
+/// drop-ins, and restarts `dnsmasq` (checking exit status).
 pub fn apply_dhcp_dns_state(
     root: &Path,
     cfg: &IpsecGwConfig,
     runner: &dyn CmdRunner,
 ) -> Result<(), String> {
+    let _dns_lock = acquire_dns_owner_lock(root)?;
+    check_npu_proxy_conflict(root)?;
+
     let mut pkg = UciPackage::load_or_empty(root, "dhcp")
         .map_err(|e| format!("failed loading /etc/config/dhcp: {e}"))?;
     if pkg.resolve_section("@dnsmasq[0]").is_none() {
@@ -512,14 +622,16 @@ pub fn apply_dhcp_dns_state(
     let ns_refs: Vec<&str> = effective_overseas_dns.iter().map(|s| s.as_str()).collect();
     pkg.set_list(spec, "server", &ns_refs);
 
+    let mut dropins_changed = false;
     if cfg.route_mode == "global" {
-        remove_cn_domains_for_global_mode(root);
+        dropins_changed |= remove_cn_domains_for_global_mode(root);
         // Keep confdir pointed to dnsmasq.d for user drop-ins (e.g. 00-*.conf),
         // without 10-cn-domains.conf so CN DNS is never sent into xfrm0.
         let _ = fs::create_dir_all(resolve_root(root, DNSMASQ_CONFDIR));
         pkg.set(spec, "confdir", DNSMASQ_CONFDIR);
     } else {
         let _ = fs::create_dir_all(resolve_root(root, DNSMASQ_CONFDIR));
+        dropins_changed |= sync_google_play_overseas_dropin(root, &effective_overseas_dns)?;
         pkg.set(spec, "confdir", DNSMASQ_CONFDIR);
     }
 
@@ -534,16 +646,14 @@ pub fn apply_dhcp_dns_state(
         restore_opt(&mut pkg, spec, "allservers", pre.allservers.as_deref());
     }
 
-    let _ = repair_single_upstream_dropins(root, &effective_overseas_dns)?;
+    dropins_changed |= repair_single_upstream_dropins(root, &effective_overseas_dns)?;
 
+    mark_dns_restart_pending(root);
     pkg.save_if_dirty()
         .map_err(|e| format!("failed saving /etc/config/dhcp: {e}"))?;
 
-    let _ = runner.run(
-        "/etc/init.d/dnsmasq",
-        &["restart"],
-        DNSMASQ_RESTART_TIMEOUT_MS,
-    );
+    let _ = dropins_changed;
+    restart_dnsmasq_checked(root, runner)?;
     Ok(())
 }
 
@@ -574,6 +684,9 @@ pub fn apply_failopen_dns_state(
     cfg: &IpsecGwConfig,
     runner: &dyn CmdRunner,
 ) -> Result<bool, String> {
+    let _dns_lock = acquire_dns_owner_lock(root)?;
+    check_npu_proxy_conflict(root)?;
+
     let dhcp_path = resolve_root(root, "/etc/config/dhcp");
     if !dhcp_path.exists() {
         return Ok(false);
@@ -634,12 +747,8 @@ pub fn apply_failopen_dns_state(
     let dirty = pkg
         .save_if_dirty()
         .map_err(|e| format!("failed saving /etc/config/dhcp for fail-open: {e}"))?;
-    if dirty {
-        let _ = runner.run(
-            "/etc/init.d/dnsmasq",
-            &["restart"],
-            DNSMASQ_RESTART_TIMEOUT_MS,
-        );
+    if dirty || is_dns_restart_pending(root) {
+        restart_dnsmasq_checked(root, runner)?;
     }
     Ok(dirty)
 }
@@ -662,6 +771,8 @@ pub fn restore_dhcp_dns_state(
     cfg: &IpsecGwConfig,
     runner: &dyn CmdRunner,
 ) -> Result<(), String> {
+    let _dns_lock = acquire_dns_owner_lock(root)?;
+
     let dhcp_path = resolve_root(root, "/etc/config/dhcp");
     let pre = load_dns_pre_state(root);
 
@@ -767,17 +878,17 @@ pub fn restore_dhcp_dns_state(
         .save_if_dirty()
         .map_err(|e| format!("failed saving /etc/config/dhcp: {e}"))?;
 
+    let need_restart = dirty || is_dns_restart_pending(root);
+    if need_restart {
+        restart_dnsmasq_checked(root, runner)?;
+    }
+
     let _ = fs::remove_file(resolve_root(root, DNS_PRE_JSON));
     let _ = fs::remove_file(resolve_root(root, DNS_PRE_LEGACY));
     let _ = fs::remove_file(resolve_root(root, DHCP_PRE_BAK));
+    let _ = fs::remove_file(resolve_root(root, crate::lists::DNS_APPLIED_JSON));
+    clear_dns_restart_pending(root);
 
-    if dirty {
-        let _ = runner.run(
-            "/etc/init.d/dnsmasq",
-            &["restart"],
-            DNSMASQ_RESTART_TIMEOUT_MS,
-        );
-    }
     Ok(())
 }
 

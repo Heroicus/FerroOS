@@ -261,19 +261,23 @@ export function renderPonAuthForm(ctx, authHost, pon, { dis, getCurEnabled, onSa
       renderButton('补全出厂标识', 'btn-sm', fillFactory, { disabled: dis })),
     h('div', { class: 'stack' },
       errHost,
+      renderAlert('info', '运营商认证快速填表引导', '电信 / 联通宽带通常仅需填写 LOID 标识；移动宽带通常仅需填写 Password / Registration ID。换猫免解绑时再按需调整下方设备克隆标识。'),
       h('div', { class: 'grid-2' },
         renderField('光口工作制式', modeSel),
         renderField('运营商区域规范', opIdSel),
         renderField('宽带逻辑标识 (LOID)', loidIn),
-        renderField('光猫序列号 (SN)', snIn),
         renderField('LOID 认证密码', loidPass.node),
         renderField('移动 Password / Registration ID', regId.node)),
-      renderField('光口克隆 MAC 地址', h('div', { class: 'input-action-row' }, macIn,
-        renderButton('恢复出厂值', 'btn-sm', () => {
-          macIn.value = '';
-          markDirty();
-          ctx.store.toast('已清空克隆草稿，点击保存即可恢复出厂 MAC', 'info');
-        }, { disabled: dis })), facMac ? `出厂物理 MAC：${facMac}` : '留空默认使用出厂物理 MAC'),
+      h('details', { class: 'adv-disclosure' },
+        h('summary', null, '设备克隆标识 (SN / 克隆 MAC · 换猫免改局端时使用)'),
+        h('div', { class: 'stack', style: { marginTop: '10px' } },
+          renderField('光猫序列号 (SN)', snIn),
+          renderField('光口克隆 MAC 地址', h('div', { class: 'input-action-row' }, macIn,
+            renderButton('恢复出厂值', 'btn-sm', () => {
+              macIn.value = '';
+              markDirty();
+              ctx.store.toast('已清空克隆草稿，点击保存即可恢复出厂 MAC', 'info');
+            }, { disabled: dis })), facMac ? `出厂物理 MAC：${facMac}` : '留空默认使用出厂物理 MAC'))),
       eponBox,
       advCompatDetails),
     h('div', { class: 'spread', style: { gap: '10px', flexWrap: 'wrap' } },

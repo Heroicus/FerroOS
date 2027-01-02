@@ -84,10 +84,10 @@ pub enum FnkLeafPlcrKind {
 pub struct FnkOffloadBindInput {
     /// Hardware egress queue (`0..=7`).
     pub egress_queue: u8,
-    /// Active downlink shaping mode (`HybridEcn`, `EgressTm`, `PlcrOnly`).
-    pub dl_shaper_mode: FnkDlShaperMode,
-    /// Configured `ds_bt_mode`.
-    pub ds_bt_mode: FnkDsBtMode,
+    /// Active downlink shaping mode (`0 = HybridEcn`, `1 = EgressTm`, `2 = PlcrOnly`).
+    pub dl_shaper_mode: u8,
+    /// Configured `ds_bt_mode` (`0 = Off`, `1 = Police`, `2 = Software`, `3 = Auto`).
+    pub ds_bt_mode: u8,
     /// Active ping-pong WAN-DL PLCR flow ID (`4095` or `4094`; `0` defaults to `4095`).
     pub active_plcr_id: u16,
     /// Non-zero if flow is WAN ingress -> LAN/Wi-Fi egress.
@@ -168,14 +168,25 @@ pub const fn fnk_sqm_wifi_wmm_map(egress_queue: u8) -> (FnkWifiWmmAc, u8) {
 
 /// Evaluates downlink PLCR 4095 binding, `fast[23]` flags, Wi-Fi WMM mapping,
 /// and cascaded leaf PLCR admission for a hardware-offloaded flow.
-pub const fn fnk_sqm_offload_bind(input: &FnkOffloadBindInput) -> FnkOffloadBindDecision {
+pub const fn fnk_sqm_offload_bind(
+    input: &FnkOffloadBindInput,
+) -> Result<FnkOffloadBindDecision, i32> {
+    let dl_shaper_mode = match FnkDlShaperMode::from_u8(input.dl_shaper_mode) {
+        Some(m) => m,
+        None => return Err(ERR_EINVAL),
+    };
+    let ds_bt_mode = match FnkDsBtMode::from_u8(input.ds_bt_mode) {
+        Some(m) => m,
+        None => return Err(ERR_EINVAL),
+    };
+
     let q = input.egress_queue & 7;
     let (wifi_wmm_ac, wifi_wmm_dscp) = fnk_sqm_wifi_wmm_map(q);
     // Preserve patch 747 explicit-only gate for Wi-Fi WMM DSCP rewrite.
     let wifi_sqm_qos_rewrite = input.is_wifi_egress != 0 && input.prio_explicit != 0;
 
     let plcr4095_mode_active =
-        input.wan_dl_pipe_enabled != 0 && !matches!(input.dl_shaper_mode, FnkDlShaperMode::EgressTm);
+        input.wan_dl_pipe_enabled != 0 && !matches!(dl_shaper_mode, FnkDlShaperMode::EgressTm);
     let is_wan_dl = input.is_wan_dl != 0;
 
     // Hard Q0-Q2 bypass: control/ICMP/DNS/NTP (Q0), gaming/VoIP (Q1), and
@@ -207,7 +218,7 @@ pub const fn fnk_sqm_offload_bind(input: &FnkOffloadBindInput) -> FnkOffloadBind
         && input.is_exempt == 0
         && input.has_per_flow_cap == 0
         && q == 7
-        && matches!(input.ds_bt_mode, FnkDsBtMode::Police);
+        && matches!(ds_bt_mode, FnkDsBtMode::Police);
 
     let leaf_plcr_kind = if input.has_per_flow_cap != 0 {
         FnkLeafPlcrKind::PerFlowCap
@@ -220,7 +231,7 @@ pub const fn fnk_sqm_offload_bind(input: &FnkOffloadBindInput) -> FnkOffloadBind
     let has_leaf = !matches!(leaf_plcr_kind, FnkLeafPlcrKind::None);
     let fast23_cascade_4095 = bind_plcr4095 && has_leaf;
 
-    let ecn_effective = matches!(input.dl_shaper_mode, FnkDlShaperMode::HybridEcn)
+    let ecn_effective = matches!(dl_shaper_mode, FnkDlShaperMode::HybridEcn)
         && input.ecn_ce_mark != 0
         && input.not_decap != 0;
     let fast23_yellow_ecn = bind_plcr4095 && ecn_effective;
@@ -233,7 +244,7 @@ pub const fn fnk_sqm_offload_bind(input: &FnkOffloadBindInput) -> FnkOffloadBind
         fast23_flags |= FNK_FAST23_SQM_YELLOW_ECN;
     }
 
-    FnkOffloadBindDecision {
+    Ok(FnkOffloadBindDecision {
         bind_plcr4095,
         fast23_yellow_ecn,
         fast23_cascade_4095,
@@ -246,7 +257,7 @@ pub const fn fnk_sqm_offload_bind(input: &FnkOffloadBindInput) -> FnkOffloadBind
         _pad: 0,
         plcr_flow_id,
         plcr_bucket,
-    }
+    })
 }
 
 /// Returns `true` if a flowtable `FLOW_ACTION_POLICE` `hw_index` represents a
@@ -307,7 +318,7 @@ pub fn fnk_sqm_leaf_bt_plcr_calc(
         unit_bps,
         ecn_cir_pct: 100,
         prev_cbs: 0,
-        encap,
+        encap: encap as u8,
         ecn_ce_mark: 0,
         _pad: [0; 2],
     };
@@ -324,11 +335,15 @@ pub extern "C" fn ferro_npu_sqm_offload_bind(
         return ERR_EINVAL;
     }
     let inp = unsafe { &*input };
-    let dec = fnk_sqm_offload_bind(inp);
-    unsafe {
-        *out = dec;
+    match fnk_sqm_offload_bind(inp) {
+        Ok(dec) => {
+            unsafe {
+                *out = dec;
+            }
+            ERR_OK
+        }
+        Err(rc) => rc,
     }
-    ERR_OK
 }
 
 /// C-ABI export: map SQM queue `0..=7` to `zfp-wmm` 6-bit DSCP (`Q6 -> 0x00 AC_BE`, ONLY `Q7 -> 0x08 AC_BK`).
@@ -363,8 +378,8 @@ mod tests {
     fn base_dl_input(q: u8) -> FnkOffloadBindInput {
         FnkOffloadBindInput {
             egress_queue: q,
-            dl_shaper_mode: FnkDlShaperMode::HybridEcn,
-            ds_bt_mode: FnkDsBtMode::Auto,
+            dl_shaper_mode: FnkDlShaperMode::HybridEcn as u8,
+            ds_bt_mode: FnkDsBtMode::Auto as u8,
             active_plcr_id: FNK_WAN_DL_PLCR_PRIMARY_ID,
             is_wan_dl: 1,
             wan_dl_pipe_enabled: 1,
@@ -380,7 +395,7 @@ mod tests {
     #[test]
     fn q0_q1_q2_always_bypass_plcr4095_and_q3_to_q7_bind_with_yellow_ecn() {
         for q in 0..=2u8 {
-            let dec = fnk_sqm_offload_bind(&base_dl_input(q));
+            let dec = fnk_sqm_offload_bind(&base_dl_input(q)).unwrap();
             assert!(!dec.bind_plcr4095, "Q{q} must ALWAYS bypass PLCR 4095");
             assert_eq!(dec.plcr_flow_id, 0);
             assert_eq!(dec.plcr_bucket, 0);
@@ -391,7 +406,7 @@ mod tests {
         }
 
         for q in 3..=7u8 {
-            let dec = fnk_sqm_offload_bind(&base_dl_input(q));
+            let dec = fnk_sqm_offload_bind(&base_dl_input(q)).unwrap();
             assert!(dec.bind_plcr4095, "Q{q} must bind PLCR 4095");
             assert_eq!(dec.plcr_flow_id, 4095);
             assert_eq!(dec.plcr_bucket, 2091);
@@ -416,8 +431,8 @@ mod tests {
 
         // Explicit Q6 elephant on Wi-Fi stays AC_BE and forbids cascaded leaf PLCR.
         let mut q6 = base_dl_input(6);
-        q6.ds_bt_mode = FnkDsBtMode::Police;
-        let d6 = fnk_sqm_offload_bind(&q6);
+        q6.ds_bt_mode = FnkDsBtMode::Police as u8;
+        let d6 = fnk_sqm_offload_bind(&q6).unwrap();
         assert_eq!(d6.wifi_wmm_ac, FnkWifiWmmAc::AcBe);
         assert_eq!(d6.wifi_wmm_dscp, 0x00);
         assert!(!d6.allow_leaf_ds_plcr);
@@ -442,8 +457,8 @@ mod tests {
 
         // Verify Q7 Police decision sets allow_leaf_ds_plcr + cascade_4095 + AC_BK.
         let mut q7 = base_dl_input(7);
-        q7.ds_bt_mode = FnkDsBtMode::Police;
-        let d7 = fnk_sqm_offload_bind(&q7);
+        q7.ds_bt_mode = FnkDsBtMode::Police as u8;
+        let d7 = fnk_sqm_offload_bind(&q7).unwrap();
         assert!(d7.bind_plcr4095);
         assert!(d7.allow_leaf_ds_plcr);
         assert!(d7.fast23_cascade_4095);
@@ -469,20 +484,35 @@ mod tests {
     #[test]
     fn egress_tm_mode_and_uplink_never_bind_plcr4095() {
         let mut tm = base_dl_input(4);
-        tm.dl_shaper_mode = FnkDlShaperMode::EgressTm;
-        let d_tm = fnk_sqm_offload_bind(&tm);
+        tm.dl_shaper_mode = FnkDlShaperMode::EgressTm as u8;
+        let d_tm = fnk_sqm_offload_bind(&tm).unwrap();
         assert!(!d_tm.bind_plcr4095);
         assert_eq!(d_tm.plcr_flow_id, 0);
 
         let mut ul = base_dl_input(4);
         ul.is_wan_dl = 0;
-        let d_ul = fnk_sqm_offload_bind(&ul);
+        let d_ul = fnk_sqm_offload_bind(&ul).unwrap();
         assert!(!d_ul.bind_plcr4095);
 
         let mut plcr_only = base_dl_input(4);
-        plcr_only.dl_shaper_mode = FnkDlShaperMode::PlcrOnly;
-        let d_po = fnk_sqm_offload_bind(&plcr_only);
+        plcr_only.dl_shaper_mode = FnkDlShaperMode::PlcrOnly as u8;
+        let d_po = fnk_sqm_offload_bind(&plcr_only).unwrap();
         assert!(d_po.bind_plcr4095);
         assert!(!d_po.fast23_yellow_ecn);
+    }
+
+    #[test]
+    fn invalid_enum_discriminants_return_einval() {
+        let mut dec = fnk_sqm_offload_bind(&base_dl_input(4)).unwrap();
+
+        let mut bad_shaper = base_dl_input(4);
+        bad_shaper.dl_shaper_mode = 3;
+        assert_eq!(fnk_sqm_offload_bind(&bad_shaper), Err(ERR_EINVAL));
+        assert_eq!(ferro_npu_sqm_offload_bind(&bad_shaper, &mut dec), ERR_EINVAL);
+
+        let mut bad_bt = base_dl_input(4);
+        bad_bt.ds_bt_mode = 4;
+        assert_eq!(fnk_sqm_offload_bind(&bad_bt), Err(ERR_EINVAL));
+        assert_eq!(ferro_npu_sqm_offload_bind(&bad_bt, &mut dec), ERR_EINVAL);
     }
 }

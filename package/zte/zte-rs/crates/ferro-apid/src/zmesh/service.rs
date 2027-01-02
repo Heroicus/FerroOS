@@ -889,15 +889,20 @@ fn sync_zmesh_services_live_checked(
             restore_lan_dhcp_after_prpl_agent();
         }
         if Path::new("/etc/init.d/zmeshd").exists() {
-            let _ = crate::live_hw::run_cmd_capture_timeout("/etc/init.d/zmeshd", &["enable"], 5000);
-            // Prefer SIGHUP reload (zmeshd r7 reload_service: regenerates 0600 zmeshd.json + SIGHUP)
-            // when role is unchanged and socket is live so online Mesh nodes stay connected.
-            let subcmd = if !saved.role_changed && Path::new(ZMESH_SOCK_PATH).exists() {
-                "reload"
+            if saved.role == "agent" {
+                let _ = crate::live_hw::run_cmd_capture_timeout("/etc/init.d/zmeshd", &["stop"], 5000);
+                let _ = crate::live_hw::run_cmd_capture_timeout("/etc/init.d/zmeshd", &["disable"], 5000);
             } else {
-                "restart"
-            };
-            spawn_detached("/etc/init.d/zmeshd", &[subcmd]);
+                let _ = crate::live_hw::run_cmd_capture_timeout("/etc/init.d/zmeshd", &["enable"], 5000);
+                // Prefer SIGHUP reload (zmeshd r7 reload_service: regenerates 0600 zmeshd.json + SIGHUP)
+                // when role is unchanged and socket is live so online Mesh nodes stay connected.
+                let subcmd = if !saved.role_changed && Path::new(ZMESH_SOCK_PATH).exists() {
+                    "reload"
+                } else {
+                    "restart"
+                };
+                spawn_detached("/etc/init.d/zmeshd", &[subcmd]);
+            }
         }
         if Path::new("/etc/init.d/zmesh-agent").exists() {
             if saved.role == "agent" {
@@ -955,7 +960,7 @@ pub(super) fn ensure_zmeshd_socket_ready_live(_body: &str) -> Result<(), String>
 /// Always read the main router's CURRENT active Wi-Fi credentials from `/etc/config/wireless`
 /// and commit them atomically to `/etc/config/zmesh` so pure `sync_all` pushes live main-router
 /// Wi-Fi rather than stale `zmesh.global` values or placeholder `ZMesh`/`ZWRT` defaults.
-pub(super) fn sync_from_primary_router_to_zmesh_live() -> Result<PrimaryWifiCreds, String> {
+pub(crate) fn sync_from_primary_router_to_zmesh_live() -> Result<PrimaryWifiCreds, String> {
     let creds = {
         let _wifi_lock = crate::domains_net::try_lock_wifi_write(
             Path::new(crate::domains_net::WIFI7_LOCK_PATH),
@@ -986,7 +991,21 @@ pub(super) fn sync_from_primary_router_to_zmesh_live() -> Result<PrimaryWifiCred
     Ok(creds)
 }
 
-/// Link ZMesh in controller hybrid mode when FTTR is started (`auto_mesh: true`).
+/// Synchronize live primary router Wi-Fi credentials (including MLO `zte_wifi7_mlo`) to
+/// `/etc/config/zmesh` + ensure `zmeshd` socket is ready + reload on live hosts before pushing
+/// `wireless_sync` to a single node or batch FTTR ONUs; on offline sysroots, reads staged wireless UCI.
+pub(crate) fn prepare_creds_for_wireless_sync(
+    sysroot: Option<&Path>,
+    live_host: bool,
+) -> Result<Option<PrimaryWifiCreds>, String> {
+    if live_host {
+        let creds = sync_from_primary_router_to_zmesh_live()?;
+        ensure_zmeshd_socket_ready_live("")?;
+        Ok(Some(creds))
+    } else {
+        Ok(read_primary_wifi_credentials(sysroot))
+    }
+}
 ///
 /// Enforces all ZMesh invariants:
 /// - Never interferes with `arch_mode='prplmesh'` or `role='agent'` (returns `false`).

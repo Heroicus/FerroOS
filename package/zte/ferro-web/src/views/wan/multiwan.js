@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 // FerroOS 6.5.0 Multi-WAN Studio — Unified Collapsible Uplink Command Bar + Full-Width 3-Tab Orchestrator
 
-import { createCircuitPanel } from '../../lib/workbench.js';
 import {
   h,
   createAutoRefresh,
@@ -9,6 +8,7 @@ import {
   preserveUiState,
   renderBadge,
 } from '../../lib/ui-kit.js';
+import { hasPon } from '../../lib/caps.js';
 import {
   WAN_WRITE_TIMEOUT_MS,
   clearEl,
@@ -42,7 +42,6 @@ const MW_TABS = [
 
 export async function renderMultiwanTab(ctx, subRoute = '') {
   const dis = ctx.api.isReplayMode();
-  const circuits = ['multiwan', 'routes', 'balance', 'uplink'].includes(subRoute) ? createCircuitPanel(ctx, 'multiwan') : null;
   const fallbackTab = subRoute === 'routes' ? 'routes' : subRoute === 'balance' ? 'balance' : 'lines';
   let activeTab = resolveRouteTab(ctx, ['lines', 'balance', 'routes'], fallbackTab);
 
@@ -52,6 +51,7 @@ export async function renderMultiwanTab(ctx, subRoute = '') {
   const routes = h('section', { class: 'stack mw-pane mw-routes', 'aria-label': '自定义策略路由' });
 
   const routesCountEl = h('span', { class: 'subtab-badge mono', hidden: true }, '');
+  let lastPolicyAt = 0;
   const tabBtns = MW_TABS.map(([id, label]) => h('button', {
     type: 'button',
     role: 'tab',
@@ -63,6 +63,9 @@ export async function renderMultiwanTab(ctx, subRoute = '') {
       activeTab = id;
       syncWanTabUrl(activeTab, 'wan/multiwan', ctx);
       syncTabs();
+      if (activeTab !== 'lines' && Date.now() - lastPolicyAt >= 15000 && !policyDirty && !saving) {
+        readPolicy();
+      }
     },
   }, label, id === 'routes' ? routesCountEl : null));
 
@@ -82,14 +85,13 @@ export async function renderMultiwanTab(ctx, subRoute = '') {
     dis ? renderBadge('info', '只读回放') : null);
 
   const wrap = h('div', { class: 'stack mw-studio' },
-    circuits?.el,
     uplinkHost,
     tabBar,
     dial,
     balance,
     routes);
 
-  let frame, disposed = false;
+  let disposed = false;
   let readSeq = 0, lineSeq = 0, policySeq = 0, revision = 0, saving = false;
   let lastPolicy = '', lastRoutes = '';
   let uplinkCard = null;
@@ -167,6 +169,13 @@ export async function renderMultiwanTab(ctx, subRoute = '') {
   }
 
   async function loadUplinkWizard() {
+    const caps = ctx?.board?.capabilities || ctx?.store?.getState?.()?.overview?.capabilities || {};
+    if (!hasPon(caps)) {
+      uplinkHost.hidden = true;
+      clearEl(uplinkHost);
+      return;
+    }
+    uplinkHost.hidden = false;
     try {
       if (uplinkCard?._reload) {
         await uplinkCard._reload();
@@ -191,7 +200,6 @@ export async function renderMultiwanTab(ctx, subRoute = '') {
 
   function draw(refreshLines = true) {
     if (disposed) return;
-    if (multi) circuits?.update({ multiwan: multi });
     uplinkCard?._updateMode?.(wm, dialLines(multi));
     if (refreshLines) {
       preserveUiState(dial, () => {
@@ -252,6 +260,7 @@ export async function renderMultiwanTab(ctx, subRoute = '') {
     if (policy === policySeq) {
       pol = pR.status === 'fulfilled' ? pR.value : null;
       polErr = pR.status === 'rejected' ? pR.reason : null;
+      lastPolicyAt = Date.now();
     }
     wm = wR.status === 'fulfilled' && wR.value?.mode ? wR.value : null;
     draw();
@@ -264,6 +273,7 @@ export async function renderMultiwanTab(ctx, subRoute = '') {
       if (disposed || token !== policySeq) return;
       pol = value;
       polErr = null;
+      lastPolicyAt = Date.now();
     } catch (error) {
       if (disposed || token !== policySeq) return;
       polErr = error;
@@ -281,11 +291,8 @@ export async function renderMultiwanTab(ctx, subRoute = '') {
     window.addEventListener('ferro:tx-reverted', onTxReverted);
   }
   wrap._cleanup = () => {
-    if (frame != null) cancelAnimationFrame(frame);
-    circuits?.stop();
     disposed = true;
     lineRefresh.stop();
-    policyRefresh?.stop();
     redialing.clear();
     for (const id of timers.values()) clearTimeout(id);
     timers.clear();
@@ -303,19 +310,15 @@ export async function renderMultiwanTab(ctx, subRoute = '') {
       multi = d;
       multiErr = null;
       draw();
+      if (activeTab !== 'lines' && !saving && Date.now() - lastPolicyAt >= 15000) {
+        readPolicy();
+      }
     },
     intervalMs: 8000,
     onTick: loadAll,
   });
   wrap._handlesSse = Boolean(dial._handlesSse);
-  const policyRefresh = dial._handlesSse ? createAutoRefresh({
-    root: routes, ctx, intervalMs: 8000, onTick: readPolicy,
-    shouldPause: () => saving || !(ctx.sse?.isConnected?.() || ctx.store.getState()?.sseStatus === 'connected'),
-  }) : null;
 
   await reloadWithWizard();
-  if (circuits && typeof requestAnimationFrame === 'function') {
-    frame = requestAnimationFrame(() => { if (wrap.isConnected) circuits.start(); });
-  }
   return wrap;
 }

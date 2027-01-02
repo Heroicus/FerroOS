@@ -3,6 +3,7 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use ferro_common::flock::FileLock;
 use ferro_common::json::JsonValue;
@@ -388,14 +389,53 @@ fn finalize_and_activate(
     Ok(gen)
 }
 
+const NTP_LOCK_WAIT_TIMEOUT: Duration = Duration::from_secs(15);
+const NTP_LOCK_POLL_INTERVAL: Duration = Duration::from_millis(20);
+
+fn acquire_instance_lock(
+    inst_lock_path: &Path,
+    reason: RunReason,
+    ntp_lock_wait: Duration,
+) -> Result<Option<FileLock>, String> {
+    if reason != RunReason::Ntp || ntp_lock_wait.is_zero() {
+        return FileLock::try_lock(inst_lock_path).map_err(|e| e.to_string());
+    }
+    let deadline = Instant::now() + ntp_lock_wait;
+    loop {
+        if let Some(guard) = FileLock::try_lock(inst_lock_path).map_err(|e| e.to_string())? {
+            return Ok(Some(guard));
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return Ok(None);
+        }
+        std::thread::sleep(NTP_LOCK_POLL_INTERVAL.min(deadline - now));
+    }
+}
+
+fn mentions_kmod_dependency(combined_output: &str) -> bool {
+    let lower = combined_output.to_ascii_lowercase();
+    lower.contains("kmod-") || lower.contains("ddnsto") || lower.contains("prplmesh")
+}
+
 /// Core event-driven restore execution engine (injectable `SystemOps` for host unit tests).
 pub fn run_restore(opts: &RunOptions, ops: &dyn SystemOps) -> RunResult {
+    run_restore_with_ntp_lock_wait(opts, ops, NTP_LOCK_WAIT_TIMEOUT)
+}
+
+#[doc(hidden)]
+pub fn run_restore_with_ntp_lock_wait(
+    opts: &RunOptions,
+    ops: &dyn SystemOps,
+    ntp_lock_wait: Duration,
+) -> RunResult {
     let sysroot = &opts.sysroot;
     let mut logs = Vec::new();
 
-    // 1. Single-instance non-blocking guard (O(1) no-op if another instance is running)
+    // 1. Single-instance guard. NTP hotplug wakeups coalesce with an active boot/iface
+    //    instance via a bounded lock wait, then re-read state and wall clock below.
     let inst_lock_path = resolve_sysroot(sysroot, FERRO_PKG_RESTORE_LOCK_PATH);
-    let _instance_lock = match FileLock::try_lock(&inst_lock_path) {
+    let _instance_lock = match acquire_instance_lock(&inst_lock_path, opts.reason, ntp_lock_wait) {
         Ok(Some(guard)) => guard,
         Ok(None) => {
             logs.push("another ferro-pkg-restore instance is active; exiting cleanly".to_string());
@@ -421,7 +461,7 @@ pub fn run_restore(opts: &RunOptions, ops: &dyn SystemOps) -> RunResult {
         }
     };
 
-    // 2. Load existing persistent state and check short-circuit terminal states
+    // 2. Re-read persistent state under lock and check short-circuit terminal states
     let existing = match load_persistent_state(sysroot) {
         Ok(st) => st,
         Err(e) => {
@@ -448,7 +488,9 @@ pub fn run_restore(opts: &RunOptions, ops: &dyn SystemOps) -> RunResult {
         if opts.reason == RunReason::Ntp
             && !matches!(
                 st.state,
-                RestoreOverallState::WaitingNtp | RestoreOverallState::Pending
+                RestoreOverallState::WaitingNtp
+                    | RestoreOverallState::Pending
+                    | RestoreOverallState::Running
             )
         {
             logs.push(format!(
@@ -666,6 +708,7 @@ pub fn run_restore(opts: &RunOptions, ops: &dyn SystemOps) -> RunResult {
             let apk_prog = apk_bin(sysroot);
             let installed_pkg_count = InstalledApkDb::load(sysroot).packages.len();
             let kmods_park = apk::ScopedKmodsFeedPark::maybe_park(sysroot, &batch_pkgs);
+            let mut abi_feed_queried = kmods_park.abi_feed_active();
 
             // Step A: `apk update`
             let mut update_transient_abort = false;
@@ -673,6 +716,7 @@ pub fn run_restore(opts: &RunOptions, ops: &dyn SystemOps) -> RunResult {
             match ops.run_cmd(&apk_prog, &["update"]) {
                 Ok(out) if out.success() => {}
                 Ok(out) => {
+                    abi_feed_queried = false;
                     let combined = out.combined();
                     if apk::is_tls_clock_error(&combined) {
                         waiting_state =
@@ -708,8 +752,6 @@ pub fn run_restore(opts: &RunOptions, ops: &dyn SystemOps) -> RunResult {
                     }
                     let usable =
                         apk::apk_update_has_usable_indexes(&combined, installed_pkg_count, sysroot);
-                    let fetch_transient = apk::has_transient_fetch_error(&combined)
-                        || apk::classify_apk_error(&combined) == ApkErrorClass::Transient;
                     if !usable {
                         update_transient_abort = true;
                         update_had_transient_error = true;
@@ -726,14 +768,15 @@ pub fn run_restore(opts: &RunOptions, ops: &dyn SystemOps) -> RunResult {
                             attempt + 1
                         ));
                     } else {
-                        update_had_transient_error = fetch_transient;
+                        update_had_transient_error = true;
                         logs.push(format!(
-                            "apk update reported partial repo error (rc={}, transient_fetch={update_had_transient_error}); proceeding with available indexes",
+                            "apk update reported partial repo error (rc={}); proceeding with available indexes while keeping NotFound retryable",
                             out.exit_code
                         ));
                     }
                 }
                 Err(e) => {
+                    abi_feed_queried = false;
                     update_transient_abort = true;
                     update_had_transient_error = true;
                     logs.push(format!("apk update exec error: {e}"));
@@ -1050,12 +1093,33 @@ pub fn run_restore(opts: &RunOptions, ops: &dyn SystemOps) -> RunResult {
                                             if let Some(item) =
                                                 state.items.iter_mut().find(|i| &i.name == pkg)
                                             {
-                                                if update_had_transient_error {
-                                                    // Never permanently mark NotFound while apk update
-                                                    // reported a transient remote fetch failure.
-                                                    item.status = PkgItemStatus::FailedTransient;
+                                                let local_kmods_disabled =
+                                                    apk::is_local_kmods_disabled(sysroot);
+                                                let is_kmod_err = apk::is_kmod_feed_pkg(pkg)
+                                                    || mentions_kmod_dependency(&combined);
+                                                if local_kmods_disabled && is_kmod_err {
+                                                    item.status = PkgItemStatus::FailedTerminal(
+                                                        TerminalReason::LocalKmodsDisabled,
+                                                    );
                                                     item.detail = Some(format!(
-                                                        "{detail} (deferred: apk update had transient errors)"
+                                                        "{detail} (local build: g100s-kmods feed disabled)"
+                                                    ));
+                                                } else if update_had_transient_error
+                                                    || (!local_kmods_disabled
+                                                        && !abi_feed_queried)
+                                                {
+                                                    // Never permanently mark NotFound without cleanly
+                                                    // querying the active ABI feed (unless local kmods
+                                                    // feed is intentionally disabled and this error
+                                                    // is unrelated to kmod packages/dependencies).
+                                                    item.status = PkgItemStatus::FailedTransient;
+                                                    let defer_reason = if update_had_transient_error {
+                                                        "apk update had errors"
+                                                    } else {
+                                                        "ABI kmods feed not queried"
+                                                    };
+                                                    item.detail = Some(format!(
+                                                        "{detail} (deferred: {defer_reason})"
                                                     ));
                                                 } else {
                                                     item.status = PkgItemStatus::FailedTerminal(
@@ -1187,8 +1251,14 @@ pub fn run_restore(opts: &RunOptions, ops: &dyn SystemOps) -> RunResult {
         None
     };
 
+    let exit_code = if state.state == RestoreOverallState::Pending {
+        2
+    } else {
+        0
+    };
+
     RunResult {
-        exit_code: 0,
+        exit_code,
         skipped_busy: false,
         skipped_completed: false,
         state: Some(state),
@@ -1446,5 +1516,130 @@ pub fn run_cli(args: &[String]) -> i32 {
             eprintln!("ferro-pkg-restore: unknown subcommand '{other}'\n{}", usage());
             2
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::readiness::CmdOutput;
+    use ferro_common::manifest::{
+        PkgRestoreManifest, RestoreSource, PKG_RESTORE_MANIFEST_REL_PATH,
+        PKG_RESTORE_MANIFEST_SCHEMA,
+    };
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static ENGINE_TEST_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    struct TestOps;
+
+    impl SystemOps for TestOps {
+        fn has_default_route(&self, _sysroot: &Path) -> bool {
+            true
+        }
+        fn resolve_host(&self, _host: &str) -> bool {
+            true
+        }
+        fn now_unix_secs(&self) -> u64 {
+            1_766_620_500
+        }
+        fn overlay_avail_bytes(&self, _sysroot: &Path) -> Option<u64> {
+            Some(64 * 1024 * 1024)
+        }
+        fn sleep(&self, _duration: Duration) {}
+        fn run_cmd(&self, _program: &str, args: &[&str]) -> Result<CmdOutput, String> {
+            match args.first().copied() {
+                Some("update") => Ok(CmdOutput::ok("OK: 100 distinct packages available\n")),
+                Some("add") => {
+                    let pkg = args.last().copied().unwrap_or("");
+                    if pkg == "needs-kmod-dep" {
+                        Ok(CmdOutput::err(
+                            1,
+                            "ERROR: unable to select packages:\n  kmod-missing (no such package):\n    required by: needs-kmod-dep",
+                        ))
+                    } else if pkg == "missing-std-pkg" {
+                        Ok(CmdOutput::err(
+                            1,
+                            "ERROR: unable to select packages:\n  missing-std-pkg (no such package):",
+                        ))
+                    } else {
+                        Ok(CmdOutput::ok(""))
+                    }
+                }
+                _ => Ok(CmdOutput::ok("")),
+            }
+        }
+    }
+
+    #[test]
+    fn local_kmods_disabled_marks_missing_ordinary_pkg_not_found_instead_of_pending() {
+        let id = ENGINE_TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!(
+            "ferro-pkg-restore-eng-{}-{id}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("etc/apk/repositories.d")).unwrap();
+        fs::create_dir_all(root.join("var/state")).unwrap();
+        fs::write(
+            root.join("etc/apk/repositories.d/distfeeds.list"),
+            "https://downloads.openwrt.org/releases/25.12/packages.adb\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("etc/apk/repositories.d/g100s-kmods.list"),
+            "# local build disabled\n",
+        )
+        .unwrap();
+        fs::write(root.join("var/state/ntp_last_sync"), "").unwrap();
+
+        let manifest = PkgRestoreManifest {
+            schema: PKG_RESTORE_MANIFEST_SCHEMA,
+            source: RestoreSource::Sysupgrade,
+            created_at: 1_766_620_000,
+            from_version: "6.6.1".to_string(),
+            from_kernel: "6.12.0".to_string(),
+            from_vermagic: "deadbeef".to_string(),
+            board: "zte,g100s-17n3".to_string(),
+            apk_world: vec![
+                "missing-std-pkg".to_string(),
+                "needs-kmod-dep".to_string(),
+            ],
+            disabled_services: Vec::new(),
+            custom_apk_keys: Vec::new(),
+            raw_binaries: Vec::new(),
+            geo_assets: Vec::new(),
+        };
+        let mpath = root.join(PKG_RESTORE_MANIFEST_REL_PATH);
+        fs::create_dir_all(mpath.parent().unwrap()).unwrap();
+        fs::write(&mpath, manifest.to_json_pretty()).unwrap();
+
+        let res = run_restore(
+            &RunOptions {
+                reason: RunReason::Boot,
+                sysroot: root.clone(),
+            },
+            &TestOps,
+        );
+        assert_eq!(res.exit_code, 0, "logs={:?}", res.logs);
+        let st = res.state.expect("restore state");
+        assert_eq!(st.state, RestoreOverallState::CompletedWithWarnings);
+
+        let std_item = st
+            .items
+            .iter()
+            .find(|i| i.name == "missing-std-pkg")
+            .unwrap();
+        assert_eq!(
+            std_item.status,
+            PkgItemStatus::FailedTerminal(TerminalReason::NotFound)
+        );
+        let kmod_item = st.items.iter().find(|i| i.name == "needs-kmod-dep").unwrap();
+        assert_eq!(
+            kmod_item.status,
+            PkgItemStatus::FailedTerminal(TerminalReason::LocalKmodsDisabled)
+        );
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

@@ -84,7 +84,7 @@ function renderSerdesAndOltPanel(pon) {
       : renderAlert('info', '暂无局端下发硬件业务流', '光口完成 O5 注册且局端下发宽带/语音/专网模板后将在此展示流映射。'));
 }
 
-export function openToolDrawer(ctx, title, action, res, onRerun) {
+function openToolDrawer(ctx, title, action, res, onRerun) {
   const peers = Array.isArray(res?.peers) ? res.peers : Array.isArray(res?.data?.peers) ? res.data.peers : null;
   let content;
   if (action === 'peers' && peers?.length && typeof peers[0] === 'object') {

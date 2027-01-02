@@ -10,6 +10,7 @@ import {
   renderAlert as A,
   renderBadge as B,
   renderCard as C,
+  renderEmptyState,
 } from '../../lib/ui-kit.js';
 import { normalizeTxPayload, formatTxDomains } from '../../lib/api.js';
 import { T15, MN, isRo, hint, stk, row, hd, dot, kv, errS } from './common.js';
@@ -181,7 +182,7 @@ export async function ledgerPanel(ctx, reload) {
             row(6, B(tone, label, true), e?.tx_id ? h('span', { class: 'tx-id-chip mono' }, String(e.tx_id).slice(0, 12)) : null, ...eChips.map((d) => B('muted', d))),
             e?.mono_ms != null ? h('span', { class: 't-micro t-muted mono' }, `运行第 ${Math.round(+e.mono_ms / 1000)} 秒`) : null
           ),
-          h('div', { class: 't-caption t-muted', style: { marginTop: '4px' } }, e?.detail || `${eDomains || '系统配置'}变更记录`)
+          h('div', { class: 't-caption t-muted' }, e?.detail || `${eDomains || '系统配置'}变更记录`)
         );
         return itemEl;
       })
@@ -191,7 +192,7 @@ export async function ledgerPanel(ctx, reload) {
           { class: 'ledger-rail-item' },
           h('span', { class: 'ledger-rail-dot is-muted', 'aria-hidden': 'true' }),
           row(6, B('muted', '暂无历史', true), h('span', { class: 't-body' }, lE ? '未获取账本数据' : '当前无历史变更记录')),
-          h('div', { class: 't-caption t-muted', style: { marginTop: '4px' } }, '修改关键网络、无线或防火墙设置时，系统将自动开启防失联确认保护，误配断网可自动恢复。')
+          h('div', { class: 't-caption t-muted' }, '修改关键网络、无线或防火墙设置时，系统将自动开启防失联确认保护，误配断网可自动恢复。')
         ),
       ];
 
@@ -204,7 +205,8 @@ export async function ledgerPanel(ctx, reload) {
   }
   paintDetail(selectedIdx);
 
-  const emptyFilterHint = h('div', { class: 'empty-box', hidden: true, style: { display: 'none' } }, '当前筛选条件下无匹配变更记录');
+  const emptyFilterHint = renderEmptyState('无匹配变更记录', '当前筛选条件下无匹配变更记录，可切换状态筛选查看全部记录', null, { icon: 'clock' });
+  emptyFilterHint.hidden = true;
   const ledgerCount = h('span', { class: 't-micro t-muted mono' }, `共 ${entries.length} 条记录`);
   const ledgerFilter = mkSel([['all', '全部记录'], ['issues', '回滚与异常'], ['confirmed', '已确认']], 'all', {
     'aria-label': '配置变更筛选',
@@ -219,7 +221,6 @@ export async function ledgerPanel(ctx, reload) {
             ? ep === 'confirmed'
             : ['rolled_back', 'reverted', 'expired', 'rollback_failed', 'reload_failed'].includes(ep));
         timelineRows[i].hidden = !hit;
-        timelineRows[i].style.display = hit ? '' : 'none';
         if (hit) {
           if (firstVis < 0) firstVis = i;
           shown += 1;
@@ -228,7 +229,6 @@ export async function ledgerPanel(ctx, reload) {
       ledgerCount.textContent = `${shown} / ${entries.length} 条记录`;
       const noMatch = entries.length > 0 && shown === 0;
       emptyFilterHint.hidden = !noMatch;
-      emptyFilterHint.style.display = noMatch ? '' : 'none';
       if (firstVis >= 0 && timelineRows[selectedIdx]?.hidden) selectEntry(firstVis);
     },
   });

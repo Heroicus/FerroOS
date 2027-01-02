@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 // FerroOS 6.5.0 Traffic Domain — Live App Distribution Data Models & Full Device Search Index
 
-export const CAT_NAMES = [
+const CAT_NAMES = [
   '其他流量', '游戏对战', '实时通话', '直播互动', '影音流媒', '社交通讯',
   '网页资讯', '办公协作', '云盘同步', '高速下载', '加密隧道', 'P2P 传输', '系统控制',
 ];
@@ -29,7 +29,7 @@ export function fmtCount(val) {
   return n.toLocaleString('en-US');
 }
 
-export function parseAppLabel(rawName, catId, explicitName) {
+function parseAppLabel(rawName, catId, explicitName) {
   const txt = clean(rawName);
   const exp = clean(explicitName);
   const fb = CAT_NAMES[Number(catId || 0)] || '其他流量';

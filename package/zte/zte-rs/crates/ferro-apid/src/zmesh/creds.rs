@@ -3,6 +3,8 @@
 
 use std::path::Path;
 
+use zte_sys::json::JsonWriter;
+
 use crate::domains_net::{is_valid_uci_value, parse_uci_file, run_uci, run_uci_set_kv, UciSection};
 use crate::snapshot::resolve_in_sysroot;
 
@@ -377,4 +379,75 @@ pub(super) fn write_primary_creds_to_zmesh_uci(creds: &PrimaryWifiCreds) -> Resu
         uci_delete_optional,
         || run_uci(&["revert", "zmesh"]).map(|_| ()),
     )
+}
+
+pub(crate) fn zmesh_uci_matches_primary_creds(
+    zsec: Option<&UciSection>,
+    primary: &PrimaryWifiCreds,
+) -> bool {
+    let Some(zsec) = zsec else {
+        return false;
+    };
+    let uci_ssid = zsec.opt("ssid").unwrap_or("").trim();
+    let uci_psk = zsec
+        .opt("passphrase")
+        .or_else(|| zsec.opt("key"))
+        .unwrap_or("");
+    if is_placeholder_mesh_ssid(uci_ssid) || uci_psk.len() < 8 {
+        return false;
+    }
+    let uci_enc = zsec.opt("encryption").unwrap_or("sae-mixed").trim();
+    let uci_sc = zsec.opt_bool("smart_connect", true);
+    if uci_ssid != primary.ssid.trim()
+        || uci_psk != primary.key
+        || uci_enc != primary.encryption.trim()
+        || uci_sc != primary.smart_connect
+    {
+        return false;
+    }
+    if !primary.smart_connect {
+        let uci_s5 = zsec.opt("ssid_5g").map(str::trim).filter(|s| !s.is_empty());
+        let uci_e5 = zsec
+            .opt("encryption_5g")
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let uci_k5 = zsec
+            .opt("passphrase_5g")
+            .or_else(|| zsec.opt("key_5g"))
+            .filter(|k| k.len() >= 8);
+        if uci_s5 != primary.ssid_5g.as_deref().map(str::trim)
+            || uci_e5 != primary.encryption_5g.as_deref().map(str::trim)
+            || uci_k5 != primary.key_5g.as_deref()
+        {
+            return false;
+        }
+    }
+    true
+}
+
+pub(crate) fn append_primary_creds_to_json(w: &mut JsonWriter, creds: &PrimaryWifiCreds) {
+    w.kv_str("ssid", &creds.ssid);
+    if creds.key.len() >= 8 {
+        w.kv_str("passphrase", &creds.key);
+    }
+    w.kv_str("encryption", &creds.encryption);
+    w.kv_bool("smart_connect", creds.smart_connect);
+    if let Some(ref s5) = creds.ssid_5g {
+        w.kv_str("ssid_5g", s5);
+    } else if creds.smart_connect {
+        w.kv_str("ssid_5g", "");
+    }
+    if let Some(ref e5) = creds.encryption_5g {
+        w.kv_str("encryption_5g", e5);
+        if e5 == "none" {
+            w.kv_str("passphrase_5g", "");
+        }
+    } else if creds.smart_connect {
+        w.kv_str("encryption_5g", "");
+    }
+    if let Some(ref k5) = creds.key_5g {
+        w.kv_str("passphrase_5g", k5);
+    } else if creds.smart_connect {
+        w.kv_str("passphrase_5g", "");
+    }
 }

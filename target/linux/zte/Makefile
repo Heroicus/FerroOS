@@ -30,7 +30,7 @@ KERNEL_PATCHVER:=7.3
 # v6.3.0: Silicon-Zero ABI (NO_HZ_IDLE, VA_BITS_39, no KPTI/BHB, -mtune=cortex-a53, DTS shared L2, BTTL SEC ZC/split-PD0, SPI zero-IRQ, flowstats/cacheline opt).
 # v6.3.1: schedutil asymmetric up/down rate limits (up_rate_limit_us / down_rate_limit_us).
 # v6.4.0: Apex Silicon (64KiB contpte mTHP, dead ARM64 CE strip, 784 CPS soft-park, 268+785 BTTL SEC direct batch & zx_sec_udp, 786 PPU Zone-G tunnels).
-LINUX_RELEASE:=46
+LINUX_RELEASE:=47
 
 DEVICE_TYPE:=basic
 

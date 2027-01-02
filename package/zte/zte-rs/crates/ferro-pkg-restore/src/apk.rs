@@ -439,40 +439,50 @@ pub fn is_kmod_feed_pkg(pkg: &str) -> bool {
     pkg.starts_with("kmod-") || matches!(pkg, "ddnsto" | "prplmesh-helper" | "prplmesh")
 }
 
-/// RAII guard (used strictly while holding `FERRO_APK_LOCK_PATH`) that temporarily parks
-/// `g100s-kmods.list` when none of the pending packages need the kmods feed, avoiding
-/// `apk update` `rc=3` against an unpublished versioned kmods index.
+/// Returns `true` if `g100s-kmods.list` exists with at least one active repository URL.
+pub fn has_active_kmods_feed(sysroot: &Path) -> bool {
+    let feed_path = resolve_sysroot(sysroot, G100S_KMODS_FEED_REL_PATH);
+    let Ok(raw) = fs::read_to_string(&feed_path) else {
+        return false;
+    };
+    raw.lines().any(|line| {
+        let t = line.trim();
+        !t.is_empty() && !t.starts_with('#')
+    })
+}
+
+/// RAII guard (used strictly while holding `FERRO_APK_LOCK_PATH`) that crash-recovers
+/// any legacy `.g100s-kmods.list.parked` file back to `g100s-kmods.list` and keeps the active
+/// kernel-matched ABI feed enabled for all restores (supporting transitive `kmod-*` deps such
+/// as `iptables-mod-extra -> kmod-ipt-extra`).
 pub struct ScopedKmodsFeedPark {
     active_path: std::path::PathBuf,
     parked_path: std::path::PathBuf,
     parked: bool,
+    abi_feed_active: bool,
 }
 
 impl ScopedKmodsFeedPark {
-    pub fn maybe_park(sysroot: &Path, pending_pkgs: &[String]) -> Self {
+    pub fn maybe_park(sysroot: &Path, _pending_pkgs: &[String]) -> Self {
         let active_path = resolve_sysroot(sysroot, G100S_KMODS_FEED_REL_PATH);
         let parked_path = resolve_sysroot(sysroot, G100S_KMODS_PARKED_REL_PATH);
 
-        // Crash-recovery self-heal if a prior run died mid-transaction.
+        // Crash-recovery self-heal if a prior run died mid-transaction or parked the feed.
         if parked_path.exists() && !active_path.exists() {
             let _ = fs::rename(&parked_path, &active_path);
         }
 
-        let needs_kmods = pending_pkgs.iter().any(|p| is_kmod_feed_pkg(p));
-        let mut parked = false;
-        if !needs_kmods
-            && fs::symlink_metadata(&active_path)
-                .map(|m| m.file_type().is_file())
-                .unwrap_or(false)
-            && fs::rename(&active_path, &parked_path).is_ok()
-        {
-            parked = true;
-        }
+        let abi_feed_active = has_active_kmods_feed(sysroot);
         Self {
             active_path,
             parked_path,
-            parked,
+            parked: false,
+            abi_feed_active,
         }
+    }
+
+    pub fn abi_feed_active(&self) -> bool {
+        self.abi_feed_active
     }
 }
 

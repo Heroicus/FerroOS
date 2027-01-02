@@ -47,6 +47,7 @@ pub struct CpuConfigKeys {
     pub gov_key: &'static str,
     pub min_key: &'static str,
     pub max_key: &'static str,
+    pub speed_key: &'static str,
 }
 
 pub fn detect_cpu_config(uci: &UciReadHandle) -> Option<CpuConfigKeys> {
@@ -59,6 +60,7 @@ pub fn detect_cpu_config(uci: &UciReadHandle) -> Option<CpuConfigKeys> {
             gov_key: "cpufreq.global.governor0",
             min_key: "cpufreq.global.minfreq0",
             max_key: "cpufreq.global.maxfreq0",
+            speed_key: "cpufreq.global.speed0",
         })
     } else if uci.has_section("cpufreq", "@cpufreq[0]") {
         Some(CpuConfigKeys {
@@ -69,6 +71,7 @@ pub fn detect_cpu_config(uci: &UciReadHandle) -> Option<CpuConfigKeys> {
             gov_key: "cpufreq.@cpufreq[0].governor",
             min_key: "cpufreq.@cpufreq[0].minfreq",
             max_key: "cpufreq.@cpufreq[0].maxfreq",
+            speed_key: "cpufreq.@cpufreq[0].speed",
         })
     } else {
         None
@@ -85,6 +88,7 @@ pub fn detect_cpu_config_cli() -> Option<CpuConfigKeys> {
             gov_key: "cpufreq.global.governor0",
             min_key: "cpufreq.global.minfreq0",
             max_key: "cpufreq.global.maxfreq0",
+            speed_key: "cpufreq.global.speed0",
         })
     } else if uci_cli_get_quiet("cpufreq.@cpufreq[0]").is_some() {
         Some(CpuConfigKeys {
@@ -95,6 +99,7 @@ pub fn detect_cpu_config_cli() -> Option<CpuConfigKeys> {
             gov_key: "cpufreq.@cpufreq[0].governor",
             min_key: "cpufreq.@cpufreq[0].minfreq",
             max_key: "cpufreq.@cpufreq[0].maxfreq",
+            speed_key: "cpufreq.@cpufreq[0].speed",
         })
     } else {
         None
@@ -804,32 +809,88 @@ pub fn cmd_set_tcp_cc(cc: &str) -> i32 {
     0
 }
 
-fn write_and_verify_sysfs(abs_path: &str, val: &str) -> bool {
-    let p = resolve_path(abs_path);
+fn is_cpufreq_thermal_ceiling(got: u32) -> bool {
+    list_dir_prefixed("/sys/class/thermal", "cooling_device")
+        .iter()
+        .any(|dir| {
+            read_first_line(&dir.join("type")).as_deref() == Some("cpufreq-cpu0")
+                && read_first_line(&dir.join("max_state")).as_deref() == Some("5")
+                && matches!(
+                    (read_first_line(&dir.join("cur_state")).as_deref(), got),
+                    (Some("1"), 1_100_000)
+                        | (Some("2"), 1_000_000)
+                        | (Some("3"), 900_000)
+                        | (Some("4"), 688_128)
+                        | (Some("5"), 500_000)
+                )
+        })
+}
+
+fn read_trimmed_in(sys_root: Option<&std::path::Path>, abs_path: &str) -> Option<String> {
+    match sys_root {
+        Some(root) => read_first_line(&root.join(abs_path.trim_start_matches('/'))),
+        None => read_trimmed(abs_path),
+    }
+}
+
+fn write_and_verify_sysfs_in(sys_root: Option<&std::path::Path>, abs_path: &str, val: &str) -> bool {
+    let p = match sys_root {
+        Some(root) => root.join(abs_path.trim_start_matches('/')),
+        None => resolve_path(abs_path),
+    };
     if fs::write(&p, format!("{val}\n")).is_err() {
         return false;
     }
-    let Some(actual) = read_trimmed(abs_path) else {
-        return false;
-    };
-    if actual == val {
-        return true;
+    let is_freq = abs_path.ends_with("_freq");
+    // Bounded 10 x 5ms retry waiting for Linux kernel `system_wq` asynchronous
+    // `policy->update` work (`store_scaling_min_freq`) to commit.
+    for attempt in 0..=10 {
+        if let Some(actual) = read_trimmed_in(sys_root, abs_path) {
+            if actual == val {
+                return true;
+            }
+            // A thermal QoS ceiling is reflected in both effective scaling limits.
+            // Never retry against it or persist the temporary limit as user policy.
+            if is_freq && sys_root.is_none() {
+                if let (Ok(got), Ok(requested)) = (actual.parse::<u32>(), val.parse::<u32>()) {
+                    if got < requested && is_cpufreq_thermal_ceiling(got) {
+                        return true;
+                    }
+                }
+            }
+        }
+        if attempt < 10 {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
     }
-    // A thermal QoS ceiling is reflected in both effective scaling limits.
-    // Never retry against it or persist the temporary limit as user policy.
-    if !abs_path.ends_with("_freq") {
-        return false;
+    false
+}
+
+trait CpufreqUciOps {
+    fn get(&mut self, key: &str) -> Option<String>;
+    fn set(&mut self, kv: &str) -> i32;
+    fn delete(&mut self, key: &str) -> bool;
+    fn commit(&mut self, pkg: &str) -> i32;
+}
+
+struct RealCpufreqUci;
+
+impl CpufreqUciOps for RealCpufreqUci {
+    fn get(&mut self, key: &str) -> Option<String> {
+        uci_cli_get_quiet(key)
     }
-    let (Ok(got), Ok(requested)) = (actual.parse::<u32>(), val.parse::<u32>()) else {
-        return false;
-    };
-    got < requested && list_dir_prefixed("/sys/class/thermal", "cooling_device").iter().any(|dir| {
-        read_first_line(&dir.join("type")).as_deref() == Some("cpufreq-cpu0")
-            && read_first_line(&dir.join("max_state")).as_deref() == Some("5")
-            && matches!((read_first_line(&dir.join("cur_state")).as_deref(), got),
-                (Some("1"), 1_100_000) | (Some("3"), 900_000) |
-                (Some("4"), 688_128) | (Some("5"), 500_000))
-    })
+
+    fn set(&mut self, kv: &str) -> i32 {
+        uci_cli_set(kv)
+    }
+
+    fn delete(&mut self, key: &str) -> bool {
+        uci_cli_delete_quiet(key)
+    }
+
+    fn commit(&mut self, pkg: &str) -> i32 {
+        uci_cli_commit(pkg)
+    }
 }
 
 pub fn cmd_set_cpufreq(gov: &str, max_arg: &str, min_arg: &str) -> i32 {
@@ -842,6 +903,18 @@ pub fn cmd_set_cpufreq(gov: &str, max_arg: &str, min_arg: &str) -> i32 {
         }
         return 1;
     }
+    let mut uci = RealCpufreqUci;
+    cmd_set_cpufreq_with(gov, max_arg, min_arg, &cfg, None, &mut uci)
+}
+
+fn cmd_set_cpufreq_with(
+    gov: &str,
+    max_arg: &str,
+    min_arg: &str,
+    cfg: &CpuConfigKeys,
+    sys_root: Option<&std::path::Path>,
+    uci: &mut dyn CpufreqUciOps,
+) -> i32 {
     let max_khz = if max_arg == "-" { "" } else { max_arg };
     let min_khz = if min_arg == "-" { "" } else { min_arg };
 
@@ -853,7 +926,8 @@ pub fn cmd_set_cpufreq(gov: &str, max_arg: &str, min_arg: &str) -> i32 {
         if !is_valid_token_ident(gov) {
             return 1;
         }
-        let Some(avail_govs) = read_trimmed(&format!("{CPU_POL}/scaling_available_governors"))
+        let Some(avail_govs) =
+            read_trimmed_in(sys_root, &format!("{CPU_POL}/scaling_available_governors"))
         else {
             return 1;
         };
@@ -863,15 +937,17 @@ pub fn cmd_set_cpufreq(gov: &str, max_arg: &str, min_arg: &str) -> i32 {
         }
     }
 
-    let Some(avail_freqs) = read_trimmed(&format!("{CPU_POL}/scaling_available_frequencies")) else {
+    let Some(avail_freqs) =
+        read_trimmed_in(sys_root, &format!("{CPU_POL}/scaling_available_frequencies"))
+    else {
         return 1;
     };
-    let Some(cur_min) = read_trimmed(&format!("{CPU_POL}/scaling_min_freq"))
+    let Some(cur_min) = read_trimmed_in(sys_root, &format!("{CPU_POL}/scaling_min_freq"))
         .and_then(|s| s.parse::<u64>().ok())
     else {
         return 1;
     };
-    let Some(cur_max) = read_trimmed(&format!("{CPU_POL}/scaling_max_freq"))
+    let Some(cur_max) = read_trimmed_in(sys_root, &format!("{CPU_POL}/scaling_max_freq"))
         .and_then(|s| s.parse::<u64>().ok())
     else {
         return 1;
@@ -924,68 +1000,121 @@ pub fn cmd_set_cpufreq(gov: &str, max_arg: &str, min_arg: &str) -> i32 {
     let min_path = format!("{CPU_POL}/scaling_min_freq");
     let max_path = format!("{CPU_POL}/scaling_max_freq");
     let gov_path = format!("{CPU_POL}/scaling_governor");
+    let setspeed_path = format!("{CPU_POL}/scaling_setspeed");
+    let cur_speed = read_trimmed_in(sys_root, &setspeed_path)
+        .and_then(|s| s.parse::<u64>().ok())
+        .or_else(|| {
+            (gov == "-")
+                .then(|| uci.get(cfg.speed_key).and_then(|s| s.parse::<u64>().ok()))
+                .flatten()
+        });
+
+    // Apply governor first so thermal capping (e.g. state 5: 500000 kHz < minfreq) never
+    // blocks governor transitions, and `scaling_setspeed` exists when switching to `userspace`.
+    if gov != "-" && !write_and_verify_sysfs_in(sys_root, &gov_path, gov) {
+        return 1;
+    }
 
     if let Some(mv) = max_val {
         if mv > cur_max {
-            if !write_and_verify_sysfs(&max_path, max_khz) {
+            if !write_and_verify_sysfs_in(sys_root, &max_path, max_khz) {
                 return 1;
             }
-            if min_val.is_some() && !write_and_verify_sysfs(&min_path, min_khz) {
+            if min_val.is_some() && !write_and_verify_sysfs_in(sys_root, &min_path, min_khz) {
                 return 1;
             }
         } else {
-            if min_val.is_some() && !write_and_verify_sysfs(&min_path, min_khz) {
+            if min_val.is_some() && !write_and_verify_sysfs_in(sys_root, &min_path, min_khz) {
                 return 1;
             }
-            if !write_and_verify_sysfs(&max_path, max_khz) {
+            if !write_and_verify_sysfs_in(sys_root, &max_path, max_khz) {
                 return 1;
             }
         }
-    } else if min_val.is_some() && !write_and_verify_sysfs(&min_path, min_khz) {
+    } else if min_val.is_some() && !write_and_verify_sysfs_in(sys_root, &min_path, min_khz) {
         return 1;
     }
 
-    if gov != "-" && !write_and_verify_sysfs(&gov_path, gov) {
-        return 1;
+    let eff_gov = if gov != "-" {
+        gov.to_string()
+    } else {
+        read_trimmed_in(sys_root, &gov_path).unwrap_or_default()
+    };
+    let target_speed: Option<u64> = if gov == "userspace" {
+        Some(eff_max)
+    } else if eff_gov == "userspace" {
+        if !max_khz.is_empty() {
+            Some(eff_max)
+        } else {
+            // Min-only update in userspace mode: preserve current speed unless clamping to [min, max] is needed.
+            cur_speed.and_then(|spd| {
+                let clamped = spd.clamp(eff_min, eff_max);
+                (clamped != spd).then_some(clamped)
+            })
+        }
+    } else {
+        None
+    };
+
+    if let Some(spd) = target_speed {
+        let spd_str = spd.to_string();
+        if !write_and_verify_sysfs_in(sys_root, &setspeed_path, &spd_str) {
+            return 1;
+        }
     }
 
     if gov != "-" {
-        let rc = uci_cli_set(&format!("{}={gov}", cfg.gov_key));
+        let rc = uci.set(&format!("{}={gov}", cfg.gov_key));
+        if rc != 0 {
+            return rc;
+        }
+        if gov != "userspace" {
+            let _ = uci.delete(cfg.speed_key);
+        }
+    }
+    if let Some(spd) = target_speed {
+        let rc = uci.set(&format!("{}={spd}", cfg.speed_key));
         if rc != 0 {
             return rc;
         }
     }
     if !min_khz.is_empty() {
-        let rc = uci_cli_set(&format!("{}={min_khz}", cfg.min_key));
+        let rc = uci.set(&format!("{}={min_khz}", cfg.min_key));
         if rc != 0 {
             return rc;
         }
     }
     if !max_khz.is_empty() {
-        let rc = uci_cli_set(&format!("{}={max_khz}", cfg.max_key));
+        let rc = uci.set(&format!("{}={max_khz}", cfg.max_key));
         if rc != 0 {
             return rc;
         }
     }
-    let rc = uci_cli_commit("cpufreq");
+    let rc = uci.commit("cpufreq");
     if rc != 0 {
         return rc;
     }
-    if gov != "-" && uci_cli_get_quiet(cfg.gov_key).as_deref() != Some(gov) {
+    if gov != "-" && uci.get(cfg.gov_key).as_deref() != Some(gov) {
         return 1;
     }
-    if !min_khz.is_empty() && uci_cli_get_quiet(cfg.min_key).as_deref() != Some(min_khz) {
+    if let Some(spd) = target_speed {
+        let spd_str = spd.to_string();
+        if uci.get(cfg.speed_key).as_deref() != Some(spd_str.as_str()) {
+            return 1;
+        }
+    }
+    if !min_khz.is_empty() && uci.get(cfg.min_key).as_deref() != Some(min_khz) {
         return 1;
     }
-    if !max_khz.is_empty() && uci_cli_get_quiet(cfg.max_key).as_deref() != Some(max_khz) {
+    if !max_khz.is_empty() && uci.get(cfg.max_key).as_deref() != Some(max_khz) {
         return 1;
     }
 
-    let final_gov = read_trimmed(&gov_path).unwrap_or_else(|| "unknown".to_string());
-    let final_min = read_trimmed(&min_path)
+    let final_gov = read_trimmed_in(sys_root, &gov_path).unwrap_or_else(|| "unknown".to_string());
+    let final_min = read_trimmed_in(sys_root, &min_path)
         .and_then(|s| s.parse::<u64>().ok())
         .unwrap_or(0);
-    let final_max = read_trimmed(&max_path)
+    let final_max = read_trimmed_in(sys_root, &max_path)
         .and_then(|s| s.parse::<u64>().ok())
         .unwrap_or(0);
 
@@ -998,4 +1127,165 @@ pub fn cmd_set_cpufreq(gov: &str, max_arg: &str, min_arg: &str) -> i32 {
     w.end_obj();
     println!("{}", w.as_str());
     0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+    use std::env;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+
+    #[derive(Default)]
+    struct MockUci {
+        kv: BTreeMap<String, String>,
+    }
+
+    impl CpufreqUciOps for MockUci {
+        fn get(&mut self, key: &str) -> Option<String> {
+            self.kv.get(key).cloned()
+        }
+
+        fn set(&mut self, kv: &str) -> i32 {
+            let Some((k, v)) = kv.split_once('=') else {
+                return 1;
+            };
+            self.kv.insert(k.to_string(), v.to_string());
+            0
+        }
+
+        fn delete(&mut self, key: &str) -> bool {
+            self.kv.remove(key).is_some()
+        }
+
+        fn commit(&mut self, _pkg: &str) -> i32 {
+            0
+        }
+    }
+
+    struct CpuFixture {
+        root: PathBuf,
+        uci: MockUci,
+        cfg: CpuConfigKeys,
+    }
+
+    impl CpuFixture {
+        fn new(tag: &str) -> Self {
+            let root = env::temp_dir().join(format!(
+                "ferro-cpufreq-{tag}-{}-{}",
+                std::process::id(),
+                SEQ.fetch_add(1, Ordering::Relaxed)
+            ));
+            let _ = fs::remove_dir_all(&root);
+            let pol = root.join(CPU_POL.trim_start_matches('/'));
+            fs::create_dir_all(&pol).unwrap();
+
+            fs::write(
+                pol.join("scaling_available_governors"),
+                "performance schedutil userspace\n",
+            )
+            .unwrap();
+            fs::write(
+                pol.join("scaling_available_frequencies"),
+                "500000 688128 900000 1000000 1100000 1200000\n",
+            )
+            .unwrap();
+            fs::write(pol.join("scaling_governor"), "userspace\n").unwrap();
+            fs::write(pol.join("scaling_min_freq"), "500000\n").unwrap();
+            fs::write(pol.join("scaling_max_freq"), "1200000\n").unwrap();
+            fs::write(pol.join("scaling_setspeed"), "900000\n").unwrap();
+
+            let cfg = CpuConfigKeys {
+                section: "global",
+                gov_opt: "governor0",
+                min_opt: "minfreq0",
+                max_opt: "maxfreq0",
+                gov_key: "cpufreq.global.governor0",
+                min_key: "cpufreq.global.minfreq0",
+                max_key: "cpufreq.global.maxfreq0",
+                speed_key: "cpufreq.global.speed0",
+            };
+            let mut uci = MockUci::default();
+            uci.kv.insert(cfg.speed_key.into(), "900000".into());
+
+            Self { root, uci, cfg }
+        }
+
+        fn pol_file(&self, name: &str) -> PathBuf {
+            self.root.join(CPU_POL.trim_start_matches('/')).join(name)
+        }
+    }
+
+    impl Drop for CpuFixture {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.root);
+        }
+    }
+
+    #[test]
+    fn userspace_min_only_preserves_speed_clamps_when_needed_and_verifies_setspeed_before_uci() {
+        let mut fx = CpuFixture::new("userspace-min");
+
+        // 1. Min-only update where current speed (900000) is inside [688128, 1200000]
+        //    MUST preserve scaling_setspeed=900000 and UCI speed0=900000!
+        assert_eq!(
+            cmd_set_cpufreq_with("-", "-", "688128", &fx.cfg, Some(&fx.root), &mut fx.uci),
+            0
+        );
+        assert_eq!(
+            fs::read_to_string(fx.pol_file("scaling_setspeed"))
+                .unwrap()
+                .trim(),
+            "900000"
+        );
+        assert_eq!(
+            fx.uci.kv.get("cpufreq.global.speed0").map(String::as_str),
+            Some("900000")
+        );
+        assert_eq!(
+            fx.uci.kv.get("cpufreq.global.minfreq0").map(String::as_str),
+            Some("688128")
+        );
+
+        // 2. Min-only update raising min above current speed (900000 -> min 1000000)
+        //    MUST clamp scaling_setspeed to 1000000, verify it, and update UCI speed0=1000000!
+        assert_eq!(
+            cmd_set_cpufreq_with("-", "-", "1000000", &fx.cfg, Some(&fx.root), &mut fx.uci),
+            0
+        );
+        assert_eq!(
+            fs::read_to_string(fx.pol_file("scaling_setspeed"))
+                .unwrap()
+                .trim(),
+            "1000000"
+        );
+        assert_eq!(
+            fx.uci.kv.get("cpufreq.global.speed0").map(String::as_str),
+            Some("1000000")
+        );
+
+        // 3. If scaling_setspeed write fails (e.g. EISDIR/unwritable), cmd_set_cpufreq MUST fail
+        //    and MUST NOT persist the unapplied speed to UCI!
+        let setspeed = fx.pol_file("scaling_setspeed");
+        fs::remove_file(&setspeed).unwrap();
+        fs::create_dir(&setspeed).unwrap();
+        assert_ne!(
+            cmd_set_cpufreq_with(
+                "userspace",
+                "1200000",
+                "500000",
+                &fx.cfg,
+                Some(&fx.root),
+                &mut fx.uci
+            ),
+            0
+        );
+        assert_eq!(
+            fx.uci.kv.get("cpufreq.global.speed0").map(String::as_str),
+            Some("1000000"),
+            "UCI speed0 must NOT be overwritten when scaling_setspeed write fails"
+        );
+    }
 }

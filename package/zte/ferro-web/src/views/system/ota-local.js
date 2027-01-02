@@ -17,9 +17,25 @@ import {
   isRo, hint, stk, row, hd, dot, kv, errS, fVer, fTopo, uploadBin, readBootId, mountProbe,
 } from './common.js';
 
+function resolveFirmwareProfile(ota = {}, caps = {}) {
+  const topo = String(ota.flash_topology || caps?.flash_topology || '').trim().toLowerCase();
+  if (topo === 'fitblk_single_ubi') {
+    return { accept: '.itb', exts: ['.itb'], allowItb: true, hintLabel: '.itb', cardTag: '(.itb)' };
+  }
+  if (topo === 'fit_sysupgrade') {
+    return { accept: '.itb,.bin', exts: ['.itb', '.bin'], allowItb: true, hintLabel: '.itb / .bin', cardTag: '(.itb / .bin)' };
+  }
+  if (topo === 'block_image_efi' || topo === 'block_image_sd_emmc') {
+    return { accept: '.img.gz,.img,.bin', exts: ['.img.gz', '.img', '.bin'], allowItb: false, hintLabel: '.img.gz / .img', cardTag: '(.img.gz / .img)' };
+  }
+  return { accept: '.bin', exts: ['.bin'], allowItb: false, hintLabel: '.bin', cardTag: '(.bin)' };
+}
+
 export function localFlashCard(ctx, ota, g, { flashLock = null, onLockChange = null } = {}) {
   const locked = isRo(ctx);
   const nandRo = Boolean(g.heyang_nand_read_only_guard || ota.heyang_read_only_guard);
+  const caps = ctx?.board?.capabilities || ctx?.store?.getState?.()?.capabilities || {};
+  const fwProf = resolveFirmwareProfile(ota, caps);
   const ver = fVer(ota.current_version);
   let ph = 'idle';
   let err = '';
@@ -49,7 +65,7 @@ export function localFlashCard(ctx, ota, g, { flashLock = null, onLockChange = n
     bdg.textContent = s;
   };
   const host = stk(12);
-  const fIn = h('input', { type: 'file', accept: '.bin', style: { display: 'none' } });
+  const fIn = h('input', { type: 'file', accept: fwProf.accept, hidden: true });
   const clrSrv = async () => {
     try { await ctx.api.del('/api/system/ota/upload', undefined, T15); } catch (_) {}
   };
@@ -76,13 +92,23 @@ export function localFlashCard(ctx, ota, g, { flashLock = null, onLockChange = n
     const name = String(file.name || '').trim();
     const lo = name.toLowerCase();
     if (!name) { err = '无法读取所选固件文件名'; paint(); return; }
-    if (lo.endsWith('.itb') || lo.includes('transit')) {
+    if (lo.includes('transit')) {
+      err = '已拦截过渡引导镜像 (transit)，请选择正式的路由器升级固件包。';
+      ctx.store.toast('已拦截过渡引导镜像', 'danger');
+      paint();
+      return;
+    }
+    if (!fwProf.allowItb && lo.endsWith('.itb')) {
       err = '已拦截 .itb 过渡引导镜像，请选择正式的 *-sysupgrade.bin 升级固件。';
       ctx.store.toast('已拦截不兼容的 .itb 镜像', 'danger');
       paint();
       return;
     }
-    if (!lo.endsWith('.bin')) { err = '仅支持 .bin 格式的路由器升级固件包'; paint(); return; }
+    if (!fwProf.exts.some((ext) => lo.endsWith(ext))) {
+      err = `仅支持 ${fwProf.hintLabel} 格式的路由器升级固件包`;
+      paint();
+      return;
+    }
     const sz = Number(file.size || 0);
     if (sz <= 0 || sz > OTA_MAX) {
       err = sz <= 0 ? '固件文件为空' : `固件大小 ${fmtBytes(sz)} 超过 64 MiB 安全上限`;
@@ -204,13 +230,13 @@ export function localFlashCard(ctx, ota, g, { flashLock = null, onLockChange = n
       host.appendChild(A(ok ? 'ok' : 'danger', ok ? '固件签名与机型兼容性校验通过' : '固件兼容性校验未通过', ok ? '已验证镜像完整且适配当前硬件，可安全升级。' : '当前镜像与本机硬件或分区不匹配，已拦截刷写。'));
       host.appendChild(kv([['固件文件', stg.filename || fName, MN_B], ['镜像大小', fmtBytes(stg.size_bytes || tot), MN], ['SHA-256', stg.sha256 || '--', MN_S], ['兼容机型', `${stg.board || ota.compatible || '--'}`, MN]]));
       if (stg.test_output && String(stg.test_output).trim()) {
-        host.appendChild(h('pre', { class: 'code-block', style: { maxHeight: '100px' } }, String(stg.test_output).trim()));
+        host.appendChild(h('pre', { class: 'code-block' }, String(stg.test_output).trim()));
       }
       host.appendChild(swRow('保留当前配置', '保留宽带账号、Wi-Fi 密码、端口转发及插件配置', chk));
       host.appendChild(
         h(
           'div',
-          { class: 'spread', style: { gap: '10px' } },
+          { class: 'spread' },
           mkB('取消并重选', '', async () => { await clrSrv(); stg = null; ph = 'idle'; err = ''; syncMutex('idle'); ctx.store.toast('已清除暂存固件', 'info'); paint(); }, { disabled: locked }),
           mkB('立即刷写并重启', 'btn-primary', confirmFlash, { disabled: !ok || dis })
         )
@@ -227,10 +253,10 @@ export function localFlashCard(ctx, ota, g, { flashLock = null, onLockChange = n
       { class: 'apk-dropzone soft-panel spread' },
       stk(
         2,
-        h('strong', { class: 't-sub' }, dis ? (locked ? '回放只读模式已锁定本地升级' : onlineLocked() ? '在线升级进行中，已锁定本地刷写' : '闪存只读保护已锁定刷写') : '拖放本地 .bin 固件包至此，或点击选择文件升级'),
+        h('strong', { class: 't-sub' }, dis ? (locked ? '回放只读模式已锁定本地升级' : onlineLocked() ? '在线升级进行中，已锁定本地刷写' : '闪存只读保护已锁定刷写') : `拖放本地 ${fwProf.hintLabel} 固件包至此，或点击选择文件升级`),
         hint('自动核验 SHA-256 指纹与机型分区兼容性（默认保留全部用户配置）')
       ),
-      mkB('选择本地固件 (.bin)', 'btn-primary', () => { if (!isDisabled()) fIn.click(); }, { disabled: dis })
+      mkB(`选择本地固件 (${fwProf.hintLabel})`, '', () => { if (!isDisabled()) fIn.click(); }, { disabled: dis })
     );
     if (!dis) {
       const hl = (on) => { dz.style.borderColor = on ? 'var(--accent)' : ''; dz.style.background = on ? 'var(--accent-soft)' : ''; };
@@ -257,12 +283,12 @@ export function localFlashCard(ctx, ota, g, { flashLock = null, onLockChange = n
       'div',
       { class: 'metric-cell' },
       hd(h('span', { class: 't-caption t-muted' }, hasDualSlot ? '备用回退分区' : '闪存分区与升级防损保护'), dot(hasDualSlot ? 'info' : 'ok')),
-      h('strong', { class: 'mono t-sub' }, hasDualSlot ? `FerroOS ${fVer(ota.backup_slot_version)}` : ota.layout_description || fTopo(ota.flash_topology)),
-      hint(ota.kernel_partition_bytes ? `内核分区上限 ${fmtBytes(ota.kernel_partition_bytes)}` : '内核分区上限未上报')
+      h('strong', { class: 'mono t-sub' }, hasDualSlot ? `FerroOS ${fVer(ota.backup_slot_version)}` : '双阶段防变砖安全刷写'),
+      hint([hasDualSlot ? null : (ota.layout_description || fTopo(ota.flash_topology)), ota.kernel_partition_bytes ? `内核分区上限 ${fmtBytes(ota.kernel_partition_bytes)}` : null].filter(Boolean).join(' · ') || '内核分区上限未上报')
     )
   );
 
-  wrap = C(hd(row(8, h('h3', null, '固件分区状态与本地升级 (.bin)'), bdg), null), stk(12, partitionTiles, fIn, host));
+  wrap = C(hd(row(8, h('h3', null, `固件分区状态与本地升级 ${fwProf.cardTag}`), bdg), null), stk(12, partitionTiles, fIn, host));
   wrap._uploadBusy = () => ph !== 'idle';
   wrap._syncLockUi = () => { if (ph !== 'flashing') paint(); };
   wrap._cleanup = () => {

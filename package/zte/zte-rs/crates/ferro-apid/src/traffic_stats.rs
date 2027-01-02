@@ -449,8 +449,13 @@ impl TrafficEngine {
     fn sample_at(&mut self, sysroot: Option<&Path>, now_sec: u64, now_mono_ms: u64) {
         let tz_offset = read_tz_offset_sec(sysroot);
         let iface_deltas = self.sample_interfaces(sysroot, now_mono_ms);
-        // Select primary WAN deltas (avoid double-counting pon + pppoe-wan + br-lan)
-        let (wan_drx, wan_dtx, wan_rx_bps, wan_tx_bps) = select_primary_wan_delta(&iface_deltas);
+        // Select primary/multi-WAN deltas using UCI bindings so physical WANs (`lan1`, `lan2`, `eth0`)
+        // are tracked without double-counting PPPoE bearer parents or falling back to `br-lan`.
+        let net_uci = fs::read_to_string(resolve_in_sysroot(sysroot, "/etc/config/network"))
+            .unwrap_or_default();
+        let bindings = crate::live_hw::parse_uci_wan_bindings(&net_uci);
+        let (wan_drx, wan_dtx, wan_rx_bps, wan_tx_bps) =
+            select_primary_wan_delta_with_uci(&iface_deltas, &bindings);
         if wan_rx_bps > self.peak_rx_bps {
             self.peak_rx_bps = wan_rx_bps;
             self.dirty = true;
@@ -1488,37 +1493,64 @@ fn iface_display_label(iface: &str) -> String {
     }
 }
 
+#[cfg(test)]
 fn select_primary_wan_delta(deltas: &[(String, u64, u64, u64, u64)]) -> (u64, u64, u64, u64) {
+    select_primary_wan_delta_with_uci(deltas, &crate::live_hw::UciWanBindings::default())
+}
+
+fn select_primary_wan_delta_with_uci(
+    deltas: &[(String, u64, u64, u64, u64)],
+    bindings: &crate::live_hw::UciWanBindings,
+) -> (u64, u64, u64, u64) {
     let has_pon_vlan = deltas.iter().any(|(s, _, _, _, _)| s.starts_with("pon."));
     let wan_vlan_bases: Vec<&str> = deltas
         .iter()
         .filter_map(|(s, _, _, _, _)| {
-            if s.starts_with("wan") {
+            let is_uci_wan = bindings.non_pppoe_wan_devs.iter().any(|d| d == s);
+            if s.starts_with("wan") || is_uci_wan {
                 s.split_once('.').map(|(base, _)| base)
             } else {
                 None
             }
         })
         .collect();
-    let pppoe_bases: Vec<&str> = deltas
+    let active_pppoe: Vec<&str> = deltas
         .iter()
-        .filter_map(|(s, _, _, _, _)| s.strip_prefix("pppoe-"))
+        .filter_map(|(s, _, _, _, _)| s.starts_with("pppoe-").then_some(s.as_str()))
         .collect();
+    let pppoe_bases: Vec<&str> = active_pppoe
+        .iter()
+        .filter_map(|s| s.strip_prefix("pppoe-"))
+        .collect();
+    let mut covered_lower: Vec<&str> = Vec::new();
+    for pname in &active_pppoe {
+        for (b_ppp, lower) in &bindings.pppoe_bindings {
+            if b_ppp == pname {
+                covered_lower.push(lower.as_str());
+                if let Some((base, _)) = lower.split_once('.') {
+                    covered_lower.push(base);
+                }
+            }
+        }
+    }
 
-    // Multi-WAN aware: sum all active PPPoE links + any non-PPPoE wan*/wan*.* links,
-    // NEVER summing a parent interface (`pon`, `wan`) together with its VLAN child (`pon.*`, `wan.*`).
+    // Multi-WAN aware: sum all active PPPoE links + non-PPPoE wan*/wan*.* + UCI-configured physical WANs,
+    // NEVER summing a parent interface (`pon`, `wan`, `lan1`) together with its PPPoE session or VLAN child.
     let mut found_wan = false;
     let mut rx = 0u64;
     let mut tx = 0u64;
     let mut rbps = 0u64;
     let mut tbps = 0u64;
     for (iface, dr, dt, rb, tb) in deltas {
+        let is_explicit_non_pppoe = bindings.non_pppoe_wan_devs.iter().any(|d| d == iface);
         let include = if iface.starts_with("pppoe-") {
             true
-        } else if iface.starts_with("wan") {
+        } else if iface.starts_with("wan") || is_explicit_non_pppoe {
             let base = iface.split_once('.').map(|(b, _)| b).unwrap_or(iface.as_str());
-            let covered_by_pppoe = pppoe_bases.iter().any(|&pb| pb == base);
-            let is_parent_with_vlan = !iface.contains('.') && wan_vlan_bases.iter().any(|&b| b == iface.as_str());
+            let covered_by_pppoe = pppoe_bases.iter().any(|&pb| pb == base)
+                || covered_lower.iter().any(|&ld| ld == iface.as_str());
+            let is_parent_with_vlan =
+                !iface.contains('.') && wan_vlan_bases.iter().any(|&b| b == iface.as_str());
             !covered_by_pppoe && !is_parent_with_vlan
         } else {
             false
@@ -2527,6 +2559,55 @@ ipv6 10 tcp 6 59 ESTABLISHED src=2001:db8:10::20 dst=2606:4700:4700::1111 sport=
         // Dual HashMap swap+clear preserves allocated capacity across ticks (0 mmap/munmap churn).
         assert!(eng2.prev_flows.capacity() > 0);
         assert!(eng2.scratch_ip_to_client.capacity() > 0);
+
+        // Case C: Hybrid PPPoE (`pon.41`) + physical DHCP WAN (`lan2`) sums without double-counting `pon.41` or `br-lan`.
+        let hybrid_uci = "\
+config interface 'wan'
+\toption device 'pon.41'
+\toption proto 'pppoe'
+config interface 'wan2'
+\toption device 'lan2'
+\toption proto 'dhcp'
+";
+        let hybrid_bindings = crate::live_hw::parse_uci_wan_bindings(hybrid_uci);
+        assert_eq!(
+            select_primary_wan_delta_with_uci(
+                &[
+                    ("pppoe-wan".to_string(), 1000, 400, 8000, 3200),
+                    ("pon.41".to_string(), 1000, 400, 8000, 3200),
+                    ("pon".to_string(), 1000, 400, 8000, 3200),
+                    ("lan2".to_string(), 500, 200, 4000, 1600),
+                    ("br-lan".to_string(), 9999, 9999, 99999, 99999),
+                ],
+                &hybrid_bindings,
+            ),
+            (1500, 600, 12000, 4800)
+        );
+
+        // Case D: Exact PPPoE matching ensures offline `wan2` (`pppoe` on `lan2.100`) never suppresses active `wanb` (`lan2`).
+        let wanb_uci = "\
+config interface 'wan'
+\toption device 'pon.41'
+\toption proto 'pppoe'
+config interface 'wan2'
+\toption device 'lan2.100'
+\toption proto 'pppoe'
+config interface 'wanb'
+\toption device 'lan2'
+\toption proto 'dhcp'
+";
+        let wanb_bindings = crate::live_hw::parse_uci_wan_bindings(wanb_uci);
+        assert_eq!(
+            select_primary_wan_delta_with_uci(
+                &[
+                    ("pppoe-wan".to_string(), 1000, 400, 8000, 3200),
+                    ("pon.41".to_string(), 1000, 400, 8000, 3200),
+                    ("lan2".to_string(), 500, 200, 4000, 1600),
+                ],
+                &wanb_bindings,
+            ),
+            (1500, 600, 12000, 4800)
+        );
 
         let _ = fs::remove_dir_all(&dir);
         let _ = fs::remove_dir_all(&dir2);

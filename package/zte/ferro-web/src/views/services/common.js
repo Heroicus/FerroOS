@@ -35,8 +35,6 @@ export const SM = 'btn btn-sm';
 export const PRI = 'btn btn-primary btn-sm';
 export const DNG = 'btn btn-danger btn-sm';
 export const GHO = 'btn btn-ghost btn-sm';
-export const REND = { justifyContent: 'flex-end', gap: '6px' };
-export const ACT_STYLE = { minHeight: '30px', padding: '0 12px' };
 
 export const arr = (v) => (Array.isArray(v) ? v : []);
 export const tr = (v) => String(v ?? '').trim();
@@ -45,7 +43,7 @@ export const up = (v) => tr(v).toUpperCase();
 export const el = (t, c, ...k) => h(t, c ? { class: c } : null, ...k);
 export const st = (...k) => el('div', 'stack', ...k);
 export const rw = (...k) => el('div', 'row', ...k);
-export const re = (...k) => h('div', { class: 'row sec-row-end', style: REND }, ...k);
+export const re = (...k) => h('div', { class: 'row-end row-sm sec-row-end' }, ...k);
 export const gr = (...k) => el('div', 'form-grid', ...k);
 export const mn = (t, b) => h(b ? 'strong' : 'span', { class: 'mono' }, t);
 export const mt = (t) => h('div', { class: 'hint' }, t);
@@ -77,7 +75,7 @@ export const on = (x, e, fn) => x.addEventListener(e, fn);
 export const loc = () => (typeof location !== 'undefined' ? location : {});
 export const kv = (...ps) => el('dl', 'kv-list', ...ps.flatMap(([k, v, m]) => [h('dt', null, k), h('dd', m ? { class: 'mono' } : null, v)]));
 export const pwdR = (x) => h('div', { class: 'svc-pwd-row' }, x, pwdEye(x, 'icon-btn'));
-export const head = (t, b, r, dtTone) => h('div', { class: 'spread', style: { width: '100%' } }, rw(h('h3', null, dtTone ? dot(dtTone) : null, t), b || null), r || null);
+export const head = (t, b, r, dtTone) => h('div', { class: 'spread w-full' }, rw(h('h3', null, dtTone ? dot(dtTone) : null, t), b || null), r || null);
 export const card = (t, b, r, ...body) => cd(head(t, b, r), body.length === 1 ? body[0] : st(...body));
 export const modal = (c, t, b, f) => c.store.openModal(t, b, f);
 export const goHash = (u) => () => { if (globalThis.location) globalThis.location.hash = u; };
@@ -134,7 +132,7 @@ export const gW = (c) => (isRep(c) ? (msg(c, '回放模式只读', 'warn'), fals
 export const getAll = (c, ...us) => Promise.allSettled(us.map((u) => c.api.get(u)))
   .then((rs) => rs.map((r) => (r.status === 'fulfilled' && r.value ? [1, r.value] : [0, r.reason])));
 
-export function chkOp(r, fb = '操作失败') {
+function chkOp(r, fb = '操作失败') {
   if (r && typeof r === 'object' && (r.ok === false || r.accepted === false || r.status === 'failed' || (r.exit_code != null && Number(r.exit_code) !== 0))) {
     throw new Error(r.message || r.error || r.output || r.stderr || `${fb} (${r.exit_code ?? 'err'})`);
   }
@@ -152,7 +150,7 @@ export const aBtn = (c, l, fn, o = {}) => h('button', {
   onClick: (ev) => { if (!gW(c)) { ev.preventDefault(); return; } return fn?.(ev); },
 }, l);
 
-export const actBtn = (c, l, fn, o = {}) => aBtn(c, l, fn, { style: ACT_STYLE, ...o });
+export const actBtn = (c, l, fn, o = {}) => aBtn(c, l, fn, o);
 export const errC = (t, e, retry) => card(t, bg('danger', '加载失败'), retry ? bt('重试', retry) : null, al('danger', `${t}读取失败`, eTxt(e)));
 
 export async function post(c, u, b, o = {}) {
@@ -216,14 +214,18 @@ export const busy = (c, fn, dis) => async (ev) => {
 
 // Local inspection only: prioritizes data-search-index (e.g. full domain list beyond 3 visible pills) + textContent.
 export function findRecords(view, label, state, key, onChange) {
-  const rows = [...(view.querySelectorAll?.('tbody > tr, article.svc-card') || [])];
-  if (!rows.length) return view;
-  const query = inp(state[key] || '', label, { type: 'search', 'aria-label': label }, 'input filter-input');
+  const live = (n) => n?.__ferroLive || n;
+  const initialRows = [...(live(view).querySelectorAll?.('tbody > tr, article.svc-card') || [])];
+  if (!initialRows.length) return view;
   const count = mn('');
-  const filter = () => {
-    const q = lo(query.value);
-    state[key] = query.value;
-    onChange?.(query.value);
+  const filter = (ev) => {
+    const liveQ = live(query);
+    const val = ev?.target?.value ?? liveQ.value ?? '';
+    const q = lo(val);
+    state[key] = val;
+    onChange?.(val);
+    const liveView = live(view);
+    const rows = [...(liveView.querySelectorAll?.('tbody > tr, article.svc-card') || [])];
     let hits = 0;
     for (const row of rows) {
       const idx = row.dataset?.searchIndex || row.getAttribute?.('data-search-index') || '';
@@ -231,23 +233,25 @@ export function findRecords(view, label, state, key, onChange) {
       row.hidden = Boolean(q && !hay.includes(q));
       if (!row.hidden) hits++;
     }
-    count.textContent = hits ? `${hits} / ${rows.length}` : '没有匹配记录';
+    live(count).textContent = hits ? `${hits} / ${rows.length}` : '没有匹配记录';
   };
-  on(query, 'input', filter);
+  const query = inp(state[key] || '', label, { type: 'search', 'aria-label': label, onInput: filter }, 'input filter-input');
   filter();
   return st(el('div', 'svc-query', query, count), view);
 }
 
-export const subHeaderBar = (title, subtitle, tabBar) => h('div', { class: 'svc-page-nav' },
-  h('div', { class: 'spread', style: { gap: '10px', flexWrap: 'wrap' } },
-    h('div', null,
-      h('strong', { class: 't-sub' }, title),
-      subtitle ? h('div', { class: 't-caption t-muted' }, subtitle) : null),
-    tabBar));
+export const subHeaderBar = (_title, subtitle, tabBar) => {
+  if (!tabBar && !subtitle) return null;
+  if (!tabBar) return h('div', { class: 'svc-page-nav' }, h('div', { class: 't-caption t-muted' }, subtitle));
+  return h('div', { class: 'svc-page-nav' },
+    h('div', { class: 'spread' },
+      tabBar,
+      subtitle ? h('span', { class: 't-caption t-muted' }, subtitle) : null));
+};
 
 export const isV4 = (s) => /^((25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.){3}(25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)$/.test(tr(s));
-export const v4U = (s) => tr(s).split('.').reduce((a, b) => ((a << 8) | Number(b)) >>> 0, 0);
-export const uV4 = (n) => `${(n >>> 24) & 255}.${(n >>> 16) & 255}.${(n >>> 8) & 255}.${n & 255}`;
+const v4U = (s) => tr(s).split('.').reduce((a, b) => ((a << 8) | Number(b)) >>> 0, 0);
+const uV4 = (n) => `${(n >>> 24) & 255}.${(n >>> 16) & 255}.${(n >>> 8) & 255}.${n & 255}`;
 export const maskBits = (m) => {
   if (!isV4(m)) return 0;
   let u = v4U(m), i = (~u) >>> 0, b = 0;

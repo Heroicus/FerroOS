@@ -120,7 +120,6 @@
 
 /* ── FerroGate Services Workbench (#services/gate) ──────────────────── */
 .fg-gate-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
-.fg-kpi-strip { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px; align-items: stretch; }
 .fg-engine-bar {
   display: flex; flex-direction: column; gap: 10px; padding: 13px 15px;
   border-radius: var(--r-lg); background: var(--el-1-card); border: 1px solid var(--el-1-border); box-shadow: var(--el-1-shadow);
@@ -192,7 +191,6 @@ button.fg-code-pill:hover { border-color: var(--accent); color: var(--accent); b
   .fg-engine-controls { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
 @media (max-width: 960px) {
-  .fg-kpi-strip { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .fg-workbench { grid-template-columns: minmax(0, 1fr); }
   .fg-lis-mobile-bar { display: flex; flex-direction: column; gap: 8px; }
   .fg-topo-shell { grid-template-columns: minmax(0, 1fr); }
@@ -212,7 +210,4 @@ button.fg-code-pill:hover { border-color: var(--accent); color: var(--accent); b
 @media (max-width: 480px) {
   .fg-topo-viewport, .fg-topo-svg { min-height: 340px; height: 340px; }
   .fg-topo-toolbar { padding: 8px 10px; }
-}
-@media (max-width: 319px) {
-  .fg-kpi-strip { grid-template-columns: minmax(0, 1fr); }
 }

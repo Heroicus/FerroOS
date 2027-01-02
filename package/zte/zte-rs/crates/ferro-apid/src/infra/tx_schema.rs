@@ -4,8 +4,6 @@
 //! All validators execute strictly in-memory against staged [`TxFileChange`] bundles BEFORE
 //! any target file or `/tmp/ferro-net-tx` state is written on disk (0 disk writes on error).
 
-#![allow(dead_code)]
-
 use std::fs;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::Path;

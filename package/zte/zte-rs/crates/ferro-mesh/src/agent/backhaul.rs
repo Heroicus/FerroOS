@@ -421,6 +421,19 @@ pub fn parse_sysfs_port_no(raw: &str) -> Option<u16> {
     }
 }
 
+pub fn is_wireless_or_virtual_port(root_prefix: &Path, name: &str) -> bool {
+    name == BH_IFNAME
+        || name == BH_WDS_AP_IFNAME
+        || name.starts_with("phy")
+        || name.starts_with("wlan")
+        || name.starts_with("zte-mld")
+        || root_prefix
+            .join("sys/class/net")
+            .join(name)
+            .join("phy80211")
+            .exists()
+}
+
 /// Resolves the wired bridge slave port where `ctrl_mac` was learned by reading
 /// `/sys/class/net/<bridge>/brforward` (zero-fork via `zwrt_netd::netlink`) and
 /// matching `port_no` against `/sys/class/net/<bridge>/brif/*/port_no`.
@@ -454,20 +467,7 @@ pub fn resolve_uplink_port_from_sysfs(
     let rd = fs::read_dir(&brif_dir).ok()?;
     for entry in rd.flatten() {
         let name = entry.file_name().to_string_lossy().to_string();
-        if name == BH_IFNAME
-            || name == BH_WDS_AP_IFNAME
-            || name.starts_with("phy")
-            || name.starts_with("wlan")
-        {
-            continue;
-        }
-        // Skip wireless ports if sysfs marks them as IEEE 802.11
-        if root_prefix
-            .join("sys/class/net")
-            .join(&name)
-            .join("phy80211")
-            .exists()
-        {
+        if is_wireless_or_virtual_port(root_prefix, &name) {
             continue;
         }
         let Ok(raw_pno) = fs::read_to_string(entry.path().join("port_no")) else {
@@ -617,11 +617,7 @@ impl BackhaulOps for SysBackhaulOps {
         };
         for entry in rd.flatten() {
             let name = entry.file_name().to_string_lossy().to_string();
-            if name == BH_IFNAME
-                || name == BH_WDS_AP_IFNAME
-                || name.starts_with("phy")
-                || name.starts_with("wlan")
-            {
+            if is_wireless_or_virtual_port(&self.root_prefix, &name) {
                 continue;
             }
             let ifindex = self.net_read_u32(&name, "ifindex").unwrap_or(0) as i32;

@@ -18,6 +18,9 @@ start_service() {
 
 reload_service() {
 	if [ -f /etc/npu-proxy/enabled ]; then
+		if [ -x /usr/sbin/ferro-npu-proxy ]; then
+			/usr/sbin/ferro-npu-proxy reload || return 1
+		fi
 		restart
 	else
 		stop

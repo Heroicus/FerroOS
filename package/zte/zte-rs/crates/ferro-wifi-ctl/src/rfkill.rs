@@ -148,23 +148,68 @@ fn restore_wlan_led(root: &Path) {
     }
 }
 
-fn trigger_wifi_reload(opts: &RfkillOptions) {
+fn wifi_down_and_up_with<F, S>(mut run_wifi: F, mut sleep_fn: S) -> Result<(), String>
+where
+    F: FnMut(&str) -> Result<i32, String>,
+    S: FnMut(std::time::Duration),
+{
+    let _ = run_wifi("down");
+    sleep_fn(std::time::Duration::from_secs(1));
+    match run_wifi("up") {
+        Ok(0) => Ok(()),
+        first => {
+            sleep_fn(std::time::Duration::from_secs(1));
+            match run_wifi("up") {
+                Ok(0) => Ok(()),
+                Ok(code) => Err(format!(
+                    "/sbin/wifi up failed after retry (first={first:?}, retry=exit {code})"
+                )),
+                Err(e) => Err(format!(
+                    "/sbin/wifi up failed after retry (first={first:?}, retry={e})"
+                )),
+            }
+        }
+    }
+}
+
+fn run_sbin_wifi(arg: &str) -> Result<i32, String> {
+    Command::new("/sbin/wifi")
+        .arg(arg)
+        .status()
+        .map(|s| s.code().unwrap_or(1))
+        .map_err(|e| format!("failed to execute /sbin/wifi {arg}: {e}"))
+}
+
+fn trigger_wifi_reload(opts: &RfkillOptions, mlo_active: bool) -> Result<(), String> {
     if opts.no_reload || opts.root != Path::new("/") {
-        return;
+        return Ok(());
+    }
+    if mlo_active {
+        return wifi_down_and_up_with(run_sbin_wifi, std::thread::sleep);
     }
     if let Ok(mut cli) = UbusClient::connect_default() {
         if cli
             .call("network", "reload", &JsonValue::Object(Vec::new()))
             .is_ok()
         {
-            return;
+            return Ok(());
         }
     }
-    let _ = Command::new("/sbin/wifi").arg("reload").status();
+    match run_sbin_wifi("reload")? {
+        0 => Ok(()),
+        code => Err(format!("/sbin/wifi reload exited with code {code}")),
+    }
 }
 
 /// Execute the rfkill button/switch action, returning the exact rc.button exit code (`0` or `2`).
 pub fn execute(opts: &RfkillOptions) -> Result<i32, String> {
+    execute_with_reload(opts, trigger_wifi_reload)
+}
+
+fn execute_with_reload<R>(opts: &RfkillOptions, mut reload_fn: R) -> Result<i32, String>
+where
+    R: FnMut(&RfkillOptions, bool) -> Result<(), String>,
+{
     if opts.board == "zte,g100-vid121" {
         if opts.action != "released" {
             return Ok(0);
@@ -225,16 +270,23 @@ pub fn execute(opts: &RfkillOptions) -> Result<i32, String> {
             .any(|dev| pkg.get(dev, "disabled") == Some("1"));
 
         if mlo_dis || any_radio_dis {
-            pkg.set("zte_wifi7_mlo", "disabled", "0");
+            // Avoid adding `option disabled '0'` to `zte_wifi7_mlo` if it wasn't disabled
+            // (preserving `zte-wifi7` owner SHA256 when only a bound radio had stale `disabled='1'`).
+            if mlo_dis {
+                pkg.set("zte_wifi7_mlo", "disabled", "0");
+            }
             for dev in &bound_devs {
                 pkg.delete_option(dev, "disabled");
             }
         } else {
             pkg.set("zte_wifi7_mlo", "disabled", "1");
         }
-        pkg.save_if_dirty()
+        let changed = pkg
+            .save_if_dirty()
             .map_err(|e| format!("failed to save wireless UCI: {e}"))?;
-        trigger_wifi_reload(opts);
+        if changed {
+            reload_fn(opts, true)?;
+        }
         return Ok(0);
     }
 
@@ -256,9 +308,12 @@ pub fn execute(opts: &RfkillOptions) -> Result<i32, String> {
     for r in &radio_names {
         pkg.set(r, "disabled", next_disabled);
     }
-    pkg.save_if_dirty()
+    let changed = pkg
+        .save_if_dirty()
         .map_err(|e| format!("failed to save wireless UCI: {e}"))?;
-    trigger_wifi_reload(opts);
+    if changed {
+        reload_fn(opts, mlo_mode)?;
+    }
     Ok(0)
 }
 
@@ -388,6 +443,18 @@ config wifi-iface 'zte_wifi7_mlo'
         let p2 = UciPackage::load(&root, "wireless").unwrap();
         assert_eq!(p2.get("zte_wifi7_mlo", "disabled"), Some("1"));
 
+        // 6. If zte_wifi7_mlo omits `disabled` while radio0 has stale `disabled='1'`,
+        //    re-enabling must NOT add `option disabled '0'` to zte_wifi7_mlo.
+        let mlo_nodis = "\
+config wifi-device 'radio0'\n\toption band '2g'\n\toption disabled '1'\n\n\
+config wifi-device 'radio1'\n\toption band '5g'\n\n\
+config wifi-iface 'zte_wifi7_mlo'\n\toption mlo '1'\n\tlist device 'radio0'\n\tlist device 'radio1'\n";
+        fs::write(root.join("etc/config/wireless"), mlo_nodis).unwrap();
+        assert_eq!(execute(&mk("released", "2", "")).unwrap(), 0);
+        let p3 = UciPackage::load(&root, "wireless").unwrap();
+        assert!(p3.get("zte_wifi7_mlo", "disabled").is_none());
+        assert!(p3.get("radio0", "disabled").is_none());
+
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -432,6 +499,83 @@ config wifi-device 'radio1'
         let p2 = UciPackage::load(&root, "wireless").unwrap();
         assert_eq!(p2.get("radio0", "disabled"), Some("0"));
         assert_eq!(p2.get("radio1", "disabled"), Some("0"));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn skips_noop_reload_and_retries_wifi_up_with_error_propagation() {
+        let root = temp_root("noop-reload");
+        fs::write(
+            root.join("etc/config/wireless"),
+            r#"config wifi-device 'radio0'
+	option band '2g'
+	option disabled '0'
+
+config wifi-device 'radio1'
+	option band '5g'
+	option disabled '0'
+"#,
+        )
+        .unwrap();
+
+        let sw_on = RfkillOptions {
+            action: "pressed".into(),
+            seen: 0,
+            btn_type: "switch".into(),
+            board: String::new(),
+            root: root.clone(),
+            no_reload: false,
+        };
+        let mut reload_calls = 0usize;
+        assert_eq!(
+            execute_with_reload(&sw_on, |_, _| {
+                reload_calls += 1;
+                Ok(())
+            })
+            .unwrap(),
+            0
+        );
+        assert_eq!(reload_calls, 0, "no-op UCI save must NOT trigger wifi reload");
+
+        // Actual change triggers reload once and propagates reload failure
+        let sw_off = RfkillOptions {
+            action: "released".into(),
+            ..sw_on.clone()
+        };
+        let err = execute_with_reload(&sw_off, |_, _| Err("wifi up failed".into())).unwrap_err();
+        assert!(err.contains("wifi up failed"));
+
+        // wifi_down_and_up_with: retries `up` once and succeeds if retry returns 0
+        let mut ops = Vec::new();
+        let mut up_attempts = 0u32;
+        wifi_down_and_up_with(
+            |arg| {
+                ops.push(arg.to_string());
+                if arg == "up" {
+                    up_attempts += 1;
+                    Ok(if up_attempts == 1 { 1 } else { 0 })
+                } else {
+                    Ok(0)
+                }
+            },
+            |_| {},
+        )
+        .unwrap();
+        assert_eq!(ops, vec!["down", "up", "up"]);
+
+        // wifi_down_and_up_with: propagates error if both `up` attempts fail
+        let mut ops_fail = Vec::new();
+        let fail_err = wifi_down_and_up_with(
+            |arg| {
+                ops_fail.push(arg.to_string());
+                Ok(if arg == "up" { 2 } else { 0 })
+            },
+            |_| {},
+        )
+        .unwrap_err();
+        assert_eq!(ops_fail, vec!["down", "up", "up"]);
+        assert!(fail_err.contains("failed after retry"));
 
         let _ = fs::remove_dir_all(&root);
     }

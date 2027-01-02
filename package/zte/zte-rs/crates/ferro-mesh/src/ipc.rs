@@ -556,6 +556,52 @@ fn node_may_get_profile(ctrl: &MeshController, nd: &NodeIr) -> bool {
     ctrl.state.peer_admitted(nd.al_mac)
 }
 
+fn apply_intent_params(state: &mut crate::controller::ControllerState, params: &JsonValue) -> bool {
+    let mut changed = false;
+    if let Some(s) = params.get_str("ssid").filter(|s| !s.is_empty()) {
+        state.intent.ssid = s.to_string();
+        changed = true;
+    }
+    if let Some(e) = params.get_str("encryption").filter(|s| !s.is_empty()) {
+        state.intent.akm_mask = AkmFlags::from_encryption_str(e);
+        changed = true;
+    }
+    if let Some(p) = params.get_str("passphrase") {
+        if !p.is_empty() || state.intent.akm_mask.is_open_or_owe() {
+            state.intent.passphrase = p.to_string();
+            changed = true;
+        }
+    }
+    if let Some(sc) = params.get_bool("smart_connect") {
+        state.roam_cfg.smart_connect = sc;
+        state.intent.split_band = !sc;
+        changed = true;
+    }
+    if let Some(s5) = params.get_str("ssid_5g") {
+        state.intent.ssid_5g = s5.to_string();
+        changed = true;
+    }
+    if let Some(e5) = params.get_str("encryption_5g") {
+        state.intent.akm_mask_5g = if e5.is_empty() {
+            AkmFlags::new(0)
+        } else {
+            AkmFlags::from_encryption_str(e5)
+        };
+        changed = true;
+    }
+    if let Some(p5) = params.get_str("passphrase_5g") {
+        if !p5.is_empty()
+            || !state.intent.split_band
+            || state.intent.akm_mask_5g.bits() == 0
+            || state.intent.akm_mask_5g.is_open_or_owe()
+        {
+            state.intent.passphrase_5g = p5.to_string();
+            changed = true;
+        }
+    }
+    changed
+}
+
 fn rpc_sync(ctrl: &mut MeshController, id: Option<u64>, params: &JsonValue) -> String {
     if ctrl.state.role == MeshRole::Agent {
         return rpc_error(id, -32001, "zmesh.sync registrar RPC rejected in agent role");
@@ -577,39 +623,12 @@ fn rpc_sync(ctrl: &mut MeshController, id: Option<u64>, params: &JsonValue) -> S
         only_idx = Some(idx);
     }
 
-    if let Some(s) = params.get_str("ssid").filter(|s| !s.is_empty()) {
-        ctrl.state.intent.ssid = s.to_string();
-    }
-    if let Some(e) = params.get_str("encryption").filter(|s| !s.is_empty()) {
-        ctrl.state.intent.akm_mask = AkmFlags::from_encryption_str(e);
-    }
-    if let Some(p) = params.get_str("passphrase") {
-        if !p.is_empty() || ctrl.state.intent.akm_mask.is_open_or_owe() {
-            ctrl.state.intent.passphrase = p.to_string();
-        }
-    }
-    if let Some(sc) = params.get_bool("smart_connect") {
-        ctrl.state.roam_cfg.smart_connect = sc;
-        ctrl.state.intent.split_band = !sc;
-    }
-    if let Some(s5) = params.get_str("ssid_5g") {
-        ctrl.state.intent.ssid_5g = s5.to_string();
-    }
-    if let Some(e5) = params.get_str("encryption_5g") {
-        ctrl.state.intent.akm_mask_5g = if e5.is_empty() {
-            AkmFlags::new(0)
-        } else {
-            AkmFlags::from_encryption_str(e5)
-        };
-    }
-    if let Some(p5) = params.get_str("passphrase_5g") {
-        if !p5.is_empty() || ctrl.state.intent.akm_mask_5g.is_open_or_owe() {
-            ctrl.state.intent.passphrase_5g = p5.to_string();
-        }
-    }
+    let _ = apply_intent_params(&mut ctrl.state, params);
 
+    let now_ms = monotonic_ms();
     ctrl.state.rebuild_fronthaul();
-    ctrl.state.reconcile_ft_state(monotonic_ms());
+    ctrl.state.renew_profile_loaded();
+    ctrl.state.reconcile_ft_state(now_ms);
     ctrl.state.intent.tx_id = ctrl.state.intent.tx_id.wrapping_add(1);
     ctrl.state.sync_count += 1;
 
@@ -648,6 +667,7 @@ fn rpc_sync(ctrl: &mut MeshController, id: Option<u64>, params: &JsonValue) -> S
         }
         if node_sent {
             dispatched += 1;
+            ctrl.state.reset_node_renew(i, now_ms);
         } else {
             failed += 1;
         }
@@ -1120,6 +1140,22 @@ fn exec_1905_node_action(
             if ctrl.state.role == MeshRole::Agent {
                 return Err(MeshError::Unsupported);
             }
+            if !node_may_get_profile(ctrl, &nd) {
+                return Err(MeshError::Msg("node is not admitted".to_string()));
+            }
+            if !nd.online {
+                return Err(MeshError::Msg("node offline".to_string()));
+            }
+            let now_ms = monotonic_ms();
+            if apply_intent_params(&mut ctrl.state, params) {
+                ctrl.state.rebuild_fronthaul();
+                ctrl.state.renew_profile_loaded();
+                ctrl.state.reconcile_ft_state(now_ms);
+            }
+            if !ctrl.state.profile_is_set() {
+                return Err(MeshError::Msg("no wifi profile set".to_string()));
+            }
+            ctrl.state.reset_node_renew(idx, now_ms);
             let ok = ctrl
                 .state
                 .send_autocfg_renew(nd.al_mac, &[BAND_24G, BAND_5G]);
@@ -1271,6 +1307,45 @@ fn rpc_node_action(ctrl: &mut MeshController, id: Option<u64>, params: &JsonValu
                 match exec_1905_node_action(ctrl, idx, act, params) {
                     Ok(()) => (true, String::new()),
                     Err(e) => (false, e.as_rpc_str().to_string()),
+                }
+            }
+            "wireless_sync" => {
+                if ctrl.state.role == MeshRole::Agent {
+                    (false, "unsupported".to_string())
+                } else if !node_may_get_profile(ctrl, &ctrl.state.nodes[idx]) {
+                    (false, "node is not admitted".to_string())
+                } else if !ctrl.state.nodes[idx].online {
+                    (false, "node offline".to_string())
+                } else {
+                    let now_ms = monotonic_ms();
+                    if apply_intent_params(&mut ctrl.state, params) {
+                        ctrl.state.rebuild_fronthaul();
+                        ctrl.state.renew_profile_loaded();
+                        ctrl.state.reconcile_ft_state(now_ms);
+                    }
+                    if !ctrl.state.profile_is_set() {
+                        (false, "no wifi profile set".to_string())
+                    } else {
+                        let act_ir = ActionIr {
+                            kind: ActionKind::WirelessSync,
+                            ..Default::default()
+                        };
+                        let mut nd_clone = ctrl.state.nodes[idx].clone();
+                        match ctrl.registry.exec_action(&mut ctrl.state, &mut nd_clone, &act_ir) {
+                            Ok(()) => {
+                                ctrl.state.nodes[idx] = nd_clone;
+                                ctrl.state.reset_node_renew(idx, now_ms);
+                                (true, String::new())
+                            }
+                            Err(MeshError::Unsupported) => {
+                                match exec_1905_node_action(ctrl, idx, act, params) {
+                                    Ok(()) => (true, String::new()),
+                                    Err(e) => (false, e.as_rpc_str().to_string()),
+                                }
+                            }
+                            Err(e) => (false, e.as_rpc_str().to_string()),
+                        }
+                    }
                 }
             }
             _ => {
@@ -1439,6 +1514,7 @@ fn rpc_debug_frames(ctrl: &MeshController, id: Option<u64>, params: &JsonValue) 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ir::ClientIr;
     use crate::wire_1905::{CmduWriter, CMDU_TOPO_RESPONSE, FLAG_LAST_FRAG, TLV_AL_MAC};
 
     #[test]
@@ -1542,6 +1618,68 @@ mod tests {
         );
         assert_eq!(rt.get("result").unwrap().get_bool("ok"), Some(false));
 
+        // 9b. zmesh.roam.trigger on local STA returns ok=false when hostapd returns FAIL
+        {
+            use std::os::unix::net::UnixDatagram;
+            use std::sync::atomic::{AtomicBool, Ordering};
+            use std::sync::Arc;
+            use std::thread;
+
+            let hapd_dir = dir.join("hapd");
+            let run_dir = dir.join("run");
+            fs::create_dir_all(&hapd_dir).unwrap();
+            fs::create_dir_all(&run_dir).unwrap();
+            let srv = UnixDatagram::bind(hapd_dir.join("phy0-ap0")).unwrap();
+            srv.set_read_timeout(Some(std::time::Duration::from_millis(100))).unwrap();
+            let stop = Arc::new(AtomicBool::new(false));
+            let stop2 = stop.clone();
+            let t = thread::spawn(move || {
+                let mut buf = [0u8; 4096];
+                while !stop2.load(Ordering::Relaxed) {
+                    let Ok((n, peer)) = srv.recv_from(&mut buf) else { continue };
+                    let Some(pp) = peer.as_pathname() else { continue };
+                    let cmd = std::str::from_utf8(&buf[..n]).unwrap_or("").trim();
+                    if cmd == "STATUS" {
+                        let _ = srv.send_to(b"state=ENABLED\nbssid[0]=02:aa:bb:cc:dd:01\nfreq=2437\n", pp);
+                    } else if cmd == "ATTACH" {
+                        let _ = srv.send_to(b"OK\n", pp);
+                    } else if cmd.starts_with("BSS_TM_REQ ") {
+                        let _ = srv.send_to(b"FAIL\n", pp);
+                    }
+                }
+            });
+            ctrl.state.run_dir = run_dir.display().to_string();
+            ctrl.state.hapd_dir = hapd_dir;
+            ctrl.state.probe_local_hapd();
+            ctrl.state.local_radios.push(RadioIr {
+                ifname: "phy1-ap0".into(),
+                bssid: [0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0x02],
+                band: 1,
+                channel: 36,
+                bw_mhz: 80,
+                present: true,
+                ..Default::default()
+            });
+            ctrl.state.local_clients.push(ClientIr {
+                mac: [0xa6, 0xb0, 0x4d, 0xf6, 0xae, 0xe1],
+                bssid: [0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0x01],
+                band: "2.4G".into(),
+                signal_dbm: -75,
+                ..Default::default()
+            });
+            let before_roam_events = ctrl.state.roam_events;
+            let rt_fail = call(
+                &mut ctrl,
+                r#"{"jsonrpc":"2.0","id":16,"method":"zmesh.roam.trigger","params":{"sta_mac":"a6:b0:4d:f6:ae:e1","dst_bssid":"02:aa:bb:cc:dd:02"}}"#,
+            );
+            let rr = rt_fail.get("result").unwrap();
+            assert_eq!(rr.get_bool("ok"), Some(false));
+            assert_eq!(rr.get_u64("frames_sent"), Some(0));
+            assert_eq!(ctrl.state.roam_events, before_roam_events);
+            stop.store(true, Ordering::Relaxed);
+            t.join().unwrap();
+        }
+
         // 12. zmesh.node.action (query + unbind)
         let aq = call(
             &mut ctrl,
@@ -1555,6 +1693,47 @@ mod tests {
         );
         assert_eq!(au.get("result").unwrap().get_bool("ok"), Some(true));
         assert_eq!(ctrl.state.nodes.len(), 0);
+
+        // 15. wireless_sync admission gate + inline credential injection + renew reset
+        ctrl.state.net.tx_capture = Some(Vec::new());
+        ctrl.state.pair_until_ms = 0;
+        ctrl.state.gate.wps_gate = true;
+        let unadmitted = [0x02, 0x99, 0x88, 0x77, 0x66, 0x55];
+        let uidx = ctrl.state.upsert_node(unadmitted, "zte_oem").unwrap();
+        ctrl.state.nodes[uidx].online = true;
+
+        let rej = call(
+            &mut ctrl,
+            r#"{"jsonrpc":"2.0","id":17,"method":"zmesh.node.action","params":{"al_mac":"02:99:88:77:66:55","action":"wireless_sync"}}"#,
+        );
+        let r_rej = rej.get("result").unwrap();
+        assert_eq!(r_rej.get_bool("ok"), Some(false));
+        assert_eq!(r_rej.get_str("error"), Some("node is not admitted"));
+        assert!(ctrl.state.net.tx_capture.as_ref().unwrap().is_empty());
+
+        ctrl.state.gate.enroll(unadmitted);
+        ctrl.state.node_ext[uidx].renew_bands = crate::controller::ZMESH_RENEW_BANDS;
+        let ok_ws = call(
+            &mut ctrl,
+            r#"{"jsonrpc":"2.0","id":18,"method":"zmesh.node.action","params":{"al_mac":"02:99:88:77:66:55","action":"wireless_sync","ssid":"MainMLO-Live","encryption":"sae-mixed","passphrase":"FreshPassword88"}}"#,
+        );
+        let r_ok = ok_ws.get("result").unwrap();
+        assert_eq!(r_ok.get_bool("ok"), Some(true));
+        assert_eq!(ctrl.state.intent.ssid, "MainMLO-Live");
+        assert_eq!(ctrl.state.intent.passphrase, "FreshPassword88");
+        assert_eq!(ctrl.state.node_ext[uidx].renew_bands, 0);
+        assert_eq!(ctrl.state.net.tx_capture.as_ref().unwrap().len(), 2);
+
+        // Switching back to smart_connect=true with empty passphrase_5g MUST clear old 5G secret
+        ctrl.state.intent.passphrase_5g = "OldSplit5GKey".to_string();
+        ctrl.state.intent.akm_mask_5g = AkmFlags::new(AkmFlags::PSK2);
+        let clear_5g = call(
+            &mut ctrl,
+            r#"{"jsonrpc":"2.0","id":19,"method":"zmesh.node.action","params":{"al_mac":"02:99:88:77:66:55","action":"wireless_sync","ssid":"MainMLO-Live","encryption":"sae-mixed","passphrase":"FreshPassword88","smart_connect":true,"ssid_5g":"","encryption_5g":"","passphrase_5g":""}}"#,
+        );
+        assert_eq!(clear_5g.get("result").unwrap().get_bool("ok"), Some(true));
+        assert!(ctrl.state.intent.passphrase_5g.is_empty());
+        assert!(!ctrl.state.intent.split_band);
 
         let _ = fs::remove_dir_all(&dir);
     }

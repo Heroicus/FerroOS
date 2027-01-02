@@ -39,6 +39,7 @@ struct ferro_wifi_ctx;
 #define FWK_RX_PM_UNKNOWN		0U
 #define FWK_RX_PM_AWAKE			1U
 #define FWK_RX_PM_SLEEP			2U
+#define FWK_RX_PM_NULL_SLEEP		3U
 
 #define FWK_R16_BACKOFF_LEVELS		4U
 #define FWK_PS_HOLD_LEVELS		3U

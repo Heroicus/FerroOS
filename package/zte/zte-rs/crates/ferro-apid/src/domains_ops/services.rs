@@ -404,7 +404,7 @@ fn section_macs(s: &UciSection) -> Vec<String> {
     out
 }
 
-fn parse_odhcpd_leases(raw: &str) -> Vec<(String, String, u64, String, String)> {
+pub(crate) fn parse_odhcpd_leases(raw: &str) -> Vec<(String, String, u64, String, String)> {
     // OpenWrt `/tmp/odhcpd.leases`: `# <iface> <duid> <iaid> <hostname> <ts> <id> <len> <ip6/prefix>...`
     let mut out = Vec::new();
     for line in raw.lines() {
@@ -3470,68 +3470,6 @@ fn handle_services_ddns_post_with_cfg(
     w.kv_str("name", &name);
     w.kv_str("action", &action);
     w.kv_bool("applied_live", live);
-    w.key("receipt");
-    receipt.write_json(&mut w);
-    w.end_obj();
-    HttpResponse::json(200, w.into_string())
-}
-
-pub fn handle_storage_overview(
-    sysroot: Option<&Path>,
-    board: &BoardCapabilities,
-) -> HttpResponse {
-    let fstab = parse_uci_file(&resolve_in_sysroot(sysroot, "/etc/config/fstab"));
-    let ksmbd = parse_uci_file(&resolve_in_sysroot(sysroot, "/etc/config/ksmbd"));
-    let mounts_raw = fs::read_to_string(resolve_in_sysroot(sysroot, "/proc/mounts")).unwrap_or_default();
-    let parts_raw = fs::read_to_string(resolve_in_sysroot(sysroot, "/proc/partitions")).unwrap_or_default();
-    let mdstat_raw = fs::read_to_string(resolve_in_sysroot(sysroot, "/proc/mdstat")).unwrap_or_default();
-
-    let shares: Vec<&UciSection> = ksmbd.iter().filter(|s| s.stype == "share").collect();
-    let receipt = build_read_receipt(
-        board,
-        !mounts_raw.is_empty() || !fstab.is_empty() || !ksmbd.is_empty(),
-        HwProgrammed::NotApplicable,
-        "USB/block storage partitions, mounts, SMB/ksmbd shares & mdraid state",
-    );
-
-    let mut w = JsonWriter::with_capacity(2048);
-    w.begin_obj();
-    write_board_header(&mut w, board);
-    w.key_arr("disks");
-    for line in parts_raw.lines().skip(2) {
-        let toks: Vec<&str> = line.split_ascii_whitespace().collect();
-        if toks.len() >= 4 && !toks[3].starts_with("mtd") && !toks[3].starts_with("ram") {
-            w.begin_obj();
-            w.kv_str("device", &format!("/dev/{}", toks[3]));
-            w.kv_u64("blocks_kib", toks[2].parse().unwrap_or(0));
-            w.end_obj();
-        }
-    }
-    w.end_arr();
-    w.key_arr("mounts");
-    for line in mounts_raw.lines() {
-        let toks: Vec<&str> = line.split_ascii_whitespace().collect();
-        if toks.len() >= 4 && (toks[1].starts_with("/mnt") || toks[0].starts_with("/dev/sd")) {
-            w.begin_obj();
-            w.kv_str("device", toks[0]);
-            w.kv_str("mountpoint", toks[1]);
-            w.kv_str("fstype", toks[2]);
-            w.kv_str("options", toks[3]);
-            w.end_obj();
-        }
-    }
-    w.end_arr();
-    w.key_arr("shares");
-    for s in &shares {
-        w.begin_obj();
-        w.kv_str("name", s.opt("name").unwrap_or(&s.name));
-        w.kv_str("path", s.opt("path").unwrap_or(""));
-        w.kv_bool("read_only", s.opt_bool("read_only", false));
-        w.kv_bool("guest_ok", s.opt_bool("guest_ok", false));
-        w.end_obj();
-    }
-    w.end_arr();
-    w.kv_str("mdstat", mdstat_raw.trim());
     w.key("receipt");
     receipt.write_json(&mut w);
     w.end_obj();

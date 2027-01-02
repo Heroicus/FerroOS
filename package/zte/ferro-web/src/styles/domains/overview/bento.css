@@ -1,23 +1,28 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
-/* FerroOS 6.5.0 — Overview Bento Grid, Hardware, Traffic, Wi-Fi, Ports, Clients & Apps */
+/* FerroOS 7.0.3 — Overview Golden 4-Row Bento & Native iOS Mobile App Architecture */
 
 .ov-bento {
   display: grid;
   grid-template-columns: minmax(0, 1fr);
-  gap: 12px;
+  gap: 16px;
   align-items: stretch;
   container: studio / inline-size;
 }
 .ov-bento > * { min-width: 0; }
+.ov-bento > .card { height: 100%; }
+.ov-bento > .card > .card-body { display: flex; flex-direction: column; }
 .ov-span-12 { grid-column: 1 / -1; }
+
+/* Mobile-only native components stay completely hidden on desktop */
+.ov-mob-hero,
+.ov-mob-hw-toggle,
+.ov-mob-bt-seg { display: none; }
 
 @container page (min-width: 920px) {
   .ov-bento { grid-template-columns: repeat(12, minmax(0, 1fr)); }
   .ov-topo-card { grid-column: span 12; }
   .ov-hardware { grid-column: span 6; }
   .ov-traffic-card { grid-column: span 6; }
-  .ov-wifi-card { grid-column: span 7; }
-  .ov-cmd-card { grid-column: span 5; }
   .ov-ports-slim-card { grid-column: span 12; }
   .ov-clients-card { grid-column: span 7; }
   .ov-apps-card { grid-column: span 5; }
@@ -50,16 +55,20 @@
   box-shadow: var(--seg-active-shadow);
 }
 
-/* Hardware Thermal Mini Strip */
+/* Hardware Thermal Mini Strip (Capability-driven: adapts cleanly to 1..N sensors) */
 .ov-thermal-strip {
-  display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 7px;
-  padding: 8px 10px; border-radius: var(--r-md); background: var(--el-1-well); border: 1px solid var(--el-1-border);
+  display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 104px), 1fr)); gap: 7px;
 }
-.ov-therm-tile { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
-.ov-therm-top { display: flex; align-items: baseline; justify-content: space-between; gap: 4px; font-size: var(--t-micro); }
+.ov-thermal-strip:empty { display: none; }
+.ov-therm-tile {
+  display: flex; flex-direction: column; gap: 5px; min-width: 0;
+  padding: 7px 10px; border-radius: var(--r-sm);
+  background: var(--el-1-well); border: 1px solid transparent;
+}
+.ov-therm-top { display: flex; align-items: baseline; justify-content: space-between; gap: 6px; font-size: var(--t-micro); }
 .ov-therm-lbl { color: var(--ink-3); white-space: nowrap; }
-.ov-therm-val { font-weight: var(--fw-semi); color: var(--ink-1); }
-.ov-therm-bar { height: 4px; border-radius: var(--r-pill); background: var(--bar-track); overflow: hidden; }
+.ov-therm-val { font-weight: 700; color: var(--ink-1); white-space: nowrap; }
+.ov-therm-bar { height: 3.5px; border-radius: var(--r-pill); background: var(--bar-track); overflow: hidden; }
 .ov-therm-bar > i { display: block; height: 100%; border-radius: var(--r-pill); transition: width 0.3s var(--spring); }
 
 /* Traffic Oscilloscope Card */
@@ -69,6 +78,12 @@
   position: absolute; inset: 6px 8px; pointer-events: none;
   display: flex; flex-direction: column; justify-content: space-between; align-items: flex-start;
   color: var(--ink-3);
+}
+.ov-chart-scale > span {
+  padding: 0 5px;
+  border-radius: 4px;
+  background: color-mix(in srgb, var(--el-1-well) 86%, transparent);
+  line-height: 1.3;
 }
 .ov-chart-guide { position: absolute; top: 6px; bottom: 6px; width: 1px; background: var(--accent-line); pointer-events: none; }
 .ov-chart-guide-h { position: absolute; left: 8px; right: 8px; height: 1px; background: var(--el-1-border); pointer-events: none; }
@@ -83,11 +98,11 @@
 .ov-tip-ts { color: var(--ink-3); }
 .ov-traffic-stats {
   display: flex; align-items: center; justify-content: space-between; gap: 8px 12px; flex-wrap: wrap;
-  padding: 7px 10px; border-radius: var(--r-sm); background: var(--el-1-well); border: 1px solid var(--el-1-border);
+  padding: 8px 12px; border-radius: var(--r-sm); background: var(--el-1-well); border: 1px solid transparent;
   font-size: var(--t-micro); color: var(--ink-3);
 }
 .ov-traffic-stat-item { display: inline-flex; align-items: center; gap: 5px; color: var(--ink-3); }
-.ov-traffic-stat-item strong { color: var(--ink-1); font-weight: var(--fw-semi); }
+.ov-traffic-stat-item strong { color: var(--ink-1); font-weight: 700; }
 .ov-sqm-bar {
   display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap;
   margin-top: auto; padding-top: 8px; border-top: 1px solid var(--el-1-hairline);
@@ -95,97 +110,705 @@
 .ov-sqm-label { font-size: var(--t-micro); font-weight: var(--fw-semi); color: var(--ink-3); white-space: nowrap; }
 .ov-sqm-pills { display: flex; align-items: center; gap: 5px; flex-wrap: wrap; }
 .ov-sqm-pill {
-  appearance: none; min-height: 28px; padding: 3px 10px; border-radius: var(--r-pill);
-  border: 1px solid var(--el-1-border); background: var(--el-1-well); color: var(--ink-2);
+  appearance: none; min-height: 28px; padding: 3px 11px; border-radius: var(--r-pill);
+  border: 1px solid transparent; background: var(--el-1-well); color: var(--ink-2);
   font-size: var(--t-micro); font-weight: var(--fw-med); cursor: pointer;
-  transition: background-color 0.14s ease, border-color 0.14s ease, color 0.14s ease;
+  transition: background-color 0.14s ease, border-color 0.14s ease, color 0.14s ease, box-shadow 0.16s ease;
 }
-.ov-sqm-pill:hover:not(:disabled) { border-color: var(--accent-line); color: var(--ink-1); }
-.ov-sqm-pill.active { background: var(--accent-soft); border-color: var(--accent); color: var(--accent); font-weight: var(--fw-semi); }
+.ov-sqm-pill:hover:not(:disabled) { background: var(--el-1-row-hover); color: var(--ink-1); }
+.ov-sqm-pill.active {
+  background: var(--accent-grad); border-color: transparent; color: var(--accent-on);
+  font-weight: var(--fw-semi); box-shadow: 0 4px 12px -4px rgba(20, 82, 245, 0.42);
+}
 
-/* Wi-Fi 7 & Quick Command Deck */
-.ov-wifi-hero {
-  display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;
-  padding: 10px 12px; border-radius: var(--r-md); background: var(--el-1-well); border: 1px solid var(--el-1-border);
-}
-.ov-wifi-ssid-wrap { display: flex; flex-direction: column; gap: 5px; min-width: 0; }
-.ov-wifi-ssid { font-size: 15px; font-weight: 700; color: var(--ink-1); overflow-wrap: anywhere; }
-.ov-wifi-sub { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
-.ov-wifi-bands { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 9px; }
-.ov-wifi-band-row {
-  display: flex; flex-direction: column; gap: 5px; padding: 10px 12px;
-  border-radius: var(--r-md); background: var(--el-1-row); border: 1px solid var(--el-1-border);
-}
-.ov-wifi-band-top { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
-.ov-wifi-band-name { display: inline-flex; align-items: center; gap: 6px; font-size: var(--t-caption); font-weight: var(--fw-semi); color: var(--ink-1); }
-.ov-wifi-band-meta { font-size: var(--t-micro); color: var(--ink-2); }
+/* Wi-Fi QR Code Modal Primitives */
 .ov-qr-modal-box { display: flex; flex-direction: column; align-items: center; gap: 10px; text-align: center; }
 .ov-qr-frame { padding: 12px; border-radius: var(--r-md); background: #FFFFFF; border: 1px solid var(--el-1-border); display: inline-flex; }
-
-.ov-cmd-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; height: 100%; }
-.ov-cmd-tile {
-  position: relative; appearance: none; display: flex; align-items: center; gap: 10px;
-  padding: 11px 12px; border-radius: var(--r-md); border: 1px solid var(--el-1-border);
-  background: var(--el-1-row); color: var(--ink-1); text-align: left; cursor: pointer; min-width: 0;
-  transition: background-color 0.14s ease, border-color 0.14s ease, transform 0.14s ease;
-}
-.ov-cmd-tile:hover { background: var(--el-1-row-hover); border-color: var(--accent-line); transform: translateY(-1px); }
-.ov-cmd-ic {
-  width: 34px; height: 34px; border-radius: var(--r-sm); flex: none;
-  display: grid; place-items: center; background: var(--accent-soft); color: var(--accent);
-}
-.ov-cmd-ic.is-ok { background: var(--ok-soft); color: var(--ok-text); }
-.ov-cmd-ic.is-warn { background: var(--warn-soft); color: var(--warn-text); }
-.ov-cmd-txt { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
-.ov-cmd-title { font-size: var(--t-caption); font-weight: var(--fw-semi); color: var(--ink-1); }
-.ov-cmd-sub { font-size: var(--t-micro); color: var(--ink-3); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.ov-cmd-ota-dot { position: absolute; top: 8px; right: 8px; width: 8px; height: 8px; border-radius: 50%; background: var(--danger); }
 
 /* Ports Tile Extras */
 .ov-port-top { display: flex; align-items: center; justify-content: space-between; width: 100%; padding: 0 3px; }
 .ov-port-ic { display: grid; place-items: center; }
-.ov-port-rate { font-size: var(--t-micro); color: var(--accent); font-weight: var(--fw-semi); }
+.ov-port-rate { font-size: var(--t-micro); color: var(--accent); font-weight: 700; }
 
-/* Clients & Apps Summary Cards */
-.ov-cli-cell { display: flex; align-items: center; gap: 8px; min-width: 0; }
-.ov-cli-name { font-weight: var(--fw-semi); color: var(--ink-1); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 180px; }
-.ov-cli-ip, .ov-cli-sub { font-size: var(--t-micro); color: var(--ink-3); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.ov-cli-ops { display: inline-flex; align-items: center; gap: 5px; justify-content: flex-end; }
-.ov-cli-op-btn {
-  appearance: none; min-height: 28px; padding: 3px 9px; border-radius: var(--r-xs);
-  border: 1px solid var(--el-1-border); background: var(--el-1-well); color: var(--ink-2);
-  font-size: var(--t-micro); font-weight: var(--fw-med); cursor: pointer; white-space: nowrap;
+/* Clients & Apps Summary Cards (Shakuro / Virgin Clean Table & Borderless Activity List) */
+.ov-clients-card .table-wrap { overflow-x: auto; }
+.ov-clients-table th {
+  background: transparent; border-bottom: 1px solid var(--el-1-hairline);
+  padding: 7px 6px 9px; color: var(--ink-3); font-weight: var(--fw-med);
 }
-.ov-cli-op-btn:hover:not(:disabled) { border-color: var(--accent-line); color: var(--accent); }
-.ov-cli-op-btn.is-vip { background: var(--warn-soft); border-color: var(--warn-line); color: var(--warn-text); font-weight: var(--fw-semi); }
-.ov-cli-op-btn.is-lim { background: var(--accent-soft); border-color: var(--accent-line); color: var(--accent); font-weight: var(--fw-semi); }
+.ov-clients-table td { padding: 9px 6px; border-bottom: 1px solid var(--el-1-hairline); }
+.ov-clients-table th:first-child,
+.ov-clients-table td:first-child { padding-left: 2px; }
+.ov-clients-table th:last-child,
+.ov-clients-table td:last-child { padding-right: 2px; }
+.ov-clients-table .sig-wrap { gap: 4px; }
+.ov-cli-cell { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.ov-cli-name { font-weight: 650; color: var(--ink-1); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 136px; }
+.ov-cli-ip, .ov-cli-sub { font-size: var(--t-micro); color: var(--ink-3); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ov-cli-rate { font-weight: 700; color: var(--ink-1); }
+.ov-cli-ops { display: inline-flex; align-items: center; gap: 4px; justify-content: flex-end; flex-wrap: nowrap; }
+.ov-cli-op-btn {
+  appearance: none; display: inline-flex; align-items: center; justify-content: center;
+  min-height: 26px; padding: 2px 8px; border-radius: var(--r-pill);
+  border: 1px solid transparent; background: var(--el-1-well); color: var(--ink-3);
+  font-size: var(--t-micro); font-weight: var(--fw-med); cursor: pointer; white-space: nowrap;
+  transition: background-color 0.14s ease, color 0.14s ease, border-color 0.14s ease;
+}
+.ov-cli-ops .ov-cli-op-btn:last-child { min-width: 56px; }
+.ov-cli-op-btn:hover:not(:disabled) { background: var(--accent-soft); color: var(--accent); }
+.ov-cli-op-btn.is-vip { background: var(--warn-soft); border-color: transparent; color: var(--warn-text); font-weight: var(--fw-semi); }
+.ov-cli-op-btn.is-lim { background: var(--accent-soft); border-color: transparent; color: var(--accent); font-weight: var(--fw-semi); }
 .ov-client-row { cursor: pointer; }
 
-.ov-apps-activity-list { display: flex; flex-direction: column; gap: 7px; }
+.ov-apps-activity-list { display: flex; flex-direction: column; gap: 4px; }
 .ov-app-act-row { display: flex; align-items: center; gap: 6px; min-width: 0; }
 .ov-app-activity-row {
-  appearance: none; flex: 1 1 0; min-width: 0; display: flex; align-items: center; gap: 9px;
-  padding: 7px 10px; border-radius: var(--r-sm); border: 1px solid var(--el-1-border);
-  background: var(--el-1-row); color: var(--ink-1); text-align: left; cursor: pointer;
-  transition: background-color 0.14s ease, border-color 0.14s ease;
+  appearance: none; flex: 1 1 0; min-width: 0; display: flex; align-items: center; gap: 10px;
+  padding: 9px 10px; border-radius: var(--r-md); border: 1px solid transparent;
+  background: transparent; color: var(--ink-1); text-align: left; cursor: pointer;
+  transition: background-color 0.15s ease, box-shadow 0.18s ease;
 }
-.ov-app-activity-row:hover { background: var(--el-1-row-hover); border-color: var(--accent-line); }
+.ov-app-activity-row:hover { background: var(--el-1-well); }
 .ov-app-tile-icon { flex: none; display: inline-flex; }
-.ov-app-activity-main { flex: 1 1 0; min-width: 0; display: flex; flex-direction: column; gap: 4px; }
-.ov-app-activity-top { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; min-width: 0; }
-.ov-app-activity-title { display: inline-flex; align-items: center; gap: 6px; min-width: 0; overflow: hidden; }
-.ov-app-tile-name { font-size: var(--t-caption); font-weight: var(--fw-semi); color: var(--ink-1); white-space: nowrap; }
-.ov-app-dev-tag { display: inline-flex; align-items: center; gap: 3px; font-size: var(--t-micro); color: var(--ink-3); min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.ov-app-rate { flex: none; font-size: var(--t-micro); font-weight: var(--fw-semi); color: var(--ink-2); }
+.ov-app-activity-main { flex: 1 1 0; min-width: 0; display: flex; flex-direction: column; gap: 5px; }
+.ov-app-activity-top { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; min-width: 0; }
+.ov-app-activity-title { display: inline-flex; align-items: center; gap: 6px; min-width: 0; flex: 1 1 0; overflow: hidden; }
+.ov-app-tile-name { font-size: var(--t-body); font-weight: 650; color: var(--ink-1); white-space: nowrap; flex: none; }
+.ov-app-dev-tag { display: inline-flex; align-items: center; gap: 3px; font-size: var(--t-micro); color: var(--ink-3); min-width: 0; flex: 1 1 0; overflow: hidden; }
+.ov-app-owner { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ov-app-extra { flex: none; white-space: nowrap; }
+.ov-app-rate { flex: none; font-size: var(--t-caption); font-weight: 700; color: var(--ink-1); white-space: nowrap; }
 .ov-app-meter-bar { height: 4px; border-radius: var(--r-pill); background: var(--bar-track); overflow: hidden; }
-.ov-app-meter-bar > i { display: block; height: 100%; border-radius: var(--r-pill); background: var(--accent); transition: width 0.3s var(--spring); }
+.ov-app-meter-bar > i { display: block; height: 100%; border-radius: var(--r-pill); background: var(--accent-grad); transition: width 0.3s var(--spring); }
 .ov-modal-hero { padding: 10px 12px; border-radius: var(--r-md); background: var(--el-1-well); border: 1px solid var(--el-1-border); }
 .ov-modal-hero-txt { min-width: 0; flex: 1; }
 
+/* ============================================================================
+ * Native iOS Router App Mobile Experience (<= 768px)
+ * Virgin Airy Glass Hero + Horizontal Mini Flight Chain + Collapsible Multi-WAN
+ * + 3-Col Micro Hardware Card + Horizontal Scroll Ports + Segmented Bottom Card
+ * ============================================================================ */
 @media (max-width: 768px) {
+  .ov-bento { gap: 12px; }
+
+  /* Replace tall vertical desktop topology with dedicated native App Hero */
+  .ov-topo-card { display: none !important; }
+
+  /* 1. Native App Hero Cockpit */
+  .ov-mob-hero {
+    display: flex;
+    flex-direction: column;
+    gap: 11px;
+    padding: 14px 14px 12px;
+    border-radius: 18px;
+  }
+  .ov-mob-top {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    min-width: 0;
+  }
+  .ov-mob-status {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+    font-size: var(--t-caption);
+    font-weight: 700;
+    color: var(--ink-1);
+    overflow: hidden;
+  }
+  .ov-mob-status > span:not(.ov-mob-model) { white-space: nowrap; flex: none; }
+  .ov-mob-model {
+    font-size: var(--t-micro);
+    font-weight: var(--fw-med);
+    color: var(--ink-3);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    padding-left: 6px;
+    border-left: 1px solid var(--el-1-border);
+  }
+  .ov-mob-audit-btn {
+    appearance: none;
+    flex: none;
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+    min-height: 28px;
+    padding: 0 10px;
+    border: 0;
+    border-radius: var(--r-pill);
+    background: var(--accent-soft);
+    color: var(--accent);
+    font-size: var(--t-micro);
+    font-weight: var(--fw-semi);
+    white-space: nowrap;
+    cursor: pointer;
+  }
+  .ov-mob-audit-btn[data-tone="warn"] { background: var(--warn-soft); color: var(--warn-text); }
+  .ov-mob-audit-btn[data-tone="danger"] { background: var(--danger-soft); color: var(--danger-text); }
+
+  .ov-mob-alert { width: 100%; }
+  .ov-mob-alert .alert {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding: 5px 10px;
+    border-radius: var(--r-sm);
+    font-size: var(--t-micro);
+    line-height: 1.35;
+    min-width: 0;
+  }
+  /* Hero JS already deduplicates the prefix; keep alert text sleek single-line with ellipsis */
+  .ov-mob-alert .alert-title,
+  .ov-mob-alert .alert-body {
+    margin: 0;
+    min-width: 0;
+    font-size: var(--t-micro);
+    font-weight: var(--fw-med);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .ov-mob-alert .alert-body:empty { display: none; }
+
+  /* Hero Dual Large Throughput Readout */
+  .ov-mob-rates {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 0;
+    padding: 2px 0;
+  }
+  .ov-mob-rate-col {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    min-width: 0;
+  }
+  .ov-mob-rate-col.is-up {
+    padding-left: 14px;
+    border-left: 1px solid var(--el-1-hairline);
+  }
+  .ov-mob-rate-lbl {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    font-size: var(--t-micro);
+    font-weight: var(--fw-med);
+    color: var(--ink-3);
+  }
+  .ov-mob-rate-col.is-dn .ov-mob-rate-lbl { color: var(--accent); }
+  .ov-mob-rate-col.is-up .ov-mob-rate-lbl { color: var(--ok-text); }
+  .ov-mob-rate-val {
+    display: inline-flex;
+    align-items: baseline;
+    gap: 4px;
+    min-width: 0;
+    line-height: 1.08;
+  }
+  .ov-mob-rate-val b {
+    font-size: 27px;
+    font-weight: 750;
+    letter-spacing: -0.04em;
+    color: var(--ink-1);
+    font-variant-numeric: tabular-nums;
+  }
+  .ov-mob-rate-val span {
+    font-size: var(--t-micro);
+    font-weight: var(--fw-med);
+    color: var(--ink-3);
+  }
+
+  /* Dynamic Micro KPIs (3 or 4 items adapt evenly) */
+  .ov-mob-kpis {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(0, 1fr));
+    gap: 6px;
+    padding: 8px 6px;
+    border-radius: var(--r-md);
+    background: var(--el-1-well);
+  }
+  .ov-mob-kpi {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 2px;
+    min-width: 0;
+    text-align: center;
+  }
+  .ov-mob-kpi span { font-size: var(--t-micro); color: var(--ink-3); white-space: nowrap; }
+  .ov-mob-kpi strong {
+    font-size: 13.5px;
+    font-weight: 700;
+    letter-spacing: -0.02em;
+    color: var(--ink-1);
+    white-space: nowrap;
+    max-width: 100%;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  /* Ultra-Compact Horizontal 1-Line Mini Flight-Route Chain (~64px) */
+  .ov-mob-chain {
+    appearance: none;
+    width: 100%;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 4px;
+    padding: 9px 10px;
+    border: 1px solid var(--el-1-hairline);
+    border-radius: var(--r-md);
+    background: var(--el-1-well);
+    color: var(--ink-1);
+    cursor: pointer;
+    text-align: center;
+  }
+  .ov-mc-node {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 4px;
+    min-width: 0;
+    flex: none;
+  }
+  .ov-mc-ic {
+    width: 30px;
+    height: 30px;
+    border-radius: 50%;
+    display: inline-grid;
+    place-items: center;
+    background: var(--accent-soft);
+    color: var(--accent);
+  }
+  .ov-mc-ic svg { width: 15px; height: 15px; display: block; }
+  .ov-mc-node.is-wan[data-tone="ok"] .ov-mc-ic,
+  .ov-mc-node.is-pon[data-tone="ok"] .ov-mc-ic { background: var(--ok-soft); color: var(--ok-text); }
+  .ov-mc-node.is-wan[data-tone="warn"] .ov-mc-ic,
+  .ov-mc-node.is-pon[data-tone="warn"] .ov-mc-ic { background: var(--warn-soft); color: var(--warn-text); }
+  .ov-mc-node.is-wan[data-tone="danger"] .ov-mc-ic,
+  .ov-mc-node.is-pon[data-tone="danger"] .ov-mc-ic { background: var(--danger-soft); color: var(--danger-text); }
+  .ov-mc-node.is-core .ov-mc-ic {
+    width: 34px;
+    height: 34px;
+    background: var(--accent-grad);
+    color: #FFFFFF;
+    box-shadow: 0 5px 14px -3px rgba(20, 82, 245, 0.38);
+  }
+  .ov-mc-node.is-core .ov-mc-ic svg { width: 17px; height: 17px; color: #FFFFFF; }
+  .ov-mc-node > span:last-child {
+    font-size: var(--t-micro);
+    font-weight: var(--fw-med);
+    color: var(--ink-2);
+    max-width: 72px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    line-height: 1.2;
+  }
+  .ov-mc-node.is-core > span:last-child {
+    font-weight: 700;
+    color: var(--ink-1);
+    max-width: 98px;
+  }
+  .ov-mc-line {
+    position: relative;
+    flex: 1 1 10px;
+    min-width: 8px;
+    height: 0;
+    margin-bottom: 16px;
+    border-top: 2px dashed rgba(29, 91, 245, 0.30);
+  }
+  .ov-mc-line::after {
+    content: "";
+    position: absolute;
+    left: 50%;
+    top: -1px;
+    transform: translate(-50%, -50%);
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    background: var(--el-1-card);
+    border: 2.5px solid var(--accent);
+  }
+  .ov-mc-line.is-ok::after { border-color: var(--ok); }
+  .ov-mc-line.is-warn::after { border-color: var(--warn); }
+  .ov-mc-tail {
+    flex: none;
+    display: inline-flex;
+    align-items: center;
+    padding: 4px 8px;
+    margin-bottom: 16px;
+    border-radius: var(--r-pill);
+    background: var(--el-1-card);
+    border: 1px solid var(--el-1-border);
+    font-size: var(--t-micro);
+    font-weight: 700;
+    color: var(--accent);
+    white-space: nowrap;
+  }
+
+  /* Single-Row Dynamic Quick Access Strip (adapts cleanly to 1..3 pills) */
+  .ov-mob-pills {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(0, 1fr));
+    gap: 7px;
+  }
+  .ov-mob-pills:empty { display: none; }
+  .ov-mob-pill {
+    appearance: none;
+    display: grid;
+    grid-template-columns: 24px minmax(0, 1fr);
+    grid-template-rows: auto auto;
+    align-items: center;
+    column-gap: 7px;
+    row-gap: 1px;
+    min-width: 0;
+    min-height: 46px;
+    padding: 6px 8px;
+    border-radius: var(--r-md);
+    border: 1px solid var(--el-1-border);
+    background: var(--el-1-card);
+    color: var(--ink-1);
+    text-align: left;
+    cursor: pointer;
+    box-shadow: 0 2px 10px -4px rgba(15, 35, 95, 0.06);
+  }
+  :root[data-theme="dark"] .ov-mob-pill { background: #162236; }
+  .ov-mp-ic {
+    grid-column: 1;
+    grid-row: 1 / 3;
+    width: 24px;
+    height: 24px;
+    border-radius: 50%;
+    flex: none;
+    display: inline-grid;
+    place-items: center;
+    background: var(--accent-soft);
+    color: var(--accent);
+  }
+  .ov-mp-ic svg { width: 13px; height: 13px; }
+  .ov-mob-pill.is-wired .ov-mp-ic { background: var(--ok-soft); color: var(--ok-text); }
+  .ov-mob-pill.is-sec .ov-mp-ic { background: var(--cyan-soft); color: var(--cyan); }
+  .ov-mp-lbl {
+    grid-column: 2;
+    grid-row: 1;
+    font-size: var(--t-micro);
+    font-weight: var(--fw-med);
+    color: var(--ink-3);
+    line-height: 1.25;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .ov-mp-val {
+    grid-column: 2;
+    grid-row: 2;
+    font-size: 13px;
+    font-weight: 700;
+    color: var(--ink-1);
+    line-height: 1.25;
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  /* Compact Single-Line Collapsible Multi-WAN Rows inside Hero */
+  .ov-mob-wans {
+    display: flex;
+    flex-direction: column;
+    border-top: 1px solid var(--el-1-hairline);
+    padding-top: 6px;
+    gap: 2px;
+  }
+  .ov-mob-wans:empty { display: none; }
+  .ov-mob-wan-row { border-radius: var(--r-sm); overflow: hidden; }
+  .ov-mob-wan-sum {
+    list-style: none;
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    min-height: 34px;
+    padding: 4px 4px;
+    cursor: pointer;
+    font-size: var(--t-micro);
+    user-select: none;
+  }
+  .ov-mob-wan-sum::-webkit-details-marker { display: none; }
+  .ov-mw-name { font-weight: 700; color: var(--ink-1); flex: none; min-width: 40px; }
+  .ov-mw-ip {
+    flex: 1 1 auto;
+    min-width: 0;
+    color: var(--ink-2);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .ov-mw-st {
+    flex: none;
+    font-weight: var(--fw-semi);
+    color: var(--warn-text);
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    white-space: nowrap;
+  }
+  .ov-mw-st.is-up { color: var(--ok-text); }
+  .ov-mw-st::after {
+    content: "";
+    width: 6px;
+    height: 6px;
+    border-right: 1.5px solid var(--ink-3);
+    border-bottom: 1.5px solid var(--ink-3);
+    transform: rotate(45deg);
+    margin-bottom: 2px;
+    transition: transform 0.16s ease;
+  }
+  .ov-mob-wan-row[open] .ov-mw-st::after { transform: rotate(-135deg); margin-bottom: -2px; }
+  .ov-mob-wan-detail {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 6px 10px;
+    padding: 8px 10px;
+    margin: 2px 0 6px;
+    border-radius: var(--r-sm);
+    background: var(--el-1-well);
+    font-size: var(--t-micro);
+  }
+  .ov-mw-d-row { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+  .ov-mw-d-row .ov-wan-val { font-size: var(--t-micro); }
+
+  /* 2. Traffic Card Mobile Slimming (Hero already owns big live numbers; placed right under Hero) */
+  .ov-traffic-card { order: 1; }
+  .ov-hardware { order: 2; }
+  .ov-ports-slim-card { order: 3; }
+  .ov-mob-bt-seg { order: 4; }
+  .ov-clients-card, .ov-apps-card { order: 5; }
+  .ov-traffic-card > .card-head { min-height: 40px; padding: 8px 13px; }
+  .ov-traffic-card > .card-body { padding: 10px 12px 12px; }
+  .ov-traffic-card .ov-speed-pair { display: none; }
+  .ov-traffic-card .chart-box { height: 104px; }
+  .ov-traffic-card .ov-traffic-stats { padding: 6px 9px; gap: 3px 10px; }
+  .ov-traffic-card .ov-sqm-bar { flex-direction: column; align-items: stretch; gap: 5px; padding-top: 6px; }
+  .ov-traffic-card .ov-sqm-label { display: none; }
+  .ov-traffic-card .ov-sqm-pills {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 5px;
+    width: 100%;
+  }
+  .ov-traffic-card .ov-sqm-pill {
+    min-height: 34px;
+    padding: 4px 4px;
+    text-align: center;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  /* 3. Hardware Card Mobile Slimming (<= 145px collapsed; 1-row 3-col micro rings + expandable summary) */
+  .ov-hardware > .card-body { padding: 10px 12px; }
+  .ov-hardware .gauge-panel { gap: 8px; }
+  .ov-hardware .gauge-panel:not(.is-expanded) .ring-grid {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 7px;
+  }
+  .ov-hardware .gauge-panel:not(.is-expanded) .gauge-cpu {
+    grid-column: auto;
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: auto auto;
+    grid-template-areas: "title" "ring";
+    justify-items: center;
+    row-gap: 4px;
+  }
+  .ov-hardware .gauge-panel:not(.is-expanded) .gauge-button {
+    --dial: 32px;
+    padding: 8px 5px;
+    gap: 4px;
+    justify-items: center;
+    text-align: center;
+  }
+  .ov-hardware .gauge-panel:not(.is-expanded) .ring-gauge { gap: 6px; }
+  .ov-hardware .gauge-panel:not(.is-expanded) .ring-number,
+  .ov-hardware .gauge-panel:not(.is-expanded) .gauge-cpu .ring-number { font-size: 17px; }
+  .ov-hardware .gauge-panel:not(.is-expanded) .gauge-note { display: none; }
+  .ov-hardware[data-mob-hw-open="1"] .gauge-panel:not(.is-expanded) .gauge-note {
+    display: block;
+    text-align: center;
+    font-size: var(--t-micro);
+  }
+  .ov-hardware:not([data-mob-hw-open="1"]) .cpu-cores,
+  .ov-hardware:not([data-mob-hw-open="1"]) .ov-thermal-strip,
+  .ov-hardware:not([data-mob-hw-open="1"]) .engine-row { display: none; }
+  .ov-hardware[data-mob-hw-open="1"] .gauge-panel:not(.is-expanded) .gauge-cpu {
+    grid-column: 1 / -1;
+    grid-template-columns: auto minmax(0, 1fr);
+    grid-template-areas: "title note" "ring ring" "cores cores";
+    justify-items: start;
+    text-align: left;
+    padding: 10px 11px;
+  }
+  .ov-hardware[data-mob-hw-open="1"] .gauge-panel:not(.is-expanded) .gauge-cpu > .cpu-cores {
+    margin-left: 0;
+    padding-left: 0;
+    padding-top: 8px;
+    border-left: 0;
+    border-top: 1px solid var(--el-1-hairline);
+  }
+  .ov-mob-hw-toggle {
+    appearance: none;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    width: 100%;
+    min-height: 32px;
+    padding: 4px 10px;
+    border: 0;
+    border-radius: var(--r-sm);
+    background: var(--el-1-well);
+    color: var(--ink-2);
+    font-size: var(--t-micro);
+    cursor: pointer;
+  }
+  .ov-mob-hw-sum { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; text-align: left; }
+  .ov-mob-hw-caret { flex: none; color: var(--accent); font-weight: var(--fw-semi); white-space: nowrap; }
   .ov-thermal-strip { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-  .ov-wifi-bands { grid-template-columns: minmax(0, 1fr); }
-  .ov-cmd-grid { grid-template-columns: minmax(0, 1fr); }
-  .ports-strip-1x8 { --ports: 4; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 6px; }
-  .ov-cli-op-btn { min-height: 36px; padding: 5px 11px; }
+
+  /* 4. Physical Ports: Single-Row Smooth Horizontal Scroll Strip (4th tile peeks half-visible with right fade) */
+  .ov-ports-slim-card > .card-body { padding: 10px 12px 12px; }
+  .ov-ports-slim-card .ports-strip-1x8 {
+    display: flex;
+    flex-wrap: nowrap;
+    gap: 8px;
+    overflow-x: auto;
+    overscroll-behavior-x: contain;
+    -webkit-overflow-scrolling: touch;
+    scrollbar-width: none;
+    scroll-snap-type: x proximity;
+    padding: 2px 24px 4px 2px;
+    -webkit-mask-image: linear-gradient(to right, #000 0%, #000 calc(100% - 30px), transparent 100%);
+    mask-image: linear-gradient(to right, #000 0%, #000 calc(100% - 30px), transparent 100%);
+  }
+  .ov-ports-slim-card .ports-strip-1x8::-webkit-scrollbar { display: none; }
+  .ov-ports-slim-card .ports-strip-1x8 > .port-tile {
+    flex: 0 0 90px;
+    scroll-snap-align: start;
+    padding: 8px 6px 7px;
+  }
+
+  /* 5. Bottom Clients / Apps Segmented Single-Card Switcher (zero redundant blank header strip) */
+  .ov-mob-bt-seg {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) auto;
+    align-items: center;
+    gap: 3px;
+    padding: 3px;
+    border-radius: var(--r-md);
+    background: var(--track-bg);
+    border: 1px solid var(--el-1-border);
+  }
+  .ov-mob-bt-tab {
+    appearance: none;
+    min-height: 36px;
+    padding: 0 8px;
+    border: 0;
+    border-radius: var(--r-sm);
+    background: transparent;
+    color: var(--ink-2);
+    font-size: var(--t-caption);
+    font-weight: var(--fw-med);
+    white-space: nowrap;
+    cursor: pointer;
+    transition: background-color 0.15s ease, color 0.15s ease, box-shadow 0.15s ease;
+  }
+  .ov-mob-bt-tab.active {
+    background: var(--seg-active-bg);
+    color: var(--ink-1);
+    font-weight: 700;
+    box-shadow: var(--seg-active-shadow);
+  }
+  .ov-mob-bt-more {
+    appearance: none;
+    min-height: 34px;
+    padding: 0 9px;
+    border: 0;
+    border-left: 1px solid var(--el-1-hairline);
+    border-radius: 0 var(--r-sm) var(--r-sm) 0;
+    background: transparent;
+    color: var(--accent);
+    font-size: var(--t-micro);
+    font-weight: var(--fw-semi);
+    white-space: nowrap;
+    cursor: pointer;
+  }
+  .ov-bento:not([data-mob-tab="apps"]) .ov-apps-card { display: none; }
+  .ov-bento[data-mob-tab="apps"] .ov-clients-card { display: none; }
+  .ov-clients-card > .card-head,
+  .ov-apps-card > .card-head { display: none; }
+
+  /* Ultra-Compact 2-Row Native App Client Rows (overrides responsive.css vertical card-table) */
+  .ov-clients-card > .card-body { padding: 10px 12px; }
+  .ov-clients-card table.data-table.ov-clients-table tbody { gap: 0; }
+  .ov-clients-card table.data-table.ov-clients-table tbody tr {
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr) auto;
+    grid-template-rows: auto auto;
+    align-items: center;
+    gap: 4px 8px;
+    padding: 9px 2px;
+    border: 0;
+    border-bottom: 1px solid var(--el-1-hairline);
+    border-radius: 0;
+    background: transparent;
+  }
+  .ov-clients-card table.data-table.ov-clients-table tbody tr:last-child { border-bottom: 0; }
+  .ov-clients-card table.data-table.ov-clients-table tbody td {
+    display: flex;
+    align-items: center;
+    width: auto;
+    padding: 0;
+    border: 0;
+    text-align: left;
+    justify-content: flex-start;
+  }
+  .ov-clients-card table.data-table.ov-clients-table tbody td::before { display: none !important; }
+  .ov-clients-card table.data-table.ov-clients-table tbody td:nth-child(1) {
+    grid-column: 1 / 3;
+    grid-row: 1;
+    padding: 0;
+    flex-direction: row;
+    align-items: center;
+  }
+  .ov-clients-card table.data-table.ov-clients-table tbody td:nth-child(1) .ov-cli-ip { display: none; }
+  .ov-clients-card table.data-table.ov-clients-table tbody td:nth-child(1) .ov-cli-name { max-width: 100%; font-size: var(--t-body); }
+  .ov-clients-card table.data-table.ov-clients-table tbody td:nth-child(4) {
+    grid-column: 3;
+    grid-row: 1;
+    justify-self: end;
+    font-size: var(--t-caption);
+    font-weight: 700;
+    white-space: nowrap;
+  }
+  .ov-clients-card table.data-table.ov-clients-table tbody td:nth-child(2) {
+    grid-column: 1;
+    grid-row: 2;
+    padding-left: 30px;
+  }
+  .ov-clients-card table.data-table.ov-clients-table tbody td:nth-child(3) {
+    grid-column: 2;
+    grid-row: 2;
+  }
+  .ov-clients-card table.data-table.ov-clients-table tbody td:nth-child(5) {
+    grid-column: 3;
+    grid-row: 2;
+    justify-self: end;
+    padding: 0;
+  }
+  .ov-cli-op-btn { min-height: 26px; padding: 2px 8px; }
+  .ov-cli-ops .ov-cli-op-btn:last-child { min-width: 48px; }
 }

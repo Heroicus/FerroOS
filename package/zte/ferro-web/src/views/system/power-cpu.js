@@ -10,7 +10,7 @@ import {
 
 export const HHMM_RE = /^([01]\d|2[0-3]):([0-5]\d)$/;
 export const WRITE_TIMEOUT = { timeoutMs: 15000 };
-export const CPU_MAX = 1200000;
+const CPU_MAX = 1200000;
 const DEF_F = [500000, 688128, 900000, 1000000, 1100000, 1200000];
 
 const GOV_LABEL = {
@@ -30,7 +30,7 @@ export function isReplay(ctx) {
   return Boolean(ctx?.api?.isReplayMode?.() || ctx?.store?.getState?.()?.viewMode === 'replay');
 }
 
-export function fmtMhz(khz) {
+function fmtMhz(khz) {
   return Number.isFinite(+khz) && +khz > 0 ? `${Math.round(+khz / 1000)} MHz` : '--';
 }
 
@@ -44,16 +44,19 @@ function nearestFreq(arr, target) {
   return arr.reduce((best, f) => (Math.abs(f - target) < Math.abs(best - target) ? f : best), arr[0]);
 }
 
-export function createCpuControlSection({ general = {}, genErr = '', cfg0 = {}, live0 = {}, locked = false, hasPower = false, onDirty = null }) {
+export function createCpuControlSection({ general = {}, genErr = '', cfg0 = {}, live0 = {}, locked = false, hasPower = false, cpufreqSupported = true, onDirty = null }) {
   const cf = general?.cpufreq && typeof general.cpufreq === 'object' ? general.cpufreq : {};
-  const safeMax = Math.min(CPU_MAX, Number(cf.safe_max_khz || (general?.cpu_opp_max_mhz || 1200) * 1000) || CPU_MAX);
+  const availArr = (Array.isArray(cf.available_freqs_khz) ? cf.available_freqs_khz : []).map((f) => +f).filter((n) => Number.isFinite(n) && n > 0);
+  const availMax = availArr.length ? Math.max(...availArr) : 0;
+  const rawMax = Number(cf.safe_max_khz || (general?.cpu_opp_max_mhz ? +general.cpu_opp_max_mhz * 1000 : 0) || availMax || cf.max_freq_khz || 0);
+  const safeMax = Number.isFinite(rawMax) && rawMax > 0 ? rawMax : CPU_MAX;
   const fSet = new Set();
-  for (const f of Array.isArray(cf.available_freqs_khz) ? cf.available_freqs_khz : []) {
-    const n = +f;
-    if (Number.isFinite(n) && n > 0 && n <= safeMax) fSet.add(Math.round(n));
+  for (const n of availArr) {
+    if (n <= safeMax) fSet.add(Math.round(n));
   }
   if (!fSet.size) {
     for (const f of DEF_F) if (f <= safeMax) fSet.add(f);
+    if (safeMax > CPU_MAX) fSet.add(Math.round(safeMax));
   }
   const freqs = [...fSet].sort((a, b) => a - b);
   const lowF = freqs[0] || 500000;
@@ -94,7 +97,8 @@ export function createCpuControlSection({ general = {}, genErr = '', cfg0 = {}, 
     ? (iMin === iMax ? iMax : (curG0 === 'userspace' && curK0 > 0 ? nearestFreq(freqs, curK0) : iMax))
     : hiF;
 
-  const cpuDis = locked || Boolean(genErr);
+  const cpuSupported = cpufreqSupported !== false;
+  const cpuDis = locked || Boolean(genErr) || !cpuSupported;
   const fixS = renderSelect(
     freqs.map((f) => [f, f === hiF ? `${fmtMhz(f)}（安全上限）` : fmtMhz(f)]),
     iFix,
@@ -127,7 +131,7 @@ export function createCpuControlSection({ general = {}, genErr = '', cfg0 = {}, 
     for (const [id, b] of segMap) {
       b.setAttribute('aria-pressed', String(actId === id));
       b.className = `subtab${actId === id ? ' active' : ''}`;
-      b.disabled = locked || busy || (Boolean(genErr) && !hasPower);
+      b.disabled = locked || busy || !cpuSupported || (Boolean(genErr) && !hasPower);
     }
     fixS.disabled = cpuDis || busy;
     mnS.disabled = cpuDis || busy;
@@ -136,8 +140,9 @@ export function createCpuControlSection({ general = {}, genErr = '', cfg0 = {}, 
     fixedField.style.display = isFixed ? '' : 'none';
     freqDisclosure.hidden = isFixed;
     freqDisclosure.style.display = isFixed ? 'none' : '';
-    modeHint.textContent =
-      isFixed
+    modeHint.textContent = !cpuSupported
+      ? '当前设备内核未启用动态调频驱动，仅保留基础只读频率显示（其余网口与 Wi-Fi 节能开关可正常使用）。'
+      : isFixed
         ? '锁定处理器运行在所选单一频率，关闭动态升降频。'
         : actId === 'eco'
           ? '开启低功耗节能策略，自动降低空闲主频并联动网口节能以降低待机温升。'
@@ -153,7 +158,7 @@ export function createCpuControlSection({ general = {}, genErr = '', cfg0 = {}, 
         {
           type: 'button',
           onClick: () => {
-            if (locked || busy) return;
+            if (locked || busy || !cpuSupported) return;
             if (m.id === 'fixed') {
               if (actId !== 'fixed') fixS.value = String(hiF);
               actId = 'fixed';
@@ -222,7 +227,7 @@ export function createCpuControlSection({ general = {}, genErr = '', cfg0 = {}, 
 
   const el = h(
     'div',
-    { class: 'stack', style: { gap: '12px' } },
+    { class: 'stack' },
     h(
       'div',
       { class: 'grid-2' },
@@ -242,7 +247,7 @@ export function createCpuControlSection({ general = {}, genErr = '', cfg0 = {}, 
     isEco: () => actId === 'eco',
     getLastKhz: () => lastKhz,
     validate: () => {
-      if (genErr) return '';
+      if (genErr || !cpuSupported) return '';
       if (actId === 'fixed') {
         const fx = +fixS.value;
         if (!Number.isFinite(fx) || fx <= 0 || fx > safeMax) {

@@ -34,11 +34,10 @@ export const DL_SHAPER_OPTS = [
   ['egress_tm', '纯队列出向整形（极致低延迟 · 同步限内网）'],
   ['plcr_only', '令牌桶模式'],
 ];
-export const DEFAULT_ECN_CE_MARK = true;
+const DEFAULT_ECN_CE_MARK = true;
 export const DEFAULT_ECN_CIR_PCT = 94;
 export const DEFAULT_ELEPHANT_MB = 128;
-export const DEFAULT_AUTORATE_MAX_PCT = 100;
-export const DEFAULT_DL_SHAPER_MODE = 'hybrid_ecn';
+const DEFAULT_DL_SHAPER_MODE = 'hybrid_ecn';
 
 export const clean = (v) => String(v ?? '').replace(/[\t\r\n]+/g, ' ').trim();
 

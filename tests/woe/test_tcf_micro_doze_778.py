@@ -667,7 +667,10 @@ static int zx279133_tcf_doze_rate_locked(struct zx279133_eth *e,
 					 const struct zx279133_wifi_sta_entry *s,
 					 bool doze, u32 fill, u32 cap)
 {
-	assert(e == eth && !spinning && locked >= 3 && s->vport >= 17);
+	/* Both zx279133_mld5_program (datapath_lock + wifi_reg_lock => locked==2)
+	 * and zx279133_mld_ps_set (+ wifi_retire_lock => locked==3) satisfy
+	 * lockdep_assert_held(&eth->datapath_lock). */
+	assert(e == eth && !spinning && locked >= 2 && s->vport >= 17);
 	return mock_doze_apply(e, s, doze, fill, cap);
 }
 static int zx279133_tcf_doze_locked(struct zx279133_eth *e,

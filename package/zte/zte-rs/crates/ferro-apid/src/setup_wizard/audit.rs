@@ -31,58 +31,86 @@ pub(super) fn evaluate_audit_for_board(
 ) -> AuditReport {
     let mut checks: Vec<AuditCheck> = Vec::with_capacity(7);
 
-    // 1. Hardware NAT / Optical L2 Bridge Offload + NPU Ready (25 pts)
+    // 1. Hardware NAT / Software Flowtable Offload + NPU Ready (25 pts)
     {
-        let (status, pts, cur_desc) = if !cur.l2br_pon_omci_unmapped.is_empty() {
-            (
-                "critical",
-                10,
-                format!(
-                    "光猫桥接 {} 被 NPU 硬件 L2 桥拒绝 (pon_omci_unmapped)，当前走 CPU 软桥接；开启 l2br_epon_untagged / l2br_gpon_untagged 即可启用硬件直通",
-                    cur.l2br_pon_omci_unmapped.join(",")
-                ),
-            )
-        } else if cur.wan_mode_bridge && cur.l2br_pon_active > 0 {
-            (
-                "optimal",
-                25,
-                format!(
-                    "光猫桥接 NPU L2 硬件转发已激活（pon_bridges={}，fdb_hw={}）",
-                    cur.l2br_pon_active, cur.l2br_fdb_hw
-                ),
-            )
-        } else if !cur.has_firewall_uci {
-            ("critical", 0, "未读取到防火墙配置 (/etc/config/firewall)".to_string())
-        } else if cur.npu_ready == Some(false) {
-            ("critical", 0, "NPU 硬件引擎未就绪 (ready=false)".to_string())
-        } else if !cur.flow_offloading || !cur.flow_offloading_hw {
-            if cur.flow_offloading {
-                ("critical", 8, "仅开启软件流卸载，NPU 硬件卸载未启用".to_string())
+        let (title, rec_str, impact_str, (status, pts, cur_desc)) = if !board.has_npu() {
+            let outcome = if !cur.has_firewall_uci {
+                ("critical", 0, "未读取到防火墙配置 (/etc/config/firewall)".to_string())
+            } else if !cur.flow_offloading {
+                ("critical", 0, "Linux Flowtable 软件流表卸载未启用".to_string())
+            } else if cur.synflood_protect {
+                (
+                    "optimal",
+                    25,
+                    format!("Linux Flowtable 软件流卸载已开启（{}），SYN 防护已开启", board.npu_backend),
+                )
             } else {
-                ("critical", 0, "软件与 NPU 硬件流卸载均未开启".to_string())
-            }
-        } else if cur.npu_ready == Some(true) {
-            if cur.synflood_protect {
-                ("optimal", 25, "软件+NPU 硬件 NAT 卸载已开启，SYN 防护已开启，NPU 就绪".to_string())
-            } else {
-                ("warn", 20, "NPU 硬件 NAT 卸载已就绪，但未开启 SYN 洪水防护".to_string())
-            }
+                ("warn", 20, "Linux Flowtable 软件流卸载已开启，建议启用 SYN 洪水防护".to_string())
+            };
+            (
+                "Linux Flowtable 加速与防护",
+                "开启软件流卸载 (flow_offloading=1, synflood_protect=1)",
+                "未开启 Flowtable 流表加速时，高并发千兆/2.5G 转发全量经过内核慢路径会增大 CPU 负担",
+                outcome,
+            )
         } else {
-            // Config is optimal, but live NPU telemetry is uncollected -> anti-fake-green
+            let outcome = if !cur.l2br_pon_omci_unmapped.is_empty() {
+                (
+                    "critical",
+                    10,
+                    format!(
+                        "光猫桥接 {} 被 NPU 硬件 L2 桥拒绝 (pon_omci_unmapped)，当前走 CPU 软桥接；开启 l2br_epon_untagged / l2br_gpon_untagged 即可启用硬件直通",
+                        cur.l2br_pon_omci_unmapped.join(",")
+                    ),
+                )
+            } else if cur.wan_mode_bridge && cur.l2br_pon_active > 0 {
+                (
+                    "optimal",
+                    25,
+                    format!(
+                        "光猫桥接 NPU L2 硬件转发已激活（pon_bridges={}，fdb_hw={}）",
+                        cur.l2br_pon_active, cur.l2br_fdb_hw
+                    ),
+                )
+            } else if !cur.has_firewall_uci {
+                ("critical", 0, "未读取到防火墙配置 (/etc/config/firewall)".to_string())
+            } else if cur.npu_ready == Some(false) {
+                ("critical", 0, "NPU 硬件引擎未就绪 (ready=false)".to_string())
+            } else if !cur.flow_offloading || !cur.flow_offloading_hw {
+                if cur.flow_offloading {
+                    ("critical", 8, "仅开启软件流卸载，NPU 硬件卸载未启用".to_string())
+                } else {
+                    ("critical", 0, "软件与 NPU 硬件流卸载均未开启".to_string())
+                }
+            } else if cur.npu_ready == Some(true) || !board.is_zte() {
+                if cur.synflood_protect {
+                    ("optimal", 25, "软件+硬件流卸载已开启，SYN 防护已开启".to_string())
+                } else {
+                    ("warn", 20, "硬件流卸载已就绪，但未开启 SYN 洪水防护".to_string())
+                }
+            } else {
+                // Config is optimal, but live NPU telemetry is uncollected -> anti-fake-green
+                (
+                    "warn",
+                    17,
+                    "UCI 已配置 NPU 硬件 NAT 卸载，但实机 NPU 就绪态未采集".to_string(),
+                )
+            };
             (
-                "warn",
-                17,
-                "UCI 已配置 NPU 硬件 NAT 卸载，但实机 NPU 就绪态未采集".to_string(),
+                if board.is_zte() { "NPU 硬件 NAT 卸载" } else { "硬件流表 NAT 卸载" },
+                "开启软件+硬件流卸载 (flow_offloading=1, flow_offloading_hw=1, synflood_protect=1) 且引擎就绪",
+                "未开启硬件 NAT 卸载时，所有转发流量走 CPU 软路由，千兆/2.5G 宽带吞吐会受限",
+                outcome,
             )
         };
         checks.push(AuditCheck {
             id: "hw_nat",
             category: "硬件加速",
-            title: "NPU 硬件 NAT 卸载",
+            title,
             status,
             current: cur_desc,
-            recommended: "开启软件+硬件流卸载 (flow_offloading=1, flow_offloading_hw=1, synflood_protect=1) 且 NPU 就绪".to_string(),
-            impact: "未开启硬件 NAT 卸载时，所有转发流量走双核 CPU 软路由，千兆/2.5G 宽带常被卡在 300~500 Mbps".to_string(),
+            recommended: rec_str.to_string(),
+            impact: impact_str.to_string(),
             auto_fixable: true,
             points: pts,
         });
@@ -92,7 +120,15 @@ pub(super) fn evaluate_audit_for_board(
     // On ZX279133: `packet_steering=0` with NPU HW offload + `zte-lowlat` pins wired/PON/WOE/IPsec
     // to CPU0 and Wi-Fi 7 `mt7996e` exclusively to CPU1, eliminating cross-core RPS cache jitter.
     {
-        let cpu_throttled = is_cpu_throttled(cur);
+        let cpu_throttled = if board.is_zte() {
+            is_cpu_throttled(cur)
+        } else {
+            cur.cpu_governor.eq_ignore_ascii_case("powersave")
+                || (board.cpu_opp_max_mhz > 0
+                    && cur
+                        .cpu_max_khz
+                        .is_some_and(|khz| khz > 0 && khz < u64::from(board.cpu_opp_max_mhz) * 700))
+        };
         let cpu_note = match (cur.cpu_governor.as_str(), cur.cpu_max_khz) {
             (g, Some(khz)) if !g.is_empty() && khz > 0 => {
                 format!("，CPU {g} @ {} MHz", khz / 1000)
@@ -101,30 +137,74 @@ pub(super) fn evaluate_audit_for_board(
             (_, Some(khz)) if khz > 0 => format!("，CPU 上限 {} MHz", khz / 1000),
             _ => String::new(),
         };
-        let (status, pts, cur_desc) = if !cur.has_network_uci {
-            ("critical", 0, "未读取到网络配置 (/etc/config/network)".to_string())
-        } else if cpu_throttled {
-            let max_mhz = cur.cpu_max_khz.map(|k| k / 1000).unwrap_or(0);
-            (
-                "warn",
-                8,
-                format!(
-                    "处理器处于低频限制态（策略={}，上限 {} MHz），可能限制 PPPoE 与无线调度",
-                    if cur.cpu_governor.is_empty() {
-                        "未知"
-                    } else {
-                        cur.cpu_governor.as_str()
-                    },
-                    max_mhz
-                ),
-            )
-        } else if cur.packet_steering == 0 {
-            if !cur.flow_offloading_hw && cur.npu_ready != Some(true) {
+        let (title, rec_str, impact_str, (status, pts, cur_desc)) = if board.is_zte() {
+            let outcome = if !cur.has_network_uci {
+                ("critical", 0, "未读取到网络配置 (/etc/config/network)".to_string())
+            } else if cpu_throttled {
+                let max_mhz = cur.cpu_max_khz.map(|k| k / 1000).unwrap_or(0);
                 (
                     "warn",
-                    9,
+                    8,
                     format!(
-                        "packet_steering=0 已关闭软件 RPS，但 NPU 硬件卸载尚未开启，请同步启用硬件 NAT 卸载{cpu_note}"
+                        "处理器处于低频限制态（策略={}，上限 {} MHz），可能限制 PPPoE 与无线调度",
+                        if cur.cpu_governor.is_empty() {
+                            "未知"
+                        } else {
+                            cur.cpu_governor.as_str()
+                        },
+                        max_mhz
+                    ),
+                )
+            } else if cur.packet_steering == 0 {
+                if !cur.flow_offloading_hw && cur.npu_ready != Some(true) {
+                    (
+                        "warn",
+                        9,
+                        format!(
+                            "packet_steering=0 已关闭软件 RPS，但 NPU 硬件卸载尚未开启，请同步启用硬件 NAT 卸载{cpu_note}"
+                        ),
+                    )
+                } else {
+                    (
+                        "optimal",
+                        15,
+                        format!(
+                            "双核硬件 IRQ 隔离已生效（packet_steering=0，CPU0 管有线/PON/WOE，CPU1 独占 Wi-Fi 7{cpu_note}）"
+                        ),
+                    )
+                }
+            } else {
+                (
+                    "warn",
+                    11,
+                    format!(
+                        "已手动开启软件 RPS (packet_steering={})；NPU 硬件卸载场景建议保持 0，走双核硬件 IRQ 隔离降低延迟抖动{cpu_note}",
+                        cur.packet_steering
+                    ),
+                )
+            };
+            (
+                "双核硬件中断隔离与 CPU 调度",
+                "保持 packet_steering=0（CPU0 管有线/PON/WOE，CPU1 独占 Wi-Fi 7 硬件中断隔离），配合 g100s-lowlat 与 CPU 满速 (performance @ 1200 MHz)",
+                "在 ZX279133 硬件卸载架构下，关闭软件 RPS 走硬件双核 IRQ 隔离可避免跨核抖动与锁竞争，降低延迟并稳住满速",
+                outcome,
+            )
+        } else {
+            let outcome = if !cur.has_network_uci {
+                ("critical", 0, "未读取到网络配置 (/etc/config/network)".to_string())
+            } else if cpu_throttled {
+                let max_mhz = cur.cpu_max_khz.map(|k| k / 1000).unwrap_or(0);
+                (
+                    "warn",
+                    8,
+                    format!(
+                        "CPU 处于节能/低频态（策略={}，{} MHz），建议切为 schedutil 或 performance 释放全核吞吐",
+                        if cur.cpu_governor.is_empty() {
+                            "未知"
+                        } else {
+                            cur.cpu_governor.as_str()
+                        },
+                        max_mhz
                     ),
                 )
             } else {
@@ -132,28 +212,26 @@ pub(super) fn evaluate_audit_for_board(
                     "optimal",
                     15,
                     format!(
-                        "双核硬件 IRQ 隔离已生效（packet_steering=0，CPU0 管有线/PON/WOE，CPU1 独占 Wi-Fi 7{cpu_note}）"
+                        "{} 核多核调度健康（packet_steering={}{}）",
+                        board.cpu_cores, cur.packet_steering, cpu_note
                     ),
                 )
-            }
-        } else {
+            };
             (
-                "warn",
-                11,
-                format!(
-                    "已手动开启软件 RPS (packet_steering={})；NPU 硬件卸载场景建议保持 0，走双核硬件 IRQ 隔离降低延迟抖动{cpu_note}",
-                    cur.packet_steering
-                ),
+                "多核包分发与 CPU 调度策略",
+                "保持多核调度非节能模式 (schedutil/performance)，按需开启 packet_steering 多核平衡",
+                "多核软路由/Filogic 平台使用多核队列可充分压满多队列网卡与软件加密性能",
+                outcome,
             )
         };
         checks.push(AuditCheck {
             id: "packet_steering",
-            category: "双核调度",
-            title: "双核硬件中断隔离与 CPU 调度",
+            category: if board.is_zte() { "双核调度" } else { "多核调度" },
+            title,
             status,
             current: cur_desc,
-            recommended: "保持 packet_steering=0（CPU0 管有线/PON/WOE，CPU1 独占 Wi-Fi 7 硬件中断隔离），配合 g100s-lowlat 与 CPU 满速 (performance @ 1200 MHz)".to_string(),
-            impact: "在 ZX279133 硬件卸载架构下，关闭软件 RPS 走硬件双核 IRQ 隔离可避免跨核抖动与锁竞争，降低延迟并稳住满速".to_string(),
+            recommended: rec_str.to_string(),
+            impact: impact_str.to_string(),
             auto_fixable: true,
             points: pts,
         });
@@ -168,6 +246,12 @@ pub(super) fn evaluate_audit_for_board(
         let has_auto_ch = is_auto_or_zero_channel(&cur.wifi_5g_configured_channel)
             || is_auto_or_zero_channel(&cur.wifi_5g_channel)
             || is_auto_or_zero_channel(&cur.wifi_2g_channel);
+        let configured_5g_ch = if cur.wifi_5g_configured_channel.trim().is_empty() {
+            cur.wifi_5g_channel.trim()
+        } else {
+            cur.wifi_5g_configured_channel.trim()
+        };
+        let awdl80_preferred = is_80 && is_high_pwr && configured_5g_ch == "149";
 
         let (status, pts, cur_desc) = if !cur.has_wireless_uci {
             ("critical", 0, "未读取到无线配置 (/etc/config/wireless)".to_string())
@@ -188,6 +272,21 @@ pub(super) fn evaluate_audit_for_board(
                 15,
                 format!(
                     "5GHz 已启用 {} 满血频宽，高功率地区码 {}{}",
+                    cur.wifi_5g_htmode,
+                    cur.wifi_country,
+                    if cur.wifi_ssid.is_empty() {
+                        String::new()
+                    } else {
+                        format!("，主 SSID「{}」", cur.wifi_ssid)
+                    }
+                ),
+            )
+        } else if awdl80_preferred {
+            (
+                "optimal",
+                15,
+                format!(
+                    "5GHz 已启用 {} (80MHz)，首选信道 149 对齐苹果 AWDL 社会信道，高功率地区码 {}{}",
                     cur.wifi_5g_htmode,
                     cur.wifi_country,
                     if cur.wifi_ssid.is_empty() {
@@ -247,11 +346,11 @@ pub(super) fn evaluate_audit_for_board(
         checks.push(AuditCheck {
             id: "wifi_5g_bw",
             category: "无线满速",
-            title: "5GHz 160MHz 频宽与高功率地区码",
+            title: "5GHz 高带宽、首选信道与高功率地区码",
             status,
             current: cur_desc,
-            recommended: "5GHz 设为 EHT160 (160MHz)，保持合规高功率地区码 (CN / HK / US / AU / SG / TW)".to_string(),
-            impact: "5GHz 停留在 80MHz 或使用未设置/00 低功率地区码时，手机/笔记本无线协商速率减半，千兆宽带难以无线跑满".to_string(),
+            recommended: "CN/HK/US/TW/AU/SG 的 5GHz 80MHz 首选固定信道 149（对齐苹果 AWDL 社会信道，避免约每 524ms 跨频跳切造成 80ms+ 延迟尖峰）；160MHz 保持 36/44；保持合规高功率地区码".to_string(),
+            impact: "80MHz 锁定 149 可避开苹果 AWDL 跨频抖动；160MHz 使用 36/44；未设置/00 低功率地区码或过窄频宽会限制速率与发射功率".to_string(),
             auto_fixable: true,
             points: pts,
         });
@@ -391,7 +490,14 @@ pub(super) fn evaluate_audit_for_board(
                 )
             }
         } else if !cur.has_sqm_uci && cur.tcp_cc.is_empty() {
-            ("critical", 0, "未读取到流控配置 (/etc/config/sqm-npu) 与拥塞控制状态".to_string())
+            (
+                "critical",
+                0,
+                format!(
+                    "未读取到流控配置 ({}) 与拥塞控制状态",
+                    if board.is_zte() { "/etc/config/sqm-npu" } else { "/etc/config/sqm" }
+                ),
+            )
         } else if cur.sqm_enabled && cur.down_mbps > 0 && cur.down_mbps < 300 {
             (
                 "critical",
@@ -475,7 +581,7 @@ pub(super) fn evaluate_audit_for_board(
     // 6. Broadband WAN & PON Optical State (or Pure-Router Physical WAN) + IPv6 (10 pts)
     {
         let proto_ok = matches!(cur.wan_proto.as_str(), "pppoe" | "dhcp" | "static");
-        if cur.wan_mode_bridge {
+        if board.has_pon && cur.wan_mode_bridge {
             let pon_online = is_pon_online(cur);
             let pon_has_live = !cur.pon_o_state.is_empty()
                 || !cur.pon_auth_status.is_empty()
@@ -555,9 +661,8 @@ pub(super) fn evaluate_audit_for_board(
                 auto_fixable: false,
                 points: pts,
             });
-        } else if cur.pon_disabled {
-            // Pure-router mode: internal PON intentionally disabled (`pon.main.enabled == '0'`),
-            // using physical Ethernet WAN (e.g. 2.5G `lan1`). Never flag missing PON registration!
+        } else if !board.has_pon || cur.pon_disabled {
+            // Pure-router mode or non-PON hardware (x86_64/Filogic/NanoPi): never flag missing PON!
             let dev_label = if cur.wan_device.is_empty() {
                 "物理 WAN"
             } else {
@@ -568,12 +673,18 @@ pub(super) fn evaluate_audit_for_board(
             } else {
                 cur.wan_proto.as_str()
             };
+            let mode_prefix = if board.has_pon {
+                "纯路由模式"
+            } else {
+                "以太网接入模式"
+            };
             let (status, pts, cur_desc) = if !cur.wan_ipv4.is_empty() {
                 (
                     "optimal",
                     10,
                     format!(
-                        "纯路由模式：物理 WAN 已联网（{} / {}，IP {}{}）",
+                        "{}：物理 WAN 已联网（{} / {}，IP {}{}）",
+                        mode_prefix,
                         dev_label,
                         proto_label,
                         cur.wan_ipv4,
@@ -584,14 +695,14 @@ pub(super) fn evaluate_audit_for_board(
                 (
                     "critical",
                     0,
-                    "纯路由模式（内置光猫已关闭），未配置有效 WAN 上网协议且未获取到 IPv4 地址".to_string(),
+                    format!("{mode_prefix}，未配置有效 WAN 上网协议且未获取到 IPv4 地址"),
                 )
             } else {
                 (
                     "warn",
                     6,
                     format!(
-                        "纯路由模式（内置光猫已关闭）：物理 WAN ({dev_label}) 协议已设为 {proto_label}{}，在线 IP 实机状态未采集",
+                        "{mode_prefix}：物理 WAN ({dev_label}) 协议已设为 {proto_label}{}，在线 IP 实机状态未采集",
                         if cur.ipv6_ready { "，IPv6 配置就绪" } else { "" }
                     ),
                 )
@@ -599,10 +710,10 @@ pub(super) fn evaluate_audit_for_board(
             checks.push(AuditCheck {
                 id: "wan_pon",
                 category: "宽带与接入",
-                title: "纯路由物理 WAN 与 IPv6 状态",
+                title: if board.has_pon { "纯路由物理 WAN 与 IPv6 状态" } else { "物理 WAN 与 IPv6 状态" },
                 status,
                 current: cur_desc,
-                recommended: "纯路由模式下物理 WAN 口（如 2.5G LAN1）正常联网获取 IP 且 IPv6 就绪".to_string(),
+                recommended: "物理 WAN 口正常联网获取 IP 且 IPv6 就绪".to_string(),
                 impact: "物理 WAN 口未获取到 IP 或拨号异常会导致无法联网".to_string(),
                 auto_fixable: false,
                 points: pts,
@@ -866,10 +977,14 @@ pub fn handle_setup_audit(sysroot: Option<&Path>, board: &BoardCapabilities) -> 
         || cur.has_sqm_uci
         || cur.has_dhcp_uci
         || cur.npu_ready.is_some();
-    let hw_prog = match cur.npu_ready {
-        Some(true) if cur.flow_offloading && cur.flow_offloading_hw => HwProgrammed::True,
-        Some(false) => HwProgrammed::False,
-        _ => HwProgrammed::NotApplicable,
+    let hw_prog = if !board.has_npu() {
+        HwProgrammed::NotApplicable
+    } else {
+        match cur.npu_ready {
+            Some(true) if cur.flow_offloading && cur.flow_offloading_hw => HwProgrammed::True,
+            Some(false) => HwProgrammed::False,
+            _ => HwProgrammed::NotApplicable,
+        }
     };
     let receipt = build_read_receipt(
         board,
@@ -900,7 +1015,7 @@ pub fn handle_setup_audit(sysroot: Option<&Path>, board: &BoardCapabilities) -> 
     w.kv_str("pon_mode", &report.current.pon_mode);
     w.kv_bool(
         "pon_online",
-        if report.current.pon_disabled {
+        if !board.has_pon || report.current.pon_disabled {
             !report.current.wan_ipv4.is_empty()
         } else {
             is_pon_online(&report.current)

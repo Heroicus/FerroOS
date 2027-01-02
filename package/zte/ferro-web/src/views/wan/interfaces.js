@@ -123,18 +123,18 @@ function renderIfaceRow(ctx, iface, data, devs, devMap, onReload, legacyV6) {
   if (!addrLines.length) addrLines.push(h('span', { class: 'hint' }, protoLow === 'none' ? '二层桥接 / 无地址' : '地址未上报'));
   const note = [upstream && !pd && (address.length || policy || protoLow === 'dhcpv6') ? 'PD 未确认' : '', policy].filter(Boolean);
   if (note.length) addrLines.push(h('span', { class: 'hint wan-break' }, note.join(' · ')));
-  if (errs.length) addrLines.push(h('div', { class: 't-caption t-danger' }, errs.map((e) => e.label || e.text).join(' · ')));
+  if (errs.length) addrLines.push(h('div', { class: 't-caption t-danger', title: errs.map((e) => e.text).join(' · ') }, errs.map((e) => e.label || e.text).join(' · ')));
 
   const traffic = iface.rx_bytes == null && iface.tx_bytes == null ? '--' : `↓${fmtBytes(iface.rx_bytes)} / ↑${fmtBytes(iface.tx_bytes)}`;
   const ops = iface.v6Only ? renderBadge('muted', '仅 IPv6 状态')
     : legacyV6 ? (managedIface ? renderBadge('muted', '受托管') : line ? h('span', { class: 'hint' }, '由宽带线路管理')
-      : renderButton('编辑', 'btn-sm btn-primary', () => openEditModal(ctx, iface, data, devs, onReload), { disabled: dis }))
+      : renderButton('编辑', 'btn-sm', () => openEditModal(ctx, iface, data, devs, onReload), { disabled: dis }))
     : h('div', { class: 'row iface-actions' },
       iface.name === 'lan' ? renderButton('局域网设置 →', 'btn-sm', () => ctx.store.navigate('services/dhcp?tab=lan')) : null,
       !isCritical && !line ? pBtn : null,
       managedIface ? renderBadge('muted', '受托管') : !line && !(protectedIface && tAct === 'stop') ? tBtn : null,
       isPpp && !line ? renderButton('拨号日志', 'btn-sm', () => openDialLogModal(ctx, iface.name)) : null,
-      !managedIface ? renderButton('编辑', 'btn-sm btn-primary', () => openEditModal(ctx, iface, data, devs, onReload),
+      !managedIface ? renderButton('编辑', 'btn-sm', () => openEditModal(ctx, iface, data, devs, onReload),
         { disabled: dis, title: line ? '高级配置：MTU、DNS、协议扩展与防火墙' : null }) : null,
       !line && !managedIface && !core && !protectedIface ? renderButton('删除', 'btn-sm btn-danger', () => openConfirmModal(ctx, {
         title: `删除接口 · ${iface.name.toUpperCase()}`, summary: `确认删除「${iface.name.toUpperCase()}」？`, detail: '删除后将重载网络服务。', confirmLabel: '确认删除', danger: true,
@@ -143,22 +143,22 @@ function renderIfaceRow(ctx, iface, data, devs, devMap, onReload, legacyV6) {
 
   rowEl = h('tr', { class: 'iface-card' },
     h('td', { 'data-label': '逻辑接口' },
-      h('div', { class: 'stack', style: { gap: '4px' } },
-        h('div', { class: 'row', style: { gap: '6px', flexWrap: 'wrap' } },
+      h('div', { class: 'cell-stack' },
+        h('div', { class: 'cell-row' },
           h('strong', { class: 'mono t-sub' }, iface.name.toUpperCase()),
           renderBadge(zm.tone, zm.short)),
-        h('span', { class: 't-caption t-muted' }, PROTO_LBL[iface.proto] || iface.proto || '无协议'),
-        line ? h('span', { class: 'hint' }, '仅高级配置') : null)),
+        h('span', { class: 'cell-sub' }, PROTO_LBL[iface.proto] || iface.proto || '无协议'),
+        line ? h('span', { class: 'cell-sub' }, '仅高级配置') : null)),
     h('td', { 'data-label': '设备与网口' },
-      h('div', { class: 'stack', style: { gap: '4px' } },
+      h('div', { class: 'cell-stack' },
         h('span', { class: 'mono t-body' }, cfgLbl ? `${devLbl} (${cfgLbl})` : devLbl),
-        bp.length ? portStrip(bp, devMap) : h('span', { class: 'mono t-micro t-muted' }, [iface.mac ? iface.mac.toUpperCase() : '', iface.mtu ? `MTU ${iface.mtu}` : ''].filter(Boolean).join(' · ') || '--'))),
-    h('td', { 'data-label': '地址与路由' }, h('div', { class: 'stack', style: { gap: '3px' } }, ...addrLines)),
+        bp.length ? portStrip(bp, devMap) : h('span', { class: 'mono cell-sub' }, [iface.mac ? iface.mac.toUpperCase() : '', iface.mtu ? `MTU ${iface.mtu}` : ''].filter(Boolean).join(' · ') || '--'))),
+    h('td', { 'data-label': '地址与路由' }, h('div', { class: 'cell-stack' }, ...addrLines)),
     h('td', { 'data-label': '状态' },
-      h('div', { class: 'stack', style: { gap: '3px', alignItems: 'flex-start' } },
+      h('div', { class: 'cell-stack' },
         renderBadge(stTone, stTxt, true),
-        Number(iface.uptime || 0) > 0 ? h('span', { class: 'mono t-micro t-muted' }, fmtDuration(iface.uptime)) : null,
-        legacyV6 ? h('span', { class: 'mono t-micro t-muted' }, traffic) : null)),
+        Number(iface.uptime || 0) > 0 ? h('span', { class: 'mono cell-sub' }, fmtDuration(iface.uptime)) : null,
+        legacyV6 ? h('span', { class: 'mono cell-sub' }, traffic) : null)),
     legacyV6 ? null : h('td', { class: 'mono', 'data-label': '收发流量' }, traffic),
     h('td', { class: 'ta-right', 'data-label': '操作' }, ops));
   return rowEl;

@@ -4,6 +4,7 @@
 import { ponInfo, fmtHwOffloadRatio } from '../../lib/ui-kit.js';
 import { memoryShares, offloadPercent } from '../../lib/ring.js';
 import { optical } from '../../lib/link-state.js';
+import { hasNpu, offloadKind } from '../../lib/caps.js';
 
 const mb = (kb) => Math.round(+(kb || 0) / 1024);
 const pos = (v) => Math.max(0, +(v || 0));
@@ -44,45 +45,177 @@ export function parseIpList(raw) {
   return [];
 }
 
+function isWanRow(i) {
+  if (!i || typeof i !== 'object') return false;
+  const nm = String(i.name || '').trim().toLowerCase();
+  const z = String(i.zone || '').trim().toLowerCase();
+  if (!nm || /^(lan\d*|loopback|wan_bridge)$/.test(nm) || (z && z !== 'wan')) return false;
+  if (/(?:^|_)(?:guest|iot|iptv)(?:_|$)/.test(nm)) return false;
+  return z === 'wan' || /^wan/i.test(nm);
+}
+
+function isV6WanRow(i) {
+  const nm = String(i?.name || '').trim().toLowerCase();
+  const proto = String(i?.proto || '').trim().toLowerCase();
+  return nm === 'wan6' || /_6$/.test(nm) || ['dhcpv6', '6in4', '6to4', 'dslite'].includes(proto);
+}
+
+const isGlobalV6 = (a) => a.includes(':') && !/^(fe[89ab]|fc|fd|::1\b|::\/)/i.test(a);
+const isNonLinkLocalV6 = (a) => a.includes(':') && !/^(fe[89ab]|::1\b|::\/)/i.test(a);
+
+function pickV6Pair(rows, extraPrefixes = [], extraAddrs = []) {
+  const rawPrefixes = [...new Set([
+    ...rows.flatMap((i) => [...parseIpList(i.ipv6_prefixes), ...parseIpList(i.ipv6_pd)]),
+    ...extraPrefixes,
+  ])];
+  const rawAddrs = [...new Set([
+    ...rows.flatMap((i) => parseIpList(i.ipv6addr)),
+    ...extraAddrs,
+  ])];
+  const gPre = rawPrefixes.filter(isGlobalV6);
+  const gAddr = rawAddrs.filter(isGlobalV6);
+  const ipv6Prefix = (gPre.length ? gPre : rawPrefixes.filter(isNonLinkLocalV6))[0] || '';
+  const ipv6Addr = (gAddr.length ? gAddr : rawAddrs.filter(isNonLinkLocalV6))[0] || '';
+  return { ipv6: ipv6Prefix || ipv6Addr || '', ipv6Prefix, ipv6Addr, ipv6IsPrefix: Boolean(ipv6Prefix) };
+}
+
 export function pickPrimaryWanSnapshot(wanIfaces, ov) {
   const home = ov?.home || {};
   const wan = home.wan || {};
   const list = Array.isArray(wanIfaces?.interfaces) ? wanIfaces.interfaces : [];
-  const isWanRow = (i) => {
-    if (!i || typeof i !== 'object') return false;
-    const nm = String(i.name || '').toLowerCase();
-    const z = String(i.zone || '').toLowerCase();
-    if (!nm || /^(lan\d*|loopback|wan_bridge)$/.test(nm) || z === 'lan') return false;
-    return z === 'wan' || /^wan/i.test(nm) || ['pppoe', 'dhcp', 'dhcpv6', 'static'].includes(String(i.proto || '').toLowerCase());
-  };
   const wanRows = list.filter(isWanRow);
-  const v4Row = wanRows.find((i) => i.up && i.ipaddr && !String(i.name || '').endsWith('6'))
-    || wanRows.find((i) => i.up && !String(i.name || '').endsWith('6'))
+  const v4Row = wanRows.find((i) => i.up && i.ipaddr && !isV6WanRow(i))
+    || wanRows.find((i) => i.up && !isV6WanRow(i))
+    || wanRows.find((i) => !isV6WanRow(i))
     || wanRows[0] || null;
   const ipv4 = String(v4Row?.ipaddr || wan.ipv4 || wan.ip || home.internet?.ip || '').trim();
 
-  const isGlobalV6 = (a) => a.includes(':') && !/^(fe[89ab]|fc|fd|::1\b|::\/)/i.test(a);
-  const isNonLinkLocalV6 = (a) => a.includes(':') && !/^(fe[89ab]|::1\b|::\/)/i.test(a);
   const upWanRows = wanRows.filter((i) => i.up);
   const scanRows = upWanRows.length ? [...upWanRows, ...wanRows.filter((i) => !i.up)] : wanRows;
-  const rawPrefixes = [...new Set([
-    ...scanRows.flatMap((i) => [...parseIpList(i.ipv6_prefixes), ...parseIpList(i.ipv6_pd)]),
-    ...parseIpList(wan.ipv6_prefix || wan.ipv6_pd),
-  ])];
-  const rawAddrs = [...new Set([
-    ...scanRows.flatMap((i) => parseIpList(i.ipv6addr)),
-    ...parseIpList(wan.ipv6),
-    ...parseIpList(home.internet?.ipv6),
-  ])];
-  const globalPrefixes = rawPrefixes.filter(isGlobalV6);
-  const globalAddrs = rawAddrs.filter(isGlobalV6);
-  const v6Prefixes = globalPrefixes.length ? globalPrefixes : rawPrefixes.filter(isNonLinkLocalV6);
-  const v6Addrs = globalAddrs.length ? globalAddrs : rawAddrs.filter(isNonLinkLocalV6);
-  const ipv6Prefix = v6Prefixes[0] || '';
-  const ipv6Addr = v6Addrs[0] || '';
-  const ipv6 = ipv6Prefix || ipv6Addr || '';
+  const v6 = pickV6Pair(
+    scanRows,
+    parseIpList(wan.ipv6_prefix || wan.ipv6_pd),
+    [...parseIpList(wan.ipv6), ...parseIpList(home.internet?.ipv6)],
+  );
   const uptime = Number(v4Row?.uptime || 0) > 0 ? Number(v4Row.uptime) : null;
-  return { ipv4, ipv6, ipv6Prefix, ipv6Addr, ipv6IsPrefix: Boolean(ipv6Prefix), uptime };
+  return { ipv4, ...v6, uptime };
+}
+
+export function pickAllWanSnapshots(wanIfaces, ov) {
+  const list = Array.isArray(wanIfaces?.interfaces) ? wanIfaces.interfaces : [];
+  const wanRows = list.filter(isWanRow);
+  const v4Rows = wanRows
+    .filter((i) => !isV6WanRow(i))
+    .sort((a, b) => {
+      const an = String(a.name || '').toLowerCase(), bn = String(b.name || '').toLowerCase();
+      if (an === 'wan' && bn !== 'wan') return -1;
+      if (bn === 'wan' && an !== 'wan') return 1;
+      return an.localeCompare(bn, undefined, { numeric: true });
+    });
+  if (v4Rows.length <= 1) {
+    const primary = pickPrimaryWanSnapshot(wanIfaces, ov);
+    const r0 = v4Rows[0] || null;
+    const fallbackUp = wanRows.some((i) => i?.up === true)
+      || (ov?.home?.wan?.up != null ? Boolean(ov.home.wan.up) : Boolean(ov?.home?.internet?.up));
+    const rawRtt = r0?.rtt_ms;
+    const rttMs = rawRtt != null && rawRtt !== '' && Number.isFinite(+rawRtt) && +rawRtt >= 0 ? +rawRtt : null;
+    return [{
+      ...primary,
+      name: r0?.name || 'wan',
+      proto: String(r0?.proto || '').trim().toLowerCase(),
+      device: r0?.device || r0?.l3_device || ov?.home?.wan?.ifname || '',
+      configDevice: String(r0?.config_device || ''),
+      up: r0 ? Boolean(r0.up) : fallbackUp,
+      gateway: String(r0?.gateway || '').trim(),
+      dns: parseIpList(r0?.dns),
+      rttMs,
+      rxBps: pos(r0?.rx_bps ?? ov?.home?.wan?.rx_bps),
+      txBps: pos(r0?.tx_bps ?? ov?.home?.wan?.tx_bps),
+    }];
+  }
+  const ports = Array.isArray(ov?.home?.ports) ? ov.home.ports : [];
+  const portByName = new Map();
+  for (const p of ports) {
+    const pnm = String(p?.name || '').trim().toLowerCase();
+    if (pnm) portByName.set(pnm, p);
+  }
+  const baseCount = new Map();
+  for (const r of v4Rows) {
+    if (!r?.up) continue;
+    const base = String(r.config_device || r.device || r.l3_device || '').trim().split('.')[0].toLowerCase();
+    if (base) baseCount.set(base, (baseCount.get(base) || 0) + 1);
+  }
+  return v4Rows.map((row) => {
+    const nm = String(row.name || '');
+    const base = nm.toLowerCase();
+    const v6Companion = wanRows.filter((i) => {
+      if (!isV6WanRow(i)) return false;
+      const cn = String(i.name || '').trim().toLowerCase();
+      return cn === `${base}_6` || (base === 'wan' && cn === 'wan6') || cn === `${base}6`;
+    });
+    const v6 = pickV6Pair([row, ...v6Companion]);
+    const uptime = Number(row.uptime || 0) > 0 ? Number(row.uptime) : null;
+    const rawRtt = row.rtt_ms;
+    const rttMs = rawRtt != null && rawRtt !== '' && Number.isFinite(+rawRtt) && +rawRtt >= 0 ? +rawRtt : null;
+    const rawDev = String(row.config_device || row.device || row.l3_device || '');
+    const devBase = rawDev.trim().split('.')[0].toLowerCase();
+    const matchedPort = row.up && devBase && baseCount.get(devBase) === 1 ? portByName.get(devBase) : null;
+    const rBps = pos(row.rx_bps) > 0 ? pos(row.rx_bps) : pos(matchedPort?.rx_bps);
+    const tBps = pos(row.tx_bps) > 0 ? pos(row.tx_bps) : pos(matchedPort?.tx_bps);
+    return {
+      name: nm,
+      proto: String(row.proto || '').trim().toLowerCase(),
+      device: String(row.device || row.l3_device || ''),
+      configDevice: String(row.config_device || ''),
+      up: Boolean(row.up),
+      ipv4: String(row.ipaddr || '').trim(),
+      ...v6,
+      uptime,
+      gateway: String(row.gateway || '').trim(),
+      dns: parseIpList(row.dns),
+      rttMs,
+      rxBps: rBps,
+      txBps: tBps,
+    };
+  });
+}
+
+export function aggregateMultiWanTraffic(ov, wanIfaces) {
+  const ports = Array.isArray(ov?.home?.ports) ? ov.home.ports : [];
+  if (ports.length < 2) return null;
+  const activeWans = pickAllWanSnapshots(wanIfaces, ov).filter((w) => w && w.up !== false);
+  if (activeWans.length < 2) return null;
+  const portByName = new Map();
+  for (const p of ports) {
+    const nm = String(p?.name || '').trim().toLowerCase();
+    if (nm) portByName.set(nm, p);
+  }
+  const seen = new Set();
+  const matched = [];
+  for (const w of activeWans) {
+    const rawDev = String(w.configDevice || w.device || '').trim();
+    const base = rawDev.split('.')[0].toLowerCase();
+    if (!base || seen.has(base)) continue;
+    const p = portByName.get(base);
+    if (!p || p.up === false) continue;
+    seen.add(base);
+    matched.push(p);
+  }
+  if (matched.length < 2) return null;
+  if (!matched.some((p) => Number(p.rx_bps || 0) > 0 || Number(p.tx_bps || 0) > 0)) return null;
+  let rx_bps = 0, tx_bps = 0, rx_bytes = 0, tx_bytes = 0;
+  for (const p of matched) {
+    const rBps = Number(p.rx_bps || 0), tBps = Number(p.tx_bps || 0);
+    const rBytes = Number(p.rx_bytes || 0), tBytes = Number(p.tx_bytes || 0);
+    rx_bps += Number.isFinite(rBps) && rBps > 0 ? rBps : 0;
+    tx_bps += Number.isFinite(tBps) && tBps > 0 ? tBps : 0;
+    rx_bytes += Number.isFinite(rBytes) && rBytes > 0 ? rBytes : 0;
+    tx_bytes += Number.isFinite(tBytes) && tBytes > 0 ? tBytes : 0;
+  }
+  const wan = ov?.home?.wan || {};
+  const wanRx = pos(wan.rx_bps), wanTx = pos(wan.tx_bps);
+  if ((wanRx > 0 || wanTx > 0) && (rx_bps + tx_bps) <= (wanRx + wanTx)) return null;
+  return { rx_bps, tx_bps, rx_bytes, tx_bytes, ports: matched.map((p) => String(p.name || '')) };
 }
 
 export function deriveWifiStatus(ov) {
@@ -238,7 +371,11 @@ export function extractSys(ov) {
     irq: cpu.irq_pct != null ? Math.round(+cpu.irq_pct) : null,
     gov: String(cpu.governor || npu.system?.cpu_gov || '').toLowerCase(),
     mTot, mAv, mAct, mBuf, mSlab, mReading, mLayout, mFixed, shares, pools,
-    hwTot: ctTot, ctTot, hwF, ftTot, ftHw, ftPct, hasFt, ddrF, hwR: fmtHwOffloadRatio(hwF, ctTot),
+    hwTot: ctTot, ctTot, hwF, ftTot, ftHw, ftPct, hasFt, ddrF,
+    hwR: fmtHwOffloadRatio(hwF, ctTot, {
+      offloadMode: offloadKind(ov?.capabilities || ov?.board_capabilities || {}),
+      caps: ov?.capabilities || ov?.board_capabilities || {},
+    }),
     l2brPonBridges, l2brD13uArmed, l2brUnmappedRejects, offloadReceipt, l2Rejected, l2Active,
     zcU: 'zcam_used' in homeNpu ? homeNpu.zcam_used : engNpu.zcam_used ?? off.zcam_used ?? npuTop.zcam_used ?? null,
     zcC: +(engNpu.zcam_max ?? homeNpu.zcam_capacity ?? off.zcam_capacity ?? npuTop.zcam_capacity ?? 0) || null,
@@ -333,4 +470,41 @@ export function appDevLabel(a, idx, gatewayIps) {
     extra: !main && count ? `${count} 台` : count > 1 ? `+${count - 1}` : '',
     count, list, gateway: Boolean(main?.gateway),
   };
+}
+
+export function resolveOverviewDeviceName(ov, caps = {}) {
+  const home = ov?.home || {};
+  const sys = ov?.sys || home.system || ov?.system || {};
+  const raw = [
+    home.device?.model,
+    sys.model,
+    sys.board_model,
+    caps?.board_name,
+    ov?.board_capabilities?.board_name,
+    caps?.model,
+    ov?.board_model,
+    home.device?.hostname,
+    sys.hostname,
+    ov?.board_id,
+  ].find((v) => typeof v === 'string' && v.trim() && v.trim().toLowerCase() !== 'unknown');
+  if (!raw) return '核心网关';
+  const clean = raw.trim().replace(/^[a-z0-9_-]+,\s*/i, '').trim();
+  return clean.replace(/^(?:ZTE\s+)?ZXEN\s+/i, '').trim() || clean || '核心网关';
+}
+
+export function hasHardwareOffloadEngine(ov, m = null, caps = {}) {
+  const c = (caps && Object.keys(caps).length) ? caps : (ov?.capabilities || ov?.board_capabilities || {});
+  if (typeof c.has_npu === 'boolean') return c.has_npu;
+  if (c.npu_backend || c.soc_family) return hasNpu(c);
+  if (!ov && !m) return false;
+  const sys = m || extractSys(ov);
+  return Boolean(
+    sys.hwF > 0
+    || sys.ftHw > 0
+    || sys.l2Active
+    || (sys.zcC && sys.zcC > 0)
+    || sys.ddrF > 0
+    || sys.woe?.active
+    || sys.sec?.active
+  );
 }

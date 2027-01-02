@@ -1114,6 +1114,11 @@ fn write_portal_tx_json_fields(w: &mut JsonWriter, tx: &TxCommitResult) {
         w.val_str(d);
     }
     w.end_arr();
+    w.key_arr("files");
+    for f in &tx.files {
+        w.val_str(f);
+    }
+    w.end_arr();
     if let Some(ref err) = tx.reload_error {
         w.kv_str("detail", err);
     }

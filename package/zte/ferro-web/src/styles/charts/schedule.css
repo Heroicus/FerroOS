@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
-/* FerroOS 6.5.0 — Charts: 7x24 Schedule Heatmap (Sticky Weekday Col + Mobile 7-Row Zero-Scroll Strip) */
+/* FerroOS 7.0.3 — Charts: 7x24 Schedule Heatmap (Sticky Weekday Col + Mobile Zero-Scroll Collapse) */
 
 .sched-matrix-box {
   width: 100%;
@@ -73,55 +73,6 @@
   background: linear-gradient(135deg, rgba(251, 191, 36, 0.88), rgba(245, 158, 11, 0.86));
   border-color: var(--warn-line);
 }
-
-/* Dedicated Mobile Zero-Scroll 7-Row Schedule Strip Primitives */
-.sched-strip-7 {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-  width: 100%;
-  min-width: 0;
-}
-.sched-strip-axis {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  padding-left: 40px;
-  font-family: var(--font-mono);
-  font-size: var(--t-micro);
-  color: var(--ink-3);
-}
-.sched-strip-row {
-  display: grid;
-  grid-template-columns: 34px minmax(0, 1fr);
-  align-items: center;
-  gap: 6px;
-  min-width: 0;
-}
-.sched-strip-day {
-  font-size: var(--t-micro);
-  font-weight: var(--fw-semi);
-  color: var(--ink-2);
-  white-space: nowrap;
-}
-.sched-strip-track {
-  display: grid;
-  grid-template-columns: repeat(24, minmax(0, 1fr));
-  gap: 1.5px;
-  height: 18px;
-  padding: 2px;
-  border-radius: var(--r-xs);
-  background: var(--el-1-card);
-  border: 1px solid var(--el-1-border);
-  overflow: hidden;
-}
-.sched-strip-cell {
-  border-radius: 2px;
-  background: transparent;
-}
-.sched-strip-cell.is-active { background: var(--accent); }
-.sched-strip-cell.is-active.is-warn,
-.sched-strip-cell.is-active.is-block { background: var(--warn); }
 
 /* Mobile Automatic Zero-Scroll 7-Row Collapse for Legacy 7x24 Matrix Tables */
 @media (max-width: 768px) {

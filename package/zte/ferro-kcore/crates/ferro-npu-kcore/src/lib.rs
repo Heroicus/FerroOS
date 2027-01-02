@@ -423,7 +423,7 @@ pub extern "C" fn ferro_npu_wltbl_global_encode(
         wmm_qos_en != 0,
         mul_to_uni_en != 0,
         d17_loaded != 0,
-        tx_buf_size,
+        tx_buf_size as u32,
     );
     unsafe {
         *(out_words4 as *mut [u32; 4]) = words;

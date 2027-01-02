@@ -8,6 +8,7 @@ import {
   renderDataTable as tbl, renderMetricStrip, renderTabs as tabs,
 } from '../../lib/ui-kit.js';
 import { syncUrlTab } from '../../lib/router.js';
+import { hasHwRateSlots } from '../../lib/caps.js';
 import { renderOverviewAppIcon } from '../../lib/brand-icons.js';
 import { setAppPolicyEnabled, deleteAppPolicy } from '../../lib/app-policy-api.js';
 import { mountBehaviorFilterPanel } from './behavior-filter.js';
@@ -53,27 +54,31 @@ export function mountClientsPolicyView(ctx, s, subRoute, wrap, eHost, stHost, { 
   };
 
   const buildLimitsCards = (rep, cMap) => {
-    const knownMax = Number(s.limitsMax || 0) > 0;
-    const slotTone = limitSlotTone(s.limitsUsed, s.limitsMax);
+    const caps = ctx?.board?.capabilities || ctx?.store?.getState?.()?.overview?.capabilities || {};
+    const hwRate = hasHwRateSlots(caps);
+    const knownMax = hwRate && Number(s.limitsMax || 0) > 0;
+    const slotTone = hwRate ? limitSlotTone(s.limitsUsed, s.limitsMax) : (s.limitsUsed > 0 ? 'info' : 'neutral');
     const limitFull = knownMax && s.limitsUsed >= s.limitsMax;
     const cards = [
       crd(
-        head('单机硬件限速总览',
-          bdg(slotTone === 'neutral' ? 'info' : slotTone, knownMax ? `${s.limitsUsed}/${s.limitsMax} 槽位` : `${s.limitsUsed} 槽（上限待确认）`),
+        head(hwRate ? '单机硬件限速总览' : '带宽限速规则',
+          bdg(slotTone === 'neutral' ? 'info' : slotTone, hwRate
+            ? (knownMax ? `${s.limitsUsed}/${s.limitsMax} 槽位` : `${s.limitsUsed} 槽（不限）`)
+            : `${s.limitsUsed} 条 · 软件队列不限槽`),
           B('+ 添加限速', 'btn-sm btn-primary', () => openLimitModal(ctx, s.clients, null, reload, { maxSlots: s.limitsMax }), rep || limitFull)),
         tbl([
-          col('slot', '槽位', (r) => (r.slot != null ? `#${r.slot}` : '待分配'), { mono: true }),
+          col('slot', hwRate ? '槽位' : '规则', (r, idx) => (r.slot != null ? `#${r.slot}` : hwRate ? '待分配' : `#${idx + 1}`), { mono: true }),
           col('mac', '终端', (r) => { const c = cMap.get(r.mac); return two(c?.display_name || '未命名', [c?.ip, r.mac].filter(Boolean).join(' · ')); }),
           col('rate', '限速', (r) => fmtPair(r.upload_bit_s, r.download_bit_s), { mono: true }),
-          col('st', '状态', (r) => r.error ? bdg('danger', `异常 (${r.error})`) : r.programmed ? bdg('ok', '硬件生效') : r.online === false ? bdg('muted', '离线占槽') : bdg('info', '待同步')),
+          col('st', '状态', (r) => r.error ? bdg('danger', `异常 (${r.error})`) : r.programmed ? bdg('ok', hwRate ? '硬件生效' : '队列生效') : r.online === false ? bdg('muted', hwRate ? '离线占槽' : '离线待命') : bdg('info', '待同步')),
           col('ops', '操作', (r) => editDel(
             () => openLimitModal(ctx, s.clients, r, reload, { maxSlots: s.limitsMax }),
             () => runAct(ctx, () => clearLimit(ctx, r.mac), null, async (res) => {
               const hw = isHwCleared(res);
-              ctx.store.toast(hw ? '已释放槽位' : '记录已移除（硬件槽位待同步）', hw ? 'ok' : 'warn');
+              ctx.store.toast(hw ? (hwRate ? '已释放槽位' : '已移除限速规则') : '记录已移除（待同步）', hw ? 'ok' : 'warn');
               await reload();
-            }), rep, repFn, '释放', flushPendingPaint), { align: 'right' }),
-        ], s.limits, '暂无硬件限速', { rowKey: (r) => r.mac || String(r.slot ?? '') })
+            }), rep, repFn, hwRate ? '释放' : '移除', flushPendingPaint), { align: 'right' }),
+        ], s.limits, hwRate ? '暂无硬件限速' : '暂无带宽限速', { rowKey: (r) => r.mac || String(r.slot ?? '') })
       ),
     ];
     if (s.ikuaiReady && !s.kmodReady) {
@@ -132,13 +137,20 @@ export function mountClientsPolicyView(ctx, s, subRoute, wrap, eHost, stHost, { 
     const act = s.schedules.filter((x) => x.enabled !== false && x.active_now).length;
 
     setAlrt(eHost, 'warn', s.loadErr ? '加载失败' : '', s.loadErr);
+    const caps = ctx?.board?.capabilities || ctx?.store?.getState?.()?.overview?.capabilities || {};
+    const hwRate = hasHwRateSlots(caps);
     const groupMembers = new Set(s.groups.flatMap((g) => g.members)).size;
-    const knownMax = Number(s.limitsMax || 0) > 0;
+    const knownMax = hwRate && Number(s.limitsMax || 0) > 0;
     patchChildren(stHost, [renderMetricStrip([
       { label: s.nftActive ? '生效时段 / 总数' : '命中时段 / 总数', value: s.ikuaiReady ? `${act} / ${s.schedules.length}` : '--', tone: act && s.nftActive ? 'ok' : 'neutral' },
       { label: '分组 / 涉及终端', value: `${s.groups.length} / ${groupMembers}` },
       { label: '连接限制', value: s.ikuaiReady ? `${s.connLimits.length} 条` : '--', sub: s.ikuaiReady ? (s.kmodReady ? '内核就绪' : '组件待装') : '', tone: s.ikuaiReady && !s.kmodReady ? 'warn' : 'neutral' },
-      { label: '限速槽位', value: s.hasLimits ? (knownMax ? `${s.limitsUsed}/${s.limitsMax}` : `${s.limitsUsed}/--`) : '--', sub: s.hasLimits ? (knownMax ? `硬件生效 ${s.limitsProg}` : '上限待确认') : '', tone: s.hasLimits ? limitSlotTone(s.limitsUsed, s.limitsMax) : 'neutral' },
+      {
+        label: hwRate ? '限速槽位' : '带宽限速规则',
+        value: s.hasLimits ? (knownMax ? `${s.limitsUsed}/${s.limitsMax}` : `${s.limitsUsed} 条`) : '--',
+        sub: s.hasLimits ? (hwRate ? (knownMax ? `硬件生效 ${s.limitsProg}` : '不限槽位') : '软件队列不限槽') : (hwRate ? '硬件待同步' : '软件队列不限槽'),
+        tone: s.hasLimits ? (hwRate ? limitSlotTone(s.limitsUsed, s.limitsMax) : (s.limitsUsed > 0 ? 'info' : 'neutral')) : 'neutral',
+      },
       { label: '拉黑终端', value: `${bl.length} 台`, tone: bl.length ? 'warn' : 'neutral' },
       { label: '应用策略', value: `${s.appPolicies.length} 条` },
     ], { cols: 6, className: 'cli-policy-kpis' })]);

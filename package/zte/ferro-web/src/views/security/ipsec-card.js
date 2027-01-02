@@ -7,15 +7,15 @@ import {
 } from '../../lib/ui-kit.js';
 import { renderBespokeSvg } from '../../lib/bespoke-svgs.js';
 import {
-  LONG_OPTS, SEC_API, ACT_BTN_STYLE, isReplay, errMsg, muted, fmtNum,
+  LONG_OPTS, SEC_API, isReplay, errMsg, muted, fmtNum,
   stk, fgrid, rowBox, spread, warn, sBtn, headB, telGrid, mIn,
   mkHead, mkField, mkSelect, mkSwitch, mkSecret, confirmModal, postAct,
-  validIpv4, validIpv4Cidr, validCidrItem,
+  validIpv4, validIpv6, validIpv4Cidr, validCidrItem,
 } from './common.js';
 
 export function openIpsecGwModal(ctx, gw, reload) {
   const rp = isReplay(ctx);
-  const rv4 = mIn(gw.remote_v4 || gw.server_v4 || gw.remote_host || '', '远端 IPv4 或域名', rp);
+  const rv4 = mIn(gw.remote_v4 || gw.server_v4 || gw.remote_host || '', '远端服务器 IPv4', rp);
   const rv6 = mIn(gw.remote_v6 || gw.server_v6 || '', '远端 IPv6（选填）', rp);
   const lid = mIn(gw.local_id || '', '如 ferro-router', rp);
   const rid = mIn(gw.remote_id || '', '如 gateway.remote', rp);
@@ -31,28 +31,66 @@ export function openIpsecGwModal(ctx, gw, reload) {
     null,
     rp
   );
+  const forceV4Sw = mkSwitch(
+    '强制海外 DNS 仅返回 IPv4 (AAAA 过滤)',
+    '防止海外网站优先走 IPv6 绕过分流隧道',
+    gw.force_overseas_ipv4 !== false,
+    null,
+    rp
+  );
+  const blockDotSw = mkSwitch(
+    '拦截局域网 DoT (TCP 853)',
+    '阻止客户端绕过路由器分流 DNS 直连外部 DoT',
+    gw.block_dot !== false,
+    null,
+    rp
+  );
   const psk = mkSecret({ label: '预共享密钥 (IKEv2 PSK)', placeholder: gw.has_psk ? '已配置（留空不变）' : '输入 PSK', hasSaved: Boolean(gw.has_psk), savedText: '已配置', clearText: '清空 PSK', disabled: rp });
 
   const saveB = sBtn('保存配置', 'btn-primary', async () => {
     const a4 = rv4.value.trim(); const a6 = rv6.value.trim(); const l4 = lv4.value.trim(); const l6 = lv6.value.trim();
     const li = lid.value.trim(); const ri = rid.value.trim(); const pv = psk.input.value.trim();
     if (!gw.custom_swanctl && !a4 && !a6) return warn(ctx, '请填写远端服务器 IPv4 或 IPv6', rv4);
+    if (a4 && !validIpv4(a4)) return warn(ctx, '远端服务器 IPv4 须为有效 IPv4 地址', rv4);
+    if (a6 && !validIpv6(a6)) return warn(ctx, '远端服务器 IPv6 须为有效 IPv6 地址', rv6);
     if (l4 && !validIpv4Cidr(l4)) return warn(ctx, '隧道 IPv4 须为有效 CIDR', lv4);
     if (l6 && !validCidrItem(l6)) return warn(ctx, '隧道 IPv6 须为有效 CIDR', lv6);
     if ([a4, a6, li, ri, pv].some((v) => /["\\\r\n]/.test(v))) return warn(ctx, '地址、ID 与 PSK 不可含引号/反斜杠/换行');
     if (cnDns.value.trim() && !validIpv4(cnDns.value.trim())) return warn(ctx, '国内 DNS 须为有效 IPv4', cnDns);
-    const p = { action: 'save', remote_v4: a4, remote_v6: a6, local_id: li, remote_id: ri, local_v4: l4, local_v6: l6, auth_mode: 'psk', route_mode: modeS.value, encap: encapSw.chk.checked, cn_dns: cnDns.value.trim(), overseas_dns: osDns.value.trim() };
+    const osRaw = osDns.value.trim();
+    const osList = osRaw ? osRaw.split(/[\s,]+/).filter(Boolean) : [];
+    if (osRaw && (!osList.length || osList.some((ip) => !validIpv4(ip) && !validIpv6(ip)))) {
+      return warn(ctx, '隧道解析 DNS 须为有效的 IPv4/IPv6 地址列表（空格或逗号分隔）', osDns);
+    }
+    const p = {
+      action: 'save',
+      remote_v4: a4,
+      remote_v6: a6,
+      local_id: li,
+      remote_id: ri,
+      local_v4: l4,
+      local_v6: l6,
+      auth_mode: 'psk',
+      route_mode: modeS.value,
+      encap: encapSw.chk.checked,
+      force_overseas_ipv4: forceV4Sw.chk.checked,
+      block_dot: blockDotSw.chk.checked,
+      cn_dns: cnDns.value.trim(),
+      overseas_dns: osRaw,
+    };
     if (psk.clearChk.checked) p.clear_psk = true; else if (pv) p.psk = pv;
     await postAct(ctx, `${SEC_API}ipsec-gw`, p, `节点配置已保存${gw.enabled ? '（修改服务器或密钥请重连生效）' : ''}`, async () => { ctx.store.closeModal(); await reload(); }, saveB);
   }, rp);
 
   ctx.store.openModal('IPsec 隧道节点配置', stk(
     gw.custom_swanctl ? renderAlert('info', '保留自定义连接配置', '仅更新通用分流参数，不覆盖自定义配置文件。') : null,
-    fgrid(mkField('远端 IPv4 / 域名', rv4), mkField('远端 IPv6', rv6), mkField('本地标识', lid), mkField('远端标识', rid), mkField('隧道内网 IPv4 (CIDR)', lv4), mkField('隧道内网 IPv6 (CIDR)', lv6)),
+    fgrid(mkField('远端服务器 IPv4', rv4), mkField('远端 IPv6', rv6), mkField('本地标识', lid), mkField('远端标识', rid), mkField('隧道内网 IPv4 (CIDR)', lv4), mkField('隧道内网 IPv6 (CIDR)', lv6)),
     mkField('出站分流模式', modeS, null, 'IKEv2 认证 · 硬件 AES-GCM 加密卸载'),
     encapSw.row,
+    forceV4Sw.row,
+    blockDotSw.row,
     psk.wrap,
-    fgrid(mkField('国内直连 DNS', cnDns, null, '默认 223.5.5.5'), mkField('隧道解析 DNS', osDns, null, '默认 8.8.8.8'))
+    fgrid(mkField('国内直连 DNS', cnDns, null, '默认 223.5.5.5'), mkField('隧道解析 DNS', osDns, null, '支持多个 IP，空格或逗号分隔，默认 8.8.8.8'))
   ), mkFoot(ctx, saveB));
 }
 
@@ -155,8 +193,8 @@ export function renderIpsecGwSection(ctx, gw, reload, activeProxy, track = null)
   );
 
   const encapSwitch = mkSwitch(
-    h('span', { class: 'bespoke-title-row' }, renderBespokeSvg('ipsec-udp4500', { width: 18, style: { '--fo-accent': 'var(--accent)' } }), 'UDP 4500 封装 (encap)'),
-    '防止运营商丢弃原生 ESP 协议 50',
+    h('span', { class: 'bespoke-title-row' }, renderBespokeSvg('ipsec-udp4500', { width: 18, style: { '--fo-accent': 'var(--accent)' } }), '运营商防阻断兼容封装 (UDP 4500)'),
+    '将加密报文封装为 UDP 4500，防止运营商拦截原生协议导致断流',
     encapOn,
     async (next) => {
       if (rp || !inst) return;
@@ -187,7 +225,7 @@ export function renderIpsecGwSection(ctx, gw, reload, activeProxy, track = null)
           blackhole ? '检测到 IPsec 隧道数据面黑洞（已自动旁路直连）' : 'IPsec 隧道故障降级（已自动旁路直连）'),
         h('p', { class: 'ipsec-callout-desc' }, failoverReason || '隧道有发出无回包或握手超时，路由器已自动撤回隧道劫持改走宽带直连，避免全网断网。'),
         hasSaPkts ? h('div', { class: 'mono t-caption ipsec-callout-meta' }, `封装模式：${encapMode === 'udp' ? 'TUNNEL-in-UDP (4500)' : encapMode === 'esp' ? 'TUNNEL (原生 ESP 50)' : '未知'} · 收 ${fmtNum(saIn)} / 发 ${fmtNum(saOut)} 包`) : null),
-      h('div', { class: 'row', style: { gap: '8px', flexShrink: 0 } },
+      h('div', { class: 'row' },
         !encapOn
           ? sBtn('开启 UDP 4500 并重连', 'btn-sm btn-primary', (ev) => wrap(async () => {
               const b = ev?.currentTarget;
@@ -204,8 +242,8 @@ export function renderIpsecGwSection(ctx, gw, reload, activeProxy, track = null)
         sBtn('立即重试', 'btn-sm', (ev) => runAct('restart', '重连', ev?.currentTarget), rp || !inst || !en)))
     : null;
 
-  const rcB = sBtn('重连隧道', 'btn-sm', () => runAct('restart', '重连', rcB), rp || !inst || !en, { style: ACT_BTN_STYLE });
-  const rlB = sBtn('更新分流规则库', 'btn-sm', () => runAct('update_rules', '更新规则', rlB), rp || !inst, { style: ACT_BTN_STYLE });
+  const rcB = sBtn('重连隧道', 'btn-sm', () => runAct('restart', '重连', rcB), rp || !inst || !en);
+  const rlB = sBtn('更新分流规则库', 'btn-sm', () => runAct('update_rules', '更新规则', rlB), rp || !inst);
 
   return renderCard(
     mkHead(headB('硬件加密加速 IPsec 分流网关', tone, lbl, true), sBtn('节点配置', 'btn-sm btn-primary', () => openIpsecGwModal(ctx, gw, reload), rp)),
@@ -215,8 +253,8 @@ export function renderIpsecGwSection(ctx, gw, reload, activeProxy, track = null)
       masterSwitchRow,
       telGrid([
         ['隧道连接状态', !inst ? '未安装' : blackhole ? '数据面黑洞' : failover ? '已旁路直连' : up ? '已建立连接' : en ? '等待握手' : '已关闭', [gw.xfrm0_v4, gw.xfrm0_v6].filter(Boolean).join(' · ') || '虚拟隧道接口', tone === 'muted' ? 'neutral' : tone],
-        ['封装与 SA 报文', encapMode === 'udp' ? 'TUNNEL-in-UDP' : encapMode === 'esp' ? 'TUNNEL (ESP)' : (encapOn ? 'UDP 4500' : '原生 ESP'), hasSaPkts ? `收 ${fmtNum(saIn)} / 发 ${fmtNum(saOut)} 包` : (hwActive ? `硬件 ${fmtNum(hwPkts)} 包 · ${fmtNum(hwErr)} 错` : '待建立加密通道'), (blackhole || (saOut > 0 && saIn === 0)) ? 'danger' : encapMode === 'udp' ? 'ok' : 'neutral'],
-        ['硬件加解密吞吐', hwActive ? (gw.hw_bytes != null ? fmtBytes(gw.hw_bytes) : '—') : gw.hw_enabled ? '硬件就绪' : '未启用', hwActive ? `${fmtNum(hwPkts)} 包 · ${fmtNum(hwErr)} 错误 · ${fmtNum(hwFbk)} 回退` : (en && gw.routed_bytes != null ? `分流 ${fmtBytes(gw.routed_bytes)} · ${fmtNum(rtPkts)} 包` : '产生隧道流量后实时统计'), hwActive ? (hwErr || hwFbk ? 'warn' : 'ok') : 'neutral'],
+        ['协议穿透封装', encapMode === 'udp' ? 'UDP 4500 封装中' : encapMode === 'esp' ? '原生 ESP 直传' : (encapOn ? 'UDP 4500 封装' : '原生 ESP'), hasSaPkts ? `收 ${fmtNum(saIn)} / 发 ${fmtNum(saOut)} 包` : (hwActive ? `硬件 ${fmtNum(hwPkts)} 包 · ${fmtNum(hwErr)} 错` : '防止运营商拦截原生加密流'), (blackhole || (saOut > 0 && saIn === 0)) ? 'danger' : encapMode === 'udp' ? 'ok' : 'neutral'],
+        ['加密加速吞吐', hwActive ? (gw.hw_bytes != null ? fmtBytes(gw.hw_bytes) : '—') : gw.hw_enabled ? '硬件就绪' : '内核加密', hwActive ? `${fmtNum(hwPkts)} 包 · ${fmtNum(hwErr)} 错误 · ${fmtNum(hwFbk)} 回退` : (en && gw.routed_bytes != null ? `分流 ${fmtBytes(gw.routed_bytes)} · ${fmtNum(rtPkts)} 包` : '产生隧道流量后实时统计'), hwActive ? (hwErr || hwFbk ? 'warn' : 'ok') : 'neutral'],
         ['国内分流规则库', `${ready} / 3 就绪`, ready === 3 ? `v4 · v6 · 域名${rSz ? ` (${fmtBytes(rSz)})` : ''}` : `IPv4 ${rf[0] ? '正常' : '缺失'} · IPv6 ${rf[1] ? '正常' : '缺失'} · 域名 ${rf[2] ? '正常' : '缺失'}`, ready === 3 ? 'ok' : ready ? 'warn' : 'neutral'],
       ]),
       epStrip,

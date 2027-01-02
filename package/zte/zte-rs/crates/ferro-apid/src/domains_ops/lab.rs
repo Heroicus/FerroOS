@@ -9,7 +9,7 @@ use zte_sqm_ctl::hw_slots::HwRateSlotManager;
 use zte_sys::json::JsonWriter;
 use zwrt_flight::BlackboxEngine;
 
-use super::shared::{next_task_id, read_sys_str};
+use super::shared::next_task_id;
 use crate::domains_net::{
     build_read_receipt, build_write_receipt, load_tsv_rows, save_tsv_rows, write_board_header,
 };
@@ -130,16 +130,25 @@ pub fn handle_lab_hwdiag(
 ) -> HttpResponse {
     let (snap, _hits) = snapshots.get_or_refresh();
     let slots_used = hw_slots.lock().unwrap().counts().used;
-    let temp_mc = read_sys_str(&resolve_in_sysroot(
+    let temp_mc = crate::live_hw::read_soc_temp_millic_in(sysroot);
+    let sec_stats = if board.is_zte() {
+        fs::read_to_string(resolve_in_sysroot(
+            sysroot,
+            "/sys/kernel/debug/zx279133-ipsec/stats",
+        ))
+        .ok()
+    } else {
+        None
+    };
+    let proc_crypto = fs::read_to_string(resolve_in_sysroot(sysroot, "/proc/crypto")).ok();
+    let proc_crypto_backend = proc_crypto
+        .as_deref()
+        .map(ferro_ipsec::status::detect_proc_crypto_backend)
+        .unwrap_or(board.crypto_backend);
+    let ft = crate::live_hw::read_flowtable_summary_with_fallback(
         sysroot,
-        "/sys/class/thermal/thermal_zone0/temp",
-    ))
-    .and_then(|v| v.parse::<i64>().ok());
-    let sec_stats = fs::read_to_string(resolve_in_sysroot(
-        sysroot,
-        "/sys/kernel/debug/zx279133-ipsec/stats",
-    ))
-    .ok();
+        Some((snap.conntrack.hw_offload as u64, snap.conntrack.sw_offload as u64)),
+    );
 
     let mut w = JsonWriter::with_capacity(2048);
     w.begin_obj();
@@ -148,6 +157,11 @@ pub fn handle_lab_hwdiag(
     w.kv_u64("cpu_cores", board.cpu_cores as u64);
     w.kv_str("npu_backend", board.npu_backend);
     w.kv_str("crypto_backend", board.crypto_backend);
+    w.kv_str("proc_crypto_backend", proc_crypto_backend);
+    w.kv_bool("aes_ni", board.aes_ni || proc_crypto_backend == "aes_ni");
+    w.kv_bool("has_npu", board.has_npu());
+    w.kv_bool("has_hw_offload", board.has_hw_offload());
+    w.kv_bool("has_flow_offload", board.has_flow_offload());
     w.kv_u64("tcf_pool_mib", board.tcf_pool_mib as u64);
     match snap.zcam_ready {
         Some(v) => w.kv_bool("zcam_ready", v),
@@ -162,13 +176,22 @@ pub fn handle_lab_hwdiag(
     w.kv_u64("conntrack_hw_offload", snap.conntrack.hw_offload as u64);
     w.kv_u64("conntrack_sw_offload", snap.conntrack.sw_offload as u64);
     w.kv_bool("conntrack_complete", snap.conntrack.complete);
+    w.kv_bool("flowtable_present", ft.present);
+    w.kv_u64("flowtable_hw", ft.flowtable_hw);
+    w.kv_u64("flowtable_sw", ft.flowtable_sw);
+    w.kv_u64("flowtable_total", ft.flowtable_total);
+    w.kv_u64("flowtable_hw_pct", u64::from(ft.flowtable_hw_pct));
     let l2_healthy = snap.l2br.present
         && snap.l2br.ppu_armed
         && snap.l2br.pon_active_count > 0
         && snap.l2br.reject_pon_omci_unmapped.is_empty();
     w.kv_bool(
         "hw_offload_zero_warning",
-        !l2_healthy && snap.conntrack.complete && snap.conntrack.total > 0 && snap.conntrack.hw_offload == 0,
+        board.has_npu()
+            && !l2_healthy
+            && snap.conntrack.complete
+            && snap.conntrack.total > 0
+            && snap.conntrack.hw_offload == 0,
     );
     w.key_obj("l2br");
     w.kv_bool("present", snap.l2br.present);
@@ -260,6 +283,38 @@ mod tests {
         assert!(body.contains(r#""unmapped_rejects":1"#), "{body}");
         assert!(body.contains(r#""reject_reason":"pon_omci_unmapped""#), "{body}");
         assert!(body.contains(r#""reject_dev":"br-wan-bridge""#), "{body}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn lab_hwdiag_suppresses_zero_hw_offload_warning_on_non_npu_boards_and_reads_proc_crypto() {
+        let dir = PathBuf::from(format!("/tmp/ferro_lab_x86_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("proc/net")).unwrap();
+        fs::create_dir_all(dir.join("sys/devices/virtual/dmi/id")).unwrap();
+        fs::write(dir.join("sys/devices/virtual/dmi/id/sys_vendor"), "CWWK\n").unwrap();
+        fs::write(
+            dir.join("proc/net/nf_conntrack"),
+            "ipv4 2 tcp 6 59 ESTABLISHED src=192.168.1.2 dst=1.1.1.1 sport=40000 dport=443 packets=100 bytes=65536 [OFFLOAD]\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("proc/crypto"),
+            "name         : gcm(aes)\nmodule       : aesni_intel\ndriver       : generic-gcm-aesni\n",
+        )
+        .unwrap();
+        let board = BoardCapabilities::detect(Some(&dir));
+        assert!(!board.has_npu());
+        let snapshots = SharedSnapshotCache::new(Some(dir.clone()), 1000, 1024);
+        let hw_slots = Mutex::new(HwRateSlotManager::new());
+        let resp = handle_lab_hwdiag(Some(&dir), &hw_slots, &snapshots, &board);
+        assert_eq!(resp.status, 200);
+        let body = String::from_utf8(resp.body).unwrap();
+        assert!(body.contains(r#""hw_offload_zero_warning":false"#), "{body}");
+        assert!(body.contains(r#""has_hw_offload":false"#), "{body}");
+        assert!(body.contains(r#""has_flow_offload":true"#), "{body}");
+        assert!(body.contains(r#""aes_ni":true"#), "{body}");
+        assert!(body.contains(r#""flowtable_total":1"#), "{body}");
         let _ = fs::remove_dir_all(&dir);
     }
 }

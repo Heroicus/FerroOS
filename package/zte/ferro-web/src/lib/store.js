@@ -19,7 +19,7 @@ function writePref(key, val) {
   } catch (_) {}
 }
 
-const ROOT_ATTR_KEYS = ['theme', 'density', 'viewMode', 'modal', 'drawer', 'cmdkOpen', 'mobileNavOpen'];
+const ROOT_ATTR_KEYS = ['theme', 'density', 'viewMode', 'modal', 'drawer', 'cmdkOpen', 'mobileNavOpen', 'txStatus'];
 const THEME_COLORS = { dark: '#09090B', light: '#FAFAFA' };
 
 function isDesktopViewport() {
@@ -40,6 +40,7 @@ function applyRootAttrs(state) {
     || state.cmdkOpen
     || root.hasAttribute?.('data-logout-open')
     || (state.mobileNavOpen && !isDesktopViewport())
+    || isTxPending(state.txStatus)
   );
   root.classList?.toggle?.('is-overlay-open', overlayOpen);
 }

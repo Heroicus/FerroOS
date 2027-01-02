@@ -67,13 +67,13 @@ export const PPPOE_MCAST_MODES = [
   ['vlan', '通过独立组播 VLAN 承载'],
 ];
 
-export const DSA_RESERVED = new Set([59, 60, 61, 62]);
+const DSA_RESERVED = new Set([59, 60, 61, 62]);
 export const DEF_VENDOR = 'CTCIPTV';
 export const DEF_TPL = '{vendor}|{user}|{pass}';
 
 export const prioStr = (v) => (v === null || v === undefined ? '' : String(v).trim());
-export const parseSendopts = (raw) => String(raw || '').split(/[\r\n,]+/).map((s) => s.trim()).filter(Boolean);
-export const normalizeHex = (raw) => String(raw || '')
+const parseSendopts = (raw) => String(raw || '').split(/[\r\n,]+/).map((s) => s.trim()).filter(Boolean);
+const normalizeHex = (raw) => String(raw || '')
   .trim()
   .replace(/^(?:0x3c|3c|60)\s*:/i, '')
   .replace(/^0x/i, '')

@@ -25,10 +25,10 @@ use crate::receipt::HwProgrammed;
 use crate::snapshot::{resolve_in_sysroot, BoardCapabilities};
 
 use super::creds::{
-    cleanup_placeholder_ssid5_uci_with, decide_coherent_mesh_cred_update,
-    is_placeholder_mesh_ssid, read_primary_wifi_credentials,
+    append_primary_creds_to_json, cleanup_placeholder_ssid5_uci_with,
+    decide_coherent_mesh_cred_update, is_placeholder_mesh_ssid, read_primary_wifi_credentials,
     read_primary_wifi_credentials_checked, write_primary_creds_to_zmesh_uci_with,
-    CoherentCredDecision, PrimaryWifiCreds,
+    zmesh_uci_matches_primary_creds, CoherentCredDecision, PrimaryWifiCreds,
 };
 use super::rpc::{
     extract_json_object_raw, extract_json_str_flex, extract_opt_bool_strict,
@@ -41,8 +41,9 @@ use super::rpc::{
 };
 use super::service::{
     apply_zmesh_uci_settings_live, compute_user_disabled_update, current_mesh_arch_mode,
-    ensure_zmeshd_socket_ready_live, sync_from_primary_router_to_zmesh_live,
-    sync_zmesh_services_live, wants_enable_roam_11r, SavedMeshSettings, SkipLocalSyncGuard,
+    ensure_zmeshd_socket_ready_live, prepare_creds_for_wireless_sync,
+    sync_from_primary_router_to_zmesh_live, sync_zmesh_services_live, wants_enable_roam_11r,
+    SavedMeshSettings, SkipLocalSyncGuard,
 };
 use super::topology::{
     load_mesh_rooms, normalize_and_partition_nodes, resolve_fttr_onu_id_by_al_mac,
@@ -272,6 +273,14 @@ fn active_mlo_state(
         }
     }
     (mlo_active, mlo_radios)
+}
+
+fn reload_or_restart_local_wifi_live() {
+    if crate::domains_net::reject_11r_if_mlo_active(None, true).is_err() {
+        crate::domains_net::spawn_full_wifi_restart();
+    } else {
+        spawn_detached("/sbin/wifi", &["reload"]);
+    }
 }
 
 fn is_managed_mlo_iface_sec(sec: &crate::domains_net::UciSection) -> bool {
@@ -991,7 +1000,7 @@ fn apply_zmesh_save_tx(
             if defer_local_wifi && !Path::new("/etc/init.d/zmeshd").exists() {
                 let _ = crate::live_hw::run_cmd_capture_timeout(SYNC_LOCAL_WIFI_PATH, &[], 8000);
             } else if mutated_wireless_directly {
-                spawn_detached("/sbin/wifi", &["reload"]);
+                reload_or_restart_local_wifi_live();
             }
             if roam_mirrored && Path::new("/etc/init.d/usteer").exists() {
                 spawn_detached("/etc/init.d/usteer", &["reload"]);
@@ -1421,7 +1430,7 @@ fn handle_switch_bands_action(
                     );
                 }
             } else {
-                spawn_detached("/sbin/wifi", &["reload"]);
+                reload_or_restart_local_wifi_live();
             }
             crate::live_hw::invalidate_live_caches_for_pkg("zmesh");
             crate::live_hw::invalidate_live_caches_for_pkg("wireless");
@@ -1753,7 +1762,7 @@ fn handle_set_node_radio_action(
                         );
                     }
                 } else {
-                    spawn_detached("/sbin/wifi", &["reload"]);
+                    reload_or_restart_local_wifi_live();
                 }
                 crate::live_hw::invalidate_live_caches_for_pkg("zmesh");
                 crate::live_hw::invalidate_live_caches_for_pkg("wireless");
@@ -2335,36 +2344,35 @@ pub(super) fn run_local_wifi_sync_in_process(
     ferro_wifi_ctl::sync_local_wifi::execute(&opts)
 }
 
-fn ensure_live_zmesh_creds_before_onboard() {
-    let z_uci = parse_uci_file(Path::new("/etc/config/zmesh"));
+pub(super) fn ensure_live_zmesh_creds_before_onboard_in<F>(sysroot: Option<&Path>, mut on_sync: F) -> bool
+where
+    F: FnMut() -> Result<(), String>,
+{
+    let z_uci = parse_uci_file(&resolve_in_sysroot(sysroot, "/etc/config/zmesh"));
     let zsec = z_uci
         .iter()
         .find(|s| s.name == "global")
         .or_else(|| z_uci.first());
+    if let Some(primary) = read_primary_wifi_credentials(sysroot) {
+        if !zmesh_uci_matches_primary_creds(zsec, &primary) {
+            return on_sync().is_ok();
+        }
+        return false;
+    }
     let uci_ssid = zsec.and_then(|s| s.opt("ssid")).unwrap_or("").trim();
     let uci_psk = zsec
         .and_then(|s| s.opt("passphrase").or_else(|| s.opt("key")))
         .unwrap_or("");
-    let runtime_json = std::fs::read_to_string("/var/run/zmesh/zmeshd.json").unwrap_or_default();
-    let rt_ssid = extract_json_string(&runtime_json, "ssid").unwrap_or_default();
-    let rt_psk = extract_json_string(&runtime_json, "passphrase").unwrap_or_default();
-
-    let uci_stale = is_placeholder_mesh_ssid(uci_ssid) || uci_psk.len() < 8;
-    let runtime_stale = is_placeholder_mesh_ssid(&rt_ssid)
-        || rt_psk.len() < 8
-        || (!uci_ssid.is_empty() && rt_ssid != uci_ssid);
-
-    if uci_stale {
-        let _ = sync_from_primary_router_to_zmesh_live();
-    } else if runtime_stale && Path::new("/etc/init.d/zmeshd").exists() {
-        if let Ok(_guard) = SkipLocalSyncGuard::acquire() {
-            let _ = crate::live_hw::run_cmd_capture_timeout(
-                "/etc/init.d/zmeshd",
-                &["reload"],
-                5000,
-            );
-        }
+    if is_placeholder_mesh_ssid(uci_ssid) || uci_psk.len() < 8 {
+        return on_sync().is_ok();
     }
+    false
+}
+
+fn ensure_live_zmesh_creds_before_onboard() {
+    let _ = ensure_live_zmesh_creds_before_onboard_in(None, || {
+        sync_from_primary_router_to_zmesh_live().map(|_| ())
+    });
 }
 
 fn dispatch_zmesh_rpc_action(
@@ -2974,9 +2982,14 @@ fn dispatch_zmesh_rpc_action(
                 }
             }
 
-            if live_host {
-                ensure_zmeshd_socket_ready_live(body)?;
-            }
+            let ws_creds = if sub_act == "wireless_sync" {
+                prepare_creds_for_wireless_sync(sysroot, live_host)?
+            } else {
+                if live_host {
+                    ensure_zmeshd_socket_ready_live(body)?;
+                }
+                None
+            };
             let effective_rpc_act = if sub_act == "led" {
                 let want_on = extract_json_bool(body, "enabled")
                     .or_else(|| extract_json_bool(body, "on"))
@@ -2996,6 +3009,11 @@ fn dispatch_zmesh_rpc_action(
             pw.begin_obj();
             pw.kv_str("al_mac", &al_mac);
             pw.kv_str("action", effective_rpc_act);
+            if sub_act == "wireless_sync" {
+                if let Some(ref c) = ws_creds {
+                    append_primary_creds_to_json(&mut pw, c);
+                }
+            }
 
             match sub_act.as_str() {
                 "set_radio" => {
@@ -3835,6 +3853,9 @@ pub fn handle_wireless_mesh_post(
             }
             if let Some(ok) = extract_json_bool(res, "ok") {
                 w.kv_bool("ok", ok);
+            }
+            if let Some(err) = extract_json_string(res, "error").filter(|s| !s.is_empty()) {
+                w.kv_str("error", &err);
             }
         }
         if action == "frames_dump" {

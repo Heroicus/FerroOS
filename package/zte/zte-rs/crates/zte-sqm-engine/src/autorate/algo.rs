@@ -1346,6 +1346,8 @@ impl AutorateController {
     /// Evaluate concurrent multi-reflector (`min-of-3`) `autorate v2` tick with ICMP Timestamp
     /// OWD directional attribution, low-load dual-speed baseline lock, gentle `-8%` backoff,
     /// `ceiling_mem_kbps` + `45 s` hold, `+2% / 2 s` recovery, and `+1.5% / 4 s` post-hold probe.
+    /// `probes_sent` must be true only when ICMP probes were actually sent onto the wire
+    /// (local `sendto` / missing socket failures do NOT accumulate false loss strikes).
     /// Returns `(zone, rep_rtt_us, rep_base_us, min3_delta_us)`.
     #[allow(clippy::too_many_arguments)]
     pub fn step_loaded_batch(
@@ -1361,7 +1363,7 @@ impl AutorateController {
         ul_qlen: u32,
         dl_qlen: u32,
         samples: &[ReflectorSample],
-        has_icmp_sock: bool,
+        probes_sent: bool,
     ) -> (&'static str, u32, u32, u32) {
         let mut zone: &'static str = "hold";
         let dec_us = cfg.dec_ms.saturating_mul(1000);
@@ -1416,7 +1418,7 @@ impl AutorateController {
             }
         } else {
             min3_delta_us = 0;
-            if has_icmp_sock {
+            if probes_sent {
                 let loss_thresh = if cfg.refl_cnt > 1 { 2u32 } else { 1u32 };
                 self.consec_timeouts += 1;
                 if self.consec_timeouts >= loss_thresh
@@ -1426,6 +1428,11 @@ impl AutorateController {
                     alarm_from_loss = true;
                     min3_delta_us = dec_us.saturating_add(1000);
                 }
+            } else {
+                // Local probe send failure (no valid family socket or EPERM/ENETUNREACH on sendto):
+                // reset timeout/alarm counters instead of falsely throttling the WAN.
+                self.consec_timeouts = 0;
+                self.alarm_score = 0;
             }
         }
 

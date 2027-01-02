@@ -31,6 +31,11 @@ if any(seed != seeds[0] for seed in seeds[1:]):
 lines = seeds[0]
 for required in ("CONFIG_SIGNED_PACKAGES=y", "# CONFIG_BUILDBOT is not set",
                  "# CONFIG_ALL_KMODS is not set", "# CONFIG_PACKAGE_kmod-tun is not set",
+                 "CONFIG_KERNEL_DEBUG_KERNEL=y",
+                 "CONFIG_KERNEL_SOFTLOCKUP_DETECTOR=y",
+                 "CONFIG_KERNEL_HARDLOCKUP_DETECTOR=y",
+                 "CONFIG_KERNEL_DETECT_HUNG_TASK=y",
+                 "CONFIG_KERNEL_WQ_WATCHDOG=y",
                  "CONFIG_KERNEL_DEBUG_INFO=y",
                  "# CONFIG_KERNEL_DEBUG_INFO_REDUCED is not set",
                  "CONFIG_KERNEL_DEBUG_INFO_BTF=y",

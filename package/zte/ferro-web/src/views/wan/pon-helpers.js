@@ -81,7 +81,7 @@ export function resolvePonState(pon) {
     ? {
         present: true, enabled: true, online: true, isEpon: info.isEpon, stageNum: info.isEpon ? 3 : 5,
         serviceReady, tone: 'ok',
-        label: info.isEpon ? 'EPON 已注册' : o5 ? 'O5 已注册' : 'PON 已注册',
+        label: info.isEpon ? 'EPON 已注册' : o5 ? '已注册上线 (O5)' : 'PON 已注册',
       }
     : {
         present: true, enabled: true, online: false, isEpon: info.isEpon, stageNum,
@@ -156,7 +156,7 @@ export function resolvePonStepper(pon, st, auth) {
       : cur >= 6
         ? `当前处于 ${st.label}（局端弹出或静音状态）`
         : st.online
-          ? (st.serviceReady ? 'O5 正常上线 · 业务数据通道已就绪' : 'O5 已注册 · 等待局端业务流表就绪')
+          ? (st.serviceReady ? '已注册上线 (O5) · 业务数据通道已就绪' : '已注册上线 (O5) · 等待局端业务流表就绪')
           : `当前阶段：${st.label}`;
   return { steps, caption };
 }

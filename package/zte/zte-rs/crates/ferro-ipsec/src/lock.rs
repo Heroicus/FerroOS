@@ -16,10 +16,13 @@ use std::sync::{Condvar, Mutex, OnceLock};
 use ferro_common::flock::FileLock;
 use ferro_common::locks::{resolve_path, FERRO_IPSEC_LOCK, FERRO_PROXY_CTL_LOCK};
 
+pub const FERRO_DNS_OWNER_LOCK: &str = "/var/lock/ferro-dns-owner.lock";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum LockKind {
     Ipsec,
     ProxyCtl,
+    DnsOwner,
 }
 
 struct PathMutexPool {
@@ -75,12 +78,14 @@ fn lock_pool() -> &'static PathMutexPool {
 thread_local! {
     static HELD_IPSEC: RefCell<Vec<PathBuf>> = const { RefCell::new(Vec::new()) };
     static HELD_PROXY: RefCell<Vec<PathBuf>> = const { RefCell::new(Vec::new()) };
+    static HELD_DNS_OWNER: RefCell<Vec<PathBuf>> = const { RefCell::new(Vec::new()) };
 }
 
 fn is_held_in_tls(kind: LockKind, path: &Path) -> bool {
     match kind {
         LockKind::Ipsec => HELD_IPSEC.with(|v| v.borrow().iter().any(|p| p == path)),
         LockKind::ProxyCtl => HELD_PROXY.with(|v| v.borrow().iter().any(|p| p == path)),
+        LockKind::DnsOwner => HELD_DNS_OWNER.with(|v| v.borrow().iter().any(|p| p == path)),
     }
 }
 
@@ -88,6 +93,7 @@ fn push_tls(kind: LockKind, path: PathBuf) {
     match kind {
         LockKind::Ipsec => HELD_IPSEC.with(|v| v.borrow_mut().push(path)),
         LockKind::ProxyCtl => HELD_PROXY.with(|v| v.borrow_mut().push(path)),
+        LockKind::DnsOwner => HELD_DNS_OWNER.with(|v| v.borrow_mut().push(path)),
     }
 }
 
@@ -101,6 +107,7 @@ fn pop_tls(kind: LockKind, path: &Path) {
     match kind {
         LockKind::Ipsec => HELD_IPSEC.with(pop_from),
         LockKind::ProxyCtl => HELD_PROXY.with(pop_from),
+        LockKind::DnsOwner => HELD_DNS_OWNER.with(pop_from),
     }
 }
 
@@ -134,6 +141,11 @@ pub struct ProxyCtlLockGuard {
     _inner: SingleLockGuard,
 }
 
+/// RAII guard holding `/var/lock/ferro-dns-owner.lock` (resolved under `root`).
+pub struct DnsOwnerLockGuard {
+    _inner: SingleLockGuard,
+}
+
 /// RAII guard holding BOTH locks in strict canonical order:
 /// `FERRO_IPSEC_LOCK` -> `FERRO_PROXY_CTL_LOCK` (dropped in reverse order).
 pub struct IpsecAndProxyGuard {
@@ -143,11 +155,11 @@ pub struct IpsecAndProxyGuard {
 }
 
 fn acquire_single(root: &Path, kind: LockKind) -> Result<SingleLockGuard, String> {
-    let lock_const = match kind {
-        LockKind::Ipsec => FERRO_IPSEC_LOCK,
-        LockKind::ProxyCtl => FERRO_PROXY_CTL_LOCK,
+    let path = match kind {
+        LockKind::Ipsec => resolve_path(root, FERRO_IPSEC_LOCK),
+        LockKind::ProxyCtl => resolve_path(root, FERRO_PROXY_CTL_LOCK),
+        LockKind::DnsOwner => resolve_path(root, FERRO_DNS_OWNER_LOCK),
     };
-    let path = resolve_path(root, lock_const);
 
     if is_held_in_tls(kind, &path) {
         return Ok(SingleLockGuard {
@@ -160,7 +172,17 @@ fn acquire_single(root: &Path, kind: LockKind) -> Result<SingleLockGuard, String
         });
     }
 
-    // Enforce strict global lock ordering: ipsec-gw.lock MUST precede ferro-proxy-ctl.lock.
+    // Enforce strict global lock ordering:
+    // FERRO_IPSEC_LOCK -> FERRO_PROXY_CTL_LOCK -> FERRO_DNS_OWNER_LOCK.
+    let dns_path = resolve_path(root, FERRO_DNS_OWNER_LOCK);
+    if matches!(kind, LockKind::Ipsec | LockKind::ProxyCtl)
+        && is_held_in_tls(LockKind::DnsOwner, &dns_path)
+    {
+        return Err(
+            "lock order violation: ferro-dns-owner.lock must be acquired after ipsec/proxy locks"
+                .to_string(),
+        );
+    }
     if kind == LockKind::Ipsec {
         let proxy_path = resolve_path(root, FERRO_PROXY_CTL_LOCK);
         if is_held_in_tls(LockKind::ProxyCtl, &proxy_path) {
@@ -237,6 +259,11 @@ pub fn try_acquire_ipsec_lock(root: &Path) -> Result<Option<IpsecLockGuard>, Str
 /// Acquire exclusive `FERRO_PROXY_CTL_LOCK` (`/var/lock/ferro-proxy-ctl.lock` under `root`).
 pub fn acquire_proxy_ctl_lock(root: &Path) -> Result<ProxyCtlLockGuard, String> {
     acquire_single(root, LockKind::ProxyCtl).map(|inner| ProxyCtlLockGuard { _inner: inner })
+}
+
+/// Acquire exclusive `FERRO_DNS_OWNER_LOCK` (`/var/lock/ferro-dns-owner.lock` under `root`).
+pub fn acquire_dns_owner_lock(root: &Path) -> Result<DnsOwnerLockGuard, String> {
+    acquire_single(root, LockKind::DnsOwner).map(|inner| DnsOwnerLockGuard { _inner: inner })
 }
 
 /// Acquire BOTH locks in strict canonical order (`FERRO_IPSEC_LOCK` -> `FERRO_PROXY_CTL_LOCK`).

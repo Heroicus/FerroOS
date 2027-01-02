@@ -55,6 +55,7 @@ typedef int spinlock_t;
 #define U32_MAX UINT32_MAX
 #define BIT(i) (1UL << (i))
 #define min_t(t, a, b) ((t)(a) < (t)(b) ? (t)(a) : (t)(b))
+#define max_t(t, a, b) ((t)(a) > (t)(b) ? (t)(a) : (t)(b))
 #define max(a, b) ((a) > (b) ? (a) : (b))
 #define clamp_t(t, val, lo, hi) \
 	((t)(val) < (t)(lo) ? (t)(lo) : ((t)(val) > (t)(hi) ? (t)(hi) : (t)(val)))
@@ -67,7 +68,11 @@ typedef int spinlock_t;
 #define ether_addr_equal(a, b) (!memcmp((a), (b), 6))
 #define is_valid_ether_addr(a) (!((a)[0] & 1) && memcmp((a), "\0\0\0\0\0\0", 6))
 #define rcu_access_pointer(p) (p)
+#define rcu_dereference(p) (p)
+#define likely(x) __builtin_expect(!!(x), 1)
+#define unlikely(x) __builtin_expect(!!(x), 0)
 #define module_param(...)
+#define module_param_cb(...)
 #define module_param_string(...)
 #define MODULE_PARM_DESC(...)
 #define MODULE_INFO(...)
@@ -94,6 +99,7 @@ static u64 sim_now_us = 1000000ULL;
 static unsigned long jiffies = 1000UL;
 static inline u64 ktime_get_ns(void) { return sim_now_us * 1000ULL; }
 static inline ktime_t ktime_get(void) { return (ktime_t)sim_now_us; }
+static inline s64 ktime_to_us(ktime_t kt) { return (s64)kt; }
 static inline s64 ktime_us_delta(ktime_t a, ktime_t b) { return a - b; }
 static inline u64 div_u64(u64 a, u32 b) { return a / b; }
 static inline ktime_t ns_to_ktime(u64 ns) { return (ktime_t)ns; }
@@ -105,6 +111,7 @@ static inline ktime_t ns_to_ktime(u64 ns) { return (ktime_t)ns; }
 enum hrtimer_restart { HRTIMER_NORESTART };
 #define CLOCK_MONOTONIC 1
 #define HRTIMER_MODE_REL 1
+#define HRTIMER_MODE_REL_SOFT 2
 
 struct work_struct {
 	void (*fn)(struct work_struct *);
@@ -163,9 +170,11 @@ struct mt7996_sta_link {
 	int ack_signal;
 	struct { u32 flowid_mask, btwt_mask; } twt;
 };
+struct ieee80211_bss_conf;
 struct mt7996_vif {
 	u32 woe_link_gen, woe_beacon_gen;
 	u16 quiet_links, attlm_stop_links, attlm_hold_links;
+	struct ieee80211_bss_conf *_vif_tail_zero[32];
 };
 struct ieee80211_vif {
 	void *drv_priv;
@@ -173,6 +182,7 @@ struct ieee80211_vif {
 	bool mld;
 	u16 active_links, valid_links;
 	u32 offload_flags;
+	struct ieee80211_bss_conf *link_conf[IEEE80211_MLD_MAX_NUM_LINKS];
 };
 struct mt7996_sta {
 	struct mt7996_sta_link deflink;
@@ -234,33 +244,76 @@ enum { OP_LIMIT = 1, OP_HOLD_SET = 2, OP_HOLD_CLEAR = 3 };
 struct dekker_ev { int op; u16 val; };
 static struct dekker_ev dekker_log[64];
 static unsigned int dekker_log_n;
-static int ps_hold_sets, ps_hold_clears, tx_worker_scheds;
+static int ps_hold_sets, ps_hold_clears, tx_worker_scheds, txq_scheds;
 static void dekker_log_reset(void) { dekker_log_n = 0; }
-static void mt76_wcid_tx_limit_set(void *mdev, struct mt76_wcid *w, u16 lim) {
+static bool mt76_wcid_tx_limit_set_nosched(void *mdev, struct mt76_wcid *w, u16 lim) {
+	u16 prev = w->tx_inflight_limit;
 	(void)mdev;
+	assert(held > 0);
 	w->tx_inflight_limit = lim;
 	if (dekker_log_n < 64)
 		dekker_log[dekker_log_n++] = (struct dekker_ev){ OP_LIMIT, lim };
+	return prev && (!lim || lim > prev);
+}
+static bool mt76_wcid_ps_hold_set_nosched(void *mdev, struct mt76_wcid *w, unsigned long tj) {
+	(void)mdev;
+	assert(held > 0);
+	w->flags |= BIT(MT_WCID_FLAG_PS_HOLD);
+	w->ps_hold_until = (jiffies + tj) ?: 1UL;
+	ps_hold_sets++;
+	if (dekker_log_n < 64)
+		dekker_log[dekker_log_n++] = (struct dekker_ev){ OP_HOLD_SET, w->tx_inflight_limit };
+	if (!w->tx_inflight_limit) {
+		w->flags &= ~BIT(MT_WCID_FLAG_PS_HOLD);
+		return true;
+	}
+	return false;
+}
+static bool mt76_wcid_ps_hold_clear_nosched(void *mdev, struct mt76_wcid *w) {
+	bool was = (w->flags & BIT(MT_WCID_FLAG_PS_HOLD)) != 0;
+	(void)mdev;
+	assert(held > 0);
+	w->flags &= ~BIT(MT_WCID_FLAG_PS_HOLD);
+	if (was) {
+		ps_hold_clears++;
+		if (dekker_log_n < 64)
+			dekker_log[dekker_log_n++] = (struct dekker_ev){ OP_HOLD_CLEAR, w->tx_inflight_limit };
+	}
+	return was;
+}
+static void mt76_wcid_txq_schedule(void *mdev, struct mt76_wcid *w) {
+	(void)mdev; (void)w;
+	/* CRITICAL: ieee80211_schedule_txq() takes spin_lock_bh(&active_txq_lock[ac]).
+	 * MUST NEVER run while ps->lock (IRQs disabled) is held, and MUST hold RCU.
+	 */
+	assert(!held && readers > 0);
+	txq_scheds++;
 }
 static void mt76_wcid_ps_hold_set(void *mdev, struct mt76_wcid *w, unsigned long tj) {
 	(void)mdev;
+	assert(!held && readers > 0);
 	w->flags |= BIT(MT_WCID_FLAG_PS_HOLD);
 	w->ps_hold_until = (jiffies + tj) ?: 1UL;
 	ps_hold_sets++;
 	if (dekker_log_n < 64)
 		dekker_log[dekker_log_n++] = (struct dekker_ev){ OP_HOLD_SET, w->tx_inflight_limit };
 }
-static void mt76_wcid_ps_hold_clear(void *mdev, struct mt76_wcid *w) {
-	(void)mdev;
-	w->flags &= ~BIT(MT_WCID_FLAG_PS_HOLD);
-	ps_hold_clears++;
-	if (dekker_log_n < 64)
-		dekker_log[dekker_log_n++] = (struct dekker_ev){ OP_HOLD_CLEAR, w->tx_inflight_limit };
+static void mt76_worker_schedule(int *w) {
+	assert(!held);
+	(*w)++;
+	tx_worker_scheds++;
 }
-static void mt76_worker_schedule(int *w) { (*w)++; tx_worker_scheds++; }
 static u32 ieee80211_sta_ps_backlog(struct ieee80211_sta *s) {
 	assert(held && readers);
 	return s->depth;
+}
+static int ps_codel_pauses, ps_codel_resumes;
+static void ieee80211_sta_ps_codel_pause(struct ieee80211_sta *s, bool pause) {
+	(void)s;
+	if (pause)
+		ps_codel_pauses++;
+	else
+		ps_codel_resumes++;
 }
 static int mac_pton(const char *s, u8 *a) {
 	(void)s; (void)a;
@@ -394,10 +447,12 @@ static void advance_us(u64 delta_us)
 static void sync_live_cfg(void)
 {
 	struct fwk_config cfg;
+	unsigned long flags;
 
 	mt7996_woe_build_cfg(&g_ctx, &cfg);
-	g_ctx.last_cfg = cfg;
-	assert(ferro_wifi_ctx_update_config(g_ctx.kcore, &cfg) == 0);
+	spin_lock_irqsave(&g_ctx.ps.lock, flags);
+	mt7996_woe_sync_cfg_locked(&g_ctx, &cfg);
+	spin_unlock_irqrestore(&g_ctx.ps.lock, flags);
 }
 
 static void init_live_ctx(bool tcf_enabled)
@@ -415,15 +470,19 @@ static void init_live_ctx(bool tcf_enabled)
 	memset(stas, 0, sizeof(stas));
 	memset(target_idm, 0, sizeof(target_idm));
 	memset(target_doze, 0, sizeof(target_doze));
+	zte_mlo_ps_bypass = false;
 	zte_mlo_tcf_doze = false;
 	zte_woe_rx_pm_fence = false;
 	zte_woe_r16_ps_hold = false;
+	zte_mlo_5g_hold_ms = 0U;
 	zte_mlo_ps_wake_hold_ms = 0U;
+	zte_mlo_ps_grace_ms = 5U;
 	sim_now_us = 1000000ULL;
 	jiffies = 1000UL;
 	held = readers = reconciles = withdrawals = unbinds = 0;
 	hw_snaps = eram_writes = pace_calls = pending_calls = 0;
 	ps_hold_sets = ps_hold_clears = tx_worker_scheds = 0;
+	ps_codel_pauses = ps_codel_resumes = 0;
 	dekker_log_reset();
 	last_hw_snap_port = 0;
 	eram_response = pace_response = pending_response = retirement_status = 0;
@@ -479,7 +538,7 @@ def run_live_ps_glue(case_c: str) -> None:
 
 class PowerDispatchTests(unittest.TestCase):
     def test_module_param_defaults_dekker_and_ser_ordering(self):
-        # Verify production strict-OEM defaults in zte_woe.c match ferro-wifi-kcore.
+        # Verify production defaults in zte_woe.c match ferro-wifi-kcore.
         self.assertRegex(SRC, r"static bool zte_mlo_tcf_doze\s*=\s*false;")
         self.assertRegex(SRC, r"static bool zte_woe_rx_pm_fence\s*=\s*false;")
         self.assertRegex(SRC, r"static bool zte_woe_r16_ps_hold\s*=\s*false;")
@@ -488,11 +547,12 @@ class PowerDispatchTests(unittest.TestCase):
         self.assertRegex(SRC, r"static unsigned int zte_mlo_tcf_doze_r16_max\s*=\s*8U;")
         self.assertRegex(SRC, r"static unsigned int zte_mlo_tcf_doze_fill\s*=\s*6U;")
         self.assertRegex(SRC, r"static unsigned int zte_mlo_tcf_doze_cap\s*=\s*3072U;")
-        self.assertRegex(SRC, r"static bool zte_mlo_ps_bypass;")
-        self.assertNotIn("static bool zte_mlo_ps_bypass = true;", SRC)
+        self.assertRegex(SRC, r"static bool zte_mlo_ps_bypass\s*=\s*false;")
+        self.assertIn("zte_mlo_ps_bypass_set", SRC)
+        self.assertIn("module_param_cb(zte_mlo_ps_bypass", SRC)
         self.assertRegex(SRC, r"static unsigned int zte_mlo_ps_wake_hold_ms\s*=\s*0U;")
-        self.assertRegex(SRC, r"static unsigned int zte_mlo_ps_grace_ms\s*=\s*1U;")
-        self.assertRegex(SRC, r"static unsigned int zte_mlo_5g_hold_ms\s*=\s*32U;")
+        self.assertRegex(SRC, r"static unsigned int zte_mlo_ps_grace_ms\s*=\s*5U;")
+        self.assertRegex(SRC, r"static unsigned int zte_mlo_5g_hold_ms\s*=\s*0U;")
         self.assertIn("hrtimer_setup(&ps->timer, mt7996_woe_ps_timer_cb", SRC)
         self.assertIn("zte_wifi_vport_punt_epoch(port, &enq, &cmp)", SRC)
         self.assertIn("FWK_ACT_CLEAR_DEF_RX_PM", SRC)
@@ -501,6 +561,7 @@ class PowerDispatchTests(unittest.TestCase):
         self.assertIn("FWK_CFG_R16_PS_HOLD", SRC)
         self.assertIn("WQ_MEM_RECLAIM", SRC)
         self.assertNotIn("WQ_HIGHPRI", SRC)
+        self.assertIn("ieee80211_sta_ps_codel_pause", SRC)
 
         # Crash Immunity Part A2: verify stale psnap re-fetch after mutex_lock(&ps->io)
         # in mt7996_woe_ps_work and wcid->sta_disabled + rcu_access_pointer guards in PS hooks.
@@ -593,8 +654,11 @@ static void inject_ps_hold_during_hw_snap(u8 port)
 {
 	(void)port;
 	/* Runs while mt7996_woe_ps_work released ps->lock for mt7996_ps_hw_snapshot:
-	 * pre-unlock psnap.ps_hold_active was 0; arm PS_HOLD now and expire it so
-	 * only a fresh post-lock psnap re-fetch can observe ps_hold_active == 1. */
+	 * pre-unlock psnap.ps_hold_active was 0. Re-enter sleep so BUG 4 guard permits
+	 * arming PS_HOLD, expire it by 45ms, and confirm post-lock psnap re-fetch sees
+	 * psnap.ps_hold_active == 1 and clears MT_WCID_FLAG_PS_HOLD! */
+	g_stale_psnap_link->wcid.flags |= BIT(MT_WCID_FLAG_PS);
+	mt7996_zte_woe_ps_event(&g_dev, g_stale_psnap_link, true);
 	mt7996_zte_woe_ps_loss_pair(&g_dev, g_stale_psnap_link, 2, 0, 2);
 	assert(g_stale_psnap_link->wcid.flags & BIT(MT_WCID_FLAG_PS_HOLD));
 	sim_now_us += 45000;
@@ -641,12 +705,12 @@ int main(void)
 	assert(ps_hold_sets == 0 && !(def->wcid.flags & BIT(MT_WCID_FLAG_PS_HOLD)));
 	advance_us(1000);
 	assert(target_idm[17] && eram_writes == 1 && ps_hold_sets == 0);
-	assert(def->wcid.tx_inflight_limit == MT_PS_TX_LIMIT);
+	assert(def->wcid.tx_inflight_limit == 2);
 
 	/* OEM default: r16 records telemetry only — NEVER arms PS_HOLD or 1-frame TIM probe! */
 	mt7996_zte_woe_ps_loss_pair(&g_dev, def, 2, 0, 2);
 	assert(ps_hold_sets == 0 && !(def->wcid.flags & BIT(MT_WCID_FLAG_PS_HOLD)));
-	assert(def->wcid.tx_inflight_limit == MT_PS_TX_LIMIT);
+	assert(def->wcid.tx_inflight_limit == 2);
 
 	/* Opt-in zte_woe_r16_ps_hold: reactive r16 arms PS_HOLD; 40ms timeout releases 1-frame TIM probe. */
 	zte_woe_r16_ps_hold = true;
@@ -669,17 +733,21 @@ int main(void)
 	assert(target_idm[17]);
 
 	/* Real wake -> direct WOE (passes port 17 into mt7996_ps_hw_snapshot).
-	 * Also verify fresh psnap re-fetch after mutex_lock(&ps->io): inject an expired
-	 * PS_HOLD while ps->lock is dropped in mt7996_ps_hw_snapshot and confirm
-	 * mt7996_woe_ps_work observes fresh psnap.ps_hold_active == 1 and clears it! */
+	 * Also verify fresh psnap re-fetch after mutex_lock(&ps->io): inject sleep + expired
+	 * PS_HOLD while ps->lock is dropped in mt7996_ps_hw_snapshot, confirm post-lock
+	 * psnap re-fetch clears PS_HOLD, then wake to Direct cleanly! */
 	zte_woe_r16_ps_hold = true;
 	sync_live_cfg();
 	g_stale_psnap_link = def;
 	hw_snap_hook = inject_ps_hold_during_hw_snap;
 	def->wcid.flags &= ~BIT(MT_WCID_FLAG_PS);
 	mt7996_zte_woe_ps_event(&g_dev, def, false);
-	advance_us(10000);
+	advance_us(1000);
 	assert(!hw_snap_hook);
+	assert(!(def->wcid.flags & BIT(MT_WCID_FLAG_PS_HOLD)));
+	def->wcid.flags &= ~BIT(MT_WCID_FLAG_PS);
+	mt7996_zte_woe_ps_event(&g_dev, def, false);
+	advance_us(10000);
 	assert(!(def->wcid.flags & BIT(MT_WCID_FLAG_PS_HOLD)));
 	assert(!target_idm[17] && eram_writes == 2 && last_hw_snap_port == 17);
 	assert(def->wcid.tx_inflight_limit == 0);
@@ -796,17 +864,20 @@ int main(void)
 	advance_us(2000);
 	assert(!target_doze[17] && !target_idm[17]);
 
-	/* Opt-in rx_pm_fence: bound WOE rx_pm_event writes link->woe_rx_pm inside ps->lock
-	 * and expires at 120ms, clearing C woe_rx_pm, tx_inflight_limit, and restoring direct! */
+	/* Opt-in rx_pm_fence: bound WOE rx_pm_event writes link->woe_rx_pm inside ps->lock;
+	 * with zte_mlo_5g_hold_ms=0 (Bug A1 fix), 5G-only sleep stays awake while 2.4G is awake,
+	 * then dual sleep sets tx_inflight_limit + ps_codel_pause and expires cleanly at 120ms! */
 	assert(!mt7996_zte_woe_rx_pm_event(&g_dev, def, 2, sim_now_us));
-	assert(def->woe_rx_pm == 2 && def->wcid.tx_inflight_limit == MT_PS_TX_LIMIT);
+	assert(def->woe_rx_pm == 2 && def->wcid.tx_inflight_limit == 0);
 	assert(!mt7996_zte_woe_rx_pm_event(&g_dev, &sec, 2, sim_now_us));
-	assert(sec.woe_rx_pm == 2);
+	assert(sec.woe_rx_pm == 2 && def->wcid.tx_inflight_limit == 2);
+	assert(ps_codel_pauses >= 1);
 	advance_us(50000);
 	assert(def->woe_rx_pm == 2 && sec.woe_rx_pm == 2 && target_idm[17]);
 	advance_us(75000);
 	assert(def->woe_rx_pm == 0 && sec.woe_rx_pm == 0);
 	assert(def->wcid.tx_inflight_limit == 0);
+	assert(ps_codel_resumes >= 1);
 	assert(g_ctx.ps.peers[1].rx_pm_ts_us[0] == 0 && g_ctx.ps.peers[1].rx_pm_ts_us[1] == 0);
 	advance_us(5000);
 	assert(!target_doze[17] && !target_idm[17]);
@@ -882,8 +953,8 @@ int main(void)
 	/* ================================================================
 	 * BLOCKER #1: Shared hrtimer MUST NOT push back earlier deadlines
 	 * ================================================================ */
-	/* 1A: Dual-link MLO def rx_pm=2 (+1ms grace), sec rx_pm=2 50us later (+120ms TTL)
-	 * -> ps->timer stays at T0 + 1000us and ERAM paces/fences at 1ms! */
+	/* 1A: Dual-link MLO def rx_pm=2 (+5ms grace), sec rx_pm=2 50us later (+120ms TTL)
+	 * -> ps->timer stays at T0 + 5000us and ERAM paces/fences at 5ms! */
 	{
 		struct ieee80211_sta *sta = &stas[2];
 		struct mt7996_sta_link *def = &sta->drv_priv->deflink;
@@ -893,19 +964,20 @@ int main(void)
 		init_live_ctx(true);
 		zte_woe_rx_pm_fence = true;
 		zte_woe_r16_ps_hold = true;
+		zte_mlo_5g_hold_ms = 32U;
 		sync_live_cfg();
 		setup_mlo_peer(sta, &sec, &mvif, M1, 2, 3, 16);
 		t0 = sim_now_us;
 		assert(!mt7996_zte_woe_rx_pm_event(&g_dev, def, 2, t0));
-		assert(g_ctx.ps.timer.armed && g_ctx.ps.timer.due_us == t0 + 1000);
+		assert(g_ctx.ps.timer.armed && g_ctx.ps.timer.due_us == t0 + 5000);
 		sim_now_us = t0 + 50;
 		assert(!mt7996_zte_woe_rx_pm_event(&g_dev, &sec, 2, sim_now_us));
-		assert(g_ctx.ps.timer.armed && g_ctx.ps.timer.due_us == t0 + 1000);
-		/* 1B: hw_free r16 (+40ms PS_HOLD) during 1ms grace MUST NOT push out 1ms grace! */
+		assert(g_ctx.ps.timer.armed && g_ctx.ps.timer.due_us == t0 + 5000);
+		/* 1B: hw_free r16 (+40ms PS_HOLD) during 5ms grace MUST NOT push out 5ms grace! */
 		sim_now_us = t0 + 200;
 		mt7996_zte_woe_ps_loss_pair(&g_dev, def, 2, 0, 2);
-		assert(g_ctx.ps.timer.armed && g_ctx.ps.timer.due_us == t0 + 1000);
-		advance_us(800); /* sim_now_us == t0 + 1000 */
+		assert(g_ctx.ps.timer.armed && g_ctx.ps.timer.due_us == t0 + 5000);
+		advance_us(4800); /* sim_now_us == t0 + 5000 */
 		assert(target_doze[16] || target_idm[16]);
 	}
 
@@ -920,17 +992,18 @@ int main(void)
 		init_live_ctx(true);
 		zte_woe_rx_pm_fence = true;
 		zte_woe_r16_ps_hold = true;
+		zte_mlo_5g_hold_ms = 32U;
 		sync_live_cfg();
 		setup_mlo_peer(sta_a, &sec_a, &mvif, M1, 2, 3, 16);
 		setup_mlo_peer(sta_b, &sec_b, &mvif, M2, 4, 5, 17);
 		t0 = sim_now_us;
-		/* Peer A enters 1ms grace at t0 (due t0 + 1000). */
+		/* Peer A enters 5ms grace at t0 (due t0 + 5000). */
 		assert(!mt7996_zte_woe_rx_pm_event(&g_dev, def_a, 2, t0));
-		assert(g_ctx.ps.timer.armed && g_ctx.ps.timer.due_us == t0 + 1000);
-		/* 500us later (Peer A has +500us left), Peer B enters sleep (+1ms / +120ms). */
+		assert(g_ctx.ps.timer.armed && g_ctx.ps.timer.due_us == t0 + 5000);
+		/* 500us later (Peer A has +4500us left), Peer B enters sleep (+5ms / +120ms). */
 		sim_now_us = t0 + 500;
 		assert(!mt7996_zte_woe_rx_pm_event(&g_dev, def_b, 2, sim_now_us));
-		assert(g_ctx.ps.timer.armed && g_ctx.ps.timer.due_us == t0 + 1000);
+		assert(g_ctx.ps.timer.armed && g_ctx.ps.timer.due_us == t0 + 5000);
 	}
 
 	/* ================================================================
@@ -967,13 +1040,49 @@ int main(void)
 
 		t0 = sim_now_us;
 		assert(!mt7996_zte_woe_rx_pm_event(&g_dev, def, 2, t0));
-		assert(def->woe_rx_pm == 2 && def->wcid.tx_inflight_limit == MT_PS_TX_LIMIT);
+		assert(def->woe_rx_pm == 2 && def->wcid.tx_inflight_limit == 2);
 		advance_us(1000); /* SetIdmFence commits! */
 		assert(target_idm[17] && g_ctx.ps.timer.armed && g_ctx.ps.timer.due_us == t0 + 120000);
 		advance_us(118000); /* t0 + 119ms: still asleep */
 		assert(target_idm[17] && def->woe_rx_pm == 2);
 		advance_us(3000); /* t0 + 122ms: TTL expired + 0ms IDM wake hold -> Direct! */
 		assert(!target_idm[17] && def->woe_rx_pm == 0 && def->wcid.tx_inflight_limit == 0);
+	}
+
+	/* 2A-L3 Ratchet: unbound or SER-transitional links MUST NEVER latch woe_rx_pm=3
+	 * via caller_handle under active WOE RRO 3.1 (no Rust TTL / clean-TX-ACK self-heal). */
+	{
+		struct ieee80211_sta *sta = &stas[9];
+		struct mt7996_sta *msta = sta->drv_priv;
+		struct mt7996_sta_link *def = &msta->deflink;
+
+		init_live_ctx(true);
+		zte_woe_rx_pm_fence = false;
+		sync_live_cfg();
+		memcpy(sta->addr, M2, 6);
+		sta->wme = true;
+		sta->mlo = false;
+		msta->vif = &mvif;
+		msta->woe_authorized = true;
+		def->sta = msta;
+		def->wcid = (struct mt76_wcid){
+			.idx = 9, .sta = true, .link_valid = true, .phy_idx = 1, .link_id = 1,
+		};
+		def->woe_vport = 16; /* parent vport (unbound / non-MLD VIF) */
+		g_dev.mt76.wcid[9] = &def->wcid;
+
+		assert(!mt7996_zte_woe_rx_pm_event(&g_dev, def, FWK_RX_PM_NULL_SLEEP, sim_now_us));
+		assert(def->woe_rx_pm == 0);
+		assert(!mt7996_zte_woe_rx_pm_event(&g_dev, def, FWK_RX_PM_SLEEP, sim_now_us));
+		assert(def->woe_rx_pm == 0);
+
+		/* Also verify ser_in_progress suppresses caller_handle for pm=3 on bound peers! */
+		def->woe_vport = 17;
+		mt7996_woe_ps_owner(&g_ctx, def, M2, 17, true);
+		g_ctx.ser_in_progress = true;
+		assert(!mt7996_zte_woe_rx_pm_event(&g_dev, def, FWK_RX_PM_NULL_SLEEP, sim_now_us));
+		assert(def->woe_rx_pm == 0);
+		g_ctx.ser_in_progress = false;
 	}
 
 	/* 2B: on_ps_hold_timeout() firing when rx_pm=2 TTL expired -> wakes cleanly (limit=0, NOT 1)! */
@@ -1028,19 +1137,20 @@ int main(void)
 		init_live_ctx(true);
 		zte_woe_rx_pm_fence = true;
 		zte_woe_r16_ps_hold = true;
+		zte_mlo_5g_hold_ms = 32U;
 		sync_live_cfg();
 		setup_mlo_peer(sta, &sec, &mvif, M1, 2, 3, 16);
 
 		/* 3A: MLO 5G single-link hold (def MCU PS + PS_HOLD armed, sec awake)
-		 * receiving PM=1 UL frame on def MUST keep PS_HOLD armed & limit == 8! */
+		 * receiving PM=1 UL frame on def MUST keep PS_HOLD armed & limit == 2! */
 		def->wcid.flags |= BIT(MT_WCID_FLAG_PS);
 		assert(mt7996_zte_woe_ps_sync_event(&g_dev, def, true, sim_now_us));
-		assert(def->wcid.tx_inflight_limit == MT_PS_TX_LIMIT);
+		assert(def->wcid.tx_inflight_limit == 2);
 		mt7996_zte_woe_ps_loss_pair(&g_dev, def, 2, 0, 2);
 		assert(def->wcid.flags & BIT(MT_WCID_FLAG_PS_HOLD));
 		assert(!mt7996_zte_woe_rx_pm_event(&g_dev, def, 2, sim_now_us + 100));
 		assert((def->wcid.flags & BIT(MT_WCID_FLAG_PS_HOLD)) != 0);
-		assert(def->wcid.tx_inflight_limit == MT_PS_TX_LIMIT);
+		assert(def->wcid.tx_inflight_limit == 2);
 
 		/* 3B: Simultaneous CLEAR_SEC_RX_PM | SET_INFLIGHT_LIMIT(1) | CLEAR_PS_HOLD:
 		 * Dekker order MUST write limit=1 BEFORE clearing PS_HOLD and NEVER transiently 0! */
@@ -1054,11 +1164,18 @@ int main(void)
 				.tx_inflight_limit = 1,
 			};
 			unsigned long flags;
+			struct mt7996_woe_ps_post post = {};
+			int scheds_before = txq_scheds;
 			dekker_log_reset();
 			spin_lock_irqsave(&g_ctx.ps.lock, flags);
 			mt7996_woe_apply_ps_action_locked(&g_ctx.ps, sta->drv_priv,
-							  &def->wcid, sim_now_us, &comb);
+							  &def->wcid, sim_now_us,
+							  &comb, &post);
 			spin_unlock_irqrestore(&g_ctx.ps.lock, flags);
+			rcu_read_lock();
+			mt7996_woe_ps_post_unlocked(&g_dev, &post);
+			rcu_read_unlock();
+			assert(txq_scheds == scheds_before + 1);
 			assert(sec.woe_rx_pm == 0);
 			assert(def->wcid.tx_inflight_limit == 1);
 			assert(!(def->wcid.flags & BIT(MT_WCID_FLAG_PS_HOLD)));
@@ -1258,7 +1375,7 @@ int main(void)
 			assert(mt7996_zte_woe_ps_sync_event(&g_dev, def, true, sim_now_us));
 			assert(mt7996_zte_woe_ps_sync_event(&g_dev, &secs[i], true, sim_now_us));
 		}
-		advance_us(2000);
+		advance_us(5000);
 		for (u8 i = 0; i < 8; i++)
 			assert(target_doze[16 + i] && !target_idm[16 + i]);
 		/* 9th concurrent dozing MLO peer cleanly falls back to SetIdmFence. */
@@ -1291,15 +1408,15 @@ int main(void)
 		assert(!mt7996_zte_woe_rx_pm_event(&g_dev, def5, 2, t0));
 		advance_us(1000);
 		assert(target_idm[17] && !target_doze[17] &&
-		       def5->woe_rx_pm == 2 && def5->wcid.tx_inflight_limit == 8);
+		       def5->woe_rx_pm == 2 && def5->wcid.tx_inflight_limit == 2);
 
-		/* Clean TX ACK at < 3ms (t0 + 2.5ms) MUST be ignored! */
-		advance_us(1500); /* t0 + 2.5ms */
+		/* Clean TX ACK at < 1.5ms (t0 + 1.4ms) MUST be ignored! */
+		advance_us(400); /* t0 + 1.4ms */
 		mt7996_zte_woe_ps_clean_tx_ack(&g_dev, def5, sim_now_us);
-		assert(def5->woe_rx_pm == 2 && def5->wcid.tx_inflight_limit == 8 && target_idm[17]);
+		assert(def5->woe_rx_pm == 2 && def5->wcid.tx_inflight_limit == 2 && target_idm[17]);
 
-		/* Clean TX ACK at >= 3ms (t0 + 3.0ms) MUST immediately clear rx_pm=2 & wake to Direct! */
-		advance_us(500); /* t0 + 3.0ms */
+		/* Clean TX ACK at >= 1.5ms (t0 + 1.5ms) MUST immediately clear rx_pm=2 & wake to Direct! */
+		advance_us(100); /* t0 + 1.5ms */
 		mt7996_zte_woe_ps_clean_tx_ack(&g_dev, def5, sim_now_us);
 		assert(def5->woe_rx_pm == 0 && def5->wcid.tx_inflight_limit == 0);
 		assert(g_ctx.ps.peers[1].rx_pm_ts_us[0] == 0);
@@ -1312,8 +1429,8 @@ int main(void)
 		t0 = sim_now_us;
 		assert(!mt7996_zte_woe_rx_pm_event(&g_dev, def2, 2, t0));
 		advance_us(1000);
-		assert(target_idm[18] && def2->woe_rx_pm == 2 && def2->wcid.tx_inflight_limit == 8);
-		advance_us(3000); /* t0 + 4.0ms >= 3.0ms */
+		assert(target_idm[18] && def2->woe_rx_pm == 2 && def2->wcid.tx_inflight_limit == 2);
+		advance_us(1000); /* t0 + 2.0ms >= 1.5ms */
 		mt7996_zte_woe_ps_clean_tx_ack(&g_dev, def2, sim_now_us);
 		assert(def2->woe_rx_pm == 0 && def2->wcid.tx_inflight_limit == 0);
 		advance_us(0);
@@ -1335,6 +1452,29 @@ int main(void)
 	return 0;
 }
 """)
+
+    def test_ps_action_never_takes_bh_lock_under_ps_lock_ratchet(self):
+        """1-second ratchet: forbid spin_lock_bh/ieee80211_schedule_txq inside ps->lock (IRQs off)
+        and enforce soft-IRQ hrtimer mode for ps->timer."""
+        apply_fn = function(SRC, "mt7996_woe_apply_ps_action_locked")
+        for forbidden in (
+            "mt76_wcid_tx_limit_set(",
+            "mt76_wcid_ps_hold_clear(",
+            "mt76_wcid_ps_hold_set(",
+            "mt76_wcid_txq_schedule(",
+            "ieee80211_schedule_txq(",
+            "mt76_worker_schedule(",
+            "spin_lock_bh(",
+        ):
+            self.assertNotIn(forbidden, apply_fn)
+        self.assertIn("mt76_wcid_tx_limit_set_nosched(", apply_fn)
+        self.assertIn("mt76_wcid_ps_hold_clear_nosched(", apply_fn)
+        self.assertIn("mt76_wcid_ps_hold_set_nosched(", apply_fn)
+        # Ensure ps->timer runs in softirq mode (HRTIMER_MODE_REL_SOFT), never hard-IRQ.
+        for fn_name in ("mt7996_woe_ps_init", "mt7996_woe_ps_schedule_locked", "mt7996_ps_reschedule"):
+            body = function(SRC, fn_name)
+            self.assertIn("HRTIMER_MODE_REL_SOFT", body)
+            self.assertNotRegex(body, r"\bHRTIMER_MODE_REL\b(?!_SOFT)")
 
     def test_band1_patched_mac_tx_free_wiring(self):
         # Verify 3-way byte-identical ferro_wifi_kcore.h and patched mac.c TX_FREE wiring on pinned driver replay.
@@ -1362,6 +1502,400 @@ int main(void)
             "core_engine::ps_engine::ps_hold_schedule_tests::",
             "tests::ffi_ps_mlo_admission_ser_roundtrip",
         )
+
+    def test_v701_oem_bypass_timing_clear_and_ser_resume_sync(self):
+        run_live_ps_glue(r"""
+int main(void)
+{
+	struct ieee80211_sta *sta_nm = &stas[7];
+	struct mt7996_sta *msta_nm = sta_nm->drv_priv;
+	struct mt7996_sta_link *def_nm = &msta_nm->deflink;
+	struct ieee80211_sta *sta_mlo = &stas[8];
+	struct mt7996_sta *msta_mlo = sta_mlo->drv_priv;
+	struct mt7996_sta_link *def_mlo = &msta_mlo->deflink;
+	struct mt7996_sta_link sec_mlo = {0};
+	struct mt7996_vif mvif = { .woe_link_gen = 7 };
+	struct fwk_peer_debug_snap psnap;
+
+	/* 1. Opt into global OEM bypass (default in C): Non-MLO + MLO stay Direct on all PS edges,
+	 *    while MLO Blocked still fences to IdmFence and restores to Direct on unblock. */
+	init_live_ctx(true);
+	zte_mlo_ps_bypass = true;
+	zte_woe_r16_ps_hold = false;
+	sync_live_cfg();
+
+	memcpy(sta_nm->addr, M1, 6);
+	sta_nm->wme = true;
+	sta_nm->mlo = false;
+	msta_nm->vif = &mvif;
+	msta_nm->woe_authorized = true;
+	def_nm->sta = msta_nm;
+	def_nm->wcid = (struct mt76_wcid){
+		.idx = 7, .sta = true, .link_valid = true, .phy_idx = 1, .link_id = 1,
+	};
+	def_nm->woe_vport = 17;
+	def_nm->woe_ptk_ready = true;
+	def_nm->woe_mld_secure = true;
+	g_dev.mt76.wcid[7] = &def_nm->wcid;
+
+	mt7996_woe_ps_owner(&g_ctx, def_nm, M1, 17, true);
+	def_nm->wcid.flags |= BIT(MT_WCID_FLAG_PS);
+	assert(mt7996_zte_woe_ps_sync_event(&g_dev, def_nm, true, sim_now_us));
+	assert(!mt7996_zte_woe_rx_pm_event(&g_dev, def_nm, 3, sim_now_us));
+	mt7996_zte_woe_ps_loss_pair(&g_dev, def_nm, 4, 2, 6);
+	advance_us(150000);
+	assert(!target_idm[17] && eram_writes == 0);
+	assert(def_nm->wcid.tx_inflight_limit == 0 && !(def_nm->wcid.flags & BIT(MT_WCID_FLAG_PS_HOLD)));
+	assert(def_nm->woe_rx_pm == 0 && g_ctx.ps.peers[1].rx_pm_ts_us[0] == 0);
+	assert(ferro_wifi_ps_peer_snapshot(g_ctx.kcore, 17, &psnap) && psnap.rx_pm_ttl_expired == 0);
+
+	/* MLO peer with global bypass: PS_SYNC stays Direct, Blocked (partner offchannel) fences! */
+	memcpy(sta_mlo->addr, (const u8[6]){2, 0, 0, 0, 0, 9}, 6);
+	sta_mlo->wme = true;
+	sta_mlo->mlo = true;
+	sta_mlo->valid_links = BIT(0) | BIT(1);
+	msta_mlo->vif = &mvif;
+	msta_mlo->woe_link_gen = 7;
+	msta_mlo->woe_authorized = true;
+	msta_mlo->deflink_id = 1;
+	msta_mlo->seclink_id = 0;
+	msta_mlo->woe_setup_id = 1;
+	msta_mlo->woe_setup_wcid = 8;
+	msta_mlo->fw_mld_idx = 8;
+	msta_mlo->fw_mld_link_id = 1;
+	msta_mlo->fw_sec_link_id = 0;
+	msta_mlo->peer_mld_links = BIT(0) | BIT(1);
+	def_mlo->sta = msta_mlo;
+	def_mlo->wcid = (struct mt76_wcid){
+		.idx = 8, .sta = true, .link_valid = true, .phy_idx = 1, .link_id = 1,
+	};
+	def_mlo->woe_vport = 18;
+	def_mlo->woe_ptk_ready = true;
+	def_mlo->woe_mld_secure = true;
+	def_mlo->woe_ps_span = 16;
+	sec_mlo.sta = msta_mlo;
+	sec_mlo.wcid = (struct mt76_wcid){
+		.idx = 9, .sta = true, .link_valid = true, .phy_idx = 0, .link_id = 0,
+	};
+	sec_mlo.woe_ptk_ready = true;
+	sec_mlo.woe_mld_secure = true;
+	sec_mlo.woe_ps_span = 16;
+	msta_mlo->link[1] = def_mlo;
+	msta_mlo->link[0] = &sec_mlo;
+	g_dev.mt76.wcid[8] = &def_mlo->wcid;
+	g_dev.mt76.wcid[9] = &sec_mlo.wcid;
+
+	mt7996_woe_ps_owner(&g_ctx, def_mlo, sta_mlo->addr, 18, true);
+	def_mlo->wcid.flags |= BIT(MT_WCID_FLAG_PS);
+	sec_mlo.wcid.flags |= BIT(MT_WCID_FLAG_PS);
+	assert(mt7996_zte_woe_ps_sync_event(&g_dev, def_mlo, true, sim_now_us));
+	assert(mt7996_zte_woe_ps_sync_event(&g_dev, &sec_mlo, true, sim_now_us));
+	advance_us(10000);
+	assert(!target_idm[18] && eram_writes == 0);
+
+	/* MLO Blocked topology fences to IdmFence; SER resume must re-sync work_pending and restore Direct! */
+	sec_mlo.wcid.offchannel = true;
+	mt7996_zte_woe_ps_event(&g_dev, def_mlo, false);
+	advance_us(5000);
+	assert(target_idm[18] && eram_writes == 1);
+
+	/* SER stop while fenced in IdmFence; partner offchannel clears; SER resume MUST wake peer 18! */
+	u32 ep = ferro_wifi_ser_epoch(g_ctx.kcore);
+	mt7996_woe_ps_stop(&g_ctx.ps, ep);
+	sec_mlo.wcid.offchannel = false;
+	def_mlo->wcid.flags &= ~BIT(MT_WCID_FLAG_PS);
+	sec_mlo.wcid.flags &= ~BIT(MT_WCID_FLAG_PS);
+	mt7996_woe_ps_resume(&g_ctx.ps, ep);
+	assert(g_ctx.ps.peers[2].work_pending);
+	advance_us(5000);
+	assert(!target_idm[18] && eram_writes == 2);
+
+	/* 2. Bug 2: C pg->timing MUST clear on FWK_PS_OP_NOOP (and GRACE_CANCELED) when !work_pending! */
+	zte_mlo_ps_bypass = false;
+	zte_mlo_ps_grace_ms = 0U;
+	sync_live_cfg();
+	g_ctx.ps.queue_us = 0;
+	def_mlo->wcid.flags |= BIT(MT_WCID_FLAG_PS);
+	sec_mlo.wcid.flags |= BIT(MT_WCID_FLAG_PS);
+	mt7996_zte_woe_ps_sync_event(&g_dev, def_mlo, true, sim_now_us);
+	mt7996_zte_woe_ps_sync_event(&g_dev, &sec_mlo, true, sim_now_us);
+	assert(g_ctx.ps.peers[2].timing);
+	def_mlo->wcid.flags &= ~BIT(MT_WCID_FLAG_PS);
+	sec_mlo.wcid.flags &= ~BIT(MT_WCID_FLAG_PS);
+	mt7996_zte_woe_ps_sync_event(&g_dev, def_mlo, false, sim_now_us);
+	mt7996_zte_woe_ps_sync_event(&g_dev, &sec_mlo, false, sim_now_us);
+	advance_us(0); /* tick_worker emits FWK_PS_OP_NOOP -> pg->timing MUST clear! */
+	assert(!g_ctx.ps.peers[2].timing);
+	sim_now_us += 320000;
+	def_mlo->wcid.flags |= BIT(MT_WCID_FLAG_PS);
+	sec_mlo.wcid.flags |= BIT(MT_WCID_FLAG_PS);
+	mt7996_zte_woe_ps_sync_event(&g_dev, def_mlo, true, sim_now_us);
+	mt7996_zte_woe_ps_sync_event(&g_dev, &sec_mlo, true, sim_now_us);
+	advance_us(5000);
+	assert(target_idm[18] && !g_ctx.ps.peers[2].timing);
+	assert(g_ctx.ps.queue_us < 50000);
+
+	/* 3. True dispatch queue_max_us timing + default 5 ms MLO bounce grace:
+	 *    - A 3 ms MLO micro-sleep cancels via 5 ms grace with 0 ERAM writes & 0 queue_max_us inflation.
+	 *    - Deferred work fired 250 us after work_due_us records queue_us == 250 us (never 5 ms!). */
+	def_mlo->wcid.flags &= ~BIT(MT_WCID_FLAG_PS);
+	sec_mlo.wcid.flags &= ~BIT(MT_WCID_FLAG_PS);
+	mt7996_zte_woe_ps_sync_event(&g_dev, def_mlo, false, sim_now_us);
+	mt7996_zte_woe_ps_sync_event(&g_dev, &sec_mlo, false, sim_now_us);
+	advance_us(1000);
+	assert(!target_idm[18]);
+
+	zte_mlo_ps_grace_ms = 5U;
+	sync_live_cfg();
+	g_ctx.ps.queue_us = 0;
+	eram_writes = 0;
+	def_mlo->wcid.flags |= BIT(MT_WCID_FLAG_PS);
+	sec_mlo.wcid.flags |= BIT(MT_WCID_FLAG_PS);
+	mt7996_zte_woe_ps_sync_event(&g_dev, def_mlo, true, sim_now_us);
+	mt7996_zte_woe_ps_sync_event(&g_dev, &sec_mlo, true, sim_now_us);
+	advance_us(3000);
+	def_mlo->wcid.flags &= ~BIT(MT_WCID_FLAG_PS);
+	sec_mlo.wcid.flags &= ~BIT(MT_WCID_FLAG_PS);
+	mt7996_zte_woe_ps_sync_event(&g_dev, def_mlo, false, sim_now_us);
+	mt7996_zte_woe_ps_sync_event(&g_dev, &sec_mlo, false, sim_now_us);
+	advance_us(3000);
+	assert(!target_idm[18] && eram_writes == 0 && g_ctx.ps.queue_us == 0);
+
+	/* Now test true dispatch latency measurement (250 us late dispatch) without 5 ms grace inflation! */
+	def_mlo->wcid.flags |= BIT(MT_WCID_FLAG_PS);
+	sec_mlo.wcid.flags |= BIT(MT_WCID_FLAG_PS);
+	mt7996_zte_woe_ps_sync_event(&g_dev, def_mlo, true, sim_now_us);
+	mt7996_zte_woe_ps_sync_event(&g_dev, &sec_mlo, true, sim_now_us);
+	advance_us(5000);
+	assert(target_idm[18]);
+	def_mlo->wcid.flags &= ~BIT(MT_WCID_FLAG_PS);
+	sec_mlo.wcid.flags &= ~BIT(MT_WCID_FLAG_PS);
+	mt7996_zte_woe_ps_sync_event(&g_dev, def_mlo, false, sim_now_us);
+	mt7996_zte_woe_ps_sync_event(&g_dev, &sec_mlo, false, sim_now_us);
+	sim_now_us += 250;
+	advance_us(0);
+	assert(!target_idm[18] && g_ctx.ps.queue_us == 250);
+
+	mt7996_woe_ps_stop(&g_ctx.ps, 3);
+	free(g_kcore_buf);
+	return 0;
+}
+""")
+
+    def test_v701_runtime_bypass_toggle_latched_fence_and_rcu_csa_snapshot(self):
+        run_live_ps_glue(r"""
+int main(void)
+{
+	struct ieee80211_sta *sta_nm = &stas[7];
+	struct mt7996_sta *msta_nm = sta_nm->drv_priv;
+	struct mt7996_sta_link *def_nm = &msta_nm->deflink;
+	struct ieee80211_sta *sta_mlo = &stas[8];
+	struct mt7996_sta *msta_mlo = sta_mlo->drv_priv;
+	struct mt7996_sta_link *def_mlo = &msta_mlo->deflink;
+	struct mt7996_sta_link sec_mlo = {0};
+	struct mt7996_vif mvif = { .woe_link_gen = 7 };
+	struct ieee80211_bss_conf conf0 = { .enable_beacon = true };
+	struct ieee80211_bss_conf conf1 = { .enable_beacon = true };
+	struct ieee80211_vif vif = {
+		.drv_priv = &mvif, .mld = true, .type = NL80211_IFTYPE_AP,
+		.valid_links = BIT(0) | BIT(1), .active_links = BIT(0) | BIT(1),
+		.link_conf = { [0] = &conf0, [1] = &conf1 },
+	};
+	struct fwk_peer_debug_snap psnap;
+	struct fwk_ps_global_snap gsnap;
+
+	/* Start with bypass=false, tcf_doze=true, r16_ps_hold=true. */
+	init_live_ctx(true);
+	zte_mlo_ps_bypass = false;
+	zte_mlo_tcf_doze = true;
+	zte_woe_r16_ps_hold = true;
+	sync_live_cfg();
+
+	/* Non-MLO peer in IdmFence + PS_HOLD active on vport 17. */
+	memcpy(sta_nm->addr, M1, 6);
+	sta_nm->wme = true;
+	sta_nm->mlo = false;
+	msta_nm->vif = &mvif;
+	msta_nm->woe_authorized = true;
+	def_nm->sta = msta_nm;
+	def_nm->wcid = (struct mt76_wcid){
+		.idx = 7, .sta = true, .link_valid = true, .phy_idx = 1, .link_id = 1,
+	};
+	def_nm->woe_vport = 17;
+	def_nm->woe_ptk_ready = true;
+	def_nm->woe_mld_secure = true;
+	g_dev.mt76.wcid[7] = &def_nm->wcid;
+	mt7996_woe_ps_owner(&g_ctx, def_nm, M1, 17, true);
+	def_nm->wcid.flags |= BIT(MT_WCID_FLAG_PS);
+	assert(mt7996_zte_woe_ps_sync_event(&g_dev, def_nm, true, sim_now_us));
+	advance_us(1000);
+	mt7996_zte_woe_ps_loss_pair(&g_dev, def_nm, 2, 0, 2);
+	assert(target_idm[17] && (def_nm->wcid.flags & BIT(MT_WCID_FLAG_PS_HOLD)));
+	assert(def_nm->wcid.tx_inflight_limit == 2);
+
+	/* MLO peer in DualSleep TcfMicroDoze on vport 18 (using vif.link_conf!). */
+	memcpy(sta_mlo->addr, (const u8[6]){2, 0, 0, 0, 0, 9}, 6);
+	sta_mlo->wme = true;
+	sta_mlo->mlo = true;
+	sta_mlo->valid_links = BIT(0) | BIT(1);
+	msta_mlo->vif = &mvif;
+	msta_mlo->woe_link_gen = 7;
+	msta_mlo->woe_authorized = true;
+	msta_mlo->deflink_id = 1;
+	msta_mlo->seclink_id = 0;
+	msta_mlo->woe_setup_id = 1;
+	msta_mlo->woe_setup_wcid = 8;
+	msta_mlo->fw_mld_idx = 8;
+	msta_mlo->fw_mld_link_id = 1;
+	msta_mlo->fw_sec_link_id = 0;
+	msta_mlo->peer_mld_links = BIT(0) | BIT(1);
+	def_mlo->sta = msta_mlo;
+	def_mlo->wcid = (struct mt76_wcid){
+		.idx = 8, .sta = true, .link_valid = true, .phy_idx = 1, .link_id = 1,
+	};
+	def_mlo->woe_vport = 18;
+	def_mlo->woe_ptk_ready = true;
+	def_mlo->woe_mld_secure = true;
+	def_mlo->woe_ps_span = 16;
+	sec_mlo.sta = msta_mlo;
+	sec_mlo.wcid = (struct mt76_wcid){
+		.idx = 9, .sta = true, .link_valid = true, .phy_idx = 0, .link_id = 0,
+	};
+	sec_mlo.woe_ptk_ready = true;
+	sec_mlo.woe_mld_secure = true;
+	sec_mlo.woe_ps_span = 16;
+	msta_mlo->link[1] = def_mlo;
+	msta_mlo->link[0] = &sec_mlo;
+	g_dev.mt76.wcid[8] = &def_mlo->wcid;
+	g_dev.mt76.wcid[9] = &sec_mlo.wcid;
+	mt7996_woe_ps_owner(&g_ctx, def_mlo, sta_mlo->addr, 18, true);
+	advance_us(1000);
+	def_mlo->wcid.flags |= BIT(MT_WCID_FLAG_PS);
+	sec_mlo.wcid.flags |= BIT(MT_WCID_FLAG_PS);
+	assert(mt7996_zte_woe_ps_sync_event(&g_dev, def_mlo, true, sim_now_us));
+	assert(mt7996_zte_woe_ps_sync_event(&g_dev, &sec_mlo, true, sim_now_us));
+	advance_us(5000);
+	assert(target_doze[18] && !target_idm[18]);
+	assert(ferro_wifi_ps_global_snapshot(g_ctx.kcore, &gsnap) && gsnap.doze_active == 1);
+
+	/* 1. Toggle zte_mlo_ps_bypass 0 -> 1 cleanly unfences BOTH Non-MLO IdmFence (17)
+	 *    and MLO TcfMicroDoze (18) to Direct immediately without hanging or escalating! */
+	zte_mlo_ps_bypass = true;
+	sync_live_cfg();
+	advance_us(1000);
+	assert(!target_idm[17] && !(def_nm->wcid.flags & BIT(MT_WCID_FLAG_PS_HOLD)));
+	assert(def_nm->wcid.tx_inflight_limit == 0);
+	assert(!target_doze[18] && !target_idm[18]);
+	assert(def_mlo->wcid.tx_inflight_limit == 0);
+	assert(ferro_wifi_ps_global_snapshot(g_ctx.kcore, &gsnap) && gsnap.doze_active == 0);
+	assert(ferro_wifi_ps_peer_snapshot(g_ctx.kcore, 17, &psnap) &&
+	       psnap.mode_applied == FWK_HW_MODE_DIRECT);
+	assert(ferro_wifi_ps_peer_snapshot(g_ctx.kcore, 18, &psnap) &&
+	       psnap.mode_applied == FWK_HW_MODE_DIRECT);
+
+	/* 2. Runtime RCU snapshot (FWK_LINK_F_CSA_ACTIVE from vif->link_conf[sec_id]) fences
+	 *    to IdmFence even under zte_mlo_ps_bypass=true, and restores Direct when CSA clears! */
+	struct fwk_sta_snap rcu_snap;
+	conf0.csa_active = true;
+	rcu_read_lock();
+	mt7996_woe_fill_sta_snap_rcu(&g_dev, &vif, sta_mlo, msta_mlo,
+				     ferro_wifi_ser_epoch(g_ctx.kcore), &rcu_snap);
+	rcu_read_unlock();
+	assert(rcu_snap.has_sec && (rcu_snap.sec.flags & FWK_LINK_F_CSA_ACTIVE));
+	struct fwk_mlo_woe_route_eval route_ev;
+	ferro_wifi_mlo_eval_woe_route(g_ctx.kcore, 18, &rcu_snap, false, sim_now_us, &route_ev);
+	assert(route_ev.state == FWK_MLO_ROUTE_BLOCKED);
+	/* Drive CSA fence through tick_worker (peer 18 moves to IdmFence while partner CSA active). */
+	struct fwk_ps_action csa_act, csa_cact;
+	unsigned long psf;
+	spin_lock_irqsave(&g_ctx.ps.lock, psf);
+	ferro_wifi_ps_on_event(g_ctx.kcore, 18, false, sim_now_us, &rcu_snap, &csa_act);
+	assert(csa_act.action_flags & FWK_ACT_SCHEDULE_WORK);
+	ferro_wifi_ps_tick_worker(g_ctx.kcore, 18, sim_now_us, &rcu_snap, &mock_hw, &csa_act);
+	assert(csa_act.op == FWK_PS_OP_SET_IDM_FENCE);
+	ferro_wifi_ps_commit_op(g_ctx.kcore, 18, FWK_PS_OP_SET_IDM_FENCE, false, 0,
+				sim_now_us, &csa_cact);
+	spin_unlock_irqrestore(&g_ctx.ps.lock, psf);
+	assert(ferro_wifi_ps_peer_snapshot(g_ctx.kcore, 18, &psnap) &&
+	       psnap.mode_applied == FWK_HW_MODE_IDM_FENCE);
+
+	conf0.csa_active = false;
+	rcu_read_lock();
+	mt7996_woe_fill_sta_snap_rcu(&g_dev, &vif, sta_mlo, msta_mlo,
+				     ferro_wifi_ser_epoch(g_ctx.kcore), &rcu_snap);
+	rcu_read_unlock();
+	assert(!(rcu_snap.sec.flags & FWK_LINK_F_CSA_ACTIVE));
+	spin_lock_irqsave(&g_ctx.ps.lock, psf);
+	ferro_wifi_ps_on_event(g_ctx.kcore, 18, false, sim_now_us, &rcu_snap, &csa_act);
+	ferro_wifi_ps_tick_worker(g_ctx.kcore, 18, sim_now_us, &rcu_snap, &mock_hw, &csa_act);
+	assert(csa_act.op == FWK_PS_OP_SET_DIRECT);
+	ferro_wifi_ps_commit_op(g_ctx.kcore, 18, FWK_PS_OP_SET_DIRECT, false, 0,
+				sim_now_us, &csa_cact);
+	spin_unlock_irqrestore(&g_ctx.ps.lock, psf);
+
+	/* 3. Toggle 1 -> 0 WITHOUT explicit sync_live_cfg(): mt7996_woe_sync_bypass_if_stale_locked()
+	 *    syncs inside ps->lock on the next PS_SYNC so fencing re-enables immediately! */
+	def_nm->wcid.flags &= ~BIT(MT_WCID_FLAG_PS);
+	zte_mlo_ps_bypass = false;
+	def_nm->wcid.flags |= BIT(MT_WCID_FLAG_PS);
+	assert(mt7996_zte_woe_ps_sync_event(&g_dev, def_nm, true, sim_now_us));
+	advance_us(1000);
+	assert(target_idm[17]);
+
+	/* 4. Latched start_fenced (2 = fenced) survives concurrent 0 -> 1 bypass flip before ps_owner
+	 *    and cleanly wakes hardware IDM back to Direct! */
+	target_idm[19] = true;
+	g_ctx.ps.peers[3].latched_start_fenced = 2U;
+	zte_mlo_ps_bypass = true;
+	sync_live_cfg();
+	struct ieee80211_sta *sta_race = &stas[10];
+	struct mt7996_sta *msta_race = sta_race->drv_priv;
+	struct mt7996_sta_link *def_race = &msta_race->deflink;
+	struct mt7996_sta_link sec_race = {0};
+	memcpy(sta_race->addr, (const u8[6]){2, 0, 0, 0, 0, 0x0a}, 6);
+	sta_race->wme = true;
+	sta_race->mlo = true;
+	sta_race->valid_links = BIT(0) | BIT(1);
+	msta_race->vif = &mvif;
+	msta_race->woe_link_gen = 7;
+	msta_race->woe_authorized = true;
+	msta_race->deflink_id = 1;
+	msta_race->seclink_id = 0;
+	msta_race->woe_setup_id = 1;
+	msta_race->woe_setup_wcid = 10;
+	msta_race->fw_mld_idx = 10;
+	msta_race->fw_mld_link_id = 1;
+	msta_race->fw_sec_link_id = 0;
+	msta_race->peer_mld_links = BIT(0) | BIT(1);
+	def_race->sta = msta_race;
+	def_race->wcid = (struct mt76_wcid){
+		.idx = 10, .sta = true, .link_valid = true, .phy_idx = 1, .link_id = 1,
+	};
+	def_race->woe_vport = 19;
+	def_race->woe_ptk_ready = true;
+	def_race->woe_mld_secure = true;
+	sec_race.sta = msta_race;
+	sec_race.wcid = (struct mt76_wcid){
+		.idx = 11, .sta = true, .link_valid = true, .phy_idx = 0, .link_id = 0,
+	};
+	sec_race.woe_ptk_ready = true;
+	sec_race.woe_mld_secure = true;
+	msta_race->link[1] = def_race;
+	msta_race->link[0] = &sec_race;
+	g_dev.mt76.wcid[10] = &def_race->wcid;
+	g_dev.mt76.wcid[11] = &sec_race.wcid;
+	mt7996_woe_ps_owner(&g_ctx, def_race, sta_race->addr, 19, true);
+	assert(g_ctx.ps.peers[3].latched_start_fenced == 0U);
+	advance_us(1000);
+	assert(!target_idm[19]);
+	assert(ferro_wifi_ps_peer_snapshot(g_ctx.kcore, 19, &psnap) &&
+	       psnap.mode_applied == FWK_HW_MODE_DIRECT);
+
+	mt7996_woe_ps_stop(&g_ctx.ps, 4);
+	free(g_kcore_buf);
+	return 0;
+}
+""")
 
 
 if __name__ == "__main__":

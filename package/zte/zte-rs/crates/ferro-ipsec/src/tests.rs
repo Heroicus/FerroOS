@@ -1041,7 +1041,8 @@ fn group4_xfrm0_recreates_on_if_id_drift_and_flushes_stale_addrs() {
     };
     setup_xfrm_dev(&cfg, &wan, &runner).unwrap();
     assert!(runner.called("ip link del xfrm0"));
-    assert!(runner.called("ip link add xfrm0 type xfrm dev pppoe-wan if_id 99"));
+    assert!(runner.called("ip link add xfrm0 type xfrm if_id 99"));
+    assert!(!runner.called("dev pppoe-wan if_id"));
     assert!(runner.called("ip -4 addr flush dev xfrm0 scope global"));
     assert!(runner.called("ip -6 addr flush dev xfrm0 scope global"));
 }
@@ -2196,7 +2197,7 @@ fn group8_flow_offloading_xfrm_and_stateless_natt_fw4_wiring() {
     );
     assert_eq!(fw_up.get("ipsec_gw_natt", "src"), Some("wan"));
     assert_eq!(fw_up.get("ipsec_gw_natt", "proto"), Some("udp"));
-    assert_eq!(fw_up.get("ipsec_gw_natt", "src_port"), Some("4500"));
+    assert_eq!(fw_up.get("ipsec_gw_natt", "src_port"), None);
     assert_eq!(fw_up.get("ipsec_gw_natt", "dest_port"), Some("4500"));
     assert_eq!(fw_up.get("ipsec_gw_natt", "target"), Some("ACCEPT"));
 
@@ -2318,7 +2319,7 @@ fn group8_scoped_outer_esp_natt_notrack_dual_stack_and_nft_syntax() {
         "{raw_pre}"
     );
     assert!(
-        raw_pre.contains("ip saddr 203.0.113.10 udp sport 4500 udp dport 4500 counter notrack accept comment \"ipsec-gw-natt-notrack\""),
+        raw_pre.contains("ip saddr 203.0.113.10 udp dport 4500 counter notrack accept comment \"ipsec-gw-natt-notrack\""),
         "{raw_pre}"
     );
     assert!(
@@ -2326,7 +2327,7 @@ fn group8_scoped_outer_esp_natt_notrack_dual_stack_and_nft_syntax() {
         "{raw_pre}"
     );
     assert!(
-        raw_pre.contains("ip6 saddr 2001:db8:cafe::10 udp sport 4500 udp dport 4500 counter notrack accept comment \"ipsec-gw-natt-notrack\""),
+        raw_pre.contains("ip6 saddr 2001:db8:cafe::10 udp dport 4500 counter notrack accept comment \"ipsec-gw-natt-notrack\""),
         "{raw_pre}"
     );
     assert!(
@@ -2343,7 +2344,7 @@ fn group8_scoped_outer_esp_natt_notrack_dual_stack_and_nft_syntax() {
         "{raw_out}"
     );
     assert!(
-        raw_out.contains("ip daddr 203.0.113.10 udp sport 4500 udp dport 4500 counter notrack accept comment \"ipsec-gw-natt-notrack\""),
+        raw_out.contains("ip daddr 203.0.113.10 udp sport 4500 counter notrack accept comment \"ipsec-gw-natt-notrack\""),
         "{raw_out}"
     );
     assert!(
@@ -2351,7 +2352,7 @@ fn group8_scoped_outer_esp_natt_notrack_dual_stack_and_nft_syntax() {
         "{raw_out}"
     );
     assert!(
-        raw_out.contains("ip6 daddr 2001:db8:cafe::10 udp sport 4500 udp dport 4500 counter notrack accept comment \"ipsec-gw-natt-notrack\""),
+        raw_out.contains("ip6 daddr 2001:db8:cafe::10 udp sport 4500 counter notrack accept comment \"ipsec-gw-natt-notrack\""),
         "{raw_out}"
     );
     assert!(
@@ -2359,13 +2360,13 @@ fn group8_scoped_outer_esp_natt_notrack_dual_stack_and_nft_syntax() {
         "{raw_out}"
     );
 
-    // chain input also explicitly accepts peer ESP + UDP 4500/4500
+    // chain input also explicitly accepts peer ESP + NAT-T (RFC 7296 floated source port)
     assert!(
         input_blk.contains("ip saddr 203.0.113.10 ip protocol esp counter accept comment \"ipsec-gw-esp\""),
         "{input_blk}"
     );
     assert!(
-        input_blk.contains("ip saddr 203.0.113.10 udp sport 4500 udp dport 4500 counter accept comment \"ipsec-gw-natt\""),
+        input_blk.contains("ip saddr 203.0.113.10 udp dport 4500 counter accept comment \"ipsec-gw-natt\""),
         "{input_blk}"
     );
     assert!(
@@ -2373,7 +2374,7 @@ fn group8_scoped_outer_esp_natt_notrack_dual_stack_and_nft_syntax() {
         "{input_blk}"
     );
     assert!(
-        input_blk.contains("ip6 saddr 2001:db8:cafe::10 udp sport 4500 udp dport 4500 counter accept comment \"ipsec-gw-natt\""),
+        input_blk.contains("ip6 saddr 2001:db8:cafe::10 udp dport 4500 counter accept comment \"ipsec-gw-natt\""),
         "{input_blk}"
     );
 
@@ -2386,8 +2387,8 @@ fn group8_scoped_outer_esp_natt_notrack_dual_stack_and_nft_syntax() {
 
     // 2. IPv6-only peer (typical live NAT-T router): scoped IPv6 notrack only, zero IPv4 peer rules
     let nft_v6 = render_managed_nft_ruleset(root.path(), &cfg, &[], &[r6]);
-    assert!(nft_v6.contains("ip6 saddr 2001:db8:cafe::10 udp sport 4500 udp dport 4500 counter notrack accept"));
-    assert!(nft_v6.contains("ip6 daddr 2001:db8:cafe::10 udp sport 4500 udp dport 4500 counter notrack accept"));
+    assert!(nft_v6.contains("ip6 saddr 2001:db8:cafe::10 udp dport 4500 counter notrack accept"));
+    assert!(nft_v6.contains("ip6 daddr 2001:db8:cafe::10 udp sport 4500 counter notrack accept"));
     assert!(!nft_v6.contains("ip saddr "));
 
     // 3. Empty remotes: NEVER emit unscoped notrack (protects LAN IPsec VPN clients!), still keep input accept
@@ -2398,7 +2399,7 @@ fn group8_scoped_outer_esp_natt_notrack_dual_stack_and_nft_syntax() {
         "empty remotes must not emit unscoped notrack:\n{empty_table}"
     );
     assert!(empty_table.contains("meta l4proto esp counter accept comment \"ipsec-gw-esp\""));
-    assert!(empty_table.contains("udp sport 4500 udp dport 4500 counter accept comment \"ipsec-gw-natt\""));
+    assert!(empty_table.contains("udp dport 4500 counter accept comment \"ipsec-gw-natt\""));
 
     // 3b. Custom ruleset with raw_prerouting / raw_output chains also gets peer-scoped notrack injected
     let custom_with_raw = "\
@@ -2416,14 +2417,15 @@ table inet ipsec_gw {
 }
 ";
     let custom_rendered = render_custom_nft_ruleset(custom_with_raw, &cfg, &[r4], &[r6]);
-    assert!(custom_rendered.contains("ip saddr 203.0.113.10 udp sport 4500 udp dport 4500 counter notrack accept"));
+    assert!(custom_rendered.contains("ip saddr 203.0.113.10 udp dport 4500 counter notrack accept"));
+    assert!(custom_rendered.contains("ip daddr 203.0.113.10 udp sport 4500 counter notrack accept"));
     assert!(custom_rendered.contains("ip6 daddr 2001:db8:cafe::10 ip6 nexthdr esp counter notrack accept"));
 
     // 3c. Status counter parser ignores raw_prerouting/raw_output/input counters (only sums meta mark set)
     let sample_terse = "\
 table inet ipsec_gw {
 \tchain raw_prerouting {
-\t\tip6 saddr 2001:db8:cafe::10 udp sport 4500 udp dport 4500 counter packets 99999 bytes 9999999 notrack accept
+\t\tip6 saddr 2001:db8:cafe::10 udp dport 4500 counter packets 99999 bytes 9999999 notrack accept
 \t}
 \tchain prerouting {
 \t\tmeta mark set meta mark & 0xffffff00 | 0x00000042 counter packets 100 bytes 50000
@@ -2441,7 +2443,8 @@ table inet ipsec_gw {
     assert!(tpl.contains("type filter hook prerouting priority raw; policy accept;"));
     assert!(tpl.contains("chain raw_output {"));
     assert!(tpl.contains("type filter hook output priority raw; policy accept;"));
-    assert!(tpl.contains("udp sport 4500 udp dport 4500 counter accept comment \"ipsec-gw-natt\""));
+    assert!(tpl.contains("udp dport 4500 counter accept comment \"ipsec-gw-natt\""));
+    assert!(!tpl.contains("udp sport 4500 udp dport 4500"));
     assert!(
         !tpl.lines()
             .filter(|l| !l.trim_start().starts_with('#'))
@@ -2476,10 +2479,501 @@ table inet ipsec_gw {
         "fw4 stateless NAT-T accept & flow_offloading_xfrm must reload BEFORE notrack nft apply!"
     );
     let loaded_nft = runner.last_nft().expect("captured nft");
-    assert!(loaded_nft.contains("ip6 saddr 2001:db8:cafe::10 udp sport 4500 udp dport 4500 counter notrack accept"));
+    assert!(loaded_nft.contains("ip6 saddr 2001:db8:cafe::10 udp dport 4500 counter notrack accept"));
+    assert!(loaded_nft.contains("ip6 daddr 2001:db8:cafe::10 udp sport 4500 counter notrack accept"));
     let fw_live = UciPackage::load(root.path(), "firewall").unwrap();
     assert_eq!(fw_live.get("@defaults[0]", "flow_offloading_xfrm"), Some("1"));
+    assert_eq!(fw_live.get("ipsec_gw_natt", "src_port"), None);
     assert_eq!(fw_live.get("ipsec_gw_natt", "dest_port"), Some("4500"));
 }
 
+// ============================================================================
+// GROUP 9: P0/P1/P2 Audit Regression Tests
+// ============================================================================
+
+#[test]
+fn group9_p0_xfrm0_unbound_creation_and_recreation_from_none_or_bound_parent() {
+    let cfg = IpsecGwConfig::default();
+    let wan = WanDevs {
+        v4_dev: Some("pppoe-wan".to_string()),
+        v6_dev: Some("wan6".to_string()),
+    };
+
+    // 1. Fresh creation omits `dev <parent>` (unbound routing-mode XFRM interface)
+    let r_new = MockCmdRunner::new();
+    r_new.fail_matching("ip -d link show dev xfrm0", 1, "does not exist");
+    assert!(setup_xfrm_dev_tracked(&cfg, &wan, &r_new).unwrap());
+    assert!(r_new.called("ip link add xfrm0 type xfrm if_id 42"));
+    assert!(!r_new.called("dev pppoe-wan if_id"));
+
+    // 2. Direct parser check + existing unbound `xfrm0` / `xfrm0@NONE` (Linux 7.3 + iproute2 6.18.0) idempotency
+    assert_eq!(
+        parse_xfrm0_detail("23: xfrm0: <NOARP,UP> mtu 1408\n    xfrm if_id 0x2a\n"),
+        (None, Some(42))
+    );
+    assert_eq!(
+        parse_xfrm0_detail("23: xfrm0@NONE: <NOARP,UP> mtu 1408\n    xfrm if_id 0x2a\n"),
+        (None, Some(42))
+    );
+    assert_eq!(
+        parse_xfrm0_detail("23: xfrm0@if17: <NOARP,UP> mtu 1408\n    xfrm if_id 0x2a\n"),
+        (Some("if17".to_string()), Some(42))
+    );
+    assert_eq!(
+        parse_xfrm0_detail("23: xfrm0@lo: <NOARP,UP> mtu 1408\n    xfrm if_id 0x2a\n"),
+        (Some("lo".to_string()), Some(42))
+    );
+    assert_eq!(
+        parse_xfrm0_detail("23: xfrm0@pppoe-wan: <NOARP,UP> mtu 1408\n    xfrm if_id 0x2a\n"),
+        (Some("pppoe-wan".to_string()), Some(42))
+    );
+
+    for unbound_detail in [
+        "23: xfrm0: <NOARP,UP> mtu 1408\n    xfrm if_id 0x2a\n",
+        "23: xfrm0@NONE: <NOARP,UP> mtu 1408\n    xfrm if_id 0x2a\n",
+    ] {
+        let r_unbound = MockCmdRunner::new();
+        r_unbound.set_output(
+            "ip -d link show dev xfrm0",
+            CmdOutput {
+                code: 0,
+                stdout: unbound_detail.to_string(),
+                stderr: String::new(),
+            },
+        );
+        assert!(
+            !setup_xfrm_dev_tracked(&cfg, &wan, &r_unbound).unwrap(),
+            "must NOT recreate canonical unbound xfrm0: {unbound_detail}"
+        );
+        assert!(!r_unbound.called("ip link del xfrm0"));
+        assert!(!r_unbound.called("ip link add xfrm0"));
+    }
+
+    // 3. Orphaned `@if17` and bound parents (`@lo`, `@pppoe-wan`) all trigger unbound recreation
+    for detail_line in [
+        "23: xfrm0@if17: <NOARP,UP> mtu 1408\n    xfrm if_id 0x2a\n",
+        "23: xfrm0@lo: <NOARP,UP> mtu 1408\n    xfrm if_id 0x2a\n",
+        "23: xfrm0@pppoe-wan: <NOARP,UP> mtu 1408\n    xfrm if_id 0x2a\n",
+    ] {
+        let r_re = MockCmdRunner::new();
+        r_re.set_output(
+            "ip -d link show dev xfrm0",
+            CmdOutput {
+                code: 0,
+                stdout: detail_line.to_string(),
+                stderr: String::new(),
+            },
+        );
+        assert!(
+            setup_xfrm_dev_tracked(&cfg, &wan, &r_re).unwrap(),
+            "must recreate for: {detail_line}"
+        );
+        assert!(r_re.called("ip link del xfrm0"));
+        assert!(r_re.called("ip link add xfrm0 type xfrm if_id 42"));
+    }
+
+    // 4. Stale src_port='4500' in firewall UCI is cleared by apply_fw_zone (RFC 7296 port float)
+    let root = TempSysroot::new("g9_fw_natt_upgrade");
+    root.write(
+        "/etc/config/firewall",
+        "config zone\n\toption name 'wan'\n\tlist network 'wan'\n\nconfig rule 'ipsec_gw_natt'\n\toption src 'wan'\n\toption proto 'udp'\n\toption src_port '4500'\n\toption dest_port '4500'\n\toption target 'ACCEPT'\n",
+    );
+    let r_fw = MockCmdRunner::new();
+    assert!(apply_fw_zone(root.path(), &r_fw).unwrap());
+    let fw = UciPackage::load(root.path(), "firewall").unwrap();
+    assert_eq!(fw.get("ipsec_gw_natt", "src_port"), None);
+    assert_eq!(fw.get("ipsec_gw_natt", "dest_port"), Some("4500"));
+}
+
+#[test]
+fn group9_p1_split_and_global_dns_convergence_across_all_paths() {
+    let root = TempSysroot::new("g9_dns_conv_all");
+    root.write("/etc/ipsec-gw/enabled", "1\n");
+    root.write_valid_compact_list(150);
+    root.write(
+        "/etc/config/dhcp",
+        "config dnsmasq\n\toption noresolv '1'\n\toption confdir '/etc/ipsec-gw/dnsmasq.d'\n\tlist server '1.1.1.1'\n\tlist server '8.8.8.8'\n",
+    );
+    let mut cfg = IpsecGwConfig::default();
+    cfg.enabled = true;
+    save_config(root.path(), &cfg).unwrap();
+
+    // 1. Split mode: ensure_dhcp_dns_converged ensures BOTH 10-cn-domains.conf AND 05-google-play-overseas.conf
+    let r1 = MockCmdRunner::new();
+    assert!(ensure_dhcp_dns_converged(root.path(), &cfg, &r1).unwrap());
+    assert!(root.exists(CN_DOMAINS_CONF));
+    assert!(root.exists(GOOGLE_PLAY_OVERSEAS_CONF));
+    assert_eq!(r1.call_count("/etc/init.d/dnsmasq restart"), 1);
+
+    // Delete ONLY 05-google-play-overseas.conf -> reload_nft_locked must restore it & restart dnsmasq!
+    fs::remove_file(resolve_root(root.path(), GOOGLE_PLAY_OVERSEAS_CONF)).unwrap();
+    let r2 = MockCmdRunner::new();
+    let _ = reload_nft_locked(root.path(), &r2).unwrap();
+    assert!(root.exists(GOOGLE_PLAY_OVERSEAS_CONF));
+    assert_eq!(r2.call_count("/etc/init.d/dnsmasq restart"), 1);
+
+    // 2. Switch UCI to global mode: update --dns-only removes BOTH drop-ins and restarts dnsmasq
+    cfg.route_mode = "global".to_string();
+    save_config(root.path(), &cfg).unwrap();
+    let r3 = MockCmdRunner::new();
+    let _ = update_lists_locked_with(root.path(), true, false, true, &r3).unwrap();
+    assert!(!root.exists(CN_DOMAINS_CONF));
+    assert!(!root.exists(GOOGLE_PLAY_OVERSEAS_CONF));
+    assert!(!root.exists(DNS_APPLIED_JSON));
+    assert_eq!(r3.call_count("/etc/init.d/dnsmasq restart"), 1);
+
+    // Re-create ONLY 05-google-play-overseas.conf manually in global mode -> ensure_dhcp_dns_converged
+    // and reload_nft_locked must BOTH clean it and restart dnsmasq!
+    root.write(GOOGLE_PLAY_OVERSEAS_CONF, "server=/play.google.com/1.1.1.1\n");
+    let r4 = MockCmdRunner::new();
+    assert!(ensure_dhcp_dns_converged(root.path(), &cfg, &r4).unwrap());
+    assert!(!root.exists(GOOGLE_PLAY_OVERSEAS_CONF));
+    assert_eq!(r4.call_count("/etc/init.d/dnsmasq restart"), 1);
+
+    root.write(GOOGLE_PLAY_OVERSEAS_CONF, "server=/play.google.com/1.1.1.1\n");
+    let r5 = MockCmdRunner::new();
+    let _ = reload_nft_locked(root.path(), &r5).unwrap();
+    assert!(!root.exists(GOOGLE_PLAY_OVERSEAS_CONF));
+    assert_eq!(r5.call_count("/etc/init.d/dnsmasq restart"), 1);
+
+    // Switch back to split mode with missing 05-google-play -> update --dns-only creates both!
+    cfg.route_mode = "split".to_string();
+    save_config(root.path(), &cfg).unwrap();
+    let r6 = MockCmdRunner::new();
+    let _ = update_lists_locked_with(root.path(), true, false, true, &r6).unwrap();
+    assert!(root.exists(CN_DOMAINS_CONF));
+    assert!(root.exists(GOOGLE_PLAY_OVERSEAS_CONF));
+    assert_eq!(r6.call_count("/etc/init.d/dnsmasq restart"), 1);
+}
+
+#[test]
+fn group9_p1_npu_dns_conflict_rollback_and_dnsmasq_exit_check() {
+    let root = TempSysroot::new("g9_dns_lock_rollback");
+    root.write(
+        "/etc/config/dhcp",
+        "config dnsmasq\n\toption noresolv '0'\n\tlist server '223.5.5.5'\n",
+    );
+    root.write_valid_compact_list(150);
+    let mut cfg = IpsecGwConfig::default();
+    cfg.server_v4 = Some("203.0.113.10".to_string());
+    cfg.psk = "StrongPSK123".to_string();
+    save_config(root.path(), &cfg).unwrap();
+    let npu = MockNpuCtl::ok();
+
+    // 1. Symmetric NPU DNS ownership check rejects cmd_up_with and cmd_restart_with
+    root.write(NPU_PROXY_ENABLED_FLAG, "1\n");
+    let r_conflict = MockCmdRunner::new();
+    let err = cmd_up_with(root.path(), &r_conflict, &npu).unwrap_err();
+    assert!(err.starts_with("CONFLICT:"), "{err}");
+    fs::remove_file(resolve_root(root.path(), NPU_PROXY_ENABLED_FLAG)).unwrap();
+
+    root.write(NPU_PROXY_DNS_PRE_FILE, "{}\n");
+    let err2 = cmd_restart_with(root.path(), &r_conflict, &npu).unwrap_err();
+    assert!(err2.starts_with("CONFLICT:"), "{err2}");
+    fs::remove_file(resolve_root(root.path(), NPU_PROXY_DNS_PRE_FILE)).unwrap();
+
+    // 2. Shared DNS owner lock cannot be acquired ahead of FERRO_IPSEC_LOCK in same thread,
+    //    and succeeds when acquired after FERRO_IPSEC_LOCK.
+    {
+        let _d = acquire_dns_owner_lock(root.path()).unwrap();
+        assert!(acquire_ipsec_lock(root.path()).is_err());
+    }
+    {
+        let _i = acquire_ipsec_lock(root.path()).unwrap();
+        let _d = acquire_dns_owner_lock(root.path()).unwrap();
+    }
+
+    // 3. dnsmasq restart failure returns Err, does NOT write dns_applied.json, sets restart_pending,
+    //    and subsequent ensure_dhcp_dns_converged retries and clears pending on exit 0!
+    let r_fail = MockCmdRunner::new();
+    r_fail.fail_matching("/etc/init.d/dnsmasq restart", 1, "dnsmasq config error");
+    let dns_err = apply_dhcp_dns_state(root.path(), &cfg, &r_fail).unwrap_err();
+    assert!(dns_err.contains("dnsmasq"), "{dns_err}");
+    assert!(!root.exists(DNS_APPLIED_JSON));
+    assert!(root.exists(DNS_PENDING_RESTART_FLAG));
+
+    let r_retry_ok = MockCmdRunner::new();
+    assert!(ensure_dhcp_dns_converged(root.path(), &cfg, &r_retry_ok).unwrap());
+    assert_eq!(r_retry_ok.call_count("/etc/init.d/dnsmasq restart"), 1);
+    assert!(!root.exists(DNS_PENDING_RESTART_FLAG));
+    assert!(root.exists(DNS_APPLIED_JSON));
+
+    // Clean state for restart rollback check
+    let _ = restore_dhcp_dns_state(root.path(), &cfg, &MockCmdRunner::new());
+
+    // 4. cmd_restart_with failure during swanctl --load-all rolls back BOTH xfrm0/enabled AND DNS!
+    let r_up_ok = MockCmdRunner::new();
+    cmd_up_with(root.path(), &r_up_ok, &npu).unwrap();
+    assert!(root.exists("/etc/ipsec-gw/enabled"));
+    assert!(root.exists(DNS_APPLIED_JSON));
+    assert!(root.read("/etc/config/dhcp").contains("dnsmasq.d"));
+
+    let r_rst_fail = MockCmdRunner::new();
+    r_rst_fail.fail_matching("swanctl --load-all", 1, "invalid config");
+    let rst_err = cmd_restart_with(root.path(), &r_rst_fail, &npu).unwrap_err();
+    assert!(rst_err.contains("swanctl --load-all"), "{rst_err}");
+    assert!(!root.exists("/etc/ipsec-gw/enabled"));
+    assert!(!root.exists(DNS_APPLIED_JSON));
+    assert!(!root.exists(DNS_PRE_JSON));
+    assert!(!root.read("/etc/config/dhcp").contains("dnsmasq.d"));
+    assert!(root.read("/etc/config/dhcp").contains("option noresolv '0'"));
+}
+
+#[derive(Default)]
+struct FakeClock {
+    now: AtomicU64,
+}
+
+impl FakeClock {
+    fn set(&self, ms: u64) {
+        self.now.store(ms, Ordering::Relaxed);
+    }
+}
+
+impl Clock for FakeClock {
+    fn now_ms(&self) -> u64 {
+        self.now.load(Ordering::Relaxed)
+    }
+}
+
+struct TwoPhaseRunner {
+    inner: MockCmdRunner,
+    reprobe_recover_target: Mutex<Option<(String, String)>>,
+    calls_to_target: AtomicU64,
+}
+
+impl TwoPhaseRunner {
+    fn new(recover_ike: &str, recovered_stdout: &str) -> Self {
+        Self {
+            inner: MockCmdRunner::new(),
+            reprobe_recover_target: Mutex::new(Some((
+                recover_ike.to_string(),
+                recovered_stdout.to_string(),
+            ))),
+            calls_to_target: AtomicU64::new(0),
+        }
+    }
+}
+
+impl CmdRunner for TwoPhaseRunner {
+    fn run(&self, bin: &str, args: &[&str], timeout_ms: u64) -> Result<CmdOutput, String> {
+        if bin == "swanctl" && args.len() >= 3 && args[0] == "--list-sas" && args[1] == "--ike" {
+            let mut target = self.reprobe_recover_target.lock().unwrap();
+            if let Some((ref ike, ref out)) = *target {
+                if args[2] == ike {
+                    let c = self.calls_to_target.fetch_add(1, Ordering::Relaxed);
+                    // Call #0 happens in probe(); call #1 happens under lock in initiate_tunnel()!
+                    if c >= 1 {
+                        self.inner.calls.lock().unwrap().push((
+                            bin.to_string(),
+                            args.iter().map(|s| (*s).to_string()).collect(),
+                            timeout_ms,
+                        ));
+                        let res = CmdOutput {
+                            code: 0,
+                            stdout: out.clone(),
+                            stderr: String::new(),
+                        };
+                        let _ = &mut *target;
+                        return Ok(res);
+                    }
+                }
+            }
+        }
+        self.inner.run(bin, args, timeout_ms)
+    }
+}
+
+#[test]
+fn group9_p1_watchdog_email_id_per_conn_reprobe_routes_and_netlink_filter() {
+    // 1. parse_sa_probe handles email IKE local ID like 'router@example.org' before final ' @ '
+    let email_sas = "\
+vps: #2, ESTABLISHED, IKEv2, aaaa_i* bbbb_r
+  local  'router@example.org' @ 240e:390:1234::5[4500]
+  remote 'vpn@example.org' @ 2001:db8:cafe::10[4500]
+  xfrm0: #6, reqid 1, INSTALLED, TUNNEL-in-UDP, ESP:AES_GCM_16-128
+";
+    assert_eq!(
+        parse_sa_probe(email_sas),
+        SaProbe::Established {
+            local_v6: Some("240e:390:1234::5".parse().unwrap())
+        }
+    );
+
+    // 2. Multi-conn partial failure: conn_a healthy Established, conn_b Down ->
+    //    probe() stays Established, reconcile_affected_conns terminates ONLY conn_b (never conn_a)
+    //    and advances ONLY conn_b retry_step while honoring per-conn backoff!
+    let root = TempSysroot::new("g9_live_watch_ops");
+    root.write("/etc/ipsec-gw/enabled", "1\n");
+    root.write(
+        "/etc/swanctl/conf.d/multi.conf",
+        "connections {\n\
+            conn_a {\n\
+                remote_addrs = 203.0.113.10\n\
+                children { ch_a { if_id_in = 42 } }\n\
+            }\n\
+            conn_b {\n\
+                remote_addrs = 203.0.113.20\n\
+                children { ch_b { if_id_in = 42 } }\n\
+            }\n\
+        }\n",
+    );
+    let r_multi = MockCmdRunner::new();
+    r_multi.set_output("pidof charon", CmdOutput { code: 0, stdout: "1234\n".into(), stderr: "".into() });
+    r_multi.set_output(
+        "ip -d link show dev xfrm0",
+        CmdOutput { code: 0, stdout: "23: xfrm0: <NOARP,UP> mtu 1408\n    xfrm if_id 0x2a\n".into(), stderr: "".into() },
+    );
+    r_multi.set_output("ip -4 route show default", CmdOutput { code: 0, stdout: "default dev pppoe-wan\n".into(), stderr: "".into() });
+    r_multi.set_output("nft -t list table inet ipsec_gw", CmdOutput { code: 0, stdout: "table inet ipsec_gw {}\n".into(), stderr: "".into() });
+    r_multi.set_output("ip -4 route show table 42", CmdOutput { code: 0, stdout: "default dev xfrm0 scope link\n".into(), stderr: "".into() });
+    r_multi.set_output("ip -6 route show table 42", CmdOutput { code: 0, stdout: "default dev xfrm0 metric 1024\n".into(), stderr: "".into() });
+    r_multi.set_output(
+        "ip -4 rule show",
+        CmdOutput {
+            code: 0,
+            stdout: "500:\tfrom all to 203.0.113.10 lookup main\n500:\tfrom all to 203.0.113.20 lookup main\n1000:\tfrom all fwmark 0x42/0xff lookup 42\n".into(),
+            stderr: "".into(),
+        },
+    );
+    r_multi.set_output(
+        "ip -6 rule show",
+        CmdOutput { code: 0, stdout: "1000:\tfrom all fwmark 0x42/0xff lookup 42\n".into(), stderr: "".into() },
+    );
+    r_multi.set_output(
+        "swanctl --list-sas --ike conn_a",
+        CmdOutput {
+            code: 0,
+            stdout: "conn_a: #1, ESTABLISHED, IKEv2\n  ch_a: #1, reqid 1, INSTALLED, TUNNEL\n    in 11, 100 bytes, 5 packets\n    out 22, 100 bytes, 5 packets\n".into(),
+            stderr: "".into(),
+        },
+    );
+    r_multi.set_output("swanctl --list-sas --ike conn_b", CmdOutput { code: 0, stdout: "".into(), stderr: "".into() });
+
+    let clock = FakeClock::default();
+    clock.set(1_000);
+    let npu = MockNpuCtl::ok();
+    let mut ops = LiveWatchOps::new_with_clock(root.path(), &r_multi, &npu, &clock);
+    let p = ops.probe();
+    assert!(matches!(p.sa, SaProbe::Established { .. }));
+    assert!(p.dataplane_ok);
+
+    // Attempt 1 on conn_b (retry_step 0 -> 1, schedules retry at +2000ms = 3000ms)
+    ops.reconcile_affected_conns(1_000);
+    assert!(r_multi.called("swanctl --initiate --child ch_b"));
+    assert!(!r_multi.called("swanctl --initiate --child ch_a"));
+    assert!(!r_multi.called("swanctl --terminate --ike conn_a"));
+    assert_eq!(ops.conn_retry_step("conn_b"), Some(1));
+    assert_eq!(ops.conn_retry_step("conn_a"), Some(0));
+
+    // Before backoff deadline (2_000ms < 3_000ms): conn_b is NOT retried!
+    let calls_before = r_multi.call_count("swanctl --initiate --child ch_b");
+    ops.reconcile_affected_conns(2_000);
+    assert_eq!(r_multi.call_count("swanctl --initiate --child ch_b"), calls_before);
+
+    // At 3_000ms (retry_step > 0): terminates ONLY conn_b before initiating ch_b!
+    ops.reconcile_affected_conns(3_000);
+    assert!(r_multi.called("swanctl --terminate --ike conn_b"));
+    assert!(!r_multi.called("swanctl --terminate --ike conn_a"));
+    assert_eq!(ops.conn_retry_step("conn_b"), Some(2));
+
+    // 3. Policy routes check fails when table 42 default or fwmark rule missing, and honors degraded bypass mode
+    r_multi.set_output("ip -4 route show table 42", CmdOutput { code: 0, stdout: "".into(), stderr: "".into() });
+    assert!(!ops.probe().dataplane_ok);
+    r_multi.set_output("ip -4 route show table 42", CmdOutput { code: 0, stdout: "default dev xfrm0\n".into(), stderr: "".into() });
+    r_multi.set_output("ip -4 rule show", CmdOutput { code: 0, stdout: "500:\tfrom all to 203.0.113.10 lookup main\n500:\tfrom all to 203.0.113.20 lookup main\n".into(), stderr: "".into() });
+    assert!(!ops.probe().dataplane_ok, "missing fwmark rule must fail dataplane_ok when not degraded");
+
+    // In degraded bypass mode: withdrawn fwmark rules -> dataplane_ok == true; lingering fwmark -> false!
+    ops.enter_degraded_bypass(&TunnelAlertState::degraded_down(100, "down", "esp", 0, 0)).unwrap();
+    r_multi.set_output("ip -6 rule show", CmdOutput { code: 0, stdout: "".into(), stderr: "".into() });
+    assert!(ops.probe().dataplane_ok);
+    r_multi.set_output("ip -4 rule show", CmdOutput { code: 0, stdout: "1000:\tfrom all fwmark 0x42/0xff lookup 42\n".into(), stderr: "".into() });
+    assert!(!ops.probe().dataplane_ok, "stale fwmark rule in bypass must fail dataplane_ok");
+
+    // 4. Under-lock re-probe skips --terminate and --initiate if SA recovered before lock!
+    let root2 = TempSysroot::new("g9_under_lock_reprobe");
+    root2.write("/etc/ipsec-gw/enabled", "1\n");
+    root2.write(
+        "/etc/swanctl/conf.d/single.conf",
+        "connections {\n    ferro_gw {\n        remote_addrs = 203.0.113.10\n        children { xfrm0 { if_id_in = 42 } }\n    }\n}\n",
+    );
+    let recovered_sa = "ferro_gw: #2, ESTABLISHED, IKEv2\n  xfrm0: #6, reqid 1, INSTALLED, TUNNEL\n";
+    let two_phase = TwoPhaseRunner::new("ferro_gw", recovered_sa);
+    two_phase.inner.set_output("pidof charon", CmdOutput { code: 0, stdout: "1234\n".into(), stderr: "".into() });
+    two_phase.inner.set_output("ip -4 route show default", CmdOutput { code: 0, stdout: "default dev pppoe-wan\n".into(), stderr: "".into() });
+    two_phase.inner.set_output("swanctl --list-sas --ike ferro_gw", CmdOutput { code: 0, stdout: "".into(), stderr: "".into() });
+    let mut ops2 = LiveWatchOps::new_with_clock(root2.path(), &two_phase, &npu, &clock);
+    assert_eq!(ops2.probe().sa, SaProbe::Down);
+    let res_sa = ops2.initiate_tunnel(true).unwrap();
+    assert!(matches!(res_sa, SaProbe::Established { .. }));
+    assert!(!two_phase.inner.called("swanctl --terminate"), "must skip teardown when SA already recovered under lock!");
+    assert!(!two_phase.inner.called("swanctl --initiate"));
+
+    // 5. NetlinkEventFilter ignores xfrm0 link/addr & table 42 routes, accepts external WAN events
+    fn nl_msg(nl_type: u16, payload: &[u8]) -> Vec<u8> {
+        let len = (16 + payload.len()) as u32;
+        let aligned = (len as usize + 3) & !3;
+        let mut out = Vec::with_capacity(aligned);
+        out.extend_from_slice(&len.to_ne_bytes());
+        out.extend_from_slice(&nl_type.to_ne_bytes());
+        out.extend_from_slice(&0u16.to_ne_bytes());
+        out.extend_from_slice(&0u32.to_ne_bytes());
+        out.extend_from_slice(&0u32.to_ne_bytes());
+        out.extend_from_slice(payload);
+        out.resize(aligned, 0);
+        out
+    }
+    fn nl_attr(rta_type: u16, val: &[u8]) -> Vec<u8> {
+        let len = (4 + val.len()) as u16;
+        let aligned = (len as usize + 3) & !3;
+        let mut out = Vec::with_capacity(aligned);
+        out.extend_from_slice(&len.to_ne_bytes());
+        out.extend_from_slice(&rta_type.to_ne_bytes());
+        out.extend_from_slice(val);
+        out.resize(aligned, 0);
+        out
+    }
+    fn nl_link(nl_type: u16, ifindex: i32, ifname: &str) -> Vec<u8> {
+        let mut p = vec![0u8; 16];
+        p[4..8].copy_from_slice(&ifindex.to_ne_bytes());
+        let mut name = ifname.as_bytes().to_vec();
+        name.push(0);
+        p.extend_from_slice(&nl_attr(3 /* IFLA_IFNAME */, &name));
+        nl_msg(nl_type, &p)
+    }
+    fn nl_addr(nl_type: u16, ifindex: u32) -> Vec<u8> {
+        let mut p = vec![0u8; 8];
+        p[4..8].copy_from_slice(&ifindex.to_ne_bytes());
+        nl_msg(nl_type, &p)
+    }
+    fn nl_route(nl_type: u16, table: u32, oif: Option<u32>) -> Vec<u8> {
+        let mut p = vec![0u8; 12];
+        p[4] = if table < 256 { table as u8 } else { 0 };
+        p.extend_from_slice(&nl_attr(15 /* RTA_TABLE */, &table.to_ne_bytes()));
+        if let Some(o) = oif {
+            p.extend_from_slice(&nl_attr(4 /* RTA_OIF */, &o.to_ne_bytes()));
+        }
+        nl_msg(nl_type, &p)
+    }
+
+    let mut filter = NetlinkEventFilter::new(42, None);
+    let mut own_batch = Vec::new();
+    own_batch.extend_from_slice(&nl_link(16, 77, "xfrm0"));
+    own_batch.extend_from_slice(&nl_addr(20, 77));
+    own_batch.extend_from_slice(&nl_route(24, 42, Some(77)));
+    assert!(
+        !filter.batch_has_external_event(&own_batch),
+        "xfrm0 link+addr+table42 batch must be filtered"
+    );
+    assert_eq!(filter.xfrm0_ifindex(), Some(77));
+
+    // Gateway-owned deletion clears xfrm0_ifindex without triggering wakeup
+    assert!(!filter.batch_has_external_event(&nl_link(17, 77, "xfrm0")));
+    assert_eq!(filter.xfrm0_ifindex(), None);
+
+    // External pppoe-wan link & main-table route DO wake up watch daemon!
+    assert!(filter.batch_has_external_event(&nl_link(16, 12, "pppoe-wan")));
+    assert!(filter.batch_has_external_event(&nl_route(24, 254, Some(12))));
+}
 

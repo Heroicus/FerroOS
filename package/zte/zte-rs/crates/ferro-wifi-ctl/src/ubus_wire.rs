@@ -841,21 +841,14 @@ impl UbusClient {
             .unwrap_or_else(|| JsonValue::Object(Vec::new())))
     }
 
-    /// Register a service object (e.g. `"usteer"` or `"zte.fttr"`) on `ubusd`.
-    /// Returns `(obj_id, obj_type)`.
-    pub fn add_object(&mut self, spec: &UbusObjectSpec) -> io::Result<(u32, u32)> {
+    fn add_object_raw(&mut self, attrs: Vec<u8>, label: &str) -> io::Result<(u32, u32)> {
         let seq = self.next_seq();
-        let mut bb = BlobBuf::new();
-        bb.put_str(UBUS_ATTR_OBJPATH, &spec.path);
-        let sig = spec.encode_signature();
-        bb.put_raw(UBUS_ATTR_SIGNATURE, &sig);
-        let req = UbusFrame::new(UBUS_MSG_ADD_OBJECT, seq, 0, bb.into_bytes());
+        let req = UbusFrame::new(UBUS_MSG_ADD_OBJECT, seq, 0, attrs);
         req.write_to(&mut self.stream)?;
         let (status, frames) = self.wait_reply(seq)?;
         if status != UBUS_STATUS_OK {
             return Err(io::Error::other(format!(
-                "ubus add_object '{}' failed: {} ({status})",
-                spec.path,
+                "ubus add_object '{label}' failed: {} ({status})",
                 ubus_strerror(status)
             )));
         }
@@ -876,6 +869,23 @@ impl UbusClient {
             ));
         }
         Ok((obj_id, obj_type))
+    }
+
+    /// Register an anonymous subscriber object (`ubus_register_subscriber` equivalent)
+    /// for receiving subscribed object notifications delivered by `ubusd` as `UBUS_MSG_INVOKE`.
+    pub fn add_subscriber_object(&mut self) -> io::Result<u32> {
+        let (obj_id, _) = self.add_object_raw(Vec::new(), "<subscriber>")?;
+        Ok(obj_id)
+    }
+
+    /// Register a service object (e.g. `"usteer"` or `"zte.fttr"`) on `ubusd`.
+    /// Returns `(obj_id, obj_type)`.
+    pub fn add_object(&mut self, spec: &UbusObjectSpec) -> io::Result<(u32, u32)> {
+        let mut bb = BlobBuf::new();
+        bb.put_str(UBUS_ATTR_OBJPATH, &spec.path);
+        let sig = spec.encode_signature();
+        bb.put_raw(UBUS_ATTR_SIGNATURE, &sig);
+        self.add_object_raw(bb.into_bytes(), &spec.path)
     }
 
     pub fn remove_object(&mut self, obj_id: u32) -> io::Result<()> {
@@ -1179,7 +1189,7 @@ mod tests {
                             .find_attr(UBUS_ATTR_OBJPATH)
                             .and_then(|a| a.as_str())
                             .unwrap_or("");
-                        assert!(path == "usteer" || path == "zte.fttr");
+                        assert!(path.is_empty() || path == "usteer" || path == "zte.fttr");
                         let oid = registered_id;
                         registered_id += 1;
                         let mut d = BlobBuf::new();
@@ -1313,8 +1323,11 @@ mod tests {
             other => panic!("expected Invoke event, got {other:?}"),
         }
 
-        // Subscribe, notify, remove_object
-        cli.subscribe(0x7777, oid).expect("subscribe");
+        // Subscribe, notify, remove_object, and anonymous subscriber object
+        let sub_id = cli.add_subscriber_object().expect("add_subscriber_object");
+        assert_ne!(sub_id, 0);
+        cli.subscribe(0x7777, sub_id).expect("subscribe");
+        cli.remove_object(sub_id).expect("remove subscriber");
         cli.notify(
             oid,
             "station_update",

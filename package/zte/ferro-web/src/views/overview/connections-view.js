@@ -11,6 +11,7 @@ import {
 } from '../../lib/ui-kit.js';
 import { clientAccess, isMlo } from '../../lib/client-access.js';
 import { renderDeviceIconSvg, renderAppIconSvg } from '../../lib/icons.js';
+import { hasNpu, offloadKind } from '../../lib/caps.js';
 import {
   el, btn, pos, clamp, fmtCount, setBadge, cardHead, fmtEndpoint, getLiveApps,
 } from './helpers.js';
@@ -138,9 +139,10 @@ export async function renderConnectionsSub(ctx, root) {
     onInput: () => paint(),
   });
 
+  const caps = () => ctx?.board?.capabilities || ctx?.store?.getState?.()?.overview?.capabilities || {};
   const pathTabs = [
     { id: 'all', label: '全部路径' },
-    { id: 'hw', label: '硬件加速卸载' },
+    { id: 'hw', label: hasNpu(caps()) ? '硬件加速卸载' : '流表快转加速' },
     { id: 'direct', label: '国内直连' },
     { id: 'ipsec', label: 'IPsec 加密隧道' },
   ];
@@ -242,21 +244,26 @@ export async function renderConnectionsSub(ctx, root) {
 
     // P0 Fix: Whenever whole-router flowtable_total > 0, ALWAYS report honest whole-router ratio (e.g. 0% (0/10)),
     // NEVER mask 0% whole-router offload with sample rows!
+    const curCaps = caps();
+    const _hasNpu = hasNpu(curCaps);
+    const _kind = offloadKind(curCaps);
     const ftTot = +(summary.flowtable_total || 0);
     const ftHw = +(summary.flowtable_hw || 0);
     const hasWholeFt = ftTot > 0;
     const wholePct = hasWholeFt ? clamp(summary.flowtable_hw_pct ?? Math.round((ftHw * 100) / ftTot)) : null;
     const hwRatio = hasWholeFt
       ? `${wholePct}% (${ftHw}/${ftTot})`
-      : fmtHwOffloadRatio(hwRows, rows.length).text;
-    const hwTone = hasWholeFt ? (ftHw > 0 ? 'ok' : 'warn') : (hwRows > 0 ? 'ok' : 'muted');
+      : fmtHwOffloadRatio(hwRows, rows.length, { offloadMode: _kind, caps: curCaps }).text;
+    const hwTone = !_hasNpu
+      ? ((hasWholeFt ? ftHw > 0 : hwRows > 0) ? 'ok' : 'info')
+      : (hasWholeFt ? (ftHw > 0 ? 'ok' : 'warn') : (hwRows > 0 ? 'ok' : 'muted'));
 
     setBadge(bdg, ok ? 'info' : 'warn', ok ? `${allGroups.length} 组聚合 · ${rows.length} 条流` : `前 ${rows.length} 条流（已截断）`);
 
     patchChildren(kpiHost, [renderMetricStrip([
       { label: '全机连接数', value: `${ctTotal} 条` },
-      { label: '全机硬件卸载', value: hwRatio, sub: hasWholeFt ? '全机流表口径' : '当前列表口径', tone: hwTone },
-      { label: '列表硬解数', value: `${hwRows}/${rows.length} 条`, tone: hwRows > 0 ? 'ok' : 'neutral' },
+      { label: _hasNpu ? '全机硬件卸载' : _kind === 'software_flowtable' ? '全机流表快转' : '转发加速比', value: hwRatio, sub: hasWholeFt ? '全机流表口径' : '当前列表口径', tone: hwTone },
+      { label: _hasNpu ? '列表硬解数' : '列表快转数', value: `${hwRows}/${rows.length} 条`, tone: hwRows > 0 ? 'ok' : 'neutral' },
       { label: '聚合会话组', value: `${allGroups.length} 组` },
       { label: '隧道流', value: `${tunFlows} 条`, tone: tunFlows > 0 ? 'info' : 'neutral' },
       { label: '活跃终端', value: `${activeClients} 台` },
@@ -264,7 +271,13 @@ export async function renderConnectionsSub(ctx, root) {
 
     const kw = String(qIn.value || '').trim().toLowerCase();
     const filtered = allGroups.filter((g) => {
-      if (pathMode !== 'all' && g.pathKind !== pathMode) return false;
+      if (pathMode !== 'all') {
+        if (pathMode === 'hw') {
+          if (g.pathKind !== 'hw' && !(!_hasNpu && g.flows.some((r) => r.sw_offload))) return false;
+        } else if (g.pathKind !== pathMode) {
+          return false;
+        }
+      }
       if (clientFilter !== 'all' && g.clientKey !== clientFilter) return false;
       if (!kw) return true;
       // P0 Fix: Full g.targets search index (removed .slice(0, 8) so 9th+ targets match).

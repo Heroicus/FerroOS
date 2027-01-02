@@ -222,6 +222,10 @@ pub(crate) fn get(sysroot: Option<&Path>, board: &BoardCapabilities) -> HttpResp
     w.begin_obj();
     write_board_header(&mut w, board);
     w.kv_str("npu_backend", board.npu_backend);
+    w.kv_bool("has_npu", board.has_npu());
+    w.kv_bool("has_hw_offload", board.has_hw_offload());
+    w.kv_bool("has_flow_offload", board.has_flow_offload());
+    w.kv_bool("has_hw_crypto", board.has_hw_crypto());
     w.kv_bool("configuration_available", defaults.is_some());
     for key in ["flow_offloading", "flow_offloading_tunnels", XFRM] {
         w.kv_bool(key, defaults.is_some_and(|d| enabled(d, key)));

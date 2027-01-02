@@ -151,14 +151,14 @@ export function buildWebPortCard(ctx, initData, readOnly = false, opts = {}) {
           ctx.store.toast?.(`Web 管理端口已切换，请在 ${rem} 秒内前往新地址确认保留`, 'warn', 8000);
           ctx.store.openModal(
             'Web 管理端口已切换',
-            h('div', { class: 'stack', style: { gap: '10px' } },
+            h('div', { class: 'stack' },
               renderAlert(
                 'warn',
                 `${rem} 秒防失联自动回滚保护已启动`,
                 `请点击下方按钮前往新管理地址，并在居中确认弹窗点击「确认保留」。若新端口无法访问，请勿断电，系统将在 ${rem} 秒后自动恢复至原端口。`
               ),
               h('div', { class: 'mono sec-break t-sub' }, targetUrl)),
-            h('div', { class: 'row', style: { gap: '8px' } },
+            h('div', { class: 'row' },
               renderButton('稍后', '', () => ctx.store.closeModal()),
               h('a', { class: 'btn btn-primary', href: targetUrl }, '前往新管理地址 ↗'))
           );
@@ -178,13 +178,13 @@ export function buildWebPortCard(ctx, initData, readOnly = false, opts = {}) {
     });
   }
 
-  const head = h('div', { class: 'spread', style: { width: '100%' } },
-    h('div', { class: 'row', style: { gap: '8px' } }, h('h3', null, 'Web 管理端口设置'), modeBadge),
+  const head = h('div', { class: 'spread w-full' },
+    h('div', { class: 'row' }, h('h3', null, 'Web 管理端口设置'), modeBadge),
     saveBtn);
 
   const card = renderCard(
     head,
-    h('div', { class: 'stack', style: { gap: '12px' } },
+    h('div', { class: 'stack' },
       renderAlert(
         'warn',
         '防失联 90 秒自动回滚保护',

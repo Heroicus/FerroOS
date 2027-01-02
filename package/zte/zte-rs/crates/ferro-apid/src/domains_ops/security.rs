@@ -16,7 +16,7 @@ use crate::domains_net::{
     build_read_receipt, build_write_receipt, load_tsv_map, load_tsv_rows, parse_uci_file,
     save_tsv_map, save_tsv_rows, write_board_header, UciSection,
 };
-use crate::http::{extract_json_string, extract_json_u64, HttpRequest, HttpResponse};
+use crate::http::{extract_json_string, HttpRequest, HttpResponse};
 use crate::infra::tx::{
     apply_sync_bundle, commit_timed_tx, ReloadHook, TxBundle, TxCommitResult, TxError,
     TxFileChange,
@@ -1802,89 +1802,6 @@ pub fn handle_security_pd0_reclaim(
     HttpResponse::json(200, w.into_string())
 }
 
-pub fn handle_security_wireguard_get(
-    sysroot: Option<&Path>,
-    board: &BoardCapabilities,
-) -> HttpResponse {
-    let uci = parse_uci_file(&resolve_in_sysroot(sysroot, "/etc/config/network"));
-    let wg_ifaces: Vec<&UciSection> = uci
-        .iter()
-        .filter(|s| s.stype == "interface" && s.opt("proto") == Some("wireguard"))
-        .collect();
-    let wg_peers: Vec<&UciSection> = uci
-        .iter()
-        .filter(|s| s.stype.starts_with("wireguard_"))
-        .collect();
-    let receipt = build_read_receipt(
-        board,
-        !uci.is_empty(),
-        HwProgrammed::NotApplicable,
-        "WireGuard interfaces & peers (CPU ChaCha20-Poly1305; private keys redacted)",
-    );
-    let mut w = JsonWriter::with_capacity(2048);
-    w.begin_obj();
-    write_board_header(&mut w, board);
-    w.kv_str("forwarding_path", "cpu_kernel_wireguard");
-    w.key_arr("interfaces");
-    for iface in &wg_ifaces {
-        w.begin_obj();
-        w.kv_str("name", &iface.name);
-        w.kv_str("listen_port", iface.opt("listen_port").unwrap_or("51820"));
-        w.kv_str("private_key", "***REDACTED***");
-        w.kv_bool("has_private_key", iface.opt("private_key").is_some());
-        w.end_obj();
-    }
-    w.end_arr();
-    w.key_arr("peers");
-    for peer in &wg_peers {
-        w.begin_obj();
-        w.kv_str("interface", peer.stype.trim_start_matches("wireguard_"));
-        w.kv_str("description", peer.opt("description").unwrap_or(&peer.name));
-        w.kv_str("public_key", peer.opt("public_key").unwrap_or(""));
-        w.kv_str("endpoint_host", peer.opt("endpoint_host").unwrap_or(""));
-        w.kv_str("endpoint_port", peer.opt("endpoint_port").unwrap_or(""));
-        w.kv_bool("has_preshared_key", peer.opt("preshared_key").is_some());
-        w.end_obj();
-    }
-    w.end_arr();
-    w.key("receipt");
-    receipt.write_json(&mut w);
-    w.end_obj();
-    HttpResponse::json(200, w.into_string())
-}
-
-pub fn handle_security_wireguard_post(
-    req: &HttpRequest,
-    tx_state_dir: &Path,
-    board: &BoardCapabilities,
-    request_id: &str,
-) -> HttpResponse {
-    let body = std::str::from_utf8(&req.body).unwrap_or("");
-    let name = extract_json_string(body, "name").unwrap_or_else(|| "wg0".to_string());
-    let listen_port = extract_json_u64(body, "listen_port").unwrap_or(51820);
-    let path = tx_state_dir.join("wireguard_state.tsv");
-    let mut rows = load_tsv_rows(&path);
-    rows.retain(|r| r.first().map(|s| s.as_str()) != Some(name.as_str()));
-    rows.push(vec![name.clone(), listen_port.to_string()]);
-    if let Err(e) = save_tsv_rows(&path, &rows) {
-        return HttpResponse::error_json(500, "INTERNAL_ERROR", &e, request_id);
-    }
-    let receipt = build_write_receipt(
-        board,
-        HwProgrammed::NotApplicable,
-        format!("WireGuard '{name}' (port {listen_port}) staged"),
-    );
-    let mut w = JsonWriter::with_capacity(512);
-    w.begin_obj();
-    write_board_header(&mut w, board);
-    w.kv_str("name", &name);
-    w.kv_u64("listen_port", listen_port);
-    w.key("receipt");
-    receipt.write_json(&mut w);
-    w.end_obj();
-    HttpResponse::json(200, w.into_string())
-}
-
 pub fn handle_security_access_get(
     sysroot: Option<&Path>,
     auth: &AuthEngine,
@@ -2119,15 +2036,15 @@ pub fn handle_security_access_post(
                         uh_doc.sections.len() - 1
                     });
                 uh_doc.sections[uh_idx].set_option("redirect_https", if rh { "1" } else { "0" });
-                // Keep both /api and /ubus proxied to ferro-apid UDS under HTTPS :443 mode.
+                // Keep /api, /ubus, and /cgi-bin/luci proxied to ferro-apid UDS under HTTPS :443 mode.
                 const API_PROXY: &str = "/api=unix:/run/ferro/apid.sock";
                 const UBUS_PROXY: &str = "/ubus=unix:/run/ferro/apid.sock";
+                const LUCI_PROXY: &str = "/cgi-bin/luci=unix:/run/ferro/apid.sock";
                 let mut prefixes = uh_doc.sections[uh_idx].get_list("proxy_prefix");
-                if !prefixes.iter().any(|p| p == API_PROXY) {
-                    prefixes.push(API_PROXY.to_string());
-                }
-                if !prefixes.iter().any(|p| p == UBUS_PROXY) {
-                    prefixes.push(UBUS_PROXY.to_string());
+                for entry in [API_PROXY, UBUS_PROXY, LUCI_PROXY] {
+                    if !prefixes.iter().any(|p| p == entry) {
+                        prefixes.push(entry.to_string());
+                    }
                 }
                 uh_doc.sections[uh_idx].set_list("proxy_prefix", &prefixes);
                 bundle = bundle.with_file(TxFileChange::uci(

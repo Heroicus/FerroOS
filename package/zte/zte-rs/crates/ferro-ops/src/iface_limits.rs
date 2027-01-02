@@ -122,7 +122,7 @@ pub fn tc_output_has_managed_egress(stdout: &str) -> bool {
 fn parse_uci_bool(raw: Option<&str>) -> bool {
     matches!(
         raw.map(str::trim).unwrap_or("").to_ascii_lowercase().as_str(),
-        "1" | "true" | "yes" | "on"
+        "1" | "true" | "yes" | "on" | "enabled"
     )
 }
 
@@ -538,6 +538,10 @@ config iface_limit 'lan2'
         assert_eq!(apply_iface_limits(&root, "lan3", "add", &tc_skip).unwrap(), 0);
         assert_eq!(apply_iface_limits(&root, "../etc", "add", &tc_skip).unwrap(), 0);
         assert!(tc_skip.calls.borrow().is_empty());
+
+        assert!(parse_uci_bool(Some("enabled")));
+        assert!(parse_uci_bool(Some("ENABLED")));
+        assert!(!parse_uci_bool(Some("disabled")));
 
         let _ = fs::remove_dir_all(&root);
     }

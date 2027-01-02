@@ -6,7 +6,7 @@
 //  (c) non-lab src/views/**/*.js has 0 internal path/command/jargon/competitor leaks
 //  (d) all src/views/**/*.js has 0 raw <input type="checkbox"> without .apple-switch
 //  (e) src/views/lab/*.js has 0 D(..., { style / object-literal-as-child bugs
-//  (f) src/views/wan/pon-oem-extras.js has 0 fmtTimestamp(... * 1000) double-multiplication bugs
+//  (f) src/views/wan/*.js has 0 fmtTimestamp(... * 1000) double-multiplication bugs
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -287,15 +287,18 @@ test('Gate (e): src/views/lab/*.js has 0 D(..., { style / object-literal-as-chil
   assert.deepEqual(violations, [], `Found invalid D(..., { ... }) calls in src/views/lab/*.js:\n${violations.join('\n')}`);
 });
 
-test('Gate (f): src/views/wan/pon-oem-extras.js has 0 fmtTimestamp(... * 1000) double-multiplication bugs', () => {
-  const ponExtrasPath = path.join(VIEWS_ROOT, 'wan/pon-oem-extras.js');
-  const src = fs.readFileSync(ponExtrasPath, 'utf8');
+test('Gate (f): src/views/wan/*.js has 0 fmtTimestamp(... * 1000) double-multiplication bugs', () => {
+  const wanFiles = walkJs(path.join(VIEWS_ROOT, 'wan'));
   const violations = [];
 
-  for (const m of src.matchAll(/\bfmtTimestamp\s*\(([^)\n]*)\)/g)) {
-    const arg = m[1];
-    if (/(?:\*\s*1000\b|\b1000\s*\*)/.test(arg)) {
-      violations.push(`src/views/wan/pon-oem-extras.js:${lineNumberAt(src, m.index)} -> ${m[0]}`);
+  for (const file of wanFiles) {
+    const src = fs.readFileSync(file, 'utf8');
+    const rel = path.relative(WEB_ROOT, file);
+    for (const m of src.matchAll(/\bfmtTimestamp\s*\(([^)\n]*)\)/g)) {
+      const arg = m[1];
+      if (/(?:\*\s*1000\b|\b1000\s*\*)/.test(arg)) {
+        violations.push(`${rel}:${lineNumberAt(src, m.index)} -> ${m[0]}`);
+      }
     }
   }
 

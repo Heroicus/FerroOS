@@ -206,6 +206,8 @@ pub struct StunRuntimeEntry {
     pub id: String,
     pub mapped_ip: String,
     pub mapped_port: u16,
+    pub published_ip: String,
+    pub published_port: u16,
     pub last_probe_at: u64,
     pub last_error: String,
 }
@@ -237,12 +239,23 @@ pub fn read_stun_runtime_state(sysroot: Option<&Path>) -> BTreeMap<String, StunR
             .unwrap_or(0);
         let last_probe_at = item.get_u64("last_probe_at").unwrap_or(0);
         let last_error = item.get_str("last_error").unwrap_or("").to_string();
+        let (published_ip, published_port) = match (
+            item.get_str("published_ip"),
+            item.get_u64("published_port").and_then(|p| u16::try_from(p).ok()),
+        ) {
+            (Some(pip), Some(pport)) => (pip.to_string(), pport),
+            (Some(pip), None) => (pip.to_string(), 0),
+            (None, _) if last_error.is_empty() => (mapped_ip.clone(), mapped_port),
+            (None, _) => (String::new(), 0),
+        };
         out.insert(
             id.clone(),
             StunRuntimeEntry {
                 id,
                 mapped_ip,
                 mapped_port,
+                published_ip,
+                published_port,
                 last_probe_at,
                 last_error,
             },
@@ -269,6 +282,14 @@ pub fn write_stun_runtime_state(
                     (
                         "mapped_port".to_string(),
                         JsonValue::Uint(e.mapped_port as u64),
+                    ),
+                    (
+                        "published_ip".to_string(),
+                        JsonValue::Str(e.published_ip.clone()),
+                    ),
+                    (
+                        "published_port".to_string(),
+                        JsonValue::Uint(e.published_port as u64),
                     ),
                     ("last_probe_at".to_string(), JsonValue::Uint(e.last_probe_at)),
                     ("last_error".to_string(), JsonValue::Str(e.last_error.clone())),
@@ -949,9 +970,19 @@ fn probe_rule_runtime_with(
     let now = realtime_sec();
     let prev_map = read_stun_runtime_state(sysroot);
     let prev_entry = prev_map.get(&rule.id);
-    let (prev_ip, prev_port) = match prev_entry {
-        Some(e) => (e.mapped_ip.as_str(), e.mapped_port),
-        None => (rule.mapped_ip.as_str(), rule.mapped_port),
+    let (prev_ip, prev_port, prev_pub_ip, prev_pub_port) = match prev_entry {
+        Some(e) => (
+            e.mapped_ip.as_str(),
+            e.mapped_port,
+            e.published_ip.as_str(),
+            e.published_port,
+        ),
+        None => (
+            rule.mapped_ip.as_str(),
+            rule.mapped_port,
+            rule.mapped_ip.as_str(),
+            rule.mapped_port,
+        ),
     };
 
     match stun_probe_socket(rule.listen_port, rule.protocol, &rule.stun_server, timeout) {
@@ -959,7 +990,7 @@ fn probe_rule_runtime_with(
             let mapped_ip = mapped.ip().to_string();
             let mapped_port = mapped.port();
             let hint = nat_hint_for(rule.listen_port, mapped_port);
-            let changed = prev_ip != mapped_ip || prev_port != mapped_port;
+            let changed = prev_pub_ip != mapped_ip || prev_pub_port != mapped_port;
 
             let mut sync_err = String::new();
             if force_sync || changed {
@@ -977,6 +1008,14 @@ fn probe_rule_runtime_with(
                 }
             }
 
+            // Track last successfully published mapping SEPARATELY from last observed mapping
+            // so failed updates retry cleanly on subsequent probes!
+            let (published_ip, published_port) = if sync_err.is_empty() {
+                (mapped_ip.clone(), mapped_port)
+            } else {
+                (prev_pub_ip.to_string(), prev_pub_port)
+            };
+
             // Persist volatile mapping strictly in tmpfs `/run/ferro/gate-stun-state.json`
             // (zero flash writes, zero cross-process `/etc/config/ferro_gate` UCI clobber).
             let _ = update_stun_runtime_entry(
@@ -984,6 +1023,8 @@ fn probe_rule_runtime_with(
                     id: rule.id.clone(),
                     mapped_ip: mapped_ip.clone(),
                     mapped_port,
+                    published_ip,
+                    published_port,
                     last_probe_at: now,
                     last_error: sync_err.clone(),
                 },
@@ -1005,6 +1046,8 @@ fn probe_rule_runtime_with(
                     id: rule.id.clone(),
                     mapped_ip: prev_ip.to_string(),
                     mapped_port: prev_port,
+                    published_ip: prev_pub_ip.to_string(),
+                    published_port: prev_pub_port,
                     last_probe_at: now,
                     last_error: err.clone(),
                 },
@@ -1713,4 +1756,132 @@ mod tests {
         assert!(expand_webhook_url("https://h/a\nb", "1.2.3.4", 80).is_err());
         assert!(expand_webhook_url("file:///etc/passwd", "1.2.3.4", 80).is_err());
     }
+
+    #[test]
+    fn published_mapping_tracked_separately_so_failed_updates_retry() {
+        use crate::dns_providers::HttpResponse;
+        use std::cell::Cell;
+        let root = make_test_sysroot("pub_retry");
+        let srv = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let srv_addr = srv.local_addr().unwrap();
+        let mapped = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 77)), 48888);
+        let probe_sock = UdpSocket::bind("0.0.0.0:0").unwrap();
+        let free_port = probe_sock.local_addr().unwrap().port();
+        drop(probe_sock);
+
+        let handle = thread::spawn(move || {
+            let mut buf = [0u8; 128];
+            for _ in 0..3 {
+                let (n, peer) = srv.recv_from(&mut buf).unwrap();
+                let mut tx = [0u8; 12];
+                tx.copy_from_slice(&buf[8..20]);
+                assert!(n >= 20);
+                let resp = build_mock_stun_response(&tx, ATTR_XOR_MAPPED_ADDRESS, mapped);
+                srv.send_to(&resp, peer).unwrap();
+            }
+        });
+
+        let mut cfg = GateConfig::default();
+        cfg.stuns.push(StunConfig {
+            id: "retry_rule".to_string(),
+            enabled: true,
+            protocol: StunProto::Udp,
+            listen_port: free_port,
+            stun_server: srv_addr.to_string(),
+            sync_fw4: false,
+            sync_webhook_url: "https://hook.example.com/u?ip={ip}&port={port}".to_string(),
+            ..StunConfig::default()
+        });
+        cfg.save(Some(&root)).unwrap();
+
+        struct FlakyHook {
+            fail_first: Cell<bool>,
+            calls: Cell<u32>,
+        }
+        impl HttpTransport for FlakyHook {
+            fn send(&self, _req: &HttpRequest) -> Result<HttpResponse, String> {
+                let c = self.calls.get() + 1;
+                self.calls.set(c);
+                if self.fail_first.get() && c == 1 {
+                    return Err("transient webhook 503".to_string());
+                }
+                Ok(HttpResponse {
+                    status: 200,
+                    headers: Vec::new(),
+                    body: "ok".to_string(),
+                })
+            }
+        }
+        let hook = FlakyHook {
+            fail_first: Cell::new(true),
+            calls: Cell::new(0),
+        };
+
+        // 1. Observed mapping succeeds, webhook fails -> observed saved, published stays empty!
+        let r1 =
+            probe_keepalive_with("retry_rule", Some(&root), Duration::from_secs(5), &hook).unwrap();
+        assert!(!r1.ok);
+        let st1 = read_stun_runtime_state(Some(&root));
+        assert_eq!(st1["retry_rule"].mapped_ip, "203.0.113.77");
+        assert_eq!(st1["retry_rule"].mapped_port, 48888);
+        assert_eq!(st1["retry_rule"].published_ip, "");
+        assert_eq!(st1["retry_rule"].published_port, 0);
+
+        // 2. Same mapping on probe #2 MUST retry webhook and mark published once it succeeds!
+        let r2 =
+            probe_keepalive_with("retry_rule", Some(&root), Duration::from_secs(5), &hook).unwrap();
+        assert!(r2.ok, "expected retry to publish cleanly: {r2:?}");
+        assert_eq!(hook.calls.get(), 2);
+        let st2 = read_stun_runtime_state(Some(&root));
+        assert_eq!(st2["retry_rule"].published_ip, "203.0.113.77");
+        assert_eq!(st2["retry_rule"].published_port, 48888);
+
+        // 3. Probe #3 sees matching published mapping -> skips webhook!
+        let r3 =
+            probe_keepalive_with("retry_rule", Some(&root), Duration::from_secs(5), &hook).unwrap();
+        assert!(r3.ok, "{r3:?}");
+        assert_eq!(hook.calls.get(), 2);
+
+        handle.join().unwrap();
+        let _ = fs::remove_dir_all(&root);
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn build_test_binding_response_for_tests(
+    tx_id: [u8; 12],
+    mapped: SocketAddr,
+) -> Vec<u8> {
+    let mut attr_val = Vec::new();
+    attr_val.push(0x00);
+    let port = mapped.port() ^ ((STUN_MAGIC_COOKIE >> 16) as u16);
+    match mapped.ip() {
+        IpAddr::V4(v4) => {
+            attr_val.push(0x01);
+            attr_val.extend_from_slice(&port.to_be_bytes());
+            let ip = u32::from_be_bytes(v4.octets()) ^ STUN_MAGIC_COOKIE;
+            attr_val.extend_from_slice(&ip.to_be_bytes());
+        }
+        IpAddr::V6(v6) => {
+            attr_val.push(0x02);
+            attr_val.extend_from_slice(&port.to_be_bytes());
+            let mut mask = [0u8; 16];
+            mask[0..4].copy_from_slice(&STUN_MAGIC_COOKIE.to_be_bytes());
+            mask[4..16].copy_from_slice(&tx_id);
+            let mut oct = v6.octets();
+            for (o, m) in oct.iter_mut().zip(mask.iter()) {
+                *o ^= m;
+            }
+            attr_val.extend_from_slice(&oct);
+        }
+    }
+    let mut pkt = Vec::new();
+    pkt.extend_from_slice(&STUN_BINDING_SUCCESS.to_be_bytes());
+    pkt.extend_from_slice(&((4 + attr_val.len()) as u16).to_be_bytes());
+    pkt.extend_from_slice(&STUN_MAGIC_COOKIE.to_be_bytes());
+    pkt.extend_from_slice(&tx_id);
+    pkt.extend_from_slice(&ATTR_XOR_MAPPED_ADDRESS.to_be_bytes());
+    pkt.extend_from_slice(&(attr_val.len() as u16).to_be_bytes());
+    pkt.extend_from_slice(&attr_val);
+    pkt
 }

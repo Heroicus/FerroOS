@@ -74,26 +74,26 @@
 .subont-tabs-slot .sym-subtabs { width: 100%; display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); }
 .subont-tabs-slot .subtab { justify-content: center; text-align: center; padding-inline: 8px; }
 
-/* Metrics & Semantic Tones */
+/* Metrics & Semantic Tones (prevents orphan Chinese/unit line breaks like "-8 / dBm)") */
 .subont-metrics-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 8px; }
 .subont-radio-metrics { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
 .subont-metric {
   min-width: 0;
-  padding: 10px 11px;
+  padding: 10px 10px;
   border-radius: var(--r-md);
-  background: var(--el-1-row);
-  border: 1px solid var(--el-1-border);
+  background: var(--el-1-well);
+  border: 1px solid var(--el-1-hairline);
   display: flex;
   flex-direction: column;
-  gap: 2px;
+  gap: 3px;
 }
 .subont-metric.is-ok { border-left: 3px solid var(--ok); }
 .subont-metric.is-info { border-left: 3px solid var(--accent); }
 .subont-metric.is-warn { border-left: 3px solid var(--warn); }
 .subont-metric.is-danger { border-left: 3px solid var(--danger); }
-.subont-metric-label { font-size: var(--t-micro); color: var(--ink-3); }
-.subont-metric-value { font-size: 16px; font-weight: 700; color: var(--ink-1); font-family: var(--font-mono); overflow-wrap: anywhere; }
-.subont-metric-sub { font-size: var(--t-micro); color: var(--ink-3); overflow-wrap: anywhere; }
+.subont-metric-label { font-size: var(--t-micro); color: var(--ink-3); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.subont-metric-value { font-size: clamp(14.5px, 1.9cqi, 16.5px); font-weight: 700; color: var(--ink-1); font-family: var(--font-mono); white-space: nowrap; line-height: 1.25; }
+.subont-metric-sub { font-size: var(--t-micro); color: var(--ink-3); line-height: 1.4; overflow-wrap: break-word; word-break: keep-all; }
 
 /* Grids, RF Cards & Port Cards */
 .subont-two-col { display: grid; grid-template-columns: minmax(0, 1.05fr) minmax(0, 0.95fr); gap: 12px; align-items: start; }
@@ -210,8 +210,10 @@
 .subont-frame-sum::-webkit-details-marker { display: none; }
 .subont-frame-title { font-weight: var(--fw-semi); color: var(--ink-1); min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
-@container subont (max-width: 640px) {
+@container subont (max-width: 720px) {
   .subont-metrics-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+@container subont (max-width: 640px) {
   .subont-two-col,
   .subont-rf-grid { grid-template-columns: minmax(0, 1fr); }
   .subont-critical { width: 100%; padding: 8px 0 0; border-inline-start: 0; border-top: 1px solid var(--el-1-hairline); }

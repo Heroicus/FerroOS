@@ -96,7 +96,6 @@
 }
 .app-pick-item:hover { background: var(--el-1-row-hover); border-color: var(--el-1-border-strong); }
 .app-pick-item.is-selected { border-color: var(--accent); background: var(--accent-soft); }
-.app-pick-chk,
 .app-pick-sw { flex: none; margin: 0; }
 .app-pick-meta { display: flex; flex-direction: column; min-width: 0; flex: 1 1 0; }
 .app-pick-name {

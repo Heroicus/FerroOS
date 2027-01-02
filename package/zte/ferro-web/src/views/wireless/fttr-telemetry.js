@@ -13,7 +13,7 @@ export function fmtNum(val, digits = 2, suffix = '') {
   return `${Number(val).toFixed(digits)}${suffix}`;
 }
 
-export function fmtOltRxScalar(val, supported) {
+function fmtOltRxScalar(val, supported) {
   if (supported === false) return '未采样';
   const n = parseOpticalDbm(val);
   return n == null ? '未采样' : `${n.toFixed(2)} dBm`;

@@ -82,17 +82,13 @@ pub fn run_preinit_mru(env: &Env, schema_version: u32) -> Result<bool, String> {
 /// Commits and readback-verifies `pon` BEFORE unlinking `/etc/config/zte-pon` or deleting
 /// the `network` mirror! Never overwrites non-empty `pon.main.*` fields.
 pub fn step_s01_pon_legacy_consolidate(env: &Env) -> Result<(), String> {
-    if env.is_taurus_board() || env.is_rockchip_board() {
-        // Realtek Taurus uses `rtl9617c-pon-control`; Rockchip has no PON hardware.
+    if !env.is_zte_board() {
+        // ZTE legacy `/etc/config/zte-pon` consolidation applies ONLY on ZTE ONU / ZX279133
+        // boards (never Realtek Taurus `rtl9617c-pon-control`, Rockchip, x86_64, or unknown boards).
         return Ok(());
     }
     let has_pon_cfg = env.exists("/etc/config/pon");
     let has_legacy_file = env.exists("/etc/config/zte-pon");
-    // Realtek Taurus uses `rtl9617c-pon-control` rather than ZTE's `/etc/config/zte-pon`,
-    // so never fabricate an empty ZTE `/etc/config/pon` on Taurus boards.
-    if env.is_realtek_taurus_board() && !has_pon_cfg && !has_legacy_file {
-        return Ok(());
-    }
     if !has_pon_cfg && !has_legacy_file && !env.has_pon_hardware() {
         return Ok(());
     }

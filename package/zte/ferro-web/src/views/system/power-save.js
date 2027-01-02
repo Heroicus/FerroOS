@@ -1,11 +1,10 @@
 // SPDX-License-Identifier: GPL-2.0-only
-// FerroOS Unified Performance & Power Management Facade (Deduplicated 6+6 Unified Panel + Standalone Card)
+// FerroOS Unified Performance & Power Management Facade (Deduplicated 6+6 Unified Panel)
 
 import {
   h,
   clearEl,
   renderAlert,
-  renderBadge,
   renderButton,
   renderCard,
 } from '../../lib/ui-kit.js';
@@ -25,8 +24,9 @@ export function renderUnifiedPowerPanel(ctx, { general = {}, genErr = '', powerD
   let busy = false;
   const markDirty = () => { dirty = true; };
 
-  const cpu = createCpuControlSection({ general, genErr, cfg0, live0, locked, hasPower, onDirty: markDirty });
-  const net = createEeeWifiControls({ cfg: cfg0, caps: caps0, locked, hasPower, includeLowPower: false, onDirty: markDirty });
+  const boardCaps = ctx?.board?.capabilities || ctx?.store?.getState?.()?.capabilities || {};
+  const cpu = createCpuControlSection({ general, genErr, cfg0, live0, locked, hasPower, cpufreqSupported, onDirty: markDirty });
+  const net = createEeeWifiControls({ cfg: cfg0, caps: caps0, boardCaps, locked, hasPower, includeLowPower: false, onDirty: markDirty });
   if (hasPower) net.renderMeta(curPower, { showCpuCap: false });
 
   const errHost = h('div', { class: 'stack' });
@@ -72,7 +72,11 @@ export function renderUnifiedPowerPanel(ctx, { general = {}, genErr = '', powerD
           const payload = cpu.getPayload();
           const gRes = await ctx.api.post('/api/system/general', payload, WRITE_TIMEOUT);
           if (gRes?.cpufreq) cpu.patchLive(gRes);
-          else cpu.patchLive({ cpufreq: { governor: payload.governor, cur_freq_khz: cpu.getLastKhz() } });
+          else {
+            const isFixed = payload.governor === 'userspace'
+              || (Number(payload.min_freq_khz) > 0 && Number(payload.min_freq_khz) === Number(payload.max_freq_khz));
+            cpu.patchLive({ cpufreq: { governor: payload.governor, cur_freq_khz: isFixed ? payload.max_freq_khz : cpu.getLastKhz() } });
+          }
         }
         if (hasPower) {
           try {
@@ -117,19 +121,19 @@ export function renderUnifiedPowerPanel(ctx, { general = {}, genErr = '', powerD
   const card = renderCard(
     h(
       'div',
-      { class: 'spread', style: { width: '100%' } },
-      h('div', { class: 'row', style: { gap: '8px', flexWrap: 'wrap' } }, h('h3', null, '处理器性能与硬件能效'), cpu.liveBdg),
+      { class: 'spread w-full' },
+      h('div', { class: 'row' }, h('h3', null, '处理器性能与硬件能效'), cpu.liveBdg),
       saveBtn
     ),
     h(
       'div',
-      { class: 'stack', style: { gap: '14px' } },
+      { class: 'stack-lg' },
       errHost,
       powerErr
         ? renderAlert(
             'warn',
             '部分节能扩展信息未加载',
-            h('div', { class: 'stack', style: { gap: '8px' } }, h('span', null, powerErr), onReload ? renderButton('重试读取', 'btn-sm', onReload) : null)
+            h('div', { class: 'stack-sm' }, h('span', null, powerErr), onReload ? renderButton('重试读取', 'btn-sm', onReload) : null)
           )
         : null,
       receiptsHost,
@@ -148,120 +152,4 @@ export function renderUnifiedPowerPanel(ctx, { general = {}, genErr = '', powerD
   host._patchLive = cpu.patchLive;
   host._sseBusy = () => busy || dirty;
   return { el: host, patchLive: cpu.patchLive, isBusy: () => busy || dirty };
-}
-
-export async function renderPowerSaveCard(ctx) {
-  const host = h('div', { class: 'stack', 'data-oem-card': 'power-save' });
-  const dis = isReplay(ctx);
-  const receipts = h('div', { class: 'stack' });
-
-  async function load() {
-    let data;
-    try {
-      data = await ctx.api.get('/api/system/power-save');
-    } catch (e) {
-      clearEl(host);
-      host.appendChild(receipts);
-      host.appendChild(
-        renderCard(
-          h(
-            'div',
-            { class: 'spread', style: { width: '100%' } },
-            h('div', { class: 'row', style: { gap: '8px' } }, h('h3', null, '节能配置'), renderBadge('danger', '读取失败')),
-            renderButton('重试', 'btn-sm', load)
-          ),
-          renderAlert('danger', '读取节能配置失败', String(e?.message || e))
-        )
-      );
-      return;
-    }
-
-    const d = data && typeof data === 'object' ? data : {};
-    const cfg = d.config && typeof d.config === 'object' ? d.config : {};
-    const caps = d.capabilities && typeof d.capabilities === 'object' ? d.capabilities : {};
-    const ctrl = createEeeWifiControls({ cfg, caps, locked: dis, hasPower: true, includeLowPower: true });
-    ctrl.renderMeta(d, { showCpuCap: true });
-
-    const errHost = h('div', null);
-    let busyStandalone = false;
-    const saveBtn = renderButton(
-      '保存节能配置',
-      'btn-sm btn-primary',
-      async () => {
-        if (dis || busyStandalone) return;
-        clearEl(errHost);
-        const err = ctrl.validate();
-        if (err) {
-          errHost.appendChild(renderAlert('warn', '休眠时段无效', err));
-          return;
-        }
-        busyStandalone = true;
-        saveBtn.disabled = true;
-        saveBtn.textContent = '应用中…';
-        ctrl.syncUi(true);
-        try {
-          const res = await ctx.api.post('/api/system/power-save', ctrl.getPayload(), WRITE_TIMEOUT);
-          const savedWarnings = Array.isArray(res?.warnings) ? res.warnings : [];
-          clearEl(receipts);
-          if (savedWarnings.length) {
-            for (const w of savedWarnings) receipts.appendChild(renderAlert('warn', '保存时的硬件提示', w));
-            receipts.appendChild(renderButton('关闭提示', 'btn-sm', () => clearEl(receipts)));
-          }
-          ctx.store?.toast?.(
-            savedWarnings.length ? `节能配置已保存（${savedWarnings.length} 项硬件能力提示）` : '节能配置已保存',
-            savedWarnings.length ? 'warn' : 'ok'
-          );
-          await load();
-        } catch (e) {
-          clearEl(errHost);
-          errHost.appendChild(renderAlert('danger', '保存节能配置失败', String(e?.message || e)));
-        } finally {
-          busyStandalone = false;
-          if (saveBtn.isConnected !== false) {
-            saveBtn.disabled = dis;
-            saveBtn.textContent = '保存节能配置';
-          }
-          ctrl.syncUi(false);
-        }
-      },
-      { disabled: dis }
-    );
-
-    clearEl(host);
-    host.appendChild(
-      renderCard(
-        h(
-          'div',
-          { class: 'spread', style: { width: '100%' } },
-          h(
-            'div',
-            { class: 'row', style: { gap: '8px', flexWrap: 'wrap' } },
-            h('h3', null, '节能配置（低功耗 / 网口 EEE / Wi-Fi 定时休眠）'),
-            renderBadge(cfg.low_power_mode ? 'ok' : 'muted', cfg.low_power_mode ? '低功耗运行' : '标准性能')
-          ),
-          saveBtn
-        ),
-        h('div', { class: 'stack', style: { gap: '12px' } }, errHost, ctrl.capBadgesHost, receipts, ctrl.switchesGrid, ctrl.portsHost)
-      )
-    );
-  }
-
-  await load();
-  return host;
-}
-
-export function mountPowerSaveCard(ctx) {
-  const box = h('div', { class: 'stack', 'data-oem-extras': 'power-save' });
-  let disposed = false;
-  box._cleanup = () => { disposed = true; };
-
-  renderPowerSaveCard(ctx)
-    .then((card) => {
-      if (disposed || !card) return;
-      clearEl(box);
-      box.appendChild(card);
-    })
-    .catch(() => {});
-
-  return box;
 }

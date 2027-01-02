@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-only
 // FerroOS 6.5.0 Wi-Fi 7 Radios — MLO Primary Unified Form (Atomic Dual-Band EHT Commit)
 
-import { h, renderPasswordToggle, renderSwitchRow, renderAlert, renderBadge, renderCard, renderField } from '../../lib/ui-kit.js';
+import { h, patchChildren, renderPasswordToggle, renderSwitchRow, renderAlert, renderBadge, renderCard, renderField, renderSegmentedTabs } from '../../lib/ui-kit.js';
+import { AWDL_5G_CHANNEL_HINT } from '../../lib/wifi-policy.js';
 import { maxTxpowerDbm } from './wifi-smart.js';
 import {
   COUNTRY_OPTIONS, MLO_ENC_OPTIONS, MLO_HTMODE_2G, MLO_HTMODE_5G,
@@ -72,7 +73,8 @@ export function buildMloUnifiedCard(ctx, {
   const pwdLbl = h('label', { ref: (el) => { mr.pwdLbl = el; } }, primaryMlo?.has_key ? '无线密码（留空保持不变）' : '无线密码');
   const pwdField = h('div', { ref: (el) => { mr.pwdField = el; }, class: 'field' }, pwdLbl, pwdWrap(pwdIn, pwdEye));
   const rawMloEnc = String(primaryMlo?.encryption || mlo?.encryption || 'sae-mixed').trim().toLowerCase();
-  const initMloEnc = isValidMloEnc(rawMloEnc) ? rawMloEnc : 'sae-mixed';
+  const baseMloEnc = rawMloEnc.split('+')[0];
+  const initMloEnc = isValidMloEnc(rawMloEnc) ? rawMloEnc : isValidMloEnc(baseMloEnc) ? baseMloEnc : 'sae-mixed';
 
   const syncMloEnc = () => {
     const sel = mr.mloEncSel || mloEncSel;
@@ -209,12 +211,43 @@ export function buildMloUnifiedCard(ctx, {
     ctx.store.toast(`5 GHz 已填入推荐信道 ${r.value}`, 'info');
   };
 
+  const mobileBandWrap = h('div', { class: 'rf-dual-grid dual-panel-grid', 'data-mobile-band': '5g' },
+    h('div', { class: 'rf-band-col', 'data-band': '5g' },
+      h('div', { class: 'rf-band-head' }, row(7, dot(radio5g?.ap_enabled ? 'ok' : 'warn'), h('strong', { class: 'sub-head' }, '5G 高速链路')), renderBadge(radio5g?.ap_enabled ? 'info' : 'warn', `${fmtLive(radio5g)}`)),
+      pwr5.el, h5,
+      h('details', { class: 'adv-disclosure', open: s5.adjusted || undefined },
+        h('summary', null, `5G 信道与射频参数（${widthOf(initHt5)}MHz · 信道 ${s5.value}）`),
+        h('div', { class: 'stack', style: { marginTop: '10px', gap: '10px' } },
+          h('div', { class: 'grid-2' }, renderField('工作模式', mode5Sel, 'MLO 模式要求 802.11be'), fld('信道频宽', ht5Sel)),
+          fld('固定信道', ch5Sel),
+          h('div', { class: 'hint rf-awdl-hint', 'data-key': 'awdl-channel-hint' }, '苹果设备较多时推荐选 149 信道 (80MHz)，AirDrop 投屏更稳定。', h('span', { hidden: true }, AWDL_5G_CHANNEL_HINT))))),
+    h('div', { class: 'rf-band-col', 'data-band': '2g' },
+      h('div', { class: 'rf-band-head' }, row(7, dot(radio2g?.ap_enabled ? 'ok' : 'warn'), h('strong', { class: 'sub-head' }, '2.4G 广覆盖副链')), renderBadge(radio2g?.ap_enabled ? 'ok' : 'warn', `${fmtLive(radio2g)}`)),
+      pwr2.el, h2,
+      h('details', { class: 'adv-disclosure', open: s2.adjusted || undefined },
+        h('summary', null, `2.4G 信道与射频参数（${widthOf(initHt2)}MHz · 信道 ${s2.value}）`),
+        h('div', { class: 'stack', style: { marginTop: '10px', gap: '10px' } },
+          h('div', { class: 'grid-2' }, renderField('工作模式', mode2Sel, 'MLO 模式要求 802.11be'), fld('信道频宽', ht2Sel)),
+          fld('固定信道', ch2Sel))))
+  );
+  let mloMobileBand = '5g';
+  const mloMobBar = h('div', { class: 'rf-mobile-band-bar', 'data-key': 'rf-mlo-mobile-band' });
+  const paintMloMobileSwitch = () => {
+    mobileBandWrap.setAttribute('data-mobile-band', mloMobileBand);
+    patchChildren(mloMobBar, [renderSegmentedTabs(
+      [{ id: '5g', label: '5 GHz 高速链路' }, { id: '2g', label: '2.4 GHz 广覆盖' }],
+      mloMobileBand,
+      (nextB) => { if (mloMobileBand !== nextB) { mloMobileBand = nextB; paintMloMobileSwitch(); } },
+      { ariaLabel: 'MLO 手机端频段切换' }
+    )]);
+  };
+  paintMloMobileSwitch();
+
   const saveBtn = h('button', { ref: (el) => { mr.saveBtn = el; }, type: 'submit', class: 'btn btn-primary', disabled: mloEditDisabled }, '保存无线配置');
   const form = h(
     'form',
     {
-      class: 'stack',
-      style: { gap: '16px' },
+      class: 'stack-lg',
       onInput: () => changed('mlo'),
       onChange: () => changed('mlo'),
       onSubmit: async (ev) => {
@@ -249,12 +282,36 @@ export function buildMloUnifiedCard(ctx, {
           if (!MLO_HTMODE_5G.some(([v]) => v === curHt5)) return ctx.store.toast('MLO 5 GHz 仅支持 Wi-Fi 7 EHT20 / EHT40 / EHT80 / EHT160 模式', 'warn');
           radiosPatch.push({ name: radio5g?.name || radioMap.r5g, band: '5g', channel: ch5, htmode: curHt5, txpower: p5.value, country });
         }
+        const initSsid = String(primaryMlo?.ssid || mlo.ssid || '').trim();
+        const initBc = primaryMlo ? !primaryMlo.disabled : false;
+        const initHidden = Boolean(primaryMlo?.hidden);
         const curBc = Boolean((mr.bcSw || bcSw).checked);
+        const curHidden = Boolean((mr.hidChk || hidChk).checked);
+        const rfEdited = country !== initCountry
+          || String(p2.value ?? 'auto') !== String(radio2g?.txpower ?? 'auto')
+          || String(p5.value ?? 'auto') !== String(radio5g?.txpower ?? 'auto')
+          || ch2 !== s2.value
+          || ch5 !== s5.value
+          || curHt2 !== initHt2
+          || curHt5 !== initHt5;
+        const ssidSecChanged = ssid !== initSsid
+          || enc !== initMloEnc
+          || Boolean(key)
+          || curHidden !== initHidden
+          || curBc !== initBc;
+        const pureRfEdit = rfEdited && !ssidSecChanged;
         const payload = {
           action: 'save_mlo_unified',
-          ssid, encryption: enc, hidden: Boolean((mr.hidChk || hidChk).checked),
-          disabled: !curBc, enabled: curBc, country, radios: radiosPatch,
+          country,
+          radios: radiosPatch,
         };
+        if (!pureRfEdit) {
+          payload.ssid = ssid;
+          payload.encryption = enc;
+          payload.hidden = curHidden;
+          payload.disabled = !curBc;
+          payload.enabled = curBc;
+        }
         if (!isOwe && key) payload.key = key;
         const bcChanged = Boolean(primaryMlo) && Boolean(primaryMlo.disabled) !== !curBc;
         const sb = mr.saveBtn || saveBtn;
@@ -281,7 +338,7 @@ export function buildMloUnifiedCard(ctx, {
         }
       },
     },
-    ...renderMloAlerts(),
+    h('div', { class: 'stack', 'data-key': 'mlo-alerts', ref: (el) => { mr.alertsHost = el; } }, ...renderMloAlerts()),
     mloTargetMissing
       ? renderAlert('warn', '未找到受管 MLD 热点详情', h('div', { class: 'spread', style: { gap: '10px', flexWrap: 'wrap' } }, h('span', null, '热点列表暂未返回受管 MLD 记录，已锁定保存按钮以防误覆盖。'), h('button', { type: 'button', class: 'btn btn-sm', onClick: () => loadAndRender() }, '重新核验')))
       : null,
@@ -311,30 +368,42 @@ export function buildMloUnifiedCard(ctx, {
           renderBadge(roamEnabled ? 'ok' : 'muted', roamEnabled ? '无缝漫游 802.11k/v 已协同' : '漫游引导未开启'),
           ctx.store?.navigate ? h('button', { type: 'button', class: 'btn btn-sm', onClick: () => ctx.store.navigate('wireless/roaming') }, '漫游阈值 →') : null),
         h('label', { class: 'row t-body rf-sw-lbl', style: { cursor: mloEditDisabled ? 'not-allowed' : 'pointer' } }, '无线总广播', bcSw)),
-      h('div', { class: 'form-grid' }, fld('统一无线名称 (SSID)', ssidIn), fld('安全加密模式', mloEncSel), pwdField, fld('国家 / 地区码', ctrySel)),
-      h('div', { class: 'dual-panel-grid' }, renderSwitchRow('隐藏无线网络名称', '不广播无线名称，仅允许手动输入名称连接', hidChk), buildMruRow())),
-    h('div', { class: 'dual-panel-grid rf-dual-grid' },
-      h('div', { class: 'rf-band-col' },
-        h('div', { class: 'rf-band-head' }, row(7, dot(radio5g?.ap_enabled ? 'ok' : 'warn'), h('strong', { class: 'sub-head' }, '5G 射频独立参数')), renderBadge(radio5g?.ap_enabled ? 'info' : 'warn', `${fmtLive(radio5g)} · MLO 主高速链`)),
-        h('div', { class: 'grid-2' }, renderField('工作模式', mode5Sel, 'MLO 模式要求 802.11be'), fld('信道频宽', ht5Sel)),
-        fld('固定信道', ch5Sel),
-        pwr5.el, h5),
-      h('div', { class: 'rf-band-col' },
-        h('div', { class: 'rf-band-head' }, row(7, dot(radio2g?.ap_enabled ? 'ok' : 'warn'), h('strong', { class: 'sub-head' }, '2.4G 射频独立参数')), renderBadge(radio2g?.ap_enabled ? 'ok' : 'warn', `${fmtLive(radio2g)} · MLO 广覆盖副链`)),
-        h('div', { class: 'grid-2' }, renderField('工作模式', mode2Sel, 'MLO 模式要求 802.11be'), fld('信道频宽', ht2Sel)),
-        fld('固定信道', ch2Sel),
-        pwr2.el, h2)),
-    h('div', { class: 'spread', style: { flexWrap: 'wrap', gap: '10px' } },
+      h('div', { class: 'form-grid' }, fld('统一无线名称 (SSID)', ssidIn), fld('安全加密模式', mloEncSel), pwdField),
+      h('details', { class: 'adv-disclosure' },
+        h('summary', null, `高级通用选项（地区码 ${initCountry} · 隐藏广播 · 抗干扰 MRU）`),
+        h('div', { class: 'stack', style: { marginTop: '10px', gap: '10px' } },
+          fld('国家 / 地区码', ctrySel),
+          h('div', { class: 'dual-panel-grid' }, renderSwitchRow('隐藏无线网络名称', '不广播无线名称，仅允许手动输入名称连接', hidChk), buildMruRow())))),
+    mloMobBar,
+    mobileBandWrap,
+    h('div', { class: 'spread' },
       h('span', { class: 'hint' }, '统一无线参数与双频物理射频一次原子提交生效（约 6–8 秒平滑重连）。'),
       saveBtn)
   );
 
+  const mloDot = dot(mloState.tone === 'ok' ? 'ok' : mloState.tone === 'info' ? 'info' : mloState.tone === 'danger' ? 'danger' : 'warn');
+  const mloBadgeTextEl = h('span', null, mloState.badgeText);
+  const mloBadge = renderBadge(mloState.tone, row(6, mloDot, mloBadgeTextEl));
+  mloBadge.setAttribute('data-key', 'mlo-status-badge');
+
   const mloCard = renderCard(
     h('div', { class: 'spread', style: { width: '100%', flexWrap: 'wrap', gap: '10px' } },
-      row(8, h('h3', null, 'Wi-Fi 7 MLO 统一无线网络'), renderBadge(mloState.tone, row(6, dot(mloState.tone === 'ok' ? 'ok' : mloState.tone === 'info' ? 'info' : mloState.tone === 'danger' ? 'danger' : 'warn'), mloState.badgeText))),
+      row(8, h('h3', null, 'Wi-Fi 7 MLO 统一无线网络'), mloBadge),
       row(10, h('label', { class: 'row t-body rf-sw-lbl', style: { cursor: isReplay || mloState.pending || !mloState.canDisable ? 'not-allowed' : 'pointer' } }, mloState.pending ? '正在切换中…' : 'MLO 双频合一', mloSw))),
     form
   );
   mloCard.setAttribute('data-key', 'mlo-unified-card');
+  mloCard._syncMloLive = (nextMloState, nextAlertNodes = []) => {
+    const bdg = mloBadge.__ferroLive || mloBadge;
+    const dEl = mloDot.__ferroLive || mloDot;
+    const txtEl = mloBadgeTextEl.__ferroLive || mloBadgeTextEl;
+    if (bdg && nextMloState) {
+      bdg.className = `badge badge-${nextMloState.tone}`;
+      if (dEl) dEl.className = `status-dot is-${nextMloState.tone === 'ok' ? 'ok' : nextMloState.tone === 'info' ? 'info' : nextMloState.tone === 'danger' ? 'danger' : 'warn'}`.trim();
+      if (txtEl) txtEl.textContent = nextMloState.badgeText;
+    }
+    const ah = mr.alertsHost?.__ferroLive || mr.alertsHost;
+    if (ah) patchChildren(ah, nextAlertNodes);
+  };
   return mloCard;
 }

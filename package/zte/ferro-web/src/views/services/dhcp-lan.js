@@ -14,7 +14,7 @@ import {
   fmtRem, pfx, poolRng, getMacs,
 } from './common.js';
 
-export function staticBindings(c, data, onDone) {
+function staticBindings(c, data, onDone) {
   const records = arr(data.static_leases), leases = arr(data.leases);
   const normalize = (mac) => up(mac).replace(/-/g, ':');
   const byMac = new Map();
@@ -194,13 +194,19 @@ export async function renderDhcp(c, rel, vs) {
       ].map(([id, label]) => h('button', { type: 'button', class: `subtab${tab === id ? ' active' : ''}`, onClick: () => { vs.dTab = id; paint(); } }, label)))]);
 
       if (tab === 'leases') {
-        patchChildren(tbH, [tbl([
+        const leaseTbl = tbl([
           ['hostname', '终端设备', (r) => h('strong', null, r.hostname || '未命名终端')],
-          ['ip', '分配 IPv4', 1],
-          ['mac', 'MAC 地址', 1, (r) => up(r.mac) || '--'],
+          ['ip', '分配 IP', (r) => h('span', { class: 'mono' }, `${r.ip || '--'} · ${up(r.mac) || '--'}`)],
           ['expiry', '剩余租期', 1, (r) => fmtRem(r.expiry)],
           ['_ops', '操作', 2, (r) => { const b = bindings.find(r.mac); return re(b ? (b.ip && b.ip !== r.ip ? bg('warn', `下次续租 → ${b.ip}`) : bg('ok', '已固定 IP')) : actBtn(c, '设为固定 IP', () => bindings.forDevice(r))); }],
-        ], q ? leases.filter((l) => lo(`${l.hostname || ''} ${l.ip || ''} ${l.mac || ''}`).includes(q)) : leases, '当前暂无活跃 DHCP 租约')]);
+        ], q ? leases.filter((l) => lo(`${l.hostname || ''} ${l.ip || ''} ${l.mac || ''}`).includes(q)) : leases, '当前暂无活跃 DHCP 租约');
+        leaseTbl.querySelector?.('table')?.classList?.add?.('svc-lease-table');
+        const innerTbl = leaseTbl.children?.[0];
+        if (innerTbl && !String(innerTbl.className || '').includes('svc-lease-table')) {
+          innerTbl.className = `${innerTbl.className || 'data-table'} svc-lease-table`.trim();
+          if (innerTbl.attrs) innerTbl.attrs.class = innerTbl.className;
+        }
+        patchChildren(tbH, [leaseTbl]);
       } else if (tab === 'static') {
         patchChildren(tbH, [tbl([
           ['name', '设备主机名', (r) => mn(r.name || '--', 1)],

@@ -61,5 +61,3 @@ export function parseSec(raw) {
   out.err = (+rx('err_irqs').split(/\s+/)[0] || 0) + aEr + kN(lcd, 'err');
   return out;
 }
-
-export const parseSecStats = parseSec;

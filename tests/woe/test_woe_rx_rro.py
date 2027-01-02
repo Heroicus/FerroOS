@@ -689,6 +689,9 @@ static inline bool test_bit(int nr, const unsigned long *addr) {
 #define is_valid_ether_addr(a) (!((a)[0] & 1) && memcmp((a), "\0\0\0\0\0\0", 6) != 0)
 #define dev_info_ratelimited(...) ((void)0)
 #define rcu_access_pointer(p) (p)
+#define rcu_read_lock() ((void)0)
+#define rcu_read_unlock() ((void)0)
+#define rcu_dereference(p) (p)
 #define mutex_lock(m) do { assert(!*(m)); *(m) = 1; } while (0)
 #define mutex_unlock(m) do { assert(*(m) == 1); *(m) = 0; } while (0)
 #define spin_lock_irqsave(l, f) do { assert(!*(l)); *(l) = 1; (f) = 1; } while (0)
@@ -746,6 +749,7 @@ struct ieee80211_vif {
     bool mld;
     int type;
     struct ieee80211_bss_conf *cfg[IEEE80211_MLD_MAX_NUM_LINKS];
+    struct ieee80211_bss_conf *link_conf[IEEE80211_MLD_MAX_NUM_LINKS];
     struct mt7996_vif_link *links[IEEE80211_MLD_MAX_NUM_LINKS];
 };
 struct ieee80211_link_sta {
@@ -762,7 +766,7 @@ struct ieee80211_sta {
     bool mlo, wme;
     struct ieee80211_link_sta deflink, *link[IEEE80211_MLD_MAX_NUM_LINKS];
 };
-struct mt7996_woe_ps_peer_glue { u64 rx_pm_ts_us[2], mcu_ps_ts_us[2]; };
+struct mt7996_woe_ps_peer_glue { u64 rx_pm_ts_us[2], mcu_ps_ts_us[2]; u8 latched_start_fenced; };
 struct mt7996_zte_woe_ctx {
     struct ferro_wifi_ctx *kcore;
     bool active, ser_in_progress;
@@ -845,6 +849,7 @@ int main(void) {
         .offload_flags = IEEE80211_OFFLOAD_ENCAP_ENABLED,
         .mld = true, .type = NL80211_IFTYPE_AP,
         .cfg = { [0] = &conf0, [1] = &conf1 },
+        .link_conf = { [0] = &conf0, [1] = &conf1 },
         .links = { [0] = &vl0, [1] = &vl1 },
     };
     struct mt7996_sta msta = {
@@ -985,6 +990,7 @@ typedef long long atomic64_t;
 #define FIELD_PREP(m, v) ((((u32)(v)) << __builtin_ctz(m)) & (m))
 #define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
 #define container_of(p, t, m) ((t *)((char *)(p) - offsetof(t, m)))
+#define IS_ALIGNED(x, a) (((x) & ((typeof(x))(a) - 1)) == 0)
 #define unlikely(x) (x)
 #define likely(x) (x)
 #define READ_ONCE(x) (x)
@@ -1835,6 +1841,11 @@ int main(void) {
 
     mt7996_zte_woe_sta_ta_clear(&dev, &sta);
     assert(g_ta_del_calls == 5 && ferro_wifi_rro_ta_count(ctx.kcore) == 0);
+
+    /* Unaligned sdp0_pa must fail cleanly without deriving or dereferencing an unaligned tag */
+    int puts_before = g_pool_puts;
+    mt7996_zte_woe_rx_recycle_pa(&dev, 0, pa1 + 4U);
+    assert(g_pool_puts == puts_before && atomic64_read(&ctx.rx.rls_bad_magic) == 2);
     assert(!g_rcu && !ctx.rx.trap_lock && !ctx.rx.deliver_lock && !ctx.rx.ta_lock);
     free(kcore_buf);
     return 0;

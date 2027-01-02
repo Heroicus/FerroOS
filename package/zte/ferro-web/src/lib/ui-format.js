@@ -78,10 +78,15 @@ export function fmtDuration(sec) {
   return `${rem} 秒`;
 }
 
-export function fmtHwOffloadRatio(hwFlows, totalFlows) {
+export function fmtHwOffloadRatio(hwFlows, totalFlows, opts = null) {
   const hw = Number(hwFlows || 0);
   const total = Number(totalFlows || 0);
+  const mode = String(opts?.offloadMode || opts?.npu_backend || '').trim().toLowerCase();
+  const isSoftware = mode === 'software_flowtable' || mode === 'none' || opts?.has_npu === false;
   if (hw <= 0) {
+    if (isSoftware) {
+      return { text: mode === 'none' ? '内核转发' : '流表快转', tone: 'muted', pct: null };
+    }
     return { text: '0 (未命中硬解)', tone: total > 0 ? 'warn' : 'muted', pct: 0 };
   }
   if (total <= 0) {

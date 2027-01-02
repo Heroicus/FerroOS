@@ -20,6 +20,7 @@ import {
 } from '../src/views/wireless/radios-helpers.js';
 import { renderRadiosTab } from '../src/views/wireless/radios.js';
 import { createStore } from '../src/lib/store.js';
+import { AWDL_5G_CHANNEL_HINT, recommended5gProfile } from '../src/lib/wifi-policy.js';
 
 function installMiniDom() {
   const prevDoc = globalThis.document;
@@ -139,15 +140,15 @@ function installMiniDom() {
 
 test('workModeOpts & OEM labels for 5 GHz vs 2.4 GHz, Wi-Fi 7 gating, current EHT preservation, and MLO lock', () => {
   assert.deepEqual(WORK_MODES_5G, [
-    ['EHT', 'Mixed(802.11a+802.11n+802.11ac+802.11ax+802.11be) · Wi-Fi 7'],
-    ['HE', 'Mixed(802.11a+802.11n+802.11ac+802.11ax) · Wi-Fi 6'],
-    ['VHT', 'Mixed(802.11a+802.11n+802.11ac) · Wi-Fi 5'],
-    ['HT', 'Mixed(802.11a+802.11n) · Wi-Fi 4'],
+    ['EHT', 'Wi-Fi 7 混合 (802.11be/ax/ac/n)'],
+    ['HE', 'Wi-Fi 6 混合 (802.11ax/ac/n)'],
+    ['VHT', 'Wi-Fi 5 混合 (802.11ac/n)'],
+    ['HT', 'Wi-Fi 4 混合 (802.11n/a)'],
   ]);
   assert.deepEqual(WORK_MODES_2G, [
-    ['EHT', 'Mixed(802.11b+802.11g+802.11n+802.11ax+802.11be) · Wi-Fi 7'],
-    ['HE', 'Mixed(802.11b+802.11g+802.11n+802.11ax) · Wi-Fi 6'],
-    ['HT', 'Mixed(802.11b+802.11g+802.11n) · Wi-Fi 4'],
+    ['EHT', 'Wi-Fi 7 混合 (802.11be/ax/n/g)'],
+    ['HE', 'Wi-Fi 6 混合 (802.11ax/n/g)'],
+    ['HT', 'Wi-Fi 4 混合 (802.11n/g/b)'],
   ]);
 
   assert.deepEqual(workModeOpts('5g', { wifi7Supported: true }).map(([v]) => v), ['EHT', 'HE', 'VHT', 'HT']);
@@ -160,8 +161,8 @@ test('workModeOpts & OEM labels for 5 GHz vs 2.4 GHz, Wi-Fi 7 gating, current EH
   assert.deepEqual(workModeOpts('2g', { wifi7Supported: false, currentHtmode: 'EHT40' }).map(([v]) => v), ['EHT', 'HE', 'HT']);
   assert.deepEqual(workModeOpts('2g', { mloOnly: true }).map(([v]) => v), ['EHT']);
 
-  assert.equal(workModeLabel('EHT', '5g'), 'Mixed(802.11a+802.11n+802.11ac+802.11ax+802.11be) · Wi-Fi 7');
-  assert.equal(workModeLabel('EHT', '2g'), 'Mixed(802.11b+802.11g+802.11n+802.11ax+802.11be) · Wi-Fi 7');
+  assert.equal(workModeLabel('EHT', '5g'), 'Wi-Fi 7 混合 (802.11be/ax/ac/n)');
+  assert.equal(workModeLabel('EHT', '2g'), 'Wi-Fi 7 混合 (802.11be/ax/n/g)');
 });
 
 test('validWidthsFor, bandwidthOpts, and bandwidthHtmodeOpts enforce per-(band, mode) limits', () => {
@@ -238,6 +239,20 @@ test('composeHtmode clamps bandwidth cleanly (EHT160 -> HT => HT40) and stays wi
   // Channel recalculation when switching 5G EHT160 -> HT40 unlocks UNII-3 (149..161) on CN
   assert.equal(ch5gOpts('EHT160', 'CN').some(([v]) => v === '149'), false);
   assert.equal(ch5gOpts(composeHtmode('HT', 160, '5g'), 'CN').some(([v]) => v === '149'), true);
+  // UNII-3 countries: 80 MHz recommends only channel 149 (Apple AWDL social channel);
+  // 160 MHz keeps the primary-36 recommendation and leaves 44 available for its ladder.
+  for (const cc of ['CN', 'HK', 'US', 'TW']) {
+    const o80 = ch5gOpts('EHT80', cc);
+    assert.deepEqual(o80.filter(([, label]) => label.includes('推荐')).map(([v]) => v), ['149'], cc + ' EHT80 recommendation');
+    assert.equal(o80.some(([v]) => v === '44'), true, cc + ' EHT80 keeps 44 selectable');
+    const o160 = ch5gOpts('EHT160', cc);
+    assert.deepEqual(o160.filter(([, label]) => label.includes('推荐')).map(([v]) => v), ['36'], cc + ' EHT160 recommendation');
+    assert.deepEqual(recommended5gProfile(cc, 'EHT80'), { htmode: 'EHT80', width: 80, channel: '149', preferUnii3: true });
+    assert.equal(recommended5gProfile(cc, 'EHT160').channel, '36');
+  }
+  assert.match(AWDL_5G_CHANNEL_HINT, /AWDL/);
+  assert.match(AWDL_5G_CHANNEL_HINT, /524ms/);
+  assert.match(AWDL_5G_CHANNEL_HINT, /80ms\+/);
   assert.equal(fix5gCh('149', composeHtmode('VHT', 160, '5g'), 'CN').value, '36');
   assert.equal(fix5gCh('149', composeHtmode('HT', 160, '5g'), 'CN').value, '149');
 });
@@ -440,8 +455,8 @@ test('radios-mlo-form.js: shows locked 802.11be 工作模式 with note alongside
     assert.equal(mode2.disabled, true);
     assert.equal(mode5.value, 'EHT');
     assert.equal(mode2.value, 'EHT');
-    assert.equal(dom.collectText(mode5.options[0]), 'Mixed(802.11a+802.11n+802.11ac+802.11ax+802.11be) · Wi-Fi 7');
-    assert.equal(dom.collectText(mode2.options[0]), 'Mixed(802.11b+802.11g+802.11n+802.11ax+802.11be) · Wi-Fi 7');
+    assert.equal(dom.collectText(mode5.options[0]), 'Wi-Fi 7 混合 (802.11be/ax/ac/n)');
+    assert.equal(dom.collectText(mode2.options[0]), 'Wi-Fi 7 混合 (802.11be/ax/n/g)');
     assert.ok(dom.collectText(form).includes('MLO 模式要求 802.11be'));
 
     assert.equal(bw5.disabled, false);

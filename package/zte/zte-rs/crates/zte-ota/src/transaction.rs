@@ -10,7 +10,7 @@ use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use zte_sys::json::JsonWriter;
 
@@ -133,6 +133,17 @@ pub trait ControlPlaneHealthProbe {
         root: Option<&Path>,
         current_boot_id: &str,
     ) -> Result<HealthProbeReport, String>;
+
+    /// Deadline-aware variant used by bounded confirmation loops so slow connect/IO probes
+    /// cannot overrun the caller's remaining monotonic budget.
+    fn probe_with_timeout(
+        &self,
+        root: Option<&Path>,
+        current_boot_id: &str,
+        _timeout: Duration,
+    ) -> Result<HealthProbeReport, String> {
+        self.probe(root, current_boot_id)
+    }
 }
 
 type LegacyUbusChecker = Box<dyn Fn(&str) -> Result<bool, String>>;
@@ -215,22 +226,53 @@ impl DefaultControlPlaneHealthProbe {
             .unwrap_or_else(|| resolve_sysroot(root, FERRO_CONTROL_PLANE_READY_FLAG))
     }
 
-    fn check_ubus_object(&self, object: &str) -> Result<bool, String> {
+    fn check_ubus_object_with_timeout(&self, object: &str, timeout: Duration) -> Result<bool, String> {
         if let Some(ref checker) = self.legacy_ubus_checker {
             return checker(object);
         }
-        let output = Command::new("/bin/ubus")
-            .args(["-t", "3", "list", object])
+        if timeout.is_zero() {
+            return Err("控制面 ubus 探测超时".into());
+        }
+        let secs = timeout.as_secs().clamp(1, 3);
+        let deadline = Instant::now() + timeout.min(HEALTHZ_TIMEOUT);
+        let mut child = Command::new("/bin/ubus")
+            .args(["-t", &secs.to_string(), "list", object])
             .stdin(Stdio::null())
+            .stdout(Stdio::piped())
             .stderr(Stdio::null())
-            .output()
+            .spawn()
             .map_err(|e| format!("ubus 探测失败 ({object}): {e}"))?;
-        Ok(output.status.success() && String::from_utf8_lossy(&output.stdout).trim() == object)
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(st)) => break st,
+                Ok(None) => {
+                    let now = Instant::now();
+                    if now >= deadline {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        return Err(format!("ubus 探测超时 ({object})"));
+                    }
+                    thread::sleep(Duration::from_millis(20).min(deadline - now));
+                }
+                Err(e) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(format!("ubus 探测失败 ({object}): {e}"));
+                }
+            }
+        };
+        let mut stdout_buf = String::new();
+        if let Some(out) = child.stdout.take() {
+            let _ = out.take(512).read_to_string(&mut stdout_buf);
+        }
+        Ok(status.success() && stdout_buf.trim() == object)
     }
 
-    fn probe_legacy_ubus(&self) -> Result<HealthProbeReport, String> {
+    fn probe_legacy_ubus_with_timeout(&self, timeout: Duration) -> Result<HealthProbeReport, String> {
+        let deadline = Instant::now() + timeout.min(HEALTHZ_TIMEOUT);
         for object in LEGACY_UBUS_OBJECTS {
-            if !self.check_ubus_object(object)? {
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if !self.check_ubus_object_with_timeout(object, rem)? {
                 return Err(format!("兼容管理服务尚未就绪 (ubus 对象 {object} 未注册)"));
             }
         }
@@ -247,16 +289,25 @@ impl DefaultControlPlaneHealthProbe {
     }
 }
 
-/// Probe `ferro-apid` over HTTP/1.1 Unix Domain Socket (`GET /api/healthz`).
-/// Never requires WAN internet connectivity (`wan_internet_required_for_confirm = false`).
-pub fn probe_ferro_apid_uds(
+/// Probe `ferro-apid` over HTTP/1.1 Unix Domain Socket (`GET /api/healthz`) with an
+/// explicit monotonic timeout cap. Never requires WAN internet connectivity.
+pub fn probe_ferro_apid_uds_with_timeout(
     socket_path: &Path,
     current_boot_id: &str,
+    timeout: Duration,
 ) -> Result<HealthProbeReport, String> {
+    if timeout.is_zero() {
+        return Err("控制面健康探针超时".into());
+    }
+    let io_deadline = Instant::now() + timeout.min(HEALTHZ_TIMEOUT);
     let mut stream = UnixStream::connect(socket_path)
         .map_err(|e| format!("无法连接控制面 UDS '{}': {e}", socket_path.display()))?;
-    let _ = stream.set_read_timeout(Some(HEALTHZ_TIMEOUT));
-    let _ = stream.set_write_timeout(Some(HEALTHZ_TIMEOUT));
+    let rem_write = io_deadline.saturating_duration_since(Instant::now());
+    if rem_write.is_zero() {
+        return Err("控制面健康探针连接后超时".into());
+    }
+    let _ = stream.set_read_timeout(Some(rem_write));
+    let _ = stream.set_write_timeout(Some(rem_write));
 
     let req = format!(
         "GET {FERRO_APID_HEALTHZ_PATH} HTTP/1.1\r\nHost: localhost\r\nUser-Agent: zte-ota/4.0\r\nConnection: close\r\n\r\n"
@@ -267,10 +318,25 @@ pub fn probe_ferro_apid_uds(
     let _ = stream.flush();
 
     let mut raw = Vec::new();
-    stream
-        .take(MAX_HEALTHZ_RESPONSE_BYTES + 1)
-        .read_to_end(&mut raw)
-        .map_err(|e| format!("读取控制面健康探针响应失败: {e}"))?;
+    let mut buf = [0u8; 4096];
+    loop {
+        let rem_read = io_deadline.saturating_duration_since(Instant::now());
+        if rem_read.is_zero() {
+            return Err("读取控制面健康探针响应超时".into());
+        }
+        let _ = stream.set_read_timeout(Some(rem_read));
+        let max_left = (MAX_HEALTHZ_RESPONSE_BYTES as usize + 1).saturating_sub(raw.len());
+        if max_left == 0 {
+            break;
+        }
+        let to_read = buf.len().min(max_left);
+        match stream.read(&mut buf[..to_read]) {
+            Ok(0) => break,
+            Ok(n) => raw.extend_from_slice(&buf[..n]),
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(format!("读取控制面健康探针响应失败: {e}")),
+        }
+    }
     if raw.is_empty() || raw.len() as u64 > MAX_HEALTHZ_RESPONSE_BYTES {
         return Err("控制面健康探针响应长度异常".into());
     }
@@ -295,6 +361,15 @@ pub fn probe_ferro_apid_uds(
     let json = parse_json(body.trim())
         .map_err(|e| format!("控制面健康探针返回非法 JSON: {e}"))?;
     evaluate_healthz_payload(&json, current_boot_id, ProbeBackend::FerroApidUds)
+}
+
+/// Probe `ferro-apid` over HTTP/1.1 Unix Domain Socket (`GET /api/healthz`).
+/// Never requires WAN internet connectivity (`wan_internet_required_for_confirm = false`).
+pub fn probe_ferro_apid_uds(
+    socket_path: &Path,
+    current_boot_id: &str,
+) -> Result<HealthProbeReport, String> {
+    probe_ferro_apid_uds_with_timeout(socket_path, current_boot_id, HEALTHZ_TIMEOUT)
 }
 
 fn evaluate_healthz_payload(
@@ -433,8 +508,17 @@ impl ControlPlaneHealthProbe for DefaultControlPlaneHealthProbe {
         root: Option<&Path>,
         current_boot_id: &str,
     ) -> Result<HealthProbeReport, String> {
+        self.probe_with_timeout(root, current_boot_id, HEALTHZ_TIMEOUT)
+    }
+
+    fn probe_with_timeout(
+        &self,
+        root: Option<&Path>,
+        current_boot_id: &str,
+        timeout: Duration,
+    ) -> Result<HealthProbeReport, String> {
         if self.policy == ControlPlaneProbePolicy::LegacyUbusOnly {
-            return self.probe_legacy_ubus();
+            return self.probe_legacy_ubus_with_timeout(timeout);
         }
 
         let sock = self.resolve_socket(root);
@@ -444,7 +528,7 @@ impl ControlPlaneHealthProbe for DefaultControlPlaneHealthProbe {
 
         // 1. Primary FerroOS 4.0 probe: `ferro-apid` UDS `/run/ferro/apid.sock` `/api/healthz`
         if sock_exists {
-            match probe_ferro_apid_uds(&sock, current_boot_id) {
+            match probe_ferro_apid_uds_with_timeout(&sock, current_boot_id, timeout) {
                 Ok(report) => return Ok(report),
                 Err(uds_err) => {
                     // If a local marker also exists and passes, accept it; otherwise report UDS failure
@@ -468,7 +552,9 @@ impl ControlPlaneHealthProbe for DefaultControlPlaneHealthProbe {
 
         // 3. Dual-mode compatibility fallback (ONLY when neither 4.0 endpoint exists)
         match self.policy {
-            ControlPlaneProbePolicy::DualModeFerroFirst => self.probe_legacy_ubus(),
+            ControlPlaneProbePolicy::DualModeFerroFirst => {
+                self.probe_legacy_ubus_with_timeout(timeout)
+            }
             ControlPlaneProbePolicy::FerroOnly => Err(
                 "FerroOS 控制面未就绪（/run/ferro/apid.sock 与本地控制面就绪标记均不存在）".into(),
             ),
@@ -589,6 +675,11 @@ extern "C" {
 
 /// Closing the file releases the lock. Never unlink this inode, including during cancellation.
 pub fn lock(root: Option<&Path>) -> Result<File, String> {
+    lock_with_timeout(root, Duration::from_millis(200))
+}
+
+/// Bounded variant of [`lock`] that stops retrying once `timeout` elapses.
+pub fn lock_with_timeout(root: Option<&Path>, timeout: Duration) -> Result<File, String> {
     for dir in [STAGING_DIR, RUNTIME_DIR] {
         let path = resolve_sysroot(root, dir);
         fs::DirBuilder::new()
@@ -608,8 +699,9 @@ pub fn lock(root: Option<&Path>) -> Result<File, String> {
         .mode(0o600)
         .open(resolve_sysroot(root, LOCK))
         .map_err(|e| e.to_string())?;
+    let deadline = Instant::now() + timeout;
     // The just-spawned worker may run before its parent has saved the handoff PID.
-    for _ in 0..20 {
+    loop {
         if unsafe { flock(file.as_raw_fd(), 2 | 4) } == 0 {
             // LOCK_EX | LOCK_NB
             return Ok(file);
@@ -618,13 +710,20 @@ pub fn lock(root: Option<&Path>) -> Result<File, String> {
         if err.kind() != io::ErrorKind::WouldBlock {
             return Err(err.to_string());
         }
-        thread::sleep(Duration::from_millis(10));
+        let now = Instant::now();
+        if now >= deadline {
+            return Err("已有升级操作正在进行，请稍后重试".into());
+        }
+        thread::sleep(Duration::from_millis(10).min(deadline - now));
     }
-    Err("已有升级操作正在进行，请稍后重试".into())
 }
 
 pub fn writable(root: Option<&Path>) -> Result<File, String> {
-    let guard = lock(root)?;
+    writable_with_timeout(root, Duration::from_millis(200))
+}
+
+pub fn writable_with_timeout(root: Option<&Path>, timeout: Duration) -> Result<File, String> {
+    let guard = lock_with_timeout(root, timeout)?;
     if resolve_sysroot(root, HANDOFF).exists() || OtaState::load(root).phase == Phase::Flashing {
         return Err("正在写入固件，无法执行其他操作".into());
     }
@@ -972,8 +1071,17 @@ fn check_receipt_with_probe(
     receipt: &JsonValue,
     probe: &dyn ControlPlaneHealthProbe,
 ) -> Result<(HealthProbeReport, DeviceInfo), String> {
+    check_receipt_with_probe_timeout(root, receipt, probe, HEALTHZ_TIMEOUT)
+}
+
+fn check_receipt_with_probe_timeout(
+    root: Option<&Path>,
+    receipt: &JsonValue,
+    probe: &dyn ControlPlaneHealthProbe,
+    timeout: Duration,
+) -> Result<(HealthProbeReport, DeviceInfo), String> {
     let (boot, device) = verify_boot_invariants(root, receipt)?;
-    let report = probe.probe(root, &boot)?;
+    let report = probe.probe_with_timeout(root, &boot, timeout)?;
     if !report.healthy || !report.control_plane_ready {
         return Err("管理控制面尚未就绪".into());
     }
@@ -1126,7 +1234,19 @@ pub fn confirm_attempt_with_probe(
     probe: &dyn ControlPlaneHealthProbe,
     final_attempt: bool,
 ) -> Result<String, String> {
-    let _guard = writable(root)?;
+    confirm_attempt_with_probe_timeout(root, ops, probe, final_attempt, HEALTHZ_TIMEOUT)
+}
+
+/// Deadline-bounded variant of [`confirm_attempt_with_probe`].
+pub fn confirm_attempt_with_probe_timeout(
+    root: Option<&Path>,
+    ops: &dyn OtaOps,
+    probe: &dyn ControlPlaneHealthProbe,
+    final_attempt: bool,
+    timeout: Duration,
+) -> Result<String, String> {
+    let deadline = Instant::now() + timeout;
+    let _guard = writable_with_timeout(root, timeout)?;
     if !matches!(
         OtaState::load(root).phase,
         Phase::Idle | Phase::Error | Phase::Confirmed
@@ -1134,7 +1254,11 @@ pub fn confirm_attempt_with_probe(
         return Err("当前已有新的升级任务".into());
     }
     let receipt = parse_json(&read(root, RECEIPT, 4096)?)?;
-    match check_receipt_with_probe(root, &receipt, probe) {
+    let rem = deadline.saturating_duration_since(Instant::now());
+    if rem.is_zero() {
+        return Err("控制面健康确认超时".into());
+    }
+    match check_receipt_with_probe_timeout(root, &receipt, probe, rem) {
         Ok((report, device)) => write_confirmed_state(root, ops, &receipt, &report, &device),
         Err(e) if !final_attempt => Err(e),
         Err(e) => {
@@ -1142,6 +1266,25 @@ pub fn confirm_attempt_with_probe(
             Err(e)
         }
     }
+}
+
+/// Persist terminal boot-confirmation timeout failure WITHOUT invoking any health probe or
+/// confirmation attempt (used on watchdog deadline expiry so timeout can never confirm).
+pub fn record_boot_timeout_failure(
+    root: Option<&Path>,
+    ops: &dyn OtaOps,
+    err_msg: &str,
+    attempts: u32,
+) -> Result<BootConfirmFailureRecord, String> {
+    let _guard = writable_with_timeout(root, Duration::from_secs(2))?;
+    if !matches!(
+        OtaState::load(root).phase,
+        Phase::Idle | Phase::Error | Phase::Confirmed
+    ) {
+        return Err("当前已有新的升级任务".into());
+    }
+    let receipt = parse_json(&read(root, RECEIPT, 4096)?)?;
+    record_terminal_boot_failure(root, ops, &receipt, err_msg, attempts, true, false)
 }
 
 /// Execute bounded-attempt post-reboot health confirmation with explicit timeout failure marking
@@ -1222,19 +1365,96 @@ where
     })
 }
 
+fn is_stage2_takeover_active(root: Option<&Path>) -> bool {
+    if resolve_sysroot(root, "/tmp/sysupgrade").exists() {
+        return true;
+    }
+    let proc_dir = resolve_sysroot(root, "/proc");
+    let Ok(entries) = fs::read_dir(&proc_dir) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let s = name.to_string_lossy();
+        if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        let pdir = entry.path();
+        if let Ok(stat) = fs::read_to_string(pdir.join("stat")) {
+            if let Some(after) = stat.rsplit_once(')') {
+                if let Some(ch) = after.1.trim_start().chars().next() {
+                    if ch == 'Z' || ch == 'X' {
+                        continue;
+                    }
+                }
+            }
+        }
+        let Ok(cmdline) = fs::read(pdir.join("cmdline")) else {
+            continue;
+        };
+        if cmdline.is_empty() {
+            continue;
+        }
+        let mut args = cmdline
+            .split(|&b| b == 0)
+            .filter(|a| !a.is_empty())
+            .map(|a| String::from_utf8_lossy(a));
+        let Some(arg0) = args.next() else {
+            continue;
+        };
+        let base0 = arg0.rsplit('/').next().unwrap_or(&arg0);
+        if matches!(
+            arg0.as_ref(),
+            "/sbin/upgraded" | "/tmp/root/sbin/upgraded" | "/lib/upgrade/stage2" | "/lib/upgrade/do_stage2"
+        ) || base0 == "upgraded"
+        {
+            return true;
+        }
+        for arg in args.take(3) {
+            if matches!(
+                arg.as_ref(),
+                "/lib/upgrade/stage2" | "/lib/upgrade/do_stage2"
+            ) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// A short-lived child lets the control plane acknowledge the transaction before sysupgrade
 /// tears down management. An early sysupgrade failure must not leave a stuck lockout.
 pub fn launch_flash(id: &str, ops: &dyn OtaOps) -> Result<String, String> {
+    launch_flash_with(
+        None,
+        Path::new("/sbin/sysupgrade"),
+        Path::new(crate::state::FIRMWARE_READY_PATH),
+        id,
+        Duration::from_secs(2),
+        ops,
+    )
+}
+
+/// Testable implementation of [`launch_flash`] supporting alternate `root`, `sysupgrade`
+/// binary, staged firmware path, and acknowledgement delay.
+pub fn launch_flash_with(
+    root: Option<&Path>,
+    sysupgrade_bin: &Path,
+    ready_image_path: &Path,
+    id: &str,
+    ack_delay: Duration,
+    ops: &dyn OtaOps,
+) -> Result<String, String> {
     use crate::state::FIRMWARE_READY_PATH;
 
-    let _guard = lock(None)?;
-    let mut state = OtaState::load(None);
+    let _guard = lock(root)?;
+    let mut state = OtaState::load(root);
     if !uuid(id) || state.phase != Phase::Flashing || state.transaction_id.as_deref() != Some(id) {
         return Err("当前没有匹配的升级事务".into());
     }
     let result = (|| -> Result<(), String> {
-        let plan = parse_json(&read(None, HANDOFF, 4096)?)?;
-        let signed = target(None, ops, &state)?;
+        let plan = parse_json(&read(root, HANDOFF, 4096)?)?;
+        let signed = target(root, ops, &state)?;
         if plan.get_str("transaction_id") != Some(id)
             || plan.get_str("target_version") != Some(signed.version.as_str())
             || plan.get_str("target_build_id") != Some(signed.build_id.as_str())
@@ -1244,36 +1464,92 @@ pub fn launch_flash(id: &str, ops: &dyn OtaOps) -> Result<String, String> {
         {
             return Err("升级凭据已发生变化".into());
         }
-        thread::sleep(Duration::from_secs(2));
-        check_release(None, &signed, ops.now_sec())?;
-        regular_image(Path::new(FIRMWARE_READY_PATH))?;
-        let mut cmd = Command::new("/sbin/sysupgrade");
+        if !ack_delay.is_zero() {
+            thread::sleep(ack_delay);
+        }
+        check_release(root, &signed, ops.now_sec())?;
+        if root.is_none() {
+            regular_image(ready_image_path)?;
+        } else {
+            let expected_ready = resolve_sysroot(root, FIRMWARE_READY_PATH);
+            let staging_canon =
+                fs::canonicalize(resolve_sysroot(root, STAGING_DIR)).map_err(|e| e.to_string())?;
+            if ready_image_path != expected_ready
+                || !fs::symlink_metadata(ready_image_path).is_ok_and(|m| m.is_file())
+                || fs::canonicalize(ready_image_path).map_err(|e| e.to_string())?
+                    != staging_canon.join("firmware.bin")
+            {
+                return Err("在线固件路径或文件类型异常".into());
+            }
+        }
+
+        let err_log_path = resolve_sysroot(
+            root,
+            &format!("{RUNTIME_DIR}/sysupgrade.{}.err", std::process::id()),
+        );
+        let _ = fs::remove_file(&err_log_path);
+        let stderr_stdio = match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&err_log_path)
+        {
+            Ok(f) => Stdio::from(f),
+            Err(_) => Stdio::null(),
+        };
+
+        let mut cmd = Command::new(sysupgrade_bin);
         if !state.keep_config {
             cmd.arg("-n");
         }
-        // Spawning is the last point at which the handoff plan may be invalidated.
-        // Once the child runs, OpenWrt stage2 takes over: it kills remaining
-        // processes (including this worker) and the sysupgrade child can exit
-        // non-zero or signaled while the flash is still proceeding. Its exit
-        // status is not a failure signal, and handoff.json must remain in place
-        // for stage2's g100_bind_handoff. Post-reboot boot-confirm owns the
-        // outcome.
+        // Once procd stage2 takes over (`/sbin/upgraded` / `/lib/upgrade/stage2` active or
+        // signaled during teardown), handoff.json must stay in place for g100_bind_handoff.
+        // Conversely, if sysupgrade exits non-zero BEFORE stage2 takes over, fail the
+        // transaction cleanly and remove handoff.json so Phase::Flashing never sticks forever.
         let mut child = cmd
-            .arg(FIRMWARE_READY_PATH)
+            .arg(ready_image_path)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .stderr(stderr_stdio)
             .spawn()
-            .map_err(|e| format!("系统未能接管升级，请检查固件和配置备份: {e}"))?;
-        let _ = child.wait();
-        Ok(())
+            .map_err(|e| {
+                let _ = fs::remove_file(&err_log_path);
+                format!("系统未能接管升级，请检查固件和配置备份: {e}")
+            })?;
+        let status = child.wait().map_err(|e| {
+            let _ = fs::remove_file(&err_log_path);
+            format!("等待系统升级接管状态失败: {e}")
+        })?;
+        let err_detail = fs::read_to_string(&err_log_path).unwrap_or_default();
+        let _ = fs::remove_file(&err_log_path);
+
+        if status.success() {
+            return Ok(());
+        }
+        if status.code().is_none() {
+            // Killed by signal during stage2 process teardown.
+            return Ok(());
+        }
+        if is_stage2_takeover_active(root) {
+            return Ok(());
+        }
+        let code = status.code().unwrap_or(-1);
+        let trimmed = err_detail.trim();
+        if trimmed.is_empty() {
+            Err(format!("sysupgrade 在 stage2 接管前退出（exit={code}）"))
+        } else {
+            let snippet: String = trimmed.lines().take(3).collect::<Vec<_>>().join(" | ");
+            Err(format!(
+                "sysupgrade 在 stage2 接管前失败（exit={code}）: {snippet}"
+            ))
+        }
     })();
     if let Err(reason) = result {
         state.phase = Phase::Error;
         state.error = Some(reason.clone());
         state.updated_at = ops.now_sec();
-        state.save(None).map_err(|e| e.to_string())?;
-        remove(None, HANDOFF)?;
+        state.save(root).map_err(|e| e.to_string())?;
+        remove(root, HANDOFF)?;
         return Err(reason);
     }
     Ok(state.to_json())
@@ -1440,5 +1716,292 @@ mod tests {
         assert!(!root.join("overlay/.zwrt/upgrade-receipt.json").exists());
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    struct LaunchMockOps {
+        now: u64,
+    }
+
+    impl OtaOps for LaunchMockOps {
+        fn now_sec(&self) -> u64 {
+            self.now
+        }
+        fn fetch_text(&self, _url: &str) -> Result<String, String> {
+            Err("unused".into())
+        }
+        fn download_file(
+            &self,
+            _url: &str,
+            _dest_path: &Path,
+            _ctx: &mut crate::engine::DownloadProgressContext<'_>,
+        ) -> Result<(), String> {
+            Err("unused".into())
+        }
+        fn run_sysupgrade_test(&self, _image_path: &Path, _keep_config: bool) -> Result<(), String> {
+            Ok(())
+        }
+        fn spawn_sysupgrade_flash(&self, _image_path: &Path, _keep_config: bool) -> Result<(), String> {
+            Ok(())
+        }
+        fn spawn_background_worker(&self, _worker_args: &[String]) -> Result<u32, String> {
+            Ok(1)
+        }
+        fn authenticate(&self, _body: &Path, _signature: &Path) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    fn seed_launch_flash_fixture(tag: &str) -> (PathBuf, String, LaunchMockOps) {
+        let id = SEQ.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!(
+            "zte-ota-launch-{tag}-{}-{id}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        for dir in [
+            "proc/device-tree",
+            "proc/sys/kernel/random",
+            "rom/etc",
+            "etc/config",
+            "tmp/zte-ota",
+            "var/run/zte-ota",
+        ] {
+            fs::create_dir_all(root.join(dir)).unwrap();
+        }
+        fs::write(
+            root.join("proc/device-tree/compatible"),
+            b"zte,g100s-17n3\0zte,zx279133\0",
+        )
+        .unwrap();
+        fs::write(
+            root.join("proc/mtd"),
+            "mtd4: 01000000 00040000 \"kernel\"\nmtd5: 1d000000 00040000 \"ubi\"\n",
+        )
+        .unwrap();
+        fs::write(root.join("proc/meminfo"), "MemTotal: 475136 kB\nMemAvailable: 300000 kB\n").unwrap();
+        fs::write(
+            root.join("proc/sys/kernel/random/uuid"),
+            "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("proc/sys/kernel/random/boot_id"),
+            "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa\n",
+        )
+        .unwrap();
+        for prefix in ["rom/etc", "etc"] {
+            fs::write(root.join(prefix).join("zwrt_version"), "4.3.0\n").unwrap();
+            fs::write(root.join(prefix).join("zwrt_build"), format!("{}\n", "1".repeat(40))).unwrap();
+            fs::write(root.join(prefix).join("zwrt_sequence"), "430\n").unwrap();
+        }
+
+        let fw_bytes = vec![0x7au8; 512];
+        let fw_sha = crate::sha256::sha256_hex(&fw_bytes);
+        let ready_path = root.join("tmp/zte-ota/firmware.bin");
+        fs::write(&ready_path, &fw_bytes).unwrap();
+
+        let build_new = "2".repeat(40);
+        let manifest_json = format!(
+            r#"{{
+                "schema": "zwrt-ota-manifest/v1",
+                "generated_at": "2026-01-01T00:00:00Z",
+                "channels": {{
+                    "stable": {{
+                        "version": "4.4.0",
+                        "min_version": "4.0.0",
+                        "published_at": "2026-01-01T00:00:00Z",
+                        "expires_at": 4000000000,
+                        "build_id": "{build_new}",
+                        "release_sequence": 440,
+                        "notes": "release",
+                        "boards": {{
+                            "zte,g100s-17n3": {{
+                                "compat_version": "2.0",
+                                "filename": "fw.bin",
+                                "size": 512,
+                                "sha256": "{fw_sha}",
+                                "url": "https://github.com/Heroicus/ZWRT-G100S-17N3/releases/download/v4.4.0/fw.bin"
+                            }}
+                        }}
+                    }}
+                }}
+            }}"#
+        );
+        fs::write(root.join("tmp/zte-ota/latest.json"), manifest_json).unwrap();
+        fs::write(root.join("tmp/zte-ota/latest.json.sig"), b"sig\n").unwrap();
+
+        let cache = CheckCache {
+            checked_at: 500,
+            channel: "stable".into(),
+            source: "origin".into(),
+            manifest_url: crate::config::DEFAULT_MANIFEST_URL.into(),
+            manifest_generated_at: "2026-01-01T00:00:00Z".into(),
+            board: "zte,g100s-17n3".into(),
+            compat_version: Some("2.0".into()),
+            current_version: "4.3.0".into(),
+            update_available: true,
+            latest_version: Some("4.4.0".into()),
+            published_at: Some("2026-01-01T00:00:00Z".into()),
+            notes: Some("release".into()),
+            min_version: Some("4.0.0".into()),
+            filename: Some("fw.bin".into()),
+            size: 512,
+            sha256: Some(fw_sha.clone()),
+            artifact_compat_version: Some("2.0".into()),
+            download_url: Some(
+                "https://github.com/Heroicus/ZWRT-G100S-17N3/releases/download/v4.4.0/fw.bin".into(),
+            ),
+            board_supported: true,
+            compat_matched: true,
+            min_version_ok: true,
+            enough_ram: true,
+            ram_required_bytes: 0,
+            ram_available_bytes: 300_000_000,
+            ram_message: "ok".into(),
+            error: None,
+            error_count: 0,
+            next_retry_at: 0,
+        };
+        cache.save(Some(&root)).unwrap();
+
+        let tx_id = "11111111-1111-4111-8111-111111111111".to_string();
+        let handoff_json = format!(
+            r#"{{"transaction_id":"{tx_id}","boot_id_before":"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa","target_version":"4.4.0","target_build_id":"{build_new}","release_sequence":440,"image_sha256":"{fw_sha}","keep_config":true,"board":"zte,g100s-17n3","compat_version":"2.0","flash_topology":"single_ubi"}}"#
+        );
+        fs::write(root.join("tmp/zte-ota/handoff.json"), handoff_json).unwrap();
+
+        let mut st = OtaState::idle(500, None);
+        st.phase = Phase::Flashing;
+        st.transaction_id = Some(tx_id.clone());
+        st.version = Some("4.4.0".into());
+        st.bytes_total = 512;
+        st.expected_sha256 = Some(fw_sha);
+        st.keep_config = true;
+        st.ready_to_flash = true;
+        st.save(Some(&root)).unwrap();
+
+        (root, tx_id, LaunchMockOps { now: 500 })
+    }
+
+    #[test]
+    fn launch_flash_persists_error_on_pre_stage2_failure_and_keeps_flashing_on_takeover() {
+        use std::os::unix::fs::PermissionsExt;
+
+        // 1. Pre-stage2 non-zero exit (no upgraded/stage2 in /proc): MUST move to Phase::Error and clear HANDOFF!
+        let (root, tx_id, ops) = seed_launch_flash_fixture("pre-stage2-fail");
+        let mock_bin = root.join("mock-sysupgrade.sh");
+        fs::write(
+            &mock_bin,
+            "#!/bin/sh\necho 'Failed to create backup archive' >&2\nexit 1\n",
+        )
+        .unwrap();
+        fs::set_permissions(&mock_bin, fs::Permissions::from_mode(0o755)).unwrap();
+        let ready_path = root.join("tmp/zte-ota/firmware.bin");
+
+        let err = launch_flash_with(
+            Some(&root),
+            &mock_bin,
+            &ready_path,
+            &tx_id,
+            Duration::ZERO,
+            &ops,
+        )
+        .expect_err("pre-stage2 non-zero sysupgrade exit must error");
+        assert!(err.contains("Failed to create backup archive"), "{err}");
+        let st = OtaState::load(Some(&root));
+        assert_eq!(st.phase, Phase::Error);
+        assert!(st.error.as_deref().is_some_and(|e| e.contains("exit=1")));
+        assert!(
+            !root.join("tmp/zte-ota/handoff.json").exists(),
+            "handoff.json must be removed on pre-stage2 sysupgrade failure"
+        );
+        let _ = fs::remove_dir_all(&root);
+
+        // 2. Non-zero exit AFTER stage2 took over (`/sbin/upgraded` active in /proc): stays Flashing & keeps handoff!
+        let (root2, tx2, ops2) = seed_launch_flash_fixture("stage2-active");
+        let mock_bin2 = root2.join("mock-sysupgrade-stage2.sh");
+        fs::write(&mock_bin2, "#!/bin/sh\nexit 1\n").unwrap();
+        fs::set_permissions(&mock_bin2, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::create_dir_all(root2.join("proc/4242")).unwrap();
+        fs::write(root2.join("proc/4242/stat"), b"4242 (upgraded) S 1 1 1 0\n").unwrap();
+        fs::write(root2.join("proc/4242/cmdline"), b"/sbin/upgraded\0-f\0").unwrap();
+
+        launch_flash_with(
+            Some(&root2),
+            &mock_bin2,
+            &root2.join("tmp/zte-ota/firmware.bin"),
+            &tx2,
+            Duration::ZERO,
+            &ops2,
+        )
+        .expect("stage2 active during non-zero exit must keep Flashing");
+        assert_eq!(OtaState::load(Some(&root2)).phase, Phase::Flashing);
+        assert!(root2.join("tmp/zte-ota/handoff.json").exists());
+        let _ = fs::remove_dir_all(&root2);
+
+        // 3. Signal termination (`kill -KILL $$`) during stage2 teardown: stays Flashing & keeps handoff!
+        let (root3, tx3, ops3) = seed_launch_flash_fixture("stage2-signaled");
+        let mock_bin3 = root3.join("mock-sysupgrade-sig.sh");
+        fs::write(&mock_bin3, "#!/bin/sh\nkill -KILL $$\n").unwrap();
+        fs::set_permissions(&mock_bin3, fs::Permissions::from_mode(0o755)).unwrap();
+
+        launch_flash_with(
+            Some(&root3),
+            &mock_bin3,
+            &root3.join("tmp/zte-ota/firmware.bin"),
+            &tx3,
+            Duration::ZERO,
+            &ops3,
+        )
+        .expect("signal termination during stage2 teardown must keep Flashing");
+        assert_eq!(OtaState::load(Some(&root3)).phase, Phase::Flashing);
+        assert!(root3.join("tmp/zte-ota/handoff.json").exists());
+        let _ = fs::remove_dir_all(&root3);
+
+        // 4. Exit 0: stays Flashing & keeps handoff!
+        let (root4, tx4, ops4) = seed_launch_flash_fixture("stage2-ok");
+        let mock_bin4 = root4.join("mock-sysupgrade-ok.sh");
+        fs::write(&mock_bin4, "#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(&mock_bin4, fs::Permissions::from_mode(0o755)).unwrap();
+
+        launch_flash_with(
+            Some(&root4),
+            &mock_bin4,
+            &root4.join("tmp/zte-ota/firmware.bin"),
+            &tx4,
+            Duration::ZERO,
+            &ops4,
+        )
+        .unwrap();
+        assert_eq!(OtaState::load(Some(&root4)).phase, Phase::Flashing);
+        assert!(root4.join("tmp/zte-ota/handoff.json").exists());
+        let _ = fs::remove_dir_all(&root4);
+    }
+
+    #[test]
+    fn probe_ferro_apid_uds_with_timeout_bounds_stalled_io() {
+        use std::os::unix::net::UnixListener;
+
+        let id = SEQ.fetch_add(1, Ordering::Relaxed);
+        let sock_path = PathBuf::from(format!("/tmp/zte-ota-to-{}-{id}.sock", std::process::id()));
+        let _ = fs::remove_file(&sock_path);
+        let listener = UnixListener::bind(&sock_path).unwrap();
+        let server = thread::spawn(move || {
+            if let Ok((_stream, _)) = listener.accept() {
+                thread::sleep(Duration::from_millis(600));
+            }
+        });
+
+        let start = Instant::now();
+        let err = probe_ferro_apid_uds_with_timeout(&sock_path, "boot", Duration::from_millis(120))
+            .expect_err("stalled server must hit remaining budget timeout");
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(450),
+            "timeout must trigger near 120ms rather than 3s/600ms, got {elapsed:?} (err={err})"
+        );
+
+        let _ = fs::remove_file(&sock_path);
+        let _ = server.join();
     }
 }

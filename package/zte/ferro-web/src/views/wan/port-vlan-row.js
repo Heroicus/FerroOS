@@ -61,7 +61,7 @@ export function renderHardwareBackplane(host, ports, sfpCombo, vf, mgmtVlan) {
     })));
 }
 
-export function syncPortRowChips(ref, p, draft, disabled, onRemoveTag) {
+function syncPortRowChips(ref, p, draft, disabled, onRemoveTag) {
   const allowsTagged = draft.vlan_filtering && (p.mode === 'trunk' || p.mode === 'hybrid');
   const sig = allowsTagged ? `${p.tagged_vlans.join(',')}|${disabled}` : 'off';
   if (sig === ref.chipsSig) return;

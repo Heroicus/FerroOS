@@ -64,11 +64,11 @@ pub const fn wifi_mc_tid_slot(band_idx: u8) -> u16 {
 
 /// Normalizes WOE `tx_buf_size` into a valid SDT `0x64` `wifi_mtu` (`775`):
 /// values in `1500..=2048` (e.g. `1600` on G100S 48 MiB) are preserved;
-/// all other values fall back to `2048`.
+/// all other values (including `> u16::MAX`) fall back to `2048`.
 #[inline]
-pub const fn normalize_wifi_mtu(tx_buf_size: u16) -> u16 {
-    if tx_buf_size >= WIFI_MTU_MIN && tx_buf_size <= WIFI_MTU_MAX {
-        tx_buf_size
+pub const fn normalize_wifi_mtu(tx_buf_size: u32) -> u16 {
+    if tx_buf_size >= WIFI_MTU_MIN as u32 && tx_buf_size <= WIFI_MTU_MAX as u32 {
+        tx_buf_size as u16
     } else {
         WIFI_MTU_DEFAULT
     }
@@ -82,7 +82,7 @@ pub const fn global_encode(
     wmm_qos_en: bool,
     mul_to_uni_en: bool,
     d17_loaded: bool,
-    tx_buf_size: u16,
+    tx_buf_size: u32,
 ) -> [u32; 4] {
     if !woe_hw_active {
         return [0; 4];
@@ -398,11 +398,16 @@ mod tests {
         );
         assert!(verify_global(g1600, g1600));
 
-        // Out-of-range tx_buf_size falls back to 2048 (0x0800_0000).
+        // Out-of-range tx_buf_size (including > u16::MAX) falls back to 2048 (0x0800_0000).
         let g2048 = global_encode(true, true, true, true, 0);
         assert_eq!(g2048[0], 2048u32 << 16);
         assert_eq!(g2048[1] & WIFI_GLOBAL_F_MUL_TO_UNI_DIS, 0);
         assert_ne!(g2048[1] & WIFI_GLOBAL_F_WMM_QOS, 0);
+        assert_eq!(normalize_wifi_mtu(65_536 + 1_600), 2048);
+        assert_eq!(
+            global_encode(true, true, true, true, 65_536 + 1_600)[0],
+            2048u32 << 16
+        );
 
         // Without d17_loaded, mul_to_uni_dis stays forced ON and wmm_qos stays OFF.
         let g_nod17 = global_encode(true, true, true, false, 2048);

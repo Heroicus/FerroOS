@@ -5,6 +5,7 @@
 import {
   h, clearEl, patchChildren, renderAlert, renderBadge, renderCard, renderStatTile, renderSwitchRow,
 } from '../../lib/ui-kit.js';
+import { hasMlo as capHasMlo, hasFttr as capHasFttr } from '../../lib/caps.js';
 import { checkWirelessSave } from './shared/receipts.js';
 import { SMART_TUNING_API } from './wifi-smart.js';
 import { PRESETS, checkAntiPingPong, clampNum, createPrecisionRailSlider } from './roaming-helpers.js';
@@ -24,8 +25,11 @@ export function buildRoamingPane(ctx, {
   isDisposed,
   onReloadRoamOnly,
 }) {
+  const caps = ctx?.board?.capabilities || ctx?.store?.getState?.()?.overview?.capabilities || {};
+  const mloSupported = capHasMlo(caps);
+  const fttrSupported = capHasFttr(caps);
   const mloLive = radioData?.wifi7_live?.mlo || {};
-  const mloActive = Boolean(
+  const mloActive = mloSupported && Boolean(
     data.mlo_active || smartData?.mlo_active || mloLive.active || mloLive.configured || mloLive.managed || radioData?.mlo_enabled
   );
 
@@ -306,26 +310,26 @@ export function buildRoamingPane(ctx, {
     h('div', { class: 'spread', style: { flexWrap: 'wrap', gap: '10px', width: '100%' } }, h('strong', { class: 'sub-head' }, '漫游灵敏度预设'), pillsWrap),
     presetDesc,
     offPresetHint),
-  h('div', { class: 'roam-dual-grid' },
-    h('div', { class: 'stack' },
+  mloSupported ? h('div', { class: 'rf-band-col' },
+    renderSwitchRow(h('span', { class: 'row', style: { gap: '8px' } }, h('span', null, 'MLO 安全 5G 优先引导'), renderBadge('info', 'Wi-Fi 7')), smartAvailable ? '在不打断 Wi-Fi 7 MLO 双链路的前提下，近距离优先引导支持终端接入高速 5 GHz 频段。' : '无线智能引导服务未就绪，暂不可调整。', mldSteerChk)) : null,
+  h('details', { class: 'adv-disclosure', open: selectedProfile === 'custom' || undefined },
+    h('summary', null, '自定义切换信号门限 (-95 ~ -40 dBm) 与 802.11k/v/r 协议参数'),
+    h('div', { class: 'roam-dual-grid', style: { marginTop: '12px' } },
+      h('div', { class: 'stack' },
+        h('div', { class: 'rf-band-col' },
+          h('div', { class: 'rf-band-head' }, h('strong', { class: 'sub-head' }, '5 GHz 弱信号切换门限'), renderBadge('info', '高速主频段')),
+          slider5g.el),
+        h('div', { class: 'rf-band-col' },
+          h('div', { class: 'rf-band-head' }, h('strong', { class: 'sub-head' }, '2.4 GHz 弱信号切换门限'), renderBadge('ok', '广覆盖频段')),
+          slider2g.el)),
       h('div', { class: 'rf-band-col' },
-        h('div', { class: 'rf-band-head' }, h('strong', { class: 'sub-head' }, '5 GHz 弱信号切换门限'), renderBadge('info', '高速主频段')),
-        slider5g.el),
-      h('div', { class: 'rf-band-col' },
-        h('div', { class: 'rf-band-head' }, h('strong', { class: 'sub-head' }, '2.4 GHz 弱信号切换门限'), renderBadge('ok', '广覆盖频段')),
-        slider2g.el)),
-    h('div', { class: 'rf-band-col' },
-      h('div', { class: 'rf-band-head' }, h('strong', { class: 'sub-head' }, '漫游协议与 5G 优先引导'), mloActive ? renderBadge('info', 'MLO 协同已激活') : renderBadge('ok', '双频漫游')),
-      renderSwitchRow(h('span', { class: 'row', style: { gap: '8px' } }, h('span', null, 'MLO 安全 5G 优先引导'), renderBadge('info', 'Wi-Fi 7')), smartAvailable ? '在不打断 Wi-Fi 7 MLO 双链路的前提下，近距离优先引导支持终端接入高速 5 GHz 频段。' : '无线智能引导服务未就绪，暂不可调整。', mldSteerChk),
-      renderSwitchRow('802.11k 邻居信道报告', '向终端主动下发周边可用节点与频段列表，大幅缩短漫游扫描耗时', kChk),
-      renderSwitchRow('802.11v 智能漫游引导', '当终端信号低于左侧门限时，主动建议终端平滑切换至更优节点或频段', vChk),
-      renderSwitchRow(h('span', { class: 'row', style: { gap: '8px' } }, h('span', null, '802.11r 快速漫游切换'), mloActive ? renderBadge('warn', 'MLO 自动锁定关闭') : renderBadge('muted', '默认关闭')), mloActive ? 'Wi-Fi 7 MLO 多链路机制已内置跨频段无损切换，无需开启 802.11r。' : '缩短跨节点重认证时间；开启 MLO 双频合一时将自动关闭以保障兼容性。', rChk),
-      expertRoamRows.length ? h('details', { class: 'adv-disclosure' }, h('summary', null, '专家参数'), h('div', { class: 'stack', style: { gap: '8px' } }, ...expertRoamRows)) : null,
-      h('div', { class: 'soft-panel stack', style: { marginTop: 'auto' } },
-        h('div', { class: 'spread' }, h('strong', { class: 't-caption' }, '覆盖与组网联动'), ctx.store?.navigate ? h('button', { type: 'button', class: 'btn btn-sm', onClick: () => ctx.store.navigate('wireless/mesh') }, '查看全屋拓扑 →') : null),
-        h('div', { class: 'hint' }, '调整门限后，可在全屋组网拓扑查看各节点的终端关联情况。')))),
+        h('div', { class: 'rf-band-head' }, h('strong', { class: 'sub-head' }, '无线漫游协议开关'), mloActive ? renderBadge('info', 'MLO 协同已激活') : renderBadge('ok', '双频漫游')),
+        renderSwitchRow('802.11k 邻居信道报告', '向终端主动下发周边可用节点与频段列表，大幅缩短漫游扫描耗时', kChk),
+        renderSwitchRow('802.11v 智能漫游引导', '当终端信号低于左侧门限时，主动建议终端平滑切换至更优节点或频段', vChk),
+        renderSwitchRow(h('span', { class: 'row', style: { gap: '8px' } }, h('span', null, '802.11r 快速漫游切换'), mloActive ? renderBadge('warn', 'MLO 自动锁定关闭') : renderBadge('muted', '默认关闭')), mloActive ? 'Wi-Fi 7 MLO 多链路机制已内置跨频段无损切换，无需开启 802.11r。' : '缩短跨节点重认证时间；开启 MLO 双频合一时将自动关闭以保障兼容性。', rChk),
+        ...expertRoamRows))),
   h('div', { class: 'roam-save-bar' },
-    h('span', { class: 'hint' }, readOnly ? '当前处于只读回放模式' : '支持与主网关、有线子路由及 FTTR 从光猫统一漫游协同'),
+    h('span', { class: 'hint' }, readOnly ? '当前处于只读回放模式' : fttrSupported ? '支持与主网关、有线子路由及 FTTR 从光猫统一漫游协同' : '支持与主网关及有线/无线组网子节点统一漫游协同'),
     h('div', { class: 'roam-save-actions' },
       h('button', { type: 'button', class: 'btn', disabled: readOnly, onClick: () => { clearRoamDirty(); onReloadRoamOnly(); } }, '恢复已存配置'),
       saveBtn)));

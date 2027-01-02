@@ -3,7 +3,7 @@
 
 import {
   h, patchChildren, onEvent, fmtBytes, fmtTimestamp,
-  renderBadge, renderButton, renderStatTile,
+  renderBadge, renderButton, renderEmptyState, renderStatTile,
 } from '../../lib/ui-kit.js';
 import { svgEl } from '../../lib/dom.js';
 
@@ -21,7 +21,7 @@ export const RANK_LABELS = { total: '按合计', rx_bytes: '按下载', tx_bytes
 
 let chartUid = 0;
 
-export function rankMetricValue(client, rankBy = 'total') {
+function rankMetricValue(client, rankBy = 'total') {
   const rx = Math.max(0, Number(client?.rx_bytes || 0));
   const tx = Math.max(0, Number(client?.tx_bytes || 0));
   if (rankBy === 'rx_bytes') return rx;
@@ -40,7 +40,7 @@ export function sortHistoryClients(clients, rankBy = 'total') {
 // Unified dual-mode trend chart ('side' | 'stacked') with 720x184 viewBox & preserved .hist-plot-wrap.
 export function renderTrendChart(series, summaryText, mode = 'side') {
   if (!Array.isArray(series) || !series.some((s) => Number(s?.rx_bytes || 0) > 0 || Number(s?.tx_bytes || 0) > 0)) {
-    return h('div', { class: 'empty-box' }, '当前所选周期暂无流量记录，系统后台每 10 秒自动采样');
+    return renderEmptyState('暂无分时段流量记录', '当前所选周期暂无流量记录，系统后台每 10 秒自动采样', null, { icon: 'latency' });
   }
   const stacked = mode === 'stacked';
   const W = 720;
@@ -231,7 +231,7 @@ export function openClientTrafficDrawer(ctx, client, totalClientBytes) {
 
 export function renderTopClientsChart(ctx, sortedClients, totalClientBytes, rankBy = 'total') {
   const top = (Array.isArray(sortedClients) ? sortedClients : []).slice(0, 8);
-  if (!top.length) return h('div', { class: 'empty-box' }, '暂无终端流量数据');
+  if (!top.length) return renderEmptyState('暂无终端流量数据', '等待终端产生上下行流量后展示排行', null, { icon: 'devices' });
   const maxVal = Math.max(1, ...top.map((c) => rankMetricValue(c, rankBy)));
 
   return h('div', { class: 'ferro-hbar-list' },

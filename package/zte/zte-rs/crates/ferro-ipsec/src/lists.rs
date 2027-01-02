@@ -17,9 +17,14 @@ use ferro_common::atomic_io;
 use ferro_common::json::JsonValue;
 
 use crate::config::{load_config, parse_single_ip, validate_config, IpsecGwConfig};
-use crate::dataplane::{TempFileGuard, GEOIP_V4_NFT_FILE, GEOIP_V6_NFT_FILE, STATE_DIR};
-use crate::dns::{CN_DOMAINS_CONF, DNSMASQ_CONFDIR};
-use crate::lock::acquire_ipsec_lock;
+use crate::dataplane::{
+    check_npu_proxy_conflict, TempFileGuard, GEOIP_V4_NFT_FILE, GEOIP_V6_NFT_FILE, STATE_DIR,
+};
+use crate::dns::{
+    effective_overseas_dns_servers, is_dns_restart_pending, remove_cn_domains_for_global_mode,
+    restart_dnsmasq_checked, sync_google_play_overseas_dropin, CN_DOMAINS_CONF, DNSMASQ_CONFDIR,
+};
+use crate::lock::{acquire_dns_owner_lock, acquire_ipsec_lock};
 use crate::sys::{resolve_root, CmdRunner};
 
 pub const COMPACT_DOMAINS_LIST: &str = "/usr/share/ferro-ipsec-gw/cn-domains-compact.list";
@@ -39,7 +44,6 @@ pub const MIN_DOMAINS_COMPACT_COUNT: usize = 50;
 
 const FETCH_TIMEOUT_MS: u64 = 60_000;
 const NFT_CHECK_TIMEOUT_MS: u64 = 10_000;
-const DNSMASQ_RESTART_TIMEOUT_MS: u64 = 10_000;
 
 /// Strict RFC-1035 domain validation (lowercase ASCII, multi-label, 1..=253 bytes).
 pub fn is_valid_rfc1035_domain(d: &str) -> bool {
@@ -428,29 +432,59 @@ pub fn update_lists_locked_with(
 
     let cfg = load_config(root)?;
     validate_config(&cfg)?;
-    let cn_dns = parse_single_ip(&cfg.cn_dns, "cn_dns")?;
-
-    let (domains_rendered, domain_count) = build_domains_for_config(root, &cfg, cn_dns, runner)?;
+    let _ = parse_single_ip(&cfg.cn_dns, "cn_dns")?;
 
     let stage_dir = resolve_root(root, STATE_DIR);
-    let _ = fs::create_dir_all(resolve_root(root, DNSMASQ_CONFDIR));
+    let is_global = cfg.route_mode == "global";
+    let desired_overseas = effective_overseas_dns_servers(&cfg);
 
     if dns_only {
-        atomic_io::write_atomic_str(&resolve_root(root, CN_DOMAINS_CONF), &domains_rendered, 0o644)
-            .map_err(|e| format!("failed updating 10-cn-domains.conf: {e}"))?;
-        save_dns_applied_meta(root, &cfg)?;
-        if !no_restart && enabled_flag.exists() {
-            let _ = runner.run(
-                "/etc/init.d/dnsmasq",
-                &["restart"],
-                DNSMASQ_RESTART_TIMEOUT_MS,
-            );
+        let _dns_lock = acquire_dns_owner_lock(root)?;
+        if is_global {
+            let removed = remove_cn_domains_for_global_mode(root);
+            let _ = fs::remove_file(resolve_root(root, DNS_APPLIED_JSON));
+            if !no_restart
+                && enabled_flag.exists()
+                && (removed || is_dns_restart_pending(root))
+            {
+                check_npu_proxy_conflict(root)?;
+                restart_dnsmasq_checked(root, runner)?;
+            }
+            return Ok(format!(
+                "global DNS cleaned (removed_dropins={removed}, dns={})",
+                cfg.cn_dns
+            ));
         }
+
+        let cn_dns = parse_single_ip(&cfg.cn_dns, "cn_dns")?;
+        let (domains_rendered, domain_count) = build_domains_for_config(root, &cfg, cn_dns, runner)?;
+        let _ = fs::create_dir_all(resolve_root(root, DNSMASQ_CONFDIR));
+        let cn_path = resolve_root(root, CN_DOMAINS_CONF);
+        let cn_changed = fs::read_to_string(&cn_path).ok().as_deref() != Some(domains_rendered.as_str());
+        if cn_changed {
+            atomic_io::write_atomic_str(&cn_path, &domains_rendered, 0o644)
+                .map_err(|e| format!("failed updating 10-cn-domains.conf: {e}"))?;
+        }
+        let gp_changed = sync_google_play_overseas_dropin(root, &desired_overseas)?;
+        if !no_restart && enabled_flag.exists() {
+            if cn_changed || gp_changed || is_dns_restart_pending(root) {
+                check_npu_proxy_conflict(root)?;
+                restart_dnsmasq_checked(root, runner)?;
+            }
+        }
+        save_dns_applied_meta(root, &cfg)?;
         return Ok(format!(
             "split DNS refreshed (mode={}, dns={}, domains={domain_count})",
             cfg.dns_mode, cfg.cn_dns
         ));
     }
+
+    let (domains_rendered, domain_count) = if is_global {
+        (String::new(), 0usize)
+    } else {
+        let cn_dns = parse_single_ip(&cfg.cn_dns, "cn_dns")?;
+        build_domains_for_config(root, &cfg, cn_dns, runner)?
+    };
 
     // Fetch & strictly validate both IPv4 and IPv6 GeoIP feeds BEFORE touching live files.
     let v4_tmp_raw = TempFileGuard::create(&stage_dir, "geoip4.raw", "", 0o600)?;
@@ -482,22 +516,39 @@ pub fn update_lists_locked_with(
         ));
     }
 
-    // All feeds validated & dry-run succeeded: atomically persist all 3 files + applied metadata.
-    atomic_io::write_atomic_str(&resolve_root(root, CN_DOMAINS_CONF), &domains_rendered, 0o644)
-        .map_err(|e| format!("failed updating 10-cn-domains.conf: {e}"))?;
+    // All feeds validated & dry-run succeeded: atomically persist GeoIP files and reconcile DNS.
     atomic_io::write_atomic_str(&resolve_root(root, GEOIP_V4_NFT_FILE), &v4_nft, 0o644)
         .map_err(|e| format!("failed updating geoip_cn.nft: {e}"))?;
     atomic_io::write_atomic_str(&resolve_root(root, GEOIP_V6_NFT_FILE), &v6_nft, 0o644)
         .map_err(|e| format!("failed updating geoip6_cn.nft: {e}"))?;
-    save_dns_applied_meta(root, &cfg)?;
+
+    let _dns_lock = acquire_dns_owner_lock(root)?;
+    let dns_changed = if is_global {
+        let removed = remove_cn_domains_for_global_mode(root);
+        let _ = fs::remove_file(resolve_root(root, DNS_APPLIED_JSON));
+        removed
+    } else {
+        let _ = fs::create_dir_all(resolve_root(root, DNSMASQ_CONFDIR));
+        let cn_path = resolve_root(root, CN_DOMAINS_CONF);
+        let cn_changed =
+            fs::read_to_string(&cn_path).ok().as_deref() != Some(domains_rendered.as_str());
+        if cn_changed {
+            atomic_io::write_atomic_str(&cn_path, &domains_rendered, 0o644)
+                .map_err(|e| format!("failed updating 10-cn-domains.conf: {e}"))?;
+        }
+        let gp_changed = sync_google_play_overseas_dropin(root, &desired_overseas)?;
+        cn_changed || gp_changed
+    };
 
     if !no_restart && enabled_flag.exists() {
         crate::reload_nft_locked(root, runner)?;
-        let _ = runner.run(
-            "/etc/init.d/dnsmasq",
-            &["restart"],
-            DNSMASQ_RESTART_TIMEOUT_MS,
-        );
+        if dns_changed || is_dns_restart_pending(root) {
+            check_npu_proxy_conflict(root)?;
+            restart_dnsmasq_checked(root, runner)?;
+        }
+    }
+    if !is_global {
+        save_dns_applied_meta(root, &cfg)?;
     }
 
     Ok(format!(

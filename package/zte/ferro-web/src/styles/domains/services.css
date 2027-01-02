@@ -35,7 +35,6 @@
   font-size: var(--t-micro); color: var(--ink-1); overflow-wrap: anywhere; text-align: left;
 }
 button.ep-chip:hover { border-color: var(--accent); color: var(--accent); background: var(--accent-soft); }
-.ep-arrow { color: var(--accent); font-weight: 700; flex: none; }
 .svc-query { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px; color: var(--ink-3); font-size: var(--t-micro); }
 .svc-query .input { min-width: 0; width: min(100%, 340px); }
 .svc-inline-bar { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; min-width: 0; max-width: 100%; }
@@ -91,6 +90,26 @@ button.ep-chip:hover { border-color: var(--accent); color: var(--accent); backgr
 @media (max-width: 768px) {
   .svc-chip { min-height: 44px; }
   .svc-chip-x { min-width: 44px; min-height: 44px; }
+  /* Compact 2-Row Mobile DHCP Lease List (shrinks #services/dhcp height ~50%) */
+  table.data-table.svc-lease-table tbody { gap: 7px; }
+  table.data-table.svc-lease-table tbody tr {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    gap: 4px 10px;
+    padding: 10px 12px;
+    align-items: center;
+  }
+  table.data-table.svc-lease-table tbody tr > td {
+    padding: 0; border: 0; width: auto; justify-content: flex-start; text-align: left;
+  }
+  table.data-table.svc-lease-table tbody tr > td::before { display: none; }
+  table.data-table.svc-lease-table tbody tr > td:first-child { grid-column: 1 / 2; padding: 0; }
+  table.data-table.svc-lease-table tbody tr > td:last-child {
+    grid-column: 2 / 3; grid-row: 1 / 3; justify-content: flex-end; align-self: center; padding: 0;
+  }
+  table.data-table.svc-lease-table tbody tr > td:not(:first-child):not(:last-child) {
+    grid-column: 1 / 2; font-size: var(--t-micro); color: var(--ink-3);
+  }
 }
 @media (max-width: 640px) {
   .svc-kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }

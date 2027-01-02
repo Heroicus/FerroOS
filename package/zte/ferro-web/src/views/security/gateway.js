@@ -2,6 +2,7 @@
 // FerroOS 6.5.0 Global Proxy Workbench Orchestrator (NPU Tunnel / IPsec / Subscription Proxy)
 
 import { h, clearEl, renderBadge } from '../../lib/ui-kit.js';
+import { isZxNpu, hasHwCrypto, cryptoKind } from '../../lib/caps.js';
 import {
   SEC_API, muted, fmtNum, spread, rowBox, statusDot, renderLoadError, createRevMount, mkBusy,
 } from './common.js';
@@ -19,20 +20,25 @@ export async function renderGlobalProxyView(ctx, forceTab = null) {
         : ['npu', 'ipsec', 'proxy'].includes(vs.proxyTab) ? vs.proxyTab : null;
   const { busy, track } = mkBusy();
   const { host, refresh } = createRevMount(async (reload) => {
+    const caps = ctx?.board?.capabilities || ctx?.store?.getState?.()?.capabilities || {};
+    const zxCapable = forceTab === 'npu' || isZxNpu(caps);
+    const hwCryptoOn = hasHwCrypto(caps);
+    const cKind = cryptoKind(caps);
     const [npuRes, gwRes, appRes] = await Promise.allSettled([
-      ctx.api.get(`${SEC_API}npu-proxy`),
+      zxCapable ? ctx.api.get(`${SEC_API}npu-proxy`) : Promise.resolve({ supported: false }),
       ctx.api.get(`${SEC_API}ipsec-gw`),
       ctx.api.get(`${APP_API}?app=all`),
     ]);
     const apps = appRes.status === 'fulfilled' && Array.isArray(appRes.value?.apps) ? appRes.value.apps : [];
     const npu = npuRes.status === 'fulfilled' ? (npuRes.value || {}) : {};
     const npuOk = npuRes.status === 'fulfilled';
+    const npuTunnelSupported = forceTab === 'npu' || npu.supported === true || (zxCapable && npu.supported !== false);
     const gw = gwRes.status === 'fulfilled' ? (gwRes.value || {}) : {};
     const gwOk = gwRes.status === 'fulfilled';
     if (gwOk && Array.isArray(gw.network_alerts)) ctx.store.setNetworkAlerts?.(gw.network_alerts);
-    else if (npuOk && Array.isArray(npu.network_alerts)) ctx.store.setNetworkAlerts?.(npu.network_alerts);
+    else if (npuTunnelSupported && npuOk && Array.isArray(npu.network_alerts)) ctx.store.setNetworkAlerts?.(npu.network_alerts);
 
-    const npuEn = npuOk && Boolean(npu.enabled);
+    const npuEn = npuTunnelSupported && npuOk && Boolean(npu.enabled);
     const npuUp = npuEn && Boolean(npu.tunnel_up);
     const npuHwFlows = Number(npu.hw_flows || 0);
     const ipsecEn = gwOk && Boolean(gw.enabled);
@@ -44,10 +50,17 @@ export async function renderGlobalProxyView(ctx, forceTab = null) {
       return !a?.installed && Boolean(a?.has_saved_config || a?.has_sub_url || Number(a?.config_bytes || 0) > 0);
     });
     const activeProxy = apps.find((a) => PROXY_CORES.some((c) => c.id === a.id) && a.installed && a.running && ['tproxy', 'tun', 'mixed'].includes(String(a.mode || 'tproxy').toLowerCase()));
+    if (!npuTunnelSupported && tab === 'npu') tab = null;
     if (tab === null) tab = vs.proxyTab = npuEn ? 'npu' : ipsecEn ? 'ipsec' : (anyRun || anySavedProxy) ? 'proxy' : 'ipsec';
 
-    const npuNode = npuOk ? renderNpuProxySection(ctx, npu, reload, activeProxy || null, track) : renderLoadError('NPU 硬件隧道 · 零 CPU', npuRes.reason, reload);
-    const gwNode = gwOk ? renderIpsecGwSection(ctx, gw, reload, activeProxy || null, track) : renderLoadError('硬件加密加速 IPsec 分流网关', gwRes.reason, reload);
+    const ipsecTitle = hwCryptoOn ? '硬件加速 IPsec 分流网关' : 'IPsec 加密分流网关';
+    const ipsecSpec = cKind === 'aes_ni' ? 'AES-NI 加速与智能分流'
+      : cKind === 'armv8_ce' ? 'ARMv8-CE 加速与智能分流'
+      : hwCryptoOn ? '硬件加密与智能分流' : '内核加密与策略分流';
+    const npuNode = npuTunnelSupported
+      ? (npuOk ? renderNpuProxySection(ctx, npu, reload, activeProxy || null, track) : renderLoadError('NPU 硬件隧道 · 零 CPU', npuRes.reason, reload))
+      : null;
+    const gwNode = gwOk ? renderIpsecGwSection(ctx, gw, reload, activeProxy || null, track) : renderLoadError(ipsecTitle, gwRes.reason, reload);
     const engNode = appRes.status === 'rejected' ? renderLoadError('订阅分流代理内核', appRes.reason, reload) : buildEnginesCard(ctx, apps, reload, ipsecEn, track);
     const npuB = !npuOk ? ['warn', '异常'] : npu.failover_active ? ['danger', '故障旁路'] : npuUp ? ['ok', npuHwFlows > 0 ? `零 CPU · ${fmtNum(npuHwFlows)} 流` : '已连接'] : npuEn ? ['warn', '待就绪'] : ['muted', '未开启'];
     const ipB = !gwOk ? ['warn', '异常'] : !gw.installed ? ['warn', '未安装'] : (gw.dataplane_blackhole || gw.failover_active) ? ['danger', '故障旁路'] : hwOn ? ['ok', '运行中 · 硬件加速'] : ipsecUp ? ['ok', '已连接'] : ipsecEn ? ['warn', '待建连'] : ['muted', '未开启'];
@@ -61,7 +74,7 @@ export async function renderGlobalProxyView(ctx, forceTab = null) {
         b.el.setAttribute('aria-pressed', String(b.id === tab));
       }
       clearEl(panel);
-      panel.appendChild(tab === 'npu' ? npuNode : tab === 'proxy' ? engNode : gwNode);
+      panel.appendChild(tab === 'npu' && npuNode ? npuNode : tab === 'proxy' ? engNode : gwNode);
     };
     const mkScen = (id, title, [t, l], spec, isRunning) => {
       const el = h('button', {
@@ -74,9 +87,9 @@ export async function renderGlobalProxyView(ctx, forceTab = null) {
       btns.push({ id, el, running: isRunning });
       return el;
     };
-    const sw = h('div', { class: 'sec-plan-grid is-3' },
-      mkScen('npu', 'NPU 硬件隧道 · 零 CPU', npuB, 'UDP FOU/GUE · IPv6 4in6 · Clash 大脑', npuUp && !npu.failover_active),
-      mkScen('ipsec', 'IPsec 专线', ipB, '硬件加密与智能分流', ipsecUp && !gw.dataplane_blackhole && !gw.failover_active),
+    const sw = h('div', { class: npuTunnelSupported ? 'sec-plan-grid is-3' : 'sec-plan-grid' },
+      npuTunnelSupported ? mkScen('npu', 'NPU 硬件隧道 · 零 CPU', npuB, 'UDP FOU/GUE · IPv6 4in6 · 规则分流', npuUp && !npu.failover_active) : null,
+      mkScen('ipsec', 'IPsec 专线', ipB, ipsecSpec, ipsecUp && !gw.dataplane_blackhole && !gw.failover_active),
       mkScen('proxy', '订阅分流代理', pxB, 'Mihomo · Sing-box · Xray', Boolean(anyRun))
     );
     sync();

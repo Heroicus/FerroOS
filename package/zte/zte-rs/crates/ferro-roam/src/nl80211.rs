@@ -60,6 +60,22 @@ pub fn station_matches_mld_sta(
         && st.ifindex == ln.ifindex as u32
 }
 
+fn valid_rssi_i8(v: Option<i8>) -> Option<i32> {
+    v.map(|x| x as i32).filter(|x| (-127..0).contains(x))
+}
+
+fn extract_4level_rssi(
+    signal_avg_dbm: Option<i8>,
+    signal_dbm: Option<i8>,
+    ack_signal_avg_dbm: Option<i8>,
+    ack_signal_dbm: Option<i8>,
+) -> Option<i32> {
+    valid_rssi_i8(signal_avg_dbm)
+        .or_else(|| valid_rssi_i8(signal_dbm))
+        .or_else(|| valid_rssi_i8(ack_signal_avg_dbm))
+        .or_else(|| valid_rssi_i8(ack_signal_dbm))
+}
+
 /// Classify and extract signal/inactivity/connected_time from an `Nl80211Station`
 /// using the MLD safety guards from patches `100` & `101`, extended to confirm
 /// single-link-2.4G MLO STAs whose only active link is `ln.link.id`.
@@ -91,34 +107,37 @@ pub fn evaluate_nl80211_station(
         StationMatchKind::NonMld
     };
 
+    let st_sig = || {
+        extract_4level_rssi(
+            st.signal_avg_dbm,
+            st.signal_dbm,
+            st.ack_signal_avg_dbm,
+            st.ack_signal_dbm,
+        )
+    };
+
     let (mut signal, inactive_ms, connected_time_sec, mld_single_link_ok) =
         if kind == StationMatchKind::MldSta {
             if !st.mlo_links.is_empty() {
                 let link_info = st.mlo_links.iter().find(|l| l.link_id == ln.link.id)?;
-                let sig = link_info
-                    .signal_avg_dbm
-                    .or(link_info.signal_dbm)
-                    .or(st.signal_avg_dbm)
-                    .or(st.signal_dbm)
-                    .map(|v| v as i32)
-                    .unwrap_or(NO_SIGNAL);
+                let sig = extract_4level_rssi(
+                    link_info.signal_avg_dbm,
+                    link_info.signal_dbm,
+                    link_info.ack_signal_avg_dbm,
+                    link_info.ack_signal_dbm,
+                )
+                .or_else(st_sig)
+                .unwrap_or(NO_SIGNAL);
                 let inact = link_info.inactive_time_ms.or(st.inactive_time_ms);
                 let conn = link_info.connected_time_sec.or(st.connected_time_sec);
                 (sig, inact, conn, st.mlo_links.len() == 1)
             } else {
                 let link_ok = st.mlo_link_id.is_none_or(|id| id == ln.link.id);
-                let sig = st
-                    .signal_avg_dbm
-                    .or(st.signal_dbm)
-                    .map(|v| v as i32)
-                    .unwrap_or(NO_SIGNAL);
+                let sig = st_sig().unwrap_or(NO_SIGNAL);
                 (sig, st.inactive_time_ms, st.connected_time_sec, link_ok)
             }
         } else {
-            let sig = st
-                .signal_avg_dbm
-                .map(|v| v as i32)
-                .unwrap_or(NO_SIGNAL);
+            let sig = st_sig().unwrap_or(NO_SIGNAL);
             (sig, st.inactive_time_ms, st.connected_time_sec, false)
         };
 

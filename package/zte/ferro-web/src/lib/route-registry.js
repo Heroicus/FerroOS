@@ -163,6 +163,7 @@ export const SIDEBAR_SUBMENUS = {
   ],
   system: [
     { route: 'system/general', title: '常规设置' },
+    { route: 'system/setup', title: '快速配置向导' },
     { route: 'system/ota', title: '固件更新' },
     { route: 'system/services', title: '服务与计划' },
     { route: 'system/logs', title: '日志与进程' },
@@ -243,7 +244,6 @@ export const SIDEBAR_SUB_ALIASES = {
   'services/terminal': 'services/tools',
   'services/speedtest': 'services/tools',
   'system/resources': 'overview/resources',
-  'system/setup': 'system/general',
   'system/power': 'system/general',
   'system/ops-quick': 'system/services',
   'system/artifacts': 'system/backup',

@@ -2149,7 +2149,7 @@ fn test_w2_g6_daemon_regressions_http_crlf_mfcs6_bind_cpu_and_bind_scope() {
         assert!(cli_resp.starts_with("HTTP/1.1 404 Not Found\r\n"));
     }
 
-    // 2. IPv6 mfcs6 300s idle expiry
+    // 2. IPv6 mfcs6 must NOT be evicted by timer alone (only cleaned on group leave/expiry)
     let mut ocfg = OmcConfig::default();
     ocfg.up_name = "pon.45".into();
     ocfg.down_names = vec!["br-lan".into()];
@@ -2163,14 +2163,19 @@ fn test_w2_g6_daemon_regressions_http_crlf_mfcs6_bind_cpu_and_bind_scope() {
         addr6_ll: Some("fe80::1".parse().unwrap()),
     }];
     let mut ort = OmcRuntime::new(ocfg, 3, downs);
+    let grp6: Ipv6Addr = "ff0e::101".parse().unwrap();
+    ort.groups6[0].used = true;
+    ort.groups6[0].grp = grp6;
+    ort.groups6[0].down_mask = 0x1;
     ort.mfcs6[0].used = true;
     ort.mfcs6[0].src = "2001:db8::1".parse().unwrap();
-    ort.mfcs6[0].grp = "ff0e::101".parse().unwrap();
+    ort.mfcs6[0].grp = grp6;
     ort.mfcs6[0].last_active_sec = 100;
     ort.expire_idle_mfcs_v6(400);
-    assert!(ort.mfcs6[0].used, "entry at exact 300s boundary remains active");
-    ort.expire_idle_mfcs_v6(401);
-    assert!(!ort.mfcs6[0].used, "entry idle >300s must be expired");
+    ort.expire_idle_mfcs_v6(1_000);
+    assert!(ort.mfcs6[0].used, "active IPv6 MFC must not be evicted by timer alone past 300s");
+    ort.sync_group_mfcs_v6(grp6, 0);
+    assert!(!ort.mfcs6[0].used, "IPv6 MFC must clean up when group membership drops to 0");
 
     // 3. bind_cpu parses cpu0/cpu1/1 properly; CLI `-C cpu1` sets bind_cpu=1
     assert_eq!(parse_bind_cpu_cli("cpu0"), 0);

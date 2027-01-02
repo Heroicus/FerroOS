@@ -540,8 +540,8 @@ test('FerroGate DDD line budgets (<=450 lines), zero circular imports, SSE/route
   assert.ok(routes.includes('overview/topology') && routes.includes('services/gate'));
   assert.equal(resolveRouteTitle('overview', 'topology'), '实时拓扑画布');
   assert.deepEqual(ROUTE_TOPIC_MAP['overview/topology'], ['overview', 'clients', 'gate']);
-  assert.deepEqual(ROUTE_TOPIC_MAP['services/gate'], ['gate']);
-  assert.deepEqual(ROUTE_TOPIC_MAP['security/firewall'], ['firewall', 'gate']);
+  assert.deepEqual(ROUTE_TOPIC_MAP['services/gate'], []);
+  assert.deepEqual(ROUTE_TOPIC_MAP['security/firewall'], ['firewall']);
   assert.equal(DELTA_PRIME_MAP['gate.delta'], '/api/gate/topology');
   assert.deepEqual(topicsForRoute({ domain: 'overview', subRoute: 'topology' }), ['overview', 'clients', 'gate']);
   const sse = createSseClient({ store: createStore() });

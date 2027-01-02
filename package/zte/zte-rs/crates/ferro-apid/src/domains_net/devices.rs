@@ -902,7 +902,6 @@ fn find_bridge_owning_port(
 }
 
 /// Compatibility lock wrapper preserved for sibling modules (e.g. `wan/iptv.rs`).
-#[allow(dead_code)]
 pub(super) fn lock_net_write(
     sysroot: Option<&Path>,
     request_id: &str,

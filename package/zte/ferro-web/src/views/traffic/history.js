@@ -15,7 +15,7 @@ import {
 const CHART_MODES = [{ id: 'side', label: '并排' }, { id: 'stacked', label: '堆叠' }];
 const monoR = (txt, bold) => h(bold ? 'strong' : 'span', { class: 'mono hist-num-cell' }, txt);
 const headRow = (title, badge, right) => h('div', { class: 'spread' },
-  h('div', { class: 'row', style: { gap: '8px' } }, h('h3', null, title), badge),
+  h('div', { class: 'row' }, h('h3', null, title), badge),
   right);
 
 function exportFile(fmt) {
@@ -223,7 +223,7 @@ export async function renderHistoryTab(ctx, _reload, readOnly = false) {
     const nodes = [
       h('div', { class: 'spread hist-top-bar' },
         renderSegmentedTabs(RANGES, reqRange, (id) => { if (id !== range) { range = id; load(); } }, { className: 'hist-range-tabs', ariaLabel: '统计时间范围' }),
-        h('div', { class: 'row', style: { gap: '8px' } },
+        h('div', { class: 'row' },
           renderButton('导出 CSV', 'btn-sm btn-primary', () => exportFile('csv')),
           renderButton('统计设置', 'btn-sm', () => openSettings(data, flushSec)))),
       renderMetricStrip([

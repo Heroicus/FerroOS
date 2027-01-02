@@ -244,6 +244,15 @@ fn factory_eht160(env: &Env, w: &UciPackage, dev_name: &str) -> bool {
         .is_some_and(|modes| modes.iter().any(|m| m.as_str() == Some("EHT160")))
 }
 
+/// Fresh-install baseline uses the UNII-3 80 MHz primary only when that block is
+/// open without DFS/CAC. Keep this list aligned with ferro-apid's high-power policy.
+fn prefers_unii3_80(country: &str) -> bool {
+    matches!(
+        country.trim().to_ascii_uppercase().as_str(),
+        "CN" | "HK" | "US" | "AU" | "SG" | "TW"
+    )
+}
+
 fn apply_usteer_rom_defaults(env: &Env) {
     if !env.exists("/etc/config/usteer")
         || !env.exists("/rom/etc/config/usteer")
@@ -292,8 +301,10 @@ fn apply_usteer_rom_defaults(env: &Env) {
 
 /// S12 — `wifi_mru_and_fresh_baseline`:
 /// Patches `mt7996e zte_mru=1` (ONLY on MT7996/MT7993 boards), applies passive usteer ROM
-/// defaults if untouched, and sets fresh-only `FerroOS` open Wi-Fi + `EHT160` + `CN` + 802.11k/v
-/// baseline. If no Wi-Fi PHY is present, skips cleanly without boot-looping!
+/// defaults if untouched, and sets fresh-only `FerroOS` open Wi-Fi + `CN` + 802.11k/v.
+/// An 80 MHz-class radio in CN/HK/US/TW/AU/SG stays EHT80 on preferred primary 149
+/// (Apple AWDL social channel); existing/factory 160 MHz remains on the 36/44 family.
+/// If no Wi-Fi PHY is present, skips cleanly without boot-looping!
 pub fn step_s12_wifi_mru_and_fresh_baseline(env: &Env, is_upgrade: bool) -> Result<(), String> {
     if !env.is_ferro_onu_board() || env.is_wired_only_taurus_board() {
         return Ok(());
@@ -345,11 +356,25 @@ pub fn step_s12_wifi_mru_and_fresh_baseline(env: &Env, is_upgrade: bool) -> Resu
         .collect();
 
     for dev in &dev_names {
-        if (env.has_mt7996_wifi7() || env.is_g7715v5()) && factory_eht160(env, &w, dev) {
-            w.set(dev, "htmode", "EHT160");
-        }
         if w.get(dev, "country").map(str::is_empty).unwrap_or(true) {
             w.set(dev, "country", "CN");
+        }
+        let country = w.get(dev, "country").unwrap_or("").to_string();
+        let band = w.section_by_name(dev).and_then(wifi_device_band);
+        let ht = w.get(dev, "htmode").unwrap_or("").to_ascii_uppercase();
+        let prefer_awdl_80 = env.has_mt7996_wifi7()
+            && band == Some("5g")
+            && prefers_unii3_80(&country)
+            && !ht.ends_with("160")
+            && ht.ends_with("80");
+        if (env.has_mt7996_wifi7() || env.is_g7715v5())
+            && !prefer_awdl_80
+            && factory_eht160(env, &w, dev)
+        {
+            w.set(dev, "htmode", "EHT160");
+        }
+        if prefer_awdl_80 {
+            w.set(dev, "channel", "149");
         }
     }
 
@@ -399,58 +424,70 @@ fn mu_edca_matches_legacy_preset(sec: &UciSection) -> bool {
     )
 }
 
-fn parse_hostapd_twt_value(raw: &str) -> Option<&'static str> {
+enum LegacyHostapdOpt {
+    Keep,
+    Twt(&'static str),
+    Strip,
+}
+
+fn classify_legacy_hostapd_opt(raw: &str) -> LegacyHostapdOpt {
     let clean = raw.trim().trim_matches(['\'', '"']).trim();
-    let (k, v) = clean.split_once('=')?;
-    if k.trim() != "he_twt_responder" {
-        return None;
-    }
-    match v.trim() {
-        "0" => Some("0"),
-        "1" => Some("1"),
-        _ => None,
+    let Some((k, v)) = clean.split_once('=') else {
+        return LegacyHostapdOpt::Keep;
+    };
+    match k.trim() {
+        "he_twt_responder" => match v.trim() {
+            "0" => LegacyHostapdOpt::Twt("0"),
+            "1" => LegacyHostapdOpt::Twt("1"),
+            _ => LegacyHostapdOpt::Keep,
+        },
+        "he_mu_beamformer" | "eht_mu_beamformer" | "eht_oper_chwidth" => LegacyHostapdOpt::Strip,
+        _ => LegacyHostapdOpt::Keep,
     }
 }
 
 /// Migrate one MT7993 (`mt7996e`) `wifi-device` radio section to canonical UCI hygiene:
-/// - Strips redundant `'he_twt_responder=0|1'` entries from `hostapd_options` (`list` or legacy
-///   `option`) while preserving any unrelated raw hostapd options;
-/// - Sets canonical `option he_twt_responder` (`'0'` by default, or extracted value if unset);
+/// - Strips redundant `'he_twt_responder=0|1'` and legacy `'he_mu_beamformer=...'`,
+///   `'eht_mu_beamformer=...'`, `'eht_oper_chwidth=...'` entries from `hostapd_options`
+///   (`list` or legacy `option`) while preserving any unrelated raw hostapd options;
+/// - Sets canonical `option he_twt_responder` (`'1'` OEM-aligned default, or extracted legacy value);
 /// - Aligns VHT/HE/EHT MU-Beamformer flags (`mu_beamformer='0'`, `he_mu_beamformer='0'`,
 ///   `eht_mu_beamformer='0'`) with G100S OEM `MuMimoDlEnable=0` (`zte_oem_mu_mimo=0`).
 fn migrate_radio_twt_and_mu_bf(w: &mut UciPackage, dev: &str) -> bool {
     let mut changed = false;
 
-    let (kept_opts, extracted_twt, had_twt_raw) = match w.resolve_section(dev) {
+    let (kept_opts, extracted_twt, had_stripped_raw) = match w.resolve_section(dev) {
         Some(idx) => {
             let sec = &w.sections()[idx];
             let mut kept: Vec<String> = Vec::new();
             let mut twt_val: Option<&'static str> = None;
             let mut stripped = false;
+            let mut process_item = |tok: &str| match classify_legacy_hostapd_opt(tok) {
+                LegacyHostapdOpt::Twt(v) => {
+                    twt_val = Some(v);
+                    stripped = true;
+                }
+                LegacyHostapdOpt::Strip => {
+                    stripped = true;
+                }
+                LegacyHostapdOpt::Keep => {
+                    kept.push(tok.to_string());
+                }
+            };
             if let Some(scalar) = sec.get("hostapd_options") {
                 for tok in scalar.split_whitespace() {
-                    if let Some(v) = parse_hostapd_twt_value(tok) {
-                        twt_val = Some(v);
-                        stripped = true;
-                    } else {
-                        kept.push(tok.to_string());
-                    }
+                    process_item(tok);
                 }
             }
             for item in sec.get_list("hostapd_options") {
-                if let Some(v) = parse_hostapd_twt_value(item) {
-                    twt_val = Some(v);
-                    stripped = true;
-                } else {
-                    kept.push(item.to_string());
-                }
+                process_item(item);
             }
             (kept, twt_val, stripped)
         }
         None => return false,
     };
 
-    if had_twt_raw {
+    if had_stripped_raw {
         if kept_opts.is_empty() {
             changed |= w.delete_option(dev, "hostapd_options");
         } else {
@@ -464,7 +501,7 @@ fn migrate_radio_twt_and_mu_bf(w: &mut UciPackage, dev: &str) -> bool {
         .filter(|s| !s.is_empty())
         .is_none()
     {
-        let target = extracted_twt.unwrap_or("0");
+        let target = extracted_twt.unwrap_or("1");
         changed |= w.set(dev, "he_twt_responder", target);
     }
 
@@ -477,20 +514,19 @@ fn migrate_radio_twt_and_mu_bf(w: &mut UciPackage, dev: &str) -> bool {
     changed
 }
 
-fn align_mt7993_radio_hygiene(w: &mut UciPackage) -> bool {
-    let dev_specs: Vec<String> = w
-        .sections_of_type("wifi-device")
-        .iter()
-        .enumerate()
-        .filter_map(|(idx, s)| match wifi_device_band(s) {
-            Some("2g") | Some("5g") => Some(
-                s.name()
-                    .map(str::to_string)
-                    .unwrap_or_else(|| format!("@wifi-device[{idx}]")),
-            ),
-            _ => None,
-        })
-        .collect();
+fn align_mt7993_radio_hygiene_bands(
+    w: &mut UciPackage,
+    migrate_2g: bool,
+    migrate_5g: bool,
+) -> bool {
+    let (devs_2g, devs_5g) = collect_radio_bands(w);
+    let mut dev_specs = Vec::new();
+    if migrate_2g {
+        dev_specs.extend(devs_2g);
+    }
+    if migrate_5g {
+        dev_specs.extend(devs_5g);
+    }
     let mut changed = false;
     for spec in dev_specs {
         changed |= migrate_radio_twt_and_mu_bf(w, &spec);
@@ -514,15 +550,18 @@ fn peer_uapsd_conflicts_with_one(sec: &UciSection) -> bool {
     false
 }
 
-/// Collect `(section_spec, band)` for all `wifi-device` sections.
+/// Collect section specs (`name` or `@wifi-device[idx]`) for all `wifi-device` sections by band.
 fn collect_radio_bands(w: &UciPackage) -> (Vec<String>, Vec<String>) {
     let mut devs_2g = Vec::new();
     let mut devs_5g = Vec::new();
-    for sec in w.sections_of_type("wifi-device") {
-        let Some(name) = sec.name() else { continue };
+    for (idx, sec) in w.sections_of_type("wifi-device").iter().enumerate() {
+        let spec = sec
+            .name()
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("@wifi-device[{idx}]"));
         match wifi_device_band(sec) {
-            Some("2g") => devs_2g.push(name.to_string()),
-            Some("5g") => devs_5g.push(name.to_string()),
+            Some("2g") => devs_2g.push(spec),
+            Some("5g") => devs_5g.push(spec),
             _ => {}
         }
     }
@@ -614,7 +653,7 @@ fn has_2g_peer_conflicts(
 }
 
 /// S13 — `wifi_lowlat_radio_and_ap`:
-/// Applies canonical `he_twt_responder='0'` (stripping legacy `hostapd_options` duplicates),
+/// Applies canonical `he_twt_responder='1'` OEM default (stripping legacy `hostapd_options` duplicates),
 /// aligns MU-Beamformer capabilities with OEM `MuMimoDlEnable=0` on MT7993 2.4G/5G radios,
 /// and enables single-band 5G AP `uapsd=1` (peer-safe; never touches `zte_wifi7_mlo`,
 /// `tx_burst`, `vht_txop_ps`, `MU_EDCA`, or `dtim_period`).
@@ -778,7 +817,7 @@ pub fn step_s14_wifi_uapsd_v507_once(
     Ok(())
 }
 
-fn sha256_hex_bytes(data: &[u8]) -> String {
+pub(crate) fn sha256_hex_bytes(data: &[u8]) -> String {
     let mut h = Sha256::new();
     h.update(data);
     h.finalize_hex()
@@ -835,7 +874,7 @@ fn clean_wireless_package_v602(w: &mut UciPackage) -> bool {
 }
 
 /// Compute `zte-wifi7` `owner` digest (`sha256` of `uci -q -s -X show snapshot.zte_wifi7_mlo`).
-fn compute_mlo_owner_digest(w: &UciPackage) -> Option<String> {
+pub(crate) fn compute_mlo_owner_digest(w: &UciPackage) -> Option<String> {
     let sec = w.section_by_name("zte_wifi7_mlo")?;
     if sec.stype() != "wifi-iface" {
         return None;
@@ -1198,13 +1237,15 @@ fn migrate_wireless_package_mlo_sae_mixed_v620(w: &mut UciPackage) -> bool {
 /// Strict one-shot MT7993 (`mt7996e`) hostapd hygiene & OEM MU-MIMO alignment
 /// (`system.@system[0].g100s_wifi_mt7993_hygiene_v651 = '1'`):
 /// - Strictly gated on `env.has_mt7996_wifi7()` (never touches ath12k/MT7916/Taurus/BPI-R4);
-/// - Migrates legacy `list hostapd_options 'he_twt_responder=0'` to canonical UCI
-///   `option he_twt_responder '0'` and strips the duplicate raw entry (preserving unrelated
-///   custom `hostapd_options`);
+/// - Migrates legacy `hostapd_options` (`he_twt_responder=0|1`, `he_mu_beamformer=...`,
+///   `eht_mu_beamformer=...`, `eht_oper_chwidth=...`) to canonical UCI `option he_twt_responder`
+///   and strips the duplicate raw entries (preserving unrelated custom `hostapd_options`);
 /// - Aligns `mu_beamformer='0'`, `he_mu_beamformer='0'`, `eht_mu_beamformer='0'` with G100S OEM
 ///   `MuMimoDlEnable=0` (`zte_oem_mu_mimo=0`);
-/// - Atomically syncs `/etc/config/.zte-wifi7-original/` backup snapshot digests;
-/// - Sets `g100s_wifi_mt7993_hygiene_v651='1'` so future manual user opt-ins are preserved.
+/// - Tracks per-band completion (`_2g` and `_5g`) so late-probed radios are never skipped,
+///   leaves migration uncompleted when 0 expected radios exist, and stamps system-wide
+///   `g100s_wifi_mt7993_hygiene_v651='1'` only once both 2.4G and 5G bands have migrated;
+/// - Atomically syncs `/etc/config/.zte-wifi7-original/` backup snapshot digests.
 pub fn step_wifi_mt7993_hygiene_v651(env: &Env) -> Result<bool, String> {
     if !env.has_mt7996_wifi7() {
         return Ok(false);
@@ -1220,8 +1261,24 @@ pub fn step_wifi_mt7993_hygiene_v651(env: &Env) -> Result<bool, String> {
     let mut w = env
         .load_uci("wireless")
         .map_err(|e| format!("v651 mt7993 wifi hygiene load wireless failed: {e}"))?;
+    let (devs_2g, devs_5g) = collect_radio_bands(&w);
+    let has_2g = !devs_2g.is_empty();
+    let has_5g = !devs_5g.is_empty();
+    if !has_2g && !has_5g {
+        // Never stamp completion when 0 2.4G/5G radios exist (retry-safe for late PHY discovery).
+        return Ok(false);
+    }
+
+    let done_2g_prev = sys_opt(env, "g100s_wifi_mt7993_hygiene_v651_2g").as_deref() == Some("1");
+    let done_5g_prev = sys_opt(env, "g100s_wifi_mt7993_hygiene_v651_5g").as_deref() == Some("1");
+    let migrate_2g = has_2g && !done_2g_prev;
+    let migrate_5g = has_5g && !done_5g_prev;
+    if !migrate_2g && !migrate_5g {
+        return Ok(false);
+    }
+
     let old_owner_digest = compute_mlo_owner_digest(&w);
-    let changed = align_mt7993_radio_hygiene(&mut w);
+    let changed = align_mt7993_radio_hygiene_bands(&mut w, migrate_2g, migrate_5g);
     w.save_if_dirty()
         .map_err(|e| format!("v651 mt7993 wifi hygiene commit wireless failed: {e}"))?;
 
@@ -1233,7 +1290,7 @@ pub fn step_wifi_mt7993_hygiene_v651(env: &Env) -> Result<bool, String> {
             &old_live_bytes,
             &live_bytes,
             changed,
-            align_mt7993_radio_hygiene,
+            |pkg| align_mt7993_radio_hygiene_bands(pkg, migrate_2g, migrate_5g),
         );
     }
 
@@ -1243,7 +1300,17 @@ pub fn step_wifi_mt7993_hygiene_v651(env: &Env) -> Result<bool, String> {
     if sys.resolve_section("@system[0]").is_none() {
         sys.add_unnamed_section("system");
     }
-    sys.set("@system[0]", "g100s_wifi_mt7993_hygiene_v651", "1");
+    let done_2g_now = done_2g_prev || has_2g;
+    let done_5g_now = done_5g_prev || has_5g;
+    if migrate_2g {
+        sys.set("@system[0]", "g100s_wifi_mt7993_hygiene_v651_2g", "1");
+    }
+    if migrate_5g {
+        sys.set("@system[0]", "g100s_wifi_mt7993_hygiene_v651_5g", "1");
+    }
+    if done_2g_now && done_5g_now {
+        sys.set("@system[0]", "g100s_wifi_mt7993_hygiene_v651", "1");
+    }
     sys.save_if_dirty()
         .map_err(|e| format!("v651 mt7993 wifi hygiene commit system failed: {e}"))?;
 
@@ -1300,5 +1367,86 @@ pub fn step_wifi_mlo_sae_mixed_v620(env: &Env) -> Result<bool, String> {
     }
 
     changed |= step_wifi_mt7993_hygiene_v651(env)?;
+    Ok(changed)
+}
+
+fn migrate_wireless_package_mlo_uapsd_v701(w: &mut UciPackage) -> bool {
+    let mut changed = false;
+    let iface_specs = collect_iface_specs(w);
+    for spec in iface_specs {
+        let is_mlo = spec == "zte_wifi7_mlo" || is_truthy(w.get(&spec, "mlo"));
+        if !is_mlo {
+            continue;
+        }
+        if w.get(&spec, "uapsd_advertisement_enabled")
+            .is_some_and(|s| !s.trim().is_empty())
+        {
+            continue;
+        }
+        if w.get(&spec, "uapsd") == Some("1") {
+            changed |= w.set(&spec, "uapsd", "0");
+        }
+    }
+    changed
+}
+
+/// Strict one-shot v7.0.1 MLO U-APSD OEM parity restoration
+/// (`system.@system[0].g100s_wifi_mlo_uapsd_v701_oem0 = '1'`):
+/// - Triple-decompiled ZTE OEM G100S (`cspd` + `hostapd` + `mt_wifi.ko::CFG80211_SyncBssUAPSDCap`)
+///   broadcasts `U-APSD = 0` over the air (`uapsd=1` kept iPad/Xiaomi locked in `LWTBL.PSM=1` Trigger mode);
+/// - Fresh installs and `v7.0.0` (`uapsd='0'`) / `v5.0.x..v6.x` upgrades without `g100s_wifi_mlo_uapsd_v701='1'`
+///   are untouched no-ops;
+/// - Only when upgrading from an intermediate build carrying `g100s_wifi_mlo_uapsd_v701='1'`
+///   (which forced MLO `uapsd` `'0' -> '1'`), restores `uapsd='1' -> '0'` on `zte_wifi7_mlo` / `mlo='1'`
+///   once (unless `uapsd_advertisement_enabled` is explicitly set), syncs `/etc/config/.zte-wifi7-original/`,
+///   and stamps `g100s_wifi_mlo_uapsd_v701_oem0='1'` so subsequent manual `uapsd='1'` edits are preserved.
+pub fn step_wifi_mlo_uapsd_v701(env: &Env) -> Result<bool, String> {
+    if !(env.has_mt7996_wifi7()
+        || env.is_g7715v5()
+        || env.is_bpi_r4_board()
+        || env.is_filogic_wifi7_board())
+    {
+        return Ok(false);
+    }
+    if sys_opt(env, "g100s_wifi_mlo_uapsd_v701").as_deref() != Some("1")
+        || sys_opt(env, "g100s_wifi_mlo_uapsd_v701_oem0").as_deref() == Some("1")
+    {
+        return Ok(false);
+    }
+    if !has_committed_wifi_device(env) {
+        return Ok(false);
+    }
+
+    let old_live_bytes = fs::read(env.path("/etc/config/wireless")).unwrap_or_default();
+    let mut w = env
+        .load_uci("wireless")
+        .map_err(|e| format!("v701 wifi mlo uapsd load wireless failed: {e}"))?;
+    let old_owner_digest = compute_mlo_owner_digest(&w);
+    let changed = migrate_wireless_package_mlo_uapsd_v701(&mut w);
+    w.save_if_dirty()
+        .map_err(|e| format!("v701 wifi mlo uapsd commit wireless failed: {e}"))?;
+
+    if let Ok(live_bytes) = fs::read(env.path("/etc/config/wireless")) {
+        sync_mlo_backup_snapshot(
+            env,
+            &w,
+            old_owner_digest.as_deref(),
+            &old_live_bytes,
+            &live_bytes,
+            changed,
+            migrate_wireless_package_mlo_uapsd_v701,
+        );
+    }
+
+    let mut sys = env
+        .load_uci_or_empty("system")
+        .map_err(|e| format!("v701 wifi mlo uapsd load system failed: {e}"))?;
+    if sys.resolve_section("@system[0]").is_none() {
+        sys.add_unnamed_section("system");
+    }
+    sys.set("@system[0]", "g100s_wifi_mlo_uapsd_v701_oem0", "1");
+    sys.save_if_dirty()
+        .map_err(|e| format!("v701 wifi mlo uapsd commit system failed: {e}"))?;
+
     Ok(changed)
 }

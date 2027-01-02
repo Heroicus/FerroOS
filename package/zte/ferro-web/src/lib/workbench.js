@@ -3,14 +3,6 @@ import { h, clearEl, patchChildren, fmtBitRate } from './ui-kit.js';
 import { circuitRows } from './circuits.js';
 
 // Bootstrap list-group and progress, scoped locally. No Bootstrap runtime.
-export function instrument(kind, title, items) {
-  return h('section', { class: 'bench-strip bench-' + kind, 'aria-label': title },
-    h('strong', { class: 'bench-title' }, title),
-    h('dl', { class: 'list-group list-group-horizontal' },
-      ...items.map(({label, value, tone}) => h('div', { class: 'list-group-item' },
-        h('dt', null, label), h('dd', { class: 'mono', 'data-tone': tone || 'neutral' }, value ?? '—')))));
-}
-
 const labels = { online: '在线', down: '断开', pending: '连接中', unknown: '待确认', disabled: '停用' };
 export function createCircuitPanel(ctx, mode) {
   const rowsHost = h('div', { class: 'bench-lines' });
@@ -24,6 +16,8 @@ export function createCircuitPanel(ctx, mode) {
   let change = null;
   let running = false, timer = null, stamp = null, prev = null, multi = null, verdict = null;
   let pending = false, signature = '', seq = 0, lastExternalAt = 0;
+  let lastRows = [];
+  let portPrev = { ov: null };
   function publish() {
     if (running && el.isConnected) ctx.store.setState({ circuitVerdict: verdict });
     change?.();
@@ -34,18 +28,73 @@ export function createCircuitPanel(ctx, mode) {
       timer = null;
     }
   }
+  function isSseLive() {
+    return Boolean(ctx?.sse?.isConnected?.() || ctx?.store?.getState?.()?.sseStatus === 'connected');
+  }
   function nextPollDelay() {
-    if (mode === 'multiwan') return 5000;
-    if (mode === 'overview') return el.hidden ? 30000 : 12000;
-    return 12000;
+    const sseOn = isSseLive();
+    if (mode === 'multiwan') return sseOn ? 20000 : 5000;
+    if (mode === 'overview') return (el.hidden || sseOn) ? 30000 : 12000;
+    return sseOn ? 30000 : 12000;
   }
   function reset() {
     const notify = verdict !== null;
     prev = stamp = verdict = null;
     signature = '';
+    lastRows = [];
+    portPrev.ov = null;
     el.hidden = true;
     clearEl(rowsHost);
     if (notify) publish();
+  }
+  function renderRows(rows) {
+    const key = JSON.stringify(rows);
+    if (key === signature) return;
+    signature = key;
+    patchChildren(rowsHost, rows.map((r) => h('div', { class: 'bench-line', 'data-key': String(r.id), 'data-state': r.state },
+      h('b', { class: 'mono' }, r.id),
+      h('span', { class: 'mono bench-parent' }, (r.parent || '承载待确认') + ' · ' + (r.proto === 'pppoe' ? 'PPPoE' : r.proto.toUpperCase())),
+      h('span', { class: 'bench-line-status' }, labels[r.state]),
+      h('span', { class: 'mono bench-dn' }, '↓ ' + fmtBitRate(r.down)),
+      h('span', { class: 'mono bench-up' }, '↑ ' + fmtBitRate(r.up)))));
+  }
+  function applyLivePorts(ov) {
+    const ports = Array.isArray(ov?.home?.ports) ? ov.home.ports : null;
+    if (!ports || !ports.length || !lastRows.length || el.hidden || portPrev.ov === ov) return;
+    portPrev.ov = ov;
+    const curMap = new Map();
+    for (const p of ports) {
+      const nm = String(p?.name || '').trim().toLowerCase();
+      if (nm) curMap.set(nm, { rxBps: Number(p.rx_bps || 0), txBps: Number(p.tx_bps || 0) });
+    }
+    const baseCounts = new Map();
+    for (const r of lastRows) {
+      if (r.state !== 'online') continue;
+      const base = String(r.parent || '').trim().split('.')[0].toLowerCase();
+      if (base) baseCounts.set(base, (baseCounts.get(base) || 0) + 1);
+    }
+    let changed = false;
+    const nextRows = lastRows.map((r) => {
+      if (r.state !== 'online') return r;
+      const base = String(r.parent || '').trim().split('.')[0].toLowerCase();
+      // Only backfill physical port counters when this online WAN exclusively owns the physical port
+      // and the port reports positive live throughput (prevents multi-dial doubling & sysfs 0-bps clobber).
+      if (!base || baseCounts.get(base) !== 1) return r;
+      const cur = curMap.get(base);
+      if (!cur || (cur.rxBps <= 0 && cur.txBps <= 0)) return r;
+      const curSum = cur.rxBps + cur.txBps;
+      const l3Sum = (Number(r.down) > 0 ? Number(r.down) : 0) + (Number(r.up) > 0 ? Number(r.up) : 0);
+      if (l3Sum > 0 && curSum < l3Sum) return r;
+      if (r.down !== cur.rxBps || r.up !== cur.txBps) {
+        changed = true;
+        return { ...r, down: cur.rxBps, up: cur.txBps };
+      }
+      return r;
+    });
+    if (changed) {
+      lastRows = nextRows;
+      renderRows(nextRows);
+    }
   }
   function render(data, time) {
     if (!Array.isArray(data?.interfaces)) { reset(); return; }
@@ -69,18 +118,11 @@ export function createCircuitPanel(ctx, mode) {
     // A single healthy WAN is already represented by the topology. Keep
     // failed/unknown sessions and multi-WAN detail visible.
     el.hidden = !rows.length || (mode === 'overview' && rows.length === 1 && online === 1);
-    const key = JSON.stringify(rows);
-    if (key === signature) return;
-    signature = key;
+    lastRows = rows;
     label.textContent = total ? online + '/' + total + ' 在线' : '全部停用';
     gauge.hidden = !total;
     meter.style.width = (total ? 100 * online / total : 0) + '%';
-    patchChildren(rowsHost, rows.map((r) => h('div', { class: 'bench-line', 'data-key': String(r.id), 'data-state': r.state },
-      h('b', { class: 'mono' }, r.id),
-      h('span', { class: 'mono bench-parent' }, (r.parent || '承载待确认') + ' · ' + (r.proto === 'pppoe' ? 'PPPoE' : r.proto.toUpperCase())),
-      h('span', { class: 'bench-line-status' }, labels[r.state]),
-      h('span', { class: 'mono bench-dn' }, '↓ ' + fmtBitRate(r.down)),
-      h('span', { class: 'mono bench-up' }, '↑ ' + fmtBitRate(r.up)))));
+    renderRows(rows);
   }
   function scheduleNext(delayMs = nextPollDelay()) {
     clearTimer();
@@ -103,6 +145,9 @@ export function createCircuitPanel(ctx, mode) {
       seq++;
       render(data.interfaces, lastExternalAt);
       if (running && timer != null && mode !== 'interfaces') scheduleNext();
+    }
+    if (data.overview) {
+      applyLivePorts(data.overview);
     }
   }
   function pause() {

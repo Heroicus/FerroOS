@@ -23,17 +23,18 @@ export const ROUTE_TOPIC_MAP = {
   'wireless/fttr': ['fttr', 'mesh', 'clients'],
   'security/proxy': ['proxy', 'app_store'],
   'security/vpn': ['wireguard', 'vpn'],
-  'security/firewall': ['firewall', 'gate'],
+  'security/firewall': ['firewall'],
   'security/nat': ['nat'],
   'security/access': ['access'],
   'services/dhcp': ['dhcp', 'lan'],
   'services/dns': ['dns'],
   'services/access': ['portal'],
   'services/ddns': ['ddns', 'upnp'],
-  'services/gate': ['gate'],
+  'services/gate': [],
   'services/storage': ['storage'],
   'services/tools': ['tools'],
   'system/general': ['sys_general'],
+  'system/setup': [],
   'system/ota': ['sys_general'],
   'system/extensions': ['app_store'],
   'system/services': ['sys_services'],
@@ -123,7 +124,16 @@ export function extractBoardIdentity(state) {
   const hl = state.health || {};
   const ok = (...xs) => xs.map((v) => String(v || '').trim()).find((s) => s && s !== 'unknown') || '';
   const compatible = ok(ov.compatible, cap.compatible, hl.compatible);
-  const boardId = ok(ov.board_id, cap.board_id, hl.board_id, compatible.replace(/^zte,(?:zxen-)?/i, ''));
-  const model = ok(ov.home?.device?.model, cap.model, hl.model, boardId.toUpperCase()) || '设备型号待确认';
+  const boardId = ok(ov.board_id, cap.board_id, hl.board_id, compatible.replace(/^[a-z0-9_-]+,/i, ''));
+  const model = ok(
+    ov.home?.device?.model,
+    ov.sys?.model,
+    ov.sys?.board_model,
+    cap.board_name,
+    cap.model,
+    hl.model,
+    ov.home?.device?.hostname,
+    boardId ? boardId.toUpperCase() : ''
+  ) || '核心网关';
   return { board_id: boardId || 'unknown', compatible, model, capabilities: cap };
 }

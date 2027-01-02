@@ -1558,3 +1558,279 @@ fn carbon_pack_and_list_skip_disallowed_symlinks_for_both_profiles() {
     let _ = fs::remove_dir_all(&root);
     let _ = fs::remove_dir_all(&web_dst);
 }
+
+// ============================================================================
+// 8. Regressions: uid/gid roundtrip, custom keep.d geo .mmdb & sysupgrade globs
+// ============================================================================
+
+#[test]
+fn pack_and_unpack_preserve_real_uid_gid_and_ignore_unprivileged_eperm() {
+    use std::os::unix::fs::MetadataExt;
+
+    let root = build_mock_sysroot("uid-gid-roundtrip");
+    let cfg_path = root.join("etc/ferro/owned.conf");
+    write_file(&cfg_path, b"owned=1\n");
+    std::os::unix::fs::symlink("../ferro/owned.conf", root.join("etc/config/owned.link")).unwrap();
+
+    let src_meta = fs::metadata(&cfg_path).unwrap();
+    let sym_meta = fs::symlink_metadata(root.join("etc/config/owned.link")).unwrap();
+    let cur_uid = src_meta.uid() as u64;
+    let cur_gid = src_meta.gid() as u64;
+    let cur_sym_uid = sym_meta.uid() as u64;
+    let cur_sym_gid = sym_meta.gid() as u64;
+
+    // 1. Pack captures actual source uid/gid (not hardcoded 0:0).
+    let tgz = root.join("owned.tgz");
+    let opts = PackOptions {
+        sysroot: root.clone(),
+        profile: BackupProfile::WebConfig,
+        ..Default::default()
+    };
+    pack_to_file(&tgz, &opts).unwrap();
+
+    let gz_bytes = fs::read(&tgz).unwrap();
+    let tar_bytes = gunzip_bytes(&gz_bytes, 16 * 1024 * 1024).unwrap();
+    let mut reader = TarReader::new(std::io::Cursor::new(&tar_bytes));
+    let mut saw_file = false;
+    let mut saw_link = false;
+    while let Some(entry) = reader.next_entry().unwrap() {
+        let h = entry.header();
+        if h.path == "etc/ferro/owned.conf" {
+            assert_eq!(h.uid, cur_uid);
+            assert_eq!(h.gid, cur_gid);
+            saw_file = true;
+        } else if h.path == "etc/config/owned.link" {
+            assert_eq!(h.uid, cur_sym_uid);
+            assert_eq!(h.gid, cur_sym_gid);
+            saw_link = true;
+        }
+    }
+    assert!(saw_file && saw_link);
+
+    // 2. Determine an alternate supplementary group if the host user has one, so we can
+    //    prove chown/lchown restores non-default group ownership without root.
+    let alt_gid = Command::new("id")
+        .arg("-G")
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .and_then(|o| {
+            String::from_utf8_lossy(&o.stdout)
+                .split_whitespace()
+                .filter_map(|s| s.parse::<u64>().ok())
+                .find(|&g| g != cur_gid && g > 0)
+        });
+
+    let mut raw_tar = Vec::new();
+    {
+        let mut tw = TarWriter::new(&mut raw_tar);
+        tw.append_dir_with_owner("etc/", 0o755, 1_766_620_000, cur_uid, alt_gid.unwrap_or(cur_gid))
+            .unwrap();
+        tw.append_dir_with_owner(
+            "etc/ferro/",
+            0o755,
+            1_766_620_000,
+            cur_uid,
+            alt_gid.unwrap_or(cur_gid),
+        )
+        .unwrap();
+        tw.append_bytes_with_owner(
+            "etc/ferro/alt.conf",
+            0o644,
+            1_766_620_000,
+            cur_uid,
+            alt_gid.unwrap_or(cur_gid),
+            b"alt=1\n",
+        )
+        .unwrap();
+        tw.append_symlink_with_owner(
+            "etc/ferro/alt.link",
+            "alt.conf",
+            1_766_620_000,
+            cur_uid,
+            alt_gid.unwrap_or(cur_gid),
+        )
+        .unwrap();
+        // Also include foreign owner 99999:99999 to prove unprivileged unpack ignores EPERM.
+        tw.append_bytes_with_owner(
+            "etc/ferro/foreign.conf",
+            0o644,
+            1_766_620_000,
+            99_999,
+            99_999,
+            b"foreign=1\n",
+        )
+        .unwrap();
+        tw.finish().unwrap();
+    }
+    let custom_tgz = root.join("owner-restore.tgz");
+    fs::write(&custom_tgz, gzip_bytes(&raw_tar).unwrap()).unwrap();
+
+    let dst = temp_dir("uid-gid-dst");
+    let mut uopts = UnpackOptions::for_mode(UnpackMode::LiveRestore);
+    uopts.target = dst.clone();
+    uopts.sync_compat = false;
+    unpack_archive(&custom_tgz, &uopts)
+        .expect("unpack must restore permitted ownership and best-effort ignore EPERM");
+
+    assert_eq!(fs::read(dst.join("etc/ferro/foreign.conf")).unwrap(), b"foreign=1\n");
+    if let Some(expected_gid) = alt_gid {
+        let fmeta = fs::metadata(dst.join("etc/ferro/alt.conf")).unwrap();
+        let lmeta = fs::symlink_metadata(dst.join("etc/ferro/alt.link")).unwrap();
+        let dmeta = fs::metadata(dst.join("etc/ferro")).unwrap();
+        assert_eq!(fmeta.uid() as u64, cur_uid);
+        assert_eq!(fmeta.gid() as u64, expected_gid);
+        assert_eq!(lmeta.uid() as u64, cur_uid);
+        assert_eq!(lmeta.gid() as u64, expected_gid);
+        assert_eq!(dmeta.gid() as u64, expected_gid);
+    }
+
+    let _ = fs::remove_dir_all(&root);
+    let _ = fs::remove_dir_all(&dst);
+}
+
+#[test]
+fn upgrade_retains_explicit_keepd_custom_geo_mmdb_within_budget_and_records_skip() {
+    let root = build_mock_sysroot("custom-geo-keepd");
+    write_file(
+        &root.join("lib/upgrade/keep.d/custom-geo"),
+        b"/etc/mihomo/Country-custom.mmdb\n/etc/lucky/*.mmdb\n",
+    );
+    write_file(&root.join("etc/mihomo/Country-custom.mmdb"), &vec![0x4du8; 4096]);
+    write_file(&root.join("etc/lucky/GeoSite-custom.mmdb"), &vec![0x4eu8; 8192]);
+
+    // 1. Upgrade mode with ample budget: BOTH custom Geo .mmdb files preserved + hashed in manifest.
+    let up_opts = PackOptions {
+        sysroot: root.clone(),
+        profile: BackupProfile::Upgrade,
+        ..Default::default()
+    };
+    let listed = list_files(&up_opts).unwrap();
+    assert!(listed.contains(&"/etc/mihomo/Country-custom.mmdb".to_string()));
+    assert!(listed.contains(&"/etc/lucky/GeoSite-custom.mmdb".to_string()));
+
+    let up_tgz = root.join("up-geo.tgz");
+    let sum = pack_to_file(&up_tgz, &up_opts).unwrap();
+    for custom_rel in ["etc/mihomo/Country-custom.mmdb", "etc/lucky/GeoSite-custom.mmdb"] {
+        assert!(
+            sum.manifest.entries.iter().any(|e| e.path == custom_rel && e.sha256.is_some()),
+            "custom geo {custom_rel} missing from ferro-manifest entries"
+        );
+        assert!(
+            sum.pkg_manifest.geo_assets.iter().any(|g| {
+                g.path == format!("/{custom_rel}")
+                    && g.status == "preserved"
+                    && g.sha256.is_some()
+            }),
+            "custom geo {custom_rel} missing preserved geo_assets entry: {:?}",
+            sum.pkg_manifest.geo_assets
+        );
+    }
+
+    // 2. Upgrade mode over budget: custom Geo .mmdb files are NOT silently dropped; they are
+    //    recorded cleanly in `skipped` and `geo_assets` with `status = "skipped"`.
+    write_file(
+        &root.join("proc/meminfo"),
+        b"MemTotal:        131072 kB\nMemAvailable:     66000 kB\n",
+    );
+    let tight_opts = PackOptions {
+        sysroot: root.clone(),
+        profile: BackupProfile::Upgrade,
+        staged_fw_bytes: 10 * 1024 * 1024,
+        ..Default::default()
+    };
+    let tight_tgz = root.join("tight-geo.tgz");
+    let tight_sum = pack_to_file(&tight_tgz, &tight_opts).unwrap();
+    for custom_rel in ["etc/mihomo/Country-custom.mmdb", "etc/lucky/GeoSite-custom.mmdb"] {
+        let abs = format!("/{custom_rel}");
+        assert!(
+            tight_sum.manifest.skipped.iter().any(|s| s.path == abs && s.reason == "low_tmp_budget"),
+            "custom geo {abs} must record skip item when over budget"
+        );
+        assert!(
+            tight_sum.pkg_manifest.geo_assets.iter().any(|g| {
+                g.path == abs && g.status == "skipped" && g.skip_reason.as_deref() == Some("low_tmp_budget")
+            }),
+            "custom geo {abs} must record skipped geo_assets entry"
+        );
+    }
+
+    // 3. WebConfig profile keeps excluding large Geo assets cleanly while recording them.
+    let web_opts = PackOptions {
+        sysroot: root.clone(),
+        profile: BackupProfile::WebConfig,
+        ..Default::default()
+    };
+    let web_sum = pack_to_file(&root.join("web-geo.tgz"), &web_opts).unwrap();
+    assert!(web_sum.pkg_manifest.geo_assets.iter().any(|g| {
+        g.path == "/etc/mihomo/Country-custom.mmdb" && g.status == "excluded_web_backup"
+    }));
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn pack_expands_sysupgrade_conf_and_keepd_globs_before_validation() {
+    let root = build_mock_sysroot("keep-globs");
+    write_file(
+        &root.join("etc/sysupgrade.conf"),
+        b"/etc/ferro/*.conf\n/etc/ferro/node-?.json\n/etc/ferro/slot-[0-2].txt\n/etc/ferro/wild-*\n/etc/badlink-*\n",
+    );
+    write_file(
+        &root.join("lib/upgrade/keep.d/custom-globs"),
+        b"/etc/custom.d/[!9]*.yml\n/etc/sub-*/\n",
+    );
+
+    // Matching files
+    write_file(&root.join("etc/ferro/a.conf"), b"a\n");
+    write_file(&root.join("etc/ferro/b.conf"), b"b\n");
+    write_file(&root.join("etc/ferro/c.bak"), b"ignored-ext\n");
+    write_file(&root.join("etc/ferro/.hidden.conf"), b"dotfile-not-matched\n");
+    write_file(&root.join("etc/ferro/wild-.secret"), b"ok-when-prefix-matches\n");
+    write_file(&root.join("etc/ferro/node-1.json"), b"{}\n");
+    write_file(&root.join("etc/ferro/node-12.json"), b"{}\n");
+    write_file(&root.join("etc/ferro/slot-1.txt"), b"1\n");
+    write_file(&root.join("etc/ferro/slot-9.txt"), b"9\n");
+    write_file(&root.join("etc/custom.d/10-main.yml"), b"ok: true\n");
+    write_file(&root.join("etc/custom.d/90-skip.yml"), b"skip: true\n");
+    write_file(&root.join("etc/sub-alpha/deep/item.txt"), b"sub\n");
+    // File matching `sub-*` without trailing `/` must be skipped when keep rule ends with `/`
+    write_file(&root.join("etc/sub-file"), b"not-a-dir\n");
+    // Disallowed symlink matched by `/etc/badlink-*` must still be caught by policy validation
+    std::os::unix::fs::symlink("/proc/mounts", root.join("etc/badlink-proc")).unwrap();
+
+    let opts = PackOptions {
+        sysroot: root.clone(),
+        profile: BackupProfile::Upgrade,
+        ..Default::default()
+    };
+    let listed = list_files(&opts).unwrap();
+    for expected in [
+        "/etc/ferro/a.conf",
+        "/etc/ferro/b.conf",
+        "/etc/ferro/wild-.secret",
+        "/etc/ferro/node-1.json",
+        "/etc/ferro/slot-1.txt",
+        "/etc/custom.d/10-main.yml",
+        "/etc/sub-alpha/deep/item.txt",
+    ] {
+        assert!(listed.contains(&expected.to_string()), "expected {expected} in {listed:?}");
+    }
+    for unwanted in [
+        "/etc/ferro/c.bak",
+        "/etc/ferro/.hidden.conf",
+        "/etc/ferro/node-12.json",
+        "/etc/ferro/slot-9.txt",
+        "/etc/custom.d/90-skip.yml",
+        "/etc/sub-file",
+        "/etc/badlink-proc",
+    ] {
+        assert!(!listed.contains(&unwanted.to_string()), "unexpected {unwanted} in {listed:?}");
+    }
+
+    let up_tgz = root.join("glob.tgz");
+    pack_to_file(&up_tgz, &opts).unwrap();
+    verify_archive(&up_tgz, &VerifyOptions::for_mode(VerifyMode::Upgrade)).unwrap();
+
+    let _ = fs::remove_dir_all(&root);
+}

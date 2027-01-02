@@ -25,15 +25,24 @@ start_service() {
 reload_service() {
 	[ -x /usr/sbin/ferro-gate ] || return 0
 	/usr/sbin/ferro-gate sec apply >/dev/null 2>&1 || true
-	if /usr/sbin/ferro-gate needs-daemon; then
+	/usr/sbin/ferro-gate needs-daemon
+	rc=$?
+	if [ "$rc" -eq 0 ]; then
 		if pgrep -f '/usr/sbin/ferro-gate daemon' >/dev/null 2>&1; then
 			procd_send_signal ferro-gate '*' HUP 2>/dev/null || restart
 		else
 			restart
 		fi
-	else
+	elif [ "$rc" -eq 1 ]; then
 		stop
+	else
+		return 1
 	fi
+}
+
+stop_service() {
+	nft flush table inet ferro_sec >/dev/null 2>&1 || true
+	nft delete table inet ferro_sec >/dev/null 2>&1 || true
 }
 
 service_triggers() {

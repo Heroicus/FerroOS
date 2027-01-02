@@ -46,6 +46,34 @@ pub struct BtmNeighbor {
     pub phy_type: u8,
 }
 
+/// Format a 13+ byte raw 802.11k Neighbor Report hex body (`6B BSSID + 4B LE bssid_info + 1B op_class +
+/// 1B channel + 1B phy_type + optional subelements`) into hostapd `ctrl_iface` `BSS_TM_REQ` syntax:
+/// `<bssid>,0x<info:08x>,<op_class>,<channel>,<phy_type>[,<subelems>]`.
+pub fn format_btm_neighbor_from_nr_hex(nr_hex: &str) -> Option<String> {
+    let trimmed = nr_hex.trim();
+    if trimmed.len() < 26 || (trimmed.len() & 1) != 0 || !trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let mut bytes = [0u8; 13];
+    for (i, slot) in bytes.iter_mut().enumerate() {
+        *slot = u8::from_str_radix(&trimmed[i * 2..i * 2 + 2], 16).ok()?;
+    }
+    let bssid_info = u32::from_le_bytes([bytes[6], bytes[7], bytes[8], bytes[9]]);
+    let op_class = bytes[10];
+    let channel = bytes[11];
+    let phy_type = bytes[12];
+    let subelems = trimmed[26..].to_ascii_lowercase();
+    let mut out = format!(
+        "{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x},0x{bssid_info:08x},{op_class},{channel},{phy_type}",
+        bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5]
+    );
+    if !subelems.is_empty() {
+        out.push(',');
+        out.push_str(&subelems);
+    }
+    Some(out)
+}
+
 /// Parameters for an 802.11v `BSS_TM_REQ` command.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BssTmRequest {
@@ -759,5 +787,19 @@ mod tests {
 
         drop(cli);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn btm_neighbor_from_nr_hex_formats_13_bytes_and_subelems() {
+        assert_eq!(
+            format_btm_neighbor_from_nr_hex("0211223344550608260080240e").as_deref(),
+            Some("02:11:22:33:44:55,0x00260806,128,36,14")
+        );
+        assert_eq!(
+            format_btm_neighbor_from_nr_hex("AABBCCDDEEFF010203047324070301FF").as_deref(),
+            Some("aa:bb:cc:dd:ee:ff,0x04030201,115,36,7,0301ff")
+        );
+        assert_eq!(format_btm_neighbor_from_nr_hex("deadbeef"), None);
+        assert_eq!(format_btm_neighbor_from_nr_hex("zz11223344550608260080240e"), None);
     }
 }

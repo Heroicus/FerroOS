@@ -24,7 +24,7 @@
  */
 'use strict';
 
-import { readfile, writefile, open, unlink, chown, glob, access } from 'fs';
+import { readfile, writefile, open, unlink, chown, glob, access, realpath } from 'fs';
 import * as nl80211 from 'nl80211';
 import { connect } from 'ubus';
 import { cursor } from 'uci';
@@ -135,6 +135,34 @@ function radio_freqs(phys, wiphy, radio) {
 	return ret;
 }
 
+function iface_5g_links(w) {
+	const out = [];
+	if (w.iftype != nl80211.const.NL80211_IFTYPE_AP)
+		return out;
+	if (type(w.links) == 'array' || type(w.links) == 'object') {
+		for (let k, l in w.links) {
+			if (!l)
+				continue;
+			const freq = l.wiphy_freq ?? l.freq;
+			if (freq >= 5150 && freq <= 5895)
+				push(out, {
+					link_id: l.link_id ?? (+k || 0),
+					freq,
+					width: WIDTHS['' + l.channel_width] ?? 20,
+					center: l.center_freq1
+				});
+		}
+	}
+	if (!length(out) && w.wiphy_freq >= 5150 && w.wiphy_freq <= 5895)
+		push(out, {
+			link_id: null,
+			freq: w.wiphy_freq,
+			width: WIDTHS['' + w.channel_width] ?? 20,
+			center: w.center_freq1
+		});
+	return out;
+}
+
 /*
  * The 5 GHz radios with a network, by phy and radio number. A network whose
  * radar check is running is among them, one that could not start is not.
@@ -143,21 +171,38 @@ function list_aps(ifaces, phys) {
 	const ret = {};
 
 	for (let w in ifaces) {
-		if (w.iftype != nl80211.const.NL80211_IFTYPE_AP ||
-		    !(w.wiphy_freq >= 5150 && w.wiphy_freq <= 5895))
+		const links = iface_5g_links(w);
+		if (!length(links))
 			continue;
-		const m = match(w.ifname, /^phy[0-9]+\.([0-9]+)-/);
-		let radio = m ? +m[1] : null;
-		for (let i = 0; radio == null && i < 4; i++)
-			if (w.vif_radio_mask == (1 << i))
-				radio = i;
 		const phy = phy_by_index(w.wiphy);
-		ret[sprintf('%04d.%d', w.wiphy, radio ?? 0)] ??= {
-			ifname: w.ifname, phy, radio,
-			name: radio == null ? phy : `${phy}.${radio}`,
-			freq: w.wiphy_freq, width: WIDTHS['' + w.channel_width] ?? 20,
-			center: w.center_freq1, freqs: radio_freqs(phys, w.wiphy, radio)
-		};
+		const m = match(w.ifname, /^phy[0-9]+\.([0-9]+)-/);
+		const name_radio = m ? +m[1] : null;
+		for (let l in links) {
+			let radio = name_radio;
+			let freqs = null;
+			if (radio == null && w.vif_radio_mask != null) {
+				let first_bit = null;
+				for (let i = 0; i < 4; i++) {
+					if (!(w.vif_radio_mask & (1 << i)))
+						continue;
+					first_bit ??= i;
+					const cand_freqs = radio_freqs(phys, w.wiphy, i);
+					if (cand_freqs[l.freq]) {
+						radio = i;
+						freqs = cand_freqs;
+						break;
+					}
+				}
+				radio ??= first_bit;
+			}
+			freqs ??= radio_freqs(phys, w.wiphy, radio);
+			ret[sprintf('%04d.%d', w.wiphy, radio ?? 0)] ??= {
+				ifname: w.ifname, phy, radio, link: l.link_id,
+				name: radio == null ? phy : `${phy}.${radio}`,
+				freq: l.freq, width: l.width,
+				center: l.center, freqs
+			};
+		}
 	}
 	return map(sort(keys(ret)), (k) => ret[k]);
 }
@@ -244,7 +289,8 @@ function cac_left(ap, st) {
 		return 0;
 	}
 
-	const s = ubus.call(`hostapd.${ap.ifname}`, 'get_status', {});
+	const h_obj = ap.link > 0 ? `hostapd.${ap.ifname}.link${ap.link}` : `hostapd.${ap.ifname}`;
+	const s = ubus.call(h_obj, 'get_status', {});
 	if (s?.dfs?.cac_active || (s?.status == 'ENABLED' && !radar)) {
 		delete st.cac;
 		return s.dfs?.cac_active ? max(s.dfs.cac_seconds_left, 1) : 0;
@@ -256,18 +302,71 @@ function cac_left(ap, st) {
 	return st.cac.end > now ? st.cac.end - now : -1;
 }
 
-/* The wifi-device of a network */
-function wifi_dev(ifname) {
-	const st = ubus.call('network.wireless', 'status', {}) || {};
-	let ret;
+function dev_matches_phy(phy, paths) {
+	if (!phy || !paths)
+		return false;
+	const dev_real = realpath(`/sys/class/ieee80211/${phy}/device`);
+	if (!dev_real)
+		return false;
+	const list = type(paths) == 'array' ? paths : [ paths ];
+	for (let p in list) {
+		if (!p)
+			continue;
+		const base = split(p, '+')[0];
+		if (base && substr(dev_real, -length(base)) == base)
+			return true;
+	}
+	return false;
+}
 
-	for (let name, r in st)
-		if (length(filter(r.interfaces || [], (i) => i.ifname == ifname)))
-			return { name, ...r };
-	for (let name, r in st)
-		if (r.config?.band == '5g')
-			ret ??= { name, ...r };
-	return ret;
+/* The 5 GHz wifi-device of an access point (PHY/radio/band/link-aware for MLO) */
+function wifi_dev(ap) {
+	const ifname = type(ap) == 'object' ? ap.ifname : ap;
+	const phy = type(ap) == 'object' ? ap.phy : null;
+	const radio = type(ap) == 'object' ? ap.radio : null;
+	const link = type(ap) == 'object' ? ap.link : null;
+	const st = ubus.call('network.wireless', 'status', {}) || {};
+	let best = null, best_score = -1;
+
+	for (let name, r in st) {
+		const band = r.config?.band;
+		if (band && band != '5g')
+			continue;
+		if (!band && +(r.config?.channel || 0) > 0 && +(r.config?.channel || 0) < 36)
+			continue;
+
+		const if_matches = filter(r.interfaces || [], (i) => i.ifname == ifname);
+		const has_if = length(if_matches) > 0;
+		const cfg_phy = r.config?.phy;
+		const cfg_path = r.config?.path;
+		const cfg_radio = r.config?.radio;
+		const has_cfg_radio = cfg_radio != null && cfg_radio != '';
+		const phy_exact = phy && (cfg_phy == phy || (cfg_path && dev_matches_phy(phy, cfg_path)));
+		const phy_ok = !phy || (!cfg_phy && !cfg_path) || phy_exact;
+		const radio_ok = radio == null || !has_cfg_radio || +cfg_radio == radio;
+
+		if (!phy_ok || !radio_ok)
+			continue;
+
+		let score = 0;
+		if (has_if)
+			score += 100;
+		if (phy_exact)
+			score += 20;
+		if (radio != null && has_cfg_radio && +cfg_radio == radio)
+			score += 10;
+		if (link != null && length(filter(if_matches, (i) =>
+		    i.config?.mlo == true || i.config?.mlo == '1' || i.config?.mlo == 1)) > 0)
+			score += 5;
+		if (band == '5g')
+			score += 1;
+
+		if (score > best_score) {
+			best_score = score;
+			best = { name, ...r };
+		}
+	}
+	return best;
 }
 
 /* With several 5 GHz radios, do not take one because it was up first */
@@ -289,7 +388,7 @@ function dev_width(dev) {
  * the backhaul took it over. null: automatic, or not known.
  */
 function user_chan(ap) {
-	const dev = wifi_dev(ap.ifname);
+	const dev = wifi_dev(ap);
 	const ch = +(dev?.config?.channel || 0), width = dev_width(dev);
 
 	return width && ch >= 36 && ch <= 177 ? chandef(ch, width) : null;
@@ -512,7 +611,7 @@ function move_ap(ap, ch, st) {
 	if (st.moved?.freq == freq && now - st.moved.at < MOVE)
 		return 2;
 
-	const dev = wifi_dev(ap.ifname);
+	const dev = wifi_dev(ap);
 	st.dev = dev?.name;
 	st.orig ??= { freq: ap.freq, width: ap.width, center: ap.center };
 	const full = max(ap.width, st.orig.width, dev_width(dev));
@@ -534,9 +633,7 @@ function move_ap(ap, ch, st) {
 function step(c, st, bridge, locked, cache) {
 	const ifaces = dump_ifaces();
 	const mesh = find_mesh(ifaces);
-	const has_5g = length(filter(ifaces, (w) =>
-		w.iftype == nl80211.const.NL80211_IFTYPE_AP &&
-		w.wiphy_freq >= 5150 && w.wiphy_freq <= 5895)) > 0;
+	const has_5g = length(filter(ifaces, (w) => length(iface_5g_links(w)) > 0)) > 0;
 
 	if (cache && !has_5g && !mesh && !st.radio && !st.start && !st.gone && !st.dev && !st.orig) {
 		cache.idle_no5g = true;
@@ -639,7 +736,7 @@ function step(c, st, bridge, locked, cache) {
 	}
 	if (mesh)
 		remove_mesh();
-	st.dev ??= wifi_dev(ap.ifname)?.name;
+	st.dev ??= wifi_dev(ap)?.name;
 	if (!create_mesh(ap, text, bridge, locked)) {
 		say(st, 'mesh0 not created');
 		remove_mesh();
@@ -676,8 +773,7 @@ function steady_ok(c, bridge, cache) {
 		if (mesh)
 			return false;
 		for (let w in ifaces)
-			if (w.iftype == nl80211.const.NL80211_IFTYPE_AP &&
-			    w.wiphy_freq >= 5150 && w.wiphy_freq <= 5895)
+			if (length(iface_5g_links(w)) > 0)
 				return false;
 		return true;
 	}
@@ -694,13 +790,15 @@ function steady_ok(c, bridge, cache) {
 
 	let ap_ok = false;
 	for (let w in ifaces) {
-		if (w.iftype == nl80211.const.NL80211_IFTYPE_AP &&
-		    w.ifname == cache.ap_ifname && w.wiphy == cache.ap_wiphy &&
-		    w.wiphy_freq == freq &&
-		    (WIDTHS['' + w.channel_width] ?? 20) == cache.ap_width &&
-		    w.center_freq1 == cache.ap_center) {
-			ap_ok = true;
-			break;
+		if (w.ifname == cache.ap_ifname && w.wiphy == cache.ap_wiphy) {
+			for (let l in iface_5g_links(w)) {
+				if (l.freq == freq && l.width == cache.ap_width && l.center == cache.ap_center) {
+					ap_ok = true;
+					break;
+				}
+			}
+			if (ap_ok)
+				break;
 		}
 	}
 	if (!ap_ok)

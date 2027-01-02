@@ -59,9 +59,8 @@ impl Wifi7Context {
             additions.push_str("\toption dtim_period '2'\n");
         }
         let has_uapsd_long = sec.get_entry("uapsd_advertisement_enabled").is_some();
-        let need_uapsd_upgrade = !has_uapsd_long && sec.get_option("uapsd") == Some("0");
         if sec.get_entry("uapsd").is_none() && !has_uapsd_long {
-            additions.push_str("\toption uapsd '1'\n");
+            additions.push_str("\toption uapsd '0'\n");
         }
         // Before netifd starts there is no interface to verify. A partially live
         // MLD is not that case: do not claim success or restart a link in CAC.
@@ -70,7 +69,7 @@ impl Wifi7Context {
         {
             return Err("双频热点尚未就绪，请稍后重试");
         }
-        if additions.is_empty() && !need_uapsd_upgrade {
+        if additions.is_empty() {
             let settings = lowlat_settings(sec).ok_or(INVALID)?;
             if self.state.active && !hostapd_lowlat_matches(settings) {
                 return Err("热点运行参数与配置不一致，请稍后重试");
@@ -82,13 +81,11 @@ impl Wifi7Context {
         let original = self.plan.snapshot_bytes.clone();
         let mut text = String::from_utf8(original.clone()).map_err(|_| INVALID)?;
         let mut headers = 0;
-        let mut sec_start = 0;
         let mut end = 0;
         let mut found_start = false;
         for line in text.split_inclusive('\n') {
             if line.split_ascii_whitespace().next() == Some("config") {
                 if headers == idx {
-                    sec_start = end;
                     found_start = true;
                 } else if headers == idx + 1 {
                     break;
@@ -99,44 +96,6 @@ impl Wifi7Context {
         }
         if !found_start {
             return Err(INVALID);
-        }
-        if need_uapsd_upgrade {
-            let mut updated_section = String::with_capacity(end - sec_start);
-            let mut replaced = false;
-            for line in text[sec_start..end].split_inclusive('\n') {
-                if !replaced {
-                    let mut parts = line.split_ascii_whitespace();
-                    if let (Some("option"), Some(key_tok)) = (parts.next(), parts.next()) {
-                        if matches!(key_tok, "uapsd" | "'uapsd'" | "\"uapsd\"") {
-                            if let Some(key_pos) = line.find(key_tok) {
-                                let (prefix, rest) = line.split_at(key_pos + key_tok.len());
-                                if let Some(val_off) = rest.find('0') {
-                                    let (gap, tail) = rest.split_at(val_off);
-                                    let q = gap.trim_start_matches([' ', '\t']);
-                                    let valid_quote = q.is_empty()
-                                        || (q == "'" && tail.starts_with("0'"))
-                                        || (q == "\"" && tail.starts_with("0\""));
-                                    if gap.starts_with([' ', '\t']) && valid_quote {
-                                        updated_section.push_str(prefix);
-                                        updated_section.push_str(gap);
-                                        updated_section.push('1');
-                                        updated_section.push_str(&tail[1..]);
-                                        replaced = true;
-                                        continue;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-                updated_section.push_str(line);
-            }
-            if !replaced {
-                return Err(INVALID);
-            }
-            let delta = updated_section.len() as isize - (end - sec_start) as isize;
-            text.replace_range(sec_start..end, &updated_section);
-            end = (end as isize + delta) as usize;
         }
         if !additions.is_empty() {
             if !text[..end].ends_with('\n') {

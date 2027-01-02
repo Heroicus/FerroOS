@@ -562,17 +562,17 @@ impl FttrSystemOps for SysFttrOps {
         let cfg_dir = root_prefix.join("etc/config");
         fs::create_dir_all(&cfg_dir)?;
 
-        // Mark zmesh global role=agent & fttr_slave=1
+        // Mark zmesh global role=agent & fttr_slave=1 (matching `config zmesh 'global'` or `config global`)
         let zmesh_path = cfg_dir.join("zmesh");
         let zmesh_raw = fs::read_to_string(&zmesh_path).unwrap_or_default();
         let mut zmesh_doc = UciDocument::parse(&zmesh_raw);
-        if let Some(sec) = zmesh_doc.find_section_mut("global", "global") {
+        if let Some(sec) = zmesh_doc.find_zmesh_global_mut() {
             sec.set_opt("role", "agent");
             sec.set_opt("fttr_slave", "1");
             sec.set_opt("enabled", "1");
             sec.set_opt("bridge", bridge);
         } else {
-            let mut sec = super::backend_zwrt::UciSection::new("global", "global");
+            let mut sec = super::backend_zwrt::UciSection::new("zmesh", "global");
             sec.set_opt("role", "agent");
             sec.set_opt("fttr_slave", "1");
             sec.set_opt("enabled", "1");
@@ -707,10 +707,7 @@ fn read_uci_doc(root_prefix: &Path, cfg_name: &str) -> Option<UciDocument> {
 fn read_mesh_opt(root_prefix: &Path, key: &str) -> Option<String> {
     for cfg in ["zmesh", "zte_mesh"] {
         if let Some(doc) = read_uci_doc(root_prefix, cfg) {
-            if let Some(sec) = doc
-                .find_section("global", "global")
-                .or_else(|| doc.sections.iter().find(|s| s.sec_type == "global"))
-            {
+            if let Some(sec) = doc.find_zmesh_global() {
                 if let Some(v) = sec.opt(key) {
                     if !v.is_empty() {
                         return Some(v.to_string());
@@ -765,10 +762,7 @@ pub fn evaluate_l0_yield(root_prefix: &Path) -> GateVerdict {
     // 3. Local Mesh Controller active yield
     for cfg in ["zmesh", "zte_mesh"] {
         if let Some(doc) = read_uci_doc(root_prefix, cfg) {
-            if let Some(sec) = doc
-                .find_section("global", "global")
-                .or_else(|| doc.sections.iter().find(|s| s.sec_type == "global"))
-            {
+            if let Some(sec) = doc.find_zmesh_global() {
                 let enabled = sec.opt_bool("enabled");
                 let role = sec.opt("role").unwrap_or("controller");
                 let fttr_master = sec.opt_bool("fttr_master");

@@ -171,13 +171,13 @@ function buildScheduledRebootCard(ctx, initData, readOnly, opts = {}) {
     }
   }
 
-  const head = h('div', { class: 'spread', style: { width: '100%' } },
-    h('div', { class: 'row', style: { gap: '8px' } }, h('h3', null, '定时重启快捷设置'), badge),
+  const head = h('div', { class: 'spread w-full' },
+    h('div', { class: 'row' }, h('h3', null, '定时重启快捷设置'), badge),
     saveBtn);
 
   const card = renderCard(
     head,
-    h('div', { class: 'stack', style: { gap: '12px' } },
+    h('div', { class: 'stack' },
       errHost,
       renderSwitchRow('启用定时重启', '按计划周期自动重启设备释放内存与连接表，不影响其他自定义计划任务', enChk),
       fieldsGrid,

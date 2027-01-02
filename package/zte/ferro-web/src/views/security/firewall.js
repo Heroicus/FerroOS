@@ -2,12 +2,13 @@
 // FerroOS 6.5.0 Firewall Workbench: 8+4 Rules/Zones/SNAT + Global Policy, LAN Guard, ALG & Kernel IPS/Knock
 
 import { readout } from '../../lib/readout.js';
+import { hasHwOffload, hasFlowOffload } from '../../lib/caps.js';
 import {
   h, clearEl, renderButton as mkBtn, renderModalActions as mkFoot,
-  renderBadge, renderCard, renderDataTable,
+  renderBadge, renderCard, renderDataTable, renderEmptyState,
 } from '../../lib/ui-kit.js';
 import {
-  LONG_OPTS, SEC_API, ACT_BTN_STYLE, isReplay, errMsg, muted,
+  LONG_OPTS, SEC_API, isReplay, errMsg, muted,
   stk, fgrid, rowBox, spread, warn, sBtn, subBtn, headB, symTabs,
   telGrid, mIn, validIpv4, validIpv4OrCidr, validPortSpec, validSafeName,
   mkField, mkHead, mkInput, mkSelect, mkSwitch, confirmModal,
@@ -170,6 +171,9 @@ export async function renderFirewallView(ctx, subRoute = '') {
 
   const { host, refresh } = createRevMount(async (reload) => {
     const rp = isReplay(ctx);
+    const caps = ctx?.board?.capabilities || ctx?.store?.getState?.()?.capabilities || {};
+    const hwOffloadAvail = hasHwOffload(caps);
+    const flowOffloadAvail = hasFlowOffload(caps);
     const [fwRes, rRes] = await Promise.allSettled([ctx.api.get(`${SEC_API}firewall`), ctx.api.get(`${SEC_API}rules`)]);
     if (fwRes.status === 'rejected' && rRes.status === 'rejected') return renderLoadError('防火墙加载失败', fwRes.reason, reload);
     localDirty = false;
@@ -182,17 +186,48 @@ export async function renderFirewallView(ctx, subRoute = '') {
     const rOk = rRes.status === 'fulfilled';
     const rules = rOk ? (rRes.value?.rules || []) : [];
     const enR = rules.filter((r) => r.enabled !== false).length;
+    const pCn = (v) => ({ ACCEPT: '允许', REJECT: '拦截', DROP: '丢弃' }[String(v || '').toUpperCase()] || v);
+    const isProtected = def.input !== 'ACCEPT' || def.forward !== 'ACCEPT';
 
     const kpiRow = telGrid([
-      !fw ? ['流量转发加速', '—', '读取异常', 'warn'] : ['流量转发加速', def.hw ? '硬件加速已开启' : def.sw ? '软件快速转发' : '常规状态检测', def.hw ? '硬件流表协同卸载运行中' : def.sw ? '内核快速转发已启用' : '逐包软件防火墙检测', def.hw ? 'ok' : def.sw ? 'info' : 'neutral'],
-      !fw ? ['默认安全策略', '—', '读取异常', 'warn'] : ['默认安全策略', `入站 ${def.input} / 转发 ${def.forward}`, `出站 ${def.output} · SYN 防护 ${def.syn ? '已开启' : '已关闭'}`, def.syn ? 'ok' : 'neutral'],
-      ['安全规则与 NAT', rOk ? `${enR} / ${rules.length} 条生效` : '读取异常', !fw ? '区域与 NAT 未上报' : `${zones.length} 个区域 · ${snat.length} 条 SNAT · FullCone ${def.fc ? '开启' : '关闭'}`, rOk ? 'info' : 'warn'],
+      !fw
+        ? ['流量转发加速', '—', '读取异常', 'warn']
+        : [
+            '流量转发加速',
+            h('span', { class: 'nowrap' }, def.hw && hwOffloadAvail ? '硬件加速已开启' : def.sw ? '软件快速转发' : '常规状态检测'),
+            h('span', { class: 'nowrap' }, def.hw && hwOffloadAvail ? '硬件流表协同卸载' : def.sw ? '内核快速转发已启' : '逐包软件防火墙检测'),
+            def.hw && hwOffloadAvail ? 'ok' : def.sw ? 'info' : 'neutral',
+          ],
+      !fw
+        ? ['默认安全策略', '—', '读取异常', 'warn']
+        : [
+            '默认安全策略',
+            h('span', { class: 'nowrap' }, isProtected ? '外网入站防护中' : '全通宽松模式'),
+            h('span', { class: 'row-xs' },
+              h('span', { class: 'nowrap' }, `入站 ${pCn(def.input)} · 转发 ${pCn(def.forward)}`),
+              h('span', { class: 't-muted' }, '·'),
+              h('span', { class: 'nowrap' }, `SYN 防护 ${def.syn ? '已开启' : '已关闭'}`)),
+            def.syn ? 'ok' : 'neutral',
+          ],
+      [
+        '安全规则与 NAT',
+        rOk ? h('span', { class: 'nowrap' }, `${enR} / ${rules.length} 条生效`) : '读取异常',
+        !fw
+          ? '区域与 NAT 未上报'
+          : h('span', { class: 'row-xs' },
+              h('span', { class: 'nowrap' }, `${zones.length} 个区域`),
+              h('span', { class: 't-muted' }, '·'),
+              h('span', { class: 'nowrap' }, `${snat.length} 条 SNAT`),
+              h('span', { class: 't-muted' }, '·'),
+              h('span', { class: 'nowrap' }, def.fc ? '游戏 NAT 开放' : '标准 NAT')),
+        rOk ? 'info' : 'warn',
+      ],
     ], 3);
 
-    const swF = mkSwitch('软件快速转发卸载', '对已建立连接跳过重复协议栈检查', def.sw, (c) => { if (!c) hwF.chk.checked = false; }, rp);
+    const swF = mkSwitch(hwOffloadAvail ? '软件快速转发卸载' : 'Linux 流表快速转发', '对已建立连接跳过重复协议栈检查，大幅提升吞吐', def.sw, (c) => { if (!c) hwF.chk.checked = false; }, rp);
     const hwF = mkSwitch('硬件流量加速卸载', '将成熟连接下发至硬件流表实现线速转发', def.hw, (c) => { if (c) swF.chk.checked = true; }, rp);
-    const synS = mkSwitch('SYN 洪水攻击防护', '自动抑制异常高频 TCP 半连接探测', def.syn, null, rp);
-    const fcS = mkSwitch('FullCone 全锥形 NAT', '改善主机游戏联机与语音 P2P 穿透成功率', def.fc, null, rp);
+    const synS = mkSwitch('防网络洪水攻击 (SYN Flood)', '自动抑制异常高频 TCP 半连接探测与恶意扫描', def.syn, null, rp);
+    const fcS = mkSwitch('游戏联机 NAT 开放优化 (FullCone)', '改善主机游戏联机与语音 P2P 穿透成功率', def.fc, null, rp);
     const inS = mkSelect(POLICY_OPTS, def.input, { disabled: rp });
     const outS = mkSelect(POLICY_OPTS, def.output, { disabled: rp });
     const fwdS = mkSelect(POLICY_OPTS, def.forward, { disabled: rp });
@@ -201,7 +236,7 @@ export async function renderFirewallView(ctx, subRoute = '') {
     const gCard = fw
       ? renderCard(
         mkHead(
-          headB('全局安全防护与硬件加速策略', def.hw ? 'ok' : def.sw ? 'info' : 'muted', def.hw ? '硬件加速' : def.sw ? '软件加速' : '标准检测', def.hw)
+          headB('全局安全防护与硬件加速策略', def.hw && hwOffloadAvail ? 'ok' : def.sw ? 'info' : 'muted', def.hw && hwOffloadAvail ? '硬件加速' : def.sw ? '软件加速' : '标准检测', def.hw && hwOffloadAvail)
         ),
         h('form', {
           class: 'stack',
@@ -210,13 +245,15 @@ export async function renderFirewallView(ctx, subRoute = '') {
           onSubmit: async (ev) => {
             ev.preventDefault();
             await track(() => postAct(ctx, `${SEC_API}firewall`, {
-              action: 'update_defaults', flow_offloading: swF.chk.checked, flow_offloading_hw: hwF.chk.checked,
+              action: 'update_defaults', flow_offloading: swF.chk.checked, flow_offloading_hw: hwOffloadAvail ? hwF.chk.checked : false,
               synflood_protect: synS.chk.checked, fullcone: fcS.chk.checked, input: inS.value, output: outS.value, forward: fwdS.value,
             }, '全局防火墙策略已保存', reload, saveB));
           },
         },
-        stk(hwF.row, swF.row, synS.row, fcS.row),
-        fgrid(mkField('默认入站策略', inS), mkField('默认出站策略', outS), mkField('默认跨区转发策略', fwdS)),
+        stk(hwOffloadAvail ? hwF.row : null, flowOffloadAvail ? swF.row : null, synS.row, fcS.row),
+        h('details', { class: 'adv-disclosure' },
+          h('summary', null, `高级默认区域策略（入站 ${pCn(def.input)} · 出站 ${pCn(def.output)} · 转发 ${pCn(def.forward)}）`),
+          fgrid(mkField('默认入站策略', inS), mkField('默认出站策略', outS), mkField('默认跨区转发策略', fwdS))),
         spread(muted('自定义规则优先于加速流表准入执行。'), saveB))
       )
       : renderLoadError('防火墙全局策略加载失败', fwRes.reason, reload);
@@ -247,7 +284,7 @@ export async function renderFirewallView(ctx, subRoute = '') {
         subHost.appendChild(rOk ? renderCard(headNode, tableFinder(vs, `fwFilter_${subTab}`, '筛选通信规则、端口或动作', [
           { label: '规则名称', render: (r) => h('strong', null, r.name || r.id || '--') },
           { label: '流量方向', render: (r) => h('span', { class: 'sec-flow' }, zoneTag(r.src), h('span', { class: 't-muted' }, '→'), zoneTag(r.dest)) },
-          { label: '协议', mono: true, render: (r) => h('span', { class: 'sec-chip' }, protoLbl(r.proto)) },
+          { label: '协议', mono: true, render: (r) => h('span', { class: 'sec-chip nowrap' }, protoLbl(r.proto)) },
           { label: '目标端口', mono: true, render: (r) => r.dest_port || '全部端口' },
           { label: '动作', render: (r) => policyB(r.target) },
           toggleCell(ctx, `${SEC_API}rules`, (r, next) => ({ action: 'edit', id: r.id || r.name, name: r.name || r.id, src: String(r.src ?? ''), dest: String(r.dest ?? ''), proto: r.proto || 'all', family: r.family || '', dest_port: r.dest_port || '', target: r.target || 'ACCEPT', enabled: next }), (r) => `规则「${r.name || r.id}」`, reload, rp, track),
@@ -256,7 +293,7 @@ export async function renderFirewallView(ctx, subRoute = '') {
             render: (r) => editDel(() => openRuleModal(ctx, r, zones, reload, track), sBtn('删除', 'btn-sm btn-danger', () => confirmModal(ctx, {
               title: '删除通信规则', message: `确定删除「${r.name || r.id}」吗？`,
               onConfirm: () => track(async () => { const id = r.id || r.name; await ctx.api.del(`${SEC_API}rules?id=${encodeURIComponent(id)}`, { id, name: r.name || id, action: 'delete' }, LONG_OPTS); ctx.store.toast(`已删除 ${r.name || id}`, 'ok'); await reload(); }),
-            }), rp, { style: ACT_BTN_STYLE }), rp),
+            }), rp), rp),
           },
         ], rules, '暂无自定义防火墙通信规则')) : renderLoadError('通信规则加载失败', rRes.reason, reload));
       } else if (subTab === 'zones') {
@@ -266,13 +303,13 @@ export async function renderFirewallView(ctx, subRoute = '') {
           { label: '出站', render: (r) => policyB(r.output) },
           { label: '转发', render: (r) => policyB(r.forward) },
           { label: 'NAT / MSS', render: (r) => rowBox(6, renderBadge(r.masq ? 'ok' : 'muted', r.masq ? 'NAT 开' : 'NAT 关'), renderBadge(r.mtu_fix ? 'info' : 'muted', r.mtu_fix ? 'MSS 开' : 'MSS 关')) },
-          { label: '操作', align: 'right', render: (r) => rightOps(sBtn('编辑', 'btn-sm', () => openZoneModal(ctx, r, reload, track), rp, { style: ACT_BTN_STYLE })) },
+          { label: '操作', align: 'right', render: (r) => rightOps(sBtn('编辑', 'btn-sm', () => openZoneModal(ctx, r, reload, track), rp)) },
         ], zones, '暂无安全区域')));
       } else {
         subHost.appendChild(renderCard(headNode, tableFinder(vs, `fwFilter_${subTab}`, '筛选 SNAT 规则', [
           { label: '规则名称', render: (r) => h('strong', null, r.name || r.id || '--') },
           { label: '出站区域', render: (r) => zoneTag(r.src || 'wan') },
-          { label: '协议', mono: true, render: (r) => h('span', { class: 'sec-chip' }, protoLbl(r.proto || 'all')) },
+          { label: '协议', mono: true, render: (r) => h('span', { class: 'sec-chip nowrap' }, protoLbl(r.proto || 'all')) },
           { label: '源 → 目标', mono: true, render: (r) => `${r.src_ip || '任意'} → ${r.dest_ip || '任意'}` },
           { label: '转换方式', render: (r) => rowBox(6, renderBadge(r.target === 'MASQUERADE' ? 'ok' : 'info', r.target || 'SNAT'), r.snat_ip ? h('span', { class: 'mono t-caption' }, `${r.snat_ip}${r.snat_port ? `:${r.snat_port}` : ''}`) : null) },
           toggleCell(ctx, `${SEC_API}firewall`, (r, next) => ({ action: 'edit_snat', id: r.id || r.name, name: r.name || r.id, src: r.src || 'wan', proto: r.proto || 'all', src_ip: r.src_ip || '', dest_ip: r.dest_ip || '', target: r.target || 'SNAT', snat_ip: r.snat_ip || '', snat_port: r.snat_port || '', enabled: next }), (r) => `SNAT「${r.name || r.id}」`, reload, rp, track),
@@ -331,7 +368,7 @@ export async function renderFirewallView(ctx, subRoute = '') {
         bodyHost.appendChild(gateSec.el);
         loadGateSecOnce();
       } else {
-        bodyHost.appendChild(h('div', { class: 'empty-box' }, '正在加载入侵防护与敲门模块…'));
+        bodyHost.appendChild(renderEmptyState('正在加载入侵防护与敲门模块…', '正在初始化防护引擎与封禁策略', null, { icon: 'shield' }));
         ensureGateSec().then((gs) => {
           if (disposed || topTab !== 'ips') return;
           clearEl(bodyHost);

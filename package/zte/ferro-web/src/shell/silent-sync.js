@@ -156,22 +156,30 @@ export function createSilentSyncController({
     return false;
   }
 
-  function syncBackgroundInert(targets, active) {
-    const next = Boolean(active);
+  function setElInert(el, on) {
+    if (!el) return;
+    if (on) {
+      el.inert = true;
+      el.setAttribute?.('inert', '');
+      el.setAttribute?.('aria-hidden', 'true');
+    } else {
+      el.inert = false;
+      el.removeAttribute?.('inert');
+      el.removeAttribute?.('aria-hidden');
+    }
+  }
+
+  function syncBackgroundInert(targets, active, allManaged = null) {
+    const activeList = Array.isArray(targets) ? targets.filter(Boolean) : [];
+    const next = Boolean(active) && activeList.length > 0;
     if (next && !backgroundInert && typeof document !== 'undefined') {
       savedFocusEl = document.activeElement || null;
     }
-    for (const el of targets) {
+    const activeSet = new Set(next ? activeList : []);
+    const universe = new Set([...(Array.isArray(allManaged) ? allManaged : []), ...activeList]);
+    for (const el of universe) {
       if (!el) continue;
-      if (next) {
-        el.inert = true;
-        el.setAttribute?.('inert', '');
-        el.setAttribute?.('aria-hidden', 'true');
-      } else {
-        el.inert = false;
-        el.removeAttribute?.('inert');
-        el.removeAttribute?.('aria-hidden');
-      }
+      setElInert(el, activeSet.has(el));
     }
     if (!next && backgroundInert) {
       const target = savedFocusEl;

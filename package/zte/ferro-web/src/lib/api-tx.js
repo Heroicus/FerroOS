@@ -3,7 +3,7 @@
 
 const DEFAULT_TX_TIMEOUT_S = 90;
 const TX_PENDING_PHASES = new Set(['pending', 'pending_confirm', 'applied']);
-export const TX_FAILED_PHASES = new Set(['reload_failed', 'rollback_failed']);
+const TX_FAILED_PHASES = new Set(['reload_failed', 'rollback_failed']);
 export const TX_EXPLICIT_TERMINAL_PHASES = new Set([
   'confirmed',
   'rolled_back',
@@ -259,11 +259,15 @@ export function normalizeTxPayload(raw) {
   );
 
   const base = nested ? { ...nested } : { ...raw };
+  if (pending && !nested && Object.hasOwn(base, 'message') && raw.message !== undefined && base.message === raw.message) {
+    delete base.message;
+  }
   if (nested) {
     for (const metaKey of [
       'head_gen', 'pending_gen', 'generation', 'head_generation', 'drift_detected', 'head_valid', 'txguard_state',
       'summary', 'reason', 'label', 'action', 'files', 'changed_keys', 'changes', 'message',
     ]) {
+      if (pending && metaKey === 'message') continue;
       if (base[metaKey] === undefined && raw[metaKey] !== undefined) base[metaKey] = raw[metaKey];
     }
   }
@@ -333,9 +337,36 @@ const TX_FILE_LABELS = Object.freeze({
   mwan3: '多线路由配置 (mwan3)',
   system: '系统基础配置 (system)',
   ipsec: 'IPsec 网关配置 (ipsec)',
+  ipsec_gw: 'IPsec 网关配置 (ipsec_gw)',
+  'sqm-npu': 'NPU 流控配置 (sqm-npu)',
+  zmesh: 'ZMesh 组网配置 (zmesh)',
 });
 
 const TX_SENSITIVE_KEY_RE = /(?:pass|pwd|secret|token|psk|auth|cookie|csrf|private|key$|密码|密钥|口令|令牌|私钥)/i;
+
+export function extractTxChangedKeys(body) {
+  if (!body || typeof body !== 'object' || Array.isArray(body)) return [];
+  const keys = [];
+  const seen = new Set();
+  const pushKey = (rawKey) => {
+    const k = safeText(rawKey, 48);
+    if (!k) return;
+    if (k.toLowerCase() === 'action' || TX_SENSITIVE_KEY_RE.test(k)) return;
+    if (!seen.has(k)) {
+      seen.add(k);
+      keys.push(k);
+    }
+  };
+  for (const [k, v] of Object.entries(body)) {
+    if (v === undefined || v === null || v === '') continue;
+    if (k === 'ssid_patch' && v && typeof v === 'object' && !Array.isArray(v)) {
+      for (const sk of Object.keys(v)) pushKey(sk);
+      continue;
+    }
+    pushKey(k);
+  }
+  return keys;
+}
 
 function safeText(v, maxLen = 96) {
   const s = String(v ?? '').trim();
@@ -394,7 +425,7 @@ export function describeTxMutation(pathOnly, body) {
   }
   if (p === '/api/wan/mode') {
     const mode = String(b.mode || '').toLowerCase();
-    return mode === 'bridge' ? '切换光猫为桥接模式' : mode === 'router' ? '切换光猫为路由拨号模式' : '切换光猫工作模式';
+    return mode === 'bridge' ? '切换网关为桥接模式' : mode === 'router' ? '切换网关为路由拨号模式' : '切换网关工作模式';
   }
   if (p === '/api/wan/multiwan') return '修改多线路由与宽带负载均衡策略';
   if (p === '/api/wan/port-vlan') return '修改物理网口 VLAN 划分矩阵';

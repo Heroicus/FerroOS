@@ -49,7 +49,7 @@ Subject: [PATCH] AP: prefer a ready 5 GHz MLD partner on first discovery only
  	u8 mld_id;
 --- a/src/ap/hostapd.h
 +++ b/src/ap/hostapd.h
-@@ -199,6 +199,16 @@
+@@ -199,6 +199,17 @@
  		u64 bss_transition_response_rx;
  	} wnm;
  };
@@ -57,6 +57,7 @@ Subject: [PATCH] AP: prefer a ready 5 GHz MLD partner on first discovery only
 +#ifdef CONFIG_IEEE80211BE
 +struct mlo_probe_state {
 +	struct {
++		struct os_reltime first_seen;
 +		struct os_reltime until;
 +		u8 addr[ETH_ALEN];
 +	} grace[32];
@@ -66,7 +67,7 @@ Subject: [PATCH] AP: prefer a ready 5 GHz MLD partner on first discovery only
  
  /**
   * struct hostapd_data - hostapd per-BSS data structure
-@@ -533,6 +543,7 @@
+@@ -533,6 +544,7 @@
  	struct hostapd_mld *mld;
  	struct dl_list link;
  	u8 mld_link_id;
@@ -76,7 +77,7 @@ Subject: [PATCH] AP: prefer a ready 5 GHz MLD partner on first discovery only
  	struct mld_link_info partner_links[MAX_NUM_MLD_LINKS];
 --- a/src/ap/beacon.c
 +++ b/src/ap/beacon.c
-@@ -1428,6 +1428,79 @@
+@@ -1428,6 +1428,83 @@
  
  
  #ifdef CONFIG_IEEE80211BE
@@ -107,7 +108,7 @@ Subject: [PATCH] AP: prefer a ready 5 GHz MLD partner on first discovery only
 +{
 +	struct mlo_probe_state *state = &hapd->mlo_probe;
 +	const u8 *addr = mgmt->sa;
-+	struct os_reltime now;
++	struct os_reltime now, age;
 +	size_t i, slot = ARRAY_SIZE(state->grace);
 +
 +	/* Never withhold a directed or missing-link profile response. */
@@ -138,6 +139,9 @@ Subject: [PATCH] AP: prefer a ready 5 GHz MLD partner on first discovery only
 +		} else if (ether_addr_equal(addr, state->grace[i].addr)) {
 +			state->grace[i].until = now;
 +			state->grace[i].until.sec += 120;
++			os_reltime_sub(&now, &state->grace[i].first_seen, &age);
++			if (age.sec < 0 || (age.sec == 0 && age.usec <= 350000))
++				return true;
 +			state->fallback_admit++;
 +			return false;
 +		}
@@ -145,6 +149,7 @@ Subject: [PATCH] AP: prefer a ready 5 GHz MLD partner on first discovery only
 +	if (slot == ARRAY_SIZE(state->grace))
 +		return false;
 +
++	state->grace[slot].first_seen = now;
 +	now.sec += 120;
 +	state->grace[slot].until = now;
 +	os_memcpy(state->grace[slot].addr, addr, ETH_ALEN);
@@ -156,7 +161,7 @@ Subject: [PATCH] AP: prefer a ready 5 GHz MLD partner on first discovery only
  static bool parse_ml_probe_req(const struct ieee80211_eht_ml *ml, size_t ml_len,
  			       int *mld_id, u16 *links)
  {
-@@ -1533,6 +1606,7 @@
+@@ -1533,6 +1610,7 @@
  #ifdef CONFIG_IEEE80211BE
  	int mld_id;
  	u16 links;
@@ -164,7 +169,7 @@ Subject: [PATCH] AP: prefer a ready 5 GHz MLD partner on first discovery only
  #endif /* CONFIG_IEEE80211BE */
  	struct hostapd_ubus_request req = {
  		.type = HOSTAPD_UBUS_PROBE_REQ,
-@@ -1816,9 +1890,15 @@
+@@ -1816,9 +1894,15 @@
  	os_memset(&params, 0, sizeof(params));
  
  #ifdef CONFIG_IEEE80211BE

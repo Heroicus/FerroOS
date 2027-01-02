@@ -8,6 +8,7 @@ import {
   renderField as fld, renderTabs as tabs,
 } from '../../lib/ui-kit.js';
 import { clientBand, clientStandard, hasSignal, isWifi, isWired } from '../../lib/client-access.js';
+import { hasHwRateSlots } from '../../lib/caps.js';
 import { openClientPolicy, setAppPolicyEnabled, deleteAppPolicy } from '../../lib/app-policy-api.js';
 import {
   arr, nMac, lMac, okMac, errTxt, el, B, rOps, dot, two, col,
@@ -59,6 +60,8 @@ export function renderInfoTabPane(ctx, s, c, { rep, repFn, closedRef, draft, edi
     }))
     : el('div', 'spread', el('span', 'hint', '暂无分组'), B('创建分组 →', 'btn-sm btn-ghost', () => { ctx.store.closeDrawer(); ctx.store.navigate('clients/policy'); }));
 
+  const capsInfo = ctx?.board?.capabilities || ctx?.store?.getState?.()?.overview?.capabilities || {};
+  const hwRateInfo = hasHwRateSlots(capsInfo);
   const srcLbl = { custom: '自定义备注', mdns: 'mDNS / Bonjour', ssdp: 'UPnP / SSDP', dhcp: 'DHCP 主机名', netbios: 'NetBIOS', dhcp_fp: 'DHCP 指纹', oui: '厂商识别' }[c.name_source] || c.name_source || '';
   const cleanPort = c.online !== false && c.port_label && String(c.port_label).toLowerCase() !== 'br-lan' ? c.port_label : '';
   const cleanIface = c.online === false ? '暂无连接' : (c.interface && String(c.interface).toLowerCase() !== 'br-lan' ? c.interface : '--');
@@ -74,7 +77,7 @@ export function renderInfoTabPane(ctx, s, c, { rep, repFn, closedRef, draft, edi
     ...(clientStandard(c) ? [[c.online === false ? '上次无线协议' : '无线协议', clientStandard(c), 1]] : []),
     ...(c.via_mesh && c.mesh_node ? [['所属 Mesh 节点', c.mesh_node, 1]] : []),
     ['无线信号', c.online === false ? '已离线' : hasSignal(c) ? `${c.signal_dbm} dBm${c.noise_dbm != null ? ` · 底噪 ${c.noise_dbm} dBm` : ''}${c.snr != null ? ` · SNR ${c.snr} dB` : ''}` : isWifi(c) ? '已关联' : isWired(c) ? '有线直连' : '--', 0],
-    ['限速槽位', c.hw_slot_index != null ? `#${c.hw_slot_index}` : isLim(c) ? '待同步' : '未占用', 1],
+    [hwRateInfo ? '限速槽位' : '限速状态', hwRateInfo ? (c.hw_slot_index != null ? `#${c.hw_slot_index}` : isLim(c) ? '待同步' : '未占用') : (isLim(c) ? fmtPair(c.upload_bit_s, c.download_bit_s) : '未限速'), 1],
     ['租约剩余', c.lease_expiry > 0 ? fmtDuration(Math.max(0, c.lease_expiry - Math.floor(Date.now() / 1000))) : '--', 1],
   ];
 
@@ -110,15 +113,19 @@ export function renderLimitTabPane(ctx, s, c, { rep, draft, afterSave, note }) {
   const sCl = B(cl ? '编辑上限' : '设置上限', '', () => openConnLimitModal(ctx, s.clients, cl, afterSave('conn'), c, draft), rep);
   const dCl = cl ? B('取消限制', 'btn-danger btn-sm', () => removeConnLimit(ctx, cl.id, afterSave('conn'), dCl), rep) : null;
 
-  const knownMax = Number(s.limitsMax || 0) > 0;
-  const slots = s.hasLimits ? (knownMax ? `已用 ${s.limitsUsed}/${s.limitsMax} 槽位` : `已用 ${s.limitsUsed} 槽（上限待确认）`) : '槽位待确认';
+  const caps = ctx?.board?.capabilities || ctx?.store?.getState?.()?.overview?.capabilities || {};
+  const hwRate = hasHwRateSlots(caps);
+  const knownMax = hwRate && Number(s.limitsMax || 0) > 0;
+  const slots = s.hasLimits
+    ? (hwRate ? (knownMax ? `已用 ${s.limitsUsed}/${s.limitsMax} 槽位` : `已用 ${s.limitsUsed} 槽（不限）`) : `${s.limitsUsed} 条 · 软件队列不限槽`)
+    : (hwRate ? '硬件队列就绪' : '软件队列不限槽');
   const rate = c.limit_error ? `限速异常 (${c.limit_error})` : lim
-    ? `${c.hw_slot_index != null ? `槽位 #${c.hw_slot_index}` : '已限速'} · ${fmtPair(c.upload_bit_s, c.download_bit_s)}`
-    : `未限速 · ${slots}`;
+    ? `${hwRate && c.hw_slot_index != null ? `槽位 #${c.hw_slot_index}` : '已限速'} · ${fmtPair(c.upload_bit_s, c.download_bit_s)}`
+    : `${hwRate ? '未限速 · ' : ''}${slots}`;
 
   return el('div', 'stack',
     el('div', 'stack soft-panel',
-      el('div', 'spread', el('strong', 0, '单机硬件限速'),
+      el('div', 'spread', el('strong', 0, hwRate ? '单机硬件限速' : '带宽限速规则'),
         bdg(c.limit_error ? 'danger' : lim && c.limit_programmed === false ? 'warn' : 'info', rate)),
       rOps(clrBtn, apBtn)),
     el('div', 'stack soft-panel',

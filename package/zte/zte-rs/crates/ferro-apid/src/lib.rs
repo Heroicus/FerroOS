@@ -349,14 +349,30 @@ mod tests {
 
     #[test]
     fn http_parser_blocks_transfer_encoding_and_duplicate_content_length_smuggling() {
-        // 1. Transfer-Encoding: chunked MUST be rejected with 501
-        let mut te_req = io::Cursor::new(
-            b"POST /api/tx/confirm HTTP/1.1\r\nHost: 192.168.100.1\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n".as_slice(),
+        // 1a. Non-chunked / multi-layer Transfer-Encoding MUST be rejected with 501
+        let mut te_gzip = io::Cursor::new(
+            b"POST /api/tx/confirm HTTP/1.1\r\nHost: 192.168.100.1\r\nTransfer-Encoding: gzip\r\n\r\n".as_slice(),
         );
-        match http::read_http_request(&mut te_req) {
+        match http::read_http_request(&mut te_gzip) {
             Err(http::ReadHttpError::Http(501, "VALIDATION_ERROR", _)) => {}
-            other => panic!("expected 501 for Transfer-Encoding, got {other:?}"),
+            other => panic!("expected 501 for non-chunked Transfer-Encoding, got {other:?}"),
         }
+
+        // 1b. Conflicting Content-Length + Transfer-Encoding MUST be rejected with 400
+        let mut cl_te = io::Cursor::new(
+            b"POST /api/tx/confirm HTTP/1.1\r\nHost: 192.168.100.1\r\nContent-Length: 2\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n".as_slice(),
+        );
+        match http::read_http_request(&mut cl_te) {
+            Err(http::ReadHttpError::Http(400, "VALIDATION_ERROR", _)) => {}
+            other => panic!("expected 400 for CL+TE smuggling, got {other:?}"),
+        }
+
+        // 1c. Clean single-layer Transfer-Encoding: chunked without Content-Length parses safely
+        let mut te_ok = io::Cursor::new(
+            b"POST /ubus HTTP/1.1\r\nHost: 192.168.100.1\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n{}\r\n0\r\n\r\n".as_slice(),
+        );
+        let parsed = http::read_http_request(&mut te_ok).expect("single-layer chunked must parse");
+        assert_eq!(parsed.body, b"{}");
 
         // 2. Duplicate conflicting Content-Length MUST be rejected with 400
         let mut cl_dup = io::Cursor::new(

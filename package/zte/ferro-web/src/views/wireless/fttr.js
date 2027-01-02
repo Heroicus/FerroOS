@@ -34,36 +34,6 @@ const cardHead = (left, right) =>
   h('div', { class: 'spread', style: { width: '100%', flexWrap: 'wrap', gap: '10px' } }, left, right);
 const dot = (tone) => h('span', { class: `status-dot ${tone ? `is-${tone}` : ''}`.trim() });
 
-async function runQuickOnuAction(ctx, row, { action, title, warnTitle, warnMsg, okLabel, okToast, confirmNeeded = true, danger = true, onDone, button, busyText, isReplay }) {
-  const onuId = normalizeOnuId(row);
-  if (onuId === null) return;
-  const exec = async () => {
-    const idle = button ? button.textContent : '';
-    if (button) { button.disabled = true; button.textContent = busyText; }
-    try {
-      assertWirelessOk(
-        await ctx.api.post('/api/wireless/fttr/onu', { onu_id: onuId, action, confirm: true }, { timeoutMs: 60000 }),
-        `执行 ${action} 失败`
-      );
-      ctx.store.toast(okToast, 'ok');
-      if (onDone) await onDone();
-    } catch (err) {
-      ctx.store.toast(`操作失败：${err?.message || err}`, 'danger');
-      if (button) { button.disabled = Boolean(isReplay); button.textContent = idle; }
-    }
-  };
-  if (!confirmNeeded) return exec();
-  const confirmBtn = mkBtn(okLabel, danger ? 'btn-danger' : 'btn-primary', isReplay, async () => {
-    ctx.store.closeModal();
-    await exec();
-  });
-  ctx.store.openModal(
-    title,
-    alrt(danger ? 'warn' : 'info', warnTitle, warnMsg),
-    h('div', { class: 'row', style: { gap: '8px' } }, mkBtn('取消', '', false, () => ctx.store.closeModal()), confirmBtn)
-  );
-}
-
 export async function renderFttrTab(ctx, opts = {}) {
   const wrap = h('div', { class: 'stack nethub-panel', 'data-panel': 'fttr' });
   const readbackHost = h('div', { 'data-key': 'fttr-readback' });
@@ -237,7 +207,7 @@ export async function renderFttrTab(ctx, opts = {}) {
     heroCard.setAttribute('data-key', 'fttr-hero');
     hostNodes.push(heroCard);
 
-    const rescanBtn = mkBtn('扫描发现从光猫', 'btn-primary', isReplay || !runState.running || !laser.isOn, async (ev) => {
+    const rescanBtn = mkBtn('扫描发现从光猫', 'btn-sm', isReplay || !runState.running || !laser.isOn, async (ev) => {
       const btnEl = ev?.currentTarget || rescanBtn.__ferroLive || rescanBtn;
       btnEl.disabled = true;
       btnEl.textContent = '扫描中…';
@@ -352,26 +322,10 @@ export async function renderFttrTab(ctx, opts = {}) {
             key: 'actions',
             label: '操作',
             align: 'right',
-            render: (r) => {
-              const oid = normalizeOnuId(r);
-              const labelName = r.alias || `从光猫 #${oid ?? '--'}`;
-              const consoleB = mkBtn('全控台', 'btn-sm btn-primary', false, (ev) => {
-                ev.stopPropagation();
-                openSubOntConsole(ctx, { onu: r, fttrData: data, isReplay, reload: () => loadAndRender(), from: 'fttr' });
-              });
-              const softRebootB = mkBtn('软重启', 'btn-sm', isReplay, (ev) => {
-                ev.stopPropagation();
-                runQuickOnuAction(ctx, r, { action: 'omci_reboot', title: '软重启从光猫', warnTitle: `确认软重启「${labelName}」？`, warnMsg: '向从光猫下发远程重启指令，约 20–60 秒后自动恢复上线。', okLabel: '确认软重启', okToast: `已向 ${labelName} 发送远程软重启指令`, onDone: () => loadAndRender(), button: ev?.currentTarget || softRebootB.__ferroLive || softRebootB, busyText: '重启中…', isReplay });
-              });
-              const reregB = mkBtn('重注册', 'btn-sm', isReplay, (ev) => {
-                ev.stopPropagation();
-                runQuickOnuAction(ctx, r, { action: 'reboot_onu', title: '重新注册与测距', warnTitle: `确认对「${labelName}」执行重注册测距？`, warnMsg: '触发从光猫重新发现、光纤测距并重建业务通道。', okLabel: '确认重注册', okToast: `已触发 ${labelName} 重新注册测距`, onDone: () => loadAndRender(), button: ev?.currentTarget || reregB.__ferroLive || reregB, busyText: '重注册…', isReplay });
-              });
-              const toggleIsoB = r.blocked
-                ? mkBtn('恢复', 'btn-sm', isReplay, (ev) => { ev.stopPropagation(); runQuickOnuAction(ctx, r, { action: 'unisolate_onu', confirmNeeded: false, okToast: `已恢复 ${labelName} 入网`, onDone: () => loadAndRender(), button: ev?.currentTarget || toggleIsoB.__ferroLive || toggleIsoB, busyText: '恢复中…', isReplay }); })
-                : mkBtn('禁用', 'btn-sm btn-danger', isReplay, (ev) => { ev.stopPropagation(); runQuickOnuAction(ctx, r, { action: 'isolate_onu', title: '禁用并隔离从光猫', warnTitle: `确定禁用「${labelName}」？`, warnMsg: '将立即关闭该从光猫上行光路并暂停业务转发，直至手动点击「恢复」。', okLabel: '确认禁用', okToast: `已禁用并隔离 ${labelName}`, onDone: () => loadAndRender(), button: ev?.currentTarget || toggleIsoB.__ferroLive || toggleIsoB, busyText: '禁用中…', isReplay }); });
-              return h('div', { class: 'row cli-ops-row', style: { justifyContent: 'flex-end', gap: '6px' } }, consoleB, softRebootB, reregB, toggleIsoB);
-            },
+            render: (r) => mkBtn('管理', 'btn-sm', false, (ev) => {
+              ev.stopPropagation();
+              openSubOntConsole(ctx, { onu: r, fttrData: data, isReplay, reload: () => loadAndRender(), from: 'fttr' });
+            }),
           },
         ],
         onus,

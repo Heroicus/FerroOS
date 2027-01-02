@@ -1,0 +1,132 @@
+Subject: [PATCH] mac80211: bypass CoDel sojourn drops during driver-buffered STA PS
+
+When a hardware-offloaded AP (e.g. ZX279133 WOE + MT7993) fences a
+dozing client (such as Apple AWDL off-channel micro-sleeps) back to
+CPU/mac80211 TXQs, frames accumulate in fq_tin while the driver throttles
+dequeue for the sleeping STA. Upon wake, those frames carry 20-60 ms
+sleep sojourn and trip FQ-CoDel (aqm drops=341, overlimit=0, marks=0)
+even though the wireless medium is not congested.
+
+Add ieee80211_sta_ps_codel_pause() with a wraparound-safe wake timestamp
+fence: frames dequeued while paused or enqueued at or before the wake
+edge (within a 500 ms wraparound guard) dequeue directly via
+fq_flow_dequeue() and reset stale CoDel sojourn state, while normal
+FQ-CoDel AQM immediately applies to the first post-wake frame. Works
+uniformly for both non-MLO and MLO stations.
+
+--- a/include/net/mac80211.h
++++ b/include/net/mac80211.h
+@@ -6905,6 +6905,16 @@
+  */
+ u32 ieee80211_sta_ps_backlog(struct ieee80211_sta *sta);
+ 
++/**
++ * ieee80211_sta_ps_codel_pause - exempt driver-buffered PS frames from CoDel
++ * @sta: live station, protected by RCU or the caller's station lifetime
++ * @pause: true while driver PS fence holds dequeue, false on wake
++ *
++ * Prevents FQ-CoDel from dropping packets whose sojourn grew only because
++ * the station radio was asleep. Does not sleep.
++ */
++void ieee80211_sta_ps_codel_pause(struct ieee80211_sta *sta, bool pause);
++
+ /**
+  * ieee80211_iter_keys - iterate keys programmed into the device
+  * @hw: pointer obtained from ieee80211_alloc_hw()
+--- a/net/mac80211/sta_info.h
++++ b/net/mac80211/sta_info.h
+@@ -763,6 +763,10 @@
+ 
+ 	u16 tid_seq[IEEE80211_QOS_CTL_TID_MASK + 1];
+ 	u32 ps_aql_limit;
++	atomic_t ps_codel_state;
++	bool ps_codel_wake_valid;
++	u32 ps_codel_wake_time;
++	unsigned long ps_codel_wake_jiffies;
+ 	struct airtime_info airtime[IEEE80211_NUM_ACS];
+ 	u16 airtime_weight;
+ 
+--- a/net/mac80211/tx.c
++++ b/net/mac80211/tx.c
+@@ -1458,6 +1458,38 @@
+ 	else
+ 		cvars = &local->cvars[flow - fq->flows];
+ 
++	if (txqi->txq.sta) {
++		struct sta_info *sta = container_of(txqi->txq.sta,
++						    struct sta_info, sta);
++		bool bypass = atomic_read_acquire(&sta->ps_codel_state) != 0;
++
++		if (!bypass && READ_ONCE(sta->ps_codel_wake_valid)) {
++			smp_rmb();
++			if (time_after(jiffies,
++				       READ_ONCE(sta->ps_codel_wake_jiffies) +
++				       msecs_to_jiffies(500))) {
++				WRITE_ONCE(sta->ps_codel_wake_valid, false);
++			} else {
++				struct sk_buff *head = skb_peek(&flow->queue);
++
++				if (head) {
++					codel_time_t skb_time = codel_skb_time_func(head);
++					codel_time_t wake = READ_ONCE(sta->ps_codel_wake_time);
++					codel_time_t min_time = wake - (codel_time_t)MS2TIME(5000ULL);
++
++					if (codel_time_before_eq(skb_time, wake) &&
++					    codel_time_after(skb_time, min_time))
++						bypass = true;
++				}
++			}
++		}
++		if (bypass) {
++			cvars->first_above_time = 0;
++			WRITE_ONCE(cvars->dropping, false);
++			return fq_flow_dequeue(fq, flow);
++		}
++	}
++
+ 	return codel_dequeue(txqi,
+ 			     &flow->backlog,
+ 			     cparams,
+@@ -7521,3 +7553,42 @@
+ 	return backlog;
+ }
+ EXPORT_SYMBOL_GPL(ieee80211_sta_ps_backlog);
++
++void ieee80211_sta_ps_codel_pause(struct ieee80211_sta *sta, bool pause)
++{
++	struct sta_info *sinfo = container_of(sta, struct sta_info, sta);
++	unsigned long flags;
++	int state;
++
++	if (!sta)
++		return;
++
++	if (pause) {
++		for (;;) {
++			state = atomic_read(&sinfo->ps_codel_state);
++			if (state == 1) {
++				WRITE_ONCE(sinfo->ps_codel_wake_valid, false);
++				return;
++			}
++			if (state == 2) {
++				cpu_relax();
++				continue;
++			}
++			if (atomic_cmpxchg(&sinfo->ps_codel_state, 0, 1) == 0) {
++				WRITE_ONCE(sinfo->ps_codel_wake_valid, false);
++				return;
++			}
++		}
++	} else {
++		local_irq_save(flags);
++		if (atomic_cmpxchg(&sinfo->ps_codel_state, 1, 2) == 1) {
++			WRITE_ONCE(sinfo->ps_codel_wake_time, codel_get_time());
++			WRITE_ONCE(sinfo->ps_codel_wake_jiffies, jiffies);
++			smp_wmb();
++			WRITE_ONCE(sinfo->ps_codel_wake_valid, true);
++			atomic_set_release(&sinfo->ps_codel_state, 0);
++		}
++		local_irq_restore(flags);
++	}
++}
++EXPORT_SYMBOL_GPL(ieee80211_sta_ps_codel_pause);

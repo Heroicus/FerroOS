@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 // FerroOS 6.5.0 System Domain Router & Services/Cron Tab Coordinator
 
-import { h, clearEl as clr, renderAlert as A } from '../../lib/ui-kit.js';
+import { h, clearEl as clr, renderAlert as A, renderEmptyState } from '../../lib/ui-kit.js';
 import { renderSetupWizardView } from './setup.js';
 import { renderAppStoreTab } from './app-store.js';
 import { generalTab, otaTab } from './ota-flash.js';
@@ -51,7 +51,7 @@ async function svcCronTab(ctx, stateRef, initTab = 'services') {
     loadingOps += 1;
     try {
       clr(body);
-      body.appendChild(h('div', { class: 'empty-box' }, '正在读取配置…'));
+      body.appendChild(renderEmptyState('正在读取配置…', '正在加载系统服务与计划任务', null, { icon: 'settings' }));
       const node =
         tab === 'cron'
           ? cronDraft || (await cronPanel(ctx, () => paint('cron', true), RB_MARKS))

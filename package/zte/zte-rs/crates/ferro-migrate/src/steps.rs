@@ -90,13 +90,7 @@ fn sys_opt(env: &Env, key: &str) -> Option<String> {
 /// `br-lan.vlan_filtering=0` ONLY on fresh installs with untouched default LAN config.
 /// NEVER modifies custom `lan.ipaddr` or `proto != static`.
 pub fn step_s03_onu_lan_fresh_defaults(env: &Env, is_upgrade: bool) -> Result<(), String> {
-    if is_upgrade
-        || env.is_sr1010()
-        || env.is_mtk_filogic_board()
-        || env.is_rockchip_board()
-        || env.is_x86_64_board()
-        || env.is_taurus_board()
-    {
+    if is_upgrade || !env.is_zte_board() || env.is_sr1010() {
         return Ok(());
     }
     if sys_opt(env, "zte_onu_net_init").as_deref() == Some("1") {
@@ -246,14 +240,12 @@ pub fn step_s04_system_base_defaults(env: &Env, is_upgrade: bool) -> Result<(), 
         }
     }
 
-    // 3. network.@globals[0].packet_steering='0' if unset on non-x86_64 (+ fresh wwan proto='dhcp')
+    // 3. network.@globals[0].packet_steering='0' if unset on ZTE / Taurus (+ fresh wwan proto='dhcp')
     if env.exists("/etc/config/network") {
         let mut net = env
             .load_uci("network")
             .map_err(|e| format!("S04 load network failed: {e}"))?;
-        if !env.is_x86_64_board()
-            && !env.is_mtk_filogic_board()
-            && !env.is_rockchip_board()
+        if (env.is_zte_board() || env.is_taurus_board())
             && net.resolve_section("@globals[0]").is_some()
             && net
                 .get("@globals[0]", "packet_steering")
@@ -399,10 +391,10 @@ pub fn step_s05_firewall_offload_fullcone(env: &Env) -> Result<(), String> {
         .unwrap_or(true);
     if fo_unset && fo_hw_unset {
         fw.set("@defaults[0]", "flow_offloading", "1");
-        if env.is_x86_64_board() || env.is_rockchip_board() {
-            fw.set("@defaults[0]", "flow_offloading_hw", "0");
-        } else {
+        if env.is_zte_board() || env.is_mtk_filogic_board() || env.is_taurus_board() {
             fw.set("@defaults[0]", "flow_offloading_hw", "1");
+        } else {
+            fw.set("@defaults[0]", "flow_offloading_hw", "0");
         }
     }
 
@@ -423,12 +415,9 @@ pub fn step_s05_firewall_offload_fullcone(env: &Env) -> Result<(), String> {
 /// Single unified CPUFreq migration respecting BOTH `ferro40_gov_migrated` and
 /// `zwrt_gov_migrated`. Does NOT invoke `cpufreq start` (S20cpufreq applies once).
 pub fn step_s06_cpufreq_v40_policy(env: &Env) -> Result<(), String> {
-    // ZX279133 1200 MHz OPP ceiling / 500000 kHz minfreq must NEVER clamp MT7988A, Rockchip, x86_64, or Taurus!
-    if env.is_mtk_filogic_board()
-        || env.is_rockchip_board()
-        || env.is_x86_64_board()
-        || !env.exists("/etc/config/cpufreq")
-    {
+    // Fixed-rail CPUFreq ceiling / minfreq applies ONLY to ZTE ONU / ZX279133 and Realtek Taurus boards;
+    // never clamp Filogic, Rockchip, x86_64, Qualcomm, Broadcom, or unknown boards to 1200 MHz!
+    if !(env.is_zte_board() || env.is_taurus_board()) || !env.exists("/etc/config/cpufreq") {
         return Ok(());
     }
     let mut cf = env
@@ -600,12 +589,8 @@ fn configure_ttyd_default_if_uncustomized(env: &Env) {
 /// Unified conntrack sysctl (16384/8192), idle service disablement, base mem-slim,
 /// optional plugins on-demand defaults, UPnP default STUN, and untouched mwan3 disable.
 pub fn step_s07_idle_services_and_mem_slim(env: &Env) -> Result<(), String> {
-    // 1. Unified /etc/sysctl.d/96-g100-conntrack.conf (16384/8192 for 512M G100; skip on Filogic / Rockchip / x86_64)
-    if !env.is_mtk_filogic_board()
-        && !env.is_rockchip_board()
-        && !env.is_x86_64_board()
-        && env.path("/etc/sysctl.d").is_dir()
-    {
+    // 1. Unified /etc/sysctl.d/96-g100-conntrack.conf (16384/8192 ONLY on ZTE ONU / ZX279133)
+    if env.is_zte_board() && env.path("/etc/sysctl.d").is_dir() {
         let ct_path = env.path("/etc/sysctl.d/96-g100-conntrack.conf");
         let is_symlink = fs::symlink_metadata(&ct_path)
             .map(|m| m.file_type().is_symlink())
@@ -1327,11 +1312,7 @@ fn clamp_dropin_cache_size(text: &str, max_val: u32) -> Option<String> {
 /// Enable `zx279133-wan-ports` (respecting `10_disable_services`) and register
 /// `firewall.zx279133_wan_ports` include.
 pub fn step_s10_wan_ports_fw4_include(env: &Env) -> Result<(), String> {
-    if env.is_mtk_filogic_board()
-        || env.is_rockchip_board()
-        || env.is_taurus_board()
-        || env.is_x86_64_board()
-    {
+    if !env.is_zte_board() {
         return Ok(());
     }
     if sys_opt(env, "zx279133_wan_ports_init").as_deref() == Some("1") {
@@ -1380,10 +1361,9 @@ pub fn step_s11_ferro_apid_uhttpd_baseline(env: &Env) -> Result<(), String> {
         .map_err(|e| format!("S11 load uhttpd failed: {e}"))?;
 
     if uh.resolve_section("main").is_some() {
-        const PROXY_ENTRY: &str = "/api=unix:/run/ferro/apid.sock";
-        const UBUS_PROXY_ENTRY: &str = "/ubus=unix:/run/ferro/apid.sock";
         const LEGACY_V2: &str = "/api/v2=unix:/run/ferro/apid.sock";
         const LEGACY_APPS: &str = "/apps=http://127.0.0.1:19290";
+        let has_stock_luci = env.exists("/www/cgi-bin/luci");
 
         let mut prefixes: Vec<String> = uh
             .get_list("main", "proxy_prefix")
@@ -1398,16 +1378,11 @@ pub fn step_s11_ferro_apid_uhttpd_baseline(env: &Env) -> Result<(), String> {
             }
         }
         prefixes.retain(|p| p != LEGACY_V2 && p != LEGACY_APPS);
-        if !prefixes.iter().any(|p| p == PROXY_ENTRY) {
-            prefixes.push(PROXY_ENTRY.to_string());
-        }
-        if !prefixes.iter().any(|p| p == UBUS_PROXY_ENTRY) {
-            prefixes.push(UBUS_PROXY_ENTRY.to_string());
-        }
+        let _ = crate::reconcile::reconcile_uhttpd_proxy_prefixes(&mut prefixes, has_stock_luci);
         let refs: Vec<&str> = prefixes.iter().map(String::as_str).collect();
         uh.set_list("main", "proxy_prefix", &refs);
 
-        if !env.exists("/www/cgi-bin/luci") && env.exists("/www/ferro/index.html") {
+        if !has_stock_luci && env.exists("/www/ferro/index.html") {
             uh.set("main", "home", "/www");
             uh.set("main", "index_page", "index.html");
             uh.set("main", "no_dirlists", "1");

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
-// Mobile 5-Tab 9999px Capsule Dock, Horizontal Subnav Pills & 10-Domain 2-Stage More Bottom Sheet.
+// Mobile 5-Tab 9999px Capsule Dock, Horizontal Subnav Pills & 10-Domain Direct-Navigate More Bottom Sheet.
 
 import { h, clearEl as clear, fmtDuration } from '../lib/ui-kit.js';
 import {
@@ -14,15 +14,18 @@ import {
 import { renderNavIconSvg, renderBrandLogoSvg } from '../lib/icons.js';
 import { extractBoardIdentity } from './route-topics.js';
 
-export function createMobileNavController({ store, getHosts, openLogoutConfirmModal }) {
+export function createMobileNavController({ store, getHosts, openLogoutConfirmModal, guardDirtyLeave = null }) {
   let dockClientCountEl = null;
-  let sheetDomainKey = '';
-  let wasSheetOpen = false;
+  const navTo = (target) => {
+    const go = () => {
+      store.setMobileNav(false);
+      store.navigate(target);
+    };
+    return guardDirtyLeave ? guardDirtyLeave(go) : go();
+  };
 
   function resetRefs() {
     dockClientCountEl = null;
-    sheetDomainKey = '';
-    wasSheetOpen = false;
   }
 
   function patchDockClientCount(clientTotal) {
@@ -61,10 +64,7 @@ export function createMobileNavController({ store, getHosts, openLogoutConfirmMo
           type: 'button',
           class: `wb-subnav-pill${isCur ? ' active' : ''}`,
           'aria-current': isCur ? 'page' : null,
-          onClick: () => {
-            store.setMobileNav(false);
-            store.navigate(sub.route);
-          },
+          onClick: () => navTo(sub.route),
         },
         sub.title
       );
@@ -116,10 +116,7 @@ export function createMobileNavController({ store, getHosts, openLogoutConfirmMo
             type: 'button',
             class: `wb-dock-btn mob-tab${isAct ? ' active is-active' : ''}`,
             'aria-current': isAct ? 'page' : null,
-            onClick: () => {
-              store.setMobileNav(false);
-              store.navigate(tab.route);
-            },
+            onClick: () => navTo(tab.route),
           },
           h('span', { class: 'wb-dock-ic' }, renderNavIconSvg(tab.icon, 'nav-ic'), countBadge),
           h('span', { class: 'wb-dock-lbl' }, tab.label)
@@ -142,65 +139,21 @@ export function createMobileNavController({ store, getHosts, openLogoutConfirmMo
     );
   }
 
-  // 10-Domain 2-Stage More Bottom Sheet: standalone items navigate immediately;
-  // domains with submenus expand 2-col 44px subpage buttons inline before navigating.
+  // 10-Domain Direct-Navigate More Bottom Sheet: clicking any domain tile
+  // closes the sheet and navigates immediately to its default route;
+  // subpages are switched via the horizontal renderMobileSubnav() pills.
   function renderMoreSheet(st = store.getState()) {
     const { moreSheetHost } = getHosts();
     if (!moreSheetHost) return;
     clear(moreSheetHost);
-    if (!st.mobileNavOpen) {
-      wasSheetOpen = false;
-      return;
-    }
+    if (!st.mobileNavOpen) return;
     if (typeof window !== 'undefined' && typeof window.innerWidth === 'number' && window.innerWidth > 820) return;
 
     const board = extractBoardIdentity(st);
     const uptime = st.overview?.home?.device?.uptime_sec;
     const activeDomain = resolveSidebarDomain(st.route.domain, st.route.subRoute);
-    const activeSub = resolveSidebarSubItem(st.route.domain, st.route.subRoute);
-    const activeSubRoute = activeSub ? activeSub.route : '';
     const caps = st.capabilities || st.overview?.capabilities || null;
     const visibleDomains = filterDomainsForCaps(caps);
-
-    if (!wasSheetOpen || !visibleDomains.some((d) => d.key === sheetDomainKey)) {
-      wasSheetOpen = true;
-      const curSubs = filterSubmenusForCaps(activeDomain, caps);
-      sheetDomainKey = curSubs.length ? activeDomain : '';
-    }
-
-    const subHost = h('div', { class: 'wb-more-subs-wrap' });
-    const renderInlineSubs = () => {
-      clear(subHost);
-      if (!sheetDomainKey) return;
-      const subs = filterSubmenusForCaps(sheetDomainKey, caps);
-      if (!subs.length) return;
-      const domMeta = findDomain(sheetDomainKey);
-      subHost.appendChild(
-        h(
-          'div',
-          { class: 'wb-more-subs' },
-          h('div', { class: 'wb-more-sec-lbl' }, `${domMeta.title} · 选择子页面`),
-          h(
-            'div',
-            { class: 'wb-more-sub-list wb-more-sub-grid' },
-            ...subs.map((sub) =>
-              h(
-                'button',
-                {
-                  type: 'button',
-                  class: `wb-more-sub-btn${sub.route === activeSubRoute ? ' active' : ''}`,
-                  onClick: () => {
-                    store.setMobileNav(false);
-                    store.navigate(sub.route);
-                  },
-                },
-                sub.title
-              )
-            )
-          )
-        )
-      );
-    };
 
     const groupBlocks = [];
     for (const grp of NAV_GROUPS) {
@@ -215,23 +168,14 @@ export function createMobileNavController({ store, getHosts, openLogoutConfirmMo
             'div',
             { class: 'wb-more-grid' },
             ...items.map((dom) => {
-              const subs = filterSubmenusForCaps(dom.key, caps);
-              const isSelected = subs.length > 0 ? dom.key === sheetDomainKey : dom.key === activeDomain;
+              const isCurrent = dom.key === activeDomain;
               return h(
                 'button',
                 {
                   type: 'button',
-                  class: `wb-more-tile${isSelected ? ' active' : ''}${dom.key === activeDomain ? ' is-current' : ''}`,
-                  'aria-expanded': subs.length ? (dom.key === sheetDomainKey ? 'true' : 'false') : null,
-                  onClick: () => {
-                    if (!subs.length) {
-                      store.setMobileNav(false);
-                      store.navigate(defaultRouteForDomain(dom, caps));
-                      return;
-                    }
-                    sheetDomainKey = sheetDomainKey === dom.key ? '' : dom.key;
-                    renderMoreSheet(store.getState());
-                  },
+                  class: `wb-more-tile${isCurrent ? ' active is-current' : ''}`,
+                  'aria-current': isCurrent ? 'page' : null,
+                  onClick: () => navTo(defaultRouteForDomain(dom, caps)),
                 },
                 renderNavIconSvg(dom.icon, 'nav-ic'),
                 h('span', null, dom.title)
@@ -241,7 +185,6 @@ export function createMobileNavController({ store, getHosts, openLogoutConfirmMo
         )
       );
     }
-    renderInlineSubs();
 
     moreSheetHost.appendChild(
       h(
@@ -264,12 +207,12 @@ export function createMobileNavController({ store, getHosts, openLogoutConfirmMo
             h('button', { type: 'button', class: 'btn btn-sm', onClick: () => store.setMobileNav(false) }, '关闭')
           )
         ),
-        h('div', { class: 'wb-more-sheet-body' }, ...groupBlocks, subHost),
+        h('div', { class: 'wb-more-sheet-body' }, ...groupBlocks),
         h(
           'div',
           { class: 'wb-more-foot' },
-          h('button', { type: 'button', class: 'btn btn-sm', onClick: () => { store.setMobileNav(false); store.navigate('overview/topology'); } }, '实时拓扑'),
-          h('button', { type: 'button', class: 'btn btn-sm', onClick: () => { store.setMobileNav(false); store.navigate('lab/blackbox'); } }, '故障回放'),
+          h('button', { type: 'button', class: 'btn btn-sm', onClick: () => navTo('overview/topology') }, '实时拓扑'),
+          h('button', { type: 'button', class: 'btn btn-sm', onClick: () => navTo('lab/blackbox') }, '故障回放'),
           h('button', { type: 'button', class: 'btn btn-sm', onClick: () => store.setTheme(st.theme === 'dark' ? 'light' : 'dark') }, renderNavIconSvg(st.theme === 'dark' ? 'sun' : 'moon', 'nav-ic'), st.theme === 'dark' ? '浅色' : '深色'),
           h('button', { type: 'button', class: 'btn btn-sm btn-danger', onClick: () => openLogoutConfirmModal() }, '退出')
         )

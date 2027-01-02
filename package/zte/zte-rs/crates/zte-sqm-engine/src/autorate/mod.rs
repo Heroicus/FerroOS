@@ -22,10 +22,10 @@ pub use algo::{
 };
 pub use io::{
     clear_state_file_cache, compute_mac_policy_inputs_fingerprint, detect_active_l3_wan_if,
-    invoke_hist_flush, maybe_flush_mac_history, maybe_sync_mac_policies, write_state_file_atomic,
-    HistFlushState, IcmpProber, LinuxNpuCtl, PortSet, SeddrMmap, AUTORATE_ARGS_PATH,
-    GUARD_FLAG_PATH, MAC_SYNC_INTERVAL_MS, SEDDR_DEV_PATH, STATE_OUT_PATH, STATE_TMP_PATH,
-    ZTE_NPU_CTL_IOC_GET_QOS_TELEMETRY,
+    detect_active_l3_wan_ifs, invoke_hist_flush, maybe_flush_mac_history, maybe_sync_mac_policies,
+    write_state_file_atomic, HistFlushState, IcmpProber, LinuxNpuCtl, PortSet, SeddrMmap,
+    AUTORATE_ARGS_PATH, GUARD_FLAG_PATH, MAC_SYNC_INTERVAL_MS, SEDDR_DEV_PATH, STATE_OUT_PATH,
+    STATE_TMP_PATH, ZTE_NPU_CTL_IOC_GET_QOS_TELEMETRY,
 };
 
 use crate::common::{install_signal_handler, resolve_sys_path};
@@ -157,8 +157,13 @@ pub fn main_sqm_npu_autorate(args: &[String]) -> i32 {
     let lan_ifs = &lan_if_arr[..lan_n];
 
     let mut ctl = LinuxNpuCtl::open();
-    let active_wan = detect_active_l3_wan_if(None);
-    let mut prober = IcmpProber::open_with_wan(cfg.has_v4, cfg.has_v6, active_wan.as_deref());
+    let (wan_if4, wan_if6) = detect_active_l3_wan_ifs(None);
+    let mut prober = IcmpProber::open_with_wan_families(
+        cfg.has_v4,
+        cfg.has_v6,
+        wan_if4.as_deref(),
+        wan_if6.as_deref(),
+    );
     let mut last_sock_retry_ns = libc_ffi::monotonic_ns();
 
     let icmp_ident = (unsafe { libc_ffi::getpid() } & 0xffff) as u16;
@@ -196,8 +201,8 @@ pub fn main_sqm_npu_autorate(args: &[String]) -> i32 {
             if !ctl.is_ready() {
                 ctl.retry_open();
             }
-            let cur_wan = detect_active_l3_wan_if(None);
-            prober.sync_wan_if(cur_wan.as_deref());
+            let (cur_v4, cur_v6) = detect_active_l3_wan_ifs(None);
+            prober.sync_wan_ifs(cur_v4.as_deref(), cur_v6.as_deref());
             if prober.needs_retry(cfg.has_v4, cfg.has_v6) {
                 prober.retry(cfg.has_v4, cfg.has_v6);
             }
@@ -288,7 +293,7 @@ pub fn main_sqm_npu_autorate(args: &[String]) -> i32 {
             continue;
         }
 
-        let (samples, scnt) = prober.probe_concurrent(
+        let (samples, scnt, sent_cnt) = prober.probe_concurrent_with_sent(
             &cfg.reflectors,
             cfg.refl_cnt,
             icmp_ident,
@@ -310,7 +315,7 @@ pub fn main_sqm_npu_autorate(args: &[String]) -> i32 {
             delta.ul_qlen,
             delta.dl_qlen,
             &samples[..scnt],
-            prober.has_any(),
+            prober.has_any() && sent_cnt > 0,
         );
 
         sync_plcr_caps_v2(

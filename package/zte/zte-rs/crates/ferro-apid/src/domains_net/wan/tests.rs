@@ -15,7 +15,8 @@ use super::super::shared::test_support::{make_req, resp_body, temp_dir};
 use super::super::wireless::{handle_wireless_state_post, FULL_WIFI_RESTART_SEQUENCE};
 use super::dial::handle_wan_dial_log;
 use super::interfaces_get::{
-    handle_wan_interfaces_get, handle_wan_ipv6, render_wan_interfaces_get, render_wan_ipv6,
+    handle_wan_interfaces_get, handle_wan_ipv6, render_wan_interfaces_get,
+    render_wan_interfaces_get_with_addrs, render_wan_ipv6,
 };
 use super::interfaces_set::{
     clear_stale_static_opts, handle_wan_interfaces_set, handle_wan_interfaces_set_with_sysroot,
@@ -1590,5 +1591,49 @@ fn pppoe_save_normalizes_ipv6_auto_to_1_when_static_wan6_companion_exists() {
     let pkg3 = ferro_common::uci::UciPackage::load(&sys, "network").unwrap();
     assert_eq!(pkg3.get("wan2", "ipv6"), Some("auto"));
 
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn wan_interfaces_get_strips_live_cidr_prefix_and_preserves_static_ip() {
+    let dir = temp_dir("live_cidr_strip");
+    fs::create_dir_all(dir.join("etc/config")).unwrap();
+    fs::create_dir_all(dir.join("sys/class/net/pppoe-wan")).unwrap();
+    fs::create_dir_all(dir.join("sys/class/net/br-lan")).unwrap();
+    fs::write(
+        dir.join("etc/config/network"),
+        "config interface 'lan'\n\toption device 'br-lan'\n\toption proto 'static'\n\toption ipaddr '192.168.10.1'\n\toption netmask '255.255.255.0'\n\n\
+         config interface 'wan'\n\toption device 'pon.41'\n\toption proto 'pppoe'\n",
+    )
+    .unwrap();
+    let mut live_addrs = BTreeMap::new();
+    live_addrs.insert(
+        "pppoe-wan".to_string(),
+        crate::live_hw::LiveIfaceAddr {
+            ipv4: "100.64.20.30/32".to_string(),
+            ipv6: "240e:3b0::10/64".to_string(),
+            gateway: "100.64.0.1".to_string(),
+        },
+    );
+    live_addrs.insert(
+        "br-lan".to_string(),
+        crate::live_hw::LiveIfaceAddr {
+            ipv4: "".to_string(),
+            ipv6: "".to_string(),
+            gateway: "".to_string(),
+        },
+    );
+    let board = BoardCapabilities::g100s_17n3();
+    let resp = render_wan_interfaces_get_with_addrs(
+        Some(&dir),
+        &board,
+        &BTreeMap::new(),
+        &live_addrs,
+    );
+    assert_eq!(resp.status, 200);
+    let body = resp_body(&resp);
+    assert!(body.contains(r#""ipaddr":"100.64.20.30""#), "{body}");
+    assert!(!body.contains("100.64.20.30/32"), "{body}");
+    assert!(body.contains(r#""ipaddr":"192.168.10.1""#), "{body}");
     let _ = fs::remove_dir_all(&dir);
 }

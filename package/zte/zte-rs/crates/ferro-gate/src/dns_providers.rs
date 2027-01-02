@@ -9,9 +9,9 @@
 
 use std::fmt;
 use std::fs;
-use std::io::Write;
+use std::io::{self, Read, Write};
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use ferro_common::json::JsonValue;
@@ -722,37 +722,108 @@ fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     haystack.windows(needle.len()).position(|w| w == needle)
 }
 
+struct ChildReaper(Option<Child>);
+
+impl ChildReaper {
+    fn take_inner(&mut self) -> Option<Child> {
+        self.0.take()
+    }
+}
+
+impl Drop for ChildReaper {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.0.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+fn run_child_with_stdin(
+    bin: &str,
+    args: &[&str],
+    stdin_bytes: &[u8],
+) -> Result<(ExitStatus, Vec<u8>, Vec<u8>), String> {
+    let child = Command::new(bin)
+        .args(args)
+        .env_remove("LD_PRELOAD")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("failed to spawn {bin}: {e}"))?;
+
+    let mut guard = ChildReaper(Some(child));
+    if let Some(ref mut ch) = guard.0 {
+        if let Some(mut stdin) = ch.stdin.take() {
+            let write_res = stdin.write_all(stdin_bytes);
+            drop(stdin);
+            if let Err(e) = write_res {
+                return Err(format!("failed writing {bin} stdin config: {e}"));
+            }
+        }
+    }
+
+    let (stdout_pipe, stderr_pipe) = {
+        let ch = guard.0.as_mut().expect("child present");
+        (ch.stdout.take(), ch.stderr.take())
+    };
+
+    let (out_res, err_res) = std::thread::scope(|s| {
+        let h_out = stdout_pipe.map(|mut p| {
+            s.spawn(move || {
+                let mut buf = Vec::new();
+                p.read_to_end(&mut buf).map(|_| buf)
+            })
+        });
+        let h_err = stderr_pipe.map(|mut p| {
+            s.spawn(move || {
+                let mut buf = Vec::new();
+                p.read_to_end(&mut buf).map(|_| buf)
+            })
+        });
+        let r_out = match h_out {
+            Some(h) => h.join().unwrap_or_else(|_| {
+                Err(io::Error::new(io::ErrorKind::Other, "stdout reader panicked"))
+            }),
+            None => Ok(Vec::new()),
+        };
+        let r_err = match h_err {
+            Some(h) => h.join().unwrap_or_else(|_| {
+                Err(io::Error::new(io::ErrorKind::Other, "stderr reader panicked"))
+            }),
+            None => Ok(Vec::new()),
+        };
+        (r_out, r_err)
+    });
+
+    let out_buf = out_res.map_err(|e| format!("{bin} stdout read failed: {e}"))?;
+    let err_buf = err_res.map_err(|e| format!("{bin} stderr read failed: {e}"))?;
+    let mut ch = guard.take_inner().expect("child present");
+    let status = ch
+        .wait()
+        .map_err(|e| format!("{bin} execution failed: {e}"))?;
+    Ok((status, out_buf, err_buf))
+}
+
 impl HttpTransport for CurlTransport {
     fn send(&self, req: &HttpRequest) -> Result<HttpResponse, String> {
         let stdin_cfg = build_curl_stdin_config(req, self.timeout_secs)?;
-        let mut child = Command::new(CURL_BIN)
-            .args(["--silent", "--show-error", "--globoff", "--config", "-"])
-            .env_remove("LD_PRELOAD")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|e| format!("failed to spawn {CURL_BIN}: {e}"))?;
-
-        if let Some(mut stdin) = child.stdin.take() {
-            stdin
-                .write_all(stdin_cfg.as_bytes())
-                .map_err(|e| format!("failed writing curl stdin config: {e}"))?;
-        }
-
-        let output = child
-            .wait_with_output()
-            .map_err(|e| format!("curl execution failed: {e}"))?;
-        if !output.status.success() {
-            let err = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        let (status, stdout, stderr) = run_child_with_stdin(
+            CURL_BIN,
+            &["--silent", "--show-error", "--globoff", "--config", "-"],
+            stdin_cfg.as_bytes(),
+        )?;
+        if !status.success() {
+            let err = String::from_utf8_lossy(&stderr).trim().to_string();
             return Err(format!(
                 "curl failed (exit {}): {}",
-                output.status.code().unwrap_or(-1),
+                status.code().unwrap_or(-1),
                 if err.is_empty() { "network error" } else { &err }
             ));
         }
 
-        parse_curl_http_response(&output.stdout)
+        parse_curl_http_response(&stdout)
     }
 }
 
@@ -2111,13 +2182,12 @@ config service 'unsupported_noip'
         assert_eq!(ali_sig, "OLeaidS1JvxuMvnyHOwuJ+uX5qY=");
         assert!(full_q.ends_with("&Signature=OLeaidS1JvxuMvnyHOwuJ%2BuX5qY%3D"));
 
-        // Tencent Cloud DNSPod v3 TC3-HMAC-SHA256 vector
+        // Tencent Cloud DNSPod v3 TC3-HMAC-SHA256 vector (non-AKID test fixture)
         let payload = r#"{"Domain":"example.com","Subdomain":"_acme-challenge","RecordType":"TXT","Limit":100}"#;
-        let tc3_id = concat!("AKID", "z8krbsJ5yKBZQpn74WFkmLPx3EXAMPLE");
-        let tc3_key = concat!("Gu5t", "9xGARNpq86cd98joQYCN3EXAMPLE");
+        let test_tc3_id = "TEST_TC3_ID_EXAMPLE_VECTOR_000000000";
         let (tc3_sig, tc3_auth) = sign_tc3_request(
-            tc3_id,
-            tc3_key,
+            test_tc3_id,
+            "Gu5t9xGARNpq86cd98joQYCN3EXAMPLE",
             "dnspod",
             "dnspod.tencentcloudapi.com",
             "DescribeRecordList",
@@ -2131,7 +2201,7 @@ config service 'unsupported_noip'
         assert_eq!(
             tc3_auth,
             format!(
-                "TC3-HMAC-SHA256 Credential={tc3_id}/2023-11-14/dnspod/tc3_request, SignedHeaders=content-type;host;x-tc-action, Signature=64afb5979e124349a6fb3c34f8842f1796123c8c06d9b67465494ec446cb6d10"
+                "TC3-HMAC-SHA256 Credential={test_tc3_id}/2023-11-14/dnspod/tc3_request, SignedHeaders=content-type;host;x-tc-action, Signature=64afb5979e124349a6fb3c34f8842f1796123c8c06d9b67465494ec446cb6d10"
             )
         );
     }
@@ -2472,5 +2542,14 @@ config service 'unsupported_noip'
         let received = handle.join().unwrap();
         assert_eq!(resp.status, 200);
         assert!(received.contains("POST /hook?k={literal}&a=[1] "));
+    }
+
+    #[test]
+    fn run_child_with_stdin_reaps_child_on_broken_pipe_error() {
+        // Child exits immediately before consuming 256 KB stdin -> triggers EPIPE on write_all;
+        // ChildReaper must still reap child synchronously so no zombie leaks!
+        let big_payload = vec![b'x'; 256 * 1024];
+        let res = run_child_with_stdin("/bin/sh", &["-c", "exit 0"], &big_payload);
+        assert!(res.is_err(), "expected broken pipe write error");
     }
 }

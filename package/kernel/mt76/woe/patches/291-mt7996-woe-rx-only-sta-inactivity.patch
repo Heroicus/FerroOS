@@ -1,0 +1,39 @@
+From: FerroOS <dev@ferroos.local>
+Subject: [PATCH] wifi: mt76: mt7996: refresh WOE STA inactivity only on genuine RX
+
+Un-ACKed downlink traffic (ARP retries, IPv6 RA/NS, mDNS, APNs) causes
+MCU tx_msdu_cnt and bidirectional ZX279133 NPU SDT 9 SMAC|DMAC lookups
+to reset last_active / inactive_time even after a station leaves, keeping
+zombie STAs alive indefinitely past ap_max_inactivity=300s.
+
+1. In mt7996_mcu_rx_all_sta_info_event() (UNI_ALL_STA_TXRX_MSDU_COUNT),
+   only update wcid->last_active when rx_cnt is non-zero. Awake idle
+   STAs remain kept alive by mac80211 status_stats.last_ack when
+   hostapd probes them with QoS-Null (NL80211_CMD_PROBE_CLIENT).
+2. In mt7996_sta_statistics(), stop overriding last_active via
+   mt7996_zte_woe_sta_hw_active(), leaving inactive_time driven by
+   MCU RX activity and mac80211 last_rx/last_ack (via mac80211 704).
+
+---
+--- a/mt7996/main.c
++++ b/mt7996/main.c
+@@ -4361,8 +4361,6 @@ static void mt7996_sta_statistics(struct ieee80211_hw 
+ 			sinfo->rxrate = rxrate;
+ 			sinfo->filled |= BIT_ULL(NL80211_STA_INFO_RX_BITRATE);
+ 		}
+-		if (mt7996_zte_woe_sta_hw_active(dev, sta->addr, HZ))
+-			last_active = jiffies;
+ 		if (last_active) {
+ 			sinfo->inactive_time = jiffies_to_msecs(jiffies - last_active);
+ 			sinfo->filled |= BIT_ULL(NL80211_STA_INFO_INACTIVE_TIME);
+--- a/mt7996/mcu.c
++++ b/mt7996/mcu.c
+@@ -1313,7 +1313,7 @@ mt7996_mcu_rx_all_sta_info_event(struct mt7996_dev *de
+ 			rx_cnt = le32_to_cpu(res->msdu_cnt[i].rx_msdu_cnt);
+ 			wcid->stats.tx_packets += tx_cnt;
+ 			wcid->stats.rx_packets += rx_cnt;
+-			if (tx_cnt || rx_cnt)
++			if (rx_cnt)
+ 				WRITE_ONCE(wcid->last_active, jiffies ?: 1UL);
+ 			if (rx_cnt && mt7996_zte_woe_rx_enabled(dev))
+ 				mt7996_mcu_queue_rx_sta_poll(dev, wcid);

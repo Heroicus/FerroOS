@@ -115,7 +115,8 @@ function buildPorts(ctx, ov, fttr) {
     return out;
   }
 
-  const isG100 = !board || /^(?:zte,)?(?:zxen-)?g100[sp]-17n[36](?:-256m)?$/i.test(board);
+  const isG100 = board ? /^(?:zte,)?(?:zxen-)?g100[sp]-17n[36](?:-256m)?$/i.test(board)
+    : (caps.soc_family === 'zx279133' || (caps.soc_family == null && caps.npu_backend == null && caps.has_pon !== false && caps.has_npu !== false && caps.has_wifi !== false));
   const hasSfp = caps.has_sfp_combo === true || (caps.has_sfp_combo !== false && npu.sfp_combo !== false && isG100);
   const sfpOn = hasSfp && Boolean(npu.sfp_active);
   const sfpIn = hasSfp && Boolean(npu.sfp_present);

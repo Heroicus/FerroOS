@@ -3,7 +3,7 @@
 // Direct interface evidence only: with wan_known=false, internet.up=true may come
 // solely from O5 without a routed WAN or PPP session.
 
-export function broadband(home = {}) {
+function broadband(home = {}) {
   const wan = home.wan || {};
   const net = home.internet || {};
   const iface = String(wan.ifname || '').trim();
@@ -12,7 +12,7 @@ export function broadband(home = {}) {
   const ppp = /pppoe/.test(proto) || /^pppoe[-.]/i.test(iface);
   const dhcp = /dhcp/.test(proto);
   const type = bridge ? '桥接' : ppp ? 'PPPoE' : dhcp ? 'DHCP' : proto === 'static' ? '静态 IP' : 'WAN';
-  const wired = /^(?:lan\d+|eth[1-9]\d*|sfp\d*)(?:\.\d+)?$/i.test(iface);
+  const wired = /^(?:wan\d*|lan\d+|eth\d+|en[opsx][a-z0-9]+|sfp\d*)(?:\.\d+)?$/i.test(iface);
   const ips = [wan.ipv4, wan.ip, net.ip, wan.ipv6, net.ipv6];
   const hasIp = ips.some((ip) => typeof ip === 'string' && ip.trim() && !/^(?:0\.0\.0\.0|::|--|fe80:)/i.test(ip));
   const verdict = (tone, label, detail) => ({ tone, label, detail, type, iface, wired, bridge, up: tone === 'ok' });

@@ -4,7 +4,7 @@
 import {
   h, copyText, fmtTimestamp, renderField as fi, renderSelect as so,
   renderModalActions as mf, renderSwitchRow as sw,
-  renderAlert as al, renderBadge as bg,
+  renderAlert as al, renderBadge as bg, renderEmptyState,
 } from '../../lib/ui-kit.js';
 import {
   PRI, LTO, arr, tr, up, el, st, rw, re, gr, mn, mt, dot,
@@ -15,7 +15,7 @@ import {
 import { mapDdnsServiceToProvider } from './gate-provider.js';
 
 export const GATE_STUN_API = '/api/gate/stun';
-export const GATE_STUN_PROBE_API = '/api/gate/stun/probe';
+const GATE_STUN_PROBE_API = '/api/gate/stun/probe';
 
 const STUN_PROTOS = [['tcp', 'TCP NAT1 穿透'], ['udp', 'UDP NAT1 穿透']];
 const STUN_PRESETS = [
@@ -42,7 +42,9 @@ const isHostPort = (v) => {
   const s = tr(v), idx = s.lastIndexOf(':');
   if (idx <= 0) return false;
   const host = s.slice(0, idx), port = Number(s.slice(idx + 1));
-  return Number.isInteger(port) && port >= 1 && port <= 65535 && (isV4(host) || isDom(host));
+  if (!Number.isInteger(port) || port < 1 || port > 65535) return false;
+  if (host.startsWith('[') && host.endsWith(']')) return isV6(host.slice(1, -1));
+  return isV4(host) || isDom(host);
 };
 
 export function validateStunForm(f) {
@@ -168,10 +170,10 @@ export function renderGateStunTab(ctx, data, reload, vs, fallbackDdns = []) {
         ok: (r) => (r?.mapped_ip && r?.mapped_port
           ? `探测成功：${r.mapped_ip}:${r.mapped_port}`
           : (r?.message || `已完成「${rule.name || rule.id}」探测`)),
-        rel: reload,
       });
     } finally {
       probing = false;
+      await reload().catch(() => {});
     }
   });
 
@@ -223,7 +225,7 @@ export function renderGateStunTab(ctx, data, reload, vs, fallbackDdns = []) {
         el('div', 'fg-card-foot',
           onBg(en),
           re(
-            actBtn(ctx, '立即探测', runProbe(s), { cls: PRI }),
+            actBtn(ctx, '立即探测', runProbe(s), { cls: 'btn btn-sm btn-soft' }),
             actBtn(ctx, '编辑', () => openStunModal(s)),
             delB(ctx, s.name || s.id, GATE_STUN_API, { action: 'delete_stun', id: s.id }, reload)
           )));
@@ -231,12 +233,12 @@ export function renderGateStunTab(ctx, data, reload, vs, fallbackDdns = []) {
       art.setAttribute('data-search-index', searchIndex);
       return art;
     }))
-    : h('div', { class: 'empty-box' }, '暂无 STUN NAT1 穿透规则。宽带处于全锥形 NAT1 环境时，无需公网 IPv4 即可打通外网直连端口并同步至 DNS / Webhook。');
+    : renderEmptyState('暂无 STUN NAT1 穿透规则', '宽带处于全锥形 NAT1 环境时，无需公网 IPv4 即可打通外网直连端口并同步至 DNS / Webhook', null, { icon: 'latency' });
 
   const stunCard = card(
     'STUN NAT1 公网穿透',
     bg('muted', `${stuns.length} 条`),
-    actBtn(ctx, '+ 新增穿透规则', () => openStunModal(null), { cls: PRI }),
+    actBtn(ctx, '+ 新增穿透规则', () => openStunModal(null), { cls: 'btn btn-sm btn-soft' }),
     al('info', '无公网 IPv4 直连穿透', '通过标准 STUN 探测维持 NAT1 外部映射端口，支持自动联动防火墙放行、DNS 记录更新与 Webhook 通知，可直接指向本地 FerroGate 监听端口。'),
     findRecords(grid, '搜索穿透规则名、映射地址或目标主机', vs, 'gateStunQ')
   );

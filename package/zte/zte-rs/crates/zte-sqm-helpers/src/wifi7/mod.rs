@@ -190,42 +190,104 @@ fn repair_interrupted_op_state(state_dir: &std::path::Path, op: &mut OpState) {
     }
 }
 
+pub(super) fn clear_stale_recovered_op_state(
+    state_dir: &std::path::Path,
+    state: &MloState,
+    op: &mut OpState,
+) -> bool {
+    if !(state.managed
+        && state.configured
+        && state.active
+        && state.links >= 2
+        && !state.pending
+        && op.op_phase == "failed"
+        && op.op_target != "disable")
+    {
+        return false;
+    }
+    op.op_phase = if op.operation_id.is_empty() && op.op_target.is_empty() {
+        "idle".to_string()
+    } else {
+        "succeeded".to_string()
+    };
+    op.op_result.clear();
+    op.warning.clear();
+    op.op_deadline_sec = 0;
+    let _ = write_op_state_atomic(state_dir, op);
+    true
+}
+
+fn suppress_stale_recovered_op_state_in_memory(state: &MloState, op: &mut OpState) -> bool {
+    if !(state.managed
+        && state.configured
+        && state.active
+        && state.links >= 2
+        && !state.pending
+        && op.op_phase == "failed"
+        && op.op_target != "disable")
+    {
+        return false;
+    }
+    op.op_phase = if op.operation_id.is_empty() && op.op_target.is_empty() {
+        "idle".to_string()
+    } else {
+        "succeeded".to_string()
+    };
+    op.op_result.clear();
+    op.warning.clear();
+    op.op_deadline_sec = 0;
+    true
+}
+
 fn load_op_state(state_dir: &std::path::Path, ctx: &mut Wifi7Context, lock_held: bool) {
     let mut op = read_op_state(state_dir).unwrap_or_else(|| OpState {
         op_phase: "idle".to_string(),
         ..OpState::default()
     });
-    if op.op_phase == "pending" && !ctx.state.pending {
-        if lock_held {
+    let needs_repair = op.op_phase == "pending" && !ctx.state.pending;
+    let needs_stale_clear = ctx.state.managed
+        && ctx.state.configured
+        && ctx.state.active
+        && ctx.state.links >= 2
+        && !ctx.state.pending
+        && op.op_phase == "failed"
+        && op.op_target != "disable";
+
+    if lock_held {
+        if needs_repair {
             repair_interrupted_op_state(state_dir, &mut op);
-        } else {
-            // Brief non-blocking lock probe prevents a read-only status call from
-            // clobbering a worker that acquired the lock right after probe_lock_busy.
-            let lock_path = state_dir.join("lock");
-            let fd = CString::new(lock_path.as_os_str().as_bytes())
-                .ok()
-                .map(|c| unsafe { open(c.as_ptr(), O_RDONLY | O_CLOEXEC, 0) })
-                .unwrap_or(-1);
-            if fd >= 0 && unsafe { flock(fd, LOCK_EX | LOCK_NB) } != 0 {
-                unsafe { close(fd) };
-                ctx.state.pending = true;
-                if let Some(rechecked) = read_op_state(state_dir) {
-                    op = rechecked;
-                }
-            } else {
-                if let Some(rechecked) = read_op_state(state_dir) {
-                    op = rechecked;
-                }
-                if op.op_phase == "pending" {
-                    repair_interrupted_op_state(state_dir, &mut op);
-                }
-                if fd >= 0 {
-                    unsafe {
-                        let _ = flock(fd, LOCK_UN);
-                        close(fd);
-                    }
-                }
+        }
+        clear_stale_recovered_op_state(state_dir, &ctx.state, &mut op);
+    } else if needs_repair || needs_stale_clear {
+        // Never mutate `op.state` on status read unless we hold the operation lock and re-read
+        // `op.state` underneath it, so concurrent `pending` transitions can never be overwritten.
+        let lock_path = state_dir.join("lock");
+        let fd = CString::new(lock_path.as_os_str().as_bytes())
+            .ok()
+            .map(|c| unsafe { open(c.as_ptr(), O_RDONLY | O_CLOEXEC, 0) })
+            .unwrap_or(-1);
+        if fd >= 0 && unsafe { flock(fd, LOCK_EX | LOCK_NB) } != 0 {
+            unsafe { close(fd) };
+            ctx.state.pending = true;
+            if let Some(rechecked) = read_op_state(state_dir) {
+                op = rechecked;
             }
+        } else if fd >= 0 {
+            if let Some(rechecked) = read_op_state(state_dir) {
+                op = rechecked;
+            }
+            if op.op_phase == "pending" && !ctx.state.pending {
+                repair_interrupted_op_state(state_dir, &mut op);
+            }
+            clear_stale_recovered_op_state(state_dir, &ctx.state, &mut op);
+            unsafe {
+                let _ = flock(fd, LOCK_UN);
+                close(fd);
+            }
+        } else {
+            // Without an existing lock file, stay strictly read-only on disk; suppress only
+            // matching historical failed `enable`/`heal` errors in status output.
+            suppress_stale_recovered_op_state_in_memory(&ctx.state, &mut op);
         }
     }
     ctx.state.operation_id = op.operation_id;
@@ -519,6 +581,7 @@ pub fn run_with_options(cli_args: &[String], mode: ApplyMode, opts: &ApplyOption
 #[cfg(test)]
 mod status_json_tests {
     use super::*;
+    use std::os::unix::io::AsRawFd;
 
     extern "C" {
         fn umask(mask: u32) -> u32;
@@ -572,5 +635,135 @@ mod status_json_tests {
             assert!(out.contains(field), "missing {field} in {out}");
         }
         assert!(out.ends_with('}'), "{out}");
+    }
+
+    #[test]
+    fn clear_stale_recovered_op_state_clears_failed_and_warning_when_healthy() {
+        let dir = std::env::temp_dir().join(format!("zte-wifi7-opclear-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("lock"), "").unwrap();
+
+        let stale = OpState {
+            operation_id: "op-123".into(),
+            op_target: "enable".into(),
+            op_phase: "failed".into(),
+            op_result: "stale failure".into(),
+            warning: "stale warning".into(),
+            op_deadline_sec: 999,
+        };
+        write_op_state_atomic(&dir, &stale).unwrap();
+
+        let mut ctx = Wifi7Context::new();
+        ctx.state.managed = true;
+        ctx.state.configured = true;
+        ctx.state.active = true;
+        ctx.state.links = 2;
+
+        load_op_state(&dir, &mut ctx, false);
+        assert_eq!(ctx.state.op_phase, "succeeded");
+        assert!(ctx.state.op_result.is_empty());
+        assert!(ctx.state.warning.is_empty());
+        assert!(ctx.state.last_error.is_empty());
+
+        let disk = read_op_state(&dir).unwrap();
+        assert_eq!(disk.op_phase, "succeeded");
+        assert!(disk.op_result.is_empty());
+        assert!(disk.warning.is_empty());
+        assert_eq!(disk.op_deadline_sec, 0);
+
+        // Must NEVER turn a failed "disable" into "succeeded" when MLO is still active!
+        let failed_disable = OpState {
+            operation_id: "op-dis-1".into(),
+            op_target: "disable".into(),
+            op_phase: "failed".into(),
+            op_result: "关闭失败，已保留当前 MLO".into(),
+            warning: "disable warning".into(),
+            op_deadline_sec: 0,
+        };
+        write_op_state_atomic(&dir, &failed_disable).unwrap();
+        let mut ctx_dis = Wifi7Context::new();
+        ctx_dis.state.managed = true;
+        ctx_dis.state.configured = true;
+        ctx_dis.state.active = true;
+        ctx_dis.state.links = 2;
+        load_op_state(&dir, &mut ctx_dis, false);
+        assert_eq!(ctx_dis.state.op_phase, "failed");
+        assert_eq!(ctx_dis.state.op_target, "disable");
+        assert_eq!(ctx_dis.state.op_result, "关闭失败，已保留当前 MLO");
+        assert_eq!(ctx_dis.state.warning, "disable warning");
+        let disk_dis = read_op_state(&dir).unwrap();
+        assert_eq!(disk_dis.op_phase, "failed");
+        assert_eq!(disk_dis.op_result, "关闭失败，已保留当前 MLO");
+
+        // Must NEVER clear legitimate warnings on op_phase="succeeded" (e.g., auto-disabled 802.11r)!
+        let ok_warn = OpState {
+            operation_id: "op-ok-1".into(),
+            op_target: "enable".into(),
+            op_phase: "succeeded".into(),
+            op_result: String::new(),
+            warning: "已自动临时关闭 802.11r 快速漫游以兼容 MLO".into(),
+            op_deadline_sec: 0,
+        };
+        write_op_state_atomic(&dir, &ok_warn).unwrap();
+        let mut ctx_warn = Wifi7Context::new();
+        ctx_warn.state.managed = true;
+        ctx_warn.state.configured = true;
+        ctx_warn.state.active = true;
+        ctx_warn.state.links = 2;
+        load_op_state(&dir, &mut ctx_warn, false);
+        assert_eq!(ctx_warn.state.op_phase, "succeeded");
+        assert_eq!(
+            ctx_warn.state.warning,
+            "已自动临时关闭 802.11r 快速漫游以兼容 MLO"
+        );
+        assert_eq!(
+            read_op_state(&dir).unwrap().warning,
+            "已自动临时关闭 802.11r 快速漫游以兼容 MLO"
+        );
+
+        // Must NOT overwrite a concurrent `pending` record when lock is held!
+        let pend = OpState {
+            operation_id: "op-124".into(),
+            op_target: "enable".into(),
+            op_phase: "pending".into(),
+            op_result: String::new(),
+            warning: "keep".into(),
+            op_deadline_sec: 12345,
+        };
+        write_op_state_atomic(&dir, &pend).unwrap();
+        let lock_file = fs::File::open(dir.join("lock")).unwrap();
+        assert_eq!(unsafe { flock(lock_file.as_raw_fd(), LOCK_EX | LOCK_NB) }, 0);
+        let mut ctx_busy = Wifi7Context::new();
+        ctx_busy.state.managed = true;
+        ctx_busy.state.configured = true;
+        ctx_busy.state.active = true;
+        ctx_busy.state.links = 2;
+        load_op_state(&dir, &mut ctx_busy, false);
+        assert!(ctx_busy.state.pending);
+        assert_eq!(ctx_busy.state.op_phase, "pending");
+        assert_eq!(read_op_state(&dir).unwrap().op_phase, "pending");
+        unsafe {
+            let _ = flock(lock_file.as_raw_fd(), LOCK_UN);
+        }
+        drop(lock_file);
+
+        // Must NOT clear if still pending
+        let mut p_op = pend.clone();
+        assert!(!clear_stale_recovered_op_state(&dir, &ctx.state, &mut p_op));
+
+        // Without lock file on disk, status read must remain strictly read-only on disk
+        fs::remove_file(dir.join("lock")).unwrap();
+        write_op_state_atomic(&dir, &stale).unwrap();
+        let mut ctx_nolock = Wifi7Context::new();
+        ctx_nolock.state.managed = true;
+        ctx_nolock.state.configured = true;
+        ctx_nolock.state.active = true;
+        ctx_nolock.state.links = 2;
+        load_op_state(&dir, &mut ctx_nolock, false);
+        assert_eq!(ctx_nolock.state.op_phase, "succeeded");
+        assert_eq!(read_op_state(&dir).unwrap().op_phase, "failed");
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

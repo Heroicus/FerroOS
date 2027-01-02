@@ -15,7 +15,7 @@ use std::fs;
 use std::os::raw::{c_int, c_ulong};
 #[cfg(target_os = "linux")]
 use std::os::raw::c_void;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use zte_sys::libc_ffi::{close, iowr, ETH_P_RARP};
 #[cfg(target_os = "linux")]
@@ -102,6 +102,9 @@ pub fn is_pure_local_ap_if(ifname: &str) -> bool {
     if ifname.starts_with("phy") && ifname.contains("-ap") {
         return true;
     }
+    if ifname.starts_with("zte-mld") {
+        return true;
+    }
     if let Some(rest) = ifname.strip_prefix("wlan") {
         return rest.as_bytes().first().is_some_and(|b| b.is_ascii_digit());
     }
@@ -115,6 +118,22 @@ pub fn is_pure_local_ap_if(ifname: &str) -> bool {
         return rest.as_bytes().first().is_some_and(|b| b.is_ascii_digit());
     }
     false
+}
+
+fn is_sysfs_local_wifi_ap(sysfs_root: &Path, ifname: &str) -> bool {
+    if ifname.is_empty() {
+        return false;
+    }
+    let low = ifname.to_ascii_lowercase();
+    if low.contains("wds")
+        || low.contains(".sta")
+        || low.starts_with("apcli")
+        || low.starts_with("mesh")
+        || low.starts_with("fttr")
+    {
+        return false;
+    }
+    sysfs_root.join(ifname).join("phy80211").exists()
 }
 
 /// Builds the exact 60-byte IEEE 802.3 RARP frame (`0x8035`, `ARPOP_RREQUEST = 3`,
@@ -578,8 +597,8 @@ impl RoamDatapath {
             if new_ifindex > 0 && sidx == new_ifindex {
                 continue;
             }
-            // Skip pure local non-WDS AP VAPs
-            if is_pure_local_ap_if(&sif) {
+            // Skip pure local non-WDS AP VAPs (including zte-mld* & any phy80211 non-backhaul wifi)
+            if is_pure_local_ap_if(&sif) || is_sysfs_local_wifi_ap(&self.sysfs_root, &sif) {
                 continue;
             }
             if let Some(ref mut rec) = self.recorder {
@@ -886,15 +905,26 @@ mod tests {
     #[test]
     fn pure_local_ap_filter_preserves_backhaul_interfaces() {
         assert!(is_pure_local_ap_if("phy0-ap0"));
+        assert!(is_pure_local_ap_if("zte-mld0"));
+        assert!(is_pure_local_ap_if("zte-mld0.link1"));
         assert!(is_pure_local_ap_if("wlan0"));
         assert!(is_pure_local_ap_if("ath1"));
         assert!(is_pure_local_ap_if("ra0"));
         assert!(is_pure_local_ap_if("rax0"));
         assert!(!is_pure_local_ap_if("phy0-ap0.sta1"));
+        assert!(!is_pure_local_ap_if("zte-mld0.sta1"));
         assert!(!is_pure_local_ap_if("wds0"));
         assert!(!is_pure_local_ap_if("mesh0"));
         assert!(!is_pure_local_ap_if("fttr0"));
         assert!(!is_pure_local_ap_if("apcli0"));
         assert!(!is_pure_local_ap_if("lan1"));
+
+        // Verify sysfs phy80211 check suppresses custom AP names from RARP fanout
+        let sysfs_dir = std::env::temp_dir().join(format!("ferro-dp-phy80211-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&sysfs_dir);
+        fs::create_dir_all(sysfs_dir.join("customwifi0/phy80211")).unwrap();
+        assert!(is_sysfs_local_wifi_ap(&sysfs_dir, "customwifi0"));
+        assert!(!is_sysfs_local_wifi_ap(&sysfs_dir, "lan1"));
+        let _ = fs::remove_dir_all(&sysfs_dir);
     }
 }

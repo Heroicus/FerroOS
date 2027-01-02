@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
-/* FerroOS 6.5.0 — Domain: Clients (Zero global table pollution, zero tr::after/order hacks, clean .cli-mob-card Grid) */
+/* FerroOS 7.0.3 — Domain: Clients (Zero global table pollution, clean .cli-mob-card Grid) */
 
 .cli-desk,
 .cli-inspector { min-width: 0; font-variant-numeric: tabular-nums; container: studio / inline-size; }
@@ -7,7 +7,10 @@
 .cli-policy-kpis.grid-6 { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 10px; }
 
 .cli-toolbar { display: flex; flex-direction: column; gap: 10px; width: 100%; min-width: 0; }
-.cli-filter-strip { max-width: 100%; overflow-x: auto; scrollbar-width: none; overscroll-behavior-x: contain; }
+.cli-filter-strip {
+  max-width: 100%; overflow-x: auto; scrollbar-width: none; overscroll-behavior-x: contain;
+  scroll-padding-inline: 12px;
+}
 .cli-filter-strip::-webkit-scrollbar { display: none; }
 .cli-toolbar-tools { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; width: 100%; min-width: 0; }
 .cli-search { flex: 1 1 220px; min-width: 0; }
@@ -82,12 +85,18 @@
 @media (max-width: 768px) {
   .cli-drw-kpis { grid-template-columns: minmax(0, 1fr); }
   .cli-policy-kpis.grid-6 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .cli-filter-strip {
+    padding-right: 18px;
+    -webkit-mask-image: linear-gradient(to right, #000 0%, #000 calc(100% - 22px), transparent 100%);
+    mask-image: linear-gradient(to right, #000 0%, #000 calc(100% - 22px), transparent 100%);
+  }
   .cli-toolbar-tools { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
-  .cli-toolbar-tools .cli-search { grid-column: 1 / -1; }
+  .cli-toolbar-tools .cli-search,
+  .cli-toolbar-tools .input.filter-input { grid-column: 1 / -1; width: 100%; max-width: 100%; }
   .cli-scope-select, .cli-sort-sel { width: 100%; }
 
-  .cli-list-table tbody { display: flex; flex-direction: column; gap: 10px; }
-  .cli-list-table tbody tr.cli-mob-card {
+  .cli-list-table tbody { display: flex; flex-direction: column; gap: 8px; }
+  table.data-table.cli-list-table tbody tr.cli-mob-card {
     display: grid;
     grid-template-columns: minmax(0, 1fr) auto;
     grid-template-areas:
@@ -95,30 +104,55 @@
       "ip access"
       "app app"
       "ops ops";
-    gap: 7px 10px;
-    padding: 12px;
+    gap: 6px 10px;
+    padding: 11px 12px;
     border-radius: var(--r-md);
     border: 1px solid var(--el-1-border);
     background: var(--el-1-row);
   }
-  .cli-list-table tbody tr.cli-mob-card > td {
-    display: flex; align-items: center; padding: 0; border: 0; width: auto; min-width: 0; text-align: left;
+  table.data-table.cli-list-table tbody tr.cli-mob-card > td {
+    display: flex; align-items: center; justify-content: flex-start;
+    padding: 0; border: 0; width: auto; min-width: 0; text-align: left;
   }
-  .cli-list-table tbody tr.cli-mob-card > td::before { display: none; }
-  .cli-list-table tbody tr.cli-mob-card > td[data-col="name"] { grid-area: name; }
-  .cli-list-table tbody tr.cli-mob-card > td[data-col="rate"] { grid-area: rate; justify-content: flex-end; }
-  .cli-list-table tbody tr.cli-mob-card > td[data-col="ip"] { grid-area: ip; color: var(--ink-2); }
-  .cli-list-table tbody tr.cli-mob-card > td[data-col="access"] { grid-area: access; justify-content: flex-end; }
-  .cli-list-table tbody tr.cli-mob-card > td[data-col="app"] {
-    grid-area: app; padding-top: 6px; border-top: 1px solid var(--el-1-hairline);
+  table.data-table.cli-list-table tbody tr.cli-mob-card > td::before { display: none; }
+  table.data-table.cli-list-table tbody tr.cli-mob-card > td[data-col="name"] {
+    grid-area: name; flex-direction: row; align-items: center; padding: 0;
   }
-  .cli-list-table tbody tr.cli-mob-card > td[data-col="ops"] {
-    grid-area: ops; padding-top: 8px; border-top: 1px solid var(--el-1-hairline);
+  table.data-table.cli-list-table tbody tr.cli-mob-card > td[data-col="name"] .cli-host-cell {
+    flex-wrap: nowrap; align-items: center; justify-content: flex-start; width: 100%;
   }
-  .cli-list-table tbody tr.cli-mob-card > td[data-col="ops"] > .cli-ops-row {
+  table.data-table.cli-list-table tbody tr.cli-mob-card > td[data-col="rate"] {
+    grid-area: rate; justify-content: flex-end; align-self: center;
+  }
+  table.data-table.cli-list-table tbody tr.cli-mob-card > td[data-col="rate"] .cli-live-rate {
+    font-size: var(--t-micro); text-align: right;
+  }
+  table.data-table.cli-list-table tbody tr.cli-mob-card > td[data-col="ip"] {
+    grid-area: ip; color: var(--ink-2); font-size: var(--t-micro);
+  }
+  table.data-table.cli-list-table tbody tr.cli-mob-card > td[data-col="ip"] .cell-stack {
+    align-items: flex-start; text-align: left;
+  }
+  table.data-table.cli-list-table tbody tr.cli-mob-card > td[data-col="access"] {
+    grid-area: access; justify-content: flex-end; align-items: center;
+  }
+  table.data-table.cli-list-table tbody tr.cli-mob-card > td[data-col="access"] .cli-link-fields {
+    justify-content: flex-end;
+  }
+  table.data-table.cli-list-table tbody tr.cli-mob-card > td[data-col="app"] {
+    grid-area: app; justify-content: flex-start; padding-top: 6px; border-top: 1px solid var(--el-1-hairline);
+  }
+  table.data-table.cli-list-table tbody tr.cli-mob-card > td[data-col="app"] .cli-app-cluster {
+    justify-content: flex-start; width: 100%;
+  }
+  table.data-table.cli-list-table tbody tr.cli-mob-card > td[data-col="ops"] {
+    grid-area: ops; padding-top: 7px; border-top: 1px solid var(--el-1-hairline);
+  }
+  table.data-table.cli-list-table tbody tr.cli-mob-card > td[data-col="ops"] > .cli-ops-row {
     width: 100%; display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 6px;
   }
-  .cli-list-table tbody tr.cli-mob-card .cli-op-btn {
-    width: 100%; min-height: 44px; padding: 4px 6px; justify-content: center; font-size: var(--t-micro);
+  table.data-table.cli-list-table tbody tr.cli-mob-card .cli-op-btn {
+    width: 100%; min-height: 38px; padding: 4px 6px; justify-content: center;
+    font-size: var(--t-micro); border-radius: var(--r-sm);
   }
 }

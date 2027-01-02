@@ -1447,6 +1447,12 @@ fn test_end_to_end_status_and_mac_snap_json_schemas() {
     assert_eq!(status_j.get("available").as_bool(), true);
     assert_eq!(status_j.get("experimental_sqm").as_str(), "Y");
     assert_eq!(status_j.get("queue_split").as_bool(), true);
+    // Status must distinguish an applied upload shaper from a falsely "enabled"
+    // policy that has no usable hardware shaper in either direction.
+    assert_eq!(status_j.get("upload_shaper_active").as_bool(), true);
+    assert_eq!(status_j.get("download_shaper_active").as_bool(), false);
+    assert_eq!(status_j.get("shaper_active").as_bool(), true);
+    assert_eq!(status_j.get("enabled_unshaped").as_bool(), false);
     assert_eq!(status_j.get("config").get("policy_gen").as_f64() as u32, 7);
     assert_eq!(status_j.get("config").get("strict_q0").as_bool(), true);
     assert_eq!(status_j.get("autorate").get("running").as_bool(), true);
@@ -3652,6 +3658,10 @@ fn test_sqm_v6_status_json_ext_fields_and_wan_dl_pipe() {
     assert_eq!(sj.get("counters").get("dpi_quic_sni").as_f64() as u64, 77);
     assert_eq!(sj.get("shapers").as_arr()[0].get("queue").as_str(), "wan_dl_pipe");
     assert_eq!(sj.get("shapers").as_arr()[0].get("ecn_mark").as_bool(), true);
+    assert_eq!(sj.get("upload_shaper_active").as_bool(), false);
+    assert_eq!(sj.get("download_shaper_active").as_bool(), true);
+    assert_eq!(sj.get("shaper_active").as_bool(), true);
+    assert_eq!(sj.get("enabled_unshaped").as_bool(), false);
     assert_eq!(sj.get("flow_caps").as_arr().len(), 300);
 
     // Real zero counters in /proc/net/nf_sqm_learn report sqm_learn_proc_ok=true.
@@ -3692,6 +3702,26 @@ fn test_sqm_v6_status_json_ext_fields_and_wan_dl_pipe() {
     assert_eq!(sj_miss.get("counters").get("dpi_quic_sni").as_f64() as u64, 0);
     assert_eq!(sj_miss.get("config").get("pcq_up_cir_kbps").as_f64() as u64, 0);
     assert_eq!(sj_miss.get("config").get("wan_phys").as_str(), "eth1");
+
+    // enabled=1 with no actually applied/positive shaper must be diagnosed
+    // explicitly instead of pretending bufferbloat shaping is active.
+    {
+        let mut st = io.state.lock().unwrap();
+        let mut qst = st.qos_status.unwrap();
+        for sh in &mut qst.shapers[..qst.shaper_count as usize] {
+            sh.applied = 0;
+        }
+        st.qos_status = Some(qst);
+        if let Some(snap) = st.sqm_snap.as_mut() {
+            snap.enabled = 1;
+        }
+    }
+    assert_eq!(run_sqm_npu_ctl(&io, &sv(&["sqm-npu-ctl", "status"])), 0);
+    let sj_unshaped = JParser::parse(&io.take_stdout()).unwrap();
+    assert_eq!(sj_unshaped.get("upload_shaper_active").as_bool(), false);
+    assert_eq!(sj_unshaped.get("download_shaper_active").as_bool(), false);
+    assert_eq!(sj_unshaped.get("shaper_active").as_bool(), false);
+    assert_eq!(sj_unshaped.get("enabled_unshaped").as_bool(), true);
 }
 
 #[test]

@@ -340,19 +340,37 @@ fn run_daemon_inner(
         }
     };
 
-    // Spawn background health-probe + STUN keepalive + 12h ACME renewal check thread.
+    let stun_reset = Arc::new(AtomicBool::new(false));
+
+    // Spawn background health-probe + 12h ACME renewal check thread, and an independent
+    // STUN keepalive thread so slow backend DNS never starves STUN NAT1 keepalives.
     let bg_handle = spawn_background_worker(
         shared.clone(),
         sysroot.map(Path::to_path_buf),
         global_stop.clone(),
         ext_reload.clone(),
     );
+    let stun_handle = spawn_stun_worker(
+        shared.clone(),
+        sysroot.map(Path::to_path_buf),
+        global_stop.clone(),
+        stun_reset.clone(),
+    );
 
     // Reconcile initial listeners.
+    let mut active_cfg = initial_cfg;
     let mut running: BTreeMap<String, RunningListener> = BTreeMap::new();
-    reconcile_listeners(&initial_cfg, &shared, &global_stop, &mut running);
+    let mut bind_retries: HashMap<String, (usize, u64)> = HashMap::new();
+    reconcile_listeners(
+        &active_cfg,
+        &shared,
+        &global_stop,
+        &mut running,
+        &mut bind_retries,
+        monotonic_ms(),
+    );
 
-    // Main control loop: react to SIGHUP reloads and SIGTERM/SIGINT stops.
+    // Main control loop: react to SIGHUP reloads, transient bind retries, and SIGTERM/SIGINT stops.
     while !should_stop(&ext_stop) {
         if take_reload(&ext_reload) {
             match GateConfig::load(sysroot).and_then(|c| c.validate().map(|()| c)) {
@@ -369,23 +387,48 @@ fn run_daemon_inner(
                     shared.metrics.sync_config(&new_cfg);
                     *shared.config.write().unwrap_or_else(|e| e.into_inner()) =
                         Arc::new(new_cfg.clone());
-                    reconcile_listeners(&new_cfg, &shared, &global_stop, &mut running);
+                    active_cfg = new_cfg;
+                    bind_retries.clear();
+                    stun_reset.store(true, Ordering::SeqCst);
+                    reconcile_listeners(
+                        &active_cfg,
+                        &shared,
+                        &global_stop,
+                        &mut running,
+                        &mut bind_retries,
+                        monotonic_ms(),
+                    );
                 }
                 Err(e) => {
                     eprintln!("ferro-gate SIGHUP reload ignored (invalid config): {e}");
                 }
             }
+        } else if !bind_retries.is_empty() {
+            let now_ms = monotonic_ms();
+            if bind_retries.values().any(|&(_, due)| now_ms >= due) {
+                reconcile_listeners(
+                    &active_cfg,
+                    &shared,
+                    &global_stop,
+                    &mut running,
+                    &mut bind_retries,
+                    now_ms,
+                );
+            }
         }
         thread::sleep(Duration::from_millis(100));
     }
 
-    // Graceful shutdown: stop all acceptors, UDS server, and background worker.
+    // Graceful shutdown: stop all acceptors, UDS server, STUN worker, and maintenance worker.
     global_stop.store(true, Ordering::SeqCst);
     for (_, rl) in running {
         rl.stop.store(true, Ordering::SeqCst);
         let _ = rl.handle.join();
     }
     if let Some(h) = uds_handle {
+        let _ = h.join();
+    }
+    if let Some(h) = stun_handle {
         let _ = h.join();
     }
     if let Some(h) = bg_handle {
@@ -516,11 +559,15 @@ fn bind_tcp_listener(addr: &str, port: u16) -> io::Result<TcpListener> {
     }
 }
 
+const BIND_BACKOFF_SCHEDULE_MS: [u64; 6] = [250, 500, 1_000, 2_000, 4_000, 10_000];
+
 fn reconcile_listeners(
     cfg: &GateConfig,
     shared: &Arc<DaemonShared>,
     global_stop: &Arc<AtomicBool>,
     running: &mut BTreeMap<String, RunningListener>,
+    bind_retries: &mut HashMap<String, (usize, u64)>,
+    now_ms: u64,
 ) {
     let desired: BTreeMap<String, &ListenerConfig> = cfg
         .listeners
@@ -529,66 +576,77 @@ fn reconcile_listeners(
         .map(|l| (l.id.clone(), l))
         .collect();
 
-    // Stop listeners that were removed, disabled, or changed bind address/port.
-    let to_stop: Vec<String> = running
-        .iter()
-        .filter_map(|(id, rl)| match desired.get(id) {
-            Some(l) if l.listen_addr == rl.listen_addr && l.port == rl.port => None,
-            _ => Some(id.clone()),
-        })
+    // 1. Stop listeners that were explicitly removed or disabled (keep unchanged or
+    //    bind-address-changed listeners alive until replacement successfully binds!).
+    let to_remove: Vec<String> = running
+        .keys()
+        .filter(|id| !desired.contains_key(*id))
+        .cloned()
         .collect();
-
-    for id in to_stop {
+    for id in to_remove {
+        bind_retries.remove(&id);
         if let Some(rl) = running.remove(&id) {
             rl.stop.store(true, Ordering::SeqCst);
             let _ = rl.handle.join();
         }
     }
 
-    // Spawn new or rebound listeners.
+    // 2. Bind-before-close new or changed-endpoint listeners, with bounded retry backoff.
     for (id, lcfg) in desired {
-        if running.contains_key(&id) {
-            continue;
+        if let Some(existing) = running.get(&id) {
+            if existing.listen_addr == lcfg.listen_addr && existing.port == lcfg.port {
+                bind_retries.remove(&id);
+                continue;
+            }
         }
-        match bind_tcp_listener(&lcfg.listen_addr, lcfg.port) {
-            Ok(tcp) => {
-                if let Err(e) = tcp.set_nonblocking(true) {
-                    eprintln!("ferro-gate listener '{id}' nonblocking failed: {e}");
-                    continue;
-                }
-                let l_stop = Arc::new(AtomicBool::new(false));
-                let l_stop_bg = l_stop.clone();
-                let g_stop = global_stop.clone();
-                let sh = shared.clone();
-                let lid = id.clone();
+        if let Some(&(_, due_ms)) = bind_retries.get(&id) {
+            if now_ms < due_ms {
+                continue;
+            }
+        }
 
-                match thread::Builder::new()
-                    .name(format!("fg-acc-{id}"))
-                    .stack_size(LISTENER_THREAD_STACK_BYTES)
-                    .spawn(move || {
-                        run_listener_accept_loop(tcp, lid, sh, g_stop, l_stop_bg);
-                    }) {
-                    Ok(handle) => {
-                        running.insert(
-                            id,
-                            RunningListener {
-                                listen_addr: lcfg.listen_addr.clone(),
-                                port: lcfg.port,
-                                stop: l_stop,
-                                handle,
-                            },
-                        );
-                    }
-                    Err(e) => {
-                        eprintln!("ferro-gate listener '{id}' thread spawn failed: {e}");
-                    }
+        let attempt_res = bind_tcp_listener(&lcfg.listen_addr, lcfg.port).and_then(|tcp| {
+            tcp.set_nonblocking(true)?;
+            let l_stop = Arc::new(AtomicBool::new(false));
+            let l_stop_bg = l_stop.clone();
+            let g_stop = global_stop.clone();
+            let sh = shared.clone();
+            let lid = id.clone();
+
+            thread::Builder::new()
+                .name(format!("fg-acc-{id}"))
+                .stack_size(LISTENER_THREAD_STACK_BYTES)
+                .spawn(move || {
+                    run_listener_accept_loop(tcp, lid, sh, g_stop, l_stop_bg);
+                })
+                .map(|handle| RunningListener {
+                    listen_addr: lcfg.listen_addr.clone(),
+                    port: lcfg.port,
+                    stop: l_stop,
+                    handle,
+                })
+        });
+
+        match attempt_res {
+            Ok(new_rl) => {
+                bind_retries.remove(&id);
+                if let Some(old_rl) = running.insert(id, new_rl) {
+                    old_rl.stop.store(true, Ordering::SeqCst);
+                    let _ = old_rl.handle.join();
                 }
             }
             Err(e) => {
-                eprintln!(
-                    "ferro-gate listener '{id}' bind {}:{} failed: {e}",
-                    lcfg.listen_addr, lcfg.port
-                );
+                let cur_step = bind_retries.get(&id).map_or(0, |&(s, _)| s);
+                let delay = BIND_BACKOFF_SCHEDULE_MS
+                    [cur_step.min(BIND_BACKOFF_SCHEDULE_MS.len() - 1)];
+                let next_step = (cur_step + 1).min(BIND_BACKOFF_SCHEDULE_MS.len() - 1);
+                bind_retries.insert(id.clone(), (next_step, now_ms.saturating_add(delay)));
+                if cur_step == 0 {
+                    eprintln!(
+                        "ferro-gate listener '{id}' bind {}:{} failed (keeping existing listener active, retry in {delay}ms): {e}",
+                        lcfg.listen_addr, lcfg.port
+                    );
+                }
             }
         }
     }
@@ -844,9 +902,61 @@ fn relay_raw_target(
     }
 }
 
+/// Dedicated STUN NAT1 keepalive worker: scheduled independently from backend health probes and
+/// ACME renewals so slow backend DNS never starves STUN keepalives. Resets timers on `SIGHUP`.
+fn spawn_stun_worker(
+    shared: Arc<DaemonShared>,
+    sysroot: Option<PathBuf>,
+    stop: Arc<AtomicBool>,
+    stun_reset: Arc<AtomicBool>,
+) -> Option<thread::JoinHandle<()>> {
+    thread::Builder::new()
+        .name("fg-bg-stun".to_string())
+        .stack_size(BG_THREAD_STACK_BYTES)
+        .spawn(move || {
+            let mut stun_last_sec: HashMap<String, u64> = HashMap::new();
+
+            while !stop.load(Ordering::Relaxed) {
+                if stun_reset.swap(false, Ordering::SeqCst) {
+                    stun_last_sec.clear();
+                }
+
+                let now_sec = monotonic_ms() / 1000;
+                let cfg = shared
+                    .config
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone();
+
+                for st in &cfg.stuns {
+                    if stop.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    if !st.enabled {
+                        continue;
+                    }
+                    let interval = (st.keepalive_sec as u64).max(5);
+                    let prev = stun_last_sec.get(&st.id).copied().unwrap_or(0);
+                    if now_sec.saturating_sub(prev) >= interval || prev == 0 {
+                        stun_last_sec.insert(st.id.clone(), now_sec);
+                        let _ = stun::probe_keepalive(&st.id, sysroot.as_deref());
+                    }
+                }
+
+                // Interruptible 1-second sleep reacting promptly to SIGHUP STUN reset.
+                for _ in 0..10 {
+                    if stop.load(Ordering::Relaxed) || stun_reset.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(100));
+                }
+            }
+        })
+        .ok()
+}
+
 /// Background maintenance worker:
 /// - Periodic TCP/HTTP upstream health probes
-/// - STUN NAT1 keepalive probes
 /// - 12-hour ACME certificate expiry & auto-renewal check
 fn spawn_background_worker(
     shared: Arc<DaemonShared>,
@@ -860,7 +970,6 @@ fn spawn_background_worker(
         .spawn(move || {
             let mut last_health_sec = 0u64;
             let mut last_acme_sec = monotonic_ms() / 1000;
-            let mut stun_last_sec: HashMap<String, u64> = HashMap::new();
 
             while !stop.load(Ordering::Relaxed) {
                 let now_sec = monotonic_ms() / 1000;
@@ -889,20 +998,7 @@ fn spawn_background_worker(
                     }
                 }
 
-                // 2. STUN NAT1 keepalive probes (volatile tmpfs state, zero flash wear).
-                for st in &cfg.stuns {
-                    if !st.enabled {
-                        continue;
-                    }
-                    let interval = (st.keepalive_sec as u64).max(5);
-                    let prev = stun_last_sec.get(&st.id).copied().unwrap_or(0);
-                    if now_sec.saturating_sub(prev) >= interval {
-                        stun_last_sec.insert(st.id.clone(), now_sec);
-                        let _ = stun::probe_keepalive(&st.id, sysroot.as_deref());
-                    }
-                }
-
-                // 3. 12-hour ACME auto-renewal check.
+                // 2. 12-hour ACME auto-renewal check.
                 if cfg.global.acme_auto_renew
                     && now_sec.saturating_sub(last_acme_sec) >= ACME_CHECK_INTERVAL_SEC
                 {
@@ -1460,6 +1556,207 @@ mod tests {
             "active_conns slot MUST be released after stalled ClientHello timeout"
         );
         cli_th.join().unwrap();
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn reload_bind_before_close_keeps_old_listener_and_retries_transient_failure() {
+        let tmp = PathBuf::from(format!(
+            "/tmp/fg-bind-retry-{}-{}",
+            std::process::id(),
+            monotonic_ms()
+        ));
+        fs::create_dir_all(&tmp).unwrap();
+
+        let port_a = pick_free_port();
+        let port_b = pick_free_port();
+        assert_ne!(port_a, port_b);
+
+        let mut cfg = GateConfig {
+            global: GateGlobal {
+                enabled: true,
+                max_conns: 32,
+                metrics_sock: "/run/ferro/gate.sock".to_string(),
+                certs_dir: "/etc/ferro-gate/certs".to_string(),
+                acme_auto_renew: false,
+            },
+            ..GateConfig::default()
+        };
+        cfg.listeners.push(ListenerConfig {
+            id: "mux_main".to_string(),
+            enabled: true,
+            listen_addr: "127.0.0.1".to_string(),
+            port: port_a,
+            protocol: ListenerProto::Http,
+            default_action: DefaultAction::Drop444,
+            ..ListenerConfig::default()
+        });
+        cfg.sites.push(SiteConfig {
+            id: "fixed_ok".to_string(),
+            listener_id: "mux_main".to_string(),
+            domains: vec!["ok.ferro.test".to_string()],
+            mode: SiteMode::Fixed,
+            fixed_status: 200,
+            fixed_body: "ALIVE".to_string(),
+            ..SiteConfig::default()
+        });
+        cfg.save(Some(&tmp)).unwrap();
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let reload = Arc::new(AtomicBool::new(false));
+        let stop_bg = stop.clone();
+        let reload_bg = reload.clone();
+        let tmp_bg = tmp.clone();
+        let th = thread::spawn(move || run_daemon_with_controls(Some(&tmp_bg), stop_bg, reload_bg));
+
+        let addr_a = format!("127.0.0.1:{port_a}");
+        let addr_b = format!("127.0.0.1:{port_b}");
+        let mut ready = false;
+        for _ in 0..40 {
+            if TcpStream::connect(&addr_a).is_ok() {
+                ready = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+        assert!(ready, "initial listener on port_a failed to start");
+
+        // Occupy port_b exclusively so reload bind on port_b fails transiently
+        let blocker = TcpListener::bind(&addr_b).unwrap();
+        cfg.listeners[0].port = port_b;
+        cfg.save(Some(&tmp)).unwrap();
+        reload.store(true, Ordering::SeqCst);
+        thread::sleep(Duration::from_millis(300));
+
+        // Old listener on port_a MUST remain alive and serving HTTP requests!
+        {
+            let mut cli = TcpStream::connect(&addr_a).unwrap();
+            cli.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            cli.write_all(b"GET / HTTP/1.1\r\nHost: ok.ferro.test\r\nConnection: close\r\n\r\n")
+                .unwrap();
+            let mut out = Vec::new();
+            cli.read_to_end(&mut out).unwrap();
+            assert!(String::from_utf8_lossy(&out).ends_with("ALIVE"));
+        }
+
+        // Release port_b -> backoff retry binds port_b and closes port_a cleanly!
+        drop(blocker);
+        let mut rebound = false;
+        for _ in 0..40 {
+            if let Ok(mut cli) = TcpStream::connect(&addr_b) {
+                let _ = cli.set_read_timeout(Some(Duration::from_secs(2)));
+                if cli
+                    .write_all(b"GET / HTTP/1.1\r\nHost: ok.ferro.test\r\nConnection: close\r\n\r\n")
+                    .is_ok()
+                {
+                    let mut out = Vec::new();
+                    let _ = cli.read_to_end(&mut out);
+                    if String::from_utf8_lossy(&out).ends_with("ALIVE") {
+                        rebound = true;
+                        break;
+                    }
+                }
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
+        assert!(rebound, "listener failed to bind port_b via backoff retry");
+
+        stop.store(true, Ordering::SeqCst);
+        assert_eq!(th.join().unwrap(), 0);
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn independent_stun_worker_resets_keepalive_timer_on_sighup_reload() {
+        use std::net::UdpSocket;
+        let srv = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let srv_addr = srv.local_addr().unwrap();
+        srv.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let probes = Arc::new(AtomicU32::new(0));
+        let probes_bg = probes.clone();
+        let srv_th = thread::spawn(move || {
+            let mut buf = [0u8; 256];
+            for _ in 0..2 {
+                let Ok((n, peer)) = srv.recv_from(&mut buf) else {
+                    break;
+                };
+                if n >= 20 {
+                    probes_bg.fetch_add(1, Ordering::Relaxed);
+                    let mut tx_id = [0u8; 12];
+                    tx_id.copy_from_slice(&buf[8..20]);
+                    let resp = crate::stun::build_test_binding_response_for_tests(
+                        tx_id,
+                        SocketAddr::new(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 9)), 44444),
+                    );
+                    let _ = srv.send_to(&resp, peer);
+                }
+            }
+        });
+
+        let tmp = PathBuf::from(format!(
+            "/tmp/fg-stun-reset-{}-{}",
+            std::process::id(),
+            monotonic_ms()
+        ));
+        fs::create_dir_all(&tmp).unwrap();
+        let mut cfg = GateConfig {
+            global: GateGlobal {
+                enabled: true,
+                max_conns: 32,
+                metrics_sock: "/run/ferro/gate.sock".to_string(),
+                certs_dir: "/etc/ferro-gate/certs".to_string(),
+                acme_auto_renew: false,
+            },
+            ..GateConfig::default()
+        };
+        let probe_udp = UdpSocket::bind("0.0.0.0:0").unwrap();
+        let udp_listen_port = probe_udp.local_addr().unwrap().port();
+        drop(probe_udp);
+        cfg.stuns.push(crate::config::StunConfig {
+            id: "s_reset".to_string(),
+            enabled: true,
+            protocol: crate::config::StunProto::Udp,
+            listen_port: udp_listen_port,
+            stun_server: srv_addr.to_string(),
+            keepalive_sec: 300, // very long timer: ONLY SIGHUP reset should fire probe #2 promptly!
+            sync_fw4: false,
+            ..crate::config::StunConfig::default()
+        });
+        cfg.save(Some(&tmp)).unwrap();
+
+        let shared = Arc::new(DaemonShared {
+            config: Arc::new(RwLock::new(Arc::new(cfg))),
+            cert_store: Arc::new(RwLock::new(CertStore::empty())),
+            waf: Arc::new(WafEngine::new()),
+            metrics: Arc::new(MetricsHub::new()),
+            active_conns: Arc::new(AtomicU32::new(0)),
+        });
+        let stop = Arc::new(AtomicBool::new(false));
+        let stun_reset = Arc::new(AtomicBool::new(false));
+        let h = spawn_stun_worker(shared, Some(tmp.clone()), stop.clone(), stun_reset.clone()).unwrap();
+
+        // Wait for initial probe #1
+        for _ in 0..30 {
+            if probes.load(Ordering::Relaxed) >= 1 {
+                break;
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+        assert_eq!(probes.load(Ordering::Relaxed), 1);
+
+        // Simulate SIGHUP reload resetting STUN timer -> probe #2 fires immediately despite 300s interval!
+        stun_reset.store(true, Ordering::SeqCst);
+        for _ in 0..30 {
+            if probes.load(Ordering::Relaxed) >= 2 {
+                break;
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+        assert_eq!(probes.load(Ordering::Relaxed), 2);
+
+        stop.store(true, Ordering::SeqCst);
+        h.join().unwrap();
+        srv_th.join().unwrap();
         let _ = fs::remove_dir_all(&tmp);
     }
 }

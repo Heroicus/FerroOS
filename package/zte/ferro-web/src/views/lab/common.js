@@ -5,6 +5,7 @@ import {
   h,
   renderBadge as rb,
 } from '../../lib/ui-kit.js';
+import { hasWifi, isZxNpu, offloadKind, cryptoKind } from '../../lib/caps.js';
 
 export const SENTINELS = [
   ['转发引擎丢包', '转发丢包', 'danger'],
@@ -33,8 +34,25 @@ export const GOV_LABEL = {
 export const arr = (x) => (Array.isArray(x) ? x : []);
 export const liveEl = (el) => el?.__ferroLive || el;
 export const cat = (...a) => a.filter(Boolean).join(' · ') || '--';
-export const chipOf = (id) =>
-  id === 'g7615v2' ? 'MT7916 (Wi-Fi 6)' : id === 'g7715v5' ? 'QCN9224 (Wi-Fi 7)' : /^(g100|f7715tv3)/.test(id) ? 'MT7993 (Wi-Fi 7)' : 'Wi-Fi 无线射频';
+export const chipOf = (id, caps = null) => {
+  const bid = String(id || '').toLowerCase();
+  const arch = String(caps?.arch || '').toLowerCase();
+  const off = caps ? offloadKind(caps) : '';
+  const cry = caps ? cryptoKind(caps) : '';
+  if (bid === 'g7615v2') return 'MT7916 (Wi-Fi 6)';
+  if (bid === 'g7715v5') return 'QCN9224 (Wi-Fi 7)';
+  if (/^(g100|f7715tv3)/.test(bid) || (caps && isZxNpu(caps) && hasWifi(caps))) return 'MT7993 (Wi-Fi 7)';
+  if (caps && !hasWifi(caps)) {
+    const parts = [
+      arch === 'x86_64' || arch === 'amd64' ? 'x86_64 多核平台' : arch ? `${arch} 平台` : '多核转发引擎',
+      off === 'software_flowtable' ? 'Linux 流表快转' : off && off !== 'none' ? off.toUpperCase() : '',
+      cry === 'aes_ni' ? 'AES-NI' : cry === 'armv8_ce' ? 'ARMv8-CE' : '',
+    ].filter(Boolean);
+    return parts.join(' · ') || '通用路由引擎';
+  }
+  if (off === 'mtk_wed') return 'MTK Filogic (Wi-Fi 7)';
+  return hasWifi(caps) ? 'Wi-Fi 无线射频' : '通用路由引擎';
+};
 
 export const num = (...vs) => {
   for (const v of vs) {

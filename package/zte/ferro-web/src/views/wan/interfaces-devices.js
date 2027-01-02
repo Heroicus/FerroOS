@@ -124,7 +124,7 @@ export function renderDevicesTab(ctx, data, devs, wm, onReload, { includeSfp = t
             return h('span', { class: 'badge badge-muted', title: reason || '受系统业务托管，无需手动修改' }, '受托管');
           }
           return h('div', { class: 'row', style: { justifyContent: 'flex-end', gap: '6px', flexWrap: 'wrap' } },
-            renderButton('编辑', 'btn-sm btn-primary', () => openDeviceModal(ctx, { mode: 'edit', dev: d, allDevs: devs, onReload }), { disabled: dis }),
+            renderButton('编辑', 'btn-sm', () => openDeviceModal(ctx, { mode: 'edit', dev: d, allDevs: devs, onReload }), { disabled: dis }),
             d.can_delete
               ? renderButton('删除', 'btn-sm btn-danger', () => openDeleteDeviceModal(ctx, d, onReload), { disabled: dis })
               : (d.protected || reason ? h('span', { class: 'badge badge-muted', title: reason || '系统保护设备，不可删除' }, d.protected ? '保护' : '禁删') : null));
@@ -139,16 +139,23 @@ export function renderIpv6Access(ctx, ifaces, v6, error, reload) {
   const address = ifaces.some((i) => i.v6Status.address.length);
   const prefix = ifaces.some((i) => i.v6Status.prefixes.length);
   const status = pd ? '已获得 PD' : address ? '有 IPv6 地址 · PD 未确认' : prefix ? '有前缀记录 · PD 未确认' : 'IPv6 状态未确认';
+  const summaryText = pd
+    ? 'IPv6 公网已连通 · 局域网终端已自动分配 IPv6 地址'
+    : address
+      ? '已获得广域网 IPv6 地址 · 内网前缀委派待运营商下发'
+      : '当前尚未获取到公网 IPv6 地址（如开启 IPv6 将在此汇总状态）';
   const mode = (key) => V6_LBL[v6?.[key]] || v6?.[key] || '—';
   const active = (key) => (v6?.[key] && v6[key] !== 'disabled' ? 'info' : 'neutral');
   return renderCard(
     mkHead('IPv6 接入与内网服务', renderBadge(pd ? 'ok' : 'muted', status),
       renderButton('内网 DHCPv6 服务 →', 'btn-sm', () => ctx.store.navigate('services/dhcp'))),
     error ? renderErrorBox('无法读取 IPv6 服务状态', error, reload)
-      : h('div', { class: 'iface-v6-grid' },
-        renderStatTile('路由通告 (RA)', mode('ra_mode'), '内网无状态 SLAAC 地址下发', active('ra_mode')),
-        renderStatTile('DHCPv6 地址服务', mode('dhcpv6_mode'), '有状态 IPv6 地址与 DNS 分发', active('dhcpv6_mode')),
-        renderStatTile('NDP 邻居发现代理', mode('ndp_mode'), '跨网段邻居发现代理', active('ndp_mode'))),
+      : h('div', { class: 'stack' },
+        h('div', { class: 'hint' }, summaryText),
+        h('div', { class: 'iface-v6-grid' },
+          renderStatTile('路由通告 (RA)', mode('ra_mode'), '内网无状态 SLAAC 地址下发', active('ra_mode')),
+          renderStatTile('DHCPv6 地址服务', mode('dhcpv6_mode'), '有状态 IPv6 地址与 DNS 分发', active('dhcpv6_mode')),
+          renderStatTile('NDP 邻居发现代理', mode('ndp_mode'), '跨网段邻居发现代理', active('ndp_mode')))),
     null, 'wan-v6-access');
 }
 
@@ -196,12 +203,15 @@ export function renderNetworkGlobals(ctx, data, onReload) {
   }, { disabled: dis });
 
   box.appendChild(renderCard(
-    mkHead('全局网络参数与多核包调度', renderBadge('muted', '全栈生效'), saveB),
-    h('div', { class: 'stack', style: { gap: '14px' } }, errHost,
-      h('div', { class: 'form-grid' },
-        renderField('IPv6 ULA 局域网固定前缀', h('div', { class: 'input-action-row' }, ulaIn, renderButton('随机生成', 'btn-sm', () => { d.ula_prefix = genUla(); ulaIn.value = d.ula_prefix; changed(); }, { disabled: dis }))),
-        renderField('多核数据包软件引导', mkSel([['0', '关闭（硬件加速直通推荐）'], ['1', '双核均衡引导'], ['2', '全核心并发引导']], d.packet_steering, dis, (v) => { d.packet_steering = v; })),
-        renderField('软件引导流表槽位数', mkBindIn(d.steering_flows, '留空采用系统默认', dis, (v) => { d.steering_flows = v.trim(); }, { type: 'number', min: 0, max: 65536 })),
-        renderField('DHCPv6 客户端默认 DUID', mkBindIn(d.dhcp_default_duid, '留空按网卡 MAC 自动派生', dis, (v) => { d.dhcp_default_duid = v.trim(); }))))));
+    mkHead('全局内核网络参数', renderBadge('muted', '高级调优')),
+    h('details', { class: 'adv-disclosure' },
+      h('summary', null, '展开高级内核网络与多核调度（ULA / Packet Steering / DUID）'),
+      h('div', { class: 'stack', style: { gap: '14px', marginTop: '12px' } }, errHost,
+        h('div', { class: 'form-grid' },
+          renderField('IPv6 ULA 局域网固定前缀', h('div', { class: 'input-action-row' }, ulaIn, renderButton('随机生成', 'btn-sm', () => { d.ula_prefix = genUla(); ulaIn.value = d.ula_prefix; changed(); }, { disabled: dis }))),
+          renderField('多核数据包软件引导', mkSel([['0', '关闭（硬件加速直通推荐）'], ['1', '双核均衡引导'], ['2', '全核心并发引导']], d.packet_steering, dis, (v) => { d.packet_steering = v; })),
+          renderField('软件引导流表槽位数', mkBindIn(d.steering_flows, '留空采用系统默认', dis, (v) => { d.steering_flows = v.trim(); }, { type: 'number', min: 0, max: 65536 })),
+          renderField('DHCPv6 客户端默认 DUID', mkBindIn(d.dhcp_default_duid, '留空按网卡 MAC 自动派生', dis, (v) => { d.dhcp_default_duid = v.trim(); }))),
+        h('div', { class: 'row-end' }, saveB)))));
   return box;
 }

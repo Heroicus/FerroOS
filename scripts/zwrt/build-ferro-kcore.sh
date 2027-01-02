@@ -132,23 +132,26 @@ fi
 OBJDUMP_OUT="$WORK_DIR/objdump.txt"
 READELF_R_OUT="$WORK_DIR/readelf_r.txt"
 NM_U_OUT="$WORK_DIR/nm_u.txt"
+NM_DEF_OUT="$WORK_DIR/nm_def.txt"
 READELF_S_OUT="$WORK_DIR/readelf_s.txt"
 
 "${TARGET_CROSS}objdump" -d "$CLEAN_OBJ" > "$OBJDUMP_OUT"
 "${TARGET_CROSS}readelf" -rW "$CLEAN_OBJ" > "$READELF_R_OUT"
 "${TARGET_CROSS}nm" -u --format=posix "$CLEAN_OBJ" > "$NM_U_OUT"
+"${TARGET_CROSS}nm" --defined-only --format=posix "$CLEAN_OBJ" > "$NM_DEF_OUT"
 "${TARGET_CROSS}readelf" -SW "$CLEAN_OBJ" > "$READELF_S_OUT"
 
-python3 -B - "$CRATE_PKG" "$EXPORT_PREFIX" "$OBJDUMP_OUT" "$READELF_R_OUT" "$NM_U_OUT" "$READELF_S_OUT" <<'PY'
+python3 -B - "$CRATE_PKG" "$EXPORT_PREFIX" "$OBJDUMP_OUT" "$READELF_R_OUT" "$NM_U_OUT" "$NM_DEF_OUT" "$READELF_S_OUT" <<'PY'
 import re
 import sys
 from pathlib import Path
 
-crate_pkg, export_prefix, objdump_p, reloc_p, nm_u_p, sec_p = sys.argv[1:7]
+crate_pkg, export_prefix, objdump_p, reloc_p, nm_u_p, nm_def_p, sec_p = sys.argv[1:8]
 
 objdump_txt = Path(objdump_p).read_text(encoding="utf-8", errors="replace")
 reloc_txt = Path(reloc_p).read_text(encoding="utf-8", errors="replace")
 nm_u_txt = Path(nm_u_p).read_text(encoding="utf-8", errors="replace")
+nm_def_txt = Path(nm_def_p).read_text(encoding="utf-8", errors="replace")
 sec_txt = Path(sec_p).read_text(encoding="utf-8", errors="replace")
 
 failures = []
@@ -290,8 +293,10 @@ for raw_line in reloc_txt.splitlines():
 
 # ---------------------------------------------------------------------------
 # Gate C: Undefined symbols strictly within {memcpy, memmove, memset, memcmp,
-#         bcmp, ${EXPORT_PREFIX}*}.
+#         bcmp, ${EXPORT_PREFIX}*}, rejecting ${EXPORT_PREFIX}kcore_panic
+#         (undefined or defined panic symbol leakage).
 # ---------------------------------------------------------------------------
+panic_sym = f"{export_prefix}kcore_panic"
 allowed_undef = {"memcpy", "memmove", "memset", "memcmp", "bcmp"}
 for raw_line in nm_u_txt.splitlines():
     parts = raw_line.split()
@@ -300,8 +305,19 @@ for raw_line in nm_u_txt.splitlines():
     sym = parts[0]
     if sym.endswith(":"):
         continue
-    if sym not in allowed_undef and not sym.startswith(export_prefix):
+    if sym == panic_sym:
+        failures.append(f"Gate C (panic symbol leakage in undefined symbols): {sym}")
+    elif sym not in allowed_undef and not sym.startswith(export_prefix):
         failures.append(f"Gate C (disallowed undefined symbol): {sym}")
+for raw_line in nm_def_txt.splitlines():
+    parts = raw_line.split()
+    if not parts:
+        continue
+    sym = parts[0]
+    if sym.endswith(":"):
+        continue
+    if sym == panic_sym:
+        failures.append(f"Gate C (panic symbol leakage in defined symbols): {sym}")
 
 # ---------------------------------------------------------------------------
 # Gate D: ZERO .eh_frame, .eh_frame_hdr, .BTF, or WAX (writable+executable)

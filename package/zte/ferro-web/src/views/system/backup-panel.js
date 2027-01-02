@@ -136,7 +136,7 @@ function archiveCard(ctx, nandRo, archiveUrl = '/api/system/backup/archive', res
   const setB = (t, s) => { bdg.className = `badge badge-${t}`; bdg.textContent = s; };
   const host = stk(12);
   const eHost = h('div', null);
-  const fIn = h('input', { type: 'file', accept: '.tar.gz,.tgz,application/gzip,application/x-gzip', style: { display: 'none' } });
+  const fIn = h('input', { type: 'file', accept: '.tar.gz,.tgz,application/gzip,application/x-gzip', hidden: true });
   let card = null;
   let busyOps = 0;
   let probing = false;
@@ -300,14 +300,14 @@ function uciSummaryCard(ctx, bk, bE, reload) {
         S('脱敏快照状态', safeSnapshot ? `${lines} 行` : '已保护', safeSnapshot ? `${fmtBytes(snapBytes)} · 宽带与无线密码已脱敏` : '仅展示模块清单与指纹', safeSnapshot ? 'ok' : 'warn')
       ),
       pkgs.length
-        ? h('div', { class: 'row', style: { gap: '6px', flexWrap: 'wrap' } }, ...pkgs.map((p) => B('muted', `${p?.name || '--'} · ${fmtBytes(Number(p?.size_bytes || 0))}`)))
+        ? h('div', { class: 'row-sm' }, ...pkgs.map((p) => B('muted', `${p?.name || '--'} · ${fmtBytes(Number(p?.size_bytes || 0))}`)))
         : null,
       safeSnapshot
         ? h(
             'details',
             { class: 'adv-disclosure' },
             h('summary', null, `查看脱敏配置快照（${lines} 行 · ${fmtBytes(snapBytes)}）`),
-            h('pre', { class: 'code-block', style: { maxHeight: '260px', marginTop: '10px' } }, uciText)
+            h('pre', { class: 'code-block' }, uciText)
           )
         : null
     )

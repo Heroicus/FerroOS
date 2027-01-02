@@ -17,10 +17,11 @@ use super::live_exec::{select_wifi_reload_plan, WifiReloadPlan};
 use super::model::{
     apply_wifi7_status_into_current, effective_mlo_topology_on, extract_json_f64,
     extract_json_object_slice, find_uci_section_ref, is_pon_online, normalize_o_state,
-    parse_offload_summary_ready, resolve_safe_fixed_channel, select_primary_wifi_ap_refs,
-    AuditCurrent,
+    parse_offload_summary_ready, preferred_5g_optimize_htmode, resolve_safe_fixed_channel,
+    resolve_safe_fixed_channel_for_country, select_primary_wifi_ap_refs, AuditCurrent,
 };
-use super::optimize::{handle_setup_optimize, plan_wifi_optimize_ops};
+use super::model::OptimizeProfile;
+use super::optimize::{handle_setup_optimize, plan_wifi_optimize_ops, qos_profile_plan};
 
 fn make_temp_dir(tag: &str) -> PathBuf {
     let p = PathBuf::from(format!("/tmp/fa4_setup_wizard_{}_{}", std::process::id(), tag));
@@ -256,6 +257,30 @@ fn evaluate_audit_reaches_100_only_when_live_telemetry_is_fully_optimal() {
 }
 
 #[test]
+fn optimizer_profiles_use_legal_sqm_names_and_95_percent_initial_headroom() {
+    // Legal engine profiles are only "balanced"/"smart". Historical wizard names
+    // "throughput"/"gaming" silently fell through to smart while setting 100% line
+    // rate, so the shaper could never own a queue.
+    assert_eq!(
+        qos_profile_plan(OptimizeProfile::MaxSpeed, 1000, 50),
+        (950_000, 47_500, false, "smart", "auto")
+    );
+    assert_eq!(
+        qos_profile_plan(OptimizeProfile::Gaming, 1000, 100),
+        (950_000, 95_000, true, "smart", "auto")
+    );
+    assert_eq!(
+        qos_profile_plan(OptimizeProfile::Balanced, 500, 50),
+        (475_000, 47_500, true, "smart", "auto")
+    );
+    // Saturation must not panic or wrap in debug/test builds.
+    assert_eq!(
+        qos_profile_plan(OptimizeProfile::MaxSpeed, u64::MAX, 0),
+        (u64::MAX, 0, false, "smart", "auto")
+    );
+}
+
+#[test]
 fn optimize_three_profiles_compute_expected_params_and_raise_score() {
     let dir = make_temp_dir("profiles");
     setup_bottlenecked_sysroot(&dir);
@@ -263,7 +288,7 @@ fn optimize_three_profiles_compute_expected_params_and_raise_score() {
     fs::create_dir_all(&tx).unwrap();
     let board = BoardCapabilities::g100s_17n3();
 
-    // 1. max_speed: 100% bandwidth, autorate=off, AQL=auto, keep WAN
+    // 1. max_speed: 95% initial shaping ceiling, legal smart profile, autorate=off
     let r_max = handle_setup_optimize(
         &post_req(
             r#"{"profile":"max_speed","down_mbps":1000,"up_mbps":50,"wan_action":"keep","dns_preset":"cn_fast"}"#,
@@ -279,7 +304,7 @@ fn optimize_three_profiles_compute_expected_params_and_raise_score() {
     assert_eq!(extract_json_string(&b_max, "profile").as_deref(), Some("max_speed"));
     assert_eq!(extract_json_u64(&b_max, "applied_count"), Some(4), "{b_max}");
     assert_eq!(extract_json_u64(&b_max, "skipped_count"), Some(1), "{b_max}");
-    assert!(b_max.contains("下行 1000 Mbps / 上行 50 Mbps"), "{b_max}");
+    assert!(b_max.contains("下行 950 Mbps / 上行 47 Mbps"), "{b_max}");
     assert!(b_max.contains("autorate=关闭"), "{b_max}");
     assert!(b_max.contains("AQL=auto"), "{b_max}");
     assert!(b_max.contains("223.5.5.5"), "{b_max}");
@@ -287,7 +312,7 @@ fn optimize_three_profiles_compute_expected_params_and_raise_score() {
     let after = extract_json_u64(&b_max, "after_score").unwrap();
     assert!(after > before + 50, "expected huge score jump {before}->{after}: {b_max}");
 
-    // 2. gaming: 95% headroom (950/95), autorate=on, AQL=auto (adaptive gaming AQL without throttling idle 5G/MLO)
+    // 2. gaming: 95% headroom (950/95), legal smart profile, autorate=on, AQL=auto
     let r_game = handle_setup_optimize(
         &post_req(
             r#"{"profile":"gaming","down_mbps":1000,"up_mbps":100,"wan_action":"keep","dns_preset":"isp"}"#,
@@ -305,7 +330,7 @@ fn optimize_three_profiles_compute_expected_params_and_raise_score() {
     assert!(b_game.contains("AQL=auto"), "{b_game}");
     assert!(b_game.contains("运营商原生 DNS"), "{b_game}");
 
-    // 3. balanced: 100% bandwidth, autorate=on, AQL=auto
+    // 3. balanced: 95% initial shaping ceiling, legal smart profile, autorate=on
     let r_bal = handle_setup_optimize(
         &post_req(
             r#"{"profile":"balanced","down_mbps":500,"up_mbps":50,"wan_action":"dhcp","wifi_mlo":false}"#,
@@ -320,7 +345,7 @@ fn optimize_three_profiles_compute_expected_params_and_raise_score() {
     assert_eq!(extract_json_string(&b_bal, "profile").as_deref(), Some("balanced"));
     assert_eq!(extract_json_u64(&b_bal, "applied_count"), Some(5), "{b_bal}");
     assert_eq!(extract_json_u64(&b_bal, "skipped_count"), Some(0), "{b_bal}");
-    assert!(b_bal.contains("下行 500 Mbps / 上行 50 Mbps"), "{b_bal}");
+    assert!(b_bal.contains("下行 475 Mbps / 上行 47 Mbps"), "{b_bal}");
     assert!(b_bal.contains("autorate=开启"), "{b_bal}");
     assert!(b_bal.contains("AQL=auto"), "{b_bal}");
     assert!(b_bal.contains("DHCP"), "{b_bal}");
@@ -399,8 +424,9 @@ fn optimize_empty_body_defaults_safely_and_helpers_parse_nested_json_and_uci_ref
     assert_eq!(extract_json_string(&body, "profile").as_deref(), Some("max_speed"));
     assert_eq!(extract_json_u64(&body, "applied_count"), Some(4), "{body}");
     assert_eq!(extract_json_u64(&body, "skipped_count"), Some(1), "{body}");
-    // Existing down=150 (<300) is raised to 1000; existing valid up=30 (>=20) is preserved.
-    assert!(body.contains("下行 1000 Mbps / 上行 30 Mbps"), "{body}");
+    // Existing down=150 (<300) is raised to the 1000 Mbps input; valid up=30 is preserved.
+    // Reported shaped rates are 95% of those inputs: 950 / 28 Mbps (integer kbps -> Mbps).
+    assert!(body.contains("下行 950 Mbps / 上行 28 Mbps"), "{body}");
 
     // On an empty sysroot, omitted bandwidth falls back to 1000 / 50 Mbps.
     let empty_dir = make_temp_dir("defaults_empty");
@@ -408,7 +434,7 @@ fn optimize_empty_body_defaults_safely_and_helpers_parse_nested_json_and_uci_ref
         handle_setup_optimize(&post_req("{}"), Some(&empty_dir), &tx, &board, "req-def2");
     assert_eq!(empty_resp.status, 200);
     let empty_body = String::from_utf8(empty_resp.body).unwrap();
-    assert!(empty_body.contains("下行 1000 Mbps / 上行 50 Mbps"), "{empty_body}");
+    assert!(empty_body.contains("下行 950 Mbps / 上行 47 Mbps"), "{empty_body}");
     let _ = fs::remove_dir_all(&empty_dir);
 
     // 2. Nested JSON sub-object extraction isolates sibling keys accurately
@@ -742,6 +768,35 @@ fn v405_four_hardware_alignment_fixes_audit_and_optimize() {
         assert_eq!(w_chk.status, "optimal", "{cc} must be optimal");
         assert_eq!(w_chk.points, 15, "{cc} must get 15 pts");
     }
+    // The final UNII-3 recommendation: 80 MHz on 149 is optimal for the same countries;
+    // 160 MHz remains on its existing 36/44 ladder.
+    for cc in ["CN", "HK", "US", "TW"] {
+        let mut awdl80 = base_opt.clone();
+        awdl80.wifi_country = cc.to_string();
+        awdl80.wifi_5g_htmode = "EHT80".to_string();
+        awdl80.wifi_5g_channel = "149".to_string();
+        awdl80.wifi_5g_configured_channel = "149".to_string();
+        let chk = evaluate_audit(&awdl80)
+            .checks
+            .into_iter()
+            .find(|x| x.id == "wifi_5g_bw")
+            .unwrap();
+        assert_eq!(chk.status, "optimal", "{cc} EHT80/ch149 must be optimal");
+        assert_eq!(chk.points, 15, "{cc} EHT80/ch149 must get 15 pts");
+        assert!(chk.current.contains("首选信道 149"), "{}", chk.current);
+        assert!(chk.recommended.contains("苹果 AWDL"), "{}", chk.recommended);
+
+        let mut old_primary = awdl80.clone();
+        old_primary.wifi_5g_channel = "36".to_string();
+        old_primary.wifi_5g_configured_channel = "36".to_string();
+        let old_chk = evaluate_audit(&old_primary)
+            .checks
+            .into_iter()
+            .find(|x| x.id == "wifi_5g_bw")
+            .unwrap();
+        assert_eq!(old_chk.status, "warn", "{cc} EHT80/ch36 must recommend ch149");
+        assert!(old_chk.recommended.contains("首选固定信道 149"), "{}", old_chk.recommended);
+    }
     let mut cc_00 = base_opt.clone();
     cc_00.wifi_country = "00".to_string();
     let w_00 = evaluate_audit(&cc_00)
@@ -803,6 +858,16 @@ fn v420_p0_auto_channel_primary_wifi_scope_and_soc_offload_dual_path() {
     assert_eq!(resolve_safe_fixed_channel("5g", "EHT80", "auto"), Some("149"));
     assert_eq!(resolve_safe_fixed_channel("5g", "EHT80", "0"), Some("149"));
     assert_eq!(resolve_safe_fixed_channel("5g", "EHT80", "149"), None);
+    assert_eq!(resolve_safe_fixed_channel_for_country("CN", "5g", "EHT80", "44"), Some("149"));
+    assert_eq!(resolve_safe_fixed_channel_for_country("HK", "5g", "EHT80", "36"), Some("149"));
+    assert_eq!(resolve_safe_fixed_channel_for_country("US", "5g", "EHT80", "149"), None);
+    assert_eq!(resolve_safe_fixed_channel_for_country("TW", "5g", "HE80", "44"), Some("149"));
+    assert_eq!(resolve_safe_fixed_channel_for_country("CN", "5g", "EHT160", "44"), None);
+    assert_eq!(resolve_safe_fixed_channel_for_country("HK", "5g", "EHT160", "149"), Some("36"));
+    assert_eq!(resolve_safe_fixed_channel_for_country("JP", "5g", "EHT80", "auto"), Some("36"));
+    assert_eq!(preferred_5g_optimize_htmode("CN", "EHT80"), "EHT80");
+    assert_eq!(preferred_5g_optimize_htmode("HK", "EHT160"), "EHT160");
+    assert_eq!(preferred_5g_optimize_htmode("US", ""), "EHT80");
 
     // Audit warns on `channel='auto'` and optimize resolves it to safe fixed channels.
     let dir = make_temp_dir("v420_p0");
@@ -1175,10 +1240,10 @@ fn codex_2b_11_paused_mlo_targets_only_managed_mld_with_sae_default() {
 }
 
 #[test]
-fn codex_2b_14_eht160_radio_optimize_runs_alongside_enable_mlo_toggle() {
+fn unii3_80_radio_recommends_149_alongside_enable_mlo_toggle() {
     let uci = crate::domains_net::parse_uci_str(
         "config wifi-device 'radio0'\n\toption band '2g'\n\toption channel 'auto'\n\toption htmode 'HE40'\n\toption country '00'\n\toption disabled '0'\n\n\
-         config wifi-device 'radio1'\n\toption band '5g'\n\toption channel '149'\n\toption htmode 'EHT80'\n\toption country '00'\n\toption disabled '0'\n\n\
+         config wifi-device 'radio1'\n\toption band '5g'\n\toption channel '44'\n\toption htmode 'EHT80'\n\toption country 'CN'\n\toption disabled '0'\n\n\
          config wifi-iface 'default_radio0'\n\toption device 'radio0'\n\toption mode 'ap'\n\toption network 'lan'\n\toption ssid 'Home'\n\n\
          config wifi-iface 'default_radio1'\n\toption device 'radio1'\n\toption mode 'ap'\n\toption network 'lan'\n\toption ssid 'Home'\n",
     );
@@ -1201,16 +1266,16 @@ fn codex_2b_14_eht160_radio_optimize_runs_alongside_enable_mlo_toggle() {
 
     assert!(plan.radio_uci_dirty);
     assert!(plan.uci_dirty);
-    assert_eq!(plan.pinned_5g_ch, Some("36"));
+    assert_eq!(plan.pinned_5g_ch, Some("149"));
     assert_eq!(plan.pinned_2g_ch, Some("6"));
     assert!(plan
         .uci_sets
         .iter()
-        .any(|(k, v, _)| k == "wireless.radio1.htmode" && v == "EHT160"));
+        .any(|(k, v, _)| k == "wireless.radio1.htmode" && v == "EHT80"));
     assert!(plan
         .uci_sets
         .iter()
-        .any(|(k, v, _)| k == "wireless.radio1.channel" && v == "36"));
+        .any(|(k, v, _)| k == "wireless.radio1.channel" && v == "149"));
     assert!(plan
         .uci_sets
         .iter()
@@ -1269,9 +1334,9 @@ fn codex_2b_14_eht160_radio_optimize_runs_alongside_enable_mlo_toggle() {
     );
     assert_eq!(resp.status, 200);
     let body = String::from_utf8(resp.body).unwrap();
-    assert!(body.contains("EHT160"), "{body}");
+    assert!(body.contains("EHT80"), "{body}");
     assert!(body.contains("Wi-Fi 7 MLO 已受理开启"), "{body}");
-    assert!(body.contains("5GHz 信道已固定为安全非 DFS 信道 36"), "{body}");
+    assert!(body.contains("5GHz 已设为 EHT80 (80MHz)，首选信道 149 对齐苹果 AWDL 社会信道"), "{body}");
     let _ = fs::remove_dir_all(&dir);
 }
 
@@ -1388,6 +1453,51 @@ fn setup_optimize_eth_router_mode_projects_lan1_dhcp_and_rejects_bad_port() {
         "req-eth-router-bad",
     );
     assert_eq!(bad.status, 400);
+
+    // 3. Non-ZTE x86_64 soft-router audit & optimize: zero 1200 MHz / PON / flow_offloading_hw traps
+    let mut x86 = BoardCapabilities::x86_64_generic();
+    x86.ports = vec![
+        crate::snapshot::BoardPortInfo::simple("eth0", "ETH0", "rj45", 2500),
+        crate::snapshot::BoardPortInfo::simple("eth1", "ETH1", "rj45", 2500),
+    ];
+    let mut x86_cur = AuditCurrent::default();
+    x86_cur.has_network_uci = true;
+    x86_cur.has_firewall_uci = true;
+    x86_cur.has_dhcp_uci = true;
+    x86_cur.has_sqm_uci = true;
+    x86_cur.flow_offloading = true;
+    x86_cur.flow_offloading_hw = false;
+    x86_cur.synflood_protect = true;
+    x86_cur.packet_steering = 1;
+    x86_cur.cpu_governor = "schedutil".to_string();
+    x86_cur.wan_proto = "pppoe".to_string();
+    x86_cur.wan_device = "eth0".to_string();
+    x86_cur.wan_ipv4 = "203.0.113.2".to_string();
+    x86_cur.sqm_enabled = true;
+    x86_cur.down_mbps = 1000;
+    x86_cur.up_mbps = 100;
+    x86_cur.tcp_cc = "bbr".to_string();
+    x86_cur.aql_mode = "auto".to_string();
+    x86_cur.dns_cachesize = 2000;
+    x86_cur.rebind_protection = true;
+    let x86_rep = crate::setup_wizard::audit::evaluate_audit_for_board(&x86_cur, &x86);
+    assert_eq!(x86_rep.score, 100, "x86 softrouter should score 100: {x86_rep:?}");
+
+    let opt_x86 = handle_setup_optimize(
+        &post_req(
+            r#"{"profile":"max_speed","wan_action":"eth_router","eth_wan_port":"eth0","wifi_optimize":false,"hw_offload_optimize":true,"qos_optimize":false,"dns_optimize":false}"#,
+        ),
+        Some(&dir),
+        &tx,
+        &x86,
+        "req-x86-opt",
+    );
+    assert_eq!(opt_x86.status, 200, "{}", String::from_utf8_lossy(&opt_x86.body));
+    let x86_body = String::from_utf8(opt_x86.body).unwrap();
+    assert!(x86_body.contains("已关闭不适配的 flow_offloading_hw"), "{x86_body}");
+    assert!(x86_body.contains(r#""hw_programmed":"not_applicable""#), "{x86_body}");
+    assert!(!x86_body.contains("内置光口已关闭"), "{x86_body}");
+    assert!(!x86_body.contains("performance @ 1200 MHz"), "{x86_body}");
 
     let _ = fs::remove_dir_all(&dir);
 }

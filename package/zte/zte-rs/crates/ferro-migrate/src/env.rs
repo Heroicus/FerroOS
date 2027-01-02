@@ -175,10 +175,20 @@ impl Env {
             .unwrap_or(false)
     }
 
-    pub fn is_executable(&self, abs: &str) -> bool {
+    pub fn is_file_or_symlink(&self, abs: &str) -> bool {
+        fs::symlink_metadata(self.path(abs))
+            .map(|m| m.file_type().is_file() || m.file_type().is_symlink())
+            .unwrap_or(false)
+    }
+
+    pub fn is_executable_file(&self, abs: &str) -> bool {
         fs::metadata(self.path(abs))
             .map(|m| m.is_file() && (m.permissions().mode() & 0o111) != 0)
             .unwrap_or(false)
+    }
+
+    pub fn is_executable(&self, abs: &str) -> bool {
+        self.is_executable_file(abs)
     }
 
     pub fn files_identical(&self, a: &str, b: &str) -> bool {
@@ -265,6 +275,42 @@ impl Env {
             || self.is_zx279132_board()
     }
 
+    /// True on any ZTE ZX279133-based board (`G100S`/`G100P`, `G7715V5`, `F7015TV3`, `SR1010`,
+    /// or any board carrying `"zte,zx279133"` DT compatible), while strictly excluding ZX279132,
+    /// non-ZTE SoC families, and Syzygy brick-guard targets (`zte,g7615-cmcc`, `zte,hx5-fm1pro`).
+    pub fn is_zx279133_board(&self) -> bool {
+        if self.is_zx279132_board()
+            || self.is_mtk_filogic_board()
+            || self.is_rockchip_board()
+            || self.is_taurus_board()
+            || self.is_x86_64_board()
+        {
+            return false;
+        }
+        let board = self.board_name();
+        let compats = self.dt_compatibles();
+        if matches!(board.as_str(), "zte,g7615-cmcc" | "zte,hx5-fm1pro")
+            || compats
+                .iter()
+                .any(|c| matches!(c.as_str(), "zte,g7615-cmcc" | "zte,hx5-fm1pro"))
+        {
+            return false;
+        }
+        if self.is_g100_board()
+            || self.is_g7715v5()
+            || self.is_f7015tv3_board()
+            || self.is_sr1010()
+        {
+            return true;
+        }
+        board == "zte,zx279133" || compats.iter().any(|c| c == "zte,zx279133")
+    }
+
+    /// Positive whitelist for ZTE hardware family (all supported ZTE ONUs + ZX279133 devices).
+    pub fn is_zte_board(&self) -> bool {
+        self.is_ferro_onu_board() || self.is_zx279133_board()
+    }
+
     /// True ONLY on boards with MediaTek MT7993/MT7996 (`mt7996e`) Wi-Fi 7 hardware.
     pub fn has_mt7996_wifi7(&self) -> bool {
         self.is_g100_board()
@@ -317,7 +363,12 @@ impl Env {
 
     pub fn is_sr1010(&self) -> bool {
         let board = self.board_name();
-        SR1010_BOARDS.contains(&board.as_str())
+        if SR1010_BOARDS.contains(&board.as_str()) {
+            return true;
+        }
+        self.dt_compatibles()
+            .iter()
+            .any(|c| SR1010_BOARDS.contains(&c.as_str()))
     }
 
     pub fn is_bpi_r4_board(&self) -> bool {
@@ -439,7 +490,13 @@ impl Env {
         }
         if matches!(
             lc.as_str(),
-            "x86,generic" | "generic,x86-64" | "x86-64" | "x86-64-generic" | "x86_64" | "x86/64"
+            "x86,generic"
+                | "generic,x86-64"
+                | "generic,x86_64"
+                | "x86-64"
+                | "x86-64-generic"
+                | "x86_64"
+                | "x86/64"
         ) || lc.contains("qemu")
             || lc.contains("vmware")
             || lc.contains("virtualbox")

@@ -13,9 +13,10 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use ferro_common::atomic_io;
+use ferro_common::flock::FileLock;
 use ferro_common::locks::{self, FERRO_BOOT_CONFIRM_LOCK, FERRO_UBOOT_ENV_LOCK};
 use zte_sys::json::JsonWriter;
 
@@ -23,7 +24,8 @@ use crate::board::resolve_sysroot;
 use crate::engine::OtaOps;
 use crate::json::parse_json;
 use crate::transaction::{
-    confirm_attempt_with_probe, ControlPlaneHealthProbe, DefaultControlPlaneHealthProbe, RECEIPT,
+    confirm_attempt_with_probe_timeout, record_boot_timeout_failure, ControlPlaneHealthProbe,
+    DefaultControlPlaneHealthProbe, RECEIPT,
 };
 
 pub const WATCHDOG_BUDGET_SECS: u64 = 90;
@@ -57,6 +59,10 @@ pub trait WatchdogOps {
     fn fw_setenv(&self, cfg_path: &Path, var: &str, val: &str) -> Result<(), String>;
     fn sleep(&self, dur: Duration);
     fn log(&self, is_warn: bool, msg: &str);
+    /// Monotonic clock source (`CLOCK_MONOTONIC` in production; overridable in virtual-time tests).
+    fn monotonic_now(&self) -> Instant {
+        Instant::now()
+    }
 }
 
 #[derive(Debug, Default, Clone, Copy)]
@@ -337,6 +343,27 @@ fn read_boot_id(sysroot: Option<&Path>) -> String {
         .unwrap_or_default()
 }
 
+fn acquire_lock_before_deadline(
+    root_path: &Path,
+    lock_path: &str,
+    deadline: Instant,
+    wd_ops: &dyn WatchdogOps,
+) -> Result<Option<FileLock>, String> {
+    loop {
+        if let Some(guard) = locks::try_acquire_under(root_path, lock_path)
+            .map_err(|e| format!("failed acquiring {lock_path}: {e}"))?
+        {
+            return Ok(Some(guard));
+        }
+        let now = wd_ops.monotonic_now();
+        if now >= deadline {
+            return Ok(None);
+        }
+        let step = Duration::from_millis(15).min(deadline - now);
+        thread::sleep(step);
+    }
+}
+
 /// Run the unified 90s boot-confirmation watchdog.
 pub fn run_boot_watchdog(
     sysroot: Option<&Path>,
@@ -345,12 +372,34 @@ pub fn run_boot_watchdog(
     wd_ops: &dyn WatchdogOps,
     probe: &dyn ControlPlaneHealthProbe,
 ) -> Result<WatchdogOutcome, String> {
+    run_boot_watchdog_with_budget(
+        sysroot,
+        ota_only,
+        Duration::from_secs(WATCHDOG_BUDGET_SECS),
+        ota_ops,
+        wd_ops,
+        probe,
+    )
+}
+
+/// Deadline-parameterized variant of [`run_boot_watchdog`] (useful for deterministic budget tests).
+pub fn run_boot_watchdog_with_budget(
+    sysroot: Option<&Path>,
+    ota_only: bool,
+    budget: Duration,
+    ota_ops: &dyn OtaOps,
+    wd_ops: &dyn WatchdogOps,
+    probe: &dyn ControlPlaneHealthProbe,
+) -> Result<WatchdogOutcome, String> {
     let root_path = sysroot.unwrap_or_else(|| Path::new("/"));
+    let started_at = wd_ops.monotonic_now();
+    let deadline = started_at + budget;
 
     // 1. Singleton advisory locking (strict lock order: FULL_LOCK -> FERRO_BOOT_CONFIRM_LOCK):
     //    - Full (`!ota_only`) watchdog acquires non-blocking FULL_LOCK (so a 2nd full watchdog
-    //      yields cleanly) and then blocking FERRO_BOOT_CONFIRM_LOCK (so it NEVER skips base
-    //      health checks or U-Boot re-arm if an `--ota-only` caller grabbed the lock first!).
+    //      yields cleanly) and then bounded FERRO_BOOT_CONFIRM_LOCK (so it NEVER skips base
+    //      health checks or U-Boot re-arm if an `--ota-only` caller grabbed the lock first, while
+    //      staying within the monotonic deadline!).
     //    - `--ota-only` uses non-blocking try_acquire on FERRO_BOOT_CONFIRM_LOCK and yields
     //      immediately if a full watchdog (or another `--ota-only`) already holds it.
     let _full_guard = if !ota_only {
@@ -399,8 +448,31 @@ pub fn run_boot_watchdog(
             }
         }
     } else {
-        locks::acquire_under(root_path, FERRO_BOOT_CONFIRM_LOCK)
-            .map_err(|e| format!("failed acquiring boot-confirm lock: {e}"))?
+        match acquire_lock_before_deadline(root_path, FERRO_BOOT_CONFIRM_LOCK, deadline, wd_ops)? {
+            Some(g) => g,
+            None => {
+                let elapsed_secs = wd_ops
+                    .monotonic_now()
+                    .saturating_duration_since(started_at)
+                    .as_secs();
+                let msg = format!(
+                    "Boot NOT confirmed healthy after {elapsed_secs}s: timed out acquiring boot-confirm lock"
+                );
+                wd_ops.log(true, &msg);
+                return Ok(WatchdogOutcome {
+                    skipped_already_running: false,
+                    skipped_noop: false,
+                    confirmed: false,
+                    ota_receipt_confirmed: false,
+                    uboot_rearmed: false,
+                    elapsed_secs,
+                    attempts: 0,
+                    backend: "unknown".into(),
+                    warning: None,
+                    detail: msg,
+                });
+            }
+        }
     };
 
     if !ota_only && wd_ops.is_ram_rescue(sysroot) {
@@ -433,12 +505,23 @@ pub fn run_boot_watchdog(
         }
     };
 
-    // Determine whether U-Boot `bootcmd` needs re-arming (under FERRO_UBOOT_ENV_LOCK).
+    // Determine whether U-Boot `bootcmd` needs re-arming (under bounded FERRO_UBOOT_ENV_LOCK).
     let mut need_uboot_rearm = false;
     let mut prev_bootcmd = String::new();
     if !ota_only {
-        let _uboot_guard = locks::acquire_under(root_path, FERRO_UBOOT_ENV_LOCK)
-            .map_err(|e| format!("failed acquiring U-Boot env lock: {e}"))?;
+        let _uboot_guard =
+            acquire_lock_before_deadline(root_path, FERRO_UBOOT_ENV_LOCK, deadline, wd_ops)?
+                .ok_or_else(|| {
+                    let elapsed_secs = wd_ops
+                        .monotonic_now()
+                        .saturating_duration_since(started_at)
+                        .as_secs();
+                    let msg = format!(
+                        "timed out acquiring U-Boot env lock after {elapsed_secs}s"
+                    );
+                    wd_ops.log(true, &msg);
+                    msg
+                })?;
         if let Ok(cfg) = TempFwEnvConfig::create(sysroot) {
             let perm = wd_ops.fw_printenv(cfg.path(), "zwrt_perm").unwrap_or_default();
             if perm == "1" {
@@ -466,8 +549,8 @@ pub fn run_boot_watchdog(
         });
     }
 
-    // 2. Bounded 90s confirmation loop (`1, 1, 2, 2, 4, 5, 5...` seconds).
-    let mut elapsed_secs = 0u64;
+    // 2. Bounded confirmation loop enforced by monotonic `Instant` deadline
+    //    (`1, 1, 2, 2, 4, 5, 5...` second backoff steps, capped to remaining budget).
     let mut attempts = 0u32;
     let mut confirmed = false;
     let mut ota_receipt_confirmed = false;
@@ -475,6 +558,10 @@ pub fn run_boot_watchdog(
     let mut last_err = String::from("system health predicates not yet ready");
 
     loop {
+        let rem_before = deadline.saturating_duration_since(wd_ops.monotonic_now());
+        if rem_before.is_zero() && attempts > 0 {
+            break;
+        }
         attempts += 1;
 
         let base_ok = if ota_only {
@@ -486,8 +573,19 @@ pub fn run_boot_watchdog(
         };
 
         if base_ok {
+            let probe_budget = deadline.saturating_duration_since(wd_ops.monotonic_now());
+            if probe_budget.is_zero() {
+                last_err = "启动健康确认超出截止时间".into();
+                break;
+            }
             if has_valid_receipt {
-                match confirm_attempt_with_probe(sysroot, ota_ops, probe, false) {
+                match confirm_attempt_with_probe_timeout(
+                    sysroot,
+                    ota_ops,
+                    probe,
+                    false,
+                    probe_budget,
+                ) {
                     Ok(_) => {
                         has_valid_receipt = false;
                         ota_receipt_confirmed = true;
@@ -501,7 +599,7 @@ pub fn run_boot_watchdog(
                 }
             } else {
                 let boot_id = read_boot_id(sysroot);
-                match probe.probe(sysroot, &boot_id) {
+                match probe.probe_with_timeout(sysroot, &boot_id, probe_budget) {
                     Ok(report) if report.healthy && report.control_plane_ready => {
                         backend = report.backend.as_str().to_string();
                         confirmed = true;
@@ -517,19 +615,26 @@ pub fn run_boot_watchdog(
             }
         }
 
-        if elapsed_secs >= WATCHDOG_BUDGET_SECS {
+        let now = wd_ops.monotonic_now();
+        if now >= deadline {
             break;
         }
-        let step = watchdog_step_delay_secs((attempts - 1) as usize)
-            .min(WATCHDOG_BUDGET_SECS - elapsed_secs);
-        wd_ops.sleep(Duration::from_secs(step));
-        elapsed_secs += step;
+        let rem_after = deadline.saturating_duration_since(now);
+        let step_dur = Duration::from_secs(watchdog_step_delay_secs((attempts - 1) as usize))
+            .min(rem_after);
+        wd_ops.sleep(step_dur);
     }
 
+    let elapsed_secs = wd_ops
+        .monotonic_now()
+        .saturating_duration_since(started_at)
+        .as_secs();
+
     if !confirmed {
-        // Terminal failure ONLY after the full 90s budget expires (never prematurely at 60s).
+        // Timeout branch: ONLY persist terminal failure state & diagnostics; NEVER invoke
+        // health probing or confirmation again once the monotonic deadline has expired.
         if has_valid_receipt {
-            let _ = confirm_attempt_with_probe(sysroot, ota_ops, probe, true);
+            let _ = record_boot_timeout_failure(sysroot, ota_ops, &last_err, attempts);
         }
         let msg = if need_uboot_rearm {
             format!(
@@ -553,11 +658,16 @@ pub fn run_boot_watchdog(
         });
     }
 
-    // 3. Re-arm U-Boot `bootcmd="run zwrt_arm1"` under `FERRO_UBOOT_ENV_LOCK` with atomic config.
+    // 3. Re-arm U-Boot `bootcmd="run zwrt_arm1"` under bounded `FERRO_UBOOT_ENV_LOCK` with atomic config.
     let mut uboot_rearmed = false;
     if need_uboot_rearm {
-        let _uboot_guard = locks::acquire_under(root_path, FERRO_UBOOT_ENV_LOCK)
-            .map_err(|e| format!("failed acquiring U-Boot env lock for re-arm: {e}"))?;
+        let rearm_deadline = wd_ops.monotonic_now()
+            + deadline
+                .saturating_duration_since(wd_ops.monotonic_now())
+                .max(Duration::from_secs(5));
+        let _uboot_guard =
+            acquire_lock_before_deadline(root_path, FERRO_UBOOT_ENV_LOCK, rearm_deadline, wd_ops)?
+                .ok_or_else(|| "timed out acquiring U-Boot env lock for re-arm".to_string())?;
         let cfg = TempFwEnvConfig::create(sysroot)?;
         let perm = wd_ops.fw_printenv(cfg.path(), "zwrt_perm").unwrap_or_default();
         if perm == "1" {
@@ -686,6 +796,7 @@ mod tests {
         env: Mutex<BTreeMap<String, String>>,
         setenv_calls: Mutex<Vec<(String, String)>>,
         slept_secs: Arc<Mutex<u64>>,
+        simulated_ms: Arc<AtomicU64>,
         overlay_ok: bool,
         dropbear_ok: bool,
         br_lan_ok: bool,
@@ -702,6 +813,7 @@ mod tests {
                 env: Mutex::new(env),
                 setenv_calls: Mutex::new(Vec::new()),
                 slept_secs: Arc::new(Mutex::new(0)),
+                simulated_ms: Arc::new(AtomicU64::new(0)),
                 overlay_ok: true,
                 dropbear_ok: true,
                 br_lan_ok: true,
@@ -749,9 +861,15 @@ mod tests {
             *self.slept_secs.lock().unwrap() += dur.as_secs();
             if self.sleep_real_ms > 0 {
                 thread::sleep(Duration::from_millis(self.sleep_real_ms));
+            } else {
+                self.simulated_ms
+                    .fetch_add(dur.as_millis() as u64, Ordering::SeqCst);
             }
         }
         fn log(&self, _is_warn: bool, _msg: &str) {}
+        fn monotonic_now(&self) -> Instant {
+            Instant::now() + Duration::from_millis(self.simulated_ms.load(Ordering::SeqCst))
+        }
     }
 
     struct DelayedProbe {
@@ -1013,6 +1131,179 @@ mod tests {
             wd_ops.env.lock().unwrap().get("bootcmd").map(String::as_str),
             Some(TARGET_BOOTCMD)
         );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn monotonic_deadline_caps_slow_probes_and_timeout_never_invokes_confirm() {
+        use crate::transaction::BOOT_CONFIRM_FAILURE_MARKER;
+
+        struct DeadlineProbe {
+            simulated_ms: Arc<AtomicU64>,
+            calls: Cell<u32>,
+            calls_after_deadline: Cell<u32>,
+            ready_after_ms: u64,
+        }
+
+        impl ControlPlaneHealthProbe for DeadlineProbe {
+            fn probe(
+                &self,
+                _root: Option<&Path>,
+                _boot_id: &str,
+            ) -> Result<HealthProbeReport, String> {
+                panic!("watchdog must call deadline-bounded probe_with_timeout, not unbounded probe");
+            }
+
+            fn probe_with_timeout(
+                &self,
+                _root: Option<&Path>,
+                _boot_id: &str,
+                timeout: Duration,
+            ) -> Result<HealthProbeReport, String> {
+                let n = self.calls.get() + 1;
+                self.calls.set(n);
+                let elapsed_before = self.simulated_ms.load(Ordering::SeqCst);
+                if elapsed_before >= self.ready_after_ms {
+                    // Timeout branch MUST NEVER reach probe even if control plane flips healthy
+                    // after the 90s monotonic deadline expires!
+                    self.calls_after_deadline.set(self.calls_after_deadline.get() + 1);
+                    return Ok(HealthProbeReport {
+                        healthy: true,
+                        backend: ProbeBackend::FerroApidUds,
+                        control_plane_ready: true,
+                        pon_interface_ready: Some(true),
+                        management_lan_ready: Some(true),
+                        head_valid: Some(true),
+                        used_legacy_fallback: false,
+                        detail: "late healthy after deadline".into(),
+                    });
+                }
+
+                // Attempt 3 occurs at t=82s with remaining budget ~8s, proving remaining budget
+                // is clamped before passing to IO probe.
+                if n == 3 {
+                    assert!(
+                        timeout <= Duration::from_secs(9),
+                        "expected clamped remaining budget on 3rd attempt, got {timeout:?}"
+                    );
+                }
+                let advance = Duration::from_secs(40).min(timeout);
+                let advance_ms = (advance.as_nanos() as u64).div_ceil(1_000_000);
+                self.simulated_ms.fetch_add(advance_ms, Ordering::SeqCst);
+                Err(format!("probe attempt {n} stalled"))
+            }
+        }
+
+        let root = temp_root("monotonic-deadline");
+        seed_watchdog_root(&root, true);
+        let ota_ops = StubOtaOps { now: 1_760_000_100 };
+        let wd_ops = MockWatchdogOps::new("1", "run zwrt_arm2");
+        let probe = DeadlineProbe {
+            simulated_ms: Arc::clone(&wd_ops.simulated_ms),
+            calls: Cell::new(0),
+            calls_after_deadline: Cell::new(0),
+            ready_after_ms: WATCHDOG_BUDGET_SECS * 1000,
+        };
+
+        let out = run_boot_watchdog(Some(&root), false, &ota_ops, &wd_ops, &probe).unwrap();
+        assert!(!out.confirmed);
+        assert!(!out.ota_receipt_confirmed);
+        assert!(!out.uboot_rearmed);
+        assert_eq!(out.attempts, 3, "two 40s stalls + capped 3rd probe must hit 90s deadline in 3 attempts");
+        assert!(out.elapsed_secs >= WATCHDOG_BUDGET_SECS);
+        assert_eq!(
+            probe.calls.get(),
+            3,
+            "timeout branch must NEVER invoke confirmation or extra probe after deadline"
+        );
+        assert_eq!(probe.calls_after_deadline.get(), 0);
+        assert_eq!(OtaState::load(Some(&root)).phase, Phase::Error);
+        assert!(root.join("overlay/.zwrt/upgrade-receipt.json").exists());
+        let marker_path = root.join(BOOT_CONFIRM_FAILURE_MARKER.trim_start_matches('/'));
+        let marker = fs::read_to_string(marker_path).unwrap();
+        assert!(marker.contains("\"timed_out\":true"), "marker={marker}");
+
+        // 2. Also verify real CLOCK_MONOTONIC budget with RealWatchdogOps (sub-second budget).
+        struct RealSlowProbe {
+            calls: Cell<u32>,
+        }
+        impl ControlPlaneHealthProbe for RealSlowProbe {
+            fn probe(&self, _: Option<&Path>, _: &str) -> Result<HealthProbeReport, String> {
+                unreachable!()
+            }
+            fn probe_with_timeout(
+                &self,
+                _root: Option<&Path>,
+                _boot_id: &str,
+                timeout: Duration,
+            ) -> Result<HealthProbeReport, String> {
+                self.calls.set(self.calls.get() + 1);
+                thread::sleep(timeout.min(Duration::from_millis(80)));
+                Err("slow real probe".into())
+            }
+        }
+        let root_real = temp_root("real-monotonic");
+        seed_watchdog_root(&root_real, true);
+        let probe_real = RealSlowProbe { calls: Cell::new(0) };
+        let wall_start = Instant::now();
+        let out_real = run_boot_watchdog_with_budget(
+            Some(&root_real),
+            true,
+            Duration::from_millis(150),
+            &ota_ops,
+            &RealWatchdogOps,
+            &probe_real,
+        )
+        .unwrap();
+        assert!(!out_real.confirmed);
+        assert!(
+            wall_start.elapsed() < Duration::from_millis(500),
+            "real monotonic budget must stop without hanging, got {:?}",
+            wall_start.elapsed()
+        );
+        assert_eq!(OtaState::load(Some(&root_real)).phase, Phase::Error);
+
+        let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_dir_all(&root_real);
+    }
+
+    #[test]
+    fn uboot_env_lock_timeout_returns_retryable_error_never_skipped_noop() {
+        let root = temp_root("env-lock-timeout");
+        seed_watchdog_root(&root, false);
+
+        let held_env = locks::acquire_under(&root, FERRO_UBOOT_ENV_LOCK).unwrap();
+        let ota_ops = StubOtaOps { now: 1_760_000_200 };
+        let wd_ops = MockWatchdogOps::new("1", "run zwrt_arm2");
+        let probe = DelayedProbe {
+            slept_secs: Arc::clone(&wd_ops.slept_secs),
+            ready_at_sec: 0,
+            observed_at_60s_not_error: Cell::new(false),
+            root: root.clone(),
+        };
+
+        let err = run_boot_watchdog_with_budget(
+            Some(&root),
+            false,
+            Duration::from_millis(45),
+            &ota_ops,
+            &wd_ops,
+            &probe,
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("timed out acquiring U-Boot env lock"),
+            "env lock contention must return error, got: {err}"
+        );
+
+        drop(held_env);
+
+        // Once env lock is released and env is read, zwrt_perm=0 cleanly reports skipped_noop=true
+        *wd_ops.env.lock().unwrap().get_mut("zwrt_perm").unwrap() = "0".to_string();
+        let out = run_boot_watchdog(Some(&root), false, &ota_ops, &wd_ops, &probe).unwrap();
+        assert!(out.skipped_noop);
+        assert!(!out.uboot_rearmed);
 
         let _ = fs::remove_dir_all(&root);
     }

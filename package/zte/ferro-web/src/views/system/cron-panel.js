@@ -17,7 +17,7 @@ import { T15, isRo, fld, stk, row, hd, errRetry, errS } from './common.js';
 const RB_CMD = 'sleep 70 && touch /etc/banner && /sbin/reboot';
 const isRbCmd = (c) => c === RB_CMD || /^(?:\/sbin\/)?reboot(?: -f)?$/.test(c);
 
-export function parseCron(raw, rbMarks) {
+function parseCron(raw, rbMarks) {
   const marks = rbMarks instanceof Set ? rbMarks : new Set();
   const out = [];
   let mg = false;
@@ -47,7 +47,7 @@ export function parseCron(raw, rbMarks) {
   return out;
 }
 
-export function checkCron(raw) {
+function checkCron(raw) {
   const ls = String(raw || '').split(/\r?\n/);
   for (let i = 0; i < ls.length; i += 1) {
     const t = ls[i].trim();

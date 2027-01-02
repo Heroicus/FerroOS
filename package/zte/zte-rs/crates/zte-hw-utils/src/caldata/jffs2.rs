@@ -123,7 +123,11 @@ struct DirentEntry<'a> {
     name: &'a [u8],
 }
 
-fn resolve_dirent_ino(dirents: &[DirentEntry<'_>], target_name: &str) -> Option<u32> {
+fn resolve_dirent_ino(
+    dirents: &[DirentEntry<'_>],
+    target_name: &str,
+    root_only_for_bare: bool,
+) -> Option<u32> {
     let trimmed = target_name.trim_matches('/');
     if trimmed.is_empty() {
         return None;
@@ -159,11 +163,15 @@ fn resolve_dirent_ino(dirents: &[DirentEntry<'_>], target_name: &str) -> Option<
             if d.pino == 1 && best_root.map_or(true, |(ver, _)| d.version >= ver) {
                 best_root = Some((d.version, d.ino));
             }
-            if best_any.map_or(true, |(ver, _)| d.version >= ver) {
+            if !root_only_for_bare && best_any.map_or(true, |(ver, _)| d.version >= ver) {
                 best_any = Some((d.version, d.ino));
             }
         }
-        let (_, ino) = best_root.or(best_any)?;
+        let (_, ino) = if root_only_for_bare {
+            best_root?
+        } else {
+            best_root.or(best_any)?
+        };
         (ino != 0).then_some(ino)
     }
 }
@@ -171,6 +179,20 @@ fn resolve_dirent_ino(dirents: &[DirentEntry<'_>], target_name: &str) -> Option<
 /// Scan a raw JFFS2 partition buffer and extract the latest valid version of `target_name`
 /// (supporting both root-level filenames and `/`-delimited paths such as `tagparam/paramtag`).
 pub fn extract_jffs2_file(buf: &[u8], target_name: &str) -> Option<Vec<u8>> {
+    extract_jffs2_file_impl(buf, target_name, false)
+}
+
+/// Extract an exact JFFS2 path: bare filenames only match the root directory (`pino == 1`),
+/// preventing a nested `wlan/caldata.bin` from shadowing a root `caldata` fallback candidate.
+pub fn extract_jffs2_file_exact(buf: &[u8], target_name: &str) -> Option<Vec<u8>> {
+    extract_jffs2_file_impl(buf, target_name, true)
+}
+
+fn extract_jffs2_file_impl(
+    buf: &[u8],
+    target_name: &str,
+    root_only_for_bare: bool,
+) -> Option<Vec<u8>> {
     let len = buf.len();
     let mut dirents: Vec<DirentEntry<'_>> = Vec::new();
 
@@ -222,7 +244,7 @@ pub fn extract_jffs2_file(buf: &[u8], target_name: &str) -> Option<Vec<u8>> {
         pos += if step > 0 { step } else { 4 };
     }
 
-    let target_ino = resolve_dirent_ino(&dirents, target_name)?;
+    let target_ino = resolve_dirent_ino(&dirents, target_name, root_only_for_bare)?;
 
     // Pass 2: collect all CRC-verified active inode fragments for target_ino.
     let mut frags: Vec<InodeFrag<'_>> = Vec::new();

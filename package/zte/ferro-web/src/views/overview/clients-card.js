@@ -6,20 +6,24 @@ import {
 } from '../../lib/ui-kit.js';
 import { clientAccess, isMlo, isWifi, isWired } from '../../lib/client-access.js';
 import { renderDeviceIconSvg } from '../../lib/icons.js';
+import { hasWifi, hasMlo, hasHwRateSlots } from '../../lib/caps.js';
 import {
   overviewCache, isReplayCtx, clientSignalDbm, isClientLimited,
-  el, btn, pos, fmtCompactAddr, cls, setBadge, ghostNav, cardHead,
+  el, btn, pos, fmtCompactAddr, cls, vis, setBadge, ghostNav, cardHead,
   friendlyClientName,
 } from './helpers.js';
 
 function openClientLimitModal(ctx, c, onDone) {
   const ro = isReplayCtx(ctx);
+  const caps = ctx?.board?.capabilities || ctx?.store?.getState?.()?.overview?.capabilities || {};
+  const isHwLimit = hasHwRateSlots(caps);
+  const limitKind = isHwLimit ? '硬件限速' : '带宽限速';
   const name = friendlyClientName(c) || c.ip || c.mac || '终端';
   const curDn = Math.round((+(c.download_bit_s || 0) / 1e6 || +(c.down_kbps || 0) / 1000) * 10) / 10;
   const curUp = Math.round((+(c.upload_bit_s || 0) / 1e6 || +(c.up_kbps || 0) / 1000) * 10) / 10;
   const dnIn = h('input', { class: 'input mono', type: 'number', min: 0, max: 10000, step: 'any', value: curDn > 0 ? String(curDn) : '100', disabled: ro });
   const upIn = h('input', { class: 'input mono', type: 'number', min: 0, max: 10000, step: 'any', value: curUp > 0 ? String(curUp) : '50', disabled: ro });
-  const saveBtn = btn('btn btn-primary', '保存硬件限速', async () => {
+  const saveBtn = btn('btn btn-primary', `保存${limitKind}`, async () => {
     if (ro || !c.mac) return;
     const dn = Math.max(0, Number(dnIn.value || 0));
     const up = Math.max(0, Number(upIn.value || 0));
@@ -33,7 +37,7 @@ function openClientLimitModal(ctx, c, onDone) {
         mac, up_kbps: Math.round(up * 1000), down_kbps: Math.round(dn * 1000),
         upload_bit_s: Math.round(up * 1e6), download_bit_s: Math.round(dn * 1e6), online: c.online !== false,
       });
-      ctx.store.toast(`已为「${name}」下发硬件限速 (↓${dn}M / ↑${up}M)`, 'ok');
+      ctx.store.toast(`已为「${name}」下发${limitKind} (↓${dn}M / ↑${up}M)`, 'ok');
       ctx.store.closeModal();
       await onDone?.();
     } catch (e) {
@@ -57,7 +61,7 @@ function openClientLimitModal(ctx, c, onDone) {
     }
   }, { disabled: ro }) : null;
 
-  ctx.store.openModal(`终端硬件限速 · ${name}`, el('div', 'stack',
+  ctx.store.openModal(`终端${limitKind} · ${name}`, el('div', 'stack',
     el('div', 'soft-panel spread',
       el('div', null, el('strong', null, name), el('div', 'mono hint', [c.ip, c.mac].filter(Boolean).join(' · '))),
       el('div', 'row', ...[20, 50, 100, 200].map((m) => btn('btn btn-sm', `${m}M`, () => {
@@ -154,18 +158,26 @@ export function createOnlineClientsCtrl(ctx, onRefreshClients) {
   }
 
   function formatClientBadge(c) {
-    if (isMlo(c)) return { cls: 'band-pill is-mlo', text: 'MLO 5G+2.4G' };
+    if (isMlo(c)) return { cls: 'band-pill is-mlo', text: 'MLO 双频', title: 'Wi-Fi 7 MLO (5G + 2.4G)' };
     if (isWifi(c)) {
       const std = String(c.wifi_standard || '').trim(), band = String(c.band || '').trim();
-      const lbl = std && band && !std.includes(band) ? `${std} · ${band}` : (std || (band ? `Wi-Fi ${band}` : 'Wi-Fi'));
-      return { cls: `band-pill ${/2\.?4/i.test(band) ? 'is-24g' : 'is-5g'}`, text: lbl };
+      const lbl = std && band && !std.includes(band) ? `${band} · ${std}` : (std || (band ? `Wi-Fi ${band}` : 'Wi-Fi'));
+      return { cls: `band-pill ${/2\.?4/i.test(band) ? 'is-24g' : 'is-5g'}`, text: lbl, title: lbl };
     }
     const iface = String(c.port_label || c.interface || '').trim().toUpperCase();
-    return { cls: 'band-pill is-wired', text: /^LAN\d+$/i.test(iface) ? iface : '有线 LAN' };
+    const mLan = /^((?:LAN|ETH|SFP)\d+|EN[OPX][0-9A-Z]+)\b/i.exec(iface);
+    return { cls: 'band-pill is-wired', text: mLan ? mLan[1] : '有线', title: iface || '有线直连' };
   }
 
-  function renderSignalCell(c) {
-    if (isWired(c)) return el('span', 't-caption t-muted nowrap', '有线直连');
+  function renderSignalCell(c, wifiPresent) {
+    if (isWired(c)) {
+      if (!wifiPresent) {
+        const spd = +(c.speed_mbps || c.rx_rate_mbps || 0);
+        const portTxt = spd >= 10000 ? '10G' : spd >= 2500 ? '2.5G' : spd >= 1000 ? '1G' : (c.port_label || c.interface || '有线');
+        return el('span', 'mono t-caption t-muted nowrap', String(portTxt));
+      }
+      return h('span', { class: 't-caption t-muted nowrap', title: '有线直连' }, '有线');
+    }
     const sig = clientSignalDbm(c);
     if (sig != null) return renderSignalBars(sig);
     const rate = Math.max(+(c.rx_rate_mbps || 0), +(c.tx_rate_mbps || 0));
@@ -176,6 +188,15 @@ export function createOnlineClientsCtrl(ctx, onRefreshClients) {
   function update(clients, ov, nextGroups = null) {
     lastClients = clients; lastOv = ov;
     if (Array.isArray(nextGroups)) groups = overviewCache.groups = nextGroups;
+    const caps = ctx?.board?.capabilities || ov?.capabilities || {};
+    const _hasWifi = hasWifi(caps);
+    const _hasMlo = hasMlo(caps);
+    const _hasHwRate = hasHwRateSlots(caps);
+    vis(fltBtns.get('mlo'), _hasWifi && _hasMlo);
+    if (!(_hasWifi && _hasMlo) && filterMode === 'mlo') {
+      filterMode = 'all';
+      for (const [k, elBtn] of fltBtns) cls(elBtn, `ov-cli-flt${k === filterMode ? ' active' : ''}`);
+    }
     const raw = Array.isArray(clients) ? clients : Array.isArray(ov?.home?.clients?.list) ? ov.home.clients.list : [];
     const seen = new Set(), online = [];
     for (const c of raw) {
@@ -192,7 +213,7 @@ export function createOnlineClientsCtrl(ctx, onRefreshClients) {
     const filtered = online.filter((c) => (filterMode === 'mlo' ? isMlo(c) : filterMode === 'wired' ? isWired(c) : true));
     const top = filtered.slice(0, 6);
     const ro = isReplayCtx(ctx);
-    const sig = `${filterMode}|${viewMode}|${ro}|` + top.map((c) => `${c.mac || c.ip}|${friendlyClientName(c)}|${c.ip}|${clientSignalDbm(c) ?? ''}|${isVipClient(c)}|${isClientLimited(c)}|${Math.round(pos(c.rx_bit_s ?? c.rx_bps) / 1000)}|${Math.round(pos(c.tx_bit_s ?? c.tx_bps) / 1000)}`).join(';');
+    const sig = `${_hasWifi}|${_hasMlo}|${_hasHwRate}|${filterMode}|${viewMode}|${ro}|` + top.map((c) => `${c.mac || c.ip}|${friendlyClientName(c)}|${c.ip}|${clientSignalDbm(c) ?? ''}|${isVipClient(c)}|${isClientLimited(c)}|${Math.round(pos(c.rx_bit_s ?? c.rx_bps) / 1000)}|${Math.round(pos(c.tx_bit_s ?? c.tx_bps) / 1000)}`).join(';');
     if (sig === lastSig && host.firstChild) return;
     lastSig = sig;
 
@@ -243,7 +264,7 @@ export function createOnlineClientsCtrl(ctx, onRefreshClients) {
       const vipBtn = btn(`ov-cli-op-btn${vip ? ' is-vip' : ''}`, 'VIP', (ev) => { ev.stopPropagation(); toggleVip(c, vipBtn); },
         { disabled: ro || !c.mac, title: vip ? '取消 VIP 优先' : '设为 VIP 优先' });
       const limBtn = btn(`ov-cli-op-btn${lim ? ' is-lim' : ''}`, lim ? '已限速' : '限速', (ev) => { ev.stopPropagation(); openClientLimitModal(ctx, c, onRefreshClients); },
-        { disabled: ro || !c.mac, title: '快速设置单终端硬件限速' });
+        { disabled: ro || !c.mac, title: _hasHwRate ? '快速设置单终端硬件限速' : '快速设置单终端带宽限速' });
 
       return h('tr', {
         'data-key': String(c.mac || c.ip || name), class: 'ov-client-row', tabindex: '0',
@@ -252,19 +273,19 @@ export function createOnlineClientsCtrl(ctx, onRefreshClients) {
       },
         el('td', null,
           el('div', 'ov-cli-cell',
-            renderDeviceIconSvg(name, clientAccess(c), isMlo(c), c.device_category || '', 24),
-            el('div', 'ov-min0', h('div', { class: 'ov-cli-name', title: name }, name), el('div', 'mono ov-cli-ip', ip)))),
-        h('td', { 'data-label': '接入方式' }, el('span', acc.cls, acc.text)),
-        h('td', { class: 'ov-cli-sig-col', 'data-label': '信号' }, renderSignalCell(c)),
-        h('td', { class: 'ta-right mono ov-cli-rate', 'data-label': '速率' }, speedTxt),
+            renderDeviceIconSvg(name, clientAccess(c), isMlo(c), c.device_category || '', 22),
+            el('div', 'cell-stack ov-min0', h('div', { class: 'cell-title ov-cli-name', title: name }, name), el('div', 'cell-sub mono ov-cli-ip', ip)))),
+        h('td', { 'data-label': '接入' }, h('span', { class: acc.cls, title: acc.title || acc.text }, acc.text)),
+        h('td', { class: 'ov-cli-sig-col', 'data-label': _hasWifi ? '信号' : '接口' }, renderSignalCell(c, _hasWifi)),
+        h('td', { class: 'ta-right mono ov-cli-rate nowrap', 'data-label': '速率' }, speedTxt),
         h('td', { class: 'ta-right ov-cli-ops-col', 'data-label': '操作' }, el('div', 'ov-cli-ops', vipBtn, limBtn)));
     }));
 
     patchChildren(host, [el('div', 'table-wrap',
       el('table', 'data-table ov-clients-table',
         el('thead', null, el('tr', null,
-          el('th', null, '终端'), el('th', null, '接入方式'), el('th', 'ov-cli-sig-col', '信号'),
-          el('th', 'ta-right', '速率'), el('th', 'ta-right', '快控'))),
+          el('th', null, '终端'), el('th', null, '接入'), el('th', 'ov-cli-sig-col', _hasWifi ? '信号' : '接口'),
+          el('th', 'ta-right', '速率'), el('th', 'ta-right', '操作'))),
         tbody))]);
   }
 

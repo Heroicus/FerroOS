@@ -1167,3 +1167,44 @@ fn test_jffs2_crc32_corruption_and_nested_paths_and_unlink() {
     push_jffs2_dirent_pino(&mut nested, 10, 2, 0, 0, "paramtag");
     assert_eq!(extract_jffs2_file(&nested, "tagparam/paramtag"), None);
 }
+
+#[test]
+fn qcn9274_root_caldata_beats_nested_wlan_caldata_bin() {
+    let root = make_temp_root("qcn_root_first");
+    let root_cal = b"ROOT_FACTORY_CALDATA_123";
+    let nested_cal = b"NESTED_WLAN_CALDATA_BIN";
+    let mut wifi_img = vec![0xffu8; 32];
+    push_jffs2_dirent_pino(&mut wifi_img, 1, 1, 20, 4, "wlan");
+    push_jffs2_dirent_pino(&mut wifi_img, 20, 2, 21, 8, "caldata.bin");
+    push_jffs2_inode(
+        &mut wifi_img,
+        21,
+        1,
+        nested_cal.len() as u32,
+        0,
+        nested_cal.len() as u32,
+        JFFS2_COMPR_NONE,
+        nested_cal,
+    );
+    push_jffs2_dirent_pino(&mut wifi_img, 1, 1, 22, 8, "caldata");
+    push_jffs2_inode(
+        &mut wifi_img,
+        22,
+        1,
+        root_cal.len() as u32,
+        0,
+        root_cal.len() as u32,
+        JFFS2_COMPR_NONE,
+        root_cal,
+    );
+    wifi_img.resize(4096, 0xff);
+    install_mock_mtd(&root, 7, "wlan", &wifi_img);
+
+    let fw_cal = "ath12k/QCN9274/hw2.0/cal-pci-0000:01:00.0.bin";
+    assert_eq!(cmd_hotplug_fw(fw_cal, None, Some(&root), true), 0);
+    assert_eq!(
+        fs::read(root.join("lib/firmware").join(fw_cal)).unwrap(),
+        root_cal
+    );
+    let _ = fs::remove_dir_all(&root);
+}

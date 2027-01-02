@@ -205,7 +205,7 @@ function penaltyScore(grid, size) {
   return score;
 }
 
-export function encodeQrMatrix(text) {
+function encodeQrMatrix(text) {
   const bytes = toUtf8Bytes(String(text || ''));
   const built = buildCodewords(bytes);
   if (!built) return null;

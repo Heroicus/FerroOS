@@ -112,8 +112,8 @@ pub struct FnkPlcr4095Input {
     pub ecn_cir_pct: u32,
     /// Previous live hardware `cbs` in bytes (`0` on cold init; used for `< 25%` tear-free hold).
     pub prev_cbs: u32,
-    /// WAN encapsulation (`Ipoe` or `Pppoe`).
-    pub encap: FnkWanEncap,
+    /// WAN encapsulation (`0 = Ipoe`, `1 = Pppoe`).
+    pub encap: u8,
     /// ECN CE yellow-marking enable (`1` = default enabled, `0` = drop-only).
     pub ecn_ce_mark: u8,
     pub _pad: [u8; 2],
@@ -129,7 +129,7 @@ impl FnkPlcr4095Input {
             unit_bps: FNK_PLCR_DEFAULT_UNIT_BPS,
             ecn_cir_pct: FNK_PLCR_DEFAULT_ECN_CIR_PCT,
             prev_cbs: 0,
-            encap,
+            encap: encap as u8,
             ecn_ce_mark: 1,
             _pad: [0; 2],
         }
@@ -219,8 +219,8 @@ pub struct FnkPlcrLiveState {
     pub active_words: [u32; 3],
     /// Currently active PLCR flow ID (`4095` or `4094`; `0` treated as `4095`).
     pub active_plcr_id: u16,
-    /// Active encapsulation mode.
-    pub active_encap: FnkWanEncap,
+    /// Active encapsulation mode (`0 = Ipoe`, `1 = Pppoe`).
+    pub active_encap: u8,
     /// Active ECN CE mark flag (`0` or `1`).
     pub active_ecn_ce_mark: u8,
     /// Active effective ECN CIR pct.
@@ -238,7 +238,7 @@ impl FnkPlcrLiveState {
             active_ebs: 0,
             active_words: [0; 3],
             active_plcr_id: FNK_WAN_DL_PLCR_PRIMARY_ID,
-            active_encap: FnkWanEncap::Pppoe,
+            active_encap: FnkWanEncap::Pppoe as u8,
             active_ecn_ce_mark: 0,
             active_ecn_cir_pct: 0,
             _pad: [0; 3],
@@ -259,7 +259,7 @@ impl FnkPlcrLiveState {
             active_ebs: profile.ebs,
             active_words: profile.words,
             active_plcr_id: plcr_id,
-            active_encap: encap,
+            active_encap: encap as u8,
             active_ecn_ce_mark: profile.yellow_ecn,
             active_ecn_cir_pct: ecn_cir_pct,
             _pad: [0; 3],
@@ -402,6 +402,10 @@ pub fn fnk_sqm_plcr4095_calc(input: &FnkPlcr4095Input) -> Result<FnkPlcr4095Prof
     if input.rate_kbps == 0 {
         return Err(ERR_EINVAL);
     }
+    let encap = match FnkWanEncap::from_u8(input.encap) {
+        Some(e) => e,
+        None => return Err(ERR_EINVAL),
+    };
 
     let rate_kbps = clamp_u32(input.rate_kbps, 1, FNK_SQM_MAX_RATE_KBPS);
     let unit_bps = if input.unit_bps == 0 {
@@ -410,7 +414,7 @@ pub fn fnk_sqm_plcr4095_calc(input: &FnkPlcr4095Input) -> Result<FnkPlcr4095Prof
         input.unit_bps
     };
     let unit_u64 = unit_bps as u64;
-    let encap_num = input.encap.overhead_num();
+    let encap_num = encap.overhead_num();
     let ecn_on = input.ecn_ce_mark != 0;
 
     // rate_kbps <= 10_000_000 => rate_kbps * 1000 * 1080 = 1.08e13 << u64::MAX
@@ -517,6 +521,14 @@ pub fn fnk_sqm_plcr4095_plan_update(
     if input.rate_kbps == 0 {
         return Err(ERR_EINVAL);
     }
+    let input_encap = match FnkWanEncap::from_u8(input.encap) {
+        Some(e) => e,
+        None => return Err(ERR_EINVAL),
+    };
+    let prev_encap = match FnkWanEncap::from_u8(prev.active_encap) {
+        Some(e) => e,
+        None => return Err(ERR_EINVAL),
+    };
 
     let active_id = if prev.active_plcr_id == FNK_WAN_DL_PLCR_ALT_ID {
         FNK_WAN_DL_PLCR_ALT_ID
@@ -538,13 +550,32 @@ pub fn fnk_sqm_plcr4095_plan_update(
     let clamped_rate = clamp_u32(input.rate_kbps, 1, FNK_SQM_MAX_RATE_KBPS);
 
     let same_mode = prev.active_rate_kbps > 0
-        && prev.active_encap == input.encap
+        && prev_encap == input_encap
         && prev.active_ecn_ce_mark == want_ecn
         && (want_ecn == 0
             || normalize_ecn_cir_pct(prev.active_ecn_cir_pct as u32) as u8 == want_cir_pct);
 
-    // 1. Deadband check (< 3% change in steady state -> Skip, zero MMIO churn).
+    // 1. Deadband check (< 3% change in steady state -> Skip, zero MMIO churn),
+    //    unless token_unit (clock recalibration) shifted quantized hardware tokens.
+    let same_token_unit = if same_mode {
+        let recalc_prev_inp = FnkPlcr4095Input {
+            rate_kbps: prev.active_rate_kbps,
+            unit_bps: input.unit_bps,
+            ecn_cir_pct: want_cir_pct as u32,
+            prev_cbs: prev.active_cbs,
+            encap: prev_encap as u8,
+            ecn_ce_mark: want_ecn,
+            _pad: [0; 2],
+        };
+        let prev_raw = fnk_sqm_plcr_unpack(prev.active_words);
+        let recalc_prev = fnk_sqm_plcr4095_calc(&recalc_prev_inp)?;
+        recalc_prev.cir_tok == prev_raw.cir && recalc_prev.eir_tok == prev_raw.eir
+    } else {
+        false
+    };
+
     if same_mode
+        && same_token_unit
         && within_pct_strict(
             clamped_rate as u64,
             prev.active_rate_kbps as u64,
@@ -981,5 +1012,54 @@ mod tests {
         assert_eq!(plan_sw.word_mask, 0b001); // only w[0] (cir) changed; w[1] & w[2] untouched
         assert_eq!(plan_sw.profile.cf_flag, 0);
         assert_eq!(plan_sw.profile.cbs, live.active_cbs);
+    }
+
+    #[test]
+    fn invalid_encap_discriminant_returns_einval() {
+        let mut bad_inp = FnkPlcr4095Input::new_ecn(360_000, FnkWanEncap::Pppoe);
+        bad_inp.encap = 2;
+        assert_eq!(fnk_sqm_plcr4095_calc(&bad_inp), Err(ERR_EINVAL));
+
+        let mut prof = fnk_sqm_plcr4095_calc(&FnkPlcr4095Input::new_ecn(360_000, FnkWanEncap::Pppoe)).unwrap();
+        assert_eq!(ferro_npu_sqm_plcr4095_calc(&bad_inp, &mut prof), ERR_EINVAL);
+
+        let cold = FnkPlcrLiveState::cold();
+        assert_eq!(fnk_sqm_plcr4095_plan_update(&cold, &bad_inp, true), Err(ERR_EINVAL));
+
+        let mut bad_prev = cold;
+        bad_prev.active_encap = 99;
+        let good_inp = FnkPlcr4095Input::new_ecn(360_000, FnkWanEncap::Pppoe);
+        assert_eq!(fnk_sqm_plcr4095_plan_update(&bad_prev, &good_inp, true), Err(ERR_EINVAL));
+
+        let mut plan = fnk_sqm_plcr4095_plan_update(&cold, &good_inp, true).unwrap();
+        assert_eq!(ferro_npu_sqm_plcr4095_plan_update(&bad_prev, &good_inp, 1, &mut plan), ERR_EINVAL);
+        assert_eq!(ferro_npu_sqm_plcr4095_plan_update(&cold, &bad_inp, 1, &mut plan), ERR_EINVAL);
+    }
+
+    #[test]
+    fn token_unit_recalibration_bypasses_deadband() {
+        let init_inp = FnkPlcr4095Input::new_ecn(360_000, FnkWanEncap::Pppoe);
+        let plan0 = fnk_sqm_plcr4095_plan_update(&FnkPlcrLiveState::cold(), &init_inp, false).unwrap();
+        let live = FnkPlcrLiveState::from_profile(
+            &plan0.profile,
+            FnkWanEncap::Pppoe,
+            FNK_PLCR_DEFAULT_ECN_CIR_PCT as u8,
+            FNK_WAN_DL_PLCR_PRIMARY_ID,
+        );
+
+        // Recalibrated token unit (e.g. OC VCO 1.5 GHz -> 48_000 bps) with unchanged
+        // or < 3% rate delta MUST NOT be skipped by the rate deadband.
+        for rate in [360_000u32, 355_000u32] {
+            let mut recal_inp = FnkPlcr4095Input::new_ecn(rate, FnkWanEncap::Pppoe);
+            recal_inp.unit_bps = 48_000;
+            let plan = fnk_sqm_plcr4095_plan_update(&live, &recal_inp, false).unwrap();
+            assert_eq!(plan.action, FnkPlcrUpdateAction::SingleWordTokens);
+            assert_eq!(plan.word_mask, 0b011);
+            assert_eq!(plan.profile.unit_bps, 48_000);
+            let expected = fnk_sqm_plcr4095_calc(&recal_inp).unwrap();
+            assert_eq!(plan.profile.cir_tok, expected.cir_tok);
+            assert_eq!(plan.profile.eir_tok, expected.eir_tok);
+            assert_ne!(plan.profile.cir_tok, plan0.profile.cir_tok);
+        }
     }
 }

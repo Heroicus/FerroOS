@@ -252,7 +252,7 @@ pub const fn fnk_sqm_hi_eval_stage(w: &FnkHiWindowInput) -> FnkHiStage {
     let light_bps = max_u64(FNK_HI_LIGHT_MIN_BPS, (bw_down_bytes_ps * 3) / 100);
     let heavy_bps = max_u64(FNK_HI_HEAVY_MIN_BPS, (bw_down_bytes_ps * 20) / 100);
 
-    let (bps_sec, pps_sec, rt_pps_sec) = if w.force_attack != 0 {
+    let (bps_sec, pps_sec, rt_pps_sec) = if w.force_attack != 0 && w.dt_ms < 500 {
         (
             w.window_bytes.saturating_mul(2),
             w.window_pkts.saturating_mul(2),
@@ -620,5 +620,46 @@ mod tests {
         let mut heavy = idle;
         heavy.window_rt_pkts = 65;
         assert_eq!(fnk_sqm_hi_eval_stage(&heavy), FnkHiStage::Heavy);
+    }
+
+    #[test]
+    fn forced_eval_only_doubles_when_dt_under_500ms() {
+        // Early forced evaluation (dt_ms < 500): 15 rt pkts doubles to 30 rt pps -> Light.
+        let early = FnkHiWindowInput {
+            window_bytes: 0,
+            window_pkts: 15,
+            window_rt_pkts: 15,
+            dt_ms: 100,
+            link_down_kbps: 360_000,
+            force_attack: 1,
+            _pad: [0; 7],
+        };
+        assert_eq!(fnk_sqm_hi_eval_stage(&early), FnkHiStage::Light);
+
+        // Late forced evaluation (dt_ms >= 500): 30 rt pkts over 2000 ms is 15 rt pps -> Idle
+        // (must NOT double counters to 60 rt pps -> Light!).
+        let late = FnkHiWindowInput {
+            window_bytes: 0,
+            window_pkts: 30,
+            window_rt_pkts: 30,
+            dt_ms: 2_000,
+            link_down_kbps: 360_000,
+            force_attack: 1,
+            _pad: [0; 7],
+        };
+        assert_eq!(fnk_sqm_hi_eval_stage(&late), FnkHiStage::Idle);
+
+        // Boundary (dt_ms == 500): 60 rt pkts over 500 ms is 120 rt pps -> Heavy,
+        // while 30 rt pkts over 500 ms is 60 rt pps -> Light (not doubled to 120).
+        let boundary = FnkHiWindowInput {
+            window_bytes: 0,
+            window_pkts: 30,
+            window_rt_pkts: 30,
+            dt_ms: 500,
+            link_down_kbps: 360_000,
+            force_attack: 1,
+            _pad: [0; 7],
+        };
+        assert_eq!(fnk_sqm_hi_eval_stage(&boundary), FnkHiStage::Light);
     }
 }

@@ -507,11 +507,10 @@ Overhauls kernel SQM downlink shaping via `ferro_npu_sqm_*`:
  };
  
  struct zx279133_stat_group;
-@@ -1124,33 +1125,45 @@ static void zx279133_fast_response_build(u8 *fast,
- 				 (spec->egress == ZX279133_FLOW_PORT_WAN) :
+@@ -1125,32 +1126,44 @@ static void zx279133_fast_response_build(u8 *fast,
  				 (ingress == ZX279133_FLOW_PORT_LAN);
  		bool not_decap = (spec->tun_4in6 != ZX279133_WANID_4IN6_DECAP);
-+
+ 
 +		struct ferro_npu_sqm_offload_bind_input bind_in = {
 +			.egress_queue = data->egress_queue & 7U,
 +			.dl_shaper_mode = spec->dl_shaper_mode,
@@ -527,7 +526,7 @@ Overhauls kernel SQM downlink shaping via `ferro_npu_sqm_*`:
 +			.is_wifi_egress = spec->wifi_sqm_qos ? 1U : 0U,
 +		};
 +		struct ferro_npu_sqm_offload_bind_decision bind_dec = {};
- 
++
 +		(void)ferro_npu_sqm_offload_bind(&bind_in, &bind_dec);
  		if (data->police_set) {
 -			zx279133_meter_response_ext(fast, data->meter_bucket,
@@ -543,7 +542,7 @@ Overhauls kernel SQM downlink shaping via `ferro_npu_sqm_*`:
  				if (data->egress_queue >= 5U &&
  				    data->police.cm_flag &&
 -				    !(is_wan_dl && spec->sqm_wan_dl_pipe))
-+				    !bind_dec.bind_plcr4095)
++				    !bind_dec.fast23_cascade_4095)
  					fast[23] |= ZX279133_FAST23_SQM_PRE_YELLOW;
  				if (not_decap &&
 -				    (data->police_is_trtcm ||
@@ -568,7 +567,7 @@ Overhauls kernel SQM downlink shaping via `ferro_npu_sqm_*`:
  				fast[23] |= ZX279133_FAST23_SQM_YELLOW_ECN;
  		}
  
-@@ -1552,6 +1565,7 @@ zx279133_flow_parse(struct zx279133_flow_offload *offl
+@@ -1552,6 +1565,7 @@ zx279133_flow_parse(struct zx279133_flow_offload *offload,
  	spec->sqm_dscp6_active = zte_nppt_sqm_dscp6_active(offload->np);
  	spec->sqm_wan_dl_pipe = zte_nppt_sqm_wan_dl_pipe_get(offload->np,
  							     &spec->sqm_wan_dl_ecn);
@@ -576,7 +575,7 @@ Overhauls kernel SQM downlink shaping via `ferro_npu_sqm_*`:
  	idev = bind_dev;
  	if (flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_META)) {
  		flow_rule_match_meta(rule, &meta);
-@@ -2042,6 +2056,16 @@ zx279133_flow_parse(struct zx279133_flow_offload *offl
+@@ -2042,6 +2056,16 @@ zx279133_flow_parse(struct zx279133_flow_offload *offload,
  							qmask);
  		data->egress_queue_set = true;
  	}
@@ -593,7 +592,7 @@ Overhauls kernel SQM downlink shaping via `ferro_npu_sqm_*`:
  
  	if (!odev || !is_valid_ether_addr(data->eth.h_source) ||
  	    !is_valid_ether_addr(data->eth.h_dest)) {
-@@ -2491,7 +2515,8 @@ static bool zx279133_flow_spec_equal(const struct zx27
+@@ -2491,7 +2515,8 @@ static bool zx279133_flow_spec_equal(const struct zx279133_flow_spec *a,
  	       a->wifi_sqm_qos == b->wifi_sqm_qos &&
  	       a->sqm_dscp6_active == b->sqm_dscp6_active &&
  	       a->sqm_wan_dl_pipe == b->sqm_wan_dl_pipe &&
@@ -603,7 +602,7 @@ Overhauls kernel SQM downlink shaping via `ferro_npu_sqm_*`:
  }
  
  /*
-@@ -2620,7 +2645,9 @@ static u16 zx279133_spec_hw_plcr_flow_id(const struct 
+@@ -2620,7 +2645,9 @@ static u16 zx279133_spec_hw_plcr_flow_id(const struct zx279133_flow_spec *s)
  	if (s->data.police_set)
  		return s->data.meter_flow_id;
  	if (s->sqm_dscp6_active && s->ingress == ZX279133_FLOW_PORT_WAN &&
@@ -614,15 +613,14 @@ Overhauls kernel SQM downlink shaping via `ferro_npu_sqm_*`:
  		return ZX279133_WAN_DL_PIPE_FLOW_ID;
  	return 0U;
  }
-@@ -4832,7 +4859,114 @@ static const struct nf_sqm_hw_accel_ops zx279133_sqm_h
- 	.cap_buckets_max	= zx279133_sqm_hw_cap_buckets_max,
+@@ -4833,6 +4860,113 @@ static const struct nf_sqm_hw_accel_ops zx279133_sqm_hw_ops = {
  	.port_hw_hits		= zx279133_sqm_hw_port_hits,
  };
-+
+ 
 +static bool zx279133_sqm_kcore_wan_dl_active(void)
 +{
 +	struct zte_nppt *np = READ_ONCE(zx279133_sqm_active_np);
- 
++
 +	return np && zte_nppt_sqm_wan_dl_pipe_get(np, NULL) &&
 +	       zte_nppt_sqm_dl_shaper_mode() != FERRO_NPU_SQM_DL_EGRESS_TM;
 +}
@@ -729,7 +727,7 @@ Overhauls kernel SQM downlink shaping via `ferro_npu_sqm_*`:
  static void *zx279133_offload_attach(struct zte_nppt *np, struct device *dev)
  {
  	struct zx279133_flow_offload *offload;
-@@ -4931,6 +5065,7 @@ static void *zx279133_offload_attach(struct zte_nppt *
+@@ -4931,6 +5065,7 @@ static void *zx279133_offload_attach(struct zte_nppt *np, struct device *dev)
  	WRITE_ONCE(zx279133_sqm_active_np, np);
  	mutex_unlock(&zx279133_offload_instances_lock);
  	nf_flow_sqm_set_hw_ops(&zx279133_sqm_hw_ops);
@@ -737,7 +735,7 @@ Overhauls kernel SQM downlink shaping via `ferro_npu_sqm_*`:
  	return offload;
  keys:
  	rhashtable_destroy(&offload->key_flows);
-@@ -5801,6 +5936,7 @@ static int zx279133_offload_detach(void *priv)
+@@ -5804,6 +5939,7 @@ static int zx279133_offload_detach(void *priv)
  	unsigned int i;
  
  	WRITE_ONCE(offload->detached, true);
@@ -745,7 +743,7 @@ Overhauls kernel SQM downlink shaping via `ferro_npu_sqm_*`:
  	nf_flow_sqm_set_hw_ops(NULL);
  	mutex_lock(&zx279133_offload_instances_lock);
  	if (READ_ONCE(zx279133_sqm_active_np) == offload->np)
-@@ -5880,6 +6016,7 @@ static void zx279133_offload_recalc_queues_locked(
+@@ -5883,6 +6019,7 @@ static void zx279133_offload_recalc_queues_locked(
  		new_spec.sqm_dscp6_active = dscp6;
  		new_spec.sqm_wan_dl_pipe = wan_dl;
  		new_spec.sqm_wan_dl_ecn = wan_dl_ecn;
@@ -763,7 +761,15 @@ Overhauls kernel SQM downlink shaping via `ferro_npu_sqm_*`:
  #include <linux/timekeeping.h>
  #include <linux/types.h>
  #include <linux/udp.h>
-@@ -500,6 +501,8 @@ struct nf_sqm_net {
+@@ -390,6 +391,7 @@ struct nf_sqm_mac_entry {
+ 	unsigned long			win_ts;
+ 	s64				slot_day;
+ 	u32				win_bytes;
++	u32				prev_win_bytes;
+ 	u16				scope_apps[NF_SQM_MAC_SCOPE_APPS];
+ 	u64				rx_bytes;
+ 	u64				tx_bytes;
+@@ -500,6 +502,8 @@ struct nf_sqm_net {
  	u8				last_data_slot;
  	unsigned long			last_mac_data;
  	unsigned long			other_mac_data;
@@ -772,7 +778,7 @@ Overhauls kernel SQM downlink shaping via `ferro_npu_sqm_*`:
  
  	/* Diagnostic & learning counters */
  	atomic64_t			dpi_bt_handshake;
-@@ -576,6 +579,7 @@ static const struct nf_sqm_hw_accel_ops __rcu *nf_sqm_
+@@ -576,6 +580,7 @@ static_assert(sizeof(struct nf_sqm_net) <= 524288);
  static_assert(NF_SQM_UDP_SIG_MAX <= NF_SQM_TLS_BYTES);
  
  static const struct nf_sqm_hw_accel_ops __rcu *nf_sqm_hw_ops __read_mostly;
@@ -780,7 +786,7 @@ Overhauls kernel SQM downlink shaping via `ferro_npu_sqm_*`:
  static DEFINE_MUTEX(nf_sqm_hw_ops_lock);
  static DEFINE_MUTEX(nf_sqm_ctl_mutex);
  static DEFINE_PER_CPU(u8[NF_SQM_TLS_BYTES], nf_sqm_tls_scratch);
-@@ -1145,13 +1149,15 @@ static void nf_sqm_note_mac_data_locked(struct nf_sqm_
+@@ -1145,13 +1150,15 @@ static u8 nf_sqm_default_cat_for_queue(u8 q, u8 flags)
   * Caller holds sqm->lock; only other_mac_data is read locklessly.
   */
  static void nf_sqm_note_mac_data_locked(struct nf_sqm_net *sqm, u8 slot,
@@ -797,17 +803,30 @@ Overhauls kernel SQM downlink shaping via `ferro_npu_sqm_*`:
  }
  
  /* Caller holds sqm->lock. Accounts bytes/pkts into MAC timeline & Top-12 apps. */
-@@ -1181,7 +1187,8 @@ static void nf_sqm_mac_acct_locked(struct nf_sqm_net *
+@@ -1176,12 +1183,20 @@ static void nf_sqm_mac_acct_locked(struct nf_sqm_net *sqm, u8 mac_slot,
+ 	m->last_seen = now;
+ 	/* Ignore keepalives and light background sync for contention, not accounting. */
+ 	if (time_after_eq(now, m->win_ts + HZ)) {
++		m->prev_win_bytes = time_before(now, m->win_ts + 2 * HZ) ?
++				    m->win_bytes : 0;
+ 		m->win_ts = now;
+ 		m->win_bytes = 0;
  	}
  	m->win_bytes = min_t(u64, U32_MAX, (u64)m->win_bytes + bytes);
- 	if (bytes && m->win_bytes >= NF_SQM_HI_LIGHT_MIN_BPS)
+-	if (bytes && m->win_bytes >= NF_SQM_HI_LIGHT_MIN_BPS)
 -		nf_sqm_note_mac_data_locked(sqm, mac_slot, now ?: 1UL);
-+		nf_sqm_note_mac_data_locked(sqm, mac_slot, (u64)m->win_bytes,
-+					    now ?: 1UL);
++	{
++		u32 rep_win_bytes = max(m->win_bytes, m->prev_win_bytes);
++
++		if (bytes && rep_win_bytes >= NF_SQM_HI_LIGHT_MIN_BPS)
++			nf_sqm_note_mac_data_locked(sqm, mac_slot,
++						    (u64)rep_win_bytes,
++						    now ?: 1UL);
++	}
  	if (is_dl) {
  		m->rx_bytes += bytes;
  		m->rx_pkts += pkts;
-@@ -4411,6 +4418,8 @@ void nf_flow_sqm_flow_bind(struct nf_flowtable *flowta
+@@ -4411,6 +4426,8 @@ void nf_flow_sqm_flow_bind(struct nf_flowtable *flowtable,
  		flow->sqm_cat_id = cat_id;
  		flow->sqm_app_id = app_id;
  		flow->sqm_mac_flush_ts = jiffies;
@@ -816,7 +835,7 @@ Overhauls kernel SQM downlink shaping via `ferro_npu_sqm_*`:
  		atomic_inc(&sqm->qstats[q].flows);
  	}
  	if (want_probe && !flow->sqm_hw_probe) {
-@@ -4543,7 +4552,7 @@ static void nf_sqm_refresh_hi_busy_locked(struct nf_sq
+@@ -4543,7 +4560,7 @@ static void nf_sqm_refresh_hi_busy_locked(struct nf_sqm_net *sqm,
  			      div_u64(bw_dn * 3ULL, 100ULL));
  	u64 heavy_bps = max_t(u64, NF_SQM_HI_HEAVY_MIN_BPS,
  			      div_u64(bw_dn * 20ULL, 100ULL));
@@ -825,7 +844,7 @@ Overhauls kernel SQM downlink shaping via `ferro_npu_sqm_*`:
  	u8 new_stage = NF_SQM_HI_IDLE, cur_stage = READ_ONCE(sqm->hi_prio_busy);
  
  	if (!force_attack && time_before(now, prev + HZ / 2))
-@@ -4565,12 +4574,29 @@ static void nf_sqm_refresh_hi_busy_locked(struct nf_sq
+@@ -4565,11 +4582,28 @@ static void nf_sqm_refresh_hi_busy_locked(struct nf_sqm_net *sqm,
  		rt_pps_sec = div_u64(rt_pkts * 1000ULL, dt_ms);
  	}
  
@@ -839,7 +858,7 @@ Overhauls kernel SQM downlink shaping via `ferro_npu_sqm_*`:
 +		u32 link_kbps = (u32)min_t(u64,
 +			div_u64(READ_ONCE(sqm->bw_down_bytes_ps) * 8ULL, 1000ULL),
 +			10000000ULL);
- 
++
 +		rcu_read_lock();
 +		kops = rcu_dereference(nf_sqm_kcore_ops);
 +		if (kops && kops->hi_eval_stage) {
@@ -856,11 +875,10 @@ Overhauls kernel SQM downlink shaping via `ferro_npu_sqm_*`:
 +		}
 +		rcu_read_unlock();
 +	}
-+
+ 
  	if (!nf_sqm_split_active(sqm)) {
  		if (cur_stage > NF_SQM_HI_IDLE)
- 			WRITE_ONCE(sqm->hi_prio_busy, NF_SQM_HI_IDLE);
-@@ -4623,12 +4649,35 @@ static inline void nf_sqm_note_hi_traffic(struct nf_sq
+@@ -4623,12 +4657,35 @@ static void nf_sqm_refresh_hi_busy(struct nf_sqm_net *sqm, bool force_attack)
  }
  
  static inline void nf_sqm_note_hi_traffic(struct nf_sqm_net *sqm, u8 q,
@@ -899,7 +917,7 @@ Overhauls kernel SQM downlink shaping via `ferro_npu_sqm_*`:
  		u64 b = (u64)atomic64_add_return(bytes, &sqm->hi_window_bytes);
  		u64 p = (u64)atomic64_add_return(pkts, &sqm->hi_window_pkts);
  		u64 rp = (q == 1U && pkts > 0 && bytes <= pkts * 512ULL) ?
-@@ -4707,33 +4756,21 @@ bool nf_flow_sqm_hw_poll_fast(const struct flow_offloa
+@@ -4707,33 +4764,21 @@ bool nf_flow_sqm_hw_poll_fast(const struct flow_offload *flow)
  	return true;
  }
  
@@ -941,7 +959,7 @@ Overhauls kernel SQM downlink shaping via `ferro_npu_sqm_*`:
  
  	if (READ_ONCE(flow->sqm_mac_pol_applied) != NF_SQM_MAC_POL_NONE)
  		return;
-@@ -4744,7 +4781,8 @@ static noinline void nf_sqm_account_hw_demote(struct n
+@@ -4744,7 +4789,8 @@ static noinline void nf_sqm_account_hw_demote(struct net *net,
  	if (!eb)
  		return;
  	dts = READ_ONCE(flow->sqm_demote_ts);
@@ -951,7 +969,7 @@ Overhauls kernel SQM downlink shaping via `ferro_npu_sqm_*`:
  		return;
  	raw_mark = READ_ONCE(flow->ct->mark);
  	if (raw_mark == NF_SQM_MARK_L7_DROP ||
-@@ -4758,19 +4796,68 @@ static noinline void nf_sqm_account_hw_demote(struct n
+@@ -4758,19 +4804,68 @@ static noinline void nf_sqm_account_hw_demote(struct net *net,
  	b_repl = (u64)atomic64_read(&flow->sqm_bytes[FLOW_OFFLOAD_DIR_REPLY]);
  	ul_b = orig_wan ? b_orig : b_repl;
  	dl_b = orig_wan ? b_repl : b_orig;
@@ -966,15 +984,14 @@ Overhauls kernel SQM downlink shaping via `ferro_npu_sqm_*`:
 +		10000000ULL);
 +	elephant_mb = (u32)(eb >> 20);
 +	hi_active = time_before(now, READ_ONCE(sqm->hi_busy_until));
- 
--	if (ul_b >= max_t(u64, eb * 2ULL, 64ULL << 20) && ul_b > dl_b * 4ULL) {
++
 +	rcu_read_lock();
 +	kops = rcu_dereference(nf_sqm_kcore_ops);
 +	if (kops && kops->eval_elephant) {
 +		if (!kops->eval_elephant(ul_b, dl_b, flow_dur_ms,
 +					 since_demote_ms, sec_mac_bps,
 +					 link_kbps, elephant_mb, 5000U,
-+					 accounted_q,
++					 max_t(u8, accounted_q, q),
 +					 READ_ONCE(sqm->hi_prio_busy),
 +					 hi_active, demoted, false,
 +					 (flags & NF_SQM_F_BT) != 0U, false,
@@ -983,7 +1000,8 @@ Overhauls kernel SQM downlink shaping via `ferro_npu_sqm_*`:
 +			used_kcore = true;
 +	}
 +	rcu_read_unlock();
-+
+ 
+-	if (ul_b >= max_t(u64, eb * 2ULL, 64ULL << 20) && ul_b > dl_b * 4ULL) {
 +	if (!used_kcore) {
 +		u64 tot = ul_b + dl_b;
 +		u64 sec_thresh = div_u64((u64)(link_kbps ?: 500000U) * 1000ULL, 80ULL);
@@ -1025,7 +1043,7 @@ Overhauls kernel SQM downlink shaping via `ferro_npu_sqm_*`:
  		atomic64_inc(&sqm->demotions_retroactive);
  		mac_slot = READ_ONCE(flow->sqm_mac_slot);
  		if (mac_slot > 0 && mac_slot <= NF_SQM_MAX_MACS) {
-@@ -4785,24 +4872,23 @@ static noinline void nf_sqm_account_hw_demote(struct n
+@@ -4785,24 +4880,23 @@ static noinline void nf_sqm_account_hw_demote(struct net *net,
  					ul_b >> 20);
  			spin_unlock_bh(&sqm->lock);
  		}
@@ -1057,7 +1075,7 @@ Overhauls kernel SQM downlink shaping via `ferro_npu_sqm_*`:
  			nf_sqm_flow_release_probe(sqm, flow);
  		schedule_work(&sqm->gc_kick_work);
  	}
-@@ -4831,9 +4917,12 @@ void nf_flow_sqm_account(struct flow_offload *flow, in
+@@ -4831,9 +4925,12 @@ void nf_flow_sqm_account(struct flow_offload *flow, int dir,
  	atomic64_add(pkts, &sqm->qstats[q].pkts);
  	atomic64_add(bytes, &sqm->qstats[q].bytes);
  	if (nf_sqm_split_active(sqm)) {
@@ -1073,7 +1091,7 @@ Overhauls kernel SQM downlink shaping via `ferro_npu_sqm_*`:
  		else
  			nf_sqm_refresh_hi_busy(sqm, false);
  	} else if (READ_ONCE(sqm->mac_rules_count) > 0) {
-@@ -4870,7 +4959,7 @@ void nf_flow_sqm_account_queue(struct net *net, u8 que
+@@ -4870,7 +4967,7 @@ void nf_flow_sqm_account_queue(struct net *net, u8 queue, u64 pkts, u64 bytes)
  	atomic64_add(pkts, &sqm->qstats[queue & 7U].pkts);
  	atomic64_add(bytes, &sqm->qstats[queue & 7U].bytes);
  	if (nf_sqm_split_active(sqm))
@@ -1082,7 +1100,7 @@ Overhauls kernel SQM downlink shaping via `ferro_npu_sqm_*`:
  }
  
  /*
-@@ -5025,7 +5114,7 @@ void nf_flow_sqm_account_scope(struct net *net, const 
+@@ -5025,7 +5122,7 @@ void nf_flow_sqm_account_scope(struct net *net, const u32 path[4],
  	atomic64_add(pkts, &sqm->qstats[q].pkts);
  	atomic64_add(bytes, &sqm->qstats[q].bytes);
  	if (cat_id != 0U || app_id != 0U)
@@ -1091,7 +1109,7 @@ Overhauls kernel SQM downlink shaping via `ferro_npu_sqm_*`:
  	else
  		nf_sqm_refresh_hi_busy(sqm, false);
  
-@@ -5138,8 +5227,22 @@ u32 nf_flow_sqm_qos_token(struct net *net, const struc
+@@ -5138,8 +5235,22 @@ u32 nf_flow_sqm_qos_token(struct net *net, const struct flow_offload *flow)
  					ds_act = 1U;
  				else if (is_bulk &&
  					 nf_sqm_ds_bulk_plcr_active(sqm, ds_mode) &&
@@ -1116,7 +1134,7 @@ Overhauls kernel SQM downlink shaping via `ferro_npu_sqm_*`:
  			}
  		} else {
  			q = nf_sqm_flow_queue(sqm, flow, NULL, NULL);
-@@ -5639,8 +5742,21 @@ int nf_flow_sqm_rule_actions(struct net *net, const st
+@@ -5639,8 +5750,21 @@ int nf_flow_sqm_rule_actions(struct net *net, const struct flow_offload *flow,
  			bucket_id = 1U;
  		} else if (is_bulk &&
  			   nf_sqm_ds_bulk_plcr_active(sqm, ds_mode)) {
@@ -1140,7 +1158,7 @@ Overhauls kernel SQM downlink shaping via `ferro_npu_sqm_*`:
  		}
  
  		if (ds_rate > 0 && bucket_id) {
-@@ -5848,19 +5964,19 @@ static void nf_sqm_apply_sensitivity_locked(struct nf_
+@@ -5848,19 +5972,19 @@ static void nf_sqm_apply_sensitivity_locked(struct nf_sqm_net *sqm, u8 sens)
  	switch (sens) {
  	case NF_SQM_SENS_HIGH:
  		sqm->fanout_thresh = 20;
@@ -1163,7 +1181,7 @@ Overhauls kernel SQM downlink shaping via `ferro_npu_sqm_*`:
  		sqm->p2p_ttl_sec = 180;
  		break;
  	}
-@@ -6570,7 +6686,7 @@ static noinline int nf_sqm_cmd_config(struct net *net,
+@@ -6570,7 +6694,7 @@ static noinline int nf_sqm_cmd_config(struct net *net, struct nf_sqm_net *sqm,
  			st.ds_bulk_rate_bytes_ps = div_u64(kv * 1000ULL, 8ULL);
  			st.mask |= BIT(NF_SQM_CFG_DS_BULK_RATE);
  		} else if (!strcmp(tok, "elephant_mb")) {
@@ -1172,7 +1190,7 @@ Overhauls kernel SQM downlink shaping via `ferro_npu_sqm_*`:
  			st.mask |= BIT(NF_SQM_CFG_ELEPHANT);
  		} else if (!strcmp(tok, "port_ttl")) {
  			st.port_ttl_sec = (u32)clamp_t(u64, v, 30ULL, 86400ULL);
-@@ -8330,3 +8446,12 @@ EXPORT_SYMBOL_GPL(nf_flow_sqm_set_hw_ops);
+@@ -8330,3 +8454,12 @@ void nf_flow_sqm_set_hw_ops(const struct nf_sqm_hw_accel_ops *ops)
  	mutex_unlock(&nf_sqm_hw_ops_lock);
  }
  EXPORT_SYMBOL_GPL(nf_flow_sqm_set_hw_ops);

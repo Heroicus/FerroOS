@@ -12,7 +12,7 @@ import {
 export const SUB_TABS = [['interfaces', '逻辑接口与 IPv6'], ['devices', '物理端口与 VLAN']];
 export const PROTOS = [['static', '静态地址'], ['dhcp', 'DHCP 客户端'], ['pppoe', 'PPPoE 拨号'], ['dhcpv6', 'DHCPv6 客户端'], ['none', '不配置协议']];
 export const PROTO_LBL = { static: '静态地址', dhcp: '动态 DHCP', pppoe: 'PPPoE 拨号', dhcpv6: 'DHCPv6', none: '二层直通', wireguard: 'WireGuard', gre: 'GRE', vxlan: 'VXLAN' };
-export const KNOWN_ZONES = [
+const KNOWN_ZONES = [
   { id: 'lan', title: 'LAN 局域网区域', short: '内网区', tone: 'ok', border: 'var(--ok)', desc: '允许内网终端互访与向外网转发。' },
   { id: 'wan', title: 'WAN 广域网区域', short: '外网区', tone: 'info', border: 'var(--accent)', desc: '外网入站默认拒绝并启用 NAT 转换。' },
   { id: 'vpn', title: 'VPN / 专网区域', short: '专网区', tone: 'warn', border: 'var(--warn)', desc: '加密隧道与专网互联区域。' },
@@ -21,13 +21,12 @@ export const KNOWN_ZONES = [
 export const DEV_TYPES = [['bridge', '网桥 (bridge)'], ['8021q', '802.1Q VLAN (8021q)'], ['8021ad', '802.1ad QinQ (8021ad)'], ['macvlan', 'MAC VLAN (macvlan)']];
 export const DEV_TYPE_SET = new Set(['bridge', '8021q', '8021ad', 'macvlan']);
 export const MACVLAN_MODES = [['private', 'private（私有隔离）'], ['vepa', 'vepa（经交换机转发）'], ['bridge', 'bridge（同父口桥接）'], ['passthru', 'passthru（独占透传）']];
-export const PPPOE_V6 = WAN_V6_MODES;
 export const V6_LBL = { server: '服务端', relay: '中继模式', hybrid: '混合模式', disabled: '已禁用' };
-export const NAME_RE = /^[a-zA-Z][a-zA-Z0-9_]{0,14}$/;
+const NAME_RE = /^[a-zA-Z][a-zA-Z0-9_]{0,14}$/;
 export const KA_RE = /^\d+(\s+\d+)?$/;
 export const DYNAMIC_WIFI_RE = /^(phy\d+-ap\d+|wlan\d+)/i;
-export const EXCLUDED_PORT_RE = /^(lo|pppoe-|phy\d+-ap|wlan\d+|zte_pon_|zte_iptv_|br-pon-|br-wan-bridge|br-iptv|pon(?:$|\.)|fttr|zx201_conduit)/i;
-export const MANAGED_IFACE_RE = /^zte_pon_|^zx201_conduit$|^wan_bridge$/i;
+const EXCLUDED_PORT_RE = /^(lo|pppoe-|phy\d+-ap|wlan\d+|zte_pon_|zte_iptv_|br-pon-|br-wan-bridge|br-iptv|pon(?:$|\.)|fttr|zx201_conduit)/i;
+const MANAGED_IFACE_RE = /^zte_pon_|^zx201_conduit$|^wan_bridge$/i;
 export const P_HTTP = ['http', '://'].join('');
 export const P_HTTPS = ['https', '://'].join('');
 
@@ -36,10 +35,10 @@ export const isLine = (iface) => String(iface?.name || '').startsWith('wan') && 
   && isDialWanLine(iface) && ['pppoe', 'dhcp', 'static'].includes(iface.proto);
 export const isProtectedIface = (iface) => Boolean(iface && (iface.protected === true || iface.name === 'lan' || iface.name === 'loopback'));
 export const utf8Len = (s) => (typeof TextEncoder !== 'undefined' ? new TextEncoder().encode(String(s)).length : String(s).length);
-export const asBool = (v) => v === true || v === '1' || v === 1;
+const asBool = (v) => v === true || v === '1' || v === 1;
 export const asStrArr = (v) => (Array.isArray(v) ? v.map((x) => String(x || '').trim()).filter(Boolean) : []);
 
-export const fmtPort = (p) => (/^(phy\d+-ap\d+|wlan\d+)/i.test(String(p || '')) ? 'Wi-Fi' : String(p || ''));
+const fmtPort = (p) => (/^(phy\d+-ap\d+|wlan\d+)/i.test(String(p || '')) ? 'Wi-Fi' : String(p || ''));
 export const mkSel = (o, v, d, fn) => renderSelect(o, v, { disabled: d, onChange: (e) => fn(e.target.value) });
 export const mkSw = (t, s, c, fn, d = false) => {
   const cb = h('input', { type: 'checkbox', class: 'apple-switch', checked: Boolean(c), disabled: d, onChange: () => fn(Boolean(cb.checked)) });
@@ -338,7 +337,7 @@ export function notifyDeviceTxResult(ctx, res, okMsg) {
 export const portStrip = (ports, devMap) => h('div', { class: 'iface-port-strip' },
   ...ports.map((p) => { const d = devMap.get(p), u = d && (d.carrier === true || String(d.operstate || '').toLowerCase() === 'up'); return h('span', { class: `iface-mini-port mono t-micro${u ? ' up' : ''}`, title: p }, fmtPort(p)); }));
 
-export function validV6(value, prefix) {
+function validV6(value, prefix) {
   const m = /^([\da-f:]+)(?:\/(\d{1,3}))?$/i.exec(value);
   if (!m || !m[1].includes(':') || (prefix && !m[2]) || (m[2] && !inRange(m[2], prefix ? 1 : 0, 128))) return false;
   try {

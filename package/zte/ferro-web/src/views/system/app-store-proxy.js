@@ -129,29 +129,29 @@ export function renderAppCard(ctx, it, { dBtn, row, reload, pkgOp, openModal, co
 
   if (it.partial) {
     fL = bdg('warn', '缺少依赖组件');
-    const fb = dBtn('补齐组件', 'btn-sm btn-primary', () => pkgOp(fb, 'install', it.install_pkgs.join(','), `已补齐 ${it.zh_name}`));
+    const fb = dBtn('补齐组件', 'btn-sm btn-soft', () => pkgOp(fb, 'install', it.install_pkgs.join(','), `已补齐 ${it.zh_name}`));
     fR = fb;
   } else if (!it.installed) {
     if (it.appId === 'mihomo') {
       fL = row(6, it.hasSavedConfig ? btn('查看配置', 'btn-sm', () => openModal(it)) : null, dBtn('离线恢复', 'btn-sm btn-ghost', () => openMihomoUpload(ctx, reload)));
-      const ib = dBtn(it.hasSavedConfig ? '一键恢复内核' : '一键安装', 'btn-sm btn-primary', () => onInstallMihomo(ib));
+      const ib = dBtn(it.hasSavedConfig ? '一键恢复内核' : '一键安装', 'btn-sm btn-soft', () => onInstallMihomo(ib));
       fR = ib;
     } else if (it.hasSavedConfig && PROXIES.has(it.appId)) {
       fL = btn('查看配置', 'btn-sm', () => openModal(it));
-      const ib = dBtn('一键恢复内核', 'btn-sm btn-primary', () => pkgOp(ib, 'install', it.install_pkgs.join(','), `已恢复 ${it.zh_name}`));
+      const ib = dBtn('一键恢复内核', 'btn-sm btn-soft', () => pkgOp(ib, 'install', it.install_pkgs.join(','), `已恢复 ${it.zh_name}`));
       fR = ib;
     } else {
       fL = bdg('muted', cLbl);
-      const ib = dBtn('安装', 'btn-sm btn-primary', () => pkgOp(ib, 'install', it.install_pkgs.join(','), `已安装 ${it.zh_name}`));
+      const ib = dBtn('安装', 'btn-sm btn-soft', () => pkgOp(ib, 'install', it.install_pkgs.join(','), `已安装 ${it.zh_name}`));
       fR = ib;
     }
   } else if (PROXIES.has(it.appId)) {
     fL = it.apkRemovable ? dBtn('卸载', 'btn-sm btn-ghost store-rm-btn', () => confirmRemove(it)) : bdg('muted', cLbl);
-    fR = btn('全局代理 →', 'btn-sm btn-primary', () => openModal(it));
+    fR = btn('全局代理 →', 'btn-sm btn-soft', () => openModal(it));
   } else if (it.hasModal) {
     const wUrl = it.running && it.webuiPort > 0 ? safeWeb(it.webuiPort, it.webuiPath) : '';
     fL = wUrl ? extA(wUrl, `面板 :${it.webuiPort}`, 'btn btn-sm') : h('span', { class: 'hint' }, cLbl);
-    fR = btn('配置', 'btn-sm btn-primary', () => openModal(it));
+    fR = btn('配置', 'btn-sm btn-soft', () => openModal(it));
   } else if (it.hasGenericModal) {
     const wUrl = it.running && it.webuiPort > 0 ? safeWeb(it.webuiPort, it.webuiPath) : '';
     fL = wUrl
@@ -159,13 +159,13 @@ export function renderAppCard(ctx, it, { dBtn, row, reload, pkgOp, openModal, co
       : it.apkRemovable
         ? dBtn('卸载', 'btn-sm btn-ghost store-rm-btn', () => confirmRemove(it))
         : h('span', { class: 'hint' }, cLbl);
-    fR = btn('管理', 'btn-sm btn-primary', () => openModal(it));
+    fR = btn('管理', 'btn-sm btn-soft', () => openModal(it));
   } else if (it.routeTarget) {
     fL = it.apkRemovable ? dBtn('卸载', 'btn-sm btn-ghost store-rm-btn', () => confirmRemove(it)) : bdg('info', '系统集成');
-    fR = btn(it.isCliTool ? '打开终端' : '打开', 'btn-sm btn-primary', () => store.navigate(it.routeTarget));
+    fR = btn(it.isCliTool ? '打开终端' : '打开', 'btn-sm btn-soft', () => store.navigate(it.routeTarget));
   } else if (it.binPaths.length > 0) {
     fL = it.apkRemovable ? dBtn('卸载', 'btn-sm btn-ghost store-rm-btn', () => confirmRemove(it)) : bdg('muted', cLbl);
-    fR = btn('打开终端', 'btn-sm btn-primary', () => store.navigate('services/tools'));
+    fR = btn('打开终端', 'btn-sm btn-soft', () => store.navigate('services/tools'));
   } else {
     fL = bdg('muted', cLbl);
     fR = isCorePkg(it) ? bdg('info', '核心组件') : dBtn('卸载', 'btn-sm btn-ghost store-rm-btn', () => confirmRemove(it));

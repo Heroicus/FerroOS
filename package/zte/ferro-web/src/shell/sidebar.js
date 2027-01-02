@@ -14,23 +14,35 @@ import { renderNavIconSvg, renderBrandLogoSvg } from '../lib/icons.js';
 import { extractBoardIdentity, fmtShortUptime, resolveGatewayHost } from './route-topics.js';
 import { createMobileNavController } from './mobile-dock.js';
 
-function formatBrandSub(board, uptimeSec) {
-  const shortUp = fmtShortUptime(uptimeSec);
-  return shortUp ? `${board.model} · ${shortUp}` : board.model;
+function formatBrandModel(board) {
+  return String(board?.model || 'FerroOS').trim() || 'FerroOS';
 }
 
-export function createSidebarController({ store, getHosts, isShellMounted, openLogoutConfirmModal }) {
+function formatBrandUptime(uptimeSec) {
+  return fmtShortUptime(uptimeSec);
+}
+
+export function createSidebarController({ store, getHosts, isShellMounted, openLogoutConfirmModal, guardDirtyLeave = null }) {
   let lastRouteDomain = '';
   let expandedDomains = new Set([resolveSidebarDomain(store.getState().route?.domain, store.getState().route?.subRoute)]);
   let sbClientCountEl = null;
   let sbBrandSubEl = null;
+  let sbBrandUptimeEl = null;
   let sbHostEl = null;
 
-  const mobileNav = createMobileNavController({ store, getHosts, openLogoutConfirmModal });
+  const mobileNav = createMobileNavController({ store, getHosts, openLogoutConfirmModal, guardDirtyLeave });
+  const navTo = (route) => {
+    const go = () => {
+      store.setMobileNav(false);
+      store.navigate(route);
+    };
+    return guardDirtyLeave ? guardDirtyLeave(go) : go();
+  };
 
   function resetRefs() {
     sbClientCountEl = null;
     sbBrandSubEl = null;
+    sbBrandUptimeEl = null;
     sbHostEl = null;
     mobileNav.resetRefs();
   }
@@ -52,8 +64,14 @@ export function createSidebarController({ store, getHosts, isShellMounted, openL
     }
     mobileNav.patchDockClientCount(clientTotal);
     if (sbBrandSubEl) {
-      const subTxt = formatBrandSub(board, uptime);
+      const subTxt = formatBrandModel(board);
       if (sbBrandSubEl.textContent !== subTxt) sbBrandSubEl.textContent = subTxt;
+      sbBrandSubEl.title = subTxt;
+    }
+    if (sbBrandUptimeEl) {
+      const upTxt = formatBrandUptime(uptime);
+      if (sbBrandUptimeEl.textContent !== upTxt) sbBrandUptimeEl.textContent = upTxt;
+      sbBrandUptimeEl.style.display = upTxt ? '' : 'none';
     }
     if (sbHostEl) {
       const hostTxt = resolveGatewayHost(st);
@@ -65,7 +83,7 @@ export function createSidebarController({ store, getHosts, isShellMounted, openL
     const { sidebarHost, veilHost } = getHosts();
     if (!sidebarHost) return;
     clear(sidebarHost);
-    sbClientCountEl = sbBrandSubEl = sbHostEl = null;
+    sbClientCountEl = sbBrandSubEl = sbBrandUptimeEl = sbHostEl = null;
     const st = store.getState();
     const board = extractBoardIdentity(st);
     const home = st.overview?.home || null;
@@ -83,22 +101,22 @@ export function createSidebarController({ store, getHosts, isShellMounted, openL
 
     sidebarHost.className = `wb-sidebar liquid-sidebar${st.mobileNavOpen ? ' mobile-open' : ''}`;
 
-    sbBrandSubEl = h('span', { class: 'sb-brand-sub mono' }, formatBrandSub(board, uptime));
+    const modelTxt = formatBrandModel(board);
+    const upTxt = formatBrandUptime(uptime);
+    sbBrandSubEl = h('span', { class: 'sb-brand-sub mono', title: modelTxt }, modelTxt);
+    sbBrandUptimeEl = h('span', { class: 'sb-brand-uptime mono', style: upTxt ? null : { display: 'none' } }, upTxt);
     const brand = h(
       'div',
       {
         class: 'sb-brand',
-        onClick: () => {
-          store.setMobileNav(false);
-          store.navigate('overview');
-        },
+        onClick: () => navTo('overview'),
         style: { cursor: 'pointer' },
       },
       renderBrandLogoSvg({ size: 28 }),
       h(
         'div',
         { class: 'sb-brand-text' },
-        h('span', { class: 'sb-brand-title' }, 'FerroOS'),
+        h('div', { class: 'sb-brand-head-row' }, h('span', { class: 'sb-brand-title' }, 'FerroOS'), sbBrandUptimeEl),
         sbBrandSubEl
       )
     );
@@ -146,10 +164,15 @@ export function createSidebarController({ store, getHosts, isShellMounted, openL
                 renderSidebar();
                 return;
               }
-              expandedDomains = new Set([dom.key]);
-              lastRouteDomain = dom.key;
-              if (isStandalone) store.setMobileNav(false);
-              store.navigate(defaultRouteForDomain(dom, caps));
+              const nextRoute = defaultRouteForDomain(dom, caps);
+              const proceed = () => {
+                expandedDomains = new Set([dom.key]);
+                lastRouteDomain = dom.key;
+                if (isStandalone) store.setMobileNav(false);
+                store.navigate(nextRoute);
+              };
+              if (guardDirtyLeave) guardDirtyLeave(proceed);
+              else proceed();
             },
           },
           renderNavIconSvg(dom.icon),
@@ -170,10 +193,7 @@ export function createSidebarController({ store, getHosts, isShellMounted, openL
                   type: 'button',
                   class: `sb-sub-link${subActive ? ' active is-active' : ''}`,
                   'aria-current': subActive ? 'page' : null,
-                  onClick: () => {
-                    store.setMobileNav(false);
-                    store.navigate(sub.route);
-                  },
+                  onClick: () => navTo(sub.route),
                 },
                 sub.title
               );
@@ -198,10 +218,7 @@ export function createSidebarController({ store, getHosts, isShellMounted, openL
             type: 'button',
             class: 'sb-user sb-user-btn',
             title: '管理与远程访问',
-            onClick: () => {
-              store.setMobileNav(false);
-              store.navigate('security/access');
-            },
+            onClick: () => navTo('security/access'),
           },
           h('div', { class: 'sb-avatar' }, avatarInitial),
           h(

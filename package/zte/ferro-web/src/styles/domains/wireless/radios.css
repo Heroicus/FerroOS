@@ -173,8 +173,14 @@
   .rf-dual-grid { grid-template-columns: minmax(0, 1fr); gap: 10px; }
   .rf-choice-grid { grid-template-columns: minmax(0, 1fr); }
   .rf-mobile-band-bar { display: flex; }
-  .rf-studio .rf-dual-grid[data-mobile-band="5g"] > [data-key="band-2g"],
-  .rf-studio .rf-dual-grid[data-mobile-band="2g"] > [data-key="band-5g"] {
+  .rf-mobile-band-bar .sym-subtabs {
+    width: 100%;
+    padding-right: 0;
+    -webkit-mask-image: none;
+    mask-image: none;
+  }
+  .rf-studio .rf-dual-grid[data-mobile-band="5g"] > :is([data-key="band-2g"], [data-band="2g"]),
+  .rf-studio .rf-dual-grid[data-mobile-band="2g"] > :is([data-key="band-5g"], [data-band="5g"]) {
     display: none;
   }
   .rf-band-col { padding: 12px; }

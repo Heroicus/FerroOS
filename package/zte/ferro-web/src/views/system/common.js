@@ -15,8 +15,6 @@ export const OTA_CH = 1048576;
 export const OTA_MAX = 67108864;
 export const T15 = { timeoutMs: 15000 };
 export const T30 = { timeoutMs: 30000 };
-export const ST_WRAP = { gap: '10px', flexWrap: 'wrap' };
-export const ST_END = { justifyContent: 'flex-end' };
 export const MN = { class: 'mono' };
 export const MN_B = { class: 'mono sys-brk' };
 export const MN_S = { class: 'mono t-caption sys-brk' };
@@ -91,9 +89,9 @@ export function sanitizeLogExport(text) {
 
 export const fld = (l, ...k) => h('div', { class: 'field' }, h('label', null, l), ...k);
 export const hint = (t) => h('span', { class: 'hint' }, t);
-export const stk = (g, ...k) => h('div', { class: 'stack', style: { gap: `${g}px` } }, ...k);
-export const row = (g, ...k) => h('div', { class: 'row', style: { gap: `${g}px` } }, ...k);
-export const hd = (l, r) => h('div', { class: 'spread', style: { width: '100%' } }, l, r);
+export const stk = (g, ...k) => h('div', { class: g <= 4 ? 'stack-xs' : g <= 8 ? 'stack-sm' : g >= 16 ? 'stack-lg' : 'stack' }, ...k);
+export const row = (g, ...k) => h('div', { class: g <= 4 ? 'row-xs' : g <= 6 ? 'row-sm' : 'row' }, ...k);
+export const hd = (l, r) => h('div', { class: 'spread w-full' }, l, r);
 export const dot = (t) => h('span', { class: `status-dot${t ? ` is-${t}` : ''}`, 'aria-hidden': 'true' });
 export const kv = (ps) => h('dl', { class: 'kv-list' }, ...ps.flatMap(([k, v, a]) => [h('dt', null, k), h('dd', a || null, v)]));
 export const errRetry = (t, m, fn) => A('danger', t, stk(8, h('span', null, m), mkB('重试', 'btn-sm', fn)));
@@ -105,12 +103,21 @@ export const fVer = (r) => {
   const v = fmtVer(r);
   return !v || v.toLowerCase() === 'n/a' ? '--' : v;
 };
-export const fTopo = (t) =>
-  t === 'single_ubi_no_rescue'
-    ? '单主分区闪存布局（含升级前自动防损预检）'
-    : t === 'single_ubi_with_rescue'
-      ? '主分区 + 独立救援分区布局'
-      : t || '闪存布局未上报';
+export const fTopo = (t) => {
+  const k = String(t || '').trim().toLowerCase();
+  if (k === 'single_ubi_no_rescue') return '单主分区闪存布局（含升级前自动防损预检）';
+  if (k === 'single_ubi_with_rescue') return '主分区 + 独立救援分区布局';
+  if (k === 'syzygy_dual_ubi_104m') return 'Syzygy 双 UBI 分区布局';
+  if (k === 'emmc_gpt') return 'eMMC GPT 分区布局';
+  if (k === 'fit_sysupgrade') return 'FIT 单镜像闪存布局 (.itb)';
+  if (k === 'fitblk_single_ubi') return 'FITBLK 单 UBI 闪存布局 (.itb)';
+  if (k === 'block_image_efi') return 'EFI 块设备存储布局 (.img.gz)';
+  if (k === 'block_image_sd_emmc') return 'SD / eMMC 存储布局 (.img.gz)';
+  if (k === 'mtd_dual_slot') return '双槽位闪存布局 (自动回退)';
+  if (k === 'nand_ubi') return 'NAND UBI 分区布局';
+  if (k === 'unsupported') return '未识别/不支持的闪存布局';
+  return t || '闪存布局未上报';
+};
 export const fProc = (r) =>
   ({
     R: ['ok', '运行中'],
@@ -338,7 +345,7 @@ export function mountProbe(ctx, host, getCard, { waitSec = 60, title, detail, pr
 
   clr(host);
   host.appendChild(alHost);
-  host.appendChild(stk(8, h('div', { class: 'spread' }, cdEl, stEl), h('div', { class: 'pbar' }, fill), h('div', { class: 'row', style: ST_END }, reBtn)));
+  host.appendChild(stk(8, h('div', { class: 'spread' }, cdEl, stEl), h('div', { class: 'pbar' }, fill), h('div', { class: 'row-end' }, reBtn)));
 
   if (typeof setInterval === 'function') {
     tm = setInterval(() => {

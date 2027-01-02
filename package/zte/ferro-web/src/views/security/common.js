@@ -11,7 +11,6 @@ import {
 export const LONG_OPTS = { timeoutMs: 60000 };
 export const INSTALL_OPTS = { timeoutMs: 180000 };
 export const SEC_API = '/api/security/';
-export const ACT_BTN_STYLE = { minHeight: '30px', padding: '0 12px' };
 
 const P_HTTP = ['http', '://'].join('');
 const P_HTTPS = ['https', '://'].join('');
@@ -24,17 +23,16 @@ export const fmtNum = (n) => (Number.isFinite(Number(n || 0)) ? Number(n || 0).t
 export const statusDot = (t = 'muted') => h('span', { class: `status-dot${t && t !== 'muted' && t !== 'neutral' ? ` is-${t}` : ''}` });
 export const stk = (...c) => h('div', { class: 'stack' }, ...c);
 export const fgrid = (...c) => h('div', { class: 'form-grid' }, ...c);
-export const rowBox = (g, ...c) => h('div', { class: 'row', style: g ? { gap: `${g}px` } : null }, ...c);
+export const rowBox = (g, ...c) => h('div', { class: g <= 4 ? 'row-xs' : g <= 6 ? 'row-sm' : 'row' }, ...c);
 export const spread = (...c) => h('div', { class: 'spread' }, ...c);
 export const warn = (ctx, m, el) => { ctx.store.toast(m, 'warn'); el?.focus?.(); return false; };
 export const intRange = (v, lo, hi) => { const n = Number(v); return Number.isInteger(n) && n >= lo && n <= hi; };
 export const sBtn = (l, cls, fn, dis, extra = null) => mkBtn(l, cls, fn, { ...(dis ? { disabled: true } : null), ...extra });
 export const subBtn = (l, dis) => h('button', { type: 'submit', class: 'btn btn-primary', disabled: Boolean(dis) }, l);
 export const extA = (href, text, cls = 'btn btn-sm') => h('a', { href, target: '_blank', rel: 'noopener noreferrer', class: cls }, text);
-export const headB = (title, tone, text, dot = false) => h('span', { class: 'row', style: { gap: '8px' } },
+export const headB = (title, tone, text, dot = false) => h('span', { class: 'row' },
   h('h3', null, title),
   text != null ? renderBadge(tone, text, Boolean(dot)) : null);
-export const detailsBox = (sum, body) => h('div', { class: 'soft-panel stack' }, typeof sum === 'string' ? h('strong', { class: 'sub-head' }, sum) : sum, body);
 export const symTabs = (items, activeId, onChange) => {
   const bar = renderTabs(items, activeId, onChange);
   bar.className = 'subtabs sym-subtabs';
@@ -51,7 +49,7 @@ export const nIn = (v, min, max, ph, dis) => mIn(v != null && v !== '' ? String(
 
 export const mkHead = (t, ...a) => {
   const act = a.filter(Boolean);
-  return h('div', { class: 'spread', style: { width: '100%' } }, typeof t === 'string' ? h('h3', null, t) : t, act.length === 1 ? act[0] : act.length > 1 ? rowBox(8, ...act) : null);
+  return h('div', { class: 'spread w-full' }, typeof t === 'string' ? h('h3', null, t) : t, act.length === 1 ? act[0] : act.length > 1 ? rowBox(8, ...act) : null);
 };
 export const mkField = (l, c, b, hint) => h('div', { class: 'field' }, b ? spread(h('label', null, l), b) : h('label', null, l), c, hint ? h('small', { class: 'hint' }, hint) : null);
 
@@ -93,9 +91,9 @@ export function inlineToggle(checked, disabled, onToggle, aria) {
 export function mkSecret({ label, placeholder, hasSaved, savedText = '已保存', clearText = '', disabled = false }) {
   const input = mkInput({ class: 'input mono', type: 'password', autocomplete: 'new-password', placeholder, disabled: Boolean(disabled) });
   const clearChk = h('input', { type: 'checkbox', class: 'apple-switch', role: 'switch', disabled: Boolean(disabled), onChange: () => { if (clearChk.checked) input.value = ''; input.disabled = Boolean(disabled) || clearChk.checked; } });
-  const wrap = h('div', { class: 'stack', style: { gap: '6px' } },
+  const wrap = h('div', { class: 'stack-sm' },
     mkField(label, h('div', { class: 'sec-input-row' }, input, renderPasswordToggle(input)), renderBadge(hasSaved ? 'ok' : 'muted', hasSaved ? savedText : '未配置')),
-    hasSaved && clearText ? h('label', { class: 'row t-caption t-muted', style: { gap: '8px', cursor: disabled ? 'not-allowed' : 'pointer' } }, clearChk, h('span', null, clearText)) : null
+    hasSaved && clearText ? h('label', { class: 'row t-caption t-muted' }, clearChk, h('span', null, clearText)) : null
   );
   return { wrap, input, clearChk };
 }
@@ -129,7 +127,7 @@ export function createInlineRiskGate(saveBtn, { normalLabel, confirmLabel = '确
   const arm = (title, message) => {
     armed = true;
     clearEl(host);
-    host.appendChild(h('div', { class: 'stack', style: { gap: '8px' } },
+    host.appendChild(h('div', { class: 'stack-sm' },
       renderAlert('warn', title, message),
       h('div', { class: 'row sec-row-end' }, mkBtn('取消风险确认', 'btn-sm btn-ghost', disarm))));
     saveBtn.textContent = confirmLabel;
@@ -148,6 +146,17 @@ export function createInlineRiskGate(saveBtn, { normalLabel, confirmLabel = '确
 export const renderLoadError = (title, err, onRetry) => renderCard(mkHead(title, onRetry ? mkBtn('重试', 'btn-sm btn-primary', onRetry) : null), renderAlert('danger', '数据加载失败', `${errMsg(err)}（未展示缓存空列表）`));
 
 export const validIpv4 = (ip) => { const ps = String(ip || '').trim().split('.'); return ps.length === 4 && ps.every((p) => /^\d{1,3}$/.test(p) && Number(p) <= 255); };
+export const validIpv6 = (raw) => {
+  const s = String(raw || '').trim();
+  if (!s || !s.includes(':') || s.includes('/') || !/^[0-9a-fA-F:]+$/.test(s) || s.includes(':::')) return false;
+  const halves = s.split('::');
+  if (halves.length > 2) return false;
+  const parse = (p) => (p ? p.split(':') : []);
+  const lo = parse(halves[0]);
+  const hi = halves.length === 2 ? parse(halves[1]) : [];
+  if (lo.some((g) => !/^[0-9a-fA-F]{1,4}$/.test(g)) || hi.some((g) => !/^[0-9a-fA-F]{1,4}$/.test(g))) return false;
+  return halves.length === 2 ? (lo.length + hi.length < 8) : (lo.length === 8);
+};
 export const validIpv4Cidr = (s) => { const t = String(s || '').trim(); const i = t.indexOf('/'); return i > 0 && validIpv4(t.slice(0, i)) && /^\d{1,2}$/.test(t.slice(i + 1)) && Number(t.slice(i + 1)) <= 32; };
 export const validIpv4OrCidr = (s) => (String(s || '').includes('/') ? validIpv4Cidr(s) : validIpv4(s));
 export const validCidrItem = (s) => {
@@ -210,7 +219,7 @@ export const mkBusy = () => {
 export function installBanner(ctx, title, desc, pkg, btnText, reload, dis, cls = 'btn-sm btn-primary', track = null, displayLabel = '') {
   const lbl = displayLabel || title;
   const b = sBtn(btnText, cls, () => (track ? track(() => installPkg(ctx, pkg, b, lbl, reload)) : installPkg(ctx, pkg, b, lbl, reload)), dis);
-  return h('div', { class: 'ota-box ota-box-hi spread' }, h('div', { class: 'stack', style: { gap: '2px' } }, h('strong', { class: 't-sub t-accent' }, title), muted(desc)), b);
+  return h('div', { class: 'ota-box ota-box-hi spread' }, h('div', { class: 'cell-stack' }, h('strong', { class: 't-sub t-accent' }, title), muted(desc)), b);
 }
 
 export async function postAct(ctx, url, body, okMsg, reload, btn, opts = LONG_OPTS) {
@@ -231,10 +240,10 @@ export const cfmBtn = (ctx, lbl, title, message, url, body, okMsg, reload, dis, 
       const op = async () => { const r = await ctx.api.post(url, body, LONG_OPTS); ctx.store.toast(r?.message || okMsg, 'ok'); await reload(); };
       return track ? track(op) : op();
     },
-  }), dis, { style: ACT_BTN_STYLE });
+  }), dis);
 
 export const rightOps = (...btns) => h('div', { class: 'row sec-row-end' }, ...btns.filter(Boolean));
-export const editDel = (onEdit, delBtn, dis) => rightOps(sBtn('编辑', 'btn-sm', onEdit, dis, { style: ACT_BTN_STYLE }), delBtn);
+export const editDel = (onEdit, delBtn, dis) => rightOps(sBtn('编辑', 'btn-sm', onEdit, dis), delBtn);
 
 export const clean = (v) => String(v ?? '').replace(/[\t\r\n]+/g, ' ').trim();
 export const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -311,7 +320,7 @@ export const trackedCfmBtn = (track, ctx, lbl, title, message, url, body, okMsg,
   sBtn(lbl, 'btn-sm btn-danger', () => confirmModal(ctx, {
     title, message, confirmLabel,
     onConfirm: () => track(async () => { const r = await ctx.api.post(url, body, LONG_OPTS); ctx.store.toast(r?.message || okMsg, 'ok'); await reload(); }),
-  }), dis, { style: ACT_BTN_STYLE });
+  }), dis);
 
 export const toggleCell = (ctx, url, bodyFn, nameFn, reload, rp, track = passTrack) => ({
   label: '启用',
@@ -343,7 +352,7 @@ export function tableFinder(state, key, label, cols, rows, empty) {
   };
   field.addEventListener('input', apply);
   apply();
-  return h('div', { class: 'stack sec-find' },
+  return h('div', { class: 'stack-sm sec-find' },
     h('div', { class: 'sec-find-bar' }, field, matches), table);
 }
 

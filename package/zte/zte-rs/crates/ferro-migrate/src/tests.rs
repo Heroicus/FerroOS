@@ -297,12 +297,13 @@ fn suite1_fresh_g100s_17n3() {
     assert_eq!(cf.get("@cpufreq[0]", "minfreq"), Some("500000"));
     assert_eq!(cf.get("@cpufreq[0]", "maxfreq"), Some("1200000"));
 
-    // Wi-Fi fresh ZWRT + EHT160 + lowlat + uapsd=1 + mt7996e zte_mru=1
+    // Wi-Fi fresh ZWRT + UNII-3 EHT80/ch149 recommendation + lowlat + mt7996e zte_mru=1
     let wifi = root.uci("wireless");
     assert_eq!(wifi.get("radio0", "country"), Some("CN"));
     assert_eq!(wifi.get("radio0", "htmode"), Some("EHT20"));
     assert_eq!(wifi.get("radio1", "country"), Some("CN"));
-    assert_eq!(wifi.get("radio1", "htmode"), Some("EHT160"));
+    assert_eq!(wifi.get("radio1", "htmode"), Some("EHT80"));
+    assert_eq!(wifi.get("radio1", "channel"), Some("149"));
     assert_eq!(wifi.get("default_radio0", "ssid"), Some("FerroOS"));
     assert_eq!(wifi.get("default_radio1", "ssid"), Some("FerroOS"));
     assert_eq!(wifi.get("default_radio1", "disabled"), Some("0"));
@@ -317,10 +318,10 @@ fn suite1_fresh_g100s_17n3() {
         Some("1")
     );
     for radio in ["radio0", "radio1"] {
-        assert_eq!(wifi.get(radio, "he_twt_responder"), Some("0"));
+        assert_eq!(wifi.get(radio, "he_twt_responder"), Some("1"));
         assert!(
             wifi.get_list(radio, "hostapd_options").is_empty(),
-            "canonical he_twt_responder='0' must not emit duplicate hostapd_options on {radio}"
+            "canonical he_twt_responder='1' must not emit duplicate hostapd_options on {radio}"
         );
         assert_eq!(wifi.get(radio, "mu_beamformer"), Some("0"));
         assert_eq!(wifi.get(radio, "he_mu_beamformer"), Some("0"));
@@ -335,6 +336,7 @@ fn suite1_fresh_g100s_17n3() {
         vec![
             "/api=unix:/run/ferro/apid.sock",
             "/ubus=unix:/run/ferro/apid.sock",
+            "/cgi-bin/luci=unix:/run/ferro/apid.sock",
         ]
     );
     assert_eq!(uh.get("defaults", "commonname"), Some("FerroOS"));
@@ -3338,7 +3340,7 @@ config led 'led_lan4'
 
 #[test]
 fn uhttpd_s11_and_r7_ensure_ubus_uds_proxy_prefix_idempotently() {
-    // 1. Fresh S11 populates both /api and /ubus UDS proxy_prefix
+    // 1. Fresh S11 populates /api, /ubus, and /cgi-bin/luci UDS proxy_prefix
     let r1 = TestRoot::new("uhttpd-s11-ubus");
     r1.setup_board("zte,g100s-17n3", MTD_UNIFIED_20, 524_288, 102_400, "6.2.4");
     r1.write(
@@ -3350,8 +3352,9 @@ fn uhttpd_s11_and_r7_ensure_ubus_uds_proxy_prefix_idempotently() {
     let prefixes1 = uh1.get_list("main", "proxy_prefix");
     assert!(prefixes1.contains(&"/api=unix:/run/ferro/apid.sock"));
     assert!(prefixes1.contains(&"/ubus=unix:/run/ferro/apid.sock"));
+    assert!(prefixes1.contains(&"/cgi-bin/luci=unix:/run/ferro/apid.sock"));
 
-    // 2. Upgraded router where S11 already ran (only /api present): R7 adds /ubus once and stays idempotent
+    // 2. Upgraded router where S11 already ran (only /api present): R7 adds /ubus and /cgi-bin/luci once and stays idempotent
     let r2 = TestRoot::new("uhttpd-r7-ubus");
     r2.setup_board("zte,g100s-17n3", MTD_UNIFIED_20, 524_288, 102_400, "6.2.4");
     r2.write(
@@ -3368,8 +3371,69 @@ fn uhttpd_s11_and_r7_ensure_ubus_uds_proxy_prefix_idempotently() {
     let prefixes2 = uh2.get_list("main", "proxy_prefix");
     assert!(prefixes2.contains(&"/api=unix:/run/ferro/apid.sock"));
     assert!(prefixes2.contains(&"/ubus=unix:/run/ferro/apid.sock"));
+    assert!(prefixes2.contains(&"/cgi-bin/luci=unix:/run/ferro/apid.sock"));
     // Pass 2 is strictly idempotent (zero writes)
     assert!(!crate::reconcile::reconcile_r7_uhttpd_http_mode(&env2).unwrap());
+
+    // 3. Upgraded router with /api + /ubus (missing /cgi-bin/luci): R7 adds /cgi-bin/luci once and stays idempotent
+    let r3 = TestRoot::new("uhttpd-r7-luci-only");
+    r3.setup_board("zte,g100s-17n3", MTD_UNIFIED_20, 524_288, 102_400, "6.6.0");
+    r3.write(
+        "/etc/config/uhttpd",
+        "config uhttpd 'main'\n\toption redirect_https '1'\n\tlist proxy_prefix '/api=unix:/run/ferro/apid.sock'\n\tlist proxy_prefix '/ubus=unix:/run/ferro/apid.sock'\n",
+    );
+    let env3 = crate::env::Env::new(r3.path());
+    assert!(crate::reconcile::reconcile_r7_uhttpd_http_mode(&env3).unwrap());
+    assert_eq!(
+        r3.uci("uhttpd").get_list("main", "proxy_prefix"),
+        vec![
+            "/api=unix:/run/ferro/apid.sock",
+            "/ubus=unix:/run/ferro/apid.sock",
+            "/cgi-bin/luci=unix:/run/ferro/apid.sock",
+        ]
+    );
+    assert!(!crate::reconcile::reconcile_r7_uhttpd_http_mode(&env3).unwrap());
+}
+
+#[test]
+fn reconcile_r11_heals_ferro_gate_duplicate_sec_main_idempotently() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let r = TestRoot::new("r11-ferro-gate-sec");
+    r.setup_board("zte,g100s-17n3", MTD_UNIFIED_20, 524_288, 102_400, "6.6.0");
+    let gate_body = "\
+# FerroOS FerroGate config
+
+config global 'main'
+\toption enabled '1'
+\toption max_conns '256'
+
+config sec 'main'
+\toption ips_enabled '1'
+\toption ban_ttl_sec '3600'
+\tlist protected_port '22'
+\tlist protected_port '443'
+";
+    r.write("/etc/config/ferro_gate", gate_body);
+    let gate_path = r.path().join("etc/config/ferro_gate");
+    std::fs::set_permissions(&gate_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+    let env = crate::env::Env::new(r.path());
+    assert!(crate::reconcile::reconcile_r11_v602_daemon_and_sysctl_hygiene(&env).unwrap());
+
+    let healed = r.read("/etc/config/ferro_gate");
+    assert!(healed.contains("config global 'main'\n"), "{healed}");
+    assert!(healed.contains("config sec 'sec'\n"), "{healed}");
+    assert!(!healed.contains("config sec 'main'\n"), "{healed}");
+    assert!(healed.contains("\toption ips_enabled '1'\n"), "{healed}");
+    assert!(healed.contains("\tlist protected_port '443'\n"), "{healed}");
+    assert_eq!(
+        std::fs::metadata(&gate_path).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+
+    // Pass 2 is strictly idempotent (zero writes)
+    assert!(!crate::reconcile::reconcile_r11_v602_daemon_and_sysctl_hygiene(&env).unwrap());
 }
 
 #[test]
@@ -3624,4 +3688,815 @@ config wifi-device 'radio1'
             .get("@system[0]", "g100s_wifi_mt7993_hygiene_v651"),
         None
     );
+}
+
+#[test]
+fn r5_unshadows_symlink_rom_ipsec_gw_ctl_and_prunes_sysupgrade_conf() {
+    let root = TestRoot::new("r5-symlink-ctl");
+    root.write_exec("/rom/usr/sbin/zte-core", "ELF-MULTICALL-STUB");
+    fs::create_dir_all(root.join("/rom/usr/sbin")).unwrap();
+    std::os::unix::fs::symlink("zte-core", root.join("/rom/usr/sbin/ipsec-gw-ctl")).unwrap();
+
+    // Legacy v5.0 shell script shadowing upper layer + keep entry in /etc/sysupgrade.conf
+    let legacy_ctl = "#!/bin/sh\nCFG_DNS_MODE=\"compact\"\n# legacy v5.0 shell script\n";
+    root.write_exec("/usr/sbin/ipsec-gw-ctl", legacy_ctl);
+    root.write(
+        "/etc/sysupgrade.conf",
+        "/usr/sbin/ipsec-gw-ctl\n/etc/custom-keep\n",
+    );
+
+    let env = crate::env::Env::new(root.path());
+    assert!(env.is_file_or_symlink("/rom/usr/sbin/ipsec-gw-ctl"));
+    assert!(!env.is_regular_file("/rom/usr/sbin/ipsec-gw-ctl"));
+    assert!(crate::reconcile::reconcile_r5_unshadow_rc_local_and_keep(&env).unwrap());
+
+    let dst = root.join("/usr/sbin/ipsec-gw-ctl");
+    assert!(fs::symlink_metadata(&dst).unwrap().file_type().is_symlink());
+    assert_eq!(fs::read_link(&dst).unwrap(), PathBuf::from("zte-core"));
+    assert_eq!(
+        root.read("/etc/ipsec-gw/ipsec-gw-ctl.legacy.bak"),
+        legacy_ctl
+    );
+    let sysup = root.read("/etc/sysupgrade.conf");
+    assert!(!sysup.contains("/usr/sbin/ipsec-gw-ctl"));
+    assert!(sysup.contains("/etc/custom-keep"));
+
+    // Pass 2 must be strictly idempotent
+    assert!(!crate::reconcile::reconcile_r5_unshadow_rc_local_and_keep(&env).unwrap());
+}
+
+#[test]
+fn r11_removes_legacy_ferro_gate_sec_main_even_when_canonical_sec_exists() {
+    let r = TestRoot::new("r11-ferro-gate-both");
+    r.setup_board("zte,g100s-17n3", MTD_UNIFIED_20, 524_288, 102_400, "6.6.1");
+    let gate_body = "\
+# FerroOS FerroGate config
+
+config global 'main'
+\toption enabled '1'
+\toption max_conns '256'
+
+config sec 'sec'
+\toption ips_enabled '1'
+\toption ban_ttl_sec '7200'
+
+config sec 'main'
+\toption ips_enabled '0'
+\tlist protected_port '22'
+";
+    r.write("/etc/config/ferro_gate", gate_body);
+    let gate_path = r.path().join("etc/config/ferro_gate");
+    fs::set_permissions(&gate_path, fs::Permissions::from_mode(0o600)).unwrap();
+
+    let env = crate::env::Env::new(r.path());
+    assert!(crate::reconcile::reconcile_r11_v602_daemon_and_sysctl_hygiene(&env).unwrap());
+
+    let healed = r.read("/etc/config/ferro_gate");
+    assert!(healed.contains("config global 'main'\n"), "{healed}");
+    assert!(healed.contains("config sec 'sec'\n"), "{healed}");
+    assert!(healed.contains("\toption ban_ttl_sec '7200'\n"), "{healed}");
+    assert!(!healed.contains("config sec 'main'"), "{healed}");
+    assert!(!healed.contains("protected_port"), "{healed}");
+    assert_eq!(
+        fs::metadata(&gate_path).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+
+    // libuci/UciPackage parse sees unique 'main' (global) and 'sec' (sec)
+    let fg = r.uci("ferro_gate");
+    assert_eq!(fg.get("main", "enabled"), Some("1"));
+    assert_eq!(fg.get("sec", "ban_ttl_sec"), Some("7200"));
+
+    // Pass 2 must be strictly idempotent
+    assert!(!crate::reconcile::reconcile_r11_v602_daemon_and_sysctl_hygiene(&env).unwrap());
+}
+
+#[test]
+fn uhttpd_r7_and_s11_prefix_replace_and_stock_luci_cgi_compat() {
+    // 1. Stale prefix mappings without /www/cgi-bin/luci are replaced in-place (not appended as duplicates)
+    let r_stale = TestRoot::new("uhttpd-stale-prefix");
+    r_stale.setup_board("zte,g100s-17n3", MTD_UNIFIED_20, 524_288, 102_400, "6.6.1");
+    r_stale.write(
+        "/etc/config/uhttpd",
+        "config uhttpd 'main'\n\
+         \toption redirect_https '1'\n\
+         \tlist proxy_prefix '/api=http://127.0.0.1:9000'\n\
+         \tlist proxy_prefix '/cgi-bin/luci=http://127.0.0.1:8080'\n\
+         \tlist proxy_prefix '/cgi-bin/luci=unix:/tmp/old.sock'\n\
+         \tlist proxy_prefix '/custom=http://127.0.0.1:9999'\n",
+    );
+    let env_stale = crate::env::Env::new(r_stale.path());
+    assert!(crate::reconcile::reconcile_r7_uhttpd_http_mode(&env_stale).unwrap());
+    assert_eq!(
+        r_stale.uci("uhttpd").get_list("main", "proxy_prefix"),
+        vec![
+            "/api=unix:/run/ferro/apid.sock",
+            "/cgi-bin/luci=unix:/run/ferro/apid.sock",
+            "/custom=http://127.0.0.1:9999",
+            "/ubus=unix:/run/ferro/apid.sock",
+        ]
+    );
+    assert!(!crate::reconcile::reconcile_r7_uhttpd_http_mode(&env_stale).unwrap());
+
+    // 2. Stock LuCI CGI (/www/cgi-bin/luci) installed: remove broad /cgi-bin/luci=...,
+    //    install ONLY /cgi-bin/luci/admin/ubus and /cgi-bin/luci/rpc/auth!
+    let r_luci = TestRoot::new("uhttpd-stock-luci");
+    r_luci.setup_board("zte,g100s-17n3", MTD_UNIFIED_20, 524_288, 102_400, "6.6.1");
+    r_luci.write_exec("/www/cgi-bin/luci", "#!/usr/bin/ucode\n");
+    r_luci.write(
+        "/etc/config/uhttpd",
+        "config uhttpd 'main'\n\
+         \toption redirect_https '1'\n\
+         \tlist proxy_prefix '/api=unix:/run/ferro/apid.sock'\n\
+         \tlist proxy_prefix '/ubus=unix:/run/ferro/apid.sock'\n\
+         \tlist proxy_prefix '/cgi-bin/luci=unix:/run/ferro/apid.sock'\n\
+         \tlist proxy_prefix '/cgi-bin/luci/admin/ubus=http://127.0.0.1:1111'\n",
+    );
+    let env_luci = crate::env::Env::new(r_luci.path());
+    assert!(crate::reconcile::reconcile_r7_uhttpd_http_mode(&env_luci).unwrap());
+    let uh_luci = r_luci.uci("uhttpd");
+    let list_luci = uh_luci.get_list("main", "proxy_prefix");
+    assert_eq!(
+        list_luci,
+        vec![
+            "/api=unix:/run/ferro/apid.sock",
+            "/ubus=unix:/run/ferro/apid.sock",
+            "/cgi-bin/luci/admin/ubus=unix:/run/ferro/apid.sock",
+            "/cgi-bin/luci/rpc/auth=unix:/run/ferro/apid.sock",
+        ]
+    );
+    assert!(!crate::reconcile::reconcile_r7_uhttpd_http_mode(&env_luci).unwrap());
+
+    // 3. Fresh S11 when /www/cgi-bin/luci already exists also avoids installing broad /cgi-bin/luci
+    let r_s11 = TestRoot::new("uhttpd-s11-stock-luci");
+    r_s11.setup_board("zte,g100s-17n3", MTD_UNIFIED_20, 524_288, 102_400, "6.6.1");
+    r_s11.write_exec("/www/cgi-bin/luci", "#!/usr/bin/ucode\n");
+    r_s11.write(
+        "/etc/config/uhttpd",
+        "config uhttpd 'main'\n\toption redirect_https '1'\n",
+    );
+    run_phase(r_s11.path(), Phase::Main).unwrap();
+    let uh_s11 = r_s11.uci("uhttpd");
+    let list_s11 = uh_s11.get_list("main", "proxy_prefix");
+    assert!(!list_s11.iter().any(|p| p.starts_with("/cgi-bin/luci=")));
+    assert!(list_s11.contains(&"/cgi-bin/luci/admin/ubus=unix:/run/ferro/apid.sock"));
+    assert!(list_s11.contains(&"/cgi-bin/luci/rpc/auth=unix:/run/ferro/apid.sock"));
+}
+
+#[test]
+fn wifi_mt7993_v651_late_radio_retry_safe_and_strips_all_legacy_hostapd_options() {
+    let root = TestRoot::new("v651-late-radio");
+    root.setup_board("zte,g100s-17n3", MTD_UNIFIED_20, 524_288, 102_400, "6.6.1");
+    root.write(
+        "/etc/config/ferroos",
+        "config migration 'migration'\n\toption schema_version '14'\n\toption last_firmware '6.5.0'\n",
+    );
+    root.write(
+        "/etc/config/system",
+        "config system\n\toption hostname 'FerroOS'\n\toption g100s_wifi_lowlat_v213 '1'\n\toption g100s_wifi_uapsd_v507 '1'\n\toption g100s_wifi_clean_v602 '1'\n\toption g100s_wifi_mlo_sec_v615 '1'\n\toption g100s_wifi_mlo_sae_mixed_v620 '1'\n",
+    );
+
+    // 1. 0 expected radios (e.g. unbanded dummy device) -> MUST NOT false-complete!
+    root.write(
+        "/etc/config/wireless",
+        "config wifi-device 'radio_unknown'\n\toption type 'mac80211'\n",
+    );
+    let env = crate::env::Env::new(root.path());
+    assert!(!crate::wifi::step_wifi_mt7993_hygiene_v651(&env).unwrap());
+    assert_eq!(
+        root.uci("system")
+            .get("@system[0]", "g100s_wifi_mt7993_hygiene_v651"),
+        None
+    );
+
+    // 2. Only 2.4G radio appears initially (with legacy he_mu_beamformer/eht_mu_beamformer/eht_oper_chwidth)
+    root.write(
+        "/etc/config/wireless",
+        "\
+config wifi-device 'radio0'
+\toption type 'mac80211'
+\toption band '2g'
+\toption channel '6'
+\toption htmode 'EHT20'
+\tlist hostapd_options 'he_twt_responder=0'
+\tlist hostapd_options 'he_mu_beamformer=1'
+\tlist hostapd_options 'eht_mu_beamformer=1'
+\tlist hostapd_options 'eht_oper_chwidth=2'
+\tlist hostapd_options 'bss_load_update_period=50'
+",
+    );
+    run_phase(root.path(), Phase::Main).unwrap();
+    let w1 = root.uci("wireless");
+    assert_eq!(w1.get("radio0", "he_twt_responder"), Some("0"));
+    assert_eq!(w1.get("radio0", "mu_beamformer"), Some("0"));
+    assert_eq!(w1.get("radio0", "he_mu_beamformer"), Some("0"));
+    assert_eq!(w1.get("radio0", "eht_mu_beamformer"), Some("0"));
+    assert_eq!(
+        w1.get_list("radio0", "hostapd_options"),
+        vec!["bss_load_update_period=50"]
+    );
+    let sys1 = root.uci("system");
+    assert_eq!(
+        sys1.get("@system[0]", "g100s_wifi_mt7993_hygiene_v651_2g"),
+        Some("1")
+    );
+    assert_eq!(
+        sys1.get("@system[0]", "g100s_wifi_mt7993_hygiene_v651_5g"),
+        None
+    );
+    assert_eq!(
+        sys1.get("@system[0]", "g100s_wifi_mt7993_hygiene_v651"),
+        None,
+        "must not stamp system-wide completion until 5G radio also appears"
+    );
+
+    // User opts in on 2.4G before 5G appears -> must be preserved!
+    let mut w_opt = root.uci("wireless");
+    w_opt.set("radio0", "he_mu_beamformer", "1");
+    w_opt.save_if_dirty().unwrap();
+
+    // 3. 5G radio appears late -> migrates 5G radio, preserves 2.4G opt-in, stamps completion!
+    let mut wireless_with_5g = root.read("/etc/config/wireless");
+    wireless_with_5g.push_str(
+        "\nconfig wifi-device 'radio1'\n\toption type 'mac80211'\n\toption band '5g'\n\toption channel '36'\n\toption htmode 'EHT160'\n\tlist hostapd_options 'eht_oper_chwidth=2'\n\tlist hostapd_options 'he_twt_responder=0'\n",
+    );
+    root.write("/etc/config/wireless", &wireless_with_5g);
+    run_phase(root.path(), Phase::Main).unwrap();
+
+    let w2 = root.uci("wireless");
+    assert_eq!(w2.get("radio0", "he_mu_beamformer"), Some("1"));
+    assert_eq!(w2.get("radio1", "he_twt_responder"), Some("0"));
+    assert_eq!(w2.get("radio1", "mu_beamformer"), Some("0"));
+    assert_eq!(w2.get("radio1", "he_mu_beamformer"), Some("0"));
+    assert_eq!(w2.get("radio1", "eht_mu_beamformer"), Some("0"));
+    assert!(w2.get_list("radio1", "hostapd_options").is_empty());
+    assert_eq!(w2.get("radio1", "hostapd_options"), None);
+    let sys2 = root.uci("system");
+    assert_eq!(
+        sys2.get("@system[0]", "g100s_wifi_mt7993_hygiene_v651_2g"),
+        Some("1")
+    );
+    assert_eq!(
+        sys2.get("@system[0]", "g100s_wifi_mt7993_hygiene_v651_5g"),
+        Some("1")
+    );
+    assert_eq!(
+        sys2.get("@system[0]", "g100s_wifi_mt7993_hygiene_v651"),
+        Some("1")
+    );
+}
+
+#[test]
+fn wifi_mt7993_v651_handles_anonymous_wifi_device_sections() {
+    let root = TestRoot::new("v651-anon-wifi-device");
+    root.setup_board("zte,g100s-17n3", MTD_UNIFIED_20, 524_288, 102_400, "6.6.1");
+    root.write(
+        "/etc/config/system",
+        "config system\n\toption hostname 'FerroOS'\n",
+    );
+    root.write(
+        "/etc/config/wireless",
+        "\
+config wifi-device
+\toption type 'mac80211'
+\toption band '2g'
+\toption channel '6'
+\tlist hostapd_options 'he_twt_responder=0'
+
+config wifi-device
+\toption type 'mac80211'
+\toption band '5g'
+\toption channel '36'
+\tlist hostapd_options 'he_twt_responder=0'
+",
+    );
+
+    let env = crate::env::Env::new(root.path());
+    assert!(crate::wifi::step_wifi_mt7993_hygiene_v651(&env).unwrap());
+
+    let w = root.uci("wireless");
+    assert_eq!(w.get("@wifi-device[0]", "he_twt_responder"), Some("0"));
+    assert_eq!(w.get("@wifi-device[0]", "mu_beamformer"), Some("0"));
+    assert_eq!(w.get("@wifi-device[1]", "he_twt_responder"), Some("0"));
+    assert_eq!(w.get("@wifi-device[1]", "eht_mu_beamformer"), Some("0"));
+    assert_eq!(w.get("@wifi-device[0]", "hostapd_options"), None);
+    assert_eq!(w.get("@wifi-device[1]", "hostapd_options"), None);
+
+    let sys = root.uci("system");
+    assert_eq!(
+        sys.get("@system[0]", "g100s_wifi_mt7993_hygiene_v651_2g"),
+        Some("1")
+    );
+    assert_eq!(
+        sys.get("@system[0]", "g100s_wifi_mt7993_hygiene_v651_5g"),
+        Some("1")
+    );
+    assert_eq!(
+        sys.get("@system[0]", "g100s_wifi_mt7993_hygiene_v651"),
+        Some("1")
+    );
+}
+
+#[test]
+fn uhttpd_r7_requires_executable_stock_luci_cgi() {
+    let r = TestRoot::new("uhttpd-nonexec-luci");
+    r.setup_board("zte,g100s-17n3", MTD_UNIFIED_20, 524_288, 102_400, "6.6.1");
+    // Non-executable placeholder file at /www/cgi-bin/luci must NOT count as stock LuCI CGI
+    r.write("/www/cgi-bin/luci", "#!/usr/bin/ucode\n");
+    std::fs::set_permissions(
+        r.join("/www/cgi-bin/luci"),
+        std::fs::Permissions::from_mode(0o644),
+    )
+    .unwrap();
+    r.write(
+        "/etc/config/uhttpd",
+        "config uhttpd 'main'\n\
+         \toption redirect_https '1'\n\
+         \tlist proxy_prefix '/api=unix:/run/ferro/apid.sock'\n\
+         \tlist proxy_prefix '/ubus=unix:/run/ferro/apid.sock'\n\
+         \tlist proxy_prefix '/cgi-bin/luci=unix:/run/ferro/apid.sock'\n",
+    );
+
+    let env = crate::env::Env::new(r.path());
+    assert!(!env.is_executable_file("/www/cgi-bin/luci"));
+    assert!(!crate::reconcile::reconcile_r7_uhttpd_http_mode(&env).unwrap());
+    assert_eq!(
+        r.uci("uhttpd").get_list("main", "proxy_prefix"),
+        vec![
+            "/api=unix:/run/ferro/apid.sock",
+            "/ubus=unix:/run/ferro/apid.sock",
+            "/cgi-bin/luci=unix:/run/ferro/apid.sock",
+        ]
+    );
+
+    // Making /www/cgi-bin/luci executable enables stock LuCI split proxy mode
+    std::fs::set_permissions(
+        r.join("/www/cgi-bin/luci"),
+        std::fs::Permissions::from_mode(0o755),
+    )
+    .unwrap();
+    assert!(env.is_executable_file("/www/cgi-bin/luci"));
+    assert!(crate::reconcile::reconcile_r7_uhttpd_http_mode(&env).unwrap());
+    assert_eq!(
+        r.uci("uhttpd").get_list("main", "proxy_prefix"),
+        vec![
+            "/api=unix:/run/ferro/apid.sock",
+            "/ubus=unix:/run/ferro/apid.sock",
+            "/cgi-bin/luci/admin/ubus=unix:/run/ferro/apid.sock",
+            "/cgi-bin/luci/rpc/auth=unix:/run/ferro/apid.sock",
+        ]
+    );
+}
+
+#[test]
+fn wifi_mlo_uapsd_v701_reverts_intermediate_17c98174_syncs_backup_and_preserves_later_manual_one() {
+    let root = TestRoot::new("v701-mlo-uapsd-oem0");
+    root.setup_board("zte,g100s-17n3", MTD_UNIFIED_20, 524_288, 102_400, "7.0.1");
+    root.write(
+        "/etc/config/ferroos",
+        "config migration 'migration'\n\toption schema_version '14'\n\toption last_firmware '7.0.0'\n",
+    );
+    root.write(
+        "/etc/config/system",
+        "config system\n\toption hostname 'FerroOS'\n\
+         \toption g100s_wifi_lowlat_v213 '1'\n\
+         \toption g100s_wifi_uapsd_v507 '1'\n\
+         \toption g100s_wifi_clean_v602 '1'\n\
+         \toption g100s_wifi_mlo_sec_v615 '1'\n\
+         \toption g100s_wifi_mlo_sae_mixed_v620 '1'\n\
+         \toption g100s_wifi_mt7993_hygiene_v651 '1'\n\
+         \toption g100s_wifi_mlo_uapsd_v701 '1'\n",
+    );
+    let mlo_wireless = "\
+config wifi-device 'radio0'
+\toption type 'mac80211'
+\toption band '2g'
+\toption channel '6'
+\toption htmode 'EHT20'
+
+config wifi-device 'radio1'
+\toption type 'mac80211'
+\toption band '5g'
+\toption channel '36'
+\toption htmode 'EHT160'
+
+config wifi-iface 'zte_wifi7_mlo'
+\tlist device 'radio0'
+\tlist device 'radio1'
+\toption mode 'ap'
+\toption mlo '1'
+\toption ifname 'wlan-mld0'
+\toption zte_owner 'zte-wifi7-v2'
+\toption ssid 'FerroMLO'
+\toption dtim_period '1'
+\toption uapsd '1'
+
+config wifi-iface 'guest_5g'
+\toption device 'radio1'
+\toption mode 'ap'
+\toption ssid 'Guest5G'
+\toption uapsd '1'
+";
+    root.write("/etc/config/wireless", mlo_wireless);
+
+    // Seed intact `.zte-wifi7-original/` digest matching pre-upgrade wireless so we verify sync!
+    let w_pre = root.uci("wireless");
+    let pre_live = fs::read(root.join("/etc/config/wireless")).unwrap();
+    let owner_digest = crate::wifi::compute_mlo_owner_digest(&w_pre).unwrap();
+    let enabled_bytes = format!("{}\n", crate::wifi::sha256_hex_bytes(&pre_live)).into_bytes();
+    let owner_bytes = format!("{owner_digest}\n").into_bytes();
+    let orig_bytes = b"config wifi-device 'radio0'\n".to_vec();
+    let aps_bytes = b"config wifi-iface 'default_radio1'\n".to_vec();
+    root.write(
+        "/etc/config/.zte-wifi7-original/original",
+        std::str::from_utf8(&orig_bytes).unwrap(),
+    );
+    root.write(
+        "/etc/config/.zte-wifi7-original/aps",
+        std::str::from_utf8(&aps_bytes).unwrap(),
+    );
+    root.write(
+        "/etc/config/.zte-wifi7-original/enabled",
+        std::str::from_utf8(&enabled_bytes).unwrap(),
+    );
+    root.write(
+        "/etc/config/.zte-wifi7-original/owner",
+        std::str::from_utf8(&owner_bytes).unwrap(),
+    );
+    let mut manifest = String::new();
+    for (name, bytes) in [
+        ("original", orig_bytes.as_slice()),
+        ("aps", aps_bytes.as_slice()),
+        ("enabled", enabled_bytes.as_slice()),
+        ("owner", owner_bytes.as_slice()),
+    ] {
+        manifest.push_str(&crate::wifi::sha256_hex_bytes(bytes));
+        manifest.push_str("  ");
+        manifest.push_str(name);
+        manifest.push('\n');
+    }
+    root.write("/etc/config/.zte-wifi7-original/manifest", &manifest);
+
+    // Run v7.0.1 upgrade migration!
+    let rep = run_phase(root.path(), Phase::Main).unwrap();
+    assert!(rep.is_upgrade);
+
+    let w_after = root.uci("wireless");
+    assert_eq!(w_after.get("zte_wifi7_mlo", "uapsd"), Some("0"));
+    // Non-MLO guest AP with uapsd='1' must NOT be touched.
+    assert_eq!(w_after.get("guest_5g", "uapsd"), Some("1"));
+    assert_eq!(
+        root.uci("system")
+            .get("@system[0]", "g100s_wifi_mlo_uapsd_v701_oem0"),
+        Some("1")
+    );
+
+    // Verify `.zte-wifi7-original/{enabled,owner,manifest}` digests match updated wireless!
+    let new_live = fs::read(root.join("/etc/config/wireless")).unwrap();
+    let new_enabled = root.read("/etc/config/.zte-wifi7-original/enabled");
+    let new_owner = root.read("/etc/config/.zte-wifi7-original/owner");
+    assert_eq!(
+        new_enabled.trim(),
+        crate::wifi::sha256_hex_bytes(&new_live)
+    );
+    assert_eq!(
+        new_owner.trim(),
+        crate::wifi::compute_mlo_owner_digest(&w_after).unwrap()
+    );
+    let manifest_after = root.read("/etc/config/.zte-wifi7-original/manifest");
+    assert!(manifest_after.contains(&format!(
+        "{}  enabled\n",
+        crate::wifi::sha256_hex_bytes(new_enabled.as_bytes())
+    )));
+    assert!(manifest_after.contains(&format!(
+        "{}  owner\n",
+        crate::wifi::sha256_hex_bytes(new_owner.as_bytes())
+    )));
+
+    // Strict one-shot: manual user opt-in uapsd='1' on subsequent upgrade is NEVER overwritten!
+    let mut w_user = root.uci("wireless");
+    w_user.set("zte_wifi7_mlo", "uapsd", "1");
+    w_user.save_if_dirty().unwrap();
+    root.write("/etc/zwrt_version", "7.0.2\n");
+    run_phase(root.path(), Phase::Main).unwrap();
+    assert_eq!(
+        root.uci("wireless").get("zte_wifi7_mlo", "uapsd"),
+        Some("1")
+    );
+}
+
+#[test]
+fn wifi_mlo_uapsd_v701_keeps_v700_zero_and_fresh_zero_untouched() {
+    // 1. v7.0.0 -> v7.0.1 keeps MLO uapsd='0' without forcing '1' or writing v701 sentinels.
+    let v700 = TestRoot::new("v700-to-v701-keep0");
+    v700.setup_board("zte,g100s-17n3", MTD_UNIFIED_20, 524_288, 102_400, "7.0.1");
+    v700.write(
+        "/etc/config/ferroos",
+        "config migration 'migration'\n\toption schema_version '14'\n\toption last_firmware '7.0.0'\n",
+    );
+    v700.write(
+        "/etc/config/system",
+        "config system\n\toption g100s_wifi_clean_v602 '1'\n\
+         \toption g100s_wifi_mlo_sec_v615 '1'\n\
+         \toption g100s_wifi_mlo_sae_mixed_v620 '1'\n\
+         \toption g100s_wifi_mt7993_hygiene_v651 '1'\n",
+    );
+    v700.write(
+        "/etc/config/wireless",
+        "config wifi-device 'radio0'\n\toption band '2g'\n\n\
+         config wifi-device 'radio1'\n\toption band '5g'\n\n\
+         config wifi-iface 'zte_wifi7_mlo'\n\tlist device 'radio0'\n\tlist device 'radio1'\n\toption mode 'ap'\n\toption mlo '1'\n\toption uapsd '0'\n",
+    );
+    run_phase(v700.path(), Phase::Main).unwrap();
+    assert_eq!(v700.uci("wireless").get("zte_wifi7_mlo", "uapsd"), Some("0"));
+    assert_eq!(
+        v700.uci("system")
+            .get("@system[0]", "g100s_wifi_mlo_uapsd_v701"),
+        None
+    );
+
+    // 2. Intermediate 17c98174 upgrade WITHOUT committed wifi-device on boot 1 defers (does NOT stamp oem0),
+    //    then once boot 2 commits wifi-device it reverts MLO uapsd '1' -> '0'!
+    let upg = TestRoot::new("v701-17c98174-defer-then-revert");
+    upg.setup_board("zte,g100s-17n3", MTD_UNIFIED_20, 524_288, 102_400, "7.0.1");
+    upg.write(
+        "/etc/config/ferroos",
+        "config migration 'migration'\n\toption schema_version '14'\n\toption last_firmware '7.0.0'\n",
+    );
+    upg.write(
+        "/etc/config/system",
+        "config system\n\toption g100s_wifi_clean_v602 '1'\n\toption g100s_wifi_mlo_uapsd_v701 '1'\n",
+    );
+    upg.write("/etc/config/wireless", "");
+    run_phase(upg.path(), Phase::Main).unwrap();
+    assert_eq!(
+        upg.uci("system")
+            .get("@system[0]", "g100s_wifi_mlo_uapsd_v701_oem0"),
+        None
+    );
+
+    upg.write(
+        "/etc/config/wireless",
+        "config wifi-device 'radio0'\n\toption band '2g'\n\n\
+         config wifi-device 'radio1'\n\toption band '5g'\n\n\
+         config wifi-iface 'zte_wifi7_mlo'\n\tlist device 'radio0'\n\tlist device 'radio1'\n\toption mode 'ap'\n\toption mlo '1'\n\toption uapsd '1'\n",
+    );
+    run_phase(upg.path(), Phase::Main).unwrap();
+    assert_eq!(upg.uci("wireless").get("zte_wifi7_mlo", "uapsd"), Some("0"));
+    assert_eq!(
+        upg.uci("system")
+            .get("@system[0]", "g100s_wifi_mlo_uapsd_v701_oem0"),
+        Some("1")
+    );
+}
+
+fn setup_unknown_platform_fixture(
+    root: &TestRoot,
+    board_name: &str,
+    dt_compat: Option<&[u8]>,
+    mem_kib: u64,
+    max_freq_khz: &str,
+) {
+    if !board_name.is_empty() {
+        root.write("/tmp/sysinfo/board_name", &format!("{board_name}\n"));
+    }
+    if let Some(compat) = dt_compat {
+        root.write_bytes("/proc/device-tree/compatible", compat);
+    } else {
+        let _ = fs::remove_dir_all(root.join("/proc/device-tree"));
+    }
+    root.write(
+        "/proc/meminfo",
+        &format!("MemTotal:       {mem_kib} kB\nMemAvailable:   {mem_kib} kB\n"),
+    );
+    root.write("/etc/zwrt_version", "7.0.2\n");
+    root.write("/sys/class/net/eth0/type", "1\n");
+    root.write("/sys/class/net/eth0/address", "00:1b:21:aa:bb:cc\n");
+    root.mkdir("/sys/class/net/eth0/device");
+
+    root.write(
+        "/etc/config/ferroos",
+        "config migration 'migration'\n\toption schema_version '0'\n\toption last_firmware ''\n",
+    );
+    root.write(
+        "/etc/config/system",
+        "config system\n\toption hostname 'FerroOS'\n\toption compat_version '1.0'\n",
+    );
+    root.write(
+        "/etc/config/network",
+        "config interface 'loopback'\n\toption device 'lo'\n\toption proto 'static'\n\n\
+         config globals 'globals'\n\toption ula_prefix 'fd00::/48'\n\n\
+         config device\n\toption name 'br-lan'\n\toption type 'bridge'\n\toption vlan_filtering '1'\n\tlist ports 'lan1'\n\tlist ports 'lan2'\n\n\
+         config bridge-vlan\n\toption device 'br-lan'\n\toption vlan '1'\n\tlist ports 'lan1:u*'\n\n\
+         config interface 'lan'\n\toption device 'br-lan.1'\n\toption proto 'static'\n\toption ipaddr '192.168.1.1'\n\toption netmask '255.255.255.0'\n",
+    );
+    root.write(
+        "/etc/config/firewall",
+        "config defaults\n\toption input 'REJECT'\n\toption output 'ACCEPT'\n\toption forward 'REJECT'\n",
+    );
+    root.write(
+        "/etc/config/dhcp",
+        "config dnsmasq\n\toption domainneeded '1'\n\toption filter_aaaa '1'\n",
+    );
+    root.write(
+        "/etc/config/cpufreq",
+        &format!(
+            "config cpufreq\n\toption governor 'schedutil'\n\toption minfreq '800000'\n\toption maxfreq '{max_freq_khz}'\n"
+        ),
+    );
+    root.write(
+        "/etc/config/sqm-npu",
+        "config sqm_npu 'main'\n\toption custom_sentinel 'keep'\n",
+    );
+    root.write("/etc/modules.d/mt7996e", "mt7996e\n");
+    root.add_init_service("zx279133-wan-ports", 19, false);
+    root.add_init_service("zram", 15, true);
+}
+
+fn assert_no_zte_contamination(root: &TestRoot, expected_max_freq: &str) {
+    let net = root.uci("network");
+    assert_eq!(net.get("@device[0]", "vlan_filtering"), Some("1"));
+    assert_eq!(net.get("lan", "device"), Some("br-lan.1"));
+    assert_eq!(net.get("lan", "ipaddr"), Some("192.168.1.1"));
+    assert_eq!(net.get("globals", "packet_steering"), None);
+    assert_eq!(
+        net.get("globals", "dhcp_default_duid"),
+        Some("00030001001b21aabbcc")
+    );
+
+    let cf = root.uci("cpufreq");
+    assert_eq!(cf.get("@cpufreq[0]", "governor"), Some("schedutil"));
+    assert_eq!(cf.get("@cpufreq[0]", "minfreq"), Some("800000"));
+    assert_eq!(cf.get("@cpufreq[0]", "maxfreq"), Some(expected_max_freq));
+    assert_eq!(cf.get("@cpufreq[0]", "zwrt_gov_migrated"), None);
+
+    let fw = root.uci("firewall");
+    assert_eq!(fw.get("@defaults[0]", "flow_offloading"), Some("1"));
+    assert_eq!(fw.get("@defaults[0]", "flow_offloading_hw"), Some("0"));
+    assert!(fw.section_by_name("zx279133_wan_ports").is_none());
+
+    assert!(!root.join("/etc/sysctl.d/96-g100-conntrack.conf").exists());
+    assert!(!root.join("/etc/apk/repositories.d/g100s-kmods.list").exists());
+    assert!(!root.is_rc_enabled("zx279133-wan-ports"));
+    assert_eq!(root.read("/etc/modules.d/mt7996e"), "mt7996e\n");
+    assert_eq!(
+        root.uci("sqm-npu").get("main", "custom_sentinel"),
+        Some("keep")
+    );
+    assert_eq!(
+        root.uci("dhcp").get("@dnsmasq[0]", "filter_aaaa"),
+        Some("1")
+    );
+    assert_eq!(
+        root.uci("system").get("@system[0]", "compat_version"),
+        Some("1.0")
+    );
+    assert!(root.read("/etc/sysupgrade.conf").contains("/etc/ferro"));
+}
+
+#[test]
+fn suite_new_platform_generic_x86_64_zero_zte_contamination() {
+    for (tag, board_name) in [
+        ("generic-x86-slug", "generic,x86_64"),
+        ("generic-x86-no-dmi", "intel,n100-appliance"),
+    ] {
+        let root = TestRoot::new(tag);
+        setup_unknown_platform_fixture(&root, board_name, None, 16_777_216, "3400000");
+
+        assert!(!preinit_mru(root.path()).unwrap());
+        let early = run_phase(root.path(), Phase::Early).unwrap();
+        assert_eq!(early.end_schema, 2);
+        let main = run_phase(root.path(), Phase::Main).unwrap();
+        assert_eq!(main.end_schema, CURRENT_SCHEMA);
+        assert!(main.warnings.is_empty(), "{:?}", main.warnings);
+
+        assert!(!root.join("/etc/config/pon").exists());
+        assert_no_zte_contamination(&root, "3400000");
+
+        // Pass 2 strictly idempotent
+        let pass2 = run_phase(root.path(), Phase::Main).unwrap();
+        assert_eq!(pass2.start_schema, CURRENT_SCHEMA);
+        assert_eq!(pass2.end_schema, CURRENT_SCHEMA);
+    }
+}
+
+#[test]
+fn suite_new_platform_generic_arm_unknown_board_zero_zte_contamination() {
+    let root = TestRoot::new("generic-arm-unknown");
+    setup_unknown_platform_fixture(
+        &root,
+        "acme,unknown-arm64-dsa-router",
+        Some(b"acme,unknown-arm64-dsa-router\0arm,armv8\0"),
+        2_097_152,
+        "2200000",
+    );
+    // Third-party PON/wireless configs must NEVER be rewritten by ZTE migrators!
+    let custom_pon = "config third_party_pon 'main'\n\toption vendor 'acme'\n\toption device 'gpon0'\n";
+    root.write("/etc/config/pon", custom_pon);
+    root.mkdir("/sys/class/ieee80211/phy0");
+    let custom_wifi = "config wifi-device 'radio0'\n\toption type 'mac80211'\n\toption band '5g'\n\toption htmode 'HE80'\n\n\
+                       config wifi-iface 'default_radio0'\n\toption device 'radio0'\n\toption mode 'ap'\n\toption disabled '1'\n";
+    root.write("/etc/config/wireless", custom_wifi);
+
+    assert!(!preinit_mru(root.path()).unwrap());
+    let early = run_phase(root.path(), Phase::Early).unwrap();
+    assert_eq!(early.end_schema, 2);
+    let main = run_phase(root.path(), Phase::Main).unwrap();
+    assert_eq!(main.end_schema, CURRENT_SCHEMA);
+    assert!(main.warnings.is_empty(), "{:?}", main.warnings);
+
+    assert_no_zte_contamination(&root, "2200000");
+    assert_eq!(root.read("/etc/config/pon"), custom_pon);
+    assert_eq!(root.read("/etc/config/wireless"), custom_wifi);
+    assert_eq!(root.uci("system").get("@system[0]", "zram_size_mb"), None);
+    assert_eq!(root.uci("dhcp").get("@dnsmasq[0]", "rebind_domain"), None);
+
+    let pass2 = run_phase(root.path(), Phase::Main).unwrap();
+    assert_eq!(pass2.start_schema, CURRENT_SCHEMA);
+    assert_eq!(pass2.end_schema, CURRENT_SCHEMA);
+}
+
+#[test]
+fn suite_new_platform_qcom_ipq_zero_zte_contamination() {
+    let root = TestRoot::new("qcom-ipq9574");
+    setup_unknown_platform_fixture(
+        &root,
+        "qcom,ipq9574-ap-al02",
+        Some(b"qcom,ipq9574-ap-al02\0qcom,ipq9574\0"),
+        2_097_152,
+        "2208000",
+    );
+    root.mkdir("/sys/class/ieee80211/phy0");
+    let qcom_wifi = "config wifi-device 'radio0'\n\toption type 'mac80211'\n\toption band '5g'\n\toption channel '36'\n\toption htmode 'EHT160'\n\n\
+                     config wifi-iface 'ath_ap'\n\toption device 'radio0'\n\toption mode 'ap'\n\toption mlo '1'\n\toption encryption 'sae-compat'\n\toption uapsd '1'\n";
+    root.write("/etc/config/wireless", qcom_wifi);
+
+    assert!(!preinit_mru(root.path()).unwrap());
+    let early = run_phase(root.path(), Phase::Early).unwrap();
+    assert_eq!(early.end_schema, 2);
+    let main = run_phase(root.path(), Phase::Main).unwrap();
+    assert_eq!(main.end_schema, CURRENT_SCHEMA);
+    assert!(main.warnings.is_empty(), "{:?}", main.warnings);
+
+    assert_no_zte_contamination(&root, "2208000");
+    assert_eq!(root.read("/etc/config/wireless"), qcom_wifi);
+    assert!(!root.join("/etc/config/pon").exists());
+    assert_eq!(
+        root.uci("system")
+            .get("@system[0]", "g100s_wifi_mlo_sec_v615"),
+        None
+    );
+
+    // Even if a pre-existing FerroOS-headed 96-g100-conntrack.conf is present, R11 must NOT
+    // clamp nf_conntrack_max to 16384 on Qualcomm IPQ!
+    let custom_ct = "# Managed by FerroOS ferro-migrate\nnet.netfilter.nf_conntrack_max=131072\n";
+    root.write("/etc/sysctl.d/96-g100-conntrack.conf", custom_ct);
+    let env = crate::env::Env::new(root.path());
+    assert!(!crate::reconcile::reconcile_r11_v602_daemon_and_sysctl_hygiene(&env).unwrap());
+    assert_eq!(
+        root.read("/etc/sysctl.d/96-g100-conntrack.conf"),
+        custom_ct
+    );
+}
+
+#[test]
+fn zx279133_f7607p_keeps_zte_parity_while_syzygy_brick_guard_stays_isolated() {
+    let f7607p = TestRoot::new("zte-f7607p");
+    f7607p.setup_board("zte,f7607p", MTD_UNIFIED_20, 524_288, 102_400, "7.0.2");
+    f7607p.setup_fresh_base_configs();
+    f7607p.add_init_service("zx279133-wan-ports", 19, false);
+
+    let env_f7607p = crate::env::Env::new(f7607p.path());
+    assert!(env_f7607p.is_zx279133_board());
+    assert!(env_f7607p.is_zte_board());
+
+    run_phase(f7607p.path(), Phase::Early).unwrap();
+    run_phase(f7607p.path(), Phase::Main).unwrap();
+    assert_eq!(
+        f7607p.uci("network").get("@device[0]", "vlan_filtering"),
+        Some("0")
+    );
+    assert_eq!(
+        f7607p.uci("network").get("globals", "packet_steering"),
+        Some("0")
+    );
+    assert_eq!(
+        f7607p.uci("firewall").get("@defaults[0]", "flow_offloading_hw"),
+        Some("1")
+    );
+    assert_eq!(
+        f7607p.uci("cpufreq").get("@cpufreq[0]", "maxfreq"),
+        Some("1200000")
+    );
+    assert!(f7607p.join("/etc/sysctl.d/96-g100-conntrack.conf").is_file());
+    assert!(f7607p.is_rc_enabled("zx279133-wan-ports"));
+
+    // Syzygy brick-prevention guard: zte,g7615-cmcc must NEVER match ZTE ONU / ZX279133 whitelists!
+    let cmcc = TestRoot::new("syzygy-cmcc-guard");
+    cmcc.write("/tmp/sysinfo/board_name", "zte,g7615-cmcc\n");
+    cmcc.write_bytes("/proc/device-tree/compatible", b"zte,g7615-cmcc\0");
+    let env_cmcc = crate::env::Env::new(cmcc.path());
+    assert!(!env_cmcc.is_ferro_onu_board());
+    assert!(!env_cmcc.is_zx279133_board());
+    assert!(!env_cmcc.is_zte_board());
 }

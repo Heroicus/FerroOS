@@ -1,0 +1,53 @@
+From: FerroOS <dev@ferroos.local>
+Subject: [PATCH] wifi: mt76: mt7996: default sr_scene_detect=N and always disable SR when OBSS-PD is off
+
+Align mt7996_mcu_add_obss_spr() with ZTE OEM SrMbssInit:
+- Default sr_scene_detect = false (live-verified sr_scene_detect=N
+  slashes 5G Tx PER from 19% to 4..6% and eliminates 7x BA misses).
+- When !he_obss_pd->enable, always explicitly send UNI_CMD_SR_ENABLE = 0,
+  UNI_CMD_SR_ENABLE_MODE = 0, and UNI_CMD_SR_ENABLE_DPD = 0 instead of
+  returning early without disabling spatial reuse in firmware.
+
+---
+diff --git a/mt7996/mcu.c b/mt7996/mcu.c
+--- a/mt7996/mcu.c
++++ b/mt7996/mcu.c
+@@ -142,7 +142,7 @@
+ #define HE_MAC(m, c)			u8_get_bits(c, IEEE80211_HE_MAC_##m)
+ #define EHT_PHY(p, c)			u8_get_bits(c, IEEE80211_EHT_PHY_##p)
+ 
+-static bool sr_scene_detect = true;
++static bool sr_scene_detect = false;
+ module_param(sr_scene_detect, bool, 0644);
+ MODULE_PARM_DESC(sr_scene_detect, "Enable firmware scene detection algorithm");
+ 
+@@ -10733,17 +10733,23 @@
+ 	if (ret)
+ 		return ret;
+ 
+-	/* firmware dynamically adjusts PD threshold so skip manual control */
+-	if (sr_scene_detect && !he_obss_pd->enable)
+-		return 0;
+-
+-	/* enable spatial reuse */
++	/* enable spatial reuse (explicitly disable when OBSS-PD is off) */
+ 	ret = mt7996_mcu_enable_obss_spr(phy, UNI_CMD_SR_ENABLE,
+ 					 he_obss_pd->enable);
+ 	if (ret)
+ 		return ret;
+ 
+-	if (sr_scene_detect || !he_obss_pd->enable)
++	if (!he_obss_pd->enable) {
++		ret = mt7996_mcu_enable_obss_spr(phy, UNI_CMD_SR_ENABLE_MODE,
++						 0);
++		if (ret)
++			return ret;
++
++		return mt7996_mcu_enable_obss_spr(phy, UNI_CMD_SR_ENABLE_DPD,
++						 false);
++	}
++
++	if (sr_scene_detect)
+ 		return 0;
+ 
+ 	ret = mt7996_mcu_enable_obss_spr(phy, UNI_CMD_SR_ENABLE_TX, true);

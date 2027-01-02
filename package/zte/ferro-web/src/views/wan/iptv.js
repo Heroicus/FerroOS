@@ -13,6 +13,7 @@ import {
   renderField,
   renderSwitchRow,
 } from '../../lib/ui-kit.js';
+import { hasPon } from '../../lib/caps.js';
 import {
   WAN_WRITE_TIMEOUT_MS,
   clearEl,
@@ -130,6 +131,7 @@ export async function renderIptvTab(ctx) {
     const syncPipeline = () => {
       authPanel.syncMode(curMode);
       const av = authPanel.readValues();
+      const caps = ctx?.board?.capabilities || ctx?.store?.getState?.()?.overview?.capabilities || {};
       renderIptvPipeline(pipeHost, {
         enabled: Boolean(enChk.checked),
         dirty: localDirty,
@@ -145,6 +147,7 @@ export async function renderIptvTab(ctx) {
         msd: Boolean(msdChk.checked),
         omc: Boolean(omcChk.checked),
         links,
+        hasPon: hasPon(caps),
       });
     };
 
@@ -276,18 +279,18 @@ export async function renderIptvTab(ctx) {
     );
 
     const settingsCard = renderCard(
-      mkHead('专网通道与内网分发配置', renderBadge('info', '双栏配置')),
+      mkHead('专网通道与内网分发配置'),
       h('div', { class: 'stack' },
         errHost,
         h('div', { class: 'dual-panel-grid' },
-          h('div', { class: 'soft-panel stack' },
+          h('div', { class: 'stack' },
             h('strong', { class: 'sub-head' }, '1. 专网模式、VLAN 与物理网口'),
             modeCardsWrap,
             h('div', { class: 'grid-2' },
               renderField('电视业务 VLAN', vidIn, '1–4094（避开 59–62 保留段）'),
               renderField('独立组播 VLAN', mvidIn, '与业务共用同一 VLAN 时留空')),
             portSelector.el),
-          h('div', { class: 'soft-panel stack' },
+          h('div', { class: 'stack' },
             h('strong', { class: 'sub-head' }, '2. 内网分发、专网认证与高级项'),
             renderSwitchRow('IGMP 组播侦听优化', '仅向正在播放直播的终端端口转发组播流，防止无线空口拥塞', igmpChk),
             renderSwitchRow('组播转 HTTP 单播服务', '将运营商组播直播流转换为 HTTP 单播流，供手机、平板与电脑流畅观看', msdChk),

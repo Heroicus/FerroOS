@@ -9,6 +9,8 @@ export {
   isClientLimited,
   parseIpList,
   pickPrimaryWanSnapshot,
+  pickAllWanSnapshots,
+  aggregateMultiWanTraffic,
   deriveWifiStatus,
   diagnosePonStage,
   computeEffectiveCpuPct,
@@ -18,6 +20,8 @@ export {
   friendlyClientName,
   buildClientIndex,
   appDevLabel,
+  resolveOverviewDeviceName,
+  hasHardwareOffloadEngine,
 } from './sys-selectors.js';
 
 export const overviewCache = {
@@ -43,7 +47,6 @@ export const GOV_MAP = {
 };
 
 export const THERM_SPEC = [['处理器', 1], ['5G', 0], ['2.4G', 0], ['光模块', 1]];
-export const THERM_SHORT = ['SoC', '5G', '2.4G', '光模块'];
 
 export const OV_SQM_MODES = [
   { id: 'off', label: '全速直通', enabled: false, autorate: false, aql_mode: 'auto', strict_q0: false, ecn: 'off' },
@@ -54,12 +57,18 @@ export const OV_SQM_MODES = [
 
 export const ENC_LABELS = {
   sae: 'WPA3-SAE',
+  'sae+ccmp': 'WPA3-SAE',
   'sae-compat': 'WPA2/WPA3 兼容',
   'sae-mixed': 'WPA2/WPA3 混合',
+  'sae-mixed+ccmp': 'WPA2/WPA3 混合',
   psk2: 'WPA2-PSK',
+  'psk2+ccmp': 'WPA2-PSK',
+  'psk2+aes': 'WPA2-PSK',
   'psk-mixed': 'WPA/WPA2 混合',
+  'psk-mixed+ccmp': 'WPA/WPA2 混合',
   psk: 'WPA-PSK',
   owe: 'OWE 增强开放',
+  'owe+ccmp': 'OWE 增强开放',
   none: '开放无密码',
 };
 

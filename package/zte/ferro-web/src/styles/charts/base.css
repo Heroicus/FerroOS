@@ -1,9 +1,7 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
-/* FerroOS 6.5.0 — Charts: Segmented View Switch, Live App Strip, SVG Donut & App Icon Clusters */
+/* FerroOS 7.0.3 — Charts: Segmented View Switch, SVG Donut & App Icon Clusters */
 
 /* Compact Dual-View Segmented Switch (Overview Clients & Active Apps) */
-.ov-cli-head-ops,
-.ov-apps-head-ops { gap: 8px; flex-wrap: wrap; }
 .ov-view-seg {
   display: inline-flex;
   align-items: center;
@@ -33,77 +31,6 @@
   background: var(--seg-active-bg);
   color: var(--accent);
   box-shadow: var(--seg-active-shadow);
-}
-
-/* Overview Live App Ribbon (Transitional Pre-Wave-2 Support) */
-.ov-live-apps-bar {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  padding-bottom: 10px;
-  margin-bottom: 8px;
-  border-bottom: 1px solid var(--el-1-hairline);
-  min-width: 0;
-}
-.ov-live-apps-label { font-size: var(--t-micro); font-weight: var(--fw-semi); color: var(--ink-3); white-space: nowrap; flex: none; }
-.ov-live-apps-strip {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  flex: 1 1 auto;
-  min-width: 0;
-  overflow-x: auto;
-  scrollbar-width: none;
-  -webkit-overflow-scrolling: touch;
-  padding: 2px 1px;
-}
-.ov-live-apps-strip::-webkit-scrollbar { display: none; }
-.ov-live-app-tile {
-  appearance: none;
-  display: inline-flex;
-  align-items: center;
-  gap: 7px;
-  padding: 4px 10px 4px 5px;
-  border-radius: var(--r-md);
-  border: 1px solid var(--el-1-border);
-  background: var(--el-1-well);
-  color: var(--ink-1);
-  flex: none;
-  cursor: pointer;
-  transition: transform 0.14s ease, border-color 0.14s ease, background-color 0.14s ease;
-}
-.ov-live-app-tile:hover { transform: translateY(-1px); border-color: var(--accent-line); background: var(--accent-soft); }
-.ov-live-app-ic {
-  position: relative;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 28px;
-  height: 28px;
-  border-radius: var(--r-xs);
-  flex: none;
-}
-.ov-live-app-ic > img,
-.ov-live-app-ic > svg { width: 28px; height: 28px; border-radius: var(--r-xs); display: block; object-fit: cover; }
-.ov-live-app-ic .ov-brand-text { font-size: var(--t-micro); line-height: 1; }
-.ov-live-app-dot {
-  position: absolute;
-  right: -2px;
-  bottom: -2px;
-  width: 8px;
-  height: 8px;
-  border-radius: 50%;
-  background: var(--ok);
-  box-shadow: 0 0 0 2px var(--el-1-card);
-}
-.ov-live-app-name {
-  font-size: var(--t-micro);
-  font-weight: var(--fw-semi);
-  color: var(--ink-1);
-  max-width: 88px;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
 }
 
 /* Shared Pure SVG Donut Visualization */

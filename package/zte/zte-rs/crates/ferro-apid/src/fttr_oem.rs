@@ -30,7 +30,10 @@ use crate::receipt::{
     EvidenceLevel, ExecutionStage, Freshness, HealthStatus, HwProgrammed, Receipt5D, SupportLevel,
 };
 use crate::snapshot::{resolve_in_sysroot, BoardCapabilities};
-use crate::zmesh::{zmesh_rpc_call, ZMESH_SOCK_PATH};
+use crate::zmesh::{
+    append_primary_creds_to_json, prepare_creds_for_wireless_sync, zmesh_rpc_call,
+    PrimaryWifiCreds, ZMESH_SOCK_PATH,
+};
 
 const OEM_STATE_REL_PATH: &str = "/tmp/fttr-oem-state.json";
 const MAX_ONU_ID: u64 = 63;
@@ -760,21 +763,41 @@ fn dispatch_fttr_ubus_action(sysroot: Option<&Path>, ubus_payload: &str) -> Fttr
     }
 }
 
-fn dispatch_zmesh_node_action(
+fn dispatch_zmesh_node_action_with_creds(
     sysroot: Option<&Path>,
     al_mac: &str,
     action: &str,
+    preloaded_ws_creds: Option<&PrimaryWifiCreds>,
 ) -> Result<String, String> {
-    let mut pw = JsonWriter::with_capacity(128);
+    let owned_ws_creds = if action == "wireless_sync" && preloaded_ws_creds.is_none() {
+        prepare_creds_for_wireless_sync(sysroot, is_live_openwrt_sysroot(sysroot))?
+    } else {
+        None
+    };
+    let effective_ws_creds = preloaded_ws_creds.or(owned_ws_creds.as_ref());
+
+    let mut pw = JsonWriter::with_capacity(256);
     pw.begin_obj();
     pw.kv_str("al_mac", al_mac);
     pw.kv_str("action", action);
+    if action == "wireless_sync" {
+        if let Some(c) = effective_ws_creds {
+            append_primary_creds_to_json(&mut pw, c);
+        }
+    }
     pw.end_obj();
     let payload = pw.into_string();
 
     let sock_path = resolve_in_sysroot(sysroot, ZMESH_SOCK_PATH);
-    if sock_path.exists() || sysroot.is_none() {
-        return zmesh_rpc_call(sysroot, "zmesh.node.action", Some(&payload), 5000);
+    if sock_path.exists() || is_live_openwrt_sysroot(sysroot) {
+        let res = zmesh_rpc_call(sysroot, "zmesh.node.action", Some(&payload), 5000)?;
+        if crate::http::extract_json_bool(&res, "ok") == Some(false) {
+            let err = crate::http::extract_json_string(&res, "error")
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "zmesh.node.action rejected".to_string());
+            return Err(err);
+        }
+        return Ok(res);
     }
 
     // Sysroot fixture mode (no live UDS listener running): record exact JSON-RPC payload for test verification.
@@ -795,6 +818,14 @@ fn dispatch_zmesh_node_action(
     Ok(format!(
         r#"{{"ok":true,"al_mac":"{al_mac}","action":"{action}","mock":true}}"#
     ))
+}
+
+fn dispatch_zmesh_node_action(
+    sysroot: Option<&Path>,
+    al_mac: &str,
+    action: &str,
+) -> Result<String, String> {
+    dispatch_zmesh_node_action_with_creds(sysroot, al_mac, action, None)
 }
 
 // ---------------------------------------------------------------------------
@@ -1236,7 +1267,11 @@ fn execute_batch_reboot(sysroot: Option<&Path>, onu_id: u64) -> OpOutcome {
     }
 }
 
-fn execute_batch_wireless_sync(sysroot: Option<&Path>, onu_id: u64) -> OpOutcome {
+fn execute_batch_wireless_sync(
+    sysroot: Option<&Path>,
+    onu_id: u64,
+    preloaded_ws_creds: Option<&PrimaryWifiCreds>,
+) -> OpOutcome {
     let onus = load_fttr_onus_meta(sysroot);
     let onu_meta = onus.iter().find(|o| o.onu_id == onu_id);
     let Some(mesh_node) = resolve_mesh_node_for_onu(sysroot, onu_id, None, onu_meta, onus.len())
@@ -1256,7 +1291,12 @@ fn execute_batch_wireless_sync(sysroot: Option<&Path>, onu_id: u64) -> OpOutcome
         };
     };
 
-    match dispatch_zmesh_node_action(sysroot, &mesh_node.al_mac, "wireless_sync") {
+    match dispatch_zmesh_node_action_with_creds(
+        sysroot,
+        &mesh_node.al_mac,
+        "wireless_sync",
+        preloaded_ws_creds,
+    ) {
         Ok(res) => OpOutcome {
             onu_id,
             ok: true,
@@ -2100,6 +2140,29 @@ fn handle_batch_action(
         None
     };
 
+    // Prepare primary router Wi-Fi credentials & ensure zmeshd socket once before the per-ONU loop.
+    let preloaded_ws_creds = if op == "wireless_sync" {
+        match prepare_creds_for_wireless_sync(sysroot, is_live_openwrt_sysroot(sysroot)) {
+            Ok(c) => c,
+            Err(e) => {
+                if let Some(msg) = e.strip_prefix("WIFI_BUSY:") {
+                    return HttpResponse::error_json(409, "WIFI_BUSY", msg.trim(), request_id);
+                }
+                if let Some(msg) = e.strip_prefix("PRPLMESH_PROTECTED:") {
+                    return HttpResponse::error_json(
+                        409,
+                        "ENGINE_ACTION_UNSUPPORTED",
+                        msg.trim(),
+                        request_id,
+                    );
+                }
+                return HttpResponse::error_json(500, "ZMESH_SYNC_PREP_ERROR", &e, request_id);
+            }
+        }
+    } else {
+        None
+    };
+
     let mut results = Vec::with_capacity(onu_ids.len());
     let mut succeeded = 0u64;
     let mut unsupported = 0u64;
@@ -2110,7 +2173,11 @@ fn handle_batch_action(
             "led_on" => execute_led_control(sysroot, onu_id, true, None),
             "led_off" => execute_led_control(sysroot, onu_id, false, None),
             "reboot" => execute_batch_reboot(sysroot, onu_id),
-            "wireless_sync" => execute_batch_wireless_sync(sysroot, onu_id),
+            "wireless_sync" => execute_batch_wireless_sync(
+                sysroot,
+                onu_id,
+                preloaded_ws_creds.as_ref(),
+            ),
             "iptv_bind" => {
                 let (port, enabled, vlan_id, multicast_vlan) = iptv_params.unwrap();
                 execute_iptv_bind(sysroot, onu_id, port, enabled, vlan_id, multicast_vlan)
@@ -2648,6 +2715,68 @@ mod tests {
             "batch-board-unsup",
         );
         assert_eq!(r_unsup.status, 409);
+
+        // 7. Batch wireless_sync injects live primary Wi-Fi creds and surfaces not-admitted error
+        fs::create_dir_all(dir.join("etc/config")).unwrap();
+        fs::write(
+            dir.join("etc/config/wireless"),
+            concat!(
+                "config wifi-device 'radio0'\n\toption type 'mac80211'\n\toption band '2g'\n",
+                "config wifi-iface 'zte_wifi7_mlo'\n\toption zte_owner 'zte-wifi7-v2'\n\toption ifname 'zte-mld0'\n\toption device 'radio0'\n\toption mode 'ap'\n",
+                "\toption network 'lan'\n\toption mlo '1'\n\toption ssid 'BatchMLO-7'\n\toption encryption 'sae-mixed'\n",
+                "\toption key 'BatchMLOPass77'\n",
+            ),
+        )
+        .unwrap();
+        let sock_dir = dir.join("var/run/zmesh");
+        fs::create_dir_all(&sock_dir).unwrap();
+        let listener = std::os::unix::net::UnixListener::bind(sock_dir.join("zmeshd.sock")).unwrap();
+        let cap: std::sync::Arc<std::sync::Mutex<Vec<String>>> =
+            std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let cap2 = std::sync::Arc::clone(&cap);
+        let srv = std::thread::spawn(move || {
+            use std::io::{BufRead, BufReader, Write};
+            let mut action_idx = 0usize;
+            while action_idx < 2 {
+                let (mut s, _) = listener.accept().unwrap();
+                let mut r = BufReader::new(s.try_clone().unwrap());
+                let mut line = String::new();
+                r.read_line(&mut line).unwrap();
+                let resp = if line.contains("zmesh.nodes.list") {
+                    "{\"jsonrpc\":\"2.0\",\"result\":{\"nodes\":[{\"al_mac\":\"02:00:00:00:11:11\",\"gpon_sn\":\"ZTEG00001111\",\"proto_id\":\"zte_oem\",\"backhaul_type\":\"fttr\"},{\"al_mac\":\"02:00:00:00:22:22\",\"gpon_sn\":\"ZTEG00002222\",\"proto_id\":\"zte_oem\",\"backhaul_type\":\"fttr\"}]}}\n"
+                } else {
+                    cap2.lock().unwrap().push(line);
+                    action_idx += 1;
+                    if action_idx == 1 {
+                        "{\"jsonrpc\":\"2.0\",\"result\":{\"ok\":true,\"action\":\"wireless_sync\",\"error\":\"\"}}\n"
+                    } else {
+                        "{\"jsonrpc\":\"2.0\",\"result\":{\"ok\":false,\"action\":\"wireless_sync\",\"error\":\"node is not admitted\"}}\n"
+                    }
+                };
+                s.write_all(resp.as_bytes()).unwrap();
+            }
+        });
+        let r_batch_live = handle_fttr_batch_post(
+            &make_req(
+                "POST",
+                "/api/wireless/fttr/batch",
+                "",
+                r#"{"onu_ids":[1,2],"op":"wireless_sync"}"#,
+            ),
+            Some(&dir),
+            &board,
+            "batch-ws-live",
+        );
+        srv.join().unwrap();
+        assert_eq!(r_batch_live.status, 200);
+        let b_live = String::from_utf8_lossy(&r_batch_live.body);
+        assert!(b_live.contains(r#""succeeded":1"#), "{b_live}");
+        assert!(b_live.contains(r#""failed":1"#), "{b_live}");
+        assert!(b_live.contains("node is not admitted"), "{b_live}");
+        let sent = cap.lock().unwrap();
+        assert_eq!(sent.len(), 2);
+        assert!(sent[0].contains(r#""ssid":"BatchMLO-7""#), "{}", sent[0]);
+        assert!(sent[0].contains(r#""passphrase":"BatchMLOPass77""#), "{}", sent[0]);
 
         let _ = fs::remove_dir_all(&dir);
     }

@@ -8,18 +8,33 @@ import {
   renderBadge as B,
   renderStatTile as S,
 } from '../../lib/ui-kit.js';
+import { AWDL_5G_CHANNEL_HINT, isUnii3Open80, recommended5gProfile } from '../../lib/wifi-policy.js';
+import { hasPon, hasWifi, hasNpu } from '../../lib/caps.js';
 import {
-  BAD, NA, BW, MODES, DNS, WANS, DEF,
+  BAD, NA, BW, MODES, DNS, DEF, wanChoices,
   numF, dv, sub, bt, pName, isAuto, optical, isEth, wanL,
   okSsid, okKey, okAdminPw, resolveSetupMlo,
 } from './setup-model.js';
 
-export function renderStep1(st, { ro, set, field, chk }) {
+export function renderStep1(st, { ro, set, field, chk, isAdminPwEmpty }) {
   const c = st.audit?.current || {};
+  const caps = st.caps || {};
+  const ponOn = hasPon(caps);
+  const wifiOn = hasWifi(caps);
   const f = st.f;
   const rx = numF(c.pon_rx_dbm, 2);
   const dis = ro();
-  const pon = optical(c);
+  const pon = ponOn ? optical(c) : { l: '', on: false };
+  const ponReg = String(c.pon_o_state || '').toUpperCase() === 'O5' || pon.on === true;
+  const ponTitle = !c.pon_o_state
+    ? NA
+    : c.pon_o_state === 'O5'
+      ? '光纤已连通'
+      : c.pon_o_state === 'DISABLED'
+        ? '光口已关闭'
+        : /^O[1-4]/i.test(c.pon_o_state)
+          ? '待注册上线'
+          : c.pon_o_state;
   const low = Boolean(c.sqm_enabled && +c.down_mbps > 0 && +c.down_mbps < 300);
   const pills = [];
   const sync = () =>
@@ -42,16 +57,46 @@ export function renderStep1(st, { ro, set, field, chk }) {
   const isFirstRun = !(st.done || st.audit?.setup_completed === true);
   const offlineFirstRun = isFirstRun && !c.wan_ipv4 && !pon.on;
 
+  const rawPorts = Array.isArray(caps.ports) && caps.ports.length
+    ? caps.ports
+    : Array.isArray(c.candidate_ports) && c.candidate_ports.length
+      ? c.candidate_ports
+      : null;
+  const portOpts = rawPorts
+    ? rawPorts
+        .filter((p) => {
+          const id = String(typeof p === 'string' ? p : p?.id || p?.name || '').toLowerCase();
+          const med = String(p?.medium || '').toLowerCase();
+          return id && id !== 'pon' && med !== 'pon';
+        })
+        .map((p) => {
+          const id = String(typeof p === 'string' ? p : p.id || p.name).toLowerCase();
+          const lbl = typeof p === 'object' && p.label ? p.label : id.toUpperCase();
+          const spd = typeof p === 'object' && Number(p.max_mbps) >= 2500 && !lbl.includes('2.5G') ? '（2.5G 口）' : '';
+          return [id, `${lbl}${spd}`];
+        })
+    : ponOn
+      ? [['lan1', 'LAN1（2.5G 口 · 推荐）'], ['lan2', 'LAN2（千兆口）'], ['lan3', 'LAN3（千兆口）'], ['lan4', 'LAN4（千兆口）']]
+      : [['eth0', 'ETH0 (WAN)'], ['eth1', 'ETH1 (LAN1)'], ['wan', 'WAN']];
+  const selPort = portOpts.some(([v]) => v === f.eth_wan_port) ? f.eth_wan_port : (portOpts[0]?.[0] || (ponOn ? 'lan1' : 'eth0'));
+  const needHeadlessAdminPw = !wifiOn && typeof isAdminPwEmpty === 'function' && isAdminPwEmpty();
+
   return dv(
     'stack forge-stagger',
     offlineFirstRun
-      ? A('info', '欢迎使用 FerroOS · 先选您的上网方式', '如果家里已有光猫负责拨号，选「当作路由器使用」并将上级光猫接到本机 LAN1 即可上网；若光纤直插本机，选「宽带账号拨号上网」。')
+      ? A(
+          'info',
+          '欢迎使用 FerroOS · 先选您的上网方式',
+          ponOn
+            ? '如果家里已有光猫负责拨号，选「当作路由器使用」并将上级光猫接到本机 LAN1 即可上网；若光纤直插本机，选「宽带账号拨号上网」。'
+            : '如果上级光猫或主路由已拨号，选「当作二级路由使用」接好网线即可上网；由本机直接拨号请选「宽带账号拨号上网」。'
+        )
       : null,
     dv(
       'grid-3 forge-stagger forge-d1',
-      isEth(c)
-        ? S('上联接入模式', wanL(c), c.wan_ipv4 ? '已获取外网地址' : '等待获取地址', c.wan_ipv4 ? 'ok' : 'neutral')
-        : S('光纤链路状态', c.pon_o_state || NA, [pon.l, rx ? `${rx} dBm` : ''].filter(Boolean).join(' · ') || NA, c.pon_o_state ? (pon.on ? 'ok' : 'warn') : 'neutral'),
+      !ponOn || isEth(c)
+        ? S('上联接入模式', wanL(c, ponOn), c.wan_ipv4 ? '已获取外网地址' : '等待获取地址', c.wan_ipv4 ? 'ok' : 'neutral')
+        : S('光纤链路状态', ponTitle, [c.pon_o_state ? `${pon.l || '光口'} (${c.pon_o_state})` : pon.l, rx ? `${rx} dBm` : ''].filter(Boolean).join(' · ') || NA, c.pon_o_state ? (pon.on ? 'ok' : 'warn') : 'neutral'),
       S('外网 IPv4 地址', c.wan_ipv4 || NA, c.wan_proto ? String(c.wan_proto).toUpperCase() : NA, c.wan_ipv4 ? 'info' : 'neutral'),
       S(
         '当前流控带宽',
@@ -62,7 +107,7 @@ export function renderStep1(st, { ro, set, field, chk }) {
     ),
     dv(
       'grid-2 forge-stagger forge-d2',
-      ...WANS.map(([id, t, s]) =>
+      ...wanChoices(ponOn).map(([id, t, s]) =>
         h(
           'button',
           {
@@ -80,7 +125,13 @@ export function renderStep1(st, { ro, set, field, chk }) {
     f.wan_action === 'eth_router'
       ? dv(
           'forge-fold stack',
-          A('info', '电口纯路由接线提示', `将自动把 ${String(f.eth_wan_port || 'lan1').toUpperCase()} 移出局域网桥作为 DHCP 外网口（接上级已拨号光猫）；其余网口与 Wi-Fi 保持管理可达，原有 PON 参数无损保留。`),
+          A(
+            'info',
+            ponOn ? '电口纯路由接线提示' : '有线 WAN 上联接线提示',
+            ponOn
+              ? `将自动把 ${String(selPort).toUpperCase()} 移出局域网桥作为 DHCP 外网口（接上级已拨号光猫）；其余网口${wifiOn ? '与 Wi-Fi ' : ''}保持管理可达，原有 PON 参数无损保留。`
+              : `将自动把 ${String(selPort).toUpperCase()} 设为 DHCP 外网接入端口（接上级主路由或桥接光猫），其余局域网端口保持内网交换可达。`
+          ),
           dv(
             'form-grid',
             dv(
@@ -92,28 +143,62 @@ export function renderStep1(st, { ro, set, field, chk }) {
                   id: 'setup-eth-wan-port',
                   class: 'select',
                   disabled: dis,
-                  value: f.eth_wan_port || 'lan1',
+                  value: selPort,
                   onChange: (e) => set('eth_wan_port', e.target.value, true),
                 },
-                ...[
-                  ['lan1', 'LAN1（2.5G 口 · 推荐）'],
-                  ['lan2', 'LAN2（千兆口）'],
-                  ['lan3', 'LAN3（千兆口）'],
-                  ['lan4', 'LAN4（千兆口）'],
-                ].map(([v, l]) => h('option', { value: v, selected: (f.eth_wan_port || 'lan1') === v }, l))
+                ...portOpts.map(([v, l]) => h('option', { value: v, selected: selPort === v }, l))
               )
             ),
-            swRow('关闭内置光口服务（省电降温）', '纯路由模式无需光口注册，日后可在宽带设置一键恢复光猫模式', chk('disable_pon', true, dis))
+            ponOn ? swRow('关闭内置光口服务（省电降温）', '纯路由模式无需光口注册，日后可在宽带设置一键恢复光猫模式', chk('disable_pon', true, dis)) : null
           )
         )
       : null,
     f.wan_action === 'pppoe'
       ? dv(
-          'forge-fold',
+          'forge-fold stack',
           dv(
             'form-grid',
             field('pppoe_user', '宽带拨号账号', 'user', (v) => v.trim() && !BAD.test(v), { placeholder: '运营商提供的宽带账号', autocomplete: 'username' }).el,
             field('pppoe_pass', '宽带拨号密码', 'lock', (v) => !v || !BAD.test(v), { placeholder: '留空则保持原密码不变' }, 'wPw').el
+          ),
+          ponOn
+            ? (ponReg
+                ? h(
+                    'details',
+                    { class: 'adv-disclosure' },
+                    h('summary', null, '光纤已注册上线（如需更换宽带识别码 LOID 点击展开）'),
+                    dv(
+                      'form-grid',
+                      field('pon_loid', '宽带识别码 (LOID · 选填)', 'key', (v) => !v || !BAD.test(v), { placeholder: c.pon_loid || '电信/联通逻辑标识，留空保持现有' }).el,
+                      field('pon_loid_password', 'LOID 认证密码（选填）', 'lock', (v) => !v || !BAD.test(v), { placeholder: '无密码要求留空' }, 'lPw').el
+                    )
+                  )
+                : dv(
+                    'stack-sm',
+                    A('info', '光路尚未注册上线 · 如需认证请填写宽带识别码 (LOID)', '新装光纤或更换设备后通常需填写运营商装机单上的 LOID 完成光路注册，随后即可正常拨号。'),
+                    dv(
+                      'form-grid',
+                      field('pon_loid', '宽带识别码 (LOID · 电信/联通)', 'key', (v) => !v || !BAD.test(v), { placeholder: c.pon_loid || '输入装机单提供的 LOID，移动用户可留空' }).el,
+                      field('pon_loid_password', 'LOID 认证密码（选填）', 'lock', (v) => !v || !BAD.test(v), { placeholder: '无密码要求请留空' }, 'lPw').el
+                    )
+                  ))
+            : null
+        )
+      : null,
+    needHeadlessAdminPw
+      ? dv(
+          'forge-fold stack',
+          dv('spread', h('strong', null, '设置路由器后台管理密码'), B('warn', '当前尚未设置密码')),
+          dv(
+            'form-grid',
+            field(
+              'admin_password',
+              '后台管理密码（推荐至少 6 位）',
+              'lock',
+              okAdminPw,
+              { disabled: dis, placeholder: '输入 4 ~ 128 位后台登录密码（留空则稍后设置）' },
+              'aPw'
+            ).el
           )
         )
       : null,
@@ -149,10 +234,13 @@ export function renderStep1(st, { ro, set, field, chk }) {
 
 export function renderStep2(st, { ro, set, field, chk, isAdminPwEmpty, paint, toast }) {
   const c = st.audit?.current || {};
+  const caps = st.caps || {};
+  const npuOn = hasNpu(caps);
   const f = st.f;
   const dis = ro();
   const mlo = resolveSetupMlo(c);
-  const mloDis = dis || !f.wifi_optimize || mlo.pending || mlo.thirdParty || (mlo.managed ? !mlo.canDisable : !mlo.canEnable || mlo.requiredConfirmations.length > 0);
+  const mloLock = Boolean(mlo.pending);
+  const mloDis = dis || !f.wifi_optimize || mloLock || mlo.thirdParty || (mlo.managed ? !mlo.canDisable : !mlo.canEnable || mlo.requiredConfirmations.length > 0);
   const mloDesc = mlo.pending
     ? 'MLO 正在后台切换中，请稍候'
     : mlo.thirdParty
@@ -172,10 +260,14 @@ export function renderStep2(st, { ro, set, field, chk, isAdminPwEmpty, paint, to
       : f.wifi_mlo
         ? mlo.managed || mlo.canEnable
         : mlo.managed && !mlo.canDisable;
-  const togglingMlo = Boolean(f.wifi_optimize && effMlo !== Boolean(mlo.managed));
   const needAdminPw = isAdminPwEmpty();
   const mloAlertActive = Boolean(mlo.pending || mlo.warning || mlo.lastError);
-  const smartSummary = `${pName(f.profile)} · ${f.wifi_optimize ? (effMlo ? '5G 160MHz + MLO' : '5G 160MHz 黄金信道') : '无线不变'} · ${f.hw_offload_optimize ? '硬件加速开' : '硬件加速不变'}`;
+  // The optimizer keeps an existing 160MHz selection at 36/44; otherwise it selects
+  // the AWDL-aligned EHT80 / channel-149 profile for UNII-3 countries (CN/HK/US/TW/AU/SG).
+  const optimizerCountry = isUnii3Open80(c.wifi_country) ? c.wifi_country : 'CN';
+  const wifi5Plan = recommended5gProfile(optimizerCountry, c.wifi_5g_htmode || '');
+  const wifi5PlanText = wifi5Plan.width === 80 ? '5G 80MHz · 首选信道 149' : '5G 160MHz · 信道 36/44';
+  const smartSummary = `${pName(f.profile)} · ${f.wifi_optimize ? (effMlo ? `${wifi5PlanText} + MLO` : wifi5PlanText) : '无线不变'} · ${f.hw_offload_optimize ? '加速开' : '加速不变'}`;
 
   return dv(
     'stack forge-stagger',
@@ -184,15 +276,15 @@ export function renderStep2(st, { ro, set, field, chk, isAdminPwEmpty, paint, to
       dv(
         'spread',
         h('strong', null, '主 Wi-Fi 名称与密码'),
-        B(togglingMlo ? 'warn' : 'info', togglingMlo ? '切换 MLO 期间暂不改名改密' : `当前名称：${c.wifi_ssid || 'FerroOS'}`)
+        B(mloLock ? 'warn' : 'info', mloLock ? 'MLO 后台切换期间暂不可改名改密' : `当前名称：${c.wifi_ssid || 'FerroOS'}`)
       ),
       dv(
         'form-grid',
         field('wifi_ssid', '主 Wi-Fi 名称 (SSID)', 'wifi', okSsid, {
           maxlength: 32,
           autocomplete: 'off',
-          disabled: dis || !f.wifi_optimize || togglingMlo,
-          placeholder: togglingMlo ? '完成 MLO 切换后可单独修改' : `留空保持「${c.wifi_ssid || 'FerroOS'}」`,
+          disabled: dis || !f.wifi_optimize || mloLock,
+          placeholder: mloLock ? '完成 MLO 切换后可单独修改' : `留空保持「${c.wifi_ssid || 'FerroOS'}」`,
         }).el,
         field(
           'wifi_password',
@@ -200,8 +292,8 @@ export function renderStep2(st, { ro, set, field, chk, isAdminPwEmpty, paint, to
           'lock',
           okKey,
           {
-            disabled: dis || !f.wifi_optimize || togglingMlo,
-            placeholder: togglingMlo ? '完成 MLO 切换后可单独修改' : '8 ~ 63 位字符，留空保持原密码',
+            disabled: dis || !f.wifi_optimize || mloLock,
+            placeholder: mloLock ? '完成 MLO 切换后可单独修改' : '8 ~ 63 位字符，留空保持原密码',
           },
           'fPw'
         ).el
@@ -241,9 +333,10 @@ export function renderStep2(st, { ro, set, field, chk, isAdminPwEmpty, paint, to
       dv(
         'stack',
         isAuto(c5) || isAuto(c2)
-          ? A('warn', '建议锁定黄金固定无线信道', '自动信道在干扰波动时可能重新扫描导致 5G 短暂断流。应用后将自动锁定低干扰黄金信道（2.4G 信道 6 · 5G 信道 36）。')
-          : A('info', '黄金固定无线信道已就绪', `当前无线信道已固定（2.4G 信道 ${c2 || '6'} · 5G 信道 ${c5 || '36'}），可稳定发挥 160MHz 大频宽与双频聚合性能。`),
-        swRow('启用 5G 160MHz 大频宽与固定信道', `当前频宽 ${c.wifi_5g_htmode || NA} · 区域 ${c.wifi_country || NA}`, chk('wifi_optimize', true, dis)),
+          ? A('warn', '建议锁定首选固定无线信道', `自动信道在干扰波动时可能重新扫描导致 5G 短暂断流。应用后将锁定 2.4G 信道 6 与 ${wifi5PlanText}。`)
+          : A('info', '首选固定无线信道已就绪', `当前无线信道已固定（2.4G 信道 ${c2 || '6'} · ${wifi5PlanText}）。`),
+        A('info', '苹果设备低延迟信道建议', AWDL_5G_CHANNEL_HINT),
+        swRow('启用推荐 5G 高速配置与固定信道', `当前频宽 ${c.wifi_5g_htmode || NA} · 区域 ${c.wifi_country || NA} · 推荐 ${wifi5PlanText}`, chk('wifi_optimize', true, dis)),
         swRow('启用 Wi-Fi 7 MLO 双频聚合', mloDesc, chk('wifi_mlo', true, mloDis)),
         dv(
           'spread',
@@ -280,7 +373,7 @@ export function renderStep2(st, { ro, set, field, chk, isAdminPwEmpty, paint, to
             );
           })
         ),
-        swRow('有线与无线全链路硬件转发加速', `双核中断均衡调度 · 处理器最高频率 ${c.cpu_max_mhz ? `${c.cpu_max_mhz} MHz` : NA}`, chk('hw_offload_optimize', false, dis)),
+        swRow(npuOn ? '有线与无线全链路硬件转发加速' : '系统与多核网络加速', `多核中断均衡调度 · 处理器最高频率 ${c.cpu_max_mhz ? `${c.cpu_max_mhz} MHz` : NA}`, chk('hw_offload_optimize', false, dis)),
         dv(
           'spread',
           h('strong', null, '域名解析加速 (DNS)'),

@@ -32,6 +32,7 @@ sys.path.insert(0, str(REPO / "tests"))
 from ferro_test_bin import run_applet
 
 PATCH_286 = REPO / "package/kernel/mt76/woe/patches/286-mt7996-per-link-mlo-telemetry-and-sr-init.patch"
+PATCH_292 = REPO / "package/kernel/mt76/woe/patches/292-mt7996-oem-sr-disable-when-obss-pd-off.patch"
 MT76_MK = REPO / "package/kernel/mt76/Makefile"
 ZTE_WOE_C = REPO / "package/kernel/mt76/woe/zte_woe.c"
 LOWLAT_RS = REPO / "package/zte/zte-rs/crates/zte-npu-ctl/src/lowlat.rs"
@@ -589,6 +590,112 @@ int main(void)
             )
             st2 = json.loads(run_applet("zte-lowlat", "status", env=env).stdout)
             self.assertEqual(st2["epcs_stas"], [])
+
+    def test_patch_292_oem_sr_disable_when_obss_pd_off(self):
+        self.assertTrue(PATCH_292.is_file(), "Missing patch 292")
+        _check_patch_hygiene(self, PATCH_292)
+
+        text = PATCH_292.read_text(encoding="utf-8")
+        self.assertIn("static bool sr_scene_detect = false;", text)
+        self.assertIn("UNI_CMD_SR_ENABLE_MODE", text)
+        self.assertIn("UNI_CMD_SR_ENABLE_DPD", text)
+
+        if _have_mt76_input():
+            _, _, post = trees()
+            mcu_src = (post / "mt7996/mcu.c").read_text()
+            self.assertIn("static bool sr_scene_detect = false;", mcu_src)
+            fn_body = function(mcu_src, "mt7996_mcu_add_obss_spr")
+        else:
+            mcu_post = _reconstruct_post_lines(_extract_file_diff(text, "mt7996/mcu.c"))
+            # Reconstruct full function from patch 292 post lines
+            fn_body = (
+                "int mt7996_mcu_add_obss_spr(struct mt7996_phy *phy,\n"
+                "    struct mt7996_vif_link *link,\n"
+                "    struct ieee80211_he_obss_pd *he_obss_pd)\n{\n"
+                "\tint ret;\n\n"
+                "\tret = mt7996_mcu_enable_obss_spr(phy, UNI_CMD_SR_ENABLE_SD, sr_scene_detect);\n"
+                + mcu_post[mcu_post.index("\tif (ret)"):]
+                + "\treturn mt7996_mcu_set_obss_spr_bitmap(phy, he_obss_pd);\n}\n"
+            )
+
+        sr_prog = r"""
+#include <assert.h>
+#include <stdbool.h>
+#include <stdint.h>
+
+typedef uint8_t u8;
+typedef uint16_t u16;
+enum {
+    UNI_CMD_SR_ENABLE = 0x1,
+    UNI_CMD_SR_ENABLE_SD,
+    UNI_CMD_SR_ENABLE_MODE,
+    UNI_CMD_SR_ENABLE_DPD = 0x12,
+    UNI_CMD_SR_ENABLE_TX,
+};
+struct mt7996_phy { int dummy; };
+struct mt7996_vif_link { int dummy; };
+struct ieee80211_he_obss_pd { bool enable; };
+
+static bool sr_scene_detect = false;
+struct sr_cmd { u16 action; u8 val; };
+static struct sr_cmd log_cmds[16];
+static int log_n = 0;
+
+static int mt7996_mcu_enable_obss_spr(struct mt7996_phy *phy, u16 action, u8 val) {
+    (void)phy;
+    log_cmds[log_n++] = (struct sr_cmd){ action, val };
+    return 0;
+}
+static int mt7996_mcu_set_obss_spr_pd(struct mt7996_phy *p, struct ieee80211_he_obss_pd *pd) {
+    (void)p; (void)pd; return 0;
+}
+static int mt7996_mcu_set_obss_spr_siga(struct mt7996_phy *p, struct mt7996_vif_link *l, struct ieee80211_he_obss_pd *pd) {
+    (void)p; (void)l; (void)pd; return 0;
+}
+static int mt7996_mcu_set_obss_spr_bitmap(struct mt7996_phy *p, struct ieee80211_he_obss_pd *pd) {
+    (void)p; (void)pd; return 0;
+}
+
+""" + fn_body + r"""
+int main(void) {
+    struct mt7996_phy phy = {0};
+    struct mt7996_vif_link link = {0};
+    struct ieee80211_he_obss_pd pd = { .enable = false };
+
+    /* 1. Default sr_scene_detect=false and OBSS-PD off: sends SD=0, ENABLE=0, MODE=0, DPD=0 */
+    assert(!sr_scene_detect);
+    log_n = 0;
+    assert(mt7996_mcu_add_obss_spr(&phy, &link, &pd) == 0);
+    assert(log_n == 4);
+    assert(log_cmds[0].action == UNI_CMD_SR_ENABLE_SD && log_cmds[0].val == 0);
+    assert(log_cmds[1].action == UNI_CMD_SR_ENABLE && log_cmds[1].val == 0);
+    assert(log_cmds[2].action == UNI_CMD_SR_ENABLE_MODE && log_cmds[2].val == 0);
+    assert(log_cmds[3].action == UNI_CMD_SR_ENABLE_DPD && log_cmds[3].val == 0);
+
+    /* 2. Even if sr_scene_detect=true and OBSS-PD off, MUST still send ENABLE=0, MODE=0, DPD=0! */
+    sr_scene_detect = true;
+    log_n = 0;
+    assert(mt7996_mcu_add_obss_spr(&phy, &link, &pd) == 0);
+    assert(log_n == 4);
+    assert(log_cmds[0].action == UNI_CMD_SR_ENABLE_SD && log_cmds[0].val == 1);
+    assert(log_cmds[1].action == UNI_CMD_SR_ENABLE && log_cmds[1].val == 0);
+    assert(log_cmds[2].action == UNI_CMD_SR_ENABLE_MODE && log_cmds[2].val == 0);
+    assert(log_cmds[3].action == UNI_CMD_SR_ENABLE_DPD && log_cmds[3].val == 0);
+
+    /* 3. OBSS-PD enabled + sr_scene_detect=false sends SD=0, ENABLE=1, ENABLE_TX=1 */
+    sr_scene_detect = false;
+    pd.enable = true;
+    log_n = 0;
+    assert(mt7996_mcu_add_obss_spr(&phy, &link, &pd) == 0);
+    assert(log_n == 3);
+    assert(log_cmds[0].action == UNI_CMD_SR_ENABLE_SD && log_cmds[0].val == 0);
+    assert(log_cmds[1].action == UNI_CMD_SR_ENABLE && log_cmds[1].val == 1);
+    assert(log_cmds[2].action == UNI_CMD_SR_ENABLE_TX && log_cmds[2].val == 1);
+    return 0;
+}
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            compile_run(Path(tmp), sr_prog)
 
 
 if __name__ == "__main__":

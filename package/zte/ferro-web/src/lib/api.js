@@ -10,6 +10,7 @@ import {
   sanitizeRedirectUrl,
   formatTxDomains,
   describeTxMutation,
+  extractTxChangedKeys,
   formatTxChangeDetails,
   normalizeTxPayload as _normalizeTxPayload,
   isTxFailed,
@@ -252,12 +253,13 @@ export function createApiClient({ store, fetchImpl = null, onUnauthorized = null
       const tx = normalizeTxPayload(parsed);
       const isTxPath = isTxEndpointPath(pathOnly);
       if (tx && tx.pending) {
-        const hasDesc = Boolean(
-          String(tx.summary || tx.detail || tx.reason || tx.label || tx.message || '').trim()
-        );
-        if (!hasDesc) {
+        if (!String(tx.summary || '').trim()) {
           const derived = describeTxMutation(pathOnly, body);
           if (derived) tx.summary = derived;
+        }
+        if (!Array.isArray(tx.changed_keys) || !tx.changed_keys.length) {
+          const ck = extractTxChangedKeys(body);
+          if (ck.length) tx.changed_keys = ck;
         }
         store.setState({ txStatus: tx });
       } else if (tx && TX_TERMINAL_PHASES.has(tx.phase)) {

@@ -26,7 +26,7 @@ use zwrt_netd::netlink::{
 
 use super::cache::{
     cached_string, extract_u64_field, invalidate_live_caches_for_pkg, is_valid_json_obj,
-    read_i32_file, read_line_trimmed, TtlCache, CACHE_NPU_STATUS, TTL_NPU_STATUS_MS,
+    read_line_trimmed, TtlCache, CACHE_NPU_STATUS, TTL_NPU_STATUS_MS,
 };
 
 const SFP_COMBO_SYSFS_PATHS: &[&str] = &[
@@ -133,8 +133,19 @@ pub fn write_sfp_combo_mode(sysroot: Option<&Path>, mode: &str) -> Result<SfpCom
     }))
 }
 
-pub(super) fn netdev_is_up(ifname: &str, require_running: bool) -> bool {
-    if let Some(op) = read_line_trimmed(&format!("/sys/class/net/{ifname}/operstate")) {
+pub(super) fn netdev_is_up_in(sysroot: Option<&Path>, ifname: &str, require_running: bool) -> bool {
+    let base = format!("/sys/class/net/{ifname}");
+    let read_rel = |leaf: &str| -> Option<String> {
+        let rel = format!("{base}/{leaf}");
+        match sysroot {
+            Some(root) => fs::read_to_string(crate::snapshot::resolve_in_sysroot(Some(root), &rel))
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty()),
+            None => read_line_trimmed(&rel),
+        }
+    };
+    if let Some(op) = read_rel("operstate") {
         if op == "up" {
             return true;
         }
@@ -142,15 +153,21 @@ pub(super) fn netdev_is_up(ifname: &str, require_running: bool) -> bool {
             return false;
         }
     }
-    if read_i32_file(&format!("/sys/class/net/{ifname}/carrier"), -1) == 1 {
-        return true;
+    if let Some(car) = read_rel("carrier") {
+        if car.parse::<i32>().unwrap_or(-1) == 1 {
+            return true;
+        }
     }
-    if let Some(fl_s) = read_line_trimmed(&format!("/sys/class/net/{ifname}/flags")) {
+    if let Some(fl_s) = read_rel("flags") {
         let fl = u64::from_str_radix(fl_s.trim_start_matches("0x"), 16).unwrap_or(0);
         let mask = if require_running { 0x41 } else { 0x01 };
         return (fl & mask) == mask;
     }
     false
+}
+
+pub(super) fn netdev_is_up(ifname: &str, require_running: bool) -> bool {
+    netdev_is_up_in(None, ifname, require_running)
 }
 
 fn read_autorate_rtt() -> Option<f64> {
@@ -244,9 +261,70 @@ fn wan_cand_better(a: &WanCand, b: &WanCand) -> bool {
     a.name < b.name
 }
 
+/// Monotonic multi-peer delta accumulator: absorbs newly added peers or counter
+/// resets with zero delta so rate/history rings never emit false multi-Gbps spikes
+/// or wipe rolling history when secondary WAN lines join or leave.
+#[derive(Default)]
+struct PeerDeltaAccumulator {
+    prev: Vec<(String, u64, u64)>,
+    cum_rx: u64,
+    cum_tx: u64,
+}
+
+impl PeerDeltaAccumulator {
+    fn reset(&mut self, peers: &[(&str, u64, u64)]) {
+        self.prev.clear();
+        for &(name, rx, tx) in peers {
+            self.prev.push((name.to_string(), rx, tx));
+        }
+        self.cum_rx = 0;
+        self.cum_tx = 0;
+    }
+
+    fn shares_any_peer(&self, peers: &[(&str, u64, u64)]) -> bool {
+        peers
+            .iter()
+            .any(|(name, _, _)| self.prev.iter().any(|(p, _, _)| p == name))
+    }
+
+    fn step(&mut self, peers: &[(&str, u64, u64)]) -> (u64, u64) {
+        let mut dr = 0u64;
+        let mut dt = 0u64;
+        for &(name, rx, tx) in peers {
+            if let Some(&(_, pr, pt)) = self.prev.iter().find(|(n, _, _)| n == name) {
+                if rx >= pr && tx >= pt {
+                    dr = dr.saturating_add(rx - pr);
+                    dt = dt.saturating_add(tx - pt);
+                }
+            }
+        }
+        let unchanged = self.prev.len() == peers.len()
+            && self
+                .prev
+                .iter()
+                .zip(peers.iter())
+                .all(|((pn, _, _), &(cn, _, _))| pn == cn);
+        if unchanged {
+            for (slot, &(_, rx, tx)) in self.prev.iter_mut().zip(peers.iter()) {
+                slot.1 = rx;
+                slot.2 = tx;
+            }
+        } else {
+            self.prev.clear();
+            for &(name, rx, tx) in peers {
+                self.prev.push((name.to_string(), rx, tx));
+            }
+        }
+        self.cum_rx = self.cum_rx.saturating_add(dr);
+        self.cum_tx = self.cum_tx.saturating_add(dt);
+        (self.cum_rx, self.cum_tx)
+    }
+}
+
 #[derive(Default)]
 struct HomeWanRateState {
     ifname: String,
+    acc: PeerDeltaAccumulator,
     hist: VecDeque<(u64, u64, u64)>, // (ts_ms, rx_bytes, tx_bytes)
     w_rx: VecDeque<u64>,
     w_tx: VecDeque<u64>,
@@ -267,11 +345,10 @@ impl HomeWanRateState {
         self.tx_bps = seed_tx;
     }
 
-    fn sample(
+    fn sample_peers(
         &mut self,
         ifname: &str,
-        rx: u64,
-        tx: u64,
+        peers: &[(&str, u64, u64)],
         now_ms: u64,
         seed_rx: u64,
         seed_tx: u64,
@@ -282,22 +359,22 @@ impl HomeWanRateState {
         const STALE_MS: u64 = 30_000;
         const PRUNE_MS: u64 = 20_000;
 
-        if self.hist.is_empty() || self.ifname != ifname {
-            self.reset(ifname, rx, tx, now_ms, seed_rx, seed_tx);
+        if self.hist.is_empty() || (self.ifname != ifname && !self.acc.shares_any_peer(peers)) {
+            self.acc.reset(peers);
+            self.reset(ifname, 0, 0, now_ms, seed_rx, seed_tx);
             return (self.rx_bps, self.tx_bps);
         }
-        let &(last_ts, last_rx, last_tx) = self.hist.back().unwrap();
-        if now_ms < last_ts
-            || now_ms.saturating_sub(last_ts) > STALE_MS
-            || rx < last_rx
-            || tx < last_tx
-        {
-            self.reset(ifname, rx, tx, now_ms, 0, 0);
+        let last_ts = self.hist.back().unwrap().0;
+        if now_ms < last_ts || now_ms.saturating_sub(last_ts) > STALE_MS {
+            self.acc.reset(peers);
+            self.reset(ifname, 0, 0, now_ms, 0, 0);
             return (0, 0);
         }
         if now_ms.saturating_sub(last_ts) < MIN_DT_MS {
             return (self.rx_bps, self.tx_bps);
         }
+        self.ifname = ifname.to_string();
+        let (rx, tx) = self.acc.step(peers);
         if self.hist.len() >= 16 {
             self.hist.pop_front();
         }
@@ -451,19 +528,51 @@ fn unquote_uci_tok(tok: &str) -> &str {
     }
 }
 
-/// Parse configured WAN devices (`option`/`list` `device` or `ifname`) from `/etc/config/network`
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct UciWanBindings {
+    pub wan_devs: Vec<String>,
+    pub non_pppoe_wan_devs: Vec<String>,
+    pub pppoe_bindings: Vec<(String, String)>,
+}
+
+/// Parse configured WAN devices and PPPoE lower-device bindings from `/etc/config/network`
 /// across `config interface 'wan'` (and numbered/suffixed WAN sections such as `wan6`, `wan1`).
-fn parse_uci_wan_devices(network_uci: &str) -> Vec<String> {
-    let mut out: Vec<String> = Vec::new();
+pub(crate) fn parse_uci_wan_bindings(network_uci: &str) -> UciWanBindings {
+    let mut out = UciWanBindings::default();
+    let mut cur_name = String::new();
+    let mut cur_proto = String::new();
     let mut in_wan = false;
     let mut sec_disabled = false;
     let mut sec_devs: Vec<String> = Vec::new();
 
-    let flush = |in_wan: bool, sec_disabled: bool, sec_devs: &mut Vec<String>, out: &mut Vec<String>| {
+    let flush = |in_wan: bool,
+                 sec_disabled: bool,
+                 cur_name: &str,
+                 cur_proto: &str,
+                 sec_devs: &mut Vec<String>,
+                 out: &mut UciWanBindings| {
         if in_wan && !sec_disabled {
+            let is_pppoe = cur_proto.eq_ignore_ascii_case("pppoe");
+            let is_v6_or_none = cur_proto.eq_ignore_ascii_case("none")
+                || cur_proto.eq_ignore_ascii_case("dhcpv6")
+                || cur_name == "wan6"
+                || cur_name.ends_with("_6")
+                || (cur_name.ends_with('6') && cur_proto.eq_ignore_ascii_case("dhcpv6"));
+            let ppp_if = format!("pppoe-{cur_name}");
             for d in sec_devs.drain(..) {
-                if !out.iter().any(|e| e == &d) {
-                    out.push(d);
+                if !out.wan_devs.iter().any(|e| e == &d) {
+                    out.wan_devs.push(d.clone());
+                }
+                if is_pppoe {
+                    if !out
+                        .pppoe_bindings
+                        .iter()
+                        .any(|(p, ld)| p == &ppp_if && ld == &d)
+                    {
+                        out.pppoe_bindings.push((ppp_if.clone(), d));
+                    }
+                } else if !is_v6_or_none && !out.non_pppoe_wan_devs.iter().any(|e| e == &d) {
+                    out.non_pppoe_wan_devs.push(d);
                 }
             }
         } else {
@@ -481,18 +590,28 @@ fn parse_uci_wan_devices(network_uci: &str) -> Vec<String> {
             continue;
         };
         if kw == "config" {
-            flush(in_wan, sec_disabled, &mut sec_devs, &mut out);
+            flush(
+                in_wan,
+                sec_disabled,
+                &cur_name,
+                &cur_proto,
+                &mut sec_devs,
+                &mut out,
+            );
             in_wan = false;
             sec_disabled = false;
+            cur_name.clear();
+            cur_proto.clear();
             let stype = parts.next().map(unquote_uci_tok).unwrap_or("");
             let sname = parts.next().map(unquote_uci_tok).unwrap_or("");
             if stype == "interface"
-                && (sname == "wan"
-                    || sname.starts_with("wan_")
-                    || (sname.starts_with("wan")
-                        && sname[3..].chars().all(|c| c.is_ascii_digit())))
+                && sname.starts_with("wan")
+                && sname != "wan_bridge"
+                && sname != "wan6"
+                && !sname.ends_with("_6")
             {
                 in_wan = true;
+                cur_name = sname.to_string();
             }
             continue;
         }
@@ -511,6 +630,8 @@ fn parse_uci_wan_devices(network_uci: &str) -> Vec<String> {
         let val = unquote_uci_tok(val_raw);
         if key == "disabled" && matches!(val, "1" | "true" | "yes" | "on") {
             sec_disabled = true;
+        } else if key == "proto" {
+            cur_proto = val.to_string();
         } else if key == "device" || key == "ifname" {
             for tok in val.split_ascii_whitespace() {
                 let dev = unquote_uci_tok(tok);
@@ -524,8 +645,20 @@ fn parse_uci_wan_devices(network_uci: &str) -> Vec<String> {
             }
         }
     }
-    flush(in_wan, sec_disabled, &mut sec_devs, &mut out);
+    flush(
+        in_wan,
+        sec_disabled,
+        &cur_name,
+        &cur_proto,
+        &mut sec_devs,
+        &mut out,
+    );
     out
+}
+
+#[cfg(test)]
+fn parse_uci_wan_devices(network_uci: &str) -> Vec<String> {
+    parse_uci_wan_bindings(network_uci).wan_devs
 }
 
 /// Scan `/proc/net/route` and return `(iface -> best_metric)` for all active IPv4 default routes.
@@ -663,15 +796,15 @@ fn is_physical_wan(
     is_physical_wan_in(None, name, uci_wan_devs, default_routes, "")
 }
 
-fn select_home_wan_cand_in(
+fn select_home_wan_cands_with_bindings(
     sysroot: Option<&Path>,
     dev_text: &str,
     route_text: &str,
     route6_text: &str,
     network_uci: &str,
+    bindings: &UciWanBindings,
     is_up_fn: impl Fn(&str) -> bool,
-) -> Option<WanCand> {
-    let uci_wan_devs = parse_uci_wan_devices(network_uci);
+) -> Vec<WanCand> {
     let mut default_routes = parse_default_route_devs(route_text);
     for (dev, metric) in parse_default_route_devs_v6(route6_text) {
         default_routes
@@ -693,7 +826,8 @@ fn select_home_wan_cand_in(
         if name.is_empty() || cands.len() >= 24 {
             continue;
         }
-        let phys_wan = is_physical_wan_in(sysroot, name, &uci_wan_devs, &default_routes, network_uci);
+        let phys_wan =
+            is_physical_wan_in(sysroot, name, &bindings.wan_devs, &default_routes, network_uci);
         let (kind, dial_idx) = if name == "pppoe-wan" {
             (1u8, 0u32)
         } else if let Some(d) = name.strip_prefix("pppoe-wan") {
@@ -763,6 +897,28 @@ fn select_home_wan_cand_in(
         });
     }
 
+    cands
+}
+
+#[cfg(test)]
+fn select_home_wan_cand_in(
+    sysroot: Option<&Path>,
+    dev_text: &str,
+    route_text: &str,
+    route6_text: &str,
+    network_uci: &str,
+    is_up_fn: impl Fn(&str) -> bool,
+) -> Option<WanCand> {
+    let bindings = parse_uci_wan_bindings(network_uci);
+    let cands = select_home_wan_cands_with_bindings(
+        sysroot,
+        dev_text,
+        route_text,
+        route6_text,
+        network_uci,
+        &bindings,
+        is_up_fn,
+    );
     let mut best: Option<WanCand> = None;
     for c in cands {
         if best.as_ref().map_or(true, |b| wan_cand_better(&c, b)) {
@@ -772,6 +928,141 @@ fn select_home_wan_cand_in(
     best
 }
 
+struct HomeWanSelection {
+    primary: WanCand,
+    peers: Vec<(String, u64, u64)>,
+}
+
+/// Select the primary home WAN and aggregate active routed WAN peers across both homogeneous
+/// multi-dial (`pppoe-wan` + `pppoe-wan2`) and heterogeneous multi-WAN (`pppoe-wan` + `lan2` DHCP,
+/// including policy-routed secondary WANs outside the `main` table) without double-counting
+/// underlying PPPoE bearer devices or parent VLAN interfaces.
+fn select_home_wan_aggregate_detail_in(
+    sysroot: Option<&Path>,
+    dev_text: &str,
+    route_text: &str,
+    route6_text: &str,
+    network_uci: &str,
+    is_up_fn: impl Fn(&str) -> bool,
+) -> Option<HomeWanSelection> {
+    let bindings = parse_uci_wan_bindings(network_uci);
+    let cands = select_home_wan_cands_with_bindings(
+        sysroot,
+        dev_text,
+        route_text,
+        route6_text,
+        network_uci,
+        &bindings,
+        is_up_fn,
+    );
+    let mut best: Option<WanCand> = None;
+    for c in &cands {
+        if best.as_ref().map_or(true, |b| wan_cand_better(c, b)) {
+            best = Some(c.clone());
+        }
+    }
+    let mut primary = best?;
+    if !primary.up {
+        let p = (primary.name.clone(), primary.rx_bytes, primary.tx_bytes);
+        return Some(HomeWanSelection {
+            primary,
+            peers: vec![p],
+        });
+    }
+
+    let active_pppoe_names: Vec<&str> = cands
+        .iter()
+        .filter(|c| c.up && c.kind != 0)
+        .map(|c| c.name.as_str())
+        .collect();
+    let mut covered_lower: Vec<String> = Vec::new();
+    for pname in &active_pppoe_names {
+        for (b_ppp, lower) in &bindings.pppoe_bindings {
+            if b_ppp == pname {
+                covered_lower.push(lower.clone());
+                if let Some((base, _)) = lower.split_once('.') {
+                    covered_lower.push(base.to_string());
+                }
+            }
+        }
+    }
+
+    let raw_peers: Vec<&WanCand> = cands
+        .iter()
+        .filter(|c| {
+            if !c.up {
+                return false;
+            }
+            if c.name == primary.name {
+                return true;
+            }
+            if c.kind != 0 {
+                return true;
+            }
+            if covered_lower.iter().any(|l| l == &c.name) {
+                return false;
+            }
+            let is_explicit_non_pppoe =
+                bindings.non_pppoe_wan_devs.iter().any(|d| d == &c.name);
+            let is_pon_bearer = c.name == "pon"
+                || c.name.starts_with("pon.")
+                || c.name == "pon0"
+                || c.name.starts_with("pon0.");
+            if !active_pppoe_names.is_empty() && is_pon_bearer && !is_explicit_non_pppoe {
+                return false;
+            }
+            c.has_default || is_explicit_non_pppoe
+        })
+        .collect();
+
+    let mut peers: Vec<(String, u64, u64)> = Vec::new();
+    let mut total_rx: u64 = 0;
+    let mut total_tx: u64 = 0;
+    for c in &raw_peers {
+        let has_vlan_child = raw_peers.iter().any(|o| {
+            o.name.len() > c.name.len() + 1
+                && o.name.starts_with(&c.name)
+                && o.name.as_bytes()[c.name.len()] == b'.'
+        });
+        if has_vlan_child {
+            continue;
+        }
+        total_rx = total_rx.saturating_add(c.rx_bytes);
+        total_tx = total_tx.saturating_add(c.tx_bytes);
+        peers.push((c.name.clone(), c.rx_bytes, c.tx_bytes));
+    }
+
+    if peers.len() > 1 {
+        primary.rx_bytes = total_rx;
+        primary.tx_bytes = total_tx;
+    } else if peers.is_empty() {
+        peers.push((primary.name.clone(), primary.rx_bytes, primary.tx_bytes));
+    }
+
+    Some(HomeWanSelection { primary, peers })
+}
+
+#[cfg(test)]
+fn select_home_wan_aggregate_in(
+    sysroot: Option<&Path>,
+    dev_text: &str,
+    route_text: &str,
+    route6_text: &str,
+    network_uci: &str,
+    is_up_fn: impl Fn(&str) -> bool,
+) -> Option<WanCand> {
+    select_home_wan_aggregate_detail_in(
+        sysroot,
+        dev_text,
+        route_text,
+        route6_text,
+        network_uci,
+        is_up_fn,
+    )
+    .map(|sel| sel.primary)
+}
+
+#[cfg(test)]
 fn select_home_wan_cand(
     dev_text: &str,
     route_text: &str,
@@ -788,17 +1079,37 @@ pub(super) fn read_home_wan(snap: Option<&zte_pon_shm>, now_ms: u64) -> (String,
     let rt6_text = fs::read_to_string("/proc/net/ipv6_route").unwrap_or_default();
     let network_uci = fs::read_to_string("/etc/config/network").unwrap_or_default();
 
-    let Some(b) = select_home_wan_cand_in(None, &dev_text, &rt_text, &rt6_text, &network_uci, |n| netdev_is_up(n, true))
-    else {
+    let Some(sel) = select_home_wan_aggregate_detail_in(
+        None,
+        &dev_text,
+        &rt_text,
+        &rt6_text,
+        &network_uci,
+        |n| netdev_is_up(n, true),
+    ) else {
         return (String::new(), false, false, 0, 0, 0, 0, read_autorate_rtt());
     };
+    let b = sel.primary;
+    let peer_refs: Vec<(&str, u64, u64)> = sel
+        .peers
+        .iter()
+        .map(|(n, rx, tx)| (n.as_str(), *rx, *tx))
+        .collect();
     let (seed_rx, seed_tx) = snap
-        .and_then(|s| {
+        .map(|s| {
             let count = (s.port_count as usize).min(ZTE_PON_SHM_MAX_PORTS).max(1);
-            s.ports[..count]
-                .iter()
-                .find(|p| p.present != 0 && cstr_from_buf(&p.name) == b.name)
-                .map(|p| (p.rx_bps, p.tx_bps))
+            let mut sr = 0u64;
+            let mut st = 0u64;
+            for p in &s.ports[..count] {
+                if p.present != 0 {
+                    let pname = cstr_from_buf(&p.name);
+                    if peer_refs.iter().any(|&(n, _, _)| n == pname) {
+                        sr = sr.saturating_add(p.rx_bps);
+                        st = st.saturating_add(p.tx_bps);
+                    }
+                }
+            }
+            (sr, st)
         })
         .unwrap_or((0, 0));
 
@@ -807,7 +1118,7 @@ pub(super) fn read_home_wan(snap: Option<&zte_pon_shm>, now_ms: u64) -> (String,
         .get_or_init(|| Mutex::new(HomeWanRateState::default()))
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .sample(&b.name, b.rx_bytes, b.tx_bytes, now_ms, seed_rx, seed_tx);
+        .sample_peers(&b.name, &peer_refs, now_ms, seed_rx, seed_tx);
 
     (
         b.name,
@@ -1129,10 +1440,14 @@ pub fn fetch_live_iface_addrs(sysroot: Option<&Path>) -> BTreeMap<String, LiveIf
 }
 
 const WAN_SELECT_CACHE_TTL_MS: u64 = 10_000;
+const MAX_WAN_RING_PEERS: usize = 8;
 
 /// Pure sysfs 1 Hz WAN throughput ring buffer (90 seconds, zero forks, zero NAND writes).
 struct WanHistoryRing {
     last_dev: String,
+    cached_peers: [([u8; 24], usize); MAX_WAN_RING_PEERS],
+    cached_peer_count: usize,
+    acc: PeerDeltaAccumulator,
     selected_ms: u64,
     last_ms: u64,
     last_rx: u64,
@@ -1265,6 +1580,9 @@ fn wan_ring() -> &'static Mutex<WanHistoryRing> {
     RING.get_or_init(|| {
         Mutex::new(WanHistoryRing {
             last_dev: String::new(),
+            cached_peers: [([0u8; 24], 0); MAX_WAN_RING_PEERS],
+            cached_peer_count: 0,
+            acc: PeerDeltaAccumulator::default(),
             selected_ms: 0,
             last_ms: 0,
             last_rx: 0,
@@ -1277,97 +1595,242 @@ fn wan_ring() -> &'static Mutex<WanHistoryRing> {
 pub(super) fn invalidate_wan_selection_cache() {
     if let Ok(mut g) = wan_ring().lock() {
         g.selected_ms = 0;
+        g.cached_peer_count = 0;
     }
 }
 
-fn record_wan_ring_sample(g: &mut WanHistoryRing, dev: &str, rx: u64, tx: u64, now_ms: u64, ts: u64) {
-    if g.last_dev == dev && g.last_ms > 0 && now_ms > g.last_ms {
-        let dt_ms = now_ms - g.last_ms;
-        if rx < g.last_rx || tx < g.last_tx || dt_ms > 5000 {
-            // Lost a sample or the interface restarted: never replay the old rate.
-            g.samples.clear();
-        } else if dt_ms >= 250 {
-            // Store bits per second (bytes * 8000 / dt_ms) to match home wan.rx_bps/tx_bps!
-            let rx_bps = rx.saturating_sub(g.last_rx).saturating_mul(8000) / dt_ms;
-            let tx_bps = tx.saturating_sub(g.last_tx).saturating_mul(8000) / dt_ms;
-            if g.samples.len() >= 90 {
-                g.samples.pop_front();
-            }
-            g.samples.push_back((ts, rx_bps, tx_bps));
-        }
-    } else if g.last_dev != dev {
-        g.samples.clear();
-        g.last_dev.clear();
-        g.last_dev.push_str(dev);
-    }
-    g.last_ms = now_ms;
-    g.last_rx = rx;
-    g.last_tx = tx;
-}
-
-/// Sample one 1 Hz WAN throughput point directly from the active primary WAN interface.
-/// Caches the selected primary WAN netdev name for 10 seconds (`WAN_SELECT_CACHE_TTL_MS`)
-/// so the intermediate 9 ticks read `/sys/class/net/<wan>/statistics/{rx,tx}_bytes` via
-/// pure stack buffers with ZERO `/etc/config/network` flash reads and ZERO heap allocations.
-pub fn sample_wan_throughput_tick(sysroot: Option<&Path>) {
-    if sysroot.is_some() {
+fn cache_ring_peers(g: &mut WanHistoryRing, peers: &[(&str, u64, u64)]) {
+    if peers.is_empty() || peers.len() > MAX_WAN_RING_PEERS {
+        g.cached_peer_count = 0;
         return;
     }
-    let now_ms = monotonic_ms();
-    let mut cached_buf = [0u8; 24];
-    let mut cached_len = 0usize;
+    let mut n = 0usize;
+    for &(name, _, _) in peers {
+        let b = name.as_bytes();
+        if b.is_empty() || b.len() > 24 {
+            g.cached_peer_count = 0;
+            return;
+        }
+        g.cached_peers[n].0 = [0u8; 24];
+        g.cached_peers[n].0[..b.len()].copy_from_slice(b);
+        g.cached_peers[n].1 = b.len();
+        n += 1;
+    }
+    g.cached_peer_count = n;
+}
+
+fn record_wan_ring_samples(
+    g: &mut WanHistoryRing,
+    primary: &str,
+    peers: &[(&str, u64, u64)],
+    now_ms: u64,
+    ts: u64,
+) {
+    if g.last_ms == 0 {
+        g.acc.reset(peers);
+        g.last_dev.clear();
+        g.last_dev.push_str(primary);
+        g.last_ms = now_ms;
+        g.last_rx = 0;
+        g.last_tx = 0;
+        return;
+    }
+    let dt_ms = now_ms.saturating_sub(g.last_ms);
+    if dt_ms > 5000 {
+        // Long sampling gap: discard stale history and re-anchor cleanly.
+        g.samples.clear();
+        g.acc.reset(peers);
+        g.last_dev.clear();
+        g.last_dev.push_str(primary);
+        g.last_ms = now_ms;
+        g.last_rx = 0;
+        g.last_tx = 0;
+        return;
+    }
+    if dt_ms < 250 {
+        return;
+    }
+    let (cum_rx, cum_tx) = g.acc.step(peers);
+    let rx_bps = cum_rx.saturating_sub(g.last_rx).saturating_mul(8000) / dt_ms;
+    let tx_bps = cum_tx.saturating_sub(g.last_tx).saturating_mul(8000) / dt_ms;
+    if g.samples.len() >= 90 {
+        g.samples.pop_front();
+    }
+    g.samples.push_back((ts, rx_bps, tx_bps));
+    g.last_dev.clear();
+    g.last_dev.push_str(primary);
+    g.last_ms = now_ms;
+    g.last_rx = cum_rx;
+    g.last_tx = cum_tx;
+}
+
+fn read_netdev_bytes_in(sysroot: Option<&Path>, dev: &str) -> Option<(u64, u64)> {
+    match sysroot {
+        None => read_netdev_bytes(dev),
+        Some(root) => {
+            let rx_s = fs::read_to_string(crate::snapshot::resolve_in_sysroot(
+                Some(root),
+                &format!("/sys/class/net/{dev}/statistics/rx_bytes"),
+            ))
+            .ok()?;
+            let tx_s = fs::read_to_string(crate::snapshot::resolve_in_sysroot(
+                Some(root),
+                &format!("/sys/class/net/{dev}/statistics/tx_bytes"),
+            ))
+            .ok()?;
+            let rx = rx_s.trim().parse::<u64>().ok()?;
+            let tx = tx_s.trim().parse::<u64>().ok()?;
+            Some((rx, tx))
+        }
+    }
+}
+
+fn netdev_is_up_fast_in(sysroot: Option<&Path>, dev: &str) -> bool {
+    match sysroot {
+        None => netdev_is_up_stack(dev),
+        Some(_) => netdev_is_up_in(sysroot, dev, true),
+    }
+}
+
+fn sample_wan_throughput_tick_in(
+    ring: &Mutex<WanHistoryRing>,
+    sysroot: Option<&Path>,
+    now_ms: u64,
+    ts: u64,
+) {
+    let mut primary_buf = [0u8; 24];
+    let mut primary_len = 0usize;
+    let mut peers_buf = [([0u8; 24], 0usize); MAX_WAN_RING_PEERS];
+    let mut peer_count = 0usize;
     let mut cache_fresh = false;
     {
-        let g = wan_ring().lock().unwrap_or_else(|e| e.into_inner());
+        let g = ring.lock().unwrap_or_else(|e| e.into_inner());
         if g.selected_ms != 0 && now_ms.saturating_sub(g.selected_ms) < WAN_SELECT_CACHE_TTL_MS {
             cache_fresh = true;
-            let b = g.last_dev.as_bytes();
-            if !b.is_empty() && b.len() <= cached_buf.len() {
-                cached_buf[..b.len()].copy_from_slice(b);
-                cached_len = b.len();
+            let pb = g.last_dev.as_bytes();
+            if !pb.is_empty() && pb.len() <= primary_buf.len() {
+                primary_buf[..pb.len()].copy_from_slice(pb);
+                primary_len = pb.len();
+            }
+            if g.cached_peer_count > 0 && g.cached_peer_count <= MAX_WAN_RING_PEERS {
+                peer_count = g.cached_peer_count;
+                peers_buf[..peer_count].copy_from_slice(&g.cached_peers[..peer_count]);
             }
         }
     }
 
     if cache_fresh {
-        if cached_len == 0 {
+        if primary_len == 0 && peer_count == 0 {
             return;
         }
-        if let Ok(cdev) = std::str::from_utf8(&cached_buf[..cached_len]) {
-            if netdev_is_up_stack(cdev) {
-                if let Some((rx, tx)) = read_netdev_bytes(cdev) {
-                    let ts = realtime_sec();
-                    let mut g = wan_ring().lock().unwrap_or_else(|e| e.into_inner());
-                    record_wan_ring_sample(&mut g, cdev, rx, tx, now_ms, ts);
+        if primary_len > 0 && peer_count > 0 {
+            if let Ok(primary_name) = std::str::from_utf8(&primary_buf[..primary_len]) {
+                let mut stack_vals: [(&str, u64, u64); MAX_WAN_RING_PEERS] =
+                    [("", 0, 0); MAX_WAN_RING_PEERS];
+                let mut all_ok = true;
+                for i in 0..peer_count {
+                    let len = peers_buf[i].1;
+                    let Ok(pname) = std::str::from_utf8(&peers_buf[i].0[..len]) else {
+                        all_ok = false;
+                        break;
+                    };
+                    if !netdev_is_up_fast_in(sysroot, pname) {
+                        all_ok = false;
+                        break;
+                    }
+                    let Some((rx, tx)) = read_netdev_bytes_in(sysroot, pname) else {
+                        all_ok = false;
+                        break;
+                    };
+                    stack_vals[i] = (pname, rx, tx);
+                }
+                if all_ok {
+                    let mut g = ring.lock().unwrap_or_else(|e| e.into_inner());
+                    record_wan_ring_samples(
+                        &mut g,
+                        primary_name,
+                        &stack_vals[..peer_count],
+                        now_ms,
+                        ts,
+                    );
                     return;
                 }
             }
         }
     }
 
-    let dev_text = fs::read_to_string("/proc/net/dev").unwrap_or_default();
-    let rt_text = fs::read_to_string("/proc/net/route").unwrap_or_default();
-    let rt6_text = fs::read_to_string("/proc/net/ipv6_route").unwrap_or_default();
-    let net_uci = fs::read_to_string("/etc/config/network").unwrap_or_default();
-    let selected: Option<(String, u64, u64)> = if let Some(cand) =
-        select_home_wan_cand(&dev_text, &rt_text, &rt6_text, &net_uci, |n| netdev_is_up(n, true))
+    let read_proc = |rel: &str| -> String {
+        match sysroot {
+            Some(root) => {
+                fs::read_to_string(crate::snapshot::resolve_in_sysroot(Some(root), rel))
+                    .unwrap_or_default()
+            }
+            None => fs::read_to_string(rel).unwrap_or_default(),
+        }
+    };
+    let dev_text = read_proc("/proc/net/dev");
+    let rt_text = read_proc("/proc/net/route");
+    let rt6_text = read_proc("/proc/net/ipv6_route");
+    let net_uci = read_proc("/etc/config/network");
+    let selected: Option<HomeWanSelection> = if let Some(sel) =
+        select_home_wan_aggregate_detail_in(sysroot, &dev_text, &rt_text, &rt6_text, &net_uci, |n| {
+            netdev_is_up_in(sysroot, n, true)
+        })
     {
-        Some((cand.name, cand.rx_bytes, cand.tx_bytes))
-    } else if netdev_is_up("pppoe-wan", true) {
-        read_netdev_bytes("pppoe-wan").map(|(r, t)| ("pppoe-wan".to_string(), r, t))
+        Some(sel)
+    } else if netdev_is_up_in(sysroot, "pppoe-wan", true) {
+        read_netdev_bytes_in(sysroot, "pppoe-wan").map(|(r, t)| HomeWanSelection {
+            primary: WanCand {
+                name: "pppoe-wan".to_string(),
+                rx_bytes: r,
+                tx_bytes: t,
+                up: true,
+                ..Default::default()
+            },
+            peers: vec![("pppoe-wan".to_string(), r, t)],
+        })
+    } else if netdev_is_up_in(sysroot, "pon", true) {
+        read_netdev_bytes_in(sysroot, "pon").map(|(r, t)| HomeWanSelection {
+            primary: WanCand {
+                name: "pon".to_string(),
+                rx_bytes: r,
+                tx_bytes: t,
+                up: true,
+                ..Default::default()
+            },
+            peers: vec![("pon".to_string(), r, t)],
+        })
     } else {
-        read_netdev_bytes("pon").map(|(r, t)| ("pon".to_string(), r, t))
+        None
     };
 
-    let sample_ms = monotonic_ms();
-    let ts = realtime_sec();
-    let mut g = wan_ring().lock().unwrap_or_else(|e| e.into_inner());
+    let sample_ms = if sysroot.is_some() { now_ms } else { monotonic_ms() };
+    let sample_ts = if sysroot.is_some() { ts } else { realtime_sec() };
+    let mut g = ring.lock().unwrap_or_else(|e| e.into_inner());
     g.selected_ms = sample_ms.max(1);
-    if let Some((dev, rx, tx)) = selected {
-        record_wan_ring_sample(&mut g, &dev, rx, tx, sample_ms, ts);
+    if let Some(sel) = selected.filter(|s| s.primary.up) {
+        let peer_refs: Vec<(&str, u64, u64)> = sel
+            .peers
+            .iter()
+            .map(|(n, rx, tx)| (n.as_str(), *rx, *tx))
+            .collect();
+        cache_ring_peers(&mut g, &peer_refs);
+        record_wan_ring_samples(&mut g, &sel.primary.name, &peer_refs, sample_ms, sample_ts);
     } else {
         g.last_dev.clear();
+        g.cached_peer_count = 0;
     }
+}
+
+/// Sample one 1 Hz WAN throughput point directly from all active WAN peers.
+/// Caches the selected primary WAN name + peer list for 10 seconds (`WAN_SELECT_CACHE_TTL_MS`)
+/// so the intermediate 9 ticks read `/sys/class/net/<peer>/statistics/{rx,tx}_bytes` via
+/// pure stack buffers with ZERO `/etc/config/network` flash reads and ZERO heap allocations.
+pub fn sample_wan_throughput_tick(sysroot: Option<&Path>) {
+    if sysroot.is_some() {
+        return;
+    }
+    sample_wan_throughput_tick_in(wan_ring(), None, monotonic_ms(), realtime_sec());
 }
 
 /// Private selection hint for the recorder. Never exported as an interface name.
@@ -1854,10 +2317,15 @@ pub fn fetch_latency_radar_json(sysroot: Option<&Path>) -> String {
         let rt_text = fs::read_to_string("/proc/net/route").unwrap_or_default();
         let rt6_text = fs::read_to_string("/proc/net/ipv6_route").unwrap_or_default();
         let net_uci = fs::read_to_string("/etc/config/network").unwrap_or_default();
-        let primary_wan = select_home_wan_cand(&dev_text, &rt_text, &rt6_text, &net_uci, |n| {
-            netdev_is_up(n, true)
-        })
-        .map(|c| c.name);
+        let primary_wan = select_home_wan_aggregate_detail_in(
+            None,
+            &dev_text,
+            &rt_text,
+            &rt6_text,
+            &net_uci,
+            |n| netdev_is_up(n, true),
+        )
+        .map(|s| s.primary.name);
         let wan_gw = primary_wan
             .as_deref()
             .and_then(|ifn| addrs.get(ifn))
@@ -2309,6 +2777,336 @@ eth0\t00000000\t0101A8C0\t0003\t0\t0\t0\t00000000\t0\t0\t0
         let out = probe_icmp_targets_once(&specs, 120);
         assert_eq!(out.len(), 3);
         assert!(out[2].2.is_none());
+    }
+
+    #[test]
+    fn multiwan_home_aggregate_sums_active_pppoe_peers_without_double_counting_phys() {
+        let dev = "\
+ face |bytes    packets errs drop fifo frame compressed multicast|bytes    packets errs drop fifo colls carrier compressed
+   pon: 900000 900 0 0 0 0 0 0 400000 400 0 0 0 0 0 0
+  lan2: 600000 600 0 0 0 0 0 0 300000 300 0 0 0 0 0 0
+  lan3: 500000 500 0 0 0 0 0 0 200000 200 0 0 0 0 0 0
+pppoe-wan: 800000 800 0 0 0 0 0 0 350000 350 0 0 0 0 0 0
+pppoe-wan2: 550000 550 0 0 0 0 0 0 250000 250 0 0 0 0 0 0
+pppoe-wan3: 450000 450 0 0 0 0 0 0 150000 150 0 0 0 0 0 0
+";
+        let rt = "\
+Iface\tDestination\tGateway\tFlags\tRefCnt\tUse\tMetric\tMask\tMTU\tWindow\tIRTT
+pppoe-wan\t00000000\t01006464\t0003\t0\t0\t10\t00000000\t0\t0\t0
+pppoe-wan2\t00000000\t01006464\t0003\t0\t0\t20\t00000000\t0\t0\t0
+pppoe-wan3\t00000000\t01006464\t0003\t0\t0\t30\t00000000\t0\t0\t0
+";
+        let agg = select_home_wan_aggregate_in(None, dev, rt, "", "", |n| {
+            matches!(n, "pon" | "lan2" | "lan3" | "pppoe-wan" | "pppoe-wan2")
+        })
+        .expect("aggregate active pppoe peers");
+        assert_eq!(agg.name, "pppoe-wan");
+        assert_eq!(agg.rx_bytes, 800_000 + 550_000);
+        assert_eq!(agg.tx_bytes, 350_000 + 250_000);
+
+        let agg3 = select_home_wan_aggregate_in(None, dev, rt, "", "", |_| true)
+            .expect("aggregate 3 pppoe peers");
+        assert_eq!(agg3.rx_bytes, 800_000 + 550_000 + 450_000);
+        assert_eq!(agg3.tx_bytes, 350_000 + 250_000 + 150_000);
+    }
+
+    #[test]
+    fn multiwan_aggregate_covers_hybrid_pppoe_dhcp_policy_routes_and_excludes_bearers() {
+        let uci = "\
+config interface 'wan'
+\toption device 'pon.41'
+\toption proto 'pppoe'
+
+config interface 'wan2'
+\toption device 'lan2'
+\toption proto 'dhcp'
+";
+        let dev = "\
+ face |bytes    packets errs drop fifo frame compressed multicast|bytes    packets errs drop fifo colls carrier compressed
+   pon: 999999 900 0 0 0 0 0 0 888888 400 0 0 0 0 0 0
+pon.41: 950000 850 0 0 0 0 0 0 850000 380 0 0 0 0 0 0
+  lan2: 600000 600 0 0 0 0 0 0 300000 300 0 0 0 0 0 0
+pppoe-wan: 800000 800 0 0 0 0 0 0 350000 350 0 0 0 0 0 0
+pppoe-wan3: 450000 450 0 0 0 0 0 0 150000 150 0 0 0 0 0 0
+";
+        // Only pppoe-wan is in main routing table; lan2 & pppoe-wan3 live in mwan_isp tables 202/203
+        let rt = "\
+Iface\tDestination\tGateway\tFlags\tRefCnt\tUse\tMetric\tMask\tMTU\tWindow\tIRTT
+pppoe-wan\t00000000\t01006464\t0003\t0\t0\t10\t00000000\t0\t0\t0
+";
+        let sel = select_home_wan_aggregate_detail_in(None, dev, rt, "", uci, |n| {
+            matches!(n, "pon" | "pon.41" | "lan2" | "pppoe-wan" | "pppoe-wan3")
+        })
+        .expect("hybrid multi-wan");
+        assert_eq!(sel.primary.name, "pppoe-wan");
+        assert_eq!(sel.peers.len(), 3);
+        assert_eq!(sel.primary.rx_bytes, 800_000 + 600_000 + 450_000);
+        assert_eq!(sel.primary.tx_bytes, 350_000 + 300_000 + 150_000);
+    }
+
+    #[test]
+    fn multiwan_rate_state_and_history_ring_never_spike_or_wipe_on_peer_churn() {
+        let mut ring = WanHistoryRing {
+            last_dev: String::new(),
+            cached_peers: [([0u8; 24], 0); MAX_WAN_RING_PEERS],
+            cached_peer_count: 0,
+            acc: PeerDeltaAccumulator::default(),
+            selected_ms: 0,
+            last_ms: 0,
+            last_rx: 0,
+            last_tx: 0,
+            samples: VecDeque::with_capacity(96),
+        };
+        let mut rate = HomeWanRateState::default();
+
+        // t=1s..3s: single WAN (pppoe-wan) advancing 125 KB/s (1 Mbps)
+        record_wan_ring_samples(&mut ring, "pppoe-wan", &[("pppoe-wan", 1_000_000, 500_000)], 1000, 100);
+        record_wan_ring_samples(&mut ring, "pppoe-wan", &[("pppoe-wan", 1_125_000, 562_500)], 2000, 101);
+        cache_ring_peers(&mut ring, &[("pppoe-wan", 1_125_000, 562_500), ("lan2", 50_000_000_000, 10_000_000_000)]);
+        assert_eq!(ring.cached_peer_count, 2);
+
+        // t=3s: secondary WAN `lan2` joins with 50 GB pre-existing lifetime counter!
+        // Must NOT spike to 400 Gbps and must NOT wipe existing ring samples.
+        record_wan_ring_samples(
+            &mut ring,
+            "pppoe-wan",
+            &[("pppoe-wan", 1_250_000, 625_000), ("lan2", 50_000_000_000, 10_000_000_000)],
+            3000,
+            102,
+        );
+        assert_eq!(ring.samples.len(), 2);
+        assert_eq!(ring.samples.back().unwrap().1, 1_000_000); // 1 Mbps (pppoe-wan only on join tick)
+
+        // t=4s: both peers advance 125 KB/s -> 2 Mbps combined
+        record_wan_ring_samples(
+            &mut ring,
+            "pppoe-wan",
+            &[("pppoe-wan", 1_375_000, 687_500), ("lan2", 50_000_125_000, 10_000_062_500)],
+            4000,
+            103,
+        );
+        assert_eq!(ring.samples.len(), 3);
+        assert_eq!(ring.samples.back().unwrap().1, 2_000_000);
+
+        // t=5s: lan2 drops -> must NOT clear 90s history samples
+        record_wan_ring_samples(&mut ring, "pppoe-wan", &[("pppoe-wan", 1_500_000, 750_000)], 5000, 104);
+        assert_eq!(ring.samples.len(), 4);
+        assert_eq!(ring.samples.back().unwrap().1, 1_000_000);
+
+        // HomeWanRateState also absorbs 50 GB newcomer without multi-Gbps spike
+        assert_eq!(
+            rate.sample_peers("pppoe-wan", &[("pppoe-wan", 1_000_000, 500_000)], 1000, 0, 0),
+            (0, 0)
+        );
+        let (r1, _) = rate.sample_peers("pppoe-wan", &[("pppoe-wan", 1_125_000, 562_500)], 2000, 0, 0);
+        assert_eq!(r1, 1_000_000);
+        let (r2, _) = rate.sample_peers(
+            "pppoe-wan",
+            &[("pppoe-wan", 1_250_000, 625_000), ("lan2", 50_000_000_000, 10_000_000_000)],
+            3000,
+            0,
+            0,
+        );
+        assert_eq!(r2, 1_000_000);
+        let (r3, _) = rate.sample_peers(
+            "pppoe-wan",
+            &[("pppoe-wan", 1_375_000, 687_500), ("lan2", 50_000_125_000, 10_000_062_500)],
+            4000,
+            0,
+            0,
+        );
+        assert!(r3 <= 2_000_000 && r3 >= 1_000_000, "unexpected rate after join: {r3}");
+    }
+
+    #[test]
+    fn fast_path_10s_cache_sums_all_multiwan_peers_and_falls_back_on_peer_drop() {
+        let dir = std::env::temp_dir().join(format!(
+            "ferro_wan_fastpath_{}_{}",
+            std::process::id(),
+            monotonic_ms()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("proc/net")).unwrap();
+        fs::create_dir_all(dir.join("etc/config")).unwrap();
+        for (ifn, op, rx, tx) in [
+            ("pppoe-wan", "up", 1_000_000u64, 200_000u64),
+            ("pppoe-wan2", "up", 2_000_000u64, 400_000u64),
+        ] {
+            fs::create_dir_all(dir.join(format!("sys/class/net/{ifn}/statistics"))).unwrap();
+            fs::write(dir.join(format!("sys/class/net/{ifn}/operstate")), format!("{op}\n")).unwrap();
+            fs::write(dir.join(format!("sys/class/net/{ifn}/statistics/rx_bytes")), format!("{rx}\n")).unwrap();
+            fs::write(dir.join(format!("sys/class/net/{ifn}/statistics/tx_bytes")), format!("{tx}\n")).unwrap();
+        }
+        fs::write(
+            dir.join("proc/net/dev"),
+            " face |bytes    packets errs drop fifo frame compressed multicast|bytes    packets errs drop fifo colls carrier compressed\n\
+             pppoe-wan: 1000000 100 0 0 0 0 0 0 200000 20 0 0 0 0 0 0\n\
+             pppoe-wan2: 2000000 200 0 0 0 0 0 0 400000 40 0 0 0 0 0 0\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("proc/net/route"),
+            "Iface\tDestination\tGateway\tFlags\tRefCnt\tUse\tMetric\tMask\tMTU\tWindow\tIRTT\n\
+             pppoe-wan\t00000000\t01006464\t0003\t0\t0\t10\t00000000\t0\t0\t0\n",
+        )
+        .unwrap();
+
+        let ring = Mutex::new(WanHistoryRing {
+            last_dev: String::new(),
+            cached_peers: [([0u8; 24], 0); MAX_WAN_RING_PEERS],
+            cached_peer_count: 0,
+            acc: PeerDeltaAccumulator::default(),
+            selected_ms: 0,
+            last_ms: 0,
+            last_rx: 0,
+            last_tx: 0,
+            samples: VecDeque::with_capacity(96),
+        });
+
+        // Tick 1 (t=1000ms): slow path selects both pppoe-wan + pppoe-wan2 and caches both peers
+        sample_wan_throughput_tick_in(&ring, Some(&dir), 1000, 10);
+        assert_eq!(ring.lock().unwrap().cached_peer_count, 2);
+
+        // Tick 2 (t=2000ms, within 10s TTL): remove /proc/net/dev to prove fast-path reads BOTH sysfs peers!
+        fs::write(dir.join("proc/net/dev"), "").unwrap();
+        fs::write(dir.join("sys/class/net/pppoe-wan/statistics/rx_bytes"), "1125000\n").unwrap();
+        fs::write(dir.join("sys/class/net/pppoe-wan2/statistics/rx_bytes"), "2125000\n").unwrap();
+        sample_wan_throughput_tick_in(&ring, Some(&dir), 2000, 11);
+        {
+            let g = ring.lock().unwrap();
+            assert_eq!(g.samples.len(), 1);
+            // 125 KB/s + 125 KB/s = 250 KB/s = 2_000_000 bps (NEVER drops to single-peer or wipes ring!)
+            assert_eq!(g.samples.back().unwrap().1, 2_000_000);
+        }
+
+        // Tick 3 (t=3000ms): pppoe-wan2 drops -> fast-path breaks cleanly, slow-path re-selects pppoe-wan only
+        fs::write(
+            dir.join("proc/net/dev"),
+            " face |bytes    packets errs drop fifo frame compressed multicast|bytes    packets errs drop fifo colls carrier compressed\n\
+             pppoe-wan: 1250000 125 0 0 0 0 0 0 200000 20 0 0 0 0 0 0\n\
+             pppoe-wan2: 2125000 212 0 0 0 0 0 0 400000 40 0 0 0 0 0 0\n",
+        )
+        .unwrap();
+        fs::write(dir.join("sys/class/net/pppoe-wan2/operstate"), "down\n").unwrap();
+        sample_wan_throughput_tick_in(&ring, Some(&dir), 3000, 12);
+        {
+            let g = ring.lock().unwrap();
+            assert_eq!(g.cached_peer_count, 1);
+            assert_eq!(g.samples.len(), 2);
+            assert_eq!(g.samples.back().unwrap().1, 1_000_000);
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn p1_exact_pppoe_prefix_wanb_binding_and_all_down_zero_io_cache() {
+        // 1. P1-1 & P1-3: `pppoe-wan` active + offline `wan2` (`pppoe` on `lan2.100`) + `wanb` (`dhcp` on `lan2`)
+        //    must NOT falsely suppress `lan2` via `"pppoe-wan2".starts_with("pppoe-wan")`!
+        let uci = "\
+config interface 'wan'
+\toption device 'pon.41'
+\toption proto 'pppoe'
+
+config interface 'wan2'
+\toption device 'lan2.100'
+\toption proto 'pppoe'
+
+config interface 'wanb'
+\toption device 'lan2'
+\toption proto 'dhcp'
+
+config interface 'wan6'
+\toption device 'pon.41'
+\toption proto 'dhcpv6'
+";
+        let bindings = parse_uci_wan_bindings(uci);
+        assert!(bindings.non_pppoe_wan_devs.contains(&"lan2".to_string()));
+        assert!(!bindings.non_pppoe_wan_devs.contains(&"pon.41".to_string()));
+
+        let dev = "\
+ face |bytes    packets errs drop fifo frame compressed multicast|bytes    packets errs drop fifo colls carrier compressed
+   pon: 999999 900 0 0 0 0 0 0 888888 400 0 0 0 0 0 0
+pon.41: 950000 850 0 0 0 0 0 0 850000 380 0 0 0 0 0 0
+  lan2: 600000 600 0 0 0 0 0 0 300000 300 0 0 0 0 0 0
+pppoe-wan: 800000 800 0 0 0 0 0 0 350000 350 0 0 0 0 0 0
+";
+        let rt = "\
+Iface\tDestination\tGateway\tFlags\tRefCnt\tUse\tMetric\tMask\tMTU\tWindow\tIRTT
+pppoe-wan\t00000000\t01006464\t0003\t0\t0\t10\t00000000\t0\t0\t0
+";
+        let sel = select_home_wan_aggregate_detail_in(None, dev, rt, "", uci, |n| {
+            matches!(n, "pon" | "pon.41" | "lan2" | "pppoe-wan")
+        })
+        .expect("pppoe-wan + wanb(lan2) must both be aggregated");
+        assert_eq!(sel.primary.name, "pppoe-wan");
+        assert_eq!(sel.peers.len(), 2);
+        assert_eq!(sel.primary.rx_bytes, 800_000 + 600_000);
+        assert_eq!(sel.primary.tx_bytes, 350_000 + 300_000);
+
+        // 2. P1-2: When ALL WANs are down, slow path caches empty selection (no down peer cached),
+        //    so intermediate ticks within 10s TTL return O(1) without touching /proc or /etc/config/network.
+        let dir = std::env::temp_dir().join(format!(
+            "ferro_wan_all_down_{}_{}",
+            std::process::id(),
+            monotonic_ms()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("proc/net")).unwrap();
+        fs::create_dir_all(dir.join("etc/config")).unwrap();
+        fs::create_dir_all(dir.join("sys/class/net/pon/statistics")).unwrap();
+        fs::write(dir.join("sys/class/net/pon/operstate"), "down\n").unwrap();
+        fs::write(dir.join("sys/class/net/pon/statistics/rx_bytes"), "100\n").unwrap();
+        fs::write(dir.join("sys/class/net/pon/statistics/tx_bytes"), "100\n").unwrap();
+        fs::write(
+            dir.join("proc/net/dev"),
+            " face |bytes    packets errs drop fifo frame compressed multicast|bytes    packets errs drop fifo colls carrier compressed\n\
+               pon: 100 1 0 0 0 0 0 0 100 1 0 0 0 0 0 0\n",
+        )
+        .unwrap();
+        fs::write(dir.join("etc/config/network"), uci).unwrap();
+
+        let ring = Mutex::new(WanHistoryRing {
+            last_dev: String::new(),
+            cached_peers: [([0u8; 24], 0); MAX_WAN_RING_PEERS],
+            cached_peer_count: 0,
+            acc: PeerDeltaAccumulator::default(),
+            selected_ms: 0,
+            last_ms: 0,
+            last_rx: 0,
+            last_tx: 0,
+            samples: VecDeque::with_capacity(96),
+        });
+
+        sample_wan_throughput_tick_in(&ring, Some(&dir), 1000, 10);
+        {
+            let g = ring.lock().unwrap();
+            assert_eq!(g.selected_ms, 1000);
+            assert!(g.last_dev.is_empty());
+            assert_eq!(g.cached_peer_count, 0);
+            assert!(g.samples.is_empty());
+        }
+
+        // Bring `pon` up in proc/sysfs while still within 10s TTL: fast-path O(1) short-circuits
+        // without re-reading /etc/config/network until the 10s TTL expires.
+        fs::write(dir.join("sys/class/net/pon/operstate"), "up\n").unwrap();
+        fs::write(dir.join("sys/class/net/pon/statistics/rx_bytes"), "50000\n").unwrap();
+        sample_wan_throughput_tick_in(&ring, Some(&dir), 2000, 11);
+        {
+            let g = ring.lock().unwrap();
+            assert!(g.last_dev.is_empty(), "must skip slow-path I/O within 10s TTL");
+            assert_eq!(g.cached_peer_count, 0);
+        }
+
+        // After 10s TTL expires (t=11001ms), slow path runs and picks up recovered interface!
+        sample_wan_throughput_tick_in(&ring, Some(&dir), 11001, 20);
+        {
+            let g = ring.lock().unwrap();
+            assert_eq!(g.last_dev, "pon");
+            assert_eq!(g.cached_peer_count, 1);
+        }
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     trait CopyTwoBytes {

@@ -70,7 +70,7 @@ export const isVipGrp = (g) => Boolean(g && (g.id === 'ferro_vip' || String(g.na
 export const isVip = (c) => arr(c?.member_groups).some(isVipGrp);
 export const sigQual = (dbm) => { const n = Number(dbm); return n >= -55 ? ['ok', '极佳'] : n >= -66 ? ['ok', '良好'] : n >= -76 ? ['warn', '一般'] : ['danger', '偏弱']; };
 
-export function normalizeLiveAppEntry(it) {
+function normalizeLiveAppEntry(it) {
   if (!it) return null;
   if (typeof it === 'string') { const nm = it.trim(); return nm ? { name: nm, catId: 0, liveBps: 0 } : null; }
   const full = String(it?.name || '').trim(), sep = full.indexOf(' · ');
@@ -212,12 +212,12 @@ export const cliOpts = (cs, ph, pfx = '', off = false) => [
   ...arr(cs).filter((c) => c.mac).map((c) => [`${pfx}${nMac(c.mac)}`, `${pfx ? '设备 · ' : ''}${c.display_name || '未命名'} (${c.ip || '--'})${off && c.online === false ? ' [离线]' : ''}`]),
 ];
 export const ipNum = (ip) => { const p = String(ip || '').split('.').map(Number); return p.length === 4 && !p.some(Number.isNaN) ? ((p[0] << 24) >>> 0) + (p[1] << 16) + (p[2] << 8) + p[3] : 0xffffffff; };
-export const ratePair = (o) => {
+const ratePair = (o) => {
   const up = o?.up_kbps != null ? rnd(o.up_kbps) : rnd((+o?.upload_bit_s || 0) / 1000);
   const dn = o?.down_kbps != null ? rnd(o.down_kbps) : rnd((+o?.download_bit_s || 0) / 1000);
   return { up_kbps: up, down_kbps: dn, upload_bit_s: +o?.upload_bit_s || up * 1000, download_bit_s: +o?.download_bit_s || dn * 1000 };
 };
-export const fmtRate = (bps) => { const n = +bps || 0; if (!(n > 0)) return '不限'; if (n < 1e6) return `${Math.max(1, Math.round(n / 1000))} Kbps`; const m = n / 1e6; return `${Math.abs(m - Math.round(m)) < 0.05 ? Math.round(m) : m.toFixed(1).replace(/\.0$/, '')} Mbps`; };
+const fmtRate = (bps) => { const n = +bps || 0; if (!(n > 0)) return '不限'; if (n < 1e6) return `${Math.max(1, Math.round(n / 1000))} Kbps`; const m = n / 1e6; return `${Math.abs(m - Math.round(m)) < 0.05 ? Math.round(m) : m.toFixed(1).replace(/\.0$/, '')} Mbps`; };
 export const fmtPair = (u, d) => { const uu = +u || 0, dd = +d || 0; return uu <= 0 && dd <= 0 ? '不限速' : dd > 0 && uu <= 0 ? `↓${fmtRate(dd)}` : uu > 0 && dd <= 0 ? `↑${fmtRate(uu)}` : `↓${fmtRate(dd)} / ↑${fmtRate(uu)}`; };
 export const fmtLive = (c) => {
   const rx = +c.rx_bit_s || 0, tx = +c.tx_bit_s || 0;

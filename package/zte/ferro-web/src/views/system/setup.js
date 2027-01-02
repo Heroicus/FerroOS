@@ -3,6 +3,7 @@
 
 import { h, patchChildren, renderForgeField, renderAlert as A } from '../../lib/ui-kit.js';
 import { renderForgeCheckSvg, renderUiIconSvg } from '../../lib/icons.js';
+import { hasPon, hasWifi } from '../../lib/caps.js';
 import {
   RO, API, API_R, STEPS, DEF, okN, clp, dv, sub, bt, markDone, ringSvg,
   resolveSetupMlo, isResPending, heroBdgs, checkForm, buildApplySummary,
@@ -26,13 +27,18 @@ export async function renderSetupWizardView(ctx) {
   const st = {
     step: 1, load: false, busy: false, wait: 0, rLoad: false, rErr: '', done: false, err: '', shake: false,
     audit: null, radar: null, res: null, resPending: false, pendingOpId: '', resResolved: false, pre: null,
-    dirty: false, wPw: false, fPw: false, aPw: false, wifiChangedOnApply: false, appliedWifiSsid: '',
-    issuesOnly: false, advStep2Open: false, f: { ...DEF },
+    dirty: false, wPw: false, fPw: false, aPw: false, lPw: false, wifiChangedOnApply: false, appliedWifiSsid: '',
+    issuesOnly: false, advStep2Open: false, caps: {}, f: { ...DEF },
   };
+  const getCaps = () => ({
+    ...(ctx?.board?.capabilities || store?.getState?.()?.board?.capabilities || store?.getState?.()?.capabilities || {}),
+    ...(st.audit?.capabilities || {}),
+  });
+  st.caps = getCaps();
   const isAdminPwEmpty = () => Boolean(store?.getState?.()?.auth?.passwordEmpty);
   const resolvedAdminPassword = (f) => {
     if (!isAdminPwEmpty()) return '';
-    if (f.admin_same_as_wifi) {
+    if (hasWifi(st.caps) && f.admin_same_as_wifi) {
       const wp = String(f.wifi_password || '');
       return wp.length >= 4 ? wp : '';
     }
@@ -90,15 +96,17 @@ export async function renderSetupWizardView(ctx) {
 
   const tabs = STEPS.map(([id, title, hintTxt, icon]) => {
     const tick = renderForgeCheckSvg();
+    const titleEl = h('strong');
+    titleEl.textContent = `${id}. ${title}`;
     const tab = h(
       'button',
       { type: 'button', role: 'tab', dataset: { step: id }, onClick: () => { st.step = id; paint(); } },
       h('span', { class: 'step-orb' }, renderUiIconSvg(icon, 16)),
-      dv('wizard-step-copy', h('strong', null, `${id}. ${title}`), dv('section-sub wizard-step-hint', hintTxt)),
+      dv('wizard-step-copy', titleEl, dv('section-sub wizard-step-hint', hintTxt)),
       tick
     );
     steps.appendChild(tab);
-    return { id, tab, tick };
+    return { id, title, titleEl, tab, tick };
   });
 
   const set = (k, v, rd) => { st.f[k] = v; st.dirty = true; if (rd) paint(); };
@@ -135,10 +143,26 @@ export async function renderSetupWizardView(ctx) {
       if (disposed) return;
       if (!d || typeof d !== 'object') throw new Error('未收到配置检测数据');
       st.audit = d;
+      st.caps = getCaps();
+      const ponOn = hasPon(st.caps);
+      const wifiOn = hasWifi(st.caps);
       if (d.setup_completed === true) { st.done = true; markDone(); }
       if (!st.dirty) {
         const c = d.current || {};
         if (c.wan_username) st.f.pppoe_user = String(c.wan_username);
+        if (ponOn && c.pon_loid) st.f.pon_loid = String(c.pon_loid);
+        if (!ponOn) {
+          st.f.disable_pon = false;
+          const firstPort = (Array.isArray(st.caps.ports) ? st.caps.ports : [])
+            .map((p) => String(typeof p === 'string' ? p : p?.id || p?.name || '').toLowerCase())
+            .find((id) => id && id !== 'pon');
+          st.f.eth_wan_port = c.wan_device || firstPort || 'eth0';
+        }
+        if (!wifiOn) {
+          st.f.wifi_optimize = false;
+          st.f.wifi_mlo = false;
+          st.f.admin_same_as_wifi = false;
+        }
         st.f.down_mbps = +c.down_mbps >= 10 ? Math.round(+c.down_mbps) : 1000;
         st.f.up_mbps = +c.up_mbps >= 5 ? Math.round(+c.up_mbps) : 50;
       }
@@ -190,39 +214,53 @@ export async function renderSetupWizardView(ctx) {
     if (isCurrentlyPending()) return toast('MLO 正在后台切换中，请勿重复提交', 'warn');
     if (st.err || !st.audit) return toast('请先完成配置检测', 'warn');
     const f = st.f;
-    const bad = checkForm(f, isAdminPwEmpty());
+    st.caps = getCaps();
+    const ponOn = hasPon(st.caps);
+    const wifiOn = hasWifi(st.caps);
+    const bad = checkForm(f, isAdminPwEmpty(), st.caps);
     if (bad) { st.step = bad[0]; toast(bad[1], 'warn'); shake(); return; }
-    const mlo = resolveSetupMlo(st.audit?.current || {});
-    const effWifiMlo =
-      f.wifi_optimize &&
-      (mlo.pending || mlo.thirdParty || (!mlo.managed && mlo.requiredConfirmations.length > 0)
-        ? mlo.managed
-        : f.wifi_mlo
-          ? mlo.managed || mlo.canEnable
-          : mlo.managed && !mlo.canDisable);
-    const togglingMlo = Boolean(f.wifi_optimize && effWifiMlo !== Boolean(mlo.managed));
+    const mlo = wifiOn ? resolveSetupMlo(st.audit?.current || {}) : {};
+    const effWifiMlo = wifiOn
+      ? Boolean(
+          f.wifi_optimize &&
+          (mlo.pending || mlo.thirdParty || (!mlo.managed && mlo.requiredConfirmations.length > 0)
+            ? mlo.managed
+            : f.wifi_mlo
+              ? mlo.managed || mlo.canEnable
+              : mlo.managed && !mlo.canDisable)
+        )
+      : false;
     const b = {
       ...f,
       down_mbps: clp(f.down_mbps, 10, 10000, 1000),
       up_mbps: clp(f.up_mbps, 5, 10000, 50),
+      wifi_optimize: wifiOn ? Boolean(f.wifi_optimize) : false,
       wifi_mlo: effWifiMlo,
       pppoe_user: f.wan_action === 'pppoe' ? String(f.pppoe_user || '').trim() : '',
       pppoe_pass: f.wan_action === 'pppoe' ? String(f.pppoe_pass || '') : '',
-      eth_wan_port: f.wan_action === 'eth_router' ? String(f.eth_wan_port || 'lan1').trim().toLowerCase() : '',
-      disable_pon: f.wan_action === 'eth_router' ? Boolean(f.disable_pon) : undefined,
-      wifi_ssid: f.wifi_optimize && !togglingMlo ? String(f.wifi_ssid || '').trim() : '',
-      wifi_password: f.wifi_optimize && !togglingMlo ? String(f.wifi_password || '') : '',
+      eth_wan_port: f.wan_action === 'eth_router' ? String(f.eth_wan_port || (ponOn ? 'lan1' : 'eth0')).trim().toLowerCase() : '',
+      disable_pon: ponOn && f.wan_action === 'eth_router' ? Boolean(f.disable_pon) : undefined,
+      wifi_ssid: wifiOn && f.wifi_optimize && !mlo.pending ? String(f.wifi_ssid || '').trim() : '',
+      wifi_password: wifiOn && f.wifi_optimize && !mlo.pending ? String(f.wifi_password || '') : '',
     };
-    for (const k of ['pppoe_user', 'pppoe_pass', 'eth_wan_port', 'wifi_ssid', 'wifi_password']) if (!b[k]) delete b[k];
+    for (const k of ['pppoe_user', 'pppoe_pass', 'eth_wan_port', 'wifi_ssid', 'wifi_password', 'pon_loid', 'pon_loid_password']) if (!b[k] || k.startsWith('pon_loid')) delete b[k];
     if (b.disable_pon === undefined) delete b.disable_pon;
 
     st.step = 3; st.busy = true; st.res = null; st.resPending = false; st.pendingOpId = ''; st.resResolved = false;
     st.pre = st.audit?.score ?? null; st.wait = 0;
     const nextAdminPw = resolvedAdminPassword(f);
-    const willChangeWifi = Boolean(b.wifi_ssid || b.wifi_password);
+    const willChangeWifi = Boolean(wifiOn && (b.wifi_ssid || b.wifi_password));
     const nextWifiSsid = b.wifi_ssid || st.audit?.current?.wifi_ssid || 'FerroOS';
+    const loidVal = ponOn && f.wan_action === 'pppoe' ? String(f.pon_loid || '').trim() : '';
+    const loidPwVal = ponOn && f.wan_action === 'pppoe' ? String(f.pon_loid_password || '') : '';
     paint(true);
     try {
+      if (loidVal && typeof api?.post === 'function') {
+        await api.post('/api/wan/pon', { loid: loidVal, ...(loidPwVal ? { loid_password: loidPwVal } : {}) }, { timeoutMs: 15000 });
+        st.f.pon_loid_password = '';
+        st.lPw = false;
+        toast(`已提交宽带识别码 LOID (${loidVal})`, 'ok');
+      }
       if (nextAdminPw && typeof api?.setPassword === 'function') {
         await api.setPassword(nextAdminPw, '');
         store?.setState?.((cur) => ({ auth: { ...cur.auth, passwordEmpty: false } }));
@@ -279,14 +317,15 @@ export async function renderSetupWizardView(ctx) {
     if (st.busy) return;
     if (isCurrentlyPending()) return toast('MLO 正在后台切换中，请勿重复提交', 'warn');
     if (st.err || !st.audit) return toast('请先完成配置检测', 'warn');
-    const bad = checkForm(st.f, isAdminPwEmpty());
+    st.caps = getCaps();
+    const bad = checkForm(st.f, isAdminPwEmpty(), st.caps);
     if (bad) { st.step = bad[0]; toast(bad[1], 'warn'); shake(); return; }
-    const sum = buildApplySummary(st.f, resolvedAdminPassword(st.f));
+    const sum = buildApplySummary(st.f, resolvedAdminPassword(st.f), st.caps);
     const go = () => { store?.closeModal?.(); runApply(); };
     if (typeof store?.openModal !== 'function') return go();
     store.openModal(
       '确认应用推荐配置',
-      A('info', '仅更新所选优化项，保留分流规则与子热点', sum),
+      A('info', hasWifi(st.caps) ? '仅更新所选优化项，保留分流规则与子热点' : '仅更新所选优化项，保留现有分流规则', sum),
       dv('row', bt('btn', '取消', () => store.closeModal()), bt('btn btn-primary', [renderUiIconSvg('bolt'), '确认应用'], go, { disabled: ro(), 'data-mutates-hw': 'true' }))
     );
   }
@@ -314,7 +353,7 @@ export async function renderSetupWizardView(ctx) {
     const isFirstRun = !(st.done || a?.setup_completed === true);
     const ttl = st.err ? '配置检测未完成' : !a ? '正在检测网络配置…' : isFirstRun ? '一键满速新手向导' : iss > 0 ? `发现 ${iss} 项可调优配置` : !okN(sc) ? '等待检测' : sc >= 95 ? '当前网络配置状态优良' : '网络配置检测摘要';
     patchChildren(hero, [
-      dv('wizard-hero-id', ringSvg(sc), dv('stack-sm', h('h2', { class: 'section-title' }, ttl), sub(st.err || (a ? `优良 ${a.optimal_count ?? '--'} 项 · 可调优 ${iss ?? '--'} 项` : '正在读取设备状态…')), dv('row', ...heroBdgs(a?.current)))),
+      dv('wizard-hero-id', ringSvg(sc), dv('stack-sm', h('h2', { class: 'section-title' }, ttl), sub(st.err || (a ? `优良 ${a.optimal_count ?? '--'} 项 · 可调优 ${iss ?? '--'} 项` : '正在读取设备状态…')), dv('row', ...heroBdgs(a?.current, st.caps)))),
       dv('row', bt('btn btn-sm', st.load ? '检测中…' : '重新体检', () => fetchAudit(true), { disabled: st.load || st.busy }), isFirstRun ? bt('btn btn-ghost btn-sm', '跳过引导', () => dismiss(true), { disabled: ro() || st.busy || st.load, 'data-mutates-hw': 'true' }) : null),
     ]);
   }
@@ -323,12 +362,23 @@ export async function renderSetupWizardView(ctx) {
 
   function paint(rH = false) {
     if (disposed) return;
+    st.caps = getCaps();
+    const wifiOn = hasWifi(st.caps);
+    const visibleSteps = wifiOn ? [1, 2, 3] : [1, 3];
+    if (!wifiOn && st.step === 2) st.step = 3;
     if (rH) paintHero();
     const ap = st.res?.ok && !st.res.failed_count && st.res.applied_live !== false && !isCurrentlyPending() && (st.resResolved || !isResPending(st.res));
-    const inv = checkForm(st.f, isAdminPwEmpty())?.[0];
-    bar.style.width = `${ap ? 100 : Math.round((st.step / 3) * 100)}%`;
+    const inv = checkForm(st.f, isAdminPwEmpty(), st.caps)?.[0];
+    const visIdx = Math.max(0, visibleSteps.indexOf(st.step));
+    bar.style.width = `${ap ? 100 : Math.round(((visIdx + 1) / visibleSteps.length) * 100)}%`;
     card.className = `forge-card${st.shake ? ' is-shake' : ''}`;
-    for (const { id, tab, tick } of tabs) {
+    steps.style.gridTemplateColumns = `repeat(${visibleSteps.length}, minmax(0, 1fr))`;
+    for (const { id, title, titleEl, tab, tick } of tabs) {
+      const showTab = visibleSteps.includes(id);
+      tab.hidden = !showTab;
+      if (!showTab) continue;
+      const dispNum = visibleSteps.indexOf(id) + 1;
+      titleEl.textContent = `${dispNum}. ${title}`;
       const on = id === st.step;
       tab.className = `forge-step-btn${on ? ' is-on' : ''}`;
       tab.setAttribute('aria-selected', String(on));
@@ -339,13 +389,13 @@ export async function renderSetupWizardView(ctx) {
     panels = [
       ro() ? A('warn', RO, '请先退出历史回放模式以修改系统设置。') : null,
       st.err ? A('danger', '配置检测失败', st.err) : null,
-      st.step === 1 ? renderStep1(st, helpers) : st.step === 2 ? renderStep2(st, helpers) : renderStep3(st, helpers),
+      st.step === 1 ? renderStep1(st, helpers) : st.step === 2 && wifiOn ? renderStep2(st, helpers) : renderStep3(st, helpers),
       dv(
         'spread forge-foot',
-        bt('btn', '上一步', () => { st.step -= 1; paint(); }, { disabled: st.step <= 1 || st.busy }),
-        h('div', { class: 'section-sub forge-step-note' }, `步骤 ${st.step} / 3 · ${STEPS[st.step - 1][1]}`),
-        st.step < 3
-          ? bt('btn btn-primary', '下一步', () => { st.step += 1; paint(); }, { disabled: st.busy })
+        bt('btn', '上一步', () => { st.step = visibleSteps[Math.max(0, visIdx - 1)]; paint(); }, { disabled: visIdx <= 0 || st.busy }),
+        h('div', { class: 'section-sub forge-step-note' }, `步骤 ${visIdx + 1} / ${visibleSteps.length} · ${STEPS[st.step - 1][1]}`),
+        visIdx < visibleSteps.length - 1
+          ? bt('btn btn-primary', '下一步', () => { st.step = visibleSteps[visIdx + 1]; paint(); }, { disabled: st.busy })
           : bt(ap ? 'btn btn-primary' : 'btn', ap ? '完成并进入运行总览' : '返回运行总览', () => store.navigate('overview'))
       ),
     ];

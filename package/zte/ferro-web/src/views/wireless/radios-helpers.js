@@ -2,6 +2,7 @@
 // FerroOS 6.5.0 Wi-Fi 7 Radios — Pure Band / Channel / Bandwidth / RegDB / MLO / SSID Permission Helpers
 
 import { h, patchChildren, renderBadge, renderSelect } from '../../lib/ui-kit.js';
+import { isUnii3Open80 } from '../../lib/wifi-policy.js';
 import { checkWirelessSave } from './shared/receipts.js';
 
 export { checkWirelessSave };
@@ -18,7 +19,7 @@ export const COUNTRY_OPTIONS = [
   ['TW', 'TW · 中国台湾'],
   ['AU', 'AU · 澳大利亚'],
 ];
-export const HTMODE_2G = [
+const HTMODE_2G = [
   ['EHT40', '40 MHz (Wi-Fi 7)'],
   ['EHT20', '20 MHz (Wi-Fi 7)'],
   ['HE40', '40 MHz (Wi-Fi 6)'],
@@ -26,7 +27,7 @@ export const HTMODE_2G = [
   ['HT40', '40 MHz (Wi-Fi 4)'],
   ['HT20', '20 MHz (Wi-Fi 4)'],
 ];
-export const HTMODE_5G = [
+const HTMODE_5G = [
   ['EHT160', '160 MHz (Wi-Fi 7)'],
   ['EHT80', '80 MHz (Wi-Fi 7)'],
   ['EHT40', '40 MHz (Wi-Fi 7)'],
@@ -40,15 +41,15 @@ export const MLO_HTMODE_2G = HTMODE_2G.filter(([v]) => v.startsWith('EHT'));
 export const MLO_HTMODE_5G = HTMODE_5G.filter(([v]) => v.startsWith('EHT'));
 
 export const WORK_MODES_5G = [
-  ['EHT', 'Mixed(802.11a+802.11n+802.11ac+802.11ax+802.11be) · Wi-Fi 7'],
-  ['HE', 'Mixed(802.11a+802.11n+802.11ac+802.11ax) · Wi-Fi 6'],
-  ['VHT', 'Mixed(802.11a+802.11n+802.11ac) · Wi-Fi 5'],
-  ['HT', 'Mixed(802.11a+802.11n) · Wi-Fi 4'],
+  ['EHT', 'Wi-Fi 7 混合 (802.11be/ax/ac/n)'],
+  ['HE', 'Wi-Fi 6 混合 (802.11ax/ac/n)'],
+  ['VHT', 'Wi-Fi 5 混合 (802.11ac/n)'],
+  ['HT', 'Wi-Fi 4 混合 (802.11n/a)'],
 ];
 export const WORK_MODES_2G = [
-  ['EHT', 'Mixed(802.11b+802.11g+802.11n+802.11ax+802.11be) · Wi-Fi 7'],
-  ['HE', 'Mixed(802.11b+802.11g+802.11n+802.11ax) · Wi-Fi 6'],
-  ['HT', 'Mixed(802.11b+802.11g+802.11n) · Wi-Fi 4'],
+  ['EHT', 'Wi-Fi 7 混合 (802.11be/ax/n/g)'],
+  ['HE', 'Wi-Fi 6 混合 (802.11ax/n/g)'],
+  ['HT', 'Wi-Fi 4 混合 (802.11n/g/b)'],
 ];
 
 const BAND_WIDTHS_20_40 = [20, 40];
@@ -124,6 +125,14 @@ export function composeHtmode(mode, width, band) {
   return `${resolvedMode}${clampedW}`;
 }
 
+export function resolveBandHtmode({ rawHtmode, mode, width, band, touched = true }) {
+  const raw = String(rawHtmode ?? '').trim().toUpperCase();
+  if (!touched && (raw === 'NOHT' || raw === 'HT40+' || raw === 'HT40-')) {
+    return raw;
+  }
+  return composeHtmode(mode, width, band);
+}
+
 export function bandwidthOpts(band, mode) {
   return validWidthsFor(band, mode).map((w) => [String(w), `${w} MHz`]);
 }
@@ -145,16 +154,35 @@ export const MLO_ENC_OPTIONS = [
   ['owe', 'OWE 增强开放（无密码加密 · 支持 MLO）'],
 ];
 export const isValidMloEnc = (v) => MLO_ENC_OPTIONS.some(([opt]) => opt === v);
-export const ENC_SHORT = {
+const ENC_SHORT = {
   sae: 'WPA3-SAE',
   'sae-compat': 'WPA2/WPA3 兼容 (RSN Override)',
   'sae-mixed': 'WPA2/WPA3 混合',
   psk2: 'WPA2-PSK',
+  'psk2+ccmp': 'WPA2-PSK（AES 安全加密）',
+  'psk2+aes': 'WPA2-PSK（AES 安全加密）',
+  'psk2+tkip+ccmp': 'WPA2-PSK（混合加密）',
   'psk-mixed': 'WPA/WPA2 混合',
+  'psk-mixed+ccmp': 'WPA/WPA2 混合（AES）',
   psk: 'WPA-PSK',
   owe: 'OWE 增强开放',
+  'owe+ccmp': 'OWE 增强开放',
   none: '开放无密码',
 };
+export function formatEncLabel(raw) {
+  const s = String(raw || '').trim().toLowerCase();
+  if (!s) return ENC_SHORT.none;
+  if (Object.hasOwn(ENC_SHORT, s)) return ENC_SHORT[s];
+  const [base, ...ciphers] = s.split('+');
+  const baseLbl = ENC_SHORT[base];
+  if (baseLbl) {
+    if (ciphers.length === 1 && (ciphers[0] === 'ccmp' || ciphers[0] === 'aes')) return `${baseLbl} (AES)`;
+    if (ciphers.includes('tkip')) return `${baseLbl}（TKIP 兼容）`;
+    return baseLbl;
+  }
+  if (s.startsWith('wep')) return 'WEP 旧版加密';
+  return raw;
+}
 export const CH_5G = [36, 40, 44, 48, 52, 56, 60, 64, 100, 104, 108, 112, 116, 120, 124, 128, 132, 136, 140, 144, 149, 153, 157, 161, 165];
 
 export const dot = (t) => h('span', { class: `status-dot ${t ? `is-${t}` : ''}`.trim() });
@@ -213,7 +241,11 @@ export function ch5gOpts(htmode, country = 'CN') {
   });
   return nums.map((n) => {
     const dfs = cc !== 'PA' && n >= 52 && n <= 144;
-    const rec = w >= 160 || cc === 'JP' ? n === 36 : n === 36 || n === 149;
+    // Under the UNII-3 countries, 80 MHz has one preferred primary: 149, which
+    // aligns Apple AWDL social-channel visits. 160 MHz stays on the primary-36 family.
+    const rec = w >= 160 || cc === 'JP'
+      ? n === 36
+      : (w === 80 && isUnii3Open80(cc) ? n === 149 : n === 36 || n === 149);
     return [String(n), `${n} (${5000 + n * 5}MHz${dfs ? ' DFS' : rec ? ' 推荐' : ''})`];
   });
 }
@@ -254,7 +286,7 @@ export function fix5gCh(raw, htmode, country = 'CN') {
   return { value: fb, adjusted: true, reason: `双频单芯片须使用固定信道，已自动预选信道 ${fb}。` };
 }
 
-export const normBand = (raw) => {
+const normBand = (raw) => {
   const s = String(raw || '').trim().toLowerCase();
   if (s === '2g' || s === '2.4g' || s === '2.4ghz') return '2g';
   if (s === '5g' || s === '5ghz') return '5g';
@@ -286,17 +318,17 @@ export const bandBadge = (it, rm) => {
   return renderBadge(k === '2g' ? 'ok' : 'info', k === 'mlo' ? '2.4G + 5G (MLO)' : k === '5g' ? '5 GHz' : '2.4 GHz');
 };
 export const secRef = (it) => String(it?.uci_section || it?.section || it?.name || '').trim();
-export const isManagedMloRef = (it) => [it?.section, it?.uci_section, it?.name].some((v) => String(v || '').trim().toLowerCase() === 'zte_wifi7_mlo');
+const isManagedMloRef = (it) => [it?.section, it?.uci_section, it?.name].some((v) => String(v || '').trim().toLowerCase() === 'zte_wifi7_mlo');
 export const isThirdPartyMloItem = (it, radioMap = {}) => {
   if (!it) return false;
   if (String(it.role || '').trim().toLowerCase() === 'third_party_mlo') return true;
   const multi = bandOf(it, radioMap) === 'mlo' || Boolean(it.mlo || it.mld || String(it.device || '').includes(','));
   return multi && !isManagedMloRef(it) && it.managed !== true;
 };
-export const isZmeshAp = (it) => /^zmesh_ap_/i.test(secRef(it));
+const isZmeshAp = (it) => /^zmesh_ap_/i.test(secRef(it));
 export const isZmeshExt = (it) => /^zmesh_ext/i.test(secRef(it));
 export const isDefaultRadio = (it) => /^default_radio/i.test(secRef(it));
-export const matchesRef = (it, ref) => {
+const matchesRef = (it, ref) => {
   const target = String(ref || '').trim();
   return Boolean(target && [secRef(it), it?.section, it?.uci_section, it?.name].some((v) => String(v || '').trim() === target));
 };
@@ -321,7 +353,7 @@ export function canDeleteSsid(item, { radioMap = {}, isReplay = false } = {}) {
   return true;
 }
 
-export const isNonPrimary = (it) => {
+const isNonPrimary = (it) => {
   const role = String(it?.role || '').trim().toLowerCase();
   if (role === 'third_party_mlo') return true;
   if (it?.is_primary === true || role === 'primary' || role === 'mlo' || isManagedMloRef(it) || it?.managed === true) return false;
@@ -337,7 +369,7 @@ export const isNonPrimary = (it) => {
   );
 };
 
-export function pickActiveFirst(list) {
+function pickActiveFirst(list) {
   return (
     list.find((s) => !s.disabled && s.ap_enabled === true && isZmeshAp(s))
     || list.find((s) => !s.disabled && s.ap_enabled === true && isDefaultRadio(s))
@@ -410,7 +442,7 @@ export function resolveMlo(mlo, mloIfaces = []) {
   const [tone, badgeText] = pending ? ['info', '正在切换中…']
     : managed ? (
       active && linksKnown && links >= 2
-        ? [lastError || warning ? 'warn' : 'ok', `MLO 双频合一已启用 · ${mlo?.ifname || 'zte-mld0'}`]
+        ? [lastError || warning ? 'warn' : 'ok', `MLO 双频合一已启用 · ${mlo?.ifname || 'mld0'}`]
         : !active && dfsCac
           ? ['info', cacTimeLeft > 0 ? `5G 雷达检测中 (${cacTimeLeft}s)` : '5G 雷达检测中…']
           : active && !linksKnown

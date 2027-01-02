@@ -10,11 +10,16 @@
 //! - Supports seamless fail-open detach (keeps drop-ins on disk for instant recovery)
 //!   and anti-lockout `noresolv` cleanup on teardown.
 
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use ferro_common::atomic_io;
+use ferro_common::flock::FileLock;
 use ferro_common::json::JsonValue;
+use ferro_common::locks::resolve_path;
 use ferro_common::uci::UciPackage;
 
 use crate::clash::SplitBrainPlan;
@@ -22,6 +27,8 @@ use crate::config::{is_valid_rfc1035_domain, NpuProxyConfig};
 use crate::sys::{resolve_root, CmdRunner};
 
 pub const DNS_PRE_JSON: &str = "/etc/npu-proxy/dns.pre.json";
+pub const DNS_PENDING_RESTART_FLAG: &str = "/etc/npu-proxy/dns.restart_pending";
+pub const FERRO_DNS_OWNER_LOCK: &str = "/var/lock/ferro-dns-owner.lock";
 pub const DNSMASQ_CONFDIR: &str = "/etc/npu-proxy/dnsmasq.d";
 pub const SPLIT_BRAIN_CONF: &str = "/etc/npu-proxy/dnsmasq.d/20-npu-split-brain.conf";
 pub const CN_DOMAINS_SRC: &str = "/etc/ipsec-gw/dnsmasq.d/10-cn-domains.conf";
@@ -29,6 +36,111 @@ pub const COMPACT_CN_LIST: &str = "/usr/share/ferro-ipsec-gw/cn-domains-compact.
 pub const CN_DOMAINS_OUT: &str = "/etc/npu-proxy/dnsmasq.d/10-cn-domains.conf";
 
 const DNSMASQ_RESTART_TIMEOUT_MS: u64 = 10_000;
+
+struct DnsLockPool {
+    inner: Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>,
+}
+
+impl DnsLockPool {
+    fn new() -> Self {
+        Self {
+            inner: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn mutex_for(&self, path: &Path) -> Arc<Mutex<()>> {
+        let mut map = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        Arc::clone(
+            map.entry(path.to_path_buf())
+                .or_insert_with(|| Arc::new(Mutex::new(()))),
+        )
+    }
+}
+
+static DNS_LOCK_POOL: OnceLock<DnsLockPool> = OnceLock::new();
+
+thread_local! {
+    static HELD_DNS_LOCKS: RefCell<Vec<PathBuf>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Reentrant thread-safe + cross-process advisory lock coordinating shared `/etc/config/dhcp`
+/// and `dnsmasq` ownership with `ferro-ipsec`.
+/// Always acquire AFTER `FERRO_NPU_PROXY_LOCK` to prevent AB-BA lock inversions.
+pub struct DnsOwnerLockGuard {
+    resolved: Option<PathBuf>,
+    _flock: Option<FileLock>,
+    _thread_guard: Option<std::sync::MutexGuard<'static, ()>>,
+}
+
+impl Drop for DnsOwnerLockGuard {
+    fn drop(&mut self) {
+        if let Some(ref resolved) = self.resolved {
+            HELD_DNS_LOCKS.with(|v| {
+                let mut vec = v.borrow_mut();
+                if let Some(pos) = vec.iter().rposition(|p| p == resolved) {
+                    vec.remove(pos);
+                }
+            });
+        }
+    }
+}
+
+pub fn acquire_dns_owner_lock(root: &Path) -> Result<DnsOwnerLockGuard, String> {
+    let resolved = resolve_path(root, FERRO_DNS_OWNER_LOCK);
+    let already_held = HELD_DNS_LOCKS.with(|v| v.borrow().contains(&resolved));
+    if already_held {
+        return Ok(DnsOwnerLockGuard {
+            resolved: None,
+            _flock: None,
+            _thread_guard: None,
+        });
+    }
+
+    let mutex = DNS_LOCK_POOL
+        .get_or_init(DnsLockPool::new)
+        .mutex_for(&resolved);
+    let mutex_static: &'static Mutex<()> = unsafe { &*(Arc::as_ptr(&mutex)) };
+    let thread_guard = mutex_static
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    // Keep `Arc` alive alongside guard by ensuring `mutex` drops after `FileLock::lock`? No,
+    // wait: pool retains `Arc<Mutex<()>>` forever in `OnceLock<DnsLockPool>`, so pointer stays valid.
+    let flock = FileLock::lock(&resolved).map_err(|e| {
+        format!(
+            "failed acquiring shared DNS lock {}: {e}",
+            resolved.display()
+        )
+    })?;
+    HELD_DNS_LOCKS.with(|v| v.borrow_mut().push(resolved.clone()));
+    Ok(DnsOwnerLockGuard {
+        resolved: Some(resolved),
+        _flock: Some(flock),
+        _thread_guard: Some(thread_guard),
+    })
+}
+
+pub fn is_dns_restart_pending(root: &Path) -> bool {
+    resolve_root(root, DNS_PENDING_RESTART_FLAG).exists()
+}
+
+pub fn restart_dnsmasq_checked(root: &Path, runner: &dyn CmdRunner) -> Result<(), String> {
+    let pending = resolve_root(root, DNS_PENDING_RESTART_FLAG);
+    let _ = atomic_io::write_atomic_str(&pending, "1\n", 0o600);
+    let out = runner.run(
+        "/etc/init.d/dnsmasq",
+        &["restart"],
+        DNSMASQ_RESTART_TIMEOUT_MS,
+    )?;
+    if out.code != 0 {
+        return Err(format!(
+            "dnsmasq restart failed (code {}): {}",
+            out.code,
+            out.stderr.trim()
+        ));
+    }
+    let _ = fs::remove_file(&pending);
+    Ok(())
+}
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DnsPreState {
@@ -150,24 +262,84 @@ pub fn render_split_brain_dnsmasq_conf(cfg: &NpuProxyConfig, plan: &SplitBrainPl
         }
     }
 
-    // 3. Explicit Clash DIRECT domains -> domestic CN DNS
+    // 3. Explicit Clash DIRECT domains -> domestic CN DNS + populate kernel @direct_dyn_v4 nftset!
     for dom in &plan.direct_domains {
         if is_valid_rfc1035_domain(dom) {
             out.push_str(&format!("server=/{dom}/{}\n", cfg.cn_dns));
+            out.push_str(&format!(
+                "nftset=/{dom}/4#inet#ferro_npu_proxy#direct_dyn_v4\n"
+            ));
         }
     }
 
     out
 }
 
-/// Sync `/etc/npu-proxy/dnsmasq.d/10-cn-domains.conf` (split mode only) from existing CN lists.
-fn sync_cn_domains_dropin(root: &Path, cfg: &NpuProxyConfig) -> Result<(), String> {
+fn domain_covered_by_rules(dom: &str, vps_or_airport: &HashSet<String>) -> bool {
+    if vps_or_airport.contains(dom) {
+        return true;
+    }
+    let mut rest = dom;
+    while let Some((_, parent)) = rest.split_once('.') {
+        if vps_or_airport.contains(parent) {
+            return true;
+        }
+        rest = parent;
+    }
+    false
+}
+
+fn write_atomic_if_changed(path: &Path, content: &str, mode: u32) -> Result<bool, String> {
+    if let Ok(existing) = fs::read_to_string(path) {
+        if existing == content {
+            return Ok(false);
+        }
+    }
+    atomic_io::write_atomic_str(path, content, mode)
+        .map_err(|e| format!("failed writing {}: {e}", path.display()))?;
+    Ok(true)
+}
+
+/// Sync `/etc/npu-proxy/dnsmasq.d/10-cn-domains.conf` (split mode only) from existing CN lists,
+/// filtering out any domestic CDN/domain covered by explicit `VPS` or `Airport` Clash rules.
+fn sync_cn_domains_dropin(
+    root: &Path,
+    cfg: &NpuProxyConfig,
+    plan: &SplitBrainPlan,
+) -> Result<bool, String> {
     let dst = resolve_root(root, CN_DOMAINS_OUT);
     if cfg.route_mode == "global" {
-        let _ = fs::remove_file(&dst);
-        return Ok(());
+        return match fs::remove_file(&dst) {
+            Ok(()) => Ok(true),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(format!("failed removing {}: {e}", dst.display())),
+        };
     }
-    let mut out = format!("# CN domains -> {}\nserver=/cn/{}\n", cfg.cn_dns, cfg.cn_dns);
+
+    let mut override_domains = HashSet::new();
+    for d in plan.vps_domains.iter().chain(plan.airport_domains.iter()) {
+        override_domains.insert(d.trim().to_ascii_lowercase());
+    }
+
+    let mut seen = HashSet::new();
+    let mut out = String::with_capacity(16 * 1024);
+    out.push_str(&format!("# CN domains -> {}\n", cfg.cn_dns));
+    if !domain_covered_by_rules("cn", &override_domains) {
+        out.push_str(&format!("server=/cn/{}\n", cfg.cn_dns));
+        seen.insert("cn".to_string());
+    }
+
+    let mut push_domain = |low: String| {
+        if low.is_empty()
+            || !is_valid_rfc1035_domain(&low)
+            || domain_covered_by_rules(&low, &override_domains)
+            || !seen.insert(low.clone())
+        {
+            return;
+        }
+        out.push_str(&format!("server=/{low}/{}\n", cfg.cn_dns));
+    };
+
     let src_existing = resolve_root(root, CN_DOMAINS_SRC);
     let src_compact = resolve_root(root, COMPACT_CN_LIST);
     if let Ok(raw) = fs::read_to_string(&src_existing) {
@@ -175,49 +347,57 @@ fn sync_cn_domains_dropin(root: &Path, cfg: &NpuProxyConfig) -> Result<(), Strin
             let t = line.trim();
             if let Some(rest) = t.strip_prefix("server=/") {
                 if let Some((dom, _)) = rest.split_once('/') {
-                    let low = dom.trim().to_ascii_lowercase();
-                    if is_valid_rfc1035_domain(&low) {
-                        out.push_str(&format!("server=/{low}/{}\n", cfg.cn_dns));
-                    }
+                    push_domain(dom.trim().to_ascii_lowercase());
                 }
             }
         }
     } else if let Ok(raw) = fs::read_to_string(&src_compact) {
         for line in raw.lines() {
             let low = line.trim().to_ascii_lowercase();
-            if !low.is_empty() && !low.starts_with('#') && is_valid_rfc1035_domain(&low) {
-                out.push_str(&format!("server=/{low}/{}\n", cfg.cn_dns));
+            if !low.is_empty() && !low.starts_with('#') {
+                push_domain(low);
             }
         }
     }
     let _ = fs::create_dir_all(resolve_root(root, DNSMASQ_CONFDIR));
-    atomic_io::write_atomic_str(&dst, &out, 0o644)
-        .map_err(|e| format!("failed writing {}: {e}", dst.display()))
+    write_atomic_if_changed(&dst, &out, 0o644)
 }
 
-/// Write `20-npu-split-brain.conf` and `10-cn-domains.conf` and reload `dnsmasq` if live.
+/// Write `20-npu-split-brain.conf` and `10-cn-domains.conf`, returning `Ok(true)` iff either
+/// fragment changed on disk.
+pub fn write_split_brain_dns_files_tracked(
+    root: &Path,
+    cfg: &NpuProxyConfig,
+    plan: &SplitBrainPlan,
+) -> Result<bool, String> {
+    let _ = fs::create_dir_all(resolve_root(root, DNSMASQ_CONFDIR));
+    let cn_changed = sync_cn_domains_dropin(root, cfg, plan)?;
+    let conf = render_split_brain_dnsmasq_conf(cfg, plan);
+    let path = resolve_root(root, SPLIT_BRAIN_CONF);
+    let split_changed = write_atomic_if_changed(&path, &conf, 0o644)?;
+    Ok(cn_changed || split_changed)
+}
+
+/// Write `20-npu-split-brain.conf` and `10-cn-domains.conf`.
 pub fn write_split_brain_dns_files(
     root: &Path,
     cfg: &NpuProxyConfig,
     plan: &SplitBrainPlan,
 ) -> Result<(), String> {
-    let _ = fs::create_dir_all(resolve_root(root, DNSMASQ_CONFDIR));
-    sync_cn_domains_dropin(root, cfg)?;
-    let conf = render_split_brain_dnsmasq_conf(cfg, plan);
-    let path = resolve_root(root, SPLIT_BRAIN_CONF);
-    atomic_io::write_atomic_str(&path, &conf, 0o644)
-        .map_err(|e| format!("failed writing {}: {e}", path.display()))
+    write_split_brain_dns_files_tracked(root, cfg, plan).map(|_| ())
 }
 
 /// Commit-last DNS setup: snapshots `/etc/config/dhcp`, writes Split-Brain `dnsmasq.d`,
-/// points default upstream to `cfg.vps_dns` (over `npu0`), and restarts `dnsmasq`.
+/// points default upstream to `cfg.vps_dns` (over `npu0`), and restarts `dnsmasq` checking exit status.
 pub fn apply_dhcp_dns_state(
     root: &Path,
     cfg: &NpuProxyConfig,
     plan: &SplitBrainPlan,
     runner: &dyn CmdRunner,
 ) -> Result<(), String> {
-    write_split_brain_dns_files(root, cfg, plan)?;
+    let _dns_lock = acquire_dns_owner_lock(root)?;
+    crate::check_ipsec_gw_conflict(root)?;
+    let files_changed = write_split_brain_dns_files_tracked(root, cfg, plan)?;
 
     let mut pkg = UciPackage::load_or_empty(root, "dhcp")
         .map_err(|e| format!("failed loading /etc/config/dhcp: {e}"))?;
@@ -246,13 +426,12 @@ pub fn apply_dhcp_dns_state(
     pkg.set(spec, "confdir", DNSMASQ_CONFDIR);
     pkg.set(spec, "dns_redirect", "1");
 
-    pkg.save_if_dirty()
+    let uci_dirty = pkg
+        .save_if_dirty()
         .map_err(|e| format!("failed saving /etc/config/dhcp: {e}"))?;
-    let _ = runner.run(
-        "/etc/init.d/dnsmasq",
-        &["restart"],
-        DNSMASQ_RESTART_TIMEOUT_MS,
-    );
+    if uci_dirty || files_changed || is_dns_restart_pending(root) {
+        restart_dnsmasq_checked(root, runner)?;
+    }
     Ok(())
 }
 
@@ -262,6 +441,7 @@ pub fn apply_failopen_dns_state(
     cfg: &NpuProxyConfig,
     runner: &dyn CmdRunner,
 ) -> Result<bool, String> {
+    let _dns_lock = acquire_dns_owner_lock(root)?;
     let dhcp_path = resolve_root(root, "/etc/config/dhcp");
     if !dhcp_path.exists() {
         return Ok(false);
@@ -280,12 +460,8 @@ pub fn apply_failopen_dns_state(
     let dirty = pkg
         .save_if_dirty()
         .map_err(|e| format!("failed saving /etc/config/dhcp for fail-open: {e}"))?;
-    if dirty {
-        let _ = runner.run(
-            "/etc/init.d/dnsmasq",
-            &["restart"],
-            DNSMASQ_RESTART_TIMEOUT_MS,
-        );
+    if dirty || is_dns_restart_pending(root) {
+        restart_dnsmasq_checked(root, runner)?;
     }
     Ok(dirty)
 }
@@ -303,10 +479,12 @@ pub fn restore_dhcp_dns_state(
     cfg: &NpuProxyConfig,
     runner: &dyn CmdRunner,
 ) -> Result<(), String> {
+    let _dns_lock = acquire_dns_owner_lock(root)?;
     let dhcp_path = resolve_root(root, "/etc/config/dhcp");
     let pre = load_dns_pre_state(root);
     if !dhcp_path.exists() {
         let _ = fs::remove_file(resolve_root(root, DNS_PRE_JSON));
+        let _ = fs::remove_file(resolve_root(root, DNS_PENDING_RESTART_FLAG));
         return Ok(());
     }
     let mut pkg = UciPackage::load(root, "dhcp")
@@ -314,6 +492,7 @@ pub fn restore_dhcp_dns_state(
     let spec = "@dnsmasq[0]";
     if pkg.resolve_section(spec).is_none() {
         let _ = fs::remove_file(resolve_root(root, DNS_PRE_JSON));
+        let _ = fs::remove_file(resolve_root(root, DNS_PENDING_RESTART_FLAG));
         return Ok(());
     }
     if pkg.get(spec, "confdir") == Some(DNSMASQ_CONFDIR) {
@@ -382,13 +561,9 @@ pub fn restore_dhcp_dns_state(
     let dirty = pkg
         .save_if_dirty()
         .map_err(|e| format!("failed saving /etc/config/dhcp: {e}"))?;
-    let _ = fs::remove_file(resolve_root(root, DNS_PRE_JSON));
-    if dirty {
-        let _ = runner.run(
-            "/etc/init.d/dnsmasq",
-            &["restart"],
-            DNSMASQ_RESTART_TIMEOUT_MS,
-        );
+    if dirty || is_dns_restart_pending(root) {
+        restart_dnsmasq_checked(root, runner)?;
     }
+    let _ = fs::remove_file(resolve_root(root, DNS_PRE_JSON));
     Ok(())
 }

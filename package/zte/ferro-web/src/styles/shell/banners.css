@@ -19,7 +19,7 @@
 .tx-modal-backdrop {
   position: fixed;
   inset: 0;
-  z-index: 85;
+  z-index: 105;
   display: grid;
   place-items: center;
   padding: 16px;

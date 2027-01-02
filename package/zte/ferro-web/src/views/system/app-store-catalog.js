@@ -6,7 +6,8 @@ import {
   renderBadge as bdg,
   renderPasswordToggle,
 } from '../../lib/ui-kit.js';
-import { renderAppIconSvg } from '../../lib/icons.js';
+import { renderStoreCategoryIcon } from '../../lib/icons.js';
+import { hasWifi } from '../../lib/caps.js';
 
 export const CORE = new Set(
   'base-files zte-core ferro-web ferro-base-defaults uhttpd netifd busybox dropbear kernel procd procd-ujail ubus ubox uci dnsmasq dnsmasq-full firewall4 libc libgcc1 fstools mtd apk-mbedtls apk-openssl rpcd'.split(
@@ -34,7 +35,7 @@ export const CATS = {
   system_core: ['系统基础', 'settings', 12],
 };
 
-export const catKey = (c) => {
+const catKey = (c) => {
   const k = String(c || '').trim().toLowerCase();
   if (k === 'proxy_security') return 'proxy_sec';
   if (k === 'containers_tools') return 'net_tools';
@@ -46,8 +47,8 @@ export const normCat = (c) => {
   return Object.hasOwn(CATS, k) ? k : 'net_tools';
 };
 
-// Curated popular OpenWrt 25.12 aarch64 plugin catalog
-export const FEATURED_CATALOG = [
+// Curated popular OpenWrt 25.12 plugin catalog
+const FEATURED_CATALOG = [
   // 1. 网络分流
   { name: 'mihomo', appId: 'mihomo', zh_name: 'OpenClash / Mihomo', zh_desc: '规则驱动的多协议透明分流、策略组测速与订阅托管核心', category: 'proxy_sec', install_pkgs: ['mihomo'] },
   { name: 'sing-box', appId: 'sing-box', zh_name: 'Sing-box 通用分流核心', zh_desc: '高性能多协议透明分流与 TUN 虚拟网卡流量接管引擎', category: 'proxy_sec', install_pkgs: ['sing-box'] },
@@ -82,23 +83,23 @@ export const FEATURED_CATALOG = [
   { name: 'hd-idle', appId: 'hd-idle', zh_name: 'USB 硬盘自动休眠', zh_desc: '外接机械硬盘无读写时自动停转休眠，降低发热噪音并延长寿命', category: 'storage_dl', install_pkgs: ['hd-idle'] },
 
   // 6. 容器与工具
-  { name: 'dockerd', appId: 'dockerd', zh_name: 'Docker 容器服务', zh_desc: '原生 aarch64 容器运行时与镜像管理，轻松部署各类自建容器应用', category: 'net_tools', install_pkgs: ['dockerd', 'docker'] },
-  { name: 'iperf3', appId: 'iperf3', zh_name: 'iPerf3 带宽压测', zh_desc: '测量内网 2.5G 有线网口与 Wi-Fi 7 MLO 极限吞吐速率基准工具', category: 'net_tools', install_pkgs: ['iperf3'] },
+  { name: 'dockerd', appId: 'dockerd', zh_name: 'Docker 容器服务', zh_desc: '原生容器运行时与镜像管理，轻松部署各类自建容器应用', category: 'net_tools', install_pkgs: ['dockerd', 'docker'] },
+  { name: 'iperf3', appId: 'iperf3', zh_name: 'iPerf3 带宽压测', zh_desc: '测量内网高速有线网口与无线链路极限吞吐速率基准工具', category: 'net_tools', install_pkgs: ['iperf3'] },
   { name: 'tcpdump', appId: 'tcpdump', zh_name: 'Tcpdump 抓包分析', zh_desc: '网络接口实时数据包捕获与协议诊断排障命令行工具', category: 'net_tools', install_pkgs: ['tcpdump'] },
   { name: 'mtr-nojson', appId: 'mtr-nojson', zh_name: 'MTR 路由追踪', zh_desc: '逐跳监测出口路由节点延迟抖动与丢包率的链路诊断工具', category: 'net_tools', install_pkgs: ['mtr-nojson'] },
-  { name: 'htop', appId: 'htop', zh_name: 'Htop 进程资源监控', zh_desc: '终端交互式双核负载、内存占用与进程树实时分析工具', category: 'net_tools', install_pkgs: ['htop'] },
+  { name: 'htop', appId: 'htop', zh_name: 'Htop 进程资源监控', zh_desc: '终端交互式多核负载、内存占用与进程树实时分析工具', category: 'net_tools', install_pkgs: ['htop'] },
   { name: 'openssh-sftp-server', appId: 'openssh-sftp-server', zh_name: 'SFTP 安全文件传输', zh_desc: '支持使用桌面 SFTP 客户端安全浏览与上传下载路由器文件', category: 'net_tools', install_pkgs: ['openssh-sftp-server'] },
   { name: 'wakeonlan', appId: 'wakeonlan', zh_name: '局域网远程唤醒 (WOL)', zh_desc: '向局域网主机发送唤醒报文，远程开机家中台式电脑或存储服务器', category: 'net_tools', install_pkgs: ['wakeonlan'] },
 ];
 
-export const FEATURED_BY_KEY = new Map();
+const FEATURED_BY_KEY = new Map();
 for (const fp of FEATURED_CATALOG) {
   FEATURED_BY_KEY.set(fp.name, fp);
   if (fp.appId) FEATURED_BY_KEY.set(fp.appId, fp);
 }
 
-export const ALIAS = { 'prplmesh-helper': 'prplmesh', 'ferro-ipsec-gw': 'ipsec-gw', 'kmod-fs-btrfs': 'btrfs-progs', alist: 'openlist' };
-export const CLI_TOOLS = new Set('wakeonlan etherwake iperf3 tcpdump mtr-nojson ethtool htop nano-full usbutils vnstat2 openssh-sftp-server'.split(' '));
+const ALIAS = { 'prplmesh-helper': 'prplmesh', 'ferro-ipsec-gw': 'ipsec-gw', 'kmod-fs-btrfs': 'btrfs-progs', alist: 'openlist' };
+const CLI_TOOLS = new Set('wakeonlan etherwake iperf3 tcpdump mtr-nojson ethtool htop nano-full usbutils vnstat2 openssh-sftp-server'.split(' '));
 export const ROUTES = {
   ddnsto: 'security/ddnsto',
   prplmesh: 'wireless/mesh',
@@ -124,7 +125,7 @@ export const ROUTES = {
 export const MODALS = new Set('tailscale zerotier frpc aria2 sing-box xray-core mihomo lucky'.split(' '));
 export const PROXIES = new Set(['sing-box', 'xray-core', 'mihomo']);
 
-export const EXTRA = {
+const EXTRA = {
   'xray-core': ['Xray 透明分流核心', '支持 XTLS 高并发多协议透明代理与精细路由分流内核', 'proxy_sec'],
   mihomo: ['OpenClash / Mihomo', '规则驱动的多协议透明分流、策略组测速与订阅托管核心', 'proxy_sec'],
   lucky: ['Lucky 万能网关工具', '一站式集成动态域名 DDNS、反向代理、HTTPS 证书与端口转发', 'ddns_nat'],
@@ -146,7 +147,7 @@ export const inp = (o) => {
 export const fg = (...k) => h('div', { class: 'form-grid' }, ...k);
 export const dot = (t) => h('span', { class: `status-dot${t ? ` is-${t}` : ''}`, 'aria-hidden': 'true' });
 export const errS = (e) => String(e?.message || e);
-export const normR = (r) => String(r || '').trim().replace(/^#?\/?/, '');
+const normR = (r) => String(r || '').trim().replace(/^#?\/?/, '');
 export const safeWeb = (p, wp = '/') => {
   const n = +(p || 0);
   if (!Number.isInteger(n) || n < 1 || n > 65535) return '';
@@ -240,26 +241,26 @@ export function secFld(lbl, has, ph, dis, allowClr) {
       { class: 'field' },
       h('div', { class: 'spread' }, h('label', null, lbl), bdg(has ? 'ok' : 'muted', has ? '已保存' : '未设置')),
       h('div', { class: 'svc-pwd-row' }, input, renderPasswordToggle(input, 'icon-btn')),
-      clrBox ? h('label', { class: 'row hint', style: { gap: '6px', cursor: dis ? 'not-allowed' : 'pointer' } }, clrBox, '清空已存密钥') : null
+      clrBox ? h('label', { class: 'row-sm hint' }, clrBox, '清空已存密钥') : null
     ),
   };
 }
 
 // Multi-layer vector app icon (zero monogram letter blocks)
 export const appIcon = (it) => {
-  const catMeta = CATS[it.category] || CATS.net_tools;
   const lookup = `${it.appId || ''} ${it.name || ''} ${it.zh_name || ''}`.trim();
-  return h('div', { class: 'store-icon is-svg', 'data-cat': it.category || 'net_tools', 'aria-hidden': 'true' }, renderAppIconSvg(lookup, catMeta[2], 40));
+  return h('div', { class: 'store-icon is-svg', 'data-cat': it.category || 'net_tools', 'aria-hidden': 'true' }, renderStoreCategoryIcon(lookup, it.category || 'net_tools', 40));
 };
 
-export function mergeStoreItems({ pkgs, rawCat, rtApps, pkgMap, instSet, rtMap }) {
+export function mergeStoreItems({ pkgs, rawCat, rtApps, pkgMap, instSet, rtMap, caps = null }) {
+  const wifiOn = !caps || hasWifi(caps);
   const seen = new Set();
   const items = [];
   const addItem = (name, appId, base, rt, userExt = false) => {
     const installedPkg = String(base?.installed_pkg || '');
     if (!name || seen.has(name) || (appId && seen.has(appId)) || (installedPkg && seen.has(installedPkg))) return;
     const feat = FEATURED_BY_KEY.get(appId) || FEATURED_BY_KEY.get(name) || null;
-    const fb = EXTRA[appId] || (feat ? [feat.zh_name, feat.zh_desc, feat.category] : [name, 'OpenWrt aarch64 扩展软件包', userExt ? 'user_ext' : 'net_tools']);
+    const fb = EXTRA[appId] || (feat ? [feat.zh_name, feat.zh_desc, feat.category] : [name, 'OpenWrt 扩展软件包', userExt ? 'user_ext' : 'net_tools']);
     const iPkgs =
       Array.isArray(base?.install_pkgs) && base.install_pkgs.length
         ? base.install_pkgs
@@ -342,6 +343,7 @@ export function mergeStoreItems({ pkgs, rawCat, rtApps, pkgMap, instSet, rtMap }
     addItem(n, id, c, rtMap.get(id) || rtMap.get(n), false);
   }
   for (const fp of FEATURED_CATALOG) {
+    if (!wifiOn && (fp.appId === 'prplmesh' || fp.name === 'prplmesh-helper') && !instSet.has('prplmesh-helper') && !instSet.has('prplmesh')) continue;
     addItem(fp.name, fp.appId || fp.name, rawCatMap.get(fp.name) || null, rtMap.get(fp.appId || fp.name) || rtMap.get(fp.name) || null, false);
   }
   for (const p of pkgs) {

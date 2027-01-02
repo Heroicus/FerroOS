@@ -93,11 +93,16 @@ export async function svcPanel(ctx, reload, stateRef) {
 
   const pRows = plugs.map(([id, lbl]) => {
     const s = byN.get(id);
-    const on = s.running != null ? Boolean(s.running) : Boolean(s.enabled);
+    const isOneShot = s.oneshot === true;
+    const on = isOneShot || s.running == null ? Boolean(s.enabled) : Boolean(s.running);
     if (on) pOn += 1;
     pRss += +(s.rss_kb || 0);
-    const st = s.running === true ? '运行中' : s.running === false ? (s.enabled ? '开机自启 · 当前停止' : '已关闭') : s.enabled ? '开机自启' : '已关闭';
-    const runBdg = s.running !== undefined && s.running !== null ? B(s.running ? 'ok' : 'muted', s.running ? '运行中' : '已停止') : null;
+    const st = isOneShot
+      ? (s.enabled ? '一次性任务 · 开机自启' : '一次性任务 · 未设自启')
+      : s.running === true ? '运行中' : s.running === false ? (s.enabled ? '开机自启 · 当前停止' : '已关闭') : s.enabled ? '开机自启' : '已关闭';
+    const runBdg = isOneShot
+      ? B('muted', '一次性任务')
+      : s.running !== undefined && s.running !== null ? B(s.running ? 'ok' : 'muted', s.running ? '运行中' : '已停止') : null;
     const chk = h('input', {
       type: 'checkbox',
       class: 'apple-switch',
@@ -141,28 +146,61 @@ export async function svcPanel(ctx, reload, stateRef) {
     );
   });
 
+  let sTm = null;
+  let apidPollTimer = null;
+  let disposed = false;
+
+  const scheduleApidReconnect = () => {
+    clearTimeout(apidPollTimer);
+    let attempts = 0;
+    const step = async () => {
+      if (disposed) return;
+      attempts += 1;
+      try {
+        await ctx.api.get('/api/system/services', T15);
+        if (disposed) return;
+        ctx.store.toast('FerroOS 核心控制服务已重新连接', 'ok');
+        await reload();
+        return;
+      } catch (_) {}
+      if (!disposed && attempts < 20) {
+        apidPollTimer = setTimeout(step, 600);
+      } else if (!disposed) {
+        ctx.store.toast('FerroOS 核心控制服务重连超时，请稍后手动刷新', 'warn');
+      }
+    };
+    apidPollTimer = setTimeout(step, 1200);
+  };
+
   async function act(b, name, op, lbl, tone = 'ok') {
     const orig = b.textContent;
     busyOps += 1;
     b.disabled = true;
     b.textContent = '执行中…';
+    const isSelfRestart = name === 'ferro-apid' && (op === 'restart' || op === 'reload');
     try {
       const r = await ctx.api.post(`/api/system/services/${encodeURIComponent(name)}/${op}`, {}, T30);
       if (r && ((r.exit_code != null && +r.exit_code !== 0) || r.ok === false || r.accepted === false)) {
         ctx.store.toast(`${name} 操作异常：${r.output || r.stderr || r.message || `退出码 ${r.exit_code}`}`, 'danger');
+      } else if (isSelfRestart) {
+        ctx.store.toast('正在重启 FerroOS 核心控制服务，正在等待重新连接…', 'info', 4500);
+        scheduleApidReconnect();
       } else {
         ctx.store.toast(`${lbl} ${name}`, tone);
         await reload();
       }
     } catch (e) {
-      ctx.store.toast(`失败：${errS(e)}`, 'danger');
+      if (isSelfRestart) {
+        ctx.store.toast('正在重启 FerroOS 核心控制服务，正在等待重新连接…', 'info', 4500);
+        scheduleApidReconnect();
+      } else {
+        ctx.store.toast(`失败：${errS(e)}`, 'danger');
+      }
     } finally {
       busyOps = Math.max(0, busyOps - 1);
       if (b.isConnected !== false) { b.disabled = locked; b.textContent = orig; }
     }
   }
-
-  let sTm = null;
   function paintTbl() {
     const q = kw.trim().toLowerCase();
     const baseList = plugs.length ? list.filter((s) => !plugIds.has(s.name)) : list;
@@ -205,9 +243,11 @@ export async function svcPanel(ctx, reload, stateRef) {
             render: (r) =>
               row(
                 6,
-                r.running !== undefined && r.running !== null
-                  ? B(r.running ? 'ok' : 'muted', row(5, dot(r.running ? 'ok' : ''), h('span', null, r.running ? '运行中' : '已停止')))
-                  : null,
+                r.oneshot === true
+                  ? B('muted', '一次性任务')
+                  : r.running !== undefined && r.running !== null
+                    ? B(r.running ? 'ok' : 'muted', row(5, dot(r.running ? 'ok' : ''), h('span', null, r.running ? '运行中' : '已停止')))
+                    : null,
                 B(r.enabled ? 'info' : 'muted', r.enabled ? '开机自启' : '未设自启'),
                 +r.rss_kb > 0 ? h('span', { class: 'mono hint' }, fMb(r.rss_kb)) : null
               ),
@@ -219,7 +259,13 @@ export async function svcPanel(ctx, reload, stateRef) {
             render: (r) => {
               if (r.name === 'ttyd') return h('span', { class: 'hint' }, '由网络工具箱管理');
               const xs = [];
-              if (r.running === false) {
+              if (r.oneshot === true) {
+                const execB = mkB('立即执行', 'btn-sm', () => act(execB, r.name, 'start', '已执行'), { disabled: locked, 'data-mutates-hw': 'true' });
+                const toggleAuto = r.enabled
+                  ? mkB('取消自启', 'btn-sm', () => act(toggleAuto, r.name, 'disable', '已取消自启', 'warn'), { disabled: locked, 'data-mutates-hw': 'true' })
+                  : mkB('设为自启', 'btn-sm btn-primary', () => act(toggleAuto, r.name, 'enable', '已设为自启'), { disabled: locked, 'data-mutates-hw': 'true' });
+                xs.push(execB, toggleAuto);
+              } else if (r.running === false) {
                 const b = mkB('启动', 'btn-sm btn-primary', () => act(b, r.name, 'start', '已启动'), { disabled: locked, 'data-mutates-hw': 'true' });
                 xs.push(b);
               } else {
@@ -230,7 +276,7 @@ export async function svcPanel(ctx, reload, stateRef) {
                   xs.push(s);
                 }
               }
-              return h('div', { class: 'row', style: { justifyContent: 'flex-end', gap: '6px' } }, ...xs);
+              return h('div', { class: 'row-end row-sm' }, ...xs);
             },
           },
         ],
@@ -287,7 +333,11 @@ export async function svcPanel(ctx, reload, stateRef) {
       )
     )
   );
-  node._cleanup = () => clearTimeout(sTm);
+  node._cleanup = () => {
+    disposed = true;
+    clearTimeout(sTm);
+    clearTimeout(apidPollTimer);
+  };
   node._sseBusy = () => busyOps > 0;
   return node;
 }

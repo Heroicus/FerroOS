@@ -2,7 +2,7 @@
 include $(TOPDIR)/rules.mk
 
 PKG_NAME:=zte-core
-PKG_VERSION:=6.6.0
+PKG_VERSION:=7.0.3
 PKG_RELEASE:=1
 PKG_LICENSE:=GPL-2.0-only
 
@@ -18,11 +18,11 @@ define Package/zte-core
   SECTION:=utils
   CATEGORY:=Utilities
   TITLE:=FerroOS / ZWRT-OS unified pure-Rust multi-call control binary
-  DEPENDS:=@(TARGET_zte_zx279133||TARGET_mediatek_filogic||TARGET_rockchip_armv8||TARGET_x86_64||TARGET_taurus||TARGET_rtl9617c) +TARGET_zte_zx279133:kmod-zte-npu +TARGET_zte_zx279133:kmod-zte-fnoffload +libgcc +usign +curl +ca-bundle
+  DEPENDS:=@(aarch64||x86_64||arm||riscv64) +TARGET_zte_zx279133:kmod-zte-npu +TARGET_zte_zx279133:kmod-zte-fnoffload +libgcc +usign +curl +ca-bundle
 endef
 
 define Package/zte-core/description
-  Production hardware control, signed OTA updates, and FerroOS 6.1.5 ferro-apid
+  Production hardware control, signed OTA updates, and FerroOS 7.0.3 ferro-apid
   deterministic HTTP-over-UDS control plane for OpenWrt (zero standalone
   legacy cockpit, zero AI/MCP features).
 endef
@@ -53,16 +53,37 @@ endef
 define Build/Configure
 endef
 
-ifeq ($(CONFIG_TARGET_x86_64),y)
+ifneq ($(filter x86_64,$(ARCH))$(filter y,$(CONFIG_x86_64))$(filter y,$(CONFIG_TARGET_x86_64)),)
   RUST_TARGET_TRIPLE := x86_64-unknown-linux-musl
   RUST_LINKER_VAR := CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER
+else ifneq ($(filter riscv64,$(ARCH))$(filter y,$(CONFIG_riscv64)),)
+  RUST_TARGET_TRIPLE := riscv64gc-unknown-linux-musl
+  RUST_LINKER_VAR := CARGO_TARGET_RISCV64GC_UNKNOWN_LINUX_MUSL_LINKER
+else ifneq ($(filter arm,$(ARCH))$(filter y,$(CONFIG_arm)),)
+  ifeq ($(CONFIG_SOFT_FLOAT),y)
+    ifeq ($(CONFIG_arm_v7),y)
+      RUST_TARGET_TRIPLE := armv7-unknown-linux-musleabi
+      RUST_LINKER_VAR := CARGO_TARGET_ARMV7_UNKNOWN_LINUX_MUSLEABI_LINKER
+    else
+      RUST_TARGET_TRIPLE := arm-unknown-linux-musleabi
+      RUST_LINKER_VAR := CARGO_TARGET_ARM_UNKNOWN_LINUX_MUSLEABI_LINKER
+    endif
+  else
+    ifeq ($(CONFIG_arm_v7),y)
+      RUST_TARGET_TRIPLE := armv7-unknown-linux-musleabihf
+      RUST_LINKER_VAR := CARGO_TARGET_ARMV7_UNKNOWN_LINUX_MUSLEABIHF_LINKER
+    else
+      RUST_TARGET_TRIPLE := arm-unknown-linux-musleabihf
+      RUST_LINKER_VAR := CARGO_TARGET_ARM_UNKNOWN_LINUX_MUSLEABIHF_LINKER
+    endif
+  endif
 else
   RUST_TARGET_TRIPLE := aarch64-unknown-linux-musl
   RUST_LINKER_VAR := CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER
 endif
 
 RUST_BASE_FLAGS := -C target-feature=-crt-static -C force-unwind-tables=no -C link-arg=-Wl,--gc-sections -C link-arg=-Wl,--as-needed -C link-arg=-Wl,--no-eh-frame-hdr
-ifneq ($(filter aarch64,$(ARCH))$(filter y,$(CONFIG_aarch64)),)
+ifeq ($(CONFIG_TARGET_zte_zx279133),y)
   # ZX279133 Cortex-A53 has NO ARMv8 Crypto Extensions (aes/pmull/sha1/sha2);
   # disable crypto, aes, and sha2 explicitly alongside cortex-a53 so LLVM
   # never emits SIGILL CE instructions while keeping Cortex-A53 scheduling + CRC32.

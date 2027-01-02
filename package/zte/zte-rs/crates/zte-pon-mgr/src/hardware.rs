@@ -372,11 +372,20 @@ pub fn stop_pon_instance(ctx: &SysCtx) -> bool {
     true
 }
 
+/// Stop `zte-pond`, down `pon` netdev, and stop PON driver while upholding canonical lock order:
+/// `/etc/init.d/zte-pond` (`procd_zte-pond.lock`) runs BEFORE acquiring `MgrLock` (never inside it).
 pub fn stop_pon(ctx: &SysCtx, pon_dev: Option<&str>) -> Result<(), String> {
+    // Probe `MgrLock` availability BEFORE stopping `zte-pond`, then release immediately so
+    // `/etc/init.d/zte-pond` (`procd_zte-pond.lock`) never runs while holding `MgrLock` AND a
+    // busy `apply` never has `zte-pond` killed underneath it.
+    let probe_lock = MgrLock::acquire(ctx)?;
+    drop(probe_lock);
+
     let mut errors = String::new();
     if !stop_pon_instance(ctx) {
         errors.push_str(" zte-pond");
     }
+    let _lock = MgrLock::acquire(ctx)?;
     if let Some(dev) = pon_dev {
         if !dev.is_empty() && !ctx.run_ip_quiet(&["link", "set", "dev", dev, "down"]) {
             errors.push_str(" netdev");
@@ -514,6 +523,9 @@ pub enum PrepareStartOutcome {
 /// Acquires `MgrLock`, loads `npu-pon`, handles `pon.main.enabled=0`, downs `pon` if
 /// target PON MAC differs (avoiding `-EBUSY`), runs `zte-ponctl apply` -> unified
 /// `needs_calibration(state, want_mode, is_n6)` calibration -> brings `pon` up.
+/// Canonical lock order: `procd_zte-pond.lock` -> `MgrLock`.
+/// `cmd_prepare_start` is invoked from `zte-pond.init` (which already holds `procd_zte-pond.lock`)
+/// and therefore MUST NOT invoke `/etc/init.d/zte-pond` while holding `MgrLock`.
 pub fn cmd_prepare_start(
     ctx: &SysCtx,
     uci: &mut UciStore<'_>,
@@ -623,7 +635,9 @@ pub fn apply_pon(
         return Err("未检测到 PON 硬件".to_string());
     }
 
-    let _lock = MgrLock::acquire(ctx)?;
+    // Canonical lock order: procd_zte-pond.lock -> MgrLock.
+    // Release `lock` BEFORE any lock-taking `/etc/init.d/zte-pond` call (`stop instance1` / `start`).
+    let mut lock = MgrLock::acquire(ctx)?;
     ctx.sync_fs();
 
     let ponctl = ctx.ponctl_path();
@@ -645,6 +659,7 @@ pub fn apply_pon(
     let mut pon_dev = find_pon_netdev(ctx, uci);
 
     if enabled == "0" {
+        lock.release();
         stop_pon(ctx, pon_dev.as_deref())?;
         return Ok(());
     }
@@ -664,7 +679,7 @@ pub fn apply_pon(
     }
 
     pon_dev = find_pon_netdev(ctx, uci);
-    let old_mac = pon_dev
+    let mut old_mac = pon_dev
         .as_deref()
         .and_then(|d| ctx.read_trimmed(&format!("/sys/class/net/{d}/address")));
 
@@ -676,9 +691,15 @@ pub fn apply_pon(
     let mut downed_for_mac = false;
     if force_reinit || drv_mode.is_some_and(|dm| dm != want_mode) {
         mode_switch = true;
+        lock.release();
         if !stop_pon_instance(ctx) {
             return Err("切换制式时未能停止 zte-pond".to_string());
         }
+        lock = MgrLock::acquire(ctx)?;
+        pon_dev = find_pon_netdev(ctx, uci);
+        old_mac = pon_dev
+            .as_deref()
+            .and_then(|d| ctx.read_trimmed(&format!("/sys/class/net/{d}/address")));
         if let Some(ref dev) = pon_dev {
             if !ctx.run_ip_quiet(&["link", "set", "dev", dev, "down"]) {
                 return Err("切换制式时未能停用光口接口".to_string());
@@ -737,8 +758,11 @@ pub fn apply_pon(
             if !ctx.signal_zte_pond_hup() {
                 return Err("zte-pond 未接受重载信号".to_string());
             }
-        } else if !ctx.run_quiet(&init, &["start"], &[("ZTE_PON_ALREADY_APPLIED", "1")]) {
-            return Err("zte-pond 启动失败".to_string());
+        } else {
+            lock.release();
+            if !ctx.run_quiet(&init, &["start"], &[("ZTE_PON_ALREADY_APPLIED", "1")]) {
+                return Err("zte-pond 启动失败".to_string());
+            }
         }
     }
 

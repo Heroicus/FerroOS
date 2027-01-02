@@ -6,11 +6,8 @@ import { createApiClient, normalizeTxPayload } from './lib/api.js';
 import { createSseClient } from './lib/sse.js';
 import { parseHash } from './lib/router.js';
 import { mountAppShell, topicsForRoute } from './shell/app-shell.js';
-import { mountWebGLBackdrop, installBorderGlow } from './lib/fx-engine.js';
 
 async function bootstrap() {
-  mountWebGLBackdrop();
-  installBorderGlow();
   const rootEl = document.getElementById('app');
   if (!rootEl) return;
 

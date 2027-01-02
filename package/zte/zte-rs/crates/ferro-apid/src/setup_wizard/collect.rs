@@ -66,6 +66,9 @@ pub(super) fn collect_audit_current(sysroot: Option<&Path>) -> AuditCurrent {
     if sqm_uci.is_empty() {
         sqm_uci = parse_uci_file(&resolve_in_sysroot(sysroot, "/etc/config/zte_sqm"));
     }
+    if sqm_uci.is_empty() {
+        sqm_uci = parse_uci_file(&resolve_in_sysroot(sysroot, "/etc/config/sqm"));
+    }
     let dhcp_uci = parse_uci_file(&resolve_in_sysroot(sysroot, "/etc/config/dhcp"));
     let pon_uci = parse_uci_file(&resolve_in_sysroot(sysroot, "/etc/config/pon"));
     let cpufreq_uci = parse_uci_file(&resolve_in_sysroot(sysroot, "/etc/config/cpufreq"));
@@ -391,14 +394,29 @@ pub(super) fn collect_audit_current(sysroot: Option<&Path>) -> AuditCurrent {
 
     // 8. Live hardware telemetry (strictly no-op when `sysroot.is_some()`)
     if sysroot.is_none() {
+        let board = crate::snapshot::BoardCapabilities::detect(None);
         let pon_home = crate::live_hw::fetch_pon_home_json(None);
-        let npu_json = crate::live_hw::fetch_npu_status_json(None);
-        let wifi7_json = crate::live_hw::fetch_wifi7_status_json(None);
-        let sqm_json = crate::live_hw::fetch_sqm_status_json(None);
-        let lowlat_json = crate::live_hw::fetch_lowlat_status_json(None);
-        let pon_detail = crate::live_hw::fetch_pon_detail(None);
+        let (npu_json, wifi7_json, sqm_json, lowlat_json) = if board.is_zte() {
+            (
+                crate::live_hw::fetch_npu_status_json(None),
+                crate::live_hw::fetch_wifi7_status_json(None),
+                crate::live_hw::fetch_sqm_status_json(None),
+                crate::live_hw::fetch_lowlat_status_json(None),
+            )
+        } else {
+            (None, None, None, None)
+        };
+        let pon_detail = if board.has_pon {
+            crate::live_hw::fetch_pon_detail(None)
+        } else {
+            None
+        };
         let live_addrs = crate::live_hw::fetch_live_iface_addrs(None);
-        let live_bands = crate::live_hw::fetch_live_wifi_bands(None);
+        let live_bands = if board.is_zte() && board.has_wifi {
+            crate::live_hw::fetch_live_wifi_bands(None)
+        } else {
+            Vec::new()
+        };
 
         // PON detail (`zte-ponctl status`) + `ubus call zte.pon home`
         if let Some(ref pd) = pon_detail {

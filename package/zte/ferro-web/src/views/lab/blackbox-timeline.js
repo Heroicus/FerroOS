@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0-only
 // Lab Blackbox: Live/Replay Hero, 44/52px Timeline Rail, 5-Key Mobile Transport & 2x2 / Single-Chart Focus Switcher
 
-import { h, patchChildren, onEvent, fmtBitRate, renderBadge as rb, renderCard } from '../../lib/ui-kit.js';
+import { h, patchChildren, onEvent, fmtBitRate, renderBadge as rb, renderCard, renderEmptyState } from '../../lib/ui-kit.js';
 import { renderUiIconSvg } from '../../lib/icons.js';
+import { hasPon, hasNpu, hasWifi } from '../../lib/caps.js';
 import {
   arr, liveEl, cat, num, pos, fi, fPct, fclk, fspan,
   optMeta, tierB, decAnom, anomTone, D, S, B, cHead, subtabs, actAlert, frameCpu, fMemMb,
@@ -43,6 +44,10 @@ export function buildBlackbox(ctx, bb, act) {
     if (k >= 0) sIdx = k;
   }
 
+  const caps = ctx?.board?.capabilities || ctx?.store?.getState?.()?.capabilities || {};
+  const ponOn = hasPon(caps);
+  const npuOn = hasNpu(caps);
+  const wifiOn = hasWifi(caps);
   const root = D('stack');
   const expBtn = (fmt, s, label, cls = '') => {
     const b = h('button', {
@@ -65,7 +70,7 @@ export function buildBlackbox(ctx, bb, act) {
     renderUiIconSvg('stopwatch', 16),
     captureLabel
   );
-  const returnLiveBtn = h('button', { type: 'button', class: 'btn btn-primary', style: { display: paused ? 'inline-flex' : 'none' }, onClick: act.onLive }, '返回实时');
+  const returnLiveBtn = h('button', { type: 'button', class: 'btn btn-primary', hidden: !paused, onClick: act.onLive }, '返回实时');
   const modePill = rb(paused ? 'warn' : 'ok', paused ? '历史回放 · 只读' : '实时跟随中');
 
   const ramKb = (v) => (num(v) == null ? '—' : Math.round(Number(v) / 1024));
@@ -80,14 +85,14 @@ export function buildBlackbox(ctx, bb, act) {
     D(
       'stack-sm blackbox-hero-copy',
       h('div', { class: 'row' }, h('h2', { class: 'section-title' }, '17 分钟内存环形黑盒子'), modePill, frameCountBadge, rb('muted', `环形缓冲 ${rKb} KB · 闪存写入 ${nand == null ? '—' : fi(nand)} 次`)),
-      h('p', { class: 'section-sub' }, '秒级记录吞吐、光路、无线与硬件转发指标，网络波动瞬间定格现场或拖拽时间轴回溯。')
+      h('p', { class: 'section-sub' }, `秒级记录${['吞吐', ponOn ? '光路' : null, wifiOn ? '无线' : null, npuOn ? '硬件转发' : '流表快转'].filter(Boolean).join('、')}指标，网络波动瞬间定格现场或拖拽时间轴回溯。`)
     ),
     h('div', { class: 'row' }, hasFrz ? subtabs([['ring', '实时环形 (17m)'], ['freeze', `定格快照 #${fid}`]], src, act.onSrc) : null, exportHeroBtn, paused ? returnLiveBtn : captureHeroBtn, !paused ? returnLiveBtn : null)
   );
 
   if (err) root.appendChild(actAlert('danger', '黑盒子帧读取异常', err, '重试读取', () => act.onReload(true)));
   if (!n) {
-    root.appendChild(renderCard(null, D('stack', heroBar, D('empty-box', src === 'freeze' ? '当前定格快照窗口暂无采样帧。' : '正在初始化每秒无损内存环形采样…'), replay ? D('row', B('返回实时', act.onLive, 'btn-primary')) : null)));
+    root.appendChild(renderCard(null, D('stack', heroBar, renderEmptyState(src === 'freeze' ? '当前定格快照窗口暂无采样帧' : '正在初始化每秒无损内存环形采样…', src === 'freeze' ? '请先触发一次现场定格捕获或切回实时环形缓冲' : '系统每秒采集硬件与网络状态入内存环，零闪存损耗', replay ? B('返回实时', act.onLive, 'btn-primary') : null, { icon: 'clock' }))));
     return root;
   }
 
@@ -96,7 +101,14 @@ export function buildBlackbox(ctx, bb, act) {
   const tSlot = S();
   const aSlot = S();
 
-  const ms = [['处理器占用', 'info'], ['可用物理内存', 'ok'], ['WAN 实时吞吐', 'info'], ['硬件加速连接', 'ok'], ['光路收光功率', 'neutral']].map(([l, t]) => {
+  const msDefs = [
+    ['处理器占用', 'info'],
+    ['可用物理内存', 'ok'],
+    ['WAN 实时吞吐', 'info'],
+    [npuOn ? '硬件加速连接' : '流表快转连接', 'ok'],
+    ...(ponOn ? [['光路收光功率', 'neutral']] : []),
+  ];
+  const ms = msDefs.map(([l, t]) => {
     const val = D('stat-value mono', '--');
     const sub = D('stat-sub', '--');
     return { el: D(`stat-tile stat-${t}`, D('stat-label', l), val, sub), val, sub };
@@ -119,9 +131,14 @@ export function buildBlackbox(ctx, bb, act) {
   const trackWrap = D('bb-track-wrap', D('bb-track', tCur, ...marks), slider);
 
   const mkS = (label, color, get, fmt, dash = false) => ({ label, color, get, fmt, dash, fill: !dash });
-  const m4 = ['wan', 'optical', 'flow'].includes(bbM4)
+  const allowedM4 = ['wan', ...(ponOn ? ['optical'] : []), ...(npuOn ? ['flow'] : [])];
+  const m4 = allowedM4.includes(bbM4)
     ? bbM4
-    : frames.some((f) => num(f.wan_rx_kbps, f.wan_tx_kbps) !== null) ? 'wan' : frames.some((f) => num(f.optical_rx_dbm) !== null) ? 'optical' : 'flow';
+    : frames.some((f) => num(f.wan_rx_kbps, f.wan_tx_kbps) !== null)
+      ? 'wan'
+      : ponOn && frames.some((f) => num(f.optical_rx_dbm) !== null)
+        ? 'optical'
+        : npuOn ? 'flow' : 'wan';
   const s4 = m4 === 'wan'
     ? { title: 'WAN 吞吐趋势 (Mbps)', short: 'WAN 吞吐', unit: 'Mbps', minB: 0, series: [mkS('下行', 'var(--chart-down)', (f) => (f.wan_rx_kbps != null ? +f.wan_rx_kbps / 1000 : null), (v) => `下行 ${v.toFixed(1)}M`), mkS('上行', 'var(--chart-up)', (f) => (f.wan_tx_kbps != null ? +f.wan_tx_kbps / 1000 : null), (v) => `上行 ${v.toFixed(1)}M`, true)] }
     : m4 === 'flow'
@@ -131,7 +148,7 @@ export function buildBlackbox(ctx, bb, act) {
   const chartDefs = [
     { title: '处理器与软中断 (%)', short: 'CPU 占用', unit: '%', minB: 0, maxB: 100, series: [mkS('总占用', 'var(--chart-down)', frameCpu, (v) => `${v.toFixed(1)}%`), mkS('软中断', 'var(--warn)', (f) => f.cpu_softirq_pct, (v) => `软中断 ${v.toFixed(1)}%`, true)] },
     { title: '可用物理内存 (MB)', short: '可用内存', unit: 'MB', minB: 0, series: [mkS('可用内存', 'var(--chart-up)', fMemMb, (v) => `${v} MB`)] },
-    { title: '活跃连接与硬件转发 (条)', short: '硬件连接', unit: '条', minB: 0, series: [mkS('总连接', 'var(--warn)', (f) => f.ct_total, (v) => `总计 ${fi(v)}`, true), mkS('硬件转发', 'var(--chart-down)', (f) => f.ct_hw_offload, (v) => `硬解 ${fi(v)}`)] },
+    { title: '活跃连接与转发 (条)', short: npuOn ? '硬件连接' : '流表连接', unit: '条', minB: 0, series: [mkS('总连接', 'var(--warn)', (f) => f.ct_total, (v) => `总计 ${fi(v)}`, true), mkS(npuOn ? '硬件转发' : '流表快转', 'var(--chart-down)', (f) => f.ct_hw_offload, (v) => `${npuOn ? '硬解' : '快转'} ${fi(v)}`)] },
     s4,
   ];
   const onCh = (i, drag) => (i === null ? kfCard.drawTbl(sIdx) : pickIdx(i, !drag, true, true));
@@ -164,17 +181,18 @@ export function buildBlackbox(ctx, bb, act) {
     const c = frameCpu(f); const mm = fMemMb(f);
     const rxK = num(f.wan_rx_kbps); const txK = num(f.wan_tx_kbps);
     const ctOk = f.conntrack_complete === true && f.ct_hw_offload != null;
-    const op = optMeta(f.optical_rx_dbm);
-    [
+    const op = ponOn ? optMeta(f.optical_rx_dbm) : null;
+    const metricVals = [
       [fPct(c), c !== null ? cat(`软中断 ${fPct(f.cpu_softirq_pct)}`, f.soc_temp_c != null && `温度 ${(+f.soc_temp_c).toFixed(1)}°C`) : '--'],
       [mm !== null ? `${mm} MB` : '--', mm !== null ? cat(`${fi(f.mem_avail_kb)} KB`, f.zram_used_kb != null && `压缩内存 ${Math.round(+f.zram_used_kb / 1024)}M`) : '--'],
       [rxK !== null ? fmtBitRate(rxK * 1000) : '--', txK !== null ? `上行 ${fmtBitRate(txK * 1000)}` : '--'],
-      [ctOk ? fi(f.ct_hw_offload) : '--', ctOk ? cat(`总连接 ${fi(f.ct_total)}`, f.hw_offload_pct != null && `占比 ${fPct(f.hw_offload_pct)}`) : f.zcam_used != null ? `流表槽 ${fi(f.zcam_used)}` : '--'],
-      [op.text, f.optical_rx_dbm != null ? cat(op.label, f.optical_tx_dbm != null && `发光 ${(+f.optical_tx_dbm).toFixed(2)} dBm`) : '未接入光模块'],
-    ].forEach(([v, s], k) => { liveEl(ms[k].val).textContent = v; liveEl(ms[k].sub).textContent = s; });
+      [ctOk ? fi(f.ct_hw_offload) : npuOn ? '--' : fi(f.ct_total), ctOk ? cat(`总连接 ${fi(f.ct_total)}`, f.hw_offload_pct != null && `占比 ${fPct(f.hw_offload_pct)}`) : (npuOn && f.zcam_used != null ? `流表槽 ${fi(f.zcam_used)}` : f.ct_total != null ? `总连接 ${fi(f.ct_total)}` : '--')],
+      ...(ponOn ? [[op.text, f.optical_rx_dbm != null ? cat(op.label, f.optical_tx_dbm != null && `发光 ${(+f.optical_tx_dbm).toFixed(2)} dBm`) : '未接入光模块']] : []),
+    ];
+    metricVals.forEach(([v, s], k) => { if (ms[k]) { liveEl(ms[k].val).textContent = v; liveEl(ms[k].sub).textContent = s; } });
 
     liveEl(detailStamp).textContent = cat(`#${f.seq}`, f.detail?.interval_ms ? `增量跨度 ${f.detail.interval_ms} ms` : '基础帧');
-    patchChildren(liveEl(detailRows), telemetryRows(f).map(([name, val]) => h('div', { class: 'soft-panel stack', 'data-key': name }, S('t-caption', name), S('hint mono', val))));
+    patchChildren(liveEl(detailRows), telemetryRows(f, caps).map(([name, val]) => h('div', { class: 'metric-cell stack-xs', 'data-key': name }, S('t-caption', name), S('hint mono', val))));
   }
 
   const playBtn = B(play ? '⏸' : '▶', () => act.onPlay(sIdx, n), play ? 'btn-primary' : '', { 'aria-label': play ? '暂停回放' : '自动回放' });
@@ -233,14 +251,15 @@ export function buildBlackbox(ctx, bb, act) {
           trackWrap,
           D('spread hint mono', S(null, `起点 #${f0.seq} · ${fclk(f0.ts_sec)}`), S('bb-mid-tick', `中点 #${fM.seq} · ${fclk(fM.ts_sec)}`), latestTickEl)
         ),
-        D('stat-grid-5 bb-stat-grid', ...ms.map((m) => m.el))
+        D(ponOn ? 'stat-grid-5 bb-stat-grid' : 'grid-4 bb-stat-grid', ...ms.map((m) => m.el))
       )
     )
   );
 
+  const m4Tabs = [['wan', 'WAN 吞吐'], ...(ponOn ? [['optical', '收光功率']] : []), ...(npuOn ? [['flow', '流表槽位']] : [])];
   root.appendChild(
     renderCard(
-      cHead('全链路多维趋势回放', rb('muted', '点击或横向滑动波形可逐秒回溯'), subtabs([['wan', 'WAN 吞吐'], ['optical', '收光功率'], ['flow', '流表槽位']], m4, act.onM4)),
+      cHead('全链路多维趋势回放', rb('muted', '点击或横向滑动波形可逐秒回溯'), m4Tabs.length > 1 ? subtabs(m4Tabs, m4, act.onM4) : null),
       D('stack', D('bb-chart-switcher', ...focusBtns), D('bb-chart-grid', ...chartWraps))
     )
   );
@@ -250,17 +269,17 @@ export function buildBlackbox(ctx, bb, act) {
   const detailDisclosure = h(
     'details',
     { class: 'adv-disclosure', 'data-key': 'bb-detail-disclosure', ...(detailOpen ? { open: true } : {}) },
-    h('summary', null, D('spread', h('strong', null, '当前帧 · 各核、线路与无线转发'), detailStamp)),
-    h('div', { class: 'stack', style: { paddingTop: '10px', gap: '10px' } }, detailRows, S('hint', '↓ 为下载、↑ 为上传，各线路不重复相加；— 表示未采集、重置或尚无比较基线。'))
+    h('summary', null, D('spread', h('strong', null, wifiOn ? '当前帧 · 各核、线路与无线转发' : '当前帧 · 各核与线路状态'), detailStamp)),
+    h('div', { class: 'stack' }, detailRows, S('hint', '↓ 为下载、↑ 为上传，各线路不重复相加；— 表示未采集、重置或尚无比较基线。'))
   );
   detailDisclosure.addEventListener('toggle', () => { bb.detailOpen = detailDisclosure.open; });
   root.appendChild(detailDisclosure);
 
-  const { el: sumSnapRow, progressLabel } = buildSummaryAndSnapshots({ frames, data, frz, fid, preC, hasFrz, src, rKb, fKb, axis, aIdx, replay, loading, capture, act });
+  const { el: sumSnapRow, progressLabel } = buildSummaryAndSnapshots({ frames, data, frz, fid, preC, hasFrz, src, rKb, fKb, axis, aIdx, replay, loading, capture, act, caps });
   root.appendChild(sumSnapRow);
-  root.appendChild(buildSentinelsCard({ frames, aIdx, sentinelHits, onPickIdx: (idx) => pickIdx(idx, true, true, true) }));
+  root.appendChild(buildSentinelsCard({ frames, aIdx, sentinelHits, onPickIdx: (idx) => pickIdx(idx, true, true, true), caps }));
 
-  kfCard = buildKeyframesCard({ frames, aIdx, tMode, onMode: act.onMode, onPickIdx: (idx) => pickIdx(idx, true, true, true) });
+  kfCard = buildKeyframesCard({ frames, aIdx, tMode, onMode: act.onMode, onPickIdx: (idx) => pickIdx(idx, true, true, true), caps });
   root.appendChild(kfCard.el);
 
   syncView(sIdx);

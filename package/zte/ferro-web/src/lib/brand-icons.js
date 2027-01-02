@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-only
-// Apple CN App Store brand artwork registry & >= 12px monogram fallback (zero view imports).
+// Apple CN App Store brand artwork registry + Virgin pastel vector plugin fallback (zero view imports).
 // Keep exact aliases: QQ Music is not QQ.
+
+import { svgEl } from './dom.js';
 
 const icons = new Map();
 const nameKey = (value) => value.normalize('NFKC').toLowerCase().replace(/\s+/g, '');
@@ -24,10 +26,84 @@ for (const [file, ...aliases] of [
   for (const alias of aliases) icons.set(nameKey(alias), src);
 }
 
+// Virgin-style soft pastel vector glyphs for router packages & extensions (eliminates grey monogram blocks).
+const PKG_GLYPHS = {
+  proxy: 'M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18ZM3 12h18M12 3c-4.5 5-4.5 13 0 18 4.5-5 4.5-13 0-18Z',
+  vpn: 'M12 2.8 19.5 6v5.2q0 6.8-7.5 10.2Q4.5 18 4.5 11.2V6ZM9 12l2 2 4-4',
+  dns: 'M4 7h16M4 12h16M4 17h10M18 15l2 2-2 2',
+  tunnel: 'M7 17L17 7M9 7h8v8M5 12a7 7 0 0 1 7-7',
+  storage: 'M4 7.5A1.8 1.8 0 0 1 5.8 5.7h4l1.6 1.8h6.8A1.8 1.8 0 0 1 20 9.3v8.2a1.8 1.8 0 0 1-1.8 1.8H5.8A1.8 1.8 0 0 1 4 17.5V7.5Z',
+  download: 'M12 4v12m-4.5-4.5L12 16l4.5-4.5M5 20h14',
+  container: 'M12 3.5l8.5 4.5-8.5 4.5L3.5 8ZM3.5 12l8.5 4.5 8.5-4.5M3.5 16l8.5 4.5 8.5-4.5',
+  terminal: 'M5 8l4.5 4L5 16m6.5 0H19',
+  mesh: 'M3.5 9.5a13.5 13.5 0 0 1 17 0M6.8 13.2a8.8 8.8 0 0 1 10.4 0M10.2 16.8a2.6 2.6 0 0 1 3.6 0M12 19.2h.01',
+  bolt: 'M13 2 4 14h7l-1 8 10-12h-8Z',
+};
+
+const PKG_RULES = [
+  [/mihomo|clash|sing-?box|xray|v2ray|shadowsocks|trojan|hysteria|nikki|passwall|ssr|ipsec-gw/i, 'proxy', 'is-accent'],
+  [/tailscale|zerotier|wireguard|ipsec|openvpn|easytier|n2n|tinc|strongswan|rp-pppoe/i, 'vpn', 'is-ok'],
+  [/adguard|smartdns|mosdns|pihole|dnsmasq|unbound|coredns|chinadns/i, 'dns', 'is-ok'],
+  [/lucky|frp[cs]?|ddns|ddnsto|caddy|nginx|haproxy|socat|cloudflared|ngrok|nps|zeronews|natpierce|miniupnp/i, 'tunnel', 'is-cyan'],
+  [/aria2|transmission|qbittorrent|syncthing|rclone|baidupcs|xunlei/i, 'download', 'is-warn'],
+  [/openlist|alist|samba|ksmbd|cifs|nfs|webdav|minidlna|hd-?idle|usbutils|kmod-fs|ntfs|exfat|xfs|btrfs|fdisk|lsblk/i, 'storage', 'is-warn'],
+  [/docker|podman|containerd|kmod-|kernel|ferro-base|opkg|apk|luci-/i, 'container', 'is-accent'],
+  [/ttyd|openssh|dropbear|iperf|tcpdump|ethtool|htop|mtr|vnstat|nano|curl|wget|jq|tmux|screen|lsof|bandwhich|iftop/i, 'terminal', 'is-slate'],
+  [/prplmesh|easymesh|zmesh|hostapd|wpad|wifi|mesh/i, 'mesh', 'is-accent'],
+  [/sqm|cake|qos|wol|wakeonlan|etherwake|upnp|mwan3|pppoe|portal|watchdog/i, 'bolt', 'is-cyan'],
+];
+
+const CAT_RULES = [
+  [/proxy_sec|proxy_security|代理|分流|proxy/i, 'proxy', 'is-accent'],
+  [/mesh_remote|组网|vpn|隧道|安全/i, 'vpn', 'is-ok'],
+  [/dns_ad|dns|广告|净化/i, 'dns', 'is-ok'],
+  [/ddns_nat|穿透|反代|域名/i, 'tunnel', 'is-cyan'],
+  [/下载/i, 'download', 'is-warn'],
+  [/storage_dl|存储|共享|文件|磁盘/i, 'storage', 'is-warn'],
+  [/net_tools|containers_tools|drivers_fs|system_core|容器|驱动|系统|核心/i, 'container', 'is-accent'],
+  [/user_ext|工具|终端|调试|扩展/i, 'terminal', 'is-slate'],
+  [/无线|mesh/i, 'mesh', 'is-accent'],
+];
+
+function matchPkgGlyph(label, catId) {
+  for (const [re, glyph, tone] of PKG_RULES) {
+    if (re.test(label)) return { glyph, tone };
+  }
+  const cat = String(catId || '').trim();
+  if (cat) {
+    for (const [re, glyph, tone] of CAT_RULES) {
+      if (re.test(cat)) return { glyph, tone };
+    }
+  }
+  return null;
+}
+
+function makePkgGlyphNode(glyph, tone, size) {
+  const box = document.createElement('span');
+  box.className = `ov-brand-glyph ${tone}`;
+  box.style.width = box.style.height = `${size}px`;
+  box.setAttribute('aria-hidden', 'true');
+  const gSize = Math.max(15, Math.round(size * 0.54));
+  box.appendChild(svgEl('svg', {
+    width: gSize, height: gSize, viewBox: '0 0 24 24',
+    fill: 'none', stroke: 'currentColor', 'stroke-width': 1.85,
+    'stroke-linecap': 'round', 'stroke-linejoin': 'round', 'aria-hidden': 'true',
+  }, svgEl('path', { d: PKG_GLYPHS[glyph] || PKG_GLYPHS.container })));
+  return box;
+}
+
+export function renderStoreCategoryIcon(name, category, size = 40) {
+  const label = String(name || '').trim();
+  const pkg = matchPkgGlyph(label, category) || { glyph: 'container', tone: 'is-accent' };
+  return makePkgGlyphNode(pkg.glyph, pkg.tone, size);
+}
+
 export function renderOverviewAppIcon(name, catId, size = 30) {
   const label = String(name || '').trim();
   const src = icons.get(nameKey(label));
-  function initials() {
+  function fallback() {
+    const pkg = matchPkgGlyph(label, catId);
+    if (pkg) return makePkgGlyphNode(pkg.glyph, pkg.tone, size);
     const text = document.createElement('span');
     text.className = 'ov-brand-text';
     text.style.width = text.style.height = `${size}px`;
@@ -36,15 +112,13 @@ export function renderOverviewAppIcon(name, catId, size = 30) {
     text.textContent = Array.from(label)[0] || '?';
     return text;
   }
-  if (!src) return initials();
+  if (!src) return fallback();
   const img = document.createElement('img');
   img.className = 'ov-brand-image';
   img.alt = '';
   img.style.borderRadius = '22%';
   img.width = img.height = size;
-  img.addEventListener('error', () => img.replaceWith(initials()), { once: true });
+  img.addEventListener('error', () => img.replaceWith(fallback()), { once: true });
   img.src = src;
   return img;
 }
-
-export const renderBrandAppIcon = renderOverviewAppIcon;

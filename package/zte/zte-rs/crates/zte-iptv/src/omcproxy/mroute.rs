@@ -110,6 +110,7 @@ pub struct MfcV6 {
     pub src: Ipv6Addr,
     pub grp: Ipv6Addr,
     pub last_active_sec: u64,
+    pub(crate) last_used_seq: u64,
 }
 
 impl Default for MfcV6 {
@@ -119,6 +120,7 @@ impl Default for MfcV6 {
             src: Ipv6Addr::UNSPECIFIED,
             grp: Ipv6Addr::UNSPECIFIED,
             last_active_sec: 0,
+            last_used_seq: 0,
         }
     }
 }
@@ -146,6 +148,7 @@ pub struct OmcRuntime {
     pub mfcs4: Box<[MfcV4; MAX_MFC_V4]>,
     pub groups6: Box<[GroupV6; MAX_GROUPS_V6]>,
     pub mfcs6: Box<[MfcV6; MAX_MFC_V6]>,
+    pub(crate) mfcs6_seq: u64,
 }
 
 #[inline]
@@ -175,6 +178,7 @@ impl OmcRuntime {
             mfcs4: Box::new([MfcV4::default(); MAX_MFC_V4]),
             groups6: Box::new([GroupV6::default(); MAX_GROUPS_V6]),
             mfcs6: Box::new([MfcV6::default(); MAX_MFC_V6]),
+            mfcs6_seq: 0,
         }
     }
 
@@ -537,7 +541,7 @@ impl OmcRuntime {
         }
     }
 
-    fn sync_group_mfcs_v6(&mut self, grp: Ipv6Addr, down_mask: u32) {
+    pub(crate) fn sync_group_mfcs_v6(&mut self, grp: Ipv6Addr, down_mask: u32) {
         for i in 0..MAX_MFC_V6 {
             if !self.mfcs6[i].used || self.mfcs6[i].grp != grp {
                 continue;
@@ -698,6 +702,63 @@ impl OmcRuntime {
         }
     }
 
+    pub(crate) fn handle_nocache_v6_at(
+        &mut self,
+        mif: mifi_t,
+        src: Ipv6Addr,
+        dst: Ipv6Addr,
+        now: u64,
+    ) {
+        if mif != self.up_mif6 {
+            return;
+        }
+        let Some(gidx) = self.find_or_create_group_v6(dst, false) else {
+            return;
+        };
+        let down_mask = self.groups6[gidx].down_mask;
+        if down_mask == 0 {
+            return;
+        }
+        let mut slot = None;
+        let mut oldest_idx = 0usize;
+        let mut oldest_key = (u64::MAX, u64::MAX);
+        for i in 0..MAX_MFC_V6 {
+            if self.mfcs6[i].used {
+                if self.mfcs6[i].src == src && self.mfcs6[i].grp == dst {
+                    slot = Some(i);
+                    break;
+                }
+                let key = (self.mfcs6[i].last_active_sec, self.mfcs6[i].last_used_seq);
+                if key < oldest_key {
+                    oldest_key = key;
+                    oldest_idx = i;
+                }
+            } else if slot.is_none() {
+                slot = Some(i);
+            }
+        }
+        let s = match slot {
+            Some(free_or_match) => free_or_match,
+            None => {
+                // Capacity-pressure reclamation when the 256-entry IPv6 MFC table is full:
+                // evict the oldest/LRU entry cleanly so new streams still forward.
+                let old_src = self.mfcs6[oldest_idx].src;
+                let old_grp = self.mfcs6[oldest_idx].grp;
+                self.program_mfc_v6(old_src, old_grp, 0, true);
+                oldest_idx
+            }
+        };
+        self.mfcs6_seq = self.mfcs6_seq.saturating_add(1);
+        self.mfcs6[s] = MfcV6 {
+            used: true,
+            src,
+            grp: dst,
+            last_active_sec: now,
+            last_used_seq: self.mfcs6_seq,
+        };
+        self.program_mfc_v6(src, dst, down_mask, false);
+    }
+
     pub fn on_mld_readable(&mut self) {
         if self.mld_fd < 0 {
             return;
@@ -728,33 +789,7 @@ impl OmcRuntime {
             if let Some(ev) = parse_mld_packet(pkt) {
                 match ev {
                     MldPacketEvent::KernelNocache { mif, src, dst } => {
-                        if mif == self.up_mif6 {
-                            if let Some(gidx) = self.find_or_create_group_v6(dst, false) {
-                                let down_mask = self.groups6[gidx].down_mask;
-                                if down_mask != 0 {
-                                    let mut slot = None;
-                                    for i in 0..MAX_MFC_V6 {
-                                        if self.mfcs6[i].used {
-                                            if self.mfcs6[i].src == src && self.mfcs6[i].grp == dst {
-                                                slot = Some(i);
-                                                break;
-                                            }
-                                        } else if slot.is_none() {
-                                            slot = Some(i);
-                                        }
-                                    }
-                                    if let Some(s) = slot {
-                                        self.mfcs6[s] = MfcV6 {
-                                            used: true,
-                                            src,
-                                            grp: dst,
-                                            last_active_sec: mono_sec(),
-                                        };
-                                        self.program_mfc_v6(src, dst, down_mask, false);
-                                    }
-                                }
-                            }
-                        }
+                        self.handle_nocache_v6_at(mif, src, dst, mono_sec());
                     }
                     MldPacketEvent::Membership(actions) => {
                         let rx_ifindex = parse_cmsg_ifindex(
@@ -1070,17 +1105,9 @@ impl OmcRuntime {
         );
     }
 
-    /// Expire IPv6 multicast forwarding cache entries that have been idle for >300s.
-    pub fn expire_idle_mfcs_v6(&mut self, now: u64) {
-        for i in 0..MAX_MFC_V6 {
-            if self.mfcs6[i].used && now > self.mfcs6[i].last_active_sec.saturating_add(300) {
-                let src = self.mfcs6[i].src;
-                let grp = self.mfcs6[i].grp;
-                self.program_mfc_v6(src, grp, 0, true);
-                self.mfcs6[i].used = false;
-            }
-        }
-    }
+    /// IPv6 multicast route eviction must not rely on a wall-clock timer without real
+    /// kernel forwarding-activity counters; membership expiry/leave already tears down MFCs.
+    pub fn expire_idle_mfcs_v6(&mut self, _now: u64) {}
 
     pub fn on_periodic_tick(&mut self) {
         let mut expirations: u64 = 0;
@@ -1172,7 +1199,8 @@ impl OmcRuntime {
             }
         }
 
-        self.expire_idle_mfcs_v6(now);
+        // IPv6 mfcs6 entries stay active while group membership is live (no timer-only eviction
+        // without real forwarding activity counters); membership expiry above cleans via sync_group_mfcs_v6.
 
         self.write_status_json();
     }
@@ -1217,5 +1245,55 @@ impl OmcRuntime {
 impl Drop for OmcRuntime {
     fn drop(&mut self) {
         self.cleanup();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ipv6_mfc_table_full_evicts_oldest_lru_while_keeping_timer_eviction_disabled() {
+        let mut ocfg = OmcConfig::default();
+        ocfg.up_name = "pon.45".into();
+        ocfg.down_names = vec!["br-lan".into()];
+        ocfg.status_path.clear();
+        let downs = vec![DownlinkIface {
+            name: "br-lan".into(),
+            ifindex: 5,
+            vif4: 1,
+            mif6: 1,
+            addr4: Ipv4Addr::new(192, 168, 1, 1),
+            addr6_ll: Some("fe80::1".parse().unwrap()),
+        }];
+        let mut ort = OmcRuntime::new(ocfg, 3, downs);
+        let grp6: Ipv6Addr = "ff0e::101".parse().unwrap();
+        ort.groups6[0].used = true;
+        ort.groups6[0].grp = grp6;
+        ort.groups6[0].down_mask = 0x1;
+
+        for idx in 0..MAX_MFC_V6 {
+            let src = Ipv6Addr::new(0x2001, 0x0db8, 0, 0, 0, 0, 0, (idx as u16) + 1);
+            ort.handle_nocache_v6_at(ort.up_mif6, src, grp6, 100);
+        }
+        assert!(ort.mfcs6.iter().all(|e| e.used));
+
+        // Timer alone must NEVER drop active streams
+        ort.expire_idle_mfcs_v6(1_000);
+        assert!(ort.mfcs6.iter().all(|e| e.used));
+
+        // Refresh entry 0 so entry 1 becomes the LRU victim
+        let src0 = Ipv6Addr::new(0x2001, 0x0db8, 0, 0, 0, 0, 0, 1);
+        let src1 = Ipv6Addr::new(0x2001, 0x0db8, 0, 0, 0, 0, 0, 2);
+        ort.handle_nocache_v6_at(ort.up_mif6, src0, grp6, 200);
+
+        // Inserting stream #257 must reclaim the LRU entry (slot 1) cleanly
+        let new_src = Ipv6Addr::new(0x2001, 0x0db8, 0, 1, 0, 0, 0, 1);
+        ort.handle_nocache_v6_at(ort.up_mif6, new_src, grp6, 200);
+
+        assert!(ort.mfcs6.iter().any(|e| e.used && e.src == src0));
+        assert!(!ort.mfcs6.iter().any(|e| e.used && e.src == src1));
+        assert!(ort.mfcs6.iter().any(|e| e.used && e.src == new_src));
+        assert_eq!(ort.mfcs6[1].src, new_src);
     }
 }

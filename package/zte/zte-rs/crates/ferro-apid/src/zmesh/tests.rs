@@ -3430,3 +3430,139 @@ fn in_process_sync_local_wifi_applies_zmesh_creds_without_subprocess() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn wireless_sync_and_onboard_sync_mlo_creds_without_zmeshd_json() {
+    let dir = tmp_dir("ws_mlo_creds");
+    let sys = dir.join("sys");
+    let tx = dir.join("tx");
+    fs::create_dir_all(sys.join("etc/config")).unwrap();
+    fs::create_dir_all(sys.join("var/run/zmesh")).unwrap();
+    fs::create_dir_all(&tx).unwrap();
+
+    // Primary router uses MLO (`zte_wifi7_mlo`) and `/etc/config/zmesh` is still on stale credentials,
+    // with NO deprecated `/var/run/zmesh/zmeshd.json` runtime cache present.
+    fs::write(
+        sys.join("etc/config/wireless"),
+        concat!(
+            "config wifi-device 'radio0'\n",
+            "\toption type 'mac80211'\n",
+            "\toption band '2g'\n\n",
+            "config wifi-device 'radio1'\n",
+            "\toption type 'mac80211'\n",
+            "\toption band '5g'\n\n",
+            "config wifi-iface 'zte_wifi7_mlo'\n",
+            "\toption zte_owner 'zte-wifi7-v2'\n",
+            "\toption ifname 'zte-mld0'\n",
+            "\toption device 'radio0'\n",
+            "\toption mode 'ap'\n",
+            "\toption network 'lan'\n",
+            "\toption mlo '1'\n",
+            "\toption ssid 'MLO-Home7'\n",
+            "\toption encryption 'sae-mixed'\n",
+            "\toption key 'StrongMLOKey99'\n",
+        ),
+    )
+    .unwrap();
+    fs::write(
+        sys.join("etc/config/zmesh"),
+        concat!(
+            "config zmesh 'global'\n",
+            "\toption enabled '1'\n",
+            "\toption role 'controller'\n",
+            "\toption ssid 'StaleOldSSID'\n",
+            "\toption encryption 'psk2'\n",
+            "\toption passphrase 'StaleOldKey123'\n",
+            "\toption smart_connect '1'\n",
+        ),
+    )
+    .unwrap();
+
+    let mut sync_calls = 0usize;
+    assert!(super::actions::ensure_live_zmesh_creds_before_onboard_in(
+        Some(&sys),
+        || {
+            sync_calls += 1;
+            Ok(())
+        },
+    ));
+    assert_eq!(sync_calls, 1);
+
+    // Once zmesh UCI matches primary router MLO creds, no duplicate reload is triggered even without zmeshd.json.
+    fs::write(
+        sys.join("etc/config/zmesh"),
+        concat!(
+            "config zmesh 'global'\n",
+            "\toption enabled '1'\n",
+            "\toption role 'controller'\n",
+            "\toption ssid 'MLO-Home7'\n",
+            "\toption encryption 'sae-mixed'\n",
+            "\toption passphrase 'StrongMLOKey99'\n",
+            "\toption smart_connect '1'\n",
+        ),
+    )
+    .unwrap();
+    assert!(!super::actions::ensure_live_zmesh_creds_before_onboard_in(
+        Some(&sys),
+        || {
+            sync_calls += 1;
+            Ok(())
+        },
+    ));
+    assert_eq!(sync_calls, 1);
+
+    // Start mock zmeshd Unix socket: call #1 accepts wireless_sync, call #2 rejects unadmitted peer
+    let sock_path = sys.join("var/run/zmesh/zmeshd.sock");
+    let listener = UnixListener::bind(&sock_path).unwrap();
+    let captured: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let cap_srv = Arc::clone(&captured);
+    let srv = thread::spawn(move || {
+        for idx in 0..2 {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut r = BufReader::new(stream.try_clone().unwrap());
+            let mut line = String::new();
+            r.read_line(&mut line).unwrap();
+            cap_srv.lock().unwrap().push(line.clone());
+            let resp = if idx == 0 {
+                "{\"jsonrpc\":\"2.0\",\"result\":{\"ok\":true,\"al_mac\":\"74:97:81:10:20:30\",\"action\":\"wireless_sync\",\"error\":\"\"}}\n"
+            } else {
+                "{\"jsonrpc\":\"2.0\",\"result\":{\"ok\":false,\"al_mac\":\"74:97:81:10:20:31\",\"action\":\"wireless_sync\",\"error\":\"node is not admitted\"}}\n"
+            };
+            stream.write_all(resp.as_bytes()).unwrap();
+        }
+    });
+
+    let board = BoardCapabilities::g100s_17n3();
+    let r1 = handle_wireless_mesh_post(
+        &make_req(r#"{"action":"node_action","al_mac":"74:97:81:10:20:30","node_action":"wireless_sync"}"#),
+        Some(&sys),
+        &tx,
+        &board,
+        "ws-ok",
+    );
+    assert_eq!(r1.status, 200);
+    let b1 = String::from_utf8_lossy(&r1.body);
+    assert!(b1.contains(r#""ok":true"#), "{b1}");
+
+    let r2 = handle_wireless_mesh_post(
+        &make_req(r#"{"action":"node_action","al_mac":"74:97:81:10:20:31","node_action":"wireless_sync"}"#),
+        Some(&sys),
+        &tx,
+        &board,
+        "ws-rej",
+    );
+    assert_eq!(r2.status, 200);
+    let b2 = String::from_utf8_lossy(&r2.body);
+    assert!(b2.contains(r#""ok":false"#), "{b2}");
+    assert!(b2.contains(r#""error":"node is not admitted""#), "{b2}");
+
+    srv.join().unwrap();
+    let reqs = captured.lock().unwrap();
+    assert_eq!(reqs.len(), 2);
+    assert!(reqs[0].contains(r#""action":"wireless_sync""#), "{}", reqs[0]);
+    assert!(reqs[0].contains(r#""ssid":"MLO-Home7""#), "{}", reqs[0]);
+    assert!(reqs[0].contains(r#""passphrase":"StrongMLOKey99""#), "{}", reqs[0]);
+    assert!(reqs[0].contains(r#""passphrase_5g":"""#), "{}", reqs[0]);
+
+    let _ = fs::remove_dir_all(&dir);
+}

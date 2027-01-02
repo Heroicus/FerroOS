@@ -1,18 +1,16 @@
 // SPDX-License-Identifier: GPL-2.0-only
 // FerroOS OEM Parity Track 6 Frontend Automated Tests (`node --test`):
-// - Power Saving card (`views/system/power-save.js`)
-// - One-Click Single/Dual-Uplink Wizard & Rogue-ONT / PON Alarm History (`views/wan/pon-oem-extras.js`)
+// - Unified Performance & Power Management panel (`views/system/power-save.js`)
+// - One-Click Single/Dual-Uplink Wizard & Rogue-ONT / PON Alarm History (`views/wan/multiwan-uplink.js`, `views/wan/pon-alarms.js`)
 // - Minimal hook integration in `views/wan/pon.js` and `views/system/index.js`
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import { createStore } from '../../package/zte/ferro-web/src/lib/store.js';
-import { renderPowerSaveCard } from '../../package/zte/ferro-web/src/views/system/power-save.js';
-import {
-  renderUplinkWizardCard,
-  renderPonAlarmsCard,
-} from '../../package/zte/ferro-web/src/views/wan/pon-oem-extras.js';
+import { renderUnifiedPowerPanel } from '../../package/zte/ferro-web/src/views/system/power-save.js';
+import { renderUplinkWizardCard } from '../../package/zte/ferro-web/src/views/wan/multiwan-uplink.js';
+import { renderPonAlarmsCard } from '../../package/zte/ferro-web/src/views/wan/pon-alarms.js';
 import { renderPonTab } from '../../package/zte/ferro-web/src/views/wan/pon.js';
 import { renderMultiwanTab } from '../../package/zte/ferro-web/src/views/wan/multiwan.js';
 import { renderView as renderSystemView } from '../../package/zte/ferro-web/src/views/system/index.js';
@@ -93,7 +91,7 @@ function installMiniDom() {
   };
 }
 
-test('power-save card renders honest capabilities, validates HH:MM, and submits settings cleanly', async () => {
+test('unified power panel renders honest capabilities, validates HH:MM, submits settings cleanly, and hides Wi-Fi sleep on non-Wi-Fi boards', async () => {
   const dom = installMiniDom();
   try {
     const posts = [];
@@ -130,6 +128,17 @@ test('power-save card renders honest capabilities, validates HH:MM, and submits 
       },
       warnings: [],
     };
+    const general = {
+      hostname: 'FerroOS',
+      cpufreq: {
+        governor: 'performance',
+        cur_freq_khz: 1200000,
+        min_freq_khz: 600000,
+        max_freq_khz: 1200000,
+        available_governors: ['performance', 'schedutil', 'powersave'],
+        available_freqs_khz: [600000, 900000, 1200000],
+      },
+    };
 
     const api = {
       isReplayMode: () => false,
@@ -139,31 +148,36 @@ test('power-save card renders honest capabilities, validates HH:MM, and submits 
       },
       post: async (url, body) => {
         posts.push([url, body]);
-        state = {
-          ...state,
-          config: { ...state.config, ...body },
-          live: {
-            ...state.live,
-            cpu_governor: body.low_power_mode ? 'schedutil' : 'performance',
-            wifi_sleep_cron_installed: Boolean(body.wifi_sleep_enabled),
-          },
-        };
-        return { ...state, warnings: [] };
+        if (url === '/api/system/power-save') {
+          state = {
+            ...state,
+            config: { ...state.config, ...body },
+            live: {
+              ...state.live,
+              wifi_sleep_cron_installed: Boolean(body.wifi_sleep_enabled),
+            },
+          };
+          return { ...state, warnings: [] };
+        }
+        return { ok: true, cpufreq: { ...general.cpufreq, governor: body.governor } };
       },
     };
 
-    const card = await renderPowerSaveCard({ api, store });
+    const panel = renderUnifiedPowerPanel(
+      { api, store, board: { capabilities: { has_wifi: true } } },
+      { general, powerData: state }
+    );
+    const card = panel.el;
     const txt = dom.collectText(card);
-    assert.ok(txt.includes('节能配置（低功耗 / 网口 EEE / Wi-Fi 定时休眠）'));
+    assert.ok(txt.includes('处理器性能与硬件能效'));
     assert.ok(txt.includes('lan1') && txt.includes('驱动不支持 EEE'));
 
-    const lowSw = dom.findAll(card, (n) => n.attrs?.['aria-label'] === '全局低功耗模式')[0];
     const eeeSw = dom.findAll(card, (n) => n.attrs?.['aria-label'] === '网口绿色以太网 EEE')[0];
     const capSw = dom.findAll(card, (n) => n.attrs?.['aria-label'] === '2.5G 网口降速 1G 节能')[0];
     const wifiSw = dom.findAll(card, (n) => n.attrs?.['aria-label'] === 'Wi-Fi 定时休眠开关')[0];
     const startIn = dom.findAll(card, (n) => n.attrs?.['aria-label'] === 'Wi-Fi 休眠开始时间')[0];
     const endIn = dom.findAll(card, (n) => n.attrs?.['aria-label'] === 'Wi-Fi 唤醒结束时间')[0];
-    const saveBtn = dom.findAll(card, (n) => n.tagName === 'BUTTON' && dom.collectText(n).includes('保存节能配置'))[0];
+    const saveBtn = dom.findAll(card, (n) => n.tagName === 'BUTTON' && dom.collectText(n).includes('保存性能与能效设置'))[0];
 
     // Identical start & end while enabled must be rejected client-side (0 POSTs)
     wifiSw.checked = true;
@@ -174,28 +188,32 @@ test('power-save card renders honest capabilities, validates HH:MM, and submits 
     assert.ok(dom.collectText(card).includes('不能相同'));
 
     // Valid configuration posts exact contract and updates rendered live state
-    lowSw.checked = true;
     eeeSw.checked = true;
     capSw.checked = true;
     startIn.value = '23:30';
     endIn.value = '06:45';
     await saveBtn.click();
 
-    assert.equal(posts.length, 1);
-    assert.deepEqual(posts[0], [
-      '/api/system/power-save',
-      {
-        low_power_mode: true,
-        lan_eee_enabled: true,
-        lan_downspeed_1g: true,
-        wifi_sleep_enabled: true,
-        wifi_sleep_start: '23:30',
-        wifi_sleep_end: '06:45',
-      },
-    ]);
-    assert.ok(dom.collectText(card).includes('低功耗运行'));
+    const powerPost = posts.find(([u]) => u === '/api/system/power-save');
+    assert.ok(powerPost, 'must submit /api/system/power-save');
+    assert.deepEqual(powerPost[1], {
+      low_power_mode: false,
+      lan_eee_enabled: true,
+      lan_downspeed_1g: true,
+      wifi_sleep_enabled: true,
+      wifi_sleep_start: '23:30',
+      wifi_sleep_end: '06:45',
+      skip_cpu_governor: true,
+    });
     assert.ok(dom.collectText(card).includes('Wi-Fi 休眠定时已安装'));
     assert.equal(toasts.at(-1)[1], 'ok');
+
+    // Non-Wi-Fi board (e.g. wired x86 soft-router) must omit Wi-Fi sleep controls cleanly
+    const wiredPanel = renderUnifiedPowerPanel(
+      { api, store, board: { capabilities: { has_wifi: false } } },
+      { general, powerData: state }
+    );
+    assert.equal(dom.findAll(wiredPanel.el, (n) => n.attrs?.['aria-label'] === 'Wi-Fi 定时休眠开关').length, 0);
   } finally {
     dom.restore();
   }

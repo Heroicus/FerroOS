@@ -2,11 +2,11 @@
 //! Shared helpers, UCI runners, input validators, detached command spawning,
 //! and test utilities for `domains_ops` submodules.
 
+#[cfg(test)]
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use ferro_common::atomic_io;
 use ferro_common::tx::ReloadHook;
 
 use crate::domains_net::{parse_uci_file, UciSection};
@@ -308,67 +308,6 @@ pub(super) fn uci_set(key: &str, val: &str) -> Result<(), String> {
     let clean = sanitize_uci_val(val)?;
     let arg = format!("{key}={clean}");
     run_uci_cmd(&["set", &arg]).map(|_| ())
-}
-
-#[allow(dead_code)]
-pub(crate) fn uci_revert_quiet(pkg: &str) {
-    let _ = crate::infra::sys::run_uci_quiet(&["revert", pkg]);
-}
-
-/// Commit a staged UCI package and run each reload command sequentially with a 10s wall-clock cap.
-///
-/// Fixes `#1318` §1.5 (broken post-commit no-op `uci revert`): snapshots `/etc/config/<pkg>`
-/// bytes + Unix mode BEFORE committing, clears any stale `/tmp/.uci/<pkg>` deltas after write,
-/// and if commit or any reload step fails, atomically restores the exact pre-edit file bytes +
-/// mode (or removes a newly created file) and re-invokes `reloads`.
-#[allow(dead_code)]
-pub(crate) fn uci_commit_and_reload(pkg: &str, reloads: &[(&str, &[&str])]) -> Result<(), String> {
-    let cfg_path = PathBuf::from(format!("/etc/config/{pkg}"));
-    let existed = cfg_path.exists();
-    let orig_bytes = if existed {
-        Some(
-            fs::read(&cfg_path)
-                .map_err(|e| format!("failed snapshotting /etc/config/{pkg}: {e}"))?,
-        )
-    } else {
-        None
-    };
-    let orig_mode = if existed {
-        atomic_io::file_mode(&cfg_path)
-            .map(|m| m & 0o777)
-            .filter(|&m| m != 0)
-            .unwrap_or(0o600)
-    } else {
-        0o600
-    };
-
-    if let Err(e) = run_uci_cmd(&["commit", pkg]) {
-        uci_revert_quiet(pkg);
-        if let Some(ref bytes) = orig_bytes {
-            let _ = atomic_io::write_atomic(&cfg_path, bytes, orig_mode);
-        } else if !existed {
-            let _ = fs::remove_file(&cfg_path);
-        }
-        return Err(e);
-    }
-    // Never leave stale /tmp/.uci/<pkg> deltas behind.
-    uci_revert_quiet(pkg);
-    crate::live_hw::invalidate_live_caches_for_pkg(pkg);
-
-    if let Err(reload_err) = run_reload_cmds_live(reloads) {
-        if let Some(ref bytes) = orig_bytes {
-            let _ = atomic_io::write_atomic(&cfg_path, bytes, orig_mode);
-        } else if !existed {
-            let _ = fs::remove_file(&cfg_path);
-        }
-        uci_revert_quiet(pkg);
-        crate::live_hw::invalidate_live_caches_for_pkg(pkg);
-        let _ = run_reload_cmds_live(reloads);
-        return Err(format!(
-            "UCI package '{pkg}' reload failed (restored original config): {reload_err}"
-        ));
-    }
-    Ok(())
 }
 
 pub(super) fn is_safe_uci_value(s: &str) -> bool {

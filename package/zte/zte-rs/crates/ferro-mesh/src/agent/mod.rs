@@ -129,9 +129,7 @@ fn read_uci_doc(root: &Path, name: &str) -> Option<UciDocument> {
 
 fn read_global_opt(doc: Option<&UciDocument>, key: &str) -> Option<String> {
     let d = doc?;
-    let sec = d
-        .find_section("global", "global")
-        .or_else(|| d.sections.iter().find(|s| s.sec_type == "global"))?;
+    let sec = d.find_zmesh_global()?;
     sec.opt(key).map(ToString::to_string)
 }
 
@@ -1798,9 +1796,42 @@ config wifi-iface 'zte_wifi7_mlo'
         let ap = doc.find_section("wifi-iface", "default_radio1").unwrap();
         assert_eq!(ap.opt("ieee80211r"), Some("1"));
         assert_eq!(ap.opt("mobility_domain"), Some("4a5b"));
-        assert_eq!(ap.opt("ft_psk_generate_local"), Some("1"));
+        // SAE mixed uses deterministic ZMESH-FT-KH-v1 key holders with ft_psk_generate_local='0'
+        assert_eq!(ap.opt("ft_psk_generate_local"), Some("0"));
+        let expected_kh = ferro_wifi_ctl::sync_local_wifi::derive_ft_kh_key(
+            "meshpassword123",
+            Some("4a5b"),
+            "MeshFT",
+        );
+        assert_eq!(
+            ap.lists.get("r0kh").map(Vec::as_slice),
+            Some(&[format!("ff:ff:ff:ff:ff:ff,*,{expected_kh}")][..])
+        );
+        assert_eq!(
+            ap.lists.get("r1kh").map(Vec::as_slice),
+            Some(&[format!("00:00:00:00:00:00,00:00:00:00:00:00,{expected_kh}")][..])
+        );
 
-        // Verify hostapd ctrl_iface commands
+        // Pure PSK2 sets ft_psk_generate_local='1' and removes r0kh/r1kh
+        let psk_intent = IntentIr {
+            tx_id: 503,
+            ssid: "MeshPSK".into(),
+            passphrase: "meshpassword123".into(),
+            akm_mask: core::AKM_PSK2,
+            roam_11k: true,
+            roam_11v: true,
+            roam_11r: true,
+            mdid: 0x4A5B,
+            ..IntentIr::default()
+        };
+        backend.apply_intent(&psk_intent).expect("apply psk 11r");
+        let doc_psk = backend.load_wireless().unwrap();
+        let ap_psk = doc_psk.find_section("wifi-iface", "default_radio1").unwrap();
+        assert_eq!(ap_psk.opt("ft_psk_generate_local"), Some("1"));
+        assert!(!ap_psk.lists.contains_key("r0kh"));
+        assert!(!ap_psk.lists.contains_key("r1kh"));
+
+        // Verify hostapd ctrl_iface commands (comma-formatted BTM neighbor)
         backend
             .assoc_ctrl([0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF], "phy1-ap0", true)
             .unwrap();
@@ -1819,6 +1850,13 @@ config wifi-iface 'zte_wifi7_mlo'
         assert_eq!(backend.hostapd.commands.len(), 2);
         assert!(backend.hostapd.commands[0].1.starts_with("DENY_ACL ADD_MAC"));
         assert!(backend.hostapd.commands[1].1.starts_with("BSS_TM_REQ 11:22:33:44:55:66"));
+        assert!(
+            backend.hostapd.commands[1]
+                .1
+                .contains("neighbor=aa:bb:cc:dd:ee:ff,0x00000000,115,36,7"),
+            "cmd was: {}",
+            backend.hostapd.commands[1].1
+        );
     }
 
     // ------------------------------------------------------------------------
@@ -2689,5 +2727,171 @@ config wifi-iface 'zte_wifi7_mlo'
         fsm.notify_controller_seen(2_500);
         let o3 = fsm.tick(&mut pond, &mut probe, &mut sys_ops, false, 3_000);
         assert_eq!(o3.state, FttrState::Adopted);
+    }
+
+    #[test]
+    fn zmesh_global_section_type_matches_role_l0_yield_and_adoption_no_duplicate() {
+        let sb = TempSandbox::new("zmesh_global_sec_match");
+        // Production OpenWrt format: `config zmesh 'global'` (section type is `zmesh`, not `global`)
+        sb.write(
+            "etc/config/zmesh",
+            "config zmesh 'global'\n\toption enabled '1'\n\toption role 'agent'\n",
+        );
+        let act = check_agent_active(&sb.dir);
+        assert!(act.active);
+        assert_eq!(act.reason, ActivationReason::RoleAgent);
+
+        // L0 yield detects active controller in `config zmesh 'global'`
+        let sb_ctrl = TempSandbox::new("zmesh_global_l0");
+        sb_ctrl.write(
+            "etc/config/zmesh",
+            "config zmesh 'global'\n\toption enabled '1'\n\toption role 'controller'\n",
+        );
+        let v = evaluate_l0_yield(&sb_ctrl.dir);
+        assert!(!v.passed, "L0 yield must detect config zmesh 'global' controller");
+
+        // apply_adoption updates `config zmesh 'global'` in-place (ZERO duplicate section!)
+        let mut ops = SysFttrOps::default();
+        ops.apply_adoption(&sb_ctrl.dir, "br-lan", "pon").unwrap();
+        let rendered = sb_ctrl.read("etc/config/zmesh");
+        assert_eq!(rendered.matches("config ").count(), 1, "duplicate section in:\n{rendered}");
+        assert!(rendered.contains("option fttr_slave '1'"));
+        assert!(rendered.contains("option role 'agent'"));
+
+        // Missing file creates `config zmesh 'global'`
+        let sb_empty = TempSandbox::new("zmesh_global_create");
+        ops.apply_adoption(&sb_empty.dir, "br-lan", "pon").unwrap();
+        assert!(sb_empty.read("etc/config/zmesh").starts_with("config zmesh 'global'\n"));
+    }
+
+    #[test]
+    fn zwrt_backend_excludes_shadow_aps_enforces_mlo_sec_rejects_fail_and_collects_real_stas() {
+        use std::os::unix::net::UnixDatagram;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+        use std::thread;
+
+        let sb = TempSandbox::new("zwrt_full");
+        sb.write(
+            "etc/config/wireless",
+            "config wifi-device 'radio1'\n\toption band '5g'\n\toption country 'CN'\n\toption htmode 'EHT80'\n\n\
+             config wifi-iface 'default_radio1'\n\toption device 'radio1'\n\toption mode 'ap'\n\toption network 'lan'\n\toption ifname 'phy1-ap0'\n\toption ssid 'PrimaryOld'\n\n\
+             config wifi-iface 'zmesh_guest_radio1'\n\toption device 'radio1'\n\toption mode 'ap'\n\toption network 'lan'\n\toption ssid 'GuestKeep'\n\toption isolate '1'\n\n\
+             config wifi-iface 'disabled_shadow'\n\toption device 'radio1'\n\toption mode 'ap'\n\toption network 'lan'\n\toption ssid 'ShadowKeep'\n\toption disabled '1'\n\n\
+             config wifi-iface 'zte_wifi7_mlo'\n\toption device 'radio1'\n\toption mode 'ap'\n\toption network 'lan'\n\toption mlo '1'\n\toption ssid 'MloOld'\n\toption encryption 'psk2'\n\toption key 'oldpass123'\n",
+        );
+
+        // Apply intent with PSK2 + 11r: guest/disabled shadow APs untouched; MLO forced to sae-mixed + 11r='0'; lock created
+        let mut be = ZwrtBackend::with_hostapd(&sb.dir, "br-lan", false, MockHostapd::default());
+        be.apply_intent(&IntentIr {
+            tx_id: 601,
+            ssid: "NewMesh".into(),
+            passphrase: "meshpassword123".into(),
+            akm_mask: core::AKM_PSK2,
+            roam_11r: true,
+            mdid: 0x5a4d,
+            ..IntentIr::default()
+        })
+        .unwrap();
+        assert!(sb.exists("var/run/zte-wifi7/lock"));
+        let doc = be.load_wireless().unwrap();
+        assert_eq!(doc.find_section("wifi-iface", "zmesh_guest_radio1").unwrap().opt("ssid"), Some("GuestKeep"));
+        assert_eq!(doc.find_section("wifi-iface", "disabled_shadow").unwrap().opt("ssid"), Some("ShadowKeep"));
+        let mlo = doc.find_section("wifi-iface", "zte_wifi7_mlo").unwrap();
+        assert_eq!(mlo.opt("encryption"), Some("sae-mixed"));
+        assert_eq!(mlo.opt("ieee80211r"), Some("0"));
+
+        // Verify real STATUS + STA-FIRST + STA-NEXT + BSS_TM_REQ FAIL handling via HapdCtrlClient datagram socket
+        let sock_root = PathBuf::from(format!("/tmp/fzwrt-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&sock_root);
+        let hapd_dir = sock_root.join("h");
+        let run_dir = sock_root.join("r");
+        fs::create_dir_all(&hapd_dir).unwrap();
+        fs::create_dir_all(&run_dir).unwrap();
+        let srv_path = hapd_dir.join("phy1-ap0");
+        let srv = UnixDatagram::bind(&srv_path).unwrap();
+        srv.set_read_timeout(Some(std::time::Duration::from_millis(200))).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop2 = stop.clone();
+        let t = thread::spawn(move || {
+            let mut buf = [0u8; 4096];
+            while !stop2.load(Ordering::Relaxed) {
+                let Ok((n, peer)) = srv.recv_from(&mut buf) else { continue };
+                let Some(pp) = peer.as_pathname() else { continue };
+                let cmd = std::str::from_utf8(&buf[..n]).unwrap_or("").trim();
+                match cmd {
+                    "STATUS" => {
+                        let _ = srv.send_to(b"<3>CTRL-EVENT-TEST\n", pp);
+                        let _ = srv.send_to(
+                            b"state=ENABLED\nbssid[0]=02:11:22:33:44:55\nssid[0]=NewMesh\nchannel=44\n",
+                            pp,
+                        );
+                    }
+                    "STA-FIRST" => {
+                        let _ = srv.send_to(
+                            b"aa:bb:cc:dd:ee:01\nsignal=-54\ntx_rate_info=2400 mcs 11\nrx_rate_info=1200 mcs 9\n",
+                            pp,
+                        );
+                    }
+                    "STA-NEXT aa:bb:cc:dd:ee:01" => {
+                        let _ = srv.send_to(b"FAIL\n", pp);
+                    }
+                    c if c.starts_with("BSS_TM_REQ ") => {
+                        let _ = srv.send_to(b"FAIL\n", pp);
+                    }
+                    _ => {
+                        let _ = srv.send_to(b"UNKNOWN COMMAND\n", pp);
+                    }
+                }
+            }
+        });
+
+        let mut live_be = ZwrtBackend::new(&sb.dir, "br-lan", false);
+        live_be.hostapd.ctrl_dir = hapd_dir.clone();
+        live_be.hostapd.run_dir = run_dir.clone();
+        let rads = live_be.probe_radios().unwrap();
+        assert_eq!(rads[0].bssid, [0x02, 0x11, 0x22, 0x33, 0x44, 0x55]);
+        let stas = live_be.collect_stas().unwrap();
+        assert_eq!(stas.len(), 1);
+        assert_eq!(stas[0].mac, [0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0x01]);
+        assert_eq!(stas[0].bssid, [0x02, 0x11, 0x22, 0x33, 0x44, 0x55]);
+        assert_eq!(stas[0].rssi_dbm, -54);
+
+        let btm_err = live_be.send_btm(&RoamReqIr {
+            sta_mac: [0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0x01],
+            src_bssid: [0x02, 0x11, 0x22, 0x33, 0x44, 0x55],
+            dst_bssid: [0; 6],
+            dst_channel: 36,
+            dst_op_class: 115,
+            disassoc_timer: 0,
+            ifname: "phy1-ap0".into(),
+            cand_nr_hex: vec!["02112233446600000000732407".into()],
+        });
+        assert!(btm_err.is_err(), "FAIL reply on BSS_TM_REQ must return Err");
+
+        stop.store(true, Ordering::Relaxed);
+        t.join().unwrap();
+        let _ = fs::remove_dir_all(&sock_root);
+    }
+
+    #[test]
+    fn backhaul_wired_port_and_uplink_exclude_zte_mld_and_phy80211() {
+        let sb = TempSandbox::new("mld_port_excl");
+        sb.write("sys/class/net/br-lan/brif/lan1/port_no", "0x1\n");
+        sb.write("sys/class/net/lan1/ifindex", "2\n");
+        sb.write("sys/class/net/lan1/carrier", "1\n");
+
+        sb.write("sys/class/net/br-lan/brif/zte-mld0/port_no", "0x2\n");
+        sb.write("sys/class/net/zte-mld0/ifindex", "15\n");
+        sb.mkdir("sys/class/net/zte-mld0/phy80211");
+
+        sb.write("sys/class/net/br-lan/brif/wlx0/port_no", "0x3\n");
+        sb.write("sys/class/net/wlx0/ifindex", "16\n");
+        sb.mkdir("sys/class/net/wlx0/phy80211");
+
+        let mut ops = SysBackhaulOps::new(&sb.dir, "br-lan", false);
+        let wired = ops.list_wired_ports();
+        assert_eq!(wired.len(), 1);
+        assert_eq!(wired[0].name, "lan1");
     }
 }

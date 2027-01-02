@@ -58,7 +58,7 @@ struct AppSummaryEntry {
     sub_updated_at: u64,
 }
 
-fn collect_all_apps_summary(sysroot: Option<&Path>) -> Vec<AppSummaryEntry> {
+fn collect_all_apps_summary(sysroot: Option<&Path>, board: &BoardCapabilities) -> Vec<AppSummaryEntry> {
     let proc_root = resolve_path(sysroot, "/proc");
     let mut list = Vec::with_capacity(11);
 
@@ -336,8 +336,8 @@ fn collect_all_apps_summary(sysroot: Option<&Path>) -> Vec<AppSummaryEntry> {
         });
     }
 
-    // 10. prplmesh
-    {
+    // 10. prplmesh (Wi-Fi EasyMesh — omitted cleanly on wired-only boards)
+    if board.has_wifi {
         let installed = any_path_exists(
             sysroot,
             &[
@@ -382,6 +382,14 @@ fn collect_all_apps_summary(sysroot: Option<&Path>) -> Vec<AppSummaryEntry> {
         } else {
             enabled && scan_proc_for_names(&proc_root, &["charon", "charon-systemd"]).is_some()
         };
+        let running_summary = match board.crypto_backend {
+            "bttl_sec" => "运行中 · BTTL SEC 硬件加密加速",
+            "aes_ni" => "运行中 · AES-NI 指令加密加速",
+            "mtk_eip197" => "运行中 · EIP-197 IPsec 硬件加速",
+            "armv8_ce" => "运行中 · ARMv8-CE 指令加密加速",
+            "rtl9617c_pe_ipsec" => "运行中 · Taurus PE 硬件加密加速",
+            _ => "运行中 · 软件加密隧道模式",
+        };
         list.push(AppSummaryEntry {
             id: "ipsec-gw",
             zh_name: "硬件加速 IPsec 代理网关",
@@ -396,7 +404,7 @@ fn collect_all_apps_summary(sysroot: Option<&Path>) -> Vec<AppSummaryEntry> {
             summary: if !installed {
                 "未安装".to_string()
             } else if running {
-                "运行中 · BTTL SEC 硬件加密加速".to_string()
+                running_summary.to_string()
             } else if enabled {
                 "已开启 · 隧道未运行".to_string()
             } else {
@@ -900,7 +908,7 @@ pub fn handle_app_config_get(
     // Lock-free read: all config files are replaced atomically via `write_atomic_0600`, so GET
     // NEVER blocks behind slow external CLI commands (e.g. `tailscale up` or `init.d`).
     if app_raw.is_none() || app_raw.as_deref().is_some_and(|s| s.eq_ignore_ascii_case("all")) {
-        let apps = collect_all_apps_summary(sysroot);
+        let apps = collect_all_apps_summary(sysroot, board);
         let mut w = JsonWriter::with_capacity(2048);
         w.begin_obj();
         w.kv_bool("ok", true);
@@ -1948,6 +1956,25 @@ mod tests {
             assert!(!s.contains(leak), "ddnsto secret leaked ({leak}): {s}");
         }
         assert!(s.contains("[REDACTED]"), "{s}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wired_only_x86_omits_prplmesh_and_reports_aes_ni_ipsec_summary() {
+        let dir = make_sysroot("wired_x86_apps");
+        fs::write(dir.join("usr/sbin/ipsec-gw-ctl"), b"stub").unwrap();
+        fs::write(dir.join("etc/ipsec-gw/enabled"), b"").unwrap();
+        let mut x86 = BoardCapabilities::x86_64_generic();
+        x86.aes_ni = true;
+        x86.crypto_backend = "aes_ni";
+
+        let resp = handle_app_config_get(&make_get("app=all"), Some(&dir), &x86);
+        assert_eq!(resp.status, 200);
+        let body = String::from_utf8_lossy(&resp.body);
+        assert!(!body.contains(r#""id":"prplmesh""#), "wired-only board must omit prplmesh: {body}");
+        assert!(body.contains("AES-NI 指令加密加速"), "{body}");
+        assert!(!body.contains("BTTL SEC"), "{body}");
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

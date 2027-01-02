@@ -141,7 +141,13 @@ pub fn format_wired_port_label(ifname: &str) -> String {
     if lo.starts_with("fttr") {
         return "FTTR 光口".to_string();
     }
-    if lo.starts_with("lan") || lo.starts_with("eth") || lo.starts_with("sfp") {
+    if lo.starts_with("lan")
+        || lo.starts_with("eth")
+        || lo.starts_with("enp")
+        || lo.starts_with("ens")
+        || lo.starts_with("eno")
+        || lo.starts_with("sfp")
+    {
         return t.to_ascii_uppercase();
     }
     t.to_string()
@@ -798,7 +804,7 @@ fn merge_wifi_client_info(
     }
 }
 
-#[allow(dead_code)]
+#[cfg(any(target_os = "linux", test))]
 fn merge_link_telemetry(links: &mut Vec<WifiLinkTelemetry>, inc: WifiLinkTelemetry) {
     if let Some(cur) = links.iter_mut().find(|l| l.link_id == inc.link_id) {
         if let Some(v) = inc.signal_dbm {
@@ -963,7 +969,7 @@ fn apply_sta_info_attrs(
 /// Parse text `iw dev <if> station dump` output (including Wi-Fi 7 MLO per-link blocks)
 /// into per-station, per-link telemetry records (`ack_signal`, `tx_retries`, `tx_failed`,
 /// `tx_packets`, `rx_packets`).
-#[allow(dead_code)]
+#[cfg(test)]
 pub fn parse_iw_station_dump_links(text: &str) -> BTreeMap<String, Vec<WifiLinkTelemetry>> {
     let mut out: BTreeMap<String, Vec<WifiLinkTelemetry>> = BTreeMap::new();
     let mut cur_mac: Option<String> = None;

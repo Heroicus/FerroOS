@@ -181,7 +181,7 @@ function buildLanGuardPair(ctx, rawData, opts = {}) {
       pillHost.appendChild(btn);
     }
     portsIn.addEventListener('input', syncPills);
-    pillsRow = h('div', { class: 'stack sec-panel', style: { gap: '6px' } },
+    pillsRow = h('div', { class: 'stack-sm sec-panel' },
       muted('点选局域网网口加入或移出 DHCP 信任端口（留空表示全部 LAN 口均禁止私接路由）'), pillHost);
   }
 

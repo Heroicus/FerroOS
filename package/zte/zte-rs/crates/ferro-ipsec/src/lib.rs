@@ -29,13 +29,17 @@ pub use status::redact_public_ips_in_line;
 
 use daemon::{cmd_boot_reconcile, cmd_event, run_watch_daemon, signal_watch_daemon};
 use dataplane::{
-    apply_fw_zone, apply_nft_rules, check_tproxy_conflict, clear_routes,
-    discover_all_live_global_v6, discover_wan_devs, discover_wan_global_v6,
+    apply_fw_zone, apply_nft_rules, check_npu_proxy_conflict, check_tproxy_conflict,
+    clear_routes, discover_all_live_global_v6, discover_wan_devs, discover_wan_global_v6,
     ensure_xfrm_flowtable_member, remove_fw_zone, setup_routes, setup_xfrm_dev_tracked,
 };
-use dns::{apply_dhcp_dns_state, remove_cn_domains_for_global_mode, restore_dhcp_dns_state};
+use dns::{
+    apply_dhcp_dns_state, effective_overseas_dns_servers, is_dns_restart_pending,
+    is_ipsec_dns_currently_applied, remove_cn_domains_for_global_mode, restart_dnsmasq_checked,
+    restore_dhcp_dns_state, sync_google_play_overseas_dropin, DNS_PRE_JSON, DNS_PRE_LEGACY,
+};
 use lists::{ensure_cn_domains_up_to_date_locked, update_lists_locked_with};
-use lock::{acquire_ipsec_and_proxy_locks, acquire_ipsec_lock};
+use lock::{acquire_dns_owner_lock, acquire_ipsec_and_proxy_locks, acquire_ipsec_lock};
 use status::{format_status_text, status_json_with};
 use swanctl::{
     active_swanctl_confs, align_all_swanctl_confs, discover_profile_endpoints,
@@ -163,12 +167,20 @@ pub fn cmd_up_locked_with(
     runner: &dyn CmdRunner,
     npu: &dyn NpuCtl,
 ) -> Result<String, String> {
-    // 1. Symmetric TPROXY conflict check BEFORE any mutation.
+    // 1. Symmetric TPROXY & NPU-proxy conflict checks BEFORE any mutation.
     check_tproxy_conflict(root, runner)?;
+    check_npu_proxy_conflict(root)?;
 
     // 2. Load & strictly validate config.
     let cfg = load_config(root)?;
     validate_config(&cfg)?;
+
+    // Track whether IPsec DNS state was previously active (e.g. during `restart`), so any
+    // failure rollback restores `/etc/config/dhcp` as well as tearing down `xfrm0`/markers.
+    let had_ipsec_dns = resolve_root(root, ENABLED_FLAG).exists()
+        || resolve_root(root, DNS_PRE_JSON).exists()
+        || resolve_root(root, DNS_PRE_LEGACY).exists()
+        || is_ipsec_dns_currently_applied(root);
 
     // 3. Ensure swanctl profile exists (never overwrites custom confs; deletes stale managed conf if unconfigured).
     if list_custom_swanctl_files(root).is_empty() {
@@ -188,15 +200,20 @@ pub fn cmd_up_locked_with(
     // 5. Direct NPU TUN disarm via zte-sys ioctl — abort immediately on failure!
     npu.disarm_tun(root)?;
 
-    // 6. Prepare CN domain drop-in (split mode: ensure generated; global mode: remove so CN DNS never loops into xfrm0).
-    if cfg.route_mode == "global" {
-        remove_cn_domains_for_global_mode(root);
-    } else {
-        let _ = ensure_cn_domains_up_to_date_locked(root, &cfg, runner);
+    // 6. Prepare CN domain & Google Play drop-ins under shared DNS lock
+    //    (split mode: ensure both generated; global mode: remove both so CN DNS never loops into xfrm0).
+    {
+        let _dns_lock = acquire_dns_owner_lock(root)?;
+        if cfg.route_mode == "global" {
+            remove_cn_domains_for_global_mode(root);
+        } else {
+            let _ = ensure_cn_domains_up_to_date_locked(root, &cfg, runner);
+            let _ = sync_google_play_overseas_dropin(root, &effective_overseas_dns_servers(&cfg));
+        }
     }
 
-    // Rollback helper: cleanly removes xfrm0, routes, nft, fw zone, swanctl, and enabled flag.
-    // Note: /etc/config/dhcp is NOT mutated until step 11 (commit-last ordering!).
+    // Rollback helper: cleanly removes xfrm0, routes, nft, fw zone, swanctl, enabled flag,
+    // and restores DNS whenever IPsec DNS was previously applied (e.g. failed `restart`).
     let rollback = |stop_swanctl: bool| {
         let _ = fs::remove_file(resolve_root(root, ENABLED_FLAG));
         let _ = config::set_uci_enabled_locked(root, false);
@@ -209,6 +226,9 @@ pub fn cmd_up_locked_with(
                 let _ = runner.run("swanctl", &["--terminate", "--ike", &c.name], 3_000);
             }
             let _ = runner.run("/etc/init.d/swanctl", &["stop"], 8_000);
+        }
+        if had_ipsec_dns {
+            let _ = restore_dhcp_dns_state(root, &cfg, runner);
         }
     };
 
@@ -406,6 +426,7 @@ pub fn cmd_restart_locked_with(
 ) -> Result<String, String> {
     // Pre-validate before tearing down the live tunnel!
     check_tproxy_conflict(root, runner)?;
+    check_npu_proxy_conflict(root)?;
     let cfg = load_config(root)?;
     validate_config(&cfg)?;
 
@@ -421,11 +442,18 @@ pub fn cmd_restart_locked_with(
     }
 
     // Re-run full up sequence under the SAME lock (single dnsmasq restart, single firewall check).
-    cmd_up_locked_with(root, runner, npu)?;
+    if let Err(e) = cmd_up_locked_with(root, runner, npu) {
+        let _ = fs::remove_file(resolve_root(root, ENABLED_FLAG));
+        let _ = config::set_uci_enabled_locked(root, false);
+        let _ = remove_fw_zone(root, runner);
+        let _ = restore_dhcp_dns_state(root, &cfg, runner);
+        return Err(e);
+    }
     Ok("ipsec-gw restarted".to_string())
 }
 
-/// Reload nftables ruleset, policy routes, and split/global `10-cn-domains.conf` while holding `FERRO_IPSEC_LOCK`.
+/// Reload nftables ruleset, policy routes, and split/global `10-cn-domains.conf` +
+/// `05-google-play-overseas.conf` while holding `FERRO_IPSEC_LOCK`.
 pub fn reload_nft_locked(root: &Path, runner: &dyn CmdRunner) -> Result<String, String> {
     if !resolve_root(root, ENABLED_FLAG).exists() {
         return Ok("disabled; skipped reload-nft".to_string());
@@ -438,13 +466,18 @@ pub fn reload_nft_locked(root: &Path, runner: &dyn CmdRunner) -> Result<String, 
     let _ = apply_fw_zone(root, runner)?;
     apply_nft_rules(root, &cfg, &remotes_v4, &remotes_v6, runner)?;
 
+    let _dns_lock = acquire_dns_owner_lock(root)?;
     let dns_changed = if cfg.route_mode == "global" {
         remove_cn_domains_for_global_mode(root)
     } else {
-        ensure_cn_domains_up_to_date_locked(root, &cfg, runner).unwrap_or(false)
+        let cn_changed = ensure_cn_domains_up_to_date_locked(root, &cfg, runner).unwrap_or(false);
+        let gp_changed =
+            sync_google_play_overseas_dropin(root, &effective_overseas_dns_servers(&cfg))?;
+        cn_changed || gp_changed
     };
-    if dns_changed {
-        let _ = runner.run("/etc/init.d/dnsmasq", &["restart"], CMD_TIMEOUT_MS);
+    if dns_changed || is_dns_restart_pending(root) {
+        check_npu_proxy_conflict(root)?;
+        restart_dnsmasq_checked(root, runner)?;
     }
 
     Ok("ipsec-gw nft reloaded".to_string())

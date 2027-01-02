@@ -2318,3 +2318,601 @@ fn mld_band_steer_single_link_2g_mlo_legacy_below_snr_and_bounded_backoff() {
     }
     assert_eq!(eng.stas[&mlo_single].mld_steer_after, now + 300_000);
 }
+
+#[test]
+fn nl80211_4level_signal_fallback_and_range_filter_fixes_woe_rro_no_signal() {
+    use zwrt_netd::netlink::Nl80211StaLinkInfo;
+
+    let now = 600_000u64;
+    let mac = [0xaa, 0xbb, 0xcc, 0x11, 0x22, 0x33];
+
+    // 1. Legacy MLD link under MT7993 WOE+RRO: only ack_signal_avg_dbm / ack_signal_dbm populated,
+    //    or signal_avg_dbm is out-of-range (0) -> must fall back to ack_signal_* in (-127..0).
+    let ln_leg = mk_local("hostapd.zte-mld0", "Ferro7", 1, 2437, true, now);
+    let mut si_leg = crate::core::StaNodeInfo::new("hostapd.zte-mld0", true);
+    si_leg.legacy_authorized = true;
+
+    let st_ack_avg = Nl80211Station {
+        ifindex: 10,
+        mac,
+        mld_addr: None,
+        mlo_link_id: Some(0),
+        signal_avg_dbm: Some(0),       // invalid -> skipped
+        signal_dbm: Some(-128),        // out of (-127..0) -> skipped
+        ack_signal_avg_dbm: Some(-57), // level 3 valid!
+        ack_signal_dbm: Some(-64),
+        connected_time_sec: Some(45),
+        ..Default::default()
+    };
+    let u1 = evaluate_nl80211_station(&ln_leg, &mac, &si_leg, &st_ack_avg).expect("ack_signal_avg");
+    assert_eq!(u1.kind, StationMatchKind::LegacyMldLink);
+    assert_eq!(u1.signal_dbm, -57);
+    assert!(u1.link_confirmed);
+
+    // 2. Non-MLD STA falling back all the way to level 4 `ack_signal_dbm`
+    let ln_non = mk_local("hostapd.phy0-ap0", "Ferro7", 2, 2437, false, now);
+    let si_non = crate::core::StaNodeInfo::new("hostapd.phy0-ap0", false);
+    let st_ack_last = Nl80211Station {
+        ifindex: ln_non.ifindex as u32,
+        mac,
+        signal_avg_dbm: Some(0),
+        signal_dbm: None,
+        ack_signal_avg_dbm: Some(12), // invalid positive -> skipped
+        ack_signal_dbm: Some(-63),    // level 4 valid!
+        connected_time_sec: Some(30),
+        ..Default::default()
+    };
+    let u2 = evaluate_nl80211_station(&ln_non, &mac, &si_non, &st_ack_last).expect("ack_signal");
+    assert_eq!(u2.kind, StationMatchKind::NonMld);
+    assert_eq!(u2.signal_dbm, -63);
+
+    // 3. MLD STA with per-link WOE+RRO ack_signal fallback
+    let ln_mld5 = mk_local("hostapd.zte-mld0.link1", "Ferro7", 3, 5220, true, now);
+    let mut si_mld = crate::core::StaNodeInfo::new("hostapd.zte-mld0.link1", true);
+    si_mld.mld_sta = true;
+    let st_mld = Nl80211Station {
+        ifindex: 10,
+        mac,
+        mld_addr: Some(mac),
+        mlo_links: vec![Nl80211StaLinkInfo {
+            link_id: 1,
+            ack_signal_avg_dbm: Some(-53),
+            connected_time_sec: Some(120),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let u3 = evaluate_nl80211_station(&ln_mld5, &mac, &si_mld, &st_mld).expect("mld ack_signal_avg");
+    assert_eq!(u3.kind, StationMatchKind::MldSta);
+    assert_eq!(u3.signal_dbm, -53);
+    assert!(u3.link_confirmed);
+
+    // 4. All signal values out of (-127..0) -> NO_SIGNAL (or None for LegacyMldLink)
+    let st_bad = Nl80211Station {
+        ifindex: 10,
+        mac,
+        mld_addr: Some(mac),
+        signal_avg_dbm: Some(0),
+        signal_dbm: Some(-128),
+        ack_signal_avg_dbm: Some(5),
+        ack_signal_dbm: Some(-128),
+        connected_time_sec: Some(20),
+        ..Default::default()
+    };
+    let u4 = evaluate_nl80211_station(&ln_mld5, &mac, &si_mld, &st_bad).unwrap();
+    assert_eq!(u4.signal_dbm, NO_SIGNAL);
+
+    // Boundary values inside (-127..0): -127 and -1 are accepted
+    let st_min_edge = Nl80211Station {
+        ifindex: 10,
+        mac,
+        mld_addr: Some(mac),
+        ack_signal_dbm: Some(-127),
+        connected_time_sec: Some(20),
+        ..Default::default()
+    };
+    assert_eq!(
+        evaluate_nl80211_station(&ln_mld5, &mac, &si_mld, &st_min_edge)
+            .unwrap()
+            .signal_dbm,
+        -127
+    );
+}
+
+#[test]
+fn peer_sync_apmsg_and_directed_broadcast_filter_unusable_and_wan() {
+    use crate::peer_sync::{
+        build_local_apmsg_with, compute_directed_broadcast_v4, resolve_iface_ipv4_subnet,
+    };
+    use zwrt_netd::netlink::{AddrInfo, IpAddrKind, LinkInfo};
+
+    let now = 700_000u64;
+    let mut eng = RoamEngine::new(fttr_test_config());
+    let ln_good = mk_local("hostapd.zte-mld0", "Ferro7", 1, 2437, true, now);
+    let mut ln_stale = mk_local("hostapd.zte-mld0.link1", "Ferro7", 2, 5220, true, now);
+    ln_stale.link.last_complete = 0; // not usable
+    let mut ln_vanished = mk_local("hostapd.phy1-ap0", "Ferro7", 3, 5745, true, now);
+    ln_vanished.iface = "phy1-ap0".into();
+
+    eng.local_nodes.insert("hostapd.zte-mld0".into(), ln_good);
+    eng.local_nodes
+        .insert("hostapd.zte-mld0.link1".into(), ln_stale);
+    eng.local_nodes.insert("hostapd.phy1-ap0".into(), ln_vanished);
+
+    // Filter out both stale node and vanished netdev (live_ifindex == 0 for phy1-ap0)
+    let msg = build_local_apmsg_with(&eng, 0x2233_4455, 1, now, &|iface| {
+        if iface == "zte-mld0" { 10 } else { 0 }
+    });
+    assert_eq!(msg.nodes.len(), 1);
+    assert_eq!(msg.nodes[0].name, "hostapd.zte-mld0");
+
+    // Directed broadcast math & br-lan scoping (never picks WAN / lo)
+    assert_eq!(
+        compute_directed_broadcast_v4(Ipv4Addr::new(192, 168, 10, 1), 24),
+        Some(Ipv4Addr::new(192, 168, 10, 255))
+    );
+    assert_eq!(
+        compute_directed_broadcast_v4(Ipv4Addr::new(10, 1, 2, 3), 16),
+        Some(Ipv4Addr::new(10, 1, 255, 255))
+    );
+    assert_eq!(
+        compute_directed_broadcast_v4(Ipv4Addr::new(192, 168, 10, 1), 32),
+        None
+    );
+
+    let links = vec![
+        LinkInfo {
+            ifindex: 2,
+            name: "eth0.2".into(), // WAN
+            mtu: 1500,
+            flags: 0,
+            up: true,
+            running: true,
+            lower_up: true,
+            mac: None,
+            master_ifindex: None,
+            operstate: 6,
+            kind: None,
+        },
+        LinkInfo {
+            ifindex: 9,
+            name: "br-lan".into(),
+            mtu: 1500,
+            flags: 0,
+            up: true,
+            running: true,
+            lower_up: true,
+            mac: None,
+            master_ifindex: None,
+            operstate: 6,
+            kind: Some("bridge".into()),
+        },
+    ];
+    let addrs = vec![
+        AddrInfo {
+            ifindex: 2,
+            family: 2,
+            prefix_len: 24,
+            addr: IpAddrKind::V4(Ipv4Addr::new(100, 64, 1, 2)),
+            label: Some("eth0.2".into()),
+        },
+        AddrInfo {
+            ifindex: 9,
+            family: 2,
+            prefix_len: 24,
+            addr: IpAddrKind::V4(Ipv4Addr::new(192, 168, 50, 1)),
+            label: Some("br-lan".into()),
+        },
+    ];
+    assert_eq!(
+        resolve_iface_ipv4_subnet("br-lan", &links, &addrs),
+        Some((Ipv4Addr::new(192, 168, 50, 1), Ipv4Addr::new(192, 168, 50, 255)))
+    );
+}
+
+#[test]
+fn event_loop_subscriber_objects_prune_dead_nodes_and_filter_rrm_nr_link_usable() {
+    use std::collections::BTreeMap;
+    use ferro_wifi_ctl::ubus_wire::{
+        decode_blobmsg_to_json, UBUS_ATTR_TARGET, UBUS_MSG_LOOKUP, UBUS_MSG_SUBSCRIBE,
+    };
+    use crate::event_loop::{
+        discover_hostapd_nodes_with, handle_ubus_event_with, push_synchronized_rrm_nrs_and_steer,
+    };
+    use crate::nl80211::Nl80211Client;
+
+    let id = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let sock_path = std::env::temp_dir().join(format!(
+        "ferro-roam-sub-{}-{id}.sock",
+        std::process::id()
+    ));
+    let _ = fs::remove_file(&sock_path);
+    let listener = UnixListener::bind(&sock_path).unwrap();
+
+    let srv = thread::spawn(move || {
+        let (mut conn, _) = listener.accept().unwrap();
+        UbusFrame::new(UBUS_MSG_HELLO, 0, 1, vec![]).write_to(&mut conn).unwrap();
+
+        let mut next_sub = 0x9001u32;
+        let mut lookup_round = 0usize;
+        let mut subscribed_targets: Vec<(u32, u32)> = Vec::new();
+        let mut removed_ids: Vec<u32> = Vec::new();
+        let mut pushed_nr_lists: Vec<Vec<String>> = Vec::new();
+        let mut seen_btm_tx = false;
+
+        loop {
+            let Ok(frame) = UbusFrame::read_from(&mut conn) else {
+                break;
+            };
+            match frame.hdr.msg_type {
+                UBUS_MSG_LOOKUP => {
+                    lookup_round += 1;
+                    // Round 1: both BSSs live; Round 2: hostapd.zte-mld0.link1 vanished!
+                    let mut d1 = BlobBuf::new();
+                    d1.put_str(UBUS_ATTR_OBJPATH, "hostapd.zte-mld0");
+                    d1.put_u32(UBUS_ATTR_OBJID, 0x3001);
+                    d1.put_u32(UBUS_ATTR_OBJTYPE, 0x4001);
+                    UbusFrame::new(UBUS_MSG_DATA, frame.hdr.seq, 0, d1.into_bytes())
+                        .write_to(&mut conn)
+                        .unwrap();
+                    if lookup_round == 1 {
+                        let mut d2 = BlobBuf::new();
+                        d2.put_str(UBUS_ATTR_OBJPATH, "hostapd.zte-mld0.link1");
+                        d2.put_u32(UBUS_ATTR_OBJID, 0x3002);
+                        d2.put_u32(UBUS_ATTR_OBJTYPE, 0x4001);
+                        UbusFrame::new(UBUS_MSG_DATA, frame.hdr.seq, 0, d2.into_bytes())
+                            .write_to(&mut conn)
+                            .unwrap();
+                    }
+                    let mut s = BlobBuf::new();
+                    s.put_u32(UBUS_ATTR_STATUS, UBUS_STATUS_OK);
+                    UbusFrame::new(UBUS_MSG_STATUS, frame.hdr.seq, 0, s.into_bytes())
+                        .write_to(&mut conn)
+                        .unwrap();
+                }
+                UBUS_MSG_ADD_OBJECT => {
+                    let sub_id = next_sub;
+                    next_sub += 1;
+                    let mut d = BlobBuf::new();
+                    d.put_u32(UBUS_ATTR_OBJID, sub_id);
+                    d.put_u32(UBUS_ATTR_OBJTYPE, 0);
+                    UbusFrame::new(UBUS_MSG_DATA, frame.hdr.seq, 0, d.into_bytes())
+                        .write_to(&mut conn)
+                        .unwrap();
+                    let mut s = BlobBuf::new();
+                    s.put_u32(UBUS_ATTR_STATUS, UBUS_STATUS_OK);
+                    UbusFrame::new(UBUS_MSG_STATUS, frame.hdr.seq, 0, s.into_bytes())
+                        .write_to(&mut conn)
+                        .unwrap();
+                }
+                UBUS_MSG_SUBSCRIBE => {
+                    let sid = frame.find_attr(UBUS_ATTR_OBJID).unwrap().as_u32().unwrap();
+                    let tid = frame.find_attr(UBUS_ATTR_TARGET).unwrap().as_u32().unwrap();
+                    subscribed_targets.push((tid, sid));
+                    let mut s = BlobBuf::new();
+                    s.put_u32(UBUS_ATTR_STATUS, UBUS_STATUS_OK);
+                    UbusFrame::new(UBUS_MSG_STATUS, frame.hdr.seq, 0, s.into_bytes())
+                        .write_to(&mut conn)
+                        .unwrap();
+                }
+                UBUS_MSG_INVOKE => {
+                    let tid = frame.find_attr(UBUS_ATTR_OBJID).unwrap().as_u32().unwrap();
+                    let method = frame.find_attr(UBUS_ATTR_METHOD).unwrap().as_str().unwrap();
+                    match method {
+                        "get_status" => {
+                            let is_5g = tid == 0x3002;
+                            let resp = JsonValue::Object(vec![
+                                ("ifname".into(), JsonValue::Str("zte-mld0".into())),
+                                ("mld_link_id".into(), JsonValue::Int(if is_5g { 1 } else { 0 })),
+                                (
+                                    "bssid".into(),
+                                    JsonValue::Str(if is_5g {
+                                        "02:00:00:00:00:02".into()
+                                    } else {
+                                        "02:00:00:00:00:01".into()
+                                    }),
+                                ),
+                                ("status".into(), JsonValue::Str("ENABLED".into())),
+                                ("ssid".into(), JsonValue::Str("Ferro7".into())),
+                                ("freq".into(), JsonValue::Int(if is_5g { 5220 } else { 2437 })),
+                                ("channel".into(), JsonValue::Int(if is_5g { 44 } else { 6 })),
+                                ("op_class".into(), JsonValue::Int(if is_5g { 128 } else { 81 })),
+                            ]);
+                            let mut d = BlobBuf::new();
+                            d.put_u32(UBUS_ATTR_OBJID, tid);
+                            d.put_raw(UBUS_ATTR_DATA, &encode_blobmsg_from_json(&resp));
+                            UbusFrame::new(UBUS_MSG_DATA, frame.hdr.seq, 0, d.into_bytes())
+                                .write_to(&mut conn)
+                                .unwrap();
+                        }
+                        "rrm_nr_set" => {
+                            let data = decode_blobmsg_to_json(frame.find_attr(UBUS_ATTR_DATA).unwrap().data).unwrap();
+                            let bssids = data
+                                .get("list")
+                                .and_then(JsonValue::as_array)
+                                .map(|arr| {
+                                    arr.iter()
+                                        .filter_map(|row| row.as_array().and_then(|r| r.first()?.as_str().map(str::to_string)))
+                                        .collect::<Vec<_>>()
+                                })
+                                .unwrap_or_default();
+                            pushed_nr_lists.push(bssids);
+                        }
+                        "bss_transition_request" => {
+                            seen_btm_tx = true;
+                        }
+                        _ => {}
+                    }
+                    let mut s = BlobBuf::new();
+                    s.put_u32(UBUS_ATTR_STATUS, UBUS_STATUS_OK);
+                    UbusFrame::new(UBUS_MSG_STATUS, frame.hdr.seq, 0, s.into_bytes())
+                        .write_to(&mut conn)
+                        .unwrap();
+
+                    // After subscriber objects registered for 2.4G, emit incoming subscriber INVOKE
+                    if subscribed_targets.len() == 2 && method == "rrm_nr_get_own" {
+                        // no-op marker
+                    }
+                }
+                UBUS_MSG_REMOVE_OBJECT => {
+                    let oid = frame.find_attr(UBUS_ATTR_OBJID).unwrap().as_u32().unwrap();
+                    removed_ids.push(oid);
+                    let mut s = BlobBuf::new();
+                    s.put_u32(UBUS_ATTR_STATUS, UBUS_STATUS_OK);
+                    UbusFrame::new(UBUS_MSG_STATUS, frame.hdr.seq, 0, s.into_bytes())
+                        .write_to(&mut conn)
+                        .unwrap();
+                }
+                _ => break,
+            }
+        }
+        (subscribed_targets, removed_ids, pushed_nr_lists, seen_btm_tx)
+    });
+
+    let now = 800_000u64;
+    let mut cfg = fttr_test_config();
+    cfg.local_sta_update = 3_000;
+    let mut eng = RoamEngine::new(cfg);
+    let mut sub_objs: BTreeMap<u32, String> = BTreeMap::new();
+    let mut nl = Nl80211Client::new();
+    let mut ubus = UbusClient::connect(&sock_path).unwrap();
+
+    // 1. Discover registers BOTH BSSs with separate subscriber objects
+    assert!(!discover_hostapd_nodes_with(
+        &mut ubus,
+        &mut eng,
+        &mut sub_objs,
+        &mut nl,
+        &|_| 10
+    ));
+    assert_eq!(eng.local_nodes.len(), 2);
+    assert_eq!(sub_objs.len(), 2);
+    let sub_2g_id = *sub_objs
+        .iter()
+        .find(|(_, n)| *n == "hostapd.zte-mld0")
+        .unwrap()
+        .0;
+    let sub_5g_id = *sub_objs
+        .iter()
+        .find(|(_, n)| *n == "hostapd.zte-mld0.link1")
+        .unwrap()
+        .0;
+    assert_ne!(sub_2g_id, sub_5g_id);
+
+    // Prepare NR, nl80211 presence, and link freshness, plus one non-usable stale node to check `rrm_nr_set` filter
+    {
+        let ln0 = eng.local_nodes.get_mut("hostapd.zte-mld0").unwrap();
+        ln0.nl80211_present = true;
+        ln0.link.last_complete = now;
+        ln0.node.rrm_nr = Some(RrmNeighborReport {
+            bssid_str: "02:00:00:00:00:01".into(),
+            ssid: "Ferro7".into(),
+            nr_hex: "02000000000100000000510607".into(),
+        });
+    }
+    {
+        let ln1 = eng.local_nodes.get_mut("hostapd.zte-mld0.link1").unwrap();
+        ln1.nl80211_present = true;
+        ln1.link.last_complete = now;
+        ln1.node.rrm_nr = Some(RrmNeighborReport {
+            bssid_str: "02:00:00:00:00:02".into(),
+            ssid: "Ferro7".into(),
+            nr_hex: "02000000000200000000802c07".into(),
+        });
+    }
+    // Add an unusable MLD link with same SSID: must NEVER appear in `rrm_nr_set`
+    let mut ln_unusable = mk_local("hostapd.zte-mld0.dead", "Ferro7", 9, 5745, true, now);
+    ln_unusable.link.enabled = false;
+    eng.local_nodes.insert("hostapd.zte-mld0.dead".into(), ln_unusable);
+
+    let names: Vec<String> = vec!["hostapd.zte-mld0".into(), "hostapd.zte-mld0.link1".into()];
+    push_synchronized_rrm_nrs_and_steer(&mut ubus, &mut eng, &names, now, &|_| 10);
+
+    // 2. Dispatch incoming `UBUS_MSG_INVOKE` targeting `sub_2g_id` with `beacon-report` + `bss-transition-query`
+    let sta_mac = [0x12, 0x34, 0x56, 0x78, 0x9a, 0x01];
+    {
+        let si = eng.sta_info_mut(sta_mac, "hostapd.zte-mld0", true);
+        si.connected = StaConnState::Connected;
+        si.signal = -68;
+        si.bss_transition = true;
+    }
+    let beacon_ev = UbusEvent::Invoke(ferro_wifi_ctl::ubus_wire::UbusIncomingInvoke {
+        peer: 1,
+        seq: 10,
+        obj_id: sub_2g_id,
+        method: "beacon-report".into(),
+        data: JsonValue::Object(vec![
+            ("address".into(), JsonValue::Str("12:34:56:78:9a:01".into())),
+            ("bssid".into(), JsonValue::Str("02:00:00:00:00:02".into())),
+            ("rcpi".into(), JsonValue::Int(110)),
+            ("rsni".into(), JsonValue::Int(40)),
+        ]),
+        no_reply: true,
+    });
+    handle_ubus_event_with(&mut ubus, &mut eng, &sub_objs, beacon_ev, now, &|_| 10);
+    assert_eq!(eng.stats.beacon_report_rx, 1);
+
+    let query_ev = UbusEvent::Invoke(ferro_wifi_ctl::ubus_wire::UbusIncomingInvoke {
+        peer: 1,
+        seq: 11,
+        obj_id: sub_2g_id,
+        method: "bss-transition-query".into(),
+        data: JsonValue::Object(vec![
+            ("address".into(), JsonValue::Str("12:34:56:78:9a:01".into())),
+            ("dialog-token".into(), JsonValue::Int(5)),
+        ]),
+        no_reply: true,
+    });
+    handle_ubus_event_with(&mut ubus, &mut eng, &sub_objs, query_ev, now, &|_| 10);
+
+    // 3. Round 2 discover: hostapd.zte-mld0.link1 vanished from ubus.lookup -> pruned & subscriber removed
+    let _ = discover_hostapd_nodes_with(&mut ubus, &mut eng, &mut sub_objs, &mut nl, &|_| 10);
+    assert!(!eng.local_nodes.contains_key("hostapd.zte-mld0.link1"));
+    assert!(eng.local_nodes.contains_key("hostapd.zte-mld0"));
+    assert_eq!(sub_objs.len(), 1);
+
+    drop(ubus);
+    let (subs, removed, pushed_nrs, seen_btm) = srv.join().unwrap();
+    let _ = fs::remove_file(&sock_path);
+
+    assert_eq!(subs, vec![(0x3001, sub_2g_id), (0x3002, sub_5g_id)]);
+    assert!(removed.contains(&sub_5g_id));
+    assert!(seen_btm, "bss-transition-query must trigger SendBtm to hostapd");
+    // Unusable node `02:00:00:00:00:09` MUST NOT appear in any `rrm_nr_set` call
+    assert_eq!(pushed_nrs.len(), 2);
+    for nr_list in &pushed_nrs {
+        assert!(!nr_list.iter().any(|b| b == "02:00:00:00:00:09"));
+    }
+}
+
+#[test]
+fn event_loop_btm_query_replies_before_sending_btm_and_uses_status_1_when_handled() {
+    use std::collections::BTreeMap;
+    use ferro_wifi_ctl::ubus_wire::UbusIncomingInvoke;
+    use crate::event_loop::handle_ubus_event_with;
+
+    let id = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let sock_path = std::env::temp_dir().join(format!(
+        "ferro-roam-btm-order-{}-{id}.sock",
+        std::process::id()
+    ));
+    let _ = fs::remove_file(&sock_path);
+    let listener = UnixListener::bind(&sock_path).unwrap();
+
+    // Wire frames recorded in exact arrival order: (msg_type, seq, peer, status_opt, method_opt)
+    type WireEv = (u8, u16, u32, Option<u32>, Option<String>);
+    let srv = thread::spawn(move || {
+        let (mut conn, _) = listener.accept().unwrap();
+        UbusFrame::new(UBUS_MSG_HELLO, 0, 1, vec![]).write_to(&mut conn).unwrap();
+
+        let mut events: Vec<WireEv> = Vec::new();
+        while let Ok(frame) = UbusFrame::read_from(&mut conn) {
+            let status_opt = frame.find_attr(UBUS_ATTR_STATUS).and_then(|a| a.as_u32());
+            let method_opt = frame
+                .find_attr(UBUS_ATTR_METHOD)
+                .and_then(|a| a.as_str())
+                .map(str::to_string);
+            events.push((
+                frame.hdr.msg_type,
+                frame.hdr.seq,
+                frame.hdr.peer,
+                status_opt,
+                method_opt.clone(),
+            ));
+            if frame.hdr.msg_type == UBUS_MSG_INVOKE {
+                let mut s = BlobBuf::new();
+                s.put_u32(UBUS_ATTR_STATUS, UBUS_STATUS_OK);
+                UbusFrame::new(UBUS_MSG_STATUS, frame.hdr.seq, 0, s.into_bytes())
+                    .write_to(&mut conn)
+                    .unwrap();
+            }
+        }
+        events
+    });
+
+    let now = 900_000u64;
+    let mut cfg = fttr_test_config();
+    cfg.local_sta_update = 3_000;
+    let mut eng = RoamEngine::new(cfg);
+    eng.local_nodes.insert(
+        "hostapd.zte-mld0".into(),
+        mk_local("hostapd.zte-mld0", "Ferro7", 1, 2437, true, now),
+    );
+    eng.local_nodes.insert(
+        "hostapd.zte-mld0.link1".into(),
+        mk_local("hostapd.zte-mld0.link1", "Ferro7", 2, 5220, true, now),
+    );
+
+    let sub_2g_id = 0x9001u32;
+    let mut sub_objs: BTreeMap<u32, String> = BTreeMap::new();
+    sub_objs.insert(sub_2g_id, "hostapd.zte-mld0".into());
+
+    let sta_mac = [0x12, 0x34, 0x56, 0x78, 0x9a, 0x11];
+    {
+        let si = eng.sta_info_mut(sta_mac, "hostapd.zte-mld0", true);
+        si.connected = StaConnState::Connected;
+        si.signal = -68;
+        si.bss_transition = true;
+    }
+
+    let mut ubus = UbusClient::connect(&sock_path).unwrap();
+
+    // 1. Handled `bss-transition-query` (no_reply=false): MUST emit STATUS=1 BEFORE outbound `bss_transition_request`!
+    let handled_ev = UbusEvent::Invoke(UbusIncomingInvoke {
+        peer: 0x42,
+        seq: 101,
+        obj_id: sub_2g_id,
+        method: "bss-transition-query".into(),
+        data: JsonValue::Object(vec![
+            ("address".into(), JsonValue::Str("12:34:56:78:9a:11".into())),
+            ("dialog-token".into(), JsonValue::Int(7)),
+        ]),
+        no_reply: false,
+    });
+    handle_ubus_event_with(&mut ubus, &mut eng, &sub_objs, handled_ev, now, &|_| 10);
+
+    // 2. Unhandled `bss-transition-query` (unknown STA, no_reply=false): MUST reply STATUS=0 (OK) with no BTM invoke
+    let unhandled_ev = UbusEvent::Invoke(UbusIncomingInvoke {
+        peer: 0x42,
+        seq: 102,
+        obj_id: sub_2g_id,
+        method: "bss-transition-query".into(),
+        data: JsonValue::Object(vec![
+            ("address".into(), JsonValue::Str("de:ad:be:ef:00:01".into())),
+            ("dialog-token".into(), JsonValue::Int(8)),
+        ]),
+        no_reply: false,
+    });
+    handle_ubus_event_with(&mut ubus, &mut eng, &sub_objs, unhandled_ev, now, &|_| 10);
+
+    // 3. Non-BTM-query subscriber invoke (`beacon-report`, no_reply=false): MUST reply STATUS=0 (OK)
+    let beacon_ev = UbusEvent::Invoke(UbusIncomingInvoke {
+        peer: 0x42,
+        seq: 103,
+        obj_id: sub_2g_id,
+        method: "beacon-report".into(),
+        data: JsonValue::Object(vec![
+            ("address".into(), JsonValue::Str("12:34:56:78:9a:11".into())),
+            ("bssid".into(), JsonValue::Str("02:00:00:00:00:02".into())),
+            ("rcpi".into(), JsonValue::Int(110)),
+            ("rsni".into(), JsonValue::Int(40)),
+        ]),
+        no_reply: false,
+    });
+    handle_ubus_event_with(&mut ubus, &mut eng, &sub_objs, beacon_ev, now, &|_| 10);
+
+    drop(ubus);
+    let wire_events = srv.join().unwrap();
+    let _ = fs::remove_file(&sock_path);
+
+    assert_eq!(wire_events.len(), 4, "unexpected wire events: {wire_events:?}");
+    // Frame 0: reply_invoke(Err(1)) for handled bss-transition-query MUST arrive BEFORE Frame 1
+    assert_eq!(wire_events[0], (UBUS_MSG_STATUS, 101, 0x42, Some(1), None));
+    // Frame 1: outbound bss_transition_request invoke
+    assert_eq!(wire_events[1].0, UBUS_MSG_INVOKE);
+    assert_eq!(wire_events[1].4.as_deref(), Some("bss_transition_request"));
+    // Frame 2: reply_invoke(Ok(None)) for unhandled bss-transition-query
+    assert_eq!(wire_events[2], (UBUS_MSG_STATUS, 102, 0x42, Some(UBUS_STATUS_OK), None));
+    // Frame 3: reply_invoke(Ok(None)) for beacon-report
+    assert_eq!(wire_events[3], (UBUS_MSG_STATUS, 103, 0x42, Some(UBUS_STATUS_OK), None));
+}

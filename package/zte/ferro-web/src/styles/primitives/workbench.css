@@ -6,7 +6,6 @@
 @keyframes forgeModalIn { from { opacity: 0; transform: translateY(6px) scale(0.98); } }
 @keyframes forgeShake { 0%, 100% { transform: translateX(0); } 20%, 60% { transform: translateX(-5px); } 40%, 80% { transform: translateX(5px); } }
 @keyframes forgeSpin { to { transform: rotate(360deg); } }
-@keyframes forgeFold { from { opacity: 0; transform: translateY(-4px); } }
 @keyframes scoreSweep { from { stroke-dashoffset: 100; } }
 @keyframes drawerIn { from { transform: translateX(100%); } }
 @keyframes drawRing { from { stroke-dashoffset: 44; } }
@@ -108,18 +107,18 @@
 .speed-kpi .sk-head {
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: 7px;
   font-size: var(--t-micro);
-  color: var(--ink-2);
+  color: var(--ink-3);
   font-weight: var(--fw-med);
   white-space: nowrap;
   min-width: 0;
 }
 .sk-arrow {
-  width: 20px;
-  height: 20px;
+  width: 24px;
+  height: 24px;
   flex: none;
-  border-radius: var(--r-xs);
+  border-radius: 50%;
   display: grid;
   place-items: center;
   font-size: var(--t-micro);
@@ -130,23 +129,23 @@
 .speed-kpi.is-up .sk-arrow { background: var(--ok-soft); color: var(--ok-text); }
 .speed-kpi.is-ping .sk-arrow { background: var(--track-bg); color: var(--ink-2); }
 .sk-num {
-  font-size: var(--t-hero);
-  font-weight: 700;
-  letter-spacing: -0.03em;
+  font-size: clamp(24px, 2.15vw, 30px);
+  font-weight: 750;
+  letter-spacing: -0.035em;
   color: var(--ink-1);
-  line-height: 1.08;
-  margin-top: 3px;
+  line-height: 1.06;
+  margin-top: 5px;
   font-variant-numeric: tabular-nums;
 }
-.sk-unit { font-size: var(--t-micro); font-weight: var(--fw-med); color: var(--ink-3); margin-left: 4px; }
+.sk-unit { font-size: var(--t-micro); font-weight: var(--fw-med); color: var(--ink-3); margin-left: 5px; letter-spacing: 0; }
 .chart-box {
   position: relative;
-  height: 128px;
+  height: 132px;
   width: 100%;
   cursor: crosshair;
   border-radius: var(--r-md);
   background: var(--el-1-well);
-  border: 1px solid var(--el-1-border);
+  border: 1px solid var(--el-1-hairline);
   padding: 6px 8px;
 }
 .chart-box svg { width: 100%; height: 100%; }

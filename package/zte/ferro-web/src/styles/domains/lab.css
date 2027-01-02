@@ -179,6 +179,10 @@
   .bb-chart-grid { grid-template-columns: minmax(0, 1fr); }
   .bb-chart-panel[data-mobile-hidden="true"] { display: none; }
   .bb-chart-stage { height: 172px; }
+  .bb-kf-table .bb-col-desk,
+  .bb-col-desk { display: none; }
+  .bb-kf-table th,
+  .bb-kf-table td { padding: 8px 6px; font-size: var(--t-micro); }
 }
 @media (max-width: 640px) {
   .lab-chip-pills { grid-template-columns: repeat(2, minmax(0, 1fr)); }

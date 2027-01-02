@@ -1724,7 +1724,7 @@ fn effective_slot_weight(cfg: &MwanPolicyConfig, slot: &WanSlot) -> u32 {
 /// Persist Multi-WAN weights into `/etc/config/network` atomically using `ferro_common::uci::UciPackage`
 /// while holding `FERRO_NET_TX_LOCK` (via `wan_mode::lock_network_write`) so weight edits NEVER race
 /// `wan_mode`, `interfaces_set`, or `zte-pon-mgr`.
-#[allow(dead_code)]
+#[cfg(test)]
 pub(crate) fn sync_weights_to_uci(
     sysroot: Option<&Path>,
     weights: &BTreeMap<String, u32>,

@@ -509,7 +509,7 @@ int main(void)
         ecwmax_vals = [expected_g100[ac]["ecwmax"] for ac in ("vo", "vi", "be", "bk")]
         self.assertTrue(ecwmax_vals[0] < ecwmax_vals[1] < ecwmax_vals[2] < ecwmax_vals[3])
         self.assertIn('w.set(dev, "he_twt_responder", target)', mesh_src)
-        self.assertIn('extracted_twt.unwrap_or("0")', mesh_src)
+        self.assertIn('extracted_twt.unwrap_or("1")', mesh_src)
         self.assertNotIn('w.set(dev, "tx_burst", "0")', mesh_src)
         self.assertNotIn('w.set(dev, "vht_txop_ps", "0")', mesh_src)
         self.assertNotIn('w.set(iface, "dtim_period", "1")', mesh_src)

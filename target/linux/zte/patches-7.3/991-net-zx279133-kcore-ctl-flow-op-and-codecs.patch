@@ -20,11 +20,10 @@ Subject: [PATCH] net: zx279133: fix 763 ctl 0x0f flow_op bugs and wire ferro-npu
  
  /* Admission and the NPU cold-load key layout are enabled together by the
   * platform package. Capability detection remains mandatory for every rule.
-@@ -675,41 +676,11 @@ static struct kmem_cache *zx279133_flow_cache;
- }
+@@ -676,40 +677,10 @@ static int zx279133_fast_index_alloc(unsigned long *used,
  
  static struct kmem_cache *zx279133_flow_cache;
--
+ 
 -static const u32 zx279132_ddr_way_poly[ZX279133_DDR_WAYS_MAX] = {
 -	ZX279133_HASH_CRC32_POLY,
 -	ZX279132_HASH_CRC32_POLY1,
@@ -35,11 +34,11 @@ Subject: [PATCH] net: zx279133: fix 763 ctl 0x0f flow_op bugs and wire ferro-npu
 -static const u8 zx279132_ddr_way_selector[ZX279133_DDR_WAYS_MAX] = {
 -	0x00U, 0x08U, 0x0cU, 0x10U,
 -};
- 
+-
  static const u8 zx279132_ddr_way_footer[ZX279133_DDR_WAYS_MAX] = {
  	0xe0U, 0xe8U, 0xecU, 0xf0U,
  };
--
+ 
 -static u32 zx279132_crc32_nib[ZX279133_DDR_WAYS_MAX][16];
 -
 -static void zx279132_crc32_tables_init(void)
@@ -48,7 +47,7 @@ Subject: [PATCH] net: zx279133: fix 763 ctl 0x0f flow_op bugs and wire ferro-npu
 -
 -	for (w = 0; w < ZX279133_DDR_WAYS_MAX; w++) {
 -		u32 poly = zx279132_ddr_way_poly[w];
- 
+-
 -		for (i = 0; i < 16U; i++) {
 -			u32 crc = i << 28;
 -
@@ -62,7 +61,7 @@ Subject: [PATCH] net: zx279133: fix 763 ctl 0x0f flow_op bugs and wire ferro-npu
  static inline u8 zx279133_entry_full_footer(const struct zx279133_flow_entry *entry)
  {
  	if (entry->in_ddr && entry->ddr_way < ARRAY_SIZE(zx279132_ddr_way_footer))
-@@ -768,56 +739,17 @@ zx279133_fast_age_release(struct zx279133_flow_offload
+@@ -768,56 +739,17 @@ zx279133_fast_age_release(struct zx279133_flow_offload *offload, u32 age)
  	__clear_bit(age, offload->age_used);
  }
  
@@ -123,7 +122,7 @@ Subject: [PATCH] net: zx279133: fix 763 ctl 0x0f flow_op bugs and wire ferro-npu
  }
  
  static int zx279133_ddr_alloc(struct zx279133_flow_offload *offload,
-@@ -1059,16 +991,7 @@ static u32 zx279133_ipv6_crc32(u32 crc, const u8 *data
+@@ -1059,16 +991,7 @@ static void zx279133_fast_key_vid(u8 *key, u16 vid)
  
  static u32 zx279133_ipv6_crc32(u32 crc, const u8 *data, size_t len)
  {
@@ -141,7 +140,7 @@ Subject: [PATCH] net: zx279133: fix 763 ctl 0x0f flow_op bugs and wire ferro-npu
  }
  
  static void zx279133_fast_key_build_v6(u8 *key,
-@@ -1283,58 +1206,13 @@ static void zx279133_fast_multi_table_build(u32 *table
+@@ -1283,58 +1206,13 @@ static void zx279133_fast_response_build(u8 *fast,
  static void zx279133_fast_multi_table_build(u32 *table, const u8 *fast,
  					    const u8 *key, u32 age)
  {
@@ -202,7 +201,7 @@ Subject: [PATCH] net: zx279133: fix 763 ctl 0x0f flow_op bugs and wire ferro-npu
  }
  
  static void zx279133_flow_mangle_eth(const struct flow_action_entry *act,
-@@ -1420,99 +1298,24 @@ static int zx279133_flow_mangle_ipv6(const struct flow
+@@ -1420,99 +1298,24 @@ static int zx279133_flow_mangle_ipv6(const struct flow_action_entry *act,
  	return 0;
  }
  
@@ -236,9 +235,7 @@ Subject: [PATCH] net: zx279133: fix 763 ctl 0x0f flow_op bugs and wire ferro-npu
 -	u16 prefoffset;
 -	u16 adj_word;
 -	int i;
-+	struct ferro_npu_nat66_encoded enc;
-+	int ret;
- 
+-
 -	for (i = 4; i < 8; i++) {
 -		if (get_unaligned_be16(&orig->s6_addr[2 * i]) ==
 -		    get_unaligned_be16(&xlate->s6_addr[2 * i]))
@@ -250,7 +247,9 @@ Subject: [PATCH] net: zx279133: fix 763 ctl 0x0f flow_op bugs and wire ferro-npu
 -		}
 -		diff_idx = i;
 -	}
--
++	struct ferro_npu_nat66_encoded enc;
++	int ret;
+ 
 -	if (READ_ONCE(nat66_require_csum_neutral) &&
 -	    zx279133_ipv6_sum16(orig) != zx279133_ipv6_sum16(xlate)) {
 +	ret = ferro_npu_wanid_nat66_encode(
@@ -260,9 +259,7 @@ Subject: [PATCH] net: zx279133: fix 763 ctl 0x0f flow_op bugs and wire ferro-npu
  		NL_SET_ERR_MSG_MOD(extack,
 -			"NPPT NAT66 requires RFC 6296 checksum-neutral address rewrite");
 -		return -EOPNOTSUPP;
-+			"NPPT NAT66 requires <= /64 RFC 6296 prefix rewrite");
-+		return ret;
- 	}
+-	}
 -
 -	pfx_hi = get_unaligned_be32(&xlate->s6_addr[0]);
 -	pfx_lo = get_unaligned_be32(&xlate->s6_addr[4]);
@@ -300,7 +297,9 @@ Subject: [PATCH] net: zx279133: fix 763 ctl 0x0f flow_op bugs and wire ferro-npu
 -				"NPPT NAT66 /64 address lacks a non-0xffff halfword");
 -			return -EOPNOTSUPP;
 -		}
--	}
++			"NPPT NAT66 requires <= /64 RFC 6296 prefix rewrite");
++		return ret;
+ 	}
 -
 -	words[0] = mask_lo;
 -	words[1] = mask_hi;
@@ -312,7 +311,7 @@ Subject: [PATCH] net: zx279133: fix 763 ctl 0x0f flow_op bugs and wire ferro-npu
  	return 0;
  }
  
-@@ -1635,20 +1438,7 @@ static bool zx279133_flow_ctrl_udp_port(u16 port)
+@@ -1635,20 +1438,7 @@ static int zx279133_flow_base_ifindex(struct net_device *dev)
  
  static bool zx279133_flow_ctrl_udp_port(u16 port)
  {
@@ -334,7 +333,7 @@ Subject: [PATCH] net: zx279133: fix 763 ctl 0x0f flow_op bugs and wire ferro-npu
  }
  
  static int
-@@ -5763,7 +5553,7 @@ static void zx279133_ctl_lease_work(struct work_struct
+@@ -5763,7 +5553,7 @@ static void zx279133_ctl_lease_work(struct work_struct *work)
  	if (READ_ONCE(o->detached))
  		return;
  	if (zte_nppt_begin(o->np)) {
@@ -343,7 +342,7 @@ Subject: [PATCH] net: zx279133: fix 763 ctl 0x0f flow_op bugs and wire ferro-npu
  				 msecs_to_jiffies(1000));
  		return;
  	}
-@@ -5784,7 +5574,7 @@ static void zx279133_ctl_lease_work(struct work_struct
+@@ -5784,7 +5574,7 @@ static void zx279133_ctl_lease_work(struct work_struct *work)
  	mutex_unlock(&o->lock);
  	zte_nppt_end(o->np);
  	if (again && !READ_ONCE(o->detached))
@@ -352,7 +351,14 @@ Subject: [PATCH] net: zx279133: fix 763 ctl 0x0f flow_op bugs and wire ferro-npu
  				 msecs_to_jiffies(1000));
  }
  
-@@ -5849,26 +5639,11 @@ static int zx279133_ctl_flow_add(struct zx279133_flow_
+@@ -5843,45 +5633,32 @@ static int zx279133_ctl_flow_add(struct zx279133_flow_offload *o,
+ 				 struct file *file)
+ {
+ 	struct zx279133_ctl_lease *lease;
+-	struct zx279133_ctl_built fwd, rev;
++	struct zx279133_ctl_built *built;
+ 	unsigned long fwd_cookie, rev_cookie;
+ 	u64 handle;
  	u32 lease_ms;
  	int ret;
  
@@ -381,10 +387,29 @@ Subject: [PATCH] net: zx279133: fix 763 ctl 0x0f flow_op bugs and wire ferro-npu
 +		(const struct ferro_npu_flow_op_req *)req, &lease_ms);
 +	if (ret)
 +		return ret;
++
++	built = kcalloc(2, sizeof(*built), GFP_KERNEL);
++	if (!built)
++		return -ENOMEM;
  
- 	memset(&fwd, 0, sizeof(fwd));
- 	memset(&rev, 0, sizeof(rev));
-@@ -5895,18 +5670,27 @@ static int zx279133_ctl_flow_add(struct zx279133_flow_
+-	memset(&fwd, 0, sizeof(fwd));
+-	memset(&rev, 0, sizeof(rev));
+ 	handle = (u64)atomic64_inc_return(&zx279133_ctl_cookie_seq);
+ 	if (!handle)
+ 		handle = (u64)atomic64_inc_return(&zx279133_ctl_cookie_seq);
+ 	fwd_cookie = (unsigned long)(((handle << 1) & ZX279133_CTL_COOKIE_MASK) |
+ 				    ZX279133_CTL_COOKIE_TAG);
+ 	rev_cookie = fwd_cookie | 1UL;
+-	ret = zx279133_ctl_build_rule(&req->fwd, fwd_cookie, &fwd);
++	ret = zx279133_ctl_build_rule(&req->fwd, fwd_cookie, &built[0]);
+ 	if (ret)
+ 		goto out;
+-	ret = zx279133_ctl_build_rule(&req->rev, rev_cookie, &rev);
++	ret = zx279133_ctl_build_rule(&req->rev, rev_cookie, &built[1]);
+ 	if (ret)
+ 		goto out_built;
+ 	lease = kzalloc(sizeof(*lease), GFP_KERNEL);
+@@ -5895,18 +5672,27 @@ static int zx279133_ctl_flow_add(struct zx279133_flow_offload *o,
  		kfree(lease);
  		goto out_built;
  	}
@@ -393,12 +418,14 @@ Subject: [PATCH] net: zx279133: fix 763 ctl 0x0f flow_op bugs and wire ferro-npu
  	if (READ_ONCE(o->detached)) {
  		ret = -ENODEV;
  	} else {
- 		ret = zx279133_ctl_built_replace(o, &fwd, fwd_cookie);
+-		ret = zx279133_ctl_built_replace(o, &fwd, fwd_cookie);
++		ret = zx279133_ctl_built_replace(o, &built[0], fwd_cookie);
  		if (!ret) {
- 			ret = zx279133_ctl_built_replace(o, &rev, rev_cookie);
+-			ret = zx279133_ctl_built_replace(o, &rev, rev_cookie);
 -			if (ret)
 -				ret = zx279133_ctl_remove_cookie_locked(o,
 -								  fwd_cookie) ?: ret;
++			ret = zx279133_ctl_built_replace(o, &built[1], rev_cookie);
 +			if (ret) {
 +				mutex_lock(&o->lock);
 +				(void)zx279133_ctl_remove_cookie_locked(o,
@@ -416,7 +443,7 @@ Subject: [PATCH] net: zx279133: fix 763 ctl 0x0f flow_op bugs and wire ferro-npu
  	if (!ret) {
  		lease->owner = file;
  		lease->handle = handle;
-@@ -5921,7 +5705,7 @@ static int zx279133_ctl_flow_add(struct zx279133_flow_
+@@ -5921,7 +5707,7 @@ static int zx279133_ctl_flow_add(struct zx279133_flow_offload *o,
  		req->owner_uid = lease->owner_uid;
  		req->status = ZTE_NPU_FLOW_S_ACTIVE;
  		req->lease_ms = lease_ms;
@@ -425,7 +452,20 @@ Subject: [PATCH] net: zx279133: fix 763 ctl 0x0f flow_op bugs and wire ferro-npu
  				 msecs_to_jiffies(1000));
  	} else {
  		kfree(lease);
-@@ -5946,21 +5730,16 @@ static int zx279133_ctl_flow_op(struct zx279133_flow_o
+@@ -5929,9 +5715,10 @@ static int zx279133_ctl_flow_add(struct zx279133_flow_offload *o,
+ 	mutex_unlock(&o->lock);
+ 	zte_nppt_end(o->np);
+ out_built:
+-	zx279133_ctl_built_free(&fwd);
+-	zx279133_ctl_built_free(&rev);
++	zx279133_ctl_built_free(&built[0]);
++	zx279133_ctl_built_free(&built[1]);
+ out:
++	kfree(built);
+ 	return ret;
+ }
+ 
+@@ -5946,21 +5733,16 @@ static int zx279133_ctl_flow_op(struct zx279133_flow_offload *o,
  	req = memdup_user(uarg, sizeof(*req));
  	if (IS_ERR(req))
  		return PTR_ERR(req);
@@ -450,7 +490,7 @@ Subject: [PATCH] net: zx279133: fix 763 ctl 0x0f flow_op bugs and wire ferro-npu
  	ret = zte_nppt_begin(o->np);
  	if (ret)
  		goto out;
-@@ -5996,7 +5775,7 @@ static int zx279133_ctl_flow_op(struct zx279133_flow_o
+@@ -5996,7 +5778,7 @@ static int zx279133_ctl_flow_op(struct zx279133_flow_offload *o,
  				req->owner_pid = lease->owner_pid;
  				req->owner_uid = lease->owner_uid;
  				req->status = 0;
@@ -459,7 +499,7 @@ Subject: [PATCH] net: zx279133: fix 763 ctl 0x0f flow_op bugs and wire ferro-npu
  						 msecs_to_jiffies(1000));
  			}
  		} else {
-@@ -7079,7 +6858,6 @@ static int __init zx279133_fnoffload_init(void)
+@@ -7079,7 +6861,6 @@ static int __init zx279133_fnoffload_init(void)
  {
  	int ret;
  
@@ -477,7 +517,7 @@ Subject: [PATCH] net: zx279133: fix 763 ctl 0x0f flow_op bugs and wire ferro-npu
  
  /* Cold-load only: key layout and SE mask must never change under live flows. */
  static bool vlan_offload = true;
-@@ -8301,31 +8302,21 @@ int zx279133_np_wltbl_init_locked(struct zx279133_eth 
+@@ -8301,31 +8302,22 @@ int zx279133_np_wltbl_init_locked(struct zx279133_eth *eth, bool woe_hw_active,
  	 * Only clear mul_to_uni_dis (BIT(30)) when zfp-wmm (PC 4878 safe trap)
  	 * is loaded so SDT 0x6f misses punt cleanly to CPU instead of dropping.
  	 */
@@ -494,8 +534,8 @@ Subject: [PATCH] net: zx279133: fix 763 ctl 0x0f flow_op bugs and wire ferro-npu
 -		 * TX slot size (1600B in G100S/17N6 48 MiB OEM layout) so PPU
 -		 * cannot emit a >1600B frame into a 1600B TX buffer slot.
 -		 */
--		if ((zte_woe_get_ring_info(0U, &rinfo) == 0 ||
--		     zte_woe_get_ring_info(1U, &rinfo) == 0) &&
+ 		if ((zte_woe_get_ring_info(0U, &rinfo) == 0 ||
+ 		     zte_woe_get_ring_info(1U, &rinfo) == 0) &&
 -		    rinfo.tx_buf_size >= 1500U && rinfo.tx_buf_size <= 2048U)
 -			wifi_mtu = rinfo.tx_buf_size;
 -
@@ -506,8 +546,7 @@ Subject: [PATCH] net: zx279133: fix 763 ctl 0x0f flow_op bugs and wire ferro-npu
 -			r32 |= ZX279133_WIFI_GLOBAL_F_WMM_QOS;
 -		gnode[0] = wifi_mtu << 16;
 -		gnode[1] = r32;
-+		if (zte_woe_get_ring_info(0U, &rinfo) == 0 ||
-+		    zte_woe_get_ring_info(1U, &rinfo) == 0)
++		    rinfo.tx_buf_size <= U16_MAX)
 +			tx_buf_sz = (u16)rinfo.tx_buf_size;
  	}
 +	(void)ferro_npu_wltbl_global_encode(woe_hw_active ? 1U : 0U,
@@ -518,7 +557,7 @@ Subject: [PATCH] net: zx279133: fix 763 ctl 0x0f flow_op bugs and wire ferro-npu
  
  	return zx279133_smmu0_write(eth, gblk << 7, gnode, 4,
  				    ZX279133_SMMU0_CMD_WRITE);
-@@ -8355,29 +8346,11 @@ int zx279133_np_wltbl_bssid_write_locked(struct zx2791
+@@ -8355,29 +8347,11 @@ int zx279133_np_wltbl_bssid_write_locked(struct zx279133_eth *eth, u8 vport,
  	 *  r38: [31:16] mc_tid_addr | [15:0] bssid[0..1]
  	 *  r39: [31:0]  bssid[2..5]
  	 */
@@ -553,7 +592,7 @@ Subject: [PATCH] net: zx279133: fix 763 ctl 0x0f flow_op bugs and wire ferro-npu
  	ret = zx279133_smmu0_write(eth, bblk << 7, bnode, 4,
  				   ZX279133_SMMU0_CMD_WRITE);
  	if (ret)
-@@ -8515,26 +8488,26 @@ int zx279133_np_wltbl_tid_write_locked(struct zx279133
+@@ -8515,26 +8489,26 @@ int zx279133_np_wltbl_tid_write_locked(struct zx279133_eth *eth, u16 tid_idx,
  		return ret;
  
  	if (valid) {
@@ -568,10 +607,7 @@ Subject: [PATCH] net: zx279133: fix 763 ctl 0x0f flow_op bugs and wire ferro-npu
 -			r40 |= BIT(18) | (((u32)(baid & 0x3fU)) << 24);
 -		if (!eth->is_zx279132) {
 -			u32 woe_qid_133 = (band_idx & 1U) ? 0x1b3U : 0x1b1U;
-+		struct ferro_npu_tid_words tw = {};
-+		u32 woe_qid_133 = 0U;
-+		u8 has_tcf_qid = 0U;
- 
+-
 -			if (eth->tcf.enabled) {
 -				ret = zx133_tcf_route(&eth->tcf, tid_idx, band_idx,
 -						      &woe_qid_133);
@@ -579,6 +615,10 @@ Subject: [PATCH] net: zx279133: fix 763 ctl 0x0f flow_op bugs and wire ferro-npu
 -					return ret;
 -			}
 -			r41 = (0x300U << 22) | (woe_qid_133 << 13);
++		struct ferro_npu_tid_words tw = {};
++		u32 woe_qid_133 = 0U;
++		u8 has_tcf_qid = 0U;
++
 +		if (!eth->is_zx279132 && eth->tcf.enabled) {
 +			ret = zx133_tcf_route(&eth->tcf, tid_idx, band_idx,
 +					      &woe_qid_133);

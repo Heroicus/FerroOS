@@ -7,7 +7,7 @@ config global 'main'
 	option certs_dir '/etc/ferro-gate/certs'
 	option acme_auto_renew '1'
 
-config sec 'main'
+config sec 'sec'
 	option ips_enabled '0'
 	option ban_ttl_sec '3600'
 	option ssh_bruteforce_limit '6'

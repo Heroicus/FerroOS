@@ -220,39 +220,77 @@ int main(void) {
     mt7996_woe_ps_owner(&g_ctx, a, M1, 17, true);
     advance_us(10000);
 
-    /* Case 1: High TXQ backlog defers wake until depth <= 8 & DMAD epoch catches up. */
+    /* Case 1: High TXQ backlog & DMAD epoch each defer wake within 2 ms cap, then complete. */
+    assert(g_ctx.last_cfg.drain_max_us == 2000);
     a->wcid.flags |= BIT(MT_WCID_FLAG_PS);
     mt7996_zte_woe_ps_event(&g_dev, a, true);
     advance_us(5000);
     assert(target_idm[17]);
 
     sta->depth = 128;
+    mock_hw.dmad_submitted = 40;
+    mock_hw.dmad_consumed = 40;
     a->wcid.flags &= ~BIT(MT_WCID_FLAG_PS);
     mt7996_zte_woe_ps_event(&g_dev, a, false);
-    advance_us(3000);
+    advance_us(500);
     assert(target_idm[17] && g_ctx.ps.deferred >= 1 && g_ctx.ps.peak == 128 && !g_ctx.ps.expired);
-
     sta->depth = 8;
-    mock_hw.dmad_submitted = 40;
-    mock_hw.dmad_consumed = 39;
-    advance_us(1000);
-    assert(target_idm[17]);
-    mock_hw.dmad_consumed = 40;
-    advance_us(1000);
-    assert(!target_idm[17] && g_ctx.ps.clears >= 1 && !g_ctx.ps.expired);
+    advance_us(500);
+    assert(!target_idm[17]);
 
-    /* Case 2: Continuous backlog still escapes IDM at the tightened 6 ms deadline. */
     a->wcid.flags |= BIT(MT_WCID_FLAG_PS);
     mt7996_zte_woe_ps_event(&g_dev, a, true);
     advance_us(5000);
     assert(target_idm[17]);
-    sta->depth = 500;
+    sta->depth = 8;
+    mock_hw.dmad_submitted = 40;
+    mock_hw.dmad_consumed = 39;
     a->wcid.flags &= ~BIT(MT_WCID_FLAG_PS);
     mt7996_zte_woe_ps_event(&g_dev, a, false);
-    advance_us(4000);
-    assert(target_idm[17] && !g_ctx.ps.expired);
-    advance_us(3000);
-    assert(!target_idm[17] && g_ctx.ps.expired == 1);
+    advance_us(0);
+    assert(target_idm[17] && g_ctx.ps.deferred >= 2);
+    mock_hw.dmad_consumed = 40;
+    advance_us(1000);
+    assert(!target_idm[17] && g_ctx.ps.clears >= 1);
+
+    /* Case 2: Slowly draining backlog stays fenced across real wake bursts and
+     * escapes IDM at the tightened 2 ms deadline (single-digit loaded latency). */
+    a->wcid.flags |= BIT(MT_WCID_FLAG_PS);
+    mt7996_zte_woe_ps_event(&g_dev, a, true);
+    advance_us(5000);
+    assert(target_idm[17]);
+    sta->depth = 50;
+    a->wcid.flags &= ~BIT(MT_WCID_FLAG_PS);
+    mt7996_zte_woe_ps_event(&g_dev, a, false);
+    advance_us(1000);
+    assert(target_idm[17]);
+    sta->depth = 40;
+    advance_us(1500);
+    assert(!target_idm[17]);
+
+    /* Case 3: Saturated moving backlog with 1-pkt trickle (500 -> 499) triggers reachable
+     * 1 ms stall early-exit BEFORE the 2 ms hard cap (clears++, expired unchanged). */
+    {
+        struct fwk_peer_debug_snap psnap;
+        u32 clears_before = g_ctx.ps.clears;
+        u32 expired_before = g_ctx.ps.expired;
+
+        a->wcid.flags |= BIT(MT_WCID_FLAG_PS);
+        mt7996_zte_woe_ps_event(&g_dev, a, true);
+        advance_us(5000);
+        assert(target_idm[17]);
+        sta->depth = 500;
+        a->wcid.flags &= ~BIT(MT_WCID_FLAG_PS);
+        mt7996_zte_woe_ps_event(&g_dev, a, false);
+        advance_us(500);
+        assert(target_idm[17]);
+        sta->depth = 499;
+        advance_us(500);
+        assert(!target_idm[17] && g_ctx.ps.clears == clears_before + 1 &&
+               g_ctx.ps.expired == expired_before);
+        assert(ferro_wifi_ps_peer_snapshot(g_ctx.kcore, 17, &psnap));
+        assert(psnap.drain_last_us == 1000);
+    }
 
     mt7996_woe_ps_stop(&g_ctx.ps, 2);
     free(g_kcore_buf);

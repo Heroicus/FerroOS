@@ -2,6 +2,7 @@
 // Lab Blackbox Pure Telemetry Model, Window Health Summary & Freeze Capture State (Zero DOM)
 
 import { fmtBitRate, fmtHwOffloadRatio } from '../../lib/ui-kit.js';
+import { hasWifi, hasPon, hasHwCrypto, isZxNpu, offloadKind } from '../../lib/caps.js';
 import { arr, num, pos, fi, fPct } from './common.js';
 
 export const SENTINEL_KEYS = [
@@ -10,7 +11,7 @@ export const SENTINEL_KEYS = [
   'mem_avail_kb', 'sec_fallback_delta', 'counter_reset_mask',
 ];
 
-export const DIRECT_REASONS = {
+const DIRECT_REASONS = {
   none: '无请求', eligible: '可直送', ps: '省电', drain: '排空中', wait_link: '等链路',
   wait_key: '等密钥安装', wait_slot: '等硬件槽', stale: '状态变化', retry: '重试',
   disabled: '已关闭', other: '其他',
@@ -36,12 +37,15 @@ export function captureState(meta = {}) {
   };
 }
 
-export function telemetryRows(f) {
+export function telemetryRows(f, caps = null) {
   const d = f?.detail;
   const rows = [];
   const v = (n) => (num(n) === null ? '—' : fi(n));
   const add = (label, value) => rows.push([label, value]);
   const speed = (n) => (num(n) === null ? '—' : `${(+n / 1000).toFixed(2)} Mbps`);
+  const zxNpu = !caps || isZxNpu(caps);
+  const wifiOn = !caps || hasWifi(caps);
+  const hwCryptoOn = !caps || hasHwCrypto(caps);
 
   if (d?.observation_gap) add('采样间隔', '中断后重新建立基线');
   if (d?.source_changed_mask) add('计数源已变化', '该段不可直接比较');
@@ -55,23 +59,29 @@ export function telemetryRows(f) {
     add(title, `↓ ${speed(mld ? path.tx_kbps : path.rx_kbps)} · ↑ ${speed(mld ? path.rx_kbps : path.tx_kbps)}`);
   }
   if (d?.interfaces_truncated) add('线路明细', '已达到单帧采集上限');
-  add('转发队列丢弃 (RED)', `合计 ${v(f?.ppu_red_drop_delta)} · 下行 ${v(d?.red_down_delta)} · 上行 ${v(d?.red_up_delta)}`);
-  add('无线直通专属口 (WOE)', `${d?.woe_enabled === true ? '启用' : d?.woe_enabled === false ? '停用' : '未知'} · 已编程 ${v(d?.mld_programmed)}/${v(d?.mld_outputs)} · 省电 ${v(d?.mld_ps_active)}`);
-  add('软件回退路径 (IDM)', `${v(f?.woe_punt_delta)} 包 · ${v(d?.idm_punt_bytes_delta)} 字节 · 丢弃 ${v(d?.mld_drop_delta)}`);
-  add('控制报文与省电同步', `控制报文捕获 ${v(d?.idm_trap64_tx_delta)} · 省电同步错误 ${v(f?.mld_ps_err_delta)}`);
-  add('队列与省电门控', `队列未追平 ${v(d?.lagging_queues)} · 等待切换 ${v(d?.tcf_pending)} · 延后 ${v(d?.ps_deferred_delta)} · 过期 ${v(d?.ps_expired_delta)} · 错误 ${v(d?.ps_gate_error_delta)}`);
-  add('IPsec 硬件加密', `完成 ${v(f?.sec_hw_pkts_delta)} · 回退 ${v(f?.sec_fallback_delta)} · 错误 ${v(d?.sec_error_delta)}`);
-  for (const l of arr(d?.mlo_links)) {
-    const label = `链路 ${l.link_id} / 射频 ${l.band_index}`;
-    add(label, `成员 ${v(l.members)} · 首连 ${v(l.setup_members)} · 省电 ${v(l.ps_members)} · 直送请求 ${v(l.direct_requested)} · 已编程 ${v(l.direct_programmed)}`);
-    add(`${label} 完成事件`, `硬件 ${v(l.hw_free_delta)} · 主机 ${v(l.host_free_delta)} · 未尝试 ${v(l.no_try_delta)} · 队列重排计数 ${v(l.stat2_delta)}`);
-    const reasons = Object.entries(l.direct_reasons || {}).map(([r, n]) => `${Object.hasOwn(DIRECT_REASONS, r) ? DIRECT_REASONS[r] : '其他'} ${v(n)}`);
-    add(`${label} 省电与选路`, `休眠 ${v(l.sleep_delta)} · 唤醒 ${v(l.wake_delta)} · ${reasons.join('、') || '选路原因未知'}`);
+  if (zxNpu || f?.ppu_red_drop_delta != null || d?.red_down_delta != null) {
+    add('转发队列丢弃 (RED)', `合计 ${v(f?.ppu_red_drop_delta)} · 下行 ${v(d?.red_down_delta)} · 上行 ${v(d?.red_up_delta)}`);
+  }
+  if (wifiOn && (zxNpu || d?.woe_enabled != null || d?.mld_programmed != null)) {
+    add('无线直通加速', `${d?.woe_enabled === true ? '启用' : d?.woe_enabled === false ? '停用' : '未知'} · 已编程 ${v(d?.mld_programmed)}/${v(d?.mld_outputs)} · 省电 ${v(d?.mld_ps_active)}`);
+    add('软件回退路径 (IDM)', `${v(f?.woe_punt_delta)} 包 · ${v(d?.idm_punt_bytes_delta)} 字节 · 丢弃 ${v(d?.mld_drop_delta)}`);
+    add('控制报文与省电同步', `控制报文捕获 ${v(d?.idm_trap64_tx_delta)} · 省电同步错误 ${v(f?.mld_ps_err_delta)}`);
+    add('队列与省电门控', `队列未追平 ${v(d?.lagging_queues)} · 等待切换 ${v(d?.tcf_pending)} · 延后 ${v(d?.ps_deferred_delta)} · 过期 ${v(d?.ps_expired_delta)} · 错误 ${v(d?.ps_gate_error_delta)}`);
+  }
+  add(hwCryptoOn ? 'IPsec 硬件加密' : 'IPsec 内核加密', `完成 ${v(f?.sec_hw_pkts_delta)} · 回退 ${v(f?.sec_fallback_delta)} · 错误 ${v(d?.sec_error_delta)}`);
+  if (wifiOn) {
+    for (const l of arr(d?.mlo_links)) {
+      const label = `链路 ${l.link_id} / 射频 ${l.band_index}`;
+      add(label, `成员 ${v(l.members)} · 首连 ${v(l.setup_members)} · 省电 ${v(l.ps_members)} · 直送请求 ${v(l.direct_requested)} · 已编程 ${v(l.direct_programmed)}`);
+      add(`${label} 完成事件`, `硬件 ${v(l.hw_free_delta)} · 主机 ${v(l.host_free_delta)} · 未尝试 ${v(l.no_try_delta)} · 队列重排计数 ${v(l.stat2_delta)}`);
+      const reasons = Object.entries(l.direct_reasons || {}).map(([r, n]) => `${Object.hasOwn(DIRECT_REASONS, r) ? DIRECT_REASONS[r] : '其他'} ${v(n)}`);
+      add(`${label} 省电与选路`, `休眠 ${v(l.sleep_delta)} · 唤醒 ${v(l.wake_delta)} · ${reasons.join('、') || '选路原因未知'}`);
+    }
   }
   return rows;
 }
 
-export function summarizeWindowHealth(frames) {
+export function summarizeWindowHealth(frames, caps = null) {
   let hwSum = 0;
   let totSum = 0;
   let maxRxK = null;
@@ -82,6 +92,8 @@ export function summarizeWindowHealth(frames) {
   let drops = 0;
   let ofo = 0;
   let syncErr = 0;
+  const offMode = caps ? offloadKind(caps) : '';
+  const ponOn = !caps || hasPon(caps);
 
   for (const f of frames) {
     if (f?.conntrack_complete === true && num(f.ct_total) > 0 && num(f.ct_hw_offload) !== null) {
@@ -101,17 +113,18 @@ export function summarizeWindowHealth(frames) {
     syncErr += Math.max(0, num(f?.zcam_sync_err_delta) ?? 0);
   }
 
-  const hwRatio = totSum > 0 ? fmtHwOffloadRatio(hwSum, totSum) : null;
+  const hwRatio = totSum > 0 ? fmtHwOffloadRatio(hwSum, totSum, caps ? { offloadMode: offMode, caps } : null) : null;
   const seen = (k) => frames.some((f) => num(f?.[k]) !== null);
   const amount = (k, n) => (seen(k) ? fi(n) : '—');
   const optDelta = optN >= 2 ? (maxOpt - minOpt) / 2 : optN === 1 ? 0 : null;
+  const isSoftRouter = offMode === 'software_flowtable' || offMode === 'none';
   return {
     hwText: hwRatio ? hwRatio.text : '--',
     hwTone: hwRatio ? hwRatio.tone : 'muted',
-    hwSub: totSum > 0 ? '硬件卸载连接数 / 总连接数，并非流量占比' : '暂无活跃连接样本',
+    hwSub: totSum > 0 ? (isSoftRouter ? '基于 Linux 流表连接统计' : '硬件卸载连接数 / 总连接数，并非流量占比') : '暂无活跃连接样本',
     peakText: maxRxK !== null ? `↓ ${fmtBitRate(maxRxK * 1000)}` : '--',
     peakSub: maxTxK !== null ? `窗口峰值上行 ↑ ${fmtBitRate(maxTxK * 1000)}` : '--',
-    optText: optDelta !== null ? `±${optDelta.toFixed(2)} dBm` : '未接入光口',
+    optText: !ponOn ? null : optDelta !== null ? `±${optDelta.toFixed(2)} dBm` : '未接入光口',
     optTone: optDelta === null ? 'muted' : optDelta > 1.2 ? 'warn' : 'ok',
     optSub: optN > 0 ? `极值区间 ${minOpt.toFixed(2)} ~ ${maxOpt.toFixed(2)} dBm` : '纯以太网或无光功率样本',
     errText: `${amount('ppu_red_drop_delta', drops)} RED 丢弃 · ${amount('tcp_ofo_delta', ofo)} TCP 乱序入队`,

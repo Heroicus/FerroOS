@@ -269,6 +269,11 @@ fn apply_policy(
     let max_path = policy.join("scaling_max_freq");
     let gov_path = policy.join("scaling_governor");
 
+    let cur_gov = sysfs
+        .read_to_string(&gov_path)
+        .map_err(|e| format!("failed reading scaling_governor: {e}"))?
+        .trim()
+        .to_string();
     let cur_min: u64 = sysfs
         .read_to_string(&min_path)
         .map_err(|e| format!("failed reading scaling_min_freq: {e}"))?
@@ -329,15 +334,46 @@ fn apply_policy(
         }
     }
 
+    // Track sysfs mutations so any write/readback failure cleanly restores previous state
+    // without ever exceeding MAX_SAFE_FREQ_KHZ.
+    let safe_cur_min = cur_min.min(MAX_SAFE_FREQ_KHZ);
+    let safe_cur_max = cur_max.min(MAX_SAFE_FREQ_KHZ);
+    let mut min_modified = false;
+    let mut max_modified = false;
+
+    let rollback = |min_mod: bool, max_mod: bool| {
+        if !cur_gov.is_empty() {
+            let _ = sysfs.write_line(&gov_path, &cur_gov);
+        }
+        if max_mod && safe_cur_max > eff_max {
+            let _ = sysfs.write_line(&max_path, &safe_cur_max.to_string());
+            if min_mod {
+                let _ = sysfs.write_line(&min_path, &safe_cur_min.to_string());
+            }
+        } else {
+            if min_mod {
+                let _ = sysfs.write_line(&min_path, &safe_cur_min.to_string());
+            }
+            if max_mod {
+                let _ = sysfs.write_line(&max_path, &safe_cur_max.to_string());
+            }
+        }
+    };
+
     // Always apply scaling_governor FIRST so thermal capping (e.g. state 5: 500000 kHz < minfreq)
     // can never block governor transitions.
     sysfs
         .write_line(&gov_path, &cfg.governor)
         .map_err(|e| format!("failed writing scaling_governor: {e}"))?;
-    let gov_actual = sysfs
-        .read_to_string(&gov_path)
-        .map_err(|e| format!("failed reading scaling_governor: {e}"))?;
+    let gov_actual = match sysfs.read_to_string(&gov_path) {
+        Ok(s) => s,
+        Err(e) => {
+            rollback(min_modified, max_modified);
+            return Err(format!("failed reading scaling_governor: {e}"));
+        }
+    };
     if gov_actual.trim() != cfg.governor {
+        rollback(min_modified, max_modified);
         return Err(format!(
             "scaling_governor readback mismatch: expected '{}', got '{}'",
             cfg.governor,
@@ -345,39 +381,53 @@ fn apply_policy(
         ));
     }
 
-    let write_max = |maxf: u64| -> Result<(), String> {
+    let apply_max = |maxf: u64, flag: &mut bool| -> Result<(), String> {
         sysfs
             .write_line(&max_path, &maxf.to_string())
             .map_err(|e| format!("failed writing scaling_max_freq: {e}"))?;
+        *flag = true;
         verify_freq_readback(root, sysfs, policy, &max_path, maxf)
     };
-    let write_min = |minf: u64| -> Result<(), String> {
+    let apply_min = |minf: u64, flag: &mut bool| -> Result<(), String> {
         sysfs
             .write_line(&min_path, &minf.to_string())
             .map_err(|e| format!("failed writing scaling_min_freq: {e}"))?;
+        *flag = true;
         verify_freq_readback(root, sysfs, policy, &min_path, minf)
     };
 
-    if let Some(maxf) = cfg.maxfreq {
+    let limit_res = if let Some(maxf) = cfg.maxfreq {
         if maxf > cur_max {
-            write_max(maxf)?;
-            if let Some(minf) = cfg.minfreq {
-                write_min(minf)?;
-            }
+            apply_max(maxf, &mut max_modified).and_then(|()| {
+                if let Some(minf) = cfg.minfreq {
+                    apply_min(minf, &mut min_modified)
+                } else {
+                    Ok(())
+                }
+            })
         } else {
-            if let Some(minf) = cfg.minfreq {
-                write_min(minf)?;
-            }
-            write_max(maxf)?;
+            let min_res = if let Some(minf) = cfg.minfreq {
+                apply_min(minf, &mut min_modified)
+            } else {
+                Ok(())
+            };
+            min_res.and_then(|()| apply_max(maxf, &mut max_modified))
         }
     } else if let Some(minf) = cfg.minfreq {
-        write_min(minf)?;
+        apply_min(minf, &mut min_modified)
+    } else {
+        Ok(())
+    };
+    if let Err(err) = limit_res {
+        rollback(min_modified, max_modified);
+        return Err(err);
     }
 
     if let Some(spd) = userspace_speed {
-        sysfs
-            .write_line(&policy.join("scaling_setspeed"), &spd.to_string())
-            .map_err(|e| format!("failed writing scaling_setspeed: {e}"))?;
+        if let Err(e) = sysfs.write_line(&policy.join("scaling_setspeed"), &spd.to_string()) {
+            rollback(min_modified, max_modified);
+            return Err(format!("failed writing scaling_setspeed: {e}"));
+        }
     }
     if cfg.governor == "schedutil" {
         apply_schedutil_rate_limits(sysfs, &policy.join("schedutil"));
@@ -820,6 +870,54 @@ mod tests {
         let err = apply_cpufreq(&root, &sysfs).unwrap_err();
         assert!(err.contains("1200000"), "unexpected error: {err}");
         assert!(sysfs.take_writes().is_empty());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn restores_previous_governor_and_min_on_max_write_failure_respecting_1200_cap() {
+        use std::cell::Cell;
+
+        struct FailMaxWriteSysfs {
+            fail_max: Cell<bool>,
+        }
+        impl CpufreqSysfs for FailMaxWriteSysfs {
+            fn list_policies(&self, root: &Path) -> io::Result<Vec<PathBuf>> {
+                RealCpufreqSysfs.list_policies(root)
+            }
+            fn read_to_string(&self, path: &Path) -> io::Result<String> {
+                RealCpufreqSysfs.read_to_string(path)
+            }
+            fn write_line(&self, path: &Path, val: &str) -> io::Result<()> {
+                if self.fail_max.get()
+                    && path.file_name().and_then(|s| s.to_str()) == Some("scaling_max_freq")
+                {
+                    return Err(io::Error::new(io::ErrorKind::PermissionDenied, "injected max failure"));
+                }
+                RealCpufreqSysfs.write_line(path, val)
+            }
+            fn list_cooling_devices(&self, root: &Path) -> io::Result<Vec<PathBuf>> {
+                RealCpufreqSysfs.list_cooling_devices(root)
+            }
+        }
+
+        let root = temp_root("rollback-fail");
+        setup_policy0(&root, 688_128, 1_100_000, "schedutil", 0);
+        fs::create_dir_all(root.join("etc/config")).unwrap();
+        fs::write(
+            root.join("etc/config/cpufreq"),
+            "config cpufreq\n\toption governor 'performance'\n\toption minfreq '500000'\n\toption maxfreq '1000000'\n",
+        )
+        .unwrap();
+
+        let sysfs = FailMaxWriteSysfs {
+            fail_max: Cell::new(true),
+        };
+        assert!(apply_cpufreq(&root, &sysfs).is_err());
+        let p0 = root.join("sys/devices/system/cpu/cpufreq/policy0");
+        assert_eq!(fs::read_to_string(p0.join("scaling_governor")).unwrap().trim(), "schedutil");
+        assert_eq!(fs::read_to_string(p0.join("scaling_min_freq")).unwrap().trim(), "688128");
+        assert_eq!(fs::read_to_string(p0.join("scaling_max_freq")).unwrap().trim(), "1100000");
 
         let _ = fs::remove_dir_all(&root);
     }

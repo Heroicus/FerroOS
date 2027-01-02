@@ -3,20 +3,22 @@
 
 import { clearEl, renderAlert } from '../../lib/ui-kit.js';
 import {
-  overviewCache, el, pickPrimaryWanSnapshot, computeEffectiveCpuPct,
+  overviewCache, el, btn, txt, cls, pickPrimaryWanSnapshot, pickAllWanSnapshots, aggregateMultiWanTraffic, computeEffectiveCpuPct,
+  getLiveApps,
 } from './helpers.js';
 import { openHealthAuditModal } from './health-audit.js';
 import { createTopologyCtrl } from './topology.js';
+import { createMobileHeroCtrl } from './mobile-hero.js';
 import { createSiliconCtrl } from './hardware.js';
 import { createTrafficCardCtrl } from './traffic-card.js';
-import { createWifiOverviewCtrl, createCommandDeckCtrl, mergeWirelessRadiosAndSsids } from './wifi-deck.js';
+import { mergeWirelessRadiosAndSsids } from './wifi-deck.js';
 import { createPortsCtrl } from './ports-card.js';
 import { createOnlineClientsCtrl } from './clients-card.js';
 import { createAppsCtrl } from './apps-card.js';
 import { renderConnectionsSub } from './connections-view.js';
 import { createResources } from './resources-view.js';
 
-export { pickPrimaryWanSnapshot, computeEffectiveCpuPct };
+export { pickPrimaryWanSnapshot, pickAllWanSnapshots, aggregateMultiWanTraffic, computeEffectiveCpuPct };
 
 function isLeft(st, sub) {
   return Boolean((st?.auth?.checked && st.auth.authenticated === false)
@@ -89,8 +91,6 @@ export async function renderView(ctx, subRoute) {
   let fttr = overviewCache.fttr;
   let wanIfaces = overviewCache.wanIfaces;
   let radiosData = overviewCache.radios;
-  let smartWifi = overviewCache.smartWifi;
-  let otaInfo = overviewCache.ota;
   let lastCl = null;
   const initCl = ctx.store.getState().clients;
   let cl = Array.isArray(initCl) ? initCl : Array.isArray(ov?.home?.clients?.list) ? ov.home.clients.list : null;
@@ -112,37 +112,73 @@ export async function renderView(ctx, subRoute) {
       }
       const nextGroups = Array.isArray(gRes?.groups) ? (overviewCache.groups = gRes.groups) : null;
       clientsCard.update(cl, curOv, nextGroups);
-      wifiCard.update(curOv, cl, radiosData, smartWifi);
       apps.update(curOv, cl);
       topo.update(curOv, cl, rSt, wanIfaces);
+      mobHero.update(curOv, cl, rSt, wanIfaces);
+      syncMobileTabs(curOv, cl);
     } catch (_) {}
   };
 
   const topo = createTopologyCtrl(ctx, () => curOv, () => cl, () => rSt, () => wanIfaces);
+  const mobHero = createMobileHeroCtrl(ctx, () => curOv, () => cl, () => rSt, () => wanIfaces, topo.getVerdict);
   const silicon = createSiliconCtrl(ctx, () => curOv);
-  const traffic = createTrafficCardCtrl(ctx, topo.getVerdict);
-  const wifiCard = createWifiOverviewCtrl(ctx);
-  const cmdDeck = createCommandDeckCtrl(ctx, () => curOv, () => cl, topo.getVerdict);
+  const traffic = createTrafficCardCtrl(ctx, topo.getVerdict, () => wanIfaces);
   const ports = createPortsCtrl(ctx, () => curOv);
   const clientsCard = createOnlineClientsCtrl(ctx, refreshClients);
   const apps = createAppsCtrl(ctx, () => cl);
 
+  let bento = null;
+  const setMobTab = (tabId) => {
+    if (!bento) return;
+    bento.dataset.mobTab = tabId;
+    cls(mobCliTab, `ov-mob-bt-tab${tabId === 'clients' ? ' active' : ''}`);
+    cls(mobAppsTab, `ov-mob-bt-tab${tabId === 'apps' ? ' active' : ''}`);
+    txt(mobBtMore, tabId === 'apps' ? '应用明细 ›' : '终端管理 ›');
+  };
+  const mobCliTab = btn('ov-mob-bt-tab active', '在线终端', () => setMobTab('clients'));
+  mobCliTab.dataset.tab = 'clients';
+  const mobAppsTab = btn('ov-mob-bt-tab', '活跃应用', () => setMobTab('apps'));
+  mobAppsTab.dataset.tab = 'apps';
+  const mobBtMore = btn('ov-mob-bt-more', '终端管理 ›', () => {
+    ctx.store.navigate(bento?.dataset?.mobTab === 'apps' ? 'traffic/apps' : 'clients/list');
+  });
+  const mobBtSeg = el('div', 'ov-mob-bt-seg ov-span-12', mobCliTab, mobAppsTab, mobBtMore);
+
+  const syncMobileTabs = (ov, clients) => {
+    const rawClients = Array.isArray(clients) ? clients : Array.isArray(ov?.home?.clients?.list) ? ov.home.clients.list : null;
+    let onCnt = ov?.home?.clients?.online;
+    if (Array.isArray(rawClients)) {
+      const seen = new Set();
+      onCnt = 0;
+      for (const c of rawClients) {
+        if (!c || c.online === false || c.connection === 'offline') continue;
+        const k = String(c.mac || c.ip || c.hostname || '').toLowerCase();
+        if (k && seen.has(k)) continue;
+        if (k) seen.add(k);
+        onCnt += 1;
+      }
+    }
+    const appCnt = getLiveApps(ov).length;
+    txt(mobCliTab, onCnt != null ? `在线终端 ${onCnt}` : '在线终端');
+    txt(mobAppsTab, appCnt > 0 ? `活跃应用 ${Math.min(6, appCnt)}` : '活跃应用');
+  };
+
   topo.onChange(() => {
     topo.update(curOv, cl, rSt, wanIfaces);
+    mobHero.update(curOv, cl, rSt, wanIfaces);
     traffic.updateBadge(curOv);
-    cmdDeck.update(curOv, otaInfo);
   });
 
   const patch = (s) => {
     curOv = s;
     topo.update(s, cl, rSt, wanIfaces);
+    mobHero.update(s, cl, rSt, wanIfaces);
     silicon.update(s);
     traffic.update(s);
-    wifiCard.update(s, cl, radiosData, smartWifi);
-    cmdDeck.update(s, otaInfo);
     ports.update(s, fttr);
     clientsCard.update(cl, s);
     apps.update(s, cl);
+    syncMobileTabs(s, cl);
   };
 
   async function fetchRadar() {
@@ -159,13 +195,19 @@ export async function renderView(ctx, subRoute) {
       rSt.error = String(e?.message || e || '探测失败');
     } finally {
       rSt.loading = false;
-      if (alive()) topo.update(curOv, cl, rSt, wanIfaces);
+      if (alive()) {
+        topo.update(curOv, cl, rSt, wanIfaces);
+        mobHero.update(curOv, cl, rSt, wanIfaces);
+      }
     }
   }
 
   lastCl = cl;
+  bento = el('div', 'home-grid ov-bento', topo.el, silicon.el, traffic.el, ports.el, mobBtSeg, clientsCard.el, apps.el);
+  bento.dataset.mobTab = 'clients';
   patch(ov);
-  wrap.appendChild(el('div', 'home-grid ov-bento', topo.el, silicon.el, traffic.el, wifiCard.el, cmdDeck.el, ports.el, clientsCard.el, apps.el));
+  wrap.appendChild(mobHero.el);
+  wrap.appendChild(bento);
 
   if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     const onOpenAudit = () => { if (alive()) openHealthAuditModal(ctx, curOv, cl, topo.getVerdict()); };
@@ -177,6 +219,8 @@ export async function renderView(ctx, subRoute) {
           if (alive() && r && typeof r === 'object') {
             wanIfaces = overviewCache.wanIfaces = r;
             topo.update(curOv, cl, rSt, wanIfaces);
+            mobHero.update(curOv, cl, rSt, wanIfaces);
+            traffic.update(curOv);
           }
         }).catch(() => {}).finally(() => {
           if (alive()) topo.start();
@@ -196,7 +240,8 @@ export async function renderView(ctx, subRoute) {
             if (lastCl !== cl) {
               lastCl = cl;
               clientsCard.update(cl, curOv); apps.update(curOv, cl);
-              wifiCard.update(curOv, cl, radiosData, smartWifi); topo.update(curOv, cl, rSt, wanIfaces);
+              topo.update(curOv, cl, rSt, wanIfaces); mobHero.update(curOv, cl, rSt, wanIfaces);
+              syncMobileTabs(curOv, cl);
             }
           }).catch(() => {});
         }
@@ -220,15 +265,10 @@ export async function renderView(ctx, subRoute) {
             if (!rVal && !sVal) return;
             const base = rVal ? { ...(radiosData || {}), ...rVal } : radiosData;
             radiosData = overviewCache.radios = mergeWirelessRadiosAndSsids(base, sVal);
-            wifiCard.update(curOv, cl, radiosData, smartWifi);
+            topo.update(curOv, cl, rSt, wanIfaces);
+            mobHero.update(curOv, cl, rSt, wanIfaces);
           });
-          ctx.api.get('/api/wireless/smart-tuning').then((r) => {
-            if (alive() && r && typeof r === 'object') { smartWifi = overviewCache.smartWifi = r; wifiCard.update(curOv, cl, radiosData, smartWifi); }
-          }).catch(() => {});
         }
-        ctx.api.get('/api/system/ota').then((r) => {
-          if (alive() && r && typeof r === 'object') { otaInfo = overviewCache.ota = r; cmdDeck.update(curOv, otaInfo); }
-        }).catch(() => {});
       }, 860),
       setTimeout(() => {
         if (alive()) fetchRadar();
@@ -243,7 +283,8 @@ export async function renderView(ctx, subRoute) {
       if (ch.includes('clients') && Array.isArray(st.clients) && st.clients !== lastCl) {
         cl = lastCl = st.clients;
         clientsCard.update(cl, curOv); apps.update(curOv, cl);
-        wifiCard.update(curOv, cl, radiosData, smartWifi); topo.update(curOv, cl, rSt, wanIfaces);
+        topo.update(curOv, cl, rSt, wanIfaces); mobHero.update(curOv, cl, rSt, wanIfaces);
+        syncMobileTabs(curOv, cl);
       }
     });
     const prevCleanup = wrap._cleanup;

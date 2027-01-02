@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
-/* FerroOS 6.5.0 — Shell: E2 Floating Topbar, Status Badges, Rate Pill & Notification Center */
+/* FerroOS 7.0.3 — Shell: E2 Floating Topbar, Status Badges, Rate Pill & Notification Modal */
 
 .wb-topbar {
   position: relative;
@@ -30,9 +30,7 @@
   color: var(--ink-2);
   flex: none;
 }
-.mobile-only-logo,
-.tb-mobile-search { display: none; }
-.mobile-only-logo { align-items: center; justify-content: center; flex: none; }
+.mobile-only-logo { display: none; align-items: center; justify-content: center; flex: none; }
 .mobile-only-logo .sb-logo { width: 28px; height: 28px; }
 .tb-title,
 .stage-page-title,
@@ -161,9 +159,11 @@
 }
 .icon-btn:hover { background: var(--el-1-row-hover); color: var(--ink-1); border-color: var(--el-1-border-strong); }
 .icon-btn svg { width: 16px; height: 16px; }
+/* Desktop hides mobile-only search button (beats .icon-btn display: inline-flex) */
+.icon-btn.tb-mobile-search { display: none; }
 
-/* Unified Notification Center Bell & E3 Popover */
-.tb-notif-wrap { position: relative; display: inline-flex; align-items: center; flex: none; }
+/* Unified Notification Center Bell & Modal Rows */
+.tb-bell-btn.is-urgent { border-color: var(--danger-line); color: var(--danger-text); background: var(--danger-soft); }
 .tb-bell-badge {
   position: absolute;
   top: -4px;
@@ -181,45 +181,22 @@
   text-align: center;
   pointer-events: none;
 }
-.tb-notif-popover {
-  position: absolute;
-  top: calc(100% + 8px);
-  right: 0;
-  z-index: 65;
-  width: min(340px, calc(100vw - 24px));
-  border-radius: var(--r-lg);
-  background: var(--el-3-surface);
-  border: 1px solid var(--el-1-border-strong);
-  box-shadow: var(--el-3-shadow);
-  overflow: hidden;
-  animation: forgeModalIn 0.18s var(--spring);
-}
-.tb-notif-head {
-  padding: 10px 14px;
-  border-bottom: 1px solid var(--el-1-hairline);
+.tb-notice-list { gap: 8px; }
+.tb-notice-row {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  font-size: var(--t-caption);
-  font-weight: var(--fw-semi);
-  color: var(--ink-1);
-}
-.tb-notif-list { max-height: 320px; overflow-y: auto; padding: 8px; display: flex; flex-direction: column; gap: 6px; }
-.tb-notif-item {
-  width: 100%;
-  padding: 9px 11px;
-  border-radius: var(--r-sm);
+  gap: 12px;
+  flex-wrap: wrap;
+  padding: 12px 14px;
+  border-radius: var(--r-md);
+  background: var(--el-1-well);
   border: 1px solid var(--el-1-border);
-  background: var(--el-1-row);
-  color: var(--ink-1);
-  text-align: left;
-  display: flex;
-  flex-direction: column;
-  gap: 3px;
-  transition: background-color 0.14s ease, border-color 0.14s ease;
+  border-left: 3px solid var(--accent);
 }
-.tb-notif-item:hover { background: var(--el-1-row-hover); border-color: var(--accent-line); }
-.tb-notif-empty { padding: 18px 12px; text-align: center; font-size: var(--t-caption); color: var(--ink-3); }
+.tb-notice-row.is-warn { border-left-color: var(--warn); }
+.tb-notice-row.is-danger { border-left-color: var(--danger); }
+.tb-notice-main { flex: 1 1 200px; min-width: 0; display: flex; flex-direction: column; gap: 4px; }
 
 /* Action Trigger Pills */
 .pw-empty-pill { color: var(--warn-text); background: var(--warn-soft); border-color: var(--warn-line); border-radius: var(--r-pill); }

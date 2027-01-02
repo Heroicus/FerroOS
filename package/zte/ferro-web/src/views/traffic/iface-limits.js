@@ -8,9 +8,10 @@ import {
   renderButton,
   renderCard,
   renderAlert,
+  renderEmptyState,
 } from '../../lib/ui-kit.js';
 
-export const MAX_IFACE_LIMIT_MBPS = 2500;
+const MAX_IFACE_LIMIT_MBPS = 2500;
 
 const clean = (v) => String(v ?? '').replace(/[\t\r\n]+/g, ' ').trim();
 
@@ -149,6 +150,8 @@ export async function renderIfaceLimitsPanel(ctx, readOnly = false) {
     }
   }
 
+  const live = (n) => n?.__ferroLive || n;
+
   function renderSectionCard(title, rows, emptyHint) {
     const countActive = () => rows.filter((r) => {
       const d = draftMap.get(r.ifname) || r;
@@ -157,19 +160,22 @@ export async function renderIfaceLimitsPanel(ctx, readOnly = false) {
     const countBadge = renderBadge(countActive() > 0 ? 'info' : 'muted', `已配置 ${countActive()} / ${rows.length}`);
     const syncBadge = () => {
       const n = countActive();
-      countBadge.className = `badge badge-${n > 0 ? 'info' : 'muted'}`;
-      countBadge.textContent = `已配置 ${n} / ${rows.length}`;
+      const cb = live(countBadge);
+      if (cb) {
+        cb.className = `badge badge-${n > 0 ? 'info' : 'muted'}`;
+        cb.textContent = `已配置 ${n} / ${rows.length}`;
+      }
     };
     const head = h('div', { class: 'spread' },
-      h('div', { class: 'row', style: { gap: '8px' } },
+      h('div', { class: 'row' },
         h('h3', null, title),
         countBadge));
 
     if (!rows.length) {
-      return renderCard(head, h('div', { class: 'empty-box' }, emptyHint));
+      return renderCard(head, renderEmptyState(emptyHint, '连接或启用对应接口后即可配置上下行限速', null, { icon: 'sliders' }));
     }
 
-    const list = h('div', { class: 'stack', style: { gap: '10px' } }, ...rows.map((it) => {
+    const list = h('div', { class: 'stack' }, ...rows.map((it) => {
       const cur = draftMap.get(it.ifname) || { ...it };
       draftMap.set(it.ifname, cur);
 
@@ -181,7 +187,7 @@ export async function renderIfaceLimitsPanel(ctx, readOnly = false) {
         disabled: readOnly || busy,
         'aria-label': `启用 ${it.label} 限速`,
         onChange: () => {
-          cur.enabled = enChk.checked;
+          cur.enabled = Boolean(live(enChk).checked);
           dirty = true;
           syncBadge();
         },
@@ -199,7 +205,8 @@ export async function renderIfaceLimitsPanel(ctx, readOnly = false) {
         disabled: readOnly || busy,
         'aria-label': `${it.label} 下行限速`,
         onInput: () => {
-          cur.down_mbps = dnIn.value === '' ? 0 : Number(dnIn.value);
+          const val = live(dnIn).value;
+          cur.down_mbps = val === '' ? 0 : Number(val);
           dirty = true;
           syncBadge();
         },
@@ -217,16 +224,17 @@ export async function renderIfaceLimitsPanel(ctx, readOnly = false) {
         disabled: readOnly || busy,
         'aria-label': `${it.label} 上行限速`,
         onInput: () => {
-          cur.up_mbps = upIn.value === '' ? 0 : Number(upIn.value);
+          const val = live(upIn).value;
+          cur.up_mbps = val === '' ? 0 : Number(val);
           dirty = true;
           syncBadge();
         },
       });
       upIn.value = String(cur.up_mbps);
 
-      return h('div', { class: 'metric-cell stack', 'data-key': it.ifname, style: { gap: '8px', padding: '10px 12px' } },
+      return h('div', { class: 'metric-cell stack-sm', 'data-key': it.ifname },
         h('div', { class: 'spread' },
-          h('div', { class: 'row', style: { gap: '6px', flexWrap: 'wrap' } },
+          h('div', { class: 'row-sm' },
             h('strong', { class: 't-body' }, it.label),
             it.band ? renderBadge('info', it.band) : null,
             h('span', { class: 'mono t-micro t-muted' }, it.ifname),
@@ -234,7 +242,7 @@ export async function renderIfaceLimitsPanel(ctx, readOnly = false) {
             it.status === 'deferred' ? renderBadge('warn', '待接口挂载后应用')
               : it.status === 'failed' ? renderBadge('danger', '应用失败')
               : it.status === 'applied' ? renderBadge('ok', '已应用') : null),
-          h('label', { class: 'row', style: { gap: '8px', flex: 'none' } },
+          h('label', { class: 'row nowrap' },
             h('span', { class: 't-caption t-muted' }, '限速'),
             enChk)),
         h('div', { class: 'kv-pair-2' },
@@ -246,15 +254,14 @@ export async function renderIfaceLimitsPanel(ctx, readOnly = false) {
   }
 
   function paint() {
-    patchChildren(errBox, loadErr ? [renderAlert('warn', '读取接口限速状态失败', loadErr)] : []);
+    patchChildren(live(errBox), loadErr ? [renderAlert('warn', '读取接口限速状态失败', loadErr)] : []);
     const ssidCard = renderSectionCard('按 SSID 限速', state.ssids, '当前未检测到可限速的无线热点接口');
     ssidCard.setAttribute('data-key', 'iface-ssids');
     const lanCard = renderSectionCard('按物理网口限速', state.lanPorts, '当前未检测到可限速的物理 LAN 网口');
     lanCard.setAttribute('data-key', 'iface-lan');
-    patchChildren(grid, [ssidCard, lanCard]);
-    footBar.style.flexWrap = 'wrap';
-    footBar.style.gap = '10px';
-    patchChildren(footBar, [
+    patchChildren(live(grid), [ssidCard, lanCard]);
+    const foot = live(footBar);
+    patchChildren(foot, [
       h('span', { class: 'hint' }, `范围 0–${state.maxMbps} Mbps（0 表示不限速），保存后同时应用于无线热点与物理网口并持久化`),
       renderButton(
         busy ? '应用中…' : '保存限速规则',

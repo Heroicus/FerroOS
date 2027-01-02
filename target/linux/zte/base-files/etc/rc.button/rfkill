@@ -21,7 +21,6 @@ if [ -z "${TYPE:-}" ]; then
 	timeout)
 		;;
 	released)
-		[ "${SEEN:-0}" -ge 2 ] || return 0
 		;;
 	*)
 		return 0

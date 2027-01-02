@@ -4,7 +4,7 @@
 import {
   h, clearEl, fmtTimestamp, renderField as fi, renderSelect as so,
   renderModalActions as mf, renderSwitchRow as sw,
-  renderAlert as al, renderBadge as bg,
+  renderAlert as al, renderBadge as bg, renderEmptyState,
 } from '../../lib/ui-kit.js';
 import {
   PRI, LTO, arr, tr, lo, el, st, rw, gr, mn, mt, dot,
@@ -16,7 +16,7 @@ import { DNS_PROVIDERS, PROV_LBL, mapDdnsServiceToProvider } from './gate-provid
 
 export { mapDdnsServiceToProvider } from './gate-provider.js';
 export const GATE_ACME_API = '/api/gate/acme';
-export const GATE_ACME_ISSUE_API = '/api/gate/acme/issue';
+const GATE_ACME_ISSUE_API = '/api/gate/acme/issue';
 
 const CA_OPTS = [
   ['letsencrypt', "Let's Encrypt 正式环境"],
@@ -155,10 +155,10 @@ export function renderGateAcmeTab(ctx, data, reload, vs, fallbackDdns = []) {
       return await post(ctx, GATE_ACME_ISSUE_API, { id: cert.id, action }, {
         to: LTO,
         ok: (res) => res?.message || `${cert.name || cert.id} ${label}已完成`,
-        rel: reload,
       });
     } finally {
       actRunning = false;
+      await reload().catch(() => {});
     }
   });
 
@@ -190,19 +190,19 @@ export function renderGateAcmeTab(ctx, data, reload, vs, fallbackDdns = []) {
           onBg(a.enabled !== false),
           el('div', 'fg-acme-ops',
             actBtn(ctx, '测试 DNS', triggerIssue(a, 'test_dns', 'DNS 凭据测试')),
-            actBtn(ctx, hasIssued ? '立即续期' : '立即签发', triggerIssue(a, hasIssued ? 'renew' : 'issue', hasIssued ? '证书续期' : '证书签发'), { cls: PRI }),
+            actBtn(ctx, hasIssued ? '立即续期' : '立即签发', triggerIssue(a, hasIssued ? 'renew' : 'issue', hasIssued ? '证书续期' : '证书签发'), { cls: 'btn btn-sm btn-soft' }),
             actBtn(ctx, '编辑', () => openAcmeModal(a)),
             delB(ctx, a.name || a.id, GATE_ACME_API, { action: 'delete_acme', id: a.id }, reload))));
       art.dataset.searchIndex = searchIndex;
       art.setAttribute('data-search-index', searchIndex);
       return art;
     }))
-    : h('div', { class: 'empty-box' }, '暂无自动 SSL 证书配置。支持通过阿里云、Cloudflare、DNSPod 的 DNS-01 验证免 80 端口申请泛域名证书，并可一键复用已有 DDNS 凭据。');
+    : renderEmptyState('暂无自动 SSL 证书配置', '支持通过阿里云、Cloudflare、DNSPod 的 DNS-01 验证免 80 端口申请泛域名证书，并可一键复用已有 DDNS 凭据', null, { icon: 'shield' });
 
   const acmeCard = card(
     '自动 SSL 证书 (ACME DNS-01)',
     bg('muted', `${certs.length} 份`),
-    actBtn(ctx, '+ 新增证书配置', () => openAcmeModal(null), { cls: PRI }),
+    actBtn(ctx, '+ 新增证书配置', () => openAcmeModal(null), { cls: 'btn btn-sm btn-soft' }),
     al('info', '免 80 端口全自动通配符证书', '采用 DNS-01 验证与按需单次签发续期，不依赖公网 80 端口；签发后可同时服务 FerroGate 反向代理与路由器管理后台 HTTPS。'),
     findRecords(listNode, '搜索证书名称、全部域名或服务商', vs, 'gateAcmeQ')
   );

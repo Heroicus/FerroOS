@@ -23,11 +23,31 @@ use super::live_exec::{
 };
 use super::model::{
     effective_mlo_topology_on, extract_bool_flex, find_uci_section_ref, has_negative_json_number,
-    is_high_power_country, resolve_safe_fixed_channel, validate_safe_input, DnsPreset,
-    OptimizeProfile, OptimizeStep, WanAction, CN_FAST_DNS,
+    is_high_power_country, preferred_5g_optimize_htmode, resolve_safe_fixed_channel,
+    resolve_safe_fixed_channel_for_country, validate_safe_input, DnsPreset, OptimizeProfile,
+    OptimizeStep, WanAction, CN_FAST_DNS,
     DEFAULT_DOWN_MBPS, DEFAULT_UP_MBPS, MAX_MBPS, MIN_DOWN_MBPS, MIN_UP_MBPS,
     RECOMMENDED_DNS_CACHESIZE, SAFE_CPU_MAX_KHZ, SAFE_CPU_MIN_KHZ,
 };
+
+/// Translate a user-facing one-click profile into legal `sqm-npu.wan` values.
+///
+/// The hardware SQM engine only distinguishes `balanced` from `smart`; the
+/// wizard's historical `throughput`/`gaming` names were not legal engine
+/// profiles. Always start a shaped policy at 95% of the measured line rate so
+/// the shaper owns a small queue instead of sitting exactly at line rate.
+/// `autorate` may subsequently adjust the ceiling where enabled.
+pub(super) fn qos_profile_plan(
+    profile: OptimizeProfile,
+    effective_down_mbps: u64,
+    effective_up_mbps: u64,
+) -> (u64, u64, bool, &'static str, &'static str) {
+    const HEADROOM_NUMERATOR: u64 = 950;
+    let down_kbps = effective_down_mbps.saturating_mul(HEADROOM_NUMERATOR);
+    let up_kbps = effective_up_mbps.saturating_mul(HEADROOM_NUMERATOR);
+    let autorate = profile != OptimizeProfile::MaxSpeed;
+    (down_kbps, up_kbps, autorate, "smart", "auto")
+}
 
 /// Planned UCI mutations and resolved metadata for Step 4 Wi-Fi optimization.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -48,9 +68,10 @@ fn is_valid_eht_htmode(ht: &str) -> bool {
 
 /// Build Step 4 `wifi-device` + primary AP UCI edits using `resolve_primary_wifi_targets`.
 ///
-/// - Always plans `wifi-device` radio optimizations (5G `EHT160`, safe fixed channels, country,
-///   `disabled=0`, and keeping MLO-bound radios in EHT mode) even when `toggle_mlo_target` is
-///   `Some(_)`, so `zte-wifi7 set-mlo` sees the updated radio config after lock release.
+/// - Always plans `wifi-device` radio optimizations (existing 160 MHz stays EHT160/36-or-44;
+///   otherwise UNII-3 countries CN/HK/US/TW/AU/SG recommend EHT80/ch149, with safe fixed
+///   channels, country, `disabled=0`, and MLO-bound radios kept in EHT mode) even when
+///   `toggle_mlo_target` is `Some(_)`, so `zte-wifi7 set-mlo` sees the updated radio config.
 /// - Refuses simultaneous SSID/key edits during an MLO topology toggle without mutating UCI.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn plan_wifi_optimize_ops(
@@ -98,8 +119,14 @@ pub(super) fn plan_wifi_optimize_ops(
     let r2_sec = wifi_uci
         .iter()
         .find(|s| s.stype == "wifi-device" && s.name == r2_name);
+    let target_5g_htmode = preferred_5g_optimize_htmode(target_country, before_5g_htmode);
     let pinned_5g_ch = match r5_sec {
-        Some(sec) => resolve_safe_fixed_channel("5g", "EHT160", sec.opt("channel").unwrap_or("")),
+        Some(sec) => resolve_safe_fixed_channel_for_country(
+            target_country,
+            "5g",
+            target_5g_htmode,
+            sec.opt("channel").unwrap_or(""),
+        ),
         None => init_pinned_5g_ch,
     };
     let pinned_2g_ch = match r2_sec {
@@ -119,7 +146,11 @@ pub(super) fn plan_wifi_optimize_ops(
     let mut radio_uci_dirty = false;
 
     if r5_sec.is_some() || wifi_uci.is_empty() {
-        uci_sets.push((format!("wireless.{r5_name}.htmode"), "EHT160".to_string(), false));
+        uci_sets.push((
+            format!("wireless.{r5_name}.htmode"),
+            target_5g_htmode.to_string(),
+            false,
+        ));
         if let Some(safe_ch5) = pinned_5g_ch {
             uci_sets.push((
                 format!("wireless.{r5_name}.channel"),
@@ -139,8 +170,8 @@ pub(super) fn plan_wifi_optimize_ops(
         uci_sets.push((format!("wireless.{r5_name}.disabled"), "0".to_string(), false));
         let r5_ht = r5_sec.and_then(|s| s.opt("htmode")).unwrap_or("");
         let r5_dis = r5_sec.is_some_and(|s| s.opt_bool("disabled", false));
-        if !r5_ht.eq_ignore_ascii_case("EHT160")
-            || !before_5g_htmode.eq_ignore_ascii_case("EHT160")
+        if !r5_ht.eq_ignore_ascii_case(target_5g_htmode)
+            || !before_5g_htmode.eq_ignore_ascii_case(target_5g_htmode)
             || r5_dis
             || before_5g_disabled
         {
@@ -194,7 +225,7 @@ pub(super) fn plan_wifi_optimize_ops(
                         {
                             "EHT20"
                         } else {
-                            "EHT160"
+                            target_5g_htmode
                         };
                         uci_sets.push((
                             format!("wireless.{rname}.htmode"),
@@ -330,14 +361,25 @@ pub fn handle_setup_optimize(
         .map(|s| s.trim().to_ascii_lowercase())
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "lan1".to_string());
-    let disable_pon_req = extract_bool_flex(body, "disable_pon").unwrap_or(true);
+    let disable_pon_req = board.has_pon && extract_bool_flex(body, "disable_pon").unwrap_or(true);
     if wan_action == WanAction::EthRouter {
-        let allowed_ports: &[&str] = if !board.lan_ifnames.is_empty() {
-            board.lan_ifnames
-        } else {
-            &crate::wan_mode::ALLOWED_BRIDGE_PORTS
-        };
-        if !allowed_ports.contains(&eth_wan_port.as_str()) {
+        let mut allowed_ports: Vec<String> = board
+            .ports
+            .iter()
+            .filter(|p| !matches!(p.kind, "pon" | "fttr") && p.id != "pon" && p.id != "pon0")
+            .map(|p| p.id.clone())
+            .collect();
+        for &p in board.lan_ifnames {
+            if !allowed_ports.iter().any(|x| x == p) {
+                allowed_ports.push(p.to_string());
+            }
+        }
+        if allowed_ports.is_empty() {
+            for &p in &crate::wan_mode::ALLOWED_BRIDGE_PORTS {
+                allowed_ports.push(p.to_string());
+            }
+        }
+        if !allowed_ports.iter().any(|p| p == &eth_wan_port) {
             return HttpResponse::error_json(
                 400,
                 "VALIDATION_ERROR",
@@ -743,7 +785,8 @@ pub fn handle_setup_optimize(
                     projected.pon_disabled = true;
                 }
                 let detail = format!(
-                    "已一键切换为电口纯路由模式：{} 已移出局域网桥并设为 DHCP 外网口{}",
+                    "已一键切换为{}：{} 已移出局域网桥并设为 DHCP 外网口{}",
+                    if board.has_pon { "电口纯路由模式" } else { "以太网 WAN 接入" },
                     eth_wan_port.to_ascii_uppercase(),
                     if pon_turned_off { "，内置光口已关闭省电降温" } else { "" }
                 );
@@ -777,107 +820,116 @@ pub fn handle_setup_optimize(
     } else {
         let mut ok = true;
         let mut err_msg = String::new();
+        let want_hw_offload = board.has_npu();
+        let is_zte = board.is_zte();
         if live {
             let fw_uci = parse_uci_file(Path::new("/etc/config/firewall"));
             let fw_ref = find_uci_section_ref(&fw_uci, "firewall", "defaults", |_| true)
                 .unwrap_or_else(|| "firewall.@defaults[0]".to_string());
             let fw_dirty = !before_cur.has_firewall_uci
                 || !before_cur.flow_offloading
-                || !before_cur.flow_offloading_hw
+                || (before_cur.flow_offloading_hw != want_hw_offload)
                 || !before_cur.synflood_protect;
-            let net_dirty = !before_cur.has_network_uci || before_cur.packet_steering != 0;
+            let net_dirty = is_zte && (!before_cur.has_network_uci || before_cur.packet_steering != 0);
 
             let res = (|| -> Result<(), String> {
                 let _net_guard = crate::wan_mode::lock_network_write(None)?;
                 let net_uci = parse_uci_file(Path::new("/etc/config/network"));
-                let net_gref = find_uci_section_ref(&net_uci, "network", "globals", |_| true);
                 uci_set_live(&format!("{fw_ref}.flow_offloading"), "1", false)?;
-                uci_set_live(&format!("{fw_ref}.flow_offloading_hw"), "1", false)?;
+                uci_set_live(
+                    &format!("{fw_ref}.flow_offloading_hw"),
+                    if want_hw_offload { "1" } else { "0" },
+                    false,
+                )?;
                 uci_set_live(&format!("{fw_ref}.synflood_protect"), "1", false)?;
                 uci_commit_live("firewall")?;
                 if fw_dirty {
                     need_firewall_reload = true;
                 }
 
-                // Keep/restore `packet_steering=0` for ZX279133 dual-core hardware IRQ isolation
-                // (CPU0: wired/PON/WOE/IPsec; CPU1: Wi-Fi 7 mt7996e). Never force software RPS=1.
-                let gref = match net_gref {
-                    Some(r) => r,
-                    None => {
-                        uci_set_live("network.globals", "globals", false)?;
-                        "network.globals".to_string()
-                    }
-                };
-                uci_set_live(&format!("{gref}.packet_steering"), "0", false)?;
-                uci_delete_quiet_live(&format!("{gref}.steering_flows"));
-                if before_cur.bridge_upstream_bare_pon || !before_cur.l2br_pon_omci_unmapped.is_empty()
-                {
-                    let explicit_disabled = net_uci
-                        .iter()
-                        .find(|s| s.stype == "interface" && s.name == "wan_bridge")
-                        .and_then(|s| s.opt("l2br_untagged"))
-                        .map(|v| v.trim() == "0")
-                        .unwrap_or(false);
-                    if !explicit_disabled {
-                        let (epon_ok, gpon_ok) = crate::live_hw::enable_l2br_untagged_params(None);
-                        if !epon_ok && !gpon_ok {
-                            return Err("启用 NPU L2 桥 untagged 直通参数失败（l2br_epon_untagged / l2br_gpon_untagged）".to_string());
+                if is_zte {
+                    let net_gref = find_uci_section_ref(&net_uci, "network", "globals", |_| true);
+                    // Keep/restore `packet_steering=0` for ZX279133 dual-core hardware IRQ isolation
+                    // (CPU0: wired/PON/WOE/IPsec; CPU1: Wi-Fi 7 mt7996e). Never force software RPS=1.
+                    let gref = match net_gref {
+                        Some(r) => r,
+                        None => {
+                            uci_set_live("network.globals", "globals", false)?;
+                            "network.globals".to_string()
                         }
-                        if net_uci
+                    };
+                    uci_set_live(&format!("{gref}.packet_steering"), "0", false)?;
+                    uci_delete_quiet_live(&format!("{gref}.steering_flows"));
+                    if before_cur.bridge_upstream_bare_pon
+                        || !before_cur.l2br_pon_omci_unmapped.is_empty()
+                    {
+                        let explicit_disabled = net_uci
                             .iter()
-                            .any(|s| s.stype == "interface" && s.name == "wan_bridge")
-                        {
-                            uci_set_live("network.wan_bridge.l2br_untagged", "1", false)?;
+                            .find(|s| s.stype == "interface" && s.name == "wan_bridge")
+                            .and_then(|s| s.opt("l2br_untagged"))
+                            .map(|v| v.trim() == "0")
+                            .unwrap_or(false);
+                        if !explicit_disabled {
+                            let (epon_ok, gpon_ok) = crate::live_hw::enable_l2br_untagged_params(None);
+                            if !epon_ok && !gpon_ok {
+                                return Err("启用 NPU L2 桥 untagged 直通参数失败（l2br_epon_untagged / l2br_gpon_untagged）".to_string());
+                            }
+                            if net_uci
+                                .iter()
+                                .any(|s| s.stype == "interface" && s.name == "wan_bridge")
+                            {
+                                uci_set_live("network.wan_bridge.l2br_untagged", "1", false)?;
+                            }
                         }
                     }
-                }
-                uci_commit_live("network")?;
-                if net_dirty {
-                    need_network_reload = true;
-                }
+                    uci_commit_live("network")?;
+                    if net_dirty {
+                        need_network_reload = true;
+                    }
 
-                // Ensure `g100s-lowlat` IRQ isolation daemon is enabled/started if installed
-                if Path::new("/etc/init.d/g100s-lowlat").exists() {
-                    let _ = crate::live_hw::run_cmd_capture_timeout(
-                        "/etc/init.d/g100s-lowlat",
-                        &["enable"],
-                        3000,
-                    );
-                    if before_cur.lowlat_stopped {
+                    // Ensure `g100s-lowlat` IRQ isolation daemon is enabled/started if installed
+                    if Path::new("/etc/init.d/g100s-lowlat").exists() {
                         let _ = crate::live_hw::run_cmd_capture_timeout(
                             "/etc/init.d/g100s-lowlat",
-                            &["start"],
-                            5000,
+                            &["enable"],
+                            3000,
                         );
+                        if before_cur.lowlat_stopped {
+                            let _ = crate::live_hw::run_cmd_capture_timeout(
+                                "/etc/init.d/g100s-lowlat",
+                                &["start"],
+                                5000,
+                            );
+                        }
                     }
-                }
 
-                // Keep/restore `cpufreq` `performance @ 1200 MHz` (respects strict 1200 MHz OPP ceiling)
-                if Path::new("/etc/init.d/cpufreq").exists()
-                    && (before_cur.cpu_governor != "performance"
-                        || before_cur.cpu_max_khz != Some(SAFE_CPU_MAX_KHZ))
-                {
-                    let cf_uci = parse_uci_file(Path::new("/etc/config/cpufreq"));
-                    let cf_ref = find_uci_section_ref(&cf_uci, "cpufreq", "cpufreq", |_| true)
-                        .or_else(|| find_uci_section_ref(&cf_uci, "cpufreq", "settings", |_| true))
-                        .unwrap_or_else(|| "cpufreq.@cpufreq[0]".to_string());
-                    let _ = uci_set_live(&format!("{cf_ref}.governor"), "performance", false);
-                    let _ = uci_set_live(
-                        &format!("{cf_ref}.minfreq"),
-                        &SAFE_CPU_MIN_KHZ.to_string(),
-                        false,
-                    );
-                    let _ = uci_set_live(
-                        &format!("{cf_ref}.maxfreq"),
-                        &SAFE_CPU_MAX_KHZ.to_string(),
-                        false,
-                    );
-                    if uci_commit_live("cpufreq").is_ok() {
-                        let _ = crate::live_hw::run_cmd_capture_timeout(
-                            "/etc/init.d/cpufreq",
-                            &["restart"],
-                            4000,
+                    // Keep/restore `cpufreq` `performance @ 1200 MHz` on ZTE (1200 MHz OPP ceiling)
+                    if Path::new("/etc/init.d/cpufreq").exists()
+                        && (before_cur.cpu_governor != "performance"
+                            || before_cur.cpu_max_khz != Some(SAFE_CPU_MAX_KHZ))
+                    {
+                        let cf_uci = parse_uci_file(Path::new("/etc/config/cpufreq"));
+                        let cf_ref = find_uci_section_ref(&cf_uci, "cpufreq", "cpufreq", |_| true)
+                            .or_else(|| find_uci_section_ref(&cf_uci, "cpufreq", "settings", |_| true))
+                            .unwrap_or_else(|| "cpufreq.@cpufreq[0]".to_string());
+                        let _ = uci_set_live(&format!("{cf_ref}.governor"), "performance", false);
+                        let _ = uci_set_live(
+                            &format!("{cf_ref}.minfreq"),
+                            &SAFE_CPU_MIN_KHZ.to_string(),
+                            false,
                         );
+                        let _ = uci_set_live(
+                            &format!("{cf_ref}.maxfreq"),
+                            &SAFE_CPU_MAX_KHZ.to_string(),
+                            false,
+                        );
+                        if uci_commit_live("cpufreq").is_ok() {
+                            let _ = crate::live_hw::run_cmd_capture_timeout(
+                                "/etc/init.d/cpufreq",
+                                &["restart"],
+                                4000,
+                            );
+                        }
                     }
                 }
                 Ok(())
@@ -892,23 +944,45 @@ pub fn handle_setup_optimize(
             projected.has_firewall_uci = true;
             projected.has_network_uci = true;
             projected.flow_offloading = true;
-            projected.flow_offloading_hw = true;
+            projected.flow_offloading_hw = want_hw_offload;
             projected.synflood_protect = true;
-            projected.packet_steering = 0;
-            projected.steering_flows = 0;
-            projected.cpu_governor = "performance".to_string();
-            projected.cpu_max_khz = Some(SAFE_CPU_MAX_KHZ);
-            projected.lowlat_stopped = false;
+            if is_zte {
+                projected.packet_steering = 0;
+                projected.steering_flows = 0;
+                projected.cpu_governor = "performance".to_string();
+                projected.cpu_max_khz = Some(SAFE_CPU_MAX_KHZ);
+                projected.lowlat_stopped = false;
+            }
             steps.push(OptimizeStep {
                 id: "hw_offload",
-                title: "NPU 硬件卸载与双核中断隔离",
+                title: if want_hw_offload {
+                    "硬件加速与流表卸载"
+                } else {
+                    "Linux Flowtable 加速与防护"
+                },
                 status: "applied",
-                detail: "已开启软件+NPU 硬件 NAT 卸载与 SYN 防护，保持双核硬件 IRQ 隔离 (packet_steering=0)、g100s-lowlat 与 CPU 满速 (performance @ 1200 MHz)".to_string(),
+                detail: if is_zte {
+                    "已开启软件+NPU 硬件 NAT 卸载与 SYN 防护，保持双核硬件 IRQ 隔离 (packet_steering=0)、g100s-lowlat 与 CPU 满速 (performance @ 1200 MHz)".to_string()
+                } else if want_hw_offload {
+                    format!(
+                        "已开启软件+硬件流表卸载（flow_offloading_hw=1，backend={}）与 SYN 防护，保持多核调度",
+                        board.npu_backend
+                    )
+                } else {
+                    format!(
+                        "已开启 Linux Flowtable 软件流表卸载（{}，已关闭不适配的 flow_offloading_hw）与 SYN 防护",
+                        board.npu_backend
+                    )
+                },
             });
         } else {
             steps.push(OptimizeStep {
                 id: "hw_offload",
-                title: "NPU 硬件卸载与双核中断隔离",
+                title: if want_hw_offload {
+                    "硬件加速与流表卸载"
+                } else {
+                    "Linux Flowtable 加速与防护"
+                },
                 status: "failed",
                 detail: err_msg,
             });
@@ -934,55 +1008,34 @@ pub fn handle_setup_optimize(
         });
     } else {
         let (target_down_kbps, target_up_kbps, target_autorate, sqm_profile, target_aql) =
-            match profile {
-                OptimizeProfile::MaxSpeed => (
-                    eff_down_mbps.saturating_mul(1000),
-                    eff_up_mbps.saturating_mul(1000),
-                    false,
-                    "throughput",
-                    "auto",
-                ),
-                OptimizeProfile::Gaming => (
-                    eff_down_mbps.saturating_mul(950),
-                    eff_up_mbps.saturating_mul(950),
-                    true,
-                    "gaming",
-                    "auto",
-                ),
-                OptimizeProfile::Balanced => (
-                    eff_down_mbps.saturating_mul(1000),
-                    eff_up_mbps.saturating_mul(1000),
-                    true,
-                    "smart",
-                    "auto",
-                ),
-            };
+            qos_profile_plan(profile, eff_down_mbps, eff_up_mbps);
         let target_cc = "bbr";
 
         let mut ok = true;
         let mut err_msg = String::new();
         if live {
             let res = (|| -> Result<(), String> {
-                uci_set_live("sqm-npu.wan", "wan", false)?;
-                uci_set_live("sqm-npu.wan.enabled", "1", false)?;
-                uci_set_live("sqm-npu.wan.download", &target_down_kbps.to_string(), false)?;
-                uci_set_live("sqm-npu.wan.upload", &target_up_kbps.to_string(), false)?;
-                uci_set_live(
-                    "sqm-npu.wan.autorate",
-                    if target_autorate { "1" } else { "0" },
-                    false,
-                )?;
-                uci_set_live("sqm-npu.wan.profile", sqm_profile, false)?;
-                uci_set_live("sqm-npu.wan.aql_mode", target_aql, false)?;
-                uci_commit_live("sqm-npu")?;
+                if board.is_zte() {
+                    uci_set_live("sqm-npu.wan", "wan", false)?;
+                    uci_set_live("sqm-npu.wan.enabled", "1", false)?;
+                    uci_set_live("sqm-npu.wan.download", &target_down_kbps.to_string(), false)?;
+                    uci_set_live("sqm-npu.wan.upload", &target_up_kbps.to_string(), false)?;
+                    uci_set_live(
+                        "sqm-npu.wan.autorate",
+                        if target_autorate { "1" } else { "0" },
+                        false,
+                    )?;
+                    uci_set_live("sqm-npu.wan.profile", sqm_profile, false)?;
+                    uci_set_live("sqm-npu.wan.aql_mode", target_aql, false)?;
+                    uci_commit_live("sqm-npu")?;
 
-                // Apply TCP congestion control (BBR)
-                if Path::new("/usr/sbin/zte-npu-status").exists() {
-                    let _ = crate::live_hw::run_cmd_capture_timeout(
-                        "/usr/sbin/zte-npu-status",
-                        &["set-tcp-cc", target_cc],
-                        3000,
-                    );
+                    if Path::new("/usr/sbin/zte-npu-status").exists() {
+                        let _ = crate::live_hw::run_cmd_capture_timeout(
+                            "/usr/sbin/zte-npu-status",
+                            &["set-tcp-cc", target_cc],
+                            3000,
+                        );
+                    }
                 }
                 if let Ok(avail) =
                     fs::read_to_string("/proc/sys/net/ipv4/tcp_available_congestion_control")
@@ -995,16 +1048,28 @@ pub fn handle_setup_optimize(
                     }
                 }
 
-                // Apply AQL via zte-lowlat
-                if Path::new("/usr/sbin/zte-lowlat").exists() {
+                if board.is_zte() && Path::new("/usr/sbin/zte-lowlat").exists() {
                     run_reload_sync("/usr/sbin/zte-lowlat", &["set-aql", target_aql], 5000)?;
                 }
 
-                // Reload sqm-npu service (fallback to sqm-npu-ctl apply)
-                if Path::new("/etc/init.d/sqm-npu").exists() {
-                    run_reload_sync("/etc/init.d/sqm-npu", &["reload"], 8000)?;
-                } else if Path::new("/usr/sbin/sqm-npu-ctl").exists() {
-                    run_reload_sync("/usr/sbin/sqm-npu-ctl", &["apply"], 8000)?;
+                if board.is_zte() {
+                    if Path::new("/etc/init.d/sqm-npu").exists() {
+                        run_reload_sync("/etc/init.d/sqm-npu", &["reload"], 8000)?;
+                    } else if Path::new("/usr/sbin/sqm-npu-ctl").exists() {
+                        run_reload_sync("/usr/sbin/sqm-npu-ctl", &["apply"], 8000)?;
+                    }
+                } else if Path::new("/etc/config/sqm").exists() {
+                    let sqm_uci = parse_uci_file(Path::new("/etc/config/sqm"));
+                    if let Some(qref) = find_uci_section_ref(&sqm_uci, "sqm", "queue", |_| true) {
+                        uci_set_live(&format!("{qref}.enabled"), "1", false)?;
+                        uci_set_live(&format!("{qref}.download"), &target_down_kbps.to_string(), false)?;
+                        uci_set_live(&format!("{qref}.upload"), &target_up_kbps.to_string(), false)?;
+                        uci_set_live(&format!("{qref}.qdisc"), "cake", false)?;
+                        uci_commit_live("sqm")?;
+                        if Path::new("/etc/init.d/sqm").exists() {
+                            let _ = run_reload_sync("/etc/init.d/sqm", &["reload"], 8000);
+                        }
+                    }
                 }
                 Ok(())
             })();
@@ -1023,11 +1088,7 @@ pub fn handle_setup_optimize(
             projected.aql_mode = target_aql.to_string();
             projected.tcp_cc = target_cc.to_string();
 
-            let headroom_note = if profile == OptimizeProfile::Gaming {
-                "（含 95% 防缓冲膨胀余量）"
-            } else {
-                ""
-            };
+            let headroom_note = "（以实测带宽的 95% 为初始整形上限，保留防缓冲膨胀余量）";
             steps.push(OptimizeStep {
                 id: "qos",
                 title: "智能流控 QoS 与拥塞控制",
@@ -1103,9 +1164,12 @@ pub fn handle_setup_optimize(
         } else {
             "CN".to_string()
         };
-        let mut pinned_5g_ch: Option<&'static str> = resolve_safe_fixed_channel(
+        let target_5g_htmode =
+            preferred_5g_optimize_htmode(&target_country, &before_cur.wifi_5g_htmode);
+        let mut pinned_5g_ch: Option<&'static str> = resolve_safe_fixed_channel_for_country(
+            &target_country,
             "5g",
-            "EHT160",
+            target_5g_htmode,
             if !before_cur.wifi_5g_configured_channel.is_empty() {
                 &before_cur.wifi_5g_configured_channel
             } else {
@@ -1132,7 +1196,7 @@ pub fn handle_setup_optimize(
                 ok = false;
                 err_msg = "切换 Wi-Fi 7 MLO 拓扑期间无法同时修改 Wi-Fi 名称或密码，请先完成 MLO 切换后再单独修改".to_string();
             } else {
-                // Commit wifi-device edits (EHT160 / safe channels / country / disabled=0) under
+                // Commit wifi-device edits (target EHT mode / safe channels / country / disabled=0) under
                 // WIFI7_LOCK_PATH and drop the lock before invoking `zte-wifi7 set-mlo`.
                 let res = (|| -> Result<WifiOptimizePlan, String> {
                     let _wifi_lock = crate::domains_net::try_lock_wifi_write(
@@ -1188,7 +1252,7 @@ pub fn handle_setup_optimize(
             let mlo_unsupported = wifi_mlo && before_cur.wifi_mlo_supported == Some(false);
             let mlo_helper_missing = live && !Path::new("/usr/sbin/zte-wifi7").exists();
             projected.has_wireless_uci = true;
-            projected.wifi_5g_htmode = "EHT160".to_string();
+            projected.wifi_5g_htmode = target_5g_htmode.to_string();
             if let Some(safe_ch5) = pinned_5g_ch {
                 projected.wifi_5g_channel = safe_ch5.to_string();
                 projected.wifi_5g_configured_channel = safe_ch5.to_string();
@@ -1208,11 +1272,16 @@ pub fn handle_setup_optimize(
                 projected.wifi_ssid = wifi_ssid.clone();
             }
 
+            let wifi5_target_desc = if target_5g_htmode == "EHT80" {
+                "EHT80 (80MHz)，首选信道 149 对齐苹果 AWDL 社会信道"
+            } else {
+                "EHT160 (160MHz)"
+            };
             let mut radio_parts = vec![
                 if preserve_country {
-                    format!("5GHz 已设为 EHT160 (160MHz)，保留高功率地区码 {target_country}")
+                    format!("5GHz 已设为 {wifi5_target_desc}，保留高功率地区码 {target_country}")
                 } else {
-                    format!("5GHz 已设为 EHT160 (160MHz) + 地区码 {target_country} 满功率")
+                    format!("5GHz 已设为 {wifi5_target_desc} + 地区码 {target_country} 满功率")
                 },
                 if preserve_country {
                     format!("2.4GHz 已启用并保留地区码 {target_country}")
@@ -1542,7 +1611,7 @@ pub fn handle_setup_optimize(
 
     let receipt = build_write_receipt(
         board,
-        if hw_offload_optimize && ok {
+        if hw_offload_optimize && ok && board.has_npu() {
             HwProgrammed::True
         } else {
             HwProgrammed::NotApplicable

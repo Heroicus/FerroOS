@@ -3,6 +3,7 @@
 
 import { h, clearEl as clear } from '../lib/ui-kit.js';
 import { findDomain, getSearchableRoutes, resolveSidebarDomain } from '../lib/router.js';
+import { hasNpu, hasPon, hasWifi } from '../lib/caps.js';
 import { renderNavIconSvg } from '../lib/icons.js';
 
 export function createCmdkController({ store, api, getCmdkHost }) {
@@ -18,7 +19,14 @@ export function createCmdkController({ store, api, getCmdkHost }) {
     clear(cmdkHost);
     if (!store.getState().cmdkOpen) return;
     const stNow = store.getState();
-    const allRoutes = getSearchableRoutes(stNow.capabilities || stNow.overview?.capabilities || null);
+    const caps = stNow.capabilities || stNow.overview?.capabilities || null;
+    const allRoutes = getSearchableRoutes(caps);
+    const auditDims = [
+      hasPon(caps) ? '光路' : '上联链路',
+      hasNpu(caps) ? '硬件加速' : '流表转发',
+      ...(hasWifi(caps) ? ['无线'] : []),
+    ];
+    const auditSub = `${auditDims.join('、')}与外网延迟综合检测`;
     const listEl = h('div', { class: 'cmdk-list' });
     let currentHits = [];
     let selectedIdx = 0;
@@ -59,7 +67,7 @@ export function createCmdkController({ store, api, getCmdkHost }) {
         kind: 'action',
         icon: 'bolt',
         title: '运行全链路网络体检',
-        sub: '光路、硬件加速、无线与外网延迟综合检测',
+        sub: auditSub,
         badge: '网络诊断',
         keywords: '体检 健康 评分 诊断 全链路 health audit check',
         run: () => {

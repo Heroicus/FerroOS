@@ -8,7 +8,7 @@ import {
 } from '../../lib/ui-kit.js';
 import { normalizeTxPayload, isTxPending } from '../../lib/api.js';
 import {
-  LONG_OPTS, SEC_API, ACT_BTN_STYLE, isReplay, errMsg, muted, fmtRemain,
+  LONG_OPTS, SEC_API, isReplay, errMsg, muted, fmtRemain,
   stk, fgrid, rowBox, spread, warn, intRange, sBtn, subBtn, extA, headB,
   symTabs, mIn, nIn, utf8ByteLen, mkField, mkHead, mkInput, mkSelect,
   mkSwitch, mkSecret, confirmModal, renderLoadError, createRevMount,
@@ -133,11 +133,7 @@ async function renderAccountTab(ctx, reload, track = passTrack, setDraftCheck = 
       renderDataTable([
         {
           label: '管理员账号',
-          render: (r) => {
-            const curBadge = r.current ? renderBadge('info', '当前窗口') : null;
-            if (curBadge) { curBadge.className = `${curBadge.className} nowrap`; curBadge.style.flex = 'none'; }
-            return rowBox(8, h('strong', null, r.username || 'root'), curBadge);
-          },
+          render: (r) => rowBox(8, h('strong', null, r.username || 'root'), r.current ? renderBadge('info', '当前窗口') : null),
         },
         { label: '会话编号', mono: true, render: (r) => r.session_ref || r.ref || `会话 #${r._i + 1}` },
         { label: '登录时间', mono: true, render: (r) => fmtTs(r.created_at_sec) },
@@ -155,7 +151,7 @@ async function renderAccountTab(ctx, reload, track = passTrack, setDraftCheck = 
                 if (r.current) { ctx.store.toast('当前会话已结束', 'warn'); ctx.store.setState((c) => ({ auth: { ...c.auth, checked: true, authenticated: false, username: '', csrfToken: '' } })); return; }
                 ctx.store.toast('会话已结束', 'ok'); await reload();
               }),
-            }), rp || !ref, { style: ACT_BTN_STYLE }));
+            }), rp || !ref));
           },
         },
       ], rows, '暂无活跃登录会话')
@@ -209,7 +205,7 @@ async function renderSshTab(ctx, reload, track = passTrack, setDraftCheck = null
   ubusSel.addEventListener('change', syncUbusWarn);
   syncUbusWarn();
 
-  const ubusRow = h('div', { class: 'switch-row', style: { flexWrap: 'wrap', gap: '8px 12px' } },
+  const ubusRow = h('div', { class: 'switch-row row' },
     h('div', null,
       h('div', { class: 'switch-title' }, 'OpenWrt 兼容客户端接口'),
       h('div', { class: 'hint' }, '供 Home Assistant 与第三方兼容手机客户端接入')),

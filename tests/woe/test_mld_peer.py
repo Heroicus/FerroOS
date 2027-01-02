@@ -93,6 +93,9 @@ static inline bool test_bit(int nr, const unsigned long *addr) {
 #define link_sta_dereference_protected(s,i) ((s)->link[i])
 #define link_conf_dereference_protected(v,i) ((v)->cfg[i])
 #define rcu_access_pointer(x) (x)
+#define rcu_read_lock() ((void)0)
+#define rcu_read_unlock() ((void)0)
+#define rcu_dereference(x) (x)
 #define mt76_wcid_ptr(d, i) ((d)->mt76.wcid[i])
 #define mt76_wcid_primary(w) (w)
 #define mt76_vif_link_phy(l) ((l)->phy)
@@ -150,7 +153,7 @@ struct ieee80211_bss_conf { int link_id; bool csa_active, enable_beacon;
     struct ieee80211_vif *vif; };
 struct ieee80211_vif {
     void *drv_priv; u8 addr[6]; unsigned active_links, valid_links, offload_flags; bool mld; int type;
-    struct ieee80211_bss_conf bss_conf, *cfg[15]; struct mt7996_vif_link *links[15];
+    struct ieee80211_bss_conf bss_conf, *cfg[15], *link_conf[15]; struct mt7996_vif_link *links[15];
 };
 struct ieee80211_link_sta {
     struct ieee80211_sta *sta; int link_id; u8 addr[6];
@@ -160,7 +163,7 @@ struct ieee80211_sta {
     void *drv_priv; u8 addr[6]; unsigned valid_links, eml_cap; bool mlo, wme;
     struct ieee80211_link_sta deflink, *link[15];
 };
-struct mt7996_woe_ps_peer_glue { u64 rx_pm_ts_us[2], mcu_ps_ts_us[2]; };
+struct mt7996_woe_ps_peer_glue { u64 rx_pm_ts_us[2], mcu_ps_ts_us[2]; u8 latched_start_fenced; };
 struct mt7996_zte_woe_ctx {
     struct ferro_wifi_ctx *kcore;
     bool active, ser_in_progress;
@@ -306,7 +309,7 @@ static void setup(bool mlo) {
         bss[n]=(struct ieee80211_bss_conf){.vif=&iface,.link_id=id,.enable_beacon=true,
             .addr={2,0,0,0,0,9+n},.chanreq.oper.chan=&channel[n]};
         bss[n].bssid=bss[n].addr;
-        iface.cfg[id]=&bss[n]; iface.links[id]=&vlinks[n];
+        iface.cfg[id]=&bss[n]; iface.link_conf[id]=&bss[n]; iface.links[id]=&vlinks[n];
         if (n || mlo) {client.link[id]=p; owner.link[id]=l;}
     }
     zte_mld5_direct=zte_mld5_all=zte_mld5_mlo=true;
@@ -320,6 +323,7 @@ static void low_band(void) {
     owner.deflink.wcid.phy_idx=0; secondary.wcid.phy_idx=1;
     bss[0].link_id=3; bss[1].link_id=0;
     iface.cfg[3]=&bss[0]; iface.cfg[0]=&bss[1];
+    iface.link_conf[3]=&bss[0]; iface.link_conf[0]=&bss[1];
     iface.links[3]=&vlinks[0]; iface.links[0]=&vlinks[1];
 }
 static void publish(void) {
@@ -341,6 +345,7 @@ static void gate_tests(void) {
     assert(mt7996_zte_woe_sta_update(&device,&iface,&client,true)==-EBUSY);
     assert(!owner.deflink.woe_vport && !adds && checks==1);
     setup(true); publish(); assert(adds==1 && owner.deflink.woe_vport==19);
+    assert(engine.ps.peers[owner.deflink.woe_vport - MT7996_PS_BASE].latched_start_fenced == 1U);
     assert(ether_addr_equal(ap.woe_setup_bssid[1],bss[1].addr));
     mt7996_zte_woe_sta_update(&device,&iface,&client,false);
     assert(withdrawals==1 && !owner.deflink.woe_vport);

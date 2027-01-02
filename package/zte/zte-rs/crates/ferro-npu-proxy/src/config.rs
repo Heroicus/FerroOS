@@ -368,8 +368,23 @@ pub fn validate_config(cfg: &NpuProxyConfig) -> Result<(), String> {
     if cfg.cn_dns.trim().parse::<IpAddr>().is_err() {
         return Err(format!("invalid cn_dns '{}'", cfg.cn_dns));
     }
-    if cfg.vps_dns.trim().parse::<IpAddr>().is_err() {
-        return Err(format!("invalid vps_dns '{}'", cfg.vps_dns));
+    match cfg.vps_dns.trim().parse::<IpAddr>() {
+        Ok(IpAddr::V4(ip4)) if !ip4.is_unspecified() => {}
+        Ok(IpAddr::V4(_)) => {
+            return Err(format!(
+                "invalid vps_dns '{}': must not be unspecified",
+                cfg.vps_dns
+            ));
+        }
+        Ok(IpAddr::V6(_)) => {
+            return Err(format!(
+                "invalid vps_dns '{}': IPv6 vps_dns is not supported until IPv6 inner routing is supported (must be IPv4)",
+                cfg.vps_dns
+            ));
+        }
+        Err(_) => {
+            return Err(format!("invalid vps_dns '{}'", cfg.vps_dns));
+        }
     }
     if cfg.mihomo_dns_port == 0 {
         return Err("mihomo_dns_port must be 1..=65535".to_string());

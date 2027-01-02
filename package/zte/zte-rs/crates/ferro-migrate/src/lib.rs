@@ -352,6 +352,7 @@ pub fn run_phase(root: &Path, phase: Phase) -> Result<RunReport, String> {
             wifi::step_wifi_clean_v602(&env)?;
             wifi::step_wifi_mlo_sec_v615(&env)?;
             wifi::step_wifi_mlo_sae_mixed_v620(&env)?;
+            wifi::step_wifi_mlo_uapsd_v701(&env)?;
 
             // Per-upgrade / invariant reconcilers R1–R10 (strictly idempotent & non-destructive;
             // failures in non-critical reconcilers log warnings instead of blocking subsequent ones).

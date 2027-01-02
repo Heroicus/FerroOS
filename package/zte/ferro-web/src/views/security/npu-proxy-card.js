@@ -6,7 +6,7 @@ import {
   fmtBytes, renderAlert, renderBadge, renderCard,
 } from '../../lib/ui-kit.js';
 import {
-  LONG_OPTS, SEC_API, ACT_BTN_STYLE, isReplay, errMsg, muted, fmtNum,
+  LONG_OPTS, SEC_API, isReplay, errMsg, muted, fmtNum,
   stk, fgrid, rowBox, spread, warn, intRange, sBtn, headB, telGrid, mIn, nIn,
   mkHead, mkField, mkInput, mkSelect, mkSwitch, mkSecret, confirmModal, postAct,
   validIpv4, validIpv4Cidr,
@@ -23,7 +23,7 @@ const NPU_CARRIER_LBL = {
   ip6tnl: 'IPv6 4in6 硬件直通',
 };
 
-export function openNpuProxyModal(ctx, npu, reload) {
+function openNpuProxyModal(ctx, npu, reload) {
   const rp = isReplay(ctx);
   const nameIn = mIn(npu.name || '', '如 Tokyo-NPU-01', rp);
   const carS = mkSelect(NPU_CARRIERS, npu.carrier || 'fou', { disabled: rp, 'aria-label': 'NPU 隧道载体' });
@@ -216,9 +216,9 @@ export function renderNpuProxySection(ctx, npu, reload, activeProxy, track = nul
     ? (npu.server_v6 || '未配置 IPv6')
     : (npu.server_v4 ? `${npu.server_v4}:${npu.udp_port || 51820}` : '未配置 IPv4');
 
-  const syncB = sBtn('同步 Clash 规则', 'btn-sm', () => runAct({ action: 'sync_clash' }, '同步 Clash 规则', syncB), rp, { style: ACT_BTN_STYLE });
-  const hbB = sBtn('心跳探测', 'btn-sm', () => runAct({ action: 'heartbeat' }, '心跳探测', hbB), rp || !npu.has_psk, { style: ACT_BTN_STYLE });
-  const rcB = sBtn('重连隧道', 'btn-sm', () => runAct({ action: 'restart' }, '重连隧道', rcB), rp || !en, { style: ACT_BTN_STYLE });
+  const syncB = sBtn('同步 Clash 规则', 'btn-sm', () => runAct({ action: 'sync_clash' }, '同步 Clash 规则', syncB), rp);
+  const hbB = sBtn('心跳探测', 'btn-sm', () => runAct({ action: 'heartbeat' }, '心跳探测', hbB), rp || !npu.has_psk);
+  const rcB = sBtn('重连隧道', 'btn-sm', () => runAct({ action: 'restart' }, '重连隧道', rcB), rp || !en);
 
   return renderCard(
     mkHead(headB('NPU 硬件隧道 · 零 CPU', tone, lbl, true), sBtn('节点配置', 'btn-sm btn-primary', () => openNpuProxyModal(ctx, npu, reload), rp)),
@@ -231,7 +231,7 @@ export function renderNpuProxySection(ctx, npu, reload, activeProxy, track = nul
         ['Clash 大脑分流', splitOn ? `VPS ${fmtNum(vpsDoms)} 域名` : '独立分流模式', splitOn ? `机场共存 ${fmtNum(airDoms)} 域名 · 策略组 ${npu.clash_vps_group || 'NPU-VPS'}` : '按 GeoIP / 默认海外规则分流', splitOn ? 'ok' : 'neutral'],
         ['VPS 漂移心跳', rtt != null ? `${rtt} ms` : (npu.has_psk ? '就绪待测' : '未配 PSK'), coexist ? 'Mihomo TPROXY 共存已激活' : `远端 ${epTxt}`, rtt != null ? 'ok' : 'neutral'],
       ]),
-      h('div', { class: 'sec-panel stack', style: { gap: '8px' } },
+      h('div', { class: 'sec-panel stack-sm' },
         spread(h('strong', { class: 'sub-head' }, 'VPS 一键导入 (ferro-npu://)'), expB),
         h('div', { class: 'sec-input-row' }, uriIn, impB),
         muted('在服务端运行一键部署脚本或按向导完成服务端部署后，复制输出的导入链接粘贴即可')),

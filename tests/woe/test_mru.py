@@ -94,6 +94,12 @@ int main(void) {
     assert(status() == 3 && !sends);
     bss(&high, 1, true);
     assert(status() == 2 && !sends && !chip.zte_mru_pending); /* firmware default */
+    mru_boot = 2; /* ignore out-of-range zte_mru > 1 */
+    bss(&high, 1, true);
+    assert(status() == 2 && !sends && !chip.zte_mru_pending);
+    mru_boot = -9; /* ignore out-of-range zte_mru < -1 */
+    bss(&high, 1, true);
+    assert(status() == 2 && !sends && !chip.zte_mru_pending);
     mru_boot = 1;
     bss(&high, 1, true);
     assert(status() == 2 && !sends && chip.zte_mru_pending);

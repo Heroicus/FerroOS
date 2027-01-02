@@ -12,7 +12,7 @@ import { renderOverviewAppIcon } from '../../lib/brand-icons.js';
 import { fetchIkuaiCtx, openConfirmModal, mkToggle, openCustomDrawer } from './ikuai-editor.js';
 
 const headRow = (title, badge, right) => h('div', { class: 'spread' },
-  h('div', { class: 'row', style: { gap: '8px' } }, h('h3', null, title), badge),
+  h('div', { class: 'row' }, h('h3', null, title), badge),
   right);
 
 const showErr = (el, title, err, retry) => {
@@ -252,7 +252,7 @@ export async function renderIkuaiCustomTab(ctx, readOnly = false, opts = {}) {
           key: 'name', label: '协议名称',
           render: (r) => h('div', { class: 'row app-tbl-cell' },
             renderOverviewAppIcon(r.name || r.id, 0, 28),
-            h('div', { class: 'row', style: { gap: '8px' } }, h('strong', null, r.name || r.id), renderBadge('muted', r.category || '自定义协议'))),
+            h('div', { class: 'row' }, h('strong', null, r.name || r.id), renderBadge('muted', r.category || '自定义协议'))),
         },
         { key: 'ports', label: '端口范围', mono: true, render: (r) => h('span', { class: 'mono-clamp', title: r.ports || '' }, r.ports || '--') },
         { key: 'domains', label: '域名 / 网段', mono: true, render: (r) => { const s = [r.domains, r.cidrs].filter(Boolean).join(' | '); return h('span', { class: 'mono-clamp', title: s }, s || '--'); } },

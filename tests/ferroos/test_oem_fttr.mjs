@@ -7,18 +7,22 @@ import assert from 'node:assert/strict';
 
 import { createStore } from '../../package/zte/ferro-web/src/lib/store.js';
 import {
-  FTTR_ONU_API,
-  FTTR_BATCH_API,
   normalizeOnuId,
+  normalizeOemCapabilities,
+} from '../../package/zte/ferro-web/src/views/wireless/shared/device-identity.js';
+import {
+  FTTR_ONU_API,
   formatPoeWatts,
   poeDetectionLabel,
-  normalizeOemCapabilities,
-  buildBatchPayload,
-  summarizeBatchResult,
   renderSubOntLedCard,
   renderSubOntPoeCard,
   renderSubOntIptvCard,
-} from '../../package/zte/ferro-web/src/views/wireless/fttr-batch.js';
+} from '../../package/zte/ferro-web/src/views/wireless/subont-oem-panels.js';
+import {
+  FTTR_BATCH_API,
+  buildBatchPayload,
+  summarizeBatchResult,
+} from '../../package/zte/ferro-web/src/views/wireless/fttr-batch-bar.js';
 import { renderFttrTab } from '../../package/zte/ferro-web/src/views/wireless/fttr.js';
 import { openSubOntConsole } from '../../package/zte/ferro-web/src/views/wireless/subont-drawer.js';
 

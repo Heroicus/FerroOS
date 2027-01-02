@@ -19,8 +19,8 @@ use super::probe::{
     iw_dev_info_ok, match_expected_aps_ready, probe_mld_presence,
 };
 use super::state::{
-    write_op_state_atomic, DfsState, MldPresence, OpState, PreservedCheck, Wifi7Context,
-    BACKUP_DIR, BACKUP_FILES, CFG_PATH, MERGED_CREDS_FILE, MIGRATION_UNDO,
+    read_op_state, write_op_state_atomic, DfsState, MldPresence, OpState, PreservedCheck,
+    Wifi7Context, BACKUP_DIR, BACKUP_FILES, CFG_PATH, MERGED_CREDS_FILE, MIGRATION_UNDO,
     OP_DEFAULT_DEADLINE_SECS, STATE_DIR, WIFI_TIMEOUT_MS,
 };
 
@@ -500,7 +500,20 @@ impl Wifi7Context {
             return Err("缺少无线状态或重载工具，无法执行 MLO 修复");
         }
         self.refresh_runtime();
+        let sync_healthy = |state: &mut super::state::MloState| {
+            let state_dir = resolve_path(STATE_DIR);
+            if let Some(mut op) = read_op_state(&state_dir) {
+                if super::clear_stale_recovered_op_state(&state_dir, state, &mut op) {
+                    state.op_phase = op.op_phase;
+                    state.op_result.clear();
+                    state.warning.clear();
+                    state.op_deadline_sec = 0;
+                    state.last_error.clear();
+                }
+            }
+        };
         if self.state.active && self.state.links >= 2 {
+            sync_healthy(&mut self.state);
             return Ok(false);
         }
         if hostapd_any_dfs_cac(IFNAME) {
@@ -513,7 +526,7 @@ impl Wifi7Context {
         for _ in 0..40 {
             self.refresh_runtime();
             if self.state.active && self.state.links >= 2 {
-                self.state.last_error.clear();
+                sync_healthy(&mut self.state);
                 return Ok(true);
             }
             if hostapd_any_dfs_cac(IFNAME) {

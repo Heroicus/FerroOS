@@ -951,7 +951,7 @@ def gate_6_wave3_tx_contract() -> tuple[bool, dict[str, Any]]:
         if not re.search(r"\bexport\s+function\s+normalizeTxPayload\s*\(", api_text):
             errors.append("ferro-web/src/lib/api.js missing exported normalizeTxPayload()")
         if "MUTATING_METHODS" not in api_text or not re.search(
-            r"if\s*\(\s*mutating\b[\s\S]{0,400}normalizeTxPayload\s*\(\s*parsed\s*\)[\s\S]{0,400}store\.setState\s*\(\s*\{\s*txStatus\s*:",
+            r"if\s*\(\s*mutating\b[\s\S]{0,400}normalizeTxPayload\s*\(\s*parsed\s*\)[\s\S]{0,1200}store\.setState\s*\(\s*\{\s*txStatus\s*:",
             api_text,
         ):
             errors.append("ferro-web/src/lib/api.js missing global mutating txStatus interceptor")

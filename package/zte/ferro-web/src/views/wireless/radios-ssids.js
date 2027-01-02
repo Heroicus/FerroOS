@@ -5,14 +5,11 @@ import {
   h, renderPasswordToggle, renderSwitchRow, renderAlert, renderBadge, renderCard, renderDataTable,
 } from '../../lib/ui-kit.js';
 import {
-  ENC_OPTIONS, ENC_SHORT, bandBadge, bandOf, buildSel, canDeleteSsid, canEditSsid,
-  devOf, dot, fld, isThirdPartyMloItem, isZmeshExt, pwdWrap, row, secRef, utf8Len,
+  ENC_OPTIONS, bandBadge, bandOf, buildSel, canDeleteSsid, canEditSsid,
+  devOf, dot, fld, formatEncLabel, isThirdPartyMloItem, isZmeshExt, pwdWrap, row, secRef, utf8Len,
 } from './radios-helpers.js';
-import { buildMloUnifiedCard } from './radios-mlo-form.js';
 
-export { buildMloUnifiedCard };
-
-export function openExtraModal(ctx, { mode, item = null, radioMap, isReplay, onDone }) {
+function openExtraModal(ctx, { mode, item = null, radioMap, isReplay, onDone }) {
   const isEdit = mode === 'edit' && item;
   if (isEdit && !canEditSsid(item, { radioMap, isReplay })) {
     ctx.store.toast('只读或受管热点不可通过通用热点编辑器修改', 'warn');
@@ -26,7 +23,7 @@ export function openExtraModal(ctx, { mode, item = null, radioMap, isReplay, onD
   const bandOpts = [['2g', `2.4 GHz (${radioMap.r2g || 'radio0'} · 智能家居兼容)`], ['5g', `5 GHz (${radioMap.r5g || 'radio1'} · 高速频段)`]];
   const bInit = isEdit ? bandOf(item, radioMap) : '2g';
   const bandSel = buildSel(bandOpts, bandOpts.some(([v]) => v === bInit) ? bInit : '2g', isReplay);
-  const encSel = buildSel(ENC_OPTIONS, isEdit ? String(item.encryption || 'none') : 'sae-mixed', isReplay, (v) => ENC_SHORT[v] || v);
+  const encSel = buildSel(ENC_OPTIONS, isEdit ? String(item.encryption || 'none') : 'sae-mixed', isReplay, formatEncLabel);
   const pwdIn = h('input', {
     class: 'input mono', type: 'password', autocomplete: 'new-password', maxlength: 63, disabled: isReplay,
     style: { flex: '1 1 0', minWidth: 0 }, placeholder: isEdit && item.has_key ? '留空保持原密码不变' : '8–63 字节无线密码',
@@ -121,7 +118,7 @@ export function openExtraModal(ctx, { mode, item = null, radioMap, isReplay, onD
     isEdit ? `编辑无线网络 · ${item.ssid || item.name}` : '新建访客 / 智能家居独立 Wi-Fi',
     h(
       'div',
-      { class: 'stack', style: { gap: '12px' } },
+      { class: 'stack' },
       !isEdit ? h('div', { class: 'spread', style: { flexWrap: 'wrap', gap: '8px' } }, h('span', { class: 'hint' }, '快捷模板'), tplWrap) : null,
       fld('无线名称 (SSID)', ssidIn),
       h('div', { class: 'grid-2' }, fld('工作频段', bandSel), fld('安全加密方式', encSel)),
@@ -135,7 +132,7 @@ export function openExtraModal(ctx, { mode, item = null, radioMap, isReplay, onD
   );
 }
 
-export function openDeleteModal(ctx, item, enabledCnt, radioMap, onDone, isReplay = false) {
+function openDeleteModal(ctx, item, enabledCnt, radioMap, onDone, isReplay = false) {
   if (!canDeleteSsid(item, { radioMap, isReplay })) {
     ctx.store.toast('只读或受保护热点不可删除', 'warn');
     return;
@@ -165,7 +162,7 @@ export function openDeleteModal(ctx, item, enabledCnt, radioMap, onDone, isRepla
     isActiveExt ? '删除启用中的 Mesh 扩展网络' : '删除无线网络',
     h(
       'div',
-      { class: 'stack', style: { gap: '12px' } },
+      { class: 'stack' },
       h('p', null, `确定删除无线网络「${item.ssid || item.name}」？当前已连设备将立即断开。`),
       row(8, h('span', { class: 'hint' }, '工作频段：'), bandBadge(item, radioMap)),
       isActiveExt
@@ -177,12 +174,12 @@ export function openDeleteModal(ctx, item, enabledCnt, radioMap, onDone, isRepla
   );
 }
 
-export function buildExtraSsidsCard(ctx, { ssids, extraSsids, ssidsKnown, mloState, radioMap, isReplay, ssidFailed, onReload }) {
+export function buildExtraSsidsCard(ctx, { ssids, extraSsids, ssidsKnown, mloState, radioMap, isReplay, ssidFailed, onReload, onJumpRadios = null }) {
   const enabledCnt = ssids.filter((s) => !s.disabled).length;
   const extraCard = renderCard(
     h(
       'div',
-      { class: 'spread', style: { width: '100%', flexWrap: 'wrap', gap: '10px' } },
+      { class: 'spread w-full' },
       row(8, h('h3', null, `访客与智能家居独立网络 (${ssidsKnown ? extraSsids.length : '—'})`), mloState.managed ? renderBadge('muted', '独立 SSID · 不影响 MLO 主网') : null),
       h('button', { type: 'button', class: 'btn btn-primary', disabled: isReplay || ssidFailed, onClick: () => openExtraModal(ctx, { mode: 'create', radioMap, isReplay, onDone: onReload }) }, '+ 新建访客 / 独立 Wi-Fi')
     ),
@@ -191,16 +188,24 @@ export function buildExtraSsidsCard(ctx, { ssids, extraSsids, ssidsKnown, mloSta
         {
           key: 'ssid',
           label: '无线名称',
-          render: (r) => row(
-            6,
-            h('strong', null, r.ssid || '(未命名)'),
-            isThirdPartyMloItem(r, radioMap) ? renderBadge('warn', '第三方 MLD · 只读') : r.readonly === true ? renderBadge('muted', '只读') : null,
-            r.hidden ? renderBadge('muted', '隐藏') : null,
-            r.isolate || r.network === 'guest' ? renderBadge('warn', '终端隔离') : null
-          ),
+          render: (r) => {
+            const isThird = isThirdPartyMloItem(r, radioMap);
+            const isMloManaged = !isThird && r.readonly !== true && !canEditSsid(r, { radioMap, isReplay: false });
+            const isPrimaryAp = !isThird && !isMloManaged && (r.is_primary === true || String(r.role || '').toLowerCase() === 'primary');
+            return row(
+              6,
+              h('strong', null, r.ssid || '(未命名)'),
+              isThird ? renderBadge('warn', '第三方 MLD · 只读')
+                : r.readonly === true ? renderBadge('muted', '只读')
+                : isMloManaged ? renderBadge('info', 'MLO 主网')
+                : isPrimaryAp ? renderBadge('info', '主网络') : null,
+              r.hidden ? renderBadge('muted', '隐藏') : null,
+              r.isolate || r.network === 'guest' ? renderBadge('warn', '终端隔离') : null
+            );
+          },
         },
         { key: 'device', label: '频段', render: (r) => bandBadge(r, radioMap) },
-        { key: 'encryption', label: '加密模式', render: (r) => ENC_SHORT[r.encryption] || r.encryption || '开放无密码' },
+        { key: 'encryption', label: '加密模式', render: (r) => h('span', { title: r.encryption || '' }, formatEncLabel(r.encryption)) },
         { key: 'ap_enabled', label: '广播状态', render: (r) => row(6, dot(r.disabled ? '' : r.ap_enabled ? 'ok' : 'warn'), r.disabled ? '已停用' : r.ap_enabled ? '广播中' : '待就绪') },
         {
           key: 'actions',
@@ -210,23 +215,46 @@ export function buildExtraSsidsCard(ctx, { ssids, extraSsids, ssidsKnown, mloSta
             if (isThirdPartyMloItem(r, radioMap)) {
               return renderBadge('warn', '第三方 MLD · 只读');
             }
+            if (r.readonly === true) {
+              return h(
+                'div',
+                { class: 'row-sm row-end' },
+                h('button', { type: 'button', class: 'btn btn-sm', disabled: true, title: '只读受保护热点不可修改' }, '编辑'),
+                h('button', { type: 'button', class: 'btn btn-sm btn-danger', disabled: true, title: '只读受保护热点不可删除' }, '删除')
+              );
+            }
+            if (!canEditSsid(r, { radioMap, isReplay: false })) {
+              return h(
+                'div',
+                { class: 'row-sm row-end' },
+                renderBadge('info', '由主网配置管理'),
+                onJumpRadios ? h('button', { type: 'button', class: 'btn btn-sm', onClick: onJumpRadios }, '主网设置 →') : null
+              );
+            }
             const allowEdit = canEditSsid(r, { radioMap, isReplay });
             const allowDelete = canDeleteSsid(r, { radioMap, isReplay });
+            const editBtn = h('button', {
+              type: 'button',
+              class: 'btn btn-sm',
+              disabled: !allowEdit,
+              onClick: () => openExtraModal(ctx, { mode: 'edit', item: r, radioMap, isReplay, onDone: onReload }),
+            }, '编辑');
+            if (!canDeleteSsid(r, { radioMap, isReplay: false })) {
+              return h(
+                'div',
+                { class: 'row-sm row-end' },
+                editBtn,
+                renderBadge('muted', '主网受保护')
+              );
+            }
             return h(
               'div',
-              { class: 'row', style: { justifyContent: 'flex-end', gap: '6px' } },
-              h('button', {
-                type: 'button',
-                class: 'btn btn-sm',
-                disabled: !allowEdit,
-                title: !allowEdit && !isReplay ? '受管或只读热点不可通过通用编辑器修改' : undefined,
-                onClick: () => openExtraModal(ctx, { mode: 'edit', item: r, radioMap, isReplay, onDone: onReload }),
-              }, '编辑'),
+              { class: 'row-sm row-end' },
+              editBtn,
               h('button', {
                 type: 'button',
                 class: 'btn btn-sm btn-danger',
                 disabled: !allowDelete,
-                title: !allowDelete && !isReplay ? '只读或主用受管热点受保护，不可删除' : undefined,
                 onClick: () => openDeleteModal(ctx, r, enabledCnt, radioMap, onReload, isReplay),
               }, '删除')
             );

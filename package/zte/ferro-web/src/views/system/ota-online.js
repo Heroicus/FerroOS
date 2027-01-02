@@ -35,7 +35,6 @@ export function createOnlineOtaStage(ctx, { ota, nandRo, flashLock, onLockChange
   const stageBody = stk(10);
   const stageCard = C(null, stageBody, null, 'ota-stage-card');
   stageCard.hidden = true;
-  stageCard.style.display = 'none';
 
   async function execApply() {
     if (localLocked()) { ctx.store.toast('本地固件上传或刷写正在进行中，请稍候', 'warn'); return; }
@@ -168,7 +167,7 @@ export function createOnlineOtaStage(ctx, { ota, nandRo, flashLock, onLockChange
     const vL = fVer(s.current_version || ota.current_version);
     const nv = s.latest_version || s.target_version || '';
     const sv = s.state_version || nv;
-    const showStage = (visible) => { stageCard.hidden = !visible; stageCard.style.display = visible ? '' : 'none'; };
+    const showStage = (visible) => { stageCard.hidden = !visible; };
 
     if (ph === 'flashing') {
       stopP();
@@ -189,7 +188,7 @@ export function createOnlineOtaStage(ctx, { ota, nandRo, flashLock, onLockChange
         ? `${fmtBytes(s.bytes_done)} / ${fmtBytes(s.bytes_total)} (${pct}%)${s.speed_bps > 0 ? ` · ${fmtBytes(s.speed_bps)}/s` : ''}${s.eta_sec > 0 ? ` · 预计剩余 ${s.eta_sec}s` : ''}`
         : s.state_message || '正在连接固件更新源（进度计算中）…';
       stageBody.appendChild(
-        h('div', { class: 'ota-box stack' },
+        h('div', { class: 'stack-sm' },
           h('div', { class: 'spread' }, h('strong', null, `${ph === 'verifying' ? '正在校验数字签名' : '正在下载更新包'} · ${fVer(sv)}`), mkB('取消下载', 'btn-sm btn-danger', cancelOta, { disabled: locked })),
           pct != null ? h('div', { class: 'pbar' }, h('div', { style: { width: `${pct}%`, background: ph === 'verifying' ? 'var(--warn)' : 'var(--accent)' } })) : h('div', { class: 'ota-indeterminate', role: 'progressbar', 'aria-label': '进度同步中' }),
           hint(info))
@@ -213,8 +212,8 @@ export function createOnlineOtaStage(ctx, { ota, nandRo, flashLock, onLockChange
     if (s.update_available && nv) {
       const guardErr = nandRo ? '闪存只读保护已开启，禁止刷写' : lLock ? '本地固件上传或刷写进行中，已暂停在线升级' : s.board_supported === false ? '当前硬件型号不在支持列表中' : s.compat_matched === false ? '分区结构不兼容，需使用指定过渡包' : s.enough_ram === false ? s.ram_message || '当前可用内存不足，请重启释放内存后再试' : '';
       items.push(
-        h('div', { class: 'ota-box ota-box-hi stack' },
-          h('div', { class: 'spread' }, h('strong', { style: { color: 'var(--accent)' } }, `发现新版本 ${fVer(nv)}${+s.download_size > 0 ? ` · ${fmtBytes(s.download_size)}` : ''}${lastAt ? `（${lastAt}）` : ''}`), B('info', `${vL} → ${fVer(nv)}`)),
+        h('div', { class: 'stack-sm' },
+          h('div', { class: 'spread' }, h('strong', { class: 't-accent fw-bold' }, `发现新版本 ${fVer(nv)}${+s.download_size > 0 ? ` · ${fmtBytes(s.download_size)}` : ''}${lastAt ? `（${lastAt}）` : ''}`), B('info', `${vL} → ${fVer(nv)}`)),
           s.release_notes || s.message ? h('div', { class: 'ota-notes' }, s.release_notes || s.message) : null,
           guardErr ? h('span', { class: 'hint t-danger' }, guardErr) : null,
           h('div', { class: 'spread' }, mkKeep(), mkB('立即升级', 'btn-primary', startUpgrade, { disabled: locked || Boolean(guardErr) })))
@@ -227,7 +226,7 @@ export function createOnlineOtaStage(ctx, { ota, nandRo, flashLock, onLockChange
     showStage(items.length > 0);
   }
 
-  const chkBtn = mkB('检查更新', 'btn-primary', async () => {
+  const chkBtn = mkB('检查更新', '', async () => {
     if (disposed || locked || chkBusy || localLocked() || busyP(st.phase) || st.phase === 'flashing') return;
     const gen = pollGeneration;
     chkBusy = true; chkBtn.disabled = true; chkBtn.textContent = '检查中…';
@@ -247,7 +246,7 @@ export function createOnlineOtaStage(ctx, { ota, nandRo, flashLock, onLockChange
       if (gen !== pollGeneration) return;
       clr(stageBody);
       stageBody.appendChild(A('danger', '检查更新失败', errS(e)));
-      stageCard.hidden = false; stageCard.style.display = '';
+      stageCard.hidden = false;
       ctx.store.toast(`检查失败：${errS(e)}`, 'danger');
     } finally {
       chkBusy = false;

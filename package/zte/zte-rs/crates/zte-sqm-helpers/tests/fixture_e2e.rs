@@ -267,7 +267,8 @@ fn test_npu_status_actions_and_cli_mode() {
            *) cat \"{d}/$2\" 2>/dev/null ;;\n\
          esac ;;\n\
          set) echo \"${{2#*=}}\" > \"{d}/${{2%%=*}}\" ;;\n\
-         commit|delete) exit 0 ;;\n\
+         delete) rm -f \"{d}/$2\" ;;\n\
+         commit) exit 0 ;;\n\\
          *) exit 1 ;;\nesac\n",
         d = uci_dir.display()
     );
@@ -293,9 +294,28 @@ fn test_npu_status_actions_and_cli_mode() {
     assert_ne!(main_zte_npu_status(&svec(&["zte-npu-status", "set-cpufreq", "-", "-", "-"])), 0);
 
     // Valid cpufreq transitions: raise both bounds, lower both bounds, min-only update.
+    // Also verify governor-first write order, thermal state 2 (1000000 kHz) readback, and userspace `speed` sync/clear.
     assert_eq!(main_zte_npu_status(&svec(&["zte-npu-status", "set-cpufreq", "performance", "500000"])), 0);
     assert_eq!(main_zte_npu_status(&svec(&["zte-npu-status", "set-cpufreq", "schedutil", "1200000", "688128"])), 0);
     assert_eq!(main_zte_npu_status(&svec(&["zte-npu-status", "set-cpufreq", "-", "500000", "500000"])), 0);
+
+    // Thermal state 2 (1000000 kHz) readback clamp accepted when governor=performance requested.
+    fx.write(&format!("{pol}scaling_max_freq"), "1000000\n", false);
+    fx.write("sys/class/thermal/cooling_device0/type", "cpufreq-cpu0\n", false);
+    fx.write("sys/class/thermal/cooling_device0/max_state", "5\n", false);
+    fx.write("sys/class/thermal/cooling_device0/cur_state", "2\n", false);
+    assert_eq!(main_zte_npu_status(&svec(&["zte-npu-status", "set-cpufreq", "performance", "1200000", "500000"])), 0);
+
+    // Switching to userspace sets `speed`, switching back to schedutil deletes stale `speed`.
+    fx.write(&format!("{pol}scaling_available_governors"), "performance schedutil userspace\n", false);
+    fx.write(&format!("{pol}scaling_max_freq"), "1200000\n", false);
+    fx.write(&format!("{pol}scaling_setspeed"), "500000\n", false);
+    assert_eq!(main_zte_npu_status(&svec(&["zte-npu-status", "set-cpufreq", "userspace", "1000000", "1000000"])), 0);
+    assert_eq!(fs::read_to_string(uci_dir.join("cpufreq.@cpufreq[0].speed")).unwrap().trim(), "1000000");
+    assert_eq!(fs::read_to_string(fx.path(&format!("{pol}scaling_setspeed"))).unwrap().trim(), "1000000");
+    // Switching back to schedutil removes stale `speed` option.
+    assert_eq!(main_zte_npu_status(&svec(&["zte-npu-status", "set-cpufreq", "schedutil", "1200000", "688128"])), 0);
+    assert!(!uci_dir.join("cpufreq.@cpufreq[0].speed").exists());
 
     // Dirty UCI blocks writes.
     fs::write(uci_dir.join("dirty"), "").unwrap();
@@ -354,6 +374,11 @@ fn test_mru_end_to_end_transitions() {
         fs::read_to_string(fx.path("sys/kernel/debug/ieee80211/phy0/mt76/zte_mru")).unwrap(),
         "2\n"
     );
+
+    // Pre-existing leftover lock file (from prior SIGTERM/SIGKILL) does NOT wedge flock-backed lock!
+    fx.write("var/lock/zte-mru.lock", "", false);
+    fx.write("etc/modules.d/mt7996e", "mt7996e zte_woe_en=1\n", false);
+    assert_eq!(main_zte_mru(&svec(&["zte-mru", "set", "1"])), 0);
 }
 
 fn setup_wifi7_fixture(fx: &Fixture) -> (String, String, [String; 3]) {

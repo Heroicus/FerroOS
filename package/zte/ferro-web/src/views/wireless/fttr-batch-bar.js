@@ -132,16 +132,21 @@ export function renderFttrBatchToolbar(ctx, {
     .map(normalizeOnuId)
     .filter((id) => id !== null);
 
+  const live = (n) => n?.__ferroLive || n;
   const countBdg = bdg(selectedIds.size > 0 ? 'info' : 'muted', `已选 ${selectedIds.size} / ${allIds.length} 台`);
   const onlineCapBdg = bdg('muted', `在线可选 ${onlineIds.length} 台`);
   const resultSlot = h('div', { class: 'stack', style: { gap: '6px' } });
 
   const actionBtns = [];
   const syncSelectionUi = () => {
-    countBdg.className = `badge badge-${selectedIds.size > 0 ? 'info' : 'muted'}`;
-    countBdg.textContent = `已选 ${selectedIds.size} / ${allIds.length} 台`;
+    const curBdg = live(countBdg);
+    if (curBdg) {
+      curBdg.className = `badge badge-${selectedIds.size > 0 ? 'info' : 'muted'}`;
+      curBdg.textContent = `已选 ${selectedIds.size} / ${allIds.length} 台`;
+    }
     for (const b of actionBtns) {
-      b.disabled = Boolean(isReplay || selectedIds.size === 0);
+      const lb = live(b);
+      if (lb) lb.disabled = Boolean(isReplay || selectedIds.size === 0);
     }
   };
 
@@ -152,7 +157,8 @@ export function renderFttrBatchToolbar(ctx, {
 
   const paintBatchBreakdown = (res) => {
     clearBatchDismissTimer();
-    clearEl(resultSlot);
+    const slot = live(resultSlot);
+    clearEl(slot);
     if (!res) return;
     const sum = summarizeBatchResult(res);
     const chips = sum.items.map((it) => {
@@ -167,9 +173,9 @@ export function renderFttrBatchToolbar(ctx, {
     const dismissB = mkBtn('关闭明细', 'btn-sm btn-ghost', false, () => {
       clearBatchDismissTimer();
       if (onBatchResult) onBatchResult(null);
-      clearEl(resultSlot);
+      clearEl(live(resultSlot));
     });
-    resultSlot.appendChild(
+    slot.appendChild(
       alrt(
         sum.tone,
         spread(8, h('span', null, sum.summary), dismissB),
@@ -180,7 +186,7 @@ export function renderFttrBatchToolbar(ctx, {
       batchDismissTimer = setTimeout(() => {
         batchDismissTimer = null;
         if (onBatchResult) onBatchResult(null);
-        clearEl(resultSlot);
+        clearEl(live(resultSlot));
       }, 4200);
     }
   };
@@ -193,8 +199,9 @@ export function renderFttrBatchToolbar(ctx, {
       ctx.store?.toast?.(String(err?.message || err), 'warn');
       return;
     }
-    const prevTxt = btnEl ? btnEl.textContent : '';
-    if (btnEl) { btnEl.disabled = true; btnEl.textContent = busyTxt; }
+    const startBtn = live(btnEl);
+    const prevTxt = startBtn ? startBtn.textContent : '';
+    if (startBtn) { startBtn.disabled = true; startBtn.textContent = busyTxt; }
     try {
       const res = assertWirelessOk(
         await ctx.api.post(FTTR_BATCH_API, payload, { timeoutMs: 60000 }),
@@ -208,9 +215,10 @@ export function renderFttrBatchToolbar(ctx, {
     } catch (err) {
       ctx.store?.toast?.(`批量操作失败：${err?.message || err}`, 'danger');
     } finally {
-      if (btnEl) {
-        btnEl.textContent = prevTxt;
-        btnEl.disabled = Boolean(isReplay || selectedIds.size === 0);
+      const curBtn = live(btnEl);
+      if (curBtn) {
+        curBtn.textContent = prevTxt;
+        curBtn.disabled = Boolean(isReplay || selectedIds.size === 0);
       }
     }
   };

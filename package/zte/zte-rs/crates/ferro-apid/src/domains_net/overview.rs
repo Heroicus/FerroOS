@@ -39,10 +39,10 @@ pub fn handle_overview_connections(
     let receipt = build_read_receipt(
         board,
         present,
-        if hw_cnt > 0 {
-            HwProgrammed::True
-        } else if rows.is_empty() {
+        if !board.has_npu() || rows.is_empty() {
             HwProgrammed::NotApplicable
+        } else if hw_cnt > 0 {
+            HwProgrammed::True
         } else {
             HwProgrammed::False
         },
@@ -192,6 +192,24 @@ mod tests {
         assert!(body.contains(r#""flowtable_sw":0"#), "{body}");
         assert!(body.contains(r#""flowtable_hw_pct":100"#), "{body}");
         assert!(body.contains(r#""conntrack_total":104"#), "{body}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn overview_connections_reports_not_applicable_receipt_on_non_npu_board() {
+        let dir = super::super::shared::test_support::temp_dir("ov_conn_sw");
+        fs::create_dir_all(dir.join("proc/net")).unwrap();
+        fs::write(
+            dir.join("proc/net/nf_conntrack"),
+            "ipv4 2 tcp 6 59 ESTABLISHED src=192.168.10.10 dst=1.1.1.1 sport=1000 dport=443 packets=1 bytes=100 src=1.1.1.1 dst=203.0.113.1 sport=443 dport=1000 packets=2 bytes=200 [OFFLOAD]\n",
+        )
+        .unwrap();
+        let req = super::super::shared::test_support::make_req("limit=50");
+        let resp = handle_overview_connections(&req, Some(&dir), &BoardCapabilities::x86_64_generic());
+        assert_eq!(resp.status, 200);
+        let body = String::from_utf8(resp.body).unwrap();
+        assert!(body.contains(r#""hw_programmed":"not_applicable""#), "{body}");
+        assert!(!body.contains(r#""hw_programmed":"false""#), "{body}");
         let _ = fs::remove_dir_all(&dir);
     }
 }

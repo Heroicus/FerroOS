@@ -2,17 +2,15 @@
 // FerroOS 6.5.0 Wi-Fi 7 Radios — Per-Band 5G / 2.4G Config Card (Synced With Global Country Code)
 
 import { h, renderPasswordToggle, renderAlert, renderBadge, renderCard, renderField } from '../../lib/ui-kit.js';
+import { AWDL_5G_CHANNEL_HINT } from '../../lib/wifi-policy.js';
 import { maxTxpowerDbm } from './wifi-smart.js';
 import {
-  COUNTRY_OPTIONS, ENC_OPTIONS, ENC_SHORT,
+  COUNTRY_OPTIONS, ENC_OPTIONS,
   bandwidthHtmodeOpts, buildSel, ch2gOpts, ch5gOpts, checkWirelessSave, composeHtmode, dot,
-  fix2gCh, fix5gCh, fld, fmtLive, parseWorkModeAndWidth, pwdWrap, row, secRef, setOpts,
+  fix2gCh, fix5gCh, fld, fmtLive, formatEncLabel, parseWorkModeAndWidth, pwdWrap, resolveBandHtmode, row, secRef, setOpts,
   unknownChannel, utf8Len, widthOf, workModeLabel, workModeOpts,
 } from './radios-helpers.js';
 import { buildTxPower } from './radios-txpower.js';
-import { buildFlatSpectrumCard } from './radios-spectrum.js';
-
-export { buildTxPower, buildFlatSpectrumCard };
 
 export function renderBandCard(ctx, {
   bandKey,
@@ -25,9 +23,12 @@ export function renderBandCard(ctx, {
   isReplay,
   ssidFailed,
   dirty,
+  countrySyncDirty,
   bandGrid,
   edits,
   changed,
+  markCountrySync,
+  clearCountrySync,
   channels,
   chHooks,
   countryHooks,
@@ -41,7 +42,7 @@ export function renderBandCard(ctx, {
   scheduleSimpleRefresh,
 }) {
   const is5g = bandKey === '5g';
-  if (dirty.has(bandKey)) return bandGrid.children[is5g ? 0 : 1];
+  if (dirty.has(bandKey) || countrySyncDirty?.has(bandKey)) return bandGrid.children[is5g ? 0 : 1];
   const title = is5g ? '5 GHz 独立无线网络' : '2.4 GHz 独立无线网络';
   const initC = radio?.country || radio5g?.country || radio2g?.country || 'CN';
   const modeOpts = workModeOpts(bandKey, { wifi7Supported: wifi7Supported || mloActive, currentHtmode: radio?.htmode });
@@ -50,11 +51,18 @@ export function renderBandCard(ctx, {
   const initHt = composeHtmode(initMode, parsedInit.width, bandKey);
   const san = is5g ? fix5gCh(radio?.channel, initHt, initC) : fix2gCh(radio?.channel, initC);
   const br = {};
+  let htTouched = false;
 
   const curHtmode = () => {
     const mSel = br.modeSel || modeSel;
     const bSel = br.bwSel || bwSel;
-    return composeHtmode(mSel?.value || initMode, widthOf(bSel?.value || initHt), bandKey);
+    return resolveBandHtmode({
+      rawHtmode: radio?.htmode,
+      mode: mSel?.value || initMode,
+      width: widthOf(bSel?.value || initHt),
+      band: bandKey,
+      touched: htTouched,
+    });
   };
 
   const bandHintFor = (reason, htVal, adjusted = false, extraNote = '') => {
@@ -90,8 +98,9 @@ export function renderBandCard(ctx, {
     const sel = br.encSel || encSel;
     (br.pwdF || pwdF).style.display = sel.value === 'none' || sel.value === 'owe' ? 'none' : 'flex';
   };
-  const encSel = buildSel(ENC_OPTIONS, pSsid ? String(pSsid.encryption || 'none') : 'sae-mixed', isReplay || !radio || ssidFailed, (v) => ENC_SHORT[v] || v, {
+  const encSel = buildSel(ENC_OPTIONS, pSsid ? String(pSsid.encryption || 'none') : 'sae-mixed', isReplay || !radio || ssidFailed, formatEncLabel, {
     ref: (el) => { br.encSel = el; },
+    title: pSsid?.encryption ? `加密方式：${formatEncLabel(pSsid.encryption)} (${pSsid.encryption})` : undefined,
     onChange: syncP,
   });
   syncP();
@@ -111,6 +120,7 @@ export function renderBandCard(ctx, {
   };
 
   const onModeChange = () => {
+    htTouched = true;
     const mSel = br.modeSel || modeSel;
     const bSel = br.bwSel || bwSel;
     let nextMode = String(mSel.value || initMode).toUpperCase();
@@ -143,7 +153,7 @@ export function renderBandCard(ctx, {
       if (ctSel.value === nextC) return;
       ctSel.value = nextC;
       syncCh();
-      changed(bandKey);
+      markCountrySync?.(bandKey);
     };
   }
   const chSel = buildSel(is5g ? ch5gOpts(initHt, initC) : ch2gOpts(initC), san.value, isReplay || !radio, unknownChannel, {
@@ -164,7 +174,7 @@ export function renderBandCard(ctx, {
   const bwSel = buildSel(bandwidthHtmodeOpts(bandKey, initMode), initHt, isReplay || !radio, (v) => `${widthOf(v)} MHz`, {
     ref: (el) => { br.bwSel = el; },
     'data-field': 'bandwidth',
-    onChange: () => syncCh(),
+    onChange: () => { htTouched = true; syncCh(); },
   });
   const pwr = buildTxPower(radio?.txpower ?? 'auto', isReplay || !radio, {
     band: bandKey,
@@ -285,6 +295,7 @@ export function renderBandCard(ctx, {
           ctx.store.toast(`${title} ${pending ? '已提交，待确认' : '已保存并生效'}`, pending ? 'warn' : 'ok', 4000);
           clearTransientErr();
           if (rev === edits[bandKey]) dirty.delete(bandKey);
+          clearCountrySync?.();
           scheduleSimpleRefresh(1500, true);
         } catch (e) {
           ctx.store.toast(`保存失败：${e?.message || e}`, 'danger');
@@ -303,22 +314,27 @@ export function renderBandCard(ctx, {
           { class: 'stack rf-band-form-body' },
           san.adjusted ? renderAlert('warn', '请核对固定信道', san.reason) : null,
           fld('无线名称 (SSID)', ssidIn),
-          h('div', { class: 'grid-2' }, fld('安全加密方式', encSel), fld('国家 / 地区码（同步双频）', ctrySel)),
+          fld('安全加密方式', encSel),
           pwdF,
-          h(
-            'div',
-            { class: 'grid-2' },
-            renderField('工作模式', modeSel, mloActive ? 'MLO 运行中需保持 802.11be 工作模式' : null),
-            fld('信道频宽', bwSel)
-          ),
-          fld('固定信道', chSel),
           pwr.el,
+          h('details', { class: 'adv-disclosure', open: san.adjusted || undefined },
+            h('summary', null, `高级射频与信道参数（${workModeLabel(initMode, bandKey).split(' ')[0]} · ${widthOf(initHt)}MHz · 信道 ${san.value}）`),
+            h('div', { class: 'stack', style: { marginTop: '10px', gap: '10px' } },
+              fld('国家 / 地区码（同步双频）', ctrySel),
+              h(
+                'div',
+                { class: 'grid-2' },
+                renderField('工作模式', modeSel, mloActive ? 'MLO 运行中需保持 802.11be 工作模式' : null),
+                fld('信道频宽', bwSel)
+              ),
+              fld('固定信道', chSel),
+              is5g ? h('div', { class: 'hint rf-awdl-hint', 'data-key': 'awdl-channel-hint' }, '苹果设备较多时推荐选 149 信道 (80MHz)，AirDrop 投屏更稳定。', h('span', { hidden: true }, AWDL_5G_CHANNEL_HINT)) : null)),
           hEl,
           h('div', { class: 'spread rf-band-foot' }, h('span', { class: 'hint mono' }, fmtLive(radio)), saveB)
         )
   );
   const card = renderCard(
-    h('div', { class: 'spread', style: { width: '100%' } },
+    h('div', { class: 'spread w-full' },
       row(8, dot(radio?.ap_enabled ? 'ok' : radio?.disabled ? '' : 'warn'), h('h3', null, title), renderBadge(is5g ? 'info' : 'ok', fmtLive(radio))),
       enSw),
     form,

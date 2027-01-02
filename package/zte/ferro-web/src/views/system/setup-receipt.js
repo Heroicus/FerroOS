@@ -7,21 +7,23 @@ import {
   renderAlert as A,
   renderBadge as B,
   renderDataTable as T,
+  renderEmptyState,
   renderStatTile as S,
 } from '../../lib/ui-kit.js';
 import { renderForgeCheckSvg, renderUiIconSvg } from '../../lib/icons.js';
+import { hasPon, hasWifi, hasNpu } from '../../lib/caps.js';
 import {
   NA, RO, okN, dv, sub, bt, bdg, pName, scInfo, isResPending,
 } from './setup-model.js';
 
-export function renderReceipt(st, { fetchRadar }) {
+function renderReceipt(st, { fetchRadar }) {
   const r = st.res;
   const tg = Array.isArray(st.radar?.targets) ? st.radar.targets : [];
   if (!r) {
     return dv(
       'soft-panel stack',
       dv('spread', h('strong', null, '执行回执与外网延迟雷达'), bt('btn btn-sm', st.rLoad ? '探测中…' : '执行延迟探测', fetchRadar, { disabled: st.rLoad || st.wait > 0 })),
-      st.rErr ? A('warn', '延迟探测暂未完成', st.rErr) : tg.length ? renderRadarGrid(tg) : dv('empty-box', st.rLoad ? '正在探测延迟…' : '应用配置后将在此展示分步执行回执与实时延迟实测')
+      st.rErr ? A('warn', '延迟探测暂未完成', st.rErr) : tg.length ? renderRadarGrid(tg) : renderEmptyState(st.rLoad ? '正在探测延迟…' : '等待执行实测', st.rLoad ? '正在并发探测多节点往返延迟' : '应用配置后将在此展示分步执行回执与实时延迟实测', null, { icon: 'latency' })
     );
   }
   const pre = r.before_score ?? st.pre;
@@ -67,7 +69,7 @@ export function renderReceipt(st, { fetchRadar }) {
       '无执行明细'
     ),
     dv('spread', h('strong', null, '外网多节点延迟实测'), bt('btn btn-sm', st.rLoad ? '探测中…' : '执行延迟探测', fetchRadar, { disabled: st.rLoad || st.wait > 0 })),
-    st.rErr ? A('warn', '延迟探测暂未完成', st.rErr) : tg.length ? renderRadarGrid(tg) : dv('empty-box', st.rLoad ? '正在探测延迟…' : st.wait > 0 ? '等待网络重载完成后自动探测…' : NA)
+    st.rErr ? A('warn', '延迟探测暂未完成', st.rErr) : tg.length ? renderRadarGrid(tg) : renderEmptyState(st.rLoad ? '正在探测延迟…' : st.wait > 0 ? '等待网络重载完成后自动探测…' : NA, st.rLoad ? '正在探测节点延迟' : '完成重载后自动展示多节点实测结果', null, { icon: 'latency' })
   );
 }
 
@@ -82,27 +84,33 @@ export function renderStep3(st, helpers) {
   const dis = ro() || st.busy || st.load || Boolean(st.err) || !st.audit || pend;
   const f = st.f;
   const c = st.audit?.current || {};
+  const caps = st.caps || {};
+  const ponOn = hasPon(caps);
+  const wifiOn = hasWifi(caps);
+  const npuOn = hasNpu(caps);
   const wanDesc =
     f.wan_action === 'eth_router'
-      ? `电口纯路由 (${String(f.eth_wan_port || 'lan1').toUpperCase()} 外网口${f.disable_pon ? ' · 关闭光口' : ''})`
+      ? `${ponOn ? '电口纯路由' : '二级路由上联'} (${String(f.eth_wan_port || (ponOn ? 'lan1' : 'eth0')).toUpperCase()} 外网口${ponOn && f.disable_pon ? ' · 关闭光口' : ''})`
       : f.wan_action === 'pppoe'
         ? `PPPoE 拨号 (${String(f.pppoe_user || '').trim() || '沿用原账号'})`
         : f.wan_action === 'dhcp'
           ? 'DHCP 自动获取 IP'
           : '保持当前联网方式';
-  const wifiDesc = f.wifi_optimize
-    ? `${String(f.wifi_ssid || '').trim() || c.wifi_ssid || 'FerroOS'}${f.wifi_password ? ' · 更新密码' : ''}${f.wifi_mlo ? ' · MLO 双频合一' : ''}`
-    : '保持当前无线不变';
+  const wifiDesc = wifiOn
+    ? (f.wifi_optimize
+      ? `${String(f.wifi_ssid || '').trim() || c.wifi_ssid || 'FerroOS'}${f.wifi_password ? ' · 更新密码' : ''}${f.wifi_mlo ? ' · MLO 双频合一' : ''}`
+      : '保持当前无线不变')
+    : (f.hw_offload_optimize ? '多核流表快转已开启' : '保持默认转发');
   const adminDesc = isAdminPwEmpty()
     ? (resolvedAdminPassword(f) ? '本次同步设置' : '暂不设置（稍后可在顶栏设置）')
     : '已设置';
 
   const ctaBar = dv(
-    'spread soft-panel',
+    'spread',
     dv(
-      'stack',
+      'stack-xs',
       h('strong', null, st.dirty ? '已确认本次配置变更' : '推荐满速配置方案已就绪'),
-      sub(ro() ? RO : pend ? 'MLO 正在后台切换中，请等待完成后再应用' : '仅平滑重载实际变更项，不影响访客网络与智能家居子热点')
+      sub(ro() ? RO : pend ? 'MLO 正在后台切换中，请等待完成后再应用' : wifiOn ? '仅平滑重载实际变更项，不影响访客网络与子热点' : '仅平滑重载实际变更项，即刻生效')
     ),
     h(
       'button',
@@ -117,8 +125,8 @@ export function renderStep3(st, helpers) {
     dv(
       'grid-3 forge-stagger forge-d1',
       S('上网方式', wanDesc, `${f.down_mbps}M / ${f.up_mbps}M`, f.wan_action === 'keep' ? 'neutral' : 'info'),
-      S('主 Wi-Fi 网络', wifiDesc, f.wifi_optimize ? '5G 160MHz 黄金信道' : '未改动', 'info'),
-      S('后台管理密码', adminDesc, f.hw_offload_optimize ? '硬件加速 + 高速 DNS 已开启' : '按当前选择生效', isAdminPwEmpty() && !resolvedAdminPassword(f) ? 'warn' : 'ok')
+      S(wifiOn ? '主 Wi-Fi 网络' : '转发加速策略', wifiDesc, wifiOn ? (f.wifi_optimize ? '5G 优选信道' : '未改动') : pName(f.profile), 'info'),
+      S('后台管理密码', adminDesc, f.hw_offload_optimize ? `${npuOn ? '硬件加速' : '流表快转'} + 高速 DNS 已开启` : '按当前选择生效', isAdminPwEmpty() && !resolvedAdminPassword(f) ? 'warn' : 'ok')
     ),
     ctaBar,
     checks.length
@@ -147,7 +155,7 @@ export function renderStep3(st, helpers) {
             );
           })
         )
-      : dv('empty-box', st.load ? '正在检测当前配置…' : '暂无检测项目')
+      : renderEmptyState(st.load ? '正在检测当前配置…' : '暂无检测项目', st.load ? '正在扫描宽带、无线与硬件转发状态' : '当前无待核对配置项', null, { icon: 'settings' })
   );
 
   return dv('studio-split-84 forge-stagger', leftCol, renderReceipt(st, { fetchRadar }));
