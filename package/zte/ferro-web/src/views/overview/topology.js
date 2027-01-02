@@ -12,7 +12,7 @@ import { renderBrandLogoSvg, renderTopoNodeSvg, renderTopoBadgeSvg } from '../..
 import { renderBespokeSvg } from '../../lib/bespoke-svgs.js';
 import { overviewLink, PON_STAGE_META, wanRates } from '../../lib/link-state.js';
 import {
-  overviewCache, pickPrimaryWanSnapshot, pickAllWanSnapshots,
+  overviewCache, pickPrimaryWanSnapshot, pickAllWanSnapshots, aggregateMultiWanTraffic,
   el, btn, clamp, probeRtt, fmtDbm, fmtCompactAddr, fmtCount,
   txt, cls, vis, kvDl, modalFooter, modalHero,
   deriveWifiStatus, diagnosePonStage, extractSys,
@@ -342,13 +342,14 @@ export function createTopologyCtrl(ctx, getOv, getClients, getRadar, getWanIface
     txt(line.step, diag.title);
     line.node.title = `RX ${fmtDbm(rxVal)} · TX ${fmtDbm(pon.tx_dbm)}`;
 
-    const rates = wanRates(ov);
+    const agg = aggregateMultiWanTraffic(ov, wanIfaces);
+    const rates = agg ? { down: agg.rx_bps, up: agg.tx_bps } : wanRates(ov);
     const flowing = hasPon ? (netUp && diag.online && !link.wired) : netUp;
     const speed = (r) => (!flowing || !r ? 'off' : r < 1e6 ? 'low' : r < 50e6 ? 'med' : 'high');
     for (const rail of [shortLink, opticalLink]) { rail.dataset.down = speed(rates.down); rail.dataset.up = speed(rates.up); }
     txt(down, `↓ ${fmtBitRate(rates.down)}`);
     txt(up, `↑ ${fmtBitRate(rates.up)}`);
-    rateLink.title = link.iface ? `采样接口：${link.iface}` : '当前宽带接口速率';
+    rateLink.title = agg ? `采样接口：多线汇总 (${agg.ports.join(' + ')})` : (link.iface ? `采样接口：${link.iface}` : '当前宽带接口速率');
     txt(coreTitle, String(home.device?.model || ov?.board_id || '光猫').replace(/^(?:ZTE\s+)?ZXEN\s+/i, ''));
 
     let count = home.clients?.online, wc = home.clients?.wireless, lc = home.clients?.wired;

@@ -43,7 +43,7 @@ import {
   resolveSidebarSubItem,
 } from '../../package/zte/ferro-web/src/lib/router.js';
 import { createNpuPanel } from '../../package/zte/ferro-web/src/views/traffic/npu.js';
-import { renderView as renderOverviewView, pickPrimaryWanSnapshot, pickAllWanSnapshots } from '../../package/zte/ferro-web/src/views/overview/index.js';
+import { renderView as renderOverviewView, pickPrimaryWanSnapshot, pickAllWanSnapshots, aggregateMultiWanTraffic } from '../../package/zte/ferro-web/src/views/overview/index.js';
 import { renderView as renderClientsView } from '../../package/zte/ferro-web/src/views/clients/index.js';
 import { renderView as renderTrafficView } from '../../package/zte/ferro-web/src/views/traffic/index.js';
 import { renderIkuaiPoliciesTab } from '../../package/zte/ferro-web/src/views/traffic/ikuai.js';
@@ -6441,4 +6441,30 @@ test('multi-WAN overview snapshots pair per-line IPv6 prefixes and records.css r
       && recordsCss.includes('display: table-cell'),
     'records.css must restore table-row/table-cell display on desktop for .fo-row-card inside data tables',
   );
+
+  // Generic N-WAN traffic aggregation (3 lines across pon + lan2 + lan3, deduplicating same physical port)
+  const triWanIfaces = {
+    interfaces: [
+      { name: 'wan', zone: 'wan', proto: 'pppoe', device: 'pppoe-wan', config_device: 'pon.10', up: true },
+      { name: 'wan2', zone: 'wan', proto: 'pppoe', device: 'pppoe-wan2', config_device: 'lan2', up: true },
+      { name: 'wan3', zone: 'wan', proto: 'pppoe', device: 'pppoe-wan3', config_device: 'lan3.20', up: true },
+      { name: 'wan4', zone: 'wan', proto: 'pppoe', device: 'pppoe-wan4', config_device: 'pon.30', up: true },
+    ],
+  };
+  const ovMulti = {
+    home: {
+      ports: [
+        { name: 'pon', up: true, rx_bps: 700_000_000, tx_bps: 100_000_000, rx_bytes: 1000, tx_bytes: 200 },
+        { name: 'lan2', up: true, rx_bps: 900_000_000, tx_bps: 150_000_000, rx_bytes: 2000, tx_bytes: 300 },
+        { name: 'lan3', up: true, rx_bps: 500_000_000, tx_bps: 50_000_000, rx_bytes: 500, tx_bytes: 100 },
+      ],
+    },
+  };
+  const agg = aggregateMultiWanTraffic(ovMulti, triWanIfaces);
+  assert.ok(agg, 'must aggregate across all distinct active WAN physical ports');
+  assert.deepEqual(agg.ports, ['pon', 'lan2', 'lan3'], 'must deduplicate pon.10 and pon.30');
+  assert.equal(agg.rx_bps, 2_100_000_000);
+  assert.equal(agg.tx_bps, 300_000_000);
+  assert.equal(agg.rx_bytes, 3500);
+  assert.equal(agg.tx_bytes, 600);
 });

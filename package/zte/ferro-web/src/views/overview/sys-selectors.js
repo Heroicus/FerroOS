@@ -129,6 +129,7 @@ export function pickAllWanSnapshots(wanIfaces, ov) {
     return {
       name: nm,
       device: String(row.device || row.l3_device || ''),
+      configDevice: String(row.config_device || ''),
       up: Boolean(row.up),
       ipv4: String(row.ipaddr || '').trim(),
       ipv6,
@@ -138,6 +139,40 @@ export function pickAllWanSnapshots(wanIfaces, ov) {
       uptime,
     };
   });
+}
+
+export function aggregateMultiWanTraffic(ov, wanIfaces) {
+  const ports = Array.isArray(ov?.home?.ports) ? ov.home.ports : [];
+  if (ports.length < 2) return null;
+  const activeWans = pickAllWanSnapshots(wanIfaces, ov).filter((w) => w && w.up !== false);
+  if (activeWans.length < 2) return null;
+  const portByName = new Map();
+  for (const p of ports) {
+    const nm = String(p?.name || '').trim().toLowerCase();
+    if (nm) portByName.set(nm, p);
+  }
+  const seen = new Set();
+  const matched = [];
+  for (const w of activeWans) {
+    const rawDev = String(w.configDevice || w.device || '').trim();
+    const base = rawDev.split('.')[0].toLowerCase();
+    if (!base || seen.has(base)) continue;
+    const p = portByName.get(base);
+    if (!p || p.up === false) continue;
+    seen.add(base);
+    matched.push(p);
+  }
+  if (matched.length < 2) return null;
+  let rx_bps = 0, tx_bps = 0, rx_bytes = 0, tx_bytes = 0;
+  for (const p of matched) {
+    const rBps = Number(p.rx_bps || 0), tBps = Number(p.tx_bps || 0);
+    const rBytes = Number(p.rx_bytes || 0), tBytes = Number(p.tx_bytes || 0);
+    rx_bps += Number.isFinite(rBps) && rBps > 0 ? rBps : 0;
+    tx_bps += Number.isFinite(tBps) && tBps > 0 ? tBps : 0;
+    rx_bytes += Number.isFinite(rBytes) && rBytes > 0 ? rBytes : 0;
+    tx_bytes += Number.isFinite(tBytes) && tBytes > 0 ? tBytes : 0;
+  }
+  return { rx_bps, tx_bps, rx_bytes, tx_bytes, ports: matched.map((p) => String(p.name || '')) };
 }
 
 export function deriveWifiStatus(ov) {
