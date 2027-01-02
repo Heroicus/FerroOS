@@ -1,4 +1,4 @@
-﻿// SPDX-License-Identifier: GPL-2.0-only
+// SPDX-License-Identifier: GPL-2.0-only
 // NPU Zero-CPU Proxy Tunnel Card, ferro-npu:// URI Import & Node/Carrier Config Modal
 
 import {

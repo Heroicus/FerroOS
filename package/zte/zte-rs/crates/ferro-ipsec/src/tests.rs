@@ -402,7 +402,7 @@ fn group1_rejects_poisoned_or_truncated_remote_feeds_without_mutating_live_files
     poisoned_domains.push_str("dhcp-script=/tmp/evil.sh\n");
     assert!(build_full_cn_domains(
         &poisoned_domains,
-        IpAddr::V4(Ipv4Addr::new(223, 5, 5, 5)),
+        &[IpAddr::V4(Ipv4Addr::new(223, 5, 5, 5))],
         MIN_DOMAINS_FULL_COUNT
     )
     .is_err());
@@ -410,7 +410,7 @@ fn group1_rejects_poisoned_or_truncated_remote_feeds_without_mutating_live_files
     // Compact list below floor (50)
     assert!(build_compact_cn_domains(
         "a.com\nb.com\n",
-        IpAddr::V4(Ipv4Addr::new(223, 5, 5, 5)),
+        &[IpAddr::V4(Ipv4Addr::new(223, 5, 5, 5))],
         MIN_DOMAINS_COMPACT_COUNT
     )
     .is_err());
@@ -1657,7 +1657,7 @@ fn group5_dot_853_ordered_after_china_bypasses_ipv6_dns_filtered_and_compact_cna
     }
     let (rendered_conf, count) = build_compact_cn_domains(
         &raw_list,
-        IpAddr::V4(Ipv4Addr::new(223, 5, 5, 5)),
+        &[IpAddr::V4(Ipv4Addr::new(223, 5, 5, 5))],
         MIN_DOMAINS_COMPACT_COUNT,
     )
     .expect("shipped cn-domains-compact.list must build cleanly");
