@@ -803,6 +803,11 @@ impl BoardCapabilities {
                     matched_board = true;
                     break;
                 }
+                "zte,f7015tv5" | "zte,zxhn-f7015tv5" => {
+                    base = Self::f7015tv5();
+                    matched_board = true;
+                    break;
+                }
                 "bananapi,bpi-r4" | "bananapi_bpi-r4" => {
                     base = Self::bpi_r4();
                     matched_board = true;
@@ -1795,6 +1800,75 @@ impl BoardCapabilities {
         }
     }
 
+    pub fn f7015tv5() -> Self {
+        Self {
+            board_id: "f7015tv5".to_string(),
+            compatible: "zte,f7015tv5".to_string(),
+            model: "ZTE ZXHN F7015TV5".to_string(),
+            board_vid: Some(1),
+            soc_family: "zx279133l",
+            soc_model: "ZX279133L",
+            target: "zte/zx279133",
+            cpu_cores: 2,
+            compat_version: "1.0".to_string(),
+            flash_topology: FlashTopology::SingleUbiNoRescue,
+            supports_automatic_slot_rollback: false,
+            kernel_partition_bytes: KERNEL_PARTITION_BYTES,
+            fit_hard_limit_bytes: FIT_HARD_LIMIT_BYTES,
+            board_maturity: SupportLevel::Supported,
+            ram_mib: 512,
+            flash_mib: 256,
+            ubi_mib: 230,
+            non_cma_ram_mib: 471.44,
+            tcf_pool_mib: 0,
+            cpu_opp_max_mhz: 1000,
+            hw_rate_slots_max: MAX_HW_RATE_SLOTS,
+            slot_33_policy: "reject_default",
+            npu_backend: "zx279133",
+            pe_free_for_wired_offload: 0,
+            crypto_backend: "armv8_ce",
+            usb_wan_d22: SupportLevel::Unsupported,
+            usb_wan_d22_status: UsbWanOffload::UnsupportedPlatformTopology.as_str().to_string(),
+            usb_wan_d22_reason: "no_external_usb_port".to_string(),
+            fttr_uni56: SupportLevel::Unsupported,
+            fttr_vlan_aware_tx: false,
+            fttr_live_onu_verified: false,
+            fttr_matrix: FttrCapabilityMatrix::for_board(FttrBoardId::Unknown(
+                "f7015tv5".to_string(),
+            )),
+            olt_ownership: None,
+            nand_read_only_guard: false,
+            arch: "aarch64",
+            aes_ni: false,
+            has_pon: true,
+            pon_modes: PON_MODES_10G_ASYM,
+            pon_supports_gpon: true,
+            has_fttr: false,
+            fttr_backend: "none",
+            has_wifi: false,
+            pon_netdev: "pon",
+            pon_ifname: "pon",
+            has_sfp_combo: false,
+            has_usb: false,
+            has_fxs: false,
+            panel_led_supported: false,
+            wifi_driver: "none",
+            wifi_offload: "none",
+            wifi_chipset: "none",
+            wifi_standard: "none",
+            wifi_wfo_supported: false,
+            wifi_mlo_supported: false,
+            wifi_woe_supported: false,
+            wifi_woe_ext_desc_32b: false,
+            wifi_mru_supported: false,
+            eth_2p5g_ports: 1,
+            eth_1g_ports: 3,
+            lan_ifnames: LAN_PORTS_QUAD,
+            ports: ports_from_hal(ferro_hal::boards::BOARD_F7015TV5.ports),
+            discovered_nics: Vec::new(),
+        }
+    }
+
     /// Banana Pi BPI-R4 (`MediaTek MT7988A` Filogic 880 · Quad Cortex-A73 @ 1.8 GHz ·
     /// Dual 10G SFP+ · Wi-Fi 7 `mt7996e` + WED Hardware Offload · ARMv8-CE IPsec default).
     pub fn bpi_r4() -> Self {
@@ -2615,6 +2689,7 @@ impl BoardCapabilities {
             "g7615a" => 139,
             "g7715v5" => 115,
             "f7015tv3" => 21,
+            "f7015tv5" => 22,
             "bpi-r4" => 40,
             "bpi-r4-poe" => 41,
             "zenwifi-bt8" => 42,

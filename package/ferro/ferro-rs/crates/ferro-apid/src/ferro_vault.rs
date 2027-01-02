@@ -3581,7 +3581,7 @@ pub fn plan_vault_import(
     } else {
         let target_is_zx_npu = matches!(
             board.board_id.as_str(),
-            "g100s-17n3" | "g100p-17n3-256m" | "g100p-17n6" | "g7715v5" | "f7015tv3"
+            "g100s-17n3" | "g100p-17n3-256m" | "g100p-17n6" | "g7715v5" | "f7015tv3" | "f7015tv5"
         );
         let mut details = Vec::new();
         let mut total_cidrs = 0usize;

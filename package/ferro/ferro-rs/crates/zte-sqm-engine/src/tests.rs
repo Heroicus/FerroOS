@@ -1810,7 +1810,7 @@ fn gn28l96_wrong_or_missing_chip_id_never_programs_luts_even_with_force() {
     let mut blob = vec![0; 1024];
     let crc = crc32_ieee(&blob);
     blob.extend_from_slice(&crc.to_le_bytes());
-    for id in [*b"GN28L95", *b"GN28L97", [0; 7]] {
+    for id in [*b"GN28L95", *b"GN28L98", [0; 7]] {
         let mut chip = MockBosaChip::new(true);
         chip.pages.entry(0xff).or_insert([0; 128])[..7].copy_from_slice(&id);
         assert!(program_gn28l96_bin(&mut chip, &blob, crc, true).is_err());

@@ -29,4 +29,11 @@ define Package/base-files/install-target
 		printf '%s\n' '/etc/firmware/zte/zx279133/mcode_intel.bin' \
 			> $(1)/lib/upgrade/keep.d/zte-npu-firmware; \
 	fi
+	if [ -f "$(TOPDIR)/package/firmware/zte/flies/zx279133l-npu.bin" ]; then \
+		$(INSTALL_DIR) $(1)/etc/firmware/zte/zx279133 $(1)/lib/firmware/zte/zx279133; \
+		$(INSTALL_DATA) $(TOPDIR)/package/firmware/zte/flies/zx279133l-npu.bin \
+			$(1)/etc/firmware/zte/zx279133/mcode_133l.bin; \
+		$(INSTALL_DATA) $(TOPDIR)/package/firmware/zte/flies/zx279133l-npu.bin \
+			$(1)/lib/firmware/zte/zx279133/mcode_133l.bin; \
+	fi
 endef

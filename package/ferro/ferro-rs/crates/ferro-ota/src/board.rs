@@ -405,6 +405,9 @@ pub fn normalize_board(raw: &str) -> String {
         "zte_f7015tv3" | "zte,zxhn-f7015tv3" | "zte_zxhn-f7015tv3" => {
             "zte,f7015tv3".to_string()
         }
+        "zte_f7015tv5" | "zte,zxhn-f7015tv5" | "zte_zxhn-f7015tv5" => {
+            "zte,f7015tv5".to_string()
+        }
         "zte_f7715tv3" => "zte,f7715tv3".to_string(),
         // Preserve Syzygy brick-prevention guard: NEVER normalize zte,g7615-cmcc or zte,hx5-fm1pro.
         "zte,g7615" | "zte_g7615" | "zte,g7615-cu" | "zte_g7615-cu" | "zte,g7615-ct"
@@ -537,6 +540,7 @@ pub fn board_display_label(board: &str) -> &'static str {
         "zte,g100p-17n6" => "ZTE G100P-17N6",
         "zte,g7715v5" => "ZTE ZXHN G7715V5 (256M)",
         "zte,f7015tv3" => "ZTE ZXHN F7015TV3",
+        "zte,f7015tv5" => "ZTE ZXHN F7015TV5 (ZX279133L)",
         "zte,f7715tv3" => "ZTE F7715TV3 (256M)",
         "zte,g7615" => "ZTE ZXHN G7615 (ZX279132)",
         "zte,g7615a" => "ZTE ZXHN G7615A (ZX279132)",
@@ -1342,6 +1346,23 @@ fn infer_compat_version_inner(
                 (
                     None,
                     format!("Unsupported F7015TV3 256M UBI layout (ubi=0x{:08x})", u.size),
+                )
+            }
+        }
+        "zte,f7015tv5" => {
+            let offsets_ok = match (koff, uoff) {
+                (Some(ko), Some(uo)) => ko == 0x0090_0000 && uo == 0x0190_0000,
+                _ => true,
+            };
+            if rescue.is_none() && valid_g100_peb && offsets_ok && u.size == 0x0e60_0000 {
+                (
+                    Some("1.0".to_string()),
+                    "256 MiB SPI-NAND / 230 MiB UBI layout (compat 1.0)".to_string(),
+                )
+            } else {
+                (
+                    None,
+                    format!("Unsupported F7015TV5 256M UBI layout (ubi=0x{:08x})", u.size),
                 )
             }
         }
