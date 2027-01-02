@@ -1,4 +1,4 @@
-﻿// SPDX-License-Identifier: GPL-2.0-only
+// SPDX-License-Identifier: GPL-2.0-only
 //! Host unit and fault-injection test suite covering all 5 required test groups:
 //! 1. Input / Injection Hardening (awk RCE, swanctl injection, remote feed poisoning, floors)
 //! 2. Swanctl & Custom Conf Preservation (vps.conf, multi-conn IPv6, stale-cred delete, pubkey, child SA)
@@ -457,7 +457,7 @@ fn group1_rejects_poisoned_or_truncated_remote_feeds_without_mutating_live_files
         .read("/etc/ipsec-gw/dnsmasq.d/10-cn-domains.conf")
         .contains("server=/site0.com/223.5.5.5"));
     let meta = load_dns_applied_meta(root.path()).unwrap();
-    assert_eq!(meta.cn_dns, vec!["223.5.5.5".to_string()]);
+    assert_eq!(meta.cn_dns, "223.5.5.5");
     assert_eq!(meta.dns_mode, "compact");
 }
 

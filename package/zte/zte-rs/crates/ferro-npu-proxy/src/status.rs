@@ -1,4 +1,4 @@
-﻿// SPDX-License-Identifier: GPL-2.0-only
+// SPDX-License-Identifier: GPL-2.0-only
 //! Live status, ZX279133 NPU ZCAM hardware offload telemetry, runtime heartbeat state,
 //! and unified failover alerts for `ferro-npu-proxy`.
 

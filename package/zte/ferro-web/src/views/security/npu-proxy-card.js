@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-only
+﻿// SPDX-License-Identifier: GPL-2.0-only
 // NPU Zero-CPU Proxy Tunnel Card, ferro-npu:// URI Import & Node/Carrier Config Modal
 
 import {
@@ -9,7 +9,7 @@ import {
   LONG_OPTS, SEC_API, isReplay, errMsg, muted, fmtNum,
   stk, fgrid, rowBox, spread, warn, intRange, sBtn, headB, telGrid, mIn, nIn,
   mkHead, mkField, mkInput, mkSelect, mkSwitch, mkSecret, confirmModal, postAct,
-  validIpv4, validIpv4Cidr,
+  validIpv4, validIpv4Cidr, validIpv6,
 } from './common.js';
 
 const NPU_CARRIERS = [

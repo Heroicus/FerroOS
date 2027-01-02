@@ -1,4 +1,4 @@
-﻿// SPDX-License-Identifier: GPL-2.0-only
+// SPDX-License-Identifier: GPL-2.0-only
 //! Bounded-timeout (`3s`) status telemetry using `nft -t` (terse, zero 11k CIDR dump),
 //! direct debugfs read for ZX279133 BTTL SEC stats, and quote-stripping public IP redaction.
 

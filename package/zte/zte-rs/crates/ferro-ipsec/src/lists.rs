@@ -1,4 +1,4 @@
-﻿// SPDX-License-Identifier: GPL-2.0-only
+// SPDX-License-Identifier: GPL-2.0-only
 //! Pure-Rust GeoIP & China domain list updater (replaces 145L `ipsec-gw-update`).
 //!
 //! Security guarantees:
@@ -379,7 +379,7 @@ pub fn ensure_cn_domains_up_to_date_locked(
     }
 
     let cn_dns: Vec<IpAddr> = cfg.cn_dns.iter().map(|s| parse_single_ip(s, "cn_dns")).collect::<Result<_, _>>()?;
-    let (rendered, _count) = build_domains_for_config(root, cfg, cn_dns, runner)?;
+    let (rendered, _count) = build_domains_for_config(root, cfg, &cn_dns, runner)?;
     let _ = fs::create_dir_all(resolve_root(root, DNSMASQ_CONFDIR));
     atomic_io::write_atomic_str(&target, &rendered, 0o644)
         .map_err(|e| format!("failed writing {}: {e}", target.display()))?;
@@ -470,7 +470,7 @@ pub fn update_lists_locked_with(
         }
 
         let cn_dns: Vec<IpAddr> = cfg.cn_dns.iter().map(|s| parse_single_ip(s, "cn_dns")).collect::<Result<_, _>>()?;
-        let (domains_rendered, domain_count) = build_domains_for_config(root, &cfg, cn_dns, runner)?;
+        let (domains_rendered, domain_count) = build_domains_for_config(root, &cfg, &cn_dns, runner)?;
         let _ = fs::create_dir_all(resolve_root(root, DNSMASQ_CONFDIR));
         let cn_path = resolve_root(root, CN_DOMAINS_CONF);
         let cn_changed = fs::read_to_string(&cn_path).ok().as_deref() != Some(domains_rendered.as_str());
@@ -497,7 +497,7 @@ pub fn update_lists_locked_with(
         (String::new(), 0usize)
     } else {
         let cn_dns: Vec<IpAddr> = cfg.cn_dns.iter().map(|s| parse_single_ip(s, "cn_dns")).collect::<Result<_, _>>()?;
-        build_domains_for_config(root, &cfg, cn_dns, runner)?
+        build_domains_for_config(root, &cfg, &cn_dns, runner)?
     };
 
     // Fetch & strictly validate both IPv4 and IPv6 GeoIP feeds BEFORE touching live files.

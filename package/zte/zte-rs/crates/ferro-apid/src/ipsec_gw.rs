@@ -1,4 +1,4 @@
-﻿// SPDX-License-Identifier: GPL-2.0-only
+// SPDX-License-Identifier: GPL-2.0-only
 //! Hardware-accelerated IPsec split-routing gateway backend
 //! (`GET/POST /api/security/ipsec-gw`).
 //!

@@ -1,4 +1,4 @@
-﻿// SPDX-License-Identifier: GPL-2.0-only
+// SPDX-License-Identifier: GPL-2.0-only
 //! FerroOS Zero-Trust Encrypted Cross-Board Config Migration Vault (`.ferro` Snapshot).
 //!
 //! Enables safe, hardware-agnostic configuration migration across heterogeneous FerroOS boards
@@ -2242,6 +2242,15 @@ fn parse_ipsec_cfg(val: Option<&JsonValue>) -> Result<Option<PortableIpsecGwConf
     } else {
         def.overseas_dns
     };
+    let cn_dns = match opt_str_field(v, "cn_dns")? {
+        Some(s) if !s.trim().is_empty() => s
+            .split(|c: char| matches!(c, ' ' | '\t' | ','))
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+            .map(str::to_string)
+            .collect::<Vec<_>>(),
+        _ => def.cn_dns.clone(),
+    };
 
     Ok(Some(PortableIpsecGwConfig {
         enabled: opt_bool_field(v, "enabled")?.unwrap_or(false),
@@ -2260,7 +2269,7 @@ fn parse_ipsec_cfg(val: Option<&JsonValue>) -> Result<Option<PortableIpsecGwConf
         mss,
         route_mode: opt_str_field(v, "route_mode")?.unwrap_or(def.route_mode),
         dns_mode: opt_str_field(v, "dns_mode")?.unwrap_or(def.dns_mode),
-        cn_dns: vec![opt_str_field(v, "cn_dns")?.unwrap_or_else(|| def.cn_dns.join(" "))],
+        cn_dns,
         overseas_dns,
         block_dot: opt_bool_field(v, "block_dot")?.unwrap_or(def.block_dot),
         force_overseas_ipv4: opt_bool_field(v, "force_overseas_ipv4")?
