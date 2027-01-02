@@ -43,7 +43,7 @@ switch_to_ramfs() {
 	for binary in \
 		/bin/busybox /bin/ash /bin/sh /bin/mount /bin/umount	\
 		pivot_root mount_root reboot sync kill sleep		\
-		md5sum hexdump cat zcat dd tar gzip			\
+		md5sum cmp hexdump cat zcat dd tar gzip			\
 		ls basename find cp mv rm mkdir rmdir mknod touch chmod \
 		'[' printf wc grep awk sed cut sort tail		\
 		mtd partx losetup mkfs.ext4 nandwrite flash_erase	\
@@ -164,7 +164,7 @@ istoreos_show_new_firmware_version() {
 
 IS_UBI_OVERLAY=0
 PLATFORM_RAM_ONLY=0
-grep -qE '^(/dev/ubi|ubi[0-9]) /overlay ubifs' /proc/mounts 2>/dev/null && IS_UBI_OVERLAY=1
+grep -qE '^(/dev/ubi|ubi[0-9])[^ ]* /overlay ubifs' /proc/mounts 2>/dev/null && IS_UBI_OVERLAY=1
 # Shared-volume writers must release /overlay even with a configuration
 # backup; e.g. ubi0:rootfs_data and /dev/ubi0_1 miss the legacy check.
 if type platform_ram_only_upgrade >/dev/null 2>&1 && platform_ram_only_upgrade; then

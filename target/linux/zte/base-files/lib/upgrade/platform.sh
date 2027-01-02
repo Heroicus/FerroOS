@@ -22,7 +22,7 @@
 #         (`rootfs_size>0`, e.g. `initramfs-factory.bin` or Slot A rollback)
 #         flashed to `kernel1` with automatic `ubi0:rootfs` cleanup.
 
-RAMFS_COPY_BIN='zte-fwslot nandwrite nanddump flash_erase sha256sum head /usr/sbin/fw_setenv /usr/sbin/zwrt-env-init-cfg ubiattach ubidetach ubiformat ubimkvol ubirmvol ubirsvol ubiupdatevol ubiblock'
+RAMFS_COPY_BIN='zte-fwslot nandwrite nanddump flash_erase sha256sum cmp head /usr/sbin/fw_setenv /usr/sbin/zwrt-env-init-cfg ubiattach ubidetach ubiformat ubimkvol ubirmvol ubirsvol ubiupdatevol ubiblock'
 
 zte_board_name() {
 	local name
