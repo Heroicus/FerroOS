@@ -1,9 +1,11 @@
-# FerroOS v6.2.0 — 纯 Rust 多平台光猫与万兆硬路由操作系统
+# FerroOS v7.0.3 — 全栈 Rust 通用光猫、硬路由与软路由操作系统
 
 <p align="center">
-  <strong>Zero-LuCI · Pure-Rust Control Plane · Glacier Blue Shadcn UI · 5 大 SoC 家族 / 19 款设备</strong><br/>
-  基于 OpenWrt 25.12.x（Linux 6.12 / 7.3 LTS）深度重构：零依赖 Rust 控制面 <code>zte-core</code>（<code>ferro-apid</code> / <code>zte-ota</code> / <code>ferro-migrate</code> / <code>ferro-ipsec</code>）+ 158 KiB 首屏 Glacier Blue Web 控制台 + 全链路 8 域原子事务回滚。
+  <strong>Zero-LuCI · 5 大 <code>#![no_std]</code> Rust 内核引擎 · Vendor-Neutral Capability OS · 5 大 SoC 家族 / 19 款设备</strong><br/>
+  基于 OpenWrt 25.12.x（Linux 6.12 / 7.3 LTS）深度重构：零依赖 Rust 控制面 <code>zte-core</code>（<code>ferro-apid</code> / <code>zte-ota</code> / <code>ferro-migrate</code> / <code>ferro-mesh</code> / <code>ferro-gate</code> / <code>ferro-ipsec</code>）+ 5 大 Rust 内核数据面引擎 + 空气玻璃桌面与原生 App 级手机 Web 控制台 + 跨平台 0 前端改动自适应。
 </p>
+
+> 开发者移植全新硬件（x86_64 软路由 / ARM 硬路由 / 第三方光猫）请直接参阅权威契约文档：**[`docs/architecture/board-porting-contract.md`](docs/architecture/board-porting-contract.md)**。
 
 ---
 
@@ -11,7 +13,7 @@
 
 | 能力 | 技术实现 | 核心价值 |
 | --- | --- | --- |
-| **Glacier Blue Shadcn 控制台 + 16 件定制工业 SVG** | 零第三方框架 ES2022 + 16 件纯矢量定制 SVG（158 KiB gzip 首屏），按 `BoardCapabilities` 动态门控光口 / FTTR / 无线 / 动态端口背板 | 彻底移除 LuCI，支持多平台自适应 UI；`G100S-17N3` 8 口阳极铝背板零回归 |
+| **空气玻璃桌面 4 层 + 原生手机端 UI** | 零第三方框架 ES2022 + 统一能力层 `lib/caps.js`（197 KiB gzip 首屏），按 `/api/capabilities` 与 `engines_list[]` / `thermal_sensors[]` / `ports[]` 动态驱动全站 9 大域与移动端原生布局 | 彻底移除 LuCI，光猫、Wi-Fi 7 硬路由与多核纯有线 x86_64 软路由共用同一份前端产物，0 行前端改动自适应 |
 | **Ferro MCP（AI 运维协议）** | [`tools/ferro-mcp/`](tools/ferro-mcp/README.md) — 零依赖 Node.js 22 Stdio MCP Server（10 工具 + 6 资源），直连 Claude Desktop / Cursor / Windsurf / OpenClaw | 默认严格只读 + 全链路凭证脱敏（SN/LOID/PSK/Token 零回显）；仅显式 `FERRO_ALLOW_WRITE=1` 才放行受控写操作 |
 | **Ferro Doctor（一键全链路体检）** | `GET /api/ops/doctor` + `GET /api/ops/doctor/bundle`（[`doctor.rs`](package/zte/zte-rs/crates/ferro-apid/src/domains_ops/doctor.rs)） | 12 项硬件/光路/NPU/无线/内存/安全评分（0–100）+ 一键导出已脱敏故障诊断包 |
 | **Ferro Vault（跨硬件加密迁移）** | `POST /api/system/vault/{export,preview,import}`（[`ferro_vault.rs`](package/zte/zte-rs/crates/ferro-apid/src/ferro_vault.rs)） | 纯 Rust AES-256-GCM + PBKDF2-HMAC-SHA256 加密配置包，支持 `G100S → F7015TV3 / G7715V5 / BPI-R4 / NanoPi / x86_64` 跨平台无痛迁徙，自动剥离硬件 MAC/PCIe 路径并接入 90s 原子事务回滚 |
@@ -121,8 +123,10 @@ bash tools/multi-board/run-gcp-multi.sh --help
 
 ## 仓库目录导览
 
-- `package/zte/zte-rs/` — 纯 Rust 多合一控制面工作空间（`ferro-apid`, `zte-ota`, `ferro-migrate`, `ferro-ipsec`, `zte-hal`, `zte-npu-ctl`, `zte-sqm-ctl`, `zte-pon-core`, `zte-core-bin`）
-- `package/zte/ferro-web/` — Glacier Blue Shadcn UI 源码与零依赖 ES2022 构建脚本
+- `package/zte/ferro-kcore/` — 5 大 `#![no_std]` Rust 内核引擎（`ferro-wifi-kcore`, `ferro-npu-kcore`, `ferro-sec-kcore`, `ferro-pon-kcore`, `ferro-fttr-kcore`）
+- `package/zte/zte-rs/` — 纯 Rust 多合一控制面工作空间（`ferro-apid`, `ferro-mesh`, `ferro-gate`, `zte-ota`, `ferro-migrate`, `ferro-ipsec`, `zte-hal`, `zte-npu-ctl`, `zte-sqm-ctl`, `zte-pon-core`, `zte-core-bin`）
+- `package/zte/ferro-web/` — 空气玻璃桌面与原生 App 级手机端 UI 源码（零依赖 ES2022 + 能力驱动层 `src/lib/caps.js`）
+- `docs/architecture/board-porting-contract.md` — 跨平台板级适配与能力契约权威指南
 - `configs/` — 全 19 款设备的独立 OpenWrt 25.12 defconfig（全部强制 Zero-LuCI）
 - `tools/ferro-mcp/` — Ferro MCP AI 运维桥接器（零依赖 Node.js Stdio MCP Server）
 - `tools/multi-board/` — 跨平台构建脚本、统一 OTA manifest 生成器与测试套件
