@@ -16,7 +16,7 @@ pub const CONFIG_PATH: &str = "/etc/config/npu_proxy";
 pub const DEFAULT_DEV_NAME: &str = "npu0";
 pub const DEFAULT_TUNNEL_V4: &str = "10.251.0.2/30";
 pub const DEFAULT_VPS_DNS: &str = "10.251.0.1";
-pub const DEFAULT_CN_DNS: &str = "223.5.5.5";
+pub const DEFAULT_CN_DNS: [&str; 1] = ["223.5.5.5"];
 pub const DEFAULT_UDP_PORT: u16 = 51820;
 pub const DEFAULT_CTRL_PORT: u16 = 51821;
 pub const DEFAULT_ROUTE_TABLE: u32 = 43;
@@ -140,7 +140,7 @@ pub struct NpuProxyConfig {
     pub clash_config_path: String,
     pub clash_vps_group: String,
     pub mihomo_dns_port: u16,
-    pub cn_dns: String,
+    pub cn_dns: Vec<String>,
     pub vps_dns: String,
     pub force_overseas_ipv4: bool,
     pub block_dot: bool,
@@ -175,7 +175,7 @@ impl Default for NpuProxyConfig {
             clash_config_path: DEFAULT_CLASH_CONFIG_PATH.to_string(),
             clash_vps_group: DEFAULT_CLASH_VPS_GROUP.to_string(),
             mihomo_dns_port: DEFAULT_MIHOMO_DNS_PORT,
-            cn_dns: DEFAULT_CN_DNS.to_string(),
+            cn_dns: DEFAULT_CN_DNS.iter().map(|s| (*s).to_string()).collect(),
             vps_dns: DEFAULT_VPS_DNS.to_string(),
             force_overseas_ipv4: true,
             block_dot: true,
@@ -365,8 +365,13 @@ pub fn validate_config(cfg: &NpuProxyConfig) -> Result<(), String> {
             cfg.fallback_mode
         ));
     }
-    if cfg.cn_dns.trim().parse::<IpAddr>().is_err() {
-        return Err(format!("invalid cn_dns '{}'", cfg.cn_dns));
+    if cfg.cn_dns.is_empty() || cfg.cn_dns.len() > 8 {
+        return Err("cn_dns must contain 1..=8 valid IP addresses".to_string());
+    }
+    for ns in &cfg.cn_dns {
+        if ns.trim().parse::<IpAddr>().is_err() {
+            return Err(format!("invalid cn_dns entry '{ns}'"));
+        }
     }
     match cfg.vps_dns.trim().parse::<IpAddr>() {
         Ok(IpAddr::V4(ip4)) if !ip4.is_unspecified() => {}
@@ -568,7 +573,12 @@ pub fn load_config(root: &Path) -> Result<NpuProxyConfig, String> {
         cfg.mihomo_dns_port = p;
     }
     if let Some(c) = pkg.get(&s, "cn_dns").filter(|v| !v.trim().is_empty()) {
-        cfg.cn_dns = c.trim().to_string();
+        cfg.cn_dns = c
+            .trim()
+            .split(|ch: char| matches!(ch, ' ' | '\t' | ','))
+            .filter(|tok| !tok.is_empty())
+            .map(str::to_string)
+            .collect();
     }
     if let Some(v) = pkg.get(&s, "vps_dns").filter(|v| !v.trim().is_empty()) {
         cfg.vps_dns = v.trim().to_string();
@@ -675,7 +685,7 @@ pub fn render_uci_config(root: &Path, cfg: &NpuProxyConfig) -> Result<String, St
     pkg.set(&spec, "clash_config_path", &cfg.clash_config_path);
     pkg.set(&spec, "clash_vps_group", &cfg.clash_vps_group);
     pkg.set(&spec, "mihomo_dns_port", &cfg.mihomo_dns_port.to_string());
-    pkg.set(&spec, "cn_dns", &cfg.cn_dns);
+    pkg.set(&spec, "cn_dns", &cfg.cn_dns.join(" "));
     pkg.set(&spec, "vps_dns", &cfg.vps_dns);
     pkg.set(
         &spec,

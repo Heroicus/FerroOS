@@ -338,7 +338,7 @@ pub fn status_json_with(root: &Path, runner: &dyn CmdRunner) -> Result<JsonValue
             "mihomo_dns_port".to_string(),
             JsonValue::Uint(cfg.mihomo_dns_port as u64),
         ),
-        ("cn_dns".to_string(), JsonValue::Str(cfg.cn_dns.clone())),
+        ("cn_dns".to_string(), JsonValue::Str(cfg.cn_dns.join(" "))),
         ("vps_dns".to_string(), JsonValue::Str(cfg.vps_dns.clone())),
         (
             "force_overseas_ipv4".to_string(),

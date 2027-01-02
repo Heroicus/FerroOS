@@ -731,7 +731,7 @@ pub struct PortableIpsecGwConfig {
     pub mss: u16,
     pub route_mode: String,
     pub dns_mode: String,
-    pub cn_dns: String,
+    pub cn_dns: Vec<String>,
     pub overseas_dns: Vec<String>,
     pub block_dot: bool,
     pub force_overseas_ipv4: bool,
@@ -757,7 +757,7 @@ impl PortableIpsecGwConfig {
             mss: cfg.mss,
             route_mode: cfg.route_mode,
             dns_mode: cfg.dns_mode,
-            cn_dns: cfg.cn_dns,
+            cn_dns: cfg.cn_dns.clone(),
             overseas_dns: cfg.overseas_dns,
             block_dot: cfg.block_dot,
             force_overseas_ipv4: cfg.force_overseas_ipv4,
@@ -992,7 +992,7 @@ impl VaultBundle {
                 w.kv_u64("mss", ig.mss as u64);
                 w.kv_str("route_mode", &ig.route_mode);
                 w.kv_str("dns_mode", &ig.dns_mode);
-                w.kv_str("cn_dns", &ig.cn_dns);
+                w.kv_str("cn_dns", &ig.cn_dns.join(" "));
                 w.key_arr("overseas_dns");
                 for dns in &ig.overseas_dns {
                     w.val_str(dns);
@@ -2242,6 +2242,15 @@ fn parse_ipsec_cfg(val: Option<&JsonValue>) -> Result<Option<PortableIpsecGwConf
     } else {
         def.overseas_dns
     };
+    let cn_dns = match opt_str_field(v, "cn_dns")? {
+        Some(s) if !s.trim().is_empty() => s
+            .split(|c: char| matches!(c, ' ' | '\t' | ','))
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+            .map(str::to_string)
+            .collect::<Vec<_>>(),
+        _ => def.cn_dns.clone(),
+    };
 
     Ok(Some(PortableIpsecGwConfig {
         enabled: opt_bool_field(v, "enabled")?.unwrap_or(false),
@@ -2260,7 +2269,7 @@ fn parse_ipsec_cfg(val: Option<&JsonValue>) -> Result<Option<PortableIpsecGwConf
         mss,
         route_mode: opt_str_field(v, "route_mode")?.unwrap_or(def.route_mode),
         dns_mode: opt_str_field(v, "dns_mode")?.unwrap_or(def.dns_mode),
-        cn_dns: opt_str_field(v, "cn_dns")?.unwrap_or(def.cn_dns),
+        cn_dns,
         overseas_dns,
         block_dot: opt_bool_field(v, "block_dot")?.unwrap_or(def.block_dot),
         force_overseas_ipv4: opt_bool_field(v, "force_overseas_ipv4")?
@@ -3166,7 +3175,7 @@ pub fn plan_vault_import(
         pkg.set(&spec, "mss", &cfg.mss.to_string());
         pkg.set(&spec, "route_mode", &cfg.route_mode);
         pkg.set(&spec, "dns_mode", &cfg.dns_mode);
-        pkg.set(&spec, "cn_dns", &cfg.cn_dns);
+        pkg.set(&spec, "cn_dns", &cfg.cn_dns.join(" "));
         pkg.set(&spec, "overseas_dns", &cfg.overseas_dns.join(" "));
         pkg.set(&spec, "block_dot", if cfg.block_dot { "1" } else { "0" });
         pkg.set(

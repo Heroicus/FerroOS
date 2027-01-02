@@ -273,17 +273,17 @@ fn group1_rejects_awk_backslash_rce_and_dns_injection() {
     let mut cfg = IpsecGwConfig::default();
 
     // Literal two-char `\n` (`0x5c 0x6e`) that bypassed old `has_control_chars` and triggered awk -v RCE!
-    cfg.cn_dns = r"223.5.5.5\ndhcp-script=/tmp/x".to_string();
+    cfg.cn_dns = vec![r"223.5.5.5\ndhcp-script=/tmp/x".to_string()];
     assert!(validate_config(&cfg).is_err());
     assert!(save_config(root.path(), &cfg).is_err());
     assert!(!root.exists("/etc/config/ipsec_gw"));
 
     // Real newline injection
-    cfg.cn_dns = "223.5.5.5\ndhcp-script=/tmp/x".to_string();
+    cfg.cn_dns = vec!["223.5.5.5".to_string(), "dhcp-script=/tmp/x".to_string()];
     assert!(validate_config(&cfg).is_err());
 
     // Malicious overseas_dns with globs, commas, backslash, non-IP
-    cfg.cn_dns = "223.5.5.5".to_string();
+    cfg.cn_dns = vec!["223.5.5.5".to_string()];
     for bad in [
         "1.1.1.1 *",
         "8.8.8.8\\ndhcp-script=/tmp/pwn",
@@ -402,7 +402,7 @@ fn group1_rejects_poisoned_or_truncated_remote_feeds_without_mutating_live_files
     poisoned_domains.push_str("dhcp-script=/tmp/evil.sh\n");
     assert!(build_full_cn_domains(
         &poisoned_domains,
-        IpAddr::V4(Ipv4Addr::new(223, 5, 5, 5)),
+        &[IpAddr::V4(Ipv4Addr::new(223, 5, 5, 5))],
         MIN_DOMAINS_FULL_COUNT
     )
     .is_err());
@@ -410,7 +410,7 @@ fn group1_rejects_poisoned_or_truncated_remote_feeds_without_mutating_live_files
     // Compact list below floor (50)
     assert!(build_compact_cn_domains(
         "a.com\nb.com\n",
-        IpAddr::V4(Ipv4Addr::new(223, 5, 5, 5)),
+        &[IpAddr::V4(Ipv4Addr::new(223, 5, 5, 5))],
         MIN_DOMAINS_COMPACT_COUNT
     )
     .is_err());
@@ -774,7 +774,7 @@ fn group3_global_mode_never_loops_cn_dns_and_dynamic_nft_honors_all_uci_options(
     cfg.mss = 1200;
     cfg.block_dot = false;
     cfg.force_overseas_ipv4 = false;
-    cfg.cn_dns = "223.6.6.6".to_string();
+    cfg.cn_dns = vec!["223.6.6.6".to_string()];
     save_config(root.path(), &cfg).unwrap();
 
     let runner = MockCmdRunner::new();
@@ -1657,7 +1657,7 @@ fn group5_dot_853_ordered_after_china_bypasses_ipv6_dns_filtered_and_compact_cna
     }
     let (rendered_conf, count) = build_compact_cn_domains(
         &raw_list,
-        IpAddr::V4(Ipv4Addr::new(223, 5, 5, 5)),
+        &[IpAddr::V4(Ipv4Addr::new(223, 5, 5, 5))],
         MIN_DOMAINS_COMPACT_COUNT,
     )
     .expect("shipped cn-domains-compact.list must build cleanly");
@@ -1943,7 +1943,7 @@ vps: #3, ESTABLISHED, IKEv2, cccc_i* dddd_r
     // 4. Policy rule withdraw/restore & DNS fail-open/restore never break saved UCI or dns.pre.json!
     let root = TempSysroot::new("g7_failopen_ops");
     let mut cfg = IpsecGwConfig::default();
-    cfg.cn_dns = "223.5.5.5".to_string();
+    cfg.cn_dns = vec!["223.5.5.5".to_string()];
     cfg.overseas_dns = vec!["10.250.0.1".to_string(), "1.1.1.1".to_string()];
     assert_eq!(tunnel_peer_v4(&cfg), Some(Ipv4Addr::new(10, 250, 0, 1)));
     assert!(is_tunnel_subnet_ip("10.250.0.1", &cfg));

@@ -213,7 +213,7 @@ fn render_ipsec_uci_for_cfg(root: &Path, cfg: &IpsecGwConfig) -> Result<String, 
     pkg.set(&spec, "mss", &cfg.mss.to_string());
     pkg.set(&spec, "route_mode", &cfg.route_mode);
     pkg.set(&spec, "dns_mode", &cfg.dns_mode);
-    pkg.set(&spec, "cn_dns", &cfg.cn_dns);
+    pkg.set(&spec, "cn_dns", &cfg.cn_dns.join(" "));
     pkg.set(&spec, "overseas_dns", &cfg.overseas_dns.join(" "));
     pkg.set(&spec, "block_dot", if cfg.block_dot { "1" } else { "0" });
     pkg.set(
@@ -824,15 +824,49 @@ pub fn handle_security_ipsec_gw_post(
             v.to_string()
         };
     }
-    if let Some(v) = match get_str_field(&parsed, "cn_dns", request_id) {
-        Ok(v) => v,
-        Err(r) => return r,
-    } {
-        cfg.cn_dns = if v.is_empty() {
-            DEFAULT_CN_DNS.to_string()
+    if let Some(v) = parsed.get("cn_dns") {
+        if v.is_null() {
+            cfg.cn_dns = DEFAULT_CN_DNS.iter().map(|s| (*s).to_string()).collect();
+        } else if let Some(s) = v.as_str() {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                cfg.cn_dns = DEFAULT_CN_DNS.iter().map(|s| (*s).to_string()).collect();
+            } else {
+                match ferro_ipsec::parse_and_validate_ip_list(trimmed) {
+                    Ok(ips) => cfg.cn_dns = ips.into_iter().map(|ip| ip.to_string()).collect(),
+                    Err(e) => return HttpResponse::error_json(400, "VALIDATION_ERROR", &e, request_id),
+                }
+            }
+        } else if let Some(arr) = v.as_array() {
+            let mut joined = Vec::with_capacity(arr.len());
+            for item in arr {
+                let Some(s) = item.as_str() else {
+                    return HttpResponse::error_json(
+                        400,
+                        "VALIDATION_ERROR",
+                        "invalid cn_dns entry",
+                        request_id,
+                    );
+                };
+                joined.push(s.trim());
+            }
+            let raw_list = joined.join(" ");
+            if raw_list.trim().is_empty() {
+                cfg.cn_dns = DEFAULT_CN_DNS.iter().map(|s| (*s).to_string()).collect();
+            } else {
+                match ferro_ipsec::parse_and_validate_ip_list(&raw_list) {
+                    Ok(ips) => cfg.cn_dns = ips.into_iter().map(|ip| ip.to_string()).collect(),
+                    Err(e) => return HttpResponse::error_json(400, "VALIDATION_ERROR", &e, request_id),
+                }
+            }
         } else {
-            v.to_string()
-        };
+            return HttpResponse::error_json(
+                400,
+                "VALIDATION_ERROR",
+                "invalid cn_dns value",
+                request_id,
+            );
+        }
     }
     if let Some(v) = parsed.get("overseas_dns") {
         if v.is_null() {

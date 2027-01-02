@@ -444,12 +444,42 @@ pub fn handle_security_npu_proxy_post(
             } else if cfg.mihomo_dns_port == 0 {
                 cfg.mihomo_dns_port = DEFAULT_MIHOMO_DNS_PORT;
             }
-            if let Some(v) = parsed.get("cn_dns").and_then(|v| v.as_str()) {
-                cfg.cn_dns = if v.trim().is_empty() {
-                    DEFAULT_CN_DNS.to_string()
+            if let Some(v) = parsed.get("cn_dns") {
+                if v.is_null() {
+                    cfg.cn_dns = DEFAULT_CN_DNS.iter().map(|s| (*s).to_string()).collect();
+                } else if let Some(s) = v.as_str() {
+                    let trimmed = s.trim();
+                    if trimmed.is_empty() {
+                        cfg.cn_dns = DEFAULT_CN_DNS.iter().map(|s| (*s).to_string()).collect();
+                    } else {
+                        cfg.cn_dns = trimmed
+                            .split(|c: char| matches!(c, ' ' | '\t' | ','))
+                            .filter(|tok| !tok.is_empty())
+                            .map(str::to_string)
+                            .collect();
+                    }
+                } else if let Some(arr) = v.as_array() {
+                    let mut joined = Vec::with_capacity(arr.len());
+                    for item in arr {
+                        let Some(s) = item.as_str() else {
+                            return HttpResponse::error_json(
+                                400,
+                                "VALIDATION_ERROR",
+                                "invalid cn_dns entry",
+                                request_id,
+                            );
+                        };
+                        joined.push(s.trim().to_string());
+                    }
+                    cfg.cn_dns = joined.into_iter().filter(|s| !s.is_empty()).collect();
                 } else {
-                    v.trim().to_string()
-                };
+                    return HttpResponse::error_json(
+                        400,
+                        "VALIDATION_ERROR",
+                        "invalid cn_dns value",
+                        request_id,
+                    );
+                }
             }
             if let Some(v) = parsed.get("vps_dns").and_then(|v| v.as_str()) {
                 cfg.vps_dns = if v.trim().is_empty() {

@@ -234,7 +234,7 @@ pub fn render_split_brain_dnsmasq_conf(cfg: &NpuProxyConfig, plan: &SplitBrainPl
         cfg.carrier.as_str(),
         cfg.route_mode,
         cfg.vps_dns,
-        cfg.cn_dns
+        cfg.cn_dns.join(",")
     ));
 
     // 1. NPU-VPS domains: resolve via clean VPS DNS + populate kernel @vps_dyn_v4 nftset!
@@ -265,7 +265,9 @@ pub fn render_split_brain_dnsmasq_conf(cfg: &NpuProxyConfig, plan: &SplitBrainPl
     // 3. Explicit Clash DIRECT domains -> domestic CN DNS + populate kernel @direct_dyn_v4 nftset!
     for dom in &plan.direct_domains {
         if is_valid_rfc1035_domain(dom) {
-            out.push_str(&format!("server=/{dom}/{}\n", cfg.cn_dns));
+            for dns in &cfg.cn_dns {
+                out.push_str(&format!("server=/{dom}/{dns}\n"));
+            }
             out.push_str(&format!(
                 "nftset=/{dom}/4#inet#ferro_npu_proxy#direct_dyn_v4\n"
             ));
@@ -323,9 +325,11 @@ fn sync_cn_domains_dropin(
 
     let mut seen = HashSet::new();
     let mut out = String::with_capacity(16 * 1024);
-    out.push_str(&format!("# CN domains -> {}\n", cfg.cn_dns));
+    out.push_str(&format!("# CN domains -> {}\n", cfg.cn_dns.join(",")));
     if !domain_covered_by_rules("cn", &override_domains) {
-        out.push_str(&format!("server=/cn/{}\n", cfg.cn_dns));
+        for dns in &cfg.cn_dns {
+            out.push_str(&format!("server=/cn/{dns}\n"));
+        }
         seen.insert("cn".to_string());
     }
 
@@ -337,7 +341,9 @@ fn sync_cn_domains_dropin(
         {
             return;
         }
-        out.push_str(&format!("server=/{low}/{}\n", cfg.cn_dns));
+        for dns in &cfg.cn_dns {
+            out.push_str(&format!("server=/{low}/{dns}\n"));
+        }
     };
 
     let src_existing = resolve_root(root, CN_DOMAINS_SRC);
@@ -456,7 +462,8 @@ pub fn apply_failopen_dns_state(
         pkg.delete_option(spec, "confdir");
     }
     pkg.set(spec, "noresolv", "0");
-    pkg.set_list(spec, "server", &[cfg.cn_dns.as_str()]);
+    let cn_refs: Vec<&str> = cfg.cn_dns.iter().map(String::as_str).collect();
+    pkg.set_list(spec, "server", &cn_refs);
     let dirty = pkg
         .save_if_dirty()
         .map_err(|e| format!("failed saving /etc/config/dhcp for fail-open: {e}"))?;
