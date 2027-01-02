@@ -292,6 +292,11 @@ fn run_call_cmd(args: &[String]) -> i32 {
 // Main Daemon `poll(2)` Event Loop
 // ============================================================================
 
+const LEASE_INIT_PHASE_MS: i64 = 200;
+const DRIFT_INIT_PHASE_MS: i64 = 550;
+const LOS_INIT_PHASE_MS: i64 = 900;
+const MAX_HW_INIT_RETRIES: u8 = 5;
+
 struct TimerSchedule {
     poll_due_ms: i64,
     prov_due_ms: Option<i64>,
@@ -299,17 +304,22 @@ struct TimerSchedule {
     drift_due_ms: i64,
     los_due_ms: i64,
     ubus_reconnect_due_ms: i64,
+    hw_retry_due_ms: Option<i64>,
 }
 
 impl TimerSchedule {
     fn new(now_ms: i64) -> Self {
+        // Stagger the three 1 Hz timers (+200ms / +550ms / +900ms) so SPI/sysfs
+        // wakes never align on the same second boundary while keeping the initial
+        // laser lease feed strictly ahead of the 1000ms cadence (5000ms hw lease).
         Self {
             poll_due_ms: now_ms + 1000,
             prov_due_ms: None,
-            lease_due_ms: now_ms + FTTR_LASER_LEASE_FEED_MS,
-            drift_due_ms: now_ms + 1000,
-            los_due_ms: now_ms + FTTR_LOS_SCAN_MS,
+            lease_due_ms: now_ms + LEASE_INIT_PHASE_MS.min(FTTR_LASER_LEASE_FEED_MS),
+            drift_due_ms: now_ms + DRIFT_INIT_PHASE_MS,
+            los_due_ms: now_ms + LOS_INIT_PHASE_MS.min(FTTR_LOS_SCAN_MS),
             ubus_reconnect_due_ms: now_ms + 5000,
+            hw_retry_due_ms: None,
         }
     }
 
@@ -324,6 +334,9 @@ impl TimerSchedule {
         }
         if let Some(r) = ctx.relight_due_ms {
             earliest = earliest.min(r);
+        }
+        if let Some(h) = self.hw_retry_due_ms {
+            earliest = earliest.min(h);
         }
         if !has_ubus {
             earliest = earliest.min(self.ubus_reconnect_due_ms);
@@ -418,12 +431,18 @@ fn run_daemon() -> i32 {
     if let Err(rc) = omci::omci_open(&mut ctx) {
         log_err(&format!("omci_open(mini-olt) failed (-{rc}); OMCI disabled"));
     }
-    let olt_ok = zx201::olt_hw_init(&mut ctx).is_ok();
-    let bosa_ok = bosa::bosa_init(&mut ctx).is_ok();
+    let mut olt_ok = zx201::olt_hw_init(&mut ctx).is_ok();
+    let mut bosa_ok = bosa::bosa_init(&mut ctx).is_ok();
     if olt_ok && bosa_ok && ctx.cfg.enabled && ctx.bosa.calibrated {
-        let _ = zx201::olt_set_laser(&mut ctx, true);
-        ctx.clock.sleep_us(5000);
-        bosa::poll_ddm_and_lut(&mut ctx);
+        if let Err(rc) = zx201::olt_set_laser(&mut ctx, true) {
+            log_err(&format!(
+                "initial laser-on failed (-{rc}); scheduling bounded relight retry"
+            ));
+            ctx.schedule_relight(2000);
+        } else {
+            ctx.clock.sleep_us(5000);
+            bosa::poll_ddm_and_lut(&mut ctx);
+        }
     }
 
     let uds_path = ctx.resolve_path(DEFAULT_UDS_SOCK);
@@ -452,6 +471,10 @@ fn run_daemon() -> i32 {
 
     let now0 = ctx.mono_ms();
     let mut timers = TimerSchedule::new(now0);
+    let mut hw_init_retries: u8 = 0;
+    if !(olt_ok && bosa_ok) {
+        timers.hw_retry_due_ms = Some(now0 + 2000);
+    }
 
     loop {
         let now = ctx.mono_ms();
@@ -508,6 +531,12 @@ fn run_daemon() -> i32 {
         if sig_pipe.drain_triggered() {
             break;
         }
+        if prc < 0 {
+            let err = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+            if err != ferro_sys::libc_ffi::EINTR {
+                ctx.clock.sleep_ms(50);
+            }
+        }
 
         if prc > 0 {
             if (pfds[sig_idx].revents & POLLIN) != 0 && sig_pipe.drain_triggered() {
@@ -542,13 +571,48 @@ fn run_daemon() -> i32 {
 
         let now = ctx.mono_ms();
 
+        // 0. Bounded startup hardware-init retry (avoids silent permanent hw_ready=false
+        //    if miniolt_power PLL or I2C bus was still settling during cold boot)
+        if let Some(due) = timers.hw_retry_due_ms {
+            if now >= due {
+                hw_init_retries = hw_init_retries.saturating_add(1);
+                if !olt_ok {
+                    olt_ok = zx201::olt_hw_init(&mut ctx).is_ok();
+                }
+                if olt_ok && !bosa_ok {
+                    bosa_ok = bosa::bosa_init(&mut ctx).is_ok();
+                }
+                if olt_ok && bosa_ok {
+                    timers.hw_retry_due_ms = None;
+                    if ctx.cfg.enabled && ctx.bosa.calibrated && !ctx.laser_on {
+                        if let Err(rc) = zx201::olt_set_laser(&mut ctx, true) {
+                            log_err(&format!(
+                                "deferred laser-on failed (-{rc}); scheduling relight retry"
+                            ));
+                            ctx.schedule_relight(2000);
+                        } else {
+                            ctx.clock.sleep_us(5000);
+                            bosa::poll_ddm_and_lut(&mut ctx);
+                            timers.poll_due_ms = ctx.mono_ms() + 500;
+                        }
+                    }
+                } else if hw_init_retries < MAX_HW_INIT_RETRIES {
+                    let delay = (2000i64 << (hw_init_retries - 1).min(3)).min(15_000);
+                    timers.hw_retry_due_ms = Some(ctx.mono_ms() + delay);
+                } else {
+                    log_err("hardware init retries exhausted; waiting for reload/restart");
+                    timers.hw_retry_due_ms = None;
+                }
+            }
+        }
+
         // 1. Non-blocking relight completion timer
         if let Some(due) = ctx.relight_due_ms {
             if now >= due {
                 zx201::olt_relight_complete(&mut ctx);
                 ctx.idle_ticks = 0;
                 zx201::sync_datapath_sysfs(&mut ctx, true);
-                timers.poll_due_ms = now + 500;
+                timers.poll_due_ms = ctx.mono_ms() + 500;
             }
         }
 
@@ -648,5 +712,27 @@ pub fn run_cli(args: &[String]) -> i32 {
             eprint!("{USAGE}");
             2
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn timer_schedule_staggers_initial_1hz_phases() {
+        let now = 10_000i64;
+        let sched = TimerSchedule::new(now);
+        assert_eq!(sched.lease_due_ms - now, 200);
+        assert_eq!(sched.drift_due_ms - now, 550);
+        assert_eq!(sched.los_due_ms - now, 900);
+        assert_eq!(sched.poll_due_ms - now, 1000);
+        // Distinct phases prevent whole-second resonance spikes
+        assert_ne!(sched.lease_due_ms, sched.drift_due_ms);
+        assert_ne!(sched.drift_due_ms, sched.los_due_ms);
+        assert_ne!(sched.lease_due_ms, sched.los_due_ms);
+        // Earliest initial wake matches lease feed at +200ms
+        let ctx = FttrContext::live();
+        assert_eq!(sched.next_timeout_ms(now, &ctx, true), 200);
     }
 }

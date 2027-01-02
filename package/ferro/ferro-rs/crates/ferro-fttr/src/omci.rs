@@ -1640,6 +1640,10 @@ fn prov_send(ctx: &mut FttrContext, slot: usize, resend: bool) {
         if ok && ctx.onus[slot].state == OnuState::O5Operation {
             ctx.onus[slot].state = OnuState::OmciSynced;
             ctx.onus[slot].omci_relocks = 0;
+            ctx.relocks_since_sync = 0;
+            ctx.relock_cap_logged = false;
+            ctx.relight_fail_streak = 0;
+            ctx.lease_recover_streak = 0;
             let o = &ctx.onus[slot];
             log_info(&format!(
                 "onu={} SN={} provisioned over OMCI (uni={} veip={} tcont=0x{:x} mib={} vendor={})",

@@ -198,6 +198,7 @@ pub enum BackhaulTier {
     Mesh80211s = 4,
     #[default]
     Unknown = 5,
+    Fttr = 6,
 }
 
 impl BackhaulTier {
@@ -208,6 +209,7 @@ impl BackhaulTier {
             2 => Self::WifiMtkIe,
             3 => Self::L2Tun,
             4 => Self::Mesh80211s,
+            6 => Self::Fttr,
             _ => Self::Unknown,
         }
     }
@@ -219,6 +221,7 @@ impl BackhaulTier {
             Self::WifiMtkIe => "wifi_mtk",
             Self::L2Tun => "l2tun",
             Self::Mesh80211s => "80211s",
+            Self::Fttr => "fttr",
             Self::Unknown => "unknown",
         }
     }
@@ -835,6 +838,8 @@ pub struct IntentIr {
     pub roam_11v: bool,
     pub roam_11r: bool,
     pub mdid: u16,
+    /// WSC RF Bands bitmask (`0`=all bands, `0x01`=2.4G, `0x02`=5G, `0x04`=6G/5GH).
+    pub band_mask: u8,
     pub split_band: bool,
     pub ssid_5g: String,
     pub passphrase_5g: String,
@@ -858,6 +863,7 @@ impl Default for IntentIr {
             roam_11v: true,
             roam_11r: false,
             mdid: 0x5a4d,
+            band_mask: 0,
             split_band: false,
             ssid_5g: String::new(),
             passphrase_5g: String::new(),
@@ -873,8 +879,12 @@ impl IntentIr {
     /// Returns `(ssid, passphrase, akm_mask)` for `band` (`0=2.4G, 1=5G, 2=6G`),
     /// honoring split-band fallback & open/OWE passphrase clearing (exact parity with `zmesh_host_band_cred`).
     pub fn band_cred(&self, band: u8) -> (&str, &str, AkmFlags) {
-        let hi = self.split_band && band >= 1 && !self.ssid_5g.is_empty();
-        let ssid = if hi {
+        let hi = self.split_band
+            && band >= 1
+            && (!self.ssid_5g.is_empty()
+                || !self.passphrase_5g.is_empty()
+                || self.akm_mask_5g.bits() != 0);
+        let ssid = if hi && !self.ssid_5g.is_empty() {
             self.ssid_5g.as_str()
         } else {
             self.ssid.as_str()

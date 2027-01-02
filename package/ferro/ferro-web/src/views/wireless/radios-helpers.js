@@ -261,6 +261,18 @@ export function fix2gCh(raw, country) {
   return { value: fb, adjusted: true, reason: `${country} 地区不支持 2.4G 信道 ${s}，已自动调整为信道 ${fb}。` };
 }
 
+export const DFS_CAC_NOTICE_TEXT =
+  '当前频宽/信道包含 DFS 雷达检测频段，保存或重载后将执行 15–60 秒 DFS CAC 静默检测，期间 5GHz 暂不广播属正常现象（确认窗口已自动延长至 180 秒）。';
+
+export function is5gDfsSelection(channel, htmode, country = 'CN') {
+  const cc = String(country || 'CN').trim().toUpperCase();
+  if (cc === 'PA') return false;
+  const w = widthOf(htmode);
+  if (w >= 160) return true;
+  const n = Number(String(channel ?? '').trim());
+  return Number.isFinite(n) && n >= 52 && n <= 144;
+}
+
 export function fix5gCh(raw, htmode, country = 'CN') {
   const w = widthOf(htmode);
   const cc = String(country || 'CN').toUpperCase();

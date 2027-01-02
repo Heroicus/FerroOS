@@ -1333,11 +1333,70 @@ fn read_kernel_dmesg_klogctl() -> Option<String> {
     None
 }
 
+const SYSTEM_LOGS_DEFAULT_LINES: usize = 200;
+const SYSTEM_LOGS_MAX_LINES: usize = 2000;
+const SYSTEM_LOGS_FULL_MAX_LINES: usize = 10_000;
+const SYSTEM_LOGS_MAX_GREP_BYTES: usize = 128;
+
 pub fn handle_system_logs(
     sysroot: Option<&Path>,
     is_dmesg: bool,
     board: &BoardCapabilities,
 ) -> HttpResponse {
+    handle_system_logs_with_req(None, sysroot, is_dmesg, board)
+}
+
+/// `GET /api/system/logs` and `GET /api/system/dmesg`:
+/// supports `?lines=<1..=2000|all>` (alias `?limit=`), `?full=1`, `?grep=<filter>` (alias `?q=`,
+/// applied strictly *after* credential redaction), and `?download=1` / `?format=text` for
+/// full redacted plain-text export.
+pub fn handle_system_logs_with_req(
+    req: Option<&HttpRequest>,
+    sysroot: Option<&Path>,
+    is_dmesg: bool,
+    board: &BoardCapabilities,
+) -> HttpResponse {
+    let raw_limit_param = req.and_then(|r| r.query_param("lines").or_else(|| r.query_param("limit")));
+    let explicit_full = req
+        .and_then(|r| r.query_param("full"))
+        .is_some_and(|v| matches!(v.trim(), "1" | "true" | "yes"))
+        || raw_limit_param.is_some_and(|v| {
+            let t = v.trim();
+            t.eq_ignore_ascii_case("all") || t.eq_ignore_ascii_case("full")
+        });
+    let download_text = req
+        .and_then(|r| r.query_param("download"))
+        .is_some_and(|v| matches!(v.trim(), "1" | "true" | "yes"))
+        || req
+            .and_then(|r| r.query_param("format"))
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "text" | "txt" | "raw"));
+
+    let full_mode = explicit_full || (download_text && raw_limit_param.is_none());
+    let effective_limit = if full_mode {
+        SYSTEM_LOGS_FULL_MAX_LINES
+    } else {
+        raw_limit_param
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .map(|n| n.clamp(1, SYSTEM_LOGS_MAX_LINES))
+            .unwrap_or(SYSTEM_LOGS_DEFAULT_LINES)
+    };
+
+    let grep_raw = req
+        .and_then(|r| r.query_param_decoded("grep").or_else(|| r.query_param_decoded("q")))
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let grep_filter = grep_raw.map(|mut s| {
+        if s.len() > SYSTEM_LOGS_MAX_GREP_BYTES {
+            let mut cut = SYSTEM_LOGS_MAX_GREP_BYTES;
+            while cut > 0 && !s.is_char_boundary(cut) {
+                cut -= 1;
+            }
+            s.truncate(cut);
+        }
+        s
+    });
+    let grep_lc = grep_filter.as_deref().map(|s| s.to_ascii_lowercase());
+
     let mut raw = String::new();
     let mut found = false;
 
@@ -1351,8 +1410,11 @@ pub fn handle_system_logs(
         if !found {
             let cmd_res = if is_dmesg {
                 crate::live_hw::run_cmd_capture_timeout("dmesg", &[], 3000)
+            } else if full_mode || grep_lc.is_some() {
+                crate::live_hw::run_cmd_capture_timeout("logread", &[], 5000)
             } else {
-                crate::live_hw::run_cmd_capture_timeout("logread", &["-l", "200"], 3000)
+                let lim_str = effective_limit.to_string();
+                crate::live_hw::run_cmd_capture_timeout("logread", &["-l", &lim_str], 4000)
             };
             if let Ok((0, out, _)) = cmd_res {
                 if !out.trim().is_empty() {
@@ -1378,20 +1440,71 @@ pub fn handle_system_logs(
             }
         }
     }
-    let lines: Vec<&str> = raw.lines().collect();
-    let tail_start = lines.len().saturating_sub(200);
+
+    // Always redact BEFORE applying optional `grep` so callers cannot probe redacted secrets.
+    let mut matched: Vec<String> = Vec::new();
+    for line in raw.lines() {
+        let safe = redact_log_line(line);
+        if let Some(ref needle) = grep_lc {
+            if !safe.to_ascii_lowercase().contains(needle.as_str()) {
+                continue;
+            }
+        }
+        matched.push(safe);
+    }
+
+    let total_matched = matched.len();
+    let tail_start = total_matched.saturating_sub(effective_limit);
+    let slice = &matched[tail_start..];
+    let truncated = total_matched > slice.len();
+
+    if download_text {
+        let mut body = slice.join("\n");
+        if !body.is_empty() {
+            body.push('\n');
+        }
+        let filename = if is_dmesg {
+            "ferroos-dmesg.log"
+        } else {
+            "ferroos-syslog.log"
+        };
+        return HttpResponse {
+            status: 200,
+            reason: "OK",
+            content_type: "text/plain; charset=utf-8",
+            body: body.into_bytes(),
+            extra_headers: vec![(
+                "Content-Disposition".to_string(),
+                format!("attachment; filename=\"{filename}\""),
+            )],
+        };
+    }
+
     let receipt = build_read_receipt(
         board,
         found,
         HwProgrammed::NotApplicable,
-        if is_dmesg { "kernel dmesg ring tail" } else { "syslog ring tail" },
+        format!(
+            "{} ({} / {} lines, limit={}{})",
+            if is_dmesg { "kernel dmesg ring" } else { "syslog ring" },
+            slice.len(),
+            total_matched,
+            effective_limit,
+            if full_mode { ", full" } else { "" }
+        ),
     );
-    let mut w = JsonWriter::with_capacity(2048);
+    let mut w = JsonWriter::with_capacity(2048.max(slice.len() * 64));
     w.begin_obj();
     write_board_header(&mut w, board);
+    w.kv_u64("limit", effective_limit as u64);
+    w.kv_u64("returned", slice.len() as u64);
+    w.kv_u64("total_matched", total_matched as u64);
+    w.kv_bool("truncated", truncated);
+    w.kv_bool("full", full_mode);
+    w.kv_str("grep", grep_filter.as_deref().unwrap_or(""));
     w.key_arr("lines");
-    for l in &lines[tail_start..] {
-        w.val_str(&redact_log_line(l));
+    for l in slice {
+        w.val_str(l);
     }
     w.end_arr();
     w.key("receipt");

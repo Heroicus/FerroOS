@@ -1637,3 +1637,774 @@ fn wan_interfaces_get_strips_live_cidr_prefix_and_preserves_static_ip() {
     assert!(body.contains(r#""ipaddr":"192.168.10.1""#), "{body}");
     let _ = fs::remove_dir_all(&dir);
 }
+
+/// Regression: `vlan_id` is part of the public API, but the tag must also reach
+/// `network.<iface>.device` so netifd creates the 802.1q subinterface. The UI
+/// composes `<base>.<vid>` itself, but a direct API caller sending
+/// `device=pon0, vlan_id=820` used to silently lose the tag.
+#[test]
+fn wan_save_persists_vlan_id_into_device_name() {
+    let dir = temp_dir("wan_vlan_dev");
+    let sys = dir.join("sys");
+    let tx = dir.join("tx");
+    fs::create_dir_all(sys.join("etc/config")).unwrap();
+    fs::create_dir_all(sys.join("sys/class/net/pon0")).unwrap();
+    fs::create_dir_all(sys.join("sys/class/net/lan1")).unwrap();
+    fs::create_dir_all(&tx).unwrap();
+    fs::write(
+        sys.join("etc/config/network"),
+        "config device\n\toption name 'br-lan'\n\toption type 'bridge'\n\tlist ports 'lan1'\n\n"
+            .to_string()
+            + "config interface 'lan'\n\toption device 'br-lan'\n\toption proto 'static'\n"
+            + "\toption ipaddr '192.168.1.1'\n\toption netmask '255.255.255.0'\n"
+            + "config interface 'wan'\n\toption device 'pon0'\n\toption proto 'pppoe'\n",
+    )
+    .unwrap();
+    let board = BoardCapabilities::pt1570_r10_4ge();
+
+    let r = handle_wan_interfaces_set_with_sysroot(
+        &make_req(
+            r#"{"action":"save","name":"wan","proto":"pppoe","device":"pon0","vlan_id":820}"#,
+        ),
+        Some(&sys),
+        &dir,
+        &board,
+        "vlan-dev",
+    );
+    assert_eq!(r.status, 200, "{}", resp_body(&r));
+
+    let pkg = ferro_common::uci::UciPackage::load(&sys, "network").unwrap();
+    assert_eq!(
+        pkg.get("wan", "device"),
+        Some("pon0.820"),
+        "vlan_id must be folded into the device name",
+    );
+
+    // An already-tagged device name must not be double-tagged.
+    let r2 = handle_wan_interfaces_set_with_sysroot(
+        &make_req(
+            r#"{"action":"save","name":"wan","proto":"pppoe","device":"pon0.820","vlan_id":820}"#,
+        ),
+        Some(&sys),
+        &dir,
+        &board,
+        "vlan-dev-2",
+    );
+    assert_eq!(r2.status, 200, "{}", resp_body(&r2));
+    let pkg2 = ferro_common::uci::UciPackage::load(&sys, "network").unwrap();
+    assert_eq!(pkg2.get("wan", "device"), Some("pon0.820"));
+
+    // vlan_id=0 means untagged: keep the base device.
+    let r3 = handle_wan_interfaces_set_with_sysroot(
+        &make_req(
+            r#"{"action":"save","name":"wan","proto":"pppoe","device":"pon0","vlan_id":0}"#,
+        ),
+        Some(&sys),
+        &dir,
+        &board,
+        "vlan-dev-3",
+    );
+    assert_eq!(r3.status, 200, "{}", resp_body(&r3));
+    let pkg3 = ferro_common::uci::UciPackage::load(&sys, "network").unwrap();
+    assert_eq!(pkg3.get("wan", "device"), Some("pon0"));
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// `device=""` still means "clear the binding" even when a `vlan_id` is supplied, and
+/// the composed `<device>.<vid>` name is validated before any state is written -- an
+/// over-long name or an `@alias` would save fine and leave the WAN without a device.
+#[test]
+fn wan_save_validates_composed_vlan_device_and_keeps_explicit_clear() {
+    let dir = temp_dir("wan_vlan_validation");
+    let sys = dir.join("sys");
+    let tx = dir.join("tx");
+    fs::create_dir_all(sys.join("etc/config")).unwrap();
+    fs::create_dir_all(&tx).unwrap();
+    fs::write(
+        sys.join("etc/config/network"),
+        "config device\n\toption name 'br-lan'\n\toption type 'bridge'\n\tlist ports 'lan1'\n\n"
+            .to_string()
+            + "config interface 'lan'\n\toption device 'br-lan'\n\toption proto 'static'\n"
+            + "\toption ipaddr '192.168.1.1'\n\toption netmask '255.255.255.0'\n"
+            + "config interface 'wan'\n\toption device 'pon0.820'\n\toption proto 'pppoe'\n",
+    )
+    .unwrap();
+    let board = BoardCapabilities::pt1570_r10_4ge();
+
+    // Empty device = clear. The tag must not resurrect a binding the caller cleared.
+    let r_clear = handle_wan_interfaces_set_with_sysroot(
+        &make_req(r#"{"action":"save","name":"wan","proto":"pppoe","device":"","vlan_id":820}"#),
+        Some(&sys),
+        &dir,
+        &board,
+        "vlan-clear",
+    );
+    assert_eq!(r_clear.status, 200, "{}", resp_body(&r_clear));
+    let pkg = ferro_common::uci::UciPackage::load(&sys, "network").unwrap();
+    assert_eq!(
+        pkg.get("wan", "device"),
+        None,
+        "empty device must clear the binding instead of writing `.820`"
+    );
+
+    // A 12-byte base name grows past IFNAMSIZ-1 (15) once the tag is appended.
+    let r_long = handle_wan_interfaces_set_with_sysroot(
+        &make_req(
+            r#"{"action":"save","name":"wan","proto":"pppoe","device":"abcdefghijkl","vlan_id":820}"#,
+        ),
+        Some(&sys),
+        &dir,
+        &board,
+        "vlan-long",
+    );
+    assert_eq!(r_long.status, 400, "{}", resp_body(&r_long));
+    assert!(resp_body(&r_long).contains("exceeds 15 bytes"), "{}", resp_body(&r_long));
+
+    // `@wan` denotes a logical interface, so `@wan.820` would not be a VLAN on `wan`.
+    let r_alias = handle_wan_interfaces_set_with_sysroot(
+        &make_req(r#"{"action":"save","name":"wan","proto":"pppoe","device":"@wan","vlan_id":820}"#),
+        Some(&sys),
+        &dir,
+        &board,
+        "vlan-alias",
+    );
+    assert_eq!(r_alias.status, 400, "{}", resp_body(&r_alias));
+    assert!(resp_body(&r_alias).contains("@interface alias"), "{}", resp_body(&r_alias));
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn issue69_p1a_disabled_wan_start_redial_returns_409_not_502() {
+    let dir = temp_dir("issue69_p1a_disabled");
+    let sys = dir.join("sys");
+    let tx = dir.join("tx");
+    fs::create_dir_all(sys.join("etc/config")).unwrap();
+    fs::create_dir_all(&tx).unwrap();
+    fs::write(
+        sys.join("etc/config/network"),
+        "\
+config device
+\toption name 'br-lan'
+\toption type 'bridge'
+\tlist ports 'lan1'
+
+config interface 'lan'
+\toption device 'br-lan'
+\toption proto 'static'
+\toption ipaddr '192.168.10.1'
+\toption netmask '255.255.255.0'
+
+config interface 'wan1'
+\toption device 'mv0'
+\toption proto 'pppoe'
+\toption username 'cu_user'
+\toption disabled '1'
+",
+    )
+    .unwrap();
+    let board = BoardCapabilities::g100p_17n6();
+
+    for act in ["start", "redial", "restart"] {
+        let resp = handle_wan_interfaces_set_with_sysroot(
+            &make_req(&format!(r#"{{"action":"{act}","name":"wan1"}}"#)),
+            Some(&sys),
+            &tx,
+            &board,
+            "p1a-dis",
+        );
+        assert_eq!(resp.status, 409, "act={act}: {}", resp_body(&resp));
+        let b = resp_body(&resp);
+        assert!(b.contains("INTERFACE_DISABLED"), "{b}");
+        assert!(b.contains("disabled=1"), "{b}");
+        assert!(!b.contains("UBUS_APPLY_ERROR"), "{b}");
+    }
+
+    // Re-enabling wan1 (`disabled=0`) allows start/redial again
+    fs::write(
+        sys.join("etc/config/network"),
+        "\
+config device
+\toption name 'br-lan'
+\toption type 'bridge'
+\tlist ports 'lan1'
+
+config interface 'lan'
+\toption device 'br-lan'
+\toption proto 'static'
+\toption ipaddr '192.168.10.1'
+\toption netmask '255.255.255.0'
+
+config interface 'wan1'
+\toption device 'mv0'
+\toption proto 'pppoe'
+\toption username 'cu_user'
+\toption disabled '0'
+",
+    )
+    .unwrap();
+    for act in ["start", "redial"] {
+        let resp = handle_wan_interfaces_set_with_sysroot(
+            &make_req(&format!(r#"{{"action":"{act}","name":"wan1"}}"#)),
+            Some(&sys),
+            &tx,
+            &board,
+            "p1a-en",
+        );
+        assert_eq!(resp.status, 200, "act={act}: {}", resp_body(&resp));
+    }
+
+    // ubus Not found classifier maps exit 4 to 409 INTERFACE_DISABLED / 404 / 409 INTERFACE_NOT_LOADED
+    let not_loaded = super::dial::classify_ubus_iface_error(
+        Some(&sys),
+        false,
+        "wan1",
+        "network.interface.wan1",
+        "up",
+        "UBUS_APPLY_ERROR",
+        4,
+        "Command failed: Not found\n",
+        "p1a-cls",
+    );
+    assert_eq!(not_loaded.status, 409, "{}", resp_body(&not_loaded));
+    assert!(resp_body(&not_loaded).contains("INTERFACE_NOT_LOADED"));
+
+    let missing = super::dial::classify_ubus_iface_error(
+        Some(&sys),
+        false,
+        "wan_ghost",
+        "network.interface.wan_ghost",
+        "up",
+        "UBUS_APPLY_ERROR",
+        4,
+        "Command failed: Not found\n",
+        "p1a-miss",
+    );
+    assert_eq!(missing.status, 404, "{}", resp_body(&missing));
+    assert!(resp_body(&missing).contains("INTERFACE_NOT_FOUND"));
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn issue69_p1b_macvlan_pins_stable_mac_iface_macaddr_syncs_and_409_guides_user() {
+    let dir = temp_dir("issue69_p1b_mac");
+    let sys = dir.join("sys");
+    let tx = dir.join("tx");
+    fs::create_dir_all(sys.join("etc/config")).unwrap();
+    for p in ["lan1", "pon", "pon.88", "eth1"] {
+        fs::create_dir_all(sys.join(format!("sys/class/net/{p}"))).unwrap();
+    }
+    fs::write(sys.join("sys/class/net/pon/address"), "10:22:33:44:55:66\n").unwrap();
+    fs::write(sys.join("sys/class/net/pon.88/address"), "10:22:33:44:55:66\n").unwrap();
+    fs::create_dir_all(&tx).unwrap();
+    let net_path = sys.join("etc/config/network");
+    fs::write(
+        &net_path,
+        "\
+config device
+\toption name 'br-lan'
+\toption type 'bridge'
+\tlist ports 'lan1'
+
+config interface 'lan'
+\toption device 'br-lan'
+\toption proto 'static'
+\toption ipaddr '192.168.10.1'
+\toption netmask '255.255.255.0'
+
+config interface 'wan_eth'
+\toption device 'eth1'
+\toption proto 'dhcp'
+",
+    )
+    .unwrap();
+    let board = BoardCapabilities::g100p_17n6();
+
+    // 1. Creating macvlan without explicit macaddr pins a deterministic LAA unicast MAC in UCI
+    let cr = handle_wan_interfaces_set_with_sysroot(
+        &make_req(r#"{"action":"create_device","name":"mv0","type":"macvlan","ifname":"pon.88","mode":"vepa"}"#),
+        Some(&sys),
+        &tx,
+        &board,
+        "p1b-cr",
+    );
+    assert_eq!(cr.status, 200, "{}", resp_body(&cr));
+    let auto_mac = extract_json_string(&resp_body(&cr), "macaddr").expect("auto macaddr");
+    let auto_bytes = parse_mac_str(&auto_mac).expect("valid mac");
+    assert_eq!(auto_bytes[0] & 0x03, 0x02, "must be LAA unicast: {auto_mac}");
+    assert_ne!(auto_mac, "10:22:33:44:55:66");
+    let uci_after_cr = fs::read_to_string(&net_path).unwrap();
+    assert!(uci_after_cr.contains(&format!("option macaddr '{auto_mac}'")), "{uci_after_cr}");
+
+    // 2. Binding active PPPoE WAN `wan1` to `mv0` with custom `macaddr` propagates to `config device mv0`
+    let cr_wan = handle_wan_interfaces_set_with_sysroot(
+        &make_req(
+            r#"{"action":"create","name":"wan1","proto":"pppoe","device":"mv0","username":"u1","macaddr":"02:aa:bb:cc:dd:11"}"#,
+        ),
+        Some(&sys),
+        &tx,
+        &board,
+        "p1b-wan1",
+    );
+    assert_eq!(cr_wan.status, 200, "{}", resp_body(&cr_wan));
+    let wb = resp_body(&cr_wan);
+    assert!(wb.contains(r#""macaddr_synced_device":"mv0""#), "{wb}");
+    assert!(wb.contains(r#""macaddr_applied_to_device":true"#), "{wb}");
+    let uci_after_wan = fs::read_to_string(&net_path).unwrap();
+    assert!(uci_after_wan.contains("option macaddr '02:aa:bb:cc:dd:11'"), "{uci_after_wan}");
+    // Confirm pending tx so subsequent save_device runs cleanly
+    if let Some(tid) = extract_json_string(&wb, "tx_id") {
+        assert_eq!(
+            handle_wan_interfaces_set_with_sysroot(
+                &make_req(&format!(r#"{{"action":"confirm_tx","tx_id":"{tid}"}}"#)),
+                Some(&sys),
+                &tx,
+                &board,
+                "p1b-cf1",
+            )
+            .status,
+            200
+        );
+    }
+
+    // 3. Active PPPoE-bound `mv0` macvlan MUST be editable via save_device (under 90s Class A tx), NOT 409 PROTECTED_DEVICE!
+    let mv_edit = handle_wan_interfaces_set_with_sysroot(
+        &make_req(r#"{"action":"save_device","name":"mv0","macaddr":"02:aa:bb:cc:dd:22"}"#),
+        Some(&sys),
+        &tx,
+        &board,
+        "p1b-mv-edit",
+    );
+    assert_eq!(mv_edit.status, 200, "{}", resp_body(&mv_edit));
+    let mvb = resp_body(&mv_edit);
+    assert!(mvb.contains(r#""confirm_required":true"#), "{mvb}");
+    if let Some(tid) = extract_json_string(&mvb, "tx_id") {
+        assert_eq!(
+            handle_wan_interfaces_set_with_sysroot(
+                &make_req(&format!(r#"{{"action":"confirm_tx","tx_id":"{tid}"}}"#)),
+                Some(&sys),
+                &tx,
+                &board,
+                "p1b-cf2",
+            )
+            .status,
+            200
+        );
+    }
+    assert!(fs::read_to_string(&net_path).unwrap().contains("option macaddr '02:aa:bb:cc:dd:22'"));
+
+    // 4. Editing `wan1` with macaddr on a hard-managed parent (`pon.88`) does NOT mutate pon.88 and returns actionable note
+    let pon_wan = handle_wan_interfaces_set_with_sysroot(
+        &make_req(
+            r#"{"action":"create","name":"wan2","proto":"pppoe","device":"pon.88","username":"u2","macaddr":"02:11:22:33:44:99"}"#,
+        ),
+        Some(&sys),
+        &tx,
+        &board,
+        "p1b-pon-wan",
+    );
+    assert_eq!(pon_wan.status, 200, "{}", resp_body(&pon_wan));
+    let pb = resp_body(&pon_wan);
+    assert!(pb.contains(r#""macaddr_applied_to_device":false"#), "{pb}");
+    assert!(pb.contains("MAC VLAN"), "{pb}");
+    if let Some(tid) = extract_json_string(&pb, "tx_id") {
+        let _ = handle_wan_interfaces_set_with_sysroot(
+            &make_req(&format!(r#"{{"action":"confirm_tx","tx_id":"{tid}"}}"#)),
+            Some(&sys),
+            &tx,
+            &board,
+            "p1b-cf3",
+        );
+    }
+
+    // 5. Editing physical active WAN port `eth1` returns 409 PROTECTED_DEVICE with actionable guidance mentioning `disabled=1` & `action=stop`
+    let eth1_err = handle_wan_interfaces_set_with_sysroot(
+        &make_req(r#"{"action":"save_device","name":"eth1","macaddr":"02:11:22:33:44:55"}"#),
+        Some(&sys),
+        &tx,
+        &board,
+        "p1b-eth1",
+    );
+    assert_eq!(eth1_err.status, 409, "{}", resp_body(&eth1_err));
+    let eb = resp_body(&eth1_err);
+    assert!(eb.contains("PROTECTED_DEVICE"), "{eb}");
+    assert!(eb.contains("wan_eth") && eb.contains("disabled=1") && eb.contains("action=stop"), "{eb}");
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn issue69_p1c_pppd_options_allowlist_blocks_norelease_and_dangerous_options() {
+    use super::dial::{is_valid_pppd_options, validate_pppd_options};
+
+    // Valid OpenWrt pppd 2.5.x options
+    for good in [
+        "",
+        "debug",
+        "debug kdebug 1 lcp-echo-interval 20 lcp-echo-failure 3 lcp-echo-adaptive",
+        "mtu 1492 mru 1492 maxfail 0 holdoff 5 persist",
+        "nopersist usepeerdns noaccomp nopcomp novj novjccomp noipv6 defaultroute",
+        "nodefaultroute replacedefaultroute nodetach noauth refuse-pap require-chap",
+        "ipcp-accept-local ipcp-accept-remote ipv6cp-use-ipaddr ipv6 ,",
+        "ms-dns 223.5.5.5 host-uniq 01020304 unit 1",
+    ] {
+        assert!(
+            is_valid_pppd_options(good),
+            "expected valid pppd_options '{good}', got {:?}",
+            validate_pppd_options(good)
+        );
+    }
+
+    // Invalid / unsupported / dangerous options
+    for bad in [
+        "norelease",
+        "debug norelease",
+        "plugin /tmp/evil.so",
+        "pty /bin/sh",
+        "connect /tmp/run.sh",
+        "disconnect /tmp/run.sh",
+        "init /tmp/init.sh",
+        "file /etc/shadow",
+        "call myisp",
+        "logfile /tmp/p.log",
+        "debug;id",
+        "debug $(id)",
+        "mtu 99999",
+        "mtu abc",
+        "mtu",
+        "ms-dns not-an-ip",
+        "../etc/passwd",
+        "show-password",
+    ] {
+        assert!(
+            !is_valid_pppd_options(bad),
+            "expected invalid pppd_options '{bad}' to be rejected"
+        );
+    }
+
+    // HTTP save & tx_schema both reject `norelease` with clear Chinese error
+    let dir = temp_dir("issue69_p1c_pppd");
+    let sys = dir.join("sys");
+    let tx = dir.join("tx");
+    fs::create_dir_all(sys.join("etc/config")).unwrap();
+    fs::create_dir_all(&tx).unwrap();
+    fs::write(
+        sys.join("etc/config/network"),
+        "config device\n\toption name 'br-lan'\n\toption type 'bridge'\n\tlist ports 'lan1'\n\n\
+         config interface 'lan'\n\toption device 'br-lan'\n\toption proto 'static'\n\toption ipaddr '192.168.10.1'\n\n\
+         config interface 'wan'\n\toption device 'pon.41'\n\toption proto 'pppoe'\n\toption username 'u'\n",
+    )
+    .unwrap();
+    let board = BoardCapabilities::g100p_17n6();
+
+    let resp = handle_wan_interfaces_set_with_sysroot(
+        &make_req(r#"{"action":"save","name":"wan","proto":"pppoe","pppd_options":"norelease"}"#),
+        Some(&sys),
+        &tx,
+        &board,
+        "p1c-nr",
+    );
+    assert_eq!(resp.status, 400, "{}", resp_body(&resp));
+    assert!(resp_body(&resp).contains("norelease"), "{}", resp_body(&resp));
+
+    let bad_schema_raw = "config device\n\toption name 'br-lan'\n\toption type 'bridge'\n\tlist ports 'lan1'\n\n\
+         config interface 'lan'\n\toption device 'br-lan'\n\toption proto 'static'\n\toption ipaddr '192.168.10.1'\n\n\
+         config interface 'wan'\n\toption device 'pon.41'\n\toption proto 'pppoe'\n\toption pppd_options 'norelease'\n";
+    let schema_res = crate::infra::tx_schema::validate_network_uci(
+        &[crate::infra::tx::TxFileChange::uci(
+            "network",
+            "/etc/config/network",
+            bad_schema_raw,
+            0,
+        )],
+        Some(&sys),
+    );
+    assert!(schema_res.is_err(), "tx_schema must also reject invalid pppd_options");
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn issue69_p2a_wan_save_rejects_uncreatable_vlan_and_missing_device() {
+    let dir = temp_dir("issue69_p2a_dev");
+    let sys = dir.join("sys");
+    let tx = dir.join("tx");
+    fs::create_dir_all(sys.join("etc/config")).unwrap();
+    for d in ["lan1", "lan3", "pon"] {
+        fs::create_dir_all(sys.join(format!("sys/class/net/{d}"))).unwrap();
+    }
+    fs::create_dir_all(&tx).unwrap();
+    fs::write(
+        sys.join("etc/config/network"),
+        "\
+config device
+\toption name 'br-lan'
+\toption type 'bridge'
+\tlist ports 'lan1'
+
+config interface 'lan'
+\toption device 'br-lan'
+\toption proto 'static'
+\toption ipaddr '192.168.10.1'
+\toption netmask '255.255.255.0'
+",
+    )
+    .unwrap();
+    let board = BoardCapabilities::g100p_17n6();
+
+    // 1. `pon.88` does NOT exist in /sys/class/net and `pon` has can_be_parent=false -> 400 INVALID_DEVICE
+    let bad_pon = handle_wan_interfaces_set_with_sysroot(
+        &make_req(r#"{"action":"create","name":"wan1","proto":"pppoe","device":"pon.88","username":"u1"}"#),
+        Some(&sys),
+        &tx,
+        &board,
+        "p2a-pon88",
+    );
+    assert_eq!(bad_pon.status, 400, "{}", resp_body(&bad_pon));
+    let b1 = resp_body(&bad_pon);
+    assert!(b1.contains("INVALID_DEVICE") && b1.contains("can_be_parent=false"), "{b1}");
+
+    // 2. Nonexistent parent `ghost0.88` and nonexistent flat device `ghost0` -> 400 INVALID_DEVICE
+    for dev in ["ghost0.88", "ghost0", "@nonexistent"] {
+        let bad = handle_wan_interfaces_set_with_sysroot(
+            &make_req(&format!(
+                r#"{{"action":"create","name":"wan1","proto":"dhcp","device":"{dev}"}}"#
+            )),
+            Some(&sys),
+            &tx,
+            &board,
+            "p2a-ghost",
+        );
+        assert_eq!(bad.status, 400, "dev={dev}: {}", resp_body(&bad));
+        assert!(resp_body(&bad).contains("INVALID_DEVICE"), "{}", resp_body(&bad));
+    }
+
+    // 3. Valid parent (`lan3`, can_be_parent=true) -> `lan3.88` succeeds
+    let ok_lan_vlan = handle_wan_interfaces_set_with_sysroot(
+        &make_req(r#"{"action":"create","name":"wan1","proto":"dhcp","device":"lan3.88"}"#),
+        Some(&sys),
+        &tx,
+        &board,
+        "p2a-ok-lan3",
+    );
+    assert_eq!(ok_lan_vlan.status, 200, "{}", resp_body(&ok_lan_vlan));
+    if let Some(tid) = extract_json_string(&resp_body(&ok_lan_vlan), "tx_id") {
+        let _ = handle_wan_interfaces_set_with_sysroot(
+            &make_req(&format!(r#"{{"action":"confirm_tx","tx_id":"{tid}"}}"#)),
+            Some(&sys),
+            &tx,
+            &board,
+            "p2a-cf1",
+        );
+    }
+
+    // 4. Once `/sys/class/net/pon.88` actually exists (e.g. OLT-created), binding `pon.88` succeeds
+    fs::create_dir_all(sys.join("sys/class/net/pon.88")).unwrap();
+    let ok_pon_exists = handle_wan_interfaces_set_with_sysroot(
+        &make_req(r#"{"action":"create","name":"wan2","proto":"pppoe","device":"pon.88","username":"u2"}"#),
+        Some(&sys),
+        &tx,
+        &board,
+        "p2a-ok-pon88",
+    );
+    assert_eq!(ok_pon_exists.status, 200, "{}", resp_body(&ok_pon_exists));
+    if let Some(tid) = extract_json_string(&resp_body(&ok_pon_exists), "tx_id") {
+        let _ = handle_wan_interfaces_set_with_sysroot(
+            &make_req(&format!(r#"{{"action":"confirm_tx","tx_id":"{tid}"}}"#)),
+            Some(&sys),
+            &tx,
+            &board,
+            "p2a-cf2",
+        );
+    }
+
+    // 5. Audit #2369 P1-1 regression: active physical Ethernet WAN port (`lan1`) MUST still allow
+    //    adding/changing VLAN on existing `wan` (`lan1` -> `lan1.41`) AND sibling VLAN WAN (`lan1.42`).
+    let eth_dir = temp_dir("issue69_p2a_eth_vlan");
+    let eth_sys = eth_dir.join("sys");
+    let eth_tx = eth_dir.join("tx");
+    fs::create_dir_all(eth_sys.join("etc/config")).unwrap();
+    for d in ["lan1", "lan2", "eth1"] {
+        fs::create_dir_all(eth_sys.join(format!("sys/class/net/{d}"))).unwrap();
+    }
+    fs::create_dir_all(&eth_tx).unwrap();
+    fs::write(
+        eth_sys.join("etc/config/network"),
+        "\
+config device
+\toption name 'br-lan'
+\toption type 'bridge'
+\tlist ports 'lan2'
+
+config interface 'lan'
+\toption device 'br-lan'
+\toption proto 'static'
+\toption ipaddr '192.168.10.1'
+\toption netmask '255.255.255.0'
+
+config interface 'wan'
+\toption device 'lan1'
+\toption proto 'pppoe'
+\toption username 'u1'
+",
+    )
+    .unwrap();
+    let ok_retag = handle_wan_interfaces_set_with_sysroot(
+        &make_req(r#"{"action":"save","name":"wan","proto":"pppoe","device":"lan1","vlan_id":41,"username":"u1"}"#),
+        Some(&eth_sys),
+        &eth_tx,
+        &board,
+        "p2a-retag",
+    );
+    assert_eq!(ok_retag.status, 200, "active eth WAN must allow adding VLAN: {}", resp_body(&ok_retag));
+    if let Some(tid) = extract_json_string(&resp_body(&ok_retag), "tx_id") {
+        let _ = handle_wan_interfaces_set_with_sysroot(
+            &make_req(&format!(r#"{{"action":"confirm_tx","tx_id":"{tid}"}}"#)),
+            Some(&eth_sys),
+            &eth_tx,
+            &board,
+            "p2a-eth-cf1",
+        );
+    }
+    let ok_sibling = handle_wan_interfaces_set_with_sysroot(
+        &make_req(r#"{"action":"create","name":"wan2","proto":"pppoe","device":"lan1.42","username":"u2"}"#),
+        Some(&eth_sys),
+        &eth_tx,
+        &board,
+        "p2a-sib",
+    );
+    assert_eq!(ok_sibling.status, 200, "sibling VLAN WAN on active eth WAN port must succeed: {}", resp_body(&ok_sibling));
+    let _ = fs::remove_dir_all(&eth_dir);
+
+    // 6. Audit #2369 P1-1 regression: Realtek Taurus `pon0` (with `/sys/class/net/pon0` present)
+    //    MUST allow creating `pon0.<vid>` even before netifd creates `pon0.820`.
+    let taurus_dir = temp_dir("issue69_p2a_taurus_pon0");
+    let taurus_sys = taurus_dir.join("sys");
+    let taurus_tx = taurus_dir.join("tx");
+    fs::create_dir_all(taurus_sys.join("etc/config")).unwrap();
+    for d in ["pon0", "lan1"] {
+        fs::create_dir_all(taurus_sys.join(format!("sys/class/net/{d}"))).unwrap();
+    }
+    fs::create_dir_all(&taurus_tx).unwrap();
+    fs::write(
+        taurus_sys.join("etc/config/network"),
+        "\
+config device
+\toption name 'br-lan'
+\toption type 'bridge'
+\tlist ports 'lan1'
+
+config interface 'lan'
+\toption device 'br-lan'
+\toption proto 'static'
+\toption ipaddr '192.168.1.1'
+\toption netmask '255.255.255.0'
+
+config interface 'wan'
+\toption device 'pon0'
+\toption proto 'pppoe'
+\toption username 'u_taurus'
+",
+    )
+    .unwrap();
+    let taurus = BoardCapabilities::pt1570_r10_4ge();
+    let ok_taurus = handle_wan_interfaces_set_with_sysroot(
+        &make_req(r#"{"action":"save","name":"wan","proto":"pppoe","device":"pon0","vlan_id":820,"username":"u_taurus"}"#),
+        Some(&taurus_sys),
+        &taurus_tx,
+        &taurus,
+        "p2a-taurus",
+    );
+    assert_eq!(ok_taurus.status, 200, "Taurus pon0.820 must succeed under live sysfs: {}", resp_body(&ok_taurus));
+    let _ = fs::remove_dir_all(&taurus_dir);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn issue69_ipv6_auto_without_wan6_companion_warns_on_1_and_skips_fe80_shadowing() {
+    let dir = temp_dir("issue69_ipv6_auto_semantics");
+    let sys = dir.join("sys");
+    let tx = dir.join("tx");
+    fs::create_dir_all(sys.join("etc/config")).unwrap();
+    fs::create_dir_all(sys.join("sys/class/net/lan1")).unwrap();
+    fs::create_dir_all(sys.join("sys/class/net/pon.41")).unwrap();
+    fs::create_dir_all(sys.join("sys/class/net/pppoe-wan")).unwrap();
+    fs::create_dir_all(&tx).unwrap();
+    fs::write(
+        sys.join("etc/config/network"),
+        "config device\n\toption name 'br-lan'\n\toption type 'bridge'\n\tlist ports 'lan1'\n\n\
+         config interface 'lan'\n\toption device 'br-lan'\n\toption proto 'static'\n\toption ipaddr '192.168.10.1'\n\toption netmask '255.255.255.0'\n\toption ip6assign '60'\n\n\
+         config interface 'wan'\n\toption device 'pon.41'\n\toption proto 'pppoe'\n\toption username 'ct_user'\n",
+    )
+    .unwrap();
+    fs::write(
+        sys.join("etc/config/firewall"),
+        "config zone\n\toption name 'wan'\n\tlist network 'wan'\n",
+    )
+    .unwrap();
+
+    let board = BoardCapabilities::g100s_17n3();
+
+    // 1. Saving PPPoE `wan` with no static `wan6` companion and omitted ipv6 -> MUST persist 'auto' (never '1')
+    let r_auto = handle_wan_interfaces_set_with_sysroot(
+        &make_req(r#"{"action":"save","name":"wan","proto":"pppoe","device":"pon.41","username":"ct_user"}"#),
+        Some(&sys),
+        &tx,
+        &board,
+        "i69-v6-1",
+    );
+    assert_eq!(r_auto.status, 200, "{}", resp_body(&r_auto));
+    let b_auto = resp_body(&r_auto);
+    assert!(b_auto.contains(r#""has_v6_companion":false"#), "{b_auto}");
+    assert!(!b_auto.contains("ipv6_mode_warning"), "{b_auto}");
+    let pkg1 = ferro_common::uci::UciPackage::load(&sys, "network").unwrap();
+    assert_eq!(pkg1.get("wan", "ipv6"), Some("auto"));
+
+    // 2. Explicit ipv6='1' without static `wan6` companion emits clear warning in both POST & GET
+    let r_one = handle_wan_interfaces_set_with_sysroot(
+        &make_req(r#"{"action":"save","name":"wan","proto":"pppoe","device":"pon.41","username":"ct_user","ipv6":"1"}"#),
+        Some(&sys),
+        &tx,
+        &board,
+        "i69-v6-2",
+    );
+    assert_eq!(r_one.status, 200, "{}", resp_body(&r_one));
+    let b_one = resp_body(&r_one);
+    assert!(
+        b_one.contains("ipv6_mode_warning") && b_one.contains("wan_6"),
+        "expected warning when ipv6='1' without wan6 companion: {b_one}"
+    );
+
+    // 3. GET /api/wan/interfaces must NOT let ubus link-local `fe80::` shadow global RA `live_ipv6`
+    let ubus_dump = r#"{"interface":[
+        {"interface":"wan","up":true,"proto":"pppoe","device":"pon.41","l3_device":"pppoe-wan",
+         "ipv4-address":[{"address":"100.64.9.9","mask":32}],
+         "ipv6-address":[{"address":"fe80::1234:5678","mask":128}]}
+    ]}"#;
+    let ubus_map = parse_ubus_interface_dump(ubus_dump);
+    let mut live_addrs = BTreeMap::new();
+    live_addrs.insert(
+        "pppoe-wan".to_string(),
+        crate::live_hw::LiveIfaceAddr {
+            ipv4: "100.64.9.9/32".to_string(),
+            ipv6: "2408:8207:1122:3344::9/64".to_string(),
+            gateway: "100.64.0.1".to_string(),
+        },
+    );
+    let get_resp = render_wan_interfaces_get_with_addrs(Some(&sys), &board, &ubus_map, &live_addrs);
+    assert_eq!(get_resp.status, 200);
+    let get_b = resp_body(&get_resp);
+    assert!(
+        get_b.contains(r#""ipv6addr":"2408:8207:1122:3344::9/64""#),
+        "global kernel RA IPv6 must not be shadowed by ubus fe80:: link-local: {get_b}"
+    );
+    assert!(
+        get_b.contains(r#""has_v6_companion":false"#) && get_b.contains("ipv6_mode_warning"),
+        "GET must expose companion flag and ipv6_mode_warning: {get_b}"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}

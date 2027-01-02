@@ -1225,16 +1225,29 @@ pub fn handle_traffic_limits_delete(
 // ---------------------------------------------------------------------------
 
 pub fn handle_wan_multiwan(sysroot: Option<&Path>, board: &BoardCapabilities) -> HttpResponse {
+    let ubus_map = crate::domains_net::fetch_live_ubus_interfaces(sysroot);
+    let live_addrs = crate::live_hw::fetch_live_iface_addrs(sysroot);
+    render_wan_multiwan(sysroot, board, &ubus_map, &live_addrs)
+}
+
+pub(crate) fn render_wan_multiwan(
+    sysroot: Option<&Path>,
+    board: &BoardCapabilities,
+    ubus_map: &std::collections::BTreeMap<String, crate::domains_net::UbusIfaceStatus>,
+    live_addrs: &std::collections::BTreeMap<String, crate::live_hw::LiveIfaceAddr>,
+) -> HttpResponse {
     let phys = wan_collect_phys(sysroot);
     let usb = probe_usb_wan_offload(sysroot);
-    let ubus_map = crate::domains_net::fetch_live_ubus_interfaces(sysroot);
     let now_ms = monotonic_ms();
 
     // Parse UCI `/etc/config/network` WAN interfaces into canonical logical line records
     let net_path = resolve_in_sysroot(sysroot, "/etc/config/network");
-    let net_pkg = fs::read_to_string(&net_path)
-        .ok()
-        .map(|t| ferro_sys::uci::UciPackage::parse(&t));
+    let net_raw = fs::read_to_string(&net_path).ok();
+    let net_pkg = net_raw.as_deref().map(ferro_sys::uci::UciPackage::parse);
+    let net_doc = net_raw
+        .as_deref()
+        .map(crate::wan_mode::UciDocument::parse)
+        .unwrap_or_default();
 
     let receipt = Receipt5D {
         config_saved: true,
@@ -1363,6 +1376,116 @@ pub fn handle_wan_multiwan(sysroot: Option<&Path>, board: &BoardCapabilities) ->
                 .map(|a| a.split('/').next().unwrap_or(a).to_string())
                 .or_else(|| sec.get("ipaddr").filter(|s| !s.is_empty()).map(|s| s.to_string()))
                 .unwrap_or_default();
+            // Aggregate global IPv6 address & PD prefixes from dynamic `<name>_6`, static `@<name>`
+            // `dhcpv6` companions (e.g. `wan6`), `<name>6`, primary `ubus`, and kernel `live_addrs`,
+            // strictly filtering out link-local `fe80::` addresses.
+            let mut v6_companion_names: Vec<String> = Vec::new();
+            let dyn_v6_name = format!("{name}_6");
+            if ubus_map.contains_key(&dyn_v6_name) {
+                v6_companion_names.push(dyn_v6_name);
+            }
+            let at_target = format!("@{name}");
+            for csec in &pkg.sections {
+                if csec.stype != "interface" {
+                    continue;
+                }
+                let Some(cname) = csec.name.as_deref() else {
+                    continue;
+                };
+                if cname == name || csec.get("proto") != Some("dhcpv6") {
+                    continue;
+                }
+                if matches!(csec.get("disabled"), Some("1" | "true" | "yes" | "on")) {
+                    continue;
+                }
+                if csec.get("device").or_else(|| csec.get("ifname")) == Some(at_target.as_str())
+                    && !v6_companion_names.iter().any(|x| x == cname)
+                {
+                    v6_companion_names.push(cname.to_string());
+                }
+            }
+            let suffixed_v6 = format!("{name}6");
+            if !v6_companion_names.iter().any(|x| x == &suffixed_v6) {
+                if let Some(cu) = ubus_map.get(&suffixed_v6) {
+                    if cu.proto == "dhcpv6" || !cu.ipv6_pd.is_empty() || !cu.ipv6_addresses.is_empty() {
+                        v6_companion_names.push(suffixed_v6);
+                    }
+                }
+            }
+            let mut v6_prefix_cands: Vec<&str> = Vec::new();
+            let mut v6_addr_cands: Vec<&str> = Vec::new();
+            let mut v6_source = String::new();
+            for cname in &v6_companion_names {
+                if let Some(cu) = ubus_map.get(cname) {
+                    let has_pfx = !crate::domains_net::collect_preferred_ipv6_prefixes(
+                        cu.ipv6_pd.iter().map(String::as_str),
+                    )
+                    .is_empty();
+                    let has_addr = !crate::domains_net::pick_preferred_ipv6(
+                        cu.ipv6_addresses.iter().map(String::as_str),
+                        false,
+                    )
+                    .is_empty();
+                    if v6_source.is_empty() && (has_pfx || has_addr) {
+                        v6_source = cname.clone();
+                    }
+                    for p in &cu.ipv6_pd {
+                        v6_prefix_cands.push(p.as_str());
+                    }
+                    for a in &cu.ipv6_addresses {
+                        v6_addr_cands.push(a.as_str());
+                    }
+                }
+            }
+            if let Some(u) = ubus_st {
+                for p in &u.ipv6_pd {
+                    v6_prefix_cands.push(p.as_str());
+                }
+                for a in &u.ipv6_addresses {
+                    v6_addr_cands.push(a.as_str());
+                }
+            }
+            if let Some(cfg_ip6) = sec.get("ip6addr").filter(|s| !s.is_empty()) {
+                v6_addr_cands.push(cfg_ip6);
+            }
+            let ppp_live_dev = format!("pppoe-{name}");
+            let mut live_dev_cands: Vec<&str> = Vec::new();
+            if let Some(u) = ubus_st {
+                if !u.l3_device.is_empty() {
+                    live_dev_cands.push(u.l3_device.as_str());
+                }
+                if !u.device.is_empty() && !live_dev_cands.contains(&u.device.as_str()) {
+                    live_dev_cands.push(u.device.as_str());
+                }
+            }
+            if proto == "pppoe" && !live_dev_cands.contains(&ppp_live_dev.as_str()) {
+                live_dev_cands.push(ppp_live_dev.as_str());
+            }
+            if !live_dev_cands.contains(&dev) {
+                live_dev_cands.push(dev);
+            }
+            for ldev in live_dev_cands {
+                if let Some(la) = live_addrs.get(ldev) {
+                    if !la.ipv6.trim().is_empty() {
+                        v6_addr_cands.push(la.ipv6.trim());
+                    }
+                }
+            }
+            let ipv6_prefixes = crate::domains_net::collect_preferred_ipv6_prefixes(v6_prefix_cands);
+            let ipv6_pd = ipv6_prefixes.join(", ");
+            let ipv6addr = crate::domains_net::pick_preferred_ipv6(v6_addr_cands, false);
+            if v6_source.is_empty() && (!ipv6_prefixes.is_empty() || !ipv6addr.is_empty()) {
+                v6_source = name.to_string();
+            }
+            let has_v6_companion =
+                crate::domains_net::has_active_static_dhcpv6_companion(&net_doc, name);
+            let cfg_ipv6 = sec.get("ipv6").unwrap_or("");
+            let ipv6_mode_warning = crate::domains_net::pppoe_ipv6_mode_warning(
+                proto,
+                cfg_ipv6,
+                has_v6_companion,
+                name,
+            );
             let gateway = ubus_st
                 .filter(|u| !u.gateway.is_empty())
                 .map(|u| u.gateway.clone())
@@ -1401,6 +1524,14 @@ pub fn handle_wan_multiwan(sysroot: Option<&Path>, board: &BoardCapabilities) ->
             w.kv_bool("auto", auto);
             w.kv_str("ip", &ip);
             w.kv_str("ipv4", &ip);
+            w.kv_str("ipv6addr", &ipv6addr);
+            w.kv_str("ipv6_pd", &ipv6_pd);
+            w.key_arr("ipv6_prefixes");
+            for pfx in &ipv6_prefixes {
+                w.val_str(pfx);
+            }
+            w.end_arr();
+            w.kv_str("ipv6_source", &v6_source);
             w.kv_str("netmask", sec.get("netmask").unwrap_or(""));
             w.kv_str("gateway", &gateway);
             match uptime {
@@ -1410,7 +1541,9 @@ pub fn handle_wan_multiwan(sysroot: Option<&Path>, board: &BoardCapabilities) ->
             w.kv_str("username", username);
             w.kv_bool("has_password", has_password);
             w.kv_str("keepalive", sec.get("keepalive").unwrap_or(""));
-            w.kv_str("ipv6", sec.get("ipv6").unwrap_or(""));
+            w.kv_str("ipv6", cfg_ipv6);
+            w.kv_bool("has_v6_companion", has_v6_companion);
+            w.kv_str("ipv6_mode_warning", &ipv6_mode_warning);
             w.key_arr("errors");
             if let Some(u) = ubus_st {
                 for err in &u.errors {
@@ -2101,6 +2234,7 @@ fn build_zte_fttrd_olt_live_json(raw_ubus: &str) -> Option<String> {
         rate_limit_us_kbps: u64,
         rate_limit_ds_kbps: u64,
         online: bool,
+        omci_ready_hint: Option<bool>,
         blocked: bool,
         state: String,
         distance_m: Option<f64>,
@@ -2149,6 +2283,7 @@ fn build_zte_fttrd_olt_live_json(raw_ubus: &str) -> Option<String> {
             let rate_limit_us_kbps = extract_top_json_u64(obj, "rate_limit_us_kbps").unwrap_or(0);
             let rate_limit_ds_kbps = extract_top_json_u64(obj, "rate_limit_ds_kbps").unwrap_or(0);
             let online = extract_top_json_bool_flex(obj, "online").unwrap_or(false);
+            let omci_ready_hint = extract_top_json_bool_flex(obj, "omci_ready");
             let blocked = extract_top_json_bool_flex(obj, "blocked").unwrap_or(false);
             let state = extract_top_json_string(obj, "state").unwrap_or_else(|| {
                 if blocked {
@@ -2251,6 +2386,7 @@ fn build_zte_fttrd_olt_live_json(raw_ubus: &str) -> Option<String> {
                 rate_limit_us_kbps,
                 rate_limit_ds_kbps,
                 online,
+                omci_ready_hint,
                 blocked,
                 state,
                 distance_m,
@@ -2267,13 +2403,37 @@ fn build_zte_fttrd_olt_live_json(raw_ubus: &str) -> Option<String> {
         }
     }
 
+    let has_valid_omcc_ver = |v: &OmccVer| -> bool {
+        match v {
+            OmccVer::Num(n) => *n > 0,
+            OmccVer::Str(s) => {
+                let t = s.trim();
+                !t.is_empty()
+                    && t != "0"
+                    && !t.eq_ignore_ascii_case("0x0")
+                    && !t.eq_ignore_ascii_case("0x00")
+            }
+            OmccVer::None => false,
+        }
+    };
+    let is_onu_omci_bridged = |o: &ParsedFttrOnu| -> bool {
+        if !o.online || o.blocked {
+            return false;
+        }
+        if o.omci_ready_hint == Some(true) {
+            return true;
+        }
+        o.state.eq_ignore_ascii_case("OMCI_SYNCED")
+            || has_valid_omcc_ver(&o.omcc_ver)
+            || o.mib_me_count > 0
+            || !o.unis.is_empty()
+    };
+
     let online_count = extract_top_json_u64(trimmed, "online_count")
         .unwrap_or_else(|| onus.iter().filter(|o| o.online && !o.blocked).count() as u64);
     let bridged_count = onus
         .iter()
-        .filter(|o| {
-            o.online && !o.blocked && (o.data_gem > 0 || !o.unis.is_empty() || o.state == "online")
-        })
+        .filter(|o| is_onu_omci_bridged(o))
         .count() as u64;
     let first_olt_rx = onus
         .iter()
@@ -2311,10 +2471,17 @@ fn build_zte_fttrd_olt_live_json(raw_ubus: &str) -> Option<String> {
         } else {
             ""
         };
+        let omci_ready = is_onu_omci_bridged(o);
         let status_zh = if o.blocked {
             "已拦截"
-        } else if o.online {
+        } else if omci_ready {
             "在线已桥接"
+        } else if o.online {
+            "物理测距 O5 · 等待 OMCI 建链"
+        } else if o.state.eq_ignore_ascii_case("O4_RANGING")
+            || o.state.eq_ignore_ascii_case("O3_SERIAL")
+        {
+            "测距发现中"
         } else {
             "离线"
         };
@@ -2353,6 +2520,8 @@ fn build_zte_fttrd_olt_live_json(raw_ubus: &str) -> Option<String> {
         w.kv_u64("rate_limit_us_kbps", o.rate_limit_us_kbps);
         w.kv_u64("rate_limit_ds_kbps", o.rate_limit_ds_kbps);
         w.kv_bool("online", o.online);
+        w.kv_bool("omci_ready", omci_ready);
+        w.kv_bool("bridged", omci_ready);
         w.kv_bool("blocked", o.blocked);
         w.kv_str("state", &o.state);
         w.kv_str("状态", status_zh);
@@ -5363,6 +5532,109 @@ mod tests {
     }
 
     #[test]
+    fn issue69_multiwan_aggregates_wan_6_ipv6_pd_and_filters_link_local() {
+        let dir = PathBuf::from(format!(
+            "/tmp/fa4_be_i69_mwan_v6_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("etc/config")).unwrap();
+        fs::write(
+            dir.join("etc/config/network"),
+            "config interface 'wan'\n\toption proto 'pppoe'\n\toption device 'pon.41'\n\toption ipv6 '1'\n\n\
+             config interface 'wan2'\n\toption proto 'pppoe'\n\toption device 'lan1.42'\n\toption ipv6 '1'\n\n\
+             config interface 'wan2_v6'\n\toption proto 'dhcpv6'\n\toption device '@wan2'\n",
+        )
+        .unwrap();
+
+        let mut ubus_map = std::collections::BTreeMap::new();
+        ubus_map.insert(
+            "wan".to_string(),
+            crate::domains_net::UbusIfaceStatus {
+                up: true,
+                proto: "pppoe".to_string(),
+                device: "pon.41".to_string(),
+                l3_device: "pppoe-wan".to_string(),
+                ipv4_addresses: vec!["116.228.1.2/32".to_string()],
+                ipv6_addresses: vec!["fe80::cafe:babe/128".to_string()],
+                ..Default::default()
+            },
+        );
+        ubus_map.insert(
+            "wan_6".to_string(),
+            crate::domains_net::UbusIfaceStatus {
+                up: true,
+                proto: "dhcpv6".to_string(),
+                device: "pppoe-wan".to_string(),
+                l3_device: "pppoe-wan".to_string(),
+                ipv6_addresses: vec!["2408:8207:100::1/128".to_string()],
+                ipv6_pd: vec!["2408:8207:100:2000::/56".to_string()],
+                ..Default::default()
+            },
+        );
+        ubus_map.insert(
+            "wan2".to_string(),
+            crate::domains_net::UbusIfaceStatus {
+                up: true,
+                proto: "pppoe".to_string(),
+                device: "lan1.42".to_string(),
+                l3_device: "pppoe-wan2".to_string(),
+                ipv4_addresses: vec!["203.0.113.5/32".to_string()],
+                ipv6_addresses: vec!["fe80::1/128".to_string()],
+                ..Default::default()
+            },
+        );
+        ubus_map.insert(
+            "wan2_v6".to_string(),
+            crate::domains_net::UbusIfaceStatus {
+                up: true,
+                proto: "dhcpv6".to_string(),
+                device: "@wan2".to_string(),
+                l3_device: "pppoe-wan2".to_string(),
+                ipv6_pd: vec!["240e:390:200::/60".to_string()],
+                ..Default::default()
+            },
+        );
+
+        let mut live_addrs = std::collections::BTreeMap::new();
+        live_addrs.insert(
+            "pppoe-wan2".to_string(),
+            crate::live_hw::LiveIfaceAddr {
+                ipv4: "203.0.113.5/32".to_string(),
+                ipv6: "240e:390:200::9/64".to_string(),
+                gateway: "203.0.113.1".to_string(),
+            },
+        );
+
+        let board = BoardCapabilities::g100s_17n3();
+        let resp = render_wan_multiwan(Some(&dir), &board, &ubus_map, &live_addrs);
+        assert_eq!(resp.status, 200);
+        let body = String::from_utf8_lossy(&resp.body);
+        assert!(!body.contains("fe80::"), "multiwan lines must filter out link-local fe80:: : {body}");
+        assert!(body.contains(r#""ipv6_pd":"2408:8207:100:2000::/56""#), "{body}");
+        assert!(body.contains(r#""ipv6addr":"2408:8207:100::1/128""#), "{body}");
+        assert!(body.contains(r#""ipv6_source":"wan_6""#), "{body}");
+        assert!(body.contains(r#""ipv6_pd":"240e:390:200::/60""#), "{body}");
+        assert!(body.contains(r#""ipv6addr":"240e:390:200::9/64""#), "{body}");
+        assert!(body.contains(r#""ipv6_source":"wan2_v6""#), "{body}");
+        // `wan` has ipv6='1' without static `wan6` -> warning populated; `wan2` has `wan2_v6` -> no warning
+        assert!(
+            body.contains(r#""has_v6_companion":false"#) && body.contains("wan_6"),
+            "{body}"
+        );
+        assert!(
+            body.contains(r#""has_v6_companion":true,"ipv6_mode_warning":"""#),
+            "{body}"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn tx_endpoints_route_native_net_tx() {
         let dir = PathBuf::from(format!("/tmp/fa4_be_tx_bind_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
@@ -5608,13 +5880,43 @@ mod tests {
         // 3. Real olt_rx_dbm (-17.4) is preserved with olt_rx_supported: true
         fs::write(
             dir.join("tmp/zte_fttr_status.json"),
-            r#"{"hw_ready":true,"laser_on":true,"calibrated":true,"online_count":1,"onus":[{"onu_id":1,"sn":"ZTEG11223344","online":true,"olt_rx_dbm":-17.4,"onu_rx_dbm":-16.2,"onu_tx_dbm":2.1}]}"#,
+            r#"{"hw_ready":true,"laser_on":true,"calibrated":true,"online_count":1,"onus":[{"onu_id":1,"sn":"ZTEG11223344","online":true,"olt_rx_supported":true,"olt_rx_dbm":-17.4,"onu_rx_dbm":-16.2,"onu_tx_dbm":2.1}]}"#,
         )
         .unwrap();
         let resp_real = handle_fttr_status(Some(&dir), &board);
         let b_real = String::from_utf8_lossy(&resp_real.body);
         assert!(b_real.contains(r#""olt_rx_dbm":-17.40,"olt_rx_supported":true"#), "{b_real}");
         assert!(b_real.contains(r#""接收光功率dBm":-17.40,"接收光功率已采样":true"#), "{b_real}");
+
+        // 4. Transient O5 without OMCI provisioning (mib_me_count=0, omcc_ver=0, unis=[])
+        //    MUST NOT falsely report "在线已桥接" or increment bridged_count.
+        fs::write(
+            dir.join("tmp/zte_fttr_status.json"),
+            r#"{"hw_ready":true,"laser_on":true,"calibrated":true,"online_count":1,"onus":[{"onu_id":0,"sn":"ZTEG00000022","online":true,"blocked":false,"state":"O5_OPERATION","omcc_ver":0,"mib_me_count":0,"data_gem":256,"unis":[]}]}"#,
+        )
+        .unwrap();
+        let resp_o5_only = handle_fttr_status(Some(&dir), &board);
+        let b_o5 = String::from_utf8_lossy(&resp_o5_only.body);
+        assert!(
+            b_o5.contains(r#""状态":"物理测距 O5 · 等待 OMCI 建链""#),
+            "transient O5 without OMCI must show waiting status: {b_o5}"
+        );
+        assert!(!b_o5.contains(r#""状态":"在线已桥接""#), "{b_o5}");
+        assert!(b_o5.contains(r#""omci_ready":false"#), "{b_o5}");
+        assert!(b_o5.contains(r#""已完成桥接下发数":0"#), "{b_o5}");
+
+        // 5. Once OMCI provisioning completes (OMCI_SYNCED / omcc_ver>0 / mib_me_count>0),
+        //    status transitions cleanly to "在线已桥接" and bridged_count == 1.
+        fs::write(
+            dir.join("tmp/zte_fttr_status.json"),
+            r#"{"hw_ready":true,"laser_on":true,"calibrated":true,"online_count":1,"onus":[{"onu_id":0,"sn":"ZTEG00000022","online":true,"blocked":false,"state":"OMCI_SYNCED","omcc_ver":160,"mib_me_count":12,"data_gem":256,"unis":[]}]}"#,
+        )
+        .unwrap();
+        let resp_synced = handle_fttr_status(Some(&dir), &board);
+        let b_synced = String::from_utf8_lossy(&resp_synced.body);
+        assert!(b_synced.contains(r#""状态":"在线已桥接""#), "{b_synced}");
+        assert!(b_synced.contains(r#""omci_ready":true"#), "{b_synced}");
+        assert!(b_synced.contains(r#""已完成桥接下发数":1"#), "{b_synced}");
 
         let _ = fs::remove_dir_all(&dir);
     }

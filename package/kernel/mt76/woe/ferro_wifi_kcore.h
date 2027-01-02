@@ -728,6 +728,9 @@ int32_t ferro_wifi_ps_commit_op(struct ferro_wifi_ctx *ctx, uint8_t vport,
 				struct fwk_ps_action *out_action);
 bool ferro_wifi_ps_earliest_due_us(const struct ferro_wifi_ctx *ctx,
 				   uint64_t now_us, uint64_t *out_due_us);
+bool ferro_wifi_ps_peer_due_us(const struct ferro_wifi_ctx *ctx,
+			       uint8_t vport, uint64_t now_us,
+			       uint64_t *out_due_us);
 void ferro_wifi_ps_stop_for_ser(struct ferro_wifi_ctx *ctx,
 				uint32_t new_ser_epoch);
 void ferro_wifi_ps_resume_after_ser(struct ferro_wifi_ctx *ctx,

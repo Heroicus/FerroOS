@@ -7,15 +7,15 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream, T
 use std::os::raw::{c_int, c_void};
 use std::os::unix::io::{AsRawFd, FromRawFd};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::thread;
 use std::time::Duration;
 
 use ferro_common::tx::resolve_sysroot_path;
 use ferro_sys::libc_ffi::{
-    self, monotonic_ms, poll, pollfd, realtime_sec, signal, POLLIN, SIGHUP, SIGINT, SIGPIPE,
-    SIGTERM, SIG_IGN,
+    self, monotonic_ms, poll, pollfd, realtime_sec, signal, F_GETFL, F_SETFL, O_NONBLOCK, POLLIN,
+    SIGHUP, SIGINT, SIGPIPE, SIGTERM, SIG_IGN,
 };
 
 use crate::acme;
@@ -184,13 +184,30 @@ impl Drop for RawFdGuard {
 
 static STOP_FLAG: AtomicBool = AtomicBool::new(false);
 static RELOAD_FLAG: AtomicBool = AtomicBool::new(false);
+static SIGNAL_WAKE_WRITE_FD: AtomicI32 = AtomicI32::new(-1);
+
+extern "C" {
+    fn pipe(fds: *mut c_int) -> c_int;
+}
+
+fn notify_signal_pipe() {
+    let wfd = SIGNAL_WAKE_WRITE_FD.load(Ordering::Relaxed);
+    if wfd >= 0 {
+        let byte: u8 = 1;
+        unsafe {
+            let _ = libc_ffi::write(wfd, &byte as *const u8 as *const c_void, 1);
+        }
+    }
+}
 
 extern "C" fn handle_stop_signal(_sig: c_int) {
     STOP_FLAG.store(true, Ordering::SeqCst);
+    notify_signal_pipe();
 }
 
 extern "C" fn handle_reload_signal(_sig: c_int) {
     RELOAD_FLAG.store(true, Ordering::SeqCst);
+    notify_signal_pipe();
 }
 
 fn install_signal_handlers() {
@@ -199,6 +216,134 @@ fn install_signal_handlers() {
         signal(SIGINT, handle_stop_signal as *const () as usize);
         signal(SIGHUP, handle_reload_signal as *const () as usize);
         signal(SIGPIPE, SIG_IGN);
+    }
+}
+
+/// Non-blocking self-pipe used to interrupt `poll(2)` immediately on shutdown or reload
+/// so idle listeners and the production daemon control loop sleep at 0 Hz.
+struct WakePipe {
+    rfd: c_int,
+    wfd: c_int,
+}
+
+impl WakePipe {
+    fn open() -> Option<Self> {
+        let mut fds = [-1 as c_int; 2];
+        if unsafe { pipe(fds.as_mut_ptr()) } != 0 {
+            return None;
+        }
+        for &fd in &fds {
+            unsafe {
+                let _ = libc_ffi::fcntl(fd, OS_F_SETFD, OS_FD_CLOEXEC);
+                let fl = libc_ffi::fcntl(fd, F_GETFL);
+                if fl >= 0 {
+                    let _ = libc_ffi::fcntl(fd, F_SETFL, fl | O_NONBLOCK);
+                }
+            }
+        }
+        Some(Self {
+            rfd: fds[0],
+            wfd: fds[1],
+        })
+    }
+
+    fn raw_fd(&self) -> c_int {
+        self.rfd
+    }
+
+    fn notify(&self) {
+        let byte: u8 = 1;
+        unsafe {
+            let _ = libc_ffi::write(self.wfd, &byte as *const u8 as *const c_void, 1);
+        }
+    }
+
+    fn drain(&self) {
+        let mut buf = [0u8; 64];
+        loop {
+            let n = unsafe {
+                libc_ffi::read(self.rfd, buf.as_mut_ptr() as *mut c_void, buf.len())
+            };
+            if n <= 0 {
+                break;
+            }
+        }
+    }
+}
+
+impl Drop for WakePipe {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = libc_ffi::close(self.rfd);
+            let _ = libc_ffi::close(self.wfd);
+        }
+    }
+}
+
+struct SignalWakeGuard {
+    pipe: WakePipe,
+}
+
+impl SignalWakeGuard {
+    fn install() -> Option<Self> {
+        let pipe = WakePipe::open()?;
+        SIGNAL_WAKE_WRITE_FD.store(pipe.wfd, Ordering::Release);
+        Some(Self { pipe })
+    }
+
+    fn raw_fd(&self) -> c_int {
+        self.pipe.raw_fd()
+    }
+
+    fn drain(&self) {
+        self.pipe.drain();
+    }
+}
+
+impl Drop for SignalWakeGuard {
+    fn drop(&mut self) {
+        SIGNAL_WAKE_WRITE_FD.store(-1, Ordering::Release);
+    }
+}
+
+/// Sequence-stamped condvar wake primitive for background workers (zero lost wakeups,
+/// immediate shutdown/reload reaction, zero sub-second polling).
+struct WakeSignal {
+    seq: Mutex<u64>,
+    cvar: Condvar,
+}
+
+impl WakeSignal {
+    fn new() -> Self {
+        Self {
+            seq: Mutex::new(0),
+            cvar: Condvar::new(),
+        }
+    }
+
+    fn seq(&self) -> u64 {
+        *self.seq.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn notify(&self) {
+        let mut g = self.seq.lock().unwrap_or_else(|e| e.into_inner());
+        *g = g.wrapping_add(1);
+        self.cvar.notify_all();
+    }
+
+    fn wait_since(&self, observed_seq: u64, timeout: Option<Duration>) {
+        let g = self.seq.lock().unwrap_or_else(|e| e.into_inner());
+        if *g != observed_seq {
+            return;
+        }
+        match timeout {
+            Some(dur) => {
+                drop(self.cvar.wait_timeout(g, dur));
+            }
+            None => {
+                drop(self.cvar.wait(g));
+            }
+        }
     }
 }
 
@@ -253,7 +398,18 @@ struct RunningListener {
     listen_addr: String,
     port: u16,
     stop: Arc<AtomicBool>,
+    wake: Option<Arc<WakePipe>>,
     handle: thread::JoinHandle<()>,
+}
+
+impl RunningListener {
+    fn stop_and_join(self) {
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(ref w) = self.wake {
+            w.notify();
+        }
+        let _ = self.handle.join();
+    }
 }
 
 /// Canonical daemon entry point invoked by `ferro-gate daemon`.
@@ -328,6 +484,12 @@ fn run_daemon_inner(
     });
 
     let global_stop = Arc::new(AtomicBool::new(false));
+    let use_signal_pipe = ext_stop.is_none() && ext_reload.is_none();
+    let sig_wake = if use_signal_pipe {
+        SignalWakeGuard::install()
+    } else {
+        None
+    };
 
     // Spawn UDS metrics server.
     let sock_path = resolve_sysroot_path(sysroot, &initial_cfg.global.metrics_sock);
@@ -341,6 +503,8 @@ fn run_daemon_inner(
     };
 
     let stun_reset = Arc::new(AtomicBool::new(false));
+    let stun_wake = Arc::new(WakeSignal::new());
+    let maint_wake = Arc::new(WakeSignal::new());
 
     // Spawn background health-probe + 12h ACME renewal check thread, and an independent
     // STUN keepalive thread so slow backend DNS never starves STUN NAT1 keepalives.
@@ -349,12 +513,14 @@ fn run_daemon_inner(
         sysroot.map(Path::to_path_buf),
         global_stop.clone(),
         ext_reload.clone(),
+        maint_wake.clone(),
     );
-    let stun_handle = spawn_stun_worker(
+    let stun_handle = spawn_stun_worker_with_wake(
         shared.clone(),
         sysroot.map(Path::to_path_buf),
         global_stop.clone(),
         stun_reset.clone(),
+        Some(stun_wake.clone()),
     );
 
     // Reconcile initial listeners.
@@ -390,6 +556,8 @@ fn run_daemon_inner(
                     active_cfg = new_cfg;
                     bind_retries.clear();
                     stun_reset.store(true, Ordering::SeqCst);
+                    stun_wake.notify();
+                    maint_wake.notify();
                     reconcile_listeners(
                         &active_cfg,
                         &shared,
@@ -403,6 +571,7 @@ fn run_daemon_inner(
                     eprintln!("ferro-gate SIGHUP reload ignored (invalid config): {e}");
                 }
             }
+            continue;
         } else if !bind_retries.is_empty() {
             let now_ms = monotonic_ms();
             if bind_retries.values().any(|&(_, due)| now_ms >= due) {
@@ -414,16 +583,48 @@ fn run_daemon_inner(
                     &mut bind_retries,
                     now_ms,
                 );
+                continue;
             }
         }
-        thread::sleep(Duration::from_millis(100));
+
+        let next_retry_wait_ms = if bind_retries.is_empty() {
+            None
+        } else {
+            let now_ms = monotonic_ms();
+            bind_retries
+                .values()
+                .map(|&(_, due)| due.saturating_sub(now_ms))
+                .min()
+        };
+
+        if let Some(ref sw) = sig_wake {
+            // Production daemon: sleep at 0 Hz on the signal self-pipe until a signal,
+            // ACME reload, or the next scheduled bind retry deadline.
+            let timeout_ms: c_int = match next_retry_wait_ms {
+                Some(ms) => ms.min(60_000) as c_int,
+                None => -1,
+            };
+            let mut pfd = pollfd {
+                fd: sw.raw_fd(),
+                events: POLLIN,
+                revents: 0,
+            };
+            let rc = unsafe { poll(&mut pfd, 1, timeout_ms) };
+            if rc > 0 && (pfd.revents & POLLIN) != 0 {
+                sw.drain();
+            }
+        } else {
+            let wait_ms = next_retry_wait_ms.map_or(50, |ms| ms.clamp(10, 50));
+            thread::sleep(Duration::from_millis(wait_ms));
+        }
     }
 
-    // Graceful shutdown: stop all acceptors, UDS server, STUN worker, and maintenance worker.
+    // Graceful shutdown: wake & stop all acceptors, UDS server, STUN worker, and maintenance worker.
     global_stop.store(true, Ordering::SeqCst);
+    stun_wake.notify();
+    maint_wake.notify();
     for (_, rl) in running {
-        rl.stop.store(true, Ordering::SeqCst);
-        let _ = rl.handle.join();
+        rl.stop_and_join();
     }
     if let Some(h) = uds_handle {
         let _ = h.join();
@@ -586,8 +787,7 @@ fn reconcile_listeners(
     for id in to_remove {
         bind_retries.remove(&id);
         if let Some(rl) = running.remove(&id) {
-            rl.stop.store(true, Ordering::SeqCst);
-            let _ = rl.handle.join();
+            rl.stop_and_join();
         }
     }
 
@@ -609,6 +809,8 @@ fn reconcile_listeners(
             tcp.set_nonblocking(true)?;
             let l_stop = Arc::new(AtomicBool::new(false));
             let l_stop_bg = l_stop.clone();
+            let wake = WakePipe::open().map(Arc::new);
+            let wake_bg = wake.clone();
             let g_stop = global_stop.clone();
             let sh = shared.clone();
             let lid = id.clone();
@@ -617,12 +819,13 @@ fn reconcile_listeners(
                 .name(format!("fg-acc-{id}"))
                 .stack_size(LISTENER_THREAD_STACK_BYTES)
                 .spawn(move || {
-                    run_listener_accept_loop(tcp, lid, sh, g_stop, l_stop_bg);
+                    run_listener_accept_loop(tcp, lid, sh, g_stop, l_stop_bg, wake_bg);
                 })
                 .map(|handle| RunningListener {
                     listen_addr: lcfg.listen_addr.clone(),
                     port: lcfg.port,
                     stop: l_stop,
+                    wake,
                     handle,
                 })
         });
@@ -631,8 +834,7 @@ fn reconcile_listeners(
             Ok(new_rl) => {
                 bind_retries.remove(&id);
                 if let Some(old_rl) = running.insert(id, new_rl) {
-                    old_rl.stop.store(true, Ordering::SeqCst);
-                    let _ = old_rl.handle.join();
+                    old_rl.stop_and_join();
                 }
             }
             Err(e) => {
@@ -658,16 +860,44 @@ fn run_listener_accept_loop(
     shared: Arc<DaemonShared>,
     global_stop: Arc<AtomicBool>,
     listener_stop: Arc<AtomicBool>,
+    wake: Option<Arc<WakePipe>>,
 ) {
     let fd = listener.as_raw_fd();
     while !global_stop.load(Ordering::Relaxed) && !listener_stop.load(Ordering::Relaxed) {
-        let mut pfd = pollfd {
-            fd,
-            events: POLLIN,
-            revents: 0,
+        let ready = if let Some(ref w) = wake {
+            let mut pfds = [
+                pollfd {
+                    fd,
+                    events: POLLIN,
+                    revents: 0,
+                },
+                pollfd {
+                    fd: w.raw_fd(),
+                    events: POLLIN,
+                    revents: 0,
+                },
+            ];
+            let prc = unsafe { poll(pfds.as_mut_ptr(), 2, -1) };
+            if prc <= 0 {
+                continue;
+            }
+            if (pfds[1].revents & POLLIN) != 0 {
+                w.drain();
+                if global_stop.load(Ordering::Relaxed) || listener_stop.load(Ordering::Relaxed) {
+                    break;
+                }
+            }
+            (pfds[0].revents & POLLIN) != 0
+        } else {
+            let mut pfd = pollfd {
+                fd,
+                events: POLLIN,
+                revents: 0,
+            };
+            let prc = unsafe { poll(&mut pfd, 1, 1000) };
+            prc > 0 && (pfd.revents & POLLIN) != 0
         };
-        let prc = unsafe { poll(&mut pfd, 1, 250) };
-        if prc <= 0 {
+        if !ready {
             continue;
         }
         loop {
@@ -904,11 +1134,22 @@ fn relay_raw_target(
 
 /// Dedicated STUN NAT1 keepalive worker: scheduled independently from backend health probes and
 /// ACME renewals so slow backend DNS never starves STUN keepalives. Resets timers on `SIGHUP`.
+#[cfg(test)]
 fn spawn_stun_worker(
     shared: Arc<DaemonShared>,
     sysroot: Option<PathBuf>,
     stop: Arc<AtomicBool>,
     stun_reset: Arc<AtomicBool>,
+) -> Option<thread::JoinHandle<()>> {
+    spawn_stun_worker_with_wake(shared, sysroot, stop, stun_reset, None)
+}
+
+fn spawn_stun_worker_with_wake(
+    shared: Arc<DaemonShared>,
+    sysroot: Option<PathBuf>,
+    stop: Arc<AtomicBool>,
+    stun_reset: Arc<AtomicBool>,
+    wake: Option<Arc<WakeSignal>>,
 ) -> Option<thread::JoinHandle<()>> {
     thread::Builder::new()
         .name("fg-bg-stun".to_string())
@@ -917,6 +1158,7 @@ fn spawn_stun_worker(
             let mut stun_last_sec: HashMap<String, u64> = HashMap::new();
 
             while !stop.load(Ordering::Relaxed) {
+                let wake_seq = wake.as_ref().map(|w| w.seq()).unwrap_or(0);
                 if stun_reset.swap(false, Ordering::SeqCst) {
                     stun_last_sec.clear();
                 }
@@ -928,6 +1170,7 @@ fn spawn_stun_worker(
                     .unwrap_or_else(|e| e.into_inner())
                     .clone();
 
+                let mut next_wait_sec: Option<u64> = None;
                 for st in &cfg.stuns {
                     if stop.load(Ordering::Relaxed) {
                         return;
@@ -937,18 +1180,30 @@ fn spawn_stun_worker(
                     }
                     let interval = (st.keepalive_sec as u64).max(5);
                     let prev = stun_last_sec.get(&st.id).copied().unwrap_or(0);
-                    if now_sec.saturating_sub(prev) >= interval || prev == 0 {
+                    let rem = if now_sec.saturating_sub(prev) >= interval || prev == 0 {
                         stun_last_sec.insert(st.id.clone(), now_sec);
                         let _ = stun::probe_keepalive(&st.id, sysroot.as_deref());
-                    }
+                        interval
+                    } else {
+                        interval.saturating_sub(now_sec.saturating_sub(prev)).max(1)
+                    };
+                    next_wait_sec = Some(next_wait_sec.map_or(rem, |cur| cur.min(rem)));
                 }
 
-                // Interruptible 1-second sleep reacting promptly to SIGHUP STUN reset.
-                for _ in 0..10 {
-                    if stop.load(Ordering::Relaxed) || stun_reset.load(Ordering::Relaxed) {
-                        break;
+                if stop.load(Ordering::Relaxed) || stun_reset.load(Ordering::Relaxed) {
+                    continue;
+                }
+                if let Some(ref w) = wake {
+                    // Event-driven sleep: 0 Hz when no STUN rule is enabled, exact keepalive
+                    // cadence when enabled, and <1ms wakeup on SIGHUP/shutdown.
+                    w.wait_since(wake_seq, next_wait_sec.map(Duration::from_secs));
+                } else {
+                    for _ in 0..10 {
+                        if stop.load(Ordering::Relaxed) || stun_reset.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        thread::sleep(Duration::from_millis(100));
                     }
-                    thread::sleep(Duration::from_millis(100));
                 }
             }
         })
@@ -963,6 +1218,7 @@ fn spawn_background_worker(
     sysroot: Option<PathBuf>,
     stop: Arc<AtomicBool>,
     ext_reload: Option<Arc<AtomicBool>>,
+    wake: Arc<WakeSignal>,
 ) -> Option<thread::JoinHandle<()>> {
     thread::Builder::new()
         .name("fg-bg-maint".to_string())
@@ -972,6 +1228,7 @@ fn spawn_background_worker(
             let mut last_acme_sec = monotonic_ms() / 1000;
 
             while !stop.load(Ordering::Relaxed) {
+                let wake_seq = wake.seq();
                 let now_sec = monotonic_ms() / 1000;
                 let cfg = shared
                     .config
@@ -979,8 +1236,15 @@ fn spawn_background_worker(
                     .unwrap_or_else(|e| e.into_inner())
                     .clone();
 
+                let has_health_targets = cfg.sites.iter().any(|s| {
+                    s.enabled
+                        && matches!(s.mode, SiteMode::Proxy | SiteMode::TlsPassthrough)
+                        && (!s.upstreams.is_empty() || !s.backup_upstreams.is_empty())
+                });
+
                 // 1. Upstream health probes every HEALTH_INTERVAL_SEC.
-                if now_sec.saturating_sub(last_health_sec) >= HEALTH_INTERVAL_SEC {
+                if has_health_targets && now_sec.saturating_sub(last_health_sec) >= HEALTH_INTERVAL_SEC
+                {
                     last_health_sec = now_sec;
                     for s in &cfg.sites {
                         if !s.enabled
@@ -998,8 +1262,11 @@ fn spawn_background_worker(
                     }
                 }
 
+                let has_acme_targets =
+                    cfg.global.acme_auto_renew && cfg.acme.iter().any(|a| a.enabled);
+
                 // 2. 12-hour ACME auto-renewal check.
-                if cfg.global.acme_auto_renew
+                if has_acme_targets
                     && now_sec.saturating_sub(last_acme_sec) >= ACME_CHECK_INTERVAL_SEC
                 {
                     last_acme_sec = now_sec;
@@ -1026,16 +1293,31 @@ fn spawn_background_worker(
                         if let Some(ref f) = ext_reload {
                             f.store(true, Ordering::SeqCst);
                         }
+                        notify_signal_pipe();
                     }
                 }
 
-                // Interruptible 1-second sleep (4 * 250ms).
-                for _ in 0..4 {
-                    if stop.load(Ordering::Relaxed) {
-                        return;
-                    }
-                    thread::sleep(Duration::from_millis(250));
+                if stop.load(Ordering::Relaxed) {
+                    return;
                 }
+
+                // Sleep directly until the next scheduled health/ACME check (or indefinitely
+                // when neither is enabled), waking immediately on reload or shutdown.
+                let now_after = monotonic_ms() / 1000;
+                let mut wait_sec: Option<u64> = None;
+                if has_health_targets {
+                    let rem = HEALTH_INTERVAL_SEC
+                        .saturating_sub(now_after.saturating_sub(last_health_sec))
+                        .max(1);
+                    wait_sec = Some(rem);
+                }
+                if has_acme_targets {
+                    let rem = ACME_CHECK_INTERVAL_SEC
+                        .saturating_sub(now_after.saturating_sub(last_acme_sec))
+                        .max(1);
+                    wait_sec = Some(wait_sec.map_or(rem, |cur| cur.min(rem)));
+                }
+                wake.wait_since(wake_seq, wait_sec.map(Duration::from_secs));
             }
         })
         .ok()
@@ -1758,5 +2040,74 @@ mod tests {
         h.join().unwrap();
         srv_th.join().unwrap();
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn event_driven_wake_signal_and_listener_wake_pipe_stop_promptly() {
+        // 1. WakeSignal wakes an indefinitely sleeping background worker immediately (<200ms)
+        let wake = Arc::new(WakeSignal::new());
+        let stop = Arc::new(AtomicBool::new(false));
+        let shared = Arc::new(DaemonShared {
+            config: Arc::new(RwLock::new(Arc::new(GateConfig::default()))),
+            cert_store: Arc::new(RwLock::new(CertStore::empty())),
+            waf: Arc::new(WafEngine::new()),
+            metrics: Arc::new(MetricsHub::new()),
+            active_conns: Arc::new(AtomicU32::new(0)),
+        });
+        let bg = spawn_background_worker(
+            shared.clone(),
+            None,
+            stop.clone(),
+            None,
+            wake.clone(),
+        )
+        .unwrap();
+        let stun_reset = Arc::new(AtomicBool::new(false));
+        let stun_wake = Arc::new(WakeSignal::new());
+        let stun_bg = spawn_stun_worker_with_wake(
+            shared.clone(),
+            None,
+            stop.clone(),
+            stun_reset,
+            Some(stun_wake.clone()),
+        )
+        .unwrap();
+
+        // 2. Listener accept loop sleeps at poll(-1) and exits immediately on WakePipe notify
+        let tcp = bind_tcp_listener("127.0.0.1", pick_free_port()).unwrap();
+        tcp.set_nonblocking(true).unwrap();
+        let l_stop = Arc::new(AtomicBool::new(false));
+        let l_wake = Arc::new(WakePipe::open().expect("WakePipe::open"));
+        let acc = thread::spawn({
+            let l_stop = l_stop.clone();
+            let l_wake = l_wake.clone();
+            let stop = stop.clone();
+            move || {
+                run_listener_accept_loop(
+                    tcp,
+                    "idle_acc".to_string(),
+                    shared,
+                    stop,
+                    l_stop,
+                    Some(l_wake),
+                );
+            }
+        });
+
+        thread::sleep(Duration::from_millis(30));
+        let t0 = monotonic_ms();
+        stop.store(true, Ordering::SeqCst);
+        l_stop.store(true, Ordering::SeqCst);
+        l_wake.notify();
+        wake.notify();
+        stun_wake.notify();
+        acc.join().unwrap();
+        bg.join().unwrap();
+        stun_bg.join().unwrap();
+        let elapsed = monotonic_ms().saturating_sub(t0);
+        assert!(
+            elapsed < 500,
+            "event-driven shutdown must complete immediately, took {elapsed}ms"
+        );
     }
 }

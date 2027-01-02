@@ -27,14 +27,44 @@ export function collectConflictStacks(ownership) {
   return [...set].filter(Boolean);
 }
 
+export function isOnuOmciReady(row) {
+  if (!row || typeof row !== 'object') return false;
+  if (row.blocked) return false;
+  if (row.omci_ready === true || row.bridged === true) return true;
+  if (row.omci_ready === false) return false;
+  const st = String(row.state || '').trim();
+  if (/^omci_synced$/i.test(st)) return true;
+  const omcc = row.omcc_ver;
+  if (typeof omcc === 'number' && Number.isFinite(omcc) && omcc > 0) return true;
+  if (typeof omcc === 'string') {
+    const t = omcc.trim();
+    if (t && t !== '0' && !/^0x0+$/i.test(t)) return true;
+  }
+  if (Number(row.mib_me_count || 0) > 0) return true;
+  if (Array.isArray(row.unis) && row.unis.length > 0) return true;
+  if (Number(row['已桥接网口数'] || 0) > 0) return true;
+  return false;
+}
+
 export function onuStatus(r) {
-  return r['状态'] || (r.blocked ? '已隔离' : r.state || (r.online === true ? '在线' : r.online === false ? '离线' : '已登记'));
+  if (r?.blocked) return '已隔离';
+  const rawZh = String(r?.['状态'] || '').trim();
+  const rawSt = String(r?.state || '').trim();
+  if (/等待\s*OMCI|物理测距/i.test(rawZh)) return rawZh;
+  if (r?.online === true) {
+    if (isOnuOmciReady(r)) return rawZh && !/^o5_operation$/i.test(rawZh) ? rawZh : '在线已桥接';
+    return '物理测距 O5 · 等待 OMCI 建链';
+  }
+  if (/o4_ranging|o3_serial/i.test(rawSt)) return '测距发现中';
+  return rawZh || rawSt || (r?.online === false ? '离线' : '已登记');
 }
 
 export function onuStatusTone(statusText, row) {
   if (row?.blocked) return 'danger';
   const s = String(statusText || '');
-  if (/已桥接|在线|运行|正常|o5|online|active/i.test(s)) return 'ok';
+  if (/等待\s*OMCI|物理测距|o5_operation/i.test(s) && !isOnuOmciReady(row)) return 'warn';
+  if (/已桥接|omci_synced|运行|正常|active/i.test(s)) return 'ok';
+  if (/在线|o5|online/i.test(s)) return isOnuOmciReady(row) ? 'ok' : 'warn';
   if (/认证|发现|测距|下发|o2|o3|o4|rang|discov/i.test(s)) return 'info';
   if (/拒绝|阻断|拦截|告警|失败|异常|block|rogue|reject/i.test(s)) return 'danger';
   return 'muted';
@@ -150,25 +180,41 @@ export function buildFlatHardwareTiles(olt, opt, m, onlineCnt = 0) {
 
 export function renderFttrTopologyStrip(m, onlineCnt, totalCnt, onus) {
   const knownPorts = onus.flatMap((r) => (Array.isArray(r.unis) ? r.unis.filter((u) => u.link != null) : []));
+  const bridgedCnt = onus.filter((r) => r?.online && !r?.blocked && isOnuOmciReady(r)).length;
+  const o5PendingCnt = onus.filter((r) => r?.online && !r?.blocked && !isOnuOmciReady(r)).length;
   const portSummary = knownPorts.length
     ? `已上报网口 · ${knownPorts.filter((u) => u.link).length} / ${knownPorts.length} 活跃`
-    : '暂无网口链路数据';
+    : o5PendingCnt > 0
+      ? `物理测距 O5（${o5PendingCnt} 台等待 OMCI 建链）`
+      : '暂无网口链路数据';
 
   const stepNode = (tag, badgeTone, badgeTxt, title, sub) => h('div', { class: 'fttr-pipe-node' },
     h('div', { class: 'spread', style: { gap: '6px' } }, h('span', { class: 'mono t-micro t-muted' }, tag), bdg(badgeTone, badgeTxt)),
     h('strong', { class: 't-body' }, title),
     h('span', { class: 't-micro t-muted mono' }, sub));
 
+  const onuBadgeTone = bridgedCnt > 0 ? 'ok' : o5PendingCnt > 0 ? 'warn' : (Number(onlineCnt) > 0 ? 'ok' : 'muted');
+  const onuBadgeText = o5PendingCnt > 0 && bridgedCnt === 0
+    ? `${o5PendingCnt} 台 O5 待 OMCI`
+    : `${onlineCnt} / ${totalCnt} 台在线`;
+  const onuTitle = onlineCnt === '—'
+    ? '在线数量未上报'
+    : bridgedCnt > 0
+      ? `已桥接上线 ${bridgedCnt} 台房间从光猫`
+      : o5PendingCnt > 0
+        ? `物理测距 O5（等待 OMCI 建链）`
+        : Number(onlineCnt) > 0
+          ? `已上线 ${onlineCnt} 台房间从光猫`
+          : '等待从光猫接入上线';
+
   return h('div', { class: 'fttr-pipe' },
     stepNode('主网关光口', m.laser.isOn ? 'ok' : m.runState.running ? 'warn' : 'muted', m.laser.shortLabel,
       '主光猫下行光口 (1490nm)', `发射 ${fmtNum(m.txDbm, 2, ' dBm')} · ${fmtNum(m.tempC, 1, ' °C')}`),
     h('span', { class: 'fttr-pipe-arrow mono', 'aria-hidden': 'true' }, '→'),
-    stepNode('全屋分光链路', m.rogueAlarm ? 'danger' : m.laser.isOn ? 'info' : 'muted', m.rogueAlarm ? '异常发光告警' : onlineCnt > 0 ? '从光猫在线' : m.laser.isOn ? '待发现' : m.laser.shortLabel,
+    stepNode('全屋分光链路', m.rogueAlarm ? 'danger' : m.laser.isOn ? 'info' : 'muted', m.rogueAlarm ? '异常发光告警' : bridgedCnt > 0 ? '已建链桥接' : o5PendingCnt > 0 ? 'O5 待 OMCI' : Number(onlineCnt) > 0 ? '从光猫在线' : m.laser.isOn ? '待发现' : m.laser.shortLabel,
       '室内分光器与隐形光纤', `回光参考 ${fmtOltRxScalar(m.rxDbm, m.rxSupported)} · 误码 ${m.bipErrors != null && m.bipErrors !== '' && Number.isFinite(Number(m.bipErrors)) ? Number(m.bipErrors).toLocaleString() : '—'}`),
     h('span', { class: 'fttr-pipe-arrow mono', 'aria-hidden': 'true' }, '→'),
-    stepNode('房间从光猫', onlineCnt > 0 ? 'ok' : 'muted', `${onlineCnt} / ${totalCnt} 台在线`,
-      onlineCnt === '—' ? '在线数量未上报' : onlineCnt > 0 ? `已上线 ${onlineCnt} 台房间从光猫` : '等待从光猫接入上线',
-      portSummary));
+    stepNode('房间从光猫', onuBadgeTone, onuBadgeText, onuTitle, portSummary));
 }
 
 export function resolveFttrHeroSummary(m) {

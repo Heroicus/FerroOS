@@ -1,0 +1,27 @@
+# FerroOS core persistent user assets (IPTV playlists/subscriptions & proxy configs)
+/etc/ferro/
+/etc/config/mihomo
+/etc/mihomo/config.yaml
+/etc/mihomo/config.yml
+/etc/mihomo/mixin.yaml
+/etc/mihomo/profiles/
+/etc/mihomo/providers/
+/etc/mihomo/proxy-providers/
+/etc/mihomo/rule-providers/
+/etc/mihomo/ruleset/
+/etc/mihomo/rules/
+/etc/mihomo/certs/
+/etc/config/zte_iptv
+/etc/config/zte_msd
+/etc/config/zte_omcproxy
+/etc/config/iptv
+/etc/config/udpxy
+/etc/iptv/
+/etc/zte-iptv/
+/etc/ferro-iptv/
+/etc/udpxy/
+/usr/share/iptv/
+/www/iptv/
+/www/*.m3u
+/www/*.m3u8
+/www/iptv.*

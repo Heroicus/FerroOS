@@ -2,7 +2,9 @@
 // FerroOS 6.5.0 Seamless Roaming — Pure Presets, Numeric Draft State Machine & Single Precision Rail Slider
 // Layer 0 (zero view dependencies).
 
-import { h } from '../../lib/ui-kit.js';
+import { h, onEvent } from '../../lib/ui-kit.js';
+
+const liveOf = (el) => el?.__ferroLive || el;
 
 export const ROAM_TABS = Object.freeze([
   Object.freeze({ id: 'roam', label: '无缝漫游与 5G 优先引导' }),
@@ -120,33 +122,43 @@ export function createPrecisionRailSlider({
 
   const syncVisual = () => {
     const pct = pctOf(state.committedValue);
-    fillEl.style.width = `${pct.toFixed(1)}%`;
-    rangeIn.value = String(state.committedValue);
-    numIn.className = `input mono roam-rail-num${state.valid ? '' : ' is-invalid'}`;
-    if (!state.valid) {
-      errEl.textContent = `请输入 ${min} 至 ${max} 之间的整数 ${unit}`;
-      errEl.style.display = 'block';
-    } else {
-      errEl.textContent = '';
-      errEl.style.display = 'none';
+    const liveFill = liveOf(fillEl);
+    const liveRange = liveOf(rangeIn);
+    const liveNum = liveOf(numIn);
+    const liveErr = liveOf(errEl);
+    if (liveFill?.style) liveFill.style.width = `${pct.toFixed(1)}%`;
+    if (liveRange) liveRange.value = String(state.committedValue);
+    if (liveNum) liveNum.className = `input mono roam-rail-num${state.valid ? '' : ' is-invalid'}`;
+    if (liveErr) {
+      if (!state.valid) {
+        liveErr.textContent = `请输入 ${min} 至 ${max} 之间的整数 ${unit}`;
+        liveErr.style.display = 'block';
+      } else {
+        liveErr.textContent = '';
+        liveErr.style.display = 'none';
+      }
     }
   };
 
-  numIn.addEventListener('input', () => {
-    state = parseNumericDraft(numIn.value, min, max, state.committedValue);
+  onEvent(numIn, 'input', (e) => {
+    const el = e?.target || liveOf(numIn);
+    state = parseNumericDraft(el?.value, min, max, state.committedValue);
     syncVisual();
     onChange?.(state);
   });
 
-  numIn.addEventListener('blur', () => {
-    state = parseNumericDraft(numIn.value, min, max, state.committedValue);
+  onEvent(numIn, 'blur', (e) => {
+    const el = e?.target || liveOf(numIn);
+    state = parseNumericDraft(el?.value, min, max, state.committedValue);
     syncVisual();
   });
 
-  rangeIn.addEventListener('input', () => {
-    const n = clampNum(rangeIn.value, min, max, state.committedValue);
+  onEvent(rangeIn, 'input', (e) => {
+    const el = e?.target || liveOf(rangeIn);
+    const n = clampNum(el?.value, min, max, state.committedValue);
     state = { rawText: String(n), committedValue: n, valid: true };
-    numIn.value = String(n);
+    const liveNum = liveOf(numIn);
+    if (liveNum) liveNum.value = String(n);
     syncVisual();
     onChange?.(state);
   });
@@ -178,11 +190,13 @@ export function createPrecisionRailSlider({
     setCommitted(v) {
       const n = clampNum(v, min, max, state.committedValue);
       state = { rawText: String(n), committedValue: n, valid: true };
-      numIn.value = String(n);
+      const liveNum = liveOf(numIn);
+      if (liveNum) liveNum.value = String(n);
       syncVisual();
     },
     readStrict() {
-      const live = parseNumericDraft(numIn.value, min, max, state.committedValue);
+      const liveNum = liveOf(numIn);
+      const live = parseNumericDraft(liveNum?.value, min, max, state.committedValue);
       state = live;
       syncVisual();
       return live;

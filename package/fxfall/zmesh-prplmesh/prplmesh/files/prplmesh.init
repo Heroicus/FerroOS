@@ -10,7 +10,118 @@ PRPLMESH_DIR=/usr/libexec/prplmesh
 LOG_ROLL_INTERVAL_SECONDS=86400
 
 mesh_enabled() {
-	[ "$(uci -q get prplmesh.config.enabled)" = "1" ]
+	local arch z_en
+	[ "$(uci -q get prplmesh.config.enabled 2>/dev/null)" = "1" ] || return 1
+
+	# Yield ONLY when ZMesh is actively enabled under a non-prplmesh engine
+	# (e.g. default zmesh_hybrid). When zmesh.global.enabled='0', explicit
+	# prplmesh.config.enabled='1' or prplmesh-ctl usage must still start cleanly.
+	if [ -f /etc/config/zmesh ]; then
+		z_en="$(uci -q get zmesh.global.enabled 2>/dev/null || echo 0)"
+		arch="$(uci -q get zmesh.global.arch_mode 2>/dev/null || echo zmesh_hybrid)"
+		if [ "$z_en" = "1" ] && [ "$arch" != "prplmesh" ]; then
+			return 1
+		fi
+	fi
+	return 0
+}
+
+detect_radio_hostap_iface() {
+	local rsec="$1" idx="$2" vsec="$3" cur="$4" cand="" ifn=""
+	local ubus_out=""
+
+	# 1. Prefer live ubus network.wireless status mapping for this radio.
+	if command -v ubus >/dev/null 2>&1 && command -v jsonfilter >/dev/null 2>&1; then
+		ubus_out="$(ubus call network.wireless status 2>/dev/null || true)"
+		if [ -n "$ubus_out" ]; then
+			ifn="$(printf '%s' "$ubus_out" | jsonfilter -e "@.${rsec}.interfaces[@.config.mode='ap'].ifname" 2>/dev/null | head -n 1 || true)"
+			if [ -z "$ifn" ]; then
+				ifn="$(printf '%s' "$ubus_out" | jsonfilter -e "@.${rsec}.interfaces[0].ifname" 2>/dev/null | head -n 1 || true)"
+			fi
+			if [ -n "$ifn" ] && [ -S "/var/run/hostapd/$ifn" ]; then
+				echo "$ifn"
+				return 0
+			fi
+		fi
+	fi
+
+	# 2. Explicit wireless.<vsec>.ifname when its control socket exists.
+	if [ -n "$vsec" ]; then
+		cand="$(uci -q get "wireless.${vsec}.ifname" 2>/dev/null || true)"
+		if [ -n "$cand" ] && [ -S "/var/run/hostapd/$cand" ]; then
+			echo "$cand"
+			return 0
+		fi
+	fi
+
+	# 3. Keep currently configured prplmesh hostap_iface if its socket exists.
+	if [ -n "$cur" ] && [ -S "/var/run/hostapd/$cur" ]; then
+		echo "$cur"
+		return 0
+	fi
+
+	# 4. Probe common OpenWrt 25.12 single-wiphy (mt7996e: phy0.0-ap0 / phy0.1-ap0),
+	#    multi-wiphy (phy0-ap0 / phy1-ap0), and legacy wlan<N> hostapd socket names.
+	for cand in "phy0.${idx}-ap0" "phy${idx}-ap0" "wlan${idx}"; do
+		if [ -S "/var/run/hostapd/$cand" ]; then
+			echo "$cand"
+			return 0
+		fi
+	done
+
+	return 1
+}
+
+sync_runtime_hostap_ifaces() {
+	local radios rsec vsec cur detected idx=0 list="" changed=0
+	local existing_mand=""
+
+	radios="$(uci show wireless 2>/dev/null | sed -n 's/^wireless\.\([^.=]*\)=wifi-device$/\1/p')"
+	[ -n "$radios" ] || return 0
+
+	for rsec in $radios; do
+		[ "$(uci -q get "wireless.${rsec}.disabled" 2>/dev/null || echo 0)" = "1" ] && {
+			idx=$((idx + 1))
+			continue
+		}
+		vsec="$(uci -q get "prplmesh.${rsec}.wireless_section" 2>/dev/null || true)"
+		if [ -z "$vsec" ] && uci -q get "wireless.default_${rsec}" >/dev/null 2>&1; then
+			vsec="default_${rsec}"
+		fi
+		cur="$(uci -q get "prplmesh.${rsec}.hostap_iface" 2>/dev/null || true)"
+		detected="$(detect_radio_hostap_iface "$rsec" "$idx" "$vsec" "$cur" || true)"
+		if [ -n "$detected" ]; then
+			if ! uci -q get "prplmesh.${rsec}" >/dev/null 2>&1; then
+				uci set "prplmesh.${rsec}=wifi-device"
+				uci set "prplmesh.${rsec}.wireless_device=$rsec"
+				[ -n "$vsec" ] && uci set "prplmesh.${rsec}.wireless_section=$vsec"
+				uci set "prplmesh.${rsec}.dcs_enable=0"
+				changed=1
+			fi
+			if [ "$cur" != "$detected" ]; then
+				uci set "prplmesh.${rsec}.hostap_iface=$detected"
+				uci set "prplmesh.${rsec}.hostap_iface_steer_vaps=$detected"
+				logger -t prplmesh "mapped ${rsec}.hostap_iface '${cur:-unset}' -> '${detected}'"
+				changed=1
+			fi
+			list="${list:+$list,}$detected"
+		elif [ -n "$cur" ]; then
+			list="${list:+$list,}$cur"
+		fi
+		idx=$((idx + 1))
+	done
+
+	if [ -n "$list" ]; then
+		existing_mand="$(uci -q get prplmesh.config.mandatory_interfaces 2>/dev/null || true)"
+		if [ "$existing_mand" != "$list" ]; then
+			uci set "prplmesh.config.mandatory_interfaces=$list"
+			changed=1
+		fi
+	fi
+
+	if [ "$changed" = 1 ]; then
+		uci commit prplmesh >/dev/null 2>&1 || true
+	fi
 }
 
 register_process() {
@@ -78,6 +189,7 @@ start_service() {
 			logger -t prplmesh "beerocks_agent is missing or not executable"
 			return 1
 		}
+		sync_runtime_hostap_ifaces
 		[ -n "$(uci -q get prplmesh.config.mandatory_interfaces)" ] || {
 			logger -t prplmesh "mandatory_interfaces not set; agent left stopped"
 			return 1
@@ -108,24 +220,43 @@ start_service() {
 
 	if [ "$need_agent" = 1 ]; then
 		# hostapd recreates its control sockets on boot and on wireless
-		# reloads, so wait for them under procd supervision instead of
-		# failing the whole start on a transient race.
+		# reloads (e.g. phy0.0-ap0 / phy0.1-ap0 on OpenWrt 25.12 mt7996e),
+		# so wait for valid sockets (re-syncing names if hostapd came up
+		# late) instead of launching beerocks_agent into a wpa_ctrl_open
+		# error spam loop on nonexistent wlan0/wlan1 paths.
 		# shellcheck disable=SC2016
 		register_process agent /bin/sh -c '
+			wait_s=5
 			while :; do
 				ok=1
+				mand="$(uci -q get prplmesh.config.mandatory_interfaces 2>/dev/null || true)"
+				[ -n "$mand" ] || ok=0
 				IFS=","
-				for interface in $(uci -q get prplmesh.config.mandatory_interfaces); do
+				for interface in $mand; do
 					unset IFS
 					[ -n "$interface" ] || continue
 					[ -S "/var/run/hostapd/$interface" ] || { ok=0; break; }
 				done
 				unset IFS
-				[ "$ok" = 1 ] && break
-				sleep 5
+				if [ "$ok" = 1 ]; then
+					break
+				fi
+				# Re-check whether hostapd sockets appeared under phy0.X-ap0 / phyX-ap0
+				if ls /var/run/hostapd/*-ap0 /var/run/hostapd/wlan* >/dev/null 2>&1; then
+					/etc/init.d/prplmesh sync_ifaces >/dev/null 2>&1 || true
+				fi
+				sleep "$wait_s"
+				[ "$wait_s" -lt 30 ] && wait_s=$((wait_s + 5))
 			done
 			exec "$PRPLMESH_DIR/bin/beerocks_agent"'
 	fi
+}
+
+EXTRA_COMMANDS="sync_ifaces"
+EXTRA_HELP="	sync_ifaces	Reconcile prplmesh hostap_iface and mandatory_interfaces with live hostapd sockets"
+
+sync_ifaces() {
+	sync_runtime_hostap_ifaces
 }
 
 service_triggers() {

@@ -194,13 +194,33 @@ export function protoBadge(node, onu) {
   return 'EasyMesh';
 }
 
+function hasOmciEvidence(onu, node) {
+  if (onu?.omci_ready === true || onu?.bridged === true) return true;
+  if (onu?.omci_ready === false) return false;
+  const omcc = onu?.omcc_ver ?? node?.omcc_ver ?? onu?.omcc_version;
+  if (typeof omcc === 'number' && Number.isFinite(omcc) && omcc > 0) return true;
+  if (typeof omcc === 'string') {
+    const t = omcc.trim();
+    if (t && t !== '0' && !/^0x0+$/i.test(t)) return true;
+  }
+  if (Number(onu?.mib_me_count ?? node?.mib_me_count ?? 0) > 0) return true;
+  if (Array.isArray(onu?.unis) && onu.unis.length > 0) return true;
+  if (Number(onu?.['已桥接网口数'] || 0) > 0) return true;
+  return false;
+}
+
 export function omciStateMeta(onu, node) {
   const blocked = Boolean(onu?.blocked ?? node?.fttr_blocked);
   if (blocked) return { tone: 'danger', label: '已隔离' };
   const raw = String(onu?.omci_state || onu?.state || onu?.['状态'] || node?.fttr_state || '').trim();
   if (!raw) return null;
-  if (/omci_synced|omci|已桥接/i.test(raw)) return { tone: 'ok', label: '光路已同步' };
-  if (/o5|online|active|在线/i.test(raw)) return { tone: 'ok', label: '光路在线' };
+  if (/等待\s*OMCI|物理测距/i.test(raw)) return { tone: 'warn', label: '物理测距 O5 · 等待 OMCI 建链' };
+  if (/omci_synced|已桥接/i.test(raw)) return { tone: 'ok', label: 'OMCI 已建链桥接' };
+  if (/o5|online|active|在线/i.test(raw)) {
+    return hasOmciEvidence(onu, node)
+      ? { tone: 'ok', label: 'OMCI 已建链桥接' }
+      : { tone: 'warn', label: '物理测距 O5 · 等待 OMCI 建链' };
+  }
   if (/o4|o3|o2|rang|discov|测距|认证/i.test(raw)) return { tone: 'info', label: '注册测距中' };
   if (/rogue|isolat|block|阻断|隔离/i.test(raw)) return { tone: 'danger', label: '已隔离' };
   if (onu?.online === false || /offline|离线/i.test(raw)) return { tone: 'muted', label: '离线' };

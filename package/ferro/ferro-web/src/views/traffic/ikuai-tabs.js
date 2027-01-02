@@ -95,7 +95,7 @@ export async function renderIkuaiPoliciesTab(ctx, readOnly = false, opts = {}) {
           else openPolicyEditor(ctx, st, { prefillApp: matched || { name: bName }, readOnly, onDone: load, onGoCustom: opts.onGoCustom });
         },
       },
-      renderOverviewAppIcon(bName, 0, 30),
+      renderOverviewAppIcon(bName, bCat, 30),
       h('div', { class: 'app-rank-main' },
         h('strong', { class: 't-body app-rank-name' }, bName),
         h('span', { class: 't-caption t-muted app-rank-dev' }, bCat)),
@@ -251,7 +251,7 @@ export async function renderIkuaiCustomTab(ctx, readOnly = false, opts = {}) {
         {
           key: 'name', label: '协议名称',
           render: (r) => h('div', { class: 'row app-tbl-cell' },
-            renderOverviewAppIcon(r.name || r.id, 0, 28),
+            renderOverviewAppIcon(r.name || r.id, r.category || 0, 28),
             h('div', { class: 'row' }, h('strong', null, r.name || r.id), renderBadge('muted', r.category || '自定义协议'))),
         },
         { key: 'ports', label: '端口范围', mono: true, render: (r) => h('span', { class: 'mono-clamp', title: r.ports || '' }, r.ports || '--') },
@@ -305,7 +305,7 @@ export async function renderIkuaiCustomTab(ctx, readOnly = false, opts = {}) {
       listNodes.push(renderDataTable([
         {
           key: 'name', label: '应用名称',
-          render: (b) => h('div', { class: 'row app-tbl-cell' }, renderOverviewAppIcon(b.name || b.id, 0, 28), h('strong', null, b.name || b.id)),
+          render: (b) => h('div', { class: 'row app-tbl-cell' }, renderOverviewAppIcon(b.name || b.id, b.category || 0, 28), h('strong', null, b.name || b.id)),
         },
         { key: 'category', label: '应用分类', render: (b) => renderBadge('muted', b.category || '内置应用') },
         { key: 'id', label: '特征标识', mono: true, render: (b) => b.id },

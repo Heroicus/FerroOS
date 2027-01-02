@@ -5,9 +5,9 @@ import { h, renderPasswordToggle, renderAlert, renderBadge, renderCard, renderFi
 import { AWDL_5G_CHANNEL_HINT } from '../../lib/wifi-policy.js';
 import { maxTxpowerDbm } from './wifi-smart.js';
 import {
-  COUNTRY_OPTIONS, ENC_OPTIONS,
+  COUNTRY_OPTIONS, DFS_CAC_NOTICE_TEXT, ENC_OPTIONS,
   bandwidthHtmodeOpts, buildSel, ch2gOpts, ch5gOpts, checkWirelessSave, composeHtmode, dot,
-  fix2gCh, fix5gCh, fld, fmtLive, formatEncLabel, parseWorkModeAndWidth, pwdWrap, resolveBandHtmode, row, secRef, setOpts,
+  fix2gCh, fix5gCh, fld, fmtLive, formatEncLabel, is5gDfsSelection, parseWorkModeAndWidth, pwdWrap, resolveBandHtmode, row, secRef, setOpts,
   unknownChannel, utf8Len, widthOf, workModeLabel, workModeOpts,
 } from './radios-helpers.js';
 import { buildTxPower } from './radios-txpower.js';
@@ -105,6 +105,26 @@ export function renderBandCard(ctx, {
   });
   syncP();
 
+  const needsDfsNoticeFor = (chVal, htVal, ccVal) => (
+    is5g && (
+      is5gDfsSelection(chVal, htVal, ccVal)
+      || Boolean(radio?.dfs_cac)
+      || Boolean(radio && !radio.disabled && radio.ap_enabled === false)
+    )
+  );
+  const initDfsNotice = needsDfsNoticeFor(san.value, initHt, initC);
+  const dfsNoticeEl = is5g
+    ? h(
+      'div',
+      {
+        ref: (el) => { br.dfsNoticeEl = el; },
+        'data-key': 'dfs-cac-notice',
+        style: { display: initDfsNotice ? '' : 'none' },
+      },
+      renderAlert('info', 'DFS 雷达检测提示', DFS_CAC_NOTICE_TEXT)
+    )
+    : null;
+
   const syncCh = (extraNote = '') => {
     const cSel = br.chSel || chSel;
     const ctSel = br.ctrySel || ctrySel;
@@ -113,6 +133,10 @@ export function renderBandCard(ctx, {
     const r = is5g ? fix5gCh(cSel.value, ht, ctSel.value) : fix2gCh(cSel.value, ctSel.value);
     setOpts(cSel, is5g ? ch5gOpts(ht, ctSel.value) : ch2gOpts(ctSel.value), r.value);
     pwr?.syncLimit?.();
+    if (is5g) {
+      const dn = br.dfsNoticeEl || dfsNoticeEl;
+      if (dn) dn.style.display = needsDfsNoticeFor(r.value, ht, ctSel.value) ? '' : 'none';
+    }
     getRepaintSpectrum?.()?.();
     const hm = bandHintFor(r.reason, ht, r.adjusted, extraNote);
     hintEl.textContent = hm.text;
@@ -179,6 +203,7 @@ export function renderBandCard(ctx, {
   const pwr = buildTxPower(radio?.txpower ?? 'auto', isReplay || !radio, {
     band: bandKey,
     liveDbm: radio?.live_txpower_dbm ?? radio?.txpower_dbm ?? null,
+    recommendedDbm: radio?.recommended_txpower_dbm ?? null,
     getMaxDbm: () => maxTxpowerDbm(bandKey, (br.ctrySel || ctrySel)?.value || initC, (br.chSel || chSel)?.value || san.value, curHtmode()),
     onChanged: () => changed(bandKey),
     onClamped: (prev, cap) => ctx.store?.toast?.(`${title} 发射功率 ${prev} dBm 超出当前地区/信道上限，已自动限幅为 ${cap} dBm`, 'warn', 4500),
@@ -197,6 +222,10 @@ export function renderBandCard(ctx, {
     const r = is5g ? fix5gCh(ch, ht, ctSel.value) : fix2gCh(ch, ctSel.value);
     setOpts(cSel, is5g ? ch5gOpts(ht, ctSel.value) : ch2gOpts(ctSel.value), r.value);
     pwr?.syncLimit?.();
+    if (is5g) {
+      const dn = br.dfsNoticeEl || dfsNoticeEl;
+      if (dn) dn.style.display = needsDfsNoticeFor(r.value, ht, ctSel.value) ? '' : 'none';
+    }
     changed(bandKey);
     hintEl.textContent = `已采用推荐信道 ${r.value}，点击保存生效。`;
     hintEl.style.color = 'var(--accent)';
@@ -313,6 +342,7 @@ export function renderBandCard(ctx, {
           'div',
           { class: 'stack rf-band-form-body' },
           san.adjusted ? renderAlert('warn', '请核对固定信道', san.reason) : null,
+          dfsNoticeEl,
           fld('无线名称 (SSID)', ssidIn),
           fld('安全加密方式', encSel),
           pwdF,

@@ -624,6 +624,7 @@ pub fn run_agent_main(args: &[String]) -> i32 {
     let mut verbose = false;
     let mut udp_port: u16 = ZMESH_UDP_FALLBACK_PORT;
     let mut deadman_sec: u16 = DEFAULT_FTTR_DEADMAN_SEC;
+    let mut work_dir: Option<PathBuf> = None;
 
     let mut i = 1usize;
     while i < args.len() {
@@ -667,6 +668,7 @@ pub fn run_agent_main(args: &[String]) -> i32 {
             }
             "--work-dir" if i + 1 < args.len() => {
                 i += 1;
+                work_dir = Some(PathBuf::from(&args[i]));
             }
             "--deadman-sec" if i + 1 < args.len() => {
                 i += 1;
@@ -762,6 +764,30 @@ pub fn run_agent_main(args: &[String]) -> i32 {
     let loop_sock = LoopGuardSocket::open();
 
     let mut agent = AgentCore::new(effective_al_mac, &bridge_name);
+    agent.backend_id = backend_name;
+    if let Ok(model_str) = fs::read_to_string(root_prefix.join("tmp/sysinfo/model")) {
+        let trimmed = model_str.trim();
+        if !trimmed.is_empty() {
+            let vendor = if trimmed.to_ascii_uppercase().contains("ZTE") {
+                "ZTE"
+            } else {
+                "ZWRT"
+            };
+            agent.set_device_identity(vendor, trimmed, "");
+        }
+    }
+    let _ = agent.refresh_telemetry(&mut backend);
+    let status_dir = work_dir.unwrap_or_else(|| root_prefix.join("tmp/zmesh-agent"));
+    let write_agent_status = |ag: &AgentCore| {
+        if fs::create_dir_all(&status_dir).is_ok() {
+            let tmp = status_dir.join("status.json.tmp");
+            let dst = status_dir.join("status.json");
+            if fs::write(&tmp, ag.status_json()).is_ok() {
+                let _ = fs::rename(&tmp, &dst);
+            }
+        }
+    };
+    write_agent_status(&agent);
     let pon_mac = read_iface_mac(&root_prefix, "pon").unwrap_or(effective_al_mac);
     let fttr_enabled = fttr_adopt_opt.unwrap_or(act.auto_adopt_fttr);
     let mut fttr = FttrAdoptFsm::new(
@@ -878,6 +904,7 @@ pub fn run_agent_main(args: &[String]) -> i32 {
 
         // 6. Advance 802.11s wireless backhaul loop guard
         bh.tick(&mut bh_ops, now_ms, agent.controller_seen_ms);
+        write_agent_status(&agent);
 
         if once || shutdown_requested() {
             agent.shutdown(&mut backend);
@@ -2152,18 +2179,37 @@ config wifi-iface 'zte_wifi7_mlo'
         assert_eq!(agent.proto_mode, ProtoMode::EasyMeshStd);
         assert_eq!(agent.state, AgentState::Onboarding);
 
-        // Standard WSC M2 commits immediately into Bound without waiting for ZMesh-Ext 2PC Commit
-        let mut wsc_m2 = CmduBuilder::new(core::CMDU_AP_AUTOCFG_WSC, 31, core::CMDU_FLAG_LAST_FRAG);
-        let mut body = vec![0x10, 0x22, 0x00, 0x01, 0x05];
-        body.extend_from_slice(b"StdEasyMeshSSID");
-        wsc_m2.push_tlv(core::TLV_WSC, &body);
+        // Registrar parses real WSC 2.0 M1 from Agent and builds encrypted WSC M2
+        let m1_raw = r1.reply.expect("agent must transmit WSC M1");
+        let (_, m1_tlvs) = crate::wire_1905::cmdu_parse(&m1_raw).unwrap();
+        let m1_wsc = m1_tlvs.find(core::TLV_WSC).expect("M1 WSC TLV");
+        assert!(m1_wsc.val.len() >= 260, "M1 must carry full WSC 2.0 attributes + 192B DH pubkey");
+        let mut registrar = crate::wire_1905::WscSession::default();
+        crate::wire_1905::wsc_parse_m1_tlv(m1_wsc.val, &mut registrar).unwrap();
+        let m2_intent = crate::ir::IntentIr {
+            ssid: "StdEasyMeshSSID".into(),
+            passphrase: "EasyMeshPassword2026".into(),
+            akm_mask: crate::ir::AkmFlags::new(crate::ir::AkmFlags::PSK2_SAE),
+            ..Default::default()
+        };
+        let m2_raw = crate::wire_1905::wsc_build_m2_cmdu(
+            &mut registrar,
+            &agent.radios[0].ruid,
+            &m2_intent,
+            31,
+            None,
+        )
+        .unwrap();
+
+        // Standard WSC M2 decrypts, verifies HMAC/KeyWrapAuth, and commits immediately into Bound
         let r2 = agent
-            .handle_cmdu(&mut backend, ctrl_mac, &wsc_m2.finish(), 2_000)
+            .handle_cmdu(&mut backend, ctrl_mac, &m2_raw, 2_000)
             .unwrap();
         assert!(r2.accepted);
         assert_eq!(agent.state, AgentState::Bound);
         assert!(agent.configured);
         assert_eq!(backend.applied[0].ssid, "StdEasyMeshSSID");
+        assert_eq!(backend.applied[0].passphrase, "EasyMeshPassword2026");
 
         // Client Association Control CMDU (0x8016) blocks STA with timer
         let sta = [0xAA, 0x11, 0x22, 0x33, 0x44, 0x55];

@@ -721,9 +721,17 @@ pub fn apply_failopen_dns_state(
     pkg.set(spec, "noresolv", "0");
 
     let mut direct_servers: Vec<String> = Vec::new();
-    let cn = cfg.cn_dns.trim();
-    if !cn.is_empty() && !is_tunnel_subnet_ip(cn, cfg) {
-        direct_servers.push(cn.to_string());
+    for cn_item in &cfg.cn_dns {
+        let cn = cn_item.trim();
+        if cn.is_empty() {
+            continue;
+        }
+        if cn.parse::<IpAddr>().is_err() {
+            continue; // defensive: validate_config rejects invalid entries upstream
+        }
+        if !is_tunnel_subnet_ip(cn, cfg) && !direct_servers.iter().any(|s| s == cn) {
+            direct_servers.push(cn.to_string());
+        }
     }
     if direct_servers.is_empty() {
         pkg.delete_option(spec, "server");

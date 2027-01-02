@@ -13,7 +13,8 @@ use crate::ir::{
     htmode_format, htmode_parse, is_valid_unicast_mac, is_verified_unicast_bssid, mac_is_zero,
     AkmFlags, BackhaulTier, ClientIr, IntentIr, MeshError, NodeIr, NrEntryIr, PortIr, RadioCfgIr,
     RadioIr, RoamReqIr, ZMESH_MAX_BTM_CANDS, ZMESH_MAX_NR_ENTRIES, ZMESH_MAX_PORTS,
-    ZMESH_MAX_RADIOS, ZMESH_MAX_RADIO_CFG, ZMESH_MAX_TLVS, ZMESH_RSSI_INVALID, ZMESH_RV_BW,
+    ZMESH_MAX_RADIOS, ZMESH_MAX_RADIO_CFG, ZMESH_MAX_TLVS, ZMESH_MAX_VAPS, ZMESH_RSSI_INVALID,
+    ZMESH_RV_BW,
     ZMESH_RV_CHANNEL, ZMESH_RV_STA, ZMESH_RV_STATE, ZMESH_RV_TXPOWER, ZMESH_RV_UTIL,
     ZMESH_SET_HTMODE, ZMESH_STEER_F_HARD, ZMESH_STEER_F_SOFT,
 };
@@ -1787,6 +1788,34 @@ pub fn build_chan_pref_query(mid: u16) -> Vec<u8> {
     CmduWriter::new(CMDU_CHAN_PREF_QUERY, mid, FLAG_LAST_FRAG).finish()
 }
 
+pub fn build_link_metric_query(mid: u16) -> Vec<u8> {
+    let mut w = CmduWriter::new(CMDU_LINK_METRIC_QUERY, mid, FLAG_LAST_FRAG);
+    // IEEE 1905.1 §6.4.10: query all neighbors (0x00), both TX and RX link metrics (0x02)
+    let _ = w.put_tlv(TLV_LINK_METRIC_QUERY, &[0x00, 0x02]);
+    w.finish()
+}
+
+/// Extracts neighbor 1905 AL-MACs from `TLV_1905_NEIGHBOR (0x07)` TLVs.
+pub fn extract_1905_neighbors(tlvs: &TlvIndex<'_>) -> Vec<[u8; 6]> {
+    let mut out = Vec::new();
+    for t in &tlvs.items {
+        if t.ty != TLV_1905_NEIGHBOR || t.val.len() < 13 {
+            continue;
+        }
+        // 6B local interface MAC + N * (6B neighbor AL-MAC + 1B bridge flag)
+        let mut pos = 6usize;
+        while pos + 7 <= t.val.len() {
+            let mut m = [0u8; 6];
+            m.copy_from_slice(&t.val[pos..pos + 6]);
+            if is_valid_unicast_mac(&m) && !out.contains(&m) {
+                out.push(m);
+            }
+            pos += 7;
+        }
+    }
+    out
+}
+
 pub fn build_ack(mid: u16) -> Vec<u8> {
     CmduWriter::new(CMDU_1905_ACK, mid, FLAG_LAST_FRAG).finish()
 }
@@ -2365,11 +2394,137 @@ pub fn apply_ap_metrics_tlv(val: &[u8], node: &mut NodeIr) -> bool {
     false
 }
 
+fn infer_band_from_ssid_hint(ssid: &str) -> Option<u8> {
+    let lo = ssid.trim().to_ascii_lowercase();
+    if lo.is_empty() {
+        return None;
+    }
+    let has_suffix = |suf: &str| {
+        if let Some(prefix) = lo.strip_suffix(suf) {
+            prefix.is_empty()
+                || prefix.ends_with('-')
+                || prefix.ends_with('_')
+                || prefix.ends_with(' ')
+                || prefix.ends_with('.')
+        } else {
+            false
+        }
+    };
+    if has_suffix("6ghz") || has_suffix("6g") {
+        Some(2)
+    } else if has_suffix("5ghz") || has_suffix("5g") {
+        Some(1)
+    } else if has_suffix("2.4ghz") || has_suffix("2.4g") || has_suffix("2ghz") || has_suffix("2g") {
+        Some(0)
+    } else {
+        None
+    }
+}
+
+fn radio_mtype_rank(mtype: u16) -> u8 {
+    match mtype {
+        0x0109 => 6, // 11be
+        0x0108 => 5, // 11ax
+        0x0105 => 4, // 11ac
+        0x0103 | 0x0104 => 3, // 11n
+        0x0102 | 0x0101 => 2, // 11a / 11g
+        0x0100 => 1, // 11b
+        _ => 0,
+    }
+}
+
+fn fill_radio_htmode_from_mtype(r: &mut RadioIr, mtype: u16) {
+    if r.bw_mhz == 0 {
+        return;
+    }
+    let pfx = if mtype == 0x0109 || r.bw_mhz >= 320 || r.htmode.starts_with("EHT") {
+        "EHT"
+    } else if mtype == 0x0108 || r.htmode.starts_with("HE") {
+        "HE"
+    } else if mtype == 0x0105 && r.band != 0 {
+        "VHT"
+    } else {
+        "HT"
+    };
+    r.htmode = format!("{pfx}{}", r.bw_mhz);
+}
+
+/// Parses ZTE OEM `DevIdenExt` vendor TLV (`00:19:C6`, ver `0x02`, type `0x09`, sub-TLV `0x40`)
+/// to extract hardware serial number, model name, and vendor string when advertised by stock ZTE nodes.
+fn parse_zte_dev_iden_ext_tlv(val: &[u8], node: &mut NodeIr) {
+    if val.len() < 9 || val[..3] != ZTE_OUI || val[3] != 0x02 || val[5] != 0x09 {
+        return;
+    }
+    let mut pos = 6usize;
+    while pos + 3 <= val.len() {
+        let st = val[pos];
+        let sl = u16::from_be_bytes([val[pos + 1], val[pos + 2]]) as usize;
+        pos += 3;
+        if pos + sl > val.len() {
+            break;
+        }
+        let sv = &val[pos..pos + sl];
+        if st == 0x40 && sv.len() >= 132 {
+            // Layout: 128B null-padded serial + 5 length-prefixed strings:
+            //   str[0]=reserved/name, str[1]=model, str[2]=vendor, str[3]=market_sign, str[4]=extra
+            let serial = cstr_clean(&sv[..128], 31);
+            if !serial.is_empty() && node.serial_number.is_empty() {
+                node.serial_number = serial;
+            }
+            let mut off = 128usize;
+            let mut strs: [String; 5] = Default::default();
+            for s in &mut strs {
+                if off >= sv.len() {
+                    break;
+                }
+                let l = sv[off] as usize;
+                off += 1;
+                if off + l > sv.len() {
+                    break;
+                }
+                *s = cstr_clean(&sv[off..off + l], 47);
+                off += l;
+            }
+            if !strs[2].is_empty() {
+                node.vendor = strs[2].clone();
+            }
+            if !strs[1].is_empty() {
+                node.model = strs[1].clone();
+            }
+            if !strs[0].is_empty() && node.name.is_empty() {
+                node.name = strs[0].clone();
+            }
+        }
+        pos += sl;
+    }
+}
+
 /// Extracts IEEE 1905.1 / EasyMesh R1–R3+ topology & radio TLVs into `node`.
 pub fn extract_topo_tlvs(tlvs: &TlvIndex<'_>, node: &mut NodeIr) {
-    // 1. Pre-pass: 0x83 AP Operational BSS registers canonical physical RUIDs & primary BSSIDs
+    let mut bss_map: Vec<([u8; 6], usize)> = Vec::new();
+    let mut band_conf = [0u8; ZMESH_MAX_RADIOS];
+    let mut radio_mtype = [0u16; ZMESH_MAX_RADIOS];
+    let mut has_oper_bss = false;
+    let has_rs = tlvs.find_ext_sub(ExtSubType::RadioState).is_some();
+
+    // Seed band confidence from pre-existing radios
+    for (ri, r) in node.radios.iter().take(ZMESH_MAX_RADIOS).enumerate() {
+        if !r.present {
+            continue;
+        }
+        if r.channel > 0 {
+            band_conf[ri] = 3;
+        } else if infer_band_from_ruid(&r.ruid).is_some() {
+            band_conf[ri] = 2;
+        } else if r.band != 0 {
+            band_conf[ri] = 1;
+        }
+    }
+
+    // 1. Pre-pass: 0x83 AP Operational BSS registers canonical physical RUIDs & all BSS mappings
     for t in &tlvs.items {
         if t.ty == TLV_AP_OPER_BSS && !t.val.is_empty() {
+            has_oper_bss = true;
             let nrad = t.val[0] as usize;
             let mut pos = 1usize;
             for _ in 0..nrad {
@@ -2383,7 +2538,10 @@ pub fn extract_topo_tlvs(tlvs: &TlvIndex<'_>, node: &mut NodeIr) {
                 let r_idx = find_or_add_radio(node, ruid, false);
                 if let Some(idx) = r_idx {
                     if let Some(rb) = infer_band_from_ruid(&ruid) {
-                        node.radios[idx].band = rb;
+                        if idx < ZMESH_MAX_RADIOS && band_conf[idx] < 2 {
+                            node.radios[idx].band = rb;
+                            band_conf[idx] = 2;
+                        }
                     }
                 }
                 for _ in 0..nbss {
@@ -2398,17 +2556,30 @@ pub fn extract_topo_tlvs(tlvs: &TlvIndex<'_>, node: &mut NodeIr) {
                         break;
                     }
                     if let Some(idx) = r_idx {
+                        if !mac_is_zero(&bssid) && bss_map.len() < ZMESH_MAX_VAPS {
+                            bss_map.push((bssid, idx));
+                        }
                         let r = &mut node.radios[idx];
                         if mac_is_zero(&r.bssid) && !mac_is_zero(&bssid) {
                             r.bssid = bssid;
                             r.bssid_verified = is_verified_unicast_bssid(&bssid);
                         }
-                        if r.ssid.is_empty() && slen > 0 {
-                            r.ssid = String::from_utf8_lossy(&t.val[pos..pos + slen.min(32)])
-                                .into_owned();
-                            if !mac_is_zero(&bssid) {
-                                r.bssid = bssid;
-                                r.bssid_verified = is_verified_unicast_bssid(&bssid);
+                        if slen > 0 {
+                            let ssid_str =
+                                String::from_utf8_lossy(&t.val[pos..pos + slen.min(32)])
+                                    .into_owned();
+                            if r.ssid.is_empty() {
+                                r.ssid = ssid_str.clone();
+                                if !mac_is_zero(&bssid) {
+                                    r.bssid = bssid;
+                                    r.bssid_verified = is_verified_unicast_bssid(&bssid);
+                                }
+                            }
+                            if idx < ZMESH_MAX_RADIOS && band_conf[idx] < 1 {
+                                if let Some(sb) = infer_band_from_ssid_hint(&ssid_str) {
+                                    r.band = sb;
+                                    band_conf[idx] = 1;
+                                }
                             }
                         }
                     }
@@ -2418,8 +2589,9 @@ pub fn extract_topo_tlvs(tlvs: &TlvIndex<'_>, node: &mut NodeIr) {
         }
     }
 
-    // 2. Main pass over Device Ident (0x15), Device Info (0x03), Oper Chan (0x8F), AP Metrics (0x94),
-    //    EHT Operations (0xC7), Wi-Fi 7 Agent Caps (0xD4), AP MLD Config (0xE7)
+    // 2. Main pass over Device Ident (0x15), ZTE DevIdenExt (0x0B), Device Info (0x03),
+    //    Radio Basic Caps (0x85), HT/VHT/HE/WiFi6 Caps (0x86/0x87/0x88/0xAA),
+    //    Oper Chan (0x8F), AP Metrics (0x94), EHT/Wi-Fi 7 TLVs (0xC7/0xD4/0xE7)
     for t in &tlvs.items {
         match t.ty {
             TLV_DEVICE_IDENT if t.val.len() >= 192 => {
@@ -2429,12 +2601,15 @@ pub fn extract_topo_tlvs(tlvs: &TlvIndex<'_>, node: &mut NodeIr) {
                 if !s_name.is_empty() && node.name.is_empty() {
                     node.name = s_name;
                 }
-                if !s_vend.is_empty() && node.vendor.is_empty() {
+                if !s_vend.is_empty() {
                     node.vendor = s_vend;
                 }
                 if !s_mod.is_empty() {
                     node.model = s_mod;
                 }
+            }
+            TLV_VENDOR_SPECIFIC if t.val.len() >= 9 && t.val[..3] == ZTE_OUI => {
+                parse_zte_dev_iden_ext_tlv(t.val, node);
             }
             TLV_DEVICE_INFO if t.val.len() >= 7 => {
                 if mac_is_zero(&node.al_mac) {
@@ -2454,59 +2629,117 @@ pub fn extract_topo_tlvs(tlvs: &TlvIndex<'_>, node: &mut NodeIr) {
                     if pos + mlen > t.val.len() {
                         break;
                     }
-                    if (0x0100..=0x010f).contains(&mtype) && mlen >= 10 {
-                        let role_nibble = (t.val[pos + 6] >> 4) & 0x0f;
-                        if role_nibble == 0x04 {
-                            // Backhaul STA interface
-                            if !mac_is_zero(&[
-                                t.val[pos],
-                                t.val[pos + 1],
-                                t.val[pos + 2],
-                                t.val[pos + 3],
-                                t.val[pos + 4],
-                                t.val[pos + 5],
-                            ]) {
-                                node.backhaul = BackhaulTier::Wifi4Addr;
-                            }
-                        } else if role_nibble == 0x00 {
-                            let mut bssid = [0u8; 6];
+                    if !has_rs && (0x0100..=0x010f).contains(&mtype) {
+                        let (mut det_band, mut det_conf) = if mtype <= 0x0101 || mtype == 0x0103 {
+                            (0u8, 2u8)
+                        } else if matches!(mtype, 0x0102 | 0x0104 | 0x0105) {
+                            (1u8, 2u8)
+                        } else {
+                            (0u8, 0u8)
+                        };
+                        let mut det_ch = 0u8;
+                        let mut det_bw = 0u16;
+                        let mut role_nibble = 0u8;
+                        let mut bssid = [0u8; 6];
+
+                        if mlen >= 10 {
                             bssid.copy_from_slice(&t.val[pos..pos + 6]);
+                            role_nibble = (t.val[pos + 6] >> 4) & 0x0f;
                             let bw_code = t.val[pos + 7];
                             let raw_ch = t.val[pos + 8];
-                            if let Some(idx) = find_or_add_radio(node, imac, true) {
+                            if role_nibble == 0x04 {
+                                if !mac_is_zero(&bssid) {
+                                    node.backhaul = BackhaulTier::Wifi4Addr;
+                                }
+                                pos += mlen;
+                                continue;
+                            }
+                            if raw_ch > 0 {
+                                let ch_band = if raw_ch <= 14 { 0 } else { 1 };
+                                det_band = ch_band;
+                                det_conf = 3;
+                                if is_valid_primary_channel(ch_band, raw_ch) {
+                                    det_ch = raw_ch;
+                                }
+                            }
+                            det_bw = match bw_code {
+                                0 if det_ch > 0 => 20,
+                                1 => 40,
+                                2 => 80,
+                                3 | 4 => 160,
+                                5.. => 320,
+                                _ => 0,
+                            };
+                            if det_ch == 0 && raw_ch == 0 && det_bw >= 80 && det_conf == 0 {
+                                det_band = 1;
+                                det_conf = 1;
+                            }
+                        }
+
+                        if role_nibble == 0x00 {
+                            let mut r_idx = bss_map
+                                .iter()
+                                .find(|&&(bm, _)| bm == imac || (!mac_is_zero(&bssid) && bm == bssid))
+                                .map(|&(_, idx)| idx);
+                            if r_idx.is_none() {
+                                r_idx = node.radios.iter().position(|r| {
+                                    r.ruid == imac
+                                        || r.bssid == imac
+                                        || ((r.ruid[0] & 0xf0) == (imac[0] & 0xf0)
+                                            && r.ruid[1..] == imac[1..])
+                                        || (!mac_is_zero(&bssid)
+                                            && (r.ruid == bssid
+                                                || r.bssid == bssid
+                                                || ((r.ruid[0] & 0xf0) == (bssid[0] & 0xf0)
+                                                    && r.ruid[1..] == bssid[1..])))
+                                });
+                            }
+                            if r_idx.is_none() && !has_oper_bss {
+                                if det_conf > 0 {
+                                    r_idx = node.radios.iter().enumerate().position(|(ri, r)| {
+                                        ri < ZMESH_MAX_RADIOS
+                                            && band_conf[ri] > 0
+                                            && r.band == det_band
+                                    });
+                                }
+                                if r_idx.is_none() {
+                                    let is_ascii = infer_band_from_ruid(&imac).is_some();
+                                    r_idx = find_or_add_radio(node, imac, !is_ascii);
+                                }
+                            }
+                            if let Some(idx) = r_idx {
                                 let r = &mut node.radios[idx];
+                                r.present = true;
                                 if mac_is_zero(&r.bssid) && is_verified_unicast_bssid(&bssid) {
                                     r.bssid = bssid;
                                     r.bssid_verified = true;
                                 }
-                                if raw_ch > 0 {
-                                    let band = if raw_ch <= 14 { 0 } else { 1 };
-                                    r.band = band;
-                                    if is_valid_primary_channel(band, raw_ch) {
-                                        r.channel = raw_ch;
-                                        r.valid |= ZMESH_RV_CHANNEL;
+                                if idx < ZMESH_MAX_RADIOS {
+                                    if radio_mtype_rank(mtype) > radio_mtype_rank(radio_mtype[idx])
+                                    {
+                                        radio_mtype[idx] = mtype;
+                                    }
+                                    if det_conf > band_conf[idx]
+                                        && !(r.band == 2 && band_conf[idx] >= 2)
+                                    {
+                                        r.band = det_band;
+                                        band_conf[idx] = det_conf;
                                     }
                                 }
-                                let bw = match bw_code {
-                                    0 if r.channel > 0 => 20,
-                                    1 => 40,
-                                    2 => 80,
-                                    3 | 4 => 160,
-                                    5.. => 320,
-                                    _ => 0,
-                                };
-                                if bw > r.bw_mhz {
-                                    r.bw_mhz = bw;
-                                    let pfx = if mtype == 0x0109 || bw >= 320 {
-                                        "EHT"
-                                    } else if mtype == 0x0108 {
-                                        "HE"
-                                    } else if mtype == 0x0105 && r.band != 0 {
-                                        "VHT"
-                                    } else {
-                                        "HT"
-                                    };
-                                    r.htmode = format!("{pfx}{bw}");
+                                if det_ch > 0 {
+                                    r.channel = det_ch;
+                                    r.valid |= ZMESH_RV_CHANNEL;
+                                }
+                                if det_bw > r.bw_mhz {
+                                    r.bw_mhz = det_bw;
+                                    fill_radio_htmode_from_mtype(
+                                        r,
+                                        if idx < ZMESH_MAX_RADIOS && radio_mtype[idx] != 0 {
+                                            radio_mtype[idx]
+                                        } else {
+                                            mtype
+                                        },
+                                    );
                                     r.valid |= ZMESH_RV_BW;
                                 }
                             }
@@ -2515,7 +2748,154 @@ pub fn extract_topo_tlvs(tlvs: &TlvIndex<'_>, node: &mut NodeIr) {
                     pos += mlen;
                 }
             }
-            TLV_OPER_CHAN_REPORT if t.val.len() >= 8 => {
+            TLV_AP_RADIO_BASIC_CAPS if !has_rs && t.val.len() >= 8 => {
+                let mut ruid = [0u8; 6];
+                ruid.copy_from_slice(&t.val[0..6]);
+                if let Some(idx) = find_or_add_radio(node, ruid, false) {
+                    let noc = t.val[7] as usize;
+                    let mut pos = 8usize;
+                    let (mut has_2g, mut has_5g, mut has_6g) = (false, false, false);
+                    for _ in 0..noc {
+                        if pos + 3 > t.val.len() {
+                            break;
+                        }
+                        let oc = t.val[pos];
+                        let nno = t.val[pos + 2] as usize;
+                        pos += 3;
+                        if pos + nno > t.val.len() {
+                            break;
+                        }
+                        if let Some(ob) = opclass_to_band(oc) {
+                            match ob {
+                                2 => has_6g = true,
+                                1 => has_5g = true,
+                                _ => has_2g = true,
+                            }
+                        }
+                        pos += nno;
+                    }
+                    if idx < ZMESH_MAX_RADIOS {
+                        if let Some(rb) = infer_band_from_ruid(&ruid) {
+                            if band_conf[idx] < 2 {
+                                node.radios[idx].band = rb;
+                                band_conf[idx] = 2;
+                            }
+                        }
+                        if (has_6g || has_5g || has_2g) && band_conf[idx] <= 3 {
+                            node.radios[idx].band = if has_6g {
+                                2
+                            } else if has_5g {
+                                1
+                            } else {
+                                0
+                            };
+                            band_conf[idx] = 3;
+                        }
+                    }
+                }
+            }
+            TLV_AP_HT_CAPS if !has_rs && t.val.len() >= 7 => {
+                let mut ruid = [0u8; 6];
+                ruid.copy_from_slice(&t.val[0..6]);
+                if let Some(idx) = find_or_add_radio(node, ruid, false) {
+                    let flags = t.val[6];
+                    let nss = ((flags >> 6) & 0x03) + 1;
+                    let hbw = if (flags & 0x02) != 0 { 40 } else { 20 };
+                    let r = &mut node.radios[idx];
+                    if nss > r.max_nss {
+                        r.max_nss = nss;
+                    }
+                    if idx < ZMESH_MAX_RADIOS {
+                        if let Some(rb) = infer_band_from_ruid(&ruid) {
+                            if band_conf[idx] < 2 {
+                                r.band = rb;
+                                band_conf[idx] = 2;
+                            }
+                        }
+                        if radio_mtype_rank(0x0103) > radio_mtype_rank(radio_mtype[idx]) {
+                            radio_mtype[idx] = 0x0103;
+                        }
+                    }
+                    if r.bw_mhz == 0 && hbw > r.bw_mhz {
+                        r.bw_mhz = hbw;
+                        fill_radio_htmode_from_mtype(r, 0x0103);
+                    }
+                }
+            }
+            TLV_AP_VHT_CAPS if !has_rs && t.val.len() >= 12 => {
+                let mut ruid = [0u8; 6];
+                ruid.copy_from_slice(&t.val[0..6]);
+                if let Some(idx) = find_or_add_radio(node, ruid, false) {
+                    let nss = ((t.val[10] >> 5) & 0x07) + 1;
+                    let vbw = if (t.val[11] & 0xc0) != 0 { 160 } else { 80 };
+                    let r = &mut node.radios[idx];
+                    if nss > r.max_nss {
+                        r.max_nss = nss;
+                    }
+                    if idx < ZMESH_MAX_RADIOS {
+                        if band_conf[idx] < 2 {
+                            r.band = 1;
+                            band_conf[idx] = 2;
+                        }
+                        if radio_mtype_rank(0x0105) > radio_mtype_rank(radio_mtype[idx]) {
+                            radio_mtype[idx] = 0x0105;
+                        }
+                    }
+                    if r.bw_mhz < vbw {
+                        r.bw_mhz = vbw;
+                        fill_radio_htmode_from_mtype(r, 0x0105);
+                    }
+                }
+            }
+            TLV_AP_HE_CAPS if !has_rs && t.val.len() >= 9 => {
+                let mcs_len = t.val[6] as usize;
+                if 7 + mcs_len + 2 <= t.val.len() {
+                    let mut ruid = [0u8; 6];
+                    ruid.copy_from_slice(&t.val[0..6]);
+                    if let Some(idx) = find_or_add_radio(node, ruid, false) {
+                        let f1 = t.val[7 + mcs_len];
+                        let nss = ((f1 >> 5) & 0x07) + 1;
+                        let r = &mut node.radios[idx];
+                        if nss > r.max_nss {
+                            r.max_nss = nss;
+                        }
+                        if idx < ZMESH_MAX_RADIOS {
+                            if let Some(rb) = infer_band_from_ruid(&ruid) {
+                                if band_conf[idx] < 2 {
+                                    r.band = rb;
+                                    band_conf[idx] = 2;
+                                }
+                            }
+                            if radio_mtype_rank(0x0108) > radio_mtype_rank(radio_mtype[idx]) {
+                                radio_mtype[idx] = 0x0108;
+                            }
+                            if (f1 & 0x03) != 0
+                                && !(r.band == 0 && band_conf[idx] > 0)
+                                && r.bw_mhz < 160
+                            {
+                                r.bw_mhz = 160;
+                                fill_radio_htmode_from_mtype(r, 0x0108);
+                            }
+                        }
+                    }
+                }
+            }
+            TLV_AP_WIFI6_CAPS if !has_rs && t.val.len() >= 7 => {
+                let mut ruid = [0u8; 6];
+                ruid.copy_from_slice(&t.val[0..6]);
+                if let Some(idx) = find_or_add_radio(node, ruid, false) {
+                    if idx < ZMESH_MAX_RADIOS
+                        && radio_mtype_rank(0x0108) > radio_mtype_rank(radio_mtype[idx])
+                    {
+                        radio_mtype[idx] = 0x0108;
+                    }
+                    let r = &mut node.radios[idx];
+                    if r.bw_mhz > 0 && !r.htmode.starts_with("EHT") {
+                        r.htmode = format!("HE{}", r.bw_mhz);
+                    }
+                }
+            }
+            TLV_OPER_CHAN_REPORT if !has_rs && t.val.len() >= 8 => {
                 let mut ruid = [0u8; 6];
                 ruid.copy_from_slice(&t.val[0..6]);
                 let cnt = t.val[6] as usize;
@@ -2531,6 +2911,9 @@ pub fn extract_topo_tlvs(tlvs: &TlvIndex<'_>, node: &mut NodeIr) {
                         let ch = t.val[base + 1];
                         if let Some(b) = opclass_to_band(oc) {
                             r.band = b;
+                            if idx < ZMESH_MAX_RADIOS {
+                                band_conf[idx] = 3;
+                            }
                         }
                         let bw = opclass_to_bw_mhz(oc);
                         if bw > r.bw_mhz {
@@ -2554,11 +2937,10 @@ pub fn extract_topo_tlvs(tlvs: &TlvIndex<'_>, node: &mut NodeIr) {
                     }
                 }
             }
-            TLV_AP_METRICS => {
+            TLV_AP_METRICS if !has_rs => {
                 let _ = apply_ap_metrics_tlv(t.val, node);
             }
             TLV_EHT_OPERATIONS | TLV_WIFI7_AGENT_CAPS | TLV_AP_MLD_CONFIG => {
-                // Upgrade detected 5G/6G radios to EHT generation when R3+ Wi-Fi 7 TLVs are seen
                 for r in &mut node.radios {
                     if r.bw_mhz > 0 && !r.htmode.starts_with("EHT") {
                         r.htmode = format!("EHT{}", r.bw_mhz);
@@ -2569,9 +2951,21 @@ pub fn extract_topo_tlvs(tlvs: &TlvIndex<'_>, node: &mut NodeIr) {
         }
     }
 
+    // Upgrade htmode from highest detected mtype if needed
+    for (ri, r) in node.radios.iter_mut().take(ZMESH_MAX_RADIOS).enumerate() {
+        if r.bw_mhz > 0 && (radio_mtype[ri] != 0 || r.htmode.is_empty()) {
+            fill_radio_htmode_from_mtype(r, radio_mtype[ri]);
+        }
+    }
+
     // Also apply ZMesh-Ext RADIO_STATE when present (authoritative)
     if let Some((_, rs)) = tlvs.find_ext_sub(ExtSubType::RadioState) {
         let _ = ext_parse_radio_state(rs, node);
+        for r in &mut node.radios {
+            if r.band == 0 && r.channel > 14 {
+                r.band = 1;
+            }
+        }
     }
 }
 
@@ -2654,6 +3048,7 @@ pub const WSC_ATTR_R_SNONCE2: u16 = 0x1040;
 pub const WSC_ATTR_REGISTRAR_NONCE: u16 = 0x1039;
 pub const WSC_ATTR_RF_BANDS: u16 = 0x103c;
 pub const WSC_ATTR_SERIAL_NUMBER: u16 = 0x1042;
+pub const WSC_ATTR_WPS_STATE: u16 = 0x1044;
 pub const WSC_ATTR_SSID: u16 = 0x1045;
 pub const WSC_ATTR_UUID_E: u16 = 0x1047;
 pub const WSC_ATTR_UUID_R: u16 = 0x1048;
@@ -2816,14 +3211,99 @@ pub fn wsc_find_attr(buf: &[u8], target: u16) -> Option<&[u8]> {
     None
 }
 
-pub fn wsc_build_m1_cmdu(
+fn wsc_for_each_attr<'a>(buf: &'a [u8], target: u16, mut f: impl FnMut(&'a [u8])) {
+    let mut off = 0usize;
+    while off + 4 <= buf.len() {
+        let t = u16::from_be_bytes([buf[off], buf[off + 1]]);
+        let l = u16::from_be_bytes([buf[off + 2], buf[off + 3]]) as usize;
+        off += 4;
+        if off + l > buf.len() {
+            break;
+        }
+        if t == target {
+            f(&buf[off..off + l]);
+        }
+        off += l;
+    }
+}
+
+/// Optional Enrollee device identity metadata embedded into WSC 2.0 M1 attributes.
+#[derive(Clone, Debug)]
+pub struct WscDeviceInfo<'a> {
+    pub manufacturer: &'a str,
+    pub model_name: &'a str,
+    pub model_number: &'a str,
+    pub serial_number: &'a str,
+    pub device_name: &'a str,
+    /// WSC RF Bands bitmask (`0x01`=2.4G, `0x02`=5G, `0x03`=2.4G+5G, `0x04`=6G).
+    pub rf_bands: u8,
+    pub configured: bool,
+}
+
+impl Default for WscDeviceInfo<'static> {
+    fn default() -> Self {
+        Self {
+            manufacturer: "ZWRT",
+            model_name: "ZMesh-Agent",
+            model_number: "1.0",
+            serial_number: "",
+            device_name: "ZMesh-Agent",
+            rf_bands: 0x03,
+            configured: false,
+        }
+    }
+}
+
+/// Builds a complete WFA EasyMesh / WSC 2.0 M1 attribute payload (MODP-1536 DH keypair,
+/// Enrollee Nonce, UUID-E, MAC, Auth/Encr/Conn/Config/WPS State, Device Identity, RF Bands,
+/// Primary Device Type, Assoc/Config Error, Device Password ID, OS Version, WFA Version2).
+pub fn wsc_build_m1_attrs(
     sess: &mut WscSession,
     al_mac: &[u8; 6],
-    ruid: &[u8; 6],
-    mid: u16,
-    opt_ext: Option<&ExtCapsMsg>,
+    dev_info: Option<&WscDeviceInfo<'_>>,
 ) -> Result<Vec<u8>, MeshError> {
     const WFA_EXT_V2: [u8; 6] = [0x00, 0x37, 0x2a, 0x00, 0x01, 0x20];
+    const PRIM_DEV: [u8; 8] = [0x00, 0x06, 0x00, 0x50, 0xf2, 0x04, 0x00, 0x01];
+    const OS_VER: [u8; 4] = [0x80, 0x00, 0x00, 0x00];
+
+    let def = WscDeviceInfo::default();
+    let info = dev_info.unwrap_or(&def);
+    let manuf = if info.manufacturer.trim().is_empty() {
+        "ZWRT"
+    } else {
+        info.manufacturer.trim()
+    };
+    let model = if info.model_name.trim().is_empty() {
+        "ZMesh-Agent"
+    } else {
+        info.model_name.trim()
+    };
+    let model_num = if info.model_number.trim().is_empty() {
+        "1.0"
+    } else {
+        info.model_number.trim()
+    };
+    let dev_name = if info.device_name.trim().is_empty() {
+        model
+    } else {
+        info.device_name.trim()
+    };
+    let default_serial = format!(
+        "ZWRT{:02X}{:02X}{:02X}{:02X}{:02X}{:02X}",
+        al_mac[0], al_mac[1], al_mac[2], al_mac[3], al_mac[4], al_mac[5]
+    );
+    let serial = if info.serial_number.trim().is_empty() {
+        default_serial.as_str()
+    } else {
+        info.serial_number.trim()
+    };
+    let rf_bands = if info.rf_bands != 0 {
+        info.rf_bands
+    } else {
+        0x03
+    };
+    let wps_state = if info.configured { 0x02u8 } else { 0x01u8 };
+
     sess.clear();
     sess.enrollee_mac = *al_mac;
     rng_fill(&mut sess.dh_priv);
@@ -2833,7 +3313,7 @@ pub fn wsc_build_m1_cmdu(
     let mut uuid_e = [0x5au8; 16];
     uuid_e[10..16].copy_from_slice(al_mac);
 
-    let mut m1 = Vec::with_capacity(320);
+    let mut m1 = Vec::with_capacity(512);
     wsc_put_u8(&mut m1, WSC_ATTR_VERSION, 0x10);
     wsc_put_u8(&mut m1, WSC_ATTR_MSG_TYPE, WscMsgType::M1 as u8);
     wsc_put_attr(&mut m1, WSC_ATTR_UUID_E, &uuid_e);
@@ -2842,19 +3322,86 @@ pub fn wsc_build_m1_cmdu(
     wsc_put_attr(&mut m1, WSC_ATTR_PUBLIC_KEY, &sess.dh_pub);
     wsc_put_u16(&mut m1, WSC_ATTR_AUTH_TYPE_FLAGS, 0x0063);
     wsc_put_u16(&mut m1, WSC_ATTR_ENCR_TYPE_FLAGS, 0x0009);
+    wsc_put_u8(&mut m1, WSC_ATTR_CONN_TYPE_FLAGS, 0x01);
+    wsc_put_u16(&mut m1, WSC_ATTR_CONFIG_METHODS, 0x0108);
+    wsc_put_u8(&mut m1, WSC_ATTR_WPS_STATE, wps_state);
+    wsc_put_attr(
+        &mut m1,
+        WSC_ATTR_MANUFACTURER,
+        &manuf.as_bytes()[..manuf.len().min(64)],
+    );
+    wsc_put_attr(
+        &mut m1,
+        WSC_ATTR_MODEL_NAME,
+        &model.as_bytes()[..model.len().min(32)],
+    );
+    wsc_put_attr(
+        &mut m1,
+        WSC_ATTR_MODEL_NUMBER,
+        &model_num.as_bytes()[..model_num.len().min(32)],
+    );
+    wsc_put_attr(
+        &mut m1,
+        WSC_ATTR_SERIAL_NUMBER,
+        &serial.as_bytes()[..serial.len().min(32)],
+    );
+    wsc_put_attr(&mut m1, WSC_ATTR_PRIM_DEV_TYPE, &PRIM_DEV);
+    wsc_put_attr(
+        &mut m1,
+        WSC_ATTR_DEVICE_NAME,
+        &dev_name.as_bytes()[..dev_name.len().min(32)],
+    );
+    wsc_put_u8(&mut m1, WSC_ATTR_RF_BANDS, rf_bands);
+    wsc_put_u16(&mut m1, WSC_ATTR_ASSOC_STATE, 0x0000);
+    wsc_put_u16(&mut m1, WSC_ATTR_CONFIG_ERROR, 0x0000);
+    wsc_put_u16(&mut m1, WSC_ATTR_DEV_PASS_ID, 0x0000);
+    wsc_put_attr(&mut m1, WSC_ATTR_OS_VERSION, &OS_VER);
     wsc_put_attr(&mut m1, WSC_ATTR_VENDOR_EXT, &WFA_EXT_V2);
 
     sess.m1_raw = m1.clone();
     sess.last_msg_raw = m1.clone();
     sess.active = true;
+    Ok(m1)
+}
 
+pub fn wsc_build_m1_cmdu_ex(
+    sess: &mut WscSession,
+    al_mac: &[u8; 6],
+    ruid: &[u8; 6],
+    radio: Option<&RadioIr>,
+    dev_info: Option<&WscDeviceInfo<'_>>,
+    mid: u16,
+    opt_ext: Option<&ExtCapsMsg>,
+) -> Result<Vec<u8>, MeshError> {
+    let m1 = wsc_build_m1_attrs(sess, al_mac, dev_info)?;
     let mut w = CmduWriter::new(CMDU_AP_AUTOCFG_WSC, mid, FLAG_LAST_FRAG);
     let _ = w.put_tlv(TLV_AP_RADIO_ID, ruid);
+    if let Some(rd) = radio {
+        let oc = calc_global_opclass(rd.band, rd.channel.max(if rd.band == 0 { 6 } else { 36 }), rd.bw_mhz.max(20));
+        let mut rbc = [0u8; 11];
+        rbc[..6].copy_from_slice(ruid);
+        rbc[6] = 4; // max BSS supported
+        rbc[7] = 1; // 1 operating class
+        rbc[8] = oc;
+        rbc[9] = rd.txpower.clamp(1, 30) as u8;
+        rbc[10] = 0; // 0 non-operable channels
+        let _ = w.put_tlv(TLV_AP_RADIO_BASIC_CAPS, &rbc);
+    }
     let _ = w.put_tlv(TLV_WSC, &m1);
     if let Some(ext) = opt_ext {
         let _ = ext_put_caps(&mut w, ext, 0);
     }
     Ok(w.finish())
+}
+
+pub fn wsc_build_m1_cmdu(
+    sess: &mut WscSession,
+    al_mac: &[u8; 6],
+    ruid: &[u8; 6],
+    mid: u16,
+    opt_ext: Option<&ExtCapsMsg>,
+) -> Result<Vec<u8>, MeshError> {
+    wsc_build_m1_cmdu_ex(sess, al_mac, ruid, None, None, mid, opt_ext)
 }
 
 pub fn wsc_parse_m1_tlv(wsc_val: &[u8], sess: &mut WscSession) -> Result<(), MeshError> {
@@ -2934,13 +3481,18 @@ fn wsc_build_m2_attrs(
     sess.auth_key = ak;
     sess.wrap_key = wk;
 
-    let band_idx = if sess.peer_rf_bands == 0x02 || sess.peer_rf_bands == 0x04 {
+    let eff_rf = if rf_bands != 0 {
+        rf_bands
+    } else {
+        sess.peer_rf_bands
+    };
+    let band_idx = if eff_rf == 0x02 || eff_rf == 0x04 {
         1u8
     } else {
         0u8
     };
     let (eff_ssid, eff_pass, eff_akm) = if intent.split_band
-        && sess.peer_rf_bands == 0x04
+        && eff_rf == 0x04
         && !intent.ssid_5gh.is_empty()
     {
         let akm = if intent.akm_mask_5gh.bits() != 0 {
@@ -3127,6 +3679,141 @@ pub fn wsc_build_m2_tlvs(
     Ok(out)
 }
 
+/// Builds a multi-band `CMDU_AP_AUTOCFG_WSC` carrying one WSC M2 TLV per `(intent, rf_band)` pair
+/// (exact parity with legacy `zmesh_wsc_build_m2_multi_cmdu`: 2.4G TLV with `rf=0x01`, 5G TLV with `rf=0x02`/`0x06`).
+pub fn wsc_build_m2_multi_cmdu(
+    sess: &mut WscSession,
+    ruid: &[u8; 6],
+    intents: &[IntentIr],
+    rf_bands: &[u8],
+    mid: u16,
+    opt_ext: Option<&ExtCapsMsg>,
+) -> Result<Vec<u8>, MeshError> {
+    if intents.is_empty() || intents.len() != rf_bands.len() || intents.len() > 2 {
+        return Err(MeshError::Inval);
+    }
+    let bh_snap = sess.bh.clone();
+    let rcfg_snap = sess.rcfg.clone();
+    let mut w = CmduWriter::new(CMDU_AP_AUTOCFG_WSC, mid, FLAG_LAST_FRAG);
+    let _ = w.put_tlv(TLV_AP_RADIO_ID, ruid);
+    for (idx, (intent, &rf)) in intents.iter().zip(rf_bands.iter()).enumerate() {
+        // Attach backhaul/rcfg extensions on the final WSC TLV (or both if single)
+        if idx + 1 < intents.len() {
+            sess.bh.present = false;
+            sess.rcfg.present = false;
+        } else {
+            sess.bh = bh_snap.clone();
+            sess.rcfg = rcfg_snap.clone();
+        }
+        let m2 = wsc_build_m2_attrs(sess, ruid, intent, rf, None)?;
+        w.put_tlv(TLV_WSC, &m2)?;
+    }
+    if let Some(ext) = opt_ext {
+        let _ = ext_put_caps(&mut w, ext, 0);
+    }
+    Ok(w.finish())
+}
+
+fn wsc_parse_zmesh_vendor_exts(plain: &[u8], sess: &mut WscSession) {
+    wsc_for_each_attr(plain, WSC_ATTR_VENDOR_EXT, |v| {
+        if v.len() < 4 || v[..3] != ZMESH_EXT_OUI {
+            return;
+        }
+        match v[3] {
+            WSC_ZMESH_BACKHAUL if v.len() >= 7 => {
+                let mode = v[4];
+                let channel = v[5];
+                let idl = v[6] as usize;
+                if 7 + idl <= v.len() {
+                    let mesh_id = String::from_utf8_lossy(&v[7..7 + idl]).into_owned();
+                    let key = String::from_utf8_lossy(&v[7 + idl..]).into_owned();
+                    sess.bh = WscBackhaulExt {
+                        present: true,
+                        mode,
+                        channel,
+                        mesh_id,
+                        key,
+                    };
+                }
+            }
+            WSC_ZMESH_RADIO_CFG if v.len() >= 9 && v[4] == 1 => {
+                let policy = v[5];
+                let mdid = u16::from_be_bytes([v[6], v[7]]);
+                let cnt = (v[8] as usize).min(ZMESH_MAX_RADIO_CFG);
+                let mut pos = 9usize;
+                let mut radios = Vec::with_capacity(cnt);
+                for _ in 0..cnt {
+                    if pos >= v.len() {
+                        break;
+                    }
+                    let elen = v[pos] as usize;
+                    pos += 1;
+                    if elen < 10 || pos + elen > v.len() {
+                        break;
+                    }
+                    let band = v[pos];
+                    let subband = v[pos + 1];
+                    let set = v[pos + 2];
+                    let channel = v[pos + 3];
+                    let gen = v[pos + 4];
+                    let width = u16::from_be_bytes([v[pos + 5], v[pos + 6]]);
+                    let txpower_dbm = v[pos + 7] as i8;
+                    let power_level = v[pos + 8];
+                    let disabled = v[pos + 9] != 0;
+                    let htmode = if (set & ZMESH_SET_HTMODE) != 0 && width >= 20 {
+                        htmode_format(gen, width)
+                    } else {
+                        String::new()
+                    };
+                    radios.push(RadioCfgIr {
+                        band,
+                        subband,
+                        set,
+                        channel,
+                        htmode,
+                        txpower_dbm,
+                        power_level,
+                        disabled,
+                    });
+                    pos += elen;
+                }
+                sess.rcfg = WscRadioCfgExt {
+                    present: true,
+                    policy,
+                    mdid,
+                    radios,
+                };
+            }
+            _ => {}
+        }
+    });
+}
+
+fn wsc_map_ext_should_skip(buf: &[u8]) -> bool {
+    let mut skip = false;
+    wsc_for_each_attr(buf, WSC_ATTR_VENDOR_EXT, |v| {
+        if v.len() >= 6 && v[..3] == [0x00, 0x37, 0x2a] {
+            let mut pos = 3usize;
+            while pos + 2 <= v.len() {
+                let st = v[pos];
+                let sl = v[pos + 1] as usize;
+                if pos + 2 + sl > v.len() {
+                    break;
+                }
+                if st == 0x06 && sl >= 1 {
+                    let map_ext = v[pos + 2];
+                    // Multi-AP Teardown (0x10) or pure-backhaul-only BSS (0x40 without 0x20 fronthaul)
+                    if (map_ext & 0x10) != 0 || ((map_ext & 0x40) != 0 && (map_ext & 0x20) == 0) {
+                        skip = true;
+                    }
+                }
+                pos += 2 + sl;
+            }
+        }
+    });
+    skip
+}
+
 pub fn wsc_parse_m2_tlv(sess: &mut WscSession, wsc_val: &[u8]) -> Result<IntentIr, MeshError> {
     if !sess.active || wsc_val.len() < 64 {
         return Err(MeshError::Parse);
@@ -3186,14 +3873,29 @@ pub fn wsc_parse_m2_tlv(sess: &mut WscSession, wsc_val: &[u8]) -> Result<IntentI
         return Err(MeshError::Auth);
     }
 
-    let src = wsc_find_attr(&plain, WSC_ATTR_CREDENTIAL).unwrap_or(&plain);
-    let ssid_b = wsc_find_attr(src, WSC_ATTR_SSID).ok_or(MeshError::Parse)?;
+    wsc_parse_zmesh_vendor_exts(&plain[..kwa_off], sess);
+
+    let src = wsc_find_attr(&plain[..kwa_off], WSC_ATTR_CREDENTIAL).unwrap_or(&plain[..kwa_off]);
+    if wsc_map_ext_should_skip(src) {
+        zeroize_slice(&mut plain);
+        return Err(MeshError::Unsupported);
+    }
+    let Some(ssid_b) = wsc_find_attr(src, WSC_ATTR_SSID) else {
+        zeroize_slice(&mut plain);
+        return Err(MeshError::Parse);
+    };
     if ssid_b.is_empty() || ssid_b.len() > 32 {
         zeroize_slice(&mut plain);
         return Err(MeshError::Parse);
     }
+    let band_mask = wsc_find_attr(src, WSC_ATTR_RF_BANDS)
+        .or_else(|| wsc_find_attr(wsc_val, WSC_ATTR_RF_BANDS))
+        .filter(|b| !b.is_empty())
+        .map(|b| b[0] & 0x07)
+        .unwrap_or(0);
     let mut intent = IntentIr {
         ssid: String::from_utf8_lossy(ssid_b).into_owned(),
+        band_mask,
         roam_11k: true,
         roam_11v: true,
         ..Default::default()

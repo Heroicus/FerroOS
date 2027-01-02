@@ -61,7 +61,8 @@ export async function svcPanel(ctx, reload, stateRef) {
   let scope = stateRef.serviceScope || 'all';
   if ((scope === 'running' || scope === 'stopped') && !hasRun) scope = 'all';
   const cBdg = B(hasRun && runN > 0 ? 'ok' : 'info', hasRun ? `运行中 ${runN} / ${list.length}` : `共 ${list.length} 项`);
-  const tHost = h('div', null);
+  const tHost = h('div', { 'data-key': 'sys-svc-tbl-host' });
+  const liveOf = (el) => el?.__ferroLive || el;
   const byN = new Map(list.map((s) => [s.name, s]));
   const plugs = PLUGS.filter(([id]) => byN.has(id));
   const plugIds = new Set(plugs.map(([id]) => id));
@@ -110,8 +111,9 @@ export async function svcPanel(ctx, reload, stateRef) {
       checked: on,
       disabled: locked,
       'data-mutates-hw': 'true',
-      onChange: () => {
-        const w = chk.checked;
+      onChange: (ev) => {
+        const liveChk = ev?.currentTarget || chk.__ferroLive || chk;
+        const w = liveChk.checked;
         const cf =
           w && id === 'zmeshd' && (byN.get('prplmesh')?.running || byN.get('prplmesh')?.enabled)
             ? 'EasyMesh 异品牌组网'
@@ -119,7 +121,7 @@ export async function svcPanel(ctx, reload, stateRef) {
               ? 'ZMesh 组网控制器'
               : '';
         if (cf) {
-          chk.checked = false;
+          liveChk.checked = false;
           ctx.store.openModal(
             '无线组网服务切换确认',
             A('warn', `开启「${lbl}」将自动停用「${cf}」`, '两套多路由组网控制器不可同时运行，切换期间副路由将短暂重连。'),
@@ -128,14 +130,14 @@ export async function svcPanel(ctx, reload, stateRef) {
               mkB('取消', '', () => ctx.store.closeModal()),
               mkB('确认切换', 'btn-primary', () => {
                 ctx.store.closeModal();
-                chk.checked = true;
-                togglePlug(id, lbl, true, chk);
+                liveChk.checked = true;
+                togglePlug(id, lbl, true, liveChk);
               })
             )
           );
           return;
         }
-        togglePlug(id, lbl, w, chk);
+        togglePlug(id, lbl, w, liveChk);
       },
     });
     chk.checked = on;
@@ -220,8 +222,8 @@ export async function svcPanel(ctx, reload, stateRef) {
     });
     if (stateRef.serviceSort === 'rss') rows.sort((a, b) => Number(b.rss_kb ?? -1) - Number(a.rss_kb ?? -1));
     if (stateRef.serviceSort === 'name') rows.sort((a, b) => String(a.name).localeCompare(String(b.name)));
-    cBdg.textContent = rows.length === baseList.length ? (hasRun ? `运行中 ${runN} / ${list.length}` : `共 ${list.length} 项`) : `${rows.length} / ${baseList.length}`;
-    patchChildren(tHost, [
+    liveOf(cBdg).textContent = rows.length === baseList.length ? (hasRun ? `运行中 ${runN} / ${list.length}` : `共 ${list.length} 项`) : `${rows.length} / ${baseList.length}`;
+    patchChildren(liveOf(tHost), [
       T(
         [
           {
@@ -260,19 +262,19 @@ export async function svcPanel(ctx, reload, stateRef) {
               if (r.name === 'ttyd') return h('span', { class: 'hint' }, '由网络工具箱管理');
               const xs = [];
               if (r.oneshot === true) {
-                const execB = mkB('立即执行', 'btn-sm', () => act(execB, r.name, 'start', '已执行'), { disabled: locked, 'data-mutates-hw': 'true' });
+                const execB = mkB('立即执行', 'btn-sm', (ev) => act(ev?.currentTarget || execB.__ferroLive || execB, r.name, 'start', '已执行'), { disabled: locked, 'data-mutates-hw': 'true' });
                 const toggleAuto = r.enabled
-                  ? mkB('取消自启', 'btn-sm', () => act(toggleAuto, r.name, 'disable', '已取消自启', 'warn'), { disabled: locked, 'data-mutates-hw': 'true' })
-                  : mkB('设为自启', 'btn-sm btn-primary', () => act(toggleAuto, r.name, 'enable', '已设为自启'), { disabled: locked, 'data-mutates-hw': 'true' });
+                  ? mkB('取消自启', 'btn-sm', (ev) => act(ev?.currentTarget || toggleAuto.__ferroLive || toggleAuto, r.name, 'disable', '已取消自启', 'warn'), { disabled: locked, 'data-mutates-hw': 'true' })
+                  : mkB('设为自启', 'btn-sm btn-primary', (ev) => act(ev?.currentTarget || toggleAuto.__ferroLive || toggleAuto, r.name, 'enable', '已设为自启'), { disabled: locked, 'data-mutates-hw': 'true' });
                 xs.push(execB, toggleAuto);
               } else if (r.running === false) {
-                const b = mkB('启动', 'btn-sm btn-primary', () => act(b, r.name, 'start', '已启动'), { disabled: locked, 'data-mutates-hw': 'true' });
+                const b = mkB('启动', 'btn-sm btn-primary', (ev) => act(ev?.currentTarget || b.__ferroLive || b, r.name, 'start', '已启动'), { disabled: locked, 'data-mutates-hw': 'true' });
                 xs.push(b);
               } else {
-                const b = mkB('重启', 'btn-sm', () => act(b, r.name, 'restart', '已重启'), { disabled: locked, 'data-mutates-hw': 'true' });
+                const b = mkB('重启', 'btn-sm', (ev) => act(ev?.currentTarget || b.__ferroLive || b, r.name, 'restart', '已重启'), { disabled: locked, 'data-mutates-hw': 'true' });
                 xs.push(b);
                 if (!r.protected_core) {
-                  const s = mkB('停止', 'btn-sm btn-danger', () => act(s, r.name, 'stop', '已停止', 'warn'), { disabled: locked, 'data-mutates-hw': 'true' });
+                  const s = mkB('停止', 'btn-sm btn-danger', (ev) => act(ev?.currentTarget || s.__ferroLive || s, r.name, 'stop', '已停止', 'warn'), { disabled: locked, 'data-mutates-hw': 'true' });
                   xs.push(s);
                 }
               }
@@ -304,35 +306,37 @@ export async function svcPanel(ctx, reload, stateRef) {
 
   const serviceSort = mkSel([['default', '默认顺序'], ['rss', '按内存降序'], ['name', '按名称排序']], stateRef.serviceSort || 'default', {
     'aria-label': '服务排序',
-    onChange: () => { stateRef.serviceSort = serviceSort.value; paintTbl(); },
+    onChange: (ev) => { stateRef.serviceSort = (ev?.currentTarget || serviceSort.__ferroLive || serviceSort).value; paintTbl(); },
   });
 
-  const node = stk(
-    14,
-    plugs.length
-      ? C(
-          hd(h('h3', null, '常用功能快捷开关'), B(pOn ? 'ok' : 'muted', `已启用 ${pOn} / ${plugs.length} · 内存占用 ${fMb(pRss)}`)),
-          stk(10, hint('按需一键启停常用功能并同步开机自启，关闭闲置服务可释放物理内存。'), h('div', { class: 'grid-2' }, ...pRows))
-        )
-      : null,
-    C(
-      hd(row(8, h('h3', null, '系统后台服务'), cBdg), h('div', { class: 'sys-tools' }, sIn, serviceSort)),
-      stk(
-        12,
-        mkPills(
-          [
-            ['all', `全部 (${list.length - plugs.length})`],
-            ...(hasRun ? [['running', `运行中 (${runN})`], ['stopped', `未运行 (${stopped})`]] : []),
-            ['core', `系统核心 (${coreN})`],
-            ['normal', `可选扩展 (${Math.max(0, list.length - coreN - plugs.length)})`],
-          ],
-          scope,
-          (id) => { scope = id; stateRef.serviceScope = id; paintTbl(); }
-        ),
-        tHost
+  const quickCard = plugs.length
+    ? C(
+        hd(h('h3', null, '常用功能快捷开关'), B(pOn ? 'ok' : 'muted', `已启用 ${pOn} / ${plugs.length} · 内存占用 ${fMb(pRss)}`)),
+        stk(10, hint('按需一键启停常用功能并同步开机自启，关闭闲置服务可释放物理内存。'), h('div', { class: 'grid-2' }, ...pRows))
       )
+    : null;
+  if (quickCard) quickCard.setAttribute('data-key', 'sys-svc-quick');
+
+  const svcTableCard = C(
+    hd(row(8, h('h3', null, '系统后台服务'), cBdg), h('div', { class: 'sys-tools' }, sIn, serviceSort)),
+    stk(
+      12,
+      mkPills(
+        [
+          ['all', `全部 (${list.length - plugs.length})`],
+          ...(hasRun ? [['running', `运行中 (${runN})`], ['stopped', `未运行 (${stopped})`]] : []),
+          ['core', `系统核心 (${coreN})`],
+          ['normal', `可选扩展 (${Math.max(0, list.length - coreN - plugs.length)})`],
+        ],
+        scope,
+        (id) => { scope = id; stateRef.serviceScope = id; paintTbl(); }
+      ),
+      tHost
     )
   );
+  svcTableCard.setAttribute('data-key', 'sys-svc-table');
+
+  const node = stk(14, quickCard, svcTableCard);
   node._cleanup = () => {
     disposed = true;
     clearTimeout(sTm);

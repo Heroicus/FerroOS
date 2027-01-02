@@ -552,7 +552,7 @@ mod linux_ffi {
     }
 
     pub fn open_dev(path: &Path) -> io::Result<c_int> {
-        open_dev_flags(path, O_RDONLY | O_SYNC | O_CLOEXEC)
+        open_dev_flags(path, O_RDWR | O_SYNC | O_CLOEXEC)
     }
 
     fn set_i2c_slave(fd: c_int, addr: u16) -> io::Result<()> {
@@ -1787,6 +1787,12 @@ impl Zx279201Bus for InMemoryBus {
             }
         }
         let mut st = self.state.lock().unwrap();
+        // Mirror kernel 433-mfd-zx279201: clearing PONDIS_SOFT in GDTX_TX_CFG
+        // re-claims laser ownership and clears `zx201_laser_forced_off`.
+        if spi_word_addr == gpon::GDTX_TX_CFG && (val & gpon::GDTX_TX_CFG_PONDIS_SOFT) == 0 {
+            st.lease_forced_off_hw = false;
+            st.lease_status.lease_lost = false;
+        }
         st.regs.insert(spi_word_addr, val);
         st.ops.push(BusOp::Write {
             addr: spi_word_addr,

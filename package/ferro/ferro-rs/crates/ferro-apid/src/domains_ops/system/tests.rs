@@ -1696,3 +1696,86 @@ fn taurus_fitblk_ota_upload_allows_sysupgrade_itb_and_enforces_48m_and_recovery_
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn issue69_p2d_system_logs_supports_lines_limit_grep_full_and_download() {
+    use super::handle_system_logs_with_req;
+
+    let dir = tmp_dir("issue69_p2d_logs");
+    fs::create_dir_all(dir.join("var/log")).unwrap();
+    let mut log_lines = Vec::with_capacity(2300);
+    for i in 1..=2300 {
+        if i == 1500 {
+            log_lines.push(format!("Jan 02 10:00:00 router zte-fttrd: line-{i} password=SuperSecretValue42"));
+        } else if i % 10 == 0 {
+            log_lines.push(format!("Jan 02 10:00:00 router zte-fttrd: omci event line-{i}"));
+        } else {
+            log_lines.push(format!("Jan 02 10:00:00 router daemon.info netifd: tick line-{i}"));
+        }
+    }
+    fs::write(dir.join("var/log/messages"), log_lines.join("\n")).unwrap();
+    let board = BoardCapabilities::g100p_17n6();
+
+    let mk_get = |query: &str| HttpRequest {
+        method: "GET".to_string(),
+        target: if query.is_empty() {
+            "/api/system/logs".to_string()
+        } else {
+            format!("/api/system/logs?{query}")
+        },
+        path: "/api/system/logs".to_string(),
+        query: query.to_string(),
+        headers: BTreeMap::new(),
+        body: Vec::new(),
+    };
+
+    // 1. Default returns 200 tail lines
+    let def_b = resp_body(&handle_system_logs_with_req(Some(&mk_get("")), Some(&dir), false, &board));
+    assert!(def_b.contains(r#""limit":200,"returned":200,"total_matched":2300,"truncated":true"#), "{def_b}");
+    assert!(def_b.contains("line-2300") && def_b.contains("line-2101") && !def_b.contains("line-2100\""));
+
+    // 2. `?lines=1000` returns 1000 lines, `?limit=500` alias returns 500 lines
+    let l1000 = resp_body(&handle_system_logs_with_req(Some(&mk_get("lines=1000")), Some(&dir), false, &board));
+    assert!(l1000.contains(r#""limit":1000,"returned":1000,"total_matched":2300,"truncated":true"#), "{l1000}");
+    assert!(l1000.contains("line-1301") && !l1000.contains("line-1300\""));
+
+    let lim500 = resp_body(&handle_system_logs_with_req(Some(&mk_get("limit=500")), Some(&dir), false, &board));
+    assert!(lim500.contains(r#""limit":500,"returned":500,"total_matched":2300"#), "{lim500}");
+
+    // 3. Upper bound clamped to 2000 for numeric lines, while `full=1` / `lines=all` returns all 2300
+    let clamped = resp_body(&handle_system_logs_with_req(Some(&mk_get("lines=9999")), Some(&dir), false, &board));
+    assert!(clamped.contains(r#""limit":2000,"returned":2000,"total_matched":2300,"truncated":true"#), "{clamped}");
+
+    let full = resp_body(&handle_system_logs_with_req(Some(&mk_get("full=1")), Some(&dir), false, &board));
+    assert!(full.contains(r#""returned":2300,"total_matched":2300,"truncated":false,"full":true"#), "{full}");
+    assert!(!full.contains("SuperSecretValue42"), "secret must be redacted in full export!");
+
+    // 4. `?grep=` filters case-insensitively AFTER redaction (cannot oracle-probe redacted secrets)
+    let grep_fttr = resp_body(&handle_system_logs_with_req(
+        Some(&mk_get("lines=500&grep=ZTE-FTTRD")),
+        Some(&dir),
+        false,
+        &board,
+    ));
+    assert!(grep_fttr.contains(r#""returned":230,"total_matched":230,"truncated":false"#), "{grep_fttr}");
+    assert!(!grep_fttr.contains("SuperSecretValue42"), "secret must stay redacted under grep!");
+
+    let grep_secret = resp_body(&handle_system_logs_with_req(
+        Some(&mk_get("grep=SuperSecretValue42")),
+        Some(&dir),
+        false,
+        &board,
+    ));
+    assert!(grep_secret.contains(r#""returned":0,"total_matched":0"#), "grep must run after redaction: {grep_secret}");
+
+    // 5. `?download=1` returns plain-text redacted attachment with Content-Disposition
+    let dl = handle_system_logs_with_req(Some(&mk_get("download=1")), Some(&dir), false, &board);
+    assert_eq!(dl.status, 200);
+    assert_eq!(dl.content_type, "text/plain; charset=utf-8");
+    assert!(dl.extra_headers.iter().any(|(k, v)| k == "Content-Disposition" && v.contains("ferroos-syslog.log")));
+    let dl_txt = String::from_utf8(dl.body).unwrap();
+    assert_eq!(dl_txt.lines().count(), 2300);
+    assert!(!dl_txt.contains("SuperSecretValue42"));
+
+    let _ = fs::remove_dir_all(&dir);
+}

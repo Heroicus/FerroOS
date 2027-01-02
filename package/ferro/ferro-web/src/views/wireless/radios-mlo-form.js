@@ -5,9 +5,9 @@ import { h, patchChildren, renderPasswordToggle, renderSwitchRow, renderAlert, r
 import { AWDL_5G_CHANNEL_HINT } from '../../lib/wifi-policy.js';
 import { maxTxpowerDbm } from './wifi-smart.js';
 import {
-  COUNTRY_OPTIONS, MLO_ENC_OPTIONS, MLO_HTMODE_2G, MLO_HTMODE_5G,
+  COUNTRY_OPTIONS, DFS_CAC_NOTICE_TEXT, MLO_ENC_OPTIONS, MLO_HTMODE_2G, MLO_HTMODE_5G,
   bandwidthHtmodeOpts, buildSel, ch2gOpts, ch5gOpts, checkWirelessSave, composeHtmode, dot,
-  fix2gCh, fix5gCh, fld, fmtLive, isValidMloEnc, parseWorkModeAndWidth, pwdWrap, row, setOpts,
+  fix2gCh, fix5gCh, fld, fmtLive, is5gDfsSelection, isValidMloEnc, parseWorkModeAndWidth, pwdWrap, row, setOpts,
   unknownChannel, utf8Len, widthOf, workModeLabel, workModeOpts,
 } from './radios-helpers.js';
 import { buildTxPower } from './radios-txpower.js';
@@ -106,6 +106,22 @@ export function buildMloUnifiedCard(ctx, {
     hh2.textContent = r.reason;
     hh2.style.color = r.adjusted ? 'var(--warn-text)' : 'var(--ink-3)';
   };
+  const needsMloDfsNoticeFor = (chVal, htVal, ccVal) => (
+    is5gDfsSelection(chVal, htVal, ccVal)
+    || Boolean(radio5g?.dfs_cac)
+    || Boolean(mloState?.dfs_cac)
+    || Boolean(radio5g && !radio5g.disabled && radio5g.ap_enabled === false)
+  );
+  const dfsNotice5El = h(
+    'div',
+    {
+      ref: (el) => { mr.dfsNotice5El = el; },
+      'data-key': 'dfs-cac-notice',
+      style: { display: needsMloDfsNoticeFor(s5.value, initHt5, initCountry) ? '' : 'none' },
+    },
+    renderAlert('info', 'DFS 雷达检测提示', DFS_CAC_NOTICE_TEXT)
+  );
+
   const sync5 = () => {
     const c5 = mr.ch5Sel || ch5Sel;
     const t5 = mr.ht5Sel || ht5Sel;
@@ -114,6 +130,8 @@ export function buildMloUnifiedCard(ctx, {
     const r = fix5gCh(c5.value, t5.value, ct.value);
     setOpts(c5, ch5gOpts(t5.value, ct.value), r.value);
     pwr5?.syncLimit?.();
+    const dn = mr.dfsNotice5El || dfsNotice5El;
+    if (dn) dn.style.display = needsMloDfsNoticeFor(r.value, t5.value, ct.value) ? '' : 'none';
     getRepaintSpectrum?.()?.();
     hh5.textContent = r.reason;
     hh5.style.color = r.adjusted || r.reason ? 'var(--warn-text)' : 'var(--ink-3)';
@@ -154,6 +172,7 @@ export function buildMloUnifiedCard(ctx, {
   const pwr5 = buildTxPower(radio5g?.txpower ?? 'auto', isReplay || !radio5g || mloTargetMissing, {
     band: '5g',
     liveDbm: radio5g?.live_txpower_dbm ?? radio5g?.txpower_dbm ?? null,
+    recommendedDbm: radio5g?.recommended_txpower_dbm ?? null,
     getMaxDbm: () => maxTxpowerDbm('5g', (mr.ctrySel || ctrySel)?.value || initCountry, (mr.ch5Sel || ch5Sel)?.value || s5.value, composeHtmode('EHT', widthOf((mr.ht5Sel || ht5Sel)?.value || initHt5), '5g')),
     onChanged: () => changed('mlo'),
     onClamped: (prev, cap) => ctx.store?.toast?.(`5 GHz 发射功率 ${prev} dBm 超出上限，已自动限幅为 ${cap} dBm`, 'warn', 4500),
@@ -177,6 +196,7 @@ export function buildMloUnifiedCard(ctx, {
   const pwr2 = buildTxPower(radio2g?.txpower ?? 'auto', isReplay || !radio2g || mloTargetMissing, {
     band: '2g',
     liveDbm: radio2g?.live_txpower_dbm ?? radio2g?.txpower_dbm ?? null,
+    recommendedDbm: radio2g?.recommended_txpower_dbm ?? null,
     getMaxDbm: () => maxTxpowerDbm('2g', (mr.ctrySel || ctrySel)?.value || initCountry, (mr.ch2Sel || ch2Sel)?.value || s2.value, composeHtmode('EHT', widthOf((mr.ht2Sel || ht2Sel)?.value || initHt2), '2g')),
     onChanged: () => changed('mlo'),
     onClamped: (prev, cap) => ctx.store?.toast?.(`2.4 GHz 发射功率 ${prev} dBm 超出上限，已自动限幅为 ${cap} dBm`, 'warn', 4500),
@@ -205,6 +225,8 @@ export function buildMloUnifiedCard(ctx, {
     const r = fix5gCh(ch, t5.value, ct.value);
     setOpts(c5, ch5gOpts(t5.value, ct.value), r.value);
     pwr5?.syncLimit?.();
+    const dn = mr.dfsNotice5El || dfsNotice5El;
+    if (dn) dn.style.display = needsMloDfsNoticeFor(r.value, t5.value, ct.value) ? '' : 'none';
     changed('mlo');
     hh5.textContent = `已采用推荐固定信道 ${r.value}，点击保存生效。`;
     hh5.style.color = 'var(--accent)';
@@ -214,6 +236,7 @@ export function buildMloUnifiedCard(ctx, {
   const mobileBandWrap = h('div', { class: 'rf-dual-grid dual-panel-grid', 'data-mobile-band': '5g' },
     h('div', { class: 'rf-band-col', 'data-band': '5g' },
       h('div', { class: 'rf-band-head' }, row(7, dot(radio5g?.ap_enabled ? 'ok' : 'warn'), h('strong', { class: 'sub-head' }, '5G 高速链路')), renderBadge(radio5g?.ap_enabled ? 'info' : 'warn', `${fmtLive(radio5g)}`)),
+      dfsNotice5El,
       pwr5.el, h5,
       h('details', { class: 'adv-disclosure', open: s5.adjusted || undefined },
         h('summary', null, `5G 信道与射频参数（${widthOf(initHt5)}MHz · 信道 ${s5.value}）`),

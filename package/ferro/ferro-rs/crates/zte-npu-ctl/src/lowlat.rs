@@ -66,7 +66,7 @@ pub const POLL_TIMEOUT_CANDIDATE_MS: i32 = 2_000;
 pub const POLL_TIMEOUT_IDLE_MS: i32 = 30_000;
 pub const POLL_TIMEOUT_FALLBACK_MS: i32 = 4_000;
 pub const SCHEDUTIL_UP_RATE_LIMIT_US: u32 = 2_000;
-pub const SCHEDUTIL_DOWN_RATE_LIMIT_US: u32 = 50_000;
+pub const SCHEDUTIL_DOWN_RATE_LIMIT_US: u32 = 200_000;
 pub const SCHEDUTIL_RATE_LIMIT_US: u32 = 25_000;
 pub const VOW_AIRTIME_WEIGHT_MIN: u16 = 1;
 pub const VOW_AIRTIME_WEIGHT_MAX: u16 = 65_535;
@@ -4190,7 +4190,7 @@ fn tune_schedutil_dir(su_dir: &Path) -> u32 {
 }
 
 /// When the `schedutil` governor is active, configure asymmetric smooth rate limits
-/// (`up_rate_limit_us = 2000`, `down_rate_limit_us = 50000`) when available, falling back
+/// (`up_rate_limit_us = 2000`, `down_rate_limit_us = 200000`) when available, falling back
 /// to legacy `rate_limit_us = 25000` only if asymmetric sysfs knobs are absent.
 pub fn tune_schedutil_rate_limit(cpu_root: &Path) -> u32 {
     let mut wrote = 0u32;
@@ -7043,7 +7043,7 @@ ipv4     2 udp      17 175 src=192.168.10.50 dst=101.32.10.20 sport=53010 dport=
         assert_eq!(fs::read_to_string(global_su.join("rate_limit_us")).unwrap().trim(), "25000");
         assert_eq!(tune_schedutil_rate_limit(&tmp), 0);
 
-        // 2. Asymmetric layout (up_rate_limit_us / down_rate_limit_us): prefers 2000 / 50000
+        // 2. Asymmetric layout (up_rate_limit_us / down_rate_limit_us): prefers 2000 / 200000
         //    and leaves legacy rate_limit_us untouched.
         fs::write(pol0.join("scaling_governor"), "performance\n").unwrap();
         fs::write(pol0_su.join("up_rate_limit_us"), "500\n").unwrap();
@@ -7059,10 +7059,10 @@ ipv4     2 udp      17 175 src=192.168.10.50 dst=101.32.10.20 sport=53010 dport=
         fs::write(pol0.join("scaling_governor"), "schedutil\n").unwrap();
         assert_eq!(tune_schedutil_rate_limit(&tmp), 4);
         assert_eq!(fs::read_to_string(pol0_su.join("up_rate_limit_us")).unwrap().trim(), "2000");
-        assert_eq!(fs::read_to_string(pol0_su.join("down_rate_limit_us")).unwrap().trim(), "50000");
+        assert_eq!(fs::read_to_string(pol0_su.join("down_rate_limit_us")).unwrap().trim(), "200000");
         assert_eq!(fs::read_to_string(pol0_su.join("rate_limit_us")).unwrap().trim(), "300");
         assert_eq!(fs::read_to_string(global_su.join("up_rate_limit_us")).unwrap().trim(), "2000");
-        assert_eq!(fs::read_to_string(global_su.join("down_rate_limit_us")).unwrap().trim(), "50000");
+        assert_eq!(fs::read_to_string(global_su.join("down_rate_limit_us")).unwrap().trim(), "200000");
         assert_eq!(fs::read_to_string(global_su.join("rate_limit_us")).unwrap().trim(), "300");
 
         // Second pass is idempotent (zero redundant writes).

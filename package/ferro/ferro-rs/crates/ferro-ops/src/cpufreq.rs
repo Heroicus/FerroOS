@@ -17,7 +17,7 @@ use crate::resolve_root;
 
 pub const MAX_SAFE_FREQ_KHZ: u64 = 1_200_000;
 pub const SCHEDUTIL_UP_RATE_LIMIT_US: u32 = 2_000;
-pub const SCHEDUTIL_DOWN_RATE_LIMIT_US: u32 = 50_000;
+pub const SCHEDUTIL_DOWN_RATE_LIMIT_US: u32 = 200_000;
 pub const SCHEDUTIL_RATE_LIMIT_US: u32 = 25_000;
 
 /// DTS `zx279133-zte-g100-thermal.dtsi` cooling state ceilings for `cpufreq-cpu0` (`max_state == 5`).
@@ -700,7 +700,7 @@ mod tests {
     }
 
     #[test]
-    fn schedutil_writes_asymmetric_50ms_down_rate_limit_and_falls_back_to_25ms() {
+    fn schedutil_writes_asymmetric_200ms_down_rate_limit_and_falls_back_to_25ms() {
         let root = temp_root("schedutil-rl");
         setup_policy0(&root, 688_128, 1_200_000, "performance", 0);
         let pol0_su = root.join("sys/devices/system/cpu/cpufreq/policy0/schedutil");
@@ -724,7 +724,7 @@ mod tests {
         apply_cpufreq(&root, &RealCpufreqSysfs).unwrap();
         assert_eq!(fs::read_to_string(pol0_su.join("down_rate_limit_us")).unwrap().trim(), "500000");
 
-        // 2. Switching to schedutil writes up=2000, down=50000 to policy0/schedutil and global schedutil
+        // 2. Switching to schedutil writes up=2000, down=200000 to policy0/schedutil and global schedutil
         fs::write(
             root.join("etc/config/cpufreq"),
             "config cpufreq\n\toption governor 'schedutil'\n\toption minfreq '500000'\n\toption maxfreq '1200000'\n",
@@ -732,10 +732,10 @@ mod tests {
         .unwrap();
         apply_cpufreq(&root, &RealCpufreqSysfs).unwrap();
         assert_eq!(fs::read_to_string(pol0_su.join("up_rate_limit_us")).unwrap().trim(), "2000");
-        assert_eq!(fs::read_to_string(pol0_su.join("down_rate_limit_us")).unwrap().trim(), "50000");
+        assert_eq!(fs::read_to_string(pol0_su.join("down_rate_limit_us")).unwrap().trim(), "200000");
         assert_eq!(fs::read_to_string(pol0_su.join("rate_limit_us")).unwrap().trim(), "300");
         assert_eq!(fs::read_to_string(global_su.join("up_rate_limit_us")).unwrap().trim(), "2000");
-        assert_eq!(fs::read_to_string(global_su.join("down_rate_limit_us")).unwrap().trim(), "50000");
+        assert_eq!(fs::read_to_string(global_su.join("down_rate_limit_us")).unwrap().trim(), "200000");
         assert_eq!(fs::read_to_string(global_su.join("rate_limit_us")).unwrap().trim(), "300");
 
         // 3. Legacy single-knob layout without up/down falls back to rate_limit_us = 25000

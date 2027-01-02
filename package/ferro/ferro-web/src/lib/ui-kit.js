@@ -8,6 +8,8 @@ export {
   patchChildren,
   onEvent,
   isSubtreeEqual,
+  hasInteractiveControl,
+  patchDisplaySubtrees,
 } from './dom.js';
 
 export {

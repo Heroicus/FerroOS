@@ -78,6 +78,15 @@ function isFocusedControl(el, tag) {
   return typeof document !== 'undefined' && document.activeElement === el;
 }
 
+function containsActiveElement(node) {
+  if (!node || node.nodeType !== 1 || typeof document === 'undefined') return false;
+  const active = document.activeElement;
+  if (!active || active === document.body || active === document.documentElement) return false;
+  if (active === node) return true;
+  if (typeof node.contains === 'function') return node.contains(active);
+  return false;
+}
+
 function syncStyles(existing, next) {
   const oldMap = existing.__ferroStyle;
   const newMap = next.__ferroStyle;
@@ -264,7 +273,9 @@ export function morphNode(existing, next, inFocusedSelect = false) {
         if (existing.dataset[dk] !== dv) existing.dataset[dk] = dv;
       }
     }
-    if (existing.textContent !== next.textContent) {
+    const tcDesc = Object.getOwnPropertyDescriptor(existing, 'textContent');
+    const isPlainTextProp = !tcDesc || ('value' in tcDesc);
+    if ((isPlainTextProp || (!getChildNodes(existing).length && !getChildNodes(next).length)) && existing.textContent !== next.textContent) {
       existing.textContent = next.textContent;
     }
   }
@@ -284,10 +295,16 @@ export function morphNode(existing, next, inFocusedSelect = false) {
   }
 
   syncEvents(existing, next);
-  patchChildren(existing, getChildNodes(next), tag === 'SELECT' && isFocused);
+  const focusedSelect = tag === 'SELECT' && isFocused;
+  // Never mutate/re-insert <option> children while user has an open/focused <select> menu.
+  if (!focusedSelect) {
+    patchChildren(existing, getChildNodes(next), false);
+  }
 
   if (tag === 'SELECT' && !isFocused) {
-    const wantVal = next.value || (Array.isArray(next.options) ? (next.options.find((o) => o.selected)?.value ?? '') : '');
+    const opts = next.options ? Array.from(next.options) : [];
+    const selOpt = opts.find((o) => o.selected);
+    const wantVal = selOpt ? selOpt.value : (next.value ?? '');
     if (existing.value !== wantVal) existing.value = wantVal;
   }
 
@@ -334,26 +351,38 @@ export function patchChildren(parent, nextNodes, inFocusedSelect = false) {
     }
   }
 
+  let oldCursor = 0;
   for (let i = 0; i < nextList.length; i += 1) {
     if (matched[i]) continue;
     const n = nextList[i];
     if (nodeKey(n)) continue;
-    const cand = oldList[i];
-    if (cand && !used.has(cand) && !nodeKey(cand) && sameNodeType(cand, n)) {
-      matched[i] = cand;
-      used.add(cand);
+    while (oldCursor < oldList.length && (used.has(oldList[oldCursor]) || nodeKey(oldList[oldCursor]))) {
+      oldCursor += 1;
+    }
+    const curCand = oldList[oldCursor];
+    if (curCand && !used.has(curCand) && !nodeKey(curCand) && sameNodeType(curCand, n)) {
+      matched[i] = curCand;
+      used.add(curCand);
+      oldCursor += 1;
       continue;
     }
-    const nextCand = oldList[i + 1];
+    const idxCand = oldList[i];
+    if (idxCand && !used.has(idxCand) && !nodeKey(idxCand) && sameNodeType(idxCand, n)) {
+      matched[i] = idxCand;
+      used.add(idxCand);
+      continue;
+    }
+    const lookAhead = oldList[oldCursor + 1];
     if (
-      nextCand
-      && !used.has(nextCand)
-      && !nodeKey(nextCand)
-      && sameNodeType(nextCand, n)
-      && (!nextList[i + 1] || !sameNodeType(nextCand, nextList[i + 1]))
+      lookAhead
+      && !used.has(lookAhead)
+      && !nodeKey(lookAhead)
+      && sameNodeType(lookAhead, n)
+      && (!nextList[i + 1] || !sameNodeType(curCand, nextList[i + 1]))
     ) {
-      matched[i] = nextCand;
-      used.add(nextCand);
+      matched[i] = lookAhead;
+      used.add(lookAhead);
+      oldCursor += 2;
     }
   }
 
@@ -371,8 +400,109 @@ export function patchChildren(parent, nextNodes, inFocusedSelect = false) {
     const want = resolved[i];
     const atPos = curNodes[i] || null;
     if (atPos !== want) {
+      // Avoid detaching/reattaching a node that currently holds document.activeElement
+      // (which blurs inputs, closes open <select> menus, and replays CSS animations).
+      if (atPos && containsActiveElement(want) && !containsActiveElement(atPos)) {
+        const afterWant = want.nextSibling || null;
+        if (afterWant !== atPos) {
+          insertBeforeNode(parent, atPos, afterWant);
+          curNodes = getChildNodes(parent);
+          if (curNodes[i] === want) continue;
+        }
+      }
       insertBeforeNode(parent, want, atPos);
       curNodes = getChildNodes(parent);
     }
   }
+}
+
+const INTERACTIVE_TAGS = new Set(['FORM', 'INPUT', 'SELECT', 'TEXTAREA', 'BUTTON', 'A', 'DETAILS', 'SUMMARY']);
+
+function isInteractiveSelf(node) {
+  if (!node || node.nodeType !== 1) return false;
+  const tag = String(node.tagName || '').toUpperCase();
+  if (INTERACTIVE_TAGS.has(tag)) return true;
+  return Boolean(node.__ferroEvt && Object.values(node.__ferroEvt).some((fn) => typeof fn === 'function'));
+}
+
+export function hasInteractiveControl(node) {
+  if (!node || node.nodeType !== 1) return false;
+  if (isInteractiveSelf(node)) return true;
+  for (const k of getChildNodes(node)) {
+    if (hasInteractiveControl(k)) return true;
+  }
+  return false;
+}
+
+function sameOwnProps(a, b) {
+  if (!sameNodeType(a, b)) return false;
+  const tag = String(a.tagName || '').toUpperCase();
+  if (typeof a.className === 'string' && typeof b.className === 'string' && a.className !== b.className) return false;
+  if (Boolean(a.disabled) !== Boolean(b.disabled)) return false;
+  if (Boolean(a.hidden) !== Boolean(b.hidden)) return false;
+  const isHtmlClass = typeof a.className === 'string' && typeof b.className === 'string';
+  const aAttrs = getAttrEntries(a).filter(([k]) => !(k === 'open' && tag === 'DETAILS') && !(k === 'class' && isHtmlClass));
+  const bAttrs = getAttrEntries(b).filter(([k]) => !(k === 'open' && tag === 'DETAILS') && !(k === 'class' && isHtmlClass));
+  if (aAttrs.length !== bAttrs.length) return false;
+  const bMap = new Map(bAttrs);
+  for (const [k, v] of aAttrs) {
+    if (!bMap.has(k) || bMap.get(k) !== v) return false;
+  }
+  const aStyle = a.__ferroStyle || (!a.attributes && a.style ? a.style : null);
+  const bStyle = b.__ferroStyle || (!b.attributes && b.style ? b.style : null);
+  if (aStyle || bStyle) {
+    const ak = aStyle ? Object.keys(aStyle) : [];
+    const bk = bStyle ? Object.keys(bStyle) : [];
+    if (ak.length !== bk.length) return false;
+    for (const k of ak) {
+      if (String(aStyle[k] ?? '') !== String(bStyle[k] ?? '')) return false;
+    }
+  }
+  return true;
+}
+
+// Strictly morph only pure read-only display subtrees when every interactive element/subtree
+// (forms, inputs, selects, buttons, links, event-bound controls) is strictly unchanged.
+// Returns false on any interactive change so callers atomically replace the whole component
+// without ever stitching cross-generation interactive closures.
+export function patchDisplaySubtrees(cur, next) {
+  if (!cur || !next || cur.nodeType !== 1 || !sameNodeType(cur, next)) return false;
+  if (isSubtreeEqual(cur, next)) return true;
+  if (isInteractiveSelf(cur) || isInteractiveSelf(next)) return false;
+  if (!hasInteractiveControl(cur) && !hasInteractiveControl(next)) {
+    morphNode(cur, next);
+    return true;
+  }
+  if (!sameOwnProps(cur, next)) return false;
+  const curKids = getChildNodes(cur);
+  const nextKids = getChildNodes(next);
+  if (!curKids.length || curKids.length !== nextKids.length) return false;
+
+  const canPatch = (a, b) => {
+    if (a === b) return true;
+    if (!a || !b || !sameNodeType(a, b)) return false;
+    if (a.nodeType === 3) return true;
+    if (isSubtreeEqual(a, b)) return true;
+    if (isInteractiveSelf(a) || isInteractiveSelf(b)) return false;
+    if (!hasInteractiveControl(a) && !hasInteractiveControl(b)) return true;
+    if (!sameOwnProps(a, b)) return false;
+    const ak = getChildNodes(a);
+    const bk = getChildNodes(b);
+    if (!ak.length || ak.length !== bk.length) return false;
+    return ak.every((child, idx) => canPatch(child, bk[idx]));
+  };
+  if (!curKids.every((ck, idx) => canPatch(ck, nextKids[idx]))) return false;
+
+  const apply = (a, b) => {
+    if (a === b || isSubtreeEqual(a, b)) return;
+    if (a.nodeType === 3 || (!hasInteractiveControl(a) && !hasInteractiveControl(b))) {
+      morphNode(a, b);
+      return;
+    }
+    const ak = getChildNodes(a);
+    const bk = getChildNodes(b);
+    for (let i = 0; i < ak.length; i += 1) apply(ak[i], bk[i]);
+  };
+  for (let i = 0; i < curKids.length; i += 1) apply(curKids[i], nextKids[i]);
+  return true;
 }

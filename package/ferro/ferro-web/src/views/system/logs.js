@@ -7,12 +7,18 @@ import {
   renderCard as C, renderDataTable as T, renderEmptyState, renderStatTile as S,
 } from '../../lib/ui-kit.js';
 import {
-  T15, syncTabQuery, hint, stk, row, hd, errRetry, mkTabs, errS,
+  T15, syncTabQuery, hint, stk, row, hd, sel, errRetry, mkTabs, errS,
   clock, fProc, logLvl, saveTxt, sanitizeLogExport,
 } from './common.js';
 import { syslogConfigDisclosure } from './logs-config.js';
 
 const LVL_META = { error: ['danger', '错误'], warn: ['warn', '警告'], info: ['ok', '信息'] };
+const LOG_LINE_CHOICES = [
+  ['200', '最近 200 行'],
+  ['500', '最近 500 行'],
+  ['1000', '最近 1000 行'],
+  ['2000', '最近 2000 行'],
+];
 
 export async function logsTab(ctx, initMode = 'syslog') {
   const normInit = initMode === 'proc' ? 'processes' : initMode;
@@ -21,6 +27,7 @@ export async function logsTab(ctx, initMode = 'syslog') {
   let pSt = 'all';
   let pSort = 'rss';
   let kw = '';
+  let lineLimit = '200';
   let selectedIdx = null;
   let scrollLocked = false;
   let pendingNewCount = 0;
@@ -62,6 +69,45 @@ export async function logsTab(ctx, initMode = 'syslog') {
     placeholder: '搜索日志关键字或模块名…',
     onInput: (e) => { kw = e.target.value; clearTimeout(sTm); sTm = setTimeout(paint, 140); },
   });
+  const limitSel = sel(LOG_LINE_CHOICES, lineLimit, 'select w-auto', {
+    'aria-label': '日志行数上限',
+    onChange: (e) => {
+      const next = String(e.target.value || '200');
+      if (next === lineLimit) return;
+      lineLimit = next;
+      if (mode !== 'processes') load(mode, true);
+    },
+  });
+  const exportFullBtn = mkB('导出完整日志', 'btn-sm', async () => {
+    if (mode === 'processes') return;
+    exportFullBtn.disabled = true;
+    const oldTxt = exportFullBtn.textContent;
+    exportFullBtn.textContent = '拉取中…';
+    try {
+      const path = mode === 'dmesg' ? 'dmesg' : 'logs';
+      const r = await ctx.api.get('/api/system/' + path + '?full=1', T15);
+      const lines = Array.isArray(r?.lines) ? r.lines : r?.[path] ? String(r[path]).split(/\r?\n/) : [];
+      const text = sanitizeLogExport(lines.join('\n'));
+      if (!text.trim()) { ctx.store.toast('当前没有可导出的完整日志', 'warn'); return; }
+      const fn = `ferroos-${mode}-full-${nowStamp()}.log`;
+      const ok = saveTxt(fn, text);
+      ctx.store.toast(ok ? `已导出完整日志 ${fn}（${lines.length} 行）` : '当前浏览器不支持文件下载', ok ? 'ok' : 'warn');
+    } catch (e) {
+      ctx.store.toast(`导出完整日志失败：${errS(e)}`, 'danger');
+    } finally {
+      if (exportFullBtn.isConnected !== false) {
+        exportFullBtn.disabled = false;
+        exportFullBtn.textContent = oldTxt;
+      }
+    }
+  });
+  const syncLogControls = () => {
+    const isProc = mode === 'processes';
+    limitSel.hidden = isProc;
+    limitSel.style.display = isProc ? 'none' : '';
+    exportFullBtn.hidden = isProc;
+    exportFullBtn.style.display = isProc ? 'none' : '';
+  };
 
   const fLines = (ls) => {
     const q = kw.trim().toLowerCase();
@@ -252,13 +298,15 @@ export async function logsTab(ctx, initMode = 'syslog') {
     syncTabQuery(mode === 'processes' ? 'proc' : mode, ctx);
     syslogHost.hidden = mode === 'processes';
     syslogHost.style.display = mode === 'processes' ? 'none' : '';
+    syncLogControls();
     ctx.sse?.setTopics?.([mode === 'syslog' ? 'logs' : mode]);
     if (force || cache[mode] === null) {
       const seq = ++versions[t];
       if (!silent) { clr(bHost); bHost.appendChild(renderEmptyState('正在读取日志数据…', '正在加载日志环形缓冲区与进程列表', null, { icon: 'terminal' })); }
       try {
         const path = t === 'syslog' ? 'logs' : t;
-        const r = await ctx.api.get('/api/system/' + path, T15);
+        const query = t !== 'processes' && lineLimit !== '200' ? `?lines=${encodeURIComponent(lineLimit)}` : '';
+        const r = await ctx.api.get('/api/system/' + path + query, T15);
         if (mode !== t || seq !== versions[t]) return;
         const delta = cacheSnapshot(t, path, r);
         if (silent && scrollLocked && mode !== 'processes') { pendingNewCount += Math.max(delta, 1); syncNewPill(); return; }
@@ -277,6 +325,8 @@ export async function logsTab(ctx, initMode = 'syslog') {
       if (!payload || typeof payload !== 'object') return;
       const path = mode === 'syslog' ? 'logs' : mode;
       if (ev !== path + '.delta') return;
+      // Preserve larger user-selected history window instead of truncating back to 200-line SSE ticks.
+      if (mode !== 'processes' && lineLimit !== '200') return;
       ++versions[mode];
       const delta = cacheSnapshot(mode, path, payload);
       if (scrollLocked && mode !== 'processes') { pendingNewCount += Math.max(delta, 1); syncNewPill(); return; }
@@ -286,8 +336,11 @@ export async function logsTab(ctx, initMode = 'syslog') {
     onTick: () => load(mode, true, true),
   });
 
+  syncLogControls();
   root.appendChild(h('div', { class: 'spread' }, tabs.el, row(8,
+    limitSel,
     mkB('复制当前视图', 'btn-sm', () => copyText(ctx, expTxt(), '已复制脱敏日志内容')),
+    exportFullBtn,
     mkB('导出日志', 'btn-sm btn-primary', () => {
       const t = expTxt();
       if (!t.trim()) { ctx.store.toast('当前没有可导出的内容', 'warn'); return; }

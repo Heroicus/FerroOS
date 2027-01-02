@@ -9,7 +9,7 @@ import {
   LONG_OPTS, SEC_API, isReplay, errMsg, muted, fmtNum,
   stk, fgrid, rowBox, spread, warn, intRange, sBtn, headB, telGrid, mIn, nIn,
   mkHead, mkField, mkInput, mkSelect, mkSwitch, mkSecret, confirmModal, postAct,
-  validIpv4, validIpv4Cidr,
+  validIpv4, validIpv4Cidr, validIpv6,
 } from './common.js';
 
 const NPU_CARRIERS = [
@@ -33,7 +33,7 @@ function openNpuProxyModal(ctx, npu, reload) {
   const ctrlIn = nIn(npu.ctrl_port ?? 51821, 1, 65535, '51821', rp);
   const tunIn = mIn(npu.tunnel_v4 || '10.251.0.2/30', '10.251.0.2/30', rp);
   const grpIn = mIn(npu.clash_vps_group || 'NPU-VPS', 'NPU-VPS', rp);
-  const cnDns = mIn(npu.cn_dns || '223.5.5.5', '223.5.5.5', rp);
+  const cnDns = mIn(Array.isArray(npu.cn_dns) ? npu.cn_dns.join(', ') : (npu.cn_dns || '223.5.5.5'), '223.5.5.5', rp);
   const vpsDns = mIn(npu.vps_dns || '10.251.0.1', '10.251.0.1', rp);
   const modeS = mkSelect(
     [{ value: 'split', label: '国内直连 / 海外 NPU 硬件分流' }, { value: 'global', label: '全局 NPU 硬件转发' }],
@@ -88,12 +88,17 @@ function openNpuProxyModal(ctx, npu, reload) {
     if (!isV6 && !intRange(udpIn.value, 1, 65535)) return warn(ctx, '数据 UDP 端口须为 1–65535', udpIn);
     if (!intRange(ctrlIn.value, 1, 65535)) return warn(ctx, '心跳端口须为 1–65535', ctrlIn);
     if (tunIn.value.trim() && !validIpv4Cidr(tunIn.value.trim())) return warn(ctx, '隧道网段须为有效 IPv4 CIDR', tunIn);
+    const cnDnsRaw = cnDns.value.trim();
+    const cnDnsList = cnDnsRaw ? cnDnsRaw.split(/[\s,]+/).filter(Boolean) : [];
+    if (cnDnsRaw && (!cnDnsList.length || cnDnsList.some((ip) => !validIpv4(ip) && !validIpv6(ip)))) {
+      return warn(ctx, '国内直连 DNS 须为有效的 IPv4/IPv6 地址列表（空格或逗号分隔）', cnDns);
+    }
     const pl = {
       action: 'save', name: nameIn.value.trim(), carrier: car, server_v4: s4, server_v6: s6,
       udp_port: isV6 ? (+npu.udp_port || 51820) : +udpIn.value, ctrl_port: +ctrlIn.value,
       tunnel_v4: tunIn.value.trim() || '10.251.0.2/30', route_mode: modeS.value,
       clash_split_brain: splitSw.chk.checked, clash_vps_group: grpIn.value.trim() || 'NPU-VPS',
-      cn_dns: cnDns.value.trim() || '223.5.5.5', vps_dns: vpsDns.value.trim() || '10.251.0.1',
+      cn_dns: cnDnsRaw || '223.5.5.5', vps_dns: vpsDns.value.trim() || '10.251.0.1',
     };
     const pv = psk.input.value.trim();
     if (psk.clearChk.checked) pl.clear_psk = true;
@@ -106,7 +111,7 @@ function openNpuProxyModal(ctx, npu, reload) {
     mkField('出站分流模式', modeS, null, 'NPU 硬件流表直通转发，零 CPU 额外开销'),
     splitSw.row,
     psk.wrap,
-    fgrid(mkField('国内直连 DNS', cnDns), mkField('VPS 隧道纯净 DNS', vpsDns))
+    fgrid(mkField('国内直连 DNS', cnDns, null, '支持多个 IP，空格或逗号分隔，默认 223.5.5.5'), mkField('VPS 隧道纯净 DNS', vpsDns))
   ), mkFoot(ctx, saveB));
 }
 

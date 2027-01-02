@@ -17,7 +17,8 @@ use super::downloads::{
 use super::generic;
 use super::npu_tun;
 use super::proxy::{
-    extract_sub_url_host, handle_proxy_engine_post, load_proxy_meta, proxy_engine_defaults,
+    active_tproxy_core, extract_sub_url_host, handle_proxy_engine_post,
+    is_proxy_dns_failopen_active, load_proxy_meta, probe_geoip_cn_status, proxy_engine_defaults,
     proxy_log_secrets,
 };
 use super::shared::{
@@ -26,9 +27,9 @@ use super::shared::{
     TPROXY_SELF_MARK,
 };
 use super::tunnels::{
-    handle_frpc_post, handle_tailscale_post, handle_zerotier_post, load_frpc_config,
-    load_tailscale_pref, load_zerotier_config, probe_tailscale_live, probe_zerotier_live,
-    tailscale_summary,
+    detect_tailscale_userspace_mode, handle_frpc_post, handle_tailscale_post, handle_zerotier_post,
+    load_frpc_config, load_tailscale_pref, load_zerotier_config, probe_tailscale_live,
+    probe_zerotier_live, tailscale_summary,
 };
 
 // ===========================================================================
@@ -50,6 +51,12 @@ struct AppSummaryEntry {
     mode: String,
     summary: String,
     tproxy_port: u16,
+    direct_offload: bool,
+    geoip_cn_count: usize,
+    geoip_cn_ready: bool,
+    geoip_cn_updating: bool,
+    geoip_cn_error: String,
+    dns_failopen_active: bool,
     has_saved_config: bool,
     config_bytes: u64,
     has_sub_url: bool,
@@ -219,6 +226,8 @@ fn collect_all_apps_summary(sysroot: Option<&Path>, board: &BoardCapabilities) -
     }
 
     // 5-7. sing-box / xray-core / mihomo
+    let geoip_cn = probe_geoip_cn_status(sysroot);
+    let dns_failopen_active = is_proxy_dns_failopen_active(sysroot);
     for (id, zh_name) in [
         ("sing-box", "Sing-box 透明代理核心"),
         ("xray-core", "Xray-core 代理引擎"),
@@ -264,6 +273,12 @@ fn collect_all_apps_summary(sysroot: Option<&Path>, board: &BoardCapabilities) -
             mode: meta.mode,
             summary,
             tproxy_port: meta.tproxy_port,
+            direct_offload: meta.direct_offload,
+            geoip_cn_count: geoip_cn.count,
+            geoip_cn_ready: geoip_cn.ready,
+            geoip_cn_updating: geoip_cn.updating,
+            geoip_cn_error: geoip_cn.last_error.clone(),
+            dns_failopen_active,
             has_saved_config,
             config_bytes,
             has_sub_url,
@@ -549,6 +564,10 @@ fn render_app_detail_json_ex(
             w.kv_bool("accept_routes", pref.accept_routes);
             w.kv_bool("accept_dns", pref.accept_dns);
             w.kv_str("netfilter_mode", pref.effective_netfilter_mode());
+            w.kv_bool("userspace_mode", detect_tailscale_userspace_mode(sysroot, pid));
+            let tproxy_owner = active_tproxy_core(sysroot);
+            w.kv_bool("tproxy_active", tproxy_owner.is_some());
+            w.kv_str("tproxy_app", tproxy_owner.unwrap_or(""));
             w.kv_bool("has_auth_key", pref.has_auth_key);
             w.key_arr("peers");
             for p in &live.peers {
@@ -743,6 +762,13 @@ fn render_app_detail_json_ex(
             w.kv_u64("config_bytes", cfg_content.len() as u64);
             w.kv_bool("npu_offload", meta.npu_offload);
             meta.write_direct_fields(&mut w);
+            let geoip_cn = probe_geoip_cn_status(sysroot);
+            w.kv_u64("geoip_cn_count", geoip_cn.count as u64);
+            w.kv_u64("geoip_cn6_count", geoip_cn.v6_count as u64);
+            w.kv_bool("geoip_cn_ready", geoip_cn.ready);
+            w.kv_bool("geoip_cn_updating", geoip_cn.updating);
+            w.kv_str("geoip_cn_error", &geoip_cn.last_error);
+            w.kv_bool("dns_failopen_active", is_proxy_dns_failopen_active(sysroot));
             if let Some(ref f4) = meta.fakeip4 {
                 w.kv_str("fakeip4", f4);
             }
@@ -933,6 +959,12 @@ pub fn handle_app_config_get(
                 w.kv_bool("has_saved_config", a.has_saved_config);
                 w.kv_u64("config_bytes", a.config_bytes);
                 w.kv_u64("tproxy_port", a.tproxy_port as u64);
+                w.kv_bool("direct_offload", a.direct_offload);
+                w.kv_u64("geoip_cn_count", a.geoip_cn_count as u64);
+                w.kv_bool("geoip_cn_ready", a.geoip_cn_ready);
+                w.kv_bool("geoip_cn_updating", a.geoip_cn_updating);
+                w.kv_str("geoip_cn_error", &a.geoip_cn_error);
+                w.kv_bool("dns_failopen_active", a.dns_failopen_active);
                 w.kv_str("self_mark", TPROXY_SELF_MARK);
                 w.kv_bool("has_sub_url", a.has_sub_url);
                 w.kv_str("sub_url_host", &a.sub_url_host);
@@ -988,12 +1020,20 @@ pub fn handle_app_config_post(
     };
     if !matches!(
         action.as_str(),
-        "save" | "start" | "stop" | "restart" | "logout" | "logs" | "fetch_sub" | "install_mihomo"
+        "save"
+            | "start"
+            | "stop"
+            | "restart"
+            | "logout"
+            | "logs"
+            | "fetch_sub"
+            | "install_mihomo"
+            | "update_geoip_cn"
     ) {
         return HttpResponse::error_json(
             400,
             "VALIDATION_ERROR",
-            "action must be save, start, stop, restart, logout, logs, fetch_sub, or install_mihomo",
+            "action must be save, start, stop, restart, logout, logs, fetch_sub, install_mihomo, or update_geoip_cn",
             req_id,
         );
     }
@@ -1015,11 +1055,11 @@ pub fn handle_app_config_post(
             req_id,
         );
     }
-    if action == "fetch_sub" && !PROXY_ENGINES.contains(&app) {
+    if matches!(action.as_str(), "fetch_sub" | "update_geoip_cn") && !PROXY_ENGINES.contains(&app) {
         return HttpResponse::error_json(
             400,
             "VALIDATION_ERROR",
-            "fetch_sub is only supported for sing-box, xray-core, and mihomo",
+            "fetch_sub/update_geoip_cn is only supported for sing-box, xray-core, and mihomo",
             req_id,
         );
     }
@@ -1473,10 +1513,14 @@ mod tests {
             .unwrap()
             .contains("mixed-port: 7890"));
 
-        // Verify tproxy nft ruleset generation uses masked RMW preserving meta mark [31:8].
+        // Verify tproxy nft ruleset generation uses masked RMW preserving meta mark [31:8]
+        // and masked self-mark / Tailscale mark isolation.
         let nft = render_tproxy_nft(7895, 1);
         assert!(nft.contains("table inet ferro_tproxy {"));
-        assert!(nft.contains("meta mark 0xff return"));
+        assert!(nft.contains("meta mark & 0x000000ff == 0x000000ff return"));
+        assert!(nft.contains("meta mark & 0x000c0000 != 0 return"));
+        assert!(nft.contains("ip saddr 100.64.0.0/10 return"));
+        assert!(nft.contains("ip6 saddr fd7a:115c:a1e0::/48 return"));
         assert!(nft.contains("tproxy ip to :7895 meta mark set meta mark & 0xffffff00 | 0x1 accept"));
         assert!(nft.contains("tproxy ip6 to :7895 meta mark set meta mark & 0xffffff00 | 0x1 accept"));
         assert!(!nft.contains("meta mark set 0x1 "));

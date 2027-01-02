@@ -385,6 +385,31 @@ pub(super) fn match_live_band<'a>(
     live_bands.get(idx)
 }
 
+/// Balanced default 5 GHz TX power (dBm) for passively-cooled MT7993 ONUs
+/// (G100S / G100P) on high-ceiling channels (e.g. UNII-3 ch149..165): 24 dBm
+/// (≈250 mW) balances thermal stability and indoor coverage while leaving
+/// 28 dBm (≈630 mW) wall-penetration mode and `auto` explicitly selectable.
+pub(crate) const BALANCED_5G_TXPOWER_DBM: u32 = 24;
+
+pub(crate) fn is_passive_high_power_5g_board(board: &BoardCapabilities) -> bool {
+    board.has_wifi && board.is_zte() && board.supports_mt7996_wifi7()
+}
+
+pub(crate) fn recommended_txpower_dbm(
+    board: &BoardCapabilities,
+    band: &str,
+    max_pwr: u32,
+) -> Option<u32> {
+    if !is_2g_band(band)
+        && is_passive_high_power_5g_board(board)
+        && max_pwr > BALANCED_5G_TXPOWER_DBM
+    {
+        Some(BALANCED_5G_TXPOWER_DBM)
+    } else {
+        None
+    }
+}
+
 /// Real-world hardware + Linux `wireless-regdb` maximum effective TX power (dBm)
 /// for MT7993 / ZX279133 (`2.4G <= 26 dBm`, `5G <= 28 dBm`), aligned with
 /// `/lib/firmware/regulatory.db` so users can never push invalid 30+ dBm limits.
@@ -850,6 +875,7 @@ pub fn handle_wireless_radios_get(
             .ok()
             .or_else(|| cfg_channel.parse::<u32>().ok());
         let max_pwr = max_txpower_dbm(band_str, eff_cc, eff_ch_num, eff_ht);
+        let rec_pwr = recommended_txpower_dbm(board, band_str, max_pwr);
         w.begin_obj();
         w.kv_str("name", &r.name);
         w.kv_str("band", band_str);
@@ -863,6 +889,16 @@ pub fn handle_wireless_radios_get(
         w.kv_str("country", eff_cc);
         w.kv_str("txpower", r.opt("txpower").unwrap_or("auto"));
         w.kv_u64("max_txpower_dbm", u64::from(max_pwr));
+        match rec_pwr {
+            Some(rec) => {
+                w.kv_u64("recommended_txpower_dbm", u64::from(rec));
+                w.kv_str("txpower_policy", "thermal_balanced");
+            }
+            None => {
+                w.kv_null("recommended_txpower_dbm");
+                w.kv_str("txpower_policy", "regulatory_auto");
+            }
+        }
         w.kv_bool("disabled", disabled);
         w.kv_str("primary_ifname", &ifname);
         w.kv_bool("ap_enabled", ap_enabled);

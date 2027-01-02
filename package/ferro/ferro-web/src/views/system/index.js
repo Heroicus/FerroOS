@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 // FerroOS 6.5.0 System Domain Router & Services/Cron Tab Coordinator
 
-import { h, clearEl as clr, renderAlert as A, renderEmptyState } from '../../lib/ui-kit.js';
+import { h, clearEl as clr, patchChildren, preserveUiState, isSubtreeEqual, renderAlert as A, renderEmptyState } from '../../lib/ui-kit.js';
 import { renderSetupWizardView } from './setup.js';
 import { renderAppStoreTab } from './app-store.js';
 import { generalTab, otaTab } from './ota-flash.js';
@@ -39,19 +39,22 @@ async function svcCronTab(ctx, stateRef, initTab = 'services') {
     body.firstChild?._cleanup?.();
   };
 
-  async function paint(t, reset = false) {
+  async function paint(t, reset = false, { silent = false } = {}) {
     const current = ++generation;
     if (reset) cronDraft = null;
-    body.firstChild?._cleanup?.();
     tab = t === 'cron' ? 'cron' : 'services';
     stateRef.svcTab = tab;
+    if (silent && tab === 'cron') return;
     tabs.sync(tab);
     syncTabQuery(tab, ctx);
     ctx.sse?.setTopics?.(tab === 'cron' ? [] : ['sys_services']);
     loadingOps += 1;
     try {
-      clr(body);
-      body.appendChild(renderEmptyState('正在读取配置…', '正在加载系统服务与计划任务', null, { icon: 'settings' }));
+      if (!silent) {
+        body.firstChild?._cleanup?.();
+        clr(body);
+        body.appendChild(renderEmptyState('正在读取配置…', '正在加载系统服务与计划任务', null, { icon: 'settings' }));
+      }
       const node =
         tab === 'cron'
           ? cronDraft || (await cronPanel(ctx, () => paint('cron', true), RB_MARKS))
@@ -61,12 +64,33 @@ async function svcCronTab(ctx, stateRef, initTab = 'services') {
         return;
       }
       if (tab === 'cron') cronDraft = node;
-      clr(body);
-      body.appendChild(node);
+      if (silent && body.firstChild) {
+        preserveUiState(body, () => {
+          if (isSubtreeEqual(body.firstChild, node)) {
+            node?._cleanup?.();
+            return;
+          }
+          const prevCleanup = body.firstChild._cleanup;
+          patchChildren(body, [node]);
+          if (prevCleanup && body.firstChild) {
+            prevCleanup();
+            body.firstChild._cleanup = node._cleanup;
+            body.firstChild._sseBusy = node._sseBusy;
+          }
+        });
+      } else {
+        clr(body);
+        body.appendChild(node);
+      }
     } finally {
       loadingOps = Math.max(0, loadingOps - 1);
     }
   }
+
+  root._silentRefresh = () => {
+    if (tab !== 'services' || loadingOps > 0 || body.firstChild?._sseBusy?.()) return;
+    return paint('services', false, { silent: true });
+  };
 
   root.appendChild(tabs.el);
   root.appendChild(body);
@@ -126,19 +150,42 @@ export async function renderView(ctx, subRoute) {
   if (act === 'logs') host._handlesSse = true;
   host._sseBusy = () => Boolean(host.firstChild?._sseBusy?.());
 
-  async function paint() {
+  async function paint({ silent = false } = {}) {
+    if (silent && host.firstChild) {
+      if (typeof host.firstChild._silentRefresh === 'function') {
+        await host.firstChild._silentRefresh();
+        return;
+      }
+      if (act === 'extensions') {
+        if (st.storeViewTab === 'repo') return;
+        try {
+          const next = await renderAppStoreTab(ctx, () => paint(), st, { isReplay: isRo, mkPills, row, stk, headRow: hd });
+          if (isSubtreeEqual(host.firstChild, next)) {
+            next?._cleanup?.();
+            return;
+          }
+          preserveUiState(host, () => {
+            for (const ch of host.children || []) ch?._cleanup?.();
+            clr(host);
+            host.appendChild(next);
+          });
+        } catch (_) {}
+        return;
+      }
+      return;
+    }
     for (const ch of host.children || []) ch?._cleanup?.();
     clr(host);
     try {
       if (act === 'setup') host.appendChild(await renderSetupWizardView(ctx));
-      else if (act === 'general') host.appendChild(await generalTab(ctx, paint, st));
-      else if (act === 'ota') host.appendChild(await otaTab(ctx, paint));
+      else if (act === 'general') host.appendChild(await generalTab(ctx, () => paint(), st));
+      else if (act === 'ota') host.appendChild(await otaTab(ctx, () => paint()));
       else if (act === 'services') host.appendChild(await svcCronTab(ctx, st, st.svcTab));
       else if (act === 'logs') {
         const logInit = qTab === 'dmesg' ? 'dmesg' : (subRoute === 'processes' || qTab === 'proc' || qTab === 'processes') ? 'processes' : 'syslog';
         host.appendChild(await logsTab(ctx, logInit));
       }
-      else if (act === 'extensions') host.appendChild(await renderAppStoreTab(ctx, paint, st, { isReplay: isRo, mkPills, row, stk, headRow: hd }));
+      else if (act === 'extensions') host.appendChild(await renderAppStoreTab(ctx, () => paint(), st, { isReplay: isRo, mkPills, row, stk, headRow: hd }));
       else host.appendChild(await backupTab(ctx, st, st.backupTab));
       if (host.firstChild?._handlesSse === true) host._handlesSse = true;
     } catch (e) {
@@ -146,6 +193,7 @@ export async function renderView(ctx, subRoute) {
     }
   }
 
+  host._silentRefresh = () => paint({ silent: true });
   host._cleanup = () => {
     for (const ch of host.children || []) ch?._cleanup?.();
   };

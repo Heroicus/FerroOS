@@ -69,12 +69,67 @@ function directCidrs(input, version) {
   return [...new Set(lines)];
 }
 
-function directPanel(ctx, cfg, rp) {
+export function formatDirectOffloadChipState(app) {
+  if (!app || String(app.mode || 'tproxy').toLowerCase() !== 'tproxy' || app.direct_offload !== true) {
+    return null;
+  }
+  if (app.geoip_cn_updating === true) {
+    return { cls: 'sec-chip', text: '直连旁路 · 拉取中', title: '正在后台拉取国内 IP 段规则库' };
+  }
+  if (app.geoip_cn_ready === false) {
+    const cnt = Number(app.geoip_cn_count || 0);
+    return {
+      cls: 'sec-chip is-warn',
+      text: `直连旁路 · IP库空占位 (${cnt})`,
+      title: '国内 IP 段规则库尚未拉取，流量将暂时全部进入代理内核，点击配置可立即更新',
+    };
+  }
+  const cnt = Number(app.geoip_cn_count || 0);
+  if (Number.isFinite(cnt) && cnt > 0) {
+    return { cls: 'sec-chip is-ok', text: `直连旁路 · ${cnt}段`, title: `国内直连 IPv4 规则已就绪（${cnt} 条）` };
+  }
+  return { cls: 'sec-chip is-ok', text: '直连旁路', title: '' };
+}
+
+function directPanel(ctx, cfg, rp, onUpdateGeoip = null) {
   const supported = typeof cfg.direct_offload === 'boolean';
   const locked = rp || !supported;
   const sw = mkSwitch('TPROXY 直连硬件旁路', supported ? '国内地址优先直连，符合条件的流量直接硬件加速转发' : '当前设备未提供旁路配置',
     cfg.direct_offload === true, null, locked);
   sw.chk.setAttribute('aria-label', 'TPROXY 直连硬件旁路');
+  const geoKnown = typeof cfg.geoip_cn_ready === 'boolean' || typeof cfg.geoip_cn_count === 'number';
+  const geoCount = Number(cfg.geoip_cn_count || 0);
+  const geoReady = cfg.geoip_cn_ready === true;
+  const geoUpdating = cfg.geoip_cn_updating === true;
+  const geoErr = String(cfg.geoip_cn_error || '').trim();
+  const geoUpdateBtn = onUpdateGeoip
+    ? sBtn(geoUpdating ? '拉取中…' : (geoReady ? '更新国内 IP 库' : '立即拉取 IP 库'),
+      geoReady ? 'btn-sm' : 'btn-sm btn-primary',
+      (e) => onUpdateGeoip(e?.currentTarget),
+      locked || geoUpdating)
+    : null;
+  const geoBar = geoKnown
+    ? h('div', { class: 'soft-panel stack-sm' },
+      spread(
+        rowBox(8,
+          h('strong', { class: 't-sub' }, '国内直连 IP 库'),
+          renderBadge(
+            geoUpdating ? 'info' : geoReady ? 'ok' : 'warn',
+            geoUpdating ? '后台拉取中…' : geoReady ? `已就绪 · ${geoCount} 条 IPv4 段` : `空占位 · ${geoCount} 条`,
+            geoUpdating
+          )),
+        geoUpdateBtn
+      ),
+      geoUpdating
+        ? muted('正在后台拉取 /etc/ipsec-gw/geoip_cn.nft，完成后将自动重载直连分流规则，可稍后刷新查看条数。')
+        : !geoReady
+          ? renderAlert(
+            'warn',
+            '国内 IP 段规则库默认空占位，直连分流暂未覆盖国内网段',
+            `当前仅有 ${geoCount} 条国内 IPv4 段。启用并保存直连旁路后系统将在后台自动拉取，也可点击「立即拉取 IP 库」马上更新。${geoErr ? `（上次拉取失败：${geoErr}）` : ''}`
+          )
+          : (geoErr ? muted(`最近一次更新提示：${geoErr}`) : null))
+    : null;
   const field = (version, example) => {
     const key = `direct_cidrs_v${version}`;
     const input = h('textarea', { class: 'textarea mono direct-networks', rows: 2, spellcheck: 'false',
@@ -90,7 +145,7 @@ function directPanel(ctx, cfg, rp) {
       sw.chk.checked = true;
       ctx.store.toast('已选国内直连，自定义网段保留。保存后生效', 'info');
     }, locked));
-  const el = h('section', { class: 'direct-bypass' }, sw.row, presets,
+  const el = h('section', { class: 'direct-bypass' }, sw.row, geoBar, presets,
     fgrid(...fields.map((f) => f.el)),
     h('span', { class: 'direct-hint' }, '每行一个网段。私有地址默认直连，无需重复添加。'));
   function read(mode) {
@@ -175,7 +230,7 @@ export async function openProxyDrawer(ctx, c, reload, ipsecOn = false, focusSub 
       const tpIn = nIn(cfg.tproxy_port ?? d?.tproxy_port ?? c.dt, 1, 65535, String(c.dt), rp);
       const wuIn = c.wu ? nIn(cfg.webui_port ?? d?.webui_port ?? c.dw, 0, 65535, '0 关闭', rp) : null;
       const tpField = mkField('透明代理端口', tpIn, renderBadge('info', `防环回标记 ${mark}`));
-      const direct = directPanel(ctx, { ...d, ...cfg }, rp);
+      const direct = directPanel(ctx, { ...d, ...cfg }, rp, (btn) => applyCore({ action: 'update_geoip_cn' }, '拉取国内 IP 库', false, btn));
       const syncM = () => {
         tpField.style.display = curMode === 'tproxy' ? 'flex' : 'none';
         direct.el.hidden = curMode !== 'tproxy';
@@ -278,6 +333,7 @@ export async function openProxyDrawer(ctx, c, reload, ipsecOn = false, focusSub 
       clearEl(body);
       body.appendChild(stk(
         errHost,
+        d?.dns_failopen_active === true ? renderAlert('info', 'DNS 已自动切换直连防断网', '检测到本地代理 DNS 端口（如 127.0.0.1#1053）未监听，系统已自动临时恢复直连 DNS 并保留原配置，代理恢复运行后将自动还原。') : null,
         !inst ? renderAlert('warn', '内核程序未安装，历史配置已安全保留', '您的配置文件与订阅链接均已完整保留，点击「一键恢复内核」即可安装核心并按原配置无损恢复。') : null,
         h('div', { class: 'sec-panel sec-drawer-bar' }, renderBadge(stTone, stLabel, true), rowBox(6, ...ctls)),
         mkField('代理转发模式', modeTabsHost),
@@ -330,7 +386,8 @@ export function buildEnginesCard(ctx, apps, reload, ipsecOn = false, track = nul
     const chips = [];
     if (inst || hasSaved) {
       chips.push(h('span', { class: 'sec-chip' }, mode === 'tproxy' ? `TPROXY :${Number(a.tproxy_port || c.dt)}` : mode.toUpperCase()));
-      if (mode === 'tproxy' && a.direct_offload === true) chips.push(h('span', { class: 'sec-chip is-ok' }, '直连旁路'));
+      const directChip = formatDirectOffloadChipState(a);
+      if (directChip) chips.push(h('span', { class: directChip.cls, title: directChip.title || undefined }, directChip.text));
       if (c.wu && wp > 0) chips.push(h('span', { class: 'sec-chip' }, `面板 :${wp}`));
       if (!inst && hasSaved && cfgBytes > 0) chips.push(h('span', { class: 'sec-chip' }, fmtBytes(cfgBytes)));
     } else {

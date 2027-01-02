@@ -23,17 +23,18 @@ export function renderSubOntHero({
   const n = state.node, o = state.onu;
   const alMac = curAlMac(), onuId = curOnuId();
   const blocked = Boolean(o?.blocked ?? n?.fttr_blocked);
+  const omci = omciStateMeta(o, n);
+  const o5WaitingOmci = Boolean(!n && o?.online === true && !blocked && omci?.tone === 'warn');
   const onlineKnown = typeof n?.online === 'boolean'
     ? n.online
     : (typeof o?.online === 'boolean' ? o.online : null);
-  const onlineTone = blocked ? 'danger' : onlineKnown === true ? 'ok' : onlineKnown === false ? 'muted' : 'warn';
-  const onlineLabel = blocked ? '已隔离' : onlineKnown === true ? '在线' : onlineKnown === false ? '离线' : '状态未上报';
+  const onlineTone = blocked ? 'danger' : o5WaitingOmci ? 'warn' : onlineKnown === true ? 'ok' : onlineKnown === false ? 'muted' : 'warn';
+  const onlineLabel = blocked ? '已隔离' : o5WaitingOmci ? 'O5 待 OMCI' : onlineKnown === true ? '在线' : onlineKnown === false ? '离线' : '状态未上报';
 
   const room = String(n?.room || o?.room || '').trim();
   const model = n?.model || o?.model || '';
   const bh = backhaulBadge(n, o);
   const proto = protoBadge(n, o);
-  const omci = omciStateMeta(o, n);
   const sn = o?.sn || o?.['序列号'] || n?.gpon_sn || n?.serial_number || '';
   const ip = n?.ip || o?.ip || '';
 

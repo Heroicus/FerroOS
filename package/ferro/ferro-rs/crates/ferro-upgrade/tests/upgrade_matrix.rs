@@ -1834,3 +1834,100 @@ fn pack_expands_sysupgrade_conf_and_keepd_globs_before_validation() {
 
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn issue26_ota_preserves_iptv_playlists_and_mihomo_on_512m_ram_budget() {
+    let root = temp_dir("issue26_iptv_mihomo");
+
+    // Seed keep.d with the shipped ferro-core / ferroos IPTV playlist & config entries
+    write_file(
+        &root.join("lib/upgrade/keep.d/ferro-core"),
+        b"/etc/ferro/\n/etc/mihomo/config.yaml\n/etc/config/zte_iptv\n/etc/iptv/\n/www/iptv/\n/www/*.m3u\n/www/*.m3u8\n/www/iptv.*\n",
+    );
+    write_file(
+        &root.join("etc/ferro/proxy-mihomo.json"),
+        br#"{"enabled":true,"mode":"tproxy","tproxy_port":7893}"#,
+    );
+    write_file(&root.join("etc/mihomo/config.yaml"), b"mode: rule\ndns:\n  listen: 0.0.0.0:1053\n");
+    write_file(&root.join("etc/config/zte_iptv"), b"config iptv 'main'\n\toption enabled '1'\n");
+    write_file(&root.join("etc/iptv/channels.m3u"), b"#EXTM3U\n#EXTINF:-1,CCTV-1\nhttp://192.168.10.1:4022/rtp/239.0.0.1:5000\n");
+    write_file(&root.join("www/iptv.m3u"), b"#EXTM3U\n#EXTINF:-1,CCTV-5\nhttp://192.168.10.1:4022/rtp/239.0.0.5:5000\n");
+    write_file(&root.join("www/iptv/local.m3u8"), b"#EXTM3U\n");
+    write_file(&root.join("www/iptv.xml"), b"<tv/>\n");
+    write_file(&root.join("www/index.html"), b"<html>not-kept-by-iptv-glob</html>\n");
+
+    // Simulate realistic G100S-17N3 512 MiB RAM board during OTA:
+    // MemAvailable = 140 MiB, staged_fw = 50 MiB, reserve = 64 MiB -> 26 MiB tmp budget;
+    // with a 35 MiB mihomo binary, old uncompressed check (35 > 26) dropped mihomo,
+    // while conservative 60% gzip estimate (21 MiB <= 26 MiB) preserves it cleanly!
+    write_file(
+        &root.join("proc/meminfo"),
+        b"MemTotal:        524288 kB\nMemAvailable:    143360 kB\n",
+    );
+    // Simulate 128 MiB NAND UBIFS with 68 MiB usable data budget (35 MiB * 1.6 = 56 MiB <= 68 MiB)
+    write_file(&root.join("sys/class/ubi/ubi0/eraseblock_size"), b"131072\n");
+    write_file(&root.join("sys/class/ubi/ubi0/avail_eraseblocks"), b"40\n");
+    write_file(&root.join("sys/class/ubi/ubi0_0/name"), b"rootfs\n");
+    write_file(&root.join("sys/class/ubi/ubi0_0/reserved_ebs"), b"240\n");
+    write_file(&root.join("sys/class/ubi/ubi0_1/name"), b"rootfs_data\n");
+    write_file(&root.join("sys/class/ubi/ubi0_1/reserved_ebs"), b"528\n");
+
+    // Sparse-sized 35 MiB mock ELF64 mihomo binary (fast to write and highly compressible)
+    let mut mihomo_hdr = vec![0u8; 35 * 1024 * 1024];
+    mihomo_hdr[0..4].copy_from_slice(b"\x7fELF");
+    mihomo_hdr[4] = 2;
+    mihomo_hdr[5] = 1;
+    write_file(&root.join("usr/bin/mihomo"), &mihomo_hdr);
+    write_file(&root.join("etc/init.d/mihomo"), b"#!/bin/sh /etc/rc.common\nSTART=99\n");
+
+    let opts = PackOptions {
+        sysroot: root.clone(),
+        profile: BackupProfile::Upgrade,
+        staged_fw_bytes: 50 * 1024 * 1024,
+        ..Default::default()
+    };
+    let tgz = root.join("issue26-upgrade.tgz");
+    let sum = pack_to_file(&tgz, &opts).unwrap();
+
+    // Mihomo binary MUST be preserved (NOT skipped as low_tmp_budget / low_ubi_budget)
+    let rb = sum
+        .pkg_manifest
+        .raw_binaries
+        .iter()
+        .find(|r| r.id == "mihomo")
+        .expect("mihomo entry in pkg manifest");
+    assert_eq!(rb.status, "preserved", "skipped={:?}", sum.manifest.skipped);
+
+    // Every IPTV subscription/playlist asset MUST be archived, while unrelated /www/index.html is not
+    for kept in [
+        "etc/config/zte_iptv",
+        "etc/iptv/channels.m3u",
+        "www/iptv.m3u",
+        "www/iptv/local.m3u8",
+        "www/iptv.xml",
+        "usr/bin/mihomo",
+    ] {
+        assert!(
+            sum.manifest.entries.iter().any(|e| e.path == kept),
+            "expected {kept} in upgrade archive"
+        );
+    }
+    assert!(!sum.manifest.entries.iter().any(|e| e.path == "www/index.html"));
+
+    // Verify & unpack into a fresh rootfs target and confirm exact content restoration
+    verify_archive(&tgz, &VerifyOptions::for_mode(VerifyMode::Upgrade)).unwrap();
+    let dst = temp_dir("issue26_iptv_restore");
+    let mut uopts = UnpackOptions::for_mode(UnpackMode::Preinit);
+    uopts.target = dst.clone();
+    uopts.state_file = None;
+    uopts.persistent_marker = None;
+    unpack_archive(&tgz, &uopts).unwrap();
+    assert!(dst.join("usr/bin/mihomo").is_file());
+    assert!(fs::read_to_string(dst.join("www/iptv.m3u")).unwrap().contains("CCTV-5"));
+    assert!(fs::read_to_string(dst.join("etc/iptv/channels.m3u")).unwrap().contains("CCTV-1"));
+    assert!(dst.join("www/iptv/local.m3u8").is_file());
+    assert!(dst.join("www/iptv.xml").is_file());
+
+    let _ = fs::remove_dir_all(&root);
+    let _ = fs::remove_dir_all(&dst);
+}

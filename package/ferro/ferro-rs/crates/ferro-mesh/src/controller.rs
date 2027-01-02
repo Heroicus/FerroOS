@@ -35,29 +35,34 @@ use crate::ir::{
     format_mac, is_valid_unicast_mac, is_verified_unicast_bssid, mac_is_zero, parse_mac,
     ActionIr, ActionKind, AkmFlags, BackhaulTier, ClientIr, HostApi, HostBand, HostBss,
     HostFronthaul, IntentIr, IrEvent, MeshError, MeshProtocol, MeshRole, NodeCred, NodeIr,
-    RadioCfgIr, RadioIr, RoamReqIr, RxFrame, ZMESH_CLI_SRC_1905_ASSOC, ZMESH_CLI_SRC_LOCAL_HAPD,
-    ZMESH_CLI_SRC_OEM_WIRED, ZMESH_ETH_P_1905, ZMESH_ETH_P_LLDP, ZMESH_HOST_ACL_ALLOW,
-    ZMESH_HOST_ACL_DENY, ZMESH_HOST_ACL_MAX, ZMESH_HOST_ACL_OFF, ZMESH_HOST_BANDS,
-    ZMESH_HOST_BSS_GUEST, ZMESH_HOST_BSS_IOT, ZMESH_HOST_BSS_PRIMARY, ZMESH_MAX_BTM_CANDS,
-    ZMESH_MAX_NODES, ZMESH_RSSI_INVALID, ZMESH_STEER_F_HARD, ZMESH_STEER_F_SOFT,
+    RadioCfgIr, RadioIr, RoamReqIr, RxFrame, ZMESH_CLI_SRC_1905_ASSOC, ZMESH_CLI_SRC_1905_METRICS,
+    ZMESH_CLI_SRC_LOCAL_HAPD, ZMESH_CLI_SRC_OEM_WIFI, ZMESH_CLI_SRC_OEM_WIRED, ZMESH_ETH_P_1905,
+    ZMESH_ETH_P_LLDP, ZMESH_HOST_ACL_ALLOW, ZMESH_HOST_ACL_DENY, ZMESH_HOST_ACL_MAX,
+    ZMESH_HOST_ACL_OFF, ZMESH_HOST_BANDS, ZMESH_HOST_BSS_GUEST, ZMESH_HOST_BSS_IOT,
+    ZMESH_HOST_BSS_PRIMARY, ZMESH_MAX_BTM_CANDS, ZMESH_MAX_NODES, ZMESH_MAX_RADIOS,
+    ZMESH_MAX_VAPS, ZMESH_RSSI_INVALID, ZMESH_RV_STA, ZMESH_STEER_F_HARD, ZMESH_STEER_F_SOFT,
 };
 use crate::lldp::lldp_parse;
+use crate::protocols::easymesh::detect_backhaul_from_tlvs;
 use crate::protocols::ProtocolRegistry;
 use crate::transport::{L2Transport, TrustedPortGate};
 use crate::wire_1905::{
-    append_zte_dev_iden_ext, build_11k_nr_body, build_ack, build_autocfg_renew,
-    build_autocfg_resp, build_client_steer, build_ctrl_topo_resp_tlvs, build_discovery,
-    build_topo_query, calc_global_opclass, cmdu_parse, fragment_cmdu, parse_btm_report,
-    parse_client_assoc_event, parse_ext_sta_link_metrics, parse_sta_link_metrics,
-    sanitize_rssi_dbm, tlv_scan, wsc_build_m2_cmdu, wsc_build_m2_tlvs, wsc_parse_m1_tlv,
-    AckRetransmitQueue, CmduDedupRing, CmduReassembler, ExtCapsMsg, WscSession, BAND_24G, BAND_5G,
-    BH_MODE_AUTO, BH_MODE_WIRED, BH_MODE_WIRELESS, CMDU_1905_ACK, CMDU_AP_AUTOCFG_SEARCH,
-    CMDU_AP_AUTOCFG_WSC, CMDU_AP_METRICS_RESP, CMDU_ASSOC_STA_METRICS_R, CMDU_CLIENT_STEER_BTM,
-    CMDU_HDR_LEN, CMDU_TOPO_NOTIFICATION, CMDU_TOPO_QUERY, CMDU_TOPO_RESPONSE,
-    EXT_CAP_2PC_ROLLBACK, EXT_CAP_BACKHAUL, EXT_CAP_CONTROLLER_READY, EXT_CAP_EASYMESH_R2,
-    EXT_CAP_IR_DELTA, EXT_CAP_RADIO_CFG, EXT_CAP_ROAM_STEER, EXT_CAP_UDP_FALLBACK,
-    EXT_CAP_WSC_M1M2, EXT_CAP_WSC_PER_BAND, FLAG_RELAY, MCAST_1905_MAC, TLV_AP_RADIO_BASIC_CAPS,
-    TLV_AP_RADIO_ID, TLV_ASSOC_STA_LINK_METRIC, TLV_AUTOCFG_FREQ_BAND, TLV_EXT_ASSOC_STA_METRIC,
+    append_zte_dev_iden_ext, build_11k_nr_body, build_ack, build_ap_cap_query, build_autocfg_renew,
+    build_autocfg_resp, build_chan_pref_query, build_client_steer, build_ctrl_topo_resp_tlvs,
+    build_discovery, build_link_metric_query, build_topo_query, calc_global_opclass, cmdu_parse,
+    ext_parse_caps, extract_1905_neighbors, extract_topo_tlvs, fragment_cmdu, infer_band_from_ruid,
+    parse_btm_report, parse_client_assoc_event, parse_ext_sta_link_metrics, parse_sta_link_metrics,
+    sanitize_rssi_dbm, tlv_scan, wsc_build_m2_cmdu, wsc_build_m2_multi_cmdu, wsc_build_m2_tlvs,
+    wsc_parse_m1_tlv, AckRetransmitQueue, CmduDedupRing, CmduReassembler, ExtCapsMsg, ExtSubType,
+    WscSession, BAND_24G, BAND_5G, BH_MODE_AUTO, BH_MODE_WIRED, BH_MODE_WIRELESS, CMDU_1905_ACK,
+    CMDU_AP_AUTOCFG_SEARCH, CMDU_AP_AUTOCFG_WSC, CMDU_AP_CAP_REPORT, CMDU_AP_METRICS_RESP,
+    CMDU_ASSOC_STA_METRICS_R, CMDU_CHAN_PREF_REPORT, CMDU_CHAN_SEL_RESP, CMDU_CLIENT_STEER_BTM,
+    CMDU_HDR_LEN, CMDU_LINK_METRIC_RESP, CMDU_OPER_CHAN_REPORT, CMDU_TOPO_NOTIFICATION,
+    CMDU_TOPO_QUERY, CMDU_TOPO_RESPONSE, EXT_CAP_2PC_ROLLBACK, EXT_CAP_BACKHAUL,
+    EXT_CAP_CONTROLLER_READY, EXT_CAP_EASYMESH_R2, EXT_CAP_IR_DELTA, EXT_CAP_RADIO_CFG,
+    EXT_CAP_ROAM_STEER, EXT_CAP_UDP_FALLBACK, EXT_CAP_WSC_M1M2, EXT_CAP_WSC_PER_BAND, FLAG_RELAY,
+    MCAST_1905_MAC, TLV_AP_OPER_BSS, TLV_AP_RADIO_BASIC_CAPS, TLV_AP_RADIO_ID, TLV_ASSOC_CLIENTS,
+    TLV_ASSOC_STA_LINK_METRIC, TLV_AUTOCFG_FREQ_BAND, TLV_DEVICE_INFO, TLV_EXT_ASSOC_STA_METRIC,
     TLV_VENDOR_SPECIFIC, TLV_WSC, ZTE_OUI,
 };
 
@@ -207,6 +212,196 @@ pub fn dedup_band_bss(primary: HostBss, extras: &[Option<&HostBss>]) -> HostBand
         bss.push((*cand).clone());
     }
     HostBand { bss }
+}
+
+/// Returns `true` when `v` is an empty or generic protocol-placeholder vendor name
+/// that must never overwrite a real vendor string (e.g. `"ZTE"`, `"TP-Link"`, `"ASUS"`).
+pub fn is_generic_vendor_name(v: &str) -> bool {
+    let t = v.trim();
+    t.is_empty()
+        || matches!(
+            t,
+            "WFA EasyMesh"
+                | "WFA"
+                | "Generic"
+                | "Unknown"
+                | "EasyMesh"
+                | "ZMesh"
+                | "ZMesh-Agent"
+                | "OpenWrt"
+        )
+}
+
+/// Specificity tier of a node `model` string (higher tier wins and is never downgraded):
+/// - `0`: empty
+/// - `1`: generic protocol placeholder (`EasyMesh-R1`, `ZML2-Peer`, `ZMesh-Ext-v1`, `agent:*`)
+/// - `2`: vendor-family placeholder (`ZTE-OEM-v2`, `*-Agent`)
+/// - `3`: concrete hardware model (`G7615TV2`, `G1612V2`, `AX3000 Pro+`, `G100S-17N3`, etc.)
+pub fn model_specificity_tier(m: &str) -> u8 {
+    let t = m.trim();
+    if t.is_empty() {
+        return 0;
+    }
+    if t.starts_with("EasyMesh-")
+        || t == "ZML2-Peer"
+        || t == "ZMesh-Ext-v1"
+        || t.starts_with("agent:")
+    {
+        return 1;
+    }
+    if t.starts_with("ZTE-OEM-") || t.ends_with("-Agent") {
+        return 2;
+    }
+    3
+}
+
+/// Merges high-confidence identity fields (`vendor`, `model`, `name`, `serial_number`,
+/// `fw_ver`, `hw_ver`, `eth_layout`, `profile_id`) without ever allowing generic protocol
+/// placeholders (`WFA EasyMesh` / `EasyMesh-R1` / `ZTE-OEM-v2`) to clobber concrete values.
+pub fn merge_node_identity(dst: &mut NodeIr, src: &NodeIr) {
+    if !src.name.trim().is_empty() && dst.name.trim().is_empty() {
+        dst.name = src.name.trim().to_string();
+    }
+    if !src.vendor.trim().is_empty()
+        && (dst.vendor.trim().is_empty()
+            || !is_generic_vendor_name(&src.vendor)
+            || is_generic_vendor_name(&dst.vendor))
+    {
+        dst.vendor = src.vendor.trim().to_string();
+    }
+    let src_tier = model_specificity_tier(&src.model);
+    let dst_tier = model_specificity_tier(&dst.model);
+    if src_tier > 0 && (src_tier > dst_tier || (src_tier == dst_tier && dst.model.is_empty())) {
+        dst.model = src.model.trim().to_string();
+    } else if src_tier == 3 && dst_tier == 3 && !src.model.trim().is_empty() {
+        dst.model = src.model.trim().to_string();
+    }
+    if !src.serial_number.trim().is_empty() {
+        dst.serial_number = src.serial_number.trim().to_string();
+    }
+    if !src.fw_ver.trim().is_empty() {
+        dst.fw_ver = src.fw_ver.trim().to_string();
+    }
+    if !src.hw_ver.trim().is_empty() {
+        dst.hw_ver = src.hw_ver.trim().to_string();
+    }
+    if !src.eth_layout.trim().is_empty() {
+        dst.eth_layout = src.eth_layout.trim().to_string();
+    }
+    if !src.profile_id.trim().is_empty() {
+        dst.profile_id = src.profile_id.trim().to_string();
+    }
+}
+
+/// Incrementally merges per-radio telemetry into `dst.radios` (matching by RUID/BSSID)
+/// so partial CMDUs (AP Metrics, Oper Chan Report, AP Cap Report) never wipe sibling bands.
+pub fn merge_node_radios(dst: &mut NodeIr, incoming: &[RadioIr], intent: &IntentIr) {
+    for sr in incoming.iter().take(ZMESH_MAX_RADIOS) {
+        if !sr.present && mac_is_zero(&sr.ruid) && mac_is_zero(&sr.bssid) {
+            continue;
+        }
+        let existing_idx = dst.radios.iter().position(|dr| {
+            let ruid_match = !mac_is_zero(&sr.ruid) && (dr.ruid == sr.ruid || dr.bssid == sr.ruid);
+            let bssid_match =
+                !mac_is_zero(&sr.bssid) && (dr.bssid == sr.bssid || dr.ruid == sr.bssid);
+            let zero_match = mac_is_zero(&sr.ruid)
+                && mac_is_zero(&sr.bssid)
+                && dr.band == sr.band
+                && dr.subband == sr.subband;
+            ruid_match || bssid_match || zero_match
+        });
+
+        let idx = if let Some(i) = existing_idx {
+            let dr = &mut dst.radios[i];
+            dr.present = true;
+            if !mac_is_zero(&sr.ruid) && (mac_is_zero(&dr.ruid) || (dr.ruid_inferred && !sr.ruid_inferred)) {
+                dr.ruid = sr.ruid;
+                dr.ruid_inferred = sr.ruid_inferred;
+            }
+            if !mac_is_zero(&sr.bssid)
+                && (mac_is_zero(&dr.bssid)
+                    || (!dr.bssid_verified && sr.bssid_verified))
+            {
+                dr.bssid = sr.bssid;
+                dr.bssid_verified = sr.bssid_verified;
+            }
+            if sr.channel > 0 {
+                dr.channel = sr.channel;
+                dr.band = if sr.band == 2 {
+                    2
+                } else if sr.channel <= 14 {
+                    0
+                } else {
+                    1
+                };
+            } else if dr.channel == 0 {
+                if let Some(rb) = infer_band_from_ruid(&sr.ruid) {
+                    dr.band = rb;
+                } else if sr.band > dr.band {
+                    dr.band = sr.band;
+                }
+            }
+            if sr.bw_mhz > dr.bw_mhz {
+                dr.bw_mhz = sr.bw_mhz;
+            }
+            if !sr.htmode.is_empty() && (dr.htmode.is_empty() || sr.bw_mhz >= dr.bw_mhz) {
+                dr.htmode = sr.htmode.clone();
+            }
+            if sr.max_nss > dr.max_nss {
+                dr.max_nss = sr.max_nss;
+            }
+            if sr.txpower > 0 {
+                dr.txpower = sr.txpower;
+            }
+            if sr.chan_util_pct > 0 {
+                dr.chan_util_pct = sr.chan_util_pct;
+            }
+            if sr.sta_count > 0 || (sr.valid & ZMESH_RV_STA) != 0 {
+                dr.sta_count = sr.sta_count;
+            }
+            if !sr.ssid.is_empty() {
+                dr.ssid = sr.ssid.clone();
+            }
+            if sr.chans != 0 {
+                dr.chans |= sr.chans;
+            }
+            if sr.modes != 0 {
+                dr.modes |= sr.modes;
+            }
+            dr.valid |= sr.valid;
+            if dr.band == 0 && dr.bw_mhz > 40 {
+                dr.bw_mhz = 0;
+                dr.htmode.clear();
+            }
+            i
+        } else if dst.radios.len() < ZMESH_MAX_RADIOS {
+            let mut nr = sr.clone();
+            nr.present = true;
+            if let Some(rb) = infer_band_from_ruid(&nr.ruid) {
+                nr.band = rb;
+            } else if nr.band == 0 && nr.channel > 14 {
+                nr.band = 1;
+            }
+            if nr.band == 0 && nr.bw_mhz > 40 {
+                nr.bw_mhz = 0;
+                nr.htmode.clear();
+            }
+            dst.radios.push(nr);
+            dst.radios.len() - 1
+        } else {
+            continue;
+        };
+
+        // Cross-check band against controller split-band SSIDs when channel is not yet reported
+        let dr = &mut dst.radios[idx];
+        if dr.channel == 0 && !dr.ssid.is_empty() && intent.split_band {
+            if !intent.ssid_5g.is_empty() && dr.ssid == intent.ssid_5g && intent.ssid != intent.ssid_5g {
+                dr.band = 1;
+            } else if !intent.ssid.is_empty() && dr.ssid == intent.ssid && intent.ssid != intent.ssid_5g {
+                dr.band = 0;
+            }
+        }
+    }
 }
 
 /// Deduplicates local `hostapd` MLD alias sockets (`zte-mld0` vs `zte-mld0_link0`/`_link1`)
@@ -1134,6 +1329,12 @@ pub struct NodeExtState {
     pub renew_rcfg: bool,
     pub renew_online: bool,
     pub last_l2_src: [u8; 6],
+    pub backhaul_inferred: bool,
+    pub bss_map: Vec<([u8; 6], usize)>,
+    pub if_macs: Vec<[u8; 6]>,
+    pub last_topo_query_ms: u64,
+    pub last_cap_query_ms: u64,
+    pub cap_query_retries: u8,
 }
 
 pub struct ControllerState {
@@ -1904,6 +2105,30 @@ impl ControllerState {
         self.nodes.iter().position(|n| &n.al_mac == al_mac)
     }
 
+    /// Finds a node index matching `mac` against `al_mac`, `last_l2_src`, `if_macs`,
+    /// `bss_map`, or any known `radios[].bssid` / `radios[].ruid`.
+    pub fn find_node_idx_by_any_mac(&self, mac: &[u8; 6]) -> Option<usize> {
+        if mac_is_zero(mac) {
+            return None;
+        }
+        if let Some(i) = self.find_node_idx(mac) {
+            return Some(i);
+        }
+        for (i, ext) in self.node_ext.iter().enumerate() {
+            if &ext.last_l2_src == mac
+                || ext.if_macs.iter().any(|m| m == mac)
+                || ext.bss_map.iter().any(|(b, _)| b == mac)
+            {
+                return Some(i);
+            }
+        }
+        self.nodes.iter().position(|n| {
+            n.radios
+                .iter()
+                .any(|r| &r.bssid == mac || &r.ruid == mac)
+        })
+    }
+
     pub fn find_node_idx_by_host(&self, host: &str) -> Option<usize> {
         (!host.is_empty())
             .then(|| self.nodes.iter().position(|n| n.mgmt_ip == host))
@@ -2123,10 +2348,16 @@ impl ControllerState {
                 let keep_all = !changed && ext.renew_all_bss;
                 let keep_m2 = ext.wsc_m2_sent;
                 let keep_l2_src = ext.last_l2_src;
+                let keep_bh_inf = ext.backhaul_inferred;
+                let keep_bss_map = std::mem::take(&mut ext.bss_map);
+                let keep_if_macs = std::mem::take(&mut ext.if_macs);
                 *ext = NodeExtState {
                     wsc_m2_sent: keep_m2,
                     renew_all_bss: keep_all,
                     last_l2_src: keep_l2_src,
+                    backhaul_inferred: keep_bh_inf,
+                    bss_map: keep_bss_map,
+                    if_macs: keep_if_macs,
                     ..Default::default()
                 };
             }
@@ -2228,6 +2459,593 @@ impl ControllerState {
         let mid = self.next_mid_val();
         let pkt = build_topo_query(mid);
         let _ = self.net.send_l2(dst, ZMESH_ETH_P_1905, &pkt);
+    }
+
+    pub fn send_radio_and_link_queries(&mut self, dst: [u8; 6]) {
+        let mid1 = self.next_mid_val();
+        let cap_pkt = build_ap_cap_query(mid1);
+        let _ = self.net.send_l2(dst, ZMESH_ETH_P_1905, &cap_pkt);
+
+        let mid2 = self.next_mid_val();
+        let pref_pkt = build_chan_pref_query(mid2);
+        let _ = self.net.send_l2(dst, ZMESH_ETH_P_1905, &pref_pkt);
+
+        let mid3 = self.next_mid_val();
+        let lm_pkt = build_link_metric_query(mid3);
+        let _ = self.net.send_l2(dst, ZMESH_ETH_P_1905, &lm_pkt);
+    }
+
+    /// Resolves `"2.4G"` / `"5G"` / `"6G"` for a client BSSID associated with node `idx`.
+    pub fn resolve_band_for_bssid_idx(&self, idx: usize, bssid: &[u8; 6]) -> &'static str {
+        let Some(nd) = self.nodes.get(idx) else {
+            return "";
+        };
+        if mac_is_zero(bssid) {
+            return "";
+        }
+        let band_str = |b: u8| match b {
+            0 => "2.4G",
+            2 => "6G",
+            _ => "5G",
+        };
+        for r in &nd.radios {
+            if (!mac_is_zero(&r.bssid) && &r.bssid == bssid)
+                || (!mac_is_zero(&r.ruid) && &r.ruid == bssid)
+            {
+                return band_str(r.band);
+            }
+        }
+        if let Some(ext) = self.node_ext.get(idx) {
+            if let Some(&(_, ri)) = ext.bss_map.iter().find(|&&(b, _)| &b == bssid) {
+                if let Some(r) = nd.radios.get(ri) {
+                    return band_str(r.band);
+                }
+            }
+        }
+        // Fallback: match radio SSID suffix or unique LAA/base MAC sibling among radios
+        let mut matched: Option<u8> = None;
+        for r in &nd.radios {
+            let ref_mac = if !mac_is_zero(&r.bssid) {
+                r.bssid
+            } else {
+                r.ruid
+            };
+            if !mac_is_zero(&ref_mac)
+                && (ref_mac[0] & 0xf0) == (bssid[0] & 0xf0)
+                && ref_mac[1..5] == bssid[1..5]
+                && ref_mac[5] == bssid[5]
+            {
+                match matched {
+                    None => matched = Some(r.band),
+                    Some(prev) if prev != r.band => return "",
+                    _ => {}
+                }
+            }
+        }
+        if let Some(b) = matched {
+            return band_str(b);
+        }
+        ""
+    }
+
+    /// Refreshes `band` on all 1905-reported clients of node `idx` once radio/BSS info arrives.
+    pub fn refresh_node_client_bands(&mut self, idx: usize) {
+        if idx >= self.node_clients.len() || idx >= self.nodes.len() {
+            return;
+        }
+        let updates: Vec<(usize, &'static str)> = self.node_clients[idx]
+            .iter()
+            .enumerate()
+            .filter_map(|(ci, rec)| {
+                if (rec.info.source_bit & (ZMESH_CLI_SRC_OEM_WIFI | ZMESH_CLI_SRC_OEM_WIRED)) != 0 {
+                    return None;
+                }
+                let b = self.resolve_band_for_bssid_idx(idx, &rec.info.bssid);
+                (!b.is_empty()).then_some((ci, b))
+            })
+            .collect();
+        for (ci, b) in updates {
+            self.node_clients[idx][ci].info.band = b.to_string();
+        }
+    }
+
+    /// Records every interface MAC advertised by node `idx` in `TLV_DEVICE_INFO` / `TLV_AP_OPER_BSS`
+    /// so subsequent CMDUs using a non-AL source MAC still map to the same node.
+    pub fn record_node_if_macs(&mut self, idx: usize, tlvs: &crate::wire_1905::TlvIndex<'_>) {
+        let Some(ext) = self.node_ext.get_mut(idx) else {
+            return;
+        };
+        let mut push_mac = |m: [u8; 6]| {
+            if is_valid_unicast_mac(&m) && ext.if_macs.len() < 32 && !ext.if_macs.contains(&m) {
+                ext.if_macs.push(m);
+            }
+        };
+        for t in &tlvs.items {
+            if t.ty == TLV_DEVICE_INFO && t.val.len() >= 7 {
+                let nif = t.val[6] as usize;
+                let mut pos = 7usize;
+                for _ in 0..nif {
+                    if pos + 9 > t.val.len() {
+                        break;
+                    }
+                    let mut imac = [0u8; 6];
+                    imac.copy_from_slice(&t.val[pos..pos + 6]);
+                    push_mac(imac);
+                    let mlen = t.val[pos + 8] as usize;
+                    pos += 9;
+                    if pos + mlen > t.val.len() {
+                        break;
+                    }
+                    pos += mlen;
+                }
+            } else if t.ty == TLV_AP_OPER_BSS && !t.val.is_empty() {
+                let nrad = t.val[0] as usize;
+                let mut pos = 1usize;
+                for _ in 0..nrad {
+                    if pos + 7 > t.val.len() {
+                        break;
+                    }
+                    let mut ruid = [0u8; 6];
+                    ruid.copy_from_slice(&t.val[pos..pos + 6]);
+                    push_mac(ruid);
+                    let nbss = t.val[pos + 6] as usize;
+                    pos += 7;
+                    for _ in 0..nbss {
+                        if pos + 7 > t.val.len() {
+                            break;
+                        }
+                        let mut bssid = [0u8; 6];
+                        bssid.copy_from_slice(&t.val[pos..pos + 6]);
+                        push_mac(bssid);
+                        let slen = t.val[pos + 6] as usize;
+                        pos += 7;
+                        if pos + slen > t.val.len() {
+                            break;
+                        }
+                        pos += slen;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Captures every VAP BSSID -> radio index mapping from `TLV_AP_OPER_BSS (0x83)`.
+    pub fn note_node_bss(&mut self, idx: usize, tlvs: &crate::wire_1905::TlvIndex<'_>) {
+        if idx >= self.nodes.len() || idx >= self.node_ext.len() {
+            return;
+        }
+        let mut seen = false;
+        let mut map: Vec<([u8; 6], usize)> = Vec::new();
+        for t in &tlvs.items {
+            if t.ty != TLV_AP_OPER_BSS || t.val.is_empty() {
+                continue;
+            }
+            seen = true;
+            let nrad = t.val[0] as usize;
+            let mut pos = 1usize;
+            for _ in 0..nrad {
+                if pos + 7 > t.val.len() {
+                    break;
+                }
+                let mut ruid = [0u8; 6];
+                ruid.copy_from_slice(&t.val[pos..pos + 6]);
+                let nbss = t.val[pos + 6] as usize;
+                pos += 7;
+                let mapped_radio = self.nodes[idx].radios.iter().position(|r| {
+                    (!mac_is_zero(&r.ruid) && r.ruid == ruid)
+                        || (!mac_is_zero(&r.bssid) && r.bssid == ruid)
+                });
+                for _ in 0..nbss {
+                    if pos + 7 > t.val.len() {
+                        break;
+                    }
+                    let mut bssid = [0u8; 6];
+                    bssid.copy_from_slice(&t.val[pos..pos + 6]);
+                    let slen = t.val[pos + 6] as usize;
+                    pos += 7;
+                    if pos + slen > t.val.len() {
+                        break;
+                    }
+                    if let Some(ri) = mapped_radio {
+                        if !mac_is_zero(&bssid)
+                            && map.len() < ZMESH_MAX_VAPS
+                            && !map.iter().any(|&(b, _)| b == bssid)
+                        {
+                            map.push((bssid, ri));
+                        }
+                    }
+                    pos += slen;
+                }
+            }
+        }
+        if seen && !map.is_empty() {
+            self.node_ext[idx].bss_map = map;
+        }
+    }
+
+    /// Parses `TLV_ASSOC_CLIENTS (0x84)` from `Topology Response` into `node_clients[idx]`
+    /// with BSSID->band resolution and updates per-radio STA counts.
+    pub fn parse_assoc_clients_tlv(
+        &mut self,
+        idx: usize,
+        tlvs: &crate::wire_1905::TlvIndex<'_>,
+        now_ms: u64,
+    ) {
+        if idx >= self.nodes.len() {
+            return;
+        }
+        let node_al = self.nodes[idx].al_mac;
+        let mut saw_assoc = false;
+        let mut radio_stas = [0u16; ZMESH_MAX_RADIOS];
+        let mut parsed_clients: Vec<ClientIr> = Vec::new();
+
+        for t in &tlvs.items {
+            if t.ty != TLV_ASSOC_CLIENTS || t.val.is_empty() {
+                continue;
+            }
+            saw_assoc = true;
+            let nbss = t.val[0] as usize;
+            let mut pos = 1usize;
+            for _ in 0..nbss {
+                if pos + 8 > t.val.len() {
+                    break;
+                }
+                let mut bssid = [0u8; 6];
+                bssid.copy_from_slice(&t.val[pos..pos + 6]);
+                let nsta = u16::from_be_bytes([t.val[pos + 6], t.val[pos + 7]]) as usize;
+                pos += 8;
+
+                // Resolve radio index & band for this BSSID
+                let ri_opt = self.nodes[idx]
+                    .radios
+                    .iter()
+                    .position(|r| {
+                        (!mac_is_zero(&r.bssid) && r.bssid == bssid)
+                            || (!mac_is_zero(&r.ruid) && r.ruid == bssid)
+                    })
+                    .or_else(|| {
+                        self.node_ext
+                            .get(idx)
+                            .and_then(|ext| ext.bss_map.iter().find(|&&(b, _)| b == bssid))
+                            .map(|&(_, ri)| ri)
+                    });
+                if let Some(ri) = ri_opt {
+                    if ri < ZMESH_MAX_RADIOS {
+                        radio_stas[ri] = radio_stas[ri].saturating_add(nsta.min(u16::MAX as usize) as u16);
+                    }
+                }
+                let bname = self.resolve_band_for_bssid_idx(idx, &bssid);
+
+                for _ in 0..nsta {
+                    if pos + 8 > t.val.len() {
+                        break;
+                    }
+                    let mut sta_mac = [0u8; 6];
+                    sta_mac.copy_from_slice(&t.val[pos..pos + 6]);
+                    let online_sec = u16::from_be_bytes([t.val[pos + 6], t.val[pos + 7]]) as u32;
+                    pos += 8;
+                    if !is_valid_unicast_mac(&sta_mac) {
+                        continue;
+                    }
+                    parsed_clients.push(ClientIr {
+                        mac: sta_mac,
+                        bssid,
+                        conn_type: "wifi".to_string(),
+                        band: bname.to_string(),
+                        online_sec,
+                        source_bit: ZMESH_CLI_SRC_1905_ASSOC,
+                        ..Default::default()
+                    });
+                }
+            }
+        }
+
+        if !saw_assoc {
+            return;
+        }
+        for cli in &parsed_clients {
+            self.report_client(node_al, cli);
+        }
+        for (ri, r) in self.nodes[idx]
+            .radios
+            .iter_mut()
+            .take(ZMESH_MAX_RADIOS)
+            .enumerate()
+        {
+            r.sta_count = radio_stas[ri];
+            r.valid |= ZMESH_RV_STA;
+        }
+        // Prune 1905-only clients not reported in this full snapshot (keep those with fresh metrics)
+        let keep_cutoff = now_ms.saturating_sub(30_000);
+        if let Some(list) = self.node_clients.get_mut(idx) {
+            list.retain(|rec| {
+                let s = rec.info.source_bit;
+                (s & (ZMESH_CLI_SRC_OEM_WIFI | ZMESH_CLI_SRC_OEM_WIRED)) != 0
+                    || (s & (ZMESH_CLI_SRC_1905_ASSOC | ZMESH_CLI_SRC_1905_METRICS)) == 0
+                    || rec.last_seen_ms >= keep_cutoff
+                    || parsed_clients.iter().any(|c| c.mac == rec.info.mac)
+            });
+        }
+        let n_nodes = self.nodes.len();
+        for k in 0..n_nodes {
+            if k != idx {
+                self.reconcile_node_backhaul(k, None);
+            }
+        }
+    }
+
+    /// Reconciles multi-hop parent relationship using IEEE 1905.1 `TLV_1905_NEIGHBOR (0x07)`.
+    pub fn reconcile_1905_neighbors(&mut self, idx: usize, tlvs: &crate::wire_1905::TlvIndex<'_>) {
+        if idx >= self.nodes.len() || !self.role.is_controller() {
+            return;
+        }
+        let neighbors = extract_1905_neighbors(tlvs);
+        if neighbors.is_empty() {
+            return;
+        }
+        let local_al = self.net.local_mac;
+        if !mac_is_zero(&local_al) && neighbors.contains(&local_al) {
+            self.nodes[idx].parent_mac = local_al;
+            self.nodes[idx].hops = 1;
+            return;
+        }
+        // Direct neighbor is not the local controller -> look for an upstream peer node
+        for nbr in &neighbors {
+            if let Some(pidx) = self.find_node_idx_by_any_mac(nbr) {
+                if pidx == idx {
+                    continue;
+                }
+                let p_al = self.nodes[pidx].al_mac;
+                let p_hops = self.nodes[pidx].hops.max(1);
+                let p_model = self.nodes[pidx].model.to_ascii_uppercase();
+                let my_model = self.nodes[idx].model.to_ascii_uppercase();
+                let p_proto = self.nodes[pidx].proto_id.clone();
+                let my_proto = self.nodes[idx].proto_id.clone();
+                self.nodes[idx].parent_mac = p_al;
+                self.nodes[idx].hops = p_hops.saturating_add(1);
+                // FTTR slave (e.g., G1612*/G2760*) cascaded under a ZTE FTTR master (e.g., G7615*)
+                let looks_fttr_cascade = (p_proto == "zte_oem" && my_proto == "zte_oem")
+                    && (p_model.contains("G7615")
+                        || p_model.contains("G7611")
+                        || my_model.contains("G1612")
+                        || my_model.contains("G2760"))
+                    && self.nodes[idx].backhaul != BackhaulTier::Wifi4Addr;
+                if looks_fttr_cascade {
+                    self.nodes[idx].backhaul = BackhaulTier::Fttr;
+                    self.node_ext[idx].backhaul_inferred = false;
+                }
+                break;
+            }
+        }
+    }
+
+    fn read_port_speed_mbps(&self, port_if: &str) -> u16 {
+        if port_if.is_empty() {
+            return 0;
+        }
+        let path = self
+            .root
+            .join("sys/class/net")
+            .join(port_if)
+            .join("speed");
+        fs::read_to_string(path)
+            .ok()
+            .and_then(|s| s.trim().parse::<i32>().ok())
+            .filter(|&v| v > 0 && v <= u16::MAX as i32)
+            .map(|v| v as u16)
+            .unwrap_or(0)
+    }
+
+    /// Reconciles `backhaul`, `backhaul_port`, `parent_mac`, `hops`, and link speed/RSSI for node `idx`
+    /// using wire telemetry, local/peer wireless STA tables, and local bridge FDB (`brforward`).
+    pub fn reconcile_node_backhaul(&mut self, idx: usize, rx_src_mac: Option<[u8; 6]>) {
+        if idx >= self.nodes.len() || idx >= self.node_ext.len() {
+            return;
+        }
+        let nd_al = self.nodes[idx].al_mac;
+        let last_l2 = self.node_ext[idx].last_l2_src;
+        let if_macs = self.node_ext[idx].if_macs.clone();
+
+        let matches_exact = |cand: &[u8; 6]| -> bool {
+            if mac_is_zero(cand) {
+                return false;
+            }
+            cand == &nd_al
+                || (!mac_is_zero(&last_l2) && cand == &last_l2)
+                || rx_src_mac.is_some_and(|m| !mac_is_zero(&m) && cand == &m)
+                || if_macs.iter().any(|m| m == cand)
+        };
+        let is_laa_sibling = |a: &[u8; 6], b: &[u8; 6]| -> bool {
+            if mac_is_zero(a) || mac_is_zero(b) || a == b {
+                return false;
+            }
+            if (a[0] & 0xf0) != (b[0] & 0xf0) || ((a[0] ^ b[0]) & 0x02) == 0 {
+                return false;
+            }
+            if a[1..6] == b[1..6] {
+                return true;
+            }
+            a[1..5] == b[1..5] && a[5].abs_diff(b[5]) <= 16
+        };
+
+        // Tier 2A: exact match in local AP or peer wireless client tables
+        let mut matched: Option<(ClientIr, [u8; 6], u8)> = None;
+        for cl in &self.local_clients {
+            if cl.conn_type == "wired" {
+                continue;
+            }
+            if matches_exact(&cl.mac) {
+                matched = Some((cl.clone(), self.net.local_mac, 0));
+                break;
+            }
+        }
+        if matched.is_none() {
+            'outer: for p in 0..self.nodes.len() {
+                if p == idx || !self.nodes[p].online {
+                    continue;
+                }
+                let p_al = self.nodes[p].al_mac;
+                let p_hops = self.nodes[p].hops.max(1);
+                for rec in &self.node_clients[p] {
+                    if rec.info.conn_type == "wired" {
+                        continue;
+                    }
+                    if matches_exact(&rec.info.mac) {
+                        matched = Some((rec.info.clone(), p_al, p_hops));
+                        break 'outer;
+                    }
+                }
+            }
+        }
+
+        // Tier 2B: unique LAA / multi-BSSID sibling MAC match
+        if matched.is_none() {
+            let mut count = 0usize;
+            let mut cand_match: Option<(ClientIr, [u8; 6], u8)> = None;
+            for cl in &self.local_clients {
+                if cl.conn_type == "wired" {
+                    continue;
+                }
+                if is_laa_sibling(&nd_al, &cl.mac)
+                    || rx_src_mac.is_some_and(|m| is_laa_sibling(&m, &cl.mac))
+                {
+                    cand_match = Some((cl.clone(), self.net.local_mac, 0));
+                    count += 1;
+                }
+            }
+            for p in 0..self.nodes.len() {
+                if p == idx || !self.nodes[p].online {
+                    continue;
+                }
+                let p_al = self.nodes[p].al_mac;
+                let p_hops = self.nodes[p].hops.max(1);
+                for rec in &self.node_clients[p] {
+                    if rec.info.conn_type == "wired" {
+                        continue;
+                    }
+                    if is_laa_sibling(&nd_al, &rec.info.mac)
+                        || rx_src_mac.is_some_and(|m| is_laa_sibling(&m, &rec.info.mac))
+                    {
+                        cand_match = Some((rec.info.clone(), p_al, p_hops));
+                        count += 1;
+                    }
+                }
+            }
+            if count == 1 {
+                matched = cand_match;
+            }
+        }
+
+        if let Some((cl, parent_al, parent_hops)) = matched {
+            let nd = &mut self.nodes[idx];
+            if nd.backhaul != BackhaulTier::Wifi4Addr {
+                self.node_ext[idx].backhaul_inferred = true;
+            }
+            nd.backhaul = BackhaulTier::Wifi4Addr;
+            nd.backhaul_port.clear();
+            if !mac_is_zero(&parent_al) {
+                nd.parent_mac = parent_al;
+            }
+            nd.hops = parent_hops.saturating_add(1);
+            if cl.signal_dbm < 0 {
+                nd.link_rssi_dbm = cl.signal_dbm;
+            }
+            if cl.tx_mbps > 0 {
+                nd.link_tx_mbps = cl.tx_mbps;
+            }
+            if cl.rx_mbps > 0 {
+                nd.link_rx_mbps = cl.rx_mbps;
+            }
+            return;
+        }
+
+        // Tier 3: bridge FDB port probe when backhaul is unknown or wired port/speed is missing
+        let mut fdb_port: Option<String> = None;
+        for cand_mac in rx_src_mac
+            .into_iter()
+            .chain(std::iter::once(last_l2))
+            .chain(std::iter::once(nd_al))
+            .chain(if_macs.into_iter())
+        {
+            if mac_is_zero(&cand_mac) {
+                continue;
+            }
+            if let Some((_, pname)) = self.dp.lookup_fdb_port(&cand_mac) {
+                if !pname.is_empty() {
+                    fdb_port = Some(pname);
+                    break;
+                }
+            }
+        }
+
+        if let Some(port) = fdb_port {
+            let lo = port.to_ascii_lowercase();
+            let is_fttr_port = lo.starts_with("fttr") || lo.starts_with("pon");
+            let is_wired_port = lo.starts_with("eth")
+                || lo.starts_with("lan")
+                || lo.starts_with("wan")
+                || lo.starts_with("sfp");
+            let is_wifi_port = lo.starts_with("phy")
+                || lo.starts_with("wlan")
+                || lo.starts_with("ath")
+                || lo.starts_with("ra")
+                || lo.starts_with("wl")
+                || lo.starts_with("mesh")
+                || lo.starts_with("apcli")
+                || lo.starts_with("zte-mld");
+            let speed = if is_wired_port || is_fttr_port {
+                self.read_port_speed_mbps(&port)
+            } else {
+                0
+            };
+
+            let nd = &mut self.nodes[idx];
+            if is_fttr_port {
+                if nd.backhaul == BackhaulTier::Unknown
+                    || nd.backhaul == BackhaulTier::Wired
+                    || self.node_ext[idx].backhaul_inferred
+                {
+                    nd.backhaul = BackhaulTier::Fttr;
+                    self.node_ext[idx].backhaul_inferred = true;
+                }
+                nd.backhaul_port = port;
+                if nd.hops == 0 {
+                    nd.hops = 1;
+                }
+                if speed > 0 && nd.link_tx_mbps == 0 {
+                    nd.link_tx_mbps = speed;
+                }
+                if speed > 0 && nd.link_rx_mbps == 0 {
+                    nd.link_rx_mbps = speed;
+                }
+            } else if is_wired_port {
+                if nd.backhaul == BackhaulTier::Unknown || self.node_ext[idx].backhaul_inferred {
+                    nd.backhaul = BackhaulTier::Wired;
+                    self.node_ext[idx].backhaul_inferred = true;
+                }
+                if nd.backhaul_port.is_empty() || self.node_ext[idx].backhaul_inferred {
+                    nd.backhaul_port = port;
+                }
+                if nd.hops == 0 {
+                    nd.hops = 1;
+                }
+                if speed > 0 && nd.link_tx_mbps == 0 {
+                    nd.link_tx_mbps = speed;
+                }
+                if speed > 0 && nd.link_rx_mbps == 0 {
+                    nd.link_rx_mbps = speed;
+                }
+            } else if is_wifi_port {
+                if nd.backhaul == BackhaulTier::Unknown || self.node_ext[idx].backhaul_inferred {
+                    nd.backhaul = BackhaulTier::Wifi4Addr;
+                    self.node_ext[idx].backhaul_inferred = true;
+                }
+                nd.backhaul_port = port;
+                if nd.hops == 0 {
+                    nd.hops = 1;
+                }
+            }
+        }
     }
 
     pub fn send_autocfg_renew(&mut self, dst: [u8; 6], bands: &[u8]) -> bool {
@@ -2957,90 +3775,133 @@ impl HostApi for ControllerState {
 
     fn report_client(&mut self, node_al: [u8; 6], cli: &ClientIr) {
         let now_ms = monotonic_ms();
-        let Some(idx) = self.find_node_idx(&node_al) else {
+        let Some(idx) = self.find_node_idx_by_any_mac(&node_al) else {
             return;
         };
+        let node_al = self.nodes[idx].al_mac;
         let rssi_off = self.nodes[idx].rssi_offset_db;
+        let mut eff_cli = cli.clone();
+        if eff_cli.band.is_empty() && !mac_is_zero(&eff_cli.bssid) {
+            let b = self.resolve_band_for_bssid_idx(idx, &eff_cli.bssid);
+            if !b.is_empty() {
+                eff_cli.band = b.to_string();
+            }
+        }
         // Remove stale entries of this STA on other nodes (roam detected!)
         let mut prev_owner: Option<[u8; 6]> = None;
         for (ni, list) in self.node_clients.iter_mut().enumerate() {
-            if ni != idx && list.iter().any(|r| r.info.mac == cli.mac) {
+            if ni != idx && list.iter().any(|r| r.info.mac == eff_cli.mac) {
                 prev_owner = Some(self.nodes[ni].al_mac);
-                list.retain(|r| r.info.mac != cli.mac);
+                list.retain(|r| r.info.mac != eff_cli.mac);
             }
         }
         let list = &mut self.node_clients[idx];
-        if let Some(rec) = list.iter_mut().find(|r| r.info.mac == cli.mac) {
-            rec.info = cli.clone();
+        if let Some(rec) = list.iter_mut().find(|r| r.info.mac == eff_cli.mac) {
+            let same_bssid = !mac_is_zero(&eff_cli.bssid) && rec.info.bssid == eff_cli.bssid;
+            let prev_band = rec.info.band.clone();
+            let prev_sig = rec.info.signal_dbm;
+            let prev_tx = rec.info.tx_mbps;
+            let prev_rx = rec.info.rx_mbps;
+            let prev_src = rec.info.source_bit;
+            rec.info = eff_cli.clone();
+            rec.info.source_bit |= prev_src;
+            if rec.info.band.is_empty() && same_bssid && !prev_band.is_empty() {
+                rec.info.band = prev_band;
+            }
+            if rec.info.signal_dbm == 0 && prev_sig < 0 {
+                rec.info.signal_dbm = prev_sig;
+            }
+            if rec.info.tx_mbps == 0 && prev_tx > 0 {
+                rec.info.tx_mbps = prev_tx;
+            }
+            if rec.info.rx_mbps == 0 && prev_rx > 0 {
+                rec.info.rx_mbps = prev_rx;
+            }
             rec.last_seen_ms = now_ms;
         } else {
             list.push(NodeClientRecord {
-                info: cli.clone(),
+                info: eff_cli.clone(),
                 last_seen_ms: now_ms,
             });
         }
         self.roam.observe_sta(
             node_al,
             rssi_off,
-            cli,
+            &eff_cli,
             self.roam_cfg.roam_rssi_2g,
             self.roam_cfg.roam_rssi_5g,
             now_ms,
         );
         if prev_owner.is_some() {
-            let old_if = self.dp.get_sta_port(&cli.mac).map(|(i, _)| i).unwrap_or(0);
+            let old_if = self.dp.get_sta_port(&eff_cli.mac).map(|(i, _)| i).unwrap_or(0);
             let (new_if, new_name) = self
                 .dp
                 .lookup_fdb_port(&node_al)
                 .unwrap_or((0, String::new()));
             let _ = self.dp.exec_roam_flush(
                 &mut self.net,
-                cli.mac,
-                Some(cli.bssid),
+                eff_cli.mac,
+                Some(eff_cli.bssid),
                 old_if,
                 new_if,
                 &new_name,
                 now_ms,
             );
-            self.roam.on_datapath_roam(cli.mac, now_ms);
+            self.roam.on_datapath_roam(eff_cli.mac, now_ms);
             self.roam_events += 1;
-            self.last_roam_mac = format_mac(&cli.mac);
+            self.last_roam_mac = format_mac(&eff_cli.mac);
             self.last_roam_ms = now_ms;
         }
     }
 
     fn update_client(&mut self, node_al: [u8; 6], cli: &ClientIr) {
         let now_ms = monotonic_ms();
-        let Some(idx) = self.find_node_idx(&node_al) else {
+        let Some(idx) = self.find_node_idx_by_any_mac(&node_al) else {
             return;
         };
+        let node_al = self.nodes[idx].al_mac;
+        let mut eff_cli = cli.clone();
+        if eff_cli.band.is_empty() && !mac_is_zero(&eff_cli.bssid) {
+            let b = self.resolve_band_for_bssid_idx(idx, &eff_cli.bssid);
+            if !b.is_empty() {
+                eff_cli.band = b.to_string();
+            }
+        }
         let on_other = self
             .node_clients
             .iter()
             .enumerate()
-            .any(|(ni, l)| ni != idx && l.iter().any(|r| r.info.mac == cli.mac))
-            || self.local_clients.iter().any(|c| c.mac == cli.mac);
-        let has_here = self.node_clients[idx].iter().any(|r| r.info.mac == cli.mac);
+            .any(|(ni, l)| ni != idx && l.iter().any(|r| r.info.mac == eff_cli.mac))
+            || self.local_clients.iter().any(|c| c.mac == eff_cli.mac);
+        let has_here = self.node_clients[idx].iter().any(|r| r.info.mac == eff_cli.mac);
         if !has_here && on_other {
             return;
         }
         if let Some(rec) = self.node_clients[idx]
             .iter_mut()
-            .find(|r| r.info.mac == cli.mac)
+            .find(|r| r.info.mac == eff_cli.mac)
         {
-            if cli.signal_dbm != 0 {
-                rec.info.signal_dbm = cli.signal_dbm;
+            if !mac_is_zero(&eff_cli.bssid) {
+                rec.info.bssid = eff_cli.bssid;
             }
-            if cli.tx_mbps > 0 {
-                rec.info.tx_mbps = cli.tx_mbps;
+            if !eff_cli.band.is_empty() {
+                rec.info.band = eff_cli.band.clone();
             }
-            if cli.rx_mbps > 0 {
-                rec.info.rx_mbps = cli.rx_mbps;
+            if eff_cli.signal_dbm != 0 {
+                rec.info.signal_dbm = eff_cli.signal_dbm;
             }
+            if eff_cli.tx_mbps > 0 {
+                rec.info.tx_mbps = eff_cli.tx_mbps;
+            }
+            if eff_cli.rx_mbps > 0 {
+                rec.info.rx_mbps = eff_cli.rx_mbps;
+            }
+            rec.info.source_bit |= eff_cli.source_bit | ZMESH_CLI_SRC_1905_METRICS;
             rec.last_seen_ms = now_ms;
         } else {
+            eff_cli.source_bit |= ZMESH_CLI_SRC_1905_METRICS;
             self.node_clients[idx].push(NodeClientRecord {
-                info: cli.clone(),
+                info: eff_cli.clone(),
                 last_seen_ms: now_ms,
             });
         }
@@ -3048,7 +3909,7 @@ impl HostApi for ControllerState {
         self.roam.observe_sta(
             node_al,
             off,
-            cli,
+            &eff_cli,
             self.roam_cfg.roam_rssi_2g,
             self.roam_cfg.roam_rssi_5g,
             now_ms,
@@ -3309,6 +4170,14 @@ impl MeshController {
                     }
                 }
                 CMDU_AP_METRICS_RESP | CMDU_ASSOC_STA_METRICS_R => {
+                    if let Some(midx) = self.state.find_node_idx_by_any_mac(&src_mac) {
+                        self.state.nodes[midx].last_seen_ms = now_ms;
+                        let mut tmp_node = self.state.nodes[midx].clone();
+                        extract_topo_tlvs(&tlvs, &mut tmp_node);
+                        let intent_snap = self.state.intent.clone();
+                        merge_node_radios(&mut self.state.nodes[midx], &tmp_node.radios, &intent_snap);
+                        self.state.refresh_node_client_bands(midx);
+                    }
                     for t in &tlvs.items {
                         if t.ty == TLV_ASSOC_STA_LINK_METRIC {
                             if let Some(cli) = parse_sta_link_metrics(t.val) {
@@ -3322,11 +4191,42 @@ impl MeshController {
                                     tx_mbps: dl,
                                     rx_mbps: ul,
                                     conn_type: "wifi".to_string(),
+                                    source_bit: ZMESH_CLI_SRC_1905_METRICS,
                                     ..Default::default()
                                 };
                                 self.state.update_client(src_mac, &cli);
                             }
                         }
+                    }
+                }
+                CMDU_AP_CAP_REPORT
+                | CMDU_CHAN_PREF_REPORT
+                | CMDU_CHAN_SEL_RESP
+                | CMDU_OPER_CHAN_REPORT
+                | CMDU_LINK_METRIC_RESP => {
+                    if hdr.msg_type == CMDU_OPER_CHAN_REPORT {
+                        let ack = build_ack(hdr.mid);
+                        let _ = self.state.net.send_l2(src_mac, ZMESH_ETH_P_1905, &ack);
+                    }
+                    if let Some(midx) = self.state.find_node_idx_by_any_mac(&src_mac) {
+                        self.state.nodes[midx].last_seen_ms = now_ms;
+                        let mut tmp_node = self.state.nodes[midx].clone();
+                        extract_topo_tlvs(&tlvs, &mut tmp_node);
+                        detect_backhaul_from_tlvs(&tlvs, &self.state.net.local_mac, &mut tmp_node);
+                        let intent_snap = self.state.intent.clone();
+                        merge_node_identity(&mut self.state.nodes[midx], &tmp_node);
+                        merge_node_radios(&mut self.state.nodes[midx], &tmp_node.radios, &intent_snap);
+                        if tmp_node.backhaul != BackhaulTier::Unknown
+                            && self.state.nodes[midx].link_tier == 0
+                        {
+                            self.state.nodes[midx].backhaul = tmp_node.backhaul;
+                            self.state.node_ext[midx].backhaul_inferred = false;
+                        }
+                        if tmp_node.link_tx_mbps > 0 {
+                            self.state.nodes[midx].link_tx_mbps = tmp_node.link_tx_mbps;
+                        }
+                        self.state.refresh_node_client_bands(midx);
+                        self.state.reconcile_node_backhaul(midx, Some(src_mac));
                     }
                 }
                 _ => {}
@@ -3357,52 +4257,69 @@ impl MeshController {
             if ControllerState::cmdu_has_zte_vendor_tlv(&tlvs) {
                 self.state.fh_cfg.zte_peer_seen = true;
             }
-            if let Some(idx) = self.state.upsert_node(ev.node.al_mac, &ev.node.proto_id) {
+            let target_al = self
+                .state
+                .find_node_idx_by_any_mac(&ev.node.al_mac)
+                .map(|i| self.state.nodes[i].al_mac)
+                .unwrap_or(ev.node.al_mac);
+            if let Some(idx) = self.state.upsert_node(target_al, &ev.node.proto_id) {
                 if is_valid_unicast_mac(&src_mac) {
                     self.state.node_ext[idx].last_l2_src = src_mac;
                 }
-                let dst = &mut self.state.nodes[idx];
-                dst.online = true;
-                dst.last_seen_ms = now_ms;
-                dst.rx_packets = dst.rx_packets.saturating_add(1);
-                // Preserve higher-specificity proto_id (don't downgrade zte_oem/zmesh_ext to easymesh)
-                if dst.proto_id.is_empty()
-                    || dst.proto_id == "easymesh"
-                    || ev.node.proto_id != "easymesh"
+                let mut decoded_node = ev.node.clone();
+                // Always run controller-local backhaul TLV detection with real local_mac
+                if decoded_node.backhaul == BackhaulTier::Unknown {
+                    detect_backhaul_from_tlvs(&tlvs, &self.state.net.local_mac, &mut decoded_node);
+                }
+                let intent_snap = self.state.intent.clone();
                 {
-                    dst.proto_id = ev.node.proto_id.clone();
+                    let dst = &mut self.state.nodes[idx];
+                    dst.online = true;
+                    dst.last_seen_ms = now_ms;
+                    dst.rx_packets = dst.rx_packets.saturating_add(1);
+                    // Preserve higher-specificity proto_id (don't downgrade zte_oem/zmesh_ext to easymesh)
+                    if dst.proto_id.is_empty()
+                        || dst.proto_id == "easymesh"
+                        || decoded_node.proto_id != "easymesh"
+                    {
+                        dst.proto_id = decoded_node.proto_id.clone();
+                    }
+                    merge_node_identity(dst, &decoded_node);
+                    if decoded_node.link_tier != 0 {
+                        dst.link_tier = decoded_node.link_tier;
+                        dst.backhaul = BackhaulTier::from_u8(decoded_node.link_tier.saturating_sub(1));
+                        self.state.node_ext[idx].backhaul_inferred = false;
+                    } else if decoded_node.backhaul != BackhaulTier::Unknown && dst.link_tier == 0 {
+                        dst.backhaul = decoded_node.backhaul;
+                        self.state.node_ext[idx].backhaul_inferred = false;
+                    }
+                    if decoded_node.link_tx_mbps > 0 {
+                        dst.link_tx_mbps = decoded_node.link_tx_mbps;
+                    }
+                    if decoded_node.link_rx_mbps > 0 {
+                        dst.link_rx_mbps = decoded_node.link_rx_mbps;
+                    }
+                    dst.caps_mask |= decoded_node.caps_mask;
+                    if !decoded_node.radios.is_empty() {
+                        merge_node_radios(dst, &decoded_node.radios, &intent_snap);
+                    }
+                    if !decoded_node.ports.is_empty() {
+                        dst.ports = decoded_node.ports.clone();
+                    }
+                    if decoded_node.ssh_managed {
+                        dst.ssh_managed = true;
+                    }
                 }
-                if !ev.node.vendor.is_empty() {
-                    dst.vendor = ev.node.vendor.clone();
+                self.state.record_node_if_macs(idx, &tlvs);
+                self.state.note_node_bss(idx, &tlvs);
+                self.state.refresh_node_client_bands(idx);
+                if hdr.msg_type == CMDU_TOPO_RESPONSE {
+                    self.state.reconcile_1905_neighbors(idx, &tlvs);
+                    self.state.parse_assoc_clients_tlv(idx, &tlvs, now_ms);
                 }
-                if !ev.node.model.is_empty() {
-                    dst.model = ev.node.model.clone();
-                }
-                if !ev.node.name.is_empty() && dst.name.is_empty() {
-                    dst.name = ev.node.name.clone();
-                }
-                if !ev.node.serial_number.is_empty() {
-                    dst.serial_number = ev.node.serial_number.clone();
-                }
-                if !ev.node.profile_id.is_empty() {
-                    dst.profile_id = ev.node.profile_id.clone();
-                }
-                if ev.node.backhaul != BackhaulTier::Unknown {
-                    dst.backhaul = ev.node.backhaul;
-                }
-                if ev.node.link_tx_mbps > 0 {
-                    dst.link_tx_mbps = ev.node.link_tx_mbps;
-                }
-                dst.caps_mask |= ev.node.caps_mask;
-                if !ev.node.radios.is_empty() {
-                    dst.radios = ev.node.radios.clone();
-                }
-                if !ev.node.ports.is_empty() {
-                    dst.ports = ev.node.ports.clone();
-                }
-                if ev.node.ssh_managed {
-                    dst.ssh_managed = true;
-                }
+                let is_relayed = (hdr.flags & FLAG_RELAY) != 0;
+                self.state
+                    .reconcile_node_backhaul(idx, (!is_relayed).then_some(src_mac));
             }
         }
         Ok(())
@@ -3438,7 +4355,21 @@ impl MeshController {
         };
         self.state.gate.record_alias(enrollee, src_mac);
 
-        let is_zte_peer = self.state.wsc_peer_is_zte(src_mac, Some(tlvs));
+        let ext_caps = tlvs
+            .find_ext_sub(ExtSubType::Caps)
+            .and_then(|(_, p)| ext_parse_caps(p).ok());
+        let is_zmesh_agent = ext_caps.is_some();
+        let peer_has_per_band = ext_caps
+            .as_ref()
+            .is_some_and(|c| (c.caps_bitmap & EXT_CAP_WSC_PER_BAND) != 0);
+        let peer_has_backhaul = ext_caps
+            .as_ref()
+            .is_some_and(|c| (c.caps_bitmap & EXT_CAP_BACKHAUL) != 0);
+        let peer_has_radio_cfg = ext_caps
+            .as_ref()
+            .is_some_and(|c| (c.caps_bitmap & EXT_CAP_RADIO_CFG) != 0);
+
+        let is_zte_peer = !is_zmesh_agent && self.state.wsc_peer_is_zte(src_mac, Some(tlvs));
         if is_zte_peer {
             self.state.fh_cfg.zte_peer_seen = true;
         }
@@ -3447,29 +4378,49 @@ impl MeshController {
         } else {
             src_mac
         };
-        let peer_proto = if is_zte_peer { "zte_oem" } else { "easymesh" };
+        let peer_proto = if is_zmesh_agent {
+            "zmesh_ext"
+        } else if is_zte_peer {
+            "zte_oem"
+        } else {
+            "easymesh"
+        };
         let widx = self.state.upsert_node(node_mac, peer_proto);
         if let Some(wi) = widx {
             if is_valid_unicast_mac(&src_mac) {
                 self.state.node_ext[wi].last_l2_src = src_mac;
             }
-            let nd = &mut self.state.nodes[wi];
-            nd.online = true;
-            nd.last_seen_ms = now_ms;
-            if is_zte_peer && nd.proto_id == "easymesh" {
-                nd.proto_id = "zte_oem".to_string();
-            }
+            let mut m1_node = NodeIr::default();
             if !self.state.wsc_sess.peer_vendor.is_empty() {
-                nd.vendor = self.state.wsc_sess.peer_vendor.clone();
-            } else if is_zte_peer && nd.vendor.is_empty() {
-                nd.vendor = "ZTE".to_string();
+                m1_node.vendor = self.state.wsc_sess.peer_vendor.clone();
+            } else if is_zte_peer {
+                m1_node.vendor = "ZTE".to_string();
             }
             if !self.state.wsc_sess.peer_model.is_empty() {
-                nd.model = self.state.wsc_sess.peer_model.clone();
+                m1_node.model = self.state.wsc_sess.peer_model.clone();
             }
             if !self.state.wsc_sess.peer_serial.is_empty() {
-                nd.serial_number = self.state.wsc_sess.peer_serial.clone();
+                m1_node.serial_number = self.state.wsc_sess.peer_serial.clone();
             }
+            if let Some(ref ec) = ext_caps {
+                if !ec.backend_id.is_empty() {
+                    m1_node.profile_id = ec.backend_id.clone();
+                } else {
+                    m1_node.profile_id = "zwrt".to_string();
+                }
+            }
+            {
+                let nd = &mut self.state.nodes[wi];
+                nd.online = true;
+                nd.last_seen_ms = now_ms;
+                if is_zmesh_agent {
+                    nd.proto_id = "zmesh_ext".to_string();
+                } else if is_zte_peer && nd.proto_id == "easymesh" {
+                    nd.proto_id = "zte_oem".to_string();
+                }
+                merge_node_identity(nd, &m1_node);
+            }
+            self.state.reconcile_node_backhaul(wi, Some(src_mac));
         }
 
         // Upstream #510 (`profile_is_set`): never send untouched open `"ZMesh"` defaults in M2.
@@ -3501,59 +4452,163 @@ impl MeshController {
             (ZMESH_RENEW_BANDS, false)
         };
 
-        // If ZTE ACD is enabled and peer is a ZTE agent, send multi-BSS M2 with peer manufacturer
-        let sent_ok = if self.state.fh_cfg.zte_acd && is_zte_peer {
-            let band_idx = if self.state.wsc_sess.peer_rf_bands == 0x02 {
-                1
-            } else {
-                0
+        // Attach ZMesh backhaul & radio-cfg WSC extensions when peer advertises capability
+        if self.state.gate.wps_gate && peer_has_backhaul {
+            self.state.wsc_sess.bh = crate::wire_1905::WscBackhaulExt {
+                present: true,
+                mode: self.state.backhaul_plan.wsc_bh_mode,
+                channel: self.state.bh.channel,
+                mesh_id: self.state.bh.mesh_id.clone(),
+                key: self.state.bh.mesh_key.clone(),
             };
-            let intents: Vec<IntentIr> = self.state.fh.band[band_idx]
-                .bss
-                .iter()
-                .map(|b| IntentIr {
-                    ssid: b.ssid.clone(),
-                    passphrase: b.passphrase.clone(),
-                    akm_mask: b.akm_mask,
-                    ..Default::default()
-                })
-                .collect();
-            let manuf = self.state.wsc_sess.peer_vendor.clone();
-            let peer_bands = self.state.wsc_sess.peer_rf_bands.max(1);
-            if let Ok(m2_tlvs) = wsc_build_m2_tlvs(
-                &mut self.state.wsc_sess,
-                &ruid,
-                &intents,
-                peer_bands,
-                Some(&manuf),
-            ) {
-                self.state
-                    .send_cmdu_frag(src_mac, CMDU_AP_AUTOCFG_WSC, mid, 0, &m2_tlvs)
-                    .is_ok()
+        }
+        if peer_has_radio_cfg {
+            let target_al = widx
+                .map(|i| self.state.nodes[i].al_mac)
+                .unwrap_or(src_mac);
+            let mut pol: u8 = 0x01; // VALID
+            if self.state.roam_cfg.roam_11k {
+                pol |= 0x02;
+            }
+            if self.state.roam_cfg.roam_11v {
+                pol |= 0x04;
+            }
+            if self.state.effective_11r {
+                pol |= 0x08;
+            }
+            self.state.wsc_sess.rcfg = crate::wire_1905::WscRadioCfgExt {
+                present: true,
+                policy: pol,
+                mdid: self.state.ft_mdid(),
+                radios: self
+                    .state
+                    .node_rcfg
+                    .get(&target_al)
+                    .cloned()
+                    .unwrap_or_default(),
+            };
+        }
+
+        // Split-band dual-WSC-TLV eligibility for dual-band M1 peers (`zmesh-agent` 6.2.4 / 7.x):
+        // Never collapse 5G credentials into 2.4G when `split_band=true` and 2.4G != 5G!
+        let eff_bands = if rf == 0 { 0x03 } else { rf };
+        let split_m2 = if self.state.intent.split_band
+            && (eff_bands & 0x01) != 0
+            && (eff_bands & 0x06) != 0
+            && (peer_has_per_band || is_zmesh_agent)
+        {
+            let (s2, p2, a2) = self.state.intent.band_cred(0);
+            let (s5, p5, a5) = self.state.intent.band_cred(1);
+            if s2 != s5 || p2 != p5 || a2 != a5 {
+                let mut in_2g = self.state.intent.clone();
+                in_2g.ssid = s2.to_string();
+                in_2g.passphrase = p2.to_string();
+                in_2g.akm_mask = a2;
+                in_2g.split_band = false;
+
+                let mut in_5g = in_2g.clone();
+                in_5g.ssid = s5.to_string();
+                in_5g.passphrase = p5.to_string();
+                in_5g.akm_mask = a5;
+                in_5g.split_band = false;
+
+                Some(([in_2g, in_5g], [0x01u8, eff_bands & 0x06]))
             } else {
-                false
+                None
             }
         } else {
-            // Upstream zmeshd_1905_wsc.c:1217 passes NULL opt_ext so standard WSC M2 omits 02:5A:4D.
-            let intent = self.state.intent.clone();
-            if let Ok(m2_cmdu) = wsc_build_m2_cmdu(
-                &mut self.state.wsc_sess,
-                &ruid,
-                &intent,
-                mid,
-                None,
-            ) {
-                self.state
-                    .net
-                    .send_l2(src_mac, ZMESH_ETH_P_1905, &m2_cmdu)
-                    .is_ok()
-            } else {
-                false
-            }
+            None
         };
+
+        // Branch 1: Stock ZTE ACD single-band multi-BSS M2 (ONLY when rf is strictly 2.4G 0x01 or 5G 0x02!)
+        // Branch 2: Dual-band per-band split M2 (two WSC TLVs: rf=0x01 with 2.4G cred + rf=0x02 with 5G cred)
+        // Branch 3: Standard single-TLV WSC M2 (respects single-band 2.4G/5G/5GH or unified MLO/SmartConnect)
+        let (sent_ok, mark_all_bands) =
+            if self.state.fh_cfg.zte_acd && is_zte_peer && (rf == 0x01 || rf == 0x02) {
+                let band_idx = if rf == 0x02 { 1 } else { 0 };
+                let intents: Vec<IntentIr> = self.state.fh.band[band_idx]
+                    .bss
+                    .iter()
+                    .map(|b| IntentIr {
+                        ssid: b.ssid.clone(),
+                        passphrase: b.passphrase.clone(),
+                        akm_mask: b.akm_mask,
+                        split_band: false,
+                        ..Default::default()
+                    })
+                    .collect();
+                let manuf = self.state.wsc_sess.peer_vendor.clone();
+                let ok = if let Ok(m2_tlvs) = wsc_build_m2_tlvs(
+                    &mut self.state.wsc_sess,
+                    &ruid,
+                    &intents,
+                    rf,
+                    Some(&manuf),
+                ) {
+                    self.state
+                        .send_cmdu_frag(src_mac, CMDU_AP_AUTOCFG_WSC, mid, 0, &m2_tlvs)
+                        .is_ok()
+                } else {
+                    false
+                };
+                (ok, false)
+            } else if let Some((intents, rfs)) = split_m2 {
+                let ok = if let Ok(m2_cmdu) = wsc_build_m2_multi_cmdu(
+                    &mut self.state.wsc_sess,
+                    &ruid,
+                    &intents,
+                    &rfs,
+                    mid,
+                    None,
+                ) {
+                    if m2_cmdu.len() <= 1500 {
+                        self.state
+                            .net
+                            .send_l2(src_mac, ZMESH_ETH_P_1905, &m2_cmdu)
+                            .is_ok()
+                    } else {
+                        self.state
+                            .send_cmdu_frag(
+                                src_mac,
+                                CMDU_AP_AUTOCFG_WSC,
+                                mid,
+                                0,
+                                &m2_cmdu[CMDU_HDR_LEN..],
+                            )
+                            .is_ok()
+                    }
+                } else {
+                    false
+                };
+                (ok, true)
+            } else {
+                // Upstream zmeshd_1905_wsc.c:1217 passes NULL opt_ext so standard WSC M2 omits 02:5A:4D.
+                let intent = self.state.intent.clone();
+                let ok = if let Ok(m2_cmdu) = wsc_build_m2_cmdu(
+                    &mut self.state.wsc_sess,
+                    &ruid,
+                    &intent,
+                    mid,
+                    None,
+                ) {
+                    self.state
+                        .net
+                        .send_l2(src_mac, ZMESH_ETH_P_1905, &m2_cmdu)
+                        .is_ok()
+                } else {
+                    false
+                };
+                (ok, false)
+            };
 
         if sent_ok {
             self.state.wsc_handshakes += 1;
+            let note_bands = if mark_all_bands {
+                ZMESH_RENEW_BANDS
+            } else {
+                bands
+            };
+            let note_assumed = if mark_all_bands { false } else { assumed_single };
             if let Some(wi) = widx {
                 self.state.nodes[wi].encrypted_ready = true;
                 self.state.nodes[wi].need_re_pair = false;
@@ -3562,7 +4617,8 @@ impl MeshController {
                     self.state
                         .renew_note_m2(wi, ZMESH_RENEW_BANDS, false, now_ms);
                 } else {
-                    self.state.renew_note_m2(wi, bands, assumed_single, now_ms);
+                    self.state
+                        .renew_note_m2(wi, note_bands, note_assumed, now_ms);
                 }
             }
             if let Some(si) = sidx {
@@ -3570,7 +4626,8 @@ impl MeshController {
                 self.state.nodes[si].need_re_pair = false;
                 self.state.nodes[si].tx_status = "synced".to_string();
                 if widx != Some(si) {
-                    self.state.renew_note_m2(si, bands, assumed_single, now_ms);
+                    self.state
+                        .renew_note_m2(si, note_bands, note_assumed, now_ms);
                 }
             }
         }
@@ -3721,7 +4778,59 @@ impl MeshController {
             );
         }
 
-        // 4. Mark stale nodes offline (> 90s silence)
+        // 4. Reconcile backhaul + periodically query Topology / AP Cap / Chan Pref / Link Metric
+        //    for online 1905/ZTE/ZMesh-Ext nodes missing radios, backhaul, or hardware model
+        let n_nodes = self.state.nodes.len();
+        for i in 0..n_nodes {
+            if self.state.nodes[i].online {
+                self.state.reconcile_node_backhaul(i, None);
+            }
+        }
+        if self.state.role.is_controller()
+            && (self.state.net.l2_active || self.state.net.tx_capture.is_some())
+        {
+            for i in 0..n_nodes {
+                if !self.state.nodes[i].online {
+                    continue;
+                }
+                if !matches!(
+                    self.state.nodes[i].proto_id.as_str(),
+                    "easymesh" | "zte_oem" | "zmesh_ext"
+                ) {
+                    continue;
+                }
+                let nd = &self.state.nodes[i];
+                let need_topo = nd.radios.is_empty()
+                    || nd.backhaul == BackhaulTier::Unknown
+                    || model_specificity_tier(&nd.model) < 3;
+                let need_radio_q = nd.radios.is_empty()
+                    || nd.radios
+                        .iter()
+                        .any(|r| r.channel == 0 || r.bw_mhz == 0 || r.txpower == 0);
+                let target_al = nd.al_mac;
+                if need_topo
+                    && (self.state.node_ext[i].last_topo_query_ms == 0
+                        || now_ms.saturating_sub(self.state.node_ext[i].last_topo_query_ms)
+                            >= 30_000)
+                {
+                    self.state.node_ext[i].last_topo_query_ms = now_ms.max(1);
+                    self.state.send_topo_query(target_al);
+                }
+                if need_radio_q
+                    && self.state.node_ext[i].cap_query_retries < 5
+                    && (self.state.node_ext[i].last_cap_query_ms == 0
+                        || now_ms.saturating_sub(self.state.node_ext[i].last_cap_query_ms)
+                            >= 60_000)
+                {
+                    self.state.node_ext[i].last_cap_query_ms = now_ms.max(1);
+                    self.state.node_ext[i].cap_query_retries =
+                        self.state.node_ext[i].cap_query_retries.saturating_add(1);
+                    self.state.send_radio_and_link_queries(target_al);
+                }
+            }
+        }
+
+        // 5. Mark stale nodes offline (> 90s silence)
         for nd in &mut self.state.nodes {
             if nd.online && now_ms.saturating_sub(nd.last_seen_ms) > 90_000 {
                 nd.online = false;
@@ -5120,6 +6229,533 @@ mod tests {
         ctrl.state.nodes[widx].last_seen_ms = due_ms;
         ctrl.state.renew_tick(due_ms);
         assert!(ctrl.state.net.tx_capture.as_ref().unwrap().is_empty());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn issue22_e2e_rust_agent_wsc_m1_to_controller_split_band_m2_and_uci_apply() {
+        use crate::agent::backend_zwrt::{HostapdCtrl, UciDocument, ZwrtBackend};
+        use crate::agent::core::{AgentCore, AgentError, AgentState, Band, RadioInfo};
+        use crate::wire_1905::{
+            wsc_find_attr, WSC_ATTR_ASSOC_STATE, WSC_ATTR_AUTH_TYPE_FLAGS,
+            WSC_ATTR_CONFIG_ERROR, WSC_ATTR_CONFIG_METHODS, WSC_ATTR_CONN_TYPE_FLAGS,
+            WSC_ATTR_DEVICE_NAME, WSC_ATTR_DEV_PASS_ID, WSC_ATTR_ENCR_TYPE_FLAGS,
+            WSC_ATTR_ENROLLEE_NONCE, WSC_ATTR_MAC_ADDR, WSC_ATTR_MANUFACTURER,
+            WSC_ATTR_MODEL_NAME, WSC_ATTR_MODEL_NUMBER, WSC_ATTR_MSG_TYPE, WSC_ATTR_OS_VERSION,
+            WSC_ATTR_PRIM_DEV_TYPE, WSC_ATTR_PUBLIC_KEY, WSC_ATTR_RF_BANDS,
+            WSC_ATTR_SERIAL_NUMBER, WSC_ATTR_UUID_E, WSC_ATTR_VENDOR_EXT, WSC_ATTR_VERSION,
+            WSC_ATTR_WPS_STATE,
+        };
+
+        struct StubHapd;
+        impl HostapdCtrl for StubHapd {
+            fn request(&mut self, ifname: &str, cmd: &str) -> Result<String, AgentError> {
+                if cmd == "STATUS" {
+                    if ifname.contains("phy0") {
+                        return Ok(
+                            "state=ENABLED\nbssid[0]=78:52:37:ce:20:f1\nssid[0]=Init2G\nchannel=6\nfreq=2437\n"
+                                .to_string(),
+                        );
+                    }
+                    return Ok(
+                        "state=ENABLED\nbssid[0]=78:52:37:ce:20:f2\nssid[0]=Init5G\nchannel=36\nfreq=5180\n"
+                            .to_string(),
+                    );
+                }
+                Ok("OK\n".to_string())
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "ferro-mesh-issue22-e2e-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let ctrl_root = dir.join("ctrl");
+        let agent_root = dir.join("agent");
+        fs::create_dir_all(&ctrl_root).unwrap();
+        fs::create_dir_all(agent_root.join("etc/config")).unwrap();
+        fs::write(
+            agent_root.join("etc/config/wireless"),
+            "config wifi-device 'radio0'\n\toption type 'mac80211'\n\toption band '2g'\n\toption channel '6'\n\toption htmode 'HE20'\n\n\
+             config wifi-iface 'default_radio0'\n\toption device 'radio0'\n\toption network 'lan'\n\toption mode 'ap'\n\toption ifname 'phy0-ap0'\n\toption ssid 'Init2G'\n\toption encryption 'psk2'\n\toption key 'old2gpass'\n\n\
+             config wifi-device 'radio1'\n\toption type 'mac80211'\n\toption band '5g'\n\toption channel '36'\n\toption htmode 'HE80'\n\n\
+             config wifi-iface 'default_radio1'\n\toption device 'radio1'\n\toption network 'lan'\n\toption mode 'ap'\n\toption ifname 'phy1-ap0'\n\toption ssid 'Init5G'\n\toption encryption 'psk2'\n\toption key 'old5gpass'\n",
+        )
+        .unwrap();
+
+        // Clean unbound Rust zmesh-agent with ZTE OUI (G100S-17N3)
+        let agent_mac = [0x78, 0x52, 0x37, 0xce, 0x20, 0xfe];
+        let ctrl_mac = [0x78, 0x52, 0x37, 0x00, 0x00, 0x01];
+        let mut agent = AgentCore::new(agent_mac, "br-lan");
+        agent.set_device_identity("ZTE", "G100S-17N3", "ZTEG100S0001");
+        let mut backend = ZwrtBackend::with_hostapd(&agent_root, "br-lan", false, StubHapd);
+        agent.radios = vec![
+            RadioInfo {
+                ruid: [0x78, 0x52, 0x37, 0xce, 0x20, 0xf1],
+                bssid: [0x78, 0x52, 0x37, 0xce, 0x20, 0xf1],
+                band: Band::Band2G,
+                channel: 6,
+                bw_mhz: 20,
+                txpower_dbm: 20,
+                phy_name: "phy0".into(),
+                ifname: "phy0-ap0".into(),
+                ssid: "Init2G".into(),
+                country: "CN".into(),
+                htmode: "HE20".into(),
+                up: true,
+                disabled: false,
+                util: 10,
+                sta_count: 0,
+            },
+            RadioInfo {
+                ruid: [0x78, 0x52, 0x37, 0xce, 0x20, 0xf2],
+                bssid: [0x78, 0x52, 0x37, 0xce, 0x20, 0xf2],
+                band: Band::Band5G,
+                channel: 36,
+                bw_mhz: 80,
+                txpower_dbm: 23,
+                phy_name: "phy1".into(),
+                ifname: "phy1-ap0".into(),
+                ssid: "Init5G".into(),
+                country: "CN".into(),
+                htmode: "HE80".into(),
+                up: true,
+                disabled: false,
+                util: 15,
+                sta_count: 0,
+            },
+        ];
+        assert_eq!(agent.state, AgentState::Unbound);
+        assert!(!agent.configured);
+
+        // Rust zmeshd Controller with split-band 2.4G != 5G AND zte_acd=true
+        let mut ctrl = MeshController::new(ctrl_root);
+        ctrl.state.net.local_mac = ctrl_mac;
+        ctrl.state.net.tx_capture = Some(Vec::new());
+        ctrl.state.gate.wps_gate = false;
+        ctrl.state.fh_cfg.zte_acd = true;
+        ctrl.state.intent.split_band = true;
+        ctrl.state.intent.ssid = "Xiaomi_301".into();
+        ctrl.state.intent.passphrase = "aa222301".into();
+        ctrl.state.intent.akm_mask = AkmFlags::new(AkmFlags::PSK2);
+        ctrl.state.intent.ssid_5g = "Xiaomi_301_5G".into();
+        ctrl.state.intent.passphrase_5g = "bb555666".into();
+        ctrl.state.intent.akm_mask_5g = AkmFlags::new(AkmFlags::PSK2_SAE);
+        ctrl.state.rebuild_fronthaul();
+        ctrl.state.renew_profile_loaded();
+
+        // Step 1: Agent transmits AP-Autoconfig Search -> Controller replies with AP-Autoconfig Response
+        let search = agent.build_autocfg_search(Band::Band5G);
+        ctrl.process_rx_frame(agent_mac, MCAST_1905_MAC, ZMESH_ETH_P_1905, &search)
+            .unwrap();
+        let resp_frame = {
+            let cap = ctrl.state.net.tx_capture.as_mut().unwrap();
+            assert_eq!(cap.len(), 1);
+            cap.remove(0).2
+        };
+
+        // Step 2: Agent handles Response -> transmits full WSC 2.0 M1 (NOT 12-byte stub!)
+        let r1 = agent
+            .handle_cmdu(&mut backend, ctrl_mac, &resp_frame, 1_000)
+            .unwrap();
+        assert!(r1.accepted);
+        let m1_frame = r1.reply.expect("agent must transmit WSC M1");
+        let (m1_hdr, m1_tlvs) = cmdu_parse(&m1_frame).unwrap();
+        assert_eq!(m1_hdr.msg_type, CMDU_AP_AUTOCFG_WSC);
+        let wsc_val = m1_tlvs.find(TLV_WSC).expect("M1 WSC TLV").val;
+        assert!(wsc_val.len() >= 280, "WSC M1 too short: {} bytes", wsc_val.len());
+        // Verify mandatory WFA EasyMesh / WSC 2.0 M1 attributes
+        assert_eq!(wsc_find_attr(wsc_val, WSC_ATTR_VERSION), Some(&[0x10][..]));
+        assert_eq!(wsc_find_attr(wsc_val, WSC_ATTR_MSG_TYPE), Some(&[0x04][..]));
+        assert_eq!(wsc_find_attr(wsc_val, WSC_ATTR_UUID_E).unwrap().len(), 16);
+        assert_eq!(wsc_find_attr(wsc_val, WSC_ATTR_MAC_ADDR), Some(&agent_mac[..]));
+        assert_eq!(wsc_find_attr(wsc_val, WSC_ATTR_ENROLLEE_NONCE).unwrap().len(), 16);
+        assert_eq!(wsc_find_attr(wsc_val, WSC_ATTR_PUBLIC_KEY).unwrap().len(), 192);
+        assert!(wsc_find_attr(wsc_val, WSC_ATTR_AUTH_TYPE_FLAGS).is_some());
+        assert!(wsc_find_attr(wsc_val, WSC_ATTR_ENCR_TYPE_FLAGS).is_some());
+        assert!(wsc_find_attr(wsc_val, WSC_ATTR_CONN_TYPE_FLAGS).is_some());
+        assert!(wsc_find_attr(wsc_val, WSC_ATTR_CONFIG_METHODS).is_some());
+        assert!(wsc_find_attr(wsc_val, WSC_ATTR_WPS_STATE).is_some());
+        assert_eq!(wsc_find_attr(wsc_val, WSC_ATTR_MANUFACTURER), Some(&b"ZTE"[..]));
+        assert_eq!(wsc_find_attr(wsc_val, WSC_ATTR_MODEL_NAME), Some(&b"G100S-17N3"[..]));
+        assert!(wsc_find_attr(wsc_val, WSC_ATTR_MODEL_NUMBER).is_some());
+        assert_eq!(wsc_find_attr(wsc_val, WSC_ATTR_SERIAL_NUMBER), Some(&b"ZTEG100S0001"[..]));
+        assert!(wsc_find_attr(wsc_val, WSC_ATTR_PRIM_DEV_TYPE).is_some());
+        assert!(wsc_find_attr(wsc_val, WSC_ATTR_DEVICE_NAME).is_some());
+        assert_eq!(wsc_find_attr(wsc_val, WSC_ATTR_RF_BANDS), Some(&[0x03][..]));
+        assert!(wsc_find_attr(wsc_val, WSC_ATTR_ASSOC_STATE).is_some());
+        assert!(wsc_find_attr(wsc_val, WSC_ATTR_CONFIG_ERROR).is_some());
+        assert!(wsc_find_attr(wsc_val, WSC_ATTR_DEV_PASS_ID).is_some());
+        assert!(wsc_find_attr(wsc_val, WSC_ATTR_OS_VERSION).is_some());
+        assert!(wsc_find_attr(wsc_val, WSC_ATTR_VENDOR_EXT).is_some());
+        // Verify ZMesh-Ext Caps parses cleanly with backend_id = "zwrt"
+        let (_, ext_payload) = m1_tlvs.find_ext_sub(ExtSubType::Caps).expect("Ext Caps TLV");
+        let parsed_caps = ext_parse_caps(ext_payload).expect("ext_parse_caps must succeed");
+        assert_eq!(parsed_caps.backend_id, "zwrt");
+        assert_ne!(parsed_caps.caps_bitmap & EXT_CAP_WSC_PER_BAND, 0);
+
+        // Step 3: Controller parses M1 -> sends dual-TLV encrypted WSC M2 (2.4G + 5G)
+        ctrl.process_rx_frame(agent_mac, ctrl_mac, ZMESH_ETH_P_1905, &m1_frame)
+            .unwrap();
+        let m2_frame = {
+            let cap = ctrl.state.net.tx_capture.as_mut().unwrap();
+            assert_eq!(cap.len(), 1);
+            cap.remove(0).2
+        };
+        let nidx = ctrl.state.find_node_idx(&agent_mac).expect("agent registered");
+        assert!(ctrl.state.node_ext[nidx].wsc_m2_sent);
+        assert!(ctrl.state.nodes[nidx].encrypted_ready);
+        assert_eq!(ctrl.state.nodes[nidx].tx_status, "synced");
+        assert_eq!(ctrl.state.nodes[nidx].profile_id, "zwrt");
+        assert_eq!(ctrl.state.nodes[nidx].model, "G100S-17N3");
+        let (_, m2_tlvs) = cmdu_parse(&m2_frame).unwrap();
+        let m2_wsc_count = m2_tlvs.items.iter().filter(|t| t.ty == TLV_WSC).count();
+        assert_eq!(m2_wsc_count, 2, "split-band dual-band agent must receive 2 WSC M2 TLVs");
+
+        // Step 4: Agent decrypts & verifies both WSC M2 TLVs and writes distinct 2.4G/5G UCI configs
+        let r2 = agent
+            .handle_cmdu(&mut backend, ctrl_mac, &m2_frame, 2_000)
+            .unwrap();
+        assert!(r2.accepted);
+        assert!(agent.configured);
+        assert!(agent.controller_pinned);
+        assert_eq!(agent.controller_mac, ctrl_mac);
+        assert_eq!(agent.state, AgentState::Bound);
+        assert_eq!(agent.wsc_completed, 2);
+
+        let b2 = agent.band_intents[0].as_ref().expect("2.4G intent");
+        let b5 = agent.band_intents[1].as_ref().expect("5G intent");
+        assert_eq!(b2.ssid, "Xiaomi_301");
+        assert_eq!(b2.passphrase, "aa222301");
+        assert_eq!(b5.ssid, "Xiaomi_301_5G");
+        assert_eq!(b5.passphrase, "bb555666");
+
+        let wireless_txt = fs::read_to_string(agent_root.join("etc/config/wireless")).unwrap();
+        let doc = UciDocument::parse(&wireless_txt);
+        let iface_2g = doc.sections.iter().find(|s| s.name == "default_radio0").unwrap();
+        let iface_5g = doc.sections.iter().find(|s| s.name == "default_radio1").unwrap();
+        assert_eq!(iface_2g.opt("ssid"), Some("Xiaomi_301"));
+        assert_eq!(iface_2g.opt("key"), Some("aa222301"));
+        assert_eq!(iface_5g.opt("ssid"), Some("Xiaomi_301_5G"));
+        assert_eq!(iface_5g.opt("key"), Some("bb555666"));
+
+        // Step 5: Controller queries Topology -> Agent responds with both radios -> Controller records radios
+        let tq = build_topo_query(99);
+        let r3 = agent
+            .handle_cmdu(&mut backend, ctrl_mac, &tq, 3_000)
+            .unwrap();
+        let topo_resp = r3.reply.expect("agent must answer CMDU_TOPO_QUERY");
+        ctrl.process_rx_frame(agent_mac, ctrl_mac, ZMESH_ETH_P_1905, &topo_resp)
+            .unwrap();
+        assert_eq!(ctrl.state.nodes[nidx].radios.len(), 2);
+        assert!(ctrl.state.nodes[nidx].radios.iter().any(|r| r.band == 0));
+        assert!(ctrl.state.nodes[nidx].radios.iter().any(|r| r.band == 1));
+
+        // Step 6: Unified Smart Connect / MLO mode (split_band=false) sends single unified WSC M2
+        ctrl.state.intent.split_band = false;
+        ctrl.state.intent.ssid = "FerroMLO-Unified".into();
+        ctrl.state.intent.passphrase = "UnifiedPass2026".into();
+        ctrl.state.intent.akm_mask = AkmFlags::new(AkmFlags::PSK2_SAE);
+        ctrl.state.rebuild_fronthaul();
+        ctrl.state.renew_profile_loaded();
+
+        let renew = build_autocfg_renew(100, &ctrl_mac, BAND_5G);
+        let r4 = agent
+            .handle_cmdu(&mut backend, ctrl_mac, &renew, 10_000)
+            .unwrap();
+        let m1_unified = r4.reply.expect("agent re-onboards on Renew");
+        ctrl.process_rx_frame(agent_mac, ctrl_mac, ZMESH_ETH_P_1905, &m1_unified)
+            .unwrap();
+        let m2_unified = ctrl.state.net.tx_capture.as_mut().unwrap().remove(0).2;
+        let (_, u_tlvs) = cmdu_parse(&m2_unified).unwrap();
+        assert_eq!(u_tlvs.items.iter().filter(|t| t.ty == TLV_WSC).count(), 1);
+        agent
+            .handle_cmdu(&mut backend, ctrl_mac, &m2_unified, 11_000)
+            .unwrap();
+        let wireless_u = fs::read_to_string(agent_root.join("etc/config/wireless")).unwrap();
+        let doc_u = UciDocument::parse(&wireless_u);
+        assert_eq!(
+            doc_u.sections.iter().find(|s| s.name == "default_radio0").unwrap().opt("ssid"),
+            Some("FerroMLO-Unified")
+        );
+        assert_eq!(
+            doc_u.sections.iter().find(|s| s.name == "default_radio1").unwrap().opt("ssid"),
+            Some("FerroMLO-Unified")
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn issue22_controller_stock_zte_and_legacy_624_5g_sync_never_uses_2g_cred() {
+        use crate::wire_1905::{wsc_build_m1_cmdu_ex, wsc_parse_m2_tlv, WscDeviceInfo};
+
+        let dir = std::env::temp_dir().join(format!(
+            "ferro-mesh-issue22-5g-sync-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let ctrl_mac = [0x78, 0x52, 0x37, 0x00, 0x00, 0x01];
+        let mut ctrl = MeshController::new(dir.clone());
+        ctrl.state.net.local_mac = ctrl_mac;
+        ctrl.state.net.tx_capture = Some(Vec::new());
+        ctrl.state.gate.wps_gate = false;
+        ctrl.state.fh_cfg.zte_acd = true;
+        ctrl.state.intent.split_band = true;
+        ctrl.state.intent.ssid = "Xiaomi_301".into();
+        ctrl.state.intent.passphrase = "aa222301".into();
+        ctrl.state.intent.akm_mask = AkmFlags::new(AkmFlags::PSK2);
+        ctrl.state.intent.ssid_5g = "Xiaomi_301_5G".into();
+        ctrl.state.intent.passphrase_5g = "bb555666".into();
+        ctrl.state.intent.akm_mask_5g = AkmFlags::new(AkmFlags::PSK2_SAE);
+        ctrl.state.rebuild_fronthaul();
+        ctrl.state.renew_profile_loaded();
+
+        // Scenario A: Legacy 6.2.4 C zmesh-agent on ZTE hardware (rf_bands=0x03 + WSC_PER_BAND)
+        let ap624_mac = [0x78, 0x52, 0x37, 0xce, 0x20, 0xaa];
+        let mut sess624 = WscSession::default();
+        let ext624 = ExtCapsMsg {
+            caps_bitmap: EXT_CAP_EASYMESH_R2 | EXT_CAP_WSC_M1M2 | EXT_CAP_WSC_PER_BAND,
+            role: 1,
+            proto_mode: 0,
+            backend_id: "zwrt".into(),
+        };
+        let dev624 = WscDeviceInfo {
+            manufacturer: "ZTE",
+            model_name: "G100S-17N3",
+            rf_bands: 0x03,
+            ..Default::default()
+        };
+        let m1_624 =
+            wsc_build_m1_cmdu_ex(&mut sess624, &ap624_mac, &ap624_mac, None, Some(&dev624), 10, Some(&ext624))
+                .unwrap();
+        ctrl.process_rx_frame(ap624_mac, ctrl_mac, ZMESH_ETH_P_1905, &m1_624)
+            .unwrap();
+        let m2_624 = ctrl.state.net.tx_capture.as_mut().unwrap().remove(0).2;
+        let (_, m2_tlvs) = cmdu_parse(&m2_624).unwrap();
+        let wsc_items: Vec<_> = m2_tlvs.items.iter().filter(|t| t.ty == TLV_WSC).collect();
+        assert_eq!(wsc_items.len(), 2);
+        let got_2g = wsc_parse_m2_tlv(&mut sess624, wsc_items[0].val).unwrap();
+        let got_5g = wsc_parse_m2_tlv(&mut sess624, wsc_items[1].val).unwrap();
+        assert_eq!((got_2g.band_mask, got_2g.ssid.as_str(), got_2g.passphrase.as_str()), (0x01, "Xiaomi_301", "aa222301"));
+        assert_eq!((got_5g.band_mask, got_5g.ssid.as_str(), got_5g.passphrase.as_str()), (0x02, "Xiaomi_301_5G", "bb555666"));
+
+        // Scenario B: Stock ZTE EasyMesh AP (no ZMESH_EXT) sending separate 2.4G (0x01) and 5G (0x02) M1s
+        let zte_ap = [0x78, 0x52, 0x37, 0x11, 0x22, 0x33];
+        let mut sess_z5 = WscSession::default();
+        let dev_z5 = WscDeviceInfo {
+            manufacturer: "ZTE",
+            model_name: "G7615TV2",
+            rf_bands: 0x02,
+            ..Default::default()
+        };
+        let m1_z5 =
+            wsc_build_m1_cmdu_ex(&mut sess_z5, &zte_ap, &zte_ap, None, Some(&dev_z5), 11, None)
+                .unwrap();
+        ctrl.process_rx_frame(zte_ap, ctrl_mac, ZMESH_ETH_P_1905, &m1_z5)
+            .unwrap();
+        let m2_z5 = ctrl.state.net.tx_capture.as_mut().unwrap().remove(0).2;
+        let (_, z5_tlvs) = cmdu_parse(&m2_z5).unwrap();
+        let got_z5 = wsc_parse_m2_tlv(&mut sess_z5, z5_tlvs.find(TLV_WSC).unwrap().val).unwrap();
+        assert_eq!(got_z5.ssid, "Xiaomi_301_5G");
+        assert_eq!(got_z5.passphrase, "bb555666");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn issue20_part_a_stable_model_backhaul_radios_and_client_band_mapping() {
+        use crate::wire_1905::{
+            CmduWriter, FLAG_LAST_FRAG, TLV_1905_NEIGHBOR, TLV_AL_MAC, TLV_AP_HE_CAPS,
+            TLV_AP_OPER_BSS, TLV_AP_RADIO_BASIC_CAPS, TLV_ASSOC_CLIENTS, TLV_DEVICE_IDENT,
+            TLV_DEVICE_INFO, TLV_OPER_CHAN_REPORT,
+        };
+
+        let dir = std::env::temp_dir().join(format!(
+            "ferro-mesh-issue20-topo-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("sys/class/net/lan1")).unwrap();
+        fs::create_dir_all(dir.join("sys/class/net/fttr0")).unwrap();
+        fs::write(dir.join("sys/class/net/lan1/speed"), "2500\n").unwrap();
+        fs::write(dir.join("sys/class/net/fttr0/speed"), "1000\n").unwrap();
+
+        let ctrl_mac = [0x02, 0x5a, 0x4d, 0x00, 0x00, 0x01];
+        let mut ctrl = MeshController::new(dir.clone());
+        ctrl.state.net.local_mac = ctrl_mac;
+        ctrl.state.net.tx_capture = Some(Vec::new());
+        ctrl.state.gate.wps_gate = false;
+
+        let node_a = [0x78, 0x52, 0x37, 0xaa, 0x00, 0x01]; // G7615TV2 on lan1
+        let node_b = [0x78, 0x52, 0x37, 0xbb, 0x00, 0x02]; // G1612V2 cascaded via FTTR under Node-A
+        let node_c = [0xe0, 0xb6, 0x68, 0xcc, 0x00, 0x03]; // AX3000 Pro+ direct on fttr0
+        ctrl.state.dp.record_sta_port(node_a, 2, "lan1", 1_000);
+        ctrl.state.dp.record_sta_port(node_b, 2, "lan1", 1_000);
+        ctrl.state.dp.record_sta_port(node_c, 9, "fttr0", 1_000);
+
+        // 1. Node-A sends Topology Response with Device Ident (real model G7615TV2),
+        //    2 Operational BSSes (2.4G + 5G), and Associated Clients (STA1 on 2.4G, STA2 on 5G)
+        let ruid_2g = [0x78, 0x52, 0x37, 0xaa, 0x00, 0x10];
+        let ruid_5g = [0x78, 0x52, 0x37, 0xaa, 0x00, 0x20];
+        let bssid_2g = [0x78, 0x52, 0x37, 0xaa, 0x00, 0x11];
+        let bssid_5g = [0x78, 0x52, 0x37, 0xaa, 0x00, 0x21];
+        let sta_2g = [0xaa, 0x11, 0x22, 0x33, 0x44, 0x01];
+        let sta_5g = [0xaa, 0x11, 0x22, 0x33, 0x44, 0x02];
+
+        let mut ident_a = [0u8; 192];
+        ident_a[..8].copy_from_slice(b"G7615TV2");
+        ident_a[64..67].copy_from_slice(b"ZTE");
+        ident_a[128..136].copy_from_slice(b"G7615TV2");
+
+        let mut oper_bss = vec![2u8]; // 2 radios
+        oper_bss.extend_from_slice(&ruid_2g);
+        oper_bss.push(1);
+        oper_bss.extend_from_slice(&bssid_2g);
+        oper_bss.push(6);
+        oper_bss.extend_from_slice(b"Home2G");
+        oper_bss.extend_from_slice(&ruid_5g);
+        oper_bss.push(1);
+        oper_bss.extend_from_slice(&bssid_5g);
+        oper_bss.push(7);
+        oper_bss.extend_from_slice(b"Home-5G");
+
+        let mut dev_info = Vec::new();
+        dev_info.extend_from_slice(&node_a);
+        dev_info.push(3); // eth + 2.4G + 5G
+        dev_info.extend_from_slice(&node_a);
+        dev_info.extend_from_slice(&0x0001u16.to_be_bytes());
+        dev_info.push(0);
+        // 2.4G AP interface on ch 11
+        dev_info.extend_from_slice(&bssid_2g);
+        dev_info.extend_from_slice(&0x0108u16.to_be_bytes());
+        dev_info.push(10);
+        dev_info.extend_from_slice(&bssid_2g);
+        dev_info.extend_from_slice(&[0x00, 0x01, 11, 0x00]); // AP, 40MHz, ch 11
+        // 5G AP interface on ch 36
+        dev_info.extend_from_slice(&bssid_5g);
+        dev_info.extend_from_slice(&0x0108u16.to_be_bytes());
+        dev_info.push(10);
+        dev_info.extend_from_slice(&bssid_5g);
+        dev_info.extend_from_slice(&[0x00, 0x02, 36, 0x00]); // AP, 80MHz, ch 36
+
+        let mut assoc = vec![2u8];
+        assoc.extend_from_slice(&bssid_2g);
+        assoc.extend_from_slice(&1u16.to_be_bytes());
+        assoc.extend_from_slice(&sta_2g);
+        assoc.extend_from_slice(&120u16.to_be_bytes());
+        assoc.extend_from_slice(&bssid_5g);
+        assoc.extend_from_slice(&1u16.to_be_bytes());
+        assoc.extend_from_slice(&sta_5g);
+        assoc.extend_from_slice(&60u16.to_be_bytes());
+
+        let mut tw_a = CmduWriter::new(CMDU_TOPO_RESPONSE, 1, FLAG_LAST_FRAG);
+        tw_a.put_tlv(TLV_DEVICE_INFO, &dev_info).unwrap();
+        tw_a.put_tlv(TLV_DEVICE_IDENT, &ident_a).unwrap();
+        tw_a.put_tlv(TLV_AP_OPER_BSS, &oper_bss).unwrap();
+        tw_a.put_tlv(TLV_ASSOC_CLIENTS, &assoc).unwrap();
+        tw_a.put_vendor_tlv(&ZTE_OUI, &[0x02, 0x00, 0x09]).unwrap();
+        ctrl.process_rx_frame(node_a, ctrl_mac, ZMESH_ETH_P_1905, &tw_a.finish())
+            .unwrap();
+
+        // 2. Hammer Node-A with 20 alternating standard EasyMesh & ZTE-OEM frames -> zero model/vendor flapping!
+        for seq in 2u16..22 {
+            let mut fw = CmduWriter::new(crate::wire_1905::CMDU_TOPO_DISCOVERY, seq, FLAG_LAST_FRAG);
+            fw.put_tlv(TLV_AL_MAC, &node_a).unwrap();
+            if seq % 2 == 0 {
+                fw.put_vendor_tlv(&ZTE_OUI, &[0x02, 0x00, 0x01]).unwrap();
+            }
+            ctrl.process_rx_frame(node_a, MCAST_1905_MAC, ZMESH_ETH_P_1905, &fw.finish())
+                .unwrap();
+            let idx_a = ctrl.state.find_node_idx(&node_a).unwrap();
+            assert_eq!(ctrl.state.nodes[idx_a].vendor, "ZTE", "vendor flapped at seq={seq}");
+            assert_eq!(ctrl.state.nodes[idx_a].model, "G7615TV2", "model flapped at seq={seq}");
+        }
+
+        // 3. Partial single-radio Oper Chan Report & AP Cap Report MUST merge without erasing sibling band
+        let mut cap_w = CmduWriter::new(CMDU_AP_CAP_REPORT, 30, FLAG_LAST_FRAG);
+        // Radio Basic Caps for 5G RUID (opclass 115 = 5G) + HE Caps
+        cap_w
+            .put_tlv(TLV_AP_RADIO_BASIC_CAPS, &[0x78, 0x52, 0x37, 0xaa, 0x00, 0x20, 4, 1, 115, 23, 0])
+            .unwrap();
+        cap_w
+            .put_tlv(TLV_AP_HE_CAPS, &[0x78, 0x52, 0x37, 0xaa, 0x00, 0x20, 4, 0, 0, 0, 0, 0x61, 0])
+            .unwrap();
+        ctrl.process_rx_frame(node_a, ctrl_mac, ZMESH_ETH_P_1905, &cap_w.finish())
+            .unwrap();
+
+        let mut ocr_w = CmduWriter::new(CMDU_OPER_CHAN_REPORT, 31, FLAG_LAST_FRAG);
+        ocr_w
+            .put_tlv(TLV_OPER_CHAN_REPORT, &[0x78, 0x52, 0x37, 0xaa, 0x00, 0x20, 1, 128, 36, 23])
+            .unwrap();
+        ctrl.process_rx_frame(node_a, ctrl_mac, ZMESH_ETH_P_1905, &ocr_w.finish())
+            .unwrap();
+
+        let idx_a = ctrl.state.find_node_idx(&node_a).unwrap();
+        assert_eq!(ctrl.state.nodes[idx_a].backhaul, BackhaulTier::Wired);
+        assert_eq!(ctrl.state.nodes[idx_a].backhaul_port, "lan1");
+        assert_eq!(ctrl.state.nodes[idx_a].link_tx_mbps, 2500);
+        assert_eq!(ctrl.state.nodes[idx_a].link_rx_mbps, 2500);
+        assert_eq!(ctrl.state.nodes[idx_a].radios.len(), 2, "must retain both 2.4G and 5G radios");
+        let c_2g = ctrl.state.node_clients[idx_a].iter().find(|r| r.info.mac == sta_2g).unwrap();
+        let c_5g = ctrl.state.node_clients[idx_a].iter().find(|r| r.info.mac == sta_5g).unwrap();
+        assert_eq!(c_2g.info.band, "2.4G");
+        assert_eq!(c_5g.info.band, "5G");
+
+        // 4. Node-B (G1612V2) reports ZTE DevIdenExt model + 1905 neighbor pointing to Node-A (G7615TV2)
+        //    -> recognized as FTTR cascade (parent=Node-A, hops=2, backhaul=Fttr)
+        let mut tw_b = CmduWriter::new(CMDU_TOPO_RESPONSE, 40, FLAG_LAST_FRAG);
+        tw_b.put_tlv(TLV_AL_MAC, &node_b).unwrap();
+        let mut nbr_b = Vec::new();
+        nbr_b.extend_from_slice(&node_b);
+        nbr_b.extend_from_slice(&node_a);
+        nbr_b.push(0x00);
+        tw_b.put_tlv(TLV_1905_NEIGHBOR, &nbr_b).unwrap();
+        let mut raw_b = tw_b.finish();
+        append_zte_dev_iden_ext(&mut raw_b, &node_b, "G1612V2", None).unwrap();
+        ctrl.process_rx_frame(node_b, ctrl_mac, ZMESH_ETH_P_1905, &raw_b)
+            .unwrap();
+        let idx_b = ctrl.state.find_node_idx(&node_b).unwrap();
+        assert_eq!(ctrl.state.nodes[idx_b].vendor, "ZTE");
+        assert_eq!(ctrl.state.nodes[idx_b].model, "G1612V2");
+        assert_eq!(ctrl.state.nodes[idx_b].parent_mac, node_a);
+        assert_eq!(ctrl.state.nodes[idx_b].hops, 2);
+        assert_eq!(ctrl.state.nodes[idx_b].backhaul, BackhaulTier::Fttr);
+
+        // 5. Node-C directly on fttr0 -> backhaul=Fttr, backhaul_port="fttr0", link_tx_mbps=1000;
+        //    on_tick dispatches Topo/AP-Cap/Chan-Pref/Link-Metric queries for node missing radios
+        let mut tw_c = CmduWriter::new(crate::wire_1905::CMDU_TOPO_DISCOVERY, 50, FLAG_LAST_FRAG);
+        tw_c.put_tlv(TLV_AL_MAC, &node_c).unwrap();
+        let mut raw_c = tw_c.finish();
+        append_zte_dev_iden_ext(&mut raw_c, &node_c, "AX3000 Pro+", None).unwrap();
+        ctrl.process_rx_frame(node_c, MCAST_1905_MAC, ZMESH_ETH_P_1905, &raw_c)
+            .unwrap();
+        let idx_c = ctrl.state.find_node_idx(&node_c).unwrap();
+        assert_eq!(ctrl.state.nodes[idx_c].model, "AX3000 Pro+");
+        assert_eq!(ctrl.state.nodes[idx_c].backhaul, BackhaulTier::Fttr);
+        assert_eq!(ctrl.state.nodes[idx_c].backhaul_port, "fttr0");
+        assert_eq!(ctrl.state.nodes[idx_c].link_tx_mbps, 1000);
+
+        ctrl.state.net.tx_capture.as_mut().unwrap().clear();
+        ctrl.on_tick(50_000);
+        let queried_types: Vec<u16> = ctrl
+            .state
+            .net
+            .tx_capture
+            .as_ref()
+            .unwrap()
+            .iter()
+            .filter(|(dst, _, _)| *dst == node_c)
+            .filter_map(|(_, _, pkt)| cmdu_parse(pkt).ok().map(|(h, _)| h.msg_type))
+            .collect();
+        assert!(queried_types.contains(&CMDU_TOPO_QUERY));
+        assert!(queried_types.contains(&crate::wire_1905::CMDU_AP_CAP_QUERY));
+        assert!(queried_types.contains(&crate::wire_1905::CMDU_CHAN_PREF_QUERY));
+        assert!(queried_types.contains(&crate::wire_1905::CMDU_LINK_METRIC_QUERY));
 
         let _ = fs::remove_dir_all(&dir);
     }

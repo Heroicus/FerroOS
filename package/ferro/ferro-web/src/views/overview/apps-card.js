@@ -3,7 +3,7 @@
 // Removes redundant horizontal icon strip while preserving .ov-apps-activity-list & .ov-app-meter-bar.
 
 import {
-  h, clearEl, fmtBytes, fmtBitRate, renderBadge, renderCard, renderSelect,
+  h, clearEl, patchChildren, fmtBytes, fmtBitRate, renderBadge, renderCard, renderSelect,
 } from '../../lib/ui-kit.js';
 import { svgEl as sEl } from '../../lib/dom.js';
 import { renderDeviceIconSvg } from '../../lib/icons.js';
@@ -145,8 +145,7 @@ export function createAppsCtrl(ctx, getClients) {
   function renderDonut(list, idx, gatewayIps, warm) {
     if (!list.length) {
       lastDonutSig = '';
-      clearEl(donutWrap);
-      donutWrap.appendChild(el('div', 'empty-box ov-compact-empty', warm ? '正在采集应用流量…' : '暂无活跃应用'));
+      patchChildren(donutWrap, [el('div', 'empty-box ov-compact-empty', warm ? '正在采集应用流量…' : '暂无活跃应用')]);
       return;
     }
     const vals = list.map((a) => a.liveBps || a.deltaBytes || 1);
@@ -160,49 +159,58 @@ export function createAppsCtrl(ctx, getClients) {
     const defaultLbl = totalBps > 0 ? '实时总速率' : '活跃应用';
     const defaultVal = totalBps > 0 ? fmtBitRate(totalBps) : `${list.length} 项`;
     const svg = sEl('svg', {
+      'data-key': 'apps-donut-svg',
       class: 'ferro-donut-svg', viewBox: '0 0 180 180', width: '164', height: '164', role: 'img', 'aria-label': '实时活跃应用占比环图',
     });
-    svg.appendChild(sEl('circle', { cx: '90', cy: '90', r: String(R), fill: 'none', stroke: 'var(--track-bg)', 'stroke-width': '18' }));
-    const ctrLbl = sEl('text', { x: '90', y: '83', 'text-anchor': 'middle', 'font-size': '12', fill: 'var(--ink-3)', class: 'ferro-donut-ctr-lbl' });
+    svg.appendChild(sEl('circle', { 'data-key': 'track', cx: '90', cy: '90', r: String(R), fill: 'none', stroke: 'var(--track-bg)', 'stroke-width': '18' }));
+    const ctrLbl = sEl('text', { 'data-key': 'ctr-lbl', x: '90', y: '83', 'text-anchor': 'middle', 'font-size': '12', fill: 'var(--ink-3)', class: 'ferro-donut-ctr-lbl' });
     ctrLbl.textContent = defaultLbl;
-    const ctrVal = sEl('text', { x: '90', y: '104', 'text-anchor': 'middle', 'font-size': '14', 'font-weight': '700', fill: 'var(--ink-1)', class: 'ferro-donut-ctr-val mono' });
+    const ctrVal = sEl('text', { 'data-key': 'ctr-val', x: '90', y: '104', 'text-anchor': 'middle', 'font-size': '14', 'font-weight': '700', fill: 'var(--ink-1)', class: 'ferro-donut-ctr-val mono' });
     ctrVal.textContent = defaultVal;
 
     const sliceEls = [], legendBtns = [];
+    const liveOf = (n) => n?.__ferroLive || n;
     const setActive = (activeIdx) => {
-      sliceEls.forEach((cEl, i) => { cEl.setAttribute('stroke-width', activeIdx === i ? '23' : '18'); cEl.style.opacity = activeIdx < 0 || activeIdx === i ? '1' : '0.38'; });
-      legendBtns.forEach((bEl, i) => cls(bEl, `ferro-donut-item${activeIdx === i ? ' is-active' : ''}`));
+      sliceEls.forEach((cEl, i) => {
+        const lc = liveOf(cEl);
+        lc.setAttribute('stroke-width', activeIdx === i ? '23' : '18');
+        if (lc.style) lc.style.opacity = activeIdx < 0 || activeIdx === i ? '1' : '0.38';
+      });
+      legendBtns.forEach((bEl, i) => cls(liveOf(bEl), `ferro-donut-item${activeIdx === i ? ' is-active' : ''}`));
+      const lLbl = liveOf(ctrLbl), lVal = liveOf(ctrVal);
       if (activeIdx >= 0 && list[activeIdx]) {
         const a = list[activeIdx];
         const pct = Math.max(1, Math.round((vals[activeIdx] / totalVal) * 100));
         const rate = a.liveBps > 0 ? fmtBitRate(a.liveBps) : a.deltaBytes > 0 ? fmtBytes(a.deltaBytes) : '活跃';
-        ctrLbl.textContent = a.name.length > 8 ? `${a.name.slice(0, 7)}…` : a.name;
-        ctrVal.textContent = `${rate} · ${pct}%`;
+        lLbl.textContent = a.name.length > 8 ? `${a.name.slice(0, 7)}…` : a.name;
+        lVal.textContent = `${rate} · ${pct}%`;
       } else {
-        ctrLbl.textContent = defaultLbl; ctrVal.textContent = defaultVal;
+        lLbl.textContent = defaultLbl; lVal.textContent = defaultVal;
       }
     };
 
     let offset = 0;
-    const legend = el('div', 'ferro-donut-legend');
+    const legend = h('div', { class: 'ferro-donut-legend', 'data-key': 'apps-donut-legend' });
     list.forEach((a, i) => {
       const color = DONUT_COLORS[i % DONUT_COLORS.length];
       const frac = vals[i] / totalVal, segLen = Math.max(3, frac * C - gap);
       const pct = Math.max(1, Math.round(frac * 100));
       const owners = appDevLabel(a, idx, gatewayIps);
       const rate = a.liveBps > 0 ? fmtBitRate(a.liveBps) : a.deltaBytes > 0 ? fmtBytes(a.deltaBytes) : '活跃';
+      const itemKey = `${a.catId}:${a.appId}:${a.name}`;
       const arc = sEl('circle', {
+        'data-key': `slice-${itemKey}`,
         class: 'ferro-donut-slice', cx: '90', cy: '90', r: String(R), fill: 'none', stroke: color, 'stroke-width': '18',
         'stroke-dasharray': `${segLen.toFixed(2)} ${(C - segLen).toFixed(2)}`, 'stroke-dashoffset': String((-offset).toFixed(2)),
         transform: 'rotate(-90 90 90)',
+        onMouseenter: () => setActive(i),
+        onMouseleave: () => setActive(-1),
+        onClick: () => openAppModal(ctx, a, owners, true),
       });
-      arc.addEventListener('mouseenter', () => setActive(i));
-      arc.addEventListener('mouseleave', () => setActive(-1));
-      arc.addEventListener('click', () => openAppModal(ctx, a, owners, true));
       svg.appendChild(arc); sliceEls.push(arc); offset += frac * C;
 
       const legBtn = h('button', {
-        type: 'button', class: 'ferro-donut-item', title: `${a.name} · ${owners.name} · ${rate} (${pct}%)（点击限速）`,
+        type: 'button', 'data-key': `leg-${itemKey}`, class: 'ferro-donut-item', title: `${a.name} · ${owners.name} · ${rate} (${pct}%)（点击限速）`,
         onClick: () => openAppModal(ctx, a, owners, true),
         onMouseenter: () => setActive(i), onMouseleave: () => setActive(-1),
         onFocus: () => setActive(i), onBlur: () => setActive(-1),
@@ -214,7 +222,7 @@ export function createAppsCtrl(ctx, getClients) {
       legend.appendChild(legBtn); legendBtns.push(legBtn);
     });
     svg.appendChild(ctrLbl); svg.appendChild(ctrVal);
-    clearEl(donutWrap); donutWrap.appendChild(svg); donutWrap.appendChild(legend);
+    patchChildren(donutWrap, [svg, legend]);
   }
 
   function update(ov, clients = getClients?.()) {

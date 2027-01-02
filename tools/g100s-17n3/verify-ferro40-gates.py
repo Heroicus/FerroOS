@@ -650,16 +650,29 @@ def gate_2_zero_ai_mcp() -> tuple[bool, dict[str, Any]]:
                         errors.append(f"{path.relative_to(REPO_ROOT)}:{lineno}: matched {pat.pattern}")
 
     # 3. Frontend ferro-web sources/dist
+    dpi_icon_registry_files = {"src/lib/app-icons-svg.js", "dist/lib/app-icons-svg.js"}
+    dpi_brand_label_patterns = {r"\bopenai\b", r"\banthropic\b", r"\bchatgpt\b"}
+    dpi_icon_forbidden_net_re = re.compile(
+        r"\b(?:fetch|XMLHttpRequest|WebSocket|EventSource)\b|https?://",
+        re.IGNORECASE,
+    )
     if FERRO_WEB.is_dir():
         for path in sorted(FERRO_WEB.rglob("*")):
             if not path.is_file() or path.suffix not in (".html", ".js", ".mjs", ".css"):
                 continue
             scanned_files += 1
-            for lineno, line in enumerate(path.read_text(encoding="utf-8", errors="replace").splitlines(), 1):
+            rel_web = path.relative_to(FERRO_WEB).as_posix()
+            text = path.read_text(encoding="utf-8", errors="replace")
+            is_pure_dpi_icon_registry = (
+                rel_web in dpi_icon_registry_files and dpi_icon_forbidden_net_re.search(text) is None
+            )
+            for lineno, line in enumerate(text.splitlines(), 1):
                 stripped = line.strip()
                 if stripped.startswith("//") and re.search(r"zero[- ]?ai|zero[- ]?mcp|零\s*AI|零\s*MCP", stripped, re.IGNORECASE):
                     continue
                 for pat in FORBIDDEN_AI_CODE_PATTERNS:
+                    if is_pure_dpi_icon_registry and pat.pattern in dpi_brand_label_patterns:
+                        continue
                     if pat.search(line):
                         errors.append(f"{path.relative_to(REPO_ROOT)}:{lineno}: matched {pat.pattern}")
 

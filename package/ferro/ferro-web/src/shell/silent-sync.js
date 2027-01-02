@@ -1,17 +1,19 @@
 // SPDX-License-Identifier: GPL-2.0-only
 // Silent background view sync, unsaved dirty-leave guard & overlay inert/focus manager.
 
-import { h, clearEl as clear, morphNode, isSubtreeEqual, isUserBusyIn, preserveUiState, renderAlert, renderButton } from '../lib/ui-kit.js';
+import { h, clearEl as clear, morphNode, isSubtreeEqual, hasInteractiveControl, patchDisplaySubtrees, isUserBusyIn, preserveUiState, renderAlert, renderButton } from '../lib/ui-kit.js';
 import { renderDomainRoute } from '../lib/router.js';
 
-function hasInteractiveControl(node) {
-  if (!node || node.nodeType !== 1) return false;
-  const tag = String(node.tagName || '').toUpperCase();
-  if (tag === 'FORM' || tag === 'INPUT' || tag === 'SELECT' || tag === 'TEXTAREA') return true;
-  const kids = node.childNodes ? Array.from(node.childNodes) : (node.children || []);
-  for (const k of kids) if (hasInteractiveControl(k)) return true;
-  return false;
+function sameElemShell(a, b) {
+  return Boolean(
+    a && b
+    && a.nodeType === 1 && b.nodeType === 1
+    && a.tagName === b.tagName
+    && (a.namespaceURI || '') === (b.namespaceURI || '')
+  );
 }
+
+export { patchDisplaySubtrees as tryPatchDisplaySubtrees };
 
 export function createSilentSyncController({
   store,
@@ -24,6 +26,7 @@ export function createSilentSyncController({
   clearViewDirty,
   isLogoutOpen,
   getRenderState,
+  renderRoute = renderDomainRoute,
 }) {
   let silentRefreshInFlight = false;
   let savedFocusEl = null;
@@ -47,20 +50,32 @@ export function createSilentSyncController({
     return true;
   }
 
-  async function silentRefreshActiveView() {
+  async function silentRefreshActiveView(eventName = '', payload = null) {
     const viewHost = getViewHost();
     if (isShellDestroyed() || !isShellMounted() || !viewHost || silentRefreshInFlight) return;
     const st = store.getState();
     const activeNode = viewHost.firstChild;
-    if (!activeNode || activeNode._handlesSse === true) return;
+    if (!activeNode || activeNode._loading === true || activeNode._handlesSse === true) return;
     if (st.livePaused || isLogoutOpen() || isViewDirty() || Boolean(activeNode._sseBusy?.()) || isUserBusyIn(viewHost, buildCtx())) return;
+
+    // Never replay entrance animation during background silent refresh.
+    viewHost.removeAttribute?.('data-enter');
 
     const { renderSeq: seq, lastRenderRouteKey: routeKey } = getRenderState();
     silentRefreshInFlight = true;
     try {
+      // Tier 1: Prefer view-owned surgical in-place silent refresh hook (zero full view unmount/skeleton).
+      if (typeof activeNode._silentRefresh === 'function') {
+        const ctx = buildCtx();
+        const prevGet = api.get;
+        const silentCtx = { ...ctx, api: { ...api, get: (path, opts) => prevGet(path, { silentReuse: true, ...opts }) } };
+        await preserveUiState(viewHost, () => activeNode._silentRefresh(eventName, payload, silentCtx));
+        return;
+      }
+
       const ctx = buildCtx();
       ctx.api = { ...api, get: (path, opts) => api.get(path, { silentReuse: true, ...opts }) };
-      const nextNode = await renderDomainRoute(ctx, st.route.domain, st.route.subRoute);
+      const nextNode = await renderRoute(ctx, st.route.domain, st.route.subRoute);
       ctx.api.get = api.get;
       const curState = getRenderState();
       if (
@@ -76,45 +91,28 @@ export function createSilentSyncController({
         nextNode?._cleanup?.();
         return;
       }
-      if (!nextNode) return;
+      if (!nextNode || nextNode._loading === true) {
+        nextNode?._cleanup?.();
+        return;
+      }
+      viewHost.removeAttribute?.('data-enter');
       preserveUiState(viewHost, () => {
         const cur = viewHost.firstChild;
-        const sameShell = Boolean(
-          cur
-          && cur.nodeType === 1
-          && nextNode.nodeType === 1
-          && cur.tagName === nextNode.tagName
-          && (cur.namespaceURI || '') === (nextNode.namespaceURI || '')
-          && typeof cur._cleanup !== 'function'
-          && typeof nextNode._cleanup !== 'function'
-        );
-        if (sameShell && isSubtreeEqual(cur, nextNode)) return;
-        if (sameShell && (nextNode._morphSafe === true || (!hasInteractiveControl(cur) && !hasInteractiveControl(nextNode)))) {
+        const sameRoot = sameElemShell(cur, nextNode);
+        const noCleanup = typeof cur?._cleanup !== 'function' && typeof nextNode._cleanup !== 'function';
+        if (sameRoot && isSubtreeEqual(cur, nextNode)) {
+          nextNode?._cleanup?.();
+          return;
+        }
+        if (sameRoot && noCleanup && (nextNode._morphSafe === true || (!hasInteractiveControl(cur) && !hasInteractiveControl(nextNode)))) {
           morphNode(cur, nextNode);
           cur._handlesSse = nextNode._handlesSse;
           cur._sseBusy = nextNode._sseBusy;
           return;
         }
-        if (sameShell) {
-          const curKids = cur.childNodes ? Array.from(cur.childNodes) : (cur.children || []);
-          const nextKids = nextNode.childNodes ? Array.from(nextNode.childNodes) : (nextNode.children || []);
-          const canPatchNonFormSiblings = curKids.length === nextKids.length
-            && curKids.every((ck, idx) => {
-              const nk = nextKids[idx];
-              if (!hasInteractiveControl(ck) && !hasInteractiveControl(nk)) return ck.nodeType === nk.nodeType && ck.tagName === nk.tagName;
-              return isSubtreeEqual(ck, nk);
-            });
-          if (canPatchNonFormSiblings) {
-            for (let i = 0; i < curKids.length; i += 1) {
-              if (!hasInteractiveControl(curKids[i]) && !isSubtreeEqual(curKids[i], nextKids[i])) {
-                morphNode(curKids[i], nextKids[i]);
-              }
-            }
-            const prevBusy = cur._sseBusy;
-            const nextBusy = nextNode._sseBusy;
-            if (prevBusy || nextBusy) cur._sseBusy = () => Boolean(prevBusy?.() || nextBusy?.());
-            return;
-          }
+        if (sameRoot && patchDisplaySubtrees(cur, nextNode)) {
+          nextNode?._cleanup?.();
+          return;
         }
         for (const ch of viewHost.children || []) ch?._cleanup?.();
         clear(viewHost);

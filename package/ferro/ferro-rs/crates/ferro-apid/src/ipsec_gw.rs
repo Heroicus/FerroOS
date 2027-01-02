@@ -213,7 +213,7 @@ fn render_ipsec_uci_for_cfg(root: &Path, cfg: &IpsecGwConfig) -> Result<String, 
     pkg.set(&spec, "mss", &cfg.mss.to_string());
     pkg.set(&spec, "route_mode", &cfg.route_mode);
     pkg.set(&spec, "dns_mode", &cfg.dns_mode);
-    pkg.set(&spec, "cn_dns", &cfg.cn_dns);
+    pkg.set(&spec, "cn_dns", &cfg.cn_dns.join(" "));
     pkg.set(&spec, "overseas_dns", &cfg.overseas_dns.join(" "));
     pkg.set(&spec, "block_dot", if cfg.block_dot { "1" } else { "0" });
     pkg.set(
@@ -824,15 +824,49 @@ pub fn handle_security_ipsec_gw_post(
             v.to_string()
         };
     }
-    if let Some(v) = match get_str_field(&parsed, "cn_dns", request_id) {
-        Ok(v) => v,
-        Err(r) => return r,
-    } {
-        cfg.cn_dns = if v.is_empty() {
-            DEFAULT_CN_DNS.to_string()
+    if let Some(v) = parsed.get("cn_dns") {
+        if v.is_null() {
+            cfg.cn_dns = DEFAULT_CN_DNS.iter().map(|s| (*s).to_string()).collect();
+        } else if let Some(s) = v.as_str() {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                cfg.cn_dns = DEFAULT_CN_DNS.iter().map(|s| (*s).to_string()).collect();
+            } else {
+                match ferro_ipsec::parse_and_validate_ip_list(trimmed) {
+                    Ok(ips) => cfg.cn_dns = ips.into_iter().map(|ip| ip.to_string()).collect(),
+                    Err(e) => return HttpResponse::error_json(400, "VALIDATION_ERROR", &e, request_id),
+                }
+            }
+        } else if let Some(arr) = v.as_array() {
+            let mut joined = Vec::with_capacity(arr.len());
+            for item in arr {
+                let Some(s) = item.as_str() else {
+                    return HttpResponse::error_json(
+                        400,
+                        "VALIDATION_ERROR",
+                        "invalid cn_dns entry",
+                        request_id,
+                    );
+                };
+                joined.push(s.trim());
+            }
+            let raw_list = joined.join(" ");
+            if raw_list.trim().is_empty() {
+                cfg.cn_dns = DEFAULT_CN_DNS.iter().map(|s| (*s).to_string()).collect();
+            } else {
+                match ferro_ipsec::parse_and_validate_ip_list(&raw_list) {
+                    Ok(ips) => cfg.cn_dns = ips.into_iter().map(|ip| ip.to_string()).collect(),
+                    Err(e) => return HttpResponse::error_json(400, "VALIDATION_ERROR", &e, request_id),
+                }
+            }
         } else {
-            v.to_string()
-        };
+            return HttpResponse::error_json(
+                400,
+                "VALIDATION_ERROR",
+                "invalid cn_dns value",
+                request_id,
+            );
+        }
     }
     if let Some(v) = parsed.get("overseas_dns") {
         if v.is_null() {
@@ -1755,6 +1789,60 @@ table inet ipsec_gw {
         assert!(dhcp_uci.contains("8.8.4.4"), "dhcp dnsmasq must converge to 8.8.4.4: {dhcp_uci}");
 
         let _ = crate::infra::tx::rollback_tx(Some(&dir), None, None);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pr23_ipsec_gw_api_multi_ip_cn_dns_string_array_empty_and_injection() {
+        let dir = setup_sysroot("pr23_ipsec_cndns_api");
+        let board = BoardCapabilities::g100s_17n3();
+
+        // 1. Comma/space-separated IPv4 + IPv6 string
+        let r1 = handle_security_ipsec_gw_post(
+            &make_req(r#"{"action":"save","cn_dns":"223.5.5.5, 119.29.29.29 2400:3200::1"}"#),
+            Some(&dir),
+            &board,
+            "pr23-1",
+        );
+        assert_eq!(r1.status, 200, "{}", String::from_utf8_lossy(&r1.body));
+        let j1 = JsonValue::parse(&String::from_utf8_lossy(&r1.body)).unwrap();
+        assert_eq!(j1.get_str("cn_dns"), Some("223.5.5.5 119.29.29.29 2400:3200::1"));
+
+        // 2. JSON string array input
+        let r2 = handle_security_ipsec_gw_post(
+            &make_req(r#"{"action":"save","cn_dns":["223.6.6.6","2001:4860:4860::8888"]}"#),
+            Some(&dir),
+            &board,
+            "pr23-2",
+        );
+        assert_eq!(r2.status, 200, "{}", String::from_utf8_lossy(&r2.body));
+        let j2 = JsonValue::parse(&String::from_utf8_lossy(&r2.body)).unwrap();
+        assert_eq!(j2.get_str("cn_dns"), Some("223.6.6.6 2001:4860:4860::8888"));
+
+        // 3. Empty array / null / empty string reset to DEFAULT_CN_DNS
+        for reset_body in [
+            r#"{"action":"save","cn_dns":[]}"#,
+            r#"{"action":"save","cn_dns":null}"#,
+            r#"{"action":"save","cn_dns":"  "}"#,
+        ] {
+            let rr = handle_security_ipsec_gw_post(&make_req(reset_body), Some(&dir), &board, "pr23-rst");
+            assert_eq!(rr.status, 200, "{}", String::from_utf8_lossy(&rr.body));
+            let jr = JsonValue::parse(&String::from_utf8_lossy(&rr.body)).unwrap();
+            assert_eq!(jr.get_str("cn_dns"), Some("223.5.5.5"));
+        }
+
+        // 4. Reject non-string array element, non-string/array type, >8 IPs, and injection
+        for bad_body in [
+            r#"{"action":"save","cn_dns":[123]}"#,
+            r#"{"action":"save","cn_dns":12345}"#,
+            r#"{"action":"save","cn_dns":"223.5.5.5;id"}"#,
+            r#"{"action":"save","cn_dns":["223.5.5.5","0.0.0.0"]}"#,
+            r#"{"action":"save","cn_dns":"1.1.1.1 1.1.1.2 1.1.1.3 1.1.1.4 1.1.1.5 1.1.1.6 1.1.1.7 1.1.1.8 1.1.1.9"}"#,
+        ] {
+            let rb = handle_security_ipsec_gw_post(&make_req(bad_body), Some(&dir), &board, "pr23-bad");
+            assert_eq!(rb.status, 400, "expected 400 for {bad_body}, got: {}", String::from_utf8_lossy(&rb.body));
+        }
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

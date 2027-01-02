@@ -261,7 +261,7 @@ export function createOnlineClientsCtrl(ctx, onRefreshClients) {
       const acc = formatClientBadge(c);
       const speedTxt = c._bps > 0 ? `↓ ${fmtBitRate(pos(c.rx_bit_s ?? c.rx_bps) || c._bps)}` : '在线';
       const vip = isVipClient(c), lim = isClientLimited(c);
-      const vipBtn = btn(`ov-cli-op-btn${vip ? ' is-vip' : ''}`, 'VIP', (ev) => { ev.stopPropagation(); toggleVip(c, vipBtn); },
+      const vipBtn = btn(`ov-cli-op-btn${vip ? ' is-vip' : ''}`, 'VIP', (ev) => { ev.stopPropagation(); toggleVip(c, ev?.currentTarget || vipBtn.__ferroLive || vipBtn); },
         { disabled: ro || !c.mac, title: vip ? '取消 VIP 优先' : '设为 VIP 优先' });
       const limBtn = btn(`ov-cli-op-btn${lim ? ' is-lim' : ''}`, lim ? '已限速' : '限速', (ev) => { ev.stopPropagation(); openClientLimitModal(ctx, c, onRefreshClients); },
         { disabled: ro || !c.mac, title: _hasHwRate ? '快速设置单终端硬件限速' : '快速设置单终端带宽限速' });
@@ -281,7 +281,7 @@ export function createOnlineClientsCtrl(ctx, onRefreshClients) {
         h('td', { class: 'ta-right ov-cli-ops-col', 'data-label': '操作' }, el('div', 'ov-cli-ops', vipBtn, limBtn)));
     }));
 
-    patchChildren(host, [el('div', 'table-wrap',
+    patchChildren(host, [h('div', { class: 'table-wrap', 'data-key': 'ov-clients-table' },
       el('table', 'data-table ov-clients-table',
         el('thead', null, el('tr', null,
           el('th', null, '终端'), el('th', null, '接入'), el('th', 'ov-cli-sig-col', _hasWifi ? '信号' : '接口'),

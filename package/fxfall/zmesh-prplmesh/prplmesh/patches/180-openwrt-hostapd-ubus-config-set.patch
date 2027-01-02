@@ -41,8 +41,8 @@ syncing the `.prev` file so updated BSS settings take effect immediately.
      std::vector<std::string> hostapd_cfg_names = {
          "/tmp/run/hostapd-phy0.conf", "/tmp/run/hostapd-phy1.conf", "/var/run/hostapd-phy0.conf",
          "/var/run/hostapd-phy1.conf", "/var/run/hostapd-phy2.conf", "/var/run/hostapd-phy3.conf",
-+        "/var/run/hostapd-phy0.0.conf", "/var/run/hostapd-phy1.0.conf",
-+        "/var/run/hostapd-phy2.0.conf", "/var/run/hostapd-phy3.0.conf",
++        "/tmp/run/hostapd-phy0.0.conf", "/tmp/run/hostapd-phy0.1.conf", "/var/run/hostapd-phy0.0.conf",
++        "/var/run/hostapd-phy0.1.conf", "/var/run/hostapd-phy1.0.conf", "/var/run/hostapd-phy2.0.conf", "/var/run/hostapd-phy3.0.conf",
          "/nvram/hostapd0.conf",       "/nvram/hostapd1.conf",       "/nvram/hostapd2.conf",
          "/nvram/hostapd3.conf",       "/nvram/hostapd4.conf",       "/nvram/hostapd5.conf",
          "/nvram/hostapd6.conf",       "/nvram/hostapd7.conf"};

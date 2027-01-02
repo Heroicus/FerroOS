@@ -84,6 +84,14 @@ pub fn build_status_json(ctx: &FttrContext) -> JsonValue {
     ));
     pairs.push(("relocks".into(), JsonValue::Uint(ctx.relocks as u64)));
     pairs.push((
+        "relocks_since_sync".into(),
+        JsonValue::Uint(ctx.relocks_since_sync as u64),
+    ));
+    pairs.push((
+        "relight_fail_streak".into(),
+        JsonValue::Uint(ctx.relight_fail_streak as u64),
+    ));
+    pairs.push((
         "garbled_relights".into(),
         JsonValue::Uint(ctx.garbled_relight_total as u64),
     ));
@@ -186,6 +194,13 @@ pub fn build_status_json(ctx: &FttrContext) -> JsonValue {
             JsonValue::Str(o.fw_ver_standby.clone()),
         ));
         op.push(("online".into(), JsonValue::Bool(o.online)));
+        let omci_ready = o.online
+            && !o.blocked
+            && (o.state == OnuState::OmciSynced
+                || o.omcc_ver > 0
+                || !o.mib_entries.is_empty()
+                || o.uni_count > 0);
+        op.push(("omci_ready".into(), JsonValue::Bool(omci_ready)));
         op.push(("blocked".into(), JsonValue::Bool(o.blocked)));
         op.push(("whitelisted".into(), JsonValue::Bool(o.whitelisted)));
         op.push(("state".into(), JsonValue::Str(o.state.as_str().into())));
@@ -516,8 +531,20 @@ pub fn handle_action_rpc(ctx: &mut FttrContext, args: &JsonValue) -> Result<Json
         "rescan" => {
             ctx.garbled_relights = 0;
             ctx.garbled_streak = 0;
+            ctx.relocks_since_sync = 0;
+            ctx.relock_cap_logged = false;
+            ctx.relight_fail_streak = 0;
+            ctx.lease_recover_streak = 0;
             ctx.force_rescan = true;
             ctx.discovery_boost_until_mono = ctx.mono_sec() + FTTR_DISCOVERY_BOOST_SEC;
+            if ctx.hw_ready
+                && ctx.cfg.enabled
+                && ctx.bosa.calibrated
+                && !ctx.laser_on
+                && !ctx.relight_pending
+            {
+                let _ = zx201::olt_set_laser(ctx, true);
+            }
             let _ = zx201::olt_poll_ploam_and_ranging(ctx);
             ctx.request_poll_in(1000);
             Ok(())
@@ -899,13 +926,15 @@ pub fn handle_jsonrpc_line(ctx: &mut FttrContext, line: &str) -> String {
 
 fn handle_uds_client(stream: UnixStream, ctx: &mut FttrContext) -> io::Result<()> {
     let _ = stream.set_nonblocking(false);
-    let _ = stream.set_read_timeout(Some(Duration::from_millis(1000)));
-    let _ = stream.set_write_timeout(Some(Duration::from_millis(2000)));
+    // Keep read timeout short so a stalled UDS client can never starve the
+    // 5000ms kernel laser lease watchdog in the single-threaded event loop.
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(250)));
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(1000)));
     let mut writer = stream.try_clone()?;
     let mut reader = BufReader::new(stream);
     let mut buf = Vec::with_capacity(256);
 
-    loop {
+    for _ in 0..16 {
         buf.clear();
         let n = reader.read_until(b'\n', &mut buf)?;
         if n == 0 {
@@ -925,6 +954,7 @@ fn handle_uds_client(stream: UnixStream, ctx: &mut FttrContext) -> io::Result<()
         resp.push('\n');
         writer.write_all(resp.as_bytes())?;
         writer.flush()?;
+        zx201::laser_lease_feed(ctx);
     }
     Ok(())
 }

@@ -598,6 +598,141 @@ int main(void) {
         exe = self.cc([harness], 'test_743_gpon')
         subprocess.run([exe], check=True, timeout=10)
 
+    def test_997_laser_lease_disarm_ack(self):
+        (self.root / 'drivers/mfd').mkdir(parents=True, exist_ok=True)
+        apply_matching_patches(self.root, ['drivers/mfd/zx279201.c'])
+        src = (self.root / 'drivers/mfd/zx279201.c').read_text()
+
+        assert_off_fn = extract_func(src, 'static int zx201_assert_laser_off_locked(struct regmap *map)\n{')
+        lease_ioctl_fn = extract_func(src, 'static long zx201_laser_lease_ioctl(')
+
+        harness = self.root / 'test_997_lease.c'
+        harness.write_text('''
+#pragma GCC diagnostic ignored "-Wunused-parameter"
+#include <assert.h>
+#include <errno.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <string.h>
+typedef uint32_t u32;
+typedef uint8_t u8;
+#define __user
+#define BIT(n) (1U << (n))
+#define CAP_SYS_RAWIO 17
+#define ZX201_REG_GPON_DTX_TX_CFG 0x030400U
+#define ZX201_GPON_DTX_PONDIS_SOFT BIT(0)
+
+struct file { int id; };
+struct regmap { int fail_gpon; unsigned int set_bits_calls; };
+struct zx201_miniolt_request {
+    u8 bus;
+    u8 mode;
+    u8 reserved[2];
+    u8 address[4];
+    u8 data[4];
+    u32 result;
+};
+
+static struct regmap *zx201_miniolt_map;
+static struct file *zx201_laser_owner;
+static unsigned int zx201_laser_lease_ms;
+static unsigned long zx201_laser_lease_deadline;
+static bool zx201_laser_forced_off;
+static bool zx201_laser_allowed;
+static bool zx201_shutdown_failed;
+static bool zx201_pon_serdes_enabled;
+static int zx201_miniolt_lock;
+static unsigned long jiffies = 1000;
+static int system_dfl_wq;
+static int zx201_laser_lease_work;
+
+#define capable(c) ((void)(c), true)
+#define mutex_lock(l) assert(!(*(l))++)
+#define mutex_unlock(l) assert(!(--(*(l))))
+#define lockdep_assert_held(l) assert(*(l) == 1)
+#define cancel_delayed_work(w) ((void)(w))
+#define mod_delayed_work(wq, w, d) ((void)(wq), (void)(w), (void)(d))
+#define msecs_to_jiffies(ms) ((unsigned long)(ms))
+#define cpu_to_le32(x) ((u32)(x))
+static unsigned long copy_from_user(void *to, const void *from, unsigned long n) { memcpy(to, from, n); return 0; }
+static unsigned long copy_to_user(void *to, const void *from, unsigned long n) { memcpy(to, from, n); return 0; }
+static u32 get_unaligned_be32(const u8 *p) {
+    return ((u32)p[0] << 24) | ((u32)p[1] << 16) | ((u32)p[2] << 8) | (u32)p[3];
+}
+static unsigned int ferro_fttr_lease_clamp_ms(unsigned int ms) {
+    if (!ms) return 0;
+    if (ms < 500) return 500;
+    if (ms > 30000) return 30000;
+    return ms;
+}
+static int regmap_set_bits(struct regmap *map, unsigned int reg, unsigned int bits) {
+    assert(reg == ZX201_REG_GPON_DTX_TX_CFG && bits == ZX201_GPON_DTX_PONDIS_SOFT);
+    map->set_bits_calls++;
+    return map->fail_gpon;
+}
+''' + assert_off_fn + '\n' + lease_ioctl_fn + '''
+static void make_req(struct zx201_miniolt_request *req, u32 ms) {
+    memset(req, 0, sizeof(*req));
+    req->data[0] = (u8)(ms >> 24);
+    req->data[1] = (u8)(ms >> 16);
+    req->data[2] = (u8)(ms >> 8);
+    req->data[3] = (u8)ms;
+}
+
+int main(void) {
+    struct regmap map = { 0 };
+    struct file f1 = { 1 }, f2 = { 2 };
+    struct zx201_miniolt_request req;
+    zx201_miniolt_map = &map;
+    zx201_pon_serdes_enabled = true;
+
+    /* 1. Latched forced_off blocks non-zero lease with -ETIMEDOUT */
+    zx201_laser_forced_off = true;
+    zx201_laser_allowed = true;
+    make_req(&req, 5000);
+    assert(zx201_laser_lease_ioctl(&f1, &req) == -ETIMEDOUT);
+    assert(zx201_laser_owner == NULL && zx201_laser_lease_ms == 0);
+
+    /* 2. Disarm(0) while laser_allowed==true MUST NOT clear forced_off */
+    make_req(&req, 0);
+    assert(zx201_laser_lease_ioctl(&f1, &req) == 0);
+    assert(zx201_laser_forced_off == true);
+
+    /* 3. Disarm(0) after tx_disable=1 (!laser_allowed) but SPI off fails -> keep forced_off! */
+    zx201_laser_allowed = false;
+    map.fail_gpon = -EIO;
+    make_req(&req, 0);
+    assert(zx201_laser_lease_ioctl(&f1, &req) == -EIO);
+    assert(zx201_laser_forced_off == true && zx201_shutdown_failed == true);
+
+    /* 4. Disarm(0) after tx_disable=1 with healthy SPI -> hardware-confirms off & clears forced_off */
+    map.fail_gpon = 0;
+    make_req(&req, 0);
+    assert(zx201_laser_lease_ioctl(&f1, &req) == 0);
+    assert(zx201_laser_forced_off == false && zx201_shutdown_failed == false);
+    assert(zx201_laser_owner == NULL && map.set_bits_calls == 2);
+
+    /* 5. Now arming lease(5000) BEFORE tx_disable=0 succeeds cleanly and sets owner! */
+    make_req(&req, 5000);
+    assert(zx201_laser_lease_ioctl(&f1, &req) == 0);
+    assert(zx201_laser_owner == &f1 && zx201_laser_lease_ms == 5000);
+
+    /* 6. Another fd is rejected with -EBUSY; disarm(0) while dark releases owner for f2 */
+    make_req(&req, 5000);
+    assert(zx201_laser_lease_ioctl(&f2, &req) == -EBUSY);
+    make_req(&req, 0);
+    assert(zx201_laser_lease_ioctl(&f1, &req) == 0);
+    assert(zx201_laser_owner == NULL && zx201_laser_lease_ms == 0);
+    make_req(&req, 5000);
+    assert(zx201_laser_lease_ioctl(&f2, &req) == 0);
+    assert(zx201_laser_owner == &f2);
+    return 0;
+}
+''')
+        exe = self.cc([harness], 'test_997_lease')
+        subprocess.run([exe], check=True, timeout=10)
+
     def test_766_fttr_mac_table_and_invariants(self):
         (self.root / 'drivers/net/ethernet/zte').mkdir(parents=True)
         files = [

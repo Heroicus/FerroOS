@@ -32,8 +32,8 @@ pub const CMDU_AP_AUTOCFG_RESP: u16 = 0x0008;
 pub const CMDU_AP_AUTOCFG_WSC: u16 = 0x0009;
 pub const CMDU_AP_AUTOCFG_RENEW: u16 = 0x000A;
 pub const CMDU_1905_ACK: u16 = 0x8000;
-pub const CMDU_AP_CAP_QUERY: u16 = 0x8002;
-pub const CMDU_AP_CAP_REPORT: u16 = 0x8003;
+pub const CMDU_AP_CAP_QUERY: u16 = 0x8001;
+pub const CMDU_AP_CAP_REPORT: u16 = 0x8002;
 pub const CMDU_AP_METRICS_QUERY: u16 = 0x800B;
 pub const CMDU_AP_METRICS_RESP: u16 = 0x800C;
 pub const CMDU_CLIENT_STEER_REQ: u16 = 0x8014;
@@ -593,6 +593,14 @@ impl ParsedCmdu {
             .map(|t| t.value.as_slice())
     }
 
+    pub fn find_all_tlvs(&self, tlv_type: u8) -> Vec<&[u8]> {
+        self.tlvs
+            .iter()
+            .filter(|t| t.tlv_type == tlv_type)
+            .map(|t| t.value.as_slice())
+            .collect()
+    }
+
     /// Finds the payload after the 7-byte ZMesh-Ext v1 header for `subtype`.
     pub fn find_ext_sub(&self, subtype: ExtSubtype) -> Option<(u8, &[u8])> {
         for t in &self.tlvs {
@@ -689,19 +697,35 @@ impl CmduBuilder {
     }
 }
 
-/// Encodes ZMesh-Ext v1 `Caps` payload: `caps_bitmap(4B BE) + role(1B) + proto_mode(1B)`.
-pub fn encode_ext_caps(caps_bitmap: u32, role: u8, mode: ProtoMode) -> Vec<u8> {
-    let mut out = Vec::with_capacity(6);
+/// Encodes ZMesh-Ext v1 `Caps` payload:
+/// `caps_bitmap(4B BE) + role(1B) + proto_mode(1B) + backend_len(1B) + backend_id`.
+pub fn encode_ext_caps_with_backend(
+    caps_bitmap: u32,
+    role: u8,
+    mode: ProtoMode,
+    backend_id: &str,
+) -> Vec<u8> {
+    let b = backend_id.as_bytes();
+    let blen = b.len().min(31);
+    let mut out = Vec::with_capacity(7 + blen);
     out.extend_from_slice(&caps_bitmap.to_be_bytes());
     out.push(role);
     out.push(match mode {
         ProtoMode::EasyMeshStd => 0,
         ProtoMode::ZMeshExt => 1,
     });
+    out.push(blen as u8);
+    out.extend_from_slice(&b[..blen]);
     out
 }
 
+/// Encodes ZMesh-Ext v1 `Caps` payload using the default `"zwrt"` backend ID.
+pub fn encode_ext_caps(caps_bitmap: u32, role: u8, mode: ProtoMode) -> Vec<u8> {
+    encode_ext_caps_with_backend(caps_bitmap, role, mode, "zwrt")
+}
+
 /// Parses ZMesh-Ext v1 `Caps` payload (`caps_bitmap`, `role`, `proto_mode`).
+/// Accepts both 6-byte legacy payloads and 7+N-byte payloads carrying `backend_id`.
 pub fn decode_ext_caps(payload: &[u8]) -> Option<(u32, u8, ProtoMode)> {
     if payload.len() < 6 {
         return None;
@@ -889,6 +913,10 @@ pub struct HandleCmduResult {
 pub struct AgentCore {
     pub al_mac: [u8; 6],
     pub bridge: String,
+    pub backend_id: String,
+    pub vendor: String,
+    pub model: String,
+    pub serial_number: String,
     pub state: AgentState,
     pub proto_mode: ProtoMode,
     pub controller_mac: [u8; 6],
@@ -900,7 +928,11 @@ pub struct AgentCore {
     pub config_due: bool,
     pub config_due_ms: u64,
     pub current_intent: Option<IntentIr>,
+    /// Last committed per-band wireless intent (`[2.4G, 5G, 6G]`).
+    pub band_intents: [Option<IntentIr>; 3],
     pub pending_2pc: Option<Pending2Pc>,
+    pub wsc_sess: crate::wire_1905::WscSession,
+    pub wsc_completed: u64,
     pub wsc_inflight_until_ms: u64,
     pub last_search_ms: u64,
     pub last_heartbeat_ms: u64,
@@ -923,6 +955,10 @@ impl AgentCore {
         Self {
             al_mac,
             bridge: bridge.into(),
+            backend_id: "zwrt".to_string(),
+            vendor: "ZWRT".to_string(),
+            model: "ZMesh-Agent".to_string(),
+            serial_number: String::new(),
             state: AgentState::Unbound,
             proto_mode: ProtoMode::EasyMeshStd,
             controller_mac: [0u8; 6],
@@ -934,7 +970,10 @@ impl AgentCore {
             config_due: false,
             config_due_ms: 0,
             current_intent: None,
+            band_intents: [None, None, None],
             pending_2pc: None,
+            wsc_sess: crate::wire_1905::WscSession::default(),
+            wsc_completed: 0,
             wsc_inflight_until_ms: 0,
             last_search_ms: 0,
             last_heartbeat_ms: 0,
@@ -950,6 +989,38 @@ impl AgentCore {
             rollbacks_run: 0,
             btms_dispatched: 0,
             last_rollback_tx_id: None,
+        }
+    }
+
+    pub fn set_device_identity(
+        &mut self,
+        vendor: impl Into<String>,
+        model: impl Into<String>,
+        serial_number: impl Into<String>,
+    ) {
+        let v = vendor.into();
+        if !v.trim().is_empty() {
+            self.vendor = v.trim().to_string();
+        }
+        let m = model.into();
+        if !m.trim().is_empty() {
+            self.model = m.trim().to_string();
+        }
+        let s = serial_number.into();
+        if !s.trim().is_empty() {
+            self.serial_number = s.trim().to_string();
+        }
+    }
+
+    fn local_ext_caps_msg(&self) -> crate::wire_1905::ExtCapsMsg {
+        crate::wire_1905::ExtCapsMsg {
+            caps_bitmap: self.local_ext_caps(),
+            role: MAP_SVC_AGENT,
+            proto_mode: match self.proto_mode {
+                ProtoMode::EasyMeshStd => 0,
+                ProtoMode::ZMeshExt => 1,
+            },
+            backend_id: self.backend_id.clone(),
         }
     }
 
@@ -1012,6 +1083,7 @@ impl AgentCore {
         self.configured = false;
         self.config_due = false;
         self.pending_2pc = None;
+        self.wsc_sess.clear();
         self.wsc_inflight_until_ms = 0;
         self.proto_mode = ProtoMode::EasyMeshStd;
         self.state = AgentState::Unbound;
@@ -1043,7 +1115,12 @@ impl AgentCore {
         w.push_tlv(TLV_AUTOCFG_FREQ_BAND, &[band.to_1905_code()]);
         w.push_tlv(TLV_SEARCHED_SERVICE, &[0x01, MAP_SVC_CONTROLLER]);
         w.push_tlv(TLV_MULTIAP_PROFILE, &[MAP_PROFILE_R2]);
-        let caps = encode_ext_caps(self.local_ext_caps(), MAP_SVC_AGENT, self.proto_mode);
+        let caps = encode_ext_caps_with_backend(
+            self.local_ext_caps(),
+            MAP_SVC_AGENT,
+            self.proto_mode,
+            &self.backend_id,
+        );
         w.push_ext_tlv(ExtSubtype::Caps, 0, &caps);
         self.tx_frames += 1;
         w.finish()
@@ -1063,24 +1140,245 @@ impl AgentCore {
             m.extend_from_slice(&[0x00, 0x00, 0x00]);
             w.push_tlv(TLV_AP_METRICS, &m);
         }
-        let caps = encode_ext_caps(self.local_ext_caps(), MAP_SVC_AGENT, self.proto_mode);
+        let caps = encode_ext_caps_with_backend(
+            self.local_ext_caps(),
+            MAP_SVC_AGENT,
+            self.proto_mode,
+            &self.backend_id,
+        );
         w.push_ext_tlv(ExtSubtype::Caps, 0, &caps);
         self.tx_frames += 1;
         w.finish()
     }
 
-    /// Builds a WSC M1 (`0x0009`) onboarding frame carrying local AL-MAC and capabilities.
-    fn build_wsc_m1(&mut self, band: Band) -> Vec<u8> {
+    /// Builds a full WFA EasyMesh / WSC 2.0 M1 (`0x0009`) CMDU with MODP-1536 DH public key,
+    /// Enrollee Nonce, UUID-E, MAC, Auth/Encr/Conn/Config/WPS State, Device Identity, RF Bands,
+    /// Primary Device Type, OS Version, WFA Version2, AP Radio ID/Basic Caps, and ZMesh-Ext Caps.
+    pub fn build_wsc_m1(&mut self, band: Band) -> Vec<u8> {
         let mid = self.next_mid();
-        let mut w = CmduBuilder::new(CMDU_AP_AUTOCFG_WSC, mid, CMDU_FLAG_LAST_FRAG);
-        w.push_tlv(TLV_AL_MAC, &self.al_mac);
-        // Minimal WSC M1 envelope carrying enrollee MAC & band marker
-        let mut wsc_body = Vec::with_capacity(12);
-        wsc_body.extend_from_slice(&[0x10, 0x22, 0x00, 0x01, 0x04]); // Message Type = M1 (0x04)
-        wsc_body.extend_from_slice(&self.al_mac);
-        wsc_body.push(band.to_1905_code());
-        w.push_tlv(TLV_WSC, &wsc_body);
-        let caps = encode_ext_caps(self.local_ext_caps(), MAP_SVC_AGENT, self.proto_mode);
+        let sel_radio = self
+            .radios
+            .iter()
+            .find(|r| r.band == band)
+            .or_else(|| self.radios.first());
+        let ruid = sel_radio
+            .map(|r| {
+                if !mac_is_zero(r.ruid) {
+                    r.ruid
+                } else if !mac_is_zero(r.bssid) {
+                    r.bssid
+                } else {
+                    self.al_mac
+                }
+            })
+            .unwrap_or(self.al_mac);
+
+        let mut rf_bands = 0u8;
+        for r in &self.radios {
+            rf_bands |= match r.band {
+                Band::Band2G => 0x01,
+                Band::Band5G => 0x02,
+                Band::Band6G => 0x04,
+            };
+        }
+        if rf_bands == 0 {
+            rf_bands = 0x03; // Default dual-band (2.4G | 5G) when radios not yet probed
+        }
+
+        let radio_ir = sel_radio.map(|r| crate::ir::RadioIr {
+            ruid,
+            bssid: r.bssid,
+            band: r.band as u8,
+            channel: r.channel,
+            bw_mhz: r.bw_mhz,
+            txpower: r.txpower_dbm,
+            present: true,
+            up: r.up,
+            disabled: r.disabled,
+            ..Default::default()
+        });
+        let dev_info = crate::wire_1905::WscDeviceInfo {
+            manufacturer: &self.vendor,
+            model_name: &self.model,
+            model_number: "1.0",
+            serial_number: &self.serial_number,
+            device_name: &self.model,
+            rf_bands,
+            configured: self.configured,
+        };
+        let ext = self.local_ext_caps_msg();
+        let frame = crate::wire_1905::wsc_build_m1_cmdu_ex(
+            &mut self.wsc_sess,
+            &self.al_mac,
+            &ruid,
+            radio_ir.as_ref(),
+            Some(&dev_info),
+            mid,
+            Some(&ext),
+        )
+        .unwrap_or_default();
+        self.tx_frames += 1;
+        frame
+    }
+
+    /// Builds an IEEE 1905.1a Topology Response (`0x0003`) carrying Device Info, Device Ident,
+    /// AP Operational BSS, Associated Clients, Supported Service, Multi-AP Profile, and Ext Caps.
+    pub fn build_topo_response(&mut self, mid: u16) -> Vec<u8> {
+        let mut w = CmduBuilder::new(CMDU_TOPO_RESPONSE, mid, CMDU_FLAG_LAST_FRAG);
+        // 1. TLV 0x03 Device Information
+        let mut dev = Vec::with_capacity(7 + (1 + self.radios.len()) * 20);
+        dev.extend_from_slice(&self.al_mac);
+        let nif = (1 + self.radios.len()).min(255) as u8;
+        dev.push(nif);
+        // Wired bridge/eth interface
+        dev.extend_from_slice(&self.al_mac);
+        dev.extend_from_slice(&0x0001u16.to_be_bytes()); // IEEE 802.3ab Gigabit Ethernet
+        dev.push(0);
+        for r in self.radios.iter().take(254) {
+            let imac = if !mac_is_zero(r.bssid) {
+                r.bssid
+            } else if !mac_is_zero(r.ruid) {
+                r.ruid
+            } else {
+                self.al_mac
+            };
+            dev.extend_from_slice(&imac);
+            let mtype: u16 = if r.htmode.starts_with("EHT") {
+                0x0109
+            } else if r.htmode.starts_with("HE") {
+                0x0108
+            } else if r.band == Band::Band5G {
+                0x0105
+            } else {
+                0x0103
+            };
+            dev.extend_from_slice(&mtype.to_be_bytes());
+            dev.push(10); // IEEE 802.11 media-specific info (10B)
+            dev.extend_from_slice(&imac);
+            dev.push(0x00); // role = AP (0x00)
+            let bw_code = match r.bw_mhz {
+                320.. => 5,
+                160..=319 => 3,
+                80..=159 => 2,
+                40..=79 => 1,
+                _ => 0,
+            };
+            dev.push(bw_code);
+            dev.push(r.channel);
+            dev.push(0);
+        }
+        w.push_tlv(0x03, &dev);
+
+        // 2. TLV 0x15 Device Identification (64B friendly name, 64B vendor, 64B model)
+        let mut ident = [0u8; 192];
+        let name_b = self.model.as_bytes();
+        ident[..name_b.len().min(63)].copy_from_slice(&name_b[..name_b.len().min(63)]);
+        let vend_b = self.vendor.as_bytes();
+        ident[64..64 + vend_b.len().min(63)].copy_from_slice(&vend_b[..vend_b.len().min(63)]);
+        let mod_b = self.model.as_bytes();
+        ident[128..128 + mod_b.len().min(63)].copy_from_slice(&mod_b[..mod_b.len().min(63)]);
+        w.push_tlv(0x15, &ident);
+
+        // 3. TLV 0x83 AP Operational BSS
+        if !self.radios.is_empty() {
+            let mut oper = Vec::with_capacity(64);
+            oper.push(self.radios.len().min(255) as u8);
+            for r in self.radios.iter().take(255) {
+                let ruid = if !mac_is_zero(r.ruid) { r.ruid } else { r.bssid };
+                let bssid = if !mac_is_zero(r.bssid) { r.bssid } else { ruid };
+                oper.extend_from_slice(&ruid);
+                oper.push(1);
+                oper.extend_from_slice(&bssid);
+                let sb = r.ssid.as_bytes();
+                let sl = sb.len().min(32);
+                oper.push(sl as u8);
+                oper.extend_from_slice(&sb[..sl]);
+            }
+            w.push_tlv(0x83, &oper);
+        }
+
+        // 4. TLV 0x84 Associated Clients
+        if !self.stas.is_empty() && !self.radios.is_empty() {
+            let mut assoc = Vec::with_capacity(64);
+            assoc.push(0); // nbss placeholder
+            let mut nbss = 0u8;
+            for r in &self.radios {
+                let matched: Vec<&StaMetric> = self
+                    .stas
+                    .iter()
+                    .filter(|s| s.bssid == r.bssid || (mac_is_zero(s.bssid) && s.band == r.band))
+                    .collect();
+                if matched.is_empty() {
+                    continue;
+                }
+                nbss = nbss.saturating_add(1);
+                assoc.extend_from_slice(&r.bssid);
+                assoc.extend_from_slice(&(matched.len().min(u16::MAX as usize) as u16).to_be_bytes());
+                for st in matched {
+                    assoc.extend_from_slice(&st.mac);
+                    assoc.extend_from_slice(&0u16.to_be_bytes());
+                }
+            }
+            if nbss > 0 {
+                assoc[0] = nbss;
+                w.push_tlv(0x84, &assoc);
+            }
+        }
+
+        w.push_tlv(TLV_SUPPORTED_SERVICE, &[1, MAP_SVC_AGENT]);
+        w.push_tlv(TLV_MULTIAP_PROFILE, &[MAP_PROFILE_R2]);
+        let caps = encode_ext_caps_with_backend(
+            self.local_ext_caps(),
+            MAP_SVC_AGENT,
+            self.proto_mode,
+            &self.backend_id,
+        );
+        w.push_ext_tlv(ExtSubtype::Caps, 0, &caps);
+        self.tx_frames += 1;
+        w.finish()
+    }
+
+    /// Builds an IEEE 1905.1a AP Capability Report (`0x8002`) carrying Radio Basic Capabilities
+    /// and Operating Channel Report TLVs for each local radio.
+    pub fn build_ap_cap_report(&mut self, mid: u16) -> Vec<u8> {
+        let mut w = CmduBuilder::new(CMDU_AP_CAP_REPORT, mid, CMDU_FLAG_LAST_FRAG);
+        for r in &self.radios {
+            let ruid = if !mac_is_zero(r.ruid) { r.ruid } else { r.bssid };
+            if mac_is_zero(ruid) {
+                continue;
+            }
+            let ch = if r.channel > 0 {
+                r.channel
+            } else if r.band == Band::Band2G {
+                6
+            } else {
+                36
+            };
+            let oc = crate::wire_1905::calc_global_opclass(r.band as u8, ch, r.bw_mhz.max(20));
+            let txp = r.txpower_dbm.clamp(1, 30) as u8;
+            let mut rbc = [0u8; 11];
+            rbc[..6].copy_from_slice(&ruid);
+            rbc[6] = 4;
+            rbc[7] = 1;
+            rbc[8] = oc;
+            rbc[9] = txp;
+            rbc[10] = 0;
+            w.push_tlv(0x85, &rbc);
+
+            let mut ocr = [0u8; 10];
+            ocr[..6].copy_from_slice(&ruid);
+            ocr[6] = 1;
+            ocr[7] = oc;
+            ocr[8] = ch;
+            ocr[9] = txp;
+            w.push_tlv(0x8F, &ocr);
+        }
+        let caps = encode_ext_caps_with_backend(
+            self.local_ext_caps(),
+            MAP_SVC_AGENT,
+            self.proto_mode,
+            &self.backend_id,
+        );
         w.push_ext_tlv(ExtSubtype::Caps, 0, &caps);
         self.tx_frames += 1;
         w.finish()
@@ -1313,55 +1611,197 @@ impl AgentCore {
                 self.pin_controller(src_mac, now_ms);
                 self.inspect_ext_caps(&parsed);
 
-                // Extract optional ZMesh-Ext intent delta (or minimal EasyMesh M2 payload)
-                let intent = if let Some((_flags, payload)) = parsed.find_ext_sub(ExtSubtype::IntentDelta) {
-                    decode_ext_intent(payload)?
-                } else if let Some(wsc) = parsed.find_tlv(TLV_WSC) {
-                    // Minimal standard EasyMesh M2 carrier: SSID UTF-8 bytes after 5-byte M2 header
-                    let ssid = if wsc.len() > 5 {
-                        String::from_utf8_lossy(&wsc[5..]).to_string()
-                    } else {
-                        "EasyMesh".to_string()
-                    };
-                    IntentIr {
-                        tx_id: u32::from(parsed.hdr.mid),
-                        ssid,
-                        ..IntentIr::default()
+                // Path A: ZMesh-Ext v1 IntentDelta carrying explicit 2PC prepare
+                if let Some((_flags, payload)) = parsed.find_ext_sub(ExtSubtype::IntentDelta) {
+                    let intent = decode_ext_intent(payload)?;
+                    let deadline = parsed
+                        .find_ext_sub(ExtSubtype::TwoPcCtrl)
+                        .and_then(|(_, p)| decode_ext_2pc(p))
+                        .map(|(_, _, _, dl)| dl)
+                        .unwrap_or(DEFAULT_2PC_DEADLINE_SEC);
+                    let tx_id = intent.tx_id;
+                    self.begin_2pc_apply(backend, intent, deadline, now_ms)?;
+                    if self.proto_mode == ProtoMode::EasyMeshStd {
+                        self.commit_2pc(backend, tx_id, now_ms)?;
+                        let ack =
+                            CmduBuilder::new(CMDU_1905_ACK, parsed.hdr.mid, CMDU_FLAG_LAST_FRAG)
+                                .finish();
+                        self.tx_frames += 1;
+                        return Ok(HandleCmduResult {
+                            accepted: true,
+                            reply: Some(ack),
+                            note: "applied EasyMesh R2 M2 config and bound".into(),
+                        });
                     }
-                } else {
-                    return Err(AgentError::ParseError("WSC M2 missing WSC/Intent TLV".into()));
-                };
-
-                let deadline = parsed
-                    .find_ext_sub(ExtSubtype::TwoPcCtrl)
-                    .and_then(|(_, p)| decode_ext_2pc(p))
-                    .map(|(_, _, _, dl)| dl)
-                    .unwrap_or(DEFAULT_2PC_DEADLINE_SEC);
-
-                let tx_id = intent.tx_id;
-                self.begin_2pc_apply(backend, intent, deadline, now_ms)?;
-
-                if self.proto_mode == ProtoMode::EasyMeshStd {
-                    // Standard EasyMesh R2 controllers do not send ZMesh-Ext 2PC Commit;
-                    // commit immediately once backend apply succeeded.
-                    self.commit_2pc(backend, tx_id, now_ms)?;
-                    let ack = CmduBuilder::new(CMDU_1905_ACK, parsed.hdr.mid, CMDU_FLAG_LAST_FRAG)
-                        .finish();
-                    self.tx_frames += 1;
-                    Ok(HandleCmduResult {
-                        accepted: true,
-                        reply: Some(ack),
-                        note: "applied EasyMesh R2 M2 config and bound".into(),
-                    })
-                } else {
-                    // ZMesh-Ext v1 keeps 2PC dead-man armed until Commit arrives!
                     let reply = self.build_2pc_reply(tx_id, TwoPcPhase::Ack, 0, deadline);
-                    Ok(HandleCmduResult {
+                    return Ok(HandleCmduResult {
                         accepted: true,
                         reply: Some(reply),
                         note: "applied 2PC prepare; awaiting commit".into(),
-                    })
+                    });
                 }
+
+                // Path B: Standard WSC 2.0 M2 (1 or multiple per-band WSC TLVs with DH1536 + HMAC + AES-128-CBC)
+                let wsc_tlvs = parsed.find_all_tlvs(TLV_WSC);
+                if wsc_tlvs.is_empty() {
+                    return Err(AgentError::ParseError(
+                        "WSC M2 missing WSC/Intent TLV".into(),
+                    ));
+                }
+                if !self.wsc_sess.active {
+                    return Err(AgentError::StateError(
+                        "received WSC M2 without an active WSC M1 session".into(),
+                    ));
+                }
+
+                self.wsc_sess.rcfg = Default::default();
+                let mut applied = 0usize;
+                let mut last_err: Option<AgentError> = None;
+                for wsc_val in wsc_tlvs {
+                    match crate::wire_1905::wsc_parse_m2_tlv(&mut self.wsc_sess, wsc_val) {
+                        Ok(wire_intent) => {
+                            self.wsc_completed = self.wsc_completed.saturating_add(1);
+                            let tx_id = self.wsc_completed as u32;
+                            let rcfg = &self.wsc_sess.rcfg;
+                            let (roam_11k, roam_11v, roam_11r, mdid) =
+                                if rcfg.present && (rcfg.policy & 0x01) != 0 {
+                                    (
+                                        (rcfg.policy & 0x02) != 0,
+                                        (rcfg.policy & 0x04) != 0,
+                                        (rcfg.policy & 0x08) != 0,
+                                        if rcfg.mdid != 0 { rcfg.mdid } else { 0x5A4D },
+                                    )
+                                } else {
+                                    (wire_intent.roam_11k, wire_intent.roam_11v, false, 0x5A4D)
+                                };
+                            let radio_cfgs: Vec<RadioConfigIntent> = rcfg
+                                .radios
+                                .iter()
+                                .map(|rc| RadioConfigIntent {
+                                    band: match rc.band {
+                                        0 => Band::Band2G,
+                                        1 => Band::Band5G,
+                                        _ => Band::Band6G,
+                                    },
+                                    channel: if (rc.set & crate::ir::ZMESH_SET_CHANNEL) != 0 {
+                                        Some(rc.channel)
+                                    } else {
+                                        None
+                                    },
+                                    htmode: if (rc.set & crate::ir::ZMESH_SET_HTMODE) != 0
+                                        && !rc.htmode.is_empty()
+                                    {
+                                        Some(rc.htmode.clone())
+                                    } else {
+                                        None
+                                    },
+                                    txpower_dbm: if (rc.set & crate::ir::ZMESH_SET_TXPOWER) != 0
+                                        && rc.txpower_dbm > 0
+                                    {
+                                        Some(rc.txpower_dbm)
+                                    } else {
+                                        None
+                                    },
+                                    disabled: if (rc.set & crate::ir::ZMESH_SET_DISABLED) != 0 {
+                                        Some(rc.disabled)
+                                    } else {
+                                        None
+                                    },
+                                })
+                                .collect();
+                            let intent = IntentIr {
+                                tx_id,
+                                ssid: wire_intent.ssid,
+                                passphrase: wire_intent.passphrase,
+                                akm_mask: wire_intent.akm_mask.bits(),
+                                channel_2g: 0,
+                                channel_5g: 0,
+                                htmode_2g: None,
+                                htmode_5g: None,
+                                band_steering: true,
+                                roam_11k,
+                                roam_11v,
+                                roam_11r,
+                                mdid,
+                                band_mask: wire_intent.band_mask,
+                                radio_cfgs,
+                            };
+                            let intent_snap = intent.clone();
+                            self.begin_2pc_apply(
+                                backend,
+                                intent,
+                                DEFAULT_2PC_DEADLINE_SEC,
+                                now_ms,
+                            )?;
+                            // Standard WSC M2 has no 2PC Commit phase from controller; commit immediately.
+                            self.commit_2pc(backend, tx_id, now_ms)?;
+                            if intent_snap.band_mask == 0 {
+                                self.band_intents[0] = Some(intent_snap.clone());
+                                self.band_intents[1] = Some(intent_snap);
+                            } else {
+                                if (intent_snap.band_mask & 0x01) != 0 {
+                                    self.band_intents[0] = Some(intent_snap.clone());
+                                }
+                                if (intent_snap.band_mask & 0x02) != 0 {
+                                    self.band_intents[1] = Some(intent_snap.clone());
+                                }
+                                if (intent_snap.band_mask & 0x04) != 0 {
+                                    self.band_intents[2] = Some(intent_snap);
+                                }
+                            }
+                            applied += 1;
+                        }
+                        Err(crate::ir::MeshError::Unsupported) => {
+                            // Multi-AP Teardown or backhaul-only BSS: skip cleanly
+                            continue;
+                        }
+                        Err(e) => {
+                            last_err = Some(AgentError::ParseError(format!(
+                                "WSC M2 verification/decryption failed: {}",
+                                e
+                            )));
+                        }
+                    }
+                }
+
+                if applied == 0 {
+                    return Err(last_err.unwrap_or_else(|| {
+                        AgentError::ParseError("WSC M2 contained no usable fronthaul credential".into())
+                    }));
+                }
+
+                self.wsc_sess.clear();
+                self.wsc_inflight_until_ms = 0;
+                self.configured = true;
+                self.config_due = false;
+                self.state = AgentState::Bound;
+                let _ = self.refresh_telemetry(backend);
+                let ack =
+                    CmduBuilder::new(CMDU_1905_ACK, parsed.hdr.mid, CMDU_FLAG_LAST_FRAG).finish();
+                self.tx_frames += 1;
+                Ok(HandleCmduResult {
+                    accepted: true,
+                    reply: Some(ack),
+                    note: format!("decrypted and applied {} WSC M2 credential(s); bound", applied),
+                })
+            }
+            CMDU_TOPO_QUERY => {
+                let _ = self.refresh_telemetry(backend);
+                let reply = self.build_topo_response(parsed.hdr.mid);
+                Ok(HandleCmduResult {
+                    accepted: true,
+                    reply: Some(reply),
+                    note: "replied with 1905 Topology Response".into(),
+                })
+            }
+            CMDU_AP_CAP_QUERY => {
+                let _ = self.refresh_telemetry(backend);
+                let reply = self.build_ap_cap_report(parsed.hdr.mid);
+                Ok(HandleCmduResult {
+                    accepted: true,
+                    reply: Some(reply),
+                    note: "replied with AP Capability Report".into(),
+                })
             }
             CMDU_VENDOR_SPECIFIC => {
                 if self.pin_blocks(src_mac) {
@@ -1671,14 +2111,33 @@ impl AgentCore {
         }
     }
 
-    /// Renders compact JSON status for `--status` / diagnostics.
+    /// Renders compact JSON status for `--status` / `/tmp/zmesh-agent/status.json`.
     pub fn status_json(&self) -> String {
+        let mut radios_json = String::from("[");
+        for (i, r) in self.radios.iter().enumerate() {
+            if i > 0 {
+                radios_json.push(',');
+            }
+            radios_json.push_str(&format!(
+                "{{\"band\":\"{}\",\"bssid\":\"{}\",\"channel\":{},\"bw_mhz\":{},\"ssid\":\"{}\"}}",
+                r.band.as_str(),
+                format_mac(r.bssid),
+                r.channel,
+                r.bw_mhz,
+                r.ssid.replace('\\', "\\\\").replace('"', "\\\"")
+            ));
+        }
+        radios_json.push(']');
         format!(
-            "{{\"al_mac\":\"{}\",\"bridge\":\"{}\",\"state\":\"{}\",\"proto_mode\":\"{}\",\
-\"controller_mac\":\"{}\",\"controller_pinned\":{},\"controller_pin_stale\":{},\
-\"configured\":{},\"pending_2pc\":{},\"acl_blocks\":{},\"commits\":{},\"rollbacks\":{}}}",
+            "{{\"al_mac\":\"{}\",\"bridge\":\"{}\",\"profile_id\":\"{}\",\"vendor\":\"{}\",\"model\":\"{}\",\
+\"state\":\"{}\",\"proto_mode\":\"{}\",\"controller_mac\":\"{}\",\"controller_pinned\":{},\
+\"controller_pin_stale\":{},\"configured\":{},\"wsc_completed\":{},\"pending_2pc\":{},\
+\"acl_blocks\":{},\"commits\":{},\"rollbacks\":{},\"radios\":{}}}",
             format_mac(self.al_mac),
             self.bridge,
+            self.backend_id,
+            self.vendor.replace('\\', "\\\\").replace('"', "\\\""),
+            self.model.replace('\\', "\\\\").replace('"', "\\\""),
             self.state.as_str(),
             match self.proto_mode {
                 ProtoMode::EasyMeshStd => "easymesh",
@@ -1688,10 +2147,12 @@ impl AgentCore {
             self.controller_pinned,
             self.controller_pin_stale,
             self.configured,
+            self.wsc_completed,
             self.pending_2pc.is_some(),
             self.acl_blocks.total_active(),
             self.commits_run,
             self.rollbacks_run,
+            radios_json,
         )
     }
 }

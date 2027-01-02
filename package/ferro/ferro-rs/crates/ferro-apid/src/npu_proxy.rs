@@ -444,12 +444,63 @@ pub fn handle_security_npu_proxy_post(
             } else if cfg.mihomo_dns_port == 0 {
                 cfg.mihomo_dns_port = DEFAULT_MIHOMO_DNS_PORT;
             }
-            if let Some(v) = parsed.get("cn_dns").and_then(|v| v.as_str()) {
-                cfg.cn_dns = if v.trim().is_empty() {
-                    DEFAULT_CN_DNS.to_string()
+            if let Some(v) = parsed.get("cn_dns") {
+                if v.is_null() {
+                    cfg.cn_dns = DEFAULT_CN_DNS.iter().map(|s| (*s).to_string()).collect();
+                } else if let Some(s) = v.as_str() {
+                    let trimmed = s.trim();
+                    if trimmed.is_empty() {
+                        cfg.cn_dns = DEFAULT_CN_DNS.iter().map(|s| (*s).to_string()).collect();
+                    } else {
+                        match ferro_ipsec::parse_and_validate_ip_list(trimmed) {
+                            Ok(ips) => cfg.cn_dns = ips.into_iter().map(|ip| ip.to_string()).collect(),
+                            Err(e) => {
+                                return HttpResponse::error_json(
+                                    400,
+                                    "VALIDATION_ERROR",
+                                    &e,
+                                    request_id,
+                                );
+                            }
+                        }
+                    }
+                } else if let Some(arr) = v.as_array() {
+                    let mut joined = Vec::with_capacity(arr.len());
+                    for item in arr {
+                        let Some(s) = item.as_str() else {
+                            return HttpResponse::error_json(
+                                400,
+                                "VALIDATION_ERROR",
+                                "invalid cn_dns entry",
+                                request_id,
+                            );
+                        };
+                        joined.push(s.trim());
+                    }
+                    let raw_list = joined.join(" ");
+                    if raw_list.trim().is_empty() {
+                        cfg.cn_dns = DEFAULT_CN_DNS.iter().map(|s| (*s).to_string()).collect();
+                    } else {
+                        match ferro_ipsec::parse_and_validate_ip_list(&raw_list) {
+                            Ok(ips) => cfg.cn_dns = ips.into_iter().map(|ip| ip.to_string()).collect(),
+                            Err(e) => {
+                                return HttpResponse::error_json(
+                                    400,
+                                    "VALIDATION_ERROR",
+                                    &e,
+                                    request_id,
+                                );
+                            }
+                        }
+                    }
                 } else {
-                    v.trim().to_string()
-                };
+                    return HttpResponse::error_json(
+                        400,
+                        "VALIDATION_ERROR",
+                        "invalid cn_dns value",
+                        request_id,
+                    );
+                }
             }
             if let Some(v) = parsed.get("vps_dns").and_then(|v| v.as_str()) {
                 cfg.vps_dns = if v.trim().is_empty() {
@@ -682,6 +733,60 @@ mod tests {
             "npu-ipsec-conflict",
         );
         assert_eq!(conflict.status, 409, "{}", String::from_utf8_lossy(&conflict.body));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pr23_npu_proxy_api_multi_ip_cn_dns_string_array_empty_and_rejection() {
+        let dir = make_sysroot("pr23_npu_cndns_api");
+        let board = BoardCapabilities::g100s_17n3();
+        fs::create_dir_all(dir.join("etc/config")).unwrap();
+
+        // 1. Comma/space-separated IPv4 + IPv6 string
+        let r1 = handle_security_npu_proxy_post(
+            &make_post(r#"{"action":"save","cn_dns":"223.5.5.5, 119.29.29.29 2400:3200::1"}"#),
+            Some(&dir),
+            &board,
+            "npu-pr23-1",
+        );
+        assert_eq!(r1.status, 200, "{}", String::from_utf8_lossy(&r1.body));
+        assert!(String::from_utf8_lossy(&r1.body)
+            .contains("\"cn_dns\":\"223.5.5.5 119.29.29.29 2400:3200::1\""));
+
+        // 2. JSON array input
+        let r2 = handle_security_npu_proxy_post(
+            &make_post(r#"{"action":"save","cn_dns":["223.6.6.6","2400:3200:baba::1"]}"#),
+            Some(&dir),
+            &board,
+            "npu-pr23-2",
+        );
+        assert_eq!(r2.status, 200, "{}", String::from_utf8_lossy(&r2.body));
+        assert!(String::from_utf8_lossy(&r2.body)
+            .contains("\"cn_dns\":\"223.6.6.6 2400:3200:baba::1\""));
+
+        // 3. Empty array / null / whitespace reset cleanly to DEFAULT_CN_DNS
+        for reset_body in [
+            r#"{"action":"save","cn_dns":[]}"#,
+            r#"{"action":"save","cn_dns":null}"#,
+            r#"{"action":"save","cn_dns":"   "}"#,
+        ] {
+            let rr = handle_security_npu_proxy_post(&make_post(reset_body), Some(&dir), &board, "npu-pr23-rst");
+            assert_eq!(rr.status, 200, "{}", String::from_utf8_lossy(&rr.body));
+            assert!(String::from_utf8_lossy(&rr.body).contains("\"cn_dns\":\"223.5.5.5\""));
+        }
+
+        // 4. Reject invalid types, injection, unspecified, and >8 IPs
+        for bad_body in [
+            r#"{"action":"save","cn_dns":[42]}"#,
+            r#"{"action":"save","cn_dns":true}"#,
+            r#"{"action":"save","cn_dns":"223.5.5.5\ndhcp-script=/tmp/x"}"#,
+            r#"{"action":"save","cn_dns":"0.0.0.0"}"#,
+            r#"{"action":"save","cn_dns":"1.1.1.1 1.1.1.2 1.1.1.3 1.1.1.4 1.1.1.5 1.1.1.6 1.1.1.7 1.1.1.8 1.1.1.9"}"#,
+        ] {
+            let rb = handle_security_npu_proxy_post(&make_post(bad_body), Some(&dir), &board, "npu-pr23-bad");
+            assert_eq!(rb.status, 400, "expected 400 for {bad_body}, got: {}", String::from_utf8_lossy(&rb.body));
+        }
 
         let _ = fs::remove_dir_all(&dir);
     }

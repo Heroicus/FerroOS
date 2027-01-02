@@ -731,7 +731,7 @@ pub struct PortableIpsecGwConfig {
     pub mss: u16,
     pub route_mode: String,
     pub dns_mode: String,
-    pub cn_dns: String,
+    pub cn_dns: Vec<String>,
     pub overseas_dns: Vec<String>,
     pub block_dot: bool,
     pub force_overseas_ipv4: bool,
@@ -757,7 +757,7 @@ impl PortableIpsecGwConfig {
             mss: cfg.mss,
             route_mode: cfg.route_mode,
             dns_mode: cfg.dns_mode,
-            cn_dns: cfg.cn_dns,
+            cn_dns: cfg.cn_dns.clone(),
             overseas_dns: cfg.overseas_dns,
             block_dot: cfg.block_dot,
             force_overseas_ipv4: cfg.force_overseas_ipv4,
@@ -992,7 +992,7 @@ impl VaultBundle {
                 w.kv_u64("mss", ig.mss as u64);
                 w.kv_str("route_mode", &ig.route_mode);
                 w.kv_str("dns_mode", &ig.dns_mode);
-                w.kv_str("cn_dns", &ig.cn_dns);
+                w.kv_str("cn_dns", &ig.cn_dns.join(" "));
                 w.key_arr("overseas_dns");
                 for dns in &ig.overseas_dns {
                     w.val_str(dns);
@@ -2242,6 +2242,44 @@ fn parse_ipsec_cfg(val: Option<&JsonValue>) -> Result<Option<PortableIpsecGwConf
     } else {
         def.overseas_dns
     };
+    let cn_dns = match v.get("cn_dns") {
+        None | Some(JsonValue::Null) => def.cn_dns.clone(),
+        Some(JsonValue::Str(s)) => {
+            let parsed: Vec<String> = s
+                .split(|c: char| matches!(c, ' ' | '\t' | ','))
+                .map(str::trim)
+                .filter(|t| !t.is_empty())
+                .map(str::to_string)
+                .collect();
+            if parsed.is_empty() {
+                def.cn_dns.clone()
+            } else {
+                parsed
+            }
+        }
+        Some(JsonValue::Array(_)) => {
+            let parsed: Vec<String> = opt_str_array(v, "cn_dns")?
+                .into_iter()
+                .flat_map(|item| {
+                    item.split(|c: char| matches!(c, ' ' | '\t' | ','))
+                        .map(str::trim)
+                        .filter(|t| !t.is_empty())
+                        .map(str::to_string)
+                        .collect::<Vec<_>>()
+                })
+                .collect();
+            if parsed.is_empty() {
+                def.cn_dns.clone()
+            } else {
+                parsed
+            }
+        }
+        Some(_) => {
+            return Err(VaultError::validation(
+                "'cn_dns' must be a string, string array, or null",
+            ));
+        }
+    };
 
     Ok(Some(PortableIpsecGwConfig {
         enabled: opt_bool_field(v, "enabled")?.unwrap_or(false),
@@ -2260,7 +2298,7 @@ fn parse_ipsec_cfg(val: Option<&JsonValue>) -> Result<Option<PortableIpsecGwConf
         mss,
         route_mode: opt_str_field(v, "route_mode")?.unwrap_or(def.route_mode),
         dns_mode: opt_str_field(v, "dns_mode")?.unwrap_or(def.dns_mode),
-        cn_dns: opt_str_field(v, "cn_dns")?.unwrap_or(def.cn_dns),
+        cn_dns,
         overseas_dns,
         block_dot: opt_bool_field(v, "block_dot")?.unwrap_or(def.block_dot),
         force_overseas_ipv4: opt_bool_field(v, "force_overseas_ipv4")?
@@ -3166,7 +3204,7 @@ pub fn plan_vault_import(
         pkg.set(&spec, "mss", &cfg.mss.to_string());
         pkg.set(&spec, "route_mode", &cfg.route_mode);
         pkg.set(&spec, "dns_mode", &cfg.dns_mode);
-        pkg.set(&spec, "cn_dns", &cfg.cn_dns);
+        pkg.set(&spec, "cn_dns", &cfg.cn_dns.join(" "));
         pkg.set(&spec, "overseas_dns", &cfg.overseas_dns.join(" "));
         pkg.set(&spec, "block_dot", if cfg.block_dot { "1" } else { "0" });
         pkg.set(
@@ -5584,5 +5622,66 @@ config wifi-iface 'qcn_ap_5g'
         let _ = fs::remove_dir_all(&pt_dst);
         let _ = fs::remove_dir_all(&g100p_dst);
         let _ = fs::remove_dir_all(&conflict_dst);
+    }
+
+    #[test]
+    fn pr23_vault_roundtrips_multi_ip_cn_dns_string_and_array() {
+        let src = temp_sysroot("pr23_vault_src");
+        let dst = temp_sysroot("pr23_vault_dst");
+        populate_g100s_source_sysroot(&src);
+        populate_x86_64_target_sysroot(&dst);
+
+        // Multi-IPv4 + IPv6 cn_dns in source UCI
+        write_rel(
+            &src,
+            "/etc/config/ipsec_gw",
+            "config ipsec_gw 'main'\n\
+             \toption enabled '0'\n\
+             \toption server_v4 '198.51.100.77'\n\
+             \toption local_id 'ferro-vault'\n\
+             \toption remote_id 'gw-vault'\n\
+             \toption auth_mode 'psk'\n\
+             \toption psk 'VaultMultiCnDns!2026'\n\
+             \toption tunnel_v4 '10.250.0.2/30'\n\
+             \toption tunnel_v6 'fd25::2/126'\n\
+             \toption cn_dns '223.5.5.5, 119.29.29.29 2400:3200::1'\n\
+             \toption overseas_dns '1.1.1.1 8.8.8.8'\n",
+        );
+
+        let bundle = VaultBundle::extract_from_sysroot(Some(&src));
+        let ig = bundle.ipsec_gw.as_ref().expect("ipsec_gw in vault");
+        assert_eq!(
+            ig.cn_dns,
+            vec![
+                "223.5.5.5".to_string(),
+                "119.29.29.29".to_string(),
+                "2400:3200::1".to_string(),
+            ]
+        );
+
+        // Serialize -> parse roundtrip preserves multi-IP cn_dns
+        let json = bundle.to_json_string();
+        assert!(json.contains(r#""cn_dns":"223.5.5.5 119.29.29.29 2400:3200::1""#), "{json}");
+        let parsed = VaultBundle::from_json_str(&json).unwrap();
+        assert_eq!(parsed.ipsec_gw.as_ref().unwrap().cn_dns, ig.cn_dns);
+
+        // Also accept array-encoded cn_dns on import
+        let array_json = json.replace(
+            r#""cn_dns":"223.5.5.5 119.29.29.29 2400:3200::1""#,
+            r#""cn_dns":["223.5.5.5","119.29.29.29","2400:3200::1"]"#,
+        );
+        let parsed_arr = VaultBundle::from_json_str(&array_json).unwrap();
+        assert_eq!(parsed_arr.ipsec_gw.as_ref().unwrap().cn_dns, ig.cn_dns);
+
+        // Plan & commit import writes space-separated multi-IP cn_dns into target UCI
+        let dst_board = BoardCapabilities::detect(Some(&dst));
+        let only: BTreeSet<String> = ["ipsec_gw"].into_iter().map(str::to_string).collect();
+        let plan = plan_vault_import(&parsed, Some(&dst), &dst_board, Some(&only)).unwrap();
+        let (_, _) = commit_vault_import(&plan, Some(&dst), &dst_board).unwrap();
+        let imported_cfg = ferro_ipsec::load_config(&dst).unwrap();
+        assert_eq!(imported_cfg.cn_dns, ig.cn_dns);
+
+        let _ = fs::remove_dir_all(&src);
+        let _ = fs::remove_dir_all(&dst);
     }
 }

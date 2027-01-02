@@ -2,7 +2,7 @@
 // FerroOS 6.5.0 Intranet Services — Modular Domain Orchestrator (DHCP, DNS, Access, DDNS, Gate, Storage & Lazy Tools)
 
 import {
-  h, copyText, clearEl, patchChildren,
+  h, copyText, clearEl, patchChildren, isSubtreeEqual, patchDisplaySubtrees, preserveUiState,
   renderField as fi, renderSelect as so,
   renderAlert as al, renderBadge as bg, renderCard as cd, renderEmptyState,
 } from '../../lib/ui-kit.js';
@@ -71,6 +71,12 @@ async function renderAccess(c, vs) {
   await paint();
   const node = st(tH, bH);
   node._sseBusy = () => Boolean(bH.firstChild?._sseBusy?.()) || [...drafts.values()].some(dirty);
+  node._silentRefresh = async () => {
+    const activePanel = bH.firstChild;
+    if (typeof activePanel?._silentRefresh === 'function') {
+      await activePanel._silentRefresh();
+    }
+  };
   node._cleanup = () => {
     ++gen;
     for (const panel of drafts.values()) panel?._cleanup?.();
@@ -311,23 +317,49 @@ export async function renderView(c, sub) {
   const host = st(), root = el('div', 'stack svc-desk svc-studio', host);
   root._sseBusy = () => Boolean(host.firstChild?._sseBusy?.());
   let pG = 0;
-  async function paint() {
+  async function paint({ silent = false } = {}) {
+    if (silent && host.firstChild) {
+      if (typeof host.firstChild._silentRefresh === 'function') {
+        await host.firstChild._silentRefresh();
+        return;
+      }
+      // Keep active speedtest / port-mirror panels mounted without tearing down their controllers.
+      if (act === 'tools' && vs.tTab !== 'diag') return;
+    }
     const g = ++pG;
     try {
-      const n = act === 'dhcp' ? await renderDhcp(c, paint, vs)
-        : act === 'dns' ? await renderDns(c, paint, vs)
+      const n = act === 'dhcp' ? await renderDhcp(c, () => paint(), vs)
+        : act === 'dns' ? await renderDns(c, () => paint(), vs)
           : act === 'access' ? await renderAccess(c, vs)
-            : act === 'ddns' ? await renderDdns(c, paint, vs)
-              : act === 'gate' ? await (await import('./ferro-gate.js')).renderFerroGate(c, paint, vs)
-                : act === 'storage' ? await renderStorage(c, paint, vs)
-                  : await renderTools(c, paint, vs);
-      if (g === pG) {
-        host.firstChild?._cleanup?.();
+            : act === 'ddns' ? await renderDdns(c, () => paint(), vs)
+              : act === 'gate' ? await (await import('./ferro-gate.js')).renderFerroGate(c, () => paint(), vs)
+                : act === 'storage' ? await renderStorage(c, () => paint(), vs)
+                  : await renderTools(c, () => paint(), vs);
+      if (g !== pG) { n?._cleanup?.(); return; }
+      if (silent && host.firstChild) {
+        preserveUiState(host, () => {
+          const cur = host.firstChild;
+          if (isSubtreeEqual(cur, n) || patchDisplaySubtrees(cur, n)) {
+            n?._cleanup?.();
+            return;
+          }
+          cur?._cleanup?.();
+          clearEl(host);
+          host.appendChild(n);
+        });
+        return;
+      }
+      host.firstChild?._cleanup?.();
+      clearEl(host);
+      host.appendChild(n);
+    } catch (e) {
+      if (g === pG && !(silent && host.firstChild)) {
         clearEl(host);
-        host.appendChild(n);
-      } else n?._cleanup?.();
-    } catch (e) { if (g === pG) { clearEl(host); host.appendChild(errC('页面加载', e, paint)); } }
+        host.appendChild(errC('页面加载', e, () => paint()));
+      }
+    }
   }
+  root._silentRefresh = () => paint({ silent: true });
   root._cleanup = () => { ++pG; host.firstChild?._cleanup?.(); };
   await paint();
   return root;

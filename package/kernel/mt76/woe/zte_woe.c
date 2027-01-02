@@ -209,6 +209,7 @@ struct mt7996_woe_ps {
 	u64 timer_due_us;
 	bool stopped;
 	bool tcf;
+	bool empty_scan;
 	u32 mcu, updates, stale, errors;
 	u32 deferred, forced, peak, clears, expired, capped;
 	u32 queue_us, apply_us, nodev, reaped;
@@ -568,6 +569,7 @@ static void mt7996_woe_ps_schedule_locked(struct mt7996_woe_ps *ps,
 
 	if (ps->stopped)
 		return;
+	ps->empty_scan = false;
 	if (!due_us || (s64)(due_us - now_us) <= 0) {
 		queue_work(ps->wq, &ps->work);
 		return;
@@ -929,9 +931,12 @@ static void mt7996_ps_reschedule(struct mt7996_woe_ps *ps)
 	unsigned long flags, now_j;
 	u64 now_us, earliest_us = 0;
 	bool has_due = false;
+	bool defer_empty;
 	unsigned int i;
 
 	spin_lock_irqsave(&ps->lock, flags);
+	defer_empty = ps->empty_scan;
+	ps->empty_scan = false;
 	now_j = jiffies;
 	now_us = mt7996_woe_now_us();
 
@@ -977,7 +982,22 @@ static void mt7996_ps_reschedule(struct mt7996_woe_ps *ps)
 
 	if (has_due && !ps->stopped) {
 		if (!earliest_us || (s64)(earliest_us - now_us) <= 0) {
-			queue_work(ps->wq, &ps->work);
+			if (!defer_empty) {
+				queue_work(ps->wq, &ps->work);
+			} else {
+				/* Defense-in-depth: never 0-delay self-requeue after an
+				 * empty scan pass with zero serviced peers.
+				 */
+				u64 target_due = now_us + 1000ULL;
+
+				if (!hrtimer_active(&ps->timer) ||
+				    (s64)(target_due - ps->timer_due_us) < 0) {
+					ps->timer_due_us = target_due;
+					hrtimer_start(&ps->timer,
+						      ns_to_ktime(1000000ULL),
+						      HRTIMER_MODE_REL_SOFT);
+				}
+			}
 		} else {
 			u64 rem_us = min_t(u64, earliest_us - now_us, 5000000ULL);
 			u64 target_due = now_us + rem_us;
@@ -1002,6 +1022,7 @@ static void mt7996_woe_ps_work(struct work_struct *work)
 	struct mt7996_zte_woe_ctx *ctx =
 		container_of(ps, struct mt7996_zte_woe_ctx, ps);
 	struct fwk_config live_cfg;
+	bool made_progress = false;
 	unsigned int i;
 
 	if (!ctx->kcore)
@@ -1027,10 +1048,10 @@ static void mt7996_woe_ps_work(struct work_struct *work)
 		struct mt7996_woe_ps_post post = {};
 		unsigned long flags;
 		u8 port = MT7996_PS_BASE + i;
-		u64 now_us, rx0, rx1;
-		u32 doze_pend = 0, ttl_us;
+		u64 now_us, peer_due_us = 0;
+		u32 doze_pend = 0;
 		bool need_hw = false, need_tcf_pend = false;
-		bool due_work, due_hold, due_ttl;
+		bool due_peer;
 		u16 pwcid = 0;
 		u32 pgen = 0;
 		u8 pmac[ETH_ALEN];
@@ -1047,6 +1068,7 @@ static void mt7996_woe_ps_work(struct work_struct *work)
 		if (pg->drained || pg->need_txq_sched) {
 			bool was_drained = pg->drained;
 
+			made_progress = true;
 			rcu_read_lock();
 			if (pg->need_txq_sched) {
 				pg->need_txq_sched = false;
@@ -1084,24 +1106,14 @@ static void mt7996_woe_ps_work(struct work_struct *work)
 		}
 
 		now_us = mt7996_woe_now_us();
-		due_work = pg->work_pending &&
-			   (!pg->work_due_us ||
-			    (s64)(now_us - pg->work_due_us) >= 0);
-		due_hold = psnap.ps_hold_active &&
-			   (!pg->hold_due_us ||
-			    (s64)(now_us - pg->hold_due_us) >= 0);
-		ttl_us = (ctx->last_cfg.flags & FWK_CFG_MLO_PS_BYPASS) ?
-			 0U : ctx->last_cfg.rx_pm_ttl_us;
-		rx0 = READ_ONCE(pg->rx_pm_ts_us[0]);
-		rx1 = READ_ONCE(pg->rx_pm_ts_us[1]);
-		due_ttl = ttl_us > 0 &&
-			  ((rx0 && (s64)(now_us - (rx0 + ttl_us)) >= 0) ||
-			   (rx1 && (s64)(now_us - (rx1 + ttl_us)) >= 0));
-		if (!due_work && !due_hold && !due_ttl) {
+		due_peer = ferro_wifi_ps_peer_due_us(ctx->kcore, port, now_us,
+						     &peer_due_us) &&
+			   (!peer_due_us || (s64)(now_us - peer_due_us) >= 0);
+		if (!due_peer) {
 			spin_unlock_irqrestore(&ps->lock, flags);
 			continue;
 		}
-		if (due_work && pg->timing) {
+		if (pg->timing) {
 			u64 ready_us = max_t(u64, ktime_to_us(pg->queued_at),
 					     pg->work_due_us);
 			if (now_us > ready_us)
@@ -1169,6 +1181,7 @@ static void mt7996_woe_ps_work(struct work_struct *work)
 		}
 
 		/* Check adaptive PS_HOLD timeout first (40ms -> 80ms -> 160ms). */
+		made_progress = true;
 		if (psnap.ps_hold_active) {
 			ferro_wifi_ps_on_hold_timeout(ctx->kcore, port, now_us,
 						      &sta_snap, &act);
@@ -1302,6 +1315,13 @@ unlock_next:
 		spin_unlock_irqrestore(&ps->lock, flags);
 		mutex_unlock(&ps->io);
 	}
+	if (!made_progress) {
+		unsigned long flags;
+
+		spin_lock_irqsave(&ps->lock, flags);
+		ps->empty_scan = true;
+		spin_unlock_irqrestore(&ps->lock, flags);
+	}
 	mt7996_ps_reschedule(ps);
 }
 
@@ -1324,6 +1344,7 @@ static void mt7996_woe_ps_stop(struct mt7996_woe_ps *ps, u32 new_ser_epoch)
 
 	spin_lock_irqsave(&ps->lock, flags);
 	ps->stopped = true;
+	ps->empty_scan = false;
 	ps->timer_due_us = 0;
 	for (i = 0; i < FWK_MAX_PEERS; i++) {
 		ps->peers[i].work_pending = false;
@@ -1347,6 +1368,7 @@ static void mt7996_woe_ps_resume(struct mt7996_woe_ps *ps, u32 new_ser_epoch)
 
 	spin_lock_irqsave(&ps->lock, flags);
 	ps->stopped = false;
+	ps->empty_scan = false;
 	now_us = mt7996_woe_now_us();
 	for (i = 0; i < FWK_MAX_PEERS; i++) {
 		struct mt7996_woe_ps_peer_glue *pg = &ps->peers[i];
@@ -1889,10 +1911,12 @@ bool mt7996_zte_woe_ps_sync_event(struct mt7996_dev *dev,
 			struct mt7996_woe_ps_peer_glue *pg =
 				&ps->peers[port - MT7996_PS_BASE];
 
+			u64 eff_ts = sync_ts_us ?: 1ULL;
+			u64 prev_mcu_ts = READ_ONCE(pg->mcu_ps_ts_us[is_sec]);
+
 			woe_owned = true;
-			WRITE_ONCE(link->woe_rx_pm, 0);
-			WRITE_ONCE(pg->mcu_ps_ts_us[is_sec], sync_ts_us ?: 1ULL);
-			WRITE_ONCE(pg->rx_pm_ts_us[is_sec], 0);
+			if (!prev_mcu_ts || (s64)(eff_ts - prev_mcu_ts) >= 0)
+				WRITE_ONCE(pg->mcu_ps_ts_us[is_sec], eff_ts);
 			mt7996_woe_fill_sta_snap_rcu(dev, NULL, sta, def->sta,
 						     ferro_wifi_ser_epoch(ctx->kcore),
 						     &snap);

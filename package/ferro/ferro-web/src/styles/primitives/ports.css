@@ -225,7 +225,15 @@ button.health-pill:hover,
 
 .bespoke-svg { flex: none; display: inline-block; vertical-align: middle; }
 .bespoke-title-row { display: inline-flex; align-items: center; gap: 7px; min-width: 0; }
-.ov-brand-image, .ov-brand-text { border-radius: 22%; display: inline-grid; flex: none; vertical-align: middle; }
+.ov-brand-image, .ov-brand-text, .ov-brand-svg { border-radius: 22%; display: inline-grid; flex: none; vertical-align: middle; }
+.ov-brand-svg {
+  place-items: center;
+  line-height: 0;
+  overflow: hidden;
+  box-shadow: 0 2px 6px -2px rgba(15, 35, 95, 0.22);
+}
+.ov-brand-svg.is-light { box-shadow: 0 1px 4px -1px rgba(15, 35, 95, 0.14); }
+.ov-brand-svg-el { width: 100%; height: 100%; display: block; }
 .ov-brand-text { width: 30px; height: 30px; place-items: center; font-size: var(--t-micro); font-weight: var(--fw-semi); background: var(--el-1-well); color: var(--ink-2); }
 /* Virgin Pastel Circular Vector Badge for Router Packages & Extensions */
 .ov-brand-glyph {

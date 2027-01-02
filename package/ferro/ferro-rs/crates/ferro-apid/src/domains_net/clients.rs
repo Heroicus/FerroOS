@@ -339,12 +339,20 @@ fn new_client_entry(
     }
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 struct ManagedMeshNodeInfo {
+    al_mac: String,
+    node_id: String,
+    vendor: String,
     model: String,
     role: String,
+    parent_mac: String,
     backhaul_port: String,
     backhaul_type: String,
+    hops: u64,
+    link_rssi_dbm: Option<i32>,
+    link_tx_mbps: Option<f64>,
+    link_rx_mbps: Option<f64>,
 }
 
 fn extract_top_json_string(obj: &str, key: &str) -> Option<String> {
@@ -377,12 +385,56 @@ fn extract_top_json_bool(obj: &str, key: &str) -> Option<bool> {
     }
 }
 
+fn extract_top_json_i64(obj: &str, key: &str) -> Option<i64> {
+    let raw = extract_json_value_raw(obj, key)?.trim().trim_matches('"');
+    raw.parse::<i64>().ok()
+}
+
+fn extract_top_json_u64(obj: &str, key: &str) -> Option<u64> {
+    let raw = extract_json_value_raw(obj, key)?.trim().trim_matches('"');
+    raw.parse::<u64>().ok()
+}
+
+fn read_local_controller_mac(sysroot: Option<&Path>) -> String {
+    for path in ["/sys/class/net/br-lan/address", "/sys/class/net/eth0/address"] {
+        if let Ok(raw) = fs::read_to_string(resolve_in_sysroot(sysroot, path)) {
+            if let Some(mb) = parse_mac_str(raw.trim()) {
+                if mb != [0u8; 6] && mb != [0xff; 6] {
+                    return format_mac_str(&mb);
+                }
+            }
+        }
+    }
+    String::new()
+}
+
 fn parse_managed_mesh_nodes_json(raw_nodes_result: &str) -> BTreeMap<String, ManagedMeshNodeInfo> {
     let mut out = BTreeMap::new();
     let Some(arr_body) = find_json_array_body(raw_nodes_result, "nodes") else {
         return out;
     };
-    for obj in split_json_array_objects(arr_body) {
+    let mut ctrl_mac_hint = extract_top_json_string(raw_nodes_result, "al_mac")
+        .and_then(|s| parse_mac_str(&s))
+        .filter(|&mb| mb != [0u8; 6] && mb != [0xff; 6])
+        .map(|mb| format_mac_str(&mb))
+        .unwrap_or_default();
+    let node_objs = split_json_array_objects(arr_body);
+    if ctrl_mac_hint.is_empty() {
+        for obj in &node_objs {
+            let role = extract_top_json_string(obj, "role").unwrap_or_default();
+            if role.eq_ignore_ascii_case("controller") {
+                if let Some(mb) = extract_top_json_string(obj, "al_mac")
+                    .or_else(|| extract_top_json_string(obj, "mac"))
+                    .and_then(|s| parse_mac_str(&s))
+                    .filter(|&mb| mb != [0u8; 6] && mb != [0xff; 6])
+                {
+                    ctrl_mac_hint = format_mac_str(&mb);
+                    break;
+                }
+            }
+        }
+    }
+    for obj in node_objs {
         let explicit_managed = extract_top_json_bool(obj, "managed");
         let is_managed = match explicit_managed {
             Some(b) => b,
@@ -406,6 +458,13 @@ fn parse_managed_mesh_nodes_json(raw_nodes_result: &str) -> BTreeMap<String, Man
             continue;
         }
         let mac = format_mac_str(&mb);
+        let node_id = extract_top_json_string(obj, "node_id")
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| mac.clone());
+        let vendor = extract_top_json_string(obj, "vendor")
+            .map(|s| s.trim().to_string())
+            .unwrap_or_default();
         let model = extract_top_json_string(obj, "model")
             .map(|s| s.trim().to_string())
             .unwrap_or_default();
@@ -413,6 +472,20 @@ fn parse_managed_mesh_nodes_json(raw_nodes_result: &str) -> BTreeMap<String, Man
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| "agent".to_string());
+        let mut parent_mac = extract_top_json_string(obj, "parent_mac")
+            .and_then(|s| parse_mac_str(&s))
+            .filter(|&pb| pb != [0u8; 6] && pb != [0xff; 6])
+            .map(|pb| format_mac_str(&pb))
+            .unwrap_or_default();
+        let hops = extract_top_json_u64(obj, "hops").unwrap_or(1);
+        if parent_mac.is_empty()
+            && !role.eq_ignore_ascii_case("controller")
+            && hops <= 1
+            && !ctrl_mac_hint.is_empty()
+            && ctrl_mac_hint != mac
+        {
+            parent_mac = ctrl_mac_hint.clone();
+        }
         let backhaul_port = extract_top_json_string(obj, "backhaul_port")
             .map(|s| s.trim().to_string())
             .unwrap_or_default();
@@ -420,13 +493,33 @@ fn parse_managed_mesh_nodes_json(raw_nodes_result: &str) -> BTreeMap<String, Man
             .or_else(|| extract_top_json_string(obj, "backhaul"))
             .map(|s| s.trim().to_string())
             .unwrap_or_default();
+        let link_rssi_dbm = extract_top_json_i64(obj, "link_rssi_dbm")
+            .or_else(|| extract_top_json_i64(obj, "rssi"))
+            .filter(|&v| (-120..0).contains(&v))
+            .map(|v| v as i32);
+        let link_tx_mbps = extract_top_json_u64(obj, "link_tx_mbps")
+            .or_else(|| extract_top_json_u64(obj, "tx_mbps"))
+            .filter(|&v| v > 0)
+            .map(|v| v as f64);
+        let link_rx_mbps = extract_top_json_u64(obj, "link_rx_mbps")
+            .or_else(|| extract_top_json_u64(obj, "rx_mbps"))
+            .filter(|&v| v > 0)
+            .map(|v| v as f64);
         out.insert(
-            mac,
+            mac.clone(),
             ManagedMeshNodeInfo {
+                al_mac: mac,
+                node_id,
+                vendor,
                 model,
                 role,
+                parent_mac,
                 backhaul_port,
                 backhaul_type,
+                hops,
+                link_rssi_dbm,
+                link_tx_mbps,
+                link_rx_mbps,
             },
         );
     }
@@ -1126,12 +1219,61 @@ pub(super) fn collect_clients(
     }
 
     // 6c. Tag managed Mesh / FTTR sub-nodes whose MAC appears in the LAN client table
+    //     and backfill topology + link telemetry (`mesh_node`, `parent_mac`, `ap_mac`,
+    //     `signal_dbm`, `rx_rate_mbps`, `tx_rate_mbps`) consistent with `/api/wireless/mesh`.
     let managed_nodes = fetch_managed_mesh_nodes(sysroot);
+    let local_ctrl_mac = if managed_nodes.is_empty() {
+        String::new()
+    } else {
+        read_local_controller_mac(sysroot)
+    };
     for (mac, node) in &managed_nodes {
         if let Some(e) = by_mac.get_mut(mac) {
             e.is_mesh_node = true;
             e.mesh_node_model = node.model.clone();
             e.mesh_node_role = node.role.clone();
+            let eff_parent = if !node.parent_mac.is_empty() {
+                node.parent_mac.clone()
+            } else if !e.parent_mac.is_empty() {
+                e.parent_mac.clone()
+            } else if !node.role.eq_ignore_ascii_case("controller")
+                && node.hops <= 1
+                && !local_ctrl_mac.is_empty()
+                && local_ctrl_mac != *mac
+            {
+                local_ctrl_mac.clone()
+            } else {
+                String::new()
+            };
+            if !eff_parent.is_empty() && eff_parent != *mac {
+                e.parent_mac = eff_parent.clone();
+            }
+            if e.mesh_node.is_empty() {
+                e.mesh_node = if !e.parent_mac.is_empty() {
+                    e.parent_mac.clone()
+                } else if !node.al_mac.is_empty() {
+                    node.al_mac.clone()
+                } else {
+                    node.node_id.clone()
+                };
+            }
+            if e.ap_mac.is_empty() && !e.parent_mac.is_empty() {
+                e.ap_mac = e.parent_mac.clone();
+            }
+            if e.signal_dbm.is_none() {
+                e.signal_dbm = node.link_rssi_dbm;
+            }
+            if e.tx_rate_mbps.is_none() {
+                e.tx_rate_mbps = node.link_tx_mbps;
+            }
+            if e.rx_rate_mbps.is_none() {
+                e.rx_rate_mbps = node.link_rx_mbps.or_else(|| {
+                    let bh = node.backhaul_type.trim().to_ascii_lowercase();
+                    let wired_sym = matches!(bh.as_str(), "wired" | "ethernet" | "fttr")
+                        || !node.backhaul_port.trim().is_empty();
+                    wired_sym.then_some(node.link_tx_mbps).flatten()
+                });
+            }
             let port = node.backhaul_port.trim();
             let backhaul = node.backhaul_type.trim().to_ascii_lowercase();
             let link = ClientAccess::from_interface(port);
@@ -1146,6 +1288,18 @@ pub(super) fn collect_clients(
                     kind: AccessKind::Wired,
                     ..Default::default()
                 };
+            } else if backhaul.contains("wifi")
+                || backhaul.contains("4addr")
+                || backhaul.contains("80211s")
+                || backhaul.contains("wireless")
+            {
+                if e.access.kind != AccessKind::Wifi {
+                    e.access = ClientAccess {
+                        kind: AccessKind::Wifi,
+                        wifi_standard: "Mesh Wi-Fi".into(),
+                        ..Default::default()
+                    };
+                }
             }
             if e.access.port_label.is_empty() {
                 e.access.port_label = "Mesh 节点".into();
@@ -3805,6 +3959,88 @@ mod tests {
         assert!(!c2.blocked, "L7 cat_mask mac_policy must not mark whole device blocked");
         assert!(!c3.blocked, "L7 list app_ids mac_policy must not mark whole device blocked");
         assert!(c4.blocked, "Whole-device block mac_policy must still mark device blocked");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn issue20_part_a_mesh_node_rows_backfill_topology_and_link_metrics() {
+        let dir = temp_dir("issue20_mesh_node_topo_backfill");
+        let sys = dir.join("sys");
+        let tx = dir.join("tx");
+        fs::create_dir_all(sys.join("tmp")).unwrap();
+        fs::create_dir_all(sys.join("proc/net")).unwrap();
+        fs::create_dir_all(sys.join("sys/class/net/br-lan")).unwrap();
+        fs::create_dir_all(&tx).unwrap();
+
+        fs::write(sys.join("sys/class/net/br-lan/address"), "78:52:37:00:00:01\n").unwrap();
+        fs::write(
+            sys.join("tmp/dhcp.leases"),
+            "1798059986 78:52:37:aa:00:01 192.168.10.11 G7615TV2 *\n\
+             1798059986 78:52:37:bb:00:02 192.168.10.12 G1612V2 *\n\
+             1798059986 e0:b6:68:cc:00:03 192.168.10.13 AX3000Pro *\n",
+        )
+        .unwrap();
+        fs::write(
+            sys.join("proc/net/arp"),
+            "IP address       HW type     Flags       HW address            Mask     Device\n\
+             192.168.10.11    0x1         0x2         78:52:37:aa:00:01     *        br-lan\n\
+             192.168.10.12    0x1         0x2         78:52:37:bb:00:02     *        br-lan\n\
+             192.168.10.13    0x1         0x2         e0:b6:68:cc:00:03     *        br-lan\n",
+        )
+        .unwrap();
+        fs::write(
+            sys.join("tmp/zmesh_nodes.json"),
+            r#"{"count":3,"nodes":[
+              {"node_id":"78:52:37:aa:00:01","al_mac":"78:52:37:aa:00:01","parent_mac":"","vendor":"ZTE","model":"G7615TV2","proto_id":"zte_oem","backhaul_type":"ethernet","backhaul_port":"lan1","hops":1,"link_rssi_dbm":0,"link_tx_mbps":2500,"link_rx_mbps":0,"role":"agent","enrolled":true,"online":true,"clients":[]},
+              {"node_id":"78:52:37:bb:00:02","al_mac":"78:52:37:bb:00:02","parent_mac":"78:52:37:aa:00:01","vendor":"ZTE","model":"G1612V2","proto_id":"zte_oem","backhaul_type":"fttr","backhaul_port":"fttr0","hops":2,"link_rssi_dbm":0,"link_tx_mbps":1000,"link_rx_mbps":1000,"role":"agent","enrolled":true,"online":true,"clients":[]},
+              {"node_id":"e0:b6:68:cc:00:03","al_mac":"e0:b6:68:cc:00:03","parent_mac":"78:52:37:00:00:01","vendor":"ZTE","model":"AX3000 Pro+","proto_id":"zte_oem","backhaul_type":"wifi_4addr","backhaul_port":"","hops":1,"link_rssi_dbm":-58,"link_tx_mbps":866,"link_rx_mbps":780,"role":"agent","enrolled":true,"online":true,"clients":[]}
+            ]}"#,
+        )
+        .unwrap();
+
+        let board = BoardCapabilities::g100p_17n6();
+        let hw = Mutex::new(HwRateSlotManager::new());
+        let (clients, _) = collect_clients(Some(&sys), &tx, &hw);
+
+        // Node-A: wired LAN1 with parent_mac inferred from local controller br-lan MAC + symmetric 2500 Mbps
+        let a = clients.iter().find(|c| c.mac == "78:52:37:aa:00:01").unwrap();
+        assert!(a.is_mesh_node);
+        assert_eq!(a.mesh_node_model, "G7615TV2");
+        assert_eq!(a.parent_mac, "78:52:37:00:00:01");
+        assert_eq!(a.mesh_node, "78:52:37:00:00:01");
+        assert_eq!(a.ap_mac, "78:52:37:00:00:01");
+        assert_eq!(a.interface, "lan1");
+        assert_eq!(a.tx_rate_mbps, Some(2500.0));
+        assert_eq!(a.rx_rate_mbps, Some(2500.0));
+
+        // Node-B: cascaded FTTR child with parent_mac = Node-A
+        let b = clients.iter().find(|c| c.mac == "78:52:37:bb:00:02").unwrap();
+        assert!(b.is_mesh_node);
+        assert_eq!(b.mesh_node_model, "G1612V2");
+        assert_eq!(b.parent_mac, "78:52:37:aa:00:01");
+        assert_eq!(b.mesh_node, "78:52:37:aa:00:01");
+        assert_eq!(b.ap_mac, "78:52:37:aa:00:01");
+        assert_eq!(b.interface, "fttr0");
+        assert_eq!(b.tx_rate_mbps, Some(1000.0));
+        assert_eq!(b.rx_rate_mbps, Some(1000.0));
+
+        // Node-C: wireless backhaul node with RSSI & asymmetric PHY rates backfilled
+        let c = clients.iter().find(|c| c.mac == "e0:b6:68:cc:00:03").unwrap();
+        assert!(c.is_mesh_node);
+        assert_eq!(c.mesh_node_model, "AX3000 Pro+");
+        assert_eq!(c.parent_mac, "78:52:37:00:00:01");
+        assert_eq!(c.mesh_node, "78:52:37:00:00:01");
+        assert_eq!(c.ap_mac, "78:52:37:00:00:01");
+        assert_eq!(c.signal_dbm, Some(-58));
+        assert_eq!(c.tx_rate_mbps, Some(866.0));
+        assert_eq!(c.rx_rate_mbps, Some(780.0));
+
+        let body = resp_body(&handle_clients_list(Some(&sys), &tx, &hw, &board));
+        assert!(body.contains(r#""parent_mac":"78:52:37:aa:00:01""#), "{body}");
+        assert!(body.contains(r#""mesh_node":"78:52:37:00:00:01""#), "{body}");
+        assert!(body.contains(r#""signal_dbm":-58"#), "{body}");
+        assert!(body.contains(r#""tx_rate_mbps":2500.0"#), "{body}");
 
         let _ = fs::remove_dir_all(&dir);
     }

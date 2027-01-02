@@ -1,0 +1,59 @@
+From: FerroOS <dev@ferroos.local>
+Subject: [PATCH] mfd: zx279201: acknowledge forced_off on safe laser lease disarm
+
+When a 1490nm laser lease expires or its owner closes /dev/peripheral
+while emitting, `zx201_laser_forced_off` latches true so subsequent
+non-zero lease renewals fail with -ETIMEDOUT until the daemon completes
+an explicit shutdown and recovery cycle.
+
+Previously, `ZX201_IOC_LASER_LEASE(0)` cancelled the delayed work without
+clearing `zx201_laser_forced_off` or releasing `zx201_laser_owner`, which
+forced userspace into an unsafe ordering dilemma (having to light the
+laser via `fttr_ctrl("tx_disable=0")` + `DTX_TX_CFG` before re-arming a
+lease).
+
+Align `zx201_laser_lease_ioctl(0)` with the `ferro-fttr-kcore` lease state
+machine: when `!zx201_laser_allowed` (laser emission has already been
+revoked via `fttr_ctrl("tx_disable=1")` or cold boot), release
+`zx201_laser_owner`, verify/re-assert `zx201_assert_laser_off_locked()` if
+the PON SerDes is powered, and only on success clear
+`zx201_laser_forced_off`. This allows userspace to always arm the kernel
+lease strictly BEFORE `fttr_ctrl("tx_disable=0")` with zero unleased laser
+emission window.
+
+--- a/drivers/mfd/zx279201.c
++++ b/drivers/mfd/zx279201.c
+@@ -374,6 +374,8 @@
+ 	}
+ 	mutex_unlock(&zx201_miniolt_lock);
+ }
++
++static int zx201_assert_laser_off_locked(struct regmap *map);
+ 
+ static long zx201_laser_lease_ioctl(struct file *file, void __user *buf)
+ {
+@@ -398,6 +400,15 @@
+ 	} else if (!ms) {
+ 		zx201_laser_lease_ms = 0;
+ 		cancel_delayed_work(&zx201_laser_lease_work);
++		if (!zx201_laser_allowed) {
++			zx201_laser_owner = NULL;
++			if (zx201_laser_forced_off) {
++				if (zx201_pon_serdes_enabled)
++					ret = zx201_assert_laser_off_locked(zx201_miniolt_map);
++				if (!ret)
++					zx201_laser_forced_off = false;
++			}
++		}
+ 	} else if (zx201_laser_forced_off) {
+ 		ret = -ETIMEDOUT;
+ 	} else {
+@@ -494,8 +505,6 @@
+ 	mutex_unlock(&zx201_miniolt_lock);
+ 	return ret;
+ }
+-
+-static int zx201_assert_laser_off_locked(struct regmap *map);
+ 
+ static int zx201_miniolt_release(struct inode *inode, struct file *file)
+ {

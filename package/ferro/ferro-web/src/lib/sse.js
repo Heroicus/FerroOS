@@ -29,6 +29,7 @@ export function createSseClient({
   let topicUpdate = null;
   let waking = false;
   let manualClosed = true;
+  let wasDisconnected = false;
   let reconnectTimer = null;
   let reconnectDelayMs = 2000;
   let visBound = false;
@@ -109,6 +110,7 @@ export function createSseClient({
 
   function scheduleReconnect() {
     if (manualClosed || hidden()) return;
+    wasDisconnected = true;
     clearReconnect();
     const delay = reconnectDelayMs;
     reconnectDelayMs = Math.min(15000, Math.round(reconnectDelayMs * 1.5));
@@ -219,11 +221,17 @@ export function createSseClient({
     source.onopen = () => {
       if (es !== source) return;
       reconnectDelayMs = 2000;
+      const recovered = wasDisconnected;
+      wasDisconnected = false;
       store?.setState({ sseStatus: 'connected' });
+      if (recovered) {
+        Promise.resolve(store?.refreshTxStatus?.()).catch(() => {});
+      }
     };
 
     source.onerror = () => {
       if (es !== source) return;
+      wasDisconnected = true;
       if (source.readyState === 2 || topicsKey(eff) !== topicsKey(effectiveTopics())) {
         closeRaw();
         scheduleReconnect();
@@ -281,6 +289,7 @@ export function createSseClient({
 
   function disconnect() {
     manualClosed = true;
+    wasDisconnected = false;
     waking = false;
     clearReconnect();
     closeRaw();

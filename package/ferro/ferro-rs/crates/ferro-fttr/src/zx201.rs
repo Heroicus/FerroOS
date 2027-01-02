@@ -17,7 +17,8 @@ use crate::types::{
     FTTR_DRIFT_STALE_MS, FTTR_EQD_ADJ_2X, FTTR_EQD_AT_ZERO_M, FTTR_FRAME_BITS, FTTR_GARBLED_FAST,
     FTTR_GARBLED_GAP_MAX, FTTR_GARBLED_GAP_SEC, FTTR_GARBLED_MAX, FTTR_GARBLED_ROUNDS,
     FTTR_GASP_SEC, FTTR_LASER_LEASE_GAP_MS, FTTR_LASER_LEASE_MS, FTTR_LOST_BURST_WEIGHT,
-    FTTR_LOS_SCANS, FTTR_MAX_ONUS, FTTR_MAX_RELOCKS, FTTR_MAX_RELOCKS_BRINGUP, FTTR_OMCI_MAX_TRIES,
+    FTTR_LOS_SCANS, FTTR_MAX_LEASE_RECOVERS, FTTR_MAX_ONUS, FTTR_MAX_RELIGHT_RETRIES,
+    FTTR_MAX_RELOCKS, FTTR_MAX_RELOCKS_BRINGUP, FTTR_MAX_RELOCKS_UNSYNCED, FTTR_OMCI_MAX_TRIES,
     FTTR_OMCI_RETRY_SEC, FTTR_ONU_RANGING_SEC, FTTR_ONU_STALE_SEC, FTTR_QWIN_CYCLES,
     FTTR_QW_FAST_TICKS, FTTR_QW_STEADY_TICKS, FTTR_RELOCK_BRINGUP_SEC, FTTR_RELOCK_CLEAN_SEC,
     FTTR_RELOCK_MAX_SEC, FTTR_RELOCK_MIN_SEC, FTTR_RELOCK_MS, FTTR_RELOCK_REJOIN_SEC,
@@ -859,6 +860,7 @@ pub fn olt_set_laser(ctx: &mut FttrContext, on: bool) -> Result<(), i32> {
     let mut off_reg_rc: i32 = 0;
     let mut dtx_read_ok = false;
     let mut dtx_off_confirmed = false;
+    let mut dtx_still_lit = false;
 
     if on {
         if !ctx.hw_ready || ctx.bus.is_none() {
@@ -871,6 +873,13 @@ pub fn olt_set_laser(ctx: &mut FttrContext, on: bool) -> Result<(), i32> {
         ctx.sysfs
             .write_fttr_ctrl("enable=1")
             .map_err(|_| err::ENOENT)?;
+        // Laser Safety Iron Law: arm the kernel lease BEFORE asserting
+        // `fttr_ctrl("tx_disable=0")` so 1490nm emission NEVER occurs without
+        // an active kernel watchdog timer and fd-close shutoff owner.
+        // If `forced_off` was not cleared by a prior `tx_disable=1` + lease(0)
+        // handshake (or on an older kernel without disarm-ack), this fails
+        // closed with `-ETIMEDOUT` while the laser remains dark.
+        ctx.lease_lost = false;
         lease_arm(ctx)?;
         if ctx.sysfs.write_fttr_ctrl("tx_disable=0").is_err() {
             lease_disarm(ctx);
@@ -896,7 +905,10 @@ pub fn olt_set_laser(ctx: &mut FttrContext, on: bool) -> Result<(), i32> {
         } else {
             (dtx & !0x02) | 0x01
         };
-        if dtx_next != dtx {
+        // On laser-on, ALWAYS write DTX_TX_CFG even when `fttr_ctrl("tx_disable=0")`
+        // already cleared PONDIS_SOFT (`0x37 -> 0x36`), so the kernel ioctl path
+        // unconditionally commits DTX config bits and refreshes laser ownership.
+        if on || dtx_next != dtx {
             rc = reg_write(ctx, reg::DTX_TX_CFG, dtx_next);
             if !on {
                 off_reg_rc = rc.err().unwrap_or(0);
@@ -905,8 +917,10 @@ pub fn olt_set_laser(ctx: &mut FttrContext, on: bool) -> Result<(), i32> {
         if !on && off_reg_rc == 0 {
             if dtx_next == dtx {
                 dtx_off_confirmed = (dtx & 0x01) != 0 && (dtx & 0x02) == 0;
+                dtx_still_lit = (dtx & 0x01) == 0;
             } else if let Ok(dtx_rb) = reg_read(ctx, reg::DTX_TX_CFG) {
                 dtx_off_confirmed = (dtx_rb & 0x01) != 0 && (dtx_rb & 0x02) == 0;
+                dtx_still_lit = (dtx_rb & 0x01) == 0;
             } else {
                 dtx_read_ok = false;
             }
@@ -925,14 +939,19 @@ pub fn olt_set_laser(ctx: &mut FttrContext, on: bool) -> Result<(), i32> {
                 bus.set_laser_allowed_state(false);
             }
             let rb_reg_ok = reg_write(ctx, reg::DTX_TX_CFG, 0x01).is_ok();
-            if rb_ctrl_ok && rb_reg_ok {
+            let rb_reg_confirmed = rb_reg_ok
+                && reg_read(ctx, reg::DTX_TX_CFG)
+                    .is_ok_and(|v| (v & 0x01) != 0 && (v & 0x02) == 0);
+            if rb_ctrl_ok || rb_reg_confirmed {
                 lease_disarm(ctx);
                 ctx.laser_on = false;
             } else {
+                // Kernel lease was already armed before `tx_disable=0`; leaving
+                // it unrenewed guarantees hardware shutoff on expiry or fd close.
                 ctx.lease_expire_forced = true;
                 ctx.laser_on = true;
                 log_err(&format!(
-                    "laser-on rollback off failed (fttr_ctrl_ok={rb_ctrl_ok} dtx_ok={rb_reg_ok}); leaving kernel lease to expire"
+                    "laser-on rollback off failed (fttr_ctrl_ok={rb_ctrl_ok} dtx_ok={rb_reg_ok} confirmed={rb_reg_confirmed}); leaving kernel lease to expire"
                 ));
             }
             led_update(ctx);
@@ -943,8 +962,19 @@ pub fn olt_set_laser(ctx: &mut FttrContext, on: bool) -> Result<(), i32> {
         let now = ctx.mono_sec();
         boost_discovery(ctx, now);
     } else {
-        let off_ok = (off_ctrl_rc == 0 && off_reg_rc == 0 && (!dtx_read_ok || dtx_off_confirmed))
-            || ((off_ctrl_rc == 0 || off_reg_rc == 0) && dtx_off_confirmed);
+        // Kernel `fttr_ctrl("tx_disable=1")` atomically asserts DTX_TX_CFG BIT0
+        // (`pondis_soft`) and revokes `zx201_laser_allowed` via regmap, returning
+        // 0 only on regmap success. If the subsequent userspace ioctl readback
+        // fails (e.g. SerDes powered down / transient SPI EIO) while `fttr_ctrl`
+        // succeeded and hardware did NOT report PONDIS_SOFT=0, trust the kernel
+        // shutoff instead of falsely marking `laser_on=true` and starving lease.
+        let off_ok = if dtx_still_lit {
+            false
+        } else if off_ctrl_rc == 0 {
+            !dtx_read_ok || dtx_off_confirmed || off_reg_rc == 0
+        } else {
+            off_reg_rc == 0 && dtx_off_confirmed
+        };
         if !off_ok {
             let fail_rc = if off_ctrl_rc != 0 {
                 off_ctrl_rc
@@ -961,7 +991,13 @@ pub fn olt_set_laser(ctx: &mut FttrContext, on: bool) -> Result<(), i32> {
             led_update(ctx);
             return Err(fail_rc);
         }
+        if off_ctrl_rc == 0 && (off_reg_rc != 0 || !dtx_read_ok) {
+            log_err(&format!(
+                "laser off: fttr_ctrl confirmed tx_disable=1 (dtx ioctl degraded rc=-{off_reg_rc} read_ok={dtx_read_ok}); disarming lease"
+            ));
+        }
         ctx.laser_on = false;
+        ctx.lease_expire_forced = false;
         for o in &mut ctx.onus {
             o.los_armed = false;
         }
@@ -975,6 +1011,11 @@ pub fn olt_set_laser(ctx: &mut FttrContext, on: bool) -> Result<(), i32> {
 // Datapath Sysfs & LED Helpers
 // ============================================================================
 
+const SYSFS_ATTR_HAIRPIN: u8 = 1 << 0;
+const SYSFS_ATTR_BRPORT: u8 = 1 << 1;
+const SYSFS_ATTR_ONU_MASK: u8 = 1 << 2;
+const SYSFS_ATTR_ALL: u8 = SYSFS_ATTR_HAIRPIN | SYSFS_ATTR_BRPORT | SYSFS_ATTR_ONU_MASK;
+
 pub fn sync_datapath_sysfs(ctx: &mut FttrContext, force: bool) {
     let mut mask = 0u32;
     for o in &ctx.onus {
@@ -982,21 +1023,48 @@ pub fn sync_datapath_sysfs(ctx: &mut FttrContext, force: bool) {
             mask |= 1u32 << ((o.onu_id as u32) & 0x1f);
         }
     }
-    if !force && ctx.sysfs_synced && mask == ctx.last_onu_mask && ctx.cfg.hairpin == ctx.last_hairpin
-    {
+    let mut want_mask = if force || !ctx.sysfs_synced {
+        SYSFS_ATTR_ALL
+    } else {
+        ctx.sysfs_retry_mask
+    };
+    if ctx.cfg.hairpin != ctx.last_hairpin {
+        want_mask |= SYSFS_ATTR_HAIRPIN | SYSFS_ATTR_BRPORT;
+    }
+    if mask != ctx.last_onu_mask {
+        want_mask |= SYSFS_ATTR_ONU_MASK;
+    }
+    if want_mask == 0 {
         return;
     }
+
     let hp = if ctx.cfg.hairpin { "1\n" } else { "0\n" };
-    ctx.sysfs
-        .write_sysfs("/sys/class/net/fttr0/device/fttr_hairpin", hp);
-    ctx.sysfs
-        .write_sysfs("/sys/class/net/fttr0/brport/hairpin_mode", hp);
-    ctx.sysfs.write_sysfs(
-        "/sys/class/net/fttr0/device/fttr_onu_mask",
-        &format!("0x{mask:08x}\n"),
-    );
+    let mut failed_mask = 0u8;
+    if (want_mask & SYSFS_ATTR_HAIRPIN) != 0
+        && !ctx
+            .sysfs
+            .write_sysfs_checked("/sys/class/net/fttr0/device/fttr_hairpin", hp)
+    {
+        failed_mask |= SYSFS_ATTR_HAIRPIN;
+    }
+    if (want_mask & SYSFS_ATTR_BRPORT) != 0
+        && !ctx
+            .sysfs
+            .write_sysfs_checked("/sys/class/net/fttr0/brport/hairpin_mode", hp)
+    {
+        failed_mask |= SYSFS_ATTR_BRPORT;
+    }
+    if (want_mask & SYSFS_ATTR_ONU_MASK) != 0
+        && !ctx.sysfs.write_sysfs_checked(
+            "/sys/class/net/fttr0/device/fttr_onu_mask",
+            &format!("0x{mask:08x}\n"),
+        )
+    {
+        failed_mask |= SYSFS_ATTR_ONU_MASK;
+    }
     ctx.last_onu_mask = mask;
     ctx.last_hairpin = ctx.cfg.hairpin;
+    ctx.sysfs_retry_mask = failed_mask;
     ctx.sysfs_synced = true;
 }
 
@@ -1125,10 +1193,10 @@ pub fn dba_commit_bwmap(
         return Err(err::EINVAL);
     }
     let mut stage = "cpu_claim";
-    let res = (|| -> Result<(), i32> {
-        let _ = reg_write(ctx, reg::DBA_CPU_CTRL, 0x0000_0002);
+    let mut res = (|| -> Result<(), i32> {
+        reg_write(ctx, reg::DBA_CPU_CTRL, 0x0000_0002)?;
         if !dba_wait(ctx, reg::DBA_CHS, 1, 1) {
-            let _ = reg_write(ctx, reg::DBA_CPU_CTRL, 0x0000_0003);
+            reg_write(ctx, reg::DBA_CPU_CTRL, 0x0000_0003)?;
             if !dba_wait(ctx, reg::DBA_CHS, 1, 1) {
                 return Err(err::EBUSY);
             }
@@ -1159,7 +1227,7 @@ pub fn dba_commit_bwmap(
             if cycles != 0 {
                 return Err(err::EBUSY);
             }
-            let _ = reg_write(ctx, act_cyc, 0);
+            reg_write(ctx, act_cyc, 0)?;
             if !dba_wait(ctx, act_cyc, 0x0fff_0000, 0) {
                 return Err(err::EBUSY);
             }
@@ -1180,12 +1248,22 @@ pub fn dba_commit_bwmap(
             )?;
         }
 
-        let _ = reg_write(ctx, cyc_reg, cycles as u32);
-        let _ = reg_write(ctx, reg::DBA_CBAC, 0x0001_0101);
+        stage = "write_cycles";
+        reg_write(ctx, cyc_reg, cycles as u32)?;
+        stage = "switch_bwmap";
+        reg_write(ctx, reg::DBA_CBAC, 0x0001_0101)?;
         Ok(())
     })();
 
-    let _ = reg_write(ctx, reg::DBA_CPU_CTRL, 0x0000_0000);
+    // Always attempt to release CPU ownership back to DTX, preserving the first error
+    // (upstream ZWRT #870).
+    let release_res = reg_write(ctx, reg::DBA_CPU_CTRL, 0x0000_0000);
+    if res.is_ok() {
+        if let Err(rc) = release_res {
+            stage = "cpu_release";
+            res = Err(rc);
+        }
+    }
     match res {
         Ok(()) => {
             ctx.dba_active = true;
@@ -1379,7 +1457,42 @@ fn send_burst_length(ctx: &FttrContext, onu_id: u8, t3: u8) {
     send_ploamd_repeat(ctx, onu_id, 0x14, &pl);
 }
 
-fn upstream_errors(ctx: &mut FttrContext, ms: u32) -> u32 {
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct UpstreamSample {
+    pub frames: u32,
+    pub want: u32,
+    pub got: u32,
+    pub lost: u32,
+    pub bip: u32,
+    pub raw_errors: u32,
+    /// Error score normalized onto the `FTTR_TUNE_VERIFY_MS` (450ms / 3600 GPON-frame)
+    /// scale so 120ms candidate samples are NEVER falsely compared against 450ms baselines.
+    pub norm_errors: u32,
+}
+
+pub(crate) fn normalize_sample_errors(raw_errors: u32, frames: u32, ms: u32) -> u32 {
+    const VERIFY_REF_FRAMES: u64 = (FTTR_TUNE_VERIFY_MS as u64) * 8; // 125us/frame -> 3600 frames
+    if ms == FTTR_TUNE_VERIFY_MS || raw_errors == 0 {
+        return raw_errors;
+    }
+    if frames > 0 {
+        let denom = frames as u64;
+        let scaled = (raw_errors as u64)
+            .saturating_mul(VERIFY_REF_FRAMES)
+            .saturating_add(denom / 2)
+            / denom;
+        scaled.min(u32::MAX as u64) as u32
+    } else {
+        let denom = ms.max(1) as u64;
+        let scaled = (raw_errors as u64)
+            .saturating_mul(FTTR_TUNE_VERIFY_MS as u64)
+            .saturating_add(denom / 2)
+            / denom;
+        scaled.min(u32::MAX as u64) as u32
+    }
+}
+
+pub(crate) fn sample_upstream_errors(ctx: &mut FttrContext, ms: u32) -> UpstreamSample {
     let n = online_count(ctx) as u32;
     laser_lease_feed(ctx);
     let bip0 = reg_read(ctx, reg::URX_BIP_ERR).unwrap_or(0);
@@ -1391,18 +1504,31 @@ fn upstream_errors(ctx: &mut FttrContext, ms: u32) -> u32 {
     let bip1 = reg_read(ctx, reg::URX_BIP_ERR).unwrap_or(0);
     laser_lease_feed(ctx);
 
-    let want = frm1.wrapping_sub(frm0).wrapping_mul(n);
+    let frames = frm1.wrapping_sub(frm0);
+    let want = frames.wrapping_mul(n);
     let got = ((sop1 >> 16).wrapping_sub(sop0 >> 16)) & 0xffff;
     let lost = if want > got.saturating_add(2 * n) {
         want - got
     } else {
         0
     };
-    lost.saturating_mul(FTTR_LOST_BURST_WEIGHT)
-        .saturating_add(bip1.wrapping_sub(bip0) & 0x00ff_ffff)
+    let bip = bip1.wrapping_sub(bip0) & 0x00ff_ffff;
+    let raw_errors = lost
+        .saturating_mul(FTTR_LOST_BURST_WEIGHT)
+        .saturating_add(bip);
+    let norm_errors = normalize_sample_errors(raw_errors, frames, ms);
+    UpstreamSample {
+        frames,
+        want,
+        got,
+        lost,
+        bip,
+        raw_errors,
+        norm_errors,
+    }
 }
 
-fn tune_onu(ctx: &mut FttrContext, slot: usize) -> bool {
+pub(crate) fn tune_onu(ctx: &mut FttrContext, slot: usize) -> bool {
     const CANDIDATES: &[(u8, u8)] = &[
         (FTTR_T3_RANGED, 0),
         (FTTR_T3_RANGED, FTTR_EQD_ADJ_2X),
@@ -1422,22 +1548,24 @@ fn tune_onu(ctx: &mut FttrContext, slot: usize) -> bool {
     if ctx.lease_lost {
         return false;
     }
-    let before = upstream_errors(ctx, FTTR_TUNE_VERIFY_MS);
+    let before = sample_upstream_errors(ctx, FTTR_TUNE_VERIFY_MS);
     if ctx.lease_lost {
         return false;
     }
-    if before <= FTTR_TUNE_MAX_ERRORS {
+    if before.raw_errors <= FTTR_TUNE_MAX_ERRORS {
         return true;
     }
 
     ctx.drift_disturbed = true;
-    let mut best = before;
-    let mut best_t3 = ctx.onus[slot].t3_ranged;
-    let mut best_adj = ctx.onus[slot].eqd_adj;
+    let orig_t3 = ctx.onus[slot].t3_ranged;
+    let orig_adj = ctx.onus[slot].eqd_adj;
+    let mut best_sample = before;
+    let mut best_t3 = orig_t3;
+    let mut best_adj = orig_adj;
     let start_idx = if urx_is_stock(ctx) { 0 } else { 2 };
 
     for &(cand_t3, cand_adj) in &CANDIDATES[start_idx..] {
-        if best == 0 || ctx.lease_lost {
+        if best_sample.norm_errors == 0 || ctx.lease_lost {
             break;
         }
         if ctx.onus[slot].t3_ranged == cand_t3 && ctx.onus[slot].eqd_adj == cand_adj {
@@ -1450,15 +1578,26 @@ fn tune_onu(ctx: &mut FttrContext, slot: usize) -> bool {
         send_burst_length(ctx, onu_id, cand_t3);
         send_ranging_time(ctx, onu_id, eqd_total);
         ctx.clock.sleep_us(5000);
-        let mut err_cnt = upstream_errors(ctx, FTTR_TUNE_SAMPLE_MS);
-        if err_cnt == 0 && !ctx.lease_lost {
-            err_cnt = upstream_errors(ctx, FTTR_TUNE_VERIFY_MS);
+        let mut cand = sample_upstream_errors(ctx, FTTR_TUNE_SAMPLE_MS);
+        if cand.raw_errors == 0 && !ctx.lease_lost {
+            cand = sample_upstream_errors(ctx, FTTR_TUNE_VERIFY_MS);
         }
         if ctx.lease_lost {
             return false;
         }
-        if err_cnt < best {
-            best = err_cnt;
+        // Only prefer a candidate when it actually improves the 450ms-normalized error
+        // score (or restores bursts when the baseline received zero bursts). Never treat
+        // a shorter 120ms zero-burst window (7688) as better than a 450ms zero-burst
+        // baseline (28816).
+        let better = if best_sample.want > 0 && best_sample.got == 0 && cand.got > 0 {
+            true
+        } else if cand.want > 0 && cand.got == 0 && best_sample.got == 0 {
+            false
+        } else {
+            cand.norm_errors < best_sample.norm_errors
+        };
+        if better {
+            best_sample = cand;
             best_t3 = cand_t3;
             best_adj = cand_adj;
         }
@@ -1470,18 +1609,56 @@ fn tune_onu(ctx: &mut FttrContext, slot: usize) -> bool {
     let eqd_total = ctx.onus[slot].eqd_bits.wrapping_add(best_adj as u32);
     send_burst_length(ctx, onu_id, best_t3);
     send_ranging_time(ctx, onu_id, eqd_total);
-    log_info(&format!(
-        "onu={onu_id} SN={} receiver tuned, errors {before} -> {best} (preamble {best_t3}, EqD +{best_adj})",
-        ctx.onus[slot].sn
-    ));
-    best <= FTTR_TUNE_MAX_ERRORS
+
+    // If a different non-zero candidate won on a 120ms sample, confirm on the same
+    // 450ms window as `before` so logs and pass/fail thresholds share an exact scale.
+    let final_sample = if (best_t3 != orig_t3 || best_adj != orig_adj)
+        && best_sample.norm_errors > 0
+        && !ctx.lease_lost
+    {
+        ctx.clock.sleep_us(5000);
+        sample_upstream_errors(ctx, FTTR_TUNE_VERIFY_MS)
+    } else {
+        best_sample
+    };
+    if ctx.lease_lost {
+        return false;
+    }
+
+    let ok = final_sample.norm_errors <= FTTR_TUNE_MAX_ERRORS;
+    if ok || final_sample.norm_errors < before.norm_errors {
+        log_info(&format!(
+            "onu={onu_id} SN={} receiver tuned, errors {} -> {} (norm/450ms, bursts {}/{}, bip {}, preamble {best_t3}, EqD +{best_adj})",
+            ctx.onus[slot].sn,
+            before.norm_errors,
+            final_sample.norm_errors,
+            final_sample.got,
+            final_sample.want,
+            final_sample.bip
+        ));
+    } else {
+        log_err(&format!(
+            "onu={onu_id} SN={} receiver tune no improvement, errors {} -> {} (norm/450ms, bursts {}/{}, bip {}, preamble {best_t3}, EqD +{best_adj})",
+            ctx.onus[slot].sn,
+            before.norm_errors,
+            final_sample.norm_errors,
+            final_sample.got,
+            final_sample.want,
+            final_sample.bip
+        ));
+    }
+    ok
 }
 
 pub fn olt_relock_reset(ctx: &mut FttrContext) {
     ctx.relocks = 0;
+    ctx.relocks_since_sync = 0;
+    ctx.relock_cap_logged = false;
     ctx.relock_mono = 0;
     ctx.relock_wait = 0;
     ctx.bringup_mono = 0;
+    ctx.relight_fail_streak = 0;
+    ctx.lease_recover_streak = 0;
     ctx.tune_mono = 0;
     ctx.tune_wait = 0;
     for o in &mut ctx.onus {
@@ -1515,6 +1692,16 @@ fn relock(ctx: &mut FttrContext, slot: usize, mono_now: i64, check_backoff: bool
     {
         return false;
     }
+    if ctx.relocks_since_sync >= FTTR_MAX_RELOCKS_UNSYNCED {
+        if !ctx.relock_cap_logged {
+            ctx.relock_cap_logged = true;
+            log_err(&format!(
+                "onu={} SN={} reached unsynced laser restart cap ({FTTR_MAX_RELOCKS_UNSYNCED}); keeping laser on without further relock restarts until OMCI sync or rescan",
+                ctx.onus[slot].onu_id, ctx.onus[slot].sn
+            ));
+        }
+        return false;
+    }
     if check_backoff
         && !bringup
         && ctx.relock_mono > 0
@@ -1523,6 +1710,7 @@ fn relock(ctx: &mut FttrContext, slot: usize, mono_now: i64, check_backoff: bool
         return false;
     }
     ctx.relocks = ctx.relocks.saturating_add(1);
+    ctx.relocks_since_sync = ctx.relocks_since_sync.saturating_add(1);
     ctx.relock_mono = mono_now;
     let mut wait = if ctx.relock_wait > 0 {
         ctx.relock_wait.saturating_mul(2)
@@ -1536,11 +1724,13 @@ fn relock(ctx: &mut FttrContext, slot: usize, mono_now: i64, check_backoff: bool
     }
     ctx.drift_disturbed = true;
     log_err(&format!(
-        "onu={} SN={} no clean receiver setting, restarting laser ({}/{}, next backoff {}s{})",
+        "onu={} SN={} no clean receiver setting, restarting laser ({}/{}, unsynced {}/{}, next backoff {}s{})",
         ctx.onus[slot].onu_id,
         ctx.onus[slot].sn,
         ctx.relocks,
         max_relocks,
+        ctx.relocks_since_sync,
+        FTTR_MAX_RELOCKS_UNSYNCED,
         wait,
         if bringup { ", waived during bring-up" } else { "" }
     ));
@@ -1551,8 +1741,25 @@ fn relock(ctx: &mut FttrContext, slot: usize, mono_now: i64, check_backoff: bool
             onu_offline(ctx, i);
         }
     }
-    let _ = olt_set_laser(ctx, false);
-    ctx.schedule_relight(FTTR_RELOCK_MS);
+    match olt_set_laser(ctx, false) {
+        Ok(()) => {
+            ctx.schedule_relight(FTTR_RELOCK_MS);
+        }
+        Err(rc) => {
+            // If both laser-off paths failed and the kernel lease must expire as
+            // the safety net, wait past the lease window instead of immediately
+            // overriding it after 300ms.
+            let delay_ms = if ctx.lease_expire_forced {
+                (FTTR_LASER_LEASE_MS as i64).saturating_add(1000)
+            } else {
+                FTTR_RELOCK_MS.max(1000)
+            };
+            log_err(&format!(
+                "relock laser-off returned -{rc}; deferring relight attempt by {delay_ms}ms"
+            ));
+            ctx.schedule_relight(delay_ms);
+        }
+    }
     true
 }
 
@@ -1735,7 +1942,33 @@ pub fn olt_relight_complete(ctx: &mut FttrContext) {
     if !ctx.hw_ready || !ctx.cfg.enabled || !ctx.bosa.calibrated {
         return;
     }
-    let _ = olt_set_laser(ctx, true);
+    match olt_set_laser(ctx, true) {
+        Ok(()) => {
+            ctx.relight_fail_streak = 0;
+            ctx.lease_recover_streak = 0;
+            ctx.idle_ticks = 0;
+            let now = ctx.mono_sec();
+            boost_discovery(ctx, now);
+            ctx.force_rescan = true;
+            ctx.request_poll_in(500);
+        }
+        Err(rc) => {
+            ctx.relight_fail_streak = ctx.relight_fail_streak.saturating_add(1);
+            if ctx.relight_fail_streak <= FTTR_MAX_RELIGHT_RETRIES {
+                let shift = (ctx.relight_fail_streak - 1).min(5) as u32;
+                let backoff_ms = (1000i64 << shift).min(30_000);
+                log_err(&format!(
+                    "relight laser-on failed (-{rc}, attempt {}/{FTTR_MAX_RELIGHT_RETRIES}); retrying in {backoff_ms}ms",
+                    ctx.relight_fail_streak
+                ));
+                ctx.schedule_relight(backoff_ms);
+            } else {
+                log_err(&format!(
+                    "relight laser-on failed (-{rc}) after {FTTR_MAX_RELIGHT_RETRIES} attempts; holding laser off until laser_on/rescan/reload"
+                ));
+            }
+        }
+    }
 }
 
 pub fn olt_drop_onus(ctx: &mut FttrContext) {
@@ -1747,15 +1980,46 @@ pub fn olt_drop_onus(ctx: &mut FttrContext) {
 }
 
 pub fn olt_laser_lease_lost(ctx: &mut FttrContext) {
-    let relight = ctx.laser_on;
+    let relight = ctx.laser_on || ctx.lease_expire_forced;
     olt_drop_onus(ctx);
     let _ = olt_set_laser(ctx, false);
+    // Always disarm and clear `lease_lost` after handling a lease expiry so the
+    // 1 Hz lease timer never re-enters `olt_laser_lease_lost` in a tight loop.
+    lease_disarm(ctx);
+    ctx.lease_lost = false;
+    ctx.lease_expire_forced = false;
+    ctx.laser_on = false;
     if !relight || !ctx.hw_ready || !ctx.cfg.enabled || !ctx.bosa.calibrated {
         return;
     }
-    olt_relock_reset(ctx);
-    log_info("switching the 1490nm laser on again");
-    ctx.schedule_relight(FTTR_RELOCK_MS);
+    ctx.lease_recover_streak = ctx.lease_recover_streak.saturating_add(1);
+    if ctx.lease_recover_streak > FTTR_MAX_LEASE_RECOVERS {
+        log_err(&format!(
+            "laser lease recovery cap ({FTTR_MAX_LEASE_RECOVERS}) reached; keeping laser off until laser_on/reload"
+        ));
+        return;
+    }
+    let delay_ms = match ctx.lease_recover_streak {
+        1 => FTTR_RELOCK_MS,
+        2 => 2_000,
+        3 => 5_000,
+        4 => 10_000,
+        _ => 30_000,
+    };
+    ctx.relocks = 0;
+    ctx.relock_mono = 0;
+    ctx.relock_wait = 0;
+    ctx.bringup_mono = 0;
+    ctx.tune_mono = 0;
+    ctx.tune_wait = 0;
+    for o in &mut ctx.onus {
+        o.omci_relocks = 0;
+    }
+    log_info(&format!(
+        "switching the 1490nm laser on again (lease recovery {}/{}, delay {}ms)",
+        ctx.lease_recover_streak, FTTR_MAX_LEASE_RECOVERS, delay_ms
+    ));
+    ctx.schedule_relight(delay_ms);
 }
 
 fn watch_upstream(ctx: &mut FttrContext, mono_now: i64, mask_changed: &mut bool) {
@@ -2244,9 +2508,16 @@ fn drain_ploamu(ctx: &mut FttrContext, mask_changed: &mut bool, garbled: &mut u3
                 && (ctx.relock_mono <= 0
                     || mono_now.saturating_sub(ctx.relock_mono) > FTTR_RELOCK_REJOIN_SEC)
             {
-                ctx.bringup_mono = mono_now;
-                if ctx.relocks > 0 && mono_now.saturating_sub(ctx.relock_mono) >= ctx.relock_wait {
-                    ctx.relocks = 0;
+                // Do not re-open the zero-backoff bring-up window once we already
+                // exhausted the unsynced laser-restart cap without ever reaching
+                // OMCI_SYNCED (prevents endless laser-flap storms on incompatible ONUs).
+                if ctx.relocks_since_sync < FTTR_MAX_RELOCKS_UNSYNCED {
+                    ctx.bringup_mono = mono_now;
+                    if ctx.relocks > 0
+                        && mono_now.saturating_sub(ctx.relock_mono) >= ctx.relock_wait
+                    {
+                        ctx.relocks = 0;
+                    }
                 }
             }
             ctx.garbled_streak = 0;

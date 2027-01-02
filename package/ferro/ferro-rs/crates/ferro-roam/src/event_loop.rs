@@ -194,6 +194,14 @@ fn discover_hostapd_nodes(
     discover_hostapd_nodes_with(ubus, engine, sub_objs, nl, &ifname_to_index)
 }
 
+/// Compute `poll(2)` timeout in milliseconds from the earliest timer deadline.
+/// Bounded to `[50, 5000]` ms so idle periods do not wake every 1s when no timer is due sooner.
+pub(crate) fn compute_poll_timeout_ms(now_ms: u64, next_deadline_ms: u64) -> c_int {
+    next_deadline_ms.saturating_sub(now_ms).clamp(50, 5000) as c_int
+}
+
+type RrmNrCache = BTreeMap<(String, u32), Vec<[String; 3]>>;
+
 /// Poll all registered local `hostapd.*` nodes (`get_clients`, `get_status`, `rrm_nr_get_own`,
 /// `nl80211` station/survey refresh, `rrm_nr_set`) and run roaming decisions.
 ///
@@ -203,6 +211,7 @@ fn poll_local_nodes_tick(
     ubus: &mut UbusClient,
     engine: &mut RoamEngine,
     nl: &mut Nl80211Client,
+    last_pushed_nrs: &mut RrmNrCache,
     now_ms: u64,
 ) {
     let node_names: Vec<String> = engine.local_nodes.keys().cloned().collect();
@@ -325,9 +334,17 @@ fn poll_local_nodes_tick(
     }
 
     // Pass 2: Push synchronized neighbor reports (`rrm_nr_set`) and execute steering decisions.
-    push_synchronized_rrm_nrs_and_steer(ubus, engine, &node_names, now_ms, &ifname_to_index);
+    push_synchronized_rrm_nrs_and_steer_cached(
+        ubus,
+        engine,
+        &node_names,
+        now_ms,
+        &ifname_to_index,
+        last_pushed_nrs,
+    );
 }
 
+#[cfg(test)]
 pub(crate) fn push_synchronized_rrm_nrs_and_steer<F>(
     ubus: &mut UbusClient,
     engine: &mut RoamEngine,
@@ -337,6 +354,35 @@ pub(crate) fn push_synchronized_rrm_nrs_and_steer<F>(
 ) where
     F: Fn(&str) -> u32,
 {
+    let mut cache = RrmNrCache::new();
+    push_synchronized_rrm_nrs_and_steer_cached(
+        ubus,
+        engine,
+        node_names,
+        now_ms,
+        live_ifindex_fn,
+        &mut cache,
+    );
+}
+
+pub(crate) fn push_synchronized_rrm_nrs_and_steer_cached<F>(
+    ubus: &mut UbusClient,
+    engine: &mut RoamEngine,
+    node_names: &[String],
+    now_ms: u64,
+    live_ifindex_fn: &F,
+    last_pushed_nrs: &mut RrmNrCache,
+) where
+    F: Fn(&str) -> u32,
+{
+    // Prune cache entries whose node disappeared or whose hostapd ubus obj_id changed (restart).
+    last_pushed_nrs.retain(|(name, oid), _| {
+        engine
+            .local_nodes
+            .get(name)
+            .is_some_and(|ln| ln.obj_id == *oid)
+    });
+
     for name in node_names {
         let Some((obj_id, ssid, self_usable)) = engine.local_nodes.get(name).map(|ln| {
             (
@@ -353,6 +399,8 @@ pub(crate) fn push_synchronized_rrm_nrs_and_steer<F>(
         };
 
         // 5. Push neighbor reports to hostapd (`rrm_nr_set`), strictly filtering `link_usable`
+        //    and skipping redundant ubus writes when the effective NR list is unchanged.
+        let cache_key = (name.clone(), obj_id);
         if self_usable && !ssid.is_empty() {
             let mut nrs: Vec<[String; 3]> = Vec::new();
             for (other_name, other) in &engine.local_nodes {
@@ -379,9 +427,20 @@ pub(crate) fn push_synchronized_rrm_nrs_and_steer<F>(
                 }
             }
             if !nrs.is_empty() {
-                let refs: Vec<&[String; 3]> = nrs.iter().collect();
-                let _ = ubus.invoke_id(obj_id, "rrm_nr_set", &build_rrm_nr_set_args(&refs));
+                if last_pushed_nrs.get(&cache_key) != Some(&nrs) {
+                    let refs: Vec<&[String; 3]> = nrs.iter().collect();
+                    if ubus
+                        .invoke_id(obj_id, "rrm_nr_set", &build_rrm_nr_set_args(&refs))
+                        .is_ok()
+                    {
+                        last_pushed_nrs.insert(cache_key, nrs);
+                    }
+                }
+            } else {
+                last_pushed_nrs.remove(&cache_key);
             }
+        } else {
+            last_pushed_nrs.remove(&cache_key);
         }
 
         // 6. Execute roaming / band-steering decision tick
@@ -539,6 +598,7 @@ pub fn run_daemon(root: &Path, ubus_sock: Option<&Path>) -> io::Result<()> {
     let mut ubus = UbusClient::connect(sock_path)?;
     let (usteer_obj_id, _) = ubus.add_object(&usteer_object_spec())?;
     let mut sub_objs: BTreeMap<u32, String> = BTreeMap::new();
+    let mut last_pushed_nrs: RrmNrCache = BTreeMap::new();
 
     let mut nl = Nl80211Client::new();
     let mut peer_sock = if !engine.config.local_mode {
@@ -598,7 +658,7 @@ pub fn run_daemon(root: &Path, ubus_sock: Option<&Path>) -> io::Result<()> {
         let next_deadline = next_local_tick_ms
             .min(next_remote_tick_ms)
             .min(next_discover_ms);
-        let timeout_ms = next_deadline.saturating_sub(now).clamp(50, 1000) as c_int;
+        let timeout_ms = compute_poll_timeout_ms(now, next_deadline);
 
         let mut pfds = [
             pollfd {
@@ -681,7 +741,7 @@ pub fn run_daemon(root: &Path, ubus_sock: Option<&Path>) -> io::Result<()> {
         }
 
         if now >= next_local_tick_ms {
-            poll_local_nodes_tick(&mut ubus, &mut engine, &mut nl, now);
+            poll_local_nodes_tick(&mut ubus, &mut engine, &mut nl, &mut last_pushed_nrs, now);
             let step = engine.config.local_sta_update.max(500) as u64;
             next_local_tick_ms = now + step;
         }

@@ -11,6 +11,7 @@ import { SMART_TUNING_API } from './wifi-smart.js';
 import { PRESETS, checkAntiPingPong, clampNum, createPrecisionRailSlider } from './roaming-helpers.js';
 
 const dot = (tone) => h('span', { class: `status-dot ${tone ? `is-${tone}` : ''}`.trim() });
+const liveOf = (el) => el?.__ferroLive || el;
 
 export function buildRoamingPane(ctx, {
   data,
@@ -137,26 +138,29 @@ export function buildRoamingPane(ctx, {
   function syncAll() {
     const c5 = slider5g.getState().committedValue;
     const c2 = slider2g.getState().committedValue;
-    const kOn = Boolean(kChk.checked);
-    const vOn = Boolean(vChk.checked);
-    const rOn = Boolean(rChk.checked);
+    const kOn = Boolean(liveOf(kChk).checked);
+    const vOn = Boolean(liveOf(vChk).checked);
+    const rOn = Boolean(liveOf(rChk).checked);
+    const enOn = Boolean(liveOf(enChk).checked);
+    const mldSteerOn = Boolean(liveOf(mldSteerChk).checked);
 
     let matched = null;
     for (const item of pillNodes) {
       const { preset, btn } = item;
+      const liveBtn = liveOf(btn);
       const hit = c5 === preset.rssi5g && c2 === preset.rssi2g && kOn === preset.k && vOn === preset.v && rOn === preset.r;
-      btn.setAttribute('aria-pressed', String(hit));
-      btn.className = `scenario-pill${hit ? ' active' : ''}`;
+      liveBtn.setAttribute('aria-pressed', String(hit));
+      liveBtn.className = `scenario-pill${hit ? ' active' : ''}`;
       if (hit) matched = preset;
     }
     selectedProfile = matched ? matched.id : 'custom';
-    presetDesc.textContent = matched ? matched.desc : '当前为自定义漫游门限与协议组合，点击「保存漫游设置」立即生效。';
+    liveOf(presetDesc).textContent = matched ? matched.desc : '当前为自定义漫游门限与协议组合，点击「保存漫游设置」立即生效。';
     paintAntiPingPong(c5, c2);
 
     const protos = [kOn ? '802.11k' : null, vOn ? '802.11v' : null, (!mloActive && rOn) ? '802.11r' : null].filter(Boolean);
-    patchChildren(summaryStrip, [
-      renderStatTile('漫游引导服务', enChk.checked ? '开启' : '关闭', `所选档位：${matched ? matched.shortLabel : '自定义策略'}`, enChk.checked ? 'ok' : 'neutral'),
-      renderStatTile('5G 优先引导', mldSteerChk.checked ? 'MLO 安全开启' : '未开启', protos.length ? protos.join(' / ') : '基础信号引导', mldSteerChk.checked ? 'ok' : protos.length ? 'info' : 'neutral'),
+    patchChildren(liveOf(summaryStrip), [
+      renderStatTile('漫游引导服务', enOn ? '开启' : '关闭', `所选档位：${matched ? matched.shortLabel : '自定义策略'}`, enOn ? 'ok' : 'neutral'),
+      renderStatTile('5G 优先引导', mldSteerOn ? 'MLO 安全开启' : '未开启', protos.length ? protos.join(' / ') : '基础信号引导', mldSteerOn ? 'ok' : protos.length ? 'info' : 'neutral'),
       renderStatTile('5G 切换阈值', `${c5} dBm`, '低于该强度引导至更优节点或频段', 'info'),
       renderStatTile('2.4G 切换阈值', `${c2} dBm`, '边缘覆盖门限，防止弱信号粘滞', 'ok'),
     ]);
@@ -171,12 +175,12 @@ export function buildRoamingPane(ctx, {
       disabled: readOnly,
       onClick: () => {
         // Never implicitly flip enabled switch from OFF to ON
-        kChk.checked = preset.k;
-        vChk.checked = preset.v;
-        rChk.checked = mloActive ? false : preset.r;
+        liveOf(kChk).checked = preset.k;
+        liveOf(vChk).checked = preset.v;
+        liveOf(rChk).checked = mloActive ? false : preset.r;
         slider5g.setCommitted(preset.rssi5g);
         slider2g.setCommitted(preset.rssi2g);
-        offPresetHint.style.display = enChk.checked ? 'none' : 'block';
+        liveOf(offPresetHint).style.display = liveOf(enChk).checked ? 'none' : 'block';
         markRoamDirty();
         syncAll();
       },
@@ -240,12 +244,12 @@ export function buildRoamingPane(ctx, {
       const s2 = slider2g.readStrict();
       if (!s2.valid) return ctx.store.toast('2.4 GHz 漫游阈值需在 -95 到 -40 dBm 之间', 'warn');
 
-      const curR = Boolean(rChk.checked);
+      const curR = Boolean(liveOf(rChk).checked);
       const body = {
-        enabled: Boolean(enChk.checked),
+        enabled: Boolean(liveOf(enChk).checked),
         profile: selectedProfile === 'custom' ? (data.profile || 'balanced') : selectedProfile,
-        ieee80211k: Boolean(kChk.checked),
-        bss_transition: Boolean(vChk.checked),
+        ieee80211k: Boolean(liveOf(kChk).checked),
+        bss_transition: Boolean(liveOf(vChk).checked),
         roam_rssi_5g: s5.committedValue,
         roam_rssi_2g: s2.committedValue,
         roam_rssi_threshold: String(s5.committedValue),
@@ -253,16 +257,17 @@ export function buildRoamingPane(ctx, {
       if (mloActive) body.ieee80211r = false;
       else if (roam11rModeInit === 'auto' && curR === rInit) body.roam_11r_mode = 'auto';
       else body.ieee80211r = curR;
-      if (fdbChk) body.fdb_evict_enabled = Boolean(fdbChk.checked);
-      if (autoDisChk) body.auto_disassoc_imminent = Boolean(autoDisChk.checked);
-      if (localChk) body.local_mode = Boolean(localChk.checked);
+      if (fdbChk) body.fdb_evict_enabled = Boolean(liveOf(fdbChk).checked);
+      if (autoDisChk) body.auto_disassoc_imminent = Boolean(liveOf(autoDisChk).checked);
+      if (localChk) body.local_mode = Boolean(liveOf(localChk).checked);
 
-      const curMldSteer = Boolean(mldSteerChk.checked);
+      const curMldSteer = Boolean(liveOf(mldSteerChk).checked);
       const shouldPostMldSteer = smartAvailable && curMldSteer !== mldSteerBaseline;
-      if (saveBtn.disabled) return;
+      const liveSaveBtn = liveOf(saveBtn);
+      if (liveSaveBtn.disabled) return;
       const rev = getRoamRev();
-      saveBtn.disabled = true;
-      saveBtn.textContent = '应用中…';
+      liveSaveBtn.disabled = true;
+      liveSaveBtn.textContent = '应用中…';
       onBusyStart();
       try {
         const res = await ctx.api.post('/api/wireless/roaming', body, { timeoutMs: 60000 });
@@ -284,19 +289,29 @@ export function buildRoamingPane(ctx, {
           paintPartialRetry(msg, curMldSteer);
           return;
         }
-        clearEl(partialErrSlot);
+        clearEl(liveOf(partialErrSlot));
         mldSteerBaseline = curMldSteer;
-        ctx.store.toast(pending ? '无缝漫游策略已提交，待确认' : '无缝漫游与 5G 优先引导已保存并生效', pending ? 'warn' : 'ok');
+        const txTimeout = Number(res?.rollback_timeout_s || res?.tx?.rollback_timeout_s || 90);
+        const pendingMsg = txTimeout >= 120
+          ? `无缝漫游策略已提交（含 5GHz DFS 雷达检测约 60 秒），请在 ${txTimeout} 秒内确认保留`
+          : `无缝漫游策略已提交，请在 ${txTimeout} 秒内确认保留`;
+        ctx.store.toast(pending ? pendingMsg : '无缝漫游与 5G 优先引导已保存并生效', pending ? 'warn' : 'ok', pending ? 6000 : 3500);
         if (rev === getRoamRev()) {
           clearRoamDirty();
           await onReloadRoamOnly();
         }
       } catch (err) {
-        ctx.store.toast(`保存失败：${err?.message || err}`, 'danger');
+        if (err && Number(err.status) === 0) {
+          ctx.store.toast('无线正在重载，重连后将自动恢复待确认状态…', 'warn', 6000);
+          Promise.resolve(ctx.store?.refreshTxStatus?.()).catch(() => {});
+        } else {
+          ctx.store.toast(`保存失败：${err?.message || err}`, 'danger');
+        }
       } finally {
         onBusyEnd();
-        saveBtn.disabled = readOnly;
-        saveBtn.textContent = '保存漫游设置';
+        const btnNow = liveOf(saveBtn);
+        btnNow.disabled = readOnly;
+        btnNow.textContent = '保存漫游设置';
       }
     },
   },

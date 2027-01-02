@@ -273,17 +273,19 @@ fn group1_rejects_awk_backslash_rce_and_dns_injection() {
     let mut cfg = IpsecGwConfig::default();
 
     // Literal two-char `\n` (`0x5c 0x6e`) that bypassed old `has_control_chars` and triggered awk -v RCE!
-    cfg.cn_dns = r"223.5.5.5\ndhcp-script=/tmp/x".to_string();
+    cfg.cn_dns = vec![r"223.5.5.5\ndhcp-script=/tmp/x".to_string()];
     assert!(validate_config(&cfg).is_err());
     assert!(save_config(root.path(), &cfg).is_err());
     assert!(!root.exists("/etc/config/ipsec_gw"));
 
     // Real newline injection
-    cfg.cn_dns = "223.5.5.5\ndhcp-script=/tmp/x".to_string();
+    cfg.cn_dns = vec!["223.5.5.5".to_string(), "dhcp-script=/tmp/x".to_string()];
+    assert!(validate_config(&cfg).is_err());
+    cfg.cn_dns = vec!["223.5.5.5\ndhcp-script=/tmp/x".to_string()];
     assert!(validate_config(&cfg).is_err());
 
     // Malicious overseas_dns with globs, commas, backslash, non-IP
-    cfg.cn_dns = "223.5.5.5".to_string();
+    cfg.cn_dns = vec!["223.5.5.5".to_string()];
     for bad in [
         "1.1.1.1 *",
         "8.8.8.8\\ndhcp-script=/tmp/pwn",
@@ -402,7 +404,7 @@ fn group1_rejects_poisoned_or_truncated_remote_feeds_without_mutating_live_files
     poisoned_domains.push_str("dhcp-script=/tmp/evil.sh\n");
     assert!(build_full_cn_domains(
         &poisoned_domains,
-        IpAddr::V4(Ipv4Addr::new(223, 5, 5, 5)),
+        &[IpAddr::V4(Ipv4Addr::new(223, 5, 5, 5))],
         MIN_DOMAINS_FULL_COUNT
     )
     .is_err());
@@ -410,7 +412,7 @@ fn group1_rejects_poisoned_or_truncated_remote_feeds_without_mutating_live_files
     // Compact list below floor (50)
     assert!(build_compact_cn_domains(
         "a.com\nb.com\n",
-        IpAddr::V4(Ipv4Addr::new(223, 5, 5, 5)),
+        &[IpAddr::V4(Ipv4Addr::new(223, 5, 5, 5))],
         MIN_DOMAINS_COMPACT_COUNT
     )
     .is_err());
@@ -774,7 +776,7 @@ fn group3_global_mode_never_loops_cn_dns_and_dynamic_nft_honors_all_uci_options(
     cfg.mss = 1200;
     cfg.block_dot = false;
     cfg.force_overseas_ipv4 = false;
-    cfg.cn_dns = "223.6.6.6".to_string();
+    cfg.cn_dns = vec!["223.6.6.6".to_string()];
     save_config(root.path(), &cfg).unwrap();
 
     let runner = MockCmdRunner::new();
@@ -1657,7 +1659,7 @@ fn group5_dot_853_ordered_after_china_bypasses_ipv6_dns_filtered_and_compact_cna
     }
     let (rendered_conf, count) = build_compact_cn_domains(
         &raw_list,
-        IpAddr::V4(Ipv4Addr::new(223, 5, 5, 5)),
+        &[IpAddr::V4(Ipv4Addr::new(223, 5, 5, 5))],
         MIN_DOMAINS_COMPACT_COUNT,
     )
     .expect("shipped cn-domains-compact.list must build cleanly");
@@ -1943,7 +1945,7 @@ vps: #3, ESTABLISHED, IKEv2, cccc_i* dddd_r
     // 4. Policy rule withdraw/restore & DNS fail-open/restore never break saved UCI or dns.pre.json!
     let root = TempSysroot::new("g7_failopen_ops");
     let mut cfg = IpsecGwConfig::default();
-    cfg.cn_dns = "223.5.5.5".to_string();
+    cfg.cn_dns = vec!["223.5.5.5".to_string()];
     cfg.overseas_dns = vec!["10.250.0.1".to_string(), "1.1.1.1".to_string()];
     assert_eq!(tunnel_peer_v4(&cfg), Some(Ipv4Addr::new(10, 250, 0, 1)));
     assert!(is_tunnel_subnet_ip("10.250.0.1", &cfg));
@@ -2977,3 +2979,173 @@ vps: #2, ESTABLISHED, IKEv2, aaaa_i* bbbb_r
     assert!(filter.batch_has_external_event(&nl_route(24, 254, Some(12))));
 }
 
+#[test]
+fn pr23_multi_ip_cn_dns_dual_stack_lists_global_nft_and_failopen() {
+    let root = TempSysroot::new("pr23_multi_cndns");
+
+    // 1. UCI scalar (space + comma separated IPv4 + IPv6) & UCI list form both load cleanly
+    root.write(
+        "/etc/config/ipsec_gw",
+        "config ipsec_gw 'main'\n\
+         \toption enabled '0'\n\
+         \toption route_mode 'global'\n\
+         \toption cn_dns '223.5.5.5, 119.29.29.29 2400:3200::1'\n\
+         \toption overseas_dns '1.1.1.1 8.8.8.8'\n",
+    );
+    let loaded = load_config(root.path()).unwrap();
+    assert_eq!(
+        loaded.cn_dns,
+        vec![
+            "223.5.5.5".to_string(),
+            "119.29.29.29".to_string(),
+            "2400:3200::1".to_string(),
+        ]
+    );
+    assert!(validate_config(&loaded).is_ok());
+
+    // UCI `list cn_dns` form also parses and splits comma/space items
+    root.write(
+        "/etc/config/ipsec_gw",
+        "config ipsec_gw 'main'\n\
+         \tlist cn_dns '223.5.5.5'\n\
+         \tlist cn_dns '119.29.29.29,2400:3200::1'\n",
+    );
+    let from_list = load_config(root.path()).unwrap();
+    assert_eq!(from_list.cn_dns, loaded.cn_dns);
+
+    // Empty / missing cn_dns falls back to DEFAULT_CN_DNS
+    root.write("/etc/config/ipsec_gw", "config ipsec_gw 'main'\n\toption cn_dns ''\n");
+    let def_loaded = load_config(root.path()).unwrap();
+    assert_eq!(def_loaded.cn_dns, vec!["223.5.5.5".to_string()]);
+
+    // Validation rejects empty Vec, >8 entries, and injection payloads
+    let mut bad_empty = IpsecGwConfig::default();
+    bad_empty.cn_dns = Vec::new();
+    assert!(validate_config(&bad_empty).is_err());
+
+    let mut bad_many = IpsecGwConfig::default();
+    bad_many.cn_dns = (1..=9).map(|i| format!("223.5.5.{i}")).collect();
+    assert!(validate_config(&bad_many).is_err());
+
+    let mut bad_inj = IpsecGwConfig::default();
+    bad_inj.cn_dns = vec!["223.5.5.5".to_string(), "119.29.29.29;id".to_string()];
+    assert!(validate_config(&bad_inj).is_err());
+
+    // 2. Compact & full CN domain builders emit server=/ lines for EVERY cn_dns IP and reject empty slice
+    let dnss = vec![
+        IpAddr::V4(Ipv4Addr::new(223, 5, 5, 5)),
+        IpAddr::V4(Ipv4Addr::new(119, 29, 29, 29)),
+        IpAddr::V6("2400:3200::1".parse().unwrap()),
+    ];
+    let (compact, cnt) = build_compact_cn_domains("baidu.com\nqq.com\n", &dnss, 2).unwrap();
+    assert_eq!(cnt, 2);
+    for expected in [
+        "server=/cn/223.5.5.5\n",
+        "server=/cn/119.29.29.29\n",
+        "server=/cn/2400:3200::1\n",
+        "server=/baidu.com/223.5.5.5\n",
+        "server=/baidu.com/119.29.29.29\n",
+        "server=/baidu.com/2400:3200::1\n",
+        "server=/qq.com/2400:3200::1\n",
+    ] {
+        assert!(compact.contains(expected), "missing {expected} in:\n{compact}");
+    }
+    assert!(build_compact_cn_domains("baidu.com\n", &[], 1).is_err());
+
+    let (full, fcnt) = build_full_cn_domains(
+        "server=/taobao.com/114.114.114.114\nserver=/jd.com/114.114.114.114\n",
+        &dnss,
+        2,
+    )
+    .unwrap();
+    assert_eq!(fcnt, 2);
+    assert!(full.contains("server=/taobao.com/223.5.5.5\n"));
+    assert!(full.contains("server=/taobao.com/2400:3200::1\n"));
+    assert!(build_full_cn_domains("server=/taobao.com/114.114.114.114\n", &[], 1).is_err());
+
+    // 3. Global mode managed & custom nft rulesets exempt ALL IPv4 & IPv6 cn_dns in output chain
+    let managed = render_managed_nft_ruleset(root.path(), &loaded, &[], &[]);
+    assert!(managed.contains("ip daddr 223.5.5.5 return"), "{managed}");
+    assert!(managed.contains("ip daddr 119.29.29.29 return"), "{managed}");
+    assert!(managed.contains("ip6 daddr 2400:3200::1 return"), "{managed}");
+
+    let custom_tpl = "table inet ipsec_gw {\n    chain output {\n        type route hook output priority mangle; policy accept;\n    }\n}\n";
+    let custom = render_custom_nft_ruleset(custom_tpl, &loaded, &[], &[]);
+    assert!(custom.contains("ip daddr 223.5.5.5 return"), "{custom}");
+    assert!(custom.contains("ip daddr 119.29.29.29 return"), "{custom}");
+    assert!(custom.contains("ip6 daddr 2400:3200::1 return"), "{custom}");
+
+    // 4. Fail-open DNS writes all non-tunnel cn_dns servers and drops tunnel-subnet IPs
+    root.write("/etc/config/dhcp", "config dnsmasq\n\toption noresolv '1'\n");
+    let mut fo_cfg = loaded.clone();
+    fo_cfg.cn_dns = vec![
+        "10.250.0.1".to_string(),
+        "223.5.5.5".to_string(),
+        "2400:3200::1".to_string(),
+    ];
+    let r = MockCmdRunner::new();
+    apply_failopen_dns_state(root.path(), &fo_cfg, &r).unwrap();
+    let dhcp = UciPackage::load(root.path(), "dhcp").unwrap();
+    assert_eq!(dhcp.get("@dnsmasq[0]", "noresolv"), Some("0"));
+    assert_eq!(
+        dhcp.get_list("@dnsmasq[0]", "server"),
+        vec!["223.5.5.5", "2400:3200::1"]
+    );
+
+    // 5. Status JSON serializes space-joined cn_dns
+    save_config(root.path(), &loaded).unwrap();
+    let st = status_json_with(root.path(), &r).unwrap();
+    assert_eq!(
+        st.get_str("cn_dns"),
+        Some("223.5.5.5 119.29.29.29 2400:3200::1")
+    );
+}
+
+#[test]
+fn issue25_geoip_only_updates_nft_sets_without_touching_dnsmasq_or_requiring_ipsec_enabled() {
+    let root = TempSysroot::new("issue25_geoip_only");
+    // No /etc/config/ipsec_gw and no /etc/ipsec-gw/enabled — pure mihomo/direct_offload user!
+    root.write("/etc/ipsec-gw/geoip_cn.nft", "# EMPTY_PLACEHOLDER\n");
+    root.write("/etc/ipsec-gw/geoip6_cn.nft", "# EMPTY_PLACEHOLDER6\n");
+    root.write("/etc/ipsec-gw/dnsmasq.d/10-cn-domains.conf", "# UNTOUCHED_DNS\n");
+
+    let mut good_v4 = String::new();
+    for i in 0..1050u32 {
+        good_v4.push_str(&format!("1.{}.{}.0/24\n", i / 256, i % 256));
+    }
+    let mut good_v6 = String::new();
+    for i in 0..250u32 {
+        good_v6.push_str(&format!(
+            "apnic|CN|ipv6|2400:{:x}::|32|20240101|allocated\n",
+            i + 1
+        ));
+    }
+    let runner = MockCmdRunner::new();
+    runner.set_fetch_payload("china_ip_list.txt", &good_v4);
+    runner.set_fetch_payload("delegated-apnic-latest", &good_v6);
+
+    let msg = lists::update_geoip_only_with(root.path(), true, false, &runner).unwrap();
+    assert!(msg.contains("geoip_v4=1050"), "{msg}");
+    assert!(msg.contains("geoip_v6=250"), "{msg}");
+    assert!(root.read("/etc/ipsec-gw/geoip_cn.nft").contains("1.0.0.0/24"));
+    assert!(root.read("/etc/ipsec-gw/geoip6_cn.nft").contains("2400:1::/32"));
+    assert_eq!(
+        root.read("/etc/ipsec-gw/dnsmasq.d/10-cn-domains.conf"),
+        "# UNTOUCHED_DNS\n"
+    );
+    assert!(
+        !runner.called("dnsmasq"),
+        "geoip-only must NEVER restart or touch dnsmasq"
+    );
+
+    // Reject conflicting --dns-only + --geoip-only CLI flags
+    let rc = run_cli(&[
+        "ferro-ipsec".into(),
+        "update".into(),
+        "--dns-only".into(),
+        "--geoip-only".into(),
+        "--root".into(),
+        root.path().to_string_lossy().into_owned(),
+    ]);
+    assert_ne!(rc, 0);
+}

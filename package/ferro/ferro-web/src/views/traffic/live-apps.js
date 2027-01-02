@@ -307,53 +307,56 @@ export async function renderLiveAppsPane(ctx, readOnly, onJumpL7, queueMeta) {
     };
 
     const runtimeOn = Boolean(data?.oaf_runtime_stats_present || apps.length);
-    patchChildren(pane, [
-      renderMetricStrip([
-        renderStatTile('活跃应用', String(apps.length), totBytes > 0 ? `累计 ${fmtBytes(totBytes)}` : `命中 ${fmtCount(totHits)} 次`, apps.length ? 'info' : 'neutral'),
-        renderStatTile('识别模式', data?.heavy_software_dpi_enabled == null ? '未上报' : data.heavy_software_dpi_enabled ? '深度应用识别' : '轻量特征识别', runtimeOn ? '已收到识别数据' : '等待活跃流量', runtimeOn ? 'ok' : 'neutral'),
-        renderStatTile('自定义优先级规则', String(overrides.length), cats.size ? `识别出 ${cats.size} 个应用分类` : '策略变更即时同步流表', overrides.length ? 'warn' : 'neutral'),
-      ], { cols: 3, className: 'traffic-strip' }),
-      renderCard(
-        cardHead('实时活跃应用分布', renderBadge(runtimeOn ? 'ok' : 'muted', `${apps.length} 项活跃`, runtimeOn), h('span', { class: 'mono t-caption t-muted' }, '实时自动同步')),
-        h('div', { class: 'stack' }, shareBar, h('div', { class: 'traffic-filters apps-filter-grid' }, searchIn, catSel, sort, count), wall)
-      ),
-      renderCard(
-        cardHead('主流应用快捷流控', renderBadge('muted', '点击即可调优优先级或限速'), renderButton('多选终端应用策略 →', 'btn-sm btn-ghost', () => onJumpL7(null))),
-        featuredGrid
-      ),
-      renderCard(
-        cardHead('应用队列优先级与限速规则', renderBadge('muted', `${overrides.length} 条`),
-          renderButton('+ 添加规则', 'btn-sm btn-primary', () => openOverrideModal(ctx, { app: null, existing: null, apps, queueMeta, onDone: load, readOnly }), { disabled: readOnly })),
-        renderDataTable([
-          {
-            key: 'app_id', label: '目标应用',
-            render: (r) => {
-              const id = clean(r.app_id);
-              const disp = clean(r.app_name) || nameById.get(id) || nameById.get(id.toLowerCase()) || id;
-              return h('div', { class: 'row app-tbl-cell' }, renderOverviewAppIcon(disp, 0, 28), h('div', null, h('strong', null, disp), /^\d+$/.test(id) ? h('div', { class: 'mono hint' }, `#${id}`) : null));
-            },
+    const kpiStrip = renderMetricStrip([
+      renderStatTile('活跃应用', String(apps.length), totBytes > 0 ? `累计 ${fmtBytes(totBytes)}` : `命中 ${fmtCount(totHits)} 次`, apps.length ? 'info' : 'neutral'),
+      renderStatTile('识别模式', data?.heavy_software_dpi_enabled == null ? '未上报' : data.heavy_software_dpi_enabled ? '深度应用识别' : '轻量特征识别', runtimeOn ? '已收到识别数据' : '等待活跃流量', runtimeOn ? 'ok' : 'neutral'),
+      renderStatTile('自定义优先级规则', String(overrides.length), cats.size ? `识别出 ${cats.size} 个应用分类` : '策略变更即时同步流表', overrides.length ? 'warn' : 'neutral'),
+    ], { cols: 3, className: 'traffic-strip' });
+    kpiStrip.setAttribute('data-key', 'apps-kpi');
+    const distCard = renderCard(
+      cardHead('实时活跃应用分布', renderBadge(runtimeOn ? 'ok' : 'muted', `${apps.length} 项活跃`, runtimeOn), h('span', { class: 'mono t-caption t-muted' }, '实时自动同步')),
+      h('div', { class: 'stack' }, shareBar, h('div', { class: 'traffic-filters apps-filter-grid' }, searchIn, catSel, sort, count), wall)
+    );
+    distCard.setAttribute('data-key', 'apps-dist');
+    const featuredCard = renderCard(
+      cardHead('主流应用快捷流控', renderBadge('muted', '点击即可调优优先级或限速'), renderButton('多选终端应用策略 →', 'btn-sm btn-ghost', () => onJumpL7(null))),
+      featuredGrid
+    );
+    featuredCard.setAttribute('data-key', 'apps-featured');
+    const ovCard = renderCard(
+      cardHead('应用队列优先级与限速规则', renderBadge('muted', `${overrides.length} 条`),
+        renderButton('+ 添加规则', 'btn-sm btn-primary', () => openOverrideModal(ctx, { app: null, existing: null, apps, queueMeta, onDone: load, readOnly }), { disabled: readOnly })),
+      renderDataTable([
+        {
+          key: 'app_id', label: '目标应用',
+          render: (r) => {
+            const id = clean(r.app_id);
+            const disp = clean(r.app_name) || nameById.get(id) || nameById.get(id.toLowerCase()) || id;
+            return h('div', { class: 'row app-tbl-cell' }, renderOverviewAppIcon(disp, 0, 28), h('div', null, h('strong', null, disp), /^\d+$/.test(id) ? h('div', { class: 'mono hint' }, `#${id}`) : null));
           },
-          { key: 'action', label: '管控动作', render: (r) => renderBadge(r.action === 'block' ? 'danger' : r.action === 'ignore' ? 'muted' : 'info', r.action === 'block' ? '阻断' : r.action === 'ignore' ? '放行纠偏' : '队列 / 限速') },
-          { key: 'queue', label: '目标队列', render: (r) => { const q = resolveOvQueue(r); return q ? renderBadge('muted', q) : h('span', { class: 'hint' }, '默认'); } },
-          {
-            key: 'limits', label: '带宽上限',
-            render: (r) => r.action !== 'rate_limit' ? h('span', { class: 'hint' }, '--')
-              : h('span', { class: 'mono' }, (!r.upload_bit_s && !r.download_bit_s) ? '仅调整队列优先级' : `↓${r.download_bit_s ? fmtBitRate(r.download_bit_s) : '不限'} / ↑${r.upload_bit_s ? fmtBitRate(r.upload_bit_s) : '不限'}`),
+        },
+        { key: 'action', label: '管控动作', render: (r) => renderBadge(r.action === 'block' ? 'danger' : r.action === 'ignore' ? 'muted' : 'info', r.action === 'block' ? '阻断' : r.action === 'ignore' ? '放行纠偏' : '队列 / 限速') },
+        { key: 'queue', label: '目标队列', render: (r) => { const q = resolveOvQueue(r); return q ? renderBadge('muted', q) : h('span', { class: 'hint' }, '默认'); } },
+        {
+          key: 'limits', label: '带宽上限',
+          render: (r) => r.action !== 'rate_limit' ? h('span', { class: 'hint' }, '--')
+            : h('span', { class: 'mono' }, (!r.upload_bit_s && !r.download_bit_s) ? '仅调整队列优先级' : `↓${r.download_bit_s ? fmtBitRate(r.download_bit_s) : '不限'} / ↑${r.upload_bit_s ? fmtBitRate(r.upload_bit_s) : '不限'}`),
+        },
+        {
+          key: 'ops', label: '操作', align: 'right',
+          render: (r) => {
+            const id = clean(r.app_id);
+            const disp = clean(r.app_name) || nameById.get(id) || nameById.get(id.toLowerCase()) || id;
+            const rmBtn = renderButton('移除', 'btn-sm btn-danger', (ev) => confirmRemoveOverride(r, disp, ev?.currentTarget || rmBtn.__ferroLive || rmBtn), { disabled: readOnly });
+            return h('div', { class: 'row row-end' },
+              renderButton('编辑', 'btn-sm', () => openOverrideModal(ctx, { app: apps.find((a) => String(a.appId) === id || a.shortName.toLowerCase() === id.toLowerCase()) || null, existing: r, apps, queueMeta, onDone: load, readOnly }), { disabled: readOnly }),
+              rmBtn);
           },
-          {
-            key: 'ops', label: '操作', align: 'right',
-            render: (r) => {
-              const id = clean(r.app_id);
-              const disp = clean(r.app_name) || nameById.get(id) || nameById.get(id.toLowerCase()) || id;
-              const rmBtn = renderButton('移除', 'btn-sm btn-danger', (ev) => confirmRemoveOverride(r, disp, ev?.currentTarget || rmBtn.__ferroLive || rmBtn), { disabled: readOnly });
-              return h('div', { class: 'row row-end' },
-                renderButton('编辑', 'btn-sm', () => openOverrideModal(ctx, { app: apps.find((a) => String(a.appId) === id || a.shortName.toLowerCase() === id.toLowerCase()) || null, existing: r, apps, queueMeta, onDone: load, readOnly }), { disabled: readOnly }),
-                rmBtn);
-            },
-          },
-        ], overrides, '暂无自定义应用优先级或限速规则，点击上方应用卡片即可一键配置', { rowKey: (r) => String(r.app_id || r.app_name || '') })
-      ),
-    ]);
+        },
+      ], overrides, '暂无自定义应用优先级或限速规则，点击上方应用卡片即可一键配置', { rowKey: (r) => String(r.app_id || r.app_name || '') })
+    );
+    ovCard.setAttribute('data-key', 'apps-overrides');
+    patchChildren(pane, [kpiStrip, distCard, featuredCard, ovCard]);
   }
 
   await load();

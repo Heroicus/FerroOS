@@ -64,7 +64,8 @@ use crate::domains_ops::{
     handle_services_netports, handle_services_routes_get, handle_services_routes_post,
     handle_services_tools_get, handle_services_tools_run, handle_system_backup_status,
     handle_system_cron_get, handle_system_cron_post, handle_system_general_get,
-    handle_system_general_post, handle_system_logs, handle_system_ota_flash,
+    handle_system_general_post, handle_system_logs, handle_system_logs_with_req,
+    handle_system_ota_flash,
     handle_system_ota_upload, handle_system_ota_upload_clear, handle_system_power_action,
     handle_system_processes, handle_system_service_action, handle_system_services_get,
     handle_task_cancel, handle_task_get, handle_tx_ledger, handle_upnp_get, handle_upnp_post,
@@ -3437,11 +3438,11 @@ fn dispatch_rest(
         ("POST", "/api/system/processes") => {
             HttpResponse::error_json(405, "METHOD_NOT_ALLOWED", "use GET for /api/system/processes", req_id)
         }
-        ("GET", "/api/system/logs") => handle_system_logs(sysroot, false, &board),
+        ("GET", "/api/system/logs") => handle_system_logs_with_req(Some(req), sysroot, false, &board),
         ("POST", "/api/system/logs") => {
             HttpResponse::error_json(405, "METHOD_NOT_ALLOWED", "use GET for /api/system/logs", req_id)
         }
-        ("GET", "/api/system/dmesg") => handle_system_logs(sysroot, true, &board),
+        ("GET", "/api/system/dmesg") => handle_system_logs_with_req(Some(req), sysroot, true, &board),
         ("GET", "/api/system/packages/restore") => {
             crate::pkg_mgr::handle_system_packages_restore_get(sysroot, &board)
         }

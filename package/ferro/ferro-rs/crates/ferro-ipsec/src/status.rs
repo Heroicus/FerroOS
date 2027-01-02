@@ -962,7 +962,7 @@ pub fn status_json_with(root: &Path, runner: &dyn CmdRunner) -> Result<JsonValue
         ),
         ("mtu".to_string(), JsonValue::Uint(cfg.mtu as u64)),
         ("mss".to_string(), JsonValue::Uint(cfg.mss as u64)),
-        ("cn_dns".to_string(), JsonValue::Str(cfg.cn_dns)),
+        ("cn_dns".to_string(), JsonValue::Str(cfg.cn_dns.join(" "))),
         ("dns_mode".to_string(), JsonValue::Str(cfg.dns_mode)),
         (
             "overseas_dns".to_string(),

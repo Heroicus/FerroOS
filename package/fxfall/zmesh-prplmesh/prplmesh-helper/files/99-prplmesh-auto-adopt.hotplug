@@ -4,6 +4,12 @@
 [ "$ACTION" = "ifup" ] || exit 0
 [ "$(uci -q get prplmesh.config.auto_adopt 2>/dev/null || echo 0)" = "0" ] && exit 0
 
+if [ -f /etc/config/zmesh ]; then
+	_z_en="$(uci -q get zmesh.global.enabled 2>/dev/null || echo 0)"
+	_z_arch="$(uci -q get zmesh.global.arch_mode 2>/dev/null || echo zmesh_hybrid)"
+	[ "$_z_en" = "1" ] && [ "$_z_arch" != "prplmesh" ] && exit 0
+fi
+
 case "$(uci -q get prplmesh.config.auto_adopt_state 2>/dev/null || echo disabled)" in
 adopted|disabled)
 	exit 0

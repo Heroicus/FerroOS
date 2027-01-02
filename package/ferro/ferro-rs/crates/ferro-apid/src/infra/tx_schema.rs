@@ -354,8 +354,15 @@ pub fn validate_network_uci(
     // Management bridge guard (rejects missing br-lan, empty ports, or 0 wired LAN ports -> 409)
     crate::domains_net::validate_mgmt_bridge_candidate(&doc, sysroot)?;
 
-    // Validate static routes if present
+    // Validate static routes and PPPoE pppd_options if present
     for sec in &doc.sections {
+        if sec.stype == "interface" {
+            if let Some(po) = sec.get_option("pppd_options").filter(|s| !s.trim().is_empty()) {
+                if let Err(msg) = crate::domains_net::validate_pppd_options(po) {
+                    return Err(TxError::validation(msg));
+                }
+            }
+        }
         if sec.stype == "route" || sec.stype == "route6" {
             if let Some(target) = sec.get_option("target") {
                 if !is_valid_ip_or_cidr(target) {
@@ -894,6 +901,10 @@ pub fn validate_pon_uci(files: &[TxFileChange]) -> Result<(), TxError> {
             "xgspon",
             "10gepon_asym",
             "10gepon_sym",
+            // Native rtl9617c-pon tokens: /etc/init.d/pon writes this value straight
+            // into the kernel sysfs serdes attribute, which only accepts these.
+            "epon-d10g",
+            "epon-bi10g",
         ];
         if !VALID_MODES.contains(&mode) {
             return Err(TxError::validation(format!("不支持的 PON 模式 '{mode}'")));
@@ -1129,9 +1140,17 @@ pub fn validate_ipsec_uci(
             }
         }
         if let Some(val) = sec.get("cn_dns").filter(|s| !s.trim().is_empty()) {
-            if val.trim().parse::<IpAddr>().is_err() {
+            let ips: Vec<&str> = val
+                .trim()
+                .split(|c: char| matches!(c, ' ' | '\t' | ','))
+                .filter(|s| !s.is_empty())
+                .collect();
+            if ips.is_empty()
+                || ips.len() > 8
+                || ips.iter().any(|ip| ip.parse::<IpAddr>().is_err())
+            {
                 return Err(TxError::validation(format!(
-                    "ipsec_gw cn_dns DNS 地址无效: '{val}'"
+                    "ipsec_gw cn_dns 须为 1..=8 个有效 IP（空格/逗号分隔）: '{val}'"
                 )));
             }
         }
@@ -1907,6 +1926,61 @@ config host 'vendor_wild'
                 validate_dhcp_uci(&[bad], None).unwrap_err().status,
                 400,
                 "expected 400 for invalid host mac '{bad_mac}'"
+            );
+        }
+    }
+
+    #[test]
+    fn pr15_pon_uci_accepts_native_taurus_epon_modes() {
+        for mode in ["epon-d10g", "epon-bi10g", "10gepon_asym", "10gepon_sym"] {
+            let f = TxFileChange::uci(
+                "pon",
+                "/etc/config/pon",
+                format!("config pon 'main'\n\toption enabled '1'\n\toption mode '{mode}'\n"),
+                0o644,
+            );
+            assert!(validate_pon_uci(&[f]).is_ok(), "mode '{mode}' must pass");
+        }
+        let bad = TxFileChange::uci(
+            "pon",
+            "/etc/config/pon",
+            "config pon 'main'\n\toption mode 'epon-bogus'\n",
+            0o644,
+        );
+        assert_eq!(validate_pon_uci(&[bad]).unwrap_err().status, 400);
+    }
+
+    #[test]
+    fn pr23_ipsec_uci_validates_multi_ip_cn_dns() {
+        for valid in [
+            "223.5.5.5",
+            "223.5.5.5 119.29.29.29",
+            "223.5.5.5, 119.29.29.29, 2400:3200::1",
+            "2001:4860:4860::8888 223.5.5.5 223.6.6.6 119.29.29.29 180.76.76.76 114.114.114.114 1.2.4.8 2400:3200:baba::1",
+        ] {
+            let f = TxFileChange::uci(
+                "ipsec_gw",
+                "/etc/config/ipsec_gw",
+                format!("config ipsec_gw 'main'\n\toption cn_dns '{valid}'\n"),
+                0o600,
+            );
+            assert!(validate_ipsec_uci(&[f], None).is_ok(), "expected ok for '{valid}'");
+        }
+        for invalid in [
+            "not-an-ip",
+            "223.5.5.5, evil;id",
+            "223.5.5.1 223.5.5.2 223.5.5.3 223.5.5.4 223.5.5.5 223.5.5.6 223.5.5.7 223.5.5.8 223.5.5.9",
+        ] {
+            let f = TxFileChange::uci(
+                "ipsec_gw",
+                "/etc/config/ipsec_gw",
+                format!("config ipsec_gw 'main'\n\toption cn_dns '{invalid}'\n"),
+                0o600,
+            );
+            assert_eq!(
+                validate_ipsec_uci(&[f], None).unwrap_err().status,
+                400,
+                "expected 400 for '{invalid}'"
             );
         }
     }

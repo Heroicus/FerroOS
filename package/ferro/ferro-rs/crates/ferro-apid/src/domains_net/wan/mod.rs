@@ -14,5 +14,9 @@ pub use interfaces_get::{handle_wan_interfaces_get, handle_wan_ipv6, handle_wan_
 pub use interfaces_set::{handle_wan_interfaces_set, handle_wan_interfaces_set_with_sysroot};
 pub use iptv::{handle_wan_iptv_get, handle_wan_iptv_set};
 
-pub(crate) use dial::execute_wan_redial;
-pub(crate) use ubus::{fetch_live_ubus_interfaces, parse_firewall_zone_map};
+pub(crate) use dial::{execute_wan_redial, validate_pppd_options};
+pub(crate) use ubus::{
+    collect_preferred_ipv6_prefixes, fetch_live_ubus_interfaces,
+    has_active_static_dhcpv6_companion, parse_firewall_zone_map, pick_preferred_ipv6,
+    pppoe_ipv6_mode_warning, UbusIfaceStatus,
+};

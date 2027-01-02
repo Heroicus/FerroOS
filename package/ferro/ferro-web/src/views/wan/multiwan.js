@@ -93,7 +93,7 @@ export async function renderMultiwanTab(ctx, subRoute = '') {
 
   let disposed = false;
   let readSeq = 0, lineSeq = 0, policySeq = 0, revision = 0, saving = false;
-  let lastPolicy = '', lastRoutes = '';
+  let lastPolicy = '', lastRoutes = '', lastDial = '';
   let uplinkCard = null;
   const draftBadge = h('span', { class: 'badge badge-warn mw-draft', hidden: true }, '未保存');
   const markDirty = () => { policyDirty = true; revision++; draftBadge.hidden = false; };
@@ -202,15 +202,23 @@ export async function renderMultiwanTab(ctx, subRoute = '') {
     if (disposed) return;
     uplinkCard?._updateMode?.(wm, dialLines(multi));
     if (refreshLines) {
-      preserveUiState(dial, () => {
-        renderDialSection({
-          ctx, host: dial, subRoute, dis, multi, multiErr, pol,
-          redialing, switching,
-          getLogLine: () => logLine,
-          setLogLine: (v) => { logLine = v; },
-          redial, loadAll, reloadWithWizard,
+      const dialKey = JSON.stringify([
+        multiErr?.message, !!multiErr, subRoute, dis, pol?.enabled,
+        [...redialing].sort(), [...switching].sort(), logLine,
+        dialLines(multi), multi?.physical_wan_ports,
+      ]);
+      if (dialKey !== lastDial || !dial.firstChild) {
+        preserveUiState(dial, () => {
+          renderDialSection({
+            ctx, host: dial, subRoute, dis, multi, multiErr, pol,
+            redialing, switching,
+            getLogLine: () => logLine,
+            setLogLine: (v) => { logLine = v; },
+            redial, loadAll, reloadWithWizard,
+          });
         });
-      });
+        lastDial = dialKey;
+      }
     }
     const routeCnt = Array.isArray(pol?.custom_routes) ? pol.custom_routes.length : 0;
     routesCountEl.hidden = routeCnt === 0;
@@ -225,10 +233,12 @@ export async function renderMultiwanTab(ctx, subRoute = '') {
       });
       lastRoutes = routesKey;
     }
+    // Split policy structural config from live WAN IP/up telemetry:
+    // live IP/state ticks patch badges & IP fields in place without clearEl(balance) flicker.
     const balanceKey = JSON.stringify([polErr?.message, !!polErr, pol?.enabled, pol?.mode,
       pol?.hash_policy, pol?.sticky_hash, pol?.weights, pol?.nft_active, pol?.isp_routes, pol?.isps,
-      wans.map((w) => [w.iface, w.ip, w.up, w.metric, w.weight])]);
-    if (!policyDirty && !saving && balanceKey !== lastPolicy &&
+      wans.map((w) => [w.iface, w.metric, w.weight])]);
+    if (!policyDirty && !saving && (balanceKey !== lastPolicy || !balance.firstChild) &&
         !(typeof document !== 'undefined' && balance.contains?.(document.activeElement))) {
       clearEl(balance);
       renderBalanceSection({
@@ -240,7 +250,7 @@ export async function renderMultiwanTab(ctx, subRoute = '') {
         getLastPolicy: () => lastPolicy, loadAll, reloadWithWizard, draw,
       });
       lastPolicy = balanceKey;
-    } else if (policyDirty || saving) {
+    } else if (balance.firstChild) {
       patchBalanceLive(balance, wans);
     }
   }

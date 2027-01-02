@@ -381,6 +381,105 @@ pub(super) fn harden_tailscale_init_script(sysroot: Option<&Path>) -> Result<boo
     Ok(true)
 }
 
+/// Detect whether `tailscaled` is running (or configured in `/etc/init.d/tailscale`) in
+/// userspace-networking mode (`--tun=userspace-networking`), where Exit Node egress originates
+/// from local `tailscaled` sockets and bypasses `br-lan` TPROXY rules (Issue #24).
+pub(super) fn detect_tailscale_userspace_mode(sysroot: Option<&Path>, pid: Option<u32>) -> bool {
+    if let Some(p) = pid {
+        let cmdline_path = resolve_path(sysroot, &format!("/proc/{p}/cmdline"));
+        if let Ok(bytes) = fs::read(&cmdline_path) {
+            let text = String::from_utf8_lossy(&bytes);
+            if text.contains("userspace-networking") {
+                return true;
+            }
+            if !text.is_empty() {
+                return false;
+            }
+        }
+    }
+    if let Ok(init_raw) = fs::read_to_string(resolve_path(sysroot, "/etc/init.d/tailscale")) {
+        return init_raw.contains("userspace-networking");
+    }
+    false
+}
+
+/// Deterministic `ip` cleanup commands removing stale Tailscale kernel policy routing rules
+/// (`pref 5210/5230/5250/5270`) and routing `table 52` so stopping Tailscale immediately
+/// restores LAN connectivity without requiring a reboot (Issue #24).
+pub(super) fn build_tailscale_cleanup_ip_cmds() -> Vec<Vec<&'static str>> {
+    vec![
+        vec!["-4", "rule", "del", "pref", "5210"],
+        vec!["-4", "rule", "del", "pref", "5230"],
+        vec!["-4", "rule", "del", "pref", "5250"],
+        vec!["-4", "rule", "del", "pref", "5270"],
+        vec!["-4", "route", "flush", "table", "52"],
+        vec!["-6", "rule", "del", "pref", "5210"],
+        vec!["-6", "rule", "del", "pref", "5230"],
+        vec!["-6", "rule", "del", "pref", "5250"],
+        vec!["-6", "rule", "del", "pref", "5270"],
+        vec!["-6", "route", "flush", "table", "52"],
+    ]
+}
+
+/// Deterministic `nft` cleanup commands targeting ONLY Tailscale-owned chains/tables
+/// (`ts-input`, `ts-forward`, `ts-postrouting`, `inet tailscale`) left behind when
+/// Tailscale ran with `netfilter-mode=on`/`nodivert` (e.g. via SSH) alongside fw4.
+pub(super) fn build_tailscale_cleanup_nft_cmds() -> Vec<Vec<&'static str>> {
+    vec![
+        vec!["delete", "table", "inet", "tailscale"],
+        vec!["flush", "chain", "ip", "filter", "ts-input"],
+        vec!["delete", "chain", "ip", "filter", "ts-input"],
+        vec!["flush", "chain", "ip", "filter", "ts-forward"],
+        vec!["delete", "chain", "ip", "filter", "ts-forward"],
+        vec!["flush", "chain", "ip", "nat", "ts-postrouting"],
+        vec!["delete", "chain", "ip", "nat", "ts-postrouting"],
+        vec!["flush", "chain", "ip6", "filter", "ts-input"],
+        vec!["delete", "chain", "ip6", "filter", "ts-input"],
+        vec!["flush", "chain", "ip6", "filter", "ts-forward"],
+        vec!["delete", "chain", "ip6", "filter", "ts-forward"],
+        vec!["flush", "chain", "ip6", "nat", "ts-postrouting"],
+        vec!["delete", "chain", "ip6", "nat", "ts-postrouting"],
+    ]
+}
+
+/// Scrub leftover Tailscale netfilter chains (used when enforcing `netfilter-mode=off`
+/// or tearing down Tailscale). Never touches OpenWrt `table inet fw4` or `ferro_tproxy`.
+fn cleanup_tailscale_nft_only_live() {
+    for args in build_tailscale_cleanup_nft_cmds() {
+        let _ = run_clean_status_timeout("nft", &args, 3_000);
+    }
+}
+
+/// Full post-stop kernel cleanup for Tailscale (Issue #24):
+/// 1. Runs `tailscaled --cleanup` when `tailscaled` is no longer running.
+/// 2. Purges stale `ip -4/-6 rule` (`5210/5230/5250/5270`) and flushes `table 52`.
+/// 3. Purges stale Tailscale `ts-input`/`ts-forward`/`ts-postrouting`/`inet tailscale` nft state.
+/// 4. Re-asserts active `ferro_tproxy` `pref 1000` rules so LAN proxy traffic recovers immediately.
+pub(super) fn cleanup_tailscale_kernel_state_live(run_daemon_cleanup: bool) {
+    if run_daemon_cleanup && !is_tailscaled_running(None) {
+        if let Some(daemon) =
+            first_existing_path(None, &["/usr/sbin/tailscaled", "/usr/bin/tailscaled"])
+        {
+            let _ = run_clean_status_timeout(&daemon, &["--cleanup"], 5_000);
+        }
+    }
+    for args in build_tailscale_cleanup_ip_cmds() {
+        // Loop up to 4 times per pref in case duplicate rules accumulated across restarts.
+        let is_rule_del = args.get(1) == Some(&"rule") && args.get(2) == Some(&"del");
+        if is_rule_del {
+            for _ in 0..4 {
+                if run_clean_status_timeout("ip", &args, 3_000).is_err() {
+                    break;
+                }
+            }
+        } else {
+            let _ = run_clean_status_timeout("ip", &args, 3_000);
+        }
+    }
+    cleanup_tailscale_nft_only_live();
+    super::proxy::reconcile_active_tproxy_rules_live();
+}
+
 pub(super) fn is_tailscaled_running(sysroot: Option<&Path>) -> bool {
     let proc_root = resolve_path(sysroot, "/proc");
     super::shared::scan_proc_for_names(&proc_root, &["tailscaled"]).is_some()
@@ -1093,11 +1192,15 @@ pub(super) fn restore_tailscale_on_boot(sysroot: Option<&Path>) {
     if let Err(e) = reconcile_tailscale_fw4(None, pref.effective_netfilter_mode() == "off") {
         append_tailscale_boot_log(&format!("tailscale fw4 reconcile failed: {e}"));
     }
+    if pref.effective_netfilter_mode() == "off" {
+        cleanup_tailscale_nft_only_live();
+    }
     if let Err(e) = ensure_tailscale_running(None, false) {
         append_tailscale_boot_log(&format!("tailscale daemon start failed: {e}"));
     }
     if !super::proxy::has_default_route(None) {
         append_tailscale_boot_log("WAN default route not ready; deferring tailscale up prefs");
+        super::proxy::reconcile_active_tproxy_rules_live();
         return;
     }
     let args = build_tailscale_up_args(&pref, None);
@@ -1126,6 +1229,7 @@ pub(super) fn restore_tailscale_on_boot(sysroot: Option<&Path>) {
             let _ = crate::live_hw::run_cmd_capture_timeout(&bin, &set_refs, 5_000);
         }
     }
+    super::proxy::reconcile_active_tproxy_rules_live();
 }
 
 /// Restore user-enabled FRPC client on boot or after `restore-user-packages` reinstalls `frpc`.
@@ -1317,13 +1421,23 @@ pub(super) fn handle_tailscale_post(
                 if init_exists {
                     let _ = run_clean_status_timeout("/etc/init.d/tailscale", &["stop"], 8_000);
                 }
+                stop_by_pidfile_or_proc("/var/run/tailscaled.pid", &["tailscaled"]);
+                cleanup_tailscale_kernel_state_live(true);
             }
             "logout" => {
                 if let Err(e) = run_clean_status_timeout(&bin, &["logout"], 8_000) {
                     return Err(HttpResponse::error_json(500, "SERVICE_CONTROL_ERROR", &e, req_id));
                 }
+                if init_exists {
+                    let _ = run_clean_status_timeout("/etc/init.d/tailscale", &["stop"], 8_000);
+                }
+                stop_by_pidfile_or_proc("/var/run/tailscaled.pid", &["tailscaled"]);
+                cleanup_tailscale_kernel_state_live(true);
             }
             "save" | "start" | "restart" => {
+                if pref.effective_netfilter_mode() == "off" {
+                    cleanup_tailscale_nft_only_live();
+                }
                 let _ = ensure_tailscale_running(None, action == "restart");
                 let args = build_tailscale_up_args(&pref, auth_key_arg.as_deref());
                 let arg_refs: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
@@ -1408,6 +1522,7 @@ pub(super) fn handle_tailscale_post(
                         }
                     }
                 }
+                super::proxy::reconcile_active_tproxy_rules_live();
             }
             _ => {}
         }
@@ -2209,6 +2324,81 @@ mod tests {
         assert!(!fw2.contains("ferro_ts_wan_udp"), "{fw2}");
         assert!(fw2.contains("config zone 'lan'"), "{fw2}");
         assert!(fw2.contains("config zone 'wan'"), "{fw2}");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn issue24_tailscale_cleanup_plans_and_userspace_mode_detection() {
+        // 1. Cleanup IP plan covers all 4 Tailscale policy prefs (v4 + v6) and table 52 flush
+        let ip_cmds = build_tailscale_cleanup_ip_cmds();
+        for expected in [
+            vec!["-4", "rule", "del", "pref", "5210"],
+            vec!["-4", "rule", "del", "pref", "5230"],
+            vec!["-4", "rule", "del", "pref", "5250"],
+            vec!["-4", "rule", "del", "pref", "5270"],
+            vec!["-4", "route", "flush", "table", "52"],
+            vec!["-6", "rule", "del", "pref", "5270"],
+            vec!["-6", "route", "flush", "table", "52"],
+        ] {
+            assert!(ip_cmds.contains(&expected), "missing cleanup cmd {expected:?}");
+        }
+
+        // 2. Cleanup nft plan targets ONLY Tailscale chains/table and NEVER touches fw4 or ferro_tproxy
+        let nft_cmds = build_tailscale_cleanup_nft_cmds();
+        assert!(nft_cmds.contains(&vec!["delete", "table", "inet", "tailscale"]));
+        assert!(nft_cmds.contains(&vec!["delete", "chain", "ip", "filter", "ts-forward"]));
+        assert!(nft_cmds.contains(&vec!["delete", "chain", "ip6", "filter", "ts-forward"]));
+        assert!(nft_cmds.contains(&vec!["delete", "chain", "ip", "nat", "ts-postrouting"]));
+        assert!(!nft_cmds.iter().any(|c| c.contains(&"fw4") || c.contains(&"ferro_tproxy")));
+
+        // 3. Userspace mode detection reads /proc/<pid>/cmdline first, then /etc/init.d/tailscale
+        let dir = make_sysroot("ts_userspace_detect");
+        fs::create_dir_all(dir.join("proc/7001")).unwrap();
+        fs::write(
+            dir.join("proc/7001/cmdline"),
+            b"/usr/sbin/tailscaled\0--tun=userspace-networking\0--port\041641\0",
+        )
+        .unwrap();
+        assert!(detect_tailscale_userspace_mode(Some(&dir), Some(7001)));
+
+        fs::create_dir_all(dir.join("proc/7002")).unwrap();
+        fs::write(
+            dir.join("proc/7002/cmdline"),
+            b"/usr/sbin/tailscaled\0--port\041641\0",
+        )
+        .unwrap();
+        assert!(!detect_tailscale_userspace_mode(Some(&dir), Some(7002)));
+
+        fs::create_dir_all(dir.join("etc/init.d")).unwrap();
+        fs::write(
+            dir.join("etc/init.d/tailscale"),
+            "procd_set_param command /usr/sbin/tailscaled --tun=userspace-networking\n",
+        )
+        .unwrap();
+        assert!(detect_tailscale_userspace_mode(Some(&dir), None));
+
+        // 4. GET ?app=tailscale exposes userspace_mode & active TPROXY coexistence fields
+        fs::create_dir_all(dir.join("usr/sbin")).unwrap();
+        fs::write(dir.join("usr/sbin/tailscale"), b"stub").unwrap();
+        fs::write(dir.join("proc/7001/comm"), "tailscaled\n").unwrap();
+        fs::create_dir_all(dir.join("proc/7100")).unwrap();
+        fs::write(dir.join("proc/7100/comm"), "mihomo\n").unwrap();
+        fs::create_dir_all(dir.join("etc/ferro")).unwrap();
+        fs::write(
+            dir.join("etc/ferro/proxy-mihomo.json"),
+            r#"{"enabled":true,"mode":"tproxy","tproxy_port":7893}"#,
+        )
+        .unwrap();
+        let resp = super::super::catalog::handle_app_config_get(
+            &super::super::shared::make_get("app=tailscale"),
+            Some(&dir),
+            &crate::snapshot::BoardCapabilities::g100s_17n3(),
+        );
+        let body = String::from_utf8_lossy(&resp.body);
+        assert!(body.contains(r#""userspace_mode":true"#), "{body}");
+        assert!(body.contains(r#""tproxy_active":true"#), "{body}");
+        assert!(body.contains(r#""tproxy_app":"mihomo""#), "{body}");
 
         let _ = fs::remove_dir_all(&dir);
     }

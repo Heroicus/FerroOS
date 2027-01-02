@@ -151,8 +151,9 @@ export function mkTabs(its, cur, lbl, onPick) {
   );
   const sync = (id) => {
     for (const [k, b] of mp) {
-      b.className = `subtab${k === id ? ' active' : ''}`;
-      b.setAttribute('aria-selected', String(k === id));
+      const live = b.__ferroLive || b;
+      live.className = `subtab${k === id ? ' active' : ''}`;
+      live.setAttribute('aria-selected', String(k === id));
     }
   };
   return { el, sync };
@@ -170,7 +171,7 @@ export function mkPills(items, cur, onPick) {
           type: 'button',
           class: `scenario-pill${cur === id ? ' active' : ''}`,
           onClick: () => {
-            for (const [k, n] of m) n.className = `scenario-pill${k === id ? ' active' : ''}`;
+            for (const [k, n] of m) (n.__ferroLive || n).className = `scenario-pill${k === id ? ' active' : ''}`;
             onPick(id);
           },
         },

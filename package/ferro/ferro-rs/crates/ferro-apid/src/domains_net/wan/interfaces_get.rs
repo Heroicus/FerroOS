@@ -19,7 +19,10 @@ use super::super::shared::{
     build_read_receipt, canonical_uci_ref, parse_uci_file, parse_uci_str, read_sys_str,
     write_board_header, UciSection,
 };
-use super::ubus::{fetch_live_ubus_interfaces, parse_firewall_zone_map};
+use super::ubus::{
+    fetch_live_ubus_interfaces, has_active_static_dhcpv6_companion, parse_firewall_zone_map,
+    pick_preferred_ipv6, pppoe_ipv6_mode_warning,
+};
 
 pub fn handle_wan_interfaces_get(
     sysroot: Option<&Path>,
@@ -121,15 +124,22 @@ fn write_iface_entry(
         ubus_ip.or(live_ipv4).or(cfg_ip)
     }
     .unwrap_or_default();
-    let ipv6addr = ubus_st
-        .and_then(|u| u.ipv6_addresses.first().cloned())
-        .or_else(|| {
-            sec.and_then(|s| s.opt("ip6addr"))
-                .filter(|s| !s.is_empty())
-                .map(|s| s.to_string())
-        })
-        .or(live_ipv6)
-        .unwrap_or_default();
+    let cfg_ip6 = sec
+        .and_then(|s| s.opt("ip6addr"))
+        .filter(|s| !s.is_empty());
+    let mut ipv6_cands: Vec<&str> = Vec::new();
+    if let Some(u) = ubus_st {
+        for addr in &u.ipv6_addresses {
+            ipv6_cands.push(addr.as_str());
+        }
+    }
+    if let Some(c6) = cfg_ip6 {
+        ipv6_cands.push(c6);
+    }
+    if let Some(ref l6) = live_ipv6 {
+        ipv6_cands.push(l6.as_str());
+    }
+    let ipv6addr = pick_preferred_ipv6(ipv6_cands, true);
     let ipv6_prefixes: Vec<String> = ubus_st.map(|u| u.ipv6_pd.clone()).unwrap_or_default();
     let ipv6_pd = ipv6_prefixes.join(", ");
     let cfg_gw = sec
@@ -315,7 +325,16 @@ fn write_iface_entry(
     w.kv_str("reqaddress", sec.and_then(|s| s.opt("reqaddress")).unwrap_or(""));
     w.kv_str("hostname", sec.and_then(|s| s.opt("hostname")).unwrap_or(""));
     w.kv_str("service", sec.and_then(|s| s.opt("service")).unwrap_or(""));
-    w.kv_str("ipv6", sec.and_then(|s| s.opt("ipv6")).unwrap_or(""));
+    let cfg_ipv6 = sec.and_then(|s| s.opt("ipv6")).unwrap_or("");
+    let has_v6_companion = !is_dynamic && has_active_static_dhcpv6_companion(net_doc, name);
+    let ipv6_mode_warning = if is_dynamic {
+        String::new()
+    } else {
+        pppoe_ipv6_mode_warning(proto, cfg_ipv6, has_v6_companion, name)
+    };
+    w.kv_str("ipv6", cfg_ipv6);
+    w.kv_bool("has_v6_companion", has_v6_companion);
+    w.kv_str("ipv6_mode_warning", &ipv6_mode_warning);
     w.kv_str("keepalive", sec.and_then(|s| s.opt("keepalive")).unwrap_or(""));
     w.kv_str("ac", sec.and_then(|s| s.opt("ac")).unwrap_or(""));
     w.kv_str("pppd_options", sec.and_then(|s| s.opt("pppd_options")).unwrap_or(""));
@@ -614,8 +633,8 @@ pub(super) fn render_wan_ipv6(
         let iface_managed = is_system_managed_iface(&net_doc, sysroot, &sec.name, Some(&sec.name));
         let ubus_st = ubus_map.get(&sec.name);
         let ipv6addr = ubus_st
-            .and_then(|u| u.ipv6_addresses.first().map(String::as_str))
-            .unwrap_or("");
+            .map(|u| pick_preferred_ipv6(u.ipv6_addresses.iter().map(String::as_str), true))
+            .unwrap_or_default();
         let prefixes: &[String] = ubus_st.map(|u| u.ipv6_pd.as_slice()).unwrap_or(&[]);
         w.begin_obj();
         w.kv_str("name", &sec.name);
@@ -624,7 +643,7 @@ pub(super) fn render_wan_ipv6(
         w.kv_str("ip6assign", sec.opt("ip6assign").unwrap_or("60"));
         w.kv_bool("managed", iface_managed);
         w.kv_bool("dynamic", false);
-        w.kv_str("ipv6addr", ipv6addr);
+        w.kv_str("ipv6addr", &ipv6addr);
         w.kv_str("ipv6_pd", &prefixes.join(", "));
         w.key_arr("ipv6_prefixes");
         for pfx in prefixes {
@@ -650,11 +669,10 @@ pub(super) fn render_wan_ipv6(
         } else {
             "dhcpv6"
         };
-        let ipv6addr = ubus_st
-            .ipv6_addresses
-            .first()
-            .map(String::as_str)
-            .unwrap_or("");
+        let ipv6addr = pick_preferred_ipv6(
+            ubus_st.ipv6_addresses.iter().map(String::as_str),
+            true,
+        );
         w.begin_obj();
         w.kv_str("name", uname);
         w.kv_str("proto", proto);
@@ -662,7 +680,7 @@ pub(super) fn render_wan_ipv6(
         w.kv_str("ip6assign", "");
         w.kv_bool("managed", true);
         w.kv_bool("dynamic", true);
-        w.kv_str("ipv6addr", ipv6addr);
+        w.kv_str("ipv6addr", &ipv6addr);
         w.kv_str("ipv6_pd", &ubus_st.ipv6_pd.join(", "));
         w.key_arr("ipv6_prefixes");
         for pfx in &ubus_st.ipv6_pd {

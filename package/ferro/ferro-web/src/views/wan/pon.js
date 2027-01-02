@@ -73,6 +73,7 @@ export async function renderPonTab(ctx, subRoute = '') {
     if (paneHost.firstChild !== curPane) {
       clearEl(paneHost);
       paneHost.appendChild(curPane);
+      if (activeTab === 'diag' && curPon) renderPonDiagPane(ctx, diagHost, curPon, { dis, onRefreshAll: loadAll });
     }
   };
   syncTabs();
@@ -91,7 +92,19 @@ export async function renderPonTab(ctx, subRoute = '') {
     ctrl.abort();
   };
 
-  function paintLive(pon) {
+  let lastLiveSig = '';
+  const ponLiveSig = (p) => {
+    try {
+      return JSON.stringify(p, (k, v) => (k === 'seq' || k === 'ts' || k === 'timestamp' ? undefined : v));
+    } catch (_) {
+      return '';
+    }
+  };
+
+  function paintLive(pon, force = false) {
+    const sig = ponLiveSig(pon);
+    if (!force && sig && sig === lastLiveSig && heroHost.firstChild) return;
+    lastLiveSig = sig;
     const st = renderPonTelemetry(ctx, heroHost, pon, {
       dis,
       onEnabledChanged: (v) => { curEn = v; },

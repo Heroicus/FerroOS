@@ -20,8 +20,8 @@ import { assertWirelessOk } from './shared/receipts.js';
 import { openSafetyConfirmModal } from './fttr-safety-modal.js';
 import {
   buildFlatHardwareTiles, buildFttrHeroMeta, buildOpticalGauge, collectConflictStacks, fmtNum,
-  hasOltDiag, onuStatus, onuStatusTone, opticalHealthTone, readOltMetrics, renderFttrTopologyStrip,
-  resolveFttrHeroSummary,
+  hasOltDiag, isOnuOmciReady, onuStatus, onuStatusTone, opticalHealthTone, readOltMetrics,
+  renderFttrTopologyStrip, resolveFttrHeroSummary,
 } from './fttr-telemetry.js';
 import { renderFttrBatchToolbar } from './fttr-batch-bar.js';
 import { openSubOntConsole, isOltRxUnsupported, fmtOltRxText } from './subont-drawer.js';
@@ -196,10 +196,29 @@ export async function renderFttrTab(ctx, opts = {}) {
           ? alrt('warn', '开机自启已开启 · FTTR 服务当前未运行', h('div', { class: 'spread', style: { flexWrap: 'wrap', gap: '10px', marginTop: '6px' } }, h('span', null, '当前配置保留了开机自启，但后台主控尚未启动。'), actBtn('stop', '彻底停用 FTTR 服务', 'btn-sm btn-danger', isReplay)))
           : null;
 
+    const isExperimentalHw = cap.support_tier === 'experimental_uni56'
+      || /experimental/i.test(String(cap.support_tier || ''))
+      || /experimental/i.test(String(data?.receipt?.support || ''));
+    const expBanner = isExperimentalHw
+      ? alrt(
+          'info',
+          'FTTR 下行硬件支持（实验性）',
+          cap.user_facing_note
+            || '当前机型的 ZX279201 下行光口与跨品牌从猫 OMCI 适配处于实验性支持阶段；从猫仅在完成 OMCI 建链后才进入「在线已桥接」并转发业务。'
+        )
+      : null;
+
     const jumpTopo = opts.onSwitchTab ? () => opts.onSwitchTab('topo') : (ctx.store?.navigate ? () => ctx.store.navigate('wireless/mesh') : null);
     const heroCard = crd(
-      cardHead(h('div', { class: 'row', style: { gap: '8px', flexWrap: 'wrap' } }, h('h3', null, '1490nm 激光主控与全屋光路读数'), bdg(hs.tone, h('span', { class: 'row', style: { gap: '6px' } }, dot(hs.dotTone), hs.text))), headerActions),
+      cardHead(
+        h('div', { class: 'row', style: { gap: '8px', flexWrap: 'wrap' } },
+          h('h3', null, '1490nm 激光主控与全屋光路读数'),
+          isExperimentalHw ? bdg('warn', '实验性硬件支持') : null,
+          bdg(hs.tone, h('span', { class: 'row', style: { gap: '6px' } }, dot(hs.dotTone), hs.text))),
+        headerActions
+      ),
       h('div', { class: 'stack', style: { gap: '12px' } },
+        expBanner,
         stateBanner,
         renderFttrTopologyStrip(m, onlineCnt, totalCnt, onus),
         h('div', { class: 'fttr-hero-grid' }, buildOpticalGauge(rxDbm, txDbm, m.rxSupported), buildFttrHeroMeta(m, onlineCnt, totalCnt, jumpTopo)))
@@ -222,8 +241,17 @@ export async function renderFttrTab(ctx, opts = {}) {
       }
     });
 
+    const bridgedCnt = onus.filter((r) => r?.online && !r?.blocked && isOnuOmciReady(r)).length;
+    const o5PendingCnt = onus.filter((r) => r?.online && !r?.blocked && !isOnuOmciReady(r)).length;
+    const onuHeadBadgeTone = bridgedCnt > 0 ? 'ok' : o5PendingCnt > 0 ? 'warn' : (onlineCnt > 0 ? 'ok' : 'muted');
+    const onuHeadBadgeLabel = o5PendingCnt > 0 && bridgedCnt === 0
+      ? `${o5PendingCnt} 台 O5 待 OMCI 建链`
+      : bridgedCnt > 0 && o5PendingCnt > 0
+        ? `${bridgedCnt} 台已桥接 · ${o5PendingCnt} 台待 OMCI`
+        : `${onlineCnt} 台在线`;
+
     const onuHead = cardHead(
-      h('div', { class: 'row', style: { gap: '8px' } }, h('h3', null, `下挂从光猫设备列表 (${totalCnt})`), bdg(onlineCnt > 0 ? 'ok' : 'muted', `${onlineCnt} 台在线`)),
+      h('div', { class: 'row', style: { gap: '8px' } }, h('h3', null, `下挂从光猫设备列表 (${totalCnt})`), bdg(onuHeadBadgeTone, onuHeadBadgeLabel)),
       rescanBtn
     );
 

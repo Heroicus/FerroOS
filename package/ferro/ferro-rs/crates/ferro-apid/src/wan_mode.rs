@@ -234,6 +234,17 @@ impl UciSection {
     }
 
     pub(crate) fn set_option(&mut self, key: &str, val: &str) {
+        // UCI forbids mixing `list <key>` and `option <key>` in the same section:
+        // remove any conflicting `list <key>` entries (e.g. OpenWrt `list ipaddr '192.168.1.1/24'`)
+        // before setting the scalar option, preserving the original position when replacing a list.
+        let first_list_pos = self.entries.iter().position(|e| {
+            matches!(e, UciEntry::List { key: k, .. } if k == key)
+        });
+        if first_list_pos.is_some() {
+            self.entries.retain(|e| {
+                !matches!(e, UciEntry::List { key: k, .. } if k == key)
+            });
+        }
         for e in &mut self.entries {
             if let UciEntry::Option {
                 key: k,
@@ -248,12 +259,13 @@ impl UciSection {
                 }
             }
         }
-        let insert_idx = self
-            .entries
-            .iter()
-            .rposition(|e| !matches!(e, UciEntry::Raw(r) if r.trim().is_empty()))
-            .map(|i| i + 1)
-            .unwrap_or(self.entries.len());
+        let insert_idx = first_list_pos.unwrap_or_else(|| {
+            self.entries
+                .iter()
+                .rposition(|e| !matches!(e, UciEntry::Raw(r) if r.trim().is_empty()))
+                .map(|i| i + 1)
+                .unwrap_or(self.entries.len())
+        });
         self.entries.insert(
             insert_idx,
             UciEntry::Option {

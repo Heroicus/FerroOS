@@ -46,6 +46,77 @@ use crate::infra::sys::is_live_openwrt_sysroot;
 
 static TX_MUTEX: Mutex<()> = Mutex::new(());
 
+/// Extended confirmation window (seconds) for wireless transactions whose active or staged
+/// 5 GHz radio requires 60-second DFS CAC (channels 52–144, or 160 MHz spanning UNII-1/2A).
+pub const DFS_TX_TIMEOUT_SECS: u64 = 180;
+
+/// Return `true` iff any enabled 5 GHz `wifi-device` in `wireless_raw` requires DFS CAC
+/// on radio restart (direct DFS channels 52–144, 160 MHz on channels 36–64 / auto, or
+/// 80/160 MHz auto channel selection).
+pub(crate) fn wireless_uci_needs_dfs_cac(wireless_raw: &str) -> bool {
+    let sections = crate::infra::uci::parse_uci_str(wireless_raw);
+    for sec in sections.iter().filter(|s| s.stype == "wifi-device") {
+        if sec.opt_bool("disabled", false) {
+            continue;
+        }
+        let band = sec.opt("band").unwrap_or("").trim().to_ascii_lowercase();
+        let hwmode = sec.opt("hwmode").unwrap_or("").trim().to_ascii_lowercase();
+        let ch_raw = sec.opt("channel").unwrap_or("").trim().to_ascii_lowercase();
+        let ch_num = ch_raw.parse::<u16>().ok();
+        let is_5g = matches!(band.as_str(), "5g" | "5gh")
+            || hwmode == "11a"
+            || ch_num.is_some_and(|c| c >= 36);
+        if !is_5g {
+            continue;
+        }
+        let ht_up = sec.opt("htmode").unwrap_or("").trim().to_ascii_uppercase();
+        let is_160 = ht_up.ends_with("160");
+        let is_80 = ht_up.ends_with("80");
+        if let Some(ch) = ch_num.filter(|&c| c > 0) {
+            if (52..=144).contains(&ch) {
+                return true;
+            }
+            if is_160 && (36..=64).contains(&ch) {
+                return true;
+            }
+        } else if (ch_raw.is_empty() || ch_raw == "auto" || ch_raw == "0") && (is_160 || is_80) {
+            return true;
+        }
+    }
+    false
+}
+
+fn resolve_bundle_timeout_secs(sysroot: Option<&Path>, bundle: &TxBundle) -> Option<u64> {
+    if bundle.timeout_secs.is_some() {
+        return bundle.timeout_secs;
+    }
+    if !bundle.reload_hooks.contains(&ReloadHook::Wireless) {
+        return None;
+    }
+    for change in &bundle.files {
+        let is_wireless = change.uci_pkg.as_deref() == Some("wireless")
+            || change.path.to_string_lossy().ends_with("/etc/config/wireless");
+        if is_wireless {
+            if let Some(raw) = change
+                .content
+                .as_deref()
+                .and_then(|b| std::str::from_utf8(b).ok())
+            {
+                if wireless_uci_needs_dfs_cac(raw) {
+                    return Some(DFS_TX_TIMEOUT_SECS);
+                }
+            }
+        }
+    }
+    let existing_path = resolve_target_path(sysroot, "/etc/config/wireless");
+    if let Ok(existing_raw) = fs::read_to_string(&existing_path) {
+        if wireless_uci_needs_dfs_cac(&existing_raw) {
+            return Some(DFS_TX_TIMEOUT_SECS);
+        }
+    }
+    None
+}
+
 /// Combined in-process mutex + cross-process `flock(2)` guard on `FERRO_NET_TX_LOCK`.
 /// Field order guarantees kernel `flock` is released BEFORE the in-process mutex.
 pub(crate) struct TxLockGuard {
@@ -921,7 +992,8 @@ where
 
     // 8. Compute monotonic deadlines & spawn NEW detached watchdog BEFORE overwriting manifest.json
     let created_mono_ms = monotonic_ms();
-    let timeout_ms = resolve_tx_timeout_ms(sysroot, bundle.timeout_secs);
+    let requested_timeout_secs = resolve_bundle_timeout_secs(sysroot, bundle);
+    let timeout_ms = resolve_tx_timeout_ms(sysroot, requested_timeout_secs);
     let timeout_secs = (timeout_ms.saturating_add(999) / 1_000).max(1);
     let deadline_mono_ms = created_mono_ms.saturating_add(timeout_ms);
 
@@ -2426,6 +2498,127 @@ config uhttpd 'main'
         );
 
         let _ = confirm_tx(Some(&root), Some(&c.tx_id), Some("net_tx"));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn wireless_uci_dfs_cac_detection_covers_dfs_and_160mhz_channels() {
+        let dfs_160 = "\
+config wifi-device 'radio0'
+\toption band '2g'
+\toption channel '6'
+\toption htmode 'EHT40'
+
+config wifi-device 'radio1'
+\toption band '5g'
+\toption channel '36'
+\toption htmode 'EHT160'
+";
+        assert!(wireless_uci_needs_dfs_cac(dfs_160), "5G ch36 @ 160MHz spans DFS 52-64");
+
+        let dfs_ch52 = "\
+config wifi-device 'radio1'
+\toption band '5g'
+\toption channel '52'
+\toption htmode 'HE80'
+";
+        assert!(wireless_uci_needs_dfs_cac(dfs_ch52), "5G ch52 is DFS");
+
+        let dfs_ch100 = "\
+config wifi-device 'radio1'
+\toption band '5g'
+\toption channel '100'
+\toption htmode 'EHT80'
+";
+        assert!(wireless_uci_needs_dfs_cac(dfs_ch100), "5G ch100 is DFS");
+
+        let non_dfs_149 = "\
+config wifi-device 'radio1'
+\toption band '5g'
+\toption channel '149'
+\toption htmode 'EHT80'
+";
+        assert!(!wireless_uci_needs_dfs_cac(non_dfs_149), "5G ch149 @ 80MHz needs no DFS CAC");
+
+        let non_dfs_36_80 = "\
+config wifi-device 'radio1'
+\toption band '5g'
+\toption channel '36'
+\toption htmode 'EHT80'
+";
+        assert!(!wireless_uci_needs_dfs_cac(non_dfs_36_80), "5G ch36 @ 80MHz stays in non-DFS UNII-1");
+
+        let disabled_dfs = "\
+config wifi-device 'radio1'
+\toption band '5g'
+\toption channel '36'
+\toption htmode 'EHT160'
+\toption disabled '1'
+";
+        assert!(!wireless_uci_needs_dfs_cac(disabled_dfs), "disabled 5G radio skips DFS CAC");
+    }
+
+    #[test]
+    fn commit_timed_tx_extends_wireless_dfs_timeout_to_180s_and_keeps_non_dfs_at_90s() {
+        let root = temp_sysroot("dfs-timeout-180");
+        let wifi_p = root.join("etc/config/wireless");
+
+        // 1. 5GHz ch36 @ EHT160 (DFS CAC ~60s) -> rollback_timeout_s auto-extended to 180s
+        let dfs_wifi = VALID_WIRELESS.to_string();
+        atomic_io::write_atomic_str(&wifi_p, &dfs_wifi, 0o600).unwrap();
+        let dfs_bundle = TxBundle::new("wireless_core")
+            .with_file(TxFileChange::uci(
+                "wireless",
+                "/etc/config/wireless",
+                dfs_wifi.replace("country 'CN'", "country 'PA'"),
+                0o600,
+            ))
+            .with_hook(ReloadHook::Wireless)
+            .with_min_confirm_ms(0);
+        let c_dfs = commit_timed_tx(Some(&root), &dfs_bundle, validate_wireless_uci, || Ok(()))
+            .expect("commit DFS wireless tx");
+        assert_eq!(c_dfs.rollback_timeout_s, DFS_TX_TIMEOUT_SECS);
+        let st_dfs = tx_status(Some(&root));
+        assert_eq!(st_dfs.rollback_timeout_s, DFS_TX_TIMEOUT_SECS);
+        assert!(st_dfs.deadline_remaining_s > 90 && st_dfs.deadline_remaining_s <= DFS_TX_TIMEOUT_SECS);
+        confirm_tx(Some(&root), Some(&c_dfs.tx_id), Some("net_tx")).unwrap();
+
+        // 2. 5GHz ch149 @ EHT80 (no DFS) -> keeps default 90s
+        let non_dfs_wifi = VALID_WIRELESS
+            .replace("option channel '36'", "option channel '149'")
+            .replace("option htmode 'EHT160'", "option htmode 'EHT80'");
+        atomic_io::write_atomic_str(&wifi_p, &non_dfs_wifi, 0o600).unwrap();
+        let non_dfs_bundle = TxBundle::new("wireless_core")
+            .with_file(TxFileChange::uci(
+                "wireless",
+                "/etc/config/wireless",
+                non_dfs_wifi.replace("country 'CN'", "country 'PA'"),
+                0o600,
+            ))
+            .with_hook(ReloadHook::Wireless)
+            .with_min_confirm_ms(0);
+        let c_plain = commit_timed_tx(Some(&root), &non_dfs_bundle, validate_wireless_uci, || Ok(()))
+            .expect("commit non-DFS wireless tx");
+        assert_eq!(c_plain.rollback_timeout_s, ferro_common::tx::DEFAULT_TX_TIMEOUT_SECS);
+        confirm_tx(Some(&root), Some(&c_plain.tx_id), Some("net_tx")).unwrap();
+
+        // 3. Explicit timeout_secs override still takes precedence
+        atomic_io::write_atomic_str(&wifi_p, &dfs_wifi, 0o600).unwrap();
+        let explicit_bundle = TxBundle::new("wireless_core")
+            .with_file(TxFileChange::uci(
+                "wireless",
+                "/etc/config/wireless",
+                dfs_wifi.replace("country 'CN'", "country 'US'"),
+                0o600,
+            ))
+            .with_hook(ReloadHook::Wireless)
+            .with_min_confirm_ms(0)
+            .with_timeout_secs(Some(45));
+        let c_exp = commit_timed_tx(Some(&root), &explicit_bundle, validate_wireless_uci, || Ok(()))
+            .expect("commit explicit timeout tx");
+        assert_eq!(c_exp.rollback_timeout_s, 45);
+        confirm_tx(Some(&root), Some(&c_exp.tx_id), Some("net_tx")).unwrap();
+
         let _ = fs::remove_dir_all(&root);
     }
 }

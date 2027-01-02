@@ -65,18 +65,62 @@ find_radio_ap_section() {
 	return 1
 }
 
+detect_live_hostap_iface() {
+	local rsec="$1" idx="$2" vsec="$3" cand="" ubus_out=""
+	if command -v ubus >/dev/null 2>&1 && command -v jsonfilter >/dev/null 2>&1; then
+		ubus_out="$(ubus call network.wireless status 2>/dev/null || true)"
+		if [ -n "$ubus_out" ]; then
+			cand="$(printf '%s' "$ubus_out" | jsonfilter -e "@.${rsec}.interfaces[@.config.mode='ap'].ifname" 2>/dev/null | head -n 1 || true)"
+			if [ -z "$cand" ]; then
+				cand="$(printf '%s' "$ubus_out" | jsonfilter -e "@.${rsec}.interfaces[0].ifname" 2>/dev/null | head -n 1 || true)"
+			fi
+			if [ -n "$cand" ] && [ -S "/var/run/hostapd/$cand" ]; then
+				echo "$cand"
+				return 0
+			fi
+		fi
+	fi
+	if [ -n "$vsec" ]; then
+		cand="$(uci -q get "wireless.${vsec}.ifname" 2>/dev/null || true)"
+		if [ -n "$cand" ] && [ -S "/var/run/hostapd/$cand" ]; then
+			echo "$cand"
+			return 0
+		fi
+	fi
+	for cand in "phy0.${idx}-ap0" "phy${idx}-ap0" "wlan${idx}"; do
+		if [ -S "/var/run/hostapd/$cand" ]; then
+			echo "$cand"
+			return 0
+		fi
+	done
+	return 1
+}
+
 ensure_wlan_ifnames() {
-	local multi_ap_val="$1" idx=0 rsec vsec ifn list="" stale
+	local multi_ap_val="$1" idx=0 rsec vsec ifn live_ifn="" list="" stale
 	for stale in $(uci show prplmesh 2>/dev/null | sed -n 's/^prplmesh\.\([^.=]*\)=wifi-device$/\1/p'); do
 		uci -q get "wireless.${stale}" >/dev/null 2>&1 || uci -q delete "prplmesh.${stale}" || true
 	done
 	for rsec in $(list_radios); do
-		ifn="wlan$idx"
 		uci -q set "wireless.${rsec}.disabled=0" || true
 
 		vsec="$(find_radio_ap_section "$rsec" || true)"
+		live_ifn="$(detect_live_hostap_iface "$rsec" "$idx" "$vsec" || true)"
+		if [ -n "$live_ifn" ]; then
+			ifn="$live_ifn"
+		else
+			ifn="wlan$idx"
+		fi
 		if [ -n "$vsec" ]; then
-			uci set "wireless.${vsec}.ifname=$ifn"
+			# Preserve stock OpenWrt 25.12 phy*-ap* netdev naming when live hostapd uses it;
+			# only force wlan<N> ifname when no live phy*-ap* socket is present.
+			case "$ifn" in
+			phy*-ap*)
+				;;
+			*)
+				uci set "wireless.${vsec}.ifname=$ifn"
+				;;
+			esac
 			uci set "wireless.${vsec}.wds=1"
 			uci set "wireless.${vsec}.multi_ap=$multi_ap_val"
 			uci set "wireless.${vsec}.wps_pushbutton=1"
@@ -92,6 +136,7 @@ ensure_wlan_ifnames() {
 			uci set "prplmesh.${rsec}.dcs_enable=0"
 		else
 			uci set "prplmesh.${rsec}.hostap_iface=$ifn"
+			uci set "prplmesh.${rsec}.hostap_iface_steer_vaps=$ifn"
 			[ -n "$vsec" ] && uci set "prplmesh.${rsec}.wireless_section=$vsec"
 		fi
 
@@ -263,6 +308,10 @@ controller)
 
 	uci commit wireless
 	uci commit prplmesh
+	if [ -f /etc/config/zmesh ]; then
+		uci -q set zmesh.global.arch_mode='prplmesh' || true
+		uci -q commit zmesh || true
+	fi
 	wifi reload
 	sleep 3
 	/etc/init.d/prplmesh enable
@@ -324,6 +373,10 @@ agent)
 	uci set prplmesh.config.auto_adopt_state='adopted'
 	uci commit wireless
 	uci commit prplmesh
+	if [ -f /etc/config/zmesh ]; then
+		uci -q set zmesh.global.arch_mode='prplmesh' || true
+		uci -q commit zmesh || true
+	fi
 	if [ "$no_restart" != "--no-restart" ]; then
 		wifi reload
 		sleep 3

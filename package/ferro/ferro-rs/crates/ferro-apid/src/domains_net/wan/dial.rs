@@ -30,11 +30,386 @@ pub(super) fn is_valid_ip_token(s: &str) -> bool {
             .all(|b| b.is_ascii_hexdigit() || matches!(b, b'.' | b':' | b'/'))
 }
 
+const FORBIDDEN_PPPD_DANGEROUS_OPTS: &[&str] = &[
+    "plugin",
+    "pty",
+    "connect",
+    "disconnect",
+    "init",
+    "welcome",
+    "file",
+    "call",
+    "record",
+    "logfile",
+    "socket",
+    "extra-options",
+    "show-password",
+    "password",
+    "user",
+    "name",
+    "remotename",
+    "linkname",
+    "ipparam",
+];
+
+const ALLOWED_PPPD_FLAG_OPTS: &[&str] = &[
+    "debug",
+    "nodetach",
+    "dump",
+    "dryrun",
+    "silent",
+    "passive",
+    "updetach",
+    "noaccomp",
+    "nopcomp",
+    "novj",
+    "novjccomp",
+    "nobsdcomp",
+    "nodeflate",
+    "noccp",
+    "noproxyarp",
+    "proxyarp",
+    "default-asyncmap",
+    "receive-all",
+    "sync",
+    "defaultroute",
+    "nodefaultroute",
+    "replacedefaultroute",
+    "usepeerdns",
+    "noipdefault",
+    "ipcp-accept-local",
+    "ipcp-accept-remote",
+    "ipcp-no-address",
+    "ipcp-no-addresses",
+    "noip",
+    "ipv6",
+    "noipv6",
+    "+ipv6",
+    "-ipv6",
+    "ipv6cp-use-ipaddr",
+    "ipv6cp-use-persistent",
+    "ipv6cp-accept-local",
+    "persist",
+    "nopersist",
+    "demand",
+    "lcp-echo-adaptive",
+    "ktune",
+    "noktune",
+    "nomagic",
+    "noauth",
+    "auth",
+    "refuse-pap",
+    "refuse-chap",
+    "refuse-mschap",
+    "refuse-mschap-v2",
+    "refuse-eap",
+    "require-pap",
+    "require-chap",
+    "require-mschap",
+    "require-mschap-v2",
+    "require-eap",
+    "hide-password",
+    "nomtu",
+    "nomru",
+    "default-mru",
+    "allow-ip",
+    "nopredictor1",
+];
+
+fn pppd_uint_opt_range(opt: &str) -> Option<(u32, u32)> {
+    match opt {
+        "kdebug" => Some((0, 7)),
+        "lcp-echo-interval" => Some((0, 3600)),
+        "lcp-echo-failure" => Some((0, 1000)),
+        "lcp-max-configure"
+        | "lcp-max-failure"
+        | "lcp-max-terminate"
+        | "ipcp-max-configure"
+        | "ipcp-max-failure"
+        | "ipcp-max-terminate"
+        | "ipv6cp-max-configure"
+        | "ipv6cp-max-failure"
+        | "ipv6cp-max-terminate" => Some((1, 100)),
+        "lcp-restart" | "ipcp-restart" | "ipv6cp-restart" => Some((1, 60)),
+        "pap-max-authreq"
+        | "pap-restart"
+        | "pap-timeout"
+        | "chap-interval"
+        | "chap-max-challenge"
+        | "chap-restart" => Some((0, 3600)),
+        "mtu" | "mru" => Some((576, 9000)),
+        "maxfail" => Some((0, 1000)),
+        "holdoff" => Some((0, 3600)),
+        "idle" => Some((0, 86400)),
+        "maxconnect" => Some((0, 864000)),
+        "connect-delay" => Some((0, 60000)),
+        "rp_pppoe_verbose" => Some((0, 1)),
+        "unit" => Some((0, 255)),
+        _ => None,
+    }
+}
+
+fn is_valid_ipv6_iid_pair(tok: &str) -> bool {
+    let Some((lhs, rhs)) = tok.split_once(',') else {
+        return false;
+    };
+    if rhs.contains(',') {
+        return false;
+    }
+    let valid_part = |p: &str| {
+        p.is_empty()
+            || (p.len() <= 39 && p.bytes().all(|b| b.is_ascii_hexdigit() || b == b':'))
+    };
+    valid_part(lhs) && valid_part(rhs)
+}
+
+/// Strictly validate OpenWrt pppd 2.5.x `pppd_options` against a safe allowlist.
+/// Rejects shell metacharacters, path traversal, dangerous exec/file-loading options
+/// (`plugin`, `pty`, `connect`, `disconnect`, `init`, `file`, `call`, ...), and
+/// unsupported options such as `norelease` that cause `pppd` to exit with `OPTION_ERROR`.
+pub(crate) fn validate_pppd_options(s: &str) -> Result<(), String> {
+    if !is_valid_uci_value(s) {
+        return Err("pppd_options 包含非法控制字符或超过长度限制".to_string());
+    }
+    if s.bytes().any(|b| {
+        matches!(
+            b,
+            b';' | b'|'
+                | b'&'
+                | b'$'
+                | b'`'
+                | b'<'
+                | b'>'
+                | b'('
+                | b')'
+                | b'{'
+                | b'}'
+                | b'['
+                | b']'
+                | b'\''
+                | b'"'
+                | b'\\'
+                | b'*'
+                | b'?'
+                | b'~'
+                | b'!'
+                | b'#'
+        )
+    }) {
+        return Err("pppd_options 包含禁止的 Shell 元字符或引号，已拒绝保存".to_string());
+    }
+    let trimmed = s.trim();
+    if trimmed.is_empty() {
+        return Ok(());
+    }
+    let tokens: Vec<&str> = trimmed.split_ascii_whitespace().collect();
+    let mut i = 0usize;
+    while i < tokens.len() {
+        let tok = tokens[i];
+        if tok.contains('/') || tok.contains("..") {
+            return Err(format!(
+                "pppd_options 包含路径分隔符或路径穿越片段 '{tok}'，已拒绝保存"
+            ));
+        }
+        let lc = tok.to_ascii_lowercase();
+        if FORBIDDEN_PPPD_DANGEROUS_OPTS.contains(&lc.as_str()) {
+            return Err(format!(
+                "pppd_options 禁止使用高危/外部执行或凭据覆盖选项 '{tok}'"
+            ));
+        }
+        if let Some((min, max)) = pppd_uint_opt_range(&lc) {
+            let Some(val_tok) = tokens.get(i + 1) else {
+                return Err(format!(
+                    "pppd_options 选项 '{tok}' 缺少数值参数（允许范围 {min}..={max}）"
+                ));
+            };
+            let Ok(num) = val_tok.parse::<u32>() else {
+                return Err(format!(
+                    "pppd_options 选项 '{tok}' 参数 '{val_tok}' 不是合法整数（允许范围 {min}..={max}）"
+                ));
+            };
+            if !(min..=max).contains(&num) {
+                return Err(format!(
+                    "pppd_options 选项 '{tok}' 参数 {num} 超出允许范围 {min}..={max}"
+                ));
+            }
+            i += 2;
+            continue;
+        }
+        if lc == "ms-dns" {
+            let Some(ip_tok) = tokens.get(i + 1) else {
+                return Err("pppd_options 选项 'ms-dns' 缺少有效 IPv4 地址".to_string());
+            };
+            if ip_tok.parse::<std::net::Ipv4Addr>().is_err() {
+                return Err(format!(
+                    "pppd_options 选项 'ms-dns' 参数 '{ip_tok}' 不是合法 IPv4 地址"
+                ));
+            }
+            i += 2;
+            continue;
+        }
+        if lc == "host-uniq" {
+            let Some(hex_tok) = tokens.get(i + 1) else {
+                return Err("pppd_options 选项 'host-uniq' 缺少十六进制参数".to_string());
+            };
+            if hex_tok.is_empty()
+                || hex_tok.len() > 64
+                || !hex_tok.bytes().all(|b| b.is_ascii_hexdigit())
+            {
+                return Err(format!(
+                    "pppd_options 选项 'host-uniq' 参数 '{hex_tok}' 必须为 1..=64 位十六进制字符串"
+                ));
+            }
+            i += 2;
+            continue;
+        }
+        if lc == "ipv6" {
+            if let Some(next_tok) = tokens.get(i + 1) {
+                if is_valid_ipv6_iid_pair(next_tok) {
+                    i += 2;
+                    continue;
+                }
+            }
+            i += 1;
+            continue;
+        }
+        if ALLOWED_PPPD_FLAG_OPTS.contains(&lc.as_str()) {
+            i += 1;
+            continue;
+        }
+        return Err(format!(
+            "pppd_options 包含当前 pppd 2.5.x 不支持或未列入安全白名单的选项 '{tok}'（会导致 PPPoE 拨号失败 OPTION_ERROR）"
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
 pub(super) fn is_valid_pppd_options(s: &str) -> bool {
-    is_valid_uci_value(s)
-        && !s
-            .bytes()
-            .any(|b| matches!(b, b';' | b'|' | b'&' | b'$' | b'`' | b'<' | b'>'))
+    validate_pppd_options(s).is_ok()
+}
+
+pub(super) fn is_iface_disabled_in_doc(doc: &crate::wan_mode::UciDocument, name: &str) -> bool {
+    doc.sections.iter().any(|s| {
+        s.stype == "interface"
+            && s.name.as_deref() == Some(name)
+            && matches!(
+                s.get_option("disabled").map(str::trim),
+                Some("1" | "true" | "yes" | "on")
+            )
+    })
+}
+
+pub(super) fn iface_exists_in_doc(doc: &crate::wan_mode::UciDocument, name: &str) -> bool {
+    doc.sections
+        .iter()
+        .any(|s| s.stype == "interface" && s.name.as_deref() == Some(name))
+}
+
+/// Reject `start`/`redial`/`restart` on a `disabled='1'` interface BEFORE calling ubus so
+/// callers receive an actionable 409 `INTERFACE_DISABLED` instead of a raw 502 `ubus Not found`.
+pub(super) fn check_interface_not_disabled(
+    sysroot: Option<&Path>,
+    live: bool,
+    name: &str,
+    action: &str,
+    request_id: &str,
+) -> Result<(), HttpResponse> {
+    if !(live || sysroot.is_some()) {
+        return Ok(());
+    }
+    let net_path = crate::wan_mode::network_uci_path(sysroot);
+    let Ok(raw) = fs::read_to_string(&net_path) else {
+        return Ok(());
+    };
+    let doc = crate::wan_mode::UciDocument::parse(&raw);
+    if is_iface_disabled_in_doc(&doc, name) {
+        let verb = match action {
+            "redial" => "重拨",
+            "restart" => "重启",
+            "stop" => "停止",
+            _ => "启动拨号",
+        };
+        return Err(HttpResponse::error_json(
+            409,
+            "INTERFACE_DISABLED",
+            &format!(
+                "接口 '{name}' 当前已停用（disabled=1），netifd 未加载该接口对象；请先取消停用并保存后再{verb}"
+            ),
+            request_id,
+        ));
+    }
+    Ok(())
+}
+
+/// Translate `ubus call network.interface.<name> <method>` failures — especially exit 4
+/// `Command failed: Not found` — into clear 404/409 business diagnostics instead of raw 502.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn classify_ubus_iface_error(
+    sysroot: Option<&Path>,
+    live: bool,
+    name: &str,
+    obj: &str,
+    method: &str,
+    err_code_fallback: &str,
+    exit_code: i32,
+    stderr: &str,
+    request_id: &str,
+) -> HttpResponse {
+    let err = stderr.trim();
+    let is_not_found = exit_code == 4 || err.to_ascii_lowercase().contains("not found");
+    if is_not_found {
+        let net_path = crate::wan_mode::network_uci_path(sysroot);
+        if let Ok(raw) = fs::read_to_string(&net_path) {
+            let doc = crate::wan_mode::UciDocument::parse(&raw);
+            if is_iface_disabled_in_doc(&doc, name) {
+                return HttpResponse::error_json(
+                    409,
+                    "INTERFACE_DISABLED",
+                    &format!(
+                        "接口 '{name}' 当前已停用（disabled=1），netifd 未加载该接口对象；请先取消停用并保存后再操作"
+                    ),
+                    request_id,
+                );
+            }
+            if !iface_exists_in_doc(&doc, name) {
+                return HttpResponse::error_json(
+                    404,
+                    "INTERFACE_NOT_FOUND",
+                    &format!("逻辑接口 '{name}' 不存在于 /etc/config/network 中"),
+                    request_id,
+                );
+            }
+            return HttpResponse::error_json(
+                409,
+                "INTERFACE_NOT_LOADED",
+                &format!(
+                    "接口 '{name}' 尚未被 netifd 加载（ubus Not found），请确认未处于停用状态、绑定的底层设备有效，并保存/重载网络后再试"
+                ),
+                request_id,
+            );
+        }
+        if live {
+            return HttpResponse::error_json(
+                409,
+                "INTERFACE_NOT_LOADED",
+                &format!(
+                    "接口 '{name}' 尚未被 netifd 加载（ubus Not found），请先启用并保存该接口后再试"
+                ),
+                request_id,
+            );
+        }
+    }
+    HttpResponse::error_json(
+        502,
+        err_code_fallback,
+        &if err.is_empty() {
+            format!("ubus call {obj} {method} exited {exit_code}")
+        } else {
+            format!("ubus call {obj} {method} failed (exit {exit_code}): {err}")
+        },
+        request_id,
+    )
 }
 
 pub(super) fn is_valid_keepalive(s: &str) -> bool {
@@ -134,6 +509,9 @@ pub(crate) fn execute_wan_redial(
     }
 
     let live = sysroot.is_none() && is_live_openwrt_host(tx_state_dir);
+    if let Err(resp) = check_interface_not_disabled(sysroot, live, name, action, request_id) {
+        return resp;
+    }
     let mut steps: Vec<&'static str> = Vec::with_capacity(4);
     let mut wait_ms: u64 = 0;
     let flush_convergence: String;
@@ -153,15 +531,15 @@ pub(crate) fn execute_wan_redial(
         match crate::live_hw::run_cmd_capture_timeout("ubus", &["call", &obj, "down"], 5000) {
             Ok((0, _, _)) => steps.push("ubus_down"),
             Ok((code, _, stderr)) => {
-                let err = stderr.trim();
-                return HttpResponse::error_json(
-                    502,
+                return classify_ubus_iface_error(
+                    sysroot,
+                    live,
+                    name,
+                    &obj,
+                    "down",
                     "REDIAL_DOWN_FAILED",
-                    &if err.is_empty() {
-                        format!("ubus call {obj} down exited {code}")
-                    } else {
-                        format!("ubus call {obj} down failed (exit {code}): {err}")
-                    },
+                    code,
+                    &stderr,
                     request_id,
                 );
             }
@@ -241,15 +619,15 @@ pub(crate) fn execute_wan_redial(
         match crate::live_hw::run_cmd_capture_timeout("ubus", &["call", &obj, "up"], 5000) {
             Ok((0, _, _)) => steps.push("ubus_up"),
             Ok((code, _, stderr)) => {
-                let err = stderr.trim();
-                return HttpResponse::error_json(
-                    502,
+                return classify_ubus_iface_error(
+                    sysroot,
+                    live,
+                    name,
+                    &obj,
+                    "up",
                     "REDIAL_UP_FAILED",
-                    &if err.is_empty() {
-                        format!("ubus call {obj} up exited {code}")
-                    } else {
-                        format!("ubus call {obj} up failed (exit {code}): {err}")
-                    },
+                    code,
+                    &stderr,
                     request_id,
                 );
             }

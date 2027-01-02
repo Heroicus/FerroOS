@@ -205,6 +205,19 @@ fn detect_dns_managed_by(sysroot: Option<&Path>, dnsmasq: Option<&UciSection>) -
     None
 }
 
+/// Match an explicit UCI section ID against a parsed `UciSection`.
+///
+/// Positional `@stype[N]` IDs MUST only compare against `canonical_uci_ref` (0-based
+/// per-type index), never against `UciSection.name` which holds `parse_uci_str`'s
+/// internal global 1-based synthetic anonymous placeholder (`@stype[anon_idx]`).
+fn uci_section_matches_id(s: &UciSection, cref: &str, id: &str) -> bool {
+    if id.starts_with('@') {
+        cref == id
+    } else {
+        !s.name.starts_with('@') && s.name == id
+    }
+}
+
 fn resolve_live_host_target(
     dhcp_secs: &[UciSection],
     action: &str,
@@ -221,7 +234,7 @@ fn resolve_live_host_target(
                 continue;
             }
             let cref = canonical_uci_ref(dhcp_secs, idx);
-            if s.name == id || cref == id {
+            if uci_section_matches_id(s, &cref, id) {
                 if id.starts_with('@') {
                     let macs = section_macs(s);
                     let expected_mac = if is_edit || !old_mac_norm.is_empty() {
@@ -247,7 +260,9 @@ fn resolve_live_host_target(
         }
     } else if !id.is_empty() {
         for (idx, s) in dhcp_secs.iter().enumerate() {
-            if s.stype == "host" && (s.name == id || canonical_uci_ref(dhcp_secs, idx) == id) {
+            if s.stype == "host"
+                && uci_section_matches_id(s, &canonical_uci_ref(dhcp_secs, idx), id)
+            {
                 return Ok(Some(idx));
             }
         }
@@ -280,7 +295,7 @@ fn resolve_live_route6_ref(
                 continue;
             }
             let cref = canonical_uci_ref(net_secs, idx);
-            if s.name == eid || cref == eid {
+            if uci_section_matches_id(s, &cref, eid) {
                 if eid.starts_with('@') {
                     let tgt_mismatch = !target6.is_empty() && s.opt("target") != Some(target6);
                     let iface_mismatch =
@@ -334,7 +349,7 @@ fn resolve_live_route_ref(
                 continue;
             }
             let cref = canonical_uci_ref(net_secs, idx);
-            if s.name == eid || cref == eid {
+            if uci_section_matches_id(s, &cref, eid) {
                 if eid.starts_with('@') {
                     let tgt_mismatch = !target_ip.is_empty()
                         && s.opt("target") != Some(target_ip)
@@ -644,18 +659,48 @@ pub fn handle_services_dhcp_get(
     );
 
     let net_uci = parse_uci_file(&resolve_in_sysroot(sysroot, "/etc/config/network"));
-    let lan_ip = net_uci
+    // `network.lan.ipaddr` may be written as plain `192.168.1.1` or as CIDR
+    // `192.168.1.1/24` (OpenWrt accepts both). The UI matches the value with a
+    // strict IPv4 regex, so hand out the bare host address and expose the
+    // resolved netmask separately -- otherwise the DHCP page falls back to the
+    // built-in 192.168.10.1 default and shows a wrong address pool.
+    let lan_section = net_uci
         .iter()
-        .find(|s| s.stype == "interface" && s.name == "lan")
-        .and_then(|s| s.opt("ipaddr"))
-        .unwrap_or("192.168.10.1");
+        .find(|s| s.stype == "interface" && s.name == "lan");
+    // OpenWrt writes LAN addressing as `list ipaddr` (it can hold several
+    // addresses), so `opt()` never sees it -- fall back to the first list entry.
+    let lan_raw_ip: String = lan_section
+        .and_then(|s| s.opt("ipaddr").map(str::to_string))
+        .or_else(|| {
+            lan_section
+                .and_then(|s| s.lists.get("ipaddr"))
+                .and_then(|v| v.first().cloned())
+        })
+        .unwrap_or_default();
+    let lan_explicit_mask = lan_section.and_then(|s| s.opt("netmask"));
+    let (lan_ip, lan_netmask) = match parse_ipv4_and_mask(&lan_raw_ip, lan_explicit_mask) {
+        Some((ip, mask)) => (
+            std::net::Ipv4Addr::from(ip).to_string(),
+            std::net::Ipv4Addr::from(mask).to_string(),
+        ),
+        // A bare host address with no `netmask` is valid OpenWrt config -- netifd
+        // applies the classful default at runtime. Keep the address and only fall
+        // back for the mask; discarding a valid address would hand the UI the
+        // built-in 192.168.10.1 pool for a LAN that is really somewhere else.
+        None if lan_raw_ip.trim().parse::<std::net::Ipv4Addr>().is_ok() => (
+            lan_raw_ip.trim().to_string(),
+            "255.255.255.0".to_string(),
+        ),
+        None => ("192.168.10.1".to_string(), "255.255.255.0".to_string()),
+    };
     let neighbors = crate::live_hw::fetch_ip_neighbors(sysroot);
 
     let staged_pools = load_tsv_map(&tx_state_dir.join("dhcp_pools.tsv"));
     let mut w = JsonWriter::with_capacity(3072);
     w.begin_obj();
     write_board_header(&mut w, board);
-    w.kv_str("lan_ip", lan_ip);
+    w.kv_str("lan_ip", &lan_ip);
+    w.kv_str("lan_netmask", &lan_netmask);
     w.key_arr("pools");
     for p in &pools {
         let pname = p.name.as_str();
@@ -1359,8 +1404,31 @@ pub fn handle_services_lan(sysroot: Option<&Path>, board: &BoardCapabilities) ->
     write_board_header(&mut w, board);
     w.kv_str("device", lan.and_then(|s| s.opt("device")).unwrap_or("br-lan"));
     // Do NOT fabricate `192.168.10.1/24` when LAN UCI cannot be read so UI edit-lock activates.
-    w.kv_str("ipaddr", lan.and_then(|s| s.opt("ipaddr")).unwrap_or(""));
-    w.kv_str("netmask", lan.and_then(|s| s.opt("netmask")).unwrap_or(""));
+    // OpenWrt stores LAN addressing as `list ipaddr`, so read the first list entry too.
+    let lan_ip_raw: String = lan
+        .and_then(|s| s.opt("ipaddr").map(str::to_string))
+        .or_else(|| {
+            lan.and_then(|s| s.lists.get("ipaddr"))
+                .and_then(|v| v.first().cloned())
+        })
+        .unwrap_or_default();
+    let (lan_ip_host, lan_mask_resolved) =
+        match parse_ipv4_and_mask(&lan_ip_raw, lan.and_then(|s| s.opt("netmask"))) {
+            Some((ip, mask)) => (
+                std::net::Ipv4Addr::from(ip).to_string(),
+                std::net::Ipv4Addr::from(mask).to_string(),
+            ),
+            // A bare host address with no `netmask` is valid OpenWrt config -- netifd
+            // applies the classful default at runtime. Keep the address so the editor
+            // stays usable; only the mask is unknown. Absent or invalid input still
+            // yields empty fields, which is what makes the UI lock itself.
+            None if lan_ip_raw.trim().parse::<std::net::Ipv4Addr>().is_ok() => {
+                (lan_ip_raw.trim().to_string(), String::new())
+            }
+            None => (String::new(), String::new()),
+        };
+    w.kv_str("ipaddr", &lan_ip_host);
+    w.kv_str("netmask", &lan_mask_resolved);
     // Never overwrite an explicitly cleared/absent `ip6assign` with a fabricated default `"60"`.
     w.kv_str("ip6assign", lan.and_then(|s| s.opt("ip6assign")).unwrap_or(""));
     w.key_arr("routes6");
@@ -1999,6 +2067,9 @@ pub fn handle_services_dns_post(
                 return e.to_http_response(request_id);
             }
             let _ = fs::remove_file(tx_state_dir.join("dns_settings.tsv"));
+            if servers.is_some() || noresolv_explicit.is_some() {
+                crate::app_store::clear_proxy_dns_failopen_backup(sysroot_opt);
+            }
         } else {
             let path = tx_state_dir.join("dns_settings.tsv");
             let mut map = load_tsv_map(&path);
@@ -2265,7 +2336,11 @@ pub fn handle_services_routes_post(
             };
             let prev_ip = lan_sec
                 .get_option("ipaddr")
-                .map(|s| s.split('/').next().unwrap_or(s).trim().to_string());
+                .map(str::to_string)
+                .or_else(|| lan_sec.get_list("ipaddr").into_iter().next())
+                .map(|s| s.split('/').next().unwrap_or(&s).trim().to_string());
+            // Clear any legacy `list ipaddr '192.168.1.1/24'` before writing scalar option ipaddr/netmask.
+            lan_sec.delete_option("ipaddr");
             lan_sec.set_option("ipaddr", &ipaddr);
             lan_sec.set_option("netmask", &netmask);
             if let Some(ref opt_v) = ip6assign_norm {
@@ -5340,5 +5415,449 @@ config interface 'lan'
             .contains("home.example.com"));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Regression: `network.lan.ipaddr` is frequently written as CIDR
+    /// (`192.168.1.1/24`), which OpenWrt accepts. The DHCP page feeds the value
+    /// through a strict IPv4 regex, so a CIDR payload made `lan_ip` fall back to
+    /// the built-in `192.168.10.1` and the UI displayed a bogus address pool.
+    #[test]
+    fn dhcp_get_strips_cidr_suffix_from_lan_ip_and_exposes_netmask() {
+        let root = tmp_dir("dhcp_lan_cidr");
+        let state = root.join("run/zwrt/tx");
+        fs::create_dir_all(root.join("etc/config")).unwrap();
+        fs::create_dir_all(&state).unwrap();
+        fs::write(
+            root.join("etc/config/dhcp"),
+            "config dnsmasq\n\toption domainneeded '1'\n\nconfig dhcp 'lan'\n\toption interface 'lan'\n\toption start '100'\n\toption limit '150'\n\toption leasetime '12h'\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("etc/config/network"),
+            // OpenWrt writes LAN addressing as `list ipaddr`, not `option ipaddr`.
+            "config interface 'lan'\n\toption device 'br-lan'\n\toption proto 'static'\n\tlist ipaddr '192.168.1.1/24'\n",
+        )
+        .unwrap();
+        let board = crate::snapshot::BoardCapabilities::pt1570_r10_4ge();
+
+        let body = resp_body(&handle_services_dhcp_get(Some(&root), &state, &board));
+        assert!(
+            body.contains(r#""lan_ip":"192.168.1.1""#),
+            "CIDR suffix must be stripped, got: {body}"
+        );
+        assert!(
+            body.contains(r#""lan_netmask":"255.255.255.0""#),
+            "netmask must be resolved from the CIDR prefix, got: {body}"
+        );
+        assert!(
+            !body.contains("192.168.10.1"),
+            "must not fall back to the built-in default, got: {body}"
+        );
+
+        // Plain `ipaddr` + explicit `netmask` must keep working.
+        fs::write(
+            root.join("etc/config/network"),
+            "config interface 'lan'\n\toption device 'br-lan'\n\toption proto 'static'\n\toption ipaddr '10.20.30.1'\n\toption netmask '255.255.0.0'\n",
+        )
+        .unwrap();
+        let body2 = resp_body(&handle_services_dhcp_get(Some(&root), &state, &board));
+        assert!(body2.contains(r#""lan_ip":"10.20.30.1""#), "{body2}");
+        assert!(body2.contains(r#""lan_netmask":"255.255.0.0""#), "{body2}");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// A bare `ipaddr` with no `netmask` is valid OpenWrt config -- netifd applies the
+    /// classful default at runtime. `parse_ipv4_and_mask` rejects it, which used to make
+    /// the API fall back to the built-in `192.168.10.1` and show a wrong address pool.
+    #[test]
+    fn dhcp_get_keeps_bare_lan_ip_when_netmask_is_absent() {
+        let root = tmp_dir("dhcp_lan_no_mask");
+        let state = root.join("run/zwrt/tx");
+        fs::create_dir_all(root.join("etc/config")).unwrap();
+        fs::create_dir_all(&state).unwrap();
+        fs::write(
+            root.join("etc/config/dhcp"),
+            "config dnsmasq\n\toption domainneeded '1'\n\nconfig dhcp 'lan'\n\toption interface 'lan'\n\toption start '100'\n\toption limit '150'\n\toption leasetime '12h'\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("etc/config/network"),
+            "config interface 'lan'\n\toption device 'br-lan'\n\toption proto 'static'\n\toption ipaddr '10.20.30.1'\n",
+        )
+        .unwrap();
+        let board = crate::snapshot::BoardCapabilities::pt1570_r10_4ge();
+
+        let body = resp_body(&handle_services_dhcp_get(Some(&root), &state, &board));
+        assert!(
+            body.contains(r#""lan_ip":"10.20.30.1""#),
+            "a bare address must be kept instead of falling back to the default, got: {body}"
+        );
+        assert!(
+            !body.contains("192.168.10.1"),
+            "must not report the built-in default pool for a real LAN, got: {body}"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// `/api/services/lan` must keep a bare host address too: empty `ipaddr` makes the
+    /// frontend render the LAN card as "读取失败" and lock the only editor that can fix it.
+    #[test]
+    fn lan_get_keeps_bare_ipaddr_when_netmask_is_absent() {
+        let root = tmp_dir("lan_no_mask");
+        fs::create_dir_all(root.join("etc/config")).unwrap();
+        fs::write(
+            root.join("etc/config/network"),
+            "config interface 'lan'\n\toption device 'br-lan'\n\toption proto 'static'\n\toption ipaddr '10.20.30.1'\n",
+        )
+        .unwrap();
+        let board = crate::snapshot::BoardCapabilities::pt1570_r10_4ge();
+
+        let body = resp_body(&handle_services_lan(Some(&root), &board));
+        assert!(
+            body.contains(r#""ipaddr":"10.20.30.1""#),
+            "a bare address must be kept so the editor stays usable, got: {body}"
+        );
+        assert!(
+            body.contains(r#""netmask":"""#),
+            "an unknown mask stays empty instead of being fabricated, got: {body}"
+        );
+        assert!(
+            !body.contains("读取失败") && !body.contains("192.168.10.1"),
+            "must not fall back to the built-in default, got: {body}"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn issue69_p1d_edit_lan_cleans_duplicate_list_ipaddr() {
+        let root = tmp_dir("edit_lan_list_ipaddr");
+        let state = root.join("run/zwrt/tx");
+        fs::create_dir_all(root.join("etc/config")).unwrap();
+        fs::create_dir_all(root.join("sys/class/net/lan1")).unwrap();
+        fs::create_dir_all(&state).unwrap();
+        let net_path = root.join("etc/config/network");
+        fs::write(
+            &net_path,
+            "\
+config device
+\toption name 'br-lan'
+\toption type 'bridge'
+\tlist ports 'lan1'
+
+config interface 'lan'
+\toption device 'br-lan'
+\toption proto 'static'
+\tlist ipaddr '192.168.1.1/24'
+\toption ip6assign '60'
+",
+        )
+        .unwrap();
+        let board = BoardCapabilities::g100p_17n6();
+
+        // 1. Saving same IP (192.168.1.1) clears legacy `list ipaddr '192.168.1.1/24'` with zero duplicates
+        //    and does NOT emit a spurious redirect_url since host IP was unchanged.
+        let r1 = handle_services_routes_post(
+            &make_post(
+                "/api/services/routes",
+                r#"{"action":"edit_lan","ipaddr":"192.168.1.1","netmask":"255.255.255.0","ip6assign":"60"}"#,
+            ),
+            &state,
+            &board,
+            "p1d-same",
+        );
+        assert_eq!(r1.status, 200, "{}", resp_body(&r1));
+        let b1 = resp_body(&r1);
+        assert!(
+            b1.contains(r#""redirect_url":null"#),
+            "unchanged LAN IP must keep redirect_url=null: {b1}"
+        );
+        let raw1 = fs::read_to_string(&net_path).unwrap();
+        assert!(!raw1.contains("list ipaddr"), "stale list ipaddr must be removed: {raw1}");
+        assert!(raw1.contains("option ipaddr '192.168.1.1'"), "{raw1}");
+        assert!(raw1.contains("option netmask '255.255.255.0'"), "{raw1}");
+
+        // Confirm tx and test changing IP from a fresh list ipaddr file
+        if let Some(tid) = extract_json_string(&b1, "tx_id") {
+            let _ = crate::infra::tx::confirm_tx(Some(&root), Some(&tid), None);
+        }
+        fs::write(
+            &net_path,
+            "\
+config device
+\toption name 'br-lan'
+\toption type 'bridge'
+\tlist ports 'lan1'
+
+config interface 'lan'
+\toption device 'br-lan'
+\toption proto 'static'
+\tlist ipaddr '192.168.1.1/24'
+\tlist ipaddr '10.0.0.1/24'
+",
+        )
+        .unwrap();
+        let r2 = handle_services_routes_post(
+            &make_post(
+                "/api/services/routes",
+                r#"{"action":"edit_lan","ipaddr":"192.168.8.1","netmask":"255.255.255.0"}"#,
+            ),
+            &state,
+            &board,
+            "p1d-chg",
+        );
+        assert_eq!(r2.status, 200, "{}", resp_body(&r2));
+        let b2 = resp_body(&r2);
+        assert!(
+            b2.contains(r#""redirect_url":"http://192.168.8.1/""#),
+            "changed LAN IP must emit concrete redirect_url: {b2}"
+        );
+        let raw2 = fs::read_to_string(&net_path).unwrap();
+        assert!(!raw2.contains("list ipaddr"), "all stale list ipaddr entries must be removed: {raw2}");
+        assert!(raw2.contains("option ipaddr '192.168.8.1'"), "{raw2}");
+        assert!(raw2.contains("option netmask '255.255.255.0'"), "{raw2}");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Regression: `parse_uci_str` assigns global 1-based synthetic names to anonymous
+    /// sections (so with a leading `config dnsmasq`, the 1st `config host` gets
+    /// `s.name = "@host[2]"` while its canonical UCI ref is `"@host[0]"`). Matching
+    /// `s.name == id || cref == id` caused the 3rd static lease (`@host[2]`) to hit the
+    /// 1st host and always fail with 409 "静态租赁配置索引已变更".
+    #[test]
+    fn anonymous_dhcp_hosts_after_dnsmasq_edit_and_delete_third_host_without_index_collision() {
+        let root = tmp_dir("dhcp_anon_host_idx");
+        let state = root.join("run/zwrt/tx");
+        fs::create_dir_all(root.join("etc/config")).unwrap();
+        fs::create_dir_all(&state).unwrap();
+        let dhcp_path = root.join("etc/config/dhcp");
+        fs::write(
+            &dhcp_path,
+            "\
+config dnsmasq
+\toption domainneeded '1'
+\toption boguspriv '1'
+
+config dhcp 'lan'
+\toption interface 'lan'
+\toption start '100'
+\toption limit '150'
+\toption leasetime '12h'
+
+config dhcp 'wan'
+\toption interface 'wan'
+\toption ignore '1'
+
+config odhcpd 'odhcpd'
+\toption maindhcp '0'
+
+config host
+\toption name 'host-one'
+\toption ip '192.168.10.201'
+\tlist mac '02:aa:bb:cc:dd:01'
+
+config host
+\toption name 'host-two'
+\toption ip '192.168.10.202'
+\tlist mac '02:aa:bb:cc:dd:02'
+
+config host
+\toption name 'Xiaomi-Pad-7-Ultra'
+\toption ip '192.168.10.249'
+\tlist mac '02:aa:bb:cc:dd:03'
+",
+        )
+        .unwrap();
+        let board = BoardCapabilities::g100s_17n3();
+
+        // Confirm GET emits canonical `@host[2]` for the 3rd anonymous host
+        let get_body = resp_body(&handle_services_dhcp_get(Some(&root), &state, &board));
+        assert!(
+            get_body.contains(r#""id":"@host[2]","name":"Xiaomi-Pad-7-Ultra""#),
+            "{get_body}"
+        );
+
+        // 1. Mismatched MAC or IP on `@host[2]` MUST still fail with 409 CONFLICT
+        let bad_mac = handle_services_dhcp_post(
+            &make_post(
+                "/api/services/dhcp",
+                r#"{"action":"delete_static","id":"@host[2]","mac":"02:AA:BB:CC:DD:01","ip":"192.168.10.249","name":"Xiaomi-Pad-7-Ultra"}"#,
+            ),
+            &state,
+            &board,
+            "host2-bad-mac",
+        );
+        assert_eq!(bad_mac.status, 409, "{}", resp_body(&bad_mac));
+        assert!(resp_body(&bad_mac).contains("静态租赁配置索引已变更"), "{}", resp_body(&bad_mac));
+
+        let bad_ip = handle_services_dhcp_post(
+            &make_post(
+                "/api/services/dhcp",
+                r#"{"action":"delete_static","id":"@host[2]","mac":"02:AA:BB:CC:DD:03","ip":"192.168.10.201","name":"Xiaomi-Pad-7-Ultra"}"#,
+            ),
+            &state,
+            &board,
+            "host2-bad-ip",
+        );
+        assert_eq!(bad_ip.status, 409, "{}", resp_body(&bad_ip));
+        assert!(resp_body(&bad_ip).contains("静态租赁配置索引已变更"), "{}", resp_body(&bad_ip));
+
+        // 2. Editing the 3rd anonymous host (`@host[2]`) succeeds and leaves earlier hosts intact
+        let edit_ok = handle_services_dhcp_post(
+            &make_post(
+                "/api/services/dhcp",
+                r#"{"action":"edit_static","id":"@host[2]","old_mac":"02:AA:BB:CC:DD:03","mac":"02:AA:BB:CC:DD:03","ip":"192.168.10.248","name":"Xiaomi-Pad-7-Ultra"}"#,
+            ),
+            &state,
+            &board,
+            "host2-edit",
+        );
+        assert_eq!(edit_ok.status, 200, "{}", resp_body(&edit_ok));
+        let after_edit = fs::read_to_string(&dhcp_path).unwrap();
+        assert!(after_edit.contains("option ip '192.168.10.201'"), "{after_edit}");
+        assert!(after_edit.contains("option ip '192.168.10.202'"), "{after_edit}");
+        assert!(after_edit.contains("option ip '192.168.10.248'"), "{after_edit}");
+        assert!(!after_edit.contains("192.168.10.249"), "{after_edit}");
+
+        // 3. Deleting the 3rd anonymous host (`@host[2]`) succeeds and removes ONLY the 3rd entry
+        let del_ok = handle_services_dhcp_post(
+            &make_post(
+                "/api/services/dhcp",
+                r#"{"action":"delete_static","id":"@host[2]","mac":"02:AA:BB:CC:DD:03","ip":"192.168.10.248","name":"Xiaomi-Pad-7-Ultra"}"#,
+            ),
+            &state,
+            &board,
+            "host2-del",
+        );
+        assert_eq!(del_ok.status, 200, "{}", resp_body(&del_ok));
+        let after_del = fs::read_to_string(&dhcp_path).unwrap();
+        assert!(after_del.contains("host-one") && after_del.contains("192.168.10.201"), "{after_del}");
+        assert!(after_del.contains("host-two") && after_del.contains("192.168.10.202"), "{after_del}");
+        assert!(!after_del.contains("Xiaomi-Pad-7-Ultra"), "{after_del}");
+        assert!(!after_del.contains("02:aa:bb:cc:dd:03"), "{after_del}");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Regression: anonymous `config route` / `config route6` sections preceded by other
+    /// anonymous sections (e.g. `config device`) must match strictly by `canonical_uci_ref`,
+    /// never colliding with `parse_uci_str`'s global 1-based synthetic `s.name`.
+    #[test]
+    fn anonymous_routes_and_route6_after_preceding_anon_sections_delete_without_index_collision() {
+        let root = tmp_dir("route_anon_idx");
+        let state = root.join("run/zwrt/tx");
+        fs::create_dir_all(root.join("etc/config")).unwrap();
+        fs::create_dir_all(&state).unwrap();
+        let net_path = root.join("etc/config/network");
+        fs::write(
+            &net_path,
+            "\
+config device
+\toption name 'br-lan'
+\toption type 'bridge'
+\tlist ports 'lan1'
+
+config interface 'lan'
+\toption device 'br-lan'
+\toption proto 'static'
+\toption ipaddr '192.168.10.1'
+\toption netmask '255.255.255.0'
+
+config route
+\toption interface 'lan'
+\toption target '10.10.0.0'
+\toption netmask '255.255.0.0'
+\toption gateway '192.168.10.251'
+
+config route
+\toption interface 'lan'
+\toption target '10.20.0.0'
+\toption netmask '255.255.0.0'
+\toption gateway '192.168.10.252'
+
+config route
+\toption interface 'lan'
+\toption target '10.30.0.0'
+\toption netmask '255.255.0.0'
+\toption gateway '192.168.10.253'
+
+config route6
+\toption interface 'lan'
+\toption target 'fd00:10::/48'
+\toption gateway 'fe80::1'
+
+config route6
+\toption interface 'lan'
+\toption target 'fd00:20::/48'
+\toption gateway 'fe80::2'
+
+config route6
+\toption interface 'lan'
+\toption target 'fd00:30::/48'
+\toption gateway 'fe80::3'
+",
+        )
+        .unwrap();
+        let board = BoardCapabilities::g100s_17n3();
+
+        // Stale target on `@route[2]` / `@route6[2]` still returns 409 CONFLICT
+        let bad_r4 = handle_services_routes_post(
+            &make_post(
+                "/api/services/routes",
+                r#"{"action":"delete_route","family":"ipv4","id":"@route[2]","interface":"lan","target":"10.10.0.0","netmask":"255.255.0.0","gateway":"192.168.10.253"}"#,
+            ),
+            &state,
+            &board,
+            "rt4-bad",
+        );
+        assert_eq!(bad_r4.status, 409, "{}", resp_body(&bad_r4));
+        assert!(resp_body(&bad_r4).contains("静态路由索引已变更"), "{}", resp_body(&bad_r4));
+
+        let bad_r6 = handle_services_routes_post(
+            &make_post(
+                "/api/services/routes",
+                r#"{"action":"delete_route6","family":"ipv6","id":"@route6[2]","interface":"lan","target":"fd00:10::/48","gateway":"fe80::3"}"#,
+            ),
+            &state,
+            &board,
+            "rt6-bad",
+        );
+        assert_eq!(bad_r6.status, 409, "{}", resp_body(&bad_r6));
+        assert!(resp_body(&bad_r6).contains("静态路由索引已变更"), "{}", resp_body(&bad_r6));
+
+        // Exact `@route[2]` deletion succeeds and leaves `@route[0..=1]` intact
+        let del_r4 = handle_services_routes_post(
+            &make_post(
+                "/api/services/routes",
+                r#"{"action":"delete_route","family":"ipv4","id":"@route[2]","interface":"lan","target":"10.30.0.0","netmask":"255.255.0.0","gateway":"192.168.10.253"}"#,
+            ),
+            &state,
+            &board,
+            "rt4-del",
+        );
+        assert_eq!(del_r4.status, 200, "{}", resp_body(&del_r4));
+        let raw_after_r4 = fs::read_to_string(&net_path).unwrap();
+        assert!(raw_after_r4.contains("10.10.0.0") && raw_after_r4.contains("10.20.0.0"), "{raw_after_r4}");
+        assert!(!raw_after_r4.contains("10.30.0.0"), "{raw_after_r4}");
+
+        // Exact `@route6[2]` deletion succeeds and leaves `@route6[0..=1]` intact
+        let del_r6 = handle_services_routes_post(
+            &make_post(
+                "/api/services/routes",
+                r#"{"action":"delete_route6","family":"ipv6","id":"@route6[2]","interface":"lan","target":"fd00:30::/48","gateway":"fe80::3"}"#,
+            ),
+            &state,
+            &board,
+            "rt6-del",
+        );
+        assert_eq!(del_r6.status, 200, "{}", resp_body(&del_r6));
+        let raw_after_r6 = fs::read_to_string(&net_path).unwrap();
+        assert!(raw_after_r6.contains("fd00:10::/48") && raw_after_r6.contains("fd00:20::/48"), "{raw_after_r6}");
+        assert!(!raw_after_r6.contains("fd00:30::/48"), "{raw_after_r6}");
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

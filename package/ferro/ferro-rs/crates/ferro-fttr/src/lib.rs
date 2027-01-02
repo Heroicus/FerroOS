@@ -1520,4 +1520,561 @@ mod tests {
 
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn tune_onu_normalizes_sample_window_and_rejects_zero_burst_false_improvement() {
+        use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+        use zwrt_olt::hal::{OltError, Result as OltResult};
+
+        /// Simulates a live GPON superframe counter advancing strictly at 8 frames/ms
+        /// (125 us/frame) from `MockClock`, reproducing Issue #69 (`28816 -> 7688`).
+        struct FrameClockBus {
+            inner: InMemoryBus,
+            clock: Arc<MockClock>,
+            deliver_bursts_on_t3: AtomicU32,
+            current_t3: AtomicU32,
+            fail_dtx_io: AtomicBool,
+        }
+
+        impl FrameClockBus {
+            fn new(clock: Arc<MockClock>) -> Self {
+                let inner = InMemoryBus::new_zx279201();
+                inner.seed_reg(reg::PON_SERDES_RATE, 0x6000_2200);
+                Self {
+                    inner,
+                    clock,
+                    deliver_bursts_on_t3: AtomicU32::new(0),
+                    current_t3: AtomicU32::new(FTTR_T3_RANGED as u32),
+                    fail_dtx_io: AtomicBool::new(false),
+                }
+            }
+        }
+
+        impl Zx279201Bus for FrameClockBus {
+            fn read32(&self, addr: u32) -> OltResult<u32> {
+                if addr == reg::DTX_TX_CFG && self.fail_dtx_io.load(Ordering::SeqCst) {
+                    return Err(OltError::Bus("simulated DTX EIO".into()));
+                }
+                if addr == reg::DTX_SUPERCNT {
+                    let frames = (self.clock.now_us() / 125) as u32;
+                    return Ok(frames);
+                }
+                if addr == reg::UGTC_BURST_CNT {
+                    let target_t3 = self.deliver_bursts_on_t3.load(Ordering::SeqCst);
+                    if target_t3 != 0 && self.current_t3.load(Ordering::SeqCst) == target_t3 {
+                        let frames = (self.clock.now_us() / 125) as u32;
+                        return Ok((frames & 0xffff) << 16);
+                    }
+                    return Ok(0);
+                }
+                self.inner.read32(addr)
+            }
+
+            fn write32(&self, addr: u32, val: u32) -> OltResult<()> {
+                if addr == reg::DTX_TX_CFG && self.fail_dtx_io.load(Ordering::SeqCst) {
+                    return Err(OltError::Bus("simulated DTX EIO".into()));
+                }
+                // Track Extended_Burst_Length (msg_id=0x14) directed t3 in PLOAMD_DATA0[7:0]
+                if addr == reg::PLOAMD_DATA0 && ((val >> 16) & 0xff) == 0x14 {
+                    self.current_t3.store(val & 0xff, Ordering::SeqCst);
+                }
+                self.inner.write32(addr, val)
+            }
+
+            fn is_laser_allowed(&self) -> bool {
+                self.inner.is_laser_allowed()
+            }
+
+            fn set_laser_allowed_state(&self, allowed: bool) {
+                self.inner.set_laser_allowed_state(allowed);
+            }
+
+            fn laser_lease_ioctl(&self, timeout_ms: u32) -> LaserLeaseResult {
+                self.inner.laser_lease_ioctl(timeout_ms)
+            }
+
+            fn laser_lease_status(&self) -> zwrt_olt::bus::LaserLeaseStatus {
+                self.inner.laser_lease_status()
+            }
+        }
+
+        // Exact math proof of Issue #69: 450ms (3600 frames * 8 = 28800) vs 120ms (960 frames * 8 = 7680)
+        assert_eq!(zx201::normalize_sample_errors(28_800, 3600, 450), 28_800);
+        assert_eq!(zx201::normalize_sample_errors(7_680, 960, 120), 28_800);
+        assert_eq!(zx201::normalize_sample_errors(7_688, 961, 120), 28_800);
+
+        let dir = make_temp_dir("tune_norm");
+        let clock = Arc::new(MockClock::new(1000));
+        let sysfs = Arc::new(MockSysfsIo::new(&dir));
+        let fbus = Arc::new(FrameClockBus::new(clock.clone()));
+        let mut ctx = FttrContext::new(clock.clone(), sysfs);
+        ctx.bus = Some(fbus.clone());
+        ctx.bosa.calibrated = true;
+        ctx.cfg.enabled = true;
+        ctx.cfg.urx_profile = UrxProfile::Auto;
+
+        zx201::olt_hw_init(&mut ctx).unwrap();
+        zx201::olt_set_laser(&mut ctx, true).unwrap();
+
+        ctx.onus[0].present = true;
+        ctx.onus[0].online = true;
+        ctx.onus[0].onu_id = 0;
+        ctx.onus[0].sn = "ZTEG00000022".into();
+        ctx.onus[0].eqd_bits = 265_034;
+        ctx.onus[0].t3_ranged = FTTR_T3_RANGED;
+        ctx.onus[0].eqd_adj = 1;
+
+        // Case 1: Zero bursts arrive on ALL candidates (100% burst loss like Issue #69).
+        // `tune_onu` must NOT blindly pick a 120ms candidate over the 450ms baseline.
+        assert!(!zx201::tune_onu(&mut ctx, 0));
+        assert_eq!(ctx.onus[0].t3_ranged, FTTR_T3_RANGED);
+        assert_eq!(ctx.onus[0].eqd_adj, 1);
+
+        // Case 2: Candidate preamble 0x38 actually restores upstream bursts -> MUST win & pass!
+        fbus.deliver_bursts_on_t3.store(0x38, Ordering::SeqCst);
+        assert!(zx201::tune_onu(&mut ctx, 0));
+        assert_eq!(ctx.onus[0].t3_ranged, 0x38);
+        assert_eq!(ctx.onus[0].eqd_adj, 1);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn laser_off_fttr_ctrl_confirmed_on_dtx_io_error_and_strict_kernel_forced_off_recovery() {
+        use crate::types::SysfsIo;
+        use std::path::PathBuf;
+        use std::sync::Mutex;
+        use zwrt_olt::hal::{OltError, Result as OltResult};
+
+        /// Shared kernel state faithfully coupling `fttr_ctrl` sysfs writes and
+        /// `/dev/peripheral` ioctls (`433` + `743` + `997`):
+        /// - `fttr_ctrl("tx_disable=0")` immediately clears `DTX_TX_CFG BIT0` (`0x37 -> 0x36`)
+        ///   and records whether a kernel lease + owner was ALREADY armed (catches P0-1!).
+        /// - `DTX_TX_CFG` ioctl writes are counted even when `val == current_reg` (catches P1-2!).
+        /// - `disarm_clears_forced_off=true` models kernel `997` (`lease(0)` clears `forced_off`
+        ///   only when `!laser_allowed` and hardware off succeeds); `false` models unpatched `433`
+        ///   to verify strict fail-closed behavior with zero unleased emission.
+        struct KernelLaserState {
+            laser_allowed: bool,
+            laser_owner: bool,
+            lease_ms: u32,
+            forced_off: bool,
+            pon_serdes_enabled: bool,
+            disarm_clears_forced_off: bool,
+            fail_dtx_io: bool,
+            fttr_ctrl_fail: Option<std::io::ErrorKind>,
+            fail_tx_disable_1: bool,
+            dtx_tx_cfg: u32,
+            dtx_on_ioctl_writes: u32,
+            unleased_tx_enable_violations: u32,
+            tx_enable_count: u32,
+            sysfs_log: Vec<(String, String)>,
+        }
+
+        impl Default for KernelLaserState {
+            fn default() -> Self {
+                Self {
+                    laser_allowed: false,
+                    laser_owner: false,
+                    lease_ms: 0,
+                    forced_off: false,
+                    pon_serdes_enabled: true,
+                    disarm_clears_forced_off: true,
+                    fail_dtx_io: false,
+                    fttr_ctrl_fail: None,
+                    fail_tx_disable_1: false,
+                    dtx_tx_cfg: 0x37, // stock dark state (0x36 | PONDIS_SOFT)
+                    dtx_on_ioctl_writes: 0,
+                    unleased_tx_enable_violations: 0,
+                    tx_enable_count: 0,
+                    sysfs_log: Vec::new(),
+                }
+            }
+        }
+
+        struct CoupledSysfs {
+            root: PathBuf,
+            state: Arc<Mutex<KernelLaserState>>,
+        }
+
+        impl SysfsIo for CoupledSysfs {
+            fn write_sysfs(&self, path: &str, val: &str) {
+                self.state
+                    .lock()
+                    .unwrap()
+                    .sysfs_log
+                    .push((path.to_string(), val.to_string()));
+            }
+
+            fn write_sysfs_checked(&self, path: &str, val: &str) -> bool {
+                self.write_sysfs(path, val);
+                true
+            }
+
+            fn leds_muted(&self) -> bool {
+                false
+            }
+
+            fn write_fttr_ctrl(&self, cmd: &str) -> std::io::Result<()> {
+                let mut st = self.state.lock().unwrap();
+                if let Some(kind) = st.fttr_ctrl_fail {
+                    return Err(std::io::Error::new(kind, "injected fttr_ctrl failure"));
+                }
+                match cmd {
+                    "enable=1" => {
+                        st.pon_serdes_enabled = true;
+                    }
+                    "tx_disable=0" => {
+                        st.tx_enable_count += 1;
+                        // Laser Safety Iron Law: kernel lease & owner MUST already be armed!
+                        if st.lease_ms == 0 || !st.laser_owner {
+                            st.unleased_tx_enable_violations += 1;
+                        }
+                        // Kernel 743: `regmap_clear_bits(DTX_TX_CFG, PONDIS_SOFT)` immediately
+                        // clears bit 0 (`0x37 -> 0x36`) and sets `zx201_laser_allowed = true`.
+                        st.dtx_tx_cfg &= !0x01;
+                        st.laser_allowed = true;
+                    }
+                    "tx_disable=1" => {
+                        if st.fail_tx_disable_1 {
+                            return Err(std::io::Error::new(
+                                std::io::ErrorKind::Other,
+                                "injected tx_disable=1 rollback failure",
+                            ));
+                        }
+                        // Kernel 743 `zx201_assert_laser_off_locked`: sets BIT0, clears owner & allowed.
+                        st.dtx_tx_cfg |= 0x01;
+                        st.laser_owner = false;
+                        st.laser_allowed = false;
+                    }
+                    _ => {}
+                }
+                Ok(())
+            }
+
+            fn sysroot(&self) -> &Path {
+                &self.root
+            }
+        }
+
+        struct CoupledKernelBus {
+            inner: InMemoryBus,
+            state: Arc<Mutex<KernelLaserState>>,
+        }
+
+        impl CoupledKernelBus {
+            fn new(state: Arc<Mutex<KernelLaserState>>) -> Self {
+                let inner = InMemoryBus::new_zx279201();
+                inner.seed_reg(reg::PON_SERDES_RATE, 0x6000_2200);
+                Self { inner, state }
+            }
+        }
+
+        impl Zx279201Bus for CoupledKernelBus {
+            fn read32(&self, addr: u32) -> OltResult<u32> {
+                if addr == reg::DTX_TX_CFG {
+                    let st = self.state.lock().unwrap();
+                    if st.fail_dtx_io {
+                        return Err(OltError::Bus("ENETDOWN/EIO".into()));
+                    }
+                    return Ok(st.dtx_tx_cfg);
+                }
+                self.inner.read32(addr)
+            }
+
+            fn write32(&self, addr: u32, mut val: u32) -> OltResult<()> {
+                if addr == reg::DTX_TX_CFG {
+                    let mut st = self.state.lock().unwrap();
+                    if st.fail_dtx_io {
+                        return Err(OltError::Bus("ENETDOWN/EIO".into()));
+                    }
+                    if !st.laser_allowed {
+                        val |= 0x01;
+                    }
+                    st.dtx_tx_cfg = val;
+                    if (val & 0x01) == 0 {
+                        st.dtx_on_ioctl_writes += 1;
+                        st.laser_owner = true;
+                        st.forced_off = false;
+                    }
+                    return Ok(());
+                }
+                self.inner.write32(addr, val)
+            }
+
+            fn is_laser_allowed(&self) -> bool {
+                self.state.lock().unwrap().laser_allowed
+            }
+
+            fn set_laser_allowed_state(&self, allowed: bool) {
+                self.inner.set_laser_allowed_state(allowed);
+            }
+
+            fn laser_lease_ioctl(&self, timeout_ms: u32) -> LaserLeaseResult {
+                let mut st = self.state.lock().unwrap();
+                if timeout_ms == 0 {
+                    st.lease_ms = 0;
+                    if st.disarm_clears_forced_off && !st.laser_allowed {
+                        st.laser_owner = false;
+                        if st.forced_off {
+                            if st.pon_serdes_enabled && st.fail_dtx_io {
+                                return LaserLeaseResult::Err(err::EIO);
+                            }
+                            if st.pon_serdes_enabled {
+                                st.dtx_tx_cfg |= 0x01;
+                            }
+                            st.forced_off = false;
+                        }
+                    }
+                    return LaserLeaseResult::Ok(0);
+                }
+                if st.forced_off {
+                    return LaserLeaseResult::TimedOut;
+                }
+                st.laser_owner = true;
+                st.lease_ms = timeout_ms;
+                LaserLeaseResult::Ok(timeout_ms)
+            }
+        }
+
+        let dir = make_temp_dir("las_rec");
+        let clock = Arc::new(MockClock::new(1000));
+        let kstate = Arc::new(Mutex::new(KernelLaserState::default()));
+        let sysfs = Arc::new(CoupledSysfs {
+            root: dir.clone(),
+            state: kstate.clone(),
+        });
+        let kbus = Arc::new(CoupledKernelBus::new(kstate.clone()));
+        let mut ctx = FttrContext::new(clock.clone(), sysfs);
+        ctx.bus = Some(kbus);
+        ctx.bosa.calibrated = true;
+        ctx.cfg.enabled = true;
+
+        zx201::olt_hw_init(&mut ctx).unwrap();
+        // Reset DTX to realistic stock dark value 0x37 (`fttr_ctrl("tx_disable=0")` clears
+        // BIT0 -> `0x36`, matching `dtx_next` and exercising P1-2 unconditional DTX write!).
+        kstate.lock().unwrap().dtx_tx_cfg = 0x37;
+        zx201::olt_set_laser(&mut ctx, true).unwrap();
+        assert!(ctx.laser_on);
+        {
+            let st = kstate.lock().unwrap();
+            assert_eq!(
+                st.unleased_tx_enable_violations, 0,
+                "P0-1: lease + owner MUST be armed BEFORE fttr_ctrl(tx_disable=0)"
+            );
+            assert_eq!(
+                st.dtx_on_ioctl_writes, 1,
+                "P1-2: DTX_TX_CFG ioctl write MUST execute unconditionally even when tx_disable=0 already cleared BIT0 (0x37 -> 0x36)"
+            );
+            assert!(st.lease_ms > 0 && st.laser_owner);
+        }
+
+        // 1. Reproduce Issue #69: `fttr_ctrl("tx_disable=1")` succeeds (-0) while DTX ioctl fails (-5).
+        //    Must NOT falsely keep `laser_on=true` or set `lease_expire_forced=true`.
+        kstate.lock().unwrap().fail_dtx_io = true;
+        assert_eq!(zx201::olt_set_laser(&mut ctx, false), Ok(()));
+        assert!(!ctx.laser_on);
+        assert!(!ctx.lease_expire_forced);
+        assert_eq!(ctx.lease_state, LaserLeaseState::Idle);
+
+        // 2. If BOTH fttr_ctrl and DTX ioctl fail on laser-off, MUST fail safely & let lease expire.
+        kstate.lock().unwrap().fail_dtx_io = false;
+        kstate.lock().unwrap().dtx_tx_cfg = 0x37;
+        zx201::olt_set_laser(&mut ctx, true).unwrap();
+        {
+            let mut st = kstate.lock().unwrap();
+            st.fttr_ctrl_fail = Some(std::io::ErrorKind::NotFound);
+            st.fail_dtx_io = true;
+        }
+        assert!(zx201::olt_set_laser(&mut ctx, false).is_err());
+        assert!(ctx.laser_on);
+        assert!(ctx.lease_expire_forced);
+
+        // 3. Kernel lease expires -> `forced_off=true`, `laser_owner=false`, `lease_ms=0`.
+        //    With kernel 997 (`tx_disable=1` + `lease(0)` ack), `olt_laser_lease_lost` +
+        //    `olt_relight_complete` MUST recover cleanly with lease armed BEFORE `tx_disable=0`
+        //    and unconditional DTX_TX_CFG write (0x37 -> 0x36).
+        {
+            let mut st = kstate.lock().unwrap();
+            st.fttr_ctrl_fail = None;
+            st.fail_dtx_io = false;
+            st.dtx_tx_cfg = 0x37;
+            st.forced_off = true;
+            st.laser_owner = false;
+            st.lease_ms = 0;
+        }
+        ctx.lease_lost = true;
+        let writes_before = kstate.lock().unwrap().dtx_on_ioctl_writes;
+        zx201::olt_laser_lease_lost(&mut ctx);
+        assert!(!ctx.lease_lost, "must clear lease_lost to prevent 1Hz re-entry loop");
+        assert!(ctx.relight_pending);
+        assert_eq!(ctx.lease_recover_streak, 1);
+        assert!(
+            !kstate.lock().unwrap().forced_off,
+            "997: tx_disable=1 + lease(0) must acknowledge and clear forced_off while laser is dark"
+        );
+
+        zx201::olt_relight_complete(&mut ctx);
+        assert!(ctx.laser_on, "laser must re-light cleanly after forced_off recovery");
+        assert!(!ctx.relight_pending);
+        assert_eq!(ctx.lease_state, LaserLeaseState::Armed);
+        assert_eq!(ctx.relight_fail_streak, 0);
+        assert_eq!(ctx.lease_recover_streak, 0);
+        assert!(ctx.force_rescan, "relight recovery must trigger discovery rescan");
+        {
+            let st = kstate.lock().unwrap();
+            assert_eq!(st.unleased_tx_enable_violations, 0);
+            assert_eq!(st.dtx_on_ioctl_writes, writes_before + 1);
+        }
+
+        // 4. Unpatched old-kernel fail-closed check (P0-1 strict invariant):
+        //    When `forced_off` remains latched, `olt_set_laser(true)` MUST fail closed
+        //    with `Err(ETIMEDOUT)` and MUST NEVER emit `fttr_ctrl("tx_disable=0")`!
+        zx201::olt_set_laser(&mut ctx, false).unwrap();
+        let tx_en_before = {
+            let mut st = kstate.lock().unwrap();
+            st.disarm_clears_forced_off = false;
+            st.forced_off = true;
+            st.laser_owner = false;
+            st.lease_ms = 0;
+            st.dtx_tx_cfg = 0x37;
+            st.tx_enable_count
+        };
+        assert_eq!(zx201::olt_set_laser(&mut ctx, true), Err(err::ETIMEDOUT));
+        assert!(!ctx.laser_on);
+        {
+            let st = kstate.lock().unwrap();
+            assert_eq!(
+                st.tx_enable_count, tx_en_before,
+                "must NEVER invoke fttr_ctrl(tx_disable=0) when kernel lease_arm fails"
+            );
+            assert_eq!(st.unleased_tx_enable_violations, 0);
+            assert_ne!(st.dtx_tx_cfg & 0x01, 0, "laser must remain dark in hardware");
+        }
+
+        // 5. Laser-on rollback checks:
+        //    (5a) DTX ioctl fails, tx_disable=1 rollback succeeds -> lease disarmed, laser_on=false.
+        {
+            let mut st = kstate.lock().unwrap();
+            st.disarm_clears_forced_off = true;
+            st.forced_off = false;
+            st.fail_dtx_io = true;
+            st.fail_tx_disable_1 = false;
+            st.dtx_tx_cfg = 0x37;
+        }
+        assert!(zx201::olt_set_laser(&mut ctx, true).is_err());
+        assert!(!ctx.laser_on);
+        assert!(!ctx.lease_expire_forced);
+        assert_eq!(kstate.lock().unwrap().lease_ms, 0);
+
+        //    (5b) DTX ioctl fails AND tx_disable=1 rollback ALSO fails -> kernel lease MUST
+        //         already be armed + owned so hardware watchdog expiry guarantees shutoff!
+        {
+            let mut st = kstate.lock().unwrap();
+            st.fail_dtx_io = true;
+            st.fail_tx_disable_1 = true;
+            st.dtx_tx_cfg = 0x37;
+        }
+        assert!(zx201::olt_set_laser(&mut ctx, true).is_err());
+        assert!(ctx.laser_on);
+        assert!(ctx.lease_expire_forced);
+        {
+            let st = kstate.lock().unwrap();
+            assert!(
+                st.lease_ms > 0 && st.laser_owner,
+                "P0-1: when laser-on rollback fails, kernel lease + owner MUST already be active"
+            );
+            assert_eq!(st.unleased_tx_enable_violations, 0);
+        }
+        // Reset rollback fault for relight retry-cap check below
+        {
+            let mut st = kstate.lock().unwrap();
+            st.fail_tx_disable_1 = false;
+        }
+        ctx.laser_on = false;
+        ctx.lease_expire_forced = false;
+
+        // 6. Relight failure backoff + bounded retry cap (never stuck silent, never infinite spam)
+        ctx.schedule_relight(300);
+        for attempt in 1..=crate::types::FTTR_MAX_RELIGHT_RETRIES {
+            zx201::olt_relight_complete(&mut ctx);
+            assert_eq!(ctx.relight_fail_streak, attempt);
+            assert!(ctx.relight_pending, "attempt {attempt} must reschedule with backoff");
+        }
+        // One more failure exceeds cap and halts automatic retries cleanly
+        zx201::olt_relight_complete(&mut ctx);
+        assert!(!ctx.relight_pending);
+        assert!(!ctx.laser_on);
+        assert_eq!(kstate.lock().unwrap().unleased_tx_enable_violations, 0);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unsynced_relock_cap_stops_flap_storm_and_dba_propagates_errors_and_sysfs_retries() {
+        let dir = make_temp_dir("cap_dba");
+        let (mut ctx, bus, clock, sysfs, _) = make_test_ctx(&dir, 0x6000_2200, UrxProfile::Auto);
+        zx201::olt_hw_init(&mut ctx).unwrap();
+        zx201::olt_set_laser(&mut ctx, true).unwrap();
+
+        // Exhaust unsynced relock cap across multiple bringup windows -> must stop flapping laser
+        ctx.onus[0].present = true;
+        ctx.onus[0].online = true;
+        ctx.onus[0].onu_id = 0;
+        ctx.onus[0].sn = "ZTEG00000022".into();
+        ctx.onus[0].state = OnuState::O5Operation;
+        ctx.onus[0].omci_timeouts = 3;
+        ctx.onus[0].last_seen_mono = clock.mono_sec();
+        ctx.relocks_since_sync = crate::types::FTTR_MAX_RELOCKS_UNSYNCED;
+        ctx.relocks = 0;
+        ctx.relight_pending = false;
+
+        zx201::olt_poll_ploam_and_ranging(&mut ctx);
+        assert!(!ctx.relight_pending, "unsynced cap must halt endless laser restarts");
+        assert!(ctx.laser_on, "laser stays safely on while capped");
+        assert!(ctx.relock_cap_logged);
+
+        // Manual rescan resets unsynced cap & status exposes omci_ready=false for O5_OPERATION
+        let st = ipc::build_status_json(&ctx);
+        let onu0 = match st.get("onus") {
+            Some(JsonValue::Array(items)) => items.first().expect("onu0"),
+            other => panic!("expected onus array, got {other:?}"),
+        };
+        assert_eq!(onu0.get_bool("omci_ready"), Some(false));
+        assert_eq!(
+            st.get_i64("relocks_since_sync"),
+            Some(crate::types::FTTR_MAX_RELOCKS_UNSYNCED as i64)
+        );
+        let res = ipc::handle_action_rpc(
+            &mut ctx,
+            &JsonValue::Object(vec![("cmd".into(), JsonValue::Str("rescan".into()))]),
+        )
+        .unwrap();
+        assert_eq!(res.get_bool("ok"), Some(true));
+        assert_eq!(ctx.relocks_since_sync, 0);
+        assert!(!ctx.relock_cap_logged);
+
+        // Upstream #870: dba_commit_bwmap rejects empty and propagates CPU write failure
+        assert_eq!(zx201::dba_commit_bwmap(&mut ctx, &[], 0), Err(err::EINVAL));
+        let idle = [BwmEntry::new(
+            0x0fff,
+            0,
+            0,
+            BWM_EMPTY_ACCESS | BWM_END_OF_FRM | BWM_END_OF_MAP,
+        )];
+        assert_eq!(zx201::dba_commit_bwmap(&mut ctx, &idle, 0), Ok(()));
+        assert_eq!(bus.peek_reg(reg::DBA_CPU_CTRL), 0);
+
+        // Upstream eb692f04: sysfs write retry tracks per-attribute failure mask
+        ctx.sysfs_synced = true;
+        ctx.sysfs_retry_mask = 0x02; // simulate brport write failure pending retry
+        zx201::sync_datapath_sysfs(&mut ctx, false);
+        assert_eq!(ctx.sysfs_retry_mask, 0);
+        assert_eq!(
+            sysfs.last_sysfs("/sys/class/net/fttr0/brport/hairpin_mode").as_deref(),
+            Some("1\n")
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

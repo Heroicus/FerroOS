@@ -5,7 +5,7 @@ import {
   h, renderButton as mkBtn, renderModalActions as mkFoot,
   renderSwitchRow, renderSelect, renderPasswordToggle, fmtDuration,
   renderAlert, renderBadge, renderCard, renderDataTable, renderStatTile, renderTabs,
-  clearEl,
+  clearEl, isSubtreeEqual, patchDisplaySubtrees, preserveUiState,
 } from '../../lib/ui-kit.js';
 
 export const LONG_OPTS = { timeoutMs: 60000 };
@@ -67,7 +67,10 @@ export function mkSelect(opts, curVal, extra = {}) {
 }
 
 export function mkSwitch(title, desc, checked, onChange, disabled = false) {
-  const chk = h('input', { type: 'checkbox', class: 'apple-switch', role: 'switch', checked: Boolean(checked), disabled: Boolean(disabled), onChange: onChange ? () => onChange(chk.checked) : null });
+  const chk = h('input', {
+    type: 'checkbox', class: 'apple-switch', role: 'switch', checked: Boolean(checked), disabled: Boolean(disabled),
+    onChange: onChange ? (ev) => onChange(Boolean((ev?.currentTarget || chk.__ferroLive || chk).checked)) : null,
+  });
   chk.checked = Boolean(checked);
   return { row: renderSwitchRow(title, desc, chk), chk };
 }
@@ -76,12 +79,13 @@ export function inlineToggle(checked, disabled, onToggle, aria) {
   const chk = h('input', {
     type: 'checkbox', class: 'apple-switch', role: 'switch', checked: Boolean(checked), disabled: Boolean(disabled),
     ...(aria ? { 'aria-label': aria } : {}),
-    onChange: async () => {
-      const next = chk.checked;
-      chk.disabled = true;
+    onChange: async (ev) => {
+      const live = ev?.currentTarget || chk.__ferroLive || chk;
+      const next = live.checked;
+      live.disabled = true;
       try { await onToggle(next); }
-      catch { chk.checked = !next; }
-      finally { if (chk.isConnected !== false) chk.disabled = Boolean(disabled); }
+      catch { live.checked = !next; }
+      finally { if (live.isConnected !== false) live.disabled = Boolean(disabled); }
     },
   });
   chk.checked = Boolean(checked);
@@ -148,14 +152,28 @@ export const renderLoadError = (title, err, onRetry) => renderCard(mkHead(title,
 export const validIpv4 = (ip) => { const ps = String(ip || '').trim().split('.'); return ps.length === 4 && ps.every((p) => /^\d{1,3}$/.test(p) && Number(p) <= 255); };
 export const validIpv6 = (raw) => {
   const s = String(raw || '').trim();
-  if (!s || !s.includes(':') || s.includes('/') || !/^[0-9a-fA-F:]+$/.test(s) || s.includes(':::')) return false;
-  const halves = s.split('::');
+  if (!s || !s.includes(':') || s.includes('/') || s.includes(':::')) return false;
+  // Optional trailing embedded IPv4 tail (e.g. ::ffff:1.2.3.4, 2001:4860:4860::0.0.136.136) counts as two groups.
+  let body = s, tailGroups = 0;
+  const vt = /((?:\d{1,3}\.){3}\d{1,3})$/.exec(s);
+  if (vt) {
+    const v4 = vt[1];
+    const cut = s.length - v4.length;
+    if (!cut || s[cut - 1] !== ':' || !validIpv4(v4)) return false;
+    body = s.slice(0, cut);
+    tailGroups = 2;
+    // 'a::1.2.3.4' keeps its '::' terminator; 'a:b:1.2.3.4' drops the single ':' separator.
+    if (!body.endsWith('::')) body = body.slice(0, -1);
+  }
+  if (!/^[0-9a-fA-F:]+$/.test(body)) return false;
+  const halves = body.split('::');
   if (halves.length > 2) return false;
   const parse = (p) => (p ? p.split(':') : []);
   const lo = parse(halves[0]);
   const hi = halves.length === 2 ? parse(halves[1]) : [];
   if (lo.some((g) => !/^[0-9a-fA-F]{1,4}$/.test(g)) || hi.some((g) => !/^[0-9a-fA-F]{1,4}$/.test(g))) return false;
-  return halves.length === 2 ? (lo.length + hi.length < 8) : (lo.length === 8);
+  const n = lo.length + hi.length + tailGroups;
+  return halves.length === 2 ? (n < 8) : (n === 8);
 };
 export const validIpv4Cidr = (s) => { const t = String(s || '').trim(); const i = t.indexOf('/'); return i > 0 && validIpv4(t.slice(0, i)) && /^\d{1,2}$/.test(t.slice(i + 1)) && Number(t.slice(i + 1)) <= 32; };
 export const validIpv4OrCidr = (s) => (String(s || '').includes('/') ? validIpv4Cidr(s) : validIpv4(s));
@@ -175,23 +193,46 @@ export const validHttpUrl = (u) => { const s = String(u || '').trim(); if (!s) r
 export const utf8ByteLen = (s) => (typeof TextEncoder !== 'undefined' ? new TextEncoder().encode(String(s ?? '')).length : unescape(encodeURIComponent(String(s ?? ''))).length);
 export const fmtRemain = (exp) => { const d = Number(exp || 0) - Math.floor(Date.now() / 1000); return !exp || !Number.isFinite(d) ? '--' : d <= 0 ? '即将过期' : `剩余 ${fmtDuration(d)}`; };
 
+export { patchDisplaySubtrees as patchDisplaySubtreesSafe };
+
 export function createRevMount(paintFn) {
   const host = stk();
   let rev = 0;
-  const refresh = async () => {
+  const refresh = async ({ silent = false } = {}) => {
     const my = ++rev;
     try {
-      const node = await paintFn(refresh);
-      if (my !== rev) return;
+      const node = await paintFn(() => refresh({ silent: false }), { silent });
+      if (my !== rev) {
+        node?._cleanup?.();
+        return;
+      }
+      if (!node) return;
+      if (silent && host.firstChild) {
+        preserveUiState(host, () => {
+          const cur = host.firstChild;
+          if (isSubtreeEqual(cur, node) || patchDisplaySubtrees(cur, node)) {
+            node?._cleanup?.();
+            return;
+          }
+          cur?._cleanup?.();
+          clearEl(host);
+          host.appendChild(node);
+        });
+        return;
+      }
+      host.firstChild?._cleanup?.();
       clearEl(host);
-      if (node) host.appendChild(node);
+      host.appendChild(node);
     } catch (e) {
       if (my !== rev) return;
+      if (silent && host.firstChild) return;
+      host.firstChild?._cleanup?.();
       clearEl(host);
-      host.appendChild(renderLoadError('加载失败', e, refresh));
+      host.appendChild(renderLoadError('加载失败', e, () => refresh({ silent: false })));
     }
   };
-  host._cleanup = () => { ++rev; };
+  host._silentRefresh = () => refresh({ silent: true });
+  host._cleanup = () => { ++rev; host.firstChild?._cleanup?.(); };
   return { host, refresh };
 }
 

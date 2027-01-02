@@ -24,7 +24,7 @@ const Q_COUNTERS: [(&str, &str, &str); 5] = [
     ("ps_drain:", "expired", "ps_expired_delta"),
     ("ps_drain:", "forced", "ps_forced_delta"),
 ];
-const MAX_SAMPLE_GAP_MS: u64 = 5000;
+const MAX_SAMPLE_GAP_MS: u64 = 12_000;
 const RESET_SOURCE: u32 = 1 << 7;
 const RESET_STATION: u32 = 1 << 8;
 const RESET_NETDEV: u32 = 1 << 9;
@@ -1070,8 +1070,80 @@ mod tests {
         }
         assert!(!root.tick(&mut live, &mut bb, 4, 7).has_field(VALID_SEC_HW));
         assert!(root.tick(&mut live, &mut bb, 5, 7).has_field(VALID_SEC_HW));
-        let f = root.tick(&mut live, &mut bb, 12, 7);
+        let f = root.tick(&mut live, &mut bb, 20, 7);
         assert!(!f.has_field(VALID_SEC_HW));
+        assert!(bb.export_json(0, 1).contains("\"observation_gap\":true"));
+    }
+
+    #[test]
+    fn unattended_5s_jitter_stays_continuous_and_15s_triggers_gap() {
+        let root = Fixture::new("gap-12s");
+        let mut live = LiveSampler::new(&root.0);
+        let mut bb = BlackboxEngine::new();
+
+        let write_sample = |step: u64| {
+            fs::write(
+                root.0.join("proc/stat"),
+                format!(
+                    "cpu {} 0 0 {} 0 0 {} 0 0 0\ncpu0 {} 0 0 {} 0 0 {} 0\ncpu1 0 0 0 {} 0 0 0 0\nintr 0\n",
+                    step * 40,
+                    step * 150,
+                    step * 10,
+                    step * 40,
+                    step * 50,
+                    step * 10,
+                    step * 100
+                ),
+            )
+            .unwrap();
+            fs::write(
+                root.0.join("sys/kernel/debug/zx279133-ipsec/stats"),
+                format!("rfc4106(gcm(aes)) 1000 {} 2345 0 {}\n", step * 9, step),
+            )
+            .unwrap();
+        };
+
+        // 1. Cold baseline at t = 10_000 ms
+        write_sample(1);
+        let mut raw1 = RawBlackboxInput {
+            ts_sec: 1_000_010,
+            uptime_ms: 10_000,
+            ..Default::default()
+        };
+        let d1 = live.sample(&mut raw1, true, None);
+        let _ = bb.record_with_detail(raw1, 1, d1);
+
+        // 2. Unattended 5s sleep jitter (+5050 ms -> t = 15_050 ms): MUST stay continuous, NO gap!
+        write_sample(2);
+        let mut raw2 = RawBlackboxInput {
+            ts_sec: 1_000_015,
+            uptime_ms: 15_050,
+            ..Default::default()
+        };
+        let d2 = live.sample(&mut raw2, true, None).unwrap();
+        assert!(!d2.observation_gap);
+        assert_eq!(d2.span_ms, Some(5_050));
+        assert!(!raw2.observation_gap);
+        assert_eq!(raw2.cpu_total_x10, Some(250));
+        assert_eq!(raw2.cpu_softirq_x10, Some(50));
+        let f2 = bb.record_with_detail(raw2, 1, Some(d2));
+        assert!(f2.has_field(VALID_SEC_HW));
+        assert_eq!((f2.cpu_total_x10, f2.cpu_softirq_x10), (250, 50));
+
+        // 3. Real 15_000 ms stall (-> t = 30_050 ms > 12_000 ms): MUST flag observation_gap & reset baseline
+        write_sample(3);
+        let mut raw3 = RawBlackboxInput {
+            ts_sec: 1_000_030,
+            uptime_ms: 30_050,
+            ..Default::default()
+        };
+        let d3 = live.sample(&mut raw3, true, None).unwrap();
+        assert!(d3.observation_gap);
+        assert_eq!(d3.span_ms, None);
+        assert!(raw3.observation_gap);
+        assert_eq!(raw3.cpu_total_x10, None);
+        let f3 = bb.record_with_detail(raw3, 1, Some(d3));
+        assert!(!f3.has_field(VALID_SEC_HW));
         assert!(bb.export_json(0, 1).contains("\"observation_gap\":true"));
     }
 }

@@ -3,6 +3,7 @@
 
 import {
   h,
+  patchChildren,
   fmtTimestamp,
   renderAlert,
   renderBadge,
@@ -10,7 +11,7 @@ import {
   renderCard,
   renderDataTable,
 } from '../../lib/ui-kit.js';
-import { WAN_WRITE_TIMEOUT_MS, clearEl, mkHead, openConfirmModal } from './common.js';
+import { WAN_WRITE_TIMEOUT_MS, mkHead, openConfirmModal } from './common.js';
 import {
   MODE_LBL,
   deriveVendor,
@@ -122,8 +123,8 @@ function openToolDrawer(ctx, title, action, res, onRerun) {
 }
 
 export function renderPonDiagPane(ctx, diagHost, pon, { dis, onRefreshAll }) {
-  clearEl(diagHost);
   const present = pon.pon_hardware_present !== false && String(pon.o_state || '').toUpperCase() !== 'NOT_PRESENT';
+  const liveOf = (el) => el?.__ferroLive || el;
   const diags = [
     ['omci_capture', '管理报文实时抓包'],
     ['events', '光口注册事件日志'],
@@ -136,7 +137,8 @@ export function renderPonDiagPane(ctx, diagHost, pon, { dis, onRefreshAll }) {
   ];
 
   const runTool = async (action, label, isDiag, btn) => {
-    if (btn) btn.disabled = true;
+    const liveBtn = liveOf(btn);
+    if (liveBtn) liveBtn.disabled = true;
     try {
       const res = await ctx.api.post('/api/wan/pon', { action }, { timeoutMs: WAN_WRITE_TIMEOUT_MS });
       if (res?.ok === false) { ctx.store.toast(`${label}失败：${res.message || res.error || '执行失败'}`, 'danger'); return; }
@@ -145,30 +147,36 @@ export function renderPonDiagPane(ctx, diagHost, pon, { dis, onRefreshAll }) {
     } catch (e) {
       ctx.store.toast(`${label}失败：${e?.message || e}`, 'danger');
     } finally {
-      if (btn) btn.disabled = dis || (action !== 'clear_mac' && !present);
+      const target = liveOf(btn);
+      if (target && target.isConnected !== false) target.disabled = dis || (action !== 'clear_mac' && !present);
     }
   };
 
-  const refreshBtn = renderButton('重新采集光路快照', 'btn-sm btn-primary', async () => {
-    refreshBtn.disabled = true;
-    refreshBtn.textContent = '采集中…';
+  const refreshBtn = renderButton('重新采集光路快照', 'btn-sm btn-primary', async (ev) => {
+    const liveBtn = ev?.currentTarget || liveOf(refreshBtn);
+    liveBtn.disabled = true;
+    liveBtn.textContent = '采集中…';
     try {
       if (onRefreshAll) await onRefreshAll();
       ctx.store.toast('光路物理层与业务流表已刷新', 'ok');
     } catch (e) {
       ctx.store.toast(`刷新失败：${e?.message || e}`, 'danger');
     } finally {
-      refreshBtn.disabled = false;
-      refreshBtn.textContent = '重新采集光路快照';
+      const target = liveOf(refreshBtn);
+      if (target && target.isConnected !== false) {
+        target.disabled = false;
+        target.textContent = '重新采集光路快照';
+      }
     }
   });
 
-  diagHost.appendChild(renderCard(
+  const serdesCard = renderCard(
     mkHead('SerDes 物理层锁定与 OLT 硬件流表', renderBadge('info', '实时内嵌诊断'), refreshBtn),
     renderSerdesAndOltPanel(pon)
-  ));
+  );
+  serdesCard.setAttribute('data-key', 'pon-diag-serdes');
 
-  diagHost.appendChild(renderCard(
+  const maintCard = renderCard(
     mkHead('在线抓包探测与硬件维护', renderBadge('muted', dis ? '只读回放' : '在线维护')),
     h('div', { class: 'dual-panel-grid' },
       h('div', { class: 'soft-panel stack' },
@@ -176,7 +184,7 @@ export function renderPonDiagPane(ctx, diagHost, pon, { dis, onRefreshAll }) {
         h('span', { class: 'hint' }, '实时采集局端管理交互报文、注册状态变迁与同分光器下挂设备信息。'),
         h('div', { class: 'row', style: { gap: '8px', flexWrap: 'wrap' } },
           ...diags.map(([a, l]) => {
-            const b = renderButton(l, '', () => runTool(a, l, true, b), { disabled: dis || !present });
+            const b = renderButton(l, '', (ev) => runTool(a, l, true, ev?.currentTarget || b), { disabled: dis || !present });
             return b;
           }))),
       h('div', { class: 'soft-panel stack' },
@@ -185,12 +193,18 @@ export function renderPonDiagPane(ctx, diagHost, pon, { dis, onRefreshAll }) {
         h('div', { class: 'row', style: { gap: '8px', flexWrap: 'wrap' } },
           ...ops.map(([a, l, danger, sum, det]) => {
             const b = renderButton(l, danger ? 'btn-danger' : '',
-              () => openConfirmModal(ctx, {
-                title: `确认${l}`, summary: sum, detail: det, confirmLabel: `确认${l}`, danger,
-                onConfirm: () => runTool(a, l, false, b),
-              }),
+              (ev) => {
+                const trig = ev?.currentTarget || b;
+                openConfirmModal(ctx, {
+                  title: `确认${l}`, summary: sum, detail: det, confirmLabel: `确认${l}`, danger,
+                  onConfirm: () => runTool(a, l, false, trig),
+                });
+              },
               { disabled: dis || (a !== 'clear_mac' && !present) });
             return b;
           }))))
-  ));
+  );
+  maintCard.setAttribute('data-key', 'pon-diag-maint');
+
+  patchChildren(diagHost, [serdesCard, maintCard]);
 }

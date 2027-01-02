@@ -1,4 +1,4 @@
-import{h,clearEl,copyText,renderAlert,renderPasswordToggle,renderSelect}from'../../lib/ui-kit.js?v=248f51b1';import{formatWifiQrPayload,renderQrSvg}from'./qr.js?v=248f51b1';import{overviewCache,ENC_LABELS,el,btn,vis,bandLabel,deriveWifiStatus}from'./helpers.js?v=248f51b1';function isMloSsid(item){if(!item||typeof item!=='object')return false;const role=String(item.role||'').trim().toLowerCase();return Boolean(item.mlo
+import{h,clearEl,copyText,renderAlert,renderPasswordToggle,renderSelect}from'../../lib/ui-kit.js?v=d98b8be4';import{formatWifiQrPayload,renderQrSvg}from'./qr.js?v=d98b8be4';import{overviewCache,ENC_LABELS,el,btn,vis,bandLabel,deriveWifiStatus}from'./helpers.js?v=d98b8be4';function isMloSsid(item){if(!item||typeof item!=='object')return false;const role=String(item.role||'').trim().toLowerCase();return Boolean(item.mlo
 ||item.mld
 ||String(item.device||'').includes(',')
 ||role==='mlo'

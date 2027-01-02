@@ -5,7 +5,7 @@
 import { h, renderSelect, renderSwitchRow } from '../../lib/ui-kit.js';
 import { normalizeTxPayload, isTxPending } from '../../lib/api.js';
 import {
-  IPV4_RE, WAN_V6_MODES, defaultWanV6Mode, inRange, isDialWanLine, mkIn, normMac,
+  IPV4_RE, WAN_V6_MODES, defaultWanV6Mode, hasActiveV6Companion, inRange, isDialWanLine, mkIn, normMac,
   normalizeWanV6Value, openConfirmModal, parseList, validUnicastMac,
 } from './common.js';
 
@@ -41,11 +41,11 @@ export const asStrArr = (v) => (Array.isArray(v) ? v.map((x) => String(x || '').
 const fmtPort = (p) => (/^(phy\d+-ap\d+|wlan\d+)/i.test(String(p || '')) ? 'Wi-Fi' : String(p || ''));
 export const mkSel = (o, v, d, fn) => renderSelect(o, v, { disabled: d, onChange: (e) => fn(e.target.value) });
 export const mkSw = (t, s, c, fn, d = false) => {
-  const cb = h('input', { type: 'checkbox', class: 'apple-switch', checked: Boolean(c), disabled: d, onChange: () => fn(Boolean(cb.checked)) });
+  const cb = h('input', { type: 'checkbox', class: 'apple-switch', checked: Boolean(c), disabled: d, onChange: (e) => fn(Boolean((e?.target || cb.__ferroLive || cb).checked)) });
   return renderSwitchRow(t, s, cb);
 };
 export const mkBindIn = (v, ph, d, fn, ex = {}) => {
-  const el = mkIn(v, ph, d, { onInput: () => fn(el.value), ...ex });
+  const el = mkIn(v, ph, d, { onInput: (e) => fn(String((e?.target || el.__ferroLive || el).value ?? '')), ...ex });
   return el;
 };
 
@@ -228,19 +228,25 @@ export function genUla() {
   return `fd${(r() & 0xff).toString(16).padStart(2, '0')}:${r().toString(16).padStart(4, '0')}:${r().toString(16).padStart(4, '0')}::/48`;
 }
 
-export function mkDraft(i, isCreate) {
+export function mkDraft(i, isCreate, allInterfaces = []) {
   if (isCreate) {
-    return { isCreate: true, name: '', proto: 'dhcp', device: '', ipaddr: '', netmask: '255.255.255.0', gateway: '', ip6assign: '', username: '', password: '', service: '', ac: '', ipv6: 'auto', keepalive: '', pppd_options: '', hostname: '', defaultroute: true, reqaddress: 'try', reqprefix: 'auto', auto: true, disabled: false, mtu: '', initialMtu: '', metric: '', initialMetric: '', macaddr: '', useCustomDns: false, hadCustomDns: false, runtimeDns: '', dns: '', peerdns: true, zone: 'wan', initialZone: 'wan' };
+    return { isCreate: true, name: '', proto: 'dhcp', device: '', ipaddr: '', netmask: '255.255.255.0', gateway: '', ip6assign: '', username: '', password: '', service: '', ac: '', ipv6: 'auto', hasV6Companion: false, keepalive: '', pppd_options: '', hostname: '', defaultroute: true, reqaddress: 'try', reqprefix: 'auto', auto: true, disabled: false, mtu: '', initialMtu: '', metric: '', initialMetric: '', macaddr: '', useCustomDns: false, hadCustomDns: false, runtimeDns: '', dns: '', peerdns: true, zone: 'wan', initialZone: 'wan' };
   }
   const peerdns = i.peerdns !== false && i.peerdns !== '0';
   const cfgDns = i.config_dns !== undefined ? parseList(i.config_dns) : (!peerdns ? parseList(i.dns) : []);
   const z = String(i.zone || '').trim(), m = i.mtu != null ? String(i.mtu) : '', mt = i.metric != null ? String(i.metric) : '';
+  const hasV6Companion = hasActiveV6Companion(
+    i.name,
+    allInterfaces,
+    typeof i.has_v6_companion === 'boolean' ? i.has_v6_companion : null,
+  );
   return {
     isCreate: false, name: i.name, proto: i.proto || 'none', device: i.config_device || i.device || '',
     ipaddr: i.ipaddr || '', netmask: i.netmask || (i.proto === 'static' ? '255.255.255.0' : ''), gateway: i.gateway || '',
     ip6assign: i.ip6assign != null ? String(i.ip6assign) : (i.name === 'lan' ? '60' : ''),
     username: i.username || '', password: '', service: i.service || '', ac: i.ac || '',
-    ipv6: normalizeWanV6Value(i.ipv6, i.name),
+    ipv6: normalizeWanV6Value(i.ipv6, i.name, hasV6Companion),
+    hasV6Companion,
     keepalive: i.keepalive || '', pppd_options: i.pppd_options || '', hostname: i.hostname || '',
     defaultroute: i.defaultroute !== false && i.defaultroute !== '0', reqaddress: i.reqaddress || 'try', reqprefix: i.reqprefix || 'auto',
     auto: i.auto !== false && i.auto !== '0', disabled: i.disabled === true || i.disabled === '1',
@@ -277,8 +283,8 @@ export function buildPayload(action, d) {
   if (d.isCreate ? d.mtu !== '' : d.mtu !== d.initialMtu) p.mtu = d.mtu !== '' ? Number(d.mtu) : '';
   if (d.isCreate ? d.metric !== '' : d.metric !== d.initialMetric) p.metric = d.metric !== '' ? Number(d.metric) : '';
   if (d.proto === 'static') Object.assign(p, { ipaddr: d.ipaddr, netmask: d.netmask || '255.255.255.0', gateway: d.gateway || '', ip6assign: d.ip6assign || '' });
-  else if (d.proto === 'pppoe') { Object.assign(p, { username: d.username, service: d.service || '', ac: d.ac || '', ipv6: d.ipv6 || defaultWanV6Mode(d.name), keepalive: d.keepalive || '', pppd_options: d.pppd_options || '', defaultroute: Boolean(d.defaultroute) }); if (d.password) p.password = d.password; }
-  else if (d.proto === 'dhcp') Object.assign(p, { hostname: d.hostname || '', ipv6: d.ipv6 || defaultWanV6Mode(d.name), defaultroute: Boolean(d.defaultroute) });
+  else if (d.proto === 'pppoe') { Object.assign(p, { username: d.username, service: d.service || '', ac: d.ac || '', ipv6: d.ipv6 || defaultWanV6Mode(d.name, Boolean(d.hasV6Companion)), keepalive: d.keepalive || '', pppd_options: d.pppd_options || '', defaultroute: Boolean(d.defaultroute) }); if (d.password) p.password = d.password; }
+  else if (d.proto === 'dhcp') Object.assign(p, { hostname: d.hostname || '', ipv6: d.ipv6 || defaultWanV6Mode(d.name, Boolean(d.hasV6Companion)), defaultroute: Boolean(d.defaultroute) });
   else if (d.proto === 'dhcpv6') Object.assign(p, { reqaddress: d.reqaddress || 'try', reqprefix: d.reqprefix || 'auto' });
   return p;
 }

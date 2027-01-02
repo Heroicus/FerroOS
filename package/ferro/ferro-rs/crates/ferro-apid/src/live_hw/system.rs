@@ -354,6 +354,27 @@ pub(crate) fn collect_thermal_sensors_in(
     shm_wifi24_c: Option<f64>,
     shm_optical_c: Option<f64>,
 ) -> Vec<ThermalSensorReading> {
+    collect_thermal_sensors_with(
+        sysroot,
+        shm_soc_c,
+        shm_wifi5_c,
+        shm_wifi24_c,
+        shm_optical_c,
+        |p| fs::read_to_string(p),
+    )
+}
+
+fn collect_thermal_sensors_with<F>(
+    sysroot: Option<&Path>,
+    shm_soc_c: Option<f64>,
+    shm_wifi5_c: Option<f64>,
+    shm_wifi24_c: Option<f64>,
+    shm_optical_c: Option<f64>,
+    mut read_str: F,
+) -> Vec<ThermalSensorReading>
+where
+    F: FnMut(&Path) -> std::io::Result<String>,
+{
     let mut out: Vec<ThermalSensorReading> = Vec::new();
     let mut has_cpu = false;
     let mut wifi_count = 0u32;
@@ -410,6 +431,16 @@ pub(crate) fn collect_thermal_sensors_in(
         });
     }
 
+    enum HwmonTarget {
+        Cpu,
+        Nvme,
+        Wifi {
+            id: String,
+            fixed_label: Option<&'static str>,
+        },
+        Optical,
+    }
+
     let hwmon_dir = crate::snapshot::resolve_in_sysroot(sysroot, "/sys/class/hwmon");
     if let Ok(rd) = fs::read_dir(&hwmon_dir) {
         let mut entries: Vec<_> = rd.flatten().collect();
@@ -417,14 +448,56 @@ pub(crate) fn collect_thermal_sensors_in(
         for ent in entries {
             let p = ent.path();
             let dir_name = ent.file_name().to_string_lossy().to_string();
-            let drv_name = fs::read_to_string(p.join("name"))
+            let drv_name = read_str(&p.join("name"))
                 .ok()
                 .map(|s| s.trim().to_ascii_lowercase())
                 .unwrap_or_default();
             if drv_name.is_empty() {
                 continue;
             }
-            let Ok(temp_raw) = fs::read_to_string(p.join("temp1_input")) else {
+
+            // Classify by static driver name & check SHM deduplication BEFORE reading `temp1_input`
+            // so already-populated SHM sensors (and unrecognized hwmon drivers like `zx279133_pvt`)
+            // never trigger synchronous MT7993 MCU thermal queries or redundant PVT conversions.
+            let target = if matches!(
+                drv_name.as_str(),
+                "k10temp" | "coretemp" | "zenpower" | "x86_pkg_temp" | "acpitz"
+            ) {
+                if has_cpu {
+                    continue;
+                }
+                HwmonTarget::Cpu
+            } else if drv_name == "nvme" {
+                HwmonTarget::Nvme
+            } else if drv_name.starts_with("mt7996")
+                || drv_name.starts_with("mt7915")
+                || drv_name.starts_with("ath12k")
+                || drv_name.starts_with("ath11k")
+                || drv_name.starts_with("iwlwifi")
+            {
+                let (id, fixed_label) = if drv_name == "mt7996_phy0.0" {
+                    ("wifi24".to_string(), Some("2.4G"))
+                } else if drv_name == "mt7996_phy0.1" {
+                    ("wifi5".to_string(), Some("5G"))
+                } else if wifi_count == 0 {
+                    ("wifi0".to_string(), None)
+                } else {
+                    (format!("wifi{wifi_count}"), None)
+                };
+                if out.iter().any(|s| s.id == id) {
+                    continue;
+                }
+                HwmonTarget::Wifi { id, fixed_label }
+            } else if drv_name.starts_with("sfp") {
+                if out.iter().any(|s| s.kind == "optical") {
+                    continue;
+                }
+                HwmonTarget::Optical
+            } else {
+                continue;
+            };
+
+            let Ok(temp_raw) = read_str(&p.join("temp1_input")) else {
                 continue;
             };
             let Ok(mdeg) = temp_raw.trim().parse::<i64>() else {
@@ -433,21 +506,31 @@ pub(crate) fn collect_thermal_sensors_in(
             if mdeg <= -100_000 || mdeg >= 200_000 {
                 continue;
             }
-            let crit_c = fs::read_to_string(p.join("temp1_crit"))
+            let crit_c = read_str(&p.join("temp1_crit"))
                 .ok()
                 .and_then(|s| s.trim().parse::<i64>().ok())
                 .filter(|&v| v > 20_000 && v < 150_000)
                 .map(|v| round_temp_c(v, 1));
-            let label_hint = fs::read_to_string(p.join("temp1_label"))
-                .ok()
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty());
+            let need_label = matches!(
+                target,
+                HwmonTarget::Cpu
+                    | HwmonTarget::Nvme
+                    | HwmonTarget::Wifi {
+                        fixed_label: None,
+                        ..
+                    }
+            );
+            let label_hint = if need_label {
+                read_str(&p.join("temp1_label"))
+                    .ok()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+            } else {
+                None
+            };
 
-            if matches!(
-                drv_name.as_str(),
-                "k10temp" | "coretemp" | "zenpower" | "x86_pkg_temp" | "acpitz"
-            ) {
-                if !has_cpu {
+            match target {
+                HwmonTarget::Cpu => {
                     has_cpu = true;
                     out.push(ThermalSensorReading {
                         id: format!("hwmon_{drv_name}"),
@@ -460,41 +543,31 @@ pub(crate) fn collect_thermal_sensors_in(
                         source: format!("hwmon:{dir_name}/{drv_name}"),
                     });
                 }
-            } else if drv_name == "nvme" {
-                let idx = out.iter().filter(|s| s.kind == "nvme").count();
-                out.push(ThermalSensorReading {
-                    id: if idx == 0 {
-                        "nvme".to_string()
-                    } else {
-                        format!("nvme{idx}")
-                    },
-                    kind: "nvme".to_string(),
-                    label: label_hint.unwrap_or_else(|| "NVMe".to_string()),
-                    temp_c: round_temp_c(mdeg, 1),
-                    precision: 1,
-                    warn_c: 70.0,
-                    crit_c: crit_c.unwrap_or(82.0),
-                    source: format!("hwmon:{dir_name}/{drv_name}"),
-                });
-            } else if drv_name.starts_with("mt7996")
-                || drv_name.starts_with("mt7915")
-                || drv_name.starts_with("ath12k")
-                || drv_name.starts_with("ath11k")
-                || drv_name.starts_with("iwlwifi")
-            {
-                let (id, lbl) = if drv_name == "mt7996_phy0.0" {
-                    ("wifi24".to_string(), "2.4G".to_string())
-                } else if drv_name == "mt7996_phy0.1" {
-                    ("wifi5".to_string(), "5G".to_string())
-                } else if wifi_count == 0 {
-                    ("wifi0".to_string(), label_hint.unwrap_or_else(|| "Wi-Fi".to_string()))
-                } else {
-                    (
-                        format!("wifi{wifi_count}"),
-                        label_hint.unwrap_or_else(|| format!("Wi-Fi{}", wifi_count + 1)),
-                    )
-                };
-                if !out.iter().any(|s| s.id == id) {
+                HwmonTarget::Nvme => {
+                    let idx = out.iter().filter(|s| s.kind == "nvme").count();
+                    out.push(ThermalSensorReading {
+                        id: if idx == 0 {
+                            "nvme".to_string()
+                        } else {
+                            format!("nvme{idx}")
+                        },
+                        kind: "nvme".to_string(),
+                        label: label_hint.unwrap_or_else(|| "NVMe".to_string()),
+                        temp_c: round_temp_c(mdeg, 1),
+                        precision: 1,
+                        warn_c: 70.0,
+                        crit_c: crit_c.unwrap_or(82.0),
+                        source: format!("hwmon:{dir_name}/{drv_name}"),
+                    });
+                }
+                HwmonTarget::Wifi { id, fixed_label } => {
+                    let lbl = match fixed_label {
+                        Some(s) => s.to_string(),
+                        None if wifi_count == 0 => {
+                            label_hint.unwrap_or_else(|| "Wi-Fi".to_string())
+                        }
+                        None => label_hint.unwrap_or_else(|| format!("Wi-Fi{}", wifi_count + 1)),
+                    };
                     wifi_count += 1;
                     out.push(ThermalSensorReading {
                         id,
@@ -507,17 +580,18 @@ pub(crate) fn collect_thermal_sensors_in(
                         source: format!("hwmon:{dir_name}/{drv_name}"),
                     });
                 }
-            } else if drv_name.starts_with("sfp") && !out.iter().any(|s| s.kind == "optical") {
-                out.push(ThermalSensorReading {
-                    id: "optical".to_string(),
-                    kind: "optical".to_string(),
-                    label: "光模块".to_string(),
-                    temp_c: round_temp_c(mdeg, 2),
-                    precision: 2,
-                    warn_c: 65.0,
-                    crit_c: crit_c.unwrap_or(75.0),
-                    source: format!("hwmon:{dir_name}/{drv_name}"),
-                });
+                HwmonTarget::Optical => {
+                    out.push(ThermalSensorReading {
+                        id: "optical".to_string(),
+                        kind: "optical".to_string(),
+                        label: "光模块".to_string(),
+                        temp_c: round_temp_c(mdeg, 2),
+                        precision: 2,
+                        warn_c: 65.0,
+                        crit_c: crit_c.unwrap_or(75.0),
+                        source: format!("hwmon:{dir_name}/{drv_name}"),
+                    });
+                }
             }
         }
     }
@@ -527,21 +601,16 @@ pub(crate) fn collect_thermal_sensors_in(
         let mut entries: Vec<_> = rd.flatten().collect();
         entries.sort_by_key(|e| e.file_name());
         for ent in entries {
+            if out.len() >= 8 {
+                break;
+            }
             let ns = ent.file_name().to_string_lossy().to_string();
             if !ns.starts_with("thermal_zone") {
                 continue;
             }
-            let Ok(mdeg) = fs::read_to_string(ent.path().join("temp"))
-                .ok()
-                .and_then(|s| s.trim().parse::<i64>().ok())
-                .ok_or(())
-            else {
-                continue;
-            };
-            if mdeg <= -100_000 || mdeg >= 200_000 {
-                continue;
-            }
-            let ztype = fs::read_to_string(ent.path().join("type"))
+            // Read static `type` first so CPU thermal zones are skipped without touching `temp`
+            // whenever `has_cpu` is already satisfied by SHM or hwmon.
+            let ztype = read_str(&ent.path().join("type"))
                 .ok()
                 .map(|s| s.trim().to_string())
                 .unwrap_or_else(|| ns.clone());
@@ -551,7 +620,22 @@ pub(crate) fn collect_thermal_sensors_in(
                 || lc.contains("pkg")
                 || lc.contains("bigcore")
                 || lc == ns;
-            if is_cpu_zone && !has_cpu {
+            let want_cpu = is_cpu_zone && !has_cpu;
+            let want_nvme = !want_cpu && lc.contains("nvme") && !out.iter().any(|s| s.kind == "nvme");
+            if !want_cpu && !want_nvme {
+                continue;
+            }
+            let Ok(mdeg) = read_str(&ent.path().join("temp"))
+                .ok()
+                .and_then(|s| s.trim().parse::<i64>().ok())
+                .ok_or(())
+            else {
+                continue;
+            };
+            if mdeg <= -100_000 || mdeg >= 200_000 {
+                continue;
+            }
+            if want_cpu {
                 has_cpu = true;
                 out.push(ThermalSensorReading {
                     id: "soc".to_string(),
@@ -563,7 +647,7 @@ pub(crate) fn collect_thermal_sensors_in(
                     crit_c: 95.0,
                     source: format!("thermal:{ns}/{ztype}"),
                 });
-            } else if lc.contains("nvme") && !out.iter().any(|s| s.kind == "nvme") {
+            } else {
                 out.push(ThermalSensorReading {
                     id: "nvme".to_string(),
                     kind: "nvme".to_string(),
@@ -574,9 +658,6 @@ pub(crate) fn collect_thermal_sensors_in(
                     crit_c: 82.0,
                     source: format!("thermal:{ns}/{ztype}"),
                 });
-            }
-            if out.len() >= 8 {
-                break;
             }
         }
     }
@@ -1371,6 +1452,124 @@ cpu3 130 0 70 930 0 0 0 0
         )
         .unwrap();
         assert_eq!(read_os_desc_in(Some(&dir)), "FerroOS 6.2.4-r1");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn thermal_sensors_skip_redundant_hwmon_mcu_and_zone_reads_when_shm_populated() {
+        use std::cell::RefCell;
+
+        let dir = std::env::temp_dir().join(format!(
+            "ferro_sys_thermal_dedup_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+
+        let write_hwmon = |idx: u32, name: &str, temp: &str| {
+            let d = dir.join(format!("sys/class/hwmon/hwmon{idx}"));
+            fs::create_dir_all(&d).unwrap();
+            fs::write(d.join("name"), format!("{name}\n")).unwrap();
+            fs::write(d.join("temp1_input"), format!("{temp}\n")).unwrap();
+        };
+        write_hwmon(0, "zx279133_pvt", "51000");
+        write_hwmon(1, "mt7996_phy0.0", "47000");
+        write_hwmon(2, "mt7996_phy0.1", "63000");
+        write_hwmon(3, "sfp_ddm", "42500");
+        write_hwmon(4, "coretemp", "55000");
+
+        let tz0 = dir.join("sys/class/thermal/thermal_zone0");
+        fs::create_dir_all(&tz0).unwrap();
+        fs::write(tz0.join("type"), "soc-thermal\n").unwrap();
+        fs::write(tz0.join("temp"), "51200\n").unwrap();
+
+        // 1. Full SHM hit: ZERO reads of temp1_input / temp1_crit / temp1_label / thermal_zone0/temp
+        let reads_full = RefCell::new(Vec::<String>::new());
+        let res_full = collect_thermal_sensors_with(
+            Some(&dir),
+            Some(52.3),
+            Some(61.5),
+            Some(46.8),
+            Some(41.25),
+            |p| {
+                reads_full
+                    .borrow_mut()
+                    .push(p.to_string_lossy().to_string());
+                fs::read_to_string(p)
+            },
+        );
+        assert_eq!(res_full.len(), 4);
+        assert_eq!(res_full[0].id, "soc");
+        assert_eq!(res_full[1].id, "wifi5");
+        assert_eq!(res_full[2].id, "wifi24");
+        assert_eq!(res_full[3].id, "optical");
+        for path in reads_full.borrow().iter() {
+            assert!(
+                !path.ends_with("/temp1_input")
+                    && !path.ends_with("/temp1_crit")
+                    && !path.ends_with("/temp1_label")
+                    && !path.ends_with("/temp"),
+                "SHM-populated collect_thermal_sensors must NOT touch hardware temp sysfs: {path}"
+            );
+        }
+
+        // 2. Partial SHM hit (soc + wifi5 present, wifi24 + optical missing):
+        //    only reads mt7996_phy0.0 & sfp_ddm temp1_input; still skips phy0.1, pvt, coretemp, thermal_zone0/temp
+        let reads_partial = RefCell::new(Vec::<String>::new());
+        let res_partial = collect_thermal_sensors_with(
+            Some(&dir),
+            Some(52.3),
+            Some(61.5),
+            None,
+            None,
+            |p| {
+                reads_partial
+                    .borrow_mut()
+                    .push(p.to_string_lossy().to_string());
+                fs::read_to_string(p)
+            },
+        );
+        assert_eq!(res_partial.len(), 4);
+        assert!(res_partial.iter().any(|s| s.id == "wifi24" && s.source.contains("mt7996_phy0.0")));
+        assert!(res_partial.iter().any(|s| s.id == "optical" && s.source.contains("sfp_ddm")));
+        let rp = reads_partial.borrow();
+        assert!(rp.iter().any(|p| p.ends_with("hwmon1/temp1_input")));
+        assert!(rp.iter().any(|p| p.ends_with("hwmon3/temp1_input")));
+        assert!(!rp.iter().any(|p| p.ends_with("hwmon0/temp1_input")));
+        assert!(!rp.iter().any(|p| p.ends_with("hwmon2/temp1_input")));
+        assert!(!rp.iter().any(|p| p.ends_with("hwmon4/temp1_input")));
+        assert!(!rp.iter().any(|p| p.ends_with("thermal_zone0/temp")));
+
+        // 3. No SHM (generic/non-ZTE fallback): populates wifi24, wifi5, optical, cpu from hwmon
+        //    (and skips unrecognized zx279133_pvt & redundant thermal_zone0/temp once coretemp sets has_cpu)
+        let reads_fallback = RefCell::new(Vec::<String>::new());
+        let res_fallback = collect_thermal_sensors_with(
+            Some(&dir),
+            None,
+            None,
+            None,
+            None,
+            |p| {
+                reads_fallback
+                    .borrow_mut()
+                    .push(p.to_string_lossy().to_string());
+                fs::read_to_string(p)
+            },
+        );
+        assert_eq!(res_fallback.len(), 4);
+        assert!(res_fallback.iter().any(|s| s.id == "wifi24" && (s.temp_c - 47.0).abs() < 0.01));
+        assert!(res_fallback.iter().any(|s| s.id == "wifi5" && (s.temp_c - 63.0).abs() < 0.01));
+        assert!(res_fallback.iter().any(|s| s.id == "optical" && (s.temp_c - 42.5).abs() < 0.01));
+        assert!(res_fallback.iter().any(|s| s.id == "hwmon_coretemp" && (s.temp_c - 55.0).abs() < 0.01));
+        assert!(!reads_fallback.borrow().iter().any(|p| p.ends_with("hwmon0/temp1_input")));
+        assert!(!reads_fallback.borrow().iter().any(|p| p.ends_with("thermal_zone0/temp")));
+
+        // 4. Without coretemp hwmon and with no SHM: falls back cleanly to thermal_zone0/temp
+        fs::remove_dir_all(dir.join("sys/class/hwmon/hwmon4")).unwrap();
+        let res_tz = collect_thermal_sensors_in(Some(&dir), None, None, None, None);
+        assert!(res_tz
+            .iter()
+            .any(|s| s.id == "soc" && s.source == "thermal:thermal_zone0/soc-thermal" && (s.temp_c - 51.2).abs() < 0.01));
 
         let _ = fs::remove_dir_all(&dir);
     }

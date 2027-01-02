@@ -4561,10 +4561,18 @@ test('FerroOS 6.0.1 Pillar 4C: brand-icons, createAppMultiPicker, per-device mul
     const qk = renderOverviewAppIcon('夸克网盘', '', 28);
     assert.equal(qk.tagName, 'IMG');
     assert.match(qk.src, /quarkdrive\.[0-9a-f]+\.jpg$/);
-    const fb = renderOverviewAppIcon('Kimi', '', 20);
-    assert.equal(fb.tagName, 'SPAN');
-    assert.equal(fb.textContent, 'K');
-    assert.equal(fb.style.fontSize, '12px', 'monogram fallback must respect >=12px floor');
+    const kimi = renderOverviewAppIcon('Kimi', '', 20);
+    assert.equal(kimi.tagName, 'SPAN');
+    assert.ok(String(kimi.className || '').includes('ov-brand-svg'), 'Kimi must render dedicated vector SVG icon');
+    assert.equal(kimi.dataset?.appIcon, 'kimi');
+    assert.equal(kimi.textContent, '', 'vector SVG icon must not fall back to single-letter text');
+    assert.ok(dom.findAll(kimi, (n) => n.tagName === 'SVG').length >= 1, 'Kimi icon must include an <svg> element');
+    const unknown = renderOverviewAppIcon('未知自定义服务-99', '', 20);
+    assert.equal(unknown.tagName, 'SPAN');
+    assert.ok(String(unknown.className || '').includes('ov-brand-svg'), 'unknown app must fall back to semantic vector SVG, never grey monogram');
+    assert.ok(!String(unknown.className || '').includes('ov-brand-text'));
+    assert.equal(unknown.textContent, '');
+    assert.ok(dom.findAll(unknown, (n) => n.tagName === 'SVG').length >= 1);
     // 2. createAppMultiPicker: search, category filter, multi-select, select-all/clear, existingMap badges
     const sampleApps = [
       { id: 'oaf:5201', name: '抖音', category: '影音流媒' },

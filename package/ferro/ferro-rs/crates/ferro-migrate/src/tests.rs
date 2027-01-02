@@ -305,6 +305,12 @@ fn suite1_fresh_g100s_17n3() {
     assert_eq!(wifi.get("radio1", "country"), Some("CN"));
     assert_eq!(wifi.get("radio1", "htmode"), Some("EHT80"));
     assert_eq!(wifi.get("radio1", "channel"), Some("149"));
+    assert_eq!(wifi.get("radio1", "txpower"), Some("24"));
+    assert_eq!(wifi.get("radio0", "txpower"), None);
+    assert_eq!(
+        sys.get("@system[0]", "g100s_wifi_txpower_balance_v710"),
+        Some("1")
+    );
     assert_eq!(wifi.get("default_radio0", "ssid"), Some("FerroOS"));
     assert_eq!(wifi.get("default_radio1", "ssid"), Some("FerroOS"));
     assert_eq!(wifi.get("default_radio1", "disabled"), Some("0"));
@@ -4528,4 +4534,257 @@ fn zx279133_f7607p_keeps_zte_parity_while_syzygy_brick_guard_stays_isolated() {
     assert!(!env_cmcc.is_ferro_onu_board());
     assert!(!env_cmcc.is_zx279133_board());
     assert!(!env_cmcc.is_zte_board());
+}
+
+#[test]
+fn wifi_txpower_balance_v710_defaults_unii3_to_24_preserves_explicit_28_and_respects_regdb_and_board_scope() {
+    // 1. Existing G100S upgrade on CN UNII-3 ch149 with unset txpower -> migrates once to '24',
+    //    syncs `.zte-wifi7-original` digests, and respects subsequent manual switch to '28' or 'auto'.
+    let upg = TestRoot::new("v710-txpower-balance-upgrade");
+    upg.setup_board("zte,g100s-17n3", MTD_UNIFIED_20, 524_288, 102_400, "7.1.0");
+    upg.write(
+        "/etc/config/ferroos",
+        "config migration 'migration'\n\toption schema_version '14'\n\toption last_firmware '7.0.3'\n",
+    );
+    upg.write(
+        "/etc/config/system",
+        "config system\n\toption hostname 'FerroOS'\n\
+         \toption g100s_wifi_lowlat_v213 '1'\n\
+         \toption g100s_wifi_uapsd_v507 '1'\n\
+         \toption g100s_wifi_clean_v602 '1'\n\
+         \toption g100s_wifi_mlo_sec_v615 '1'\n\
+         \toption g100s_wifi_mlo_sae_mixed_v620 '1'\n\
+         \toption g100s_wifi_mt7993_hygiene_v651 '1'\n",
+    );
+    let mlo_wireless = "\
+config wifi-device 'radio0'
+\toption type 'mac80211'
+\toption band '2g'
+\toption country 'CN'
+\toption channel '6'
+\toption htmode 'EHT20'
+
+config wifi-device 'radio1'
+\toption type 'mac80211'
+\toption band '5g'
+\toption country 'CN'
+\toption channel '149'
+\toption htmode 'EHT80'
+
+config wifi-iface 'zte_wifi7_mlo'
+\tlist device 'radio0'
+\tlist device 'radio1'
+\toption mode 'ap'
+\toption mlo '1'
+\toption ifname 'zte-mld0'
+\toption zte_owner 'zte-wifi7-v2'
+\toption ssid 'FerroMLO'
+\toption encryption 'sae-mixed'
+\toption key 'StrongPass123'
+";
+    upg.write("/etc/config/wireless", mlo_wireless);
+
+    let orig_backup = "\
+config wifi-device 'radio0'
+\toption type 'mac80211'
+\toption band '2g'
+\toption country 'CN'
+\toption channel '6'
+\toption htmode 'EHT20'
+
+config wifi-device 'radio1'
+\toption type 'mac80211'
+\toption band '5g'
+\toption country 'CN'
+\toption channel '149'
+\toption htmode 'EHT80'
+";
+    let aps_backup = "config wifi-iface 'default_radio1'\n\toption device 'radio1'\n";
+    let pre_live = fs::read(upg.join("/etc/config/wireless")).unwrap();
+    let owner_digest = crate::wifi::compute_mlo_owner_digest(&upg.uci("wireless")).unwrap();
+    let enabled_bytes = format!("{}\n", crate::wifi::sha256_hex_bytes(&pre_live)).into_bytes();
+    let owner_bytes = format!("{owner_digest}\n").into_bytes();
+    upg.write("/etc/config/.zte-wifi7-original/original", orig_backup);
+    upg.write("/etc/config/.zte-wifi7-original/aps", aps_backup);
+    upg.write(
+        "/etc/config/.zte-wifi7-original/enabled",
+        std::str::from_utf8(&enabled_bytes).unwrap(),
+    );
+    upg.write(
+        "/etc/config/.zte-wifi7-original/owner",
+        std::str::from_utf8(&owner_bytes).unwrap(),
+    );
+    let mut manifest = String::new();
+    for (name, bytes) in [
+        ("original", orig_backup.as_bytes()),
+        ("aps", aps_backup.as_bytes()),
+        ("enabled", enabled_bytes.as_slice()),
+        ("owner", owner_bytes.as_slice()),
+    ] {
+        manifest.push_str(&crate::wifi::sha256_hex_bytes(bytes));
+        manifest.push_str("  ");
+        manifest.push_str(name);
+        manifest.push('\n');
+    }
+    upg.write("/etc/config/.zte-wifi7-original/manifest", &manifest);
+
+    let rep = run_phase(upg.path(), Phase::Main).unwrap();
+    assert!(rep.is_upgrade);
+    let w_after = upg.uci("wireless");
+    assert_eq!(w_after.get("radio1", "txpower"), Some("24"));
+    assert_eq!(w_after.get("radio0", "txpower"), None);
+    assert_eq!(
+        upg.uci("system")
+            .get("@system[0]", "g100s_wifi_txpower_balance_v710"),
+        Some("1")
+    );
+    let new_live = fs::read(upg.join("/etc/config/wireless")).unwrap();
+    let new_enabled = upg.read("/etc/config/.zte-wifi7-original/enabled");
+    let new_orig = upg.read("/etc/config/.zte-wifi7-original/original");
+    let new_manifest = upg.read("/etc/config/.zte-wifi7-original/manifest");
+    assert_eq!(new_enabled.trim(), crate::wifi::sha256_hex_bytes(&new_live));
+    assert!(new_orig.contains("option txpower '24'"), "{new_orig}");
+    assert!(new_manifest.contains(&format!(
+        "{}  enabled\n",
+        crate::wifi::sha256_hex_bytes(new_enabled.as_bytes())
+    )));
+
+    // Strict one-shot: manual switch to '28' or deleting txpower ('auto') is NEVER reverted!
+    let mut w_user = upg.uci("wireless");
+    w_user.set("radio1", "txpower", "28");
+    w_user.save_if_dirty().unwrap();
+    upg.write("/etc/zwrt_version", "7.1.1\n");
+    run_phase(upg.path(), Phase::Main).unwrap();
+    assert_eq!(upg.uci("wireless").get("radio1", "txpower"), Some("28"));
+
+    let mut w_auto = upg.uci("wireless");
+    w_auto.delete_option("radio1", "txpower");
+    w_auto.save_if_dirty().unwrap();
+    upg.write("/etc/zwrt_version", "7.1.2\n");
+    run_phase(upg.path(), Phase::Main).unwrap();
+    assert_eq!(upg.uci("wireless").get("radio1", "txpower"), None);
+
+    // 2. Existing G100P user who ALREADY explicitly set txpower='28' -> strictly preserved!
+    let keep28 = TestRoot::new("v710-txpower-preserve-28");
+    keep28.setup_board("zte,g100p-17n6", MTD_UNIFIED_20, 1_048_576, 131_072, "7.1.0");
+    keep28.write(
+        "/etc/config/ferroos",
+        "config migration 'migration'\n\toption schema_version '14'\n\toption last_firmware '7.0.3'\n",
+    );
+    keep28.write(
+        "/etc/config/system",
+        "config system\n\toption g100s_wifi_clean_v602 '1'\n\
+         \toption g100s_wifi_mlo_sec_v615 '1'\n\
+         \toption g100s_wifi_mlo_sae_mixed_v620 '1'\n\
+         \toption g100s_wifi_mt7993_hygiene_v651 '1'\n",
+    );
+    keep28.write(
+        "/etc/config/wireless",
+        "config wifi-device 'radio0'\n\toption band '2g'\n\toption country 'CN'\n\toption channel '6'\n\n\
+         config wifi-device 'radio1'\n\toption band '5g'\n\toption country 'CN'\n\toption channel '149'\n\toption htmode 'EHT80'\n\toption txpower '28'\n",
+    );
+    run_phase(keep28.path(), Phase::Main).unwrap();
+    assert_eq!(
+        keep28.uci("wireless").get("radio1", "txpower"),
+        Some("28"),
+        "explicit user txpower='28' must never be overwritten"
+    );
+    assert_eq!(
+        keep28
+            .uci("system")
+            .get("@system[0]", "g100s_wifi_txpower_balance_v710"),
+        Some("1")
+    );
+
+    // 3. Non-UNII-3 CN ch36 (max 23 dBm @ 80MHz, 20 dBm @ 160MHz): NEVER writes out-of-range 24 dBm!
+    let ch36 = TestRoot::new("v710-txpower-ch36-cap");
+    ch36.setup_board("zte,g100s-17n3", MTD_UNIFIED_20, 524_288, 102_400, "7.1.0");
+    ch36.write(
+        "/etc/config/ferroos",
+        "config migration 'migration'\n\toption schema_version '14'\n\toption last_firmware '7.0.3'\n",
+    );
+    ch36.write(
+        "/etc/config/system",
+        "config system\n\toption g100s_wifi_clean_v602 '1'\n\
+         \toption g100s_wifi_mlo_sec_v615 '1'\n\
+         \toption g100s_wifi_mlo_sae_mixed_v620 '1'\n\
+         \toption g100s_wifi_mt7993_hygiene_v651 '1'\n",
+    );
+    ch36.write(
+        "/etc/config/wireless",
+        "config wifi-device 'radio0'\n\toption band '2g'\n\toption country 'CN'\n\toption channel '6'\n\n\
+         config wifi-device 'radio1'\n\toption band '5g'\n\toption country 'CN'\n\toption channel '36'\n\toption htmode 'EHT80'\n",
+    );
+    run_phase(ch36.path(), Phase::Main).unwrap();
+    assert_eq!(
+        ch36.uci("wireless").get("radio1", "txpower"),
+        None,
+        "CN ch36 ceiling is 23 dBm, must not write 24 dBm"
+    );
+
+    // 4. Non-MT7993 / actively-cooled boards (BPI-R4 & G7715V5) are untouched and never stamped!
+    for (tag, board) in [("v710-bpir4-iso", "bananapi,bpi-r4"), ("v710-g7715-iso", "zte,g7715v5")] {
+        let other = TestRoot::new(tag);
+        other.setup_board(board, MTD_UNIFIED_20, 524_288, 102_400, "7.1.0");
+        other.write(
+            "/etc/config/ferroos",
+            "config migration 'migration'\n\toption schema_version '14'\n\toption last_firmware '7.0.3'\n",
+        );
+        other.write(
+            "/etc/config/system",
+            "config system\n\toption g100s_wifi_clean_v602 '1'\n\
+             \toption g100s_wifi_mlo_sec_v615 '1'\n\
+             \toption g100s_wifi_mlo_sae_mixed_v620 '1'\n",
+        );
+        other.write(
+            "/etc/config/wireless",
+            "config wifi-device 'radio1'\n\toption band '5g'\n\toption country 'CN'\n\toption channel '149'\n\toption htmode 'EHT80'\n",
+        );
+        run_phase(other.path(), Phase::Main).unwrap();
+        assert_eq!(other.uci("wireless").get("radio1", "txpower"), None);
+        assert_eq!(
+            other
+                .uci("system")
+                .get("@system[0]", "g100s_wifi_txpower_balance_v710"),
+            None
+        );
+    }
+
+    // 5. Late-probed 5G radio deferral: missing 5G radio on boot 1 does NOT stamp sentinel; boot 2 migrates!
+    let late = TestRoot::new("v710-txpower-late-5g");
+    late.setup_board("zte,g100s-17n3", MTD_UNIFIED_20, 524_288, 102_400, "7.1.0");
+    late.write(
+        "/etc/config/ferroos",
+        "config migration 'migration'\n\toption schema_version '14'\n\toption last_firmware '7.0.3'\n",
+    );
+    late.write(
+        "/etc/config/system",
+        "config system\n\toption g100s_wifi_clean_v602 '1'\n\
+         \toption g100s_wifi_mlo_sec_v615 '1'\n\
+         \toption g100s_wifi_mlo_sae_mixed_v620 '1'\n\
+         \toption g100s_wifi_mt7993_hygiene_v651 '1'\n",
+    );
+    late.write(
+        "/etc/config/wireless",
+        "config wifi-device 'radio0'\n\toption band '2g'\n\toption country 'CN'\n\toption channel '6'\n",
+    );
+    run_phase(late.path(), Phase::Main).unwrap();
+    assert_eq!(
+        late.uci("system")
+            .get("@system[0]", "g100s_wifi_txpower_balance_v710"),
+        None
+    );
+
+    late.write(
+        "/etc/config/wireless",
+        "config wifi-device 'radio0'\n\toption band '2g'\n\toption country 'CN'\n\toption channel '6'\n\n\
+         config wifi-device 'radio1'\n\toption band '5g'\n\toption country 'CN'\n\toption channel '149'\n\toption htmode 'EHT80'\n\toption txpower 'auto'\n",
+    );
+    run_phase(late.path(), Phase::Main).unwrap();
+    assert_eq!(late.uci("wireless").get("radio1", "txpower"), Some("24"));
+    assert_eq!(
+        late.uci("system")
+            .get("@system[0]", "g100s_wifi_txpower_balance_v710"),
+        Some("1")
+    );
 }

@@ -13,9 +13,11 @@ import { isTxPending } from '../../lib/api.js';
 import {
   WAN_V6_CONFLICT_WARN,
   WAN_V6_MODES,
+  WAN_V6_NO_COMPANION_WARN,
   WAN_WRITE_TIMEOUT_MS,
   clearEl,
   defaultWanV6Mode,
+  hasActiveV6Companion,
   mkActionFoot,
   mkChoice,
 } from './common.js';
@@ -49,11 +51,20 @@ function mkDevPicker(opts, val, onChg, dis) {
 }
 
 function renderV6ModeField(d, dis) {
-  const warnEl = h('div', { class: 't-caption t-warn', hidden: true }, WAN_V6_CONFLICT_WARN);
+  const warnEl = h('div', { class: 't-caption t-warn', hidden: true }, '');
   const syncWarn = () => {
-    warnEl.hidden = !(String(d.name || '').trim().toLowerCase() === 'wan' && d.ipv6 === 'auto');
+    const hasComp = Boolean(d.hasV6Companion);
+    if (hasComp && d.ipv6 === 'auto') {
+      warnEl.textContent = WAN_V6_CONFLICT_WARN;
+      warnEl.hidden = false;
+    } else if (!hasComp && d.ipv6 === '1' && d.proto === 'pppoe') {
+      warnEl.textContent = WAN_V6_NO_COMPANION_WARN;
+      warnEl.hidden = false;
+    } else {
+      warnEl.hidden = true;
+    }
   };
-  const sel = mkSel(WAN_V6_MODES, d.ipv6 || defaultWanV6Mode(d.name), dis, (v) => {
+  const sel = mkSel(WAN_V6_MODES, d.ipv6 || defaultWanV6Mode(d.name, Boolean(d.hasV6Companion)), dis, (v) => {
     d.ipv6 = v;
     syncWarn();
   });
@@ -96,7 +107,7 @@ function renderProtoFields(d, dis, line = false) {
 }
 
 export function openEditModal(ctx, iface, data, devices, onReload) {
-  const dis = ctx.api.isReplayMode(), d = mkDraft(iface, false), zones = buildZones(data.zones, d.zone);
+  const dis = ctx.api.isReplayMode(), d = mkDraft(iface, false, data?.interfaces || []), zones = buildZones(data.zones, d.zone);
   const line = isLine(iface);
   const initial = { ...d };
   const oldIp = String(iface.ipaddr || '').trim();
@@ -131,7 +142,11 @@ export function openEditModal(ctx, iface, data, devices, onReload) {
       bodyHost.appendChild(h('div', { class: 'form-grid' },
         renderField('最大传输单元 (MTU)', mkBindIn(d.mtu, d.proto === 'pppoe' ? '1492' : '1500', dis, (v) => { d.mtu = v.trim(); }, { type: 'number', min: 576, max: 9000 }), '576–9000，留空使用默认'),
         line ? null : renderField('路由跃点 (Metric)', mkBindIn(d.metric, '默认 0', dis, (v) => { d.metric = v.trim(); }, { type: 'number', min: 0, max: 65535 })),
-        renderField('自定义克隆 MAC', mkBindIn(d.macaddr, '留空使用出厂 MAC', dis, (v) => { d.macaddr = v.trim().toUpperCase(); }))));
+        renderField(
+          '自定义克隆 MAC',
+          mkBindIn(d.macaddr, '留空使用出厂 MAC', dis, (v) => { d.macaddr = v.trim().toUpperCase(); }),
+          '绑定独立 MAC VLAN/设备时将自动同步至设备层并固定会话 MAC；受管光口（如 pon）或共享物理口需先新建 MAC VLAN 再设置固定 MAC'
+        )));
       bodyHost.appendChild(mkSw('使用自定义静态 DNS', '默认自动采用上游下发 DNS', d.useCustomDns, (v) => { d.useCustomDns = v; if (!v) d.peerdns = true; else if (!d.hadCustomDns) d.peerdns = false; drawDns(); }, dis));
       drawDns();
       bodyHost.appendChild(dnsBox);
@@ -165,6 +180,12 @@ export function openEditModal(ctx, iface, data, devices, onReload) {
         if (res?.ok === false || res?.error) throw new Error(res.message || res.error || '保存接口失败');
         ctx.store.closeModal();
         const tx = notifyDeviceTxResult(ctx, res, `接口 ${d.name.toUpperCase()} 已应用`);
+        if (res?.macaddr_device_note) {
+          ctx.store.toast(res.macaddr_device_note, 'info', 7000);
+        }
+        if (res?.ipv6_mode_warning) {
+          ctx.store.toast(res.ipv6_mode_warning, 'warn', 8000);
+        }
         const lanIpChanged = d.name === 'lan' && d.proto === 'static' && d.ipaddr && d.ipaddr !== oldIp;
         if (lanIpChanged && res?.applied_live !== false) {
           const loc = globalThis.location;
@@ -205,7 +226,8 @@ export function openCreateModal(ctx, data, devices, onReload) {
       renderField('接口名称', mkBindIn('', 'iptv / guest', dis, (v) => {
         const wasLine = isLine(d);
         d.name = v.trim();
-        d.ipv6 = defaultWanV6Mode(d.name);
+        d.hasV6Companion = hasActiveV6Companion(d.name, data?.interfaces || []);
+        d.ipv6 = defaultWanV6Mode(d.name, d.hasV6Companion);
         if (wasLine !== isLine(d) || d.proto === 'pppoe' || d.proto === 'dhcp') drawP();
       })),
       renderField('连接协议', mkSel(PROTOS, d.proto, dis, (v) => { d.proto = v; drawP(); })),

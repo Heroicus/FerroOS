@@ -33,6 +33,24 @@ use super::system::{
 };
 use super::wireless::{fetch_wifi_clients_map, netdev_is_wireless, wifi_ifname_bands, WifiClientInfo};
 
+/// Optical-module temperature for the home `thermal` block.
+///
+/// The shared-memory snapshot only carries it while the PON sampler marks DDM valid
+/// (`opt_valid_ddm`). Taurus boards publish the value exclusively through the
+/// `transceiver` sysfs node, so the live detail is the fallback.
+fn optical_temp_c_from(
+    snap: Option<&PonShmSnapshot>,
+    taurus: Option<&super::pon::LivePonDetail>,
+) -> Option<f64> {
+    if let Some(s) = snap.filter(|s| s.opt_valid_ddm) {
+        let t = s.opt_temp_x100 as f64 / 100.0;
+        if t.is_finite() {
+            return Some(t);
+        }
+    }
+    taurus.and_then(|tp| tp.temp_c)
+}
+
 fn write_home_cpu_json_with_model(
     w: &mut JsonWriter,
     cpu_cores: usize,
@@ -231,6 +249,17 @@ fn build_pon_home_json_in_process() -> Option<String> {
     w.end_obj();
 
     // 4. Thermal
+    // Taurus boards expose optical DDM only through the PON sysfs nodes, so the
+    // shared-memory snapshot can be present while `opt_valid_ddm` stays false. Collect
+    // the live detail once, ahead of both consumers, and reuse it for the thermal
+    // fallback and the PON block.
+    let taurus_pon = if (snap.is_none() || snap.as_ref().is_some_and(|s| !s.opt_valid_ddm))
+        && super::taurus::has_taurus_pon_node(None)
+    {
+        super::taurus::collect_taurus_pon_detail(None)
+    } else {
+        None
+    };
     let fallback_wifi_temps = if snap.as_ref().is_none_or(|s| s.sys_temp_wifi5_x10 <= -1000 || s.sys_temp_wifi24_x10 <= -1000) {
         read_hwmon_wifi_temps(None)
     } else {
@@ -251,10 +280,7 @@ fn build_pon_home_json_in_process() -> Option<String> {
         .filter(|s| s.sys_temp_wifi24_x10 > -1000)
         .map(|s| s.sys_temp_wifi24_x10 as f64 / 10.0)
         .or(fallback_wifi_temps.0);
-    let opt_c = snap
-        .as_ref()
-        .filter(|s| s.opt_valid_ddm)
-        .map(|s| s.opt_temp_x100 as f64 / 100.0);
+    let opt_c = optical_temp_c_from(snap.as_ref(), taurus_pon.as_ref());
 
     w.key_obj("thermal");
     if let Some(c) = soc_c {
@@ -272,10 +298,9 @@ fn build_pon_home_json_in_process() -> Option<String> {
     } else {
         w.kv_null("wifi24_c");
     }
-    if let Some(oc) = opt_c {
-        w.kv_f64("optical_c", oc, 2);
-    } else {
-        w.kv_null("optical_c");
+    match opt_c {
+        Some(oc) => w.kv_f64("optical_c", oc, 2),
+        None => w.kv_null("optical_c"),
     }
     w.end_obj();
 
@@ -295,11 +320,6 @@ fn build_pon_home_json_in_process() -> Option<String> {
     write_thermal_sensors_json(&mut w, &sensors);
 
     // 5. PON
-    let taurus_pon = if snap.is_none() && super::taurus::has_taurus_pon_node(None) {
-        super::taurus::collect_taurus_pon_detail(None)
-    } else {
-        None
-    };
     w.key_obj("pon");
     if let Some(s) = snap.as_ref() {
         w.kv_bool("present", s.drv_present);
@@ -310,10 +330,12 @@ fn build_pon_home_json_in_process() -> Option<String> {
             w.kv_f64("rx_dbm", s.opt_rx_dbm_x100 as f64 / 100.0, 2);
             w.kv_f64("tx_dbm", s.opt_tx_dbm_x100 as f64 / 100.0, 2);
             w.kv_f64("bias_ma", s.opt_bias_ua10 as f64 / 100.0, 2);
+            w.kv_f64("temp_c", s.opt_temp_x100 as f64 / 100.0, 2);
         } else {
             w.kv_null("rx_dbm");
             w.kv_null("tx_dbm");
             w.kv_null("bias_ma");
+            w.kv_null("temp_c");
         }
         w.kv_str("olt_vendor", &s.olt_vendor_id);
         w.kv_str("vendor", &s.fac_vendor_id);
@@ -345,6 +367,10 @@ fn build_pon_home_json_in_process() -> Option<String> {
             Some(v) => w.kv_f64("bias_ma", v, 2),
             None => w.kv_null("bias_ma"),
         }
+        match tp.temp_c {
+            Some(v) => w.kv_f64("temp_c", v, 2),
+            None => w.kv_null("temp_c"),
+        }
         w.kv_str("olt_vendor", "");
         w.kv_str("vendor", &tp.bosa_model);
         w.kv_str(
@@ -362,6 +388,7 @@ fn build_pon_home_json_in_process() -> Option<String> {
         w.kv_null("rx_dbm");
         w.kv_null("tx_dbm");
         w.kv_null("bias_ma");
+        w.kv_null("temp_c");
         w.kv_str("olt_vendor", "");
         w.kv_str("vendor", "");
         w.kv_str("onu_id", "");
@@ -2745,6 +2772,33 @@ fn compute_internet_verdict(
 mod tests {
     use std::sync::Mutex;
     use super::*;
+
+    #[test]
+    fn optical_temp_prefers_valid_ddm_snapshot_then_taurus_transceiver() {
+        // No snapshot, no live detail -> null (the panel renders "--").
+        assert_eq!(optical_temp_c_from(None, None), None);
+
+        // Taurus boards keep opt_valid_ddm at false and publish the module temperature
+        // only through the `transceiver` sysfs node.
+        let mut taurus = super::super::pon::LivePonDetail::default();
+        assert_eq!(optical_temp_c_from(None, Some(&taurus)), None);
+        taurus.temp_c = Some(31.9);
+        assert_eq!(optical_temp_c_from(None, Some(&taurus)), Some(31.9));
+
+        // A snapshot with DDM marked valid wins over the live detail...
+        let mut snap = PonShmSnapshot::default();
+        assert_eq!(optical_temp_c_from(Some(&snap), Some(&taurus)), Some(31.9));
+        snap.opt_valid_ddm = true;
+        snap.opt_temp_x100 = 4550;
+        assert_eq!(optical_temp_c_from(Some(&snap), Some(&taurus)), Some(45.5));
+
+        // ...and a valid snapshot is authoritative even without a live detail.
+        assert_eq!(optical_temp_c_from(Some(&snap), None), Some(45.5));
+
+        // 0 C is a legitimate reading, so opt_valid_ddm alone decides trust.
+        snap.opt_temp_x100 = 0;
+        assert_eq!(optical_temp_c_from(Some(&snap), Some(&taurus)), Some(0.0));
+    }
 
     #[test]
     fn parses_wifi_stas_before_paren_and_bridge_verdict() {

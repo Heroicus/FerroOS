@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0-only
 // Zero-dependency DOM & SVG factory (compatible with browser DOM and headless test shims).
 
-import { onEvent, isSubtreeEqual, morphNode, patchChildren } from './dom-morph.js';
+import { onEvent, isSubtreeEqual, morphNode, patchChildren, hasInteractiveControl, patchDisplaySubtrees } from './dom-morph.js';
 
-export { onEvent, isSubtreeEqual, morphNode, patchChildren };
+export { onEvent, isSubtreeEqual, morphNode, patchChildren, hasInteractiveControl, patchDisplaySubtrees };
 
 function append(el, children) {
   for (const item of children) {

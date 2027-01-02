@@ -16,7 +16,7 @@
 //! 5. Hostname & model keyword inference + deterministic priority merge shared across main-router
 //!    `/api/clients/list`, `/api/overview`, and `/api/wireless/mesh` sub-node client lists.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::io::{Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, TcpStream, UdpSocket};
@@ -32,7 +32,7 @@ use crate::snapshot::resolve_in_sysroot;
 
 pub const DHCP_FP_REL_PATH: &str = "/tmp/ferro-dhcp-fp.tsv";
 const MAX_CACHED_DEVICES: usize = 512;
-const DISCOVERY_INTERVAL_SECS: u64 = 120;
+const DISCOVERY_INTERVAL_SECS: u64 = 600;
 const INITIAL_DISCOVERY_DELAY_SECS: u64 = 8;
 
 /// Discovered network identity metadata (from mDNS / SSDP / NetBIOS) stored per MAC in RAM.
@@ -1406,21 +1406,88 @@ fn run_netbios_probe_once(ip_to_mac: &HashMap<Ipv4Addr, String>) {
     }
 }
 
+#[derive(Default)]
+struct DiscoverySweepState {
+    completed_once: bool,
+    last_active_macs: BTreeSet<String>,
+}
+
+impl DiscoverySweepState {
+    fn normalized_macs(ip_to_mac: &HashMap<Ipv4Addr, String>) -> BTreeSet<String> {
+        let mut macs: BTreeSet<String> = ip_to_mac.values().cloned().collect();
+        while macs.len() > MAX_CACHED_DEVICES {
+            let _ = macs.pop_last();
+        }
+        macs
+    }
+
+    fn should_probe(&self, active_macs: &BTreeSet<String>) -> bool {
+        if active_macs.is_empty() {
+            return false;
+        }
+        !self.completed_once || !active_macs.is_subset(&self.last_active_macs)
+    }
+
+    fn sync_pruned_macs(&mut self, active_macs: &BTreeSet<String>) {
+        self.last_active_macs.retain(|m| active_macs.contains(m));
+    }
+
+    fn record_completed(&mut self, active_macs: BTreeSet<String>) {
+        self.completed_once = true;
+        self.last_active_macs = active_macs;
+    }
+}
+
+static DISCOVERY_SWEEP_STATE: OnceLock<Mutex<DiscoverySweepState>> = OnceLock::new();
+
+fn sweep_state_lock() -> &'static Mutex<DiscoverySweepState> {
+    DISCOVERY_SWEEP_STATE.get_or_init(|| Mutex::new(DiscoverySweepState::default()))
+}
+
+fn run_device_discovery_cycle_with<F>(
+    stop: &AtomicBool,
+    state: &Mutex<DiscoverySweepState>,
+    ip_to_mac: &HashMap<Ipv4Addr, String>,
+    mut run_probes: F,
+) -> bool
+where
+    F: FnMut(&HashMap<Ipv4Addr, String>, &AtomicBool),
+{
+    if ip_to_mac.is_empty() || stop.load(Ordering::Relaxed) {
+        return false;
+    }
+    let active_macs = DiscoverySweepState::normalized_macs(ip_to_mac);
+    {
+        let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+        if !guard.should_probe(&active_macs) {
+            guard.sync_pruned_macs(&active_macs);
+            return false;
+        }
+    }
+    run_probes(ip_to_mac, stop);
+    if !stop.load(Ordering::Relaxed) {
+        let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.record_completed(active_macs);
+    }
+    true
+}
+
 /// Run one bounded discovery sweep (mDNS + SSDP + NetBIOS) against current live LAN ARP/DHCP IPs.
+/// Skips active packet probes when no new active MAC has appeared since the last completed sweep
+/// (while always probing on cold start and immediately when a new device joins the LAN).
 pub fn run_device_discovery_cycle(stop: &AtomicBool) {
     let ip_to_mac = load_live_ip_to_mac();
-    if ip_to_mac.is_empty() || stop.load(Ordering::Relaxed) {
-        return;
-    }
-    run_mdns_probe_once(&ip_to_mac);
-    if stop.load(Ordering::Relaxed) {
-        return;
-    }
-    run_ssdp_probe_once(&ip_to_mac);
-    if stop.load(Ordering::Relaxed) {
-        return;
-    }
-    run_netbios_probe_once(&ip_to_mac);
+    let _ = run_device_discovery_cycle_with(stop, sweep_state_lock(), &ip_to_mac, |map, stop| {
+        run_mdns_probe_once(map);
+        if stop.load(Ordering::Relaxed) {
+            return;
+        }
+        run_ssdp_probe_once(map);
+        if stop.load(Ordering::Relaxed) {
+            return;
+        }
+        run_netbios_probe_once(map);
+    });
 }
 
 pub const DEVICE_DISCOVERY_INITIAL_DELAY_SECS: u64 = INITIAL_DISCOVERY_DELAY_SECS;
@@ -1616,5 +1683,76 @@ mod tests {
             .contains('\u{FFFD}'));
         assert_eq!(fps.get("aa:bb:cc:dd:ee:03").unwrap().supplied_host, "IoT-Plug");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn discovery_interval_is_600s_and_skips_active_probe_without_new_macs() {
+        assert_eq!(DEVICE_DISCOVERY_INTERVAL_SECS, 600);
+
+        let state = Mutex::new(DiscoverySweepState::default());
+        let stop = AtomicBool::new(false);
+        let mut probe_runs = 0u32;
+
+        // 0. Empty ARP/DHCP table skips and does NOT mark first sweep complete
+        let empty = HashMap::new();
+        assert!(!run_device_discovery_cycle_with(&stop, &state, &empty, |_, _| {
+            probe_runs += 1;
+        }));
+        assert_eq!(probe_runs, 0);
+
+        // 1. Initial boot sweep with {A, B} runs immediately
+        let mut lan = HashMap::new();
+        lan.insert(Ipv4Addr::new(192, 168, 10, 10), "aa:bb:cc:dd:ee:01".to_string());
+        lan.insert(Ipv4Addr::new(192, 168, 10, 11), "aa:bb:cc:dd:ee:02".to_string());
+        assert!(run_device_discovery_cycle_with(&stop, &state, &lan, |_, _| {
+            probe_runs += 1;
+        }));
+        assert_eq!(probe_runs, 1);
+
+        // 2. Steady LAN (same MACs) skips active mDNS/SSDP/NetBIOS probing
+        assert!(!run_device_discovery_cycle_with(&stop, &state, &lan, |_, _| {
+            probe_runs += 1;
+        }));
+        assert_eq!(probe_runs, 1);
+
+        // 3. One device leaves ({A} subset of {A, B}): still no new MAC -> skip & prune B
+        lan.remove(&Ipv4Addr::new(192, 168, 10, 11));
+        assert!(!run_device_discovery_cycle_with(&stop, &state, &lan, |_, _| {
+            probe_runs += 1;
+        }));
+        assert_eq!(probe_runs, 1);
+
+        // 4. New MAC C joins -> immediately triggers active probe
+        lan.insert(Ipv4Addr::new(192, 168, 10, 12), "aa:bb:cc:dd:ee:03".to_string());
+        assert!(run_device_discovery_cycle_with(&stop, &state, &lan, |_, _| {
+            probe_runs += 1;
+        }));
+        assert_eq!(probe_runs, 2);
+
+        // 5. Next steady cycle with {A, C} skips again
+        assert!(!run_device_discovery_cycle_with(&stop, &state, &lan, |_, _| {
+            probe_runs += 1;
+        }));
+        assert_eq!(probe_runs, 2);
+
+        // 6. Previously offline device B rejoins -> treated as new active MAC -> triggers probe,
+        //    and if interrupted by stop midway, state is not falsely committed as completed.
+        lan.insert(Ipv4Addr::new(192, 168, 10, 11), "aa:bb:cc:dd:ee:02".to_string());
+        assert!(run_device_discovery_cycle_with(&stop, &state, &lan, |_, s| {
+            probe_runs += 1;
+            s.store(true, Ordering::Relaxed);
+        }));
+        assert_eq!(probe_runs, 3);
+
+        // Clearing stop: because prior probe aborted early, B still triggers a clean completed probe
+        stop.store(false, Ordering::Relaxed);
+        assert!(run_device_discovery_cycle_with(&stop, &state, &lan, |_, _| {
+            probe_runs += 1;
+        }));
+        assert_eq!(probe_runs, 4);
+        assert!(!run_device_discovery_cycle_with(&stop, &state, &lan, |_, _| {
+            probe_runs += 1;
+        }));
+        assert_eq!(probe_runs, 4);
     }
 }

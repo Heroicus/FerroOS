@@ -13,7 +13,8 @@
 
 | 能力 | 技术实现 | 核心价值 |
 | --- | --- | --- |
-| **空气玻璃桌面 4 层 + 原生手机端 UI** | 零第三方框架 ES2022 + 统一能力层 `lib/caps.js`（197 KiB gzip 首屏），按 `/api/capabilities` 与 `engines_list[]` / `thermal_sensors[]` / `ports[]` 动态驱动全站 9 大域与移动端原生布局 | 彻底移除 LuCI，光猫、Wi-Fi 7 硬路由与多核纯有线 x86_64 软路由共用同一份前端产物，0 行前端改动自适应 |
+| **空气玻璃桌面 4 层 + 原生手机端 UI** | 零第三方框架 ES2022 + 统一能力层 `lib/caps.js`，冷蓝空气玻璃底色、100+ 流量应用矢量 SVG 图标 100% 覆盖与全站 22 文件字段级无闪烁就地刷新 | 彻底移除 LuCI，光猫、Wi-Fi 7 硬路由与多核纯有线 x86_64 软路由共用同一份前端产物，0 行前端改动自适应 |
+| **v7.1.0 核心稳定性与社区修复** | 根治 `mt7996e` HW RRO 3.1 `TID=5` (AC_VI) 上行卡死与 `mt7996-woe-ps` 内核 PS 零延迟自旋（真机 `kworker` CPU 耗降 **98.9%**、恢复 500 MHz 空闲降频）、补齐 `zmesh-agent` WSC 2.0 M1/M2 与控制器 5G 凭据分频、合入 Extended OMCI (`0x0b`) 与 Realtek Taurus 原生 PON/WAN/DHCP 适配、修正 PPPoE IPv6 `auto`/`wan_6` 与多线 IPv6/PD 聚合展示、修复匿名静态 IP 绑定（`@host[2+]`）/匿名路由假索引撞车及终端抽屉定时规则「编辑/删除」按钮与拉黑同行排版、消除每 4s MT7993 查温尖峰与黑匣子 5s 断档、加固 Tailscale/TProxy 路由隔离与托管代理 DNS Fail-Open/恢复、加固 FTTR 1490nm 激光租约与 WAN/macvlan/DFS/日志检索导出 | 兼顾高负载 Wi-Fi 7 吞吐、跨平台光猫兼容、低功耗低延迟与零断网运维体验（致谢 `@dy0422` `@teeom` `@meetfut` `@jianihyd` `@tongzhengpingbiz` `@xm-s` `@1362426480` `@lanyaojin` `@hasibilige`） |
 | **Ferro MCP（AI 运维协议）** | [`tools/ferro-mcp/`](tools/ferro-mcp/README.md) — 零依赖 Node.js 22 Stdio MCP Server（10 工具 + 6 资源），直连 Claude Desktop / Cursor / Windsurf / OpenClaw | 默认严格只读 + 全链路凭证脱敏（SN/LOID/PSK/Token 零回显）；仅显式 `FERRO_ALLOW_WRITE=1` 才放行受控写操作 |
 | **Ferro Doctor（一键全链路体检）** | `GET /api/ops/doctor` + `GET /api/ops/doctor/bundle`（[`doctor.rs`](package/ferro/ferro-rs/crates/ferro-apid/src/domains_ops/doctor.rs)） | 12 项硬件/光路/NPU/无线/内存/安全评分（0–100）+ 一键导出已脱敏故障诊断包 |
 | **Ferro Vault（跨硬件加密迁移）** | `POST /api/system/vault/{export,preview,import}`（[`ferro_vault.rs`](package/ferro/ferro-rs/crates/ferro-apid/src/ferro_vault.rs)） | 纯 Rust AES-256-GCM + PBKDF2-HMAC-SHA256 加密配置包，支持 `G100S → F7015TV3 / G7715V5 / BPI-R4 / NanoPi / x86_64` 跨平台无痛迁徙，自动剥离硬件 MAC/PCIe 路径并接入 90s 原子事务回滚 |

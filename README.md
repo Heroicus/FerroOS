@@ -58,7 +58,7 @@
 
 大多数路由与光猫系统陷在两个极端：原厂系统封闭黑盒，传统开源魔改又堆满祖传 Shell 与繁杂 LuCI 表单。**FerroOS 旨在把消费级 App 的直觉体验，与底层内核级的硬核掌控力合二为一。**
 
-| 维度 | 传统 OpenWrt / 社区魔改 | **FerroOS 7.0** |
+| 维度 | 传统 OpenWrt / 社区魔改 | **FerroOS 7.1** |
 | :--- | :--- | :--- |
 | **控制面底座** | 碎片化 Shell + Lua / ucode + 多个独立守护进程 | **单一静态 Rust 二进制 `ferro-core`**（纯通用 20 Crate 零外部依赖；芯片插件编译期按需裁剪） |
 | **关键数据面** | 高度耦合厂商私有补丁与零散内核脚本 | **5 大 `#![no_std]` Rust 内核引擎**（Wi-Fi 7 / NPU / SEC / PON / FTTR） |
@@ -231,12 +231,11 @@ bash tools/multi-board/build-rockchip.sh nanopi-r6s
 
 | 模块 | 核心升级 | 入口 / 文档 |
 | :--- | :--- | :--- |
-| **真解耦 Core / 芯片物理分层 + 防级联防砖保护** | 将全部平台无关核心独立收拢至 `package/ferro/`（`ferro-core` / `ferro-rs` / `ferro-web` / `ferro-ipsec-gw` / `ddns-scripts-alidns` / `usteer`），并通过 Cargo `platform-zte` feature 编译期彻底隔离中兴芯片代码；非 ZTE 构建零中兴依赖；中兴机型通过 `PROVIDES:=zte-core` 与兼容软链无缝平滑 OTA。软件商店新增 APK 传递依赖闭包防砖拦截，彻底杜绝经由驱动/共享库级联卸载控制面。 | `package/ferro/` · `package/zte/ferro-kcore/` |
-| **全排事件驱动面板指示灯系统（零轮询）** | 全面打通中兴 G100S / G100P 面板 13 颗物理指示灯（零常驻进程、零 20Hz I²C 轮询）：修复 mac80211 `phy0radio` 晚绑定 Wi-Fi 灯常灭问题；打通 `green:status` 联网、`green:vpn`（IPsec/WG/Tailscale/TUN）、`green:usb` 外设热插拔、`red:alarm` ≥85°C 高温告警与 `green:olt`/`green:fttr` 从猫灯统一静音协议；`ferro-migrate` 自动清理历史匿名 `default='0'` 脏灯配置，并开启 `G100P-17N6` 面板灯光开关。 | 系统设置 → 系统常规 → 面板指示灯 |
-| **跨平台通用 Rust HAL 与真解耦** | `ferro-apid` 新增 `generic_linux()` 通用探测、`engines_list[]` / `thermal_sensors[]` 通用遥测与 sysfs 物理口实时速率采样；`ferro-migrate` 全面翻转为正向板级白名单；恢复通用 `aarch64` 原生 ARMv8-CE 硬加密指令；OTA 上传原生支持全 9 类 `FlashTopology`。已在旗舰光猫、12 核纯有线 x86_64 软路由、4 核 ARM Wi-Fi 7 硬路由三套异构画像下实测验证零泄露自适应。 | [跨平台板级适配与能力契约](docs/architecture/board-porting-contract.md) · [多平台支持矩阵](docs/SUPPORTED_DEVICES.md) |
-| **空气玻璃桌面 4 层 + 原生手机端 UI** | 首页收束为精炼 4 层布局（通透悬浮拓扑 + 折叠多 WAN → 微圆环/1–128 核频谱 + 实时流量驾驶舱 → 物理端口 → 终端与活跃应用）；移动端（`<= 768px`）按原生路由 App 重构；新手向导 Step 2 解锁 Wi-Fi 改名改密、流控首屏置顶场景与带宽、软件商店焕新矢量图标、手机黑匣子改为 4 列紧凑表，并清理全仓死代码与冗余样式（首屏再减 ~10.6 KiB gzip）。 | 运行总览、流控与加速、软件商店、快速配置向导 |
-| **多 WAN 聚合强化 + FTTR 原厂从猫同步** | 吸收并加固 PR #17 桌面多 WAN 表格布局、IPv6 配对与多线路吞吐聚合；对齐上游 `fxfall/ZWRT` 完善 EasyMesh-R1 原厂从猫 Wi-Fi 同步（恢复 `TLV 0x85` 优先级、补齐 180B `00:19:C6` `DevIdenExt`、同步实时无线/MLO 凭据与定期续期巡检）。 | 宽带与上联（光纤）→ 多线宽带、无线与组网 → 全屋组网 |
-| **Wi-Fi 7 低时延对齐与诚实 SQM（继承 7.0.2）** | CN/HK/US/TW/AU/SG 地区 5GHz 80MHz 优先固定 `ch149`（对齐苹果 AWDL 社会信道，规避约 524ms 跨频跳切造成的 80ms+ 尾延迟尖峰），160MHz 保持 `36/44`；对齐原厂默认 `he_twt_responder=1`（`he_btwt_disabled=1`、`uAPSD=0`、`DTIM=1`）；上下行 SQM 诚实带宽整形与 `FerroGate` 原生网关完整保留。 | 无线与组网 → 无线设置、流控与加速 → 智能流控 |
+| **Wi-Fi 7 上行与无线体验根治** | 根治 `mt7996e` HW RRO 3.1 / ZTE WOE RX 在 `TID=5` (AC_VI) 场景的上行卡死（修正 `amsdu` / 跨 TID `rx_key_pn[0]` / sub-64 BA 门控）与 `mt7996-woe-ps` 内核 PS 零延迟自旋（真机 `kworker` CPU 耗降 **98.9%**、恢复 500 MHz 空闲降频）；5G UNII-3 默认均衡功率调优至 `24 dBm`（保留老用户与穿墙 `28 dBm` 配置）；漫游门限热重载免触发 60s DFS CAC，DFS 事务窗口延至 180s 并提供 15–60s 温和提示；对齐 `prplmesh` 互斥与 `phy0.<idx>-ap0` 接口映射。 | 无线与组网 → 无线设置 / 智能漫游 |
+| **ZMesh / EasyMesh 与 FTTR 光路加固** | Rust `zmesh-agent` 补齐完整 WSC 2.0 M1/M2（MODP-1536 DH + AES 解密 + `ExtCaps`）与控制器 5G 凭据分频；修复 ZMesh 节点型号防跳变、回程/频段识别及 `/api/clients/list` 拓扑回填；FTTR 补齐 `28816→7688` 跨窗口归一化、1490nm 激光租约安全门控与 `zx201_laser_forced_off` 恢复加固，以及未过 OMCI 误报「在线已桥接」根治；合入 `zte-pon-omci` Extended OMCI (`0x0b`) 协议布局修复。 | 无线与组网 → 全屋组网、光路与 FTTR |
+| **跨平台光猫（Realtek Taurus）与多 WAN / 代理稳健性** | Realtek Taurus (`RTL9617C`) 补齐原生 PON Token、WAN `vlan_id` 校验与合成、DHCP CIDR 掩码解析、光温回退与无 SQM 场景跳过；`cn_dns` 支持多 IP 与嵌入式 IPv4-in-IPv6 校验；修正 PPPoE IPv6 `auto`/`wan_6` PD 派生与 Multi-WAN IPv6/PD 聚合展示；Tailscale 内核模式与 `ferro_tproxy` 策略路由隔离及停服清理；`direct_offload` 空 `geoip_cn.nft` 自动后台拉取；OTA 保留 mihomo/IPTV 并在托管代理异常时自动 DNS Fail-Open 与恢复还原；修复匿名静态 IP 绑定（`@host[2+]`）/匿名路由假索引撞车，补齐 WAN 停用/保护设备 409 引导、确定性 `macvlan` MAC、`pppd_options` 白名单、`edit_lan` 重复 IP 清理与日志按行数/关键字过滤导出。 | 宽带与上联、代理与加速、系统设置 → 日志 |
+| **性能降耗、空气玻璃视觉与无闪烁刷新** | 消除每 4s 冗余 MT7993 同步 MCU 查温尖峰、修复黑匣子 5s 断档、节流 `device_id` 采样并收敛 `schedutil` 空醒；浅色模式升级为冷蓝空气玻璃底色，100+ 流量应用矢量 SVG 图标 100% 全覆盖（零单字灰块回退），全站 22 个视图文件完成字段级就地无闪烁刷新；补齐终端抽屉定时规则「编辑/删除」按钮与拉黑同行排版，修复 G100P-17N6 2.5G SFP/LAN1 卡片活节点更新、`409 TX_RELOADING` 自动重试与 `ferro-apid.init` 接口白名单。 | 运行总览、流量分析、黑匣子、端口配置 |
+| **真解耦 Core / 芯片物理分层 + 全排事件驱动面板灯** | 全部平台无关核心独立收拢至 `package/ferro/`，通过 Cargo `platform-zte` feature 编译期隔离中兴芯片代码（非 ZTE 构建零中兴依赖）；软件商店新增 APK 传递依赖闭包防砖拦截；全面打通中兴 G100S/G100P 13 颗事件驱动物理指示灯与 `G100P-17N6` 面板灯光开关；跨平台通用 Rust HAL、空气玻璃桌面 4 层 + 原生手机端 UI 与 5GHz `ch149` 低尾延迟策略完整覆盖。 | `package/ferro/` · [多平台支持矩阵](docs/SUPPORTED_DEVICES.md) · [板级能力契约](docs/architecture/board-porting-contract.md) |
 
 > **512 MiB 内存透明度说明**：在 **512 MiB** 中兴 G100 机型上，约 **107 MiB** 由 NPU 与 48 MiB WOE 硬件引擎独占，Linux 可见约 **373 MiB**，其余为内核等系统开销；各平台（1G / 4G / 8G / 16G 硬路由与软路由）均按实际硬件动态检测显示。
 
@@ -301,7 +300,7 @@ npu-qos flow --help
 - **社区交流**：技术交流与板级适配讨论 QQ 群 `828206147`，欢迎提交 Issue 与 [PR](CONTRIBUTING.md) 共同扩展硬件生态。
 - **独立开源声明**：本项目由社区独立维护并免费开源，与中兴通讯、中兴微电子及运营商无任何隶属或合作关系。**禁止商业预刷、打包售卖或收费代刷**。
 - **安全与隐私**：仅在自有或获授权设备上操作；反馈问题请使用 **Ferro Doctor** 导出脱敏诊断包，切勿公开 SN、LOID、宽带账密或原始抓包。本项目聚焦光接入、路由与无线，不支持模拟电话口（FXS / VoIP / RJ11）。
-- **致谢**：项目基于 [OpenWrt](https://openwrt.org/)、[iStoreOS](https://github.com/istoreos/istoreos) 与 [ZWRT](https://github.com/fxfall/ZWRT)。感谢 [Allen-1002](https://github.com/Allen-1002)、[mayipashu](https://github.com/mayipashu)、[568379030](https://github.com/568379030) 及所有社区贡献者的支持。项目按 [GPL-2.0-only](COPYING) 协议开源。
+- **致谢**：项目基于 [OpenWrt](https://openwrt.org/)、[iStoreOS](https://github.com/istoreos/istoreos) 与 [ZWRT](https://github.com/fxfall/ZWRT)。感谢 [Allen-1002](https://github.com/Allen-1002)、[mayipashu](https://github.com/mayipashu)、[568379030](https://github.com/568379030) 以及在 **v7.1.0** 周期中提交 PR 与实机问题反馈的社区伙伴：[@dy0422](https://github.com/dy0422)（Extended OMCI 协议修复）、[@teeom](https://github.com/teeom)（Realtek Taurus 适配与 DHCP/WAN 加固）、[@meetfut](https://github.com/meetfut)（`cn_dns` 多 IP 与 IPv6 校验）、[@jianihyd](https://github.com/jianihyd)（ZMesh WSC 2.0 M1/M2 与 5G 分频）、[@tongzhengpingbiz](https://github.com/tongzhengpingbiz)（`mt7996e` HW RRO `TID=5` 上行卡死定位与反馈）、[@xm-s](https://github.com/xm-s)（G100P-17N6 2.5G SFP/LAN1 交互反馈）、[@1362426480](https://github.com/1362426480)（ZMesh 拓扑与 DFS 漫游体验反馈）、[@lanyaojin](https://github.com/lanyaojin)（Tailscale / `direct_offload` / OTA 保留与 DNS 自愈反馈）、[@hasibilige](https://github.com/hasibilige)（FTTR 状态、WAN/macvlan、DFS/prplmesh 与日志能力反馈）。项目按 [GPL-2.0-only](COPYING) 协议开源。
 
 <div align="center">
 

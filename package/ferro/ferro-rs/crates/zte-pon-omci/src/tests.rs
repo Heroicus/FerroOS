@@ -232,7 +232,7 @@ fn test_omci_baseline_extended_mib_upload_swdl_test_loid_and_alarm_loss() {
     assert_eq!(ext_resp[10], OMCI_RES_SUCCESS);
     let body_len = u16::from_be_bytes([ext_resp[8], ext_resp[9]]) as usize;
     assert_eq!(ext_resp.len(), 10 + body_len);
-    assert_eq!(&ext_resp[13..23], b"TESTLOID01");
+    assert_eq!(&ext_resp[17..27], b"TESTLOID01");
 
     /* 5. LOID authentication via ME 240, ME 65305, and ME 65530 */
     for &(cid, st) in &[(240u16, 1u8), (65305u16, 2u8), (65530u16, 1u8)] {

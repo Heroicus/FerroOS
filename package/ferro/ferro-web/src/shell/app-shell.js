@@ -27,6 +27,10 @@ export function mountAppShell({ rootEl, store, api, sse = null, onLoginSuccess, 
   let sseTopicUnsub = null;
   let shellDestroyed = false;
   let viewEnterTimer = null;
+  let deltaFlushTimer = null;
+  let lastDeltaSyncAt = 0;
+  let pendingDeltaArgs = null;
+  const lastDeltaSigByEvent = new Map();
   let mobileSheetMode = isMobileSheetViewport();
   let drawerSheetMode = isDrawerSheetViewport();
 
@@ -195,7 +199,12 @@ export function mountAppShell({ rootEl, store, api, sse = null, onLoginSuccess, 
     if (!force && key === lastRenderRouteKey) return;
     const routeChanged = key !== lastRenderRouteKey;
     lastRenderRouteKey = key;
-    if (routeChanged) routeViewState = Object.create(null);
+    if (routeChanged) {
+      routeViewState = Object.create(null);
+      lastDeltaSigByEvent.clear();
+      pendingDeltaArgs = null;
+      if (deltaFlushTimer) { clearTimeout(deltaFlushTimer); deltaFlushTimer = null; }
+    }
     viewDirty = false;
     sse?.setTopics?.(topicsForRoute(st.route));
     const seq = ++renderSeq;
@@ -212,13 +221,14 @@ export function mountAppShell({ rootEl, store, api, sse = null, onLoginSuccess, 
     }
     clear(viewHost);
     if (node) {
-      if (animate) {
+      if (animate && routeChanged) {
         viewHost.setAttribute('data-enter', '');
         viewHost.appendChild(node);
+        // forgeRise runs for 180ms; remove data-enter right after so async child updates never replay entrance animation.
         viewEnterTimer = setTimeout(() => {
           viewEnterTimer = null;
           if (seq === renderSeq && !shellDestroyed) viewHost.removeAttribute('data-enter');
-        }, 620);
+        }, 220);
       } else {
         viewHost.removeAttribute?.('data-enter');
         viewHost.appendChild(node);
@@ -288,6 +298,36 @@ export function mountAppShell({ rootEl, store, api, sse = null, onLoginSuccess, 
   }
 
   if (typeof sse?.onTopic === 'function') {
+    const deltaSignature = (payload) => {
+      try {
+        return JSON.stringify(payload, (k, v) => (k === 'seq' || k === 'sample_seq' || k === 'ts' || k === 'timestamp' ? undefined : v));
+      } catch (_) {
+        return '';
+      }
+    };
+    const triggerSilentSync = (eventName, payload) => {
+      const now = Date.now();
+      const elapsed = now - lastDeltaSyncAt;
+      const MIN_DELTA_GAP_MS = 450;
+      if (elapsed >= MIN_DELTA_GAP_MS) {
+        lastDeltaSyncAt = now;
+        pendingDeltaArgs = null;
+        if (deltaFlushTimer) { clearTimeout(deltaFlushTimer); deltaFlushTimer = null; }
+        silentSync.silentRefreshActiveView(eventName, payload);
+        return;
+      }
+      pendingDeltaArgs = [eventName, payload];
+      if (!deltaFlushTimer) {
+        deltaFlushTimer = setTimeout(() => {
+          deltaFlushTimer = null;
+          if (shellDestroyed || !shellMounted || !pendingDeltaArgs) return;
+          const [evName, evPayload] = pendingDeltaArgs;
+          pendingDeltaArgs = null;
+          lastDeltaSyncAt = Date.now();
+          silentSync.silentRefreshActiveView(evName, evPayload);
+        }, Math.max(50, MIN_DELTA_GAP_MS - elapsed));
+      }
+    };
     sseTopicUnsub = sse.onTopic('*', (eventName, payload) => {
       if (shellDestroyed || !shellMounted || !payload || typeof payload !== 'object') return;
       const url = DELTA_PRIME_MAP[eventName];
@@ -300,7 +340,10 @@ export function mountAppShell({ rootEl, store, api, sse = null, onLoginSuccess, 
       const st = store.getState();
       if (st.livePaused || authPrompts.isLogoutOpen() || viewDirty || Boolean(activeNode._sseBusy?.()) || isUserBusyIn(viewHost, buildCtx())) return;
       api?.primeCache?.(url, payload, 6000);
-      silentSync.silentRefreshActiveView();
+      const sig = deltaSignature(payload);
+      if (sig && lastDeltaSigByEvent.get(eventName) === sig) return;
+      if (sig) lastDeltaSigByEvent.set(eventName, sig);
+      triggerSilentSync(eventName, payload);
     });
   }
 
@@ -416,6 +459,9 @@ export function mountAppShell({ rootEl, store, api, sse = null, onLoginSuccess, 
       authPrompts.destroy();
       overlays.destroy();
       if (viewEnterTimer) { clearTimeout(viewEnterTimer); viewEnterTimer = null; }
+      if (deltaFlushTimer) { clearTimeout(deltaFlushTimer); deltaFlushTimer = null; }
+      pendingDeltaArgs = null;
+      lastDeltaSigByEvent.clear();
       if (sseTopicUnsub) { sseTopicUnsub(); sseTopicUnsub = null; }
       unsub();
       if (viewHost) for (const ch of viewHost.children || []) ch?._cleanup?.();

@@ -244,6 +244,14 @@ fn factory_eht160(env: &Env, w: &UciPackage, dev_name: &str) -> bool {
         .is_some_and(|modes| modes.iter().any(|m| m.as_str() == Some("EHT160")))
 }
 
+/// Balanced default 5 GHz TX power (dBm) for passively-cooled MT7993 ONUs
+/// (G100S / G100P) when operating on high-ceiling channels (e.g. UNII-3 ch149..165,
+/// regdb 30–36 dBm -> hardware 28 dBm ≈ 630 mW). Running at 24 dBm (≈ 250 mW)
+/// cuts die temperature rise by ~5–12 °C while preserving indoor coverage; users
+/// can still explicitly pick 28 dBm (full wall-penetration power) or `auto`.
+pub(crate) const BALANCED_5G_TXPOWER_DBM: &str = "24";
+const BALANCED_5G_TXPOWER_NUM: u32 = 24;
+
 /// Fresh-install baseline uses the UNII-3 80 MHz primary only when that block is
 /// open without DFS/CAC. Keep this list aligned with ferro-apid's high-power policy.
 fn prefers_unii3_80(country: &str) -> bool {
@@ -251,6 +259,103 @@ fn prefers_unii3_80(country: &str) -> bool {
         country.trim().to_ascii_uppercase().as_str(),
         "CN" | "HK" | "US" | "AU" | "SG" | "TW"
     )
+}
+
+fn is_txpower_unset_or_auto(raw: Option<&str>) -> bool {
+    match raw.map(str::trim) {
+        None | Some("") => true,
+        Some(v) => v.eq_ignore_ascii_case("auto"),
+    }
+}
+
+/// Real-world MT7993 + `wireless-regdb` maximum 5 GHz TX power (dBm), aligned
+/// with `ferro-apid`'s `max_txpower_dbm("5g", ...)` so balanced 24 dBm is ONLY
+/// applied when the active country/channel/htmode legally allows > 24 dBm
+/// (never exceeding e.g. CN ch36 23 dBm or CN 160 MHz 20 dBm).
+fn max_5g_txpower_dbm(country: &str, channel: &str, htmode: &str) -> u32 {
+    const HW_CAP_5G: u32 = 28;
+    let cc = country.trim().to_ascii_uppercase();
+    let is_160 = htmode.trim().to_ascii_uppercase().ends_with("160");
+    let Ok(ch) = channel.trim().parse::<u32>() else {
+        return 20;
+    };
+    let sub_cap = |c: u32| -> u32 {
+        match cc.as_str() {
+            "CN" => match c {
+                36..=48 => 23,
+                52..=64 => 20,
+                149..=165 => 33,
+                _ => 20,
+            },
+            "HK" => match c {
+                36..=64 => 23,
+                100..=144 => 27,
+                149..=165 => 36,
+                _ => 23,
+            },
+            "US" => match c {
+                36..=48 => 23,
+                52..=144 => 24,
+                149..=165 => 30,
+                _ => 23,
+            },
+            "JP" => match c {
+                36..=64 => 20,
+                100..=144 => 23,
+                _ => 20,
+            },
+            "DE" => match c {
+                36..=48 => 23,
+                52..=64 => 20,
+                100..=140 => 27,
+                149..=165 => 14,
+                _ => 20,
+            },
+            "GB" => match c {
+                36..=48 => 23,
+                52..=64 => 20,
+                100..=144 => 27,
+                149..=165 => 23,
+                _ => 20,
+            },
+            "SG" => match c {
+                36..=48 => 23,
+                52..=64 => 20,
+                100..=144 => 27,
+                149..=165 => 30,
+                _ => 20,
+            },
+            "TW" => match c {
+                36..=144 => 23,
+                149..=165 => 30,
+                _ => 23,
+            },
+            "AU" => match c {
+                36..=48 => 23,
+                52..=64 => 20,
+                100..=144 => 27,
+                149..=165 => 36,
+                _ => 20,
+            },
+            "PA" => match c {
+                36..=48 | 149..=165 => 36,
+                52..=140 => 30,
+                _ => 30,
+            },
+            "BO" => 30,
+            _ => 20,
+        }
+    };
+    let reg_cap = if is_160 && (36..=64).contains(&ch) {
+        sub_cap(36).min(sub_cap(52))
+    } else {
+        sub_cap(ch)
+    };
+    HW_CAP_5G.min(reg_cap)
+}
+
+fn passive_5g_needs_balanced_txpower(country: &str, channel: &str, htmode: &str) -> bool {
+    max_5g_txpower_dbm(country, channel, htmode) > BALANCED_5G_TXPOWER_NUM
 }
 
 fn apply_usteer_rom_defaults(env: &Env) {
@@ -375,6 +480,15 @@ pub fn step_s12_wifi_mru_and_fresh_baseline(env: &Env, is_upgrade: bool) -> Resu
         }
         if prefer_awdl_80 {
             w.set(dev, "channel", "149");
+        }
+        let final_ch = w.get(dev, "channel").unwrap_or("").to_string();
+        let final_ht = w.get(dev, "htmode").unwrap_or("").to_string();
+        if env.has_mt7996_wifi7()
+            && band == Some("5g")
+            && is_txpower_unset_or_auto(w.get(dev, "txpower"))
+            && passive_5g_needs_balanced_txpower(&country, &final_ch, &final_ht)
+        {
+            w.set(dev, "txpower", BALANCED_5G_TXPOWER_DBM);
         }
     }
 
@@ -1391,27 +1505,40 @@ fn migrate_wireless_package_mlo_uapsd_v701(w: &mut UciPackage) -> bool {
     changed
 }
 
-/// Strict one-shot v7.0.1 MLO U-APSD OEM parity restoration
-/// (`system.@system[0].g100s_wifi_mlo_uapsd_v701_oem0 = '1'`):
-/// - Triple-decompiled ZTE OEM G100S (`cspd` + `hostapd` + `mt_wifi.ko::CFG80211_SyncBssUAPSDCap`)
-///   broadcasts `U-APSD = 0` over the air (`uapsd=1` kept iPad/Xiaomi locked in `LWTBL.PSM=1` Trigger mode);
-/// - Fresh installs and `v7.0.0` (`uapsd='0'`) / `v5.0.x..v6.x` upgrades without `g100s_wifi_mlo_uapsd_v701='1'`
-///   are untouched no-ops;
-/// - Only when upgrading from an intermediate build carrying `g100s_wifi_mlo_uapsd_v701='1'`
-///   (which forced MLO `uapsd` `'0' -> '1'`), restores `uapsd='1' -> '0'` on `zte_wifi7_mlo` / `mlo='1'`
-///   once (unless `uapsd_advertisement_enabled` is explicitly set), syncs `/etc/config/.zte-wifi7-original/`,
-///   and stamps `g100s_wifi_mlo_uapsd_v701_oem0='1'` so subsequent manual `uapsd='1'` edits are preserved.
-pub fn step_wifi_mlo_uapsd_v701(env: &Env) -> Result<bool, String> {
-    if !(env.has_mt7996_wifi7()
-        || env.is_g7715v5()
-        || env.is_bpi_r4_board()
-        || env.is_filogic_wifi7_board())
-    {
+fn migrate_wireless_package_txpower_balance_v710(w: &mut UciPackage) -> bool {
+    let (_, devs_5g) = collect_radio_bands(w);
+    let mut changed = false;
+    for spec in devs_5g {
+        if !is_txpower_unset_or_auto(w.get(&spec, "txpower")) {
+            // Respect explicit user-configured txpower (e.g. 28 dBm wall-penetration or custom dBm).
+            continue;
+        }
+        let country = w.get(&spec, "country").unwrap_or("").to_string();
+        let channel = w.get(&spec, "channel").unwrap_or("").to_string();
+        let htmode = w.get(&spec, "htmode").unwrap_or("").to_string();
+        if passive_5g_needs_balanced_txpower(&country, &channel, &htmode) {
+            changed |= w.set(&spec, "txpower", BALANCED_5G_TXPOWER_DBM);
+        }
+    }
+    changed
+}
+
+/// Strict one-shot v7.1.0 thermal-balanced 5 GHz TX power default
+/// (`system.@system[0].g100s_wifi_txpower_balance_v710 = '1'`):
+/// - Strictly gated on passively-cooled MT7993 ONUs (`env.has_mt7996_wifi7()`, G100S / G100P);
+///   never touches actively-cooled / non-MT7993 boards (G7715V5, BPI-R4, Filogic, Taurus);
+/// - For 5 GHz radios on high-ceiling channels (e.g. UNII-3 ch149..165 where regdb ceiling > 24 dBm)
+///   that have NO explicit numeric `txpower` configured (unset or `'auto'`), sets `txpower='24'`
+///   (≈250 mW thermal/coverage balance instead of wide-open 28 dBm ≈630 mW);
+/// - Strictly preserves any user-explicit `txpower` (e.g. `'28'`, `'20'`, `'17'`);
+/// - Atomically syncs `/etc/config/.zte-wifi7-original/` backup snapshot digests;
+/// - Stamps `g100s_wifi_txpower_balance_v710='1'` once a 5 GHz radio has been evaluated so
+///   subsequent manual switches to `'28'` or `'auto'` are NEVER overridden on future upgrades.
+pub fn step_wifi_txpower_balance_v710(env: &Env) -> Result<bool, String> {
+    if !env.has_mt7996_wifi7() {
         return Ok(false);
     }
-    if sys_opt(env, "g100s_wifi_mlo_uapsd_v701").as_deref() != Some("1")
-        || sys_opt(env, "g100s_wifi_mlo_uapsd_v701_oem0").as_deref() == Some("1")
-    {
+    if sys_opt(env, "g100s_wifi_txpower_balance_v710").as_deref() == Some("1") {
         return Ok(false);
     }
     if !has_committed_wifi_device(env) {
@@ -1421,11 +1548,17 @@ pub fn step_wifi_mlo_uapsd_v701(env: &Env) -> Result<bool, String> {
     let old_live_bytes = fs::read(env.path("/etc/config/wireless")).unwrap_or_default();
     let mut w = env
         .load_uci("wireless")
-        .map_err(|e| format!("v701 wifi mlo uapsd load wireless failed: {e}"))?;
+        .map_err(|e| format!("v710 wifi txpower balance load wireless failed: {e}"))?;
+    let (_, devs_5g) = collect_radio_bands(&w);
+    if devs_5g.is_empty() {
+        // Defer stamping sentinel until a 5 GHz radio is committed (retry-safe for late PHY discovery).
+        return Ok(false);
+    }
+
     let old_owner_digest = compute_mlo_owner_digest(&w);
-    let changed = migrate_wireless_package_mlo_uapsd_v701(&mut w);
+    let changed = migrate_wireless_package_txpower_balance_v710(&mut w);
     w.save_if_dirty()
-        .map_err(|e| format!("v701 wifi mlo uapsd commit wireless failed: {e}"))?;
+        .map_err(|e| format!("v710 wifi txpower balance commit wireless failed: {e}"))?;
 
     if let Ok(live_bytes) = fs::read(env.path("/etc/config/wireless")) {
         sync_mlo_backup_snapshot(
@@ -1435,19 +1568,76 @@ pub fn step_wifi_mlo_uapsd_v701(env: &Env) -> Result<bool, String> {
             &old_live_bytes,
             &live_bytes,
             changed,
-            migrate_wireless_package_mlo_uapsd_v701,
+            migrate_wireless_package_txpower_balance_v710,
         );
     }
 
     let mut sys = env
         .load_uci_or_empty("system")
-        .map_err(|e| format!("v701 wifi mlo uapsd load system failed: {e}"))?;
+        .map_err(|e| format!("v710 wifi txpower balance load system failed: {e}"))?;
     if sys.resolve_section("@system[0]").is_none() {
         sys.add_unnamed_section("system");
     }
-    sys.set("@system[0]", "g100s_wifi_mlo_uapsd_v701_oem0", "1");
+    sys.set("@system[0]", "g100s_wifi_txpower_balance_v710", "1");
     sys.save_if_dirty()
-        .map_err(|e| format!("v701 wifi mlo uapsd commit system failed: {e}"))?;
+        .map_err(|e| format!("v710 wifi txpower balance commit system failed: {e}"))?;
 
+    Ok(changed)
+}
+
+/// Strict one-shot v7.0.1 MLO U-APSD OEM parity restoration
+/// (`system.@system[0].g100s_wifi_mlo_uapsd_v701_oem0 = '1'`):
+/// - Triple-decompiled ZTE OEM G100S (`cspd` + `hostapd` + `mt_wifi.ko::CFG80211_SyncBssUAPSDCap`)
+///   broadcasts `U-APSD = 0` over the air (`uapsd=1` kept iPad/Xiaomi locked in `LWTBL.PSM=1` Trigger mode);
+/// - Fresh installs and `v7.0.0` (`uapsd='0'`) / `v5.0.x..v6.x` upgrades without `g100s_wifi_mlo_uapsd_v701='1'`
+///   are untouched no-ops;
+/// - Only when upgrading from an intermediate build carrying `g100s_wifi_mlo_uapsd_v701='1'`
+///   (which forced MLO `uapsd` `'0' -> '1'`), restores `uapsd='1' -> '0'` on `zte_wifi7_mlo` / `mlo='1'`
+///   once (unless `uapsd_advertisement_enabled` is explicitly set), syncs `/etc/config/.zte-wifi7-original/`,
+///   and stamps `g100s_wifi_mlo_uapsd_v701_oem0='1'` so subsequent manual `uapsd='1'` edits are preserved;
+/// - Also runs strict one-shot v7.1.0 thermal-balanced 5 GHz TX power migration on passively-cooled MT7993 ONUs.
+pub fn step_wifi_mlo_uapsd_v701(env: &Env) -> Result<bool, String> {
+    let mut changed = false;
+    if (env.has_mt7996_wifi7()
+        || env.is_g7715v5()
+        || env.is_bpi_r4_board()
+        || env.is_filogic_wifi7_board())
+        && sys_opt(env, "g100s_wifi_mlo_uapsd_v701").as_deref() == Some("1")
+        && sys_opt(env, "g100s_wifi_mlo_uapsd_v701_oem0").as_deref() != Some("1")
+        && has_committed_wifi_device(env)
+    {
+        let old_live_bytes = fs::read(env.path("/etc/config/wireless")).unwrap_or_default();
+        let mut w = env
+            .load_uci("wireless")
+            .map_err(|e| format!("v701 wifi mlo uapsd load wireless failed: {e}"))?;
+        let old_owner_digest = compute_mlo_owner_digest(&w);
+        changed = migrate_wireless_package_mlo_uapsd_v701(&mut w);
+        w.save_if_dirty()
+            .map_err(|e| format!("v701 wifi mlo uapsd commit wireless failed: {e}"))?;
+
+        if let Ok(live_bytes) = fs::read(env.path("/etc/config/wireless")) {
+            sync_mlo_backup_snapshot(
+                env,
+                &w,
+                old_owner_digest.as_deref(),
+                &old_live_bytes,
+                &live_bytes,
+                changed,
+                migrate_wireless_package_mlo_uapsd_v701,
+            );
+        }
+
+        let mut sys = env
+            .load_uci_or_empty("system")
+            .map_err(|e| format!("v701 wifi mlo uapsd load system failed: {e}"))?;
+        if sys.resolve_section("@system[0]").is_none() {
+            sys.add_unnamed_section("system");
+        }
+        sys.set("@system[0]", "g100s_wifi_mlo_uapsd_v701_oem0", "1");
+        sys.save_if_dirty()
+            .map_err(|e| format!("v701 wifi mlo uapsd commit system failed: {e}"))?;
+    }
+
+    changed |= step_wifi_txpower_balance_v710(env)?;
     Ok(changed)
 }

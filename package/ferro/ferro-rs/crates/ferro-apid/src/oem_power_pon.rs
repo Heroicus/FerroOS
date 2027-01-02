@@ -447,7 +447,7 @@ fn probe_cpufreq_power(sysroot: Option<&Path>) -> CpufreqPowerStatus {
 
 const SCHEDUTIL_IDLE_MIN_KHZ: u64 = 500_000;
 const SCHEDUTIL_UP_RATE_LIMIT_US: &str = "2000\n";
-const SCHEDUTIL_DOWN_RATE_LIMIT_US: &str = "50000\n";
+const SCHEDUTIL_DOWN_RATE_LIMIT_US: &str = "200000\n";
 const SCHEDUTIL_RATE_LIMIT_US: &str = "25000\n";
 
 fn write_schedutil_rate_limits(su_dir: &Path) {
@@ -3998,10 +3998,10 @@ config zone
         );
         assert_eq!(resp_asym.status, 200);
         assert_eq!(fs::read_to_string(pol0_su.join("up_rate_limit_us")).unwrap().trim(), "2000");
-        assert_eq!(fs::read_to_string(pol0_su.join("down_rate_limit_us")).unwrap().trim(), "50000");
+        assert_eq!(fs::read_to_string(pol0_su.join("down_rate_limit_us")).unwrap().trim(), "200000");
         assert_eq!(fs::read_to_string(pol0_su.join("rate_limit_us")).unwrap().trim(), "300");
         assert_eq!(fs::read_to_string(su_dir.join("up_rate_limit_us")).unwrap().trim(), "2000");
-        assert_eq!(fs::read_to_string(su_dir.join("down_rate_limit_us")).unwrap().trim(), "50000");
+        assert_eq!(fs::read_to_string(su_dir.join("down_rate_limit_us")).unwrap().trim(), "200000");
         assert_eq!(fs::read_to_string(su_dir.join("rate_limit_us")).unwrap().trim(), "300");
 
         // Exiting low_power_mode must NOT clobber an active userspace governor with performance

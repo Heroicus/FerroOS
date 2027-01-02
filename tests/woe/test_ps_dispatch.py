@@ -338,6 +338,7 @@ static int hw_snaps, eram_writes, pace_calls, pending_calls;
 static bool target_idm[48], target_doze[48];
 static u32 last_doze_fill, last_doze_cap, mock_tcf_pending;
 static int eram_response, pace_response, pending_response, retirement_status;
+static void (*ps_set_hook)(u8 port, bool asleep);
 static u32 lease_gen = 1;
 
 static u8 last_hw_snap_port;
@@ -388,6 +389,11 @@ static int zte_wifi_mld_ps_set_gen(u16 wcid, u8 port, const u8 *mac, bool asleep
 	target_idm[port] = asleep;
 	if (asleep || !asleep)
 		target_doze[port] = false;
+	if (ps_set_hook) {
+		void (*fn)(u8, bool) = ps_set_hook;
+		ps_set_hook = NULL;
+		fn(port, asleep);
+	}
 	return 0;
 }
 static int zte_wifi_mld_tcf_doze_rate_gen(u16 wcid, u8 port, const u8 *mac,
@@ -1892,6 +1898,274 @@ int main(void)
 	       psnap.mode_applied == FWK_HW_MODE_DIRECT);
 
 	mt7996_woe_ps_stop(&g_ctx.ps, 4);
+	free(g_kcore_buf);
+	return 0;
+}
+""")
+
+    def test_v710_woe_ps_no_zero_delay_spin_on_commit_race_and_mcu_ts_skew(self):
+        run_live_ps_glue(r"""
+static struct mt7996_sta_link *g_spin_def;
+static struct mt7996_sta_link *g_spin_sec;
+static u8 g_spin_inject_pm;
+
+static void inject_rx_pm_during_ps_set(u8 port, bool asleep)
+{
+	(void)port; (void)asleep;
+	sim_now_us += 250;
+	mt7996_zte_woe_rx_pm_event(&g_dev, g_spin_def, g_spin_inject_pm, sim_now_us);
+}
+
+static void inject_sec_wake_during_ps_set(u8 port, bool asleep)
+{
+	(void)port; (void)asleep;
+	sim_now_us += 250;
+	mt7996_zte_woe_ps_sync_event(&g_dev, g_spin_sec, false, sim_now_us);
+}
+
+static bool g_spin_bypass_target;
+static void inject_bypass_toggle_during_ps_set(u8 port, bool asleep)
+{
+	(void)port; (void)asleep;
+	sim_now_us += 250;
+	zte_mlo_ps_bypass = g_spin_bypass_target;
+	sync_live_cfg();
+}
+
+static unsigned int drain_queued_work_bounded(unsigned int max_runs)
+{
+	unsigned int runs = 0;
+
+	while (g_ctx.ps.work.queued && runs < max_runs) {
+		g_ctx.ps.work.queued = false;
+		g_ctx.ps.work.fn(&g_ctx.ps.work);
+		assert(!held && !readers && !g_ctx.ps.io.busy);
+		runs++;
+	}
+	return runs;
+}
+
+static void setup_mlo_pair_peer(struct mt7996_vif *mvif, struct ieee80211_sta *sta,
+				struct mt7996_sta_link *sec)
+{
+	struct mt7996_sta *msta = sta->drv_priv;
+	struct mt7996_sta_link *def = &msta->deflink;
+
+	memset(sec, 0, sizeof(*sec));
+	memcpy(sta->addr, M1, 6);
+	sta->wme = true;
+	sta->mlo = true;
+	sta->valid_links = BIT(0) | BIT(1);
+	msta->vif = mvif;
+	msta->woe_link_gen = 7;
+	msta->woe_authorized = true;
+	msta->deflink_id = 1;
+	msta->seclink_id = 0;
+	msta->woe_setup_id = 1;
+	msta->woe_setup_wcid = 8;
+	msta->fw_mld_idx = 8;
+	msta->fw_mld_link_id = 1;
+	msta->fw_sec_link_id = 0;
+	msta->peer_mld_links = BIT(0) | BIT(1);
+	def->sta = msta;
+	def->wcid = (struct mt76_wcid){
+		.idx = 8, .sta = true, .link_valid = true, .phy_idx = 1, .link_id = 1,
+	};
+	def->woe_vport = 17;
+	def->woe_ptk_ready = true;
+	def->woe_mld_secure = true;
+	def->woe_ps_span = 16;
+	sec->sta = msta;
+	sec->wcid = (struct mt76_wcid){
+		.idx = 9, .sta = true, .link_valid = true, .phy_idx = 0, .link_id = 0,
+	};
+	sec->woe_ptk_ready = true;
+	sec->woe_mld_secure = true;
+	sec->woe_ps_span = 16;
+	msta->link[1] = def;
+	msta->link[0] = sec;
+	g_dev.mt76.wcid[8] = &def->wcid;
+	g_dev.mt76.wcid[9] = &sec->wcid;
+}
+
+int main(void)
+{
+	struct mt7996_vif mvif = { .woe_link_gen = 7 };
+	struct ieee80211_sta *sta;
+	struct mt7996_sta *msta;
+	struct mt7996_sta_link *def;
+	struct mt7996_sta_link sec;
+	struct fwk_peer_debug_snap psnap;
+	u64 d = 0;
+	unsigned int runs;
+	u32 upd_before;
+
+	/* 1. Bug #1A: Awake RX (pm=1) or partner wake MCU PS_SYNC arriving WHILE SetDirect
+	 *    is executing NPU ERAM I/O must NEVER leave Rust peer.pending=true and cause
+	 *    an immediate 0-delay mt7996-woe-ps CPU spin loop.
+	 */
+	init_live_ctx(true);
+	zte_mlo_tcf_doze = false;
+	zte_mlo_ps_bypass = false;
+	sync_live_cfg();
+	sta = &stas[8];
+	msta = sta->drv_priv;
+	def = &msta->deflink;
+	setup_mlo_pair_peer(&mvif, sta, &sec);
+	mt7996_woe_ps_owner(&g_ctx, def, sta->addr, 17, true);
+	advance_us(5000);
+	assert(!target_idm[17]);
+
+	def->wcid.flags |= BIT(MT_WCID_FLAG_PS);
+	sec.wcid.flags |= BIT(MT_WCID_FLAG_PS);
+	mt7996_zte_woe_ps_sync_event(&g_dev, def, true, sim_now_us);
+	mt7996_zte_woe_ps_sync_event(&g_dev, &sec, true, sim_now_us);
+	advance_us(10000);
+	assert(target_idm[17]);
+
+	g_spin_def = def;
+	g_spin_sec = &sec;
+	ps_set_hook = inject_sec_wake_during_ps_set;
+	def->wcid.flags &= ~BIT(MT_WCID_FLAG_PS);
+	sec.wcid.flags &= ~BIT(MT_WCID_FLAG_PS);
+	mt7996_zte_woe_ps_sync_event(&g_dev, def, false, sim_now_us);
+	runs = drain_queued_work_bounded(16);
+	assert(runs >= 1 && runs <= 4);
+	assert(!g_ctx.ps.work.queued);
+	assert(!target_idm[17]);
+	assert(!ferro_wifi_ps_peer_due_us(g_ctx.kcore, 17, sim_now_us, &d));
+	assert(!ferro_wifi_ps_earliest_due_us(g_ctx.kcore, sim_now_us, &d));
+
+	/* 2. Bug #1B: Null PM=1 arriving during SetDirect NPU I/O followed by MCU PS_SYNC
+	 *    must terminate cleanly in <= 2 work passes with zero 0-delay spin!
+	 */
+	def->wcid.flags |= BIT(MT_WCID_FLAG_PS);
+	sec.wcid.flags |= BIT(MT_WCID_FLAG_PS);
+	mt7996_zte_woe_ps_sync_event(&g_dev, def, true, sim_now_us + 1000);
+	mt7996_zte_woe_ps_sync_event(&g_dev, &sec, true, sim_now_us + 1000);
+	sim_now_us += 1000;
+	advance_us(10000);
+	assert(target_idm[17]);
+
+	g_spin_inject_pm = FWK_RX_PM_NULL_SLEEP;
+	ps_set_hook = inject_rx_pm_during_ps_set;
+	def->wcid.flags &= ~BIT(MT_WCID_FLAG_PS);
+	sec.wcid.flags &= ~BIT(MT_WCID_FLAG_PS);
+	mt7996_zte_woe_ps_sync_event(&g_dev, def, false, sim_now_us);
+	mt7996_zte_woe_ps_sync_event(&g_dev, &sec, false, sim_now_us);
+	runs = drain_queued_work_bounded(16);
+	assert(runs >= 1 && runs <= 4);
+	assert(!g_ctx.ps.work.queued);
+	assert(!target_idm[17]);
+	/* Null PM=1 TTL is still scheduled cleanly in the future (~120ms), not spinning now! */
+	assert(ferro_wifi_ps_peer_due_us(g_ctx.kcore, 17, sim_now_us, &d) && d > sim_now_us);
+	/* Later MCU PS_SYNC supersedes Null PM=1 cleanly on both Rust and C sides. */
+	sim_now_us += 10000;
+	mt7996_zte_woe_ps_sync_event(&g_dev, def, false, sim_now_us);
+	assert(def->woe_rx_pm == 0 && g_ctx.ps.peers[1].rx_pm_ts_us[0] == 0);
+	assert(!ferro_wifi_ps_earliest_due_us(g_ctx.kcore, sim_now_us + 120000, &d));
+
+	/* 3. Bug #2: CPU1 MCU PS_SYNC with sync_ts_us < CPU0 Null PM=1 obs_ts_us must NOT
+	 *    clobber C rx_pm_ts_us, and TTL expiry at +120ms must complete in 1 pass (0 spin).
+	 */
+	u64 t_obs = sim_now_us + 200;
+	sim_now_us = t_obs;
+	mt7996_zte_woe_rx_pm_event(&g_dev, def, FWK_RX_PM_NULL_SLEEP, t_obs);
+	mt7996_zte_woe_ps_sync_event(&g_dev, def, false, t_obs - 20);
+	assert(def->woe_rx_pm == FWK_RX_PM_NULL_SLEEP &&
+	       g_ctx.ps.peers[1].rx_pm_ts_us[0] == t_obs);
+	/* Bounce sec link through grace cancel so peer.pending=false while def_rx_pm=3 stays live. */
+	sec.wcid.flags |= BIT(MT_WCID_FLAG_PS);
+	mt7996_zte_woe_ps_sync_event(&g_dev, &sec, true, t_obs + 100);
+	sec.wcid.flags &= ~BIT(MT_WCID_FLAG_PS);
+	mt7996_zte_woe_ps_sync_event(&g_dev, &sec, false, t_obs + 200);
+	sim_now_us = t_obs + 125000;
+	g_ctx.ps.work.queued = true;
+	upd_before = g_ctx.ps.updates;
+	runs = drain_queued_work_bounded(16);
+	assert(runs == 1 && !g_ctx.ps.work.queued);
+	assert(g_ctx.ps.updates == upd_before);
+	assert(def->woe_rx_pm == 0 && g_ctx.ps.peers[1].rx_pm_ts_us[0] == 0);
+	assert(ferro_wifi_ps_peer_snapshot(g_ctx.kcore, 17, &psnap) &&
+	       psnap.rx_pm_ttl_expired == 1);
+	assert(!ferro_wifi_ps_earliest_due_us(g_ctx.kcore, sim_now_us, &d));
+
+	/* 4. Awake pm=1 RX frame > 120ms old must NOT mark peer due in mt7996_woe_ps_work(). */
+	mt7996_zte_woe_rx_pm_event(&g_dev, def, FWK_RX_PM_AWAKE, sim_now_us);
+	sim_now_us += 200000;
+	assert(!ferro_wifi_ps_peer_due_us(g_ctx.kcore, 17, sim_now_us, &d));
+	assert(!ferro_wifi_ps_earliest_due_us(g_ctx.kcore, sim_now_us, &d));
+
+	/* 5. Defense-in-depth: empty-scan reschedule never 0-delay requeues. */
+	g_ctx.ps.work.queued = false;
+	g_ctx.ps.timer.armed = false;
+	def->wcid.flags |= BIT(MT_WCID_FLAG_PS);
+	sec.wcid.flags |= BIT(MT_WCID_FLAG_PS);
+	mt7996_zte_woe_ps_sync_event(&g_dev, def, true, sim_now_us);
+	mt7996_zte_woe_ps_sync_event(&g_dev, &sec, true, sim_now_us);
+	sim_now_us += 6000;
+	g_ctx.ps.work.queued = false;
+	g_ctx.ps.timer.armed = false;
+	g_ctx.ps.empty_scan = true;
+	mt7996_ps_reschedule(&g_ctx.ps);
+	assert(!g_ctx.ps.work.queued && !g_ctx.ps.empty_scan &&
+	       g_ctx.ps.timer.armed &&
+	       g_ctx.ps.timer.due_us == sim_now_us + 1000ULL);
+
+	/* 6. P1 regression A: zte_mlo_ps_bypass 0 -> 1 during in-flight SetIdmFence must NOT
+	 *    strand the peer in IdmFence; next worker pass immediately restores Direct!
+	 *    P1 regression B: zte_mlo_ps_bypass 1 -> 0 during in-flight SetDirect must NOT
+	 *    drop resync_edge; sleeping peer immediately re-fences to IdmFence with zero spin!
+	 */
+	init_live_ctx(true);
+	zte_mlo_tcf_doze = false;
+	zte_mlo_ps_bypass = false;
+	sync_live_cfg();
+	sta = &stas[8];
+	msta = sta->drv_priv;
+	def = &msta->deflink;
+	setup_mlo_pair_peer(&mvif, sta, &sec);
+	mt7996_woe_ps_owner(&g_ctx, def, sta->addr, 17, true);
+	advance_us(5000);
+	assert(!target_idm[17]);
+
+	def->wcid.flags |= BIT(MT_WCID_FLAG_PS);
+	sec.wcid.flags |= BIT(MT_WCID_FLAG_PS);
+	mt7996_zte_woe_ps_sync_event(&g_dev, def, true, sim_now_us);
+	mt7996_zte_woe_ps_sync_event(&g_dev, &sec, true, sim_now_us);
+	g_spin_bypass_target = true;
+	ps_set_hook = inject_bypass_toggle_during_ps_set;
+	sim_now_us += 6000;
+	g_ctx.ps.work.queued = true;
+	runs = drain_queued_work_bounded(16);
+	assert(runs >= 2 && runs <= 6);
+	assert(!g_ctx.ps.work.queued && ps_set_hook == NULL);
+	assert(!target_idm[17] && def->wcid.tx_inflight_limit == 0);
+	assert(ferro_wifi_ps_peer_snapshot(g_ctx.kcore, 17, &psnap) &&
+	       psnap.mode_applied == FWK_HW_MODE_DIRECT && !psnap.wanted_asleep);
+	assert(!ferro_wifi_ps_earliest_due_us(g_ctx.kcore, sim_now_us, &d));
+
+	/* Now force IdmFence via bypass=0, then trigger bypass 0 -> 1 -> SetDirect, and
+	 * flip bypass 1 -> 0 mid-SetDirect while STA stays in MCU_PS!
+	 */
+	zte_mlo_ps_bypass = false;
+	sync_live_cfg();
+	advance_us(5000);
+	assert(target_idm[17]);
+
+	zte_mlo_ps_bypass = true;
+	sync_live_cfg();
+	g_spin_bypass_target = false;
+	ps_set_hook = inject_bypass_toggle_during_ps_set;
+	runs = drain_queued_work_bounded(16);
+	assert(runs >= 2 && runs <= 6);
+	assert(!g_ctx.ps.work.queued && ps_set_hook == NULL);
+	assert(target_idm[17]);
+	assert(ferro_wifi_ps_peer_snapshot(g_ctx.kcore, 17, &psnap) &&
+	       psnap.mode_applied == FWK_HW_MODE_IDM_FENCE && psnap.wanted_asleep);
+	assert(!ferro_wifi_ps_earliest_due_us(g_ctx.kcore, sim_now_us, &d));
+
+	mt7996_woe_ps_stop(&g_ctx.ps, 5);
 	free(g_kcore_buf);
 	return 0;
 }

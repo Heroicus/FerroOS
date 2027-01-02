@@ -155,7 +155,11 @@ export function openDeviceModal(ctx, { mode = 'edit', dev = null, allDevs = [], 
     renderField('MTU', mkBindIn(d.mtu, '默认 1500', dis, (v) => { d.mtu = v.trim(); }, { type: 'number', min: 576, max: 9000 })),
     renderField('IPv6 MTU (mtu6)', mkBindIn(d.mtu6, '留空默认', dis, (v) => { d.mtu6 = v.trim(); }, { type: 'number', min: 1280, max: 9000 })),
     renderField('发送队列长度 (txqueuelen)', mkBindIn(d.txqueuelen, '留空默认', dis, (v) => { d.txqueuelen = v.trim(); }, { type: 'number', min: 0, max: 65536 })),
-    renderField('自定义 MAC', mkBindIn(d.macaddr, isCreate ? '留空自动分配' : (dev.mac || '出厂 MAC'), dis, (v) => { d.macaddr = v.trim().toUpperCase(); }))));
+    renderField(
+      '自定义 MAC',
+      mkBindIn(d.macaddr, isCreate ? '留空自动固定 MAC（MAC VLAN）' : (dev.mac || '出厂 MAC'), dis, (v) => { d.macaddr = v.trim().toUpperCase(); }),
+      isCreate ? 'MAC VLAN 留空将自动写入确定性固定本地 MAC，防止重拨随机变更' : null
+    )));
   root.appendChild(mkSw('启用 IPv6 协议栈', '', d.ipv6, (v) => { d.ipv6 = v; }, dis));
   drawTypeFields();
 
@@ -234,11 +238,23 @@ export function openDeviceModal(ctx, { mode = 'edit', dev = null, allDevs = [], 
         if (!changed) { ctx.store.closeModal(); ctx.store.toast('设备配置未变更', 'info'); return true; }
       }
 
-      const res = await ctx.api.post('/api/wan/interfaces', payload, { timeoutMs: WAN_WRITE_TIMEOUT_MS });
-      if (res?.ok === false || res?.error) throw new Error(res.message || res.error || '操作失败');
-      ctx.store.closeModal();
-      notifyDeviceTxResult(ctx, res, isCreate ? `已创建设备 ${d.name}` : `设备 ${dev.name} 已保存`);
-      await onReload();
+      try {
+        const res = await ctx.api.post('/api/wan/interfaces', payload, { timeoutMs: WAN_WRITE_TIMEOUT_MS });
+        if (res?.ok === false || res?.error) throw new Error(res.message || res.error || '操作失败');
+        ctx.store.closeModal();
+        notifyDeviceTxResult(ctx, res, isCreate ? `已创建设备 ${d.name}` : `设备 ${dev.name} 已保存`);
+        await onReload();
+      } catch (err) {
+        if (err?.code === 'PROTECTED_DEVICE') {
+          errHost.appendChild(renderAlert(
+            'warn',
+            '受保护设备操作指引',
+            err?.message || '该设备正被活动 WAN 或受管业务占用：请先在对应逻辑接口勾选「停用此接口（disabled=1）」或解绑后再修改（仅点「停止」不会解除 UCI 占用），或基于该父口新建 MAC VLAN 设备来独立设置 MAC。'
+          ));
+          return false;
+        }
+        throw err;
+      }
     },
   }));
 }

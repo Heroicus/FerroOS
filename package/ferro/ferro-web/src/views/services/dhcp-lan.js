@@ -2,7 +2,8 @@
 // FerroOS 6.5.0 Services Domain: DHCP Leases, Static IP Bindings, LAN Gateway Pools & Static Routes
 
 import {
-  h, patchChildren, renderField as fi, renderSelect as so, renderModalActions as mf,
+  h, clearEl, patchChildren, morphNode, isSubtreeEqual, preserveUiState,
+  renderField as fi, renderSelect as so, renderModalActions as mf,
   renderSwitchRow as sw, renderAlert as al, renderBadge as bg, renderStatTile as tile,
 } from '../../lib/ui-kit.js';
 import { normalizeTxPayload, isTxPending } from '../../lib/api.js';
@@ -101,20 +102,49 @@ export async function openClientBinding(c, device, { draft, onDone, active }) {
   staticBindings(c, data, onDone).forDevice(device, draft);
 }
 
+// `192.168.1.1/24` -> `255.255.255.0`. Kept here so callers do not need to
+// reach into the shared helpers for a plain dotted-quad conversion.
+const cidrToMask = (cidr) => {
+  const bits = Number(tr(cidr).split('/')[1]);
+  if (!Number.isInteger(bits) || bits < 0 || bits > 32) return '';
+  const m = bits === 0 ? 0 : (~0 << (32 - bits)) >>> 0;
+  return [24, 16, 8, 0].map((s) => (m >>> s) & 255).join('.');
+};
+
 export async function renderDhcp(c, rel, vs) {
   if (!['leases', 'lan', 'routes'].includes(vs.dhcpTab)) vs.dhcpTab = 'leases';
-  const [[dOk, dV], [lOk, lanV], [rOk, rtV], [iOk, ifV]] = await getAll(c, API.dhcp, API.lan, API.rt, API.ifs);
-  const d = dOk ? dV : {}, pools = arr(d.pools), leases = arr(d.leases), statics = arr(d.static_leases), neighs = arr(d.neighbors);
-  const lan = lOk && isV4(lanV.ipaddr) ? lanV : null, rt = rOk ? rtV : {};
-  const ifs = iOk ? arr(ifV.interfaces).filter((i) => i?.name && i.name !== 'loopback') : [];
-  const lanIp = isV4(lan?.ipaddr) ? lan.ipaddr : isV4(d.lan_ip) ? d.lan_ip : '192.168.10.1', pf = pfx(lanIp);
-  const raw6 = lan && Object.prototype.hasOwnProperty.call(lan, 'ip6assign') ? tr(lan.ip6assign) : tr(ifs.find((i) => i.name === 'lan')?.ip6assign);
-  const ip6 = !raw6 || raw6 === '0' || raw6 === 'disabled' ? '' : raw6;
-  const bindings = staticBindings(c, d, rel);
+  let dOk, dV, lOk, lanV, rOk, rtV, iOk, ifV;
+  let d, pools, leases, statics, neighs, lan, rt, ifs, lanIp, pf, ip6, bindings, lanP;
   const pFl = (r) => (Array.isArray(r) ? r : tr(r).split(/[\s,]+/)).map(tr).filter(Boolean);
   const isWan = (p) => /^wan/i.test(tr(p?.interface || p?.name));
   const pV6 = (p) => ({ w: isWan(p) && Boolean(p.ignore), v6: p.dhcpv6 || 'disabled', ra: p.ra || 'disabled', ndp: p.ndp || 'disabled' });
-  const lanP = pools.find((p) => lo(p.interface || p.name) === 'lan');
+
+  async function loadState() {
+    [[dOk, dV], [lOk, lanV], [rOk, rtV], [iOk, ifV]] = await getAll(c, API.dhcp, API.lan, API.rt, API.ifs);
+    d = dOk ? dV : {};
+    pools = arr(d.pools);
+    leases = arr(d.leases);
+    statics = arr(d.static_leases);
+    neighs = arr(d.neighbors);
+    // `network.lan.ipaddr` may be CIDR (`192.168.1.1/24`) which the strict IPv4
+    // regex rejects -- that silently turned the whole LAN card into "读取失败"
+    // and hid the only UI that can change the LAN subnet. Normalise to a bare
+    // host address and carry the resolved netmask alongside.
+    const lanSrc = lOk ? lanV : null;
+    const lanHost = lanSrc ? tr(lanSrc.ipaddr).split('/')[0] : '';
+    lan = lanSrc && isV4(lanHost)
+      ? { ...lanSrc, ipaddr: lanHost, netmask: (tr(lanSrc.ipaddr).includes('/') ? cidrToMask(tr(lanSrc.ipaddr)) : '') || tr(lanSrc.netmask || '') || '255.255.255.0' }
+      : null;
+    rt = rOk ? rtV : {};
+    ifs = iOk ? arr(ifV.interfaces).filter((i) => i?.name && i.name !== 'loopback') : [];
+    lanIp = isV4(lan?.ipaddr) ? lan.ipaddr : isV4(d.lan_ip) ? d.lan_ip : '192.168.10.1';
+    pf = pfx(lanIp);
+    const raw6 = lan && Object.prototype.hasOwnProperty.call(lan, 'ip6assign') ? tr(lan.ip6assign) : tr(ifs.find((i) => i.name === 'lan')?.ip6assign);
+    ip6 = !raw6 || raw6 === '0' || raw6 === 'disabled' ? '' : raw6;
+    bindings = staticBindings(c, d, rel);
+    lanP = pools.find((p) => lo(p.interface || p.name) === 'lan');
+  }
+  await loadState();
 
   function openPool(p) {
     if (!gW(c)) return;
@@ -225,19 +255,37 @@ export async function renderDhcp(c, rel, vs) {
         ], neighs.filter((n) => (famF === 'all' || (lo(n.family) || (tr(n.ip).includes(':') ? 'ipv6' : 'ipv4')) === famF) && (!q || lo(`${n.ip || ''} ${n.mac || ''} ${n.device || ''} ${n.state || ''}`).includes(q))), '暂无局域网邻居表记录')]);
       }
     }
-    on(qI, 'input', paint); paint();
+    on(qI, 'input', paint);
 
-    const lanTile = h('div', { class: 'stat-tile stat-info' },
-      h('div', { class: 'stat-label' }, '局域网分配范围'),
-      h('div', { class: 'svc-kpi-val-compact mono' }, lanP?.ignore ? '未启用分配' : isV4(lanIp) && lanP?.start != null && lanP?.limit != null ? poolRng(lanIp, lanP.start, lanP.limit) : '--'),
-      h('div', { class: 'stat-sub' }, `当前活跃租约 ${leases.length} 台`));
+    const kpiHost = h('div');
+    const buildKpiGrid = () => {
+      const lanTile = h('div', { class: 'stat-tile stat-info' },
+        h('div', { class: 'stat-label' }, '局域网分配范围'),
+        h('div', { class: 'svc-kpi-val-compact mono' }, lanP?.ignore ? '未启用分配' : isV4(lanIp) && lanP?.start != null && lanP?.limit != null ? poolRng(lanIp, lanP.start, lanP.limit) : '--'),
+        h('div', { class: 'stat-sub' }, `当前活跃租约 ${leases.length} 台`));
+      return el('div', 'svc-kpi-grid', lanTile, tile('静态 IP 绑定', String(statics.length), '固定分配预留设备', 'ok'), tile('局域网发现邻居', String(neighs.length), 'IPv4 ARP 与 IPv6 NDP', 'neutral'));
+    };
+    const paintKpi = () => {
+      const nextGrid = buildKpiGrid();
+      if (kpiHost.firstChild && kpiHost.firstChild.tagName === nextGrid.tagName) morphNode(kpiHost.firstChild, nextGrid);
+      else { clearEl(kpiHost); kpiHost.appendChild(nextGrid); }
+    };
+    paintKpi();
+    paint();
 
-    return st(
-      el('div', 'svc-kpi-grid', lanTile, tile('静态 IP 绑定', String(statics.length), '固定分配预留设备', 'ok'), tile('局域网发现邻居', String(neighs.length), 'IPv4 ARP 与 IPv6 NDP', 'neutral')),
+    const paneEl = st(
+      kpiHost,
       card('地址租约、固定绑定与邻居表', null, actBtn(c, '+ 新增静态绑定', () => bindings.open(), { cls: PRI }),
         h('div', { class: 'card-toolbar' }, segH, rw(famSel, qI)),
         tbH)
     );
+    paneEl._refreshLive = () => {
+      if (!dOk) return false;
+      paintKpi();
+      paint();
+      return true;
+    };
+    return paneEl;
   }
 
   function buildLanPoolPane() {
@@ -380,8 +428,32 @@ export async function renderDhcp(c, rel, vs) {
         { id: 'routes', label: '静态路由' },
       ], vs.dhcpTab, (id) => { vs.dhcpTab = id; syncSvcTabUrl(id, c); paintTop(); })
     )]);
-    patchChildren(bodyHost, [vs.dhcpTab === 'lan' ? buildLanPoolPane() : vs.dhcpTab === 'routes' ? buildRoutesPane() : buildLeasesPane()]);
+    clearEl(bodyHost);
+    bodyHost.appendChild(vs.dhcpTab === 'lan' ? buildLanPoolPane() : vs.dhcpTab === 'routes' ? buildRoutesPane() : buildLeasesPane());
   }
   paintTop();
-  return st(navHost, bodyHost);
+  const wrap = st(navHost, bodyHost);
+  let syncRev = 0;
+  wrap._silentRefresh = async () => {
+    const rev = ++syncRev;
+    await loadState();
+    if (rev !== syncRev) return;
+    if (vs.dhcpTab === 'leases' && typeof bodyHost.firstChild?._refreshLive === 'function') {
+      preserveUiState(bodyHost, () => {
+        if (!bodyHost.firstChild._refreshLive()) {
+          clearEl(bodyHost);
+          bodyHost.appendChild(buildLeasesPane());
+        }
+      });
+      return;
+    }
+    const nextPane = vs.dhcpTab === 'lan' ? buildLanPoolPane() : vs.dhcpTab === 'routes' ? buildRoutesPane() : buildLeasesPane();
+    preserveUiState(bodyHost, () => {
+      if (bodyHost.firstChild && isSubtreeEqual(bodyHost.firstChild, nextPane)) return;
+      clearEl(bodyHost);
+      bodyHost.appendChild(nextPane);
+    });
+  };
+  wrap._cleanup = () => { ++syncRev; };
+  return wrap;
 }

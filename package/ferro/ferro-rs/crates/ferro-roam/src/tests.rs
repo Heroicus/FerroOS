@@ -2916,3 +2916,148 @@ fn event_loop_btm_query_replies_before_sending_btm_and_uses_status_1_when_handle
     // Frame 3: reply_invoke(Ok(None)) for beacon-report
     assert_eq!(wire_events[3], (UBUS_MSG_STATUS, 103, 0x42, Some(UBUS_STATUS_OK), None));
 }
+
+#[test]
+fn event_loop_poll_timeout_scales_up_to_5s_and_rrm_nr_set_skips_unchanged_reports() {
+    use std::collections::BTreeMap;
+    use ferro_wifi_ctl::ubus_wire::decode_blobmsg_to_json;
+    use crate::event_loop::{
+        compute_poll_timeout_ms, push_synchronized_rrm_nrs_and_steer_cached,
+    };
+
+    // 1. Poll timeout ceiling raised to 5000ms while preserving 50ms lower bound
+    assert_eq!(compute_poll_timeout_ms(1_000, 1_010), 50);
+    assert_eq!(compute_poll_timeout_ms(1_000, 4_000), 3_000);
+    assert_eq!(compute_poll_timeout_ms(1_000, 31_000), 5_000);
+
+    // 2. rrm_nr_set deduplication: only writes to hostapd when the NR payload changes or obj_id restarts
+    let id = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let sock_path = std::env::temp_dir().join(format!(
+        "ferro-roam-nr-dedup-{}-{id}.sock",
+        std::process::id()
+    ));
+    let _ = fs::remove_file(&sock_path);
+    let listener = UnixListener::bind(&sock_path).unwrap();
+
+    let srv = thread::spawn(move || {
+        let (mut conn, _) = listener.accept().unwrap();
+        UbusFrame::new(UBUS_MSG_HELLO, 0, 1, vec![]).write_to(&mut conn).unwrap();
+        let mut calls: Vec<(u32, Vec<String>)> = Vec::new();
+        while let Ok(frame) = UbusFrame::read_from(&mut conn) {
+            if frame.hdr.msg_type != UBUS_MSG_INVOKE {
+                break;
+            }
+            let tid = frame.find_attr(UBUS_ATTR_OBJID).unwrap().as_u32().unwrap();
+            let method = frame.find_attr(UBUS_ATTR_METHOD).unwrap().as_str().unwrap();
+            if method == "rrm_nr_set" {
+                let data = decode_blobmsg_to_json(frame.find_attr(UBUS_ATTR_DATA).unwrap().data)
+                    .unwrap();
+                let nr_hexes = data
+                    .get("list")
+                    .and_then(JsonValue::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|row| {
+                                row.as_array()
+                                    .and_then(|r| r.get(2)?.as_str().map(str::to_string))
+                            })
+                            .collect::<Vec<_>>()
+                    })
+                    .unwrap_or_default();
+                calls.push((tid, nr_hexes));
+            }
+            let mut s = BlobBuf::new();
+            s.put_u32(UBUS_ATTR_STATUS, UBUS_STATUS_OK);
+            UbusFrame::new(UBUS_MSG_STATUS, frame.hdr.seq, 0, s.into_bytes())
+                .write_to(&mut conn)
+                .unwrap();
+        }
+        calls
+    });
+
+    let now = 900_000u64;
+    let mut cfg = fttr_test_config();
+    cfg.local_sta_update = 3_000;
+    let mut eng = RoamEngine::new(cfg);
+
+    let mut ln0 = mk_local("hostapd.wlan0", "Ferro7", 1, 2437, true, now);
+    ln0.obj_id = 0x5001;
+    ln0.nl80211_present = true;
+    ln0.link.last_complete = now;
+    ln0.node.rrm_nr = Some(RrmNeighborReport {
+        bssid_str: "02:00:00:00:00:01".into(),
+        ssid: "Ferro7".into(),
+        nr_hex: "nr_hex_2g_v1".into(),
+    });
+    let mut ln1 = mk_local("hostapd.wlan1", "Ferro7", 2, 5220, true, now);
+    ln1.obj_id = 0x5002;
+    ln1.nl80211_present = true;
+    ln1.link.last_complete = now;
+    ln1.node.rrm_nr = Some(RrmNeighborReport {
+        bssid_str: "02:00:00:00:00:02".into(),
+        ssid: "Ferro7".into(),
+        nr_hex: "nr_hex_5g_v1".into(),
+    });
+    eng.local_nodes.insert("hostapd.wlan0".into(), ln0);
+    eng.local_nodes.insert("hostapd.wlan1".into(), ln1);
+
+    let names = vec!["hostapd.wlan0".to_string(), "hostapd.wlan1".to_string()];
+    let mut cache: BTreeMap<(String, u32), Vec<[String; 3]>> = BTreeMap::new();
+    let mut ubus = UbusClient::connect(&sock_path).unwrap();
+
+    // Tick 1: initial push -> 2 calls (wlan0 gets 5G NR, wlan1 gets 2.4G NR)
+    push_synchronized_rrm_nrs_and_steer_cached(&mut ubus, &mut eng, &names, now, &|_| 10, &mut cache);
+
+    // Tick 2: identical NRs -> 0 additional calls!
+    push_synchronized_rrm_nrs_and_steer_cached(
+        &mut ubus,
+        &mut eng,
+        &names,
+        now + 1_000,
+        &|_| 10,
+        &mut cache,
+    );
+
+    // Tick 3: 5G channel changes (wlan1 NR updated) -> ONLY wlan0 receives a new rrm_nr_set
+    eng.local_nodes
+        .get_mut("hostapd.wlan1")
+        .unwrap()
+        .node
+        .rrm_nr
+        .as_mut()
+        .unwrap()
+        .nr_hex = "nr_hex_5g_v2".into();
+    push_synchronized_rrm_nrs_and_steer_cached(
+        &mut ubus,
+        &mut eng,
+        &names,
+        now + 2_000,
+        &|_| 10,
+        &mut cache,
+    );
+
+    // Tick 4: wlan1 hostapd restarts with a new obj_id -> ONLY wlan1 re-pushes
+    eng.local_nodes.get_mut("hostapd.wlan1").unwrap().obj_id = 0x5099;
+    push_synchronized_rrm_nrs_and_steer_cached(
+        &mut ubus,
+        &mut eng,
+        &names,
+        now + 2_500,
+        &|_| 10,
+        &mut cache,
+    );
+
+    drop(ubus);
+    let calls = srv.join().unwrap();
+    let _ = fs::remove_file(&sock_path);
+
+    assert_eq!(
+        calls,
+        vec![
+            (0x5001, vec!["nr_hex_5g_v1".to_string()]),
+            (0x5002, vec!["nr_hex_2g_v1".to_string()]),
+            (0x5001, vec!["nr_hex_5g_v2".to_string()]),
+            (0x5099, vec!["nr_hex_2g_v1".to_string()]),
+        ]
+    );
+}

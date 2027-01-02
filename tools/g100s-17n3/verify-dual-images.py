@@ -570,7 +570,7 @@ def manifest(path):
                           ("kmod-fs-ksmbd", 47),
                           ("kmod-fs-cifs", 47), ("kmod-fs-netfs", 47),
                           ("kmod-fs-ntfs3", 47),
-                          ("kmod-mt7996e", 64), ("kmod-cfg80211", 27), ("kmod-mac80211", 27),
+                          ("kmod-mt7996e", 66), ("kmod-cfg80211", 27), ("kmod-mac80211", 27),
                           ("wpad-openssl", 26),
                           ("hostapd-common", 26), ("wifi-scripts", 17),
                           ("usteer", 6), ("ferro-core", 1), ("ferro-web", 1),

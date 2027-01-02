@@ -54,7 +54,11 @@ pub use wan::{
     handle_wan_interfaces_set_with_sysroot, handle_wan_iptv_get, handle_wan_iptv_set,
     handle_wan_ipv6, handle_wan_tunnels,
 };
-pub(crate) use wan::{execute_wan_redial, fetch_live_ubus_interfaces, parse_firewall_zone_map};
+pub(crate) use wan::{
+    collect_preferred_ipv6_prefixes, execute_wan_redial, fetch_live_ubus_interfaces,
+    has_active_static_dhcpv6_companion, parse_firewall_zone_map, pick_preferred_ipv6,
+    pppoe_ipv6_mode_warning, validate_pppd_options, UbusIfaceStatus,
+};
 
 // ---- wireless (7 pub + 9 pub(crate)) ----
 pub use wireless::{

@@ -1444,7 +1444,7 @@ paths:
         default: {$ref: "#/components/responses/ErrorResponse"}
   /api/v2/wan/lines:
     get:
-      summary: "Logical WAN lines with 9-field multiwan_line_identity, dual board_id+compatible, and flat Receipt5D"
+      summary: "Logical WAN lines with 9-field multiwan_line_identity, aggregated IPv6/PD from <iface>_6 & static companions (filtering fe80::), dual board_id+compatible, and flat Receipt5D"
       responses:
         "200": {description: "WAN line inventory"}
         default: {$ref: "#/components/responses/ErrorResponse"}
@@ -1469,7 +1469,7 @@ paths:
         default: {$ref: "#/components/responses/ErrorResponse"}
   /api/v2/wan/ipv6:
     get:
-      summary: "IPv6 multi-prefix PD, source-specific routes, and RA/DHCPv6 state"
+      summary: "IPv6 multi-prefix PD, source-specific routes, and RA/DHCPv6 state (note: PPPoE option ipv6='auto'/empty enables OpenWrt AUTOIPV6=1 to spawn <iface>_6 for PD; ipv6='1' only enables base IPv6CP and requires a static @<iface> dhcpv6 companion such as wan6)"
       responses: {"200": {description: "OK"}}
   /api/v2/wan/iptv:
     get:
@@ -1878,12 +1878,14 @@ paths:
   /api/v2/wireless/fttr:
     get:
       summary: "FTTR exclusive OLT owner state, UX3326S DDM, 9-stage ONU lifecycle, PC 11316 VID 0 matrix"
+      description: "Read-only FTTR status endpoint (`GET /api/wireless/fttr`). `POST /api/wireless/fttr` is not registered (404); use `POST /api/wireless/fttr/laser` for laser/rescan control, `POST /api/wireless/fttr/onu` for per-ONU actions, and `POST /api/wireless/fttr/batch` for batch operations."
       responses:
         "200": {description: "OK"}
         default: {$ref: "#/components/responses/ErrorResponse"}
   /api/v2/wireless/fttr/laser:
     post:
-      summary: "Optical safety laser control; emergency laser-off executes immediately bypassing Pending confirmation"
+      summary: "Optical safety laser control and ONU rescan (`POST /api/wireless/fttr/laser`); emergency laser-off executes immediately bypassing Pending confirmation"
+      description: "Canonical control endpoint for FTTR laser enable/disable and `action=rescan` (note: `POST /api/wireless/fttr` does not exist)."
       parameters:
         - $ref: "#/components/parameters/CsrfToken"
       responses:
@@ -2565,7 +2567,28 @@ paths:
         default: {$ref: "#/components/responses/ErrorResponse"}
   /api/v2/system/logs:
     get:
-      summary: "Syslog buffer viewer and remote syslog configuration"
+      summary: "Syslog buffer viewer (`?lines=1..=2000|all`, `?limit=` alias, `?grep=` redacted filter, `?full=1`, `?download=1`)"
+      parameters:
+        - name: lines
+          in: query
+          schema: {type: string, default: "200"}
+          description: "Number of tail log lines to return (`1..=2000`) or `all`/`full` for the full ring buffer (alias: `limit`)."
+        - name: limit
+          in: query
+          schema: {type: integer, minimum: 1, maximum: 2000}
+          description: "Alias of `lines`."
+        - name: grep
+          in: query
+          schema: {type: string, maxLength: 128}
+          description: "Case-insensitive substring filter applied strictly after credential redaction (alias: `q`)."
+        - name: full
+          in: query
+          schema: {type: string, enum: ["1", "true"]}
+          description: "Return full ring buffer (capped at 10,000 lines)."
+        - name: download
+          in: query
+          schema: {type: string, enum: ["1", "true"]}
+          description: "Return redacted plain-text log attachment (`text/plain; charset=utf-8`)."
       responses:
         "200": {description: "OK"}
         default: {$ref: "#/components/responses/ErrorResponse"}

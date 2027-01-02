@@ -157,15 +157,19 @@ async function renderAccountTab(ctx, reload, track = passTrack, setDraftCheck = 
       ], rows, '暂无活跃登录会话')
     );
   } catch (e) { sessCard = renderLoadError('活跃会话加载失败', e, reload); }
-  setDraftCheck?.(() => Boolean(curIn.value || newIn.value || cfmIn.value));
-  return h('div', { class: 'sec-account-grid' }, pwCard, sessCard);
+  const pane = h('div', { class: 'sec-account-grid' }, pwCard, sessCard);
+  const isDraft = () => Boolean(curIn.value || newIn.value || cfmIn.value);
+  pane._isDraft = isDraft;
+  setDraftCheck?.(isDraft);
+  return pane;
 }
 
 async function renderSshTab(ctx, reload, track = passTrack, setDraftCheck = null) {
   const rp = isReplay(ctx);
   let dirty = false;
   let wpDirty = false;
-  setDraftCheck?.(() => dirty || wpDirty);
+  const isDraft = () => dirty || wpDirty;
+  setDraftCheck?.(isDraft);
   const [accRes, wpRes] = await Promise.allSettled([
     ctx.api.get(`${SEC_API}access`),
     ctx.api.get('/api/system/web-port', { timeoutMs: 15000 }),
@@ -290,13 +294,16 @@ async function renderSshTab(ctx, reload, track = passTrack, setDraftCheck = null
     ], keys, '尚未添加 SSH 信任公钥')
   );
   // Desktop 50/50 top split (cfgCard first so checkboxes [0,1,2] stay exact!), keys full-width below
-  return h('div', { class: 'stack sec-desk' }, h('div', { class: 'dual-panel-grid grid-2' }, cfgCard, webPortCard), keysCard);
+  const pane = h('div', { class: 'stack sec-desk' }, h('div', { class: 'dual-panel-grid grid-2' }, cfgCard, webPortCard), keysCard);
+  pane._isDraft = isDraft;
+  return pane;
 }
 
 async function renderDdnstoTab(ctx, reload, track = passTrack, setDraftCheck = null) {
   const rp = isReplay(ctx);
   let dirty = false;
-  setDraftCheck?.(() => dirty);
+  const isDraft = () => dirty;
+  setDraftCheck?.(isDraft);
   let d;
   try { d = await ctx.api.get(`${SEC_API}ddnsto`); } catch (e) { return renderLoadError('DDNSTO 加载失败', e, reload); }
   if (!d.installed) {
@@ -339,7 +346,7 @@ async function renderDdnstoTab(ctx, reload, track = passTrack, setDraftCheck = n
   const pwBox = mkSecret({ label: '扩展共享访问密码', placeholder: d.has_feat_password ? '已设置（留空不变）' : '设置访问密码', hasSaved: Boolean(d.has_feat_password), savedText: '已设置', clearText: '清空密码', disabled: rp });
   const saveB = subBtn('保存并应用', rp);
 
-  return stk(stCard, renderCard('穿透连接与 WebDAV 共享配置', h('form', {
+  const pane = stk(stCard, renderCard('穿透连接与 WebDAV 共享配置', h('form', {
     class: 'stack',
     onInput: () => { dirty = true; },
     onChange: () => { dirty = true; },
@@ -369,6 +376,8 @@ async function renderDdnstoTab(ctx, reload, track = passTrack, setDraftCheck = n
     h('summary', null, featOn ? `WebDAV 文件共享与远程桌面扩展（已开启 · :${featP}）` : 'WebDAV 文件共享与远程桌面扩展（选配）'),
     stk(featSw.row, fgrid(mkField('本地扩展端口', fpIn), mkField('共享挂载目录', diskIn), mkField('访问用户名', userIn)), pwBox.wrap)),
   spread(muted('授权令牌与共享密码均单向写入保护，不在前端回显。'), saveB))));
+  pane._isDraft = isDraft;
+  return pane;
 }
 
 export async function renderAccessView(ctx, init = 'account', subRoute = '') {
@@ -378,11 +387,8 @@ export async function renderAccessView(ctx, init = 'account', subRoute = '') {
   let tab = norm(rawTab) || (['account', 'ssh', 'ddnsto'].includes(vs.accTab) ? vs.accTab : (['account', 'ssh', 'ddnsto'].includes(norm(init)) ? norm(init) : 'account'));
   vs.accTab = tab;
   const { busy, track } = mkBusy();
-  let accDraft = () => false;
-  const setDraft = (fn) => { accDraft = typeof fn === 'function' ? fn : () => false; };
   const { host, refresh } = createRevMount(async (reload) => {
     ctx.sse?.setTopics?.(tab === 'account' ? ['access'] : []);
-    accDraft = () => false;
     const tabsBar = symTabs([
       { id: 'account', label: '密码与会话' },
       { id: 'ssh', label: 'SSH 与 HTTPS' },
@@ -394,15 +400,17 @@ export async function renderAccessView(ctx, init = 'account', subRoute = '') {
         reload();
       }
     });
-    return h('div', { class: 'stack sec-access-bench sec-studio' },
-      tabsBar,
-      tab === 'ssh'
-        ? await renderSshTab(ctx, reload, track, setDraft)
-        : tab === 'ddnsto'
-          ? await renderDdnstoTab(ctx, reload, track, setDraft)
-          : await renderAccountTab(ctx, reload, track, setDraft));
+    const content = tab === 'ssh'
+      ? await renderSshTab(ctx, reload, track)
+      : tab === 'ddnsto'
+        ? await renderDdnstoTab(ctx, reload, track)
+        : await renderAccountTab(ctx, reload, track);
+    const wrap = h('div', { class: 'stack sec-access-bench sec-studio' }, tabsBar, content);
+    wrap._isDraft = () => Boolean(content?._isDraft?.());
+    return wrap;
   });
-  host._sseBusy = () => accDraft() || busy();
+  // Always read draft state from the currently mounted live subtree (never from a discarded off-screen render).
+  host._sseBusy = () => Boolean(host.firstChild?._isDraft?.()) || busy();
   await refresh();
   return host;
 }

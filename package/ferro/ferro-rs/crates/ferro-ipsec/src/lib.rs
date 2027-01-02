@@ -123,6 +123,15 @@ pub fn cmd_update_lists(root: &Path, dns_only: bool, no_restart: bool) -> Result
     cmd_update_lists_locked(root, dns_only, no_restart)
 }
 
+/// Refresh ONLY GeoIP v4/v6 sets under `FERRO_IPSEC_LOCK` without touching dnsmasq or requiring ipsec-gw enabled.
+pub fn cmd_update_geoip_only(root: &Path, no_restart: bool) -> Result<String, String> {
+    if is_live_root(root) {
+        lists::update_geoip_only_with(root, no_restart, false, &RealCmdRunner)
+    } else {
+        lists::update_geoip_only_with(root, no_restart, false, &OfflineSysrootRunner::new(root))
+    }
+}
+
 /// Refresh split-DNS / GeoIP lists assuming caller already holds `FERRO_IPSEC_LOCK`.
 pub fn cmd_update_lists_locked(
     root: &Path,
@@ -490,6 +499,7 @@ pub fn run_cli(args: &[String]) -> i32 {
     let mut action_flag = String::new();
     let mut iface_flag = String::new();
     let mut dns_only = false;
+    let mut geoip_only = false;
     let mut no_restart = false;
     let mut if_enabled = false;
     let mut json_out = false;
@@ -531,6 +541,10 @@ pub fn run_cli(args: &[String]) -> i32 {
                 dns_only = true;
                 i += 1;
             }
+            "--geoip-only" => {
+                geoip_only = true;
+                i += 1;
+            }
             "--no-restart" => {
                 no_restart = true;
                 i += 1;
@@ -566,7 +580,20 @@ pub fn run_cli(args: &[String]) -> i32 {
         "event" => cmd_event(&root, &action_flag, &iface_flag),
         "watch" => run_watch_daemon(&root).map(|()| String::new()),
         "update" => {
-            if is_live_root(&root) {
+            if dns_only && geoip_only {
+                Err("--dns-only and --geoip-only cannot be combined".to_string())
+            } else if geoip_only {
+                if is_live_root(&root) {
+                    lists::update_geoip_only_with(&root, no_restart, if_enabled, &RealCmdRunner)
+                } else {
+                    lists::update_geoip_only_with(
+                        &root,
+                        no_restart,
+                        if_enabled,
+                        &OfflineSysrootRunner::new(&root),
+                    )
+                }
+            } else if is_live_root(&root) {
                 lists::update_lists_with(&root, dns_only, no_restart, if_enabled, &RealCmdRunner)
             } else {
                 lists::update_lists_with(

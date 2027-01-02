@@ -2666,3 +2666,302 @@ fn country_txpower_save_leaves_unchanged_mlo_section_byte_identical() {
     let _ = crate::infra::tx::confirm_tx(Some(&sr), None, None);
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn issue20_part_b_roaming_rssi_only_skips_wireless_restart_and_dfs_tx_extends_to_180s_without_drift() {
+    let dir = temp_dir("issue20_roam_dfs");
+    let sr = dir.join("sys");
+    let tx_dir = dir.join("tx");
+    fs::create_dir_all(sr.join("etc/config")).unwrap();
+    fs::create_dir_all(&tx_dir).unwrap();
+    let board = BoardCapabilities::g100p_17n6();
+
+    // Realistic G100P-17N6 fixture: radio1 on 5GHz ch36 @ EHT160 (DFS CAC 60s),
+    // 11k/11v/11r already enabled on zmesh APs and zmesh.global.
+    let base_wireless = "\
+config wifi-device 'radio0'
+\toption type 'mac80211'
+\toption band '2g'
+\toption country 'CN'
+\toption channel '6'
+\toption htmode 'EHT40'
+\toption disabled '0'
+
+config wifi-device 'radio1'
+\toption type 'mac80211'
+\toption band '5g'
+\toption country 'CN'
+\toption channel '36'
+\toption htmode 'EHT160'
+\toption disabled '0'
+
+config wifi-iface 'zmesh_ap_radio0'
+\toption device 'radio0'
+\toption mode 'ap'
+\toption network 'lan'
+\toption ssid 'FerroHome'
+\toption encryption 'psk2'
+\toption key 'HomePass1234'
+\toption ieee80211k '1'
+\toption bss_transition '1'
+\toption ieee80211r '1'
+\toption ft_over_ds '0'
+\toption ft_psk_generate_local '1'
+\toption disabled '0'
+
+config wifi-iface 'zmesh_ap_radio1'
+\toption device 'radio1'
+\toption mode 'ap'
+\toption network 'lan'
+\toption ssid 'FerroHome'
+\toption encryption 'psk2'
+\toption key 'HomePass1234'
+\toption ieee80211k '1'
+\toption bss_transition '1'
+\toption ieee80211r '1'
+\toption ft_over_ds '0'
+\toption ft_psk_generate_local '1'
+\toption disabled '0'
+";
+    let base_zmesh = "\
+config zmesh 'global'
+\toption enabled '1'
+\toption role 'controller'
+\toption ssid 'FerroHome'
+\toption encryption 'psk2'
+\toption roam_11r '1'
+\toption roam_11k '1'
+\toption roam_11v '1'
+\toption roam_rssi_5g '-72'
+\toption roam_rssi_2g '-78'
+\toption roam_hysteresis '6'
+\toption roam_cooldown '30'
+";
+    let base_roam = "\
+config roam 'global'
+\toption enabled '1'
+\toption profile 'balanced'
+\toption ieee80211k '1'
+\toption bss_transition '1'
+\toption ieee80211r '1'
+\toption roam_rssi_5g '-72'
+\toption roam_rssi_2g '-78'
+\toption roam_rssi_threshold '-72'
+";
+    fs::write(sr.join("etc/config/wireless"), base_wireless).unwrap();
+    fs::write(sr.join("etc/config/zmesh"), base_zmesh).unwrap();
+    fs::write(sr.join("etc/config/zte_roam"), base_roam).unwrap();
+
+    // 1. Full UI payload changing ONLY RSSI thresholds (-65/-70) while 11k/11v/11r stay unchanged:
+    //    MUST take Class B sync path (NO Class A tx_id, NO wireless file rewrite, NO 60s DFS CAC!).
+    let r_rssi = handle_wireless_state_post_with_sysroot(
+        "roaming",
+        &make_req(
+            r#"{"enabled":true,"profile":"balanced","ieee80211k":true,"bss_transition":true,"ieee80211r":true,"roam_rssi_5g":-65,"roam_rssi_threshold":-65,"roam_rssi_2g":-70}"#,
+        ),
+        Some(&sr),
+        &tx_dir,
+        &board,
+        "i20-rssi-only",
+    );
+    assert_eq!(r_rssi.status, 200, "{}", resp_body(&r_rssi));
+    let b_rssi = resp_body(&r_rssi);
+    assert!(
+        !b_rssi.contains(r#""phase":"pending_confirm""#),
+        "RSSI-only save with unchanged 11k/11v/11r must NOT trigger Class A radio restart tx: {b_rssi}"
+    );
+    assert!(
+        !sr.join("tmp/ferro-net-tx/manifest.json").exists(),
+        "Class B roaming hot-reload must not create /tmp/ferro-net-tx/manifest.json"
+    );
+    assert_eq!(
+        fs::read_to_string(sr.join("etc/config/wireless")).unwrap(),
+        base_wireless,
+        "RSSI-only save must leave /etc/config/wireless byte-identical"
+    );
+
+    // Readback check: GET /api/wireless/roaming AND GET /api/wireless/mesh MUST report exact -65/-65/-70 (zero drift to -55)
+    let get1 = resp_body(&handle_wireless_roaming_get(Some(&sr), &board));
+    assert!(get1.contains(r#""profile":"balanced""#), "{get1}");
+    assert!(get1.contains(r#""roam_rssi_5g":"-65""#), "{get1}");
+    assert!(get1.contains(r#""roam_rssi_2g":"-70""#), "{get1}");
+    assert!(get1.contains(r#""roam_rssi_threshold":"-65""#), "{get1}");
+    let mesh1 = resp_body(&handle_wireless_mesh_get(Some(&sr), &board));
+    assert!(mesh1.contains(r#""roam_rssi_5g":-65"#) || mesh1.contains(r#""roam_rssi_5g":"-65""#), "{mesh1}");
+    assert!(mesh1.contains(r#""roam_rssi_2g":-70"#) || mesh1.contains(r#""roam_rssi_2g":"-70""#), "{mesh1}");
+
+    // 2. When 11k IS genuinely toggled on a 5GHz ch36@EHT160 (DFS CAC) router:
+    //    MUST take Class A with extended 180s rollback timeout, and post-confirm readback stays -65/-65/-70!
+    let r_dfs = handle_wireless_state_post_with_sysroot(
+        "roaming",
+        &make_req(
+            r#"{"enabled":true,"profile":"balanced","ieee80211k":false,"bss_transition":true,"ieee80211r":true,"roam_rssi_5g":-65,"roam_rssi_threshold":-65,"roam_rssi_2g":-70}"#,
+        ),
+        Some(&sr),
+        &tx_dir,
+        &board,
+        "i20-dfs-11k-toggle",
+    );
+    assert_eq!(r_dfs.status, 200, "{}", resp_body(&r_dfs));
+    let b_dfs = resp_body(&r_dfs);
+    assert!(b_dfs.contains(r#""phase":"pending_confirm""#), "{b_dfs}");
+    assert!(
+        b_dfs.contains(r#""rollback_timeout_s":180"#),
+        "DFS 5GHz radio restart tx must extend rollback_timeout_s to 180s: {b_dfs}"
+    );
+    let tx_id = crate::http::extract_json_string(&b_dfs, "tx_id").expect("tx_id present");
+    let st = crate::infra::tx::tx_status(Some(&sr));
+    assert_eq!(st.rollback_timeout_s, 180);
+
+    std::thread::sleep(std::time::Duration::from_millis(2100));
+    crate::infra::tx::confirm_tx(Some(&sr), Some(&tx_id), None).expect("confirm DFS roaming tx");
+
+    let get2 = resp_body(&handle_wireless_roaming_get(Some(&sr), &board));
+    assert!(get2.contains(r#""profile":"balanced""#), "{get2}");
+    assert!(get2.contains(r#""ieee80211k":false"#), "{get2}");
+    assert!(get2.contains(r#""roam_rssi_5g":"-65""#), "{get2}");
+    assert!(get2.contains(r#""roam_rssi_2g":"-70""#), "{get2}");
+    assert!(get2.contains(r#""roam_rssi_threshold":"-65""#), "{get2}");
+    assert!(!get2.contains("-55"), "post-confirm readback must never drift to -55: {get2}");
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn wifi_5g_power_balance_24_28_auto_and_channel_ceiling_roundtrip() {
+    let dir = temp_dir("wifi_5g_power_balance");
+    let sr = dir.join("sys");
+    let tx_dir = dir.join("tx");
+    fs::create_dir_all(sr.join("etc/config")).unwrap();
+    fs::create_dir_all(&tx_dir).unwrap();
+
+    let initial = "\
+config wifi-device 'radio0'
+\toption type 'mac80211'
+\toption band '2g'
+\toption country 'CN'
+\toption channel '6'
+\toption htmode 'EHT20'
+
+config wifi-device 'radio1'
+\toption type 'mac80211'
+\toption band '5g'
+\toption country 'CN'
+\toption channel '149'
+\toption htmode 'EHT80'
+\toption txpower '24'
+
+config wifi-iface 'default_radio0'
+\toption device 'radio0'
+\toption mode 'ap'
+\toption ssid 'Ferro-2G'
+\toption encryption 'sae-mixed'
+\toption key 'SuperSecretPass1'
+
+config wifi-iface 'default_radio1'
+\toption device 'radio1'
+\toption mode 'ap'
+\toption ssid 'Ferro-5G'
+\toption encryption 'sae-mixed'
+\toption key 'SuperSecretPass1'
+";
+    fs::write(sr.join("etc/config/wireless"), initial).unwrap();
+
+    let g100s = BoardCapabilities::g100s_17n3();
+
+    // 1. GET /api/wireless/radios on G100S CN ch149 exposes max=28, recommended=24, thermal_balanced
+    let g1 = resp_body(&handle_wireless_radios_get(Some(&sr), &g100s));
+    assert!(g1.contains(r#""txpower":"24""#), "{g1}");
+    assert!(g1.contains(r#""max_txpower_dbm":28"#), "{g1}");
+    assert!(g1.contains(r#""recommended_txpower_dbm":24"#), "{g1}");
+    assert!(g1.contains(r#""txpower_policy":"thermal_balanced""#), "{g1}");
+
+    // Non-passive actively-cooled board (BPI-R4) does NOT advertise passive 24 dBm override
+    let bpi = BoardCapabilities::bpi_r4();
+    let gbpi = resp_body(&handle_wireless_radios_get(Some(&sr), &bpi));
+    assert!(!gbpi.contains(r#""recommended_txpower_dbm":24"#), "{gbpi}");
+    assert!(!gbpi.contains(r#""txpower_policy":"thermal_balanced""#), "{gbpi}");
+
+    // 2. Manual roundtrip across 28 (full wall power), 24 (balanced), 20/17/14/22 (presets/custom), and auto
+    for (req_pwr, expect_uci, expect_json) in [
+        ("28", Some("28"), r#""txpower":"28""#),
+        ("24", Some("24"), r#""txpower":"24""#),
+        ("20", Some("20"), r#""txpower":"20""#),
+        ("17", Some("17"), r#""txpower":"17""#),
+        ("14", Some("14"), r#""txpower":"14""#),
+        ("22", Some("22"), r#""txpower":"22""#),
+        ("auto", None, r#""txpower":"auto""#),
+        ("24", Some("24"), r#""txpower":"24""#),
+    ] {
+        let r = handle_wireless_state_post_with_sysroot(
+            "radios",
+            &make_req(&format!(
+                r#"{{"action":"save_band","name":"radio1","band":"5g","channel":"149","htmode":"EHT80","txpower":"{req_pwr}","country":"CN"}}"#
+            )),
+            Some(&sr),
+            &tx_dir,
+            &g100s,
+            "pwr-roundtrip",
+        );
+        assert_eq!(r.status, 200, "txpower={req_pwr}: {}", resp_body(&r));
+        let _ = crate::infra::tx::confirm_tx(Some(&sr), None, None);
+        let pkg = ferro_common::uci::UciPackage::load(&sr, "wireless").unwrap();
+        assert_eq!(
+            pkg.get("radio1", "txpower"),
+            expect_uci,
+            "UCI mismatch for req txpower={req_pwr}"
+        );
+        let got = resp_body(&handle_wireless_radios_get(Some(&sr), &g100s));
+        assert!(got.contains(expect_json), "GET mismatch for {req_pwr}: {got}");
+    }
+
+    // 3. Non-UNII-3 CN ch36 (regdb ceiling 23 dBm @ 80MHz): saving 24 or 28 clamps to 23 dBm and clears recommended_txpower_dbm
+    let r_ch36 = handle_wireless_state_post_with_sysroot(
+        "radios",
+        &make_req(
+            r#"{"action":"save_band","name":"radio1","band":"5g","channel":"36","htmode":"EHT80","txpower":"28","country":"CN"}"#,
+        ),
+        Some(&sr),
+        &tx_dir,
+        &g100s,
+        "pwr-ch36-clamp",
+    );
+    assert_eq!(r_ch36.status, 200, "{}", resp_body(&r_ch36));
+    let _ = crate::infra::tx::confirm_tx(Some(&sr), None, None);
+    let pkg_ch36 = ferro_common::uci::UciPackage::load(&sr, "wireless").unwrap();
+    assert_eq!(pkg_ch36.get("radio1", "txpower"), Some("23"));
+    let g_ch36 = resp_body(&handle_wireless_radios_get(Some(&sr), &g100s));
+    assert!(g_ch36.contains(r#""max_txpower_dbm":23"#), "{g_ch36}");
+    assert!(!g_ch36.contains(r#""recommended_txpower_dbm":24"#), "{g_ch36}");
+
+    // 4. Switching CN ch149 (24 dBm) -> EHT160 ch36 (max 20 dBm) WITHOUT passing txpower auto-clamps 24 -> 20
+    let r_back149 = handle_wireless_state_post_with_sysroot(
+        "radios",
+        &make_req(
+            r#"{"action":"save_band","name":"radio1","band":"5g","channel":"149","htmode":"EHT80","txpower":"24","country":"CN"}"#,
+        ),
+        Some(&sr),
+        &tx_dir,
+        &g100s,
+        "pwr-back149",
+    );
+    assert_eq!(r_back149.status, 200, "{}", resp_body(&r_back149));
+    let _ = crate::infra::tx::confirm_tx(Some(&sr), None, None);
+
+    let r_160 = handle_wireless_state_post_with_sysroot(
+        "radios",
+        &make_req(
+            r#"{"action":"save_band","name":"radio1","band":"5g","channel":"36","htmode":"EHT160","country":"CN"}"#,
+        ),
+        Some(&sr),
+        &tx_dir,
+        &g100s,
+        "pwr-160-autoclamp",
+    );
+    assert_eq!(r_160.status, 200, "{}", resp_body(&r_160));
+    let _ = crate::infra::tx::confirm_tx(Some(&sr), None, None);
+    let pkg_160 = ferro_common::uci::UciPackage::load(&sr, "wireless").unwrap();
+    assert_eq!(pkg_160.get("radio1", "txpower"), Some("20"));
+
+    let _ = fs::remove_dir_all(&dir);
+}

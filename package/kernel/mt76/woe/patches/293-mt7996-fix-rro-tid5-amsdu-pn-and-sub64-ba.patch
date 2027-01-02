@@ -1,0 +1,283 @@
+From: FerroOS <dev@ferroos.local>
+Subject: [PATCH] wifi: mt76: mt7996: fix HW RRO 3.1 TID!=0 A-MSDU PN drops and sub-64 BA stalls
+
+Fix three interlocking RX data-plane bugs on MT7993 HW RRO 3.1 + ZTE WOE RX
+(D-16c) that caused non-TID=0 (e.g. macOS SO_NET_SERVICE_TYPE_VI / TID=5)
+uplink TCP streams to stall after ~200 packets (~0.6-0.8 Mbps, Send-Q full),
+while preserving strict CCMP/GCMP replay protection across all TIDs:
+
+1. Strict per-(wcid, tid) HW PN gating & basic-RXD TID extraction (patches 271 & 274):
+   - Under ZTE WOE RX (D-16c), non-first A-MSDU subframes trapped via
+     trap_0x18 (!MT_RXD1_NORMAL_GROUP_4) return early from mt7996_mac_fill_rx()
+     with status->qos_ctl == 0 and status->aggr == false. mt76_check_ccmp_pn()
+     then compares TID=5's PN against wcid->rx_key_pn[0] (strictly smaller),
+     silently dropping every 2nd..Nth subframe via RX_FLAG_8023 | RX_FLAG_ONLY_MONITOR.
+   - Even when GROUP_4=1 frames are trapped via trap_0x24 (TO_HOST), patch 274
+     unconditionally clears status->amsdu = false on MT_RXQ_RRO_RXDMAD_C, so
+     subframes 2..N fail strict memcmp(iv, rx_pn) > 0 because sibling A-MSDU
+     subframes share one CCMP PN.
+   - Fix: Extract the real 4-bit TID from Connac3 basic RXD DW4
+     (MT_RXD4_NORMAL_TID = GENMASK(6, 3), verified against OEM mt_wifi.ko)
+     whenever GROUP_4 is absent and populate status->qos_ctl so non-TID=0
+     frames NEVER index wcid->rx_key_pn[0]. Look up the exact per-(wcid, tid)
+     session and ONLY skip SW PN check (and mark RX_FLAG_PN_VALIDATED) when
+     THAT exact session is verified to be protected by MT7993 HW RRO
+     ba_pn_chk=1 (tid->hw_rro && tid->hw_rro_pn && pwcid->rx_check_pn &&
+     !(status->flag & RX_FLAG_ONLY_MONITOR)), where HW already drops
+     MT_DMA_CTL_PN_CHK_FAIL / IND_REASON=13 in dma.c and zte_woe.c.
+   - Keep mt76_check_ccmp_pn() 100% strict (> 0, NEVER relaxed to >= 0): on
+     MT_RXQ_RRO_RXDMAD_C under WOE RX, only clear status->amsdu for active
+     HW RRO sessions (or !GROUP_4); preserve full A-MSDU frag_list chaining
+     for all non-HW-RRO sessions (sub-64 BA, evicted BA, and non-BA, all of
+     which arrive in order via TO_HOST trap_0x24) so SF1 passes strict > 0
+     once and any replayed A-MSDU or isolated subframe is 100% dropped.
+
+2. Sub-64 BlockAck windows on HW RRO 3.1:
+   - Apple/macOS clients negotiate sub-64 BA windows (e.g. 8/16/32) on non-BE
+     TIDs, which can stall MT7990/MT7996 HW RRO. Gate ba->ba_rdd_rro (and
+     ba->ba_pn_chk) on params->buf_size >= 64, matching upstream mt76.
+
+3. Selective SW reorder + BAR routing for non-HW-RRO TIDs:
+   - Track per-TID hw_rro / hw_rro_pn state in struct mt76_rx_tid (zero size
+     growth, atomic READ_ONCE/WRITE_ONCE) and clear it when firmware reports
+     UNI_WED_RRO_BA_SESSION_STATUS status != 0 (eviction/rejection to SW BA).
+   - In mt76_rx_poll_complete(), route non-HW-RRO TIDs and non-802.3 BAR
+     control frames through mt76_rx_aggr_reorder() instead of unconditionally
+     bypassing SW reorder (and ignore BAR in mt76_rx_aggr_check_ctl() when
+     tid->hw_rro is active).
+
+---
+--- a/agg-rx.c
++++ b/agg-rx.c
+@@ -144,7 +144,7 @@
+ 	status->qos_ctl = tidno = le16_to_cpu(bar->control) >> 12;
+ 	seqno = IEEE80211_SEQ_TO_SN(le16_to_cpu(bar->start_seq_num));
+ 	tid = rcu_dereference(mt76_wcid_primary(wcid)->aggr[tidno]);
+-	if (!tid)
++	if (!tid || READ_ONCE(tid->hw_rro))
+ 		return;
+ 
+ 	spin_lock_bh(&tid->lock);
+--- a/mac80211.c
++++ b/mac80211.c
+@@ -1870,19 +1870,48 @@
+ 			struct mt76_rx_status *status =
+ 				(struct mt76_rx_status *)skb->cb;
+ 			struct mt76_wcid *wcid = status->wcid;
++			bool sw_reorder = false;
+ 
+ 			if (status->aggr && wcid && wcid_to_sta(wcid)) {
+ 				u8 ackp = status->qos_ctl &
+ 					  IEEE80211_QOS_CTL_ACK_POLICY_MASK;
+ 				u8 tidno = status->qos_ctl &
+ 					   IEEE80211_QOS_CTL_TID_MASK;
++				struct mt76_rx_tid *tid;
+ 
+ 				wcid = mt76_wcid_primary(wcid);
++				tid = rcu_dereference(wcid->aggr[tidno]);
+ 				if (ackp != IEEE80211_QOS_CTL_ACK_POLICY_NOACK &&
+-				    rcu_dereference(wcid->aggr[tidno]))
+-					status->flag |= RX_FLAG_DUP_VALIDATED;
++				    tid) {
++					if (READ_ONCE(tid->hw_rro)) {
++						status->flag |= RX_FLAG_DUP_VALIDATED;
++						if (READ_ONCE(tid->hw_rro_pn) &&
++						    wcid->rx_check_pn &&
++						    (status->flag & RX_FLAG_8023) &&
++						    (status->flag & RX_FLAG_DECRYPTED) &&
++						    !(status->flag & RX_FLAG_ONLY_MONITOR)) {
++							status->skip_pn_check = true;
++							if ((status->flag &
++							     (RX_FLAG_DECRYPTED |
++							      RX_FLAG_IV_STRIPPED)) ==
++							    (RX_FLAG_DECRYPTED |
++							     RX_FLAG_IV_STRIPPED))
++								status->flag |=
++									RX_FLAG_PN_VALIDATED;
++						}
++					} else {
++						sw_reorder = true;
++					}
++				}
++			} else if (!status->aggr &&
++				   !(status->flag & RX_FLAG_8023)) {
++				sw_reorder = true;
+ 			}
+-			__skb_queue_tail(&frames, skb);
++
++			if (sw_reorder)
++				mt76_rx_aggr_reorder(skb, &frames);
++			else
++				__skb_queue_tail(&frames, skb);
+ 		} else {
+ 			mt76_rx_aggr_reorder(skb, &frames);
+ 		}
+--- a/mt76.h
++++ b/mt76.h
+@@ -530,6 +530,8 @@
+ 	u8 num;
+ 
+ 	u8 started:1, stopped:1, timer_pending:1;
++	u8 hw_rro;
++	u8 hw_rro_pn;
+ 
+ 	struct sk_buff *reorder_buf[];
+ };
+--- a/mt76_connac3_mac.h
++++ b/mt76_connac3_mac.h
+@@ -92,6 +92,7 @@
+ #define MT_RXD4_FIRST_AMSDU_FRAME	GENMASK(1, 0)
+ #define MT_RXD4_MID_AMSDU_FRAME		BIT(1)
+ #define MT_RXD4_LAST_AMSDU_FRAME	BIT(0)
++#define MT_RXD4_NORMAL_TID		GENMASK(6, 3)
+ 
+ #define MT_RXV_HDR_BAND_IDX		BIT(24)
+ 
+--- a/mt7996/mac.c
++++ b/mt7996/mac.c
+@@ -644,11 +644,52 @@
+ 		skb_set_mac_header(skb, (unsigned char *)hdr - skb->data);
+ 	} else {
+ 		status->flag |= RX_FLAG_8023;
++		if (!(rxd1 & MT_RXD1_NORMAL_GROUP_4))
++			status->qos_ctl = FIELD_GET(MT_RXD4_NORMAL_TID, rxd4);
+ 		if (q == MT_RXQ_RRO_RXDMAD_C &&
+-		    mt7996_zte_woe_rx_enabled(dev)) {
+-			status->amsdu = false;
+-			status->first_amsdu = false;
+-			status->last_amsdu = false;
++		    dev->mt76.hwrro_mode == MT76_HWRRO_V3_1) {
++			bool hw_rro_active = false;
++			bool hw_rro_pn = false;
++			u8 tidno = (rxd1 & MT_RXD1_NORMAL_GROUP_4) ?
++				   (qos_ctl & IEEE80211_QOS_CTL_TID_MASK) :
++				   FIELD_GET(MT_RXD4_NORMAL_TID, rxd4);
++
++			if (unicast && status->wcid && wcid_to_sta(status->wcid) &&
++			    tidno < IEEE80211_NUM_TIDS) {
++				bool qos_ok = !(rxd1 & MT_RXD1_NORMAL_GROUP_4) ||
++					      (ieee80211_is_data_qos(fc) &&
++					       !ieee80211_is_qos_nullfunc(fc) &&
++					       (qos_ctl & IEEE80211_QOS_CTL_ACK_POLICY_MASK) !=
++					       IEEE80211_QOS_CTL_ACK_POLICY_NOACK);
++
++				if (qos_ok) {
++					struct mt76_wcid *pwcid =
++						mt76_wcid_primary(status->wcid);
++					struct mt76_rx_tid *tid =
++						rcu_dereference(pwcid->aggr[tidno]);
++
++					if (tid && READ_ONCE(tid->hw_rro)) {
++						hw_rro_active = true;
++						hw_rro_pn = pwcid->rx_check_pn &&
++							    !!READ_ONCE(tid->hw_rro_pn);
++					}
++				}
++			}
++			if (mt7996_zte_woe_rx_enabled(dev) &&
++			    (hw_rro_active || !(rxd1 & MT_RXD1_NORMAL_GROUP_4))) {
++				status->amsdu = false;
++				status->first_amsdu = false;
++				status->last_amsdu = false;
++			}
++			if (hw_rro_pn && is_mt7990(&dev->mt76) &&
++			    (status->flag & RX_FLAG_DECRYPTED) &&
++			    !(status->flag & RX_FLAG_ONLY_MONITOR)) {
++				status->skip_pn_check = true;
++				if ((status->flag &
++				     (RX_FLAG_DECRYPTED | RX_FLAG_IV_STRIPPED)) ==
++				    (RX_FLAG_DECRYPTED | RX_FLAG_IV_STRIPPED))
++					status->flag |= RX_FLAG_PN_VALIDATED;
++			}
+ 		}
+ 		if (rxd1 & MT_RXD1_NORMAL_GROUP_4)
+ 			status->no_flow_learn =
+--- a/mt7996/main.c
++++ b/mt7996/main.c
+@@ -3997,7 +3997,22 @@
+ 		 */
+ 		mt76_rx_aggr_start(&dev->mt76, &msta->deflink.wcid, tid,
+ 				   ssn, params->buf_size);
++		if (mt7996_has_hwrro(dev) && params->buf_size >= 64) {
++			struct mt76_rx_tid *rx_tid;
++
++			rx_tid = rcu_dereference_protected(
++				msta->deflink.wcid.aggr[tid],
++				lockdep_is_held(&dev->mt76.mutex));
++			if (rx_tid) {
++				WRITE_ONCE(rx_tid->hw_rro, 1);
++				WRITE_ONCE(rx_tid->hw_rro_pn,
++					   is_mt7990(&dev->mt76) &&
++					   msta->deflink.wcid.rx_check_pn);
++			}
++		}
+ 		ret = mt7996_mcu_add_rx_ba(dev, params, vif, links, true);
++		if (ret)
++			mt76_rx_aggr_stop(&dev->mt76, &msta->deflink.wcid, tid);
+ 		mt7996_sta_ba_update(&msta->ba_rx_mask, msta->ba_rx, params,
+ 				     !ret);
+ 		break;
+--- a/mt7996/mcu.c
++++ b/mt7996/mcu.c
+@@ -1420,14 +1420,11 @@
+ 
+ 			idx = le16_to_cpu(e->wlan_id);
+ 			status = le32_to_cpu(e->status);
+-			if (status) {
+-				if (status > 2)
+-					dev_warn_ratelimited(dev->mt76.dev,
+-						"RRO BA status=%u wcid=%u tid=%u seid=%u\n",
+-						status, idx, e->tid,
+-						le16_to_cpu(e->id));
+-				break;
+-			}
++			if (status > 2)
++				dev_warn_ratelimited(dev->mt76.dev,
++					"RRO BA status=%u wcid=%u tid=%u seid=%u\n",
++					status, idx, e->tid,
++					le16_to_cpu(e->id));
+ 
+ 			rcu_read_lock();
+ 			wcid = mt76_wcid_ptr(dev, idx);
+@@ -1436,8 +1433,20 @@
+ 					wcid = wcid->def_wcid;
+ 				if (e->tid < ARRAY_SIZE(wcid->aggr)) {
+ 					tid = rcu_dereference(wcid->aggr[e->tid]);
+-					if (tid)
+-						tid->id = le16_to_cpu(e->id);
++					if (tid) {
++						spin_lock_bh(&tid->lock);
++						if (!status) {
++							tid->id = le16_to_cpu(e->id);
++							WRITE_ONCE(tid->hw_rro, 1);
++							WRITE_ONCE(tid->hw_rro_pn,
++								   is_mt7990(&dev->mt76) &&
++								   wcid->rx_check_pn);
++						} else {
++							WRITE_ONCE(tid->hw_rro, 0);
++							WRITE_ONCE(tid->hw_rro_pn, 0);
++						}
++						spin_unlock_bh(&tid->lock);
++					}
+ 				}
+ 			}
+ 			rcu_read_unlock();
+@@ -3265,10 +3274,15 @@
+ 	ba->ba_en = enable << params->tid;
+ 	ba->amsdu = params->amsdu;
+ 	ba->tid = params->tid;
+-	ba->ba_rdd_rro = !tx && enable && mt7996_has_hwrro(dev);
+-	if (is_mt7990(&dev->mt76))
+-		ba->ba_pn_chk = enable && wcid->rx_check_pn;
++	{
++		bool hw_rro = !tx && enable && mt7996_has_hwrro(dev) &&
++			      params->buf_size >= 64;
+ 
++		ba->ba_rdd_rro = hw_rro;
++		if (is_mt7990(&dev->mt76))
++			ba->ba_pn_chk = hw_rro && wcid->rx_check_pn;
++	}
++
+ 	return mt76_mcu_skb_send_msg(&dev->mt76, skb,
+ 				     MCU_WMWA_UNI_CMD(STA_REC_UPDATE), true);
+ }

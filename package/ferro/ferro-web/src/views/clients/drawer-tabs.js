@@ -11,10 +11,10 @@ import { clientBand, clientStandard, hasSignal, isWifi, isWired } from '../../li
 import { hasHwRateSlots } from '../../lib/caps.js';
 import { openClientPolicy, setAppPolicyEnabled, deleteAppPolicy } from '../../lib/app-policy-api.js';
 import {
-  arr, nMac, lMac, okMac, errTxt, el, B, rOps, dot, two, col,
+  arr, nMac, lMac, okMac, errTxt, el, B, rOps, dot, two, col, findGrp,
   isMeshNode, isFttrNode, isLim, cliAct, postGrp, mkAppIcon,
-  fmtPair, schedWin, schedAct, appPolAct, confirmBtn, isHwCleared,
-  clearLimit, runAct, swCol,
+  fmtPair, fmtDays, schedAct, appPolAct, confirmBtn, isHwCleared,
+  clearLimit, runAct, postIkuai, swCol,
 } from './helpers.js';
 import {
   openLimitModal, openConnLimitModal, removeConnLimit,
@@ -161,44 +161,84 @@ export function renderConnsTabPane(c, { conns, cf, setCf, loadConns }) {
 
 export function renderControlTabPane(ctx, s, c, { rep, repFn, refAll, dAct }) {
   const blk = Boolean(c.blocked);
-  const appNameMap = new Map([...s.builtinApps, ...s.customApps].map((a) => [String(a.id), a.name]));
+  const appMetaMap = new Map([...s.builtinApps, ...s.customApps].map((a) => [String(a.id), a]));
   const devApps = arr(c.app_policies);
   const globApps = arr(c.global_app_policies);
   const blkBtn = confirmBtn(
     blk ? '解除拉黑' : '拉黑该设备', blk ? '确认恢复?' : '确认断网?',
     () => dAct(() => cliAct(ctx, c.mac, { action: blk ? 'unblock' : 'block' }), blk ? '已解除拉黑' : '已加入黑名单', '操作失败', null, blk ? 'ok' : 'warn'),
-    repFn, `btn ${blk ? 'btn-primary' : 'btn-danger'}`
+    repFn, `btn btn-sm ${blk ? 'btn-primary' : 'btn-danger'} cli-blk-btn`
   );
+  const schedScopeTag = (r) => {
+    if (r.group_id || r.group_name) {
+      const grp = findGrp(s.groups, r.group_id, r.group_name);
+      return `分组 · ${grp?.name || r.group_name || r.group_id}`;
+    }
+    if (r.target_mac === 'all') return '全网';
+    return '';
+  };
   return el('div', 'stack',
     el('div', 't-caption t-muted', '应用与时段管控 · 仅对当前终端生效'),
     el('div', 'stack',
       el('div', 'spread', el('strong', 0, `应用管控 (${devApps.length})`), B('+ 多选添加应用', 'btn-sm btn-primary', () => openClientPolicy(ctx, s, c, rep, refAll), rep)),
       tbl([
         col('app', '应用', (r) => {
-          const nm = r.app_name || appNameMap.get(String(r.app_id)) || String(r.app_id || '--');
-          return el('div', 'row app-tbl-cell', mkAppIcon(nm, 0, 22), two(nm, String(r.app_id || '')));
+          const meta = appMetaMap.get(String(r.app_id));
+          const nm = r.app_name || meta?.name || String(r.app_id || '--');
+          return el('div', 'row app-tbl-cell', mkAppIcon(nm, meta?.category || 0, 22), two(nm, String(r.app_id || '')));
         }),
         col('act', '动作', appPolAct),
         col('en', '启用', (r) => {
-          const nm = r.app_name || appNameMap.get(String(r.app_id)) || String(r.app_id || '');
+          const nm = r.app_name || appMetaMap.get(String(r.app_id))?.name || String(r.app_id || '');
           return swCol(r.enabled !== false, rep, (chk) => setAppPolicyEnabled(ctx, { ...r, app_name: nm, target_mac: lMac(c.mac) }, chk, refAll), null);
         }),
-        col('ops', '操作', (r) => B('删除', 'btn-sm btn-danger', () => deleteAppPolicy(ctx, r.id, refAll), rep), { align: 'right' }),
-      ], devApps, '暂无专属应用规则，点击「+ 多选添加应用」批量管控'),
+        col('ops', '操作', (r) => confirmBtn(
+          '删除', '确认?', () => deleteAppPolicy(ctx, r.id, refAll), repFn, 'btn btn-sm btn-danger'
+        ), { align: 'right' }),
+      ], devApps, '暂无专属应用规则，点击「+ 多选添加应用」批量管控', {
+        rowKey: (r) => r.id || `${r.app_id}:${r.target_mac || ''}`,
+        tableClass: 'cli-drw-compact-table cli-drw-app-table',
+      }),
       globApps.length
         ? el('div', 'spread soft-panel',
           el('span', 't-caption t-muted', `另有 ${globApps.length} 条全网应用策略同时作用于本终端`),
           B('应用策略 →', 'btn-sm btn-ghost', () => { ctx.store.closeDrawer(); ctx.store.navigate('traffic/apps?tab=policy'); }))
         : null),
-    alrt(blk ? 'danger' : 'ok', blk ? '当前已拉黑（禁止上网）' : '当前正常上网', blk ? '点击解除拉黑恢复上网' : '二次确认，勿拉黑本机'),
-    rOps(blkBtn),
+    el('div', `alert ${blk ? 'alert-danger' : 'alert-ok'} spread cli-blk-banner`,
+      el('div', 'cli-blk-copy',
+        el('strong', 'alert-title', blk ? '当前已拉黑（禁止上网）' : '当前正常上网'),
+        el('div', 'alert-body', blk ? '点击右侧解除拉黑恢复上网' : '二次确认，勿拉黑本机')),
+      blkBtn),
     el('div', 'stack',
       el('div', 'spread', el('strong', 0, `关联时段规则 (${c.schedules.length})`), B('+ 定时管控', 'btn-sm', () => openScheduleModal(ctx, s.clients, s.groups, null, refAll, c), rep)),
       tbl([
-        col('name', '规则', (r) => el('strong', 0, r.name || '--')),
-        col('win', '时段', schedWin),
-        col('act', '动作', schedAct),
-        col('ops', '预览', (r) => B('7×24 矩阵', 'btn-sm', () => openScheduleMatrixModal(ctx, r, c.display_name || c.mac)), { align: 'right' }),
-      ], c.schedules, '暂无时段规则'))
+        col('name', '规则', (r) => {
+          const scope = schedScopeTag(r);
+          const win = `${fmtDays(r.days)} · ${r.start && r.start === r.end ? '全天' : `${r.start || '00:00'}–${r.end || '23:59'}`}`;
+          return el('div', 'cli-drw-sched-meta',
+            el('div', 'row cli-drw-sched-head',
+              el('strong', 'cli-drw-sched-name', r.name || '--'),
+              scope ? bdg('muted', scope) : null),
+            el('div', 'mono hint', win));
+        }),
+        col('act', '动作', (r) => el('div', 'row cli-drw-sched-act', schedAct(r), r.enabled === false ? bdg('muted', '停用') : null)),
+        col('ops', '操作', (r) => {
+          const scope = schedScopeTag(r);
+          const delBtn = confirmBtn(
+            '删除', '确认?',
+            () => postIkuai(ctx, { action: 'delete_schedule', id: r.id }, `已删除「${r.name || '时段规则'}」`, refAll),
+            repFn, 'btn btn-sm btn-danger'
+          );
+          if (scope) delBtn.setAttribute('title', `此规则作用于${scope}，删除后将对关联终端一并失效`);
+          return rOps(
+            B('矩阵', 'btn-sm', () => openScheduleMatrixModal(ctx, r, c.display_name || c.mac)),
+            B('编辑', 'btn-sm', () => openScheduleModal(ctx, s.clients, s.groups, r, refAll), rep),
+            delBtn
+          );
+        }, { align: 'right' }),
+      ], c.schedules, '暂无时段规则', {
+        rowKey: (r) => r.id || r.name || '',
+        tableClass: 'cli-drw-compact-table cli-drw-sched-table',
+      }))
   );
 }

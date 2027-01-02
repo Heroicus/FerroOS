@@ -68,6 +68,9 @@ pub const FTTR_RELOCK_REJOIN_SEC: i64 = 60;
 pub const FTTR_LOST_BURST_WEIGHT: u32 = 8;
 pub const FTTR_MAX_RELOCKS: u8 = 3;
 pub const FTTR_MAX_RELOCKS_BRINGUP: u8 = 5;
+pub const FTTR_MAX_RELOCKS_UNSYNCED: u8 = 6;
+pub const FTTR_MAX_RELIGHT_RETRIES: u8 = 6;
+pub const FTTR_MAX_LEASE_RECOVERS: u8 = 5;
 pub const FTTR_RELOCK_MS: i64 = 300;
 
 pub const FTTR_GARBLED_ROUNDS: u8 = 2;
@@ -320,6 +323,10 @@ impl Clock for MockClock {
 pub trait SysfsIo: Send + Sync {
     fn write_fttr_ctrl(&self, val: &str) -> io::Result<()>;
     fn write_sysfs(&self, rel_path: &str, val: &str);
+    fn write_sysfs_checked(&self, rel_path: &str, val: &str) -> bool {
+        self.write_sysfs(rel_path, val);
+        true
+    }
     fn leds_muted(&self) -> bool;
     fn sysroot(&self) -> &Path;
 }
@@ -369,6 +376,10 @@ impl SysfsIo for RealSysfsIo {
     }
 
     fn write_sysfs(&self, abs_path: &str, val: &str) {
+        let _ = self.write_sysfs_checked(abs_path, val);
+    }
+
+    fn write_sysfs_checked(&self, abs_path: &str, val: &str) -> bool {
         let mut p = self.resolve(abs_path);
         if abs_path == "/sys/class/leds/green:fttr/brightness" && !p.exists() {
             let olt = self.resolve("/sys/class/leds/green:olt/brightness");
@@ -376,7 +387,7 @@ impl SysfsIo for RealSysfsIo {
                 p = olt;
             }
         }
-        let _ = fs::write(p, val.as_bytes());
+        fs::write(p, val.as_bytes()).is_ok()
     }
 
     fn leds_muted(&self) -> bool {
@@ -1008,6 +1019,7 @@ pub struct FttrContext {
     pub rogue_alarm: bool,
     pub rogue_slot: i32,
     pub sysfs_synced: bool,
+    pub sysfs_retry_mask: u8,
     pub last_onu_mask: u32,
     pub last_hairpin: bool,
     pub last_led_val: i32,
@@ -1033,11 +1045,15 @@ pub struct FttrContext {
     pub bip_clean_since_mono: i64,
     pub us_bad_ticks: u8,
     pub relocks: u8,
+    pub relocks_since_sync: u8,
+    pub relock_cap_logged: bool,
     pub relock_mono: i64,
     pub relock_wait: i64,
     pub bringup_mono: i64,
     pub relight_pending: bool,
     pub relight_due_ms: Option<i64>,
+    pub relight_fail_streak: u8,
+    pub lease_recover_streak: u8,
     pub prov_timer_armed: bool,
     pub poll_reschedule_ms: Option<i64>,
     pub tune_mono: i64,
@@ -1087,6 +1103,7 @@ impl FttrContext {
             rogue_alarm: false,
             rogue_slot: -1,
             sysfs_synced: false,
+            sysfs_retry_mask: 0,
             last_onu_mask: 0,
             last_hairpin: false,
             last_led_val: -1,
@@ -1112,11 +1129,15 @@ impl FttrContext {
             bip_clean_since_mono: 0,
             us_bad_ticks: 0,
             relocks: 0,
+            relocks_since_sync: 0,
+            relock_cap_logged: false,
             relock_mono: 0,
             relock_wait: 0,
             bringup_mono: 0,
             relight_pending: false,
             relight_due_ms: None,
+            relight_fail_streak: 0,
+            lease_recover_streak: 0,
             prov_timer_armed: false,
             poll_reschedule_ms: None,
             tune_mono: 0,

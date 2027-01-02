@@ -13,26 +13,49 @@ export const WAN_WRITE_TIMEOUT_MS = 60000;
 export const IPV4_RE = /^(25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)(\.(25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)){3}$/;
 export const MAC_RE = /^([0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}$/;
 
-// Single Source of Truth for IPv6 option on PPPoE/DHCP WAN interfaces (prevents dual odhcp6c wan6 + wan_6 conflict).
+// Single Source of Truth for IPv6 option on PPPoE/DHCP WAN interfaces (OpenWrt ppp.sh AUTOIPV6 semantics):
+// - 'auto' (or empty): sets AUTOIPV6=1 -> auto-spawns `<iface>_6` + odhcp6c for DHCPv6-PD (recommended without static wan6).
+// - '1': base IPv6CP only, does NOT spawn `<iface>_6`; use ONLY alongside an active static `@<iface>` dhcpv6 companion (e.g. wan6).
+// - '0': disables IPv6.
 export const WAN_V6_MODES = [
-  ['1', '启用 IPv6（推荐，复用 wan6）'],
-  ['auto', '自动派生接口（仅无独立 wan6 时）'],
+  ['auto', '自动创建 _6 子接口获取 IPv6/PD（无独立 wan6 时推荐）'],
+  ['1', '仅基础 IPv6（配合独立 wan6 接口使用，不创建 _6）'],
   ['0', '关闭 IPv6'],
 ];
 
 export const WAN_V6_CONFLICT_WARN =
-  '若系统中已存在 wan6 接口，改为自动派生将导致双 odhcp6c 冲突与前缀获取异常，建议保持推荐项「启用 IPv6（推荐，复用 wan6）」。';
+  '当前已存在启用的独立静态 IPv6 接口（如 wan6），改为自动创建 _6 将导致双 odhcp6c 冲突与前缀获取异常，建议保持「仅基础 IPv6（配合独立 wan6 接口使用）」。';
 
-export function defaultWanV6Mode(name) {
-  return String(name || '').trim().toLowerCase() === 'wan' ? '1' : 'auto';
+export const WAN_V6_NO_COMPANION_WARN =
+  '当前未检测到启用的独立静态 IPv6 接口（如 wan6），选择「1（仅基础 IPv6）」不会自动创建 _6 子接口，将导致无法获取 DHCPv6-PD 前缀；建议改为「自动创建 _6 子接口获取 IPv6/PD」。';
+
+export function hasActiveV6Companion(name, interfaces = [], hint = null) {
+  if (typeof hint === 'boolean') return hint;
+  const base = String(name || '').trim().toLowerCase();
+  if (!base || !Array.isArray(interfaces)) return false;
+  const target = `@${base}`;
+  return interfaces.some((i) => {
+    if (!i || typeof i !== 'object' || i.dynamic) return false;
+    const nm = String(i.name || '').trim().toLowerCase();
+    if (!nm || nm === base) return false;
+    if (String(i.proto || '').trim().toLowerCase() !== 'dhcpv6') return false;
+    if (i.disabled === true || i.disabled === '1') return false;
+    if (i.auto === false || i.auto === '0') return false;
+    const dev = String(i.config_device || i.device || '').trim().toLowerCase();
+    return dev === target;
+  });
 }
 
-export function normalizeWanV6Value(raw, name = '') {
+export function defaultWanV6Mode(_name, hasCompanion = false) {
+  return hasCompanion === true ? '1' : 'auto';
+}
+
+export function normalizeWanV6Value(raw, name = '', hasCompanion = false) {
   if (raw === false || raw === 0 || raw === '0') return '0';
   if (raw === true || raw === 1 || raw === '1') return '1';
   const s = String(raw || '').trim().toLowerCase();
   if (s === 'auto') return 'auto';
-  return defaultWanV6Mode(name);
+  return defaultWanV6Mode(name, hasCompanion);
 }
 
 export function syncWanTabUrl(tabId, routePath, ctx) {

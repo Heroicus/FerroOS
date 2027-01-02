@@ -126,7 +126,16 @@ export function portLinks(rows) {
   return byName;
 }
 
-export function configSignature({ lan_port_status, receipt, ...config }) {
+export function configSignature({
+  lan_port_status,
+  receipt,
+  ipoe_up,
+  ipoe_ip,
+  ipoe_gw,
+  ipoe_dev,
+  opt121_routes,
+  ...config
+}) {
   return JSON.stringify(config);
 }
 

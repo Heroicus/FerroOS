@@ -134,7 +134,8 @@
 .app-rank-rate { font-weight: 700; color: var(--ink-1); white-space: nowrap; }
 .app-rank-badges { gap: 4px; flex-wrap: nowrap; }
 .app-tbl-cell { flex-wrap: nowrap; gap: 10px; min-width: 0; overflow-wrap: anywhere; }
-.traffic-bench .ov-brand-image { border-radius: 22%; flex-shrink: 0; }
+.traffic-bench .ov-brand-image,
+.traffic-bench .ov-brand-svg { border-radius: 22%; flex-shrink: 0; }
 .traffic-bench .ov-brand-text { display: grid; place-items: center; width: 30px; height: 30px; flex: none; border-radius: var(--r-sm); background: var(--el-1-row); border: 1px solid var(--el-1-border); }
 
 /* Traffic History Dual-Mode Trend & Leaderboard */

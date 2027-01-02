@@ -117,8 +117,7 @@ pub(super) fn write_device_json(
     let can_edit = !is_managed && (!configured || doc_matches_len <= 1);
     let can_delete =
         configured && !is_managed && !is_protected && references.is_empty() && doc_matches_len == 1;
-    let can_be_parent =
-        !is_managed && !is_wireless_netdev(sysroot, dname) && !is_pppoe_netdev(dname) && dname != "lo";
+    let can_be_parent = can_be_parent_device(net_doc, sysroot, dname, sec_name_opt);
     let can_be_macvlan_parent = is_allowed_macvlan_parent(net_doc, sysroot, dname, sec_name_opt);
     let can_be_bridge_port = !is_managed
         && !matches!(dtype, "bridge" | "macvlan")
@@ -444,32 +443,107 @@ fn is_iptv_owned_port(
         })
 }
 
-pub(super) fn is_active_eth_wan_port(doc: &crate::wan_mode::UciDocument, port: &str) -> bool {
-    doc.sections.iter().any(|sec| {
+fn is_uci_macvlan_device(doc: &crate::wan_mode::UciDocument, name: &str) -> bool {
+    doc.sections.iter().any(|s| {
+        s.stype == "device"
+            && s.get_option("name") == Some(name)
+            && s.get_option("type") == Some("macvlan")
+    })
+}
+
+/// Derive a stable, locally administered unicast MAC (`02:xx:...`) for a `macvlan` device so
+/// kernel netdev recreations across PPPoE redials or network reloads never randomize the session MAC.
+pub(super) fn derive_deterministic_macvlan_mac(
+    sysroot: Option<&Path>,
+    dev_name: &str,
+    parent: &str,
+    board: &BoardCapabilities,
+) -> String {
+    let parent_mac = if !parent.is_empty() {
+        read_sys_str(&resolve_in_sysroot(
+            sysroot,
+            &format!("/sys/class/net/{parent}/address"),
+        ))
+    } else {
+        None
+    };
+    let host_seed_mac = parent_mac
+        .clone()
+        .or_else(|| read_sys_str(&resolve_in_sysroot(sysroot, "/sys/class/net/br-lan/address")))
+        .or_else(|| read_sys_str(&resolve_in_sysroot(sysroot, "/sys/class/net/eth0/address")))
+        .or_else(|| read_sys_str(&resolve_in_sysroot(sysroot, "/sys/class/net/pon/address")))
+        .unwrap_or_default();
+    let seed = format!(
+        "ferro-macvlan-v1\0{}\0{}\0{}\0{}",
+        board.board_id, host_seed_mac, parent, dev_name
+    );
+    let digest = crate::crypto::sha256(seed.as_bytes());
+    let mut mac = [
+        digest[0], digest[1], digest[2], digest[3], digest[4], digest[5],
+    ];
+    // Locally administered (bit 1 = 1), unicast (bit 0 = 0).
+    mac[0] = (mac[0] & 0xfe) | 0x02;
+    if mac == [0x02, 0, 0, 0, 0, 0] {
+        mac[5] = 0x01;
+    }
+    if let Some(ref pm) = parent_mac {
+        if let Some(pbytes) = ferro_common::net::parse_mac_colon(pm) {
+            if pbytes == mac {
+                mac[5] ^= 0x01;
+            }
+        }
+    }
+    format!(
+        "{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
+        mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]
+    )
+}
+
+pub(super) fn can_be_parent_device(
+    doc: &crate::wan_mode::UciDocument,
+    sysroot: Option<&Path>,
+    dname: &str,
+    sec_name: Option<&str>,
+) -> bool {
+    !is_system_managed_iface(doc, sysroot, dname, sec_name)
+        && !is_wireless_netdev(sysroot, dname)
+        && !is_pppoe_netdev(dname)
+        && dname != "lo"
+}
+
+fn active_wan_ifaces_using_port(doc: &crate::wan_mode::UciDocument, port: &str) -> Vec<String> {
+    // Custom `macvlan` virtual devices are specifically created to isolate WAN sessions and
+    // pin MAC addresses; they are protected against deletion via `DEVICE_IN_USE` and edited
+    // under the 90s Class A WAN transaction, so they must NOT be misclassified as physical eth WAN ports.
+    if is_uci_macvlan_device(doc, port) {
+        return Vec::new();
+    }
+    let mut owners = Vec::new();
+    for sec in &doc.sections {
         if sec.stype != "interface" {
-            return false;
+            continue;
         }
         let Some(name) = sec.name.as_deref() else {
-            return false;
+            continue;
         };
         if matches!(name, "lan" | "loopback" | "wan6" | "wan_bridge") || name.ends_with("_6") {
-            return false;
+            continue;
         }
         let proto = sec.get_option("proto").unwrap_or("dhcp");
         if (name.ends_with('6') && proto == "dhcpv6") || matches!(proto, "dhcpv6" | "none") {
-            return false;
+            continue;
         }
         if !name.starts_with("wan") && proto != "pppoe" {
-            return false;
+            continue;
         }
         if matches!(sec.get_option("auto"), Some("0" | "false" | "no" | "off"))
             || matches!(sec.get_option("disabled"), Some("1" | "true" | "yes" | "on"))
         {
-            return false;
+            continue;
         }
         let devs = sec.get_list("device");
         let list = if devs.is_empty() { sec.get_list("ifname") } else { devs };
-        list.iter().any(|dev| {
+        let matched = list.iter().any(|dev| {
             let d = dev.trim();
             let base = d.split('.').next().unwrap_or("");
             !base.is_empty()
@@ -477,8 +551,16 @@ pub(super) fn is_active_eth_wan_port(doc: &crate::wan_mode::UciDocument, port: &
                 && !base.starts_with("br-")
                 && !base.starts_with("ppp")
                 && (base == port || d == port)
-        })
-    })
+        });
+        if matched && !owners.iter().any(|o| o == name) {
+            owners.push(name.to_string());
+        }
+    }
+    owners
+}
+
+pub(super) fn is_active_eth_wan_port(doc: &crate::wan_mode::UciDocument, port: &str) -> bool {
+    !active_wan_ifaces_using_port(doc, port).is_empty()
 }
 
 fn protected_device_reason(
@@ -496,7 +578,9 @@ fn protected_device_reason(
         return Some(format!("管理网桥 '{name}' 本体禁止删除"));
     }
     if is_pon_or_fttr(name, sname) {
-        return Some("PON/FTTR 受管设备禁止修改或删除".to_string());
+        return Some(format!(
+            "PON/FTTR 受管设备 '{name}' 禁止直接修改或删除；如需为 WAN 固定自定义 MAC，请基于 '{name}' 新建 MAC VLAN 设备并在设备层配置固定 MAC 后绑定到 WAN"
+        ));
     }
     if matches!(name, "wan_bridge_dev" | "wan_bridge" | "br-wan-bridge")
         || matches!(sname, "wan_bridge_dev" | "wan_bridge")
@@ -518,10 +602,451 @@ fn protected_device_reason(
     if is_iptv_owned_port(doc, sysroot, name) {
         return Some(format!("端口 '{name}' 已被 IPTV 业务占用"));
     }
-    if is_active_eth_wan_port(doc, name) {
-        return Some(format!("端口 '{name}' 正被活动 WAN 占用"));
+    let active_wans = active_wan_ifaces_using_port(doc, name);
+    if !active_wans.is_empty() {
+        let wans_str = active_wans.join(", ");
+        return Some(format!(
+            "端口 '{name}' 正被活动 WAN（{wans_str}）占用，禁止直接修改底层物理设备；请先在对应逻辑接口（{wans_str}）编辑页勾选「停用此接口（disabled=1）」或解除设备绑定并保存后再修改（注意：仅点击「停止 / action=stop」只断开运行态拨号，不会解除 UCI 配置占用），或基于 '{name}' 新建 MAC VLAN 设备来独立设置固定 MAC"
+        ));
     }
     None
+}
+
+fn is_hard_managed_device(
+    doc: &crate::wan_mode::UciDocument,
+    sysroot: Option<&Path>,
+    name: &str,
+    sec_name: Option<&str>,
+) -> bool {
+    let sname = sec_name.unwrap_or("");
+    name == "lo"
+        || name == "br-lan"
+        || name == resolve_mgmt_bridge_info(doc).0
+        || is_pon_or_fttr(name, sname)
+        || matches!(name, "wan_bridge_dev" | "wan_bridge" | "br-wan-bridge")
+        || matches!(sname, "wan_bridge_dev" | "wan_bridge")
+        || name == "br-iptv"
+        || name.starts_with("zte_iptv_")
+        || sname.starts_with("zte_iptv_")
+        || is_wireless_netdev(sysroot, name)
+        || is_pppoe_netdev(name)
+        || name == "zx201_conduit"
+        || sname == "zx201_conduit"
+        || (name == "eth0" && has_zx201_conduit(doc, sysroot))
+        || is_iptv_owned_port(doc, sysroot, name)
+}
+
+/// Propagate a logical WAN interface's `macaddr` setting down to its dedicated `config device`
+/// section so OpenWrt `netifd` / `pppd` actually applies the cloned MAC on the underlying netdev.
+/// Strictly refuses to mutate bridges, hard-managed PON/FTTR/IPTV/conduit devices, bridge member
+/// ports, or devices shared with other interfaces/subdevices, returning an actionable Chinese note.
+pub(super) fn sync_iface_macaddr_to_device(
+    doc: &mut crate::wan_mode::UciDocument,
+    sysroot: Option<&Path>,
+    board: &BoardCapabilities,
+    iface_name: &str,
+    eff_dev: &str,
+    raw_mac: &str,
+) -> (Option<String>, Option<String>) {
+    let mac_trim = raw_mac.trim();
+    let mac_norm = mac_trim.to_ascii_lowercase();
+    let dev = eff_dev.trim();
+    if dev.is_empty() || dev.starts_with('@') {
+        if mac_norm.is_empty() {
+            return (None, None);
+        }
+        return (
+            None,
+            Some(
+                "接口未绑定具体底层设备（或使用 @接口别名），接口层 macaddr 不会直接修改底层网卡；请绑定独立设备或 MAC VLAN 设备后再设置固定 MAC"
+                    .to_string(),
+            ),
+        );
+    }
+
+    let dev_matches: Vec<usize> = doc
+        .sections
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| s.stype == "device" && s.get_option("name") == Some(dev))
+        .map(|(i, _)| i)
+        .collect();
+    if dev_matches.len() > 1 {
+        return (
+            None,
+            Some(format!(
+                "设备 '{dev}' 存在重复的 UCI device 定义，已跳过自动透传 macaddr，请先清理重复设备节"
+            )),
+        );
+    }
+    let existing_dev_idx = dev_matches.first().copied();
+    let dev_sec_name = existing_dev_idx
+        .and_then(|i| doc.sections[i].name.as_deref())
+        .map(str::to_string);
+    let existing_dev_type = existing_dev_idx
+        .and_then(|i| doc.sections[i].get_option("type"))
+        .map(str::to_string);
+
+    let is_bridge = existing_dev_type.as_deref() == Some("bridge") || dev.starts_with("br-");
+    if is_bridge
+        || is_hard_managed_device(doc, sysroot, dev, dev_sec_name.as_deref())
+        || ports_occupied_by_other_bridges(doc, &[]).contains_key(dev)
+    {
+        if mac_norm.is_empty() {
+            return (None, None);
+        }
+        return (
+            None,
+            Some(format!(
+                "设备 '{dev}' 为系统受管物理/光口或网桥成员，接口层 macaddr 不会直接修改该底层设备 MAC；如需固定独立会话 MAC，请基于 '{dev}' 新建 MAC VLAN 设备并设置固定 MAC 后再绑定到接口 '{iface_name}'"
+            )),
+        );
+    }
+
+    // Check whether any other logical interface or child device shares `dev`.
+    let mut shared_by: Vec<String> = Vec::new();
+    for (idx, sec) in doc.sections.iter().enumerate() {
+        if existing_dev_idx == Some(idx) {
+            continue;
+        }
+        match sec.stype.as_str() {
+            "interface" => {
+                let sname = sec.name.as_deref().unwrap_or("");
+                if sname == iface_name {
+                    continue;
+                }
+                if matches!(sec.get_option("disabled"), Some("1" | "true" | "yes" | "on")) {
+                    continue;
+                }
+                let refs_dev = sec
+                    .get_list("device")
+                    .into_iter()
+                    .chain(sec.get_list("ifname"))
+                    .any(|tok| {
+                        let base = port_base(&tok);
+                        base == dev || is_implicit_vlan_of(base, dev)
+                    });
+                if refs_dev && !sname.is_empty() && !shared_by.iter().any(|x| x == sname) {
+                    shared_by.push(sname.to_string());
+                }
+            }
+            "device" => {
+                let cname = sec
+                    .get_option("name")
+                    .map(str::to_string)
+                    .unwrap_or_else(|| doc.canonical_ref(idx));
+                let uses_as_parent = sec
+                    .get_option("ifname")
+                    .is_some_and(|ifn| port_base(ifn) == dev || is_implicit_vlan_of(port_base(ifn), dev))
+                    || sec
+                        .get_list("ports")
+                        .iter()
+                        .any(|p| port_base(p) == dev || is_implicit_vlan_of(port_base(p), dev))
+                    || sec
+                        .get_option("name")
+                        .is_some_and(|nm| is_implicit_vlan_of(nm, dev));
+                if uses_as_parent && !shared_by.iter().any(|x| x == &cname) {
+                    shared_by.push(cname);
+                }
+            }
+            _ => {}
+        }
+    }
+    if !shared_by.is_empty() {
+        if mac_norm.is_empty() {
+            return (None, None);
+        }
+        return (
+            None,
+            Some(format!(
+                "设备 '{dev}' 正被其他接口或子设备（{}）共享，接口层 macaddr 不会修改共享父设备 MAC；请基于 '{dev}' 新建独立 MAC VLAN 设备来固定本接口会话 MAC",
+                shared_by.join(", ")
+            )),
+        );
+    }
+
+    if let Some(idx) = existing_dev_idx {
+        let is_macvlan = existing_dev_type.as_deref() == Some("macvlan");
+        if mac_norm.is_empty() {
+            if is_macvlan {
+                let parent = doc.sections[idx]
+                    .get_option("ifname")
+                    .unwrap_or("")
+                    .to_string();
+                let auto_mac = derive_deterministic_macvlan_mac(sysroot, dev, &parent, board);
+                doc.sections[idx].set_option("macaddr", &auto_mac);
+                return (
+                    Some(dev.to_string()),
+                    Some(format!(
+                        "已为 MAC VLAN 设备 '{dev}' 写入确定性固定本地 MAC（{auto_mac}），避免重拨时随机变更"
+                    )),
+                );
+            }
+            doc.sections[idx].delete_option("macaddr");
+            return (Some(dev.to_string()), None);
+        }
+        doc.sections[idx].set_option("macaddr", &mac_norm);
+        return (Some(dev.to_string()), None);
+    }
+
+    if mac_norm.is_empty() {
+        return (None, None);
+    }
+
+    let mut sec = crate::wan_mode::UciSection::new_anon("device");
+    sec.set_option("name", dev);
+    if let Some((parent, vid)) = split_valid_vlan_suffix(dev) {
+        sec.set_option("type", "8021q");
+        sec.set_option("ifname", parent);
+        sec.set_option("vid", &vid.to_string());
+    }
+    sec.set_option("macaddr", &mac_norm);
+    doc.sections.push(sec);
+    (Some(dev.to_string()), None)
+}
+
+fn is_vlan_capable_pon_nic(board: &BoardCapabilities, name: &str) -> bool {
+    !board.is_zte()
+        && !board.pon_ifname.is_empty()
+        && board.pon_ifname != "pon"
+        && name == board.pon_ifname
+}
+
+/// Check whether `parent` may serve as an 802.1Q VLAN parent for a logical WAN interface.
+/// Unlike `can_be_parent_device` (which blocks active eth WAN ports from generic device-layer
+/// bridge/topology mutation), this allows:
+/// 1. Standard 802.1Q PON NICs on non-ZTE boards (e.g. Realtek Taurus `pon0` -> `pon0.<vid>`),
+///    while still blocking ZTE OMCI pseudo-netdev `pon` and FTTR interfaces (`fttr*`, `mini-olt`).
+/// 2. Active physical Ethernet WAN ports (e.g. `lan1`/`eth1` currently bound to `wan`), so users
+///    can add/change VLAN tags (`lan1` -> `lan1.41`) or add sibling VLAN WANs (`wan2` on `lan1.42`).
+fn can_be_wan_vlan_parent(
+    doc: &crate::wan_mode::UciDocument,
+    sysroot: Option<&Path>,
+    board: &BoardCapabilities,
+    parent: &str,
+    sec_name: Option<&str>,
+) -> bool {
+    let sname = sec_name.unwrap_or("");
+    if parent == "lo"
+        || is_wireless_netdev(sysroot, parent)
+        || is_pppoe_netdev(parent)
+        || matches!(parent, "wan_bridge_dev" | "wan_bridge" | "br-wan-bridge")
+        || matches!(sname, "wan_bridge_dev" | "wan_bridge")
+        || parent == "br-iptv"
+        || parent.starts_with("zte_iptv_")
+        || sname.starts_with("zte_iptv_")
+        || parent == "zx201_conduit"
+        || sname == "zx201_conduit"
+        || (parent == "eth0" && has_zx201_conduit(doc, sysroot))
+        || is_iptv_owned_port(doc, sysroot, parent)
+    {
+        return false;
+    }
+    if is_pon_or_fttr(parent, sname) {
+        return is_vlan_capable_pon_nic(board, parent);
+    }
+    true
+}
+
+fn collect_suggested_wan_devices(
+    doc: &crate::wan_mode::UciDocument,
+    sysroot: Option<&Path>,
+    board: &BoardCapabilities,
+) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut push_uniq = |name: &str| {
+        if !name.is_empty()
+            && name != "lo"
+            && !out.iter().any(|x| x == name)
+            && out.len() < 6
+        {
+            out.push(name.to_string());
+        }
+    };
+    for sec in &doc.sections {
+        if sec.stype == "device" {
+            if let Some(nm) = sec.get_option("name").filter(|s| !s.is_empty()) {
+                let dtype = sec.get_option("type").unwrap_or("");
+                if matches!(dtype, "macvlan" | "8021q" | "8021ad")
+                    || can_be_wan_vlan_parent(doc, sysroot, board, nm, sec.name.as_deref())
+                {
+                    push_uniq(nm);
+                }
+            }
+        }
+    }
+    let sys_net = resolve_in_sysroot(sysroot, "/sys/class/net");
+    if let Ok(rd) = fs::read_dir(&sys_net) {
+        let mut names: Vec<String> = rd
+            .flatten()
+            .filter_map(|e| e.file_name().into_string().ok())
+            .collect();
+        names.sort();
+        for nm in names {
+            if matches!(nm.as_str(), "lo" | "sit0" | "gre0" | "gretap0" | "ip6tnl0") {
+                continue;
+            }
+            if can_be_wan_vlan_parent(doc, sysroot, board, &nm, None) {
+                push_uniq(&nm);
+            }
+        }
+    }
+    if !board.pon_ifname.is_empty()
+        && can_be_wan_vlan_parent(doc, sysroot, board, board.pon_ifname, None)
+    {
+        push_uniq(board.pon_ifname);
+    }
+    for p in &board.ports {
+        if can_be_wan_vlan_parent(doc, sysroot, board, &p.id, None) {
+            push_uniq(&p.id);
+        }
+    }
+    out
+}
+
+fn is_board_declared_port(board: &BoardCapabilities, dev: &str) -> bool {
+    (!board.pon_ifname.is_empty() && board.pon_ifname == dev)
+        || board.ports.iter().any(|p| p.id == dev)
+        || board.lan_ifnames.contains(&dev)
+}
+
+fn is_hotplug_or_tunnel_dev_name(dev: &str) -> bool {
+    has_num_prefix(dev, "usb")
+        || has_num_prefix(dev, "wwan")
+        || has_num_prefix(dev, "tun")
+        || has_num_prefix(dev, "tap")
+        || has_num_prefix(dev, "wg")
+        || dev == "tailscale0"
+}
+
+/// Validate that a WAN/logical interface's target `device` either already exists in UCI/kernel
+/// or can validly be created by netifd (e.g. rejects non-existent 802.1q subinterfaces whose
+/// parent is missing or marked `can_be_parent=false` such as `pon.88`, as well as unknown netdevs).
+pub(super) fn validate_wan_iface_device_target(
+    doc: &crate::wan_mode::UciDocument,
+    sysroot: Option<&Path>,
+    board: &BoardCapabilities,
+    iface_name: &str,
+    dev: &str,
+    check_sysfs: bool,
+    request_id: &str,
+) -> Result<(), HttpResponse> {
+    let trimmed = dev.trim();
+    if trimmed.is_empty() {
+        return Ok(());
+    }
+    if let Some(target_iface) = trimmed.strip_prefix('@') {
+        if target_iface.is_empty() || target_iface == iface_name {
+            return Err(HttpResponse::error_json(
+                400,
+                "INVALID_DEVICE",
+                &format!("设备别名 '{trimmed}' 无效或指向接口自身"),
+                request_id,
+            ));
+        }
+        let exists = doc
+            .sections
+            .iter()
+            .any(|s| s.stype == "interface" && s.name.as_deref() == Some(target_iface));
+        if !exists {
+            return Err(HttpResponse::error_json(
+                400,
+                "INVALID_DEVICE",
+                &format!("引用的逻辑接口别名 '{trimmed}' 不存在，请先创建逻辑接口 '{target_iface}'"),
+                request_id,
+            ));
+        }
+        return Ok(());
+    }
+
+    // Direct match in UCI `config device` or existing kernel netdev is always valid.
+    if device_exists_in_env(doc, sysroot, trimmed, check_sysfs) {
+        return Ok(());
+    }
+
+    let format_hints = || {
+        let sugg = collect_suggested_wan_devices(doc, sysroot, board);
+        if sugg.is_empty() {
+            "eth0 / pon0 / wan / 已创建的设备".to_string()
+        } else {
+            sugg.join(" / ")
+        }
+    };
+
+    if let Some((parent, vid)) = split_valid_vlan_suffix(trimmed) {
+        if parent == "lo" || is_pppoe_netdev(parent) || is_wireless_netdev(sysroot, parent) {
+            return Err(HttpResponse::error_json(
+                400,
+                "INVALID_DEVICE",
+                &format!(
+                    "无法在父设备 '{parent}' 上创建 802.1Q VLAN 设备 '{trimmed}'；请改用合法父设备（如 {}）",
+                    format_hints()
+                ),
+                request_id,
+            ));
+        }
+        if check_sysfs {
+            let reserved = detect_dsa_reserved_vids_in_sysroot(sysroot);
+            if reserved.contains(&vid) {
+                return Err(HttpResponse::error_json(
+                    409,
+                    "DSA_RESERVED_VID",
+                    &format!("VLAN ID {vid} 为硬件 DSA 保留 VID ({reserved:?})，禁止用于设备 '{trimmed}'"),
+                    request_id,
+                ));
+            }
+            let parent_exists =
+                device_exists_in_env(doc, sysroot, parent, true) || is_board_declared_port(board, parent);
+            if !parent_exists {
+                return Err(HttpResponse::error_json(
+                    400,
+                    "INVALID_DEVICE",
+                    &format!(
+                        "设备 '{trimmed}' 的父设备 '{parent}' 不存在，无法创建 802.1Q VLAN 子接口；请改用实际存在的父设备（如 {}）",
+                        format_hints()
+                    ),
+                    request_id,
+                ));
+            }
+            let parent_sec_name = doc
+                .sections
+                .iter()
+                .find(|s| s.stype == "device" && s.get_option("name") == Some(parent))
+                .and_then(|s| s.name.as_deref());
+            if !can_be_wan_vlan_parent(doc, sysroot, board, parent, parent_sec_name) {
+                let extra_tip = if is_allowed_macvlan_parent(doc, sysroot, parent, parent_sec_name) {
+                    format!("；若需基于 '{parent}' 独立拨号，请先创建 MAC VLAN 设备或选用实际存在的设备")
+                } else {
+                    String::new()
+                };
+                return Err(HttpResponse::error_json(
+                    400,
+                    "INVALID_DEVICE",
+                    &format!(
+                        "设备 '{trimmed}' 当前不存在且父设备 '{parent}' 不可作为 802.1Q 父接口（can_be_parent=false），netifd 无法创建该 VLAN 设备；请改用可用设备（如 {}）{extra_tip}",
+                        format_hints()
+                    ),
+                    request_id,
+                ));
+            }
+        }
+        return Ok(());
+    }
+
+    if check_sysfs && !is_board_declared_port(board, trimmed) && !is_hotplug_or_tunnel_dev_name(trimmed)
+    {
+        return Err(HttpResponse::error_json(
+            400,
+            "INVALID_DEVICE",
+            &format!(
+                "设备 '{trimmed}' 不存在于当前系统与网络配置中，保存后将无法拨号或建立连接；请选用实际可用设备（如 {}）",
+                format_hints()
+            ),
+            request_id,
+        ));
+    }
+
+    Ok(())
 }
 
 /// Unified check for system-managed devices and logical interfaces.
@@ -1702,11 +2227,24 @@ pub(super) fn handle_create_device(
 
     let mut applied_live = false;
     let mut dev_state = "configured_idle";
+    let mut assigned_mac = f.macaddr.clone();
     if use_uci {
         let mut sec = crate::wan_mode::UciSection::new_anon("device");
         sec.set_option("name", &name);
         sec.set_option("type", &dev_type);
         apply_device_fields(&mut sec, &dev_type, &f);
+        // Pin a deterministic locally-administered unicast MAC on newly created `macvlan` devices
+        // when the caller omits `macaddr` so kernel recreation / PPPoE redials never randomize the MAC.
+        if dev_type == "macvlan" && f.macaddr.is_none() {
+            let auto_mac = derive_deterministic_macvlan_mac(
+                sysroot,
+                &name,
+                f.ifname.as_deref().unwrap_or(""),
+                board,
+            );
+            sec.set_option("macaddr", &auto_mac);
+            assigned_mac = Some(auto_mac);
+        }
         let bound_refs = collect_device_references(&doc, &name, None);
         doc.sections.push(sec);
         let new_raw = doc.render();
@@ -1720,6 +2258,14 @@ pub(super) fn handle_create_device(
             Err(err) => return err.to_http_response(request_id),
         }
     } else {
+        if dev_type == "macvlan" && f.macaddr.is_none() {
+            assigned_mac = Some(derive_deterministic_macvlan_mac(
+                sysroot,
+                &name,
+                f.ifname.as_deref().unwrap_or(""),
+                board,
+            ));
+        }
         let path = tx_state_dir.join("wan_devices.tsv");
         let mut rows = load_tsv_rows(&path);
         if rows.iter().any(|r| r.first().map(String::as_str) == Some(name.as_str())) {
@@ -1751,6 +2297,9 @@ pub(super) fn handle_create_device(
     write_board_header(&mut w, board);
     w.kv_str("name", &name);
     w.kv_str("type", &dev_type);
+    if let Some(ref mac) = assigned_mac {
+        w.kv_str("macaddr", mac);
+    }
     w.kv_str("action", "create_device");
     w.kv_str("state", dev_state);
     w.kv_bool("saved", true);

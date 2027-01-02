@@ -19,7 +19,7 @@ pub const DEFAULT_MTU: u16 = 1408;
 pub const DEFAULT_MSS: u16 = 1348;
 pub const DEFAULT_ROUTE_MODE: &str = "split";
 pub const DEFAULT_DNS_MODE: &str = "compact";
-pub const DEFAULT_CN_DNS: &str = "223.5.5.5";
+pub const DEFAULT_CN_DNS: [&str; 1] = ["223.5.5.5"];
 pub const DEFAULT_OVERSEAS_DNS: [&str; 2] = ["1.1.1.1", "8.8.8.8"];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -40,7 +40,7 @@ pub struct IpsecGwConfig {
     pub mss: u16,
     pub route_mode: String, // "split" | "global"
     pub dns_mode: String,   // "compact" | "full"
-    pub cn_dns: String,
+    pub cn_dns: Vec<String>,
     pub overseas_dns: Vec<String>,
     pub block_dot: bool,
     pub force_overseas_ipv4: bool,
@@ -67,7 +67,7 @@ impl Default for IpsecGwConfig {
             mss: DEFAULT_MSS,
             route_mode: DEFAULT_ROUTE_MODE.to_string(),
             dns_mode: DEFAULT_DNS_MODE.to_string(),
-            cn_dns: DEFAULT_CN_DNS.to_string(),
+            cn_dns: DEFAULT_CN_DNS.iter().map(|s| (*s).to_string()).collect(),
             overseas_dns: DEFAULT_OVERSEAS_DNS.iter().map(|s| (*s).to_string()).collect(),
             block_dot: true,
             force_overseas_ipv4: true,
@@ -265,7 +265,7 @@ pub fn load_config(root: &Path) -> Result<IpsecGwConfig, String> {
         mss: DEFAULT_MSS,
         route_mode: get_non_empty("route_mode").unwrap_or_else(|| DEFAULT_ROUTE_MODE.to_string()),
         dns_mode: get_non_empty("dns_mode").unwrap_or_else(|| DEFAULT_DNS_MODE.to_string()),
-        cn_dns: get_non_empty("cn_dns").unwrap_or_else(|| DEFAULT_CN_DNS.to_string()),
+        cn_dns: Vec::new(),
         overseas_dns: Vec::new(),
         block_dot: parse_uci_bool(sec.get("block_dot"), true),
         force_overseas_ipv4: parse_uci_bool(sec.get("force_overseas_ipv4"), true),
@@ -319,6 +319,30 @@ pub fn load_config(root: &Path) -> Result<IpsecGwConfig, String> {
     }
     if cfg.overseas_dns.is_empty() {
         cfg.overseas_dns = DEFAULT_OVERSEAS_DNS.iter().map(|s| (*s).to_string()).collect();
+    }
+
+    // cn_dns: same dual-form list parsing as overseas_dns (UCI list + legacy
+    // space/comma-separated scalar for pre-upgrade config compatibility).
+    let list_cn_dns = sec.get_list("cn_dns");
+    if !list_cn_dns.is_empty() {
+        cfg.cn_dns = list_cn_dns
+            .into_iter()
+            .flat_map(|item| item.split(|c: char| matches!(c, ' ' | '\t' | ',')))
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .collect();
+    } else if let Some(raw_dns) = sec.get("cn_dns") {
+        let trimmed = raw_dns.trim();
+        if !trimmed.is_empty() {
+            cfg.cn_dns = trimmed
+                .split(|c: char| matches!(c, ' ' | '\t' | ','))
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .collect();
+        }
+    }
+    if cfg.cn_dns.is_empty() {
+        cfg.cn_dns = DEFAULT_CN_DNS.iter().map(|s| (*s).to_string()).collect();
     }
 
     Ok(cfg)
@@ -413,7 +437,12 @@ pub fn validate_config(cfg: &IpsecGwConfig) -> Result<(), String> {
         ));
     }
 
-    parse_single_ip(&cfg.cn_dns, "cn_dns")?;
+    if cfg.cn_dns.is_empty() || cfg.cn_dns.len() > 8 {
+        return Err("cn_dns must contain 1..=8 valid IP addresses".to_string());
+    }
+    for ns in &cfg.cn_dns {
+        parse_single_ip(ns, "cn_dns")?;
+    }
 
     if cfg.overseas_dns.is_empty() || cfg.overseas_dns.len() > 8 {
         return Err("overseas_dns must contain 1..=8 valid IP addresses".to_string());
@@ -502,7 +531,7 @@ pub fn save_config_locked(root: &Path, cfg: &IpsecGwConfig) -> Result<(), String
     pkg.set(&spec, "mss", &cfg.mss.to_string());
     pkg.set(&spec, "route_mode", &cfg.route_mode);
     pkg.set(&spec, "dns_mode", &cfg.dns_mode);
-    pkg.set(&spec, "cn_dns", &cfg.cn_dns);
+    pkg.set(&spec, "cn_dns", &cfg.cn_dns.join(" "));
     pkg.set(&spec, "overseas_dns", &cfg.overseas_dns.join(" "));
     pkg.set(&spec, "block_dot", if cfg.block_dot { "1" } else { "0" });
     pkg.set(

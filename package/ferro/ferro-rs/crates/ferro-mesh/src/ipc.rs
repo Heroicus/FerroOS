@@ -654,12 +654,31 @@ fn rpc_sync(ctrl: &mut MeshController, id: Option<u64>, params: &JsonValue) -> S
             continue;
         }
         let mut nd_clone = ctrl.state.nodes[i].clone();
+        let proto = ctrl.state.nodes[i].proto_id.clone();
+        let is_wsc_proto = matches!(proto.as_str(), "easymesh" | "zte_oem" | "zmesh_ext");
+        let (s2, p2, a2) = intent_snap.band_cred(0);
+        let (s5, p5, a5) = intent_snap.band_cred(1);
+        let split_diff = intent_snap.split_band && (s2 != s5 || p2 != p5 || a2 != a5);
+
         let mut node_sent = ctrl
             .registry
             .exec_action(&mut ctrl.state, &mut nd_clone, &sync_act)
             .is_ok();
         if node_sent {
             ctrl.state.nodes[i] = nd_clone;
+        } else if is_wsc_proto && (proto != "zmesh_ext" || split_diff) {
+            // Issue #22: For split-band 2.4G/5G configs (and stock EasyMesh/ZTE OEM agents),
+            // trigger per-band WSC M1->M2 via unicast AP-Autoconfig Renew rather than pushing a
+            // single-band 2.4G-only IntentDelta that would overwrite 5G with 2.4G credentials.
+            let al = nd_clone.al_mac;
+            node_sent = ctrl.state.send_autocfg_renew(al, &[BAND_24G, BAND_5G]);
+            if proto == "zte_oem" && !split_diff {
+                if let Ok(tx) = ctrl.registry.lower_intent(&ctrl.state.nodes[i], &intent_snap) {
+                    if ctrl.state.net.send_l2(tx.dst_mac, tx.ethertype, &tx.payload).is_ok() {
+                        node_sent = true;
+                    }
+                }
+            }
         } else if let Ok(tx) = ctrl.registry.lower_intent(&ctrl.state.nodes[i], &intent_snap) {
             if ctrl.state.net.send_l2(tx.dst_mac, tx.ethertype, &tx.payload).is_ok() {
                 node_sent = true;
@@ -1734,6 +1753,37 @@ mod tests {
         assert_eq!(clear_5g.get("result").unwrap().get_bool("ok"), Some(true));
         assert!(ctrl.state.intent.passphrase_5g.is_empty());
         assert!(!ctrl.state.intent.split_band);
+
+        // Issue #22(c): zmesh.sync with split_band=true to a zmesh_ext agent MUST dispatch
+        // AP-Autoconfig Renew (triggering per-band encrypted WSC M2) and NEVER a single-band
+        // 2.4G-only IntentDelta vendor frame that overwrites 5G with 2.4G SSID/key.
+        let ext_mac = [0x78, 0x52, 0x37, 0xce, 0x20, 0xfe];
+        let eidx = ctrl.state.upsert_node(ext_mac, "zmesh_ext").unwrap();
+        ctrl.state.nodes[eidx].online = true;
+        ctrl.state.gate.enroll(ext_mac);
+        ctrl.state.net.tx_capture.as_mut().unwrap().clear();
+        let sync_res = call(
+            &mut ctrl,
+            r#"{"jsonrpc":"2.0","id":20,"method":"zmesh.sync","params":{"al_mac":"78:52:37:ce:20:fe","ssid":"Xiaomi_301","passphrase":"aa222301","encryption":"psk2","smart_connect":false,"ssid_5g":"Xiaomi_301_5G","passphrase_5g":"bb555666","encryption_5g":"sae-mixed"}}"#,
+        );
+        assert_eq!(sync_res.get("result").unwrap().get_bool("ok"), Some(true));
+        let sent_types: Vec<u16> = ctrl
+            .state
+            .net
+            .tx_capture
+            .as_ref()
+            .unwrap()
+            .iter()
+            .filter(|(dst, _, _)| *dst == ext_mac)
+            .filter_map(|(_, _, pkt)| crate::wire_1905::cmdu_parse(pkt).ok().map(|(h, _)| h.msg_type))
+            .collect();
+        assert!(
+            !sent_types.is_empty()
+                && sent_types
+                    .iter()
+                    .all(|&t| t == crate::wire_1905::CMDU_AP_AUTOCFG_RENEW),
+            "split-band sync to zmesh_ext must send AP-Autoconfig Renew, got: {sent_types:x?}"
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

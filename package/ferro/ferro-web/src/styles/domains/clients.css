@@ -75,6 +75,26 @@
 .cli-offload-bar .is-hw { background: var(--ok); }
 .cli-offload-bar .is-sw { background: var(--accent); opacity: 0.45; }
 
+/* Inspector Drawer Control Tab: Inline Block Banner & Compact Zero-Scroll Rule Tables */
+.cli-blk-banner { display: flex; align-items: center; justify-content: space-between; gap: 10px 12px; flex-wrap: wrap; }
+.cli-blk-copy { flex: 1 1 200px; min-width: 0; }
+.cli-blk-btn { flex: none; white-space: nowrap; }
+.cli-drw-compact-table th,
+.cli-drw-compact-table td { padding: 8px 6px; }
+.cli-drw-compact-table th:first-child,
+.cli-drw-compact-table td:first-child { padding-left: 8px; min-width: 0; }
+.cli-drw-compact-table th:last-child,
+.cli-drw-compact-table td:last-child { padding-right: 8px; }
+.cli-drw-compact-table .app-tbl-cell { gap: 7px; min-width: 0; }
+.cli-drw-compact-table .app-tbl-cell > div { min-width: 0; }
+.cli-drw-compact-table .switch-title,
+.cli-drw-sched-name { display: block; max-width: 170px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.cli-drw-sched-meta { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.cli-drw-sched-head { gap: 5px; flex-wrap: wrap; align-items: center; }
+.cli-drw-sched-act { gap: 4px; flex-wrap: wrap; }
+.cli-drw-compact-table .cli-ops-row { gap: 4px; }
+.cli-drw-compact-table .btn-sm { padding: 0 8px; min-height: 28px; height: 28px; }
+
 @media (max-width: 960px) {
   .cli-summary { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .cli-policy-kpis.grid-6 { grid-template-columns: repeat(3, minmax(0, 1fr)); }

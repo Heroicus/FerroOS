@@ -722,6 +722,28 @@ pub extern "C" fn ferro_wifi_ps_earliest_due_us(
 }
 
 #[no_mangle]
+pub extern "C" fn ferro_wifi_ps_peer_due_us(
+    ctx: *const FerroWifiCtx,
+    vport: u8,
+    now_us: u64,
+    out_due_us: *mut u64,
+) -> bool {
+    if ctx.is_null() || out_due_us.is_null() {
+        return false;
+    }
+    let res = unsafe { (&*ptr::addr_of!((*ctx).ps)).vport_due_us(vport, now_us) };
+    match res {
+        Some(due) => {
+            unsafe {
+                *out_due_us = due;
+            }
+            true
+        }
+        None => false,
+    }
+}
+
+#[no_mangle]
 pub extern "C" fn ferro_wifi_ps_stop_for_ser(ctx: *mut FerroWifiCtx, new_ser_epoch: u32) {
     if ctx.is_null() {
         return;

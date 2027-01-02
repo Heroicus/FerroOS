@@ -7,7 +7,7 @@ STOP=10
 USE_PROCD=1
 
 start_service() {
-	local auto state
+	local auto state z_en arch
 
 	auto="$(uci -q get prplmesh.config.auto_adopt 2>/dev/null || echo 0)"
 	state="$(uci -q get prplmesh.config.auto_adopt_state 2>/dev/null || echo disabled)"
@@ -18,6 +18,12 @@ start_service() {
 		return 0
 		;;
 	esac
+
+	if [ -f /etc/config/zmesh ]; then
+		z_en="$(uci -q get zmesh.global.enabled 2>/dev/null || echo 0)"
+		arch="$(uci -q get zmesh.global.arch_mode 2>/dev/null || echo zmesh_hybrid)"
+		[ "$z_en" = "1" ] && [ "$arch" != "prplmesh" ] && return 0
+	fi
 
 	# Run asynchronously under procd so standalone boots are never delayed.
 	procd_open_instance

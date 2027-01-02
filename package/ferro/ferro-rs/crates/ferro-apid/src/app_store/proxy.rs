@@ -15,6 +15,7 @@ use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Mutex;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -54,6 +55,19 @@ const MIHOMO_API_LATEST: &str = "https://api.github.com/repos/MetaCubeX/mihomo/r
 const MIHOMO_API_TAGS: &str = "https://api.github.com/repos/MetaCubeX/mihomo/releases/tags";
 const MIHOMO_INIT_SCRIPT: &str = "/etc/init.d/mihomo";
 const TPROXY_OWNER_FILE: &str = "/var/run/ferro-tproxy-owner";
+/// Explicit high priority for TPROXY policy routing (`lookup 100`), placed strictly ahead
+/// of Tailscale's `5210..5270` (`lookup 52`) and Multi-WAN's `10101..10108` so LAN packets
+/// intercepted by `ferro_tproxy` never fall into Tailscale's table 52 (Issue #24).
+pub(super) const TPROXY_IP_RULE_PREF: &str = "1000";
+/// Minimum IPv4 CIDR count in `/etc/ipsec-gw/geoip_cn.nft` required to consider the
+/// domestic GeoIP set populated rather than the default empty placeholder (Issue #25).
+pub(super) const GEOIP_CN_MIN_READY_ENTRIES: usize = 100;
+/// Cooldown between automatic background GeoIP refresh attempts after a failure.
+const GEOIP_CN_AUTO_COOLDOWN_SECS: u64 = 60;
+/// Polling cadence (seconds) for checking whether a fail-open proxy DNS port recovered.
+const DNS_FAILOPEN_POLL_INTERVAL_SECS: u64 = 5;
+/// Persistent snapshot of pre-failopen `dnsmasq` upstream settings (Issue #26).
+pub(crate) const PROXY_DNS_FAILOPEN_BACKUP_PATH: &str = "/etc/ferro/dns-failopen-backup.json";
 /// Mihomo/sing-box Fake-IP default; protected ahead of DIRECT so a custom
 /// DIRECT CIDR can never divert a Fake-IP destination before the proxy sees it.
 const TPROXY_DEFAULT_FAKEIP4: &str = "198.18.0.0/15";
@@ -67,8 +81,13 @@ const TUN_POLL_BACKOFF_MS: &[u64] = &[250, 250, 500, 500, 500, 1000, 1000, 1000,
 const PROCD_START_WAIT_MS: u64 = 3_000;
 
 static MIHOMO_BOOT_RECOVERY_STARTED: AtomicBool = AtomicBool::new(false);
+static GEOIP_CN_UPDATING: AtomicBool = AtomicBool::new(false);
+static GEOIP_CN_LAST_ATTEMPT_TS: AtomicU64 = AtomicU64::new(0);
+static GEOIP_CN_LAST_ERROR: Mutex<String> = Mutex::new(String::new());
 static RECONCILE_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
 static LAST_SEEN_RECONCILE_GEN: AtomicU64 = AtomicU64::new(0);
+static DNS_FAILOPEN_LAST_POLL_SEC: AtomicU64 = AtomicU64::new(0);
+static DNS_FAILOPEN_POLL_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
 
 // ===========================================================================
 // 5. Global Transparent Proxy Engines (`sing-box` / `xray-core` / `mihomo`)
@@ -92,6 +111,748 @@ pub(super) struct ProxyEngineMeta {
     pub(super) direct_cidrs_v6: Vec<String>,
     pub(super) fakeip4: Option<String>,
     pub(super) fakeip6: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) struct GeoipCnStatus {
+    pub(super) count: usize,
+    pub(super) v6_count: usize,
+    pub(super) ready: bool,
+    pub(super) updating: bool,
+    pub(super) last_error: String,
+}
+
+/// Inspect `/etc/ipsec-gw/geoip_cn.nft` (and `geoip6_cn.nft`) to report domestic IP set readiness.
+/// Default placeholder files have 0 entries (`ready == false` when `count < GEOIP_CN_MIN_READY_ENTRIES`).
+pub(super) fn probe_geoip_cn_status(sysroot: Option<&Path>) -> GeoipCnStatus {
+    let v4_text = fs::read_to_string(resolve_path(sysroot, "/etc/ipsec-gw/geoip_cn.nft"))
+        .unwrap_or_default();
+    let v6_text = fs::read_to_string(resolve_path(sysroot, "/etc/ipsec-gw/geoip6_cn.nft"))
+        .unwrap_or_default();
+    let count = npu_tun::parse_cn_v4_text(&v4_text).len();
+    let v6_count = npu_tun::parse_cn_v6_text(&v6_text).len();
+    let updating = sysroot.is_none() && GEOIP_CN_UPDATING.load(Ordering::Acquire);
+    let last_error = if sysroot.is_none() {
+        GEOIP_CN_LAST_ERROR
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default()
+    } else {
+        String::new()
+    };
+    GeoipCnStatus {
+        count,
+        v6_count,
+        ready: count >= GEOIP_CN_MIN_READY_ENTRIES,
+        updating,
+        last_error,
+    }
+}
+
+fn set_geoip_cn_last_error(msg: String) {
+    if let Ok(mut g) = GEOIP_CN_LAST_ERROR.lock() {
+        *g = msg;
+    }
+}
+
+fn reload_active_direct_offload_locked() {
+    let proc_root = Path::new("/proc");
+    for core in PROXY_ENGINES {
+        let (_, _, procs, _, _) = proxy_engine_defaults(core);
+        if scan_proc_for_names(proc_root, procs).is_none() {
+            continue;
+        }
+        let meta = load_proxy_meta(None, core);
+        if !meta.direct_offload {
+            continue;
+        }
+        if meta.mode == "tproxy" && !npu_tun::is_ipsec_gw_enabled(None) {
+            match apply_tproxy_hooks_live(
+                true,
+                meta.tproxy_port,
+                meta.fakeip6.as_deref(),
+                Some(core),
+                Some(&meta),
+            ) {
+                Ok(()) => append_proxy_boot_log(
+                    core,
+                    "geoip_cn.nft 更新完成，已自动重载 ferro_tproxy 国内直连规则",
+                ),
+                Err(e) => append_proxy_boot_log(
+                    core,
+                    &format!("geoip_cn.nft 更新后重载 ferro_tproxy 失败：{e}"),
+                ),
+            }
+        } else if meta.npu_offload && matches!(meta.mode.as_str(), "tun" | "mixed") {
+            let _ = refresh_proxy_npu_cn_ranges_locked();
+        }
+    }
+}
+
+/// Non-blocking background refresh of `/etc/ipsec-gw/geoip_cn.nft` + `geoip6_cn.nft` via
+/// `ferro-ipsec --geoip-only` logic (serialized by `GEOIP_CN_UPDATING` + `FERRO_IPSEC_LOCK`),
+/// followed by automatic reload of active `ferro_tproxy` / NPU direct offload rules (Issue #25).
+///
+/// Returns `true` if a new background fetch thread was spawned, `false` if already running or cooled down.
+pub(super) fn trigger_geoip_cn_update_async(force: bool, reason: &str) -> bool {
+    let now = unix_now_sec();
+    if !force {
+        let last = GEOIP_CN_LAST_ATTEMPT_TS.load(Ordering::Acquire);
+        if last > 0 && now.saturating_sub(last) < GEOIP_CN_AUTO_COOLDOWN_SECS {
+            return false;
+        }
+    }
+    if GEOIP_CN_UPDATING
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return false;
+    }
+    GEOIP_CN_LAST_ATTEMPT_TS.store(now, Ordering::Release);
+    set_geoip_cn_last_error(String::new());
+    let reason_owned = reason.to_string();
+    let spawned = thread::Builder::new()
+        .name("ferro-geoip-cn".to_string())
+        .stack_size(256 * 1024)
+        .spawn(move || {
+            struct ResetUpdating;
+            impl Drop for ResetUpdating {
+                fn drop(&mut self) {
+                    GEOIP_CN_UPDATING.store(false, Ordering::Release);
+                }
+            }
+            let _reset = ResetUpdating;
+
+            // Wait briefly for WAN route on cold boot without blocking callers.
+            for _ in 0..15 {
+                if has_default_route(None) {
+                    break;
+                }
+                thread::sleep(Duration::from_secs(2));
+            }
+            if !has_default_route(None) {
+                set_geoip_cn_last_error("当前无默认外网路由，暂无法拉取国内 IP 库".to_string());
+                return;
+            }
+            match ferro_ipsec::cmd_update_geoip_only(Path::new("/"), true) {
+                Ok(msg) => {
+                    set_geoip_cn_last_error(String::new());
+                    append_proxy_boot_log(
+                        "mihomo",
+                        &format!("auto geoip_cn update ({reason_owned}) succeeded: {msg}"),
+                    );
+                    let _ctl_guard = lock_proxy_ctl();
+                    reload_active_direct_offload_locked();
+                }
+                Err(e) => {
+                    set_geoip_cn_last_error(e.clone());
+                    append_proxy_boot_log(
+                        "mihomo",
+                        &format!("auto geoip_cn update ({reason_owned}) failed: {e}"),
+                    );
+                }
+            }
+        });
+    if spawned.is_err() {
+        GEOIP_CN_UPDATING.store(false, Ordering::Release);
+        return false;
+    }
+    true
+}
+
+/// If `geoip_cn.nft` is still an empty/undersized placeholder, trigger a non-blocking refresh.
+pub(super) fn maybe_auto_fetch_geoip_cn_live(reason: &str) -> bool {
+    let st = probe_geoip_cn_status(None);
+    if st.ready || st.updating {
+        return false;
+    }
+    trigger_geoip_cn_update_async(false, reason)
+}
+
+// ===========================================================================
+// 5b. Proxy DNS Auto Fail-Open & Auto-Restore Guard (Issue #26)
+// ===========================================================================
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum ProxyDnsFailopenAction {
+    NoOp,
+    FailedOpen {
+        dead_ports: Vec<u16>,
+        fallback_servers: Vec<String>,
+    },
+    Restored {
+        ports: Vec<u16>,
+    },
+}
+
+#[derive(Clone, Debug)]
+struct ProxyDnsFailopenBackup {
+    noresolv: Option<String>,
+    servers: Vec<String>,
+    dead_ports: Vec<u16>,
+}
+
+pub(crate) fn is_proxy_dns_failopen_active(sysroot: Option<&Path>) -> bool {
+    resolve_path(sysroot, PROXY_DNS_FAILOPEN_BACKUP_PATH).is_file()
+}
+
+/// Clear any saved proxy DNS fail-open backup (called when the user explicitly edits DNS settings).
+pub(crate) fn clear_proxy_dns_failopen_backup(sysroot: Option<&Path>) {
+    let _ = fs::remove_file(resolve_path(sysroot, PROXY_DNS_FAILOPEN_BACKUP_PATH));
+}
+
+/// Parse a global dnsmasq `server` value pointing to a local non-standard loopback port
+/// (e.g. `127.0.0.1#1053`, `[::1]#1053`, `::1#1053`, `localhost#1053`).
+/// Domain-scoped rules (`/domain/ip`) and port 53 are excluded.
+pub(super) fn parse_loopback_dns_server_port(raw: &str) -> Option<u16> {
+    let t = raw.trim();
+    if t.is_empty() || t.starts_with('/') {
+        return None;
+    }
+    let (host, port_s) = if let Some((h, p)) = t.rsplit_once('#') {
+        (h.trim(), p.trim())
+    } else if let Some(rest) = t.strip_prefix('[') {
+        let (h, tail) = rest.split_once("]:")?;
+        (h.trim(), tail.trim())
+    } else if t.matches(':').count() == 1 {
+        let (h, p) = t.split_once(':')?;
+        (h.trim(), p.trim())
+    } else {
+        return None;
+    };
+    let port = port_s.parse::<u16>().ok().filter(|&p| p > 0 && p != 53)?;
+    let host_clean = host
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .to_ascii_lowercase();
+    let is_loopback = host_clean == "localhost"
+        || host_clean
+            .parse::<IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback());
+    is_loopback.then_some(port)
+}
+
+/// Third-party local DNS daemons that commonly bind `127.0.0.1#1053` or similar loopback
+/// ports and start after `S45ferro-apid`. Never hijack `dnsmasq` when any of these is enabled.
+const THIRD_PARTY_DNS_INIT_KEYWORDS: &[&str] = &[
+    "adguardhome",
+    "smartdns",
+    "mosdns",
+    "unbound",
+    "coredns",
+];
+
+/// Return true if `/etc/rc.d/` has an enabled `S<NN>*` startup link for a known third-party
+/// local DNS daemon (`adguardhome`, `smartdns`, `mosdns`, `unbound`, `coredns`).
+pub(super) fn has_third_party_dns_service_enabled(sysroot: Option<&Path>) -> bool {
+    let rc_dir = resolve_path(sysroot, "/etc/rc.d");
+    let Ok(rd) = fs::read_dir(&rc_dir) else {
+        return false;
+    };
+    for entry in rd.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        let bytes = name_str.as_bytes();
+        if bytes.len() < 3 || bytes[0] != b'S' || !bytes[1].is_ascii_digit() {
+            continue;
+        }
+        let lower = name_str.to_ascii_lowercase();
+        if THIRD_PARTY_DNS_INIT_KEYWORDS
+            .iter()
+            .any(|kw| lower.contains(kw))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_proxy_engine_down(sysroot: Option<&Path>, proc_root: &Path, core: &str) -> bool {
+    let (_, bins, procs, _, _) = proxy_engine_defaults(core);
+    let installed = first_existing_path(sysroot, bins).is_some();
+    let running = scan_proc_for_names(proc_root, procs).is_some();
+    !installed || !running
+}
+
+fn parse_singbox_dns_ports(raw: &str) -> Vec<u16> {
+    let mut ports = Vec::new();
+    let Some(root) = JsonParser::parse(raw) else {
+        return ports;
+    };
+    let Some(inbounds) = root.get("inbounds").and_then(|v| v.as_arr()) else {
+        return ports;
+    };
+    for ib in inbounds {
+        let typ = ib.get("type").and_then(|v| v.as_str()).unwrap_or("");
+        let tag = ib
+            .get("tag")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let override_port = ib.get("override_port").and_then(|v| v.as_u64_flex());
+        if typ == "direct" && (tag.contains("dns") || override_port == Some(53)) {
+            if let Some(p) = ib
+                .get("listen_port")
+                .and_then(|v| v.as_u64_flex())
+                .and_then(|n| u16::try_from(n).ok())
+                .filter(|&p| p > 0 && p != 53)
+            {
+                if !ports.contains(&p) {
+                    ports.push(p);
+                }
+            }
+        }
+    }
+    ports
+}
+
+fn parse_xray_dns_ports(raw: &str) -> Vec<u16> {
+    let mut ports = Vec::new();
+    let Some(root) = JsonParser::parse(raw) else {
+        return ports;
+    };
+    let Some(inbounds) = root.get("inbounds").and_then(|v| v.as_arr()) else {
+        return ports;
+    };
+    for ib in inbounds {
+        let proto = ib.get("protocol").and_then(|v| v.as_str()).unwrap_or("");
+        let tag = ib
+            .get("tag")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let target_port = ib
+            .get("settings")
+            .and_then(|s| s.get("port"))
+            .and_then(|v| v.as_u64_flex());
+        if proto == "dokodemo-door" && (tag.contains("dns") || target_port == Some(53)) {
+            if let Some(p) = ib
+                .get("port")
+                .and_then(|v| v.as_u64_flex())
+                .and_then(|n| u16::try_from(n).ok())
+                .filter(|&p| p > 0 && p != 53)
+            {
+                if !ports.contains(&p) {
+                    ports.push(p);
+                }
+            }
+        }
+    }
+    ports
+}
+
+/// Collect local DNS ports belonging ONLY to FerroOS-managed proxies (`mihomo`, `sing-box`,
+/// `xray-core`, or `npu_proxy`) that are explicitly **`enabled=true`** AND currently down
+/// (binary missing or process not running).
+///
+/// Safety invariants (Issue #26 / P1-2):
+/// - Never hardcode port `1053` when no managed proxy is enabled and down.
+/// - Never claim ports from disabled/leftover proxy configs on disk.
+/// - Never hijack `dnsmasq` when a third-party DNS service (`adguardhome`/`smartdns`/`mosdns`)
+///   is enabled under `/etc/rc.d/S*`.
+pub(super) fn collect_proxy_dns_ports(sysroot: Option<&Path>) -> Vec<u16> {
+    if has_third_party_dns_service_enabled(sysroot) {
+        return Vec::new();
+    }
+    let mut ports: Vec<u16> = Vec::new();
+    let proc_root = resolve_path(sysroot, "/proc");
+    let mut push_port = |p: u16| {
+        if p > 0 && p != 53 && !ports.contains(&p) {
+            ports.push(p);
+        }
+    };
+
+    for &core in &PROXY_ENGINES {
+        let meta = load_proxy_meta(sysroot, core);
+        if !meta.enabled || !is_proxy_engine_down(sysroot, &proc_root, core) {
+            continue;
+        }
+        let (cfg_path, _, _, _, _) = proxy_engine_defaults(core);
+        let cfg_raw = fs::read_to_string(resolve_path(sysroot, cfg_path)).unwrap_or_default();
+        match core {
+            "mihomo" => {
+                if let Some(p) = ferro_npu_proxy::clash::parse_mihomo_dns_port(&cfg_raw)
+                    .filter(|&p| p > 0 && p != 53)
+                {
+                    push_port(p);
+                } else {
+                    // Enabled & missing/stopped mihomo without explicit dns.listen falls back to its default port.
+                    push_port(ferro_npu_proxy::config::DEFAULT_MIHOMO_DNS_PORT);
+                }
+            }
+            "sing-box" => {
+                for p in parse_singbox_dns_ports(&cfg_raw) {
+                    push_port(p);
+                }
+            }
+            "xray-core" => {
+                for p in parse_xray_dns_ports(&cfg_raw) {
+                    push_port(p);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // Also inspect `npu_proxy` ONLY when explicitly enabled AND its paired Mihomo DNS listener
+    // (`clash_split_brain` defaults to on) is missing/stopped.
+    let npu_raw =
+        fs::read_to_string(resolve_path(sysroot, "/etc/config/npu_proxy")).unwrap_or_default();
+    if !npu_raw.is_empty() {
+        let doc = UciDoc::parse(&npu_raw);
+        let mihomo_down = is_proxy_engine_down(sysroot, &proc_root, "mihomo");
+        for sec in &doc.sections {
+            let enabled = matches!(
+                sec.get_option("enabled").map(|s| s.trim()),
+                Some("1") | Some("true") | Some("yes") | Some("on")
+            );
+            if !enabled || !mihomo_down {
+                continue;
+            }
+            let clash_disabled = matches!(
+                sec.get_option("clash_split_brain").map(|s| s.trim()),
+                Some("0") | Some("false") | Some("no") | Some("off")
+            );
+            if clash_disabled {
+                continue;
+            }
+            let port = sec
+                .get_option("mihomo_dns_port")
+                .and_then(|s| s.trim().parse::<u16>().ok())
+                .filter(|&p| p > 0 && p != 53)
+                .unwrap_or(ferro_npu_proxy::config::DEFAULT_MIHOMO_DNS_PORT);
+            push_port(port);
+        }
+    }
+    ports
+}
+
+/// Zero-fork check of `<sysroot>/proc/net/{udp,udp6,tcp,tcp6}` for any socket listening on `port`.
+pub(super) fn is_local_dns_port_listening(sysroot: Option<&Path>, port: u16) -> bool {
+    let hex_port = format!("{port:04X}");
+    for (rel, is_tcp) in [
+        ("/proc/net/udp", false),
+        ("/proc/net/udp6", false),
+        ("/proc/net/tcp", true),
+        ("/proc/net/tcp6", true),
+    ] {
+        let Ok(raw) = fs::read_to_string(resolve_path(sysroot, rel)) else {
+            continue;
+        };
+        for line in raw.lines().skip(1) {
+            let cols: Vec<&str> = line.split_ascii_whitespace().collect();
+            if cols.len() < 4 {
+                continue;
+            }
+            if is_tcp && !cols[3].eq_ignore_ascii_case("0A") {
+                continue;
+            }
+            if let Some((_, phex)) = cols[1].rsplit_once(':') {
+                if phex.eq_ignore_ascii_case(&hex_port) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn read_dhcp_dnsmasq_servers(sec: &crate::infra::uci::UciDocSection) -> Vec<String> {
+    let mut out = Vec::new();
+    for item in sec.get_list("server") {
+        let t = item.trim();
+        if !t.is_empty() && !out.iter().any(|x| x == t) {
+            out.push(t.to_string());
+        }
+    }
+    if let Some(opt) = sec.get_option("server") {
+        for tok in opt.split(|c: char| c.is_ascii_whitespace() || c == ',') {
+            let t = tok.trim();
+            if !t.is_empty() && !out.iter().any(|x| x == t) {
+                out.push(t.to_string());
+            }
+        }
+    }
+    out
+}
+
+fn collect_direct_dns_fallbacks(sysroot: Option<&Path>) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let root = sysroot.unwrap_or_else(|| Path::new("/"));
+    if let Ok(cfg) = ferro_ipsec::load_config(root) {
+        for ns in cfg.cn_dns {
+            if ns.parse::<IpAddr>().is_ok_and(|ip| !ip.is_loopback() && !ip.is_unspecified())
+                && !out.iter().any(|x| x == &ns)
+            {
+                out.push(ns);
+            }
+        }
+    }
+    if out.is_empty() {
+        out.push("223.5.5.5".to_string());
+        out.push("119.29.29.29".to_string());
+    }
+    out
+}
+
+fn load_proxy_dns_failopen_backup(sysroot: Option<&Path>) -> Option<ProxyDnsFailopenBackup> {
+    let raw = fs::read_to_string(resolve_path(sysroot, PROXY_DNS_FAILOPEN_BACKUP_PATH)).ok()?;
+    let root = JsonParser::parse(&raw)?;
+    let noresolv = root
+        .get("noresolv")
+        .and_then(|v| v.as_str())
+        .map(str::to_string);
+    let servers = root
+        .get("servers")
+        .and_then(|v| v.as_arr())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str().map(str::to_string))
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    let dead_ports = root
+        .get("dead_ports")
+        .and_then(|v| v.as_arr())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_u64_flex().and_then(|n| u16::try_from(n).ok()))
+                .filter(|&p| p > 0)
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    if dead_ports.is_empty() {
+        return None;
+    }
+    Some(ProxyDnsFailopenBackup {
+        noresolv,
+        servers,
+        dead_ports,
+    })
+}
+
+fn save_proxy_dns_failopen_backup(
+    sysroot: Option<&Path>,
+    backup: &ProxyDnsFailopenBackup,
+) -> Result<(), String> {
+    let mut w = JsonWriter::with_capacity(256);
+    w.begin_obj();
+    match backup.noresolv.as_deref() {
+        Some(v) => w.kv_str("noresolv", v),
+        None => w.kv_null("noresolv"),
+    }
+    w.key_arr("servers");
+    for s in &backup.servers {
+        w.val_str(s);
+    }
+    w.end_arr();
+    w.key_arr("dead_ports");
+    for &p in &backup.dead_ports {
+        w.val_u64(p as u64);
+    }
+    w.end_arr();
+    w.kv_u64("saved_at", unix_now_sec());
+    w.end_obj();
+    write_atomic_0600(
+        &resolve_path(sysroot, PROXY_DNS_FAILOPEN_BACKUP_PATH),
+        &w.into_string(),
+    )
+}
+
+fn reload_dnsmasq_live_best_effort() {
+    if run_clean_status_timeout("/etc/init.d/dnsmasq", &["reload"], 6_000).is_err() {
+        let _ = run_clean_status_timeout("/etc/init.d/dnsmasq", &["restart"], 8_000);
+    }
+}
+
+/// Auto-heal dead local proxy DNS upstreams (e.g. `127.0.0.1#1053` left behind after OTA
+/// removes or stops `mihomo`), and automatically restore the saved upstream once the proxy
+/// listener returns (Issue #26).
+pub(super) fn reconcile_proxy_dns_failopen(sysroot: Option<&Path>) -> ProxyDnsFailopenAction {
+    let dhcp_path = resolve_path(sysroot, "/etc/config/dhcp");
+    let Ok(raw_dhcp) = fs::read_to_string(&dhcp_path) else {
+        return ProxyDnsFailopenAction::NoOp;
+    };
+    let mut doc = UciDoc::parse(&raw_dhcp);
+    let Some(dm_idx) = doc.sections.iter().position(|s| s.stype == "dnsmasq") else {
+        return ProxyDnsFailopenAction::NoOp;
+    };
+
+    // 1. If a previous fail-open backup exists, restore it once every guarded port is listening again.
+    if let Some(backup) = load_proxy_dns_failopen_backup(sysroot) {
+        let all_listening = backup
+            .dead_ports
+            .iter()
+            .all(|&p| is_local_dns_port_listening(sysroot, p));
+        if all_listening {
+            let sec = &mut doc.sections[dm_idx];
+            match backup.noresolv.as_deref() {
+                Some(v) => sec.set_option("noresolv", v),
+                None => sec.delete_option("noresolv"),
+            }
+            sec.delete_option("server");
+            if !backup.servers.is_empty() {
+                sec.set_list("server", &backup.servers);
+            }
+            if write_atomic_mode(&dhcp_path, doc.render().as_bytes(), 0o644).is_ok() {
+                clear_proxy_dns_failopen_backup(sysroot);
+                if sysroot.is_none() {
+                    reload_dnsmasq_live_best_effort();
+                    append_proxy_boot_log(
+                        "mihomo",
+                        &format!(
+                            "本地代理 DNS 端口 {:?} 已恢复监听，已自动还原原 dnsmasq 上游配置",
+                            backup.dead_ports
+                        ),
+                    );
+                }
+                return ProxyDnsFailopenAction::Restored {
+                    ports: backup.dead_ports,
+                };
+            }
+        }
+        return ProxyDnsFailopenAction::NoOp;
+    }
+
+    // 2. Inspect current dnsmasq global servers for dead local proxy DNS ports owned by
+    //    an enabled-but-missing/stopped FerroOS managed proxy (never third-party DNS daemons).
+    let proxy_ports = collect_proxy_dns_ports(sysroot);
+    if proxy_ports.is_empty() {
+        return ProxyDnsFailopenAction::NoOp;
+    }
+    let sec = &doc.sections[dm_idx];
+    let servers = read_dhcp_dnsmasq_servers(sec);
+    if servers.is_empty() {
+        return ProxyDnsFailopenAction::NoOp;
+    }
+    let mut dead_entries: Vec<String> = Vec::new();
+    let mut dead_ports: Vec<u16> = Vec::new();
+    let mut alive_global_servers: Vec<String> = Vec::new();
+    let mut domain_scoped_servers: Vec<String> = Vec::new();
+
+    for entry in &servers {
+        if entry.starts_with('/') {
+            domain_scoped_servers.push(entry.clone());
+            continue;
+        }
+        if let Some(port) = parse_loopback_dns_server_port(entry) {
+            if proxy_ports.contains(&port) && !is_local_dns_port_listening(sysroot, port) {
+                dead_entries.push(entry.clone());
+                if !dead_ports.contains(&port) {
+                    dead_ports.push(port);
+                }
+                continue;
+            }
+        }
+        alive_global_servers.push(entry.clone());
+    }
+
+    // Only fail-open when EVERY global upstream points to a dead local proxy DNS port
+    // (never disrupt working multi-upstream setups or live listeners).
+    if dead_entries.is_empty() || !alive_global_servers.is_empty() {
+        return ProxyDnsFailopenAction::NoOp;
+    }
+
+    let backup = ProxyDnsFailopenBackup {
+        noresolv: sec.get_option("noresolv").map(str::to_string),
+        servers: servers.clone(),
+        dead_ports: dead_ports.clone(),
+    };
+    if save_proxy_dns_failopen_backup(sysroot, &backup).is_err() {
+        return ProxyDnsFailopenAction::NoOp;
+    }
+
+    let fallback_servers = collect_direct_dns_fallbacks(sysroot);
+    let mut next_servers = domain_scoped_servers;
+    for fb in &fallback_servers {
+        if !next_servers.iter().any(|x| x == fb) {
+            next_servers.push(fb.clone());
+        }
+    }
+    let sec_mut = &mut doc.sections[dm_idx];
+    sec_mut.set_option("noresolv", "0");
+    sec_mut.delete_option("server");
+    if !next_servers.is_empty() {
+        sec_mut.set_list("server", &next_servers);
+    }
+    if write_atomic_mode(&dhcp_path, doc.render().as_bytes(), 0o644).is_err() {
+        clear_proxy_dns_failopen_backup(sysroot);
+        return ProxyDnsFailopenAction::NoOp;
+    }
+    if sysroot.is_none() {
+        reload_dnsmasq_live_best_effort();
+        append_proxy_boot_log(
+            "mihomo",
+            &format!(
+                "检测到 dnsmasq 上游指向未监听的本地代理 DNS 端口 {:?}，已自动 fail-open 恢复直连 DNS（{:?}）防断网，待代理恢复后将自动还原",
+                dead_ports, fallback_servers
+            ),
+        );
+    }
+    ProxyDnsFailopenAction::FailedOpen {
+        dead_ports,
+        fallback_servers,
+    }
+}
+
+/// Periodic O(1) watcher called from the 1 Hz daemon loop (`spawn_reconcile_if_triggered`):
+/// whenever `/etc/ferro/dns-failopen-backup.json` is active, polls `/proc/net` every
+/// `DNS_FAILOPEN_POLL_INTERVAL_SECS` (zero-fork) and automatically restores the saved
+/// `dnsmasq` upstream as soon as the proxy DNS port resumes listening — ensuring the system
+/// can never stay permanently stuck in fail-open mode.
+pub(super) fn poll_proxy_dns_failopen_recovery_tick(
+    sysroot: Option<&Path>,
+) -> ProxyDnsFailopenAction {
+    if !is_proxy_dns_failopen_active(sysroot) {
+        return ProxyDnsFailopenAction::NoOp;
+    }
+    if sysroot.is_some() {
+        return reconcile_proxy_dns_failopen(sysroot);
+    }
+    let now = unix_now_sec();
+    let prev = DNS_FAILOPEN_LAST_POLL_SEC.load(Ordering::Relaxed);
+    if now.saturating_sub(prev) < DNS_FAILOPEN_POLL_INTERVAL_SECS {
+        return ProxyDnsFailopenAction::NoOp;
+    }
+    if DNS_FAILOPEN_LAST_POLL_SEC
+        .compare_exchange(prev, now, Ordering::AcqRel, Ordering::Relaxed)
+        .is_err()
+    {
+        return ProxyDnsFailopenAction::NoOp;
+    }
+    let Some(backup) = load_proxy_dns_failopen_backup(None) else {
+        return ProxyDnsFailopenAction::NoOp;
+    };
+    if !backup
+        .dead_ports
+        .iter()
+        .all(|&p| is_local_dns_port_listening(None, p))
+    {
+        return ProxyDnsFailopenAction::NoOp;
+    }
+    if DNS_FAILOPEN_POLL_IN_FLIGHT.swap(true, Ordering::AcqRel) {
+        return ProxyDnsFailopenAction::NoOp;
+    }
+    let spawned = thread::Builder::new()
+        .name("ferro-dns-restore".to_string())
+        .stack_size(256 * 1024)
+        .spawn(|| {
+            struct ResetFlag;
+            impl Drop for ResetFlag {
+                fn drop(&mut self) {
+                    DNS_FAILOPEN_POLL_IN_FLIGHT.store(false, Ordering::Release);
+                }
+            }
+            let _reset = ResetFlag;
+            let _ctl_guard = lock_proxy_ctl();
+            let _ = reconcile_proxy_dns_failopen(None);
+        });
+    if spawned.is_err() {
+        DNS_FAILOPEN_POLL_IN_FLIGHT.store(false, Ordering::Release);
+    }
+    ProxyDnsFailopenAction::NoOp
 }
 
 fn unix_now_sec() -> u64 {
@@ -1692,9 +2453,12 @@ table inet ferro_tproxy {{\n\
     chain prerouting {{\n\
         type filter hook prerouting priority mangle; policy accept;\n\
         iifname != \"br-lan\" return\n\
-        meta mark 0xff return\n\
+        meta mark & 0x000000ff == 0x000000ff return\n\
+        meta mark & 0x000c0000 != 0 return\n\
         meta mark & 0x0000ff00 == 0x00000300 return\n\
         meta mark & 0x0000ff00 == 0x00000200 return\n\
+        ip saddr 100.64.0.0/10 return\n\
+        ip6 saddr fd7a:115c:a1e0::/48 return\n\
         ip daddr @reserved_v4 return\n\
 {v4_fakeip_rule}\
 {v6_fakeip_rule}\
@@ -1912,6 +2676,69 @@ pub(super) fn should_teardown_tproxy(sysroot: Option<&Path>, exclude_app: &str) 
     other_active_tproxy_cores(sysroot, exclude_app).is_empty()
 }
 
+/// Return the currently active TPROXY owner engine (running AND configured in `tproxy` mode), if any.
+pub(super) fn active_tproxy_core(sysroot: Option<&Path>) -> Option<&'static str> {
+    other_active_tproxy_cores(sysroot, "").into_iter().next()
+}
+
+/// Pure deterministic planner for `ferro_tproxy` IPv4/IPv6 policy routing rules (Issue #24).
+/// Always installs at explicit `pref 1000` (ahead of Tailscale `5210..5270` lookup table 52)
+/// and cleans both explicit `pref 1000` and legacy unprioritized (`32765`) rules.
+pub(super) fn build_tproxy_ip_rule_plan(
+    enable: bool,
+) -> (Vec<Vec<&'static str>>, Vec<Vec<&'static str>>) {
+    let mut v4_cmds: Vec<Vec<&'static str>> = vec![
+        vec!["rule", "del", "pref", TPROXY_IP_RULE_PREF, "fwmark", "0x1/0xff", "lookup", "100"],
+        vec!["rule", "del", "fwmark", "0x1/0xff", "lookup", "100"],
+        vec!["rule", "del", "fwmark", "0x1", "lookup", "100"],
+    ];
+    let mut v6_cmds: Vec<Vec<&'static str>> = vec![
+        vec!["-6", "rule", "del", "pref", TPROXY_IP_RULE_PREF, "fwmark", "0x1/0xff", "lookup", "100"],
+        vec!["-6", "rule", "del", "fwmark", "0x1/0xff", "lookup", "100"],
+        vec!["-6", "rule", "del", "fwmark", "0x1", "lookup", "100"],
+    ];
+    if enable {
+        v4_cmds.push(vec![
+            "rule", "add", "pref", TPROXY_IP_RULE_PREF, "fwmark", "0x1/0xff", "lookup", "100",
+        ]);
+        v4_cmds.push(vec![
+            "route", "replace", "local", "0.0.0.0/0", "dev", "lo", "table", "100",
+        ]);
+        v6_cmds.push(vec![
+            "-6", "rule", "add", "pref", TPROXY_IP_RULE_PREF, "fwmark", "0x1/0xff", "lookup", "100",
+        ]);
+        v6_cmds.push(vec![
+            "-6", "route", "replace", "local", "::/0", "dev", "lo", "table", "100",
+        ]);
+    }
+    (v4_cmds, v6_cmds)
+}
+
+/// Re-assert live `ferro_tproxy` ip rules (`pref 1000`) & nftables ruleset for any running
+/// TPROXY proxy core (called after Tailscale up/down/cleanup so coexistence never stalls LAN).
+pub(super) fn reconcile_active_tproxy_rules_live() {
+    let _ctl_guard = lock_proxy_ctl();
+    if npu_tun::is_ipsec_gw_enabled(None) {
+        return;
+    }
+    let Some(core) = active_tproxy_core(None) else {
+        return;
+    };
+    let meta = load_proxy_meta(None, core);
+    if meta.mode != "tproxy" {
+        return;
+    }
+    if let Err(e) = apply_tproxy_hooks_live(
+        true,
+        meta.tproxy_port,
+        meta.fakeip6.as_deref(),
+        Some(core),
+        Some(&meta),
+    ) {
+        append_proxy_boot_log(core, &format!("reconcile ferro_tproxy failed: {e}"));
+    }
+}
+
 fn apply_tproxy_hooks_live(
     enable: bool,
     tproxy_port: u16,
@@ -1919,23 +2746,15 @@ fn apply_tproxy_hooks_live(
     owner: Option<&str>,
     direct_meta: Option<&ProxyEngineMeta>,
 ) -> Result<(), String> {
+    let (v4_plan, v6_plan) = build_tproxy_ip_rule_plan(enable);
     if !enable {
         let _ = run_clean_status_timeout(
             "nft",
             &["delete", "table", "inet", "ferro_tproxy"],
             5_000,
         );
-        for mark_spec in ["0x1/0xff", "0x1"] {
-            let _ = run_clean_status_timeout(
-                "ip",
-                &["rule", "del", "fwmark", mark_spec, "lookup", "100"],
-                5_000,
-            );
-            let _ = run_clean_status_timeout(
-                "ip",
-                &["-6", "rule", "del", "fwmark", mark_spec, "lookup", "100"],
-                5_000,
-            );
+        for cmd in v4_plan.iter().chain(v6_plan.iter()) {
+            let _ = run_clean_status_timeout("ip", cmd, 5_000);
         }
         let _ = fs::remove_file(TPROXY_OWNER_FILE);
         return Ok(());
@@ -1948,53 +2767,24 @@ fn apply_tproxy_hooks_live(
         _ => None,
     };
     let direct_fakeip4 = direct_meta.and_then(|meta| meta.fakeip4.as_deref());
-    for mark_spec in ["0x1/0xff", "0x1"] {
-        let _ = run_clean_status_timeout(
-            "ip",
-            &["rule", "del", "fwmark", mark_spec, "lookup", "100"],
-            5_000,
-        );
+    // v4_plan: [del pref 1000, del legacy 0x1/0xff, del legacy 0x1, add pref 1000, route replace]
+    for del_cmd in &v4_plan[..3] {
+        let _ = run_clean_status_timeout("ip", del_cmd, 5_000);
     }
-    run_clean_status_timeout(
-        "ip",
-        &["rule", "add", "fwmark", "0x1/0xff", "lookup", "100"],
-        5_000,
-    )?;
-    if let Err(e) = run_clean_status_timeout(
-        "ip",
-        &["route", "replace", "local", "0.0.0.0/0", "dev", "lo", "table", "100"],
-        5_000,
-    ) {
+    run_clean_status_timeout("ip", &v4_plan[3], 5_000)?;
+    if let Err(e) = run_clean_status_timeout("ip", &v4_plan[4], 5_000) {
         let _ = apply_tproxy_hooks_live(false, tproxy_port, None, None, None);
         return Err(e);
     }
-    for mark_spec in ["0x1/0xff", "0x1"] {
-        let _ = run_clean_status_timeout(
-            "ip",
-            &["-6", "rule", "del", "fwmark", mark_spec, "lookup", "100"],
-            5_000,
-        );
+    for del_cmd in &v6_plan[..3] {
+        let _ = run_clean_status_timeout("ip", del_cmd, 5_000);
     }
-    let v6_ok = match run_clean_status_timeout(
-        "ip",
-        &["-6", "rule", "add", "fwmark", "0x1/0xff", "lookup", "100"],
-        5_000,
-    ) {
+    let v6_ok = match run_clean_status_timeout("ip", &v6_plan[3], 5_000) {
         Ok(()) => {
-            if run_clean_status_timeout(
-                "ip",
-                &["-6", "route", "replace", "local", "::/0", "dev", "lo", "table", "100"],
-                5_000,
-            )
-            .is_ok()
-            {
+            if run_clean_status_timeout("ip", &v6_plan[4], 5_000).is_ok() {
                 true
             } else {
-                let _ = run_clean_status_timeout(
-                    "ip",
-                    &["-6", "rule", "del", "fwmark", "0x1/0xff", "lookup", "100"],
-                    5_000,
-                );
+                let _ = run_clean_status_timeout("ip", &v6_plan[0], 5_000);
                 false
             }
         }
@@ -2556,11 +3346,16 @@ pub(crate) fn collect_proxy_network_alerts(
             .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
             .map(|d| d.as_secs())
             .unwrap_or(meta.sub_updated_at);
+        let failopen_hint = if is_proxy_dns_failopen_active(sysroot) {
+            "（系统已自动切换直连 DNS 防断网，恢复运行后将自动还原）"
+        } else {
+            ""
+        };
         let (title, message) = if !installed {
             (
                 format!("透明代理内核 {core} 缺失"),
                 format!(
-                    "已启用 {core}（{} 模式），但未检测到内核文件，请前往代理页面恢复或关闭。",
+                    "已启用 {core}（{} 模式），但未检测到内核文件，请前往代理页面恢复或关闭。{failopen_hint}",
                     meta.mode
                 ),
             )
@@ -2568,7 +3363,7 @@ pub(crate) fn collect_proxy_network_alerts(
             (
                 format!("透明代理 {core} 已异常停止"),
                 format!(
-                    "已启用 {core}（{} 模式），但服务进程当前未运行，代理流量已中断，请重试或检查配置。",
+                    "已启用 {core}（{} 模式），但服务进程当前未运行，代理流量已中断，请重试或检查配置。{failopen_hint}",
                     meta.mode
                 ),
             )
@@ -2717,6 +3512,17 @@ fn spawn_mihomo_boot_recovery() {
                         }
                     }
                 }
+                if is_proxy_dns_failopen_active(None) {
+                    for _ in 0..12 {
+                        if matches!(
+                            reconcile_proxy_dns_failopen(None),
+                            ProxyDnsFailopenAction::Restored { .. }
+                        ) {
+                            break;
+                        }
+                        thread::sleep(Duration::from_millis(250));
+                    }
+                }
             } else {
                 append_mihomo_recovery_log(
                     "自动拉回未完成（已保留配置与订阅，请在「全局代理」一键恢复内核或上传本地文件离线恢复）",
@@ -2809,6 +3615,8 @@ pub(crate) fn spawn_reconcile_if_triggered(sysroot: Option<&Path>) -> bool {
         }
         return legacy || had_gen;
     }
+    // O(1) stat-gated periodic recovery check for any active DNS fail-open backup.
+    let _ = poll_proxy_dns_failopen_recovery_tick(None);
     if !has_pending_reconcile(None, &LAST_SEEN_RECONCILE_GEN) {
         return false;
     }
@@ -2854,7 +3662,11 @@ pub fn restore_on_boot(sysroot: Option<&Path>) {
         return;
     }
     let mut tproxy_restored = false;
+    let mut any_direct_offload = false;
     for (core, meta) in collect_boot_restore_cores(None) {
+        if meta.direct_offload {
+            any_direct_offload = true;
+        }
         if meta.mode == "tproxy" && tproxy_restored {
             continue;
         }
@@ -2970,6 +3782,13 @@ pub fn restore_on_boot(sysroot: Option<&Path>) {
     super::tunnels::restore_tailscale_on_boot(None);
     super::tunnels::restore_frpc_on_boot(None);
     super::downloads::restore_lucky_on_boot(None);
+    // Issue #26 safety net: if dnsmasq still points to an unlistening local proxy DNS port
+    // (e.g. 127.0.0.1#1053 after OTA dropped mihomo), fail-open to direct DNS BEFORE
+    // spawning boot recovery so DNS resolution works immediately and recovery can reach GitHub.
+    let _ = reconcile_proxy_dns_failopen(None);
+    if any_direct_offload {
+        let _ = maybe_auto_fetch_geoip_cn_live("boot");
+    }
     if needs_mihomo_boot_recovery(None) {
         spawn_mihomo_boot_recovery();
     }
@@ -3004,6 +3823,7 @@ fn control_proxy_engine_locked(
             if should_teardown_tproxy(None, app) {
                 let _ = apply_tproxy_hooks_live(false, meta.tproxy_port, None, None, None);
             }
+            let _ = reconcile_proxy_dns_failopen(None);
             Ok(npu_note)
         }
         "start" | "restart" => {
@@ -3126,6 +3946,7 @@ fn control_proxy_engine_locked(
                 if action == "start" {
                     stop_single_proxy_process_live(app);
                 }
+                let _ = reconcile_proxy_dns_failopen(None);
                 let secret_hold = proxy_log_secrets(meta);
                 let sec_refs: Vec<&str> = secret_hold.iter().map(|s| s.as_str()).collect();
                 let recent_logs = collect_app_logs(None, app, proc_names, &sec_refs);
@@ -3158,10 +3979,30 @@ fn control_proxy_engine_locked(
                         .map(|n| format!("（{n}）"))
                         .unwrap_or_default();
                     stop_single_proxy_process_live(app);
+                    let _ = reconcile_proxy_dns_failopen(None);
                     return Err(format!("{e}{note}"));
                 }
             } else if should_teardown_tproxy(None, app) {
                 let _ = apply_tproxy_hooks_live(false, meta.tproxy_port, None, None, None);
+            }
+
+            // Issue #25: when direct_offload is enabled and geoip_cn.nft is still empty,
+            // trigger a non-blocking background fetch that reloads ferro_tproxy once ready.
+            if meta.direct_offload {
+                let _ = maybe_auto_fetch_geoip_cn_live(action);
+            }
+            // Issue #26: if dnsmasq previously failed open while the proxy was down, wait
+            // briefly for its DNS listener and auto-restore the saved upstream config.
+            if is_proxy_dns_failopen_active(None) {
+                for _ in 0..6 {
+                    if matches!(
+                        reconcile_proxy_dns_failopen(None),
+                        ProxyDnsFailopenAction::Restored { .. }
+                    ) {
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(250));
+                }
             }
 
             let mut npu_note: Option<String> = None;
@@ -3224,6 +4065,39 @@ pub(super) fn handle_proxy_engine_post(
             "VALIDATION_ERROR",
             "logout is not supported for proxy engines",
             req_id,
+        ));
+    }
+    if action == "update_geoip_cn" {
+        if sysroot.is_some() {
+            let st = probe_geoip_cn_status(sysroot);
+            return Ok((
+                AppDetailReply {
+                    action: "update_geoip_cn".to_string(),
+                    applied_live: false,
+                    message: format!("测试模式已校验国内 IP 库拉取请求（当前 {} 条）", st.count),
+                    use_live_sysroot: false,
+                    tailscale_login_url_fallback: None,
+                    version: None,
+                },
+                None,
+            ));
+        }
+        let started = trigger_geoip_cn_update_async(true, "manual");
+        let msg = if started {
+            "已在后台开始拉取国内 IP 段规则库，完成后将自动重载直连分流规则"
+        } else {
+            "国内 IP 段规则库正在后台更新中，请稍候刷新状态"
+        };
+        return Ok((
+            AppDetailReply {
+                action: "update_geoip_cn".to_string(),
+                applied_live: true,
+                message: msg.to_string(),
+                use_live_sysroot: true,
+                tailscale_login_url_fallback: None,
+                version: None,
+            },
+            None,
         ));
     }
     if action == "install_mihomo" {
@@ -3887,6 +4761,10 @@ pub(super) fn handle_proxy_engine_post(
             },
         )
         .map_err(|e| e.to_http_response(req_id))?;
+    }
+
+    if sysroot.is_none() && meta.direct_offload && matches!(action, "save" | "start" | "restart") {
+        let _ = maybe_auto_fetch_geoip_cn_live(action);
     }
 
     let mut msg = match action {
@@ -4784,5 +5662,372 @@ mod tests {
         assert_eq!(again.direct_cidrs_v4, meta.direct_cidrs_v4);
         assert_eq!(again.direct_cidrs_v6, meta.direct_cidrs_v6);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn issue25_geoip_cn_probe_status_and_manual_update_action() {
+        let dir = super::super::shared::make_sysroot("issue25_geoip_probe");
+        let board = crate::snapshot::BoardCapabilities::g100s_17n3();
+        fs::create_dir_all(dir.join("etc/ipsec-gw")).unwrap();
+        fs::create_dir_all(dir.join("usr/bin")).unwrap();
+        fs::write(dir.join("usr/bin/mihomo"), b"stub").unwrap();
+        save_proxy_meta(
+            Some(&dir),
+            "mihomo",
+            &ProxyEngineMeta {
+                enabled: true,
+                mode: "tproxy".to_string(),
+                webui_port: 9090,
+                tproxy_port: 7893,
+                sub_url: String::new(),
+                sub_updated_at: 0,
+                npu_offload: true,
+                direct_offload: true,
+                direct_cidrs_v4: Vec::new(),
+                direct_cidrs_v6: Vec::new(),
+                fakeip4: None,
+                fakeip6: None,
+            },
+        )
+        .unwrap();
+
+        // 1. Default placeholder geoip_cn.nft -> count=0, ready=false
+        fs::write(
+            dir.join("etc/ipsec-gw/geoip_cn.nft"),
+            "table inet ipsec_gw {\n    set china_ip {\n        type ipv4_addr\n        flags interval\n        auto-merge\n    }\n}\n",
+        )
+        .unwrap();
+        let st0 = probe_geoip_cn_status(Some(&dir));
+        assert_eq!(st0.count, 0);
+        assert!(!st0.ready);
+
+        // GET ?app=mihomo & ?app=all expose direct_offload + geoip_cn_count/ready/updating
+        let get_one = super::super::catalog::handle_app_config_get(
+            &super::super::shared::make_get("app=mihomo"),
+            Some(&dir),
+            &board,
+        );
+        let one_s = String::from_utf8_lossy(&get_one.body);
+        assert!(one_s.contains(r#""geoip_cn_count":0"#), "{one_s}");
+        assert!(one_s.contains(r#""geoip_cn_ready":false"#), "{one_s}");
+        assert!(one_s.contains(r#""geoip_cn_updating":false"#), "{one_s}");
+
+        let get_all = super::super::catalog::handle_app_config_get(
+            &super::super::shared::make_get("app=all"),
+            Some(&dir),
+            &board,
+        );
+        let all_s = String::from_utf8_lossy(&get_all.body);
+        assert!(all_s.contains(r#""direct_offload":true"#), "{all_s}");
+        assert!(all_s.contains(r#""geoip_cn_ready":false"#), "{all_s}");
+
+        // 2. Populated geoip_cn.nft (>= 100 entries) -> ready=true
+        let mut big_nft = String::from("table inet ipsec_gw {\n  set china_ip {\n    elements = {\n");
+        for i in 1..=150u8 {
+            big_nft.push_str(&format!("      1.0.{i}.0/24,\n"));
+        }
+        big_nft.push_str("    }\n  }\n}\n");
+        fs::write(dir.join("etc/ipsec-gw/geoip_cn.nft"), big_nft).unwrap();
+        let st1 = probe_geoip_cn_status(Some(&dir));
+        assert_eq!(st1.count, 150);
+        assert!(st1.ready);
+
+        // 3. POST action=update_geoip_cn succeeds for proxy cores and rejects non-proxy apps
+        let upd_ok = super::super::catalog::handle_app_config_post(
+            &super::super::shared::make_post(r#"{"app":"mihomo","action":"update_geoip_cn"}"#),
+            Some(&dir),
+            &board,
+            "geo-1",
+        );
+        assert_eq!(upd_ok.status, 200, "{}", String::from_utf8_lossy(&upd_ok.body));
+        let upd_s = String::from_utf8_lossy(&upd_ok.body);
+        assert!(upd_s.contains(r#""geoip_cn_count":150"#), "{upd_s}");
+        assert!(upd_s.contains(r#""geoip_cn_ready":true"#), "{upd_s}");
+
+        let upd_bad = super::super::catalog::handle_app_config_post(
+            &super::super::shared::make_post(r#"{"app":"tailscale","action":"update_geoip_cn"}"#),
+            Some(&dir),
+            &board,
+            "geo-2",
+        );
+        assert_eq!(upd_bad.status, 400);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn issue26_proxy_dns_failopen_heals_dead_1053_and_restores_on_listener_recovery() {
+        let dir = super::super::shared::make_sysroot("issue26_dns_failopen");
+        fs::create_dir_all(dir.join("etc/config")).unwrap();
+        fs::create_dir_all(dir.join("etc/mihomo")).unwrap();
+        fs::create_dir_all(dir.join("proc/net")).unwrap();
+
+        // Loopback port parser tests
+        assert_eq!(parse_loopback_dns_server_port("127.0.0.1#1053"), Some(1053));
+        assert_eq!(parse_loopback_dns_server_port("[::1]#5353"), Some(5353));
+        assert_eq!(parse_loopback_dns_server_port("localhost#1053"), Some(1053));
+        assert_eq!(parse_loopback_dns_server_port("127.0.0.1#53"), None);
+        assert_eq!(parse_loopback_dns_server_port("/netflix.com/127.0.0.1#1053"), None);
+        assert_eq!(parse_loopback_dns_server_port("223.5.5.5"), None);
+
+        // Enable mihomo (missing /usr/bin/mihomo after OTA) + npu_proxy with custom mihomo_dns_port 5353
+        save_proxy_meta(
+            Some(&dir),
+            "mihomo",
+            &ProxyEngineMeta {
+                enabled: true,
+                mode: "tproxy".to_string(),
+                webui_port: 9090,
+                tproxy_port: 7893,
+                sub_url: String::new(),
+                sub_updated_at: 0,
+                npu_offload: true,
+                direct_offload: false,
+                direct_cidrs_v4: Vec::new(),
+                direct_cidrs_v6: Vec::new(),
+                fakeip4: None,
+                fakeip6: None,
+            },
+        )
+        .unwrap();
+        fs::write(
+            dir.join("etc/mihomo/config.yaml"),
+            "dns:\n  enable: true\n  listen: 0.0.0.0:1053\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("etc/config/npu_proxy"),
+            "config npu_proxy 'main'\n\toption enabled '1'\n\toption mihomo_dns_port '5353'\n",
+        )
+        .unwrap();
+        assert!(collect_proxy_dns_ports(Some(&dir)).contains(&1053));
+        assert!(collect_proxy_dns_ports(Some(&dir)).contains(&5353));
+
+        fs::write(
+            dir.join("etc/config/dhcp"),
+            "config dnsmasq\n\
+             \toption noresolv '1'\n\
+             \tlist server '127.0.0.1#1053'\n\
+             \tlist server '/lan/127.0.0.1#53'\n",
+        )
+        .unwrap();
+        // Empty /proc/net/udp (mihomo removed by OTA -> nothing listening on 1053)
+        fs::write(
+            dir.join("proc/net/udp"),
+            "  sl  local_address rem_address   st\n",
+        )
+        .unwrap();
+
+        // 1. Trigger fail-open -> switches to noresolv='0' + direct fallback DNS, preserves domain rule & saves backup!
+        let act1 = reconcile_proxy_dns_failopen(Some(&dir));
+        assert!(
+            matches!(act1, ProxyDnsFailopenAction::FailedOpen { ref dead_ports, .. } if dead_ports == &[1053]),
+            "unexpected action: {act1:?}"
+        );
+        assert!(is_proxy_dns_failopen_active(Some(&dir)));
+        let dhcp_fo = fs::read_to_string(dir.join("etc/config/dhcp")).unwrap();
+        assert!(dhcp_fo.contains("option noresolv '0'"), "{dhcp_fo}");
+        assert!(!dhcp_fo.contains("127.0.0.1#1053"), "{dhcp_fo}");
+        assert!(dhcp_fo.contains("223.5.5.5"), "{dhcp_fo}");
+        assert!(dhcp_fo.contains("/lan/127.0.0.1#53"), "{dhcp_fo}");
+
+        // Alerts include fail-open safety message while mihomo is missing
+        let alerts = collect_proxy_network_alerts(Some(&dir));
+        assert_eq!(alerts.len(), 1);
+        assert!(alerts[0]
+            .get_str("message")
+            .unwrap_or("")
+            .contains("自动切换直连 DNS"));
+
+        // 2. While 1053 is still NOT listening, repeated reconcile & periodic recovery tick are NoOp
+        assert_eq!(reconcile_proxy_dns_failopen(Some(&dir)), ProxyDnsFailopenAction::NoOp);
+        assert_eq!(
+            poll_proxy_dns_failopen_recovery_tick(Some(&dir)),
+            ProxyDnsFailopenAction::NoOp
+        );
+
+        // 3. Once mihomo is restored and listens on UDP 1053 (0x041D), periodic tick auto-restores original dhcp!
+        fs::create_dir_all(dir.join("usr/bin")).unwrap();
+        fs::write(dir.join("usr/bin/mihomo"), b"\x7fELF").unwrap();
+        fs::write(
+            dir.join("proc/net/udp"),
+            "  sl  local_address rem_address   st\n\
+               0: 0100007F:041D 00000000:0000 07\n",
+        )
+        .unwrap();
+        let act2 = poll_proxy_dns_failopen_recovery_tick(Some(&dir));
+        assert_eq!(act2, ProxyDnsFailopenAction::Restored { ports: vec![1053] });
+        assert!(!is_proxy_dns_failopen_active(Some(&dir)));
+        let dhcp_restored = fs::read_to_string(dir.join("etc/config/dhcp")).unwrap();
+        assert!(dhcp_restored.contains("option noresolv '1'"), "{dhcp_restored}");
+        assert!(dhcp_restored.contains("127.0.0.1#1053"), "{dhcp_restored}");
+        assert!(dhcp_restored.contains("/lan/127.0.0.1#53"), "{dhcp_restored}");
+
+        // 4. When 1053 IS actively listening, fail-open NEVER fires
+        assert_eq!(reconcile_proxy_dns_failopen(Some(&dir)), ProxyDnsFailopenAction::NoOp);
+
+        // 5. When another live global upstream exists alongside dead 1053, fail-open does NOT clobber config
+        fs::write(dir.join("proc/net/udp"), "  sl  local_address rem_address   st\n").unwrap();
+        fs::write(
+            dir.join("etc/config/dhcp"),
+            "config dnsmasq\n\toption noresolv '1'\n\tlist server '127.0.0.1#1053'\n\tlist server '223.5.5.5'\n",
+        )
+        .unwrap();
+        assert_eq!(reconcile_proxy_dns_failopen(Some(&dir)), ProxyDnsFailopenAction::NoOp);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn issue26_p1_2_dns_failopen_never_hijacks_third_party_or_disabled_proxy_and_recovers_on_tick() {
+        let dir = super::super::shared::make_sysroot("issue26_p1_2_gate");
+        fs::create_dir_all(dir.join("etc/config")).unwrap();
+        fs::create_dir_all(dir.join("etc/mihomo")).unwrap();
+        fs::create_dir_all(dir.join("etc/rc.d")).unwrap();
+        fs::create_dir_all(dir.join("proc/net")).unwrap();
+
+        let adg_dhcp = "config dnsmasq\n\
+             \toption noresolv '1'\n\
+             \tlist server '127.0.0.1#1053'\n";
+        fs::write(dir.join("etc/config/dhcp"), adg_dhcp).unwrap();
+        fs::write(
+            dir.join("proc/net/udp"),
+            "  sl  local_address rem_address   st\n",
+        )
+        .unwrap();
+        // Leftover disabled proxy config files on disk must NOT arm fail-open!
+        fs::write(
+            dir.join("etc/mihomo/config.yaml"),
+            "dns:\n  enable: true\n  listen: 0.0.0.0:1053\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("etc/config/npu_proxy"),
+            "config npu_proxy 'main'\n\toption enabled '0'\n\toption mihomo_dns_port '1053'\n",
+        )
+        .unwrap();
+
+        // (a) No enabled managed proxy + user custom 127.0.0.1#1053 (AdGuardHome/SmartDNS/MosDNS):
+        //     collect_proxy_dns_ports MUST be empty and dhcp MUST remain untouched!
+        assert!(collect_proxy_dns_ports(Some(&dir)).is_empty());
+        assert_eq!(reconcile_proxy_dns_failopen(Some(&dir)), ProxyDnsFailopenAction::NoOp);
+        assert!(!is_proxy_dns_failopen_active(Some(&dir)));
+        assert_eq!(fs::read_to_string(dir.join("etc/config/dhcp")).unwrap(), adg_dhcp);
+
+        // (b) Even when mihomo is enabled & missing its binary, an enabled third-party DNS init
+        //     under /etc/rc.d/S*adguardhome / S*smartdns / S*mosdns MUST block fail-open hijacking!
+        save_proxy_meta(
+            Some(&dir),
+            "mihomo",
+            &ProxyEngineMeta {
+                enabled: true,
+                mode: "tproxy".to_string(),
+                webui_port: 9090,
+                tproxy_port: 7893,
+                sub_url: String::new(),
+                sub_updated_at: 0,
+                npu_offload: true,
+                direct_offload: false,
+                direct_cidrs_v4: Vec::new(),
+                direct_cidrs_v6: Vec::new(),
+                fakeip4: None,
+                fakeip6: None,
+            },
+        )
+        .unwrap();
+        for rc_name in ["S90adguardhome", "S99smartdns", "S95mosdns"] {
+            let link = dir.join("etc/rc.d").join(rc_name);
+            fs::write(&link, b"#!/bin/sh\n").unwrap();
+            assert!(has_third_party_dns_service_enabled(Some(&dir)), "{rc_name}");
+            assert!(collect_proxy_dns_ports(Some(&dir)).is_empty(), "{rc_name}");
+            assert_eq!(
+                reconcile_proxy_dns_failopen(Some(&dir)),
+                ProxyDnsFailopenAction::NoOp,
+                "{rc_name}"
+            );
+            assert!(!is_proxy_dns_failopen_active(Some(&dir)), "{rc_name}");
+            fs::remove_file(&link).unwrap();
+        }
+
+        // (c) Enabled mihomo that IS installed & running (e.g. still binding UDP 1053 at boot)
+        //     MUST NOT falsely trip fail-open.
+        fs::create_dir_all(dir.join("usr/bin")).unwrap();
+        fs::write(dir.join("usr/bin/mihomo"), b"\x7fELF").unwrap();
+        fs::create_dir_all(dir.join("proc/4242")).unwrap();
+        fs::write(dir.join("proc/4242/comm"), "mihomo\n").unwrap();
+        assert!(collect_proxy_dns_ports(Some(&dir)).is_empty());
+        assert_eq!(reconcile_proxy_dns_failopen(Some(&dir)), ProxyDnsFailopenAction::NoOp);
+        assert!(!is_proxy_dns_failopen_active(Some(&dir)));
+
+        // (d) Now simulate OTA removing /usr/bin/mihomo and no mihomo process:
+        //     fail-open activates -> periodic recovery tick auto-restores once binary + port 1053 return!
+        fs::remove_file(dir.join("usr/bin/mihomo")).unwrap();
+        fs::remove_dir_all(dir.join("proc/4242")).unwrap();
+        assert_eq!(collect_proxy_dns_ports(Some(&dir)), vec![1053]);
+        assert!(matches!(
+            reconcile_proxy_dns_failopen(Some(&dir)),
+            ProxyDnsFailopenAction::FailedOpen { ref dead_ports, .. } if dead_ports == &[1053]
+        ));
+        assert!(is_proxy_dns_failopen_active(Some(&dir)));
+        assert_eq!(
+            poll_proxy_dns_failopen_recovery_tick(Some(&dir)),
+            ProxyDnsFailopenAction::NoOp
+        );
+
+        // Listener comes back (e.g. after boot recovery / manual restart) -> periodic tick restores dhcp!
+        fs::write(dir.join("usr/bin/mihomo"), b"\x7fELF").unwrap();
+        fs::write(
+            dir.join("proc/net/udp"),
+            "  sl  local_address rem_address   st\n\
+               0: 0100007F:041D 00000000:0000 07\n",
+        )
+        .unwrap();
+        assert_eq!(
+            poll_proxy_dns_failopen_recovery_tick(Some(&dir)),
+            ProxyDnsFailopenAction::Restored { ports: vec![1053] }
+        );
+        assert!(!is_proxy_dns_failopen_active(Some(&dir)));
+        let restored = fs::read_to_string(dir.join("etc/config/dhcp")).unwrap();
+        assert!(restored.contains("option noresolv '1'"), "{restored}");
+        assert!(restored.contains("127.0.0.1#1053"), "{restored}");
+
+        // (e) Also verify sing-box and xray-core extract only their real configured DNS inbound ports
+        assert_eq!(
+            parse_singbox_dns_ports(
+                r#"{"inbounds":[{"type":"tproxy","listen_port":7895},{"type":"direct","tag":"dns-in","listen_port":5353}]}"#
+            ),
+            vec![5353]
+        );
+        assert_eq!(
+            parse_xray_dns_ports(
+                r#"{"inbounds":[{"protocol":"dokodemo-door","tag":"dns-in","port":5354,"settings":{"port":53}}]}"#
+            ),
+            vec![5354]
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn issue24_tproxy_ip_rule_pref_1000_and_tailscale_mark_isolation() {
+        // 1. TPROXY ip rules install at explicit pref 1000 (ahead of Tailscale 5210..5270)
+        //    and purge both pref 1000 and legacy unprioritized rules.
+        let (v4_on, v6_on) = build_tproxy_ip_rule_plan(true);
+        assert!(v4_on.iter().any(|c| c == &["rule", "add", "pref", "1000", "fwmark", "0x1/0xff", "lookup", "100"]));
+        assert!(v4_on.iter().any(|c| c == &["rule", "del", "fwmark", "0x1/0xff", "lookup", "100"]));
+        assert!(v6_on.iter().any(|c| c == &["-6", "rule", "add", "pref", "1000", "fwmark", "0x1/0xff", "lookup", "100"]));
+        let (v4_off, v6_off) = build_tproxy_ip_rule_plan(false);
+        assert!(!v4_off.iter().any(|c| c.contains(&"add")));
+        assert!(!v6_off.iter().any(|c| c.contains(&"add")));
+        assert!(v4_off.iter().any(|c| c == &["rule", "del", "pref", "1000", "fwmark", "0x1/0xff", "lookup", "100"]));
+
+        // 2. Rendered nftables uses masked self-mark check (immune to high Tailscale/gen bits)
+        //    and explicitly returns on Tailscale 0x40000/0x80000 marks and CGNAT/ULA sources.
+        let nft = render_tproxy_nft(7893, 1);
+        assert!(nft.contains("meta mark & 0x000000ff == 0x000000ff return"), "{nft}");
+        assert!(nft.contains("meta mark & 0x000c0000 != 0 return"), "{nft}");
+        assert!(nft.contains("ip saddr 100.64.0.0/10 return"), "{nft}");
+        assert!(nft.contains("ip6 saddr fd7a:115c:a1e0::/48 return"), "{nft}");
+        assert!(ferro_fw::audit_ruleset_metadata_isolation(&nft).is_ok());
     }
 }

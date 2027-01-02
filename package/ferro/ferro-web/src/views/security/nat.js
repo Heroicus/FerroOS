@@ -2,14 +2,15 @@
 // FerroOS 6.5.0 Unified Port Forwarding & NAT Workbench (IPv4 | IPv6 socat | UPnP | DMZ)
 
 import {
-  h, clearEl, renderButton as mkBtn, renderModalActions as mkFoot,
+  h, clearEl, morphNode, isSubtreeEqual, preserveUiState,
+  renderButton as mkBtn, renderModalActions as mkFoot,
   renderAlert, renderBadge, renderCard, renderEmptyState,
 } from '../../lib/ui-kit.js';
 import {
   LONG_OPTS, SEC_API, isReplay, errMsg, muted,
   stk, fgrid, rowBox, spread, warn, sBtn, subBtn, headB, symTabs, telGrid, mIn,
   validIpv4, validPortSpec, validSafeName, mkField, mkHead, mkInput,
-  mkSelect, mkSwitch, confirmModal, renderLoadError, createRevMount,
+  mkSelect, mkSwitch, confirmModal, renderLoadError,
   postAct, editDel, mkBusy, clean, devLbl, passTrack, normProto,
   protoLbl, trackedCfmBtn, toggleCell, tableFinder, securityDesk,
   readSecTabParam, syncSecTabUrl,
@@ -103,129 +104,167 @@ export async function renderNatView(ctx, subRoute = '') {
   let localDirty = false;
   const { busy, track } = mkBusy();
 
-  const { host, refresh } = createRevMount(async (reload) => {
-    const rp = isReplay(ctx);
-    const [nRes, cRes] = await Promise.allSettled([ctx.api.get(`${SEC_API}nat`), ctx.api.get('/api/clients/list')]);
-    if (nRes.status === 'rejected') return renderLoadError('端口转发与 NAT 加载失败', nRes.reason, reload);
-    localDirty = false;
+  const host = stk();
+  const topBarHost = h('div');
+  const kpiHost = h('div');
+  const bodyHost = stk();
+  const desk = securityDesk(topBarHost, kpiHost, bodyHost);
+  let mounted = false;
+  let rev = 0;
+  let subSeq = 0;
+  let latestNat = {};
+  let latestClients = [];
+  let latestCliErr = false;
 
-    const nat = nRes.value || {};
-    const rows = nat.redirects || [];
-    const cliErr = cRes.status === 'rejected';
-    const clients = cRes.status === 'fulfilled' ? (cRes.value?.clients || []) : [];
+  const commitBody = (nextNode, silent) => {
+    if (!nextNode) return;
+    if (silent && bodyHost.firstChild) {
+      preserveUiState(bodyHost, () => {
+        if (isSubtreeEqual(bodyHost.firstChild, nextNode)) return;
+        clearEl(bodyHost);
+        bodyHost.appendChild(nextNode);
+      });
+      return;
+    }
+    clearEl(bodyHost);
+    bodyHost.appendChild(nextNode);
+  };
+
+  const buildKpiRow = () => {
+    const rows = latestNat.redirects || [];
+    const on = latestClients.filter((c) => c && validIpv4(c.ip) && c.online !== false);
+    const enCnt = rows.filter((r) => r.enabled !== false).length;
+    const dmz = latestNat.dmz || {};
+    const dmzEn = Boolean(dmz.enabled);
+    const dmzIp = String(dmz.dest_ip || '').trim();
+    const dmzZ = String(dmz.src_zone || 'wan');
+    return telGrid([
+      ['IPv4 端口映射', `${enCnt} / ${rows.length} 条生效`, rows.length ? 'WAN 外网入站精准转发至局域网服务' : '点击服务模板即可预填新建规则', enCnt ? 'ok' : 'info'],
+      latestCliErr ? ['在线可选终端', '—', '终端读取异常', 'warn'] : ['在线可选终端', `${on.length} 台在线`, on[0] ? `推荐主机：${devLbl(on[0])} (${on[0].ip})` : '支持绑定局域网任意 IPv4 主机', on.length ? 'info' : 'neutral'],
+      ['DMZ 全端口暴露', dmzEn ? `已指向 ${dmzIp || '--'}` : '已关闭（安全推荐）', dmzEn ? `${dmzZ.toUpperCase()} 未匹配入站流量全量转发` : '仅开放明确配置的端口转发规则', dmzEn ? 'danger' : 'ok'],
+    ], 3);
+  };
+
+  const paintKpi = () => {
+    const nextKpi = buildKpiRow();
+    if (kpiHost.firstChild && kpiHost.firstChild.tagName === nextKpi.tagName) {
+      morphNode(kpiHost.firstChild, nextKpi);
+    } else {
+      clearEl(kpiHost);
+      kpiHost.appendChild(nextKpi);
+    }
+  };
+
+  const buildIpv4Pane = (reload) => {
+    const rp = isReplay(ctx);
+    const rows = latestNat.redirects || [];
+    const clients = latestClients;
+    const cliErr = latestCliErr;
     const ipHost = new Map();
     for (const c of clients) if (c?.ip && c.hostname && c.hostname !== '*') ipHost.set(c.ip, c.hostname);
-    const on = clients.filter((c) => c && validIpv4(c.ip) && c.online !== false);
     const enCnt = rows.filter((r) => r.enabled !== false).length;
-    const dmz = nat.dmz || {};
+
+    const tableWrap = stk();
+    const paintTable = () => {
+      clearEl(tableWrap);
+      const filtered = protoFilter === 'all' ? rows : rows.filter((r) => normProto(r.proto) === protoFilter);
+      const protoSel = mkSelect([
+        { value: 'all', label: '全部协议' },
+        { value: 'tcp', label: '仅 TCP' },
+        { value: 'udp', label: '仅 UDP' },
+        { value: 'tcp udp', label: 'TCP/UDP' },
+      ], protoFilter, { class: 'select w-auto', 'aria-label': '按协议筛选转发规则' });
+      protoSel.addEventListener('change', () => { protoFilter = vs.natProto = protoSel.value; paintTable(); });
+
+      tableWrap.appendChild(stk(
+        h('div', { class: 'preset-pills-bar' },
+          h('span', { class: 't-caption t-muted fw-semi' }, '常用模板：'),
+          ...NAT_PRESETS.map((pr) => h('button', {
+            type: 'button',
+            class: 'scenario-pill',
+            disabled: rp,
+            title: `${pr.desc} (${pr.proto.toUpperCase()} ${pr.src_dport} -> ${pr.dest_port})`,
+            onClick: () => openNatModal(ctx, null, clients, cliErr, reload, track, pr, rows),
+          }, pr.label))),
+        h('div', { class: 'card-toolbar' },
+          protoSel,
+          muted(`共 ${filtered.length} 条规则`)),
+        tableFinder(vs, 'natFilter', '按规则名、端口或内网目标查找', [
+          { label: '规则名称', render: (r) => h('div', null, h('strong', null, r.name || r.id || '--'), muted(`${String(r.src || 'wan').toUpperCase()} → ${String(r.dest || 'lan').toUpperCase()}`, true)) },
+          { label: '协议', render: (r) => renderBadge('info', protoLbl(r.proto)) },
+          { label: '外网端口', mono: true, render: (r) => r.src_dport || '全部' },
+          { label: '内网目标地址', render: (r) => h('div', null, h('div', { class: 'mono' }, `${r.dest_ip || '--'} : ${r.dest_port || r.src_dport || '--'}`), ipHost.get(r.dest_ip) ? muted(ipHost.get(r.dest_ip)) : null) },
+          toggleCell(ctx, `${SEC_API}nat`, (r, next) => ({ action: 'edit', id: r.id || r.name, old_name: r.name || r.id, name: r.name || r.id, src: r.src || 'wan', dest: r.dest || 'lan', proto: r.proto || 'tcp', src_dport: r.src_dport, dest_ip: r.dest_ip, dest_port: r.dest_port || r.src_dport, enabled: next }), (r) => `「${r.name || r.id}」`, reload, rp, track),
+          { label: '操作', align: 'right', render: (r) => editDel(() => openNatModal(ctx, r, clients, cliErr, reload, track), trackedCfmBtn(track, ctx, '删除', '删除转发规则', `确定删除「${r.name || r.id}」吗？`, `${SEC_API}nat`, { action: 'delete', id: r.id || r.name, name: r.name || r.id }, `已删除 ${r.name || r.id}`, reload, rp), rp) },
+        ], filtered, '暂无端口转发规则，点选上方常用模板或「+ 新建转发」即可创建')
+      ));
+    };
+    paintTable();
+    return renderCard(
+      mkHead(headB('IPv4 端口转发规则', enCnt ? 'ok' : 'muted', `${enCnt}/${rows.length} 启用`), sBtn('+ 新建转发', 'btn-sm btn-primary', () => openNatModal(ctx, null, clients, cliErr, reload, track), rp)),
+      tableWrap
+    );
+  };
+
+  const buildDmzPane = (reload) => {
+    const rp = isReplay(ctx);
+    const on = latestClients.filter((c) => c && validIpv4(c.ip) && c.online !== false);
+    const dmz = latestNat.dmz || {};
     const dmzEn = Boolean(dmz.enabled);
     const dmzIp = String(dmz.dest_ip || '').trim();
     const dmzZ = String(dmz.src_zone || 'wan');
 
-    const kpiRow = telGrid([
-      ['IPv4 端口映射', `${enCnt} / ${rows.length} 条生效`, rows.length ? 'WAN 外网入站精准转发至局域网服务' : '点击服务模板即可预填新建规则', enCnt ? 'ok' : 'info'],
-      cliErr ? ['在线可选终端', '—', '终端读取异常', 'warn'] : ['在线可选终端', `${on.length} 台在线`, on[0] ? `推荐主机：${devLbl(on[0])} (${on[0].ip})` : '支持绑定局域网任意 IPv4 主机', on.length ? 'info' : 'neutral'],
-      ['DMZ 全端口暴露', dmzEn ? `已指向 ${dmzIp || '--'}` : '已关闭（安全推荐）', dmzEn ? `${dmzZ.toUpperCase()} 未匹配入站流量全量转发` : '仅开放明确配置的端口转发规则', dmzEn ? 'danger' : 'ok'],
-    ], 3);
+    const dmzSw = mkSwitch('启用 DMZ 宿主机（全端口暴露）', '将外网未匹配其他规则的全部入站连接转发至指定内网主机', dmzEn, null, rp);
+    const dmzIn = mIn(dmzIp, '如 192.168.10.50', rp);
+    const pick = mkSelect([{ value: '', label: '从在线终端快速填入…' }, ...on.map((c) => ({ value: c.ip, label: `${devLbl(c)} (${c.ip})` }))], '', { disabled: rp });
+    pick.addEventListener('change', () => { if (pick.value) { dmzIn.value = pick.value; localDirty = true; } });
+    const dmzB = subBtn('保存 DMZ 设置', rp);
+    const saveDmz = (enabled, ip) => track(async () => {
+      await ctx.api.post(`${SEC_API}nat`, { action: 'set_dmz', enabled, dest_ip: ip, src_zone: dmzZ }, LONG_OPTS);
+      ctx.store.toast(enabled ? `DMZ 已指向 ${ip}` : 'DMZ 已关闭', 'ok');
+      await reload();
+    });
 
-    const buildIpv4Pane = () => {
-      const tableWrap = stk();
-      const paintTable = () => {
-        clearEl(tableWrap);
-        const filtered = protoFilter === 'all' ? rows : rows.filter((r) => normProto(r.proto) === protoFilter);
-        const protoSel = mkSelect([
-          { value: 'all', label: '全部协议' },
-          { value: 'tcp', label: '仅 TCP' },
-          { value: 'udp', label: '仅 UDP' },
-          { value: 'tcp udp', label: 'TCP/UDP' },
-        ], protoFilter, { class: 'select w-auto', 'aria-label': '按协议筛选转发规则' });
-        protoSel.addEventListener('change', () => { protoFilter = vs.natProto = protoSel.value; paintTable(); });
-
-        tableWrap.appendChild(stk(
-          h('div', { class: 'preset-pills-bar' },
-            h('span', { class: 't-caption t-muted fw-semi' }, '常用模板：'),
-            ...NAT_PRESETS.map((pr) => h('button', {
-              type: 'button',
-              class: 'scenario-pill',
-              disabled: rp,
-              title: `${pr.desc} (${pr.proto.toUpperCase()} ${pr.src_dport} -> ${pr.dest_port})`,
-              onClick: () => openNatModal(ctx, null, clients, cliErr, reload, track, pr, rows),
-            }, pr.label))),
-          h('div', { class: 'card-toolbar' },
-            protoSel,
-            muted(`共 ${filtered.length} 条规则`)),
-          tableFinder(vs, 'natFilter', '按规则名、端口或内网目标查找', [
-            { label: '规则名称', render: (r) => h('div', null, h('strong', null, r.name || r.id || '--'), muted(`${String(r.src || 'wan').toUpperCase()} → ${String(r.dest || 'lan').toUpperCase()}`, true)) },
-            { label: '协议', render: (r) => renderBadge('info', protoLbl(r.proto)) },
-            { label: '外网端口', mono: true, render: (r) => r.src_dport || '全部' },
-            { label: '内网目标地址', render: (r) => h('div', null, h('div', { class: 'mono' }, `${r.dest_ip || '--'} : ${r.dest_port || r.src_dport || '--'}`), ipHost.get(r.dest_ip) ? muted(ipHost.get(r.dest_ip)) : null) },
-            toggleCell(ctx, `${SEC_API}nat`, (r, next) => ({ action: 'edit', id: r.id || r.name, old_name: r.name || r.id, name: r.name || r.id, src: r.src || 'wan', dest: r.dest || 'lan', proto: r.proto || 'tcp', src_dport: r.src_dport, dest_ip: r.dest_ip, dest_port: r.dest_port || r.src_dport, enabled: next }), (r) => `「${r.name || r.id}」`, reload, rp, track),
-            { label: '操作', align: 'right', render: (r) => editDel(() => openNatModal(ctx, r, clients, cliErr, reload, track), trackedCfmBtn(track, ctx, '删除', '删除转发规则', `确定删除「${r.name || r.id}」吗？`, `${SEC_API}nat`, { action: 'delete', id: r.id || r.name, name: r.name || r.id }, `已删除 ${r.name || r.id}`, reload, rp), rp) },
-          ], filtered, '暂无端口转发规则，点选上方常用模板或「+ 新建转发」即可创建')
-        ));
-      };
-      paintTable();
-      return renderCard(
-        mkHead(headB('IPv4 端口转发规则', enCnt ? 'ok' : 'muted', `${enCnt}/${rows.length} 启用`), sBtn('+ 新建转发', 'btn-sm btn-primary', () => openNatModal(ctx, null, clients, cliErr, reload, track), rp)),
-        tableWrap
-      );
-    };
-
-    const buildDmzPane = () => {
-      const dmzSw = mkSwitch('启用 DMZ 宿主机（全端口暴露）', '将外网未匹配其他规则的全部入站连接转发至指定内网主机', dmzEn, null, rp);
-      const dmzIn = mIn(dmzIp, '如 192.168.10.50', rp);
-      const pick = mkSelect([{ value: '', label: '从在线终端快速填入…' }, ...on.map((c) => ({ value: c.ip, label: `${devLbl(c)} (${c.ip})` }))], '', { disabled: rp });
-      pick.addEventListener('change', () => { if (pick.value) { dmzIn.value = pick.value; localDirty = true; } });
-      const dmzB = subBtn('保存 DMZ 设置', rp);
-      const saveDmz = (enabled, ip) => track(async () => {
-        await ctx.api.post(`${SEC_API}nat`, { action: 'set_dmz', enabled, dest_ip: ip, src_zone: dmzZ }, LONG_OPTS);
-        ctx.store.toast(enabled ? `DMZ 已指向 ${ip}` : 'DMZ 已关闭', 'ok');
-        await reload();
-      });
-
-      const dmzForm = h('form', {
-        class: 'stack',
-        onInput: () => { localDirty = true; },
-        onChange: () => { localDirty = true; },
-        onSubmit: async (ev) => {
-          ev.preventDefault();
-          if (rp) return;
-          const ip = dmzIn.value.trim(); const en = dmzSw.chk.checked;
-          if (en && !validIpv4(ip)) return warn(ctx, '开启 DMZ 须填写有效局域网 IPv4', dmzIn);
-          if (ip && !validIpv4(ip)) return warn(ctx, 'IPv4 地址格式无效', dmzIn);
-          if (en && (!dmzEn || ip !== dmzIp)) {
-            return confirmModal(ctx, {
-              title: '确认开启 DMZ 全端口暴露',
-              message: `${dmzZ.toUpperCase()} 全部未匹配入站端口将直接暴露至 ${ip}，可能显著扩大攻击面，确认继续吗？`,
-              confirmLabel: '确认开启',
-              onConfirm: () => saveDmz(true, ip),
-            });
-          }
-          dmzB.disabled = true;
-          try { await saveDmz(en, ip); }
-          catch (e) { ctx.store.toast(`保存失败：${errMsg(e)}`, 'danger'); }
-          finally { if (dmzB.isConnected !== false) dmzB.disabled = rp; }
-        },
+    const dmzForm = h('form', {
+      class: 'stack',
+      onInput: () => { localDirty = true; },
+      onChange: () => { localDirty = true; },
+      onSubmit: async (ev) => {
+        ev.preventDefault();
+        if (rp) return;
+        const ip = dmzIn.value.trim(); const en = dmzSw.chk.checked;
+        if (en && !validIpv4(ip)) return warn(ctx, '开启 DMZ 须填写有效局域网 IPv4', dmzIn);
+        if (ip && !validIpv4(ip)) return warn(ctx, 'IPv4 地址格式无效', dmzIn);
+        if (en && (!dmzEn || ip !== dmzIp)) {
+          return confirmModal(ctx, {
+            title: '确认开启 DMZ 全端口暴露',
+            message: `${dmzZ.toUpperCase()} 全部未匹配入站端口将直接暴露至 ${ip}，可能显著扩大攻击面，确认继续吗？`,
+            confirmLabel: '确认开启',
+            onConfirm: () => saveDmz(true, ip),
+          });
+        }
+        dmzB.disabled = true;
+        try { await saveDmz(en, ip); }
+        catch (e) { ctx.store.toast(`保存失败：${errMsg(e)}`, 'danger'); }
+        finally { if (dmzB.isConnected !== false) dmzB.disabled = rp; }
       },
-      dmzEn ? renderAlert('danger', 'DMZ 全端口暴露已生效', `当前所有未匹配规则的 ${dmzZ.toUpperCase()} 入站流量正直接转发至 ${dmzIp || '--'}，请确保该主机已启用本机防火墙。`) : null,
-      dmzSw.row,
-      h('div', { class: 'grid-2' }, mkField('DMZ 内网主机 IPv4', dmzIn), mkField('快速选择在线终端', pick)),
-      spread(muted('日常服务建议优先使用精确端口转发；若开启 DMZ 请严格加固目标主机安全策略。'), dmzB));
+    },
+    dmzEn ? renderAlert('danger', 'DMZ 全端口暴露已生效', `当前所有未匹配规则的 ${dmzZ.toUpperCase()} 入站流量正直接转发至 ${dmzIp || '--'}，请确保该主机已启用本机防火墙。`) : null,
+    dmzSw.row,
+    h('div', { class: 'grid-2' }, mkField('DMZ 内网主机 IPv4', dmzIn), mkField('快速选择在线终端', pick)),
+    spread(muted('日常服务建议优先使用精确端口转发；若开启 DMZ 请严格加固目标主机安全策略。'), dmzB));
 
-      return renderCard(
-        mkHead(headB('DMZ 宿主机设置', dmzEn ? 'danger' : 'muted', dmzEn ? `已暴露 · ${dmzIp || '--'}` : '已关闭', dmzEn)),
-        dmzForm,
-        null,
-        dmzEn ? 'hazard-card' : ''
-      );
-    };
+    return renderCard(
+      mkHead(headB('DMZ 宿主机设置', dmzEn ? 'danger' : 'muted', dmzEn ? `已暴露 · ${dmzIp || '--'}` : '已关闭', dmzEn)),
+      dmzForm,
+      null,
+      dmzEn ? 'hazard-card' : ''
+    );
+  };
 
-    const topBarHost = h('div');
-    const bodyHost = stk();
-    let subSeq = 0;
-
-    const loadLazyPanel = async (kind) => {
-      const seq = ++subSeq;
+  const loadLazyPanel = async (kind, { silentLazy = false } = {}) => {
+    const seq = ++subSeq;
+    if (!silentLazy || !bodyHost.firstChild) {
       clearEl(bodyHost);
       bodyHost.appendChild(renderEmptyState(
         kind === 'ipv6' ? '正在读取 IPv6 端口转发规则…' : '正在读取 UPnP 映射列表…',
@@ -233,51 +272,96 @@ export async function renderNatView(ctx, subRoute = '') {
         null,
         { icon: 'layers' }
       ));
-      const url = kind === 'ipv6' ? '/api/services/socat' : '/api/services/upnp';
-      try {
-        const data = await ctx.api.get(url);
-        if (seq !== subSeq || tab !== kind) return;
-        clearEl(bodyHost);
-        const subRel = () => loadLazyPanel(kind);
-        bodyHost.appendChild(kind === 'ipv6' ? renderSocatPanel(ctx, true, data, subRel, vs) : renderUpnpPanel(ctx, true, data, subRel, vs));
-      } catch (e) {
-        if (seq !== subSeq || tab !== kind) return;
-        clearEl(bodyHost);
-        const subRel = () => loadLazyPanel(kind);
-        bodyHost.appendChild(kind === 'ipv6' ? renderSocatPanel(ctx, false, e, subRel, vs) : renderUpnpPanel(ctx, false, e, subRel, vs));
-      }
-    };
+    }
+    const url = kind === 'ipv6' ? '/api/services/socat' : '/api/services/upnp';
+    try {
+      const data = await ctx.api.get(url);
+      if (seq !== subSeq || tab !== kind) return;
+      const subRel = () => loadLazyPanel(kind, { silentLazy: false });
+      const nextPanel = kind === 'ipv6'
+        ? renderSocatPanel(ctx, true, data, subRel, vs)
+        : renderUpnpPanel(ctx, true, data, subRel, vs);
+      commitBody(nextPanel, silentLazy);
+    } catch (e) {
+      if (seq !== subSeq || tab !== kind) return;
+      if (silentLazy && bodyHost.firstChild) return;
+      const subRel = () => loadLazyPanel(kind, { silentLazy: false });
+      const errPanel = kind === 'ipv6'
+        ? renderSocatPanel(ctx, false, e, subRel, vs)
+        : renderUpnpPanel(ctx, false, e, subRel, vs);
+      commitBody(errPanel, false);
+    }
+  };
 
-    const paintTab = () => {
-      clearEl(topBarHost);
-      topBarHost.appendChild(symTabs([
-        { id: 'ipv4', label: 'IPv4 端口转发' },
-        { id: 'ipv6', label: 'IPv6 端口转发 (socat)' },
-        { id: 'upnp', label: 'UPnP 自动映射' },
-        { id: 'dmz', label: 'DMZ 宿主机' },
-      ], tab, (id) => {
-        if (id !== tab) {
-          tab = vs.natTab = id;
-          syncSecTabUrl(id, ctx);
-          paintTab();
-        }
-      }));
-      if (tab === 'ipv4') {
-        ++subSeq;
-        clearEl(bodyHost);
-        bodyHost.appendChild(buildIpv4Pane());
-      } else if (tab === 'dmz') {
-        ++subSeq;
-        clearEl(bodyHost);
-        bodyHost.appendChild(buildDmzPane());
-      } else {
-        loadLazyPanel(tab);
+  const syncTopBar = () => {
+    clearEl(topBarHost);
+    topBarHost.appendChild(symTabs([
+      { id: 'ipv4', label: 'IPv4 端口转发' },
+      { id: 'ipv6', label: 'IPv6 端口转发 (socat)' },
+      { id: 'upnp', label: 'UPnP 自动映射' },
+      { id: 'dmz', label: 'DMZ 宿主机' },
+    ], tab, (id) => {
+      if (id !== tab) {
+        tab = vs.natTab = id;
+        localDirty = false;
+        syncSecTabUrl(id, ctx);
+        paintTab(false);
       }
-    };
-    paintTab();
-    return securityDesk(topBarHost, kpiRow, bodyHost);
-  });
+    }));
+  };
 
+  const reloadAll = () => refresh({ silent: false });
+
+  const paintTab = (isSilent = false) => {
+    if (!isSilent || !topBarHost.firstChild) syncTopBar();
+    if (tab === 'ipv4') {
+      ++subSeq;
+      commitBody(buildIpv4Pane(reloadAll), isSilent);
+      return Promise.resolve();
+    }
+    if (tab === 'dmz') {
+      ++subSeq;
+      commitBody(buildDmzPane(reloadAll), isSilent);
+      return Promise.resolve();
+    }
+    return loadLazyPanel(tab, { silentLazy: isSilent });
+  };
+
+  const refresh = async ({ silent = false } = {}) => {
+    const my = ++rev;
+    try {
+      const [nRes, cRes] = await Promise.allSettled([ctx.api.get(`${SEC_API}nat`), ctx.api.get('/api/clients/list')]);
+      if (my !== rev) return;
+      if (nRes.status === 'rejected') {
+        if (silent && mounted) return;
+        mounted = false;
+        clearEl(host);
+        host.appendChild(renderLoadError('端口转发与 NAT 加载失败', nRes.reason, reloadAll));
+        return;
+      }
+      localDirty = false;
+      latestNat = nRes.value || {};
+      latestCliErr = cRes.status === 'rejected';
+      latestClients = cRes.status === 'fulfilled' ? (cRes.value?.clients || []) : [];
+
+      if (!mounted || host.firstChild !== desk) {
+        clearEl(host);
+        host.appendChild(desk);
+        mounted = true;
+      }
+      paintKpi();
+      await paintTab(silent);
+    } catch (e) {
+      if (my !== rev) return;
+      if (silent && mounted) return;
+      mounted = false;
+      clearEl(host);
+      host.appendChild(renderLoadError('加载失败', e, reloadAll));
+    }
+  };
+
+  host._silentRefresh = () => refresh({ silent: true });
+  host._cleanup = () => { ++rev; ++subSeq; };
   host._sseBusy = () => localDirty || busy();
   await refresh();
   return host;

@@ -74,29 +74,32 @@ function renderIfaceRow(ctx, iface, data, devs, devMap, onReload, legacyV6) {
   const devLbl = iface.device || iface.config_device || iface.name, cfgLbl = iface.config_device && iface.config_device !== devLbl ? iface.config_device : '';
   const [stTone, stTxt] = iface.v6Only && iface.up == null ? ['muted', '状态未上报'] : off ? ['warn', '已停用'] : up ? ['ok', '已连接'] : errs.length ? ['danger', isPpp ? '拨号异常' : '异常'] : pend ? ['info', isPpp ? '拨号中…' : '连接中…'] : iface.carrier === true ? ['warn', '物理连通 · 待拨号'] : ['muted', '未连接'];
 
+  const liveOf = (el) => el?.__ferroLive || el;
   let busy = false, rowEl = null;
   const pAct = isPpp ? 'redial' : 'restart', tAct = up && !off ? 'stop' : 'start';
-  const pBtn = renderButton(isPpp ? '重拨' : '重启', 'btn-sm', () => run(pAct), { disabled: dis });
+  const offTip = off ? '该接口当前已停用（disabled=1），请先点击「编辑」取消「停用此接口」并保存后再启动或重拨' : null;
+  const pBtn = renderButton(isPpp ? '重拨' : '重启', 'btn-sm', () => run(pAct), { disabled: dis || off, title: offTip });
   const tBtn = renderButton(tAct === 'stop' ? '停止' : '启动', 'btn-sm', () => {
     if (tAct === 'stop' && core) {
       openConfirmModal(ctx, { title: `停止核心接口 · ${iface.name.toUpperCase()}`, summary: iface.name === 'lan' ? '停止局域网接口将导致管理连接立即中断' : '停止主宽带接口将中断外网访问', confirmLabel: '确认停止', danger: true, onConfirm: () => run('stop') });
     } else run(tAct);
-  }, { disabled: dis });
+  }, { disabled: dis || off, title: offTip });
 
   async function run(act) {
-    if (busy || dis) return;
+    if (busy || dis || off) return;
     busy = true;
-    const isPri = act === 'redial' || act === 'restart', b = isPri ? pBtn : tBtn, old = b.textContent;
-    pBtn.disabled = tBtn.disabled = true; b.textContent = act === 'redial' ? '重拨中…' : act === 'restart' ? '重启中…' : act === 'stop' ? '停止中…' : '启动中…';
+    const isPri = act === 'redial' || act === 'restart';
+    const liveP = liveOf(pBtn), liveT = liveOf(tBtn), b = isPri ? liveP : liveT, old = b.textContent;
+    liveP.disabled = liveT.disabled = true; b.textContent = act === 'redial' ? '重拨中…' : act === 'restart' ? '重启中…' : act === 'stop' ? '停止中…' : '启动中…';
     try {
       const r = await ctx.api.post('/api/wan/interfaces', { action: act, name: iface.name }, { timeoutMs: WAN_WRITE_TIMEOUT_MS });
       if (r?.ok === false || r?.error) throw new Error(r.message || r.error || '失败');
-      if (isPri && r?.applied_live !== false && rowEl?.isConnected) {
+      if (isPri && r?.applied_live !== false && liveOf(rowEl)?.isConnected) {
         ctx.store.toast(`${iface.name.toUpperCase()} 已发起${act === 'redial' ? '重拨' : '重启'}…`, 'info');
         let last = null;
         for (const ms of [1200, 2000, 2400]) {
           await new Promise((res) => setTimeout(res, ms));
-          if (!rowEl?.isConnected) return;
+          if (!liveOf(rowEl)?.isConnected) return;
           try { last = await ctx.api.get('/api/wan/interfaces'); } catch { continue; }
           const cur = (last?.interfaces || []).find((x) => x?.name === iface.name);
           if (!cur) continue;
@@ -108,7 +111,7 @@ function renderIfaceRow(ctx, iface, data, devs, devMap, onReload, legacyV6) {
       }
       ctx.store.toast(r?.message || `${iface.name.toUpperCase()} 操作完成`, 'ok');
       await onReload();
-    } catch (e) { ctx.store.toast(`失败：${e?.message || e}`, 'danger'); b.textContent = old; pBtn.disabled = tBtn.disabled = dis; busy = false; }
+    } catch (e) { ctx.store.toast(`失败：${e?.message || e}`, 'danger'); b.textContent = old; liveP.disabled = liveT.disabled = dis; busy = false; }
   }
 
   const v4 = fmtIpv4(iface.ipaddr, iface.netmask);
@@ -123,6 +126,7 @@ function renderIfaceRow(ctx, iface, data, devs, devMap, onReload, legacyV6) {
   if (!addrLines.length) addrLines.push(h('span', { class: 'hint' }, protoLow === 'none' ? '二层桥接 / 无地址' : '地址未上报'));
   const note = [upstream && !pd && (address.length || policy || protoLow === 'dhcpv6') ? 'PD 未确认' : '', policy].filter(Boolean);
   if (note.length) addrLines.push(h('span', { class: 'hint wan-break' }, note.join(' · ')));
+  if (iface.ipv6_mode_warning) addrLines.push(h('div', { class: 't-caption t-warn wan-break', title: iface.ipv6_mode_warning }, 'IPv6 模式提醒：ipv6=1 无独立 wan6，建议改 auto'));
   if (errs.length) addrLines.push(h('div', { class: 't-caption t-danger', title: errs.map((e) => e.text).join(' · ') }, errs.map((e) => e.label || e.text).join(' · ')));
 
   const traffic = iface.rx_bytes == null && iface.tx_bytes == null ? '--' : `↓${fmtBytes(iface.rx_bytes)} / ↑${fmtBytes(iface.tx_bytes)}`;
@@ -259,14 +263,19 @@ export async function renderInterfacesTab(ctx, subRoute = '') {
     const current = tab === 'interfaces' ? main : devicesPane;
     if (pane.firstChild !== current) { clearEl(pane); pane.appendChild(current); }
     if (tab === 'devices') {
-      const reloadBoth = () => { load(); portVlan.refresh(); };
-      const sfpCard = renderSfpCard(ctx, data?.sfp_combo, wm, reloadBoth);
+      const reloadBoth = () => Promise.allSettled([load(), Promise.resolve(portVlan.refresh())]);
+      const sfpCard = renderSfpCard(ctx, data?.sfp_combo, wm, reloadBoth, {
+        host: sfpHost,
+        getSfp: () => data?.sfp_combo,
+        onDraftChange: (v) => { sfpDraft = v; },
+        onApplied: () => { sfpDraft = ''; },
+      });
       place(sfpHost, sfpCard);
       portVlan.setSfpCombo(data?.sfp_combo);
       portVlan.ensureLoaded();
       place(devicesHost, renderDevicesTab(ctx, data, devs, wm, reloadBoth, { includeSfp: false }));
       const select = sfpHost.querySelector?.('.sfp-select');
-      if (select && sfpDraft && Array.from(select.options).some((o) => o.value === sfpDraft)) {
+      if (select && sfpDraft && Array.from(select.options || []).some((o) => o.value === sfpDraft)) {
         if (select.value === sfpDraft) sfpDraft = '';
         else select.value = sfpDraft;
       }
@@ -325,13 +334,21 @@ export async function renderInterfacesTab(ctx, subRoute = '') {
 
   const onTxReverted = () => {
     if (wrap.isConnected === false) { wrap._cleanup?.(); return; }
+    sfpDraft = '';
     portVlan.onTxReverted();
+    if (isUserBusyIn(wrap, ctx)) return;
+    load();
+  };
+  const onTxConfirmed = () => {
+    if (wrap.isConnected === false) { wrap._cleanup?.(); return; }
+    sfpDraft = '';
     if (isUserBusyIn(wrap, ctx)) return;
     load();
   };
   wrap._sseBusy = () => tab === 'devices' && portVlan.hasDraft();
   if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
     window.addEventListener('ferro:tx-reverted', onTxReverted);
+    window.addEventListener('ferro:tx-confirmed', onTxConfirmed);
   }
   wrap._cleanup = () => {
     generation++;
@@ -340,6 +357,7 @@ export async function renderInterfacesTab(ctx, subRoute = '') {
     portVlan.destroy();
     if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
       window.removeEventListener('ferro:tx-reverted', onTxReverted);
+      window.removeEventListener('ferro:tx-confirmed', onTxConfirmed);
     }
   };
   createAutoRefresh({

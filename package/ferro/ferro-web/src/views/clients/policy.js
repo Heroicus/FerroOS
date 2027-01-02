@@ -257,15 +257,16 @@ export function mountClientsPolicyView(ctx, s, subRoute, wrap, eHost, stHost, { 
     }
 
     behWebCtrl = mountBehaviorFilterPanel(behWebHost, ctx, s.clients, { mode: 'web' });
-    const appNameMap = new Map([...s.builtinApps, ...s.customApps].map((a) => [String(a.id), a.name]));
+    const appMetaMap = new Map([...s.builtinApps, ...s.customApps].map((a) => [String(a.id), a]));
     const appCard = crd(
       head('单机应用管控',
         bdg(s.appPolicies.length ? 'info' : 'muted', `${s.appPolicies.filter((x) => x.enabled !== false).length}/${s.appPolicies.length} 条启用`),
         B('前往应用管控 →', 'btn-sm btn-ghost', () => ctx.store.navigate('traffic/apps?tab=policy'))),
       tbl([
         col('app', '目标应用', (r) => {
-          const nm = r.app_name || appNameMap.get(String(r.app_id)) || String(r.app_id || '--');
-          return el('div', 'row app-tbl-cell', renderOverviewAppIcon(nm, 0, 22), two(nm, String(r.app_id || '')));
+          const meta = appMetaMap.get(String(r.app_id));
+          const nm = r.app_name || meta?.name || String(r.app_id || '--');
+          return el('div', 'row app-tbl-cell', renderOverviewAppIcon(nm, meta?.category || 0, 22), two(nm, String(r.app_id || '')));
         }),
         col('target', '作用终端', (r) => {
           if (!r.target_mac || r.target_mac === 'all') return bdg('info', '所有设备');
@@ -274,7 +275,7 @@ export function mountClientsPolicyView(ctx, s, subRoute, wrap, eHost, stHost, { 
         }),
         col('act', '动作', appPolAct),
         col('en', '启用', (r) => {
-          const nm = r.app_name || appNameMap.get(String(r.app_id)) || String(r.app_id || '');
+          const nm = r.app_name || appMetaMap.get(String(r.app_id))?.name || String(r.app_id || '');
           return swCol(r.enabled !== false, rep, (chk) => setAppPolicyEnabled(ctx, { ...r, app_name: nm }, chk, reload), null);
         }),
         col('ops', '操作', (r) => B('删除', 'btn-sm btn-danger', () => deleteAppPolicy(ctx, r.id, reload), rep), { align: 'right' }),

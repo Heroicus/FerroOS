@@ -68,6 +68,6 @@
 
 所有平台均提供统一 `GET /api/capabilities` 与 `GET /api/ops/doctor` 接口：
 - `has_pon=false` → 自动隐藏「光模块与 PON」侧边栏与拓扑光路节点，将「光路拓扑」切换为「网络拓扑」。
-- `has_fttr=false` → 自动隐藏「FTTR 从光猫」菜单与端口瓦片，跳过 `/api/wireless/fttr` 轮询。
+- `has_fttr=false` → 自动隐藏「FTTR 从光猫」菜单与端口瓦片，跳过 `GET /api/wireless/fttr` 轮询（说明：FTTR 激光开关与重扫控制接口实际路径为 `POST /api/wireless/fttr/laser`，`POST /api/wireless/fttr` 未注册）。
 - `has_wifi=false` → 自动隐藏无线领域菜单及拓扑 Wi-Fi 分支（接上 USB Wi-Fi 网卡后在 Rockchip/`x86_64` 上自动感知 `ieee80211/phy*` 恢复显示）。
 - `ports[]` → 动态渲染每台设备的真实物理端口（10G SFP+ / 2.5G RJ45 / 1G RJ45 / PON / FTTR / USB 3.0），同时保留 `G100S-17N3` 8 口 Glacier Blue 背板零回归。

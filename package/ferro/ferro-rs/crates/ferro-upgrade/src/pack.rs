@@ -435,21 +435,27 @@ fn build_pack_plan(opts: &PackOptions, emit_warnings: bool) -> Result<PackPlan, 
                         UPGRADE_PER_FILE_MAX_BYTES / (1024 * 1024)
                     ));
                 }
+                let total_uncompressed = base_uncompressed
+                    .saturating_add(selected)
+                    .saturating_add(size);
+                // Streaming `tar | gzip` only stores the compressed archive in `/tmp` tmpfs
+                // (never an uncompressed tar). Go/ELF binaries (`mihomo`, `lucky`) and Geo DBs
+                // typically compress to ~38–50%; use a conservative 60% factor so 512 MiB boards
+                // (e.g. G100S-17N3) do not falsely drop `mihomo` under `low_tmp_budget` while
+                // still failing closed when tmpfs/RAM headroom is genuinely tight.
+                let est_compressed = total_uncompressed
+                    .saturating_mul(6)
+                    .div_ceil(10)
+                    .max(1);
                 if let Some(tmp_b) = avail_tmp_budget {
-                    let needed_tmp = base_uncompressed
-                        .saturating_add(selected)
-                        .saturating_add(size);
-                    if needed_tmp > tmp_b {
+                    if est_compressed > tmp_b {
                         return Some("low_tmp_budget".to_string());
                     }
                 }
                 if let Some(ubi_b) = avail_ubi_budget {
-                    // First-boot UBIFS holds BOTH compressed sysupgrade.tgz AND uncompressed files
-                    // simultaneously until S95done removes /sysupgrade.tgz.
-                    let worst_case_ubi = base_uncompressed
-                        .saturating_add(selected)
-                        .saturating_add(size)
-                        .saturating_mul(2);
+                    // First-boot UBIFS holds BOTH compressed `/sysupgrade.tgz` (~60% conservative)
+                    // AND extracted uncompressed files (100%) until S95done deletes the archive.
+                    let worst_case_ubi = total_uncompressed.saturating_add(est_compressed);
                     if worst_case_ubi > ubi_b {
                         return Some("low_ubi_budget".to_string());
                     }

@@ -8,9 +8,9 @@ import {
 import { normalizeTxPayload, isTxPending } from '../../lib/api.js';
 import { hasPon } from '../../lib/caps.js';
 import {
-  IPV4_RE, WAN_V6_CONFLICT_WARN, WAN_V6_MODES, WAN_WRITE_TIMEOUT_MS, clearEl, defaultWanV6Mode,
-  isDialWanLine, mkActionFoot, mkChoice, mkHead, mkIn, normalizeWanV6Value, openConfirmModal,
-  openDialLogModal, parseErrors, renderErrorBox,
+  IPV4_RE, WAN_V6_CONFLICT_WARN, WAN_V6_MODES, WAN_V6_NO_COMPANION_WARN, WAN_WRITE_TIMEOUT_MS,
+  clearEl, defaultWanV6Mode, isDialWanLine, mkActionFoot, mkChoice, mkHead, mkIn,
+  normalizeWanV6Value, openConfirmModal, openDialLogModal, parseErrors, renderErrorBox,
 } from './common.js';
 
 export const PROTOS = [['pppoe', 'PPPoE 宽带拨号'], ['dhcp', '动态 IP 自动获取'], ['static', '静态 IP 地址']];
@@ -45,6 +45,21 @@ function nextLineName(ids) {
 }
 
 export const lineIp = (l) => String(l?.ip || l?.ipaddr || l?.ipv4 || '').trim();
+const isNonLinkLocalV6 = (a) => {
+  const s = String(a || '').trim();
+  return s.includes(':') && !/^(fe[89ab]|::1\b|::\/|::ffff:)/i.test(s);
+};
+export function lineV6(l) {
+  const rawPrefixes = [
+    ...(Array.isArray(l?.ipv6_prefixes) ? l.ipv6_prefixes : []),
+    ...String(l?.ipv6_pd || '').split(/[,\s]+/),
+  ].map((s) => String(s || '').trim()).filter(isNonLinkLocalV6);
+  const rawAddr = String(l?.ipv6addr || '').trim();
+  const addr = isNonLinkLocalV6(rawAddr) ? rawAddr : '';
+  const prefix = rawPrefixes[0] || '';
+  const source = String(l?.ipv6_source || '').trim();
+  return { primary: prefix || addr, prefix, addr, source };
+}
 const isOnline = (l) => (!l || l.disabled === true || l.disabled === '1' ? false : typeof l.ubus_up === 'boolean' ? l.ubus_up : typeof l.up === 'boolean' ? l.up : l.link_up === true);
 const carrierOf = (l) => (typeof l?.carrier === 'boolean' ? l.carrier : typeof l?.physical_up === 'boolean' ? l.physical_up : null);
 
@@ -65,7 +80,7 @@ export function resolveLineState(line, redialing = false) {
     && !(Number(line?.uptime) > 0);
   const online = !disabled && !sessionUnknown && isOnline(line);
 
-  if (disabled) return { tone: 'warn', label: '已停用', detail: '', errors, online: false, pending: false, unknown: false, action: 'start' };
+  if (disabled) return { tone: 'warn', label: '已停用', detail: '请先在接口编辑页取消停用并保存后再启动', errors, online: false, pending: false, unknown: false, disabled: true, action: 'start' };
   if (redialing || line?.pending === true) return { tone: 'info', label: '拨号中…', detail: carrier ? '物理链路就绪，正在获取地址' : '正在建立连接', errors, online: false, pending: true, unknown: false, action: 'start' };
   if (errors.length && !online) return { tone: 'danger', label: '拨号失败', detail: errors[0].label, errors, online: false, pending: false, unknown: false, action: 'start' };
   if (sessionUnknown) return { unknown: true, tone: 'muted', label: '拨号状态未知', detail: carrier ? '物理链路已连通，会话待确认' : '会话状态待确认', errors, online: false, pending: false, action: 'start' };
@@ -173,18 +188,30 @@ function openLineModal(ctx, { mode, line, physPorts, existingIds, onSaved }) {
   const passIn = h('input', { class: 'input mono', type: 'password', disabled: dis, placeholder: isEdit ? '留空保持原密码' : '运营商宽带密码' });
   const kaIn = mkIn(line?.keepalive || '', '如 6 30（留空使用默认）', dis);
 
-  const initV6 = normalizeWanV6Value(line?.ipv6, initName);
+  const hasV6Companion = isEdit ? line?.has_v6_companion === true : false;
+  const initV6 = normalizeWanV6Value(line?.ipv6, initName, hasV6Companion);
   const v6Sel = renderSelect(WAN_V6_MODES, initV6, { disabled: dis });
-  const v6Warn = h('div', { class: 't-caption t-warn', hidden: true }, WAN_V6_CONFLICT_WARN);
+  const v6Warn = h('div', { class: 't-caption t-warn', hidden: true }, '');
   const v6Field = h('div', { class: 'stack wan-tight-stack' }, renderField('IPv6 双栈获取', v6Sel), v6Warn);
   let v6Touched = false;
   const syncV6Warn = () => {
-    const isWan = nameIn.value.trim().toLowerCase() === 'wan';
-    v6Warn.hidden = !(isWan && v6Sel.value === 'auto' && protoSel.value !== 'static');
+    if (protoSel.value === 'static') {
+      v6Warn.hidden = true;
+      return;
+    }
+    if (hasV6Companion && v6Sel.value === 'auto') {
+      v6Warn.textContent = WAN_V6_CONFLICT_WARN;
+      v6Warn.hidden = false;
+    } else if (!hasV6Companion && v6Sel.value === '1' && protoSel.value === 'pppoe') {
+      v6Warn.textContent = WAN_V6_NO_COMPANION_WARN;
+      v6Warn.hidden = false;
+    } else {
+      v6Warn.hidden = true;
+    }
   };
   v6Sel.addEventListener('change', () => { v6Touched = true; syncV6Warn(); });
   nameIn.addEventListener('input', () => {
-    if (!isEdit && !v6Touched) v6Sel.value = defaultWanV6Mode(nameIn.value);
+    if (!isEdit && !v6Touched) v6Sel.value = defaultWanV6Mode(nameIn.value, false);
     syncV6Warn();
   });
 
@@ -270,9 +297,10 @@ function openLineModal(ctx, { mode, line, physPorts, existingIds, onSaved }) {
         if (maskIn.value.trim()) payload.netmask = maskIn.value.trim();
         payload.gateway = gwIn.value.trim();
       }
-      await ctx.api.post('/api/wan/multiwan', payload, { timeoutMs: WAN_WRITE_TIMEOUT_MS });
+      const res = await ctx.api.post('/api/wan/multiwan', payload, { timeoutMs: WAN_WRITE_TIMEOUT_MS });
       ctx.store.closeModal();
       ctx.store.toast(isEdit ? `线路 ${nm.toUpperCase()} 已更新` : `已新增线路 ${nm.toUpperCase()}`, 'ok');
+      if (res?.ipv6_mode_warning) ctx.store.toast(res.ipv6_mode_warning, 'warn', 8000);
       if (onSaved) await onSaved();
     },
   }));
@@ -290,19 +318,35 @@ export function renderDialSection({
   const dialNodes = [], sts = lines.map((l) => resolveLineState(l, redialing.has(l.logical_wan_id)));
   const onCnt = sts.filter((s) => s.online).length, errCnt = sts.filter((s) => s.errors.length && !s.online).length;
   const pIdx = lines.findIndex((_, i) => sts[i].online), pLine = pIdx >= 0 ? lines[pIdx] : null, pIp = pLine ? lineIp(pLine) : '';
+  const pV6 = pLine ? lineV6(pLine) : { primary: '', prefix: '', addr: '', source: '' };
 
-  dialNodes.push(h('div', { class: 'mw-kpi-strip' },
+  dialNodes.push(h('div', { class: 'mw-kpi-strip', 'data-key': 'mw-kpi-strip' },
     renderStatTile('在线宽带线路', `${onCnt} / ${lines.length}`, errCnt ? `${errCnt} 条拨号异常` : onCnt ? '线路已连接' : '暂无已确认在线的线路', errCnt ? 'danger' : onCnt ? 'ok' : 'neutral'),
-    renderStatTile('在线主出口 IP', pIp || '--', pLine ? `${pLine.logical_wan_id.toUpperCase()}${Number(pLine.uptime || 0) > 0 ? ` · 在线 ${fmtDuration(pLine.uptime)}` : ''}` : '暂无活跃线路', pIp ? 'info' : 'neutral'),
+    renderStatTile(
+      '在线主出口 IP',
+      pIp || pV6.primary || '--',
+      pLine
+        ? [
+            pLine.logical_wan_id.toUpperCase(),
+            pIp && pV6.primary ? `${pV6.prefix ? 'PD' : 'IPv6'} ${pV6.primary}` : '',
+            Number(pLine.uptime || 0) > 0 ? `在线 ${fmtDuration(pLine.uptime)}` : '',
+          ].filter(Boolean).join(' · ')
+        : '暂无活跃线路',
+      (pIp || pV6.primary) ? 'info' : 'neutral',
+    ),
     renderStatTile('物理上联与多线策略', phys.length ? phys.join(', ').toUpperCase() : '--', pol?.enabled ? '已启用多线负载均衡 / 分流' : pol?.enabled === false ? '未启用多线策略' : '策略状态未知', pol?.enabled ? 'ok' : 'info')));
 
   const errLines = lines.map((l, i) => ({ l, s: sts[i] })).filter(({ s }) => s.errors.length && !s.online);
+  const v6WarnLines = lines.filter((l) => Boolean(l?.ipv6_mode_warning));
   const inlineAlerts = [
     subRoute === 'usb' ? renderAlert('info', 'USB 移动网卡 / 手机应急共享', '插入 USB 网卡或开启手机 USB 网络共享后，点击下方「+ 新增线路」绑定 usb0（动态 IP）即可作为应急宽带。') : null,
     errLines.length
       ? renderAlert('danger', `${errLines.length} 条宽带线路拨号异常`,
           h('span', { title: errLines.map(({ l, s }) => `${l.logical_wan_id.toUpperCase()}：${s.errors[0].text}`).join(' ｜ ') },
             errLines.map(({ l, s }) => `${l.logical_wan_id.toUpperCase()}：${s.errors[0].label}`).join(' ｜ ')))
+      : null,
+    v6WarnLines.length
+      ? renderAlert('warn', 'IPv6 双栈配置告警', v6WarnLines.map((l) => l.ipv6_mode_warning).join(' ｜ '))
       : null,
   ].filter(Boolean);
 
@@ -321,10 +365,17 @@ export function renderDialSection({
       } catch (e) { ctx.store.toast(`${label}失败：${e?.message || e}`, 'danger'); }
       finally { switching.delete(name); btnNode.disabled = dis; btnNode.textContent = label; }
     };
+    const disabledLine = Boolean(st.disabled);
     const button = renderButton(label, 'btn-sm', (ev) => {
+      if (disabledLine) return;
       if (stop && name === 'wan') return openConfirmModal(ctx, { title: '停止核心接口 · WAN', summary: '停止主宽带接口将中断外网访问', confirmLabel: '确认停止', danger: true, onConfirm: () => run(ev) });
       return run(ev);
-    }, { disabled: dis || redialing.has(name) || switching.has(name) || st.pending, title: st.unknown ? '拨号状态待确认，可尝试重新启动或重拨' : null });
+    }, {
+      disabled: dis || disabledLine || redialing.has(name) || switching.has(name) || st.pending,
+      title: disabledLine
+        ? '该线路当前已停用（disabled=1），请先取消停用并保存后再启动拨号'
+        : st.unknown ? '拨号状态待确认，可尝试重新启动或重拨' : null,
+    });
     return button;
   };
 
@@ -334,7 +385,7 @@ export function renderDialSection({
     onChange: (e) => { setLogLine(e.target.value); },
   });
 
-  dialNodes.push(renderCard(
+  const dialCard = renderCard(
     mkHead(`宽带线路列表 (${lines.length})`, renderBadge(errCnt ? 'danger' : onCnt ? 'ok' : 'muted', errCnt ? `${errCnt} 异常` : `${onCnt} 在线`),
       renderButton('+ 新增线路', 'btn-primary', () => openLineModal(ctx, { mode: 'create', line: null, physPorts: phys, existingIds: allocated, onSaved: loadAll }), { disabled: dis })),
     h('div', { class: 'stack' },
@@ -342,7 +393,24 @@ export function renderDialSection({
       renderDataTable([
         { key: 'logical_wan_id', label: '线路与账号', zone: 'identity', render: (r) => h('div', { class: 'cell-stack' }, h('strong', { class: 'mono cell-title' }, r.logical_wan_id.toUpperCase()), r.username ? h('span', { class: 'mono cell-sub' }, r.username) : null) },
         { key: 'proto', label: '协议与上联口', zone: 'meta', render: (r) => h('div', { class: 'cell-stack' }, h('div', { class: 'cell-row' }, renderBadge('info', (r.proto || 'dhcp').toUpperCase()), r.vlan_id > 0 ? renderBadge('muted', `VLAN ${r.vlan_id}`) : null), h('span', { class: 'mono cell-sub' }, r.device || '--')) },
-        { key: 'ip', label: '出口 IP 地址', zone: 'metric', render: (r) => h('div', { class: 'cell-stack' }, h('span', { class: 'mono cell-title' }, lineIp(r) || '--'), Number(r.uptime || 0) > 0 ? h('span', { class: 'mono cell-sub' }, fmtDuration(r.uptime)) : r.gateway ? h('span', { class: 'mono cell-sub' }, `网关 ${r.gateway}`) : null) },
+        {
+          key: 'ip', label: '出口 IP 地址', zone: 'metric',
+          render: (r) => {
+            const v4 = lineIp(r);
+            const v6 = lineV6(r);
+            const v6Label = v6.prefix ? `PD ${v6.prefix}` : v6.addr ? `IPv6 ${v6.addr}` : '';
+            return h('div', { class: 'cell-stack' },
+              h('span', { class: 'mono cell-title' }, v4 || v6.primary || '--'),
+              v4 && v6Label
+                ? h('span', { class: 'mono cell-sub', title: v6.source ? `来源 ${v6.source}` : v6Label }, v6Label)
+                : v6.prefix && v6.addr
+                  ? h('span', { class: 'mono cell-sub', title: v6.source ? `来源 ${v6.source}` : v6.addr }, v6.addr)
+                  : null,
+              Number(r.uptime || 0) > 0
+                ? h('span', { class: 'mono cell-sub' }, fmtDuration(r.uptime))
+                : r.gateway ? h('span', { class: 'mono cell-sub' }, `网关 ${r.gateway}`) : null);
+          },
+        },
         { key: 'metric', label: '优先级', zone: 'meta', mono: true, render: (r) => `跃点 ${r.metric ?? 10}` },
         { key: 'st', label: '状态', zone: 'identity', render: (r) => { const s = resolveLineState(r, redialing.has(r.logical_wan_id)); return h('div', { class: 'cell-stack' }, renderBadge(s.tone, s.label), s.detail ? h('span', { class: `cell-sub${s.tone === 'danger' ? ' t-danger' : ''}`, title: s.errors?.[0]?.text || s.detail }, s.detail) : null); } },
         {
@@ -350,7 +418,11 @@ export function renderDialSection({
           render: (r) => {
             const st = resolveLineState(r, redialing.has(r.logical_wan_id));
             const busy = redialing.has(r.logical_wan_id);
-            const rb = renderButton(busy ? '重拨中…' : '重拨', 'btn-sm', (ev) => redial(r, ev?.currentTarget || rb.__ferroLive || rb), { disabled: dis || busy || switching.has(r.logical_wan_id) });
+            const disabledLine = Boolean(st.disabled);
+            const rb = renderButton(busy ? '重拨中…' : '重拨', 'btn-sm', (ev) => redial(r, ev?.currentTarget || rb.__ferroLive || rb), {
+              disabled: dis || disabledLine || busy || switching.has(r.logical_wan_id),
+              title: disabledLine ? '该线路当前已停用（disabled=1），请先取消停用并保存后再重拨' : null,
+            });
             return h('div', { class: 'row row-sm row-end' },
               rb, sessionButton(r, st),
               renderButton('编辑', 'btn-sm', () => openLineModal(ctx, { mode: 'edit', line: r, physPorts: phys, existingIds: ids, onSaved: loadAll }), { disabled: dis }),
@@ -369,6 +441,8 @@ export function renderDialSection({
       h('div', { class: 'spread' },
         h('span', { class: 'hint' }, dis ? '只读回放已锁定修改' : (ponOk ? '支持单光口多 VLAN 多拨、LAN 口第二宽带或 USB 应急备线并发接入' : '支持单线多 VLAN 多拨、多网口第二宽带或 USB 应急备线并发接入')),
         h('div', { class: 'row row-sm' }, logScope, renderButton('查看拨号日志', 'btn-sm', () => openDialLogModal(ctx, getLogLine()))))
-    )));
+    ));
+  dialCard.setAttribute('data-key', 'mw-dial-card');
+  dialNodes.push(dialCard);
   patchChildren(host, dialNodes);
 }

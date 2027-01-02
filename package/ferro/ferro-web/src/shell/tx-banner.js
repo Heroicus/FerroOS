@@ -32,6 +32,27 @@ export function createTxBannerController({
   let txDotEl = null;
   let txTimerEl = null;
   let txCountdownEl = null;
+  let reloadRetryTimer = null;
+  let reloadRetryCount = 0;
+  let reloadRetryKey = '';
+  let reloadWaiting = false;
+
+  const isTxReloadingErr = (err) => Boolean(
+    err && (
+      err.code === 'TX_RELOADING'
+      || (Number(err.status) === 409 && /TX_RELOADING|正在重载生效/.test(`${err.code || ''} ${err.message || ''}`))
+    )
+  );
+
+  function clearReloadRetry() {
+    if (reloadRetryTimer) {
+      clearTimeout(reloadRetryTimer);
+      reloadRetryTimer = null;
+    }
+    reloadRetryCount = 0;
+    reloadRetryKey = '';
+    reloadWaiting = false;
+  }
 
   const syncTxProgress = (rem) => {
     if (!txProgressBarEl) return;
@@ -70,6 +91,7 @@ export function createTxBannerController({
   }
 
   function resetOnLogout() {
+    clearReloadRetry();
     timer.resetAll();
     changeMetaCache.clear();
     clearDomRefs();
@@ -102,6 +124,7 @@ export function createTxBannerController({
   }
 
   function renderFailedBanner(bannerHost, tx) {
+    clearReloadRetry();
     timer.clearIdleState({ revert: false });
     const scopeLabel = formatTxDomains(tx) || '配置';
     const errTitle = tx.phase === 'reload_failed' ? `${scopeLabel}重载失败` : `${scopeLabel}回滚失败`;
@@ -152,11 +175,13 @@ export function createTxBannerController({
       return;
     }
     if (!isPending) {
+      clearReloadRetry();
       timer.clearIdleState({ revert: true });
       return;
     }
 
     const { key: checkKey, cleanTxId, cleanTxKind } = timer.syncPendingTx(rawTx, tx);
+    if (reloadRetryKey && reloadRetryKey !== checkKey) clearReloadRetry();
     const enrichedTx = mergeCachedChangeMeta(cleanTxId, tx);
     const txPayload = { tx_id: cleanTxId, ...(cleanTxKind ? { tx_kind: cleanTxKind } : {}) };
     const scopeLabel = formatTxDomains(enrichedTx) || '新配置';
@@ -226,10 +251,10 @@ export function createTxBannerController({
     const txMain = h('div', { class: 'tx-banner-main' }, modalHead, changeBox, txCountdownEl);
 
     const rollbackBtn = h('button', { type: 'button', class: 'btn btn-sm btn-danger' }, '立即回退');
-    const confirmBtn = h('button', { type: 'button', class: 'btn btn-sm btn-primary' }, '确认保留');
+    const confirmBtn = h('button', { type: 'button', class: 'btn btn-sm btn-primary' }, reloadWaiting ? '配置生效中…' : '确认保留');
     txConfirmBtnEl = confirmBtn;
     txRollbackBtnEl = rollbackBtn;
-    confirmBtn.disabled = rollbackBtn.disabled = timer.isActionInFlight() || remNow <= 0;
+    confirmBtn.disabled = rollbackBtn.disabled = timer.isActionInFlight() || reloadWaiting || remNow <= 0;
 
     const redirectLink = enrichedTx.redirect_url
       ? h('a', { class: 'btn btn-sm', href: enrichedTx.redirect_url }, '前往新管理地址 ↗')
@@ -270,52 +295,91 @@ export function createTxBannerController({
       onRelive: renderBanners,
     });
 
+    const setActionButtonsState = ({ disabled, confirmText = null }) => {
+      if (txConfirmBtnEl) {
+        txConfirmBtnEl.disabled = disabled;
+        if (confirmText !== null) txConfirmBtnEl.textContent = confirmText;
+      }
+      if (txRollbackBtnEl) txRollbackBtnEl.disabled = disabled;
+      confirmBtn.disabled = disabled;
+      if (confirmText !== null) confirmBtn.textContent = confirmText;
+      rollbackBtn.disabled = disabled;
+    };
+
     const sendTxAction = (url, okMsg, tone, errPrefix) => async () => {
-      if (timer.isActionInFlight() || timer.getRemaining() <= 0) return;
+      if (timer.isActionInFlight() || reloadWaiting || timer.getRemaining() <= 0) return;
       const isConfirm = url === '/api/tx/confirm';
       const isRollback = url === '/api/tx/rollback';
-      timer.setActionInFlight(true);
-      if (isConfirm) timer.setConfirmSucceeded(true);
-      confirmBtn.disabled = rollbackBtn.disabled = true;
-      try {
-        const res = await api.post(url, txPayload);
-        timer.setActionInFlight(false);
-        const normRes = normalizeTxPayload(res);
-        if (normRes && isTxFailed(normRes)) {
+      const retryDelaysMs = [1200, 1200, 1500];
+
+      const runOnce = async () => {
+        if (isShellDestroyed() || timer.getKey() !== checkKey || !timer.isStillAlive()) {
+          clearReloadRetry();
           if (isConfirm) timer.setConfirmSucceeded(false);
-          if (store.getState().txStatus !== normRes) store.setState({ txStatus: normRes });
-          store.toast(`${errPrefix}：${normRes.detail || normRes.phase}`, 'danger');
+          timer.setActionInFlight(false);
           return;
         }
-        if (cleanTxId) changeMetaCache.delete(cleanTxId);
-        store.toast(okMsg, tone);
-        if (isTxPending(store.getState().txStatus)) {
-          const term = normRes && !normRes.pending
-            ? normRes
-            : normalizeTxPayload({
-              tx_id: cleanTxId,
-              ...(cleanTxKind ? { tx_kind: cleanTxKind } : {}),
-              phase: isConfirm ? 'confirmed' : 'rolled_back',
-              confirmed: isConfirm,
-              rolled_back: isRollback,
-            });
-          store.setState({ txStatus: term });
+        timer.setActionInFlight(true);
+        if (isConfirm) timer.setConfirmSucceeded(true);
+        setActionButtonsState({ disabled: true, confirmText: isConfirm && reloadWaiting ? '配置生效中…' : null });
+        try {
+          const res = await api.post(url, txPayload);
+          clearReloadRetry();
+          timer.setActionInFlight(false);
+          const normRes = normalizeTxPayload(res);
+          if (normRes && isTxFailed(normRes)) {
+            if (isConfirm) timer.setConfirmSucceeded(false);
+            if (store.getState().txStatus !== normRes) store.setState({ txStatus: normRes });
+            store.toast(`${errPrefix}：${normRes.detail || normRes.phase}`, 'danger');
+            return;
+          }
+          if (cleanTxId) changeMetaCache.delete(cleanTxId);
+          store.toast(okMsg, tone);
+          if (isTxPending(store.getState().txStatus)) {
+            const term = normRes && !normRes.pending
+              ? normRes
+              : normalizeTxPayload({
+                tx_id: cleanTxId,
+                ...(cleanTxKind ? { tx_kind: cleanTxKind } : {}),
+                phase: isConfirm ? 'confirmed' : 'rolled_back',
+                confirmed: isConfirm,
+                rolled_back: isRollback,
+              });
+            store.setState({ txStatus: term });
+          }
+          try { await store.refreshTxStatus?.(); } catch (_) {}
+          if (isRollback) timer.notifyReverted();
+          else if (isConfirm && typeof window !== 'undefined' && typeof window.dispatchEvent === 'function' && typeof CustomEvent === 'function') {
+            window.dispatchEvent(new CustomEvent('ferro:tx-confirmed'));
+          }
+        } catch (err) {
+          timer.setActionInFlight(false);
+          if (isConfirm && isTxReloadingErr(err) && reloadRetryCount < retryDelaysMs.length && !isShellDestroyed() && timer.getKey() === checkKey && timer.isStillAlive()) {
+            timer.setConfirmSucceeded(false);
+            const delayMs = retryDelaysMs[reloadRetryCount];
+            reloadRetryCount += 1;
+            reloadRetryKey = checkKey;
+            reloadWaiting = true;
+            if (reloadRetryCount === 1) {
+              store.toast('配置正在重载生效中，稍候将自动完成确认…', 'info', 3000);
+            }
+            setActionButtonsState({ disabled: true, confirmText: '配置生效中…' });
+            reloadRetryTimer = setTimeout(() => {
+              reloadRetryTimer = null;
+              runOnce();
+            }, delayMs);
+            return;
+          }
+          clearReloadRetry();
+          if (isConfirm) timer.setConfirmSucceeded(false);
+          if (timer.isStillAlive()) {
+            setActionButtonsState({ disabled: false, confirmText: isConfirm ? '确认保留' : null });
+          }
+          store.toast(`${errPrefix}：${err?.message || err}`, 'danger');
         }
-        try { await store.refreshTxStatus?.(); } catch (_) {}
-        if (isRollback) timer.notifyReverted();
-        else if (isConfirm && typeof window !== 'undefined' && typeof window.dispatchEvent === 'function' && typeof CustomEvent === 'function') {
-          window.dispatchEvent(new CustomEvent('ferro:tx-confirmed'));
-        }
-      } catch (err) {
-        timer.setActionInFlight(false);
-        if (isConfirm) timer.setConfirmSucceeded(false);
-        if (timer.isStillAlive()) {
-          confirmBtn.disabled = rollbackBtn.disabled = false;
-          if (txConfirmBtnEl) txConfirmBtnEl.disabled = false;
-          if (txRollbackBtnEl) txRollbackBtnEl.disabled = false;
-        }
-        store.toast(`${errPrefix}：${err?.message || err}`, 'danger');
-      }
+      };
+
+      await runOnce();
     };
 
     confirmBtn.addEventListener('click', sendTxAction('/api/tx/confirm', '配置已确认保留并生效', 'ok', '确认失败'));
@@ -344,6 +408,7 @@ export function createTxBannerController({
     onDocVisibility: () => timer.onDocVisibility(renderBanners),
     resetOnLogout,
     destroy: () => {
+      clearReloadRetry();
       changeMetaCache.clear();
       timer.destroy();
     },

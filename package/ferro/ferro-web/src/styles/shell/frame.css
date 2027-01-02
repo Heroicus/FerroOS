@@ -55,8 +55,7 @@
   flex-direction: column;
   overflow-x: clip;
 }
-.view-host[data-enter] > .stack > :nth-child(-n+6),
-.view-host[data-enter] *:is(.home-grid, .dual-panel-grid, .grid-2, .grid-3, .grid-4, .fg-kpi-strip, .stat-grid) > * {
+.view-host[data-enter] > .stack > :nth-child(-n+6) {
   animation: forgeRise 0.18s var(--spring) backwards;
 }
 @media (min-width: 1121px) {

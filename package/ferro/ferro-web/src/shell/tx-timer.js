@@ -127,12 +127,13 @@ export function createTxTimerMachine({
       ? Math.max(0, Math.round(Number(tx.deadline_remaining_s)))
       : 90;
 
+    const totalFromTx = Number(tx.deadline_total_s || tx.rollback_timeout_s || tx.timeout_s || 0);
     if (key !== txBannerKey) {
       txBannerKey = key;
       lastSyncedTxRef = rawTx;
       txDeadlineAtMs = Date.now() + serverRem * 1000;
       txRemainingLocal = serverRem;
-      txTotalLocal = Math.max(1, Number(tx.deadline_total_s || tx.timeout_s || serverRem || 90), serverRem);
+      txTotalLocal = Math.max(1, totalFromTx || serverRem || 90, serverRem);
       txExpireRefreshSent = false;
       txPendingWaitUsed = false;
       txActionInFlight = false;
@@ -142,6 +143,7 @@ export function createTxTimerMachine({
       if (!txExpireRefreshSent) {
         txDeadlineAtMs = Date.now() + serverRem * 1000;
         txRemainingLocal = serverRem;
+        if (totalFromTx > txTotalLocal) txTotalLocal = totalFromTx;
         if (serverRem > txTotalLocal) txTotalLocal = serverRem;
       }
     } else {

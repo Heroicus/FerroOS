@@ -42,7 +42,7 @@ export async function renderIptvTab(ctx) {
   wrap._sseBusy = () => localDirty || busyOps > 0;
 
   let disposed = false, unsubSse = null;
-  let links = new Map(), linksSeq = 0, drawLiveLinks = null;
+  let links = new Map(), linksSeq = 0, drawLiveLinks = null, patchLiveDialStatus = null;
   let poll = null, polling = false;
   const live = () => !disposed && !dis && !ctx.store?.getState?.()?.livePaused && !isUserBusyIn(null, ctx);
   const updateLinks = (rows) => {
@@ -57,6 +57,9 @@ export async function renderIptvTab(ctx) {
       if (!live()) return;
       if (Array.isArray(payload?.lan_port_status)) {
         updateLinks(payload.lan_port_status);
+      }
+      if (payload && typeof payload === 'object') {
+        patchLiveDialStatus?.(payload);
         if (configSignature(payload) === lastSig) return;
       }
       if (isUserBusyIn(wrap, ctx)) return;
@@ -69,6 +72,7 @@ export async function renderIptvTab(ctx) {
     disposed = true;
     ++renderId;
     drawLiveLinks = null;
+    patchLiveDialStatus = null;
     if (poll !== null) window.clearInterval(poll);
     if (typeof unsubSse === 'function') {
       try { unsubSse(); } catch (_) {}
@@ -91,7 +95,12 @@ export async function renderIptvTab(ctx) {
     const iptv = iptvRes.value || {};
     const wm = modeRes.status === 'fulfilled' ? modeRes.value : null;
     if (seq === linksSeq) links = portLinks(iptv.lan_port_status);
-    lastSig = configSignature(iptv);
+    const nextSig = configSignature(iptv);
+    if (silent && nextSig === lastSig && wrap.firstChild) {
+      patchLiveDialStatus?.(iptv);
+      return;
+    }
+    lastSig = nextSig;
     localDirty = false;
     clearEl(wrap);
 
@@ -229,15 +238,25 @@ export async function renderIptvTab(ctx) {
     for (const chk of [enChk, igmpChk, msdChk, omcChk]) chk.addEventListener('change', syncAllUi);
     syncAllUi();
 
-    const dialProtoLabel = initAuthType === 'pppoe' || String(iptv.ipoe_proto || '').toLowerCase() === 'pppoe' ? 'PPPoE' : 'IPoE';
-    const dialBadge = (() => {
-      if (!routerDialActive) return null;
-      const b = iptv.ipoe_up
-        ? renderBadge('ok', `${dialProtoLabel} 已连通${iptv.ipoe_ip ? ` · ${iptv.ipoe_ip}` : ''}`)
-        : renderBadge('warn', '专网连接建立中');
-      if (iptv.ipoe_gw || iptv.ipoe_dev) b.title = [iptv.ipoe_gw && `网关 ${iptv.ipoe_gw}`, iptv.ipoe_dev && `接口 ${iptv.ipoe_dev}`].filter(Boolean).join(' · ');
-      return b;
-    })();
+    const dialBadgeSlot = h('span', { class: 'row-xs' });
+    const opt121Slot = h('span', { class: 'row-xs' });
+    const syncDialStatus = (snap) => {
+      const s = snap || iptv;
+      const protoLbl = initAuthType === 'pppoe' || String(s.ipoe_proto || '').toLowerCase() === 'pppoe' ? 'PPPoE' : 'IPoE';
+      if (routerDialActive) {
+        const b = s.ipoe_up
+          ? renderBadge('ok', `${protoLbl} 已连通${s.ipoe_ip ? ` · ${s.ipoe_ip}` : ''}`)
+          : renderBadge('warn', '专网连接建立中');
+        if (s.ipoe_gw || s.ipoe_dev) b.title = [s.ipoe_gw && `网关 ${s.ipoe_gw}`, s.ipoe_dev && `接口 ${s.ipoe_dev}`].filter(Boolean).join(' · ');
+        patchChildren(dialBadgeSlot, [b]);
+      } else {
+        patchChildren(dialBadgeSlot, []);
+      }
+      const routesCnt = Number(s.opt121_routes || 0);
+      patchChildren(opt121Slot, routerDialActive && routesCnt > 0 ? [renderBadge('info', `专网路由 ${routesCnt} 条`)] : []);
+    };
+    syncDialStatus(iptv);
+    patchLiveDialStatus = syncDialStatus;
 
     const errHost = h('div', null);
     const saveBtn = h('button', { type: 'submit', class: 'btn btn-primary', disabled: dis }, '保存并应用专网配置');
@@ -262,12 +281,12 @@ export async function renderIptvTab(ctx) {
     const topHeroCard = renderCard(
       mkHead('IPTV 电视专网与组播流媒体',
         renderBadge(iptv.enabled ? 'ok' : 'muted', iptv.enabled ? `运行中 · VLAN ${iptv.vlan_id || '--'}` : '未启用', Boolean(iptv.enabled)),
-        h('div', { class: 'row' }, dialBadge, renewBtn)),
+        h('div', { class: 'row' }, dialBadgeSlot, renewBtn)),
       h('div', { class: 'stack' },
         h('div', { class: 'iptv-applied-bar' },
           h('strong', { class: 't-caption' }, '当前已生效运行态'),
           h('div', { class: 'iptv-applied-badges' },
-            routerDialActive && Number(iptv.opt121_routes || 0) > 0 ? renderBadge('info', `专网路由 ${Number(iptv.opt121_routes)} 条`) : null,
+            opt121Slot,
             renderBadge(iptv.msd_enabled ? 'info' : 'muted', iptv.msd_enabled ? '单播转推已启用' : '单播转推未启用'),
             renderBadge(iptv.omcproxy_enabled ? 'info' : 'muted', iptv.omcproxy_enabled ? '组播代理已启用' : '组播代理未启用'))),
         renderSwitchRow('启用 IPTV 电视专网通道', '开启后建立独立光路电视通道，关闭后所有机顶盒网口自动恢复为普通局域网口', enChk),

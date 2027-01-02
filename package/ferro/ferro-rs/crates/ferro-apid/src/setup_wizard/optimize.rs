@@ -49,6 +49,19 @@ pub(super) fn qos_profile_plan(
     (down_kbps, up_kbps, autorate, "smart", "auto")
 }
 
+const BALANCED_5G_TXPOWER_DBM: u32 = 24;
+
+fn is_passive_high_power_5g_board(board: &BoardCapabilities) -> bool {
+    board.has_wifi && board.is_zte() && board.supports_mt7996_wifi7()
+}
+
+fn is_txpower_unset_or_auto(raw: Option<&str>) -> bool {
+    match raw.map(str::trim) {
+        None | Some("") => true,
+        Some(v) => v.eq_ignore_ascii_case("auto"),
+    }
+}
+
 /// Planned UCI mutations and resolved metadata for Step 4 Wi-Fi optimization.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct WifiOptimizePlan {
@@ -57,6 +70,7 @@ pub(super) struct WifiOptimizePlan {
     pub(super) radio_uci_dirty: bool,
     pub(super) pinned_5g_ch: Option<&'static str>,
     pub(super) pinned_2g_ch: Option<&'static str>,
+    pub(super) balanced_5g_txpower_applied: bool,
 }
 
 fn is_valid_eht_htmode(ht: &str) -> bool {
@@ -69,10 +83,13 @@ fn is_valid_eht_htmode(ht: &str) -> bool {
 /// Build Step 4 `wifi-device` + primary AP UCI edits using `resolve_primary_wifi_targets`.
 ///
 /// - Always plans `wifi-device` radio optimizations (existing 160 MHz stays EHT160/36-or-44;
-///   otherwise UNII-3 countries CN/HK/US/TW/AU/SG recommend EHT80/ch149, with safe fixed
-///   channels, country, `disabled=0`, and MLO-bound radios kept in EHT mode) even when
-///   `toggle_mlo_target` is `Some(_)`, so `zte-wifi7 set-mlo` sees the updated radio config.
+///   otherwise UNII-3 countries CN/HK/US/TW/AU/SG recommend EHT80/ch149 with thermal-balanced
+///   `24 dBm` default when `txpower` is unset/auto, safe fixed channels, country, `disabled=0`,
+///   and MLO-bound radios kept in EHT mode) even when `toggle_mlo_target` is `Some(_)`, so
+///   `zte-wifi7 set-mlo` sees the updated radio config.
+/// - Preserves any explicit user `txpower` (e.g. `28` dBm wall-penetration mode) untouched.
 /// - Refuses simultaneous SSID/key edits during an MLO topology toggle without mutating UCI.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn plan_wifi_optimize_ops(
     wifi_uci: &[UciSection],
@@ -88,6 +105,41 @@ pub(super) fn plan_wifi_optimize_ops(
     wifi_ssid: &str,
     wifi_password: &str,
     toggle_mlo_target: Option<bool>,
+) -> Result<WifiOptimizePlan, String> {
+    plan_wifi_optimize_ops_with_power(
+        wifi_uci,
+        r5_name,
+        r2_name,
+        before_5g_htmode,
+        before_5g_disabled,
+        before_2g_disabled,
+        preserve_country,
+        target_country,
+        init_pinned_5g_ch,
+        init_pinned_2g_ch,
+        wifi_ssid,
+        wifi_password,
+        toggle_mlo_target,
+        true,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn plan_wifi_optimize_ops_with_power(
+    wifi_uci: &[UciSection],
+    r5_name: &str,
+    r2_name: &str,
+    before_5g_htmode: &str,
+    before_5g_disabled: bool,
+    before_2g_disabled: bool,
+    preserve_country: bool,
+    target_country: &str,
+    init_pinned_5g_ch: Option<&'static str>,
+    init_pinned_2g_ch: Option<&'static str>,
+    wifi_ssid: &str,
+    wifi_password: &str,
+    toggle_mlo_target: Option<bool>,
+    apply_balanced_5g_txpower: bool,
 ) -> Result<WifiOptimizePlan, String> {
     let editing_creds = !wifi_ssid.is_empty() || !wifi_password.is_empty();
     if toggle_mlo_target.is_some() && editing_creds {
@@ -144,6 +196,7 @@ pub(super) fn plan_wifi_optimize_ops(
 
     let mut uci_sets: Vec<(String, String, bool)> = Vec::new();
     let mut radio_uci_dirty = false;
+    let mut balanced_5g_txpower_applied = false;
 
     if r5_sec.is_some() || wifi_uci.is_empty() {
         uci_sets.push((
@@ -165,6 +218,27 @@ pub(super) fn plan_wifi_optimize_ops(
                 target_country.to_string(),
                 false,
             ));
+            radio_uci_dirty = true;
+        }
+        let eff_5g_ch_num = pinned_5g_ch
+            .or_else(|| r5_sec.and_then(|s| s.opt("channel")))
+            .and_then(|s| s.trim().parse::<u32>().ok());
+        let max_5g_pwr = crate::domains_net::max_txpower_dbm(
+            "5g",
+            target_country,
+            eff_5g_ch_num,
+            target_5g_htmode,
+        );
+        if apply_balanced_5g_txpower
+            && is_txpower_unset_or_auto(r5_sec.and_then(|s| s.opt("txpower")))
+            && max_5g_pwr > BALANCED_5G_TXPOWER_DBM
+        {
+            uci_sets.push((
+                format!("wireless.{r5_name}.txpower"),
+                BALANCED_5G_TXPOWER_DBM.to_string(),
+                false,
+            ));
+            balanced_5g_txpower_applied = true;
             radio_uci_dirty = true;
         }
         uci_sets.push((format!("wireless.{r5_name}.disabled"), "0".to_string(), false));
@@ -268,6 +342,7 @@ pub(super) fn plan_wifi_optimize_ops(
         radio_uci_dirty,
         pinned_5g_ch,
         pinned_2g_ch,
+        balanced_5g_txpower_applied,
     })
 }
 
@@ -490,11 +565,12 @@ pub fn handle_setup_optimize(
     let qos_optimize = extract_bool_flex(body, "qos_optimize").unwrap_or(true);
     let wifi_optimize = extract_bool_flex(body, "wifi_optimize").unwrap_or(true);
     let wifi_mlo = extract_bool_flex(body, "wifi_mlo").unwrap_or(true);
+    let wifi_full_power = extract_bool_flex(body, "wifi_full_power").unwrap_or(false);
     let dns_optimize = extract_bool_flex(body, "dns_optimize").unwrap_or(true);
     let dns_override = extract_bool_flex(body, "dns_override").unwrap_or(false);
 
     // 2. Capture pre-optimization audit state
-    let before_cur = collect_audit_current(sysroot);
+    let before_cur = collect_audit_current(sysroot, board);
     let before_report = evaluate_audit_for_board(&before_cur, board);
 
     if wan_action == WanAction::Pppoe
@@ -570,8 +646,8 @@ pub fn handle_setup_optimize(
                                 && s.get("device").or_else(|| s.get("ifname")) == Some("@wan")
                         });
                         let cur_v6 = net_pkg.get("wan", "ipv6").unwrap_or("").trim();
-                        if has_wan6 && (cur_v6.is_empty() || cur_v6.eq_ignore_ascii_case("auto")) {
-                            uci_set_live("network.wan.ipv6", "1", false)?;
+                        if let Some(target_v6) = desired_pppoe_wan_ipv6(has_wan6, cur_v6) {
+                            uci_set_live("network.wan.ipv6", target_v6, false)?;
                         }
                     }
                     if !pppoe_user.is_empty() {
@@ -1011,9 +1087,38 @@ pub fn handle_setup_optimize(
             qos_profile_plan(profile, eff_down_mbps, eff_up_mbps);
         let target_cc = "bbr";
 
+        // The SQM stack is an optional package (`sqm-npu` + `/usr/sbin/sqm-npu-ctl` on ZTE,
+        // or `/etc/config/sqm` on generic OpenWrt boards). Boards without it (e.g. Realtek
+        // Taurus PT1570-R10) have no `/etc/config/sqm-npu` or `/etc/config/sqm` at all, so
+        // `uci set sqm-npu.wan=wan` fails with "Entry not found" or the step is reported as
+        // applied even though there is nothing to configure.
+        let sqm_stack_present = live
+            && if board.is_zte() {
+                Path::new("/etc/init.d/sqm-npu").exists()
+                    || Path::new("/usr/sbin/sqm-npu-ctl").exists()
+                    || Path::new("/etc/config/sqm-npu").exists()
+            } else {
+                Path::new("/etc/config/sqm").exists()
+            };
+
         let mut ok = true;
         let mut err_msg = String::new();
-        if live {
+        // The `skipped` branch below already records the step; the shared success
+        // block must not then report the same step as `applied` on top of it.
+        let mut qos_skipped = false;
+        if live && !sqm_stack_present {
+            qos_skipped = true;
+            steps.push(OptimizeStep {
+                id: "qos",
+                title: "智能流控 QoS 与拥塞控制",
+                status: "skipped",
+                detail: if board.is_zte() {
+                    "本机未安装 sqm-npu 流控组件（无 /etc/init.d/sqm-npu 与 sqm-npu-ctl），已跳过 SQM 配置".to_string()
+                } else {
+                    "本机未安装 sqm 流控组件（无 /etc/config/sqm），已跳过 SQM 配置".to_string()
+                },
+            });
+        } else if live {
             let res = (|| -> Result<(), String> {
                 if board.is_zte() {
                     uci_set_live("sqm-npu.wan", "wan", false)?;
@@ -1079,7 +1184,9 @@ pub fn handle_setup_optimize(
             }
         }
 
-        if ok {
+        if qos_skipped {
+            // Recorded as `skipped` above -- nothing to project or apply.
+        } else if ok {
             projected.has_sqm_uci = true;
             projected.sqm_enabled = true;
             projected.down_mbps = (target_down_kbps / 1000).max(1);
@@ -1178,6 +1285,9 @@ pub fn handle_setup_optimize(
         );
         let mut pinned_2g_ch: Option<&'static str> =
             resolve_safe_fixed_channel("2g", "EHT20", &before_cur.wifi_2g_channel);
+        let apply_balanced_5g_txpower =
+            is_passive_high_power_5g_board(board) && !wifi_full_power;
+        let mut balanced_5g_txpower_applied = false;
 
         if live {
             let mlo_topo_on = effective_mlo_topology_on(&before_cur);
@@ -1196,7 +1306,7 @@ pub fn handle_setup_optimize(
                 ok = false;
                 err_msg = "切换 Wi-Fi 7 MLO 拓扑期间无法同时修改 Wi-Fi 名称或密码，请先完成 MLO 切换后再单独修改".to_string();
             } else {
-                // Commit wifi-device edits (target EHT mode / safe channels / country / disabled=0) under
+                // Commit wifi-device edits (target EHT mode / safe channels / country / disabled=0 / balanced 5G txpower) under
                 // WIFI7_LOCK_PATH and drop the lock before invoking `zte-wifi7 set-mlo`.
                 let res = (|| -> Result<WifiOptimizePlan, String> {
                     let _wifi_lock = crate::domains_net::try_lock_wifi_write(
@@ -1204,7 +1314,7 @@ pub fn handle_setup_optimize(
                         250,
                     )?;
                     let wifi_uci = parse_uci_file(Path::new("/etc/config/wireless"));
-                    let plan = plan_wifi_optimize_ops(
+                    let plan = plan_wifi_optimize_ops_with_power(
                         &wifi_uci,
                         &r5_name,
                         &r2_name,
@@ -1218,6 +1328,7 @@ pub fn handle_setup_optimize(
                         &wifi_ssid,
                         &wifi_password,
                         toggle_mlo_target,
+                        apply_balanced_5g_txpower,
                     )?;
                     for (key, val, sensitive) in &plan.uci_sets {
                         uci_set_live(key, val, *sensitive)?;
@@ -1231,6 +1342,7 @@ pub fn handle_setup_optimize(
                     Ok(plan) => {
                         pinned_5g_ch = plan.pinned_5g_ch;
                         pinned_2g_ch = plan.pinned_2g_ch;
+                        balanced_5g_txpower_applied = plan.balanced_5g_txpower_applied;
                         wifi_radio_uci_dirty = plan.radio_uci_dirty;
                         wifi_reload_plan = select_wifi_reload_plan(
                             has_wifi7_bin,
@@ -1246,6 +1358,30 @@ pub fn handle_setup_optimize(
                     }
                 }
             }
+        } else if apply_balanced_5g_txpower {
+            let wifi_uci = parse_uci_file(&crate::snapshot::resolve_in_sysroot(
+                sysroot,
+                "/etc/config/wireless",
+            ));
+            let r5_sec = wifi_uci
+                .iter()
+                .find(|s| s.stype == "wifi-device" && s.name == r5_name);
+            let eff_5g_ch_num = pinned_5g_ch
+                .or_else(|| r5_sec.and_then(|s| s.opt("channel")))
+                .or_else(|| {
+                    (!before_cur.wifi_5g_configured_channel.is_empty())
+                        .then_some(before_cur.wifi_5g_configured_channel.as_str())
+                })
+                .and_then(|s| s.trim().parse::<u32>().ok());
+            let max_5g_pwr = crate::domains_net::max_txpower_dbm(
+                "5g",
+                &target_country,
+                eff_5g_ch_num,
+                target_5g_htmode,
+            );
+            balanced_5g_txpower_applied = is_txpower_unset_or_auto(
+                r5_sec.and_then(|s| s.opt("txpower")),
+            ) && max_5g_pwr > BALANCED_5G_TXPOWER_DBM;
         }
 
         if ok {
@@ -1281,7 +1417,7 @@ pub fn handle_setup_optimize(
                 if preserve_country {
                     format!("5GHz 已设为 {wifi5_target_desc}，保留高功率地区码 {target_country}")
                 } else {
-                    format!("5GHz 已设为 {wifi5_target_desc} + 地区码 {target_country} 满功率")
+                    format!("5GHz 已设为 {wifi5_target_desc} + 地区码 {target_country}")
                 },
                 if preserve_country {
                     format!("2.4GHz 已启用并保留地区码 {target_country}")
@@ -1289,6 +1425,12 @@ pub fn handle_setup_optimize(
                     format!("2.4GHz 已启用并设为 {target_country}")
                 },
             ];
+            if balanced_5g_txpower_applied {
+                radio_parts.push(
+                    "5GHz 发射功率已设为 24 dBm（温控均衡，可在无线设置切至 28 dBm 穿墙满功率）"
+                        .to_string(),
+                );
+            }
             if let Some(safe_ch5) = pinned_5g_ch {
                 radio_parts.push(format!("5GHz 信道已固定为安全非 DFS 信道 {safe_ch5}"));
             }
@@ -1575,7 +1717,7 @@ pub fn handle_setup_optimize(
     }
 
     let after_report = if live {
-        let refreshed = collect_audit_current(None);
+        let refreshed = collect_audit_current(None, board);
         evaluate_audit_for_board(&refreshed, board)
     } else {
         evaluate_audit_for_board(&projected, board)
@@ -1664,4 +1806,236 @@ pub fn handle_setup_optimize(
     // Always return 200 with structured `{ ok, failed_count, steps }` so the UI can render
     // exact per-step execution receipts even when a single live step reports failure.
     HttpResponse::json(200, w.into_string())
+}
+
+#[cfg(test)]
+mod wifi_power_balance_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static OPT_PWR_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    fn temp_opt_dir(tag: &str) -> std::path::PathBuf {
+        let id = OPT_PWR_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "ferro-setup-pwr-{tag}-{}-{id}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("etc/config")).unwrap();
+        dir
+    }
+
+    fn post_req(body: &str) -> HttpRequest {
+        HttpRequest {
+            method: "POST".to_string(),
+            target: "/api/system/setup/optimize".to_string(),
+            path: "/api/system/setup/optimize".to_string(),
+            query: String::new(),
+            headers: std::collections::BTreeMap::new(),
+            body: body.as_bytes().to_vec(),
+        }
+    }
+
+    #[test]
+    fn setup_optimize_sets_balanced_24_dbm_on_ch149_and_preserves_explicit_28_or_low_cap_channels() {
+        // 1. Unset txpower moving to CN ch149 @ EHT80 -> lands balanced 24 dBm
+        let uci_unset = crate::domains_net::parse_uci_str(
+            "config wifi-device 'radio0'\n\toption band '2g'\n\toption channel '6'\n\toption htmode 'EHT20'\n\toption country 'CN'\n\n\
+             config wifi-device 'radio1'\n\toption band '5g'\n\toption channel '44'\n\toption htmode 'EHT80'\n\toption country 'CN'\n",
+        );
+        let plan_unset = plan_wifi_optimize_ops(
+            &uci_unset,
+            "radio1",
+            "radio0",
+            "EHT80",
+            false,
+            false,
+            true,
+            "CN",
+            Some("149"),
+            None,
+            "",
+            "",
+            None,
+        )
+        .unwrap();
+        assert!(plan_unset.balanced_5g_txpower_applied);
+        assert!(plan_unset
+            .uci_sets
+            .iter()
+            .any(|(k, v, _)| k == "wireless.radio1.channel" && v == "149"));
+        assert!(plan_unset
+            .uci_sets
+            .iter()
+            .any(|(k, v, _)| k == "wireless.radio1.txpower" && v == "24"));
+
+        // 2. Explicit txpower='28' is NEVER overwritten by setup optimize
+        let uci_explicit28 = crate::domains_net::parse_uci_str(
+            "config wifi-device 'radio0'\n\toption band '2g'\n\toption channel '6'\n\toption htmode 'EHT20'\n\toption country 'CN'\n\n\
+             config wifi-device 'radio1'\n\toption band '5g'\n\toption channel '44'\n\toption htmode 'EHT80'\n\toption country 'CN'\n\toption txpower '28'\n",
+        );
+        let plan_keep28 = plan_wifi_optimize_ops(
+            &uci_explicit28,
+            "radio1",
+            "radio0",
+            "EHT80",
+            false,
+            false,
+            true,
+            "CN",
+            Some("149"),
+            None,
+            "",
+            "",
+            None,
+        )
+        .unwrap();
+        assert!(!plan_keep28.balanced_5g_txpower_applied);
+        assert!(
+            !plan_keep28
+                .uci_sets
+                .iter()
+                .any(|(k, _, _)| k == "wireless.radio1.txpower"),
+            "explicit 28 dBm must not be overwritten: {:?}",
+            plan_keep28.uci_sets
+        );
+
+        // 3. Explicit full-power opt-in (`apply_balanced_5g_txpower=false`) does NOT force 24 dBm
+        let plan_full = plan_wifi_optimize_ops_with_power(
+            &uci_unset,
+            "radio1",
+            "radio0",
+            "EHT80",
+            false,
+            false,
+            true,
+            "CN",
+            Some("149"),
+            None,
+            "",
+            "",
+            None,
+            false,
+        )
+        .unwrap();
+        assert!(!plan_full.balanced_5g_txpower_applied);
+        assert!(!plan_full
+            .uci_sets
+            .iter()
+            .any(|(k, _, _)| k == "wireless.radio1.txpower"));
+
+        // 4. CN EHT160 on ch36 (regdb cap 20 dBm <= 24) must NOT emit out-of-range 24 dBm
+        let uci_160 = crate::domains_net::parse_uci_str(
+            "config wifi-device 'radio1'\n\toption band '5g'\n\toption channel '36'\n\toption htmode 'EHT160'\n\toption country 'CN'\n",
+        );
+        let plan_160 = plan_wifi_optimize_ops(
+            &uci_160,
+            "radio1",
+            "radio0",
+            "EHT160",
+            false,
+            false,
+            true,
+            "CN",
+            None,
+            None,
+            "",
+            "",
+            None,
+        )
+        .unwrap();
+        assert!(!plan_160.balanced_5g_txpower_applied);
+        assert!(!plan_160
+            .uci_sets
+            .iter()
+            .any(|(k, _, _)| k == "wireless.radio1.txpower"));
+
+        // 5. End-to-end handler: G100S default reports 24 dBm thermal balance; wifi_full_power=true or BPI-R4 skips it
+        let dir = temp_opt_dir("g100s");
+        let tx = dir.join("tx");
+        fs::create_dir_all(&tx).unwrap();
+        fs::write(
+            dir.join("etc/config/wireless"),
+            "config wifi-device 'radio0'\n\toption band '2g'\n\toption channel '6'\n\toption htmode 'EHT20'\n\toption country 'CN'\n\n\
+             config wifi-device 'radio1'\n\toption band '5g'\n\toption channel '44'\n\toption htmode 'EHT80'\n\toption country 'CN'\n",
+        )
+        .unwrap();
+
+        let g100s = BoardCapabilities::g100s_17n3();
+        let resp_bal = handle_setup_optimize(
+            &post_req(r#"{"profile":"balanced","wifi_optimize":true,"hw_offload_optimize":false,"qos_optimize":false,"dns_optimize":false}"#),
+            Some(&dir),
+            &tx,
+            &g100s,
+            "req-bal",
+        );
+        assert_eq!(resp_bal.status, 200);
+        let body_bal = String::from_utf8(resp_bal.body).unwrap();
+        assert!(body_bal.contains("24 dBm（温控均衡"), "{body_bal}");
+
+        let resp_full = handle_setup_optimize(
+            &post_req(r#"{"profile":"max_speed","wifi_optimize":true,"wifi_full_power":true,"hw_offload_optimize":false,"qos_optimize":false,"dns_optimize":false}"#),
+            Some(&dir),
+            &tx,
+            &g100s,
+            "req-full",
+        );
+        assert_eq!(resp_full.status, 200);
+        let body_full = String::from_utf8(resp_full.body).unwrap();
+        assert!(!body_full.contains("24 dBm（温控均衡"), "{body_full}");
+
+        let bpi = BoardCapabilities::bpi_r4();
+        let resp_bpi = handle_setup_optimize(
+            &post_req(r#"{"profile":"balanced","wifi_optimize":true,"hw_offload_optimize":false,"qos_optimize":false,"dns_optimize":false}"#),
+            Some(&dir),
+            &tx,
+            &bpi,
+            "req-bpi",
+        );
+        assert_eq!(resp_bpi.status, 200);
+        let body_bpi = String::from_utf8(resp_bpi.body).unwrap();
+        assert!(!body_bpi.contains("24 dBm（温控均衡"), "{body_bpi}");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn issue69_desired_pppoe_wan_ipv6_respects_openwrt_ppp_sh_autoipv6_semantics() {
+        // With active static `wan6` companion -> normalize empty/auto to '1' to prevent dual odhcp6c
+        assert_eq!(desired_pppoe_wan_ipv6(true, ""), Some("1"));
+        assert_eq!(desired_pppoe_wan_ipv6(true, "auto"), Some("1"));
+        assert_eq!(desired_pppoe_wan_ipv6(true, "1"), None);
+        assert_eq!(desired_pppoe_wan_ipv6(true, "0"), None);
+
+        // Without static `wan6` companion -> MUST write 'auto' (never '1') so ppp.sh sets AUTOIPV6=1
+        assert_eq!(desired_pppoe_wan_ipv6(false, ""), Some("auto"));
+        assert_eq!(desired_pppoe_wan_ipv6(false, "1"), Some("auto"));
+        assert_eq!(desired_pppoe_wan_ipv6(false, "auto"), None);
+        assert_eq!(desired_pppoe_wan_ipv6(false, "0"), None);
+    }
+}
+
+/// Determine the desired `network.wan.ipv6` UCI option when configuring PPPoE in setup wizard:
+/// - Explicit opt-out `'0'` is always preserved.
+/// - When an active static `@wan` `dhcpv6` companion (`wan6`) exists, empty/`'auto'` -> `'1'`
+///   to avoid dual-`odhcp6c` conflict.
+/// - When NO static companion exists, empty or stale `'1'` -> `'auto'` so OpenWrt
+///   `/lib/netifd/proto/ppp.sh` enables `AUTOIPV6=1` and spawns `wan_6` for DHCPv6-PD.
+pub(super) fn desired_pppoe_wan_ipv6(has_wan6: bool, cur_v6: &str) -> Option<&'static str> {
+    let cur = cur_v6.trim();
+    if cur == "0" {
+        return None;
+    }
+    if has_wan6 {
+        if cur.is_empty() || cur.eq_ignore_ascii_case("auto") {
+            Some("1")
+        } else {
+            None
+        }
+    } else if cur.is_empty() || cur == "1" {
+        Some("auto")
+    } else {
+        None
+    }
 }

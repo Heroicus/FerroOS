@@ -110,6 +110,12 @@ async function bootstrap() {
     store.setState({ route: parseHash(location.hash) });
   });
 
+  window.addEventListener('online', () => {
+    if (!store.getState().auth.authenticated) return;
+    refreshTxStatus();
+    if (!sse?.isConnected?.()) sse?.connect?.();
+  });
+
   mountAppShell({
     rootEl,
     store,

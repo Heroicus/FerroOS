@@ -813,11 +813,17 @@ fn render_raw_notrack_lines(
     lines
 }
 
-fn render_cn_dns_bypass_line(cfg: &IpsecGwConfig) -> Option<String> {
-    match parse_single_ip(&cfg.cn_dns, "cn_dns").ok()? {
-        IpAddr::V4(v4) => Some(format!("        ip daddr {v4} return")),
-        IpAddr::V6(v6) => Some(format!("        ip6 daddr {v6} return")),
+fn render_cn_dns_bypass_lines(cfg: &IpsecGwConfig) -> Vec<String> {
+    let mut lines = Vec::new();
+    for ns in &cfg.cn_dns {
+        if let Ok(ip) = parse_single_ip(ns, "cn_dns") {
+            match ip {
+                IpAddr::V4(v4) => lines.push(format!("        ip daddr {v4} return")),
+                IpAddr::V6(v6) => lines.push(format!("        ip6 daddr {v6} return")),
+            }
+        }
     }
+    lines
 }
 
 /// Render the full managed `table inet ipsec_gw` ruleset honoring every UCI option:
@@ -953,7 +959,7 @@ pub fn render_managed_nft_ruleset(
     }
     if is_global {
         // Belt-and-suspenders: never route domestic CN DNS into xfrm0 in global mode.
-        if let Some(cn_line) = render_cn_dns_bypass_line(cfg) {
+        for cn_line in render_cn_dns_bypass_lines(cfg) {
             out.push_str(&cn_line);
             out.push('\n');
         }
@@ -1021,10 +1027,10 @@ pub fn render_custom_nft_ruleset(
     let remote_lines = render_remote_bypass_lines(remotes_v4, remotes_v6);
     let raw_pre_lines = render_raw_notrack_lines(remotes_v4, remotes_v6, "saddr", "udp dport 4500");
     let raw_out_lines = render_raw_notrack_lines(remotes_v4, remotes_v6, "daddr", "udp sport 4500");
-    let cn_dns_line = if is_global {
-        render_cn_dns_bypass_line(cfg)
+    let cn_dns_lines = if is_global {
+        render_cn_dns_bypass_lines(cfg)
     } else {
-        None
+        Vec::new()
     };
 
     let mut current_chain: Option<String> = None;
@@ -1073,7 +1079,7 @@ pub fn render_custom_nft_ruleset(
                             out.push(rl.clone());
                         }
                         if chain == "output" {
-                            if let Some(ref cn) = cn_dns_line {
+                            for cn in &cn_dns_lines {
                                 out.push(cn.clone());
                             }
                         }

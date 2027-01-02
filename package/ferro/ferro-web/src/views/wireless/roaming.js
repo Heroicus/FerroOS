@@ -53,6 +53,7 @@ export async function renderRoamingTab(ctx, opts = {}) {
   let roamDirty = false, tuningDirty = false;
   let busyOps = 0, roamRev = 0, tuningRev = 0;
   let roamReqSeq = 0, tuningReqSeq = 0;
+  let lastRoamSig = '', lastTuningSig = '';
   let disposed = false;
 
   const markRoamDirty = () => { roamDirty = true; ++roamRev; };
@@ -70,6 +71,16 @@ export async function renderRoamingTab(ctx, opts = {}) {
       loadAll(true);
     });
   }
+  const onTxSettled = () => {
+    if (disposed || wrap._sseBusy()) return;
+    lastRoamSig = '';
+    lastTuningSig = '';
+    loadAll(false);
+  };
+  if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+    window.addEventListener('ferro:tx-confirmed', onTxSettled);
+    window.addEventListener('ferro:tx-reverted', onTxSettled);
+  }
   wrap._cleanup = () => {
     disposed = true;
     ++roamReqSeq;
@@ -78,52 +89,98 @@ export async function renderRoamingTab(ctx, opts = {}) {
       try { unsubSse(); } catch (_) {}
       unsubSse = null;
     }
+    if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
+      window.removeEventListener('ferro:tx-confirmed', onTxSettled);
+      window.removeEventListener('ferro:tx-reverted', onTxSettled);
+    }
   };
 
   function paintRoamCard(roamRes, radioData, smartData, silent) {
     if (roamRes.status === 'rejected') {
       if (!silent || !roamHost.firstChild) {
+        lastRoamSig = '';
         const err = roamRes.reason;
-        patchChildren(roamHost, [renderAlert(
+        clearEl(roamHost);
+        roamHost.appendChild(renderAlert(
           'danger',
           '无法读取无缝漫游设置',
           h('div', { class: 'spread', style: { gap: '10px', flexWrap: 'wrap', marginTop: '6px' } },
             h('span', null, String(err?.message || err)),
             h('button', { type: 'button', class: 'btn btn-sm', onClick: () => loadRoamOnly() }, '重试'))
-        )]);
+        ));
       }
       return;
     }
+    const roNow = isReplay();
+    const d = roamRes.value || {};
+    const mloSig = Boolean(d.mlo_active || smartData?.mlo_active || radioData?.wifi7_live?.mlo?.active || radioData?.mlo_enabled);
+    const smartLb = smartData?.load_balance || smartData || null;
+    const nextSig = JSON.stringify([
+      roNow,
+      Boolean(d.enabled),
+      d.profile || '',
+      d.roam_rssi_5g ?? d.roam_rssi_threshold ?? '',
+      d.roam_rssi_2g ?? '',
+      Boolean(d.ieee80211k),
+      Boolean(d.bss_transition ?? d.ieee80211v),
+      Boolean(d.ieee80211r),
+      d.roam_11r_mode || '',
+      mloSig,
+      Boolean(smartLb?.mld_band_steering ?? smartData?.mld_band_steering ?? false),
+      d.fdb_evict_enabled ?? null,
+      d.auto_disassoc_imminent ?? null,
+      d.local_mode ?? null,
+    ]);
+    if (silent && nextSig === lastRoamSig && roamHost.firstChild) return;
+    lastRoamSig = nextSig;
     roamDirty = false;
-    patchChildren(roamHost, [buildRoamingPane(ctx, {
-      data: roamRes.value || {},
+    clearEl(roamHost);
+    roamHost.appendChild(buildRoamingPane(ctx, {
+      data: d,
       radioData,
       smartData,
-      readOnly: isReplay(),
+      readOnly: roNow,
       markRoamDirty,
       clearRoamDirty,
       getRoamRev: () => roamRev,
       onBusyStart: () => { busyOps += 1; },
       onBusyEnd: () => { busyOps = Math.max(0, busyOps - 1); },
       isDisposed: () => disposed,
-      onReloadRoamOnly: () => loadRoamOnly(),
-    })]);
+      onReloadRoamOnly: () => { lastRoamSig = ''; return loadRoamOnly(); },
+    }));
   }
 
-  function paintTuningCard(smartData, smartErr) {
+  function paintTuningCard(smartData, smartErr, silent = false) {
+    const roNow = isReplay();
+    const lb = smartData?.load_balance || smartData || null;
+    const nextSig = JSON.stringify([
+      roNow,
+      smartErr ? String(smartErr?.message || smartErr) : '',
+      smartData ? {
+        has_wifi: smartData.has_wifi ?? null,
+        supported: smartData.supported ?? null,
+        booster_level: smartData.booster_level || 'off',
+        count_balance_enabled: Boolean(lb?.count_balance_enabled),
+        traffic_balance_enabled: Boolean(lb?.traffic_balance_enabled),
+        load_kick_threshold: lb?.load_kick_threshold ?? null,
+        min_connect_snr: lb?.min_connect_snr ?? null,
+      } : null,
+    ]);
+    if (silent && nextSig === lastTuningSig && tuningHost.firstChild) return;
+    lastTuningSig = nextSig;
     tuningDirty = false;
     clearEl(tuningHost);
     tuningHost.appendChild(buildTuningPane(ctx, {
       smartData,
       smartErr,
-      readOnly: isReplay(),
+      readOnly: roNow,
       markTuningDirty,
       clearTuningDirty,
       getTuningRev: () => tuningRev,
       onBusyStart: () => { busyOps += 1; },
       onBusyEnd: () => { busyOps = Math.max(0, busyOps - 1); },
       isDisposed: () => disposed,
-      onReloadTuningOnly: () => loadTuningOnly(),
+      onReloadTuningOnly: () => { lastTuningSig = ''; return loadTuningOnly(); },
     }));
   }
 
@@ -149,7 +206,7 @@ export async function renderRoamingTab(ctx, opts = {}) {
     if (silent && (tuningDirty || isUserBusyIn(wrap, ctx) || ctx.store?.getState?.()?.livePaused)) return;
     const smartData = smartRes.status === 'fulfilled' ? smartRes.value || null : null;
     const smartErr = smartRes.status === 'rejected' ? smartRes.reason : null;
-    paintTuningCard(smartData, smartErr);
+    paintTuningCard(smartData, smartErr, silent);
   }
 
   async function loadAll(silent = false) {
@@ -171,7 +228,7 @@ export async function renderRoamingTab(ctx, opts = {}) {
       paintRoamCard(roamRes, radioData, smartData, silent);
     }
     if (tSeq === tuningReqSeq && tRev === tuningRev && !(silent && tuningDirty)) {
-      paintTuningCard(smartData, smartErr);
+      paintTuningCard(smartData, smartErr, silent);
     }
   }
 

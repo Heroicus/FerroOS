@@ -149,6 +149,10 @@ export async function renderView(ctx, subRoute) {
   await reload();
   if (typeof window !== 'undefined' && ctx.store?.subscribe) {
     let conn = Boolean(wrap.isConnected);
+    const liveAppsSigOf = (ov) => {
+      try { return JSON.stringify(ov?.live_apps || null); } catch (_) { return ''; }
+    };
+    let lastOvAppsSig = liveAppsSigOf(ctx.store.getState?.()?.overview);
     const unsub = ctx.store.subscribe((st, ch) => {
       const subClean = String(st.route?.subRoute || '').split('?')[0].toLowerCase();
       const sameView = isPol ? (subClean === 'policy' || subClean === 'behavior') : (!subClean || subClean === 'list');
@@ -181,8 +185,12 @@ export async function renderView(ctx, subRoute) {
         }
         drawer?.refreshH();
       } else if (ch.includes('overview') && !isPol) {
-        if (isArmed()) pendingPaint = true;
-        else { pendingPaint = false; preserveUiState(wrap, paint); }
+        const nextAppsSig = liveAppsSigOf(st.overview);
+        if (nextAppsSig !== lastOvAppsSig) {
+          lastOvAppsSig = nextAppsSig;
+          if (isArmed()) pendingPaint = true;
+          else { pendingPaint = false; preserveUiState(wrap, paint); }
+        }
         drawer?.refreshH();
       } else if (ch.includes('viewMode')) { pendingPaint = false; paint(); drawer?.refreshMode(); }
     });

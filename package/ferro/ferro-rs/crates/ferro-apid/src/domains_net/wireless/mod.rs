@@ -597,8 +597,11 @@ pub(crate) fn handle_wireless_state_post_with_sysroot(
     let mut receipt = build_write_receipt(
         board,
         HwProgrammed::Unknown,
-        if tx_commit.is_some() {
-            format!("wireless {domain} ({action}) committed under 90s auto-rollback transaction")
+        if let Some(ref tx) = tx_commit {
+            format!(
+                "wireless {domain} ({action}) committed under {}s auto-rollback transaction",
+                tx.rollback_timeout_s
+            )
         } else if applied_live {
             format!("wireless {domain} ({action}) committed to UCI and reload triggered")
         } else {

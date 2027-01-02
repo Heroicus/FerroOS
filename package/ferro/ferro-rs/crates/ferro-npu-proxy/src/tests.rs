@@ -1773,3 +1773,102 @@ fn p1_p2_clash_sync_dnsmasq_restart_ipv6_vps_dns_cdn_overlap_and_direct_nftset()
 
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn pr23_npu_proxy_multi_ip_cn_dns_uci_dnsmasq_failopen_and_validation() {
+    let root = make_temp_root("pr23_npu_cndns");
+    fs::create_dir_all(root.join("etc/config")).unwrap();
+    fs::create_dir_all(root.join("etc/ipsec-gw/dnsmasq.d")).unwrap();
+    fs::create_dir_all(root.join("etc/mihomo")).unwrap();
+
+    // 1. Comma/space scalar UCI & list UCI both load into Vec<String>
+    fs::write(
+        root.join("etc/config/npu_proxy"),
+        "config npu_proxy 'main'\n\
+         \toption carrier 'fou'\n\
+         \toption server_v4 '203.0.113.20'\n\
+         \toption cn_dns '223.5.5.5, 119.29.29.29 2400:3200::1'\n",
+    )
+    .unwrap();
+    let cfg = load_config(&root).unwrap();
+    assert_eq!(
+        cfg.cn_dns,
+        vec![
+            "223.5.5.5".to_string(),
+            "119.29.29.29".to_string(),
+            "2400:3200::1".to_string(),
+        ]
+    );
+    assert!(validate_config(&cfg).is_ok());
+
+    fs::write(
+        root.join("etc/config/npu_proxy"),
+        "config npu_proxy 'main'\n\
+         \tlist cn_dns '223.5.5.5'\n\
+         \tlist cn_dns '119.29.29.29,2400:3200::1'\n",
+    )
+    .unwrap();
+    assert_eq!(load_config(&root).unwrap().cn_dns, cfg.cn_dns);
+
+    // 2. Reject empty, >8, unspecified 0.0.0.0, and injection entries
+    let mut bad = cfg.clone();
+    bad.cn_dns = Vec::new();
+    assert!(validate_config(&bad).is_err());
+    bad.cn_dns = (1..=9).map(|i| format!("223.5.5.{i}")).collect();
+    assert!(validate_config(&bad).is_err());
+    bad.cn_dns = vec!["0.0.0.0".to_string()];
+    assert!(validate_config(&bad).is_err());
+    bad.cn_dns = vec!["223.5.5.5\ndhcp-script=/tmp/x".to_string()];
+    assert!(validate_config(&bad).is_err());
+
+    // 3. Split-brain drop-ins emit server=/ for EVERY cn_dns entry
+    fs::write(
+        root.join("etc/ipsec-gw/dnsmasq.d/10-cn-domains.conf"),
+        "server=/baidu.com/223.5.5.5\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("etc/mihomo/config.yaml"),
+        "rules:\n  - DOMAIN-SUFFIX,steamserver.net,DIRECT\n  - MATCH,NPU-VPS\n",
+    )
+    .unwrap();
+    let plan = crate::clash::build_split_brain_plan(&root, &cfg, false);
+    crate::dns::write_split_brain_dns_files(&root, &cfg, &plan).unwrap();
+
+    let cn_conf = fs::read_to_string(root.join("etc/npu-proxy/dnsmasq.d/10-cn-domains.conf")).unwrap();
+    for expected in [
+        "server=/cn/223.5.5.5\n",
+        "server=/cn/119.29.29.29\n",
+        "server=/cn/2400:3200::1\n",
+        "server=/baidu.com/223.5.5.5\n",
+        "server=/baidu.com/119.29.29.29\n",
+        "server=/baidu.com/2400:3200::1\n",
+    ] {
+        assert!(cn_conf.contains(expected), "missing {expected} in:\n{cn_conf}");
+    }
+    let sb_conf = fs::read_to_string(root.join("etc/npu-proxy/dnsmasq.d/20-npu-split-brain.conf")).unwrap();
+    assert!(sb_conf.contains("server=/steamserver.net/223.5.5.5\n"));
+    assert!(sb_conf.contains("server=/steamserver.net/119.29.29.29\n"));
+    assert!(sb_conf.contains("server=/steamserver.net/2400:3200::1\n"));
+
+    // 4. Fail-open writes all cn_dns entries to dhcp.@dnsmasq[0].server
+    fs::write(root.join("etc/config/dhcp"), "config dnsmasq\n\toption noresolv '1'\n").unwrap();
+    let runner = MockRunnerWithRules::new();
+    crate::dns::apply_failopen_dns_state(&root, &cfg, &runner).unwrap();
+    let dhcp = ferro_common::uci::UciPackage::load(&root, "dhcp").unwrap();
+    assert_eq!(dhcp.get("@dnsmasq[0]", "noresolv"), Some("0"));
+    assert_eq!(
+        dhcp.get_list("@dnsmasq[0]", "server"),
+        vec!["223.5.5.5", "119.29.29.29", "2400:3200::1"]
+    );
+
+    // 5. Status JSON serializes space-separated cn_dns
+    save_config(&root, &cfg).unwrap();
+    let st = crate::status::status_json_with(&root, &runner).unwrap();
+    assert_eq!(
+        st.get_str("cn_dns"),
+        Some("223.5.5.5 119.29.29.29 2400:3200::1")
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}

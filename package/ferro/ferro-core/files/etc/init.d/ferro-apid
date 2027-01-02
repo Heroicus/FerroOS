@@ -19,11 +19,11 @@ start_service() {
 	chmod 0750 "$SOCK_DIR"
 	rm -f "$READY_FLAG"
 
-	# Restore persisted 2.5G SFP/LAN1 combo mode (if explicitly configured away from default eth).
+	# Restore persisted 2.5G SFP/LAN1 combo mode across all 12 valid modes (including eth).
 	local sfp_mode sfp_sys
 	sfp_mode="$(uci -q get network.globals.sfp_combo 2>/dev/null || true)"
 	case "$sfp_mode" in
-		auto|sfp|sfp1g|hsgmii|hsgmii_an|sgmii1g|sgmii1g_an|1000x_an|2500x_an|usxgmii|usxgmii_noan)
+		eth|auto|sfp|sfp1g|hsgmii|hsgmii_an|sgmii1g|sgmii1g_an|1000x_an|2500x_an|usxgmii|usxgmii_noan)
 			for sfp_sys in \
 				/sys/devices/platform/soc/14f05000.spi/spi_master/spi1/spi1.0/sfp_combo \
 				/sys/bus/spi/devices/spi1.0/sfp_combo \

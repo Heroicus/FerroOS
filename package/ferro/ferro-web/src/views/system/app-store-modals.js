@@ -133,11 +133,44 @@ export function openAppConfigModal(ctx, it, { locked, reload, confirmRemove, tra
         ['nodivert', '基础规则模式 (nodivert)'],
         ['on', '由 Tailscale 独立全托管 (on)'],
       ], ['off', 'nodivert', 'on'].includes(nfRaw) ? nfRaw : 'off', { disabled: locked });
+      const userspaceMode = Boolean(d.userspace_mode);
+      const tproxyActive = Boolean(d.tproxy_active);
+      const tproxyApp = String(d.tproxy_app || '透明代理');
+      const coexistHost = h('div', null);
+      const paintCoexistHint = () => {
+        clr(coexistHost);
+        const items = [];
+        if (nfSel.value !== 'off') {
+          items.push(alrt(
+            'warn',
+            '高风险：Tailscale 自管防火墙规则可能与透明代理冲突',
+            '选择 on/nodivert 会在 fw4 旁写入 ts-forward / table 52 规则，宣告子网路由时容易影响 LAN 转发。与 Mihomo / Sing-box 共存时强烈建议选择「关闭 (off) · 由系统防火墙统一接管」。'
+          ));
+        }
+        if (userspaceMode) {
+          items.push(alrt(
+            'info',
+            '当前为 Userspace 用户态模式 (--tun=userspace-networking)',
+            '用户态模式不创建 tailscale0 内核网卡与策略路由，不会与 TPROXY 冲突；但开启 Exit Node 时，异地设备出站流量由 tailscaled 本机进程直接经 WAN 转发，不进入 Mihomo / TPROXY 分流规则判定。'
+          ));
+        } else if (tproxyActive || exSw.checked) {
+          items.push(alrt(
+            'info',
+            `内核模式与${tproxyActive ? ` ${tproxyApp} 透明代理` : '透明代理 / Exit Node'}共存说明`,
+            '内核模式（tailscale0 + netfilter-mode=off）下，FerroOS 已将 ferro_tproxy 策略路由固定在 pref 1000（高于 Tailscale table 52 的 5270）并按掩码隔离 0x40000/0x80000 标记，下线时自动清理内核残留路由；若改用 userspace 模式，Exit Node 流量将直接经 WAN 出站而不进入 Mihomo 规则判定。'
+          ));
+        }
+        if (items.length) coexistHost.appendChild(stk(8, ...items));
+      };
+      nfSel.addEventListener('change', paintCoexistHint);
+      exSw.addEventListener('change', paintCoexistHint);
+      paintCoexistHint();
 
       body.appendChild(stk(12,
         h('div', { class: 'soft-panel stack-sm' },
           hd(row(8, dot(online ? 'ok' : run ? 'warn' : ''),
             bdg(online ? 'ok' : run ? 'warn' : 'muted', online ? '已连接组网' : run ? d.backend_state || '等待网页授权' : '未运行'),
+            bdg(userspaceMode ? 'warn' : 'info', userspaceMode ? 'Userspace 用户态' : '内核网卡模式'),
             h('span', { class: 'mono t-sub' }, ip || '暂未分配组网 IP')),
             ip ? btn('复制 IP', 'btn-sm btn-ghost', () => copyText(ctx, ip, '已复制组网 IP')) : null),
           d.summary ? h('div', { class: 'hint' }, d.summary) : null),
@@ -147,9 +180,10 @@ export function openAppConfigModal(ctx, it, { locked, reload, confirmRemove, tra
           row(8, extA(lUrl, '打开授权页面', 'btn btn-sm btn-primary'), btn('复制链接', 'btn-sm', () => copyText(ctx, lUrl, '已复制授权链接')), btn('检测授权结果', 'btn-sm btn-ghost', load))) : null,
         fg(fld('组网节点名称', hIn, '仅支持字母、数字与连字符 -'), fld('通告内网网段 (CIDR)', rIn, '多个子网用逗号分隔，如 192.168.10.0/24')),
         authF.node,
-        stk(8, swRow('共享为出口节点 (Exit Node)', '允许异地设备通过本路由器访问互联网', exSw), swRow('自动接收对端网段路由', '自动打通异地节点共享的子网', acSw)),
+        stk(8, swRow('共享为出口节点 (Exit Node)', '允许异地设备通过本路由器访问互联网（内核模式下由 fw4 转发，Userspace 模式下直连 WAN 不经过 Mihomo 规则）', exSw), swRow('自动接收对端网段路由', '自动打通异地节点共享的子网', acSw)),
         swRow('接管路由器 DNS (accept-dns)', '默认关闭，保留路由器本机解析。与 Mihomo 等透明代理共用时建议保持关闭，避免 DNS 冲突。', dnsSw),
         fld('防火墙协同模式 (netfilter-mode)', nfSel, '默认由系统防火墙统一管理转发与地址转换，避免与透明分流或智能流控规则冲突。'),
+        coexistHost,
         h('strong', { class: 't-sub' }, `组网对等设备 (${peers.length})`),
         tbl([
           { key: 'hostname', label: '设备名称', render: (p) => p.hostname || p.name || p.dns_name || '--' },

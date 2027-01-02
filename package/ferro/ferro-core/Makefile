@@ -122,7 +122,7 @@ core_links = $(shell awk '$(FERRO_APPLET_AWK_EXPR) && $$4=="$(1)" {print $$2}' $
 
 define Package/ferro-core/install
 	$(INSTALL_DIR) $(1)/sbin $(1)/usr/sbin $(1)/usr/libexec \
-		$(1)/etc/config \
+		$(1)/etc/config $(1)/lib/upgrade/keep.d \
 		$(1)/etc/hotplug.d/dhcp $(1)/etc/hotplug.d/iface $(1)/etc/hotplug.d/net $(1)/etc/hotplug.d/ntp $(1)/etc/hotplug.d/usb $(1)/etc/uci-defaults
 	$(INSTALL_BIN) $(PKG_BUILD_DIR)/target/$(RUST_TARGET_TRIPLE)/release/ferro-core $(1)/usr/sbin/ferro-core
 	$(LN) ferro-core $(1)/usr/sbin/zte-core
@@ -161,6 +161,7 @@ define Package/ferro-core/install
 	$(INSTALL_BIN) ./files/etc/hotplug.d/dhcp/25-ferro-dhcp-fp $(1)/etc/hotplug.d/dhcp/25-ferro-dhcp-fp
 	$(INSTALL_BIN) ./files/etc/uci-defaults/13-ferro-migrate-early $(1)/etc/uci-defaults/13-ferro-migrate-early
 	$(INSTALL_BIN) ./files/etc/uci-defaults/95-ferro-migrate $(1)/etc/uci-defaults/95-ferro-migrate
+	$(INSTALL_DATA) ./files/lib/upgrade/keep.d/ferro-core $(1)/lib/upgrade/keep.d/ferro-core
 endef
 
 $(eval $(call BuildPackage,ferro-core))

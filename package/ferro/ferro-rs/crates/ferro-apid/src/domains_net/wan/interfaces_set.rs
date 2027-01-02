@@ -17,7 +17,8 @@ use crate::snapshot::BoardCapabilities;
 
 use super::super::devices::{
     handle_create_device, handle_delete_device, handle_net_tx_action, handle_save_device,
-    is_system_managed_iface, lock_net_op, reload_network_sync, validate_mgmt_bridge_candidate,
+    is_system_managed_iface, lock_net_op, reload_network_sync, sync_iface_macaddr_to_device,
+    validate_mgmt_bridge_candidate, validate_wan_iface_device_target,
 };
 use super::super::shared::{
     build_write_receipt, extract_json_str_flex, extract_json_string_array, extract_json_u64_flex,
@@ -26,9 +27,13 @@ use super::super::shared::{
     save_tsv_rows, spawn_detached, write_board_header,
 };
 use super::dial::{
-    execute_wan_redial, is_valid_ip_token, is_valid_keepalive, is_valid_pppd_options,
+    check_interface_not_disabled, classify_ubus_iface_error, execute_wan_redial, is_valid_ip_token,
+    is_valid_keepalive, validate_pppd_options,
 };
-use super::ubus::{fetch_live_ubus_interface_status, parse_firewall_zone_map};
+use super::ubus::{
+    fetch_live_ubus_interface_status, has_active_static_dhcpv6_companion, parse_firewall_zone_map,
+    pppoe_ipv6_mode_warning,
+};
 
 fn read_network_doc_lenient(sysroot: Option<&Path>, live: bool) -> crate::wan_mode::UciDocument {
     if live || sysroot.is_some() {
@@ -305,6 +310,11 @@ pub fn handle_wan_interfaces_set_with_sysroot(
                     );
                 }
             }
+            if let Err(resp) =
+                check_interface_not_disabled(sysroot, live, &name, &action, request_id)
+            {
+                return resp;
+            }
             let mut applied_live = false;
             if live {
                 let ubus_method = if action == "stop" { "down" } else { "up" };
@@ -319,15 +329,15 @@ pub fn handle_wan_interfaces_set_with_sysroot(
                         applied_live = true;
                     }
                     Ok((code, _, stderr)) => {
-                        let err = stderr.trim();
-                        return HttpResponse::error_json(
-                            502,
+                        return classify_ubus_iface_error(
+                            sysroot,
+                            live,
+                            &name,
+                            &obj,
+                            ubus_method,
                             "UBUS_APPLY_ERROR",
-                            &if err.is_empty() {
-                                format!("ubus call {obj} {ubus_method} exited {code}")
-                            } else {
-                                format!("ubus call {obj} {ubus_method} failed (exit {code}): {err}")
-                            },
+                            code,
+                            &stderr,
                             request_id,
                         );
                     }
@@ -864,6 +874,38 @@ pub fn handle_wan_interfaces_set_with_sysroot(
             let weight_clear = json_key_is_explicit_clear(body, "weight");
             let weight_opt = extract_json_u64_flex(body, "weight");
             let vlan_id_opt = extract_json_u64_flex(body, "vlan_id");
+            // Fold the 802.1q tag into the device name so netifd actually creates the
+            // VLAN subinterface. The UI already composes <base>.<vid>, but vlan_id is
+            // also part of the public API, so a caller sending device=pon0, vlan_id=820
+            // must not silently lose the tag. Validate the *composed* name here, before
+            // any state is written: the base-name check above cannot see the tag, and an
+            // over-long or alias form would otherwise save fine and leave the WAN with
+            // no usable device (IFNAMSIZ-1 == 15; `@iface` denotes a logical interface).
+            let device_with_vlan: Option<String> = match (&device_opt, vlan_id_opt) {
+                (Some(dev), Some(vid))
+                    if vid > 0 && vid <= 4094 && !dev.is_empty() && !dev.contains('.') =>
+                {
+                    if dev.contains('@') {
+                        return HttpResponse::error_json(
+                            400,
+                            "VALIDATION_ERROR",
+                            "vlan_id cannot be combined with an @interface alias",
+                            request_id,
+                        );
+                    }
+                    let composed = format!("{dev}.{vid}");
+                    if composed.len() > 15 {
+                        return HttpResponse::error_json(
+                            400,
+                            "VALIDATION_ERROR",
+                            "device name with vlan_id exceeds 15 bytes",
+                            request_id,
+                        );
+                    }
+                    Some(composed)
+                }
+                _ => device_opt.clone(),
+            };
             let auto_opt = extract_json_bool(body, "auto");
             let disabled_opt = extract_json_bool(body, "disabled");
             let peerdns_opt = extract_json_bool(body, "peerdns");
@@ -934,13 +976,8 @@ pub fn handle_wan_interfaces_set_with_sysroot(
                 }
             }
             if let Some(ref po) = pppd_options_opt {
-                if !is_valid_pppd_options(po) {
-                    return HttpResponse::error_json(
-                        400,
-                        "VALIDATION_ERROR",
-                        "pppd_options contains forbidden shell metacharacters",
-                        request_id,
-                    );
+                if let Err(msg) = validate_pppd_options(po) {
+                    return HttpResponse::error_json(400, "VALIDATION_ERROR", &msg, request_id);
                 }
             }
             if let Some(ref mac) = mac_opt {
@@ -1071,6 +1108,10 @@ pub fn handle_wan_interfaces_set_with_sysroot(
             let mut applied_live = false;
             let mut iface_state = if live { "reloaded" } else { "staged" };
             let mut tx_commit: Option<TxCommitResult> = None;
+            let mut macaddr_synced_device: Option<String> = None;
+            let mut macaddr_device_note: Option<String> = None;
+            let mut has_v6_companion_out: Option<bool> = None;
+            let mut ipv6_mode_warning_out = String::new();
             if should_use_uci_tx(sysroot, live) {
                 let net_path = crate::wan_mode::network_uci_path(sysroot);
                 let (_orig_raw, mut doc) = match crate::wan_mode::read_network_uci_strict(&net_path) {
@@ -1090,6 +1131,32 @@ pub fn handle_wan_interfaces_set_with_sysroot(
                         &format!("逻辑接口 '{name}' 已存在，请使用 save 修改"),
                         request_id,
                     );
+                }
+                if let Some(ref req_dev) = device_with_vlan {
+                    let prev_dev = existing_idx.and_then(|i| {
+                        doc.sections[i]
+                            .get_option("device")
+                            .or_else(|| doc.sections[i].get_option("ifname"))
+                    });
+                    let device_changed = prev_dev != Some(req_dev.as_str());
+                    let is_disabling_unchanged =
+                        disabled_opt == Some(true) && existing_idx.is_some() && !device_changed;
+                    if !req_dev.trim().is_empty() && !is_disabling_unchanged {
+                        let check_sysfs = live
+                            || crate::snapshot::resolve_in_sysroot(sysroot, "/sys/class/net")
+                                .is_dir();
+                        if let Err(resp) = validate_wan_iface_device_target(
+                            &doc,
+                            sysroot,
+                            board,
+                            &name,
+                            req_dev,
+                            check_sysfs,
+                            request_id,
+                        ) {
+                            return resp;
+                        }
+                    }
                 }
                 if name == "lan" {
                     if disabled_opt == Some(true) || auto_opt == Some(false) {
@@ -1154,6 +1221,11 @@ pub fn handle_wan_interfaces_set_with_sysroot(
                                 .and_then(|i| doc.sections[i].get_option("proto"))
                                 .is_some_and(|p| p != proto)));
 
+                let prev_iface_mac = existing_idx
+                    .and_then(|i| doc.sections[i].get_option("macaddr"))
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
                 let target_idx = if let Some(i) = existing_idx {
                     i
                 } else {
@@ -1188,7 +1260,7 @@ pub fn handle_wan_interfaces_set_with_sysroot(
                             }
                         }
                     };
-                    set_or_del("device", &device_opt);
+                    set_or_del("device", &device_with_vlan);
                     set_or_del("ipaddr", &ipaddr_opt);
                     set_or_del("netmask", &netmask_opt);
                     set_or_del("gateway", &gateway_opt);
@@ -1253,21 +1325,58 @@ pub fn handle_wan_interfaces_set_with_sysroot(
                         }
                     }
                 }
-                // Guard against OpenWrt dual-odhcp6c conflict (`wan6` + dynamic `wan_6`):
-                // when a PPPoE interface already has an active static `dhcpv6` companion bound
-                // to `@<iface>`, leaving `ipv6` unset or `'auto'` causes `/lib/netifd/proto/ppp.sh`
-                // to spawn a competing `<iface>_6` odhcp6c on the same `pppoe-<iface>` device,
-                // triggering `Failed to send RS (Address not available)` and strict-BRAS LCP kicks.
-                if doc.sections[target_idx].get_option("proto") == Some("pppoe")
-                    && has_active_static_dhcpv6_companion(&doc, &name)
-                {
+                // Propagate interface-level `macaddr` down to dedicated underlying `config device`
+                // sections (e.g. `macvlan` or non-shared custom devices) so OpenWrt netifd/pppd
+                // applies the cloned MAC instead of ignoring `interface.macaddr`.
+                // Preserve existing device-level `macaddr` when the caller sends an unchanged empty
+                // `macaddr: ""` (e.g. saving unrelated interface options).
+                if let Some(ref raw_mac) = mac_opt {
+                    let trimmed_mac = raw_mac.trim();
+                    if !trimmed_mac.is_empty() || !prev_iface_mac.is_empty() {
+                        let eff_dev = doc.sections[target_idx]
+                            .get_option("device")
+                            .or_else(|| doc.sections[target_idx].get_option("ifname"))
+                            .unwrap_or("")
+                            .to_string();
+                        let (synced_dev, note) = sync_iface_macaddr_to_device(
+                            &mut doc,
+                            sysroot,
+                            board,
+                            &name,
+                            &eff_dev,
+                            trimmed_mac,
+                        );
+                        macaddr_synced_device = synced_dev;
+                        macaddr_device_note = note;
+                    }
+                }
+                // OpenWrt `/lib/netifd/proto/ppp.sh` IPv6 semantics:
+                // - When an active static `dhcpv6` companion bound to `@<iface>` (e.g. `wan6`)
+                //   exists, empty/`'auto'` spawns a competing `<iface>_6` odhcp6c; normalize to `'1'`.
+                // - When NO static `@<iface>` companion exists, empty/unset defaults to `'auto'`
+                //   so `AUTOIPV6=1` spawns `<iface>_6` and obtains DHCPv6-PD; if the caller keeps
+                //   explicit `'1'` without a companion, emit a clear warning rather than failing
+                //   silently with no PD.
+                let has_v6_comp = has_active_static_dhcpv6_companion(&doc, &name);
+                has_v6_companion_out = Some(has_v6_comp);
+                if doc.sections[target_idx].get_option("proto") == Some("pppoe") {
                     let cur_v6 = doc.sections[target_idx]
                         .get_option("ipv6")
                         .unwrap_or("")
-                        .trim();
-                    if cur_v6.is_empty() || cur_v6.eq_ignore_ascii_case("auto") {
-                        doc.sections[target_idx].set_option("ipv6", "1");
+                        .trim()
+                        .to_string();
+                    if has_v6_comp {
+                        if cur_v6.is_empty() || cur_v6.eq_ignore_ascii_case("auto") {
+                            doc.sections[target_idx].set_option("ipv6", "1");
+                        }
+                    } else if cur_v6.is_empty() {
+                        doc.sections[target_idx].set_option("ipv6", "auto");
                     }
+                    let eff_v6 = doc.sections[target_idx]
+                        .get_option("ipv6")
+                        .unwrap_or("");
+                    ipv6_mode_warning_out =
+                        pppoe_ipv6_mode_warning("pppoe", eff_v6, has_v6_comp, &name);
                 }
                 if lan_mgmt_changed {
                     if let Err((status, code, msg)) = validate_mgmt_bridge_candidate(&doc, sysroot) {
@@ -1375,6 +1484,22 @@ pub fn handle_wan_interfaces_set_with_sysroot(
             w.kv_str("action", &action);
             w.kv_bool("saved", true);
             w.kv_bool("applied_live", applied_live);
+            if let Some(ref dev_synced) = macaddr_synced_device {
+                w.kv_str("macaddr_synced_device", dev_synced);
+                w.kv_bool("macaddr_applied_to_device", true);
+            } else if macaddr_device_note.is_some() {
+                w.kv_str("macaddr_synced_device", "");
+                w.kv_bool("macaddr_applied_to_device", false);
+            }
+            if let Some(ref note) = macaddr_device_note {
+                w.kv_str("macaddr_device_note", note);
+            }
+            if let Some(has_c) = has_v6_companion_out {
+                w.kv_bool("has_v6_companion", has_c);
+            }
+            if !ipv6_mode_warning_out.is_empty() {
+                w.kv_str("ipv6_mode_warning", &ipv6_mode_warning_out);
+            }
             if let Some(ref t) = tx_commit {
                 t.to_json_fields(&mut w);
             } else {
@@ -1392,36 +1517,6 @@ pub fn handle_wan_interfaces_set_with_sysroot(
             request_id,
         ),
     }
-}
-
-/// Returns true when `/etc/config/network` contains an enabled static `dhcpv6` companion
-/// interface bound to `@{iface_name}` (e.g. `config interface 'wan6'` with `device '@wan'`).
-fn has_active_static_dhcpv6_companion(
-    doc: &crate::wan_mode::UciDocument,
-    iface_name: &str,
-) -> bool {
-    let target = format!("@{iface_name}");
-    doc.sections.iter().any(|s| {
-        if s.stype != "interface" || s.name.as_deref() == Some(iface_name) {
-            return false;
-        }
-        if s.get_option("proto") != Some("dhcpv6") {
-            return false;
-        }
-        if matches!(
-            s.get_option("disabled").map(str::trim),
-            Some("1" | "true" | "yes" | "on")
-        ) || matches!(
-            s.get_option("auto").map(str::trim),
-            Some("0" | "false" | "no" | "off")
-        ) {
-            return false;
-        }
-        s.get_option("device")
-            .or_else(|| s.get_option("ifname"))
-            .map(str::trim)
-            == Some(target.as_str())
-    })
 }
 
 pub(super) fn clear_stale_static_opts(sec: &mut crate::wan_mode::UciSection, proto: &str) {

@@ -658,7 +658,7 @@ impl PsEngineState {
                     {
                         peer.pending = true;
                         peer.due_us = 0;
-                        peer.resync_edge = false;
+                        peer.resync_edge = true;
                     }
                 }
                 i += 1;
@@ -1234,6 +1234,12 @@ impl PsEngineState {
         // MCU PS_SYNC supersedes older RX-PM observations.
         if legacy || *cur_rx_ts == 0 || time_after_eq_u64(eff_ts, *cur_rx_ts) {
             *cur_rx_pm = FWK_RX_PM_UNKNOWN;
+            *cur_rx_ts = 0;
+            out.action_flags |= if is_sec_link {
+                FWK_ACT_CLEAR_SEC_RX_PM
+            } else {
+                FWK_ACT_CLEAR_DEF_RX_PM
+            };
         }
 
         let hint = !is_sec_link && mcu_asleep;
@@ -1927,6 +1933,8 @@ impl PsEngineState {
                 return;
             }
             if time_before_u64(now_us, peer.grace_due_us) && !blocked_fence {
+                peer.pending = true;
+                peer.due_us = peer.grace_due_us;
                 out.next_due_us = peer.grace_due_us;
                 out.action_flags |= FWK_ACT_SCHEDULE_WORK;
                 out.reason_code = FWK_REASON_GRACE_ARMED;
@@ -2477,7 +2485,21 @@ impl PsEngineState {
                         let due = peer.due_us;
                         Self::schedule_out_at(out, due);
                         Self::clamp_out_due_to_peer(peer, out);
+                    } else if peer.resync_edge {
+                        // Runtime `FWK_CFG_MLO_PS_BYPASS` toggle (1 -> 0) arrived while
+                        // `SetDirect` was in flight: preserve immediate resync so any
+                        // pre-existing sleep re-fences on the next worker pass.
+                        peer.pending = true;
+                        peer.due_us = now_us;
+                        out.next_due_us = now_us;
+                        out.action_flags |= FWK_ACT_SCHEDULE_WORK;
                     } else {
+                        // Hardware is now Direct and no sleep/fence intent is pending:
+                        // clear any redundant wake `pending` set by concurrent RX/MCU events
+                        // while `SetDirect` was in flight (`mode_applied` was still IdmFence).
+                        // Any active `rx_pm` TTL remains tracked natively by `peer_due_us()`.
+                        peer.pending = false;
+                        peer.due_us = 0;
                         Self::clear_host_ps_fence(peer, out);
                         if peer.clean_awake_since_us == 0 {
                             peer.clean_awake_since_us = now_us;
@@ -2542,12 +2564,20 @@ impl PsEngineState {
                     peer.doze_mid_checked = false;
                     peer.doze_started_us = 0;
                     peer.doze_deadline_us = 0;
-                    if !peer.wanted_asleep {
-                        // A wake raced this IDM write: immediately schedule wake drain.
+                    if !peer.wanted_asleep || peer.resync_edge {
+                        // A wake or runtime `FWK_CFG_MLO_PS_BYPASS` toggle (0 -> 1) raced
+                        // this IDM write: immediately schedule wake/resync pass so the peer
+                        // is never stranded in IdmFence.
                         peer.pending = true;
                         peer.due_us = now_us;
                         out.next_due_us = now_us;
                         out.action_flags |= FWK_ACT_SCHEDULE_WORK;
+                    } else {
+                        // Hardware is now fenced matching `wanted_asleep`: clear any
+                        // redundant `pending` armed during NPU I/O (any active `rx_pm` TTL
+                        // or `ps_hold` deadline remains tracked natively by `peer_due_us()`).
+                        peer.pending = false;
+                        peer.due_us = 0;
                     }
                 }
                 FwkPsOp::Noop | FwkPsOp::Revoke | FwkPsOp::QueryTcfPending => {}
@@ -2613,6 +2643,15 @@ impl PsEngineState {
             if !applied_fence {
                 Self::clear_host_ps_fence(peer, out);
             }
+            if peer.resync_edge {
+                peer.pending = true;
+                peer.due_us = now_us;
+                out.next_due_us = now_us;
+                out.action_flags |= FWK_ACT_SCHEDULE_WORK;
+            } else {
+                peer.pending = false;
+                peer.due_us = 0;
+            }
             return;
         }
 
@@ -2642,11 +2681,15 @@ impl PsEngineState {
         out.action_flags |= FWK_ACT_CLEAR_DEF_RX_PM | FWK_ACT_CLEAR_SEC_RX_PM | FWK_ACT_CLEAR_RECHECK;
     }
 
-    /// Computes the earliest pending deadline (us) across all 31 peers for shared delayed-work scheduling,
-    /// covering `peer.pending` work (`due_us`), active `PS_HOLD` deadlines (`ps_hold_until_us`),
-    /// and unconfirmed `rx_pm == 2` TTL deadlines (`rx_pm_ts_us + rx_pm_ttl_us`).
-    pub fn earliest_due_us(&self, now_us: u64) -> Option<u64> {
-        if self.stopped {
+    /// Authoritative earliest pending deadline (us) for a single bound peer,
+    /// covering `peer.pending` (`due_us`), active `PS_HOLD` (`ps_hold_until_us`),
+    /// and unconfirmed `rx_pm` TTL deadlines (`rx_pm_ts_us + rx_pm_ttl_us`).
+    ///
+    /// Shared by BOTH `earliest_due_us()` (workqueue scheduler) and
+    /// `vport_due_us()` / `ferro_wifi_ps_peer_due_us()` (worker dispatch) so the
+    /// scheduler and worker can never disagree and enter a 0-delay spin loop.
+    fn peer_due_us(&self, peer: &PeerPsState, now_us: u64) -> Option<u64> {
+        if self.stopped || !peer.bound {
             return None;
         }
         let ttl_enabled = !self.cfg.has_flag(FWK_CFG_LEGACY_UNORDERED_RX_PM)
@@ -2655,82 +2698,101 @@ impl PsEngineState {
         let data_pm_fence = self.cfg.has_flag(FWK_CFG_RX_PM_SLEEP_FENCE);
         let ttl_us = self.cfg.rx_pm_ttl_us as u64;
         let mut best: Option<u64> = None;
+
+        if peer.pending {
+            let cand = if peer.due_us == 0 {
+                now_us
+            } else {
+                let rem = remaining_u64(peer.due_us, now_us);
+                now_us.wrapping_add(rem)
+            };
+            best = Some(cand);
+        }
+        if peer.ps_hold_active && peer.ps_hold_until_us != 0 {
+            let rem = remaining_u64(peer.ps_hold_until_us, now_us);
+            let cand = now_us.wrapping_add(rem);
+            best = match best {
+                None => Some(cand),
+                Some(cur) => {
+                    if time_before_u64(cand, cur) {
+                        Some(cand)
+                    } else {
+                        Some(cur)
+                    }
+                }
+            };
+        }
+        if ttl_enabled {
+            if (peer.def_rx_pm == FWK_RX_PM_NULL_SLEEP
+                || (data_pm_fence && peer.def_rx_pm == FWK_RX_PM_SLEEP))
+                && !peer.def_mcu_ps
+                && peer.def_rx_pm_ts_us != 0
+            {
+                let ttl_due = peer.def_rx_pm_ts_us.wrapping_add(ttl_us);
+                let rem = remaining_u64(ttl_due, now_us);
+                let cand = now_us.wrapping_add(rem);
+                best = match best {
+                    None => Some(cand),
+                    Some(cur) => {
+                        if time_before_u64(cand, cur) {
+                            Some(cand)
+                        } else {
+                            Some(cur)
+                        }
+                    }
+                };
+            }
+            if (peer.sec_rx_pm == FWK_RX_PM_NULL_SLEEP
+                || (data_pm_fence && peer.sec_rx_pm == FWK_RX_PM_SLEEP))
+                && !peer.sec_mcu_ps
+                && peer.sec_rx_pm_ts_us != 0
+            {
+                let ttl_due = peer.sec_rx_pm_ts_us.wrapping_add(ttl_us);
+                let rem = remaining_u64(ttl_due, now_us);
+                let cand = now_us.wrapping_add(rem);
+                best = match best {
+                    None => Some(cand),
+                    Some(cur) => {
+                        if time_before_u64(cand, cur) {
+                            Some(cand)
+                        } else {
+                            Some(cur)
+                        }
+                    }
+                };
+            }
+        }
+        best
+    }
+
+    /// Returns the authoritative earliest due timestamp (us) for a specific `vport`.
+    pub fn vport_due_us(&self, vport: u8, now_us: u64) -> Option<u64> {
+        let peer = self.peer(vport)?;
+        self.peer_due_us(peer, now_us)
+    }
+
+    /// Computes the earliest pending deadline (us) across all 31 peers for shared delayed-work scheduling,
+    /// covering `peer.pending` work (`due_us`), active `PS_HOLD` deadlines (`ps_hold_until_us`),
+    /// and unconfirmed `rx_pm` TTL deadlines (`rx_pm_ts_us + rx_pm_ttl_us`).
+    pub fn earliest_due_us(&self, now_us: u64) -> Option<u64> {
+        if self.stopped {
+            return None;
+        }
+        let mut best: Option<u64> = None;
         let mut i = 0usize;
         while i < FWK_MAX_PEERS {
             if let Some(peer) = self.peers.get(i) {
-                if peer.bound {
-                    if peer.pending {
-                        let cand = if peer.due_us == 0 {
-                            now_us
-                        } else {
-                            let rem = remaining_u64(peer.due_us, now_us);
-                            now_us.wrapping_add(rem)
-                        };
-                        best = match best {
-                            None => Some(cand),
-                            Some(cur) => {
-                                if time_before_u64(cand, cur) {
-                                    Some(cand)
-                                } else {
-                                    Some(cur)
-                                }
+                if let Some(cand) = self.peer_due_us(peer, now_us) {
+                    best = match best {
+                        None => Some(cand),
+                        Some(cur) => {
+                            if time_before_u64(cand, cur) {
+                                Some(cand)
+                            } else {
+                                Some(cur)
                             }
-                        };
-                    }
-                    if peer.ps_hold_active && peer.ps_hold_until_us != 0 {
-                        let rem = remaining_u64(peer.ps_hold_until_us, now_us);
-                        let cand = now_us.wrapping_add(rem);
-                        best = match best {
-                            None => Some(cand),
-                            Some(cur) => {
-                                if time_before_u64(cand, cur) {
-                                    Some(cand)
-                                } else {
-                                    Some(cur)
-                                }
-                            }
-                        };
-                    }
-                    if ttl_enabled {
-                        if (peer.def_rx_pm == FWK_RX_PM_NULL_SLEEP
-                            || (data_pm_fence && peer.def_rx_pm == FWK_RX_PM_SLEEP))
-                            && !peer.def_mcu_ps
-                            && peer.def_rx_pm_ts_us != 0
-                        {
-                            let ttl_due = peer.def_rx_pm_ts_us.wrapping_add(ttl_us);
-                            let rem = remaining_u64(ttl_due, now_us);
-                            let cand = now_us.wrapping_add(rem);
-                            best = match best {
-                                None => Some(cand),
-                                Some(cur) => {
-                                    if time_before_u64(cand, cur) {
-                                        Some(cand)
-                                    } else {
-                                        Some(cur)
-                                    }
-                                }
-                            };
                         }
-                        if (peer.sec_rx_pm == FWK_RX_PM_NULL_SLEEP
-                            || (data_pm_fence && peer.sec_rx_pm == FWK_RX_PM_SLEEP))
-                            && !peer.sec_mcu_ps
-                            && peer.sec_rx_pm_ts_us != 0
-                        {
-                            let ttl_due = peer.sec_rx_pm_ts_us.wrapping_add(ttl_us);
-                            let rem = remaining_u64(ttl_due, now_us);
-                            let cand = now_us.wrapping_add(rem);
-                            best = match best {
-                                None => Some(cand),
-                                Some(cur) => {
-                                    if time_before_u64(cand, cur) {
-                                        Some(cand)
-                                    } else {
-                                        Some(cur)
-                                    }
-                                }
-                            };
-                        }
-                    }
+                    };
                 }
             }
             i += 1;
@@ -4448,5 +4510,118 @@ mod ps_hold_schedule_tests {
                 "MLO identity mismatch case {i} MUST fence to IdmFence under bypass"
             );
         }
+    }
+
+    #[test]
+    fn commit_op_and_mcu_sync_never_strand_pending_or_desync_due_us() {
+        let mut cfg = FwkConfig::default_ferro();
+        cfg.flags &= !(FWK_CFG_MLO_PS_BYPASS | FWK_CFG_MLO_TCF_DOZE);
+        let mut ps = PsEngineState::new_const(cfg);
+        let mac = [0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0xee];
+        let vp = 17u8;
+        assert!(ps.bind_peer(vp, 128, FWK_BAND_5G, mac, true, 1, false, 1_000));
+
+        let mut sta = make_asleep_dual_mlo_sta();
+        let hw = FwkHwEpochSnap {
+            valid: 1,
+            ..FwkHwEpochSnap::empty()
+        };
+        let mut act = FwkPsAction::noop(vp);
+        let mut cact = FwkPsAction::noop(vp);
+
+        // 1. Enter IdmFence via DualSleep.
+        ps.on_mcu_ps_sync(vp, false, true, 10_000, 10_000, &sta, &mut act);
+        ps.on_mcu_ps_sync(vp, true, true, 10_000, 10_000, &sta, &mut act);
+        ps.tick_worker(vp, 15_000, &sta, &hw, &mut act);
+        assert_eq!(act.op, FwkPsOp::SetIdmFence);
+
+        // Simulate concurrent Null PM=1 arriving during SetIdmFence NPU I/O while peer stays asleep.
+        ps.on_rx_pm_observe(vp, false, FWK_RX_PM_NULL_SLEEP, 15_200, 15_200, &sta, &mut act);
+        ps.commit_op_result(vp, FwkPsOp::SetIdmFence, false, FWK_OK, 15_500, &mut cact);
+        assert_eq!(ps.peer(vp).unwrap().mode_applied, PeerHwMode::IdmFence);
+        assert!(
+            !ps.peer(vp).unwrap().pending,
+            "SetIdmFence FWK_OK must clear redundant pending when wanted_asleep stays true"
+        );
+        assert_eq!(ps.vport_due_us(vp, 15_500), ps.earliest_due_us(15_500));
+
+        // 2. Wake both links -> tick_worker emits SetDirect and clears peer.pending.
+        sta.def.flags &= !FWK_LINK_F_MCU_PS;
+        sta.sec.flags &= !FWK_LINK_F_MCU_PS;
+        ps.on_mcu_ps_sync(vp, false, false, 20_000, 20_000, &sta, &mut act);
+        assert!(act.has_flag(FWK_ACT_CLEAR_DEF_RX_PM));
+        ps.on_mcu_ps_sync(vp, true, false, 20_000, 20_000, &sta, &mut act);
+        ps.tick_worker(vp, 20_000, &sta, &hw, &mut act);
+        assert_eq!(act.op, FwkPsOp::SetDirect);
+
+        // Simulate partner link wake / awake RX arriving WHILE SetDirect is still in flight
+        // (`mode_applied` still IdmFence -> process_ps_edge_idx sets peer.pending=true, due_us=20_200!).
+        ps.on_rx_pm_observe(vp, false, FWK_RX_PM_AWAKE, 20_200, 20_200, &sta, &mut act);
+        assert!(ps.peer(vp).unwrap().pending);
+        ps.commit_op_result(vp, FwkPsOp::SetDirect, false, FWK_OK, 20_500, &mut cact);
+        assert_eq!(ps.peer(vp).unwrap().mode_applied, PeerHwMode::Direct);
+        assert!(
+            !ps.peer(vp).unwrap().pending,
+            "SetDirect FWK_OK must clear stale in-flight wake pending so workqueue never spins"
+        );
+        assert_eq!(ps.vport_due_us(vp, 20_500), None);
+        assert_eq!(ps.earliest_due_us(20_500), None);
+
+        // 3. Stale CPU1 MCU PS_SYNC (sync_ts_us < cur_rx_ts) MUST preserve def_rx_pm=3 and MUST NOT
+        //    emit FWK_ACT_CLEAR_DEF_RX_PM, keeping C and Rust TTL state in exact lockstep.
+        let t_obs = 50_000u64;
+        ps.on_rx_pm_observe(vp, false, FWK_RX_PM_NULL_SLEEP, t_obs, t_obs, &sta, &mut act);
+        ps.on_mcu_ps_sync(vp, false, false, t_obs - 20, t_obs, &sta, &mut act);
+        assert!(
+            !act.has_flag(FWK_ACT_CLEAR_DEF_RX_PM),
+            "older MCU sync_ts_us must NOT clear newer Null PM=1 on C side"
+        );
+        assert_eq!(ps.peer(vp).unwrap().def_rx_pm, FWK_RX_PM_NULL_SLEEP);
+        assert_eq!(ps.vport_due_us(vp, t_obs + 120_000), Some(t_obs + 120_000));
+        assert_eq!(ps.earliest_due_us(t_obs + 120_000), Some(t_obs + 120_000));
+
+        // Newer MCU PS_SYNC clears def_rx_pm and emits FWK_ACT_CLEAR_DEF_RX_PM.
+        ps.on_mcu_ps_sync(vp, false, false, t_obs + 100, t_obs + 100, &sta, &mut act);
+        assert!(act.has_flag(FWK_ACT_CLEAR_DEF_RX_PM));
+        assert_eq!(ps.peer(vp).unwrap().def_rx_pm, FWK_RX_PM_UNKNOWN);
+        assert_eq!(ps.peer(vp).unwrap().def_rx_pm_ts_us, 0);
+
+        // 4. P1 regression: runtime FWK_CFG_MLO_PS_BYPASS 0 -> 1 during in-flight SetIdmFence
+        //    MUST preserve resync_edge and schedule immediate unfence to Direct!
+        sta.def.flags |= FWK_LINK_F_MCU_PS;
+        sta.sec.flags |= FWK_LINK_F_MCU_PS;
+        ps.on_mcu_ps_sync(vp, false, true, 60_000, 60_000, &sta, &mut act);
+        ps.on_mcu_ps_sync(vp, true, true, 60_000, 60_000, &sta, &mut act);
+        // P2 check: early tick during grace syncs peer.due_us = peer.grace_due_us.
+        ps.tick_worker(vp, 61_000, &sta, &hw, &mut act);
+        assert_eq!(act.reason_code, FWK_REASON_GRACE_ARMED);
+        assert_eq!(ps.peer(vp).unwrap().due_us, 65_000);
+        ps.tick_worker(vp, 65_000, &sta, &hw, &mut act);
+        assert_eq!(act.op, FwkPsOp::SetIdmFence);
+        let mut cfg_bypass_on = cfg;
+        cfg_bypass_on.flags |= FWK_CFG_MLO_PS_BYPASS;
+        ps.update_config(cfg_bypass_on);
+        assert!(ps.peer(vp).unwrap().resync_edge);
+        ps.commit_op_result(vp, FwkPsOp::SetIdmFence, false, FWK_OK, 65_200, &mut cact);
+        assert!(
+            cact.has_flag(FWK_ACT_SCHEDULE_WORK) && ps.peer(vp).unwrap().pending,
+            "bypass 0 -> 1 during SetIdmFence must NOT be swallowed by commit_op_result"
+        );
+        ps.tick_worker(vp, 65_200, &sta, &hw, &mut act);
+        assert_eq!(act.op, FwkPsOp::SetDirect);
+        // 5. P1 regression: runtime FWK_CFG_MLO_PS_BYPASS 1 -> 0 during in-flight SetDirect
+        //    MUST preserve resync_edge and immediately re-fence sleeping STA!
+        ps.update_config(cfg);
+        assert!(ps.peer(vp).unwrap().resync_edge);
+        ps.commit_op_result(vp, FwkPsOp::SetDirect, false, FWK_OK, 65_400, &mut cact);
+        assert!(
+            cact.has_flag(FWK_ACT_SCHEDULE_WORK) && ps.peer(vp).unwrap().pending,
+            "bypass 1 -> 0 during SetDirect must NOT be swallowed by commit_op_result"
+        );
+        ps.tick_worker(vp, 65_400, &sta, &hw, &mut act);
+        assert_eq!(act.op, FwkPsOp::SetIdmFence);
+        ps.commit_op_result(vp, FwkPsOp::SetIdmFence, false, FWK_OK, 65_600, &mut cact);
+        assert_eq!(ps.peer(vp).unwrap().mode_applied, PeerHwMode::IdmFence);
+        assert!(!ps.peer(vp).unwrap().pending && !ps.peer(vp).unwrap().resync_edge);
     }
 }

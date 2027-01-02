@@ -52,12 +52,7 @@ export function renderBandPill(meta) {
 }
 
 export function mkAppIcon(name, catId = 0, size = 22) {
-  const ico = renderOverviewAppIcon(name, catId, size);
-  if (ico && ico.tagName === 'SPAN') {
-    ico.style.fontSize = `${Math.max(12, Math.round(size * 0.48))}px`;
-    ico.style.lineHeight = `${size}px`;
-  }
-  return ico;
+  return renderOverviewAppIcon(name, catId, size);
 }
 
 export const limBdg = (c) => (+c?.limit_error ? bdg('danger', '限速异常')
