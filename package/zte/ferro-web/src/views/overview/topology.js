@@ -12,7 +12,7 @@ import { renderBrandLogoSvg, renderTopoNodeSvg, renderTopoBadgeSvg } from '../..
 import { renderBespokeSvg } from '../../lib/bespoke-svgs.js';
 import { overviewLink, PON_STAGE_META, wanRates } from '../../lib/link-state.js';
 import {
-  overviewCache, pickPrimaryWanSnapshot,
+  overviewCache, pickPrimaryWanSnapshot, pickAllWanSnapshots, aggregateMultiWanTraffic,
   el, btn, clamp, probeRtt, fmtDbm, fmtCompactAddr, fmtCount,
   txt, cls, vis, kvDl, modalFooter, modalHero,
   deriveWifiStatus, diagnosePonStage, extractSys,
@@ -169,13 +169,17 @@ export function createTopologyCtrl(ctx, getOv, getClients, getRadar, getWanIface
   const wRtt = mkWanCell('外网探测 / DNS');
   const wUp = mkWanCell('拨号在线时长');
   const wanLiveBar = el('div', 'ov-wan-live-bar', wV4.el, wV6.el, wNat.el, wRtt.el, wUp.el);
+  const extraWanHost = el('div', 'ov-wan-extra-list');
+  extraWanHost.style.cssText = 'display:flex;flex-direction:column;gap:8px;';
+  vis(extraWanHost, false);
+  let lastExtraWanSig = '';
 
   const clientSummary = btn('btn btn-sm btn-ghost ov-client-summary', '在线终端 →', () => ctx.store.navigate('clients/list'));
   const fullTopoBtn = btn('btn btn-sm ov-topo-full-btn', '全屏拓扑画布', () => ctx.store.navigate('overview/topology'), {
     title: '打开硬件数据面与 Web 网关交互式全屏拓扑画布',
   });
   const stageWrap = el('div', 'ov-topo-stage-wrap', internet.node, shortLink, line.node, rateLink, coreNode, branchesWrap);
-  const body = el('div', 'ov-topo-body', alertH, healthStrip, stageWrap, wanLiveBar, circuits.el);
+  const body = el('div', 'ov-topo-body', alertH, healthStrip, stageWrap, wanLiveBar, extraWanHost, circuits.el);
   const topoTitle = el('h3', null, '光路拓扑');
   const card = renderCard(
     el('div', 'spread ov-topo-head',
@@ -266,9 +270,12 @@ export function createTopologyCtrl(ctx, getOv, getClients, getRadar, getWanIface
     cls(hpDns.dot, `status-dot is-${dnsFail ? 'warn' : msTone(dnsMs)}`);
     txt(hpDns.val, dnsFail ? '未响应' : dnsMs != null ? `${dnsMs.toFixed(1)} ms` : '--');
 
-    const wanSnap = pickPrimaryWanSnapshot(wanIfaces, ov);
+    const allWans = pickAllWanSnapshots(wanIfaces, ov);
+    const wanSnap = allWans[0] || pickPrimaryWanSnapshot(wanIfaces, ov);
+    const extraWans = allWans.slice(1);
     curCopyV4 = wanSnap.ipv4;
     curCopyV6 = wanSnap.ipv6;
+    txt(wV4.lbl, extraWans.length > 0 ? `公网 IPv4 · ${String(wanSnap.name || 'WAN').toUpperCase()}` : '公网 IPv4');
     txt(wV4.val, wanSnap.ipv4 || (link.bridge ? '桥接透传' : netUp ? '已联网' : '未获取'));
     wV4.val.title = wanSnap.ipv4 || link.label;
     vis(wV4.copy, Boolean(wanSnap.ipv4));
@@ -276,13 +283,45 @@ export function createTopologyCtrl(ctx, getOv, getClients, getRadar, getWanIface
     txt(wV6.val, wanSnap.ipv6 ? fmtCompactAddr(wanSnap.ipv6) : '未分配');
     wV6.val.title = wanSnap.ipv6 || '未分配 IPv6 地址或前缀';
     vis(wV6.copy, Boolean(wanSnap.ipv6));
-    txt(wNat.val, m.fullconeOn ? 'FullCone 全锥形' : m.fullconeState === false ? '标准 NAT' : '待采集');
+    const natText = m.fullconeOn ? 'FullCone 全锥形' : m.fullconeState === false ? '标准 NAT' : '待采集';
+    txt(wNat.val, natText);
     const rttPart = delayMs != null ? `${delayMs.toFixed(1)} ms` : '待测';
     const dnsPart = dnsFail ? 'DNS 未响应' : dnsMs != null ? `DNS ${dnsMs.toFixed(1)}ms` : '';
-    txt(wRtt.val, dnsPart ? `${rttPart} · ${dnsPart}` : rttPart);
+    const rttText = dnsPart ? `${rttPart} · ${dnsPart}` : rttPart;
+    txt(wRtt.val, rttText);
     if (wanSnap.uptime != null) { txt(wUp.lbl, '拨号在线时长'); txt(wUp.val, fmtDuration(wanSnap.uptime)); }
     else if (home.device?.uptime_sec != null) { txt(wUp.lbl, '设备运行时长'); txt(wUp.val, fmtDuration(home.device.uptime_sec)); }
     else { txt(wUp.lbl, '拨号在线时长'); txt(wUp.val, '--'); }
+
+    const extraSig = extraWans.map((w) => `${w.name}|${w.device}|${w.up ? 1 : 0}|${w.ipv4}|${w.ipv6}|${natText}|${rttText}|${w.uptime != null ? Math.floor(w.uptime / 60) : ''}`).join(';');
+    if (extraSig !== lastExtraWanSig) {
+      lastExtraWanSig = extraSig;
+      if (extraWans.length > 0) {
+        const rows = extraWans.map((w) => {
+          const wanTag = String(w.name || 'WAN').toUpperCase();
+          const cV4 = mkWanCell(`公网 IPv4 · ${wanTag}`, () => w.ipv4 && copyText(ctx, w.ipv4, `已复制 ${wanTag} IPv4：${w.ipv4}`));
+          txt(cV4.val, w.ipv4 || (w.up ? '已联网' : '未获取'));
+          cV4.val.title = w.ipv4 || wanTag;
+          vis(cV4.copy, Boolean(w.ipv4));
+          const cV6 = mkWanCell(w.ipv6IsPrefix ? 'IPv6 前缀' : 'IPv6 地址', () => w.ipv6 && copyText(ctx, w.ipv6, `已复制 ${wanTag} IPv6：${w.ipv6}`));
+          txt(cV6.val, w.ipv6 ? fmtCompactAddr(w.ipv6) : '未分配');
+          cV6.val.title = w.ipv6 || '未分配 IPv6 地址或前缀';
+          vis(cV6.copy, Boolean(w.ipv6));
+          const cNat = mkWanCell('NAT 类型');
+          txt(cNat.val, natText);
+          const cRtt = mkWanCell('外网探测 / DNS');
+          txt(cRtt.val, w.up ? rttText : '已断开');
+          const cUp = mkWanCell('拨号在线时长');
+          txt(cUp.val, w.uptime != null ? fmtDuration(w.uptime) : '--');
+          return el('div', 'ov-wan-live-bar', cV4.el, cV6.el, cNat.el, cRtt.el, cUp.el);
+        });
+        patchChildren(extraWanHost, rows);
+        vis(extraWanHost, true);
+      } else {
+        patchChildren(extraWanHost, []);
+        vis(extraWanHost, false);
+      }
+    }
 
     if (lastWanSig !== link.tone) {
       lastWanSig = link.tone;
@@ -303,13 +342,14 @@ export function createTopologyCtrl(ctx, getOv, getClients, getRadar, getWanIface
     txt(line.step, diag.title);
     line.node.title = `RX ${fmtDbm(rxVal)} · TX ${fmtDbm(pon.tx_dbm)}`;
 
-    const rates = wanRates(ov);
+    const agg = aggregateMultiWanTraffic(ov, wanIfaces);
+    const rates = agg ? { down: agg.rx_bps, up: agg.tx_bps } : wanRates(ov);
     const flowing = hasPon ? (netUp && diag.online && !link.wired) : netUp;
     const speed = (r) => (!flowing || !r ? 'off' : r < 1e6 ? 'low' : r < 50e6 ? 'med' : 'high');
     for (const rail of [shortLink, opticalLink]) { rail.dataset.down = speed(rates.down); rail.dataset.up = speed(rates.up); }
     txt(down, `↓ ${fmtBitRate(rates.down)}`);
     txt(up, `↑ ${fmtBitRate(rates.up)}`);
-    rateLink.title = link.iface ? `采样接口：${link.iface}` : '当前宽带接口速率';
+    rateLink.title = agg ? `采样接口：多线汇总 (${agg.ports.join(' + ')})` : (link.iface ? `采样接口：${link.iface}` : '当前宽带接口速率');
     txt(coreTitle, String(home.device?.model || ov?.board_id || '光猫').replace(/^(?:ZTE\s+)?ZXEN\s+/i, ''));
 
     let count = home.clients?.online, wc = home.clients?.wireless, lc = home.clients?.wired;

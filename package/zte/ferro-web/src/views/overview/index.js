@@ -3,7 +3,7 @@
 
 import { clearEl, renderAlert } from '../../lib/ui-kit.js';
 import {
-  overviewCache, el, pickPrimaryWanSnapshot, computeEffectiveCpuPct,
+  overviewCache, el, pickPrimaryWanSnapshot, pickAllWanSnapshots, aggregateMultiWanTraffic, computeEffectiveCpuPct,
 } from './helpers.js';
 import { openHealthAuditModal } from './health-audit.js';
 import { createTopologyCtrl } from './topology.js';
@@ -16,7 +16,7 @@ import { createAppsCtrl } from './apps-card.js';
 import { renderConnectionsSub } from './connections-view.js';
 import { createResources } from './resources-view.js';
 
-export { pickPrimaryWanSnapshot, computeEffectiveCpuPct };
+export { pickPrimaryWanSnapshot, pickAllWanSnapshots, aggregateMultiWanTraffic, computeEffectiveCpuPct };
 
 function isLeft(st, sub) {
   return Boolean((st?.auth?.checked && st.auth.authenticated === false)
@@ -120,7 +120,7 @@ export async function renderView(ctx, subRoute) {
 
   const topo = createTopologyCtrl(ctx, () => curOv, () => cl, () => rSt, () => wanIfaces);
   const silicon = createSiliconCtrl(ctx, () => curOv);
-  const traffic = createTrafficCardCtrl(ctx, topo.getVerdict);
+  const traffic = createTrafficCardCtrl(ctx, topo.getVerdict, () => wanIfaces);
   const wifiCard = createWifiOverviewCtrl(ctx);
   const cmdDeck = createCommandDeckCtrl(ctx, () => curOv, () => cl, topo.getVerdict);
   const ports = createPortsCtrl(ctx, () => curOv);
@@ -177,6 +177,7 @@ export async function renderView(ctx, subRoute) {
           if (alive() && r && typeof r === 'object') {
             wanIfaces = overviewCache.wanIfaces = r;
             topo.update(curOv, cl, rSt, wanIfaces);
+            traffic.update(curOv);
           }
         }).catch(() => {}).finally(() => {
           if (alive()) topo.start();

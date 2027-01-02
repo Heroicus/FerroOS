@@ -42,6 +42,27 @@ td.ta-right > .btn + .btn { margin-left: 6px; }
   display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 6px;
   padding-top: 8px; border-top: 1px solid var(--el-1-hairline);
 }
+@media (min-width: 769px) {
+  table.data-table.has-row-cards tbody tr.fo-row-card {
+    display: table-row;
+    padding: 0;
+    border: 0;
+    border-radius: 0;
+    background: transparent;
+  }
+  table.data-table.has-row-cards tbody tr.fo-row-card > td[data-zone] {
+    display: table-cell;
+    padding: 9px 10px;
+    border-top: 0;
+    border-bottom: 1px solid var(--el-1-hairline);
+    font-size: var(--t-caption);
+    color: var(--ink-1);
+    vertical-align: middle;
+  }
+  table.data-table.has-row-cards tbody tr.fo-row-card:last-child > td[data-zone] {
+    border-bottom: 0;
+  }
+}
 
 /* Badges & Status Dots (Strict >= 12px) */
 .badge,

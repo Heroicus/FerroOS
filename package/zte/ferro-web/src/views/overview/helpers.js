@@ -9,6 +9,8 @@ export {
   isClientLimited,
   parseIpList,
   pickPrimaryWanSnapshot,
+  pickAllWanSnapshots,
+  aggregateMultiWanTraffic,
   deriveWifiStatus,
   diagnosePonStage,
   computeEffectiveCpuPct,

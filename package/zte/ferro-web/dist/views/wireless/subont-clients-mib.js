@@ -1,1 +1,1 @@
-export{renderClientsTab}from'./subont-clients.js?v=c04ae6d4';export{renderDiagTab}from'./subont-diag.js?v=c04ae6d4';
+export{renderClientsTab}from'./subont-clients.js?v=8019f7df';export{renderDiagTab}from'./subont-diag.js?v=8019f7df';

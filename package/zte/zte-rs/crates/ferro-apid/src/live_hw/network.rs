@@ -663,14 +663,14 @@ fn is_physical_wan(
     is_physical_wan_in(None, name, uci_wan_devs, default_routes, "")
 }
 
-fn select_home_wan_cand_in(
+fn select_home_wan_cands_in(
     sysroot: Option<&Path>,
     dev_text: &str,
     route_text: &str,
     route6_text: &str,
     network_uci: &str,
     is_up_fn: impl Fn(&str) -> bool,
-) -> Option<WanCand> {
+) -> Vec<WanCand> {
     let uci_wan_devs = parse_uci_wan_devices(network_uci);
     let mut default_routes = parse_default_route_devs(route_text);
     for (dev, metric) in parse_default_route_devs_v6(route6_text) {
@@ -763,6 +763,18 @@ fn select_home_wan_cand_in(
         });
     }
 
+    cands
+}
+
+fn select_home_wan_cand_in(
+    sysroot: Option<&Path>,
+    dev_text: &str,
+    route_text: &str,
+    route6_text: &str,
+    network_uci: &str,
+    is_up_fn: impl Fn(&str) -> bool,
+) -> Option<WanCand> {
+    let cands = select_home_wan_cands_in(sysroot, dev_text, route_text, route6_text, network_uci, is_up_fn);
     let mut best: Option<WanCand> = None;
     for c in cands {
         if best.as_ref().map_or(true, |b| wan_cand_better(&c, b)) {
@@ -770,6 +782,44 @@ fn select_home_wan_cand_in(
         }
     }
     best
+}
+
+/// Select the primary home WAN and aggregate byte counters across all active routed peers
+/// of the same encapsulation layer (e.g. `pppoe-wan` + `pppoe-wan2`) so multi-WAN throughput
+/// reflects combined uplink bandwidth without double-counting underlying physical interfaces.
+fn select_home_wan_aggregate_in(
+    sysroot: Option<&Path>,
+    dev_text: &str,
+    route_text: &str,
+    route6_text: &str,
+    network_uci: &str,
+    is_up_fn: impl Fn(&str) -> bool,
+) -> Option<WanCand> {
+    let cands = select_home_wan_cands_in(sysroot, dev_text, route_text, route6_text, network_uci, is_up_fn);
+    let mut best: Option<WanCand> = None;
+    for c in &cands {
+        if best.as_ref().map_or(true, |b| wan_cand_better(c, b)) {
+            best = Some(c.clone());
+        }
+    }
+    let mut agg = best?;
+    if agg.up && agg.has_default {
+        let mut total_rx: u64 = 0;
+        let mut total_tx: u64 = 0;
+        let mut peers: usize = 0;
+        for c in &cands {
+            if c.up && c.has_default && c.kind == agg.kind {
+                total_rx = total_rx.saturating_add(c.rx_bytes);
+                total_tx = total_tx.saturating_add(c.tx_bytes);
+                peers += 1;
+            }
+        }
+        if peers > 1 {
+            agg.rx_bytes = total_rx;
+            agg.tx_bytes = total_tx;
+        }
+    }
+    Some(agg)
 }
 
 fn select_home_wan_cand(
@@ -788,7 +838,7 @@ pub(super) fn read_home_wan(snap: Option<&zte_pon_shm>, now_ms: u64) -> (String,
     let rt6_text = fs::read_to_string("/proc/net/ipv6_route").unwrap_or_default();
     let network_uci = fs::read_to_string("/etc/config/network").unwrap_or_default();
 
-    let Some(b) = select_home_wan_cand_in(None, &dev_text, &rt_text, &rt6_text, &network_uci, |n| netdev_is_up(n, true))
+    let Some(b) = select_home_wan_aggregate_in(None, &dev_text, &rt_text, &rt6_text, &network_uci, |n| netdev_is_up(n, true))
     else {
         return (String::new(), false, false, 0, 0, 0, 0, read_autorate_rtt());
     };
@@ -1350,7 +1400,7 @@ pub fn sample_wan_throughput_tick(sysroot: Option<&Path>) {
     let rt6_text = fs::read_to_string("/proc/net/ipv6_route").unwrap_or_default();
     let net_uci = fs::read_to_string("/etc/config/network").unwrap_or_default();
     let selected: Option<(String, u64, u64)> = if let Some(cand) =
-        select_home_wan_cand(&dev_text, &rt_text, &rt6_text, &net_uci, |n| netdev_is_up(n, true))
+        select_home_wan_aggregate_in(None, &dev_text, &rt_text, &rt6_text, &net_uci, |n| netdev_is_up(n, true))
     {
         Some((cand.name, cand.rx_bytes, cand.tx_bytes))
     } else if netdev_is_up("pppoe-wan", true) {
@@ -2309,6 +2359,39 @@ eth0\t00000000\t0101A8C0\t0003\t0\t0\t0\t00000000\t0\t0\t0
         let out = probe_icmp_targets_once(&specs, 120);
         assert_eq!(out.len(), 3);
         assert!(out[2].2.is_none());
+    }
+
+    #[test]
+    fn multiwan_home_aggregate_sums_active_pppoe_peers_without_double_counting_phys() {
+        let dev = "\
+ face |bytes    packets errs drop fifo frame compressed multicast|bytes    packets errs drop fifo colls carrier compressed
+   pon: 900000 900 0 0 0 0 0 0 400000 400 0 0 0 0 0 0
+  lan2: 600000 600 0 0 0 0 0 0 300000 300 0 0 0 0 0 0
+  lan3: 500000 500 0 0 0 0 0 0 200000 200 0 0 0 0 0 0
+pppoe-wan: 800000 800 0 0 0 0 0 0 350000 350 0 0 0 0 0 0
+pppoe-wan2: 550000 550 0 0 0 0 0 0 250000 250 0 0 0 0 0 0
+pppoe-wan3: 450000 450 0 0 0 0 0 0 150000 150 0 0 0 0 0 0
+";
+        let rt = "\
+Iface\tDestination\tGateway\tFlags\tRefCnt\tUse\tMetric\tMask\tMTU\tWindow\tIRTT
+pppoe-wan\t00000000\t01006464\t0003\t0\t0\t10\t00000000\t0\t0\t0
+pppoe-wan2\t00000000\t01006464\t0003\t0\t0\t20\t00000000\t0\t0\t0
+pppoe-wan3\t00000000\t01006464\t0003\t0\t0\t30\t00000000\t0\t0\t0
+";
+        // Only pppoe-wan and pppoe-wan2 are up; pppoe-wan3 is down
+        let agg = select_home_wan_aggregate_in(None, dev, rt, "", "", |n| {
+            matches!(n, "pon" | "lan2" | "lan3" | "pppoe-wan" | "pppoe-wan2")
+        })
+        .expect("aggregate active pppoe peers");
+        assert_eq!(agg.name, "pppoe-wan");
+        assert_eq!(agg.rx_bytes, 800_000 + 550_000);
+        assert_eq!(agg.tx_bytes, 350_000 + 250_000);
+
+        // When all 3 pppoe peers are up, all 3 are summed without double-counting pon/lan2/lan3
+        let agg3 = select_home_wan_aggregate_in(None, dev, rt, "", "", |_| true)
+            .expect("aggregate 3 pppoe peers");
+        assert_eq!(agg3.rx_bytes, 800_000 + 550_000 + 450_000);
+        assert_eq!(agg3.tx_bytes, 350_000 + 250_000 + 150_000);
     }
 
     trait CopyTwoBytes {
