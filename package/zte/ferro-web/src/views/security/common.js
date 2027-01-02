@@ -148,14 +148,28 @@ export const renderLoadError = (title, err, onRetry) => renderCard(mkHead(title,
 export const validIpv4 = (ip) => { const ps = String(ip || '').trim().split('.'); return ps.length === 4 && ps.every((p) => /^\d{1,3}$/.test(p) && Number(p) <= 255); };
 export const validIpv6 = (raw) => {
   const s = String(raw || '').trim();
-  if (!s || !s.includes(':') || s.includes('/') || !/^[0-9a-fA-F:]+$/.test(s) || s.includes(':::')) return false;
-  const halves = s.split('::');
+  if (!s || !s.includes(':') || s.includes('/') || s.includes(':::')) return false;
+  // Optional trailing embedded IPv4 tail (e.g. ::ffff:1.2.3.4, 2001:4860:4860::0.0.136.136) counts as two groups.
+  let body = s, tailGroups = 0;
+  const vt = /((?:\d{1,3}\.){3}\d{1,3})$/.exec(s);
+  if (vt) {
+    const v4 = vt[1];
+    const cut = s.length - v4.length;
+    if (!cut || s[cut - 1] !== ':' || !validIpv4(v4)) return false;
+    body = s.slice(0, cut);
+    tailGroups = 2;
+    // 'a::1.2.3.4' keeps its '::' terminator; 'a:b:1.2.3.4' drops the single ':' separator.
+    if (!body.endsWith('::')) body = body.slice(0, -1);
+  }
+  if (!/^[0-9a-fA-F:]+$/.test(body)) return false;
+  const halves = body.split('::');
   if (halves.length > 2) return false;
   const parse = (p) => (p ? p.split(':') : []);
   const lo = parse(halves[0]);
   const hi = halves.length === 2 ? parse(halves[1]) : [];
   if (lo.some((g) => !/^[0-9a-fA-F]{1,4}$/.test(g)) || hi.some((g) => !/^[0-9a-fA-F]{1,4}$/.test(g))) return false;
-  return halves.length === 2 ? (lo.length + hi.length < 8) : (lo.length === 8);
+  const n = lo.length + hi.length + tailGroups;
+  return halves.length === 2 ? (n < 8) : (n === 8);
 };
 export const validIpv4Cidr = (s) => { const t = String(s || '').trim(); const i = t.indexOf('/'); return i > 0 && validIpv4(t.slice(0, i)) && /^\d{1,2}$/.test(t.slice(i + 1)) && Number(t.slice(i + 1)) <= 32; };
 export const validIpv4OrCidr = (s) => (String(s || '').includes('/') ? validIpv4Cidr(s) : validIpv4(s));

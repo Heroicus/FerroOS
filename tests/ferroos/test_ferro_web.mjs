@@ -6636,3 +6636,32 @@ test('multi-WAN overview snapshots pair per-line IPv6 prefixes, reject non-WAN z
   };
   assert.equal(aggregateMultiWanTraffic(ovZeroPorts, triWanIfaces), null, 'must return null when physical ports report 0 bps');
 });
+
+test('security/common: validIpv6 accepts embedded IPv4 tails with strict group-count validation', async () => {
+  const { validIpv6 } = await import('../../package/zte/ferro-web/src/views/security/common.js');
+  // The two notations denote the same address; both must be accepted (parity with Rust IpAddr::from_str).
+  assert.equal(validIpv6('2001:4860:4860::8888'), true, 'pure-hex form must stay valid');
+  assert.equal(validIpv6('2001:4860:4860::0.0.136.136'), true, 'dotted-tail form must be accepted');
+  // Other legal embedded-IPv4 shapes.
+  assert.equal(validIpv6('::ffff:1.2.3.4'), true, 'IPv4-mapped form');
+  assert.equal(validIpv6('::1.2.3.4'), true, 'IPv4-compatible form');
+  assert.equal(validIpv6('64:ff9b::1.2.3.4'), true, 'NAT64 well-known prefix');
+  assert.equal(validIpv6('1:2:3:4:5:6:1.2.3.4'), true, 'six hex groups + tail == exactly 8 groups');
+  // Group-count violations must stay rejected.
+  assert.equal(validIpv6('1:2:3:4:5:6:7:1.2.3.4'), false, 'seven hex groups + tail == 9 groups');
+  assert.equal(validIpv6('1:2:3:4:5:6::1.2.3.4'), false, '::-compressed run must not make 8+ groups');
+  // Malformed tails / non-terminal tails.
+  assert.equal(validIpv6('::999.1.1.1'), false, 'tail octet > 255');
+  assert.equal(validIpv6('::1.2.3.999'), false, 'last tail octet > 255');
+  assert.equal(validIpv6('1.2.3.4'), false, 'plain IPv4 is not IPv6');
+  assert.equal(validIpv6('::1.2.3.4:56'), false, 'junk after the tail');
+  assert.equal(validIpv6('2001:db8::1234:5678:9.10.11.12:13'), false, 'tail must be terminal');
+  // Pure-hex regressions unchanged.
+  assert.equal(validIpv6('::1'), true, 'loopback');
+  assert.equal(validIpv6('fe80::'), true, 'link-local prefix');
+  assert.equal(validIpv6('::'), true, 'all-zeros');
+  assert.equal(validIpv6('1:2:3:4:5:6:7:8'), true, 'full 8 groups');
+  assert.equal(validIpv6('1:2:3:4:5:6:7:8:9'), false, 'nine hex groups');
+  assert.equal(validIpv6('1:2:3:4:5:6:7'), false, 'seven hex groups without ::');
+  assert.equal(validIpv6('12345::'), false, 'group longer than 4 hexits');
+});
