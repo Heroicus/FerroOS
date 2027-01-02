@@ -29,15 +29,15 @@ class Contract(unittest.TestCase):
         expected_compiled = {'zte,g100s-17n3': '2.0', 'zte,g100p-17n6': '2.0'}
         ota = VERIFY['ota_signing']()
         self.assertEqual(ota['LAYOUTS'], expected_ota)
-        self.assertEqual(ota['DEFAULT_RELEASE_VERSION'], '7.0.3')
-        self.assertEqual(ota['asset_stem']('zte,g100s-17n3', '7.0.3'), 'FerroOS-G100-17N3-7.0.3')
-        self.assertEqual(ota['asset_filename']('zte,g100s-17n3', '7.0.3'), 'FerroOS-G100-17N3-7.0.3.bin')
+        self.assertEqual(ota['DEFAULT_RELEASE_VERSION'], '7.1.0')
+        self.assertEqual(ota['asset_stem']('zte,g100s-17n3', '7.1.0'), 'FerroOS-G100-17N3-7.1.0')
+        self.assertEqual(ota['asset_filename']('zte,g100s-17n3', '7.1.0'), 'FerroOS-G100-17N3-7.1.0.bin')
         self.assertEqual(ota['asset_stem']('zte,g100p-17n6', '5.0.0'), 'FerroOS-G100-17N6-5.0')
-        self.assertEqual(ota['asset_filename']('zte,g100p-17n3-256m', '7.0.3'), 'FerroOS-G100-17N3-7.0.3-256M-ota-bridge.bin')
+        self.assertEqual(ota['asset_filename']('zte,g100p-17n3-256m', '7.1.0'), 'FerroOS-G100-17N3-7.1.0-256M-ota-bridge.bin')
         self.assertEqual({k.replace('_', ','): v[0] for k, v in VERIFY['BOARDS'].items()}, expected_compiled)
         self.assertEqual(VERIFY['RELEASE_STEMS'], {
-            'zte_g100s-17n3': 'FerroOS-G100-17N3-7.0.3',
-            'zte_g100p-17n6': 'FerroOS-G100-17N6-7.0.3',
+            'zte_g100s-17n3': 'FerroOS-G100-17N3-7.1.0',
+            'zte_g100p-17n6': 'FerroOS-G100-17N6-7.1.0',
         })
         profiles = (ROOT / 'target/linux/zte/image/pon-onus.mk').read_text()
         stage = (TOOLS / 'stage-dual-release.sh').read_text()
@@ -86,7 +86,7 @@ class Contract(unittest.TestCase):
     def test_ota_build_and_sequence(self):
         etc = ROOT / 'target/linux/zte/zx279133/base-files/etc'
         self.assertEqual((etc / 'zwrt_version').read_text().strip(), VERIFY['VERSION'])
-        self.assertEqual((VERIFY['VERSION'], VERIFY['SEQUENCE']), ('7.0.3', 703))
+        self.assertEqual((VERIFY['VERSION'], VERIFY['SEQUENCE']), ('7.1.0', 710))
         build = 'cafe' * 10
         rom = {'etc/zwrt_sequence': (etc / 'zwrt_sequence').read_bytes(), 'etc/zwrt_build': build.encode()}
         check = VERIFY['check_ota_payload']
@@ -105,7 +105,7 @@ class Contract(unittest.TestCase):
                 b'Ed' + bytes(range(8)) + bytes(SigningKey.generate().verify_key)) + b'\n'
         public, wrong = key(), key()
         build = 'cafe' * 10
-        rom = {'etc/zwrt_sequence': b'703\n', 'etc/zwrt_build': build.encode(), VERIFY['OTA_KEY']: public}
+        rom = {'etc/zwrt_sequence': b'710\n', 'etc/zwrt_build': build.encode(), VERIFY['OTA_KEY']: public}
         check = VERIFY['check_ota_payload']
         self.assertEqual(check(rom.__getitem__, public, build), build)
         with self.assertRaisesRegex(ValueError, 'Wrong OTA public key'):

@@ -22,9 +22,9 @@ LIMIT = 15 * 1024 * 1024
 KEY = "etc/apk/keys/public-key.pem"
 OTA_KEY = "usr/share/zte-ota/keys/release-current.pub"
 SOURCE_KEY = Path(__file__).resolve().parents[2] / "package/ferro/ferro-core/files" / OTA_KEY
-VERSION = "7.0.3"
+VERSION = "7.1.0"
 WIRE_VERSION = VERSION
-SEQUENCE = 703
+SEQUENCE = 710
 FEED_COMPAT_PACKAGES = frozenset({
     "libxtables12", "libip4tc2", "libip6tc2",
     "libiptext0", "libiptext6-0", "libiptext-nft0",

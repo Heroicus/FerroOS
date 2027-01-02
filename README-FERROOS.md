@@ -1,4 +1,4 @@
-# FerroOS v7.0.3 — 全栈 Rust 通用光猫、硬路由与软路由操作系统
+# FerroOS v7.1.0 — 全栈 Rust 通用光猫、硬路由与软路由操作系统
 
 <p align="center">
   <strong>Zero-LuCI · 纯通用 <code>ferro-core</code> + 可选芯片插件 · 5 大 <code>#![no_std]</code> Rust 内核引擎 · 5 大 SoC 家族 / 19 款设备</strong><br/>

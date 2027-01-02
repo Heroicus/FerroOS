@@ -2,7 +2,7 @@
 include $(TOPDIR)/rules.mk
 
 PKG_NAME:=ferro-core
-PKG_VERSION:=7.0.3
+PKG_VERSION:=7.1.0
 PKG_RELEASE:=1
 PKG_LICENSE:=GPL-2.0-only
 
@@ -23,7 +23,7 @@ define Package/ferro-core
 endef
 
 define Package/ferro-core/description
-  FerroOS 7.0.3 unified pure-Rust control plane, signed OTA engine, and
+  FerroOS 7.1.0 unified pure-Rust control plane, signed OTA engine, and
   ferro-apid deterministic HTTP-over-UDS daemon for OpenWrt (zero LuCI,
   zero AI/MCP). Compiles purely vendor-neutral on non-ZTE targets and enables
   the optional platform-zte silicon feature only on ZTE SoC targets.
