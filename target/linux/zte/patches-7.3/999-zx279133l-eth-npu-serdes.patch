@@ -1,0 +1,2186 @@
+From: Antigravity <antigravity@local>
+Subject: [PATCH] net/phy: add ZX279133L (F7015TV5) Uni-SerDes, XMAC0/ZXIC-XPCS, GEPHY and NPU/TM/SPA support
+
+Stage 2 live-verified on ZTE ZXHN F7015TV5 (ZX279133L, vid=1):
+- phy-zx279133-uni-serdes: 133L local-reset-only ROPLL lock + 2500base-x profile
+- zx279133-mac/main/netdev/offload-api: 133L XMAC0 @ xpcs+0x40000, direct ZXIC XPCS, skip 133-only GEPHY_REFCLK
+- zx279133-np/tm/idm/host/h: 133L 44-entry SDT + ERAM bank allocator (incl. PRO SDT 0x04),
+  mcode_133l.bin (6144 inst, PC 525 / 0x41b), SPA mem_id<=15 cap, 133L RED/BMU/SMCT/WSCH/IDM cold-boot
+---
+--- a/drivers/net/ethernet/zte/zx279133-host.c
++++ b/drivers/net/ethernet/zte/zx279133-host.c
+@@ -1671,10 +1671,12 @@
+ 	}
+ 	manager->np = np;
+ 	manager->dev = dev;
+-	manager->zcam_cells = zx279133_nppt_is_zx279132(np) ? 4U : ZX279133_ZCAM_CELLS;
++	manager->zcam_cells = zx279133_nppt_is_zx279133l(np) ? 2U :
++			      (zx279133_nppt_is_zx279132(np) ? 4U : ZX279133_ZCAM_CELLS);
+ 	manager->zcam_slots = ZX279133_ZCAM_BLOCKS * manager->zcam_cells *
+ 			      ZX279133_ZCAM_ADDRS;
+-	manager->host_age_base = zx279133_nppt_is_zx279132(np) ?
++	manager->host_age_base = (zx279133_nppt_is_zx279132(np) ||
++				  zx279133_nppt_is_zx279133l(np)) ?
+ 				 ZX279132_HOST_AGE_BASE : ZX279133_HOST_AGE_BASE;
+ 	spin_lock_init(&manager->event_lock);
+ 	INIT_LIST_HEAD(&manager->hosts);
+--- a/drivers/net/ethernet/zte/zx279133-host.h
++++ b/drivers/net/ethernet/zte/zx279133-host.h
+@@ -37,6 +37,7 @@
+ unsigned int zx279133_hosts_zcam_used(struct zx279133_host_manager *manager);
+ unsigned int zx279133_hosts_zcam_slots(struct zx279133_host_manager *manager);
+ bool zx279133_nppt_is_zx279132(struct zte_nppt *np);
++bool zx279133_nppt_is_zx279133l(struct zte_nppt *np);
+ void zx279133_hosts_zcam_summary(struct zx279133_host_manager *manager,
+ 				 u32 *used, u32 *capacity);
+ void zx279133_hosts_show(struct zx279133_host_manager *manager, struct seq_file *s);
+--- a/drivers/net/ethernet/zte/zx279133-idm.c
++++ b/drivers/net/ethernet/zte/zx279133-idm.c
+@@ -3509,7 +3509,7 @@
+ 	 * write 0 to IDM+0x0000, clearing the hardware-default low enable
+ 	 * bits [2:0] (0x7) and stalling IDM TX indefinitely.
+ 	 */
+-	if (eth->is_zx279132)
++	if (eth->is_zx279132 || eth->is_zx279133l)
+ 		value |= 0x00000007;
+ 	value |= 0x000f0000;
+ 	value = (value & 0xf00fffff) | 0x00f00000;
+--- a/drivers/net/ethernet/zte/zx279133-mac.c
++++ b/drivers/net/ethernet/zte/zx279133-mac.c
+@@ -50,12 +50,12 @@
+ 	if (interface != PHY_INTERFACE_MODE_2500BASEX &&
+ 	    interface != PHY_INTERFACE_MODE_SGMII)
+ 		return ERR_PTR(-EOPNOTSUPP);
+-	return xpcs_to_phylink_pcs(eth->xpcs);
++	return eth->xpcs ? xpcs_to_phylink_pcs(eth->xpcs) : NULL;
+ }
+ 
+ void zx279133_xmac_set_enabled(struct zx279133_eth *eth, bool enabled)
+ {
+-	void __iomem *xmac = eth->base + zx279133_xmac_base(eth);
++	void __iomem *xmac = zx279133_xmac_mmio(eth, eth->primary_xmac_index);
+ 	u32 value;
+ 
+ 	value = readl(xmac + ZX279133_XMAC_RX_CTRL);
+@@ -123,6 +123,9 @@
+ 
+ static int zx279133_xpcs_init(struct zx279133_eth *eth)
+ {
++	if (eth->is_zx279133l)
++		return 0;
++
+ 	int val;
+ 	int ret;
+ 
+@@ -151,6 +154,9 @@
+ 					   int speed, int duplex,
+ 					   bool sgmii_an)
+ {
++	if (eth->is_zx279133l)
++		return 0;
++
+ 	u32 an_ctrl = ZX279133_XPCS_SGMII_LINK_STS |
+ 		      FIELD_PREP(ZX279133_XPCS_PCS_MODE_MASK, 2);
+ 	u32 dig_ctrl1 = 0x2000;
+@@ -191,11 +197,54 @@
+ 	return zx279133_xpcs_write(eth, MDIO_MMD_VEND2, MII_BMCR, bmcr);
+ }
+ 
+-static int zx279133_xpcs_sgmii_quirk(struct zx279133_eth *eth)
++/* ZX279133L uses a memory-mapped ZXIC PCS, not the C45 XPCS.
++ * ZX279051 sends SGMII in-band status at 10/100/1000. 1000BASE-X can
++ * report PCS sync without accepting a single Ethernet frame.
++ */
++static void zx279133l_xpcs_sgmii(void __iomem *pcs, bool inband, int speed)
++{
++	u32 spd_sel = (speed == SPEED_1000) ? 2U :
++		      (speed == SPEED_100) ? 1U : 0U;
++	u32 v;
++
++	v = readl(pcs + 0x80);
++	writel(v & ~BIT(0), pcs + 0x80);
++	v = readl(pcs + 0x100);
++	writel((v & ~0xfU) | 4, pcs + 0x100);
++	v = readl(pcs + 0x150);
++	if (inband) {
++		writel((v & ~3U) | 2, pcs + 0x150);
++		writel(0xf, pcs + 0x1c8);
++		/* OEM plat_132.ko: 0x140 bit0=1 for 1000M, 0 for 100M/10M. */
++		v = readl(pcs + 0x140);
++		writel((v & ~0xfU) | (speed == SPEED_1000 ? 1U : 0U), pcs + 0x140);
++		writel(0, pcs + 0x144);
++		writel(1, pcs + 0x194);
++		writel(0, pcs + 0x19c);
++		writel(1, pcs + 0x114);
++	} else {
++		/* Preserve the existing non-inband profile with per-speed code. */
++		writel(v & ~3U, pcs + 0x150);
++		v = readl(pcs + 0x120);
++		writel((v & ~0xfU) | spd_sel, pcs + 0x120);
++		writel(0xf, pcs + 0x11c);
++		writel(0, pcs + 0x140);
++	}
++	v = readl(pcs + 0x80);
++	writel(v | BIT(0), pcs + 0x80);
++}
++
++static int zx279133_xpcs_sgmii_quirk(struct zx279133_eth *eth, int speed,
++				     bool inband)
+ {
+ 	int val;
+ 	int ret;
+ 
++	if (eth->is_zx279133l && eth->zxic_xpcs_base) {
++		zx279133l_xpcs_sgmii(eth->zxic_xpcs_base, inband, speed);
++		return 0;
++	}
++
+ 	ret = zx279133_xpcs_init(eth);
+ 	if (ret)
+ 		return ret;
+@@ -326,9 +375,34 @@
+ 
+ static int zx279133_xpcs_2500basex_quirk(struct zx279133_eth *eth)
+ {
++	void __iomem *pcs = eth->zxic_xpcs_base;
+ 	int val;
+ 	int ret;
+ 
++	if (eth->is_zx279133l && pcs) {
++		u32 v;
++
++		/* Leave SGMII AN before changing a live port to 2500BASE-X. */
++		if ((readl(pcs + 0x100) & 0xf) == 4 &&
++		    (readl(pcs + 0x150) & 3) == 2) {
++			writel(0, pcs + 0x100);
++			writel(0, pcs + 0x150);
++			writel(0xf, pcs + 0x1c8);
++			writel(0, pcs + 0x140);
++			writel(0, pcs + 0x144);
++			writel(0, pcs + 0x194);
++			writel(0, pcs + 0x19c);
++			writel(0, pcs + 0x114);
++		}
++		v = readl(pcs + 0x80);
++		writel(v & ~BIT(0), pcs + 0x80);
++		v = readl(pcs + 0x100);
++		writel((v & ~0xfU) | 1, pcs + 0x100);
++		v = readl(pcs + 0x80);
++		writel(v | BIT(0), pcs + 0x80);
++		return 0;
++	}
++
+ 	ret = zx279133_xpcs_init(eth);
+ 	if (ret)
+ 		return ret;
+@@ -416,6 +490,9 @@
+ 
+ int zx279133_xpcs_set_bypass(struct zx279133_eth *eth, bool enabled)
+ {
++	if (eth->is_zx279133l)
++		return 0;
++
+ 	int value;
+ 
+ 	if (eth->is_zx279132)
+@@ -525,9 +602,31 @@
+ static void zx279133_xmac_program(struct zx279133_eth *eth, u32 speed_code,
+ 				  int duplex)
+ {
+-	void __iomem *xmac = eth->base + zx279133_xmac_base(eth);
++	void __iomem *xmac = zx279133_xmac_mmio(eth, eth->primary_xmac_index);
+ 	u32 value;
+ 
++	if (eth->is_zx279133l) {
++		/* ZX279133L XMAC0 uses selector 6 for 2500BASE-X.
++		 * Keep the speed code supplied by the selected link mode. */
++
++		value = readl(xmac + ZX279133_XMAC_TX_CTRL);
++		writel((value & ~ZX279133_XMAC_SPEED_MASK) |
++		       FIELD_PREP(ZX279133_XMAC_SPEED_MASK, speed_code),
++		       xmac + ZX279133_XMAC_TX_CTRL);
++		value = readl(xmac + ZX279133_XMAC_DUPLEX);
++		if (duplex == DUPLEX_HALF)
++			writel(value | ZX279133_XMAC_HALF_DUPLEX,
++			       xmac + ZX279133_XMAC_DUPLEX);
++		else
++			writel(value & ~ZX279133_XMAC_HALF_DUPLEX,
++			       xmac + ZX279133_XMAC_DUPLEX);
++		writel(0x6U, xmac + ZX279133_XMAC_RX_CTRL);
++		writel(0x80000001U, xmac + ZX279133_XMAC_FRAME_CFG);
++		value = readl(xmac + 0x0150);
++		writel(value | BIT(9), xmac + 0x0150);
++		return;
++	}
++
+ 	writel(0x00010000, xmac + ZX279133_XMAC_TX_CTRL);
+ 	value = readl(xmac + ZX279133_XMAC_TX_CTRL);
+ 	writel((value & ~ZX279133_XMAC_SPEED_MASK) |
+@@ -559,7 +658,7 @@
+ static void zx279133_xmac_set_pause(struct zx279133_eth *eth,
+ 				    bool tx_pause, bool rx_pause)
+ {
+-	void __iomem *xmac = eth->base + zx279133_xmac_base(eth);
++	void __iomem *xmac = zx279133_xmac_mmio(eth, eth->primary_xmac_index);
+ 	u32 flow;
+ 
+ 	flow = readl(xmac + ZX279133_XMAC_FLOW_CTRL);
+@@ -675,6 +774,13 @@
+ 			   xmac_link & BIT(eth->primary_xmac_index),
+ 			   1000, link_timeout_us);
+ 	if (!(xmac_link & BIT(eth->primary_xmac_index))) {
++		if (eth->is_zx279133l) {
++			dev_warn(eth->dev,
++				 "XMAC%u %s ZXIC XPCS link down after Uni-SerDes rearm (0x84=%#x xpcs808=%#x)\n",
++				 eth->primary_xmac_index, mode, xmac_link,
++				 eth->zxic_xpcs_base ? readl(eth->zxic_xpcs_base + 0x808) : 0U);
++			return 0;
++		}
+ 		dev_warn(eth->dev,
+ 			 "XMAC%u %s XPCS link down after Uni-SerDes rearm (0x84=%#x vend2 bmcr=%#x bmsr=%#x dig1=%#x an_ctrl=%#x an_sts=%#x)\n",
+ 			 eth->primary_xmac_index, mode, xmac_link,
+@@ -784,7 +890,7 @@
+ 	writel(0, eth->base + zx279133_xmac_sopc_send_reg(eth));
+ 	zx279133_xmac_reset(eth);
+ 
+-	ret = zx279133_xpcs_sgmii_quirk(eth);
++	ret = zx279133_xpcs_sgmii_quirk(eth, speed, sgmii_an);
+ 	if (ret)
+ 		goto out_restore_gate;
+ 
+@@ -979,9 +1085,11 @@
+ 	u32 val;
+ 
+ 	/* Ensure 25MHz reference clock is enabled for internal GEPHYs */
+-	val = readl(eth->base + ZX279133_GEPHY_REFCLK_REG);
+-	writel(val | ZX279133_GEPHY_REFCLK_25M,
+-	       eth->base + ZX279133_GEPHY_REFCLK_REG);
++	if (!eth->is_zx279133l) {
++		val = readl(eth->base + ZX279133_GEPHY_REFCLK_REG);
++		writel(val | ZX279133_GEPHY_REFCLK_25M,
++		       eth->base + ZX279133_GEPHY_REFCLK_REG);
++	}
+ 
+ 	/* nppt_smac_set_uni_mode(smac_idx, 0) */
+ 	val = readl(uni_reg);
+@@ -1139,7 +1247,7 @@
+ {
+ 	struct zx279133_eth *eth = container_of(config, struct zx279133_eth,
+ 					       phylink_config);
+-	void __iomem *xmac = eth->base + zx279133_xmac_base(eth);
++	void __iomem *xmac = zx279133_xmac_mmio(eth, eth->primary_xmac_index);
+ 	u32 val;
+ 
+ 	/* XMAC programming recovered from factory xmac_eee_conf(idx, enable). */
+@@ -1156,7 +1264,7 @@
+ {
+ 	struct zx279133_eth *eth = container_of(config, struct zx279133_eth,
+ 					       phylink_config);
+-	void __iomem *xmac = eth->base + zx279133_xmac_base(eth);
++	void __iomem *xmac = zx279133_xmac_mmio(eth, eth->primary_xmac_index);
+ 	u32 val;
+ 
+ 	if (timer > FIELD_MAX(ZX279133_XMAC_EEE_TIMER_MASK))
+--- a/drivers/net/ethernet/zte/zx279133-main.c
++++ b/drivers/net/ethernet/zte/zx279133-main.c
+@@ -290,9 +290,11 @@
+ 		u32 val;
+ 
+ 		mutex_lock(&eth->xmac_lock);
+-		val = readl(eth->base + ZX279133_GEPHY_REFCLK_REG);
+-		writel(val | ZX279133_GEPHY_REFCLK_25M,
+-		       eth->base + ZX279133_GEPHY_REFCLK_REG);
++		if (!eth->is_zx279133l) {
++			val = readl(eth->base + ZX279133_GEPHY_REFCLK_REG);
++			writel(val | ZX279133_GEPHY_REFCLK_25M,
++			       eth->base + ZX279133_GEPHY_REFCLK_REG);
++		}
+ 		for (p = 0; p < ARRAY_SIZE(eth->phys_ports); p++) {
+ 			u8 mac_idx = eth->phys_ports[p].mac_index;
+ 
+@@ -2715,6 +2717,8 @@
+ 	eth->ndev = ndev;
+ 	eth->is_zx279132 = of_device_is_compatible(dev->of_node,
+ 						    "zte,zx279132-nppt");
++	eth->is_zx279133l = of_device_is_compatible(dev->of_node,
++						     "zte,zx279133l-nppt");
+ 	eth->active_global_wan_port = ZX279133_WAN_PORT_NONE;
+ #ifdef CONFIG_DEBUG_FS
+ 	eth->last_flush_wanid = -1;
+@@ -3046,33 +3050,40 @@
+ 		return dev_err_probe(dev, PTR_ERR(eth->serdes),
+ 				     "failed to get SerDes PHY\n");
+ 
+-	pcs_np = of_parse_phandle(dev->of_node, "pcs-handle", 0);
+-	if (!pcs_np)
+-		return dev_err_probe(dev, -ENODEV, "PCS phandle is missing\n");
++	if (eth->is_zx279133l) {
++		eth->zxic_xpcs_base = devm_platform_ioremap_resource_byname(pdev, "xpcs");
++		if (IS_ERR(eth->zxic_xpcs_base))
++			return dev_err_probe(dev, PTR_ERR(eth->zxic_xpcs_base),
++					     "failed to map ZX279133L ZXIC XPCS\n");
++	} else {
++		pcs_np = of_parse_phandle(dev->of_node, "pcs-handle", 0);
++		if (!pcs_np)
++			return dev_err_probe(dev, -ENODEV, "PCS phandle is missing\n");
++
++		eth->xpcs_mdiodev = fwnode_mdio_find_device(of_fwnode_handle(pcs_np));
++		if (!eth->xpcs_mdiodev) {
++			of_node_put(pcs_np);
++			return dev_err_probe(dev, -EPROBE_DEFER,
++					     "XPCS MDIO device is unavailable\n");
++		}
+ 
+-	eth->xpcs_mdiodev = fwnode_mdio_find_device(of_fwnode_handle(pcs_np));
+-	if (!eth->xpcs_mdiodev) {
+-		of_node_put(pcs_np);
+-		return dev_err_probe(dev, -EPROBE_DEFER,
+-				     "XPCS MDIO device is unavailable\n");
+-	}
++		ret = devm_add_action_or_reset(dev, zx279133_mdio_device_put,
++					       eth->xpcs_mdiodev);
++		if (ret) {
++			of_node_put(pcs_np);
++			return ret;
++		}
+ 
+-	ret = devm_add_action_or_reset(dev, zx279133_mdio_device_put,
+-				       eth->xpcs_mdiodev);
+-	if (ret) {
++		eth->xpcs = xpcs_create_fwnode(of_fwnode_handle(pcs_np));
+ 		of_node_put(pcs_np);
+-		return ret;
+-	}
++		if (IS_ERR(eth->xpcs))
++			return dev_err_probe(dev, PTR_ERR(eth->xpcs),
++					     "failed to create XPCS handle\n");
+ 
+-	eth->xpcs = xpcs_create_fwnode(of_fwnode_handle(pcs_np));
+-	of_node_put(pcs_np);
+-	if (IS_ERR(eth->xpcs))
+-		return dev_err_probe(dev, PTR_ERR(eth->xpcs),
+-				     "failed to create XPCS handle\n");
+-
+-	ret = devm_add_action_or_reset(dev, zx279133_xpcs_destroy, eth->xpcs);
+-	if (ret)
+-		return ret;
++		ret = devm_add_action_or_reset(dev, zx279133_xpcs_destroy, eth->xpcs);
++		if (ret)
++			return ret;
++	}
+ 
+ 	ret = device_get_phy_mode(dev);
+ 	if (ret < 0)
+@@ -3105,7 +3116,8 @@
+ 	eth->phylink_config.lpi_capabilities =
+ 		MAC_2500FD | MAC_1000FD | MAC_100FD;
+ 	eth->phylink_config.lpi_timer_default = 1000;
+-	xpcs_config_eee_mult_fact(eth->xpcs, 1);
++	if (eth->xpcs)
++		xpcs_config_eee_mult_fact(eth->xpcs, 1);
+ 
+ 	eth->phylink = phylink_create(&eth->phylink_config, dev_fwnode(dev),
+ 				      eth->host_interface,
+@@ -3444,6 +3456,7 @@
+ static const struct of_device_id zx279133_eth_of_match[] = {
+ 	{ .compatible = "zte,zx279132-nppt" },
+ 	{ .compatible = "zte,zx279133-nppt" },
++	{ .compatible = "zte,zx279133l-nppt" },
+ 	{ }
+ };
+ MODULE_DEVICE_TABLE(of, zx279133_eth_of_match);
+@@ -3478,5 +3491,6 @@
+ module_exit(zx279133_npu_module_exit);
+ 
+ MODULE_FIRMWARE("zte/zx279133/mcode_intel.bin");
++MODULE_FIRMWARE("zte/zx279133/mcode_133l.bin");
+ MODULE_DESCRIPTION("ZTE ZX279133 NPPT Ethernet driver");
+ MODULE_LICENSE("GPL");
+--- a/drivers/net/ethernet/zte/zx279133-native.c
++++ b/drivers/net/ethernet/zte/zx279133-native.c
+@@ -351,7 +351,8 @@
+ 	ret = zx279133_native_plcr_io(eth, PLCR_BASE, &base, false);
+ 	if (ret)
+ 		return ret;
+-	if (mode != 3 || base != (eth->is_zx279132 ? PLCR_ZX279132_BASE : PLCR_CONFIGURED_BASE))
++	if (mode != 3 || base != (eth->is_zx279132 ? PLCR_ZX279132_BASE :
++				  (eth->is_zx279133l ? ZX279133L_SE_PLCR_BASE : PLCR_CONFIGURED_BASE)))
+ 		return -ESTALE;
+ 	return zx279133_native_eram_io(eth, base + id, words, write);
+ }
+--- a/drivers/net/ethernet/zte/zx279133-netdev.c
++++ b/drivers/net/ethernet/zte/zx279133-netdev.c
+@@ -312,7 +312,7 @@
+ 	 * hardware lifetime. hardware_unprepare() clears PCS bypass and
+ 	 * must run before the last reference is dropped.
+ 	 */
+-	if (!eth->xpcs_runtime_held) {
++	if (!eth->xpcs_runtime_held && eth->xpcs_mdiodev) {
+ 		ret = pm_runtime_resume_and_get(eth->xpcs_mdiodev->bus->parent);
+ 		if (ret < 0)
+ 			goto err_hardware_unprepare;
+@@ -360,7 +360,7 @@
+ 	if (first_user && !eth->multi_port_mode) {
+ 		zx279133_hardware_unprepare(eth);
+ 		if (eth->xpcs_runtime_held) {
+-			pm_runtime_put(eth->xpcs_mdiodev->bus->parent);
++			if (eth->xpcs_mdiodev) pm_runtime_put(eth->xpcs_mdiodev->bus->parent);
+ 			eth->xpcs_runtime_held = false;
+ 		}
+ 	}
+@@ -391,18 +391,24 @@
+ 	mutex_lock(&eth->datapath_lock);
+ 	if (eth->hardware_prepared) {
+ 		mutex_lock(&eth->xmac_lock);
+-		zx279133_xmac_close(eth, ZX279133_XMAC0_BASE,
+-				    ZX279133_XMAC_RX_CTRL);
+-		zx279133_xmac_close(eth, ZX279133_XMAC1_BASE,
+-				    ZX279133_XMAC_RX_CTRL);
++		if (eth->is_zx279133l) {
++			zx279133_xmac_set_enabled(eth, false);
++		} else {
++			zx279133_xmac_close(eth, ZX279133_XMAC0_BASE,
++					    ZX279133_XMAC_RX_CTRL);
++			zx279133_xmac_close(eth, ZX279133_XMAC1_BASE,
++					    ZX279133_XMAC_RX_CTRL);
++		}
+ 		mutex_unlock(&eth->xmac_lock);
+ 		zx279133_shared_rx_stop(eth);
+ 		zx279133_shared_tx_pause(eth);
+ 		mutex_lock(&eth->xmac_lock);
+-		zx279133_xmac_close(eth, ZX279133_XMAC0_BASE,
+-				    ZX279133_XMAC_TX_CTRL);
+-		zx279133_xmac_close(eth, ZX279133_XMAC1_BASE,
+-				    ZX279133_XMAC_TX_CTRL);
++		if (!eth->is_zx279133l) {
++			zx279133_xmac_close(eth, ZX279133_XMAC0_BASE,
++					    ZX279133_XMAC_TX_CTRL);
++			zx279133_xmac_close(eth, ZX279133_XMAC1_BASE,
++					    ZX279133_XMAC_TX_CTRL);
++		}
+ 		mutex_unlock(&eth->xmac_lock);
+ 		zx279133_route_set(eth, false);
+ 		zx279133_idm_tx_deactivate(eth);
+@@ -430,7 +436,7 @@
+ 		if (last_user) {
+ 			zx279133_shared_idm_release(eth, ndev, tx_quiesced);
+ 			if (eth->xpcs_runtime_held) {
+-				pm_runtime_put(eth->xpcs_mdiodev->bus->parent);
++				if (eth->xpcs_mdiodev) pm_runtime_put(eth->xpcs_mdiodev->bus->parent);
+ 				eth->xpcs_runtime_held = false;
+ 			}
+ 		} else {
+@@ -1320,6 +1326,22 @@
+ 	[ZX279133_XMAC_TX_OCTETS] = ZX279133_XMAC_STAT_TX_OCTETS,
+ };
+ 
++/* ZX279133L XMAC0 MMC offsets at zx279133_xmac_mmio(eth, 0) (0x1a040000),
++ * recovered from OEM np.ko xmac_get_stat().
++ */
++#define ZX279133L_XMAC_STAT_TX_OCTETS	0x0480
++#define ZX279133L_XMAC_STAT_TX_FRAMES	0x04a0
++#define ZX279133L_XMAC_STAT_TX_GOOD	0x0590
++#define ZX279133L_XMAC_STAT_RX_FRAMES	0x0800
++#define ZX279133L_XMAC_STAT_RX_OCTETS	0x0810
++
++static const u32 zx279133l_xmac_stat_regs[ZX279133_XMAC_STATS] = {
++	[ZX279133_XMAC_RX_FRAMES] = ZX279133L_XMAC_STAT_RX_FRAMES,
++	[ZX279133_XMAC_RX_OCTETS] = ZX279133L_XMAC_STAT_RX_OCTETS,
++	[ZX279133_XMAC_TX_FRAMES] = ZX279133L_XMAC_STAT_TX_FRAMES,
++	[ZX279133_XMAC_TX_OCTETS] = ZX279133L_XMAC_STAT_TX_OCTETS,
++};
++
+ static const u32 zx279133_smac_stat_regs[ZX279133_XMAC_STATS] = {
+ 	[ZX279133_XMAC_RX_FRAMES] = ZX279133_SMAC_STAT_RX_FRAMES,
+ 	[ZX279133_XMAC_RX_OCTETS] = ZX279133_SMAC_STAT_RX_OCTETS,
+@@ -1350,6 +1372,12 @@
+ 	if (slot < 4U)
+ 		return readl(eth->base + ZX279133_SMAC_BASE(slot) +
+ 			     zx279133_smac_stat_regs[i]);
++	if (eth->is_zx279133l) {
++		if (slot == 4U && eth->zxic_xpcs_base)
++			return readl(zx279133_xmac_mmio(eth, 0) +
++				     zx279133l_xmac_stat_regs[i]);
++		return 0;
++	}
+ 	if (slot == 4U)
+ 		return readl(eth->base + ZX279133_XMAC0_BASE +
+ 			     zx279133_xmac_stat_regs[i]);
+@@ -1777,15 +1805,28 @@
+ 				ZX279133_XMAC0_BASE : ZX279133_XMAC1_BASE;
+ 		u32 sopc_mac = 4U + eth->primary_xmac_index;
+ 
+-		data[ZX279133_STAT_XMAC_RX_FRAMES] =
+-			zx279133_hw_stat(eth, xmac_base +
+-					 ZX279133_XMAC_STAT_RX_FRAMES);
+-		data[ZX279133_STAT_XMAC_TX_FRAMES] =
+-			zx279133_hw_stat(eth, xmac_base +
+-					 ZX279133_XMAC_STAT_TX_FRAMES);
+-		data[ZX279133_STAT_XMAC_TX_GOOD] =
+-			zx279133_hw_stat(eth, xmac_base +
+-					 ZX279133_XMAC_STAT_TX_GOOD);
++		if (eth->is_zx279133l) {
++			bool hw_up = READ_ONCE(eth->hardware_prepared) &&
++				     eth->zxic_xpcs_base;
++			void __iomem *xmac = zx279133_xmac_mmio(eth, 0);
++
++			data[ZX279133_STAT_XMAC_RX_FRAMES] = hw_up ?
++				readl(xmac + ZX279133L_XMAC_STAT_RX_FRAMES) : 0;
++			data[ZX279133_STAT_XMAC_TX_FRAMES] = hw_up ?
++				readl(xmac + ZX279133L_XMAC_STAT_TX_FRAMES) : 0;
++			data[ZX279133_STAT_XMAC_TX_GOOD] = hw_up ?
++				readl(xmac + ZX279133L_XMAC_STAT_TX_GOOD) : 0;
++		} else {
++			data[ZX279133_STAT_XMAC_RX_FRAMES] =
++				zx279133_hw_stat(eth, xmac_base +
++						 ZX279133_XMAC_STAT_RX_FRAMES);
++			data[ZX279133_STAT_XMAC_TX_FRAMES] =
++				zx279133_hw_stat(eth, xmac_base +
++						 ZX279133_XMAC_STAT_TX_FRAMES);
++			data[ZX279133_STAT_XMAC_TX_GOOD] =
++				zx279133_hw_stat(eth, xmac_base +
++						 ZX279133_XMAC_STAT_TX_GOOD);
++		}
+ 		data[ZX279133_STAT_SOPC_READY] =
+ 			zx279133_hw_stat(eth,
+ 					 ZX279133_SMAC_SOPC_READY(sopc_mac));
+@@ -3113,10 +3154,12 @@
+ 		if (ret)
+ 			goto out_unlock;
+ 
+-		ret = pm_runtime_resume_and_get(eth->xpcs_mdiodev->bus->parent);
+-		if (ret < 0)
+-			goto err_hardware_unprepare;
+-		eth->xpcs_runtime_held = true;
++		if (eth->xpcs_mdiodev) {
++			ret = pm_runtime_resume_and_get(eth->xpcs_mdiodev->bus->parent);
++			if (ret < 0)
++				goto err_hardware_unprepare;
++			eth->xpcs_runtime_held = true;
++		}
+ 
+ 		ret = zx279133_shared_idm_prepare(eth);
+ 		if (ret)
+@@ -3131,7 +3174,7 @@
+ err_hardware_unprepare:
+ 	zx279133_hardware_unprepare(eth);
+ 	if (eth->xpcs_runtime_held) {
+-		pm_runtime_put(eth->xpcs_mdiodev->bus->parent);
++		if (eth->xpcs_mdiodev) pm_runtime_put(eth->xpcs_mdiodev->bus->parent);
+ 		eth->xpcs_runtime_held = false;
+ 	}
+ out_unlock:
+@@ -3204,7 +3247,7 @@
+ 	if (last_user) {
+ 		zx279133_shared_idm_release(eth, eth->lan_ndev, tx_quiesced);
+ 		if (eth->xpcs_runtime_held) {
+-			pm_runtime_put(eth->xpcs_mdiodev->bus->parent);
++			if (eth->xpcs_mdiodev) pm_runtime_put(eth->xpcs_mdiodev->bus->parent);
+ 			eth->xpcs_runtime_held = false;
+ 		}
+ 	} else {
+@@ -3397,7 +3440,7 @@
+ 		zx279133_program_spa_uc_macs(eth);
+ 	}
+ 
+-	if (!eth->xpcs_runtime_held) {
++	if (!eth->xpcs_runtime_held && eth->xpcs_mdiodev) {
+ 		ret = pm_runtime_resume_and_get(eth->xpcs_mdiodev->bus->parent);
+ 		if (ret < 0)
+ 			goto err_hw;
+@@ -3421,7 +3464,7 @@
+ 
+ err_xpcs:
+ 	if (did_xpcs && !eth->datapath_users) {
+-		pm_runtime_put(eth->xpcs_mdiodev->bus->parent);
++		if (eth->xpcs_mdiodev) pm_runtime_put(eth->xpcs_mdiodev->bus->parent);
+ 		eth->xpcs_runtime_held = false;
+ 	}
+ err_hw:
+@@ -3545,7 +3588,7 @@
+ 		}
+ 	}
+ 
+-	if (!eth->xpcs_runtime_held) {
++	if (!eth->xpcs_runtime_held && eth->xpcs_mdiodev) {
+ 		ret = pm_runtime_resume_and_get(eth->xpcs_mdiodev->bus->parent);
+ 		if (ret < 0)
+ 			return ret;
+--- a/drivers/net/ethernet/zte/zx279133-np.c
++++ b/drivers/net/ethernet/zte/zx279133-np.c
+@@ -314,6 +314,13 @@
+ 	for (i = 0; i < ARRAY_SIZE(zx279133_smct_offsets); i++)
+ 		eth->smct_saved[i] = readl(eth->base + zx279133_smct_offsets[i]);
+ 
++	if (eth->is_zx279133l) {
++		/* OEM np.ko smct_init (0x4e8a0): 133L keeps 12-bit 0xbff defaults. */
++		writel(ZX279133_SMCT_CTRL_VALUE, eth->base + ZX279133_SMCT_CTRL);
++		eth->smct_prepared = true;
++		return;
++	}
++
+ 	writel((eth->smct_saved[0] & ~ZX279133_SMCT_MC_TH_MASK) | sel_cfg0,
+ 	       eth->base + ZX279133_SMCT_SEL_CFG0);
+ 	writel((eth->smct_saved[1] & ~ZX279133_SMCT_MC_TH_MASK) | sel_cfg1,
+@@ -352,7 +359,8 @@
+ static int
+ zx279133_ppu_inst_block(struct zx279133_eth *eth, u32 pc, const u32 *lo, const u32 *hi)
+ {
+-	u32 max_pc = eth->is_zx279132 ? 16384U : ZX279133_MCODE_INST_NUM;
++	u32 max_pc = eth->is_zx279132 ? 16384U :
++		     (eth->is_zx279133l ? ZX279133L_MCODE_INST_NUM : ZX279133_MCODE_INST_NUM);
+ 	u32 value;
+ 	int ret;
+ 	int i;
+@@ -2841,7 +2849,7 @@
+ int zx279133_fast_age_read_clear(struct zx279133_eth *eth, u32 age,
+ 				 bool *used)
+ {
+-	u32 age_limit = eth->is_zx279132 ? ZX279132_SE_AGE_HW_DEPTH :
++	u32 age_limit = (eth->is_zx279132 || eth->is_zx279133l) ? ZX279132_SE_AGE_HW_DEPTH :
+ 					   ZX279133_SE_AGE_HW_DEPTH;
+ 	u32 data[ZX279133_SMMU0_WORDS];
+ 	bool first, paused;
+@@ -2961,7 +2969,7 @@
+ 				  u32 depth, u32 now_jiffies)
+ {
+ 	u32 buf[32][ZX279133_SMMU0_WORDS];
+-	u32 max_depth = eth->is_zx279132 ? ZX279132_FAST_AGE_DEPTH :
++	u32 max_depth = (eth->is_zx279132 || eth->is_zx279133l) ? ZX279132_FAST_AGE_DEPTH :
+ 					   ZX279133_FAST_AGE_BANK0_DEPTH;
+ 	u8 mode = eth->age_rclr128_mode;
+ 	u32 rows, row;
+@@ -3047,7 +3055,7 @@
+ 	 * or U-Boot; clear stale VID 1..4095 rows so br-lan PVID/VLAN admission
+ 	 * does not fail with -EBUSY on stale non-zero ERAM rows.
+ 	 */
+-	if (eth->is_zx279132) {
++	if (eth->is_zx279132 || eth->is_zx279133l) {
+ 		static const u32 zero_row[ZX279133_SMMU0_WORDS] = { 0, 0, 0, 0 };
+ 		bool paused;
+ 
+@@ -3937,6 +3945,8 @@
+ 		for (k = 0; k < ARRAY_SIZE(comp_cfg); k++) {
+ 			u32 cval = comp_cfg[k].val;
+ 
++			if (eth->is_zx279133l && comp_cfg[k].word == 0)
++				continue;
+ 			if (comp_phys && comp_cfg[k].word == 13)
+ 				cval |= 6U << 6;
+ 			ret = zx279133_spa_indirect_write(eth, comp_mem,
+@@ -4351,11 +4361,11 @@
+ 	u32 reg;
+ 	int ret;
+ 
+-	/* Program CPU port memory 0 with start PC 561 (0x463) */
++	/* Program CPU port memory 0 with start PC 561 (0x463) or 133L PC 525 (0x41b) */
+ 	ret = zx279133_spa_indirect_read(eth, 0, 0, &reg);
+ 	if (ret)
+ 		return ret;
+-	reg = (reg & ~GENMASK(23, 0)) | 0x463;
++	reg = (reg & ~GENMASK(23, 0)) | (eth->is_zx279133l ? 0x41bU : 0x463U);
+ 	ret = zx279133_spa_indirect_write(eth, 0, 0, reg);
+ 	if (ret)
+ 		return ret;
+@@ -4540,7 +4550,7 @@
+ 	ret = zx279133_spa_indirect_read(eth, 0, 0, &reg);
+ 	if (ret)
+ 		return ret;
+-	reg = (reg & ~GENMASK(23, 0)) | 0x463;
++	reg = (reg & ~GENMASK(23, 0)) | (eth->is_zx279133l ? 0x41bU : 0x463U);
+ 	ret = zx279133_spa_indirect_write(eth, 0, 0, reg);
+ 	if (ret)
+ 		return ret;
+@@ -4675,6 +4685,49 @@
+ 	{ 0x34, 1, 0x7, 0x8 },
+ };
+ 
++
++/* Exact 44-entry g_core_sdt_info_133L from TV5 OEM np.ko (.data+0x13d50). */
++static const u32 zx279133l_core_sdt_info[][4] = {
++	{ 0x00, 1, 0x3, 0x1000 }, { 0x01, 1, 0x3, 0x0001 },
++	{ 0x02, 1, 0x3, 0x0020 }, { 0x37, 1, 0x3, 0x0001 },
++	{ 0x14, 1, 0x3, 0x0020 }, { 0x15, 1, 0x3, 0x0020 },
++	{ 0x19, 1, 0x2, 0x0020 }, { 0x2e, 5, 0x3, 0x0100 },
++	{ 0x2f, 5, 0x3, 0x0100 }, { 0x32, 1, 0x3, 0x0040 },
++	{ 0x03, 1, 0x1, 0x2000 }, { 0x04, 1, 0x7, 0x2000 },
++	{ 0x08, 1, 0x0, 0x10000 }, { 0x16, 1, 0x3, 0x0020 },
++	{ 0x18, 1, 0x3, 0x0020 }, { 0x0f, 1, 0x3, 0x0020 },
++	{ 0x10, 1, 0x3, 0x0020 }, { 0x11, 1, 0x3, 0x0020 },
++	{ 0x06, 1, 0x3, 0x0040 }, { 0x29, 1, 0x3, 0x0020 },
++	{ 0x2a, 1, 0x3, 0x0020 }, { 0x2c, 1, 0x3, 0x0400 },
++	{ 0x09, 3, 0x8, 0x0064 }, { 0x0a, 3, 0xa, 0x0094 },
++	{ 0x0b, 3, 0x22, 0x00d4 }, { 0x0d, 3, 0x30, 0x00d8 },
++	{ 0x0e, 3, 0x10, 0x00fd }, { 0x2b, 3, 0x10, 0x00b8 },
++	{ 0x1a, 4, 0x001, 0x60000000 }, { 0x1b, 4, 0x0c0, 0x40000000 },
++	{ 0x1d, 4, 0x800, 0x40000000 }, { 0x38, 4, 0x040, 0x40000000 },
++	{ 0x3b, 4, 0x040, 0x40000000 }, { 0x3c, 4, 0x040, 0x40000000 },
++	{ 0x3d, 4, 0x040, 0x40000000 }, { 0x3e, 4, 0x080, 0x40000000 },
++	{ 0x3f, 4, 0x080, 0x40000000 }, { 0x26, 4, 0x010, 0x20000000 },
++	{ 0x12, 4, 0x008, 0x20000000 }, { 0x31, 4, 0x008, 0x20000000 },
++	{ 0x47, 4, 0x040, 0x40000000 }, { 0x40, 1, 0x3, 0x0020 },
++	{ 0x41, 1, 0x3, 0x0020 }, { 0x42, 1, 0x3, 0x0020 },
++};
++
++static int zx279133l_smmu0_eram_alloc(u32 bank_base[6], u32 bank_rem[6],
++				      u32 depth, u32 *out_base)
++{
++	unsigned int i;
++
++	for (i = 0; i < 6; i++) {
++		if (bank_rem[i] >= depth) {
++			*out_base = bank_base[i];
++			bank_base[i] += depth;
++			bank_rem[i] -= depth;
++			return 0;
++		}
++	}
++	return -ENOSPC;
++}
++
+ static const u32 zx279133_se_sdt_bit_len[8] = {
+ 	1, 32, 64, 128, 2, 4, 8, 16
+ };
+@@ -4993,7 +5046,8 @@
+ 
+ 	/* 4096-flow policer table, mode 3: base 45056 on ZX279132 vs 40960 on ZX279133. */
+ 	ret = zx279133_se_plcr_write(eth, 0x280017,
+-				     eth->is_zx279132 ? 45056U : 40960U);
++				     eth->is_zx279132 ? 45056U :
++				     (eth->is_zx279133l ? ZX279133L_SE_PLCR_BASE : 40960U));
+ 	if (ret)
+ 		return ret;
+ 	ret = zx279133_se_plcr_write(eth, 0x280016, 3);
+@@ -5032,32 +5086,39 @@
+ 
+ static int zx279133_se_sdt_create(struct zx279133_eth *eth)
+ {
++	const u32 (*sdt_tbl)[4] = eth->is_zx279133l ?
++				  zx279133l_core_sdt_info : zx279133_core_sdt_info;
++	size_t sdt_cnt = eth->is_zx279133l ?
++			 ARRAY_SIZE(zx279133l_core_sdt_info) :
++			 ARRAY_SIZE(zx279133_core_sdt_info);
++	/* 133L version2 ERAM banks after se_smmu0_skip_ram_for_qmg(1). */
++	u32 l133_base[6] = { 0, 8192, 12288, 20480, 24576, 0 };
++	u32 l133_rem[6] = { 0, 0, 7168, 2048, 1024, 0 };
+ 	u32 eram_base = zx279133_smmu0_eram_start(eth);
+-	u32 stat_base = 9 << 12;
++	u32 stat_base = eth->is_zx279133l ? (10U << 12) : (9U << 12);
+ 	u32 depth, base, bit_len;
+ 	u32 node[2];
+ 	unsigned int i;
+ 	int ret;
+ 
++	memset(eth->sdt_eram_base, 0, sizeof(eth->sdt_eram_base));
++
+ 	/* se_age_manage_init: parser age table depth register. */
+ 	writel(2047, eth->pps_base + 0x400c4);
+ 
+-	for (i = 0; i < ARRAY_SIZE(zx279133_core_sdt_info); i++) {
+-		u32 sdt_no = zx279133_core_sdt_info[i][0];
+-		u32 type = zx279133_core_sdt_info[i][1];
+-		u32 a = zx279133_core_sdt_info[i][2];
+-		u32 b = zx279133_core_sdt_info[i][3];
++	for (i = 0; i < sdt_cnt; i++) {
++		u32 sdt_no = sdt_tbl[i][0];
++		u32 type = sdt_tbl[i][1];
++		u32 a = sdt_tbl[i][2];
++		u32 b = sdt_tbl[i][3];
+ 
+ 		if (sdt_no == 0x34 && !eth->zx201_tagging)
+ 			continue;
+ 		/*
+ 		 * Both ZX279133 & ZX279132 relocate SDT 0x2c (8192) to ERAM tail.
+-		 * Keep SDT 0x1d at factory 1024 pairs on both SoCs: mcode_intel.bin
+-		 * extracts 10-bit stat_id (0..1023) at all SDT 0x1d sites, so indices
+-		 * >= 1024 would silently wrap mod 1024; overflow degrades cleanly to
+-		 * uncounted HW offload in fnoffload.
++		 * ZX279133L keeps OEM SDT 0x2c (1024 blocks) in Bank 4.
+ 		 */
+-		if (sdt_no == 0x2c)
++		if (!eth->is_zx279133l && sdt_no == 0x2c)
+ 			continue;
+ 
+ 		switch (type) {
+@@ -5065,10 +5126,23 @@
+ 		case 5:
+ 			bit_len = zx279133_se_sdt_bit_len[a & 7];
+ 			depth = (bit_len * b + 127) >> 7;
+-			base = zx279133_smmu0_eram_alloc(eth, &eram_base, depth);
++			if (eth->is_zx279133l) {
++				ret = zx279133l_smmu0_eram_alloc(l133_base,
++								 l133_rem,
++								 depth, &base);
++				if (ret)
++					return dev_err_probe(eth->dev, ret,
++						"ZX279133L ERAM alloc failed for SDT %#x (depth=%u)\n",
++						sdt_no, depth);
++			} else {
++				base = zx279133_smmu0_eram_alloc(eth, &eram_base, depth);
++			}
++			if (sdt_no < ARRAY_SIZE(eth->sdt_eram_base))
++				eth->sdt_eram_base[sdt_no] = base;
+ 			if (sdt_no == 0x2c) {
+ 				eth->fast_ikey_base = base;
+-				eth->fast_ikey_depth = ZTE_NPPT_FAST_IKEY_DEPTH;
++				eth->fast_ikey_depth = eth->is_zx279133l ?
++					b : ZTE_NPPT_FAST_IKEY_DEPTH;
+ 			}
+ 			ret = zx279133_se_sdt_eram_write(eth, sdt_no, depth,
+ 							 base, a);
+@@ -5167,7 +5241,15 @@
+ 		}
+ 	}
+ 
+-	{
++	if (eth->is_zx279133l) {
++		dev_info(eth->dev,
++			 "ZX279133L SE tables: VLAN=%u GLOBAL=%u WANID=%u MF=%u PRO=%u PT=%u IKEY=%u(%u) STAT=%u(%u)\n",
++			 eth->sdt_eram_base[0x00], eth->sdt_eram_base[0x01],
++			 eth->sdt_eram_base[0x02], eth->sdt_eram_base[0x32],
++			 eth->sdt_eram_base[0x08], eth->sdt_eram_base[0x06],
++			 eth->fast_ikey_base, eth->fast_ikey_depth,
++			 eth->fast_stat_base, eth->fast_stat_depth);
++	} else {
+ 		const char *soc = eth->is_zx279132 ? "ZX279132" : "ZX279133";
+ 		u32 ikey_depth = ZX279132_FAST_IKEY_DEPTH;
+ 		u32 ikey_base = zx279133_smmu0_eram_alloc(eth, &eram_base,
+@@ -5461,7 +5543,8 @@
+ static int zx279133_ppu_instruction_read(struct zx279133_eth *eth, u16 pc,
+ 				       u64 block[4])
+ {
+-	u32 max_pc = eth->is_zx279132 ? 16384U : ZX279133_MCODE_INST_NUM;
++	u32 max_pc = eth->is_zx279132 ? 16384U :
++		     (eth->is_zx279133l ? ZX279133L_MCODE_INST_NUM : ZX279133_MCODE_INST_NUM);
+ 	u32 value;
+ 	unsigned int i;
+ 	int ret;
+@@ -11435,31 +11518,38 @@
+ 	memset(eth->ppu_l2br_d13_prog, 0, sizeof(eth->ppu_l2br_d13_prog));
+ 	WRITE_ONCE(eth->ppu_l2br_d13u_active, false);
+ 	memset(eth->ppu_l2br_d13u_prog, 0, sizeof(eth->ppu_l2br_d13u_prog));
+-	ret = request_firmware(&fw, "zte/zx279133/mcode_intel.bin", eth->dev);
++	const char *fw_name = eth->is_zx279133l ?
++			      "zte/zx279133/mcode_133l.bin" :
++			      "zte/zx279133/mcode_intel.bin";
++	u32 expected_inst = eth->is_zx279133l ?
++			    ZX279133L_MCODE_INST_NUM : ZX279133_MCODE_INST_NUM;
++	bool eff_vlan_offload = vlan_offload && !eth->is_zx279133l;
++
++	ret = request_firmware(&fw, fw_name, eth->dev);
+ 	if (ret)
+ 		return dev_err_probe(eth->dev, ret,
+-				     "failed to load PPU microcode\n");
++				     "failed to load PPU microcode %s\n", fw_name);
+ 
+ 	if (fw->size < 48 ||
+ 	    get_unaligned_be32(fw->data) != ZX279133_MCODE_MAGIC ||
+-	    get_unaligned_be32(fw->data + 8) != ZX279133_MCODE_INST_NUM)
++	    get_unaligned_be32(fw->data + 8) != expected_inst)
+ 		goto err_fw;
+ 
+ 	inst_num = get_unaligned_be32(fw->data + 8);
+ 	first = get_unaligned_be32(fw->data + 12);
+-	if (!first || first > ZX279133_MCODE_INST_NUM - 80)
++	if (!first || first > expected_inst - 80)
+ 		goto err_fw;
+ 	first = ALIGN(first, 4);
+-	if (first > ZX279133_MCODE_INST_NUM - 80 ||
++	if (first > expected_inst - 80 ||
+ 	    first * 8 + 16 > fw->size || inst_num * 8 < 624 ||
+ 	    inst_num * 8 + 16 > fw->size)
+ 		goto err_fw;
+ 	fw_crc = crc32_le(~0U, fw->data, fw->size) ^ ~0U;
+-	hash = rx_hash && fw->size == 103456 && fw_crc == 0xef1d7647;
+-	if (rx_hash && !hash)
++	hash = rx_hash && !eth->is_zx279133l && fw->size == 103456 && fw_crc == 0xef1d7647;
++	if (rx_hash && !hash && !eth->is_zx279133l)
+ 		dev_warn(eth->dev, "uncalibrated PPU firmware; retaining native RX queues\n");
+ 
+-	if (vlan_offload &&
++	if (eff_vlan_offload &&
+ 	    (fw_crc != 0xef1d7647 || fw->size != 103456 ||
+ 	     get_unaligned_be64(fw->data + 16 + 139 * 8) !=
+ 					0x0010c0000000001fULL ||
+@@ -11500,8 +11590,9 @@
+ 		}
+ 	}
+ 	agclk = zx279133_pps_agclk_get(eth, ZX279133_PPU_CORE_AGCLK);
+-	tail_base = eth->is_zx279132 ?
+-		    ZX279132_PPU_OEM_TAIL_START : ZX279133_PPU_OEM_TAIL_START;
++	tail_base = eth->is_zx279132 ? ZX279132_PPU_OEM_TAIL_START :
++		    (eth->is_zx279133l ? ZX279133L_PPU_OEM_TAIL_START :
++					 ZX279133_PPU_OEM_TAIL_START);
+ 	/* Establish deterministic 100% IDLE baseline across Zone G / E1 / E2 */
+ 	ret = zx279133_ppu_scrub_idle_range(eth, first, tail_base - first);
+ 	if (ret)
+@@ -11550,11 +11641,11 @@
+ 			 * WAN PC582 loads SPR19 from packet metadata word 13. Keep the
+ 			 * following gap/packing instructions and both IPv6 paths intact.
+ 			 */
+-			if (vlan_offload && i == 136) {
++			if (eff_vlan_offload && i == 136) {
+ 				hi[3] = 0x0500c09c;
+ 				lo[3] = 0x0000852b;
+ 			}
+-			if (vlan_offload && i == 648) {
++			if (eff_vlan_offload && i == 648) {
+ 				hi[2] = 0x0500c09c;
+ 				lo[2] = 0x0000852b;
+ 			}
+@@ -11574,8 +11665,9 @@
+ 	 * SRAM: PC 12208..12287 on ZX279133 (12K) vs PC 16304..16383 on
+ 	 * ZX279132 (16K, per g7615-ct np.ko np_downlaod_mcode @ 0x95940).
+ 	 */
+-	tail_base = eth->is_zx279132 ?
+-		    ZX279132_PPU_OEM_TAIL_START : ZX279133_PPU_OEM_TAIL_START;
++	tail_base = eth->is_zx279132 ? ZX279132_PPU_OEM_TAIL_START :
++		    (eth->is_zx279133l ? ZX279133L_PPU_OEM_TAIL_START :
++					 ZX279133_PPU_OEM_TAIL_START);
+ 	p = fw->data + 8 * inst_num - 624;
+ 	for (i = 0; i < 80; i += 4) {
+ 		for (entry = 0; entry < 4; entry++) {
+@@ -11593,12 +11685,12 @@
+ 		if (ret)
+ 			goto out_gate;
+ 	}
+-	if (vlan_offload) {
++	if (eff_vlan_offload) {
+ 		ret = zx279133_ppu_v6_vid_prepare(eth, fw);
+ 		if (ret)
+ 			goto out_gate;
+ 	}
+-	if (eth->multi_port_mode) {
++	if (eth->multi_port_mode && !eth->is_zx279133l) {
+ 		ret = zx279133_ppu_sg351_pppoe_prepare(eth, fw);
+ 		if (ret)
+ 			goto out_gate;
+@@ -11682,7 +11774,8 @@
+ 			 * other.
+ 			 */
+ 			entry = value >> 26;
+-			if ((value & BIT(25)) && entry != 62) {
++			if ((value & BIT(25)) && entry != 62 &&
++			    (!eth->is_zx279133l || entry <= 15U)) {
+ 				u32 v;
+ 
+ 				ret = zx279133_spa_indirect_read(eth, entry, 0,
+@@ -11712,8 +11805,8 @@
+ 	eth->ppu_version_major = version_major;
+ 	eth->ppu_version_minor = version_minor;
+ 	WRITE_ONCE(eth->ppu_firmware_crc32, fw_crc);
+-	WRITE_ONCE(eth->vid_key_active, vlan_offload);
+-	WRITE_ONCE(eth->ipv6_vid_key_active, vlan_offload);
++	WRITE_ONCE(eth->vid_key_active, eff_vlan_offload);
++	WRITE_ONCE(eth->ipv6_vid_key_active, eff_vlan_offload);
+ 	eth->ppu_version_valid = version_valid;
+ 	WRITE_ONCE(eth->rx_hash_active, hash);
+ 	WRITE_ONCE(eth->rx_hash_ipv6_active, hash && rx_hash_ipv6);
+@@ -11875,7 +11968,7 @@
+ 	 * and 15 stay 0. attr 4 writes 7 at address 0 for the PON-side
+ 	 * memory ids 49-54.
+ 	 */
+-	for (mem_id = 0; mem_id < 64; mem_id++) {
++	for (mem_id = 0; mem_id < (eth->is_zx279133l ? 16U : 64U); mem_id++) {
+ 		if (!zx279133_spa_indirect_read(eth, mem_id, 10, &value)) {
+ 			value = (value & ~GENMASK(27, 0)) | 0x0a00000c;
+ 			zx279133_spa_indirect_write(eth, mem_id, 10, value);
+@@ -11906,6 +11999,7 @@
+ 		zx279133_spa_indirect_write(eth, 15, 13, value);
+ 	}
+ 
++	if (!eth->is_zx279133l)
+ 	for (mem_id = 49; mem_id < 55; mem_id++) {
+ 		if (zx279133_spa_indirect_read(eth, mem_id, 0, &value))
+ 			continue;
+@@ -12359,6 +12453,13 @@
+ 	u32 base = zx279133_smmu0_eram_start(eth);
+ 	unsigned int i;
+ 
++	if (eth->is_zx279133l) {
++		if (sdt >= ARRAY_SIZE(eth->sdt_eram_base) || !eth->sdt_eram_base[sdt])
++			return -ENOENT;
++		return zx279133_native_eram_io(eth, eth->sdt_eram_base[sdt] + index,
++					       data, write);
++	}
++
+ 	/* Match se_sdt_create's configured allocation, not an OEM BSS pointer. */
+ 	for (i = 0; i < ARRAY_SIZE(zx279133_core_sdt_info); i++) {
+ 		const u32 *entry = zx279133_core_sdt_info[i];
+--- a/drivers/net/ethernet/zte/zx279133-offload-api.c
++++ b/drivers/net/ethernet/zte/zx279133-offload-api.c
+@@ -162,6 +162,7 @@
+ void zte_nppt_get_info(struct zte_nppt *np, struct zte_nppt_info *info)
+ {
+ 	bool is_132 = np->eth && np->eth->is_zx279132;
++	bool is_133l = np->eth && np->eth->is_zx279133l;
+ 
+ 	*info = (struct zte_nppt_info) {
+ 		.api_version = ZTE_NPPT_API_VERSION,
+@@ -196,13 +197,14 @@
+ 				     np->eth->ppu_version_valid,
+ 		.stat_depth = (np->eth && np->eth->fast_stat_depth) ?
+ 			      np->eth->fast_stat_depth : ZX279133_FAST_STAT_DEPTH,
+-		.age_depth = is_132 ? ZX279132_FAST_AGE_DEPTH :
++		.age_depth = (is_132 || is_133l) ? ZX279132_FAST_AGE_DEPTH :
+ 				      ((np->eth && np->eth->age_rclr128_mode) ?
+ 				       ZX279133_FAST_AGE_BANK0_DEPTH :
+ 				       ZX279133_FAST_AGE_DEPTH),
+ 		.ddr_bytes = ZTE_NPPT_DDR_BYTES,
+ 		.ddr_ways = (np->eth && np->eth->ppu_ddr4_chain_active) ? 4U : 1U,
+-		.zcam_slots = is_132 ? ZX279132_ZCAM_SLOTS : ZTE_NPPT_ZCAM_SLOTS,
++		.zcam_slots = is_133l ? ZX279133L_ZCAM_SLOTS :
++			      (is_132 ? ZX279132_ZCAM_SLOTS : ZTE_NPPT_ZCAM_SLOTS),
+ 		.zcam_reserve = 256U,
+ 		.generation = np->generation,
+ 		.ready = np->eth && np->eth->hardware_prepared,
+@@ -701,6 +703,11 @@
+ 	return np && np->eth && np->eth->is_zx279132;
+ }
+ 
++bool zx279133_nppt_is_zx279133l(struct zte_nppt *np)
++{
++	return np && np->eth && np->eth->is_zx279133l;
++}
++
+ unsigned int zte_nppt_zcam_slots(struct zte_nppt *np)
+ {
+ 	return zx279133_hosts_zcam_slots(np->hosts);
+@@ -1309,7 +1316,7 @@
+ 				const u32 *src, u32 *dst, unsigned int words)
+ {
+ 	struct zx279133_eth *eth = np->eth;
+-	u8 max_cells = eth->is_zx279132 ? 4U : 5U;
++	u8 max_cells = eth->is_zx279133l ? 2U : (eth->is_zx279132 ? 4U : 5U);
+ 	unsigned long flags;
+ 	u32 agclk, cmd, status;
+ 	int i, ret;
+@@ -1557,14 +1564,23 @@
+ 		limits->spa[i].rc = -ECANCELED;
+ 	}
+ 	/* These are configuration registers, not read-clear MMC counters. */
+-	limits->xmac_rx[0] = readl(eth->base + ZX279133_XMAC0_BASE +
+-				  ZX279133_XMAC_RX_CTRL);
+-	limits->xmac_frame[0] = readl(eth->base + ZX279133_XMAC0_BASE +
+-				     ZX279133_XMAC_FRAME_CFG);
+-	limits->xmac_rx[1] = readl(eth->base + ZX279133_XMAC1_BASE +
+-				  ZX279133_XMAC_RX_CTRL);
+-	limits->xmac_frame[1] = readl(eth->base + ZX279133_XMAC1_BASE +
+-				     ZX279133_XMAC_FRAME_CFG);
++	if (eth->is_zx279133l) {
++		void __iomem *xm = zx279133_xmac_mmio(eth, 0);
++
++		limits->xmac_rx[0] = readl(xm + ZX279133_XMAC_RX_CTRL);
++		limits->xmac_frame[0] = readl(xm + ZX279133_XMAC_FRAME_CFG);
++		limits->xmac_rx[1] = 0;
++		limits->xmac_frame[1] = 0;
++	} else {
++		limits->xmac_rx[0] = readl(eth->base + ZX279133_XMAC0_BASE +
++					  ZX279133_XMAC_RX_CTRL);
++		limits->xmac_frame[0] = readl(eth->base + ZX279133_XMAC0_BASE +
++					     ZX279133_XMAC_FRAME_CFG);
++		limits->xmac_rx[1] = readl(eth->base + ZX279133_XMAC1_BASE +
++					  ZX279133_XMAC_RX_CTRL);
++		limits->xmac_frame[1] = readl(eth->base + ZX279133_XMAC1_BASE +
++					     ZX279133_XMAC_FRAME_CFG);
++	}
+ 	limits->sdet_up = readl(eth->base + ZX279133_SDET_FRAME_CFG);
+ 	limits->sdet_down = readl(eth->base + ZX279133_SDET_DOWN_FRAME_CFG);
+ 	limits->global_rc = zx279133_native_sdt128_io(eth, 1, 0,
+--- a/drivers/net/ethernet/zte/zx279133-pon-serdes.c
++++ b/drivers/net/ethernet/zte/zx279133-pon-serdes.c
+@@ -369,6 +369,215 @@
+ 			     &zx279133_pon_serdes_descs[5];
+ }
+ 
++
++struct zx279133l_serdes_reg {
++	u16 off;
++	u32 val;
++};
++
++/*
++ * Exact ZX279133L PON lane register profiles disassembled from TV5 OEM
++ * plat_132.ko (mode_*_cfg_133L @ +0x18000 from pon_serdes_base 0x16000000).
++ */
++static const struct zx279133l_serdes_reg zx279133l_pon_gpon_lane[] = {
++	{ 0x000, 0x8720U }, { 0x008, 0x0000U }, { 0x014, 0x3c0fU },
++	{ 0x028, 0x0010U }, { 0x030, 0x0337U }, { 0x068, 0xe000U },
++	{ 0x070, 0x6900U }, { 0x080, 0x0037U }, { 0x084, 0x0037U },
++	{ 0x090, 0x3410U }, { 0x098, 0x0003U }, { 0x09c, 0x0630U },
++	{ 0x0a4, 0x3d00U }, { 0x0e4, 0x8000U }, { 0x100, 0x0000U },
++	{ 0x104, 0x000cU }, { 0x120, 0xc481U }, { 0x128, 0x5504U },
++	{ 0x130, 0x0004U }, { 0x12c, 0xa02aU }, { 0x148, 0x4063U },
++	{ 0x274, 0xff00U }, { 0x278, 0x1fdfU }, { 0x27c, 0xfcc0U },
++	{ 0x09c, 0x0620U },
++};
++
++static const struct zx279133l_serdes_reg zx279133l_pon_xgpon_lane[] = {
++	{ 0x000, 0x8520U }, { 0x008, 0x0300U }, { 0x014, 0x3c0bU },
++	{ 0x028, 0x0010U }, { 0x030, 0x0337U }, { 0x080, 0x0037U },
++	{ 0x084, 0x0037U }, { 0x090, 0x1010U }, { 0x09c, 0x0630U },
++	{ 0x0a4, 0x3d00U }, { 0x0c8, 0x0100U }, { 0x0e4, 0x8000U },
++	{ 0x100, 0x0001U }, { 0x104, 0x000cU }, { 0x120, 0xc481U },
++	{ 0x128, 0x5504U }, { 0x130, 0x0004U }, { 0x12c, 0xa02aU },
++	{ 0x148, 0x4063U }, { 0x274, 0xff00U }, { 0x278, 0x1fdfU },
++	{ 0x27c, 0xfcc0U }, { 0x09c, 0x0620U },
++};
++
++static const struct zx279133l_serdes_reg zx279133l_pon_xgspon_lane[] = {
++	{ 0x000, 0x8120U }, { 0x008, 0x0300U }, { 0x014, 0x3c0aU },
++	{ 0x028, 0x0010U }, { 0x080, 0x0037U }, { 0x084, 0x0037U },
++	{ 0x09c, 0x0630U }, { 0x0a4, 0x3d00U }, { 0x0e4, 0x8008U },
++	{ 0x100, 0x0001U }, { 0x104, 0x000cU }, { 0x120, 0xc481U },
++	{ 0x128, 0x5504U }, { 0x12c, 0xa02aU }, { 0x130, 0x0004U },
++	{ 0x148, 0x4063U }, { 0x274, 0xff00U }, { 0x278, 0x1fdfU },
++	{ 0x27c, 0xfcc0U }, { 0x09c, 0x0620U },
++};
++
++static const struct zx279133l_serdes_reg zx279133l_pon_10gepon_asym_lane[] = {
++	{ 0x000, 0x0f20U }, { 0x008, 0x0000U }, { 0x00c, 0x8000U },
++	{ 0x010, 0x0010U }, { 0x014, 0x3c0dU }, { 0x030, 0x0337U },
++	{ 0x06c, 0x4f00U }, { 0x080, 0x0037U }, { 0x084, 0x0037U },
++	{ 0x09c, 0x0630U }, { 0x0a4, 0x3d00U }, { 0x0ac, 0x0002U },
++	{ 0x0e4, 0x8000U }, { 0x100, 0x0001U }, { 0x104, 0x000cU },
++	{ 0x120, 0x0480U }, { 0x128, 0x5524U }, { 0x12c, 0xa02aU },
++	{ 0x130, 0x0004U }, { 0x138, 0x0840U }, { 0x140, 0x923fU },
++	{ 0x148, 0x4063U }, { 0x274, 0xff00U }, { 0x278, 0x1fdfU },
++	{ 0x27c, 0xfcc0U }, { 0x09c, 0x0620U },
++};
++
++static const struct zx279133l_serdes_reg zx279133l_pon_10gepon_sym_lane[] = {
++	{ 0x000, 0x8720U }, { 0x00c, 0x8000U }, { 0x010, 0x0010U },
++	{ 0x014, 0x3c0dU }, { 0x06c, 0x4f00U }, { 0x080, 0x0fffU },
++	{ 0x084, 0x0fffU }, { 0x09c, 0x0630U }, { 0x0a4, 0x3d00U },
++	{ 0x0ac, 0x0002U }, { 0x0e4, 0x8000U }, { 0x100, 0x0001U },
++	{ 0x104, 0x000cU }, { 0x120, 0x0480U }, { 0x12c, 0xa02aU },
++	{ 0x138, 0x083fU }, { 0x140, 0x923fU }, { 0x148, 0x4063U },
++	{ 0x274, 0xff00U }, { 0x278, 0x1fdfU }, { 0x27c, 0xfcc0U },
++	{ 0x09c, 0x0620U },
++};
++
++u32 zx279133_pon_serdes_pll_stat(struct zx279133_pon *pon)
++{
++	if (!pon || !pon->pon_serdes_base)
++		return 0U;
++	if (pon->is_zx279133l) {
++		u32 lc = readl(pon->pon_serdes_base + 0x08070);
++		u32 ln = readl(pon->pon_serdes_base + 0x180c0);
++
++		return ((lc & BIT(8)) && (ln & BIT(10))) ? BIT(0) : 0U;
++	}
++	return readl(pon->pon_serdes_base + 0xd0);
++}
++
++u32 zx279133_pon_serdes_rx_stat(struct zx279133_pon *pon)
++{
++	if (!pon || !pon->pon_serdes_base)
++		return BIT(0);
++	if (pon->is_zx279133l) {
++		u32 cdr = readl(pon->pon_serdes_base + 0x18468);
++
++		/* Match ZX279133 +0xe4 contract: BIT(1)=cdr_locked, BIT(0)=rx_los */
++		return (cdr & BIT(14)) ? BIT(1) : BIT(0);
++	}
++	return readl(pon->pon_serdes_base + 0xe4);
++}
++
++static void zx279133l_pon_serdes_hw_init(struct zx279133_pon *pon,
++					 const struct zx279133_pon_serdes_desc *desc)
++{
++	void __iomem *serdes = pon->pon_serdes_base;
++	void __iomem *lcpll = serdes + 0x08000;
++	void __iomem *lane = serdes + 0x18000;
++	const struct zx279133l_serdes_reg *tbl;
++	size_t tbl_len, i;
++	u32 val, lc_stat = 0, ln_stat = 0, cdr_stat = 0;
++	int lc_ret, ln_ret;
++
++	/*
++	 * Ensure shared TOPCRM SerDes resets/clocks are deasserted without
++	 * ever asserting bits 0/1/4/16 (which would reset live uni_serdes!).
++	 */
++	val = readl(pon->topcrm_base + 0x60);
++	if ((val & (BIT(8) | BIT(9) | BIT(12))) != (BIT(8) | BIT(9) | BIT(12)))
++		writel(val | BIT(8) | BIT(9) | BIT(12), pon->topcrm_base + 0x60);
++	val = readl(pon->topcrm_base + 0x70);
++	if ((val & (BIT(0) | BIT(1) | BIT(4) | BIT(16))) !=
++	    (BIT(0) | BIT(1) | BIT(4) | BIT(16)))
++		writel(val | BIT(0) | BIT(1) | BIT(4) | BIT(16),
++		       pon->topcrm_base + 0x70);
++
++	/* Step 1: pon_serdes_mcu_cfg_init (plat_132.ko @ 0x40f0) */
++	if (pon->serdes_133l_inited) {
++		writel(readl(lane + 0x9c) & ~BIT(4), lane + 0x9c);
++		writel(readl(lcpll + 0x60) & ~BIT(0), lcpll + 0x60);
++	}
++	usleep_range(1000, 1200);
++	writel(0xc7d0U, serdes + 0x04);
++	writel(1U, serdes + 0x08);
++
++	/* pon_serdes_lcpll_or_ropll_cfg (plat_132.ko @ 0x3e40) */
++	if (desc->is_epon) {
++		writel(0x0001U, lcpll + 0x08);
++		writel(0x03d0U, lcpll + 0x1c);
++		writel(0x4090U, lcpll + 0x40);
++		writel(0x00ceU, lcpll + 0x58);
++		writel(0x4000U, lcpll + 0x5c);
++	} else {
++		writel(0x0001U, lcpll + 0x08);
++		writel(0x03d0U, lcpll + 0x1c);
++		writel(0x4040U, lcpll + 0x40);
++		writel(0x9c40U, lcpll + 0x50);
++		writel(0x00c7U, lcpll + 0x58);
++		writel(0x10cbU, lcpll + 0x5c);
++	}
++	writel(readl(lcpll + 0x60) & ~BIT(0), lcpll + 0x60);
++	writel(readl(lcpll + 0x60) | BIT(0), lcpll + 0x60);
++
++	lc_ret = readl_poll_timeout(lcpll + 0x70, lc_stat,
++				    lc_stat & BIT(8), 1000, 200000);
++
++	/* Step 2: pon_serdes_lane_work_mode_set (plat_132.ko @ 0x43b0) */
++	writel(readl(serdes + 0x00) & ~BIT(7), serdes + 0x00);
++	writel(readl(lane + 0x7c) & ~BIT(13), lane + 0x7c);
++
++	switch (desc->mode) {
++	case ZTE_PON_MODE_GPON:
++		tbl = zx279133l_pon_gpon_lane;
++		tbl_len = ARRAY_SIZE(zx279133l_pon_gpon_lane);
++		break;
++	case ZTE_PON_MODE_XGSPON:
++		tbl = zx279133l_pon_xgspon_lane;
++		tbl_len = ARRAY_SIZE(zx279133l_pon_xgspon_lane);
++		break;
++	case ZTE_PON_MODE_10GEPON_SYM:
++		tbl = zx279133l_pon_10gepon_sym_lane;
++		tbl_len = ARRAY_SIZE(zx279133l_pon_10gepon_sym_lane);
++		break;
++	case ZTE_PON_MODE_EPON:
++	case ZTE_PON_MODE_10GEPON_ASYM:
++		tbl = zx279133l_pon_10gepon_asym_lane;
++		tbl_len = ARRAY_SIZE(zx279133l_pon_10gepon_asym_lane);
++		break;
++	case ZTE_PON_MODE_XGPON:
++	default:
++		tbl = zx279133l_pon_xgpon_lane;
++		tbl_len = ARRAY_SIZE(zx279133l_pon_xgpon_lane);
++		break;
++	}
++
++	for (i = 0; i < tbl_len; i++)
++		writel(tbl[i].val, lane + tbl[i].off);
++
++	writel(readl(lane + 0x58) | BIT(15), lane + 0x58);
++	writel(readl(lane + 0x9c) | BIT(4), lane + 0x9c);
++
++	ln_ret = readl_poll_timeout(lane + 0xc0, ln_stat,
++				    ln_stat & BIT(10), 1000, 200000);
++	cdr_stat = readl(lane + 0x468);
++
++	/*
++	 * Step 3: Keep ZX279133L shared 2500 MHz PLL_FPP (topcrm+0xc0/0xc4)
++	 * continuously locked to the 25 MHz XTAL (0x08[1:0]=0) set by U-Boot.
++	 * Re-parenting PLL_FPP onto PON SerDes ref (0x08[1:0]=2) or powering it
++	 * down via BIT(28) glitches live sys_aclk/cci_aclk/NPU/GMAC clocks when
++	 * switching between GPON/XG-PON and EPON/10G-EPON at runtime; the PON
++	 * SerDes LCPLL at 0x16008000 already synthesizes 9.95328G and 10.3125G
++	 * directly from the 25 MHz crystal.
++	 */
++
++	pon->serdes_133l_inited = true;
++	pon->first_pll_status = zx279133_pon_serdes_pll_stat(pon);
++	pon->serdes_sequence = (!lc_ret && !ln_ret) ?
++		"zx279133l-lcpll" : "zx279133l-pending";
++	if (lc_ret || ln_ret)
++		dev_warn(pon->dev,
++			 "ZX279133L PON SerDes lock pending (lcpll=%#x lane=%#x cdr=%#x)\n",
++			 lc_stat, ln_stat, cdr_stat);
++	else
++		dev_info(pon->dev,
++			 "ZX279133L PON SerDes locked (mode=%u lcpll=%#x lane=%#x cdr=%#x)\n",
++			 desc->mode, lc_stat, ln_stat, cdr_stat);
++}
++
+ void zx279133_pon_serdes_isolate(struct zx279133_pon *pon)
+ {
+ 	u32 val;
+@@ -376,10 +585,17 @@
+ 	if (!pon || pon->is_zx279132 || !pon->pon_serdes_base ||
+ 	    !pon->topcrm_base)
+ 		return;
+-	if (!(readl(pon->topcrm_base + 0x44) & BIT(0)) ||
++	if (!zx279133_pon_serdes_pclk_on(pon) ||
+ 	    (readl(pon->topcrm_base + 0x70) & GENMASK(1, 0)) != GENMASK(1, 0))
+ 		return;
+ 
++	if (pon->is_zx279133l) {
++		val = readl(pon->pon_serdes_base + 0x18058);
++		writel(val | BIT(15), pon->pon_serdes_base + 0x18058);
++		(void)readl(pon->pon_serdes_base + 0x18058);
++		return;
++	}
++
+ 	/*
+ 	 * OEM np.ko zteChangePonMode(): squelch SerDes RX/CDR (+0x90 BIT(14),
+ 	 * +0x40 BIT(15)) WITHOUT clearing SerDes clock output (+0x54 BIT(0))
+@@ -397,10 +613,17 @@
+ {
+ 	if (!pon || !pon->pon_serdes_base || !pon->topcrm_base)
+ 		return;
+-	if (!(readl(pon->topcrm_base + 0x44) & BIT(0)) ||
++	if (!zx279133_pon_serdes_pclk_on(pon) ||
+ 	    (readl(pon->topcrm_base + 0x70) & GENMASK(1, 0)) != GENMASK(1, 0))
+ 		return;
+ 
++	if (pon->is_zx279133l) {
++		writel(readl(pon->pon_serdes_base + 0x18058) & ~BIT(15),
++		       pon->pon_serdes_base + 0x18058);
++		(void)readl(pon->pon_serdes_base + 0x18058);
++		return;
++	}
++
+ 	writel(readl(pon->pon_serdes_base + 0x90) & ~GENMASK(14, 13),
+ 	       pon->pon_serdes_base + 0x90);
+ 	writel(readl(pon->pon_serdes_base + 0x40) & ~BIT(15),
+@@ -537,6 +760,11 @@
+ 	u32 val;
+ 	int ret = 0;
+ 
++	if (pon->is_zx279133l) {
++		zx279133l_pon_serdes_hw_init(pon, desc);
++		return 0;
++	}
++
+ 	if (pon->is_zx279132) {
+ 		zx279132_pon_serdes_hw_init(pon, desc, force);
+ 		return 0;
+--- a/drivers/net/ethernet/zte/zx279133-pon.c
++++ b/drivers/net/ethernet/zte/zx279133-pon.c
+@@ -1013,7 +1013,7 @@
+ 		return;
+ 	}
+ 
+-	if (pon->pinctrl_base && !pon->keep_txp_gpio_mux) {
++	if (pon->pinctrl_base && !pon->keep_txp_gpio_mux && !pon->is_zx279133l) {
+ 		u32 val;
+ 
+ 		/* p2-2 (bank 2 @ +0x08, bit 4): mux 0 = pon_ben */
+@@ -1045,32 +1045,55 @@
+ 						0x30U, 0x30U, false))
+ 			changed = true;
+ 		mux_mask = 0x07700033U;
++		if (zx279133_topcrm_update_bits(pon->topcrm_base + 0x0c,
++						mux_mask, mux_mask, false))
++			changed = true;
++	} else if (pon->is_zx279133l) {
++		/* ZX279133L TOPCRM+0x0c (MUX3): bit0=pon_tm(250M), bit4=pon_core(625M), bit20=pon_nppt(430M) */
++		if (zx279133_topcrm_update_bits(pon->topcrm_base + 0x0c,
++						BIT(0) | BIT(4) | BIT(20),
++						BIT(0) | BIT(4) | BIT(20), false))
++			changed = true;
+ 	} else {
+ 		mux_mask = 0x00000077U;
++		if (zx279133_topcrm_update_bits(pon->topcrm_base + 0x0c,
++						mux_mask, mux_mask, false))
++			changed = true;
+ 	}
+ 
+-	if (zx279133_topcrm_update_bits(pon->topcrm_base + 0x0c,
+-					mux_mask, mux_mask, false))
+-		changed = true;
+-
+-	if (zx279133_topcrm_update_bits(pon->topcrm_base + 0x44,
+-					BIT(0), BIT(0), false))
+-		changed = true;
+-
+-	if (zx279133_topcrm_update_bits(pon->topcrm_base + 0x48,
+-					0x1fd7U, 0x1fd7U, false))
+-		changed = true;
++	if (pon->is_zx279133l) {
++		if (zx279133_topcrm_update_bits(pon->topcrm_base + 0x28,
++						BIT(4), BIT(4), false))
++			changed = true;
++		if (zx279133_topcrm_update_bits(pon->topcrm_base + 0x2c,
++						0x11131111U, 0x11131111U, false))
++			changed = true;
++	} else {
++		if (zx279133_topcrm_update_bits(pon->topcrm_base + 0x44,
++						BIT(0), BIT(0), false))
++			changed = true;
++		if (zx279133_topcrm_update_bits(pon->topcrm_base + 0x48,
++						0x1fd7U, 0x1fd7U, false))
++			changed = true;
++	}
+ 
+ 	val = readl(pon->topcrm_base + 0x60);
+-	if (!(val & BIT(9))) {
+-		writel(val | BIT(9), pon->topcrm_base + 0x60);
+-		changed = true;
++	{
++		u32 req60 = pon->is_zx279133l ? (BIT(8) | BIT(9) | BIT(12)) : BIT(9);
++		if ((val & req60) != req60) {
++			writel(val | req60, pon->topcrm_base + 0x60);
++			changed = true;
++		}
+ 	}
+ 
+ 	val = readl(pon->topcrm_base + 0x70);
+-	if ((val & (BIT(0) | BIT(1))) != (BIT(0) | BIT(1))) {
+-		writel(val | BIT(0) | BIT(1), pon->topcrm_base + 0x70);
+-		changed = true;
++	{
++		u32 req70 = pon->is_zx279133l ?
++			(BIT(0) | BIT(1) | BIT(4) | BIT(16)) : (BIT(0) | BIT(1));
++		if ((val & req70) != req70) {
++			writel(val | req70, pon->topcrm_base + 0x70);
++			changed = true;
++		}
+ 	}
+ 
+ 	if (changed)
+@@ -2109,7 +2132,7 @@
+ 		return;
+ 
+ 	zx279133_pon_clk_enable(pon, true);
+-	rx_stat = readl(pon->pon_serdes_base + 0xe4);
++	rx_stat = zx279133_pon_serdes_rx_stat(pon);
+ 	ds_synced = zx279133_pon_ds_synced(pon, &sync_reg, rx_stat);
+ 
+ 	if (!ds_synced) {
+@@ -3044,8 +3067,9 @@
+ 	pon->epon_eop_err_cnt = 0;
+ 
+ 	if (mode == ZTE_PON_MODE_10GEPON_SYM) {
+-		/* OEM zte_xespon.ko::xemac_init (ZX279133 & ZX279132) */
+-		writel(0x00000106U, pon->pon_base + 0x18);
++		/* OEM zte_xespon.ko::xemac_init (ZX279133 & ZX279132 & ZX279133L) */
++		writel(pon->is_zx279133l ? 0x00000006U : 0x00000106U,
++		       pon->pon_base + 0x18);
+ 		writel(0x00000006U, pon->pon_base + 0x1c0004);
+ 		writel(0x00000000U, pon->pon_base + 0x200880);
+ 		writel(0x00000001U, pon->pon_base + 0x1c0084);
+@@ -3079,14 +3103,17 @@
+ 		pon->epon_fec_tx_en = true;
+ 	} else if (mode == ZTE_PON_MODE_10GEPON_ASYM) {
+ 		/* OEM zte_xeaspon.ko::xemac_init (10G DS XEDMAC + 1G US EMAC) */
+-		writel(0x00000104U, pon->pon_base + 0x18);
+-		writel(0U, pon->pon_base + 0x200880);
+-		udelay(50);
+-		writel(0U, pon->pon_base + 0x180370);
+-		writel(0x50U, pon->pon_base + 0x180368);
++		writel(pon->is_zx279133l ? 0x00000004U : 0x00000104U,
++		       pon->pon_base + 0x18);
++		if (!pon->is_zx279133l) {
++			writel(0U, pon->pon_base + 0x200880);
++			udelay(50);
++			writel(0U, pon->pon_base + 0x180370);
++			writel(0x50U, pon->pon_base + 0x180368);
++		}
+ 		WRITE_ONCE(pon->epon_irq_offline, false);
+ 		writel(0x000000c9U, pon->pon_base + 0x24);
+-		if (pon->is_zx279132) {
++		if (pon->is_zx279132 || pon->is_zx279133l) {
+ 			val = readl(pon->pon_base + 0x68);
+ 			writel((val & 0xffff0000U) | 0x811aU,
+ 			       pon->pon_base + 0x68);
+@@ -3123,7 +3150,8 @@
+ 		pon->epon_fec_tx_en = false;
+ 	} else {
+ 		/* OEM zte_epon.ko::epm_init_eponmac (1G-EPON EMAC) */
+-		writel(0x00000101U, pon->pon_base + 0x18);
++		writel(pon->is_zx279133l ? 0x00000001U : 0x00000101U,
++		       pon->pon_base + 0x18);
+ 		writel(0x000000c8U, pon->pon_base + 0x24);
+ 		writel(0x61a88158U, pon->pon_base + 0x68);
+ 		writel(0x00000bd8U, pon->pon_base + 0x6c);
+@@ -3299,7 +3327,7 @@
+ 		u32 r4 = readl(pon->pon_base + 0x180004);
+ 		u32 mask = (r4 >> 8) & 0xffU;
+ 		u32 rx_stat = pon->pon_serdes_base ?
+-			      readl(pon->pon_serdes_base + 0xe4) : 0U;
++			      zx279133_pon_serdes_rx_stat(pon) : 0U;
+ 
+ 		ei->reg_state_reg = r4;
+ 		ei->dn_sync_reg = readl(pon->pon_base + 0x180160);
+@@ -3464,7 +3492,7 @@
+ 	}
+ 	saved_mux = readl(pon->topcrm_base + 0x0c);
+ 	saved_cfg0 = readl(pon->topcrm_base + 0xc0);
+-	keep_profile = !pon->is_zx279132 && !runtime_reinit && !force &&
++	keep_profile = !pon->is_zx279132 && !pon->is_zx279133l && !runtime_reinit && !force &&
+ 		!from_epon && mode == ZTE_PON_MODE_XGPON &&
+ 		(readl(pon->pon_serdes_base + 0xd0) & BIT(0)) &&
+ 		(readl(pon->topcrm_base + 0x10) & GENMASK(5, 4)) == BIT(5) &&
+@@ -3494,7 +3522,7 @@
+ 		(void)readl(pon->pon_base + 0x18);
+ 		msleep(200);
+ 	} else if (!pon->is_zx279132 && !keep_profile) {
+-		bool serdes_live = !!(readl(pon->pon_serdes_base + 0xd0) & BIT(0));
++		bool serdes_live = !!(zx279133_pon_serdes_pll_stat(pon) & BIT(0));
+ 
+ 		if (serdes_live)
+ 			zx279133_pon_serdes_isolate(pon);
+@@ -3743,8 +3771,8 @@
+ 	dev_info(pon->dev,
+ 		 "ZTE PON initialized (mode=%u, mac_mode=%u, irq=%d, seq=%s, pll_stat=%#x, rx_stat=%#x)\n",
+ 		 mode, mac_mode, pon->irq, pon->serdes_sequence,
+-		 readl(pon->pon_serdes_base + 0xd0),
+-		 readl(pon->pon_serdes_base + 0xe4));
++		 zx279133_pon_serdes_pll_stat(pon),
++		 zx279133_pon_serdes_rx_stat(pon));
+ 	zx279133_pon_apply_irq_mask(pon);
+ 	zx279133_pon_bump_state_seq(pon);
+ 	if (!pon->disabled && !pon->stopping && pon->wq &&
+@@ -3777,7 +3805,7 @@
+ 	    READ_ONCE(pon->reinit_in_progress))
+ 		return false;
+ 
+-	rx_stat = readl(pon->pon_serdes_base + 0xe4);
++	rx_stat = zx279133_pon_serdes_rx_stat(pon);
+ 	if ((rx_stat & BIT(0)) || !(rx_stat & BIT(1)))
+ 		return false;
+ 
+@@ -3813,7 +3841,7 @@
+ 	return pon && pon->pon_base && pon->topcrm_base && pon->eth &&
+ 	       READ_ONCE(pon->eth->hardware_prepared) &&
+ 	       READ_ONCE(pon->pon_initialized) &&
+-	       (readl(pon->topcrm_base + 0x48) & BIT(2));
++	       zx279133_pon_mac_pclk_on(pon);
+ }
+ 
+ /*
+@@ -3823,7 +3851,7 @@
+ static bool zx279133_pon_rx_table_live(struct zx279133_pon *pon)
+ {
+ 	if (!pon->pon_serdes_base || READ_ONCE(pon->reinit_in_progress) ||
+-	    (readl(pon->pon_serdes_base + 0xe4) & (BIT(1) | BIT(0))) != BIT(1))
++	    (zx279133_pon_serdes_rx_stat(pon) & (BIT(1) | BIT(0))) != BIT(1))
+ 		return false;
+ 	if (pon->pon_mode == ZTE_PON_MODE_GPON)
+ 		return !(readl(pon->pon_base + 0x84014) & BIT(4));
+@@ -6143,7 +6171,7 @@
+ 		return;
+ 
+ 	zx279133_pon_clk_enable(pon, true);
+-	rx_stat = readl(pon->pon_serdes_base + 0xe4);
++	rx_stat = zx279133_pon_serdes_rx_stat(pon);
+ 	opt_ok = (rx_stat & (BIT(1) | BIT(0))) == BIT(1);
+ 
+ 	if (zx279133_pon_mode_is_epon(pon->pon_mode)) {
+@@ -7897,23 +7925,21 @@
+ 	xgmac = pon->pon_mode == ZTE_PON_MODE_XGPON ||
+ 		pon->pon_mode == ZTE_PON_MODE_XGSPON;
+ 
+-	if (topcrm_ok) {
+-		gate44 = readl(pon->topcrm_base + 0x44);
+-		gate48 = readl(pon->topcrm_base + 0x48);
+-	}
+ 	/*
+ 	 * Gate SerDes status readout on info->initialized (!pon->disabled):
+ 	 * probe() ungates APB clocks even when boot_quiet/disable_tx skips
+ 	 * pon_hw_init(), so raw SerDes +0xd0/+0xe4 otherwise report residual
+ 	 * POR bits (pll_locked=1, cdr_locked=1, rx_los=0) as live signal.
+ 	 */
+-	serdes_ok = info->initialized && (gate44 & BIT(0)) &&
++	serdes_ok = info->initialized && topcrm_ok && zx279133_pon_serdes_pclk_on(pon) &&
+ 		    (readl(pon->topcrm_base + 0x70) & GENMASK(1, 0)) == GENMASK(1, 0);
+-	pon_ok = info->initialized && (gate48 & BIT(2));
++	pon_ok = info->initialized && topcrm_ok && zx279133_pon_mac_pclk_on(pon);
++	(void)gate44;
++	(void)gate48;
+ 
+ 	if (serdes_ok) {
+-		pll_stat = readl(pon->pon_serdes_base + 0xd0);
+-		rx_stat = readl(pon->pon_serdes_base + 0xe4);
++		pll_stat = zx279133_pon_serdes_pll_stat(pon);
++		rx_stat = zx279133_pon_serdes_rx_stat(pon);
+ 		info->pll_locked = !!(pll_stat & BIT(0));
+ 		info->rx_los = !!(rx_stat & BIT(0));
+ 		info->cdr_locked = !!(rx_stat & BIT(1));
+@@ -8087,7 +8113,7 @@
+ 				goto unlock;
+ 			}
+ 			if (rereg && !zx279133_pon_mode_is_epon(pon->pon_mode) &&
+-			    (!(readl(pon->topcrm_base + 0x48) & BIT(2)) ||
++			    (!zx279133_pon_mac_pclk_on(pon) ||
+ 			     zx279133_pon_hw_onu_state(pon) != 5)) {
+ 				ret = -ESTALE;
+ 				goto unlock;
+@@ -9893,9 +9919,15 @@
+ 			   (dev->parent &&
+ 			    of_device_is_compatible(dev->parent->of_node,
+ 						    "zte,zx279132-nppt"));
++	pon->is_zx279133l = of_device_is_compatible(dev->of_node,
++						    "zte,zx279133l-pon") ||
++			    (dev->parent &&
++			     of_device_is_compatible(dev->parent->of_node,
++						     "zte,zx279133l-nppt"));
+ 
+ 	pon->topcrm_base = devm_ioremap(dev, 0x10e10000, 0x1000);
+-	pon->pon_serdes_base = devm_ioremap(dev, 0x16000000, 0x10000);
++	pon->pon_serdes_base = devm_ioremap(dev, 0x16000000,
++					    pon->is_zx279133l ? 0x40000 : 0x10000);
+ 	pon->pon_base = devm_ioremap(dev, 0x17000000, 0x300000);
+ 	pon->pinctrl_base = devm_ioremap(dev, 0x10e20000, 0x100);
+ 	if (!pon->topcrm_base || !pon->pon_serdes_base || !pon->pon_base ||
+@@ -10166,6 +10198,7 @@
+ 
+ static const struct of_device_id zx279133_pon_of_match[] = {
+ 	{ .compatible = "zte,zx279132-pon" },
++	{ .compatible = "zte,zx279133l-pon" },
+ 	{ .compatible = "zte,zx279133-pon" },
+ 	{ .compatible = "zte,zx279133-sg351-pon" },
+ 	{ }
+--- a/drivers/net/ethernet/zte/zx279133-pon.h
++++ b/drivers/net/ethernet/zte/zx279133-pon.h
+@@ -84,6 +84,8 @@
+ 	void __iomem *topcrm_base;
+ 	void __iomem *pinctrl_base;
+ 	bool is_zx279132;
++	bool is_zx279133l;
++	bool serdes_133l_inited;
+ 	bool use_hw_i2c0;
+ 
+ 	struct mutex config_lock;
+@@ -306,6 +308,22 @@
+ zx279133_pon_serdes_lookup(bool is_zx279132, u8 *mode_inout);
+ void zx279133_pon_serdes_isolate(struct zx279133_pon *pon);
+ void zx279133_pon_serdes_unlock(struct zx279133_pon *pon);
++u32 zx279133_pon_serdes_pll_stat(struct zx279133_pon *pon);
++u32 zx279133_pon_serdes_rx_stat(struct zx279133_pon *pon);
++
++static inline bool zx279133_pon_serdes_pclk_on(const struct zx279133_pon *pon)
++{
++	if (pon->is_zx279133l)
++		return !!(readl(pon->topcrm_base + 0x28) & BIT(4));
++	return !!(readl(pon->topcrm_base + 0x44) & BIT(0));
++}
++
++static inline bool zx279133_pon_mac_pclk_on(const struct zx279133_pon *pon)
++{
++	if (pon->is_zx279133l)
++		return !!(readl(pon->topcrm_base + 0x2c) & BIT(24));
++	return !!(readl(pon->topcrm_base + 0x48) & BIT(2));
++}
+ int zx279133_pon_serdes_apply(struct zx279133_pon *pon,
+ 			      const struct zx279133_pon_serdes_desc *desc,
+ 			      bool keep_profile, bool force,
+--- a/drivers/net/ethernet/zte/zx279133-tm.c
++++ b/drivers/net/ethernet/zte/zx279133-tm.c
+@@ -267,21 +267,23 @@
+ 	u32 woe_red_wm = eth->is_zx279132 ? 0x4e00 :
+ 			 (eth->woe_ext_desc_32b ? 0x3e00 : 0x5e00);
+ 	u32 wm_hi = eth->is_zx279132 ? 0x4800 :
+-		    (eth->woe_ext_desc_32b ? 0x4bb8 : 0x2bb8);
++		    ((!eth->is_zx279133l && eth->woe_ext_desc_32b) ? 0x4bb8 : 0x2bb8);
+ 	u32 wm_lo = eth->is_zx279132 ? 0x4e00 :
+-		    (eth->woe_ext_desc_32b ? 0x4fa0 : 0x2fa0);
++		    ((!eth->is_zx279133l && eth->woe_ext_desc_32b) ? 0x4fa0 : 0x2fa0);
+ 	u32 desc_out = eth->is_zx279132 ? 0x3000 :
+-		       (eth->woe_ext_desc_32b ? 0x3e00 : 0x4e00);
++		       (eth->is_zx279133l ? 0x5d00 :
++		        (eth->woe_ext_desc_32b ? 0x3e00 : 0x4e00));
+ 	u32 woe_out = eth->woe_ext_desc_32b ? 0 : 0x0fa0;
+-	u32 desc_in_hi = eth->woe_ext_desc_32b ? 0x5000 : 0x4000;
+-	u32 desc_in_lo = (eth->is_zx279132 || eth->woe_ext_desc_32b) ?
++	u32 desc_in_hi = eth->is_zx279133l ? 0x3000 :
++			 (eth->woe_ext_desc_32b ? 0x5000 : 0x4000);
++	u32 desc_in_lo = (eth->is_zx279132 || (!eth->is_zx279133l && eth->woe_ext_desc_32b)) ?
+ 			 0x5000 : 0x3000;
+ 	u32 value;
+ 	unsigned int i;
+ 	int ret;
+ 
+ 	for (i = 0; i < ARRAY_SIZE(zx279133_qmg_offsets); i++) {
+-		if (eth->is_zx279132 &&
++		if ((eth->is_zx279132 || eth->is_zx279133l) &&
+ 		    zx279133_qmg_offsets[i] == ZX279133_QMG_WOE_OUT) {
+ 			eth->qmg_saved[i] = 0;
+ 			continue;
+@@ -290,9 +292,10 @@
+ 	}
+ 	eth->qmg_prepared = true;
+ 
+-	writel((eth->qmg_saved[0] & ~ZX279133_QMG_HIGH16_MASK) |
+-	       FIELD_PREP(ZX279133_QMG_HIGH16_MASK, woe_red_wm),
+-	       eth->base + ZX279133_QMG_WOE_RED_WATERMARK);
++	if (!eth->is_zx279133l)
++		writel((eth->qmg_saved[0] & ~ZX279133_QMG_HIGH16_MASK) |
++		       FIELD_PREP(ZX279133_QMG_HIGH16_MASK, woe_red_wm),
++		       eth->base + ZX279133_QMG_WOE_RED_WATERMARK);
+ 	writel(FIELD_PREP(ZX279133_QMG_HIGH16_MASK, wm_hi) |
+ 	       FIELD_PREP(ZX279133_QMG_LOW16_MASK, wm_lo),
+ 	       eth->base + ZX279133_QMG_WATERMARK);
+@@ -301,7 +304,7 @@
+ 	       ZX279133_QMG_ENABLE_BIT |
+ 	       FIELD_PREP(ZX279133_QMG_LOW16_MASK, desc_out),
+ 	       eth->base + ZX279133_QMG_DESC_OUT);
+-	if (!eth->is_zx279132)
++	if (!eth->is_zx279132 && !eth->is_zx279133l)
+ 		writel((eth->qmg_saved[3] &
+ 			~(ZX279133_QMG_ENABLE_BIT | ZX279133_QMG_LOW16_MASK)) |
+ 		       ZX279133_QMG_ENABLE_BIT |
+@@ -336,7 +339,7 @@
+ 		return;
+ 
+ 	for (i = 0; i < ARRAY_SIZE(zx279133_qmg_offsets); i++) {
+-		if (eth->is_zx279132 &&
++		if ((eth->is_zx279132 || eth->is_zx279133l) &&
+ 		    zx279133_qmg_offsets[i] == ZX279133_QMG_WOE_OUT)
+ 			continue;
+ 		writel(eth->qmg_saved[i], eth->base + zx279133_qmg_offsets[i]);
+@@ -496,17 +499,17 @@
+ 
+ 	for (q = 0; q < ZX279133_RED_QUEUE_COUNT - 1; q++) {
+ 		in_guard = 0x20;
+-		in_max = 0x0834;
++		in_max = eth->is_zx279133l ? 0x041a : 0x0834;
+ 		out_max = 0x0c00;
+ 		if (q >= 320 && q < 360) {
+-			in_guard = 0x40;
++			in_guard = eth->is_zx279133l ? 0x20 : 0x40;
+ 			in_max = 0x0200;
+ 			out_max = 0x0e00;
+ 		} else if (q >= 360 && q < 376) {
+-			in_guard = 0x80;
+-			in_max = 0x0400;
++			in_guard = eth->is_zx279133l ? 0x20 : 0x80;
++			in_max = eth->is_zx279133l ? 0x0200 : 0x0400;
+ 			out_max = 0x0e00;
+-		} else if (!eth->is_zx279132 && q >= 391 && q <= 396) {
++		} else if (!eth->is_zx279132 && !eth->is_zx279133l && q >= 391 && q <= 396) {
+ 			/*
+ 			 * OEM f7005mv3/np.ko tm_red_buffer_initial @ 0xdb4b8:
+ 			 * outside_qbuf_133 (.rodata+0x107c0) = (0x20, 0x0e00),
+@@ -553,12 +556,14 @@
+ 	unsigned int i;
+ 
+ 	for (i = 0; i < ARRAY_SIZE(zx279133_red_offsets); i++) {
+-		if (eth->is_zx279132 &&
+-		    zx279132_red_skip_reg(zx279133_red_offsets[i])) {
++		u32 off = zx279133_red_offsets[i];
++		if ((eth->is_zx279132 && zx279132_red_skip_reg(off)) ||
++		    (eth->is_zx279133l && (off == ZX279133_RED_WOE_IN_SHARE_MAX ||
++					   off == ZX279133_RED_WOE_OUT_SHARE_MAX))) {
+ 			eth->red_saved[i] = 0;
+ 			continue;
+ 		}
+-		eth->red_saved[i] = readl(eth->base + zx279133_red_offsets[i]);
++		eth->red_saved[i] = readl(eth->base + off);
+ 	}
+ 
+ 	if (eth->is_zx279132) {
+@@ -600,6 +605,34 @@
+ 		return;
+ 	}
+ 
++	if (eth->is_zx279133l) {
++		/* OEM TV5 np.ko red_init (0xf1cc8) + tm_qmg_init_133L (0xf2460). */
++		writel((eth->red_saved[0] & ~ZX279133_RED_CFG_MASK) | 0x76,
++		       eth->base + ZX279133_RED_CFG);
++		writel((eth->red_saved[1] & ~ZX279133_RED_SHARE14_MASK) | 0x900,
++		       eth->base + ZX279133_RED_IN_SHARE_MAX);
++		writel(0x000a0001, eth->base + ZX279133_RED_CPU133_CFG);
++		writel((eth->red_saved[3] & ~ZX279133_RED_SHARE15_MASK) | 0x200,
++		       eth->base + ZX279133_RED_IDM_IN_SHARE_MAX);
++		writel((eth->red_saved[5] & ~ZX279133_RED_SHARE14_MASK) | 0x834,
++		       eth->base + ZX279133_RED_UP_IN_SHARE_MAX);
++		writel((eth->red_saved[6] & ~ZX279133_RED_SHARE14_MASK) | 0x200,
++		       eth->base + ZX279133_RED_DOWN_IN_SHARE_MAX);
++		writel((eth->red_saved[7] & ~ZX279133_RED_LOW16_MASK) | 0x3000,
++		       eth->base + ZX279133_RED_UP_OUT_MAX);
++		writel((eth->red_saved[8] & ~ZX279133_RED_LOW16_MASK) | 0x3000,
++		       eth->base + ZX279133_RED_DOWN_OUT_MAX);
++		writel((eth->red_saved[9] & ~ZX279133_RED_LOW16_MASK) | 0x4000,
++		       eth->base + ZX279133_RED_ALL_OUT_SHARE_MAX);
++		writel(0x8c9f8b9fU, eth->base + ZX279133_RED_DESC_WATERMARK);
++		writel((eth->red_saved[12] & ~ZX279133_RED_LOW16_MASK) | 0x7ff,
++		       eth->base + ZX279133_RED_IDM_DESC_WATERMARK);
++		zx279133_red_np1_prepare(eth);
++		zx279133_red_buffer_prepare(eth);
++		eth->red_prepared = true;
++		return;
++	}
++
+ 	writel((eth->red_saved[0] & ~ZX279133_RED_CFG_MASK) | 0x7e,
+ 	       eth->base + ZX279133_RED_CFG);
+ 	writel((eth->red_saved[1] & ~ZX279133_RED_SHARE14_MASK) | in_share_max,
+@@ -637,10 +670,12 @@
+ 		return;
+ 
+ 	for (i = 0; i < ARRAY_SIZE(zx279133_red_offsets); i++) {
+-		if (eth->is_zx279132 &&
+-		    zx279132_red_skip_reg(zx279133_red_offsets[i]))
++		u32 off = zx279133_red_offsets[i];
++		if ((eth->is_zx279132 && zx279132_red_skip_reg(off)) ||
++		    (eth->is_zx279133l && (off == ZX279133_RED_WOE_IN_SHARE_MAX ||
++					   off == ZX279133_RED_WOE_OUT_SHARE_MAX)))
+ 			continue;
+-		writel(eth->red_saved[i], eth->base + zx279133_red_offsets[i]);
++		writel(eth->red_saved[i], eth->base + off);
+ 	}
+ 	if (eth->is_zx279132) {
+ 		writel(eth->red_132_saved[0],
+@@ -1066,8 +1101,8 @@
+ {
+ 	unsigned int i, q;
+ 
+-	/* WSCH (0x2c400..0x2c4a4) is a ZX279133-only scheduler block. */
+-	if (eth->is_zx279132)
++	/* WSCH (0x2c400..0x2c4a4) is absent on ZX279132 and ZX279133L. */
++	if (eth->is_zx279132 || eth->is_zx279133l)
+ 		return;
+ 
+ 	for (i = 0; i < ARRAY_SIZE(zx279133_wsch_offsets); i++)
+--- a/drivers/net/ethernet/zte/zx279133.h
++++ b/drivers/net/ethernet/zte/zx279133.h
+@@ -795,6 +795,10 @@
+ #define ZX279133_SPA_IND_READ		BIT(27)
+ #define ZX279133_MCODE_MAGIC		0xffffaaaa
+ #define ZX279133_MCODE_INST_NUM	12288
++#define ZX279133L_MCODE_INST_NUM	6144U
++#define ZX279133L_PPU_OEM_TAIL_START	6064U
++#define ZX279133L_SE_PLCR_BASE		43008U
++#define ZX279133L_ZCAM_SLOTS		2048U
+ #define ZX279132_PPU_OEM_TAIL_START	16304U
+ #define ZX279132_PPU_SE_TRAMP_PC	12208U
+ #define ZX279132_PPU_SE_TRAMP_MAX	64U
+@@ -1369,6 +1373,8 @@
+ 	struct zte_nppt *flow_offload;
+ 	struct zx279133_lan_service lan_service;
+ 	bool is_zx279132;
++	bool is_zx279133l;
++	u32 sdt_eram_base[128];
+ 	bool has_pon_port;
+ 	u32 fast_ikey_base;
+ 	u32 fast_ikey_depth;
+@@ -1436,6 +1442,7 @@
+ 	bool xmac_stats_live;
+ 	void __iomem *base;
+ 	void __iomem *pps_base;
++	void __iomem *zxic_xpcs_base;
+ 	struct regmap *pon_route;
+ 	struct regmap *idm_cci;
+ 	phys_addr_t bmu_base;
+@@ -1805,9 +1812,37 @@
+ 	return base;
+ }
+ 
++static inline u32 zx279133l_eram_map_block(const struct zx279133_eth *eth,
++					   u32 blk133)
++{
++	switch (blk133) {
++	case 12288U: return eth->sdt_eram_base[0x00]; /* VLAN */
++	case 16384U: return eth->sdt_eram_base[0x01]; /* GLOBAL */
++	case 16386U: return eth->sdt_eram_base[0x02]; /* WANID */
++	case 16418U: return eth->sdt_eram_base[0x14]; /* NAT66 SIP */
++	case 16450U: return eth->sdt_eram_base[0x15]; /* NAT66 DIP */
++	case 16482U: return eth->sdt_eram_base[0x19]; /* DSLITE HL */
++	case 17106U: return eth->sdt_eram_base[0x32]; /* MF */
++	case 17170U: return eth->sdt_eram_base[0x03]; /* GROUPID */
++	case 21266U: return eth->sdt_eram_base[0x04]; /* PRO */
++	case 22290U: return eth->sdt_eram_base[0x08];
++	case 23026U: return eth->sdt_eram_base[0x06]; /* PORT_TYPE */
++	case 23186U: return eth->sdt_eram_base[0x2c]; /* FAST_IKEY */
++	default:
++		/* Handle tabs[] offsets inside SDT 0x10 (22898) and SDT 0x06 (23026). */
++		if (blk133 >= 22898U && blk133 < 22898U + 32U)
++			return eth->sdt_eram_base[0x10] + (blk133 - 22898U);
++		if (blk133 >= 23026U && blk133 < 23026U + 64U)
++			return eth->sdt_eram_base[0x06] + (blk133 - 23026U);
++		return blk133;
++	}
++}
++
+ static inline u32 zx279133_eram_pre_qmg_block(const struct zx279133_eth *eth,
+ 					      u32 blk133)
+ {
++	if (eth->is_zx279133l)
++		return zx279133l_eram_map_block(eth, blk133);
+ 	return eth->is_zx279132 ?
+ 	       (blk133 - ZX279132_SMMU0_PRE_QMG_SHIFT) : blk133;
+ }
+@@ -1817,6 +1852,9 @@
+ {
+ 	u32 shift = eth->is_zx279132 ? ZX279132_SMMU0_POST_QMG_SHIFT : 0U;
+ 
++	if (eth->is_zx279133l)
++		return zx279133l_eram_map_block(eth, blk133);
++
+ 	/*
+ 	 * Both ZX279133 and ZX279132 omit mid-table SDT 0x2c (4096 blks) and
+ 	 * place an 8192-blk SDT 0x2c at ERAM tail, shifting tables after
+@@ -2185,6 +2223,15 @@
+ 	return pending;
+ }
+ 
++static inline void __iomem *zx279133_xmac_mmio(struct zx279133_eth *eth,
++					       unsigned int idx)
++{
++	if (eth->is_zx279133l && eth->zxic_xpcs_base)
++		return eth->zxic_xpcs_base + 0x40000;
++	return eth->base + (idx == 0 ? ZX279133_XMAC0_BASE :
++				       ZX279133_XMAC1_BASE);
++}
++
+ void zx279133_xmac_set_enabled(struct zx279133_eth *eth, bool enabled);
+ int zx279133_xpcs_set_bypass(struct zx279133_eth *eth, bool enabled);
+ extern const struct phylink_mac_ops zx279133_phylink_ops;
+--- a/drivers/net/phy/realtek/realtek_main.c
++++ b/drivers/net/phy/realtek/realtek_main.c
+@@ -2216,7 +2216,8 @@
+ static int rtl822x_zte_config_init(struct phy_device *phydev, bool gen1)
+ {
+ 	bool is_zte = of_machine_is_compatible("zte,zx279132") ||
+-		      of_machine_is_compatible("zte,zx279133");
++		      of_machine_is_compatible("zte,zx279133") ||
++		      of_machine_is_compatible("zte,zx279133l");
+ 	int old_opt = -EINVAL;
+ 	int ret;
+ 
+--- a/drivers/phy/zte/phy-zx279133-uni-serdes.c
++++ b/drivers/phy/zte/phy-zx279133-uni-serdes.c
+@@ -19,6 +19,8 @@
+ #include <linux/phy.h>
+ #include <linux/phy/phy.h>
+ #include <linux/platform_device.h>
++#include <linux/mfd/syscon.h>
++#include <linux/regmap.h>
+ #include <linux/reset.h>
+ 
+ #define ZX279133_UNI_SERDES_PROFILE_WORDS	49
+@@ -58,14 +60,18 @@
+ struct zx279133_uni_serdes {
+ 	struct device *dev;
+ 	void __iomem *serdes;
++	struct regmap *serdes_top;
+ 	struct clk_bulk_data clocks[2];
+ 	struct reset_control_bulk_data resets[2];
++	struct reset_control_bulk_data resets_133l[4];
+ 	struct phy *phy;
+ 	/* Protects the powered state and clock/reset lifecycle. */
+ 	struct mutex lock;
+ 	phy_interface_t interface;
+ 	u32 lane;
+ 	bool is_zx279132;
++	bool is_zx279133l;
++	bool mcu_inited;
+ 	bool mode_changed;
+ 	bool powered;
+ };
+@@ -216,8 +222,141 @@
+ 	return 0;
+ }
+ 
++
++struct zx279133l_uni_regval {
++	u32 off;
++	u32 val;
++};
++
++/*
++ * ZX279133L UNI SerDes 2500BASE-X / 1000BASE-X register profiles at
++ * 0x16020000, recovered verbatim from TV5 OEM plat_132.ko:
++ * uni_mode_eth_2p5gbase_x_cfg_133L() & uni_mode_eth_1gbase_x_cfg_133L().
++ */
++static const struct zx279133l_uni_regval zx279133l_uni_2500_profile[] = {
++	{ 0x000, 0x8220 }, { 0x014, 0x240d }, { 0x028, 0x0010 },
++	{ 0x06c, 0x0900 }, { 0x070, 0xbf00 }, { 0x07c, 0x6400 },
++	{ 0x080, 0x0037 }, { 0x084, 0x0037 }, { 0x090, 0x2810 },
++	{ 0x098, 0x0009 }, { 0x09c, 0x0630 }, { 0x0a4, 0x3d00 },
++	{ 0x0e4, 0x8000 }, { 0x100, 0x0000 }, { 0x104, 0x000c },
++	{ 0x120, 0xc481 }, { 0x128, 0x6504 }, { 0x12c, 0xa02a },
++	{ 0x148, 0x4063 }, { 0x274, 0xff00 }, { 0x278, 0x1fdf },
++	{ 0x27c, 0xfcc0 }, { 0x09c, 0x0620 },
++};
++
++static const struct zx279133l_uni_regval zx279133l_uni_1g_profile[] = {
++	{ 0x000, 0x8420 }, { 0x014, 0x1c0d }, { 0x028, 0x0010 },
++	{ 0x06c, 0x0700 }, { 0x07c, 0x6400 }, { 0x080, 0x0037 },
++	{ 0x084, 0x0037 }, { 0x090, 0x2a10 }, { 0x098, 0x0003 },
++	{ 0x09c, 0x0630 }, { 0x0a4, 0x3d00 }, { 0x0e4, 0x8000 },
++	{ 0x100, 0x0000 }, { 0x104, 0x000c }, { 0x120, 0xc481 },
++	{ 0x128, 0x6504 }, { 0x12c, 0xa02a }, { 0x148, 0x4063 },
++	{ 0x274, 0xff00 }, { 0x278, 0x1fdf }, { 0x27c, 0xfcc0 },
++	{ 0x09c, 0x0620 },
++};
++
++static int zx279133l_uni_serdes_power_on(struct zx279133_uni_serdes *priv)
++{
++	bool is_1g = (priv->interface == PHY_INTERFACE_MODE_SGMII ||
++		      priv->interface == PHY_INTERFACE_MODE_1000BASEX);
++	const struct zx279133l_uni_regval *prof = is_1g ?
++		zx279133l_uni_1g_profile : zx279133l_uni_2500_profile;
++	size_t count = is_1g ? ARRAY_SIZE(zx279133l_uni_1g_profile) :
++			       ARRAY_SIZE(zx279133l_uni_2500_profile);
++	u32 val, div_val;
++	unsigned int i;
++	int ret;
++
++	/*
++	 * Follow OEM plat_132.ko: serdes_global_cfg_init() +
++	 * uni_serdes_mcu_cfg_init() + uni_serdes_lcpll_or_ropll_cfg() +
++	 * uni_serdes_lane_work_mode_set().
++	 */
++	if (!priv->mcu_inited) {
++		regmap_update_bits(priv->serdes_top, 0x08060, BIT(0), 0);
++		regmap_update_bits(priv->serdes_top, 0x10060, BIT(0), 0);
++		regmap_update_bits(priv->serdes_top, 0x1809c, BIT(4), 0);
++		writel(readl(priv->serdes + 0x9c) & ~BIT(4),
++		       priv->serdes + 0x9c);
++
++		/*
++		 * Release ZX279133L SerDes local_reset bits (0, 1, 4, 16)
++		 * without asserting top_reset (0x10e10060 already released).
++		 */
++		reset_control_deassert(priv->resets_133l[0].rstc); /* local 0 */
++		reset_control_deassert(priv->resets_133l[1].rstc); /* local 1 */
++		reset_control_deassert(priv->resets_133l[2].rstc); /* local 4 */
++		reset_control_deassert(priv->resets_133l[3].rstc); /* local 16 */
++
++		regmap_update_bits(priv->serdes_top, 0x00004, BIT(7), BIT(7));
++	} else {
++		writel(readl(priv->serdes + 0x9c) & ~BIT(4),
++		       priv->serdes + 0x9c);
++		regmap_update_bits(priv->serdes_top, 0x10060, BIT(0), 0);
++	}
++	usleep_range(1000, 1200);
++
++	regmap_write(priv->serdes_top, 0x00004, 0xc7d0);
++	regmap_write(priv->serdes_top, 0x00008, 0x1);
++
++	/* ROPLL config at serdes_top + 0x10000: 125 for 2.5G, 100 for 1G. */
++	div_val = is_1g ? 100U : 125U;
++	regmap_write(priv->serdes_top, 0x10040, 0x406d);
++	regmap_write(priv->serdes_top, 0x10050, 1000);
++	regmap_write(priv->serdes_top, 0x10054, 6);
++	regmap_write(priv->serdes_top, 0x10058, div_val);
++	regmap_write(priv->serdes_top, 0x1005c, 0);
++	regmap_write(priv->serdes_top, 0x10068, div_val);
++
++	regmap_update_bits(priv->serdes_top, 0x10060, BIT(0), 0);
++	regmap_update_bits(priv->serdes_top, 0x10060, BIT(0), BIT(0));
++
++	ret = regmap_read_poll_timeout(priv->serdes_top, 0x10070, val,
++				       val & BIT(8), 1000, 200000);
++	if (ret) {
++		dev_err(priv->dev,
++			"ZX279133L Uni SerDes ROPLL lock timeout (0x10070=%#x)\n",
++			val);
++		return ret;
++	}
++	priv->mcu_inited = true;
++
++	/* Lane work mode select (modes <= 8: ETH). */
++	regmap_update_bits(priv->serdes_top, 0x00000, BIT(8), BIT(8));
++	regmap_update_bits(priv->serdes_top, 0x1807c, BIT(14), BIT(14));
++
++	for (i = 0; i < count; i++)
++		writel(prof[i].val, priv->serdes + prof[i].off);
++
++	writel(readl(priv->serdes + 0x58) | BIT(15), priv->serdes + 0x58);
++	writel(readl(priv->serdes + 0x9c) | BIT(4), priv->serdes + 0x9c);
++
++	ret = readl_poll_timeout(priv->serdes + 0xbc, val, val & BIT(0),
++				 1000, 200000);
++	if (ret) {
++		dev_warn(priv->dev,
++			 "ZX279133L Uni SerDes %s ready timeout (0xbc=%#x)\n",
++			 phy_modes(priv->interface), val);
++	}
++
++	/* Brief CDR poll without aborting probe (peer PHY may still be down). */
++	readl_poll_timeout(priv->serdes + 0x468, val, val & BIT(14),
++			   1000, 20000);
++
++	dev_info(priv->dev,
++		 "ZX279133L Uni SerDes %s profile ready, status %#x/%#x\n",
++		 phy_modes(priv->interface),
++		 readl(priv->serdes + 0xbc), readl(priv->serdes + 0x468));
++	return 0;
++}
++
+ static void zx279133_uni_serdes_disable_hw(struct zx279133_uni_serdes *priv)
+ {
++	if (priv->is_zx279133l) {
++		writel(readl(priv->serdes + 0x9c) & ~BIT(4), priv->serdes + 0x9c);
++		return;
++	}
++
+ 	if (priv->is_zx279132) {
+ 		u32 lane_off = zx279132_uni_lane_off(priv);
+ 
+@@ -338,6 +477,16 @@
+ 		zx279133_uni_serdes_disable_hw(priv);
+ 	}
+ 
++	if (priv->is_zx279133l) {
++		ret = zx279133l_uni_serdes_power_on(priv);
++		if (ret)
++			goto err_disable_clocks;
++		priv->powered = true;
++		priv->mode_changed = false;
++		ret = 0;
++		goto out_unlock;
++	}
++
+ 	/*
+ 	 * On ZX279132, local_reset (0x10e10070) BIT(5) must remain 0; pulsing
+ 	 * both RX/TX local_reset bits breaks lane 1 PLL lock on G7615 V1.
+@@ -512,6 +661,8 @@
+ 	priv->dev = dev;
+ 	priv->is_zx279132 = of_device_is_compatible(dev->of_node,
+ 						     "zte,zx279132-uni-serdes");
++	priv->is_zx279133l = of_device_is_compatible(dev->of_node,
++						      "zte,zx279133l-uni-serdes");
+ 	if (priv->is_zx279132) {
+ 		of_property_read_u32(dev->of_node, "zte,serdes-lane",
+ 				     &priv->lane);
+@@ -531,13 +682,31 @@
+ 	if (ret)
+ 		return dev_err_probe(dev, ret, "failed to get Uni SerDes clocks\n");
+ 
+-	priv->resets[0].id = "rx";
+-	priv->resets[1].id = "tx";
+-	ret = devm_reset_control_bulk_get_exclusive(dev,
+-						    ARRAY_SIZE(priv->resets),
+-						    priv->resets);
+-	if (ret)
+-		return dev_err_probe(dev, ret, "failed to get Uni SerDes resets\n");
++	if (priv->is_zx279133l) {
++		priv->serdes_top = syscon_regmap_lookup_by_phandle(dev->of_node,
++								   "zte,serdes-top");
++		if (IS_ERR(priv->serdes_top))
++			return dev_err_probe(dev, PTR_ERR(priv->serdes_top),
++					     "failed to get ZX279133L serdes-top syscon\n");
++		priv->resets_133l[0].id = "pon-serdes";
++		priv->resets_133l[1].id = "pon-apb";
++		priv->resets_133l[2].id = "uni-rx";
++		priv->resets_133l[3].id = "serdes16";
++		ret = devm_reset_control_bulk_get_exclusive(dev,
++							    ARRAY_SIZE(priv->resets_133l),
++							    priv->resets_133l);
++		if (ret)
++			return dev_err_probe(dev, ret,
++					     "failed to get ZX279133L SerDes resets\n");
++	} else {
++		priv->resets[0].id = "rx";
++		priv->resets[1].id = "tx";
++		ret = devm_reset_control_bulk_get_exclusive(dev,
++							    ARRAY_SIZE(priv->resets),
++							    priv->resets);
++		if (ret)
++			return dev_err_probe(dev, ret, "failed to get Uni SerDes resets\n");
++	}
+ 
+ 	phy = devm_phy_create(dev, NULL, &zx279133_uni_serdes_ops);
+ 	if (IS_ERR(phy))
+@@ -558,6 +727,7 @@
+ static const struct of_device_id zx279133_uni_serdes_of_match[] = {
+ 	{ .compatible = "zte,zx279132-uni-serdes" },
+ 	{ .compatible = "zte,zx279133-uni-serdes" },
++	{ .compatible = "zte,zx279133l-uni-serdes" },
+ 	{ }
+ };
+ MODULE_DEVICE_TABLE(of, zx279133_uni_serdes_of_match);

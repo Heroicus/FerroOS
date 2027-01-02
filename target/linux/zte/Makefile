@@ -58,6 +58,10 @@ define Kernel/Prepare
 	$(INSTALL_DIR) $(LINUX_DIR)/firmware/zte/zx279133
 	$(CP) $(SR1010_FIRMWARE_DIR)/zx279133-npu.bin \
 		$(LINUX_DIR)/firmware/zte/zx279133/mcode_intel.bin
+	if [ -f "$(SR1010_FIRMWARE_DIR)/zx279133l-npu.bin" ]; then \
+		$(CP) $(SR1010_FIRMWARE_DIR)/zx279133l-npu.bin \
+			$(LINUX_DIR)/firmware/zte/zx279133/mcode_133l.bin; \
+	fi
 endef
 
 define Ferro/CompileNpuKcore
