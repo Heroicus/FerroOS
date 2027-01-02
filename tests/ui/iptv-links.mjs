@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { renderIptvTab } from '../../package/zte/ferro-web/src/views/wan/iptv.js';
+import { renderIptvTab } from '../../package/ferro/ferro-web/src/views/wan/iptv.js';
 
 // Minimal DOM: exercise the real page's render, handlers and SSE/cleanup hooks.
 function element(tag) {

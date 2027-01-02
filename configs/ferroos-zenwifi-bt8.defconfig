@@ -55,8 +55,8 @@ CONFIG_PACKAGE_nftables-json=y
 CONFIG_PACKAGE_ethtool=y
 
 # --- FerroOS Native Control Plane, UI, OTA & IPsec Gateway (Zero LuCI) ---
-# zte-core bundles ferro-apid, ferro-migrate, ferro-ipsec, ferro-upgrade, and zte-ota.
-CONFIG_PACKAGE_zte-core=y
+# ferro-core bundles ferro-apid, ferro-migrate, ferro-ipsec, ferro-upgrade, and zte-ota.
+CONFIG_PACKAGE_ferro-core=y
 CONFIG_PACKAGE_ferro-web=y
 CONFIG_PACKAGE_ferro-ipsec-gw=y
 CONFIG_PACKAGE_uhttpd=y

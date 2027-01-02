@@ -4,8 +4,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-import { createStore } from '../../package/zte/ferro-web/src/lib/store.js';
-import { createApiClient } from '../../package/zte/ferro-web/src/lib/api.js';
+import { createStore } from '../../package/ferro/ferro-web/src/lib/store.js';
+import { createApiClient } from '../../package/ferro/ferro-web/src/lib/api.js';
 import {
   PORT_VLAN_MODES,
   parseTaggedVlansInput,
@@ -14,8 +14,8 @@ import {
   validatePortVlanDraft,
   buildPortVlanPayload,
   createPortVlanCard,
-} from '../../package/zte/ferro-web/src/views/wan/port-vlan.js';
-import { renderInterfacesTab } from '../../package/zte/ferro-web/src/views/wan/interfaces.js';
+} from '../../package/ferro/ferro-web/src/views/wan/port-vlan.js';
+import { renderInterfacesTab } from '../../package/ferro/ferro-web/src/views/wan/interfaces.js';
 
 function installMiniDom() {
   const prevDoc = globalThis.document;

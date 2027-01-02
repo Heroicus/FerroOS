@@ -21,7 +21,7 @@ from pathlib import Path
 LIMIT = 15 * 1024 * 1024
 KEY = "etc/apk/keys/public-key.pem"
 OTA_KEY = "usr/share/zte-ota/keys/release-current.pub"
-SOURCE_KEY = Path(__file__).resolve().parents[2] / "package/zte/zte-core/files" / OTA_KEY
+SOURCE_KEY = Path(__file__).resolve().parents[2] / "package/ferro/ferro-core/files" / OTA_KEY
 VERSION = "7.0.3"
 WIRE_VERSION = VERSION
 SEQUENCE = 703
@@ -55,12 +55,13 @@ HELPERS = ("usr/libexec/zwrt-ttyd-reload",
            "etc/uci-defaults/13-ferro-migrate-early", "etc/uci-defaults/95-ferro-migrate",
            "sbin/cpuinfo", "sbin/mount.ntfs")
 TTYD_BIN = "usr/bin/ttyd"
-CORE = "usr/sbin/zte-core"
+CORE = "usr/sbin/ferro-core"
 CORE_LINKS = (
+    "usr/sbin/zte-core",
     "usr/sbin/ferro-apid",
     "usr/sbin/ferro-upgrade", "usr/sbin/ferro-migrate", "usr/sbin/ferro-pkg-restore",
     "usr/sbin/ferro-ipsec", "usr/sbin/ferro-npu-proxy", "usr/sbin/ferro-ops",
-    "usr/sbin/ferro-wifi-ctl",
+    "usr/sbin/ferro-wifi-ctl", "usr/sbin/ferro-ota",
     "usr/sbin/sqm-npu-ctl", "usr/sbin/sqm-npu-autorate", "usr/sbin/npu-qos",
     "usr/sbin/cpupin", "usr/sbin/client-limits",
     "usr/sbin/zte-pond", "usr/sbin/zte-ponctl", "usr/sbin/zte-pon-calibrate",
@@ -532,7 +533,7 @@ def manifest(path):
     for name in ("kernel", COMPANION, "kmod-mt7996e", "kmod-zte-npu", "kmod-zte-npu-pon",
                  "kmod-cfg80211", "kmod-mac80211", "kmod-nf-flow", "kmod-nft-offload", "wpad-openssl",
                  "hostapd-common", "wifi-scripts",
-                 "usteer", "zte-core", "ferro-web", "ferro-base-defaults",
+                 "usteer", "ferro-core", "ferro-web", "ferro-base-defaults",
                  "netifd", "kmod-npu-tun", "rpcd", "uhttpd",
                  "zte-pon-core", "zte-pon-runtime", "zte-fttrd",
                  "zte-sqm-runtime", "zte-wifi7-runtime", "zte-roam-runtime", "zte-iptv-runtime",
@@ -572,7 +573,7 @@ def manifest(path):
                           ("kmod-mt7996e", 64), ("kmod-cfg80211", 27), ("kmod-mac80211", 27),
                           ("wpad-openssl", 26),
                           ("hostapd-common", 26), ("wifi-scripts", 17),
-                          ("usteer", 6), ("zte-core", 1), ("ferro-web", 1),
+                          ("usteer", 6), ("ferro-core", 1), ("ferro-web", 1),
                           ("netifd", 3), ("firewall4", 7), ("zte-pon-core", 19),
                           ("zte-pon-runtime", 16), ("zte-sqm-runtime", 22),
                           ("zte-wifi7-runtime", 22), ("zte-roam-runtime", 5),
@@ -584,9 +585,9 @@ def manifest(path):
                           ("strongswan-mod-x509", 1), ("odhcpd-ipv6only", 3)):
         suffix = re.search(r"(?:^|-r)(\d+)$", packages[name])
         require(suffix and int(suffix[1]) >= minimum, f"Stale package {name}: {packages[name]}")
-    require(packages["zte-core"].startswith(VERSION + "-r") and
+    require(packages["ferro-core"].startswith(VERSION + "-r") and
             packages["ferro-web"].startswith(VERSION + "-r"),
-            f"zte-core and ferro-web are not from the FerroOS {VERSION} release")
+            f"ferro-core and ferro-web are not from the FerroOS {VERSION} release")
     return packages
 
 
@@ -602,33 +603,33 @@ def check_ui_helpers(listing, read):
                 f"Missing or unsafe LuCI executable: {name}")
     for name in CORE_LINKS:
         rows = [row.split() for row in listing.splitlines()
-                if row.endswith(" squashfs-root/" + name + " -> zte-core")]
+                if row.endswith(" squashfs-root/" + name + " -> ferro-core")]
         require(len(rows) == 1 and rows[0][:2] == ["lrwxrwxrwx", "0/0"],
-                f"Missing or incorrect zte-core symlink: {name}")
+                f"Missing or incorrect ferro-core symlink: {name}")
     for name in CORE_REL_LINKS:
         rows = [row.split() for row in listing.splitlines()
-                if row.endswith(" squashfs-root/" + name + " -> ../sbin/zte-core")]
+                if row.endswith(" squashfs-root/" + name + " -> ../sbin/ferro-core")]
         require(len(rows) == 1 and rows[0][:2] == ["lrwxrwxrwx", "0/0"],
-                f"Missing or incorrect zte-core relative symlink: {name}")
+                f"Missing or incorrect ferro-core relative symlink: {name}")
     core_bin = read(CORE)
     require(len(core_bin) >= 64 and core_bin[:6] == b"\x7fELF\x02\x01" and
             struct.unpack_from("<H", core_bin, 18)[0] == 183,
-            "Invalid aarch64 ELF64 zte-core binary")
-    require(b"ld-musl-aarch64.so.1" in core_bin, "zte-core must be dynamically linked against musl")
-    require(b"migrate-lowlat.undo" in core_bin, "Missing transactional migrate-lowlat in zte-core")
-    for marker in (b"ZTE_RS_ENGINE", b"alarm_loss", b"--if-active",
+            "Invalid aarch64 ELF64 ferro-core binary")
+    require(b"ld-musl-aarch64.so.1" in core_bin, "ferro-core must be dynamically linked against musl")
+    require(b"migrate-lowlat.undo" in core_bin, "Missing transactional migrate-lowlat in ferro-core")
+    for marker in (b"FERRO_RS_ENGINE", b"alarm_loss", b"--if-active",
                    b"/var/run/sqm-npu-time-synced", b"oam_churning_cnt", b"cpupin",
                    b"zte-wifi7-v2", b"original_aps_ready", b"offload_summary", b"zcam_used", b"zte-home-stats.json",
                    b"ferro-upgrade", b"ferro-migrate", b"ferro-pkg-restore",
                    b"ferro-ipsec", b"ferro-npu-proxy", b"ferro-ops",
                    b"mld_band_steering", b"link_usable",
                    b"ferro-manifest.json", b"pkg-restore-state.json"):
-        require(marker in core_bin, f"Missing Rust/Wave 1 feature in zte-core: {marker!r}")
+        require(marker in core_bin, f"Missing Rust/Wave 1 feature in ferro-core: {marker!r}")
     # Rust packs non-NUL-terminated string literals back-to-back in .rodata, so
     # adjacent "mesh-" + "MLO" literals can appear as b"mesh-MLO" without any
     # legacy "-MLO" SSID suffix in source.
     require(not re.search(rb"(?<!mesh)-MLO", core_bin),
-            "Legacy -MLO suffix marker found in zte-core")
+            "Legacy -MLO suffix marker found in ferro-core")
     for name in HELPERS:
         require(read(name).startswith(b"#!"), f"Bad interpreter: {name}")
     mount_ntfs = read("sbin/mount.ntfs")
@@ -680,10 +681,10 @@ def check_ui_helpers(listing, read):
         content = read(path)
         require(all(s in content for s in markers), f"Missing per-link support in {path}")
     usteerd_link = [row.split() for row in listing.splitlines()
-                    if row.endswith((" squashfs-root/sbin/usteerd -> /usr/sbin/zte-core",
-                                     " squashfs-root/sbin/usteerd -> ../usr/sbin/zte-core"))]
+                    if row.endswith((" squashfs-root/sbin/usteerd -> /usr/sbin/ferro-core",
+                                     " squashfs-root/sbin/usteerd -> ../usr/sbin/ferro-core"))]
     require(len(usteerd_link) == 1 and usteerd_link[0][:2] == ["lrwxrwxrwx", "0/0"],
-            "Missing or incorrect zte-core symlink: sbin/usteerd")
+            "Missing or incorrect ferro-core symlink: sbin/usteerd")
     cpufreq_init = read("etc/init.d/cpufreq")
     require(b"/usr/sbin/ferro-ops cpufreq-apply" in cpufreq_init and b"1400000" not in cpufreq_init,
             "Missing ferro-ops cpufreq-apply delegation or unsafe cap in etc/init.d/cpufreq")
@@ -701,9 +702,9 @@ def check_ui_helpers(listing, read):
             b"/usr/sbin/zte-pon-mgr apply" in pond_init,
             "Missing zte-pon-mgr prepare-start/apply delegation in etc/init.d/zte-pond")
     ipsec_ctl = [row.split() for row in listing.splitlines()
-                 if row.endswith(" squashfs-root/usr/sbin/ipsec-gw-ctl -> zte-core")]
+                 if row.endswith(" squashfs-root/usr/sbin/ipsec-gw-ctl -> ferro-core")]
     require(len(ipsec_ctl) == 1 and ipsec_ctl[0][:2] == ["lrwxrwxrwx", "0/0"],
-            "Missing or incorrect zte-core symlink: usr/sbin/ipsec-gw-ctl")
+            "Missing or incorrect ferro-core symlink: usr/sbin/ipsec-gw-ctl")
     require(b"exec /usr/sbin/ferro-ipsec update" in read("usr/sbin/ipsec-gw-update"),
             "Missing ferro-ipsec update delegation in usr/sbin/ipsec-gw-update")
     require(b"/usr/sbin/ferro-ipsec watch" in read("etc/init.d/ferro-ipsec"),

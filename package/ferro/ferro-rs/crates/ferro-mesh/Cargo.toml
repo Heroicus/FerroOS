@@ -1,0 +1,20 @@
+[package]
+name = "ferro-mesh"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "FerroOS pure-Rust EasyMesh / ZMesh controller, agent, CLI, and upgrade engine"
+
+[dependencies]
+ferro-sys = { path = "../ferro-sys" }
+ferro-common = { path = "../ferro-common" }
+ferro-netd = { path = "../ferro-netd" }
+ferro-wifi-ctl = { path = "../ferro-wifi-ctl" }
+ferro-roam = { path = "../ferro-roam" }
+
+[features]
+default = ["proto-tplink", "proto-owrt-ubus", "proto-aimesh"]
+proto-tplink = []
+proto-owrt-ubus = []
+proto-aimesh = []
+platform-zte = ["ferro-sys/platform-zte"]

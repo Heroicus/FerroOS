@@ -86,7 +86,7 @@ fi
 for option in SIGNED_PACKAGES USE_APK SIGNATURE_CHECK TARGET_MULTI_PROFILE \
               PACKAGE_kmod-zte-zx279201 PACKAGE_kmod-npu-tun PACKAGE_kmod-mt7996e \
               PACKAGE_kmod-fs-cifs PACKAGE_kmod-fs-netfs PACKAGE_kmod-fs-ntfs3 \
-              PACKAGE_zte-core PACKAGE_ferro-web \
+              PACKAGE_ferro-core PACKAGE_ferro-web \
               PACKAGE_ferro-base-defaults PACKAGE_zte-pon-core \
               PACKAGE_zte-pon-runtime PACKAGE_zte-sqm-runtime PACKAGE_zte-wifi7-runtime \
               PACKAGE_zte-iptv-runtime PACKAGE_zte-roam-runtime \
@@ -171,12 +171,12 @@ for board in sys.argv[5:]:
     module = read("etc/modules.d/mt7996e").strip().split()
     if module != expected_module:
         sys.exit(f"Missing WOE autoload setting in {board}")
-    core_bin = read_bytes("usr/sbin/zte-core")
-    if not core_bin.startswith(b"\x7fELF\x02\x01") or b"ZTE_RS_ENGINE" not in core_bin:
-        sys.exit(f"Missing or non-Rust zte-core ELF in {board}")
+    core_bin = read_bytes("usr/sbin/ferro-core")
+    if not core_bin.startswith(b"\x7fELF\x02\x01") or b"FERRO_RS_ENGINE" not in core_bin:
+        sys.exit(f"Missing or non-Rust ferro-core ELF in {board}")
     for helper in ("ferro-apid", "ferro-upgrade", "ferro-migrate", "ferro-pkg-restore", "ferro-ipsec", "ferro-ops", "ferro-wifi-ctl", "zte-mru", "zte-wifi7", "zte-npu-status", "zte-pon-mgr", "zte-iptv-ctl", "zte-ota", "zwrt-olt"):
-        if f" squashfs-root/usr/sbin/{helper} -> zte-core" not in listing:
-            sys.exit(f"Missing zte-core symlink for {helper} in {board}")
+        if f" squashfs-root/usr/sbin/{helper} -> ferro-core" not in listing:
+            sys.exit(f"Missing ferro-core symlink for {helper} in {board}")
     if read("etc/zwrt_version").strip() != verify["VERSION"]:
         sys.exit(f"Missing or invalid etc/zwrt_version in {board}")
     npu_fw = read_bytes("etc/firmware/zte/zx279133/mcode_intel.bin")

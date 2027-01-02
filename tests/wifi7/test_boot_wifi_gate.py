@@ -30,10 +30,10 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tests"))
 from ferro_test_bin import install_applet_symlinks, parse_uci_file, run_applet
 
-FERROOS_CFG = ROOT / "package/zte/zte-core/files/etc/config/ferroos"
-ZTE_CORE_MK = ROOT / "package/zte/zte-core/Makefile"
-GATE_INIT = ROOT / "package/zte/zte-core/files/etc/init.d/ferro-wifi-gate"
-GATE_HOTPLUG = ROOT / "package/zte/zte-core/files/etc/hotplug.d/iface/97-ferro-wifi-gate"
+FERROOS_CFG = ROOT / "package/ferro/ferro-core/files/etc/config/ferroos"
+ZTE_CORE_MK = ROOT / "package/ferro/ferro-core/Makefile"
+GATE_INIT = ROOT / "package/ferro/ferro-core/files/etc/init.d/ferro-wifi-gate"
+GATE_HOTPLUG = ROOT / "package/ferro/ferro-core/files/etc/hotplug.d/iface/97-ferro-wifi-gate"
 WIFI_UP_ONESHOT = ROOT / "package/network/config/wifi-scripts/files/etc/hotplug.d/ieee80211/11-wifi-up-oneshot"
 WIRELESS_UC = ROOT / "package/network/config/wifi-scripts/files/lib/netifd/wireless.uc"
 WIRELESS_DEV_UC = ROOT / "package/network/config/wifi-scripts/files/lib/netifd/wireless-device.uc"

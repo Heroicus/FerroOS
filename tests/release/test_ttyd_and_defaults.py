@@ -11,8 +11,8 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
 BASE_FILES = ROOT / "target/linux/zte/zx279133/base-files"
-MIGRATE_EARLY = ROOT / "package/zte/zte-core/files/etc/uci-defaults/13-ferro-migrate-early"
-MIGRATE_MAIN = ROOT / "package/zte/zte-core/files/etc/uci-defaults/95-ferro-migrate"
+MIGRATE_EARLY = ROOT / "package/ferro/ferro-core/files/etc/uci-defaults/13-ferro-migrate-early"
+MIGRATE_MAIN = ROOT / "package/ferro/ferro-core/files/etc/uci-defaults/95-ferro-migrate"
 TTYD_RELOAD = BASE_FILES / "usr/libexec/zwrt-ttyd-reload"
 
 sys.path.insert(0, str(ROOT / "tests"))

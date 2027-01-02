@@ -3,12 +3,12 @@
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { createStore } from '../../package/zte/ferro-web/src/lib/store.js';
-import { createCircuitPanel } from '../../package/zte/ferro-web/src/lib/workbench.js';
+import { createStore } from '../../package/ferro/ferro-web/src/lib/store.js';
+import { createCircuitPanel } from '../../package/ferro/ferro-web/src/lib/workbench.js';
 import {
   computeEffectiveCpuPct,
   renderView as renderOverviewView,
-} from '../../package/zte/ferro-web/src/views/overview/index.js';
+} from '../../package/ferro/ferro-web/src/views/overview/index.js';
 
 function installMiniDom() {
   const prevDoc = globalThis.document;

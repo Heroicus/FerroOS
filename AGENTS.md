@@ -1,6 +1,6 @@
 # AGENTS.md
 
-Engineering guide and review invariants for `ZWRT-G100S-17N3` — dual-board community firmware based on **iStoreOS 25.12.6** and **Linux 7.3.8** for ZTE ZX279133 + MT7993 Wi-Fi 7 ONUs with a pure-Rust `zte-core` userspace stack.
+Engineering guide and review invariants for `ZWRT-G100S-17N3` — dual-board community firmware based on **iStoreOS 25.12.6** and **Linux 7.3.8** for ZTE ZX279133 + MT7993 Wi-Fi 7 ONUs with a pure-Rust `ferro-core` userspace stack.
 
 ## Repository Overview
 
@@ -15,7 +15,7 @@ Both targets share one Linux 7.3.8 kernel build and differ in DTS, boot/partitio
 
 - `target/linux/zte/` — ZX279133 platform DTS, `base-files` (`etc/init.d`, `etc/hotplug.d`, `etc/uci-defaults`), and `patches-7.3/` kernel patch series.
 - `package/kernel/mt76/` — MT7993 Wi-Fi 7 driver and hardware WOE offload patches.
-- `package/zte/zte-rs/` — Offline-locked pure-Rust workspace (`zte-core-bin`, `zte-pon-core`, `zte-pon-omci`, `zte-pon-mgr`, `zte-npu-ctl`, `zte-ota`, `zwrt-olt`, `zte-sys`, etc.).
+- `package/ferro/ferro-rs/` — Offline-locked pure-Rust workspace (vendor-neutral `ferro-core-bin`, `ferro-apid`, `ferro-sys`, `ferro-hal`, `ferro-ota`, `ferro-flight`, `ferro-fw`, `ferro-netd`, `ferro-iptv`, etc., plus optional `platform-zte` crates).
 - `package/zte/zte-pon-tools/` — Frozen `zte_pon_shm.h` ABI header and C PON / EPON OAM reference tools.
 - `package/zte/luci-theme-zwrt/`, `package/zte/luci-app-zte-*/` — Light-mode, plain-Chinese LuCI 25.12 theme and management views.
 - `configs/` — Board defconfigs (`g100s-17n3-istoreos-25.12.defconfig`, `g100p-17n3-256m-istoreos-25.12.defconfig`).
@@ -36,7 +36,7 @@ python3 -B tests/dataplane/test_fttr_isolate.py -v
 python3 -B tests/pon/verify.py
 
 # Pure-Rust workspace unit tests (offline, locked, zero network; run on Rust toolchain host)
-cargo test --manifest-path package/zte/zte-rs/Cargo.toml --workspace --offline --locked
+cargo test --manifest-path package/ferro/ferro-rs/Cargo.toml --workspace --offline --locked
 
 # Whitespace & patch hygiene
 git diff --check

@@ -1,0 +1,18 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# Refresh panel VPN/status LEDs on tunnel or PPPoE netdev lifecycle events.
+case "${ACTION:-}" in
+	add|remove|up|down) ;;
+	*) exit 0 ;;
+esac
+case "${INTERFACE:-}" in
+	xfrm*|wg*|tailscale*|zt*|tun[0-9]*|pppoe-*) ;;
+	*)
+		if [ -z "${INTERFACE:-}" ] || { [ ! -d "/sys/class/net/${INTERFACE}/phy80211" ] && [ ! -d "/sys/class/net/${INTERFACE}/wireless" ]; }; then
+			exit 0
+		fi
+		;;
+esac
+[ -e /var/run/ferro-led.off ] && exit 0
+[ -x /etc/init.d/ferro-led ] || exit 0
+/etc/init.d/ferro-led sync >/dev/null 2>&1 || true

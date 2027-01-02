@@ -12,11 +12,11 @@ import path from 'node:path';
 import zlib from 'node:zlib';
 import { fileURLToPath } from 'node:url';
 
-import { build } from '../../package/zte/ferro-web/scripts/build.mjs';
-import { BESPOKE_SVG_KEYS, renderBespokeSvg } from '../../package/zte/ferro-web/src/lib/bespoke-svgs.js';
-import { fmtHwOffloadRatio, renderReceiptBadge } from '../../package/zte/ferro-web/src/lib/ui-kit.js';
-import { createRing, memoryShares, offloadPercent } from '../../package/zte/ferro-web/src/lib/ring.js';
-import { createStore } from '../../package/zte/ferro-web/src/lib/store.js';
+import { build } from '../../package/ferro/ferro-web/scripts/build.mjs';
+import { BESPOKE_SVG_KEYS, renderBespokeSvg } from '../../package/ferro/ferro-web/src/lib/bespoke-svgs.js';
+import { fmtHwOffloadRatio, renderReceiptBadge } from '../../package/ferro/ferro-web/src/lib/ui-kit.js';
+import { createRing, memoryShares, offloadPercent } from '../../package/ferro/ferro-web/src/lib/ring.js';
+import { createStore } from '../../package/ferro/ferro-web/src/lib/store.js';
 import {
   createApiClient,
   ApiError,
@@ -25,9 +25,9 @@ import {
   isTxFailed,
   isTxTerminal,
   formatTxDomains,
-} from '../../package/zte/ferro-web/src/lib/api.js';
-import { openMihomoUpload, uploadMihomo } from '../../package/zte/ferro-web/src/lib/mihomo-upload.js';
-import { createSseClient } from '../../package/zte/ferro-web/src/lib/sse.js';
+} from '../../package/ferro/ferro-web/src/lib/api.js';
+import { openMihomoUpload, uploadMihomo } from '../../package/ferro/ferro-web/src/lib/mihomo-upload.js';
+import { createSseClient } from '../../package/ferro/ferro-web/src/lib/sse.js';
 import {
   NAV_DOMAINS,
   SIDEBAR_SUBMENUS,
@@ -41,14 +41,14 @@ import {
   resolveRouteTitle,
   resolveSidebarDomain,
   resolveSidebarSubItem,
-} from '../../package/zte/ferro-web/src/lib/router.js';
-import { createNpuPanel } from '../../package/zte/ferro-web/src/views/traffic/npu.js';
-import { renderView as renderOverviewView, pickPrimaryWanSnapshot, pickAllWanSnapshots, aggregateMultiWanTraffic } from '../../package/zte/ferro-web/src/views/overview/index.js';
-import { renderView as renderClientsView } from '../../package/zte/ferro-web/src/views/clients/index.js';
-import { renderView as renderTrafficView } from '../../package/zte/ferro-web/src/views/traffic/index.js';
-import { renderIkuaiPoliciesTab } from '../../package/zte/ferro-web/src/views/traffic/ikuai-tabs.js';
-import { createAppMultiPicker } from '../../package/zte/ferro-web/src/lib/app-picker.js';
-import { renderOverviewAppIcon } from '../../package/zte/ferro-web/src/lib/brand-icons.js';
+} from '../../package/ferro/ferro-web/src/lib/router.js';
+import { createNpuPanel } from '../../package/ferro/ferro-web/src/views/traffic/npu.js';
+import { renderView as renderOverviewView, pickPrimaryWanSnapshot, pickAllWanSnapshots, aggregateMultiWanTraffic } from '../../package/ferro/ferro-web/src/views/overview/index.js';
+import { renderView as renderClientsView } from '../../package/ferro/ferro-web/src/views/clients/index.js';
+import { renderView as renderTrafficView } from '../../package/ferro/ferro-web/src/views/traffic/index.js';
+import { renderIkuaiPoliciesTab } from '../../package/ferro/ferro-web/src/views/traffic/ikuai-tabs.js';
+import { createAppMultiPicker } from '../../package/ferro/ferro-web/src/lib/app-picker.js';
+import { renderOverviewAppIcon } from '../../package/ferro/ferro-web/src/lib/brand-icons.js';
 import {
   devNorm,
   devMeta,
@@ -56,7 +56,7 @@ import {
   candidatePhysicalPorts,
   validateDeviceName,
   renderInterfacesTab,
-} from '../../package/zte/ferro-web/src/views/wan/interfaces.js';
+} from '../../package/ferro/ferro-web/src/views/wan/interfaces.js';
 import {
   resolveRadios,
   bandOf,
@@ -65,22 +65,22 @@ import {
   resolveMlo,
   evaluateMloPoll,
   renderRadiosTab,
-} from '../../package/zte/ferro-web/src/views/wireless/radios.js';
-import { mountAppShell, ROUTE_TOPIC_MAP, topicsForRoute } from '../../package/zte/ferro-web/src/shell/app-shell.js';
-import { createMobileNavController } from '../../package/zte/ferro-web/src/shell/mobile-dock.js';
-import { renderMultiwanTab } from '../../package/zte/ferro-web/src/views/wan/multiwan.js';
-import { renderSetupWizardView, resolveSetupMlo } from '../../package/zte/ferro-web/src/views/system/setup.js';
-import { renderMeshTab, summarizeRadio } from '../../package/zte/ferro-web/src/views/wireless/mesh.js';
-import { openSubOntConsole } from '../../package/zte/ferro-web/src/views/wireless/subont-drawer.js';
-import { renderView as renderServicesView } from '../../package/zte/ferro-web/src/views/services/index.js';
-import { renderView as renderSystemView } from '../../package/zte/ferro-web/src/views/system/index.js';
-import { renderGlobalProxyView } from '../../package/zte/ferro-web/src/views/security/gateway.js';
-import { renderView as renderSecurityView } from '../../package/zte/ferro-web/src/views/security/index.js';
-import { renderAppStoreTab } from '../../package/zte/ferro-web/src/views/system/app-store.js';
+} from '../../package/ferro/ferro-web/src/views/wireless/radios.js';
+import { mountAppShell, ROUTE_TOPIC_MAP, topicsForRoute } from '../../package/ferro/ferro-web/src/shell/app-shell.js';
+import { createMobileNavController } from '../../package/ferro/ferro-web/src/shell/mobile-dock.js';
+import { renderMultiwanTab } from '../../package/ferro/ferro-web/src/views/wan/multiwan.js';
+import { renderSetupWizardView, resolveSetupMlo } from '../../package/ferro/ferro-web/src/views/system/setup.js';
+import { renderMeshTab, summarizeRadio } from '../../package/ferro/ferro-web/src/views/wireless/mesh.js';
+import { openSubOntConsole } from '../../package/ferro/ferro-web/src/views/wireless/subont-drawer.js';
+import { renderView as renderServicesView } from '../../package/ferro/ferro-web/src/views/services/index.js';
+import { renderView as renderSystemView } from '../../package/ferro/ferro-web/src/views/system/index.js';
+import { renderGlobalProxyView } from '../../package/ferro/ferro-web/src/views/security/gateway.js';
+import { renderView as renderSecurityView } from '../../package/ferro/ferro-web/src/views/security/index.js';
+import { renderAppStoreTab } from '../../package/ferro/ferro-web/src/views/system/app-store.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, '../..');
-const WEB_ROOT = path.join(REPO_ROOT, 'package/zte/ferro-web');
+const WEB_ROOT = path.join(REPO_ROOT, 'package/ferro/ferro-web');
 
 // Minimal DOM shim for headless smoke testing of view renderers
 function installMiniDom() {
@@ -1831,7 +1831,7 @@ test('topicsForRoute covers all 10 domains / 35 sidebar routes (top-level overvi
   assert.equal(resolveSidebarSubItem('wireless', 'fttr')?.route, 'wireless/mesh');
   assert.equal(resolveRouteTitle('wireless', 'fttr'), '全屋组网');
 
-  const sseRust = fs.readFileSync(path.join(REPO_ROOT, 'package/zte/zte-rs/crates/ferro-apid/src/sse.rs'), 'utf8');
+  const sseRust = fs.readFileSync(path.join(REPO_ROOT, 'package/ferro/ferro-rs/crates/ferro-apid/src/sse.rs'), 'utf8');
   const allTopicsBlock = sseRust.match(/pub const ALL_TOPICS:[\s\S]*?=\s*&\[([\s\S]*?)\];/);
   assert.ok(allTopicsBlock, 'ALL_TOPICS table must exist in ferro-apid/src/sse.rs');
   const backendTopics = [...allTopicsBlock[1].matchAll(/\(TOPIC_[A-Z0-9_]+,\s*"([a-z0-9_]+)"\)/g)].map((m) => m[1]);
@@ -5357,7 +5357,7 @@ test('blackbox: frozen JSON status, directions, nulls, and SSE completion withou
   const dom = installMiniDom();
   try {
     const { captureState, summarizeWindowHealth, telemetryRows, renderView } =
-      await import('../../package/zte/ferro-web/src/views/lab/index.js');
+      await import('../../package/ferro/ferro-web/src/views/lab/index.js');
     const freeze = { freeze_id: 4, active: true, sealed: false, post_trigger_count: 1,
       post_trigger_target: 60, trigger_seq: 50, pre_trigger_count: 50, final_ready: false };
     const f = { seq: 50, ts_sec: 100, uptime_ms: 100000, frame_version: 1, detail: {
@@ -5411,7 +5411,7 @@ test('dom.js morphNode & patchChildren preserve node identity, delegated handler
   const dom = installMiniDom();
   try {
     const { h, onEvent, morphNode, patchChildren, isSubtreeEqual } =
-      await import('../../package/zte/ferro-web/src/lib/dom.js');
+      await import('../../package/ferro/ferro-web/src/lib/dom.js');
 
     const host = h('div', { class: 'wrap' });
     let clicks = [];
@@ -5497,7 +5497,7 @@ test('radios.js: SSE morphs in-place, atomic 2.4G save_band (EHT20->EHT40) skips
   const dom = installMiniDom();
   const ft = installFakeTimers();
   try {
-    const { renderRadiosTab } = await import('../../package/zte/ferro-web/src/views/wireless/radios.js');
+    const { renderRadiosTab } = await import('../../package/ferro/ferro-web/src/views/wireless/radios.js');
 
     const makeRadiosPayload = (overrides = {}) => ({
       wifi_mlo_supported: true,
@@ -5681,9 +5681,9 @@ test('review #1932 regressions: svgEl style objects, focused checkbox/radio morp
   const dom = installMiniDom();
   const ft = installFakeTimers();
   try {
-    const { h, svgEl, morphNode } = await import('../../package/zte/ferro-web/src/lib/dom.js');
-    const { renderHistoryTab } = await import('../../package/zte/ferro-web/src/views/traffic/history.js');
-    const { renderRadiosTab } = await import('../../package/zte/ferro-web/src/views/wireless/radios.js');
+    const { h, svgEl, morphNode } = await import('../../package/ferro/ferro-web/src/lib/dom.js');
+    const { renderHistoryTab } = await import('../../package/ferro/ferro-web/src/views/traffic/history.js');
+    const { renderRadiosTab } = await import('../../package/ferro/ferro-web/src/views/wireless/radios.js');
 
     // [P2-3] svgEl handles style objects without "[object Object]" and morphs CSS custom properties cleanly
     const svgA = svgEl('svg', { viewBox: '0 0 18 18', style: { '--fo-alert': 'var(--danger)', opacity: '0.9' } });
@@ -6082,8 +6082,8 @@ test('FerroOS 6.2.3 Overview IPv6 PD prefix skips link-local fe80:: on PPPoE wan
 
 test('v6.2.4 reset-triggered onboarding wizard & regdb-bounded Wi-Fi channel/txpower guards', async () => {
   const flush = () => new Promise((r) => setTimeout(r, 0));
-  const { maxTxpowerDbm, validateDbmValue } = await import('../../package/zte/ferro-web/src/views/wireless/wifi-smart.js');
-  const { renderRadiosTab } = await import('../../package/zte/ferro-web/src/views/wireless/radios.js');
+  const { maxTxpowerDbm, validateDbmValue } = await import('../../package/ferro/ferro-web/src/views/wireless/wifi-smart.js');
+  const { renderRadiosTab } = await import('../../package/ferro/ferro-web/src/views/wireless/radios.js');
 
   // 1. Hardware + regulatory TX power caps reject 30 dBm everywhere
   assert.equal(maxTxpowerDbm('2g', 'CN', 6, 'EHT20'), 20);

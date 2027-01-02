@@ -100,11 +100,12 @@ fi
 
 # 1. Verify required FerroOS packages and Rust target prerequisites
 FERRO_PKGS=(
-    "package/zte/zte-core"
-    "package/zte/zte-rs"
-    "package/zte/ferro-web"
-    "package/zte/ferro-ipsec-gw"
-    "package/zte/ddns-scripts-alidns"
+    "package/ferro/ferro-core"
+    "package/ferro/ferro-rs"
+    "package/ferro/ferro-web"
+    "package/ferro/ferro-ipsec-gw"
+    "package/ferro/ddns-scripts-alidns"
+    "package/ferro/usteer"
 )
 for rel in "${FERRO_PKGS[@]}"; do
     [ -d "${FERRO_ROOT}/${rel}" ] || die "Missing FerroOS source directory: ${FERRO_ROOT}/${rel}"
@@ -144,14 +145,14 @@ printf '\nsrc-link ferroos %s\n' "${FERRO_FEED}" >> "${OPENWRT_DIR}/feeds.conf"
 OVERLAY_FILES="${OPENWRT_DIR}/files"
 mkdir -p "${OVERLAY_FILES}/etc/modules.d" "${OVERLAY_FILES}/etc"
 printf 'mt7915e wed_enable=Y\n' > "${OVERLAY_FILES}/etc/modules.d/99-ferro-mt7915-wed"
-printf '%s\n' "6.5.0" > "${OVERLAY_FILES}/etc/zwrt_version"
+printf '%s\n' "7.0.3" > "${OVERLAY_FILES}/etc/zwrt_version"
 printf '%s\n' "${ZWRT_BUILD_ID}" > "${OVERLAY_FILES}/etc/zwrt_build"
 
 cd "${OPENWRT_DIR}"
 echo "==> Updating and installing OpenWrt + local ferroos feeds..."
 ./scripts/feeds update -a
 ./scripts/feeds install -a
-./scripts/feeds install -p ferroos -f zte-core ferro-web ferro-ipsec-gw ddns-scripts-alidns
+./scripts/feeds install -p ferroos -f ferro-core ferro-web ferro-ipsec-gw ddns-scripts-alidns usteer
 
 build_one_board() {
     local b="$1"
@@ -188,7 +189,7 @@ build_one_board() {
         die "post-defconfig check failed (${b}): kmod-mt7996e snuck into MT7986A Wi-Fi 6 build"
     fi
     for req_pkg in \
-        CONFIG_PACKAGE_zte-core=y \
+        CONFIG_PACKAGE_ferro-core=y \
         CONFIG_PACKAGE_ferro-web=y \
         CONFIG_PACKAGE_ferro-ipsec-gw=y \
         CONFIG_PACKAGE_kmod-mt7915e=y \

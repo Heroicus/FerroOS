@@ -14,7 +14,7 @@ define Package/zte-fttrd
   CATEGORY:=Network
   SUBMENU:=PON & Optical
   TITLE:=ZTE ZX279201 + UX3326/UX3326S Pure-Rust FTTR Downlink OLT Daemon
-  DEPENDS:=@TARGET_zte +kmod-zte-zx279201 +kmod-i2c-gpio +zte-core
+  DEPENDS:=@TARGET_zte +kmod-zte-zx279201 +kmod-i2c-gpio +ferro-core
 endef
 
 define Package/zte-fttrd/conffiles
@@ -29,7 +29,7 @@ endef
 
 define Package/zte-fttrd/install
 	$(INSTALL_DIR) $(1)/usr/sbin $(1)/etc/config $(1)/etc/init.d $(1)/etc/zte
-	$(LN) zte-core $(1)/usr/sbin/zte-fttrd
+	$(LN) ferro-core $(1)/usr/sbin/zte-fttrd
 	$(INSTALL_DATA) ./files/UX3326.ini $(1)/etc/zte/UX3326.ini
 	$(INSTALL_CONF) ./files/zte_fttr.config $(1)/etc/config/zte_fttr
 	$(INSTALL_BIN) ./files/zte-fttrd.init $(1)/etc/init.d/zte-fttrd

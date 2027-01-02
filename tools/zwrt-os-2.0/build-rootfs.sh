@@ -100,8 +100,8 @@ KMOD_SRC="${ROOT_SRC}/lib/modules/${KERNEL_RELEASE}"
 # Auto-discover zwrt-core binary if not passed explicitly
 if [[ -z "$ZWRT_CORE_BIN" ]]; then
     for cand in \
-        "${BUILD_ROOT}/package/zte/zte-rs/target/aarch64-unknown-linux-musl/release/zwrt-core" \
-        "${BUILD_ROOT}/package/zte/zte-rs/target/aarch64-unknown-linux-musl/release/zte-core" \
+        "${BUILD_ROOT}/package/ferro/ferro-rs/target/aarch64-unknown-linux-musl/release/zwrt-core" \
+        "${BUILD_ROOT}/package/ferro/ferro-rs/target/aarch64-unknown-linux-musl/release/zte-core" \
         "${ROOT_SRC}/sbin/zwrt-core" \
         "${ROOT_SRC}/usr/sbin/zte-core"; do
         if [[ -f "$cand" && ! -L "$cand" ]]; then

@@ -40,9 +40,9 @@ import yaml
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
 DOCS_FERROOS = REPO_ROOT / "docs" / "ferroos"
-FERRO_WEB = REPO_ROOT / "package" / "zte" / "ferro-web"
-ZTE_RS = REPO_ROOT / "package" / "zte" / "zte-rs"
-ZTE_CORE_MK = REPO_ROOT / "package" / "zte" / "zte-core" / "Makefile"
+FERRO_WEB = REPO_ROOT / "package" / "ferro" / "ferro-web"
+ZTE_RS = REPO_ROOT / "package" / "ferro" / "ferro-rs"
+ZTE_CORE_MK = REPO_ROOT / "package" / "ferro" / "ferro-core" / "Makefile"
 
 # Informational gzip reporting only (no artificial first-screen / full-site byte ceiling).
 FIRST_SCREEN_GZIP_HARD_BYTES: int | None = None
@@ -482,7 +482,7 @@ def gate_1_frontend_budget(require_dist: bool) -> tuple[bool, dict[str, Any]]:
             and not p.name.endswith(".map")
         ]
         if not assets:
-            errors.append("package/zte/ferro-web/dist exists but contains zero web assets")
+            errors.append("package/ferro/ferro-web/dist exists but contains zero web assets")
         for p in assets:
             rel = p.relative_to(dist_dir).as_posix()
             gz = gzip_size(p)
@@ -497,7 +497,7 @@ def gate_1_frontend_budget(require_dist: bool) -> tuple[bool, dict[str, Any]]:
             if not is_other_view:
                 first_screen_bytes += gz
     elif require_dist:
-        errors.append("missing built frontend directory package/zte/ferro-web/dist (--require-dist)")
+        errors.append("missing built frontend directory package/ferro/ferro-web/dist (--require-dist)")
     elif src_dir.is_dir():
         mode = "src_estimate"
         assets = [p for p in sorted(src_dir.rglob("*")) if p.is_file() and p.suffix in (".js", ".mjs", ".css", ".svg", ".html")]
@@ -513,7 +513,7 @@ def gate_1_frontend_budget(require_dist: bool) -> tuple[bool, dict[str, Any]]:
                 first_screen_bytes += gz
         warnings.append("ferro-web/dist not built yet; measured unminified src/ gzip estimate")
     else:
-        errors.append("package/zte/ferro-web/src not found")
+        errors.append("package/ferro/ferro-web/src not found")
 
     if FIRST_SCREEN_GZIP_HARD_BYTES is not None and first_screen_bytes > FIRST_SCREEN_GZIP_HARD_BYTES:
         errors.append(
@@ -634,7 +634,7 @@ def gate_2_zero_ai_mcp() -> tuple[bool, dict[str, Any]]:
                 errors.append(f"docs/ferroos banned term {pat.pattern!r} in {path.relative_to(REPO_ROOT)}: {m.group(0)}")
 
     # 2. Rust production sources (ferro-apid + zwrt-flight)
-    for crate_name in ("ferro-apid", "zwrt-flight"):
+    for crate_name in ("ferro-apid", "ferro-flight"):
         src = ZTE_RS / "crates" / crate_name / "src"
         for path in sorted(src.rglob("*.rs")):
             scanned_files += 1
@@ -868,14 +868,14 @@ def gate_5_ferro_api_feature_clearance() -> tuple[bool, dict[str, Any]]:
     errors: list[str] = []
 
     mk_text = ZTE_CORE_MK.read_text(encoding="utf-8")
-    if "--no-default-features --features production,ferro-api" not in mk_text:
-        errors.append("package/zte/zte-core/Makefile must build with '--no-default-features --features production,ferro-api'")
+    if "FERRO_CORE_FEATURES := production,ferro-api" not in mk_text or "--no-default-features --features $(FERRO_CORE_FEATURES)" not in mk_text:
+        errors.append("package/ferro/ferro-core/Makefile must build with '--no-default-features --features $(FERRO_CORE_FEATURES)'")
     compile_block = extract_make_block(mk_text, "define Build/Compile") or ""
     for forbidden_feat in ("cockpit", "zte-mcp", "zte-agentd", "native-os", "experimental"):
         if re.search(rf"\b{re.escape(forbidden_feat)}\b", compile_block):
-            errors.append(f"zte-core/Makefile Build/Compile references forbidden feature/crate: {forbidden_feat}")
+            errors.append(f"ferro-core/Makefile Build/Compile references forbidden feature/crate: {forbidden_feat}")
 
-    install_block = extract_make_block(mk_text, "define Package/zte-core/install") or ""
+    install_block = extract_make_block(mk_text, "define Package/ferro-core/install") or ""
     for required_install in (
         "./files/etc/init.d/ferro-apid",
         "./files/etc/config/ferroos",
@@ -885,14 +885,14 @@ def gate_5_ferro_api_feature_clearance() -> tuple[bool, dict[str, Any]]:
         "./files/etc/hotplug.d/ntp/98-ferro-pkg-restore",
     ):
         if required_install not in install_block:
-            errors.append(f"zte-core/Makefile install block missing {required_install}")
+            errors.append(f"ferro-core/Makefile install block missing {required_install}")
     if '$$1=="ferro-api"' not in mk_text:
-        errors.append("zte-core/Makefile core_links must include ferro-api applets (/usr/sbin/ferro-apid symlink)")
+        errors.append("ferro-core/Makefile core_links must include ferro-api applets (/usr/sbin/ferro-apid symlink)")
 
-    core_bin_toml = (ZTE_RS / "crates" / "zte-core-bin" / "Cargo.toml").read_text(encoding="utf-8")
-    m_ferro = re.search(r"^ferro-api\s*=\s*\[(.*?)\]", core_bin_toml, re.MULTILINE)
+    core_bin_toml = (ZTE_RS / "crates" / "ferro-core-bin" / "Cargo.toml").read_text(encoding="utf-8")
+    m_ferro = re.search(r"^ferro-api\s*=\s*\[(.*?)\]", core_bin_toml, re.MULTILINE | re.DOTALL)
     if not m_ferro:
-        errors.append("zte-core-bin/Cargo.toml missing ferro-api feature")
+        errors.append("ferro-core-bin/Cargo.toml missing ferro-api feature")
     else:
         fline = m_ferro.group(1)
         if "dep:ferro-apid" not in fline:
@@ -901,7 +901,7 @@ def gate_5_ferro_api_feature_clearance() -> tuple[bool, dict[str, Any]]:
             if forbidden in fline:
                 errors.append(f"ferro-api feature must not pull in {forbidden}")
 
-    applets_text = (ZTE_RS / "crates" / "zte-core-bin" / "applets.list").read_text(encoding="utf-8")
+    applets_text = (ZTE_RS / "crates" / "ferro-core-bin" / "applets.list").read_text(encoding="utf-8")
     for required_applet in (
         "ferro-api ferro-apid ferro_apid::run_cli sbin",
         "production ferro-upgrade ferro_upgrade::run_cli sbin",
@@ -911,11 +911,11 @@ def gate_5_ferro_api_feature_clearance() -> tuple[bool, dict[str, Any]]:
         "production ferro-ops ferro_ops::run_cli sbin",
     ):
         if required_applet not in applets_text:
-            errors.append(f"zte-core-bin/applets.list missing '{required_applet}'")
+            errors.append(f"ferro-core-bin/applets.list missing '{required_applet}'")
 
     for crate_name in (
         "ferro-apid",
-        "zwrt-flight",
+        "ferro-flight",
         "ferro-common",
         "ferro-upgrade",
         "ferro-migrate",
@@ -945,7 +945,7 @@ def gate_6_wave3_tx_contract() -> tuple[bool, dict[str, Any]]:
     # 1. ferro-web/src/lib/api.js global mutating tx interceptor & normalizeTxPayload
     api_js = FERRO_WEB / "src" / "lib" / "api.js"
     if not api_js.is_file():
-        errors.append("missing package/zte/ferro-web/src/lib/api.js")
+        errors.append("missing package/ferro/ferro-web/src/lib/api.js")
     else:
         api_text = api_js.read_text(encoding="utf-8")
         if not re.search(r"\bexport\s+function\s+normalizeTxPayload\s*\(", api_text):
@@ -959,7 +959,7 @@ def gate_6_wave3_tx_contract() -> tuple[bool, dict[str, Any]]:
     # 2. ferro-web/src/views/** must have ZERO duplicated txStatus setters or hardcoded 'net_tx'
     views_dir = FERRO_WEB / "src" / "views"
     if not views_dir.is_dir():
-        errors.append("missing package/zte/ferro-web/src/views directory")
+        errors.append("missing package/ferro/ferro-web/src/views directory")
     else:
         for fpath in sorted(views_dir.rglob("*")):
             if not fpath.is_file() or fpath.suffix not in (".js", ".mjs"):
@@ -983,7 +983,7 @@ def gate_6_wave3_tx_contract() -> tuple[bool, dict[str, Any]]:
     )
     apid_src = ZTE_RS / "crates" / "ferro-apid" / "src"
     if not apid_src.is_dir():
-        errors.append("missing package/zte/zte-rs/crates/ferro-apid/src")
+        errors.append("missing package/ferro/ferro-rs/crates/ferro-apid/src")
     else:
         for fpath in sorted(apid_src.rglob("*.rs")):
             scanned_apid_files += 1
@@ -1035,7 +1035,7 @@ def gate_6_wave3_tx_contract() -> tuple[bool, dict[str, Any]]:
 
     ipsec_lib = ZTE_RS / "crates" / "ferro-ipsec" / "src" / "lib.rs"
     if not ipsec_lib.is_file():
-        errors.append("missing package/zte/zte-rs/crates/ferro-ipsec/src/lib.rs")
+        errors.append("missing package/ferro/ferro-rs/crates/ferro-ipsec/src/lib.rs")
     else:
         ipsec_prod = strip_cfg_test_block(ipsec_lib.read_text(encoding="utf-8"))
         if not re.search(r'args\.first\(\)[^\n]*ferro-ipsec', ipsec_prod):
@@ -1053,7 +1053,7 @@ def main() -> int:
     parser.add_argument(
         "--require-dist",
         action="store_true",
-        help="Require built package/zte/ferro-web/dist/ and all 9 frontend domain view modules",
+        help="Require built package/ferro/ferro-web/dist/ and all 9 frontend domain view modules",
     )
     parser.add_argument("--json", action="store_true", help="Emit structured JSON report")
     args = parser.parse_args()

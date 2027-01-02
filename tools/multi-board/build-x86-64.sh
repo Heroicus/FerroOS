@@ -29,11 +29,12 @@ QEMU_CPUS="${QEMU_CPUS:-2}"
 IMAGE_PATH=""
 
 FERRO_OVERLAY_PKGS=(
-  "zte-core"
-  "zte-rs"
+  "ferro-core"
+  "ferro-rs"
   "ferro-web"
   "ferro-ipsec-gw"
   "ddns-scripts-alidns"
+  "usteer"
 )
 
 usage() {
@@ -77,11 +78,11 @@ overlay_ferro_packages() {
     echo "Clone OpenWrt v25.12.6 or pass --openwrt-dir /path/to/openwrt" >&2
     exit 1
   fi
-  echo "==> Overlaying FerroOS packages into $OPENWRT_DIR/package/zte ..."
-  mkdir -p "$OPENWRT_DIR/package/zte"
+  echo "==> Overlaying FerroOS packages into $OPENWRT_DIR/package/ferro ..."
+  mkdir -p "$OPENWRT_DIR/package/ferro"
   for pkg in "${FERRO_OVERLAY_PKGS[@]}"; do
-    rm -rf "$OPENWRT_DIR/package/zte/$pkg"
-    cp -a "$FERRO_ROOT/package/zte/$pkg" "$OPENWRT_DIR/package/zte/$pkg"
+    rm -rf "$OPENWRT_DIR/package/ferro/$pkg"
+    cp -a "$FERRO_ROOT/package/ferro/$pkg" "$OPENWRT_DIR/package/ferro/$pkg"
   done
   # Inject git build SHA for zte-core /etc/zwrt_build verification
   local build_id

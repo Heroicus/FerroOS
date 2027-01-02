@@ -165,20 +165,20 @@ sequenceDiagram
 
 标准 `gpon` 依次发送三次上行开销和三次扩展突发长度。开销中的 `AA` 是第三类前导码的**图案**，定界符为 `AB 59 83`；扩展长度为测距前 119、上线后 17 字节。[G.984.3 §9.2.3](https://www.itu.int/rec/T-REC-G.984.3-201401-I/en) 已废弃 `0x02`。序列号请求由带 PLOAMu 标志的 BWmap 授权触发：Alloc-ID 254，起止位置 14201–14213（含首尾）。`gpon-sym` 使用原厂对称模式的专用编码，不将其当作标准 GPON 线格式。
 
-ZX279201 通过独立的 `sn_mem_gpon` 写入并回读四项发现或测距窗口，再由 `0x030aca` 单次触发；业务 A/B 表保持不变。两种模式沿用内核 SerDes 配置，`0x030251` 的 `0x7ff` 是接收器字段，不是标准授权号。以上已对照两份原厂驱动反汇编及 [仿真测试](../../package/zte/zte-rs/crates/zwrt-olt/src/mock_ont.rs)，尚待 G100P-17N3 接 H3C HL202-DU-C 实测确认授权、上行突发和 O5 注册。
+ZX279201 通过独立的 `sn_mem_gpon` 写入并回读四项发现或测距窗口，再由 `0x030aca` 单次触发；业务 A/B 表保持不变。两种模式沿用内核 SerDes 配置，`0x030251` 的 `0x7ff` 是接收器字段，不是标准授权号。以上已对照两份原厂驱动反汇编及 [仿真测试](../../package/ferro/ferro-rs/crates/zwrt-olt/src/mock_ont.rs)，尚待 G100P-17N3 接 H3C HL202-DU-C 实测确认授权、上行突发和 O5 注册。
 
 <a id="downstream-loid"></a>
 
 ### 原生下联 OMCI 认证
 
-这是 [`zwrt-olt`](../../package/zte/zte-rs/crates/zwrt-olt/src/daemon.rs) 的下联 GPON / XG(S)-PON 流程，与上联运营商认证、EPON OAM 和原厂兼容服务分开。服务默认关闭。`legacy` 沿用测距后直接开通业务并下发桥接的流程，不读取从光猫凭据。
+这是 [`zwrt-olt`](../../package/ferro/ferro-rs/crates/zwrt-olt/src/daemon.rs) 的下联 GPON / XG(S)-PON 流程，与上联运营商认证、EPON OAM 和原厂兼容服务分开。服务默认关闭。`legacy` 沿用测距后直接开通业务并下发桥接的流程，不读取从光猫凭据。
 
 1. 选择 `loid`、`loid_pw` 或 `accept_any` 后，测距完成进入 `AuthPending`。只给管理 OMCC 分配 GEM、Alloc-ID 和 BWmap 授权，不开放该从光猫的业务通道，也不将其业务 GEM 写入 `fttr_gem_list`。
-2. [OMCI 主控](../../package/zte/zte-rs/crates/zwrt-olt/src/omci.rs) 默认先向实例 0 的 CTC 65530（`0xFFFA`）读取 LOID，遇到不支持、错误或超时再试 ITU-T ONU-G 256（`0x0100`）。也可固定协议。读取成功后，密码读取和状态回写只使用同一管理实体，不因凭据不符而更换协议。
+2. [OMCI 主控](../../package/ferro/ferro-rs/crates/zwrt-olt/src/omci.rs) 默认先向实例 0 的 CTC 65530（`0xFFFA`）读取 LOID，遇到不支持、错误或超时再试 ITU-T ONU-G 256（`0x0100`）。也可固定协议。读取成功后，密码读取和状态回写只使用同一管理实体，不因凭据不符而更换协议。
 3. `loid` 只核对标识，`loid_pw` 还核对密码。`ct_fttr` 预设为 `subGateway` / `0000000000`；`custom` 使用可打印 ASCII，标识、密码分别最多 24、12 字节，尾部补零后逐字节比较。`accept_any` 不核对凭据，但仍探测并回写成功；仅当自动探测的两种实体均明确不支持时，才允许以 `auth_me=none` 接入。超时或畸形响应不等同于不支持。
 4. 成功状态（1）获确认或满足上述无实体条件后，才进入 `Authenticated`、放行业务并下发透明桥接。标识错误（2）、密码错误（3）、与其他在线从光猫重复（4）或认证交换失败时，仅拒绝本机。断纤、掉电和重新发现撤销旧授权。GPON 上行 `0x03` 是掉电通知，`0x04` 是空消息；下行测距消息编号不变。
 
-启动脚本从 UCI 生成仅属主可读写的 `/var/run/zwrt-olt/auth.conf`（`0600`），只传递 `--auth-config` 路径；策略改变时受控重启并重新认证，停止时删除文件。管理页仅报告自定义密码是否已设置，状态快照不含密码。上述路径已用 [`mock_ont`](../../package/zte/zte-rs/crates/zwrt-olt/src/mock_ont.rs) 离线验证；中国电信 FTTR 从光猫的实际测距、认证和业务转发仍待实机核验。
+启动脚本从 UCI 生成仅属主可读写的 `/var/run/zwrt-olt/auth.conf`（`0600`），只传递 `--auth-config` 路径；策略改变时受控重启并重新认证，停止时删除文件。管理页仅报告自定义密码是否已设置，状态快照不含密码。上述路径已用 [`mock_ont`](../../package/ferro/ferro-rs/crates/zwrt-olt/src/mock_ont.rs) 离线验证；中国电信 FTTR 从光猫的实际测距、认证和业务转发仍待实机核验。
 
 ### 1.6 Mini-OLT 实机实测数据与验证边界
 
@@ -292,7 +292,7 @@ N6 的原厂分区证据支持沿用 512 MiB 布局：环境区从 `0x300000` �
 | Mini-OLT 服务与 ARM32hf 垫片 | `package/zte/zte-miniolt/{Makefile,src/libctsgw.c,files/*}` | 3,680 B freestanding `libctsgw.so`、`hexdump` 导入校验、`LD_PRELOAD` 隔离 |
 | EPON / 10G-EPON 内核驱动 | `target/linux/zte/patches-7.3/{406,420,722}-net-zx279133-*.patch` | `mode=4` `xemac_init`、UOPC/USCH、Ring 0 Q8 OAM 与 Churning/Ctrl ioctl |
 | CTC 3.0 EPON OAM 引擎 | `package/zte/zte-pon-tools/src/{epon_oam.c,main.c,uci_cfg.c,omci_flow.c,zte_pond.h}` | Passive Discovery、7B 确认、`0x05` 认证、9B Churning、扩展变量与端口 VLAN |
-| `G100P-17N6` 板级兼容 | `package/zte/zte-rs/crates/{zte-sys,zte-pon-mgr,zte-sqm-engine,zte-pon-omci}` | GN28L96 模式选择、CRC、状态与手工校准 |
+| `G100P-17N6` 板级兼容 | `package/ferro/ferro-rs/crates/{ferro-sys,zte-pon-mgr,zte-sqm-engine,zte-pon-omci}` | GN28L96 模式选择、CRC、状态与手工校准 |
 | 离线回归套件 | `tests/accel/test_fttr_miniolt.py`, `tests/pon/{epon_oam_test.c,verify.py}` | `765`/`766` C 单测、`libctsgw` Event 3 栈邻接测试、无 `od` 导入测试、CTC 3.0 帧级测试 |
 
 ### 本地复现离线回归

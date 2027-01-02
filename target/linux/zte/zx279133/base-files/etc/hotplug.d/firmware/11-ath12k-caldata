@@ -14,7 +14,7 @@ ath12k/QCN9274/hw2.0/*)
 	;;
 esac
 
-core_bin="${ZTE_CORE_BIN:-/usr/sbin/zte-core}"
+core_bin="${FERRO_CORE_BIN:-${ZTE_CORE_BIN:-/usr/sbin/ferro-core}}"; [ -x "$core_bin" ] || [ -n "${FERRO_CORE_BIN:-}${ZTE_CORE_BIN:-}" ] || core_bin="/usr/sbin/zte-core"
 if [ -x "$core_bin" ]; then
 	"$core_bin" zte-wlan-caldata hotplug-fw --firmware "$FIRMWARE" --devpath "$DEVPATH" >/dev/null 2>&1
 fi

@@ -15,10 +15,10 @@ PATCH_982 = ZTE / "patches-7.3/982-add-bcm-fullconenat-support.patch"
 PATCH_360 = ZTE / "patches-7.3/360-net-zx279133-npu-qos.patch"
 HOTPLUG = ZTE / "zx279133/base-files/etc/hotplug.d/net/99-zte-wifi-fw4"
 LEGACY_AUTORATE_C = ROOT / "package/zte/sqm-npu-policy/src/sqm-npu-autorate.c"
-AUTORATE_RS = ROOT / "package/zte/zte-rs/crates/zte-sqm-engine/src/autorate/algo.rs"
-ZTE_RS_MANIFEST = ROOT / "package/zte/zte-rs/Cargo.toml"
+AUTORATE_RS = ROOT / "package/ferro/ferro-rs/crates/zte-sqm-engine/src/autorate/algo.rs"
+ZTE_RS_MANIFEST = ROOT / "package/ferro/ferro-rs/Cargo.toml"
 ZTE_MK = ZTE / "Makefile"
-ZTE_CORE_MK = ROOT / "package/zte/zte-core/Makefile"
+ZTE_CORE_MK = ROOT / "package/ferro/ferro-core/Makefile"
 
 
 def extract_added_function(patch_text: str, sig_prefix: str) -> str:

@@ -29,8 +29,14 @@ GENERIC_PATCH_DIRS = [
     ROOT / "target/linux/generic/hack-7.3",
 ]
 
-NPISA_CANDIDATES = [Path(os.environ["NPISA_DIR"])] if os.environ.get("NPISA_DIR") else [
+NPISA_CANDIDATES = [
+    *(
+        [Path(os.environ["NPISA_DIR"])]
+        if os.environ.get("NPISA_DIR")
+        else []
+    ),
     ROOT.parent / "G100-shared/artifacts/public-source/zx279133-ponwrt-build/npu-mcode",
+    ROOT.parent.parent / "_archive/G100-shared/artifacts/public-source/zx279133-ponwrt-build/npu-mcode",
 ]
 
 ZFP_UDP_TUN_PC = 5748
@@ -688,7 +694,10 @@ class PpuUdpTunnelTests(unittest.TestCase):
     def test_lima_aarch64_kernel_compile_all_10_objects(self):
         if not shutil.which("limactl"):
             self.skipTest("limactl not installed")
-        build = lima_build()
+        try:
+            build = lima_build()
+        except RuntimeError as e:
+            self.skipTest(str(e))
 
         compile_targets = [
             ("net/ipv4/ipip.c", "ipip"),

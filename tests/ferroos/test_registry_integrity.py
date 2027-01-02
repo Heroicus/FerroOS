@@ -320,7 +320,7 @@ class FerroRegistryIntegrityTest(unittest.TestCase):
         self.assertEqual(dec["orphaned_exec_files_target"], 0)
         valid_targets = set(dec["target_packages"].keys())
         self.assertIn("ferro-base", valid_targets)
-        self.assertIn("zte-core", valid_targets)
+        self.assertIn("ferro-core", valid_targets)
         self.assertIn("zte-olt-control", valid_targets)
         self.assertIn("zte-iptv-control", valid_targets)
         self.assertIn("ferro-system-policy", valid_targets)
@@ -511,7 +511,7 @@ class FerroRegistryIntegrityTest(unittest.TestCase):
         self.assertEqual(int(proxy_slice["legacy_values"]["direct"], 16) & ~0x0000FF00, 0)
 
         # Cross-verify YAML masks directly against zwrt-fw/src/metadata.rs constants
-        metadata_rs = REPO_ROOT / "package" / "zte" / "zte-rs" / "crates" / "zwrt-fw" / "src" / "metadata.rs"
+        metadata_rs = REPO_ROOT / "package" / "ferro" / "ferro-rs" / "crates" / "ferro-fw" / "src" / "metadata.rs"
         self.assertTrue(metadata_rs.is_file(), f"missing Rust metadata contract: {metadata_rs}")
         rs_text = metadata_rs.read_text(encoding="utf-8")
         for _, _, const_name, exp_mask in expected_meta:
@@ -914,9 +914,11 @@ class FerroRegistryIntegrityTest(unittest.TestCase):
             for owned in pkg["owns"]:
                 self.assertIn(f"$(1){owned}", m_inst.group(1), f"{name}/install missing {owned}")
 
-        # Verify zte-core/Makefile enables ferro-api (never cockpit/MCP/agentd) and installs Wave 1 hooks
-        core_mk = (REPO_ROOT / "package" / "zte" / "zte-core" / "Makefile").read_text(encoding="utf-8")
-        self.assertIn("--no-default-features --features production,ferro-api", core_mk)
+        # Verify ferro-core/Makefile enables ferro-api (never cockpit/MCP/agentd) and installs Wave 1 hooks
+        core_mk = (REPO_ROOT / "package" / "ferro" / "ferro-core" / "Makefile").read_text(encoding="utf-8")
+        self.assertIn("FERRO_CORE_FEATURES := production,ferro-api", core_mk)
+        self.assertIn("--no-default-features --features $(FERRO_CORE_FEATURES)", core_mk)
+        self.assertIn("PROVIDES:=zte-core", core_mk)
         self.assertIn('$$1=="ferro-api"', core_mk)
         self.assertIn("/etc/config/ferroos", core_mk)
         for required_file in (

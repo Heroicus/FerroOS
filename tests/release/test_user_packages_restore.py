@@ -12,7 +12,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 BASE = ROOT / "package/base-files/files"
-ZTE_CORE_FILES = ROOT / "package/zte/zte-core/files"
+ZTE_CORE_FILES = ROOT / "package/ferro/ferro-core/files"
 SYSUPGRADE_PATH = BASE / "sbin/sysupgrade"
 TAR_SH_PATH = BASE / "lib/upgrade/tar.sh"
 KEEP_FERROOS_PATH = ROOT / "target/linux/zte/zx279133/base-files/lib/upgrade/keep.d/ferroos"

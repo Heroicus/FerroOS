@@ -83,7 +83,7 @@ fttr_pid_is_zombie() {
 }
 
 fttr_pid_is_zte_fttrd() {
-	local pid="$1" exe="" arg0=""
+	local pid="$1" exe="" arg0="" arg1=""
 	case "$pid" in
 		''|*[!0-9]*) return 1 ;;
 	esac
@@ -97,14 +97,19 @@ fttr_pid_is_zte_fttrd() {
 		exe="$(readlink "/proc/$pid/exe" 2>/dev/null || true)"
 		case "$exe" in
 			*/zte-fttrd|*/zte-fttrd' (deleted)') return 0 ;;
+			*/ferro-core|*/ferro-core' (deleted)'|*/zte-core|*/zte-core' (deleted)'|*/zwrt-core|*/zwrt-core' (deleted)') ;;
 			?*) return 1 ;;
 		esac
 	fi
 	if [ -r "/proc/$pid/cmdline" ]; then
 		arg0="$(tr '\000' '\n' < "/proc/$pid/cmdline" 2>/dev/null | sed -n '1p')"
+		arg1="$(tr '\000' '\n' < "/proc/$pid/cmdline" 2>/dev/null | sed -n '2p')"
 		case "$arg0" in
 			/etc/init.d/*|*/rc.common|sh|ash|dash|bash|busybox|*/sh|*/ash|*/dash|*/bash|*/busybox) return 1 ;;
 			zte-fttrd|*/zte-fttrd) return 0 ;;
+			ferro-core|*/ferro-core|zte-core|*/zte-core|zwrt-core|*/zwrt-core)
+				[ "$arg1" = "zte-fttrd" ] && return 0
+				;;
 		esac
 	fi
 	return 1
@@ -398,6 +403,7 @@ fttr_quiesce_hw() {
 	[ -d /sys/class/net/mini-olt ] && ip link set dev mini-olt down >/dev/null 2>&1 || true
 	fttr_set_miniolt_power 0 || true
 	[ -w /sys/class/leds/green:fttr/brightness ] && printf '0' > /sys/class/leds/green:fttr/brightness 2>/dev/null || true
+	[ -w /sys/class/leds/green:olt/brightness ] && printf '0' > /sys/class/leds/green:olt/brightness 2>/dev/null || true
 }
 
 start_service() {

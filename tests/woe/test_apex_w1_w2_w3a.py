@@ -35,10 +35,10 @@ PATCH_286 = REPO / "package/kernel/mt76/woe/patches/286-mt7996-per-link-mlo-tele
 PATCH_292 = REPO / "package/kernel/mt76/woe/patches/292-mt7996-oem-sr-disable-when-obss-pd-off.patch"
 MT76_MK = REPO / "package/kernel/mt76/Makefile"
 ZTE_WOE_C = REPO / "package/kernel/mt76/woe/zte_woe.c"
-LOWLAT_RS = REPO / "package/zte/zte-rs/crates/zte-npu-ctl/src/lowlat.rs"
-WIFI_SMART_RS = REPO / "package/zte/zte-rs/crates/ferro-apid/src/wifi_smart.rs"
-WIRELESS_RS = REPO / "package/zte/zte-rs/crates/ferro-apid/src/live_hw/wireless.rs"
-DOCTOR_RS = REPO / "package/zte/zte-rs/crates/ferro-apid/src/domains_ops/doctor.rs"
+LOWLAT_RS = REPO / "package/ferro/ferro-rs/crates/zte-npu-ctl/src/lowlat.rs"
+WIFI_SMART_RS = REPO / "package/ferro/ferro-rs/crates/ferro-apid/src/wifi_smart.rs"
+WIRELESS_RS = REPO / "package/ferro/ferro-rs/crates/ferro-apid/src/live_hw/wireless.rs"
+DOCTOR_RS = REPO / "package/ferro/ferro-rs/crates/ferro-apid/src/domains_ops/doctor.rs"
 
 
 def _have_mt76_input() -> bool:

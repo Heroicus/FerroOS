@@ -15,12 +15,12 @@ define Package/zmesh-agent
   SUBMENU:=Wireless
   TITLE:=ZMesh Controlled Router Micro-Agent (zte-core pure-Rust shim)
   URL:=https://github.com/fxfall/zmesh-agent
-  DEPENDS:=+zte-core
+  DEPENDS:=+ferro-core
 endef
 
 define Package/zmesh-agent/description
   Pure-Rust ZMesh controlled-node micro-agent (zmesh-agent) provided as a
-  symlink to /usr/sbin/zte-core (ferro-mesh). Compiles zero C sources, drops
+  symlink to /usr/sbin/ferro-core (ferro-mesh). Compiles zero C sources, drops
   all legacy C library dependencies, and stays idle at 0 KB RAM on fresh boot
   when role=controller and zmesh.global.enabled=0.
 endef
@@ -33,7 +33,7 @@ endef
 
 define Package/zmesh-agent/install
 	$(INSTALL_DIR) $(1)/usr/sbin $(1)/etc/init.d $(1)/lib/upgrade/keep.d
-	$(LN) zte-core $(1)/usr/sbin/zmesh-agent
+	$(LN) ferro-core $(1)/usr/sbin/zmesh-agent
 	$(INSTALL_BIN) ./files/zmesh-agent.init $(1)/etc/init.d/zmesh-agent
 	echo /etc/zmesh/backhaul > $(1)/lib/upgrade/keep.d/zmesh-agent
 endef

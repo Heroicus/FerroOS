@@ -17,7 +17,7 @@ import unittest
 import urllib.parse
 
 ROOT = Path(__file__).resolve().parents[2]
-ALIDNS_PKG = ROOT / 'package/zte/ddns-scripts-alidns'
+ALIDNS_PKG = ROOT / 'package/ferro/ddns-scripts-alidns'
 ALIDNS_SCRIPT = ALIDNS_PKG / 'files/usr/lib/ddns/update_alidns_com.sh'
 ALIDNS_JSON = ALIDNS_PKG / 'files/usr/share/ddns/default/alidns.com.json'
 ALIYUN_JSON = ALIDNS_PKG / 'files/usr/share/ddns/default/aliyun.com.json'

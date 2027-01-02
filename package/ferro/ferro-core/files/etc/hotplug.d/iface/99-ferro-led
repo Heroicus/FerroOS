@@ -1,0 +1,10 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# Refresh panel status/VPN LEDs on interface up/down/update (zero polling).
+case "${ACTION:-}" in
+	ifup|ifdown|ifupdate) ;;
+	*) exit 0 ;;
+esac
+[ -e /var/run/ferro-led.off ] && exit 0
+[ -x /etc/init.d/ferro-led ] || exit 0
+/etc/init.d/ferro-led sync >/dev/null 2>&1 || true

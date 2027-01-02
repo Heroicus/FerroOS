@@ -29,7 +29,7 @@ config ZTE_ZX279133_PLATFORM_COMMON
 	select ZTE_NPU_VLAN_OFFLOAD
 	select PACKAGE_kmod-zte-npu
 	select PACKAGE_kmod-zte-fnoffload
-	select PACKAGE_zte-core
+	select PACKAGE_ferro-core
 	select PACKAGE_kmod-nf-flow
 	select PACKAGE_kmod-nft-offload
 	select PACKAGE_kmod-nft-compat

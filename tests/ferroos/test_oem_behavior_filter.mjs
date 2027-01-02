@@ -10,8 +10,8 @@ import {
   validateTupleRuleInput,
   createBehaviorFilterPanel,
   mountBehaviorFilterPanel,
-} from '../../package/zte/ferro-web/src/views/clients/behavior-filter.js';
-import { renderView as renderClientsView } from '../../package/zte/ferro-web/src/views/clients/index.js';
+} from '../../package/ferro/ferro-web/src/views/clients/behavior-filter.js';
+import { renderView as renderClientsView } from '../../package/ferro/ferro-web/src/views/clients/index.js';
 
 function installMiniDom() {
   const prevDoc = globalThis.document;

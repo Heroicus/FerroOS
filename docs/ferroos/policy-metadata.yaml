@@ -7,7 +7,7 @@ description: >-
 
 conntrack_mark_contract:
   owner: "sqm_nf_flow_table_patch_317"
-  rust_authority: "package/zte/zte-rs/crates/zwrt-fw/src/metadata.rs"
+  rust_authority: "package/ferro/ferro-rs/crates/ferro-fw/src/metadata.rs"
   exclusive: true
   free_bits_for_multiwan: 0
   nf_conntrack_labels_enabled_in_kernel: false
@@ -42,13 +42,13 @@ conntrack_mark_contract:
       description: "NPU TM hardware queue Q0 (highest) through Q7 (lowest)"
 
 packet_meta_mark_contract:
-  rust_authority: "package/zte/zte-rs/crates/zwrt-fw/src/metadata.rs"
+  rust_authority: "package/ferro/ferro-rs/crates/ferro-fw/src/metadata.rs"
   description: >-
     Packet-level skb->mark (nft meta mark / ip rule fwmark) 32-bit bitfield
-    ownership aligned 1:1 with zwrt-fw/src/metadata.rs (lines 48-67). All
+    ownership aligned 1:1 with ferro-fw/src/metadata.rs (lines 48-67). All
     bitmasks MUST be pairwise disjoint (mask_a & mask_b == 0), sum to
     0xffffffff, and be updated exclusively with masked read-modify-write rules
-    enforced statically by zwrt-fw before nftables compilation.
+    enforced statically by ferro-fw before nftables compilation.
   bit_layout:
     - name: "multiwan_line_slot"
       bits: "7:0"
@@ -152,7 +152,7 @@ multiwan_line_identity:
     nat66_general_multiisp_replacement_forbidden: true
 
 flowtable_admission_contract:
-  single_decision_owner: "zwrt-fw + fw4_unified_template"
+  single_decision_owner: "ferro-fw + fw4_unified_template"
   ruleset_uc_ordering_fix_required: true
   ruleset_uc_bug_note: "v3.3.0 /usr/share/firewall4/templates/ruleset.uc:134-141 places chain-prepend AFTER flow offload @ft"
   admission_order:

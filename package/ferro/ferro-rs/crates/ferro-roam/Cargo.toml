@@ -1,0 +1,12 @@
+[package]
+name = "ferro-roam"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "FerroOS pure-Rust Wi-Fi roaming & MLD steering daemon (usteerd replacement)"
+
+[dependencies]
+ferro-sys = { path = "../ferro-sys" }
+ferro-common = { path = "../ferro-common" }
+ferro-netd = { path = "../ferro-netd" }
+ferro-wifi-ctl = { path = "../ferro-wifi-ctl" }

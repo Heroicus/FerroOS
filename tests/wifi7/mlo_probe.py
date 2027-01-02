@@ -39,6 +39,20 @@ static int os_get_reltime(struct os_reltime *out) { *out=now; return clock_error
 static bool os_reltime_before(struct os_reltime *a, struct os_reltime *b) {
     return a->sec < b->sec || (a->sec == b->sec && a->usec < b->usec);
 }
+static void os_reltime_sub(struct os_reltime *a, struct os_reltime *b,
+                           struct os_reltime *res) {
+    res->sec = a->sec - b->sec;
+    res->usec = a->usec - b->usec;
+    if (res->usec < 0) {
+        res->sec--;
+        res->usec += 1000000;
+    }
+}
+static void now_add_usec(long delta) {
+    now.usec += delta;
+    while (now.usec >= 1000000) { now.sec++; now.usec -= 1000000; }
+    while (now.usec < 0) { now.sec--; now.usec += 1000000; }
+}
 static bool is_24ghz_freq(int f) { return f >= 2400 && f <= 2484; }
 struct ieee80211_mgmt { u8 sa[6], da[6], bssid[6]; };
 struct ieee802_11_elems {
@@ -141,13 +155,19 @@ static void discovery(int match) {
     assert(!defer(-82) && !defer(-76) && !defer(0) && !defer(127));
     assert(!ap.mlo_probe.steered && !ap.mlo_probe.fallback_admit);
 
-    /* No prior association, no ML element. A 50 ms retry must get through. */
+    /* No prior association, no ML element. Back-to-back probes within 350 ms
+     * stay suppressed so dual-band STAs can see 5 GHz first; retries >350 ms
+     * later are admitted immediately. */
     assert(defer(-45));
-    now.usec+=50000;
+    now_add_usec(50000);
+    assert(defer(-45));
+    now_add_usec(300000); /* 350 ms exact boundary still deferred */
+    assert(defer(-45));
+    now_add_usec(1); /* 350.001 ms admitted */
     assert(!defer(-45));
     assert(ap.mlo_probe.steered==1 && ap.mlo_probe.fallback_admit==1);
     res=match==EXACT_SSID_MATCH ? WILDCARD_SSID_MATCH : EXACT_SSID_MATCH;
-    now.sec+=120; now.usec--;
+    now.sec+=120; now_add_usec(-1);
     assert(!defer(-75)); /* still live, even across a change in SSID type */
     assert(ap.mlo_probe.steered==1 && ap.mlo_probe.fallback_admit==2);
     res=match;
@@ -174,6 +194,7 @@ int main(void) {
         frame.sa[4]=i>>8; frame.sa[5]=i;
         assert(defer(-45)==(i<ARRAY_SIZE(ap.mlo_probe.grace)));
     }
+    now_add_usec(400000); /* advance past 350 ms grace window */
     unsigned admitted=ap.mlo_probe.fallback_admit;
     frame.sa[4]=0;
     for (unsigned i=0;i<32;i++) {
@@ -193,21 +214,27 @@ int main(void) {
     elems.he_capabilities=NULL;
     elems.he_capabilities_len=0;
     elems.vht_capabilities=NULL;
-    assert(defer(-45) && !defer(-45));
+    assert(defer(-45));
+    now_add_usec(400000);
+    assert(!defer(-45));
 
-    /* Wi-Fi 6 / 6E (HE-only, no EHT/VHT) defers first probe once, admits retry. */
+    /* Wi-Fi 6 / 6E (HE-only, no EHT/VHT) defers first probe once, admits retry after 350 ms. */
     elems.probe_req_mle=NULL; ml_probe=false;
     now.sec+=120;
     elems.he_capabilities=he;
     elems.he_capabilities_len=sizeof(he);
-    assert(defer(-45) && !defer(-45));
+    assert(defer(-45));
+    now_add_usec(400000);
+    assert(!defer(-45));
     elems.he_capabilities=NULL;
     elems.he_capabilities_len=0;
 
-    /* Wi-Fi 5 (VHT-only, no EHT/HE) defers first probe once, admits retry. */
+    /* Wi-Fi 5 (VHT-only, no EHT/HE) defers first probe once, admits retry after 350 ms. */
     now.sec+=120;
     elems.vht_capabilities=vht;
-    assert(defer(-45) && !defer(-45));
+    assert(defer(-45));
+    now_add_usec(400000);
+    assert(!defer(-45));
     elems.vht_capabilities=NULL;
     return 0;
 }

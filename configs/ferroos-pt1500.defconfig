@@ -20,7 +20,7 @@
 #      (CONFIG_KERNEL_DEBUG_INFO / BTF stay OFF).
 #   3. rtl9617c-uboot Web Failsafe (http://192.168.0.1/) MUST be accessed via a
 #      1GE LAN port (lan2..lan4); RTL8221B 2.5G PHY is not driven in U-Boot.
-#   4. Zero LuCI (`luci-app-*` stripped): pure FerroOS stack (`zte-core` [includes
+#   4. Zero LuCI (`luci-app-*` stripped): pure FerroOS stack (`ferro-core` [includes
 #      `ferro-apid`/`zte-ota`/`ferro-migrate`/`ferro-ipsec`], `ferro-web`,
 #      `ferro-ipsec-gw`, `rtl9617c-pon-control`, `rtl9617c-pe-offload`).
 # =============================================================================
@@ -64,7 +64,7 @@ CONFIG_KERNEL_ZRAM_BACKEND_ZSTD=y
 CONFIG_KERNEL_ZRAM_DEF_COMP_LZ4=y
 
 # --- Pure FerroOS 6.2.0 Control Plane & Web Workbench (Zero LuCI / Zero iStoreOS) ---
-CONFIG_PACKAGE_zte-core=y
+CONFIG_PACKAGE_ferro-core=y
 CONFIG_PACKAGE_ferro-web=y
 CONFIG_PACKAGE_ferro-ipsec-gw=y
 CONFIG_PACKAGE_uhttpd=y

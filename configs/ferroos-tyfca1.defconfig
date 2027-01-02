@@ -63,7 +63,7 @@ CONFIG_KERNEL_ZRAM_BACKEND_ZSTD=y
 CONFIG_KERNEL_ZRAM_DEF_COMP_LZ4=y
 
 # --- Pure FerroOS 6.2.0 Control Plane & Web Workbench (Zero LuCI / Zero iStoreOS) ---
-CONFIG_PACKAGE_zte-core=y
+CONFIG_PACKAGE_ferro-core=y
 CONFIG_PACKAGE_ferro-web=y
 CONFIG_PACKAGE_ferro-ipsec-gw=y
 CONFIG_PACKAGE_uhttpd=y

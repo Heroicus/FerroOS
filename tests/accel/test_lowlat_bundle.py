@@ -16,21 +16,21 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tests"))
 from ferro_test_bin import parse_uci_file, run_applet, zte_core_binary
 
-CPUPIN_C = ROOT / "package/zte/zte-core/src/cpupin.c"
-ZTE_CORE_SRC = ROOT / "package/zte/zte-core/src"
-ZTE_CORE_MK = ROOT / "package/zte/zte-core/Makefile"
-APPLETS_LIST = ROOT / "package/zte/zte-rs/crates/zte-core-bin/applets.list"
-ZTE_RS_MANIFEST = ROOT / "package/zte/zte-rs/Cargo.toml"
+CPUPIN_C = ROOT / "package/ferro/ferro-core/src/cpupin.c"
+ZTE_CORE_SRC = ROOT / "package/ferro/ferro-core/src"
+ZTE_CORE_MK = ROOT / "package/ferro/ferro-core/Makefile"
+APPLETS_LIST = ROOT / "package/ferro/ferro-rs/crates/ferro-core-bin/applets.list"
+ZTE_RS_MANIFEST = ROOT / "package/ferro/ferro-rs/Cargo.toml"
 LOWLAT_INIT = ROOT / "target/linux/zte/zx279133/base-files/etc/init.d/g100s-lowlat"
 HOTPLUG_FW4 = ROOT / "target/linux/zte/zx279133/base-files/etc/hotplug.d/net/99-zte-wifi-fw4"
 HOTPLUG_IEEE80211 = ROOT / "target/linux/zte/zx279133/base-files/etc/hotplug.d/ieee80211/99-g100s-lowlat"
 HOTPLUG_IFACE = ROOT / "target/linux/zte/zx279133/base-files/etc/hotplug.d/iface/99-g100s-lowlat"
-MIGRATE_EARLY = ROOT / "package/zte/zte-core/files/etc/uci-defaults/13-ferro-migrate-early"
-MIGRATE_MAIN = ROOT / "package/zte/zte-core/files/etc/uci-defaults/95-ferro-migrate"
-FERRO_MIGRATE_RECONCILE = ROOT / "package/zte/zte-rs/crates/ferro-migrate/src/reconcile.rs"
+MIGRATE_EARLY = ROOT / "package/ferro/ferro-core/files/etc/uci-defaults/13-ferro-migrate-early"
+MIGRATE_MAIN = ROOT / "package/ferro/ferro-core/files/etc/uci-defaults/95-ferro-migrate"
+FERRO_MIGRATE_RECONCILE = ROOT / "package/ferro/ferro-rs/crates/ferro-migrate/src/reconcile.rs"
 SQM_NPU_CFG = ROOT / "package/zte/sqm-npu-policy/files/sqm-npu.config"
-CPUPIN_RS = ROOT / "package/zte/zte-rs/crates/zte-npu-ctl/src/cpupin.rs"
-LOWLAT_RS = ROOT / "package/zte/zte-rs/crates/zte-npu-ctl/src/lowlat.rs"
+CPUPIN_RS = ROOT / "package/ferro/ferro-rs/crates/zte-npu-ctl/src/cpupin.rs"
+LOWLAT_RS = ROOT / "package/ferro/ferro-rs/crates/zte-npu-ctl/src/lowlat.rs"
 PATCH_428 = ROOT / "target/linux/zte/patches-7.3/428-net-zx279133-wifi-woe-offload.patch"
 
 
@@ -303,8 +303,8 @@ class LowlatBundleTest(unittest.TestCase):
         self.assertTrue(major >= 5 or int(m_rel.group(1)) >= 21)
         self.assertFalse((ZTE_CORE_SRC / "zte_core_main.c").exists())
         applets_txt = APPLETS_LIST.read_text(encoding="utf-8")
-        self.assertIn("production cpupin zte_npu_ctl::main_cpupin sbin", applets_txt)
-        self.assertIn("production zte-lowlat zte_npu_ctl::main_zte_lowlat sbin", applets_txt)
+        self.assertIn("platform-zte cpupin zte_npu_ctl::main_cpupin sbin", applets_txt)
+        self.assertIn("platform-zte zte-lowlat zte_npu_ctl::main_zte_lowlat sbin", applets_txt)
         listed = subprocess.run(
             [str(zte_core_binary()), "--list"],
             check=True,

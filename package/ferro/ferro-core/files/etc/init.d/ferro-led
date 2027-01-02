@@ -1,0 +1,270 @@
+#!/bin/sh /etc/rc.common
+# SPDX-License-Identifier: GPL-2.0-only
+# One-shot after S96led plus zero-poll event-driven panel LED synchronizer.
+# Keep the native LEDs-off switch authoritative for OpenWrt LED reloads,
+# network/VPN/USB hotplugs, PON and FTTR daemons alike.
+START=99
+
+command -v extra_command >/dev/null 2>&1 && \
+	extra_command "sync" "Refresh dynamic status, VPN, USB and thermal panel LEDs"
+
+read_attr() {
+	value=
+	[ -r "$1" ] || return 1
+	IFS= read -r value < "$1" || [ -n "$value" ]
+}
+
+supported_board() {
+	read_attr /tmp/sysinfo/board_name || return 1
+	case "$value" in
+		zte,g100s-17n3|zte,zxen-g100s-17n3|zte,g100p-17n3-256m|zte,zxen-g100p-17n3-256m|zte,g100p-17n6|zte,zxen-g100p-17n6|zte,g7715v5|zte,zxhn-g7715v5|zte,zx279133-g7715v5)
+			return 0 ;;
+		*) return 1 ;;
+	esac
+}
+
+set_solid_led() {
+	local led="$1" on="$2" maxb
+	[ -e "$led/brightness" ] || return 0
+	read_attr "$led/trigger" || return 0
+	case "$value" in
+		*'[none]'*) ;;
+		*) return 0 ;;
+	esac
+	if [ "$on" = 1 ]; then
+		read_attr "$led/max_brightness" || maxb=1
+		maxb="${value:-1}"
+		[ "$maxb" -gt 0 ] 2>/dev/null || maxb=1
+		printf '%s\n' "$maxb" > "$led/brightness" 2>/dev/null || true
+	else
+		printf '0\n' > "$led/brightness" 2>/dev/null || true
+	fi
+}
+
+iface_is_up() {
+	local netdir="/sys/class/net/$1" flags state
+	[ -d "$netdir" ] || return 1
+	if read_attr "$netdir/operstate"; then
+		state="$value"
+		[ "$state" = down ] && return 1
+	fi
+	if read_attr "$netdir/flags"; then
+		flags="$value"
+		[ $((flags & 1)) -eq 1 ] 2>/dev/null || return 1
+	fi
+	return 0
+}
+
+has_default_route() {
+	local iface dest gw flags rest
+	if [ -r /proc/net/route ]; then
+		while read -r iface dest gw flags rest; do
+			[ "$dest" = "00000000" ] || continue
+			[ "$iface" = lo ] && continue
+			case "$iface" in
+				xfrm*) continue ;;
+			esac
+			iface_is_up "$iface" && return 0
+		done < /proc/net/route
+	fi
+	if [ -r /proc/net/ipv6_route ]; then
+		local dst plen src splen nh metric ref use rflags rdev
+		while read -r dst plen src splen nh metric ref use rflags rdev; do
+			[ "$dst" = "00000000000000000000000000000000" ] || continue
+			[ "$plen" = "00" ] || continue
+			[ "$rdev" = lo ] && continue
+			case "$rdev" in
+				xfrm*) continue ;;
+			esac
+			iface_is_up "$rdev" && return 0
+		done < /proc/net/ipv6_route
+	fi
+	return 1
+}
+
+has_vpn_tunnel() {
+	local path ifname
+	for path in \
+		/sys/class/net/xfrm* \
+		/sys/class/net/wg* \
+		/sys/class/net/tailscale* \
+		/sys/class/net/zt* \
+		/sys/class/net/tun*; do
+		[ -d "$path" ] || continue
+		ifname="${path##*/}"
+		case "$ifname" in
+			tunl0) continue ;;
+			xfrm*)
+				[ -f /etc/ipsec-gw/enabled ] || continue
+				;;
+		esac
+		iface_is_up "$ifname" && return 0
+	done
+	return 1
+}
+
+has_usb_device() {
+	local dev base
+	for dev in /sys/bus/usb/devices/[0-9]*-[0-9]*; do
+		[ -d "$dev" ] || continue
+		base="${dev##*/}"
+		case "$base" in
+			*:*) continue ;;
+		esac
+		[ -r "$dev/devnum" ] && return 0
+	done
+	return 1
+}
+
+has_thermal_alarm() {
+	local tz
+	for tz in /sys/class/thermal/thermal_zone*/temp; do
+		read_attr "$tz" || continue
+		case "$value" in
+			''|*[!0-9-]*) continue ;;
+		esac
+		[ "$value" -ge 85000 ] 2>/dev/null && return 0
+	done
+	return 1
+}
+
+has_active_wlan() {
+	local path ifname
+	for path in /sys/class/net/*; do
+		[ -d "$path/phy80211" ] || [ -d "$path/wireless" ] || continue
+		ifname="${path##*/}"
+		iface_is_up "$ifname" && return 0
+	done
+	return 1
+}
+
+sync_wlan_led() {
+	local led="$1" maxb
+	[ -e "$led/trigger" ] || return 0
+	read_attr "$led/trigger" || return 0
+	case "$value" in
+		*'[none]'*)
+			case " $value " in
+				*' phy0radio '*) echo phy0radio > "$led/trigger" || return 1 ;;
+				*) return 0 ;;
+			esac
+			;;
+		*'[phy0radio]'*) ;;
+		*) return 0 ;;
+	esac
+	# Linux mac80211 phy0radio trigger does not initialize LED brightness on
+	# late trigger bind; prime it from live wireless interface state so the
+	# Wi-Fi LED lights immediately after boot or panel unmute.
+	if has_active_wlan; then
+		read_attr "$led/max_brightness" || value=1
+		maxb="${value:-1}"
+		[ "$maxb" -gt 0 ] 2>/dev/null || maxb=1
+		printf '%s\n' "$maxb" > "$led/brightness" 2>/dev/null || true
+	else
+		printf '0\n' > "$led/brightness" 2>/dev/null || true
+	fi
+}
+
+sync_dynamic_leds() {
+	local root=/sys/class/leds led
+	sync_wlan_led "$root/green:wlan" || true
+	if [ -e "$root/green:status/brightness" ]; then
+		if has_default_route; then
+			set_solid_led "$root/green:status" 1
+		else
+			set_solid_led "$root/green:status" 0
+		fi
+	elif [ -e "$root/green:net/brightness" ]; then
+		if has_default_route; then
+			set_solid_led "$root/green:net" 1
+		else
+			set_solid_led "$root/green:net" 0
+		fi
+	fi
+
+	if [ -e "$root/green:vpn/brightness" ]; then
+		if has_vpn_tunnel; then
+			set_solid_led "$root/green:vpn" 1
+		else
+			set_solid_led "$root/green:vpn" 0
+		fi
+	fi
+
+	if [ -e "$root/green:usb/brightness" ]; then
+		if has_usb_device; then
+			set_solid_led "$root/green:usb" 1
+		else
+			set_solid_led "$root/green:usb" 0
+		fi
+	fi
+
+	if [ -e "$root/red:alarm/brightness" ]; then
+		if has_thermal_alarm; then
+			set_solid_led "$root/red:alarm" 1
+		else
+			set_solid_led "$root/red:alarm" 0
+		fi
+	fi
+}
+
+apply_panel() {
+	local root=/sys/class/leds led value off
+	supported_board || return 0
+	[ -e "$root/green:power/brightness" ] || return 1
+	off="$(uci -q get 'system.@system[-1].leds_off')"
+	if [ "$off" = 1 ]; then
+		: > /var/run/ferro-led.off || return 1
+		for led in "$root"/*; do
+			[ -e "$led/trigger" ] || continue
+			echo none > "$led/trigger" && echo 0 > "$led/brightness" || return 1
+		done
+		for led in "$root"/*; do
+			[ -e "$led/brightness" ] || continue
+			read_attr "$led/brightness" && [ "$value" = 0 ] || return 1
+			read_attr "$led/trigger" || return 1
+			case "$value" in *'[none]'*) ;; *) return 1 ;; esac
+		done
+		return 0
+	fi
+
+	if [ "$1" = sync ]; then
+		[ -e /var/run/ferro-led.off ] && return 0
+		sync_dynamic_leds
+		return 0
+	fi
+
+	# S96 already restored UCI at boot. On a live toggle, rebind netdev,
+	# timers and custom triggers without rewriting any individual LED section.
+	[ "$1" = boot ] || /etc/init.d/led restart || return 1
+	# Older configurations pin power/WLAN to "none, 0" even after restart.
+	led="$root/green:power"
+	read_attr "$led/trigger" || return 1
+	case "$value" in
+		*'[none]'*)
+			read_attr "$led/max_brightness" || return 1
+			printf '%s\n' "$value" > "$led/brightness" || return 1
+			read_attr "$led/brightness" && [ "$value" -gt 0 ] || return 1 ;;
+	esac
+	led="$root/green:wlan"
+	if [ -e "$led/trigger" ]; then
+		sync_wlan_led "$led" || return 1
+	fi
+	sync_dynamic_leds
+	# Ask the existing PON and FTTR owners to repaint from live link state, even if
+	# the whole off/on cycle took less than one status poll.
+	: > /var/run/ferro-led.refresh || return 1
+	: > /var/run/ferro-led.refresh-fttr 2>/dev/null || true
+	rm -f /var/run/ferro-led.off
+}
+
+boot() {
+	apply_panel boot
+}
+
+start() {
+	apply_panel live
+}
+
+sync() {
+	apply_panel sync
+}

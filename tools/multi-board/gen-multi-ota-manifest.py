@@ -3,7 +3,7 @@
 """Generate and validate unified multi-platform FerroOS OTA manifests.
 
 Emits `zwrt-ota-manifest/v1` JSON that is 100% backward-compatible with
-deployed `zte-ota` routers (`OtaManifest::parse` in `package/zte/zte-rs/crates/zte-ota/src/json.rs`)
+deployed `zte-ota` routers (`OtaManifest::parse` in `package/ferro/ferro-rs/crates/ferro-ota/src/json.rs`)
 while covering all FerroOS hardware platforms:
   - ZTE ZX279133 (`single_ubi_no_rescue` / `single_ubi_with_rescue`, `.bin`)
   - ZTE ZX279132 (`syzygy_dual_ubi_104m`, `.bin`, Syzygy anti-brick guard)

@@ -7,13 +7,13 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-import { createStore } from '../../package/zte/ferro-web/src/lib/store.js';
-import { renderUnifiedPowerPanel } from '../../package/zte/ferro-web/src/views/system/power-save.js';
-import { renderUplinkWizardCard } from '../../package/zte/ferro-web/src/views/wan/multiwan-uplink.js';
-import { renderPonAlarmsCard } from '../../package/zte/ferro-web/src/views/wan/pon-alarms.js';
-import { renderPonTab } from '../../package/zte/ferro-web/src/views/wan/pon.js';
-import { renderMultiwanTab } from '../../package/zte/ferro-web/src/views/wan/multiwan.js';
-import { renderView as renderSystemView } from '../../package/zte/ferro-web/src/views/system/index.js';
+import { createStore } from '../../package/ferro/ferro-web/src/lib/store.js';
+import { renderUnifiedPowerPanel } from '../../package/ferro/ferro-web/src/views/system/power-save.js';
+import { renderUplinkWizardCard } from '../../package/ferro/ferro-web/src/views/wan/multiwan-uplink.js';
+import { renderPonAlarmsCard } from '../../package/ferro/ferro-web/src/views/wan/pon-alarms.js';
+import { renderPonTab } from '../../package/ferro/ferro-web/src/views/wan/pon.js';
+import { renderMultiwanTab } from '../../package/ferro/ferro-web/src/views/wan/multiwan.js';
+import { renderView as renderSystemView } from '../../package/ferro/ferro-web/src/views/system/index.js';
 
 function installMiniDom() {
   const prevDoc = globalThis.document;

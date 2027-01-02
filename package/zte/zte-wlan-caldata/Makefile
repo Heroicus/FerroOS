@@ -13,12 +13,12 @@ define Package/zte-wlan-caldata
   SECTION:=utils
   CATEGORY:=Utilities
   TITLE:=ZTE MT7916/MT7915 factory WLAN EEPROM calibration extractor
-  DEPENDS:=@TARGET_zte +zte-core
+  DEPENDS:=@TARGET_zte +ferro-core
   PROVIDES:=zte-mtwifi-support
 endef
 
 define Package/zte-wlan-caldata/description
-  Read-only factory calibration extractor (linked via /usr/sbin/zte-core) for
+  Read-only factory calibration extractor (linked via /usr/sbin/ferro-core) for
   MediaTek MT7916/MT7915 radios on ZTE ZX279133 / ZX279132 ONUs. Extracts the
   4 KiB per-unit EEPROM image from raw or JFFS2 "wlan" MTD partitions with
   JFFS2 CRC32 verification and seeds board-unique 2.4 GHz / 5 GHz MAC addresses
@@ -33,7 +33,7 @@ endef
 
 define Package/zte-wlan-caldata/install
 	$(INSTALL_DIR) $(1)/usr/sbin $(1)/lib/preinit
-	$(LN) zte-core $(1)/usr/sbin/zte-wlan-caldata
+	$(LN) ferro-core $(1)/usr/sbin/zte-wlan-caldata
 	$(INSTALL_DATA) ./files/86_zte_wlan_caldata $(1)/lib/preinit/86_zte_wlan_caldata
 endef
 

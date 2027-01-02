@@ -17,7 +17,7 @@ import { fileURLToPath } from 'node:url';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, '../..');
-const WEB_ROOT = path.join(REPO_ROOT, 'package/zte/ferro-web');
+const WEB_ROOT = path.join(REPO_ROOT, 'package/ferro/ferro-web');
 const STYLES_ROOT = path.join(WEB_ROOT, 'src/styles');
 const VIEWS_ROOT = path.join(WEB_ROOT, 'src/views');
 

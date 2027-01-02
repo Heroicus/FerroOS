@@ -86,9 +86,9 @@ CONFIG_PACKAGE_cifsmount=y
 CONFIG_PACKAGE_exfat-mkfs=y
 
 # --- Pure FerroOS 6.2.0 Control Plane, Web UI, OTA & IPsec Gateway (Zero LuCI) ---
-# `zte-core` bundles `ferro-apid`, `ferro-migrate`, `ferro-upgrade`, `ferro-pkg-restore`,
+# `ferro-core` bundles `ferro-apid`, `ferro-migrate`, `ferro-upgrade`, `ferro-pkg-restore`,
 # `ferro-ipsec`, `ferro-ops`, and `zte-ota`.
-CONFIG_PACKAGE_zte-core=y
+CONFIG_PACKAGE_ferro-core=y
 CONFIG_PACKAGE_ferro-web=y
 CONFIG_PACKAGE_ferro-ipsec-gw=y
 CONFIG_PACKAGE_uhttpd=y

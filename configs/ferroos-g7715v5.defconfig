@@ -2,7 +2,7 @@
 # Hardware: ZX279133 (2x Cortex-A53, 512 MiB RAM, 256 MiB SPI-NAND: 16M kernel + 217M UBI)
 #           + ZX279201 (2.5G RTL8221B + FTTR GPON mini-OLT UX3326) + 3x 1G GE + Dual USB
 #           + Qualcomm QCN9224 Wi-Fi 7 BE5000 (ath12k + QCN9274 hw2.0 firmware + hwmon thermal)
-# Stack:    Pure FerroOS native control plane (zte-core, ferro-web, ferro-ipsec-gw,
+# Stack:    Pure FerroOS native control plane (ferro-core, ferro-web, ferro-ipsec-gw,
 #           zte-ota, zte-fttrd, zmesh) — ZERO LuCI / ZERO iStoreOS / ZERO mt7996e.
 
 CONFIG_TARGET_zte=y
@@ -177,7 +177,7 @@ CONFIG_PACKAGE_lsblk=y
 # --- Pure FerroOS 6.2.0 UI & Control Plane (Zero LuCI / Zero iStoreOS) ---
 CONFIG_PACKAGE_ferro-base-defaults=y
 CONFIG_PACKAGE_ferro-web=y
-CONFIG_PACKAGE_zte-core=y
+CONFIG_PACKAGE_ferro-core=y
 CONFIG_PACKAGE_rpcd=y
 CONFIG_PACKAGE_zte-pon-core=y
 CONFIG_PACKAGE_zte-pon-tools=y

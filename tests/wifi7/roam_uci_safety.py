@@ -13,7 +13,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / 'tests'))
 from ferro_test_bin import run_applet
 UBUS_C = ROOT / 'package/network/services/hostapd/src/src/ap/ubus.c'
-USTEER_INIT = ROOT / 'package/zte/usteer/files/usteer.init'
+USTEER_INIT = ROOT / 'package/ferro/usteer/files/usteer.init'
 LUCI_ROAM = ROOT / 'package/zte/luci-app-zte-roam'
 
 
@@ -255,7 +255,7 @@ class RoamUciSafetyTests(unittest.TestCase):
 
     def test_stagefp_and_usteer_init_overlay(self):
         # No uci-defaults mutating wireless or usteer in luci-app-zte-roam or usteer
-        for pkg in (LUCI_ROAM, ROOT / 'package/zte/usteer'):
+        for pkg in (LUCI_ROAM, ROOT / 'package/ferro/usteer'):
             self.assertEqual(list(pkg.rglob('uci-defaults/*')), [])
 
         cfg_text = (LUCI_ROAM / 'root/etc/config/zte_roam').read_text()

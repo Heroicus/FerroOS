@@ -20,7 +20,7 @@ const cssPath = path.join(homePkgDir, 'htdocs/luci-static/zte-home/home.css');
 const jsPath = path.join(homePkgDir, 'htdocs/luci-static/resources/view/zte-home/index.js');
 const ponAclPath = path.join(repoRoot, 'package/zte/luci-app-zte-pon/root/usr/share/rpcd/acl.d/luci-app-zte-pon.json');
 const rpcdCPath = path.join(repoRoot, 'package/zte/zte-pon-tools/rpcd/rpcd_zte_pon.c');
-const otaRpcdPath = path.join(repoRoot, 'package/zte/zte-core/files/usr/libexec/rpcd/luci.zte-ota');
+const otaRpcdPath = path.join(repoRoot, 'package/ferro/ferro-core/files/usr/libexec/rpcd/luci.zte-ota');
 const g100sCfgPath = path.join(repoRoot, 'configs/g100s-17n3-istoreos-25.12.defconfig');
 const g100pCfgPath = path.join(repoRoot, 'configs/g100p-17n3-256m-istoreos-25.12.defconfig');
 
@@ -60,7 +60,7 @@ assert.match(makefile, /^LUCI_PKGARCH:=all$/m);
 assert.match(makefile, /LUCI_DEPENDS:=.*\+luci-base/);
 assert.match(makefile, /LUCI_DEPENDS:=.*\+rpcd/);
 assert.match(makefile, /LUCI_DEPENDS:=.*\+zte-pon-tools/);
-assert.match(makefile, /LUCI_DEPENDS:=.*\+zte-core/);
+assert.match(makefile, /LUCI_DEPENDS:=.*\+ferro-core/);
 assert.match(makefile, /include \$\(TOPDIR\)\/feeds\/luci\/luci\.mk/);
 assert.match(makefile, /luci-indexcache/);
 assert.match(makefile, /\/etc\/init\.d\/rpcd reload/);
@@ -82,7 +82,7 @@ assert.ok(ponAclJson['luci-app-zte-pon'].read.ubus['zte.pon'].includes('home'), 
 
 // The optional LuCI source is still tested here, but images ship only Ferro Web.
 for (const [label, cfg] of [['G100S', g100sCfg], ['G100P', g100pCfg], ['G100P-N6', g100n6Cfg]]) {
-	for (const pkg of ['ferro-web', 'zte-core', 'ksmbd-server', 'kmod-fs-ksmbd'])
+	for (const pkg of ['ferro-web', 'ferro-core', 'ksmbd-server', 'kmod-fs-ksmbd'])
 		assert.match(cfg, new RegExp('^CONFIG_PACKAGE_' + pkg + '=y$', 'm'), label + ': missing ' + pkg);
 	for (const pkg of ['luci-base', 'luci-app-zte-home', 'luci-app-store', 'quickstart', 'luci-app-quickstart'])
 		assert.match(cfg, new RegExp('^# CONFIG_PACKAGE_' + pkg + ' is not set$', 'm'), label + ': unexpected ' + pkg);

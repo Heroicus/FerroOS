@@ -15,11 +15,11 @@ define Package/zx-sec-ctl
   SECTION:=utils
   CATEGORY:=Utilities
   TITLE:=ZX279133 BTTL SEC Queue 1 zero-copy, /dev/crypto & kTLS offload utility
-  DEPENDS:=@TARGET_zte_zx279133 +zte-core
+  DEPENDS:=@TARGET_zte_zx279133 +ferro-core
 endef
 
 define Package/zx-sec-ctl/description
-  Userspace Rust zero-copy SDK (linked via /usr/sbin/zte-core), NIST/RFC/SM4 KAT
+  Userspace Rust zero-copy SDK (linked via /usr/sbin/ferro-core), NIST/RFC/SM4 KAT
   self-test, Queue 1 WC-arena batch benchmark, /dev/crypto cryptodev self-test &
   benchmark, and native Linux kTLS hardware offload verifier for the ZTE ZX279133
   BTTL SEC cryptographic engine (/dev/zx279133-sec & /dev/crypto).
@@ -42,7 +42,7 @@ endef
 
 define Package/zx-sec-ctl/install
 	$(INSTALL_DIR) $(1)/usr/bin
-	$(LN) ../sbin/zte-core $(1)/usr/bin/zx-sec-ctl
+	$(LN) ../sbin/ferro-core $(1)/usr/bin/zx-sec-ctl
 endef
 
 $(eval $(call BuildPackage,zx-sec-ctl))

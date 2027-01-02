@@ -1,8 +1,8 @@
 # FerroOS v7.0.3 — 全栈 Rust 通用光猫、硬路由与软路由操作系统
 
 <p align="center">
-  <strong>Zero-LuCI · 5 大 <code>#![no_std]</code> Rust 内核引擎 · Vendor-Neutral Capability OS · 5 大 SoC 家族 / 19 款设备</strong><br/>
-  基于 OpenWrt 25.12.x（Linux 6.12 / 7.3 LTS）深度重构：零依赖 Rust 控制面 <code>zte-core</code>（<code>ferro-apid</code> / <code>zte-ota</code> / <code>ferro-migrate</code> / <code>ferro-mesh</code> / <code>ferro-gate</code> / <code>ferro-ipsec</code>）+ 5 大 Rust 内核数据面引擎 + 空气玻璃桌面与原生 App 级手机 Web 控制台 + 跨平台 0 前端改动自适应。
+  <strong>Zero-LuCI · 纯通用 <code>ferro-core</code> + 可选芯片插件 · 5 大 <code>#![no_std]</code> Rust 内核引擎 · 5 大 SoC 家族 / 19 款设备</strong><br/>
+  基于 OpenWrt 25.12.x（Linux 6.12 / 7.3 LTS）深度重构：零厂商耦合的纯 Rust 控制面 <code>ferro-core</code>（<code>ferro-apid</code> / <code>ferro-ota</code> / <code>ferro-flight</code> / <code>ferro-migrate</code> / <code>ferro-mesh</code> / <code>ferro-gate</code> / <code>ferro-ipsec</code>）+ 按需编译期裁剪的芯片插件（如 <code>platform-zte</code>）+ 空气玻璃桌面与原生 App 级手机 Web 控制台。
 </p>
 
 > 开发者移植全新硬件（x86_64 软路由 / ARM 硬路由 / 第三方光猫）请直接参阅权威契约文档：**[`docs/architecture/board-porting-contract.md`](docs/architecture/board-porting-contract.md)**。
@@ -15,12 +15,12 @@
 | --- | --- | --- |
 | **空气玻璃桌面 4 层 + 原生手机端 UI** | 零第三方框架 ES2022 + 统一能力层 `lib/caps.js`（197 KiB gzip 首屏），按 `/api/capabilities` 与 `engines_list[]` / `thermal_sensors[]` / `ports[]` 动态驱动全站 9 大域与移动端原生布局 | 彻底移除 LuCI，光猫、Wi-Fi 7 硬路由与多核纯有线 x86_64 软路由共用同一份前端产物，0 行前端改动自适应 |
 | **Ferro MCP（AI 运维协议）** | [`tools/ferro-mcp/`](tools/ferro-mcp/README.md) — 零依赖 Node.js 22 Stdio MCP Server（10 工具 + 6 资源），直连 Claude Desktop / Cursor / Windsurf / OpenClaw | 默认严格只读 + 全链路凭证脱敏（SN/LOID/PSK/Token 零回显）；仅显式 `FERRO_ALLOW_WRITE=1` 才放行受控写操作 |
-| **Ferro Doctor（一键全链路体检）** | `GET /api/ops/doctor` + `GET /api/ops/doctor/bundle`（[`doctor.rs`](package/zte/zte-rs/crates/ferro-apid/src/domains_ops/doctor.rs)） | 12 项硬件/光路/NPU/无线/内存/安全评分（0–100）+ 一键导出已脱敏故障诊断包 |
-| **Ferro Vault（跨硬件加密迁移）** | `POST /api/system/vault/{export,preview,import}`（[`ferro_vault.rs`](package/zte/zte-rs/crates/ferro-apid/src/ferro_vault.rs)） | 纯 Rust AES-256-GCM + PBKDF2-HMAC-SHA256 加密配置包，支持 `G100S → F7015TV3 / G7715V5 / BPI-R4 / NanoPi / x86_64` 跨平台无痛迁徙，自动剥离硬件 MAC/PCIe 路径并接入 90s 原子事务回滚 |
+| **Ferro Doctor（一键全链路体检）** | `GET /api/ops/doctor` + `GET /api/ops/doctor/bundle`（[`doctor.rs`](package/ferro/ferro-rs/crates/ferro-apid/src/domains_ops/doctor.rs)） | 12 项硬件/光路/NPU/无线/内存/安全评分（0–100）+ 一键导出已脱敏故障诊断包 |
+| **Ferro Vault（跨硬件加密迁移）** | `POST /api/system/vault/{export,preview,import}`（[`ferro_vault.rs`](package/ferro/ferro-rs/crates/ferro-apid/src/ferro_vault.rs)） | 纯 Rust AES-256-GCM + PBKDF2-HMAC-SHA256 加密配置包，支持 `G100S → F7015TV3 / G7715V5 / BPI-R4 / NanoPi / x86_64` 跨平台无痛迁徙，自动剥离硬件 MAC/PCIe 路径并接入 90s 原子事务回滚 |
 | **ARM64 GICv3 双核硬中断隔离 + Post-DFS 802.11v BTM** | `zte-lowlat` 实测分离 CPU0/CPU1 中断亲和（`mt76-tx*` 绑定 CPU1）+ 5G DFS 恢复后自动发送 IEEE 802.11v BTM 引导滞留 2.4G MLO 终端回归 5G/MLO | 高负载压测零抢核抖动，DFS 切换后无线终端自动满速回切 |
 | **48 MiB WOE + MT7993 HW RRO 3.1 + 启动 Wi-Fi 联网门禁** | `woe_ddr` 48 MiB（7168/16384 Token）、原生 HW RRO 3.1 + L1 SER 恢复、`ferro-ops wifi-boot-gate` 联网后放行 Wi-Fi、网络总览双核主频直显与 FTTR 32 从猫扩容 | 高并发 Wi-Fi 7 MLO 零抖动、满速低 CPU，冷启动不暴露无网 Wi-Fi |
 | **硬件加速 & IPsec UDP-4500 故障自愈** | ZX279133 NPU/ZCAM/BTTL SEC · MTK Filogic PPE/WED/ARMv8-CE · RTL9617C PE/WFO · x86_64 AES-NI + `nf_flowtable` | IPsec Gateway 默认开启 UDP-4500 NAT-T (`encap=1`)，支持黑洞检测 fail-open 自动切回直连，永不断网 |
-| **多层防砖体系（Anti-Brick）** | `zte-ota` 严格绑定 `board_id` + `compat_version` + `FlashTopology` + 48 MiB RAM 余量守卫 + 90s 网络失联自动回滚 | 严禁跨板刷写、严禁在常规 OTA 刷入 `transit/recovery/factory/initramfs`，保护原厂 Bootloader/Factory 分区 |
+| **多层防砖体系（Anti-Brick）** | `ferro-ota` 严格绑定 `board_id` + `compat_version` + `FlashTopology` + 48 MiB RAM 余量守卫 + 90s 网络失联自动回滚 | 严禁跨板刷写、严禁在常规 OTA 刷入 `transit/recovery/factory/initramfs`，保护原厂 Bootloader/Factory 分区 |
 
 ---
 
@@ -82,16 +82,17 @@
 
 ## 快速构建与本地测试
 
-### 1. Rust 控制面离线自检（零外部 crates.io 依赖）
+### 1. Rust 控制面离线自检与零厂商泄漏验证（零外部 crates.io 依赖）
 
 ```bash
-RUSTFLAGS="-D warnings" cargo test --manifest-path package/zte/zte-rs/Cargo.toml --workspace --offline --locked
+RUSTFLAGS="-D warnings" cargo test --manifest-path package/ferro/ferro-rs/Cargo.toml --workspace --offline --locked
+cargo tree --manifest-path package/ferro/ferro-rs/Cargo.toml -p ferro-core-bin --no-default-features --features production,ferro-api
 ```
 
 ### 2. Web 控制台构建与 6/6 发布门禁
 
 ```bash
-node package/zte/ferro-web/scripts/build.mjs
+node package/ferro/ferro-web/scripts/build.mjs
 python3 -B tools/g100s-17n3/verify-ferro40-gates.py --require-dist
 node --test tests/ferroos/test_ferro_web.mjs
 node --test tools/ferro-mcp/test_ferro_mcp.mjs
@@ -123,9 +124,12 @@ bash tools/multi-board/run-gcp-multi.sh --help
 
 ## 仓库目录导览
 
-- `package/zte/ferro-kcore/` — 5 大 `#![no_std]` Rust 内核引擎（`ferro-wifi-kcore`, `ferro-npu-kcore`, `ferro-sec-kcore`, `ferro-pon-kcore`, `ferro-fttr-kcore`）
-- `package/zte/zte-rs/` — 纯 Rust 多合一控制面工作空间（`ferro-apid`, `ferro-mesh`, `ferro-gate`, `zte-ota`, `ferro-migrate`, `ferro-ipsec`, `zte-hal`, `zte-npu-ctl`, `zte-sqm-ctl`, `zte-pon-core`, `zte-core-bin`）
-- `package/zte/ferro-web/` — 空气玻璃桌面与原生 App 级手机端 UI 源码（零依赖 ES2022 + 能力驱动层 `src/lib/caps.js`）
+- `package/ferro/ferro-core/` — FerroOS 统一控制面 OpenWrt 包（`ferro-core`，`PROVIDES:=zte-core`；非 ZTE 自动编译纯通用核心，ZTE 自动启用 `platform-zte` 插件）
+- `package/ferro/ferro-rs/` — 纯 Rust 工作空间（20 个通用 Core crate：`ferro-core-bin`, `ferro-apid`, `ferro-sys`, `ferro-hal`, `ferro-ota`, `ferro-flight`, `ferro-fw`, `ferro-netd`, `ferro-iptv`, `ferro-mesh`, `ferro-roam`, `ferro-gate`, `ferro-migrate`, `ferro-ipsec`, `ferro-upgrade`, `ferro-ops` 等 + 可选 `platform-zte` 芯片插件 crate）
+- `package/ferro/ferro-web/` — 空气玻璃桌面与原生 App 级手机端 UI 源码（零依赖 ES2022 + 能力驱动层 `src/lib/caps.js`）
+- `package/ferro/ferro-ipsec-gw/` — 通用硬件加速 IPsec 网关套件
+- `package/zte/ferro-kcore/` — 中兴 ZX279133/ZX279201 专属 5 大 `#![no_std]` Rust 内核引擎（`ferro-wifi-kcore`, `ferro-npu-kcore`, `ferro-sec-kcore`, `ferro-pon-kcore`, `ferro-fttr-kcore`）
+- `package/zte/` — 中兴芯片专属硬件驱动与工具包（PON / OMCI / NPU / FTTR / 校准）
 - `docs/architecture/board-porting-contract.md` — 跨平台板级适配与能力契约权威指南
 - `configs/` — 全 19 款设备的独立 OpenWrt 25.12 defconfig（全部强制 Zero-LuCI）
 - `tools/ferro-mcp/` — Ferro MCP AI 运维桥接器（零依赖 Node.js Stdio MCP Server）

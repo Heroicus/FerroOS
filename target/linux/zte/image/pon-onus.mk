@@ -54,7 +54,7 @@ G100_BUILTIN_PACKAGES := \
 ZTE_ONU_COMMON_PACKAGES := \
 	kmod-gpio-button-hotplug \
 	kmod-zte-direct-ge kmod-zte-npu-pon \
-	ferro-base-defaults zte-core ferro-web \
+	ferro-base-defaults ferro-core ferro-web \
 	rpcd zte-pon-core zte-pon-runtime \
 	zte-fttrd \
 	npu-qos sqm-npu-policy zte-sqm-runtime zte-wifi7-runtime \

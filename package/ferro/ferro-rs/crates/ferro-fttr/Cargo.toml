@@ -1,0 +1,13 @@
+[package]
+name = "ferro-fttr"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "FerroOS pure-Rust ZX279201/UX3326S FTTR Mini-OLT & OMCI daemon (zte-fttrd replacement)"
+
+[dependencies]
+ferro-sys = { path = "../ferro-sys", features = ["platform-zte"] }
+ferro-common = { path = "../ferro-common" }
+zwrt-olt = { path = "../zwrt-olt" }
+zte-npu-ctl = { path = "../zte-npu-ctl" }
+ferro-wifi-ctl = { path = "../ferro-wifi-ctl" }

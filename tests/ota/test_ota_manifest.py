@@ -20,14 +20,14 @@ import zlib
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 GEN_SCRIPT = REPO_ROOT / "tools/g100s-17n3/gen-ota-manifest.py"
-RPCD_SCRIPT = REPO_ROOT / "package/zte/zte-core/files/usr/libexec/rpcd/luci.zte-ota"
-ACL_JSON = REPO_ROOT / "package/zte/zte-core/files/usr/share/rpcd/acl.d/luci-zte-ota.json"
-UCI_CONFIG = REPO_ROOT / "package/zte/zte-core/files/etc/config/zte_ota"
-HOTPLUG_SCRIPT = REPO_ROOT / "package/zte/zte-core/files/etc/hotplug.d/iface/99-zte-ota-check"
-MIGRATE_EARLY_SCRIPT = REPO_ROOT / "package/zte/zte-core/files/etc/uci-defaults/13-ferro-migrate-early"
-MIGRATE_MAIN_SCRIPT = REPO_ROOT / "package/zte/zte-core/files/etc/uci-defaults/95-ferro-migrate"
-FERRO_MIGRATE_RECONCILE = REPO_ROOT / "package/zte/zte-rs/crates/ferro-migrate/src/reconcile.rs"
-ZTE_CORE_MAKEFILE = REPO_ROOT / "package/zte/zte-core/Makefile"
+RPCD_SCRIPT = REPO_ROOT / "package/ferro/ferro-core/files/usr/libexec/rpcd/luci.zte-ota"
+ACL_JSON = REPO_ROOT / "package/ferro/ferro-core/files/usr/share/rpcd/acl.d/luci-zte-ota.json"
+UCI_CONFIG = REPO_ROOT / "package/ferro/ferro-core/files/etc/config/zte_ota"
+HOTPLUG_SCRIPT = REPO_ROOT / "package/ferro/ferro-core/files/etc/hotplug.d/iface/99-zte-ota-check"
+MIGRATE_EARLY_SCRIPT = REPO_ROOT / "package/ferro/ferro-core/files/etc/uci-defaults/13-ferro-migrate-early"
+MIGRATE_MAIN_SCRIPT = REPO_ROOT / "package/ferro/ferro-core/files/etc/uci-defaults/95-ferro-migrate"
+FERRO_MIGRATE_RECONCILE = REPO_ROOT / "package/ferro/ferro-rs/crates/ferro-migrate/src/reconcile.rs"
+ZTE_CORE_MAKEFILE = REPO_ROOT / "package/ferro/ferro-core/Makefile"
 REAL_RELEASE_DIR = Path(os.environ["ZWRT_OTA_TEST_RELEASE"]) if os.environ.get("ZWRT_OTA_TEST_RELEASE") else None
 
 FWTOOL_MAGIC = 0x46577830
@@ -586,7 +586,7 @@ class TestGenOtaManifest(unittest.TestCase):
     def test_real_staged_release_dry_run(self):
         # Exercise the previous signed release before building, then the new one.
         ota = runpy.run_path(str(GEN_SCRIPT.with_name("ota_signing.py")))
-        public = (REPO_ROOT / "package/zte/zte-core/files/usr/share/zte-ota/keys/release-current.pub").read_bytes()
+        public = (REPO_ROOT / "package/ferro/ferro-core/files/usr/share/zte-ota/keys/release-current.pub").read_bytes()
         image, = REAL_RELEASE_DIR.glob("FerroOS-G100-17N6-*.bin")
         desc = ota["verify_image"](image, public)
         version = desc["version"]

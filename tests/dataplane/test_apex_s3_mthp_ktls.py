@@ -22,15 +22,15 @@ from ferro_test_bin import run_applet
 
 KCONFIG = ROOT / "target/linux/zte/zx279133/config-7.3"
 BOOT_INIT = ROOT / "target/linux/zte/zx279133/base-files/etc/init.d/zx279132-cpufreq"
-BOOT_TUNE_RS = ROOT / "package/zte/zte-rs/crates/ferro-ops/src/boot_tune.rs"
+BOOT_TUNE_RS = ROOT / "package/ferro/ferro-rs/crates/ferro-ops/src/boot_tune.rs"
 OPENSSL_MK = ROOT / "package/libs/openssl/Makefile"
 OPENSSL_CFG_IN = ROOT / "package/libs/openssl/Config.in"
 OPENSSL_INIT = ROOT / "package/libs/openssl/files/openssl.init"
 OPENSSL_DEVCRYPTO_CNF = ROOT / "package/libs/openssl/files/devcrypto.cnf"
 OPENSSL_P150 = ROOT / "package/libs/openssl/patches/150-openssl.cnf-add-engines-conf.patch"
 OPENSSL_P155 = ROOT / "package/libs/openssl/patches/155-openssl.cnf-enable-ktls-ssl-conf.patch"
-ZTE_CORE_MK = ROOT / "package/zte/zte-core/Makefile"
-ZTE_RS_TOML = ROOT / "package/zte/zte-rs/Cargo.toml"
+ZTE_CORE_MK = ROOT / "package/ferro/ferro-core/Makefile"
+ZTE_RS_TOML = ROOT / "package/ferro/ferro-rs/Cargo.toml"
 PREPARE_KSMBD = ROOT / "scripts/zwrt/prepare-ksmbd.py"
 KSMBD_POLICY = ROOT / "target/linux/zte/zx279133/base-files/lib/functions/zwrt-ksmbd.sh"
 

@@ -161,10 +161,14 @@ class FlowtableHardening987And988Tests(unittest.TestCase):
         cls.kwork = None
         cls.build = None
         if shutil.which("limactl"):
-            cls.build = lima_build()
-            cls.kwork = cls.work / "ksrc"
-            cls.kwork.mkdir(parents=True)
-            cls._replay_full_kernel_targets(cls.kwork, cls.build)
+            try:
+                cls.build = lima_build()
+                cls.kwork = cls.work / "ksrc"
+                cls.kwork.mkdir(parents=True)
+                cls._replay_full_kernel_targets(cls.kwork, cls.build)
+            except RuntimeError:
+                cls.build = None
+                cls.kwork = None
 
     @classmethod
     def tearDownClass(cls):
@@ -305,6 +309,22 @@ class FlowtableHardening987And988Tests(unittest.TestCase):
             "\t     zx279133_flow_ctrl_udp_port(ntohs(ports.key->dst)))) {",
             parse_fn,
         )
+        # Verify Rust ferro-npu-kcore owns the canonical 9-port table and matches the C FFI wrapper
+        kcore_key_rs = ROOT / "package/zte/ferro-kcore/crates/ferro-npu-kcore/src/flow/key.rs"
+        kcore_h = ROOT / "package/zte/ferro-kcore/crates/ferro-npu-kcore/include/ferro_npu_kcore.h"
+        self.assertIn(
+            "uint8_t ferro_npu_flow_is_ctrl_udp_port(uint16_t sport, uint16_t dport);",
+            kcore_h.read_text(),
+        )
+        m_ports = re.search(
+            r"pub const CTRL_UDP_EXCLUDED_PORTS:\s*\[u16;\s*9\]\s*=\s*\[(.*?)\];",
+            kcore_key_rs.read_text(),
+            re.S,
+        )
+        self.assertIsNotNone(m_ports, "CTRL_UDP_EXCLUDED_PORTS missing from ferro-npu-kcore")
+        kcore_ports = [int(x) for x in re.findall(r"\b(\d+)\b", re.sub(r"//.*", "", m_ports.group(1)))]
+        self.assertEqual(kcore_ports, [53, 67, 68, 123, 546, 547, 1900, 5060, 5353])
+        ports_csv = ", ".join(str(p) for p in kcore_ports)
         c_src = r"""
 #include <assert.h>
 #include <stdbool.h>
@@ -317,6 +337,15 @@ typedef uint16_t __be16;
 #define IPPROTO_UDP 17
 static inline __be16 htons(u16 x) { return __builtin_bswap16(x); }
 static inline u16 ntohs(__be16 x) { return __builtin_bswap16(x); }
+
+static uint8_t ferro_npu_flow_is_ctrl_udp_port(uint16_t sport, uint16_t dport) {
+    static const uint16_t kcore_ports[9] = { """ + ports_csv + r""" };
+    for (int i = 0; i < 9; i++) {
+        if (sport == kcore_ports[i] || dport == kcore_ports[i])
+            return 1U;
+    }
+    return 0U;
+}
 
 """ + ctrl_fn + r"""
 

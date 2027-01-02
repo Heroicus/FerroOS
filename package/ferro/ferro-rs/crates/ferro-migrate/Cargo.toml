@@ -1,0 +1,15 @@
+[package]
+name = "ferro-migrate"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "FerroOS 6.0 deterministic schema-versioned UCI/boot migration engine"
+
+[dependencies]
+ferro-common = { path = "../ferro-common" }
+ferro-sys = { path = "../ferro-sys" }
+zte-pon-core = { path = "../zte-pon-core", optional = true }
+
+[features]
+default = []
+platform-zte = ["dep:zte-pon-core"]

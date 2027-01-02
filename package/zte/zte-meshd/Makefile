@@ -13,7 +13,7 @@ define Package/zte-meshd
   CATEGORY:=Network
   SUBMENU:=Wireless
   TITLE:=ZWRT Wi-Fi Mesh & EasyMesh Compat Meta-Package (superseded by ferro-mesh in zte-core)
-  DEPENDS:=+zte-core
+  DEPENDS:=+ferro-core
 endef
 
 define Package/zte-meshd/description

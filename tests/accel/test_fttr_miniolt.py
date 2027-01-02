@@ -769,11 +769,11 @@ int main(int argc, char **argv)
         # Legacy C ux3326s_fttr.c is retired; pure-Rust zte-pon-core owns FTTR SPI status merge.
         self.assertFalse((PON_TOOLS / 'src/ux3326s_fttr.c').exists())
         self.assertTrue((PON_TOOLS / 'src/zte_pon_shm.h').is_file())
-        io_rs = (ROOT / 'package/zte/zte-rs/crates/zte-pon-core/src/ux3326s_fttr/io.rs').read_text()
+        io_rs = (ROOT / 'package/ferro/ferro-rs/crates/zte-pon-core/src/ux3326s_fttr/io.rs').read_text()
         for attr in ('miniolt_serdes', 'miniolt_gpon', 'fttr_status'):
             self.assertIn(attr, io_rs)
         subprocess.run(
-            ['cargo', 'test', '--manifest-path', str(ROOT / 'package/zte/zte-rs/Cargo.toml'),
+            ['cargo', 'test', '--manifest-path', str(ROOT / 'package/ferro/ferro-rs/Cargo.toml'),
              '-p', 'zte-pon-core', '--test', 'pon_core_parity', '--offline', '--locked',
              '--', 'test_ux3326s_fttr_math_ddm_and_laser_interlock'],
             cwd=ROOT, check=True, timeout=60,

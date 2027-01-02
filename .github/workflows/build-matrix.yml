@@ -511,7 +511,7 @@ jobs:
         if: env.DRY_RUN != 'true'
         uses: dtolnay/rust-toolchain@stable
         with:
-          targets: ${{ matrix.target.rust_target }}
+          targets: ${{ matrix.target.family == 'zte' && format('{0},aarch64-unknown-none-softfloat', matrix.target.rust_target) || matrix.target.rust_target }}
 
       - name: Setup Node.js 22 for ferro-web build
         if: env.DRY_RUN != 'true'
@@ -530,7 +530,7 @@ jobs:
         if: env.DRY_RUN != 'true'
         run: |
           set -euo pipefail
-          node package/zte/ferro-web/scripts/build.mjs
+          node package/ferro/ferro-web/scripts/build.mjs
 
       - name: Compile OpenWrt 25.12 overlay target (x86_64 / Filogic / Rockchip)
         if: env.DRY_RUN != 'true' && matrix.target.build_mode == 'openwrt-overlay'
@@ -542,7 +542,7 @@ jobs:
           git clone --branch "$OPENWRT_TAG" --depth 1 https://github.com/openwrt/openwrt.git "$OWRT_DIR"
 
           mkdir -p "$FERRO_FEED"
-          for rel in package/zte/zte-core package/zte/zte-rs package/zte/ferro-web package/zte/ferro-ipsec-gw package/zte/ddns-scripts-alidns; do
+          for rel in package/ferro/ferro-core package/ferro/ferro-rs package/ferro/ferro-web package/ferro/ferro-ipsec-gw package/ferro/ddns-scripts-alidns package/ferro/usteer; do
             if [ -d "$FERRO_ROOT/$rel" ]; then
               ln -s "$FERRO_ROOT/$rel" "$FERRO_FEED/$(basename "$rel")"
             fi
@@ -561,7 +561,7 @@ jobs:
 
           ./scripts/feeds update -a
           ./scripts/feeds install -a
-          ./scripts/feeds install -p ferroos -f zte-core ferro-web ferro-ipsec-gw ddns-scripts-alidns
+          ./scripts/feeds install -p ferroos -f ferro-core ferro-web ferro-ipsec-gw ddns-scripts-alidns usteer
 
           cp "$FERRO_ROOT/$DEFCONFIG_PATH" .config
           make defconfig

@@ -1,0 +1,10 @@
+[package]
+name = "ferro-gate"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "FerroOS 6.5 FerroGate — Zero-bloat pure-Rust reverse proxy, single-port SNI/SSH/HTTP mux, lazy dlopen TLS, ACME v2 DNS-01, STUN NAT1, and native nftables IPS/Port-Knocking"
+
+[dependencies]
+ferro-common = { path = "../ferro-common" }
+ferro-sys = { path = "../ferro-sys" }

@@ -285,7 +285,7 @@ boards:
     usb_wan_d22_offload: "unsupported"
     fttr_capability: "unsupported"
     fttr_user_facing_statement: "当前板型的下行 FTTR 与相关控制路径尚未启用，当前固件不支持该能力"
-    fttr_hal_fix_required_in_m1: "clear fttr_i2c_bus, fttr_chip, fttr_i2c_addr, fttr_cal_file in zte-hal/src/boards.rs"
+    fttr_hal_fix_required_in_m1: "clear fttr_i2c_bus, fttr_chip, fttr_i2c_addr, fttr_cal_file in ferro-hal/src/boards.rs"
     fttr_vlan_aware_tx_microcode: false
     flash_write_policy: "read_write"
     hardware_validation_status: "offline_and_ram_transit_only"

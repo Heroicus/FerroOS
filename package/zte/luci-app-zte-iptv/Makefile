@@ -2,7 +2,7 @@
 include $(TOPDIR)/rules.mk
 
 LUCI_TITLE:=LuCI Support for ZTE Dedicated IPTV (Bridge / Pure-fw4 OMCProxy / MSD Hub)
-LUCI_DEPENDS:=+luci-base +zte-iptv-runtime +zte-iptv-omcproxy +zte-iptv-msd +zte-core
+LUCI_DEPENDS:=+luci-base +zte-iptv-runtime +zte-iptv-omcproxy +zte-iptv-msd +ferro-core
 LUCI_PKGARCH:=all
 
 PKG_NAME:=luci-app-zte-iptv
@@ -35,7 +35,7 @@ define Package/zte-iptv-runtime
   SECTION:=net
   CATEGORY:=Network
   TITLE:=ZTE Dedicated IPTV Headless Runtime (Bridge / OMCProxy / MSD, zero LuCI)
-  DEPENDS:=+zte-iptv-omcproxy +zte-iptv-msd +zte-core
+  DEPENDS:=+zte-iptv-omcproxy +zte-iptv-msd +ferro-core
   PKGARCH:=all
 endef
 
@@ -67,7 +67,7 @@ define Package/zte-iptv-runtime/install
 	$(INSTALL_BIN) ./root/etc/hotplug.d/iface/96-zte-iptv $(1)/etc/hotplug.d/iface/96-zte-iptv
 	$(INSTALL_BIN) ./root/etc/hotplug.d/net/96-zte-iptv $(1)/etc/hotplug.d/net/96-zte-iptv
 	$(INSTALL_BIN) ./root/etc/udhcpc.user.d/50-zte-iptv $(1)/etc/udhcpc.user.d/50-zte-iptv
-	$(LN) zte-core $(1)/usr/sbin/zte-iptv-ctl
+	$(LN) ferro-core $(1)/usr/sbin/zte-iptv-ctl
 endef
 
 $(eval $(call BuildPackage,zte-iptv-runtime))

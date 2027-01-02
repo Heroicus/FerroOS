@@ -217,11 +217,11 @@ WEB_DIST_HASH="from-source"
 if [[ -n "$WEB_DIST_REF" ]]; then
   WEB_DIST_COMMIT="$(git -C "$SOURCE_REPO" rev-parse --verify "${WEB_DIST_REF}^{commit}" 2>/dev/null)" \
     || die "Could not resolve --web-dist-ref '${WEB_DIST_REF}'"
-  WEB_DIST_HASH="$(git -C "$SOURCE_REPO" show "${WEB_DIST_COMMIT}:package/zte/ferro-web/dist/build-manifest.json" \
+  WEB_DIST_HASH="$(git -C "$SOURCE_REPO" show "${WEB_DIST_COMMIT}:package/ferro/ferro-web/dist/build-manifest.json" \
     | python3 -B -c 'import json,sys; print(json.load(sys.stdin)["build_hash"])')"
 else
-  if git -C "$SOURCE_REPO" cat-file -e "${BUILD_ID}:package/zte/ferro-web/dist/build-manifest.json" 2>/dev/null; then
-    WEB_DIST_HASH="$(git -C "$SOURCE_REPO" show "${BUILD_ID}:package/zte/ferro-web/dist/build-manifest.json" \
+  if git -C "$SOURCE_REPO" cat-file -e "${BUILD_ID}:package/ferro/ferro-web/dist/build-manifest.json" 2>/dev/null; then
+    WEB_DIST_HASH="$(git -C "$SOURCE_REPO" show "${BUILD_ID}:package/ferro/ferro-web/dist/build-manifest.json" \
       | python3 -B -c 'import json,sys; print(json.load(sys.stdin)["build_hash"])')"
   fi
 fi
@@ -302,16 +302,16 @@ rm -f "/tmp/ferroos-${SHORT_ID}.bundle"
 # Optional Glacier Blue ferro-web/dist overlay
 if [[ -f "/tmp/ferro-web-dist.tar.gz" ]]; then
   echo "==> Overlaying Glacier Blue ferro-web/dist/ ..."
-  rm -rf "${SRC_DIR}/package/zte/ferro-web/dist"
-  mkdir -p "${SRC_DIR}/package/zte/ferro-web/dist"
-  tar -xzf "/tmp/ferro-web-dist.tar.gz" -C "${SRC_DIR}/package/zte/ferro-web/dist"
+  rm -rf "${SRC_DIR}/package/ferro/ferro-web/dist"
+  mkdir -p "${SRC_DIR}/package/ferro/ferro-web/dist"
+  tar -xzf "/tmp/ferro-web-dist.tar.gz" -C "${SRC_DIR}/package/ferro/ferro-web/dist"
   rm -f "/tmp/ferro-web-dist.tar.gz"
 fi
 
 # Ensure Rust targets for BOTH x86_64 and aarch64 musl are installed
 export PATH="${HOME}/.cargo/bin:${PATH}"
 if command -v rustup >/dev/null 2>&1; then
-  rustup target add aarch64-unknown-linux-musl x86_64-unknown-linux-musl >/dev/null
+  rustup target add aarch64-unknown-linux-musl x86_64-unknown-linux-musl aarch64-unknown-none-softfloat >/dev/null
   echo "RUST_TARGETS=$(rustup target list --installed | tr '\n' ' ')"
 fi
 
@@ -350,29 +350,29 @@ ensure_openwrt_tree() {
     ln -s "${SHARED_DL}" "${tree_dir}/dl"
   fi
 
-  # Also copy package/zte directly OR register src-link ferroos feed
+  # Also copy package/ferro directly OR register src-link ferroos feed
   if [[ "${use_feed}" -eq 1 ]]; then
     local feed_dir="${tree_dir}/feeds-local/ferroos"
     rm -rf "${feed_dir}"
-    mkdir -p "${feed_dir}" "${tree_dir}/package/zte"
-    for pkg in zte-core zte-rs ferro-web ferro-ipsec-gw ddns-scripts-alidns; do
-      ln -s "${SRC_DIR}/package/zte/${pkg}" "${feed_dir}/${pkg}"
+    mkdir -p "${feed_dir}" "${tree_dir}/package/ferro"
+    for pkg in ferro-core ferro-rs ferro-web ferro-ipsec-gw ddns-scripts-alidns usteer; do
+      ln -s "${SRC_DIR}/package/ferro/${pkg}" "${feed_dir}/${pkg}"
     done
-    # Ensure $(TOPDIR)/package/zte/zte-rs resolves regardless of ZTE_RS_DIR support in zte-core/Makefile
-    ln -sfn "${SRC_DIR}/package/zte/zte-rs" "${tree_dir}/package/zte/zte-rs"
+    # Ensure $(TOPDIR)/package/ferro/ferro-rs resolves regardless of FERRO_RS_DIR override
+    ln -sfn "${SRC_DIR}/package/ferro/ferro-rs" "${tree_dir}/package/ferro/ferro-rs"
     cp -f "${tree_dir}/feeds.conf.default" "${tree_dir}/feeds.conf"
     printf '\nsrc-link ferroos %s\n' "${feed_dir}" >> "${tree_dir}/feeds.conf"
     (
       cd "${tree_dir}"
       ./scripts/feeds update -a
       ./scripts/feeds install -a
-      ./scripts/feeds install -p ferroos -f zte-core ferro-web ferro-ipsec-gw ddns-scripts-alidns
+      ./scripts/feeds install -p ferroos -f ferro-core ferro-web ferro-ipsec-gw ddns-scripts-alidns usteer
     )
   else
-    mkdir -p "${tree_dir}/package/zte"
-    for pkg in zte-core zte-rs ferro-web ferro-ipsec-gw ddns-scripts-alidns; do
-      rm -rf "${tree_dir}/package/zte/${pkg}"
-      cp -a "${SRC_DIR}/package/zte/${pkg}" "${tree_dir}/package/zte/${pkg}"
+    mkdir -p "${tree_dir}/package/ferro"
+    for pkg in ferro-core ferro-rs ferro-web ferro-ipsec-gw ddns-scripts-alidns usteer; do
+      rm -rf "${tree_dir}/package/ferro/${pkg}"
+      cp -a "${SRC_DIR}/package/ferro/${pkg}" "${tree_dir}/package/ferro/${pkg}"
     done
     (
       cd "${tree_dir}"
@@ -513,7 +513,7 @@ build_filogic_target() {
       exit 1
     fi
     make download -j"${JOBS}"
-    make -j"${JOBS}" ZWRT_BUILD_ID="${BUILD_ID}" ZTE_RS_DIR="${SRC_DIR}/package/zte/zte-rs" V=s
+    make -j"${JOBS}" ZWRT_BUILD_ID="${BUILD_ID}" FERRO_RS_DIR="${SRC_DIR}/package/ferro/ferro-rs" V=s
   ) 2>&1 | tee "${LOG_DIR}/${target}.log"
 
   local bin_dir="${tree}/bin/targets/mediatek/filogic"
@@ -561,7 +561,7 @@ build_rockchip_target() {
     make defconfig
     assert_zero_luci .config "${target}"
     make download -j"${JOBS}"
-    make -j"${JOBS}" ZWRT_BUILD_ID="${BUILD_ID}" ZTE_RS_DIR="${SRC_DIR}/package/zte/zte-rs" V=s
+    make -j"${JOBS}" ZWRT_BUILD_ID="${BUILD_ID}" FERRO_RS_DIR="${SRC_DIR}/package/ferro/ferro-rs" V=s
   ) 2>&1 | tee "${LOG_DIR}/${target}.log"
 
   local bin_dir="${tree}/bin/targets/rockchip/armv8"
@@ -700,8 +700,8 @@ build_taurus_target() {
       rm -rf "${taurus_src}/dl"
       ln -s "${SHARED_DL}" "${taurus_src}/dl"
     fi
-    mkdir -p "${taurus_src}/package/zte"
-    ln -sfn "${SRC_DIR}/package/zte/zte-rs" "${taurus_src}/package/zte/zte-rs"
+    mkdir -p "${taurus_src}/package/ferro"
+    ln -sfn "${SRC_DIR}/package/ferro/ferro-rs" "${taurus_src}/package/ferro/ferro-rs"
     (
       cd "${taurus_src}"
       cp -f feeds.conf.default feeds.conf
@@ -709,10 +709,11 @@ build_taurus_target() {
         || echo "src-git rtl9617c https://github.com/crysister/rtl9617c-packages.git" >> feeds.conf
       grep -vE '^src-link[[:space:]]+ferroos[[:space:]]' feeds.conf > feeds.conf.tmp || true
       mv feeds.conf.tmp feeds.conf
-      echo "src-link ferroos ${SRC_DIR}/package/zte" >> feeds.conf
+      echo "src-link ferroos ${SRC_DIR}/package/ferro" >> feeds.conf
       ./scripts/feeds update -a
+      ./scripts/feeds install -a
       ./scripts/feeds install -a -p rtl9617c
-      ./scripts/feeds install -p ferroos -f zte-core ferro-web ferro-ipsec-gw ddns-scripts-alidns
+      ./scripts/feeds install -p ferroos -f ferro-core ferro-web ferro-ipsec-gw ddns-scripts-alidns usteer
     )
     TAURUS_PREPARED=1
   fi
@@ -732,7 +733,7 @@ build_taurus_target() {
     make defconfig
     assert_zero_luci .config "${target}"
     make download -j"${JOBS}"
-    make -j"${JOBS}" ZWRT_BUILD_ID="${BUILD_ID}" ZTE_RS_DIR="${SRC_DIR}/package/zte/zte-rs" V=s
+    make -j"${JOBS}" ZWRT_BUILD_ID="${BUILD_ID}" FERRO_RS_DIR="${SRC_DIR}/package/ferro/ferro-rs" V=s
   ) 2>&1 | tee "${LOG_DIR}/${target}.log"
 
   # Enforce Realtek Taurus U-Boot RAM caps: Image < 16 MiB & .itb < 48 MiB
@@ -966,12 +967,31 @@ stop_vm() {
 trap stop_vm EXIT
 
 echo "=== [LOCAL 1/5] Packing git bundle for ${SHORT_ID} ==="
-git -C "${SOURCE_REPO}" bundle create "${BUNDLE_FILE}" "${BUILD_ID}"
+BUNDLE_SPEC=""
+if git -C "${SOURCE_REPO}" rev-parse --symbolic-full-name "${SOURCE_REF}" >/dev/null 2>&1; then
+  SYM_NAME="$(git -C "${SOURCE_REPO}" rev-parse --symbolic-full-name "${SOURCE_REF}" 2>/dev/null || true)"
+  [[ -n "${SYM_NAME}" ]] && BUNDLE_SPEC="${SOURCE_REF}"
+fi
+if [[ -z "${BUNDLE_SPEC}" ]]; then
+  if [[ "$(git -C "${SOURCE_REPO}" rev-parse HEAD 2>/dev/null || true)" == "${BUILD_ID}" ]]; then
+    BUNDLE_SPEC="HEAD"
+  else
+    BUNDLE_SPEC="$(git -C "${SOURCE_REPO}" for-each-ref --points-at="${BUILD_ID}" --format='%(refname)' | head -n 1 || true)"
+  fi
+fi
+if [[ -z "${BUNDLE_SPEC}" ]]; then
+  if git -C "${SOURCE_REPO}" merge-base --is-ancestor "${BUILD_ID}" HEAD 2>/dev/null; then
+    BUNDLE_SPEC="HEAD"
+  else
+    die "Cannot bundle detached raw SHA ${BUILD_ID} not pointed to by HEAD or any ref. Pass a branch/tag/HEAD."
+  fi
+fi
+git -C "${SOURCE_REPO}" bundle create "${BUNDLE_FILE}" "${BUNDLE_SPEC}"
 echo "BUNDLE_BYTES=$(stat -f%z "${BUNDLE_FILE}" 2>/dev/null || stat -c%s "${BUNDLE_FILE}")"
 
 if [[ -n "${WEB_DIST_REF}" ]]; then
   echo "=== Packing Glacier Blue ferro-web/dist overlay from ${WEB_DIST_REF} ==="
-  git -C "${SOURCE_REPO}" archive --format=tar.gz "${WEB_DIST_COMMIT}:package/zte/ferro-web/dist" > "${WEBDIST_TAR}"
+  git -C "${SOURCE_REPO}" archive --format=tar.gz "${WEB_DIST_COMMIT}:package/ferro/ferro-web/dist" > "${WEBDIST_TAR}"
 fi
 
 echo "=== [LOCAL 2/5] Starting GCP ${VM} (${ZONE}) ==="

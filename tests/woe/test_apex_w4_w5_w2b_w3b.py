@@ -50,8 +50,8 @@ MT76_MK = REPO / "package/kernel/mt76/Makefile"
 ZTE_WOE_C = REPO / "package/kernel/mt76/woe/zte_woe.c"
 VERIFY_DUAL = REPO / "tools/g100s-17n3/verify-dual-images.py"
 TEST_DUAL = REPO / "tests/release/test_dual.py"
-LOWLAT_RS = REPO / "package/zte/zte-rs/crates/zte-npu-ctl/src/lowlat.rs"
-WIFI_SMART_RS = REPO / "package/zte/zte-rs/crates/ferro-apid/src/wifi_smart.rs"
+LOWLAT_RS = REPO / "package/ferro/ferro-rs/crates/zte-npu-ctl/src/lowlat.rs"
+WIFI_SMART_RS = REPO / "package/ferro/ferro-rs/crates/ferro-apid/src/wifi_smart.rs"
 
 
 def _have_mt76_input() -> bool:

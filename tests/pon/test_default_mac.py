@@ -67,7 +67,8 @@ class Defaults(unittest.TestCase):
             with self.subTest(cur=cur, mirror=mirror, br=br), tempfile.TemporaryDirectory() as tmp:
                 d = Path(tmp)
                 (d / "etc/config").mkdir(parents=True)
-                (d / "tmp").mkdir(parents=True)
+                (d / "tmp/sysinfo").mkdir(parents=True)
+                (d / "tmp/sysinfo/board_name").write_text("zte,g100s-17n3\n")
                 # 1. Wave 1 ferro-migrate S01 consolidates PON MAC override and retires network.@device[pon].macaddr
                 (d / "tmp/zte-pon-factory").write_text(f"factory_mac={BASE}\n")
                 (d / "etc/config/ferroos").write_text(

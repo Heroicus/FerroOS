@@ -25,14 +25,14 @@ flowchart TD
     subgraph L1["Layer 1: Linux Kernel & Board HAL (sysfs / procfs / UCI / Optional Vendor Drivers)"]
         SYS["标准 Linux 内核面<br/>/proc/device-tree/compatible · /tmp/sysinfo/{board_name,model} · /etc/board.json<br/>DMI /sys/devices/virtual/dmi/id/* · /proc/{stat,cpuinfo,meminfo,crypto}<br/>/sys/class/{net,hwmon,thermal,ieee80211} · /proc/net/{nf_conntrack,nf_flowtable_summary}"]
         VND["可选厂商加速与光路层 (按板级能力自动加载/隔离)<br/>ZTE ZX279133 (SHM v4 / ZCAM / WOE / BTTL SEC / ZX279201)<br/>MTK Filogic (mtk_ppe / WED v2/v3 / ARMv8-CE)<br/>Realtek Taurus (L3FE / Taroko PE / WFO / 4f5500000.pon)<br/>Generic Linux / x86_64 (nftables flowtable / AES-NI / sch_cake)"]
-        MIG["启动迁移与跨架构构建底座<br/>ferro-migrate (正向白名单 is_zte_board / is_zx279133_board)<br/>package/zte/zte-core/Makefile (aarch64 / x86_64 / arm / riscv64)"]
+        MIG["启动迁移与跨架构构建底座<br/>ferro-migrate (正向白名单 is_zte_board / is_zx279133_board)<br/>package/ferro/ferro-core/Makefile (aarch64 / x86_64 / arm / riscv64)"]
     end
 
     subgraph L2["Layer 2: Rust ferro-apid Capability & Telemetry Contract (HTTP-over-UDS /run/ferro/apid.sock)"]
         CAP["BoardCapabilities::detect() & write_json()<br/>GET /api/capabilities<br/>静态板表 + generic_linux() 零代码自动发现"]
         TEL["live_hw 零 Fork 进程内采集器<br/>GET /api/overview · SSE /api/stream<br/>home.{device,cpu,memory,thermal,thermal_sensors[],engines,engines_list[],ports[],wan,internet}"]
         WAN["多上联与网络业务域<br/>GET /api/wan/interfaces · /api/ops/doctor · /api/lab/hwdiag · /api/traffic/npu"]
-        OTA["zte-ota FlashTopology 防砖状态机<br/>9 类分区拓扑校验 + 内存余量守卫 + 签名验签"]
+        OTA["ferro-ota FlashTopology 防砖状态机<br/>9 类分区拓扑校验 + 内存余量守卫 + 签名验签"]
     end
 
     subgraph L3["Layer 3: Zero-Edit Universal ferro-web Shell (ES2022 零外部依赖)"]
@@ -59,14 +59,14 @@ flowchart TD
 ### 四条不可破坏的架构不变量
 
 1. **正向白名单，杜绝负向排除**：
-   - `ferro-migrate`（`package/zte/zte-rs/crates/ferro-migrate/src/env.rs`）对中兴专属调优（`br-lan vlan_filtering='0'`、`cpufreq maxfreq=1200000`、`96-g100-conntrack.conf`、`flow_offloading_hw='1'`、`packet_steering='0'`）一律采用 `env.is_zte_board()` / `env.is_zx279133_board()` **正向白名单**；
+   - `ferro-migrate`（`package/ferro/ferro-rs/crates/ferro-migrate/src/env.rs`）对中兴专属调优（`br-lan vlan_filtering='0'`、`cpufreq maxfreq=1200000`、`96-g100-conntrack.conf`、`flow_offloading_hw='1'`、`packet_steering='0'`）一律采用 `env.is_zte_board()` / `env.is_zx279133_board()` **正向白名单**；
    - `ferro-apid/src/server.rs` 仅在 `snap.board.is_zte()` 为真时采集 `npu_live` / `wifi7_live` / `lowlat_live` / `sqm_live`，确保非中兴平台零子进程 fork 污染。
 2. **未知新板默认走通用 Linux HAL，绝不伪装成光猫**：
-   - `BoardCapabilities::detect()`（`package/zte/zte-rs/crates/ferro-apid/src/snapshot.rs`）对未收录的任意新硬件自动回落至 `BoardCapabilities::generic_linux()`，实时探测型号、CPU 核数与最高主频、非 CMA 内存、物理网卡、IEEE 802.11 PHY 和密码学指令集，设 `soc_family: "generic_linux"`、`npu_backend: "software_flowtable"`、`hw_rate_slots_max: 0`。
+   - `BoardCapabilities::detect()`（`package/ferro/ferro-rs/crates/ferro-apid/src/snapshot.rs`）对未收录的任意新硬件自动回落至 `BoardCapabilities::generic_linux()`，实时探测型号、CPU 核数与最高主频、非 CMA 内存、物理网卡、IEEE 802.11 PHY 和密码学指令集，设 `soc_family: "generic_linux"`、`npu_backend: "software_flowtable"`、`hw_rate_slots_max: 0`。
 3. **增量兼容（Additive-Only）演进**：
    - `home.engines_list[]` 与旧对象 `home.engines.{npu,woe,sec}` 同级共存；`home.thermal_sensors[]` 与旧对象 `home.thermal.{soc_c,wifi5_c,wifi24_c,optical_c}` 同级共存；`/api/capabilities` 保留全部历史键并增量补充布尔能力位，保证既有 OpenAPI 与全部单测零回归。
 4. **前端能力门控单一真相源**：
-   - 视图层禁止裸写 `caps.has_npu !== false`（防止缺失字段因 `undefined !== false` 被误判为 `true`），全部统一经由 `package/zte/ferro-web/src/lib/caps.js` 解析。
+   - 视图层禁止裸写 `caps.has_npu !== false`（防止缺失字段因 `undefined !== false` 被误判为 `true`），全部统一经由 `package/ferro/ferro-web/src/lib/caps.js` 解析。
 
 ---
 
@@ -76,7 +76,7 @@ flowchart TD
 
 ### 2.1 `GET /api/capabilities`（板级能力矩阵）
 
-源码真源：[`package/zte/zte-rs/crates/ferro-apid/src/snapshot.rs`](../../package/zte/zte-rs/crates/ferro-apid/src/snapshot.rs) (`BoardCapabilities::write_json`)。
+源码真源：[`package/ferro/ferro-rs/crates/ferro-apid/src/snapshot.rs`](../../package/ferro/ferro-rs/crates/ferro-apid/src/snapshot.rs) (`BoardCapabilities::write_json`)。
 
 | 字段路径 | 类型 | 语义与取值说明 |
 | :--- | :--- | :--- |
@@ -127,7 +127,7 @@ flowchart TD
 
 ### 2.2 `GET /api/overview` -> `home.device`（设备身份与存储）
 
-源码真源：[`package/zte/zte-rs/crates/ferro-apid/src/live_hw/home.rs`](../../package/zte/zte-rs/crates/ferro-apid/src/live_hw/home.rs) & [`live_hw/system.rs`](../../package/zte/zte-rs/crates/ferro-apid/src/live_hw/system.rs)。
+源码真源：[`package/ferro/ferro-rs/crates/ferro-apid/src/live_hw/home.rs`](../../package/ferro/ferro-rs/crates/ferro-apid/src/live_hw/home.rs) & [`live_hw/system.rs`](../../package/ferro/ferro-rs/crates/ferro-apid/src/live_hw/system.rs)。
 
 | 字段 | 类型 | 语义与数据来源 |
 | :--- | :--- | :--- |
@@ -142,7 +142,7 @@ flowchart TD
 
 ### 2.3 `GET /api/overview` -> `home.cpu`（1–128 核自适应多核遥测）
 
-源码真源：[`live_hw/system.rs`](../../package/zte/zte-rs/crates/ferro-apid/src/live_hw/system.rs) (`CpuSampleState::update_from_stat` / `read_cpu_freq_telemetry_in`) & [`live_hw/home.rs`](../../package/zte/zte-rs/crates/ferro-apid/src/live_hw/home.rs) (`write_home_cpu_json_with_model`)。
+源码真源：[`live_hw/system.rs`](../../package/ferro/ferro-rs/crates/ferro-apid/src/live_hw/system.rs) (`CpuSampleState::update_from_stat` / `read_cpu_freq_telemetry_in`) & [`live_hw/home.rs`](../../package/ferro/ferro-rs/crates/ferro-apid/src/live_hw/home.rs) (`write_home_cpu_json_with_model`)。
 
 | 字段 | 类型 | 语义与实现说明 |
 | :--- | :--- | :--- |
@@ -157,7 +157,7 @@ flowchart TD
 | `total_pct` / `usr_pct` / `sys_pct` / `irq_pct` / `sirq_pct` | `u64` | 总占用、用户态、内核态、硬中断、软中断占比（`0..=100`） |
 | `load1` / `load5` / `load15` | `string` | `/proc/loadavg` 1/5/15 分钟系统负载字符串 |
 
-> **前端多核自适应规则**（[`package/zte/ferro-web/src/views/overview/sys-selectors.js`](../../package/zte/ferro-web/src/views/overview/sys-selectors.js) & [`hardware.js`](../../package/zte/ferro-web/src/views/overview/hardware.js)）：
+> **前端多核自适应规则**（[`package/ferro/ferro-web/src/views/overview/sys-selectors.js`](../../package/ferro/ferro-web/src/views/overview/sys-selectors.js) & [`hardware.js`](../../package/ferro/ferro-web/src/views/overview/hardware.js)）：
 > 前端从 `home.cpu.{core_count, per_core_pct[], per_core_khz[], max_khz}` 合成结构化核心数组 `cores: [{ id, pct, rawPct, khz, mhz }]` 并按 `cur/max` 计算满频等效占用：
 > - **`1–2` 核**：双列条形布局（`data-layout="dual"`）；
 > - **`3–4` 核**：四核紧凑网格布局（`data-layout="quad"`）；
@@ -167,7 +167,7 @@ flowchart TD
 
 ### 2.4 `GET /api/overview` -> `home.engines_list[]`（厂商中立加速引擎数组）
 
-源码真源：[`live_hw/home.rs`](../../package/zte/zte-rs/crates/ferro-apid/src/live_hw/home.rs) (`build_engines_list_for_board` & `write_engines_list_json`)。旧对象 `home.engines.{npu,woe,sec}` 完整保留以确保既有单测零破坏。
+源码真源：[`live_hw/home.rs`](../../package/ferro/ferro-rs/crates/ferro-apid/src/live_hw/home.rs) (`build_engines_list_for_board` & `write_engines_list_json`)。旧对象 `home.engines.{npu,woe,sec}` 完整保留以确保既有单测零破坏。
 
 | 字段 | 类型 | 语义说明 |
 | :--- | :--- | :--- |
@@ -197,7 +197,7 @@ flowchart TD
 
 ### 2.5 `GET /api/overview` -> `home.ports[]`（动态物理端口矩阵）
 
-源码真源：[`live_hw/home.rs`](../../package/zte/zte-rs/crates/ferro-apid/src/live_hw/home.rs) (`collect_sysfs_ports` / `discover_home_ports_in` / `enrich_sysfs_ports_rates_and_roles`) & [`snapshot.rs`](../../package/zte/zte-rs/crates/ferro-apid/src/snapshot.rs) (`discover_physical_nics` / `infer_driver_max_mbps`)。
+源码真源：[`live_hw/home.rs`](../../package/ferro/ferro-rs/crates/ferro-apid/src/live_hw/home.rs) (`collect_sysfs_ports` / `discover_home_ports_in` / `enrich_sysfs_ports_rates_and_roles`) & [`snapshot.rs`](../../package/ferro/ferro-rs/crates/ferro-apid/src/snapshot.rs) (`discover_physical_nics` / `infer_driver_max_mbps`)。
 
 | 字段 | 类型 | 语义说明 |
 | :--- | :--- | :--- |
@@ -221,7 +221,7 @@ flowchart TD
 
 ### 2.6 `GET /api/overview` -> `home.thermal_sensors[]`（动态温度传感器数组）
 
-源码真源：[`live_hw/system.rs`](../../package/zte/zte-rs/crates/ferro-apid/src/live_hw/system.rs) (`collect_thermal_sensors_in`) & [`live_hw/home.rs`](../../package/zte/zte-rs/crates/ferro-apid/src/live_hw/home.rs) (`write_thermal_sensors_json`)。旧对象 `home.thermal.{soc_c,wifi5_c,wifi24_c,optical_c}` 保留兼容。
+源码真源：[`live_hw/system.rs`](../../package/ferro/ferro-rs/crates/ferro-apid/src/live_hw/system.rs) (`collect_thermal_sensors_in`) & [`live_hw/home.rs`](../../package/ferro/ferro-rs/crates/ferro-apid/src/live_hw/home.rs) (`write_thermal_sensors_json`)。旧对象 `home.thermal.{soc_c,wifi5_c,wifi24_c,optical_c}` 保留兼容。
 
 | 字段 | 类型 | 语义说明 |
 | :--- | :--- | :--- |
@@ -249,7 +249,7 @@ FerroOS 采用**双端点互补契约**表达单/多上联状态（前端 `pickA
    - `home.internet`：`{ up, reason, wan_known, wan_up, pon_online, bridge_mode }`
      - `reason` 枚举：`"ok"` \| `"bridge"` \| `"bridge_down"` \| `"wan_down"` \| `"pon_offline"`（当 `board.has_pon == false` 时，断网原因绝不返回 `"pon_offline"`，统一返回 `"wan_down"`）。
 2. **多线逻辑上联列表（`GET /api/wan/interfaces` -> `interfaces[]`）**：
-   - 源码真源：[`package/zte/zte-rs/crates/ferro-apid/src/domains_net/wan/interfaces_get.rs`](../../package/zte/zte-rs/crates/ferro-apid/src/domains_net/wan/interfaces_get.rs)。
+   - 源码真源：[`package/ferro/ferro-rs/crates/ferro-apid/src/domains_net/wan/interfaces_get.rs`](../../package/ferro/ferro-rs/crates/ferro-apid/src/domains_net/wan/interfaces_get.rs)。
    - 每条上联对象包含：`name`（如 `wan`, `wan2`, `wan3`, `wan6`）、`proto`（`pppoe`/`dhcp`/`static`/`dhcpv6`）、`device`（L3 实时口如 `pppoe-wan` / `eth0`）、`config_device`（底层物理口如 `eth0` / `lan1` / `pon.100`）、`zone`、**`up`**、`pending`、`errors[]`、`ipaddr`、`ipv6addr`、`ipv6_pd`、`ipv6_prefixes[]`、`gateway`、`operstate`、`uptime`、`carrier`、`mtu`、`mac`、`rx_bytes`、`tx_bytes`、`dns_servers[]`、`metric`、`weight`。
    - 前端 `sys-selectors.js`（`pickAllWanSnapshots` + `aggregateMultiWanTraffic`）与 `lib/link-state.js`（已兼容 `wan*`/`lan*`/`eth*`/`en[opsx]*`/`sfp*`）据此自动渲染桌面折叠多 WAN 摘要条、手机端 `<details class="ov-mob-wan-row">` 列表与多物理口汇总速率。
 
@@ -278,7 +278,7 @@ FerroOS 采用**双端点互补契约**表达单/多上联状态（前端 `pickA
 
 ### 3.2 前端 Zero-Edit 自动裁剪矩阵（全站桌面 + 移动端 `390×844`）
 
-全部门控规则均由 [`package/zte/ferro-web/src/lib/caps.js`](../../package/zte/ferro-web/src/lib/caps.js) 与 [`router.js`](../../package/zte/ferro-web/src/lib/router.js) 驱动，无需为新硬件改写任何前端组件：
+全部门控规则均由 [`package/ferro/ferro-web/src/lib/caps.js`](../../package/ferro/ferro-web/src/lib/caps.js) 与 [`router.js`](../../package/ferro/ferro-web/src/lib/router.js) 驱动，无需为新硬件改写任何前端组件：
 
 | 功能域 / 组件 | 旗舰全光猫 (A) | 通用 Wi-Fi 7 硬路由 (B) | 多核纯有线 x86_64 软路由 (C) |
 | :--- | :--- | :--- | :--- |
@@ -304,7 +304,7 @@ FerroOS 采用**双端点互补契约**表达单/多上联状态（前端 `pickA
 
 1. **准备 OpenWrt defconfig**：复制一份最接近架构的模板（如 [`configs/ferroos-x86-64.defconfig`](../../configs/ferroos-x86-64.defconfig) 或 [`configs/ferroos-nanopi-r6s.defconfig`](../../configs/ferroos-nanopi-r6s.defconfig)），替换 `CONFIG_TARGET_*` 与网卡/无线驱动 `kmod-*`，保留核心组合：
    ```makefile
-   CONFIG_PACKAGE_zte-core=y
+   CONFIG_PACKAGE_ferro-core=y
    CONFIG_PACKAGE_ferro-web=y
    CONFIG_PACKAGE_ferro-ipsec-gw=y
    CONFIG_PACKAGE_uhttpd=y
@@ -313,8 +313,8 @@ FerroOS 采用**双端点互补契约**表达单/多上联状态（前端 `pickA
    CONFIG_PACKAGE_kmod-sched-cake=y
    # CONFIG_PACKAGE_luci is not set
    ```
-2. **引入本地 `ferroos` feed 并编译**（`package/zte/zte-core/Makefile` 已原生支持 `aarch64` / `x86_64` / `arm` / `riscv64`，且仅在 `CONFIG_TARGET_zte_zx279133=y` 时禁用 ARMv8-CE）：
-   - 将 `package/zte/{zte-core,zte-rs,ferro-web,ferro-ipsec-gw,ddns-scripts-alidns}` 软链到 OpenWrt `feeds.conf` 的 `src-link ferroos`；
+2. **引入本地 `ferroos` feed 并编译**（`package/ferro/ferro-core/Makefile` 已原生支持 `aarch64` / `x86_64` / `arm` / `riscv64`，且仅在 `CONFIG_TARGET_zte_zx279133=y` 时禁用 ARMv8-CE）：
+   - 将 `package/ferro/{ferro-core,ferro-rs,ferro-web,ferro-ipsec-gw,ddns-scripts-alidns,usteer}` 软链到 OpenWrt `feeds.conf` 的 `src-link ferroos`；
    - 安装对应 Rust musl 目标（`rustup target add <triple>`）并传入 40 位十六进制 `ZWRT_BUILD_ID` 执行 `make`。
 3. **开箱自动生效**：
    - `ferro-migrate` 识别为非 ZTE 板卡，自动跳过所有 ZTE 专属配置，默认开启 `flow_offloading='1'`（不误写 `flow_offloading_hw`、不锁频、不改 DSA `vlan_filtering`）；
@@ -330,28 +330,28 @@ FerroOS 采用**双端点互补契约**表达单/多上联状态（前端 `pickA
 #### Step 1：新增编译配置与构建入口
 - 在 `configs/` 新增 `configs/ferroos-<board>.defconfig`（参考 [`configs/ferroos-bpi-r4.defconfig`](../../configs/ferroos-bpi-r4.defconfig) / [`configs/ferroos-x86-64.defconfig`](../../configs/ferroos-x86-64.defconfig)）；
 - 如属全新 SoC 家族，在 [`tools/multi-board/`](../../tools/multi-board/) 复用或新增构建脚本（参考 `build-filogic.sh` / `build-rockchip.sh` / `build-x86-64.sh`）；
-- 确保目标架构对应 Rust musl target 已在 [`package/zte/zte-core/Makefile`](../../package/zte/zte-core/Makefile) 中声明（当前已覆盖 `x86_64-unknown-linux-musl`、`aarch64-unknown-linux-musl`、`armv7-unknown-linux-musleabi[hf]`、`arm-unknown-linux-musleabi[hf]`、`riscv64gc-unknown-linux-musl`）。
+- 确保目标架构对应 Rust musl target 已在 [`package/ferro/ferro-core/Makefile`](../../package/ferro/ferro-core/Makefile) 中声明（当前已覆盖 `x86_64-unknown-linux-musl`、`aarch64-unknown-linux-musl`、`armv7-unknown-linux-musleabi[hf]`、`arm-unknown-linux-musleabi[hf]`、`riscv64gc-unknown-linux-musl`）。
 
 #### Step 2：注册板级能力画像（`ferro-apid`）
-1. 在 [`package/zte/zte-rs/crates/ferro-apid/src/snapshot.rs`](../../package/zte/zte-rs/crates/ferro-apid/src/snapshot.rs)：
+1. 在 [`package/ferro/ferro-rs/crates/ferro-apid/src/snapshot.rs`](../../package/ferro/ferro-rs/crates/ferro-apid/src/snapshot.rs)：
    - 新增板卡构造器（如 `pub fn my_board() -> Self`），精确声明 `board_id`, `compatible`, `model`, `soc_family`, `soc_model`, `target`, `arch`, `compat_version`, `flash_topology`, `npu_backend`, `crypto_backend`, `has_pon`, `has_fttr`, `has_wifi`, `wifi_driver`, `wifi_mlo_supported`, `hw_rate_slots_max`, `ports`；
    - 在 `BoardCapabilities::detect()` 的 `compatible` 匹配分支中注册新板（同时在 `capability_rev_u16()` 分配唯一短指纹 ID）；
    - 如使用了尚未收录的 2.5G/5G/10G 网卡驱动，可在 `infer_driver_max_mbps()` 补充驱动名映射。
-2. 在 [`package/zte/zte-rs/crates/ferro-apid/src/live_hw/system.rs`](../../package/zte/zte-rs/crates/ferro-apid/src/live_hw/system.rs)：
+2. 在 [`package/ferro/ferro-rs/crates/ferro-apid/src/live_hw/system.rs`](../../package/ferro/ferro-rs/crates/ferro-apid/src/live_hw/system.rs)：
    - 在 `read_device_compat_and_model_in()` 注册友好型号显示名（若 `/tmp/sysinfo/model` 或 `/etc/board.json` 已提供清晰名称，也可直接复用通用探测链）。
-3. *(仅限 ZTE / Realtek Taurus 光猫需要硬件 GPIO/I2C/OPP 硬约束时)*：同步在 [`package/zte/zte-rs/crates/zte-hal/src/boards.rs`](../../package/zte/zte-rs/crates/zte-hal/src/boards.rs) 新增 `BoardProfile`。
+3. *(仅限 ZTE / Realtek Taurus 光猫需要硬件 GPIO/I2C/OPP 硬约束时)*：同步在 [`package/ferro/ferro-rs/crates/ferro-hal/src/boards.rs`](../../package/ferro/ferro-rs/crates/ferro-hal/src/boards.rs) 新增 `BoardProfile`。
 
 #### Step 3：对接可选硬件加速引擎与专有传感器
-1. **加速引擎芯片**：在 [`package/zte/zte-rs/crates/ferro-apid/src/live_hw/home.rs`](../../package/zte/zte-rs/crates/ferro-apid/src/live_hw/home.rs) 的 `build_engines_list_for_board()` 中为新 `npu_backend`（如 Qualcomm NSS/PPE 或 Broadcom Runner）新增分支，按 §2.4 的 14 字段 `EngineChipItem` 输出即可自动在首页与资源页渲染，前端无需新增任何代码；
-2. **温度传感器**：若新板驱动暴露标准 `/sys/class/hwmon/hwmon*` 或 `/sys/class/thermal/thermal_zone*` 节点，通常无需改代码；若无线/光模块驱动名不在现行白名单中，在 [`live_hw/system.rs`](../../package/zte/zte-rs/crates/ferro-apid/src/live_hw/system.rs) `collect_thermal_sensors_in()` 追加驱动前缀匹配即可；
+1. **加速引擎芯片**：在 [`package/ferro/ferro-rs/crates/ferro-apid/src/live_hw/home.rs`](../../package/ferro/ferro-rs/crates/ferro-apid/src/live_hw/home.rs) 的 `build_engines_list_for_board()` 中为新 `npu_backend`（如 Qualcomm NSS/PPE 或 Broadcom Runner）新增分支，按 §2.4 的 14 字段 `EngineChipItem` 输出即可自动在首页与资源页渲染，前端无需新增任何代码；
+2. **温度传感器**：若新板驱动暴露标准 `/sys/class/hwmon/hwmon*` 或 `/sys/class/thermal/thermal_zone*` 节点，通常无需改代码；若无线/光模块驱动名不在现行白名单中，在 [`live_hw/system.rs`](../../package/ferro/ferro-rs/crates/ferro-apid/src/live_hw/system.rs) `collect_thermal_sensors_in()` 追加驱动前缀匹配即可；
 3. **硬件卸载健康度**：确保 `BoardCapabilities::has_hw_offload()` / `has_npu()` 语义准确，必要时在 `snapshot.rs::TruthSnapshot::collect()`、`domains_ops/lab.rs` 与 `domains_ops/npu.rs` 接入硬件计数源（避免 `hw_offload == 0` 误触发降级告警）。
 
 #### Step 4：确认启动迁移安全边界（`ferro-migrate`）
-- 检查 [`package/zte/zte-rs/crates/ferro-migrate/src/env.rs`](../../package/zte/zte-rs/crates/ferro-migrate/src/env.rs)：由于所有 ZTE 专属配置均受正向白名单 `is_zte_board()` / `is_zx279133_board()` 保护，**绝大多数新非中兴板卡无需修改 `ferro-migrate`**；
+- 检查 [`package/ferro/ferro-rs/crates/ferro-migrate/src/env.rs`](../../package/ferro/ferro-rs/crates/ferro-migrate/src/env.rs)：由于所有 ZTE 专属配置均受正向白名单 `is_zte_board()` / `is_zx279133_board()` 保护，**绝大多数新非中兴板卡无需修改 `ferro-migrate`**；
 - 仅当新板需要在首次开机执行特定硬件初始化（如特殊无线模块参数或自定义默认配置）时，在 `env.rs` 新增板卡识别方法并在 `steps.rs` 增加显式正向白名单步骤，同时在 `ferro-migrate/src/tests.rs` 补充隔离单测。
 
-#### Step 5：配置 OTA 防砖规则与多板清单（`zte-ota`）
-1. 在 [`package/zte/zte-rs/crates/zte-ota/src/board.rs`](../../package/zte/zte-rs/crates/zte-ota/src/board.rs)：
+#### Step 5：配置 OTA 防砖规则与多板清单（`ferro-ota`）
+1. 在 [`package/ferro/ferro-rs/crates/ferro-ota/src/board.rs`](../../package/ferro/ferro-rs/crates/ferro-ota/src/board.rs)：
    - 在 `normalize_board()` 与 `board_display_label()` 注册规范 `compatible` 映射与别名归一化；
    - 在 `detect_device()` 绑定正确的 `FlashTopology`（如下表）与 `compat_version`；若同一硬件存在不兼容的分区变体（如原厂布局 vs U-Boot Mod），**必须分配独立 `compatible` 严防混刷**。
 
@@ -368,7 +368,7 @@ FerroOS 采用**双端点互补契约**表达单/多上联状态（前端 `pickA
 | `unsupported` | 未识别/高危分区布局 | *(全部拒绝)* | 拒绝 OTA 刷写 |
 
 2. 在 [`tools/multi-board/gen-multi-ota-manifest.py`](../../tools/multi-board/gen-multi-ota-manifest.py) 注册新板卡发行清单校验条目，并在 [`docs/SUPPORTED_DEVICES.md`](../SUPPORTED_DEVICES.md) 登记设备状态与防砖红线。
-3. **前端本地刷机自动适配**：[`package/zte/ferro-web/src/views/system/ota-local.js`](../../package/zte/ferro-web/src/views/system/ota-local.js) 已根据 `ota.flash_topology || caps.flash_topology` 自动放行对应后缀（`fitblk_single_ubi` 仅 `.itb`、`fit_sysupgrade` 为 `.itb` / `.bin`、`block_image_*` 为 `.img.gz` / `.img` / `.bin`、其余为 `.bin`），并全局拦截含 `transit` 的过渡引导镜像，无需改动前端代码。
+3. **前端本地刷机自动适配**：[`package/ferro/ferro-web/src/views/system/ota-local.js`](../../package/ferro/ferro-web/src/views/system/ota-local.js) 已根据 `ota.flash_topology || caps.flash_topology` 自动放行对应后缀（`fitblk_single_ubi` 仅 `.itb`、`fit_sysupgrade` 为 `.itb` / `.bin`、`block_image_*` 为 `.img.gz` / `.img` / `.bin`、其余为 `.bin`），并全局拦截含 `transit` 的过渡引导镜像，无需改动前端代码。
 
 #### Step 6：执行全栈验证门禁命令（PR 合入前必须 100% 绿灯）
 
@@ -376,17 +376,17 @@ FerroOS 采用**双端点互补契约**表达单/多上联状态（前端 `pickA
 
 ```bash
 # 1. Rust 后端零警告编译检查与核心 Crate 全量单测（含跨平台 HAL、OTA 与迁移隔离）
-(cd package/zte/zte-rs && \
-  RUSTFLAGS="-D warnings" cargo check -p ferro-apid -p ferro-mesh -p ferro-migrate -p zte-ota --tests --offline --locked && \
-  cargo test -p ferro-apid -p ferro-mesh -p ferro-migrate -p zte-ota --offline --locked)
+(cd package/ferro/ferro-rs && \
+  RUSTFLAGS="-D warnings" cargo check -p ferro-apid -p ferro-mesh -p ferro-migrate -p ferro-ota --tests --offline --locked && \
+  cargo test -p ferro-apid -p ferro-mesh -p ferro-migrate -p ferro-ota --offline --locked)
 
-# 2. 生产多合一二进制 zte-core-bin 零警告编译验证
-(cd package/zte/zte-rs && \
-  RUSTFLAGS="-D warnings" cargo build -p zte-core-bin --no-default-features --features production,ferro-api --offline --locked)
+# 2. 生产多合一二进制 ferro-core-bin 零警告编译验证
+(cd package/ferro/ferro-rs && \
+  RUSTFLAGS="-D warnings" cargo build -p ferro-core-bin --no-default-features --features production,ferro-api --offline --locked)
 
 # 3. 前端构建产物一致性 + 全量 UI / 能力门控 / 设计棘轮 Gate a-f 单测
-node package/zte/ferro-web/scripts/build.mjs
-node --test tests/ui/*.mjs package/zte/ferro-web/tests/*.test.mjs tests/ferroos/test_*.mjs
+node package/ferro/ferro-web/scripts/build.mjs
+node --test tests/ui/*.mjs package/ferro/ferro-web/tests/*.test.mjs tests/ferroos/test_*.mjs
 
 # 4. OpenAPI / 路由表 / 零 AI-MCP / 多板 OTA 清单自动化门禁
 python3 -m unittest \

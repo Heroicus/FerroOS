@@ -2,7 +2,7 @@
 include $(TOPDIR)/rules.mk
 
 LUCI_TITLE:=LuCI Support for ZTE ZX279133 Native PON v4.0 (SHM & Precision UI)
-LUCI_DEPENDS:=+luci-base +zte-pon-runtime +zte-pon-tools +zte-core +kmod-macvlan
+LUCI_DEPENDS:=+luci-base +zte-pon-runtime +zte-pon-tools +ferro-core +kmod-macvlan
 LUCI_PKGARCH:=all
 
 PKG_NAME:=luci-app-zte-pon
@@ -38,7 +38,7 @@ define Package/zte-pon-runtime
   SECTION:=utils
   CATEGORY:=Utilities
   TITLE:=ZTE ZX279133 Headless PON Multi-Dial & Mini-OLT Runtime (zero LuCI)
-  DEPENDS:=+zte-pon-core +zte-core +kmod-macvlan
+  DEPENDS:=+zte-pon-core +ferro-core +kmod-macvlan
   PKGARCH:=all
 endef
 
@@ -58,7 +58,7 @@ define Package/zte-pon-runtime/install
 	$(INSTALL_CONF) ./root/etc/config/multidial $(1)/etc/config/multidial
 	$(INSTALL_CONF) ./root/etc/config/zwrt-olt $(1)/etc/config/zwrt-olt
 	$(INSTALL_BIN) ./root/etc/init.d/zwrt-olt $(1)/etc/init.d/zwrt-olt
-	$(LN) zte-core $(1)/usr/sbin/zte-pon-mgr
+	$(LN) ferro-core $(1)/usr/sbin/zte-pon-mgr
 endef
 
 $(eval $(call BuildPackage,zte-pon-runtime))

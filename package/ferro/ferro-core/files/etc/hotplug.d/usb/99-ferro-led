@@ -1,0 +1,11 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# Refresh panel USB LED on physical USB device hotplug (zero polling).
+[ "${DEVTYPE:-}" = "usb_device" ] || exit 0
+case "${ACTION:-}" in
+	add|remove) ;;
+	*) exit 0 ;;
+esac
+[ -e /var/run/ferro-led.off ] && exit 0
+[ -x /etc/init.d/ferro-led ] || exit 0
+/etc/init.d/ferro-led sync >/dev/null 2>&1 || true

@@ -24,7 +24,7 @@ WIFI_DEVICE_SCHEMA = (
     ROOT
     / "package/network/config/wifi-scripts/files-ucode/usr/share/schema/wireless.wifi-device.json"
 )
-FERRO_MIGRATE_WIFI = ROOT / "package/zte/zte-rs/crates/ferro-migrate/src/wifi.rs"
+FERRO_MIGRATE_WIFI = ROOT / "package/ferro/ferro-rs/crates/ferro-migrate/src/wifi.rs"
 MRU_HELPER = ROOT / "package/zte/luci-app-zte-sqm/root/usr/sbin/zte-mru"
 
 

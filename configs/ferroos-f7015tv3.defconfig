@@ -3,7 +3,7 @@
 # Hardware: ZX279133 (2x Cortex-A53 @ 1200 MHz), 512 MiB DDR, 256 MiB SPI-NAND
 #           (16 MiB kernel @ 0x00900000 + 230 MiB shared UBI @ 0x01900000),
 #           RTL8221B 2.5GbE (lan1) + 3x 1GbE (lan2..lan4) + GN28L97 XG-PON BOSA.
-# Stack:    Pure FerroOS native control plane (zte-core, ferro-web, ferro-ipsec-gw,
+# Stack:    Pure FerroOS native control plane (ferro-core, ferro-web, ferro-ipsec-gw,
 #           zte-ota), zero LuCI, zero Wi-Fi/Mesh/Roaming, zero FTTR, zero USB NAS bloat.
 
 CONFIG_TARGET_zte=y
@@ -26,7 +26,7 @@ CONFIG_KERNEL_ZRAM_DEF_COMP_LZ4=y
 # --- Pure FerroOS 6.2.0 Wired-Only Native Stack (Zero LuCI / Zero iStoreOS) ---
 CONFIG_PACKAGE_ferro-base-defaults=y
 CONFIG_PACKAGE_ferro-web=y
-CONFIG_PACKAGE_zte-core=y
+CONFIG_PACKAGE_ferro-core=y
 CONFIG_PACKAGE_ferro-ipsec-gw=y
 CONFIG_PACKAGE_rpcd=y
 CONFIG_PACKAGE_zte-pon-core=y

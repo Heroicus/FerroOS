@@ -8,8 +8,8 @@ import unittest
 ROOT = Path(__file__).resolve().parents[2]
 PKG = ROOT / 'package'
 HOSTAPD = PKG / 'network/services/hostapd/patches/804-mld-legacy-roam.patch'
-FERRO_ROAM = PKG / 'zte/zte-rs/crates/ferro-roam'
-ZTE_RS_MANIFEST = PKG / 'zte/zte-rs/Cargo.toml'
+FERRO_ROAM = PKG / 'ferro/ferro-rs/crates/ferro-roam'
+ZTE_RS_MANIFEST = PKG / 'ferro/ferro-rs/Cargo.toml'
 
 
 def additions(patch, name):

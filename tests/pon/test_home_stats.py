@@ -10,13 +10,13 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
 C = ROOT / 'package/zte/zte-pon-tools'
-R = ROOT / 'package/zte/zte-rs/crates'
+R = ROOT / 'package/ferro/ferro-rs/crates'
 
 
 class HomeStatistics(unittest.TestCase):
     def test_layout_every_offset(self):
         header = (C / 'src/zte_pon_shm.h').read_text()
-        rust = (R / 'zte-sys/src/uapi_shm.rs').read_text()
+        rust = (R / 'ferro-sys/src/uapi_shm.rs').read_text()
         c = re.findall(r'SHM_OFFSET\((\w+), (\w+), (\d+)\);', header)
         rs = re.findall(r'offset_of!\((\w+), (\w+)\) == (\d+)', rust)
         self.assertEqual(len(c), 225)

@@ -11,10 +11,10 @@ import sys
 
 ROOT = Path(__file__).resolve().parents[2]
 ZTE = ROOT / 'target/linux/zte'
-LEGACY_CORE_SRC = ROOT / 'package/zte/zte-core/src'
-ZTE_RS_MANIFEST = ROOT / 'package/zte/zte-rs/Cargo.toml'
-WAN_PORTS_RS = ROOT / 'package/zte/zte-rs/crates/zte-npu-ctl/src/wan_ports.rs'
-SQM_TOPOLOGY_RS = ROOT / 'package/zte/zte-rs/crates/zte-sqm-ctl/src/topology.rs'
+LEGACY_CORE_SRC = ROOT / 'package/ferro/ferro-core/src'
+ZTE_RS_MANIFEST = ROOT / 'package/ferro/ferro-rs/Cargo.toml'
+WAN_PORTS_RS = ROOT / 'package/ferro/ferro-rs/crates/zte-npu-ctl/src/wan_ports.rs'
+SQM_TOPOLOGY_RS = ROOT / 'package/ferro/ferro-rs/crates/zte-sqm-ctl/src/topology.rs'
 NPPT = 'proc/device-tree/soc/ethernet@19000000/'
 
 sys.path.insert(0, str(ROOT / 'tests'))

@@ -1,0 +1,13 @@
+[package]
+name = "ferro-netd"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+ferro-common = { path = "../ferro-common" }
+ferro-sys = { path = "../ferro-sys" }
+
+[features]
+default = []
+platform-zte = ["ferro-sys/platform-zte"]

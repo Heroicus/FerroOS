@@ -10,7 +10,7 @@
 FERROOS_TAURUS_COMMON_PACKAGES := \
 	fitblk ubi-utils nand-utils uboot-envtools omcproxy \
 	rtl9617c-pon-control rtl9617c-pe-offload kmod-rtl9617c-pe \
-	zte-core ferro-web ferro-ipsec-gw
+	ferro-core ferro-web ferro-ipsec-gw
 
 FERROOS_TAURUS_WIFI6_PACKAGES := \
 	wpad-mbedtls kmod-rtw89-8852ce kmod-rtw89-8192xbe \

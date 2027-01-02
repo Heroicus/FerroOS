@@ -1,0 +1,68 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/ferro-sys",
+    "crates/ferro-common",
+    "crates/ferro-upgrade",
+    "crates/ferro-migrate",
+    "crates/ferro-pkg-restore",
+    "crates/ferro-ipsec",
+    "crates/ferro-npu-proxy",
+    "crates/ferro-gate",
+    "crates/ferro-ops",
+    "crates/ferro-wifi-ctl",
+    "crates/ferro-roam",
+    "crates/ferro-mesh",
+    "crates/ferro-fttr",
+    "crates/ferro-hal",
+    "crates/ferro-flight",
+    "crates/ferro-netd",
+    "crates/ferro-fw",
+    "crates/zwrt-olt",
+    "crates/ferro-apid",
+    "crates/ferro-ota",
+    "crates/zte-sqm-helpers",
+    "crates/zte-npu-ctl",
+    "crates/zte-sqm-engine",
+    "crates/zte-sqm-ctl",
+    "crates/zte-hw-utils",
+    "crates/ferro-iptv",
+    "crates/zte-pon-core",
+    "crates/zte-pon-omci",
+    "crates/zte-pon-mgr",
+    "crates/ferro-core-bin",
+]
+
+[workspace.package]
+version = "3.3.1"
+edition = "2021"
+license = "GPL-2.0-only"
+
+[workspace.dependencies]
+ferro-common = { path = "crates/ferro-common" }
+ferro-upgrade = { path = "crates/ferro-upgrade" }
+ferro-migrate = { path = "crates/ferro-migrate" }
+ferro-pkg-restore = { path = "crates/ferro-pkg-restore" }
+ferro-ipsec = { path = "crates/ferro-ipsec" }
+ferro-npu-proxy = { path = "crates/ferro-npu-proxy" }
+ferro-gate = { path = "crates/ferro-gate" }
+ferro-ops = { path = "crates/ferro-ops" }
+
+[profile.release]
+opt-level = "z"
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"
+overflow-checks = false
+
+# Hot runtime crates tuned at opt-level = "s" for better Cortex-A53 branch/loop
+# scheduling while keeping the rest of the workspace compact at opt-level = "z".
+[profile.release.package.zte-sqm-engine]
+opt-level = "s"
+
+[profile.release.package.ferro-apid]
+opt-level = "s"
+
+[profile.release.package.zte-npu-ctl]
+opt-level = "s"

@@ -24,9 +24,9 @@ import tempfile
 import unittest
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
-ZTE_RS = REPO_ROOT / "package" / "zte" / "zte-rs"
+ZTE_RS = REPO_ROOT / "package" / "ferro" / "ferro-rs"
 FERRO_APID = ZTE_RS / "crates" / "ferro-apid"
-ZWRT_FLIGHT = ZTE_RS / "crates" / "zwrt-flight"
+ZWRT_FLIGHT = ZTE_RS / "crates" / "ferro-flight"
 UHTTPD_PATCHES = REPO_ROOT / "package" / "network" / "services" / "uhttpd" / "patches"
 DOCS_FERROOS = REPO_ROOT / "docs" / "ferroos"
 
@@ -106,19 +106,20 @@ class TestZeroAiFourLayerGate(unittest.TestCase):
                 )
 
     def test_layer1_production_build_excludes_mcp_and_agentd(self) -> None:
-        core_makefile = REPO_ROOT / "package" / "zte" / "zte-core" / "Makefile"
+        core_makefile = REPO_ROOT / "package" / "ferro" / "ferro-core" / "Makefile"
         mk_text = core_makefile.read_text(encoding="utf-8")
-        self.assertIn("--no-default-features --features production", mk_text)
+        self.assertIn("FERRO_CORE_FEATURES := production,ferro-api", mk_text)
+        self.assertIn("--no-default-features --features $(FERRO_CORE_FEATURES)", mk_text)
 
-        core_bin_toml = ZTE_RS / "crates" / "zte-core-bin" / "Cargo.toml"
+        core_bin_toml = ZTE_RS / "crates" / "ferro-core-bin" / "Cargo.toml"
         toml_text = core_bin_toml.read_text(encoding="utf-8")
         m = re.search(r"^production\s*=\s*\[(.*?)\]", toml_text, re.MULTILINE)
-        self.assertIsNotNone(m, "zte-core-bin/Cargo.toml must define production feature")
+        self.assertIsNotNone(m, "ferro-core-bin/Cargo.toml must define production feature")
         prod_line = m.group(1)
         self.assertNotIn("zte-mcp", prod_line)
         self.assertNotIn("zte-agentd", prod_line)
 
-        m_ferro = re.search(r"^ferro-api\s*=\s*\[(.*?)\]", toml_text, re.MULTILINE)
+        m_ferro = re.search(r"^ferro-api\s*=\s*\[(.*?)\]", toml_text, re.MULTILINE | re.DOTALL)
         self.assertIsNotNone(m_ferro, "zte-core-bin/Cargo.toml must define orthogonal ferro-api feature")
         ferro_line = m_ferro.group(1)
         self.assertIn("dep:ferro-apid", ferro_line)
@@ -129,7 +130,7 @@ class TestZeroAiFourLayerGate(unittest.TestCase):
                 f"ferro-api feature closure must never pull in {forbidden}",
             )
 
-        applets = (ZTE_RS / "crates" / "zte-core-bin" / "applets.list").read_text(encoding="utf-8")
+        applets = (ZTE_RS / "crates" / "ferro-core-bin" / "applets.list").read_text(encoding="utf-8")
         self.assertIn("ferro-api ferro-apid ferro_apid::run_cli sbin", applets)
 
     # ------------------------------------------------------------------

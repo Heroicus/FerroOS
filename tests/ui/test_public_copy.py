@@ -34,7 +34,11 @@ def public_lines():
                     if not path.suffix and not re.search(r"\b(?:logger|echo|printf|die|warn|log)\b", text):
                         continue
                     yield path, lineno, text
-    for path in (ZTE / "zte-rs/crates/zte-pon-omci/src/ponctl", ZTE / "zte-rs/crates/zte-pon-mgr/src", ZTE / "zte-rs/crates/zte-ota/src"):
+    for path in (
+        REPO / "package/ferro/ferro-rs/crates/zte-pon-omci/src/ponctl",
+        REPO / "package/ferro/ferro-rs/crates/zte-pon-mgr/src",
+        REPO / "package/ferro/ferro-rs/crates/ferro-ota/src",
+    ):
         for source in path.rglob("*.rs"):
             for lineno, raw in enumerate(source.read_text().splitlines(), 1):
                 if re.search(r'"\s*(?:Created|Unbound)|\b(?:println!|push_str|log|logger|kv_str\("(?:message|error)")', raw):
@@ -94,7 +98,7 @@ class PublicCopy(unittest.TestCase):
         for board in ("g100s-17n3", "g100p-17n3-256m", "g100p-17n6"):
             cfg = (REPO / f"configs/{board}-istoreos-25.12.defconfig").read_text()
             self.assertIn("CONFIG_PACKAGE_ferro-web=y", cfg)
-            self.assertIn("CONFIG_PACKAGE_zte-core=y", cfg)
+            self.assertIn("CONFIG_PACKAGE_ferro-core=y", cfg)
             self.assertNotRegex(cfg, r"(?m)^CONFIG_PACKAGE_luci-app-store=[ym]$")
             self.assertNotRegex(cfg, r"(?m)^CONFIG_PACKAGE_(?:luci-app-)?quickstart=[ym]$")
 

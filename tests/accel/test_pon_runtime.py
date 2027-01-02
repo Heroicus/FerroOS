@@ -21,8 +21,8 @@ class OverviewTest(unittest.TestCase):
 
     def test_conntrack(self):
         self.assertFalse((TOOLS / 'src/pon_shm.c').exists())
-        engine = (ROOT / 'package/zte/zte-rs/crates/zte-pon-core/src/pon_shm/engine.rs').read_text()
-        home = (ROOT / 'package/zte/zte-rs/crates/zte-pon-core/src/pon_shm/home.rs').read_text()
+        engine = (ROOT / 'package/ferro/ferro-rs/crates/zte-pon-core/src/pon_shm/engine.rs').read_text()
+        home = (ROOT / 'package/ferro/ferro-rs/crates/zte-pon-core/src/pon_shm/home.rs').read_text()
         rpc = (TOOLS / 'rpcd/rpcd_zte_pon.c').read_text()
         for src in (engine, home):
             self.assertNotIn('nft_fullcone/refcnt', src)

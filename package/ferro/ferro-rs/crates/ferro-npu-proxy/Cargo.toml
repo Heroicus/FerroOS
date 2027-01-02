@@ -1,0 +1,11 @@
+[package]
+name = "ferro-npu-proxy"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "FerroOS zero-CPU NPU hardware VPS tunnel (FOU/GUE UDP + IPv6 4in6) with Clash/Mihomo Split-Brain steering"
+
+[dependencies]
+ferro-common = { path = "../ferro-common" }
+ferro-sys = { path = "../ferro-sys" }
+ferro-fw = { path = "../ferro-fw" }

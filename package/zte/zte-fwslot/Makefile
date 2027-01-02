@@ -12,7 +12,7 @@ define Package/zte-fwslot
   SECTION:=utils
   CATEGORY:=Utilities
   TITLE:=ZTE SR1010 firmware slot flasher & board helpers
-  DEPENDS:=@TARGET_zte +zte-core
+  DEPENDS:=@TARGET_zte +ferro-core
 endef
 
 define Package/zte-fwslot/description
@@ -46,7 +46,7 @@ endef
 
 define Package/zte-fwslot/install
 	$(INSTALL_DIR) $(1)/etc/config $(1)/etc/init.d $(1)/etc/uci-defaults $(1)/usr/sbin
-	$(LN) zte-core $(1)/usr/sbin/zte-fwslot
+	$(LN) ferro-core $(1)/usr/sbin/zte-fwslot
 	$(INSTALL_CONF) ./files/sr1010-netled.config $(1)/etc/config/sr1010-netled
 	$(INSTALL_BIN) ./files/sr1010-netled.init $(1)/etc/init.d/sr1010-netled
 	$(INSTALL_BIN) ./files/99-sr1010-netled $(1)/etc/uci-defaults/99-sr1010-netled

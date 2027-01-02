@@ -59,7 +59,15 @@ g100_prepare_ramfs() {
 	rm -f /tmp/zwrt-upgrade-recovery
 	RAMFS_COPY_BIN="$RAMFS_COPY_BIN mktemp cmp head sha256sum fwtool jsonfilter usign
 		nanddump ubinfo ip nft dropbear dmesg df free ps tr gunzip"
-	if [ -x /rom/usr/sbin/zte-core ]; then
+	if [ -x /rom/usr/sbin/ferro-core ] && [ ! -L /rom/usr/sbin/ferro-core ]; then
+		if [ "$RAM_ROOT" = /tmp/root ] && [ ! -L "$RAM_ROOT" ]; then
+			mkdir -p "$RAM_ROOT/usr/sbin" &&
+				ln -sf /rom/usr/sbin/ferro-core "$RAM_ROOT/usr/sbin/ferro-upgrade" &&
+				ln -sf /rom/usr/sbin/ferro-core "$RAM_ROOT/usr/sbin/ferro-core" &&
+				ln -sf /rom/usr/sbin/ferro-core "$RAM_ROOT/usr/sbin/zte-core" || :
+		fi
+		RAMFS_COPY_BIN="$RAMFS_COPY_BIN /rom/usr/sbin/ferro-core"
+	elif [ -x /rom/usr/sbin/zte-core ]; then
 		if [ "$RAM_ROOT" = /tmp/root ] && [ ! -L "$RAM_ROOT" ]; then
 			mkdir -p "$RAM_ROOT/usr/sbin" &&
 				ln -sf /rom/usr/sbin/zte-core "$RAM_ROOT/usr/sbin/ferro-upgrade" &&
@@ -67,6 +75,7 @@ g100_prepare_ramfs() {
 		fi
 		RAMFS_COPY_BIN="$RAMFS_COPY_BIN /rom/usr/sbin/zte-core"
 	else
+		[ -x /usr/sbin/ferro-core ] && RAMFS_COPY_BIN="$RAMFS_COPY_BIN /usr/sbin/ferro-core"
 		[ -x /usr/sbin/zte-core ] && RAMFS_COPY_BIN="$RAMFS_COPY_BIN /usr/sbin/zte-core"
 		[ -x /usr/sbin/ferro-upgrade ] && RAMFS_COPY_BIN="$RAMFS_COPY_BIN /usr/sbin/ferro-upgrade"
 	fi

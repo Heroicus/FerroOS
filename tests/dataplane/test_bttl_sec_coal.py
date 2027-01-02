@@ -25,8 +25,8 @@ from ferro_test_bin import run_applet
 
 PATCH_DIR = ROOT / "target/linux/zte/patches-7.3"
 ZX_SEC_CTL_DIR = ROOT / "package/zte/zx-sec-ctl/src"
-SEC_CTL_RS_DIR = ROOT / "package/zte/zte-rs/crates/zte-hw-utils/src/sec_ctl"
-ZTE_RS_MANIFEST = ROOT / "package/zte/zte-rs/Cargo.toml"
+SEC_CTL_RS_DIR = ROOT / "package/ferro/ferro-rs/crates/zte-hw-utils/src/sec_ctl"
+ZTE_RS_MANIFEST = ROOT / "package/ferro/ferro-rs/Cargo.toml"
 
 BTTL_PATCHES = [
     "257-crypto-zx279133-ipsec.patch",

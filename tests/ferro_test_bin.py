@@ -8,12 +8,12 @@ from pathlib import Path
 import subprocess
 
 ROOT = Path(__file__).resolve().parents[1]
-MANIFEST = ROOT / "package/zte/zte-rs/Cargo.toml"
+MANIFEST = ROOT / "package/ferro/ferro-rs/Cargo.toml"
 
 
 @functools.lru_cache(maxsize=1)
-def zte_core_binary() -> Path:
-    """Build (or reuse cached) host `zte-core` multicall binary for offline tests."""
+def ferro_core_binary() -> Path:
+    """Build (or reuse cached) host `ferro-core` multicall binary for offline tests."""
     target_dir = Path(os.environ.get("CARGO_TARGET_DIR") or "/tmp/ferro-pytests-target")
     env = dict(os.environ, CARGO_TARGET_DIR=str(target_dir))
     subprocess.run(
@@ -23,10 +23,10 @@ def zte_core_binary() -> Path:
             "--manifest-path",
             str(MANIFEST),
             "-p",
-            "zte-core-bin",
+            "ferro-core-bin",
             "--no-default-features",
             "--features",
-            "production,ferro-api",
+            "production,ferro-api,platform-zte",
             "--offline",
             "--locked",
         ],
@@ -35,10 +35,15 @@ def zte_core_binary() -> Path:
         capture_output=True,
         text=True,
     )
-    binary = target_dir / "debug" / "zte-core"
+    binary = target_dir / "debug" / "ferro-core"
     if not binary.is_file():
-        raise FileNotFoundError(f"Expected host zte-core binary at {binary}")
+        raise FileNotFoundError(f"Expected host ferro-core binary at {binary}")
     return binary
+
+
+def zte_core_binary() -> Path:
+    """Backward-compatible alias for `ferro_core_binary()`."""
+    return ferro_core_binary()
 
 
 def install_applet_symlinks(bin_dir: Path, applets: tuple[str, ...] = (

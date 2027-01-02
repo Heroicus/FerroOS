@@ -50,11 +50,12 @@ die() {
 
 # FerroOS packages overlaid cleanly via local src-link feed (zero edits to OpenWrt core/mt76/hostapd)
 FERRO_PKGS=(
-    "package/zte/zte-core"
-    "package/zte/zte-rs"
-    "package/zte/ferro-web"
-    "package/zte/ferro-ipsec-gw"
-    "package/zte/ddns-scripts-alidns"
+    "package/ferro/ferro-core"
+    "package/ferro/ferro-rs"
+    "package/ferro/ferro-web"
+    "package/ferro/ferro-ipsec-gw"
+    "package/ferro/ddns-scripts-alidns"
+    "package/ferro/usteer"
 )
 
 for rel in "${FERRO_PKGS[@]}"; do
@@ -73,7 +74,7 @@ grep -qx 'CONFIG_PACKAGE_mt7988-wo-firmware=y' "${DEFCONFIG}" || die "defconfig 
 grep -qx 'CONFIG_PACKAGE_kmod-sfp=y' "${DEFCONFIG}" || die "defconfig missing kmod-sfp"
 grep -qx '# CONFIG_PACKAGE_kmod-crypto-hw-safexcel is not set' "${DEFCONFIG}" \
     || die "defconfig must disable kmod-crypto-hw-safexcel by default (use ARMv8-CE)"
-grep -qx 'CONFIG_PACKAGE_zte-core=y' "${DEFCONFIG}" || die "defconfig missing zte-core"
+grep -qx 'CONFIG_PACKAGE_ferro-core=y' "${DEFCONFIG}" || die "defconfig missing zte-core"
 grep -qx 'CONFIG_PACKAGE_ferro-web=y' "${DEFCONFIG}" || die "defconfig missing ferro-web"
 grep -qx 'CONFIG_PACKAGE_ferro-ipsec-gw=y' "${DEFCONFIG}" || die "defconfig missing ferro-ipsec-gw"
 if grep -Eq '^CONFIG_PACKAGE_luci(-|=)' "${DEFCONFIG}"; then
@@ -130,14 +131,14 @@ printf '\nsrc-link ferroos %s\n' "${FERRO_FEED}" >> "${OPENWRT_DIR}/feeds.conf"
 OVERLAY_FILES="${OPENWRT_DIR}/files"
 mkdir -p "${OVERLAY_FILES}/etc/modules.d" "${OVERLAY_FILES}/etc"
 printf 'mt7996e wed_enable=1\n' > "${OVERLAY_FILES}/etc/modules.d/99-ferro-mt7996-wed"
-printf '%s\n' "6.5.0" > "${OVERLAY_FILES}/etc/zwrt_version"
+printf '%s\n' "7.0.3" > "${OVERLAY_FILES}/etc/zwrt_version"
 printf '%s\n' "${ZWRT_BUILD_ID}" > "${OVERLAY_FILES}/etc/zwrt_build"
 
 cd "${OPENWRT_DIR}"
 echo "==> Updating and installing OpenWrt + FerroOS feeds..."
 ./scripts/feeds update -a
 ./scripts/feeds install -a
-./scripts/feeds install -p ferroos -f zte-core ferro-web ferro-ipsec-gw ddns-scripts-alidns
+./scripts/feeds install -p ferroos -f ferro-core ferro-web ferro-ipsec-gw ddns-scripts-alidns usteer
 
 # 6. Apply defconfig (and optional PoE profile switch)
 cp "${DEFCONFIG}" .config

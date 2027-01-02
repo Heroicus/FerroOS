@@ -19,26 +19,26 @@ endef
 define Package/zmeshd-ir
   $(call Package/zmesh/Default)
   TITLE:=ZMesh Modular IR Protocol Translator (zte-core pure-Rust meta-package)
-  DEPENDS:=+zte-core
+  DEPENDS:=+ferro-core
 endef
 
 define Package/zmeshd-ir/description
   Pure-Rust ZMesh IR protocol registry compatibility meta-package. All protocol
   translators (WFA EasyMesh R1-R3+, ZTE OEM, ZML2, ZMesh-Ext v1, TP-Link TPDS,
-  OpenWrt ubus-HTTP, and ASUS AiMesh) are statically linked inside /usr/sbin/zte-core
+  OpenWrt ubus-HTTP, and ASUS AiMesh) are statically linked inside /usr/sbin/ferro-core
   (ferro-mesh); zero libzmeshd_ir.so or dlopen modules are built or installed.
 endef
 
 define Package/zmeshd
   $(call Package/zmesh/Default)
   TITLE:=ZMesh Controller Daemon (zte-core pure-Rust shim)
-  DEPENDS:=+zte-core
+  DEPENDS:=+ferro-core
 endef
 
 define Package/zmeshd/description
   Pure-Rust Wi-Fi Mesh controller daemon (zmeshd), upgrade helper (zmesh-upgrade),
   and local Wi-Fi synchronizer (sync-local-wifi) provided as symlinks to
-  /usr/sbin/zte-core (ferro-mesh / ferro-wifi-ctl). Compiles zero C sources,
+  /usr/sbin/ferro-core (ferro-mesh / ferro-wifi-ctl). Compiles zero C sources,
   drops all legacy C/ucode runtime dependencies, and stays idle at 0 KB RAM on
   fresh boot when zmesh.global.enabled=0.
 endef
@@ -50,12 +50,12 @@ endef
 define Package/zmesh-ctl
   $(call Package/zmesh/Default)
   TITLE:=ZMesh Cross-Platform JSON-RPC CLI (zte-core pure-Rust shim)
-  DEPENDS:=+zte-core
+  DEPENDS:=+ferro-core
 endef
 
 define Package/zmesh-ctl/description
   Pure-Rust ZMesh Unix-socket JSON-RPC CLI (zmesh-ctl) provided as a symlink to
-  /usr/sbin/zte-core (ferro-mesh).
+  /usr/sbin/ferro-core (ferro-mesh).
 endef
 
 define Build/Prepare
@@ -77,9 +77,9 @@ define Package/zmeshd/install
 		$(1)/etc/hotplug.d/button \
 		$(1)/etc/hotplug.d/ieee80211 \
 		$(1)/lib/upgrade/keep.d
-	$(LN) zte-core $(1)/usr/sbin/zmeshd
-	$(LN) zte-core $(1)/usr/sbin/zmesh-upgrade
-	$(LN) ../../sbin/zte-core $(1)/usr/libexec/zmesh/sync-local-wifi
+	$(LN) ferro-core $(1)/usr/sbin/zmeshd
+	$(LN) ferro-core $(1)/usr/sbin/zmesh-upgrade
+	$(LN) ../../sbin/ferro-core $(1)/usr/libexec/zmesh/sync-local-wifi
 	$(INSTALL_CONF) ./files/zmesh.config $(1)/etc/config/zmesh
 	chmod 0600 $(1)/etc/config/zmesh
 	$(INSTALL_BIN) ./files/zmeshd.init $(1)/etc/init.d/zmeshd
@@ -93,7 +93,7 @@ endef
 
 define Package/zmesh-ctl/install
 	$(INSTALL_DIR) $(1)/usr/bin
-	$(LN) ../sbin/zte-core $(1)/usr/bin/zmesh-ctl
+	$(LN) ../sbin/ferro-core $(1)/usr/bin/zmesh-ctl
 endef
 
 $(eval $(call BuildPackage,zmeshd-ir))

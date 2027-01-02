@@ -13,7 +13,7 @@ define Package/sqm-npu-policy
   SECTION:=net
   CATEGORY:=Network
   TITLE:=ZX279133/ZX279132 unified NPU SQM v5, ZOAF v2 DPI DB & Rust autorate v2
-  DEPENDS:=@TARGET_zte_zx279133 +zte-core +npu-qos +nftables
+  DEPENDS:=@TARGET_zte_zx279133 +ferro-core +npu-qos +nftables
 endef
 
 define Package/sqm-npu-policy/description
@@ -51,8 +51,8 @@ define Package/sqm-npu-policy/install
 		$(1)/etc/hotplug.d/net/95-sqm-npu
 	$(INSTALL_DATA) ./files/etc/hotplug.d/ntp/30-sqm-npu-time-synced \
 		$(1)/etc/hotplug.d/ntp/30-sqm-npu-time-synced
-	$(LN) zte-core $(1)/usr/sbin/sqm-npu-ctl
-	$(LN) zte-core $(1)/usr/sbin/sqm-npu-autorate
+	$(LN) ferro-core $(1)/usr/sbin/sqm-npu-ctl
+	$(LN) ferro-core $(1)/usr/sbin/sqm-npu-autorate
 endef
 
 $(eval $(call BuildPackage,sqm-npu-policy))

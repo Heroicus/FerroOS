@@ -44,7 +44,7 @@ jobs:
       - name: Cache Rust build artifacts
         uses: Swatinem/rust-cache@v2
         with:
-          workspaces: package/zte/zte-rs -> target
+          workspaces: package/ferro/ferro-rs -> target
 
       - name: Verify zero external crates.io dependencies in Cargo.lock
         run: |
@@ -52,12 +52,12 @@ jobs:
           python3 - <<'PY'
           from pathlib import Path
           import sys
-          lock = Path("package/zte/zte-rs/Cargo.lock").read_text(encoding="utf-8")
+          lock = Path("package/ferro/ferro-rs/Cargo.lock").read_text(encoding="utf-8")
           bad = [line.strip() for line in lock.splitlines() if line.strip().startswith("source =")]
           if bad:
               print("ERROR: External crate sources are forbidden in FerroOS offline workspace:", bad, file=sys.stderr)
               sys.exit(1)
-          print("OK: package/zte/zte-rs/Cargo.lock has 0 external crates.io sources.")
+          print("OK: package/ferro/ferro-rs/Cargo.lock has 0 external crates.io sources.")
           PY
 
       - name: Run Rust workspace checks and tests (-D warnings)
@@ -65,13 +65,21 @@ jobs:
           RUSTFLAGS: '-D warnings'
         run: |
           set -euo pipefail
-          cd package/zte/zte-rs
+          cd package/ferro/ferro-rs
           cargo check --workspace --offline --locked --all-features
           cargo test --workspace --offline --locked
           cargo test -p zwrt-olt --features sim --test probe --offline --locked
-          cargo test -p zte-core-bin --offline --locked --no-default-features --features production,ferro-api
+          # Enforce zero vendor leakage in pure generic ferro-core (x86_64 / MTK / Rockchip / Realtek)
+          TREE_OUT="$(cargo tree --offline --locked -p ferro-core-bin --no-default-features --features production,ferro-api)"
+          echo "$TREE_OUT"
+          if echo "$TREE_OUT" | grep -Eq '\b(zte-|zwrt-|ferro-fttr)'; then
+            echo "::error::Generic ferro-core build leaked ZTE/vendor crate(s)!"
+            exit 1
+          fi
+          cargo test -p ferro-core-bin --offline --locked --no-default-features --features production,ferro-api
+          cargo test -p ferro-core-bin --offline --locked --no-default-features --features production,ferro-api,platform-zte
           cargo check --bin ferro-upgrade --offline --locked
-          cargo test -p zte-core-bin --offline --locked --all-features
+          cargo test -p ferro-core-bin --offline --locked --all-features
 
       - name: Syntax-check C11 shared-memory headers
         run: |
@@ -113,14 +121,14 @@ jobs:
         run: |
           set -euo pipefail
           committed_hash=""
-          if [ -f package/zte/ferro-web/dist/build-manifest.json ]; then
-            committed_hash="$(python3 -c 'import json; print(json.load(open("package/zte/ferro-web/dist/build-manifest.json"))["build_hash"])')"
+          if [ -f package/ferro/ferro-web/dist/build-manifest.json ]; then
+            committed_hash="$(python3 -c 'import json; print(json.load(open("package/ferro/ferro-web/dist/build-manifest.json"))["build_hash"])')"
           fi
-          node package/zte/ferro-web/scripts/build.mjs
-          fresh_hash="$(python3 -c 'import json; print(json.load(open("package/zte/ferro-web/dist/build-manifest.json"))["build_hash"])')"
+          node package/ferro/ferro-web/scripts/build.mjs
+          fresh_hash="$(python3 -c 'import json; print(json.load(open("package/ferro/ferro-web/dist/build-manifest.json"))["build_hash"])')"
           echo "ferro-web build_hash=${fresh_hash} (committed=${committed_hash:-none})"
           if [ -n "$committed_hash" ] && [ "$committed_hash" != "$fresh_hash" ]; then
-            echo "::error::package/zte/ferro-web/dist is stale (committed=${committed_hash}, fresh=${fresh_hash}). Run 'node package/zte/ferro-web/scripts/build.mjs' and commit updated dist/."
+            echo "::error::package/ferro/ferro-web/dist is stale (committed=${committed_hash}, fresh=${fresh_hash}). Run 'node package/ferro/ferro-web/scripts/build.mjs' and commit updated dist/."
             exit 1
           fi
 
@@ -178,10 +186,10 @@ jobs:
             bash -n "$s"
           done
           for s in \
-            package/zte/zte-core/files/etc/init.d/* \
-            package/zte/zte-core/files/etc/uci-defaults/* \
-            package/zte/zte-core/files/etc/hotplug.d/*/* \
-            package/zte/ferro-ipsec-gw/files/*; do
+            package/ferro/ferro-core/files/etc/init.d/* \
+            package/ferro/ferro-core/files/etc/uci-defaults/* \
+            package/ferro/ferro-core/files/etc/hotplug.d/*/* \
+            package/ferro/ferro-ipsec-gw/files/*; do
             if [ -f "$s" ]; then
               head -n 1 "$s" | grep -qE '^#!.*(/(ba|a)?sh|env (ba)?sh)([[:space:]]|$)' || continue
               if head -n 1 "$s" | grep -q 'bash'; then
@@ -298,7 +306,7 @@ jobs:
               ".bin", ".itb", ".gz", ".xz", ".zst", ".tar", ".zip", ".dtb", ".ko",
               ".pdf", ".mp4", ".webm", ".svg",
           }
-          TEST_PATH_PREFIXES = ("tests/", "package/zte/zte-rs/crates/")
+          TEST_PATH_PREFIXES = ("tests/", "package/ferro/ferro-rs/crates/")
 
           # High-confidence secret/key patterns (enforced everywhere; synthetic MOCK/FAKE stubs allowed inside tests only)
           HARD_SECRET_PATTERNS = [
@@ -347,7 +355,7 @@ jobs:
               "33:33:", "01:80:c2", "00:01:01",
           )
           FERRO_OWNED_PREFIXES = (
-              "package/zte/", "configs/", "tools/", ".github/", "docs/",
+              "package/ferro/", "package/zte/", "configs/", "tools/", ".github/", "docs/",
           )
 
           def is_placeholder(val: str) -> bool:

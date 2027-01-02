@@ -342,16 +342,16 @@ class ReleaseTests(unittest.TestCase):
         listing = "\n".join(f"-rwxr-xr-x 0/0 100 2026-01-01 00:00 squashfs-root/{p}"
                             for p in (*helpers, VERIFY["CORE"], VERIFY["TTYD_BIN"]))
         listing += "\nlrwxrwxrwx 0/0 14 2026-01-01 00:00 squashfs-root/etc/rc.d/S99ttyd -> ../init.d/ttyd"
-        listing += "\nlrwxrwxrwx 0/0 8 2026-01-01 00:00 squashfs-root/usr/sbin/ipsec-gw-ctl -> zte-core"
-        listing += "\nlrwxrwxrwx 0/0 18 2026-01-01 00:00 squashfs-root/sbin/usteerd -> /usr/sbin/zte-core"
+        listing += "\nlrwxrwxrwx 0/0 10 2026-01-01 00:00 squashfs-root/usr/sbin/ipsec-gw-ctl -> ferro-core"
+        listing += "\nlrwxrwxrwx 0/0 20 2026-01-01 00:00 squashfs-root/sbin/usteerd -> /usr/sbin/ferro-core"
         for name in VERIFY["CORE_LINKS"]:
-            listing += f"\nlrwxrwxrwx 0/0 8 2026-01-01 00:00 squashfs-root/{name} -> zte-core"
+            listing += f"\nlrwxrwxrwx 0/0 10 2026-01-01 00:00 squashfs-root/{name} -> ferro-core"
         for name in VERIFY["CORE_REL_LINKS"]:
-            listing += f"\nlrwxrwxrwx 0/0 16 2026-01-01 00:00 squashfs-root/{name} -> ../sbin/zte-core"
+            listing += f"\nlrwxrwxrwx 0/0 18 2026-01-01 00:00 squashfs-root/{name} -> ../sbin/ferro-core"
         files = {name: b"#!/bin/sh\n" for name in helpers}
         elf_hdr = b"\x7fELF\x02\x01\x01" + b"\x00" * 11 + struct.pack("<H", 183) + b"\x00" * 44
         files[VERIFY["CORE"]] = (
-            elf_hdr + b"ld-musl-aarch64.so.1 ZTE_RS_ENGINE alarm_loss --if-active "
+            elf_hdr + b"ld-musl-aarch64.so.1 FERRO_RS_ENGINE alarm_loss --if-active "
             b"/var/run/sqm-npu-time-synced oam_churning_cnt cpupin "
             b"zte-wifi7-v2 original_aps_ready offload_summary zcam_used zte-home-stats.json migrate-lowlat.undo "
             b"ferro-upgrade ferro-migrate ferro-pkg-restore ferro-ipsec ferro-npu-proxy ferro-ops "
@@ -443,8 +443,8 @@ class ReleaseTests(unittest.TestCase):
         for old, new in (("-rwxr-xr-x", "-rw-r--r--"), ("0/0", "1/0"),
                          ("zte-npu-status", "wrong"), ("ferro-upgrade", "wrong"),
                          ("ferro-ipsec", "wrong"), ("ferro-ops", "wrong"),
-                         (" -> zte-core", " -> wrong"),
-                         (" -> ../sbin/zte-core", " -> ../sbin/wrong")):
+                         (" -> ferro-core", " -> wrong"),
+                         (" -> ../sbin/ferro-core", " -> ../sbin/wrong")):
             with self.subTest(case=new), self.assertRaises(ValueError):
                 check(listing.replace(old, new, 1), files.__getitem__)
         for name in list(files):
@@ -469,16 +469,16 @@ class ReleaseTests(unittest.TestCase):
         with self.subTest(case="ota_confirm_must_not_use_ota_only"), self.assertRaisesRegex(ValueError, "ota-only"):
             check(listing, {**files, "etc/init.d/zte-ota-confirm": b"#!/bin/sh\n/usr/sbin/zte-ota boot-watchdog --ota-only\n"}.__getitem__)
         with self.subTest(case="missing_ota_symlink"), self.assertRaises(ValueError):
-            check(listing.replace("usr/sbin/zte-ota -> zte-core", "usr/sbin/zte-ota -> wrong"),
+            check(listing.replace("usr/sbin/zte-ota -> ferro-core", "usr/sbin/zte-ota -> wrong"),
                   files.__getitem__)
         with self.subTest(case="missing_ipsec_ctl_symlink"), self.assertRaisesRegex(ValueError, "ipsec-gw-ctl"):
-            check(listing.replace("usr/sbin/ipsec-gw-ctl -> zte-core", "usr/sbin/ipsec-gw-ctl -> wrong"),
+            check(listing.replace("usr/sbin/ipsec-gw-ctl -> ferro-core", "usr/sbin/ipsec-gw-ctl -> wrong"),
                   files.__getitem__)
         with self.subTest(case="missing_usteerd_symlink"), self.assertRaisesRegex(ValueError, "usteerd"):
-            check(listing.replace("sbin/usteerd -> /usr/sbin/zte-core", "sbin/usteerd -> /usr/sbin/wrong"),
+            check(listing.replace("sbin/usteerd -> /usr/sbin/ferro-core", "sbin/usteerd -> /usr/sbin/wrong"),
                   files.__getitem__)
         with self.subTest(case="relative_usteerd_symlink"):
-            check(listing.replace("sbin/usteerd -> /usr/sbin/zte-core", "sbin/usteerd -> ../usr/sbin/zte-core"),
+            check(listing.replace("sbin/usteerd -> /usr/sbin/ferro-core", "sbin/usteerd -> ../usr/sbin/ferro-core"),
                   files.__getitem__)
         with self.subTest(case="missing_s99ttyd"), self.assertRaisesRegex(ValueError, "S99ttyd"):
             check(listing.replace("etc/rc.d/S99ttyd -> ../init.d/ttyd", "etc/rc.d/S99other -> ../init.d/other"),
@@ -572,7 +572,7 @@ class ReleaseTests(unittest.TestCase):
             ("hostapd-common", "2025.08.26-r26"),
             ("wifi-scripts", "1.0-r17"),
             ("usteer", "2025.10.04-r6"),
-            ("zte-core", f"{VERIFY['VERSION']}-r1"),
+            ("ferro-core", f"{VERIFY['VERSION']}-r1"),
             ("ferro-web", f"{VERIFY['VERSION']}-r1"),
             ("ferro-base-defaults", "1.0-r1"),
             ("netifd", "2026.02.26-r3"),

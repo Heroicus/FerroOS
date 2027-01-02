@@ -1,0 +1,12 @@
+[package]
+name = "ferro-sys"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+ferro-common = { path = "../ferro-common" }
+
+[features]
+default = []
+platform-zte = []

@@ -20,7 +20,7 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 FERROOS_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
-FERROOS_FEED_DIR="${FERROOS_ROOT}/package/zte"
+FERROOS_FEED_DIR="${FERROOS_ROOT}/package/ferro"
 
 # U-Boot staging caps verified against lyq1996/rtl9617c-uboot
 readonly TAURUS_ITB_MAX_BYTES=$((48 * 1024 * 1024))
@@ -145,7 +145,7 @@ tianyi_tyfca1_2p5g|youhua_pt1570_h10_ct_2p5g|youhua_pt1570_h10_cu_2p5g|youhua_pt
 	;;
 esac
 
-if [ ! -f "${FERROOS_FEED_DIR}/zte-core/Makefile" ]; then
+if [ ! -f "${FERROOS_FEED_DIR}/ferro-core/Makefile" ]; then
 	echo "ERROR: FerroOS feed directory missing: ${FERROOS_FEED_DIR}" >&2
 	exit 1
 fi
@@ -176,7 +176,7 @@ CONFIG_TARGET_${TARGET_NAME}_generic=y
 CONFIG_TARGET_${TARGET_NAME}_generic_DEVICE_${PROFILE}=y
 
 # Pure FerroOS control plane, workbench, and IPsec gateway (ZERO LuCI)
-CONFIG_PACKAGE_zte-core=y
+CONFIG_PACKAGE_ferro-core=y
 CONFIG_PACKAGE_ferro-web=y
 CONFIG_PACKAGE_ferro-ipsec-gw=y
 CONFIG_PACKAGE_uhttpd=y
@@ -322,8 +322,9 @@ mv feeds.conf.tmp feeds.conf
 echo "src-link ferroos ${FERROOS_FEED_DIR}" >> feeds.conf
 
 ./scripts/feeds update -a
+./scripts/feeds install -a
 ./scripts/feeds install -a -p rtl9617c
-./scripts/feeds install -p ferroos zte-core ferro-web ferro-ipsec-gw
+./scripts/feeds install -p ferroos -f ferro-core ferro-web ferro-ipsec-gw ddns-scripts-alidns usteer
 
 if [ -n "${DEFCONFIG}" ]; then
 	if [ ! -f "${DEFCONFIG}" ]; then
@@ -349,7 +350,8 @@ if [ "${PREPARE_ONLY}" -eq 1 ]; then
 	exit 0
 fi
 
-make -j"${JOBS}"
+ZWRT_BUILD_ID="${ZWRT_BUILD_ID:-$(git -C "${FERROOS_ROOT}" rev-parse --verify HEAD 2>/dev/null || printf '%040d' 0)}"
+make -j"${JOBS}" ZWRT_BUILD_ID="${ZWRT_BUILD_ID}" FERRO_RS_DIR="${FERROOS_FEED_DIR}/ferro-rs"
 verify_taurus_image_caps \
 	"${SRC_DIR}/bin/targets/${TARGET_NAME}/generic" \
 	"${SRC_DIR}"

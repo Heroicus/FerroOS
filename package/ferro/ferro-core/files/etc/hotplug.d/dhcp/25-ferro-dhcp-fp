@@ -1,0 +1,4 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+[ -x /usr/sbin/ferro-ops ] || exit 0
+exec /usr/sbin/ferro-ops dhcp-fp

@@ -1,0 +1,72 @@
+[package]
+name = "ferro-core-bin"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "ferro-core"
+path = "src/main.rs"
+
+[dependencies]
+# Shared system FFI & HAL
+ferro-sys = { path = "../ferro-sys" }
+ferro-hal = { optional = true, path = "../ferro-hal" }
+
+# FerroOS pure-core control-plane, networking & host operations subsystems
+ferro-flight = { optional = true, path = "../ferro-flight" }
+ferro-netd = { optional = true, path = "../ferro-netd" }
+ferro-fw = { optional = true, path = "../ferro-fw" }
+ferro-apid = { optional = true, path = "../ferro-apid" }
+ferro-upgrade = { path = "../ferro-upgrade" }
+ferro-migrate = { path = "../ferro-migrate" }
+ferro-pkg-restore = { path = "../ferro-pkg-restore" }
+ferro-ipsec = { path = "../ferro-ipsec" }
+ferro-npu-proxy = { path = "../ferro-npu-proxy" }
+ferro-gate = { path = "../ferro-gate" }
+ferro-ops = { path = "../ferro-ops" }
+ferro-wifi-ctl = { path = "../ferro-wifi-ctl" }
+ferro-roam = { path = "../ferro-roam" }
+ferro-mesh = { path = "../ferro-mesh" }
+ferro-ota = { path = "../ferro-ota" }
+ferro-iptv = { path = "../ferro-iptv" }
+
+# Optional ZTE ZX279133 / ZX279132 / ZX279201 hardware plugin crates (`platform-zte`)
+ferro-fttr = { optional = true, path = "../ferro-fttr" }
+zwrt-olt = { optional = true, path = "../zwrt-olt" }
+zte-sqm-helpers = { optional = true, path = "../zte-sqm-helpers" }
+zte-npu-ctl = { optional = true, path = "../zte-npu-ctl" }
+zte-sqm-engine = { optional = true, path = "../zte-sqm-engine" }
+zte-sqm-ctl = { optional = true, path = "../zte-sqm-ctl" }
+zte-hw-utils = { optional = true, path = "../zte-hw-utils" }
+zte-pon-omci = { optional = true, path = "../zte-pon-omci" }
+zte-pon-mgr = { optional = true, path = "../zte-pon-mgr" }
+
+[features]
+default = ["production"]
+production = []
+ferro-api = [
+    "production",
+    "dep:ferro-apid",
+    "dep:ferro-flight",
+    "dep:ferro-fw",
+    "dep:ferro-netd",
+    "dep:ferro-hal",
+]
+platform-zte = [
+    "ferro-sys/platform-zte",
+    "ferro-migrate/platform-zte",
+    "ferro-ipsec/platform-zte",
+    "ferro-mesh/platform-zte",
+    "ferro-apid?/platform-zte",
+    "ferro-netd?/platform-zte",
+    "dep:ferro-fttr",
+    "dep:zwrt-olt",
+    "dep:zte-npu-ctl",
+    "dep:zte-sqm-ctl",
+    "dep:zte-sqm-engine",
+    "dep:zte-sqm-helpers",
+    "dep:zte-hw-utils",
+    "dep:zte-pon-omci",
+    "dep:zte-pon-mgr",
+]

@@ -209,15 +209,15 @@ legacy_second_writers_consolidation:
     touched_configs: ["network", "firewall", "multidial"]
     consolidation_target: "native-uci-multiwan"
   - writer: "zte-iptv-ctl apply"
-    source: "package/zte/zte-rs/crates/zte-iptv/src/ctl/apply.rs"
+    source: "package/ferro/ferro-rs/crates/ferro-iptv/src/ctl/apply.rs"
     touched_configs: ["network", "firewall", "zte_iptv"]
     consolidation_target: "adapter-iptv"
   - writer: "sqm-npu-ctl actions"
-    source: "package/zte/zte-rs/crates/zte-sqm-ctl/src/actions.rs"
+    source: "package/ferro/ferro-rs/crates/zte-sqm-ctl/src/actions.rs"
     touched_configs: ["sqm-npu"]
     consolidation_target: "adapter-sqm"
   - writer: "sqm-npu-ctl limits_cmd"
-    source: "package/zte/zte-rs/crates/zte-sqm-ctl/src/limits_cmd.rs"
+    source: "package/ferro/ferro-rs/crates/zte-sqm-ctl/src/limits_cmd.rs"
     touched_configs: ["sqm-npu"]
     consolidation_target: "adapter-sqm"
   - writer: "zte-fttrd.init"

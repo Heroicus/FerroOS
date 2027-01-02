@@ -38,4 +38,4 @@ git-src
 .vscode*
 /out-g100p-256m/
 
-package/zte/zte-rs/target/
+package/ferro/ferro-rs/target/

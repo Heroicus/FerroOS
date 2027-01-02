@@ -5,8 +5,8 @@ import subprocess
 import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
-FERRO_ROAM = ROOT / 'package/zte/zte-rs/crates/ferro-roam'
-ZTE_RS_MANIFEST = ROOT / 'package/zte/zte-rs/Cargo.toml'
+FERRO_ROAM = ROOT / 'package/ferro/ferro-rs/crates/ferro-roam'
+ZTE_RS_MANIFEST = ROOT / 'package/ferro/ferro-rs/Cargo.toml'
 
 
 class UsteerFTTRPolicyTests(unittest.TestCase):

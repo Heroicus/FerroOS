@@ -10,9 +10,9 @@ import {
   formatIfaceOption,
   validateMirrorSelection,
   validateSpeedtestInput,
-} from '../../package/zte/ferro-web/src/views/services/mirror-speed.js';
-import { renderView as renderServicesView } from '../../package/zte/ferro-web/src/views/services/index.js';
-import { createStore } from '../../package/zte/ferro-web/src/lib/store.js';
+} from '../../package/ferro/ferro-web/src/views/services/mirror-speed.js';
+import { renderView as renderServicesView } from '../../package/ferro/ferro-web/src/views/services/index.js';
+import { createStore } from '../../package/ferro/ferro-web/src/lib/store.js';
 
 function installMiniDom() {
   const prevDoc = globalThis.document;

@@ -1,6 +1,6 @@
 # FerroOS 支持设备与防砖刷机矩阵（5 大 SoC 家族 · 19 款设备）
 
-本文档与 `ferro-apid` 的 `BoardCapabilities`、`zte-ota` 的 `FlashTopology` 防砖状态机以及 `configs/` 下的构建配置严格 1:1 对齐。
+本文档与 `ferro-apid` 的 `BoardCapabilities`、`ferro-ota` 的 `FlashTopology` 防砖状态机以及 `configs/` 下的构建配置严格 1:1 对齐。
 
 > **状态标识说明**
 > - **🟢 真机实测正式版**：已在真机完成安装、长稳、OTA 升级及失联回滚验证。
@@ -47,7 +47,7 @@
 | 型号 | `board_id` / Compatible | 状态 | Flash 拓扑 & `compat_version` | 日常 OTA 文件格式 | 防砖红线与说明 |
 | --- | --- | --- | --- | --- | --- |
 | **Banana Pi BPI-R4 / R4 PoE** | `bpi-r4` / `bpi-r4-poe` | **🧪 尝鲜版** | `fit_sysupgrade` (`1.1`) | `*-squashfs-sysupgrade.itb` | MT7988A 4×A73@1.8G · 双 10G SFP+ · MT7996A Wi-Fi 7 MLO；严禁常规 OTA 刷入 `sdcard`/`recovery`/`preloader` |
-| **ASUS ZenWiFi BT8 (原厂 / U-Boot mod)** | `zenwifi-bt8` / `zenwifi-bt8-ubootmod` | **🧪 尝鲜版** | 原厂：`single_ubi_no_rescue` (`1.0`)；U-Boot mod：`fit_sysupgrade` (`1.0`) | 原厂 `.bin` / U-Boot mod `.itb` | 原厂 `Bootloader` 与 U-Boot mod `bl2` 分区完全不兼容，`zte-ota` 严格双向防混刷；MT7988D 3×A73@1.8G |
+| **ASUS ZenWiFi BT8 (原厂 / U-Boot mod)** | `zenwifi-bt8` / `zenwifi-bt8-ubootmod` | **🧪 尝鲜版** | 原厂：`single_ubi_no_rescue` (`1.0`)；U-Boot mod：`fit_sysupgrade` (`1.0`) | 原厂 `.bin` / U-Boot mod `.itb` | 原厂 `Bootloader` 与 U-Boot mod `bl2` 分区完全不兼容，`ferro-ota` 严格双向防混刷；MT7988D 3×A73@1.8G |
 | **GL.iNet GL-MT3600BE** | `gl-mt3600be` / `glinet,gl-mt3600be` | **🧪 尝鲜版** | `single_ubi_no_rescue` (`1.0`) | `*-squashfs-sysupgrade.bin` | MT7987A 4×A53@2.0G · 512M NAND (472M UBI) · 双 2.5G (`eth0` WAN + `eth1` LAN，非 DSA 管道) |
 | **GL.iNet GL-MT6000 (Flint 2)** | `gl-mt6000` / `glinet,gl-mt6000` | **🧪 尝鲜版** | `emmc_gpt` (`1.0`) | `*-squashfs-sysupgrade.bin` | MT7986A 4×A53@2.0G · 8G eMMC GPT（无 `/proc/mtd`）· 2×2.5G + 4×1G · Wi-Fi 6 `mt7915e`+WED |
 | **Redmi AX6000 (U-Boot Mod)** | `redmi-ax6000-ubootmod` / `xiaomi,redmi-router-ax6000-ubootmod` | **🧪 尝鲜版** | `fit_sysupgrade` (`1.0`) | `*-squashfs-sysupgrade.itb` | **仅限已刷 OpenWrt U-Boot Mod 单 `ubi` 分区布局**；检测到原厂 `ubi1`/`overlay` 分区时强制拒绝刷写 |

@@ -11,7 +11,7 @@ full-stack Rust architecture:
   3. Kbuild plumbing: mt76 Makefile builds ferro_wifi_kcore.o.prebuilt; target/linux/zte/Makefile
      hooks Ferro/CompileAllKcores (NPU, SEC, PON, FTTR) in Kernel/CompileModules &
      Kernel/CompileImage without polluting KERNEL_FILE_DEPENDS with ferro-kcore.
-  4. `package/zte/zte-rs`: zero external deps + frozen 3,224-byte `struct zte_pon_shm`
+  4. `package/ferro/ferro-rs`: zero external deps + frozen 3,224-byte `struct zte_pon_shm`
      header + preserved `zx279133_sec.h` UAPI header.
   5. Dead legacy C files stay deleted and are never reintroduced.
   6. `sqm-npu.config` defaults prevent OLT overshoot and PLCR 4095 roller-coaster.
@@ -40,7 +40,7 @@ FERRO_KCORE_LOCK = FERRO_KCORE_DIR / "Cargo.lock"
 BUILD_KCORE_SH = ROOT / "scripts/zwrt/build-ferro-kcore.sh"
 MT76_MK = ROOT / "package/kernel/mt76/Makefile"
 ZTE_TARGET_MK = ROOT / "target/linux/zte/Makefile"
-ZTE_RS_LOCK = ROOT / "package/zte/zte-rs/Cargo.lock"
+ZTE_RS_LOCK = ROOT / "package/ferro/ferro-rs/Cargo.lock"
 PON_SHM_H = ROOT / "package/zte/zte-pon-tools/src/zte_pon_shm.h"
 SEC_UAPI_H = ROOT / "package/zte/zx-sec-ctl/src/zx279133_sec.h"
 SQM_NPU_CFG = ROOT / "package/zte/sqm-npu-policy/files/sqm-npu.config"
@@ -319,11 +319,11 @@ class KcoreAbiAndCutoverGateTests(unittest.TestCase):
             ROOT / "package/zte/zte-wlan-caldata/src/zte-wlan-caldata.c",
             ROOT / "package/zte/sqm-npu-policy/src/sqm-npu-autorate.c",
             ROOT / "package/zte/zte-fwslot/src/zte-fwslot.c",
-            ROOT / "package/zte/zte-core/src/cpupin.c",
-            ROOT / "package/zte/zte-core/src/wan_ports.c",
-            ROOT / "package/zte/zte-core/src/sqm_ctl.c",
-            ROOT / "package/zte/zte-core/src/zte_core_main.c",
-            ROOT / "package/zte/zte-core/src/npu_qos.c",
+            ROOT / "package/ferro/ferro-core/src/cpupin.c",
+            ROOT / "package/ferro/ferro-core/src/wan_ports.c",
+            ROOT / "package/ferro/ferro-core/src/sqm_ctl.c",
+            ROOT / "package/ferro/ferro-core/src/zte_core_main.c",
+            ROOT / "package/ferro/ferro-core/src/npu_qos.c",
         ]
         for path in deleted_files:
             self.assertFalse(
@@ -333,7 +333,7 @@ class KcoreAbiAndCutoverGateTests(unittest.TestCase):
 
         # 2. Retired C source directories must contain zero resurrected *.c files
         retired_c_dirs = [
-            ROOT / "package/zte/zte-core/src",
+            ROOT / "package/ferro/ferro-core/src",
             ROOT / "package/zte/zx-sec-ctl/src",
             ROOT / "package/zte/zte-wlan-caldata/src",
             ROOT / "package/zte/sqm-npu-policy/src",

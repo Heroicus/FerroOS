@@ -4,7 +4,7 @@ include $(TOPDIR)/rules.mk
 
 LUCI_TITLE:=FerroOS 3.0 Flagship Homepage (网络总览)
 LUCI_DESCRIPTION:=Native LuCI 25.12 homepage for FerroOS 3.0 with live optical topology, WAN throughput chart, hardware telemetry, physical ports, active apps, and integrated one-click OTA upgrades
-LUCI_DEPENDS:=+luci-base +rpcd +zte-pon-tools +zte-pon-core +zte-core
+LUCI_DEPENDS:=+luci-base +rpcd +zte-pon-tools +zte-pon-core +ferro-core
 LUCI_PKGARCH:=all
 
 PKG_NAME:=luci-app-zte-home

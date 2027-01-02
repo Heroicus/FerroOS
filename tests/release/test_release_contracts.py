@@ -13,7 +13,7 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
 TOOLS = ROOT / 'tools/g100s-17n3'
-RUST = ROOT / 'package/zte/zte-rs'
+RUST = ROOT / 'package/ferro/ferro-rs'
 VERIFY = runpy.run_path(str(TOOLS / 'verify-dual-images.py'))
 
 
@@ -124,9 +124,10 @@ class Contract(unittest.TestCase):
             ver = crate['package']['version']
             self.assertEqual(row['version'], version if isinstance(ver, dict) else ver)
             self.assertEqual(set(row.get('dependencies', [])), set(crate.get('dependencies', {})))
-        features = crates['zte-core-bin']['features']
+        features = crates['ferro-core-bin']['features']
         self.assertEqual(features['default'], ['production'])
         self.assertEqual(features['production'], [])
+        self.assertIn('platform-zte', features)
         seen = set()
         def visit(name, stack):
             self.assertNotIn(name, stack)
@@ -136,33 +137,38 @@ class Contract(unittest.TestCase):
             for target, dep in crates[name].get('dependencies', {}).items():
                 if not dep.get('optional'):
                     visit(target, stack + [name])
-        visit('zte-core-bin', [])
-        self.assertTrue({'zte-ota', 'zwrt-olt', 'zte-pon-core', 'zte-sqm-ctl'} <= seen)
-        self.assertFalse(any((n.startswith('zwrt-') and n not in ('zwrt-olt', 'zwrt-fw', 'zwrt-netd'))
-                             or n in ('zte-agentd', 'zte-mcp') for n in seen))
+        visit('ferro-core-bin', [])
+        # Pure generic Core closure MUST contain ZERO zte-*/zwrt-*/ferro-fttr crates!
+        self.assertTrue({'ferro-ota', 'ferro-iptv', 'ferro-sys', 'ferro-common', 'ferro-migrate', 'ferro-gate'} <= seen)
+        self.assertFalse(any(n.startswith(('zte-', 'zwrt-')) or n == 'ferro-fttr' for n in seen),
+                         f'Core production closure leaked vendor crate(s): {sorted(seen)}')
         self.assertNotIn('zte-sqm-ctl', crates['zte-pon-core']['dependencies'])
-        applets = [l.split() for l in (RUST / 'crates/zte-core-bin/applets.list').read_text().splitlines()
+        applets = [l.split() for l in (RUST / 'crates/ferro-core-bin/applets.list').read_text().splitlines()
                    if l and not l.startswith('#')]
         self.assertEqual(len(applets), len({a[1] for a in applets}))
         prod = {n for f, n, _, _ in applets if f == 'production'}
-        self.assertEqual(len(prod), 39)
-        self.assertTrue({'ferro-upgrade', 'ferro-migrate', 'ferro-pkg-restore', 'ferro-ipsec', 'ferro-ops', 'ferro-gate'} <= prod)
+        zte_apps = {n for f, n, _, _ in applets if f == 'platform-zte'}
+        self.assertEqual(len(prod) + len(zte_apps), 39)
+        self.assertTrue({'ferro-ota', 'ferro-upgrade', 'ferro-migrate', 'ferro-pkg-restore', 'ferro-ipsec', 'ferro-ops', 'ferro-gate'} <= prod)
         self.assertNotIn('init', prod)
         self.assertNotIn('sysupgrade', prod)
         self.assertNotIn('zwrt-sysupgrade', prod)
         api = {n for f, n, _, _ in applets if f == 'ferro-api'}
         self.assertEqual(api, {'ferro-apid'})
         self.assertIn('dep:ferro-apid', features['ferro-api'])
-        self.assertTrue({Path(p).name for p in VERIFY['CORE_LINKS'] + VERIFY['CORE_REL_LINKS']} <= prod | api)
+        compat_links = {'zte-core', 'zte-ota'}
+        self.assertTrue({Path(p).name for p in VERIFY['CORE_LINKS'] + VERIFY['CORE_REL_LINKS']} <= prod | api | zte_apps | compat_links)
         for f, name, entry, link in applets:
             self.assertIn(f, features)
             if link != '-':
-                self.assertIn(f, ('production', 'ferro-api'))
+                self.assertIn(f, ('production', 'ferro-api', 'platform-zte'))
             if f == 'production':
                 self.assertIn(entry.split('::')[0].replace('_', '-'), seen)
-        make = (ROOT / 'package/zte/zte-core/Makefile').read_text()
+        make = (ROOT / 'package/ferro/ferro-core/Makefile').read_text()
         self.assertIn('core_links', make)
-        self.assertIn('--no-default-features --features production,ferro-api', make)
+        self.assertIn('FERRO_CORE_FEATURES := production,ferro-api', make)
+        self.assertIn('--no-default-features --features $(FERRO_CORE_FEATURES)', make)
+        self.assertIn('PROVIDES:=zte-core', make)
 
     def test_thermal_maps_are_not_just_thresholds(self):
         def cells(*vals):
@@ -202,7 +208,7 @@ class Contract(unittest.TestCase):
             text = config.read_text()
             self.assertIn('# CONFIG_PACKAGE_btrfs-progs is not set', text)
             self.assertIn('CONFIG_PACKAGE_kmod-fs-btrfs=m', text)
-            for pkg in ('zte-core', 'ferro-web', 'ferro-base-defaults',
+            for pkg in ('ferro-core', 'ferro-web', 'ferro-base-defaults',
                         'ddns-scripts', 'ddns-scripts-alidns',
                         'ddns-scripts-cloudflare', 'ddns-scripts-dnspod',
                         'ddns-scripts-dnspod-v3', 'ddns-scripts-noip'):

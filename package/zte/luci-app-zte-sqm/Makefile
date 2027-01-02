@@ -3,7 +3,7 @@ include $(TOPDIR)/rules.mk
 
 LUCI_TITLE:=智能流量管理
 LUCI_DESCRIPTION:=按设备查看应用流量、使用时长和定时上网策略
-LUCI_DEPENDS:=@TARGET_zte_zx279133 +luci-base +zte-sqm-runtime +zte-wifi7-runtime +sqm-npu-policy +zte-core
+LUCI_DEPENDS:=@TARGET_zte_zx279133 +luci-base +zte-sqm-runtime +zte-wifi7-runtime +sqm-npu-policy +ferro-core
 PKG_VERSION:=3.3.1
 PKG_RELEASE:=23
 PKG_LICENSE:=GPL-2.0-only
@@ -37,7 +37,7 @@ define Package/zte-sqm-runtime
   SECTION:=utils
   CATEGORY:=Utilities
   TITLE:=ZTE ZX279133 Headless SQM & NPU Status Runtime (zero LuCI)
-  DEPENDS:=@TARGET_zte_zx279133 +sqm-npu-policy +zte-core
+  DEPENDS:=@TARGET_zte_zx279133 +sqm-npu-policy +ferro-core
   PKGARCH:=all
 endef
 
@@ -48,14 +48,14 @@ endef
 
 define Package/zte-sqm-runtime/install
 	$(INSTALL_DIR) $(1)/usr/sbin
-	$(LN) zte-core $(1)/usr/sbin/zte-npu-status
+	$(LN) ferro-core $(1)/usr/sbin/zte-npu-status
 endef
 
 define Package/zte-wifi7-runtime
   SECTION:=utils
   CATEGORY:=Utilities
   TITLE:=ZTE ZX279133 Headless Wi-Fi 7 MLO/MRU Runtime & Sysupgrade Keep (zero LuCI)
-  DEPENDS:=@TARGET_zte_zx279133 +zte-core
+  DEPENDS:=@TARGET_zte_zx279133 +ferro-core
   PKGARCH:=all
 endef
 
@@ -66,8 +66,8 @@ endef
 
 define Package/zte-wifi7-runtime/install
 	$(INSTALL_DIR) $(1)/usr/sbin $(1)/lib/upgrade/keep.d
-	$(LN) zte-core $(1)/usr/sbin/zte-mru
-	$(LN) zte-core $(1)/usr/sbin/zte-wifi7
+	$(LN) ferro-core $(1)/usr/sbin/zte-mru
+	$(LN) ferro-core $(1)/usr/sbin/zte-wifi7
 	$(INSTALL_DATA) ./root/lib/upgrade/keep.d/zte-wifi7 $(1)/lib/upgrade/keep.d/zte-wifi7
 endef
 

@@ -12,20 +12,20 @@ import { fileURLToPath } from 'node:url';
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, '../..');
 
-import { createStore } from '../../package/zte/ferro-web/src/lib/store.js';
+import { createStore } from '../../package/ferro/ferro-web/src/lib/store.js';
 import {
   normalizeIfaceLimitsPayload,
   validateIfaceLimitRow,
   renderIfaceLimitsPanel,
-} from '../../package/zte/ferro-web/src/views/traffic/iface-limits.js';
-import { renderView as renderTrafficView } from '../../package/zte/ferro-web/src/views/traffic/index.js';
+} from '../../package/ferro/ferro-web/src/views/traffic/iface-limits.js';
+import { renderView as renderTrafficView } from '../../package/ferro/ferro-web/src/views/traffic/index.js';
 import {
   describeRebootSchedule,
   validateWebPortPair,
   renderSystemOpsQuickRow,
-} from '../../package/zte/ferro-web/src/views/system/ops-quick.js';
-import { renderView as renderSystemView } from '../../package/zte/ferro-web/src/views/system/index.js';
-import { renderView as renderSecurityView } from '../../package/zte/ferro-web/src/views/security/index.js';
+} from '../../package/ferro/ferro-web/src/views/system/ops-quick.js';
+import { renderView as renderSystemView } from '../../package/ferro/ferro-web/src/views/system/index.js';
+import { renderView as renderSecurityView } from '../../package/ferro/ferro-web/src/views/security/index.js';
 
 function installMiniDom() {
   const prevDoc = globalThis.document;
@@ -343,18 +343,18 @@ test('ops-quick scheduled reboot mounts under system/cron, web-port mounts under
 });
 
 test('runtime scripts wire uhttpd.main.listen_http in init.d/ferro-apid and install 95-ferro-iface-limits hotplug', () => {
-  const initScript = fs.readFileSync(path.join(REPO_ROOT, 'package/zte/zte-core/files/etc/init.d/ferro-apid'), 'utf8');
+  const initScript = fs.readFileSync(path.join(REPO_ROOT, 'package/ferro/ferro-core/files/etc/init.d/ferro-apid'), 'utf8');
   assert.ok(initScript.includes('uhttpd.main.listen_http'), 'init.d/ferro-apid must read uhttpd.main.listen_http');
   assert.ok(initScript.includes('--listen-http "[::]:${http_port}"'), 'init.d/ferro-apid must pass dynamic http_port');
 
-  const hotplug = fs.readFileSync(path.join(REPO_ROOT, 'package/zte/zte-core/files/etc/hotplug.d/net/95-ferro-iface-limits'), 'utf8');
+  const hotplug = fs.readFileSync(path.join(REPO_ROOT, 'package/ferro/ferro-core/files/etc/hotplug.d/net/95-ferro-iface-limits'), 'utf8');
   assert.ok(hotplug.includes('/etc/config/ferro_iface_limits'), 'hotplug must guard on /etc/config/ferro_iface_limits');
   assert.ok(
     hotplug.includes('/usr/sbin/ferro-ops iface-limits --dev "$INTERFACE" --action "$ACTION"'),
     'thin hotplug wrapper must delegate to /usr/sbin/ferro-ops iface-limits'
   );
 
-  const ifaceLimitsRs = fs.readFileSync(path.join(REPO_ROOT, 'package/zte/zte-rs/crates/ferro-ops/src/iface_limits.rs'), 'utf8');
+  const ifaceLimitsRs = fs.readFileSync(path.join(REPO_ROOT, 'package/ferro/ferro-rs/crates/ferro-ops/src/iface_limits.rs'), 'utf8');
   assert.ok(ifaceLimitsRs.includes('UciPackage::load(root, "ferro_iface_limits")'), 'iface_limits.rs must load ferro_iface_limits UCI');
   assert.ok(ifaceLimitsRs.includes('pub const MAX_LIMIT_MBPS: u64 = 2_500;'), 'iface_limits.rs must define 2500 Mbps clamp');
   assert.ok(ifaceLimitsRs.includes('.min(MAX_LIMIT_MBPS)'), 'iface_limits.rs must enforce 2500 Mbps clamping');
@@ -388,7 +388,7 @@ test('runtime scripts wire uhttpd.main.listen_http in init.d/ferro-apid and inst
     assert.ok(raw.includes('CONFIG_PACKAGE_tc-tiny=y'), `${def} missing tc-tiny=y`);
   }
 
-  const makefile = fs.readFileSync(path.join(REPO_ROOT, 'package/zte/zte-core/Makefile'), 'utf8');
+  const makefile = fs.readFileSync(path.join(REPO_ROOT, 'package/ferro/ferro-core/Makefile'), 'utf8');
   assert.ok(makefile.includes('$(1)/etc/hotplug.d/net'));
   assert.ok(makefile.includes('./files/etc/hotplug.d/net/95-ferro-iface-limits'));
 });

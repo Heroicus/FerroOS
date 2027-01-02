@@ -12,6 +12,7 @@ import unittest
 
 REPO = Path(__file__).resolve().parents[2]
 ZTE = REPO / "package/zte"
+FERRO = REPO / "package/ferro"
 APPS = sorted(ZTE.glob("luci-app-zte-*")) + sorted(ZTE.glob("luci-theme-*"))
 
 # LuCI modules whose conventional identifier is the last module path segment.
@@ -52,8 +53,9 @@ class JsModuleDependencies(unittest.TestCase):
                     views.add(path.relative_to(view_root).with_suffix("").as_posix())
 
         acl_groups = set()
-        for acl_path in sorted(ZTE.rglob("acl.d/*.json")):
-            acl_groups.update(json.loads(acl_path.read_text(encoding="utf-8")).keys())
+        for root in (ZTE, FERRO):
+            for acl_path in sorted(root.rglob("acl.d/*.json")):
+                acl_groups.update(json.loads(acl_path.read_text(encoding="utf-8")).keys())
 
         missing = []
         menus = list(ZTE.rglob("menu.d/*.json"))
@@ -109,12 +111,13 @@ class JsModuleDependencies(unittest.TestCase):
 
     def test_declared_rpc_methods_are_granted_by_acl(self):
         grants = {}
-        for acl_path in sorted(ZTE.rglob("acl.d/*.json")):
-            data = json.loads(acl_path.read_text(encoding="utf-8"))
-            for group in data.values():
-                for section in ("read", "write"):
-                    for obj, methods in (group.get(section, {}).get("ubus", {}) or {}).items():
-                        grants.setdefault(obj, set()).update(methods)
+        for root in (ZTE, FERRO):
+            for acl_path in sorted(root.rglob("acl.d/*.json")):
+                data = json.loads(acl_path.read_text(encoding="utf-8"))
+                for group in data.values():
+                    for section in ("read", "write"):
+                        for obj, methods in (group.get(section, {}).get("ubus", {}) or {}).items():
+                            grants.setdefault(obj, set()).update(methods)
 
         calls = []
         for path in js_files():

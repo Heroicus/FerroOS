@@ -42,7 +42,7 @@ if caldata_file_valid "$fw_dst"; then
 	exit 0
 fi
 
-core_bin="${ZTE_CORE_BIN:-/usr/sbin/zte-core}"
+core_bin="${FERRO_CORE_BIN:-${ZTE_CORE_BIN:-/usr/sbin/ferro-core}}"; [ -x "$core_bin" ] || [ -n "${FERRO_CORE_BIN:-}${ZTE_CORE_BIN:-}" ] || core_bin="/usr/sbin/zte-core"
 if [ -x "$core_bin" ] && \
    "$core_bin" zte-wlan-caldata hotplug-fw --firmware "$FIRMWARE" --devpath "$DEVPATH" --no-rom-fallback >/dev/null 2>&1; then
 	logger -t mt76-caldata "loaded MT7993 factory caldata from mtd:wlan (userspace)" 2>/dev/null || true
@@ -66,7 +66,7 @@ mkdir -p "$mnt" || exit 0
 extract_wlan_userspace() {
 	local dst="$1"
 	local caldata_bin="${ZTE_WLAN_CALDATA_BIN:-/usr/sbin/zte-wlan-caldata}"
-	local core_bin="${ZTE_CORE_BIN:-/usr/sbin/zte-core}"
+	local core_bin="${FERRO_CORE_BIN:-${ZTE_CORE_BIN:-/usr/sbin/ferro-core}}"; [ -x "$core_bin" ] || [ -n "${FERRO_CORE_BIN:-}${ZTE_CORE_BIN:-}" ] || core_bin="/usr/sbin/zte-core"
 
 	if [ -x "$caldata_bin" ]; then
 		if "$caldata_bin" -e "$dst" >/dev/null 2>&1 && caldata_file_valid "$dst"; then

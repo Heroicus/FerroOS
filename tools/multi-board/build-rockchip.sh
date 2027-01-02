@@ -106,11 +106,12 @@ esac
 
 # Additive local feed packages (zero modification to OpenWrt core, mt76, hostapd, or target/linux/zte)
 FERRO_PKGS=(
-    "package/zte/zte-core"
-    "package/zte/zte-rs"
-    "package/zte/ferro-web"
-    "package/zte/ferro-ipsec-gw"
-    "package/zte/ddns-scripts-alidns"
+    "package/ferro/ferro-core"
+    "package/ferro/ferro-rs"
+    "package/ferro/ferro-web"
+    "package/ferro/ferro-ipsec-gw"
+    "package/ferro/ddns-scripts-alidns"
+    "package/ferro/usteer"
 )
 
 for rel in "${FERRO_PKGS[@]}"; do
@@ -129,7 +130,7 @@ grep -qx 'CONFIG_TARGET_ROOTFS_SQUASHFS=y' "${DEFCONFIG}" || die "defconfig miss
 grep -qx 'CONFIG_TARGET_IMAGES_GZIP=y' "${DEFCONFIG}" || die "defconfig missing CONFIG_TARGET_IMAGES_GZIP=y"
 grep -qx 'CONFIG_PACKAGE_kmod-r8169=y' "${DEFCONFIG}" || die "defconfig missing kmod-r8169 (RTL8125 2.5G NIC)"
 grep -qx 'CONFIG_PACKAGE_kmod-nft-offload=y' "${DEFCONFIG}" || die "defconfig missing kmod-nft-offload"
-grep -qx 'CONFIG_PACKAGE_zte-core=y' "${DEFCONFIG}" || die "defconfig missing zte-core"
+grep -qx 'CONFIG_PACKAGE_ferro-core=y' "${DEFCONFIG}" || die "defconfig missing zte-core"
 grep -qx 'CONFIG_PACKAGE_ferro-web=y' "${DEFCONFIG}" || die "defconfig missing ferro-web"
 grep -qx 'CONFIG_PACKAGE_ferro-ipsec-gw=y' "${DEFCONFIG}" || die "defconfig missing ferro-ipsec-gw"
 if grep -Eq '^CONFIG_PACKAGE_luci(-|=)' "${DEFCONFIG}"; then
@@ -155,7 +156,7 @@ if [ "${DRY_RUN}" -eq 1 ]; then
     echo "  2. Stage additive local feed: ${FERRO_FEED:-${OPENWRT_DIR}/feeds-local/ferroos}"
     echo "     Packages: ${FERRO_PKGS[*]}"
     echo "  3. Register 'src-link ferroos <feed>' in ${OPENWRT_DIR}/feeds.conf"
-    echo "  4. ./scripts/feeds update -a && ./scripts/feeds install -a && ./scripts/feeds install -p ferroos -f zte-core ferro-web ferro-ipsec-gw ddns-scripts-alidns"
+    echo "  4. ./scripts/feeds update -a && ./scripts/feeds install -a && ./scripts/feeds install -p ferroos -f ferro-core ferro-web ferro-ipsec-gw ddns-scripts-alidns usteer"
     echo "  5. Apply ${DEFCONFIG} for ${DEVICE_PROFILE} (with /etc/zwrt_version + /etc/zwrt_build overlay) and run 'make defconfig'"
     echo "  6. Build FerroOS SD/eMMC SquashFS image: make -j${JOBS} ZWRT_BUILD_ID=${ZWRT_BUILD_ID} V=s"
     exit 0
@@ -191,14 +192,14 @@ printf '\nsrc-link ferroos %s\n' "${FERRO_FEED}" >> "${OPENWRT_DIR}/feeds.conf"
 # 5. Stage minimal rootfs version stamps
 OVERLAY_FILES="${OPENWRT_DIR}/files"
 mkdir -p "${OVERLAY_FILES}/etc"
-printf '%s\n' "6.5.0" > "${OVERLAY_FILES}/etc/zwrt_version"
+printf '%s\n' "7.0.3" > "${OVERLAY_FILES}/etc/zwrt_version"
 printf '%s\n' "${ZWRT_BUILD_ID}" > "${OVERLAY_FILES}/etc/zwrt_build"
 
 cd "${OPENWRT_DIR}"
 echo "==> Updating and installing OpenWrt + FerroOS feeds..."
 ./scripts/feeds update -a
 ./scripts/feeds install -a
-./scripts/feeds install -p ferroos -f zte-core ferro-web ferro-ipsec-gw ddns-scripts-alidns
+./scripts/feeds install -p ferroos -f ferro-core ferro-web ferro-ipsec-gw ddns-scripts-alidns usteer
 
 # 6. Apply defconfig (switching R6S -> R6C + kmod-nvme when --board nanopi-r6c)
 cp "${DEFCONFIG}" .config

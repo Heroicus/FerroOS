@@ -7,23 +7,23 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import { createStore } from '../../package/zte/ferro-web/src/lib/store.js';
-import { createSseClient } from '../../package/zte/ferro-web/src/lib/sse.js';
-import { NAV_DOMAINS, getAllCanonicalRoutes, resolveRouteTitle } from '../../package/zte/ferro-web/src/lib/router.js';
-import { ROUTE_TOPIC_MAP, DELTA_PRIME_MAP, topicsForRoute } from '../../package/zte/ferro-web/src/shell/route-topics.js';
-import { computeTopoLayout, createTopoCanvas } from '../../package/zte/ferro-web/src/lib/topo-canvas.js';
-import { buildHardwareGraph, buildWebGraph, renderTopoView } from '../../package/zte/ferro-web/src/views/overview/topo-view.js';
-import { renderView as renderOverviewView } from '../../package/zte/ferro-web/src/views/overview/index.js';
-import { renderView as renderServicesView } from '../../package/zte/ferro-web/src/views/services/index.js';
-import { validateListenerForm, validateSiteForm } from '../../package/zte/ferro-web/src/views/services/ferro-gate-proxy.js';
-import { mapDdnsServiceToProvider, validateAcmeForm } from '../../package/zte/ferro-web/src/views/services/ferro-gate-acme.js';
-import { validateStunForm } from '../../package/zte/ferro-web/src/views/services/ferro-gate-stun.js';
-import { renderFirewallView } from '../../package/zte/ferro-web/src/views/security/firewall.js';
-import { validateGateSecForm, formatTtlCountdown } from '../../package/zte/ferro-web/src/views/security/gate-sec.js';
+import { createStore } from '../../package/ferro/ferro-web/src/lib/store.js';
+import { createSseClient } from '../../package/ferro/ferro-web/src/lib/sse.js';
+import { NAV_DOMAINS, getAllCanonicalRoutes, resolveRouteTitle } from '../../package/ferro/ferro-web/src/lib/router.js';
+import { ROUTE_TOPIC_MAP, DELTA_PRIME_MAP, topicsForRoute } from '../../package/ferro/ferro-web/src/shell/route-topics.js';
+import { computeTopoLayout, createTopoCanvas } from '../../package/ferro/ferro-web/src/lib/topo-canvas.js';
+import { buildHardwareGraph, buildWebGraph, renderTopoView } from '../../package/ferro/ferro-web/src/views/overview/topo-view.js';
+import { renderView as renderOverviewView } from '../../package/ferro/ferro-web/src/views/overview/index.js';
+import { renderView as renderServicesView } from '../../package/ferro/ferro-web/src/views/services/index.js';
+import { validateListenerForm, validateSiteForm } from '../../package/ferro/ferro-web/src/views/services/ferro-gate-proxy.js';
+import { mapDdnsServiceToProvider, validateAcmeForm } from '../../package/ferro/ferro-web/src/views/services/ferro-gate-acme.js';
+import { validateStunForm } from '../../package/ferro/ferro-web/src/views/services/ferro-gate-stun.js';
+import { renderFirewallView } from '../../package/ferro/ferro-web/src/views/security/firewall.js';
+import { validateGateSecForm, formatTtlCountdown } from '../../package/ferro/ferro-web/src/views/security/gate-sec.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, '../..');
-const WEB_SRC = path.join(REPO_ROOT, 'package/zte/ferro-web/src');
+const WEB_SRC = path.join(REPO_ROOT, 'package/ferro/ferro-web/src');
 
 function installMiniDom() {
   const prevDoc = globalThis.document;
@@ -614,7 +614,7 @@ test('FerroGate DDD line budgets (<=450 lines), zero circular imports, SSE/route
 });
 
 test('Unified Whole-Home Hub (wireless/mesh & wireless/fttr): 3 segmented tabs, FTTR->Mesh 1-click linkage & non-FTTR gating', async () => {
-  const { renderView: renderWirelessView } = await import('../../package/zte/ferro-web/src/views/wireless/index.js');
+  const { renderView: renderWirelessView } = await import('../../package/ferro/ferro-web/src/views/wireless/index.js');
   const dom = installMiniDom();
   try {
     const posts = [];
@@ -691,10 +691,10 @@ test('L3 P1/P2 regressions: deep-link ?tab= on Mesh/Logs, SSE tab-yank survival 
   const prevLoc = globalThis.location;
   const prevHist = globalThis.history;
   try {
-    const { renderView: renderWirelessView } = await import('../../package/zte/ferro-web/src/views/wireless/index.js');
-    const { renderView: renderSystemView } = await import('../../package/zte/ferro-web/src/views/system/index.js');
-    const { renderNatView } = await import('../../package/zte/ferro-web/src/views/security/nat.js');
-    const { renderFerroGate } = await import('../../package/zte/ferro-web/src/views/services/ferro-gate.js');
+    const { renderView: renderWirelessView } = await import('../../package/ferro/ferro-web/src/views/wireless/index.js');
+    const { renderView: renderSystemView } = await import('../../package/ferro/ferro-web/src/views/system/index.js');
+    const { renderNatView } = await import('../../package/ferro/ferro-web/src/views/security/nat.js');
+    const { renderFerroGate } = await import('../../package/ferro/ferro-web/src/views/services/ferro-gate.js');
 
     globalThis.location = { hash: '#wireless/mesh?tab=fttr', pathname: '/', search: '' };
     globalThis.history = {

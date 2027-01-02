@@ -5,7 +5,7 @@
 #   - Flash:    256 MiB SPI-NAND (Syzygy `prod-single-104`: 12 MiB kernel / 104 MiB rootfs / 125 MiB rootfs_data)
 #   - Wi-Fi:    MediaTek MT7916 Wi-Fi 6 AX3000 DBDC (`kmod-mt7915e` + `kmod-mt7916-firmware`, zero WOE)
 #   - Ports:    1x XG-PON + 1x 2.5GbE (RTL8221B) + 3x 1GbE + USB 3.0 (non-FTTR, no ZX279201)
-#   - UI/Stack: Pure FerroOS (`zte-core` [incl. `zte-ota`, `ferro-apid`, `ferro-migrate`], `ferro-web`,
+#   - UI/Stack: Pure FerroOS (`ferro-core` [incl. `zte-ota`, `ferro-apid`, `ferro-migrate`], `ferro-web`,
 #               `ferro-ipsec-gw`, `zte-pon-*`, `zte-sqm-runtime`, `zmeshd`) — ZERO LuCI / ZERO iStoreOS
 #
 # Brick-prevention notice:
@@ -67,7 +67,7 @@ CONFIG_PACKAGE_usteer=y
 # --- Pure FerroOS 6.2.0 UI & Control Plane (Zero LuCI / Zero iStoreOS / Zero FTTR) ---
 CONFIG_PACKAGE_ferro-base-defaults=y
 CONFIG_PACKAGE_ferro-web=y
-CONFIG_PACKAGE_zte-core=y
+CONFIG_PACKAGE_ferro-core=y
 CONFIG_PACKAGE_rpcd=y
 CONFIG_PACKAGE_zte-pon-core=y
 CONFIG_PACKAGE_zte-pon-tools=y

@@ -11,8 +11,8 @@ import tempfile
 import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
-MIGRATE_EARLY = ROOT / "package/zte/zte-core/files/etc/uci-defaults/13-ferro-migrate-early"
-MIGRATE_MAIN = ROOT / "package/zte/zte-core/files/etc/uci-defaults/95-ferro-migrate"
+MIGRATE_EARLY = ROOT / "package/ferro/ferro-core/files/etc/uci-defaults/13-ferro-migrate-early"
+MIGRATE_MAIN = ROOT / "package/ferro/ferro-core/files/etc/uci-defaults/95-ferro-migrate"
 LOWLAT_INIT = ROOT / "target/linux/zte/zx279133/base-files/etc/init.d/g100s-lowlat"
 HOTPLUG_FW4 = ROOT / "target/linux/zte/zx279133/base-files/etc/hotplug.d/net/99-zte-wifi-fw4"
 HOTPLUG_IEEE80211 = ROOT / "target/linux/zte/zx279133/base-files/etc/hotplug.d/ieee80211/99-g100s-lowlat"
@@ -749,7 +749,7 @@ class Wifi160DefaultsAndLowlatTests(unittest.TestCase):
         self.assertIn('procd_set_param command "$LOWLAT_BIN" daemon', init_src)
         self.assertNotIn("taskset", init_src)
 
-        lowlat_rs = (ROOT / "package/zte/zte-rs/crates/zte-npu-ctl/src/lowlat.rs").read_text(encoding="utf-8")
+        lowlat_rs = (ROOT / "package/ferro/ferro-rs/crates/zte-npu-ctl/src/lowlat.rs").read_text(encoding="utf-8")
         self.assertIn('pub const WIFI_KTHREAD_COMMS: &str = "mt76-tx*";', lowlat_rs)
         self.assertIn('"--kthread-only"', lowlat_rs)
         self.assertIn("run_cpupin(", lowlat_rs)

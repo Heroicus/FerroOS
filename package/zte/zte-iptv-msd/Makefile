@@ -15,11 +15,11 @@ define Package/zte-iptv-msd
   SECTION:=net
   CATEGORY:=Network
   TITLE:=Lightweight Multicast/FCC/RTSP to HTTP Unicast Hub for ZTE IPTV
-  DEPENDS:=@TARGET_zte_zx279133 +zte-core
+  DEPENDS:=@TARGET_zte_zx279133 +ferro-core
 endef
 
 define Package/zte-iptv-msd/description
-  Ultra-lightweight Rust IPTV stream converter (linked via /usr/sbin/zte-core)
+  Ultra-lightweight Rust IPTV stream converter (linked via /usr/sbin/ferro-core)
   combining bounded ring-buffer precache burst with Telecom/Unicom FCC fast
   channel change, RTP depacketization, and RTSP unicast replay proxy.
 endef
@@ -36,7 +36,7 @@ endef
 
 define Package/zte-iptv-msd/install
 	$(INSTALL_DIR) $(1)/usr/sbin
-	$(LN) zte-core $(1)/usr/sbin/zte-iptv-msd
+	$(LN) ferro-core $(1)/usr/sbin/zte-iptv-msd
 	$(INSTALL_DIR) $(1)/etc/config
 	$(INSTALL_CONF) ./files/zte-iptv-msd.config $(1)/etc/config/zte_msd
 	$(INSTALL_DIR) $(1)/etc/init.d

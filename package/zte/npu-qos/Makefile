@@ -11,7 +11,7 @@ define Package/npu-qos
   SECTION:=net
   CATEGORY:=Network
   TITLE:=ZX279133/ZX279132 managed NPU USCH/SSCH shaper control
-  DEPENDS:=@TARGET_zte_zx279133 +kmod-zte-npu +zte-core
+  DEPENDS:=@TARGET_zte_zx279133 +kmod-zte-npu +ferro-core
 endef
 
 define Package/npu-qos/description
@@ -27,7 +27,7 @@ endef
 
 define Package/npu-qos/install
 	$(INSTALL_DIR) $(1)/usr/sbin
-	$(LN) zte-core $(1)/usr/sbin/npu-qos
+	$(LN) ferro-core $(1)/usr/sbin/npu-qos
 endef
 
 $(eval $(call BuildPackage,npu-qos))

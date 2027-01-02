@@ -12,10 +12,10 @@ import unittest
 ROOT = Path(__file__).resolve().parents[2]
 PATCH_103 = ROOT / "target/linux/zte/patches-7.3/103-sched-cpufreq-schedutil-asymmetric-rate-limits.patch"
 ZTE_MK = ROOT / "target/linux/zte/Makefile"
-USTEER_MK = ROOT / "package/zte/usteer/Makefile"
-USTEER_INIT = ROOT / "package/zte/usteer/files/usteer.init"
-FERRO_ROAM = ROOT / "package/zte/zte-rs/crates/ferro-roam"
-ZTE_RS_MANIFEST = ROOT / "package/zte/zte-rs/Cargo.toml"
+USTEER_MK = ROOT / "package/ferro/usteer/Makefile"
+USTEER_INIT = ROOT / "package/ferro/usteer/files/usteer.init"
+FERRO_ROAM = ROOT / "package/ferro/ferro-rs/crates/ferro-roam"
+ZTE_RS_MANIFEST = ROOT / "package/ferro/ferro-rs/Cargo.toml"
 
 HUNK_RE = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
 
@@ -627,11 +627,11 @@ static ssize_t rate_limit_us_store(struct gov_attr_set *attr_set, const char *bu
         _run_c(c_src)
 
     def test_usteer_patches_hygiene_defaults_and_optional_replay(self):
-        # Pure-Rust cutover: package/zte/usteer is a zero-C symlink shim to /usr/sbin/zte-core (ferro-roam).
+        # Pure-Rust cutover: package/ferro/usteer is a zero-C symlink shim to /usr/sbin/ferro-core (ferro-roam).
         mk = USTEER_MK.read_text(encoding="utf-8")
         self.assertRegex(mk, r"(?m)^PKG_RELEASE:=9$")
-        self.assertIn("DEPENDS:=+zte-core", mk)
-        self.assertIn("$(LN) /usr/sbin/zte-core $(1)/sbin/usteerd", mk)
+        self.assertIn("DEPENDS:=+ferro-core", mk)
+        self.assertIn("$(LN) /usr/sbin/ferro-core $(1)/sbin/usteerd", mk)
 
         init_txt = USTEER_INIT.read_text(encoding="utf-8")
         self.assertIn("--check-active", init_txt)

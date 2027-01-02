@@ -61,7 +61,7 @@ class BootRuntime(unittest.TestCase):
     def test_zte_rfkill_button_is_mlo_safe_and_debounced(self):
         repo = Path(__file__).resolve().parents[2]
         rfkill = repo / "target/linux/zte/base-files/etc/rc.button/rfkill"
-        rfkill_rs = repo / "package/zte/zte-rs/crates/ferro-wifi-ctl/src/rfkill.rs"
+        rfkill_rs = repo / "package/ferro/ferro-rs/crates/ferro-wifi-ctl/src/rfkill.rs"
         self.assertTrue(rfkill.is_file(), "missing ZTE MLO-safe rfkill handler")
         self.assertTrue(bool(rfkill.stat().st_mode & 0o111), "rfkill handler must be executable")
         text = rfkill.read_text()

@@ -11,7 +11,7 @@
 
 <p>
   基于 OpenWrt 25.12 深度重构，彻底告别碎片化 Shell 胶水与陈旧 LuCI。<br />
-  <strong>27 个用户态 Rust Crate 合一 + 5 大 <code>#![no_std]</code> Rust 内核引擎</strong>，<br />
+  <strong>零厂商耦合的纯 Rust <code>ferro-core</code> 控制面 + 可插拔芯片插件 + 5 大 <code>#![no_std]</code> Rust 内核引擎</strong>，<br />
   一套系统横跨 <strong>10G 光猫 · Wi-Fi 7 硬路由 · 多核软路由</strong>，移植新硬件前端 <strong>0 行改动</strong>。
 </p>
 
@@ -60,7 +60,7 @@
 
 | 维度 | 传统 OpenWrt / 社区魔改 | **FerroOS 7.0** |
 | :--- | :--- | :--- |
-| **控制面底座** | 碎片化 Shell + Lua / ucode + 多个独立守护进程 | **单一静态 Rust 二进制 `zte-core`**（27 Crate 合一，零外部构建依赖） |
+| **控制面底座** | 碎片化 Shell + Lua / ucode + 多个独立守护进程 | **单一静态 Rust 二进制 `ferro-core`**（纯通用 20 Crate 零外部依赖；芯片插件编译期按需裁剪） |
 | **关键数据面** | 高度耦合厂商私有补丁与零散内核脚本 | **5 大 `#![no_std]` Rust 内核引擎**（Wi-Fi 7 / NPU / SEC / PON / FTTR） |
 | **控制台体验** | 传统 LuCI 多层表单，手机端几乎不可用 | **零框架 ES2022 空气玻璃桌面 + 独立重构原生手机端**（首屏 ~197 KiB gzip） |
 | **跨硬件移植** | 换一块板子就要大改前端页面与硬编码脚本 | **能力契约 `/api/capabilities` 驱动，移植新设备前端 0 行代码改动** |
@@ -74,8 +74,8 @@
 <table>
   <tr>
     <td width="50%" valign="top">
-      <h4>🦀 全栈 Rust，从控制面一路写进内核</h4>
-      控制面 <code>ferro-apid</code> / <code>ferro-gate</code> / <code>ferro-mesh</code> / <code>ferro-ipsec</code> / <code>zte-ota</code> / <code>ferro-migrate</code> 全部纯 Rust 化；底层拆出 <strong>5 大 <code>#![no_std]</code> Rust 内核引擎</strong>，直接协同芯片硬件管线，告别胶水脚本。
+      <h4>🦀 全栈 Rust，Core 与芯片插件编译期彻底解耦</h4>
+      <code>package/ferro/</code> 承载 100% 厂商中立的 <code>ferro-core</code>（<code>ferro-apid</code> / <code>ferro-ota</code> / <code>ferro-flight</code> / <code>ferro-gate</code> / <code>ferro-mesh</code> / <code>ferro-ipsec</code> / <code>ferro-migrate</code>）；x86 / MTK / Rockchip / Realtek 编译<strong>零行中兴芯片代码</strong>，中兴平台按需开启 <code>platform-zte</code> 与 5 大 <code>#![no_std]</code> 内核引擎。
     </td>
     <td width="50%" valign="top">
       <h4>🧩 一套前端，适配任意网络硬件</h4>
@@ -131,7 +131,7 @@
 
 ## 🔬 极客级可观测性 · 17 分钟纯内存黑匣子
 
-网络抖动发生后再去翻日志往往为时已晚。FerroOS 内置 `zwrt-flight` 环形内存黑匣子（**零闪存写入**），每秒记录 CPU / 软中断 / 内存 / 吞吐 / 光衰与硬件转发指标，随时拖动时间轴逐秒复盘、定格现场或导出脱敏诊断包：
+网络抖动发生后再去翻日志往往为时已晚。FerroOS 内置 `ferro-flight` 环形内存黑匣子（**零闪存写入**），每秒记录 CPU / 软中断 / 内存 / 吞吐 / 光衰与硬件转发指标，随时拖动时间轴逐秒复盘、定格现场或导出脱敏诊断包：
 
 <div align="center">
   <picture>
@@ -147,26 +147,23 @@
 
 ```mermaid
 graph TB
-  subgraph UI["表现层 · ferro-web（零第三方框架 ES2022 · ~197 KiB gzip）"]
+  subgraph UI["表现层 · package/ferro/ferro-web（零第三方框架 ES2022 · ~197 KiB gzip）"]
     W1["空气玻璃 4 层桌面控制台"]
     W2["独立原生 App 级手机端"]
     W3["统一能力驱动层 /api/capabilities"]
   end
 
-  subgraph CTRL["控制面 · zte-core（27 个 Rust Crate 单二进制 · 离线零外部依赖构建）"]
-    C1["ferro-apid<br/>REST / SSE / 通用 HAL"]
+  subgraph CTRL["纯通用控制面 · package/ferro/ferro-core（20 个通用 Rust Crate · 零厂商泄漏）"]
+    C1["ferro-apid & ferro-hal<br/>REST / SSE / 跨平台 HAL"]
     C2["ferro-gate & ferro-ipsec<br/>原生网关 · UDP-4500 隧道"]
-    C3["ferro-mesh & ferro-fttr<br/>EasyMesh-R1 · 从猫同步"]
-    C4["zte-ota & ferro-migrate<br/>双签防砖 · 90s 回滚"]
-    C5["zwrt-flight & Doctor / Vault<br/>17m 黑匣子 · AES-256 迁徙"]
+    C3["ferro-mesh & ferro-roam<br/>EasyMesh · Wi-Fi 7 漫游"]
+    C4["ferro-ota & ferro-migrate<br/>双签防砖 · 90s 回滚"]
+    C5["ferro-flight & Doctor / Vault<br/>17m 黑匣子 · AES-256 迁徙"]
   end
 
-  subgraph KCORE["内核数据面 · ferro-kcore（5 大 #![no_std] Rust 内核引擎 + ferro-kcore-abi）"]
-    K1["ferro-wifi-kcore<br/>Wi-Fi 7 / WOE / PS"]
-    K2["ferro-npu-kcore<br/>NPU 流表 / SQM"]
-    K3["ferro-sec-kcore<br/>BTTL 硬加解密"]
-    K4["ferro-pon-kcore<br/>10G PON 光口"]
-    K5["ferro-fttr-kcore<br/>FTTR / SFP 复用"]
+  subgraph PLUG["可选芯片插件 & 内核数据面 · 编译期按 Target 裁剪"]
+    P1["platform-zte Feature（可选）<br/>仅在 ZTE 目标编入 · 非 ZTE 零依赖"]
+    P2["ferro-kcore（5 大 #![no_std] 内核引擎）<br/>Wi-Fi 7 WOE · NPU · SEC · PON · FTTR"]
   end
 
   subgraph HW["底座 · OpenWrt 25.12 + Linux 7.3 / 6.12 LTS"]
@@ -177,9 +174,9 @@ graph TB
   end
 
   UI --> CTRL
-  CTRL --> KCORE
+  CTRL -.->|"仅 ZTE 目标按需启用"| PLUG
   CTRL --> HW
-  KCORE --> HW
+  PLUG --> H1
 ```
 
 ---
@@ -207,14 +204,17 @@ graph TB
 想把 FerroOS 移植到你手头的软路由、Wi-Fi 7 硬路由或第三方光猫？只需对接板级能力契约与构建配置，**前端 0 行代码改动**——直接阅读 **[跨平台板级适配与能力契约](docs/architecture/board-porting-contract.md)** 与 [`CONTRIBUTING.md`](CONTRIBUTING.md)：
 
 ```bash
-# 1. Rust 控制面离线测试（零外部 crates.io 依赖，0 warnings）
-RUSTFLAGS="-D warnings" cargo test --manifest-path package/zte/zte-rs/Cargo.toml --workspace --offline --locked
+# 1. Rust 工作区离线测试（零外部 crates.io 依赖，0 warnings）
+RUSTFLAGS="-D warnings" cargo test --manifest-path package/ferro/ferro-rs/Cargo.toml --workspace --offline --locked
 
-# 2. 构建零框架前端并运行全套发布门禁
-node package/zte/ferro-web/scripts/build.mjs
+# 2. 验证纯通用 ferro-core 零厂商依赖（x86_64 / MTK / Rockchip / Realtek）
+cargo tree --manifest-path package/ferro/ferro-rs/Cargo.toml -p ferro-core-bin --no-default-features --features production,ferro-api
+
+# 3. 构建零框架前端并运行 6/6 发布门禁
+node package/ferro/ferro-web/scripts/build.mjs
 python3 -B tools/g100s-17n3/verify-ferro40-gates.py --require-dist
 
-# 3. 编译其他平台（MediaTek / Realtek / Rockchip / x86_64）
+# 4. 编译其他平台（MediaTek / Realtek / Rockchip / x86_64）
 bash tools/multi-board/build-x86-64.sh      # 通用 x86_64 (UEFI + Combined SquashFS)
 bash tools/multi-board/build-bpi-r4.sh      # Banana Pi BPI-R4 (MT7988A + Wi-Fi 7)
 bash tools/multi-board/build-rockchip.sh nanopi-r6s
@@ -231,7 +231,7 @@ bash tools/multi-board/build-rockchip.sh nanopi-r6s
 
 | 模块 | 核心升级 | 入口 / 文档 |
 | :--- | :--- | :--- |
-| **全栈 5 大 `#![no_std]` Rust 内核引擎（7.0 底座）** | Wi-Fi 7 无线卸载与 PS 调度（`ferro-wifi-kcore`）、NPU 流表与 SQM（`ferro-npu-kcore`）、BTTL 硬件加密（`ferro-sec-kcore`）、PON 光口（`ferro-pon-kcore`）与 FTTR/SFP 复用控制（`ferro-fttr-kcore`）统一收拢为独立 Rust 内核模块；用户态控制面全面纯 Rust 化。 | `package/zte/ferro-kcore/` · `package/zte/zte-rs/` |
+| **全栈 5 大 `#![no_std]` Rust 内核引擎 + Core/芯片物理分层** | 将通用平台核心独立收拢至 `package/ferro/`（`ferro-core` / `ferro-rs` / `ferro-web` / `ferro-ipsec-gw`），并通过 Cargo `platform-zte` feature 编译期彻底隔离中兴芯片代码；非 ZTE 目标编译 `ferro-core` 零中兴依赖；中兴目标通过 `PROVIDES:=zte-core` 与兼容软链无缝平滑 OTA。 | `package/ferro/` · `package/zte/ferro-kcore/` |
 | **跨平台通用 Rust HAL 与真解耦** | `ferro-apid` 新增 `generic_linux()` 通用探测、`engines_list[]` / `thermal_sensors[]` 通用遥测与 sysfs 物理口实时速率采样；`ferro-migrate` 全面翻转为正向板级白名单；恢复通用 `aarch64` 原生 ARMv8-CE 硬加密指令；OTA 上传原生支持全 9 类 `FlashTopology`。已在旗舰光猫、12 核纯有线 x86_64 软路由、4 核 ARM Wi-Fi 7 硬路由三套异构画像下实测验证零泄露自适应。 | [跨平台板级适配与能力契约](docs/architecture/board-porting-contract.md) · [多平台支持矩阵](docs/SUPPORTED_DEVICES.md) |
 | **空气玻璃桌面 4 层 + 原生手机端 UI** | 首页收束为精炼 4 层布局（通透悬浮拓扑 + 折叠多 WAN → 微圆环/1–128 核频谱 + 实时流量驾驶舱 → 物理端口 → 终端与活跃应用）；移动端（`<= 768px`）按原生路由 App 重构；新手向导 Step 2 解锁 Wi-Fi 改名改密、流控首屏置顶场景与带宽、软件商店焕新矢量图标、手机黑匣子改为 4 列紧凑表，并清理全仓死代码与冗余样式（首屏再减 ~10.6 KiB gzip）。 | 运行总览、流控与加速、软件商店、快速配置向导 |
 | **多 WAN 聚合强化 + FTTR 原厂从猫同步** | 吸收并加固 PR #17 桌面多 WAN 表格布局、IPv6 配对与多线路吞吐聚合；对齐上游 `fxfall/ZWRT` 完善 EasyMesh-R1 原厂从猫 Wi-Fi 同步（恢复 `TLV 0x85` 优先级、补齐 180B `00:19:C6` `DevIdenExt`、同步实时无线/MLO 凭据与定期续期巡检）。 | 宽带与上联（光纤）→ 多线宽带、无线与组网 → 全屋组网 |
@@ -266,12 +266,12 @@ bash tools/multi-board/build-rockchip.sh nanopi-r6s
 ```sh
 cat /tmp/sysinfo/board_name
 cat /etc/zwrt_version /etc/zwrt_sequence /etc/zwrt_build
-zte-ota status
-zte-ota check --force
+ferro-ota status      # 兼容旧命令 zte-ota status
+ferro-ota check --force
 npu-qos flow --help
 ```
 
-命令行升级时，确认清单匹配并已备份后执行 `zte-ota download`，再用 `zte-ota verify` 验证；最后执行 `zte-ota apply --keep-config` 会刷写并重启。
+命令行升级时，确认清单匹配并已备份后执行 `ferro-ota download`，再用 `ferro-ota verify` 验证；最后执行 `ferro-ota apply --keep-config` 会刷写并重启（老固件亦兼容 `zte-ota` 命令）。
 
 </details>
 
@@ -285,7 +285,7 @@ npu-qos flow --help
 | 新手与排障 | **[常见问题与排障速查](docs/FAQ_TROUBLESHOOTING_ZH.md)** · [512M 安装与升级指南](docs/INSTALL_GUIDE_ZH.md) · [256M 移植指南](docs/G100P_256M_PORT_ZH.md) · **[内置硬件加速 IPsec 网关教程](docs/IPSEC_SEC_OFFLOAD_GUIDE_ZH.md)** |
 | 跨平台与硬件 | **[跨平台板级适配与能力契约](docs/architecture/board-porting-contract.md)** · **[多平台支持矩阵](docs/SUPPORTED_DEVICES.md)** · [多平台架构导览](README-FERROOS.md) · [设备树与内核](target/linux/zte/) · [天邑 TYFZA1 适配](docs/boards/tyfza1.md) · [硬件档案](docs/HARDWARE_ROADMAP_ZH.md) · [01 NPU、流控与调频](docs/architecture/01-zx279133-npu-sqm-cpufreq.md) · [G100S 硬件与 Wi-Fi 7 调优记录](docs/architecture/03-g100s-oem-alignment-ledger.md) · [NPU 代理协议设计](docs/NPU_PROXY_BTTL_PHASE2_SPEC.md) |
 | 无线与漫游 | [mt76 驱动](package/kernel/mt76/) · [Wi-Fi 7 开关](docs/WIFI7_SWITCHES_ZH.md) · [MLO 与 Mesh](docs/WIFI7_MLO_MESH_GUIDE_ZH.md) · [无线实测](docs/G100_WIFI_VALIDATION_ZH.md) · [02 无线卸载](docs/architecture/02-mt7993-woe-ps-and-wifi7-mlo.md) · [04 FTTR 漫游](docs/architecture/04-fttr-roaming.md) |
-| 光口与控制面 | [Rust 控制面 (`zte-rs`)](package/zte/zte-rs/) · [5 大 Rust 内核引擎 (`ferro-kcore`)](package/zte/ferro-kcore/) · [原生前端 (`ferro-web`)](package/zte/ferro-web/) · [AI 运维桥接 (`ferro-mcp`)](tools/ferro-mcp/README.md) · [光猫功能验证](docs/PON_VALIDATION_ZH.md) · [03 Mini-OLT 与 10G-EPON](docs/architecture/03-zx279201-miniolt-and-10gepon.md) · [05 历史 LuCI 入口](docs/architecture/05-luci-single-entry-and-quickstart-card.md) · [09 多拨与页面审计](docs/architecture/09-multidial-and-ui-audit-zh.md) · [10 FTTR 发布报告](docs/architecture/10-fttr-zx279201-gm232-release-zh.md) · [11 上行 BWmap 授权](docs/architecture/11-upstream-bwmap-grant-and-rc-verification-zh.md) · [12 历史前端/rpcd Review](docs/architecture/12-frontend-rpcd-release-review-zh.md) |
+| 光口与控制面 | [纯通用 Rust 控制面 (`package/ferro/ferro-rs`)](package/ferro/ferro-rs/) · [原生前端 (`package/ferro/ferro-web`)](package/ferro/ferro-web/) · [5 大 Rust 内核引擎 (`package/zte/ferro-kcore`)](package/zte/ferro-kcore/) · [AI 运维桥接 (`ferro-mcp`)](tools/ferro-mcp/README.md) · [光猫功能验证](docs/PON_VALIDATION_ZH.md) · [03 Mini-OLT 与 10G-EPON](docs/architecture/03-zx279201-miniolt-and-10gepon.md) · [05 历史 LuCI 入口](docs/architecture/05-luci-single-entry-and-quickstart-card.md) · [09 多拨与页面审计](docs/architecture/09-multidial-and-ui-audit-zh.md) · [10 FTTR 发布报告](docs/architecture/10-fttr-zx279201-gm232-release-zh.md) · [11 上行 BWmap 授权](docs/architecture/11-upstream-bwmap-grant-and-rc-verification-zh.md) · [12 历史前端/rpcd Review](docs/architecture/12-frontend-rpcd-release-review-zh.md) |
 | 升级与架构 | [07 OTA 接口](docs/architecture/07-zte-ota-api.md) · [08 升级、签名与遥测](docs/architecture/08-upgrade-and-telemetry-contracts.md) · [升级保留用户插件](docs/architecture/15-user-packages-preserve-zh.md) · [补丁与软件包索引](docs/architecture/PATCH-INDEX.md) |
 | 开发与验证 | [构建与迁移工具](tools/g100s-17n3/) · [自动化测试](tests/) · [3.1.0 独立审计报告](docs/architecture/13-3.1.0-audit-zh.md) · [社区技术文章](docs/COMMUNITY-POST.md) |
 

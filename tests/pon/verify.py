@@ -45,7 +45,7 @@ def verify_driver_fields(work):
     for retired in ("src/ponctl.c", "src/pon_shm.c", "src/epon_oam.c",
                     "src/ux3326s_fttr.c", "tests/test_pon_shm.c"):
         assert not (TOOLS / retired).exists(), f"Retired legacy C file returned: {retired}"
-    run("cargo", "test", "--manifest-path", ROOT / "package/zte/zte-rs/Cargo.toml",
+    run("cargo", "test", "--manifest-path", ROOT / "package/ferro/ferro-rs/Cargo.toml",
         "-p", "zte-pon-core", "-p", "zte-pon-omci", "--offline", "--locked")
     print("PASS: Pure-Rust zte-pon-core & zte-pon-omci (SHM v4 3224B, 10G-EPON OAM, FEC, FTTR SPI status)")
 

@@ -18,9 +18,9 @@ import {
   validateDbmValue,
   formatDbmLabel,
   resolveWirelessRouteTab,
-} from '../../package/zte/ferro-web/src/views/wireless/wifi-smart.js';
-import { renderRadiosTab } from '../../package/zte/ferro-web/src/views/wireless/radios.js';
-import { renderRoamingTab } from '../../package/zte/ferro-web/src/views/wireless/roaming.js';
+} from '../../package/ferro/ferro-web/src/views/wireless/wifi-smart.js';
+import { renderRadiosTab } from '../../package/ferro/ferro-web/src/views/wireless/radios.js';
+import { renderRoamingTab } from '../../package/ferro/ferro-web/src/views/wireless/roaming.js';
 
 function installMiniDom() {
   const prevDoc = globalThis.document;
@@ -447,15 +447,15 @@ test('roaming.js replay mode disables all controls and wired-only board hides tu
 });
 
 test('Wave 2C P0/P1 regressions: MLO links/readonly/choice-card, FTTR laser/batch/identity, topo dedup & roaming state machine', async () => {
-  const { resolveMlo, evaluateMloPoll, canEditSsid, canDeleteSsid } = await import('../../package/zte/ferro-web/src/views/wireless/radios-helpers.js');
-  const { buildFlatSpectrumCard } = await import('../../package/zte/ferro-web/src/views/wireless/radios-spectrum.js');
-  const { resolveLaserState, readFttrSummary, evaluateLaserReadback } = await import('../../package/zte/ferro-web/src/views/wireless/shared/laser-state.js');
-  const { normalizeOnuId, normalizeOemCapabilities, matchOnuWithConfidence } = await import('../../package/zte/ferro-web/src/views/wireless/shared/device-identity.js');
-  const { buildBatchPayload, summarizeBatchResult } = await import('../../package/zte/ferro-web/src/views/wireless/fttr-batch-bar.js');
-  const { buildTopo } = await import('../../package/zte/ferro-web/src/views/wireless/mesh-topo.js');
-  const { parseNumericDraft, checkAntiPingPong } = await import('../../package/zte/ferro-web/src/views/wireless/roaming-helpers.js');
-  const { openSubOntConsole } = await import('../../package/zte/ferro-web/src/views/wireless/subont-drawer.js');
-  const { createStore } = await import('../../package/zte/ferro-web/src/lib/store.js');
+  const { resolveMlo, evaluateMloPoll, canEditSsid, canDeleteSsid } = await import('../../package/ferro/ferro-web/src/views/wireless/radios-helpers.js');
+  const { buildFlatSpectrumCard } = await import('../../package/ferro/ferro-web/src/views/wireless/radios-spectrum.js');
+  const { resolveLaserState, readFttrSummary, evaluateLaserReadback } = await import('../../package/ferro/ferro-web/src/views/wireless/shared/laser-state.js');
+  const { normalizeOnuId, normalizeOemCapabilities, matchOnuWithConfidence } = await import('../../package/ferro/ferro-web/src/views/wireless/shared/device-identity.js');
+  const { buildBatchPayload, summarizeBatchResult } = await import('../../package/ferro/ferro-web/src/views/wireless/fttr-batch-bar.js');
+  const { buildTopo } = await import('../../package/ferro/ferro-web/src/views/wireless/mesh-topo.js');
+  const { parseNumericDraft, checkAntiPingPong } = await import('../../package/ferro/ferro-web/src/views/wireless/roaming-helpers.js');
+  const { openSubOntConsole } = await import('../../package/ferro/ferro-web/src/views/wireless/subont-drawer.js');
+  const { createStore } = await import('../../package/ferro/ferro-web/src/lib/store.js');
 
   // 1. resolveMlo missing links must NOT fabricate links=2
   const mloPendingLinks = resolveMlo({ managed: true, configured: true, active: true, pending: false }, []);
@@ -596,8 +596,8 @@ test('Wave 2C P0/P1 regressions: MLO links/readonly/choice-card, FTTR laser/batc
     roamPartialView._cleanup?.();
 
     // Extra DOM checks: readonly SSID disables BOTH edit & delete; MLO modal uses .choice-card (0 native radio); candidate Sub-ONT locks cross-protocol writes
-    const { buildExtraSsidsCard } = await import('../../package/zte/ferro-web/src/views/wireless/radios-ssids.js');
-    const { openMloModal } = await import('../../package/zte/ferro-web/src/views/wireless/radios-mlo-modal.js');
+    const { buildExtraSsidsCard } = await import('../../package/ferro/ferro-web/src/views/wireless/radios-ssids.js');
+    const { openMloModal } = await import('../../package/ferro/ferro-web/src/views/wireless/radios-mlo-modal.js');
     const extraCard = buildExtraSsidsCard(
       { store: createStore(), api: { post: async () => ({ ok: true }) } },
       { ssids: [roSsid], extraSsids: [roSsid], ssidsKnown: true, mloState: { managed: false }, radioMap: { r2g: 'radio0', r5g: 'radio1' }, isReplay: false, ssidFailed: false, onReload: () => {} }

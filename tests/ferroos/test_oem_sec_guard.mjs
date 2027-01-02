@@ -16,8 +16,8 @@ import {
   algCapabilityBadgeSpec,
   validateGuardForm,
   renderLanGuardCards,
-} from '../../package/zte/ferro-web/src/views/security/lan-guard.js';
-import { renderView as renderSecurityView } from '../../package/zte/ferro-web/src/views/security/index.js';
+} from '../../package/ferro/ferro-web/src/views/security/lan-guard.js';
+import { renderView as renderSecurityView } from '../../package/ferro/ferro-web/src/views/security/index.js';
 
 function installMiniDom() {
   const prevDoc = globalThis.document;
